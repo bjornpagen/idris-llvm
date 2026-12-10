@@ -114,7 +114,10 @@ is the way it is; they cite no documents and no rule numbers.
 
 - **Closed hash-consed UOp IR (~38 ops, hard cap ≤ 45)** in a flat arena
   `UOp(op, ty, flags, src[], arg)` with binary and human-readable `.uir`
-  codecs. Leaf runtime & future Rust shims share one `EXT_CALL` op.
+  codecs. Pure nodes are consed; effectful/control/alloc nodes take `AFTER`
+  and/or a nonce (never silently CSE `STORE`s). Leaf runtime & future Rust
+  shims share one `EXT_CALL` op. No `CUSTOM`/`VECTORIZE`/`FORK`/e-graph ops —
+  see `BANKRUPTCY.md` §4.1.
 - **Pure memoized recursive properties (`Props`)** indexed by `UOpId`
   (`ty`, `shape`, `bounds`, 5-bit `effects` = `IO|CRASH|DIVERGE|EXIT|WAIT`,
   `has_effectful_drop`, `is_send`, `covered_promise`, `uses`, `cost`). Never

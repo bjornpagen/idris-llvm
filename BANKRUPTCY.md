@@ -98,7 +98,22 @@ Native PIE Executable (arm64-darwin, arm64-linux 4K/16K, x86_64-linux)
 
 ### 4.1 The Closed UOp IR (~38 Ops, Hash-Consed Arena)
 
-Every node is a `uint32_t UOpId` in a flat arena storing `(Op op, TypeId ty, uint16_t flags, Slice<UOpId> src, Arg arg)`. Pure nodes are hash-consed `(op, ty, src, arg) -> UOpId` (structural CSE, content dedup, and O(1) equality for free); effectful / control / allocation nodes carry an explicit ordering edge or unique nonce so identity and program order are never lost.
+Every node is a `uint32_t UOpId` in a flat arena storing `(Op op, TypeId ty, uint16_t flags, Slice<UOpId> src, Arg arg)`.
+
+**Hash-cons law (non-negotiable):**
+- **Pure** nodes (`CONST`, ALU, `WHERE`, movement ops with pure sources, `CON` of pure fields, etc.) are hash-consed on `(op, ty, src, arg) → UOpId` — structural CSE, content dedup, and O(1) equality for free.
+- **Effectful / control / allocation** nodes (`STORE`, `ARRAY_EXCHANGE`, `CALL`, `EXT_CALL`, `WAIT`, `ALLOC`, `DUP`/`DROP`, `MEMO_*`, `CRASH`, …) are **never** structurally consed against each other: each carries an explicit ordering edge (`AFTER`) and/or a unique nonce so identity and program order cannot be erased by the cache. Accidentally consing two `STORE`s is a soundness bug.
+
+**Strategic shape vs tinygrad:** same UOp *tuple* and greedy `PatternMatcher` / `graph_rewrite` engine; different closed algebra. Tinygrad owns the tensor/kernel slice (`RESHAPE`…`REDUCE`, `RANGE` axes, `WMMA`). Our moat — ops tinygrad does not have and must not be deleted to “look more like 10-411” — is ADTs (`CON`/`FIELD`/`TAG`), `MEMO_CONSUME`, Perceus memory ops (`DUP`/`DROP`/`REUSE`/`IS_UNIQUE`), linear array algebra (`ARRAY_EXCHANGE`/`ARRAY_UPDATE`/`ARRAY_SWAP`), guaranteed TCO (`TAIL_CALL`/`TRMC_CALL`/`FRAME_OP`), `WAIT`, ownership-moded `EXT_CALL`, and `JOIN`≠`LOOP`. Do not spend the ≤45 budget on tinygrad renderer ops (`CUSTOM`/`CUSTOMI`/`INS`/`VECTORIZE`/`PROGRAM`/`LINEAR`) or ML-runtime ops (`ALLREDUCE`/`UNSHARD`/`DETACH`) before self-host.
+
+**Hard refusals (never add these ops or IR seams):**
+- No `CUSTOM` / stringly codegen nodes — lower through `EXT_CALL` + `EmitLLVM`.
+- No `VECTORIZE` / `GEP` / `STACK` first-class ops — Rangeify `UPCAST` + LLVM vector types.
+- No `FORK` opcode — shard isolation is a post-defunc `unsupported (send)` check; scheduling uses `WAIT`.
+- No e-graph / `eclass` / equality-saturation primitives in the IR (eqsat/DialEgg/Mirage μGraph nesting stay **out** of Day-1). Optional array-algebra search over the *same* UOps is allowed only after Rung 5 benches prove greedy rewrite insufficient — never as new opcodes.
+- No MimIR-style open “axiom plugin” extension of the op set — the enum stays closed.
+
+**Keep `STR_CONCAT` / `STR_BUILD` / `STR_WRITE` / `STR_FREEZE` through self-host** (compiler text is hot; `0006` needs a rewrite surface). Re-evaluate collapsing them into `EXT_CALL` + buffer ops only if the live op count presses the 45 cap after Rung 5.
 
 **The complete closed op set (hard cap: ≤ 45 ops):**
 
