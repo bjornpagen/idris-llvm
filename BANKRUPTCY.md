@@ -156,7 +156,7 @@ Formalized, proved, and oracle-tested first in `compiler/uop/` (Idris 2, `%defau
    - `EXT_CALL(ExtSymId, args...)`
    - One static `ExtSym` table defines every `runtime/` leaf C function, future Rust shims (`0027`), `idris_rt_arena_*`, `idris_rt_str_freeze`, and future shard `FORK` (`ExtFlag::IsFork`): symbol, signature, 5-bit effect mask, per-arg ownership mode (`Borrow | Owned | Unique`), LLVM attrs (`memory(...)`, `allocsize`, `allockind`, `noreturn`, `cold`, `nocallback`), and flags (`IsFork`, `IsAllocatorHelper`, `Foldable`, `WritesRc`).
 
-**`.uir` Interchange Format:** Both a canonical byte-level binary wire format (`UIR\x01`, `UOp.Wire` with machine-checked enum bijections + full round-trip verification) and a lossless human-readable ASCII `.uir` printer (`UOp.Codec`) formalized in `compiler/uop/`.
+**`.uir` Interchange Format:** Both a canonical compact LEB128 binary wire format (`UIR\x01`, `UOp.Wire` with universal machine-checked `wireFnRoundtrip` in `UOp.WireProofs`) and a lossless human-readable ASCII `.uir` printer (`UOp.Codec`) formalized in `compiler/uop/`.
 
 ---
 
@@ -290,10 +290,11 @@ Replaces `Grades`, `Restate`, `OpsCast`, `Slots`, `Lifetimes`, `Ownership`, `InP
 compiler/
   checker/      ~58k LOC  Trimmed Idris 2 QTT checker (stripped of Run.idr proof tax;
                           fixes LinearCheck PLet & As UseSide bugs + keeps patches 171-173)
-  uop/          ~9.7k LOC Formalized 45-op Scoped-Region UOp kernel in Idris 2 (~5.9k
-                          reusable IR, Bits, Types, Arena, structural + Perceus verifiers,
-                          binary UIR\x01 Wire codec, Codec, Props, Rewrite; ~3.8k dual
-                          arena+typed 45-op oracle, machine-checked Proofs, Examples, search suite)
+  uop/         ~11.8k LOC Formalized 45-op Scoped-Region UOp kernel in Idris 2 (18 `--total`
+                          modules, 0 escape hatches: ~6.0k reusable IR, Bits, Types, Arena,
+                          structural + Perceus verifiers, compact LEB128 `UIR\x01` Wire codec,
+                          Codec, Props, Rewrite; ~5.8k dual arena+typed 45-op oracle, universal
+                          machine-checked Proofs/WireProofs/LowerProofs, Examples, search suite)
   front/         ~4k LOC  NEW Idris frontend: Profile, Registry, simple total Mono/Growth
                           (no 35k Proof/Growth tower!), TT -> .uir encoder
 core/           ~13k LOC  NEW C++ backend (UOp, Props, Rewrite, Layout, Defunc, Opt,

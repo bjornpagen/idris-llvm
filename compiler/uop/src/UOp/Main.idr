@@ -14,6 +14,7 @@ import UOp.Effects
 import UOp.Eval
 import UOp.Examples
 import UOp.ExtSym
+import UOp.LowerProofs
 import UOp.Module
 import UOp.Op
 import UOp.Proofs
@@ -22,6 +23,7 @@ import UOp.Rewrite
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
+import UOp.WireProofs
 
 %default total
 
@@ -416,13 +418,11 @@ runSuite = do
              assertEq "strided_view(2) == 15 & 0 leaks" 0 hDrop.liveAllocCount
            _ => Left "FAIL: strided_view(2) failed"
 
-  -- 7. Consuming memo + blackhole self-force crash
-  let gMemo = lowerToArena fnMemoConsume
-  _ <- assertRight "verify memo_consume" (verifyFn PhPostMemory UOp.Examples.exampleTypeEnv [] gMemo)
-  _ <- assertRight "verifyPerceus memo_consume" (verifyPerceus PhPostMemory [] gMemo)
-  r31 <- case runFn 64 [gMemo] gMemo [VBits W64 Signed 32] emptyHeap of
-           OutReturned (VBits W64 Signed 42) hEnd => assertEq "memo_consume 0 leaks" 0 hEnd.liveAllocCount
-           _ => Left "FAIL: memo_consume failed"
+  -- 7. Consuming memo (full differential!) + blackhole self-force crash
+  (outMemo, r31) <- checkDifferential "memo_consume" PhPostMemory fnMemoConsume [VBits W64 Signed 32] emptyHeap
+  r31b <- case outMemo of
+            OutReturned (VBits W64 Signed 42) hEnd => assertEq "memo_consume == 42 & 0 leaks" 0 hEnd.liveAllocCount
+            _ => Left "FAIL: memo_consume failed"
   r32 <- case runFn 64 [blackholeMemoFn] blackholeMemoFn [] emptyHeap of
            OutCrashed CrashSuspensionForcedItself _ _ => Right "PASS: self-forcing memo crashed SuspensionForcedItself"
            _ => Left "FAIL: blackhole did not crash"
@@ -488,11 +488,10 @@ runSuite = do
            OutReturned (VBits W64 Signed 777) hEnd => assertEq "frame_op stack empty after pop" 0 (length hEnd.frames)
            _ => Left "FAIL: frame_roundtrip failed"
 
-  let gLam = lowerToArena fnLambdaCapture
-  _ <- assertRight "verify lambda_capture" (verifyFn PhPreDefunc UOp.Examples.exampleTypeEnv [] gLam)
-  r51 <- case runFn 64 [gLam] gLam [VBits W64 Signed 19, VBits W64 Signed 23] emptyHeap of
-           OutReturned (VBits W64 Signed 42) _ => Right "PASS: pre-defunc LAMBDA + APPLY == 42"
-           _ => Left "FAIL: lambda_capture failed"
+  (outLam, r51) <- checkDifferential "lambda_capture" PhPreDefunc fnLambdaCapture [VBits W64 Signed 19, VBits W64 Signed 23] emptyHeap
+  r51b <- case outLam of
+            OutReturned (VBits W64 Signed 42) hEnd => assertEq "pre-defunc LAMBDA + APPLY == 42 & 0 leaks" 0 hEnd.liveAllocCount
+            _ => Left "FAIL: lambda_capture failed"
 
   -- 11. Rewrite constant-folding + DCE + switch-folding + SCC `computeFnEffects`
   let fnFolded = optimizeTypedFn fnConstFoldTarget
@@ -530,14 +529,42 @@ runSuite = do
   r70 <- assertLeftEq "Perceus reject DROP on Borrow param" (ErrConsumeBorrowed 0) (verifyPerceus PhPostMemory [] badPerceusConsumeBorrowed)
   r71 <- assertLeftEq "Perceus reject DUP on linear TReuseTok" (ErrDupLinearCapability 1) (verifyPerceus PhPostMemory [] badPerceusDupLinearTok)
 
-  -- 14. Small-scope exhaustive differential + wire + rewrite search (5 * 5 * 2 * 4 = 200 cases!)
+  -- 14. Compact LEB128 + primitive wire codec edge-value round-trips
+  let lebCases : List (Nat, Nat)
+      lebCases = [(0, 1), (1, 1), (127, 1), (128, 2), (16383, 2), (16384, 3), (2097151, 3), (2097152, 4)]
+  r72a <- checkLebCases lebCases
+  let bigNat : Nat = 1000000000000000000
+  r72b <- assertEq "LEB128 large 60-bit Nat round-trip with trailing bytes"
+            (Right (bigNat, [0xAA, 0x55]))
+            (decodeNat (encodeNat bigNat ++ [0xAA, 0x55]))
+  let intCases : List Integer = [0, 1, -1, 127, -128, 9223372036854775807, -9223372036854775808, 123456789012345678901234567890, -123456789012345678901234567890]
+  r72c <- checkIntWireCases intCases
+  r72d <- assertEq "wire string round-trip (empty + ASCII + punctuation)"
+            (Right ("hello:uir/v1!", [0xFF]))
+            (decodeString (encodeString "hello:uir/v1!" ++ [0xFF]))
+
+  -- 15. Small-scope exhaustive differential + wire + rewrite search (5 * 5 * 2 * 4 = 200 cases!)
   searchCount <- runSmallScopeSearch [0, 1, -1, 42, 9223372036854775807] [0, 1, -1, 7, -9223372036854775808] [False, True] [0, 1, -5, 1000]
-  r72 <- assertEq "small-scope search 200/200 diff+wire+rewrite cases" 200 searchCount
+  r73 <- assertEq "small-scope search 200/200 diff+wire+rewrite cases" 200 searchCount
 
   Right [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17, r18, r19, r20,
-         r21, r22, r23, r24, r25, r26, r27, r28, r29, r30, r31, r32, r33, r34, r35, r36, r37, r38, r39, r40,
-         r41, r42, r43, r44, r45, r46, r47, r48, r49, r50, r51, r52, r53, r54, r55, r56, r57, r58, r59, r60,
-         r61, r62, r63, r64, r65, r66, r67, r68, r69, r70, r71, r72]
+         r21, r22, r23, r24, r25, r26, r27, r28, r29, r30, r31, r31b, r32, r33, r34, r35, r36, r37, r38, r39, r40,
+         r41, r42, r43, r44, r45, r46, r47, r48, r49, r50, r51, r51b, r52, r53, r54, r55, r56, r57, r58, r59, r60,
+         r61, r62, r63, r64, r65, r66, r67, r68, r69, r70, r71, r72a, r72b, r72c, r72d, r73]
+  where
+    checkLebCases : List (Nat, Nat) -> Either String String
+    checkLebCases [] = Right "PASS: compact LEB128 exact byte lengths & round-trips (0..2^21)"
+    checkLebCases ((n, expLen) :: rest) = do
+      let enc = encodeNat n
+      _ <- assertEq ("LEB128 len(" ++ show n ++ ")") expLen (length enc)
+      _ <- assertEq ("LEB128 rt(" ++ show n ++ ")") (Right (n, [0x42])) (decodeNat (enc ++ [0x42]))
+      checkLebCases rest
+
+    checkIntWireCases : List Integer -> Either String String
+    checkIntWireCases [] = Right "PASS: arbitrary-precision signed Integer wire round-trips"
+    checkIntWireCases (n :: rest) = do
+      _ <- assertEq ("int wire rt(" ++ show n ++ ")") (Right (n, [0x99])) (decodeInteger (encodeInteger n ++ [0x99]))
+      checkIntWireCases rest
 
 public export
 main : IO ()

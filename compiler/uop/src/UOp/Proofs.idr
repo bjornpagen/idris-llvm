@@ -597,10 +597,12 @@ swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h'
       swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) with (listGet k slots)
         swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Nothing = absurd eq
         swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just SlotVacated = absurd eq
-        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) with (listSet i (SlotVal vk) slots >>= listSet k (SlotVal vi))
+        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) with (listSet i (SlotVal vk) slots)
           swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Nothing = absurd eq
-          swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just slots' =
-            case eq of Refl => (Refl, Refl, Refl)
+          swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 with (listSet k (SlotVal vi) s1)
+            swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 | Nothing = absurd eq
+            swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 | Just slots' =
+              case eq of Refl => (Refl, Refl, Refl)
 
 ||| Self-swap `swapSlot h a i i` on any live non-vacated slot is a pure identity on `Heap`.
 public export
@@ -621,6 +623,154 @@ selfSwapIsIdentity h a i h' eq with (lookup a h.arrays)
         eqReflFalse : (n : Nat) -> (n == n) = False -> Void
         eqReflFalse Z p = absurd p
         eqReflFalse (S m) p = eqReflFalse m p
+
+-- Universal list-slot involution lemmas for `doubleSwapIsIdentity`
+
+mapConsJust : (x : a) -> (my : Maybe (List a)) -> (zs : List a) ->
+              map (x ::) my = Just zs ->
+              (ys : List a ** (my = Just ys, zs = x :: ys))
+mapConsJust _ Nothing  _ prf = absurd prf
+mapConsJust _ (Just ys) _ Refl = (ys ** (Refl, Refl))
+
+eqNatSymBool : (i, k : Nat) -> (i == k) = (k == i)
+eqNatSymBool Z Z = Refl
+eqNatSymBool Z (S _) = Refl
+eqNatSymBool (S _) Z = Refl
+eqNatSymBool (S i) (S k) = eqNatSymBool i k
+
+listGetSetSame : (i : Nat) -> (v : a) -> (xs, ys : List a) ->
+                 listSet i v xs = Just ys -> listGet i ys = Just v
+listGetSetSame _ _ [] _ prf = absurd prf
+listGetSetSame Z _ (_ :: _) _ Refl = Refl
+listGetSetSame (S i) v (x :: xs) ys prf =
+  let (ys' ** (eq1, eq2)) = mapConsJust x (listSet i v xs) ys prf
+  in rewrite eq2 in listGetSetSame i v xs ys' eq1
+
+listGetSetOther : (i, k : Nat) -> (i == k) = False -> (v : a) -> (xs, ys : List a) ->
+                  listSet i v xs = Just ys -> listGet k ys = listGet k xs
+listGetSetOther _ _ _ _ [] _ prf = absurd prf
+listGetSetOther Z Z neq _ (_ :: _) _ _ = absurd neq
+listGetSetOther Z (S k) _ _ (_ :: _) _ Refl = Refl
+listGetSetOther (S i) Z _ v (x :: xs) ys prf =
+  let (_ ** (_, eq2)) = mapConsJust x (listSet i v xs) ys prf
+  in rewrite eq2 in Refl
+listGetSetOther (S i) (S k) neq v (x :: xs) ys prf =
+  let (ys' ** (eq1, eq2)) = mapConsJust x (listSet i v xs) ys prf
+  in rewrite eq2 in listGetSetOther i k neq v xs ys' eq1
+
+listSetOwn : (i : Nat) -> (v : a) -> (xs : List a) ->
+             listGet i xs = Just v -> listSet i v xs = Just xs
+listSetOwn _ _ [] prf = absurd prf
+listSetOwn Z v (x :: xs) prf = case prf of Refl => Refl
+listSetOwn (S i) v (x :: xs) prf =
+  rewrite listSetOwn i v xs prf in Refl
+
+listSetSetSame : (i : Nat) -> (v1, v2 : a) -> (xs, ys : List a) ->
+                 listSet i v1 xs = Just ys -> listSet i v2 ys = listSet i v2 xs
+listSetSetSame _ _ _ [] _ prf = absurd prf
+listSetSetSame Z _ _ (_ :: _) _ Refl = Refl
+listSetSetSame (S i) v1 v2 (x :: xs) ys prf =
+  let (ys' ** (eq1, eq2)) = mapConsJust x (listSet i v1 xs) ys prf
+  in rewrite eq2 in rewrite listSetSetSame i v1 v2 xs ys' eq1 in Refl
+
+listSetSetComm : (i, k : Nat) -> (i == k) = False -> (v1, v2 : a) -> (xs, ys, zs : List a) ->
+                 listSet i v1 xs = Just ys -> listSet k v2 ys = Just zs ->
+                 (ys' : List a ** (listSet k v2 xs = Just ys', listSet i v1 ys' = Just zs))
+listSetSetComm _ _ _ _ _ [] _ _ p1 _ = absurd p1
+listSetSetComm Z Z neq _ _ (_ :: _) _ _ _ _ = absurd neq
+listSetSetComm Z (S k) _ v1 v2 (x :: xs) (v1 :: xs) zs Refl p2 =
+  let (t ** (eq1, eq2)) = mapConsJust v1 (listSet k v2 xs) zs p2
+  in (x :: t ** (rewrite eq1 in Refl, rewrite eq2 in Refl))
+listSetSetComm (S i) Z _ v1 v2 (x :: xs) ys zs p1 p2 =
+  let (t ** (eq1, eq2)) = mapConsJust x (listSet i v1 xs) ys p1
+  in case eq2 of
+       Refl => case p2 of
+         Refl => (v2 :: xs ** (Refl, rewrite eq1 in Refl))
+listSetSetComm (S i) (S k) neq v1 v2 (x :: xs) ys zs p1 p2 =
+  let (ys' ** (eq1, eq2)) = mapConsJust x (listSet i v1 xs) ys p1
+  in case eq2 of
+       Refl =>
+         let (zs' ** (eq3, eq4)) = mapConsJust x (listSet k v2 ys') zs p2
+             (mid ** (eq5, eq6)) = listSetSetComm i k neq v1 v2 xs ys' zs' eq1 eq3
+         in (x :: mid ** (rewrite eq5 in Refl, rewrite eq6 in rewrite eq4 in Refl))
+
+swapSlotsInvolution : (i, k : Nat) -> (i == k) = False -> (vi, vk : a) ->
+                      (slots, s1, s2 : List a) ->
+                      listGet i slots = Just vi -> listGet k slots = Just vk ->
+                      listSet i vk slots = Just s1 -> listSet k vi s1 = Just s2 ->
+                      (listGet i s2 = Just vk,
+                       listGet k s2 = Just vi,
+                       (t1 : List a ** (listSet i vi s2 = Just t1, listSet k vk t1 = Just slots)))
+swapSlotsInvolution i k neq vi vk slots s1 s2 getI getK setI setK =
+  let (t1 ** (setKOrig, setIT1)) = listSetSetComm i k neq vk vi slots s1 s2 setI setK
+  in let neqRev : ((k == i) = False)
+         neqRev = rewrite eqNatSymBool k i in neq
+         getIS1 : (listGet i s1 = Just vk)
+         getIS1 = listGetSetSame i vk slots s1 setI
+         getIS2 : (listGet i s2 = Just vk)
+         getIS2 = rewrite listGetSetOther k i neqRev vi s1 s2 setK in getIS1
+         getKS2 : (listGet k s2 = Just vi)
+         getKS2 = listGetSetSame k vi s1 s2 setK
+         getIT1 : (listGet i t1 = Just vi)
+         getIT1 = rewrite listGetSetOther k i neqRev vi slots t1 setKOrig in getI
+         setIS2 : (listSet i vi s2 = Just t1)
+         setIS2 = rewrite listSetSetSame i vk vi t1 s2 setIT1 in listSetOwn i vi t1 getIT1
+         setKT1 : (listSet k vk t1 = Just slots)
+         setKT1 = rewrite listSetSetSame k vi vk slots t1 setKOrig in listSetOwn k vk slots getK
+     in (getIS2, getKS2, (t1 ** (setIS2, setKT1)))
+
+||| Universal double-swap involution theorem: swapping indices `(i, k)` twice on
+||| any live array restores the exact array state with 0 allocs and 0 RC ops.
+public export
+doubleSwapIsIdentity :
+  (h : Heap) -> (a : Addr) -> (i, k : Nat) -> (h1, h2 : Heap) ->
+  swapSlot h a i k = Right h1 ->
+  swapSlot h1 a i k = Right h2 ->
+  lookup a h2.arrays = lookup a h.arrays
+doubleSwapIsIdentity (MkHeap na cs as hs ms fr tr live made rcOps) a i k h1 h2 eq1 eq2
+    with (lookup a as) proof lkA
+  _ | Nothing = absurd eq1
+  _ | Just ArrDead = absurd eq1
+  _ | Just (ArrLive rc slots) with (i == k) proof eqik
+    _ | True with (listGet i slots) proof getIT
+      _ | Nothing = absurd eq1
+      _ | Just SlotVacated = absurd eq1
+      _ | Just (SlotVal _) =
+        case eq1 of
+          Refl =>
+            let step2 : (swapSlot (MkHeap na cs as hs ms fr tr live made rcOps) a i k = Right (MkHeap na cs as hs ms fr tr live made rcOps))
+                step2 = rewrite lkA in rewrite eqik in rewrite getIT in Refl
+                h2Eq : (h2 = MkHeap na cs as hs ms fr tr live made rcOps)
+                h2Eq = case trans (sym eq2) step2 of Refl => Refl
+            in rewrite h2Eq in lkA
+    _ | False with (listGet i slots) proof getI
+      _ | Nothing with (listGet k slots)
+        _ | Nothing = absurd eq1
+        _ | Just SlotVacated = absurd eq1
+        _ | Just (SlotVal _) = absurd eq1
+      _ | Just SlotVacated = absurd eq1
+      _ | Just (SlotVal vi) with (listGet k slots) proof getK
+        _ | Nothing = absurd eq1
+        _ | Just SlotVacated = absurd eq1
+        _ | Just (SlotVal vk) with (listSet i (SlotVal vk) slots) proof setI
+          _ | Nothing = absurd eq1
+          _ | Just s1 with (listSet k (SlotVal vi) s1) proof setK
+            _ | Nothing = absurd eq1
+            _ | Just s2 =
+              case eq1 of
+                Refl =>
+                  let (getIS2, getKS2, (t1 ** (setIS2, setKT1))) =
+                        swapSlotsInvolution i k eqik (SlotVal vi) (SlotVal vk) slots s1 s2 getI getK setI setK
+                  in let lk1 : (lookup a (setAssoc a (ArrLive rc s2) as) = Just (ArrLive rc s2))
+                         lk1 = lookupSetAssocSame a (ArrLive rc s2) as
+                         step2 : (swapSlot (MkHeap na cs (setAssoc a (ArrLive rc s2) as) hs ms fr tr live made rcOps) a i k
+                                    = Right (MkHeap na cs (setAssoc a (ArrLive rc slots) (setAssoc a (ArrLive rc s2) as)) hs ms fr tr live made rcOps))
+                         step2 = rewrite lk1 in rewrite eqik in rewrite getIS2 in rewrite getKS2 in rewrite setIS2 in rewrite setKT1 in Refl
+                         h2Eq : (h2 = MkHeap na cs (setAssoc a (ArrLive rc slots) (setAssoc a (ArrLive rc s2) as)) hs ms fr tr live made rcOps)
+                         h2Eq = case trans (sym eq2) step2 of Refl => Refl
+                     in rewrite h2Eq in
+                        rewrite lookupSetAssocSame a (ArrLive rc slots) (setAssoc a (ArrLive rc s2) as) in
+                        Refl
 
 ||| `exchangeSlot` performs 0 allocations, 0 hidden releases, and 0 RC ops.
 public export

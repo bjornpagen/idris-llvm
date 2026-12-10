@@ -6,6 +6,7 @@ module UOp.Rewrite
 
 import Data.List
 import Data.Vect
+import Decidable.Equality
 import UOp.Bits
 import UOp.Effects
 import UOp.Eval
@@ -17,6 +18,12 @@ import UOp.Types
 
 %default total
 
+||| Definitional `Maybe` bind so rewrite proofs reduce without monad indirection.
+public export
+bindM : Maybe a -> (a -> Maybe b) -> Maybe b
+bindM Nothing  _ = Nothing
+bindM (Just x) f = f x
+
 ||| Remove the head variable `Here` from a `Var (u :: ctx) t` if unused.
 public export
 strengthenVar : Var (u :: ctx) t -> Maybe (Var ctx t)
@@ -26,60 +33,48 @@ strengthenVar (There v) = Just v
 public export
 strengthenAllVars : AllVars (u :: ctx) ts -> Maybe (AllVars ctx ts)
 strengthenAllVars NilV = Just NilV
-strengthenAllVars (ConsV v vs) = do
-  v'  <- strengthenVar v
-  vs' <- strengthenAllVars vs
-  Just (ConsV v' vs')
+strengthenAllVars (ConsV v vs) =
+  bindM (strengthenVar v) (\v' =>
+  bindM (strengthenAllVars vs) (\vs' => Just (ConsV v' vs')))
 
 public export
 strengthenVectVars : Vect n (Var (u :: ctx) t) -> Maybe (Vect n (Var ctx t))
 strengthenVectVars [] = Just []
-strengthenVectVars (v :: vs) = do
-  v'  <- strengthenVar v
-  vs' <- strengthenVectVars vs
-  Just (v' :: vs')
+strengthenVectVars (v :: vs) =
+  bindM (strengthenVar v) (\v' =>
+  bindM (strengthenVectVars vs) (\vs' => Just (v' :: vs')))
 
 public export
 strengthenPure : PureExpr tenv (u :: ctx) t -> Maybe (PureExpr tenv ctx t)
 strengthenPure (EConst c) = Just (EConst c)
-strengthenPure (EAluUnary op v r {tyOk}) = do
-  v' <- strengthenVar v
-  Just (EAluUnary op v' r {tyOk})
-strengthenPure (EAluBin op v1 v2 r {tyOk}) = do
-  v1' <- strengthenVar v1
-  v2' <- strengthenVar v2
-  Just (EAluBin op v1' v2' r {tyOk})
-strengthenPure (EAluDiv op a v1 (MkWitness v2) {tyOk}) = do
-  v1' <- strengthenVar v1
-  v2' <- strengthenVar v2
-  Just (EAluDiv op a v1' (MkWitness v2') {tyOk})
-strengthenPure (ECast cop v r {tyOk}) = do
-  v' <- strengthenVar v
-  Just (ECast cop v' r {tyOk})
-strengthenPure (EWhere a vc vt vf) = do
-  vc' <- strengthenVar vc
-  vt' <- strengthenVar vt
-  vf' <- strengthenVar vf
-  Just (EWhere a vc' vt' vf')
-strengthenPure (EFieldVal sid cid fidx fty {ok} v) = do
-  v' <- strengthenVar v
-  Just (EFieldVal sid cid fidx fty {ok} v')
-strengthenPure (ETag v) = do
-  v' <- strengthenVar v
-  Just (ETag v')
-strengthenPure (EArrayIndex a arr idxs) = do
-  arr'  <- strengthenVar arr
-  idxs' <- strengthenVectVars idxs
-  Just (EArrayIndex a arr' idxs')
-strengthenPure (EArrayView a arr rk off exts strs) = do
-  arr'  <- strengthenVar arr
-  off'  <- strengthenVar off
-  exts' <- strengthenVectVars exts
-  strs' <- strengthenVectVars strs
-  Just (EArrayView a arr' rk off' exts' strs')
-strengthenPure (EExtPure sym {ok} args) = do
-  args' <- strengthenAllVars args
-  Just (EExtPure sym {ok} args')
+strengthenPure (EAluUnary op v r {tyOk}) =
+  bindM (strengthenVar v) (\v' => Just (EAluUnary op v' r {tyOk}))
+strengthenPure (EAluBin op v1 v2 r {tyOk}) =
+  bindM (strengthenVar v1) (\v1' =>
+  bindM (strengthenVar v2) (\v2' => Just (EAluBin op v1' v2' r {tyOk})))
+strengthenPure (EAluDiv op a v1 (MkWitness v2) {tyOk}) =
+  bindM (strengthenVar v1) (\v1' =>
+  bindM (strengthenVar v2) (\v2' => Just (EAluDiv op a v1' (MkWitness v2') {tyOk})))
+strengthenPure (ECast cop v r {tyOk}) =
+  bindM (strengthenVar v) (\v' => Just (ECast cop v' r {tyOk}))
+strengthenPure (EWhere a vc vt vf) =
+  bindM (strengthenVar vc) (\vc' =>
+  bindM (strengthenVar vt) (\vt' =>
+  bindM (strengthenVar vf) (\vf' => Just (EWhere a vc' vt' vf'))))
+strengthenPure (EFieldVal sid cid fidx fty {ok} v) =
+  bindM (strengthenVar v) (\v' => Just (EFieldVal sid cid fidx fty {ok} v'))
+strengthenPure (ETag v) =
+  bindM (strengthenVar v) (\v' => Just (ETag v'))
+strengthenPure (EArrayIndex a arr idxs) =
+  bindM (strengthenVar arr) (\arr' =>
+  bindM (strengthenVectVars idxs) (\idxs' => Just (EArrayIndex a arr' idxs')))
+strengthenPure (EArrayView a arr rk off exts strs) =
+  bindM (strengthenVar arr) (\arr' =>
+  bindM (strengthenVar off) (\off' =>
+  bindM (strengthenVectVars exts) (\exts' =>
+  bindM (strengthenVectVars strs) (\strs' => Just (EArrayView a arr' rk off' exts' strs')))))
+strengthenPure (EExtPure sym {ok} args) =
+  bindM (strengthenAllVars args) (\args' => Just (EExtPure sym {ok} args'))
 
 ||| Compute the runtime `Ty` of any `PureExpr` directly from its syntax.
 public export
@@ -122,38 +117,44 @@ lookupKnown : KnownConst ctx -> Var ctx t -> Maybe ConstVal
 lookupKnown (KCCons mc _) Here      = mc
 lookupKnown (KCCons _ ks) (There v) = lookupKnown ks v
 
-||| Fold `EAluUnary`, `EAluBin`, `ECast`, and `EWhere` when operands are known constants.
+||| Convert a canonical runtime scalar value back into a `ConstVal`, requiring
+||| an exact bitmask witness on integers so `constToVal` is a provable left-inverse.
+public export
+valToConst : Val -> Maybe ConstVal
+valToConst (VBits w s n) =
+  case decEq (maskBits w n) n of
+    Yes _ => Just (CBits w s n)
+    No  _ => Nothing
+valToConst (VBool b)   = Just (CBool b)
+valToConst (VChar ch)  = Just (CChar ch)
+valToConst (VBig n)    = Just (CBig n)
+valToConst (VF64 bits) = Just (CF64 bits)
+valToConst _           = Nothing
+
+public export
+rightValToConst : Either MachineFault Val -> Maybe ConstVal
+rightValToConst (Right v) = valToConst v
+rightValToConst (Left _)  = Nothing
+
+||| Fold `EAluUnary`, `EAluBin`, `EAluDiv`, `ECast`, and `EWhere` when operands are known constants.
 public export
 constFoldExpr : KnownConst ctx -> PureExpr tenv ctx t -> Maybe ConstVal
 constFoldExpr _ (EConst c) = Just c
-constFoldExpr kc (EAluUnary op v _) = do
-  c <- lookupKnown kc v
-  case evalAlu op [constToVal c] of
-    Right (VBits w s n) => Just (CBits w s n)
-    Right (VBool b)     => Just (CBool b)
-    Right (VChar ch)    => Just (CChar ch)
-    Right (VF64 bits)   => Just (CF64 bits)
-    _                   => Nothing
-constFoldExpr kc (EAluBin op v1 v2 _) = do
-  c1 <- lookupKnown kc v1
-  c2 <- lookupKnown kc v2
-  case evalAlu op [constToVal c1, constToVal c2] of
-    Right (VBits w s n) => Just (CBits w s n)
-    Right (VBool b)     => Just (CBool b)
-    Right (VF64 bits)   => Just (CF64 bits)
-    _                   => Nothing
-constFoldExpr kc (ECast cop v resTy) = do
-  c <- lookupKnown kc v
-  case evalCast cop resTy (constToVal c) of
-    Right (VBits w s n) => Just (CBits w s n)
-    Right (VChar ch)    => Just (CChar ch)
-    Right (VBig n)      => Just (CBig n)
-    Right (VF64 bits)   => Just (CF64 bits)
-    _                   => Nothing
-constFoldExpr kc (EWhere _ vc vt vf) = do
-  CBool b <- lookupKnown kc vc
-    | _ => Nothing
-  if b then lookupKnown kc vt else lookupKnown kc vf
+constFoldExpr kc (EAluUnary op v _) =
+  bindM (lookupKnown kc v) (\c => rightValToConst (evalAlu op [constToVal c]))
+constFoldExpr kc (EAluBin op v1 v2 _) =
+  bindM (lookupKnown kc v1) (\c1 =>
+  bindM (lookupKnown kc v2) (\c2 => rightValToConst (evalAlu op [constToVal c1, constToVal c2])))
+constFoldExpr kc (EAluDiv op _ v1 (MkWitness v2)) =
+  bindM (lookupKnown kc v1) (\c1 =>
+  bindM (lookupKnown kc v2) (\c2 => rightValToConst (evalAlu op [constToVal c1, constToVal c2])))
+constFoldExpr kc (ECast cop v resTy) =
+  bindM (lookupKnown kc v) (\c => rightValToConst (evalCast cop resTy (constToVal c)))
+constFoldExpr kc (EWhere _ vc vt vf) =
+  bindM (lookupKnown kc vc) (\c =>
+    case c of
+      CBool b => if b then lookupKnown kc vt else lookupKnown kc vf
+      _       => Nothing)
 constFoldExpr _ _ = Nothing
 
 ||| Rewrite a pure expression via constant folding using `decEqTy` + `pureExprTyExact`

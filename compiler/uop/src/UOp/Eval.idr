@@ -349,9 +349,12 @@ swapSlot h a i k =
       else
         case (listGet i slots, listGet k slots) of
           (Just (SlotVal vi), Just (SlotVal vk)) =>
-            case listSet i (SlotVal vk) slots >>= listSet k (SlotVal vi) of
-              Nothing => Left (FaultOutOfBounds a (cast k))
-              Just slots' => Right ({ arrays := setAssoc a (ArrLive rc slots') h.arrays } h)
+            case listSet i (SlotVal vk) slots of
+              Nothing => Left (FaultOutOfBounds a (cast i))
+              Just s1 =>
+                case listSet k (SlotVal vi) s1 of
+                  Nothing => Left (FaultOutOfBounds a (cast k))
+                  Just slots' => Right ({ arrays := setAssoc a (ArrLive rc slots') h.arrays } h)
           (Just SlotVacated, _) => Left (FaultVacatedSlotRead a i)
           (_, Just SlotVacated) => Left (FaultVacatedSlotRead a k)
           _ => Left (FaultOutOfBounds a (cast i))
@@ -1469,6 +1472,19 @@ runFn fuel prog fg args h = evalRegion fuel prog fg fg.root args [] h
 -- Independent Direct Evaluator on Intrinsically Typed `PureExpr` & `Region`
 -- Never touches `Arena` or `ScopedTable`; serves as ground truth for lowering soundness!
 
+public export
+evalWhereVal : Val -> Val -> Val -> Either MachineFault Val
+evalWhereVal (VBool b) vt vf = Right (if b then vt else vf)
+evalWhereVal _ _ _           = Left (FaultTypeError "where condition not bool")
+
+public export
+evalExtPureVal : String -> List Val -> Heap -> Either MachineFault Val
+evalExtPureVal nm vs h =
+  case evalExt nm vs h of
+    Left f => Left f
+    Right (Left _) => Left (FaultTypeError "pure ext exited")
+    Right (Right (v, _)) => Right v
+
 ||| Direct pure evaluation over `PureExpr`. Its type signature proves pure
 ||| expressions are strictly read-only on `Heap` (zero heap mutation possible).
 public export
@@ -1479,9 +1495,7 @@ evalPureTyped (EAluBin op v1 v2 _) env _ = evalAlu op [lookupVar env v1, lookupV
 evalPureTyped (EAluDiv op _ v1 (MkWitness v2)) env _ = evalAlu op [lookupVar env v1, lookupVar env v2]
 evalPureTyped (ECast cop v resTy) env _ = evalCast cop resTy (lookupVar env v)
 evalPureTyped (EWhere _ vc vt vf) env _ =
-  case lookupVar env vc of
-    VBool b => Right (if b then lookupVar env vt else lookupVar env vf)
-    _       => Left (FaultTypeError "where condition not bool")
+  evalWhereVal (lookupVar env vc) (lookupVar env vt) (lookupVar env vf)
 evalPureTyped (EFieldVal _ _ fidx _ v) env h = evalFieldVal fidx (lookupVar env v) h
 evalPureTyped (ETag v) env h = evalTagVal (lookupVar env v) h
 evalPureTyped (EArrayIndex _ arr idxs) env h =
@@ -1489,10 +1503,7 @@ evalPureTyped (EArrayIndex _ arr idxs) env h =
 evalPureTyped (EArrayView _ arr _ off exts strs) env _ =
   evalArrayViewVal (lookupVar env arr) (lookupVar env off) (lookupVectVars env exts) (lookupVectVars env strs)
 evalPureTyped (EExtPure sym args) env h =
-  case evalExt sym.name (lookupAllVars env args) h of
-    Left f => Left f
-    Right (Left _) => Left (FaultTypeError "pure ext exited")
-    Right (Right (v, _)) => Right v
+  evalExtPureVal sym.name (lookupAllVars env args) h
 
 ||| Total conversion from `AllVars` into a length-indexed `Env` (zero `Maybe`).
 public export
@@ -1537,300 +1548,403 @@ evalBufTarget env (BufIOArray b i) = (lookupVar env b, Just (lookupVar env i))
 evalBufTarget env (BufIORef r)     = (lookupVar env r, Nothing)
 evalBufTarget env (BufBytes b i)   = (lookupVar env b, Just (lookupVar env i))
 
+public export
+data TypedClosure : (0 tenv : TypeEnv) -> (0 sigs : List FnSig) -> (ph : Phase) -> Type where
+  MkTypedClosure : (argTys : List Ty) -> (capTys : List Ty) -> (resTy : Ty) ->
+                   Region tenv sigs ph [] [] (argTys ++ capTys) resTy ->
+                   TypedClosure tenv sigs ph
+
+public export
+data TypedMemo : (0 tenv : TypeEnv) -> (0 sigs : List FnSig) -> (ph : Phase) -> Type where
+  MkTypedMemo : (capTys : List Ty) -> (resTy : Ty) ->
+                Region tenv sigs ph [] [] capTys resTy ->
+                TypedMemo tenv sigs ph
+
+public export
+record TypedStore (0 tenv : TypeEnv) (0 sigs : List FnSig) (ph : Phase) where
+  constructor MkTypedStore
+  nextBodyId : Nat
+  closures   : List (Nat, TypedClosure tenv sigs ph)
+  memos      : List (Nat, TypedMemo tenv sigs ph)
+
+public export
+emptyTypedStore : TypedStore tenv sigs ph
+emptyTypedStore = MkTypedStore 1 [] []
+
 mutual
-  evalJoinJump : Nat -> JoinEnv tenv sigs ph js retT -> JoinVar js ps -> Env ps Val -> Heap -> EvalOutcome
-  evalJoinJump fuel (JECons oj ol oc body _) JHere argEnv h =
-    evalRegionTyped fuel oj ol (appendEnv argEnv oc) body h
-  evalJoinJump fuel (JECons _ _ _ _ rest) (JThere jv) argEnv h =
-    evalJoinJump fuel rest jv argEnv h
+  evalJoinJump : Nat -> TypedStore tenv sigs ph ->
+                 JoinEnv tenv sigs ph js retT -> JoinVar js ps -> Env ps Val -> Heap ->
+                 (EvalOutcome, TypedStore tenv sigs ph)
+  evalJoinJump fuel st (JECons oj ol oc body _) JHere argEnv h =
+    evalRegionTypedS fuel st oj ol (appendEnv argEnv oc) body h
+  evalJoinJump fuel st (JECons _ _ _ _ rest) (JThere jv) argEnv h =
+    evalJoinJump fuel st rest jv argEnv h
 
-  evalLoopJump : Nat -> LoopEnv tenv sigs ph ls retT -> LoopVar ls ps -> Env ps Val -> Heap -> EvalOutcome
-  evalLoopJump fuel (LECons oj ol oc body rest) LHere argEnv h =
-    let selfLE = LECons oj ol oc body rest
-    in evalRegionTyped fuel oj (LECons oj ol oc body ol) (appendEnv argEnv oc) body h
-  evalLoopJump fuel (LECons _ _ _ _ rest) (LThere lv) argEnv h =
-    evalLoopJump fuel rest lv argEnv h
+  evalLoopJump : Nat -> TypedStore tenv sigs ph ->
+                 LoopEnv tenv sigs ph ls retT -> LoopVar ls ps -> Env ps Val -> Heap ->
+                 (EvalOutcome, TypedStore tenv sigs ph)
+  evalLoopJump fuel st (LECons oj ol oc body rest) LHere argEnv h =
+    evalRegionTypedS fuel st oj (LECons oj ol oc body ol) (appendEnv argEnv oc) body h
+  evalLoopJump fuel st (LECons _ _ _ _ rest) (LThere lv) argEnv h =
+    evalLoopJump fuel st rest lv argEnv h
 
-  evalBuildTyped : Nat -> Nat -> Nat -> Env ctx Val ->
+  evalBuildTyped : Nat -> TypedStore tenv sigs ph -> Nat -> Nat -> Env ctx Val ->
                    Region tenv sigs ph [] [] (TInt W64 Signed :: ctx) elemTy ->
-                   Heap -> List Val -> Either MachineFault (List Val, Heap)
-  evalBuildTyped Z _ _ _ _ _ _ = Left FaultOutOfFuel
-  evalBuildTyped (S fuel) cur n env body h accRev =
-    if cur >= n then Right (reverse accRev, h)
-    else case evalRegionTyped fuel JENil LENil (ECons (VBits W64 Signed (maskBits W64 (cast cur))) env) body h of
-      OutReturned v h1 => evalBuildTyped fuel (S cur) n env body h1 (v :: accRev)
-      OutFault f _ => Left f
-      OutCrashed c _ _ => Left (FaultTypeError ("crash in array_build: " ++ show c))
-      OutExited _ _ => Left (FaultTypeError "exit in array_build")
+                   Heap -> List Val -> Either MachineFault (List Val, Heap, TypedStore tenv sigs ph)
+  evalBuildTyped Z _ _ _ _ _ _ _ = Left FaultOutOfFuel
+  evalBuildTyped (S fuel) st cur n env body h accRev =
+    if cur >= n then Right (reverse accRev, h, st)
+    else case evalRegionTypedS fuel st JENil LENil (ECons (VBits W64 Signed (maskBits W64 (cast cur))) env) body h of
+      (OutReturned v h1, st1) => evalBuildTyped fuel st1 (S cur) n env body h1 (v :: accRev)
+      (OutFault f _, _) => Left f
+      (OutCrashed c _ _, _) => Left (FaultTypeError ("crash in array_build: " ++ show c))
+      (OutExited _ _, _) => Left (FaultTypeError "exit in array_build")
 
-  evalRangeTyped : Nat -> Nat -> Nat -> Env ctx Val ->
+  evalRangeTyped : Nat -> TypedStore tenv sigs ph -> Nat -> Nat -> Env ctx Val ->
                    Region tenv sigs ph [] [] (TInt W64 Signed :: ctx) TUnit ->
-                   Heap -> Either MachineFault Heap
-  evalRangeTyped Z _ _ _ _ _ = Left FaultOutOfFuel
-  evalRangeTyped (S fuel) cur n env body h =
-    if cur >= n then Right h
-    else case evalRegionTyped fuel JENil LENil (ECons (VBits W64 Signed (maskBits W64 (cast cur))) env) body h of
-      OutReturned _ h1 => evalRangeTyped fuel (S cur) n env body h1
-      OutFault f _ => Left f
-      OutCrashed c _ _ => Left (FaultTypeError ("crash in range: " ++ show c))
-      OutExited _ _ => Left (FaultTypeError "exit in range")
+                   Heap -> Either MachineFault (Heap, TypedStore tenv sigs ph)
+  evalRangeTyped Z _ _ _ _ _ _ = Left FaultOutOfFuel
+  evalRangeTyped (S fuel) st cur n env body h =
+    if cur >= n then Right (h, st)
+    else case evalRegionTypedS fuel st JENil LENil (ECons (VBits W64 Signed (maskBits W64 (cast cur))) env) body h of
+      (OutReturned _ h1, st1) => evalRangeTyped fuel st1 (S cur) n env body h1
+      (OutFault f _, _) => Left f
+      (OutCrashed c _ _, _) => Left (FaultTypeError ("crash in range: " ++ show c))
+      (OutExited _ _, _) => Left (FaultTypeError "exit in range")
 
-  evalReduceTyped : Nat -> AcOp -> Nat -> Nat -> Val -> Env ctx Val ->
+  evalReduceTyped : Nat -> TypedStore tenv sigs ph -> AcOp -> Nat -> Nat -> Val -> Env ctx Val ->
                     Region tenv sigs ph [] [] (TInt W64 Signed :: ctx) accTy ->
-                    Heap -> Either MachineFault (Val, Heap)
-  evalReduceTyped Z _ _ _ _ _ _ _ = Left FaultOutOfFuel
-  evalReduceTyped (S fuel) acOp cur n acc env body h =
-    if cur >= n then Right (acc, h)
-    else case evalRegionTyped fuel JENil LENil (ECons (VBits W64 Signed (maskBits W64 (cast cur))) env) body h of
-      OutReturned v h1 =>
+                    Heap -> Either MachineFault (Val, Heap, TypedStore tenv sigs ph)
+  evalReduceTyped Z _ _ _ _ _ _ _ _ = Left FaultOutOfFuel
+  evalReduceTyped (S fuel) st acOp cur n acc env body h =
+    if cur >= n then Right (acc, h, st)
+    else case evalRegionTypedS fuel st JENil LENil (ECons (VBits W64 Signed (maskBits W64 (cast cur))) env) body h of
+      (OutReturned v h1, st1) =>
         case evalAcOp acOp acc v of
           Left f => Left f
-          Right acc' => evalReduceTyped fuel acOp (S cur) n acc' env body h1
-      OutFault f _ => Left f
-      OutCrashed c _ _ => Left (FaultTypeError ("crash in reduce: " ++ show c))
-      OutExited _ _ => Left (FaultTypeError "exit in reduce")
+          Right acc' => evalReduceTyped fuel st1 acOp (S cur) n acc' env body h1
+      (OutFault f _, _) => Left f
+      (OutCrashed c _ _, _) => Left (FaultTypeError ("crash in reduce: " ++ show c))
+      (OutExited _ _, _) => Left (FaultTypeError "exit in reduce")
 
-  ||| Direct total evaluation of intrinsically typed `Region` (independent of `Arena`).
   public export
-  evalRegionTyped : Nat ->
-                    JoinEnv tenv sigs ph joins retT ->
-                    LoopEnv tenv sigs ph loops retT ->
-                    Env ctx Val ->
-                    Region tenv sigs ph joins loops ctx retT ->
-                    Heap -> EvalOutcome
-  evalRegionTyped Z _ _ _ _ h = OutFault FaultOutOfFuel h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SPure e k) h =
+  evalRegionTypedS : Nat -> TypedStore tenv sigs ph ->
+                     JoinEnv tenv sigs ph joins retT ->
+                     LoopEnv tenv sigs ph loops retT ->
+                     Env ctx Val ->
+                     Region tenv sigs ph joins loops ctx retT ->
+                     Heap -> (EvalOutcome, TypedStore tenv sigs ph)
+  evalRegionTypedS Z st _ _ _ _ h = (OutFault FaultOutOfFuel h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SPure e k) h =
     case evalPureTyped e vEnv h of
-      Left f  => OutFault f h
-      Right v => evalRegionTyped fuel jEnv lEnv (ECons v vEnv) k h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SGuard g cause loc _ _ v extras k) h =
+      Left f  => (OutFault f h, st)
+      Right v => evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) k h
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SGuard g cause loc _ _ v extras k) h =
     let vs = lookupVar vEnv v :: lookupAllVars vEnv extras
     in case checkGuardVal g vs of
-      Left f => OutFault f h
-      Right True => evalRegionTyped fuel jEnv lEnv (ECons (lookupVar vEnv v) vEnv) (k (MkWitness Here)) h
+      Left f => (OutFault f h, st)
+      Right True => evalRegionTypedS fuel st jEnv lEnv (ECons (lookupVar vEnv v) vEnv) (k (MkWitness Here)) h
       Right False =>
         let hC = { traceRev := EvCrash cause loc :: h.traceRev } h
-        in OutCrashed cause loc hC
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SJoin _ jBody cont) h =
-    evalRegionTyped fuel (JECons jEnv lEnv vEnv jBody jEnv) lEnv vEnv cont h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SLoop _ inits body) h =
+        in (OutCrashed cause loc hC, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SJoin _ jBody cont) h =
+    evalRegionTypedS fuel st (JECons jEnv lEnv vEnv jBody jEnv) lEnv vEnv cont h
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SLoop _ inits body) h =
     let argEnv = allVarsToEnv vEnv inits
         lEnv'  = LECons jEnv lEnv vEnv body lEnv
-    in evalRegionTyped fuel jEnv lEnv' (appendEnv argEnv vEnv) body h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SExtCall sym args k) h =
+    in evalRegionTypedS fuel st jEnv lEnv' (appendEnv argEnv vEnv) body h
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SExtCall sym args k) h =
     case evalExt sym.name (lookupAllVars vEnv args) h of
-      Left f => OutFault f h
-      Right (Left code) => OutExited code ({ traceRev := EvExit code :: h.traceRev } h)
-      Right (Right (v, h1)) => evalRegionTyped fuel jEnv lEnv (ECons v vEnv) k h1
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SCon sid cid _ finits k) h =
+      Left f => (OutFault f h, st)
+      Right (Left code) => (OutExited code ({ traceRev := EvExit code :: h.traceRev } h), st)
+      Right (Right (v, h1)) => evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) k h1
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SCon sid cid _ finits k) h =
     let inits = lookupFieldInits vEnv finits
         hmask = holeMaskOf 0 finits
         (fields, h1) = expandConFields hmask 0 inits h
         (a, h2) = allocCell sid cid fields h1
-    in evalRegionTyped fuel jEnv lEnv (ECons (VCell a) vEnv) k h2
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SHoleRoot _ k) h =
+    in evalRegionTypedS fuel st jEnv lEnv (ECons (VCell a) vEnv) k h2
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SHoleRoot _ k) h =
     let (ha, h1) = allocHole h
-    in evalRegionTyped fuel jEnv lEnv (ECons (VHole ha) vEnv) k h1
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SHoleField _ _ fidx _ cell k) h =
+    in evalRegionTypedS fuel st jEnv lEnv (ECons (VHole ha) vEnv) k h1
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SHoleField _ _ fidx _ cell k) h =
     case lookupVar vEnv cell of
       VCell a =>
         case lookup a h.cells of
           Just (CellLive _ _ _ fs) =>
             case listGet fidx fs of
-              Just (VHole ha) => evalRegionTyped fuel jEnv lEnv (ECons (VHole ha) vEnv) k h
-              _ => OutFault (FaultTypeError "hole.field not a hole") h
-          _ => OutFault (FaultUseAfterFree a) h
-      _ => OutFault (FaultTypeError "hole.field expects cell") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SHoleFill hp val k) h =
+              Just (VHole ha) => evalRegionTypedS fuel st jEnv lEnv (ECons (VHole ha) vEnv) k h
+              _ => (OutFault (FaultTypeError "hole.field not a hole") h, st)
+          _ => (OutFault (FaultUseAfterFree a) h, st)
+      _ => (OutFault (FaultTypeError "hole.field expects cell") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SHoleFill hp val k) h =
     case lookupVar vEnv hp of
       VHole ha =>
         case fillHole ha (lookupVar vEnv val) h of
-          Left f => OutFault f h
-          Right h1 => evalRegionTyped fuel jEnv lEnv vEnv k h1
-      _ => OutFault (FaultTypeError "hole.fill expects hole") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SHoleTake _ hp k) h =
+          Left f => (OutFault f h, st)
+          Right h1 => evalRegionTypedS fuel st jEnv lEnv vEnv k h1
+      _ => (OutFault (FaultTypeError "hole.fill expects hole") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SHoleTake _ hp k) h =
     case lookupVar vEnv hp of
       VHole ha =>
         case takeHole ha h of
-          Left f => OutFault f h
-          Right (v, h1) => evalRegionTyped fuel jEnv lEnv (ECons v vEnv) k h1
-      _ => OutFault (FaultTypeError "hole.take expects hole") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SArrayBuild (S Z) _ [extV] body k) h =
+          Left f => (OutFault f h, st)
+          Right (v, h1) => evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) k h1
+      _ => (OutFault (FaultTypeError "hole.take expects hole") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SLambda _ capTys argTys resTy caps body k) h =
+    let lamId = st.nextBodyId
+        st1 = { nextBodyId := S lamId
+              , closures := (lamId, MkTypedClosure argTys capTys resTy body) :: st.closures
+              } st
+        capVals = lookupAllVars vEnv caps
+    in evalRegionTypedS fuel st1 jEnv lEnv (ECons (VClosure lamId capVals) vEnv) k h
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SApply closV _ _ args k) h =
+    case lookupVar vEnv closV of
+      VClosure lamId caps =>
+        case lookup lamId st.closures of
+          Nothing => (OutFault (FaultMissingEntity ("clos@" ++ show lamId)) h, st)
+          Just (MkTypedClosure argTys capTys _ body) =>
+            case listToEnv (argTys ++ capTys) (lookupAllVars vEnv args ++ caps) of
+              Left f => (OutFault f h, st)
+              Right envBody =>
+                case evalRegionTypedS fuel st JENil LENil envBody body h of
+                  (OutReturned v h1, st1) => evalRegionTypedS fuel st1 jEnv lEnv (ECons v vEnv) k h1
+                  other => other
+      _ => (OutFault (FaultTypeError "apply expects closure") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SMemoDelay resTy _ capTys caps body k) h =
+    let mid = st.nextBodyId
+        st1 = { nextBodyId := S mid
+              , memos := (mid, MkTypedMemo capTys resTy body) :: st.memos
+              } st
+        a = h.nextAddr
+        h1 = { nextAddr := S a
+             , memos := (a, MemoUneval mid (lookupAllVars vEnv caps)) :: h.memos
+             , liveAllocCount := S h.liveAllocCount
+             , allocsMade := S h.allocsMade
+             } h
+    in evalRegionTypedS fuel st1 jEnv lEnv (ECons (VMemo a) vEnv) k h1
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SMemoForce mode _ thunkV k) h =
+    case lookupVar vEnv thunkV of
+      VMemo a =>
+        case lookup a h.memos of
+          Nothing => (OutFault (FaultMissingEntity ("memo@" ++ show a)) h, st)
+          Just MemoDead => (OutFault (FaultUseAfterFree a) h, st)
+          Just MemoEvaluating =>
+            let loc = MkLoc "<memo>" 0 0
+                hC = { traceRev := EvCrash CrashSuspensionForcedItself loc :: h.traceRev } h
+            in (OutCrashed CrashSuspensionForcedItself loc hC, st)
+          Just (MemoForced v) =>
+            let h1 = case mode of
+                  MemoShared => h
+                  MemoConsume => { memos := setAssoc a MemoDead h.memos
+                                 , liveAllocCount := minus h.liveAllocCount 1
+                                 } h
+            in evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) k h1
+          Just (MemoUneval mid caps) =>
+            case lookup mid st.memos of
+              Nothing => (OutFault (FaultMissingEntity ("memoBody@" ++ show mid)) h, st)
+              Just (MkTypedMemo capTys _ body) =>
+                case listToEnv capTys caps of
+                  Left f => (OutFault f h, st)
+                  Right envBody =>
+                    let hBlack = { memos := setAssoc a MemoEvaluating h.memos } h
+                    in case evalRegionTypedS fuel st JENil LENil envBody body hBlack of
+                      (OutReturned v h2, st1) =>
+                        let h3 = case mode of
+                              MemoShared => { memos := setAssoc a (MemoForced v) h2.memos } h2
+                              MemoConsume => { memos := setAssoc a MemoDead h2.memos
+                                             , liveAllocCount := minus h2.liveAllocCount 1
+                                             } h2
+                        in evalRegionTypedS fuel st1 jEnv lEnv (ECons v vEnv) k h3
+                      other => other
+      _ => (OutFault (FaultTypeError "memo_force expects memo") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SArrayBuild (S Z) _ [extV] body k) h =
     case lookupVar vEnv extV of
       VBits W64 Signed n =>
         let sn = toSigned W64 n
         in if sn <= 0 then
              let (a, h1) = allocArray [] h
-             in evalRegionTyped fuel jEnv lEnv (ECons (VArray a) vEnv) k h1
-           else case evalBuildTyped fuel 0 (cast sn) vEnv body h [] of
-             Left f => OutFault f h
-             Right (elems, h1) =>
+             in evalRegionTypedS fuel st jEnv lEnv (ECons (VArray a) vEnv) k h1
+           else case evalBuildTyped fuel st 0 (cast sn) vEnv body h [] of
+             Left f => (OutFault f h, st)
+             Right (elems, h1, st1) =>
                let (a, h2) = allocArray elems h1
-               in evalRegionTyped fuel jEnv lEnv (ECons (VArray a) vEnv) k h2
-      _ => OutFault (FaultTypeError "array_build expects i64") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SRange _ extV body k) h =
+               in evalRegionTypedS fuel st1 jEnv lEnv (ECons (VArray a) vEnv) k h2
+      _ => (OutFault (FaultTypeError "array_build expects i64") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SRange _ extV body k) h =
     case lookupVar vEnv extV of
       VBits W64 Signed n =>
         let sn = toSigned W64 n
-        in if sn <= 0 then evalRegionTyped fuel jEnv lEnv vEnv k h
-           else case evalRangeTyped fuel 0 (cast sn) vEnv body h of
-             Left f => OutFault f h
-             Right h1 => evalRegionTyped fuel jEnv lEnv vEnv k h1
-      _ => OutFault (FaultTypeError "range expects i64") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SReduce acOp _ extV initV body k) h =
+        in if sn <= 0 then evalRegionTypedS fuel st jEnv lEnv vEnv k h
+           else case evalRangeTyped fuel st 0 (cast sn) vEnv body h of
+             Left f => (OutFault f h, st)
+             Right (h1, st1) => evalRegionTypedS fuel st1 jEnv lEnv vEnv k h1
+      _ => (OutFault (FaultTypeError "range expects i64") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SReduce acOp _ extV initV body k) h =
     case lookupVar vEnv extV of
       VBits W64 Signed n =>
         let sn = toSigned W64 n
             iv = lookupVar vEnv initV
-        in if sn <= 0 then evalRegionTyped fuel jEnv lEnv (ECons iv vEnv) k h
-           else case evalReduceTyped fuel acOp 0 (cast sn) iv vEnv body h of
-             Left f => OutFault f h
-             Right (resV, h1) => evalRegionTyped fuel jEnv lEnv (ECons resV vEnv) k h1
-      _ => OutFault (FaultTypeError "reduce expects i64") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SBarrier k) h =
-    evalRegionTyped fuel jEnv lEnv vEnv k h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SAlloc _ cntV _ k) h =
+        in if sn <= 0 then evalRegionTypedS fuel st jEnv lEnv (ECons iv vEnv) k h
+           else case evalReduceTyped fuel st acOp 0 (cast sn) iv vEnv body h of
+             Left f => (OutFault f h, st)
+             Right (resV, h1, st1) => evalRegionTypedS fuel st1 jEnv lEnv (ECons resV vEnv) k h1
+      _ => (OutFault (FaultTypeError "reduce expects i64") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SBarrier k) h =
+    evalRegionTypedS fuel st jEnv lEnv vEnv k h
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SAlloc _ cntV _ k) h =
     case lookupVar vEnv cntV of
       VBits W64 Signed n =>
         let sn = toSigned W64 n
             (a, h1) = allocArray (if sn <= 0 then [] else replicate (cast sn) (VBits W64 Signed 0)) h
-        in evalRegionTyped fuel jEnv lEnv (ECons (VArray a) vEnv) k h1
-      _ => OutFault (FaultTypeError "alloc expects i64") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SLoad _ _ tgt k) h =
+        in evalRegionTypedS fuel st jEnv lEnv (ECons (VArray a) vEnv) k h1
+      _ => (OutFault (FaultTypeError "alloc expects i64") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SLoad _ _ tgt k) h =
     case evalBufTarget vEnv tgt of
       (VArray a, Just (VBits W64 Signed idx)) =>
         let si = toSigned W64 idx
         in case lookup a h.arrays of
           Just (ArrLive _ slots) =>
-            if si < 0 then OutFault (FaultOutOfBounds a si) h
+            if si < 0 then (OutFault (FaultOutOfBounds a si) h, st)
             else case listGet (cast si) slots of
-              Just (SlotVal v) => evalRegionTyped fuel jEnv lEnv (ECons v vEnv) k h
-              Just SlotVacated => OutFault (FaultVacatedSlotRead a (cast si)) h
-              Nothing => OutFault (FaultOutOfBounds a si) h
-          _ => OutFault (FaultUseAfterFree a) h
+              Just (SlotVal v) => evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) k h
+              Just SlotVacated => (OutFault (FaultVacatedSlotRead a (cast si)) h, st)
+              Nothing => (OutFault (FaultOutOfBounds a si) h, st)
+          _ => (OutFault (FaultUseAfterFree a) h, st)
       (VArray a, Nothing) =>
         case lookup a h.arrays of
-          Just (ArrLive _ (SlotVal v :: _)) => evalRegionTyped fuel jEnv lEnv (ECons v vEnv) k h
-          _ => OutFault (FaultUseAfterFree a) h
-      _ => OutFault (FaultTypeError "load target mismatch") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SStore _ tgt valV k) h =
+          Just (ArrLive _ (SlotVal v :: _)) => evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) k h
+          _ => (OutFault (FaultUseAfterFree a) h, st)
+      _ => (OutFault (FaultTypeError "load target mismatch") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SStore _ tgt valV k) h =
     let val = lookupVar vEnv valV
     in case evalBufTarget vEnv tgt of
       (VArray a, Just (VBits W64 Signed idx)) =>
         let si = toSigned W64 idx
         in case lookup a h.arrays of
           Just (ArrLive rc slots) =>
-            if si < 0 then OutFault (FaultOutOfBounds a si) h
+            if si < 0 then (OutFault (FaultOutOfBounds a si) h, st)
             else case listSet (cast si) (SlotVal val) slots of
-              Nothing => OutFault (FaultOutOfBounds a si) h
-              Just slots' => evalRegionTyped fuel jEnv lEnv vEnv k ({ arrays := setAssoc a (ArrLive rc slots') h.arrays } h)
-          _ => OutFault (FaultUseAfterFree a) h
+              Nothing => (OutFault (FaultOutOfBounds a si) h, st)
+              Just slots' => evalRegionTypedS fuel st jEnv lEnv vEnv k ({ arrays := setAssoc a (ArrLive rc slots') h.arrays } h)
+          _ => (OutFault (FaultUseAfterFree a) h, st)
       (VArray a, Nothing) =>
         case lookup a h.arrays of
           Just (ArrLive rc (_ :: ss)) =>
-            evalRegionTyped fuel jEnv lEnv vEnv k ({ arrays := setAssoc a (ArrLive rc (SlotVal val :: ss)) h.arrays } h)
-          _ => OutFault (FaultUseAfterFree a) h
-      _ => OutFault (FaultTypeError "store target mismatch") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SExchange _ bufV idxV valV k) h =
+            evalRegionTypedS fuel st jEnv lEnv vEnv k ({ arrays := setAssoc a (ArrLive rc (SlotVal val :: ss)) h.arrays } h)
+          _ => (OutFault (FaultUseAfterFree a) h, st)
+      _ => (OutFault (FaultTypeError "store target mismatch") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SExchange _ bufV idxV valV k) h =
     case (lookupVar vEnv bufV, lookupVar vEnv idxV) of
       (VArray a, VBits W64 Signed idx) =>
         let si = toSigned W64 idx
-        in if si < 0 then OutFault (FaultOutOfBounds a si) h
+        in if si < 0 then (OutFault (FaultOutOfBounds a si) h, st)
            else case exchangeSlot h a (cast si) (lookupVar vEnv valV) of
-             Left f => OutFault f h
-             Right (oldV, h1) => evalRegionTyped fuel jEnv lEnv (ECons oldV vEnv) k h1
-      _ => OutFault (FaultTypeError "exchange expects (larr, i64)") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SSwap bufV iV kV cont) h =
+             Left f => (OutFault f h, st)
+             Right (oldV, h1) => evalRegionTypedS fuel st jEnv lEnv (ECons oldV vEnv) k h1
+      _ => (OutFault (FaultTypeError "exchange expects (larr, i64)") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SSwap bufV iV kV cont) h =
     case (lookupVar vEnv bufV, lookupVar vEnv iV, lookupVar vEnv kV) of
       (VArray a, VBits W64 Signed i, VBits W64 Signed j) =>
         let si = toSigned W64 i
             sj = toSigned W64 j
-        in if si < 0 || sj < 0 then OutFault (FaultOutOfBounds a si) h
+        in if si < 0 || sj < 0 then (OutFault (FaultOutOfBounds a si) h, st)
            else case swapSlot h a (cast si) (cast sj) of
-             Left f => OutFault f h
-             Right h1 => evalRegionTyped fuel jEnv lEnv vEnv cont h1
-      _ => OutFault (FaultTypeError "swap expects (larr, i64, i64)") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SArrayUpdate _ bufV idxV upd k) h =
+             Left f => (OutFault f h, st)
+             Right h1 => evalRegionTypedS fuel st jEnv lEnv vEnv cont h1
+      _ => (OutFault (FaultTypeError "swap expects (larr, i64, i64)") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SArrayUpdate _ bufV idxV upd k) h =
     case (lookupVar vEnv bufV, lookupVar vEnv idxV) of
       (VArray a, VBits W64 Signed idx) =>
         let si = toSigned W64 idx
-        in if si < 0 then OutFault (FaultOutOfBounds a si) h
+        in if si < 0 then (OutFault (FaultOutOfBounds a si) h, st)
            else case vacateSlot h a (cast si) of
-             Left f => OutFault f h
+             Left f => (OutFault f h, st)
              Right (oldElem, hVac) =>
-               case evalRegionTyped fuel JENil LENil (ECons oldElem ENil) upd hVac of
-                 OutReturned newElem hAfter =>
+               case evalRegionTypedS fuel st JENil LENil (ECons oldElem ENil) upd hVac of
+                 (OutReturned newElem hAfter, st1) =>
                    case refillSlot hAfter a (cast si) newElem of
-                     Left f => OutFault f hAfter
-                     Right hRefilled => evalRegionTyped fuel jEnv lEnv vEnv k hRefilled
+                     Left f => (OutFault f hAfter, st1)
+                     Right hRefilled => evalRegionTypedS fuel st1 jEnv lEnv vEnv k hRefilled
                  other => other
-      _ => OutFault (FaultTypeError "array_update expects (larr, i64)") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SStrConcat _ pieces k) h =
+      _ => (OutFault (FaultTypeError "array_update expects (larr, i64)") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SStrConcat _ pieces k) h =
     let s = concat (map valToStr (lookupAllVars vEnv pieces))
-    in evalRegionTyped fuel jEnv lEnv (ECons (VStr s) vEnv) k h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SStrWrite bV _ pieces k) h =
+    in evalRegionTypedS fuel st jEnv lEnv (ECons (VStr s) vEnv) k h
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SStrWrite bV _ pieces k) h =
     case lookupVar vEnv bV of
       VBuilder b =>
         let s = b ++ concat (map valToStr (lookupAllVars vEnv pieces))
-        in evalRegionTyped fuel jEnv lEnv (ECons (VBuilder s) vEnv) k h
-      _ => OutFault (FaultTypeError "str_write expects builder") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SDup v k) h =
+        in evalRegionTypedS fuel st jEnv lEnv (ECons (VBuilder s) vEnv) k h
+      _ => (OutFault (FaultTypeError "str_write expects builder") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SDup v k) h =
     case dupVal (lookupVar vEnv v) h of
-      Left f => OutFault f h
-      Right h1 => evalRegionTyped fuel jEnv lEnv vEnv k h1
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SDrop dk v k) h =
+      Left f => (OutFault f h, st)
+      Right h1 => evalRegionTypedS fuel st jEnv lEnv vEnv k h1
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SDrop dk v k) h =
     case dropVal dk (lookupVar vEnv v) h of
-      Left f => OutFault f h
-      Right h1 => evalRegionTyped fuel jEnv lEnv vEnv k h1
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SIsUnique v k) h =
+      Left f => (OutFault f h, st)
+      Right h1 => evalRegionTypedS fuel st jEnv lEnv vEnv k h1
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SIsUnique v k) h =
     case isUniqueVal (lookupVar vEnv v) h of
-      Left f => OutFault f h
-      Right b => evalRegionTyped fuel jEnv lEnv (ECons (VBool b) vEnv) k h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SReset cellV k) h =
+      Left f => (OutFault f h, st)
+      Right b => evalRegionTypedS fuel st jEnv lEnv (ECons (VBool b) vEnv) k h
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SReset cellV k) h =
     case resetCell (lookupVar vEnv cellV) h of
-      Left f => OutFault f h
-      Right (tok, h1) => evalRegionTyped fuel jEnv lEnv (ECons tok vEnv) k h1
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SReuse tokV sid cid _ _ fs k) h =
+      Left f => (OutFault f h, st)
+      Right (tok, h1) => evalRegionTypedS fuel st jEnv lEnv (ECons tok vEnv) k h1
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SReuse tokV sid cid _ _ fs k) h =
     case reuseCell (lookupVar vEnv tokV) sid cid (lookupAllVars vEnv fs) h of
-      Left f => OutFault f h
-      Right (v, h1) => evalRegionTyped fuel jEnv lEnv (ECons v vEnv) k h1
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (SFrameOp fk n _ _ args k) h =
+      Left f => (OutFault f h, st)
+      Right (v, h1) => evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) k h1
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SFrameOp fk n _ _ args k) h =
     case evalFrameOp fk n (lookupAllVars vEnv args) h of
-      Left f => OutFault f h
-      Right (v, h1) => evalRegionTyped fuel jEnv lEnv (ECons v vEnv) k h1
-  evalRegionTyped (S _) _ _ vEnv (TReturn v) h = OutReturned (lookupVar vEnv v) h
-  evalRegionTyped (S fuel) jEnv _ vEnv (TJumpJoin jv args) h =
-    evalJoinJump fuel jEnv jv (allVarsToEnv vEnv args) h
-  evalRegionTyped (S fuel) _ lEnv vEnv (TJumpLoop lv args) h =
-    evalLoopJump fuel lEnv lv (allVarsToEnv vEnv args) h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (TSwitch scrut arms defArm) h =
+      Left f => (OutFault f h, st)
+      Right (v, h1) => evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) k h1
+  evalRegionTypedS (S _) st _ _ vEnv (TReturn v) h = (OutReturned (lookupVar vEnv v) h, st)
+  evalRegionTypedS (S fuel) st jEnv _ vEnv (TJumpJoin jv args) h =
+    evalJoinJump fuel st jEnv jv (allVarsToEnv vEnv args) h
+  evalRegionTypedS (S fuel) st _ lEnv vEnv (TJumpLoop lv args) h =
+    evalLoopJump fuel st lEnv lv (allVarsToEnv vEnv args) h
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (TSwitch scrut arms defArm) h =
     case lookupVar vEnv scrut of
       VBits w s raw =>
         let k = interpBits w s raw
             arm = fromMaybe defArm (lookup k arms)
-        in evalRegionTyped fuel jEnv lEnv vEnv arm h
+        in evalRegionTypedS fuel st jEnv lEnv vEnv arm h
       VBool b =>
         let k : Integer = if b then 1 else 0
             arm = fromMaybe defArm (lookup k arms)
-        in evalRegionTyped fuel jEnv lEnv vEnv arm h
+        in evalRegionTypedS fuel st jEnv lEnv vEnv arm h
       VChar c =>
         let k : Integer = cast (ord c)
             arm = fromMaybe defArm (lookup k arms)
-        in evalRegionTyped fuel jEnv lEnv vEnv arm h
-      _ => OutFault (FaultTypeError "switch expects int/bool/char") h
-  evalRegionTyped (S _) _ _ _ (TCrash cause loc _) h =
-    OutCrashed cause loc ({ traceRev := EvCrash cause loc :: h.traceRev } h)
-  evalRegionTyped (S _) _ _ _ (TUnreachable _) h =
-    OutFault (FaultTypeError "reached UNREACHABLE") h
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (TWait _ futV resR canR) h =
+        in evalRegionTypedS fuel st jEnv lEnv vEnv arm h
+      _ => (OutFault (FaultTypeError "switch expects int/bool/char") h, st)
+  evalRegionTypedS (S _) st _ _ _ (TCrash cause loc _) h =
+    (OutCrashed cause loc ({ traceRev := EvCrash cause loc :: h.traceRev } h), st)
+  evalRegionTypedS (S _) st _ _ _ (TUnreachable _) h =
+    (OutFault (FaultTypeError "reached UNREACHABLE") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (TWait _ futV resR canR) h =
     case lookupVar vEnv futV of
       VFuture (Just v) =>
-        evalRegionTyped fuel jEnv lEnv (ECons v vEnv) resR ({ traceRev := EvWait True :: h.traceRev } h)
+        evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) resR ({ traceRev := EvWait True :: h.traceRev } h)
       VFuture Nothing =>
-        evalRegionTyped fuel jEnv lEnv vEnv canR ({ traceRev := EvWait False :: h.traceRev } h)
-      _ => OutFault (FaultTypeError "wait expects future") h
-  evalRegionTyped (S _) _ _ _ _ h =
-    OutFault (FaultTypeError "evalRegionTyped standalone op requires module runner") h
+        evalRegionTypedS fuel st jEnv lEnv vEnv canR ({ traceRev := EvWait False :: h.traceRev } h)
+      _ => (OutFault (FaultTypeError "wait expects future") h, st)
+  evalRegionTypedS (S _) st _ _ _ _ h =
+    (OutFault (FaultTypeError "evalRegionTyped standalone op requires module runner") h, st)
+
+||| Direct total evaluation of intrinsically typed `Region` (independent of `Arena`).
+public export
+evalRegionTyped : Nat ->
+                  JoinEnv tenv sigs ph joins retT ->
+                  LoopEnv tenv sigs ph loops retT ->
+                  Env ctx Val ->
+                  Region tenv sigs ph joins loops ctx retT ->
+                  Heap -> EvalOutcome
+evalRegionTyped fuel jEnv lEnv vEnv body h =
+  Builtin.fst (evalRegionTypedS fuel emptyTypedStore jEnv lEnv vEnv body h)
 
 ||| Run an intrinsically typed function directly (independent of `Arena` lowering).
 public export

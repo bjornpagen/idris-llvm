@@ -26,5 +26,7 @@ modules
   , UOp.Props
   , UOp.Rewrite
   , UOp.Proofs
+  , UOp.WireProofs
+  , UOp.LowerProofs
   , UOp.Examples
   , UOp.Main

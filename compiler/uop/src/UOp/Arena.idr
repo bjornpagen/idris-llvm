@@ -248,6 +248,7 @@ popScope (_ :: rest) = rest
 
 -- Total Arena Lowering Builder
 
+public export
 record BuildState where
   constructor MkBuildState
   nextNode : UOpId
@@ -256,26 +257,40 @@ record BuildState where
   rgnsRev  : List RegionNode
   scopes   : ScopedTable
 
+public export
 initBuild : BuildState
 initBuild = MkBuildState 0 0 [] [] [[]]
 
+public export
+setScopes : ScopedTable -> BuildState -> BuildState
+setScopes sc (MkBuildState nn nr ns rs _) = MkBuildState nn nr ns rs sc
+
+public export
+enterRegionState : BuildState -> BuildState
+enterRegionState (MkBuildState nn nr ns rs sc) = MkBuildState nn (S nr) ns rs (pushScope sc)
+
+public export
+finishRegionState : RegionNode -> BuildState -> BuildState
+finishRegionState rn (MkBuildState nn nr ns rs sc) = MkBuildState nn nr ns (rn :: rs) (popScope sc)
+
+public export
 allocNode : Op -> Bits16 -> Ty -> RegionId -> List UOpId -> ArgPayload -> BuildState -> (UOpId, BuildState)
-allocNode o fl t r ss a st =
-  let uid = st.nextNode
-      nd  = MkUOpNode uid o fl t r ss a
-  in (uid, { nextNode := S uid, nodesRev := nd :: st.nodesRev } st)
+allocNode o fl t r ss a (MkBuildState nn nr ns rs sc) =
+  (nn, MkBuildState (S nn) nr (MkUOpNode nn o fl t r ss a :: ns) rs sc)
 
 ||| Returns `(uid, wasFresh, st')` so freshly allocated heap-reading pure nodes
 ||| (`FIELD`, `TAG`, `ARRAY_INDEX`) can be anchored in `stmts` before any
 ||| subsequent `RESET`/`DROP`/`REUSE` destroys their source cell.
+public export
 emitConsed : PureKey -> Op -> Ty -> RegionId -> List UOpId -> ArgPayload -> BuildState -> (UOpId, Bool, BuildState)
 emitConsed key o t r ss a st =
   case lookupScope key st.scopes of
     Just existing => (existing, False, st)
     Nothing =>
       let (uid, st1) = allocNode o 0 t r ss a st
-      in (uid, True, { scopes := insertScope key uid st1.scopes } st1)
+      in (uid, True, setScopes (insertScope key uid st1.scopes) st1)
 
+public export
 lowerPure : RegionId -> Env ctx UOpId -> PureExpr tenv ctx t -> BuildState -> (UOpId, Bool, BuildState)
 lowerPure r _ (EConst c) st =
   emitConsed (PKConst c) OpConst (constTy c) r [] (ArgConst c) st
@@ -321,15 +336,18 @@ lowerPure r env (EExtPure sym args) st =
   in emitConsed (PKExtPure sym.symId sym.ret us)
        OpExtCall sym.ret r us (ArgExtSym sym.symId sym.name) st
 
+public export
 pureReadsHeap : PureExpr tenv ctx t -> Bool
 pureReadsHeap (EFieldVal _ _ _ _ _) = True
 pureReadsHeap (ETag _)              = True
 pureReadsHeap (EArrayIndex _ _ _)   = True
 pureReadsHeap _                     = False
 
+public export
 barrierScopes : BuildState -> BuildState
-barrierScopes st = { scopes := evictHeapReads st.scopes } st
+barrierScopes st = setScopes (evictHeapReads st.scopes) st
 
+public export
 allocParamsEnv : RegionId -> Nat -> (ps : List (Ty, OwnershipMode)) -> BuildState ->
                  (List UOpId, Env (map Builtin.fst ps) UOpId, BuildState)
 allocParamsEnv _ _ [] st = ([], ENil, st)
@@ -338,6 +356,7 @@ allocParamsEnv r idx ((t, m) :: rest) st =
       (us, envRest, st2) = allocParamsEnv r (S idx) rest st1
   in (u :: us, ECons u envRest, st2)
 
+public export
 allocOwnedParamsEnv : RegionId -> Nat -> (ts : List Ty) -> BuildState ->
                       (List UOpId, Env ts UOpId, BuildState)
 allocOwnedParamsEnv _ _ [] st = ([], ENil, st)
@@ -346,6 +365,7 @@ allocOwnedParamsEnv r idx (t :: ts) st =
       (us, envRest, st2) = allocOwnedParamsEnv r (S idx) ts st1
   in (u :: us, ECons u envRest, st2)
 
+public export
 allocRankIdxParams : RegionId -> Nat -> (k : Nat) -> BuildState ->
                      (List UOpId, Env (repeatTy k (TInt W64 Signed)) UOpId, BuildState)
 allocRankIdxParams _ _ Z st = ([], ENil, st)
@@ -354,6 +374,7 @@ allocRankIdxParams r idx (S k) st =
       (us, envRest, st2) = allocRankIdxParams r (S idx) k st1
   in (u :: us, ECons u envRest, st2)
 
+public export
 bufTargetSrcs : Env ctx UOpId -> BufTarget ctx a -> List UOpId
 bufTargetSrcs env (BufLArray b i)  = [lookupVar env b, lookupVar env i]
 bufTargetSrcs env (BufIOArray b i) = [lookupVar env b, lookupVar env i]
@@ -361,6 +382,7 @@ bufTargetSrcs env (BufIORef r)     = [lookupVar env r]
 bufTargetSrcs env (BufBytes b i)   = [lookupVar env b, lookupVar env i]
 
 mutual
+  public export
   lowerRegionBody : RegionId -> Env joins RegionId -> Env loops RegionId -> Env ctx UOpId ->
                     List UOpId -> Region tenv sigs ph joins loops ctx retT ->
                     BuildState -> (List UOpId, UOpId, BuildState)
@@ -382,11 +404,11 @@ mutual
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLoop lParams inits body) st =
     let lr = st.nextRgn
-        st0 = { nextRgn := S lr, scopes := pushScope st.scopes } st
+        st0 = enterRegionState st
         (pIds, pEnv, st1) = allocParamsEnv lr 0 lParams st0
         (bStmts, bTerm, st2) = lowerRegionBody lr jEnv (ECons lr lEnv) (appendEnv pEnv vEnv) [] body st1
         rNode = MkRegionNode lr (Just r) RgnLoop pIds bStmts bTerm
-        st3 = { rgnsRev := rNode :: st2.rgnsRev, scopes := popScope st2.scopes } st2
+        st3 = finishRegionState rNode st2
         initIds = lookupAllVars vEnv inits
         (u, st4) = allocNode OpLoop 0 TUnit r initIds (ArgRegion lr) st3
         (termId, st5) = allocNode OpJump 0 TUnit r initIds (ArgJump lr) st4
@@ -432,11 +454,11 @@ mutual
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLambda cid capTys argTys _ caps body k) st =
     let capIds = lookupAllVars vEnv caps
         lamR = st.nextRgn
-        st0 = { nextRgn := S lamR, scopes := pushScope st.scopes } st
+        st0 = enterRegionState st
         (pIds, pEnv, st1) = allocOwnedParamsEnv lamR 0 (argTys ++ capTys) st0
         (bStmts, bTerm, st2) = lowerRegionBody lamR ENil ENil pEnv [] body st1
         rNode = MkRegionNode lamR (Just r) RgnLambda pIds bStmts bTerm
-        st3 = { rgnsRev := rNode :: st2.rgnsRev, scopes := popScope st2.scopes } st2
+        st3 = finishRegionState rNode st2
         (u, st4) = allocNode OpLambda 0 (TClosure cid) r capIds (ArgLambda cid lamR) st3
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st4
 
@@ -449,11 +471,11 @@ mutual
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SMemoDelay resTy isCaf capTys caps body k) st =
     let capIds = lookupAllVars vEnv caps
         memoR = st.nextRgn
-        st0 = { nextRgn := S memoR, scopes := pushScope st.scopes } st
+        st0 = enterRegionState st
         (pIds, pEnv, st1) = allocOwnedParamsEnv memoR 0 capTys st0
         (bStmts, bTerm, st2) = lowerRegionBody memoR ENil ENil pEnv [] body st1
         rNode = MkRegionNode memoR (Just r) RgnMemo pIds bStmts bTerm
-        st3 = { rgnsRev := rNode :: st2.rgnsRev, scopes := popScope st2.scopes } st2
+        st3 = finishRegionState rNode st2
         (u, st4) = allocNode OpMemoDelay 0 (TMemo resTy) r capIds (ArgMemoDelay isCaf memoR) st3
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st4
 
@@ -465,11 +487,11 @@ mutual
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SArrayBuild rank elemTy exts body k) st =
     let ue = lookupVectVars vEnv exts
         bR = st.nextRgn
-        st0 = { nextRgn := S bR, scopes := pushScope st.scopes } st
+        st0 = enterRegionState st
         (pIds, pEnv, st1) = allocRankIdxParams bR 0 rank st0
         (bStmts, bTerm, st2) = lowerRegionBody bR ENil ENil (appendEnv pEnv vEnv) [] body st1
         rNode = MkRegionNode bR (Just r) RgnArrayBody pIds bStmts bTerm
-        st3 = { rgnsRev := rNode :: st2.rgnsRev, scopes := popScope st2.scopes } st2
+        st3 = finishRegionState rNode st2
         (u, st4) = allocNode OpArrayBuild 0 (TArray rank elemTy) r ue (ArgArrayBuild rank bR) st3
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st4
 
@@ -523,11 +545,11 @@ mutual
     let ub = lookupVar vEnv buf
         ui = lookupVar vEnv idx
         uR = st.nextRgn
-        st0 = { nextRgn := S uR, scopes := pushScope st.scopes } st
+        st0 = enterRegionState st
         (pIds, pEnv, st1) = allocOwnedParamsEnv uR 0 [a] st0
         (bStmts, bTerm, st2) = lowerRegionBody uR ENil ENil pEnv [] upd st1
         rNode = MkRegionNode uR (Just r) RgnUpdateBody pIds bStmts bTerm
-        st3 = { rgnsRev := rNode :: st2.rgnsRev, scopes := popScope st2.scopes } st2
+        st3 = finishRegionState rNode st2
         (u, st4) = allocNode OpArrayUpdate 0 TUnit r [ub, ui] (ArgArrayUpdate uR) (barrierScopes st3)
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st4
 
@@ -619,6 +641,7 @@ mutual
         (u, st3) = allocNode OpWait 0 TUnit r [uf] (ArgWait resR canR) st2
     in (reverse stmtsRev, u, st3)
 
+  public export
   lowerArms : RegionId -> Env joins RegionId -> Env loops RegionId -> Env ctx UOpId ->
               List (Integer, Region tenv sigs ph joins loops ctx retT) ->
               BuildState -> (List (Integer, RegionId), BuildState)
@@ -628,17 +651,18 @@ mutual
         (ps, st2) = lowerArms r jEnv lEnv vEnv rest st1
     in ((k, ar) :: ps, st2)
 
+  public export
   buildSubRegionSpecs : Maybe RegionId -> RegionKind -> Env joins RegionId -> Env loops RegionId ->
                         Env ctx UOpId -> (pSpecs : List (Ty, OwnershipMode)) ->
                         Region tenv sigs ph joins loops (map Builtin.fst pSpecs ++ ctx) retT ->
                         BuildState -> (RegionId, BuildState)
   buildSubRegionSpecs parentRgn kind jEnv lEnv outerEnv pSpecs body st =
     let rid = st.nextRgn
-        st0 = { nextRgn := S rid, scopes := pushScope st.scopes } st
+        st0 = enterRegionState st
         (pIds, pEnv, st1) = allocParamsEnv rid 0 pSpecs st0
         (bStmts, bTerm, st2) = lowerRegionBody rid jEnv lEnv (appendEnv pEnv outerEnv) [] body st1
         rNode = MkRegionNode rid parentRgn kind pIds bStmts bTerm
-        st3 = { rgnsRev := rNode :: st2.rgnsRev, scopes := popScope st2.scopes } st2
+        st3 = finishRegionState rNode st2
     in (rid, st3)
 
 ||| Lower an intrinsically typed function to the flat C++-mirror arena with scoped hash-consing.
@@ -646,11 +670,11 @@ public export
 lowerToArena : TypedFn tenv sigs ph -> FnGraph
 lowerToArena fn =
   let rid = initBuild.nextRgn
-      st0 = { nextRgn := S rid, scopes := pushScope initBuild.scopes } initBuild
+      st0 = enterRegionState initBuild
       (pIds, pEnv, st1) = allocParamsEnv rid 0 fn.params st0
       (bStmts, bTerm, st2) = lowerRegionBody rid ENil ENil pEnv [] fn.body st1
       rNode = MkRegionNode rid Nothing RgnFnBody pIds bStmts bTerm
-      st3 = { rgnsRev := rNode :: st2.rgnsRev, scopes := popScope st2.scopes } st2
+      st3 = finishRegionState rNode st2
   in MkFnGraph fn.fnName fn.params fn.retTy rid (reverse st3.nodesRev) (reverse st3.rgnsRev)
 
 -- Lookup helpers
