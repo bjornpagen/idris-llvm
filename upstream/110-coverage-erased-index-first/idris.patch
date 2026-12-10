@@ -33,7 +33,7 @@
    RunTime == RunTime = True
    _ == _ = False
  
-@@ -336,7 +355,7 @@
+@@ -336,11 +355,11 @@
      clauseType' _                 = Nothing
  
      getClauseType : Phase -> (p : Pat) -> ArgType vars -> Maybe (IsConPat p)
@@ -42,6 +42,11 @@
          = if (isErased r && not (isErased cr) &&
               all (namesIn (pvars ++ concatMap namesFrom (getPatInfo rest))) xs)
               then Nothing
+              else splitCon a xs
+     getClauseType phase (PAs _ _ p) t = getClauseType phase p t
+-    getClauseType (CompileTime cr) l (Known r t)
++    getClauseType (CompileTime cr _) l (Known r t)
+         = if isErased r && not (isErased cr)
 @@ -736,6 +755,24 @@
  applyHeuristics x [] = highScoreIdx x
  applyHeuristics x (f :: fs) = highScoreIdx x <|> applyHeuristics (f x) fs
@@ -81,7 +86,7 @@
      applyHeuristics (zeroedScore xs) [heuristicF, heuristicB, heuristicA]
 --- a/src/TTImp/ProcessDef.idr
 +++ b/src/TTImp/ProcessDef.idr
-@@ -917,7 +917,7 @@
+@@ -877,7 +877,7 @@
  
           (cargs ** (tree_ct, unreachable)) <-
               logTime 3 ("Building compile time case tree for " ++ show n) $
@@ -90,9 +95,9 @@
  
           traverse_ warnUnreachable unreachable
  
-@@ -1052,8 +1052,13 @@
+@@ -1012,8 +1012,13 @@
                 $ "Using clauses :"
-                :: map (("  " ++) . show) !(traverse toFullNames covcs')
+                :: map (("  " ++) . show) !(toFullNames covcs')
               let covcs = mapMaybe id covcs'
 +             -- An erased function's tree may split its erased arguments, so
 +             -- it takes the kept ones first. A kept function matches an

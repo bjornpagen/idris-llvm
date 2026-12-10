@@ -112,17 +112,24 @@ is the way it is; they cite no documents and no rule numbers.
 
 ## The IR & C++ (`core/`)
 
-- **Closed hash-consed UOp IR (~38 ops, hard cap ≤ 45)** in a flat arena
-  `UOp(op, ty, flags, src[], arg)` with binary and human-readable `.uir`
-  codecs. Pure nodes are consed; effectful/control/alloc nodes take `AFTER`
-  and/or a nonce (never silently CSE `STORE`s). Leaf runtime & future Rust
-  shims share one `EXT_CALL` op. No `CUSTOM`/`VECTORIZE`/`FORK`/e-graph ops —
-  see `BANKRUPTCY.md` §4.1.
-- **Pure memoized recursive properties (`Props`)** indexed by `UOpId`
-  (`ty`, `shape`, `bounds`, 5-bit `effects` = `IO|CRASH|DIVERGE|EXIT|WAIT`,
-  `has_effectful_drop`, `is_send`, `covered_promise`, `uses`, `cost`). Never
-  bake mutable optimization facts (`Hold`, `Unique`, `Static`) into immutable
-  SSA types.
+- **Closed Scoped-Region UOp IR (45 ops, hard cap ≤ 45)** formalized and
+  proved in `compiler/uop/` (Idris 2) and mirrored in a flat C++ arena
+  `UOp(op, subop, flags, ty, home, src[], arg)` with ordered `Region` spines
+  (`params`, `stmts[]`, `term`) and canonical binary (`UIR\x01`)/ASCII `.uir`
+  codecs. Zero dual-role ops: `opCanHashCons o == (opRole o == RolePure)`
+  (`FIELD` is 100% pure; TRMC holes live under `HOLE`; `TReuseTok` is minted
+  exclusively by `RESET`; `CON` is NEVER hash-consed; heap-reading pure ops
+  anchor causally in `stmts[]` and evict across memory barriers; `GUARD`
+  returns a witnessed `UOpId`). Leaf runtime, future Rust shims, and shard
+  `FORK` share one `EXT_CALL` op. No `CUSTOM`/`VECTORIZE`/`GEP`/`STACK`/
+  `AFTER`/`END`/`FORK`/e-graph ops — see `BANKRUPTCY.md` §4.1.
+- **Pure structural properties (`Props`)** indexed by `UOpId` / `TypeId`
+  (`ty`, `shape`, flow-insensitive `interval`, local 5-bit `effects` =
+  `IO|CRASH|DIVERGE|EXIT|WAIT`, `has_effectful_drop`, `is_send`,
+  `covered_promise`, `cost`). Never bake mutable optimization facts (`Hold`,
+  `Unique`, `Static`) into immutable `TypeId`s. Interprocedural `fn_effects`
+  is a call-graph SCC fixpoint; `uses` is a computed reverse array;
+  flow-sensitive Miné DBM zones run in `Opt.cpp`'s forward scoped walk.
 - **Plain, fast-compiling C++23/26.** Exhaustive `switch`es over closed enums,
   small structs, flat dense integer-indexed vectors. No De Bruijn template
   interpreters, no pointer-keyed maps over freed IR, no recursion on input
@@ -137,11 +144,11 @@ is the way it is; they cite no documents and no rule numbers.
 
 ## The Idris side (`compiler/` and `libs/`)
 
-- **Two hosts, always:** all our Idris (`compiler/checker`, `compiler/front`,
-  `libs/`) compiles under stock Idris 2 on Chez and under `idris-llvm` itself
-  in the strict subset. Linearity is a performance property, never a
-  correctness one; `libs/` primitives keep pure bodies as their meaning on
-  stock Chez, replaced via `Faster` hooks on `idris-llvm`.
+- **Two hosts, always:** all our Idris (`compiler/checker`, `compiler/uop`,
+  `compiler/front`, `libs/`) compiles under stock Idris 2 on Chez and under
+  `idris-llvm` itself in the strict subset. Linearity is a performance
+  property, never a correctness one; `libs/` primitives keep pure bodies as
+  their meaning on stock Chez, replaced via `Faster` hooks on `idris-llvm`.
 - **Type-driven Idris, zero `believe_me` in our code.** Use indices, views,
   erased proofs, and QTT `0`/`1`/`ω` where they eliminate real runtime checks;
   do not build 35k-line termination proof towers that still check bounds at

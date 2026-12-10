@@ -1,0 +1,30 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package idris-llvm-uop
+
+version = 0.2.0
+authors = "Bjorn Pagen"
+license = "0BSD"
+
+sourcedir = "src"
+main = UOp.Main
+executable = uop-check
+opts = "--total"
+
+modules
+  = UOp.Bits
+  , UOp.Effects
+  , UOp.Types
+  , UOp.ExtSym
+  , UOp.Module
+  , UOp.Op
+  , UOp.Typed
+  , UOp.Arena
+  , UOp.Wire
+  , UOp.Codec
+  , UOp.Eval
+  , UOp.Props
+  , UOp.Rewrite
+  , UOp.Proofs
+  , UOp.Examples
+  , UOp.Main

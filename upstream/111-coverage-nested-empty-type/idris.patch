@@ -245,9 +245,9 @@ diff --git a/src/TTImp/ProcessDef.idr b/src/TTImp/ProcessDef.idr
 index b867ec6..a19e762 100644
 --- a/src/TTImp/ProcessDef.idr
 +++ b/src/TTImp/ProcessDef.idr
-@@ -350,11 +350,13 @@ checkLHS {vars} trans mult n opts nest env fc lhs_in
-          ext <- extendEnv env Refl nest lhstm_lin lhsty_lin
-          pure (lhs, ext)
+@@ -309,11 +309,13 @@
+ 
+          pure (lhs, (vars' ** (sub', env', nest', lhstm', lhsty')))
  
 --- Return whether any of the pattern variables are in a trivially empty
 --- type, where trivally empty means one of:

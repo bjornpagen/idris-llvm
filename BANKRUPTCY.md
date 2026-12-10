@@ -96,82 +96,95 @@ core/ (~11k–13k LOC C++ — ZERO MLIR, ZERO TableGen, ZERO specgen)
 Native PIE Executable (arm64-darwin, arm64-linux 4K/16K, x86_64-linux)
 ```
 
-### 4.1 The Closed UOp IR (~38 Ops, Hash-Consed Arena)
+### 4.1 The Closed Scoped-Region UOp IR (45 Ops, Hard Cap ≤ 45)
 
-Every node is a `uint32_t UOpId` in a flat arena storing `(Op op, TypeId ty, uint16_t flags, Slice<UOpId> src, Arg arg)`.
+Formalized, proved, and oracle-tested first in `compiler/uop/` (Idris 2, `%default total`, zero `believe_me`, zero `assert_total`, zero holes) before mirroring 1-for-1 in C++ (`core/UOp.{h,cpp}`).
 
-**Hash-cons law (non-negotiable):**
-- **Pure** nodes (`CONST`, ALU, `WHERE`, movement ops with pure sources, `CON` of pure fields, etc.) are hash-consed on `(op, ty, src, arg) → UOpId` — structural CSE, content dedup, and O(1) equality for free.
-- **Effectful / control / allocation** nodes (`STORE`, `ARRAY_EXCHANGE`, `CALL`, `EXT_CALL`, `WAIT`, `ALLOC`, `DUP`/`DROP`, `MEMO_*`, `CRASH`, …) are **never** structurally consed against each other: each carries an explicit ordering edge (`AFTER`) and/or a unique nonce so identity and program order cannot be erased by the cache. Accidentally consing two `STORE`s is a soundness bug.
+**Graph topology (Scoped-Region Flat Arena — Cranelift aegraph + Lean 4 LCNF join points + flat UOp arena):**
+- Each `Function` owns flat dense arenas: `nodes: vector<UOp>` (`UOpId = uint32_t`, every `UOp` produces 0 or 1 value), `srcs: vector<UOpId>`, `regions: vector<Region>` (`RegionId = uint32_t`).
+- `Region { parent: RegionId, kind: RegionKind, params: Slice<UOpId>, stmts: Slice<UOpId>, term: UOpId }`:
+  - `parent` defines the strict rooted lexical nesting tree (O(1) dominance).
+  - `params[]` are distinct `PARAM` `UOpId`s with `home == self` (cross-region scope collision is impossible).
+  - `stmts[]` is the exact eager execution spine for all effectful, allocating, mutable, RC, control-binding, and heap-reading (`FIELD`/`TAG`/`ARRAY_INDEX`) UOps — eliminating Sea-of-Nodes `AFTER` chains and Tinygrad `END` ops completely.
+  - `term` is the sole region terminator (`RETURN | JUMP | SWITCH | TAIL_CALL | WAIT | CRASH | UNREACHABLE`) — statements or caller `DROP`s after `TAIL_CALL` are unrepresentable.
+- `UOp { op: Op (uint8_t), subop: uint8_t, flags: uint16_t, ty: TypeId, home: RegionId, src: Slice<UOpId>, arg: ArgId }`.
 
-**Strategic shape vs tinygrad:** same UOp *tuple* and greedy `PatternMatcher` / `graph_rewrite` engine; different closed algebra. Tinygrad owns the tensor/kernel slice (`RESHAPE`…`REDUCE`, `RANGE` axes, `WMMA`). Our moat — ops tinygrad does not have and must not be deleted to “look more like 10-411” — is ADTs (`CON`/`FIELD`/`TAG`), `MEMO_CONSUME`, Perceus memory ops (`DUP`/`DROP`/`REUSE`/`IS_UNIQUE`), linear array algebra (`ARRAY_EXCHANGE`/`ARRAY_UPDATE`/`ARRAY_SWAP`), guaranteed TCO (`TAIL_CALL`/`TRMC_CALL`/`FRAME_OP`), `WAIT`, ownership-moded `EXT_CALL`, and `JOIN`≠`LOOP`. Do not spend the ≤45 budget on tinygrad renderer ops (`CUSTOM`/`CUSTOMI`/`INS`/`VECTORIZE`/`PROGRAM`/`LINEAR`) or ML-runtime ops (`ALLREDUCE`/`UNSHARD`/`DETACH`) before self-host.
+**Scoped hash-cons & memory-barrier law (non-negotiable, machine-checked in `UOp.Proofs`):**
+- **Zero dual-role ops:** `opCanHashCons o == (opRole o == RolePure)`. Only pure, total, non-allocating, non-mutable-writing nodes enter the dominator/nesting-tree `ScopedHashMap` (pushed on `Region` entry, popped on exit): `CONST` (IEEE-754 floats keyed by raw `Bits64`, never `Double ==`!), `ALU` (div/mod take a `GUARD(NonZero)` witness), `CAST` (`CastTyping` statically forbids forging `TReuseTok`/`THolePtr`/`TSum`/`TLArray`), `WHERE`, `FIELD` (100% pure!), `TAG`, `ARRAY_INDEX`, `ARRAY_VIEW`, and `EXT_CALL` with `effects == 0 && memory(none) && !allocates && !writes_rc && !is_fork`.
+- **Heap-read causal anchoring & barrier eviction:** `FIELD`, `TAG`, and `ARRAY_INDEX` still CSE within a memory-quiescent span, but freshly allocated heap-read nodes are anchored causally in `stmts[]` and evicted from `ScopedTable` on any cell-destroying or memory-mutating barrier (`RESET`, `REUSE`, `DROP`, `STORE`, `EXCHANGE`, `SWAP`, `ARRAY_UPDATE`, `HOLE(Fill)`, `MEMO_FORCE`, `CALL`, `APPLY`, writing `EXT_CALL`) so a field load can never sink past or alias across in-place reuse or mutation (`evictHeapReadsClearsHeapKeys`).
+- **NEVER hash-cons `CON` or any allocating / effectful / mutable / RC / capability / control node!** 0-word atoms (`Nil`, `Nothing`, `True`, `Zero`) are `CONST` (consed); field-bearing `CON` is an allocation in `stmts[]` so hash-consing never creates spurious sharing (`rc == 2`) that breaks FBIP reuse or uniqueness. Immutable `.rodata` dedup happens only in `Memory.cpp` Step 4 gated on `covered_promise(T) == false`.
+- **Unforgeable linear capabilities:**
+  - `TReuseTok` is minted **exclusively** by `RESET` (consuming an `Owned` cell: `rc == 1` → `Token(cell)` with 0 allocs; `rc >= 2` → decrements `rc` + `NullToken`) or `CONST(NullToken)`. `CAST` can never fabricate `TReuseTok`.
+  - TRMC holes live exclusively under `HOLE` (`Root | Field idx | Fill | Take`) and `CON`'s `holeMask` — there is no `CHole` constant, no `FieldHoleAddr` mode on `FIELD`, and no dummy `idx = 0` on `LOAD`/`STORE`.
+- **Parse, don't validate on `GUARD`:** `GUARD` lives in `stmts[]` and returns a witnessed `UOpId` (0 runtime cost in `EmitLLVM`). Downstream guarded ops take that witnessed `UOpId`, making hoisting past `GUARD` impossible by data-dependence while still permitting scoped CSE underneath `GUARD`.
 
 **Hard refusals (never add these ops or IR seams):**
-- No `CUSTOM` / stringly codegen nodes — lower through `EXT_CALL` + `EmitLLVM`.
-- No `VECTORIZE` / `GEP` / `STACK` first-class ops — Rangeify `UPCAST` + LLVM vector types.
-- No `FORK` opcode — shard isolation is a post-defunc `unsupported (send)` check; scheduling uses `WAIT`.
-- No e-graph / `eclass` / equality-saturation primitives in the IR (eqsat/DialEgg/Mirage μGraph nesting stay **out** of Day-1). Optional array-algebra search over the *same* UOps is allowed only after Rung 5 benches prove greedy rewrite insufficient — never as new opcodes.
-- No MimIR-style open “axiom plugin” extension of the op set — the enum stays closed.
+- No `CUSTOM`/`CUSTOMI`/`INS`/`PROGRAM`/`LINEAR` — lower through `EXT_CALL` + `EmitLLVM`.
+- No `VECTORIZE` / `GEP` / `STACK` / `AFTER` / `END` first-class ops.
+- No `FORK` opcode — shard `FORK` is an `EXT_CALL` carrying `ExtFlag::IsFork` (checked by post-defunc `unsupported (send)` and non-borrowing in `Memory.cpp`); async scheduling uses `WAIT`.
+- No e-graph / `eclass` / equality-saturation primitives in the IR, no MimIR open axiom plugins, no `ALLREDUCE`/`UNSHARD`/`DETACH` before self-host, and no unbounded fixpoint rewrite governors (use terminating normal-form rules + fixed pass order / bottom-up SCC waves).
 
-**Keep `STR_CONCAT` / `STR_BUILD` / `STR_WRITE` / `STR_FREEZE` through self-host** (compiler text is hot; `0006` needs a rewrite surface). Re-evaluate collapsing them into `EXT_CALL` + buffer ops only if the live op count presses the 45 cap after Rung 5.
+**The complete closed 45-op set (machine-checked `length allOps = 45 ≤ 45`, `NoDup allOps` in `compiler/uop/`):**
 
-**The complete closed op set (hard cap: ≤ 45 ops):**
-
-1. **Values & Scalar ALU (14 ops):**
-   - `CONST` (word, float, string/bytes, big, `.rodata` cell graph, dense array)
-   - `PARAM` (slot index, linear flag)
-   - `CAST` (int/float/bool/numeral widen/narrow/signed/unsigned), `BITCAST`
-   - `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `AND`, `OR`, `XOR`, `SHL`, `SHR` *(signedness/overflow/Euclidean variant in tiny `arg` tag; inline arithmetic generated from one C++ numeric-domain template)*
-   - `CMPLT`, `CMPEQ`, `WHERE`
-   - `RECIP` / `UNARY_FP` (`neg`, `sqrt`, `sin`, `cos`, `exp`, `log`, `atan`, `pow`, `floor`, `ceil` — `arg` enum)
-2. **Control, Functions & Continuations (9 ops):**
-   - `CALL` (direct fn, args), `TAIL_CALL`, `TRMC_CALL` (destination-passing self/SCC call)
-   - `JOIN` / `LOOP` (structured regions with explicit block params — acyclic `JOIN` strictly distinct from cyclic `LOOP` per `0006` S1!), `JUMP`
-   - `SWITCH` (integer/tag multi-way branch with per-arm regions; `Double` literals lower to `fcmp oeq` chains per `0023` F1)
-   - `GUARD` (`nonzero`, `in_bounds`, `nonempty`, `finite`, `range`, `borrow_check`, `distinct_buf`), `CRASH` (typed cause + loc), `UNREACHABLE`
-   - `WAIT` *(reserved Day 1 for `0017`/Async Rust: 2-branch terminator `resume(val)` / `cancel`, lowers to `llvm.coro.*`)*
+1. **Values & Scalar Pure (5 ops):**
+   - `CONST` (unit, bool, exact fixed-width `CBits`, IEEE-754 `Bits64` `CF64`, char, `Big`, UTF-8 string, 0-word atom, `EmptyBuilder`, `NullToken` — NO `CHole`)
+   - `PARAM` (`home: RegionId`, `slot`, `Borrow | Owned | Unique`)
+   - `ALU` (`subop: AluOp` — 51 unary/binary scalar ops with exact `UOp.Bits` semantics matching `runtime/Numeric/Inline.h`: wrapping two's-complement, Euclidean div/mod with `INT_MIN / -1` wrap, total bidirectional shifts, Unicode scalar `ToCharS/U`, `MinusLeadsS/F`)
+   - `CAST` (`subop: CastOp` — `ZExt | SExt | Trunc | SIToFP | UIToFP | FPToSI | FPToUI | Bitcast | NumWiden | NumNarrow`; `CastTyping` statically forbids forging `TReuseTok`/`THolePtr`/`TSum`/`TLArray`)
+   - `WHERE` (total branchless ternary select)
+2. **Structured Regions, Control & Guards (11 ops):**
+   - `JOIN` (strictly acyclic local continuation with ownership-typed params; back-edges unrepresentable), `LOOP` (cyclic structured tail-loop with ownership-typed params — ONLY valid back-edge target), `JUMP`
+   - `SWITCH` (int/bool/char multi-way branch; `Double` literal matches lower to `ALU(FEq)` + bool `SWITCH` in `compiler/front/` per `0023` F1)
+   - `RETURN` (value-exit terminator for `FnBody`, `LAMBDA`, `MEMO_DELAY`, `ARRAY_BUILD`, `RANGE`, `REDUCE`, `ARRAY_UPDATE`)
+   - `CALL` (direct non-tail call), `TAIL_CALL` (`musttail call tailcc`; forbids caller `DROP`s after)
+   - `GUARD` (`subop: GuardKind` = `NonZero | InBounds | InRange | NonEmpty | Finite | FitsByte | HoldsString | DistinctBuf` + `CrashCause` + `LocId`, returning witnessed `UOpId`)
+   - `CRASH` (typed `CrashCause` + `LocId` + optional msg/operand), `UNREACHABLE` (`effects == 0`, valid ONLY from `TrustedTotal` erased proof or dead branch)
+   - `WAIT` *(reserved Day 1 for `0017`/Async Rust: 2-branch terminator `resume(val)` / `cancel`, lowers to `llvm.coro.*` + `musttail`)*
 3. **ADTs, Closures & Suspensions (7 ops):**
-   - `CON` (ctor id, fields — abstract over `SumLayout` until lowering!), `FIELD` (cell/sum, field idx), `TAG` (sum)
-   - `LAMBDA`, `APPLY` *(eliminated by `Defunc.cpp` into `CON`/`SWITCH`)*
-   - `MEMO_DELAY` (lazy cell / `Static i` CAF), `MEMO_RUN` (shared force), `MEMO_CONSUME` (last-ref consuming force per `0004`)
-4. **Arrays, Text & 10-411 Movement / Kernel Ops (9 ops):**
-   - **High-level 10-411 tensor/array ops:** `RESHAPE`, `PERMUTE`, `EXPAND`, `PAD`, `SHRINK`, `REDUCE` *(strict left-fold by default; reorderable only for AC integer or proved finite semirings per `0019` D15)*
-   - **Structured loops (10-411 Rangeify output):** `RANGE(extent, axis=LOOP|THREAD|GLOBAL|LOCAL|UPCAST|UNROLL)`, `END`, `BARRIER` *(reserved for CPU/GPU kernels)*
-   - **First-class linear / mutable memory algebra (`0007`, `0028`):** `ALLOC` (heap/stack/arena/local), `LOAD` / `ARRAY_READ` (borrow), `STORE` / `ARRAY_EXCHANGE` (slot ↔ SSA value, NO hidden release!), `ARRAY_UPDATE` (atomic in-place region), `ARRAY_SWAP` (slot ↔ slot, total on `i == k`, 0 RC, 0 flow), `AFTER` (explicit memory order edge)
-   - **Text (`0006`):** `STR_CONCAT` (variadic typed pieces, `io_put` variant via `EXT_CALL`), `STR_BUILD` / `STR_WRITE` / `STR_FREEZE` (4-word linear `Builder`)
-5. **Memory, RC & Frame Stack (5 ops — inserted ONLY by `Memory.cpp` and `Tail.cpp`):**
-   - `DUP`, `DROP`, `REUSE` (pair dead cell + `CON`, skipping unchanged fields), `IS_UNIQUE` (branches to unique vs shared-with-`unshare`), `FRAME_OP` (`push`/`top`/`pop` on headerless linkless LIFO frame stack)
-6. **Unified Runtime & Foreign Call (1 op — replaces 87 `io.*`/`str.*`/`big.*`/`buffer.*`/`rust.*` ops!):**
-   - `EXT_CALL(sym_id, effects, arg_modes, args...)`
-   - One single table defines every `runtime/` primitive AND every future generated Rust shim: symbol, C/LLVM signature, 5-bit effect mask, LLVM attrs (`memory(read)`, `allocsize`, `allockind`, `noreturn`, `cold`, `nocallback`), and per-argument ownership mode (`Borrow` | `Owned` | `Unique`).
+   - `CON` (`sumId`, `ctorId`, `holeMask`, initialized `fields[]` — NEVER hash-consed; bits set in `holeMask` allocate TRMC destination holes directly)
+   - `FIELD` (100% pure immutable ADT field projection), `TAG` (pure sum tag)
+   - `LAMBDA`, `APPLY` *(eliminated first by `Defunc.cpp` into `CON`/`SWITCH`)*
+   - `MEMO_DELAY` (lazy cell / per-shard `Static i` CAF), `MEMO_FORCE` (`subop: MemoMode` = `Shared | Consume` per `0004`)
+4. **Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Text (14 ops):**
+   - **High-level pull-arrays (eliminated by `Arrays.cpp` before `Memory.cpp`):** `ARRAY_BUILD` (rank-indexed `Vect` extents + body region; replaces all 6 Tinygrad movement ops with zero-length safety), `ARRAY_INDEX` (pure on immutable `Array` & strided `ARRAY_VIEW`), `ARRAY_VIEW` (O(1) zero-copy strided LMAD subview matching `idris_rt_memref`)
+   - **Rangeify loops & kernels:** `RANGE` (structured counted loop region with `extent_uop` + `AxisKind = Loop|Unroll|Upcast|Thread|Global|Local`; 0 iters on `extent == 0`, eliminates `END`), `REDUCE` (proved AC reductions only; strict float folds remain `LOOP`), `BARRIER`
+   - **First-class linear / mutable memory (`LArray`, `IORef`, `IOArray`, `Data.Buffer`, arenas):** `ALLOC` (dynamic `count_uop`, `AllocKind = HeapUncounted|HeapObject|Buffer|IORef|IOArray|Arena|Local`), `LOAD` (`Borrow | MaybeCell | UnalignedBytes` on typed `BufTarget`), `STORE` (`Raw | UnalignedBytes` on typed `BufTarget`), `EXCHANGE` (slot ↔ SSA value, zero hidden release), `SWAP` (slot ↔ slot, total on `i == k`, 0 RC, 0 flow), `ARRAY_UPDATE` (atomic in-place region where `buf` is unnameable and `old` keeps `rc == 1`)
+   - **Text (`0006`):** `STR_CONCAT` (variadic typed pieces, fuses with `putStr` to `idris_rt_io_put_*`), `STR_WRITE` (variadic 4-word linear `Builder` append; `EmptyBuilder` is `CONST`, freeze is `EXT_CALL(idris_rt_str_freeze)`)
+5. **Memory, Perceus RC, FBIP Reuse, TRMC Holes & Frame Stack (7 ops):**
+   - `DUP`, `DROP` (`subop: DropKind` = `Full | UniqueDeep | Unshare | Token | MaybeToken`; carries `IO` iff `has_effectful_drop(ty)`), `IS_UNIQUE` (ordered `stmts[]` `bool` query for copy-on-write arrays/buffers), `RESET` (sole unforgeable `TReuseTok` mint: consumes `Owned` cell, yields `Token(cell)` on `rc == 1` or decrements + `NullToken` on `rc >= 2`), `REUSE` (recycles `TReuseTok` skipping unchanged fields + mandatory `launder.invariant.group`), `HOLE` (`Root | Field idx | Fill | Take` — linear write-once TRMC destination capability), `FRAME_OP` (`Push | Top | Pop | FieldLoad | FieldStore` on headerless linkless LIFO frame stack)
+6. **Unified Runtime & Foreign Call (1 op — replaces 105+ leaf runtime/foreign ops):**
+   - `EXT_CALL(ExtSymId, args...)`
+   - One static `ExtSym` table defines every `runtime/` leaf C function, future Rust shims (`0027`), `idris_rt_arena_*`, `idris_rt_str_freeze`, and future shard `FORK` (`ExtFlag::IsFork`): symbol, signature, 5-bit effect mask, per-arg ownership mode (`Borrow | Owned | Unique`), LLVM attrs (`memory(...)`, `allocsize`, `allockind`, `noreturn`, `cold`, `nocallback`), and flags (`IsFork`, `IsAllocatorHelper`, `Foldable`, `WritesRc`).
 
-**`.uir` Interchange Format:** Both a crisp binary stream (frontend → C++ backend, zero text-parse cost) and a 10-411-style human-readable ASCII `.uir` printer/parser (~250 LOC) for debugging, diffs, and standalone backend tests.
+**`.uir` Interchange Format:** Both a canonical byte-level binary wire format (`UIR\x01`, `UOp.Wire` with machine-checked enum bijections + full round-trip verification) and a lossless human-readable ASCII `.uir` printer (`UOp.Codec`) formalized in `compiler/uop/`.
 
 ---
 
-### 4.2 Pure Recursive Memoized Properties (`Props.{h,cpp}`)
+### 4.2 Pure Structural Properties (`Props.{h,cpp}`) vs Flow-Sensitive Analyses
 
-Mutable optimization facts are **NEVER baked into immutable IR types**. Every property is a pure function over `(Graph, UOpId)` memoized in a flat `std::vector` indexed by `UOpId` (invalidated cleanly when a rewrite builds a new node):
+Mutable optimization facts are **NEVER baked into immutable IR types**. `Props` memoizes only truly flow-insensitive/structural facts in dense flat `std::vector`s:
 
-- `ty(u)` — plain monomorphic value/ADT/array/foreign type (NO `Hold` / `Unique` / `Static` / `Refined` states inside SSA types!).
+- `ty(u)` — plain monomorphic value/ADT/array/`HolePtr`/`ReuseToken`/foreign `TypeId` (NO `Hold` / `Unique` / `Static` / `Refined` states inside `TypeId`).
 - `shape(u)` — rank + symbolic/constant extent tuple for arrays.
-- `bounds(u)` — integer interval `[lo, hi]` (wrapping `i32`/`i64`, exact `Nat`/`Fin` bounds `[0, max]`), seeded by **constructor-derived Miné DBM zones (`0001` Stage 2)** strictly from **proved-total erased premises (`0001` S1)**.
-- `effects(u)` — **5-bit mask**: `IO | CRASH | DIVERGE | EXIT | WAIT` (derived bottom-up from op + transitive call graph; `WAIT` reserved from Day 1 at zero cost).
-- `has_effectful_drop(T)` — inductive over the type DAG: `false` for all pure Idris types; `true` iff `T` can transitively reach a `Foreign` cell with a Rust `Drop` (`0027` C2 R5).
-- `is_send(T)` — inductive over the type DAG: `false` iff `T` reaches `IOArray`/`IORef`/`Buffer`/`Here`/`Join`/borrowed view/arena ptr/`!Send` foreign handle (`0017` §7.3).
-- `covered_promise(T)` — `true` iff `T` or any field reachable inside `T` carries a library `in_place` promise (`0010` §4.2).
-- `uses(u)` / `cost(u)` — ref counts in DAG + cost model for inlining/rematerialization.
+- `interval(u)` — flow-insensitive integer interval `[lo, hi]`.
+- `op_effects(u)` — local **5-bit mask**: `IO | CRASH | DIVERGE | EXIT | WAIT` (`WAIT` reserved Day 1). Interprocedural `fn_effects` is computed by a call-graph SCC fixpoint.
+- `has_effectful_drop(T)`, `is_send(T)`, `covered_promise(T)` — inductive over the closed type DAG.
+- `cost(u)` — cost model for inlining/rematerialization.
+
+Separately (never stuffed into shared `UOpId` memo slots):
+- **Flow-sensitive Miné DBM zones (`0001` Stage 2):** computed in `Opt.cpp`'s single forward scoped region walk seeded from S1-trusted erased proofs and `SWITCH`/`GUARD` constraints (widening at `LOOP` headers MUST NOT close its left operand per Miné Thm 7).
+- **`uses(u)`:** computed reverse use-count array (`std::vector<uint32_t>`).
 
 ---
 
 ### 4.3 One Rewrite Engine (`Rewrite.{h,cpp}`)
 
-One ~400-line bottom-up greedy `PatternMatcher` + `graph_rewrite` driver (Geohot 10-411 style) + Wegman-Zadeck per-function SCCP:
+Terminating normal-form `PatternMatcher` driven by a fixed pass sequence + bottom-up call-graph SCC waves (MLton/Mojo model — **zero** unbounded fixpoint rewrite governors) + Wegman-Zadeck per-function SCCP:
 - **Constant folding** calls `runtime/` natively (strings, bigs, floats with `-ffp-contract=off` and `-disable-fp-call-folding` — single meaning, zero host-libm drift) and our single-source C++ numeric-domain templates.
 - **Bounds & proof-driven simplification (`0001`, `0025`):**
-  - **S1 Erased-Premise Soundness Gate (mandatory Day 1):** An erased quantity-0 proof (`LT`, `LTE`, `Fin`, `Equal`, `Void`, `Accessible`) is trusted **only** if its transitive `refersTo` closure reaches exclusively `IsTerminating`, `IsCovering`, strictly-positive, `assert_total`/`believe_me`/hole-free, non-`Inf`-guarded definitions. Unproved erased premises are **never refused** — they simply state nothing (`GUARD(in_bounds)` stays; `impossible` emits `CRASH`, not `UNREACHABLE`; `mustprogress` is withheld).
-  - Trusted proofs feed constructor-derived **DBM zones** (`x - y <= c`, derived generically from inductive constructor equations — never recognizing `LTE`/`Fin` by name), tightening `bounds(u)` to delete `GUARD(in_bounds)`, narrow `Nat`/`Big` loop indices to machine words, and fold impossible `SWITCH` arms.
-- **Reachability DCE** is trivial: anything unreachable from root/effectful anchors disappears automatically during hash-consed compaction.
+  - **S1 Erased-Premise Soundness Gate (mandatory Day 1):** An erased quantity-0 proof (`LT`, `LTE`, `Fin`, `Equal`, `Void`, `Accessible`) is trusted **only** if its transitive `refersTo` closure reaches exclusively `IsTerminating`, `IsCovering`, strictly-positive, `assert_total`/`believe_me`/hole-free, non-`Inf`-guarded definitions. Unproved erased premises are **never refused** — they simply state nothing (`GUARD(in_bounds)` stays; `impossible` emits `CRASH(PremiseFalse)`, not `UNREACHABLE`; `mustprogress` is withheld).
+  - Trusted proofs feed constructor-derived **DBM zones** (`x - y <= c`, derived generically from inductive constructor equations — never recognizing `LTE`/`Fin` by name) in `Opt.cpp`'s forward scoped walk, deleting proved `GUARD`s, narrowing `Nat`/`Big` loop indices to machine words, and folding impossible `SWITCH` arms.
+- **Reachability DCE** is trivial: unreachable pure nodes disappear automatically during arena compaction.
 - **Deterministic naming (`0018`):** All content digests use **XXH3-128** (`__idr.<low64>`), locations stripped from all keys and never reaching emitted bytes.
 
 ---
@@ -210,7 +223,7 @@ Replaces `Grades`, `Restate`, `OpsCast`, `Slots`, `Lifetimes`, `Ownership`, `InP
 #### Layer 3 — The 4-Step `Memory.cpp` Pass (Linear Time, Zero Type-Mutation Cascades)
 1. **Interprocedural Borrow Inference (`0002`, Counting Immutable Beans, Perceus):**
    - Conventions per param: `Owned` (caller transfers +1) or `Borrowed` (caller keeps owner alive; callee pays +0, `DUP`s only a projected part it stores/returns — never forcing the whole view parameter owned).
-   - **Owner-chain liveness (`0002` S1):** Single backward `LiveAfter` walk per function; lend an argument whenever *any ancestor on its part-of chain* is live after the site. Never lend a dead dynamically-sized structure (preserves frame-limited space bound).
+   - **Owner-chain liveness (`0002` S1):** Single backward `LiveAfter` walk per function; lend an argument whenever *any ancestor on its part-of chain* is live after the site. Never lend a dead dynamically-sized structure (preserves frame-limited space bound), **never lend when doing so would place a caller-side `DROP` after a `TAIL_CALL`** (preserves `musttail`), and **never lend a value or ancestor feeding `REUSE`**.
    - **Per-call-site specialization (`0002` S3):** Clone up to 3 convention versions per callee (bounded fallback to `Owned`).
    - **Two-axis safety:** Distinguish `Borrowed` (counted memory held by owner — legal to `DUP` a part) from `Scoped` (arena/stack memory — `DUP` forbidden by construction).
    - **Async/Wait & Rust FFI rules (locked Day 1):** A `Borrowed` param cannot survive across a `WAIT` unless its owner is pinned in the same coroutine frame; nothing is `Borrowed` across `FORK`. For `EXT_CALL`: `Borrow` ↔ `&T`, `Owned` ↔ `T`, `Unique` ↔ `&mut T` / move.
@@ -242,8 +255,8 @@ Replaces `Grades`, `Restate`, `OpsCast`, `Slots`, `Lifetimes`, `Ownership`, `InP
 ### 4.6 Tail Calls, Frame Stacks & Direct LLVM IR Lowering (`Tail.cpp`, `EmitLLVM.cpp`, `Driver/`)
 
 - **Constant-free closures & frames (`0003`):** Never capture constants in closures or continuation frames — rematerialize at use sites (preserves LLVM division-by-constant & range folds).
-- **TRMC (`0013` §1):** Self-calls returning inside constructed cells lower to destination-passing loops; design keeps destination parameter generic so mutual SCC TRMC can be enabled if measured hot on self-host.
-- **Headerless, linkless LIFO frame stack (`0003` S2):** `[fields most-aligned first][1/2/4-byte tag at top end]` via `runtime/Alloc/Frames.cpp` (`idris_rt_frame_push`/`top`/`pop`). Zero-byte frames emit no push/pop.
+- **TRMC (`0013` §1):** Runs **before `Memory.cpp`** so linear TRMC loops receive FBIP reuse; self-calls inside constructed cells lower to `LOOP` + `CON(..., Hole)` + `FIELD(HoleAddr)` + `STORE(HoleFill)`, and mutual-SCC TRMC passes `HolePtr` via ordinary `TAIL_CALL`.
+- **Headerless, linkless LIFO frame stack (`0003` S2):** Runs **after `Memory.cpp`** (so Perceus drops dead values before frame push); `[fields most-aligned first][1/2/4-byte tag at top end]` via `runtime/Alloc/Frames.cpp` (`idris_rt_frame_push`/`top`/`pop`). Zero-byte frames emit no push/pop.
 - **Direct LLVM IR (`EmitLLVM.cpp`) — obeying every soundness rule from `0005` & `0009`:**
   - Every internal function uses **`tailcc`**; tail calls emit **`musttail`**; fixed return components dropped across `musttail` equivalence classes (`0009` D15).
   - Emit **`!invariant.group`** on every immutable cell field load (never on memo-mutable or frame loads) **AND** emit **`llvm.intr.launder.invariant.group`** on **EVERY** allocation and cell recycle (`0009` D3 — mandatory for soundness!).
@@ -266,7 +279,7 @@ Replaces `Grades`, `Restate`, `OpsCast`, `Slots`, `Lifetimes`, `Ownership`, `InP
 2. **Thread-per-Core Shards & Async Rust (`0017`):**
    - Locked seams: `WAIT` bit in 5-bit effect mask, 2-branch `WAIT` (`resume`/`cancel`) lowering straight to LLVM `llvm.coro.*` switched-resume coroutines + indirect `musttail` symmetric transfer, `Borrowed` cannot cross `WAIT` without frame-pinned owner, cancel path drops `has_effectful_drop` + owned values, per-shard runtime context struct (handles reserving shard bits above bit 47, 1-word `Waker` = `shard:8 | slot:24 | gen:32`), `Static i` memo arm for per-shard CAF tables, isolated `FORK` operands + post-defunc recursive `unsupported (send)` check. Single-shard programs pay zero overhead; Rust never calls back into Idris; plain non-atomic `++rc` stays sound forever.
 3. **10-411 ML / Array Kernels (`0019` + 10-411):**
-   - `libs/mlir-array` lowers to `RESHAPE`/`PERMUTE`/`EXPAND`/`PAD`/`SHRINK`/`REDUCE` + `RANGE`/`END`/`BARRIER` on the exact same UOp IR.
+   - `libs/mlir-array` lowers to `ARRAY_BUILD`/`ARRAY_INDEX`/`ARRAY_VIEW`/`REDUCE` + `RANGE`/`BARRIER` on the exact same UOp IR.
    - Rangeify + tiling + fusion + SoA record splitting (`0019`) compile to vectorized LLVM CPU SIMD today, and later emit LLVM NVPTX/AMDGPU or ~250-LOC Metal MSL text directly — plus an optional userspace typed Idris kernel library using dependent shapes & QTT linear tiles.
 
 ---
@@ -276,7 +289,11 @@ Replaces `Grades`, `Restate`, `OpsCast`, `Slots`, `Lifetimes`, `Ownership`, `InP
 ```text
 compiler/
   checker/      ~58k LOC  Trimmed Idris 2 QTT checker (stripped of Run.idr proof tax;
-                          fixes LinearCheck as-pattern bug + keeps patches 171-173)
+                          fixes LinearCheck PLet & As UseSide bugs + keeps patches 171-173)
+  uop/          ~9.7k LOC Formalized 45-op Scoped-Region UOp kernel in Idris 2 (~5.9k
+                          reusable IR, Bits, Types, Arena, structural + Perceus verifiers,
+                          binary UIR\x01 Wire codec, Codec, Props, Rewrite; ~3.8k dual
+                          arena+typed 45-op oracle, machine-checked Proofs, Examples, search suite)
   front/         ~4k LOC  NEW Idris frontend: Profile, Registry, simple total Mono/Growth
                           (no 35k Proof/Growth tower!), TT -> .uir encoder
 core/           ~13k LOC  NEW C++ backend (UOp, Props, Rewrite, Layout, Defunc, Opt,

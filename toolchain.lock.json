@@ -3,7 +3,8 @@
   "llvm": {
     "repository": "https://github.com/llvm/llvm-project.git",
     "revision": "a0aba9f5545f1c1c1f893aad05ce715311d05bec",
-    "version": "main"
+    "describe": "llvmorg-24-init-a0aba9f5",
+    "version": "24.0.0git"
   },
   "cmake": {
     "repository": "https://github.com/Kitware/CMake.git",
