@@ -1,0 +1,3 @@
+compile: exit 0
+artifacts: module objects executable
+universal: holds

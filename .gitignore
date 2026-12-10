@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+/.toolchain
+/build/
+# What a build makes, the runner's among it (harness/build: its outputs
+# and the runner itself).
+build/
+# A user's own presets, such as a build for one family of a target's
+# machines (README.md).
+/CMakeUserPresets.json
+__pycache__/
+*.pyc
+.DS_Store
+# Time traces (tools/profile.sh); the measurement records beside them are tracked.
+bench/records/*.time-trace.json

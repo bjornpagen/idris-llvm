@@ -1,0 +1,64 @@
+{
+  "schema_version": 4,
+  "llvm": {
+    "repository": "https://github.com/llvm/llvm-project.git",
+    "revision": "a0aba9f5545f1c1c1f893aad05ce715311d05bec",
+    "version": "main"
+  },
+  "cmake": {
+    "repository": "https://github.com/Kitware/CMake.git",
+    "revision": "2803b0fd98c2b0e000d36ef834cf5c2d4992e653",
+    "tag": "v4.5.1",
+    "version": "4.5.1"
+  },
+  "ninja": {
+    "repository": "https://github.com/ninja-build/ninja.git",
+    "revision": "3441b633c2fe2c494e958780ba0f4227b1327634",
+    "tag": "v1.13.2",
+    "version": "1.13.2"
+  },
+  "gmp": {
+    "path": "third_party/gmp",
+    "repository": "https://github.com/arthenica/gmp.git",
+    "revision": "1ef03152c0041ed837532012de171a55d44f50ef",
+    "tree": "26258caa28e84bd93f3e28ade39a2b24d07bb444",
+    "tag": "v6.3.0",
+    "version": "6.3.0",
+    "release": "https://gmplib.org/download/gmp/gmp-6.3.0.tar.xz",
+    "release_sha256": "a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898"
+  },
+  "simdutf": {
+    "path": "third_party/simdutf",
+    "repository": "https://github.com/simdutf/simdutf.git",
+    "revision": "9392cd2a86fbf5639facf778f0da6888b19cb90b",
+    "tag": "v9.5.1",
+    "version": "9.5.1"
+  },
+  "fast_float": {
+    "path": "third_party/fast_float",
+    "repository": "https://github.com/fastfloat/fast_float.git",
+    "revision": "7b546290044a3ad1f44ca7a36f42356048cc4f57",
+    "tag": "v9.0.0",
+    "version": "9.0.0"
+  },
+  "snmalloc": {
+    "path": "third_party/snmalloc",
+    "repository": "https://github.com/microsoft/snmalloc.git",
+    "revision": "f126f1c94d624976d57568d2c6c8a80bc66549bc",
+    "tag": "0.7.6",
+    "version": "0.7.6"
+  },
+  "ryu": {
+    "path": "third_party/ryu",
+    "repository": "https://github.com/ulfjack/ryu.git",
+    "revision": "4c0618b0e44f7ef027ebae05d2cc7812048f7c8f",
+    "describe": "v2.0-108-g4c0618b",
+    "version": "2.0-108"
+  },
+  "chez": {
+    "repository": "https://github.com/cisco/ChezScheme.git",
+    "revision": "e95a7efbafa2cf3bd5343ea542e6bc909a7ab2c4",
+    "tag": "v10.4.1",
+    "version": "10.4.1"
+  }
+}

@@ -1,0 +1,13 @@
+# The insertion sort reads two elements of the array and writes them back:
+# the sort works on the one array, which its linear type threads, and a
+# part read out of it must not outlive it.
+owned: in-place=@Main.sift
+# sift gives back the array it takes, at the extent it takes it at, which
+# its type states: so the extent is no result, the array's one cell word is
+# all it returns, and LLVM is told that word is a cell's, never null.
+lowered: told-value=@Main.sift:result:+nonnull
+# Each read and write of the array takes its cell apart and builds it
+# again, and the next takes apart what the last built: once that round trip
+# is the array, every access of it in sift reaches the one buffer it was
+# given, which is what lets a read and its slot's write be related.
+graded: one-buffer=@Main.sift

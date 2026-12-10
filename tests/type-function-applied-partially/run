@@ -1,0 +1,91 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# A type-computing definition applied to fewer arguments than it takes is
+# read, in a type, as the function it stands for: `All (Known Body) xs`,
+# `Known s q = Subset (Ix s q) _`, is `All (\q => Subset (Ix Body q) _) xs`,
+# where Body, computed from the runtime `kinds`, stands only at Ix's index,
+# which no key holds. So the instance set is fixed and idris-mlir-front
+# translates it, written partially applied (unapplied), eta-expanded by
+# hand (expanded) and unfolded by hand (unfolded); each is the self
+# compile's `Choices.dispatch`, reduced (its `teleKnown`).
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+# program NAME TYPE: the program with teleKnown at TYPE, through
+# idris-mlir-front, its exit status said.
+program() {
+  mkdir -p "$work/$1"
+  sed "s|^    teleKnown : All (Known Body) (tele kinds)\$|    teleKnown : $2|" "$work/Main.idr" > "$work/$1/Main.idr"
+  (cd "$work/$1" && bounded "$idris_mlir_front" --prefix "$checkout_prefix" -o Main.mlirbc Main.idr) > "$work/$1.log" 2>&1
+  status=$?
+  say "$1: exit $status"
+  [ "$status" -eq 0 ] || show "$work/$1.log"
+}
+cat > "$work/Main.idr" <<'IDRIS'
+module Main
+
+import Prelude
+import Data.DPair
+import Data.List.Quantifiers
+import Data.List.Elem
+import Data.List
+
+%default total
+
+data Kind = Val | Ghost Nat
+
+data PK = VP | GP Nat
+
+boundAt : PK -> Maybe ()
+boundAt VP = Just ()
+boundAt (GP _) = Nothing
+
+counted : Maybe a -> Nat -> Nat
+counted (Just _) n = S n
+counted Nothing n = n
+
+Runtimes : List PK -> Nat
+Runtimes [] = Z
+Runtimes (k :: ks) = counted (boundAt k) (Runtimes ks)
+
+tele : List PK -> List Nat
+tele [] = []
+tele (VP :: ks) = tele ks
+tele (GP n :: ks) = n :: tele ks
+
+data Ix : List Kind -> Nat -> Type where
+  IGhost : Elem (Ghost q) s -> Ix s q
+  INat : Nat -> Ix s q
+
+Known : List Kind -> Nat -> Type
+Known s q = Subset (Ix s q) (\_ => ())
+
+ghosts : (g : List Nat) -> ({0 q : Nat} -> Elem (Ghost q) (map Ghost g) -> Elem (Ghost q) t) -> All (Known t) g
+ghosts [] place = []
+ghosts (_ :: g) place = Element (IGhost (place Here)) () :: ghosts g (\e => place (There e))
+
+past : (xs : List a) -> Elem x s -> Elem x (xs ++ s)
+past [] e = e
+past (_ :: xs) e = There (past xs e)
+
+count : All p xs -> Nat
+count [] = 0
+count (_ :: rest) = S (count rest)
+
+dispatch : (kinds : List PK) -> Nat
+dispatch kinds = count teleKnown
+  where
+    Body : List Kind
+    Body = replicate (Runtimes kinds) Val ++ map Ghost (tele kinds)
+
+    teleKnown : All (Known Body) (tele kinds)
+    teleKnown = ghosts (tele kinds) (\e => past (replicate (Runtimes kinds) Val) e)
+
+main : IO ()
+main = do
+  line <- getLine
+  let ks = if line == "a" then [VP, GP 1, GP 2] else [GP 3]
+  printLn (dispatch ks)
+IDRIS
+program unapplied 'All (Known Body) (tele kinds)'
+program expanded 'All (\\q => Known Body q) (tele kinds)'
+program unfolded 'All (\\q => Subset (Ix Body q) (\\_ => ())) (tele kinds)'

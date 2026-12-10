@@ -1,0 +1,17 @@
+diff --git a/libs/prelude/Prelude/Types.idr b/libs/prelude/Prelude/Types.idr
+index fd1eca0..919d554 100644
+--- a/libs/prelude/Prelude/Types.idr
++++ b/libs/prelude/Prelude/Types.idr
+@@ -666,7 +666,11 @@ Foldable List where
+ 
+   toList = id
+ 
+-  foldMap f = foldl (\acc, elem => acc <+> f elem) neutral
++  -- A right fold: each element's value is combined with the rest's once,
++  -- so a list's or a string's `++` copies only that element's value and
++  -- `concat` of n lists copies each element once. A left fold copies the
++  -- whole result so far at every element, n^2/2 in all.
++  foldMap f = foldr (\elem, acc => f elem <+> acc) neutral
+ 
+ public export
+ listBindOnto : (a -> List b) -> List b -> List a -> List b

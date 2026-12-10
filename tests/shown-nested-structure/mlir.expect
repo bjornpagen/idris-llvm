@@ -1,0 +1,4 @@
+# Each level's text is written by the levels' writer into one builder: no
+# sink of the program takes a call's string a writer writes, before
+# references are counted.
+graded: text-written

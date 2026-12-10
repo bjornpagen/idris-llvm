@@ -1,0 +1,192 @@
+Subject: [PATCH] Meet a refused allocator creation as the allocation's failure
+
+When the backend refuses the metadata for a thread's allocator,
+`ConstructAllocator::make` calls `Pal::error` ("Failed to initialise
+thread local allocator."), so a process whose host refuses that memory
+(Linux under overcommit mode 2 or `ulimit -v`) aborts on the first
+allocation of a new thread, where a refused chunk or slab reaches the
+allocation's failure continuation (`Conts::failure`: `nullptr` and
+`ENOMEM` from `malloc`).
+
+`make` returns null, `Pool::acquire` returns null when the construction
+does, and a `CheckInit`'s `check_init` takes a third continuation,
+called with the restart's arguments when the allocator could not be
+made; the thread keeps the default allocator, so its next operation
+tries again. Each allocation's is its `Conts::failure`; a secondary
+allocator's allocation, already made, is returned as it was; a
+deallocation, which cannot fail and cannot send a remote object on
+without an allocator, still calls `Pal::error`, as does a
+`ScopedAllocator` the pool cannot give one.
+---
+diff --git a/src/snmalloc/ds/pool.h b/src/snmalloc/ds/pool.h
+index 2a94ec4..4f99647 100644
+--- a/src/snmalloc/ds/pool.h
++++ b/src/snmalloc/ds/pool.h
+@@ -118,7 +118,11 @@ namespace snmalloc
+       if (result != nullptr)
+         return result;
+ 
++      // The construction may fail for want of memory, which the caller
++      // meets as a null result.
+       auto p = ConstructT::make();
++      if (p == nullptr)
++        return nullptr;
+ 
+       with(pool.lock, [&]() {
+         p->list_next = pool.list;
+diff --git a/src/snmalloc/global/scopedalloc.h b/src/snmalloc/global/scopedalloc.h
+index 460f0c7..42011a8 100644
+--- a/src/snmalloc/global/scopedalloc.h
++++ b/src/snmalloc/global/scopedalloc.h
+@@ -29,6 +29,8 @@ namespace snmalloc
+     ScopedAllocator()
+     {
+       alloc = AllocPool<typename SAlloc::Config>::acquire();
++      if (alloc == nullptr)
++        SAlloc::Config::Pal::error("Failed to initialise scoped allocator.");
+     };
+ 
+     /**
+diff --git a/src/snmalloc/global/threadalloc.h b/src/snmalloc/global/threadalloc.h
+index d037995..356bb6c 100644
+--- a/src/snmalloc/global/threadalloc.h
++++ b/src/snmalloc/global/threadalloc.h
+@@ -129,12 +129,21 @@ namespace snmalloc
+     template<typename Subclass>
+     class CheckInitBase
+     {
+-      template<typename Restart, typename... Args>
+-      SNMALLOC_SLOW_PATH static auto check_init_slow(Restart r, Args... args)
++      template<typename Restart, typename Failure, typename... Args>
++      SNMALLOC_SLOW_PATH static auto
++      check_init_slow(Restart r, Failure f, Args... args)
+       {
+         bool post_teardown = times_teardown_called > 0;
+ 
+-        alloc = AllocPool<Config>::acquire();
++        // The backend may refuse the memory for a new allocator, which is
++        // the operation's failure; the thread keeps the default allocator,
++        // so the next operation tries again.
++        Alloc* acquired = AllocPool<Config>::acquire();
++        if (acquired == nullptr)
++        {
++          return f(args...);
++        }
++        alloc = acquired;
+ 
+         // register_clean_up must be called after init.  register clean up
+         // may be implemented with allocation, so need to ensure we have a
+@@ -164,16 +173,20 @@ namespace snmalloc
+       }
+ 
+     public:
+-      template<typename Success, typename Restart, typename... Args>
++      template<
++        typename Success,
++        typename Restart,
++        typename Failure,
++        typename... Args>
+       SNMALLOC_FAST_PATH static auto
+-      check_init(Success s, Restart r, Args... args)
++      check_init(Success s, Restart r, Failure f, Args... args)
+       {
+         if (alloc != &default_alloc)
+         {
+           return s();
+         }
+ 
+-        return check_init_slow(r, args...);
++        return check_init_slow(r, f, args...);
+       }
+     };
+ #  ifdef SNMALLOC_USE_PTHREAD_DESTRUCTORS
+diff --git a/src/snmalloc/mem/check_init.h b/src/snmalloc/mem/check_init.h
+index 7c5910a..365a87c 100644
+--- a/src/snmalloc/mem/check_init.h
++++ b/src/snmalloc/mem/check_init.h
+@@ -17,15 +17,22 @@ namespace snmalloc
+      * @tparam Success - Lambda type that is called if initialised
+      * @tparam Restart - Lambda type that is called if the allocator was not
+      * initialised, and has now been initialised.
+-     * @tparam Args - Arguments to pass to the Restart lambda.
++     * @tparam Failure - Lambda type that is called if the allocator was not
++     * initialised, and could not be.
++     * @tparam Args - Arguments to pass to the Restart and Failure lambdas.
+      * @param s - the actual success lambda.
+      * @param r - the restart lambda - ignored in this case.
+-     * @param args - arguments to pass to the restart lambda - ignored in this
+-     * case.
+-     * @return auto - the result of the success or restart lambda
++     * @param f - the failure lambda - ignored in this case.
++     * @param args - arguments to pass to the restart or failure lambda -
++     * ignored in this case.
++     * @return auto - the result of the success, restart or failure lambda
+      */
+-    template<typename Success, typename Restart, typename... Args>
+-    static auto check_init(Success s, Restart, Args...)
++    template<
++      typename Success,
++      typename Restart,
++      typename Failure,
++      typename... Args>
++    static auto check_init(Success s, Restart, Failure, Args...)
+     {
+       return s();
+     }
+diff --git a/src/snmalloc/mem/corealloc.h b/src/snmalloc/mem/corealloc.h
+index 200c3ec..d48a2c7 100644
+--- a/src/snmalloc/mem/corealloc.h
++++ b/src/snmalloc/mem/corealloc.h
+@@ -782,6 +782,9 @@ namespace snmalloc
+             [](Allocator* a, size_t size) SNMALLOC_FAST_PATH_LAMBDA {
+               return alloc_not_small<Conts, CheckInitNoOp>(size, a);
+             },
++            [](size_t size) SNMALLOC_FAST_PATH_LAMBDA {
++              return Conts::failure(size);
++            },
+             size);
+         },
+         self,
+@@ -811,6 +814,7 @@ namespace snmalloc
+         return CheckInit::check_init(
+           [result]() { return result; },
+           [](Allocator*, void* result) { return result; },
++          [](void* result) { return result; },
+           result);
+       }
+ 
+@@ -920,6 +924,9 @@ namespace snmalloc
+         [](Allocator* a, size_t size) SNMALLOC_FAST_PATH_LAMBDA {
+           return a->template small_alloc<Conts, CheckInitNoOp>(size);
+         },
++        [](size_t size) SNMALLOC_FAST_PATH_LAMBDA {
++          return Conts::failure(size);
++        },
+         size);
+     }
+ 
+@@ -1435,6 +1442,11 @@ namespace snmalloc
+           // we get from lazy_init is the originating allocator.
+           a->dealloc(p); // TODO don't double count statistics
+         },
++        [](void*) SNMALLOC_FAST_PATH_LAMBDA {
++          // A deallocation cannot fail, and this one cannot send the object
++          // to its allocator without one of its own.
++          Config::Pal::error("Failed to initialise thread local allocator.");
++        },
+         p.unsafe_ptr());
+     }
+ 
+@@ -1637,9 +1649,11 @@ namespace snmalloc
+       auto raw =
+         Config::Backend::template alloc_meta_data<CA>(nullptr, request_size);
+ 
++      // The backend refused the memory: the allocator cannot be made, which
++      // the operation that asked for it meets as its failure.
+       if (raw == nullptr)
+       {
+-        Config::Pal::error("Failed to initialise thread local allocator.");
++        return nullptr;
+       }
+ 
+       capptr::Alloc<void> spare_start = pointer_offset(raw, round_sizeof);

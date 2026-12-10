@@ -1,0 +1,5 @@
+# show' extends its text in a loop, so it is started with a builder there,
+# and every call whose string a sink takes is its callee's writer's: the
+# program leaves nothing idr-writers' rule would write, before references
+# are counted.
+graded: text-written

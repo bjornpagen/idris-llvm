@@ -1,0 +1,58 @@
+diff --git a/llvm/lib/Transforms/IPO/FunctionAttrs.cpp b/llvm/lib/Transforms/IPO/FunctionAttrs.cpp
+--- a/llvm/lib/Transforms/IPO/FunctionAttrs.cpp
++++ b/llvm/lib/Transforms/IPO/FunctionAttrs.cpp
+@@ -149,13 +149,16 @@
+ 
+ static void addArgLocs(MemoryEffects &ME, const CallBase *Call,
+                        ModRefInfo ArgMR, AAResults &AAR) {
+-  for (const Value *Arg : Call->args()) {
++  for (const auto &[ArgIdx, Arg] : enumerate(Call->args())) {
+     if (!Arg->getType()->isPtrOrPtrVectorTy())
+       continue;
+ 
++    // The call's argument memory effects are those of all its pointer
++    // arguments together; what it may do through this one is at most what
++    // its parameter allows (readonly, writeonly, readnone).
+     addLocAccess(ME,
+                  MemoryLocation::getBeforeOrAfter(Arg, Call->getAAMetadata()),
+-                 ArgMR, AAR);
++                 ArgMR & AAR.getArgModRefInfo(Call, ArgIdx), AAR);
+   }
+ }
+ 
+diff --git a/llvm/test/Transforms/FunctionAttrs/argmem-per-argument.ll b/llvm/test/Transforms/FunctionAttrs/argmem-per-argument.ll
+new file mode 100644
+--- /dev/null
++++ b/llvm/test/Transforms/FunctionAttrs/argmem-per-argument.ll
+@@ -0,0 +1,31 @@
++; RUN: opt -passes=function-attrs -S < %s | FileCheck %s
++
++; A call that reads through one pointer argument and writes through another:
++; @reads passes its own argument, which @fill only reads, and a local, which
++; @fill writes, so @reads only reads argument memory.
++
++define internal void @fill(ptr readonly captures(none) %p, ptr writeonly captures(none) %out) {
++  %v = load i64, ptr %p
++  store i64 %v, ptr %out
++  ret void
++}
++
++; CHECK: define i64 @reads(ptr {{.*}}readonly{{.*}} %s) #[[READS:[0-9]+]]
++define i64 @reads(ptr %s) {
++  %local = alloca i64
++  call void @fill(ptr %s, ptr %local)
++  %r = load i64, ptr %local
++  ret i64 %r
++}
++
++; A write through the argument it passes stays a write.
++; CHECK: define void @writes(ptr {{.*}}writeonly{{.*}} %s) #[[WRITES:[0-9]+]]
++define void @writes(ptr %s) {
++  %local = alloca i64
++  store i64 1, ptr %local
++  call void @fill(ptr %local, ptr %s)
++  ret void
++}
++
++; CHECK-DAG: attributes #[[READS]] = { {{.*}}memory(argmem: read){{.*}} }
++; CHECK-DAG: attributes #[[WRITES]] = { {{.*}}memory(argmem: write){{.*}} }

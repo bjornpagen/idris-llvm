@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# A join point whose body is a long chain of early exits, each jumping out
+# with one list used once and counted, as a do block is after inlining
+# and contification: the shape on which the verifier, after every pass,
+# had each region ask every jump of every join point around it where its
+# jumps go, each value's count read every op of its block a path may
+# leave by, those before the value among them, and each move scope walk
+# on over the rest of its block. Compiled at its size and at twice it, no
+# count of the compiler's work, the jumps the region-exit index reads, the
+# steps of each value's walk and the places each move scope reads back
+# among them, grows faster than the program. Those three counts are the
+# index's own: the verifier before it counted none of that work, so this
+# relation held there too. The test guards the index's counts from here
+# on; it is no witness of the old cost.
+step_limit=120
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+scale_relation early-exits

@@ -1,0 +1,82 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Copyright (c) 2020 Edwin Brady
+module Core.Termination.References
+
+import Core.Context.Log
+
+import Libraries.Data.NameMap
+
+-- The walk of every module the context reaches reads each module and reaches
+-- the modules it imports in turn, each walked once: a descent in the modules
+-- left to walk, which no argument of it shows. So what follows is covering.
+%default covering
+
+||| The definition of a name the termination check meets: the context's, or
+||| one of a module the context reaches without importing it
+||| (`Unimported`). A module's definitions name only what its own imports
+||| reach, so every definition a loaded definition names is one of these:
+||| where the lookup, which walks by the name's namespace, misses it, every
+||| module the context reaches and has not walked is walked, and the name is
+||| looked up again. Nothing for a name that is no definition: a variable a
+||| definition binds, which its references hold beside the definitions it
+||| names.
+export
+lookupReached : {auto c : Ref Ctxt Defs} -> Name -> Core (Maybe GlobalDef)
+lookupReached n
+    = do defs <- get Ctxt
+         Nothing <- lookupCtxtExact n (gamma defs)
+           | Just def => pure (Just def)
+         case n of
+              NS _ _ => do walkAll defs.gamma.unimported
+                           lookupCtxtExact n (gamma defs)
+              _ => pure Nothing
+  where
+    walkAll : IORef Unimported -> Core ()
+    walkAll here
+        = do (walks, u) <- takeAllUnwalked <$> coreLift (readIORef here)
+             case walks of
+                  [] => pure ()
+                  _ => do coreLift (writeIORef here u)
+                          traverse_ coreLift walks
+                          walkAll here
+
+||| Records whether a definition the check met terminates, where it is
+||| held: in the context, or in what the context reaches without importing
+||| it, for as long as the context is.
+export
+setReachedTerminating : {auto c : Ref Ctxt Defs} ->
+                        FC -> Name -> Terminating -> Core ()
+setReachedTerminating loc n tot
+    = do defs <- get Ctxt
+         case getNameID n (gamma defs) of
+              Just _ => setTerminating loc n tot
+              Nothing =>
+                do Just def <- lookupReached n
+                     | Nothing => throw (UndefinedName loc n)
+                   coreLift (modifyIORef defs.gamma.unimported
+                               (decodedUnimported n ({ totality->isTerminating := tot } def)))
+
+-- Check that the names a function refers to are terminating
+export
+totRefs : {auto c : Ref Ctxt Defs} ->
+          List Name -> Core Terminating
+totRefs [] = pure IsTerminating
+totRefs (n :: ns)
+    = do rest <- totRefs ns
+         -- A name that is no definition, a variable, has no totality.
+         Just d <- lookupReached n
+              | Nothing => pure rest
+         case isTerminating (totality d) of
+              IsTerminating => pure rest
+              Unchecked => do
+                logC "totality" 20 $ do pure $ "Totality unchecked for " ++ show !(toFullNames n)
+                pure rest
+              _ => case rest of
+                          NotTerminating (BadCall ns)
+                             => toFullNames $ NotTerminating (BadCall (n :: ns))
+                          _ => toFullNames $ NotTerminating (BadCall [n])
+
+export
+totRefsIn : {auto c : Ref Ctxt Defs} ->
+            Term vars -> Core Terminating
+totRefsIn ty = totRefs (keys (getRefs (Resolved (-1)) ty))

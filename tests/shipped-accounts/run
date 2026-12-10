@@ -1,0 +1,94 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# A program built with the runtime it ships with keeps no account of what
+# its calls hold: the lowering opens one in every function whose frame
+# bound is not zero, in every build, and the shipped runtime's entries are
+# empty and always inline, so once its bitcode joins the program they
+# inline to nothing and no object the build leaves references one, even
+# from a function past the inlining budget, whose other calls of the
+# runtime stay calls. grown, of the module Grown that Grow.idr prints, has
+# such a bound and is past the budget; the compilation states the bound by
+# its lowered form opening the account (mlir.expect). The program runs, and each of its objects is
+# read for the entries. Their names, as this target's object format spells
+# a reference, are read by the same reader from calls.c's object, which
+# calls each of the three and nothing else, so the reader is shown to find
+# a reference where there is one. That grown is past the budget is read
+# from the objects too: an increment is a few instructions, which the
+# optimizer inlines into every function within the budget, so an object
+# that calls one holds a function past it. check-archive refuses an
+# account in the shipped archive; this holds a program built with it to the
+# same.
+# Compiling grown, one function of some two thousand cells, takes longer
+# than a step of most tests; every step is still bounded.
+step_limit=120
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+
+# references OBJECT: the names OBJECT's native code references and does
+# not define, one per line.
+references() {
+  bounded "$llvm_bin/llvm-nm" --no-llvm-bc --undefined-only --just-symbol-name "$1" | LC_ALL=C sort -u
+}
+
+build_object "$here/calls.c" "$work/calls.o" || exit 0
+references "$work/calls.o" > "$work/entries"
+if [ "$(wc -l < "$work/entries")" -eq 3 ]; then
+  say "the reader: the three entries an object calls, each found"
+else
+  say "the reader: not the three entries calls.o calls:"
+  show "$work/entries"
+  exit 0
+fi
+
+mkdir "$work/grow" "$work/shipped"
+cp "$here/Grow.idr" "$work/grow/Main.idr"
+compile_program "$work/grow/Main.idr" grow
+if [ "$compiled" -ne 0 ]; then
+  say "Grown: its printer does not compile (exit $compiled)"
+  show "$work/compile.out" "$work/compile.err"
+  exit 0
+fi
+run_program grow "$work/grow/build/exec/grow" /dev/null
+if [ "$ran" -ne 0 ] || [ ! -s "$work/grow.out" ]; then
+  say "Grown: not printed (exit $ran)"
+  show "$work/grow.err"
+  exit 0
+fi
+say "Grown: printed"
+
+cp "$here/Main.idr" "$work/shipped/"
+cp "$work/grow.out" "$work/shipped/Grown.idr"
+# shellcheck disable=SC2046 # one option per line, none with a space
+compile_program $(stage_options "$here") "$work/shipped/Main.idr" shipped
+say "compile: exit $compiled"
+if [ "$compiled" -ne 0 ]; then
+  show "$work/compile.out" "$work/compile.err"
+  exit 0
+fi
+run_program shipped "$work/shipped/build/exec/shipped" /dev/null
+say "run: exit $ran"
+cat "$work/shipped.out"
+empty stderr "$work/shipped.err"
+
+artifact_files "$work/shipped" shipped objects > "$work/objects"
+if [ ! -s "$work/objects" ]; then
+  say "objects: none left by the build"
+  exit 0
+fi
+# Each object and a name it references, one pair per line.
+while IFS= read -r object; do
+  references "$object" | sed "s|^|${object##*/} |"
+done < "$work/objects" > "$work/referenced"
+if awk 'index($2, "idris_rt_inc_") { found = 1 } END { exit !found }' "$work/referenced"; then
+  say "budget: an object calls an increment of the runtime, so a function is past it"
+else
+  say "budget: no object calls an increment of the runtime, so no function is past it"
+fi
+awk 'NR == FNR { entry[$0] = 1; next } $2 in entry { print $1 ": references " $2 }' \
+  "$work/entries" "$work/referenced" > "$work/found"
+if [ -s "$work/found" ]; then
+  say "objects: an account entry referenced:"
+  sed 's/^/  /' "$work/found"
+else
+  say "objects: none references an account entry"
+fi

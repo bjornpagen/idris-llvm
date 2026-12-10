@@ -1,0 +1,88 @@
+\section{A Few Simple Extensions}%
+\label{sec:resets}
+
+A natural follow-up to the above results is to extend them to richer programming languages.  In this section we briefly discuss four such extensions.
+First, two trivial ones:
+\begin{itemize}
+\item We can allow any polynomial (with positive coefficients) as the right-hand side of an assignment---this is just syntactic sugar.
+\item We can include the weak (non-deterministic) assignment form which says ``let \pgt{X} be a natural number \emph{bounded} by the following expression.''
+This construct may be useful if we want to use our language to approximately simulate the behavior of programs that have arithmetic expressions
+ which we do not support,
+as long as a preprocessor can statically determine polynomial bounds on such expressions.
+No change to the algorithm is required.
+\end{itemize}
+
+\noindent
+Next, two extensions which are not  trivial, but very easy.
+\paragraph{\textbf{Resets}}
+\newcommand\dzero[0]{{\underline 0}}\cite{B2010:DICE} shows that it is possible to enrich the core language by a reset instruction, \verb/X := 0/,
+and still solve the problem of distinguishing polynomially-bounded variables from potentially super-polynomial ones.
+Conceptually this is perhaps not a big change, but technically it caused a jump in the complexity of the solution, from PTIME to
+PSPACE-complete.  Our tight-bound problem is already PSPACE-complete, and we can extend our solution to handle resets without a further increase
+in complexity.  In fact, with the abstract-interpreter algorithm, adding the resets is very smooth.
+We add a special constant $\dzero$, which means \emph{definitely zero} --- the symbolic value of a variable that has been reset.
+This value is treated using the natural laws, i.e., $\dzero + x = x$,\ \  $\dzero \ast x = \dzero$.
+Resetting a variable cuts data-flow, so the abstraction of \verb/X := 0/ reflects this in the LDFM:\@
+\begin{alignat*}{2}
+&\evm\sempar{\areset{i}} {\vec s} &\quad \Rightarrow \quad & ({\vec s}[i\gets \dzero] ,  E(i) )
+\end{alignat*}
+
+Additional changes are necessary in the analysis of loops.
+If the loop bound is definitely zero, we know for certain that the loop body is not executed
+(unlike the general case, where skipping the loop is just a \emph{possibility}).
+Thus we rewrite the corresponding
+section of our interpreter as follows:
+%
+\[
+\evm \lsem\verb/loop X/_\ell \verb/{C}/\rsem {\vec s} =
+         \begin{cases}
+            ({\vec s}, I) & \text{if ${\vec s}[\ell] = \dzero$}, \\
+            \evm^\oast\sempar{C}(\ell, {\vec s}) & \text{otherwise}.
+         \end{cases}
+\]
+and similarly for $\evmm$.
+Inside $\evm^\oast$ (respectively $\evmm^\oast$), we have to deal with the case that a definitely-zero variable is selected for the set $Z$ of variables
+to be set to zero.
+  Let us recall that this set serves two purposes:
+\begin{enumerate}
+\item To mask out non-self-dependent variables.  If the variable is initially definitely zero, there is of course no need to mask it out, and moreover,
+replacing $\dzero$ with an ordinary zero may cause imprecision, in case that an internal loop depends on that variable.
+\item To isolate the increment $q$ in computations that set $x_i' = x_i + q$, by putting 0 in $x_i$.  This has to work, even in the case that $x_i$ is initially
+$\dzero$; while, as above, replacing $\dzero$ with an ordinary zero would be wrong.
+\end{enumerate}
+From these considerations, the correct code for $\evm^\oast$ becomes the following.
+\[\begin{array}{lcl}
+\evm^\oast\sempar{C}(\ell, {\vec s}) & \Rightarrow & ({\vec s}, I) \\[1ex]
+%
+\evm^\oast\sempar{C}(\ell, {\vec s}) & \Rightarrow &  \pgt{let } Z \subseteq \{i \mid {\vec s}[i]\ne \dzero\}\pgt{;} \\
+&&  \pgt{let }({\vec s}_1, M_1) =  GEN(Z, \ell, \, \evm^*\sempar{C} ({\vec s} [Z\gets 0])) \pgt{;} \\
+&&\pgt{let }({\vec s}_2, M_2) = \evm^\oast\sempar{C}(\ell,{\vec s}_1) \\
+&&\pgt{in}\quad ({\vec s}_2, M_1\mtimes M_2) \\
+\end{array}\]
+while in function $GEN$:
+
+\begin{align*}
+GEN(Z, \ell, ({\vec s}, M)) = &\text{\ if\ } ( \forall i\notin Z : ({\vec s}[i] = \dzero \lor M_{ii}=1) )  \\
+ & \text{\ then\ } ({\vec s}^{gen},M^{gen}) \text{\ else\ } ({\vec s},M) \\
+\intertext{where}
+ {\vec s}^{gen} &=  {\vec s} \prod_{i  : M_{ii}=1 \land (i\in Z \lor {\vec s}[i] = \dzero )\kern -1ex} {\ampmul}_{i i \ell} \\
+ {M^{gen}} &=   (I\land M) M (I\land \overline M) \lor (I\land M)
+\end{align*}
+
+
+
+
+
+\paragraph{\textbf{Unbounded ``value''}}
+In~\cite{BAPineles:2016} we proposed to extend our language with an instruction \verb/X := */, sometimes called ``havoc \pgt{X}.''
+The intention is to indicate that $\X$ is set to a value which is not expressible in the core language. This may be useful if we want
+to use our core-language programs as an abstraction of real programs, that possibly perform computations that we cannot express or
+bound by a polynomial.
+It may also be used to model a \textbf{while}-loop (as done, for example, in~\cite{JK08}): we do not attempt to analyze the loop for termination
+or even for bounds (this is outside the scope of our algorithm; such loops depend on concrete conditionals which we do not model at all).
+So all we suggest is to analyze what happens in the loop under the assumption that we cannot bound the number of iterations. This can be simulated
+by setting the loop bound to \pgt{*}.
+
+The implementation is very similar to that of reset, and moreover, they can be combined. The rules for calculating with  \pgt{*}
+are: $\pgt{*}\cdot 0 = 0$, and $\pgt{*}\cdot m = \pgt{*}$ for any other monomial $m$.
+And, of course, if an output variable comes out as \pgt{*} it is reported to have no polynomial upper bound.

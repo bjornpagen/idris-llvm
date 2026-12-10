@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/133-snmalloc-small-alloc-slow-path, carried: in the exported
+# snmalloc a small allocation's path for an empty fast free list, the
+# message queue and the refill, is one out-of-line member, so the
+# allocation inlined at a site of known size, as at every cell a program
+# makes, is the pop and one call. At the pin small_alloc inlines both.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+corealloc=$snmalloc_source/src/snmalloc/mem/corealloc.h
+if [ ! -f "$corealloc" ]; then
+  say "no exported snmalloc corealloc.h to read"
+elif grep -qF 'SNMALLOC_SLOW_PATH void* small_alloc_slow(' "$corealloc" &&
+     grep -qF 'return small_alloc_slow<Conts, CheckInit>(sizeclass, size);' "$corealloc"; then
+  say "small_alloc: an empty free list is one out-of-line call"
+else
+  say "still reproduces (small_alloc inlines the queue's test and the refill)"
+fi

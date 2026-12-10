@@ -1,0 +1,109 @@
+Subject: [PATCH] [AArch64] Reserve the whole stack argument area a callee that pops its own arguments takes
+
+A callee whose calling convention makes it pop its incoming stack
+arguments (tailcc, swifttailcc, fastcc with -tailcallopt) takes their area
+rounded up to 16 bytes and may use all of it for its own tail calls:
+LowerFormalArguments force-aligns StackArgSize, sets it as
+ArgumentStackToRestore and BytesInStackArgArea, and says "Our own callers
+will guarantee the space is free by giving an aligned value to
+CALLSEQ_START". A call of it that is not a tail call gave CALLSEQ_START the
+unaligned size of its arguments, though CALLSEQ_END's callee-pop amount
+was the aligned one. With 24 bytes of stack arguments the caller reserved
+24, so frame lowering laid one of the caller's own stack objects at
+[sp+24, sp+32), inside the callee's 32: when the callee tail-called a
+function with no stack arguments, that function's frame record landed on
+the caller's local, and the caller read back the callee's return address.
+
+Reserve the aligned size in CALLSEQ_START and ADJCALLSTACKDOWN, in both
+SelectionDAG and GlobalISel, for every call of a callee that pops its
+arguments: it is the size the callee pops.
+
+---
+--- a/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
++++ b/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
+@@ -10603,6 +10603,12 @@
+     // Since we're not changing the ABI to make this a tail call, the memory
+     // operands are already available in the caller's incoming argument space.
+     NumBytes = 0;
++  } else if (!IsTailCall && DoesCalleeRestoreStack(CallConv, TailCallOpt)) {
++    // A callee that pops its own stack arguments takes their area rounded up
++    // to the stack alignment, and may use all of it for its own tail calls
++    // (LowerFormalArguments). Reserve that much, so that the bytes past the
++    // arguments are never one of our own stack objects.
++    NumBytes = alignTo(NumBytes, Subtarget->getFrameLowering()->getStackAlign());
+   }
+ 
+   // FPDiff is the byte offset of the call's argument area from the callee's.
+--- a/llvm/lib/Target/AArch64/GISel/AArch64CallLowering.cpp
++++ b/llvm/lib/Target/AArch64/GISel/AArch64CallLowering.cpp
+@@ -1549,19 +1549,23 @@
+   // Add dead flag to already inserted implicit-def.
+   MIB->addRegisterDead(AArch64::LR, TRI);
+ 
+-  uint64_t CalleePopBytes =
+-      doesCalleeRestoreStack(Info.CallConv,
+-                             MF.getTarget().Options.GuaranteedTailCallOpt)
+-          ? alignTo(Assigner.StackSize, 16)
+-          : 0;
++  bool CalleePops = doesCalleeRestoreStack(
++      Info.CallConv, MF.getTarget().Options.GuaranteedTailCallOpt);
++  // A callee that pops its own stack arguments takes their area rounded up
++  // to 16 bytes, and may use all of it for its own tail calls
++  // (lowerFormalArguments). Reserve that much, so that the bytes past the
++  // arguments are never one of our own stack objects.
++  uint64_t NumBytes =
++      CalleePops ? alignTo(Assigner.StackSize, 16) : Assigner.StackSize;
++  uint64_t CalleePopBytes = CalleePops ? NumBytes : 0;
+ 
+   // See AArch64FunctionInfo::HasWinCallToCalleePopFunction.
+   if (Subtarget.isTargetWindows() && CalleePopBytes != 0)
+     MF.getInfo<AArch64FunctionInfo>()->setHasWinCallToCalleePopFunction(true);
+ 
+-  CallSeqStart.addImm(Assigner.StackSize).addImm(0);
++  CallSeqStart.addImm(NumBytes).addImm(0);
+   MIRBuilder.buildInstr(AArch64::ADJCALLSTACKUP)
+-      .addImm(Assigner.StackSize)
++      .addImm(NumBytes)
+       .addImm(CalleePopBytes);
+ 
+   // If Callee is a reg, since it is used by a target specific
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/tailcc-callee-pop-reserved-area.ll
+@@ -0,0 +1,37 @@
++; RUN: llc -mtriple=aarch64-linux-gnu -stop-after=finalize-isel < %s | FileCheck %s --check-prefix=MIR
++; RUN: llc -mtriple=aarch64-linux-gnu -global-isel -global-isel-abort=1 -stop-after=finalize-isel < %s | FileCheck %s --check-prefix=MIR
++; RUN: llc -mtriple=arm64-apple-macosx < %s | FileCheck %s --check-prefix=DARWIN
++
++; A tailcc function pops its incoming stack arguments, and takes their area
++; rounded up to 16 bytes, all of which it may use for its own tail calls:
++; here three i64s past the eight registers, 24 bytes, an area of 32. A call
++; of it that is not a tail call reserves the 32 it pops, so no stack object
++; of the caller lies in the callee's area. A tail call the callee makes
++; with no stack argument lays the next frame over the whole area, and on
++; Darwin that frame's record would land on the caller's local.
++
++declare void @use(ptr)
++
++define tailcc void @pops(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6, i64 %a7, i64 %a8, i64 %a9, i64 %a10) {
++  call void @use(ptr null)
++  ret void
++}
++
++define i64 @keeps(i64 %x) {
++; MIR-LABEL: name: keeps
++; MIR:         ADJCALLSTACKDOWN 32, 0
++; MIR:         BL @pops
++; MIR:         ADJCALLSTACKUP 32, 32
++; DARWIN-LABEL: _keeps:
++; DARWIN-NOT:     [sp, #24]
++; DARWIN:         bl _pops
++; DARWIN-NEXT:    sub sp, sp, #32
++; DARWIN-NOT:     [sp, #24]
++; DARWIN:         ret
++  %slot = alloca i64, align 8
++  store i64 %x, ptr %slot
++  call void @use(ptr %slot)
++  call tailcc void @pops(i64 0, i64 1, i64 2, i64 3, i64 4, i64 5, i64 6, i64 7, i64 8, i64 9, i64 10)
++  %v = load i64, ptr %slot
++  ret i64 %v
++}

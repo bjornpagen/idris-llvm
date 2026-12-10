@@ -1,0 +1,4 @@
+# Each list line's concatenations read is built there and read by nothing
+# else: its elements are the text's pieces, so no sink of line's code reads
+# a list its constructors build, before references are counted.
+graded: composed=@Main.line

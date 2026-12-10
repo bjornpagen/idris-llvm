@@ -1,0 +1,15 @@
+str_put_f64: reads back as the double: ok
+str_put_f64: no shorter text reads back: ok
+str_put_f64: the nearest of the shortest, ties to the even digit: ok
+str_put_f64: the runtime's layout: ok
+str_to_double: strtod's double for every decimal text: ok
+str_to_double: integer literals of every base read as the nearest double: ok
+str_to_double: inf, infinity and nan in any case, signed: ok
+str_to_double: every named malformed text reads as 0.0: ok
+round trip: str_to_double of str_put_f64: ok
+to_int: truncated toward zero, modulo 2^64: ok
+box: every exponent with the edge significands: ok
+every operation borrows its argument and returns one owned result: ok
+doubles: exit 0
+mutants: each caught
+doubles --mutants: exit 0

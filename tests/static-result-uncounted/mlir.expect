@@ -1,0 +1,4 @@
+# name's result is static data, every value it returns a literal or its own
+# result, so main's value of it is static and main counts nothing, though
+# it passes the value twice; and nothing counts static data anywhere.
+owned: counts-nothing=@Main.main statics-uncounted

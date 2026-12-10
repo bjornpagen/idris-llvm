@@ -1,0 +1,753 @@
+\section{The Closure Algorithm}%
+\label{sec:closurealg}
+
+In this section, we present a version of the algorithm of \firstpaper, computing in exponential space and time. We call it ``the Closure Algorithm''
+since an important component of the algorithm (and a cause of combinatorial explosion) is the computation of transitive closure to find the
+effect of any number of loop iterations.  We need the Closure Algorithm because our polynomial-space
+solution evolved from this one, and moreover our \emph{proof} for the efficient algorithm relies on the correctness of its predecessor.
+
+In fact, the algorithm below is already a step beyond \firstpaper: even if it is still exponential, it is somewhat simplified.
+Since this is not the main contribution here, we have decided to present it, in this section, concisely
+and without proofs, to allow the reader to understand and proceed quickly to our new polynomial-space algorithm.
+ For completeness, Appendix~\ref{sec:proof-appendix} includes proofs that show that the Closure Algorithm below is equivalent to the old one \firstpaper.
+
+\subsection{Symbolic semantics}%
+\label{sec:AMPsemantics}
+
+We present our analysis as symbolic semantics that assigns to every command $\C$ a symbolic abstract value $\sempar{C}^S \in \wp(\absppol)$,
+that is, a set of AMPs.   For atomic commands, this set is a singleton:
+%
+ \begin{align*}
+& \sempar{{\askip}}^S = \{\idppol\} &&
+\sempar{{\acopy{i}{j}}}^S = \{{\ampcopy}_{ij}\} \\
+& \sempar{{\asum{i}{j}{k}}}^S = \{{\ampsum}_{ijk}\} &&
+\sempar{{\amul{i}{j}{k}}}^S = \{{\ampmul}_{ijk}\}
+ \end{align*}
+%
+where ${\ampcopy}_{ij}$, ${\ampsum}_{ijk}$ and ${\ampmul}_{ijk}$ are AMPs defined by:
+\begin{alignat*}{2}  \label{eq:atomicAMPs}
+& {\ampcopy}_{ij}(x_1,\dots,x_n) = \tuple{x_1,\dots,x_{i-1},x_j,x_{i+1},\dots,x_n} \\
+& {\ampsum}_{ijk}(x_1,\dots,x_n) = \tuple{x_1,\dots,x_{i-1},x_j+x_k,x_{i+1},\dots,x_n} \\
+& {\ampmul}_{ijk}(x_1,\dots,x_n) = \tuple{x_1,\dots,x_{i-1},x_j x_k,x_{i+1},\dots,x_n} \,.
+% & {\ampcopy}_{ij}[i] = x_{j}, &\text{ and }&  {\ampcopy}_{ij}[r] = x_r \text{ for all } r\ne i \\
+% & {\ampsum}_{ijk}[i] = x_{j}+x_k, &\text{ and }& {\ampsum}_{ijk}[r] = x_r \text{ for all } r\ne i \\
+% & {\ampmul}_{ijk}[i] = x_j x_k, &\text{ and }& {\ampmul}_{ijk}[r] = x_r \text{ for all } r\ne i
+ \end{alignat*}
+%
+For composite commands, except the loop, the definition is also straightforward:
+\[ \begin{array}{lcc}
+\lsem\verb+choose C+_1\verb+ or C+_2\rsem^S &=&
+  \sempar{C$_1$}^S\cup\sempar{C$_2$}^S \\[1ex]
+\lsem{\tt C}_1 {\tt ;C}_2\rsem^S &=&
+   \sempar{C$_2$}^S\acirc\sempar{C$_1$}^S  \,. \\
+\end{array}
+\]
+To handle a loop command, $\verb+loop X+_\ell \verb+ {C}+$, we first compute $\setS = \sempar{C}^S$, obtaining a representation of the possible effects of any
+\emph{single iteration}.   Then we have to apply certain operations to calculate, from $\setS$, the effect of the entire loop:
+\[   \lsem\verb+loop X+_\ell \verb+ {C}+\rsem^S  =  LC({\sempar{C}^S})[x_\ell/\tau] \,. \]
+The rest of this section builds up to the definition of the function $LC$ and the explanation of the above expression.
+
+\begin{exa}\label{ex:motivate-sdl}
+Consider the following loop (also considered in Section~\ref{sec:alg-ideas}):
+\begin{Verbatim}[codes={\catcode`$=3\catcode`_=8}]
+loop X$_3$ {
+   X$_2$ := X$_2$ + X$_4$;
+   X$_4$:= X$_3$;
+  choose  { X$_1$:= X$_1$ + X$_3$ } or { X$_2$:= X$_2$ + X$_3$ }
+}
+\end{Verbatim}
+The abstraction of the \emph{loop body} is the following set of AMPs:
+\[
+ \setS = \{ \tuple{ x_1 + x_3,\  x_2 + x_4,\ x_3 ,\ x_3 }, \quad  \tuple{ x_1,\  x_2 + x_3 + x_4,\ x_3 ,\ x_3 } \}.
+\]
+We will later show how this is used to compute the effect of the whole loop.
+\end{exa}
+
+\subsection{Simple Disjunctive Loops, Closure and Generalization}
+
+We cite some definitions from \firstpaper that we use in presenting the inference of the effect of a loop from an abstraction of its body.
+
+\begin{defi}
+A \emph{polynomial transition (PT)} represents the passage from a   state $\vec x = \tuple{x_1,\dots,x_n}$ to  a new state
+${\vec x}' = \tuple{x'_1,\dots,x'_n} = {\vec p}({\vec x})$ where $\vec p = \tuple{ {\vec p}[1], \dots, {\vec p}[n] }$ is a multi-polynomial.
+\end{defi}
+
+
+\begin{defi}\label{def:sdl}
+A \emph{simple disjunctive loop (SDL)} is  a finite set $\setS$ of AMPs, representing polynomial transitions.
+\end{defi}
+
+The loop is ``disjunctive'' because the meaning is that, in every iteration, any of the given transitions may be chosen.
+The sense in which \emph{abstract} MPs represent \emph{concrete} transitions calls for a detailed definition but we omit it here, since in our
+context the intent should be clear:
+we expect $\setS$ to be the result of analyzing the loop body with an analysis that generates asymptotically tight bounds.
+Importantly, a SDL does not specify the number of iterations; our analysis of a SDL generates results parameterized by the number of iterations as well as the initial
+ state. For this purpose, we now introduce $\tau$-polynomials, where $\tau$ (for ``time'') is a parameter to represent the number of iterations.
+%
+\begin{defi}
+$\tau$-polynomials are polynomials in $x_1,\dots,x_n$ and $\tau$.
+\end{defi}
+As $\tau$ represents the number of iterations, it is not a component of the state vector, which still has dimension $n$.
+If $p$ is a $\tau$-polynomial, then $p(v_1,\dots,v_n)$ is the result of substituting each $v_i$ for the respective $x_i$;
+and we also write $p(v_1,\dots,v_n,t)$ for the result of substituting $t$ for $\tau$ as well.
+% The set of $\tau$-polynomials in $n$ variables ($n$ known from context) is denoted $\tpol$.
+
+We form multi-polynomials from $\tau$-polynomials to represent the
+effect of a variable number of iterations.
+For example, the $\tau$-polynomial transition $\tuple{x'_1,x'_2} = \tuple{x_1,\ x_2+\tau x_1}$ represents the effect of repeating ($\tau$ times) the assignment
+$\X_2 \verb/:=X/_2+\X_1$.   The effect of iterating the composite command:
+$\X_2 \verb/:=X/_2+\X_1\verb/; X/_3\verb/:=X/_3+\X_2$ has an effect described by  ${\vec x}' = \tuple{x_1,\ x_2+\tau x_1, \ x_3 + \tau x_2 + \tau^2 x_1}$
+(note that this is an upper bound which is not reached precisely, but is correct up to a constant factor).
+We denote the set of $\tau$-multi-polynomials by $\tppol$.
+%
+We should note that composition ${\vec q}\circ {\vec p}$ over $\tppol$ is performed by substituting ${\vec p}[i]$ for each occurrence of $x_i$ in $\vec q$.
+Occurrences of $\tau$ are unaffected (since $\tau$ is not part of the state).
+
+The notion of \emph{abstract (multi-) polynomials} is  extended naturally to abstract $\tau$-(multi-) polynomials. We denote the set of abstract $\tau$-polynomials
+(respectively, multi-polynomials) by $\tabspol$ (respectively, $\tabsppol$).
+The \emph{SDL Problem} is to compute, from $\setS$, a set of abstract $\tau$-multi-polynomials that represent the effect of any number of
+loop transitions, where $\tau$ is used to express dependence on the number of transitions.  As for general programs, we focus on
+loops which are polynomially bounded, and search for attainable bounds; these notions are defined as follows.
+
+\begin{defi}
+A SDL $\setS$ is said to be \emph{polynomially bounded} when there exists a $\tau$-MP, $\vec b$,  such that for all
+${\vec x}\in \nats^n$, if we start with $\vec x$ and consecutively apply $t$ arbitrary transitions from $\setS$, the final state $\vec y$ satisfies
+${\vec y}\le {\vec b}({\vec x},t)$.
+\end{defi}
+Note that we require a polynomial bound dependent on the number of iterations $t$, considering $t$ as an independent variable.
+This makes the SDL analysis independent of the program context where the SDL is extracted from. Clearly, when we plug the results of SDL analysis
+back into a context where the number of iterations is also bounded by a polynomial,
+we shall obtain a polynomial bound on the final state in terms of the program variables (eliminating $t$).
+\begin{defi}\label{def:SDLattainable}
+Given SDL $\setS$ and a function ${\vec f}:\nats^{n+1} \to \nats^n$
+(in the current context, $\vec f$ will be a $\tau$-MP)
+we say that $\vec f$ is \emph{attainable over $\setS$} if  there are constants $d>0$, ${\vec x}_0$ such that
+for all ${\vec x}\ge {\vec x}_0$, for infinitely many values $t>0$, there exist ${\vec y}_0,\dots,{\vec y}_t$ such that
+\[
+ {\vec y}_0 = {\vec x} ; \quad
+\forall i<t\,. \exists {\vec p}\in\setS \,.  {\vec y}_{i+1} = {\vec p}({\vec y}_i)  ;
+\quad
+\text{and }
+{\vec y}_t \ge d{\vec f}({\vec x}, t).
+\]
+\end{defi}
+
+We remark that SDLs enjoy the properties we pointed out in Section~\ref{sec:coreProperties}. In particular, a complete set of attainable lower bounds provides
+a tight asymptotic upper bound as well.
+In \firstpaper, we studied the SDL problem, and what we present next
+is an improved version of our solution from that article; the difference is explained at the end of this section.
+% (and a full proof of the equivalence of the algorithms is in Appendix~\ref{sec:proof-appendix}).  %referee says: this is unnecessary repetition
+The solution consists of applying two operators to a set of ($\tau$)-AMPs, which we shall now define.
+The first, \emph{abstract closure}, naturally represents the limit-set of accumulated iterations.
+
+
+\begin{defi}[abstract closure]
+ For finite
+$P\subset \tabsppol$, we define $\closure{P}$ to be the smallest set including $\idppol$ and the elements of $P$, and closed under AMP composition.
+\end{defi}
+%
+In \firstpaper we proved that when loop $\setS$ is polynomially
+bounded, the abstract closure of $\setS$ is finite, and can be computed in a finite number of steps.
+Briefly, the reason that the closure must be finite, when the loop is polynomially bounded,
+is that the polynomials in the abstract closure are of bounded degree (since they are valid lower bounds).
+Moreover, there is a finite number of different abstract polynomials of any given degree.
+
+\begin{exa}\label{ex:closure}
+In Example~\ref{ex:motivate-sdl} we have seen that
+\[
+ \setS = \{ \tuple{ x_1 + x_3,\  x_2 + x_4,\ x_3 ,\ x_3 }, \quad  \tuple{ x_1,\  x_2 + x_3 + x_4,\ x_3 ,\ x_3 } \}.
+\]
+Computing $\closure{\setS}$ adds $\idppol$ as well as the composition of the above two AMPs, which equals
+\[
+{\vec p} = \tuple{ x_1 + x_3,\  x_2 + x_3 + x_4,\ x_3 ,\ x_3 }.
+\]
+The reader is invited to verify that this gives a composition-closed set.
+\end{exa}
+
+The second operation is called \emph{generalization} and its role is to capture the behaviour of
+variables that grow by accumulating increments in the loop, and make explicit the dependence on the
+number of iterations.   The identification of which additive terms in a MP should be considered as increments that accumulate
+is at the heart of our problem, and its solution led to the definition of \emph{iterative MPs} and \emph{iterative kernel} below.
+
+
+\begin{defi}
+The \emph{support} $\sup p$ of a polynomial $p$ is the set of variables on which it depends, identified by their indices,
+ e.g., $\sup (x_1x_3+x_4) = \{1,3,4\}$.
+%  For a multi-polynomial $\vec p$ and a set $V\subseteq [n]$,  we define $\sup {\vec p}[V]$ to be $\bigcup_{i\in V} \sup {\vec p}[i]$.
+ \end{defi}
+
+\begin{defi}
+For $\vec p$ an (abstract) multi-polynomial,
+we say that $x_i$ is \emph{self-dependent} in $\vec p$ if $i \in \sup{\vec p}[i]$.
+We also say that the entry $\vec p[i]$ is self-dependent; the choice of term depends on context and the meaning should be clear either way.
+We denote by $\sd{\vec p}$ the set $\{i \,:\, i \in \sup{\vec p}[i]\}$, i.e., the self-dependent variables of $\vec p$.
+\end{defi}
+
+It is easy to see that, given that variable $\X_i$ is polynomially bounded in a loop, if $x_i$ is self-dependent, then $\vec p[i]$ must be of the form $x_i + q$,
+where $q$ is a polynomial that does not depend on $x_i$ (we say that $x_i$ is \emph{linearly self-dependent} in $\vec p$).
+Otherwise, $\vec p$ represents a transition that multiplies $\X_i$ by a non-constant quantity and iterating $\vec p$
+will cause exponential growth.
+
+\begin{defi}\label{def:dublin-free}
+We call an (abstract) MP $\vec p$ \emph{doubling-free} if for any $i$, if entry ${\vec p}[i]$ has a monomial ${\mathfrak m}\cdot x_i$ then ${\mathfrak m} = 1$.
+\end{defi}
+Assuming that we have made sure that a loop under analysis is polynomially bounded (as briefly discussed in Section~\ref{sec:outline} and more fully in \firstpaper),
+  then all the loop transitions must be doubling-free.
+Hence if ${\vec p}[i]$ depends on $x_i$, it must include the monomial $x_i$.
+
+\begin{defi}\label{def:iterative}
+Let $\vec p \in \absppol$.
+A monomial $x_{i_1}\dots x_{i_n}$ is called \emph{iterative} with respect to $\vec p$ if all $i_k$ belong to $\sd{\vec p}$.
+We call $\vec p$ \emph{iterative} if all its monomials are iterative with respect to $\vec p$.
+% Moreover, its dependence graph
+%  $G({\vec p})$ does not have any simple cycle longer than one arc. In other words,
+% it consists of a directed acyclic graph (DAG) plus some self-loops (we call this \emph{quasi-acyclic}).
+\end{defi}
+Iterative AMPs are crucial in the analysis of loops as, intuitively, they represent a transformation that can happen multiple times.  To see what we mean compare
+the following assignment statements:
+\begin{itemize}
+\item $\X_1 \verb/:=X/_2\verb/+X/_3$, represented by the AMP ${\vec p} = \tuple{x_2+x_3,x_2,x_3}$.  Both $x_2$ and $x_3$ are
+self-dependent and therefore $\vec p$ is iterative.  In fact, if iterated any number of times, the resulting AMP is the same (in this case even the concrete MP
+remains the same, since there is no growth in the loop).
+\item $\X_1 \verb/:=X/_1\verb/+X/_3$, represented by the AMP ${\vec p} = \tuple{x_1+x_3,x_2,x_3}$.  All three variables are
+self-dependent and therefore $\vec p$ is iterative.  In fact, if iterated any number of times, the resulting AMP is the same. Importantly, the concrete
+MP will not be the same: increments of $x_3$ \emph{accumulate} in variable $\X_1$. The algorithm will have to correctly express this growth, generalizing
+$\vec p$ to $\tuple{x_1+ \tau x_3,x_2,x_3}$.
+\item $\X_1 \verb/:=X/_1\verb/+X/_3; \X_3 \verb/:=X/_2$, represented by the AMP ${\vec q} = \tuple{x_1+x_3,x_2,x_2}$.  Here $x_1$ and $x_2$
+are self-dependent, but $x_3$ (used in ${\vec q}[1]$) is not,
+therefore $\vec q$ is not iterative.  In fact, if iterated twice, we get $x_1' = x_1+x_3+x_2$; informally, the action of the first application is to add $x_3$ to
+$\X_1$ while the action of the second is to add $x_2$.  It would have been incorrect to generalize from the first step and assume that increments of $x_3$ will
+be accumulated on iteration.
+\end{itemize}
+
+\begin{defi}[ordering of multi-polynomials]
+For $\vec p,\vec q\in \absppol$ we define $\vec p \lepoly \vec q$ to hold if every monomial of $\vec p[i]$ also appears in $\vec q[i]$ for $i = 1,\ldots,n$.
+We then say that $\vec p$ is a \emph{fragment} of $\vec q$.
+\end{defi}
+
+\begin{lem}
+Let $\vec p \in \absppol$.  % be such that $G({\vec p})$ is quasi-acyclic.
+Then $\vec p$ has a unique maximal iterative fragment, which shall be denoted by $\itker{\vec p}$ (``the iterative kernel of $\vec p$'').
+\end{lem}
+
+\begin{proof}
+Every monomial which is not iterative in $\vec p$ will not be iterative in any fragment
+of $\vec p$, so form $\vec q$ by deleting all these monomials. Then we must have ${\vec i}\lepoly{\vec q}$ for any iterative ${\vec \imath}\lepoly {\vec p}$. % chktex 7
+On the other hand, $\vec q$ is clearly iterative, so $\vec q$ is the maximal iterative fragment.
+\end{proof}
+
+Note that even if all entries of $\vec p$ are non-zero, $\itker{\vec p}$ may include zeros, e.g., for ${\vec p} = \tuple{x_3,x_2,x_1+x_2}$,
+where $\itker{\vec p} = \tuple{0, x_2, x_2}$.
+
+Consider a loop that has a transition $\vec p$ with ${\vec p}[3] = x_3 + x_1 x_2$,  where $x_1$ and $x_2$ are also self-dependent in $\vec p$.
+Then the initial contents of variables $\X_1$ and $\X_2$ are preserved (or may even grow) when we iterate $\vec p$; and $\X_3$ accumulates an
+increment of (at least) $x_1 x_2$ on each iteration.  This motivates the following definition.
+
+\begin{defi}[generalization]\label{def:generalize}
+Let ${\vec p}\in \absppol$ be iterative; we define the \emph{generalization} of $\vec p$ to be
+\[
+ {\vec p}^\tau [i] = \begin{cases}
+   x_i + \tau q &  \text{if $\vec p[i] = x_i+q$} \\
+   {\vec p}[i] & \text{otherwise.}
+\end{cases}
+\]
+ \end{defi}
+
+To continue the example presented above the definition, let
+\begin{align*}
+\vec p &= \tuple{x_1,\ x_2+x_1,\ x_3+x_1 x_2} \\
+\intertext{then}
+{\vec p}^\tau &= \tuple{x_1,\ x_2 + \tau x_1,\ x_3 + \tau x_1 x_2} \,.
+\end{align*}
+
+% \subsection{The Algorithm}
+% \label{sec:closurealg-final}
+
+% We formulate the analysis  as a set of equations defining an abstract semantics
+% $\sempar{C}^S$.  For atomic commands we define:
+% {
+%  \begin{align*}
+% & \sempar{{\askip}}^S = \{\alpha(\idppol)\} &&
+% \sempar{{\acopy{i}{j}}}^S = \{\alpha({\ampcopy}_{ij})\} \\
+% & \sempar{{\asum{i}{j}{k}}}^S = \{\alpha({\ampsum}_{ijk})\} &&
+% \sempar{{\amul{i}{j}{k}}}^S = \{\alpha({\ampmul}_{ijk})\}
+%  \end{align*}
+% }
+% where ${\ampcopy}_{ij}$, ${\ampsum}_{ijk}$ and ${\ampmul}_{ijk}$ are the MP representations of the basic operations (Page~\pageref{eq:atomicAMPs}}).
+% Note that now, the semantics of an atomic command is a singleton set \emph{including} the corresponding AMP, while in Section~\ref{sec:semantics} we
+% defined the concrete semantics $\sempar{C}$ to be \emph{equal} to the mapping represented by the MP.
+% \noindent
+% For composite commands,
+% \[ \begin{array}{lcc}
+% \lsem\verb+choose C+_1\verb+ or C+_2\rsem^S &=&
+%   \sempar{C$_1$}^S\cup\sempar{C$_2$}^S \\[1ex]
+% \lsem{\tt C}_1 {\tt ;C}_2\rsem^S &=&
+%    \sempar{C$_2$}^S\acirc\sempar{C$_1$}^S  , \\[1ex]
+%   \lsem\verb+loop X+_\ell \verb+ {C}+\rsem^S &=&
+% LC({\sempar{C}^S})[x_\ell/\tau],
+% \end{array}
+% \]
+We  now define the operators used in analysing a loop command:
+\begin{align}
+ Gen(\setS) &= \setS \cup \{ \itker{\vec p}^\tau \mid {\vec p}\in \setS \}, \\
+ LC(\setS) &= \closure{Gen(\closure{\setS})}. \label{eq:newLC}
+ \end{align}
+Recall that we have defined
+\[   \lsem\verb+loop X+_\ell \verb+ {C}+\rsem^S = LC({\sempar{C}^S})[x_\ell/\tau]   \,. \]
+This means that one takes the set $\setS$ representing the analysis of the loop body, applies the function $LC$, which generates $\tau$-AMPs,
+and concludes by substituting $x_\ell$, the maximum number of iterations, for $\tau$.
+
+
+\begin{exa} In Example~\ref{ex:motivate-sdl} we have seen that
+\[
+ \setS = \{ \tuple{ x_1 + x_3,\  x_2 + x_4,\ x_3 ,\ x_3 }, \quad  \tuple{ x_1,\  x_2 + x_3 + x_4,\ x_3 ,\ x_3 } \}.
+\]
+and in Example~\ref{ex:closure} we have seen that $\closure{\setS}  = \setS \cup \{\idppol, {\vec p}\}$ where
+\[
+{\vec p} = \tuple{ x_1 + x_3,\  x_2 + x_3 + x_4,\ x_3 ,\ x_3 }.
+\]
+Next, we apply generalization.  We will take a shortcut and apply it only to $\vec p$, as it subsumes the two previous AMPs. We have:
+\begin{alignat}{2}
+&\itker{\vec p} &=\ &\tuple{ x_1 + x_3,\  x_2 + x_3 ,\ x_3 ,\ x_3 }, \\
+&\itker{\vec p}^\tau &=\ & \tuple{ x_1 + \tau x_3,\  x_2 + \tau x_3 ,\ x_3 ,\ x_3 },
+\end{alignat}
+Then, in the final closure computation, we construct the composition
+\[
+\itker{\vec p}^\tau \acirc {\vec p} = \tuple{ x_1 + x_3 + \tau x_3,\  x_2 + x_3 + x_4 + \tau x_3 ,\ x_3 ,\ x_3 }
+\]
+and this is as high as we get. So we finish by substituting $x_3$ (being the loop bound) for $\tau$, obtaining the result
+\[
+\tuple{ x_1 + x_3 + {x_3}^2,\  x_2 + x_3 + x_4 +  {x_3}^2 ,\ x_3 ,\ x_3 } .
+\]
+% It is, of course, valid to simplify this  to $\tuple{ x_1 + x_3^2,\  x_2 + x_3^2 + x_4 ,\ x_3 ,\ x_3 }$.
+\end{exa}
+
+We conclude this section with some comments about the improvement of the above algorithm on
+\firstpaper.  First, in \firstpaper, iterative kernels were not used.
+Generalization was applied to \emph{idempotent} elements in the closure set (satisfying ${\vec p}\acirc {\vec p} = {\vec p}$);
+an idempotent AMP is not necessarily iterative,
+and the definition of the generalization operator was slightly more complex than the definition for
+iterative AMPs.   The choice to focus on idempotent elements was guided by an algebraic theorem that we used to prove the algorithm correct
+(Simon's Forest Factorization Theorem). Another difference is that in the original algorithm,
+the computation of the closure and subsequent generalization had to
+be performed in several rounds (until the set stabilized); in contrast, when generalization is applied to iterative kernels as done here, it suffices to compute
+closure, generalize and close once more, as expressed by~\eqref{eq:newLC}.
+
+
+\section{The Polynomial-Space Algorithm}%
+\label{sec:pspace-uv}
+
+In this section we provide the polynomial-space algorithm for the univariate bound problem.  We will try to present the algorithm in a way which motivates
+it and clarifies why it works.
+First, let us remind the reader that
+we are trying to compute attainable functions: such a function describes a bound
+that can be reached (for almost all inputs, on at least one possible computation for every
+such input), and therefore
+provides a lower bound on the worst-case result; moreover, we know by Theorem~\ref{thm:tightbounds} that a complete set
+of attainable bounds exists, in the sense that it
+also implies a tight upper bound (specifically, the \textbf{max} of this finite set of functions is a worst-case upper bound).
+Intuitively, since an attainable function is ``something that can happen,'' to find such functions we just have to evaluate the program symbolically
+and see what it computes: expressed as a function of the input, this will be an attainable function.
+Our evaluator will be non-deterministic and so generate a set of attainable functions. It will be then necessary to prove that this is a complete set.
+
+
+\subsection{The Simple Case:  Without Additions in Loops}%
+\label{sec:evs}
+
+As long as we do not need generalization---which is only necessary when additions are performed within a loop---our analysis (Section~\ref{sec:closurealg})
+ is nothing more than
+a symbolic evaluation, where instead of maintaining a concrete state as a vector of numbers and applying the operations numerically, we maintain
+AMPs that represent the computation so far, and apply symbolic arithmetics to them.
+While $\sempar{C}^S$ represents all the possible effects of \pgt{C}, as a set, we develop in this section a
+non-deterministic evaluator, which only follows one possible path.  Thus
+a \pgt{choose} command will be implemented verbatim---by non-deterministically choosing one branch
+ or the other.
+Similarly, in a loop, the non-deterministic evaluator literally iterates
+ its body a non-deterministic number of times.  The information that it has to maintain, besides the current command, is
+just the current symbolic state. Importantly, since we are provided with an initial univariate state, all our computation is with such states,
+which are much more compact than AMPs. Given a degree bound $d$,
+a univariate state can be represented by a vector in ${[d]}^n$.  This representation requires polynomial space.
+% Because it seems more readable, we will write the elements of a univariate state in our text
+%  as $x^{d_i}$
+% even if the only significant piece of information is the exponent.
+
+Next, we give a set of definitions for a simple non-deterministic interpreter $\evs$, which does not handle generalization (we give this simple version
+first for the sake of presentation). Throughout this presentation,
+ $\vec s$ refers to a univariate state.
+
+The interpretation of \pgt{skip}, assignment and multiplication commands is the obvious
+ \[
+\evs\sempar{\askip} \vec s  \Rightarrow   \vec s \,; \quad
+\evs\sempar{\acopy{i}{j}} \vec s   \Rightarrow    {\ampcopy}_{ij} \acirc \vec s \,; \quad
+\evs\sempar{\amul{i}{j}{k}} \vec s   \Rightarrow    {\ampmul}_{ijk} \acirc \vec s
+ \]
+where $\ampcopy$, $\ampmul$ are as in the last section, and $\Rightarrow$ is the evaluation relation.
+Since the addition of abstract univariate monomials $x^a $ and $x^b$ is $x^{\max(a,b)}$, we could simulate
+addition $\asum{i}{j}{k}$ by replacing ${\vec s}[i]$ with $\max({\vec s}[j],{\vec s}[k])$;
+however we prefer to use non-determinism and define two alternatives for evaluating this command:
+\begin{alignat*}{2}
+ &\evs\sempar{{\asum{i}{j}{k}}} {\vec s} &\quad \Rightarrow  \quad & \ampcopy_{ij} \acirc {\vec s}  \\
+ &\evs\sempar{{\asum{i}{j}{k}}} {\vec s} &\quad \Rightarrow  \quad & \ampcopy_{ik} \acirc {\vec s}
+ \end{alignat*}
+This
+non-determinism means that we can get the precise result as well as another one which is
+lower and seems redundant. However, this redundancy turns out to be advantageous later, when we get to multivariate bounds.
+
+The interpretation of the choice and sequencing commands is natural, using non-determinism to implement \pgt{choose}.
+
+\begin{alignat*}{2}
+%   &\evs\sempar{choose C$_1$ or C$_2$} {\vec s} &\quad = \quad &\pgt{either }  \evs\sempar{C$_1$} {\vec s} \pgt{  or } \evs\sempar{C$_2$} {\vec s}
+  &\evs\sempar{choose C$_1$ or C$_2$} {\vec s} &\quad \Rightarrow \quad & \evs\sempar{C$_1$} {\vec s} \\
+  &\evs\sempar{choose C$_1$ or C$_2$} {\vec s} &\quad \Rightarrow \quad & \evs\sempar{C$_2$} {\vec s} \\
+  &\evs\sempar{C$_1$; C$_2$} {\vec s} &\quad \Rightarrow\quad & \evs\sempar{C$_2$} \left( \evs\sempar{C$_1$} {\vec s} \right)
+ \end{alignat*}
+
+For the loop, since we are assuming that there is no addition---hence generalization is not necessary---we just compute composition-closure,
+i.e., iterate the loop body any finite number of times, using
+the auxiliary function $\evs^*\sempar{C}$:
+\begin{alignat*}{2}
+&\evs^*\sempar{C} {\vec s} &\quad \Rightarrow \quad &  {\vec s} \\
+&\evs^*\sempar{C} {\vec s} &\quad \Rightarrow \quad &  \evs^*\sempar{C} \left( \evs\sempar{C} {\vec s} \right) \\
+\ \\
+&\evs \lsem\pgt{loop X \{C\}}\rsem {\vec s} & = \quad & \evs^*\sempar{C} {\vec s}
+\end{alignat*}
+For any $\vec x$, the set $\sempar{C}^S \acirc {\vec x}$ and the set of possible results of evaluating $\evs\sempar{C} {\vec x}$
+ have the same maximal elements; thus they define the same worst-case bound.
+
+The difference between computing with full AMPs and evaluating with univariate states as above can be explained as follows: the effect
+of any computation path of the program is given by an expression
+\[ {\vec p}_{1} {\vec p}_{2} \dots {\vec p}_j \]
+where ${\vec p}_i$ represents the $i$th atomic command (i.e., an assignment) in the path, and juxtaposition ${\vec p} {\vec q}$ means applying ${\vec q}$
+after ${\vec p}$ (left-to-right composition).  In order to evaluate the result given an initial state $\is$, we compute
+\[ \is  {\vec p}_{1} {\vec p}_{2} \dots {\vec p}_j \,.\]
+The point is that thanks to associativity, we can parenthesize such an expression in different ways. The expression
+\[ \is ( {\vec p}_{1} {\vec p}_{2} \dots {\vec p}_j )\]
+represents transforming the path to an AMP (our symbolic semantics from the last section) and then applying the AMP to the given initial state.
+On the other hand, $\evs$ implements the computation
+\[ ((\is {\vec p}_{1} ) {\vec p}_{2} ) \dots {\vec p}_j \]
+(which is our default reading of a product---left-associative), which gains efficiency, since we only maintain a univariate state.
+
+% Note that the effect of using \emph{non-deterministic choice} to evaluate an addition instruction is that, instead of a single big polynomial, our analysis
+% non-deterministically generates the set of its monomials. Here is a small example: for the code
+% \begin{Verbatim}[codes={\catcode`$=3\catcode`_=8}]
+%    X$_1$:= X$_2$ + X$_3$;
+%    X$_3$:= X$_1$ * X$_2$
+% \end{Verbatim}
+% we do not get the AMP $\tuple{x_2+x_3, x_2, x_2^2+x_2x_3}$,  but, instead, we get either
+%  $\tuple{x_2, x_2, x_2^2}$ or
+%  $\tuple{x_3, x_2, x_2x_3}$; when applied to an initial univariate state, one of which will provide the tight bound, depending on which of $x_2$ and $x_3$
+%  has the higher degree in the initial state. Technically, what we obtain is a set of \emph{fragments} of the AMPs which constitute the precise symbolic semantics
+%  of the program.
+
+
+
+\subsection{Data-flow matrices}%
+\label{sec:matrices}
+
+When we consider loops that include addition, we have to introduce generalization, in order to account for repeated increments.
+From the definition of the function $LC$ (Eq.~\ref{eq:newLC}), we can represent each of the values of $LC( \sempar{C}^S)$ by an expression of this form:
+\begin{equation} \label{eq:exp}
+ {\vec p}_{11} {\vec p}_{12} \dots {\vec p}_{1 j_1} \,\llpar {\vec p}_{21} {\vec p}_{22} \dots {\vec p}_{2 j_2} \rrpar^\tau \,
+     {\vec p}_{31} {\vec p}_{32} \dots {\vec p}_{3 j_3} \, \llpar {\vec p}_{41} {\vec p}_{42} \dots {\vec p}_{4 j_4} \rrpar^\tau \cdots
+\end{equation}
+where each ${\vec p}_{ij}$ is an AMP from $ \sempar{C}^S$, representing a single iteration.
+
+Our interpreter will start with a given univariate state and repeatedly apply the body of the loop; due to non-determinism, each application is
+equivalent to the application of one possible AMP from $\sempar{C}^S$, so we are effectively applying
+${\vec p}_{11} {\vec p}_{12} \dots $.  However, the parenthesized
+expressions need a different handling. In order to compute $\llpar {\vec p} \rrpar ^\tau$, even if we only want to evaluate it on a univariate state---i.e.,
+$\is \llpar {\vec p} \rrpar ^\tau$---we need to know more about $\vec p$: namely, we have to identify self-dependent variables, and to ensure that
+generalization is sound (i.e., only applied to iterative fragments).
+In order to track variable dependences and verify self-dependence, we now introduce \emph{data-flow matrices} and add their maintenance to our interpreter.
+
+ \begin{defi}[Data-Flow Matrix]
+Given ${\vec p}\in \absppol$, its data-flow matrix $\dfm({\vec p})$ is a Boolean matrix $M \in M_n(\bools)$
+such that $M_{ij}$ is 1 if ${\vec p}[j]$ depends on $x_i$, and 0 otherwise.
+\end{defi}
+
+ \begin{exa}\label{ex:dfm}
+ A data-flow matrix can be associated with any sequence of assignments. Consider
+the command $\X_1 \verb/:=X/_1\verb/*X/_2\verb/; X/_3 \verb/:=X/_2\verb/+X/_3$, in a program with $n=3$ variables,
+it is represented by the AMP ${\vec p} = \tuple{x_1 x_2, x_2, x_2+x_3}$.  The data-flow matrix is
+ \[\dfm({\vec p}) = \begin{bmatrix} 1 & 0 & 0\\ 1 & 1 & 1\\ 0 & 0 & 1\end{bmatrix} \,. \]
+\end{exa}
+
+In previous works~\cite{NW06,JK08,BJK08}, matrices were not Boolean, and the values of their components used to differentiate types of value dependence
+(the precise meaning of ``type'' varies). For our algorithm, we find that we only need to track one type of dependence, namely linear dependence.
+Non-linear dependence will not be tracked at all (it could be, but this would complicate the algorithm; we go by the rule of maintaining the minimal
+information necessary for a purpose).
+
+\begin{defi}[Linear Data-Flow Matrix]
+Given ${\vec p}\in \absppol$, its \emph{linear} data-flow matrix $\ldfm({\vec p})$ is a Boolean matrix $M \in M_n(\bools)$
+such that $M_{ij}$ is 1 if ${\vec p}[j]$ depends on $x_i$ \emph{linearly}, and 0 otherwise.
+\end{defi}
+
+ \begin{exa}
+For $\vec p$ as in Example~\ref{ex:dfm},
+ \[\ldfm({\vec p}) = \begin{bmatrix} 0 & 0 & 0\\ 0 & 1 & 1\\ 0 & 0 & 1\end{bmatrix} \,. \]
+\end{exa}
+
+ In order to compute data-flow matrices for composite commands we use ordinary Boolean matrix
+product. The reader is invited to verify that, if $A$ represents a command \pgt{C} and $B$ represents command \pgt{D},
+ then $A\mtimes B$ represents the data-flow in $\pgt{C;D}$. This works both for $\dfm$ and for $\ldfm$.  In terms of AMPs, we have
+ \begin{lem}\label{lem:dfm-pq}
+The matrix abstraction commutes with left-to-right composition: $\dfm({\vec p}{\vec q}) = \dfm({\vec p})\dfm({\vec q})$ and
+$\ldfm({\vec p}{\vec q}) = \ldfm({\vec p})\ldfm({\vec q})$.
+\end{lem}
+
+
+Let us define some notations.  $I$ is the identity matrix (we always assume that the dimension is fixed by context; it is the number of variables in the
+program under analysis).   The ``assignment'' matrix $A(j,i)$ represents the data-flow in the command $\acopy{i}{j}$.  It differs from $I$ in a single column,
+column $i$, which is the $j$th unit vector:
+\[
+\renewcommand{\arraystretch}{1.2}
+A(j,i) = \quad
+\begin{blockarray}{cccccc}
+ & & & i \\
+\begin{block}{c[ccccc]}
+    & 1   &  & 0\\
+   & & \ddots & 0  \\
+   &  & & 0 & \\
+  j &  & & 1 & \ddots \\
+    &  & & 0 &  & 1 \\
+\end{block}
+\end{blockarray}
+ \]
+
+We similarly define $E(i)$ (``erase'') to differ from $I$ in having the $i$th column zero.  This represents the LDFM of $\amul{i}{j}{k}$.
+The following observations will be useful.
+\begin{itemize}
+\item Let $M$ be an LDFM representing some transformation $\vec p$.
+  Then $I\land M$ (the $\land$ is applied component-wise) gives the self-dependent variables  of $\vec p$ (as the non-zero diagonal elements).
+ \item $(I\land M)\cdot M$ is precisely $\ldfm(\itker{\vec p})$.
+\end{itemize}
+
+
+
+\subsection{Maintaining Data-Flow Matrices in Non-Looping Commands}%
+\label{sec:evm}
+
+Next, we give to each non-loop command a (non-deterministic) semantics in terms of both a univariate state and a data-flow matrix. The evaluator $\evm$
+computes this semantics. It is invoked as $\evm \sempar{C} {\vec s}$, to evaluate command $\C$ over initial univariate state
+$\vec s$.
+This returns a pair: the final state and a data-flow matrix, abstracting the computation that took the given state to the final one.
+See Figure~\ref{fig:evm}.  Note that in the case of addition, even if we use the fact that the sum of two abstract monomials equals one of them,
+we still record the data-flow from both summands.
+%
+
+
+\begin{figure}[tb]
+ \begin{alignat*}{2}
+&\evm\sempar{{\askip}} {\vec s} &\quad \Rightarrow  \quad & (\vec s, I) \\
+&\evm\sempar{{\acopy{i}{j}}} {\vec s} &\quad \Rightarrow \quad & ({\ampcopy}_{ij} \acirc {\vec s} , A(j,i) )    \\
+&\evm\sempar{{\amul{i}{j}{k}}} {\vec s} &\quad \Rightarrow \quad & ({\ampmul}_{ijk} \acirc {\vec s},  E(i) ) \\
+&\evm\sempar{{\asum{i}{j}{k}}} {\vec s} &\quad \Rightarrow  \quad & ({\ampcopy}_{ij} \acirc {\vec s}, A(j,i)+A(k,i) )  \\
+&\evm\sempar{{\asum{i}{j}{k}}} {\vec s} &\quad \Rightarrow  \quad & ({\ampcopy}_{ik} \acirc {\vec s}, A(j,i)+A(k,i) )  \\
+ & \evm\sempar{choose C$_1$ or C$_2$} {\vec s} &\quad \Rightarrow \quad& \evm\sempar{C$_1$} {\vec s} \\
+ & \evm\sempar{choose C$_1$ or C$_2$} {\vec s} &\quad \Rightarrow \quad& \evm\sempar{C$_2$} {\vec s} \\
+ &\evm\sempar{C$_1$; C$_2$} {\vec s} &\quad \Rightarrow\quad &   \pgt{let }({\vec s}_1, M_1) = \evm\sempar{C$_1$}{\vec s}  \pgt{;}
+\quad   \pgt{let }({\vec s}_2, M_2) = \evm\sempar{C$_2$}{\vec s}_1\\
+&&&  \pgt{in}\quad ({\vec s}_2, M_1\mtimes M_2)
+\end{alignat*}
+\caption{The main function of the analyzer, except for loop handling.}%
+\label{fig:evm}
+\end{figure}
+
+\subsection{Handling loops}%
+\label{sec:loops}
+
+When we handle a loop, we will be (in essence) evaluating expressions of the type in Section~\eqref{eq:exp}.
+We now outline the ideas used for simulating a parenthesized sub-expression $\llpar {\vec p}_{1} {\vec p}_{2} \dots {\vec p}_j\rrpar^\tau$.
+
+We introduce the following notation
+ for changing a set of components of $\vec x$:
+
+ \begin{defi}
+ For $Z\subset [n]$, and an $n$-tuple $\vec x$,
+ ${\vec x}[Z\gets 0]$ is obtained by changing the components indexed by $Z$ to 0.
+ \end{defi}
+
+ We can use this notation with univariate states as well as with (abstract) MPs.  In fact, we note that ${\vec x}[Z\gets 0] = \idppol[Z\gets 0]\acirc {\vec x}$.
+
+Let us recall how, in the Closure Algorithm, we arrive at $\itker{\vec p}^\tau$ for some ${\vec p} \in \closure{\sempar{C}^S}$.
+\begin{enumerate}
+\item We form ${\vec p} \in \closure{\sempar{C}^S}$ as
+${\vec p} =  {\vec p}_{1} {\vec p}_{2} \dots {\vec p}_j$ where every ${\vec p}_i \in \sempar{C}^S$ represents the effect of an iteration.
+\item We reduce $\vec p$ to $\itker{\vec p}$. This involves deleting monomials which are not self-dependent.
+\item We apply generalization to form $\itker{\vec p}^\tau$.
+\end{enumerate}
+Our PSPACE algorithm never forms $\vec p$.  But it goes through ${\vec p}_{1}, {\vec p}_{2} \dots {\vec p}_j$ while simulating their action on an
+initial univariate
+state, say $\vec x$.  If we always do this faithfully, we end up with a result that corresponds to an application of $\vec p$ to the univariate state,
+${\vec p}\acirc {\vec x}$.
+Now we have two challenges:
+\begin{enumerate}
+ \item how to obtain $\itker{\vec p}\acirc {\vec x}$, which may differ from ${\vec p}\acirc {\vec x}$.
+ \item how to simulate generalization.
+\end{enumerate}
+
+\noindent
+ The solution to both challenges involves two tools: first, the data-flow matrix; second, we modify the initial state for the simulation of this sequence
+ of loop iterations by non-deterministically setting a set of components to \emph{zero}.  Let us explain how this handles the challenges.
+
+ \begin{enumerate}
+ \item $\itker{\vec p}$ is obtained from $\vec p$ by deleting all non-iterative monomials.
+It is easy to see that \[\itker{\vec p}\acirc {\vec x} = {\vec p}\acirc ({\vec x}[\overline{\sd{\vec p}}\gets 0]),\]
+where by $\overline S$ we mean the complement of $S$.
+Our interpreter will guess a set $Z$ and replace $\vec x$ with ${\vec x}[Z\gets 0]$. After simulating a number of iterations of the loop---corresponding to the
+application of some ${\vec p}\in \closure{\sempar{C}^S}$---we verify that we made a valid guess, meaning that all variables not in $Z$ are
+self-dependent in $\vec p$, using the associated data-flow matrix.  Note that a set larger than $\overline{\sd{\vec p}}$ is considered valid; this
+is important for the next point.
+
+\item Consider ${\vec p}[i]$ of the form $x_i + q$, where $q(x_1,\dots,x_n)$ depends only on self-dependent variables:
+ such an entry is subject to generalization, multiplying $q$ by $\tau$,
+which is later replaced by the loop bound $x_\ell$. In algorithm $GEN$ below, we shall multiply by $x_\ell$ directly without the intermediate use of the
+$\tau$ symbol. So the expected result is
+$x_i + x_\ell \cdot q$, which, when evaluated with abstract univariate states, is $\max(x_i, x_\ell \cdot q)$.
+We see that we can get a correct result in the following way: we non-deterministically either set $x_i$ to 0, and at the end
+multiply the $i$'th component of the result by $x_\ell$, or we modify neither $x_i$ nor the final state.
+  In the first case we  compute $x_\ell \cdot q$, and in the
+second $\max(x_i, q)$.  The latter result is always sound (it skips generalization), while the former is sound as long as generalization can be
+rightfully applied, a condition which can be checked using the data-flow matrix (namely that we have evaluated an iterative MP and that $i\in \sd{\vec p}$).
+\end{enumerate}
+
+\noindent
+The code for interpreting a loop is  presented in Figure~\ref{fig:evmoast}.
+% duplicate explanation - see below figure
+%  uses function $\evm^*$ for ``straight'' computation, yielding elements of $\closure{\sempar{C}^S}$,
+% and function $\evm^\oast$ for applying generalization where possible (using function $GEN$, explained below).
+%
+\begin{figure}[t]
+\[\begin{array}{lcl}
+\evm \lsem\verb/loop X/_\ell \verb/{C}/\rsem{\vec s} & \Rightarrow & \evm^\oast\sempar{C}(\ell, {\vec s}) \\
+\text{\ } \\
+\evm^*\sempar{C} {\vec s} & \Rightarrow &  ({\vec s}, I) \\
+\evm^*\sempar{C} {\vec s} & \Rightarrow &    \pgt{let }({\vec s}_1, M_1) = \evm\sempar{C}{\vec s}  \pgt{;} \quad  \pgt{let }({\vec s}_2, M_2) = \evm^*\sempar{C}{\vec s}_1  \\
+&&\pgt{in}\quad ({\vec s}_2, M_1\mtimes M_2)  \\
+\text{\ } \\
+\evm^\oast\sempar{C}(\ell, {\vec s}) & \Rightarrow & ({\vec s}, I) \\[1ex]
+%
+\evm^\oast\sempar{C}(\ell, {\vec s}) & \Rightarrow &  \pgt{let } Z \subset [n];
+  \pgt{let }({\vec s}_1, M_1) =  GEN(Z, \ell, \, \evm^*\sempar{C} ({\vec s} [Z\gets 0])) \pgt{;} \\
+&&\pgt{let }({\vec s}_2, M_2) = \evm^\oast\sempar{C}(\ell,{\vec s}_1) \\
+&&\pgt{in}\quad ({\vec s}_2, M_1\mtimes M_2) \\
+\end{array}\]
+%
+\caption{Loop handling (up to the $GEN$ function).  The construct $\pgt{let } Z \subset [n]$ non-deterministically selects a set.}%
+\label{fig:evmoast}
+\end{figure}
+%
+The non-deterministic alternatives for $\evm^*$ and $\evm^\oast$ correspond to zero or more loop iterations respectively.
+Note how the definition of $\evm^\oast$  corresponds to the expression
+$\closure{Gen(\closure{\sempar{C}^S})}$ in Equation~\ref{eq:newLC}:  an element of the inner closure, $\closure{\sempar{C}^S}$,
+ corresponds to a simulation of a finite number
+of iterations, as done by function $\evm^*$; an element of the outer closure is a composition of a finite number of elements, some of which are generalized
+(we actually generalize whenever possible).
+
+Function $GEN$ checks, using the data-flow matrix, whether we have indeed simulated an iterative MP,
+and if we did, it applies generalization by multiplying by $x_\ell$ the outcome of self-dependent variables that have been initialized to zero
+in this sub-computation.  As explained above, the effect is that we multiply the
+increments (the term $q$ where ${\vec p}[i] = x_i + q$).
+
+\medskip
+\parbox{0.9\textwidth}{  %to prevent a page break
+\(
+GEN(Z, \ell, ({\vec s}, M)) = \text{\ if\ } ( \forall i\notin Z : M_{ii}=1 )
+ \text{\ then\ } ({\vec s}^{gen},M^{gen}) \text{\ else\ } ({\vec s},M) \)
+\par\smallskip
+where
+\[
+ {\vec s}^{gen} =  {\vec s} \prod_{i \in Z : M_{ii}=1\kern -1ex} {\ampmul}_{i i \ell} \qquad\qquad
+ {M^{gen}} =   (I\land M) M (I\land \overline M) \lor (I\land M)
+%  {M^{gen}} =   M \prod_{i : M_{ii}=1 \land (\exists j\ne i : M_{jj}=M_{ji}=1)\kern -1ex} C_{i i \ell} \,.
+\]
+}
+
+Note that the multiplication is performed by applying ${\ampmul}_{i i \ell}$ for each such $i$.
+There may be several such indices, hence the use
+of $\prod$ notation in ${\vec s}^{gen}$\ (it expresses iteration of postfix composition).
+The formula for $M^{gen}$ deserves some explanation.  Note that it does not depend on $Z$ at all. This
+is important for the correctness proof. Informally, assuming we have reached the current state by simulating a
+sequence of assignments equivalent to an AMP $\vec p$, the expression $(I\land M) M$ is $\ldfm(\itker{\vec p})$;
+multiplying by $(I\land \overline M)$ results in \emph{removing} from this matrix the columns that correspond to self-dependent
+entries; and then we put them back by adding $I\land M$.  The point of this exercise can be seen in the next example.
+
+\begin{exa}
+We illustrate an application of function $GEN$.
+We refer back to Example~\ref{ex:motivate-sdl}. Recall that the analysis of the loop body produced the following AMPs
+\[
+ \setS = \{ \tuple{ x_1 + x_3,\  x_2 + x_4,\ x_3 ,\ x_3 }, \quad  \tuple{ x_1,\  x_2 + x_3 + x_4,\ x_3 ,\ x_3 } \}.
+\]
+We focus on the path corresponding to the first AMP, and consider its evaluation with
+initial state ${\vec s} = \tuple{x^1,x^2,x^3,x^4}$.
+Applying $\evm^*$, we may obtain the final result ${\vec s}' = \tuple{x^3,x^4,x^3,x^3}$ along with the matrix
+\[ M = \begin{bmatrix}1 & 0 & 0 & 0 \\ 0 & 1 & 0 & 0 \\ 1 & 0 & 1 & 1 \\ 0 & 1 & 0  & 0\end{bmatrix} . \]
+What $GEN$ does depends on the choice of $Z$.  In the case $Z=\emptyset$, it returns the above result, which is equivalent to skipping generalization.
+Instead, $\evm^\oast$ may choose a non-empty set; for example, let $Z = \{1,4\}$.
+Then $\evm^\oast$ modifies $\vec s$ by setting the first and fourth component to zero before invoking $\evm^*$; so its result changes into
+${\vec s}'' = \tuple{x^3,x^2,x^3,x^3}$, while the matrix is unaffected.
+Next, function $GEN$ checks the matrix: it confirms the condition for generalization, as $M_{22} = M_{33} = 1$.
+Only $i=1$ satisfies $i\in Z \,\land\, M_{ii}=1$, so just this component is multiplied by the loop bound ${\vec s}''[3] = x^3$ and we get
+\(
+{\vec s}^{gen} = \tuple{x^6,x^2,x^3,x^3}
+\).
+For clarity, we now break the computation of $M^{gen}$ in parts: first,
+\[
+M_1 = (I\land M) M =
+  \begin{bmatrix}1 & 0 & 0 & 0 \\ 0 & 1 & 0 & 0 \\ 1 & 0 & 1 & 1 \\ 0 & 0 & 0  & 0\end{bmatrix}
+\]
+removes the dependence on $x_4$, which is not self-dependent. In other words, $M_1$ represents the iterative part of
+a corresponding AMP\@.  Then,
+\[
+ M_1 (I\land \overline M) \lor (I\land M) =
+ \begin{bmatrix}0 & 0 & 0 & 0 \\ 0 & 0 & 0 & 0 \\ 0 & 0 & 0 & 1 \\ 0 & 0 & 0  & 0\end{bmatrix}  \lor
+ \begin{bmatrix}1 & 0 & 0 & 0 \\ 0 & 1 & 0 & 0 \\ 0 & 0 & 1 & 0 \\ 0 & 0 & 0  & 0\end{bmatrix}  =
+ \begin{bmatrix}1 & 0 & 0 & 0 \\ 0 & 1 & 0 & 0 \\ 0 & 0 & 1 & 1 \\ 0 & 0 & 0  & 0\end{bmatrix}
+ \]
+ effectively replaces the first column with a unit column.  Why?  In $M$, we had two 1's in this column, corresponding to
+ the expression $x_1+x_3$.   Generalization turns this into $x_1 + x_3\cdot x_3$. But we are only interested in linear terms,
+ so we replace this column with a unit column, erasing the dependence on $x_3$.
+\end{exa}
+
+
+ \section{Complexity}%
+ \label{sec:alg-complexity}
+
+ We now consider the space complexity of the algorithm. The size of a univariate state, implemented as a degree vector, is $O(n(1+\log d))$ bits where $d\ge 1$ is
+ the highest degree reached.  In the problem formulation where a degree is specified as input, the algorithm can safely truncate any higher degree down to
+ $d$, as this will still give a correct answer to the user's question.
+ It remains to consider
+ the space occupied by the recursion stack. This will be proportional to the depth of the program's syntax tree once we avoid the calls of
+ functions $\evm^*$ and $\evm^\oast$ to themselves, or rather change them into tail calls. This can be done by routine rewriting of the functions,
+using an auxiliary ``accumulator'' parameter, so for instance
+ the code
+\[\begin{array}{lcl}
+\evm^*\sempar{C} {\vec s} & \Rightarrow &  ({\vec s}, I) \\
+\evm^*\sempar{C} {\vec s} & \Rightarrow &    \pgt{let }({\vec s}_1, M_1) = \evm\sempar{C}{\vec s}  \pgt{;}
+\quad   \pgt{let }({\vec s}_2, M_2) = \evm^*\sempar{C}{\vec s}_1  \\
+&&\pgt{in}\quad ({\vec s}_2, M_1\mtimes M_2)  \\
+\end{array}\]
+changes into
+\newcommand{\tevm}{{\textsc{TailEv}_{\!M}}}
+\[\begin{array}{lcl}
+\tevm^*\sempar{C} ({\vec s},A) & \Rightarrow &  ({\vec s}, A) \\
+\tevm^*\sempar{C} ({\vec s},A) & \Rightarrow &    \pgt{let }({\vec s}_1, M_1) = \evm\sempar{C}{\vec s} \\
+ &&    \pgt{in}\quad \tevm^*\sempar{C}({\vec s}_1,A\mtimes M_1) \\
+\end{array}\]
+and calls to $\evm^*$ from $\evm^\oast$ pass $I$ for the accumulator parameter.
+Thus we have
+
+ \begin{thm}
+ The univariate polynomial-bound problem (Problem~\ref{pbm:uv-decision}) as well as the lower-bound generation problem (Problem~\ref{pbm:uv-query}) has polynomial space complexity.
+ \end{thm}
+
+ Note that the non-deterministic nature of the algorithm places the decision problem in NPSPACE, however by Savitch's theorem
+ this implies PSPACE as well. The corresponding generation problem can also be determinized by essentially turning it into an exhaustive search,
+ still in polynomial space.
+%  In Section~\ref{sec:degree} we show, by bounding the attainable degrees, that the problem is also polynomial-space in the size of the program if the
+%  program is the only input and a worst-case polynomial bound is sought.
+Finally we would like to recall that a program in our language can have exponentially-growing variables as well, and emphasize that handling them,
+ as described in \firstpaper, does not increase the complexity of our problem (the output in such a case will simply indicate that the variable has an
+ exponential lower bound; no tight bound will be given).
+
+

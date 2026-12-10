@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# The fuzzer (harness/Fuzz.idr) on one seed of its regression corpus, the
+# run's parameter (Main.idr, regressionSeeds): closed expressions over
+# every primitive, each written four ways, compiled once per part at the
+# seed's thread count; each case's lines must print one value, each line
+# once, the folders must have computed every d line, and a case over the
+# integers must print the value their documented meaning gives. A check
+# that could not look (its program not generated, compiled or run, or no
+# case with a model) says `not run`, which fails. Every seed gives the same
+# transcript. First, the checker's own checks, on the runner: an output
+# that agrees names no case, and one that disagrees, misses a line or says
+# nothing names the case.
+# Two compilations of generated programs, and a shrink's when a case
+# fails, given half an hour.
+test_limit=1800
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+"$runtests" --fuzz-program two-hosts | sed -n '/^== /q; /^fuzz-check: /p' > "$work/checker"
+if [ ! -s "$work/checker" ]; then
+  say "the checker's own checks: none printed"
+elif grep -qv ': ok$' "$work/checker"; then
+  say "the checker's own checks: some fail on the runner:"
+  grep -v ': ok$' "$work/checker" | sed 's/^/  /'
+else
+  say "the checker's own checks: each holds on the runner"
+fi
+fuzz "$parameter"

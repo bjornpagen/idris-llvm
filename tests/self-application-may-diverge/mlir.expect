@@ -1,0 +1,8 @@
+# Idris does not prove selfApply to end, so its application, whose value
+# main never uses, stays in the program after optimization: eager
+# evaluation runs it where evaluation reaches it, and it may never end.
+# Optimization may take selfApply's code into the program's, contify making
+# the self application a loop where it is called, so the program states
+# it: its root may never end, and a loop of it is marked as one Idris did
+# not prove to end.
+owned: may-diverge may-loop

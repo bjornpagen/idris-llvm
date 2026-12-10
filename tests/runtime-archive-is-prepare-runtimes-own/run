@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Two facts, two flags: --runtime is the runtime variant a compilation
+# lowers for, in every tool, and --runtime-archive the archive
+# --prepare-runtime prepares, which no compilation has. So each is a usage
+# error (status 2, said before anything runs or is written) where the other
+# belongs: --prepare-runtime refuses --runtime and asks for the archive by
+# its own flag, and a compilation refuses --runtime-archive. Each refusal
+# names the flag, and no output is written.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+printf 'module Main\n\nmain : IO ()\nmain = putStrLn "hello"\n' > "$work/Main.idr"
+runtime=$("$idris_mlir" --print-runtime)
+
+# refused NAME WORDS ARG...: idris-mlir under ARG... ends with the usage
+# status, says WORDS, and writes no -o.
+refused() {
+  name=$1 words=$2
+  shift 2
+  rm -f "$work/out"
+  bounded "$idris_mlir" "$@" -o "$work/out" > "$work/$name.log" 2>&1
+  if [ "$bounded_status" -eq 2 ] && grep -qF -- "$words" "$work/$name.log" && [ ! -e "$work/out" ]; then
+    say "$name: refused, naming it"
+  else
+    say "$name: exit $bounded_status"
+    show "$work/$name.log"
+  fi
+}
+
+refused 'prepare given --runtime' '--prepare-runtime takes no --runtime' \
+  --prepare-runtime --runtime="$runtime"
+refused 'prepare given no archive' 'no archive to prepare (--runtime-archive)' --prepare-runtime
+refused 'compilation given --runtime-archive' 'a compilation takes no --runtime-archive' \
+  --runtime-archive="$work/runtime.a" "$work/Main.idr"

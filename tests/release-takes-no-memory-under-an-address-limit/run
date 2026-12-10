@@ -1,0 +1,88 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# A release takes no memory: a dead tree of any depth is freed through its
+# dead cells themselves, and no cell waiting to be freed holds a frame.
+# Two programs build the same cells, a comb of two million levels, each
+# node the rest of the comb beside a small cell of its own, fresh, holding
+# its level's number, so no level's is static data; and they match the
+# comb's first node, so its fields are dropped whole, under the claim the
+# fresh comb has. In the first the small cell is each node's first field,
+# so a release frees it before the rest and waits on one cell at a time;
+# in the second it is the second field, so a release that kept its waiting
+# cells on a stack would hold all two million at once. Under the least
+# address-space limit the first runs in, found by halving, and a few MiB
+# above it, the second runs to its end too: its release needs no more than
+# the cells it frees. Whether the host takes a limit on address space is
+# asked of the host; where it takes none (macOS refuses one), the
+# transcript says the limited runs are not run, which no expectation of a
+# host that takes one has.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+(ulimit -v 1048576) 2> /dev/null || {
+  say "host: takes no limit on address space; the limited runs are not run"
+  exit 0
+}
+say "host: takes a limit on address space"
+
+levels=2000000
+
+# comb NAME NODE SPINE: the program NAME whose comb's node is NODE (over
+# `acc`, the rest, and `small`) and whose first node's match is SPINE.
+comb() {
+  mkdir -p "$work/$1"
+  cat > "$work/$1/Main.idr" <<IDRIS
+module Main
+
+import Prelude
+
+data T = L | K Nat | N T T
+
+-- The comb of k more levels over acc.
+comb : Nat -> T -> T
+comb Z acc = acc
+comb (S k) acc = let small = K k in comb k ($2)
+
+main : IO ()
+main = do
+  line <- getLine
+  case comb (cast line) L of
+    L => putStrLn "empty"
+    K _ => putStrLn "a leaf"
+    $3 => putStrLn "a comb"
+IDRIS
+  compile_program "$work/$1/Main.idr" prog
+  if [ "$compiled" -ne 0 ]; then
+    say "$1: compile exit $compiled"
+    show "$work/compile.out" "$work/compile.err"
+    exit 0
+  fi
+}
+
+# under NAME KIB: NAME's run under an address-space limit of KIB KiB; its
+# status.
+under() {
+  (ulimit -v "$2" && echo "$levels" | bounded "$work/$1/build/exec/prog") > "$work/$1.out" 2> "$work/$1.err"
+}
+
+comb small-first 'N small acc' 'N _ _'
+comb small-second 'N acc small' 'N _ _'
+
+# The least limit, to a MiB, the first runs in, halving between one it
+# cannot run in and one it can.
+low=1024
+high=8388608
+if ! under small-first "$high"; then
+  say "small-first: runs in no limit up to $high KiB"
+  show "$work/small-first.err"
+  exit 0
+fi
+while [ $((high - low)) -gt 1024 ]; do
+  mid=$(((low + high) / 2))
+  if under small-first "$mid"; then high=$mid; else low=$mid; fi
+done
+under small-first "$high"
+say "small-first: status $?, prints $(cat "$work/small-first.out")"
+under small-second $((high + 4096))
+say "small-second, 4 MiB above that: status $?, prints $(cat "$work/small-second.out")"
+[ -s "$work/small-second.err" ] && show "$work/small-second.err"
+exit 0

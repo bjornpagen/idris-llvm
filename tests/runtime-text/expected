@@ -1,0 +1,10 @@
+str_put_s, str_put_u: snprintf's text: ok
+str_put_big: GMP's decimal text: ok
+to_int, big_from_str: every literal the grammar generates reads as its value: ok
+to_int, big_from_str: every named malformed literal reads as 0: ok
+round trip: to_int of str_put_s, big_from_str of str_put_big: ok
+box: every string of at most 3 characters over the literal alphabet: ok
+every operation borrows its argument and returns one owned result: ok
+text: exit 0
+mutants: each caught
+text --mutants: exit 0

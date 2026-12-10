@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# n definitions, each one clause of variables alone (a catch-all), through
+# the frontend at a size and at twice it. A catch-all clause leaves no case
+# missing, so the checker builds no case tree to find missing cases for
+# such a definition: the coverage trees it builds (the count the
+# frontend's timing holds as elaborate-coverage-trees) are the same at both
+# sizes. Built for every definition, they were one a definition.
+step_limit=120
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+
+catchalls() {
+  printf 'module Main\n\nimport Prelude\n\n'
+  i=0
+  while [ "$i" -lt "$1" ]; do
+    printf 'f%d : Nat -> Nat -> Nat\nf%d x y = x + y\n\n' "$i" "$i"
+    i=$((i + 1))
+  done
+  printf 'main : IO ()\nmain = printLn (f0 1 2)\n'
+}
+
+elaborate "$work/catchalls-100" catchalls 100
+elaborate "$work/catchalls-200" catchalls 200
+elaborate_growth catch-alls elaborate-coverage-trees same 100 "$work/catchalls-100" 200 "$work/catchalls-200"

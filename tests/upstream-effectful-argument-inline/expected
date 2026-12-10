@@ -1,0 +1,2 @@
+Bug: kept: the write runs, 7 is printed
+Eager: every ignored computation runs once, in order; the delayed one does not

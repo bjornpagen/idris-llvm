@@ -1,0 +1,62 @@
+{
+  "version": 8,
+  "configurePresets": [
+    {
+      "name": "ninja",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_MAKE_PROGRAM": "${sourceDir}/.toolchain/ninja/bin/ninja"
+      }
+    },
+    {
+      "name": "base",
+      "hidden": true,
+      "inherits": "ninja",
+      "toolchainFile": "${sourceDir}/.toolchain/llvm/toolchain.cmake",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "dev",
+      "displayName": "Development build: optimized, with debug info, assertions on as in every build",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "release",
+      "displayName": "Optimized production build: the target entry's release link flags, no LTO",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "lint",
+      "displayName": "Debug build checked by the pinned clang-tidy",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_CLANG_TIDY": "${sourceDir}/.toolchain/llvm/bin/clang-tidy;--warnings-as-errors=*"
+      }
+    },
+    {
+      "name": "idris",
+      "displayName": "The Idris side: the prefixes, the frontend, the runner (compiler/CMakeLists.txt)",
+      "inherits": "ninja",
+      "cacheVariables": {
+        "IDRIS_MLIR_GRAPH": "idris"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "dev", "configurePreset": "dev" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "lint", "configurePreset": "lint" },
+    { "name": "idris", "configurePreset": "idris" }
+  ]
+}

@@ -1,0 +1,4 @@
+# The sum the local definition names runs once: no run of code is left
+# that the same run before it stands for, by the effect system's rule,
+# once the first-order program is optimized.
+first: reruns-nothing

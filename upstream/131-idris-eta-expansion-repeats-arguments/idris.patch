@@ -1,0 +1,79 @@
+diff --git a/src/Compiler/CompileExpr.idr b/src/Compiler/CompileExpr.idr
+index cd6e074..4fc319a 100644
+--- a/src/Compiler/CompileExpr.idr
++++ b/src/Compiler/CompileExpr.idr
+@@ -59,6 +59,48 @@ etaExpand i (S k) exp args
+              (etaExpand (i + 1) k (weaken exp)
+                   (first :: map weakenVar args))
+ 
++-- The head of an under-applied call: what eta expansion applies to the
++-- arguments the call was given and to the lambdas' variables.
++data Head : Scoped where
++  Called : FC -> CExp vars -> Head vars
++  Built : FC -> Name -> ConInfo -> Maybe Int -> Head vars
++  External : FC -> Name -> Head vars
++
++applyHead : Head vars -> List (CExp vars) -> CExp vars
++applyHead (Called fc f) args = CApp fc f args
++applyHead (Built fc n ci t) args = CCon fc n ci t args
++applyHead (External fc p) args = CExtPrim fc p args
++
++weakenHead : Head vars -> Head (x :: vars)
++weakenHead (Called fc f) = Called fc (weaken f)
++weakenHead (Built fc n ci t) = Built fc n ci t
++weakenHead (External fc p) = External fc p
++
++-- An argument the closure may hold as it is written: evaluating it again
++-- evaluates nothing.
++holdsAsWritten : CExp vars -> Bool
++holdsAsWritten (CLocal {}) = True
++holdsAsWritten (CRef {}) = True
++holdsAsWritten (CPrimVal {}) = True
++holdsAsWritten (CErased {}) = True
++holdsAsWritten _ = False
++
++-- An under-applied call saturated with lambdas (`etaExpand`), each
++-- argument it was given evaluated once, in order, where the call is made,
++-- as an application evaluates its arguments: bound by a let the inliner
++-- never inlines, so the closure holds the argument's value and no call of
++-- the closure evaluates it again. Moved inside the lambdas, an argument
++-- would be evaluated at every call of the closure, and not at all when the
++-- closure is never called.
++etaShared : Int -> Nat -> Head vars -> (done : List (CExp vars)) -> (todo : List (CExp vars)) -> CExp vars
++etaShared i num h done [] = etaExpand 0 num (applyHead h (reverse done)) []
++etaShared i num h done (a :: as)
++    = if holdsAsWritten a
++         then etaShared i num h (a :: done) as
++         else CLet (getFC a) (MN "arg" i) NotInline a
++                   (etaShared (i + 1) num (weakenHead h)
++                              (CLocal (getFC a) First :: map weaken done) (map weaken as))
++
+ export
+ expandToArity : Nat -> CExp vars -> List (CExp vars) -> CExp vars
+ -- No point in applying to anything
+@@ -76,7 +118,10 @@ expandToArity (S k) f (a :: args) = expandToArity k (addArg f a) args
+     addArg (CCon fc n ci tag args) a = CCon fc n ci tag (args ++ [a])
+     addArg (CExtPrim fc p args) a = CExtPrim fc p (args ++ [a])
+     addArg f a = CApp (getFC f) f [a]
+--- Underapplied, saturate with lambdas
++-- Underapplied, saturate with lambdas, the arguments given evaluated once
++expandToArity num (CApp fc f args) [] = etaShared 0 num (Called fc f) [] args
++expandToArity num (CCon fc n ci t args) [] = etaShared 0 num (Built fc n ci t) [] args
++expandToArity num (CExtPrim fc p args) [] = etaShared 0 num (External fc p) [] args
+ expandToArity num fn [] = etaExpand 0 num fn []
+ 
+ applyNewType : Nat -> Nat -> CExp vars -> List (CExp vars) -> CExp vars
+@@ -93,11 +138,13 @@ applyNewType arity pos fn args
+ 
+     keepArg : CExp vs -> CExp vs
+     keepArg (CLam fc x sc) = CLam fc x (keepArg sc)
++    keepArg (CLet fc x inl val sc) = CLet fc x inl val (keepArg sc)
+     keepArg (CCon fc _ _ _ args) = keep 0 args
+     keepArg tm = CErased (getFC fn)
+ 
+ dropPos : NatSet -> CExp vs -> CExp vs
+ dropPos epos (CLam fc x sc) = CLam fc x (dropPos epos sc)
++dropPos epos (CLet fc x inl val sc) = CLet fc x inl val (dropPos epos sc)
+ dropPos epos (CApp fc tm@(CApp {}) args')
+     = CApp fc (dropPos epos tm) args'
+ dropPos epos (CApp fc f args) = CApp fc f (drop epos args)

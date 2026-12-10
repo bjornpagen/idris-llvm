@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/136-idris-launcher-exec, carried: a program the stock Idris
+# builds is one process. Its launcher ran the program as its child and
+# waited, so the process a caller started was a shell: its footprint was
+# the shell's, a signal sent to it reached the shell, and the program's
+# death by a signal came back as the shell's exit status. With the patch the
+# launcher's last command execs the program. Pid.idr prints its process id;
+# a shell prints its own id and execs the launcher, so the two ids are one
+# exactly when the launcher became the program.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+dir=$root/upstream/136-idris-launcher-exec
+cp "$dir/Pid.idr" "$work/"
+if ! (cd "$work" && pinned_idris -o pid Pid.idr) > "$work/build.out" 2>&1; then
+  say "the stock Idris fails to build Pid.idr, which is not this bug"
+  show "$work/build.out"
+  exit 0
+fi
+bounded sh -c 'printf "%s\n" "$$"; exec "$1"' sh "$work/build/exec/pid" > "$work/out" 2> "$work/err"
+status=$?
+started=$(sed -n 1p "$work/out")
+program=$(sed -n 2p "$work/out")
+if [ "$status" -eq 0 ] && [ -n "$program" ] && [ "$program" = "$started" ]; then
+  say "Pid: the program is the process its caller started"
+else
+  say "Pid: still reproduces: the program is not the process its caller started (exit $status)"
+  show "$work/err"
+fi

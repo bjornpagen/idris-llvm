@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/127-idris-inline-duplicates-arguments, carried: the stock
+# Idris's inliner substituted an argument at each of its uses, so an
+# implementation's dictionary built over an inner one was copied into every
+# method at every level, and a definition comparing at an `Ord` nested d
+# deep compiled to a term geometric in d. Nested.idr compares at depths 2
+# to 4; the compiled size of each (`:di`'s `Compiled:`) must grow by a
+# bounded step, not a factor: with the patch, the second step is at most
+# twice the first. And each method is still projected from an
+# implementation the patch shares: Projected.idr's main compiles to no
+# match, as upstream's inliner compiles it.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+dir=$root/upstream/127-idris-inline-duplicates-arguments
+cp "$dir/Nested.idr" "$work/"
+printf ':di Nested.cmp2\n:di Nested.cmp3\n:di Nested.cmp4\n:q\n' > "$work/in"
+if ! (cd "$work" && pinned_idris --no-banner --no-color Nested.idr < in) > "$work/out" 2> "$work/err"; then
+  say "the stock Idris fails on Nested.idr, which is not this bug"
+  show "$work/err"
+  exit 0
+fi
+sizes=$(awk '/^Compiled:/ { on = 1; n = 0 } on { n += length($0) + 1 } /^Refers to:/ && on { print n; on = 0 }' "$work/out" | tr '\n' ' ')
+set -- $sizes
+if [ $# -ne 3 ]; then
+  say "Nested: the reproducer compiles $# definitions, not 3"
+  show "$work/out"
+  exit 0
+fi
+if [ $(( $3 - $2 )) -le $(( 2 * ($2 - $1) )) ]; then
+  say "Nested: kept: the compiled size grows by a bounded step from depth 2 to 4"
+else
+  say "Nested: still reproduces: the compiled size grows by a factor at each depth"
+fi
+cp "$dir/Projected.idr" "$work/"
+printf ':di Projected.main\n:q\n' > "$work/in"
+if ! (cd "$work" && pinned_idris --no-banner --no-color Projected.idr < in) > "$work/out" 2> "$work/err"; then
+  say "the stock Idris fails on Projected.idr, which is not this bug"
+  show "$work/err"
+  exit 0
+fi
+matches=$(awk '/^Compiled:/ { on = 1 } /^Refers to:/ { on = 0 } on' "$work/out" | grep -c 'case ')
+if [ "$matches" -eq 0 ]; then
+  say "Projected: kept: main projects each method from its shared implementation"
+else
+  say "Projected: still reproduces: main matches on a shared implementation $matches times"
+fi

@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# A key holds a type with its families' indices erased, through every type
+# former: `length` at `List (Int, Lazy (V n))`, with `n` erased, is one
+# instance whatever `n` is, as it is at `List (Int, V n)`, since a delayed
+# value is a suspension of its type's values. Each program through
+# idris-mlir-front, its exit status said: the delayed one (delayed) and
+# the same with no suspension (strict).
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+# program NAME TYPE: the program with `count`'s list at element TYPE,
+# through idris-mlir-front, its exit status said.
+program() {
+  mkdir -p "$work/$1"
+  sed "s|ELEMENT|$2|" "$work/Main.idr" > "$work/$1/Main.idr"
+  (cd "$work/$1" && bounded "$idris_mlir_front" --prefix "$checkout_prefix" -o Main.mlirbc Main.idr) > "$work/$1.log" 2>&1
+  status=$?
+  say "$1: exit $status"
+  [ "$status" -eq 0 ] || show "$work/$1.log"
+}
+cat > "$work/Main.idr" <<'IDRIS'
+module Main
+
+data V : Nat -> Type where
+  MkV : Int -> V n
+
+count : (0 n : Nat) -> Nat
+count n = length (the (List ELEMENT) [(1, MkV 2), (3, MkV 4)])
+
+main : IO ()
+main = printLn (count 3)
+IDRIS
+program delayed '(Int, Lazy (V n))'
+program strict '(Int, V n)'

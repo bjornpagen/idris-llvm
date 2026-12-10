@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/151-idris-toplevel-value-reevaluated, carried: the stock Idris
+# made a top-level value a constant only where nothing it refers to can
+# crash, and compiled every other as a procedure each use calls, so the
+# value was evaluated again at every use, where eager evaluation evaluates
+# it once. With the patch such a value is a promise, evaluated where it is
+# first used and kept. Value.idr reads a value that refers to `absurd`
+# three times, the value saying when it is evaluated, and its output must
+# be Value.out: the value evaluated once.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+dir=$root/upstream/151-idris-toplevel-value-reevaluated
+cp "$dir/Value.idr" "$work/"
+if ! (cd "$work" && pinned_idris --exec main Value.idr) > "$work/out" 2> "$work/err"; then
+  say "the stock Idris fails on Value.idr, which is not this bug"
+  show "$work/err"
+  exit 0
+fi
+if cmp -s "$dir/Value.out" "$work/out"; then
+  say "Value: kept: a top-level value is evaluated once"
+else
+  say "Value: still reproduces: a top-level value is evaluated at every use"
+  show "$work/out"
+fi

@@ -1,0 +1,5 @@
+# sift moves an element along a natural its premise keeps below the
+# array's extent, which is at most the small top: the loop it runs, on Int
+# elements, holds no big and no natural, though sortFrom's own loop, which
+# counts up, gives it a natural nothing else bounds.
+owned: word-loop=@Main.sift

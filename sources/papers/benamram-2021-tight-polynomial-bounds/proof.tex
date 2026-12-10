@@ -1,0 +1,386 @@
+\section{Proof of the PSPACE Algorithm}%
+\label{sec:proof}
+
+\newcommand\liftGEN{\overline{GEN}}
+
+The purpose of this section is to show that our PSPACE algorithm, $\evm$, obtains correct results. How do we define correctness?
+The original goal of the algorithm is to obtain symbolic expressions that tightly bound the concrete \emph{numeric} results obtained
+ by a core-language program, applied to an initial integer-valued state. However, thanks to our previous work, we know that such a set of
+ symbolic expressions---namely AMPs---is obtained by the abstract semantics of Section~\ref{sec:closurealg}.
+ So now we are able to define $\sempar{C}^S$ as our reference and define our goal as matching the results it provides,
+ specialized to a univariate initial state.  So the purpose of this section is to prove the following:
+%  More formally, let us define ${\mathcal E}
+
+ \begin{thm}\label{thm:alg-correct}
+ The interpreter $\evm$ satisfies these two correctness claims:
+ \begin{enumerate}
+ \item Soundness:  Given any univariate state $\vec x$,  if $\evm \sempar{C} {\vec x} \Rightarrow^* ({\vec y}, M)$ (for any $M$)
+ then $\exists {\vec p}\in \sempar{C}^S$ such that ${\vec y} \le {\vec p}\acirc {\vec x}$.
+ \item Completeness:  Given any ${\vec p}\in \sempar{C}^S$, and
+univariate state $\vec x$,  there is  ${\vec y} \ge {\vec p}\acirc {\vec x}$ such that
+ $\evm \sempar{C} {\vec x} \Rightarrow^* ({\vec y},M)$ for some $M$.
+ \end{enumerate}
+ \end{thm}
+
+ \noindent
+ Note that we can also state this as follows: for any $\vec x$, the set $\sempar{C}^S \acirc {\vec x}$ and the set of possible
+results of evaluating $\evm \sempar{C} {\vec x}$
+ have the same maximal elements; thus they define the same worst-case bound.
+
+ Obviously, the proof is inductive and to carry it out completely we also have to assert something about the matrices.
+We define a notation for brevity:
+\let\hra=\hookrightarrow
+\let\hla=\hookleftarrow
+\begin{defi}
+Let $f$ be a program function that, given a univariate state, evaluates to a pair---a univariate state and a matrix.
+Let $\setS$ be a set of AMPs.
+We write:
+\begin{itemize}
+\item
+$f \hra \setS$ if  $\forall {\vec x}$,  if $f  {\vec x} \Rightarrow^* ({\vec y}, M)$
+ then $\exists {\vec p}\in \setS$ such that ${\vec y} \le {\vec p}\acirc {\vec x}$
+ and $M = \ldfm(\vec p) $.
+ \item
+ $f \hla \setS$ if $\forall {\vec p}\in \setS$,
+$\forall {\vec x}$,   $\exists ({\vec y}, M)$ such that
+ $f {\vec x} \Rightarrow^* ({\vec y},M)$, ${\vec y} \ge {\vec p}\acirc {\vec x}$
+ and $M = \ldfm(\vec p)$.
+\end{itemize}
+\end{defi}
+
+\noindent
+The full correctness claim will be the following:
+
+%  \addtocounter{theorem}{-1}  %repeat the last thm. no
+ \begin{thm}\label{thm:alg-correct-withM}
+ The interpreter $\evm$ satisfies these two correctness claims:
+ \begin{enumerate}
+ \item Soundness:  Given any command \C,   $\evm \sempar{C} \hra \sempar{C}^S$.
+ \item Completeness:  Given any command \C, $\evm \sempar{C} \hla \sempar{C}^S$.
+\end{enumerate}
+ \end{thm}
+
+\noindent
+Correctness is straight-forward for straight-line code (this basically amounts to the associativity argument proposed in Section~\ref{sec:evs},
+with Lemma~\ref{lem:dfm-pq} justifying the matrices), and it
+trivially extends to commands with branching, and even to loops without additions (since they are analyzed by unrolling  finitely many times).
+It is where \emph{generalization} is used that correctness is subtle and so, this is the focus of this section.
+Since the case of straight-line (or more generally, loop-free) code is simple, we will state the properties without a detailed proof.
+
+\subsection{Correctness without loops}
+
+\begin{lem}\label{lem:evm-sl}
+Let {\C} be a loop-free command.
+Then
+$\evm \sempar{C} \hra \sempar{C}^S$ and $\evm \sempar{C} \hla \sempar{C}^S$.
+\end{lem}
+
+$\evm^*$ just iterates $\evm$ an undetermined number of times, which matches the definition of composition-closure precisely so the following
+is also straight-forward.
+
+\begin{lem}\label{lem:evmstar}
+Let {\C} be a loop-free command.
+Then $\evm^* \sempar{C} \hra \closure{\sempar{C}^S}$ and $\evm^* \sempar{C} \hla \closure{\sempar{C}^S}$.
+\end{lem}
+
+
+\subsection{Soundness of the analysis of loops}
+
+We now wish to extend the soundness claim to loops.  The proof is by structural induction, where all loop-free commands are covered by
+the above lemmas, and similarly, given correctness for commands $\C$ and $\D$, correctness for their sequential composition, or non-deterministic choice,
+follow straight from definitions.  So
+the main task is to prove the correctness for loops, namely the
+correctness of $\evm^\oast$.  The main task is to relate the possible results of
+$GEN(Z, \ell, \, \evm^*\sempar{C} ({\vec x}[Z\gets 0] ) )$, where $Z$ ranges over subsets of $[n]$,
+ with members of the AMP set $Gen(\closure{\sempar{C}^S})[x_\ell/\tau]$.
+Note that in the expression $Gen(\closure{\sempar{C}^S})[x_\ell/\tau]$,
+unlike in Section~\ref{sec:closurealg}, we
+substitute the $x_\ell$ for $\tau$ immediately after generalization;
+this is done for the sake of comparing the results, since $\evm$ does not use $\tau$. This modification of the Closure Algorithm is
+harmless, as for AMPs ${\vec p}$, ${\vec q}$ from this set, we can use the rule
+$({\vec p}\acirc{\vec q})[x_\ell/\tau] = ({\vec p}[x_\ell/\tau])\acirc({\vec q}[x_\ell/\tau])$, due to the assumption that $\X_\ell$ is not modified inside
+the loop.
+
+
+\begin{lem}
+For any univariate state $\vec x$, and $Z\subset [n]$,
+if \[GEN(Z, \ell, \, \evm^*\sempar{C} ({\vec x}[Z\gets 0]) ) \Rightarrow^* ({\vec y},M),\]  then there is
+${\vec r}\in Gen(\closure{\sempar{C}^S})$ such that ${\vec y}\le {\vec r}[x_\ell/\tau]\acirc {\vec x}$,
+and $M = \ldfm({\vec r}[x_\ell/\tau])$.
+\end{lem}
+
+Note that this lemma constitutes an induction step; it is used under the inductive assumption that for the loop body $\C$, we have soundness.
+
+\begin{proof}
+Let $\evm^*\sempar{C} ({\vec x}[Z\gets 0]) \Rightarrow^* ({\vec y},M) $.
+When generalization is not applied, i.e., ${\vec y} = {\vec s}'$ and $M = M'$,
+we have, by the  inductive assumption,
+${\vec p} \in \closure{\sempar{C}^S}$ such that ${\vec s}'  \le {\vec p}\acirc ({\vec x}[Z\gets 0]) \le {\vec p}\acirc {\vec x}$ and $M' = \ldfm({\vec p})$.
+Further, ${\vec p} = {\vec p}[x_\ell/\tau]$ (since there is no $\tau$).
+
+Next,
+suppose that matrix $M'$ satisfies the condition for generalization ($\forall i\notin Z : M'_{ii}=1$).
+By the inductive assumption,
+we can choose ${\vec p} \in \closure{\sempar{C}^S}$ such that ${\vec s}' \le {\vec p}\acirc {\vec x}[Z\gets 0]$
+and $M' = \ldfm({\vec p})$.
+We now wish to show that ${\vec y} = {\vec s}^{gen} \le \itker{\vec p}^\tau[x_\ell/\tau]\acirc {\vec x}$.
+We focus on the non-trivial case which is that of
+an index $k$ to which generalization applies, i.e., $k\in Z$ and $M'_{kk}=1$.
+Thus $x_k$ is self-dependent in $\vec p$.
+Let ${\vec p}_Z = {\vec p}\acirc \idppol[Z\gets 0]$,
+then ${\vec p}_Z$ is iterative. In fact,
+${\vec p}_Z \lepoly \itker{\vec p}$.   Write $\itker{\vec p}[k] = x_k + q_k$, where $q_k$ is a polynomial not dependent on $x_k$.
+Since $k\in Z$, ${\vec p}_Z[k] \lepoly q_k$.   Moreover, ${\vec s}'[k] \le {\vec p}[k]\acirc {\vec x}[Z\gets 0] = {\vec p}_Z[k]\acirc {\vec x}$.
+Now, in the Closure Algorithm, function $Gen$ sets $\itker{\vec p}^\tau[k] = x_k + q_k\tau$
+(the $\tau$ subsequently substituted with $x_\ell$),
+ so multiplying ${\vec s}'[k]$ by ${\vec s}'[\ell]$, as GEN does, produces
+\[{\vec s}^{gen}[k] \le  ({\vec p}_Z[k]\acirc {\vec x})\cdot {\vec s}'[\ell] \le
+   \left( \itker{\vec p}^\tau[k][x_\ell/\tau] \right) \acirc {\vec x} \,.\]
+We conclude that the lemma is fulfilled by  ${\vec r} = \itker{\vec p}^\tau$.
+
+ Regarding the computation of the matrix $M^{gen}$, we refer to the text in Section~\ref{sec:loops}.  It explains why, given
+ $M' = \ldfm({\vec p})$, we get $M^{gen} = \ldfm(\itker{\vec p}^\tau[x_\ell/\tau])$.
+\end{proof}
+
+$\evm^\oast$ combines an undetermined number of calls to $GEN(Z, \ell, \, \evm^*\sempar{C} ({\vec x}[Z\gets 0]) )$,
+for arbitrary sets $Z$, which by straight-forward induction, and the definition of $\lsem\verb+loop X+_\ell \verb+ {C}+\rsem^S$,
+ gives
+
+\begin{lem}[Soundness for loops]
+Let {\C} be a command such that
+$\evm \sempar{C} \hla \sempar{C}^S$. Then
+\[\lambda {\vec s}\,.\,\evm^\oast\sempar{C}(\ell, {\vec s}) \, \hra \, \closure{Gen(\closure{\sempar{C}^S})}[x_\ell/\tau] \,.\]
+Hence,
+\[\evm \lsem\verb+loop X+_\ell \verb+ {C}+\rsem \hra \lsem\verb+loop X+_\ell \verb+ {C}+\rsem^S \,. \]
+\end{lem}
+
+
+
+\subsection{Completeness for an unnested loop}
+
+Again, the crux of this proof will be the application of generalization.  Here we want to show that when the Closure Algorithm generalizes,
+$\evm^\oast$ can match its result.   Based on the presentation in Section~\ref{sec:loops}, we might expect that for ${\vec p}\in \closure{\sempar{C}^S}$,
+given that $\evm^*$ can match ${\vec p}\acirc{\vec x}$, we will capture the results of generalization
+by making a correct guess of the self-dependent variables and the accumulators.  Let us first
+formalize the latter term.
+
+\begin{defi}
+Let ${\vec p}\in \absppol$ be iterative.
+Recall that for $i\in \sd{\vec p}$ where $\vec p[i] = x_i + q_i$,
+\[ {\vec p}^\tau[i] =  x_i + q_i \cdot \tau  \]
+So that, given a univariate state $\vec x$,
+\[ {\vec p}^\tau[i][x_\ell/\tau]\acirc{\vec x} =  \max((q_i \acirc {\vec x}) \cdot {\vec x}[\ell],\
+ {\vec p}[i]\acirc {\vec x} ).
+ \]
+Let $\acc{\ell,{\vec p},\vec x}$ be the set of indices $i$ where the first term under the \textbf{max} is larger; intuitively, where generalization increases the result.
+We refer to $\acc{\ell,{\vec p},\vec x}$ as the \emph{accumulators} in the computation under consideration (i.e., iterating ${\vec p}$ starting at state $\vec x$).
+\end{defi}
+
+
+Recall that function $GEN$ is applied to a state-matrix pair
+ $({\vec s}',M)$ obtained from $\evm^*\sempar{C}{\vec s}$.   By correctness of this analysis (i.e., the inductive assumption),
+we assume ${\vec s}' \ge {\vec p}\acirc {\vec s}$,
+  where ${\vec p}\in \closure{\sempar{C}^S}$, and $M = \ldfm({\vec p})$.
+	We shall say that this application of $\evm^*$
+ simulates $\vec p$ (in the completeness statement, we quantify over $\vec p$ first, so it may be considered fixed throughout the discussion).
+When $\evm^*$ is applied to a state in which some entries are set to 0, namely, ${\vec s}[Z\gets 0]$, this is equivalent to
+simulating ${\vec p}\acirc \idppol[Z\gets 0]$ on $\vec s$.
+ Then, $GEN$ possibly multiplies some entries of ${\vec s}'$ by ${\vec s}'[\ell] = {\vec s}[\ell]$.
+ This can be seen as modifying ${\vec p}\acirc \idppol[Z\gets 0]$ into a new AMP $\vec q$ by multiplying some entries by $x_\ell$,
+ before applying the AMP to $\vec s$.
+ We express this by writing ${\vec q} = \liftGEN(Z, {\vec p}, \ell)$, noting that the action turning $\vec p$ into $\vec q$ depends on
+${\vec p}$, $M$ (which is determined by $\vec p$) and $Z$, but not on $\vec s$.  We also note that $M^{gen}$ depends only on $M$.
+
+Based on the presentation of the algorithm, the reader may infer that we intend that, for an iterative $\vec p$, letting $A = \acc{\ell,{\vec p},\vec x}$,
+we should have $\liftGEN(A, {\vec p}, \ell)\acirc {\vec x} = {\vec p}^\tau[x_\ell/\tau]\acirc {\vec x}$.  However, this is not always the case,
+as shown by the following example.
+
+\begin{exa}
+Let ${\vec p} = \fourtuple{x_1}{x_2+x_1}{x_3+x_2}{x_4}$, and $\ell=4$. Note that $\vec p$ is iterative. Let ${\vec x} = \tuple{x^2, x^2, x^1, x^1}$.
+Then $\acc{\ell,{\vec p},{\vec x}} = \{2,3\}$.  Letting $A=\{2,3\}$, it is easy to check that ${\vec q} = \liftGEN(A, {\vec p}, \ell) =
+\fourtuple{x_1}{x_1x_4}{0}{x_4}$.  Since we have begun our computation with ${\vec x}[A\gets 0] = \tuple{x^2, 0, 0, x^1}$,
+the final state is $\tuple{x^2, x^3, 0, x^1}$.   Note that the result falls short of ${\vec p}^\tau[x_\ell/\tau]\acirc {\vec x} = \tuple{x^2,x^3,x^3,x^1}$.
+\end{exa}
+
+The solution to this mismatch is given by Lemma~\ref{lem:ub-induction} below,
+which shows that by calling $GEN$ \emph{multiple times} in succession, in other words, by going through a number of recursive calls
+of $\evm^\oast$, completeness is recovered.
+
+We shall now make some preparations for this lemma.
+
+\paragraph{\textbf{The Dependence Graph.}}
+The matrix $\dfm({\vec p})$ may be seen as the adjacency matrix of a graph, which we call $G({\vec p})$.
+Arcs in this graph represent data-flow in $\vec p$ (we use $\dfm({\vec p})$ and not $\ldfm({\vec p})$, so this includes non-linear dependence).
+Paths in the graph correspond to data-flow
+effected by iterating $\vec p$.  For instance, if we have a path $i\to j \to k$ in $G({\vec p})$, then $x_i$ will appear in the expression
+$({\vec p}\circ {\vec p})[k]$.
+
+% Like all directed graphs, $G({\vec p})$ defines a \emph{preorder} $i \prec_{\vec p} j$  on its nodes (which are the variables' indices),
+%  by means of the reachability relation.
+
+\begin{lem}\label{lem:qacyclic}
+If $\vec p$ is iterative, and causes no exponential growth when iterated on concrete data, then $G({\vec p})$ has no cycles of length greater than 1.
+% In other words, $\prec_{\vec p}$ is a partial order.
+\end{lem}
+
+Note that the assumption refers to concrete computation (${\vec p}\circ {\vec p} \circ \ldots$), and that we are building on the assumption that the
+loop under analysis is polynomially bounded (this was presumably verified beforehand, see Section~\ref{sec:outline}).
+
+\begin{proof}
+Assume, to the contrary, that $G({\vec p})$ does have a cycle $i\to \dots \to k \to i$, where $k\ne i$. Let $r$ be the length of the cycle.
+Since $\vec p$ is iterative, all these variables must be self-dependent (as some other entry depends on them). Thus we have
+ ${\vec p}[i] = x_i + q(x_1,\dots,x_n)$ where $q$ involves $x_k$; but ${\vec p}[k]$ depends on $x_{k-1}$, and so on;
+hence ${\vec p}^{(r-1)}[k] \ge x_i$, and
+${\vec p}^{(r)}[i] \ge 2x_i$.  Thus iteration of $\vec p$
+generates exponential growth, contradicting the assumption.
+\end{proof}
+
+When focusing on a particular AMP we may assume, w.l.o.g., that the variables
+are indexed in an order consistent with $G({\vec p})$, so that if $x_i$ depends on $x_j$ then $j\le i$.
+We shall refer to an (abstract) MP satisfying this property as \emph{neat}\footnote{Readers who like linear algebra may draw some intuition about neat MPs
+from thinking about triangular matrices whose diagonal elements are in $\{0,1\}$. Interestingly, this structure has also popped up in other works
+in the area~\cite{HarkFG20}.}.
+
+We also state a rather evident property of an iterative MP:\@
+\begin{lem}\label{lem:supip}
+If $\vec p$ is iterative, then ${\vec p}\acirc {\vec p} \ge {\vec p}$.
+\emph{A fortiori}, ${\vec p}\acirc {\vec p}^\tau \ge {\vec p}$.
+\end{lem}
+
+\begin{proof}
+Consider the calculation of $({\vec p}\acirc{\vec p})[k]$; it is obtained by substituting ${\vec p}[i]$ for each occurrence of $x_i$ in ${\vec p}[k]$.
+By iterativity, we know that ${\vec p}[i]$ includes $x_i$, so we
+can clearly only enlarge the polynomial.
+\end{proof}
+
+
+\begin{lem}\label{lem:ub-induction}
+Let ${\vec p}\in \absppol$ be neat and iterative, and let $\vec x$ be a univariate state.
+There are sets $Z_1,\dots, Z_{n-1}$ such that
+\[
+{\vec q}_{n-1} \acirc {\vec q}_{n-2} \acirc \dots \acirc {\vec q}_1  \acirc {\vec x}\ge {\vec p}^\tau[x_\ell/\tau] \acirc {\vec x}
+\]
+where ${\vec q}_i = \liftGEN(Z_i,{\vec p},\ell)$.
+\end{lem}
+
+\begin{proof}
+Let $A = \acc{\ell,{\vec p}, {\vec x}}$.
+We define sets $Z_i$ for $i=1,2,\dots,n-1$ as follows:
+\begin{align*}
+Z_i &= A \cap \{i+1\} \cup \overline{\sd{\vec p}} \,.
+\end{align*}
+
+We now state an inductive claim and prove it. The claim is: for $1 \le i \le n$, for all $j\le i$,
+\begin{equation} \label{eq:ind}
+({\vec q}_{i-1} \acirc {\vec q}_{i-2} \acirc \dots \acirc {\vec q}_1 \acirc {\vec x})[j] \ge ({\vec p}^\tau[x_\ell/\tau] \acirc {\vec x})[j] \,.
+\end{equation}
+Note that~\eqref{eq:ind} specializes to the lemma's statement for $i=n$.
+
+To start the induction, consider $i=1$.  Then we only have to prove that
+\[
+{\vec x}[1] \ge ({\vec p}^\tau[x_\ell/\tau] \acirc {\vec x})[1] \,.
+\]
+By neatness, ${\vec p}[1]$ can only depend on $x_1$, in fact ${\vec p}[1] = x_1$.    Also ${\vec p}^\tau[1] = x_1$. So equality holds.
+
+Now, let $k>1$, and assume that~\eqref{eq:ind} holds when $i=k-1$. To prove it for $i=k$, we consider some sub-cases.
+\begin{enumerate}
+\item
+$j\le k$ and $j\notin \sd{\vec p}$: in this case, ${\vec p}[j]$ only depends on $x_t$ with $t<k$  where,
+ by IH,
+\[
+({\vec q}_{k-2} \acirc \dots \acirc {\vec q}_1 \acirc {\vec x})[t] \ge ({\vec p}^\tau[x_\ell/\tau] \acirc {\vec x})[t] \,.
+\]
+Since $j\notin \sd{\vec p}$, the construction of $\liftGEN(Z_{k-1},{\vec p},\ell)$ does not modify ${\vec p}[j]$, i.e.,
+\begin{align*}
+ {\vec q}_{k-1}[j] \acirc ({\vec q}_{k-2} \acirc \dots \acirc {\vec q}_1 \acirc {\vec x})
+& =  {\vec p}[j] \acirc ({\vec q}_{k-2} \acirc \dots \acirc {\vec q}_1 \acirc {\vec x}) \\
+& \ge {\vec p}[j] \acirc ({\vec p}^\tau[x_\ell/\tau] \acirc {\vec x}) \\
+& \ge {\vec p}[j] \acirc {\vec x}  & \text{by Lemma~\ref{lem:supip}} \\
+& = {{\vec p}[j]}^\tau[x_\ell/\tau] \acirc {\vec x} & \text{since $j\notin \sd{\vec p}$.}
+\end{align*}
+
+\item
+$j < k$ where $j \in \sd{\vec p}$: here ${\vec p}[j]$ depends on $x_j$.
+Yet  $j\notin Z_{k-1}$, so the construction of $\liftGEN(Z_{k-1},{\vec p},\ell)$ does not modify ${\vec p}[j]$, i.e.,
+\begin{align*}
+ {\vec q}_{k-1}[j] \acirc ({\vec q}_{k-2} \acirc \dots \acirc {\vec q}_1 \acirc {\vec x})
+& =  {\vec p}[j] \acirc ({\vec q}_{k-2} \acirc \dots \acirc {\vec q}_1 \acirc {\vec x}) \\
+& \ge  ({\vec q}_{k-2} \acirc \dots \acirc {\vec q}_1 \acirc {\vec x})[j] & \text{(since ${\vec p}[j]\ge x_j$)}\\
+& \ge  ({\vec p}^\tau[x_\ell/\tau] \acirc {\vec x})[j]  & \text{by IH.}
+\end{align*}
+
+\item
+$j=k\in \sd{\vec p}$ but $k\notin A_{k-1}$: here ${\vec p}[j]$ depends on $x_j$.
+Yet  $j\notin Z_{k-1}$, so the construction of $\liftGEN(Z_{k-1},{\vec p},\ell)$ does not modify ${\vec p}[j]$, i.e.,
+\begin{align*}
+ {\vec q}_{k-1}[j] \acirc ({\vec q}_{k-2} \acirc \dots \acirc {\vec q}_1 \acirc {\vec x})
+& =  {\vec p}[j] \acirc ({\vec q}_{k-2} \acirc \dots \acirc {\vec q}_1 \acirc {\vec x}) \\
+& \ge  {\vec p}[j] \acirc {\vec x} & \text{(since ${\vec q_i}[j]\ge x_j$ for all $i$)}\\
+& \ge  ({\vec p}^\tau[x_\ell/\tau] \acirc {\vec x})[j]  & \text{since $j\notin A_{k-1}$.}
+\end{align*}
+
+\item
+$j = k \in A_{k-1}$: here, ${\vec p}[j] = {\vec p}[k]$ depends on $x_k$.
+We may write ${\vec p}[k] = x_k + z$ for a polynomial $z$ in $x_1,\dots,x_{k-1}$.
+We have, by IH,
+\[
+z \acirc ({\vec q}_{k-2} \acirc \dots \acirc {\vec q}_1 \acirc {\vec x})
+\ge z \acirc ({\vec p}^\tau[x_\ell/\tau] \acirc {\vec x})  \,
+\]
+Since $k\in A_{k-1}$, we know that
+\[
+ {\vec p}^\tau[k][x_\ell/\tau]\acirc{\vec x} =  (z\acirc {\vec x})\cdot {\vec x}[\ell] = (z\cdot x_\ell)\acirc {\vec x}
+\]
+Also, since $k\in Z_{k-1}$,
+\[
+{\vec q}_{k-1}[k] = \liftGEN(Z_{k-1},{\vec p},\ell)[k] = ({\vec p}[k]\acirc \idppol[Z_{k-1}\gets 0])\cdot x_\ell = z\cdot x_\ell
+\]
+so
+\begin{align*}
+ {\vec q}_{k-1}[k] \acirc ({\vec q}_{k-2} \acirc \dots \acirc {\vec q}_1 \acirc {\vec x})
+&= (z\cdot x_\ell) \acirc ({\vec q}_{k-2} \acirc \dots \acirc {\vec q}_1 \acirc {\vec x}) \\
+&= {\vec p}^\tau[k][x_\ell/\tau]\acirc ({\vec q}_{k-2} \acirc \dots \acirc {\vec q}_1 \acirc {\vec x}) \\
+&\ge {\vec p}^\tau[k][x_\ell/\tau]\acirc  ({\vec p}^\tau[x_\ell/\tau] \acirc {\vec x}) & \text{by IH} \\
+&\ge ({\vec p}^\tau[x_\ell/\tau] \acirc {\vec x}) & \text{by Lemma~\ref{lem:supip}.} \tag*{\qedhere}
+\end{align*}
+\end{enumerate}
+\end{proof}
+
+\noindent
+We are now ready to conclude
+
+\begin{lem}
+For any univariate state $\vec x$, for any ${\vec r} \in (Gen(\closure{\sempar{C}^S}))$,
+there are ${\vec y}, M$ such that $\evm^\oast\sempar{C} (\ell,{\vec x}) \Rightarrow^* ({\vec y},M)$,
+${\vec y}\ge {\vec r}[x_\ell/\tau]\acirc{\vec x}$, and $M = \ldfm({\vec r}[x_\ell/\tau])$.
+\end{lem}
+
+\begin{proof}
+We focus on the interesting case, which is when generalization is applied to $\itker{\vec p}$,
+for ${\vec p}\in \closure{\sempar{C}^S}$, to produce $\vec r$.
+Note that $\itker{\vec p} = {\vec p}\acirc \idppol[\overline{\sd{\vec p}}\gets 0]$.
+For any set $Z_i \supseteq \overline{\sd{\vec p}}$,  it is easy to see that
+\[
+{\vec q}_i \eqdef  \liftGEN(Z_i,{\vec p},\ell) = \liftGEN(Z_i, \itker{\vec p}, \ell).
+\]
+Using Lemma~\ref{lem:ub-induction} we have sets $Z_1,\dots,Z_{n-1}$, containing $\overline{\sd{\vec p}}$, such that
+\[
+{\vec q}_{n-1} \acirc {\vec q}_{n-2} \acirc \dots \acirc {\vec q}_1  \acirc {\vec x}\ge \itker{\vec p}^\tau[x_\ell/\tau] \acirc {\vec x}
+= {\vec r}[x_\ell/\tau] \acirc {\vec x} \,.
+\]
+We conclude, using Lemma~\ref{lem:evmstar}, that starting with $\vec x$, and making at most $n$ recursive calls, $\evm^\oast$ can
+reach ${\vec y}\ge {\vec r}[x_\ell/\tau]\acirc{\vec x}$ as desired.
+The correctness of the matrix is again the equation $M^{gen} = \ldfm(\itker{\vec p}^\tau[x_\ell/\tau])$, which has been argued
+in Section~\ref{sec:loops}.
+\end{proof}
+
+Straight-forward induction, and the definition of $\lsem\verb+loop X+_\ell \verb+ {C}+\rsem^S$,
+ give
+
+\begin{lem}[Completeness for loops]
+Let {\C} be a command such that
+$\evm \sempar{C} \hla \sempar{C}^S$. Then
+\[\lambda {\vec s}\,.\,\evm^\oast\sempar{C}(\ell, {\vec s}) \, \hla \, \closure{Gen(\closure{\sempar{C}^S})}[x_\ell/\tau] \,.\]
+Hence,
+\[\evm \lsem\verb+loop X+_\ell \verb+ {C}+\rsem \hla \lsem\verb+loop X+_\ell \verb+ {C}+\rsem^S \,. \]
+\end{lem}

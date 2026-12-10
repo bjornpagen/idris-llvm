@@ -1,0 +1,74 @@
+Subject: [PATCH] Take the small allocation's empty-free-list path out of line
+
+`Allocator::small_alloc` is `SNMALLOC_FAST_PATH`, and so is everything
+on its path when the fast free list is empty: `handle_message_queue`'s
+test of the message queue and `small_refill`, whose body takes a slab's
+free list and ticks the ticker. Inlined into `malloc`, which is one
+function, that costs nothing. A client that inlines `small_alloc` at
+each of its own call sites, as one that knows each site's size class at
+compile time does (`alloc<size>()`, or `alloc(smallsizeclass_t)` with a
+class from `size_to_sizeclass_const`), gets the whole refill at every
+site: measured in a client with 12,070 such sites, about 54 instructions
+a site of code that runs only when a free list is empty, 42% of the
+client's code.
+
+The path for an empty fast free list becomes one `SNMALLOC_SLOW_PATH`
+member, `small_alloc_slow(sizeclass, size)`, which checks the message
+queue and refills. The fast path keeps the pop and one call. `malloc`
+pays one more call per refill, which takes a whole free list, so once per
+batch of allocations.
+---
+diff --git a/src/snmalloc/mem/corealloc.h b/src/snmalloc/mem/corealloc.h
+index a28357c..f77df36 100644
+--- a/src/snmalloc/mem/corealloc.h
++++ b/src/snmalloc/mem/corealloc.h
+@@ -570,7 +570,7 @@ namespace snmalloc
+      *  - alloc(size_t)
+      *    - small_alloc(size_t)
+      *      - gets allocation from a fast free list and is done.
+-     *      - if no fast free list,
++     *      - if no fast free list, small_alloc_slow(size_t), out of line:
+      *         - check for message queue
+      *         - small_refill(size_t)
+      *           - If another free list is available, use it.
+@@ -650,18 +650,31 @@ namespace snmalloc
+         return finish_alloc<Conts>(p, size);
+       }
+ 
++      return small_alloc_slow<Conts, CheckInit>(sizeclass, size);
++    }
++
++    /**
++     * Small allocation when the fast free list for the sizeclass is empty:
++     * handle the message queue, then refill the fast free list.
++     *
++     * This is out of line, so that wherever small_alloc is inlined (for
++     * instance at every call site of a size known at compile time) the
++     * fast path is the pop and one call.  A refill takes a whole free list,
++     * so the call is paid once per batch of allocations.
++     */
++    template<typename Conts, typename CheckInit>
++    SNMALLOC_SLOW_PATH void* small_alloc_slow(
++      smallsizeclass_t sizeclass,
++      size_t size) noexcept(noexcept(Conts::failure(0)))
++    {
+       return handle_message_queue<noexcept(Conts::failure(0))>(
+-        [](
+-          Allocator* alloc,
+-          smallsizeclass_t sizeclass,
+-          freelist::Iter<>* fl,
+-          size_t size) SNMALLOC_FAST_PATH_LAMBDA {
+-          return alloc->template small_refill<Conts, CheckInit>(
+-            sizeclass, *fl, size);
+-        },
++        [](Allocator* alloc, smallsizeclass_t sizeclass, size_t size)
++          SNMALLOC_FAST_PATH_LAMBDA {
++            return alloc->template small_refill<Conts, CheckInit>(
++              sizeclass, alloc->small_fast_free_lists[sizeclass], size);
++          },
+         this,
+         sizeclass,
+-        fl,
+         size);
+     }
+ 

@@ -1,0 +1,169 @@
+
+\section{PSPACE-Completeness of bound analysis}%
+\label{sec:pspace-hard}
+
+In this section we complement our PSPACE upper bound with a hardness result, to show that our classification of the problem's complexity as PSPACE is tight.
+The hardness proof is a reduction from \emph{termination of Boolean Programs}, a known PSPACE-complete problem.
+First, we state the definition of the decision problem to which we reduce. This is a special case of the univariate-bound decision problem,
+ with a fixed initial state.
+
+\begin{defi}\label{def:decProgDeg}
+The decision problem $\decProgDeg$ (for ``degree'') is defined as the set of triples
+$(P,j,d)$ such that $P$ is a core-language
+program, where
+the maximal value of $\X_j$ at the completion of the program, in terms of the univariate
+input ${\vec x} = \tuple{x,x,\dots,x}$, has a polynomial lower bound of $\Omega(x^d)$.
+\end{defi}
+
+ The complexity of the problem is classified in relation to the ``input size'' defined as: $|P|+d$,
+where  $|P|$ is the size of the syntax tree representing $P$. This means that we allow $d$ to be represented in unary notation (and we will find that this
+ does not affect the complexity class).
+
+\begin{defi} A  \emph{Boolean program} is an instruction sequence
+$b=$ {\tt  1:I$_1$ 2:I$_2$\ldots m:I$_m$} specifying a computation on
+Boolean variables {\tt B}$_1$,\ldots,{\tt B}$_k$,
+with program locations $1,2,\ldots,m$.
+
+\emph{Instructions} {\tt
+I$_\ell$} have  two forms: 	{\tt X$_i$ := not X$_i$}, and {\tt if X$_i$ % chktex 26
+then goto
+$\ell'$ else $\ell''$}. Here $1\leq i\leq k$ and $\ell, \ell',
+\ell''\in\{0,1,2,\ldots,m\}$, where  $\ell, \ell',\ell''$ are always three different locations.
+%$\ell' \ne \ell'' \ne \ell$.
+
+Semantics: the \emph{computation} by $b$ is a finite or infinite state
+sequence $b \vdash (\ell_1,\sigma_1)\to(\ell_2,\sigma_2)\to\ldots$, where
+each store
+$\sigma$ assigns a truth value in $\{\textit{true}, \textit{false}\}$ to each of
+$b$'s variables, and
+$\ell_t$ is the  program location at time $t$.
+
+We are considering \emph{input free} programs. These programs have a fixed initial state:
+$\ell_1 = 1$, and $\sigma_1$ assigns \textit{false} to every variable.
+Given state $(\ell_t,\sigma_t)$, if $\ell_t=0$ then
+the computation has terminated, else the following rules apply.
+
+If  instruction
+\pgt{I}$_{\ell_t}$ is \pgt{X$_i$ := not X$_i$}, then $\sigma_{t+1}$ is % chktex 26
+identical to $\sigma_{t}$ except that $\sigma_{t+1}(\pgt{B}_i) = \neg
+\sigma_{t}(\pgt{B}_i)$. Further, $\ell_{t+1}=(\ell_t+1)\bmod (m+1)$.
+
+If instruction
+\pgt{I}$_{\ell_t}$ is \pgt{if X$_i$ then goto $\ell'$ else $\ell''$}, then
+$\sigma_{t+1}$ is
+identical to $\sigma_{t}$. Further,
+$\ell_{t+1}=\ell'$ if $\sigma_{t}(\pgt{B}_i)=\textit{true}$, and
+$\ell_{t+1}=\ell''$ if $\sigma_{t}(\pgt{B}_i)=\textit{false}$.
+
+Finally, program $b$ \emph{terminates}
+%,  written  \sempar{$b$}$\downarrow$,
+  if for some $t$: $b \vdash
+ (\ell_1,\sigma_1)\to\ldots\to (\ell_t,\sigma_t) = (0,\sigma_t)$.
+ \end{defi}
+
+The following lemma is  proved in~~\cite[Chapter 28]{Jo:97} (with a trivial difference, concerning acceptance instead of termination):
+
+\begin{lem} The following set  is complete for PSPACE:\@
+\[{\mathcal B} = \{b\ |\ \mbox{$b$ is an input-free Boolean program and
+$b$ terminates}\} \,. \]
+\end{lem}
+
+\begin{thm}
+The problem $DEG$ is PSPACE-hard, even for programs with a single loop.
+\end{thm}
+
+\begin{proof}
+Reduction from problem ${\mathcal B}$ above.
+
+Suppose program $b = $ {\tt  1:I$_1$ 2:I$_2$\ldots m:I$_m$} has $k$ variables
+{\tt B}$_1$,\ldots, {\tt B}$_k$. Without loss of generality, each variable has
+value \textit{false} after execution, if
+$b$ terminates (just add at the end of $b$ one test and
+one assignment for each variable.)
+
+Program {\tt p} will have   $2 + 2k(m+1)$ variables named ${\tt X}_1, {\tt X}_2$, and then ${\tt X}_{\ell,i,v}$
+%and  ${\tt T}_{\ell\ i\ v}$
+ for all $0 \le \ell\le m$, $1 \le i\le k$ and $v\in\{0,1\}$.
+Informally, the program simulates the Boolean program, such that
+the pair ${\tt X}_{\ell,i,0}$ and  ${\tt X}_{\ell,i,1}$ represent the value $b$ of variable
+${\tt B}_{i}$ when program location $\ell$ was last visited. This is not a deterministic simulation, due to the
+absence of deterministic branching; instead, the program may take many paths, most of which are wrong
+simulations; and the contents of variables ${\tt X}_{\ell,i,v}$ will reflect the correctness of the simulation.
+%Variables   ${\tt T}_{\ell\ i\ v}$ are just temporaries.
+In fact, the value of each such variable will be either  $x$ or $x^2$, where the value $x$ denotes
+error. That is, if the program reaches location  $\ell$ with ${\tt B}_{i} = v$,
+ only the path that simulates it correctly will have ${\tt X}_{\ell,i,v} = x^2$.
+
+We first define the initialization command \pgt{INIT}: for all $i$, it sets ${\tt X}_{1,i,0}$ to ${\tt X}_1^2$
+(the initial value of $\pgt{B}_i$ is \textit{false}). All other simulation variables are set to  ${\tt X}_1$.
+
+For every program location $\ell$ we define a command $\C_\ell$ ``simulating'' the corresponding instruction,
+as follows:
+
+\begin{itemize}
+\item
+For instruction $\ell : {\tt X}_i {\tt\ :=\ not\ X}_i$,\\ $\C_\ell$ modifies only variables %${\tt X}_{\ell\ i\ v}$ and
+${\tt X}_{\ell',i,v}$ where $\ell' = (\ell+1)\bmod (m+1)$.  For each $v=0,1$, it sets:
+
+$\begin{array}{ll}
+ \X_{\ell',i,v}& \verb/:= X/_{\ell,i,\neg v} \\
+% \intertext{and then it sets}
+%  \X_{\ell\ i\ v}&\verb/:= X/_1 \\
+\end{array}$
+
+while for all $j\ne i$, and $v=0,1$, it sets
+
+$\begin{array}{ll}
+ \X_{\ell',i,v}& \verb/:= X/_{\ell,i,v} \\
+% \intertext{and then it sets}
+%  \X_{\ell\ i\ v}&\verb/:= X/_1 \\
+\end{array}$
+
+
+ \item
+For instruction $\ell$ : \pgt{if X$_i$ then goto $\ell'$ else $\ell''$},\\
+$\C_\ell$ modifies the variables % ${\tt X}_{\ell\ i\ v}$,
+ ${\tt X}_{\ell',i,v}$ and  ${\tt X}_{\ell'',i,v}$ as follows:
+
+$\begin{array}{lll}
+ \X_{\ell',i,0}&\verb/:= X/_1 ;    & \rhd \textit{0 is definitely an error here}\\
+ \X_{\ell',i,1}&\verb/:= X/_{\ell,i,1};    & \rhd \textit{1 is an error if it was so before}\\
+ \X_{\ell'',i,1}&\verb/:= X/_1 ;    & \rhd \textit{1 is definitely an error here}\\
+ \X_{\ell'',i,0}&\verb/:= X/_{\ell,i,0}    & \rhd \textit{0 is an error if it was so before}\\
+%   \X_{\ell\ i\ v}&\verb/:= X/_1 ;    & \rhd \textit{for both values of $v$, as we left that location.}\\
+\end{array}$
+
+For all $j\ne i$, we simply have, for both  values of $v$,
+
+$\begin{array}{ll}
+ \X_{\ell',i,v}&\verb/:= X/_{\ell,i,v};\\
+ \X_{\ell'',i,v}&\verb/:= X/_{\ell,i,v}\\
+%  \X_{\ell\ i\ v}&\verb/:= X/_1\\
+\end{array}$
+\end{itemize}
+
+\noindent
+Finally, these commands are put together to make the program  {\tt p}:
+
+\begin{Verbatim}[commandchars=\\\{\},codes={\catcode`$=3\catcode`_=8}]
+INIT;
+loop X$_1$ \{ choose  C$_1$ or C$_2$ or ... C$_m$ \};
+X$_2$ := X$_{0,1,0}$ * X$_{0,2,0}$ * ... * X$_{0,k,0}$
+\end{Verbatim}
+
+The outcome of the reduction is
+$(\pgt{p},2,2k)$. Thus, we are asking whether
+the final value of \verb/X/$_2$ depends on $x$ with a degree of $2k$ or more, which will only happen if the loop
+is completed with $x^2$ in each of the variables $\X_{0,i,0}$.  This means that program $b$
+could be successfully simulated up to a point where the location was 0 and all variables  \textit{false}
+(that is, the program really terminated).
+
+A comment is due on the subject of the loop bound (which we chose, somewhat arbitrarily, to be $x$). Obviously we do not know in advance how long $b$ runs.
+But since it is input-free, if $b$ terminates, its running time is a constant and the desired output
+($x^{2k}$) will be achieved for all values of $x$ large enough to permit the complete simulation
+of $b$. If $b$ does not terminate, the output will always be bounded by $x^{2k-1}$.
+\end{proof}
+\bigskip
+
+What is surprising in the above proof is the simplicity of the programs; curiously, they
+do not contain implicit data-flow in loops, which was the main challenge in the problem's solution.

@@ -1,0 +1,262 @@
+\section{Checking Multivariate Bounds}%
+\label{sec:multivariate}
+
+In this section we are moving to multivariate bounds.  We show that checking a multivariate bound
+can be reduced to the univariate problem.
+ We focus on the following decision problem (first defined in Section~\ref{sec:outline}).
+
+\smallskip\noindent
+{\bf Problem~\ref{pbm:dec}.}
+The \emph{multivariate bound decision problem} is:
+Given a core-language program \pgt{P} and a monomial $m(x_1,\dots,x_n) =
+x_1^{d_1}\dots x_n^{d_n}$, report
+whether $m$ constitutes an attainable bound on the final value of $\X_n$; namely whether constants ${\vec x}_0$, $c>0$ exist such that
+\[ \forall {\vec x}\ge {\vec x_0} \ \exists {\vec x}' \ .\  {\vec x} \sempar{P} {\vec x}' \ \land\ x'_n \ge cm(\vec x) \,. \]
+
+\smallskip
+We later discuss how to solve the related search problem, asking to find a complete set of attainable bounds.
+If there is no polynomial upper bound on $x'_n$, then all monomials are attainable. This case can be detected in polynomial time using the algorithm
+of~\cite{BJK08}, so we assume henceforth that $x'_n$ is polynomially bounded. In fact, as already discussed, we may assume that all super-polynomially
+growing variables have been excluded.
+
+Given \pgt{P}, we consider the set of attainable monomials (forming positive instances of the problem).
+We represent a monomial by
+a column vector of degrees: ${\vec d} = \tuple{d_1,\dots,d_n}^T$.
+The main idea in this section is to make use of the \emph{geometry} of this set of vectors by viewing the problem as a \emph{linear programming} problem.
+Before proceeding, we recall some background knowledge.
+
+\subsection{Polyhedra}
+
+We recall some useful definitions and properties, all
+can be found in~\cite{Schrijver86}.
+
+Point ${\vec x}\in \rats^n$ is \emph{a convex combination} of points ${\vec x}_1,\dots,{\vec x}_m$ if
+$\vec x = \sum_{i=1}^m a_i\cdot \vec x_i$, where all $a_i \ge 0$ and $\sum_{i} a_i = 1$.
+The \emph{convex hull} of a set of points is the set of all their convex combinations.
+
+A \emph{rational convex polyhedron} $\poly{P} \subseteq \rats^n$
+(\emph{polyhedron} for short) can be defined in two equivalent ways:
+\begin{enumerate}
+\item As the set of solutions of a set of
+inequalities $A\vec{x} \le \vec{b}$, namely $\poly{P}=\{
+\vec{x}\in\rats^n \mid A\vec x \le \vec b \}$, where $A \in \rats^{m
+  \times n}$ is a rational matrix of $n$ columns and $m$ rows, $\vec x\in\rats^n$ and $\vec b \in \rats^m$ are column vectors of $n$ and
+$m$ rational values respectively.  Each linear inequality (specified by a row of $A$ and the corresponding element of $\vec b$) is known as a
+\emph{constraint}.
+\item As the convex hull of a finite set of points $\vec x_i$ and rays $\vec y_j$:
+\begin{equation} \label{eq:generators}
+\poly{P} = \convhull\{\vec x_1,\dots,\vec x_m\} + \cone\{\vec y_1,\dots,\vec y_t\},
+\end{equation}
+or more explicitly:  $\vec x\in \poly{P}$ if and only if $\vec x =
+\sum_{i=1}^m a_i\cdot \vec x_i + \sum_{j=1}^t b_j\cdot \vec y_j$ for some
+rationals $a_i,b_j\ge 0$, where $\sum_{i=1}^m a_i = 1$. The vectors $\vec y_1,\dots,\vec y_t$ are  recession directions of $\poly{P}$, i.e., directions in which the polyhedron is unbounded;
+in terms of the constraint representation, they satisfy
+$A\vec{y}_i \le \vec{0}$.
+The points $\vec x_i$ of a minimal set of generators are the \emph{vertices} of $\poly{P}$.
+% The set of all recession direction,
+% $\{ \vec y \mid A\vec{y} \le \vec{0}\}$, is known as the \emph{recession cone} of $\poly{P}$.
+\end{enumerate}
+
+%\paragraph{Integer Polyhedra}
+%
+\noindent
+For any set $\poly{S} \subseteq \rats^n$ we let
+$\intof{\poly{S}}$ be $\poly{S} \cap \ints^n$, i.e., the set of
+integer points of $\poly{S}$. The \emph{integer hull} of $\poly{S}$,
+commonly denoted by $\inthull{\poly{S}}$, is defined as the convex
+hull of $\intof{\poly{S}}$.
+%
+A polyhedron $\poly{P}$ is \emph{integral} if
+$\poly{P} = \inthull{\poly{P}}$.   This is equivalent to stating that it is generated (Eq.~\ref{eq:generators}) by a set of integer points and rays.
+In particular, its vertices are integral.
+
+We will be using some results from~\cite{Schrijver86}, regarding
+the \emph{computational complexity} of algorithms on polyhedra.  Thus we adhere to definitions used by the author,
+which we now recite for completeness.
+Schrijver denotes the bit-size of
+an integer $x$ y $\bitsize{x} = 1 + \lceil \log (|x|+1)\rceil$; the bit-size of
+an $n$-dimensional vector $\vec a$ is defined as $\bitsize{\vec a} = n+\sum_{i=1}^n \bitsize{a_i}$;
+and the bit-size of  an inequality
+$\vec{a}\cdot \vec{x} \le c$ as $1+\bitsize{c}+\bitsize{\vec{a}}$.
+%
+For a polyhedron $\poly{P} \subseteq \rats^n$ defined by $A\vec x \le \vec b$,
+the \emph{facet size}, denoted by $\fctsize{\poly{P}}$, is the
+smallest number $\phi \ge n$ %
+ such that $\poly{P}$ may be described by
+some $A\vec x \le \vec b$ where
+each inequality in $A\vec x \le \vec b$ fits in $\phi$
+bits.
+The \emph{vertex size}, denoted by $\vtxsize{\poly{P}}$, is the smallest
+number $\psi \ge n$ such that $\poly{P}$ has a generator representation in
+which each of $\vec x_i$ and $\vec y_j$ fits in $\psi$ bits (the size of a vector is calculated
+as above).
+%
+The following theorem~\cite[part of Theorem~10.2]{Schrijver86} relates the two measures:
+
+\begin{thm}%
+\label{thm:size}
+%
+Let $\poly{P}$ be a rational polyhedron in $\rats^n$; then
+% $\vtxsize{\poly{P}} \le 4n^2\fctsize{\poly{P}}$ and
+$\fctsize{\poly{P}} \le 4n^2\vtxsize{\poly{P}}$.
+%
+\end{thm}
+
+
+
+
+\subsection{Monomial bounds and linear programming}
+
+From this point on, we fix $\setS$ to mean the set of attainable monomials of a given program (as vectors in $\nats^n$).
+
+Let ${\vec u} = \tuple{u_1,\dots,u_n}\in \nats^n$ be a (row) vector representing a univariate input, as in Section~\ref{sec:pspace-uv}.
+Let $m(x_1,\dots,x_n) = x_1^{d_1}\dots x_n^{d_n}$.
+ Instead of $x_1^{d_1}\dots x_n^{d_n}$ we write, concisely, ${\vec x}^{\vec d}$. Then note that
+\[
+ m(x^{u_1},\dots, x^{u_n}) = x^{d_1 u_1 + \cdots + d_n u_n} = x^{{\vec u}\cdot {\vec d}} \,.
+ \]
+
+ We now state
+ \begin{lem}\label{lem:max-on-S}
+ Finding a tight upper bound on the final value of $\X_n$ given an initial univariate state $\vec u$ is equivalent to the following optimization problem:
+\begin{equation} \label{eq:max-on-S}
+ \text{Given $\vec u$, maximize } {\vec u}\cdot {\vec d} \quad \text{subject to } {\vec d}\in \setS \,.
+ \end{equation}
+ \end{lem}
+ \noindent
+Note that the multivariate problem is simply to decide $\setS$.
+ The statement is by no means trivial. Luckily it comes easily out of the results of \firstpaper.
+
+ \begin{proof}
+ According to \firstpaper, given that the values computed by the program are polynomially bounded,
+the set $\setS$ of all the attainable \emph{multivariate} monomials provides tight upper bounds as well (more precisely, taking the maximum of these monomials gives
+a well-defined function---since the set is finite---and this function is an asymptotic upper bound).
+ If we plug $\vec u$ as initial state, the set of bounds becomes $x^{{\vec u}\cdot {\vec d}}$ where ${\vec d}$ ranges over $\setS$.
+ These are univariate monomials, so they are fully ordered. The highest bound, namely the maximum value of ${\vec u}\cdot{\vec d}$, is the tight
+ worst-case upper bound for the program.
+\end{proof}
+
+So far, we have only considered bounds which are polynomials, where the exponents are integer. However, a function
+$m(x_1,\dots,x_n) = x_1^{d_1}\dots x_n^{d_n}$ where the $d_i$ are non-negative \emph{rational numbers} is  a perfectly valid candidate for comparison
+with the results of a computation. Let $\setT$ be the set of rational-valued vectors $\vec d$ such that the corresponding function $m$ is attainable.
+Clearly $\setS \subseteq \setT$; in fact, $\setS = \intof{\setT}$.  The inclusion is clearly strict.  However, when we consider the optimization problem~\eqref{eq:max-on-S}, we have
+
+\begin{lem}\label{lem:TeqvS}
+For any vector ${\vec u}\in \nats^n$,
+\[
+ \max_{{\vec d}\in \setT} {\vec u}\cdot {\vec d} =
+ \max_{{\vec d}\in \setS} {\vec u}\cdot {\vec d}.
+ \]
+ \end{lem}
+%  \noindent
+% The lemma follows immediately from Lemma~\ref{lem:max-on-S}, since inequality (necessarily a ``greater than") would mean that even the largest
+%  attainable bound in $\setS$ is not a valid upper bound.
+\begin{proof}
+Since $\setS \subseteq \setT$, clearly $\max_{{\vec d}\in \setT} {\vec u}\cdot {\vec d} \ge \max_{{\vec d}\in \setS} {\vec u}\cdot {\vec d}$.
+Suppose that the inequality is strict; then there is an attainable function $m = {\vec x}^{\vec d}$ (with ${\vec d}\in \setT$)
+ such that $m(\vec u)$ has a greater exponent than $m'({\vec u})$,  for all $m' = {\vec x}^{{\vec d}'}$ where ${\vec d}' \in \setS$. This contradicts Corollary~\ref{cor:monomialbounds}.
+ \end{proof}
+
+
+ We now make a couple of observations on the shape of $\setT$.
+
+ \begin{lem}
+ For any ${\vec d}\in \setT$, all integer points of the box $B_{{\vec 0},{\vec d}} = \{ {\vec x} \mid {\vec 0}\le {\vec x}\le {\vec d}\}$ are also in $\setT$.
+ \end{lem}
+
+ \begin{proof}
+ Immediate since if $\tuple{a_1,\dots,a_n} \le \tuple{b_1,\dots,b_n}$ then $x^{a_1}\cdots x^{a_n} \le x^{b_1}\cdots x^{b_n}$.
+ \end{proof}
+
+ We conclude that $\setT$ is a union of boxes. We can say  more.
+
+ \begin{lem}
+ If functions $f,g:\nats^n \to \reals$ are attainable, so is $\max(f,g)$.
+ \end{lem}
+
+ This can be easily checked against the definition (Definition~\ref{def:attainable}).
+
+ \begin{lem}
+ $\setT$ is convex.
+ \end{lem}
+
+ \begin{proof}
+ Consider a monomial $m = {\vec x}^{\vec d}$ where
+${\vec d}$ is the convex
+ combination $\sum c_j\cdot {\vec d}_{j}$ of some ${\vec d}_{j} \in \setT$, where $\sum_{j=1}^n c_j = 1$.
+We refer to the $i$th component of ${\vec d}_j$ as $d_{ji}$.  Thus
+ \[
+ m({\vec x}) = {\vec x}^{\sum_j c_j {\vec d}_j} = \prod_{i} \prod_{j} x_i^{c_j d_{ji}} = \prod_j \prod_i x_i^{c_j d_{ji}} = \prod_j {({\vec x}^{{\vec d}_j})}^{c_j} .
+ \]
+ By the rational-weight form of the classic inequality of means~\cite[Eq.~(2.7)]{Steele2004book}, a weighted geometric mean is
+ bounded by the corresponding weighted arithmetic mean:
+ \[
+  \prod_j {({\vec x}^{{\vec d}_j})}^{c_j} \le \sum_j c_j ({\vec x}^{{\vec d}_j}) \le \max_j ({\vec x}^{{\vec d}_j});
+ \]
+The latter is an attainable function, therefore so is $m$.
+Hence ${\vec d}\in \setT$.
+ \end{proof}
+
+ \input fig-polytope
+
+So $\setT$ is convex, includes $\setS$, and the maximum of  ${\vec u}\cdot {\vec d}$ for any ${\vec u} > {\vec 0}$ is obtained at a point of $\setS$.
+We conclude that $\setT$ is an integral polyhedron~\cite[\S 16.3]{Schrijver86}. It equals the convex hull of the boxes whose upper right
+corners are points of $\setS$ (Figure~\ref{fig:polytope}, left).  It will be convenient in the next proof to extend $\setT$ by allowing negative numbers
+as well. This gives a polyhedron $\setT'$ which is unbounded in the negative direction (Figure~\ref{fig:polytope}, right); technically,
+$\setT' = \setT \cup \cone(\tuple{-1,0,\dots,0},\tuple{0,-1,\dots,0},\dots,\tuple{0,\dots,0,-1})$.
+
+ Now we can use known results on the complexity of linear programming to obtain our result.
+
+ \begin{lem}\label{lem:size}
+ The facet size of $\setT'$ is bounded by $4n^2 (n+ \bitsize{d_{max}})$, where $d_{max}$ is the maximal attainable degree.
+ \end{lem}
+
+ This follows directly from Theorem~\ref{thm:size}, using the fact that our polyhedron is integral, i.e., its vertices are members of $\setS$.
+
+ \begin{thm}\label{thm:mv-pspace}
+ The multivariate-bound decision problem can be solved in space polynomial  in the size of the given program and the maximal attainable degree $d_{max}$.
+ % we have to rely on a bound on d_max, from sec:degree, because the bound of lem:size involves d_max, irrespective of the degree in the problem instance.
+ \end{thm}
+
+ \begin{proof}
+ As explained above, our approach is to show that we can decide whether ${\vec d}\in \setT$.
+ As PSPACE is closed under complement, we can consider the converse question: whether ${\vec d}\notin \setT'$.
+ This is equivalent to asking: is there a constraint ${\vec a}\cdot{\vec x} \le b$, satisfied by $\setT'$,
+ such that ${\vec a}\cdot{\vec d} > b$.   Our decision procedure is non-deterministic and \emph{guesses} $\vec a$.
+ Then we need to find $b$, which amounts to maximizing ${\vec a}\cdot {\vec x}$ over ${\vec x}\in \setT'$.
+Note that $\vec a$ will contain no negative numbers, since $\setT'$ does not satisfy
+any constraint with negative coefficients.  In case ${\vec a}$ has non-integer rational numbers, we can scale by their common
+denominator. Thus, w.l.o.g.~we may assume $\vec a$ to be integer-valued, and
+by Lemmas~\ref{lem:max-on-S} and~\ref{lem:TeqvS}, finding whether $b$ exists is equivalent to solving the univariate decision
+problem (Problem~\ref{pbm:uv-decision} on p.~\pageref{pbm:uv-decision}) with initial state $\vec a$, querying the degree ${\vec a}\cdot {\vec d}$.
+
+So, we have reduced the multivariate-bound decision problem to the univariate problem. What is the complexity of the resulting algorithm?
+Assuming that we know $d_{max}$,
+we can impose the bound given by Lemma~\ref{lem:size}.
+Since $\vec a$ consists of polynomially-big numbers (in terms of their bit size), our univariate algorithm (Section~\ref{sec:pspace-uv})
+ solves the problem in polynomial space as stated.
+
+ What if we do not know $d_{max}$?  In this case we can search for it; we give the procedure below.
+\end{proof}
+
+In the case that $d_{max}$ is not known, our complexity result is less satisfying when the monomial presented to the decision problem is of a degree much smaller
+than $d_{max}$.  However, if what we really seek is not the decision problem for its own sake, but the discovery of tight upper bounds, then we do want to
+reach $d_{max}$, and we can then describe our algorithm's complexity as polynomial space in the \emph{output-sensitive sense} (that is, depending on a
+quantity which is not the size of the input but of the output).  First, let us state the complexity of the search procedure.
+
+\begin{thm}
+ Given a core-language program $P$, the index of a chosen variable $\X_j$, we can maximize $d_{max} = \sum_i d_i$ over all monomials
+ ${\vec x}^{\vec d}$ that constitute an attainable lower bound on the final value of $\X_n$. The algorithm's space complexity is polynomial in the
+ size of $P$ plus $\bitsize{d_{max}}$.
+ \end{thm}
+
+ \begin{proof}
+ Recall that a polynomial-space non-deterministic algorithm can be determinized in polynomial
+ space (Savitch's Theorem).
+ We search for $d_{max}$ using a deterministic implementation of our non-deterministic algorithm (Section~\ref{sec:pspace-uv}).
+ This deterministic algorithm can be used to give a definite answer to the query: is a given degree $d$ attainable for $\X_n$.  We start with
+ $d=1$ and repeatedly increase $d$ (reusing the memory) until we hit a negative answer (as usual we assume that the possibility of super-polynomial growth has been
+ eliminated first using~\cite{BJK08}). We can actually be quicker and only loop through powers of two, since this would give an approximation to $d_{max}$ which
+ is close enough to be used in Theorem~\ref{thm:mv-pspace}.
+ \end{proof}
+

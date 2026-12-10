@@ -1,0 +1,286 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Copyright (c) 2020 Edwin Brady
+module TTImp.Elab.Binders
+
+import Core.Env
+import Core.Unify
+import Core.Value
+
+import Idris.REPL.Opts
+import Idris.Syntax
+
+import TTImp.Elab.Check
+import TTImp.Elab.Delayed
+import TTImp.TTImp
+
+import Libraries.Data.IntMap
+
+%default covering
+
+-- Drop the name from the nested function declarations. We do this when
+-- going into a new scope, so that we're resolving to the most recently
+-- bound name.
+export
+dropName : Name -> NestedNames vars -> NestedNames vars
+dropName n nest = { names $= drop } nest
+  where
+    drop : List (Name, a) -> List (Name, a)
+    drop [] = []
+    drop ((x, y) :: xs)
+        = if x == n then drop xs
+             else (x, y) :: drop xs
+
+||| A binder's type as the scope under it holds it: read to its head through
+||| the unknowns solved so far, and below its head as the unifier wrote it.
+||| An unannotated binder's type is an unknown applied to the whole scope
+||| (`?t x0..xk`), solved by the expected domain or by the value; held so,
+||| every read of the local, every unknown made under the binder (whose type
+||| abstracts the scope) and every search that scans the scope would apply
+||| it to the scope again. Below the head, a solution stays named by its
+||| unknown, read where a use reaches it: copied out there, a type that
+||| holds the one before it twice (`(x, x)` of the last binder's type, n
+||| binders deep) would be held as a tree of 2^n leaves. The checked term
+||| keeps the binder as it was checked.
+heldType : {vars : _} ->
+           {auto c : Ref Ctxt Defs} ->
+           Env Term vars -> Term vars -> Core (Term vars)
+heldType env ty
+    = do defs <- get Ctxt
+         quote (clearDefs defs) env !(nfOpts withHoles defs env ty)
+
+checkPiInfo : {vars : _} ->
+              {auto c : Ref Ctxt Defs} ->
+              {auto u : Ref UST UState} ->
+              {auto dl : Ref DLY DelayedElabs} ->
+              {auto e : Ref EST (EState vars)} ->
+              {auto s : Ref Syn SyntaxInfo} ->
+              {auto o : Ref ROpts REPLOpts} ->
+              RigCount -> ElabInfo -> NestedNames vars -> Env Term vars ->
+              PiInfo RawImp -> (expTy : Maybe (Glued vars)) ->
+              Core (PiInfo (Term vars))
+checkPiInfo rig elabinfo nest env Explicit exp = pure Explicit
+checkPiInfo rig elabinfo nest env Implicit exp = pure Implicit
+checkPiInfo rig elabinfo nest env AutoImplicit exp = pure AutoImplicit
+checkPiInfo rig elabinfo nest env (DefImplicit t) exp
+    = do (tv, _) <- check rig elabinfo nest env t exp
+         pure (DefImplicit tv)
+
+export
+checkPi : {vars : _} ->
+          {auto c : Ref Ctxt Defs} ->
+          {auto u : Ref UST UState} ->
+          {auto dl : Ref DLY DelayedElabs} ->
+          {auto e : Ref EST (EState vars)} ->
+          {auto s : Ref Syn SyntaxInfo} ->
+          {auto o : Ref ROpts REPLOpts} ->
+          RigCount -> ElabInfo ->
+          NestedNames vars -> Env Term vars ->
+          FC ->
+          RigCount -> PiInfo RawImp -> (n : Name) ->
+          (argTy : RawImp) -> (retTy : RawImp) ->
+          (expTy : Maybe (Glued vars)) ->
+          Core (Term vars, Glued vars)
+checkPi rig elabinfo nest env fc rigf info n argTy retTy expTy
+    = do let pirig = getRig (elabMode elabinfo)
+         tyu <- uniVar fc
+         (tyv, tyt) <- check pirig elabinfo nest env argTy
+                             (Just (gType fc tyu))
+         info' <- checkPiInfo rigf elabinfo nest env info (Just (gnf env tyv))
+         held <- heldType env tyv
+         let env' : Env Term (n :: _) = Pi fc rigf info' held :: env
+         let nest' = weaken (dropName n nest)
+         scu <- uniVar fc
+         (scopev, scopet) <-
+            inScope fc env' (\e' =>
+              check {e=e'} pirig elabinfo nest' env' retTy (Just (gType fc scu)))
+         -- Universes are not stratified, so the function type's
+         -- universe constrains neither its domain's nor its scope's.
+         piu <- uniVar fc
+         checkExp rig elabinfo env fc (Bind fc n (Pi (getFC argTy) rigf info' tyv) scopev) (gType fc piu) expTy
+  where
+    -- Might want to match on the LHS, so use the context rig, otherwise
+    -- it's always erased
+    getRig : ElabMode -> RigCount
+    getRig (InLHS _) = rig
+    getRig _ = erased
+
+findLamRig : {auto c : Ref Ctxt Defs} ->
+             Maybe (Glued vars) -> Core RigCount
+findLamRig Nothing = pure top
+findLamRig (Just expty)
+    = do tynf <- getNF expty
+         case tynf of
+              NBind _ _ (Pi _ c _ _) sc => pure c
+              _ => pure top
+
+inferLambda : {vars : _} ->
+              {auto c : Ref Ctxt Defs} ->
+              {auto u : Ref UST UState} ->
+              {auto dl : Ref DLY DelayedElabs} ->
+              {auto e : Ref EST (EState vars)} ->
+              {auto s : Ref Syn SyntaxInfo} ->
+              {auto o : Ref ROpts REPLOpts} ->
+              RigCount -> ElabInfo ->
+              NestedNames vars -> Env Term vars ->
+              FC ->
+              RigCount -> PiInfo RawImp -> (n : Name) ->
+              (argTy : RawImp) -> (scope : RawImp) ->
+              (expTy : Maybe (Glued vars)) ->
+              Core (Term vars, Glued vars)
+inferLambda rig elabinfo nest env fc rigl info n argTy scope expTy
+    = do rigb_in <- findLamRig expTy
+         let rigb = rigb_in `glb` rigl
+         u <- uniVar fc
+         (tyv, tyt) <- check erased elabinfo nest env argTy (Just (gType fc u))
+         info' <- checkPiInfo rigl elabinfo nest env info (Just (gnf env tyv))
+         held <- heldType env tyv
+         let env' : Env Term (n :: _) = Lam fc rigb info' held :: env
+         let nest' = weaken (dropName n nest)
+         (scopev, scopet) <- inScope fc env' (\e' =>
+                                check {e=e'} rig elabinfo
+                                      nest' env' scope Nothing)
+         let lamty = gnf env (Bind fc n (Pi fc rigb info' tyv) !(getTerm scopet))
+         logGlue "elab.binder" 5 "Inferred lambda type" lamty
+         maybe (pure ())
+               (logGlueNF "elab.binder" 5 "Expected lambda type" env) expTy
+         checkExp rig elabinfo env fc
+                  (Bind fc n (Lam fc rigb info' tyv) scopev)
+                  lamty expTy
+
+getTyNF : {vars : _} ->
+          {auto c : Ref Ctxt Defs} ->
+          Env Term vars -> Term vars -> Core (Term vars)
+getTyNF env x@(Bind {}) = pure x
+getTyNF env x
+    = do defs <- get Ctxt
+         xnf <- nf defs env x
+         let empty = clearDefs defs
+         quote empty env xnf
+
+export
+checkLambda : {vars : _} ->
+              {auto c : Ref Ctxt Defs} ->
+              {auto u : Ref UST UState} ->
+              {auto dl : Ref DLY DelayedElabs} ->
+              {auto e : Ref EST (EState vars)} ->
+              {auto s : Ref Syn SyntaxInfo} ->
+              {auto o : Ref ROpts REPLOpts} ->
+              RigCount -> ElabInfo ->
+              NestedNames vars -> Env Term vars ->
+              FC ->
+              RigCount -> PiInfo RawImp -> (n : Name) ->
+              (argTy : RawImp) -> (scope : RawImp) ->
+              (expTy : Maybe (Glued vars)) ->
+              Core (Term vars, Glued vars)
+checkLambda rig_in elabinfo nest env fc rigl info n argTy scope Nothing
+    = let rig = if isErased rig_in then erased else linear in
+          inferLambda rig elabinfo nest env fc rigl info n argTy scope Nothing
+checkLambda rig_in elabinfo nest env fc rigl info n argTy scope (Just expty_in)
+    = do let rig = if isErased rig_in then erased else linear
+         let solvemode = case elabMode elabinfo of
+                              InLHS _ => inLHS
+                              _ => inTerm
+         solveConstraints solvemode Normal
+         expty <- getTerm expty_in
+         exptynf <- getTyNF env expty
+         defs <- get Ctxt
+         case exptynf of
+              Bind bfc bn (Pi fc' c _ pty) psc =>
+                 do u <- uniVar fc'
+                    (tyv, tyt) <- check erased elabinfo nest env
+                                        argTy (Just (gType fc u))
+                    info' <- checkPiInfo rigl elabinfo nest env info (Just (gnf env tyv))
+                    let originalPiType = Bind fc bn (Pi fc' c info' pty) psc
+                    let rigb = rigl `glb` c
+                    lambdaUnifyResult <- convert fc elabinfo env (gnf env tyv) (gnf env pty)
+                    held <- heldType env tyv
+                    let env' : Env Term (n :: _) = Lam fc rigb info' held :: env
+                    let nest' = weaken (dropName n nest)
+                    pscnf <- normaliseHoles defs env' $ compat psc
+                    (scopev, scopet) <-
+                       inScope fc env' (\e' =>
+                          check {e=e'} rig elabinfo nest' env' scope
+                                (Just $ gnf env' pscnf))
+                    let elaboratedPiType = Bind fc n (Pi fc' rigb info' tyv) !(getTerm scopet)
+                    logTermNF "elab.binder" 10 "Lambda type" env exptynf
+                    logGlueNF "elab.binder" 10 "Got scope type" env' scopet
+
+                    -- Currently, the fc a PLam holds (and that ILam gets as a consequence)
+                    -- is the file context of the argument to the lambda. This fits nicely
+                    -- in this exact use, but is likely a bug.
+
+                    -- We've already checked the argument and scope types,
+                    -- so we just need to check multiplicities
+                    when (rigb /= c) $
+                        throw (CantConvert fc (gamma defs) env
+                                  elaboratedPiType
+                                  originalPiType)
+                    let lamTerm = Bind fc n (Lam fc' rigb info' tyv) scopev
+                    let lamType = gnf env elaboratedPiType
+                    -- what elaborating the body left of the constraints
+                    -- collected earlier
+                    allCs <- constraints <$> get UST
+                    let Just waiting = constraints lambdaUnifyResult >>= stillOpen allCs
+                          | Nothing => pure (lamTerm, lamType)
+                    ctm <- newConstant fc rig env lamTerm lamTerm waiting
+                    pure (ctm, lamType)
+              _ => inferLambda rig elabinfo nest env fc rigl info n argTy scope (Just expty_in)
+
+weakenExp : {x, vars : _} ->
+            Env Term (x :: vars) ->
+            Maybe (Glued vars) -> Core (Maybe (Glued (x :: vars)))
+weakenExp env Nothing = pure Nothing
+weakenExp env (Just gtm)
+    = do tm <- getTerm gtm
+         pure (Just (gnf env (weaken tm)))
+
+export
+checkLet : {vars : _} ->
+           {auto c : Ref Ctxt Defs} ->
+           {auto u : Ref UST UState} ->
+           {auto dl : Ref DLY DelayedElabs} ->
+           {auto e : Ref EST (EState vars)} ->
+           {auto s : Ref Syn SyntaxInfo} ->
+           {auto o : Ref ROpts REPLOpts} ->
+           RigCount -> ElabInfo ->
+           NestedNames vars -> Env Term vars ->
+           FC -> (lhsFC : FC) -> RigCount -> (n : Name) ->
+           (nTy : RawImp) -> (nVal : RawImp) -> (scope : RawImp) ->
+           (expTy : Maybe (Glued vars)) ->
+           Core (Term vars, Glued vars)
+checkLet rigc_in elabinfo nest env fc lhsFC rigl n nTy nVal scope expty {vars}
+    = do let rigc = if isErased rigc_in then erased else linear
+         u <- uniVar fc
+         (tyv, tyt) <- check erased elabinfo nest env nTy (Just (gType fc u))
+         -- Try checking at the given multiplicity; if that doesn't work,
+         -- try checking at Rig1 (meaning that we're using a linear variable
+         -- so the resulting binding should be linear)
+         -- Also elaborate any case blocks in the value via runDelays
+         (valv, valt, rigb) <- recover [dl, e]
+              (do c <- runDelays (==CaseBlock) $ check (rigl |*| rigc)
+                             ({ preciseInf := True } elabinfo)
+                             nest env nVal (Just (gnf env tyv))
+                  pure (fst c, snd c, rigl |*| rigc))
+              (\err => if misusesLinear err
+                          then do c <- runDelays (==CaseBlock) $ check linear elabinfo
+                                           nest env nVal (Just (gnf env tyv))
+                                  pure (fst c, snd c, linear)
+                          else do c <- check (rigl |*| rigc)
+                                           elabinfo -- without preciseInf
+                                           nest env nVal (Just (gnf env tyv))
+                                  pure (fst c, snd c, rigl |*| rigc))
+         held <- heldType env tyv
+         let env' : Env Term (n :: _) = Lam fc rigb Explicit held :: env
+         let nest' = weaken (dropName n nest)
+         expScope <- weakenExp env' expty
+         (scopev, gscopet) <-
+            inScope fc env' (\e' =>
+              check {e=e'} rigc elabinfo nest' env' scope expScope)
+         scopet <- getTerm gscopet
+
+         -- No need to 'checkExp' here - we've already checked scopet
+         -- against the expected type when checking the scope, so just
+         -- build the term directly
+
+         pure (Bind fc n (Let fc rigb valv tyv) scopev,
+               gnf env (Bind fc n (Let fc rigb valv tyv) scopet))

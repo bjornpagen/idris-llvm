@@ -1,0 +1,16 @@
+compare: exit 0
+compare: -1
+add: exit 111
+  stderr | big: fatal: out of memory
+sub: exit 111
+  stderr | big: fatal: out of memory
+mul: exit 111
+  stderr | big: fatal: out of memory
+div: exit 111
+  stderr | big: fatal: out of memory
+mod: exit 111
+  stderr | big: fatal: out of memory
+xor: exit 111
+  stderr | big: fatal: out of memory
+shr: exit 111
+  stderr | big: fatal: out of memory

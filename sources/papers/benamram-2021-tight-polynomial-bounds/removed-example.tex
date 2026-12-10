@@ -1,0 +1,34 @@
+\begin{exa}\label{ex:md-reduction}
+Consider the following loop.
+\begin{Verbatim}[codes={\catcode`$=3\catcode`_=8}]
+loop X$_5$ {
+  choose
+    choose { X$_3$ := X$_1$; X$_4$ := X$_2$ } or { X$_3$ := X$_2$; X$_4$ := X$_1$ }
+   or
+      X$_1$ := X$_3$ + X$_4$
+}
+\end{Verbatim}
+One possible execution simulates two iterations, specifically the first branch (two assignments) followed by the last one, and making a selection
+so that $M_{11}=\eps$ and $M_{21}=1$. This  results in the addition of the instruction
+$\amul{1}{2}{5}$. Another execution path simulates the following four iterations:
+\begin{Verbatim}[codes={\catcode`$=3\catcode`_=8}]
+      X$_1$ := X$_3$ + X$_4$;
+      X$_3$ := X$_1$; X$_4$ := X$_2$;
+      X$_1$ := X$_3$ + X$_4$;
+      X$_3$ := X$_1$; X$_4$ := X$_2$;
+\end{Verbatim}
+and makes choices so that, at the end, $M_{33}=\eps$ and $M_{23}=1$; hence it
+adds $\amul{3}{2}{5}$. The reader may verify that another execution adds $\amul{4}{2}{5}$.  Thus the final transformed program is the following
+(for readability we flex the syntax and use a choice command with multiple branches).
+\begin{Verbatim}[codes={\catcode`$=3\catcode`_=8}]
+loop X$_5$ {
+  choose
+     choose { X$_3$ := X$_1$; X$_4$ := X$_2$ } or { X$_3$ := X$_2$; X$_4$ := X$_1$ }
+   or
+      choose   X$_1$ := X$_3$  or  X$_1$ := X$_4$
+    or
+      choose  X$_1$ := X$_2$*X$_5$  or  X$_3$ := X$_2$*X$_5$  or  X$_4$ := X$_2$*X$_5$
+}
+\end{Verbatim}
+
+\end{exa}

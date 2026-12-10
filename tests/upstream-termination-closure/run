@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/128-termination-closure, carried: the stock Idris's termination
+# check walked every unchecked function a function reaches and closed the
+# size-change graphs of all their calls, and gave a verdict to that one
+# function only, so the next walked and closed the same code again. With
+# the patch the closure takes only the calls inside a strongly connected
+# component and a successful check settles what it visited: Reach.idr, a
+# chain of 240 covering functions under 25 total callers, checks within a
+# limit the stock Idris passes. The limit is short, since the unpatched
+# check runs for about 100 s.
+step_limit=20
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+cp "$root/upstream/128-termination-closure/Reach.idr" "$work/Reach.idr"
+(cd "$work" && pinned_idris --check Reach.idr) > "$work/out" 2>&1
+case $? in
+  0) say "settled: the callers check total within the step limit" ;;
+  124) say "still reproduces: the callers do not check within the step limit" ;;
+  *) say "the stock Idris fails on the reproducer, which is not this bug"
+     show "$work/out" ;;
+esac

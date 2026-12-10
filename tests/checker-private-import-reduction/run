@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# The type checker (compiler/checker) reads, where a lookup misses a full
+# name, the definitions of the module that holds it, when a module the
+# program imports imports that module privately: a public export
+# definition of an import may reduce through them. Main.idr imports
+# neither Data.DPair nor Data.List.HasLength, and needs their definitions
+# at three checks: a reduction (`three`), a type's linearity (`pick`) and
+# a match's coverage (`sized`). It must compile and print 3. Hidden.idr
+# names Data.DPair's Subset itself, and must be refused: the definitions
+# read make none of their names visible. upstream/140 is the same bug in
+# the stock Idris.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+mkdir "$work/fixture"
+copy_fixture . "$work/fixture"
+compile_program "$work/fixture/Main.idr" Main
+say "main: compile exit $compiled"
+[ "$compiled" -eq 0 ] || show "$work/compile.out" "$work/compile.err"
+run_program main "$work/fixture/build/exec/Main" /dev/null
+say "main: status $ran, printed $(cat "$work/main.out")"
+compile_program "$work/fixture/Hidden.idr" Hidden
+say "hidden: compile exit $compiled"

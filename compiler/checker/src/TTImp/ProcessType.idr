@@ -1,0 +1,207 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Copyright (c) 2020 Edwin Brady
+module TTImp.ProcessType
+
+import Core.Env
+import Core.UnifyState
+import Core.Value
+
+import Idris.REPL.Opts
+import Idris.Syntax
+
+import TTImp.Elab.Check
+import TTImp.Elab.Utils
+import TTImp.Elab
+import TTImp.ProcessFnOpt
+import TTImp.TTImp
+
+import Data.String
+import Libraries.Utils.String
+import Libraries.Data.NameMap
+import Libraries.Data.NatSet
+import Data.SortedMap
+import Libraries.Data.WithDefault
+
+%default covering
+getFnString : {auto c : Ref Ctxt Defs} ->
+              {auto u : Ref UST UState} ->
+              {auto dl : Ref DLY DelayedElabs} ->
+              {auto s : Ref Syn SyntaxInfo} ->
+              {auto o : Ref ROpts REPLOpts} ->
+               RawImp -> Core String
+getFnString (IPrimVal _ (Str st)) = pure st
+getFnString tm
+    = do inidx <- resolveName (knownUN KForeign)
+         let fc = getFC tm
+         let gstr = gnf Env.empty (PrimVal fc $ PrT StringType)
+         etm <- checkTerm inidx InExpr [] (MkNested []) Env.empty tm gstr
+         defs <- get Ctxt
+         case !(nfOpts withAll defs Env.empty etm) of
+              NPrimVal fc (Str st) => pure st
+              x => throw (GenericMsg fc "%foreign calling convention must evaluate to a String (\{ show x })")
+
+-- If it's declared as externally defined, set the definition to
+-- ExternFn <arity>, where the arity is assumed to be fixed (i.e.
+-- not dependent on any of the arguments)
+-- Similarly set foreign definitions. Possibly combine these?
+initDef : {vars : _} ->
+          {auto c : Ref Ctxt Defs} ->
+          {auto u : Ref UST UState} ->
+          {auto dl : Ref DLY DelayedElabs} ->
+          {auto s : Ref Syn SyntaxInfo} ->
+          {auto o : Ref ROpts REPLOpts} ->
+          FC -> Name -> Env Term vars -> Term vars -> List FnOpt -> Core Def
+initDef fc n env ty []
+    = pure None
+initDef fc n env ty (ExternFn :: opts)
+    = do defs <- get Ctxt
+         a <- getArity defs env ty
+         pure (ExternDef a)
+initDef fc n env ty (ForeignFn cs :: opts)
+    = do defs <- get Ctxt
+         a <- getArity defs env ty
+         cs' <- traverse getFnString cs
+         pure (ForeignDef a cs')
+initDef fc n env ty (_ :: opts) = initDef fc n env ty opts
+
+-- Find the inferrable argument positions in a type. This is useful for
+-- generalising partially evaluated definitions and (potentially) in interactive
+-- editing
+findInferrable : {auto c : Ref Ctxt Defs} ->
+                 Defs -> ClosedNF -> Core NatSet
+findInferrable defs ty = fi 0 0 [] NatSet.empty ty
+  where
+    mutual
+      -- Add to the inferrable arguments from the given type. An argument is
+      -- inferrable if it's guarded by a constructor, or on its own
+      findInf : NatSet -> List (Name, Nat) ->
+                ClosedNF -> Core NatSet
+      findInf acc pos (NApp _ (NRef BoundName n) [])
+          = case lookup n pos of
+                 Nothing => pure acc
+                 Just p => if p `elem` acc then pure acc else pure (NatSet.insert p acc)
+      findInf acc pos (NDCon _ _ _ _ args)
+          = do args' <- traverse (evalClosure defs) (openFields (map snd args))
+               findInfs acc pos args'
+      findInf acc pos (NTCon _ _ _ args)
+          = do args' <- traverse (evalClosure defs . snd) args
+               findInfs acc pos args'
+      findInf acc pos (NDelayed _ _ t) = findInf acc pos t
+      findInf acc _ _ = pure acc
+
+      findInfs : NatSet -> List (Name, Nat) -> List ClosedNF -> Core NatSet
+      findInfs acc pos [] = pure acc
+      findInfs acc pos (n :: ns) = findInf !(findInfs acc pos ns) pos n
+
+    fi : Nat -> Int -> List (Name, Nat) -> NatSet -> ClosedNF -> Core NatSet
+    fi pos i args acc (NBind fc x (Pi _ _ _ aty) sc)
+        = do let argn = MN (known Kinf) i
+             sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref fc Bound argn))
+             acc' <- findInf acc args !(evalClosure defs aty)
+             rest <- fi (1 + pos) (1 + i) ((argn, pos) :: args) acc' sc'
+             pure rest
+    fi pos i args acc ret = findInf acc args ret
+
+checkForShadowing : (env : SortedMap Ident FC) -> RawImp -> SortedMap Ident (FC, FC)
+checkForShadowing env (IPi fc _ _ nm argTy retTy)
+    = do let argShadowing = checkForShadowing empty argTy
+         let retShadowing =
+            case nm of
+              (Just (UN (Basic name))) =>
+                case lookup name env of
+                  Just origFc => insert name (origFc, fc) $ checkForShadowing env retTy
+                  Nothing => checkForShadowing (insert name fc env) retTy
+              _ => checkForShadowing env retTy
+         argShadowing `mergeLeft` retShadowing
+checkForShadowing env _ = empty
+
+||| The entry of the definition a nested function was declared in
+||| elaborating, which its name holds; none for a name of any other kind.
+outerOf : Name -> Maybe Int
+outerOf (NS _ n) = outerOf n
+outerOf (Nested (outer, _) _) = Just outer
+outerOf _ = Nothing
+
+export
+processType : {vars : _} ->
+              {auto c : Ref Ctxt Defs} ->
+              {auto u : Ref UST UState} ->
+              {auto dl : Ref DLY DelayedElabs} ->
+              {auto s : Ref Syn SyntaxInfo} ->
+              {auto o : Ref ROpts REPLOpts} ->
+              List ElabOpt -> NestedNames vars -> Env Term vars ->
+              FC -> RigCount -> Visibility ->
+              List FnOpt -> ImpTy -> Core ()
+processType {vars} eopts nest env fc rig vis opts ty_raw
+    = do let typeName = ty_raw.tyName
+         n <- inCurrentNS typeName.val
+         let tfc = ty_raw.fc
+
+         log "declare.type" 1 $ "Processing " ++ show n
+         log "declare.type" 5 $ unwords ["Checking type decl:", show rig, show n, ":", show ty_raw]
+         idx <- resolveName n
+
+         -- Check 'n' is undefined
+         defs <- get Ctxt
+         Nothing <- lookupCtxtExact (Resolved idx) (gamma defs)
+              | Just gdef => throw (AlreadyDefined fc n)
+
+         u <- uniVar fc
+         ty <-
+             wrapErrorC eopts (InType fc n) $
+                   checkTerm idx InType (HolesOkay :: eopts) nest env
+                             (IBindHere fc (PI erased) ty_raw.val)
+                             (gType fc u)
+         logTermNF "declare.type" 3 ("Type of " ++ show n) Env.empty (abstractFullEnvType tfc env ty)
+
+         def <- initDef fc n env ty opts
+         let fullty = abstractFullEnvType tfc env ty
+
+         (erased, dterased) <- findErased fullty
+         defs <- get Ctxt
+         let cleared = clearDefs defs
+         infargs <- findInferrable cleared !(nf defs Env.empty fullty)
+
+         -- A function a local block (`where`, a local definition) declares
+         -- is a block of the definition elaborated around it, whose entry
+         -- its name holds (`Nested`).
+         belonging <- case outerOf n of
+                           Just outer => BlockOf <$> blockOwner outer
+                           Nothing => pure OwnDefinition
+         ignore $ addDef (Resolved idx)
+                ({ eraseArgs := erased,
+                   safeErase := dterased,
+                   inferrable := infargs,
+                   belongsTo := belonging }
+                 (newDef fc n rig vars fullty (specified vis) def))
+         -- Flag it as checked, because we're going to check the clauses
+         -- from the top level.
+         -- But, if it's a case block, it'll be checked as part of the top
+         -- level check so don't set the flag.
+         unless (InCase `elem` eopts) $ setLinearCheck idx True
+
+         log "declare.type" 2 $ "Setting options for " ++ show n ++ ": " ++ show opts
+         let name = Resolved idx
+         traverse_ (processFnOpt fc (case belonging of
+                                          OwnDefinition => True
+                                          BlockOf _ => False) name) opts
+         -- A function the evaluator computes on the counts of closed
+         -- naturals is one by its full name, flagged once, where its type
+         -- is declared, with the constructors its value is built of, named
+         -- as the context names them there, where the Prelude defines them.
+         whenJust (naturalOperationNamed n) $ \op =>
+           do defs <- get Ctxt
+              built <- traverseConstructors Core.pure Core.(<*>) (resolved (gamma defs)) (writtenConstructors (operationValued op))
+              setFlag fc name (NaturalPrimitive (op ** built))
+         -- If no function-specific totality pragma has been used, attach the default totality
+         unless (any isTotalityReq opts) $
+           setFlag fc name (SetTotal !getDefaultTotalityOption)
+
+         traverse_ addToSave (keys (getMetas ty))
+         addToSave n
+         log "declare.type" 10 $ "Saving from " ++ show n ++ ": " ++ show (keys (getMetas ty))
+
+         when (showShadowingWarning !getSession) $
+            whenJust (fromList $ map (\ (n, at) => (n.text, at)) $ sortBy (\x, y => contentOrder (fst x) (fst y))
+                        $ SortedMap.toList $ checkForShadowing empty ty_raw.val)
+                $ recordWarning . ShadowingLocalBindings fc

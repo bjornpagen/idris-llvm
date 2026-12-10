@@ -1,0 +1,5 @@
+# f and h stay functions, each on the other's cycle. Where n is 4, each
+# ends in a call of g, whose four strings g lays out otherwise than they
+# return theirs: each calls the copy of g keyed to the open layout, the one
+# copy both ask for, so each call is a tail call between functions.
+owned: tail-calls=@Main.f:@Main.g tail-calls=@Main.h:@Main.g

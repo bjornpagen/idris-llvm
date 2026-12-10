@@ -1,0 +1,5 @@
+io: linked with the build's runtime, its buffers of the page size
+echo: stdout is stdin's lines, each without the "\r\n" or "\n" that ends it
+echo: no input, no line
+write: stdout is what its pieces print straight to the descriptor
+crash: exit 1, and stdout is what its pieces print straight to the descriptor

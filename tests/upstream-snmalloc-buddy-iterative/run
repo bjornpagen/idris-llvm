@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/122-snmalloc-buddy-iterative, carried: the exported snmalloc's
+# buddy allocator neither adds nor removes a block by recursion, which
+# the runtime's static stack bound requires of every cycle in its final
+# module (preparing the runtime is the running check, in the release
+# build). At the pin both call themselves.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+buddy=$snmalloc_source/src/snmalloc/backend_helpers/buddy.h
+if [ -f "$buddy" ] && grep -q 'remove_block(size \* 2)' "$buddy"; then
+  say "still reproduces (remove_block recurses on size)"
+elif [ -f "$buddy" ] && grep -q 'return add_block(addr, size)' "$buddy"; then
+  say "still reproduces (add_block recurses on consolidation)"
+elif [ -f "$buddy" ]; then
+  say "buddy: add and remove descend and split in loops"
+else
+  say "no exported snmalloc buddy.h to read"
+fi

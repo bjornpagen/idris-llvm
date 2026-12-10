@@ -1,0 +1,22 @@
+diff --git a/src/Compiler/Scheme/Common.idr b/src/Compiler/Scheme/Common.idr
+index 6543af0..6b33da0 100644
+--- a/src/Compiler/Scheme/Common.idr
++++ b/src/Compiler/Scheme/Common.idr
+@@ -669,10 +669,16 @@ parameters (constants : SortedSet Name)
+     = pure $ "(define " ++ schName !(getFullName n) ++ "(delay "
+                      ++ !(schExp 0 exp) ++ "))\n" -- Special version for memoized toplevel lazy definitions
+ 
++  -- A top-level value is evaluated once. One that is no constant (one that
++  -- can reach a crash, which evaluated where it is defined would crash a
++  -- program that never uses it, or one that refers to itself) is a
++  -- promise, evaluated where it is first used and kept; its uses call it as
++  -- they call any nullary definition.
+   schDef n (MkNmFun [] exp)
+      = if contains n constants
+           then pure $ "(define " ++ schName !(getFullName n) ++ " " ++ !(schExp 0 exp) ++ ")\n"
+-          else pure $ "(define " ++ schName !(getFullName n) ++ " (lambda () " ++ !(schExp 0 exp) ++ "))\n"
++          else pure $ "(define " ++ schName !(getFullName n) ++ " (let ((toplevel-value (delay "
++                        ++ !(schExp 0 exp) ++ "))) (lambda () (force toplevel-value))))\n"
+ 
+ 
+   schDef n (MkNmFun args exp)

@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# A do block of n statements and a let chain n binds deep, through the
+# frontend at the size and at twice it. Each bind leaves a search for its
+# monad's implementation until the chain's end is known, failed on the
+# determining argument its unknown heads, and the unifier solves each
+# bind's unknown as an application of the next one's, an alias: a solution
+# that retried every search waiting on the unknown solved retried each at
+# every link, the square of the binds. A search failed on a determining
+# argument fails the same way on the alias, so an alias retries none, and
+# the searches the solver runs (the count the frontend's timing holds as
+# elaborate-searches) grow with the binds: at twice the size, within 2.2
+# times their count at the size.
+step_limit=120
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+
+doblock() {
+  printf 'module Main\n\nimport Prelude\n\nmain : IO ()\nmain = do\n'
+  i=0
+  while [ "$i" -lt "$1" ]; do printf '  putStrLn "s%d"\n' "$i"; i=$((i + 1)); done
+}
+
+letchain() {
+  printf 'module Main\n\nimport Prelude\n\nmain : IO ()\nmain = do\n  line <- getLine\n  let x0 = line\n'
+  i=0
+  while [ "$i" -lt "$1" ]; do printf '  let x%d = x%d ++ "%d"\n' "$((i + 1))" "$i" "$i"; i=$((i + 1)); done
+  printf '  putStrLn x%d\n' "$1"
+}
+
+for shape in doblock letchain; do
+  elaborate "$work/$shape-100" "$shape" 100
+  elaborate "$work/$shape-200" "$shape" 200
+  elaborate_growth "$shape" elaborate-searches 2.2 100 "$work/$shape-100" 200 "$work/$shape-200"
+done

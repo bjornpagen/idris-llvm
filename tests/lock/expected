@@ -1,0 +1,4 @@
+schema_version: 4
+every tool is pinned by revision, repository, version, and tag or describe
+witness: each planted file is found
+near miss: nothing found

@@ -1,0 +1,6 @@
+# The residues' loop computes from the index alone, so its body only
+# computes and it is structured; once vectorized it runs on the target's
+# lanes, and that those lanes stay 64-bit is what the output shows: the
+# 64-bit residues expected-stdout holds.
+owned: structured-loops
+lowered: vectorized

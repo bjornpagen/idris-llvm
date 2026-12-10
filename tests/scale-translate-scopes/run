@@ -1,0 +1,58 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# The translation's work, through the frontend at a size and at twice it,
+# each a count its timing holds beside its time:
+# - binds: a do-block of n binds, each reading the one before, so the
+#   scope is n variables deep at its end: the entries its scopes were made
+#   of (translate-scope-entries), where a scope moved every entry outside
+#   it at each binder made n^2; and the calls the reading of its body
+#   added (translate-calls-added), where each join copied what the body's
+#   rest called made n^2;
+# - lets: n nested lets in one pure function, each reading the one before:
+#   the entries its scopes were made of, as for binds.
+# At twice the size each count is within 2.2 times its count at the size.
+step_limit=120
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+
+binds() {
+  n=$1
+  printf 'module Main\n\nimport Prelude\n\nmain : IO ()\nmain = do\n  line <- getLine\n  x0 <- pure (prim__cast_StringInt line)\n'
+  i=1
+  while [ "$i" -le "$n" ]; do printf '  x%d <- pure (x%d + 1)\n' "$i" "$((i - 1))"; i=$((i + 1)); done
+  printf '  putStrLn (prim__cast_IntString x%d)\n' "$n"
+}
+
+lets() {
+  n=$1
+  printf 'module Main\n\nimport Prelude\n\nf : Int -> Int\nf x0 =\n'
+  i=1
+  while [ "$i" -le "$n" ]; do printf '  let x%d = x%d * 3 + %d in\n' "$i" "$((i - 1))" "$i"; i=$((i + 1)); done
+  printf '  x%d\n\nmain : IO ()\nmain = do\n  line <- getLine\n  putStrLn (prim__cast_IntString (f (prim__cast_StringInt line)))\n' "$n"
+}
+
+# count SHAPE N COUNT: the count the frontend's timing holds as COUNT for
+# SHAPE at N, nothing where the frontend wrote no module.
+count() {
+  at=$work/$1-$2
+  mkdir -p "$at"
+  "$1" "$2" > "$at/Main.idr"
+  (cd "$at" && bounded "$idris_mlir_front" --prefix "$checkout_prefix" --no-prelude \
+     --timing timing.tsv -o m.mlir Main.idr) > "$at.log" 2>&1 &&
+    awk -F '\t' -v name="$3" '$1 == name { print $2 }' "$at/timing.tsv"
+}
+
+for law in "binds 100 translate-scope-entries" "binds 100 translate-calls-added" "lets 100 translate-scope-entries"; do
+  set -- $law
+  size=$(count "$1" "$2" "$3")
+  twice=$(count "$1" "$(($2 * 2))" "$3")
+  if [ -z "$size" ] || [ -z "$twice" ]; then
+    say "$1: $3 not counted at both sizes"
+    show "$work/$1-$2.log"
+    show "$work/$1-$(($2 * 2)).log"
+  elif [ $((10 * twice)) -le $((22 * size)) ]; then
+    say "$1: $3 at twice the size within 2.2 times those at the size"
+  else
+    say "$1: $3 at twice the size more than 2.2 times those at the size ($size, then $twice)"
+  fi
+done

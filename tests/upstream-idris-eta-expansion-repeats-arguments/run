@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/131-idris-eta-expansion-repeats-arguments, carried: the stock
+# Idris saturated an under-applied call with lambdas around the whole
+# application, so each argument it was given was evaluated at every call
+# of the closure, and never when nothing called it, where eager evaluation
+# evaluates it once, where the application is made. With the patch each
+# such argument is bound once before the lambdas. Partial.idr maps a
+# partial application of a function and of a constructor over a list, each
+# argument saying when it is evaluated, and its output must be Partial.out:
+# each argument evaluated once, before the closure is called.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+dir=$root/upstream/131-idris-eta-expansion-repeats-arguments
+cp "$dir/Partial.idr" "$work/"
+if ! (cd "$work" && pinned_idris --exec main Partial.idr) > "$work/out" 2> "$work/err"; then
+  say "the stock Idris fails on Partial.idr, which is not this bug"
+  show "$work/err"
+  exit 0
+fi
+if cmp -s "$dir/Partial.out" "$work/out"; then
+  say "Partial: kept: each partial application's argument is evaluated once"
+else
+  say "Partial: still reproduces: an argument is evaluated at each call of the closure"
+  show "$work/out"
+fi

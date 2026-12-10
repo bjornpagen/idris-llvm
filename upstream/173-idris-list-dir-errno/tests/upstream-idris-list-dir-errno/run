@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/173-idris-list-dir-errno: base's nextDirEntry told the end of a
+# directory from a failure by errno, read in a lift of its own after the one
+# that read the entry, by which the runtime, or the HasIO's own lift, may
+# have set errno again: a directory read whole was a failed listing, and the
+# test runner's planner, built by the stock host, took a test for no test.
+# With the patch, the call that reads the entry records why it read none,
+# and nextDirEntry reads that. The reproducer, built by the stock Idris,
+# reads a directory of three files in a HasIO whose lift leaves errno set
+# before each primitive, and lists all three.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+cp "$root/upstream/173-idris-list-dir-errno/Reproducer.idr" "$work/Main.idr"
+if ! (cd "$work" && pinned_idris Main.idr -o reproducer) > "$work/build.out" 2>&1; then
+  say "the stock Idris fails on the reproducer, which is not this bug"
+  show "$work/build.out"
+  exit 0
+fi
+mkdir -p "$work/three"
+for f in a b c; do printf '%s\n' "$f" > "$work/three/$f"; done
+(cd "$work" && bounded build/exec/reproducer "$work/three") > "$work/out" 2>&1
+say "$(cat "$work/out")"

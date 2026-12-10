@@ -1,0 +1,658 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Copyright (c) 2020 Edwin Brady
+module Core.Context.Context
+
+import        Core.Case.CaseTree
+import        Core.CompileExpr
+import        Core.Env
+import        Core.Binary.Tables
+import        Core.TT.Stored
+import public Core.Name
+import public Core.Name.Naturals
+import public Core.Options.Log
+import public Core.TT
+import public Core.WithData
+
+import public Algebra.SizeChange
+
+import Data.IOArray
+import Data.IORef
+import Data.List1
+import Data.SortedMap
+import Data.String
+
+import Libraries.Data.IntMap
+import Libraries.Data.NameMap
+import Libraries.Data.NatSet
+import Libraries.Data.UserNameMap
+import Libraries.Data.WithDefault
+import Libraries.Data.SparseMatrix
+import Array.World
+import Libraries.Data.VarSet
+import Libraries.Utils.Binary
+
+%default total
+
+public export
+data Ref : (l : label) -> Type -> Type where
+     [search l]
+     MkRef : IORef a -> Ref x a
+
+public export
+data HoleInfo
+        = NotHole
+        | SolvedHole Nat
+
+public export
+record PMDefInfo where
+  constructor MkPMDefInfo
+  holeInfo : HoleInfo -- data if it comes from a solved hole
+  alwaysReduce : Bool -- always reduce, even when quoting etc
+                 -- typically for inlinable metavariable solutions
+%name PMDefInfo pminfo
+
+export
+defaultPI : PMDefInfo
+defaultPI = MkPMDefInfo NotHole False
+
+public export
+record TypeFlags where
+  constructor MkTypeFlags
+  uniqueAuto : Bool  -- should 'auto' implicits check for uniqueness
+  external : Bool -- defined externally (e.g. in a C or Scheme library)
+
+export
+defaultFlags : TypeFlags
+defaultFlags = MkTypeFlags False False
+
+public export
+record HoleFlags where
+  constructor MkHoleFlags
+  implbind : Bool -- stands for an implicitly bound name
+  precisetype : Bool -- don't generalise multiplicities when instantiating
+
+export
+holeInit : Bool -> HoleFlags
+holeInit b = MkHoleFlags b False
+
+||| A stored case tree's term: its root in the definition's arena, and the
+||| term it decodes to, kept from the first time an evaluation reaches it,
+||| so that a leaf is decoded once however often its definition unfolds.
+public export
+record StoredLeaf (vs : Scope) where
+  constructor MkStoredLeaf
+  root : Root vs
+  decoded : IORef (Maybe (Term vs))
+
+||| A stored definition's case tree: its roots, and the tree of its leaves'
+||| slots, made the first time the definition unfolds, so that a definition
+||| no evaluation unfolds holds one empty reference and no slot.
+public export
+record StoredTree (args : Scope) where
+  constructor MkStoredTree
+  roots : CaseTree' Root args
+  slots : IORef (Maybe (CaseTree' StoredLeaf args))
+
+||| What of a pattern the clause left to unification, which found it from
+||| the patterns the clause writes: the whole of it, or what of its parts,
+||| each part by its place among its constructor's arguments (a delay's type
+||| and value, an arrow's domain and codomain). A part no place names, and
+||| every part of `noneUnified`, the clause wrote. An argument the clause
+||| leaves out (an implicit, of the definition or of a constructor in a
+||| pattern) and a wildcard are left to unification, at every quantity; what
+||| they hold is no pattern the clause writes. The term keeps no trace of it:
+||| the left-hand side is the term unification made, and this is read beside
+||| it, by the case tree alone.
+public export
+data Unified = Entirely | InParts (List (Nat, Unified))
+
+||| Nothing unified: the clause wrote the whole pattern.
+public export
+noneUnified : Unified
+noneUnified = InParts []
+
+public export
+data Clause : Type where
+     MkClause : {vars : _} ->
+                (env : Env Term vars) ->
+                (lhs : Term vars) -> (rhs : Term vars) ->
+                -- What of the left-hand side the clause leaves to
+                -- unification, by place among the function's arguments.
+                (unified : Unified) -> Clause
+%name Clause cl
+
+export
+Show Clause where
+  show (MkClause {vars} env lhs rhs _)
+      = show vars ++ ": " ++ show lhs ++ " = " ++ show rhs
+
+||| A pattern-matching definition's terms, held by their lifetime: its case
+||| tree; each clause's arguments as the case builder read them, in the
+||| order of the clauses, whose index a leaf of the tree (`STerm`) names
+||| (none for a definition with no clauses); and the clauses as checked,
+||| each left- and right-hand side with the names in its environment, in
+||| full (not erased), for display, for the size changes the termination
+||| check finds and for specialised definitions. Live while the current
+||| module elaborates the definition, each clause whole, with what its
+||| left-hand side leaves to unification, so the tree can be built from
+||| the clauses again once the linearity check has decided their lets (a
+||| case block's are decided after its tree is built); stored once it is
+||| read from a TTC, every term a root of the definition's one arena.
+||| Never a mix: a stored definition holds no live tree, a live one no root.
+public export
+data Body : Scoped where
+    LiveBody : CaseTree args -> List (List Pat) -> List Clause -> Body args
+    StoredBody : StoredTree args -> List (List (Pat' (Root []))) ->
+                 List (vs : Scope ** (Env Root vs, Root vs, Root vs)) -> Body args
+
+public export
+data Def : Type where
+    None : Def -- Not yet defined
+    PMDef : (pminfo : PMDefInfo) ->
+            (args : Scope) ->
+            Body args ->
+            Def -- Ordinary function definition
+    ExternDef : (arity : Nat) -> Def
+    ForeignDef : (arity : Nat) ->
+                 List String -> -- supported calling conventions,
+                                -- e.g "C:printf,libc,stdlib.h", "scheme:display", ...
+                 Def
+    Builtin : {arity : Nat} -> PrimFn arity -> Def
+    DCon : (tag : Int) -> (arity : Nat) ->
+           (newtypeArg : Maybe (Bool, Nat)) ->
+               -- if only constructor, and only one argument is non-Rig0,
+               -- flag it here. The Nat is the unerased argument position.
+               -- The Bool is 'True' if there is no %World token in the
+               -- structure, which means it is safe to completely erase
+               -- when pattern matching (otherwise we still have to ensure
+               -- that the value is inspected, to make sure external effects
+               -- happen)
+           Def -- data constructor
+    TCon : (arity : Nat) ->
+           (parampos : NatSet) -> -- parameters
+           (detpos : NatSet) -> -- determining arguments
+           (flags : TypeFlags) -> -- should 'auto' implicits check
+           (mutwith : List Name) ->
+           (datacons : Maybe (List Name)) ->
+           (detagabbleBy : Maybe NatSet) ->
+                    -- argument positions which can be used for
+                    -- detagging, if it's possible (to check if it's
+                    -- safe to erase)
+           Def
+    Hole : (numlocs : Nat) -> -- Number of locals in scope at binding point
+                              -- (mostly to help display)
+           HoleFlags ->
+           Def
+    BySearch : RigCount -> (defining : Name) -> Def
+    -- Constraints are integer references into the current map of
+    -- constraints in the UnifyState (see Core.UnifyState)
+    Guess : (guess : ClosedTerm) ->
+            (envbind : Nat) -> -- Number of things in the environment when
+                               -- we guessed the term
+            (constraints : List Int) -> Def
+    ImpBind : Def -- global name temporarily standing for an implicitly bound name
+    -- a name standing for a universe level in a Type
+    UniverseLevel : Integer -> Def
+    -- A delayed elaboration. The elaborators themselves are stored in the
+    -- unification state
+    Delayed : Def
+
+defNameType : Def -> Maybe NameType
+defNameType None = Nothing
+defNameType (PMDef {}) = Just Func
+defNameType (ExternDef {}) = Just Func
+defNameType (ForeignDef {}) = Just Func
+defNameType (Builtin {}) = Just Func
+defNameType (DCon tag ar _) = Just (DataCon tag ar)
+defNameType (TCon ar _ _ _ _ _ _) = Just (TyCon ar)
+defNameType (Hole {}) = Just Func
+defNameType (BySearch {}) = Nothing
+defNameType (Guess {}) = Nothing
+defNameType ImpBind = Just Bound
+defNameType (UniverseLevel {}) = Nothing
+defNameType Delayed = Nothing
+
+showRoot : {vs : Scope} -> Root vs -> String
+showRoot = show
+
+export
+Show Def where
+  show None = "undefined"
+  show (PMDef _ args body)
+      = unlines [ show args ++ ";"
+                , "Compile time tree: " ++ showBody body
+                ]
+    where
+      showBody : Body args -> String
+      showBody (LiveBody ct _ _) = show ct
+      showBody (StoredBody ct _ _) = showTree showRoot ct.roots
+  show (DCon t a nt)
+      = "DataCon " ++ show t ++ " " ++ show a
+           ++ maybe "" (\n => " (newtype by " ++ show n ++ ")") nt
+  show (TCon a ps ds u ms cons det)
+      = "TyCon " ++ show a ++ " params: " ++ show ps ++
+        " constructors: " ++ show cons ++
+        " mutual with: " ++ show ms ++
+        " detaggable by: " ++ show det
+  show (ExternDef arity) = "<external def with arity " ++ show arity ++ ">"
+  show (ForeignDef a cs) = "<foreign def with arity " ++ show a ++
+                           " " ++ show cs ++">"
+  show (Builtin {arity} _) = "<builtin with arith " ++ show arity ++ ">"
+  show (Hole _ p) = "Hole" ++ if implbind p then " [impl]" else ""
+  show (BySearch c def) = "Search in " ++ show def
+  show (Guess tm _ cs) = "Guess " ++ show tm ++ " when " ++ show cs
+  show (UniverseLevel i) = "Universe level #" ++ show i
+  show ImpBind = "Bound name"
+  show Delayed = "Delayed"
+
+public export
+Constructor' : Type -> Type
+Constructor' = WithFCNameArity
+
+public export
+Constructor : Type
+Constructor = Constructor' ClosedTerm
+
+public export
+data DataDef : Type where
+     MkData : (tycon : Constructor) -> (datacons : List Constructor) ->
+              DataDef
+
+public export
+data DefFlag
+    = Inline
+    | NoInline
+    | ||| A definition has been marked as deprecated
+      Deprecate
+    | Invertible -- assume safe to cancel arguments in unification
+    | Overloadable -- allow ad-hoc overloads
+    | TCInline -- always inline before totality checking
+         -- (in practice, this means it's reduced in 'normaliseHoles')
+         -- This means the function gets inlined when calculating the size
+         -- change graph, but otherwise not. It's only safe if the function
+         -- being inlined is terminating no matter what, and is really a bit
+         -- of a hack to make sure interface dictionaries are properly inlined
+         -- (otherwise they look potentially non terminating) so use with
+         -- care!
+    | SetTotal TotalReq
+    | BlockedHint -- a hint, but blocked for the moment (so don't use)
+    | AllGuarded -- safe to treat as a constructor for the purposes of
+         -- productivity checking. All clauses are guarded by constructors,
+         -- and there are no other function applications
+    | ConType ConInfo
+         -- Is it a special type of constructor, e.g. a nil or cons shaped
+         -- thing, that can be compiled specially?
+    | ||| A function on the Prelude's `Nat` the evaluator computes on the
+      ||| counts of closed naturals (`Core.Name.Naturals`), flagged where
+      ||| its type is declared, with the constructors its value is built
+      ||| of, named as the context names them.
+      NaturalPrimitive Operating
+%name DefFlag dflag
+
+export
+Eq DefFlag where
+    (==) Inline Inline = True
+    (==) NoInline NoInline = True
+    (==) Deprecate Deprecate = True
+    (==) Invertible Invertible = True
+    (==) Overloadable Overloadable = True
+    (==) TCInline TCInline = True
+    (==) (SetTotal x) (SetTotal y) = x == y
+    (==) BlockedHint BlockedHint = True
+    (==) AllGuarded AllGuarded = True
+    (==) (ConType x) (ConType y) = x == y
+    (==) (NaturalPrimitive (x ** c)) (NaturalPrimitive (y ** c')) = x == y && sameConstructors c c'
+    (==) _ _ = False
+
+export
+Show DefFlag where
+  show Inline = "inline"
+  show NoInline = "noinline"
+  show Deprecate = "deprecate"
+  show Invertible = "invertible"
+  show Overloadable = "overloadable"
+  show TCInline = "tcinline"
+  show (SetTotal x) = show x
+  show BlockedHint = "blockedhint"
+  show AllGuarded = "allguarded"
+  show (ConType ci) = "contype " ++ show ci
+  show (NaturalPrimitive (x ** _)) = "natural " ++ show x
+
+public export
+record SCCall where
+     constructor MkSCCall
+     fnCall : Name -- Function called
+     fnArgs : Matrix SizeChange
+        -- relationship to arguments of calling function; argument position
+        -- (in the calling function), and how its size changed in the call.
+        -- 'Nothing' if it's not related to any of the calling function's
+        -- arguments
+     fnLoc : FC
+
+export
+Show SCCall where
+  show c = show (fnCall c) ++ ": " ++ show (fnArgs c)
+
+export
+Eq SCCall where
+  x == y = fnCall x == fnCall y && fnArgs x == fnArgs y
+
+||| Whether a definition's type computes a type: past its arguments, a
+||| universe, or a name whose definition computes one.
+public export
+data TypeComputing = ComputesAType | ComputesNoType
+
+||| Whether a definition is an implementation: its type, past its
+||| arguments, an interface's, the record type declared with a unique
+||| search.
+public export
+data Implementing = Implementation | NoImplementation
+
+||| What a definition belongs to: itself; or, for a case, with or nested
+||| block, the position of what it was made in elaborating, through every
+||| block between: a definition's, or the position of their own a
+||| parameters block's types are checked at, where nothing is defined, so
+||| a block made there is part of no other definition. Decided where the
+||| block is made (`Context.blockOwner`), when the position it is made at is
+||| known by its entry, and written with the block as a reference, so no
+||| reader climbs a block's parents by name. Idris checks a block as part
+||| of the definition it belongs to.
+public export
+data Belonging = OwnDefinition | BlockOf Name
+
+||| Whether Idris proved that every call of a definition ends: its
+||| termination check's verdict, which follows everything the definition
+||| calls, so unfolding only such definitions ends.
+public export
+data Ending = ProvedToEnd | NotProvedToEnd
+
+public export
+record GlobalDef where
+  constructor MkGlobalDef
+  location : FC
+  fullname : Name -- original unresolved name
+  ||| Decoded where the definition is, read from a TTC or not: nearly every
+  ||| lookup of a definition reads its type, most many times over.
+  type : ClosedTerm
+  eraseArgs : NatSet -- which argument positions to erase at runtime
+  safeErase : NatSet -- which argument positions are safe to assume
+                       -- erasable without 'dotting', because their types
+                       -- are collapsible relative to non-erased arguments
+  specArgs : NatSet -- arguments to specialise by
+  inferrable : NatSet -- arguments which can be inferred from elsewhere in the type
+  multiplicity : RigCount
+  localVars : Scope -- environment name is defined in
+  visibility : WithDefault Visibility Private
+  totality : Totality
+  isEscapeHatch : Bool
+  flags : List DefFlag
+  refersToM : Maybe (NameMap Bool)
+  invertible : Bool -- for an ordinary definition, is it invertible in unification
+  noCycles : Bool -- for metavariables, whether they can be cyclic (this
+                  -- would only be allowed when using a metavariable as a
+                  -- placeholder for a yet to be elaborated arguments, but
+                  -- not for implicits because that'd indicate failing the
+                  -- occurs check)
+  linearChecked : Bool -- Flag whether we've already checked its linearity
+  definition : Def
+  sizeChange : List SCCall
+  belongsTo : Belonging
+
+export
+getDefNameType : GlobalDef -> NameType
+getDefNameType = fromMaybe Func . defNameType . definition
+
+export
+refersTo : GlobalDef -> NameMap Bool
+refersTo def = maybe empty id (refersToM def)
+
+
+export
+findSetTotal : List DefFlag -> Maybe TotalReq
+findSetTotal [] = Nothing
+findSetTotal (SetTotal t :: _) = Just t
+findSetTotal (_ :: xs) = findSetTotal xs
+
+%prefix_record_projections off
+
+||| A module as the session numbers it the first time it finds it (its file
+||| searched for, its build begun): every table the session keeps of the
+||| modules' files, and every context's names of a module's file, address
+||| the module by this number, so no reader after that compares the
+||| module's name.
+public export
+record ModuleNumber where
+  constructor MkModuleNumber
+  number : Int
+
+%prefix_record_projections on
+
+-- A context entry. If it's never been looked up, we haven't decoded the
+-- binary blob yet, so decode it first time. A coded entry carries the full
+-- name its TTC keys it by, its definition's `fullname`, so naming it decodes
+-- nothing.
+public export
+data ContextEntry : Type where
+     Coded : ModuleNumber -> -- the module whose file holds it
+             Name -> -- the full name its TTC keys it by
+             FileTables -> -- the tables of that file
+             Binary -> -- its bytes there
+             ContextEntry
+     Decoded : GlobalDef -> ContextEntry
+
+||| What a context holds at a position it made: the name the position was
+||| claimed for, while nothing is defined there (a declaration whose type is
+||| being checked, which the blocks in that type are named by), or its
+||| entry. Claiming writes the name, so a position a restored context hands
+||| out again holds nothing of what was defined there before.
+||| Label for the session's tally of the work elaboration does.
+export
+data Tally : Type where
+
+||| The work elaboration has done in a session, each count kept where the
+||| work is done (`Context.countWork`), which the frontend's timing reports
+||| for the scaling fixtures to hold to a law: the searches the solver ran
+||| (each a goal tried against its hints, Core.Unify's search), the case
+||| trees built to find a definition's missing cases, the types decoded
+||| from TTCs (each where its definition is, `TTC.readGlobal`), the walks
+||| of a definition's case tree the evaluator began (`Eval.defRun`,
+||| `Eval.entryRun`), and the work of joining sets of postponed constraints,
+||| the constraints a join compares or copies (`Unify.union`: one per join,
+||| since two sets never share a constraint).
+public export
+record WorkDone where
+  constructor MkWorkDone
+  searches : Nat
+  coverageTrees : Nat
+  typeDecodes : Nat
+  definitionRuns : Nat
+  constraintJoinWork : Nat
+
+public export
+data ContextSlot : Type where
+     ClaimedFor : Name -> ContextSlot
+     HoldsEntry : ContextEntry -> ContextSlot
+
+public export
+data PossibleName : Type where
+     Direct : Name -> Int -> PossibleName -- full name and resolved name id
+     Alias : Name -> -- aliased name (from "import as")
+             Name -> Int -> -- real full name and resolved name, as above
+             PossibleName
+
+public export
+data UConstraint : Type where
+     ULE : Name -> Name -> UConstraint
+     ULT : Name -> Name -> UConstraint
+
+export
+Eq UConstraint where
+  ULE x y == ULE x' y' = x == x' && y == y'
+  ULT x y == ULT x' y' = x == x' && y == y'
+  _ == _ = False
+
+export
+Ord UConstraint where
+  compare (ULE {}) (ULT {}) = LT
+  compare (ULT {}) (ULE {}) = GT
+  compare (ULE x y) (ULE x' y')
+      = case compare x x' of
+             EQ => compare y y'
+             t => t
+  compare (ULT x y) (ULT x' y')
+      = case compare x x' of
+             EQ => compare y y'
+             t => t
+
+||| Which definitions a context's lookups return: every one, or only those
+||| that always reduce, as a context cleared for comparing terms shows them
+||| (`clearDefs`).
+public export
+data LookupScope = ReturnsEvery | ReturnsReducing
+
+-- A module that a module the context imports imports, and that no import of
+-- the context reads: the walk that reads its definitions into the context's
+-- table, until it is walked.
+data UnimportedModule = Unwalked (IO ()) | Walked
+
+||| What a context reaches without importing it: each such module, by its
+||| namespace, and the definitions of those walked, by full name, as their
+||| files hold them until a lookup decodes one, then decoded in this context
+||| with what the termination check found of it. A public export definition
+||| of an import may reduce through the definitions of the modules that
+||| import imports privately, and may call into any of them; the elaborator
+||| and the termination check meet those here. None is in the indexed
+||| context: no branch that backtracks forgets one, and no name of a file is
+||| resolved to an index a restored context hands out again (`resolvedIn`).
+export
+record Unimported where
+  constructor MkUnimported
+  modules : SortedMap Namespace UnimportedModule
+  definitions : NameMap ContextEntry
+
+export
+noneUnimported : Unimported
+noneUnimported = MkUnimported empty empty
+
+||| Reaches a module, with the walk that reads it, unless it is reached
+||| already.
+export
+reachUnimported : Namespace -> (walk : IO ()) -> Unimported -> Unimported
+reachUnimported ns walk u
+    = case lookup ns u.modules of
+           Nothing => { modules $= insert ns (Unwalked walk) } u
+           Just _ => u
+
+||| The context imports the module, so its definitions are the context's own.
+export
+importedHere : Namespace -> Unimported -> Unimported
+importedHere ns = { modules $= delete ns }
+
+||| The walk of the nearest module reached and not walked whose namespace
+||| holds the given one (the namespace itself first, then each that encloses
+||| it), with that module counted walked.
+export
+takeUnwalked : Namespace -> Unimported -> Maybe (IO (), Unimported)
+takeUnwalked ns u = go (allParents ns)
+  where
+    go : List Namespace -> Maybe (IO (), Unimported)
+    go [] = Nothing
+    go (p :: ps)
+        = case lookup p u.modules of
+               Just (Unwalked walk) => Just (walk, { modules $= insert p Walked } u)
+               _ => go ps
+
+||| The walks of every module reached and not walked, with each counted
+||| walked, in the order of the modules' content: of two that define one
+||| name, the one walked first keeps it, the same in every session.
+export
+takeAllUnwalked : Unimported -> (List (IO ()), Unimported)
+takeAllUnwalked u
+    = let unwalked = sortBy (\x, y => contentOrder (fst x) (fst y))
+                       (mapMaybe walkOf (SortedMap.toList u.modules)) in
+          (map snd unwalked, { modules $= \ms => foldl walked ms unwalked } u)
+  where
+    walkOf : (Namespace, UnimportedModule) -> Maybe (Namespace, IO ())
+    walkOf (ns, Unwalked walk) = Just (ns, walk)
+    walkOf (ns, Walked) = Nothing
+
+    walked : SortedMap Namespace UnimportedModule -> (Namespace, IO ()) ->
+             SortedMap Namespace UnimportedModule
+    walked ms (ns, _) = insert ns Walked ms
+
+||| Adds the definitions of a module walked, each by its full name; a name
+||| held already keeps what it holds.
+export
+addWalked : List (Name, ContextEntry) -> Unimported -> Unimported
+addWalked defs = { definitions $= \ds => foldl add ds defs }
+  where
+    add : NameMap ContextEntry -> (Name, ContextEntry) -> NameMap ContextEntry
+    add ds (n, entry) = maybe (insert n entry ds) (const ds) (lookup n ds)
+
+export
+unimportedEntry : Name -> Unimported -> Maybe ContextEntry
+unimportedEntry n u = lookup n u.definitions
+
+||| A definition of a module walked, as this context decoded it, with what
+||| the termination check found of it.
+export
+decodedUnimported : Name -> GlobalDef -> Unimported -> Unimported
+decodedUnimported n def = { definitions $= insert n (Decoded def) }
+
+-- All the GlobalDefs. We can only have one context, because name references
+-- point at locations in here, and if we have more than one the indices won't
+-- match up. So, this isn't polymorphic.
+public export
+record Context where
+    constructor MkContext
+    firstEntry : Int -- First entry in the current source file
+    nextEntry : Int
+    -- Map from full name to its position in the context
+    resolvedAs : NameMap Int
+    -- Map from usernames to all the possible names in all namespaces
+    possibles : UserNameMap (List PossibleName)
+    -- Each position's slot (`ContextSlot`), indexed by Int. Its size is the
+    -- high-water mark of nextEntry: restoring a saved Defs rolls nextEntry
+    -- back while the table keeps its slots, and the indices from there on
+    -- are handed out again.
+    content : WorldArray ContextSlot
+    -- Branching depth, in a backtracking elaborator. 0 is top level; at lower
+    -- levels we need to stage updates rather than add directly to the
+    -- 'content' store
+    branchDepth : Nat
+    -- Things which we're going to add, if this branch succeeds
+    staging : IntMap ContextEntry
+
+    -- Namespaces which are visible (i.e. have been imported), each once
+    -- however often it is imported, so that a namespace is asked of them
+    -- once for each namespace it is nested in (`isVisible`), never by a
+    -- walk of them.
+    -- This only matters during evaluation and type checking, to control
+    -- access in a program - in all other cases, we'll assume everything is
+    -- visible
+    visibleNS : SortedMap Namespace ()
+    lookupReturns : LookupScope
+    hidden : NameMap () -- Never return these
+    uconstraints : List UConstraint
+    -- The session's identifiers. One table holds every identifier a
+    -- process meets, so it is shared by every context the process makes
+    -- (a reload, a branch that backtracks) and never rebuilt.
+    idents : Ref Interned Idents
+    -- The work the session's elaboration has done, shared by every context
+    -- the session makes, as `idents` is: work done stays done, so no
+    -- restore of a saved context rolls it back.
+    workDone : Ref Tally WorkDone
+    -- The names of each module's file as this context resolves them, by the
+    -- module's number: at a name's number in the file's table, its entry
+    -- here once the context holds the name. A context made from this one
+    -- (a branch, a saved one restored) shares it: a name a file holds is
+    -- given its entry where the module that defines it is read, before any
+    -- branch, so the entry stays that name's.
+    resolvedIn : IORef (IntMap (IOArray Name))
+    -- What the context reaches without importing it (`Unimported`), shared
+    -- by every context made from this one, as `resolvedIn` is: what one of
+    -- them reads of a module it reaches is a fact of the module, which no
+    -- restore of a context undoes.
+    unimported : IORef Unimported
+
+%name Context gam

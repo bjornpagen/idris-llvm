@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# A chain of n definitions, each an implementation that is the one below
+# it, the last named where main shows a value. Which implementation the
+# call takes is decided at compile time, so the chain is reduced to its
+# bottom's constructor, and the growth check reads every definition of the
+# chain as a site that names the one below it. A definition of no
+# parameters and one right-hand side reduces to one head wherever it is
+# met, so each one's leaf is reduced once (the count the frontend's timing
+# holds as growth-constants-reduced), where reducing the dictionary each
+# site names down to the chain's bottom reduced every definition below that
+# site, n^2 / 2 in all. Through the frontend at a length and at twice it:
+# within 2.2 times.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+
+# chain N: the program whose chain is N definitions long.
+chain() {
+  printf 'module Main\n\nimport Prelude\n\ndata Colour = Red | Green\n\n'
+  printf '[named] Show Colour where\n  show Red = "red"\n  show Green = "green"\n\n'
+  printf 'step0 : Show Colour\nstep0 = named\n\n'
+  i=1
+  while [ "$i" -le "$1" ]; do
+    printf 'step%d : Show Colour\nstep%d = step%d\n\n' "$i" "$i" "$((i - 1))"
+    i=$((i + 1))
+  done
+  printf 'main : IO ()\nmain = do\n  c <- getChar\n'
+  printf '  putStrLn (show @{step%d} (if c == %sg%s then Green else Red))\n' "$1" "'" "'"
+}
+
+elaborate "$work/chain-200" chain 200
+elaborate "$work/chain-400" chain 400
+elaborate_growth "chain" growth-constants-reduced 2.2 200 "$work/chain-200" 400 "$work/chain-400"

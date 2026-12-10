@@ -1,0 +1,9 @@
+the checker's own checks: each holds on the runner
+runtime: every build compiles, runs and ends as its cases say: ok
+runtime: each case prints one value, whoever computes it: ok
+runtime: every d line is folded: ok
+runtime: each case over integers prints its documented value: ok
+static: every build compiles, runs and ends as its cases say: ok
+static: each case prints one value, whoever computes it: ok
+static: every d line is folded: ok
+static: each case over integers prints its documented value: ok

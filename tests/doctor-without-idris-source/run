@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# make doctor reports a missing Idris checkout, and does not fail: the
+# empty directory an uninitialised submodule leaves, which, like any
+# missing source, holds no .git. One run of doctor answers it; the checkout
+# that is there, at its pin, is idris-pin's.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+mkdir "$work/empty"
+IDRIS_MLIR_IDRIS_SOURCE=$work/empty "$root/tools/doctor.sh" > "$work/out" 2>&1
+say "doctor, empty: exit $?"
+grep '^Idris source:' "$work/out"

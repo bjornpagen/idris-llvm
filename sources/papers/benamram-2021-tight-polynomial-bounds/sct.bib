@@ -1,0 +1,2526 @@
+%%% sct.bib - Mostly from CSL
+%%% Sections:  (not in order)
+%%%	1. 	Termination of Programs (size-change, ranking functions)
+%%%	2. 	Termination of Term Rewriting Systems
+%%%	3. 	Abstract interpretation 
+%%%	4. 	Petri Nets, Vector Addition Systems etc.
+%%%	5.	Automata Theory
+%%%	6. 	Complexity Theory and Algorithmics
+%%%	7. 	Combinatorics, set theory etc.
+%%%	8. 	P.E. etc.
+%%%	9. 	Program Verification
+%%%	10.	Semantics
+%%%	11.	Computability
+%%%	12.	Logic Programming
+%%%	13.	Static analysis (Shape, interval etc.)
+%%% 15. Cost analysis
+
+
+%%% 12. Logic Programming / Prolog Termination
+
+@article{BossiCF:1994,
+title = "Norms on terms and their use in proving universal termination of a logic program",
+author = "A. Bossi and N. Cocco and M. Fabris",
+journal = "Theoretical Computer Science",
+volume = "124",
+number = "2",
+pages = "297 - 328",
+year = "1994",
+note = "",
+issn = "0304-3975",
+doi = "DOI: 10.1016/0304-3975(92)00019-N",
+url = "http://www.sciencedirect.com/science/article/B6V1G-45D9T52-R/2/2d9ebc2c495d2393c51a1ac572d991a8",
+abstract = "
+Semi-linear norms are defined and studied. Functions in this class have the nice property of allowing a syntactical 
+characterization of rigid terms, i.e. terms whose weight does not change under substitution. 
+Based on these norms, a general proof method for universal termination of pure Prolog programs is given."
+}
+
+@article{SZV:jar2017,
+	Author = {Moritz Sinn and Florian Zuleger and Helmut Veith},
+	Doi = {10.1007/s10817-016-9402-4},
+	Journal = {Journal of Automated Reasoning},
+	Number = {1},
+	Pages = {3--45},
+	Title = {Complexity and Resource Bound Analysis of Imperative Programs Using Difference Constraints},
+	Volume = {59},
+	Year = {2017},
+	Bdsk-Url-1 = {https://doi.org/10.1007/s10817-016-9402-4}}
+
+@Article{DLSS:2001,
+  title =       "A general framework for automatic termination analysis of
+ logic programs",
+  author =	"Dershowitz, Nachum and Lindenstrauss, Naomi and Sagiv, Yehoshua and Serebrenik, Alexander",
+  journal =	"Applicable Algebra in Engineering, Communication and Computing",
+  volume  =  12,
+  number  =  "1--2",
+  pages   =  "117--156",
+  year    =  2001,
+  issn    =  {0938-1279},
+  doi     = "10.1007/s002000100065"
+}
+
+@article{SdS:2004,
+author = {SEREBRENIK,ALEXANDER and DE SCHREYE,DANNY},
+title = {Inference of termination conditions for numerical loops in Prolog},
+journal = {Theory and Practice of Logic Programming},
+volume = {4},
+number = {5-6},
+pages = {719-751},
+year = {2004},
+doi = {10.1017/S1471068404002042},
+URL = {http://dx.doi.org/10.1017/S1471068404002042},
+eprint = {http://journals.cambridge.org/article_S1471068404002042},
+abstract = {Our approach is based on transforming the program so that techniques developed in the framework of query-mapping pairs 
+can be used for the integer domain (which is not well-founded) and also integrated with the well-known framework of acceptability. 
+We also extend previous work on a constraint-based approach to termination. }
+}
+
+
+@Article{Naish1985,
+  title =	"Automating Control for Logic Programs",
+  author =	"Lee Naish",
+  journal =	"Journal of Logic Programming",
+  pages =	"167--183",
+  month =	oct,
+  year = 	"1985",
+  volume =	"2",
+  number =	"3",
+}
+
+
+@incollection{AP:94,
+      author     = "K. R. Apt and D. Pedreschi",
+      title      = "Modular Termination Proofs for Logic and Pure Prolog Programs",
+      booktitle  = "Advances in Logic Programming Theory",
+      publisher  = "Oxford University Press",
+      year       = 1994,
+      pages      = "183--229"}
+
+@inproceedings{BGH:94,
+      author     = "F. Bueno and M. {Garc{\'{\i}}a de la Banda} and
+                    M. Hermenegildo",
+      title      = "Effectiveness of Global Analysis in Strict
+                    Independence-based Automatic Program Parallelization",
+      pages      = "320--336",
+      booktitle  = 
+                   "International Symposium on Logic Programming",
+      publisher  = "{MIT} Press",
+      year       = 1994}
+
+@inproceedings{BrodskySagiv:91,
+    author = {Alexander Brodsky and Yehoshua Sagiv},
+    title = {Inference of inequality constraints in logic programs},
+    booktitle = {Proceedings of the Tenth ACM SIGACT-SIGMOD-SIGART Symposium
+on Principles of Database Systems (PODS), 1991},
+    year = {1991},
+    isbn = {0-89791-430-9},
+    pages = {227--240},
+    location = {Denver, Colorado, United States},
+    doi = {http://doi.acm.org/10.1145/113413.113434},
+    publisher = {ACM Press}
+}
+
+@Article{DD:94,
+  author =       "Danny de Schreye and Stefaan Decorte",
+  title =        "Termination of Logic Programs: The Never-Ending
+                 Story",
+  journal =      "Journal of Logic Programming",
+  publisher =    "Elsevier Press",
+  address =      "Amsterdam, The Netherlands",
+  volume =       "19-20",
+  month =        may # "-" # jul,
+  year =         "1994",
+  pages =        "199--260",
+  doi =          "http://dx.doi.org/10.1016/0743-1066(94)90027-2"
+}
+
+@inproceedings{LS:97,
+      author     = "Naomi Lindenstrauss and Yehoshua Sagiv",
+      title      = "Automatic Termination Analysis of {P}rolog Programs",
+      booktitle  = "Proceedings of the Fourteenth International Conference
+                    on Logic Programming",
+      year       = 1997,
+      editor     = "Lee Naish",
+      pages      = "64--77",
+      month      = "Jul",
+      publisher  = "{MIT} {P}ress",
+      address    = "{L}euven, {B}elgium"
+}
+
+@unpublished{LS:97:web,
+      author     = "Naomi Lindenstrauss and Yehohua Sagiv",
+      title      = "Automatic Termination Analysis of Logic Programs
+			(with detailed experimental results)",
+      year       = 1997,
+      note       = "{\tt http://www.cs.huji.ac.il/$\sim$naomil/}"}
+
+@inproceedings{LSS:97,
+      author     = "Naomi Lindenstrauss and Yehoshua Sagiv and A. Serebrenik",
+      title      = "TermiLog: A System for Checking Termination of Queries
+                    to Logic Programs",
+      booktitle  = "Computer Aided Verification, 9th International
+                    Conference, {CAV} '97, {H}aifa, {I}srael,
+                    {J}un 22--25, 1997",
+      editor     = "Orna Grumberg",
+      series     = "Lecture Notes in Computer Science",
+      volume     = 1254,
+      publisher  = "Springer",
+      year       = 1997,
+      pages      = "444--447",
+      doi        = "10.1007/3-540-63166-6_44"
+}
+
+@InProceedings{LSS:04,
+  title =	"Proving Termination for Logic Programs by the
+		 Query-Mapping Pairs Approach",
+  author =	"Naomi Lindenstrauss and Yehoshua Sagiv and Alexander
+		 Serebrenik",
+  bibdate =	"2004-07-05",
+  bibsource =	"DBLP,
+http://dblp.uni-trier.de/db/conf/lopstr/lncs3049.html#LindenstraussSS04",
+  booktitle =	"Program Development in Computational Logic: {A} Decade
+		 of Research Advances in Logic-Based Program Development",
+  publisher =	"Springer",
+  year = 	"2004",
+  volume =	"3049",
+  editor =	"Maurice Bruynooghe and Kung-Kiu Lau",
+  ISBN = 	"3-540-22152-2",
+  pages =	"453--498",
+  series =	"Lecture Notes in Computer Science",
+  URL =
+"http://springerlink.metapress.com/openurl.asp?genre=article&amp;issn=0302-9743&amp;volume=3049&amp;spage=453",
+}
+
+@inproceedings{CK:00,
+      author     = "Wei Ngan Chin and Siau Cheng Khoo",
+      title      = "Calculating Sized Types",
+      booktitle  = "ACM SIGPLAN Workshop on Partial Evaluation and
+       Semantics-based Program Manipulation, Boston, Mass., USA",
+      editor     = "Julia Lawall",
+      publisher  = "ACM",
+      year       = 2000}
+
+@article{comb_types,
+   author = {Maurice Bruynooghe and Michael Codish and John Gallagher and Samir Genaim and Wim Vanhoof},
+   title = {Termination Analysis through Combination of Type Based Norms},
+   journal = {ACM Transactions on Programming Languages and Systems},
+   supersedes = {seems to supersede the 2002 SAS paper of a similar title},
+   volume = {29},
+   number = {2},
+   year = {2007},
+   pages = {10}
+}
+
+@article{CT:99,
+      author     = "Michael Codish and Cohavit Taboch",
+      title   = "A Semantic Basis for Termination Analysis of Logic Programs",
+      journal  = "The Journal of Logic Programming",
+      volume     = 41,
+      number     = 1,
+      year       = 1999,
+      pages      = "103--123",
+      note       = "preliminary (conference) version in LNCS 1298 (1997)"
+}
+
+% suprseded conference version:
+@inproceedings{CT:97,
+      author     = "Michael Codish and Cohavit Taboch",
+      title      = "A Semantic Basis for Termination Analysis of Logic
+ Programs and Its Realization Using Symbolic Norm Constraints",
+      booktitle  = "Algebraic and Logic Programming, 6th International Joint
+                    Conference, {ALP} '97--{HOA} '97, {S}outhampton, {U.K.},
+                    {S}eptember 3--5, 1997",
+      editor     = "Michael Hanus and Jan Heering and Karl Meinke",
+      series     = "Lecture Notes in Computer Science",
+      volume     = 1298,
+      publisher  = "Springer",
+      year       = 1997,
+      pages      = "31--45"}
+
+@book{Pl:90,
+      author     = "Lutz Pl{\"{u}}mer",
+      title      = "Termination Proofs for Logic Programs",
+      publisher  = "Springer-Verlag",
+      year       = 1990,
+      volume     = 446,
+      series     = "Lecture Notes in Artificial Intelligence"}
+
+@inproceedings{Sa:91,
+     author      = "Yehoshua Sagiv",
+     title       = "A Termination Test for Logic Programs",
+     pages       = "518--532",
+     booktitle   = "Logic Programming, Proceedings of the 1991 International
+                    Symposium, {S}an {D}iego, {C}alifornia, {USA}",
+     publisher   = "{MIT} {P}ress",
+     editor      = "Vijay Saraswat and Kazunori Ueda",
+     year        = 1991}
+
+@InProceedings{SohnVanGelder:91,
+  author =       "Kirack Sohn and Allen {Van Gelder}",
+  title =        "Termination detection in logic programs using argument
+                 sizes (extended abstract)",
+  booktitle =    "Proceedings of the Tenth {ACM}
+                 {SIGACT-SIGMOD-SOGART} Symposium on Principles of
+                 Database Systems (PODS), May 1991, Denver, Colorado",
+  publisher =    "ACM Press",
+  ISBN =         "0-89791-430-9",
+  pages =        "216--226",
+  year =         "1991",
+  doi =          "10.1145/113413.113433"
+}
+
+@inproceedings{SSS:97,
+    author       = "Chris Speirs and Zoltan Somogyi and Harald S{\o}ndergaard",
+    title        = "Termination Analysis for {M}ercury",
+    pages        = "160--171",
+    year         = 1997,
+    booktitle    = "Static Analysis, Proceedings of the 4th International
+                    Symposium, {SAS} '97, {P}aris, {F}rance, {S}ep 8--19,
+1997",
+    series       = "Lecture Notes in Computer Science",
+    volume       = 1302,
+    editor       = "Pascal Van Hentenryck",
+    publisher    = "Springer"}
+
+@article{UllmanVanGelder:88,
+      author     = "Ullman and Van~Gelder ",
+      title   =  "Efficient tests for top-down termination of logical rules",
+      journal  = "Journal of the ACM",
+      volume     = 35,
+      number     = 2,
+      year       = 1988,
+      pages      = "345--373",
+      doi        = "http://doi.acm.org/10.1145/42282.42285"
+}
+
+%%% 4.  Petri Nets, VASs etc.
+
+@article{ACJY:IandC:2000,
+  title={Algorithmic analysis of programs with well quasi-ordered domains},
+  author={Abdulla, Parosh Aziz and {\v{C}}er{\=a}ns, K{\=a}rlis and Jonsson, Bengt and Tsay, Yih-Kuen},
+  journal={Information and Computation},
+  volume={160},
+  number={1},
+  pages={109--127},
+  year={2000},
+  publisher={Elsevier}
+}
+
+@InProceedings{Braverman06,
+  title =	"Termination of Integer Linear Programs",
+  author =	"Mark Braverman",
+  bibdate =	"2006-08-21",
+  bibsource =	"DBLP,
+		 http://dblp.uni-trier.de/db/conf/cav/cav2006.html#Braverman06",
+  booktitle =	"Computer Aided Verification, 18th International
+		 Conference, {CAV} 2006, Seattle, {WA}, {USA}",
+  publisher =	"Springer",
+  year = 	"2006",
+  volume =	"4144",
+  editor =	"Thomas Ball and Robert B. Jones",
+  ISBN = 	"3-540-37406-X",
+  pages =	"372--385",
+  series =	"Lecture Notes in Computer Science",
+  URL =  	"http://dx.doi.org/10.1007/11817963_34",
+}
+
+@Article{JLL:1977,
+  author =       "N. D. Jones and L. H. Landweber and Y. E. Lien",
+  title =        "Complexity of some problems in {Petri} nets",
+  journal =      "Theoretical Computer Science",
+  volume =       "4",
+  number =       "3",
+  pages =        "277--299",
+  month =        jun,
+  year =         "1977",
+  ISSN =         "0304-3975",
+  keywords =     "complexity; computational complexity; controllability;
+                 directed graphs; k-boundedness; liveness; Petri nets;
+                 reachability",
+  pubcountry =   "Netherlands"
+}
+
+
+%%%	5.  Automata Theory
+
+@inproceedings{Sa:88,
+     author      = "Shmuel Safra",
+     title       = "On the Complexity of omega-Automata",
+     pages       = "319--327",
+     booktitle   = "29th Annual Symposium on Foundations of Computer Science",
+     year        = 1988,
+     address     = "{W}hite {P}lains, {N}ew {Y}ork",
+     organization= "{IEEE}"}
+
+@article{SVW:87,
+     author      = "A. Prasad Sistla and Moshe Y. Vardi and Pierre Wolper",
+     title       = "The Complementation Problem for {B\"u}chi Automata
+                    with Applications to Temporal Logic",
+     pages       = "217--237",
+     year        = 1987,
+     journal     = "Theoretical Computer Science",
+     volume      = 49}
+
+@inproceedings{Va:96,
+     author      = "Moshe Vardi",
+     title       = "An Automata-theoretic Approach to Linear Temporal Logic",
+     booktitle   = "Logics for Concurrency: Structure versus Automata",
+     series      = "Lecture Notes in Computer Science",
+     volume      = 1043,
+     year        = 1996,
+     pages       = "238--266",
+     publisher   = "Springer"}
+
+@inproceedings{EJ:89,
+     author      = "E. Allen Emerson and Charanjit S. Jutla",
+     title       = "On Simultaneously Determinizing and Complementing
+                    omega-Automata",
+     pages       = "333--342",
+     year        = 1989,
+     booktitle   = "Proceedings of the Fourth Annual Symposium on Logic in
+                    Computer Science, {P}acific {G}rove, {C}alifornia,
+                    {J}un 5--8, 1989",
+     organization= "{IEEE}"}
+
+@article{Mc:66,
+     author      = "Robert McNaughton",
+     title       = "Testing and Generating Infinite Sequences by a Finite
+                    Automaton",
+     pages       = "521--530",
+     year        = 1966,
+     journal     = "Information and Control",
+     volume      = 9,
+     number      = 5}
+
+
+%%%	5.  Partial evaluation etc.
+
+@book{JGS:93,
+     author     = "Neil D. Jones and Carsten K. Gomard and Peter Sestoft",
+     title      = "Partial Evaluation and Automatic Program Generation",
+     publisher  = "{P}rentice {H}all",
+     year       = 1993}
+
+@InProceedings{Ho:91,
+     author     = "Carsten Kehler Holst",
+     title      = "Finiteness Analysis",
+     booktitle  = "Functional Programming Languages and Computer
+                   Architecture, {C}ambridge, {M}assachusetts, {A}ugust 1991",
+     series     = "Lecture Notes in Computer Science",
+     volume     = 523,
+     year       = 1991,
+     editor     = "John Hughes",
+     pages      = "473--495",
+     publisher  = "Springer"}
+
+@inproceedings{GJ:96,
+     author     = "Arne J. Glenstrup and Neil D. Jones",
+     title      = "{BTA} Algorithms to Ensure Termination of Off-line Partial
+                   Evaluation",
+     pages      = "273--284",
+     booktitle  = "Perspectives of System Informatics, Proceedings of the
+                   Second International {A}ndrei {E}rshov Memorial Conference,
+                   {A}kademgorodok, {N}ovosibirsk, {R}ussia, {J}un 25--28,
+                   1996",
+     series     = "Lecture Notes in Computer Science",
+     volume     = 1181,
+     publisher  = "Springer",
+     year       = 1996,
+     editors    = "Dines Bj{\o}rner and Manfred Broy and Igor V. Pottosin"}
+
+@mastersthesis{Gl:99,
+     author      = "Arne J. Glenstrup",
+     title       = "Terminator {II}: Stopping Partial Evaluation of Fully
+		     Recursive Programs",
+     school      = "{DIKU}, {U}niversity of {C}openhagen, {D}enmark",
+     year        = 1999}
+
+@InProceedings{Jo:88,
+      author     = "Neil D. Jones",
+      title      = "Automatic Program Specialization: A Re-examination from
+                    Basic Principles",
+      booktitle  = "Partial evaluation and Mixed Computation",
+      year       = 1988,
+      editor     = "D. Bj{\o}rner and A. P. Ershov and N. D. Jones",
+      pages      = "225--282"
+}
+@inproceedings{AH:96,
+     author     = "Peter Holst Andersen and Carsten Kehler Holst",
+     title      = "Termination Analysis for Offline Partial Evaluation
+                   of a Higher Order Functional Language",
+     pages      = "67--82",
+     booktitle  = "Static Analysis, Proceedings of the Third International
+                   Symposium, {SAS} '96, {A}achen, {G}ermany,
+                   {S}ep 24--26, 1996",
+     series     = "Lecture Notes in Computer Science",
+     volume     = 1145,
+     publisher  = "Springer",
+     year       = 1996,
+     editors    = "Radhia Cousot and David Schmidt"}
+
+@techreport{Bo:91,
+     author     = "Anders Bondorf",
+     title      = "Similix Manual",
+     institution= "{DIKU}, {U}niversity of {C}openhagen, {D}enmark",
+     year       = 1991,
+     number     = "91/9"}
+	 
+
+
+@article{GJ:04,
+ author = {Glenstrup, Arne John and Jones, Neil D.},
+ title = {Termination analysis and specialization-point insertion in offline partial evaluation},
+ journal = {ACM Trans. Program. Lang. Syst.},
+ volume = {27},
+ number = {6},
+ year = {2005},
+ issn = {0164-0925},
+ pages = {1147--1215},
+ doi = {http://doi.acm.org/10.1145/1108970.1108973},
+ publisher = {ACM},
+ address = {New York, NY, USA},
+}
+
+   
+
+%%%	6.  Complexity theory and algorithmics
+
+@article{CKS:81,
+ author = {Chandra, Ashok K. and Kozen, Dexter C. and Stockmeyer, Larry J.},
+ title = {Alternation},
+ journal = {J. ACM},
+ volume = {28},
+ issue = {1},
+ month = {January},
+ year = {1981},
+ issn = {0004-5411},
+ pages = {114--133},
+ numpages = {20},
+ url = {http://doi.acm.org/10.1145/322234.322243},
+ doi = {http://doi.acm.org/10.1145/322234.322243},
+ acmid = {322243},
+ publisher = {ACM},
+ address = {New York, NY, USA},
+ bibsource = "ACM",
+}
+
+@Book{CLRS,
+  address =	"Cambridge, MA",
+  year = 	"2001",
+  title =	"Introduction to Algorithms",
+  publisher =	"MIT Press",
+  author =	"T. H. Cormen and C. E. Leiserson and R. L. Rivest and C. Stein",
+}
+
+@Article{Goldberg1995,
+  title =	"Scaling Algorithms for the Shortest Paths Problem",
+  author =	"Andrew V. Goldberg",
+  pages =	"494--504",
+  journal =	"SIAM Journal on Computing",
+  month =	jun,
+  year = 	"1995",
+  volume =	"24",
+  number =	"3",
+}
+
+@Article{Downey:1995:FPT,
+  author =       "Rod G. Downey and Michael R. Fellows",
+  title =        "Fixed-parameter tractability and completeness. {I}.
+                 Basic results",
+  journal =      "SIAM J. Comput.",
+  volume =       "24",
+  number =       "4",
+  pages =        "873--921",
+  month =        aug,
+  year =         "1995",
+  ISSN =         "0097-5397 (print), 1095-7111 (electronic)",
+  MRclass =      "68Q15 (03D15 68Q25 68R10)",
+  MRnumber =     "96m:68058a",
+  bibsource =    "http://epubs.siam.org/sam-bin/dbq/toclist/SICOMP/24/4",
+  URL =          "http://epubs.siam.org/sam-bin/dbq/article/22822"
+}
+
+@article{Papadimitriou:81,
+ author = {Christos H. Papadimitriou},
+ title = {On the complexity of integer programming},
+ journal = {Journal of the ACM},
+ volume = {28},
+ number = {4},
+ year = {1981},
+ issn = {0004-5411},
+ pages = {765--768},
+ doi = {http://doi.acm.org/10.1145/322276.322287},
+ publisher = {ACM Press},
+ }
+
+@Book{PapadimitriouSt82,
+  author =	"Christos H. Papadimitriou and Kenneth Steiglitz",
+  title =	"Combinatorial Optimization: Algorithms and
+		 Complexity",
+  publisher =	"Prentice-Hall",
+  year = 	"1982",
+}
+
+@Book{papadimitriou-94,
+  author =	"Christos H. Papadimitriou",
+  title =	"Computational Complexity",
+  publisher =	"Addison-Wesley, New York",
+  year = 	"1994",
+  isbn =	"0-201-53082-1",
+}
+
+
+%%%	2. Termination-- Term Rewriting Systems
+
+@article{Bon:01,
+    author      = "G. Bonfante and A. Cichon and J.-Y. Marion and H. Touzet",
+    title       = "Algorithms with polynomial interpretation termination proof",
+    journal     = "Journal of Functional Programming",
+    pages       = "33--53",
+    volume      = "11",
+    number      = "1",
+    month       = "January",
+    year        = 2001}
+
+@Article{DeMa:79,
+  author =       "Nachum Dershowitz and Zohar Manna",
+  title =        "Proving Termination with Multiset Orderings",
+  journal =      "Communications of the ACM",
+  volume =       "22",
+  number =       "8",
+  month =        "august",
+  pages =        "465--476",
+  year =         "1979",
+  ISSN =         "0001-0782"
+}
+
+@inproceedings{De:87,
+     author     = "Nachum Dershowitz",
+     title      = "33 Examples of Termination",
+     booktitle  = "Term Rewriting, Proceedings of the Spring School of
+                   Theoretical Computer Science",
+     series     = "Lecture Notes in Computer Science",
+     volume     = 909,
+     pages      = "16-27",
+     address    = "{F}ont {R}omeux, {F}rance",
+     publisher  = "Springer",
+     editor     = "Hubert Comon and Jean-Pierre Jouannaud",
+     month      = "May",
+     year       = 1993}
+
+@Article{Dershowitz:1987,
+  author =       "Nachum Dershowitz",
+  title =        "Termination of Rewriting",
+  journal =      "Journal of Symbolic Computation",
+  volume =       "3",
+  number =       "1--2",
+  pages =        "69--115",
+  month =        feb # "--" # apr,
+  year =         "1987",
+  ISSN =         "0747-7171",
+  MRclass =      "68Q50 (68T15)",
+  MRnumber =     "88j:68099a",
+  mrreviewer =   "Ursula Martin",
+  note =         "See corrigendum: ibid, 4:3 (1987), 409--410."
+}
+
+@phdthesis{Ar:97,
+    author      = "Thomas Arts",
+    title       = "Automatically Proving Termination and Innermost
+                   Normalisation of Term Rewriting Systems",
+    school      = "{U}niversiteit {U}trecht",
+    year        = "1997"}
+
+
+@inproceedings{AG:97,
+      author     = "Thomas Arts and J{\"u}rgen Giesl",
+      title      = "Proving Innermost Termination Automatically",
+      booktitle  = "Proceedings Rewriting Techniques and Applications RTA'97",
+      year       = 1997,
+      pages      = "157--171",
+      series     = "Lecture Notes in Computer Science",
+      volume     = 1232,
+      publisher  = "Springer"
+}
+
+@inproceedings{CLS:RTA2006,
+  author =       {Michael Codish and Vitaly Lagoon and Peter J. Stuckey},
+  title =        {Solving Partial Order Constraints for {LPO} Termination},
+  booktitle     = "Proceedings of the 17th International Conference on
+                    Rewriting Techniques and Applications ({RTA}-06)",
+  OPTpublisher = {Springer},
+  OPTaddress     = "Seattle, USA",
+  series      = lncs,
+  pages       = "4--18",
+  volume      = "4098",
+  year        = 2006
+}
+
+@InProceedings{CCFPU:07,
+  title =	"Certification of Automated Termination Proofs",
+  author =	"Evelyne Contejean and Pierre Courtieu and Julien
+		 Forest and Olivier Pons and Xavier Urbain",
+  bibdate =	"2007-08-29",
+  bibsource =	"DBLP,
+		 http://dblp.uni-trier.de/db/conf/frocos/frocos2007.html#ContejeanCFPU07",
+  booktitle =	"Frontiers of Combining Systems, 6th International
+		 Symposium, {FroCoS} 2007, Liverpool, {UK}, Proceedings",
+  publisher =	"Springer",
+  year = 	"2007",
+  volume =	"4720",
+  editor =	"Boris Konev and Frank Wolter",
+  ISBN = 	"978-3-540-74620-1",
+  pages =	"148--162",
+  series =	"Lecture Notes in Computer Science",
+  URL =  	"http://dx.doi.org/10.1007/978-3-540-74621-8_10",
+}
+
+@inproceedings{DH:93,
+    author      = "Nachum Dershowitz and Charles Hoot",
+    title       = "Topics in Termination",
+    booktitle   = "Rewriting Techniques and Applications, Proceedings of the
+                   5th International Conference, {RTA}-93, {M}ontreal,
+{C}anada,
+                   {J}un 16--18, 1993",
+    pages       = "198--212",
+    series      = "Lecture Notes in Computer Science",
+    volume      = 690,
+    publisher   = "springer",
+    year        = 1993,
+    editor      = "Claude Kirchner"
+}
+
+@article{Geser2007,
+	author = "Alfons Geser and Dieter Hofbauer and Johannes Waldmann and Hans Zantema",
+	title = "On tree automata that certify termination of left-linear term rewriting systems",
+	journal = "Information and Computation",
+	volume = "205",
+	number = "4",
+	pages = "512--534",
+	year = "2007",
+	note = "Special Issue: 16th International Conference on Rewriting Techniques and Applications",
+	issn = "0890-5401",
+	doi = "10.1016/j.ic.2006.08.007",
+	url = "http://www.sciencedirect.com/science/article/pii/S0890540106001544",
+	keywords = "Forward closures",
+	keywords = "Rewrite labellings",
+}
+
+@inproceedings{GTSF:04,
+      author    = "J. Giesl and R. Thiemann and P. Schneider-Kamp and S. Falke",
+      title      = "Automated Termination Proofs with {AProVE}",
+      booktitle  = "Proceedings of the 15th International Conference on
+                    Rewriting Techniques and Applications ({RTA}-04)",
+      year       = 2004,
+      pages      = "210--220",
+      series     = "Lecture Notes in Computer Science",
+      volume     = 3091,
+      publisher  = "Springer"
+}
+
+@inproceedings{FZ:93,
+    author      = "Maria C. F. Ferreira and Hans Zantema",
+    title       = "Total Termination of Term Rewriting",
+    booktitle   = "Rewriting Techniques and Applications, Proceedings of the
+                   5th International Conference, {RTA}-93, {M}ontreal, {C}anada,
+                   {J}un 16--18, 1993",
+    pages       = "213--227",
+    series      = "Lecture Notes in Computer Science",
+    volume      = 690,
+    publisher   = "Springer",
+    year        = 1993,
+    editor      = "Claude Kirchner"}
+
+@InProceedings{FuhsGMSTZ08,
+ title =       "Maximal Termination",
+ author =      "Carsten Fuhs and J{\"u}rgen Giesl and Aart Middeldorp
+                and Peter Schneider-Kamp and Ren{\'e} Thiemann and
+                Harald Zankl",
+ bibdate =     "2008-08-02",
+ bibsource =   "DBLP,
+                http://dblp.uni-trier.de/db/conf/rta/rta2008.html#FuhsGMSTZ08",
+ booktitle =   "Rewriting Techniques and Applications, 19th
+                International Conference, {RTA} 2008, Hagenberg,
+                Austria, July 15-17, 2008, Proceedings",
+ publisher =   "Springer",
+ year =        "2008",
+ volume =      "5117",
+ editor =      "Andrei Voronkov",
+ ISBN =        "978-3-540-70588-8",
+ pages =       "110--125",
+ series =      "Lecture Notes in Computer Science",
+ URL =         "http://dx.doi.org/10.1007/978-3-540-70590-1_8",
+}
+
+@InProceedings{RTA09,
+  author = 	 {C.\ Fuhs and J.\ Giesl and M.\ Pl\"ucker and P.\ Schneider-Kamp and S.\ Falke},
+  title = 	 {Proving Termination of Integer Term Rewriting},
+  booktitle = {Proc.\ RTA~'09},
+  series = {LNCS 5595},
+  pages = {32--47},
+  year = 	 {2009}
+}
+
+@article{GTSF-JAR06,
+  AUTHOR    = {J. Giesl and R. Thiemann and P. Schneider-Kamp and S. Falke},
+  TITLE     = {Mechanizing and Improving Dependency Pairs},
+  JOURNAL   = {Journal of Automated Reasoning},
+  YEAR      = {2006},
+  VOLUME    = {37},
+  NUMBER    = {3},
+  PAGES     = {155-203}
+}
+
+@InProceedings{HirokawaM-RTA05,
+ author =      "N. Hirokawa and A. Middeldorp",
+ title =       "Tyrolean Termination Tool (system description)",
+ pages =       "175--184",
+ year =        "2005",
+ month =       apr # "~19-21,",
+ editor =      "J. Giesl",
+ booktitle =   "Term Rewriting and Applications, 16th International
+                Conference, {RTA}-05",
+ address =     "Nara, Japan",
+ series =      "LNCS 3467",
+ ISBN =        "978-3-540-25596-3",
+ publisher =   "Springer",
+}
+
+@INPROCEEDINGS{KWH2011, 
+author={V. Kashyap and B. Wiedermann and B. Hardekopf}, 
+booktitle={2011 {IEEE} Symposium on Security and Privacy}, 
+title={Timing- and Termination-Sensitive Secure Information Flow: Exploring a New Approach}, 
+year={2011}, 
+volume={}, 
+number={}, 
+pages={413-428}, 
+keywords={security of data;covert channels;secret information;secure information flow;Computational modeling;Lattices;Processor scheduling;Security;Semantics;Sensitivity;Timing}, 
+doi={10.1109/SP.2011.19}, 
+ISSN={1081-6011}, 
+month={May},
+}
+
+
+@Misc{Knies2006,
+ title = "Terminator tackles an impossible task",
+ author = "Rob Knies",
+ howpublished = "Microsoft Research News",
+ month = "September",
+ year = 2006
+}
+
+@InProceedings{KoprowskiZantema08,
+  title =	"Certification of Proving Termination of Term Rewriting
+		 by Matrix Interpretations",
+  author =	"Adam Koprowski and Hans Zantema",
+  bibdate =	"2008-01-09",
+  bibsource =	"DBLP, http://dblp.uni-trier.de/db/conf/sofsem/sofsem2008.html#KoprowskiZ08",
+  booktitle =	"{SOFSEM} 2008: Theory and Practice of Computer
+		 Science, 34th Conference on Current Trends in Theory
+		 and Practice of Computer Science, Nov{\'y} Smokovec,
+		 Slovakia, Proceedings",
+  publisher =	"Springer",
+  year = 	"2008",
+  volume =	"4910",
+  editor =	"Viliam Geffert and Juhani Karhum{\"a}ki and Alberto
+		 Bertoni and Bart Preneel and Pavol N{\'a}vrat and
+		 M{\'a}ria Bielikov{\'a}",
+  ISBN = 	"978-3-540-77565-2",
+  pages =	"328--339",
+  series =	"Lecture Notes in Computer Science",
+  URL =  	"http://dx.doi.org/10.1007/978-3-540-77566-9_28",
+}
+
+@Article{MarionPechoux09,
+  title =	"Sup-interpretations, a semantic method for static
+		 analysis of program resources",
+  author =	"Jean-Yves Marion and Romain P{\'e}choux",
+  journal =	"{ACM} Transactions on Computational Logic",
+  year = 	"2009",
+  number =	"4",
+  volume =	"10",
+  bibdate =	"2009-08-19",
+  bibsource =	"DBLP,
+		 http://dblp.uni-trier.de/db/journals/tocl/tocl10.html#MarionP09",
+  URL =  	"http://doi.acm.org/10.1145/1555746.1555751",
+}
+
+@InProceedings{RTA10,
+  author = 	 {C.\ Otto and M.\ Brockschmidt and C.\ {von Essen} and J.\ Giesl},
+  title = 	 {Automated Termination Analysis of {Java Bytecode} by Term Rewriting},
+  booktitle = {Proc.\ RTA~'10},
+  series = {LIPIcs 6},
+  pages = {259--276},
+  year = 	 {2010}
+}
+
+@inproceedings{St:95,
+    author      = "Joachim Steinbach",
+    title       = "Automatic Termination Proofs with Transformation Orderings",
+    pages       = "11--25",
+    editor      = "Jieh Hsiang",
+    booktitle   = "Rewriting Techniques and Applications, Proceedings of the
+                   6th International Conference, {RTA}-95, {K}aiserslautern,
+                   {G}ermany, {A}pril 5-7, 1995",
+    series      = "Lecture Notes in Computer Science",
+    volume      = 914,
+    publisher   = "Springer",
+    year        = 1995}
+
+@inproceedings{STACG:frocos07,
+  author    = {Peter Schneider-Kamp and
+               Ren{\'e} Thiemann and
+               Elena Annov and
+               Michael Codish and
+               J{\"u}rgen Giesl},
+  title     = {Proving Termination Using Recursive Path Orders and SAT
+               Solving},
+  booktitle = {FroCos},
+  year      = {2007},
+  pages     = {267-282},
+  ee        = {http://dx.doi.org/10.1007/978-3-540-74621-8_18},
+  bibsource = {DBLP, http://dblp.uni-trier.de}
+}
+
+@article{TG:05,
+    author      = "Ren{\'e} Thiemann  and J{\"u}rgen Giesl",
+    title       = "The size-change principle and dependency pairs for
+    termination of term rewriting",
+    pages       = "229--270",
+    year        = 2005,
+    volume      = "16",
+    number      = "4",
+    month       = sep,
+    journal  = "Applicable Algebra in Engineering, Communication and Computing",
+    publisher   = "Springer-Verlag",
+    ISSN        = "0938-1279 (Paper) 1432-0622 (Online)",
+    doi         = "10.1007/s00200-005-0179-7"}
+
+
+%%%	9. program verification & certification
+
+@book{Ba:86,
+    author      = "Roland C. Backhouse",
+    title       = "Program Construction and Verification",
+    publisher   = "{P}rentice {H}all",
+    year        = 1986}
+
+@Article{Floyd67,
+  author =       "R. W. Floyd",
+  title =        "Assigning Meanings to Programs",
+  pages =        "19--32",
+  journal =      "Proceedings of Symposia in Applied Mathematics",
+  volume =       "XIX",
+  year =         "1967",
+  publisher =    "American Mathematical Society",
+  address =      "Providence, RI",
+  keywords =     "Axiomatic Semantics"
+}
+
+@article{Ho:69,
+    author      = "C. A. R. Hoare",
+    title       = "An Axiomatic Basis for Computer Programming",
+    pages       = "576--580",
+    year        = 1969,
+    volume      = 12,
+    number      = 10,
+    month       = Oct,
+    journal     = "Communications of the {ACM} ({CACM})"}
+
+@book{Fr:96,
+    author      = "Nissim Francez",
+    year        = 1992,
+    title       = "Program Verification",
+    publisher   = "{A}ddison-{W}esley"}
+
+@InCollection{Leavens-Baker-Ruby99b,
+  author =	"Gary T. Leavens and Albert L. Baker and Clyde Ruby",
+  title =	"{JML}: {A} Notation for Detailed Design",
+  booktitle =	"Behavioral Specifications of Businesses and Systems",
+  editor =	"Haim Kilov and Bernhard Rumpe and Ian Simmonds",
+  year = 	"1999",
+  publisher =	"Kluwer Academic Publishers",
+  address =	"Boston",
+  pages =	"175--188",
+}
+
+@Article{MannaWaldinger78,
+  author =	"Zohar Manna and Richard Waldinger",
+  title =	"Is `Sometime' Sometimes Better Than `Always'?",
+  journal =	"Communications of the ACM",
+  year = 	"1978",
+  volume =	"21",
+  pages =	"159--172",
+}
+
+@InProceedings{Necula:PCC:97,
+  author =	"George C. Necula",
+  title =	"Proof-Carrying Code",
+  booktitle =	"Proc.\ 24th ACM Symposium on Principles of Programming
+		 Languages, Paris, France",
+  year = 	"1997",
+  month =	jan,
+  URL =  	"http://www.cs.cmu.edu/~necula/popl97.ps.gz",
+  pages =	"106--119",
+  publisher =	"ACM Press",
+}
+
+@inproceedings{Turing48,
+      author     = "Alan M. Turing",
+      title      = "Checking a Large Routine",
+      pages      = "67--69",
+      booktitle  = "Report of a Conference on High
+                    Speed Automatic Calculating Machines", 
+      institution= "Univ. Math. Lab. Cambridge",
+      year       = 1948,
+      note       = "reprinted in: The early British computer conferences,
+      vol. 14 of Charles Babbage Institute Reprint Series For The History
+      Of Computing, MIT Press, 1989"
+}
+
+
+%%%	1. Termination or Programs (size-change, ranking functions)
+
+@inproceedings{Albert.et.al-sac08,
+  author    = {Elvira Albert and
+               Puri Arenas and
+               Samir Genaim and
+               Germ{\'a}n Puebla and
+               Damiano Zanardini},
+  title     = {Removing useless variables in cost analysis of {Java} bytecode},
+  booktitle = {SAC},
+  year      = {2008},
+  pages     = {368-375},
+  ee        = {http://doi.acm.org/10.1145/1363686.1363779},
+  bibsource = {DBLP, http://dblp.uni-trier.de}
+}
+
+@InProceedings{Albert.et.al-fmoods08,
+  title =	"Termination Analysis of {Java} Bytecode",
+  author =	"Elvira Albert and Puri Arenas and Michael Codish and
+		 Samir Genaim and Germ{\'a}n Puebla and Damiano
+		 Zanardini",
+  bibdate =	"2008-06-05",
+  bibsource =	"DBLP,
+		 http://dblp.uni-trier.de/db/conf/fmoods/fmoods2008.html#AlbertACGPZ08",
+    booktitle =	"Formal Methods for Open Object-Based Distributed
+		 Systems, 10th {IFIP} {WG} 6.1 International Conference,
+		 {FMOODS} 2008, Oslo, Norway, Proceedings",
+  publisher =	"Springer",
+  year = 	"2008",
+  volume =	"5051",
+  editor =	"Gilles Barthe and Frank S. de Boer",
+  ISBN = 	"978-3-540-68862-4",
+  pages =	"2--18",
+  series =	"Lecture Notes in Computer Science",
+  URL =  	"http://dx.doi.org/10.1007/978-3-540-68863-1_2",
+}
+
+@inproceedings{Avery:06,
+    author      = "James Avery",
+    title       = "Size-change Termination and Bound Analysis",
+    booktitle  =  "Functional and Logic Programming:
+                  8th International Symposium, FLOPS 2006",
+    editor     = {Hagiya, M. and Wadler, P.},
+    series     = "Lecture Notes in Computer Science",
+    volume     = 3945,
+    publisher  = "Springer",
+    isbn  = {978-3-540-33438-5}, 
+    year	= 2006}
+
+@inproceedings{BA:cav09,
+      author     = "Amir M. Ben-Amram",
+      title      = "Size-Change Termination, Monotonicity Constraints and Ranking Functions",
+      booktitle  = "Computer Aided Verification, 20th International
+                    Conference, {CAV} 2009, {G}renoble, {F}rance",
+      editor     = "Ahmed Bouajjani and Oded Maler",
+      series     = "Lecture Notes in Computer Science",
+      volume     = 5643,
+      publisher  = "Springer",
+      year       = 2009,
+      pages      = "109--123",
+      doi        = "10.1007/978-3-642-02658-4"
+}
+
+@article{Bagnara-LRF,
+title = "A new look at the automatic synthesis of linear ranking functions",
+author = "Roberto Bagnara and Fred Mesnard and Andrea Pescetti and Enea Zaffanella",
+journal = "Information and Computation",
+volume = "215",
+number = "",
+pages = "47--67",
+year = "2012",
+issn = "0890-5401",
+doi = "10.1016/j.ic.2012.03.003",
+url = "http://www.sciencedirect.com/science/article/pii/S0890540112000764",
+}
+
+@InProceedings{BC:08:TACAS,
+  author =       "Amir M. Ben-Amram and Michael Codish",
+  year =         "2008",
+  title =        "A {SAT}-Based Approach to Size Change Termination with
+               Global Ranking Functions",
+  booktitle =    "14th Intl. Conference on Tools and Algorithms for the
+  Construction and Analysis of Systems ({TACAS})",
+  editor =       "C.R. Ramakrishnan and Jakob Rehof",
+  publisher =    "Springer",
+  series =       "LNCS",
+  volume =       "5028",
+  pages =        "46--55",
+  summary =      "We present a class of ranking functions which is strong
+  enough for supplying termination witnesses for a significant subset of
+  SCT instances. The subset of SCT instances covered is an NP-complete
+  set. We have implemented an algorithm that recognizes these instances,
+  using a SAT solver, and demonstrated its effectivity using a benchmark
+  suite of over 4000 test cases.",
+  isbn =         "978-3-540-78799-0",
+  puf =          "Artikel i proceedings (med censur)",
+}
+    
+@article{BL:ranking2,
+    author      = "Amir M. Ben-Amram and Chin Soon Lee",
+    title       = "Ranking Functions for Size-Change Termination {II}",
+    journal      ={Logical Methods in Computer Science},
+    volume         = 5,
+    number         = 2,
+   year        = 2009
+}
+
+@article{BA:mcs,
+    author      = "Amir M. Ben-Amram",
+    title       = "Size-Change Termination, Monotonicity Constraints and Ranking Functions",
+    journal      ={Logical Methods in Computer Science},
+    volume         = 6,
+    number         = 3,
+   year        = 2010,
+   doi        = {10.2168/LMCS-7(3:4)2011}
+}
+
+@article{BA:mcInts,
+    author      = "Amir M. Ben-Amram",
+    title       = "Monotonicity Constraints for Termination in the Integer Domain",
+    year        = 2011, 
+    volume      = 7,
+	pages       = "1--43", 
+    journal     ={Logical Methods in Computer Science},
+	url         = "http://arxiv.org/abs/1105.6317"
+}
+
+@InProceedings{BP2012-superseded-by-jv,
+  author = 	 {Laura Bozzelli and Sophie Pinchinat},
+  title = 	 {Verification of gap-order constraint abstractions of counter systems},
+  year = 	 2012,
+  publisher =    "Springer",
+  editor    = {Viktor Kuncak and
+               Andrey Rybalchenko},
+  booktitle = {Verification, Model Checking, and Abstract Interpretation,
+               13th International Conference, VMCAI 2012},
+  pages     = {88-103},
+  ee        = {http://dx.doi.org/10.1007/978-3-642-27940-9_7},
+  series    = {Lecture Notes in Computer Science},
+  volume    = {7148},
+  isbn      = {978-3-642-27939-3},
+  url = 	 {http://clip.dia.fi.upm.es/$\sim$lbozzelli/}
+}
+
+@incollection{BMS:LexLinear,
+   author = {Bradley, Aaron and Manna, Zohar and Sipma, Henny},
+   affiliation = {Computer Science Department, Stanford University, Stanford, CA 94305-9045, USA},
+   title = {Linear Ranking with Reachability},
+   booktitle = {Computer Aided Verification},
+   series = {Lecture Notes in Computer Science},
+   editor = {Etessami, Kousha and Rajamani, Sriram},
+   publisher = {Springer Berlin / Heidelberg},
+   pages = {247--250},
+   volume = {3576},
+   doi = {10.1007/11513988\_48},
+   abstract = {We present a complete method for synthesizing lexicographic linear ranking functions supported by 
+       inductive linear invariants for loops with linear guards and transitions.
+	   Our technique  discovers just the invariants necessary for proving termination.
+	   We describe an implementation  and provide extensive experimental evidence of its effectiveness 
+	   for proving termination of C loops.},
+   year = {2005}
+}
+
+@article{BP2012,
+title = "Verification of gap-order constraint abstractions of counter systems ",
+journal = "Theoretical Computer Science ",
+volume = "523",
+number = "0",
+pages = "1 - 36",
+year = "2014",
+issn = "0304-3975",
+doi = "http://dx.doi.org/10.1016/j.tcs.2013.12.002",
+url = "http://www.sciencedirect.com/science/article/pii/S030439751300892X",
+author = "Laura Bozzelli and Sophie Pinchinat",
+}
+
+@InProceedings{BMS:Polyranking,
+  author = 	 {Aaron R. Bradley and Zohar Manna and Henny B. Sipma},
+  title = 	 {The Polyranking Principle},
+  booktitle =    {Proc. 32nd International Colloquium on 	,
+                     Languages and Programming},
+  year = 	 2005,
+  series = 	 {Lecture Notes in Computer Science},
+  publisher =    {Springer Verlag},
+  volume =       3580,
+  pages =        {1349--1361},
+  editor =       {Lu\'{\i}s Caires and Giuseppe F. Italiano and Lu\'{\i}s Monteiro
+                  and Catuscia Palamidessi and Moti Yung},
+  doi       = "10.1007/11523468\_109",
+}
+
+@inproceedings{BMS05:Presburger,
+  author    = {Aaron R. Bradley and
+               Zohar Manna and
+               Henny B. Sipma},
+  title     = {Termination Analysis of Integer Linear Loops},
+  booktitle = {CONCUR},
+  year      = {2005},
+  pages     = {488-502},
+  ee        = {http://dx.doi.org/10.1007/11539452_37},
+  bibsource = {DBLP, http://dblp.uni-trier.de}
+}
+
+@incollection {CFM:SAS2012,
+   supersededby = "CFM:STTT2015",
+   author = {Chen, Hong and Flur, Shaked and Mukhopadhyay, Supratik},
+   affiliation = {Department of Computer Science, Louisiana State University, Baton Rouge, LA 70803, USA},
+   title = {Termination Proofs for Linear Simple Loops},
+   booktitle = {Static Analysis, 19th International Symposium},
+   series = {Lecture Notes in Computer Science},
+   volume = {7460},
+   year = {2012},
+   pages = {422-438},
+   editor = {Min{\'e}, Antoine and Schmidt, David},
+   publisher = {Springer},
+   isbn = {978-3-642-33124-4},
+   url = {http://dx.doi.org/10.1007/978-3-642-33125-1_28},
+   summary = {Simple loops are loops with only variable updates in the loop body.
+    We study Linear Simple Loops (LSLs).  Existing techniques can successfully synthesize a linear ranking function for an LSL 
+    if there exists one.  We describe an automatic method that generates proofs of universal termination for LSLs based on the
+    synthesis of disjunctive ranking relations. The method repeatedly finds linear ranking functions on parts of the state
+    space and checks whether the transitive closure of the transition relation is included in the union of the ranking relations
+   },
+}
+
+@article{CFM:STTT2015,
+  author    = {Hong Yi Chen and
+               Shaked Flur and
+               Supratik Mukhopadhyay},
+  title     = {Termination proofs for linear simple loops},
+  journal   = {{Software Tools for Technology Transfer}},
+  volume    = {17},
+  number    = {1},
+  pages     = {47--57},
+  year      = {2015},
+  url       = {http://dx.doi.org/10.1007/s10009-013-0288-8},
+  doi       = {10.1007/s10009-013-0288-8},
+  biburl    = {http://dblp.uni-trier.de/rec/bib/journals/sttt/ChenFM15},
+  bibsource = {dblp computer science bibliography, http://dblp.org},
+  supersedes = "CFM:SAS2012"
+}
+
+@article{CGBFG:11:TPLP,
+  author = {Codish,Michael and Gonopolskiy,Igor and Ben-Amram,Amir M. and Fuhs,Carsten and Giesl,J{\"u}rgen},
+  title = {{SAT}-based termination analysis using monotonicity constraints over the integers},
+  journal = {Theory and Practice of Logic Programming, 26th Int'l.
+Conference on Logic Programming (ICLP'11) Special Issue},
+  editor = {M.~Hermenegildo and T.~Schaub},
+  volume = {11},
+  number = {Special Issue 4-5},
+  pages = {503-520},
+  year = {2011},
+  month = {July},
+  publisher = {Cambridge University Press},
+ doi = {10.1017/S1471068411000147},
+  URL = {http://dx.doi.org/10.1017/S1471068411000147},
+  eprint = {http://journals.cambridge.org/article_S1471068411000147},
+  abstract = { We describe an algorithm for proving termination of programs abstracted to systems of monotonicity constraints. 
+      While deciding termination for this model is {PSPACE}-complete, we focus on a subset, which we call {MCNP} 
+      (Monotonicity Constraints in {NP}),  amenable to a {SAT}-based solution. 
+      We describe the application of our approach to the termination analysis of Java Bytecode. 
+      As the front end, we two different termination analyzers: {AProVE} and {COSTA}.}
+}
+
+@InProceedings{Codish_lazySCT, 
+  author = {Michael Codish and Carsten Fuhs and J{\"u}rgen Giesl and Peter Schneider-kamp},
+  title = {Lazy Abstraction for Size-Change Termination},
+  year  =  2010,
+  booktitle = "17th International Conference on Logic for Programming, Artificial Intelligence
+  and Reasoning (LPAR 2010)",
+  editor     = "Christian G. Ferm{\"u}ller and Andrei Voronkov",
+  series     =  "Lecture Notes in Computer Science",
+  volume     =  6397,
+  pages      = "217--232",
+ publisher = "Springer",
+  URL =  	"http://dx.doi.org/10.1007/978-3-642-16242-8",
+}
+
+@InProceedings{Codish-et-al:05,
+  title =	"Testing for Termination with Monotonicity Constraints",
+  author =	"Michael Codish and Vitaly Lagoon and Peter J. Stuckey",
+  year = 	"2005",
+  bibsource =	"DBLP,
+http://dblp.uni-trier.de/db/conf/iclp/iclp2005.html#CodishLS05",
+  booktitle =	"Logic Programming, 21st International Conference, ICLP 2005",
+  editor =      "Maurizio Gabbrielli and Gopal Gupta",
+  series     =  "Lecture Notes in Computer Science",
+  volume     =  3668,
+  publisher  =  "Springer",
+  pages =	"326--340",
+  URL =  	"http://dx.doi.org/10.1007/11562931_25",
+}
+
+@InProceedings{CLSS:esop2006,
+  title =	"Size-Change Termination Analysis in k -Bits",
+  author =	"Michael Codish and Vitaly Lagoon and Peter Schachte
+		 and Peter J. Stuckey",
+  bibdate =	"2006-04-06",
+  bibsource =	"DBLP,
+		 http://dblp.uni-trier.de/db/conf/esop/esop2006.html#CodishLSS06",
+  booktitle =	"Programming Languages and Systems, 15th European
+		 Symposium on Programming, {ESOP} 2006, Vienna, Austria, Proceedings",
+  publisher =	"Springer",
+  year = 	"2006",
+  volume =	"3924",
+  editor =	"Peter Sestoft",
+  ISBN = 	"3-540-33095-X",
+  pages =	"230--245",
+  series =	"Lecture Notes in Computer Science",
+  URL =  	"http://dx.doi.org/10.1007/11693024_16",
+}
+
+@inproceedings{CS:01,
+      author     = "Michael Col{\'o}n and Henny Sipma",
+      title      = "Synthesis of Linear Ranking Functions",
+      pages      = "67--81",
+      booktitle  = "7th International Conference on Tools and Algorithms
+                   for the Construction and Analysis of Systems (TACAS)",
+      series     = "Lecture Notes in Computer Science",
+      volume     = 2031,
+      publisher  = "Springer",
+      year       = 2001,
+     doi       = "10.1007/3-540-45319-9\_6",
+}
+
+@inproceedings{CS:02,
+      author     = "Michael Col{\'o}n and Henny Sipma",
+      title      = "Practical Methods for Proving Program Termination",
+      pages      = "442--454",
+      booktitle  = "14th International Conference on Computer Aided
+              	   Verification (CAV)",
+      series     = "Lecture Notes in Computer Science",
+      volume     = 2404,
+      publisher  = "Springer",
+      year       = 2002}
+
+@inproceedings{Cousot05,
+      author    = "Patrick Cousot",
+	  title     = "Proving program invariance and termination by parametric abstraction, Lagrangian relaxation, and semidefinite programming",
+	  booktitle = "6th International Conference on Verification, Model Checking and Abstract Interpretation ({VMCAI} '05)",
+	  volume    = 3385,
+      series    = "Lecture Notes in Computer Science",
+	  pages     = "1-–24",
+	  location  = Paris,
+	  year      = 2005,
+	  publisher = "Springer",
+	  doi = {10.1007/978-3-540-30579-8\_1},
+}
+
+@inproceedings{FV:09,
+      author    = "Seth Fogarty and Moshe Y. Vardi",
+      title      = "B{\"u}chi Complementation and {Size-Change Termination}",
+      booktitle  = "Proceedings of the 15th Intl. Conference on Tools and Algorithms for the
+  Construction and Analysis of Systems ({TACAS})",
+      year       = 2009,
+      pages      = "16--30",
+      series     = "Lecture Notes in Computer Science",
+      volume     = 5505,
+      publisher  = "Springer"
+}
+
+@article{Gasarch15a,
+  author    = {William I. Gasarch},
+  title     = {Proving Programs Terminate Using Well-Founded Orderings, Ramsey's
+               Theorem, and Matrices},
+  journal   = {Advances in Computers},
+  volume    = {97},
+  pages     = {147--200},
+  year      = {2015},
+  url       = {http://dx.doi.org/10.1016/bs.adcom.2014.12.002},
+  doi       = {10.1016/bs.adcom.2014.12.002},
+  timestamp = {Mon, 09 Mar 2015 10:29:45 +0100},
+  biburl    = {http://dblp.uni-trier.de/rec/bib/journals/ac/Gasarch15a},
+  bibsource = {dblp computer science bibliography, http://dblp.org}
+}
+
+@inproceedings{G:95,
+    author      = "J{\"u}rgen Giesl",
+    title       = "Termination Analysis for Functional Programs Using Term
+                   Orderings",
+    year        = 1995,
+    booktitle =    "Proc.\ 2nd Int'l Static Analysis Symposium (SAS),
+                   Glasgow, Scotland",
+    editor =       "Alan Mycroft",
+    publisher =    "Springer-Verlag",
+    series =       "Lecture Notes in Computer Science",
+    volume =       "983",
+    pages =        "154--171",
+    month =        sep}
+
+@incollection{GWB:98,
+    author      = "J{\"u}rgen Giesl and Christoph Walter and J{\"}urgen Brauburger",
+    title       = "Termination  Analysis for Functional Programs",
+    pages       = "135-164",
+    editor      = "W. Bibel and P.H. Schmitt",
+    chapter     = 6,
+    booktitle   = "Automated Deduction. A basis for applications. Vol. III",
+    publisher   = "Kluwer Academic Publishers",
+    address     = "The Netherlands",
+    year        = 1998}
+
+@inproceedings{HJP:2010,
+    author      = "Matthias Heizmann and Neil D. Jones and Andreas Podelski",
+    title       = "Size-Change Termination and Transition Invariants",
+    year        = 2010,
+    booktitle =    "Proc.\ 17th Int'l Static Analysis Symposium (SAS),
+                   Perpignan, France",
+    editor =       "Radhia Cousot and Matthieu Martel",
+    publisher =    "Springer-Verlag",
+    series =       "Lecture Notes in Computer Science",
+    volume =       "6337",
+    pages =        "22--50"}
+
+@Article{Katz:1975:CLT,
+  author =	"Shmuel M. Katz and Zohar Manna",
+  month =	dec,
+  year = 	"1975",
+  title =	"A closer look at termination",
+  journal =	"Acta Informatica",
+  volume =	"5",
+  number =	"4",
+  pages =	"333--352",
+}
+
+@article{MS:08,
+  author    = {Fr{\'e}d{\'e}ric Mesnard and Alexander Serebrenik},
+  title     = {Recurrence with affine level mappings is {P}-time decidable for {CLP(R)}},
+  journal   = {TPLP},
+  volume    = {8},
+  number    = {1},
+  year      = {2008},
+  pages     = {111-119},
+  doi       = {10.1017/S1471068407003122},
+  bibsource = {DBLP, http://dblp.uni-trier.de}
+}
+
+@article{JYM:08,
+    author      = "Jean-Yves Moyen",
+    title       = "Resource Control Graphs",
+    JOURNAL    = "{ACM} Transactions on Computational Logic",
+    volume     = 10,
+    number    = 4,
+    year	= 2009}
+
+@InProceedings{krauss07,
+  AUTHOR       = {Alexander Krauss},
+  YEAR         = {2007},
+  TITLE        = {Certified Size-Change Termination},
+  booktitle    = "11th International Conference on Automated Deduction (CADE)",
+  series	   = {LNAI},
+  editor       = {Frank Pfenning},
+  publisher    = {Springer-Verlag},
+  volume       = {4603},
+  pages        = {460--475},
+  month        = {July},
+  keywords     = {termination, program verification},
+    URL        = "http://dx.doi.org/10.1007/978-3-540-73595-3_34"
+}
+
+@unpublished{KraussHeller09,
+      author     = "Alexander Krauss and Armin Heller",
+      title      = "A Mechanized Proof Reconstruction for {SCNP} Termination",
+      note  = "Presented in the Tenth International Workshop on
+Termination WST'09, Leipzig",
+      year       = 2009,
+      summary    = "Ben-Amram and Codish described SCNP, a subclass of the
+size-change termination criterion SCT, which permits efficient certificate
+checking. Termination problems in this class have a global ranking
+function of a certain form, which can be found using SAT solving. This
+note describes an automated proof reconstruction for this certificate
+scheme, implemented in the theorem prover Isabelle/HOL."
+}
+
+@phdthesis{Le:99,
+    author      = "Chin Soon Lee",
+    title       = "Program termination analysis and termination of offline
+		    partial evaluation",
+    school      = "{U}niversity of {W}estern {A}ustralia",
+    month = "August",
+    year = "2002",
+    url = "http://repository.readscheme.org/ftp/papers/topps/D-475.ps.gz",
+    url = "http://repository.readscheme.org/ftp/papers/topps/D-475.pdf"
+}
+
+@InProceedings{KobayashiSngiorgi08,
+  title =	"A Hybrid Type System for Lock-Freedom of Mobile Processes",
+  author =	"Naoki Kobayashi and Davide Sangiorgi",
+  bibdate =	"2008-07-08",
+  bibsource =	"DBLP,
+http://dblp.uni-trier.de/db/conf/cav/cav2008.html#KobayashiS08",
+  booktitle =	"Computer Aided Verification, 20th International
+		 Conference, {CAV} 2008, Proceedings",
+  publisher =	"Springer",
+  year = 	"2008",
+  volume =	"5123",
+  editor =	"Aarti Gupta and Sharad Malik",
+  ISBN = 	"978-3-540-70543-7",
+  pages =	"80--93",
+  series =	"Lecture Notes in Computer Science",
+  URL =  	"http://dx.doi.org/10.1007/978-3-540-70545-1_10",
+}
+
+@article{Lee:ranking,
+    author      = "Chin Soon Lee",
+    title       = "Ranking Functions for Size-Change Termination",
+    journal     = "{ACM} Transactions on Programming Languages and Systems",
+    number =	"3",
+    volume =	"31",
+	month =	apr,
+    doi =  	"http://doi.acm.org/10.1145/1498926.1498928",
+    year        = 2009,
+}
+
+@InProceedings{leejonesbenamram01,
+  AUTHOR       = {Lee, Chin Soon and Jones, Neil D. and Ben-Amram, Amir M.},
+  YEAR         = {2001},
+  TITLE        = {The Size-Change Principle for Program Termination},
+  booktitle  = "Proceedings of the Twenty-Eigth {ACM} Symposium on Principles
+                of Programming Languages, January 2001",
+  editor       = {},
+  publisher    = {ACM press},
+  volume       = {28},
+  pages        = {81--92},
+  month       = {January},
+  doi            = {10.1145/360204.360210},
+  keywords     = {termination, program analysis, lexical order, pspace hardness},
+}
+
+@inproceedings{ADFG:2010,
+  title =	"Multi-dimensional Rankings, Program   Termination, and Complexity Bounds of Flowchart Programs",
+  author =	"Christophe Alias and Alain Darte and Paul Feautrier and Laure Gonnord",
+  year =        "2010",
+  booktitle   = "Static Analysis, Proceedings of the 17th International Symposium, Perpignan, France",
+  subject =	"static analysis; termination proof; multidimensional
+		 affine ranking functions; worst-case time complexity estimation",
+  publisher = {Springer},
+  series    = {Lecture Notes in Computer Science},
+  volume    = {6337},
+  editor    = {Radhia Cousot and Matthieu Martel},
+  pages     = {117-133},
+  ee        = {http://dx.doi.org/10.1007/978-3-642-15769-1_8},
+  doi       = {10.1007/978-3-642-15769-1\_8}
+  }
+
+@misc{ADFG:web,
+  title =	"{WTC} Toolsuite Benchmarks",
+  author =	"Compsys Team, {LIP}",
+  month =   {September},
+  year =        "2010",
+  howpublished   = "\url{http://www.ens-lyon.fr/LIP/COMPSYS/Tools/Ranking/}",
+}
+
+@techreport{inria-ADFGQ:09,
+  title =	"Program Termination and Worst Time Complexity with
+		 Multi-Dimensional Affine Ranking Functions",
+  author =	"Christophe Alias and Alain Darte and Paul Feautrier
+		 and Laure Gonnord and Cl{\'e}ment Quinson",
+  institution =	"INRIA",
+  year = 	"2009",
+  summary =	"A ranking function is a function from program states to a
+		 well-founded set, which strictly decreases at each
+		 program step. We give an
+		 efficient algorithm for the automatic generation of
+		 multi-dimensional affine nonnegative ranking functions.
+		 Our algorithm is based on generation of invariants
+		(by abstract interpretation) and an adaptation of
+		 multi-dimensional affine scheduling (from
+		 automatic parallelization). We prove the
+		 completeness of our technique with respect to its input
+		 and the class of rankings we consider. Finally, 
+		 by computing the range of
+		 the ranking function, we obtain an upper bound on
+		 computational complexity of the source program.
+		 This estimate is a polynomial. The method is tested on a large
+		 collection of test cases from the literature.",
+  bibsource =	"OAI-PMH server at hal.archives-ouvertes.fr",
+  identifier =	"HAL:inria-00434037, version 1",
+  language =	"EN",
+  oai =  	"oai:hal.archives-ouvertes.fr:inria-00434037_v1",
+  subject =	"[INFO:INFO_ES] Computer Science/Embedded Systems;
+		 static analysis; termination proof; multidimensional
+		 affine ranking functions; worst-case time complexity
+		 estimation",
+  URL =  	"HAL:http://hal.archives-ouvertes.fr/inria-00434037/en/;
+http://hal.archives-ouvertes.fr/docs/00/43/40/37/PDF/RR-7037.pdf",
+}
+
+@inproceedings{AndersonKhoo:aplas03,
+  title     = {Affine-Based Size-Change Termination},
+  author    = {Hugh Anderson and Siau-Cheng Khoo},
+  booktitle = {Proceedings of the First Asian Symposium on
+               Programming Languages and Systems, APLAS 2003, Beijing, China},
+  editor    = {Atsushi Ohori},
+  publisher = {Springer},
+  series    = {Lecture Notes in Computer Science},
+  volume    = {2895},
+  year      = {2003}, 
+  pages     = {122--140},
+  isbn      = {3-540-20536-5}
+}
+
+@unpublished{ABA:sct11,
+    author      = "Amir M. Ben-Amram",
+    title       = "{SCT-1-1} $\in$ {PTIME}",
+    note	= "unpublished note",
+    year	= 2000}
+
+@unpublished{ABA:scc-alg,
+    author      = "Amir M. Ben-Amram",
+    title       = "How to Discover Easy Cases of {SCT}",
+    note	= "unpublished note",
+    year	= 2000}
+
+@article{BL:2006,
+    author      = "Amir M. Ben-Amram and Chin Soon Lee",
+    title       = "Size-Change Analysis in Polynomial Time",
+    volume	= 29,
+    number      = 1,
+    JOURNAL    = "{ACM} Transactions on Programming Languages and Systems",
+    year	= 2007}
+
+@article{BA:delta,
+ author = {Amir M. Ben-Amram},
+ title = {Size-change termination with difference constraints},
+ journal = {ACM Trans. Program. Lang. Syst.},
+ volume = {30},
+ number = {3},
+ year = {2008},
+ issn = {0164-0925},
+ pages = {1--31},
+ doi = {http://doi.acm.org/10.1145/1353445.1353450},
+ publisher = {ACM},
+ address = {New York, NY, USA},
+ source = "ACM",
+}
+
+@article{BG:ranking,
+ author = {Andreas Blass and Yuri Gurevich},
+ title = {Program termination and well partial orderings},
+ journal = {ACM Transactions on Computational Logic},
+ volume = {9},
+ number = {3},
+ year = {2008},
+ issn = {1529-3785},
+ pages = {1--26},
+ doi = {http://doi.acm.org/10.1145/1352582.1352586},
+ publisher = {ACM},
+ address = {New York, NY, USA},
+ }
+
+@incollection {Braverman:06,
+   author = {Braverman, Mark},
+   affiliation = {Department of Computer Science, University of Toronto},
+   title = {Termination of Integer Linear Programs},
+   booktitle = {Computer Aided Verification},
+   series = {Lecture Notes in Computer Science},
+   editor = {Ball, Thomas and Jones, Robert},
+   publisher = {Springer Berlin / Heidelberg},
+   pages = {372--385},
+   volume = {4144},
+   url = {http://dx.doi.org/10.1007/11817963_34},
+   note = {10.1007/11817963_34},
+   abstract = {We show that termination of deterministic linear loops is decidable over the integers in the homogeneous case,
+   and over the rationals in the general case.  Our results extend the work of Tiwari [Tiw04].},
+   year = {2006}
+}
+ 
+@InProceedings{CPR05,
+  title =	"Abstraction Refinement for Termination",
+  author =	"Byron Cook and Andreas Podelski and Andrey Rybalchenko",
+  year = 	"2005",
+  bibsource =	"DBLP,
+http://dblp.uni-trier.de/db/conf/sas/sas2005.html#CookPR05",
+    booktitle    = "Static Analysis, Proceedings of the 12th International
+                    Symposium, {SAS} '05, {L}ondon, {UK}, {S}ep 7--9, 2005",
+  pages =	"87--101",
+  URL =  	"http://dx.doi.org/10.1007/11547662_8",
+}
+
+@InProceedings{CPR06,
+  note =	"Terminator",
+  title =	"Termination proofs for systems code",
+  author =	"Byron Cook and Andreas Podelski and Andrey Rybalchenko",
+  bibdate =	"2006-07-17",
+  bibsource =	"DBLP, http://dblp.uni-trier.de/db/conf/pldi/pldi2006.html#CookPR06",
+  booktitle =	"Proceedings of the {ACM} {SIGPLAN} 2006 Conference on
+		 Programming Language Design and Implementation (PLDI), Ottawa, Canada",
+  publisher =	"ACM",
+  year = 	"2006",
+  editor =	"Michael I. Schwartzbach and Thomas Ball",
+  ISBN = 	"1-59593-320-4",
+  pages =	"415--426",
+  URL =  	"http://doi.acm.org/10.1145/1133981.1134029",
+}
+
+@InProceedings{cav-CPR06,
+  title =	"Terminator: Beyond Safety",
+  author =	"Byron Cook and Andreas Podelski and Andrey Rybalchenko",
+  bibdate =	"2006-08-21",
+  bibsource =	"DBLP,
+  http://dblp.uni-trier.de/db/conf/cav/cav2006.html#CookPR06",
+  booktitle =	"Computer Aided Verification, 18th International
+  		 Conference, {CAV} 2006, Seattle, {WA}, {USA}, August 2006",
+  publisher =	"Springer",
+  year = 	"2006",
+  volume =	"4144",
+  editor =	"Thomas Ball and Robert B. Jones",
+  ISBN = 	"3-540-37406-X",
+  pages =	"415--418",
+  series =	"Lecture Notes in Computer Science",
+  URL =
+    "http://dx.doi.org/10.1007/11817963_37",
+}
+
+@inproceedings{JB:04,
+  title     = {Termination analysis of the untyped lambda calculus},
+  author    = {Jones, N. D. and Bohr, N.},
+  booktitle = {Proceedings of the 15th International Conf. on Rewriting
+  Techniques and Applications, {RTA}'04},
+  publisher = {Springer},
+  series    = {Lecture Notes in Computer Science},
+  volume    = {3091},
+  year      = 2004, 
+  pages     = {1--23}
+}
+
+@incollection {KSTW:2010,
+   author = {Kroening, Daniel and Sharygina, Natasha and Tsitovich, Aliaksei and Wintersteiger, Christoph},
+   affiliation = {Oxford University Computing Laboratory UK},
+   title = {Termination Analysis with Compositional Transition Invariants},
+   booktitle = {Computer Aided Verification},
+   series = {Lecture Notes in Computer Science},
+   editor = {Touili, Tayssir and Cook, Byron and Jackson, Paul},
+   publisher = {Springer Berlin / Heidelberg},
+   isbn = {978-3-642-14294-9},
+   keyword = {Computer Science},
+   pages = {89-103},
+   volume = {6174},
+   url = {http://dx.doi.org/10.1007/978-3-642-14295-6_9},
+   summary = {Modern termination provers rely on a safety checker to construct disjunctively well-founded transition 
+   invariants. This safety check is known to be the bottleneck of the procedure. We present an alternative algorithm 
+   that uses a light-weight check based on transitivity of ranking relations to prove program termination. 
+   We provide an experimental evaluation over a set of 87 Windows drivers, and demonstrate that our algorithm
+   is able to outperform known approaches by multiple orders of magnitude.},
+   year = {2010}
+}
+
+@inproceedings{MT:09,
+      author    = "Panagiotis Manolios and Aaron Turon",
+      title      = "{All-Termination(T)}",
+      booktitle  = "Proceedings of the 15th Intl. Conference on Tools and Algorithms for the
+  Construction and Analysis of Systems ({TACAS})",
+      year       = 2009,
+      pages      = "398--412",
+      series     = "Lecture Notes in Computer Science",
+      volume     = 5505,
+      publisher  = "Springer"
+}
+
+@InProceedings{MV-icse06,
+  author = {Panagiotis Manolios and Daron Vroon},
+  title = {Integrating Static Analysis and General-Purpose Theorem Proving
+	  for Termination Analysis},
+  booktitle = {Proceedings of ICSE'06: International Conference on Software
+	  Engineering},
+  year = 2006,
+  publisher = {ACM},
+  pages = {873--876}
+}
+
+@InProceedings{MV-cav06,
+  author = {Panagiotis Manolios and Daron Vroon},
+  title  = {Termination Analysis with Calling Context Graphs},
+  booktitle = {Proceedings,
+	  Computer Aided Verification, 18th International Conference,
+	  {CAV} 2006, {S}eattle, {WA}, {USA}},
+  year = 2006,
+  publisher = {Springer-Verlag},
+  series = {LNCS},
+  volume = 4144,
+  isbn = {978-3-540-37406-0},
+  pages = {401--414}
+}
+
+
+@InProceedings{PW-HSCC06,
+  author = {Andreas Podelski and Silke Wagner},
+  title = {Model Checking of Hybrid Systems: From Reachability towards 
+Stability},
+  booktitle = {Proceedings of HSCC'06: Hybrid Systems: Computation and 
+Control},
+  year = 2006,
+  editor = {Joao P. Hespanha and Ashish Tiwari},
+  volume = 3927,
+  series = {LNCS},
+  publisher = {Springer-Verlag},
+  pages = {507-521}
+}
+
+@InProceedings{PR-TACAS05,
+  author = 	 {Andreas Podelski and Andrey Rybalchenko},
+  title = 	 {Fairness and Well-Foundedness},
+  booktitle = 	 {Proceedings of TACAS'05: Tools and Algorithms for the
+Construction and Analysis of Systems},
+  year =	 2005,
+  editor =	 {Nicolas Halbwachs and Lenore Zuck},
+  volume =	 2280,
+  series =	 {LNCS},
+  isbn      = {3-540-43419-4},
+  publisher =	 {Springer-Verlag},
+  pages =	 {1--15},
+}
+
+@inProceedings{PR2007armc,
+  title={{ARMC}: the logical choice for software model checking with abstraction refinement},
+  author={Podelski, Andreas and Rybalchenko, Andrey},
+  booktitle={Practical Aspects of Declarative Languages},
+  pages={245--259},
+  year={2007},
+  volume =	 4354,
+  series =	 {LNCS},
+  publisher={Springer},
+  isbn = {978-3-540-69608-7},
+  doi = "10.1007/978-3-540-69611-7\_16"
+}
+
+@InProceedings{PSW-ESOP05,
+  author =	 {Andreas Podelski and Ina Schaefer and Silke Wagner},
+  title =	 {Summaries for Total Correctness of Recursive Programs},
+  editor =	 {S. Sagiv},
+  volume =	 "1576",
+  series =	 "LNCS",
+  booktitle =	 "ESOP'05: European Symposium on Programming",
+  year =	 2005,
+  publisher =	 "Springer-Verlag",
+  pages =	 {1-15}
+}
+
+
+@InProceedings{PR-POPL05-confver,
+  author =	 {Andreas Podelski and Andrey Rybalchenko},
+  title =	 {Transition Predicate Abstraction and Fair Termination},
+  booktitle =	 {Proceedings of POPL'05: Principles of Programming
+                  Languages},
+  year =	 2005,
+  editor =	 {Martin Abadi},
+  cmonth =	 {January},
+  organization = {ACM},
+  publisher =	 {ACM Press},
+  pages =	 {1--11}
+}
+
+@article{PR-POPL05,
+  author =	 {Andreas Podelski and Andrey Rybalchenko},
+  title =	 {Transition Predicate Abstraction and Fair Termination},
+  publisher =	 {ACM Press},
+    journal     = "ACM Transactions on Programming Languages and Systems
+(TOPLAS)",
+    volume      = "29",
+    number      = "3",
+    year        = 2007,
+    doi = {http://doi.acm.org/10.1145/1232420.1232422},
+}
+
+
+
+@InProceedings{PR-LICS04,
+  author = 	 {Andreas Podelski and Andrey Rybalchenko},
+  title = 	 {Transition Invariants},
+  booktitle = 	 {LICS'04: Logic in Computer Science},
+  pages =	 {32--41},
+  year =	 2004,
+  caddress = 	 {Turku, Finland},
+  cmonth = 	 {July 13-17},
+  editor =	 {Harald Ganzinger},
+  publisher =	 {IEEE Computer Society},
+  isbn      = {0-7695-2192-4}
+}
+
+@InProceedings{PR:04,
+  author = 	 {Andreas Podelski and Andrey Rybalchenko},
+  title = 	 {A Complete Method for Synthesis of Linear Ranking
+Functions},
+  booktitle = 	 {VMCAI~2003: Verification, Model Checking, and Abstract
+Interpretation},
+  pages =	 {239-251},
+  year =	 2004,
+  editor =	 {Bernhard Steffen and Giorgio Levi},
+  volume =	 2937,
+  series =	 {LNCS},
+  publisher =	 {Springer},
+  isbn      = {3-540-20803-8}
+}
+
+@article{SpotoMP09,
+ author = {Spoto, Fausto and Mesnard, Fred and Payet, \'{E}tienne},
+ title = {A termination analyzer for {Java} bytecode based on path-length},
+ journal = {ACM Trans. Program. Lang. Syst.},
+ volume = {32},
+ number = {3},
+ year = {2010},
+ issn = {0164-0925},
+ pages = {1--70},
+ doi = {http://doi.acm.org/10.1145/1709093.1709095},
+ publisher = {ACM},
+ address = {New York, NY, USA},
+ keywords = {Julia}
+}
+
+@InProceedings{SereniJones:05:hot,
+AUTHOR       = {Damien Sereni and Neil D. Jones},
+YEAR         = {2005},
+TITLE        = {Termination Analysis of Higher-Order Functional Programs},
+BOOKTITLE    = {Proceedings of the Third Asian Symposium on
+Programming Languages and Systems (APLAS 2005)},
+volume       = {3780},
+pages        = {281--297},
+series       = {Lecture Notes in Computer Science},
+publisher    = {Springer-Verlag}, 
+summary      = {Techniques  for size-change termination of the pure
+untyped lambda-calculus (RTA 2004) are unified and extended
+significantly, to yield a termination analyser for higher-order,
+call-by-value programs as in ML's purely functional core or similar
+functional languages. The analyser has been proven correct, and
+implemented for a substantial subset of OCaml.},
+SEMNO        = {D-540},
+PUF          = {Artikel i proceedings (med censur)},
+ID           = {KonR}
+}
+
+@techreport{ArielSnir,
+  title =	"Termination and Ranking Function Generation for Monotonicity Constraints Systems",
+  author =	"Ariel Snir",
+  institution =	"Tel-Aviv Academic College",
+  year = 	"2010",
+  summary =	"A ranking function is a function from program states to a
+		 well-founded set, which strictly decreases at each
+		 program step. We implemented in Java(tm)
+		 an algorithm for the automatic generation of
+		 piecewise-lexicographic ranking functions, given
+		 an abstract program in the language of Monotonicity
+		 Constraints.
+		 The algorithm is based on (Ben-Amram, 2010). We describe the
+		 algorithm, the input forms and the graphical and textual output
+		 generated by the program.
+		 Several examples are given and the performance of the system is briefly discussed.",
+  language =	"EN",
+  subject =	"static analysis; termination proof; glocal ranking functions; monotonicity constraints",
+  URL =  	"http://www2.mta.ac.il/~amirben/projects/MCRF.pdf",
+}
+
+@incollection {Tiwari:04,
+   author = {Tiwari, Ashish},
+   affiliation = {SRI International, 333 Ravenswood Ave, Menlo Park, CA, USA},
+   title = {Termination of Linear Programs},
+   booktitle = {Computer Aided Verification},
+   series = {Lecture Notes in Computer Science},
+   editor = {Alur, Rajeev and Peled, Doron},
+   publisher = {Springer Berlin / Heidelberg},
+   pages = {387--390},
+   volume = {3114},
+   url = {http://dx.doi.org/10.1007/978-3-540-27813-9_6},
+   abstract = {We show that termination of a class of linear loop programs is decidable.},
+   year = {2004}
+}
+
+%%%	computability
+
+%superseded by following one
+@inproceedings{BGM12,
+  author    = {Amir M. Ben-Amram and
+               Samir Genaim and
+               Abu Naser Masud},
+  title     = {On the Termination of Integer Loops},
+  editor    = {Viktor Kuncak and
+               Andrey Rybalchenko},
+  booktitle = {Verification, Model Checking, and Abstract Interpretation,
+               13th International Conference, VMCAI 2012},
+  year      = {2012},
+  pages     = {72--87},
+  ee        = {http://dx.doi.org/10.1007/978-3-642-27940-9_6},
+  publisher = {Springer},
+  series    = {Lecture Notes in Computer Science},
+  volume    = {7148},
+  isbn      = {978-3-642-27939-3},
+  bibsource = {DBLP, http://dblp.uni-trier.de}
+}
+
+@article{Ben-AmramGM:toplas2012,
+  author    = {Amir M. Ben-Amram and Samir Genaim and Abu Naser Masud},
+  title     = {On the Termination of Integer Loops},
+  journal   = {ACM Trans. Program. Lang. Syst.},
+  year      = {2012},
+  volume = {34},
+  number = {4},
+  month = dec,
+ issn = {0164-0925},
+ pages = {16:1--16:24},
+ articleno = {16},
+ numpages = {24},
+ url = {http://doi.acm.org/10.1145/2400676.2400679},
+ doi = {10.1145/2400676.2400679},
+ acmid = {2400679},
+ publisher = {ACM},
+ address = {New York, NY, USA},
+ keywords = {Integer loops, linear constraints, termination},
+}
+
+
+@book{Pe:67,
+      author     = "R. P\'{e}ter",
+      title      = "Recursive Functions",
+      publisher  = "{A}cademic {P}ress",
+      year       = 1967}
+
+
+@article{Jo:99,
+    author      = "Neil D. Jones",
+    title       = "The Expressive Power of Higher-order Types, or life
+    without CONS",
+    journal     = "Journal of Functional Programming",
+    pages       = "55--94",
+    volume      = "11",
+    number      = "1",
+    month       = "January",
+    year        = 2001}
+
+@InCollection{Ben-Amram:2003:SCT,
+  AUTHOR     = {Amir M. Ben-Amram},
+  YEAR       = {2002},
+  TITLE      = {General Size-Change Termination and Lexicographic Descent},
+  EDITOR = {Torben Mogensen and David Schmidt and I. Hal Sudborough},
+  BOOKTITLE = {The Essence of Computation:
+             Complexity, Analysis, Transformation.
+             Essays Dedicated to Neil D. Jones},
+  PUBLISHER = {Springer-Verlag},
+  SERIES = {Lecture Notes in Computer Science},
+  volume     = {2566},
+  pages      = {3--17},
+  keywords   = {SCT, size-change termination},
+  summary    = {The paper confirms a conjecture of Neil Jones, proving that
+two classes of programs are equivalent in their computational power:
+programs that satisfy the Size-Change Termination
+condition and programs satisfying the simpler Lexical Descent condition.},
+}
+
+@article{Ben-Amram:ranking,
+    author      = "Amir M. Ben-Amram",
+    title           = "A Complexity Tradeoff in ranking-Function Termination Proofs",
+    volume     = "46",
+    number    = 1,
+    pages      = "57--72",
+    journal      ={Acta Informatica},
+    month     = feb,
+    year        = 2009
+}
+
+@inproceedings{Urban2013,
+   author={Urban, Caterina},
+   title={The Abstract Domain of Segmented Ranking Functions},
+   year={2013},
+   booktitle={Static Analysis, 20th International Symposium, SAS 2013, Proceedings},
+   pagespages={43-62},
+   isbn={978-3-642-38855-2},
+   volume={7935},
+   series={Lecture Notes in Computer Science},
+   editor={Logozzo, Francesco and F?hndrich, Manuel},
+   doi={10.1007/978-3-642-38856-9\_5},
+   url={http://dx.doi.org/10.1007/978-3-642-38856-9\_5},
+   publisher={Springer},
+}
+    
+
+%%%	Semantics
+
+@inproceedings{AA:99,
+      author     = "Andreas Abel and Thorsten Altenkirch",
+      title      = "A Semantical Analysis of Structural Recursion",
+      booktitle  = "Abstracts of the Fourth International Workshop on
+Termination WST'99",
+      year       = 1999,
+      editor     = "",
+      pages      = "24--25",
+      month      = "May",
+      publisher  = "unpublished"
+}
+
+
+%%%	Abstract Interpretation 
+
+@article{BagnaraEtAl-SAS03,
+ author = {Roberto Bagnara and Patricia M. Hill and Elisa Ricci and Enea Zaffanella},
+ title = {Precise widening operators for convex polyhedra},
+ journal = {Sci. Comput. Program.},
+ volume = {58},
+ number = {1-2},
+ year = {2005},
+ issn = {0167-6423},
+ pages = {28--56},
+ doi = {http://dx.doi.org/10.1016/j.scico.2005.02.003},
+ publisher = {Elsevier North-Holland, Inc.},
+ address = {Amsterdam, The Netherlands, The Netherlands},
+ }
+
+@InProceedings{CousotCousot76a,
+  author =	"P{.} Cousot and R{.} Cousot",
+  title =	"Static determination of dynamic properties of programs",
+  pages =	"106--130",
+  booktitle =	"Proceedings of the Second International Symposium on Programming",
+  publisher =	"Dunod, Paris, France",
+  summary  =   "interval analysis",
+  year = 	"1976",
+}
+
+@InProceedings{CousotCousot77,
+  author =	"Patrick Cousot and Radhia Cousot",
+  title =	"Abstract Interpretation: {A} Unified Lattice Model for
+		 Static Analysis of Programs by Construction or Approximation of Fixpoints",
+  booktitle =	"Fourth ACM Symposium on Principles of Programming Language (POPL), Los Angeles",
+  pages =	"238--252",
+  month =	jan,
+  year = 	"1977",
+  publisher =	"ACM Press, New York",
+}
+
+@incollection{Co:81,
+    author      = "Patrick Cousot",
+    title       = "Semantic Foundations of Program Analysis",
+    pages       = "303--342",
+    editor      = "S.S. Muchnick and N.D. Jones",
+    chapter     = 10,
+    booktitle   = "Program Flow Analysis: Theory and Applications",
+    publisher   = "{P}rentice-{H}all, {I}nc",
+    address     = "{E}nglewood {C}liffs, {N}ew {J}ersey",
+    year        = 1981
+}
+
+@Article{Cousot:1992a,
+  title =	"Abstract Interpretation Frameworks",
+  author =	"Patrick Cousot and Radhia Cousot",
+  pages =	"511--547",
+  journal =	"Journal of Logic and Computation",
+  year = 	"1992",
+  month =	aug,
+  volume =	"2",
+  number =	"4"
+}
+
+@InProceedings{CousotHalbwachs:1978,
+  author =	"Patrick Cousot and Nicholas Halbwachs",
+  title =	"Automatic Discovery of Linear Restraints Among Variables of a Program",
+  booktitle =	"Conference Record of the Fifth annual {ACM} Symposium
+		 on Principles of Programming Languages",
+  organization = "ACM",
+  publisher =	"ACM",
+  month =	jan,
+  year = 	"1978",
+  pages =	"84--96",
+  doi =     "10.1145/512760.512770",
+}
+
+
+@article{Mine-octagons,
+   author = {Min\'e, Antoine},
+   affiliation = {\'Ecole Normale Sup\'erieure D\'epartement d’Informatique, Paris France},
+   title = {The octagon abstract domain},
+   journal = {Higher-Order and Symbolic Computation},
+   publisher = {Springer Netherlands},
+   issn = {1388-3690},
+   keyword = {Computer Science},
+   pages = {31-100},
+   volume = {19},
+   issue = {1},
+   url = {http://dx.doi.org/10.1007/s10990-006-8609-1},
+   note = {10.1007/s10990-006-8609-1},
+   year = {2006}
+}
+
+@article{rival2007trace,
+  title={The trace Partitioning Abstract Domain},
+  author={Rival, Xavier and Mauborgne, Laurent},
+  journal={ACM Transactions on Programming Languages and Systems (TOPLAS)},
+  volume={29},
+  number={5},
+  pages={26},
+  year={2007},
+  publisher={ACM},
+  doi = {10.1145/1275497.1275501}
+}
+
+@inproceedings{Simon-King-Howe:03,
+   author = {Simon, Axel and King, Andy and Howe, Jacob},
+   affiliation = {University of Kent Computing Laboratory Canterbury UK},
+   title = {Two Variables per Linear Inequality as an Abstract Domain},
+   booktitle = {Logic Based Program Synthesis and Transformation},
+   series = {Lecture Notes in Computer Science},
+   editor = {Leuschel, Michael},
+   publisher = {Springer Berlin / Heidelberg},
+   isbn = {978-3-540-40438-5},
+   keyword = {Computer Science},
+   pages = {955-955},
+   volume = {2664},
+   url = {http://dx.doi.org/10.1007/3-540-45013-0_7},
+   note = {10.1007/3-540-45013-0_7},
+   summary = {This paper explores the abstract domain of conjunctions of linear inequalities where each inequality 
+   contains at most two variables — a domain that is richer than intervals and more tractable than general
+   polyhedra. We present a complete suite of efficient domain operations.},
+   year = {2003}
+}
+
+%%%	Combinatorics, set theory etc.
+
+@book{Schaum:sets,
+      author     = "Seymour Lipschutzþ",
+      title      = "Schaum's outline of theory and problems of set theory and related topics",
+      publisher  = "{McGraw-Hill}",
+      year       = 1998,
+      ISBN 		 = 0070381593
+}
+	
+
+@article{Ch:72,
+    author      = "V. Chv{\'a}tal",
+    title       = "Monochromatic paths in edge-colored graphs",
+    journal     = "Journal of Combinatorial Theory, Series B",
+    pages       = "69--70",
+    volume      = "13",
+    number      = "1",
+    month       = "august",
+    year        = 1972,
+    doi		= "doi:10.1016/0095-8956(72)90009-3"
+}
+
+@inproceedings{Ra:30,
+      author     = "Frank P. Ramsey",
+      title      = "On a Problem of Formal Logic",
+      booktitle  = "Proceedings of the London Mathematical Society",
+      year       = 1930,
+      editor     = "",
+      pages      = "264--286",
+      month      = "Dec",
+      publisher  = "The {London Mathematical Society}"
+}
+
+@book{Graham:81,
+      author     = "Ronald Lewis Graham",
+      title      = "Rudiments of Ramsey Theory",
+      publisher  = "{American Mathematical Society}",
+      year       = 1981,
+      ISBN 		 = 0821816969
+}
+      
+@misc{Sloane,
+	author 	= "N. J. A. Sloane",
+	title	= "The On-Line Encyclopedia of Integer Sequences",
+	howpublished = "Published electronically at \url{www.research.att.com/~njas/sequences/}"
+}	
+
+@book{vLW:92,
+      author     = "J. H. van Lint and R. M. Wilson",
+      title      = "A Course in {Combinatorics}",
+      publisher  = "{C}ambridge {U}niversity Press",
+      year       = 1992}
+
+
+%%%	13.	static {Shape, interval etc.} analysis
+
+@InProceedings{BenoyKing:96,
+  month =	aug,
+  year = 	"1997",
+  pages =	"204--223",
+  title =	"Inferring Argument Size Relationships with {CLP}({R})",
+  author =	"Florence Benoy and Andy King",
+  keywords = "termination, logic programming, abstract interpretation",
+  URL =  	"http://www.cs.kent.ac.uk/pubs/1997/510",
+  booktitle = "Logic Program Synthesis and Transformation (Proceedings)",
+  publisher = "Springer-Verlag",
+  editor =	"John Gallagher",
+  volume =	"1207",
+  series =	"Lecture Notes in Computer Science",
+}
+
+@inproceedings{ChinKhooXu:03,
+ author = {Wei-Ngan Chin and Siau-Cheng Khoo and Dana N. Xu},
+ title = {Extending sized type with collection analysis},
+ booktitle = {PEPM '03: Proceedings of the 2003 ACM SIGPLAN workshop on
+Partial evaluation and semantics-based program manipulation},
+ year = {2003},
+ isbn = {1-58113-667-6},
+ pages = {75--84},
+ location = {San Diego, California, USA},
+ doi = {http://doi.acm.org/10.1145/777388.777397},
+ publisher = {ACM Press},
+ address = {New York, NY, USA},
+ }
+
+@inproceedings{gurfinkel:sas2010,
+  title={{BOXES}: a symbolic abstract domain of boxes},
+  author={Gurfinkel, Arie and Chaki, Sagar},
+  booktitle={Static Analysis, 17th International Symposium, {SAS}
+		 2010, Perpignan, France, Proceedings},
+  pages={287--303},
+  series =	"Lecture Notes in Computer Science",
+  volume = "6337",
+  editor = {Cousot, R. and Martel, M.},
+  doi = {http://dx.doi.org/10.1007/978-3-642-15769-1_18},
+  year={2011},
+  publisher={Springer}
+}
+ 
+@InProceedings{Lev-AmiIS:06,
+  title =	"Abstraction for Shape Analysis with Fast and Precise
+		 Transformers",
+  author =	"Tal Lev-Ami and Neil Immerman and Shmuel Sagiv",
+  bibdate =	"2006-08-21",
+  bibsource =	"DBLP,
+		 http://dblp.uni-trier.de/db/conf/cav/cav2006.html#Lev-AmiIS06",
+  booktitle =	"Proceedings, Computer Aided Verification, 18th International
+		 Conference, {CAV} 2006",
+  location  =    " Seattle, {WA}, {USA}",
+  month     =    august,
+  publisher =	"Springer",
+  year = 	"2006",
+  volume =	"4144",
+  editor =	"Thomas Ball and Robert B. Jones",
+  ISBN = 	"3-540-37406-X",
+  pages =	"547--561",
+  series =	"Lecture Notes in Computer Science",
+  URL =  	"http://dx.doi.org/10.1007/11817963_49"
+}
+
+@inproceedings{LLVM-paper,
+  author    = {Chris Lattner and Vikram S. Adve},
+  title     = {{LLVM:} {A} Compilation Framework for Lifelong Program Analysis {\&}
+               Transformation},
+  booktitle = {2nd {IEEE} / {ACM} International Symposium on Code Generation and
+               Optimization {(CGO} 2004), 20-24 March 2004, San Jose, CA, {USA}},
+  year      = {2004},
+  pages     = {75--88},
+  url       = {http://doi.ieeecomputersociety.org/10.1109/CGO.2004.1281665},
+  doi       = {10.1109/CGO.2004.1281665},
+  publisher = {{IEEE} Computer Society},
+  isbn      = {0-7695-2102-9},
+  bibsource = {dblp computer science bibliography, http://dblp.org}
+}
+
+@Book{Nielson-Nielson-Hankin,
+  author =	"Flemming Nielson and Hanne Riis Nielson and Chris Hankin",
+  title =	"Principles of Program Analysis",
+  publisher =	"Springer-Verlag",
+  year = 	"2005",
+  edition =	"Second printing",
+  note =	"(1st ed.~1999)",
+  URL =  	"http://www2.imm.dtu.dk/~riis/PPA/ppa.html",
+}
+
+@InProceedings{Rugina04,
+  title =	"Quantitative Shape Analysis",
+  author =	"Radu Rugina",
+  bibdate =	"2004-12-13",
+  bibsource =	"DBLP,
+http://dblp.uni-trier.de/db/conf/sas/sas2004.html#Rugina04",
+  booktitle =	"Static Analysis, 11th International Symposium, {SAS}
+		 2004, Verona, Italy, August 26-28, 2004, Proceedings",
+  publisher =	"Springer",
+  year = 	"2004",
+  volume =	"3148",
+  editor =	"Roberto Giacobazzi",
+  ISBN = 	"3-540-22791-1",
+  pages =	"228--245",
+  series =	"Lecture Notes in Computer Science",
+  URL =
+"http://springerlink.metapress.com/openurl.asp?genre=article&amp;issn=0302-9743&amp;volume=3148&amp;spage=228",
+}
+
+@inproceedings{NTStoolkit-2012,
+  author    = {Hossein Hojjat and
+               Filip Konecn{\'{y}} and
+               Florent Garnier and
+               Radu Iosif and
+               Viktor Kuncak and
+               Philipp R{\"{u}}mmer},
+  title     = {A Verification Toolkit for Numerical Transition Systems--Tool Paper},
+  booktitle = {{FM} 2012: Formal Methods - 18th International Symposium, Paris, France,
+               August 27-31, 2012. Proceedings},
+  year      = {2012},
+  pages     = {247--251},
+  series    = {Lecture Notes in Computer Science},
+  volume    = {7436},
+  publisher = {Springer},
+  editor    = {Dimitra Giannakopoulou and
+               Dominique M{\'{e}}ry},
+  url       = {http://dx.doi.org/10.1007/978-3-642-32759-9_21},
+  doi       = {10.1007/978-3-642-32759-9_21},
+  bibsource = {dblp computer science bibliography, http://dblp.org}
+}
+
+@InProceedings{WilhelmSR:00,
+  title =	"Shape Analysis",
+  author =	"Reinhard Wilhelm and Shmuel Sagiv and Thomas W. Reps",
+  bibdate =	"2002-01-03",
+  bibsource =	"DBLP,
+http://dblp.uni-trier.de/db/conf/cc/cc2000.html#WilhelmSR00",
+  booktitle =	"Compiler Construction, 9th International Conference,
+		 {CC} 2000, Held as Part of the European Joint
+		 Conferences on the Theory and Practice of Software,
+                 {ETAPS} 2000",
+ location = "{B}erlin, {G}ermany", 
+  publisher =	"Springer",
+  year = 	"2000",
+  month =       mar # "--" # apr,
+  volume =	"1781",
+  editor =	"David A. Watt",
+  ISBN = 	"3-540-67263-X",
+  pages =	"1--17",
+  series =	"Lecture Notes in Computer Science",
+  URL =
+"http://link.springer.de/link/service/series/0558/bibs/1781/17810001.htm",
+}
+
+%%% 15. Cost Analysis
+
+@article{AAGP:jar2010,
+   author = {Albert, Elvira and Arenas, Puri and Genaim, Samir and Puebla, Germ\'an},
+   affiliation = {DSIC, Complutense University of Madrid (UCM) 28040 Madrid Spain},
+   title = {Closed-Form Upper Bounds in Static Cost Analysis},
+   journal = {Journal of Automated Reasoning},
+   publisher = {Springer Netherlands},
+   issn = {0168-7433},
+   keyword = {Computer Science},
+   volume  = 46,
+   number   = 2,
+   pages    = {161--203},
+   url = {http://dx.doi.org/10.1007/s10817-010-9174-1},
+   bibsource = {Springer Link},
+   year = {2010}
+}
+
+@InProceedings{AAGP:sas08,
+  title =	"Automatic Inference of Upper Bounds for Recurrence
+		 Relations in Cost Analysis",
+  author =	"Elvira Albert and Puri Arenas and Samir Genaim and Germ{\'a}n Puebla",
+  bibdate =	"2008-08-12",
+  bibsource =	"DBLP,
+		 http://dblp.uni-trier.de/db/conf/sas/sas2008.html#AlbertAGP08",
+  booktitle =	"Static Analysis, 15th International Symposium, {SAS}
+		 2008, Valencia, Spain, Proceedings",
+  publisher =	"Springer",
+  year = 	"2008",
+  volume =	"5079",
+  editor =	"Mar{\'i}a Alpuente and Germ{\'a}n Vidal",
+  ISBN = 	"978-3-540-69163-1",
+  pages =	"221--237",
+  series =	"Lecture Notes in Computer Science",
+  URL =  	"http://dx.doi.org/10.1007/978-3-540-69166-2_15",
+}
+
+@inproceedings{AGG:2007,
+ author = {Albert, Elvira and Genaim, Samir and Gomez-Zamalloa, Miguel},
+ title = {Heap space analysis for java bytecode},
+ booktitle = {Proceedings of the 6th international symposium on Memory management,  ISMM 2007},
+ year = {2007},
+ isbn = {978-1-59593-893-0},
+ location = {Montreal, Quebec, Canada},
+ pages = {105--116},
+ numpages = {12},
+ url = {http://doi.acm.org/10.1145/1296907.1296922},
+ doi = {http://doi.acm.org/10.1145/1296907.1296922},
+ acmid = {1296922},
+ publisher = {ACM},
+ address = {New York, NY, USA},
+ keywords = {Java bytecode, heap consumption, heap space analysis, low-level languages},
+}
+
+@inproceedings{CDZ-MFCS14,
+  author    = {Thomas Colcombet and
+               Laure Daviaud and
+               Florian Zuleger},
+  title     = {Size-Change Abstraction and Max-Plus Automata},
+  booktitle = {Mathematical Foundations of Computer Science 2014 - 39th International
+               Symposium, {MFCS} 2014, Budapest, Hungary, August 25-29, 2014. Proceedings,
+               Part {I}},
+  year      = {2014},
+  pages     = {208--219},
+    editor    = {Erzs{\'{e}}bet Csuhaj{-}Varj{\'{u}} and
+               Martin Dietzfelbinger and
+               Zolt{\'{a}}n {\'{E}}sik},
+  series    = {LNCS},
+  publisher = {Springer},
+  volume    = {8634},
+  url       = {http://dx.doi.org/10.1007/978-3-662-44522-8_18},
+  doi       = {10.1007/978-3-662-44522-8_18},
+  biburl    = {http://dblp.uni-trier.de/rec/bib/conf/mfcs/ColcombetDZ14},
+  bibsource = {dblp computer science bibliography, http://dblp.org}
+}
+
+@incollection{pena2011size,
+  title={Size invariant and ranking function synthesis in a functional language},
+  author={Pe{\~n}a, Ricardo and Delgado-Mu{\~n}oz, Agustin D},
+  booktitle={Functional and Constraint Logic Programming},
+  pages={52--67},
+  year={2011},
+  publisher={Springer},
+  series = {LNCS},
+  volume = 6816,
+  doi = {10.1007/978-3-642-22531-4_4}
+}
+
+
+@inproceedings{ZGSV-sas11,
+  author    = {Florian Zuleger and
+               Sumit Gulwani and
+               Moritz Sinn and
+               Helmut Veith},
+  title     = {Bound Analysis of Imperative Programs with the Size-Change Abstraction},
+  editor    = {Eran Yahav},
+  booktitle = {Proceedings of the 8th International Symposium on Static Analysis, SAS 2011,
+               Venice, Italy},
+  series    = {Lecture Notes in Computer Science},
+  volume    = {6887},
+  year      = {2011},
+  isbn      = {978-3-642-23701-0},
+  pages     = {280-297},
+  ee        = {http://dx.doi.org/10.1007/978-3-642-23702-7_22},
+  bibsource = {DBLP, http://dblp.uni-trier.de}
+}
+
+@inproceedings{Zuleger-CSR15,
+  author    = {Florian Zuleger},
+  title     = {Asymptotically Precise Ranking Functions for Deterministic Size-Change
+               Systems},
+  booktitle = {Computer Science---Theory and Applications---10th International Computer
+               Science Symposium in Russia, {CSR} 2015, Listvyanka, Russia, July
+               13-17, 2015, Proceedings},
+  pages     = {426--442},
+  year      = {2015},
+  url       = {https://doi.org/10.1007/978-3-319-20297-6\_27},
+  doi       = {10.1007/978-3-319-20297-6\_27},
+  series    = {Lecture Notes in Computer Science},
+  volume    = {9139},
+  publisher = {Springer},
+  biburl    = {http://dblp.org/rec/bib/conf/csr/Zuleger15},
+  bibsource = {dblp computer science bibliography, http://dblp.org}
+}

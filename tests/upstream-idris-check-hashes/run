@@ -1,0 +1,52 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/154-idris-check-hashes, carried: the stock Idris refused
+# -Xcheck-hashes ("disabled (see issue #1935)"), so a build decided what to
+# rebuild by modification times alone, and a build in a fresh export (a
+# gate's) rebuilt every module. With the patch a module is built again when
+# its source's content is not what its TTC was built from, or when an
+# import's interface has changed since it was built: a source whose time
+# moved but whose content did not is kept, an export's body changed
+# rebuilds its module alone, and an interface changed rebuilds the modules
+# that import it, whatever their times.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+cat > "$work/A.idr" <<'IDR'
+module A
+export
+a : Nat
+a = 1
+IDR
+cat > "$work/B.idr" <<'IDR'
+module B
+import A
+export
+b : Nat
+b = a + 1
+IDR
+cat > "$work/Main.idr" <<'IDR'
+module Main
+import B
+main : IO ()
+main = printLn b
+IDR
+# check: the modules checked with -Xcheck-hashes; built: the modules that
+# check built, by name, in the order built, in brackets.
+check() { (cd "$work" && pinned_idris -Xcheck-hashes --check Main.idr) > "$work/out" 2>&1; }
+built() { printf '[%s]' "$(sed -n 's/^ *[0-9]*\/[0-9]*: Building \([A-Za-z]*\) .*/\1/p' "$work/out" | tr '\n' ' ' | sed 's/ $//')"; }
+if ! check; then
+  if grep -q 'check-hashes disabled' "$work/out"; then
+    say "still reproduces: -Xcheck-hashes is refused"
+  else
+    say "the stock Idris fails on the modules, which is not this bug"
+    show "$work/out"
+  fi
+  exit 0
+fi
+say "first build: $(built)"
+sleep 1; touch "$work/A.idr" "$work/B.idr" "$work/Main.idr"
+check && say "every source newer, its content unchanged: $(built)"
+sleep 1; sed 's/^a = 1$/a = 3/' "$work/A.idr" > "$work/A.new" && mv "$work/A.new" "$work/A.idr"
+check && say "an exported body changed in A: $(built)"
+sleep 1; printf 'export\na2 : Nat\na2 = 2\n' >> "$work/A.idr"
+check && say "an export added to A: $(built)"

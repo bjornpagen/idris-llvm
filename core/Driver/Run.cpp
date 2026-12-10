@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: 0BSD
+// Copyright (c) 2026 Bjorn Pagen
+// The in-process part of a compilation, from a module to the objects of
+// its bins: the refusals a module of the frontend's holds, re-emitted;
+// under --idr-contracts, the frontend's promise of a module it made; a
+// handoff module through the idr pipeline in one pass manager and then
+// LLVM, the pipeline's output through idr-target alone in that manager and
+// then LLVM. What the compiler registers for it is Register.cpp's.
+
+#include "idr/Conversion/Runtime.h"
+#include "idr/Driver/Artifacts.h"
+#include "idr/Driver/Checks.h"
+#include "idr/Driver/Compile.h"
+#include "idr/Driver/Fold.h"
+#include "idr/Driver/Options.h"
+#include "idr/Driver/Runtime.h"
+#include "idr/Driver/Verdict.h"
+#include "idr/IR/Generated/WrittenDialects.h.inc"
+#include "idr/IR/IdrDialect.h"
+#include "idr/Support/Match.h"
+#include "idr/Support/Profile.h"
+#include "idr/Target/Target.h"
+#include "idr/Transforms/Pipeline.h"
+
+#include "mlir/Debug/BreakpointManagers/TagBreakpointManager.h"
+#include "mlir/Debug/CLOptionsSetup.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/Location.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/Visitors.h"
+#include "mlir/Parser/Parser.h"
+#include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Support/LLVM.h"
+#include "mlir/Support/Timing.h"
+#include "mlir/Target/LLVMIR/Export.h"
+
+#include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/CodeGen.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/TargetSelect.h"
+#include "llvm/Support/ThreadPool.h"
+#include "llvm/Target/TargetMachine.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/IPO/Internalize.h"
+
+#include <concepts>
+#include <system_error>
+#include <memory>
+#include <optional>
+#include <string>
+#include <variant>
+
+using namespace idr::driver;
+
+namespace {
+
+// What a module is, by what it holds, never by an option: a program module,
+// which holds an idr.program written at the stage it states (the
+// frontend's handoff at the first stage, or a program written at a later
+// one) and goes through the pipeline from that stage, then LLVM; or the
+// pipeline's output, the LLVM dialect alone, which goes to LLVM as it is.
+// Either takes the build's target, the one target idris-mlir compiles for,
+// by idr-target's one rule, the pipeline's first pass: a module that names
+// no target takes the build's, and one that names another is refused.
+// Named as kinds of module, since the driver's code sits inside `idr`,
+// whose `Lowered` is what a lowered lifetime is.
+struct ProgramModule {
+  idr::Stage from;
+};
+struct LoweredModule {};
+using ModuleKind = std::variant<ProgramModule, LoweredModule>;
+
+// Every op of the module is one a module of its kind holds (`holds`), or
+// an error at the first that is not, naming it (idris-mlir prints no op on
+// a diagnostic) and saying what it is (`otherwise`).
+template <std::predicate<mlir::Operation *> Holds>
+mlir::LogicalResult holdsOnly(mlir::ModuleOp module, Holds holds, llvm::StringLiteral otherwise) {
+  // The essential traversal: the boundary check reads every op of the module.
+  mlir::WalkResult walked =
+      module.getBody()->walk<mlir::WalkOrder::PreOrder>([&](mlir::Operation *op) {
+        if (holds(op))
+          return mlir::WalkResult::advance();
+        op->emitOpError(otherwise);
+        return mlir::WalkResult::interrupt();
+      });
+  return mlir::failure(walked.wasInterrupted());
+}
+
+// Whether `dialect` is one the frontend writes an op of: ours, or an
+// upstream dialect of the specification's list, told by its class. Which
+// dialect an op is, the module read says, so it is asked of each op.
+template <std::derived_from<mlir::Dialect>... Written>
+bool frontendWrites(mlir::Dialect *dialect, idr::DialectList<Written...>) {
+  return mlir::isa<idr::IdrDialect, Written...>(dialect);
+}
+
+// The module's kind: an idr.program among its ops makes it a program
+// module, starting at the program's stage, whose every op must be of a
+// dialect the frontend writes;
+// otherwise every op must be the LLVM dialect's. An error at the first op
+// that is not: a module half lowered (an arith op in an llvm.func) is
+// neither kind, and LLVM's translation would fail on it with no word of
+// why.
+mlir::FailureOr<ModuleKind> moduleKindOf(mlir::ModuleOp module) {
+  auto programs = module.getOps<idr::ProgramOp>();
+  if (!programs.empty()) {
+    if (mlir::failed(holdsOnly(
+            module,
+            [](mlir::Operation *op) {
+              return frontendWrites(op->getDialect(), idr::WrittenDialects{});
+            },
+            "is of no dialect the frontend writes, in a module that holds an idr.program")))
+      return mlir::failure();
+    return ModuleKind(ProgramModule{(*programs.begin()).getStage()});
+  }
+  if (mlir::failed(holdsOnly(
+          module,
+          [](mlir::Operation *op) { return mlir::isa<mlir::LLVM::LLVMDialect>(op->getDialect()); },
+          "is no op of the LLVM dialect, in a module that holds no idr.program: such a module "
+          "is the pipeline's output")))
+    return mlir::failure();
+  return ModuleKind(LoweredModule{});
+}
+
+// The passes of a module of `kind`, in one manager, so that what a pass
+// preserves the next one finds: a handoff module's, the pipeline, whose
+// first pass is idr-target; a lowered module's, idr-target alone, so that
+// either takes the build's target by the one rule, the target the runtime
+// it is linked with, every link and the machine its code is compiled by
+// are for. --stats, LLVM's own option, prints its statistics too; MLIR's
+// own pass-manager options (IR printing, the module after each pass with
+// -mlir-print-ir-tree-dir, crash reproducers, -mlir-pass-statistics) apply
+// to it, which the command line's reading has checked they can. The report's instrumentation (foldPasses)
+// reads each pass's statistics and
+// footprint around each of its runs, before MLIR merges the copies'
+// statistics to print them. The timer is added last: the
+// instrumentations unwind in reverse, so it stops before IR is printed,
+// and a pass's row is the pass's own time. A test's checks come first
+// (install, Checks.h, as every tool installs them), so the profile times
+// each pass without them, and have their last word on the module the
+// pipeline left. The manager goes, and prints its statistics, before LLVM
+// starts.
+mlir::LogicalResult runPipeline(mlir::ModuleOp module, const ModuleKind &kind,
+                                const Compile &invocation, Outcome &outcome,
+                                mlir::TimingScope &rootTiming) {
+  mlir::PassManager pm(module.getContext());
+  if (llvm::AreStatisticsEnabled())
+    pm.enableStatistics(mlir::PassDisplayMode::List);
+  mlir::LogicalResult ran = mlir::applyPassManagerCLOptions(pm);
+  if (mlir::succeeded(ran)) {
+    std::optional<Installed> checks = install(invocation.checks, pm);
+    idr::profile::addInstrumentation(pm);
+    foldPasses(pm, outcome);
+    pm.enableTiming(rootTiming);
+    idr::match(
+        kind, [&](ProgramModule program) { idr::buildPipeline(pm, program.from); },
+        [&](LoweredModule) { pm.addPass(idr::createIdrTarget()); });
+    ran = pm.run(module);
+    if (mlir::succeeded(ran) && checks)
+      ran = checks->finish(module);
+  }
+  // Any error stops the compilation, whether or not what reported it
+  // failed: an error from a pass that then goes on is an error all the
+  // same. A failure that reported none is the compiler's, said here, the
+  // one place a pipeline's failure can come without its error.
+  if (outcome.verdict() != Verdict::Accepted)
+    return mlir::failure();
+  if (mlir::failed(ran))
+    return mlir::emitError(mlir::UnknownLoc::get(module.getContext()))
+           << "the pipeline failed and reported no error";
+  return mlir::success();
+}
+
+// LLVM IR, joined with the runtime into one module; every symbol but the
+// process entry internalized; LLVM's O3 pipeline once, on the whole
+// program; then the optimized module cut into bins, each compiled to
+// object code for the module's target, the build's, on `pool`. Each stage
+// has a timer of its own, so -mlir-timing says which one a compilation
+// spends its time on.
+mlir::LogicalResult toObjects(mlir::ModuleOp module, llvm::StringRef runtime,
+                              Artifacts &artifacts, const llvm::Target &target,
+                              const llvm::Triple &triple, llvm::ThreadPoolInterface &pool,
+                              mlir::TimingScope &rootTiming) {
+  mlir::MLIRContext &context = *module.getContext();
+  mlir::Location unknown = mlir::UnknownLoc::get(&context);
+  mlir::TimingScope llvmTiming = rootTiming.nest("LLVM");
+  llvm::Expected<std::unique_ptr<llvm::TargetMachine>> made = idr::target::machine(target);
+  if (!made)
+    return mlir::emitError(unknown) << llvm::toString(made.takeError());
+  llvm::TargetMachine &machine = **made;
+  llvm::LLVMContext llvmContext;
+  std::unique_ptr<llvm::Module> llvmModule;
+  {
+    IDR_ZONE("translate");
+    mlir::TimingScope stage = llvmTiming.nest("translate");
+    llvmModule = mlir::translateModuleToLLVMIR(module, llvmContext);
+    if (!llvmModule)
+      return mlir::emitError(unknown) << "translation to LLVM IR failed";
+    llvmModule->setTargetTriple(triple);
+    llvmModule->setDataLayout(machine.createDataLayout());
+    // Every target's executables are position-independent.
+    llvmModule->setPICLevel(llvm::PICLevel::BigPIC);
+    llvmModule->setPIELevel(llvm::PIELevel::Large);
+    // The program is LLVM IR from here: the link, O3 and code generation
+    // read the LLVM module, and what they report names no operation of the
+    // MLIR one. So its operations go now, and the program is resident once,
+    // not twice, through O3 and code generation; the module stays, empty,
+    // with the context and what it has uniqued, which diagnostics use.
+    module.getBody()->clear();
+  }
+  {
+    IDR_ZONE("link runtime");
+    mlir::TimingScope stage = llvmTiming.nest("link runtime");
+    if (mlir::failed(linkRuntime(*llvmModule, context, runtime)))
+      return mlir::failure();
+    // The program is whole, so nothing but the process entry the lowering
+    // makes is visible outside it; O3 then removes what the entry does not
+    // reach. The runtime's available_externally bodies stay as they are: a
+    // declaration with a body.
+    llvm::internalizeModule(*llvmModule, [](const llvm::GlobalValue &value) {
+      return value.getName() == idr::conversion::entrySymbol;
+    });
+  }
+  {
+    IDR_ZONE("optimize");
+    mlir::TimingScope stage = llvmTiming.nest("optimize");
+    idr::target::optimize(*llvmModule, machine);
+  }
+  // The program as code generation reads it, where the plan writes it
+  // (--optimized): what a measure of the binary reads.
+  if (artifacts.optimized) {
+    std::error_code error;
+    llvm::raw_fd_ostream file(*artifacts.optimized, error, llvm::sys::fs::OF_Text);
+    if (error)
+      return cannotWrite(context, *artifacts.optimized, error);
+    llvmModule->print(file, nullptr);
+  }
+  // After O3 code generation is local to each function, so the bins are
+  // compiled at once; how many there are follows from the module's size,
+  // never from the pool's.
+  IDR_ZONE("codegen");
+  mlir::TimingScope stage = llvmTiming.nest("codegen");
+  return writeObjects(*llvmModule, target, triple, pool, artifacts, context);
+}
+
+} // namespace
+
+mlir::FailureOr<const llvm::Target *> idr::driver::nativeTarget(const llvm::Triple &triple,
+                                                                mlir::MLIRContext &context) {
+  llvm::InitializeNativeTarget();
+  llvm::InitializeNativeTargetAsmPrinter();
+  // The runtime linked into the program carries inline assembly.
+  llvm::InitializeNativeTargetAsmParser();
+  std::string error;
+  if (const llvm::Target *target = llvm::TargetRegistry::lookupTarget(triple, error))
+    return target;
+  return mlir::emitError(mlir::UnknownLoc::get(&context)) << error;
+}
+
+mlir::LogicalResult idr::driver::run(MadeBy made, const Compile &invocation, Artifacts &artifacts,
+                                     mlir::MLIRContext &context, llvm::SourceMgr &sources,
+                                     llvm::ThreadPoolInterface &pool,
+                                     mlir::TimingScope &rootTiming, Outcome &outcome) {
+  llvm::Triple triple(idr::target::triple);
+  mlir::FailureOr<const llvm::Target *> target = nativeTarget(triple, context);
+  if (mlir::failed(target))
+    return mlir::failure();
+  // -mlir-timing, MLIR's own option, times the parse (with the verification
+  // that follows it), each pass and LLVM's stages, under the compilation's
+  // root.
+  mlir::OwningOpRef<mlir::ModuleOp> module;
+  {
+    IDR_ZONE("parse");
+    mlir::TimingScope parseTiming = rootTiming.nest("parse");
+    module = mlir::parseSourceFile<mlir::ModuleOp>(artifacts.modulePath(), sources, &context);
+  }
+  // The parser and the verifier, some of whose rules are the user's (a type
+  // that can reach itself through an array), have said why.
+  if (!module)
+    return mlir::failure();
+  // A module the frontend refused is refused here, before anything runs on
+  // it, as idris-mlir-opt refuses it before its first pass.
+  if (mlir::failed(reemitRefusals(*module)))
+    return mlir::failure();
+  // A frontend that refused the program and wrote nothing of it to refuse
+  // is the compiler's.
+  if (made == MadeBy::FrontendRefused)
+    return mlir::emitError(mlir::UnknownLoc::get(&context))
+           << "the frontend refused the program, and its module holds no refusal";
+  mlir::FailureOr<ModuleKind> kind = moduleKindOf(*module);
+  if (mlir::failed(kind))
+    return mlir::failure();
+  // Only a module the frontend made holds its promise; one given as the
+  // input owes the promises of the passes that made it, which their own
+  // contracts checked.
+  if (made == MadeBy::FrontendAccepted &&
+      mlir::failed(checkFrontendPromise(invocation.checks, *module)))
+    return mlir::failure();
+  // The runtime the program links, decided once, from the runtime the
+  // compilation is given (decideRuntime). A module the pipeline lowered
+  // already calls the start of the runtime it was lowered for, which only
+  // that runtime defines.
+  mlir::LogicalResult decided = idr::match(
+      *kind, [&](ProgramModule) { return decideRuntime(*module, invocation.runtime); },
+      [](LoweredModule) { return mlir::success(); });
+  if (mlir::failed(decided))
+    return mlir::failure();
+
+  // MLIR's action handler: -log-actions-to and -profile-actions-to, which
+  // --log-actions-tags narrows. With no tag given every action is logged,
+  // which an empty filter would not do.
+  mlir::tracing::DebugConfig debugConfig = mlir::tracing::DebugConfig::createFromCLOptions();
+  mlir::tracing::TagBreakpointManager loggedTags;
+  for (const std::string &tag : invocation.tags)
+    loggedTags.addBreakpoint(tag);
+  if (!invocation.tags.empty())
+    debugConfig.addLogActionLocFilter(&loggedTags);
+  mlir::tracing::InstallDebugHandler debugHandler(context, debugConfig);
+
+  if (mlir::failed(runPipeline(*module, *kind, invocation, outcome, rootTiming)))
+    return mlir::failure();
+  return toObjects(*module, invocation.runtime, artifacts, **target, triple, pool, rootTiming);
+}

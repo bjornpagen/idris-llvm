@@ -1,0 +1,19 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Copyright (c) 2020 Edwin Brady
+module Core.Context.TTC
+
+import Core.Binary
+import Core.Context
+
+%default total
+
+export
+TTC BuiltinType where
+    toBuf BuiltinNatural = tag 0
+    toBuf NaturalToInteger = tag 1
+    toBuf IntegerToNatural = tag 2
+    fromBuf = case !getTag of
+        0 => pure BuiltinNatural
+        1 => pure NaturalToInteger
+        2 => pure IntegerToNatural
+        _ => corrupt "BuiltinType"

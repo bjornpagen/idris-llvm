@@ -1,0 +1,55 @@
+From: idris-mlir <idris-mlir@localhost>
+Subject: [PATCH] [Analysis] Read a callee's parameter types, not its
+ arguments, when FP call folding is disabled
+
+canConstantFoldCallTo built an ArrayRef<Value*> over a function's
+arguments by casting arg_begin() to a Value* array. A function's
+arguments are not an array of Value* (a declaration has none at all),
+so with -disable-fp-call-folding any direct call whose return type is
+not floating-point read argument objects as pointers and crashed.
+The check only asks for types: the function type's parameter types
+at the call site, and the constants' types for an intrinsic, neither
+of which needs the callee's Argument values.
+---
+diff --git a/llvm/lib/Analysis/ConstantFolding.cpp b/llvm/lib/Analysis/ConstantFolding.cpp
+index d766763186..f6ab7e25a0 100644
+--- a/llvm/lib/Analysis/ConstantFolding.cpp
++++ b/llvm/lib/Analysis/ConstantFolding.cpp
+@@ -2147,10 +2147,9 @@
+ 
+ /// Given a function's return type and its operands, determine if any of them of
+ /// of floating-point type.
+-static bool anyTypeContainsFP(Type *RetTy, ArrayRef<Value *> Ops) {
+-  return RetTy->isFloatingPointTy() || any_of(Ops, [](Value *V) {
+-           return V->getType()->isFloatingPointTy();
+-         });
++static bool anyTypeContainsFP(Type *RetTy, ArrayRef<Type *> OpTys) {
++  return RetTy->isFloatingPointTy() ||
++         any_of(OpTys, [](Type *T) { return T->isFloatingPointTy(); });
+ }
+ 
+ bool llvm::canConstantFoldCallTo(const CallBase *Call, const Function *F,
+@@ -2165,9 +2164,7 @@
+   // when the exact target FP behaviour is required, and the host compiler's
+   // behaviour may be slightly different from the device's run-time behaviour.
+   if (DisableFPCallFolding &&
+-      anyTypeContainsFP(
+-          F->getReturnType(),
+-          ArrayRef<Value *>((Value *const *)(F->arg_begin()), F->arg_size())))
++      anyTypeContainsFP(F->getReturnType(), F->getFunctionType()->params()))
+     return false;
+ 
+   if (F->getIntrinsicID() != Intrinsic::not_intrinsic)
+@@ -4901,8 +4898,10 @@
+   // In the absence of CtxF, assume strictfp conservatively.
+   if (!canConstantFoldIntrinsic(ID, CtxF ? CtxF->isStrictFP() : true) ||
+       (DisableFPCallFolding &&
+-       anyTypeContainsFP(
+-           Ty, ArrayRef<Value *>((Value *const *)Ops.data(), Ops.size()))))
++       (Ty->isFloatingPointTy() ||
++        any_of(Ops, [](Constant *C) {
++          return C->getType()->isFloatingPointTy();
++        }))))
+     return nullptr;
+   if (auto *FVTy = dyn_cast<FixedVectorType>(Ty))
+     return ConstantFoldFixedVectorCall("", ID, FVTy, Ops, DL);

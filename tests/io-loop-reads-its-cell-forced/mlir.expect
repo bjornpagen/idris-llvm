@@ -1,0 +1,7 @@
+# loop is one program cell, its value computed once and kept; its
+# continuation runs only once that cell is forced: every read of the cell
+# in loop's code is at its forced state, so no force there tests it; and
+# no recursion of the program grows the stack.
+first: reads-forced=@Main.loop
+higher: one-cell=@Main.loop
+lowered: constant-stack

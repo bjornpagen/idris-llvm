@@ -1,0 +1,4 @@
+# leftmost walks trees whose boxes are read after the walk: it reads them as
+# views and counts nothing, and every call of it is given its tree as a
+# view.
+owned: counts-nothing=@Main.leftmost parts-lent=@Main.summaries parts-lent=@Main.deepests

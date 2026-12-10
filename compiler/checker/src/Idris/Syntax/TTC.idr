@@ -1,0 +1,79 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Copyright (c) 2020 Edwin Brady
+module Idris.Syntax.TTC
+
+import public Core.Binary
+import public Core.TTC
+
+import TTImp.TTImp
+import TTImp.TTImp.TTC
+
+import Idris.Syntax
+
+import Data.SortedMap
+
+import Libraries.Data.ANameMap
+import Libraries.Data.NameMap
+import Libraries.Data.NatSet
+
+%default covering
+
+export
+TTC IFaceInfo where
+  toBuf (MkIFaceInfo ic impps ps cs ms ds)
+      = do toBuf ic
+           toBuf impps
+           toBuf ps
+           toBuf cs
+           toBuf ms
+           toBuf ds
+
+  fromBuf
+      = do ic <- fromBuf
+           impps <- fromBuf
+           ps <- fromBuf
+           cs <- fromBuf
+           ms <- fromBuf
+           ds <- fromBuf
+           pure (MkIFaceInfo ic impps ps cs ms ds)
+
+export
+TTC BindingModifier where
+  toBuf NotBinding = tag 0
+  toBuf Typebind = tag 1
+  toBuf Autobind = tag 2
+  fromBuf
+      = case !getTag of
+             0 => pure NotBinding
+             1 => pure Typebind
+             2 => pure Autobind
+             _ => corrupt "binding"
+
+export
+TTC FixityInfo where
+  toBuf fx
+      = do toBuf fx.fc
+           toBuf fx.vis
+           toBuf fx.bindingInfo
+           toBuf fx.fix
+           toBuf fx.precedence
+  fromBuf
+      = do fc <- fromBuf
+           vis <- fromBuf
+           binding <- fromBuf
+           fix <- fromBuf
+           prec <- fromBuf
+           pure $ MkFixityInfo fc vis binding fix prec
+
+
+export
+TTC SyntaxInfo where
+  toBuf syn
+      = do toBuf (ANameMap.toList (fixities syn))
+           toBuf (filter (\n => fst n `elem` saveIFaces syn)
+                           (ANameMap.toList (ifaces syn)))
+
+  fromBuf
+      = do fix <- fromBuf
+           ifs <- fromBuf
+           pure $ MkSyntax (fromList fix) [] (fromList ifs) []

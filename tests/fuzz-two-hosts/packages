@@ -1,0 +1,5 @@
+base
+mlir-linear
+mlir-array
+idris-mlir-spec
+idris-mlir-checker

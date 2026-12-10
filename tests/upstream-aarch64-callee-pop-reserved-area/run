@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/157-aarch64-callee-pop-reserved-area is carried: a call of a
+# tailcc function with stack arguments reserves the area the callee pops,
+# rounded up to 16 bytes, so no local of the caller lies in it. Without the
+# patch AArch64 reserves only the arguments' 24 bytes, lays the caller's slot
+# at [sp, #24], and the frame record of the callee's tail callee lands on
+# it. The witness is upstream's LLVM dialect, compiled for the target by
+# idris-mlir, whose LLVM is the one that compiles every program; on a target
+# whose LLVM never had the bug it holds all the same.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+input=$root/upstream/157-aarch64-callee-pop-reserved-area/callee-pop-reserved-area.mlir
+if ! bounded "$idris_mlir" "$input" -o "$work/prog" > "$work/err" 2>&1; then
+  say "the program did not compile, which is not this bug"
+  show "$work/err"
+else
+  (cd "$work" && bounded ./prog) > /dev/null 2>&1
+  status=$?
+  if [ "$status" -eq 0 ]; then
+    say "the caller's slot holds what it stored"
+  else
+    say "the program exits $status: the caller's slot or stack pointer is not what it left"
+  fi
+fi

@@ -1,0 +1,10 @@
+# spin's descent rests on an accessibility proof a partial lemma gives,
+# which states nothing, so Idris's proof that it ends holds of no run:
+# spin's recursion is a loop that may never end, wherever its code now
+# stands (contify may make it part of main), and the program, which may
+# run it, may never end either: its root's row holds what main's did.
+owned: may-loop=@Main.spin may-diverge
+# LLVM is told nothing of the loop's progress: no function spin's code
+# runs in is told mustprogress, so no pass may assume the loop ends and
+# delete it.
+lowered: told=@Main.spin:-mustprogress

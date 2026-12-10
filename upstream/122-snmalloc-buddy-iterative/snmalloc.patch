@@ -1,0 +1,115 @@
+diff --git a/src/snmalloc/backend_helpers/buddy.h b/src/snmalloc/backend_helpers/buddy.h
+index 58cafacb11..1251bb0e31 100644
+--- a/src/snmalloc/backend_helpers/buddy.h
++++ b/src/snmalloc/backend_helpers/buddy.h
+@@ -115,7 +115,11 @@
+     {
+       validate_block(addr, size);
+ 
+-      if (remove_buddy(addr, size))
++      // Consolidate upward in a loop, not by recursion: a caller that
++      // bounds its stack statically (a fixed stack with a guard) cannot
++      // state a bound for a cycle of calls, however shallow its depth
++      // is in sizes.
++      while (remove_buddy(addr, size))
+       {
+         // Add to next level cache
+         size *= 2;
+@@ -128,7 +132,7 @@
+           // Too big for this buddy allocator.
+           return addr;
+         }
+-        return add_block(addr, size);
++        validate_block(addr, size);
+       }
+ 
+       auto idx = to_index(size);
+@@ -157,43 +161,61 @@
+      */
+     typename Rep::Contents remove_block(size_t size)
+     {
+-      invariant();
+-      auto idx = to_index(size);
+-      if (idx >= empty_at_or_above)
+-        return Rep::null;
+-
+-      auto addr = entries[idx].tree.remove_min();
+-      for (auto& e : entries[idx].cache)
++      // Down to the smallest level at or above size holding a block,
++      // then split it back down: a loop, not recursion (see add_block).
++      // Each level on the way down is asked as the recursive form asked
++      // it, cache exchange included, and a failure deeper than the
++      // first level leaves empty_at_or_above at the first, as each
++      // unwinding frame set it.
++      size_t found = size;
++      typename Rep::Contents addr = Rep::null;
++      for (;;)
+       {
+-        if (Rep::equal(Rep::null, addr) || Rep::compare(e, addr))
++        invariant();
++        auto idx = to_index(found);
++        if (idx >= empty_at_or_above)
++          break;
++
++        addr = entries[idx].tree.remove_min();
++        for (auto& e : entries[idx].cache)
+         {
+-          addr = stl::exchange(e, addr);
++          if (Rep::equal(Rep::null, addr) || Rep::compare(e, addr))
++          {
++            addr = stl::exchange(e, addr);
++          }
+         }
+-      }
+ 
+-      if (addr != Rep::null)
+-      {
+-        validate_block(addr, size);
+-        return addr;
+-      }
++        if (addr != Rep::null)
++        {
++          validate_block(addr, found);
++          break;
++        }
+ 
+-      if (size * 2 == bits::one_at_bit(MAX_SIZE_BITS))
+-        // Too big for this buddy allocator
+-        return Rep::null;
++        if (found * 2 == bits::one_at_bit(MAX_SIZE_BITS))
++          // Too big for this buddy allocator
++          break;
+ 
+-      auto bigger = remove_block(size * 2);
+-      if (bigger == Rep::null)
++        found *= 2;
++      }
++
++      if (addr == Rep::null)
+       {
+-        empty_at_or_above = idx;
+-        invariant();
++        if (found != size)
++        {
++          empty_at_or_above = to_index(size);
++          invariant();
++        }
+         return Rep::null;
+       }
+ 
+-      auto second = Rep::offset(bigger, size);
+-
+-      // Split large block
+-      add_block(second, size);
+-      return bigger;
++      // Split the block found down to size, largest split first.
++      for (size_t split = found / 2; split >= size; split /= 2)
++      {
++        add_block(Rep::offset(addr, split), split);
++        if (split == size)
++          break;
++      }
++      return addr;
+     }
+   };
+ } // namespace snmalloc

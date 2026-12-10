@@ -1,0 +1,4 @@
+compile on one: exit 0
+compile on pool: exit 0
+objects: the same bytes
+executable: the same bytes

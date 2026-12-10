@@ -1,0 +1,42 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# The driver writes the program as code generation reads it (--optimized):
+# LLVM IR after LLVM's optimizer, the runtime's bitcode joined and inlined
+# where LLVM inlined it, which LLVM's verifier accepts and which defines the
+# program's entry; a compilation that fails leaves none, since it is an
+# output. The gate measures that file and lowers the program no second way:
+# its row's hash is the hash of what the driver wrote for this program.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+mkdir "$work/program" "$work/refused"
+cp "$here/Main.idr" "$work/program/"
+cd "$work/program" || exit 1
+if ! bounded "$idris_mlir" --no-prelude --num-threads=1 --optimized="$work/final.ll" \
+     -o "$work/prog" Main.idr > "$work/compile.err" 2>&1; then
+  say "compile: fails"
+  show "$work/compile.err"
+  exit 0
+fi
+say "runs: $("$work/prog")"
+if bounded "$llvm_bin/opt" -passes=verify -disable-output "$work/final.ll" > "$work/verify.err" 2>&1; then
+  say "the optimized program: LLVM's verifier accepts it"
+else
+  say "the optimized program: LLVM's verifier rejects it"
+  show "$work/verify.err"
+fi
+grep -q '^define [^@]*@main(' "$work/final.ll" && say "the optimized program defines the entry"
+
+printf 'module Main\n\nimport Prelude\n\nmain : IO ()\nmain = noSuchName\n' > "$work/refused/Main.idr"
+cd "$work/refused" || exit 1
+bounded "$idris_mlir" --no-prelude --num-threads=1 --optimized="$work/refused.ll" \
+  -o "$work/refused-prog" Main.idr > "$work/refused.err" 2>&1
+if [ -e "$work/refused.ll" ]; then say "a refused program: leaves an optimized program"
+else say "a refused program: leaves no optimized program"; fi
+
+sh "$root/tools/gate.sh" --one driver-optimized-program "$work/gate" > "$work/gate.err" 2>&1
+row=$work/gate/rows/driver-optimized-program.tsv
+status=$(cut -f 2 "$row")
+hash=$(shasum -a 256 "$work/final.ll" | cut -d ' ' -f 1)
+if [ "$status" != ok ]; then say "the gate: $status"
+elif [ "$(cut -f 3 "$row")" = "$hash" ]; then say "the gate's hash: the driver's optimized program"
+else say "the gate's hash: another program"; fi

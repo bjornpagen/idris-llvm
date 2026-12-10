@@ -1,0 +1,184 @@
+\newcommand{\etalchar}[1]{$^{#1}$}
+\begin{thebibliography}{AAG{\etalchar{+}}12}
+
+\bibitem[AAG{\etalchar{+}}12]{Albert-et-al:TCS:2011}
+Elvira Albert, Puri Arenas, Samir Genaim, German Puebla, and Damiano Zanardini.
+\newblock Cost analysis of object-oriented bytecode programs.
+\newblock {\em Theoretical Computer Science}, 413(1):142--159, 2012.
+
+\bibitem[BA10]{B2010:DICE}
+Amir~M. Ben-Amram.
+\newblock On decidable growth-rate properties of imperative programs.
+\newblock In Patrick Baillot, editor, {\em International Workshop on
+  Developments in Implicit Computational complExity (DICE 2010)}, volume~23 of
+  {\em EPTCS}, pages 1--14, 2010.
+
+\bibitem[BAH20]{BH:LMCS:2019}
+Amir~M. Ben-Amram and Geoff~W. Hamilton.
+\newblock Tight polynomial worst-case bounds for loop programs.
+\newblock {\em Logical Methods in Computer Science}, 16(2), 2020.
+
+\bibitem[BAK12]{BK11}
+Amir~M. Ben-Amram and Lars Kristiansen.
+\newblock On the edge of decidability in complexity analysis of loop programs.
+\newblock {\em International Journal on the Foundations of Computer Science},
+  23(7):1451--1464, 2012.
+
+\bibitem[BAP16]{BAPineles:2016}
+Amir~M. Ben-Amram and Aviad Pineles.
+\newblock Flowchart programs, regular expressions, and decidability of
+  polynomial growth-rate.
+\newblock In Geoff Hamilton, Alexei Lisitsa, and Andrei~P. Nemytykh, editors,
+  {\em {\rm Proceedings of the Fourth International Workshop on} Verification
+  and Program Transformation (VPT), {\rm Eindhoven, The Netherlands}}, volume
+  216 of {\em Electronic Proceedings in Theoretical Computer Science}, pages
+  24--49. Open Publishing Association, 2016.
+
+\bibitem[BEF{\etalchar{+}}16]{Giesl:toplas2016}
+Marc Brockschmidt, Fabian Emmes, Stephan Falke, Carsten Fuhs, and J{\"u}rgen
+  Giesl.
+\newblock Analyzing runtime and size complexity of integer programs.
+\newblock {\em ACM Trans. Program. Lang. Syst.}, 38(4):13:1--13:50, August
+  2016.
+
+\bibitem[BJK08]{BJK08}
+Amir~M. {Ben-Amram}, Neil~D. Jones, and Lars Kristiansen.
+\newblock Linear, polynomial or exponential? complexity inference in polynomial
+  time.
+\newblock In Arnold Beckmann, Costas Dimitracopoulos, and Benedikt L{\"o}we,
+  editors, {\em Logic and Theory of Algorithms, Fourth Conference on
+  Computability in Europe, {CiE} 2008}, volume 5028 of {\em LNCS}, pages
+  67--76. Springer, 2008.
+
+\bibitem[Bra06]{Braverman06}
+Mark Braverman.
+\newblock Termination of integer linear programs.
+\newblock In Thomas Ball and Robert~B. Jones, editors, {\em Computer Aided
+  Verification, 18th International Conference, {CAV} 2006, Seattle, {WA},
+  {USA}}, volume 4144 of {\em Lecture Notes in Computer Science}, pages
+  372--385. Springer, 2006.
+
+\bibitem[CHS15]{CHS:pldi2015}
+Quentin Carbonneaux, Jan Hoffmann, and Zhong Shao.
+\newblock Compositional certified resource bounds.
+\newblock In {\em Proceedings of the {ACM} {SIGPLAN} 2015 Conference on
+  Programming Language Design and Implementation (PLDI)}. ACM, 2015.
+
+\bibitem[FH14]{FMH14}
+Antonio Flores{-}Montoya and Reiner H{\"{a}}hnle.
+\newblock Resource analysis of complex programs with cost equations.
+\newblock In Jacques Garrigue, editor, {\em Programming Languages and Systems -
+  12th Asian Symposium, {APLAS} 2014, Singapore, Proceedings}, volume 8858 of
+  {\em Lecture Notes in Computer Science}, pages 275--295. Springer, 2014.
+
+\bibitem[GAB{\etalchar{+}}17]{APROVE-JAR2017}
+J.~Giesl, C.~Aschermann, M.~Brockschmidt, F.~Emmes, F.~Frohn, C.~Fuhs,
+  J.~Hensel, C.~Otto, M.~Pl{\"{u}}cker, P.~Schneider-Kamp, T.~Str{\"{o}}der,
+  S.~Swiderski, and R.~Thiemann.
+\newblock Analyzing program termination and complexity automatically with
+  aprove.
+\newblock {\em Journal of Automated Reasoning}, 58(1):3--31, 2017.
+
+\bibitem[HFG20]{HarkFG20}
+Marcel Hark, Florian Frohn, and J{\"{u}}rgen Giesl.
+\newblock Polynomial loops: Beyond termination.
+\newblock In Elvira Albert and Laura Kov{\'{a}}cs, editors, {\em {LPAR} 2020:
+  23rd International Conference on Logic for Programming, Artificial
+  Intelligence and Reasoning, Alicante, Spain, May 22-27, 2020}, volume~73 of
+  {\em EPiC Series in Computing}, pages 279--297. EasyChair, 2020.
+
+\bibitem[HOP{\etalchar{+}}18]{Ouaknine-polynomial-invariants}
+Ehud Hrushovski, Jo\"{e}l Ouaknine, Amaury Pouly, , and James Worrell.
+\newblock Polynomial invariants for affine programs.
+\newblock In {\em Proceedings of the 33rd Annual {ACM/IEEE} Symposium on Logic
+  in Computer Science, {LICS} '18}, pages 530--539. ACM, 2018.
+
+\bibitem[HOW19]{Hosseini19}
+Mehran Hosseini, Jo{\"{e}}l Ouaknine, and James Worrell.
+\newblock Termination of linear loops over the integers.
+\newblock In {\em 46th International Colloquium on Automata, Languages, and
+  Programming, {ICALP}}, 2019.
+
+\bibitem[JK09]{JK08}
+Neil~D. Jones and Lars Kristiansen.
+\newblock A flow calculus of mwp-bounds for complexity analysis.
+\newblock {\em ACM Trans. Computational Logic}, 10(4):1--41, 2009.
+
+\bibitem[Jon97]{Jo:97}
+Neil~D. Jones.
+\newblock {\em Computability and Complexity From a Programming Perspective}.
+\newblock Foundations of Computing Series. {MIT} {P}ress, 1997.
+
+\bibitem[KA80]{KasaiAdachi:80}
+Takumi Kasai and Akeo Adachi.
+\newblock A characterization of time complexity by simple loop programs.
+\newblock {\em Journal of Computer and System Sciences}, 20(1):1--17, 1980.
+
+\bibitem[KN04]{KN04}
+Lars Kristiansen and Karl-Heinz Niggl.
+\newblock On the computational complexity of imperative programming languages.
+\newblock {\em Theor. Comp. Sci.}, 318(1-2):139--161, 2004.
+
+\bibitem[LDK{\etalchar{+}}18]{CiaoPP-TPLP2018}
+Pedro L{\'{o}}pez{-}Garc{\'{\i}}a, Luthfi Darmawan, Maximiliano Klemen, Umer
+  Liqat, Francisco Bueno, and Manuel~V. Hermenegildo.
+\newblock Interval-based resource usage verification by translation into horn
+  clauses and an application to energy consumption.
+\newblock {\em {TPLP}}, 18(2):167--223, 2018.
+
+\bibitem[LM88]{ACE}
+Daniel Le~M\'{e}tayer.
+\newblock Ace: an automatic complexity evaluator.
+\newblock {\em ACM Trans. Program. Lang. Syst.}, 10(2):248--266, 1988.
+
+\bibitem[MOS04]{Seidl-polynomial-invariants}
+Markus M{\"{u}}ller-Olm and Helmut Seidl.
+\newblock Computing polynomial program invariants.
+\newblock {\em Information Processing Letters}, 91(5):233--244, 2004.
+
+\bibitem[MR67]{MR:67}
+Albert~R. Meyer and Dennis~M. Ritchie.
+\newblock The complexity of loop programs.
+\newblock In {\em Proc. 22nd ACM National Conference}, pages 465--469,
+  Washington, DC, 1967.
+
+\bibitem[NW06]{NW06}
+Karl-Heinz Niggl and Henning Wunderlich.
+\newblock Certifying polynomial time and linear/polynomial space for imperative
+  programs.
+\newblock {\em SIAM J. Comput}, 35(5):1122--1147, 2006.
+
+\bibitem[Ros89]{Rosendahl89}
+M.~Rosendahl.
+\newblock Automatic complexity analysis.
+\newblock In {\em Proceedings of the Conference on Functional Programming
+  Languages and Computer Architecture {FPCA}'89}, pages 144--156. ACM, 1989.
+
+\bibitem[Sch86]{Schrijver86}
+Alexander Schrijver.
+\newblock {\em Theory of Linear and Integer Programming}.
+\newblock John Wiley and Sons, New York, 1986.
+
+\bibitem[Ste04]{Steele2004book}
+J.~Michael Steele.
+\newblock {\em The Cauchy-Schwarz Master Class: An Introduction to the Art of
+  Mathematical Inequalities}.
+\newblock Cambridge University Press, 2004.
+
+\bibitem[SZV17]{SZV:jar2017}
+Moritz Sinn, Florian Zuleger, and Helmut Veith.
+\newblock Complexity and resource bound analysis of imperative programs using
+  difference constraints.
+\newblock {\em Journal of Automated Reasoning}, 59(1):3--45, 2017.
+
+\bibitem[Tiw04]{TIWARI04}
+Ashish Tiwari.
+\newblock Termination of linear programs.
+\newblock In {\em Computer Aided Verification}, pages 70--82, 2004.
+
+\bibitem[Weg75]{Wegbreit:75}
+Ben Wegbreit.
+\newblock Mechanical program analysis.
+\newblock {\em Communications of the ACM}, 18(9):528--539, 1975.
+
+\end{thebibliography}

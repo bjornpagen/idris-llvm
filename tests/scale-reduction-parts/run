@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# A dictionary reached past 28 nested lets, each the one before, then a
+# match on a constant (`if True`), which goes to the normaliser written
+# whole: the reduction binds each let to a part, and the whole term closes
+# every part of its environment. Where a part's term was made again at each
+# read, each from its own parts made again, the work doubled with each let
+# (2^28 closes, past any step); a part made once is read at no cost, and
+# the frontend writes the module within the step.
+step_limit=60
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+
+depth=28
+{
+  printf 'module Main\n\nimport Prelude\n\nshowIt : Show a => a -> String\nshowIt x = show x\n\n'
+  printf 'mkDict : Show Int\nmkDict =\n  let d0 = the (Show Int) %%search in\n'
+  i=1
+  while [ "$i" -le "$depth" ]; do printf '  let d%d = d%d in\n' "$i" "$((i - 1))"; i=$((i + 1)); done
+  printf '  if True then d%d else d0\n\nmain : IO ()\nmain = putStrLn (showIt @{mkDict} 42)\n' "$depth"
+} > "$work/Main.idr"
+if (cd "$work" && bounded "$idris_mlir_front" --prefix "$checkout_prefix" --no-prelude -o m.mlir Main.idr) > "$work/front.log" 2>&1 &&
+   [ -s "$work/m.mlir" ]; then
+  say "lets $depth deep: the module written within the step"
+else
+  say "lets $depth deep: no module within the step"
+  show "$work/front.log"
+fi

@@ -1,0 +1,4 @@
+the predictor's own checks: each holds on the runner
+every twin compiles, runs and returns, writing nothing on stderr: ok
+every verdict is the one the promise predicts: ok
+every linear program accepted prints and ends as its twin: ok

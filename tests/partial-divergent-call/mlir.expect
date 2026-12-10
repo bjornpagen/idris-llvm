@@ -1,0 +1,13 @@
+# A closed call runs at run time, so after optimization the program still
+# calls collatz, which is not known to return, wherever main's code now
+# stands. Spin, which never returns, is called once, and that call may be
+# made a loop where it stood, which no call names: its code is held below,
+# at the loop and the function that holds it, wherever they stand.
+owned: calls=:@Main.collatz
+# Idris proved neither spin's recursion nor collatz's to end, so each may
+# never end however the recursion is compiled, a cycle of calls or a loop,
+# and the program, which calls both, may never end either: its root's row
+# holds what main's did. Once each recursion is a loop, the loop says it
+# may never end.
+owned: may-diverge=@Main.spin may-diverge=@Main.collatz may-diverge
+owned: may-loop=@Main.spin may-loop=@Main.collatz

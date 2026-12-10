@@ -1,0 +1,55 @@
+module Main
+
+-- An erased listing passed to a decision whose evidence is erased, as the
+-- growth check's `within` decides a link inside the universe: the listing
+-- is read by nothing that runs and by no index, so no reader of the call
+-- unfolds it. A refutation the decision returns builds its proof through
+-- the record's erased projection, which reads the listing at an implicit
+-- position its body never reads.
+
+import Prelude
+import Data.So
+import Data.Nat
+import Data.List.Elem
+import Listed
+
+data Decided : Type -> Type where
+  Yes : (0 _ : p) -> Decided p
+  No : (0 _ : Not p) -> Decided p
+
+record InUniverse (0 l : Listing) (n : Nat) where
+  constructor MkIn
+  0 short : LTE n 3
+  0 member : Elem Tagged l.values
+
+lteSo : {b, a : Nat} -> So (b <= a) -> LTE b a
+lteSo {b = Z} _ = LTEZero
+lteSo {b = S b} {a = S a} so = LTESucc (lteSo so)
+lteSo {b = S _} {a = Z} so = absurd so
+
+notLteSo : {b, a : Nat} -> So (not (b <= a)) -> Not (LTE b a)
+notLteSo {b = Z} {a = Z} so _ = absurd so
+notLteSo {b = Z} {a = S _} so _ = absurd so
+notLteSo {b = S b} {a = S a} so (LTESucc le) = notLteSo so le
+notLteSo {b = S _} {a = Z} _ le = absurd le
+
+within : (0 l : Listing) -> (n : Nat) -> Decided (InUniverse l n)
+within l n = case choose (n <= 3) of
+  Left fits => Yes (MkIn (lteSo fits) (l.complete Tagged))
+  Right long => No (\inside => notLteSo long inside.short)
+
+decide : (n : Nat) -> Decided (LTE n 3)
+decide n = case choose (n <= 3) of
+  Left fits => Yes (lteSo fits)
+  Right long => No (notLteSo long)
+
+main : IO ()
+main = do
+  c <- getChar
+  let n = cast {to = Nat} (ord c - ord '0')
+  printLn (the Nat (case within every n of
+                      Yes _ => 1
+                      No _ => 0))
+  printLn (case decide n of
+             Yes _ => the Nat 1
+             No _ => 0)

@@ -1,0 +1,23 @@
+diff --git a/src/Compiler/Scheme/Chez.idr b/src/Compiler/Scheme/Chez.idr
+index 467d76f..f8b4600 100644
+--- a/src/Compiler/Scheme/Chez.idr
++++ b/src/Compiler/Scheme/Chez.idr
+@@ -402,13 +402,17 @@ startChezPreamble = """
+ 
+   """
+ 
++-- The launcher becomes the program: the program is the process its caller
++-- started, so a signal sent to that process reaches the program, a program
++-- killed by a signal is seen killed by it, and the process's resources are
++-- the program's, not a waiting shell's.
+ startChez : String -> String -> String
+ startChez appdir target = startChezPreamble ++ """
+   export LD_LIBRARY_PATH="$DIR/\{ appdir }:$LD_LIBRARY_PATH"
+   export DYLD_LIBRARY_PATH="$DIR/\{ appdir }:$DYLD_LIBRARY_PATH"
+   export IDRIS2_INC_SRC="$DIR/\{ appdir }"
+ 
+-  "$DIR/\{ target }" "$@"
++  exec "$DIR/\{ target }" "$@"
+   """
+ 
+ startChezCmd : String -> String -> String -> String -> String

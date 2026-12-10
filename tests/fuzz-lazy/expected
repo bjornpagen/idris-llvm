@@ -1,0 +1,3 @@
+the checker's own checks: each holds on the runner
+lazy: every build compiles, runs, exits 0 and writes nothing on stderr: ok
+lazy: each case prints its model: ok

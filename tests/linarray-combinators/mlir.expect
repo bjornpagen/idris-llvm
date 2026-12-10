@@ -1,0 +1,6 @@
+# The loops over arrays are linalg operations once structured: their
+# bodies only compute, so no loop is left that the structuring would
+# still take; the loops whose bodies are words alone then compute on the
+# target's lanes.
+owned: structured-loops
+lowered: vectorized

@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# A function whose N implicit numbers are fixed only by its second
+# argument, applied to a first argument whose type sets each `plus a 0`,
+# stuck on its unknown, against 1: unifying the two types postpones one
+# constraint per index, joins them, and a retry solves each once the
+# second argument fixes the numbers. The joining's work (the count the
+# frontend's timing holds as elaborate-constraint-join-work) grows with N:
+# at each doubling, within 2.2 times its count before it. Joined by a
+# dedup of lists, it grew with the square of the constraints postponed:
+# each join compared every constraint of one part with every one of the
+# other.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+
+indices() {
+  printf 'module Main\n\nimport Prelude\n\n'
+  printf 'data T :'; i=1; while [ "$i" -le "$1" ]; do printf ' Nat ->'; i=$((i + 1)); done
+  printf ' Type where\n  MkT : T'; i=1; while [ "$i" -le "$1" ]; do printf ' 1'; i=$((i + 1)); done
+  printf '\n\ndata Q :'; i=1; while [ "$i" -le "$1" ]; do printf ' Nat ->'; i=$((i + 1)); done
+  printf ' Type where\n  MkQ : Q'; i=1; while [ "$i" -le "$1" ]; do printf ' 1'; i=$((i + 1)); done
+  printf '\n\ng : {'; i=1; while [ "$i" -le "$1" ]; do [ "$i" -gt 1 ] && printf ', '; printf 'a%d' "$i"; i=$((i + 1)); done
+  printf ' : Nat} -> T'; i=1; while [ "$i" -le "$1" ]; do printf ' (plus a%d 0)' "$i"; i=$((i + 1)); done
+  printf ' -> Q'; i=1; while [ "$i" -le "$1" ]; do printf ' a%d' "$i"; i=$((i + 1)); done
+  printf ' -> ()\ng _ _ = ()\n\ntest : ()\ntest = g MkT MkQ\n\nmain : IO ()\nmain = pure ()\n'
+}
+
+elaborate "$work/indices-100" indices 100
+elaborate "$work/indices-200" indices 200
+elaborate "$work/indices-400" indices 400
+elaborate_growth indices elaborate-constraint-join-work 2.2 100 "$work/indices-100" 200 "$work/indices-200"
+elaborate_growth indices elaborate-constraint-join-work 2.2 200 "$work/indices-200" 400 "$work/indices-400"

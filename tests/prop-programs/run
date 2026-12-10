@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Whole generated programs held to the generator's own model of them
+# (harness/Programs/Whole.idr generates them, Programs/Model.idr states
+# what each case does, Programs/Check.idr checks them), one program a run,
+# the run's parameter (Main.idr): a seed, whose program draws its own
+# weights first (swarm) and then three to six scenes over linear arrays,
+# the records that own them and own those, growable vectors, immutable
+# arrays in records, Vect and a search tree, with closures, laziness,
+# recursion and 3SUM's sift; or `small-<slice>`, a slice of every scene of
+# at most one step over the smallest positions and sizes. Every program
+# imports Kit.idr, here, whose functions its steps are. idris-mlir compiles
+# the program with every pass's contracts checked and the checked runtime,
+# and each case of it (every scene on each input, and every scene in
+# order):
+#   - ends as the model says: returned, writing nothing on stderr; or
+#     crashed at a missing clause, its cause on stderr; and prints the
+#     stdout the model states. No second compiler runs the program;
+#   - ends alike optimized and with every optimization's action skipped
+#     (Lit.idr's differential), its status, stdout and stderr;
+#   - runs with the checked runtime, which ends a run at a count operation
+#     on a cell that died and one that returns with a cell live.
+# The first failure is shrunk by its tape to the smallest failing scene,
+# printed with the request that replays it. Every run gives the same
+# transcript. First, the generator's own checks, on the runner: tapes
+# replay their scenes, 48 seeds reach every subject and every step, the
+# small scope is enumerated whole.
+# One program of up to 68 scenes, its compilations and a shrink: an hour,
+# and ten minutes a compilation.
+test_limit=3600
+step_limit=600
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+serve prop-programs "$parameter"

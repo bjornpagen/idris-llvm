@@ -1,0 +1,19 @@
+million: exit 0
+  stdout | 42
+exit-0: exit 0
+  stdout | 42
+exit-255: exit 255
+  stdout | 42
+crash: exit 1
+  stdout | 42
+  stderr | start: fatal: Main.idr:3:7: division by zero
+said: exit 1
+  stdout | 42
+  stderr | start: fatal: Main.idr:3:7: the text given
+memory: exit 111
+  stdout | 42
+  stderr | start: fatal: out of memory
+cpu: exit 126
+  stderr | start: fatal: this processor lacks bit 63, which the program was compiled to use
+cpu-two: exit 126
+  stderr | start: fatal: this processor lacks bit 61 bit 63, which the program was compiled to use

@@ -1,0 +1,4 @@
+# main lends the row's list to len, which the row is read after, and moves
+# a fresh list into it: each call goes to its own version of len, so the
+# lent call is given its list as a view.
+owned: parts-lent=@Main.main

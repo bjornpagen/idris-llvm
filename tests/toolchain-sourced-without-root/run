@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# tools/toolchain.sh is sourced with root set to the repository. Sourced
+# without it, it stops and names what it needs, before it makes a path of an
+# empty root (which failed later, looking for /tools/host.sh). How a shell
+# prints the refusal and its status differ by host, so only whether it was
+# refused with that message is said.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+if env -u root sh -c '. "$1/tools/toolchain.sh"' sh "$root" > "$work/out" 2>&1; then
+  say "sourced without root: went on"
+elif grep -q 'tools/toolchain.sh is sourced with root set to the repository' "$work/out"; then
+  say "sourced without root: refused, naming root"
+else
+  say "sourced without root: failed otherwise"
+  show "$work/out"
+fi
+if env root="$root" sh -c '. "$root/tools/toolchain.sh" && [ -n "$toolchain" ]' > "$work/out" 2>&1; then
+  say "sourced with root: names the toolchain"
+else
+  say "sourced with root: failed"
+  show "$work/out"
+fi

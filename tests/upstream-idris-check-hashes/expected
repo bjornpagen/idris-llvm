@@ -1,0 +1,4 @@
+first build: [A B Main]
+every source newer, its content unchanged: []
+an exported body changed in A: [A]
+an export added to A: [A B]

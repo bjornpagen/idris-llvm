@@ -1,0 +1,74 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Copyright (c) 2020 Edwin Brady
+module Parser.Unlit
+
+import Libraries.Utils.Path
+import public Libraries.Text.Literate
+import Data.String
+import Data.List1
+import Data.Maybe
+
+%default total
+
+styleBird : LiterateStyle
+styleBird = MkLitStyle Nil [">", "<"] [".lidr"]
+
+styleOrg : LiterateStyle
+styleOrg = MkLitStyle
+              [ ("#+BEGIN_SRC idris","#+END_SRC")
+              , ("#+begin_src idris","#+end_src")
+              , ("#+BEGIN_COMMENT idris","#+END_COMMENT")
+              , ("#+begin_comment idris","#+end_comment")]
+              ["#+IDRIS:"]
+              [".org"]
+
+styleCMark : LiterateStyle
+styleCMark = MkLitStyle
+              [("```idris", "```"), ("~~~idris", "~~~"), ("<!-- idris", "-->")]
+              Nil
+              [".md", ".markdown", ".dj"]
+
+styleTeX : LiterateStyle
+styleTeX = MkLitStyle
+              [("\\begin{code}", "\\end{code}"), ("\\begin{hidden}", "\\end{hidden}")]
+              Nil
+              [".tex", ".ltx"]
+
+styleTypst : LiterateStyle
+styleTypst = MkLitStyle
+               [("```idris", "```"), ("/* idris", "*/")]
+               Nil
+               [".typ"]
+
+
+supportedStyles : List LiterateStyle
+supportedStyles = [styleBird, styleOrg, styleCMark, styleTeX, styleTypst]
+
+||| Return the list of extensions used for literate files.
+export
+listOfExtensionsLiterate : List String
+listOfExtensionsLiterate
+  = do let exts = concatMap file_extensions supportedStyles
+       pfx <- [ "", ".idr", ".lidr"]
+       ext <- exts
+       pure (pfx ++ ext)
+
+||| Are we dealing with a valid literate file name, if so return the identified style.
+export
+isLitFile : String -> Maybe LiterateStyle
+isLitFile fname = choiceMap isStyle supportedStyles
+
+  where
+   hasSuffix : String -> Bool
+   hasSuffix ext = isSuffixOf ext fname
+
+   isStyle : LiterateStyle -> Maybe LiterateStyle
+   isStyle style =
+     if any hasSuffix (file_extensions style)
+      then Just style
+      else Nothing
+
+export
+unlit : Maybe LiterateStyle -> String -> Either LiterateError String
+unlit Nothing  str = Right str
+unlit (Just s) str = unlit s str

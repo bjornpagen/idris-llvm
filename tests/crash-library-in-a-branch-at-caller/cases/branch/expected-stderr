@@ -1,0 +1,1 @@
+prog: fatal: Main.idr:27:23: no clause matched in Prelude.Num.case block in div

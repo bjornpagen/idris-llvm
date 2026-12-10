@@ -1,0 +1,30 @@
+\section{Conclusion}
+
+We have complemented previous  results on the computability of polynomial bounds in the weak imperative language defined in~\cite{BJK08}.
+While~\cite{BJK08} established that the existence of polynomial bounds is decidable, \firstpaper showed that tight bounds are computable.
+Here we have shown that they can be computed in polynomial space, and that this is optimal in the sense of PSPACE-hardness.
+We have thus settled the question of the complexity class of this program-analysis problem.  Interestingly, this improvement required some new
+ideas on top of \firstpaper, including the connection of multivariate bounds to univariate bounds based on the geometry of the set of
+monomial bounds, and the computation of bounds using an abstraction which is space-economical, including only degree vectors and data-flow
+matrices.
+
+Some challenging open problems regarding bound computation remain:
+\begin{enumerate}
+\item Whether the problem is solvable at all for various extensions to the language (see~\cite{BK11,BH:LMCS:2019} for further discussion).
+\item How to compute more precise polynomial bounds (with explicit constant factors); can we make them tight?
+\item Computation of tight super-polynomial bounds (currently,
+if a variable cannot be bounded by a polynomial, we give no upper bound).
+\end{enumerate}
+
+\noindent
+Another problem we are interested in is: if one of our programs computes
+a polynomially-bounded result, how high can the degree of the bounding polynomial be, in terms of the size of the program? We conjecture that
+the degree is at most exponential in the program size.  However, a proof which we attempted (in an earlier technical report) turned out to be wrong, so the
+problem stands open.
+
+
+\subsection*{Acknowledgement}
+
+We thank the anonymous referees, whose diligent reviews have been invaluable to our work on this article.
+On the occasion of his $80^{th}$ birthday, we would also like to acknowledge the enormous contributions made by Neil D. Jones in this area,
+and his influence on our work.

@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# A function that rises a value, so the verifier reads its once contexts
+# after every pass at the uncounted stages, beside a loop whose parameters
+# hand the function's parameter used once on, one back edge a trip: the
+# shape on which the contexts were read by walking the whole function again
+# until nothing rose, once per back edge a fact crossed, so the verifier's
+# work grew with the square of the loop. Compiled at its size and at twice
+# it, no count of the compiler's work, each value's ways read among them,
+# grows faster than the program.
+step_limit=120
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+scale_relation context-chain

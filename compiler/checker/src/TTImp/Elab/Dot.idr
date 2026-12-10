@@ -1,0 +1,59 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Copyright (c) 2020 Edwin Brady
+module TTImp.Elab.Dot
+
+import Core.Env
+import Core.UnifyState
+
+import Idris.REPL.Opts
+import Idris.Syntax
+
+import TTImp.Elab.Check
+import TTImp.TTImp
+
+%default covering
+
+export
+registerDot : {vars : _} ->
+              {auto c : Ref Ctxt Defs} ->
+              {auto u : Ref UST UState} ->
+              RigCount -> Env Term vars ->
+              FC -> DotReason ->
+              Term vars -> Glued vars ->
+              Core (Term vars, Glued vars)
+registerDot rig env fc reason wantedTm gexpty
+    = do nm <- genName (known KdotTm)
+         expty <- getTerm gexpty
+         metaval <- metaVar fc rig env nm expty
+         addDot fc env nm wantedTm reason metaval
+         let tm = case reason of
+                    UserDotted => Erased fc (Dotted metaval)
+                    _ => metaval
+         pure (tm, gexpty)
+
+export
+checkDot : {vars : _} ->
+           {auto c : Ref Ctxt Defs} ->
+           {auto u : Ref UST UState} ->
+           {auto dl : Ref DLY DelayedElabs} ->
+           {auto e : Ref EST (EState vars)} ->
+           {auto s : Ref Syn SyntaxInfo} ->
+           {auto o : Ref ROpts REPLOpts} ->
+           RigCount -> ElabInfo ->
+           NestedNames vars -> Env Term vars ->
+           FC -> DotReason -> RawImp -> Maybe (Glued vars) ->
+           Core (Term vars, Glued vars)
+checkDot rig elabinfo nest env fc reason tm Nothing
+    = throw (GenericMsg fc ("Dot pattern not valid here (unknown type) "
+                            ++ show tm))
+checkDot rig elabinfo nest env fc reason tm (Just gexpty)
+    = case elabMode elabinfo of
+        InLHS _ =>
+          do (wantedTm, wantedTy) <- check rig
+                                              ({ elabMode := InExpr }
+                                                  elabinfo)
+                                              nest env
+                                              tm (Just gexpty)
+             registerDot rig env fc reason wantedTm gexpty
+        _ => throw (GenericMsg fc ("Dot pattern not valid here (Not LHS) "
+                                   ++ show tm))

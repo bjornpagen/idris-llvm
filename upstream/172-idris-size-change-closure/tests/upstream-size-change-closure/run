@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/172-idris-size-change-closure, carried: the stock Idris's
+# termination check kept every distinct size-change graph between two
+# functions of a component, where only the weakest decide. With the patch
+# it keeps the weakest and checks their idempotent powers: Sets.idr, one
+# function of twelve Nats whose calls each decrease one, checks within a
+# limit the stock Idris passes (its closure holds 4095 graphs, the patched
+# one twelve). The limit is short, since the unpatched check runs for
+# minutes.
+step_limit=20
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+cp "$root/upstream/172-idris-size-change-closure/Sets.idr" "$work/Sets.idr"
+(cd "$work" && pinned_idris --check Sets.idr) > "$work/out" 2>&1
+case $? in
+  0) say "settled: the function checks total within the step limit" ;;
+  124) say "still reproduces: the function does not check within the step limit" ;;
+  *) say "the stock Idris fails on the reproducer, which is not this bug"
+     show "$work/out" ;;
+esac

@@ -1,0 +1,217 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Copies of everyday proofs about programs, by pattern matching, rewrite
+# and auto implicits alone: sizes (addition's identities), lists (append,
+# map and reverse: associativity, fusion, lengths), membership, vectors
+# whose operations keep their size (a linear reverse onto an accumulator,
+# its size moved by a rewrite; an insertion sort), indices below a bound
+# with no case for the empty vector and their bound found by search, and a
+# door's state in its type, used once. Through the frontend at a number of
+# copies and at twice it. The copies are independent, so the definitions
+# the evaluator runs checking them (the count the frontend's timing holds
+# as elaborate-definition-runs) grow with the copies: at twice the copies,
+# within 2.2 times their count at the copies, and every copy checks.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+
+# copy K: the proofs once, every name of them ending in K.
+copy() {
+  k=$1
+  cat <<PROOFS
+-- sizes: addition by the recursion both languages write the same way
+pAdd$k : Nat -> Nat -> Nat
+pAdd$k Z m = m
+pAdd$k (S k) m = S (pAdd$k k m)
+
+addZeroRight$k : (n : Nat) -> pAdd$k n Z = n
+addZeroRight$k Z = Refl
+addZeroRight$k (S k) = cong S (addZeroRight$k k)
+
+addSuccRight$k : (n, m : Nat) -> pAdd$k n (S m) = S (pAdd$k n m)
+addSuccRight$k Z m = Refl
+addSuccRight$k (S k) m = cong S (addSuccRight$k k m)
+
+addComm$k : (n, m : Nat) -> pAdd$k n m = pAdd$k m n
+addComm$k Z m = sym (addZeroRight$k m)
+addComm$k (S k) m = rewrite addComm$k k m in sym (addSuccRight$k m k)
+
+addAssoc$k : (a, b, c : Nat) -> pAdd$k (pAdd$k a b) c = pAdd$k a (pAdd$k b c)
+addAssoc$k Z b c = Refl
+addAssoc$k (S k) b c = cong S (addAssoc$k k b c)
+
+-- lists: length, append, map and reverse
+pLen$k : List a -> Nat
+pLen$k [] = Z
+pLen$k (x :: xs) = S (pLen$k xs)
+
+pApp$k : List a -> List a -> List a
+pApp$k [] ys = ys
+pApp$k (x :: xs) ys = x :: pApp$k xs ys
+
+pMap$k : (a -> b) -> List a -> List b
+pMap$k f [] = []
+pMap$k f (x :: xs) = f x :: pMap$k f xs
+
+pRev$k : List a -> List a
+pRev$k [] = []
+pRev$k (x :: xs) = pApp$k (pRev$k xs) [x]
+
+appNilRight$k : (xs : List a) -> pApp$k xs [] = xs
+appNilRight$k [] = Refl
+appNilRight$k (x :: xs) = cong (x ::) (appNilRight$k xs)
+
+appAssoc$k : (xs, ys, zs : List a) -> pApp$k (pApp$k xs ys) zs = pApp$k xs (pApp$k ys zs)
+appAssoc$k [] ys zs = Refl
+appAssoc$k (x :: xs) ys zs = cong (x ::) (appAssoc$k xs ys zs)
+
+lenApp$k : (xs, ys : List a) -> pLen$k (pApp$k xs ys) = pAdd$k (pLen$k xs) (pLen$k ys)
+lenApp$k [] ys = Refl
+lenApp$k (x :: xs) ys = cong S (lenApp$k xs ys)
+
+lenMap$k : (f : a -> b) -> (xs : List a) -> pLen$k (pMap$k f xs) = pLen$k xs
+lenMap$k f [] = Refl
+lenMap$k f (x :: xs) = cong S (lenMap$k f xs)
+
+mapFusion$k : (f : b -> c) -> (g : a -> b) -> (xs : List a) -> pMap$k f (pMap$k g xs) = pMap$k (\x => f (g x)) xs
+mapFusion$k f g [] = Refl
+mapFusion$k f g (x :: xs) = cong (f (g x) ::) (mapFusion$k f g xs)
+
+mapApp$k : (f : a -> b) -> (xs, ys : List a) -> pMap$k f (pApp$k xs ys) = pApp$k (pMap$k f xs) (pMap$k f ys)
+mapApp$k f [] ys = Refl
+mapApp$k f (x :: xs) ys = cong (f x ::) (mapApp$k f xs ys)
+
+revApp$k : (xs, ys : List a) -> pRev$k (pApp$k xs ys) = pApp$k (pRev$k ys) (pRev$k xs)
+revApp$k [] ys = sym (appNilRight$k (pRev$k ys))
+revApp$k (x :: xs) ys = rewrite revApp$k xs ys in appAssoc$k (pRev$k ys) (pRev$k xs) [x]
+
+revRev$k : (xs : List a) -> pRev$k (pRev$k xs) = xs
+revRev$k [] = Refl
+revRev$k (x :: xs) = rewrite revApp$k (pRev$k xs) [x] in cong (x ::) (revRev$k xs)
+
+lenRev$k : (xs : List a) -> pLen$k (pRev$k xs) = pLen$k xs
+lenRev$k [] = Refl
+lenRev$k (x :: xs) = rewrite lenApp$k (pRev$k xs) [x] in rewrite lenRev$k xs in addComm$k (pLen$k xs) (S Z)
+
+-- membership survives append and map
+data PElem$k : a -> List a -> Type where
+  Here$k : PElem$k x (x :: xs)
+  There$k : PElem$k x xs -> PElem$k x (y :: xs)
+
+elemApp$k : PElem$k x xs -> PElem$k x (pApp$k xs ys)
+elemApp$k Here$k = Here$k
+elemApp$k (There$k e) = There$k (elemApp$k e)
+
+elemMap$k : (f : a -> b) -> PElem$k x xs -> PElem$k (f x) (pMap$k f xs)
+elemMap$k f Here$k = Here$k
+elemMap$k f (There$k e) = There$k (elemMap$k f e)
+
+-- vectors: the size in the type, kept by every operation; a cell holds
+-- its element and tail once, so a vector can be a linear resource
+data PVec$k : Nat -> Type -> Type where
+  VNil$k : PVec$k Z a
+  VCons$k : (1 _ : a) -> (1 _ : PVec$k n a) -> PVec$k (S n) a
+
+vapp$k : PVec$k n a -> PVec$k m a -> PVec$k (pAdd$k n m) a
+vapp$k VNil$k ys = ys
+vapp$k (VCons$k x xs) ys = VCons$k x (vapp$k xs ys)
+
+vmap$k : (a -> b) -> PVec$k n a -> PVec$k n b
+vmap$k f VNil$k = VNil$k
+vmap$k f (VCons$k x xs) = VCons$k (f x) (vmap$k f xs)
+
+vzip$k : PVec$k n a -> PVec$k n b -> PVec$k n (a, b)
+vzip$k VNil$k VNil$k = VNil$k
+vzip$k (VCons$k x xs) (VCons$k y ys) = VCons$k (x, y) (vzip$k xs ys)
+
+vtoList$k : PVec$k n a -> List a
+vtoList$k VNil$k = []
+vtoList$k (VCons$k x xs) = x :: vtoList$k xs
+
+vtoListLen$k : (v : PVec$k n a) -> pLen$k (vtoList$k v) = n
+vtoListLen$k VNil$k = Refl
+vtoListLen$k (VCons$k x xs) = cong S (vtoListLen$k xs)
+
+-- a linear reverse: each cell is used once, and the size moves by a rewrite
+vrevOnto$k : (1 _ : PVec$k n a) -> (1 _ : PVec$k m a) -> PVec$k (pAdd$k n m) a
+vrevOnto$k VNil$k acc = acc
+vrevOnto$k {m} (VCons$k {n = k} x xs) acc = rewrite sym (addSuccRight$k k m) in vrevOnto$k xs (VCons$k x acc)
+
+vrev$k : (1 _ : PVec$k n a) -> PVec$k n a
+vrev$k {n} v = rewrite sym (addZeroRight$k n) in vrevOnto$k v VNil$k
+
+-- sorting keeps the size
+pLeq$k : Nat -> Nat -> Bool
+pLeq$k Z m = True
+pLeq$k (S k) Z = False
+pLeq$k (S k) (S j) = pLeq$k k j
+
+vinsert$k : Nat -> PVec$k n Nat -> PVec$k (S n) Nat
+vinsert$k x VNil$k = VCons$k x VNil$k
+vinsert$k x (VCons$k y ys) = case pLeq$k x y of
+  True => VCons$k x (VCons$k y ys)
+  False => VCons$k y (vinsert$k x ys)
+
+vsort$k : PVec$k n Nat -> PVec$k n Nat
+vsort$k VNil$k = VNil$k
+vsort$k (VCons$k x xs) = vinsert$k x (vsort$k xs)
+
+-- index bounds: an index below the size, and no check where it is read
+data PFin$k : Nat -> Type where
+  FZ$k : PFin$k (S k)
+  FS$k : PFin$k k -> PFin$k (S k)
+
+vindex$k : PFin$k n -> PVec$k n a -> a
+vindex$k FZ$k (VCons$k x xs) = x
+vindex$k (FS$k i) (VCons$k x xs) = vindex$k i xs
+
+finToNat$k : PFin$k n -> Nat
+finToNat$k FZ$k = Z
+finToNat$k (FS$k i) = S (finToNat$k i)
+
+data PLte$k : Nat -> Nat -> Type where
+  LteZ$k : PLte$k Z n
+  LteS$k : PLte$k n m -> PLte$k (S n) (S m)
+
+finBound$k : (i : PFin$k n) -> PLte$k (S (finToNat$k i)) n
+finBound$k FZ$k = LteS$k LteZ$k
+finBound$k (FS$k i) = LteS$k (finBound$k i)
+
+lteAdd$k : (n, m : Nat) -> PLte$k n (pAdd$k n m)
+lteAdd$k Z m = LteZ$k
+lteAdd$k (S k) m = LteS$k (lteAdd$k k m)
+
+natToFin$k : (i : Nat) -> (n : Nat) -> {auto prf : PLte$k (S i) n} -> PFin$k n
+natToFin$k Z (S k) = FZ$k
+natToFin$k (S j) (S k) {prf = LteS$k p} = FS$k (natToFin$k j k)
+
+third$k : PVec$k 5 a -> a
+third$k v = vindex$k (natToFin$k 2 5) v
+
+-- a door's state in its type, each door used once
+data DoorState$k = Opened$k | Closed$k
+
+data Door$k : DoorState$k -> Type where
+  MkDoor$k : (s : DoorState$k) -> Door$k s
+
+openDoor$k : (1 _ : Door$k Closed$k) -> Door$k Opened$k
+openDoor$k (MkDoor$k Closed$k) = MkDoor$k Opened$k
+
+closeDoor$k : (1 _ : Door$k Opened$k) -> Door$k Closed$k
+closeDoor$k (MkDoor$k Opened$k) = MkDoor$k Closed$k
+
+cycleDoor$k : (1 _ : Door$k Closed$k) -> Door$k Closed$k
+cycleDoor$k d = closeDoor$k (openDoor$k d)
+
+PROOFS
+}
+
+copies() {
+  printf 'module Main\n\nimport Prelude\n\n'
+  k=0
+  while [ "$k" -lt "$1" ]; do copy "$k"; k=$((k + 1)); done
+  printf 'main : IO ()\nmain = pure ()\n'
+}
+
+elaborate "$work/copies-4" copies 4
+elaborate "$work/copies-8" copies 8
+elaborate_growth "proofs" elaborate-definition-runs 2.2 4 "$work/copies-4" 8 "$work/copies-8"

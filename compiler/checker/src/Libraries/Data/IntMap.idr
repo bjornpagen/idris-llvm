@@ -1,0 +1,442 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Copyright (c) 2020 Edwin Brady
+module Libraries.Data.IntMap
+
+-- Hand specialised map, for efficiency...
+
+import Data.DPair
+
+%default total
+
+Key : Type
+Key = Int
+
+private
+data Tree : Nat -> Type -> Type where
+  Leaf : Key -> v -> Tree Z v
+  Branch2 : Tree n v -> Key -> Tree n v -> Tree (S n) v
+  Branch3 : Tree n v -> Key -> Tree n v -> Key -> Tree n v -> Tree (S n) v
+
+branch4 :
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v ->
+  Tree (S (S n)) v
+branch4 a b c d e f g =
+  Branch2 (Branch2 a b c) d (Branch2 e f g)
+
+branch5 :
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v ->
+  Tree (S (S n)) v
+branch5 a b c d e f g h i =
+  Branch2 (Branch2 a b c) d (Branch3 e f g h i)
+
+branch6 :
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v ->
+  Tree (S (S n)) v
+branch6 a b c d e f g h i j k =
+  Branch3 (Branch2 a b c) d (Branch2 e f g) h (Branch2 i j k)
+
+branch7 :
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v -> Key ->
+  Tree n v ->
+  Tree (S (S n)) v
+branch7 a b c d e f g h i j k l m =
+  Branch3 (Branch3 a b c d e) f (Branch2 g h i) j (Branch2 k l m)
+
+merge1 : Tree n v -> Key -> Tree (S n) v -> Key -> Tree (S n) v -> Tree (S (S n)) v
+merge1 a b (Branch2 c d e) f (Branch2 g h i) = branch5 a b c d e f g h i
+merge1 a b (Branch2 c d e) f (Branch3 g h i j k) = branch6 a b c d e f g h i j k
+merge1 a b (Branch3 c d e f g) h (Branch2 i j k) = branch6 a b c d e f g h i j k
+merge1 a b (Branch3 c d e f g) h (Branch3 i j k l m) = branch7 a b c d e f g h i j k l m
+
+merge2 : Tree (S n) v -> Key -> Tree n v -> Key -> Tree (S n) v -> Tree (S (S n)) v
+merge2 (Branch2 a b c) d e f (Branch2 g h i) = branch5 a b c d e f g h i
+merge2 (Branch2 a b c) d e f (Branch3 g h i j k) = branch6 a b c d e f g h i j k
+merge2 (Branch3 a b c d e) f g h (Branch2 i j k) = branch6 a b c d e f g h i j k
+merge2 (Branch3 a b c d e) f g h (Branch3 i j k l m) = branch7 a b c d e f g h i j k l m
+
+merge3 : Tree (S n) v -> Key -> Tree (S n) v -> Key -> Tree n v -> Tree (S (S n)) v
+merge3 (Branch2 a b c) d (Branch2 e f g) h i = branch5 a b c d e f g h i
+merge3 (Branch2 a b c) d (Branch3 e f g h i) j k = branch6 a b c d e f g h i j k
+merge3 (Branch3 a b c d e) f (Branch2 g h i) j k = branch6 a b c d e f g h i j k
+merge3 (Branch3 a b c d e) f (Branch3 g h i j k) l m = branch7 a b c d e f g h i j k l m
+
+treeLookup : Key -> Tree n v -> Maybe v
+treeLookup k (Leaf k' v) =
+  if k == k' then
+    Just v
+  else
+    Nothing
+treeLookup k (Branch2 t1 k' t2) =
+  if k <= k' then
+    treeLookup k t1
+  else
+    treeLookup k t2
+treeLookup k (Branch3 t1 k1 t2 k2 t3) =
+  if k <= k1 then
+    treeLookup k t1
+  else if k <= k2 then
+    treeLookup k t2
+  else
+    treeLookup k t3
+
+-- The entry of the least key past `k`: a branch's key bounds its left
+-- subtree's keys from above, so a subtree that may hold one is searched,
+-- the next only where it holds none.
+treeLookupAbove : Key -> Tree n v -> Maybe (Key, v)
+treeLookupAbove k (Leaf k' v) = if k < k' then Just (k', v) else Nothing
+treeLookupAbove k (Branch2 t1 k' t2)
+    = if k < k'
+         then treeLookupAbove k t1 <|> treeLookupAbove k t2
+         else treeLookupAbove k t2
+treeLookupAbove k (Branch3 t1 k1 t2 k2 t3)
+    = if k < k1
+         then treeLookupAbove k t1 <|> treeLookupAbove k t2 <|> treeLookupAbove k t3
+         else if k < k2
+                 then treeLookupAbove k t2 <|> treeLookupAbove k t3
+                 else treeLookupAbove k t3
+
+-- The entry of the least key: the leftmost leaf.
+treeLeast : Tree n v -> (Key, v)
+treeLeast (Leaf k v) = (k, v)
+treeLeast (Branch2 t1 _ _) = treeLeast t1
+treeLeast (Branch3 t1 _ _ _ _) = treeLeast t1
+
+treeInsert' : Key -> v -> Tree n v -> Either (Tree n v) (Tree n v, Key, Tree n v)
+treeInsert' k v (Leaf k' v') =
+  case compare k k' of
+    LT => Right (Leaf k v, k, Leaf k' v')
+    EQ => Left (Leaf k v)
+    GT => Right (Leaf k' v', k', Leaf k v)
+treeInsert' k v (Branch2 t1 k' t2) =
+  if k <= k' then
+    case treeInsert' k v t1 of
+      Left t1' => Left (Branch2 t1' k' t2)
+      Right (a, b, c) => Left (Branch3 a b c k' t2)
+  else
+    case treeInsert' k v t2 of
+      Left t2' => Left (Branch2 t1 k' t2')
+      Right (a, b, c) => Left (Branch3 t1 k' a b c)
+treeInsert' k v (Branch3 t1 k1 t2 k2 t3) =
+  if k <= k1 then
+    case treeInsert' k v t1 of
+      Left t1' => Left (Branch3 t1' k1 t2 k2 t3)
+      Right (a, b, c) => Right (Branch2 a b c, k1, Branch2 t2 k2 t3)
+  else
+    if k <= k2 then
+      case treeInsert' k v t2 of
+        Left t2' => Left (Branch3 t1 k1 t2' k2 t3)
+        Right (a, b, c) => Right (Branch2 t1 k1 a, b, Branch2 c k2 t3)
+    else
+      case treeInsert' k v t3 of
+        Left t3' => Left (Branch3 t1 k1 t2 k2 t3')
+        Right (a, b, c) => Right (Branch2 t1 k1 t2, k2, Branch2 a b c)
+
+treeInsert : Key -> v -> Tree n v -> Either (Tree n v) (Tree (S n) v)
+treeInsert k v t =
+  case treeInsert' k v t of
+    Left t' => Left t'
+    Right (a, b, c) => Right (Branch2 a b c)
+
+delType : Nat -> Type -> Type
+delType Z v = ()
+delType (S n) v = Tree n v
+
+treeDelete : {n : _} -> Key -> Tree n v -> Either (Tree n v) (delType n v)
+treeDelete k (Leaf k' v) =
+  if k == k' then
+    Right ()
+  else
+    Left (Leaf k' v)
+treeDelete {n=S Z} k (Branch2 t1 k' t2) =
+  if k <= k' then
+    case treeDelete k t1 of
+      Left t1' => Left (Branch2 t1' k' t2)
+      Right () => Right t2
+  else
+    case treeDelete k t2 of
+      Left t2' => Left (Branch2 t1 k' t2')
+      Right () => Right t1
+treeDelete {n=S Z} k (Branch3 t1 k1 t2 k2 t3) =
+  if k <= k1 then
+    case treeDelete k t1 of
+      Left t1' => Left (Branch3 t1' k1 t2 k2 t3)
+      Right () => Left (Branch2 t2 k2 t3)
+  else if k <= k2 then
+    case treeDelete k t2 of
+      Left t2' => Left (Branch3 t1 k1 t2' k2 t3)
+      Right () => Left (Branch2 t1 k1 t3)
+  else
+    case treeDelete k t3 of
+      Left t3' => Left (Branch3 t1 k1 t2 k2 t3')
+      Right () => Left (Branch2 t1 k1 t2)
+treeDelete {n=S (S _)} k (Branch2 t1 k' t2) =
+  if k <= k' then
+    case treeDelete k t1 of
+      Left t1' => Left (Branch2 t1' k' t2)
+      Right t1' =>
+        case t2 of
+          Branch2 a b c => Right (Branch3 t1' k' a b c)
+          Branch3 a b c d e => Left (branch4 t1' k' a b c d e)
+  else
+    case treeDelete k t2 of
+      Left t2' => Left (Branch2 t1 k' t2')
+      Right t2' =>
+        case t1 of
+          Branch2 a b c => Right (Branch3 a b c k' t2')
+          Branch3 a b c d e => Left (branch4 a b c d e k' t2')
+treeDelete {n=(S (S _))} k (Branch3 t1 k1 t2 k2 t3) =
+  if k <= k1 then
+    case treeDelete k t1 of
+      Left t1' => Left (Branch3 t1' k1 t2 k2 t3)
+      Right t1' => Left (merge1 t1' k1 t2 k2 t3)
+  else if k <= k2 then
+    case treeDelete k t2 of
+      Left t2' => Left (Branch3 t1 k1 t2' k2 t3)
+      Right t2' => Left (merge2 t1 k1 t2' k2 t3)
+  else
+    case treeDelete k t3 of
+      Left t3' => Left (Branch3 t1 k1 t2 k2 t3')
+      Right t3' => Left (merge3 t1 k1 t2 k2 t3')
+
+treeToList : Tree n v -> List (Key, v)
+treeToList = treeToList' []
+  where
+    treeToList' : forall n . List (Key, v) -> Tree n v -> List (Key, v)
+    treeToList' rest (Leaf k v) = (k, v) :: rest
+    treeToList' rest (Branch2 t1 _ t2)
+        = treeToList' (treeToList' rest t2) t1
+    treeToList' rest (Branch3 t1 _ t2 _ t3)
+        = treeToList' (treeToList' (treeToList' rest t3) t2) t1
+
+export
+data IntMap : Type -> Type where
+  Empty : IntMap v
+  M : (n : Nat) -> Tree n v -> IntMap v
+
+export
+empty : IntMap v
+empty = Empty
+
+export
+lookup : Int -> IntMap v -> Maybe v
+lookup _ Empty = Nothing
+lookup k (M _ t) = treeLookup k t
+
+||| The entry of the least key greater than `k`.
+export
+lookupAbove : Int -> IntMap v -> Maybe (Int, v)
+lookupAbove _ Empty = Nothing
+lookupAbove k (M _ t) = treeLookupAbove k t
+
+||| The entry of the least key.
+export
+leastEntry : IntMap v -> Maybe (Int, v)
+leastEntry Empty = Nothing
+leastEntry (M _ t) = Just (treeLeast t)
+
+export
+insert : Int -> v -> IntMap v -> IntMap v
+insert k v Empty = M Z (Leaf k v)
+insert k v (M _ t) =
+  case treeInsert k v t of
+    Left t' => (M _ t')
+    Right t' => (M _ t')
+
+export
+singleton : Int -> v -> IntMap v
+singleton k v = insert k v empty
+
+export
+insertFrom : List (Int, v) -> IntMap v -> IntMap v
+insertFrom = flip $ foldl $ flip $ uncurry insert
+
+export
+delete : Int -> IntMap v -> IntMap v
+delete _ Empty = Empty
+delete k (M Z t) =
+  case treeDelete k t of
+    Left t' => (M _ t')
+    Right () => Empty
+delete k (M (S _) t) =
+  case treeDelete k t of
+    Left t' => (M _ t')
+    Right t' => (M _ t')
+
+export
+fromList : List (Int, v) -> IntMap v
+fromList l = foldl (flip (uncurry insert)) empty l
+
+export
+toList : IntMap v -> List (Int, v)
+toList Empty = []
+toList (M _ t) = treeToList t
+
+||| Gets the Keys of the map.
+export
+keys : IntMap v -> List Int
+keys = map fst . toList
+
+||| Gets the values of the map. Could contain duplicates.
+export
+values : IntMap v -> List v
+values = map snd . toList
+
+treeMap : (a -> b) -> Tree n a -> Tree n b
+treeMap f (Leaf k v) = Leaf k (f v)
+treeMap f (Branch2 t1 k t2) = Branch2 (treeMap f t1) k (treeMap f t2)
+treeMap f (Branch3 t1 k1 t2 k2 t3)
+    = Branch3 (treeMap f t1) k1 (treeMap f t2) k2 (treeMap f t3)
+
+export
+implementation Functor IntMap where
+  map _ Empty = Empty
+  map f (M n t) = M _ (treeMap f t)
+
+-- A tree mapped keeps its keys where they were, so a lookup takes the same
+-- path through it and finds the value mapped.
+0 treeLookupMap : (f : a -> b) -> (k : Key) -> (t : Tree n a) -> treeLookup k (treeMap f t) = map f (treeLookup k t)
+treeLookupMap f k (Leaf k' v) with (k == k')
+  _ | True = Refl
+  _ | False = Refl
+treeLookupMap f k (Branch2 t1 k' t2) with (k <= k')
+  _ | True = treeLookupMap f k t1
+  _ | False = treeLookupMap f k t2
+treeLookupMap f k (Branch3 t1 k1 t2 k2 t3) with (k <= k1)
+  _ | True = treeLookupMap f k t1
+  _ | False with (k <= k2)
+    _ | True = treeLookupMap f k t2
+    _ | False = treeLookupMap f k t3
+
+||| A map's values mapped hold, at each key, the value there mapped.
+export
+0 lookupMap : (f : a -> b) -> (k : Int) -> (m : IntMap a) -> lookup k (map f m) = map f (lookup k m)
+lookupMap f k Empty = Refl
+lookupMap f k (M n t) = treeLookupMap f k t
+
+||| Two maps alike as `p` and `q` read their values: at every key, what `p`
+||| reads of the one map's value there is what `q` reads of the other's,
+||| and where one holds no value neither does the other.
+public export
+0 Alike : (p : b -> c) -> (q : a -> c) -> IntMap b -> IntMap a -> Type
+Alike p q m' m = (k : Int) -> map p (lookup k m') = map q (lookup k m)
+
+-- A tree whose every value is made from one at the same key, at the same
+-- place, is looked up along the same path as the tree it was made from.
+0 TreeAlike : (p : b -> c) -> (q : a -> c) -> Tree n b -> Tree n a -> Type
+TreeAlike p q t' t = (k : Key) -> map p (treeLookup k t') = map q (treeLookup k t)
+
+0 leafAlike : {0 p : b -> c} -> {0 q : a -> c} -> {k' : Key} -> p y = q x -> TreeAlike p q (Leaf k' y) (Leaf k' x)
+leafAlike same k with (k == k')
+  _ | True = cong Just same
+  _ | False = Refl
+
+0 branch2Alike : {k' : Key} -> TreeAlike p q t1' t1 -> TreeAlike p q t2' t2 ->
+                 TreeAlike p q (Branch2 t1' k' t2') (Branch2 t1 k' t2)
+branch2Alike a1 a2 k with (k <= k')
+  _ | True = a1 k
+  _ | False = a2 k
+
+0 branch3Alike : {k1, k2 : Key} -> TreeAlike p q t1' t1 -> TreeAlike p q t2' t2 -> TreeAlike p q t3' t3 ->
+                 TreeAlike p q (Branch3 t1' k1 t2' k2 t3') (Branch3 t1 k1 t2 k2 t3)
+branch3Alike a1 a2 a3 k with (k <= k1)
+  _ | True = a1 k
+  _ | False with (k <= k2)
+    _ | True = a2 k
+    _ | False = a3 k
+
+-- Each value of a tree made by an action at its place, the first failure
+-- stopping it.
+treeTraverseAlike : Monad m => {0 p : b -> c} -> {0 q : a -> c} ->
+                    ((x : a) -> m (Either e (Subset b (\y => p y = q x)))) -> (t : Tree n a) ->
+                    m (Either e (Subset (Tree n b) (\t' => TreeAlike p q t' t)))
+treeTraverseAlike f (Leaf k v) = do
+  Right (Element y same) <- f v
+    | Left err => pure (Left err)
+  pure (Right (Element (Leaf k y) (leafAlike same)))
+treeTraverseAlike f (Branch2 t1 k t2) = do
+  Right (Element t1' a1) <- treeTraverseAlike f t1
+    | Left err => pure (Left err)
+  Right (Element t2' a2) <- treeTraverseAlike f t2
+    | Left err => pure (Left err)
+  pure (Right (Element (Branch2 t1' k t2') (branch2Alike a1 a2)))
+treeTraverseAlike f (Branch3 t1 k1 t2 k2 t3) = do
+  Right (Element t1' a1) <- treeTraverseAlike f t1
+    | Left err => pure (Left err)
+  Right (Element t2' a2) <- treeTraverseAlike f t2
+    | Left err => pure (Left err)
+  Right (Element t3' a3) <- treeTraverseAlike f t3
+    | Left err => pure (Left err)
+  pure (Right (Element (Branch3 t1' k1 t2' k2 t3') (branch3Alike a1 a2 a3)))
+
+||| Each value of a map made by an action, at its own key, with the evidence
+||| that what `p` reads of the value made is what `q` reads of the value it
+||| was made from; the first failure stops it. The map made is alike the
+||| old one (`Alike`): a reader that holds a key the one map holds a value
+||| at finds the other's value there, with no lookup that can miss.
+export
+traverseAlike : Monad m => {0 p : b -> c} -> {0 q : a -> c} ->
+                ((x : a) -> m (Either e (Subset b (\y => p y = q x)))) -> (t : IntMap a) ->
+                m (Either e (Subset (IntMap b) (\t' => Alike p q t' t)))
+traverseAlike f Empty = pure (Right (Element Empty (\_ => Refl)))
+traverseAlike f (M n t) = do
+  Right (Element t' alike) <- treeTraverseAlike f t
+    | Left err => pure (Left err)
+  pure (Right (Element (M n t') alike))
+
+-- A value that may be absent, mapped, read as the value it was mapped from.
+0 maybeAlike : (f : a -> b) -> ((x : a) -> p (f x) = q x) -> (v : Maybe a) -> map p (map f v) = map q v
+maybeAlike f same Nothing = Refl
+maybeAlike f same (Just x) = cong Just (same x)
+
+||| A map mapped is alike the map it was mapped from, as what `p` reads
+||| after the map is what `q` reads before.
+export
+0 mapAlike : (f : a -> b) -> ((x : a) -> p (f x) = q x) -> (m : IntMap a) -> Alike p q (map f m) m
+mapAlike f same m k = rewrite lookupMap f k m in maybeAlike f same (lookup k m)
+
+||| Merge two maps. When encountering duplicate keys, using a function to combine the values.
+||| Uses the ordering of the first map given.
+export
+mergeWith : (v -> v -> v) -> IntMap v -> IntMap v -> IntMap v
+mergeWith f x y = insertFrom inserted x where
+  inserted : List (Key, v)
+  inserted = do
+    (k, v) <- toList y
+    let v' = (maybe id f $ lookup k x) v
+    pure (k, v')
+
+||| Merge two maps using the Semigroup (and by extension, Monoid) operation.
+||| Uses mergeWith internally, so the ordering of the left map is kept.
+export
+merge : Semigroup v => IntMap v -> IntMap v -> IntMap v
+merge = mergeWith (<+>)
+
+||| Left-biased merge, also keeps the ordering specified by the left map.
+export
+mergeLeft : IntMap v -> IntMap v -> IntMap v
+mergeLeft = mergeWith const
+
+export
+Semigroup v => Semigroup (IntMap v) where
+  (<+>) = merge
+
+export
+(Semigroup v) => Monoid (IntMap v) where
+  neutral = empty

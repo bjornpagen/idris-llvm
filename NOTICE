@@ -1,0 +1,14 @@
+idris-mlir
+Copyright (c) 2026 Bjorn Pagen
+
+This product includes software under the Apache License 2.0 with
+LLVM Exceptions: the LLVM Project (MLIR and LLVM, linked into the
+tools).
+
+compiler/checker/ is derived from Idris 2
+(https://github.com/idris-lang/Idris2), Copyright (c) 2020
+Edwin Brady, under the BSD 3-Clause license in
+compiler/checker/LICENSE.
+
+Third-party components in shipped binaries are inventoried in
+LICENSES/THIRD-PARTY.md.

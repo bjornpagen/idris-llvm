@@ -1,0 +1,182 @@
+Subject: [PATCH] Add a SingleAllocator option for a configuration of one allocator
+
+snmalloc is built for programs whose threads free each other's memory:
+there is one allocator per thread, every free compares the object's
+owning allocator with this one, and every refill checks the allocator's
+message queue. A configuration that makes exactly one allocator, used by
+one thread at a time (a single-threaded runtime that allocates
+allocators eagerly, so `AllocIsPoolAllocated` is false), asks neither
+question, but pays for both on every free and every refill.
+
+`Flags::SingleAllocator` (default false, so no configuration changes)
+states that promise. Under it:
+- `handle_message_queue` runs its action: no message can arrive;
+- `dealloc` frees an owned object locally, since the one allocator owns
+  every owned object, testing only whether the object is owned at all
+  (null and the secondary allocator's objects still go where they went);
+  under `sanity_checks` it still checks that the owner is this allocator;
+- the remote deallocation path is not instantiated, so the remote cache
+  is never filled, and `post` and `flush` have nothing to send.
+A configuration that sets it and pool-allocates its allocators fails to
+compile.
+---
+diff --git a/src/snmalloc/backend_helpers/commonconfig.h b/src/snmalloc/backend_helpers/commonconfig.h
+index d7fc563..ab0f1ac 100644
+--- a/src/snmalloc/backend_helpers/commonconfig.h
++++ b/src/snmalloc/backend_helpers/commonconfig.h
+@@ -67,6 +67,17 @@ namespace snmalloc
+      * (on dealloc and in freelists) otherwise a no-op version is provided.
+      */
+     bool HasDomesticate = false;
++
++    /**
++     * Does this configuration have exactly one `Allocator`, used by one
++     * thread at a time?  If so, every object that an allocator owns is
++     * owned by that one, so no deallocation is remote and no message ever
++     * arrives: deallocation tests only whether the object is owned at all
++     * (null and the secondary allocator's objects are not), and allocation
++     * never checks the message queue.  The code embedding this
++     * configuration makes the one allocator, so it is not pool allocated.
++     */
++    bool SingleAllocator = false;
+   };
+ 
+   struct NoClientMetaDataProvider
+diff --git a/src/snmalloc/mem/corealloc.h b/src/snmalloc/mem/corealloc.h
+index f77df36..200c3ec 100644
+--- a/src/snmalloc/mem/corealloc.h
++++ b/src/snmalloc/mem/corealloc.h
+@@ -109,6 +109,10 @@ namespace snmalloc
+   public:
+     using Config = Config_;
+ 
++    static_assert(
++      !(Config::Options.SingleAllocator && Config::Options.AllocIsPoolAllocated),
++      "A single allocator is made by the code embedding it, not by the pool");
++
+   private:
+     /**
+      * Define local names for specialised versions of various types that are
+@@ -404,13 +408,22 @@ namespace snmalloc
+     SNMALLOC_FAST_PATH decltype(auto)
+     handle_message_queue(Action action, Args... args) noexcept(noexc)
+     {
+-      // Inline the empty check, but not necessarily the full queue handling.
+-      if (SNMALLOC_LIKELY(!has_messages()))
++      if constexpr (Config::Options.SingleAllocator)
+       {
++        // There is no other allocator to send a message.
+         return action(args...);
+       }
++      else
++      {
++        // Inline the empty check, but not necessarily the full queue
++        // handling.
++        if (SNMALLOC_LIKELY(!has_messages()))
++        {
++          return action(args...);
++        }
+ 
+-      return handle_message_queue_slow<noexc>(action, args...);
++        return handle_message_queue_slow<noexc>(action, args...);
++      }
+     }
+ 
+     /**
+@@ -1073,7 +1086,7 @@ namespace snmalloc
+        * well-formedness) of this pointer.  The remainder of the logic will
+        * deal with the object's extent.
+        */
+-      if (SNMALLOC_LIKELY(public_state() == entry.get_remote()))
++      if (SNMALLOC_LIKELY(is_local(entry)))
+       {
+         dealloc_cheri_checks(p_tame.unsafe_ptr());
+         dealloc_local_object(p_tame, entry);
+@@ -1083,6 +1096,28 @@ namespace snmalloc
+       dealloc_remote<CheckInit>(entry, p_tame);
+     }
+ 
++    /**
++     * Is the object `entry` describes owned by this allocator?  With a single
++     * allocator every owned object is this allocator's, so the test is
++     * whether it is owned at all, and that it is this allocator's is
++     * checked only under sanity checks.
++     */
++    SNMALLOC_FAST_PATH bool is_local(const PagemapEntry& entry)
++    {
++      if constexpr (Config::Options.SingleAllocator)
++      {
++        snmalloc_check_client(
++          mitigations(sanity_checks),
++          !entry.is_owned() || public_state() == entry.get_remote(),
++          "Deallocating an object this allocator does not own");
++        return entry.is_owned();
++      }
++      else
++      {
++        return public_state() == entry.get_remote();
++      }
++    }
++
+     SNMALLOC_FAST_PATH void dealloc_local_object(
+       CapPtr<void, capptr::bounds::Alloc> p,
+       const typename Config::PagemapEntry& entry) noexcept
+@@ -1322,33 +1357,38 @@ namespace snmalloc
+     SNMALLOC_FAST_PATH void dealloc_remote(
+       const PagemapEntry& entry, capptr::Alloc<void> p_tame) noexcept
+     {
+-      if (SNMALLOC_LIKELY(entry.is_owned()))
++      // With a single allocator, every owned object is local, so an object
++      // that comes here is owned by no allocator.
++      if constexpr (!Config::Options.SingleAllocator)
+       {
+-        dealloc_cheri_checks(p_tame.unsafe_ptr());
++        if (SNMALLOC_LIKELY(entry.is_owned()))
++        {
++          dealloc_cheri_checks(p_tame.unsafe_ptr());
+ 
+-        // Detect double free of large allocations here.
+-        snmalloc_check_client(
+-          mitigations(sanity_checks),
+-          !entry.is_backend_owned(),
+-          "Memory corruption detected");
++          // Detect double free of large allocations here.
++          snmalloc_check_client(
++            mitigations(sanity_checks),
++            !entry.is_backend_owned(),
++            "Memory corruption detected");
+ 
+-        // Check if we have space for the remote deallocation
+-        if (SNMALLOC_LIKELY(remote_dealloc_cache.reserve_space(entry)))
+-        {
+-          remote_dealloc_cache.template dealloc<sizeof(Allocator)>(
+-            entry.get_slab_metadata(), p_tame, &entropy);
++          // Check if we have space for the remote deallocation
++          if (SNMALLOC_LIKELY(remote_dealloc_cache.reserve_space(entry)))
++          {
++            remote_dealloc_cache.template dealloc<sizeof(Allocator)>(
++              entry.get_slab_metadata(), p_tame, &entropy);
+ #ifdef SNMALLOC_TRACING
+-          message<1024>(
+-            "Remote dealloc fast {} ({}, {})",
+-            address_cast(p_tame),
+-            sizeclass_full_to_size(entry.get_sizeclass()),
+-            address_cast(entry.get_slab_metadata()));
++            message<1024>(
++              "Remote dealloc fast {} ({}, {})",
++              address_cast(p_tame),
++              sizeclass_full_to_size(entry.get_sizeclass()),
++              address_cast(entry.get_slab_metadata()));
+ #endif
++            return;
++          }
++
++          dealloc_remote_slow<CheckInit>(entry, p_tame);
+           return;
+         }
+-
+-        dealloc_remote_slow<CheckInit>(entry, p_tame);
+-        return;
+       }
+ 
+       if (SNMALLOC_LIKELY(p_tame == nullptr))

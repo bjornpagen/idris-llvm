@@ -1,0 +1,155 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Copyright (c) 2020 Edwin Brady
+module Core.Name.Scoped
+
+import public Core.Name
+
+import Data.List
+
+import Libraries.Data.List.SizeOf
+
+import public Libraries.Data.List.Thin
+
+%default total
+
+------------------------------------------------------------------------
+-- Basic type definitions
+
+||| Something which is having similar order as Scope itself
+public export
+Scopeable : (a: Type) -> Type
+Scopeable = List
+
+||| A scope is represented by a list of names. E.g. in the following
+||| rule, the scope Γ is extended with x when going under the λx.
+||| binder:
+|||
+|||    Γ, x ⊢ t : B
+|||  -----------------------------
+|||    Γ    ⊢ λx. t : A → B
+public export
+Scope : Type
+Scope = Scopeable Name
+
+namespace Scope
+  public export
+  empty : Scopeable a
+  empty = []
+
+  public export
+  addInner : Scopeable a -> Scopeable a -> Scopeable a
+  addInner vars inner = inner ++ vars
+
+  public export
+  bind : Scopeable a -> a -> Scopeable a
+  bind vars n = n :: vars
+
+  public export
+  single : a -> Scopeable a
+  single n = [n]
+
+||| A scoped definition is one indexed by a scope
+public export
+Scoped : Type
+Scoped = Scope -> Type
+
+------------------------------------------------------------------------
+-- Compatible variables
+
+public export
+data CompatibleVars : (xs, ys : List a) -> Type where
+   Pre : CompatibleVars xs xs
+   Ext : CompatibleVars xs ys -> CompatibleVars (n :: xs) (m :: ys)
+
+------------------------------------------------------------------------
+-- Concepts
+
+public export
+0 Weakenable : Scoped -> Type
+Weakenable tm = {0 vars, ns : Scope} ->
+  SizeOf ns -> tm vars -> tm (ns ++ vars)
+
+public export
+0 Strengthenable : Scoped -> Type
+Strengthenable tm = {0 vars, ns : Scope} ->
+  SizeOf ns -> tm (ns ++ vars) -> Maybe (tm vars)
+
+public export
+0 GenWeakenable : Scoped -> Type
+GenWeakenable tm = {0 outer, ns, local : Scope} ->
+  SizeOf local -> SizeOf ns -> tm (local ++ outer) -> tm (local ++ (ns ++ outer))
+
+public export
+0 Thinnable : Scoped -> Type
+Thinnable tm = {0 xs, ys : Scope} -> tm xs -> Thin xs ys -> tm ys
+
+public export
+0 Shrinkable : Scoped -> Type
+Shrinkable tm = {0 xs, ys : Scope} -> tm xs -> Thin ys xs -> Maybe (tm ys)
+
+public export
+0 Embeddable : Scoped -> Type
+Embeddable tm = {0 outer, vars : Scope} -> tm vars -> tm (vars ++ outer)
+
+------------------------------------------------------------------------
+-- IsScoped interface
+
+public export
+interface Weaken (0 tm : Scoped) where
+  constructor MkWeaken
+  -- methods
+  weaken : tm vars -> tm (nm :: vars)
+  weakenNs : Weakenable tm
+  -- default implementations
+  weaken = weakenNs (suc zero)
+
+-- This cannot be merged with Weaken because of WkCExp
+public export
+interface GenWeaken (0 tm : Scoped) where
+  constructor MkGenWeaken
+  genWeakenNs : GenWeakenable tm
+
+public export
+interface Strengthen (0 tm : Scoped) where
+  constructor MkStrengthen
+  -- methods
+  strengthenNs : Strengthenable tm
+
+export
+strengthen : Strengthen tm => tm (nm :: vars) -> Maybe (tm vars)
+strengthen = strengthenNs (suc zero)
+
+-- Embedding is free for nameless representations: the outer variables come
+-- after every index already in use, so an implementation rebuilds each node
+-- from the same fields, which is the identity once scopes are erased.
+public export
+interface FreelyEmbeddable (0 tm : Scoped) where
+  constructor MkFreelyEmbeddable
+  embed : Embeddable tm
+
+-- Public, so that a proof reads off a weakening what the general one does.
+public export
+GenWeakenWeakens : GenWeaken tm => Weaken tm
+GenWeakenWeakens = MkWeaken (genWeakenNs zero (suc zero)) (genWeakenNs zero)
+
+FunctorWeaken : Functor f => Weaken tm => Weaken (f . tm)
+FunctorWeaken = MkWeaken (go (suc zero)) go where
+
+  go : Weakenable (f . tm)
+  go s = map (weakenNs s)
+
+export
+MaybeWeaken : Weaken tm => Weaken (Maybe . tm)
+MaybeWeaken = FunctorWeaken
+
+public export
+interface Weaken tm => IsScoped (0 tm : Scoped) where
+  -- methods
+  compatNs : CompatibleVars xs ys -> tm xs -> tm ys
+
+  thin : Thinnable tm
+  shrink : Shrinkable tm
+
+export
+compat : IsScoped tm => tm (m :: xs) -> tm (n :: xs)
+compat = compatNs (Ext Pre)

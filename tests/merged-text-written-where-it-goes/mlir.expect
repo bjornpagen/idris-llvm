@@ -1,0 +1,6 @@
+# The if's string is read only as a piece of the line: each branch writes
+# its text where the line goes, before references are counted. The program
+# is that line, so the property holds of every text of the program: the
+# line's code is the library's text functions, inlined, which state no
+# place of their own.
+graded: text-written

@@ -1,0 +1,3 @@
+main: compile exit 0
+main: status 0, printed 3
+hidden: compile exit 3

@@ -1,0 +1,29 @@
+gen: splitmix64 from state 0, output 0: ok
+gen: splitmix64 from state 0, output 1: ok
+gen: splitmix64 from state 0, output 2: ok
+gen: replaying the tape of seed 1 gives its case: ok
+gen: replaying the tape of seed 2 gives its case: ok
+gen: replaying the tape of seed 3 gives its case: ok
+gen: seededEach gives each seed's case on one tape: ok
+gen: every tape of pair: six values: ok
+gen: every tape of dep, in the odometer's order: ok
+gen: an enumeration past its limit is not whole: ok
+gen: an enumeration past its capacity is not whole: ok
+gen: weighted picks by the running total, never an option of weight 0: ok
+gen: swarm zeroes every option on some tape and keeps it on another: ok
+gen: every candidate is before its tape in shortlex order: ok
+gen: shrinking ends at a failing tape no candidate of which fails: ok
+gen: a draw's loop sums the same seeded and replayed: ok
+fuzz-check: an agreeing output names no case: ok
+fuzz-check: an output with one disagreeing line names that case: ok
+fuzz-check: an output missing one line of a case names that case: ok
+fuzz-check: an empty output names every case: ok
+fuzz-check: seed 1's run prints a line: ok
+fuzz-check: a crash the oracle predicts, met by its cause, names no case: ok
+fuzz-check: a run that returns where the oracle predicts a crash names the case by its ending: ok
+fuzz-check: every guard is given arguments of the types its condition reads: ok
+fuzz-check: no two builtins are spelled alike: ok
+lazy-check: the model's output names no case: ok
+lazy-check: an output with a case's line changed names that case: ok
+lazy-check: an output without a case's lines names that case: ok
+lazy-check: an empty output names every case: ok

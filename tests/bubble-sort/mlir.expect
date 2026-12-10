@@ -1,0 +1,4 @@
+# Idris makes the `if` of `bubble` a case block, which calls `bubble` back;
+# contification makes it part of `bubble` again, so each cell `bubble`
+# takes apart is the one it builds its result in, and none is freed.
+owned: contified resets-unshared reuses-every-cell=@Main.bubble

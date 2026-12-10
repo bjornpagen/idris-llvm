@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# A chain of functions at the graded stage handing one list down exclusive
+# and one shared, and both back up, callers printed first: the shape on
+# which exclusivity was read by rounds, every context of the program read
+# again until no result fell and all of it again until no call's key
+# narrowed, so its work grew with the chain's length times the program.
+# Compiled at its size and at twice it, no count of the compiler's work,
+# exclusivity's among them, grows faster than the program.
+step_limit=120
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+scale_relation exclusive-chain

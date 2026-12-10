@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Two terms the table of types finds one structure (Structure.sameStructure)
+# get one number: the number a structure was given for the first is found
+# for the second (Numbering.numberOf), since numbering reads the bucket of
+# a structure's hash. structure-search checks it over a small scope whole:
+# every term of a small alphabet up to one level of nesting, against a copy
+# built apart and against every term one change away (a location, a name, a
+# kind of name, a constant, a variable, a quantity, a passing, a binder's
+# name, or a child changed so). A hash that read a part the identity does
+# not, or an identity grown coarser than its hash, splits a pair, and the
+# search exits 1 naming the first.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+bounded "$root/compiler/build/exec/structure-search" > "$work/search.out" 2> "$work/search.err"
+status=$?
+say "search: exit $status"
+[ "$status" -eq 0 ] || show "$work/search.out" "$work/search.err"

@@ -1,0 +1,66 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Each compiler as the compiler cache knows it (tools/bootstrap.sh
+# --identity=WHAT), which names its compiles in the cache; printing it
+# builds nothing.
+# - stage1: what decides the code stage 1 makes, so the same from a
+#   toolchain at another path, and under a developer directory the
+#   caller's environment names, which on macOS the bootstrap does not take
+#   (the command line tools' are the host's, tools/host.sh). It names the
+#   llvm it is made from.
+# - host: the content of the binary each host compiler compiles with, as
+#   the compiler names it (-###), so the key changes with that binary, and
+#   not with the binary called, which on macOS is xcrun's shim, one binary
+#   whatever clang it runs.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+identity() {
+  identity_name=$1
+  shift
+  env "$@" sh "$root/tools/bootstrap.sh" "--identity=${identity_name%%-*}" > "$work/$identity_name" 2> "$work/$identity_name.err" && return 0
+  say "$identity_name: tools/bootstrap.sh --identity=${identity_name%%-*} failed"
+  show "$work/$identity_name.err"
+  return 1
+}
+if identity stage1 "IDRIS_MLIR_TOOLCHAIN=$work/here/.toolchain"; then
+  for other in stage1-elsewhere stage1-developer-dir; do
+    case $other in
+      stage1-elsewhere) identity stage1-elsewhere "IDRIS_MLIR_TOOLCHAIN=$work/another/path/.toolchain" || continue ;;
+      stage1-developer-dir) identity stage1-developer-dir "IDRIS_MLIR_TOOLCHAIN=$work/here/.toolchain" \
+        "DEVELOPER_DIR=$work/no-developer-dir" || continue ;;
+    esac
+    if cmp -s "$work/stage1" "$work/$other"; then
+      say "$other: the same stage 1"
+    else
+      say "$other: another stage 1"
+      diff "$work/stage1" "$work/$other" | head -n 20 | sed 's/^/  | /'
+    fi
+  done
+  if grep -Eq '^llvm [0-9a-f]{40}$' "$work/stage1"; then
+    say "stage1 names the llvm revision it is made from"
+  else
+    say "stage1 names no llvm revision"
+    show "$work/stage1"
+  fi
+fi
+# The host's compilers, each by the binary it compiles with as it names it
+# itself, which the identity's digest must be, and which, where the binary
+# called is another (a shim, a driver), is not the one called.
+if identity host "IDRIS_MLIR_TOOLCHAIN=$work/here/.toolchain"; then
+  while read -r name digest; do
+    case $name in cc) language=c ;; c++) language=c++ ;; *) say "host names a compiler $name"; continue ;; esac
+    compiling=$(env DEVELOPER_DIR="$macos_developer_dir" "$name" -### -x "$language" -c /dev/null -o /dev/null 2>&1 |
+      sed -n 's|^ "\{0,1\}\(/[^" ]*\)"\{0,1\} .*|\1|p' | head -n 1)
+    called=$(command -v "$name")
+    if [ ! -f "$compiling" ]; then
+      say "$name: names no binary it compiles with"
+    elif [ "$digest" != "$(sha256 "$compiling" | cut -c1-64)" ]; then
+      say "$name: known by another binary than the one it compiles with ($compiling)"
+    elif ! cmp -s "$called" "$compiling" && [ "$digest" = "$(sha256 "$called" | cut -c1-64)" ]; then
+      say "$name: known by the binary called ($called)"
+    else
+      say "$name: known by the binary it compiles with"
+    fi
+  done < "$work/host"
+  [ "$(wc -l < "$work/host" | tr -d ' ')" -eq 2 ] || say "host names $(wc -l < "$work/host" | tr -d ' ') compilers, not cc and c++"
+fi

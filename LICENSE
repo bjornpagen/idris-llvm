@@ -1,0 +1,29 @@
+Copyright © 2026 Bjorn Pagen <11238136+bjornpagen@users.noreply.github.com>
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+That is this repository's own licence (SPDX: 0BSD), and it is not the
+only one here. Every file names its own on its first line
+(`SPDX-License-Identifier:`); the full texts are in LICENSES/.
+The parts:
+
+- Ours (0BSD): everything not named below.
+- compiler/checker/ is derived from Idris 2
+  (https://github.com/idris-lang/Idris2) and is distributed under its
+  own BSD-3-Clause licence, in compiler/checker/LICENSE.
+- upstream/ holds patches to the pinned upstreams; each is under the
+  licence of the project whose files it changes.
+- third_party/ holds unmodified pins under their own licences;
+  LICENSES/THIRD-PARTY.md inventories what reaches a shipped binary.
+- sources/ holds snapshots of papers and upstream documentation,
+  each under its own terms with its provenance in place; it is a
+  library, not part of the software.

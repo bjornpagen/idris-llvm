@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Reference counting counts: one reference more, and one less saying
+# whether it was the last, a dead cell then freed by free_token and nothing
+# it holds released, which its type's release does (the compiler's, which
+# the suite's compiled programs check on this runtime); each kind of counted
+# word's entry leaves alone the words its kind admits besides a cell; a copy
+# of a memref's view of words writes each element in place, whatever its
+# strides, counting nothing; a string operation's result is never its
+# operand (rc.c).
+# Each runs as a program on the checked runtime: one that returns with a
+# cell still held ends as its internal error, and a crash counts no cell.
+# Every entry point that takes a handle gives, on each kind of handle
+# (null, the standard streams, a file open and closed, a directory), its
+# result and the errno it leaves (handles.c).
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+# Each program, of the checked runtime (checked.h), is linked with the
+# count of the cells it holds (harness/prop/held.cpp).
+build_program "$here/rc.c" "$work/rc" "$root/harness/prop/held.cpp" || exit 0
+
+# rc_mode [MODE]: rc in MODE; its exit status, then every line of its
+# stdout and stderr.
+rc_mode() {
+  bounded "$work/rc" "$@" > "$work/mode.out" 2> "$work/mode.err"
+  say "rc${1:+ $1}: exit $?"
+  cat "$work/mode.out"
+  sed 's/^/  stderr | /' "$work/mode.err"
+}
+rc_mode
+rc_mode leak
+rc_mode crash
+
+build_program "$here/handles.c" "$work/handles" "$root/harness/prop/held.cpp" || exit 0
+# handles writes to standard output and error through the runtime, in one
+# order, so both go to one file; its standard input is a file of its own.
+bounded "$work/handles" > "$work/handles.out" 2>&1
+say "handles: exit $?"
+cat "$work/handles.out"

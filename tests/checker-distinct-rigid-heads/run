@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Two Church trees of depth D claimed equal, one with `leaf` at its leaves
+# and one with a variable `x` there (smalltt's TreeConvM, its unknown leaf
+# made a bound variable). The first leaf sets `l` against `x t n l`: two
+# distinct variables that each stand for any value, which no solution
+# makes equal, so the checker refuses the program there. At depths 16 and
+# 32 it is refused within the step limit; holding that constraint back at
+# every leaf and retrying it took time exponential in the depth (over a
+# minute at depth 12).
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+
+trees() {
+  printf 'module Main\n\nimport Prelude\n\n'
+  printf 'CNat : Type\nCNat = (n : Type) -> (n -> n) -> n -> n\n\n'
+  printf 'suc : CNat -> CNat\nsuc = \\a, n, s, z => s (a n s z)\n\n'
+  printf 'n2 : CNat\nn2 = \\n, s, z => s (s z)\n\n'
+  printf 'Tree : Type\nTree = (T : Type) -> (T -> T -> T) -> T -> T\n\n'
+  printf 'leaf : Tree\nleaf = \\t, n, l => l\n\n'
+  printf 'node : Tree -> Tree -> Tree\nnode = \\t1, t2, t, n, l => n (t1 t n l) (t2 t n l)\n\n'
+  printf 'fullTree : CNat -> Tree\nfullTree = \\n => n Tree (\\t => node t t) leaf\n\n'
+  printf 'fullTreeWithLeaf : Tree -> CNat -> Tree\nfullTreeWithLeaf = \\bottom, n => n Tree (\\t => node t t) bottom\n\n'
+  printf 'CEq : {A : Type} -> A -> A -> Type\nCEq = \\x, y => (P : A -> Type) -> P x -> P y\n\n'
+  printf 'crefl : {A : Type} -> {x : A} -> CEq {A} x x\ncrefl = \\p, px => px\n\n'
+  printf 'depth : CNat\ndepth = '
+  i=2; while [ "$i" -lt "$1" ]; do printf 'suc ('; i=$((i + 1)); done
+  printf 'n2'
+  i=2; while [ "$i" -lt "$1" ]; do printf ')'; i=$((i + 1)); done
+  printf '\n\nbad : {x : Tree} -> CEq (fullTree Main.depth) (fullTreeWithLeaf x Main.depth)\nbad = crefl\n\n'
+  printf 'main : IO ()\nmain = pure ()\n'
+}
+
+# refused D: whether the trees of depth D are refused, at the leaf.
+refused() {
+  mkdir -p "$work/trees-$1"
+  trees "$1" > "$work/trees-$1/Main.idr"
+  compile_program "$work/trees-$1/Main.idr" Main
+  cat "$work/compile.out" "$work/compile.err" > "$work/trees-$1.log"
+  if [ "$compiled" = 0 ]; then
+    say "depth $1: accepted"
+  elif grep -qF 'x t n l' "$work/trees-$1.log"; then
+    say "depth $1: refused at the leaf"
+  else
+    say "depth $1: not refused at the leaf"
+    show "$work/trees-$1.log"
+  fi
+}
+
+refused 16
+refused 32

@@ -1,0 +1,3 @@
+# Marking a function again once callee code is written into it tests no
+# bound twice: each premise check stands once.
+first: premise-checked-once

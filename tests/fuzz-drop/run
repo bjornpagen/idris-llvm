@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# The drop fuzzer (harness/Drop.idr) on one seed of its regression corpus,
+# the run's parameter (Main.idr, regressionSeeds): programs of drawn data
+# types (two mutually recursive families of Ints, Strings, Integers past the
+# small range, lists, lazy values and each other), each value built some
+# levels deep and summed once, twice, through a pair or at its head alone,
+# compiled with the checked runtime. Every run exits 0 with nothing on
+# stderr: every cell the values made was freed by its type's release exactly
+# once, none touched after it was freed and none live at exit. Each case
+# prints the sum its model computes. Every seed gives the same transcript.
+# First, the checker's own checks, on the runner: the model's output names
+# no case, and one with a line changed or left out names that case.
+# One compilation of a generated program.
+test_limit=1800
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+"$runtests" --drop-program checks > "$work/checker"
+if [ ! -s "$work/checker" ]; then
+  say "the checker's own checks: none printed"
+elif grep -qv ': ok$' "$work/checker"; then
+  say "the checker's own checks: some fail on the runner:"
+  grep -v ': ok$' "$work/checker" | sed 's/^/  /'
+else
+  say "the checker's own checks: each holds on the runner"
+fi
+fuzz_drop "$parameter"

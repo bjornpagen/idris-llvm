@@ -1,0 +1,3 @@
+# corner takes a Board apart and reads two of the Cells its array holds:
+# the array is held whole, so reading builds nothing.
+first: builds-nothing=@Main.corner

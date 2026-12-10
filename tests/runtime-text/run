@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# The runtime's integer text holds to its meaning in the runtime, on every
+# case a property draws and every input of its box: str_put_s and
+# str_put_u write snprintf's decimal text and str_put_big GMP's, each into
+# a string of the size its text_bytes gives, `cast` from String to an
+# integer reads what its grammar generates as its value and every other
+# string as 0, the texts round-trip, and every operation borrows its
+# argument and returns one owned result (text.cpp). Words are drawn at the
+# edges of int64, uint64 and the small range (2^62), bigs at bigmodel's.
+# Each run draws from a fresh seed, which a failure names; then each check
+# runs with its own planted fault and must catch it. The report beside the
+# transcript says how the cases fell into classes.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$root/harness/prop/prop.sh"
+build_program "$here/text.cpp" "$work/text" || exit 0
+# Debt: 20000 cases a property ran in 4 seconds on the coding machine (the
+# host's clang, arm64 macOS), most of it the capture's 20000 temporary
+# files; the owner's build sets the number so that the program ends well
+# within step_limit on both targets.
+prop_run "$work/text" --cases 20000

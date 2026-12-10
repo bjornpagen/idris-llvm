@@ -1,0 +1,4 @@
+licenses: every file in scope names its licence
+texts: 0BSD BSD-3-Clause
+witness: each planted file is found
+near miss: nothing found

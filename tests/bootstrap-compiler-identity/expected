@@ -1,0 +1,5 @@
+stage1-elsewhere: the same stage 1
+stage1-developer-dir: the same stage 1
+stage1 names the llvm revision it is made from
+cc: known by the binary it compiles with
+c++: known by the binary it compiles with

@@ -1,0 +1,3 @@
+# The writes take a Fin whose premise a total function gives, a
+# fact whatever the loop around them, so the loop keeps no guard.
+owned: no-guards=@Main.fill

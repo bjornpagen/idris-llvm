@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# FunctionAttrs bounds a call's argument memory effects by each argument's
+# parameter (upstream/161-function-attrs-argument-modref): a function that
+# passes its own pointer only to a readonly parameter, and a local to a
+# writeonly one, reads argument memory and writes none.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+bounded "$llvm_bin/opt" -passes=function-attrs -S \
+  "$root/upstream/161-function-attrs-argument-modref/reads.ll" > "$work/out.ll" 2> "$work/err"
+status=$?
+reads=$(sed -n 's/^define i64 @reads(.*) #\([0-9]*\) {$/\1/p' "$work/out.ll")
+if [ "$status" -eq 0 ] && [ -n "$reads" ] &&
+   grep -q "^attributes #$reads = {.*memory(argmem: read)" "$work/out.ll"; then
+  say "reads: fixed (it reads argument memory and writes none)"
+else
+  say "reads: still reproduces (exit $status)"
+  sed 's/^/  | /' "$work/err"
+  grep -E '^define|^attributes' "$work/out.ll" | sed 's/^/  | /'
+fi

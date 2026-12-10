@@ -1,0 +1,3 @@
+# The action's text is read in place, static by its type: nothing counts
+# static data anywhere.
+owned: statics-uncounted

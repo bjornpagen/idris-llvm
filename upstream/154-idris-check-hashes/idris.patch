@@ -1,0 +1,249 @@
+diff --git a/src/Core/Binary.idr b/src/Core/Binary.idr
+index 2a337b3..3c1bf35 100644
+--- a/src/Core/Binary.idr
++++ b/src/Core/Binary.idr
+@@ -301,7 +301,7 @@ writeToTTC extradata sourceFileName ttcFileName
+          defs <- get Ctxt
+          ust <- get UST
+          gdefs <- getSaveDefs (currentNS defs) (keys (toSave defs)) [] defs
+-         sourceHash <- hashFileWith defs.options.hashFn sourceFileName
++         sourceHash <- hashFile sourceFileName
+          totalReq <- getDefaultTotalityOption
+          log "ttc.write" 5 $ unwords
+            [ "Writing", ttcFileName
+diff --git a/src/Core/Binary/Prims.idr b/src/Core/Binary/Prims.idr
+index 1e47c00..d7d48d4 100644
+--- a/src/Core/Binary/Prims.idr
++++ b/src/Core/Binary/Prims.idr
+@@ -3,6 +3,7 @@ module Core.Binary.Prims
+ import Core.Context.Context
+ import Core.Core
+ 
++import Data.Bits
+ import Data.Buffer
+ import Data.List.Elem
+ import Data.List1
+@@ -15,7 +16,6 @@ import public Libraries.Utils.Binary
+ import public Libraries.Utils.String
+ import Libraries.Data.WithDefault
+ 
+-import System.Info
+ import System.File
+ 
+ -- A label for binary states
+@@ -471,28 +471,25 @@ modTime fname
+        coreLift $ closeFile f
+        pure $ t.mtime
+ 
+-export
+-hashFileWith : Maybe String -> String -> Core (Maybe String)
+-hashFileWith Nothing _ = pure Nothing
+-hashFileWith (Just sha256sum) fileName
+-  = do Right fileHandle <- coreLift $ popen
+-            (sha256sum ++ " \"" ++ osEscape fileName ++ "\"") Read
+-         | Left _ => err
+-       Right hashLine <- coreLift $ fGetLine fileHandle
+-         | Left _ =>
+-           do ignore $ coreLift $ pclose fileHandle
+-              err
+-       ignore $ coreLift $ pclose fileHandle
+-       let w@(_::_) = words hashLine
+-         | Nil => err
+-       pure $ Just $ last w
++||| The hash of a file's bytes, made in this process: FNV-1a over 64 bits,
++||| with the file's length. No tool is run, so it is the same on every
++||| system and asks nothing of the host's tools; nothing, where the file
++||| cannot be read.
++export
++hashFile : String -> Core (Maybe String)
++hashFile fileName
++  = do Right buf <- coreLift $ createBufferFromFile fileName
++         | Left _ => pure Nothing
++       size <- coreLift $ rawSize buf
++       h <- coreLift $ fnv buf size 0 0xcbf29ce484222325
++       pure $ Just $ "fnv1a64:" ++ show size ++ ":" ++ show h
+   where
+-    err : Core a
+-    err = coreFail $ InternalError ("Can't get " ++ sha256sum ++ " of " ++ fileName)
+-    osEscape : String -> String
+-    osEscape = if isWindows
+-      then id
+-      else escapeStringUnix
++    fnv : Buffer -> Int -> Int -> Bits64 -> IO Bits64
++    fnv buf size i h
++      = if i >= size
++           then pure h
++           else do b <- getBits8 buf i
++                   fnv buf size (i + 1) ((h `xor` cast b) * 0x100000001b3)
+ 
+ export
+ TTC a => TTC (SnocList a) where
+diff --git a/src/Core/Options.idr b/src/Core/Options.idr
+index 0c79b5d..4ab227a 100644
+--- a/src/Core/Options.idr
++++ b/src/Core/Options.idr
+@@ -237,7 +237,6 @@ record Options where
+   primnames : PrimNames
+   extensions : List LangExt
+   additionalCGs : List (String, CG)
+-  hashFn : Maybe String
+   -- fullName and definition for %foreign_impl
+   foreignImpl : SortedSet (Name, String)
+ 
+@@ -289,31 +288,12 @@ export
+ defaultElab : ElabDirectives
+ defaultElab = MkElabDirectives True True CoveringOnly 3 50 25 5 True
+ 
+--- FIXME: This turns out not to be reliably portable, since different systems
+--- may have tools with the same name but different required arugments. We
+--- probably need another way (perhaps our own internal hash function, although
+--- that's not going to be as good as sha256).
+-export
+-defaultHashFn : Core (Maybe String)
+-defaultHashFn
+-    = do Nothing <- coreLift $ pathLookup ["sha256sum", "gsha256sum"]
+-           | Just p => pure $ Just $ p ++ " --tag"
+-         Nothing <- coreLift $ pathLookup ["sha256"]
+-           | Just p => pure $ Just p
+-         Nothing <- coreLift $ pathLookup ["openssl"]
+-           | Just p => pure $ Just $ p ++ " sha256"
+-         pure Nothing
+-
+ export
+ defaults : Core Options
+ defaults
+-    = do -- hashFn <- defaultHashFn
+-         -- Temporarily disabling the hash function until we have a more
+-         -- portable way of working out what to call, and allowing a way for
+-         -- it to fail gracefully.
+-         pure $ MkOptions
++    = pure $ MkOptions
+            defaultDirs defaultPPrint defaultSession defaultElab Nothing Nothing
+-           (MkPrimNs Nothing Nothing Nothing Nothing Nothing Nothing Nothing) [] [] Nothing empty
++           (MkPrimNs Nothing Nothing Nothing Nothing Nothing Nothing Nothing) [] [] empty
+ 
+ -- Reset the options which are set by source files
+ export
+diff --git a/src/Idris/CommandLine.idr b/src/Idris/CommandLine.idr
+index 53dbbb2..ef2d09e 100644
+--- a/src/Idris/CommandLine.idr
++++ b/src/Idris/CommandLine.idr
+@@ -269,7 +269,7 @@ options = [MkOpt ["--check", "-c"] [] [CheckOnly]
+ 
+            optSeparator,
+            MkOpt ["-Xcheck-hashes"] [] [HashesInsteadOfModTime]
+-             (Just "Use SHA256 hashes instead of modification time to determine if a source file needs rebuilding"),
++             (Just "Use hashes of each source file's content and its imports' interfaces instead of modification time to determine if a source file needs rebuilding"),
+            MkOpt ["-Xcase-tree-opt"] [] [CaseTreeHeuristics]
+               (Just "Apply experimental optimizations to case tree generation"),
+ 
+diff --git a/src/Idris/ModTree.idr b/src/Idris/ModTree.idr
+index 9b3dd91..7f590b0 100644
+--- a/src/Idris/ModTree.idr
++++ b/src/Idris/ModTree.idr
+@@ -156,24 +156,25 @@ needsBuildingTime : {auto c : Ref Ctxt Defs} ->
+ needsBuildingTime sourceFile ttcFile depFiles
+   = isTTCOutdated ttcFile (sourceFile :: depFiles)
+ 
++||| Whether an import's interface has changed since the module was built:
++||| the interface hash the import's TTC holds now is none of those the
++||| module's TTC recorded for its imports when it was built (`stored`).
+ needsBuildingDepHash : {auto c : Ref Ctxt Defs} ->
+-                 String -> Core Bool
+-needsBuildingDepHash depFileName
+-  = catch (do defs                   <- get Ctxt
+-              depTTCFileName         <- getTTCFileName depFileName "ttc"
+-              not <$> unchangedHash defs.options.hashFn depTTCFileName depFileName)
+-          (\error => pure False)
++                       (stored : List Int) -> (depTTCFileName : String) -> Core Bool
++needsBuildingDepHash stored depTTCFileName
++  = do (_, depInterfaceHash) <- readHashes depTTCFileName
++       pure $ not (depInterfaceHash `elem` stored)
+ 
+-||| Build from source if any of the dependencies, or the associated source file,
+-||| have been modified from the stored hashes.
++||| Build from source if the source file's content is not what the TTC was
++||| built from, or if an import's interface has changed since it was built.
+ needsBuildingHash : {auto c : Ref Ctxt Defs} ->
+                     (sourceFile : String) -> (ttcFile : String) ->
+                     (depFiles : List String) -> Core Bool
+ needsBuildingHash sourceFile ttcFile depFiles
+-  = do defs                <- get Ctxt
+-       sourceUnchanged <- unchangedHash defs.options.hashFn ttcFile sourceFile
+-       depFilesHashDiffers <- any id <$> traverse needsBuildingDepHash depFiles
+-       pure $ (not sourceUnchanged) || depFilesHashDiffers
++  = do sourceUnchanged <- unchangedHash ttcFile sourceFile
++       stored <- map snd <$> readImportHashes ttcFile
++       depInterfaceChanged <- any id <$> traverse (needsBuildingDepHash stored) depFiles
++       pure $ (not sourceUnchanged) || depInterfaceChanged
+ 
+ export
+ needsBuilding :
+diff --git a/src/Idris/ProcessIdr.idr b/src/Idris/ProcessIdr.idr
+index 8056d69..9eda3f4 100644
+--- a/src/Idris/ProcessIdr.idr
++++ b/src/Idris/ProcessIdr.idr
+@@ -254,11 +254,11 @@ isTTCOutdated ttcFile sourceFiles
+            :: zipWith (\ src, tm => "\{src} : \{show tm}") sourceFiles srcTimes
+        pure $ any (>= ttcTime) srcTimes
+ 
+-||| If the source files hash hasn't changed
++||| If the source file's content is the content its TTC was built from
+ export
+-unchangedHash : (hashFn : Maybe String) -> (ttcFileName : String) -> (sourceFileName : String) -> Core Bool
+-unchangedHash hashFn ttcFileName sourceFileName
+-  = do Just sourceCodeHash        <- hashFileWith hashFn sourceFileName
++unchangedHash : (ttcFileName : String) -> (sourceFileName : String) -> Core Bool
++unchangedHash ttcFileName sourceFileName
++  = do Just sourceCodeHash        <- hashFile sourceFileName
+              | _ => pure False
+        (Just storedSourceHash, _) <- readHashes ttcFileName
+              | _ => pure False
+@@ -326,7 +326,7 @@ processMod sourceFileName ttcFileName msg sourcecode origin
+           show (sort storedImportInterfaceHashes)
+ 
+         let isUnchanged = if session.checkHashesInsteadOfModTime
+-                             then unchangedHash (defs.options.hashFn)
++                             then unchangedHash
+                              else (\ttc,src => not <$> (isTTCOutdated ttc [src]))
+         sourceUnchanged <- isUnchanged ttcFileName sourceFileName
+ 
+diff --git a/src/Idris/SetOptions.idr b/src/Idris/SetOptions.idr
+index f7b9b66..dfcf8db 100644
+--- a/src/Idris/SetOptions.idr
++++ b/src/Idris/SetOptions.idr
+@@ -530,8 +530,7 @@ preOptions (IgnoreShadowingWarnings :: opts)
+     = do updateSession ({ showShadowingWarning := False })
+          preOptions opts
+ preOptions (HashesInsteadOfModTime :: opts)
+-    = do throw (InternalError "-Xcheck-hashes disabled (see issue #1935)")
+-         updateSession ({ checkHashesInsteadOfModTime := True })
++    = do updateSession ({ checkHashesInsteadOfModTime := True })
+          preOptions opts
+ preOptions (CaseTreeHeuristics :: opts)
+     = do updateSession ({ caseTreeHeuristics := True })
+diff --git a/tests/idris2/misc/import001/expected b/tests/idris2/misc/import001/expected
+index ae7bdbf..0f83a7c 100644
+--- a/tests/idris2/misc/import001/expected
++++ b/tests/idris2/misc/import001/expected
+@@ -6,3 +6,5 @@ Test> Bye for now!
+ 2/3: Building Mult (Mult.idr)
+ Test> S (S (S (S (S (S (S (S (S (S (S (S (S (S (S (S (S (S Z)))))))))))))))))
+ Test> Bye for now!
++Test> S (S (S (S (S (S (S (S (S (S (S (S (S (S (S (S (S (S Z)))))))))))))))))
++Test> Bye for now!
+diff --git a/tests/idris2/misc/import001/run b/tests/idris2/misc/import001/run
+index 4a2c68b..82164e6 100755
+--- a/tests/idris2/misc/import001/run
++++ b/tests/idris2/misc/import001/run
+@@ -5,7 +5,6 @@ sleep 1
+ touch Mult.idr
+ idris2 --no-prelude Test.idr < input
+ 
+-# Disabled until we have a portable way to do this
+-#sleep 1
+-#touch Mult.idr
+-#idris2 --no-prelude -Xcheck-hashes Test.idr < input
++sleep 1
++touch Mult.idr
++idris2 --no-prelude -Xcheck-hashes Test.idr < input

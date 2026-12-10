@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/121-constant-fold-fp-arguments, carried: with FP call folding
+# disabled (as idris-mlir always runs), the toolchain's opt simplifies a
+# direct call to a declared i32 (double) function without crashing, and
+# leaves the call unfolded, as the flag asks. At the pin,
+# canConstantFoldCallTo reads the callee's arguments as an array of
+# Value* and segfaults.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+input=$root/upstream/121-constant-fold-fp-arguments/fp-fold.ll
+if ! bounded "$llvm_bin/opt" --disable-fp-call-folding -passes=early-cse "$input" -S -o "$work/out.ll" 2> "$work/err"; then
+  say "still reproduces (opt crashed or failed on the call)"
+  show "$work/err"
+elif grep -q 'call i32 @classify' "$work/out.ll"; then
+  say "no crash, and the call stays unfolded as the flag asks"
+else
+  say "no crash, but the call is gone: FP folding was not disabled"
+  show "$work/out.ll"
+fi

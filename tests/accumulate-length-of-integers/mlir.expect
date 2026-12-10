@@ -1,0 +1,4 @@
+# Prelude's length over Integers combines its self call's result by an
+# exact law, through the grade casts counting leaves on the way: a loop
+# carrying the count, so its code pushes no frame.
+owned: pushes-no-frame=@Prelude.Types.List.length

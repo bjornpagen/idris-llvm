@@ -1,0 +1,4 @@
+frame-stack: ok
+frame-stack: exit 0
+mutants: each caught
+frame-stack --mutants: exit 0

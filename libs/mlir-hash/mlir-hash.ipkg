@@ -1,0 +1,11 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package mlir-hash
+version = 0.1.0
+
+brief = "XXH3's 128-bit hash of a byte array in plain Idris over base's Bits64, every read typed inside the bytes it reads, the one copy the frontend and the type checker import"
+authors = "idris-mlir"
+
+depends = base, mlir-linear, mlir-array
+
+modules = Hash.XXH3

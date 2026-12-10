@@ -1,0 +1,195 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# The growth check's laws, through the frontend at a size and at twice it,
+# each a count its timing holds beside its time:
+# - families: h takes k families, each Type -> Type with a constraint, at
+#   three type constructors, from three calls, each one combination: the
+#   check reads h at the combinations its calls give (growth-readings),
+#   where reading every combination of what its parameters can be made 4^k;
+# - held: a dictionary held d levels deep, each level given by any of three
+#   implementations, taken apart by use down to its bottom's method: the
+#   ways down built alike are one, read once per level (growth-arcs), where
+#   every root at every level made 3^d. Its program grows as d^2 (nine uses
+#   a level, each giving all d levels: 116 dictionary applications at 4,
+#   516 at 8), so its law is stated per dictionary application the program
+#   writes (`applications`): arcs linear in the program, where 3^d made
+#   81 times as many at twice 4;
+# - fanout: n element types dispatched through Nm a => Nm (List a), one site
+#   each: each dispatch enters the List method at the dictionary it names
+#   (growth-reaches), where every head the flow found there made n^2;
+# - chain: n definitions, each with a static type parameter, each calling
+#   the one below: an admitted check raises one slot of its heights for
+#   each parameter's position (growth-raised), where a list of the heads
+#   scanned from its start at every position made n^2; at n, 2n and 4n;
+# - calls: main calls one definition n times at one static type: a
+#   position the calls write is the one it was when first met, so the
+#   graph is as large as its positions (growth-positions), however many
+#   places meet them, where a node for each place made it grow as n.
+# At twice the size each count is within 2.2 times its count at the size,
+# held's arcs per application within 1.25 times their ratio at the size,
+# the graph of calls within 1.0 times.
+step_limit=120
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+
+families() {
+  k=$1
+  printf 'module Main\n\nimport Prelude\n\ninterface Nm2 (f : Type -> Type) where\n  nm2 : f Int -> String\n\n'
+  j=0
+  while [ "$j" -lt 3 ]; do
+    printf 'data F%d a = MkF%d a\n\nNm2 F%d where\n  nm2 (MkF%d x) = "f%d:" ++ prim__cast_IntString x\n\n' "$j" "$j" "$j" "$j" "$j"
+    j=$((j + 1))
+  done
+  printf 'h : {'
+  i=0; while [ "$i" -lt "$k" ]; do [ "$i" -gt 0 ] && printf ', '; printf 'f%d' "$i"; i=$((i + 1)); done
+  printf ' : Type -> Type} -> ('
+  i=0; while [ "$i" -lt "$k" ]; do [ "$i" -gt 0 ] && printf ', '; printf 'Nm2 f%d' "$i"; i=$((i + 1)); done
+  printf ') => '
+  i=0; while [ "$i" -lt "$k" ]; do printf 'f%d Int -> ' "$i"; i=$((i + 1)); done
+  printf 'String\nh'
+  i=0; while [ "$i" -lt "$k" ]; do printf ' x%d' "$i"; i=$((i + 1)); done
+  printf ' = '
+  i=0; while [ "$i" -lt "$k" ]; do [ "$i" -gt 0 ] && printf ' ++ '; printf 'nm2 x%d' "$i"; i=$((i + 1)); done
+  printf '\n\nmain : IO ()\nmain = do\n  line <- getLine\n  let v = prim__cast_StringInt line\n'
+  s=0
+  while [ "$s" -lt 3 ]; do
+    printf '  putStrLn (h'
+    i=0; while [ "$i" -lt "$k" ]; do printf ' (MkF%d v)' "$(( (s + i) % 3 ))"; i=$((i + 1)); done
+    printf ')\n'
+    s=$((s + 1))
+  done
+}
+
+held() {
+  d=$1; m=3
+  printf 'module Main\n\nimport Prelude\n\ninterface L0 a where\n  constructor MkL0\n  l0 : a -> String\n\n'
+  j=1
+  while [ "$j" -le "$d" ]; do
+    printf 'interface L%d a => L%d a where\n  constructor MkL%d\n  l%d : a -> String\n\n' "$((j - 1))" "$j" "$j" "$j"
+    j=$((j + 1))
+  done
+  printf '[l0x] L0 Int where\n  l0 _ = "x"\n\n[l0y] L0 Int where\n  l0 _ = "y"\n\n'
+  i=0
+  while [ "$i" -lt "$m" ]; do
+    printf 'g1_%d : Bool -> L1 Int\ng1_%d b = MkL1 @{if b then l0x else l0y} (\\_ => "1.%d")\n\n' "$i" "$i" "$i"
+    i=$((i + 1))
+  done
+  j=2
+  while [ "$j" -le "$d" ]; do
+    i=0
+    while [ "$i" -lt "$m" ]; do
+      printf 'g%d_%d : L%d Int => L%d Int\ng%d_%d = MkL%d (\\_ => "%d.%d")\n\n' "$j" "$i" "$((j - 1))" "$j" "$j" "$i" "$j" "$j" "$i"
+      i=$((i + 1))
+    done
+    j=$((j + 1))
+  done
+  printf 'use : L%d a => a -> String\nuse @{' "$d"
+  j=$d; while [ "$j" -ge 1 ]; do printf 'MkL%d @{' "$j"; j=$((j - 1)); done
+  printf 'MkL0 f'
+  j=$d; while [ "$j" -ge 1 ]; do printf '} _'; j=$((j - 1)); done
+  printf '} x = f x\n\nmain : IO ()\nmain = do\n  line <- getLine\n  let b = line == "a"\n'
+  # For every level j from 2 and every pair (i, i'), giver i at j over
+  # giver i' below it, giver 0 at every other level: each level's field is
+  # given every one of the three below.
+  j=2
+  while [ "$j" -le "$d" ]; do
+    i=0
+    while [ "$i" -lt "$m" ]; do
+      ip=0
+      while [ "$ip" -lt "$m" ]; do
+        printf '  putStrLn (use @{'
+        lv=$d
+        while [ "$lv" -ge 2 ]; do
+          if [ "$lv" -eq "$j" ]; then g=$i; elif [ "$lv" -eq $((j - 1)) ]; then g=$ip; else g=0; fi
+          printf 'g%d_%d @{' "$lv" "$g"
+          lv=$((lv - 1))
+        done
+        if [ "$j" -eq 2 ]; then g=$ip; else g=0; fi
+        printf 'g1_%d b' "$g"
+        lv=$d; while [ "$lv" -ge 2 ]; do printf '}'; lv=$((lv - 1)); done
+        printf '} 1)\n'
+        ip=$((ip + 1))
+      done
+      i=$((i + 1))
+    done
+    j=$((j + 1))
+  done
+}
+
+chain() {
+  n=$1
+  printf 'module Main\n\nimport Prelude\n\nf0 : {a : Type} -> a -> a\nf0 x = x\n\n'
+  i=1
+  while [ "$i" -lt "$n" ]; do
+    printf 'f%d : {a : Type} -> a -> a\nf%d x = f%d x\n\n' "$i" "$i" "$((i - 1))"
+    i=$((i + 1))
+  done
+  printf 'main : IO ()\nmain = putStrLn (f%d "x")\n' "$((n - 1))"
+}
+
+calls() {
+  n=$1
+  printf 'module Main\n\nimport Prelude\n\nf : {a : Type} -> a -> a\nf x = x\n\nmain : IO ()\nmain = do\n'
+  i=0; while [ "$i" -lt "$n" ]; do printf '  putStrLn (f "x%d")\n' "$i"; i=$((i + 1)); done
+}
+
+fanout() {
+  n=$1
+  printf 'module Main\n\nimport Prelude\n\ninterface Nm a where\n  nm : a -> String\n\n'
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    printf 'data T%d = MkT%d Int\n\nNm T%d where\n  nm (MkT%d x) = "t%d:" ++ prim__cast_IntString x\n\n' "$i" "$i" "$i" "$i" "$i"
+    i=$((i + 1))
+  done
+  printf 'Nm a => Nm (List a) where\n  nm [] = "."\n  nm (x :: xs) = nm x ++ nm xs\n\n'
+  printf 'main : IO ()\nmain = do\n  line <- getLine\n  let v = prim__cast_StringInt line\n'
+  i=0; while [ "$i" -lt "$n" ]; do printf '  putStrLn (nm [MkT%d v])\n' "$i"; i=$((i + 1)); done
+}
+
+# count SHAPE N COUNT: the count the frontend's timing holds as COUNT for
+# SHAPE at N, nothing where the frontend wrote no module.
+count() {
+  at=$work/$1-$2
+  mkdir -p "$at"
+  "$1" "$2" > "$at/Main.idr"
+  (cd "$at" && bounded "$idris_mlir_front" --prefix "$checkout_prefix" --no-prelude \
+     --timing timing.tsv -o m.mlir Main.idr) > "$at.log" 2>&1 &&
+    awk -F '\t' -v name="$3" '$1 == name { print $2 }' "$at/timing.tsv"
+}
+
+# applications SHAPE N: the dictionary applications SHAPE's program at N
+# writes, the measure of a program whose text is not linear in N.
+applications() {
+  grep -o '@{' "$work/$1-$2/Main.idr" | wc -l | tr -d ' '
+}
+
+# law SHAPE N COUNT HUNDREDTHS [MEASURE]: COUNT for SHAPE at twice N within
+# HUNDREDTHS hundredths of its count at N; with MEASURE, COUNT per MEASURE
+# of the program at twice N within HUNDREDTHS hundredths of it at N.
+law() {
+  size=$(count "$1" "$2" "$3")
+  twice=$(count "$1" "$(($2 * 2))" "$3")
+  times=$(awk -v h="$4" 'BEGIN { s = sprintf("%.2f", h / 100); sub(/0$/, "", s); print s }')
+  if [ -z "$size" ] || [ -z "$twice" ]; then
+    say "$1: not checked at both sizes"
+    show "$work/$1-$2.log"
+    show "$work/$1-$(($2 * 2)).log"
+    return
+  fi
+  if [ $# -ge 5 ]; then
+    m=$("$5" "$1" "$2"); m2=$("$5" "$1" "$(($2 * 2))")
+    per=" per $5"; seen="$size per $m, then $twice per $m2"
+  else
+    m=1; m2=1; per=; seen="$size, then $twice"
+  fi
+  if [ $((100 * twice * m)) -le $(($4 * size * m2)) ]; then
+    say "$1: $3$per at twice the size within $times times those at the size"
+  else
+    say "$1: $3$per at twice the size more than $times times those at the size ($seen)"
+  fi
+}
+
+for l in "families 4 growth-readings 220" "held 4 growth-arcs 125 applications" "fanout 60 growth-reaches 220" \
+         "chain 250 growth-raised 220" "chain 500 growth-raised 220" "calls 60 growth-positions 100"; do
+  law $l
+done

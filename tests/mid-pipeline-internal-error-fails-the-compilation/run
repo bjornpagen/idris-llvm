@@ -1,0 +1,81 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# An error the compiler makes in the middle of its pipeline, on the pool's
+# workers, ends the compilation as the compiler's: the status the
+# specification's table gives an internal error, the report's verdict
+# internal, its one error at the op it is about, and no artifact left.
+# planted.mlir is a program at the graded stage holding a buffer whose
+# layout is not the identity: valid where it stands, as idris-mlir-opt
+# verifies it, and refused by the verifier once references are counted, a
+# stage later, where it checks the program's two functions beside each
+# other on two threads. near.mlir is the same program with the identity
+# layout, which compiles: the planted layout alone fails the compilation.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+
+# program NAME LAYOUT: NAME.mlir of the work directory, the graded
+# program whose one buffer is memref<4xi64LAYOUT>.
+program() {
+  buffer="memref<4xi64$2>"
+  cat > "$work/$1.mlir" << EOF_MODULE
+idr.program @$1 root(@main) stage(graded) {
+  idr.func @main() {
+    %b = idr.io.get_byte : () -> i32
+    %x = arith.extui %b : i32 to i64
+    %y = idr.call @kept(%x) : (i64) -> i64
+    idr.io.exit %y : (i64) -> ()
+  }
+  idr.func @kept(%x: i64) -> i64 {
+    %buf = memref.alloc() : $buffer
+    %c1 = arith.constant 1 : index
+    memref.store %x, %buf[%c1] : $buffer
+    %y = memref.load %buf[%c1] : $buffer
+    idr.return %y : i64
+  }
+}
+EOF_MODULE
+}
+
+# compile NAME: idris-mlir compiles NAME.mlir of the work directory, from
+# there, on two threads, to an archive of its objects, its report beside
+# it; the status in $status.
+compile() {
+  (cd "$work" && bounded "$idris_mlir" --num-threads=2 -c "$1.mlir" -o "$1.a" \
+    --report="$1.report") > "$work/$1.out" 2> "$work/$1.err"
+  status=$?
+}
+
+program planted ', strided<[2]>'
+program near ''
+
+if bounded "$idris_mlir_opt" "$work/planted.mlir" -o /dev/null > "$work/verify.out" 2>&1; then
+  say "planted: valid at its stage"
+else
+  say "planted: refused at its own stage"
+  show "$work/verify.out"
+fi
+
+compile planted
+say "planted: exit $status"
+allocation=$(grep -n 'memref.alloc' "$work/planted.mlir" | cut -d: -f1)
+if grep -qx 'verdict: internal' "$work/planted.report" &&
+   [ "$(grep -c '^diagnostic: error ' "$work/planted.report")" -eq 1 ] &&
+   grep -q '^diagnostic: error - \(.*/\)\{0,1\}planted\.mlir:'"$allocation"'$' "$work/planted.report"; then
+  say "planted: an internal error, the only error, at the buffer's allocation"
+else
+  say "planted: not an internal error alone at the buffer's allocation"
+  grep -E '^(verdict|diagnostic):' "$work/planted.report" > "$work/planted.said"
+  show "$work/planted.said" "$work/planted.err"
+fi
+[ -e "$work/planted.a" ] && say "planted: an archive left" || say "planted: no archive"
+
+compile near
+say "near miss: exit $status"
+if grep -qx 'verdict: accepted' "$work/near.report"; then
+  say "near miss: accepted"
+else
+  say "near miss: not accepted"
+  grep -E '^(verdict|diagnostic):' "$work/near.report" > "$work/near.said"
+  show "$work/near.said" "$work/near.err"
+fi
+[ -e "$work/near.a" ] && say "near miss: an archive" || say "near miss: no archive"

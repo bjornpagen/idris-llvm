@@ -1,0 +1,60 @@
+\begin{figure}[t]\label{fig:polytope}
+\noindent%
+{%\vtop{\vskip 0pt
+\begin{minipage}[t]{0.4\textwidth}
+\vskip 0pt
+\begin{tikzpicture}[scale=0.4]
+    % Draw polygon
+    \fill[fill=black!10] (11,0) -- (11,1) coordinate (a_1) -- (10,3) coordinate (a_2) -- (7,5) coordinate (a_3) -- (3,6) coordinate (a_4) -- (0,6) -- (0,0) -- cycle;
+% Draw axes
+    \draw [<->,thick] (0,8) node (yaxis)  {} %[above] {$y$}
+        |- (14,0) node (xaxis) {}; % [right] {$x$};
+    % Draw vertices
+    \fill[black] (a_1) circle (3pt);
+    \fill[blue] (a_2) circle (3pt);
+    \fill[red] (a_3) circle (3pt);
+    \fill[green] (a_4) circle (3pt);
+    % Draw rectangles
+    \draw (yaxis |- a_1) %node[left] {$y'$}
+        -| (xaxis -| a_1);  % node[below] {$x'$};
+    \draw[blue] (yaxis |- a_2) %node[left] {$y'$}
+        -| (xaxis -| a_2);  % node[below] {$x'$};
+    \draw[red] (yaxis |- a_3) %node[left] {$y'$}
+        -| (xaxis -| a_3);  % node[below] {$x'$};
+    \draw[green] (yaxis |- a_4) %node[left] {$y'$}
+        -| (xaxis -| a_4);  % node[below] {$x'$};
+%     \draw[dashed] (a_4) -- (0,6);  %dashed black line on top of the green line!
+\end{tikzpicture}
+\end{minipage}}
+\hspace{0.1\textwidth}
+{% \vtop{\vskip 0pt
+\begin{minipage}[t]{0.4\textwidth}
+\vskip 0pt
+\begin{tikzpicture}[scale=0.4]
+    % Draw polygon
+     \fill[fill=black!10] (11,-4) -- (11,1) coordinate (a_1) -- (10,3) coordinate (a_2) -- (7,5) coordinate (a_3) -- (3,6) coordinate (a_4) -- (-4,6) -- (-4,-4) -- cycle;
+%     \draw[dotted] (11,-4) -- (11,1) coordinate (a_1) -- (10,3) coordinate (a_2) -- (7,5) coordinate (a_3) -- (3,6) coordinate (a_4) -- (-4,6) -- (-4,-4) -- cycle;
+    % Draw axes
+    \draw [<->,thick] (0,8) node (yaxis)  {} %[above] {$y$}
+        |- (14,0) node (xaxis) {}; % [right] {$x$};
+    % Draw vertices
+    \fill[black] (a_1) circle (3pt);
+    \fill[blue] (a_2) circle (3pt);
+    \fill[red] (a_3) circle (3pt);
+    \fill[green] (a_4) circle (3pt);
+    % Draw rectangles
+    \draw (yaxis |- a_1) %node[left] {$y'$}
+        -| (xaxis -| a_1);  % node[below] {$x'$};
+    \draw[blue] (yaxis |- a_2) %node[left] {$y'$}
+        -| (xaxis -| a_2);  % node[below] {$x'$};
+    \draw[red] (yaxis |- a_3) %node[left] {$y'$}
+        -| (xaxis -| a_3);  % node[below] {$x'$};
+    \draw[green] (yaxis |- a_4) %node[left] {$y'$}
+        -| (xaxis -| a_4);
+%     \draw[dashed] (a_4) -- (0,6);  %dashed black line on top of the green line!
+\end{tikzpicture}
+\end{minipage}}
+\caption{Assuming that the black, blue, red and green dots represent extremal elements of $\mathcal S$, the set $\mathcal T$ is represented by
+the convex hull of the union of four boxes (shaded area in the left-hand drawing).
+The right-hand drawing illustrates ${\mathcal T}'$.}
+\end{figure}

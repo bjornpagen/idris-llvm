@@ -1,0 +1,53 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Auto search sees the type constructors the context holds, as upstream's
+# does: a goal headed by one of a module an import reaches without Main
+# importing it is no goal it can solve. B gives `Conv Int String` for A's
+# `Conv a b | a`, whose `a` determines an implementation, and Main imports
+# B alone, so every `Conv` goal fails: `converted 3` and `converted (the
+# Int 3)` are both refused. Where Main imports A too, `converted 3` is
+# still refused, `a` being a hole when the literal falls back to Integer,
+# for which no implementation exists, and the near miss, `converted (the
+# Int 3)`, is accepted.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+write_modules() {
+  mkdir -p "$1"
+  cat > "$1/A.idr" <<'IDRIS'
+module A
+
+public export
+interface Conv a b | a where
+  conv : a -> b
+IDRIS
+  cat > "$1/B.idr" <<'IDRIS'
+module B
+
+import A
+
+export
+Conv Int String where
+  conv = show
+
+export
+converted : Conv a b => a -> b
+converted = conv
+IDRIS
+}
+
+# program NAME IMPORTS ARGUMENT: a program in $work/NAME importing IMPORTS,
+# converting ARGUMENT, run through idris-mlir-front, its exit status said.
+program() {
+  write_modules "$work/$1"
+  { printf 'module Main\n\n'
+    for m in $2; do printf 'import %s\n' "$m"; done
+    printf '\nmain : IO ()\nmain = putStrLn (converted %s)\n' "$3"
+  } > "$work/$1/Main.idr"
+  (cd "$work/$1" && bounded "$idris_mlir_front" --prefix "$checkout_prefix" -o Main.mlirbc Main.idr) > "$work/$1.log" 2>&1
+  say "$1: exit $?"
+}
+
+program unimported B 3
+program unimported-given B "(the Int 3)"
+program imported "A B" 3
+program near "A B" "(the Int 3)"

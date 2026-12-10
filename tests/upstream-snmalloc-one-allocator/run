@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/134-snmalloc-one-allocator, carried: the exported snmalloc's
+# configuration flags have SingleAllocator, under which an allocator reads
+# no message queue and frees every owned object locally, with no remote
+# path; a program's runtime, whose heap is one allocator, sets it
+# (runtime/Alloc/Cells.cpp, which fails to compile without it). At the pin
+# no flag says so.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+commonconfig=$snmalloc_source/src/snmalloc/backend_helpers/commonconfig.h
+corealloc=$snmalloc_source/src/snmalloc/mem/corealloc.h
+if [ ! -f "$commonconfig" ] || [ ! -f "$corealloc" ]; then
+  say "no exported snmalloc configuration to read"
+elif grep -q 'bool SingleAllocator = false;' "$commonconfig" &&
+     grep -q 'if constexpr (Config::Options.SingleAllocator)' "$corealloc"; then
+  say "Flags: SingleAllocator, with no message queue and no remote free"
+else
+  say "still reproduces (no configuration of one allocator)"
+fi

@@ -1,0 +1,5 @@
+runs: optimized
+the optimized program: LLVM's verifier accepts it
+the optimized program defines the entry
+a refused program: leaves no optimized program
+the gate's hash: the driver's optimized program

@@ -1,0 +1,343 @@
+--- a/src/Compiler/Inline.idr
++++ b/src/Compiler/Inline.idr
+@@ -108,6 +108,40 @@
+               {idx : Nat} -> (0 p : IsVar n idx free) -> CConstAlt free -> Int
+   usedConst n (MkConstAlt _ sc) = used n sc
+ 
++mutual
++  -- How many places a body refers to a variable at, the most over a
++  -- case's alternatives: how many copies substituting a value for the
++  -- variable makes. A use under a let that is never inlined is one use, as
++  -- any other.
++  occurrences : {free : _} ->
++                {idx : Nat} -> (0 p : IsVar n idx free) -> CExp free -> Int
++  occurrences {idx} n (CLocal _ {idx=pidx} prf) = if idx == pidx then 1 else 0
++  occurrences n (CLam _ _ sc) = occurrences (Later n) sc
++  occurrences n (CLet _ _ _ val sc) = occurrences n val + occurrences (Later n) sc
++  occurrences n (CApp _ x args) = foldr (+) (occurrences n x) (map (occurrences n) args)
++  occurrences n (CCon _ _ _ _ args) = foldr (+) 0 (map (occurrences n) args)
++  occurrences n (COp _ _ args) = foldr (+) 0 (map (occurrences n) args)
++  occurrences n (CExtPrim _ _ args) = foldr (+) 0 (map (occurrences n) args)
++  occurrences n (CForce _ _ x) = occurrences n x
++  occurrences n (CDelay _ _ x) = occurrences n x
++  occurrences n (CConCase fc sc alts def)
++     = occurrences n sc +
++          largest (maybe 0 (occurrences n) def) (map (occurrencesCon n) alts)
++  occurrences n (CConstCase fc sc alts def)
++     = occurrences n sc +
++          largest (maybe 0 (occurrences n) def) (map (occurrencesConst n) alts)
++  occurrences _ tm = 0
++
++  occurrencesCon : {free : _} ->
++                   {idx : Nat} -> (0 p : IsVar n idx free) -> CConAlt free -> Int
++  occurrencesCon n (MkConAlt _ _ _ args sc)
++      = let MkVar n' = weakenNs (mkSizeOf args) (MkVar n) in
++            occurrences n' sc
++
++  occurrencesConst : {free : _} ->
++                     {idx : Nat} -> (0 p : IsVar n idx free) -> CConstAlt free -> Int
++  occurrencesConst n (MkConstAlt _ sc) = occurrences n sc
++
+ -- Whether an expression may go unevaluated when nothing uses its value,
+ -- without changing what eager evaluation does: a variable, a value, a
+ -- function applied to fewer arguments than it takes, a constructor or a
+@@ -149,29 +183,137 @@
+             else pure False
+ droppable _ = pure False
+ 
+--- The computations among values bound to variables a body never uses:
+--- substituting the values for the variables would drop them.
+-ignored : {auto c : Ref Ctxt Defs} ->
+-          {scope : _} ->
+-          CExp scope -> List (Name, Var scope) -> List (CExp free) ->
+-          Core (List (Name, CExp free))
+-ignored sc ((x, MkVar p) :: ps) (val :: vals)
+-    = do rest <- ignored sc ps vals
+-         if !(droppable val) || used p sc > 0
+-            then pure rest
+-            else pure ((x, val) :: rest)
+-ignored _ _ _ = pure []
++-- Whether copying a value to each place a body uses it copies nothing but
++-- a name or a constant.
++trivial : CExp vars -> Bool
++trivial (CLocal {}) = True
++trivial (CRef {}) = True
++trivial (CPrimVal {}) = True
++trivial (CErased {}) = True
++trivial _ = False
+ 
+--- Lets that run, before a body, the computations whose values it ignores,
+--- the first outermost, as eager evaluation runs them. The inliner never
++-- Whether copying a value copies no computation, only code: a name, a
++-- constant, a lambda, a lazy value, a function applied to fewer arguments
++-- than it takes, or a constructor applied to such.
++workFree : {auto c : Ref Ctxt Defs} -> CExp vars -> Core Bool
++workFree (CLam {}) = pure True
++workFree (CDelay {}) = pure True
++workFree (CCon _ _ _ _ args) = allM workFree args
++workFree (CApp _ (CRef _ n) args)
++    = do defs <- get Ctxt
++         Just gdef <- lookupCtxtExact n (gamma defs)
++              | Nothing => pure False
++         let Just def = compexpr gdef
++              | Nothing => pure False
++         if length args < getArity def
++            then allM workFree args
++            else pure False
++workFree e = pure (trivial e)
++
++-- The constructors that shared names stand for (`share`), by name.
++data Known : Type where
++
++-- The lets that share a value under a name, the first outermost: the lets
++-- its value opens floated out before it, as eager evaluation runs them
++-- first; and, for a constructor, each field that is a computation bound
++-- first to a name of its own, so that the shared constructor holds only
++-- what copying copies no computation of (`workFree`). Such a constructor is
++-- known by its name, so that a match on the name picks its alternative
++-- (`known`), copying the fields it reads, as it would on the constructor:
++-- a method of a shared implementation is projected from it.
++share : {auto c : Ref Ctxt Defs} ->
++        {auto l : Ref LVar Int} ->
++        {free : _} ->
++        {auto k : Ref Known (NameMap (CExp free))} ->
++        Name -> CExp free -> Core (List (Name, CExp free))
++share xn (CLet fc x NotInline val sc)
++    = do xv <- genName "share"
++         first <- share xv val
++         rest <- share xn (substs (mkSizeOf [x]) [CRef fc xv] sc)
++         pure (first ++ rest)
++share xn (CCon fc n ci t args)
++    = do (args', lets) <- fields args
++         let con = CCon fc n ci t args'
++         update Known (insert xn con)
++         pure (lets ++ [(xn, con)])
++  where
++    fields : List (CExp free) -> Core (List (CExp free), List (Name, CExp free))
++    fields [] = pure ([], [])
++    fields (a :: as)
++        = do (as', rest) <- fields as
++             if !(workFree a)
++                then pure (a :: as', rest)
++                else do an <- genName "share"
++                        first <- share an a
++                        pure (CRef (getFC a) an :: as', first ++ rest)
++share xn val = pure [(xn, val)]
++
++-- A shared constructor's name as the constructor it stands for (`share`),
++-- for a match on it; any other expression as it is.
++known : {auto k : Ref Known (NameMap (CExp free))} -> CExp free -> Core (CExp free)
++known e@(CRef _ n) = pure (fromMaybe e (lookup n !(get Known)))
++known e = pure e
++
++-- How the values bound to a body's variables reach it, in the order of the
++-- variables: a value the body uses once, or that is a name or a constant,
++-- is substituted at its use; any other value the body uses is shared under
++-- a fresh name (`share`), substituted in its place; and a value the body
++-- never uses that is a computation is bound too, so that it runs.
++-- Substituting a value used many times would copy and evaluate it once per
++-- use, and a value that holds what its body uses many times (an
++-- implementation's dictionary, built over an inner one) grows by that
++-- factor at every level it nests; dropping an unused computation would drop
++-- its effects. Eager evaluation evaluates each value once, before the body:
++-- the bound values are the lets that do so (`bindLets`).
++bindValue : {auto c : Ref Ctxt Defs} ->
++            {auto l : Ref LVar Int} ->
++            {free, scope : _} ->
++            {auto k : Ref Known (NameMap (CExp free))} ->
++            CExp scope -> Var scope -> CExp free ->
++            Core (CExp free, List (Name, CExp free))
++bindValue sc (MkVar p) val
++    = case occurrences p sc of
++           0 => if !(droppable val)
++                   then pure (val, [])
++                   else do xn <- genName "kept"
++                           pure (val, [(xn, val)])
++           u => if u == 1 || trivial val
++                   then pure (val, [])
++                   else do xn <- genName "share"
++                           pure (CRef (getFC val) xn, !(share xn val))
++
++bindValues : {auto c : Ref Ctxt Defs} ->
++             {auto l : Ref LVar Int} ->
++             {free, scope : _} ->
++             {auto k : Ref Known (NameMap (CExp free))} ->
++             CExp scope -> List (Var scope) -> List (CExp free) ->
++             Core (List (CExp free), List (Name, CExp free))
++bindValues sc (v :: vs) (val :: vals)
++    = do (val', bound) <- bindValue sc v val
++         (vals', lets) <- bindValues sc vs vals
++         pure (val' :: vals', bound ++ lets)
++bindValues _ _ vals = pure (vals, [])
++
++-- Lets that bind, before a body, the values `bindValues` binds, the first
++-- outermost: each one the inlined body still refers to, or whose value is a
++-- computation, which runs; one whose value may go unevaluated
++-- (`droppable`) and that nothing refers to any more, every match on it
++-- having picked its alternative (`known`), binds nothing. The inliner never
+ -- inlines them.
+-keep : List (Name, CExp vars) -> CExp vars -> CExp vars
+-keep [] body = body
+-keep ((x, val) :: rest) body
+-    = CLet (getFC val) x NotInline val (weaken (keep rest body))
++bindLets : {auto c : Ref Ctxt Defs} ->
++           {vars : _} ->
++           List (Name, CExp vars) -> CExp vars -> Core (CExp vars)
++bindLets [] body = pure body
++bindLets ((xn, val) :: rest) body
++    = do inner <- bindLets rest body
++         let sc = refToLocal xn xn inner
++         if used First sc == 0 && !(droppable val)
++            then pure inner
++            else pure (CLet (getFC val) xn NotInline val sc)
+ 
+ mutual
+   evalLocal : {vars, free : _} ->
++              {auto k : Ref Known (NameMap (CExp free))} ->
+               {auto c : Ref Ctxt Defs} ->
+               {auto l : Ref LVar Int} ->
+               FC -> List Name -> Stack free ->
+@@ -188,21 +330,25 @@
+       = evalLocal fc rec stk env p
+ 
+   tryApply : {vars, free : _} ->
++              {auto k : Ref Known (NameMap (CExp free))} ->
+              {auto c : Ref Ctxt Defs} ->
+              {auto l : Ref LVar Int} ->
+              List Name -> Stack free -> EEnv free vars -> CDef ->
+              Core (Maybe (CExp free))
+   tryApply {free} {vars} rec stk env (MkFun args exp)
+-      = do let Just (env', stk') = takeFromStack env stk args
++      = do let True = length args <= length stk
++               | False => pure Nothing
++           (stk, lets) <- bindValues exp (Var.allVars args) stk
++           let Just (env', stk') = takeFromStack env stk args
+                | Nothing => pure Nothing
+-           kept <- ignored exp (zip args (Var.allVars args)) stk
+            res <- eval rec env' stk'
+                      (rewrite sym (appendAssociative args vars free) in
+                               embed {outer = vars ++ free} exp)
+-           pure (Just (keep kept res))
++           Just <$> bindLets lets res
+   tryApply rec stk env _ = pure Nothing
+ 
+   eval : {vars, free : _} ->
++              {auto k : Ref Known (NameMap (CExp free))} ->
+          {auto c : Ref Ctxt Defs} ->
+          {auto l : Ref LVar Int} ->
+          List Name -> -- TODO should be a set
+@@ -255,8 +401,9 @@
+            sc' <- eval rec (CRef fc xn :: env) [] sc
+            pure $ CLam fc x (refToLocal xn x sc')
+   eval rec env (e :: stk) (CLam fc x sc)
+-      = do res <- eval rec (e :: env) stk sc
+-           pure (keep !(ignored sc [(x, first)] [e]) res)
++      = do (e', bound) <- bindValue sc first e
++           res <- eval rec (e' :: env) stk sc
++           bindLets bound res
+   eval {vars} {free} rec env stk (CLet fc x NotInline val sc)
+       = do xn <- genName "letv"
+            sc' <- eval rec (CRef fc xn :: env) [] sc
+@@ -269,7 +416,8 @@
+                     -- that yet).
+               then do val' <- eval rec env [] val
+                       res <- eval rec (val' :: env) stk sc
+-                      pure (keep !(ignored sc [(x, first)] [val']) res)
++                      (_, bound) <- bindValue sc first val'
++                      bindLets bound res
+               else do xn <- genName "letv"
+                       sc' <- eval rec (CRef fc xn :: env) stk sc
+                       val' <- eval rec env [] val
+@@ -300,7 +448,7 @@
+   eval rec env stk (CConCase fc sc alts def)
+       = do sc' <- eval rec env [] sc
+            let env' = update sc env sc'
+-           Nothing <- pickAlt rec env' stk sc' alts def | Just val => pure val
++           Nothing <- pickAlt rec env' stk !(known sc') alts def | Just val => pure val
+            def' <- traverseOpt (eval rec env' stk) def
+            pure $ caseOfCase $ CConCase fc sc'
+                      !(traverse (evalAlt fc rec env' stk) alts)
+@@ -339,6 +487,7 @@
+            pure (Add n xn bs', CRef fc xn :: env')
+ 
+   evalAlt : {vars, free : _} ->
++              {auto k : Ref Known (NameMap (CExp free))} ->
+             {auto c : Ref Ctxt Defs} ->
+             {auto l : Ref LVar Int} ->
+             FC -> List Name -> EEnv free vars -> Stack free -> CConAlt (vars ++ free) ->
+@@ -350,6 +499,7 @@
+            pure $ MkConAlt n ci t args (refsToLocals bs scEval)
+ 
+   evalConstAlt : {vars, free : _} ->
++              {auto k : Ref Known (NameMap (CExp free))} ->
+                  {auto c : Ref Ctxt Defs} ->
+                  {auto l : Ref LVar Int} ->
+                  List Name -> EEnv free vars -> Stack free -> CConstAlt (vars ++ free) ->
+@@ -358,6 +508,7 @@
+       = MkConstAlt c <$> eval rec env stk sc
+ 
+   pickAlt : {vars, free : _} ->
++              {auto k : Ref Known (NameMap (CExp free))} ->
+             {auto c : Ref Ctxt Defs} ->
+             {auto l : Ref LVar Int} ->
+             List Name -> EEnv free vars -> Stack free ->
+@@ -368,30 +519,36 @@
+       = traverseOpt (eval rec env stk) def
+   pickAlt {vars} {free} rec env stk con@(CCon fc n ci t args) (MkConAlt n' _ t' args' sc :: alts) def
+       = if matches n t n' t'
+-           then case checkLengthMatch args args' of
+-                     Nothing => pure Nothing
+-                     Just m =>
+-                         do let env' : EEnv free (args' ++ vars)
+-                                   = extend env args args' m
+-                            -- the constructor's fields were evaluated when it
+-                            -- was built, the ones the case ignores too
+-                            kept <- ignored sc
+-                                      (zip args' (embed @{ListFreelyEmbeddable}
+-                                                   (Var.allVars args')))
+-                                      args
+-                            res <- eval rec env' stk
+-                                    (rewrite sym (appendAssociative args' vars free) in
+-                                             sc)
+-                            pure $ Just (keep kept res)
++           then do -- the constructor's fields were evaluated when it
++                   -- was built, the ones the case ignores too
++                   (fields, lets) <- bindValues sc
++                                       (embed @{ListFreelyEmbeddable} (Var.allVars args'))
++                                       args
++                   let Just m = checkLengthMatch fields args'
++                       | Nothing => pure Nothing
++                   let env' : EEnv free (args' ++ vars)
++                          = extend env fields args' m
++                   res <- eval rec env' stk
++                           (rewrite sym (appendAssociative args' vars free) in
++                                    sc)
++                   Just <$> bindLets lets res
+            else pickAlt rec env stk con alts def
+     where
+       matches : Name -> Maybe Int -> Name -> Maybe Int -> Bool
+       matches _ (Just t) _ (Just t') = t == t'
+       matches n Nothing n' Nothing = n == n'
+       matches _ _ _ _ = False
++  -- A case on a let, the let outside the case: a known constructor that a
++  -- shared value's let holds (`bindValues`) still picks its alternative.
++  pickAlt rec env stk (CLet fc x inl val body) alts def
++      = do xn <- genName "letv"
++           Just res <- pickAlt rec env stk (substs (mkSizeOf [x]) [CRef fc xn] body) alts def
++               | Nothing => pure Nothing
++           pure (Just (CLet fc x inl val (refToLocal xn x res)))
+   pickAlt rec env stk _ _ _ = pure Nothing
+ 
+   pickConstAlt : {vars, free : _} ->
++              {auto k : Ref Known (NameMap (CExp free))} ->
+                  {auto c : Ref Ctxt Defs} ->
+                  {auto l : Ref LVar Int} ->
+                  List Name -> EEnv free vars -> Stack free ->
+@@ -521,6 +678,7 @@
+          (n : Name) -> (exp : CExp args) -> Core (CExp args)
+ doEval n exp
+     = do l <- newRef LVar (the Int 0)
++         k <- newRef Known (the (NameMap (CExp args)) empty)
+          log "compiler.inline.eval" 10 (show n ++ ": " ++ show exp)
+          exp' <- eval [] [] [] exp
+          log "compiler.inline.eval" 10 ("Inlined: " ++ show exp')

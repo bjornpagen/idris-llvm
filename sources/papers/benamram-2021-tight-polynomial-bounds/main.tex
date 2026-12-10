@@ -1,0 +1,264 @@
+\documentclass{lmcs}
+\pdfoutput=1
+
+% LMCS Layouting Macros
+\usepackage{lastpage}
+\lmcsdoi{17}{4}{7}
+\lmcsheading{}{\pageref{LastPage}}{}{}%
+{Oct.~08,~2020}{Nov.~11,~2021}{}
+
+\usepackage[utf8]{inputenc}
+
+
+\keywords{asymptotically-tight, multivariate, worst-case, polynomial bounds}
+
+% \usepackage{setspace}
+% \doublespacing
+
+\usepackage{amsthm}
+\usepackage[inline]{enumitem}
+\usepackage{blkarray}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{fancyvrb}
+\usepackage{stmaryrd}
+\usepackage[draft]{fixme}
+\fxsetup{targetlayout=color}
+\usepackage[all]{xy}
+\usepackage[algoruled,vlined,english]{algorithm2e}
+% \usepackage{wrapfig}
+\usepackage{color}
+\usepackage{tikz}
+\usetikzlibrary{patterns}
+% \usepackage{caption}
+% \usepackage{easybmat}
+% \usepackage{paralist}
+
+\newcommand{\tool}[1]{\textsc{#1}\xspace}  %for names of tools
+
+%macros for citing the first paper on which this one is based
+\newcommand{\firstpaper}{\cite{BH:LMCS:2019}\xspace}
+\newcommand{\ourthm}[1]{\cite[#1]{BH:LMCS:2019}\xspace}
+
+\newcommand{\eps}{{\varepsilon}}
+\newcommand{\pgt}[1]{{\texttt{\upshape #1}}}
+\newcommand{\lsem}{\llbracket}  %from stmaryrd math font
+\newcommand{\rsem}{\rrbracket}
+\newcommand{\llpar}{\llparenthesis}
+\newcommand{\rrpar}{\rrparenthesis}
+\newcommand{\sempar}[1]{\lsem\mbox{\pgt{#1}}\rsem}
+\newcommand{\pass}{\texttt{:=}\,}
+\newcommand{\semi}{\texttt{;}}
+\newcommand{\cons}{\texttt{:}}
+
+
+\newcommand{\T}{\texttt{T}}
+\newcommand{\X}{\texttt{X}}
+\newcommand{\C}{\texttt{C}}
+\newcommand{\D}{\texttt{D}}
+\newcommand{\Y}{\texttt{Y}}
+\newcommand{\Z}{\texttt{Z}}
+\newcommand{\U}{\texttt{U}}
+\newcommand{\V}{\texttt{V}}
+\newcommand{\W}{\texttt{W}}
+
+%atmoic comands & their AMPs
+\newcommand{\gbox}[1]{\ensuremath{\,{#1}\,}}
+\newcommand{\askip}[0]{\gbox{\texttt{skip}}}
+\newcommand{\areset}[1]{\gbox{\X_{#1}\pass \pgt{0}}}
+\newcommand{\acopy}[2]{\gbox{\X_{#1}\pass\X_{#2}}}
+\newcommand{\ampcopy}[0]{\textbf{set}}
+\newcommand{\asum}[3]{\gbox{\X_{#1}\pass\X_{#2}+\X_{#3}}}
+\newcommand{\ampsum}[0]{\textbf{add}}
+\newcommand{\amul}[3]{\gbox{\X_{#1}\pass\X_{#2}*\X_{#3}}}
+\newcommand{\ampmul}[0]{\textbf{mul}}
+\newcommand{\ampmax}[0]{\textbf{max}}
+
+\newcommand{\setS}{{\mathcal S}}
+\newcommand{\setT}{{\mathcal T}}
+\newcommand{\setB}{{\mathcal B}}
+\newcommand{\setA}{{\mathcal A}}
+\newcommand{\PB}{{\texttt{PB}}}
+
+\newcommand\Lbjk{\ensuremath{L_{\text{BJK}}}}
+\newcommand{\deptypes}{{\mathbb{D}}}
+\newcommand{\deps}{{\mathbb{F}}}
+\newcommand{\unarydep}[3]{{#1\xrightarrow{\makebox[1ex][l]{$\scriptstyle #2$}} #3}}
+\newcommand{\longunarydep}[3]{{#1\xrightarrow{#2} #3}}
+\newcommand{\binarydep}[4]{{\textstyle {{#1}\atop{#2}}\rightrightarrows {{#3}\atop{#4}}}}
+\newcommand{\locdep}[3]{\unarydep{(\ell,#1)}{#2}{(\ell',#3)}}
+\newcommand{\depsempar}[1]{\mathchoice{\lbrack\hspace{-0.3ex}\lbrack #1\rbrack\hspace{-0.3ex}\rbrack_{dep}}%
+{\lbrack\hspace{-0.3ex}\lbrack #1 \rbrack\hspace{-0.3ex}\rbrack_{dep}}%
+{\lbrack\hspace{-0.25ex}\lbrack  {\scriptstyle #1} \rbrack\hspace{-0.25ex}\rbrack_{dep}}%
+{\lbrack\hspace{-0.25ex}\lbrack  {\scriptscriptstyle #1} \rbrack\hspace{-0.25ex}\rbrack_{dep}}}
+
+\newcommand{\gone}[0]{{\eps}}
+\newcommand{\binmax}[0]{\oplus}
+
+\newcommand\ep[1]{{\mathbf #1}}
+
+\let \join=\sqcup
+
+\let \vect=\vec  %with an arrow on top % chktex 14
+\renewcommand{\vec}[1]{{\mathbf{#1}}}
+\newcommand{\pvar}[1]{{\X_{#1}}}  %notation for a variable of the subject program
+\newcommand{\apvar}[1]{{\mbox{\upshape\texttt{x}}_{#1}}}  %notation for a variable in an abstract expression
+\newcommand{\pol}{{\texttt{\upshape Pol}}}
+\newcommand{\ppol}{{\texttt{\upshape MPol}}}
+\newcommand{\tpol}{{\texttt{\upshape $\tau$Pol}}}
+\newcommand{\tppol}{{\textbf{\upshape $\tau$MPol}}}
+\newcommand{\abspol}{{\texttt{\upshape APol}}}
+\newcommand{\tabspol}{{\texttt{\upshape $\tau$APol}}}
+\newcommand{\absppol}{{\texttt{\upshape AMPol}}}
+\newcommand{\tabsppol}{{\texttt{\upshape $\tau$AMPol}}}
+\newcommand{\idppol}{\mathit{Id}}
+\newcommand{\acc}[1]{\mathit{Acc}({#1})}
+\newcommand{\acirc}{\mathop{\bullet}}   %composition of abstract multi-poly's
+\newcommand{\taucomp}{\mathop{\star}}
+\newcommand\lepoly[0]{\sqsubseteq}  %polynomial syntactic order relation
+\newcommand\gepoly[0]{\sqsupseteq}  %polynomial syntactic order relation
+\newcommand\subsumes[0]{\rhd}  %subsumption relation
+\newcommand\subsumed[0]{\lhd}  %univariate-subsumption relation
+\newcommand\meet[0]{\sqcap}
+\newcommand\rest[2]{{{#1}_{\downarrow #2}}}
+\newcommand{\wgt}[1]{{\Vert #1 \Vert}}
+\newcommand{\evs}{{\textsc{Ev}_{\!S}}}  %simple univariate valuation
+\newcommand{\evm}{{\textsc{Ev}_{\!M}}}  %matrix-based univariate valuation
+\newcommand{\evmm}{{\textsc{Ev}_{\!M\!M}}}  %multivariate evaluation
+\newcommand{\mtimes}{{\cdot}}  %matrix product
+\newcommand{\dfm}{{\texttt{\upshape DFM}}}
+\newcommand{\ldfm}{{\texttt{\upshape LDFM}}}
+
+\newcommand{\decProgDeg}[0]{\textsc{Deg}}  %name of the decision problem
+
+\newcommand{\many}{{\mathbf 2}}
+\newcommand{\precp}[1]{{\widehat{#1}}}
+\newcommand{\concretemonomial}{{\mathfrak m}}
+\newcommand{\concretepolynomial}{{\mathfrak p}}
+\newcommand\expfun{{\mathcal E}}   %the oracle which idntifies exponentials
+\newcommand\closure[1]{{Cl(#1)}}
+\newcommand\thincl[1]{{Cl^{\Theta}(#1)}}
+\newcommand\gener[1]{{Gen(#1)}}
+\newcommand\aclosure[1]{{\mbox{\upshape\textsc{Clos}}^A #1}}
+\newcommand\addend[1]{{\Delta{#1}}}
+\newcommand\sd[1]{{{\textsc{SD}}(#1)}}
+\newcommand\sdpart[1]{{\lfloor #1 \rfloor}}
+\newcommand\sdm[1]{{\lfloor\!\lfloor #1 \rfloor\!\rfloor}}
+\newcommand\sdc[1]{{\sdm{#1}}}
+\newcommand\isit[0]{{\textsc{It}}}
+\newcommand\itker[1]{{\llpar {#1} \rrpar}}
+
+%names for procedures in the algorithm, defined here so they can be used in all the sub-files
+\newcommand\procGen{\textsc{SolveGeneral}\xspace}
+\newcommand\procSDL{\textsc{Solve}\xspace}
+
+\newcommand{\mytag}[1]{\tag{#1}}
+\newcommand\twodots{..}
+\newcommand\st{\colon} %such that
+\newcommand\monus{\dot-}
+\newcommand\myforall[1]{\forall #1\ .\ } % chktex 26
+\newcommand\myexists[1]{\exists #1\ .\ } % chktex 26
+\newcommand{\eqdef}{\stackrel{def}{=\;}}
+\newcommand\tuple[1]{{\langle #1\rangle}}
+%redefinition with more spacing for a given number of arguments
+\newcommand\fourtuple[4]{\langle #1,\ #2,\ #3,\ #4\rangle}
+\newcommand\fivetuple[5]{\langle #1,\ #2,\ #3,\ #4,\ #5\rangle}
+\newcommand{\expval}{\infty}
+\newcommand{\is}{{\vec{i}}}  %initial state % chktex 7
+
+\newcommand{\bools}{\mathbb{B}}
+\newcommand{\ints}{\mathbb{Z}}
+\newcommand{\nats}{\mathbb{N}}
+\newcommand{\rats}{\mathbb{Q}}
+\newcommand{\reals}{\mathbb{R}}
+\newcommand{\posreals}{{\mathbb{R}^{>0}}}
+\newcommand{\inds}{{\mathcal{I}}}
+
+\newcommand{\convhull}[0]{\mathrm{convhull}}
+\newcommand{\cone}[0]{\mathrm{cone}}
+\newcommand{\poly}[1]{{\mathcal #1}}
+\newcommand{\intof}[1]{I({#1})}
+\newcommand{\inthull}[1]{{#1}_I}
+\newcommand{\bitsize}[1]{{\Vert #1 \Vert}}
+\newcommand{\vtxsize}[1]{\Vert #1 \Vert_{\psi}}
+\newcommand{\fctsize}[1]{\Vert #1 \Vert_{\phi}}
+
+
+
+% ENVIRONMENTS
+
+%\newtheorem{theorem}{Theorem}
+%\newtheorem{definition}[theorem]{Definition}
+%\newtheorem{lemma}[theorem]{Lemma}
+%\newtheorem{corol}[theorem]{Corollary}
+%\newtheorem{obs}[theorem]{Observation}
+%\newtheorem{fact}[theorem]{Fact}
+%\newtheorem{prop}[theorem]{Proposition}
+%\newtheorem{claim}[theorem]{Claim}
+\theoremstyle{definition}
+\newtheorem{problem}[thm]{Problem}
+%\newenvironment{example}%
+
+
+%just a title for an algorithm in normal text, not to be confused with the algorithm2e package
+%\newenvironment{alg}%
+%{\par\medskip\par\noindent\textbf{Algorithm}\ }{\par\noindent}
+
+%macro  for boxed paragraph (is there not such a thing already?)
+\newcommand{\announce}[1]{\noindent\fbox{\parbox{\textwidth}{#1}}\medskip}
+% \newcommand{\announce}[1]{\begin{framed}#1\end{framed}}  %couldn't find this package
+
+\begin{document}
+
+\title{Tight Polynomial Bounds for Loop Programs in Polynomial Space}
+
+\author[A.M. Ben-Amram]{Amir M. Ben-Amram\rsuper{a}}
+\address{Department of Computer Science, Holon Institute of Technology, Israel}
+\email{benamram.amir@gmail.com}
+
+\author[G.W. Hamilton]{Geoff Hamilton\rsuper{b}}
+\address{School of Computing, Dublin City University, Ireland}
+\email{geoffrey.hamilton@dcu.ie}
+
+\begin{abstract}
+We consider the following problem: given a program, find tight asymptotic bounds on the values of some variables at the end of
+the computation (or at any given program point) in terms of its input values.  We focus on the case of polynomially-bounded variables,
+and on a weak programming language for which we have recently shown that tight bounds for polynomially-bounded variables are computable.
+These bounds are sets of multivariate polynomials.
+While their computability has been settled, the complexity of this program-analysis problem remained open.
+In this paper, we show the problem to be PSPACE-complete.  The main contribution is a new, space-efficient analysis algorithm.
+This algorithm is obtained in a few steps.  First, we develop an algorithm for
+univariate bounds, a sub-problem which is already PSPACE-hard. Then, a decision procedure for multivariate bounds is achieved by
+reducing this problem to the univariate case; this reduction is  orthogonal to the solution of the univariate problem and uses observations on the geometry
+of a set of vectors that represent multivariate bounds. Finally, we transform the univariate-bound algorithm to produce multivariate bounds.
+\end{abstract}
+
+\maketitle
+
+
+\input{intro}
+
+\input{main-algorithm}
+
+\input{proof}
+
+\input{complexity-lb}
+
+\input{multivariate}
+
+\input{ev-multivariate}
+
+% \input{maxdegree}
+
+\input{resets}
+
+\input{related-work}
+
+\input{final-matters}
+
+\input{appendix}
+
+\bibliographystyle{alpha}
+\bibliography{icc,sct,integer-loops}
+
+\end{document}

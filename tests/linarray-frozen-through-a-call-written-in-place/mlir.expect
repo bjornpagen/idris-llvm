@@ -1,0 +1,4 @@
+# The frozen array a call gives back claims what the call's body proves of
+# it, the buffer the linear array held alone: so the update the caller
+# makes is in place, and nothing copies a buffer in the program.
+owned: in-place

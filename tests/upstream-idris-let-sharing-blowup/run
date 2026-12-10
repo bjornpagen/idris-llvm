@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# upstream/171-idris-let-sharing-blowup, carried: building a function's
+# size-change graph, the stock Idris normalised its right-hand side with
+# each let's value put in at every use of its variable, so a chain of lets,
+# each used twice by the next, became a term doubling with each let. With
+# the patch each let stays, its value normalised once, and the graph reads
+# a variable a let binds as its value: Lets.idr, a chain of twenty-five
+# lets on a definition's right-hand side, and Bound.idr, the chain in a do
+# block after a bind, check within a limit the doubling passes many times
+# over.
+step_limit=30
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+dir=$root/upstream/171-idris-let-sharing-blowup
+for name in Lets Bound; do
+  cp "$dir/$name.idr" "$work/$name.idr"
+  (cd "$work" && pinned_idris --check "$name.idr") > "$work/$name.out" 2>&1
+  case $? in
+    0) say "$name: checked within the step limit" ;;
+    124) say "$name: still reproduces: not checked within the step limit" ;;
+    *) say "$name: the stock Idris fails on the reproducer, which is not this bug"
+       show "$work/$name.out" ;;
+  esac
+done

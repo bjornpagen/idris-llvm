@@ -1,0 +1,242 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Copyright (c) 2020 Edwin Brady
+module Idris.Package.Types
+
+import Core.Core
+import Core.FC
+import Core.Name.Namespace
+import Data.List
+import Data.Maybe
+import Data.String
+import Idris.Version
+import Parser.Lexer.Property
+import Libraries.Text.PrettyPrint.Prettyprinter
+import Libraries.Text.PrettyPrint.Prettyprinter.Util
+
+%default total
+
+------------------------------------------------------------------------------
+-- Versions
+
+public export
+data PkgVersion = MkPkgVersion (List1 Nat)
+
+export
+Show PkgVersion where
+  show (MkPkgVersion vs) = showSep "." (map show (forget vs))
+
+export
+Pretty Void PkgVersion where
+  pretty = pretty . show
+
+export
+Eq PkgVersion where
+  MkPkgVersion p == MkPkgVersion q = p == q
+
+export
+Ord PkgVersion where
+  -- list ordering gives us what we want
+  compare (MkPkgVersion p) (MkPkgVersion q) = compare p q
+
+------------------------------------------------------------------------------
+-- Version Bounds
+
+-- version must be >= lowerBound and <= upperBound
+-- Do we want < and > as well?
+public export
+record PkgVersionBounds where
+  constructor MkPkgVersionBounds
+  lowerBound : Maybe PkgVersion
+  lowerInclusive : Bool -- >= if true
+  upperBound : Maybe PkgVersion
+  upperInclusive : Bool -- <= if true
+
+export
+Show PkgVersionBounds where
+  show p = if noBounds then "any" else concat . intersperse " && " $ catMaybes [lowerBounds, upperBounds]
+
+    where
+
+      noBounds : Bool
+      noBounds = isNothing p.lowerBound && isNothing p.upperBound
+
+      lowerBounds : Maybe String
+      lowerBounds = p.lowerBound <&> \v => (if p.lowerInclusive then ">= " else "> ") ++ show v
+
+      upperBounds : Maybe String
+      upperBounds = p.upperBound <&> \v => (if p.upperInclusive then "<= " else "< ") ++ show v
+
+export
+Pretty Void PkgVersionBounds where
+  pretty (MkPkgVersionBounds lowerBound lowerInclusive upperBound upperInclusive)
+      = concatWith (surround " && ") $
+          catMaybes [ bounds True lowerInclusive lowerBound
+                    , bounds False upperInclusive upperBound
+                    ]
+    where
+      operator : (greater : Bool) -> (inclusive : Bool) -> Doc Void
+      operator greater inclusive = pretty $ the String
+        (if greater then ">" else "<") ++ (if inclusive then "=" else "")
+
+      bounds : (greater : Bool) -> (inclusive : Bool) -> Maybe PkgVersion -> Maybe (Doc Void)
+      bounds greater inclusive Nothing = Nothing
+      bounds greater inclusive (Just v) = Just $ operator greater inclusive <++> pretty v
+
+export
+anyBounds : PkgVersionBounds
+anyBounds = MkPkgVersionBounds Nothing True Nothing True
+
+export
+exactBounds : Maybe PkgVersion -> PkgVersionBounds
+exactBounds mv = MkPkgVersionBounds mv True mv True
+
+export
+current : PkgVersionBounds
+current = let (maj,min,patch) = semVer version
+              version = Just (MkPkgVersion (maj ::: [min, patch])) in
+              MkPkgVersionBounds version True version True
+
+export %inline
+defaultVersion : PkgVersion
+defaultVersion = MkPkgVersion $ 0 ::: []
+
+export
+inBounds : Maybe PkgVersion -> PkgVersionBounds -> Bool
+inBounds mv bounds
+   = let v = fromMaybe defaultVersion mv in
+     maybe True (\v' => if bounds.lowerInclusive
+                           then v >= v'
+                           else v > v') bounds.lowerBound &&
+     maybe True (\v' => if bounds.upperInclusive
+                           then v <= v'
+                           else v < v') bounds.upperBound
+
+namespace Version
+  ||| Check if a Version is within the bounds of a PkgVersionBounds.
+  |||
+  ||| In addition to comparing major, minor, and patch version numbers,
+  ||| a Version with a tag is always considered larger than one with the
+  ||| same major, minor, and patch numbers but no tag.
+  |||
+  ||| Therefore, Version 0.1.0-abcd will be within the bounds >0.1.0 && <0.2.0.
+  ||| Similarly, Version 0.2.0-abcd will be _outside_ the bounds
+  ||| >0.1.0 && <=0.2.0.
+  export
+  inBounds : Version -> PkgVersionBounds -> Bool
+  inBounds (MkVersion (maj, min, patch) tag) bounds
+     = let v = MkPkgVersion (maj ::: [min, patch]) in
+       maybe True (\v' => if bounds.lowerInclusive
+                             then v >= v'
+                             else v > v' || (v == v' && tag /= Nothing)) bounds.lowerBound &&
+       maybe True (\v' => if bounds.upperInclusive
+                             then v < v' || (v == v' && tag == Nothing)
+                             else v < v') bounds.upperBound
+
+------------------------------------------------------------------------------
+-- Dependencies
+
+public export
+record Depends where
+  constructor MkDepends
+  pkgname : String
+  pkgbounds : PkgVersionBounds
+
+export
+Show Depends where
+  show p = p.pkgname ++ " " ++ show p.pkgbounds
+
+export
+Pretty Void Depends where
+  pretty dep = pretty dep.pkgname <+> pretty dep.pkgbounds
+
+------------------------------------------------------------------------------
+-- Package description
+
+public export
+record PkgDesc where
+  constructor MkPkgDesc
+  name : String
+  version : Maybe PkgVersion
+  langversion : Maybe PkgVersionBounds
+  depends : List Depends -- packages to add to search path
+  modules : List (ModuleIdent, String) -- modules to install (namespace, filename)
+  mainmod : Maybe (ModuleIdent, String) -- main file (i.e. file to load at REPL)
+  options : Maybe (FC, String)
+  sourcedir : Maybe String
+  datadir : Maybe String
+  builddir : Maybe String
+  outputdir : Maybe String
+  ||| What the description asks for that the checker does not do (a script,
+  ||| an executable), each where it is written, in the order written.
+  unsupported : SnocList (FC, CheckerRefusal)
+
+export
+initPkgDesc : String -> PkgDesc
+initPkgDesc pname
+    = MkPkgDesc pname Nothing Nothing
+                [] []
+                Nothing Nothing Nothing Nothing Nothing Nothing
+                [<]
+
+export
+Pretty Void PkgDesc where
+  pretty desc = vcat
+    [ named PropPackage <++> pretty desc.name
+    , verField PropVersion desc.version
+
+    , comment "the Idris2 version required (e.g. langversion >= 0.5.1)"
+    , verSeqField PropLangVersion desc.langversion
+
+    , comment  "packages to add to search path"
+    , seqField PropDepends desc.depends
+
+    , comment "modules to install"
+    , seqField PropModules (fst <$> desc.modules)
+
+    , comment "main file (i.e. file to load at REPL)"
+    , field PropMain (map (pretty . fst) desc.mainmod)
+
+    , strField PropOpts (snd <$> desc.options)
+    , strField PropSourceDir desc.sourcedir
+    , strField PropDataDir desc.datadir
+    , strField PropBuildDir desc.builddir
+    , strField PropOutputDir desc.outputdir
+    ]
+
+  where
+
+    comment : String -> Doc Void
+    comment str =
+      let ws = "--" :: words str in
+      let commSoftLine = Union (Chara ' ') (hcat [Line, "-- "]) in
+      Line <+> concatWith (\x, y => x <+> commSoftLine <+> y) ws
+
+    -- A property as the description writes it, the spelling the lexer
+    -- reads back (`propertyOf`).
+    named : Property -> Doc Void
+    named p = pretty (propertySpelling p)
+
+    field : {default True printEquals : Bool} -> Property -> Maybe (Doc Void) -> Doc Void
+    field {printEquals} p Nothing = hsep $ catMaybes
+      [ Just $ "--"
+      , Just $ named p
+      , (guard printEquals *> Just equals) ]
+    field {printEquals} p (Just d) = hsep $ catMaybes
+      [ Just $ named p
+      , (guard printEquals *> Just equals)
+      , Just d ]
+
+    verField : Property -> Maybe PkgVersion -> Doc Void
+    verField p = field p . map pretty
+
+    verSeqField : Property -> Maybe PkgVersionBounds -> Doc Void
+    verSeqField p = field {printEquals=False} p . map pretty
+
+    strField : Property -> Maybe String -> Doc Void
+    strField p = field p . map (dquotes . pretty)
+
+    seqField : Pretty Void a => Property -> List a -> Doc Void
+    seqField p [] = hsep [ pretty "--", named p, equals ]
+    seqField p xs = named p
+                <++> equals
+                <++> align (sep (punctuate comma (map pretty xs)))

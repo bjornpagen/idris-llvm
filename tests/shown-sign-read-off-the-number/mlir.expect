@@ -1,0 +1,6 @@
+# The program's one guard, from the frontend on, is firstCharIs's check
+# that the text whose first character it reads is not empty. The text is a
+# shown number's, never empty, so that check is proven where it runs,
+# wherever inlining took firstCharIs's code: no guard is left at all, before
+# references are counted.
+graded: no-guards

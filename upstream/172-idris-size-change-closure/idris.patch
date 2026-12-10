@@ -1,0 +1,103 @@
+diff --git a/src/Core/Termination/SizeChange.idr b/src/Core/Termination/SizeChange.idr
+index c35020a..91515db 100644
+--- a/src/Core/Termination/SizeChange.idr
++++ b/src/Core/Termination/SizeChange.idr
+@@ -116,11 +116,31 @@ foldl f_acc acc
+           acc)
+         acc
+ 
++||| Whether `a` says nothing `b` does not: entry by entry, each of `a`'s
++||| changes is at most `b`'s in the information order (Unknown below Same
++||| below Smaller), an entry the sparse matrix leaves out being Unknown.
++||| Composition is monotone in this order, so every path through `b`
++||| decreases at least where the same path through `a` does.
++weaker : Change -> Change -> Bool
++weaker a b = all (\(i, xs) => all (\(j, x) => maybe False (x <=) (lookupOrd i b >>= lookupOrd j)) (forget xs)) a
++
++||| Whether a graph adds nothing to the graphs between its two functions:
++||| one of them is weaker than it (`weaker`).
++subsumed : Graph -> SortedSet Graph -> Bool
++subsumed ch gs = any (\g => weaker g.change ch.change) (Prelude.toList gs)
++
++||| The graph added between `f` and `g`, and every graph there it is weaker
++||| than gone: the closure keeps, between two functions, the graphs no other
++||| is weaker than. A loop is non-terminating when the idempotent power of
++||| one of its graphs has no decreasing arc (`findLoops`); a weaker graph's
++||| power is weaker, so the graphs kept find every such loop the full
++||| closure holds, as Agda's termination checker keeps its call matrices.
+ insertGraph : (f, g : Name) -> Graph {- f g -} -> SCSet -> SCSet
+ insertGraph f g ch s
+   = let s_f = lookupMap f s in
+     let s_fg = lookupSet g s_f in
+-    insert f (insert g (insert ch s_fg) s_f) s
++    let kept = Data.SortedSet.fromList (filter (\e => not (weaker ch.change e.change)) (Prelude.toList s_fg)) in
++    insert f (insert g (insert ch kept) s_f) s
+ 
+ ------------------------------------------------------------------------
+ -- Actual size-change computations
+@@ -148,7 +168,7 @@ preCompose : (f : Name) -> Graph {- f g -} -> -- /!\ g bound later
+              WorkList
+ preCompose f ch1 s work _ h ch2
+    = let ch : Graph {- f h -} = composeGraph ch1 ch2 in
+-     if contains ch (lookupGraphs f h s) then
++     if subsumed ch (lookupGraphs f h s) then
+        work
+      else
+        insert (f, h, ch) work
+@@ -161,7 +181,7 @@ postCompose : (h : Name) -> Graph {- g h -} -> -- /!\ g bound later
+               WorkList
+ postCompose h ch2 s work f _ ch1
+    = let ch : Graph {- f h -} = composeGraph ch1 ch2 in
+-     if contains ch (lookupGraphs f h s) then
++     if subsumed ch (lookupGraphs f h s) then
+        work
+      else
+        insert (f, h, ch) work
+@@ -172,7 +192,8 @@ mutual
+              SCSet ->
+              SCSet
+   addGraph f g ch work s_in
+-      = let s = insertGraph f g ch s_in
++      = if subsumed ch (lookupGraphs f g s_in) then transitiveClosure work s_in else
++        let s = insertGraph f g ch s_in
+             -- Now that (ch : Graph f g) has been added, we need to update
+             -- the graph with the paths it has extended i.e.
+ 
+@@ -217,18 +238,31 @@ checkNonDesc a = if any selfDecArc a.change then Nothing else Just a
+     selfDecArc : (Nat, Vector1 SizeChange) -> Bool
+     selfDecArc (i, xs) = lookupOrd i xs == Just Smaller
+ 
++||| The idempotent power of a graph from a function to itself: its first
++||| power stable under self-composition. The powers of one graph are finitely
++||| many, and from some power on they cycle through a set that holds exactly
++||| one idempotent, so the search ends.
++idempotentPower : Graph -> Graph
++idempotentPower a = go a
++  where
++    go : Graph -> Graph
++    go p = if composeChange p.change p.change == p.change then p else go (composeGraph p a)
++
+ ||| Finding non-terminating loops
+ findLoops : SCSet ->
+             NameMap {- $ \ f => -} (Maybe (Graph {- f f -} ))
+ findLoops s
+     = -- An `SCSet` is non-terminating iff it contains a size graph that is
+-      -- idempotent, i.e. stable under self-composition,
+-      let loops = filterEndos (\a => composeChange a.change a.change == a.change) s in
+-      -- and has no self-decreasing arcs.
+-      map (foldMap checkNonDesc) loops
++      -- idempotent, i.e. stable under self-composition, and has no
++      -- self-decreasing arc. The closure keeps the graphs no other is weaker
++      -- than (`insertGraph`), and each graph of the full closure has one of
++      -- them below it: the idempotent power of a kept graph is in the full
++      -- closure, and is below the idempotent it stands for.
++      let loops = endos s in
++      map (foldMap (checkNonDesc . idempotentPower)) loops
+     where
+-      filterEndos : (Graph -> Bool) -> SCSet -> NameMap (List Graph)
+-      filterEndos p = mapWithKey (\f, m => filter p (Prelude.toList (lookupSet f m)))
++      endos : SCSet -> NameMap (List Graph)
++      endos = mapWithKey (\f, m => Prelude.toList (lookupSet f m))
+ 
+ findNonTerminatingLoop : SCSet -> Maybe (Name, Graph)
+ findNonTerminatingLoop s = findNonTerminating (findLoops s)

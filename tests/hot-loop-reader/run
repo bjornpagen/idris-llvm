@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# The reader of a program's loops from its native code (harness/HotLoop.idr,
+# tools/hot-loop.sh), shown on loop.c's two loops: what it reads of a loop is
+# what the loop is. llvm-objdump disassembles each function with its operands
+# symbolized, which names a branch within the function by a label and a call
+# by its callee, both by the object's own target's analysis; the reader finds
+# each loop by its back edge and counts its branches and calls from those
+# names alone, so it names no instruction of any target. loop.c's straight
+# loop takes exactly one branch, its back edge, and calls nothing, so the
+# reader counts one and judges it within a budget of one and past a budget
+# of zero; its other loop calls out on one of its paths, and the reader sees
+# that call. Each function is named by its assembler label, the same symbol
+# on every object format.
+. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+
+build_program "$here/loop.c" "$work/loop" || exit 0
+bounded "$llvm_bin/llvm-nm" "$work/loop" > "$work/symbols"
+# loops_of NAME: the functions the program makes from NAME, disassembled into
+# $work/NAME.dis.
+loops_of() {
+  symbols=$(functions_named "$work/symbols" "$1" | paste -s -d , -)
+  bounded "$llvm_bin/llvm-objdump" -d --symbolize-operands --no-show-raw-insn \
+    --disassemble-symbols="$symbols" "$work/loop" > "$work/$1.dis"
+}
+loops_of straight
+say "$(loop_budget "$work/straight.dis" "$work/symbols" straight 1)"
+say "$(loop_budget "$work/straight.dis" "$work/symbols" straight 0)"
+loops_of calling
+say "$(loop_budget "$work/calling.dis" "$work/symbols" calling 100)"
