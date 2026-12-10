@@ -4,9 +4,9 @@
 # Runs the benchmarks (make bench): each program built by this compiler, by
 # the stock Idris Chez backend (the same source), and by the pinned clang -O2
 # (the main.c beside it; linked as our programs are, with the flags
-# idris-mlir --print-link-flags names for the target, GMP among them), on
+# idris-llvm --print-link-flags names for the target, GMP among them), on
 # the same input, or by those of the three --compilers names. clang compiles for the CPU this compiler targets, with
-# the flags it was derived from (idris-mlir --print-cpu-flags), and without
+# the flags it was derived from (idris-llvm --print-cpu-flags), and without
 # floating-point contraction,
 # which this compiler never does: the columns compare compilers, not
 # instruction sets or rounding. Prints
@@ -23,9 +23,9 @@
 #     bench/run.sh [--runs N] [--record DIR] [--compilers NAME,...] [name ...]
 #
 # The compilers a run times are a list of names, all three by default:
-# idris-mlir (this compiler), chez (the stock Idris on Chez) and clang (the
+# idris-llvm (this compiler), chez (the stock Idris on Chez) and clang (the
 # pinned clang -O2). A run that weighs a change of this compiler against
-# its parent's times idris-mlir and clang: their outputs are held to each
+# its parent's times idris-llvm and clang: their outputs are held to each
 # other, and each benchmark's time against clang's in the same run is what
 # two runs compare by (bench/report.sh), while the Chez column, a time and
 # nothing more, would add hours that comparison never reads.
@@ -63,7 +63,7 @@ bench=$root/bench
 # label_of NAME: the column of the compiler a --compilers name names.
 label_of() {
   case $1 in
-    idris-mlir) echo 'this compiler' ;;
+    idris-llvm) echo 'this compiler' ;;
     chez) echo 'Idris Chez' ;;
     clang) echo 'clang -O2' ;;
     *) return 1 ;;
@@ -105,19 +105,19 @@ bounded() {
 # The CPU is decided in one place, the target entry, as the pinned clang's
 # flags for it, from which the build derived the CPU programs are compiled
 # for; clang compiles the C versions with the same flags.
-cpu_flags=$("$idris_mlir" --print-cpu-flags) || die "idris-mlir names no CPU flags; run make build"
-target_triple=$("$idris_mlir" --print-target-triple) || die "idris-mlir names no target triple; run make build"
+cpu_flags=$("$idris_llvm" --print-cpu-flags) || die "idris-llvm names no CPU flags; run make build"
+target_triple=$("$idris_llvm" --print-target-triple) || die "idris-llvm names no target triple; run make build"
 # How the target links a program (a PIE on the system's C library) is
 # decided there too; the C programs and the input
 # generators are linked so, as this compiler's programs are.
-link_flags=$("$idris_mlir" --print-link-flags) ||
-  die "idris-mlir --print-link-flags names no link flags for the target; run make build"
+link_flags=$("$idris_llvm" --print-link-flags) ||
+  die "idris-llvm --print-link-flags names no link flags for the target; run make build"
 
 usage="usage: bench/run.sh [--runs N] [--record DIR] [--compilers NAME,...] [name ...]"
 runs=5
 keep=
 names=
-compilers=idris-mlir,chez,clang
+compilers=idris-llvm,chez,clang
 while [ $# -gt 0 ]; do
   case $1 in
     --runs) [ $# -ge 2 ] || die "$usage"; runs=$2; shift ;;
@@ -139,10 +139,10 @@ esac
 # once: labels, separated by |.
 for compiler in $(printf '%s' "$compilers" | tr ',' ' '); do
   label_of "$compiler" > /dev/null ||
-    die "--compilers: $compiler is none of idris-mlir, chez and clang"
+    die "--compilers: $compiler is none of idris-llvm, chez and clang"
 done
 labels=
-for compiler in idris-mlir chez clang; do
+for compiler in idris-llvm chez clang; do
   case ",$compilers," in
     *",$compiler,"*) labels="${labels:+$labels|}$(label_of "$compiler")" ;;
   esac
@@ -152,7 +152,7 @@ if [ -n "$keep" ] && [ -e "$keep" ] && [ -n "$(ls -A "$keep" 2> /dev/null)" ]; t
   die "--record $keep: not an empty directory; a record is never overwritten"
 fi
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/idris-mlir-bench.XXXXXX") || exit 1
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/idris-llvm-bench.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 record=$tmp/record
@@ -217,7 +217,7 @@ build() {
       # shellcheck disable=SC2086 # the packages are words
       bounded "$root/tools/compile.sh" $packages "$work/ours/Main.idr" prog > "$work/build.log" 2>&1 &&
         cmd=$work/ours/build/exec/prog
-      # The whole command's wall time: idris-mlir (frontend, pipeline and link).
+      # The whole command's wall time: idris-llvm (frontend, pipeline and link).
       printf '%s\t%s\n' "$name" "$(( $(now_ns) - compile_start ))" >> "$record/compile.tsv"
       ;;
     'Idris Chez')

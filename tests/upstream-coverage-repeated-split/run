@@ -7,7 +7,7 @@
 # reported a missing case that is covered. Covering.idr's f is covering
 # (the case it named is impossible or matched), and the patched checker
 # accepts it under %default total.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 cp "$root/upstream/104-coverage-repeated-split/Covering.idr" "$work/Covering.idr"
 if (cd "$work" && pinned_idris --check Covering.idr) > "$work/out" 2>&1; then
   say "covering: the total f is accepted"

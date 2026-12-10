@@ -6,12 +6,12 @@
 # the stack pointer where it left it. Without the patch AArch64 returns to
 # the caller with the arguments still on the stack, and the caller's own
 # epilogue faults or returns to the wrong place. The witness is upstream's
-# LLVM dialect, compiled for the target by idris-mlir, whose LLVM is the one
+# LLVM dialect, compiled for the target by idris-llvm, whose LLVM is the one
 # that compiles every program; on a target whose LLVM never had the bug it
 # holds all the same.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 input=$root/upstream/30-aarch64-sibcall-callee-pop/stack-args-sibcall.mlir
-if ! bounded "$idris_mlir" "$input" -o "$work/prog" > "$work/err" 2>&1; then
+if ! bounded "$idris_llvm" "$input" -o "$work/prog" > "$work/err" 2>&1; then
   say "the program did not compile, which is not this bug"
   show "$work/err"
 else

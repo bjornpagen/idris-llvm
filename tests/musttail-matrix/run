@@ -14,7 +14,7 @@
 # levels deep on a 256 KiB stack, which a
 # call that grew the stack would exhaust in a few thousand levels: each
 # prints the value its arithmetic gives, the same on every target.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 depth=1000000
 
 # shape NAME VALUE: NAME.ll at -O0 and -O2, each run at the depth on the

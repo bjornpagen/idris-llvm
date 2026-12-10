@@ -9,7 +9,7 @@
 # 32 it is refused within the step limit; holding that constraint back at
 # every leaf and retrying it took time exponential in the depth (over a
 # minute at depth 12).
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 trees() {
   printf 'module Main\n\nimport Prelude\n\n'

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
 # make doctor: what the build needs and what is built. It
-# reports problems and never fails. IDRIS_MLIR_TOOLCHAIN and
-# IDRIS_MLIR_IDRIS_SOURCE are as in tools/verify-pins.sh.
+# reports problems and never fails. IDRIS_LLVM_TOOLCHAIN and
+# IDRIS_LLVM_IDRIS_SOURCE are as in tools/verify-pins.sh.
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tools/toolchain.sh"
@@ -79,15 +79,15 @@ for name in cmake ninja chez llvm sysroot; do
     echo "Pinned $name: $(problem "$name")"
   fi
 done
-for path in "${dev_prefix#"$root"/}/foreign/idr/idris-mlir" \
-            "${dev_prefix#"$root"/}/foreign/idr/idris-mlir-front" \
-            "${dev_prefix#"$root"/}/foreign/idr/idris-mlir-opt"; do
+for path in "${dev_prefix#"$root"/}/core/idris-llvm" \
+            "${dev_prefix#"$root"/}/core/idris-llvm-front" \
+            "${dev_prefix#"$root"/}/core/idris-llvm-opt"; do
   if [ -f "$root/$path" ]; then echo "$path: built"; else echo "$path: not built (make build)"; fi
 done
 # The prefixes `make build` makes: what the pinned Idris installs for this
 # checkout (the checker, and libs/ for the benchmarks' Chez baseline), and
 # the frontend's own, every package of it built by the frontend.
-if [ -f "$host_prefix/${installed_stamp}idris-mlir-checker" ]; then
+if [ -f "$host_prefix/${installed_stamp}idris-llvm-checker" ]; then
   echo "${host_prefix#"$root"/}: the checker installed for the pinned Idris"
 else
   echo "${host_prefix#"$root"/}: the checker not installed (make build)"

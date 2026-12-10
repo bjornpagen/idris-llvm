@@ -12,7 +12,7 @@
 # (runtime/Platform/Aarch64/Darwin.cpp or Linux.cpp) is compiled by the AArch64 build with
 # its own flags, and runs at the entry of every program a test runs there;
 # runtime-start asks it for a feature no processor has.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 clang=$llvm_bin/clang++
 darwin=arm64-apple-macosx14.0
 

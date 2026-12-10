@@ -3,7 +3,7 @@
 // Base's clocks (System.Clock): one reading per kind of clock, each an
 // instance of one function over the kind. A reading is an immediate value,
 // seconds shifted past the nanoseconds, or the mark of a clock that could
-// not be read (the specification's encoding, IdrisMLIR.Spec.Runtime.Clocks),
+// not be read (the specification's encoding, IdrisLLVM.Spec.Runtime.Clocks),
 // so reading a clock allocates nothing and leaves nothing to free, and
 // taking one apart is arithmetic the compiler writes, with no call.
 #include "Io/Io.h"

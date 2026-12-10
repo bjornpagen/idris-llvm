@@ -3,5 +3,5 @@
 # Copyright (c) 2026 Bjorn Pagen
 # Every benchmark of bench/ builds with this compiler and prints, on its
 # small input here (<name>.in), the output recorded for it (<name>.out).
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 bench_smoke "$here"

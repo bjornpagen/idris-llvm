@@ -165,10 +165,10 @@ The program ends at half its starting size and never exceeds it.
 
 **Which passes dominate is not in the stored sources.** MLton prints each pass's time and GC time in verbose mode (U:`control/control.sml:90–102`), so a breakdown has to be measured. `whole-program-at-scale.md:74–81` agrees on the numbers above and records "No parallelism".
 
-## 6. What this means for idris-mlir
+## 6. What this means for idris-llvm
 
 **For an analysis-exact, budgeted, fixed-sequence pipeline:**
-1. **Defunctionalization can be total by analysis alone.** MLton's minimal pipeline proves inlining is optional for correctness. Today, idris-mlir's defunctionalize refuses when closures remain unresolved after the label analysis (`foreign/idr/lib/Transforms/Defunctionalize/Pass.cpp:88–101`). That is the dependency to break: unresolved closures should become sums plus dispatch, refused only when a set is truly unbounded.
+1. **Defunctionalization can be total by analysis alone.** MLton's minimal pipeline proves inlining is optional for correctness. Today, idris-llvm's defunctionalize refuses when closures remain unresolved after the label analysis (`core/lib/Transforms/Defunctionalize/Pass.cpp:88–101`). That is the dependency to break: unresolved closures should become sums plus dispatch, refused only when a set is truly unbounded.
 2. **A fixed order works.** Thirty-seven single-shot passes take 719k statements to 365k. Each pass stays small because the shrinker does the local cleanup after it (S#19–20).
 3. **Growth is a formula applied once.** Decisions are per function, bottom-up over SCCs, with recursive SCCs excluded and the original deleted. Your measured problem (471k → 1.25M ops, 16 rounds without converging) is exactly what this rules out.
 4. **Contification gives loops without code growth**, and should come before the growth-budgeted inlining.
@@ -177,7 +177,7 @@ The program ends at half its starting size and never exceeds it.
 
 **Against, or limits:**
 1. **MLton is entirely serial**, including the C compile. It shows bounded units, not a parallel baseline; the parallel part is yours to build.
-2. **The trampoline exists because C cannot guarantee tail calls** and MLton keeps its own stack **[inferred]**. With LLVM `musttail`/`tailcc`, idris-mlir's partitions can be ordinary functions, so a partition is a module split rather than a function-merging device.
+2. **The trampoline exists because C cannot guarantee tail calls** and MLton keeps its own stack **[inferred]**. With LLVM `musttail`/`tailcc`, idris-llvm's partitions can be ordinary functions, so a partition is a module split rather than a function-merging device.
 3. **Called-once inlining is unbounded per function.** MLton has a `maxFunctionSize` control (control-flags.sml:1224–1226) but no code I read uses it. A parallel backend needs a per-function cap that MLton lacks, or 152k-op functions remain possible.
 4. **A fixed order needs hand-tuned phase ordering.** You can see the cost in the ordering comments at simplify.fun:59–62, 72–81, 84–87, 105–113.
 5. **Monomorphisation termination relied on SML's restrictions.** Idris needs the explicit bound and refusal it already has. MLton never refuses a large closure set; under the project's policy only unbounded sets are refused, and large bounded sets are a dispatch cost, not a correctness issue.

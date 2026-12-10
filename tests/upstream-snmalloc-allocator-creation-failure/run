@@ -9,7 +9,7 @@
 # runtime meets it as a worker adopts the heap, which ends the tool as out
 # of memory (status 111). At the pin the construction calls the PAL's
 # error.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 check_init=$snmalloc_source/src/snmalloc/mem/check_init.h
 corealloc=$snmalloc_source/src/snmalloc/mem/corealloc.h
 if [ ! -f "$check_init" ] || [ ! -f "$corealloc" ]; then

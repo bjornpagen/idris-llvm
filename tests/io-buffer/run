@@ -14,8 +14,8 @@
 # line longer than two buffers, echo gives back each line without the
 # "\r\n" or "\n" that ends it, a '\r' anywhere else kept
 # (idris_rt_io_get_line), then a "\n", and nothing for no input.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
-build=${idris_mlir%/foreign/idr/idris-mlir}
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+build=${idris_llvm%/core/idris-llvm}
 # The page size is the target entry's (CMakeLists.txt), which the build
 # writes beside its runtime. Every build has a target, so a build without
 # it is broken: runtime_fact names the file the build did not write, a

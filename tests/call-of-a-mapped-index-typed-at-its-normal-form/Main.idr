@@ -6,7 +6,7 @@ module Main
 -- Idris checked of it, read once where the call is written; the callee's
 -- result with its levels given those constants would leave `map E [A, B]`
 -- a stuck term no comparison relates to the list it computes, and
--- idris-mlir refused the program at its frontend's module so. The
+-- idris-llvm refused the program at its frontend's module so. The
 -- record's proof of each member is the shape our own specification gives
 -- its exit statuses (Spec.Runtime.Endings), where self-hosting met it.
 

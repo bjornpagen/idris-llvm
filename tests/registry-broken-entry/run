@@ -8,7 +8,7 @@
 # mismatch, showing the entry, the shape expected and the shape found, and
 # leave no artifact. An entry keyed by a definition and one keyed by a
 # %foreign spec are broken in turn.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 registry_shadowed PrimIO.prim__castPtr definition third_party/Idris2/libs/prelude/PrimIO.idr \
   PrimIO.idr prim__castPtr shape 'module Main

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// idris-mlir's entry: the command line, read once into the invocation, and
+// idris-llvm's entry: the command line, read once into the invocation, and
 // then what it asks, on the tools' stack.
 
 #include "idr/Driver/Main.h"
@@ -66,10 +66,10 @@ int idr::driver::main(int argc, char **argv) {
   // printing, the module after each pass, statistics, crash reproducers),
   // timing, the context's, the printer's and action logging. Not a debug
   // counter: one that skips an action changes what is compiled, and the
-  // compiler has one pipeline. idris-mlir-opt keeps upstream's, where
+  // compiler has one pipeline. idris-llvm-opt keeps upstream's, where
   // %differential lowers its reference with every optimization's actions
   // skipped, for the runtime it links (--runtime, the driver's own step,
-  // decideRuntime), and idris-mlir then compiles what it lowered.
+  // decideRuntime), and idris-llvm then compiles what it lowered.
   mlir::registerAsmPrinterCLOptions();
   mlir::registerMLIRContextCLOptions();
   mlir::registerPassManagerCLOptions();

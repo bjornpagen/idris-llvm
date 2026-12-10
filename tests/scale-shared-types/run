@@ -11,7 +11,7 @@
 # elaborate CPU time at 15. Copied out at each unknown's solution, it is
 # 2^15 times as much. The checker counts no work of a type's size, so the
 # relation is on time, at a factor that leaves load its room.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 ids() {
   printf 'module Main\n\nimport Prelude\n\nids : {a : Type} -> a -> a\nids ='

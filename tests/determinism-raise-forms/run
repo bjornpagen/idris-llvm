@@ -4,5 +4,5 @@
 # A consumer form two functions meet alike, compiled by each of the
 # determinism check's compilations (Determinism.idr), and each executable
 # run on keys either side of the table's.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 determinism "$root/tests/determinism-raise-forms" 0 1 2 3 x

@@ -1,5 +1,5 @@
 compile without a frontend beside it: exit 1
-the error names <bin>/idris-mlir-front
+the error names <bin>/idris-llvm-front
 artifacts: none
 a module needs no frontend: exit 0
 compile with the frontend beside it: exit 0

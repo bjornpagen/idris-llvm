@@ -13,7 +13,7 @@
 #   the compiler names it (-###), so the key changes with that binary, and
 #   not with the binary called, which on macOS is xcrun's shim, one binary
 #   whatever clang it runs.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 identity() {
   identity_name=$1
   shift
@@ -22,11 +22,11 @@ identity() {
   show "$work/$identity_name.err"
   return 1
 }
-if identity stage1 "IDRIS_MLIR_TOOLCHAIN=$work/here/.toolchain"; then
+if identity stage1 "IDRIS_LLVM_TOOLCHAIN=$work/here/.toolchain"; then
   for other in stage1-elsewhere stage1-developer-dir; do
     case $other in
-      stage1-elsewhere) identity stage1-elsewhere "IDRIS_MLIR_TOOLCHAIN=$work/another/path/.toolchain" || continue ;;
-      stage1-developer-dir) identity stage1-developer-dir "IDRIS_MLIR_TOOLCHAIN=$work/here/.toolchain" \
+      stage1-elsewhere) identity stage1-elsewhere "IDRIS_LLVM_TOOLCHAIN=$work/another/path/.toolchain" || continue ;;
+      stage1-developer-dir) identity stage1-developer-dir "IDRIS_LLVM_TOOLCHAIN=$work/here/.toolchain" \
         "DEVELOPER_DIR=$work/no-developer-dir" || continue ;;
     esac
     if cmp -s "$work/stage1" "$work/$other"; then
@@ -46,7 +46,7 @@ fi
 # The host's compilers, each by the binary it compiles with as it names it
 # itself, which the identity's digest must be, and which, where the binary
 # called is another (a shim, a driver), is not the one called.
-if identity host "IDRIS_MLIR_TOOLCHAIN=$work/here/.toolchain"; then
+if identity host "IDRIS_LLVM_TOOLCHAIN=$work/here/.toolchain"; then
   while read -r name digest; do
     case $name in cc) language=c ;; c++) language=c++ ;; *) say "host names a compiler $name"; continue ;; esac
     compiling=$(env DEVELOPER_DIR="$macos_developer_dir" "$name" -### -x "$language" -c /dev/null -o /dev/null 2>&1 |

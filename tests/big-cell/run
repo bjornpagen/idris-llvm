@@ -5,7 +5,7 @@
 # small range's edges and the limb's, both ways: the test reads the
 # runtime's cells, and the runtime reads the test's (cell.c), as a program
 # on the checked runtime, with the count of the cells it holds.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
-build_program "$here/cell.c" "$work/cell" "$root/harness/prop/held.cpp" || exit 0
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+build_program "$here/cell.c" "$work/cell" "$root/tools/prop/held.cpp" || exit 0
 bounded "$work/cell"
 say "cell: exit $?"

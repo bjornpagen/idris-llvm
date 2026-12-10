@@ -1,5 +1,5 @@
 base
 mlir-linear
 mlir-array
-idris-mlir-spec
-idris-mlir-checker
+idris-llvm-spec
+idris-llvm-checker

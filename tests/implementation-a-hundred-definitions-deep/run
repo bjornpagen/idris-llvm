@@ -6,7 +6,7 @@
 # compiles, and on each case the implementation chosen at compile time
 # shows the colour read at run time (`g` green; anything else, `G` and no
 # input among it, red).
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 for depth in 100 1000; do
   mkdir "$work/fixture-$depth"
   cp -R cases "$work/fixture-$depth/"

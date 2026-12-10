@@ -377,9 +377,9 @@ irregular sparse data (10× over Cray Fortran on very sparse matrices) and lost 
 interpretive overhead (`papers/blelloch-1994-portable-nesl/CMU-CS-93-112.ps` §5, Fig. 13,
 TR pp. 15–16).
 
-## 6. What idris-mlir should take
+## 6. What idris-llvm should take
 
-idris-mlir context used (read, not from the sources): arrays are `memref`s with world-ordered ops
+idris-llvm context used (read, not from the sources): arrays are `memref`s with world-ordered ops
 and `idr.array.generate`/`fold` lowered to `linalg.generic`; proposal 0003 rejects
 `IArray 1 (IArray 1 a)` for rank 2 because a cell per row is "not contiguous, and no linalg op
 sees its rank"; "indexed vectors do not imply contiguous storage"; "erased does not mean
@@ -423,7 +423,7 @@ conjecture unless they restate a source.
    (`Ble90.pdf` §5.2) turn tree passes into scans and gathers over flat arrays; this fits the
    compiler's recent moves to `Linear.Array` tables.
 9. **Linearity licenses the in-place steps.** NESL avoided copies on update by reference counts
-   at run time (`CMU-CS-93-112.ps` §3.3); idris-mlir has quantity 1 in types, so the flat buffers
+   at run time (`CMU-CS-93-112.ps` §3.3); idris-llvm has quantity 1 in types, so the flat buffers
    of a linear nested array can be updated in place with no test. Flattening must carry
    `!idr.lin` through to the component arrays.
 10. **State the cost model and test it.** NESL's work/depth rules, including the free-variable
@@ -431,7 +431,7 @@ conjecture unless they restate a source.
     constant of the source's on inputs where replication would blow up (`Nesl3.1.pdf` §1.5,
     App. C).
 
-## 7. What idris-mlir should avoid
+## 7. What idris-llvm should avoid
 
 - **Full higher-order vectorisation as the default.** DPH's record (§5 above).
 - **Representations that cannot express sharing**, so that replication copies

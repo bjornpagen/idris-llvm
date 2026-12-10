@@ -6,7 +6,7 @@
 # the runtime's static stack bound requires of every cycle in its final
 # module (preparing the runtime is the running check, in the release
 # build). At the pin both call themselves.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 buddy=$snmalloc_source/src/snmalloc/backend_helpers/buddy.h
 if [ -f "$buddy" ] && grep -q 'remove_block(size \* 2)' "$buddy"; then
   say "still reproduces (remove_block recurses on size)"

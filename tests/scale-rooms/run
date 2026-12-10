@@ -8,5 +8,5 @@
 # every op against every room grows with their product, which the relation
 # refuses.
 step_limit=120
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 scale_relation rooms

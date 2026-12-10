@@ -5,17 +5,17 @@
 # read, in a type, as the function it stands for: `All (Known Body) xs`,
 # `Known s q = Subset (Ix s q) _`, is `All (\q => Subset (Ix Body q) _) xs`,
 # where Body, computed from the runtime `kinds`, stands only at Ix's index,
-# which no key holds. So the instance set is fixed and idris-mlir-front
+# which no key holds. So the instance set is fixed and idris-llvm-front
 # translates it, written partially applied (unapplied), eta-expanded by
 # hand (expanded) and unfolded by hand (unfolded); each is the self
 # compile's `Choices.dispatch`, reduced (its `teleKnown`).
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 # program NAME TYPE: the program with teleKnown at TYPE, through
-# idris-mlir-front, its exit status said.
+# idris-llvm-front, its exit status said.
 program() {
   mkdir -p "$work/$1"
   sed "s|^    teleKnown : All (Known Body) (tele kinds)\$|    teleKnown : $2|" "$work/Main.idr" > "$work/$1/Main.idr"
-  (cd "$work/$1" && bounded "$idris_mlir_front" --prefix "$checkout_prefix" -o Main.mlirbc Main.idr) > "$work/$1.log" 2>&1
+  (cd "$work/$1" && bounded "$idris_llvm_front" --prefix "$checkout_prefix" -o Main.mlirbc Main.idr) > "$work/$1.log" 2>&1
   status=$?
   say "$1: exit $status"
   [ "$status" -eq 0 ] || show "$work/$1.log"

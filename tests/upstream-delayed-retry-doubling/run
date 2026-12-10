@@ -8,7 +8,7 @@
 # knows no more than the one that failed is not run again: Retry.idr's
 # error is reported well within a limit the stock Idris passes.
 step_limit=20
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 cp "$root/upstream/109-delayed-retry-doubling/Retry.idr" "$work/Retry.idr"
 (cd "$work" && pinned_idris --check Retry.idr) > "$work/out" 2>&1
 case $? in

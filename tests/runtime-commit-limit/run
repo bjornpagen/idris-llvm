@@ -14,7 +14,7 @@
 # target, files alone under the root it is given, so each target reads
 # each tree alike, and one transcript holds for all four.
 # tests/memory-limit holds a program to the limit of a host that has one.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 build_program "$here/commit-limit.c" "$work/commit-limit" || exit 0
 
 # plant HOST PATH TEXT: the file PATH of the planted host HOST, holding

@@ -1,4 +1,4 @@
-From: idris-mlir <idris-mlir@localhost>
+From: idris-llvm <idris-llvm@localhost>
 Subject: [PATCH] [Analysis] Read a callee's parameter types, not its
  arguments, when FP call folding is disabled
 

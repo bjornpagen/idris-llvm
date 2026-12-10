@@ -120,7 +120,7 @@ four times the user times.
 `tests/upstream-size-change-as-pattern-doubling` checks that the pinned
 Idris checks `Binds.idr` and `Machine.idr`, each within thirty seconds.
 Its run script, run directly against each scratch build
-(`IDRIS_MLIR_TOOLCHAIN` naming a directory whose `idris2` is that build's
+(`IDRIS_LLVM_TOOLCHAIN` naming a directory whose `idris2` is that build's
 prefix), prints its expected output with the patch (18.6 s wall for both,
 at load 62), and without it, for each, that the bug still reproduces.
 

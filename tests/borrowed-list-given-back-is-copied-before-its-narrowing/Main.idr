@@ -7,7 +7,7 @@ module Main
 -- list it borrowed. That copy is of the list as it was lent, used any
 -- number of times, before the cast that made it the case's one use: a
 -- copy of a value used once would be a second owner of it, which
--- idris-mlir refused as an internal error. The program links the checked
+-- idris-llvm refused as an internal error. The program links the checked
 -- runtime, which ends a run at a count operation on a cell that died or
 -- where a cell is still live as main returns, so a run that prints its
 -- line is the check.

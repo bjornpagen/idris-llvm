@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Bjorn Pagen
 # A checkout at another commit than the staged gitlink is refused: git here
 # reports HEAD as all zeros.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 real_git=$(command -v git)
 pin=$(git -C "$root" ls-files --stage -- third_party/Idris2 | awk '{ print $2 }')
 mkdir "$work/bin"

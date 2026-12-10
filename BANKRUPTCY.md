@@ -3,7 +3,7 @@
 # BANKRUPTCY.md — Architectural Reset & New Dense Core Specification
 
 **Declared:** 2026-12-10
-**Repository:** `bjornpagen/idris-llvm` (clean-slate orphan reset replacing the deleted `bjornpagen/idris-mlir` repo at `afbd3aa26`)
+**Repository:** `bjornpagen/idris-llvm` (clean-slate orphan reset replacing the deleted `bjornpagen/idris-llvm` repo at `afbd3aa26`)
 **Supersedes:** `proposals/0000`–`0028`, `AM_I_BEING_A_GOOD_ORCHESTRATOR.md`, `tools/lanes/`, and the MLIR/ODS sections of `AGENTS.md`.
 
 This document is the binding design specification for the clean-slate rebuild of this compiler. Nothing is implemented outside these boundaries, and no future agent or contributor may re-introduce any deleted mechanism without deleting something larger first.
@@ -15,7 +15,7 @@ This document is the binding design specification for the clean-slate rebuild of
 At `afbd3aa26`, the repository reached **~584,000 lines of code and specs**:
 
 - `compiler/src/` (89.1k LOC Idris), `compiler/checker/` (73.1k LOC), `compiler/spec/` (48.5k LOC)
-- `foreign/idr/` (209.3k LOC C++/TableGen/generated headers across 778 files)
+- `core/` (209.3k LOC C++/TableGen/generated headers across 778 files)
 - `upstream/` (**117 active `.patch` files = 40,287 lines**; 126 patches / 44.3k lines including staged diffs)
 - `proposals/` (29 proposals, 28.9k lines), `harness/` (18.6k LOC), `tools/` (7.4k LOC incl. 3.4k LOC in `tools/lanes/`)
 - **Actual outcome on disk:**
@@ -277,7 +277,7 @@ tools/          ~2.5k LOC Streamlined bootstrap.sh (no MLIR!), toolchain.sh, tes
 upstream/       ~3.5k LOC Pruned patch quilt (<400 L LLVM/Clang, snmalloc, simdutf, minimal Idris)
 ```
 
-**Deleted completely (~500k+ LOC removed):** `foreign/idr/` (except salvaged `Driver/`+`Target/`), `compiler/spec/`, `compiler/src/` (replaced by `compiler/front/`), `tools/lanes/`, `harness/` (replaced by lean runner), `proposals/`, `AM_I_BEING_A_GOOD_ORCHESTRATOR.md`, `tests/` MLIR fixtures (`test-idr` + MLIR `upstream-*` tests), and all 76 MLIR patches.
+**Deleted completely (~500k+ LOC removed):** `core/` (except salvaged `Driver/`+`Target/`), `compiler/spec/`, `compiler/src/` (replaced by `compiler/front/`), `tools/lanes/`, `harness/` (replaced by lean runner), `proposals/`, `AM_I_BEING_A_GOOD_ORCHESTRATOR.md`, `tests/` MLIR fixtures (`test-idr` + MLIR `upstream-*` tests), and all 76 MLIR patches.
 
 ---
 
@@ -395,7 +395,7 @@ No rung begins until the previous rung compiles cleanly and passes **100%** of i
   - Implement `Arrays.cpp` (first-class linear `LArray`, `ARRAY_EXCHANGE`/`ARRAY_SWAP` + O(N) F1–F4 walk, 10-411 movement ops + Rangeify + fusion + SoA records, DBM zone bounds from S1-proved premises) and `0006` text pipelines (`STR_CONCAT`, `Builder`, `.into`/`.extend`/`.put`).
   - **Gate:** All `linarray-*`, `vec-*`, `string-*`, `three-sum` (`Integer` sort within 1.2× `Int`, 0 RC ops/swap), and **625 / 625 `tests/` programs green** under `idris_rt_checked`.
 - **Rung 5 — Benchmarks & Optimization Qualification**
-  - Run all **34 `bench/` programs** against `clang -O2`, measure honestly, commit `bench/records/`, fix any regression > 2% over C, measure and record stack sizes on arm64 macOS (deleting `idris_mlir_unmeasured_stacks()` for Darwin).
+  - Run all **34 `bench/` programs** against `clang -O2`, measure honestly, commit `bench/records/`, fix any regression > 2% over C, measure and record stack sizes on arm64 macOS (deleting `idris_llvm_unmeasured_stacks()` for Darwin).
   - **Gate:** 34 / 34 benchmarks passing and competitive with C `-O2`; deterministic builds across thread counts.
 - **Rung 6 — Byte-Identical Self-Hosting (`make self`)**
   - Compile `compiler/front` + `compiler/checker` with itself (Stage 1 → Stage 2 → Stage 3), verifying **byte-identical `stage 2 == stage 3`** and fast compilation on both Chez and native.

@@ -8,14 +8,14 @@
 #     tools/self.sh [STAGE]
 #
 # A stage is two programs, run one after the other, each alone: the
-# frontend, which compiles compiler/src to a module, and then idris-mlir,
-# which compiles that module to an executable, idris-mlir-front.
+# frontend, which compiles compiler/src to a module, and then idris-llvm,
+# which compiles that module to an executable, idris-llvm-front.
 # Each half has its own time, its own peak memory and its own limit, and
-# the module stays when the pipeline fails: idris-mlir never writes or
+# the module stays when the pipeline fails: idris-llvm never writes or
 # removes a module it is given, so the pipeline half can be run again on
 # it by hand. Stage 1's frontend is the one the build made (Idris built
-# it; it runs on Chez); stage N's, after it, is the idris-mlir-front stage
-# N-1 made. The pipeline is the optimized build's idris-mlir in every
+# it; it runs on Chez); stage N's, after it, is the idris-llvm-front stage
+# N-1 made. The pipeline is the optimized build's idris-llvm in every
 # stage: the self compile is a production compile of the largest program
 # the compiler has, and the dev build, which the tests run, is not
 # optimized.
@@ -24,7 +24,7 @@
 # build/self/src, against the same prefix, so that nothing differs between
 # two stages but the frontend, and no TTC one stage wrote is loaded by the
 # next. Stage N keeps, in build/self/stageN/:
-#   idris-mlir-front.mlirbc
+#   idris-llvm-front.mlirbc
 #                        the frontend's module
 #   frontend-timing      the frontend's phases (its --timing)
 #   frontend-stdout, frontend-stderr
@@ -35,11 +35,11 @@
 #   ttc/                 build/self/src/build as the frontend left it: the
 #                        TTCs of compiler/src
 #   pipeline-stdout, pipeline-stderr
-#                        idris-mlir's; the stderr ends with its phases'
+#                        idris-llvm's; the stderr ends with its phases'
 #                        times (-mlir-timing)
-#   pipeline-kib         idris-mlir's peak memory, in KiB, read the same way
+#   pipeline-kib         idris-llvm's peak memory, in KiB, read the same way
 #   pipeline-seconds     its wall time
-#   idris-mlir-front     the executable
+#   idris-llvm-front     the executable
 #
 # STAGE (default 3) is the last stage made. At 3, stages 2 and 3 must be
 # the same, byte for byte: the executable, its module and every TTC.
@@ -116,15 +116,15 @@ stage() {
   # Stage 1's frontend is the one input of the chain the run does not
   # make: the build's.
   if [ "$n" -eq 1 ]; then
-    front=$self_idris_mlir_front
+    front=$self_idris_llvm_front
     frontend_limit=0
     pipeline_limit=0
   else
-    front=$self/stage$((n - 1))/idris-mlir-front
+    front=$self/stage$((n - 1))/idris-llvm-front
     frontend_limit=$((limit_factor * $(cat "$self/stage1/frontend-seconds")))
     pipeline_limit=$((limit_factor * $(cat "$self/stage1/pipeline-seconds")))
   fi
-  echo "==> stage $n: ${front#"$root"/}, then ${self_idris_mlir#"$root"/}"
+  echo "==> stage $n: ${front#"$root"/}, then ${self_idris_llvm#"$root"/}"
   # The fresh copy, or the run stops: cp -R into a directory that is still
   # there would copy into it, beside what an earlier stage left.
   rm -rf "$out" "$self/src" &&
@@ -134,17 +134,17 @@ stage() {
     cd "$self/src" || exit 1
   # The frontend as the driver runs it on a program: its prefix, a -p for
   # each package the program reads and its main file. The packages are
-  # compiler/idris-mlir.ipkg's depends and the checker's own (its ipkg's
+  # compiler/idris-llvm.ipkg's depends and the checker's own (its ipkg's
   # mlir-linear and mlir-array), since -p loads the one package it names,
   # as upstream's does, and only a package build reads an installed
   # package's ipkg for what that package depends on.
   half frontend "$frontend_limit" "$front" --prefix "$checkout_prefix" \
-    -p idris-mlir-checker -p mlir-linear -p mlir-array -p idris-mlir-spec -p mlir-hash \
+    -p idris-llvm-checker -p mlir-linear -p mlir-array -p idris-llvm-spec -p mlir-hash \
     --timing "$out/frontend-timing" \
-    -o "$out/idris-mlir-front.mlirbc" IdrisMLIR/Frontend/Driver.idr
+    -o "$out/idris-llvm-front.mlirbc" IdrisLLVM/Frontend/Driver.idr
   cp -R "$self/src/build" "$out/ttc" || exit 1
-  half pipeline "$pipeline_limit" "$self_idris_mlir" --num-threads="$ncpu" -mlir-timing \
-    "$out/idris-mlir-front.mlirbc" -o "$out/idris-mlir-front"
+  half pipeline "$pipeline_limit" "$self_idris_llvm" --num-threads="$ncpu" -mlir-timing \
+    "$out/idris-llvm-front.mlirbc" -o "$out/idris-llvm-front"
 }
 
 n=1
@@ -154,7 +154,7 @@ while [ "$n" -le "$last" ]; do
 done
 
 if [ "$last" -ge 3 ]; then
-  for artifact in idris-mlir-front idris-mlir-front.mlirbc; do
+  for artifact in idris-llvm-front idris-llvm-front.mlirbc; do
     cmp "$self/stage2/$artifact" "$self/stage3/$artifact" ||
       { echo "error: stage 2 and stage 3 differ in $artifact" >&2; exit 1; }
   done

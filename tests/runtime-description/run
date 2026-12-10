@@ -14,7 +14,7 @@
 # features in its bitcode (refused, naming the feature), and with strict
 # floating-point exceptions, whose function a program function, which has
 # none, cannot inline (refused).
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 runtime_fact baseline-cpu-flags || exit 0
 baseline_flags=$runtime_fact_value
 runtime_fact baseline-cpu-features || exit 0
@@ -52,7 +52,7 @@ prepare() {
   fi
   rm -f "$work/$1.a"
   bounded "$llvm_bin/llvm-ar" rcs "$work/$1.a" "$work/$1.bc"
-  bounded "$idris_mlir" --prepare-runtime --runtime-archive="$work/$1.a" -o "$work/$1.prepared.o" \
+  bounded "$idris_llvm" --prepare-runtime --runtime-archive="$work/$1.a" -o "$work/$1.prepared.o" \
     > "$work/prepare.log" 2>&1
   prepare_status=$?
   if [ "$prepare_status" -eq 0 ]; then

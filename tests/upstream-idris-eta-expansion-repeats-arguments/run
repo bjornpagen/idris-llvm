@@ -10,7 +10,7 @@
 # partial application of a function and of a constructor over a list, each
 # argument saying when it is evaluated, and its output must be Partial.out:
 # each argument evaluated once, before the closure is called.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 dir=$root/upstream/131-idris-eta-expansion-repeats-arguments
 cp "$dir/Partial.idr" "$work/"
 if ! (cd "$work" && pinned_idris --exec main Partial.idr) > "$work/out" 2> "$work/err"; then

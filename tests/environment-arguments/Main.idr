@@ -17,17 +17,17 @@ main : IO ()
 main = do
   args <- getArgs
   printLn (length args)
-  printLn !(setEnv "IDRIS_MLIR_T" "1" True)
-  first <- getEnv "IDRIS_MLIR_T"
-  second <- getEnv "IDRIS_MLIR_T"
+  printLn !(setEnv "IDRIS_LLVM_T" "1" True)
+  first <- getEnv "IDRIS_LLVM_T"
+  second <- getEnv "IDRIS_LLVM_T"
   printLn (first, second)
-  printLn !(unsetEnv "IDRIS_MLIR_T_UNSET")
-  printLn !(getEnv "IDRIS_MLIR_T_UNSET")
-  printLn !(setEnv "IDRIS_MLIR_T" "2" False)
-  printLn !(getEnv "IDRIS_MLIR_T")
-  printLn !(setEnv "IDRIS_MLIR_T" "3" True)
-  printLn !(getEnv "IDRIS_MLIR_T")
-  printLn !(setEnv "IDRIS_MLIR_T_EMPTY" "" True)
-  printLn !(getEnv "IDRIS_MLIR_T_EMPTY")
-  printLn !(unsetEnv "IDRIS_MLIR_T")
-  printLn !(getEnv "IDRIS_MLIR_T")
+  printLn !(unsetEnv "IDRIS_LLVM_T_UNSET")
+  printLn !(getEnv "IDRIS_LLVM_T_UNSET")
+  printLn !(setEnv "IDRIS_LLVM_T" "2" False)
+  printLn !(getEnv "IDRIS_LLVM_T")
+  printLn !(setEnv "IDRIS_LLVM_T" "3" True)
+  printLn !(getEnv "IDRIS_LLVM_T")
+  printLn !(setEnv "IDRIS_LLVM_T_EMPTY" "" True)
+  printLn !(getEnv "IDRIS_LLVM_T_EMPTY")
+  printLn !(unsetEnv "IDRIS_LLVM_T")
+  printLn !(getEnv "IDRIS_LLVM_T")

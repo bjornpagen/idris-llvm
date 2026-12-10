@@ -32,7 +32,7 @@
 #     tools/verify-pins.sh lock TOOL KEY    prints a string of the lock
 #
 # A check that fails prints `error: <why and what to run>` and exits 1.
-# IDRIS_MLIR_TOOLCHAIN and IDRIS_MLIR_IDRIS_SOURCE stand for .toolchain and
+# IDRIS_LLVM_TOOLCHAIN and IDRIS_LLVM_IDRIS_SOURCE stand for .toolchain and
 # third_party/Idris2 (the tests `make check` runs use them).
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -40,7 +40,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 # The patches the tree carries now, which a stamp is held to.
 patch_dir=$root/upstream
 . "$root/tools/patches.sh"
-idris_source=${IDRIS_MLIR_IDRIS_SOURCE:-$root/third_party/Idris2}
+idris_source=${IDRIS_LLVM_IDRIS_SOURCE:-$root/third_party/Idris2}
 lock=$root/toolchain.lock.json
 
 fail() {
@@ -176,9 +176,9 @@ check() {
       if [ "$1" = chez ]; then patched chez "$toolchain/chez/provenance.json"; fi
       ;;
     built)
-      for path in "${dev_prefix#"$root"/}/foreign/idr/idris-mlir" \
-                  "${dev_prefix#"$root"/}/foreign/idr/idris-mlir-front" \
-                  "${dev_prefix#"$root"/}/foreign/idr/idris-mlir-opt"; do
+      for path in "${dev_prefix#"$root"/}/core/idris-llvm" \
+                  "${dev_prefix#"$root"/}/core/idris-llvm-front" \
+                  "${dev_prefix#"$root"/}/core/idris-llvm-opt"; do
         [ -f "$root/$path" ] || fail "$path is missing; run: make build"
       done
       ;;

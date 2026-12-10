@@ -49,7 +49,7 @@
       "displayName": "The Idris side: the prefixes, the frontend, the runner (compiler/CMakeLists.txt)",
       "inherits": "ninja",
       "cacheVariables": {
-        "IDRIS_MLIR_GRAPH": "idris"
+        "IDRIS_LLVM_GRAPH": "idris"
       }
     }
   ],

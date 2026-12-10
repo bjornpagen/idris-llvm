@@ -9,7 +9,7 @@
 # unsplit copy, and Update.idr and Hint.idr, both well typed, check. A case
 # with a clause that leaves the variable as it is solves the metas there
 # without the copy, as the stock Idris does: Default.idr checks.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 for case in Update Hint Default; do
   cp "$root/upstream/108-case-split-pattern-fragment/$case.idr" "$work/$case.idr"
   if (cd "$work" && pinned_idris --check "$case.idr") > "$work/$case.out" 2>&1; then

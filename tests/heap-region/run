@@ -9,7 +9,7 @@
 # cells and byte arrays reserving 5 GiB of address space and touching a few
 # MiB, and releases every one: a cell still held ends it as an internal
 # error.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 build_program "$here/region.c" "$work/region" || exit 0
 ( bounded "$work/region" ) > "$work/out" 2> "$work/err"
 status=$?

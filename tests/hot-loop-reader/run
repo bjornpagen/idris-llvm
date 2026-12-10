@@ -13,7 +13,7 @@
 # of zero; its other loop calls out on one of its paths, and the reader sees
 # that call. Each function is named by its assembler label, the same symbol
 # on every object format.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 build_program "$here/loop.c" "$work/loop" || exit 0
 bounded "$llvm_bin/llvm-nm" "$work/loop" > "$work/symbols"

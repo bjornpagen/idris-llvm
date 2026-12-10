@@ -7,11 +7,11 @@
 # program's entry; a compilation that fails leaves none, since it is an
 # output. The gate measures that file and lowers the program no second way:
 # its row's hash is the hash of what the driver wrote for this program.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 mkdir "$work/program" "$work/refused"
 cp "$here/Main.idr" "$work/program/"
 cd "$work/program" || exit 1
-if ! bounded "$idris_mlir" --no-prelude --num-threads=1 --optimized="$work/final.ll" \
+if ! bounded "$idris_llvm" --no-prelude --num-threads=1 --optimized="$work/final.ll" \
      -o "$work/prog" Main.idr > "$work/compile.err" 2>&1; then
   say "compile: fails"
   show "$work/compile.err"
@@ -28,7 +28,7 @@ grep -q '^define [^@]*@main(' "$work/final.ll" && say "the optimized program def
 
 printf 'module Main\n\nimport Prelude\n\nmain : IO ()\nmain = noSuchName\n' > "$work/refused/Main.idr"
 cd "$work/refused" || exit 1
-bounded "$idris_mlir" --no-prelude --num-threads=1 --optimized="$work/refused.ll" \
+bounded "$idris_llvm" --no-prelude --num-threads=1 --optimized="$work/refused.ll" \
   -o "$work/refused-prog" Main.idr > "$work/refused.err" 2>&1
 if [ -e "$work/refused.ll" ]; then say "a refused program: leaves an optimized program"
 else say "a refused program: leaves no optimized program"; fi

@@ -1,6 +1,6 @@
 # Research library
 
-The vendored research library of idris-mlir: papers, code and documentation snapshots,
+The vendored research library of idris-llvm: papers, code and documentation snapshots,
 and one bibliography. The material was collected on 2026-09-26 for a first-principles
 optimization study and organized in this layout on 2026-09-27 (`docs/plan.md`,
 section 9). This file is the record of provenance and licences: where every item came
@@ -387,7 +387,7 @@ resolved on 2026-10-23, when the egg, egglog and HVM rows were rechecked. Raw ba
 | Component | Pin | Resolved SHA | Source of truth command | In the library |
 | --- | --- | --- | --- | --- |
 | `third_party/Idris2` (git submodule) | pinned commit `1c630e67` | `1c630e67c386629a0fbbc6b78a59176fde7f0a76` | `git submodule status third_party/Idris2` | `code/idris2/`, `docs/idris2/` |
-| this repo `origin/main` HEAD, at access time | `main` | `e37040ac93c9ad244097868e16db482a02fd23ef` | `git ls-remote https://github.com/bjornpagen/idris-mlir.git refs/heads/main` | — |
+| this repo `origin/main` HEAD, at access time | `main` | `e37040ac93c9ad244097868e16db482a02fd23ef` | `git ls-remote https://github.com/bjornpagen/idris-llvm.git refs/heads/main` | — |
 | local working HEAD, at access time (matched `origin/main`) | `main` | `e37040ac93c9ad244097868e16db482a02fd23ef` | `git rev-parse HEAD` | — |
 | `tinygrad/tinygrad` | `master` | `b1a9b35bdd89ed2ed3fa69e0786210fbd268b33a` | `git ls-remote https://github.com/tinygrad/tinygrad.git refs/heads/master` | `code/tinygrad/`, `docs/tinygrad/` |
 | `MLton/mlton` | `master` | `aa2fd1ad9b91375903a4253cfcf1ea5ef2754f37` (`master` was `5fe943391e539a502699327a6266b6e8e97939e1` on 2026-10-10; the pin was kept) | `git ls-remote https://github.com/MLton/mlton.git refs/heads/master` | `code/mlton/`, `docs/mlton/`, `papers/weeks-2006-mlton-whole-program/` |

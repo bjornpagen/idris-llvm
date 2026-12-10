@@ -34,7 +34,7 @@ recursive call's others. The log shows the write gone after the first
 `inlineDef`, before the identity pass runs (`--log compiler:10`).
 
 Our type checker, compiler/checker, has no `Compiler.Inline` or `Opts.*`,
-and the frontend reads TT, never CExp, so programs idris-mlir compiles are
+and the frontend reads TT, never CExp, so programs idris-llvm compiles are
 not affected; only what the stock host compiles is.
 
 ## Patch

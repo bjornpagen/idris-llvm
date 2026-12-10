@@ -7,5 +7,5 @@
 # each executable run on the empty input, on a tree of no key, one, and
 # either side of the first true value (key 0 of 10), on larger trees, and
 # on an input that is no number.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 determinism "$root/bench/rbtree" 0 1 9 10 11 1000 100000 x

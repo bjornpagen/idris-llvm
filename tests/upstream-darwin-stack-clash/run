@@ -9,7 +9,7 @@
 # pinned driver called it unused): it compiles, and its prologue probes the
 # frame a page at a time, as AArch64 probes on every other target. It
 # compiles to assembly on any host, with no SDK.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 darwin=arm64-apple-macosx14.0
 if ! bounded "$llvm_bin/clang" --target="$darwin" -fstack-clash-protection -Werror -O2 -S \
      "$root/upstream/86-darwin-stack-clash/large-frame.c" -o "$work/large-frame.s" 2> "$work/err"; then

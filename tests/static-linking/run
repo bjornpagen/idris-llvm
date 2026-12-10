@@ -6,16 +6,16 @@
 # libraries alone (the C library, its math library, the dynamic loader); a
 # Mach-O executable names only the operating system's own libraries
 # (/usr/lib, /System/Library: libSystem and the like), and never a shared
-# libc++, since the pinned libc++ is static. idris-mlir-front, the
-# frontend idris-mlir runs, is not among them: until the frontend compiles
+# libc++, since the pinned libc++ is static. idris-llvm-front, the
+# frontend idris-llvm runs, is not among them: until the frontend compiles
 # itself it is Idris's own executable, run by Chez Scheme, the host side
 # the rule excepts, and a link to it in the build tree. The executables are
 # read from the build tree, every executable file of an object format that
 # the build made (its tools, its googletest boxes, the runtime's link
 # check), so a new one is checked without naming it here; a program linked
-# as idris-mlir links one stands for the programs.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
-build=${idris_mlir%/foreign/idr/idris-mlir}
+# as idris-llvm links one stands for the programs.
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+build=${idris_llvm%/core/idris-llvm}
 program=$work/start
 build_program "$root/tests/page-size-mismatch/start.c" "$program" || exit 0
 
@@ -66,7 +66,7 @@ find "$build" -name CMakeFiles -prune -o -type f -perm -u+x -print | LC_ALL=C so
     "$llvm_bin/llvm-objdump" --file-headers "$file" 2> /dev/null | grep -q 'file format ' &&
       printf '%s\n' "$file"
   done > "$work/executables"
-grep -qx "$idris_mlir" "$work/executables" || say "the build's executables: idris-mlir is not among them"
+grep -qx "$idris_llvm" "$work/executables" || say "the build's executables: idris-llvm is not among them"
 printf '%s\n' "$program" >> "$work/executables"
 while IFS= read -r file; do
   shared "$file" > "$work/shared"

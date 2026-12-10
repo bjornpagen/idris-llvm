@@ -14,7 +14,7 @@
 # host_names: the names a test's expected.<name> files give this host
 # (harness/Layout.idr, which refuses any other): its architecture, x86-64
 # or aarch64, then its operating system, linux or macos. The Makefile
-# exports them as IDRIS_MLIR_HOST_NAMES.
+# exports them as IDRIS_LLVM_HOST_NAMES.
 case $(uname -m) in
   x86_64 | amd64) host_names=x86-64 ;;
   arm64 | aarch64) host_names=aarch64 ;;
@@ -27,7 +27,7 @@ case $(uname -s) in
 esac
 
 # The one CPU budget every build, test and compile in this repository
-# runs under: IDRIS_MLIR_NCPU when it names a positive count, else every
+# runs under: IDRIS_LLVM_NCPU when it names a positive count, else every
 # CPU of the machine. The default is maximal on purpose; a caller that
 # wants headroom sets the variable once (the Makefile exports its NCPU
 # as it, so nested scripts agree), and each layer -- make's job count,
@@ -40,9 +40,9 @@ case $(uname -s) in
 esac
 case $ncpu_total in '' | *[!0-9]* | 0) ncpu_total=1 ;; esac
 ncpu=$ncpu_total
-case ${IDRIS_MLIR_NCPU:-} in
+case ${IDRIS_LLVM_NCPU:-} in
   '' | *[!0-9]* | 0) ;;
-  *) ncpu=$IDRIS_MLIR_NCPU ;;
+  *) ncpu=$IDRIS_LLVM_NCPU ;;
 esac
 if [ "$ncpu" -gt "$ncpu_total" ]; then ncpu=$ncpu_total; fi
 

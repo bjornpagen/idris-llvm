@@ -7,5 +7,5 @@
 # keep. Both compile at their size and at twice it, to the ladder's full
 # depth of ten thousand, and no count of the work grows faster.
 step_limit=120
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 scale_relation nesting

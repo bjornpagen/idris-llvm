@@ -5,7 +5,7 @@
 # parameter (upstream/161-function-attrs-argument-modref): a function that
 # passes its own pointer only to a readonly parameter, and a local to a
 # writeonly one, reads argument memory and writes none.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 bounded "$llvm_bin/opt" -passes=function-attrs -S \
   "$root/upstream/161-function-attrs-argument-modref/reads.ll" > "$work/out.ll" 2> "$work/err"
 status=$?

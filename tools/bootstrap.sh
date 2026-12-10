@@ -68,10 +68,10 @@
 # clash protection on Darwin among it).
 #
 # Environment:
-#   IDRIS_MLIR_TOOLCHAIN   the directory instead of .toolchain
+#   IDRIS_LLVM_TOOLCHAIN   the directory instead of .toolchain
 #
 # The builds run as many compile jobs as the one CPU budget allows
-# (tools/host.sh: IDRIS_MLIR_NCPU, which the caller sets, else every
+# (tools/host.sh: IDRIS_LLVM_NCPU, which the caller sets, else every
 # core), and one link at a time, as LLVM's build advises for its links. ccache, on PATH or MacPorts',
 # is the compiler launcher of every C and C++ compile, with
 # its cache in .toolchain/ccache, capped at 1T: room for many pins and
@@ -935,7 +935,7 @@ install_staged() {
 # system headers. Executables are PIE, both drivers' default.
 config_file() {
   cat << CFG
-# idris-mlir's toolchain for $triple, written by tools/bootstrap.sh:
+# idris-llvm's toolchain for $triple, written by tools/bootstrap.sh:
 # the system's C library ($libc_version), linked dynamically; the pinned
 # libc++, compiler-rt and lld beside this clang, linked statically; GMP in
 # the sysroot beside it.
@@ -953,7 +953,7 @@ CFG
 # own directory's, so the toolchain can move.
 toolchain_file() {
   cat << CMAKE
-# idris-mlir's pinned toolchain for $triple, written by tools/bootstrap.sh.
+# idris-llvm's pinned toolchain for $triple, written by tools/bootstrap.sh.
 set(CMAKE_C_COMPILER "\${CMAKE_CURRENT_LIST_DIR}/bin/clang")
 set(CMAKE_CXX_COMPILER "\${CMAKE_CURRENT_LIST_DIR}/bin/clang++")
 set(CMAKE_C_COMPILER_TARGET "$triple")
@@ -965,9 +965,9 @@ set(CMAKE_NM "\${CMAKE_CURRENT_LIST_DIR}/bin/llvm-nm" CACHE FILEPATH "the pinned
 set(CMAKE_OBJDUMP "\${CMAKE_CURRENT_LIST_DIR}/bin/llvm-objdump" CACHE FILEPATH "the pinned objdump")
 set(CMAKE_READELF "\${CMAKE_CURRENT_LIST_DIR}/bin/llvm-readelf" CACHE FILEPATH "the pinned readelf")
 set(MLIR_DIR "\${CMAKE_CURRENT_LIST_DIR}/lib/cmake/mlir" CACHE PATH "the pinned MLIR's package")
-set(IDRIS_MLIR_SNMALLOC "\${CMAKE_CURRENT_LIST_DIR}/../snmalloc/src" CACHE PATH "the runtime's snmalloc, with its patches")
-set(IDRIS_MLIR_SIMDUTF "\${CMAKE_CURRENT_LIST_DIR}/../simdutf/src" CACHE PATH "the runtime's simdutf, with its patches")
-set(IDRIS_MLIR_PAGE_SIZE $page_size CACHE STRING "the target's page size, the machine's that built this toolchain")
+set(IDRIS_LLVM_SNMALLOC "\${CMAKE_CURRENT_LIST_DIR}/../snmalloc/src" CACHE PATH "the runtime's snmalloc, with its patches")
+set(IDRIS_LLVM_SIMDUTF "\${CMAKE_CURRENT_LIST_DIR}/../simdutf/src" CACHE PATH "the runtime's simdutf, with its patches")
+set(IDRIS_LLVM_PAGE_SIZE $page_size CACHE STRING "the target's page size, the machine's that built this toolchain")
 CMAKE
 }
 
@@ -1514,7 +1514,7 @@ step_gmp() {
 # step_export PROJECT PREFIX TAG FILE: a library the runtime compiles,
 # third_party/PROJECT at its gitlink, the lock's revision TAG, exported with
 # its patches into PREFIX/src, which must hold FILE, and which the toolchain
-# files name to the runtime's build (IDRIS_MLIR_SNMALLOC, IDRIS_MLIR_SIMDUTF).
+# files name to the runtime's build (IDRIS_LLVM_SNMALLOC, IDRIS_LLVM_SIMDUTF).
 # Nothing is compiled here: the runtime compiles it with its own profile.
 step_export() {
   begin "$1" "$1 $3, with its patches, for the runtime" || return 0
@@ -1597,7 +1597,7 @@ step_idris() {
   rm -rf "$idris_prefix"
   # The patched source kept beside what it builds (tools/toolchain.sh
   # idris_export), which the frontend's prefix is made from, so every
-  # carried Idris patch reaches the packages idris-mlir compiles against.
+  # carried Idris patch reaches the packages idris-llvm compiles against.
   export_source "$root/third_party/Idris2" "$idris_export" idris
   run bootstrap idris_make bootstrap
   run install idris_make install

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 // The prepared runtime's bitcode linked into the program's module: the
-// runtime idris-mlir is built with, and no other.
+// runtime idris-llvm is built with, and no other.
 
 #include "idr/Driver/Runtime.h"
 #include "idr/IR/IdrDialect.h"
@@ -33,7 +33,7 @@
 using namespace idr::driver;
 
 // The build's archive the runtime read from `path` was prepared from, for
-// the program's CPU: one idris-mlir is built with. A runtime prepared from
+// the program's CPU: one idris-llvm is built with. A runtime prepared from
 // another archive or for another CPU would make a program's runtime code
 // other than what the compiler is: it is refused, by what differs.
 static mlir::FailureOr<const BuiltArchive *> builtArchiveOf(const Identity &read,
@@ -62,7 +62,7 @@ static mlir::FailureOr<const BuiltArchive *> builtArchiveOf(const Identity &read
   if (differs.empty())
     return built;
   mlir::InFlightDiagnostic refusal = idr::refuse(at, idr::Rule::Runtime);
-  refusal << "runtime " << path << " is not the runtime idris-mlir is built with: "
+  refusal << "runtime " << path << " is not the runtime idris-llvm is built with: "
           << llvm::join(differs, "; ");
   return refusal;
 }

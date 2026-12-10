@@ -17,8 +17,8 @@ input: this compiler on `Main.idr`; the same source through the stock
 Idris Chez backend, except a program over `libs/mlir-array`, whose
 generating set means only what this compiler makes of it; and the pinned
 clang at `-O2` on `main.c`, for this compiler's target CPU, without
-floating-point contraction, linked as `idris-mlir --print-link-flags` says
-the target links a program; `--compilers idris-mlir,clang` times only
+floating-point contraction, linked as `idris-llvm --print-link-flags` says
+the target links a program; `--compilers idris-llvm,clang` times only
 those of the three (`chez` names the third), which is how a change of this
 compiler is weighed against its parent's. Every program runs on the stack
 the system gives, and every build and run is killed after 1800 seconds.

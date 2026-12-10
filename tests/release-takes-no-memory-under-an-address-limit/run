@@ -17,7 +17,7 @@
 # asked of the host; where it takes none (macOS refuses one), the
 # transcript says the limited runs are not run, which no expectation of a
 # host that takes one has.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 (ulimit -v 1048576) 2> /dev/null || {
   say "host: takes no limit on address space; the limited runs are not run"
   exit 0

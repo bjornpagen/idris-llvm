@@ -9,16 +9,16 @@
 # Proof/Requests.idr, Frontend/Growth/Potential.idr,
 # Frontend/Translate/Components.idr), so that a module beyond them fails
 # this build. Its output is expected-stdout.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
-src=$root/compiler/src/IdrisMLIR
-mkdir -p "$work/src/IdrisMLIR/Proof" "$work/src/IdrisMLIR/Frontend/Growth" "$work/src/IdrisMLIR/Frontend/Translate" &&
-  cp "$src/Proof/Decide.idr" "$src/Proof/Growth.idr" "$src/Proof/Requests.idr" "$work/src/IdrisMLIR/Proof/" &&
-  cp "$src/Frontend/Growth/Check.idr" "$src/Frontend/Growth/Potential.idr" "$work/src/IdrisMLIR/Frontend/Growth/" &&
-  cp "$src/Frontend/Translate/Components.idr" "$work/src/IdrisMLIR/Frontend/Translate/" &&
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+src=$root/compiler/src/IdrisLLVM
+mkdir -p "$work/src/IdrisLLVM/Proof" "$work/src/IdrisLLVM/Frontend/Growth" "$work/src/IdrisLLVM/Frontend/Translate" &&
+  cp "$src/Proof/Decide.idr" "$src/Proof/Growth.idr" "$src/Proof/Requests.idr" "$work/src/IdrisLLVM/Proof/" &&
+  cp "$src/Frontend/Growth/Check.idr" "$src/Frontend/Growth/Potential.idr" "$work/src/IdrisLLVM/Frontend/Growth/" &&
+  cp "$src/Frontend/Translate/Components.idr" "$work/src/IdrisLLVM/Frontend/Translate/" &&
   cp Box.idr "$work/src/Main.idr" || exit 1
 packages=$(IDRIS2_PREFIX=$host_prefix "$idris2" --libdir)
 if (cd "$work" && IDRIS2_PACKAGE_PATH=$packages && export IDRIS2_PACKAGE_PATH &&
-    pinned_idris -p idris-mlir-spec -p idris-mlir-checker --source-dir src --exec main src/Main.idr) > "$work/out" 2>&1 &&
+    pinned_idris -p idris-llvm-spec -p idris-llvm-checker --source-dir src --exec main src/Main.idr) > "$work/out" 2>&1 &&
    grep -v '^ *[0-9]*/[0-9]*: Building' "$work/out" | cmp -s - expected-stdout; then
   say "growth-check: every verdict as expected-stdout says"
 else

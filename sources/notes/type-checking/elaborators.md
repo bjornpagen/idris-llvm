@@ -13,7 +13,7 @@ not back with a number).
 Contents: 1 what was read; 2 what dominates elaboration time; 3 term representations; 4
 caches; 5 conversion and unification; 6 instance search; 7 compiled normalization; 8
 parallelism and incrementality; 9 SMT in F*; 10 every published speed comparison; 11 the Idris
-2 elaborator this repository forks; 12 what idris-mlir's type checker should take; 13 what to
+2 elaborator this repository forks; 12 what idris-llvm's type checker should take; 13 what to
 avoid; 14 limits of this evidence; 15 cross-links.
 
 ## 1. What was read
@@ -430,7 +430,7 @@ reports only a 90 s self-build (`papers/brady-2021-idris2-qtt/conclusion.tex` li
 194–198), and says Idris 2 follows smalltt by "minimising substitution of unification
 solutions" (line 196). These numbers are 2021; the fork has not been measured by this pass.
 
-## 12. What idris-mlir's type checker should take
+## 12. What idris-llvm's type checker should take
 
 1. **NbE with de Bruijn indices in terms, levels in values, closures for binders, and no
    substitution.** Smalltt's design is the only one measured to beat every production

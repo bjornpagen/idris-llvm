@@ -15,5 +15,5 @@
 # relation held there too. The test guards the index's counts from here
 # on; it is no witness of the old cost.
 step_limit=120
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 scale_relation early-exits

@@ -11,7 +11,7 @@
 # and Machine.idr, linear continuations nested eight deep, check within a
 # limit their doubling passes many times over.
 step_limit=30
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 dir=$root/upstream/115-size-change-as-pattern-doubling
 for name in Binds Machine; do
   cp "$dir/$name.idr" "$work/$name.idr"

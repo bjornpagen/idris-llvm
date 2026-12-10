@@ -17,7 +17,7 @@ A longer version with appendices is in the Kent repository
 (`https://kar.kent.ac.uk/74450/1/paper.pdf`); it is not stored. The bibliography's entry for
 the paper is `granule`, harvested before this folder existed.
 
-Proposal 0009 §4.9's admission relation (`compiler/spec/IdrisMLIR/Spec/Grades/Admit.idr`) is
+Proposal 0009 §4.9's admission relation (`compiler/spec/IdrisLLVM/Spec/Grades/Admit.idr`) is
 its approximation rule (§3, "We allow approximation of grades via their resource algebra's
 pre-orders"): a value whose grade fits the one a place asks stands there, read per place, and
 taken only at a declared place, as Granule takes it only where a signature makes it explicit.

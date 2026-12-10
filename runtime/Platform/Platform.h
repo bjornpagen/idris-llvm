@@ -14,7 +14,7 @@
 //
 // What runs before the processor test (the page-size check, the test, and
 // what they write and how they end the process) is marked
-// IDRIS_RT_BASELINE (idris_rt.h): idris-mlir keeps such a function compiled
+// IDRIS_RT_BASELINE (idris_rt.h): idris-llvm keeps such a function compiled
 // for the target's baseline, where every other takes the program's CPU.
 #pragma once
 
@@ -63,7 +63,7 @@ struct Instant {
 
 Outcome<Instant> readClock(idr::clocks::ClockKind clock) noexcept;
 
-// The processor (the target entry's unit, IDRIS_MLIR_RUNTIME_CPU_TEST).
+// The processor (the target entry's unit, IDRIS_LLVM_RUNTIME_CPU_TEST).
 
 // The IDRIS_RT_CPU_FEATURES bits of the features this processor has and
 // the operating system supports. It is compiled for the target's baseline

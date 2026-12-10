@@ -11,7 +11,7 @@
 # twice the first. And each method is still projected from an
 # implementation the patch shares: Projected.idr's main compiles to no
 # match, as upstream's inliner compiles it.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 dir=$root/upstream/127-idris-inline-duplicates-arguments
 cp "$dir/Nested.idr" "$work/"
 printf ':di Nested.cmp2\n:di Nested.cmp3\n:di Nested.cmp4\n:q\n' > "$work/in"

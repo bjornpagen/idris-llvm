@@ -9,7 +9,7 @@
 # launcher's last command execs the program. Pid.idr prints its process id;
 # a shell prints its own id and execs the launcher, so the two ids are one
 # exactly when the launcher became the program.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 dir=$root/upstream/136-idris-launcher-exec
 cp "$dir/Pid.idr" "$work/"
 if ! (cd "$work" && pinned_idris -o pid Pid.idr) > "$work/build.out" 2>&1; then

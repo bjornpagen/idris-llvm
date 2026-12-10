@@ -9,7 +9,7 @@
 # first used and kept. Value.idr reads a value that refers to `absurd`
 # three times, the value saying when it is evaluated, and its output must
 # be Value.out: the value evaluated once.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 dir=$root/upstream/151-idris-toplevel-value-reevaluated
 cp "$dir/Value.idr" "$work/"
 if ! (cd "$work" && pinned_idris --exec main Value.idr) > "$work/out" 2> "$work/err"; then

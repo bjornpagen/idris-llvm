@@ -12,18 +12,18 @@ bits (at most MAX_SIZE_BITS - MIN_SIZE_BITS), but neither cycle is a
 tail call in the IR (`add_block`'s is a sibling call at best).
 
 The runtime's stack is bounded statically from its final module's
-call graph (`foreign/idr/lib/Driver/StackBound.cpp`): recursion in a
+call graph (`core/lib/Driver/StackBound.cpp`): recursion in a
 compiled program lives on heap frame stacks, so a cycle of calls the
 final module still has must be musttail alone, and any other call on
 one is the compiler's internal error ("the program's stack has no
 bound"). Preparing the runtime therefore refused its own module at
 `remove_block` the first time it ran (*measured* 2026-10-25:
-`idris-mlir --prepare-runtime` on the runtime archive).
+`idris-llvm --prepare-runtime` on the runtime archive).
 
 ## Reproduce
 
 Nothing upstream runs either way: the recursion is read in the code.
-Here, `idris-mlir --prepare-runtime` over a runtime archive built
+Here, `idris-llvm --prepare-runtime` over a runtime archive built
 from the unpatched export fails its stack check naming
 `snmalloc::Buddy::remove_block`; with the patch it prepares the
 runtime (the release build's `idris_rt.o`).

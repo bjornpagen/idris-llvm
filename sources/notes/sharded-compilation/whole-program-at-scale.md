@@ -158,10 +158,10 @@ Bazel remote caching; Nix RFC 0062.
   fingerprints because changes propagate through inlinings; byte determinism needs
   `-fobject-determinism`. **measured** `-jsem`: lens 152 s → 118 s, pandoc 788 s → 556 s.
 
-## 9. What transfers to idris-mlir
+## 9. What transfers to idris-llvm
 
 1. **Summaries, a small serial global phase, sharded backends** (ThinLTO, WHOPR) is proven
-   at Chromium scale. The guarantee-bearing facts idris-mlir needs (instance sets, closure
+   at Chromium scale. The guarantee-bearing facts idris-llvm needs (instance sets, closure
    sums, exclusivity, layouts) are the same kind of fact as ThinLTO's imports and
    internalization: small, global, computed without bodies.
 2. **Ship each unit only its slice of the global facts**; its cache key is its own content

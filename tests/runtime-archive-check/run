@@ -28,7 +28,7 @@
 # hold: the C++ runtime symbol referenced, the member with a constructor or
 # thread-local storage (or the section, read with a format's spellings),
 # the teardown defined, or the entry it did not find.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 wrapper=$dev_prefix/runtime/check-archive
 script=$root/runtime/check-archive.sh
 elf=x86_64-unknown-linux-musl
@@ -114,7 +114,7 @@ verdict() {
 
 verdict runtime 0 - sh "$wrapper" "$dev_prefix/runtime/libidris_rt.a"
 
-target=$("$idris_mlir" --print-target-triple)
+target=$("$idris_llvm" --print-target-triple)
 # The rows: name, triple, how the member is made, its source and bitcode,
 # the spellings it is read with (the wrapper's, ELF's or Mach-O's), and the
 # verdict owed.

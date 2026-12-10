@@ -38,11 +38,11 @@ SelectionDAG and GlobalISel and for both arm64 Darwin and Linux; x86-64's
 function, calls such a function, whose last action is a call of the C
 library's `imaxabs` (the system's, so the program links whatever the
 runtime exports), and compares its stack pointer before and after the
-call. Compiled by idris-mlir for arm64 macOS it exits on SIGBUS
+call. Compiled by idris-llvm for arm64 macOS it exits on SIGBUS
 (138) instead of 0.
 
 In the compiler, every function of the program takes `tailcc` (idr-lower
-gives it, `foreign/idr/lib/Conversion/Lower/Functions.cpp`); when the bug
+gives it, `core/lib/Conversion/Lower/Functions.cpp`); when the bug
 was found, idr-tail-calls gave it to the functions on cycles of tail
 calls. Such a function of more arguments than the
 argument registers, whose last action is a runtime call (`idris_rt_dec` of

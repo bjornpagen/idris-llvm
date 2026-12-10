@@ -3,7 +3,7 @@
 ||| What a program written over Idris's compiler asks of it and the
 ||| program's totality checker cannot follow, stated once, here.
 |||
-||| The frontend of idris-mlir is such a program, and total: every
+||| The frontend of idris-llvm is such a program, and total: every
 ||| recursion of its own is structural or well founded, and Idris checks
 ||| it. It also runs this compiler, which is covering: an operation whose
 ||| own recursion the checker cannot follow (decoding a definition from its

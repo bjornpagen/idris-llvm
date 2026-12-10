@@ -8,7 +8,7 @@ I read everything and changed nothing. I ran no builds and nothing inside the Mo
 
 The short version:
 - **The design to take** is a dataflow-ordered, bottom-up ready set over the call graph. Each function runs its cleanup pipeline once, after its callees are finished, so the result doesn't depend on how threads are scheduled.
-- **What not to take**: their concurrency runtime (AsyncRT), their canonicalizer settings (idris-mlir already has the same ones), and their machine-code linker (it needs an LLVM patch).
+- **What not to take**: their concurrency runtime (AsyncRT), their canonicalizer settings (idris-llvm already has the same ones), and their machine-code linker (it needs an LLVM patch).
 
 ## 1. The pipeline end to end
 
@@ -82,7 +82,7 @@ Passes are assembled in `Mojo/lib/Compiler/Pipeline/Pipeline.cpp` and driven by 
 - A callee is copied in already cleaned.
 - There is no iteration, no change detection and no module-wide fixed point.
 
-The catch for idris-mlir: calls that the cleanup only exposes afterwards are not inlined in this pass. Mojo can afford that because it lowers closures later (`:281`). Idris cannot.
+The catch for idris-llvm: calls that the cleanup only exposes afterwards are not inlined in this pass. Mojo can afford that because it lowers closures later (`:281`). Idris cannot.
 
 ## 3. The canonicalizer
 
@@ -91,13 +91,13 @@ Mojo's canonicalizer (`Transforms/Canonicalizer.cpp:476-523`) is a greedy rewrit
 - "FIXME(#25742): The MLIR region simplifier has exponential behaviour" (`KGENToLLVMPipeline.cpp:43-47`), which also applies to their upstream canonicalizer run on the LLVM dialect.
 
 How it differs from upstream's:
-- The traversal is the config's default, bottom-up; idris-mlir uses top-down.
+- The traversal is the config's default, bottom-up; idris-llvm uses top-down.
 - There are no options for disabling patterns or testing convergence.
 - Control-flow cleanup is a separate single-walk pass, SimplifyCF (`Transforms/SimplifyCF.cpp:38-120`).
 
 What it costs is plain greedy pattern work. The upstream driver still erases unreachable blocks on every iteration even when region simplification is off (pinned `GreedyPatternRewriteDriver.cpp:~895`).
 
-idris-mlir **already has this configuration** (`foreign/idr/include/idr/Transforms/Canonicalize.h:34-38`). The only thing that brings region simplification back is `simplifyRegions` inside `InlineCleanup` (`Inline/Inline.cpp:153`). There is nothing to port here. The lesson is about *where* the canonicalizer runs, not its settings.
+idris-llvm **already has this configuration** (`core/include/idr/Transforms/Canonicalize.h:34-38`). The only thing that brings region simplification back is `simplifyRegions` inside `InlineCleanup` (`Inline/Inline.cpp:153`). There is nothing to port here. The lesson is about *where* the canonicalizer runs, not its settings.
 
 ## 4. Elaboration (instantiating generics) and caching
 
@@ -147,7 +147,7 @@ Their determinism rules:
 - **`Licenses/` does not apply to the source.** `Licenses/LICENSE` is the *MAX Community License* for shipped products (`Licenses/README.md`). `Licenses/Third-Party-Notices` covers product binaries (LLVM, curl, zlib, zstd and others). None of it travels with these source files.
 - **xxhash.** `Support/HashUtils` links an external xxhash library (BSD-2), which `Cache` uses. Replace it with LLVM's built-in `llvm/Support/xxhash.h`.
 - **The open-source export is incomplete.** `Support/max_license/Tracy/*` and `Support/internal/*` are not in the export (`Support/BUILD.bazel:614-630`), yet AsyncRT includes `Support/max_license/Tracy/Tracy.h`. AsyncRT will not compile from this tree as it stands.
-- **LLVM version.** Modular builds against LLVM commit `8d4fc8f1` with its own patches (`bazel/public-patches/llvm_source.bzl:7,13-53`). That commit is not in idris-mlir's checkout, so I couldn't measure the API distance; both trees use the new `Op::create(b, …)` builders.
+- **LLVM version.** Modular builds against LLVM commit `8d4fc8f1` with its own patches (`bazel/public-patches/llvm_source.bzl:7,13-53`). That commit is not in idris-llvm's checkout, so I couldn't measure the API distance; both trees use the new `Op::create(b, …)` builders.
 - **The machine-code linker needs non-upstream LLVM changes.** MCLinker depends on `llvm-machinefunction-sti-ref-to-ptr.patch` and on reaching into LLVM's private members (`LLVMAccessorHelper.cpp:41-69,150`). That is incompatible with AGENTS.md's upstream rule.
 - **What Apache §4 requires of us:**
   - ship the licence texts (already in `LICENSES/`);
@@ -155,14 +155,14 @@ Their determinism rules:
   - add a prominent change note to each modified file;
   - the patent grant travels with the code.
 
-  The LLVM exception waives §4(a), (b) and (d) for portions embedded in compiled objects. idris-mlir's protocol already covers all of this (`proposals/0001-licensing.md` §1, §3, §4): an SPDX line, the header kept, a changes line naming 9211931, and a PINS.md entry.
+  The LLVM exception waives §4(a), (b) and (d) for portions embedded in compiled objects. idris-llvm's protocol already covers all of this (`proposals/0001-licensing.md` §1, §3, §4): an SPDX line, the header kept, a changes line naming 9211931, and a PINS.md entry.
 - **`AI_TOOL_POLICY.md` only matters for sending work back to Modular** (it asks for an `Assisted-by:` trailer and a human in the loop). It doesn't restrict porting.
 
 ## 7. Ranked list of what to port or rebuild
 
 1. **SCC ready-set scheduler** (`SCCUtils.h:60-170`, 191 lines, over `CallGraphUtils.h`, 255 lines).
    - Its parts: atomic counters on each SCC (`:116-118`), a worklist inside each SCC, and bottom-up rewrites.
-   - **Rebuild it on the same design** on top of idris-mlir's deterministic `idr/Support/Scc.h`, using MLIR's thread pool with `llvm::ThreadPoolTaskGroup`. `wait(group)` already lends the waiting worker (pinned `ThreadPool.h:68-72`). Estimate 150-250 lines.
+   - **Rebuild it on the same design** on top of idris-llvm's deterministic `idr/Support/Scc.h`, using MLIR's thread pool with `llvm::ThreadPoolTaskGroup`. `wait(group)` already lends the waiting worker (pinned `ThreadPool.h:68-72`). Estimate 150-250 lines.
    - **Replaces** the rounds and their instrumentation in `Simplify.cpp` (383), `Round.cpp` (79), `Scc.cpp` (112), `RoundFacts.cpp` (48), `Trace.cpp` (49), and every module fingerprint.
    - Leaving out loop-breaker edges (which `Scc.h` already does) makes the ready set acyclic apart from self-loops.
    - Don't port CallGraphUtils itself: its parallel build makes caller order nondeterministic.
@@ -173,7 +173,7 @@ Their determinism rules:
      - After the inner pipeline, add a local loop that inlines calls exposed by cleanup into already-final callees, bounded by a budget.
      - Use upstream `mlir::inlineCall`.
      - Run the inner pipeline through `Pass::runPipeline` from a pool of per-thread `OpPassManager` copies (upstream's pattern, pinned `Inliner.cpp:526-567`). This keeps the verifier and Tracy instrumentation that `PerThreadPassManagers` turns off.
-   - **Keep idris-mlir's richer decision rule** (`Analysis/Inline.cpp:23-25,41-53`), but evaluate it against the callee's final size the way Mojo does, and add a budget for the caller.
+   - **Keep idris-llvm's richer decision rule** (`Analysis/Inline.cpp:23-25,41-53`), but evaluate it against the callee's final size the way Mojo does, and add a budget for the caller.
    - The Mojo "heuristic shape" in 0004 §3 is about *when* the decision is taken, not its rule: Mojo's rule has no budget at all.
 3. **Specialisation as demand-driven nodes in the same ready set** (rebuilt, not ported: Elaborator `:1675-1693, 1746-1756, 2944-2989`).
    - **Replaces** `idr-specialize`'s generation loop and RedirectPass.
@@ -181,7 +181,7 @@ Their determinism rules:
    - Keep `kClonesPerOwner`; Mojo has no comparable bound by default.
 4. **EliminateDuplicateFunctions** (301 lines; port nearly all of it).
    - **Replaces** `idr-deduplicate`'s "left for a later run" limitation (`Deduplicate/Deduplicate.cpp:20`) with transitive merging in one pass.
-   - Keep idris-mlir's rules for which uses may be renamed, and its comparison of facts.
+   - Keep idris-llvm's rules for which uses may be renamed, and its comparison of facts.
 5. **Parallel codegen baseline** (rebuilt).
    - Design from `ObjectCompiler.cpp:540-606, 858-897, 1178-1243`, implemented with upstream `llvm::SplitModule` (pinned `SplitModule.h:40-42`) and the pattern of LLVM's LTO `splitCodeGen` (`LTOBackend.cpp:517-557`): bitcode round-trip, a fresh context and TargetMachine per partition, a **fixed** partition count so output is byte-identical at any thread count, and N objects handed to lld.
    - About 150 lines across `lib/Driver/Artifacts.cpp` and `Target/Optimize.cpp`.

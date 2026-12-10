@@ -6,7 +6,7 @@
 # empty root (which failed later, looking for /tools/host.sh). How a shell
 # prints the refusal and its status differ by host, so only whether it was
 # refused with that message is said.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 if env -u root sh -c '. "$1/tools/toolchain.sh"' sh "$root" > "$work/out" 2>&1; then
   say "sourced without root: went on"
 elif grep -q 'tools/toolchain.sh is sourced with root set to the repository' "$work/out"; then

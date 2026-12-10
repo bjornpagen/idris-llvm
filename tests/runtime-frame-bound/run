@@ -11,7 +11,7 @@
 # cell made while its caller holds up to its bound, past it with no cell
 # made, past it, and past it while a call it made makes the cell; it can
 # reach no other internal error, so its ending is the bound's.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 build_program "$here/frame-bound.c" "$work/frame-bound" || exit 0
 for mode in within idle over callee; do
   bounded "$work/frame-bound" "$mode" > "$work/mode.out" 2> "$work/mode.err"

@@ -127,7 +127,7 @@ build as between the builds.
 `tests/upstream-case-scrutinee-postponed-constraints` checks that the
 pinned Idris accepts `Bind.idr` and refuses `Literal.idr` for its
 scrutinee's type. Its run script, run directly against each scratch build
-(`IDRIS_MLIR_TOOLCHAIN` naming a directory whose `idris2` is that build's
+(`IDRIS_LLVM_TOOLCHAIN` naming a directory whose `idris2` is that build's
 prefix), prints its expected output with the patch, and without it, on
 the unpatched pin and on the series, the `Bind` line that says the bug
 still reproduces.

@@ -13,7 +13,7 @@
  *
  * A program inlines the runtime's bitcode where that pays and links the rest
  * natively, so what a program does not call is not in its executable.
- * idris-mlir links the same code natively, built for its many threads: the
+ * idris-llvm links the same code natively, built for its many threads: the
  * folders of the string and big ops call it, so a primitive has one
  * implementation at compile time and at runtime. */
 #ifndef IDRIS_RT_H
@@ -235,14 +235,14 @@ typedef idris_rt_program idris_rt_joined_program;
  * file errors read. */
 
 /* The mark of what runs before the processor test (the page-size check, the
- * test, and what they write and how they end the process): idris-mlir finds
+ * test, and what they write and how they end the process): idris-llvm finds
  * a function annotated with it by this name, and keeps it compiled for the
  * target's baseline, where every other takes the program's CPU. */
 #define IDRIS_RT_BASELINE_MARK "idris-rt-baseline"
 #define IDRIS_RT_BASELINE __attribute__((annotate(IDRIS_RT_BASELINE_MARK)))
 
 /* The mark of the function the kernel calls on a fault, on the signal
- * stack: idris-mlir finds it by this name and sizes the signal stack by the
+ * stack: idris-llvm finds it by this name and sizes the signal stack by the
  * deepest path of calls from it, as it sizes the stack by the program's. */
 #define IDRIS_RT_HANDLER_MARK "idris-rt-handler"
 #define IDRIS_RT_HANDLER __attribute__((annotate(IDRIS_RT_HANDLER_MARK)))
@@ -264,7 +264,7 @@ typedef struct idris_rt_stack_plan {
  * page map), which is the process running out of memory. */
 typedef enum idris_rt_ran { IDRIS_RT_RAN, IDRIS_RT_REFUSED } idris_rt_ran;
 
-/* The functions lowered code does not call: idris-mlir calls them natively
+/* The functions lowered code does not call: idris-llvm calls them natively
  * (its folders, its tools, idr-lower's static data), and so do the runtime's
  * tests. The tools run on idris_rt_run_on_stack, as a program runs on
  * idris_rt_start's runner: it passes the same startup check (the page, and

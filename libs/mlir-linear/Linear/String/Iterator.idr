@@ -10,7 +10,7 @@
 ||| iterator of one string is an iterator of every string equal to it.
 |||
 ||| Unlike the rest of this package it declares primitives of its own,
-||| which idris-mlir gives their runtime meaning: over base's alone a
+||| which idris-llvm gives their runtime meaning: over base's alone a
 ||| linear-time iterator would decode UTF-8 here, a second copy of the
 ||| runtime's strings, and one by character index takes quadratic time on
 ||| text that is not ASCII. Stock Idris's backends do not know them.
@@ -20,7 +20,7 @@
 ||| is a Unicode scalar value and every string well-formed UTF-8, so that
 ||| is where the next one starts. The length is the byte length of the
 ||| character's own string, so on each host it means what that host's
-||| strings say, and idris-mlir computes it without building the string. A
+||| strings say, and idris-llvm computes it without building the string. A
 ||| walk takes each character's first byte off the count of bytes left, a
 ||| successor by its type, and the rest after it, so a walk to the end takes
 ||| at most as many steps as the string has bytes, which is what ends
@@ -42,7 +42,7 @@ import Data.Nat.Order.Properties
 %extern prim__dropBytes : String -> Int -> String
 
 ||| The number of bytes of a character's UTF-8, 1 to 4: the byte length of
-||| its own string. idris-mlir's registry lowers its calls to the runtime's
+||| its own string. idris-llvm's registry lowers its calls to the runtime's
 ||| one rule for that length (`idr.str.scalar_bytes`); any other host runs
 ||| the body.
 scalarBytes : Char -> Int

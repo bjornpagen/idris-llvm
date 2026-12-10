@@ -8,7 +8,7 @@
 # parseInteger`: `Maybe String =?= ?m ?a` waits for the search for
 # `Monad ?m`) was refused. With the patch Bind.idr checks; Literal.idr,
 # whose scrutinee's type only a default fixes, is refused as before.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 dir=$root/upstream/117-case-scrutinee-postponed-constraints
 cp "$dir/Bind.idr" "$dir/Literal.idr" "$work/"
 if (cd "$work" && pinned_idris --check Bind.idr) > "$work/Bind.out" 2>&1; then

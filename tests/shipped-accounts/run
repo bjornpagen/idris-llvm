@@ -22,7 +22,7 @@
 # Compiling grown, one function of some two thousand cells, takes longer
 # than a step of most tests; every step is still bounded.
 step_limit=120
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 # references OBJECT: the names OBJECT's native code references and does
 # not define, one per line.

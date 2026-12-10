@@ -119,7 +119,7 @@ the gitlink).
 
 `tests/upstream-record-update-variable-type` checks that the pinned
 Idris accepts `Catchall.idr` and `Change.idr`. Its run script, run
-directly against each scratch build (`IDRIS_MLIR_TOOLCHAIN` naming a
+directly against each scratch build (`IDRIS_LLVM_TOOLCHAIN` naming a
 directory whose `idris2` is that build's prefix), prints its expected
 output with the patch, and without it the `Catchall` line that says the
 bug still reproduces.

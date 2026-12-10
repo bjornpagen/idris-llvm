@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# The runtime idris-mlir prepares for programs (--print-runtime) is one
+# The runtime idris-llvm prepares for programs (--print-runtime) is one
 # object that every executable links. Its native half defines the C ABI
 # programs call and behaves as the archive it was prepared from: start.c,
 # the runtime-start program, built against it, prints what it prints
@@ -10,12 +10,12 @@
 # is one its target's allowlist allows, of the C library, GMP or
 # compiler-rt: `allowed` holds what every target allows, and NAME/allowed
 # what the target allows besides, NAME one of the names the host answers to
-# (IDRIS_MLIR_HOST_NAMES), as the runner names an expected.NAME; and no
+# (IDRIS_LLVM_HOST_NAMES), as the runner names an expected.NAME; and no
 # allowlist allows the dynamic loader or the C++ runtime. A program's
 # object needs nothing beyond the runtime's symbols and these
 # (harness/Universal.idr checks each e2e program for that).
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
-runtime=$("$idris_mlir" --print-runtime)
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+runtime=$("$idris_llvm" --print-runtime)
 archive=$dev_prefix/runtime/libidris_rt.a
 if [ ! -f "$runtime" ]; then
   say "prepared runtime: missing ($runtime)"
@@ -79,14 +79,14 @@ fi
 # off. A runtime that needs nothing would hold of any allowlist, so an
 # empty list of needs is a failure too: llvm-nm read nothing.
 allowlist=
-for host_name in ${IDRIS_MLIR_HOST_NAMES-}; do
+for host_name in ${IDRIS_LLVM_HOST_NAMES-}; do
   if [ -f "$here/$host_name/allowed" ]; then
     allowlist=$here/$host_name/allowed
     break
   fi
 done
 if [ -z "$allowlist" ]; then
-  say "no allowlist names this host (NAME/allowed, for a NAME of: ${IDRIS_MLIR_HOST_NAMES-})"
+  say "no allowlist names this host (NAME/allowed, for a NAME of: ${IDRIS_LLVM_HOST_NAMES-})"
   exit 0
 fi
 sed -e '/^#/d' -e '/^$/d' "$here/allowed" "$allowlist" > "$work/allowed"

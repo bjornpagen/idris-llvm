@@ -99,7 +99,7 @@ the end (`bindUnsolved`, `src/TTImp/Elab/ImplicitBind.idr:116-157`,
 registered at `src/TTImp/Elab/App.idr:188-189`), found by its name and
 in the order its constraints left it. Pruned of the variables a type
 binds (its own binders, or a lambda's in it), the specification's
-`AllClosed` (`compiler/spec/IdrisMLIR/Spec/Families/Terms.idr:160-162`)
+`AllClosed` (`compiler/spec/IdrisLLVM/Spec/Families/Terms.idr:160-162`)
 and base's `Control.Function` and `Data.These` were refused ("Unsolved
 holes", the fresh ones); with `bindUnsolved` made to bind the fresh one
 in the pruned one's place, base's `Data.Either.eitherMapFusion`, whose
@@ -173,7 +173,7 @@ without 117: 447 MiB, then 694 MiB).
 
 `tests/upstream-clause-metavariable-pruning` checks that the pinned Idris
 accepts `Tuple.idr` and `Scrutinee.idr` and refuses `Escape.idr`. Its run
-script, run directly against each scratch build (`IDRIS_MLIR_TOOLCHAIN`
+script, run directly against each scratch build (`IDRIS_LLVM_TOOLCHAIN`
 naming a directory whose `idris2` is that build's prefix), prints its
 expected output with the patch, and without it, on the unpatched pin and
 on the series, the `Tuple` and `Scrutinee` lines that say the bug still

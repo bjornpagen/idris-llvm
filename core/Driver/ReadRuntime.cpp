@@ -300,7 +300,7 @@ mlir::FailureOr<Archived> idr::driver::readArchive(llvm::StringRef path,
   mlir::FailureOr<std::vector<Member>> members = readMembers(path, **buffer, at);
   if (mlir::failed(members))
     return mlir::failure();
-  auto runtime = std::make_unique<llvm::Module>("idris-mlir-runtime", llvmContext);
+  auto runtime = std::make_unique<llvm::Module>("idris-llvm-runtime", llvmContext);
   runtime->setTargetTriple(machine.getTargetTriple());
   runtime->setDataLayout(machine.createDataLayout());
   llvm::Linker runtimeLinker(*runtime);

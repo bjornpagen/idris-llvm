@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
 # Artifacts exist after success, in build/exec, which does not exist before
-# and which idris-mlir makes, and are removed when the same module later
+# and which idris-llvm makes, and are removed when the same module later
 # fails; the module made good again leaves every kind of them again.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 # listed: the artifacts of the build Main left, of every kind
 # (Harness.idr), on one line.

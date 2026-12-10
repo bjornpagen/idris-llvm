@@ -6,7 +6,7 @@
 # the tree may hold. The runtime's snmalloc, as the toolchain exports it
 # with its patches, compiled for both arm64 targets: its pause is
 # llvm.aarch64.hint, and no asm is left.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 printf '#include <snmalloc/aal/aal.h>\nvoid spin() { snmalloc::Aal::pause(); }\n' > "$work/spin.cpp"
 for target in arm64-apple-macosx14.0 aarch64-linux-gnu; do
   if ! bounded "$llvm_bin/clang++" --target="$target" -std=c++20 -O2 -fno-exceptions -fno-rtti \

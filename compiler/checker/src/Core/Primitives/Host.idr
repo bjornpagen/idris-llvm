@@ -4,7 +4,7 @@
 ||| What the checker takes from the primitives of the hosts that run it,
 ||| where a primitive is partial or a number is too large for a type, stated
 ||| once, here. Two hosts run it: Chez Scheme, under stock Idris, and
-||| idris-mlir's own code. A primitive declared partial (a string's head, a
+||| idris-llvm's own code. A primitive declared partial (a string's head, a
 ||| division) is reached through the prelude's own total function or method,
 ||| which returns nothing where the primitive is undefined, so the checker
 ||| asserts nothing of it. The numbers a type must not build in unary are

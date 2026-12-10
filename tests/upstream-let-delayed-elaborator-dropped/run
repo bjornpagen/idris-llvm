@@ -9,7 +9,7 @@
 # `let`, check, and NoneFits.idr's name, which nothing fits, is refused in
 # a let's value for what the same value on a right-hand side is refused
 # for, which without the patch is reported for the right-hand side alone.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 dir=$root/upstream/114-let-delayed-elaborator-dropped
 cp "$dir/Let.idr" "$dir/NoneFits.idr" "$work/"
 if (cd "$work" && pinned_idris --check Let.idr) > "$work/Let.out" 2>&1; then

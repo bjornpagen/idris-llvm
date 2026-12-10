@@ -13,9 +13,9 @@ objects' bytes as pointers. Any direct call the simplifier tries to
 fold whose return type is not floating-point (the helper short-circuits
 on a floating-point return) then dereferences garbage and segfaults.
 
-idris-mlir's driver passes `--disable-fp-call-folding` on every
+idris-llvm's driver passes `--disable-fp-call-folding` on every
 invocation ("LLVM's constant folder never calls the compiling
-machine's libm", `foreign/idr/lib/Driver/Main.cpp`), so its first
+machine's libm", `core/lib/Driver/Main.cpp`), so its first
 `--prepare-runtime` (the default O3 pipeline over the linked runtime)
 crashed in `EarlyCSE` simplifying a call in simdutf.
 

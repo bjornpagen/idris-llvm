@@ -11,7 +11,7 @@
 # block after a bind, check within a limit the doubling passes many times
 # over.
 step_limit=30
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 dir=$root/upstream/171-idris-let-sharing-blowup
 for name in Lets Bound; do
   cp "$dir/$name.idr" "$work/$name.idr"

@@ -31,7 +31,7 @@ void runProgram(void *argument) { static_cast<const Program *>(argument)->body()
 // idris_rt_program_built. The startup check runs first (a machine that
 // cannot run the program ends the process before it runs), so this and what
 // it calls before it stay compiled for the target's baseline, which
-// idris-mlir keeps. Then the program runs on its stack, the heap kept to the
+// idris-llvm keeps. Then the program runs on its stack, the heap kept to the
 // host's limit; when its main returns, the process ends as returned. It
 // never returns.
 template <class Program>

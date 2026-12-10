@@ -24,7 +24,7 @@
 # generator's spread over one seed's programs.
 # Three programs, two compilations each, given half an hour.
 test_limit=1800
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 linear_programs=3
 

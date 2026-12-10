@@ -9,8 +9,8 @@
 ||| with the ends met before made four times as many.
 module Main
 
-import IdrisMLIR.Proof.Growth
-import IdrisMLIR.Frontend.Growth.Check
+import IdrisLLVM.Proof.Growth
+import IdrisLLVM.Frontend.Growth.Check
 
 import Data.Fin
 import Data.Vect

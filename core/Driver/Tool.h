@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// How idris-mlir, idris-mlir-opt and idris-mlir-reduce run: on the
+// How idris-llvm, idris-llvm-opt and idris-llvm-reduce run: on the
 // runtime's runner, as a program does, on a small stack of the size the
 // target entry measured for them on the deepest input the tests hold (our
 // C++ never recurses on the input's size, and MLIR's recursions that do are
@@ -38,11 +38,11 @@
 // nesting fixtures, and the fault handler's on the signal stack. The runner
 // adds what outside code takes, the target's one margin, as it does to a
 // program's.
-#ifndef IDRIS_MLIR_TOOL_STACK_BYTES
-#error "the target entry gives the tools' stack (IDRIS_MLIR_TOOL_STACK_BYTES)"
+#ifndef IDRIS_LLVM_TOOL_STACK_BYTES
+#error "the target entry gives the tools' stack (IDRIS_LLVM_TOOL_STACK_BYTES)"
 #endif
-#ifndef IDRIS_MLIR_TOOL_SIGNAL_BYTES
-#error "the target entry gives the tools' signal stack (IDRIS_MLIR_TOOL_SIGNAL_BYTES)"
+#ifndef IDRIS_LLVM_TOOL_SIGNAL_BYTES
+#error "the target entry gives the tools' signal stack (IDRIS_LLVM_TOOL_SIGNAL_BYTES)"
 #endif
 
 namespace idr::driver {
@@ -74,13 +74,13 @@ void enterTool(void *argument) {
 // The tools' stack: the measured depth, its guard one page, since the
 // tools are compiled with stack-clash probes, so no frame of theirs steps
 // over a page; and their signal stack.
-inline constexpr idris_rt_stack_plan toolStack{IDRIS_MLIR_TOOL_STACK_BYTES, 0,
-                                               IDRIS_MLIR_TOOL_SIGNAL_BYTES};
+inline constexpr idris_rt_stack_plan toolStack{IDRIS_LLVM_TOOL_STACK_BYTES, 0,
+                                               IDRIS_LLVM_TOOL_SIGNAL_BYTES};
 
 // LLVM sizes a thread's stack in an unsigned: the tools' small stack fits
 // it, with half its range left for what the runner adds, outside code's
 // margin and the host's own part.
-static_assert(IDRIS_MLIR_TOOL_STACK_BYTES <= std::numeric_limits<unsigned>::max() / 2,
+static_assert(IDRIS_LLVM_TOOL_STACK_BYTES <= std::numeric_limits<unsigned>::max() / 2,
               "the tools' stack fits a thread's stack size as LLVM takes it");
 
 // A pool's strategy as a tool gives it: `strategy`, each worker on as large

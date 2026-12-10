@@ -31,7 +31,7 @@ library (§4(d)(1)), which AGENTS.md's static linking rules out.
 
 The default, until the owner decides with counsel: GMP stays, statically
 linked, and a shipped binary meets §4(d)(0) with a relink kit. For a
-program, the kit is the archive `idris-mlir -c` writes (one object per
+program, the kit is the archive `idris-llvm -c` writes (one object per
 codegen bin, in bin-name order), the prepared runtime object
 (`--print-runtime`), the rest of the link line with GMP in it
 (`--print-link-flags`), and GMP's source at the pin. For a compiler

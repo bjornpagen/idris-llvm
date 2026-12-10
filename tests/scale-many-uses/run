@@ -9,5 +9,5 @@
 # the compiler's work, each use's passage read among them, grows faster
 # than the program.
 step_limit=120
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 scale_relation many-uses

@@ -10,7 +10,7 @@
 # wraps (each width's bounds and one past them, the fixnum's bounds, and
 # bignum inputs), and every result is the unpatched support's (Wrap.out).
 # The cost the patch removes shows in no result; Cost.idr measures it.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 dir=$root/upstream/120-chez-int-wrap-fixnum
 cp "$dir/Wrap.idr" "$work/"
 if ! (cd "$work" && pinned_idris --exec main Wrap.idr) > "$work/out" 2> "$work/err"; then

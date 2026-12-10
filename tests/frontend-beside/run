@@ -1,15 +1,15 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# idris-mlir runs the frontend beside its own real path, idris-mlir-front,
-# and no other: a copy of idris-mlir alone compiles no Idris source, says
+# idris-llvm runs the frontend beside its own real path, idris-llvm-front,
+# and no other: a copy of idris-llvm alone compiles no Idris source, says
 # which frontend it could not run, and leaves no artifact. A module needs
 # no frontend, so the copy still compiles one. With the frontend linked
 # beside the copy, the source compiles; with one beside it that cannot
 # start, the error names it and is no internal error.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 mkdir "$work/bin"
-cp "$idris_mlir" "$work/bin/idris-mlir"
+cp "$idris_llvm" "$work/bin/idris-llvm"
 cat > "$work/Main.idr" <<'IDRIS'
 module Main
 
@@ -18,15 +18,15 @@ import Prelude
 main : IO ()
 main = putStrLn "hello"
 IDRIS
-(cd "$work" && bounded "$work/bin/idris-mlir" --no-prelude Main.idr -o build/exec/prog) \
+(cd "$work" && bounded "$work/bin/idris-llvm" --no-prelude Main.idr -o build/exec/prog) \
   > "$work/compile.log" 2>&1
 say "compile without a frontend beside it: exit $?"
 # getMainExecutable is the real path, and a temporary directory may be
 # reached through a link (macOS's /var).
-if grep -qF "$(cd "$work/bin" && pwd -P)/idris-mlir-front" "$work/compile.log"; then
-  say "the error names <bin>/idris-mlir-front"
+if grep -qF "$(cd "$work/bin" && pwd -P)/idris-llvm-front" "$work/compile.log"; then
+  say "the error names <bin>/idris-llvm-front"
 else
-  say "the error does not name <bin>/idris-mlir-front"
+  say "the error does not name <bin>/idris-llvm-front"
   show "$work/compile.log"
 fi
 if [ -n "$(find "$work/build/exec" -type f)" ]; then
@@ -47,17 +47,17 @@ idr.program @beside root(@Prog.main) stage(higher) {
   }
 }
 EOF_MODULE
-bounded "$work/bin/idris-mlir" -c "$work/module.mlir" -o "$work/m.o" > "$work/module.log" 2>&1
+bounded "$work/bin/idris-llvm" -c "$work/module.mlir" -o "$work/m.o" > "$work/module.log" 2>&1
 module_status=$?
 say "a module needs no frontend: exit $module_status"
 [ "$module_status" -eq 0 ] || show "$work/module.log"
 # The frontend beside a copy of the driver, as a link to the real one:
 # the source compiles and the program runs.
 mkdir "$work/both"
-cp "$idris_mlir" "$work/both/idris-mlir"
-ln -s "$idris_mlir_front" "$work/both/idris-mlir-front"
+cp "$idris_llvm" "$work/both/idris-llvm"
+ln -s "$idris_llvm_front" "$work/both/idris-llvm-front"
 rm -rf "$work/build"
-(cd "$work" && bounded "$work/both/idris-mlir" --no-prelude Main.idr -o build/exec/prog) > "$work/both.log" 2>&1
+(cd "$work" && bounded "$work/both/idris-llvm" --no-prelude Main.idr -o build/exec/prog) > "$work/both.log" 2>&1
 both_status=$?
 say "compile with the frontend beside it: exit $both_status"
 if [ "$both_status" -eq 0 ] && [ "$("$work/build/exec/prog")" = hello ]; then
@@ -70,16 +70,16 @@ fi
 # it starts): the compilation fails naming the frontend, an error of the
 # environment, not an internal error of the compiler.
 mkdir "$work/broken"
-cp "$idris_mlir" "$work/broken/idris-mlir"
-printf '#!/bin/sh\nexit 127\n' > "$work/broken/idris-mlir-front"
-chmod +x "$work/broken/idris-mlir-front"
+cp "$idris_llvm" "$work/broken/idris-llvm"
+printf '#!/bin/sh\nexit 127\n' > "$work/broken/idris-llvm-front"
+chmod +x "$work/broken/idris-llvm-front"
 rm -rf "$work/build"
-(cd "$work" && bounded "$work/broken/idris-mlir" --no-prelude Main.idr -o build/exec/prog) > "$work/broken.log" 2>&1
+(cd "$work" && bounded "$work/broken/idris-llvm" --no-prelude Main.idr -o build/exec/prog) > "$work/broken.log" 2>&1
 say "compile with a frontend that cannot start: exit $?"
 if grep -q 'internal error' "$work/broken.log"; then
   say "the error is an internal error"
   show "$work/broken.log"
-elif grep -qF 'idris-mlir-front' "$work/broken.log"; then
+elif grep -qF 'idris-llvm-front' "$work/broken.log"; then
   say "the error names the frontend"
 else
   say "the error does not name the frontend"
@@ -91,7 +91,7 @@ fi
 # naming the frontend and the status it ended with, and reads nothing the
 # frontend did not write, so no executable is made from what was left.
 rm -rf "$work/build"
-(cd "$work" && bounded "$work/both/idris-mlir" --no-prelude Main.idr -o build/exec/prog) > "$work/earlier.log" 2>&1
+(cd "$work" && bounded "$work/both/idris-llvm" --no-prelude Main.idr -o build/exec/prog) > "$work/earlier.log" 2>&1
 rm -f "$work/build/exec/prog"
 if [ -n "$(find "$work/build/exec" -type f)" ]; then
   say "an earlier compilation left its artifacts"
@@ -99,10 +99,10 @@ else
   say "an earlier compilation left nothing"
   show "$work/earlier.log"
 fi
-printf '#!/bin/sh\nexit 1\n' > "$work/broken/idris-mlir-front"
-(cd "$work" && bounded "$work/broken/idris-mlir" --no-prelude Main.idr -o build/exec/prog) > "$work/ended.log" 2>&1
+printf '#!/bin/sh\nexit 1\n' > "$work/broken/idris-llvm-front"
+(cd "$work" && bounded "$work/broken/idris-llvm" --no-prelude Main.idr -o build/exec/prog) > "$work/ended.log" 2>&1
 say "compile with a frontend that ends with no module: exit $?"
-if grep -qF 'idris-mlir-front' "$work/ended.log" && grep -qE 'status 1([^0-9]|$)' "$work/ended.log"; then
+if grep -qF 'idris-llvm-front' "$work/ended.log" && grep -qE 'status 1([^0-9]|$)' "$work/ended.log"; then
   say "the error names the frontend and its status"
 else
   say "the error does not name the frontend and its status"

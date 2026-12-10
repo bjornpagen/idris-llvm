@@ -11,7 +11,7 @@
 # with the limit, whose own memory.max is then read back. Where none can
 # be made, the transcript says the limited runs are not run, which no
 # expectation of a host that holds one has.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 # Far below any host's memory, so a program meets it within a fraction of
 # a second; whole pages on every target.
 limit=67108864

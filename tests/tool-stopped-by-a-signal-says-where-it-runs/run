@@ -5,12 +5,12 @@
 # compile that runs on and on, says where its run is: the run is on the
 # runner's own thread, and the thread that made it only waits for it, so
 # the signal is the running thread's and LLVM's handler prints that
-# thread's stack. Here idris-mlir-opt opens a fifo no one writes to, so its
+# thread's stack. Here idris-llvm-opt opens a fifo no one writes to, so its
 # run waits in reading its input, and SIGABRT stops it: the stack it prints
 # holds the tool's reading of its input, never only the wait to join it.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 mkfifo "$work/input.mlir"
-"$idris_mlir_opt" "$work/input.mlir" -o /dev/null > /dev/null 2> "$work/opt.err" &
+"$idris_llvm_opt" "$work/input.mlir" -o /dev/null > /dev/null 2> "$work/opt.err" &
 tool=$!
 sleep 2
 kill -ABRT "$tool"

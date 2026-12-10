@@ -12,7 +12,7 @@
 # variable, with 108) and Scrutinee.idr (a case of an expression) check;
 # Escape.idr, whose clause builds a type that needs the clause's own
 # variable, is refused as before.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 dir=$root/upstream/118-clause-metavariable-pruning
 cp "$dir/Tuple.idr" "$dir/Scrutinee.idr" "$dir/Escape.idr" "$work/"
 for name in Tuple Scrutinee; do

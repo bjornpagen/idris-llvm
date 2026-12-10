@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Bjorn Pagen
 # The processor count is the host's (tools/host.sh), so expected-stdout is
 # written here: the rest of it is the same on every host.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 mkdir -p "$work/fixture/cases/no-input"
 cp Main.idr "$work/fixture/"
 printf '%s\n' "a name" no mlir "$ncpu_total" > "$work/fixture/cases/no-input/expected-stdout"

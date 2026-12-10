@@ -30,7 +30,7 @@
 # held's arcs per application within 1.25 times their ratio at the size,
 # the graph of calls within 1.0 times.
 step_limit=120
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 families() {
   k=$1
@@ -152,7 +152,7 @@ count() {
   at=$work/$1-$2
   mkdir -p "$at"
   "$1" "$2" > "$at/Main.idr"
-  (cd "$at" && bounded "$idris_mlir_front" --prefix "$checkout_prefix" --no-prelude \
+  (cd "$at" && bounded "$idris_llvm_front" --prefix "$checkout_prefix" --no-prelude \
      --timing timing.tsv -o m.mlir Main.idr) > "$at.log" 2>&1 &&
     awk -F '\t' -v name="$3" '$1 == name { print $2 }' "$at/timing.tsv"
 }

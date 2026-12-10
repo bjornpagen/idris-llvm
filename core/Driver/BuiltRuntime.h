@@ -6,8 +6,8 @@
 // program that counts it, which tests compile programs with. A compilation
 // joins a runtime prepared from one of them and from no other archive
 // (idr/Driver/Runtime.h), and its program is made for the variant that
-// archive is. The list is idris-mlir's own unit, which the build writes
-// whenever an archive is (foreign/idr/RuntimeDigest.cmake); this header
+// archive is. The list is idris-llvm's own unit, which the build writes
+// whenever an archive is (core/RuntimeDigest.cmake); this header
 // needs nothing but what the driver's library and that unit are compiled
 // with, the dialect's enums among it.
 #ifndef IDR_DRIVER_BUILTRUNTIME_H

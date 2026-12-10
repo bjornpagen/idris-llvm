@@ -11,7 +11,7 @@
 # name, or a child changed so). A hash that read a part the identity does
 # not, or an identity grown coarser than its hash, splits a pair, and the
 # search exits 1 naming the first.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 bounded "$root/compiler/build/exec/structure-search" > "$work/search.out" 2> "$work/search.err"
 status=$?
 say "search: exit $status"

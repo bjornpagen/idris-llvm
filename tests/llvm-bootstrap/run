@@ -7,7 +7,7 @@
 # and exceptions off, no plugins), and beside them the runtimes, the
 # configuration file of the target's triple and the toolchain file every
 # preset reads.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 missing=
 for tool in clang lld clang-tidy mlir-tblgen mlir-opt mlir-translate opt llc llvm-ar llvm-nm \
             llvm-readelf llvm-objdump llvm-symbolizer FileCheck not count; do

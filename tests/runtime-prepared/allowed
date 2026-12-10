@@ -1,4 +1,4 @@
-# What the runtime idris-mlir prepares may need from outside on every
+# What the runtime idris-llvm prepares may need from outside on every
 # target: one shell pattern a line, in C names (the object format's prefix
 # taken off, as the build records it in runtime/symbol-prefix). What a
 # target allows besides is in NAME/allowed, NAME one of the names the host

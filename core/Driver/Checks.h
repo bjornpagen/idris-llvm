@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// The options a compilation's tools share (idris-mlir, idris-mlir-opt),
+// The options a compilation's tools share (idris-llvm, idris-llvm-opt),
 // declared and read here alone, so each means one thing in every tool that
 // takes it: a test's checks, installed and finished here too, the
 // contracts of every step the compilation takes (--idr-contracts), each
@@ -9,7 +9,7 @@
 // stages (--idr-expect-at, idr/Transforms/Expect.h), never a choice of how
 // a program is compiled; and the runtime variant the compilation lowers
 // for (--runtime), whose default is each tool's own, since a default is no
-// meaning. The archive idris-mlir's --prepare-runtime prepares is another
+// meaning. The archive idris-llvm's --prepare-runtime prepares is another
 // fact, its own option (Options.cpp). The options register in every tool
 // that reads them, which links this unit by reading them.
 #ifndef IDR_DRIVER_CHECKS_H
@@ -51,12 +51,12 @@ llvm::Expected<Checks> readChecks();
 // The runtime variant the compilation lowers for, the prepared runtime the
 // command line names (--runtime): what the program is lowered for, its
 // record and its start, and what an executable links. None where it names
-// none, whose meaning is the tool's default: idris-mlir's, the runtime the
-// build prepared; idris-mlir-opt's, none, its pipelines being partial.
+// none, whose meaning is the tool's default: idris-llvm's, the runtime the
+// build prepared; idris-llvm-opt's, none, its pipelines being partial.
 std::optional<std::string> namedRuntime();
 
 // The options declared here, for a tool that rules which of its actions
-// read an option (idris-mlir).
+// read an option (idris-llvm).
 llvm::ArrayRef<const llvm::cl::Option *> sharedOptions();
 
 // The frontend's promise of a module it made, under the contracts: every

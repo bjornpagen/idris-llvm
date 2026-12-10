@@ -10,7 +10,7 @@
 # moved but whose content did not is kept, an export's body changed
 # rebuilds its module alone, and an interface changed rebuilds the modules
 # that import it, whatever their times.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 cat > "$work/A.idr" <<'IDR'
 module A
 export

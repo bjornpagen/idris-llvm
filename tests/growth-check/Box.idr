@@ -7,8 +7,8 @@
 ||| positions, and the least potential as the heaviest simple walk.
 module Main
 
-import IdrisMLIR.Proof.Growth
-import IdrisMLIR.Frontend.Growth.Check
+import IdrisLLVM.Proof.Growth
+import IdrisLLVM.Frontend.Growth.Check
 
 import Data.Fin
 import Data.List

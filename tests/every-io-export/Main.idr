@@ -54,6 +54,6 @@ main = do
   five <- primIO (toPrim (pure (the Int 5)))
   printLn five
   primIO1 (toPrim (putStrLn "primIO1"))
-  ignore (setEnv "IDRIS_MLIR_IO" "held" True)
-  held <- getEnv "IDRIS_MLIR_IO"
+  ignore (setEnv "IDRIS_LLVM_IO" "held" True)
+  held <- getEnv "IDRIS_LLVM_IO"
   printLn held

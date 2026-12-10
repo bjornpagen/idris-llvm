@@ -5,7 +5,7 @@ module Main
 -- never runs its step, so the fill, which the step would copy into each
 -- slot, is given up past the tabulation. Counting gave it to the step that
 -- never ran, so nothing freed it, and the loop the step became, read as a
--- step run again, gave it up on every trip, which idris-mlir refused. The
+-- step run again, gave it up on every trip, which idris-llvm refused. The
 -- program links the checked runtime, which ends a run where a cell is still
 -- live as main returns, so a run that prints its line is the check.
 --

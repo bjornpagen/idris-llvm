@@ -7,11 +7,11 @@
 # patch AArch64 reserves only the arguments' 24 bytes, lays the caller's slot
 # at [sp, #24], and the frame record of the callee's tail callee lands on
 # it. The witness is upstream's LLVM dialect, compiled for the target by
-# idris-mlir, whose LLVM is the one that compiles every program; on a target
+# idris-llvm, whose LLVM is the one that compiles every program; on a target
 # whose LLVM never had the bug it holds all the same.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 input=$root/upstream/157-aarch64-callee-pop-reserved-area/callee-pop-reserved-area.mlir
-if ! bounded "$idris_mlir" "$input" -o "$work/prog" > "$work/err" 2>&1; then
+if ! bounded "$idris_llvm" "$input" -o "$work/prog" > "$work/err" 2>&1; then
   say "the program did not compile, which is not this bug"
   show "$work/err"
 else

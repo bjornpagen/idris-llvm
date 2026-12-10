@@ -11,7 +11,7 @@
 # dedup of lists, it grew with the square of the constraints postponed:
 # each join compared every constraint of one part with every one of the
 # other.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 indices() {
   printf 'module Main\n\nimport Prelude\n\n'

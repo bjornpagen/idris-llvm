@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
 # upstream/121-constant-fold-fp-arguments, carried: with FP call folding
-# disabled (as idris-mlir always runs), the toolchain's opt simplifies a
+# disabled (as idris-llvm always runs), the toolchain's opt simplifies a
 # direct call to a declared i32 (double) function without crashing, and
 # leaves the call unfolded, as the flag asks. At the pin,
 # canConstantFoldCallTo reads the callee's arguments as an array of
 # Value* and segfaults.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 input=$root/upstream/121-constant-fold-fp-arguments/fp-fold.ll
 if ! bounded "$llvm_bin/opt" --disable-fp-call-folding -passes=early-cse "$input" -S -o "$work/out.ll" 2> "$work/err"; then
   say "still reproduces (opt crashed or failed on the call)"

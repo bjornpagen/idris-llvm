@@ -13,7 +13,7 @@
 # and one with a line changed or left out names that case.
 # One compilation of a generated program.
 test_limit=1800
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 "$runtests" --lazy-program checks > "$work/checker"
 if [ ! -s "$work/checker" ]; then
   say "the checker's own checks: none printed"

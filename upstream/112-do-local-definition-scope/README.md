@@ -122,7 +122,7 @@ checks, and its libraries check as before.
 `tests/upstream-do-local-definition-scope` checks that the pinned Idris
 accepts `Local.idr`, refuses `Bound.idr` for its mismatch, and checks
 `Shadow.idr` without a warning of an implicit binding. Its run script,
-run directly against each scratch build (`IDRIS_MLIR_TOOLCHAIN` naming a
+run directly against each scratch build (`IDRIS_LLVM_TOOLCHAIN` naming a
 directory whose `idris2` is that build's prefix), prints its expected
 output with the patch, and without it the `Local` and `Shadow` lines
 that say the bug still reproduces.

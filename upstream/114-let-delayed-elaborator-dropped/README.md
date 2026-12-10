@@ -118,7 +118,7 @@ as before.
 `tests/upstream-let-delayed-elaborator-dropped` checks that the pinned
 Idris accepts `Let.idr` and refuses `NoneFits.idr` at its ambiguous name,
 not for a hole. Its run script, run directly against each scratch build
-(`IDRIS_MLIR_TOOLCHAIN` naming a directory whose `idris2` is that build's
+(`IDRIS_LLVM_TOOLCHAIN` naming a directory whose `idris2` is that build's
 prefix), prints its expected output with the patch, and without it the
 lines that say the bug still reproduces.
 

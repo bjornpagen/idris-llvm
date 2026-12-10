@@ -6,7 +6,7 @@
 # runtime built without it pays no test for an address its caller says is
 # in range. Nothing runs to show it: the runtime's snmalloc, as the
 # toolchain exports it with its patches, gates the test.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 pagemap=$snmalloc_source/src/snmalloc/ds/pagemap.h
 if grep -q 'mitigations(sanity_checks)' "$pagemap" 2> /dev/null; then
   say "pagemap: the fast path's range test is gated by sanity checks"

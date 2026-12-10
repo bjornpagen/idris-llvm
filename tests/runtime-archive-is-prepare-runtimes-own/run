@@ -8,17 +8,17 @@
 # belongs: --prepare-runtime refuses --runtime and asks for the archive by
 # its own flag, and a compilation refuses --runtime-archive. Each refusal
 # names the flag, and no output is written.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 printf 'module Main\n\nmain : IO ()\nmain = putStrLn "hello"\n' > "$work/Main.idr"
-runtime=$("$idris_mlir" --print-runtime)
+runtime=$("$idris_llvm" --print-runtime)
 
-# refused NAME WORDS ARG...: idris-mlir under ARG... ends with the usage
+# refused NAME WORDS ARG...: idris-llvm under ARG... ends with the usage
 # status, says WORDS, and writes no -o.
 refused() {
   name=$1 words=$2
   shift 2
   rm -f "$work/out"
-  bounded "$idris_mlir" "$@" -o "$work/out" > "$work/$name.log" 2>&1
+  bounded "$idris_llvm" "$@" -o "$work/out" > "$work/$name.log" 2>&1
   if [ "$bounded_status" -eq 2 ] && grep -qF -- "$words" "$work/$name.log" && [ ! -e "$work/out" ]; then
     say "$name: refused, naming it"
   else

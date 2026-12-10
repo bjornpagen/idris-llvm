@@ -158,7 +158,7 @@ std::string besideObject(llvm::StringRef object);
 
 // The program and the prepared runtime at `path` become one module, linked
 // once with LinkOnlyNeeded: only what the program reaches joins it. The
-// runtime is one idris-mlir is built with (Identity), or the compilation
+// runtime is one idris-llvm is built with (Identity), or the compilation
 // fails, naming what differs. Its bodies join as they are,
 // available_externally: the optimizer inlines what pays and drops the
 // rest, which the link line resolves in the native half, where every piece

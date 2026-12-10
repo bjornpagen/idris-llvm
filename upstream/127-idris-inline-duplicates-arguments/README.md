@@ -22,7 +22,7 @@ machine shared with other jobs, 2026-10-29):
 `Either.idr`, the shape that showed it (an `Either` nested five deep
 holding pairs), passes 7 GiB of footprint in about 20 seconds. It first
 showed as this repository's `Proof/Forms.idr`, whose `Ord` instance
-compared through such a sum (`compiler/src/IdrisMLIR/Proof/Forms.idr`
+compared through such a sum (`compiler/src/IdrisLLVM/Proof/Forms.idr`
 orders by numbers now, a better representation in its own right).
 
 ## Cause

@@ -2,7 +2,7 @@
 <!-- Copyright (c) 2026 Bjorn Pagen -->
 # compiler/checker
 
-The type checker idris-mlir uses: Idris 2's checker, copied into this
+The type checker idris-llvm uses: Idris 2's checker, copied into this
 tree from Idris 2's release 0.8.0 (commit 1c630e67c) with its
 attribution, and ours to change from then on. It parses, elaborates and
 type-checks Idris (totality and coverage checking, normalisation), reads
@@ -16,11 +16,11 @@ no upstream: no pin is followed, nothing is merged from Idris, and no rule
 keeps upstream's form or interface here, so its best form is ours,
 written in the strict subset both hosts compile.
 
-It is built as the package `idris-mlir-checker`, by the stock Idris 2 the
+It is built as the package `idris-llvm-checker`, by the stock Idris 2 the
 toolchain installs: `make checker` installs it for that Idris into the
 checkout's `build/idris2-host`, where the frontend's build finds it
-(`depends = idris-mlir-checker`). The frontend's driver,
-`IdrisMLIR.Frontend.Driver`, replaces upstream's `Idris.Driver`; the TTCs
+(`depends = idris-llvm-checker`). The frontend's driver,
+`IdrisLLVM.Frontend.Driver`, replaces upstream's `Idris.Driver`; the TTCs
 the checker writes are read by nothing else, so the frontend builds the
 packages Idris ships itself, into `build/idris2` (`make prefix`).
 
@@ -31,13 +31,13 @@ multiplicity fold, below); its growing context table is base's `IOArray`
 behind an `IORef` (`Libraries.Data.Table`). Upstream's API package needs
 `network` for the IDE mode's socket; nothing here does. A program over
 the checker (the frontend compiled by itself) names it with `-p
-idris-mlir-checker`.
+idris-llvm-checker`.
 
 To this compiler the checker is a trusted library of its own, as base is
-(`Compiler` in `IdrisMLIR.Registry.Libraries`): a module whose TTC is
-installed in the package `idris-mlir-checker` may be imported by a program
+(`Compiler` in `IdrisLLVM.Registry.Libraries`): a module whose TTC is
+installed in the package `idris-llvm-checker` may be imported by a program
 and is admitted whole, so the frontend compiles as a program over it. The
-frontend's own modules (`IdrisMLIR.*`) are the program's, user code under
+frontend's own modules (`IdrisLLVM.*`) are the program's, user code under
 the same profile as any other.
 
 ## What was deleted, and why
@@ -663,7 +663,7 @@ known only when the checker runs.
   (`prim__add_Int`, `prim__cast_CharString`, ...), so the result is what
   the runtime that runs the compiler computes, not an Idris program
   written to agree with it: Chez's at stage 0, this compiler's runtime
-  once idris-mlir compiles the checker. Upstream computes each with Idris
+  once idris-llvm compiles the checker. Upstream computes each with Idris
   code (`x + y`, `cast`, `show`); the two differ only for a Char's text,
   which upstream writes as `show`'s escape (`cast '\n'` is `"\\n"`).
   Which calls reduce is unchanged
@@ -891,7 +891,7 @@ known only when the checker runs.
   keeps aside the delayed elaborators it does not run and puts them back
   for the retries around it, so a let's value, which runs its case blocks
   first, loses no ambiguous name's). Each is checked by
-  `tests/checker-<name>`, a program idris-mlir compiles. The cost
+  `tests/checker-<name>`, a program idris-llvm compiles. The cost
   106-size-change-call-paths removes was never the checker's: a walk's path
   joins its two parts as one node, and only a reported loop's calls are
   listed.

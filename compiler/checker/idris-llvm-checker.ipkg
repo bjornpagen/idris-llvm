@@ -1,8 +1,8 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2026 Bjorn Pagen
-package idris-mlir-checker
+package idris-llvm-checker
 version = 0.8.0
-brief = "The type checker idris-mlir uses: Idris 2's checker, copied into this tree with its attribution"
+brief = "The type checker idris-llvm uses: Idris 2's checker, copied into this tree with its attribution"
 license = "BSD-3-Clause (see LICENSE)"
 
 sourcedir = "src"

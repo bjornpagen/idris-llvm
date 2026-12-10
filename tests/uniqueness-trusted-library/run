@@ -17,9 +17,9 @@
 # compilations.
 step_limit=1800
 test_limit=3600
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 package=trusted-rebuilds
-table=IdrisMLIR/Registry/Libraries.idr
+table=IdrisLLVM/Registry/Libraries.idr
 
 # The planted table: the repository's, with the package's row before the
 # row of every other installed package, which is untrusted.
@@ -50,7 +50,7 @@ fi
 packages=$(bounded "$planted_front" --prefix "$work/prefix" --libdir)
 
 # compile_with_package NAME SOURCE: SOURCE copied to the work directory's
-# NAME and compiled there by the planted idris-mlir as tools/compile.sh
+# NAME and compiled there by the planted idris-llvm as tools/compile.sh
 # runs one, with the package, linked with the checked runtime, its report
 # beside it; its exit status in $compiled, its output in NAME.out.
 compile_with_package() {

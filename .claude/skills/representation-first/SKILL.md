@@ -75,8 +75,8 @@ what is true; the definition follows it; when they fight, refine the type.
 ### The subset we compile (two hosts)
 
 The frontend, the checker, `libs/` and the test machinery build under stock
-Idris and under idris-mlir itself, so what you write must stay inside what
-idris-mlir compiles (the refused programs of `tests/` list the rules):
+Idris and under idris-llvm itself, so what you write must stay inside what
+idris-llvm compiles (the refused programs of `tests/` list the rules):
 - **Dependent fields:** types may compute. A field whose representation
   depends on an erased value is laid out per value of the key that fixes
   it (specialization), and refused, as `unsupported` naming the site, only

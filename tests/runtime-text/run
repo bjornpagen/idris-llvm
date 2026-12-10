@@ -12,8 +12,8 @@
 # Each run draws from a fresh seed, which a failure names; then each check
 # runs with its own planted fault and must catch it. The report beside the
 # transcript says how the cases fell into classes.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
-. "$root/harness/prop/prop.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+. "$root/tools/prop/prop.sh"
 build_program "$here/text.cpp" "$work/text" || exit 0
 # Debt: 20000 cases a property ran in 4 seconds on the coding machine (the
 # host's clang, arm64 macOS), most of it the capture's 20000 temporary

@@ -6,7 +6,7 @@
 # side of the second key whose value is true (9, 10, 11 keys, every tenth
 # key's value is true), and larger trees; each prints how many values are
 # true, n/10 rounded up, as bench/rbtree/main.c does.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 mkdir "$work/fixture"
 cp "$root/bench/rbtree/Main.idr" "$work/fixture/"
 cp -R cases mlir.expect "$work/fixture/"

@@ -11,7 +11,7 @@
 # names Data.DPair's Subset itself, and must be refused: the definitions
 # read make none of their names visible. upstream/140 is the same bug in
 # the stock Idris.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 mkdir "$work/fixture"
 copy_fixture . "$work/fixture"
 compile_program "$work/fixture/Main.idr" Main

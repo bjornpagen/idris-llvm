@@ -6,7 +6,7 @@
 # message queue and the refill, is one out-of-line member, so the
 # allocation inlined at a site of known size, as at every cell a program
 # makes, is the pop and one call. At the pin small_alloc inlines both.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 corealloc=$snmalloc_source/src/snmalloc/mem/corealloc.h
 if [ ! -f "$corealloc" ]; then
   say "no exported snmalloc corealloc.h to read"

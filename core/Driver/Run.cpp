@@ -71,7 +71,7 @@ namespace {
 // frontend's handoff at the first stage, or a program written at a later
 // one) and goes through the pipeline from that stage, then LLVM; or the
 // pipeline's output, the LLVM dialect alone, which goes to LLVM as it is.
-// Either takes the build's target, the one target idris-mlir compiles for,
+// Either takes the build's target, the one target idris-llvm compiles for,
 // by idr-target's one rule, the pipeline's first pass: a module that names
 // no target takes the build's, and one that names another is refused.
 // Named as kinds of module, since the driver's code sits inside `idr`,
@@ -83,7 +83,7 @@ struct LoweredModule {};
 using ModuleKind = std::variant<ProgramModule, LoweredModule>;
 
 // Every op of the module is one a module of its kind holds (`holds`), or
-// an error at the first that is not, naming it (idris-mlir prints no op on
+// an error at the first that is not, naming it (idris-llvm prints no op on
 // a diagnostic) and saying what it is (`otherwise`).
 template <std::predicate<mlir::Operation *> Holds>
 mlir::LogicalResult holdsOnly(mlir::ModuleOp module, Holds holds, llvm::StringLiteral otherwise) {
@@ -291,7 +291,7 @@ mlir::LogicalResult idr::driver::run(MadeBy made, const Compile &invocation, Art
   if (!module)
     return mlir::failure();
   // A module the frontend refused is refused here, before anything runs on
-  // it, as idris-mlir-opt refuses it before its first pass.
+  // it, as idris-llvm-opt refuses it before its first pass.
   if (mlir::failed(reemitRefusals(*module)))
     return mlir::failure();
   // A frontend that refused the program and wrote nothing of it to refuse

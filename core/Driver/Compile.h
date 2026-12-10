@@ -43,7 +43,7 @@ class Outcome;
 // list.
 inline constexpr llvm::StringLiteral linkFlags[] = {
 #define IDR_LINK_FLAG(flag) flag,
-    IDRIS_MLIR_LINK_FLAGS(IDR_LINK_FLAG)
+    IDRIS_LLVM_LINK_FLAGS(IDR_LINK_FLAG)
 #undef IDR_LINK_FLAG
 };
 
@@ -53,12 +53,12 @@ inline constexpr llvm::StringLiteral linkFlags[] = {
 // bench/run.sh's C versions are; --print-cpu-flags prints it.
 inline constexpr llvm::StringLiteral programCpuFlags[] = {
 #define IDR_CPU_FLAG(flag) flag,
-    IDRIS_MLIR_PROGRAM_CPU_FLAGS(IDR_CPU_FLAG)
+    IDRIS_LLVM_PROGRAM_CPU_FLAGS(IDR_CPU_FLAG)
 #undef IDR_CPU_FLAG
 };
 
-// idris-mlir-front beside this executable, by its real path: the build
-// links the frontend there, and a copy of idris-mlir alone runs no other
+// idris-llvm-front beside this executable, by its real path: the build
+// links the frontend there, and a copy of idris-llvm alone runs no other
 // frontend, nor one found on PATH.
 std::string frontendBeside(const char *argv0);
 

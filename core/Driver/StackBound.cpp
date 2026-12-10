@@ -35,8 +35,8 @@
 // The bytes a leaf may use below its stack pointer without moving it, the
 // target's ABI (CMakeLists.txt's entry): code generation reports a frame
 // without them, and one leaf at the bottom of the deepest path may use them.
-#ifndef IDRIS_MLIR_RED_ZONE_BYTES
-#error "the target entry gives its red zone (IDRIS_MLIR_RED_ZONE_BYTES)"
+#ifndef IDRIS_LLVM_RED_ZONE_BYTES
+#error "the target entry gives its red zone (IDRIS_LLVM_RED_ZONE_BYTES)"
 #endif
 
 using namespace idr::driver::stack;
@@ -312,8 +312,8 @@ Need Graph::needOf(const Weighed &weighed) const {
     if (nodes[f].runs == Runs::OnSignalStack)
       handler = std::max(handler, path);
   }
-  return Need{stack + IDRIS_MLIR_RED_ZONE_BYTES, std::max(frame, outsideFrame),
-              std::max(handler + IDRIS_MLIR_RED_ZONE_BYTES, outsideSignal)};
+  return Need{stack + IDRIS_LLVM_RED_ZONE_BYTES, std::max(frame, outsideFrame),
+              std::max(handler + IDRIS_LLVM_RED_ZONE_BYTES, outsideSignal)};
 }
 
 Need Graph::need(const Frames &frames, const llvm::TargetMachine &machine) const {

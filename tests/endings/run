@@ -29,7 +29,7 @@
 # A program this machine cannot run ends with 126 (tests/page-size-mismatch
 # builds one). An internal error (SIGABRT after its message) is a bug of the
 # compiler's or the runtime's, which no valid program reaches.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 # ending NAME MAIN: the program MAIN (its Main.idr's text) built as
 # $work/NAME/build/exec/prog and run on no input; one line, its name and

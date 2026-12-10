@@ -27,7 +27,7 @@ cd "$root" || exit 1
 apply=0
 [ "${1:-}" = --apply ] && apply=1
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/idris-mlir-licenses.XXXXXX") || exit 1
+work=$(mktemp -d "${TMPDIR:-/tmp}/idris-llvm-licenses.XXXXXX") || exit 1
 trap 'rm -rf "$work"' EXIT
 
 # What is not in scope: `patterns -- reason`, each pattern a shell pattern
@@ -42,7 +42,7 @@ LICENSE LICENSES/*.txt compiler/checker/LICENSE -- the licence texts themselves
 NOTICE -- the attribution notices, which quote the parties' own
 *.json *.tsv *.svg -- a kind with no comment syntax
 *.mlirbc -- MLIR bytecode, a binary a test reads byte for byte, with no comment syntax
-foreign/idr/generated.manifest -- the generated files' fingerprints, one `hash path` line each, which the specification's generator writes and checks
+core/generated.manifest -- the generated files' fingerprints, one `hash path` line each, which the specification's generator writes and checks
 *.patch *.diff -- a patch or a diff, every line of which is applied
 */expected */expected-* */expected.* *.check *.expect *.expected -- what a test compares its output with
 */stdin */input */input-from *.in *.out -- what a test or a benchmark reads, byte for byte

@@ -10,7 +10,7 @@
 # one twelve). The limit is short, since the unpatched check runs for
 # minutes.
 step_limit=20
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 cp "$root/upstream/172-idris-size-change-closure/Sets.idr" "$work/Sets.idr"
 (cd "$work" && pinned_idris --check Sets.idr) > "$work/out" 2>&1
 case $? in

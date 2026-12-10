@@ -5,7 +5,7 @@ module Main
 -- says, so the fill moves into that step, which places it in the slot. The
 -- step made a loop of one trip stays its step, run once: a loop's body
 -- reads as a step run again, which would give the fill up on every trip,
--- and idris-mlir refused the program so. The program links the checked
+-- and idris-llvm refused the program so. The program links the checked
 -- runtime, which ends a run at a count operation on a cell that died or
 -- where a cell is still live as main returns, so a run that prints its
 -- line is the check.

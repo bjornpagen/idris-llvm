@@ -12,7 +12,7 @@
 |||
 ||| Every function of the generating set has a body over base's primitive
 ||| arrays: that body is its one meaning, which both hosts run, and
-||| idris-mlir writes each call of one as the tensor operation that
+||| idris-llvm writes each call of one as the tensor operation that
 ||| computes the same.
 module Array.Core
 

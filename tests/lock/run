@@ -8,7 +8,7 @@
 # planted trees (Planted.idr), each lock of them in a directory of its
 # own: witness/ holds a lock for each way of breaking the rule; near-miss/
 # holds locks of what it allows (a tag, a describe).
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 # lock_check ROOT: what the check finds wrong with ROOT's lock, or with
 # each lock one directory under ROOT when it has none, `path: what`.
@@ -20,7 +20,7 @@ lock_check() (
   fi
   for lock in $locks; do
     dir=${lock%/*}
-    IDRIS_MLIR_ROOT=$dir "$runtests" --lock 2>&1 |
+    IDRIS_LLVM_ROOT=$dir "$runtests" --lock 2>&1 |
       grep -vx -e 'schema_version: 4' \
         -e 'every tool is pinned by revision, repository, version, and tag or describe' |
       sed "s|^|${lock#"$1"/}: |"

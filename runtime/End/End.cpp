@@ -302,7 +302,7 @@ extern "C" void idris_rt_exit(uint8_t status) { rt::end::end(rt::end::Exited{sta
 extern "C" void idris_rt_out_of_memory(void) { rt::end::end(rt::end::OutOfMemory{}); }
 
 // libc++'s hardening, on in every configuration, calls this when one of
-// its checks fails, in the runtime and in idris-mlir alike (it overrides
+// its checks fails, in the runtime and in idris-llvm alike (it overrides
 // libc++'s own, which is weak): a bug of the runtime's or the compiler's,
 // whichever host runs, ended as the runtime's internal error with the
 // check's own text. Not in a signal handler, so the C library may format it.

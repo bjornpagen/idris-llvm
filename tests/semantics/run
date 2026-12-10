@@ -8,5 +8,5 @@
 # and the value each case must give, are the runner's, computed from what
 # each primitive means (sem_case, harness/Programs.idr): the compiler's
 # folder answers the first, its code the second.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 sem_case "$parameter"

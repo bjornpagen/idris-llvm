@@ -547,7 +547,7 @@ gt _ _ = Nothing
 -- double, the root rounded correctly and the floor and ceiling exact, so
 -- the host computes the double the program computes on its target (Chez's
 -- `flsqrt`, `flfloor` and `flceiling` on the stock host; upstream's math
--- ops on idris-mlir, as in the program). A Double's other functions (exp,
+-- ops on idris-llvm, as in the program). A Double's other functions (exp,
 -- log, pow, sin, cos, tan and their inverses) stay applied: each is the C
 -- library's, whose last digit IEEE 754 leaves to each library, so the
 -- host's library could give another double than the target's.

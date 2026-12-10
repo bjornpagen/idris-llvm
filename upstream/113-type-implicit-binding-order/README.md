@@ -118,7 +118,7 @@ as before.
 `tests/upstream-type-implicit-binding-order` checks that the pinned Idris
 accepts `Matched.idr` and `Generalised.idr` and refuses `Unmatched.idr`
 for its constraint. Its run script, run directly against each scratch
-build (`IDRIS_MLIR_TOOLCHAIN` naming a directory whose `idris2` is that
+build (`IDRIS_LLVM_TOOLCHAIN` naming a directory whose `idris2` is that
 build's prefix), prints its expected output with the patch, and without
 it the `Matched` line that says the bug still reproduces.
 

@@ -9,7 +9,7 @@
 # chunk's edge and alternating there included. Each run draws from a fresh
 # seed, which a failure names; then the property runs with a planted fault
 # (the model's top left where the popped frame ended) and must catch it.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
-. "$root/harness/prop/prop.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+. "$root/tools/prop/prop.sh"
 build_program "$here/frame-stack.cpp" "$work/frame-stack" || exit 0
 prop_run "$work/frame-stack" --cases 2000

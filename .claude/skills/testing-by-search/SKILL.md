@@ -1,6 +1,6 @@
 ---
 name: testing-by-search
-description: Use when writing, reviewing, auditing or deleting a test in idris-mlir. The owner's testing guideline, verbatim: assertions that check only the contract (Winters), search against an oracle (matklad), and the representation, distribution and perception of that search. Read it in full before touching a test; every subagent that writes or audits tests reads it too, beside representation-first.
+description: Use when writing, reviewing, auditing or deleting a test in idris-llvm. The owner's testing guideline, verbatim: assertions that check only the contract (Winters), search against an oracle (matklad), and the representation, distribution and perception of that search. Read it in full before touching a test; every subagent that writes or audits tests reads it too, beside representation-first.
 ---
 
 # Testing by search: the contract, the oracle, the search

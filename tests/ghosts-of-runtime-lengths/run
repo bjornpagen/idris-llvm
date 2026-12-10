@@ -7,7 +7,7 @@
 # its instance. `tagged` reads its erased `n`, in the type of the index it
 # counts from: an implementation that reads its erased argument nowhere is
 # keyed without it, so its instance holds no index to keep apart. Of the
-# module idris-mlir-front emits for the program below, idr-expect says:
+# module idris-llvm-front emits for the program below, idr-expect says:
 #   - `same`'s two calls of `sum` give it one index, `length xs` read
 #     twice (one-ghost), and `apart`'s give it two, `length xs` and
 #     `length ys`, which no reading makes one (ghosts-apart);
@@ -15,7 +15,7 @@
 #     of another list, reach one instance and give it two indices, so the
 #     two lengths stay apart there (ghosts-apart), and `twice`'s, over one
 #     list's length, give it one (one-ghost).
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 cat > "$work/Main.idr" <<'IDRIS'
 module Main
 
@@ -52,14 +52,14 @@ main = do
   printLn (both [1] [2, 3])
   printLn (twice [1])
 IDRIS
-(cd "$work" && bounded "$idris_mlir_front" --prefix "$checkout_prefix" -o Main.mlirbc Main.idr) > "$work/front.log" 2>&1
+(cd "$work" && bounded "$idris_llvm_front" --prefix "$checkout_prefix" -o Main.mlirbc Main.idr) > "$work/front.log" 2>&1
 fronted=$?
 say "frontend: exit $fronted"
 if [ "$fronted" -ne 0 ]; then
   show "$work/front.log"
   exit 0
 fi
-if bounded "$idris_mlir_opt" --mlir-disable-threading "$work/Main.mlirbc" \
+if bounded "$idris_llvm_opt" --mlir-disable-threading "$work/Main.mlirbc" \
      --idr-expect=holds=one-ghost=@Main.same:@Prelude.Interfaces.sum,ghosts-apart=@Main.apart:@Prelude.Interfaces.sum,ghosts-apart=@Main.both:@Main.useTag,one-ghost=@Main.twice:@Main.useTag \
      -o /dev/null > "$work/expect.log" 2>&1; then
   say "ghosts: one length over one list is one index, two over two lists two, in a call and in an instance"

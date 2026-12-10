@@ -14,12 +14,12 @@
 # a type tag, as its profile compiles it: each function with one is named,
 # and so is one given one in a copy.
 step_limit=300
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 # The runtime's bitcode, in the file beside the prepared object, as on every
 # target.
-runtime=$("$idris_mlir" --print-runtime) || {
-  say "runtime: idris-mlir names no prepared runtime"
+runtime=$("$idris_llvm" --print-runtime) || {
+  say "runtime: idris-llvm names no prepared runtime"
   exit 0
 }
 if [ ! -f "${runtime%.o}.bc" ]; then

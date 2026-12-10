@@ -11,7 +11,7 @@
 # limit the stock Idris passes. The limit is short, since the unpatched
 # check runs for about 100 s.
 step_limit=20
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 cp "$root/upstream/128-termination-closure/Reach.idr" "$work/Reach.idr"
 (cd "$work" && pinned_idris --check Reach.idr) > "$work/out" 2>&1
 case $? in

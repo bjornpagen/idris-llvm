@@ -9,7 +9,7 @@
 # each command and the test have more time than most.
 step_limit=600
 test_limit=900
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 mkdir "$work/fixture"
 cp -R cases "$work/fixture/"
 awk '/^-- CONSTRUCTORS$/ {

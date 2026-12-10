@@ -10,8 +10,8 @@
 # check then runs again with its own planted fault, mostly a word
 # operation's mistake at the small range's edges, and must catch it. The
 # report beside the transcript says how the cases fell into classes.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
-. "$root/harness/prop/prop.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+. "$root/tools/prop/prop.sh"
 build_program "$here/bigs.cpp" "$work/bigs" || exit 0
 # Debt: 20000 cases a property ran in under a second on the coding machine
 # (the host's clang, arm64 macOS); the owner's build sets the number so

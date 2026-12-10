@@ -13,7 +13,7 @@
 # equal), accepts them under %default total. Missing.idr's two miss a
 # case each, whose argument's type is inhabited through the same
 # constructors, and are still refused, each naming its case.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 for case in CaseBlock Clause Joint; do
   cp "$root/upstream/111-coverage-nested-empty-type/$case.idr" "$work/$case.idr"
   if (cd "$work" && pinned_idris --check "$case.idr") > "$work/$case.out" 2>&1; then

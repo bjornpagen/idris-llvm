@@ -8,7 +8,7 @@
 # frontend's timing holds as elaborate-coverage-trees) are the same at both
 # sizes. Built for every definition, they were one a definition.
 step_limit=120
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 catchalls() {
   printf 'module Main\n\nimport Prelude\n\n'

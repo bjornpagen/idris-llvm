@@ -11,7 +11,7 @@
 # cannot be read as cases (a file no field names, an ending that is none,
 # no case at all) stops the test or the case, naming the fault, so no case
 # passes unread.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 # fixture DIR: a program test in DIR, Main.idr its only module.
 fixture() {

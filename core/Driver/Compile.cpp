@@ -136,7 +136,7 @@ std::string idr::driver::frontendBeside(const char *argv0) {
   std::string self =
       llvm::sys::fs::getMainExecutable(argv0, reinterpret_cast<void *>(&frontendBeside));
   llvm::SmallString<256> path(llvm::sys::path::parent_path(self));
-  llvm::sys::path::append(path, "idris-mlir-front");
+  llvm::sys::path::append(path, "idris-llvm-front");
   return path.str().str();
 }
 

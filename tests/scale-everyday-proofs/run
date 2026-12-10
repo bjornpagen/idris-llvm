@@ -12,7 +12,7 @@
 # the evaluator runs checking them (the count the frontend's timing holds
 # as elaborate-definition-runs) grow with the copies: at twice the copies,
 # within 2.2 times their count at the copies, and every copy checks.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 # copy K: the proofs once, every name of them ending in K.
 copy() {

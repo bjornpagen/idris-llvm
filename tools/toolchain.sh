@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Bjorn Pagen
 # Where the pinned tools are, in one place: sourced, with $root set to the
 # repository, by the Makefile and by every script that runs a pinned tool.
-# IDRIS_MLIR_TOOLCHAIN stands for .toolchain (the spec tests use it).
+# IDRIS_LLVM_TOOLCHAIN stands for .toolchain (the spec tests use it).
 
 # The repository is the caller's to name: a file sourced by sh cannot name
 # its own place, so a caller that has not set $root is told so here, before
@@ -13,13 +13,13 @@
 # paths it was built at (a step's inputs, a compiler's own directory), so a
 # checkout whose .toolchain is a link to another's names it as the checkout
 # that built it did. One not built yet is named as given.
-toolchain=${IDRIS_MLIR_TOOLCHAIN:-$root/.toolchain}
+toolchain=${IDRIS_LLVM_TOOLCHAIN:-$root/.toolchain}
 if [ -d "$toolchain" ]; then toolchain=$(cd "$toolchain" && pwd -P); fi
 # The runtime's snmalloc and simdutf, each exported with its patches
 # (tools/bootstrap.sh snmalloc, simdutf): the source the runtime's build
 # compiles, and its stamp.
 snmalloc_prefix=$toolchain/snmalloc
-# The exported repository's root, which the runtime's IDRIS_MLIR_SNMALLOC names.
+# The exported repository's root, which the runtime's IDRIS_LLVM_SNMALLOC names.
 snmalloc_source=$snmalloc_prefix/src
 simdutf_prefix=$toolchain/simdutf
 # The pinned Chez Scheme: Idris 2 runs on it, and so do the programs of
@@ -57,11 +57,11 @@ installed_stamp=.installed-
 prefix_stamp=.built
 # The Idris side's build directory (CMakePresets.json's preset idris), and
 # what it builds outside it at fixed paths: the frontend Idris builds,
-# which `make build` links beside idris-mlir (idris_mlir_front);
+# which `make build` links beside idris-llvm (idris_llvm_front);
 # knowngen, which `make check` runs; and specgen, which writes the
 # specification's outputs and which `make build` runs to compare them.
 idris_build=$root/build/idris
-idris_mlir_front_built=$root/compiler/build/exec/idris-mlir-front
+idris_llvm_front_built=$root/compiler/build/exec/idris-llvm-front
 knowngen=$root/build/knowngen/exec/knowngen
 specgen=$root/compiler/spec/build/exec/specgen
 # The stage-2 LLVM/MLIR: clang, lld, mlir-opt, mlir-translate,
@@ -80,7 +80,7 @@ dev_prefix=$root/build/$dev_preset
 # the dev build, which is not optimized.
 self_preset=release
 self_prefix=$root/build/$self_preset
-# The C compiler that links programs (idris-mlir, whose build records it, the
+# The C compiler that links programs (idris-llvm, whose build records it, the
 # benchmarks' C, the tests that link by hand): the stage-2 clang, whose
 # configuration file, read for the target its callers name, gives the
 # target's C library, the runtimes, lld and the kind of executable.
@@ -88,15 +88,15 @@ pinned_cc=$llvm_bin/clang
 # The sysroot programs link against: GMP, beside the system's C library.
 sysroot=$toolchain/sysroot
 cmake=$toolchain/cmake/bin/cmake
-# What `make build` makes: idris-mlir, the one command, with its frontend
-# beside it, where idris-mlir runs it (a link to the frontend Idris
-# builds, idris_mlir_front_built), and the dialect's tools.
-idris_mlir=$dev_prefix/foreign/idr/idris-mlir
-idris_mlir_front=$dev_prefix/foreign/idr/idris-mlir-front
-idris_mlir_opt=$dev_prefix/foreign/idr/idris-mlir-opt
-self_idris_mlir=$self_prefix/foreign/idr/idris-mlir
-self_idris_mlir_front=$self_prefix/foreign/idr/idris-mlir-front
-idris_mlir_tblgen=$dev_prefix/foreign/idr/idris-mlir-tblgen
+# What `make build` makes: idris-llvm, the one command, with its frontend
+# beside it, where idris-llvm runs it (a link to the frontend Idris
+# builds, idris_llvm_front_built), and the dialect's tools.
+idris_llvm=$dev_prefix/core/idris-llvm
+idris_llvm_front=$dev_prefix/core/idris-llvm-front
+idris_llvm_opt=$dev_prefix/core/idris-llvm-opt
+self_idris_llvm=$self_prefix/core/idris-llvm
+self_idris_llvm_front=$self_prefix/core/idris-llvm-front
+idris_llvm_tblgen=$dev_prefix/core/idris-llvm-tblgen
 
 # stamp_field PREFIX KEY: a string of PREFIX/provenance.json, the stamp a
 # bootstrap writes once every step of it succeeded.

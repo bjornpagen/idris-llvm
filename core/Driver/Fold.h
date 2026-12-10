@@ -4,9 +4,9 @@
 // diagnostic folded into the verdict and the report's fields, each pass's
 // statistics and footprint into the report's sums, and the refusals a
 // module of the frontend's holds re-emitted as the diagnostics they are.
-// idris-mlir writes the report; idris-mlir-opt refuses, before its first
-// pass, the module the frontend refused, as idris-mlir does, so both read
-// the refusals here; idris-mlir-opt links no driver library, and the
+// idris-llvm writes the report; idris-llvm-opt refuses, before its first
+// pass, the module the frontend refused, as idris-llvm does, so both read
+// the refusals here; idris-llvm-opt links no driver library, and the
 // definitions are inline.
 #ifndef IDR_DRIVER_FOLD_H
 #define IDR_DRIVER_FOLD_H
@@ -224,7 +224,7 @@ inline mlir::LogicalResult reemitRefusals(mlir::ModuleOp module) {
 }
 
 // The report at `path`, written from `outcome`, kept only once it is
-// written whole; why it could not be otherwise, which idris-mlir says as
+// written whole; why it could not be otherwise, which idris-llvm says as
 // its compilation's error, so the compilation keeps nothing.
 inline std::error_code writeReport(llvm::StringRef path, const Outcome &outcome) {
   std::error_code error;

@@ -61,9 +61,9 @@ struct Cpu {
 // code is compiled for. A program's code, and every function of the
 // runtime but the baseline's, is compiled for the program's CPU and nothing
 // else (idr/Driver/Runtime.h).
-inline constexpr llvm::StringLiteral triple = IDRIS_MLIR_TARGET_TRIPLE;
-inline constexpr Cpu programCpu{IDRIS_MLIR_PROGRAM_CPU_NAME, IDRIS_MLIR_PROGRAM_CPU_FEATURES};
-inline constexpr Cpu baselineCpu{IDRIS_MLIR_BASELINE_CPU_NAME, IDRIS_MLIR_BASELINE_CPU_FEATURES};
+inline constexpr llvm::StringLiteral triple = IDRIS_LLVM_TARGET_TRIPLE;
+inline constexpr Cpu programCpu{IDRIS_LLVM_PROGRAM_CPU_NAME, IDRIS_LLVM_PROGRAM_CPU_FEATURES};
+inline constexpr Cpu baselineCpu{IDRIS_LLVM_BASELINE_CPU_NAME, IDRIS_LLVM_BASELINE_CPU_FEATURES};
 
 // The program's target as the module's #llvm.target, which idr-target
 // writes and every later step reads.
@@ -83,7 +83,7 @@ void optimize(llvm::Module &module, llvm::TargetMachine &machine);
 // The width in bits of the program CPU's fixed vector registers, the
 // target entry's: a loop over an array computes on as many lanes as fill
 // one (the schedule library).
-inline constexpr unsigned vectorBits = IDRIS_MLIR_VECTOR_BITS;
+inline constexpr unsigned vectorBits = IDRIS_LLVM_VECTOR_BITS;
 
 // The schedule library: the entry point that computes the loops over
 // arrays on the target's lanes, which the vectorization group's

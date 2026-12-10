@@ -6,12 +6,12 @@
 # built with other patches than upstream/ carries (tools/patches.sh): Chez
 # Scheme's stamp, at the lock's revision, with a patch the tree does not
 # carry and then with the tree's own.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 patch_dir=$root/upstream
 . "$root/tools/patches.sh"
 mkdir -p "$work/toolchain/cmake" "$work/toolchain/chez"
 verify() {
-  IDRIS_MLIR_TOOLCHAIN=$work/toolchain "$root/tools/verify-pins.sh" "$2" > "$work/out" 2>&1
+  IDRIS_LLVM_TOOLCHAIN=$work/toolchain "$root/tools/verify-pins.sh" "$2" > "$work/out" 2>&1
   say "$1: exit $?"
   cat "$work/out"
 }

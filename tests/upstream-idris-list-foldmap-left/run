@@ -5,13 +5,13 @@
 # List was a left fold, so `concat` and `concatMap` of n lists (or
 # strings) copied the result so far at every element, n^2/2 in all. With
 # the patch it is a right fold, and each piece is copied once. The program
-# is tests/prelude-concat-copies-each-piece-once's, which idris-mlir
+# is tests/prelude-concat-copies-each-piece-once's, which idris-llvm
 # compiles against the same patched Prelude: it counts the copies
 # `concatMap` makes over n and 2n pieces with a semigroup that counts what
 # a list's `++` copies, and checks that the lists and strings joined are
 # the same. Run by the stock Idris, its output must be that test's: twice
 # the pieces, twice the copies.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 program=$root/tests/prelude-concat-copies-each-piece-once
 cp "$program/Main.idr" "$work/"
 if ! (cd "$work" && pinned_idris --exec main Main.idr) > "$work/out" 2> "$work/err"; then

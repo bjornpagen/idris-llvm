@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Bjorn Pagen
 // Transforms as actions of MLIR's action framework, so that
 // -log-actions-to lists them, --log-actions-tags narrowing the list, and in
-// idris-mlir-opt a debug counter (-mlir-debug-counter=<tag>-skip=N,
+// idris-llvm-opt a debug counter (-mlir-debug-counter=<tag>-skip=N,
 // <tag>-count=M) can bisect them. A skipped action is a transform that does
 // not happen: the IR stays as it was, and valid. Each action's IR unit is
 // the op it transforms: a call, a function, a loop, a constructor, the op

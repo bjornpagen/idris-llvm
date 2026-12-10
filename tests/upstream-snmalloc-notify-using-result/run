@@ -9,7 +9,7 @@
 # where the host accepts an address-space limit, a program allocating past
 # a low one ends 111. Where it accepts none (macOS refuses one), that case
 # is not run and the transcript says so in the same words on every host.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 for pal in pal_posix pal_apple; do
   if grep -q 'mprotect(.*) != 0' "$snmalloc_source/src/snmalloc/pal/$pal.h" 2> /dev/null; then
     say "$pal: a refused commit is reported"

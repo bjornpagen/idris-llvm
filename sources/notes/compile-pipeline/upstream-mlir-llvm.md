@@ -4,9 +4,9 @@ Research report of 2026-10-14 for the pipeline cutover proposal, written by a re
 
 ---
 
-# Upstream MLIR/LLVM mechanisms vs. idris-mlir's custom C++: inlining, call graph, parallelism, dataflow, lowering, codegen
+# Upstream MLIR/LLVM mechanisms vs. idris-llvm's custom C++: inlining, call graph, parallelism, dataflow, lowering, codegen
 
-Path prefixes: `M/` = `.toolchain/build/llvm-project/mlir/`, `L/` = `.toolchain/build/llvm-project/llvm/`, `idr/` = `foreign/idr/`. Everything below was read from the pinned tree. I edited nothing and built nothing.
+Path prefixes: `M/` = `.toolchain/build/llvm-project/mlir/`, `L/` = `.toolchain/build/llvm-project/llvm/`, `idr/` = `core/`. Everything below was read from the pinned tree. I edited nothing and built nothing.
 
 ## 1. mlir::Inliner
 
@@ -158,7 +158,7 @@ idr's lowering tail is all top-level module passes today (idr/lib/Transforms/Pip
 
 ## 8. Custom mechanism → upstream replacement → remaining gap
 
-| idris-mlir mechanism | Upstream that replaces or subsumes it | Gap that remains |
+| idris-llvm mechanism | Upstream that replaces or subsumes it | Gap that remains |
 |---|---|---|
 | Simplify loop: composite, removal resume, budget (Simplify.cpp:122-211) | `CompositeFixedPointPass` (M/lib/Transforms/CompositePass.cpp:69-99) is already used | The only "changed" signal is a SHA1 over the whole module every round (M/lib/IR/OperationSupport.cpp:986ff). A cheaper bit, "some pass did not preserve all", would need every pass to mark unchanged runs; only CSE does. |
 | SimplifyInstrumentation statistics (Simplify.cpp:244-377) | PassStatistics | Stats from dynamic pipelines are never printed (PassStatistics.cpp:62-136). Upstream patch: count dynamic pipelines. |

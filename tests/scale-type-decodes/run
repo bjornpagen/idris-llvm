@@ -9,7 +9,7 @@
 # definitions the program's references reach. Decoded at each read, they
 # were one or more a reference.
 step_limit=120
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 references() {
   printf 'module Main\n\nimport Prelude\n\n'

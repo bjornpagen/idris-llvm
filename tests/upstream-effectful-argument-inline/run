@@ -9,7 +9,7 @@
 # field, a pattern let, a recursive call an identity drops) and from a
 # delayed argument nothing forces. With the patch each computation runs
 # once, in order, as eager evaluation runs it, and the delayed one does not.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 dir=$root/upstream/96-effectful-argument-inline
 cp "$dir/Bug.idr" "$dir/Eager.idr" "$work/"
 if ! (cd "$work" && pinned_idris --exec main Bug.idr) > "$work/out" 2> "$work/err"; then

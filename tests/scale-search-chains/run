@@ -13,7 +13,7 @@
 # elaborate-searches) grow with the binds: at twice the size, within 2.2
 # times their count at the size.
 step_limit=120
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 doblock() {
   printf 'module Main\n\nimport Prelude\n\nmain : IO ()\nmain = do\n'

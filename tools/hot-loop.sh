@@ -8,7 +8,7 @@
 #
 #     tools/hot-loop.sh EXECUTABLE NAME
 #
-# EXECUTABLE is a program idris-mlir linked; NAME is the Idris name of
+# EXECUTABLE is a program idris-llvm linked; NAME is the Idris name of
 # the code to read (Main.sift), in [A-Za-z0-9_.]. Every function made
 # from NAME is disassembled by llvm-objdump with its operands symbolized,
 # and the runner (harness/HotLoop.idr) prints, for each of its loops (the
@@ -23,7 +23,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 [ $# -eq 2 ] || { echo "usage: tools/hot-loop.sh EXECUTABLE NAME" >&2; exit 2; }
 exe=$1
 name=$2
-runtests=$root/harness/build/exec/runtests
+runtests=$root/tools/build/exec/runtests
 work=$(mktemp -d "${TMPDIR:-/tmp}/hot-loop.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 "$llvm_bin/llvm-nm" "$exe" > "$work/symbols"

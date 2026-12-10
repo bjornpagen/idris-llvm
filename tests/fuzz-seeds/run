@@ -15,7 +15,7 @@
 # Two compilations of generated programs, and a shrink's when a case
 # fails, given half an hour.
 test_limit=1800
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 "$runtests" --fuzz-program two-hosts | sed -n '/^== /q; /^fuzz-check: /p' > "$work/checker"
 if [ ! -s "$work/checker" ]; then
   say "the checker's own checks: none printed"

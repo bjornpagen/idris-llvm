@@ -10,7 +10,7 @@
 # elaborate-definition-runs) grow with the copies: at twice the copies,
 # within 2.2 times their count at the copies. Elaborating a definition did
 # work that grew with the definitions before it, the count grew faster.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 # copy K: the calculus once, every name of it ending in K.
 copy() {

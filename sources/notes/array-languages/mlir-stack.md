@@ -31,11 +31,11 @@ Not stored: nothing of this cluster's list failed. The CGO 2021 MLIR paper stays
 (already recorded); the journal version of Bik et al. is behind `dl.acm.org`, which the
 library does not fetch, and its arXiv version is the stored copy.
 
-## 1. What `foreign/idr` has today (the starting line)
+## 1. What `core` has today (the starting line)
 
 - **The array type is rank 0 or 1.** `Idr_ArrayValue` is "an array of rank 0 or 1 at any
   grade" and `Idr_Rank1ArrayValue` "an array of one dimension"
-  (`foreign/idr/include/idr/IdrOps.td:1579-1584`); the carrier is a builtin
+  (`core/include/idr/IdrOps.td:1579-1584`); the carrier is a builtin
   `memref<?xE>` or `memref<E>` (`IdrOps.td:1801-1803`). There is no array type of our own;
   a rank above 1 is not expressible.
 - **The array ops are IO.** `idr.array.new|get|set` take one size/index per dimension and
@@ -48,12 +48,12 @@ library does not fetch, and its arXiv version is the stored copy.
   generic over the new array from element 1 on; a fold a reduction generic into a 0-d frame
   slot; a generate whose body is a fold is one 2-D generic (parallel, reduction); reads of
   outside arrays at the loop index become `ins` behind one entry test
-  (`foreign/idr/lib/Lower/Loops.cppm:1-38`, `lowerGenerate` and `lowerFold`). No tensor,
+  (`core/lib/Lower/Loops.cppm:1-38`, `lowerGenerate` and `lowerFold`). No tensor,
   no bufferization, no fusion, no tiling for cache.
 - **Vectorization** tiles every generic with a parallel dimension by the target's lanes,
   reductions by one lane (program-order float sums), peels, vectorizes full tiles
-  unmasked and the last masked (`foreign/idr/include/idr/Passes.td:663-689`,
-  `foreign/idr/lib/Vectorize/Tiles.cppm`). `idr-narrow-lanes` versions vector loops to
+  unmasked and the last masked (`core/include/idr/Passes.td:663-689`,
+  `core/lib/Vectorize/Tiles.cppm`). `idr-narrow-lanes` versions vector loops to
   32-bit integer lanes under a size bound (`Passes.td:691-720`).
 - **Bounds proofs** are Presburger systems: `idr-in-bounds` erases each
   `idr.check.in_bounds` whose negation is infeasible, from path conditions, linear

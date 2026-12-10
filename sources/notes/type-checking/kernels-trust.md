@@ -8,7 +8,7 @@ cross-linked here; entries marked *(link-only)* were not stored and nothing belo
 their content.
 
 The question: how small and how fast can a checker be, how does proof by reflection hand
-checking over to compiled code, and what would an idris-mlir kernel, separate from its
+checking over to compiled code, and what would an idris-llvm kernel, separate from its
 elaborator, look like.
 
 ## 1. What "trusted" and "small" mean (Pollack, Barendregt–Wiedijk, Wiedijk)
@@ -312,7 +312,7 @@ the pruning bug (issue 458, cited in both errata). Moral for the design: unifier
 completeness easily and may lose soundness; keep them outside the trusted base, and have a
 kernel re-check whatever they produce.
 
-## 5. What idris-mlir's type checker should take
+## 5. What idris-llvm's type checker should take
 
 1. **A kernel separate from the elaborator, checking a certificate.** The elaborator
    (unification, implicit search, totality heuristics, tactics, elaborator reflection) stays
@@ -368,7 +368,7 @@ kernel re-check whatever they produce.
    `auto`-found instances and erased indices are exactly what a default printer hides.
 10. **More than one checker.** Metamath's trust story is four independent verifiers on one
     library (`metamath.tex:1096-1100`); Lean4Lean is a second Lean kernel *(sibling)*. A
-    second checker for idris-mlir certificates, small and slow, written from the
+    second checker for idris-llvm certificates, small and slow, written from the
     specification, is cheap once the certificate format exists. (It is not an "oracle" in
     the sense of `findings/decision-no-oracle.md`: it checks the same certificate against
     the same specification, not program outputs against another implementation.)

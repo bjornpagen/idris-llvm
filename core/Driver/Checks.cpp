@@ -42,7 +42,7 @@ cl::list<std::string> expectAt(
 // is each tool's own (namedRuntime).
 cl::opt<std::string> runtimeVariant("runtime",
                                     cl::desc("The prepared runtime the compilation lowers the "
-                                             "program for, and an executable links (idris-mlir: by "
+                                             "program for, and an executable links (idris-llvm: by "
                                              "default the one the build prepared)"),
                                     cl::value_desc("prepared runtime"));
 

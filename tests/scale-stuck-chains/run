@@ -9,7 +9,7 @@
 # timing holds as elaborate-definition-runs) grow with K: at each
 # doubling, within 2.2 times their count before it.
 step_limit=120
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 chains() {
   printf 'module Main\n\nimport Prelude\n\n'

@@ -4,5 +4,5 @@
 # tests/shapes, compiled by each of the determinism check's compilations
 # (Determinism.idr),
 # each executable run on its one case, which reads nothing.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 determinism "$root/tests/shapes"

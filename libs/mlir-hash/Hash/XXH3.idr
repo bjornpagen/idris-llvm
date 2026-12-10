@@ -35,7 +35,7 @@ record Hash128 where
 -- XXH3's 128-bit variant, seed 0 and the default secret, as LLVM's
 -- `xxh3_128bits` computes it, in plain Idris over Bits64, whose arithmetic
 -- is modulo 2^64: both hosts run it, Chez at stage 0, where a primitive
--- of ours would have no meaning, and idris-mlir after, with the same values.
+-- of ours would have no meaning, and idris-llvm after, with the same values.
 -- The word operations are base's `Data.Bits` on `Bits64`.
 
 -- A shift's amount is a `Fin 64`, as `Data.Bits` takes it: every shift

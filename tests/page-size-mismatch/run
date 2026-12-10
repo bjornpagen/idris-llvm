@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Bjorn Pagen
 # A runtime built for another page size than the system's refuses to start:
 # idris_rt_start checks first that the target entry's page size
-# (IDRIS_MLIR_PAGE_SIZE, which the build records in runtime/page-size) is
+# (IDRIS_LLVM_PAGE_SIZE, which the build records in runtime/page-size) is
 # the system's, and otherwise names both, runs nothing and ends as a
 # program this machine cannot run (126), its stderr the ending's one line.
 # The check is the entry's own (runtime/Start/Entry.cpp), so that unit
@@ -16,8 +16,8 @@
 # the runtime's C flags (runtime_c), and start.c as the runner builds a
 # program of the runtime (build_program).
 step_limit=120
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
-build=${idris_mlir%/foreign/idr/idris-mlir}
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+build=${idris_llvm%/core/idris-llvm}
 runtime=$build/runtime/libidris_rt.a
 page=$(cat "$build/runtime/page-size" 2> /dev/null)
 case $page in

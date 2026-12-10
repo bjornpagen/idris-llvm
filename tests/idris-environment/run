@@ -5,7 +5,7 @@
 # installation: make's environment, with the caller's set to other values.
 # The variables are a set, printed in the C locale's order: the order make
 # prints them in depends on the caller's locale.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 (
   unset MAKEFLAGS MAKELEVEL MFLAGS
   IDRIS2_PATH=/unrelated IDRIS2_PACKAGE_PATH=/unrelated IDRIS2_INC_CGS=other IDRIS2_PREFIX=/unrelated \

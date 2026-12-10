@@ -11,7 +11,7 @@
 # total; its `counted` reaches the total Count.count through
 # ViaCount.viaCount, and is not. The pinned, unpatched Idris finds neither
 # callee, drops both calls, and accepts the module.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 mkdir "$work/fixture"
 copy_fixture . "$work/fixture"
 compile_program "$work/fixture/Main.idr" Main

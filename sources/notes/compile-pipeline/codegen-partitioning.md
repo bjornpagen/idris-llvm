@@ -4,7 +4,7 @@ Research report of 2026-10-14 for the pipeline cutover proposal, written by a re
 
 ---
 
-# How other compilers split code generation, and which codegen unit idris-mlir should use
+# How other compilers split code generation, and which codegen unit idris-llvm should use
 
 Most of this comes from vendored sources, cited as file:line. Four gaps:
 - **Swift and Zig:** `sources/code/swift` holds only SIL and SILOptimizer, and `sources/code/zig` holds only `InternPool.zig` and a few other files. I fetched Swift's IRGen and Zig's link/codegen code from upstream at the pinned tags; those line numbers are approximate.
@@ -42,7 +42,7 @@ Most of this comes from vendored sources, cited as file:line. Four gaps:
 
 **Determinism.** The output is deterministic for a fixed input module and a fixed N. But LTO uses the same number for threads and parts (`LTOBackend.cpp:521-522, 562`), so the set of object files changes with the thread count. Placing symbols by name hash is stable per symbol under edits, but it balances by count, not size.
 
-**Can we use it after we have the one whole-program module?** Yes, as a stopgap. Today `toObject` internalizes everything except `main`, runs O3, then does one codegen (`foreign/idr/lib/Driver/Run.cpp:186-198`). After O3 we could call SplitModule with a **fixed N**, give each part its own context, and link N objects. Very little is lost:
+**Can we use it after we have the one whole-program module?** Yes, as a stopgap. Today `toObject` internalizes everything except `main`, runs O3, then does one codegen (`core/lib/Driver/Run.cpp:186-198`). After O3 we could call SplitModule with a **fixed N**, give each part its own context, and link N objects. Very little is lost:
 - After O3, LLVM codegen is per function. The only passes that look across functions are IPRA, the machine outliner and global merging, all minor.
 - Our program links already use `--icf=all` (`CMakeLists.txt:174, 213`) with function sections on (`Optimize.cpp:30`), so identical code is still folded across objects.
 
@@ -163,7 +163,7 @@ All Zig citations below are from 0.15.2 sources fetched online.
 | Zig (self-hosted) | function | Sema, linking (1 thread each) | none (debug-oriented) | link queue order | 75→20 s compiler build |
 | GHC, Lean | module | none (module DAG) | interface unfoldings / `.olean` inline and specialize | GHC needs `-fobject-determinism` | `-jsem` 22-29% |
 
-## 9. For idris-mlir
+## 9. For idris-llvm
 
 **The strongest case for each candidate:**
 

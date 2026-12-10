@@ -10,7 +10,7 @@
 # name in such a type is still the bound value, so Bound.idr is refused
 # for the mismatch it has; and Shadow.idr's do-bound and let-bound names,
 # which shadow globals, are warned of as implicits no more.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 dir=$root/upstream/112-do-local-definition-scope
 cp "$dir/Local.idr" "$dir/Bound.idr" "$dir/Shadow.idr" "$work/"
 if (cd "$work" && pinned_idris --check Local.idr) > "$work/Local.out" 2>&1; then

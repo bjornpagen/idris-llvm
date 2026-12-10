@@ -8,7 +8,7 @@
 # exit its byte, a crash at a site 1, out of memory 111; a processor
 # without what the program needs cannot run it, 126, refused before the
 # program runs, and named.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 build_program "$here/start.c" "$work/start" || exit 0
 # start MODE: the program in MODE on a 256 KiB process stack; its status,
 # stdout and stderr.

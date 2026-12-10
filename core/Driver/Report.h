@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// The tool's name, and the command line's usage errors, which idris-mlir
+// The tool's name, and the command line's usage errors, which idris-llvm
 // prints itself before any compilation has a diagnostic engine: the tool's
 // name, the message, a newline. Every later failure is a diagnostic of
 // MLIR's engine, which the driver's printer writes in this same shape
@@ -13,8 +13,8 @@
 #include "llvm/Support/raw_ostream.h"
 
 // The executable's name, as the build names it: each tool's unit is told
-// its own, and the driver's library idris-mlir's, whose messages only
-// idris-mlir prints.
+// its own, and the driver's library idris-llvm's, whose messages only
+// idris-llvm prints.
 #ifndef IDR_TOOL_NAME
 #error "the build gives each tool its executable's name (IDR_TOOL_NAME)"
 #endif
@@ -26,7 +26,7 @@ namespace idr::driver {
 inline constexpr llvm::StringLiteral toolName = IDR_TOOL_NAME;
 
 // The status of a command line no invocation reads, in every tool, before
-// anything runs: any other ending of idris-mlir is a compilation's verdict,
+// anything runs: any other ending of idris-llvm is a compilation's verdict,
 // whose status is its row's (exitStatus, Verdict.h), the frontend's too.
 inline constexpr int usage = 2;
 

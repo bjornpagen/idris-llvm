@@ -121,7 +121,7 @@ idris_rt_ran rt::start::run(void (*fn)(void *), void *arg, const idris_rt_stack_
   return ran ? IDRIS_RT_RAN : IDRIS_RT_REFUSED;
 }
 
-// The tools' runner: their stack is their build's measured need (idris-mlir
+// The tools' runner: their stack is their build's measured need (idris-llvm
 // and its sibling tools pass it), their name the one every message of the
 // runtime's begins with, and their heap bounded by nothing but the machine.
 // The tools run here without idris_rt_start, so it passes the same startup

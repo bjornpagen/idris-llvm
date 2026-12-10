@@ -67,7 +67,7 @@ macOS machine under the swarm's load, 2026-11-06 21:21 to 23:03
   `[A B]` (*read*: upstream's dependency check, re-enabled as it was,
   would keep B; it cannot run, being disabled).
 - A gate's frontend step: an export of HEAD 9cfadee01's `compiler/` with
-  one comment added to `Translate/Cut.idr`, `--typecheck idris-mlir.ipkg`
+  one comment added to `Translate/Cut.idr`, `--typecheck idris-llvm.ipkg`
   against the newest complete host prefix:
   - by modification time, seeded from the newest reference tree
     (ref-9d92a99f4) as gates were: 103 of 103 modules built, 2442 s;

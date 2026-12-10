@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// idris-mlir's options, defined in the order --help lists them, and the
+// idris-llvm's options, defined in the order --help lists them, and the
 // one reading of them into the invocation, a test's checks read by their
 // own unit (Checks.h). They are the command line's: written once by
 // ParseCommandLineOptions, read once here, and by nothing else.
@@ -70,7 +70,7 @@ cl::list<std::string> packagePath("package-path",
                                   cl::desc("Look for Idris packages in this directory too"));
 cl::opt<std::string> idrisPrefix("prefix",
                                  cl::desc("The Idris prefix whose packages the frontend reads"),
-                                 cl::init(IDRIS_MLIR_IDRIS_PREFIX));
+                                 cl::init(IDRIS_LLVM_IDRIS_PREFIX));
 cl::opt<bool> noPrelude("no-prelude", cl::desc("Do not import the Prelude implicitly"),
                         cl::init(false));
 // The frontend's module kept where a test asks, whatever the verdict, as
@@ -88,11 +88,11 @@ cl::opt<std::string> optimizedPath(
     cl::init(""));
 // Which actions -log-actions-to logs: otherwise every one, each pass
 // execution with the whole module. The help names no tag: the passes'
-// tags are the specification's, which idris-mlir-opt prints.
+// tags are the specification's, which idris-llvm-opt prints.
 cl::list<std::string> logActionsTags(
     "log-actions-tags",
     cl::desc("With -log-actions-to, log only the actions of these tags, as "
-             "idris-mlir-opt --idr-action-tags prints them"),
+             "idris-llvm-opt --idr-action-tags prints them"),
     cl::CommaSeparated);
 // The runtime archive --prepare-runtime prepares, which has no default: a
 // fact of its own, not the runtime a compilation lowers for, which every
@@ -158,7 +158,7 @@ struct ThreadCount : cl::parser<unsigned> {
 // it; it exists so a compile leaves the machine usable, and so a caller
 // running compilations in parallel can divide its own budget among them.
 // The default is maximal; a caller that wants headroom (our build and test
-// scripts do, through IDRIS_MLIR_NCPU) says so with the flag.
+// scripts do, through IDRIS_LLVM_NCPU) says so with the flag.
 cl::opt<unsigned, false, ThreadCount> numThreads(
     "num-threads",
     cl::desc("Threads for the pipeline's parallel function passes and the bins' code "

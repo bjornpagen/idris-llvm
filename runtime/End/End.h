@@ -5,7 +5,7 @@
 // way out: what it writes first (the program's output and files, its
 // output alone, or nothing), its message on standard error, `<program>:
 // fatal: <what>`, and then its exit status or its signal, each from the
-// table the specification prints (IdrisMLIR.Spec.Runtime.Endings). So a
+// table the specification prints (IdrisLLVM.Spec.Runtime.Endings). So a
 // crash cannot be written without its site, an exit cannot carry a status
 // no parent can read, and out of memory names no allocation.
 #pragma once

@@ -9,7 +9,7 @@
 # (2^28 closes, past any step); a part made once is read at no cost, and
 # the frontend writes the module within the step.
 step_limit=60
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 depth=28
 {
@@ -19,7 +19,7 @@ depth=28
   while [ "$i" -le "$depth" ]; do printf '  let d%d = d%d in\n' "$i" "$((i - 1))"; i=$((i + 1)); done
   printf '  if True then d%d else d0\n\nmain : IO ()\nmain = putStrLn (showIt @{mkDict} 42)\n' "$depth"
 } > "$work/Main.idr"
-if (cd "$work" && bounded "$idris_mlir_front" --prefix "$checkout_prefix" --no-prelude -o m.mlir Main.idr) > "$work/front.log" 2>&1 &&
+if (cd "$work" && bounded "$idris_llvm_front" --prefix "$checkout_prefix" --no-prelude -o m.mlir Main.idr) > "$work/front.log" 2>&1 &&
    [ -s "$work/m.mlir" ]; then
   say "lets $depth deep: the module written within the step"
 else

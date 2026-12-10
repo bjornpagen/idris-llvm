@@ -8,7 +8,7 @@
 # quotient rounded away from zero, a modulus that adds its divisor back, a
 # bitwise operation of two's complements, a shift's rounding) on an
 # operand of GMP's most limbs (big.c), which compare reads as itself.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 build_program "$here/big.c" "$work/big" || exit 0
 for op in compare add sub mul div mod xor shr; do
   bounded "$work/big" "$op" > "$work/out" 2> "$work/err"

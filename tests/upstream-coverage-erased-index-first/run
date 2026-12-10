@@ -8,7 +8,7 @@
 # defaults an exponential number of times. Marker.idr's, Contracts.idr's and
 # CaseBlock.idr's proofs are covering, and the patched check, splitting the
 # determining arguments first, accepts them under %default total.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 for case in Marker Contracts CaseBlock; do
   cp "$root/upstream/110-coverage-erased-index-first/$case.idr" "$work/$case.idr"
   if (cd "$work" && pinned_idris --check "$case.idr") > "$work/$case.out" 2>&1; then

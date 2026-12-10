@@ -17,7 +17,7 @@
 # known kind); near-miss/ holds what is allowed: our files and a script's,
 # the checker's with our holder and with Idris's, and the kinds it
 # excludes.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 # licenses_tree ROOT: tools/licenses.sh's findings on the files of ROOT,
 # made a repository beside the repository's check and licence texts,

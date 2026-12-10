@@ -1,4 +1,4 @@
-no-arguments: exit 2, says usage: idris-mlir-front
+no-arguments: exit 2, says usage: idris-llvm-front
 no-prefix: exit 2, says no --prefix
 hello: exit 0, the module written
 hello: nothing else written

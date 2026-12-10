@@ -23,7 +23,7 @@ program is its child:
   sh).
 
 This repository runs such programs on the bootstrap host: the frontend
-(`compiler/build/exec/idris-mlir-front`), the test runner
+(`compiler/build/exec/idris-llvm-front`), the test runner
 (`harness/build/exec/runtests`) and the dialect's generator
 (`compiler/spec/build/exec/specgen`). What a measurement of one of them
 reads is a shell's, and how one of them ends reaches its caller through a

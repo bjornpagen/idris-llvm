@@ -9,8 +9,8 @@
 # segment at address 0 that the Mach-O linkers give a 64-bit executable,
 # at least 4 GiB, so that no 32-bit value read as an address is mapped.
 # Each check is shown refusing tables planted to break it.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
-build=${idris_mlir%/foreign/idr/idris-mlir}
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+build=${idris_llvm%/core/idris-llvm}
 page=$(cat "$build/runtime/page-size" 2> /dev/null)
 case $page in
   '' | *[!0-9]*)

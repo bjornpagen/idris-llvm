@@ -10,7 +10,7 @@
 # arrays in records, Vect and a search tree, with closures, laziness,
 # recursion and 3SUM's sift; or `small-<slice>`, a slice of every scene of
 # at most one step over the smallest positions and sizes. Every program
-# imports Kit.idr, here, whose functions its steps are. idris-mlir compiles
+# imports Kit.idr, here, whose functions its steps are. idris-llvm compiles
 # the program with every pass's contracts checked and the checked runtime,
 # and each case of it (every scene on each input, and every scene in
 # order):
@@ -30,5 +30,5 @@
 # and ten minutes a compilation.
 test_limit=3600
 step_limit=600
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 serve prop-programs "$parameter"

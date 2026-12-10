@@ -1,4 +1,4 @@
 the generator's own checks: each holds on the runner
-compile: idris-mlir, every pass's contracts checked, compiles the program: ok
+compile: idris-llvm, every pass's contracts checked, compiles the program: ok
 cases: each ends as the generator's model of its program says, with the stdout it states: ok
 differential: optimized and every action skipped end alike on each case: ok

@@ -33,11 +33,11 @@ for arm64 Darwin the local is stored at `[sp, #24]`, the call followed by
 `callee-pop-reserved-area.mlir`, in the LLVM dialect alone: `@main` keeps a
 volatile slot across a call of such a function, which tail-calls one with
 no stack argument that calls the C library (so it saves its frame record).
-Compiled by idris-mlir for arm64 macOS, `@main`'s slot is at `[sp, #24]`
+Compiled by idris-llvm for arm64 macOS, `@main`'s slot is at `[sp, #24]`
 and reads back the return address: the program exits 1 instead of 0.
 
 In the compiler, every function of the program takes `tailcc` (idr-lower,
-`foreign/idr/lib/Conversion/Lower/Functions.cpp`). idr-frames' wrapper of
+`core/lib/Conversion/Lower/Functions.cpp`). idr-frames' wrapper of
 a component on frames pushes a base frame holding the address of a slot of
 its own and calls the component's run, not in tail position. In the test
 every-show-export a run of `(.)` took twelve arguments, eleven once LLVM's

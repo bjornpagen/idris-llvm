@@ -12,7 +12,7 @@
 # site names down to the chain's bottom reduced every definition below that
 # site, n^2 / 2 in all. Through the frontend at a length and at twice it:
 # within 2.2 times.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 # chain N: the program whose chain is N definitions long.
 chain() {

@@ -7,19 +7,19 @@
 # in a row, and as the build did, byte for byte. A prepared runtime serves a
 # program as the build's does: its bitcode joins the program from where it
 # is kept, its object alone is on the link line, and the program (Main.idr,
-# compiled by idris-mlir) computes, small bigs and large ones past 2^62,
+# compiled by idris-llvm) computes, small bigs and large ones past 2^62,
 # and returns; no executable carries bitcode, as a search that finds the
 # runtime's own bitcode says.
 step_limit=300
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
-runtime=$("$idris_mlir" --print-runtime)
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+runtime=$("$idris_llvm" --print-runtime)
 archive=$dev_prefix/runtime/libidris_rt.a
 
 # prepare NAME [OPTION...]: the archive prepared into $work/NAME.o.
 prepare() {
   prepare_name=$1
   shift
-  bounded "$idris_mlir" --prepare-runtime --runtime-archive="$archive" "$@" -o "$work/$prepare_name.o" \
+  bounded "$idris_llvm" --prepare-runtime --runtime-archive="$archive" "$@" -o "$work/$prepare_name.o" \
     > "$work/prepare.log" 2>&1 && return 0
   say "$prepare_name: --prepare-runtime failed"
   show "$work/prepare.log"
@@ -62,7 +62,7 @@ program() {
   compile_program --runtime="$program_runtime" "$work/$program_name/Main.idr" "$work/$program_name/prog"
   program=$work/$program_name/build/exec/prog
   if [ "$compiled" -ne 0 ] || [ ! -x "$program" ]; then
-    say "$program_name: idris-mlir failed, exit $compiled"
+    say "$program_name: idris-llvm failed, exit $compiled"
     show "$work/compile.out" "$work/compile.err"
     return 1
   fi

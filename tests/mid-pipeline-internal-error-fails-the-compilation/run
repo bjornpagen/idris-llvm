@@ -6,12 +6,12 @@
 # specification's table gives an internal error, the report's verdict
 # internal, its one error at the op it is about, and no artifact left.
 # planted.mlir is a program at the graded stage holding a buffer whose
-# layout is not the identity: valid where it stands, as idris-mlir-opt
+# layout is not the identity: valid where it stands, as idris-llvm-opt
 # verifies it, and refused by the verifier once references are counted, a
 # stage later, where it checks the program's two functions beside each
 # other on two threads. near.mlir is the same program with the identity
 # layout, which compiles: the planted layout alone fails the compilation.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 # program NAME LAYOUT: NAME.mlir of the work directory, the graded
 # program whose one buffer is memref<4xi64LAYOUT>.
@@ -36,11 +36,11 @@ idr.program @$1 root(@main) stage(graded) {
 EOF_MODULE
 }
 
-# compile NAME: idris-mlir compiles NAME.mlir of the work directory, from
+# compile NAME: idris-llvm compiles NAME.mlir of the work directory, from
 # there, on two threads, to an archive of its objects, its report beside
 # it; the status in $status.
 compile() {
-  (cd "$work" && bounded "$idris_mlir" --num-threads=2 -c "$1.mlir" -o "$1.a" \
+  (cd "$work" && bounded "$idris_llvm" --num-threads=2 -c "$1.mlir" -o "$1.a" \
     --report="$1.report") > "$work/$1.out" 2> "$work/$1.err"
   status=$?
 }
@@ -48,7 +48,7 @@ compile() {
 program planted ', strided<[2]>'
 program near ''
 
-if bounded "$idris_mlir_opt" "$work/planted.mlir" -o /dev/null > "$work/verify.out" 2>&1; then
+if bounded "$idris_llvm_opt" "$work/planted.mlir" -o /dev/null > "$work/verify.out" 2>&1; then
   say "planted: valid at its stage"
 else
   say "planted: refused at its own stage"

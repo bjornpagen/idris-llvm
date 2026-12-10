@@ -285,7 +285,7 @@ missing, (3) route end witnesses as extra returns, (4) destination-cursor-passin
   `code/ghc/rts/sm/CNF.c` Note [Compact Normal Forms]). Import adjusts pointers unless loaded at
   the original address; info pointers trusted by binary checksum (CNF §4.4).
 
-## 9. What idris-mlir should take
+## 9. What idris-llvm should take
 
 1. **A layout fact belongs in the type.** LoCal's located types `T@l^r`, its nursery
    discipline and its `Ind`/`Offset` datatype annotations make the layout something every pass
@@ -321,11 +321,11 @@ missing, (3) route end witnesses as extra returns, (4) destination-cursor-passin
 8. **Allais as a test program.** It is plain Idris 2 over base's `Data.Buffer` (`newBuffer`, `getBits8`,
    `setBits8`, `getInt`, `setInt`, `copyData`, `createBufferFromFile`, `writeBufferToFile` in
    `SaferIndexed.idr.tex`), which AGENTS.md makes runtime primitives; its erased indices and
-   `Singleton` results are exactly the quantity-0 facts idris-mlir must keep; its own limitation
+   `Singleton` results are exactly the quantity-0 facts idris-llvm must keep; its own limitation
    "generic programs are not specialised and partially evaluated" (Allais `limitations.tex`) is
-   what idris-mlir's specialisation and compile-time evaluation passes exist to remove.
+   what idris-llvm's specialisation and compile-time evaluation passes exist to remove.
 
-## 10. What idris-mlir should avoid
+## 10. What idris-llvm should avoid
 
 - **Tagged pointers.** Gibbon packs a 16-bit footer offset into the high bits of 48-bit
   pointers and caps chunks at 65 KB because of it (GC-24 §4; `gibbon_rts.h`). AGENTS.md requires
@@ -345,7 +345,7 @@ missing, (3) route end witnesses as extra returns, (4) destination-cursor-passin
   603 MB, LoCal Table 2).
 - **Assuming linearity implies a packed buffer is owned.** AGENTS.md: "A linear binder does not
   imply unique heap ownership." Gibbon's in-place array update rests on Linear Haskell
-  (ParLoCal §4.6); in idris-mlir the uniqueness of a packed buffer would have to come from
+  (ParLoCal §4.6); in idris-llvm the uniqueness of a packed buffer would have to come from
   `idr-rc`'s counts, not from the binder.
 - **Unchecked trust boundaries**: Allais's `readFromFile` postulates the erased tree once the
   header matches and skips bounds checks in the paper (Allais `pointers.tex`); CNF trusts info

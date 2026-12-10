@@ -10,7 +10,7 @@
 # still refused, `a` being a hole when the literal falls back to Integer,
 # for which no implementation exists, and the near miss, `converted (the
 # Int 3)`, is accepted.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 write_modules() {
   mkdir -p "$1"
   cat > "$1/A.idr" <<'IDRIS'
@@ -36,14 +36,14 @@ IDRIS
 }
 
 # program NAME IMPORTS ARGUMENT: a program in $work/NAME importing IMPORTS,
-# converting ARGUMENT, run through idris-mlir-front, its exit status said.
+# converting ARGUMENT, run through idris-llvm-front, its exit status said.
 program() {
   write_modules "$work/$1"
   { printf 'module Main\n\n'
     for m in $2; do printf 'import %s\n' "$m"; done
     printf '\nmain : IO ()\nmain = putStrLn (converted %s)\n' "$3"
   } > "$work/$1/Main.idr"
-  (cd "$work/$1" && bounded "$idris_mlir_front" --prefix "$checkout_prefix" -o Main.mlirbc Main.idr) > "$work/$1.log" 2>&1
+  (cd "$work/$1" && bounded "$idris_llvm_front" --prefix "$checkout_prefix" -o Main.mlirbc Main.idr) > "$work/$1.log" 2>&1
   say "$1: exit $?"
 }
 

@@ -118,7 +118,7 @@ if timed "$run" 'this compiler' && timed "$run" 'clang -O2'; then both=yes; fi
   fi
   if [ -s "$run/compile.tsv" ]; then
     echo
-    echo "Compile time of this compiler, wall-clock seconds, once: idris-mlir (frontend, pipeline and link)."
+    echo "Compile time of this compiler, wall-clock seconds, once: idris-llvm (frontend, pipeline and link)."
     echo
     echo "| benchmark | compile |"
     echo "| --- | ---: |"

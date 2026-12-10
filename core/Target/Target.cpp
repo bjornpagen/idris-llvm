@@ -87,7 +87,7 @@ struct TargetPass : idr::impl::IdrTargetBase<TargetPass> {
 
     // A module the frontend writes holds none of them and gets the build's.
     // One that holds any of them otherwise (a module written for
-    // idris-mlir-opt, or one another build targeted) was made for another
+    // idris-llvm-opt, or one another build targeted) was made for another
     // target, and retargeting it would compile something other than what
     // it says, so that a test written for one target would check another
     // on every other host: it is refused, naming each fact it holds
@@ -98,11 +98,11 @@ struct TargetPass : idr::impl::IdrTargetBase<TargetPass> {
         others.push_back(fact);
     if (!others.empty()) {
       InFlightDiagnostic error = idr::refuse(module, idr::Rule::OtherTarget)
-                                 << "the module is for another target than idris-mlir";
+                                 << "the module is for another target than idris-llvm";
       llvm::StringRef separator = ": ";
       for (const Fact &fact : others) {
         error << separator << "its " << fact.built.getName().getValue() << " is " << fact.held
-              << ", and idris-mlir's " << fact.built.getValue();
+              << ", and idris-llvm's " << fact.built.getValue();
         separator = "; ";
       }
       return signalPassFailure();

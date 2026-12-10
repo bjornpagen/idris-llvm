@@ -5,7 +5,7 @@
 # compiler's samples, clang's time over ours, the compile times, the
 # comparison with an earlier record by each run's own ratio to C, and three
 # charts drawn from the same numbers, a missing column left out of them.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 cp -R "$here/now" "$here/before" "$work/"
 bounded sh "$root/bench/report.sh" "$work/now" "$work/before" > "$work/printed" || say "report failed"
 cmp -s "$work/printed" "$work/now/results.md" && say "it prints its results.md"

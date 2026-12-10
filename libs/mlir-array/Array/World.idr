@@ -8,7 +8,7 @@
 ||| runs (an elaborator's tables, read and written by every part of it),
 ||| which no continuation scopes: nothing could hand it on at quantity 1.
 ||| Its body is base's mutable array behind a reference, which both hosts
-||| run as it is; idris-mlir writes its slots in place.
+||| run as it is; idris-llvm writes its slots in place.
 |||
 ||| Growing moves the slots to the room `Array.Core.roomFor` gives, the one
 ||| growth every growable array of ours takes: at least twice as long, and

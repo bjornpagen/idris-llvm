@@ -1,4 +1,4 @@
-# Audit: idris-mlir casework, acceptance and sharding blockers
+# Audit: idris-llvm casework, acceptance and sharding blockers
 
 Research report of 2026-10-14 for the pipeline cutover proposal, written by a research agent from read-only reading, kept verbatim. Paths are as the report gives them: `M/` and `L/` are the pinned MLIR and LLVM trees under `.toolchain/build/llvm-project/`, Modular paths are relative to `~/Documents/modular` at 9211931, MLton paths are under `code/mlton/` here or the fetch named in it. Claims marked recalled or inferred are not read from source.
 
@@ -19,7 +19,7 @@ Short file names are used in the body; absolute paths are listed at the end.
 - **`idr-simplify{max-rounds=64}`** (Passes.td:611; Simplify.cpp:123-128, 189-209; Scc.cpp:95-100). Only tests set it (obs/budget.mlir). It "asserts" that the rounds terminate, but F0 shows 16 rounds with no decay. The loop learns it is over budget by letting upstream's composite run one extra round (Simplify.cpp:19-22). Accidental; it goes with the rounds.
 - **`idr-rc{reuse,sink}`**, default true (Passes.td:668-671). Set only by `--without=reuse,sink` (Pipeline.cpp:119-120). Measurement toggles, accidental. **Delete** and A/B by binary.
 - **`idr-demand{in-place}` / `--demand-in-place`** (Passes.td:696; Options.cpp:53-57; Pipeline.cpp:123-124; turned on per test fixture, e2e.sh:64). This is semantics: the command line decides whether a program is rejected, which makes two languages. The promise belongs in the data: mlir-linear's types should declare "rebuilt in place, exclusive" as a fact the frontend emits, and idr-demand checks it every time. Then the flag goes.
-- **`--without`** (Options.cpp:46-50; Run.cpp:80-104). The Sink/Build/Names classes in Pipeline.cpp:29-89 and `pipelinePassNames` (:182-187) exist only to validate it. Commit 44495199 then added a usage-error rule to reconcile two of these toggles with each other. Upstream already covers the use: `idris-mlir-opt --pass-pipeline`. **Delete.**
+- **`--without`** (Options.cpp:46-50; Run.cpp:80-104). The Sink/Build/Names classes in Pipeline.cpp:29-89 and `pipelinePassNames` (:182-187) exist only to validate it. Commit 44495199 then added a usage-error rule to reconcile two of these toggles with each other. Upstream already covers the use: `idris-llvm-opt --pass-pipeline`. **Delete.**
 - **`--dump-dir`** (Options.cpp:66-69; Dump.cpp) duplicates upstream `-mlir-print-ir-tree-dir` (PassManagerOptions.cpp:61), which Run.cpp:118 already enables. **Delete.**
 - **Keep:** `--num-threads` (a resource setting; output bytes don't depend on it) and `idr-expect{holds}` (a test API).
 
@@ -59,11 +59,11 @@ Short file names are used in the body; absolute paths are listed at the end.
 - `listElement` treats any two-field constructor as "the cons" (Symbols.cpp:65-72).
 - Generated names come from counters and module order: `.lam<n>`/`.delay<n>` (Isolate.cpp:124-125), `.capture<n>` (Prepare.cpp:126), `.spec<n>`/`.raise<n>` (Clones.cpp:40-41), `fn$<n>`/`lazy$<n>` by first appearance (Decide.cpp:188-198), plus `.acc`, `.trmc`, `.excl`. Names derived from the key would make creation order-independent.
 - Frontend:
-  - Holes are a sentinel name renamed around Idris's normaliser (`MN "idris-mlir-hole"` → `-held`, Closed.idr:173, 287-295, 471-476). Normalise the open term under an environment that binds the holes instead.
+  - Holes are a sentinel name renamed around Idris's normaliser (`MN "idris-llvm-hole"` → `-held`, Closed.idr:173, 287-295, 471-476). Normalise the open term under an environment that binds the holes instead.
   - The synthetic world binder was renamed to `$world` because binder facts are keyed by (name, span) (Programs.idr:182-193). Key by binder identity instead.
 
 ### G. Environment variables
-- **`Frontend/Translate/Prof.idr`** reads 8 environment variables, including the toggles `IDRIS_MLIR_FIX_TOLOC`, `FIX_TYPEPARAMS`, `FIX_REPR`, `FIX_CONTINUE` and `NOTOTAL`, and keeps global IORef memo tables (:58-66, :224, :240-313). Its header says "never committed". It arrived with the e569ea3f checkpoint, is listed in idris-mlir.ipkg:42, and nothing imports it. **Delete.**
+- **`Frontend/Translate/Prof.idr`** reads 8 environment variables, including the toggles `IDRIS_LLVM_FIX_TOLOC`, `FIX_TYPEPARAMS`, `FIX_REPR`, `FIX_CONTINUE` and `NOTOTAL`, and keeps global IORef memo tables (:58-66, :224, :240-313). Its header says "never committed". It arrived with the e569ea3f checkpoint, is listed in idris-llvm.ipkg:42, and nothing imports it. **Delete.**
 - The C++ reads no environment.
 
 ### H. Branches that dodge declaration lookups
@@ -155,12 +155,12 @@ After that, inlining, specialization, SCCP and the force preparation are pure op
 **Keep:** IntRange per function (5d3318fb), labels in one walk (6a7841dc, though `labelsFor` goes when "unknown" does), the upstream/23 CSE statistics patch, `--num-threads`, and `idr-expect`.
 
 ## Key files (absolute paths)
-- /Users/bjorn/Documents/idris-mlir/foreign/idr/lib/Transforms/Simplify/Simplify.cpp, Scc.cpp, Round.cpp, RoundFacts.cpp, LoopBreakers.cpp
-- /Users/bjorn/Documents/idris-mlir/foreign/idr/lib/Transforms/Inline/Inline.cpp, Prepare.cpp
-- /Users/bjorn/Documents/idris-mlir/foreign/idr/lib/Transforms/Defunctionalize/Moves.cpp, Keys.cpp, Decide.cpp, Pass.cpp
-- /Users/bjorn/Documents/idris-mlir/foreign/idr/lib/Analysis/Labels.cpp, LabelSites.cpp; /Users/bjorn/Documents/idris-mlir/foreign/idr/include/idr/Analysis/Labels.h
-- /Users/bjorn/Documents/idris-mlir/foreign/idr/lib/Transforms/Specialize/Clones.cpp, Keys.cpp, Specialize.cpp
-- /Users/bjorn/Documents/idris-mlir/foreign/idr/lib/Transforms/Pipeline.cpp; /Users/bjorn/Documents/idris-mlir/foreign/idr/lib/Driver/Run.cpp, Options.cpp
-- /Users/bjorn/Documents/idris-mlir/foreign/idr/include/idr/IR/IdrAttrs.td, IdrBase.td; /Users/bjorn/Documents/idris-mlir/foreign/idr/lib/IR/Func/Inliner.cpp
-- /Users/bjorn/Documents/idris-mlir/compiler/src/IdrisMLIR/Frontend/Translate/Prof.idr, Closed.idr
-- /Users/bjorn/Documents/idris-mlir/sources/code/mlton/mlton/closure-convert/closure-convert.fun, abstract-value.fun
+- /Users/bjorn/Documents/idris-llvm/core/lib/Transforms/Simplify/Simplify.cpp, Scc.cpp, Round.cpp, RoundFacts.cpp, LoopBreakers.cpp
+- /Users/bjorn/Documents/idris-llvm/core/lib/Transforms/Inline/Inline.cpp, Prepare.cpp
+- /Users/bjorn/Documents/idris-llvm/core/lib/Transforms/Defunctionalize/Moves.cpp, Keys.cpp, Decide.cpp, Pass.cpp
+- /Users/bjorn/Documents/idris-llvm/core/lib/Analysis/Labels.cpp, LabelSites.cpp; /Users/bjorn/Documents/idris-llvm/core/include/idr/Analysis/Labels.h
+- /Users/bjorn/Documents/idris-llvm/core/lib/Transforms/Specialize/Clones.cpp, Keys.cpp, Specialize.cpp
+- /Users/bjorn/Documents/idris-llvm/core/lib/Transforms/Pipeline.cpp; /Users/bjorn/Documents/idris-llvm/core/lib/Driver/Run.cpp, Options.cpp
+- /Users/bjorn/Documents/idris-llvm/core/include/idr/IR/IdrAttrs.td, IdrBase.td; /Users/bjorn/Documents/idris-llvm/core/lib/IR/Func/Inliner.cpp
+- /Users/bjorn/Documents/idris-llvm/compiler/src/IdrisLLVM/Frontend/Translate/Prof.idr, Closed.idr
+- /Users/bjorn/Documents/idris-llvm/sources/code/mlton/mlton/closure-convert/closure-convert.fun, abstract-value.fun

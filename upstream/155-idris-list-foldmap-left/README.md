@@ -53,14 +53,14 @@ evaluation every element's `f` is applied either way, so a crash or a
 loop in one still happens; only the order of the applications may differ
 where the backend evaluates a call's arguments right to left, which a
 program can see only as which of two failing elements fails first. The
-fold's depth is the list's length: Chez grows its stack, and idris-mlir
+fold's depth is the list's length: Chez grows its stack, and idris-llvm
 keeps a recursion's depth on its frame stacks.
 
 The patch is to the stock Idris's Prelude, which the bootstrap builds
 (step `idris`) and which every stage-0 build of ours reads; the step keeps
 its patched source beside what it built (tools/toolchain.sh
 `idris_export`), and the frontend's prefix, the prelude and base
-idris-mlir compiles programs against, is made from that export
+idris-llvm compiles programs against, is made from that export
 (compiler/CMakeLists.txt's `IDRIS_SOURCE`), so both hosts compile against
 one Prelude and a patch to `libs/` reaches both. Rebuilding with it
 rebuilds the stock Idris (the `idris` step: Idris bootstraps itself on
@@ -73,7 +73,7 @@ the runtime's libraries are untouched.
 
 `tests/upstream-idris-list-foldmap-left` runs the program with the stock
 Idris, and `tests/prelude-concat-copies-each-piece-once` compiles it with
-idris-mlir; both require its output to be the test's expected output: the
+idris-llvm; both require its output to be the test's expected output: the
 lists and strings joined as before, and twice the pieces copying twice as
 many. Until the toolchain is rebuilt with the patch both report the left
 fold.

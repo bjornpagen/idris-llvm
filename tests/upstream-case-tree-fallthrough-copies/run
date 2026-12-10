@@ -10,7 +10,7 @@
 # limit the stock Idris passes. The limit is short, since the stock Idris's
 # memory grows with it.
 step_limit=20
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 cp "$root/upstream/105-case-tree-fallthrough-copies/Fallthrough.idr" "$work/Fallthrough.idr"
 (cd "$work" && pinned_idris --check Fallthrough.idr) > "$work/out" 2>&1
 case $? in

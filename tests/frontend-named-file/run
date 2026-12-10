@@ -5,7 +5,7 @@
 # module header, or when it says `module Main`. Its source is that file:
 # named by a word, by a name no module could have (a dash in it), or by a
 # path into a directory.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 compile_named() {
   named=$1
@@ -18,7 +18,7 @@ IDRIS
     printf '%s\n%s\n' 'module Main' "$(cat "$work/$named")" > "$work/$named.body"
     mv "$work/$named.body" "$work/$named"
   fi
-  (cd "$work" && bounded "$idris_mlir" "$named" -o build/exec/prog) \
+  (cd "$work" && bounded "$idris_llvm" "$named" -o build/exec/prog) \
     > "$work/compile.log" 2>&1
   say "$named: compile exit $?"
   if [ -x "$work/build/exec/prog" ]; then

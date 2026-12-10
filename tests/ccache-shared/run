@@ -10,7 +10,7 @@
 # a cache of the test's own with the shared cache's settings: once from the
 # checkout, then from a second root that is the same tree under another
 # path, as a clone of the repository is.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 commands=$dev_prefix/compile_commands.json
 launcher=$(sed -n 's/^[[:space:]]*LAUNCHER = //p' "$dev_prefix/build.ninja" 2> /dev/null | head -n 1)
 if [ -z "$launcher" ]; then

@@ -1,14 +1,14 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# idris-mlir-front's own command line, which idris-mlir gives it: the
+# idris-llvm-front's own command line, which idris-llvm gives it: the
 # prefix is required, the program's module, its one output, is written
 # where -o says and nowhere else, in directories made for it when they do
-# not exist, and the exit status is idris-mlir's: 2 for a usage
+# not exist, and the exit status is idris-llvm's: 2 for a usage
 # error, 3 for the program's error. The compiler's own error, 1, is a
 # broken invariant, which no input a test can give reaches. What it
 # printed is read from both streams.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 cat > "$work/Main.idr" <<'IDRIS'
 module Main
 
@@ -27,14 +27,14 @@ main : IO ()
 main = putStrLn (greeting 1)
 IDRIS
 
-# front NAME DIRECTORY ARG...: idris-mlir-front run in DIRECTORY with
+# front NAME DIRECTORY ARG...: idris-llvm-front run in DIRECTORY with
 # ARG..., its exit status and what it printed in $work/NAME.status and
 # $work/NAME.log.
 front() {
   front_name=$1
   front_directory=$2
   shift 2
-  (cd "$front_directory" && bounded "$idris_mlir_front" "$@") > "$work/$front_name.log" 2>&1
+  (cd "$front_directory" && bounded "$idris_llvm_front" "$@") > "$work/$front_name.log" 2>&1
   echo $? > "$work/$front_name.status"
 }
 
@@ -49,7 +49,7 @@ says() {
 }
 
 front no-arguments "$work"
-says no-arguments 'usage: idris-mlir-front'
+says no-arguments 'usage: idris-llvm-front'
 front no-prefix "$work" --no-prelude -o m.mlir Main.idr
 says no-prefix 'no --prefix'
 front hello "$work" --prefix "$checkout_prefix" --no-prelude -o m.mlir Main.idr
@@ -86,7 +86,7 @@ else
   show "$work/colon-absolute.log"
 fi
 # A program Idris rejects: the frontend prints nothing of it and writes
-# the refusal into the module, which idris-mlir reads and reports, an
+# the refusal into the module, which idris-llvm reads and reports, an
 # elaboration refusal at the line Idris names.
 front undefined "$work/bad" --prefix "$checkout_prefix" --no-prelude -o m.mlir Main.idr
 if [ -s "$work/bad/m.mlir" ]; then
@@ -95,7 +95,7 @@ else
   say "undefined: exit $(cat "$work/undefined.status"), no module"
   show "$work/undefined.log"
 fi
-(cd "$work/bad" && bounded "$idris_mlir" --report="$work/bad/report" m.mlir -o prog) \
+(cd "$work/bad" && bounded "$idris_llvm" --report="$work/bad/report" m.mlir -o prog) \
   > "$work/undefined-report.log" 2>&1
 if grep -qx 'diagnostic: error Elaboration Main.idr:6' "$work/bad/report" 2> /dev/null; then
   say "undefined: the module holds an elaboration refusal at Main.idr:6"

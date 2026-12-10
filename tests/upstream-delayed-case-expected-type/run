@@ -7,7 +7,7 @@
 # function type (maybe's second argument) was refused ("Can't solve
 # constraint between: String and ?caseTy"). With the patch Lambda.idr's
 # three definitions check, and it prints what they compute.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 cp "$root/upstream/107-delayed-case-expected-type/Lambda.idr" "$work/Lambda.idr"
 if (cd "$work" && pinned_idris --exec main Lambda.idr) > "$work/out" 2>&1; then
   if [ "$(cat "$work/out")" = "$(printf 'n=7\nb')" ]; then

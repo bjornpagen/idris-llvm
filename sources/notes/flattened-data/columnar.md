@@ -2,7 +2,7 @@
 
 Cluster `columnar` of the flattened-data study, read 2026-10-09. Every claim about a source
 cites a stored path, relative to `sources/` (the staged copies are under
-`scratchpad/selfhost/flat/stage/sources/` until they are committed). Claims about idris-mlir cite
+`scratchpad/selfhost/flat/stage/sources/` until they are committed). Claims about idris-llvm cite
 repository paths. `§` is a section of a paper; `file:N` a line of a stored file at its pinned
 revision.
 
@@ -22,7 +22,7 @@ Sources read:
 | Already in the library (cross-links) | `papers/reinking-2021-perceus/`, `papers/lorenzen-2023-fp2/`, `papers/ullrich-2019-counting-immutable-beans/`, `papers/chataing-2024-unboxed-data-constructors/`, `papers/kjolstad-2017-taco/` | Perceus §2.4 (reuse analysis); Chataing abstract and §1 |
 | Being committed from the `apl` staging tree (cross-links) | `papers/hsu-2019-data-parallel-compiler/`, `papers/henriksen-2019-incremental-flattening/`, `papers/bik-2022-sparse-mlir/`, `code/co-dfns/` | not re-read here; cited only for what their catalogue lines state |
 
-## 0. The starting point: how idris-mlir lays out values today
+## 0. The starting point: how idris-llvm lays out values today
 
 Read so that every recommendation below is a change to something that exists.
 
@@ -30,11 +30,11 @@ Read so that every recommendation below is a change to something that exists.
   unboxed sum (`!idr.data<@T>`, its values are its slots, "spread over whatever holds them") or
   a box (`!idr.box<@T>`, its values are cells). A type is a box when it contains itself, or when
   it is a record or closure sum whose values would overflow the header of a cell holding them
-  (`foreign/idr/include/idr/IdrOps.td:113-131`, `:537-575`). A field's quantity is its type:
+  (`core/include/idr/IdrOps.td:113-131`, `:537-575`). A field's quantity is its type:
   `!idr.erased`, `!idr.lin<T>` or `T` (`IdrOps.td:577` comment above `Idr_CtorOp`); the grade
   `!idr.q<quantity, permission, T>` "lives in the type, where no pass can drop it"
   (`IdrOps.td:198-227`).
-- **Components of a value type** (`foreign/idr/lib/Layout/Components.cppm:112-136`): none for
+- **Components of a value type** (`core/lib/Layout/Components.cppm:112-136`): none for
   erased and the world; one pointer for strings, boxes, closures, tokens and destinations; one
   `i64` for a big or a nat; an array is its cell pointer plus one `i64` per dimension (so a
   bounds check compares registers); an unboxed sum is its tag and slots; a scalar is itself.
@@ -64,7 +64,7 @@ Read so that every recommendation below is a change to something that exists.
 - **Closures are sums.** idr-defunctionalize makes each closure key (type, label set) a sum
   `@fn$<n>` with one constructor per label whose fields are its captures, unboxed unless the key
   is on a cycle through captures, "as a recursive set of lambdas is a recursive datatype"
-  (`foreign/idr/lib/Defunctionalize/Sums.cppm:19-35`).
+  (`core/lib/Defunctionalize/Sums.cppm:19-35`).
 - **The compiler's own terms** are Idris 2's `Term : Scoped`, a recursive family indexed by its
   scope, with an `FC` in every constructor, a de Bruijn `idx : Nat` with an erased proof
   `(0 p : IsVar name idx vars)`, and lists of arguments (`compiler/checker/src/Core/TT/Term.idr:98-126` when read, then `compiler/idris`;
@@ -73,7 +73,7 @@ Read so that every recommendation below is a change to something that exists.
   (commit `f21bcbfe`; `libs/mlir-linear/Linear/Array.idr:1-21`): the first index-addressed table
   in the fork.
 
-So today "flattening" in idris-mlir means unboxing a non-recursive sum into the slots of the one
+So today "flattening" in idris-llvm means unboxing a non-recursive sum into the slots of the one
 record that holds it (array of structs, record of slots); recursion, lists and trees are
 pointers. Everything below is about the other axis: one column per component across many
 values.
@@ -347,7 +347,7 @@ hand; tuples are columns, records become columns only through an explicit `IsoUn
   primitives) and `papers/henriksen-2019-incremental-flattening/` (flattening nested parallelism):
   the program-transformation side of what Arrow and Dremel do for data.
 
-## 8. What idris-mlir should take
+## 8. What idris-llvm should take
 
 1. **Columns are another layout of the same `SumLayout`, not a second analysis.** The slots of an
    unboxed sum are already decided once per declaration from its constructors' component types
@@ -390,7 +390,7 @@ hand; tuples are columns, records become columns only through an explicit `IsoUn
 7. **Product splitting follows the type; depth is a choice.** `MultiArrayList` splits one level
    (`multi_array_list.zig:32-62`), StructArrays recurses only where `unwrap` says
    (`structarray.jl:146-182`), `vector` splits tuples fully and records only by `IsoUnbox`. For
-   idris-mlir, the unboxed sum is already flattened recursively into slots (a record inside a
+   idris-llvm, the unboxed sum is already flattened recursively into slots (a record inside a
    record contributes its slots, `Components.cppm:133-134`), so a column per slot is the whole
    recursive split, and a box field is one pointer column. Fit's rule (box the widest record)
    then applies to the element of a columnar array exactly as to a cell.
@@ -403,7 +403,7 @@ hand; tuples are columns, records become columns only through an explicit `IsoUn
    field nodes and buffers with offsets relative to a body (`Columnar.rst:1318-1356`); with
    index-based data, a TTC file can be the tables themselves, as ZIR's cache is.
 
-## 9. What idris-mlir should avoid
+## 9. What idris-llvm should avoid
 
 1. **Dremel levels as an in-memory form.** Levels give no O(1) random access
    (`2022-10-05-arrow-parquet-encoding-part-1.md`), assembly and parsing each can double a scan
@@ -415,7 +415,7 @@ hand; tuples are columns, records become columns only through an explicit `IsoUn
    copy of the tag.
 3. **Programmer-chosen layout variants exposed in the type.** Dense versus sparse unions, 32- versus
    64-bit offsets, dictionary and run-end encoding are producer choices in Arrow
-   (`Columnar.rst:182-183`, `:1025-1164`). If idris-mlir adopts any of them, the choice belongs to
+   (`Columnar.rst:182-183`, `:1025-1164`). If idris-llvm adopts any of them, the choice belongs to
    the layout (decided per module, like the tag width), not to a user-visible type, so that a
    program has one meaning whatever layout is picked.
 4. **Untyped extra arrays.** Zig's `extra_data` is decoded by the reader's choice of `T`
@@ -425,7 +425,7 @@ hand; tuples are columns, records become columns only through an explicit `IsoUn
    benchmark (§3.1: 91.5 s versus 195 s); tags are lost on serialization (§4). Intern what is
    compared or memoized, not every node.
 6. **Mutable element views.** StructArrays' materialized mutable elements silently drop writes
-   (`counterintuitive.md`); idris-mlir's values are immutable and arrays are written through
+   (`counterintuitive.md`); idris-llvm's values are immutable and arrays are written through
    `idr.array.set` in the world's order, which avoids the problem only if a columnar element is
    never exposed as an addressable cell.
 

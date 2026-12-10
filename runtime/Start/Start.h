@@ -4,7 +4,7 @@
 // idris_rt_start, which checks the machine, keeps the program's arguments
 // and runs the program on its stack, sized by the compiler from every frame
 // it can stack, so reaching its guard is the runtime's internal error and
-// never the program's. idris-mlir's tools run on the same runner, on a
+// never the program's. idris-llvm's tools run on the same runner, on a
 // stack of their own measured size. What it needs of the system is in the
 // platform layer (rt::platform).
 #pragma once

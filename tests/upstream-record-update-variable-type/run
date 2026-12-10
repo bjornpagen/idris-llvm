@@ -8,7 +8,7 @@
 # With the patch Catchall.idr's update reads the record off its variable
 # and checks; Change.idr's update changes its record's index, and checks
 # with the patch as without it.
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 dir=$root/upstream/116-record-update-variable-type
 cp "$dir/Catchall.idr" "$dir/Change.idr" "$work/"
 if (cd "$work" && pinned_idris --check Catchall.idr) > "$work/Catchall.out" 2>&1; then

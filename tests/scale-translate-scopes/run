@@ -13,7 +13,7 @@
 #   the entries its scopes were made of, as for binds.
 # At twice the size each count is within 2.2 times its count at the size.
 step_limit=120
-. "$IDRIS_MLIR_ROOT/harness/testutils.sh"
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 
 binds() {
   n=$1
@@ -37,7 +37,7 @@ count() {
   at=$work/$1-$2
   mkdir -p "$at"
   "$1" "$2" > "$at/Main.idr"
-  (cd "$at" && bounded "$idris_mlir_front" --prefix "$checkout_prefix" --no-prelude \
+  (cd "$at" && bounded "$idris_llvm_front" --prefix "$checkout_prefix" --no-prelude \
      --timing timing.tsv -o m.mlir Main.idr) > "$at.log" 2>&1 &&
     awk -F '\t' -v name="$3" '$1 == name { print $2 }' "$at/timing.tsv"
 }
