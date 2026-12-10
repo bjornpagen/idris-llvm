@@ -131,7 +131,7 @@ check() {
     llvm)
       prefix=${llvm_bin%/bin}
       [ -f "$prefix/provenance.json" ] ||
-        fail "Build the pinned MLIR tools with tools/bootstrap.sh llvm first"
+        fail "Build the pinned LLVM tools with tools/bootstrap.sh llvm first"
       [ "$(stamp_field "$prefix" llvm_revision)" = "$(lock_field llvm revision)" ] ||
         fail "Local LLVM tools are stale; rerun tools/bootstrap.sh llvm"
       patched stage2 "$prefix/provenance.json"

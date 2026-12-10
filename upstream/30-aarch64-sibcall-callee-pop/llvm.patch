@@ -18,22 +18,6 @@ sibcall and is unaffected: it adjusts the stack by FPDiff and the callee
 pops the area.
 
 ---
---- a/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
-+++ b/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
-@@ -10173,6 +10173,13 @@
-   if (canGuaranteeTCO(CalleeCC, getTargetMachine().Options.GuaranteedTailCallOpt))
-     return CCMatch;
- 
-+  // A sibling call leaves the stack as the caller found it, and its callee
-+  // returns straight to the caller's caller. A caller that must pop its own
-+  // incoming stack arguments on return (e.g. tailcc) would leave them on the
-+  // stack, so it cannot make one.
-+  if (MF.getInfo<AArch64FunctionInfo>()->getArgumentStackToRestore() != 0)
-+    return false;
-+
-   // Externally-defined functions with weak linkage should not be
-   // tail-called on AArch64 when the OS does not support dynamic
-   // pre-emption of symbols, as the AAELF spec requires normal calls
 --- a/llvm/lib/Target/AArch64/GISel/AArch64CallLowering.cpp
 +++ b/llvm/lib/Target/AArch64/GISel/AArch64CallLowering.cpp
 @@ -1114,6 +1114,15 @@

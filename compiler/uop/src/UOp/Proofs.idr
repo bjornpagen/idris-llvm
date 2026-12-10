@@ -1062,6 +1062,7 @@ wireAluRoundtrip AluFLt         = Refl
 wireAluRoundtrip AluFLe         = Refl
 wireAluRoundtrip AluMin         = Refl
 wireAluRoundtrip AluMax         = Refl
+wireAluRoundtrip AluFma         = Refl
 
 public export
 wireCastRoundtrip : (c : CastOp) -> castOpFromCode (castOpCode c) = Just c
@@ -1116,6 +1117,8 @@ wireAxisRoundtrip AxisUpcast = Refl
 wireAxisRoundtrip AxisThread = Refl
 wireAxisRoundtrip AxisGlobal = Refl
 wireAxisRoundtrip AxisLocal  = Refl
+wireAxisRoundtrip AxisWarp   = Refl
+wireAxisRoundtrip AxisTensor = Refl
 
 public export
 wireAcOpRoundtrip : (a : AcOp) -> acOpFromCode (acOpCode a) = Just a

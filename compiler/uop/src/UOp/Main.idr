@@ -20,6 +20,7 @@ import UOp.Op
 import UOp.Proofs
 import UOp.Props
 import UOp.Rewrite
+import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -543,14 +544,24 @@ runSuite = do
             (Right ("hello:uir/v1!", [0xFF]))
             (decodeString (encodeString "hello:uir/v1!" ++ [0xFF]))
 
-  -- 15. Small-scope exhaustive differential + wire + rewrite search (5 * 5 * 2 * 4 = 200 cases!)
+  -- 15. UIRModule (`UIRM\x01`) wire round-trip & hardware target geometry checks
+  let sampleMod = MkUIRModule "hello" [(1, [[], [TInt W64 Signed, TSum 1]])]
+                    [lowerToArena fnHello, lowerToArena fnKeepOddTRMC, lowerToArena fnUpdateHeadFBIP]
+  modDec <- assertRight "decode UIRModule" (decodeModule (encodeModule sampleMod))
+  r72e <- assertEq "UIRModule (UIRM v1) binary wire round-trip exact" True (sampleMod == modDec)
+  r72f <- assertEq "DMP pointer-first sort puts TSum/TStr before scalars"
+            [(1, TSum 1), (3, TStr), (0, TInt W64 Signed), (2, TF32)]
+            (dmpSortFields [(0, TInt W64 Signed), (1, TSum 1), (2, TF32), (3, TStr)])
+  r72g <- assertEq "Rangeify tile split (tile=32, idx=100) == (3, 4)" (3, 4) (divModTile 31 100)
+
+  -- 16. Small-scope exhaustive differential + wire + rewrite search (5 * 5 * 2 * 4 = 200 cases!)
   searchCount <- runSmallScopeSearch [0, 1, -1, 42, 9223372036854775807] [0, 1, -1, 7, -9223372036854775808] [False, True] [0, 1, -5, 1000]
   r73 <- assertEq "small-scope search 200/200 diff+wire+rewrite cases" 200 searchCount
 
   Right [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17, r18, r19, r20,
          r21, r22, r23, r24, r25, r26, r27, r28, r29, r30, r31, r31b, r32, r33, r34, r35, r36, r37, r38, r39, r40,
          r41, r42, r43, r44, r45, r46, r47, r48, r49, r50, r51, r51b, r52, r53, r54, r55, r56, r57, r58, r59, r60,
-         r61, r62, r63, r64, r65, r66, r67, r68, r69, r70, r71, r72a, r72b, r72c, r72d, r73]
+         r61, r62, r63, r64, r65, r66, r67, r68, r69, r70, r71, r72a, r72b, r72c, r72d, r72e, r72f, r72g, r73]
   where
     checkLebCases : List (Nat, Nat) -> Either String String
     checkLebCases [] = Right "PASS: compact LEB128 exact byte lengths & round-trips (0..2^21)"

@@ -71,7 +71,7 @@ fi
 for name in cmake ninja chez llvm sysroot; do
   if "$pins" "$name" 2> /dev/null; then
     case $name in
-      llvm) echo "Pinned llvm: $llvm_version (clang, lld, MLIR; ${llvm_prefix#"$root"/})" ;;
+      llvm) echo "Pinned llvm: $llvm_version (clang, lld, AArch64+X86+NVPTX; ${llvm_prefix#"$root"/})" ;;
       sysroot) echo "Pinned sysroot: the target's C library, the LLVM runtimes, GMP $(lock_field gmp version), snmalloc $(lock_field snmalloc version), simdutf $(lock_field simdutf version)" ;;
       *) echo "Pinned $name: $(lock_field "$name" version)" ;;
     esac
@@ -99,7 +99,7 @@ else
 fi
 if [ -f "${llvm_bin%/bin}/provenance.json" ]; then
   echo "Local LLVM tools: built at $(stamp_field "${llvm_bin%/bin}" llvm_revision)"
-  for tool in clang ld.lld clang-tidy mlir-opt mlir-translate mlir-tblgen opt llc llvm-nm FileCheck \
+  for tool in clang ld.lld opt llc llvm-nm FileCheck \
               not count; do
     case $tool in
       not | count)

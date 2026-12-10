@@ -301,6 +301,8 @@ data AluOp
   | AluEq | AluNe | AluSLt | AluSLe | AluULt | AluULe
   | AluFEq | AluFNe | AluFLt | AluFLe
   | AluMin | AluMax
+  -- Ternary (1): fused multiply-add a * b + c (Apple M6 fmadd, Zen 3 vfmadd, Metal fma, PTX fma.rn)
+  | AluFma
 
 public export
 aluOpCode : AluOp -> Bits8
@@ -355,6 +357,7 @@ aluOpCode AluFLt = 47
 aluOpCode AluFLe = 48
 aluOpCode AluMin = 49
 aluOpCode AluMax = 50
+aluOpCode AluFma = 51
 
 public export
 aluOpFromCode : Bits8 -> Maybe AluOp
@@ -409,6 +412,7 @@ aluOpFromCode 47 = Just AluFLt
 aluOpFromCode 48 = Just AluFLe
 aluOpFromCode 49 = Just AluMin
 aluOpFromCode 50 = Just AluMax
+aluOpFromCode 51 = Just AluFma
 aluOpFromCode _ = Nothing
 
 public export
@@ -468,6 +472,7 @@ aluOpName AluFLt = "flt"
 aluOpName AluFLe = "fle"
 aluOpName AluMin = "min"
 aluOpName AluMax = "max"
+aluOpName AluFma = "fma"
 
 public export
 Show AluOp where
@@ -503,6 +508,7 @@ aluArity AluToCharS     = 1
 aluArity AluToCharU     = 1
 aluArity AluMinusLeadsS = 1
 aluArity AluMinusLeadsF = 1
+aluArity AluFma         = 3
 aluArity _              = 2
 
 ||| Data-driven unary ALU typing relation (makes ill-typed scalar ops unrepresentable).
@@ -581,28 +587,28 @@ aluTypesOk AluNot [TBool] TBool = True
 aluTypesOk AluToCharS [TInt _ Signed] TChar = True
 aluTypesOk AluToCharU [TInt _ Unsigned] TChar = True
 aluTypesOk AluMinusLeadsS [TInt _ _] TBool = True
-aluTypesOk AluMinusLeadsF [TF64] TBool = True
-aluTypesOk AluFNeg [TF64] TF64 = True
-aluTypesOk AluSqrt [TF64] TF64 = True
-aluTypesOk AluSin [TF64] TF64 = True
-aluTypesOk AluCos [TF64] TF64 = True
-aluTypesOk AluTan [TF64] TF64 = True
-aluTypesOk AluASin [TF64] TF64 = True
-aluTypesOk AluACos [TF64] TF64 = True
-aluTypesOk AluATan [TF64] TF64 = True
-aluTypesOk AluExp [TF64] TF64 = True
-aluTypesOk AluLog [TF64] TF64 = True
-aluTypesOk AluFloor [TF64] TF64 = True
-aluTypesOk AluCeil [TF64] TF64 = True
-aluTypesOk AluRecip [TF64] TF64 = True
+aluTypesOk AluMinusLeadsF [t] TBool = isFloatTy t
+aluTypesOk AluFNeg [t] r = isFloatTy t && r == t
+aluTypesOk AluSqrt [t] r = isFloatTy t && r == t
+aluTypesOk AluSin [t] r = isFloatTy t && r == t
+aluTypesOk AluCos [t] r = isFloatTy t && r == t
+aluTypesOk AluTan [t] r = isFloatTy t && r == t
+aluTypesOk AluASin [t] r = isFloatTy t && r == t
+aluTypesOk AluACos [t] r = isFloatTy t && r == t
+aluTypesOk AluATan [t] r = isFloatTy t && r == t
+aluTypesOk AluExp [t] r = isFloatTy t && r == t
+aluTypesOk AluLog [t] r = isFloatTy t && r == t
+aluTypesOk AluFloor [t] r = isFloatTy t && r == t
+aluTypesOk AluCeil [t] r = isFloatTy t && r == t
+aluTypesOk AluRecip [t] r = isFloatTy t && r == t
 aluTypesOk AluAdd [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
 aluTypesOk AluSub [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
 aluTypesOk AluMul [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
 aluTypesOk AluAnd [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
 aluTypesOk AluOr  [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
 aluTypesOk AluXor [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
-aluTypesOk AluMin [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
-aluTypesOk AluMax [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
+aluTypesOk AluMin [t1, t2] r = (isFloatTy t1 || (case t1 of TInt _ _ => True; _ => False)) && t1 == t2 && r == t1
+aluTypesOk AluMax [t1, t2] r = (isFloatTy t1 || (case t1 of TInt _ _ => True; _ => False)) && t1 == t2 && r == t1
 aluTypesOk AluShlS [TInt w1 Signed, TInt w2 Signed] r = w1 == w2 && r == TInt w1 Signed
 aluTypesOk AluShlU [TInt w1 Unsigned, TInt w2 Unsigned] r = w1 == w2 && r == TInt w1 Unsigned
 aluTypesOk AluShrS [TInt w1 Signed, TInt w2 Signed] r = w1 == w2 && r == TInt w1 Signed
@@ -611,11 +617,12 @@ aluTypesOk AluUDiv [TInt w1 Unsigned, TInt w2 Unsigned] r = w1 == w2 && r == TIn
 aluTypesOk AluURem [TInt w1 Unsigned, TInt w2 Unsigned] r = w1 == w2 && r == TInt w1 Unsigned
 aluTypesOk AluEuclidDiv [TInt w1 Signed, TInt w2 Signed] r = w1 == w2 && r == TInt w1 Signed
 aluTypesOk AluEuclidMod [TInt w1 Signed, TInt w2 Signed] r = w1 == w2 && r == TInt w1 Signed
-aluTypesOk AluFAdd [TF64, TF64] TF64 = True
-aluTypesOk AluFSub [TF64, TF64] TF64 = True
-aluTypesOk AluFMul [TF64, TF64] TF64 = True
-aluTypesOk AluFDiv [TF64, TF64] TF64 = True
-aluTypesOk AluFPow [TF64, TF64] TF64 = True
+aluTypesOk AluFAdd [t1, t2] r = isFloatTy t1 && t1 == t2 && r == t1
+aluTypesOk AluFSub [t1, t2] r = isFloatTy t1 && t1 == t2 && r == t1
+aluTypesOk AluFMul [t1, t2] r = isFloatTy t1 && t1 == t2 && r == t1
+aluTypesOk AluFDiv [t1, t2] r = isFloatTy t1 && t1 == t2 && r == t1
+aluTypesOk AluFPow [t1, t2] r = isFloatTy t1 && t1 == t2 && r == t1
+aluTypesOk AluFma [t1, t2, t3] r = isFloatTy t1 && t1 == t2 && t1 == t3 && r == t1
 aluTypesOk AluEq [TInt w1 s1, TInt w2 s2] TBool = w1 == w2 && s1 == s2
 aluTypesOk AluEq [TBool, TBool] TBool = True
 aluTypesOk AluEq [TChar, TChar] TBool = True
@@ -626,10 +633,10 @@ aluTypesOk AluSLt [TInt w1 s1, TInt w2 s2] TBool = w1 == w2 && s1 == s2
 aluTypesOk AluSLe [TInt w1 s1, TInt w2 s2] TBool = w1 == w2 && s1 == s2
 aluTypesOk AluULt [TInt w1 s1, TInt w2 s2] TBool = w1 == w2 && s1 == s2
 aluTypesOk AluULe [TInt w1 s1, TInt w2 s2] TBool = w1 == w2 && s1 == s2
-aluTypesOk AluFEq [TF64, TF64] TBool = True
-aluTypesOk AluFNe [TF64, TF64] TBool = True
-aluTypesOk AluFLt [TF64, TF64] TBool = True
-aluTypesOk AluFLe [TF64, TF64] TBool = True
+aluTypesOk AluFEq [t1, t2] TBool = isFloatTy t1 && t1 == t2
+aluTypesOk AluFNe [t1, t2] TBool = isFloatTy t1 && t1 == t2
+aluTypesOk AluFLt [t1, t2] TBool = isFloatTy t1 && t1 == t2
+aluTypesOk AluFLe [t1, t2] TBool = isFloatTy t1 && t1 == t2
 aluTypesOk _ _ _ = False
 
 -- Cast ops with strict capability-unforgeable typing
@@ -714,8 +721,8 @@ castTypesOk cop a (TInt w2 s2) =
     (CastZExt, TInt w1 _)      => widthBits w1 < widthBits w2
     (CastSExt, TInt w1 _)      => widthBits w1 < widthBits w2
     (CastTrunc, TInt w1 _)     => widthBits w2 < widthBits w1
-    (CastFPToSI, TF64)         => s2 == Signed
-    (CastFPToUI, TF64)         => s2 == Unsigned
+    (CastFPToSI, t)            => isFloatTy t && s2 == Signed
+    (CastFPToUI, t)            => isFloatTy t && s2 == Unsigned
     (CastBitcast, _)           => canBitcastBool a (TInt w2 s2)
     (CastNumNarrow, TBig)      => True
     _                          => False
@@ -723,7 +730,26 @@ castTypesOk cop a TF64 =
   case (cop, a) of
     (CastSIToFP, TInt _ Signed)   => True
     (CastUIToFP, TInt _ Unsigned) => True
+    (CastNumWiden, t)             => isFloatTy t && floatRank t < floatRank TF64
     (CastBitcast, _)              => canBitcastBool a TF64
+    _                             => False
+castTypesOk cop a TF32 =
+  case (cop, a) of
+    (CastSIToFP, TInt _ Signed)   => True
+    (CastUIToFP, TInt _ Unsigned) => True
+    (CastNumWiden, t)             => isFloatTy t && floatRank t < floatRank TF32
+    (CastNumNarrow, t)            => isFloatTy t && floatRank TF32 < floatRank t
+    (CastBitcast, _)              => canBitcastBool a TF32
+    _                             => False
+castTypesOk cop a TF16 =
+  case (cop, a) of
+    (CastNumNarrow, t)            => isFloatTy t && floatRank TF16 < floatRank t
+    (CastBitcast, _)              => canBitcastBool a TF16
+    _                             => False
+castTypesOk cop a TBF16 =
+  case (cop, a) of
+    (CastNumNarrow, t)            => isFloatTy t && floatRank TBF16 < floatRank t
+    (CastBitcast, _)              => canBitcastBool a TBF16
     _                             => False
 castTypesOk cop a TChar = case cop of CastBitcast => canBitcastBool a TChar; _ => False
 castTypesOk cop a TBig  = case (cop, a) of (CastNumWiden, TInt _ _) => True; _ => False
@@ -896,7 +922,8 @@ memoModeName MemoConsume = "consume"
 
 public export
 data AxisKind
-  = AxisLoop | AxisUnroll | AxisUpcast | AxisThread | AxisGlobal | AxisLocal
+  = AxisLoop | AxisUnroll | AxisUpcast | AxisThread
+  | AxisGlobal | AxisLocal | AxisWarp | AxisTensor
 
 public export
 axisKindCode : AxisKind -> Bits8
@@ -906,6 +933,8 @@ axisKindCode AxisUpcast = 2
 axisKindCode AxisThread = 3
 axisKindCode AxisGlobal = 4
 axisKindCode AxisLocal  = 5
+axisKindCode AxisWarp   = 6
+axisKindCode AxisTensor = 7
 
 public export
 axisKindFromCode : Bits8 -> Maybe AxisKind
@@ -915,6 +944,8 @@ axisKindFromCode 2 = Just AxisUpcast
 axisKindFromCode 3 = Just AxisThread
 axisKindFromCode 4 = Just AxisGlobal
 axisKindFromCode 5 = Just AxisLocal
+axisKindFromCode 6 = Just AxisWarp
+axisKindFromCode 7 = Just AxisTensor
 axisKindFromCode _ = Nothing
 
 public export
@@ -929,6 +960,8 @@ axisKindName AxisUpcast = "upcast"
 axisKindName AxisThread = "thread"
 axisKindName AxisGlobal = "global"
 axisKindName AxisLocal  = "local"
+axisKindName AxisWarp   = "warp"
+axisKindName AxisTensor = "tensor"
 
 public export
 data AcOp = AcAdd | AcMul | AcMin | AcMax | AcAnd | AcOr | AcXor

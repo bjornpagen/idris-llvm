@@ -129,9 +129,9 @@ logs=$toolchain/logs
 builds=$toolchain/build
 host_cc=cc
 host_cxx=c++
-# Every LLVM this builds has the backends of both targets, whichever host
-# builds it.
-llvm_targets='AArch64;X86'
+# Every LLVM this builds has AArch64 (Apple Silicon / arm64 Linux), X86 (Zen 3 / x86-64 Linux),
+# and NVPTX (Ampere sm_86 / PTX codegen), whichever host builds it.
+llvm_targets='AArch64;X86;NVPTX'
 
 # --- The target ---------------------------------------------------------
 
@@ -949,8 +949,8 @@ CFG
 
 # The CMake toolchain file of the pinned clang, which every configure preset
 # names (CMakePresets.json): the compilers and the tools beside them, the
-# target they compile for, the linker, and MLIR's package. Its paths are its
-# own directory's, so the toolchain can move.
+# target they compile for, and the linker. Its paths are its own directory's,
+# so the toolchain can move.
 toolchain_file() {
   cat << CMAKE
 # idris-llvm's pinned toolchain for $triple, written by tools/bootstrap.sh.
@@ -964,7 +964,7 @@ set(CMAKE_RANLIB "\${CMAKE_CURRENT_LIST_DIR}/bin/llvm-ranlib" CACHE FILEPATH "th
 set(CMAKE_NM "\${CMAKE_CURRENT_LIST_DIR}/bin/llvm-nm" CACHE FILEPATH "the pinned nm")
 set(CMAKE_OBJDUMP "\${CMAKE_CURRENT_LIST_DIR}/bin/llvm-objdump" CACHE FILEPATH "the pinned objdump")
 set(CMAKE_READELF "\${CMAKE_CURRENT_LIST_DIR}/bin/llvm-readelf" CACHE FILEPATH "the pinned readelf")
-set(MLIR_DIR "\${CMAKE_CURRENT_LIST_DIR}/lib/cmake/mlir" CACHE PATH "the pinned MLIR's package")
+set(LLVM_DIR "\${CMAKE_CURRENT_LIST_DIR}/lib/cmake/llvm" CACHE PATH "the pinned LLVM's package")
 set(IDRIS_LLVM_SNMALLOC "\${CMAKE_CURRENT_LIST_DIR}/../snmalloc/src" CACHE PATH "the runtime's snmalloc, with its patches")
 set(IDRIS_LLVM_SIMDUTF "\${CMAKE_CURRENT_LIST_DIR}/../simdutf/src" CACHE PATH "the runtime's simdutf, with its patches")
 set(IDRIS_LLVM_PAGE_SIZE $page_size CACHE STRING "the target's page size, the machine's that built this toolchain")
@@ -1144,14 +1144,14 @@ recipe_runtimes() {
   args_libcxx
 }
 
-# What stage 2 installs.
-stage2_components='clang;llvm-config;clang-scan-deps;clang-resource-headers;lld;clang-tidy;llvm-ar;llvm-ranlib;llvm-nm;llvm-objcopy;llvm-strip;llvm-objdump;llvm-readobj;llvm-readelf;llvm-symbolizer;opt;llc;FileCheck;not;count;mlir-opt;mlir-translate;mlir-tblgen;llvm-headers;llvm-libraries;cmake-exports;mlir-headers;mlir-libraries;mlir-cmake-exports'
+# What stage 2 installs (clang + lld + LLVM libraries only, no MLIR).
+stage2_components='clang;llvm-config;clang-scan-deps;clang-resource-headers;lld;llvm-ar;llvm-ranlib;llvm-nm;llvm-objcopy;llvm-strip;llvm-objdump;llvm-readobj;llvm-readelf;llvm-symbolizer;opt;llc;FileCheck;not;count;llvm-headers;llvm-libraries;cmake-exports'
 
 # Stage 2, by stage 1, against the runtimes beside it, with assertions
 # (llvm_header_options), and no shared libraries, plugins or LTO: its
 # libraries are native code, which every build of our tools links as it
 # is, and a rebuild through the compiler cache relinks without optimizing
-# LLVM again. One toolchain, with LLVM's and MLIR's assertions on, is the
+# LLVM again. One toolchain, with LLVM's assertions on, is the
 # one our tools link, the tests run and the compiler ships with: no
 # behaviour is chosen by the build. Its code takes stack clash protection,
 # so that no frame larger than a page steps over a stack's guard: it is
@@ -1161,10 +1161,11 @@ args_stage2() {
   printf '%s\n' -G Ninja -DCMAKE_BUILD_TYPE=Release
   stage1_tools
   printf '%s\n' "-DCMAKE_INSTALL_PREFIX=$llvm_prefix" \
-    '-DLLVM_ENABLE_PROJECTS=clang;lld;mlir;clang-tools-extra' "-DLLVM_TARGETS_TO_BUILD=$llvm_targets" \
+    '-DLLVM_ENABLE_PROJECTS=clang;lld' "-DLLVM_TARGETS_TO_BUILD=$llvm_targets" \
     "-DLLVM_HOST_TRIPLE=$triple" "-DLLVM_DEFAULT_TARGET_TRIPLE=$triple" \
     -DLLVM_ENABLE_LIBCXX=ON -DLLVM_INSTALL_UTILS=ON \
-    -DLLVM_ENABLE_LTO=OFF -DMLIR_INSTALL_AGGREGATE_OBJECTS=OFF -DLLVM_ENABLE_PLUGINS=OFF \
+    -DLLVM_ENABLE_LTO=OFF -DLLVM_ENABLE_PLUGINS=OFF \
+    -DCLANG_ENABLE_STATIC_ANALYZER=OFF \
     -DCLANG_PLUGIN_SUPPORT=OFF "-DLLVM_DISTRIBUTION_COMPONENTS=$stage2_components"
   llvm_header_options
   printf '%s\n' -DCMAKE_C_FLAGS=-fstack-clash-protection -DCMAKE_CXX_FLAGS=-fstack-clash-protection
@@ -1413,14 +1414,14 @@ CC
   finish
 }
 
-# Stage 2: LLVM, MLIR, clang, lld and clang-tidy, by stage 1, against the
+# Stage 2: LLVM, clang and lld (no MLIR), by stage 1, against the
 # runtimes, into .toolchain/llvm, with the runtimes, the configuration file
 # and the toolchain file beside them. The build makes the distribution's
 # targets alone; then the objects are deleted, so that one copy of the
 # libraries is on disk, and the install runs the commands of
 # install-distribution without Ninja, which would rebuild the objects.
 step_stage2() {
-  begin stage2 "LLVM/MLIR, clang, lld and clang-tidy $llvm_name, with stage 1" || return 0
+  begin stage2 "LLVM, clang and lld $llvm_name, with stage 1" || return 0
   require cmake ninja stage1 libc runtimes
   need git python3
   llvm_tree
@@ -1431,7 +1432,7 @@ step_stage2() {
   run configure "$cmake" -S "$llvm_tree/llvm" -B "$build" "$@" \
     "-DPython3_EXECUTABLE=$(command -v python3)" \
     "-DLLVM_PARALLEL_COMPILE_JOBS=$jobs" -DLLVM_PARALLEL_LINK_JOBS=1
-  run "build (many hours; progress in the log)" "$ninja" -C "$build" -j "$jobs" distribution
+  run "build (progress in the log)" "$ninja" -C "$build" -j "$jobs" distribution
   build_mib=$(size_mib "$build")
   rm -f "$build/.inputs"
   "$ninja" -C "$build" -t commands install-distribution | grep -e '-DCMAKE_INSTALL_COMPONENT=' > "$build/install.sh" ||
@@ -1443,19 +1444,19 @@ step_stage2() {
   install_runtimes "$llvm_prefix"
   config_file > "$llvm_prefix/bin/$triple.cfg"
   toolchain_file > "$llvm_prefix/toolchain.cmake"
-  for stage2_file in bin/clang bin/clang++ bin/ld.lld bin/ld64.lld bin/clang-tidy bin/clang-scan-deps \
+  for stage2_file in bin/clang bin/clang++ bin/ld.lld bin/ld64.lld bin/clang-scan-deps \
     bin/opt bin/llc bin/llvm-nm bin/llvm-ar bin/llvm-ranlib bin/llvm-readelf bin/llvm-objdump \
-    bin/mlir-opt bin/mlir-translate bin/mlir-tblgen bin/FileCheck bin/not bin/count \
-    lib/cmake/llvm/LLVMConfig.cmake lib/cmake/mlir/MLIRConfig.cmake lib/libLLVMSupport.a lib/libMLIRIR.a \
-    include/mlir/IR/MLIRContext.h "lib/clang/$llvm_major/include/stddef.h" \
+    bin/FileCheck bin/not bin/count \
+    lib/cmake/llvm/LLVMConfig.cmake lib/libLLVMSupport.a \
+    "lib/clang/$llvm_major/include/stddef.h" \
     $builtins_files "$cxx_libdir/libc++.a" include/c++/v1/vector "bin/$triple.cfg" toolchain.cmake; do
     [ -e "$llvm_prefix/$stage2_file" ] || die "stage 2 installed no $stage2_file"
   done
   version_is "$llvm_prefix/bin/clang" "clang version $llvm_version"
   version_is "$llvm_prefix/bin/ld.lld" "LLD $lld_version"
-  version_is "$llvm_prefix/bin/mlir-opt" "LLVM version $llvm_version"
+  version_is "$llvm_prefix/bin/llc" "LLVM version $llvm_version"
   version_is "$llvm_prefix/bin/FileCheck" "LLVM version $llvm_version"
-  for stage2_file in bin/clang bin/mlir-opt; do
+  for stage2_file in bin/clang bin/llc; do
     check_executable "$llvm_prefix" "$llvm_prefix/$stage2_file"
   done
   for stage2_file in $builtins_files "$cxx_libdir/libc++.a"; do

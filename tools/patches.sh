@@ -59,7 +59,7 @@ step_source() {
   case $1 in
     stage1) printf '%s\n' "llvm $llvm_unbuilt mlir clang-tools-extra compiler-rt libcxx libcxxabi runtimes" ;;
     runtimes) printf '%s\n' "llvm $llvm_unbuilt mlir clang clang-tools-extra lld" ;;
-    stage2) printf '%s\n' "llvm $llvm_unbuilt compiler-rt libcxx libcxxabi runtimes" ;;
+    stage2) printf '%s\n' "llvm $llvm_unbuilt mlir clang-tools-extra compiler-rt libcxx libcxxabi runtimes" ;;
     chez | idris | snmalloc | simdutf) printf '%s\n' "$1" ;;
     *) echo "tools/patches.sh: no patched step $1" >&2; return 1 ;;
   esac

@@ -28,5 +28,6 @@ modules
   , UOp.Proofs
   , UOp.WireProofs
   , UOp.LowerProofs
+  , UOp.TargetProofs
   , UOp.Examples
   , UOp.Main

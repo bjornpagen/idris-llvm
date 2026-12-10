@@ -85,6 +85,9 @@ data Ty : Type where
   THolePtr  : Ty -> Ty
   TReuseTok : Ty
   TForeign  : (foreignId : Nat) -> Ty
+  TF32      : Ty
+  TF16      : Ty
+  TBF16     : Ty
 
 public export
 tyTag : Ty -> Nat
@@ -109,6 +112,9 @@ tyTag (TMemo _)    = 17
 tyTag (THolePtr _) = 18
 tyTag TReuseTok    = 19
 tyTag (TForeign _) = 20
+tyTag TF32         = 21
+tyTag TF16         = 22
+tyTag TBF16        = 23
 
 public export
 decEqTy : (a, b : Ty) -> Dec (a = b)
@@ -174,6 +180,9 @@ decEqTy a b with (decEq (tyTag a) (tyTag b))
     case decEq a b of
       Yes Refl => Yes Refl
       No neq   => No (\case Refl => neq Refl)
+  decEqTy TF32 TF32 | Yes _ = Yes Refl
+  decEqTy TF16 TF16 | Yes _ = Yes Refl
+  decEqTy TBF16 TBF16 | Yes _ = Yes Refl
 
 decEqTyList [] [] = Yes Refl
 decEqTyList (x :: xs) (y :: ys) =
@@ -219,6 +228,9 @@ showTy (TMemo a) = "memo<" ++ showTy a ++ ">"
 showTy (THolePtr a) = "hole<" ++ showTy a ++ ">"
 showTy TReuseTok = "reuse_tok"
 showTy (TForeign k) = "foreign#" ++ show k
+showTy TF32 = "f32"
+showTy TF16 = "f16"
+showTy TBF16 = "bf16"
 
 showTyList [] = ""
 showTyList [x] = showTy x
@@ -248,10 +260,32 @@ isScrutTyBool _          = False
 ||| Capability and heap types (`TReuseTok`, `THolePtr`, `TSum`, `TLArray`, ...)
 ||| are intentionally excluded so casts can NEVER forge capabilities.
 public export
+isFloatTy : Ty -> Bool
+isFloatTy TF64  = True
+isFloatTy TF32  = True
+isFloatTy TF16  = True
+isFloatTy TBF16 = True
+isFloatTy _     = False
+
+public export
+floatRank : Ty -> Nat
+floatRank TF16  = 1
+floatRank TBF16 = 1
+floatRank TF32  = 2
+floatRank TF64  = 3
+floatRank _     = 0
+
+public export
 data CanBitcast : Ty -> Ty -> Type where
   BitcastIntSign : CanBitcast (TInt w s1) (TInt w s2)
   BitcastI64F64  : CanBitcast (TInt W64 s) TF64
   BitcastF64I64  : CanBitcast TF64 (TInt W64 s)
+  BitcastI32F32  : CanBitcast (TInt W32 s) TF32
+  BitcastF32I32  : CanBitcast TF32 (TInt W32 s)
+  BitcastI16F16  : CanBitcast (TInt W16 s) TF16
+  BitcastF16I16  : CanBitcast TF16 (TInt W16 s)
+  BitcastI16BF16 : CanBitcast (TInt W16 s) TBF16
+  BitcastBF16I16 : CanBitcast TBF16 (TInt W16 s)
   BitcastU32Char : CanBitcast (TInt W32 Unsigned) TChar
   BitcastCharU32 : CanBitcast TChar (TInt W32 Unsigned)
 
@@ -260,6 +294,12 @@ canBitcastBool : Ty -> Ty -> Bool
 canBitcastBool (TInt w1 _) (TInt w2 _) = w1 == w2
 canBitcastBool (TInt W64 _) TF64 = True
 canBitcastBool TF64 (TInt W64 _) = True
+canBitcastBool (TInt W32 _) TF32 = True
+canBitcastBool TF32 (TInt W32 _) = True
+canBitcastBool (TInt W16 _) TF16 = True
+canBitcastBool TF16 (TInt W16 _) = True
+canBitcastBool (TInt W16 _) TBF16 = True
+canBitcastBool TBF16 (TInt W16 _) = True
 canBitcastBool (TInt W32 Unsigned) TChar = True
 canBitcastBool TChar (TInt W32 Unsigned) = True
 canBitcastBool _ _ = False
@@ -271,6 +311,9 @@ isUnboxedScalar TUnit        = True
 isUnboxedScalar TBool        = True
 isUnboxedScalar (TInt _ _)   = True
 isUnboxedScalar TF64         = True
+isUnboxedScalar TF32         = True
+isUnboxedScalar TF16         = True
+isUnboxedScalar TBF16        = True
 isUnboxedScalar TChar        = True
 isUnboxedScalar THandle      = True
 isUnboxedScalar (THolePtr _) = True
@@ -285,6 +328,9 @@ isManagedTy TUnit        = False
 isManagedTy TBool        = False
 isManagedTy (TInt _ _)   = False
 isManagedTy TF64         = False
+isManagedTy TF32         = False
+isManagedTy TF16         = False
+isManagedTy TBF16        = False
 isManagedTy TChar        = False
 isManagedTy THandle      = False
 isManagedTy _            = True

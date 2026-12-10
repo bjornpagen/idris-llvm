@@ -40,7 +40,7 @@ index d766763186..f6ab7e25a0 100644
      return false;
  
    if (F->getIntrinsicID() != Intrinsic::not_intrinsic)
-@@ -4901,8 +4898,10 @@
+@@ -5073,9 +5070,11 @@
    // In the absence of CtxF, assume strictfp conservatively.
    if (!canConstantFoldIntrinsic(ID, CtxF ? CtxF->isStrictFP() : true) ||
        (DisableFPCallFolding &&
@@ -52,4 +52,5 @@ index d766763186..f6ab7e25a0 100644
 +        }))))
      return nullptr;
    if (auto *FVTy = dyn_cast<FixedVectorType>(Ty))
-     return ConstantFoldFixedVectorCall("", ID, FVTy, Ops, DL);
+     return ConstantFoldFixedVectorCall("", ID, FVTy, Ops, DL, /*TLI=*/nullptr,
+                                        /*Call=*/nullptr, CtxF);

@@ -163,6 +163,9 @@ tyDepthLeLen (TMemo a) = LTESucc (tyDepthLeLen a)
 tyDepthLeLen (THolePtr a) = LTESucc (tyDepthLeLen a)
 tyDepthLeLen TReuseTok = LTESucc LTEZero
 tyDepthLeLen (TForeign _) = LTESucc LTEZero
+tyDepthLeLen TF32 = LTESucc LTEZero
+tyDepthLeLen TF16 = LTESucc LTEZero
+tyDepthLeLen TBF16 = LTESucc LTEZero
 
 tyListDepthLeLen [] = LTEZero
 tyListDepthLeLen (x :: xs) =
@@ -233,6 +236,12 @@ wireTyBoundedRoundtrip _ Z TReuseTok p _ = absurd p
 wireTyBoundedRoundtrip _ (S _) TReuseTok _ _ = Refl
 wireTyBoundedRoundtrip _ Z (TForeign _) p _ = absurd p
 wireTyBoundedRoundtrip laws (S _) (TForeign fid) _ rest = rewrite laws.natLaw fid rest in Refl
+wireTyBoundedRoundtrip _ Z TF32 p _ = absurd p
+wireTyBoundedRoundtrip _ (S _) TF32 _ _ = Refl
+wireTyBoundedRoundtrip _ Z TF16 p _ = absurd p
+wireTyBoundedRoundtrip _ (S _) TF16 _ _ = Refl
+wireTyBoundedRoundtrip _ Z TBF16 p _ = absurd p
+wireTyBoundedRoundtrip _ (S _) TBF16 _ _ = Refl
 
 wireTyListBoundedRoundtrip _ _ [] _ _ = Refl
 wireTyListBoundedRoundtrip laws k (x :: xs) p rest =
@@ -414,11 +423,10 @@ wireRegionRoundtrip laws (MkRegionNode rid par knd ps ss tm) rest =
   rewrite wireListElemsRoundtrip encodeNat decodeNat laws.natLaw ss (encodeNat tm ++ rest) in
   rewrite laws.natLaw tm rest in Refl
 
-||| Universal binary `.uir` wire round-trip theorem for EVERY `FnGraph`.
 public export
-wireFnRoundtrip : (laws : WirePrimLaws) -> (fg : FnGraph) ->
-                  decodeFn (encodeFn fg) = Right fg
-wireFnRoundtrip laws (MkFnGraph nm ps rt root nds rgs) =
+wireFnBodyRoundtrip : (laws : WirePrimLaws) -> (fg : FnGraph) -> (rest : List Bits8) ->
+                      decodeFnBody (encodeFnBody fg ++ rest) = Right (fg, rest)
+wireFnBodyRoundtrip laws (MkFnGraph nm ps rt root nds rgs) rest =
   let ownLaw : (m : OwnershipMode) -> (r : List Bits8) ->
                decodeTag "ownership" UOp.ExtSym.ownershipFromCode ([ownershipCode m] ++ r) = Right (m, r)
       ownLaw m r = wireTagRoundtrip "ownership" ownershipCode UOp.ExtSym.ownershipFromCode wireOwnershipRoundtrip m r
@@ -426,15 +434,39 @@ wireFnRoundtrip laws (MkFnGraph nm ps rt root nds rgs) =
       encP = encodePair encodeTy (\m => [ownershipCode m])
       decP : List Bits8 -> Either String ((Ty, OwnershipMode), List Bits8)
       decP = decodePair decodeTy (decodeTag "ownership" UOp.ExtSym.ownershipFromCode)
-  in rewrite laws.strLaw nm (encodeList encP ps ++ encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) in
-     rewrite sym (appendAssociative (encodeNat (length ps)) (encodeListElems encP ps) (encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs)) in
-     rewrite laws.natLaw (length ps) (encodeListElems encP ps ++ (encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs)) in
-     rewrite wireListElemsRoundtrip encP decP (wirePairRoundtrip encodeTy decodeTy (\m => [ownershipCode m]) (decodeTag "ownership" UOp.ExtSym.ownershipFromCode) (wireTyRoundtrip laws) ownLaw) ps (encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) in
-     rewrite wireTyRoundtrip laws rt (encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) in
-     rewrite laws.natLaw root (encodeList encodeNode nds ++ encodeList encodeRegion rgs) in
-     rewrite sym (appendAssociative (encodeNat (length nds)) (encodeListElems encodeNode nds) (encodeList encodeRegion rgs)) in
-     rewrite laws.natLaw (length nds) (encodeListElems encodeNode nds ++ encodeList encodeRegion rgs) in
-     rewrite wireListElemsRoundtrip encodeNode decodeNode (wireNodeRoundtrip laws) nds (encodeList encodeRegion rgs) in
-     rewrite sym (appendNilRightNeutral (encodeListElems encodeRegion rgs)) in
-     rewrite laws.natLaw (length rgs) (encodeListElems encodeRegion rgs ++ []) in
-     rewrite wireListElemsRoundtrip encodeRegion decodeRegion (wireRegionRoundtrip laws) rgs [] in Refl
+  in rewrite sym (appendAssociative (encodeString nm) (encodeList encP ps ++ encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
+     rewrite laws.strLaw nm ((encodeList encP ps ++ encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) ++ rest) in
+     rewrite sym (appendAssociative (encodeList encP ps) (encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
+     rewrite wireListRoundtrip laws encP decP (wirePairRoundtrip encodeTy decodeTy (\m => [ownershipCode m]) (decodeTag "ownership" UOp.ExtSym.ownershipFromCode) (wireTyRoundtrip laws) ownLaw) ps ((encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) ++ rest) in
+     rewrite sym (appendAssociative (encodeTy rt) (encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
+     rewrite wireTyRoundtrip laws rt ((encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) ++ rest) in
+     rewrite sym (appendAssociative (encodeNat root) (encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
+     rewrite laws.natLaw root ((encodeList encodeNode nds ++ encodeList encodeRegion rgs) ++ rest) in
+     rewrite sym (appendAssociative (encodeList encodeNode nds) (encodeList encodeRegion rgs) rest) in
+     rewrite wireListRoundtrip laws encodeNode decodeNode (wireNodeRoundtrip laws) nds (encodeList encodeRegion rgs ++ rest) in
+     rewrite wireListRoundtrip laws encodeRegion decodeRegion (wireRegionRoundtrip laws) rgs rest in Refl
+
+||| Universal binary `.uir` wire round-trip theorem for EVERY `FnGraph`.
+public export
+wireFnRoundtrip : (laws : WirePrimLaws) -> (fg : FnGraph) ->
+                  decodeFn (encodeFn fg) = Right fg
+wireFnRoundtrip laws fg =
+  rewrite sym (appendNilRightNeutral (encodeFnBody fg)) in
+  rewrite wireFnBodyRoundtrip laws fg [] in Refl
+
+||| Universal binary `.uir` module container (`UIRM\x01`) round-trip theorem for EVERY `UIRModule`.
+public export
+wireModuleRoundtrip : (laws : WirePrimLaws) -> (m : UIRModule) ->
+                      decodeModule (encodeModule m) = Right m
+wireModuleRoundtrip laws (MkUIRModule entry sums fns) =
+  let sumLaw : (s : (Nat, List (List Ty))) -> (r : List Bits8) ->
+               decodeSumDecl (encodeSumDecl s ++ r) = Right (s, r)
+      sumLaw = wirePairRoundtrip encodeNat decodeNat
+                 (encodeList (encodeList encodeTy)) (decodeList (decodeList decodeTy))
+                 laws.natLaw
+                 (wireListRoundtrip laws (encodeList encodeTy) (decodeList decodeTy)
+                   (wireListRoundtrip laws encodeTy decodeTy (wireTyRoundtrip laws)))
+  in rewrite laws.strLaw entry (encodeList encodeSumDecl sums ++ encodeList encodeFnBody fns) in
+     rewrite wireListRoundtrip laws encodeSumDecl decodeSumDecl sumLaw sums (encodeList encodeFnBody fns) in
+     rewrite sym (appendNilRightNeutral (encodeList encodeFnBody fns)) in
+     rewrite wireListRoundtrip laws encodeFnBody decodeFnBody (wireFnBodyRoundtrip laws) fns [] in Refl

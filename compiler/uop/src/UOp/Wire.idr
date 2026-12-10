@@ -258,6 +258,9 @@ encodeTy (TMemo a)     = 17 :: encodeTy a
 encodeTy (THolePtr a)  = 18 :: encodeTy a
 encodeTy TReuseTok     = [19]
 encodeTy (TForeign k)  = 20 :: encodeNat k
+encodeTy TF32          = [21]
+encodeTy TF16          = [22]
+encodeTy TBF16         = [23]
 
 encodeTyElems []        = []
 encodeTyElems (t :: ts) = encodeTy t ++ encodeTyElems ts
@@ -304,6 +307,9 @@ decodeTyBounded (S k) bs =
     18 => bindE (decodeTyBounded k rest) $ \(el, r1) => Right (THolePtr el, r1)
     19 => Right (TReuseTok, rest)
     20 => bindE (decodeNat rest) $ \(fid, r1) => Right (TForeign fid, r1)
+    21 => Right (TF32, rest)
+    22 => Right (TF16, rest)
+    23 => Right (TBF16, rest)
     _  => Left ("unknown Ty tag " ++ show tag)
 
 decodeTyListBounded _ Z rest = Right ([], rest)
@@ -538,10 +544,9 @@ decodeRegion bs =
   Right (MkRegionNode rid par knd ps ss tm, r6)
 
 public export
-encodeFn : FnGraph -> List Bits8
-encodeFn fg =
-     uirMagic
-  ++ encodeString fg.fnName
+encodeFnBody : FnGraph -> List Bits8
+encodeFnBody fg =
+     encodeString fg.fnName
   ++ encodeList (encodePair encodeTy (\m => [ownershipCode m])) fg.params
   ++ encodeTy fg.retTy
   ++ encodeNat fg.root
@@ -549,15 +554,69 @@ encodeFn fg =
   ++ encodeList encodeRegion fg.regions
 
 public export
-decodeFn : List Bits8 -> Either String FnGraph
-decodeFn (0x55 :: 0x49 :: 0x52 :: 0x01 :: rest) =
-  bindE (decodeString rest) $ \(nm, r1) =>
+decodeFnBody : List Bits8 -> Either String (FnGraph, List Bits8)
+decodeFnBody bs =
+  bindE (decodeString bs) $ \(nm, r1) =>
   bindE (decodeList (decodePair decodeTy (decodeTag "ownership" ownershipFromCode)) r1) $ \(ps, r2) =>
   bindE (decodeTy r2) $ \(rt, r3) =>
   bindE (decodeNat r3) $ \(root, r4) =>
   bindE (decodeList decodeNode r4) $ \(nds, r5) =>
   bindE (decodeList decodeRegion r5) $ \(rgs, r6) =>
-  case r6 of
-    [] => Right (MkFnGraph nm ps rt root nds rgs)
+  Right (MkFnGraph nm ps rt root nds rgs, r6)
+
+public export
+encodeFn : FnGraph -> List Bits8
+encodeFn fg = uirMagic ++ encodeFnBody fg
+
+public export
+decodeFn : List Bits8 -> Either String FnGraph
+decodeFn (0x55 :: 0x49 :: 0x52 :: 0x01 :: rest) =
+  bindE (decodeFnBody rest) $ \(fg, trailing) =>
+  case trailing of
+    [] => Right fg
     _  => Left "trailing bytes after FnGraph"
 decodeFn _ = Left "bad UIR magic header"
+
+||| Canonical module-level `.uir` binary container (`"UIRM"`, version 1) shared
+||| between `compiler/front/` (Idris 2) and `core/UOp.cpp` (C++26).
+public export
+uirModMagic : List Bits8
+uirModMagic = [0x55, 0x49, 0x52, 0x4D, 0x01]
+
+public export
+record UIRModule where
+  constructor MkUIRModule
+  entryName : String
+  sums      : List (Nat, List (List Ty))
+  fns       : List FnGraph
+
+public export
+Eq UIRModule where
+  a == b = a.entryName == b.entryName && a.sums == b.sums && a.fns == b.fns
+
+public export
+encodeSumDecl : (Nat, List (List Ty)) -> List Bits8
+encodeSumDecl = encodePair encodeNat (encodeList (encodeList encodeTy))
+
+public export
+decodeSumDecl : List Bits8 -> Either String ((Nat, List (List Ty)), List Bits8)
+decodeSumDecl = decodePair decodeNat (decodeList (decodeList decodeTy))
+
+public export
+encodeModule : UIRModule -> List Bits8
+encodeModule m =
+     uirModMagic
+  ++ encodeString m.entryName
+  ++ encodeList encodeSumDecl m.sums
+  ++ encodeList encodeFnBody m.fns
+
+public export
+decodeModule : List Bits8 -> Either String UIRModule
+decodeModule (0x55 :: 0x49 :: 0x52 :: 0x4D :: 0x01 :: rest) =
+  bindE (decodeString rest) $ \(entry, r1) =>
+  bindE (decodeList decodeSumDecl r1) $ \(sums, r2) =>
+  bindE (decodeList decodeFnBody r2) $ \(fns, trailing) =>
+  case trailing of
+    [] => Right (MkUIRModule entry sums fns)
+    _  => Left "trailing bytes after UIRModule"
+decodeModule _ = Left "bad UIRM magic header"
