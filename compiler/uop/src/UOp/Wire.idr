@@ -6,8 +6,11 @@
 ||| and C++ (`core/`), with total encoder/decoder pairs for every IR entity.
 module UOp.Wire
 
+import Control.WellFounded
 import Data.Bits
+import Data.DPair
 import Data.List
+import Data.Nat
 import Data.String
 import UOp.Arena
 import UOp.Bits
@@ -115,19 +118,46 @@ encodeNat n = go 1024 (cast {to = Integer} n)
           hi = x `div` 128
       in if hi == 0 then [lo] else (lo .|. 0x80) :: go k hi
 
+decodeNatGo : Integer -> Integer -> List Bits8 -> Either String (Nat, List Bits8)
+decodeNatGo _ _ [] = Left "unexpected EOF reading uleb128"
+decodeNatGo mul acc (b :: bs) =
+  let lo : Integer = cast (b .&. 0x7F)
+      acc' = acc + lo * mul
+  in if (b .&. 0x80) == 0
+       then Right (cast acc', bs)
+       else decodeNatGo (mul * 128) acc' bs
+
+decodeNatGoLe : (mul, acc : Integer) -> (bs : List Bits8) -> (n : Nat) -> (r : List Bits8) ->
+                decodeNatGo mul acc bs = Right (n, r) -> LTE (length r) (length bs)
+decodeNatGoLe _ _ [] _ _ prf = absurd prf
+decodeNatGoLe mul acc (b :: bs) n r prf with ((b .&. 0x80) == 0)
+  _ | True  = case prf of Refl => lteSuccRight reflexive
+  _ | False = lteSuccRight (decodeNatGoLe (mul * 128) (acc + cast (b .&. 0x7F) * mul) bs n r prf)
+
 ||| Fuel-free structurally recursive unsigned LEB128 decoder over `List Bits8`.
 export
 decodeNat : List Bits8 -> Either String (Nat, List Bits8)
-decodeNat = go 1 0
-  where
-    go : Integer -> Integer -> List Bits8 -> Either String (Nat, List Bits8)
-    go _ _ [] = Left "unexpected EOF reading uleb128"
-    go mul acc (b :: bs) =
-      let lo : Integer = cast (b .&. 0x7F)
-          acc' = acc + lo * mul
-      in if (b .&. 0x80) == 0
-           then Right (cast acc', bs)
-           else go (mul * 128) acc' bs
+decodeNat = decodeNatGo 1 0
+
+||| Soundness witness: `decodeNat` never lengthens the remaining byte stream.
+export
+decodeNatLe : (bs : List Bits8) -> (n : Nat) -> (r : List Bits8) ->
+              decodeNat bs = Right (n, r) -> LTE (length r) (length bs)
+decodeNatLe = decodeNatGoLe 1 0
+
+public export
+decodeNatBoundAux : (bs : List Bits8) -> (res : Either String (Nat, List Bits8)) ->
+                    (0 eq : decodeNat bs = res) ->
+                    Either String (Nat, Subset (List Bits8) (\r => LTE (length r) (length bs)))
+decodeNatBoundAux _  (Left err)     _  = Left err
+decodeNatBoundAux bs (Right (n, r)) eq = Right (n, Element r (decodeNatLe bs n r eq))
+
+||| `decodeNat` paired with its erased non-increasing length witness so nested
+||| decoders recurse by well-founded induction on `SizeAccessible` with zero fuel.
+public export
+decodeNatBound : (bs : List Bits8) ->
+                 Either String (Nat, Subset (List Bits8) (\r => LTE (length r) (length bs)))
+decodeNatBound bs = decodeNatBoundAux bs (decodeNat bs) Refl
 
 export
 encodeInteger : Integer -> List Bits8
@@ -265,62 +295,91 @@ encodeTy TBF16         = [23]
 encodeTyElems []        = []
 encodeTyElems (t :: ts) = encodeTy t ++ encodeTyElems ts
 
+||| Fuel-free well-founded `Ty` decoder consuming strictly >= 1 byte per `Ty`.
+||| Both `SizeAccessible` and `Subset`'s proof are quantity-0 (erased at runtime),
+||| so decoding a `Ty` is O(|encoded Ty|) without ever scanning the remaining stream.
 public export
-decodeTyBounded : Nat -> List Bits8 -> Either String (Ty, List Bits8)
+decodeTyAcc : (bs : List Bits8) -> (0 _ : SizeAccessible bs) ->
+              Either String (Ty, Subset (List Bits8) (\r => LT (length r) (length bs)))
 public export
-decodeTyListBounded : Nat -> Nat -> List Bits8 -> Either String (List Ty, List Bits8)
+decodeTyListAcc : (n : Nat) -> (bs : List Bits8) -> (0 _ : SizeAccessible bs) ->
+                  Either String (List Ty, Subset (List Bits8) (\r => LTE (length r) (length bs)))
 
-decodeTyBounded Z _ = Left "type nesting bound exceeded"
-decodeTyBounded (S k) bs =
-  bindE (decodeByte bs) $ \(tag, rest) =>
+decodeTyAcc [] _ = Left "unexpected EOF reading byte"
+decodeTyAcc (tag :: rest) (Access rec) =
   case tag of
-    0 => Right (TUnit, rest)
-    1 => Right (TBool, rest)
+    0 => Right (TUnit, Element rest (LTESucc reflexive))
+    1 => Right (TBool, Element rest (LTESucc reflexive))
     2 =>
-      bindE (decodeTag "width" widthFromCode rest) $ \(w, r1) =>
-      bindE (decodeTag "signed" signedFromCode r1) $ \(s, r2) =>
-      Right (TInt w s, r2)
-    3 => Right (TF64, rest)
-    4 => Right (TChar, rest)
-    5 => Right (TBig, rest)
-    6 => Right (TStr, rest)
-    7 => Right (TBuilder, rest)
-    8 => Right (THandle, rest)
-    9 => bindE (decodeNat rest) $ \(sid, r1) => Right (TSum sid, r1)
+      case rest of
+        [] => Left "unexpected EOF reading byte"
+        (b1 :: r1) =>
+          case widthFromCode b1 of
+            Nothing => Left ("invalid width code " ++ show b1)
+            Just w =>
+              case r1 of
+                [] => Left "unexpected EOF reading byte"
+                (b2 :: r2) =>
+                  case signedFromCode b2 of
+                    Nothing => Left ("invalid signed code " ++ show b2)
+                    Just s => Right (TInt w s, Element r2 (LTESucc (lteSuccRight (lteSuccRight reflexive))))
+    3 => Right (TF64, Element rest (LTESucc reflexive))
+    4 => Right (TChar, Element rest (LTESucc reflexive))
+    5 => Right (TBig, Element rest (LTESucc reflexive))
+    6 => Right (TStr, Element rest (LTESucc reflexive))
+    7 => Right (TBuilder, Element rest (LTESucc reflexive))
+    8 => Right (THandle, Element rest (LTESucc reflexive))
+    9 =>
+      bindE (decodeNatBound rest) $ \(sid, Element r1 q) =>
+      Right (TSum sid, Element r1 (LTESucc q))
     10 =>
-      bindE (decodeNat rest) $ \(n, r1) =>
-      bindE (decodeTyListBounded k n r1) $ \(ts, r2) =>
-      Right (TProd ts, r2)
+      bindE (decodeNatBound rest) $ \(n, Element r1 q) =>
+      bindE (decodeTyListAcc n r1 (rec r1 (LTESucc q))) $ \(ts, Element r2 q2) =>
+      Right (TProd ts, Element r2 (LTESucc (transitive q2 q)))
     11 =>
-      bindE (decodeNat rest) $ \(rk, r1) =>
-      bindE (decodeTyBounded k r1) $ \(el, r2) =>
-      Right (TArray rk el, r2)
+      bindE (decodeNatBound rest) $ \(rk, Element r1 q) =>
+      bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
+      Right (TArray rk el, Element r2 (transitive p2 (lteSuccRight q)))
     12 =>
-      bindE (decodeNat rest) $ \(rk, r1) =>
-      bindE (decodeTyBounded k r1) $ \(el, r2) =>
-      Right (TLArray rk el, r2)
-    13 => Right (TBuffer, rest)
-    14 => bindE (decodeTyBounded k rest) $ \(el, r1) => Right (TIORef el, r1)
-    15 => bindE (decodeTyBounded k rest) $ \(el, r1) => Right (TIOArray el, r1)
-    16 => bindE (decodeNat rest) $ \(cid, r1) => Right (TClosure cid, r1)
-    17 => bindE (decodeTyBounded k rest) $ \(el, r1) => Right (TMemo el, r1)
-    18 => bindE (decodeTyBounded k rest) $ \(el, r1) => Right (THolePtr el, r1)
-    19 => Right (TReuseTok, rest)
-    20 => bindE (decodeNat rest) $ \(fid, r1) => Right (TForeign fid, r1)
-    21 => Right (TF32, rest)
-    22 => Right (TF16, rest)
-    23 => Right (TBF16, rest)
+      bindE (decodeNatBound rest) $ \(rk, Element r1 q) =>
+      bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
+      Right (TLArray rk el, Element r2 (transitive p2 (lteSuccRight q)))
+    13 => Right (TBuffer, Element rest (LTESucc reflexive))
+    14 =>
+      bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
+      Right (TIORef el, Element r1 (lteSuccRight p1))
+    15 =>
+      bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
+      Right (TIOArray el, Element r1 (lteSuccRight p1))
+    16 =>
+      bindE (decodeNatBound rest) $ \(cid, Element r1 q) =>
+      Right (TClosure cid, Element r1 (LTESucc q))
+    17 =>
+      bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
+      Right (TMemo el, Element r1 (lteSuccRight p1))
+    18 =>
+      bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
+      Right (THolePtr el, Element r1 (lteSuccRight p1))
+    19 => Right (TReuseTok, Element rest (LTESucc reflexive))
+    20 =>
+      bindE (decodeNatBound rest) $ \(fid, Element r1 q) =>
+      Right (TForeign fid, Element r1 (LTESucc q))
+    21 => Right (TF32, Element rest (LTESucc reflexive))
+    22 => Right (TF16, Element rest (LTESucc reflexive))
+    23 => Right (TBF16, Element rest (LTESucc reflexive))
     _  => Left ("unknown Ty tag " ++ show tag)
 
-decodeTyListBounded _ Z rest = Right ([], rest)
-decodeTyListBounded k (S n) rest =
-  bindE (decodeTyBounded k rest) $ \(t, r1) =>
-  bindE (decodeTyListBounded k n r1) $ \(ts, r2) =>
-  Right (t :: ts, r2)
+decodeTyListAcc Z bs _ = Right ([], Element bs reflexive)
+decodeTyListAcc (S n) bs (Access rec) =
+  bindE (decodeTyAcc bs (Access rec)) $ \(t, Element r1 p1) =>
+  bindE (decodeTyListAcc n r1 (rec r1 p1)) $ \(ts, Element r2 q2) =>
+  Right (t :: ts, Element r2 (transitive q2 (lteSuccLeft p1)))
 
 public export
 decodeTy : List Bits8 -> Either String (Ty, List Bits8)
-decodeTy bs = decodeTyBounded (S (length bs)) bs
+decodeTy bs =
+  bindE (decodeTyAcc bs (sizeAccessible bs)) $ \(t, Element r _) =>
+  Right (t, r)
 
 -- Loc, ConstVal, HoleKind, ArgPayload
 

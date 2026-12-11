@@ -7,6 +7,9 @@ module UOp.Arena
 
 import Data.Bits
 import Data.List
+import Data.Maybe
+import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Data.Vect
 import UOp.Bits
 import UOp.Effects
@@ -794,46 +797,82 @@ checkAll f (x :: xs) = case f x of
   Left err => Left err
   Right () => checkAll f xs
 
-checkUniqueBy : Eq k => (k -> VerifyError) -> List k -> List k -> Either VerifyError ()
-checkUniqueBy _ _ [] = Right ()
-checkUniqueBy mkErr seen (x :: xs) =
-  if elem x seen then Left (mkErr x) else checkUniqueBy mkErr (x :: seen) xs
+buildNodeMap : List UOpNode -> SM.SortedMap UOpId UOpNode -> Either VerifyError (SM.SortedMap UOpId UOpNode)
+buildNodeMap [] acc = Right acc
+buildNodeMap (nd :: ns) acc =
+  case SM.lookup nd.nodeId acc of
+    Just _  => Left (ErrDuplicateNodeId nd.nodeId)
+    Nothing => buildNodeMap ns (SM.insert nd.nodeId nd acc)
 
-||| Check that region `r` reaches `root` cleanly with no cycles (bounded by `rgns` length).
-checkReachesRoot : List RegionNode -> RegionId -> RegionId -> Either VerifyError ()
-checkReachesRoot rgns root start = go rgns [] start
+buildRgnMap : List RegionNode -> SM.SortedMap RegionId RegionNode -> Either VerifyError (SM.SortedMap RegionId RegionNode)
+buildRgnMap [] acc = Right acc
+buildRgnMap (rn :: rs) acc =
+  case SM.lookup rn.rgnId acc of
+    Just _  => Left (ErrDuplicateRegionId rn.rgnId)
+    Nothing => buildRgnMap rs (SM.insert rn.rgnId rn acc)
+
+buildStmtSet : List RegionNode -> SS.SortedSet UOpId -> Either VerifyError (SS.SortedSet UOpId)
+buildStmtSet [] acc = Right acc
+buildStmtSet (rn :: rs) acc = do
+  acc1 <- addList rn.stmts acc
+  buildStmtSet rs acc1
   where
-    go : List RegionNode -> List RegionId -> RegionId -> Either VerifyError ()
-    go _ seen cur =
-      if elem cur seen then Left (ErrCyclicRegionTree cur)
-      else if cur == root then Right ()
-      else case lookupRegion cur rgns of
-        Nothing => Left (ErrMissingRegion cur)
+    addList : List UOpId -> SS.SortedSet UOpId -> Either VerifyError (SS.SortedSet UOpId)
+    addList [] s = Right s
+    addList (u :: us) s =
+      if SS.contains u s
+        then Left (ErrDuplicateEffectfulStmt u)
+        else addList us (SS.insert u s)
+
+buildPosMap : Nat -> List UOpId -> SM.SortedMap UOpId Nat -> SM.SortedMap UOpId Nat
+buildPosMap _ [] acc = acc
+buildPosMap idx (u :: us) acc = buildPosMap (S idx) us (SM.insert u idx acc)
+
+dominatesMap : SM.SortedMap RegionId RegionNode -> Nat -> RegionId -> RegionId -> Bool
+dominatesMap rgnMap maxDepth anc cur =
+  if cur == anc then True else go maxDepth cur
+  where
+    go : Nat -> RegionId -> Bool
+    go Z r = r == anc
+    go (S k) r =
+      if r == anc then True
+      else case SM.lookup r rgnMap of
+        Nothing => False
         Just rn => case rn.parent of
-          Nothing => Left (ErrOrphanRegion cur)
-          Just p  => case rgns of
-            [] => Left (ErrOrphanRegion cur)
-            _  => goStep (length rgns) (cur :: seen) p
-      where
-        goStep : Nat -> List RegionId -> RegionId -> Either VerifyError ()
-        goStep Z _ c = Left (ErrCyclicRegionTree c)
-        goStep (S k) vis c =
-          if elem c vis then Left (ErrCyclicRegionTree c)
-          else if c == root then Right ()
-          else case lookupRegion c rgns of
-            Nothing => Left (ErrMissingRegion c)
-            Just rn => case rn.parent of
-              Nothing => Left (ErrOrphanRegion c)
-              Just p  => goStep k (c :: vis) p
+          Nothing => False
+          Just p  => go k p
 
-indexInList : Eq a => a -> List a -> Maybe Nat
-indexInList _ [] = Nothing
-indexInList x (y :: ys) = if x == y then Just 0 else map S (indexInList x ys)
+||| Check that every region reaches `root` cleanly with no cycles or orphans in O(R log R).
+checkAllReachesRoot : SM.SortedMap RegionId RegionNode -> Nat -> RegionId ->
+                      List RegionNode -> Either VerifyError ()
+checkAllReachesRoot rgnMap rgnCount root rgns = goAll (SS.insert root SS.empty) rgns
+  where
+    walk : Nat -> SS.SortedSet RegionId -> SS.SortedSet RegionId -> RegionId ->
+           Either VerifyError (SS.SortedSet RegionId)
+    walk Z _ _ c = Left (ErrCyclicRegionTree c)
+    walk (S k) verified seen c =
+      if SS.contains c verified then Right (SS.union verified seen)
+      else if SS.contains c seen then Left (ErrCyclicRegionTree c)
+      else case SM.lookup c rgnMap of
+        Nothing => Left (ErrMissingRegion c)
+        Just rn => case rn.parent of
+          Nothing => Left (ErrOrphanRegion c)
+          Just p  => walk k verified (SS.insert c seen) p
 
-checkNoDupKeys : UOpId -> List Integer -> List Integer -> Either VerifyError ()
+    goAll : SS.SortedSet RegionId -> List RegionNode -> Either VerifyError ()
+    goAll _ [] = Right ()
+    goAll verified (rn :: rest) = do
+      verified1 <- walk (S rgnCount) verified SS.empty rn.rgnId
+      goAll verified1 rest
+
+checkNoDupKeys : UOpId -> SS.SortedSet Integer -> List Integer -> Either VerifyError ()
 checkNoDupKeys _ _ [] = Right ()
 checkNoDupKeys u seen (k :: ks) =
-  if elem k seen then Left (ErrDuplicateSwitchKey u k) else checkNoDupKeys u (k :: seen) ks
+  if SS.contains k seen then Left (ErrDuplicateSwitchKey u k)
+  else checkNoDupKeys u (SS.insert k seen) ks
+
+lookupExtSymFast : Nat -> Maybe ExtSym
+lookupExtSymFast sid = map builtinExtSym (symFromId sid)
 
 countZeroBits : Bits64 -> Nat -> Nat -> Nat
 countZeroBits _ _ Z = 0
@@ -875,78 +914,86 @@ record VerifiedFn where
 public export
 verifyFn : Phase -> TypeEnv -> List FnSig -> FnGraph -> Either VerifyError VerifiedFn
 verifyFn ph tenv sigs fg = do
-  -- 1. Root region must exist with parent = Nothing and kind = RgnFnBody
-  case lookupRegion fg.root fg.regions of
+  -- 1. Parse flat arenas into O(log N) maps once while checking unique IDs
+  rgnMap  <- buildRgnMap fg.regions SM.empty
+  -- Root region must exist with parent = Nothing and kind = RgnFnBody
+  case SM.lookup fg.root rgnMap of
     Nothing => Left (ErrMissingRegion fg.root)
     Just rootRn =>
       if rootRn.parent == Nothing && rootRn.kind == RgnFnBody
         then Right ()
         else Left (ErrBadRootRegion fg.root)
-  -- 2. Unique node IDs and unique region IDs
-  checkUniqueBy ErrDuplicateNodeId [] (map (.nodeId) fg.nodes)
-  checkUniqueBy ErrDuplicateRegionId [] (map (.rgnId) fg.regions)
-  -- 3. Every region reaches root with zero cycles and zero orphans
-  checkAll (\rn => checkReachesRoot fg.regions fg.root rn.rgnId) fg.regions
-  -- 4. Unique statements across all regions + every RoleStmt scheduled
-  let allStmtIds = concatMap (.stmts) fg.regions
-  checkUniqueBy ErrDuplicateEffectfulStmt [] allStmtIds
-  -- 5. Pure DAG acyclicity check (3-color DFS threading visited set -> O(|V|+|E|))
-  _ <- checkAllPure (length fg.nodes) [] fg.nodes
-  -- 6. Check every node (phase, scheduling, types, dominance, isolation, children)
-  checkAll (checkNode allStmtIds) fg.nodes
-  -- 7. Check every region (params, stmts causal order, terminator, jumps)
-  checkAll checkRegion fg.regions
+  nodeMap <- buildNodeMap fg.nodes SM.empty
+  let rgnCount = length fg.regions
+  let nodeCount = length fg.nodes
+  -- 2. Every region reaches root with zero cycles and zero orphans
+  checkAllReachesRoot rgnMap rgnCount fg.root fg.regions
+  -- 3. Unique statements across all regions + every RoleStmt scheduled
+  stmtSet <- buildStmtSet fg.regions SS.empty
+  -- 4. Pure DAG acyclicity check (3-color DFS threading visited SortedSet -> O((|V|+|E|) log |V|))
+  _ <- checkAllPure nodeMap (S nodeCount) SS.empty fg.nodes
+  -- 5. Check every node (phase, scheduling, types, dominance, isolation, children)
+  checkAll (checkNode nodeMap rgnMap rgnCount stmtSet) fg.nodes
+  -- 6. Check every region (params, stmts causal order, terminator, jumps)
+  checkAll (checkRegion nodeMap rgnMap rgnCount) fg.regions
   Right (MkVerifiedFn ph fg)
   where
     mutual
-      checkPureAcyclic : Nat -> List UOpId -> List UOpId -> UOpId -> Either VerifyError (List UOpId)
-      checkPureAcyclic Z _ _ u = Left (ErrCyclicPureDag u)
-      checkPureAcyclic (S k) stack done u =
-        if elem u done then Right done
-        else if elem u stack then Left (ErrCyclicPureDag u)
-        else case lookupNode u fg.nodes of
+      checkPureAcyclic : SM.SortedMap UOpId UOpNode -> Nat ->
+                         SS.SortedSet UOpId -> SS.SortedSet UOpId -> UOpId ->
+                         Either VerifyError (SS.SortedSet UOpId)
+      checkPureAcyclic _ Z _ _ u = Left (ErrCyclicPureDag u)
+      checkPureAcyclic nodeMap (S k) stack done u =
+        if SS.contains u done then Right done
+        else if SS.contains u stack then Left (ErrCyclicPureDag u)
+        else case SM.lookup u nodeMap of
           Nothing => Left (ErrMissingNode u)
           Just nd =>
-            if opRole nd.op /= RolePure then Right (u :: done)
+            if opRole nd.op /= RolePure then Right (SS.insert u done)
             else do
-              done' <- checkPureList k (u :: stack) done nd.src
-              Right (u :: done')
+              done' <- checkPureList nodeMap k (SS.insert u stack) done nd.src
+              Right (SS.insert u done')
 
-      checkPureList : Nat -> List UOpId -> List UOpId -> List UOpId -> Either VerifyError (List UOpId)
-      checkPureList _ _ done [] = Right done
-      checkPureList k stack done (u :: us) = do
-        done1 <- checkPureAcyclic k stack done u
-        checkPureList k stack done1 us
+      checkPureList : SM.SortedMap UOpId UOpNode -> Nat ->
+                      SS.SortedSet UOpId -> SS.SortedSet UOpId -> List UOpId ->
+                      Either VerifyError (SS.SortedSet UOpId)
+      checkPureList _ _ _ done [] = Right done
+      checkPureList nodeMap k stack done (u :: us) = do
+        done1 <- checkPureAcyclic nodeMap k stack done u
+        checkPureList nodeMap k stack done1 us
 
-      checkAllPure : Nat -> List UOpId -> List UOpNode -> Either VerifyError (List UOpId)
-      checkAllPure _ done [] = Right done
-      checkAllPure k done (nd :: ns) =
-        if opRole nd.op /= RolePure then checkAllPure k done ns
+      checkAllPure : SM.SortedMap UOpId UOpNode -> Nat ->
+                     SS.SortedSet UOpId -> List UOpNode ->
+                     Either VerifyError (SS.SortedSet UOpId)
+      checkAllPure _ _ done [] = Right done
+      checkAllPure nodeMap k done (nd :: ns) =
+        if opRole nd.op /= RolePure then checkAllPure nodeMap k done ns
         else do
-          done1 <- checkPureAcyclic k [] done nd.nodeId
-          checkAllPure k done1 ns
+          done1 <- checkPureAcyclic nodeMap k SS.empty done nd.nodeId
+          checkAllPure nodeMap k done1 ns
 
-    checkChild : RegionId -> RegionKind -> RegionId -> Either VerifyError ()
-    checkChild parentR expectedKind childR =
-      case lookupRegion childR fg.regions of
+    checkChild : SM.SortedMap RegionId RegionNode -> RegionId -> RegionKind -> RegionId -> Either VerifyError ()
+    checkChild rgnMap parentR expectedKind childR =
+      case SM.lookup childR rgnMap of
         Nothing => Left (ErrMissingRegion childR)
         Just rn =>
           if rn.parent == Just parentR && rn.kind == expectedKind
             then Right ()
             else Left (ErrBadChildRegion parentR childR)
 
-    srcTys : List UOpId -> Either VerifyError (List Ty)
-    srcTys [] = Right []
-    srcTys (u :: us) = do
-      nd <- case lookupNode u fg.nodes of
+    srcTys : SM.SortedMap UOpId UOpNode -> List UOpId -> Either VerifyError (List Ty)
+    srcTys _ [] = Right []
+    srcTys nodeMap (u :: us) = do
+      nd <- case SM.lookup u nodeMap of
               Nothing => Left (ErrMissingNode u)
               Just n  => Right n
-      rest <- srcTys us
+      rest <- srcTys nodeMap us
       Right (nd.ty :: rest)
 
-    checkNodeTypes : UOpNode -> Either VerifyError ()
-    checkNodeTypes nd = do
-      tys <- srcTys nd.src
+    checkNodeTypes : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+                     UOpNode -> Either VerifyError ()
+    checkNodeTypes nodeMap rgnMap nd = do
+      tys <- srcTys nodeMap nd.src
       case (nd.op, nd.arg) of
         (OpConst, ArgConst c) =>
           if isNil tys && nd.ty == constTy c then Right ()
@@ -969,22 +1016,22 @@ verifyFn ph tenv sigs fg = do
         (OpGuard, ArgGuard gk _ _) =>
           if guardTypesOk gk tys nd.ty then Right ()
           else Left (ErrTypeMismatch nd.nodeId ("bad guard types for " ++ show gk))
-        (OpJoin, ArgRegion jr) => checkChild nd.home RgnJoin jr
-        (OpLoop, ArgRegion lr) => checkChild nd.home RgnLoop lr
+        (OpJoin, ArgRegion jr) => checkChild rgnMap nd.home RgnJoin jr
+        (OpLoop, ArgRegion lr) => checkChild rgnMap nd.home RgnLoop lr
         (OpSwitch, ArgSwitch arms defR) => do
           case tys of
             [st] => if isScrutTyBool st then Right ()
                     else Left (ErrTypeMismatch nd.nodeId "switch scrutinee must be int/bool/char")
             _ => Left (ErrTypeMismatch nd.nodeId "switch expects 1 scrutinee")
-          checkNoDupKeys nd.nodeId [] (map Builtin.fst arms)
-          checkAll (\(_, ar) => checkChild nd.home RgnSwitchArm ar) arms
-          checkChild nd.home RgnSwitchArm defR
+          checkNoDupKeys nd.nodeId SS.empty (map Builtin.fst arms)
+          checkAll (\(_, ar) => checkChild rgnMap nd.home RgnSwitchArm ar) arms
+          checkChild rgnMap nd.home RgnSwitchArm defR
         (OpWait, ArgWait resR canR) => do
           case tys of
             [THandle] => Right ()
             _ => Left (ErrTypeMismatch nd.nodeId "wait expects handle")
-          checkChild nd.home RgnWaitResume resR
-          checkChild nd.home RgnWaitCancel canR
+          checkChild rgnMap nd.home RgnWaitResume resR
+          checkChild rgnMap nd.home RgnWaitCancel canR
         (OpCon, ArgCon sid cid hmask) =>
           case lookupCtorFields tenv sid cid of
             Nothing => Left (ErrTypeMismatch nd.nodeId "unknown sum/ctor in con")
@@ -1003,19 +1050,19 @@ verifyFn ph tenv sigs fg = do
             [TSum _] => if nd.ty == TInt W32 Unsigned then Right ()
                         else Left (ErrTypeMismatch nd.nodeId "tag must return u32")
             _ => Left (ErrTypeMismatch nd.nodeId "tag expects sum")
-        (OpLambda, ArgLambda _ lamR) => checkChild nd.home RgnLambda lamR
+        (OpLambda, ArgLambda _ lamR) => checkChild rgnMap nd.home RgnLambda lamR
         (OpApply, ArgNone) =>
           case tys of
             (TClosure _ :: _) => Right ()
             _ => Left (ErrTypeMismatch nd.nodeId "apply expects closure")
-        (OpMemoDelay, ArgMemoDelay _ memoR) => checkChild nd.home RgnMemo memoR
+        (OpMemoDelay, ArgMemoDelay _ memoR) => checkChild rgnMap nd.home RgnMemo memoR
         (OpMemoForce, ArgMemoForce _ _) =>
           case tys of
             [TMemo a] => if nd.ty == a then Right ()
                          else Left (ErrTypeMismatch nd.nodeId "memo_force return mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "memo_force expects memo")
         (OpArrayBuild, ArgArrayBuild rk bR) => do
-          checkChild nd.home RgnArrayBody bR
+          checkChild rgnMap nd.home RgnArrayBody bR
           case nd.ty of
             TArray rk' _ =>
               if rk == rk' && length tys == rk && all (== TInt W64 Signed) tys then Right ()
@@ -1035,12 +1082,12 @@ verifyFn ph tenv sigs fg = do
                 else Left (ErrTypeMismatch nd.nodeId "array_view rank/stride mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "array_view type mismatch")
         (OpRange, ArgRange _ bR) => do
-          checkChild nd.home RgnRangeBody bR
+          checkChild rgnMap nd.home RgnRangeBody bR
           if tys == [TInt W64 Signed]
             then Right ()
             else Left (ErrTypeMismatch nd.nodeId "range expects i64 extent")
         (OpReduce, ArgReduce _ bR) => do
-          checkChild nd.home RgnReduceBody bR
+          checkChild rgnMap nd.home RgnReduceBody bR
           case tys of
             [TInt W64 Signed, accT] => if nd.ty == accT then Right ()
                                        else Left (ErrTypeMismatch nd.nodeId "reduce acc type mismatch")
@@ -1078,7 +1125,7 @@ verifyFn ph tenv sigs fg = do
             [TIOArray _, TInt W64 Signed, TInt W64 Signed]  => Right ()
             _ => Left (ErrTypeMismatch nd.nodeId "swap expects (larr/ioarr, i64, i64)")
         (OpArrayUpdate, ArgArrayUpdate uR) => do
-          checkChild nd.home RgnUpdateBody uR
+          checkChild rgnMap nd.home RgnUpdateBody uR
           case tys of
             [TLArray 1 _, TInt W64 Signed] => Right ()
             _ => Left (ErrTypeMismatch nd.nodeId "array_update expects (larr, i64)")
@@ -1145,7 +1192,7 @@ verifyFn ph tenv sigs fg = do
               if tys == map Builtin.fst sig.params && sig.retTy == fg.retTy then Right ()
               else Left (ErrTypeMismatch nd.nodeId ("tail_call @" ++ nm ++ " signature mismatch"))
         (OpExtCall, ArgExtSym sid _) =>
-          case lookupExtSym sid coreExtSyms of
+          case lookupExtSymFast sid of
             Nothing => Right ()
             Just sym =>
               let matchTy : Ty -> Ty -> Bool
@@ -1169,8 +1216,9 @@ verifyFn ph tenv sigs fg = do
         (OpUnreachable, ArgUnreachable False) => Left (ErrUntrustedUnreachable nd.nodeId)
         _ => Left (ErrTypeMismatch nd.nodeId ("mismatched arg payload for " ++ show nd.op))
 
-    checkNode : List UOpId -> UOpNode -> Either VerifyError ()
-    checkNode stmtIds nd = do
+    checkNode : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+                Nat -> SS.SortedSet UOpId -> UOpNode -> Either VerifyError ()
+    checkNode nodeMap rgnMap rgnCount stmtSet nd = do
       if not (allowedInPhase ph nd.op)
         then Left (ErrPhaseViolation ph nd.op nd.nodeId)
         else Right ()
@@ -1178,95 +1226,96 @@ verifyFn ph tenv sigs fg = do
       -- (except pure hash-consed ext_calls).
       let isPureExt = case (nd.op, nd.arg) of
             (OpExtCall, ArgExtSym sid _) =>
-              case lookupExtSym sid coreExtSyms of
+              case lookupExtSymFast sid of
                 Just sym => extCanHashCons sym
                 Nothing  => False
             _ => False
-      if opRole nd.op == RoleStmt && not isPureExt && not (elem nd.nodeId stmtIds)
+      if opRole nd.op == RoleStmt && not isPureExt && not (SS.contains nd.nodeId stmtSet)
         then Left (ErrFloatingStmt nd.op nd.nodeId)
         else Right ()
       case nd.arg of
         ArgUnreachable False => Left (ErrUntrustedUnreachable nd.nodeId)
         _ => Right ()
-      homeRn <- case lookupRegion nd.home fg.regions of
+      homeRn <- case SM.lookup nd.home rgnMap of
                   Nothing => Left (ErrMissingRegion nd.home)
                   Just rn => Right rn
-      checkAll (\s => case lookupNode s fg.nodes of
+      checkAll (\s => case SM.lookup s nodeMap of
                         Nothing => Left (ErrMissingNode s)
                         Just sn => do
                           if isIsolatedKind homeRn.kind && sn.home /= nd.home
                             then Left (ErrIsolationBreach nd.home s)
                             else Right ()
-                          if dominates fg.regions sn.home nd.home
+                          if dominatesMap rgnMap rgnCount sn.home nd.home
                             then Right ()
                             else Left (ErrOperandNotDominating s sn.home nd.home))
                nd.src
-      checkNodeTypes nd
+      checkNodeTypes nodeMap rgnMap nd
 
-    checkJump : RegionId -> List UOpId -> RegionId -> Either VerifyError ()
-    checkJump fromR argIds toR =
-      case lookupRegion toR fg.regions of
+    checkJump : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+                Nat -> RegionId -> List UOpId -> RegionId -> Either VerifyError ()
+    checkJump nodeMap rgnMap rgnCount fromR argIds toR =
+      case SM.lookup toR rgnMap of
         Nothing => Left (ErrMissingRegion toR)
         Just target => do
           case target.kind of
             RgnJoin =>
-              if dominates fg.regions toR fromR
+              if dominatesMap rgnMap rgnCount toR fromR
                 then Left (ErrCyclicJoin fromR toR)
                 else Right ()
             RgnLoop =>
-              if dominates fg.regions toR fromR || target.parent == Just fromR
+              if dominatesMap rgnMap rgnCount toR fromR || target.parent == Just fromR
                 then Right ()
                 else Left (ErrBadJumpTarget fromR toR)
             _ => Left (ErrBadJumpTarget fromR toR)
-          argTs <- srcTys argIds
-          parTs <- srcTys target.params
+          argTs <- srcTys nodeMap argIds
+          parTs <- srcTys nodeMap target.params
           if argTs == parTs
             then Right ()
             else Left (ErrJumpArgMismatch fromR toR)
 
-    checkCausalStmts : RegionId -> List UOpId -> List UOpId -> Either VerifyError ()
-    checkCausalStmts _ _ [] = Right ()
-    checkCausalStmts rid allStmts (u :: rest) =
-      case lookupNode u fg.nodes of
+    checkCausalStmts : SM.SortedMap UOpId UOpNode -> RegionId ->
+                       SM.SortedMap UOpId Nat -> Nat -> List UOpId -> Either VerifyError ()
+    checkCausalStmts _ _ _ _ [] = Right ()
+    checkCausalStmts nodeMap rid stmtPos pos (u :: rest) =
+      case SM.lookup u nodeMap of
         Nothing => Left (ErrMissingNode u)
         Just nd => do
           if opRole nd.op == RoleTerm
             then Left (ErrTerminatorInStmts nd.op u)
             else Right ()
-          myPos <- case indexInList u allStmts of
-                     Nothing => Left (ErrMissingNode u)
-                     Just p  => Right p
-          checkAll (\s => checkOperandBefore rid allStmts myPos u s) nd.src
-          checkCausalStmts rid allStmts rest
+          checkAll (\s => checkOperandBefore rid stmtPos pos u s) nd.src
+          checkCausalStmts nodeMap rid stmtPos (S pos) rest
       where
-        checkOperandBefore : RegionId -> List UOpId -> Nat -> UOpId -> UOpId -> Either VerifyError ()
-        checkOperandBefore curR stmtsList pos userId opId =
-          case lookupNode opId fg.nodes of
+        checkOperandBefore : RegionId -> SM.SortedMap UOpId Nat -> Nat -> UOpId -> UOpId -> Either VerifyError ()
+        checkOperandBefore curR posMap usePos userId opId =
+          case SM.lookup opId nodeMap of
             Nothing => Left (ErrMissingNode opId)
             Just sn =>
               if sn.home /= curR then Right ()
-              else case indexInList opId stmtsList of
+              else case SM.lookup opId posMap of
                 Nothing => Right () -- param or pure node
                 Just defPos =>
-                  if defPos < pos then Right ()
+                  if defPos < usePos then Right ()
                   else Left (ErrUseBeforeDef userId opId curR)
 
-    checkRegion : RegionNode -> Either VerifyError ()
-    checkRegion rn = do
+    checkRegion : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+                  Nat -> RegionNode -> Either VerifyError ()
+    checkRegion nodeMap rgnMap rgnCount rn = do
       checkParams 0 rn.params
-      checkCausalStmts rn.rgnId rn.stmts rn.stmts
-      case lookupNode rn.term fg.nodes of
+      let stmtPos = buildPosMap 0 rn.stmts SM.empty
+      checkCausalStmts nodeMap rn.rgnId stmtPos 0 rn.stmts
+      case SM.lookup rn.term nodeMap of
         Nothing => Left (ErrMissingNode rn.term)
         Just tn => do
           if opRole tn.op /= RoleTerm
             then Left (ErrNonTerminatorAsTerm tn.op rn.term)
             else Right ()
           case tn.arg of
-            ArgJump toR => checkJump rn.rgnId tn.src toR
+            ArgJump toR => checkJump nodeMap rgnMap rgnCount rn.rgnId tn.src toR
             _ => Right ()
-          if isFnReturningRgn (S (length fg.regions)) rn.rgnId && tn.op == OpReturn
+          if isFnReturningRgn (S rgnCount) rn.rgnId && tn.op == OpReturn
             then case tn.src of
-              [rv] => case lookupNode rv fg.nodes of
+              [rv] => case SM.lookup rv nodeMap of
                         Just rvNd => if rvNd.ty == fg.retTy then Right ()
                                      else Left (ErrTypeMismatch tn.nodeId "return type != fn retTy")
                         Nothing => Left (ErrMissingNode rv)
@@ -1285,7 +1334,7 @@ verifyFn ph tenv sigs fg = do
         isFnReturningRgn : Nat -> RegionId -> Bool
         isFnReturningRgn Z _ = False
         isFnReturningRgn (S fuel) rid =
-          case lookupRegion rid fg.regions of
+          case SM.lookup rid rgnMap of
             Nothing => False
             Just r  =>
               if isValueSubRgn r.kind then False
@@ -1295,7 +1344,7 @@ verifyFn ph tenv sigs fg = do
         checkParams : Nat -> List UOpId -> Either VerifyError ()
         checkParams _ [] = Right ()
         checkParams idx (p :: ps) =
-          case lookupNode p fg.nodes of
+          case SM.lookup p nodeMap of
             Nothing => Left (ErrMissingNode p)
             Just pn =>
               if pn.op == OpParam && pn.home == rn.rgnId &&
@@ -1344,44 +1393,48 @@ isStrictlyLinearTy _            = False
 
 record OwnState where
   constructor MkOwnState
-  owned    : List (UOpId, Nat)   -- live owned reference count per SSA id
-  borrowed : List UOpId          -- borrowed SSA ids (must never be consumed)
-  filledH  : List UOpId          -- holes statically known filled
+  owned    : SM.SortedMap UOpId Nat   -- live owned reference count per SSA id
+  borrowed : SS.SortedSet UOpId       -- borrowed SSA ids (must never be consumed)
+  filledH  : SS.SortedSet UOpId       -- holes statically known filled
+
+emptyOwnState : OwnState
+emptyOwnState = MkOwnState SM.empty SS.empty SS.empty
+
+OwnKey : Type
+OwnKey = (List (UOpId, Nat), List UOpId, List UOpId)
+
+ownStateKey : OwnState -> OwnKey
+ownStateKey st = (SM.toList st.owned, Prelude.toList st.borrowed, Prelude.toList st.filledH)
 
 addOwn : UOpId -> OwnState -> OwnState
-addOwn u st = { owned := inc u st.owned } st
-  where
-    inc : UOpId -> List (UOpId, Nat) -> List (UOpId, Nat)
-    inc k [] = [(k, 1)]
-    inc k ((k', n) :: rs) = if k == k' then (k, S n) :: rs else (k', n) :: inc k rs
+addOwn u st =
+  let n = case SM.lookup u st.owned of
+            Nothing => 1
+            Just k  => S k
+  in { owned := SM.insert u n st.owned } st
 
-consumeOwn : FnGraph -> UOpId -> OwnState -> Either OwnershipError OwnState
-consumeOwn fg u st =
-  case lookupNode u fg.nodes of
+consumeOwnMap : SM.SortedMap UOpId UOpNode -> UOpId -> OwnState -> Either OwnershipError OwnState
+consumeOwnMap nodeMap u st =
+  case SM.lookup u nodeMap of
     Just nd =>
       if nd.op == OpConst || (nd.op == OpCon && (nd.flags .&. 1) /= 0) then Right st
       else if not (isManagedTy nd.ty) && not (isStrictlyLinearTy nd.ty) then Right st
-      else case dec u st.owned of
-        Just ow' => Right ({ owned := ow' } st)
-        Nothing  =>
-          if elem u st.borrowed then Left (ErrConsumeBorrowed u)
+      else case SM.lookup u st.owned of
+        Just (S Z)     => Right ({ owned := SM.delete u st.owned } st)
+        Just (S (S m)) => Right ({ owned := SM.insert u (S m) st.owned } st)
+        _ =>
+          if SS.contains u st.borrowed then Left (ErrConsumeBorrowed u)
           else Left (ErrUseAfterConsume u)
     Nothing => Right st
-  where
-    dec : UOpId -> List (UOpId, Nat) -> Maybe (List (UOpId, Nat))
-    dec _ [] = Nothing
-    dec k ((k', S Z) :: rs) = if k == k' then Just rs else map ((k', 1) ::) (dec k rs)
-    dec k ((k', S (S m)) :: rs) = if k == k' then Just ((k, S m) :: rs) else map ((k', S (S m)) ::) (dec k rs)
-    dec k ((k', Z) :: rs) = if k == k' then Nothing else map ((k', Z) ::) (dec k rs)
 
-consumeAllOwn : FnGraph -> List UOpId -> OwnState -> Either OwnershipError OwnState
-consumeAllOwn _ [] st = Right st
-consumeAllOwn fg (u :: us) st = do
-  st1 <- consumeOwn fg u st
-  consumeAllOwn fg us st1
+consumeAllOwnMap : SM.SortedMap UOpId UOpNode -> List UOpId -> OwnState -> Either OwnershipError OwnState
+consumeAllOwnMap _ [] st = Right st
+consumeAllOwnMap nodeMap (u :: us) st = do
+  st1 <- consumeOwnMap nodeMap u st
+  consumeAllOwnMap nodeMap us st1
 
 liveOwnedIds : OwnState -> List UOpId
-liveOwnedIds st = map Builtin.fst st.owned
+liveOwnedIds st = SM.keys st.owned
 
 ||| Verify Perceus linear ownership discipline on `PhPostMemory` / `PhPostFrames` graphs.
 ||| Checks that every `Owned` value, `TReuseTok`, `THolePtr`, and `TBuilder` is
@@ -1390,202 +1443,231 @@ public export
 verifyPerceus : Phase -> List FnSig -> FnGraph -> Either OwnershipError ()
 verifyPerceus ph sigs fg =
   if phaseOrd ph < phaseOrd PhPostMemory then Right ()
-  else checkRegionOwn (S (length fg.regions)) fg.root (MkOwnState [] [] [])
+  else do
+    let nodeMap : SM.SortedMap UOpId UOpNode
+        nodeMap = foldr (\n, acc => SM.insert n.nodeId n acc) SM.empty fg.nodes
+    let rgnMap : SM.SortedMap RegionId RegionNode
+        rgnMap = foldr (\r, acc => SM.insert r.rgnId r acc) SM.empty fg.regions
+    _ <- checkRegionOwn nodeMap rgnMap (S (length fg.regions)) fg.root emptyOwnState SM.empty
+    Right ()
   where
-    bindRegionParams : List UOpId -> OwnState -> OwnState
-    bindRegionParams [] st = st
-    bindRegionParams (p :: ps) st =
-      let st1 = case lookupNode p fg.nodes of
+    JoinMemo : Type
+    JoinMemo = SM.SortedMap RegionId (List OwnKey)
+
+    bindRegionParams : SM.SortedMap UOpId UOpNode -> List UOpId -> OwnState -> OwnState
+    bindRegionParams _ [] st = st
+    bindRegionParams nodeMap (p :: ps) st =
+      let st1 = case SM.lookup p nodeMap of
                   Just nd =>
                     case nd.arg of
-                      ArgParamSlot _ Borrow => { borrowed := p :: st.borrowed } st
+                      ArgParamSlot _ Borrow => { borrowed := SS.insert p st.borrowed } st
                       ArgParamSlot _ _ =>
                         if isManagedTy nd.ty || isStrictlyLinearTy nd.ty then addOwn p st else st
                       _ => st
                   Nothing => st
-      in bindRegionParams ps st1
+      in bindRegionParams nodeMap ps st1
 
-    consumeByModes : List (UOpId, OwnershipMode) -> OwnState -> Either OwnershipError OwnState
-    consumeByModes [] st = Right st
-    consumeByModes ((u, Borrow) :: rest) st = consumeByModes rest st
-    consumeByModes ((u, _) :: rest) st = do
-      st1 <- consumeOwn fg u st
-      consumeByModes rest st1
+    consumeByModes : SM.SortedMap UOpId UOpNode -> List (UOpId, OwnershipMode) ->
+                     OwnState -> Either OwnershipError OwnState
+    consumeByModes _ [] st = Right st
+    consumeByModes nodeMap ((_, Borrow) :: rest) st = consumeByModes nodeMap rest st
+    consumeByModes nodeMap ((u, _) :: rest) st = do
+      st1 <- consumeOwnMap nodeMap u st
+      consumeByModes nodeMap rest st1
 
     mutual
-      stepStmt : Nat -> UOpId -> OwnState -> Either OwnershipError OwnState
-      stepStmt fuel uid st =
-        case lookupNode uid fg.nodes of
-          Nothing => Right st
+      stepStmt : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+                 Nat -> UOpId -> OwnState -> JoinMemo ->
+                 Either OwnershipError (OwnState, JoinMemo)
+      stepStmt nodeMap rgnMap fuel uid st memo =
+        case SM.lookup uid nodeMap of
+          Nothing => Right (st, memo)
           Just nd =>
             case nd.op of
               OpDup =>
                 case nd.src of
-                  [v] => case lookupNode v fg.nodes of
+                  [v] => case SM.lookup v nodeMap of
                     Just vnd =>
                       if isStrictlyLinearTy vnd.ty then Left (ErrDupLinearCapability v)
-                      else if isManagedTy vnd.ty then Right (addOwn v st)
-                      else Right st
-                    Nothing => Right st
-                  _ => Right st
+                      else if isManagedTy vnd.ty then Right (addOwn v st, memo)
+                      else Right (st, memo)
+                    Nothing => Right (st, memo)
+                  _ => Right (st, memo)
               OpDrop =>
                 case nd.src of
-                  [v] => consumeOwn fg v st
-                  _ => Right st
+                  [v] => do st1 <- consumeOwnMap nodeMap v st; Right (st1, memo)
+                  _ => Right (st, memo)
               OpReset =>
                 case nd.src of
                   [cell] => do
-                    st1 <- consumeOwn fg cell st
-                    Right (addOwn uid st1)
-                  _ => Right st
+                    st1 <- consumeOwnMap nodeMap cell st
+                    Right (addOwn uid st1, memo)
+                  _ => Right (st, memo)
               OpReuse =>
                 case nd.src of
                   (tok :: fs) => do
-                    st1 <- consumeOwn fg tok st
-                    st2 <- consumeAllOwn fg fs st1
-                    Right (addOwn uid st2)
-                  _ => Right st
+                    st1 <- consumeOwnMap nodeMap tok st
+                    st2 <- consumeAllOwnMap nodeMap fs st1
+                    Right (addOwn uid st2, memo)
+                  _ => Right (st, memo)
               OpCon => do
-                st1 <- consumeAllOwn fg nd.src st
-                Right (if (nd.flags .&. 1) /= 0 then st1 else addOwn uid st1)
+                st1 <- consumeAllOwnMap nodeMap nd.src st
+                Right (if (nd.flags .&. 1) /= 0 then st1 else addOwn uid st1, memo)
               OpHole =>
                 case (nd.arg, nd.src) of
-                  (ArgHole HoleRoot, _) => Right (addOwn uid st)
-                  (ArgHole (HoleField _), _) => Right (addOwn uid st)
+                  (ArgHole HoleRoot, _) => Right (addOwn uid st, memo)
+                  (ArgHole (HoleField _), _) => Right (addOwn uid st, memo)
                   (ArgHole HoleFill, [hp, val]) =>
-                    if elem hp st.filledH then Left (ErrDoubleHoleFillStatic hp)
+                    if SS.contains hp st.filledH then Left (ErrDoubleHoleFillStatic hp)
                     else do
-                      st1 <- consumeOwn fg hp st
-                      st2 <- consumeOwn fg val st1
-                      Right ({ filledH := hp :: st2.filledH } st2)
+                      st1 <- consumeOwnMap nodeMap hp st
+                      st2 <- consumeOwnMap nodeMap val st1
+                      Right ({ filledH := SS.insert hp st2.filledH } st2, memo)
                   (ArgHole HoleTake, [hp]) =>
-                    if not (elem hp st.filledH) then Left (ErrPrematureHoleTake hp)
-                    else Right (if isManagedTy nd.ty then addOwn uid st else st)
-                  _ => Right st
-              OpAlloc => Right (if isManagedTy nd.ty then addOwn uid st else st)
-              OpArrayBuild => Right (addOwn uid st)
+                    if not (SS.contains hp st.filledH) then Left (ErrPrematureHoleTake hp)
+                    else Right (if isManagedTy nd.ty then addOwn uid st else st, memo)
+                  _ => Right (st, memo)
+              OpAlloc => Right (if isManagedTy nd.ty then addOwn uid st else st, memo)
+              OpArrayBuild => Right (addOwn uid st, memo)
               OpArrayUpdate =>
                 case nd.arg of
                   ArgArrayUpdate uR => do
-                    checkRegionOwn fuel uR (MkOwnState [] [] [])
-                    Right st
-                  _ => Right st
+                    memo1 <- checkRegionOwn nodeMap rgnMap fuel uR emptyOwnState memo
+                    Right (st, memo1)
+                  _ => Right (st, memo)
               OpMemoDelay => do
-                st1 <- consumeAllOwn fg nd.src st
-                case nd.arg of
-                  ArgMemoDelay _ mR => checkRegionOwn fuel mR (MkOwnState [] [] [])
-                  _ => Right ()
-                Right (addOwn uid st1)
+                st1 <- consumeAllOwnMap nodeMap nd.src st
+                memo1 <- case nd.arg of
+                  ArgMemoDelay _ mR => checkRegionOwn nodeMap rgnMap fuel mR emptyOwnState memo
+                  _ => Right memo
+                Right (addOwn uid st1, memo1)
               OpMemoForce =>
                 case (nd.arg, nd.src) of
                   (ArgMemoForce MemoConsume _, [m]) => do
-                    st1 <- consumeOwn fg m st
-                    Right (if isManagedTy nd.ty then addOwn uid st1 else st1)
-                  _ => Right (if isManagedTy nd.ty then addOwn uid st else st)
+                    st1 <- consumeOwnMap nodeMap m st
+                    Right (if isManagedTy nd.ty then addOwn uid st1 else st1, memo)
+                  _ => Right (if isManagedTy nd.ty then addOwn uid st else st, memo)
               OpExchange =>
                 case nd.src of
                   [_, _, newV] => do
-                    st1 <- consumeOwn fg newV st
-                    Right (if isManagedTy nd.ty then addOwn uid st1 else st1)
-                  _ => Right st
-              OpStrConcat => Right (addOwn uid st)
+                    st1 <- consumeOwnMap nodeMap newV st
+                    Right (if isManagedTy nd.ty then addOwn uid st1 else st1, memo)
+                  _ => Right (st, memo)
+              OpStrConcat => Right (addOwn uid st, memo)
               OpStrWrite =>
                 case nd.src of
                   (b :: _) => do
-                    st1 <- consumeOwn fg b st
-                    Right (addOwn uid st1)
-                  _ => Right st
+                    st1 <- consumeOwnMap nodeMap b st
+                    Right (addOwn uid st1, memo)
+                  _ => Right (st, memo)
               OpExtCall =>
                 case nd.arg of
                   ArgExtSym sid _ =>
-                    case lookupExtSym sid coreExtSyms of
+                    case lookupExtSymFast sid of
                       Just sym => do
-                        st1 <- consumeByModes (zip nd.src (map Builtin.snd sym.params)) st
-                        Right (if isManagedTy nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1)
-                      Nothing => Right st
-                  _ => Right st
+                        st1 <- consumeByModes nodeMap (zip nd.src (map Builtin.snd sym.params)) st
+                        Right (if isManagedTy nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
+                      Nothing => Right (st, memo)
+                  _ => Right (st, memo)
               OpCall =>
                 case nd.arg of
                   ArgCall _ nm =>
                     case lookupFnSigByName nm sigs of
                       Just sig => do
-                        st1 <- consumeByModes (zip nd.src (map Builtin.snd sig.params)) st
-                        Right (if isManagedTy nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1)
-                      Nothing => Right st
-                  _ => Right st
-              OpCast => Right (if nd.ty == TBig then addOwn uid st else st)
-              _ => Right st
+                        st1 <- consumeByModes nodeMap (zip nd.src (map Builtin.snd sig.params)) st
+                        Right (if isManagedTy nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
+                      Nothing => Right (st, memo)
+                  _ => Right (st, memo)
+              OpCast => Right (if nd.ty == TBig then addOwn uid st else st, memo)
+              _ => Right (st, memo)
 
-      stepStmts : Nat -> List UOpId -> OwnState -> Either OwnershipError OwnState
-      stepStmts _ [] st = Right st
-      stepStmts fuel (u :: us) st = do
-        st1 <- stepStmt fuel u st
-        stepStmts fuel us st1
+      stepStmts : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+                  Nat -> List UOpId -> OwnState -> JoinMemo ->
+                  Either OwnershipError (OwnState, JoinMemo)
+      stepStmts _ _ _ [] st memo = Right (st, memo)
+      stepStmts nodeMap rgnMap fuel (u :: us) st memo = do
+        (st1, memo1) <- stepStmt nodeMap rgnMap fuel u st memo
+        stepStmts nodeMap rgnMap fuel us st1 memo1
 
-      checkRegionOwn : Nat -> RegionId -> OwnState -> Either OwnershipError ()
-      checkRegionOwn Z _ _ = Right ()
-      checkRegionOwn (S fuel) rid stIn =
-        case lookupRegion rid fg.regions of
-          Nothing => Right ()
+      checkRegionOwn : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+                       Nat -> RegionId -> OwnState -> JoinMemo ->
+                       Either OwnershipError JoinMemo
+      checkRegionOwn _ _ Z _ _ memo = Right memo
+      checkRegionOwn nodeMap rgnMap (S fuel) rid stIn memo =
+        case SM.lookup rid rgnMap of
+          Nothing => Right memo
           Just rn => do
-            let st0 = bindRegionParams rn.params stIn
-            st1 <- stepStmts fuel rn.stmts st0
-            checkTerm fuel rid rn.term st1
+            let st0 = bindRegionParams nodeMap rn.params stIn
+            (st1, memo1) <- stepStmts nodeMap rgnMap fuel rn.stmts st0 memo
+            checkTerm nodeMap rgnMap fuel rid rn.term st1 memo1
 
-      checkTerm : Nat -> RegionId -> UOpId -> OwnState -> Either OwnershipError ()
-      checkTerm fuel rid tid st =
-        case lookupNode tid fg.nodes of
-          Nothing => Right ()
+      checkArms : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+                  Nat -> List RegionId -> OwnState -> JoinMemo ->
+                  Either OwnershipError JoinMemo
+      checkArms _ _ _ [] _ memo = Right memo
+      checkArms nodeMap rgnMap f (ar :: ars) s memo = do
+        memo1 <- checkRegionOwn nodeMap rgnMap f ar s memo
+        checkArms nodeMap rgnMap f ars s memo1
+
+      checkTerm : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+                  Nat -> RegionId -> UOpId -> OwnState -> JoinMemo ->
+                  Either OwnershipError JoinMemo
+      checkTerm nodeMap rgnMap fuel rid tid st memo =
+        case SM.lookup tid nodeMap of
+          Nothing => Right memo
           Just tn =>
             case tn.op of
               OpReturn => do
                 stEnd <- case tn.src of
-                  [v] => consumeOwn fg v st
+                  [v] => consumeOwnMap nodeMap v st
                   _   => Right st
                 case liveOwnedIds stEnd of
-                  [] => Right ()
+                  [] => Right memo
                   leaked => Left (ErrLeakAtTerminator leaked rid)
               OpTailCall =>
                 case tn.arg of
                   ArgCall _ nm => do
                     stEnd <- case lookupFnSigByName nm sigs of
-                      Just sig => consumeByModes (zip tn.src (map Builtin.snd sig.params)) st
-                      Nothing  => consumeAllOwn fg tn.src st
+                      Just sig => consumeByModes nodeMap (zip tn.src (map Builtin.snd sig.params)) st
+                      Nothing  => consumeAllOwnMap nodeMap tn.src st
                     case liveOwnedIds stEnd of
-                      [] => Right ()
+                      [] => Right memo
                       leaked => Left (ErrLeakAtTerminator leaked rid)
-                  _ => Right ()
+                  _ => Right memo
               OpSwitch =>
                 case tn.arg of
                   ArgSwitch arms defR =>
-                    checkArms fuel (map Builtin.snd arms ++ [defR]) st
-                  _ => Right ()
+                    checkArms nodeMap rgnMap fuel (map Builtin.snd arms ++ [defR]) st memo
+                  _ => Right memo
               OpWait =>
                 case tn.arg of
                   ArgWait resR canR => do
-                    checkRegionOwn fuel resR st
-                    checkRegionOwn fuel canR st
-                  _ => Right ()
+                    memo1 <- checkRegionOwn nodeMap rgnMap fuel resR st memo
+                    checkRegionOwn nodeMap rgnMap fuel canR st memo1
+                  _ => Right memo
               OpJump =>
                 case tn.arg of
                   ArgJump targetR =>
-                    case lookupRegion targetR fg.regions of
+                    case SM.lookup targetR rgnMap of
                       Just trn =>
                         if trn.kind == RgnJoin then do
-                          let paramModes = map (\p => case lookupNode p fg.nodes of
+                          let paramModes = map (\p => case SM.lookup p nodeMap of
                                                         Just pn => case pn.arg of
                                                           ArgParamSlot _ m => m
                                                           _ => Owned
                                                         Nothing => Owned) trn.params
-                          stAfterArgs <- consumeByModes (zip tn.src paramModes) st
-                          checkRegionOwn fuel targetR stAfterArgs
-                        else Right ()
-                      Nothing => Right ()
-                  _ => Right ()
-              _ => Right ()
-        where
-          checkArms : Nat -> List RegionId -> OwnState -> Either OwnershipError ()
-          checkArms _ [] _ = Right ()
-          checkArms f (ar :: ars) s = do
-            checkRegionOwn f ar s
-            checkArms f ars s
+                          stAfterArgs <- consumeByModes nodeMap (zip tn.src paramModes) st
+                          let key = ownStateKey stAfterArgs
+                              already = case SM.lookup targetR memo of
+                                          Nothing => False
+                                          Just ks => elem key ks
+                          if already
+                            then Right memo
+                            else do
+                              memo1 <- checkRegionOwn nodeMap rgnMap fuel targetR stAfterArgs memo
+                              let prevs = fromMaybe [] (SM.lookup targetR memo1)
+                              Right (SM.insert targetR (key :: prevs) memo1)
+                        else Right memo
+                      Nothing => Right memo
+                  _ => Right memo
+              _ => Right memo

@@ -5,6 +5,8 @@
 ||| `decodeFn (encodeFn g) = Right g` for every `FnGraph`.
 module UOp.WireProofs
 
+import Control.WellFounded
+import Data.DPair
 import Data.List
 import Data.Nat
 import UOp.Arena
@@ -86,180 +88,137 @@ wireListRoundtrip laws enc dec law xs rest =
   rewrite laws.natLaw (length xs) (encodeListElems enc xs ++ rest) in
   wireListElemsRoundtrip enc dec law xs rest
 
--- Universal `Ty` depth bound & round-trip proof
+-- Universal fuel-free `Ty` round-trip proof over `SizeAccessible`
 
-public export
-tyDepth : Ty -> Nat
-public export
-tyListDepth : List Ty -> Nat
+decodeNatBoundAuxRight :
+  (bs : List Bits8) -> (res : Either String (Nat, List Bits8)) ->
+  (eq : decodeNat bs = res) -> (n : Nat) -> (r : List Bits8) ->
+  res = Right (n, r) ->
+  (q : LTE (length r) (length bs) ** decodeNatBoundAux bs res eq = Right (n, Element r q))
+decodeNatBoundAuxRight bs (Right (n, r)) eq n r Refl = (decodeNatLe bs n r eq ** Refl)
+decodeNatBoundAuxRight _  (Left _)       _  _ _ prf  = absurd prf
 
-tyDepth (TProd xs)    = S (tyListDepth xs)
-tyDepth (TArray _ a)  = S (tyDepth a)
-tyDepth (TLArray _ a) = S (tyDepth a)
-tyDepth (TIORef a)    = S (tyDepth a)
-tyDepth (TIOArray a)  = S (tyDepth a)
-tyDepth (TMemo a)     = S (tyDepth a)
-tyDepth (THolePtr a)  = S (tyDepth a)
-tyDepth _             = 1
+wireNatBoundLaw :
+  (laws : WirePrimLaws) -> (n : Nat) -> (rest : List Bits8) ->
+  (q : LTE (length rest) (length (encodeNat n ++ rest)) **
+    decodeNatBound (encodeNat n ++ rest) = Right (n, Element rest q))
+wireNatBoundLaw laws n rest =
+  decodeNatBoundAuxRight (encodeNat n ++ rest) (decodeNat (encodeNat n ++ rest)) Refl n rest (laws.natLaw n rest)
 
-tyListDepth []        = 0
-tyListDepth (x :: xs) = maximum (tyDepth x) (tyListDepth xs)
+mutual
+  wireTyAccRoundtrip :
+    (laws : WirePrimLaws) -> (t : Ty) -> (rest : List Bits8) ->
+    (acc : SizeAccessible (encodeTy t ++ rest)) ->
+    (p : LT (length rest) (length (encodeTy t ++ rest)) **
+      decodeTyAcc (encodeTy t ++ rest) acc = Right (t, Element rest p))
+  wireTyAccRoundtrip _ TUnit rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip _ TBool rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip _ (TInt w s) rest (Access _) =
+    (LTESucc (lteSuccRight (lteSuccRight reflexive)) **
+      rewrite wireWidthRoundtrip w in rewrite wireSignedRoundtrip s in Refl)
+  wireTyAccRoundtrip _ TF64 rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip _ TChar rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip _ TBig rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip _ TStr rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip _ TBuilder rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip _ THandle rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip laws (TSum sid) rest (Access _) =
+    let (q ** eqN) = wireNatBoundLaw laws sid rest
+    in (LTESucc q ** rewrite eqN in Refl)
+  wireTyAccRoundtrip laws (TProd xs) rest acc =
+    stepProd laws xs rest ((encodeNat (length xs) ++ encodeTyElems xs) ++ rest)
+      (sym (appendAssociative (encodeNat (length xs)) (encodeTyElems xs) rest)) acc
+  wireTyAccRoundtrip laws (TArray rk a) rest acc =
+    stepArray laws rk a rest ((encodeNat rk ++ encodeTy a) ++ rest)
+      (sym (appendAssociative (encodeNat rk) (encodeTy a) rest)) acc
+  wireTyAccRoundtrip laws (TLArray rk a) rest acc =
+    stepLArray laws rk a rest ((encodeNat rk ++ encodeTy a) ++ rest)
+      (sym (appendAssociative (encodeNat rk) (encodeTy a) rest)) acc
+  wireTyAccRoundtrip _ TBuffer rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip laws (TIORef a) rest (Access rec) =
+    let (p1 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTy a ++ rest) (LTESucc reflexive))
+    in (lteSuccRight p1 ** rewrite eqA in Refl)
+  wireTyAccRoundtrip laws (TIOArray a) rest (Access rec) =
+    let (p1 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTy a ++ rest) (LTESucc reflexive))
+    in (lteSuccRight p1 ** rewrite eqA in Refl)
+  wireTyAccRoundtrip laws (TClosure cid) rest (Access _) =
+    let (q ** eqN) = wireNatBoundLaw laws cid rest
+    in (LTESucc q ** rewrite eqN in Refl)
+  wireTyAccRoundtrip laws (TMemo a) rest (Access rec) =
+    let (p1 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTy a ++ rest) (LTESucc reflexive))
+    in (lteSuccRight p1 ** rewrite eqA in Refl)
+  wireTyAccRoundtrip laws (THolePtr a) rest (Access rec) =
+    let (p1 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTy a ++ rest) (LTESucc reflexive))
+    in (lteSuccRight p1 ** rewrite eqA in Refl)
+  wireTyAccRoundtrip _ TReuseTok rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip laws (TForeign fid) rest (Access _) =
+    let (q ** eqN) = wireNatBoundLaw laws fid rest
+    in (LTESucc q ** rewrite eqN in Refl)
+  wireTyAccRoundtrip _ TF32 rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip _ TF16 rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip _ TBF16 rest (Access _) = (LTESucc reflexive ** Refl)
 
-lteMaxL : (a, b : Nat) -> LTE a (maximum a b)
-lteMaxL Z _ = LTEZero
-lteMaxL (S a) Z = reflexive
-lteMaxL (S a) (S b) = LTESucc (lteMaxL a b)
+  stepProd :
+    (laws : WirePrimLaws) -> (xs : List Ty) -> (rest : List Bits8) ->
+    (bs : List Bits8) -> bs = encodeNat (length xs) ++ (encodeTyElems xs ++ rest) ->
+    (acc : SizeAccessible (10 :: bs)) ->
+    (p : LT (length rest) (length (10 :: bs)) **
+      decodeTyAcc (10 :: bs) acc = Right (TProd xs, Element rest p))
+  stepProd laws xs rest _ Refl (Access rec) =
+    let (q ** eqN) = wireNatBoundLaw laws (length xs) (encodeTyElems xs ++ rest)
+        (q2 ** eqL) = wireTyListAccRoundtrip laws xs rest (rec (encodeTyElems xs ++ rest) (LTESucc q))
+    in (LTESucc (transitive q2 q) ** rewrite eqN in rewrite eqL in Refl)
 
-lteMaxR : (a, b : Nat) -> LTE b (maximum a b)
-lteMaxR Z b = reflexive
-lteMaxR (S a) Z = LTEZero
-lteMaxR (S a) (S b) = LTESucc (lteMaxR a b)
+  stepArray :
+    (laws : WirePrimLaws) -> (rk : Nat) -> (a : Ty) -> (rest : List Bits8) ->
+    (bs : List Bits8) -> bs = encodeNat rk ++ (encodeTy a ++ rest) ->
+    (acc : SizeAccessible (11 :: bs)) ->
+    (p : LT (length rest) (length (11 :: bs)) **
+      decodeTyAcc (11 :: bs) acc = Right (TArray rk a, Element rest p))
+  stepArray laws rk a rest _ Refl (Access rec) =
+    let (q ** eqN) = wireNatBoundLaw laws rk (encodeTy a ++ rest)
+        (p2 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTy a ++ rest) (LTESucc q))
+    in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)
 
-lteAddR : (a, b : Nat) -> LTE a (a + b)
-lteAddR Z _ = LTEZero
-lteAddR (S a) b = LTESucc (lteAddR a b)
+  stepLArray :
+    (laws : WirePrimLaws) -> (rk : Nat) -> (a : Ty) -> (rest : List Bits8) ->
+    (bs : List Bits8) -> bs = encodeNat rk ++ (encodeTy a ++ rest) ->
+    (acc : SizeAccessible (12 :: bs)) ->
+    (p : LT (length rest) (length (12 :: bs)) **
+      decodeTyAcc (12 :: bs) acc = Right (TLArray rk a, Element rest p))
+  stepLArray laws rk a rest _ Refl (Access rec) =
+    let (q ** eqN) = wireNatBoundLaw laws rk (encodeTy a ++ rest)
+        (p2 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTy a ++ rest) (LTESucc q))
+    in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)
 
-lteAddL : (a, b : Nat) -> LTE b (a + b)
-lteAddL Z b = reflexive
-lteAddL (S a) b = lteSuccRight (lteAddL a b)
+  wireTyListAccRoundtrip :
+    (laws : WirePrimLaws) -> (xs : List Ty) -> (rest : List Bits8) ->
+    (acc : SizeAccessible (encodeTyElems xs ++ rest)) ->
+    (q : LTE (length rest) (length (encodeTyElems xs ++ rest)) **
+      decodeTyListAcc (length xs) (encodeTyElems xs ++ rest) acc = Right (xs, Element rest q))
+  wireTyListAccRoundtrip _ [] rest _ = (reflexive ** Refl)
+  wireTyListAccRoundtrip laws (x :: xs) rest acc =
+    stepList laws x xs rest ((encodeTy x ++ encodeTyElems xs) ++ rest)
+      (sym (appendAssociative (encodeTy x) (encodeTyElems xs) rest)) acc
 
-lteMaxJoin : {a, b, c : Nat} -> LTE a c -> LTE b c -> LTE (maximum a b) c
-lteMaxJoin {a = Z} _ hb = hb
-lteMaxJoin {a = S _} {b = Z} ha _ = ha
-lteMaxJoin {a = S _} {b = S _} {c = Z} ha _ = absurd ha
-lteMaxJoin {a = S _} {b = S _} {c = S _} (LTESucc ha) (LTESucc hb) = LTESucc (lteMaxJoin ha hb)
-
-lenAppend : (xs, ys : List a) -> length (xs ++ ys) = length xs + length ys
-lenAppend [] _ = Refl
-lenAppend (_ :: xs) ys = cong S (lenAppend xs ys)
-
-tyDepthLeLen : (t : Ty) -> LTE (tyDepth t) (length (encodeTy t))
-tyListDepthLeLen : (xs : List Ty) -> LTE (tyListDepth xs) (length (encodeTyElems xs))
-
-tyDepthLeLen TUnit = LTESucc LTEZero
-tyDepthLeLen TBool = LTESucc LTEZero
-tyDepthLeLen (TInt _ _) = LTESucc LTEZero
-tyDepthLeLen TF64 = LTESucc LTEZero
-tyDepthLeLen TChar = LTESucc LTEZero
-tyDepthLeLen TBig = LTESucc LTEZero
-tyDepthLeLen TStr = LTESucc LTEZero
-tyDepthLeLen TBuilder = LTESucc LTEZero
-tyDepthLeLen THandle = LTESucc LTEZero
-tyDepthLeLen (TSum _) = LTESucc LTEZero
-tyDepthLeLen (TProd xs) =
-  LTESucc (rewrite lenAppend (encodeNat (length xs)) (encodeTyElems xs) in
-           transitive (tyListDepthLeLen xs) (lteAddL (length (encodeNat (length xs))) (length (encodeTyElems xs))))
-tyDepthLeLen (TArray r a) =
-  LTESucc (rewrite lenAppend (encodeNat r) (encodeTy a) in
-           transitive (tyDepthLeLen a) (lteAddL (length (encodeNat r)) (length (encodeTy a))))
-tyDepthLeLen (TLArray r a) =
-  LTESucc (rewrite lenAppend (encodeNat r) (encodeTy a) in
-           transitive (tyDepthLeLen a) (lteAddL (length (encodeNat r)) (length (encodeTy a))))
-tyDepthLeLen TBuffer = LTESucc LTEZero
-tyDepthLeLen (TIORef a) = LTESucc (tyDepthLeLen a)
-tyDepthLeLen (TIOArray a) = LTESucc (tyDepthLeLen a)
-tyDepthLeLen (TClosure _) = LTESucc LTEZero
-tyDepthLeLen (TMemo a) = LTESucc (tyDepthLeLen a)
-tyDepthLeLen (THolePtr a) = LTESucc (tyDepthLeLen a)
-tyDepthLeLen TReuseTok = LTESucc LTEZero
-tyDepthLeLen (TForeign _) = LTESucc LTEZero
-tyDepthLeLen TF32 = LTESucc LTEZero
-tyDepthLeLen TF16 = LTESucc LTEZero
-tyDepthLeLen TBF16 = LTESucc LTEZero
-
-tyListDepthLeLen [] = LTEZero
-tyListDepthLeLen (x :: xs) =
-  rewrite lenAppend (encodeTy x) (encodeTyElems xs) in
-  lteMaxJoin (transitive (tyDepthLeLen x) (lteAddR (length (encodeTy x)) (length (encodeTyElems xs))))
-             (transitive (tyListDepthLeLen xs) (lteAddL (length (encodeTy x)) (length (encodeTyElems xs))))
-
-wireTyBoundedRoundtrip : (laws : WirePrimLaws) -> (k : Nat) -> (t : Ty) ->
-                         LTE (tyDepth t) k -> (rest : List Bits8) ->
-                         decodeTyBounded k (encodeTy t ++ rest) = Right (t, rest)
-wireTyListBoundedRoundtrip : (laws : WirePrimLaws) -> (k : Nat) -> (xs : List Ty) ->
-                             LTE (tyListDepth xs) k -> (rest : List Bits8) ->
-                             decodeTyListBounded k (length xs) (encodeTyElems xs ++ rest) = Right (xs, rest)
-
-wireTyBoundedRoundtrip _ Z TUnit p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) TUnit _ _ = Refl
-wireTyBoundedRoundtrip _ Z TBool p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) TBool _ _ = Refl
-wireTyBoundedRoundtrip _ Z (TInt _ _) p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) (TInt w s) _ rest =
-  rewrite wireWidthRoundtrip w in rewrite wireSignedRoundtrip s in Refl
-wireTyBoundedRoundtrip _ Z TF64 p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) TF64 _ _ = Refl
-wireTyBoundedRoundtrip _ Z TChar p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) TChar _ _ = Refl
-wireTyBoundedRoundtrip _ Z TBig p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) TBig _ _ = Refl
-wireTyBoundedRoundtrip _ Z TStr p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) TStr _ _ = Refl
-wireTyBoundedRoundtrip _ Z TBuilder p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) TBuilder _ _ = Refl
-wireTyBoundedRoundtrip _ Z THandle p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) THandle _ _ = Refl
-wireTyBoundedRoundtrip _ Z (TSum _) p _ = absurd p
-wireTyBoundedRoundtrip laws (S _) (TSum sid) _ rest = rewrite laws.natLaw sid rest in Refl
-wireTyBoundedRoundtrip _ Z (TProd _) p _ = absurd p
-wireTyBoundedRoundtrip laws (S k) (TProd xs) (LTESucc p) rest =
-  rewrite sym (appendAssociative (encodeNat (length xs)) (encodeTyElems xs) rest) in
-  rewrite laws.natLaw (length xs) (encodeTyElems xs ++ rest) in
-  rewrite wireTyListBoundedRoundtrip laws k xs p rest in Refl
-wireTyBoundedRoundtrip _ Z (TArray _ _) p _ = absurd p
-wireTyBoundedRoundtrip laws (S k) (TArray rk a) (LTESucc p) rest =
-  rewrite sym (appendAssociative (encodeNat rk) (encodeTy a) rest) in
-  rewrite laws.natLaw rk (encodeTy a ++ rest) in
-  rewrite wireTyBoundedRoundtrip laws k a p rest in Refl
-wireTyBoundedRoundtrip _ Z (TLArray _ _) p _ = absurd p
-wireTyBoundedRoundtrip laws (S k) (TLArray rk a) (LTESucc p) rest =
-  rewrite sym (appendAssociative (encodeNat rk) (encodeTy a) rest) in
-  rewrite laws.natLaw rk (encodeTy a ++ rest) in
-  rewrite wireTyBoundedRoundtrip laws k a p rest in Refl
-wireTyBoundedRoundtrip _ Z TBuffer p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) TBuffer _ _ = Refl
-wireTyBoundedRoundtrip _ Z (TIORef _) p _ = absurd p
-wireTyBoundedRoundtrip laws (S k) (TIORef a) (LTESucc p) rest =
-  rewrite wireTyBoundedRoundtrip laws k a p rest in Refl
-wireTyBoundedRoundtrip _ Z (TIOArray _) p _ = absurd p
-wireTyBoundedRoundtrip laws (S k) (TIOArray a) (LTESucc p) rest =
-  rewrite wireTyBoundedRoundtrip laws k a p rest in Refl
-wireTyBoundedRoundtrip _ Z (TClosure _) p _ = absurd p
-wireTyBoundedRoundtrip laws (S _) (TClosure cid) _ rest = rewrite laws.natLaw cid rest in Refl
-wireTyBoundedRoundtrip _ Z (TMemo _) p _ = absurd p
-wireTyBoundedRoundtrip laws (S k) (TMemo a) (LTESucc p) rest =
-  rewrite wireTyBoundedRoundtrip laws k a p rest in Refl
-wireTyBoundedRoundtrip _ Z (THolePtr _) p _ = absurd p
-wireTyBoundedRoundtrip laws (S k) (THolePtr a) (LTESucc p) rest =
-  rewrite wireTyBoundedRoundtrip laws k a p rest in Refl
-wireTyBoundedRoundtrip _ Z TReuseTok p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) TReuseTok _ _ = Refl
-wireTyBoundedRoundtrip _ Z (TForeign _) p _ = absurd p
-wireTyBoundedRoundtrip laws (S _) (TForeign fid) _ rest = rewrite laws.natLaw fid rest in Refl
-wireTyBoundedRoundtrip _ Z TF32 p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) TF32 _ _ = Refl
-wireTyBoundedRoundtrip _ Z TF16 p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) TF16 _ _ = Refl
-wireTyBoundedRoundtrip _ Z TBF16 p _ = absurd p
-wireTyBoundedRoundtrip _ (S _) TBF16 _ _ = Refl
-
-wireTyListBoundedRoundtrip _ _ [] _ _ = Refl
-wireTyListBoundedRoundtrip laws k (x :: xs) p rest =
-  let px  = transitive (lteMaxL (tyDepth x) (tyListDepth xs)) p
-      pxs = transitive (lteMaxR (tyDepth x) (tyListDepth xs)) p
-  in rewrite sym (appendAssociative (encodeTy x) (encodeTyElems xs) rest) in
-     rewrite wireTyBoundedRoundtrip laws k x px (encodeTyElems xs ++ rest) in
-     rewrite wireTyListBoundedRoundtrip laws k xs pxs rest in Refl
+  stepList :
+    (laws : WirePrimLaws) -> (x : Ty) -> (xs : List Ty) -> (rest : List Bits8) ->
+    (bs : List Bits8) -> bs = encodeTy x ++ (encodeTyElems xs ++ rest) ->
+    (acc : SizeAccessible bs) ->
+    (q : LTE (length rest) (length bs) **
+      decodeTyListAcc (S (length xs)) bs acc = Right (x :: xs, Element rest q))
+  stepList laws x xs rest _ Refl (Access rec) =
+    let (p1 ** eqX) = wireTyAccRoundtrip laws x (encodeTyElems xs ++ rest) (Access rec)
+        (q2 ** eqXs) = wireTyListAccRoundtrip laws xs rest (rec (encodeTyElems xs ++ rest) p1)
+    in (transitive q2 (lteSuccLeft p1) ** rewrite eqX in rewrite eqXs in Refl)
 
 ||| Universal `Ty` wire round-trip: `decodeTy (encodeTy t ++ rest) = Right (t, rest)`.
 public export
 wireTyRoundtrip : (laws : WirePrimLaws) -> (t : Ty) -> (rest : List Bits8) ->
                   decodeTy (encodeTy t ++ rest) = Right (t, rest)
 wireTyRoundtrip laws t rest =
-  let bound : LTE (tyDepth t) (S (length (encodeTy t ++ rest)))
-      bound = lteSuccRight (rewrite lenAppend (encodeTy t) rest in
-                            transitive (tyDepthLeLen t) (lteAddR (length (encodeTy t)) (length rest)))
-  in wireTyBoundedRoundtrip laws (S (length (encodeTy t ++ rest))) t bound rest
+  let (_ ** eq) = wireTyAccRoundtrip laws t rest (sizeAccessible (encodeTy t ++ rest))
+  in rewrite eq in Refl
 
 -- Universal Loc, ConstVal, HoleKind, ArgPayload, UOpNode, RegionNode, FnGraph proofs
 
