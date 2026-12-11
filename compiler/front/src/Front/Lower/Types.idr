@@ -116,21 +116,36 @@ mutual
         vRt <- hasRuntimeArg lenv val
         if vRt then pure True else hasRuntimeArg (LCons VErased lenv) sc
 
+shapeRank : Term vs -> Maybe Nat
+shapeRank = go 0
+  where
+    go : Nat -> Term vs -> Maybe Nat
+    go acc tm = case unwindApp tm of
+      (Ref _ (DataCon _ _) dn, [_, xs, _]) => if show dn == "Prelude.Basics.(:<)" then go (S acc) xs else Nothing
+      (Ref _ (DataCon _ _) dn, [xs, _])    => if show dn == "Prelude.Basics.(:<)" then go (S acc) xs else Nothing
+      (Ref _ (DataCon _ _) dn, _)          => if show dn == "Prelude.Basics.Lin" then Just acc else Nothing
+      _                                    => Nothing
+
 ||| Replace each axis extent of a snoc-list array shape with a placeholder so
 ||| monomorphization depends on rank alone, not element extents.
 public export
 shapeSkeleton : {0 vs : Scope} -> Term vs -> Term vs
 shapeSkeleton tm =
-  case unwindApp tm of
-    (h@(Ref _ (DataCon _ _) dn), [tyA, xs, _]) =>
-      if show dn == "Prelude.Basics.(:<)"
-        then App EmptyFC (App EmptyFC (App EmptyFC h tyA) (shapeSkeleton xs)) (Erased EmptyFC Placeholder)
-        else tm
-    (h@(Ref _ (DataCon _ _) dn), [xs, _]) =>
-      if show dn == "Prelude.Basics.(:<)"
-        then App EmptyFC (App EmptyFC h (shapeSkeleton xs)) (Erased EmptyFC Placeholder)
-        else tm
-    _ => tm
+  case shapeRank tm of
+    Just r => if r > 8 then PrimVal EmptyFC (BI (cast r)) else skel tm
+    Nothing => skel tm
+  where
+    skel : {0 ws : Scope} -> Term ws -> Term ws
+    skel t = case unwindApp t of
+      (h@(Ref _ (DataCon _ _) dn), [tyA, xs, _]) =>
+        if show dn == "Prelude.Basics.(:<)"
+          then App EmptyFC (App EmptyFC (App EmptyFC h tyA) (skel xs)) (Erased EmptyFC Placeholder)
+          else t
+      (h@(Ref _ (DataCon _ _) dn), [xs, _]) =>
+        if show dn == "Prelude.Basics.(:<)"
+          then App EmptyFC (App EmptyFC h (skel xs)) (Erased EmptyFC Placeholder)
+          else t
+      _ => t
 
 ctorErasedFlags : {auto c : Ref Ctxt Defs} -> Nat -> ClosedTerm -> Core (List Bool)
 ctorErasedFlags Z _ = pure []

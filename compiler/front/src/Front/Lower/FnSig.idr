@@ -195,7 +195,7 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
                 normArg0 <- normaliseTypeTerm (substStaticEnv lenv arg)
                 let normArg = if isArrShape then shapeSkeleton normArg0 else normArg0
                 bindL (partitionCallArgs fc k (subst normArg cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
-                  ok (SAStatic True normArg :: sArgs, rArgs, retT)
+                  ok (SAStatic (not isArrShape) normArg :: sArgs, rArgs, retT)
               else bindL (partitionCallArgs fc k (subst ph cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
                      ok (SARuntime Nothing :: sArgs, rArgs, retT)
         else bindL (isStaticDomain dom) $ \statDom => do
