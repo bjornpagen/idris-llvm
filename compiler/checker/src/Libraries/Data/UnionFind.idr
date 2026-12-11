@@ -23,11 +23,30 @@ import Libraries.Data.IntMap
 
 %default total
 
+-- Balanced persistent bag of class members: O(1) merge and O(k) fold.
+-- Putting the smaller merged bag on the left keeps non-tail fold depth <= log2 N
+-- while the right child is traversed in tail position.
+private
+data IntBag : Type where
+  EmptyB : IntBag
+  OneB   : Int -> IntBag
+  CatB   : IntBag -> IntBag -> IntBag
+
+catBag : IntBag -> IntBag -> IntBag
+catBag EmptyB y = y
+catBag x EmptyB = x
+catBag x y = CatB x y
+
+foldBag : (acc -> Int -> acc) -> acc -> IntBag -> acc
+foldBag _ z EmptyB = z
+foldBag f z (OneB k) = f z k
+foldBag f z (CatB l r) = foldBag f (foldBag f z l) r
+
 ||| A class with more than its root, or a payload: its other members and how
 ||| many keys it holds.
 record Class p where
   constructor MkClass
-  others : List Int
+  others : IntBag
   size : Nat
   payload : p
 
@@ -48,7 +67,7 @@ root : Int -> UnionFind p -> Int
 root k uf = fromMaybe k (lookup k uf.rootOf)
 
 classAt : Monoid p => Int -> UnionFind p -> Class p
-classAt r uf = fromMaybe (MkClass [] 1 neutral) (lookup r uf.classes)
+classAt r uf = fromMaybe (MkClass EmptyB 1 neutral) (lookup r uf.classes)
 
 ||| Adds to the payload of a key's class.
 export
@@ -88,10 +107,10 @@ merge a b uf
     -- The class at the root `src` joins the class at the root `dst`.
     into : Int -> Class p -> Int -> Class p -> UnionFind p
     into src csrc dst cdst
-        = let moved = src :: csrc.others in
+        = let moved = catBag (OneB src) csrc.others in
               MkUnionFind
-                (foldl (\m, k => insert k dst m) uf.rootOf moved)
-                (insert dst (MkClass (moved ++ cdst.others)
+                (foldBag (\m, k => insert k dst m) uf.rootOf moved)
+                (insert dst (MkClass (catBag moved cdst.others)
                                      (csrc.size + cdst.size)
                                      (cdst.payload <+> csrc.payload))
                         (delete src uf.classes))

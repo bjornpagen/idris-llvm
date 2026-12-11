@@ -1,12 +1,13 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2020 Edwin Brady
+-- Copyright (c) 2026 Bjorn Pagen
 module Parser.Support
 
-import public Libraries.Text.Lexer.Tokenizer
-import public Libraries.Text.Lexer
-import public Libraries.Text.Parser
+import public Parser.Lexer.Tape
+import public Parser.Cursor
 import Libraries.Data.String.Extra
-import public Libraries.Text.PrettyPrint.Prettyprinter
+import Libraries.Text.Bounded
+import Libraries.Text.PrettyPrint.Prettyprinter
 
 import Core.TT
 import Core.Core
@@ -20,11 +21,15 @@ fromLitError : OriginDesc -> LiterateError -> Error
 fromLitError origin (MkLitErr l c _) = LitFail (MkFC origin (l, c) (l, c + 1))
 
 export
-fromLexError : OriginDesc -> (StopReason, Int, Int, String) -> Error
-fromLexError origin (ComposeNotClosing begin end, _, _, _)
+fromLexError : OriginDesc -> (StopReason, Int, Int) -> Error
+fromLexError origin (ComposeNotClosing begin end, _, _)
     = LexFail (MkFC origin begin end) "Bracket is not properly closed."
-fromLexError origin (_, l, c, _)
+fromLexError origin (_, l, c)
     = LexFail (MkFC origin (l, c) (l, c + 1)) "Can't recognise token."
+
+export
+fromLexError4 : OriginDesc -> (StopReason, Int, Int, String) -> Error
+fromLexError4 origin (r, l, c, _) = fromLexError origin (r, l, c)
 
 export
 fromParsingErrors : OriginDesc -> List1 ParsingError -> Error

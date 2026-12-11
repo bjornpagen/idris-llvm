@@ -1,153 +1,220 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2020 Edwin Brady
+-- Copyright (c) 2026 Bjorn Pagen
+||| Zero-`List Char` string & character escape decoder over UTF-8 bytes.
+|||
+||| Fast-paths strings containing no `'\\'` byte by returning `Just x` directly
+||| with zero allocations; otherwise decodes into a single linear byte vector
+||| and materializes one UTF-8 `String` via `bytesToString`.
 module Parser.Support.Escaping
 
+import Array
 import Control.WellFounded
-import Data.List
+import Data.Bits
 import Data.Nat
-import Libraries.Data.String.Extra
-import Libraries.Utils.Octal
-import Protocol.Hex
+import Data.Nat.Order.Properties
+import Data.Singleton
+import Data.So
+import Linear.Bytes
+import Linear.Notation
+import Linear.Vec
+import Parser.Lexer.Tables
 
 %default total
 
-getEsc : String -> Maybe Char
-getEsc "NUL" = Just '\NUL'
-getEsc "SOH" = Just '\SOH'
-getEsc "STX" = Just '\STX'
-getEsc "ETX" = Just '\ETX'
-getEsc "EOT" = Just '\EOT'
-getEsc "ENQ" = Just '\ENQ'
-getEsc "ACK" = Just '\ACK'
-getEsc "BEL" = Just '\BEL'
-getEsc "BS" = Just '\BS'
-getEsc "HT" = Just '\HT'
-getEsc "LF" = Just '\LF'
-getEsc "VT" = Just '\VT'
-getEsc "FF" = Just '\FF'
-getEsc "CR" = Just '\CR'
-getEsc "SO" = Just '\SO'
-getEsc "SI" = Just '\SI'
-getEsc "DLE" = Just '\DLE'
-getEsc "DC1" = Just '\DC1'
-getEsc "DC2" = Just '\DC2'
-getEsc "DC3" = Just '\DC3'
-getEsc "DC4" = Just '\DC4'
-getEsc "NAK" = Just '\NAK'
-getEsc "SYN" = Just '\SYN'
-getEsc "ETB" = Just '\ETB'
-getEsc "CAN" = Just '\CAN'
-getEsc "EM" = Just '\EM'
-getEsc "SUB" = Just '\SUB'
-getEsc "ESC" = Just '\ESC'
-getEsc "FS" = Just '\FS'
-getEsc "GS" = Just '\GS'
-getEsc "RS" = Just '\RS'
-getEsc "US" = Just '\US'
-getEsc "SP" = Just '\SP'
-getEsc "DEL" = Just '\DEL'
-getEsc str = Nothing
+0 shrinkRem : (n, p, q : Nat) -> LT p q -> LTE q n -> LT (minus n q) (minus n p)
+shrinkRem Z _ _ (LTESucc _) fits = absurd fits
+shrinkRem (S k) Z (S q) (LTESucc _) (LTESucc _) = LTESucc (minusLTE q k)
+shrinkRem (S k) (S p) (S q) (LTESucc lt) (LTESucc fits) = shrinkRem k p q lt fits
 
--- What is left of a text once a part of it is read: no more characters
--- than the text had, so a loop over the text that reads an escape recurses
--- on less of it.
-record Remaining (text : List Char) where
-  constructor MkRemaining
-  rest : List Char
-  0 noLonger : Nat.LTE (length rest) (length text)
+data ByteBuf : Type where
+  MkBB : {0 k : Nat} -> (1 vec : Vec k Bits8) -> ByteBuf
 
--- What is left of a text with one more character in front.
-grown : Remaining text -> Remaining (c :: text)
-grown (MkRemaining rest le) = MkRemaining rest (lteSuccRight le)
+pushB : Bits8 -> (1 _ : ByteBuf) -> ByteBuf
+pushB b (MkBB v) = MkBB (push v b)
 
--- What follows a text's first character.
-past : (text : List Char) -> Remaining (c :: text)
-past text = MkRemaining text (lteSuccRight reflexive)
+freezeBB : (1 _ : ByteBuf) -> !* String
+freezeBB (MkBB v) =
+  case Linear.Vec.size v of
+    Val _ # v' => case Linear.Vec.freeze v' of
+      MkBang arr => MkBang (bytesToString arr)
 
--- The text after the characters given, if it begins with them.
-after : (hashes : List Char) -> (text : List Char) -> Maybe (Remaining text)
-after [] text = Just (MkRemaining text reflexive)
-after (h :: hs) [] = Nothing
-after (h :: hs) (c :: cs) = if h == c then grown <$> after hs cs else Nothing
+||| Encode a code point `Int` with the exact same validity rule as `cast {from=Int} {to=Char}`
+||| (surrogates and out-of-range values map to `'\0'`).
+pushCodePoint : Int -> (1 _ : ByteBuf) -> ByteBuf
+pushCodePoint cp bb =
+  if cp < 0 || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF then
+    pushB 0 bb
+  else if cp <= 0x7F then
+    pushB (cast cp) bb
+  else if cp <= 0x7FF then
+    let b0 : Bits8 = 0xC0 .|. cast (shiftR cp 6)
+        b1 : Bits8 = 0x80 .|. cast (cp .&. 0x3F)
+    in pushB b1 (pushB b0 bb)
+  else if cp <= 0xFFFF then
+    let b0 : Bits8 = 0xE0 .|. cast (shiftR cp 12)
+        b1 : Bits8 = 0x80 .|. cast ((shiftR cp 6) .&. 0x3F)
+        b2 : Bits8 = 0x80 .|. cast (cp .&. 0x3F)
+    in pushB b2 (pushB b1 (pushB b0 bb))
+  else
+    let b0 : Bits8 = 0xF0 .|. cast (shiftR cp 18)
+        b1 : Bits8 = 0x80 .|. cast ((shiftR cp 12) .&. 0x3F)
+        b2 : Bits8 = 0x80 .|. cast ((shiftR cp 6) .&. 0x3F)
+        b3 : Bits8 = 0x80 .|. cast (cp .&. 0x3F)
+    in pushB b3 (pushB b2 (pushB b1 (pushB b0 bb)))
 
--- The longest start of the text of characters `p` holds of, and what
--- follows it.
-spanning : (Char -> Bool) -> (text : List Char) -> (List Char, Remaining text)
-spanning p [] = ([], MkRemaining [] LTEZero)
-spanning p (c :: cs)
-    = if p c
-         then let (ds, more) = spanning p cs in (c :: ds, grown more)
-         else ([], MkRemaining (c :: cs) reflexive)
+||| True iff `src` contains any `'\\'` (0x5C) byte.
+hasBackslash : {n : Nat} -> Vector n Bits8 -> (p, rem : Nat) -> Bool
+hasBackslash _ _ Z = False
+hasBackslash src p (S r) = peekByte src p == 92 || hasBackslash src (S p) r
 
--- An escape's code point, read as the wrapping Int a character is cast
--- from; the readers of Protocol.Hex and Libraries.Utils.Octal give an
--- exact Integer, another fact.
-toHex : Int -> List Char -> Maybe Int
-toHex _ [] = Just 0
-toHex m (d :: ds)
-    = pure $ !(fromHexDigit (toLower d)) * m + !(toHex (m*16) ds)
+matchHashes : {n : Nat} -> Vector n Bits8 -> (p, k : Nat) -> Bool
+matchHashes _ _ Z = True
+matchHashes {n} src p (S k) = p < n && peekByte src p == 35 && matchHashes src (S p) k
 
-toOct : Int -> List Char -> Maybe Int
-toOct _ [] = Just 0
-toOct m (d :: ds)
-    = pure $ !(fromOctDigit (toLower d)) * m + !(toOct (m*8) ds)
+scanHex : {n : Nat} -> Vector n Bits8 -> (p, rem : Nat) -> Int -> (Nat, Int)
+scanHex _ p Z acc = (p, acc)
+scanHex src p (S r) acc =
+  let b = peekByte src p in
+  if isAsciiHex b
+    then scanHex src (S p) r (acc * 16 + cast (hexVal b))
+    else (p, acc)
 
--- The characters an escape stands for, given what follows its backslash and
--- hashes, and what follows the escape.
-escapeAt : (text : List Char) -> Maybe (List Char, Remaining text)
-escapeAt ('\\' :: xs) = Just (['\\'], past xs)
-escapeAt ('\n' :: xs) = Just ([], past xs)
-escapeAt ('&' :: xs) = Just ([], past xs)
-escapeAt ('a' :: xs) = Just (['\a'], past xs)
-escapeAt ('b' :: xs) = Just (['\b'], past xs)
-escapeAt ('f' :: xs) = Just (['\f'], past xs)
-escapeAt ('n' :: xs) = Just (['\n'], past xs)
-escapeAt ('r' :: xs) = Just (['\r'], past xs)
-escapeAt ('t' :: xs) = Just (['\t'], past xs)
-escapeAt ('v' :: xs) = Just (['\v'], past xs)
-escapeAt ('\'' :: xs) = Just (['\''], past xs)
-escapeAt ('"' :: xs) = Just (['"'], past xs)
-escapeAt ('x' :: xs)
-    = case spanning isHexDigit xs of
-           ([], more) => Just ([], grown more)
-           (ds, more) => Just ([cast !(toHex 1 (reverse ds))], grown more)
-escapeAt ('o' :: xs)
-    = case spanning isOctDigit xs of
-           ([], more) => Just ([], grown more)
-           (ds, more) => Just ([cast !(toOct 1 (reverse ds))], grown more)
-escapeAt xs
-    = case spanning isDigit xs of
-           ([], MkRemaining (a :: b :: c :: rest) le) =>
-             case getEsc (fastPack [a, b, c]) of
-                  Just v => Just ([v], MkRemaining rest (lteSuccLeft (lteSuccLeft (lteSuccLeft le))))
-                  Nothing => case getEsc (fastPack [a, b]) of
-                                  Just v => Just ([v], MkRemaining (c :: rest) (lteSuccLeft (lteSuccLeft le)))
-                                  Nothing => Just ([], MkRemaining xs reflexive)
-           ([], MkRemaining (a :: b :: []) le) =>
-             case getEsc (fastPack [a, b]) of
-                  Just v => Just ([v], MkRemaining [] LTEZero)
-                  Nothing => Just ([], MkRemaining xs reflexive)
-           ([], more) => Just ([], more)
-           (ds, more) => Just ([cast (cast {to=Int} (fastPack ds))], more)
+scanOct : {n : Nat} -> Vector n Bits8 -> (p, rem : Nat) -> Int -> (Nat, Int)
+scanOct _ p Z acc = (p, acc)
+scanOct src p (S r) acc =
+  let b = peekByte src p in
+  if isAsciiOct b
+    then scanOct src (S p) r (acc * 8 + cast (hexVal b))
+    else (p, acc)
 
--- The text unescaped from where it stands: each escape read leaves less of
--- the text than there was, which `acc` bounds, so the loop ends.
-unescapeFrom : (hashes : List Char) -> (text : List Char) ->
-               (0 acc : Accessible Nat.LT (length text)) -> Maybe (List Char)
-unescapeFrom hashes [] _ = Just []
-unescapeFrom hashes (x :: xs) (Access rec)
-    = if x == '\\'
-         then case after hashes xs of
-                   Just (MkRemaining body le) =>
-                     case escapeAt body of
-                          Just (made, MkRemaining rest le') =>
-                            (made ++) <$> unescapeFrom hashes rest
-                                            (rec (length rest) (LTESucc (transitive le' le)))
-                          Nothing => Nothing
-                   Nothing => (x ::) <$> unescapeFrom hashes xs (rec (length xs) reflexive)
-         else (x ::) <$> unescapeFrom hashes xs (rec (length xs) reflexive)
+scanDec : {n : Nat} -> Vector n Bits8 -> (p, rem : Nat) -> Int -> (Nat, Int)
+scanDec _ p Z acc = (p, acc)
+scanDec src p (S r) acc =
+  let b = peekByte src p in
+  if isAsciiDigit b
+    then scanDec src (S p) r (acc * 10 + cast (b - 48))
+    else (p, acc)
+
+||| Match 3-character ASCII control escape name at `p`, returning its ASCII byte.
+matchCtrl3 : {n : Nat} -> Vector n Bits8 -> (p : Nat) -> Maybe Bits8
+matchCtrl3 {n} src p =
+  if p + 3 > n then Nothing
+  else case (peekByte src p, peekByte src (S p), peekByte src (S (S p))) of
+    (78, 85, 76) => Just 0   -- NUL
+    (83, 79, 72) => Just 1   -- SOH
+    (83, 84, 88) => Just 2   -- STX
+    (69, 84, 88) => Just 3   -- ETX
+    (69, 79, 84) => Just 4   -- EOT
+    (69, 78, 81) => Just 5   -- ENQ
+    (65, 67, 75) => Just 6   -- ACK
+    (66, 69, 76) => Just 7   -- BEL
+    (68, 76, 69) => Just 16  -- DLE
+    (68, 67, 49) => Just 17  -- DC1
+    (68, 67, 50) => Just 18  -- DC2
+    (68, 67, 51) => Just 19  -- DC3
+    (68, 67, 52) => Just 20  -- DC4
+    (78, 65, 75) => Just 21  -- NAK
+    (83, 89, 78) => Just 22  -- SYN
+    (69, 84, 66) => Just 23  -- ETB
+    (67, 65, 78) => Just 24  -- CAN
+    (83, 85, 66) => Just 26  -- SUB
+    (69, 83, 67) => Just 27  -- ESC
+    (68, 69, 76) => Just 127 -- DEL
+    _            => Nothing
+
+||| Match 2-character ASCII control escape name at `p`, returning its ASCII byte.
+matchCtrl2 : {n : Nat} -> Vector n Bits8 -> (p : Nat) -> Maybe Bits8
+matchCtrl2 {n} src p =
+  if p + 2 > n then Nothing
+  else case (peekByte src p, peekByte src (S p)) of
+    (66, 83) => Just 8  -- BS
+    (72, 84) => Just 9  -- HT
+    (76, 70) => Just 10 -- LF
+    (86, 84) => Just 11 -- VT
+    (70, 70) => Just 12 -- FF
+    (67, 82) => Just 13 -- CR
+    (83, 79) => Just 14 -- SO
+    (83, 73) => Just 15 -- SI
+    (69, 77) => Just 25 -- EM
+    (70, 83) => Just 28 -- FS
+    (71, 83) => Just 29 -- GS
+    (82, 83) => Just 30 -- RS
+    (85, 83) => Just 31 -- US
+    (83, 80) => Just 32 -- SP
+    _        => Nothing
 
 export
 unescape : Nat -> String -> Maybe String
-unescape hashtag x = let text = unpack x in
-                       fastPack <$> unescapeFrom (replicate hashtag '#') text (wellFounded (length text))
+unescape hashtag x =
+  let sb@(MkSourceBytes n src _) = utf8Bytes x in
+  if not (hasBackslash src 0 n)
+    then Just x
+    else
+      let MkBang out =
+            withCapacity n (the Bits8 0) (\v =>
+              loop sb src 0 (MkBB v) (wellFounded (minus n 0)))
+      in Just out
+  where
+    loop : {n : Nat} -> SourceBytes -> Vector n Bits8 -> (p : Nat) -> (1 _ : ByteBuf) ->
+           (0 _ : Accessible LT (minus n p)) -> !* String
+    loop {n} sb src p bb (Access rec) =
+      if p >= n then freezeBB bb
+      else
+        let stepTo : (nxt : Nat) -> (1 _ : ByteBuf) -> !* String
+            stepTo nxt bb' =
+              case choose (p < nxt) of
+                Left moved => case choose (nxt < S n) of
+                  Left nxtLe =>
+                    loop sb src nxt bb'
+                      (rec (minus n nxt) (shrinkRem n p nxt (ltOpReflectsLT p nxt moved)
+                                                    (fromLteSucc (ltOpReflectsLT nxt (S n) nxtLe))))
+                  Right _ => freezeBB bb'
+                Right _ => freezeBB bb'
+            b = peekByte src p
+        in if b /= 92 then
+             stepTo (S p) (pushB b bb)
+           else if not (matchHashes src (S p) hashtag) then
+             stepTo (S p) (pushB 92 bb)
+           else
+             let body = p + S hashtag in
+             if body >= n then freezeBB bb
+             else
+               let b1 = peekByte src body in
+               case b1 of
+                 92  => stepTo (S body) (pushB 92 bb) -- '\\'
+                 10  => stepTo (S body) bb            -- '\n'
+                 38  => stepTo (S body) bb            -- '&'
+                 97  => stepTo (S body) (pushB 7 bb)  -- 'a'
+                 98  => stepTo (S body) (pushB 8 bb)  -- 'b'
+                 102 => stepTo (S body) (pushB 12 bb) -- 'f'
+                 110 => stepTo (S body) (pushB 10 bb) -- 'n'
+                 114 => stepTo (S body) (pushB 13 bb) -- 'r'
+                 116 => stepTo (S body) (pushB 9 bb)  -- 't'
+                 118 => stepTo (S body) (pushB 11 bb) -- 'v'
+                 39  => stepTo (S body) (pushB 39 bb) -- '\''
+                 34  => stepTo (S body) (pushB 34 bb) -- '"'
+                 120 => -- 'x'
+                   let (endH, val) = scanHex src (S body) (minus n (S body)) 0 in
+                   if endH == S body
+                     then stepTo (S body) bb
+                     else stepTo endH (pushCodePoint val bb)
+                 111 => -- 'o'
+                   let (endO, val) = scanOct src (S body) (minus n (S body)) 0 in
+                   if endO == S body
+                     then stepTo (S body) bb
+                     else stepTo endO (pushCodePoint val bb)
+                 _ =>
+                   if isAsciiDigit b1 then
+                     let (endD, valFast) = scanDec src body (minus n body) 0
+                         dLen = minus endD body
+                         val = if dLen <= 9 then valFast
+                               else cast {to = Int} (sliceUtf8 sb (cast body) (cast dLen))
+                     in stepTo endD (pushCodePoint val bb)
+                   else
+                     case matchCtrl3 src body of
+                       Just c3 => stepTo (body + 3) (pushB c3 bb)
+                       Nothing =>
+                         case matchCtrl2 src body of
+                           Just c2 => stepTo (body + 2) (pushB c2 bb)
+                           Nothing => stepTo body bb

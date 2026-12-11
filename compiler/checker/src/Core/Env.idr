@@ -4,6 +4,7 @@ module Core.Env
 
 import Core.TT
 import Data.List
+import Data.SnocList
 
 import Libraries.Data.List.SizeOf
 
@@ -76,46 +77,44 @@ defined {vars = x :: xs} n (b :: env)
          else do MkIsDefined rig prf <- defined n env
                  pure (MkIsDefined rig (Later prf))
 
-revOnto : (xs, vs : List a) -> reverseOnto xs vs = reverse vs ++ xs
-revOnto xs [] = Refl
-revOnto xs (v :: vs)
-    = rewrite revOnto (v :: xs) vs in
-        rewrite appendAssociative (reverse vs) [v] xs in
-          rewrite revOnto [v] vs in Refl
+||| A binder looked up in an environment, kept in its defining tail scope
+||| alongside the tail environment and the prefix size (`pref ++ tail = vars`),
+||| so callers can inspect or weaken only what they need without allocating
+||| intermediate name lists or copying the binder's AST upfront.
+public export
+data BinderTail : (tm : Scoped) -> Scope -> Type where
+  MkBinderTail : {0 pref, tail : Scope} ->
+                 (0 same : pref ++ tail = vars) ->
+                 (shift : List.SizeOf.SizeOf pref) ->
+                 (binder : Binder (tm tail)) ->
+                 (tailEnv : Env tm tail) ->
+                 BinderTail tm vars
 
-
--- Weaken by all the names at once at the end, to save multiple traversals
--- in big environments
--- Also reversing the names at the end saves significant time over concatenating
--- when environments get fairly big.
-getBinderUnder : Weaken tm =>
-                 {vars : _} -> {idx : Nat} ->
-                 (ns : Scope) ->
-                 (0 p : IsVar x idx vars) -> Env tm vars ->
-                 Binder (tm (reverseOnto vars ns))
-getBinderUnder {idx = Z} {vars = v :: vs} ns First (b :: env)
-    = rewrite revOnto vs (v :: ns) in map (weakenNs (reverse (mkSizeOf (v :: ns)))) b
-getBinderUnder {idx = S k} {vars = v :: vs} ns (Later lp) (b :: env)
-    = getBinderUnder (v :: ns) lp env
+export
+getBinderTail : {0 x : Name} -> {0 vars : _} -> {idx : Nat} ->
+                (0 p : IsVar x idx vars) -> Env tm vars ->
+                BinderTail tm vars
+getBinderTail p env = go [<] p env
+  where
+    go : {0 seen : SnocList Name} -> {0 vs : Scope} -> {idx : Nat} ->
+         SnocList.SizeOf.SizeOf seen ->
+         (0 p : IsVar x idx vs) -> Env tm vs ->
+         BinderTail tm (seen <>> vs)
+    go {vs = _ :: tail} sz First (b :: env)
+        = MkBinderTail {pref = (seen :< x) <>> []} {tail}
+                       (sym (chipsAsListAppend (seen :< x) tail))
+                       ((sz :< x) <>> List.SizeOf.zero)
+                       b env
+    go {vs = v :: tail} sz (Later lp) (_ :: env)
+        = go (sz :< v) lp env
 
 export
 getBinder : Weaken tm =>
             {vars : _} -> {idx : Nat} ->
             (0 p : IsVar x idx vars) -> Env tm vars -> Binder (tm vars)
-getBinder el env = getBinderUnder Scope.empty el env
-
--- The value of the `let` binding the local at `p`, its weakening put off
--- until it is read.
-letValueUnder : Weaken tm =>
-                {vars : _} -> {idx : Nat} ->
-                (ns : Scope) ->
-                (0 p : IsVar x idx vars) -> Env tm vars ->
-                Maybe (Lazy (tm (reverseOnto vars ns)))
-letValueUnder {idx = Z} {vars = v :: vs} ns First (Let _ _ val _ :: env)
-    = Just (delay (rewrite revOnto vs (v :: ns) in weakenNs (reverse (mkSizeOf (v :: ns))) val))
-letValueUnder {idx = Z} ns First (_ :: env) = Nothing
-letValueUnder {idx = S k} {vars = v :: vs} ns (Later lp) (b :: env)
-    = letValueUnder (v :: ns) lp env
+getBinder el env
+    = let MkBinderTail same shift b _ = getBinderTail el env in
+      rewrite sym same in map (weakenNs shift) b
 
 ||| The value of the `let` that binds the local at `p`, weakened to the
 ||| reader's scope when it is read; nothing where another binder binds it.
@@ -123,7 +122,11 @@ export
 letValueAt : Weaken tm =>
              {vars : _} -> {idx : Nat} ->
              (0 p : IsVar x idx vars) -> Env tm vars -> Maybe (Lazy (tm vars))
-letValueAt el env = letValueUnder Scope.empty el env
+letValueAt el env
+    = case getBinderTail el env of
+           MkBinderTail same shift (Let _ _ val _) _ =>
+             Just (delay (rewrite sym same in weakenNs shift val))
+           _ => Nothing
 
 -- For getBinderLoc, we are not reusing getBinder because there is no need to
 -- needlessly weaken stuff;

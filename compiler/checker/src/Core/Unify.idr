@@ -12,8 +12,10 @@ import Core.Options
 import public Core.UnifyState
 import Core.Value
 
+import Array
 import Data.List.Quantifiers
 import Data.Maybe
+import Data.Nat
 
 import Libraries.Data.List.SizeOf
 
@@ -314,8 +316,16 @@ mutual
       = closureMetas (closureMetas acc var) val
 
   localEnvMetas : IntMap () -> LocalEnv free vs -> IntMap ()
-  localEnvMetas acc [] = acc
-  localEnvMetas acc (c :: cs) = localEnvMetas (closureMetas acc c) cs
+  localEnvMetas acc EmptyL = acc
+  localEnvMetas acc (FrameL len _ vec) = go acc 0 len Refl
+    where
+      go : IntMap () -> (done, left : Nat) -> (0 _ : done + left = len) -> IntMap ()
+      go m _ Z _ = m
+      go m done (S left) eq =
+        let 0 next = trans (plusSuccRightSucc done left) eq
+            j = natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))} in
+        go (closureMetas m (index1 vec j)) (S done) left next
+  localEnvMetas acc (ConsL c cs) = localEnvMetas (closureMetas acc c) cs
 
   closuresMetas : IntMap () -> List (Closure vs) -> IntMap ()
   closuresMetas acc [] = acc
@@ -364,6 +374,127 @@ envMetas acc (Let _ _ val _ :: bs)
 envMetas acc (PLet _ _ val _ :: bs)
     = envMetas (foldMetas (\_, i, m => IntMap.insert i () m) acc val) bs
 envMetas acc (_ :: bs) = envMetas acc bs
+
+runsAll : Running -> Bool
+runsAll (RunsAll _) = True
+runsAll _ = False
+
+-- Conservative, strictly linear check for whether a value or term requires
+-- full quote + unify (contains or could unfold to a metavariable, function
+-- call, outer `let`, `Delay` whose type `convert` skips, or a shared/nested
+-- closure whose traversal could break sharing).
+-- Returns `False` only when `convert empty` is sound and linear without
+-- unfolding any user definition or reading `env` `let`s.
+mutual
+  termNeedsUnify : Term vs -> Bool
+  termNeedsUnify (Meta {}) = True
+  termNeedsUnify (Ref _ Func _) = True
+  termNeedsUnify (TDelay {}) = True
+  termNeedsUnify (Bind _ _ b sc) = binderTermNeedsUnify b || termNeedsUnify sc
+  termNeedsUnify (App _ f a) = termNeedsUnify f || termNeedsUnify a
+  termNeedsUnify (As _ _ a p) = termNeedsUnify a || termNeedsUnify p
+  termNeedsUnify (TDelayed _ _ t) = termNeedsUnify t
+  termNeedsUnify (TForce _ _ t) = termNeedsUnify t
+  termNeedsUnify (Erased _ (Dotted t)) = termNeedsUnify t
+  termNeedsUnify _ = False
+
+  piTermNeedsUnify : PiInfo (Term vs) -> Bool
+  piTermNeedsUnify (DefImplicit t) = termNeedsUnify t
+  piTermNeedsUnify _ = False
+
+  binderTermNeedsUnify : Binder (Term vs) -> Bool
+  binderTermNeedsUnify (Lam _ _ p ty) = piTermNeedsUnify p || termNeedsUnify ty
+  binderTermNeedsUnify (Let {}) = True
+  binderTermNeedsUnify (Pi _ _ p ty) = piTermNeedsUnify p || termNeedsUnify ty
+  binderTermNeedsUnify (PVar _ _ p ty) = piTermNeedsUnify p || termNeedsUnify ty
+  binderTermNeedsUnify (PLet _ _ v ty) = termNeedsUnify v || termNeedsUnify ty
+  binderTermNeedsUnify (PVTy _ _ ty) = termNeedsUnify ty
+
+-- A slot inside a `LocalEnv` is accepted only when flat (empty inner `locs`
+-- or an atomic WHNF/count), so checking `LocalEnv` never recurses into nested
+-- closure chains or shared `let` DAGs.
+slotNeedsUnify : Closure vs -> Bool
+slotNeedsUnify (MkClosure _ opts EmptyL _ tm) = runsAll opts.running || termNeedsUnify tm
+slotNeedsUnify (MkNatClosure _ _) = False
+slotNeedsUnify (MkNFClosure opts _ (NApp _ (NRef BoundName _) [])) = runsAll opts.running
+slotNeedsUnify (MkNFClosure opts _ (NApp _ (NLocal {}) [])) = runsAll opts.running
+slotNeedsUnify (MkNFClosure opts _ (NDCon _ _ _ _ [])) = runsAll opts.running
+slotNeedsUnify (MkNFClosure opts _ (NTCon _ _ _ [])) = runsAll opts.running
+slotNeedsUnify (MkNFClosure opts _ (NPrimVal {})) = runsAll opts.running
+slotNeedsUnify (MkNFClosure opts _ (NType {})) = runsAll opts.running
+slotNeedsUnify _ = True
+
+localEnvNeedsUnify : LocalEnv free vs -> Bool
+localEnvNeedsUnify EmptyL = False
+localEnvNeedsUnify (FrameL len _ vec) = go 0 len Refl
+  where
+    go : (done, left : Nat) -> (0 _ : done + left = len) -> Bool
+    go _ Z _ = False
+    go done (S left) eq =
+      let 0 next = trans (plusSuccRightSucc done left) eq
+          j = natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))} in
+      slotNeedsUnify (index1 vec j) || go (S done) left next
+localEnvNeedsUnify (ConsL c cs) = slotNeedsUnify c || localEnvNeedsUnify cs
+
+mutual
+  headNeedsUnify : NHead vs -> Bool
+  headNeedsUnify (NMeta {}) = True
+  headNeedsUnify (NRef (StuckOn _) _) = True
+  headNeedsUnify _ = False
+
+  closureNeedsUnify : Closure vs -> Bool
+  closureNeedsUnify (MkClosure _ opts locs _ tm) =
+    runsAll opts.running || termNeedsUnify tm || localEnvNeedsUnify locs
+  closureNeedsUnify (MkNFClosure opts _ nf) =
+    runsAll opts.running || nfNeedsUnify nf
+  closureNeedsUnify (MkNatClosure _ _) = False
+  closureNeedsUnify (MkReadClosure {}) = True
+  closureNeedsUnify (MkSharedClosure {}) = True
+
+  stackNeedsUnify : List (FC, Closure vs) -> Bool
+  stackNeedsUnify [] = False
+  stackNeedsUnify ((_, c) :: cs) = closureNeedsUnify c || stackNeedsUnify cs
+
+  piClosureNeedsUnify : PiInfo (Closure vs) -> Bool
+  piClosureNeedsUnify (DefImplicit c) = closureNeedsUnify c
+  piClosureNeedsUnify _ = False
+
+  binderClosureNeedsUnify : Binder (Closure vs) -> Bool
+  binderClosureNeedsUnify (Lam _ _ p ty) = piClosureNeedsUnify p || closureNeedsUnify ty
+  binderClosureNeedsUnify (Let {}) = True
+  binderClosureNeedsUnify (Pi _ _ p ty) = piClosureNeedsUnify p || closureNeedsUnify ty
+  binderClosureNeedsUnify (PVar _ _ p ty) = piClosureNeedsUnify p || closureNeedsUnify ty
+  binderClosureNeedsUnify (PLet _ _ v ty) = closureNeedsUnify v || closureNeedsUnify ty
+  binderClosureNeedsUnify (PVTy _ _ ty) = closureNeedsUnify ty
+
+  scopeNeedsUnify : ScopeClosure vs -> Bool
+  scopeNeedsUnify (Evaluating _ opts _ locs sc stk) =
+    runsAll opts.running || termNeedsUnify sc || localEnvNeedsUnify locs || stackNeedsUnify stk
+  scopeNeedsUnify (Applied {}) = True
+  scopeNeedsUnify (Sharing {}) = True
+
+  nfNeedsUnify : NF vs -> Bool
+  nfNeedsUnify (NBind _ _ b sc) = binderClosureNeedsUnify b || scopeNeedsUnify sc
+  nfNeedsUnify (NApp _ hd args) = headNeedsUnify hd || stackNeedsUnify args
+  nfNeedsUnify (NDCon _ _ _ _ args) = stackNeedsUnify args
+  nfNeedsUnify (NTCon _ _ _ args) = stackNeedsUnify args
+  nfNeedsUnify (NAs _ _ a p) = nfNeedsUnify a || nfNeedsUnify p
+  nfNeedsUnify (NDelayed _ _ t) = nfNeedsUnify t
+  nfNeedsUnify (NDelay {}) = True
+  nfNeedsUnify (NForce _ _ t args) = nfNeedsUnify t || stackNeedsUnify args
+  nfNeedsUnify (NErased _ (Dotted t)) = nfNeedsUnify t
+  nfNeedsUnify _ = False
+
+-- Fast conversion of two binder scopes when neither can touch a metavariable,
+-- unfold a user function, read an outer `let`, or bypass `NDelay` type checks.
+-- Kept in an explicit `if` (never `&& !(...)`, which lifts the effect before
+-- the pure guard in Idris 2).
+scopesConvertFast : {auto c : Ref Ctxt Defs} -> {vars : _} ->
+                    Defs -> Env Term vars -> NF vars -> NF vars -> Core Bool
+scopesConvertFast empty env tscx tscy
+    = if nfNeedsUnify tscx || nfNeedsUnify tscy
+         then pure False
+         else convert empty env tscx tscy
 
 -- The unsolved unknowns a set of postponed constraints reaches, including
 -- unknowns in the types of unsolved holes they mention (since instantiation
@@ -1361,27 +1492,35 @@ mutual
              else do Just ci <- unifyPiInfo (lower mode) loc env ix iy
                        | Nothing => err
                      let empty = clearDefs defs
-                     tx' <- quote empty env tx
                      logC "unify.binder" 10 $
-                               (do ty' <- quote empty env ty
+                               (do tx' <- quote empty env tx
+                                   ty' <- quote empty env ty
                                    pure ("Unifying arg types " ++ show tx' ++ " and " ++ show ty'))
                      ct <- unify (lower mode) loc env tx ty
                      xn <- genVarName (known Kx)
-                     let env' : Env Term (x :: _)
-                              = Pi fcy cy Explicit tx' :: env
+                     defs <- get Ctxt
+                     let empty = clearDefs defs
                      case constraints ct of
                          Nothing => -- No constraints, check the scope
                             do tscx <- applyScope defs scx (toClosure defaultOpts env (Ref loc Bound xn))
                                tscy <- applyScope defs scy (toClosure defaultOpts env (Ref loc Bound xn))
-                               tmx <- quote empty env tscx
-                               tmy <- quote empty env tscy
-                               cs <- unify (lower mode) loc env'
-                                       (refsToLocals (Add x xn None) tmx)
-                                       (refsToLocals (Add x xn None) tmy)
-                               union ci cs
+                               ok <- scopesConvertFast empty env tscx tscy
+                               if ok
+                                  then union ci ct
+                                  else do tx' <- quote empty env tx
+                                          let env' : Env Term (x :: _)
+                                                   = Pi fcy cy Explicit tx' :: env
+                                          tmx <- quote empty env tscx
+                                          tmy <- quote empty env tscy
+                                          cs <- unify (lower mode) loc env'
+                                                  (refsToLocals (Add x xn None) tmx)
+                                                  (refsToLocals (Add x xn None) tmy)
+                                          union ci !(union ct cs)
                          Just cs => -- Constraints, make new guarded constant
                             do txtm <- quote empty env tx
                                tytm <- quote empty env ty
+                               let env' : Env Term (x :: _)
+                                        = Pi fcy cy Explicit txtm :: env
                                c <- newConstant loc erased env
                                       (Bind xfc x (Lam fcy cy Explicit txtm) (Local xfc Nothing _ First))
                                       (Bind xfc x (Pi fcy cy Explicit txtm)
@@ -1401,22 +1540,27 @@ mutual
                        (NBind yfc y (Lam fcy cy iy ty) scy)
            if cx /= cy
              then err
-             else do let empty = clearDefs defs
-                     Just ci <- unifyPiInfo (lower mode) loc env ix iy
+             else do Just ci <- unifyPiInfo (lower mode) loc env ix iy
                        | Nothing => err
                      ct <- unify (lower mode) loc env tx ty
                      xn <- genVarName (known Kx)
-                     txtm <- quote empty env tx
-                     let env' : Env Term (x :: _)
-                              = Lam fcx cx Explicit txtm :: env
-
+                     defs <- get Ctxt
+                     let empty = clearDefs defs
                      tscx <- applyScope defs scx (toClosure defaultOpts env (Ref loc Bound xn))
                      tscy <- applyScope defs scy (toClosure defaultOpts env (Ref loc Bound xn))
-                     tmx <- quote empty env tscx
-                     tmy <- quote empty env tscy
-                     cs' <- unify (lower mode) loc env' (refsToLocals (Add x xn None) tmx)
-                                                              (refsToLocals (Add x xn None) tmy)
-                     union ci !(union ct cs')
+                     ok <- case constraints ct of
+                             Nothing => scopesConvertFast empty env tscx tscy
+                             Just _ => pure False
+                     if ok
+                        then union ci ct
+                        else do txtm <- quote empty env tx
+                                let env' : Env Term (x :: _)
+                                         = Lam fcx cx Explicit txtm :: env
+                                tmx <- quote empty env tscx
+                                tmy <- quote empty env tscy
+                                cs' <- unify (lower mode) loc env' (refsToLocals (Add x xn None) tmx)
+                                                                   (refsToLocals (Add x xn None) tmy)
+                                union ci !(union ct cs')
 
   unifyBothBinders mode loc env xfc x bx scx yfc y by scy
       = convertError loc env

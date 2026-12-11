@@ -65,7 +65,9 @@ import Idris.SetOptions
 import Idris.Syntax
 
 import Data.DPair
+import Data.List.HasLength
 import Data.List.Quantifiers
+import Data.Nat
 import Data.So
 import Data.Vect
 import Decidable.Equality
@@ -409,7 +411,7 @@ namespace Abstract
   ||| An environment whose binders hold no value: lambdas, function types,
   ||| pattern variables and their types. The evaluator reads a local of
   ||| such an environment as itself, stuck (`evalLocal` unfolds a `let`'s
-  ||| value alone, `Run.outerLet`), so a normal form under one is open in
+  ||| value alone, `Run.outerLetTail`), so a normal form under one is open in
   ||| the environment's variables. A `let` and a pattern `let` have no
   ||| constructor: a `let`'s variable enters as a `PVar`, and the value
   ||| keyed to it is put in where it is bound.
@@ -673,23 +675,25 @@ data Crossed : Scope -> Type where
   Crossing : RigCount -> Crossed bound -> Crossed (x :: bound)
 
 -- Where a walk is: the level the next binder it crosses binds at, the
--- binders it has crossed (`Bounds`), and each one's quantity (`Crossed`),
--- so that a variable it meets is known run-time or not.
+-- binders it has crossed (`Bounds` + O(1) `QuoteBounds`), and each one's
+-- quantity (`Crossed`), so that a variable it meets is known run-time or not.
 record At (bound : Scope) where
   constructor MkAt
   level : Int
   bounds : Bounds bound
+  qb : QuoteBounds level bound
   crossed : Crossed bound
 
 -- The walk past one more binder, of a quantity.
 past : (x : Name) -> RigCount -> At bound -> At (x :: bound)
-past x rig (MkAt level bounds crossed) = MkAt (level + 1) (Add x (levelName level) bounds) (Crossing rig crossed)
+past x rig (MkAt level bounds qb crossed)
+  = MkAt (level + 1) (Add x (levelName level) bounds) (pushBound x level qb) (Crossing rig crossed)
 
 -- Whether a variable of a walk's scope is run-time: one the walk crossed
 -- by its binder's quantity there, one of the scope the walk reads in by
 -- its binder's in the environment.
 runtimeVar : {vars : Scope} -> Crossed bound -> Env Term vars -> (idx : Nat) -> (0 _ : IsVar n idx (bound ++ vars)) -> Bool
-runtimeVar NoneCrossed env idx p = not (isErased (multiplicity (getBinder p env)))
+runtimeVar NoneCrossed env idx p = not (isErased (multiplicityAt p env))
 runtimeVar (Crossing rig _) env Z _ = not (isErased rig)
 runtimeVar (Crossing _ crossed) env (S k) p = runtimeVar crossed env k (dropLater p)
 
@@ -739,7 +743,8 @@ mutual
   -- term names it, and in place, so no local the term never names is
   -- written and no written term is copied to move it under binders; a
   -- local the evaluator already ran is a value, read back by `value`.
-  writtenOver : {0 inner, around, free : Scope} -> {0 ext : Scope} -> (0 _ : Outer free ext) ->
+  covering
+  writtenOver : {0 inner, around, free : Scope} -> {0 ext : Scope} -> (o : Outer free ext) ->
                 (value : Closure free -> Core (Term free)) -> SizeOf around -> SizeOf inner -> SizeOf vs -> LocalEnv free vs ->
                 Term (inner ++ (vs ++ ext)) -> Core (Term (inner ++ (around ++ free)))
   writtenOver {inner} {around} {free} o value sh inn vsz locs (Local fc r idx p) = case locateNVar inn (MkNVar p) of
@@ -748,7 +753,7 @@ mutual
       Left (MkNVar q') =>
         (\t => Builtin.replace {p = \s => Term s} (underBoth inner around free) t) <$> localWritten value (inn + sh) q' locs
       Right (MkNVar {nvarIdx} q'') =>
-        pure (Local fc r (size inn + (size sh + nvarIdx)) (weakenIsVar inn (weakenIsVar sh (outerVar o q''))))
+        pure (Local fc r (size inn + (size sh + outerIdx o nvarIdx)) (weakenIsVar inn (weakenIsVar sh (outerVar o q''))))
   writtenOver o value sh inn vsz locs (Ref fc nt n) = pure (Ref fc nt n)
   writtenOver o value sh inn vsz locs (Meta fc n i args) = Meta fc n i <$> writtenAll o value sh inn vsz locs args
   writtenOver o value sh inn vsz locs (Bind fc x b sc) =
@@ -766,24 +771,31 @@ mutual
 
   -- The local a closure's term names, its closure written where it
   -- stands, under `around` binders.
+  covering
   localWritten : {i : Nat} -> (value : Closure free -> Core (Term free)) -> SizeOf around -> (0 _ : IsVar n i vs) ->
                  LocalEnv free vs -> Core (Term (around ++ free))
-  localWritten {i = Z} value sh First (cl :: _) = closureUnder value sh cl
-  localWritten {i = S k} value sh (Later q) (_ :: cls) = localWritten value sh q cls
+  localWritten {i = Z} value sh First (ConsL cl _) = closureUnder value sh cl
+  localWritten {i = S k} value sh (Later q) (ConsL _ cls) = localWritten value sh q cls
+  localWritten {i} value sh p (FrameL len hl vec) = closureUnder value sh (index1 vec (natToFinLT i {prf = isVarLT hl p}))
+  localWritten value sh First EmptyL impossible
+  localWritten value sh (Later _) EmptyL impossible
 
   -- A closure written under `around` binders: a term not yet run, as
   -- written (`writtenOver`); a value, read back by `value`, then under them.
+  covering
   closureUnder : (value : Closure free -> Core (Term free)) -> SizeOf around -> Closure free -> Core (Term (around ++ free))
   closureUnder value sh (MkClosure {vars = vs} o _ locs _ tm) = writtenOver o value sh zero (mkSizeOf vs) locs tm
   closureUnder value sh cl = weakenNs sh <$> value cl
 
-  writtenAll : {0 ext : Scope} -> (0 _ : Outer free ext) -> (value : Closure free -> Core (Term free)) -> SizeOf around ->
+  covering
+  writtenAll : {0 ext : Scope} -> (o : Outer free ext) -> (value : Closure free -> Core (Term free)) -> SizeOf around ->
                SizeOf inner -> SizeOf vs -> LocalEnv free vs -> List (Term (inner ++ (vs ++ ext))) ->
                Core (List (Term (inner ++ (around ++ free))))
   writtenAll o value sh inn vsz locs [] = pure []
   writtenAll o value sh inn vsz locs (t :: ts) = (::) <$> writtenOver o value sh inn vsz locs t <*> writtenAll o value sh inn vsz locs ts
 
-  writtenPi : {0 ext : Scope} -> (0 _ : Outer free ext) -> (value : Closure free -> Core (Term free)) -> SizeOf around ->
+  covering
+  writtenPi : {0 ext : Scope} -> (o : Outer free ext) -> (value : Closure free -> Core (Term free)) -> SizeOf around ->
               SizeOf inner -> SizeOf vs -> LocalEnv free vs -> PiInfo (Term (inner ++ (vs ++ ext))) ->
               Core (PiInfo (Term (inner ++ (around ++ free))))
   writtenPi o value sh inn vsz locs Implicit = pure Implicit
@@ -791,7 +803,8 @@ mutual
   writtenPi o value sh inn vsz locs AutoImplicit = pure AutoImplicit
   writtenPi o value sh inn vsz locs (DefImplicit t) = DefImplicit <$> writtenOver o value sh inn vsz locs t
 
-  writtenBinder : {0 ext : Scope} -> (0 _ : Outer free ext) -> (value : Closure free -> Core (Term free)) -> SizeOf around ->
+  covering
+  writtenBinder : {0 ext : Scope} -> (o : Outer free ext) -> (value : Closure free -> Core (Term free)) -> SizeOf around ->
                   SizeOf inner -> SizeOf vs -> LocalEnv free vs -> Binder (Term (inner ++ (vs ++ ext))) ->
                   Core (Binder (Term (inner ++ (around ++ free))))
   writtenBinder o value sh inn vsz locs (Lam fc r p ty) = Lam fc r <$> writtenPi o value sh inn vsz locs p <*> writtenOver o value sh inn vsz locs ty
@@ -824,15 +837,15 @@ mutual
   ||| Every local of an environment held only (`HeldOnly`).
   public export
   data LocalsHeldOnly : LocalEnv free vs -> Type where
-    NoLocalsHeld : LocalsHeldOnly []
-    LocalHeldOnly : HeldOnly cl -> LocalsHeldOnly cls -> LocalsHeldOnly (cl :: cls)
+    NoLocalsHeld : LocalsHeldOnly EmptyL
+    LocalHeldOnly : HeldOnly cl -> LocalsHeldOnly cls -> LocalsHeldOnly (ConsL cl cls)
 
 mutual
   ||| A closure held only (`HeldOnly`): its own term and every local it
   ||| holds that the evaluator has not run, at every depth, given the
   ||| written running (`writtenEvaluation`); a local already run held as it
   ||| is.
-  export
+  export covering
   heldOnly : Closure free -> Subset (Closure free) HeldOnly
   heldOnly (MkClosure o opts locs env tm) =
     let Element locs' held = localsHeldOnly locs in Element (MkClosure o (writtenEvaluation opts) locs' env tm) (TermHeldOnly held)
@@ -844,12 +857,27 @@ mutual
         Element val' hval = heldOnly val in
         Element (MkSharedClosure var' val') (SharedHeldOnly hvar hval)
 
+  covering
+  frameHeldOnly : {0 suf : Scope} -> Vector len (Closure free) ->
+                  (done, left : Nat) -> (0 _ : done + left = len) ->
+                  (0 _ : HasLength left suf) ->
+                  Subset (LocalEnv free suf) LocalsHeldOnly
+  frameHeldOnly _ _ Z _ Z = Element EmptyL NoLocalsHeld
+  frameHeldOnly vec done (S left) eq (S hl) =
+    let 0 next = trans (plusSuccRightSucc done left) eq
+        j = natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))}
+        Element cl' h = heldOnly (index1 vec j)
+        Element cls' hs = frameHeldOnly vec (S done) left next hl in
+    Element (ConsL cl' cls') (LocalHeldOnly h hs)
+
+  covering
   localsHeldOnly : LocalEnv free vs -> Subset (LocalEnv free vs) LocalsHeldOnly
-  localsHeldOnly [] = Element [] NoLocalsHeld
-  localsHeldOnly (cl :: cls) =
+  localsHeldOnly EmptyL = Element EmptyL NoLocalsHeld
+  localsHeldOnly (FrameL len hl vec) = frameHeldOnly vec Z len Refl hl
+  localsHeldOnly (ConsL cl cls) =
     let Element cl' h = heldOnly cl
         Element cls' hs = localsHeldOnly cls in
-    Element (cl' :: cls') (LocalHeldOnly h hs)
+    Element (ConsL cl' cls') (LocalHeldOnly h hs)
 
 -- What a walk keeps of one scope it walks in, by the kind of form it makes
 -- (`FormKind`): nothing, for a keying form (`KeepsNothing`); for an index
@@ -927,7 +955,7 @@ data RootRead = RootInForm | RootInHead
 covering
 formOf : {0 kind : FormKind} -> (ctx : Frozen) -> (reading : FormReading kind) -> RootRead ->
          {vars : Scope} -> (env : Env Term vars) -> NF vars -> Core (Form kind vars)
-formOf ctx reading root env v = formQuote root (MkAt 0 None NoneCrossed) !(started reading.stuckOf) v
+formOf ctx reading root env v = formQuote root (MkAt 0 None (emptyQuoteBounds 0) NoneCrossed) !(started reading.stuckOf) v
   where
     -- A value read as its `RootRead` says: in the form, or in head form
     -- (`ArgumentInHead`), where a binder's scope is read in head form, a
@@ -958,7 +986,7 @@ formOf ctx reading root env v = formQuote root (MkAt 0 None NoneCrossed) !(start
     etaLong : FC -> NF vars -> NF vars
     etaLong fc v =
       NBind fc (knownUN Kx) (Lam fc top Explicit (MkNFClosure ev env (NErased fc Placeholder)))
-            (Evaluating {x = knownUN Kx} Leaf ev env (the (LocalEnv vars [knownUN Karg]) [MkNFClosure ev env v])
+            (Evaluating {x = knownUN Kx} Leaf ev env (the (LocalEnv vars [knownUN Karg]) (ConsL (MkNFClosure ev env v) EmptyL))
                         (App fc (Local fc Nothing 1 (Later First)) (Local fc Nothing 0 First)) [])
       where
         ev : Evaluation
@@ -1211,8 +1239,8 @@ formOf ctx reading root env v = formQuote root (MkAt 0 None NoneCrossed) !(start
     -- definition over it.
     formQuote rootRead at kept@(KeepsRead _ _ _ _) (NApp fc v@(NRef (StuckOn (UnderApplied _)) n) args) =
       formQuote rootRead at kept (etaLong fc (NApp fc v args))
-    formQuote rootRead at kept (NApp fc (NRef rk n) args) = stuckApplied at kept fc (headRef at.bounds fc (nameTypeOf rk) n) (readsAt rootRead (reading.functionOf n) args) args
-    formQuote rootRead {bound} at kept (NApp fc (NLocal r idx p) args) = stuckApplied at kept fc (headLocal bound fc r p) (readsAt rootRead [] args) args
+    formQuote rootRead at kept (NApp fc (NRef rk n) args) = stuckApplied at kept fc (headRefQB at.qb fc (nameTypeOf rk) n) (readsAt rootRead (reading.functionOf n) args) args
+    formQuote rootRead at kept (NApp fc (NLocal r idx p) args) = stuckApplied at kept fc (headLocalQB at.qb fc r p) (readsAt rootRead [] args) args
     formQuote rootRead at kept (NDelayed fc r arg) = DelayedPart fc r <$> formQuote rootRead at kept arg
     formQuote _ at kept v = WholePart <$> whole at v
 

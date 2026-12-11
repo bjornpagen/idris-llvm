@@ -32,6 +32,8 @@ import Data.List
 import Data.SortedMap
 import Libraries.Data.IntMap
 import Data.String
+import Linear.Bytes
+import Parser.Lexer.Tape
 
 import System
 import System.File
@@ -249,16 +251,15 @@ readHeader : {auto c : Ref Ctxt Defs} ->
              {auto o : Ref ROpts REPLOpts} ->
              (path : String) -> (origin : ModuleIdent) -> Core Module
 readHeader path origin
-    = do Right res <- coreLift (readFile path)
+    = do Right sb <- coreLift (fileBytes path)
             | Left err => throw (FileErr path err)
          -- Stop at the first :, that's definitely not part of the header, to
-         -- save lexing the whole file unnecessarily
-         setCurrentElabSource res -- for error printing purposes
+         -- save lexing the whole file unnecessarily.
          Right (ws, _, _, mod) <-
-             runParserTo (PhysicalIdrSrc origin)
-                         (isLitFile path) (is ':') res
-                         (progHdr (PhysicalIdrSrc origin))
-            | Left err => throw err
+             runParserBytes (PhysicalIdrSrc origin)
+                            (isLitFile path) True sb progHdr
+            | Left err => do setCurrentElabSource (sliceUtf8 sb 0 (cast sb.len))
+                             throw err
          traverse_ recordWarning ws
          pure mod
 
@@ -288,33 +289,30 @@ processMod : {auto c : Ref Ctxt Defs} ->
              (sourceFileName : String) ->
              (ttcFileName : String) ->
              (msg : Doc IdrisAnn) ->
-             (sourcecode : String) ->
+             (sourcebytes : SourceBytes) ->
              (origin : ModuleIdent) ->
              Core (List Error)
-processMod sourceFileName ttcFileName msg sourcecode origin
+processMod sourceFileName ttcFileName msg sourcebytes origin
     = catch (do
-        setCurrentElabSource sourcecode
+        setCurrentElabSource (sliceUtf8 sourcebytes 0 (cast sourcebytes.len))
         session <- getSession
-
-        -- The header gives the imports.
-        moduleHeader <- readHeader sourceFileName origin
-        let ns = moduleNS moduleHeader
-
-        -- Add an implicit prelude import
-        let allImports =
-          if (session.noprelude || moduleNS moduleHeader == nsAsModuleIdent preludeNS)
-             then imports moduleHeader
-             else addPrelude $ imports moduleHeader
 
         iputStrLn msg
         Right (ws, uses, spelling, mod) <-
             logTime 2 ("Parsing " ++ sourceFileName) $
-              runParser (PhysicalIdrSrc origin)
-                        (isLitFile sourceFileName)
-                        sourcecode
-                        (do p <- prog (PhysicalIdrSrc origin); eoi; pure p)
+              runParserBytes (PhysicalIdrSrc origin)
+                             (isLitFile sourceFileName)
+                             False
+                             sourcebytes
+                             prog
           | Left err => pure [err]
         traverse_ recordWarning ws
+
+        let ns = moduleNS mod
+        let allImports =
+          if (session.noprelude || ns == nsAsModuleIdent preludeNS)
+             then imports mod
+             else addPrelude $ imports mod
 
         setPragmaUses uses
         setSourceSpelling spelling
@@ -357,12 +355,12 @@ process : {auto c : Ref Ctxt Defs} ->
           (ttcFileName : String) ->
           Core (List Error)
 process msgPrefix buildMsg sourceFileName ident ttcFileName
-    = do Right res <- coreLift (readFile sourceFileName)
+    = do Right sb <- coreLift (fileBytes sourceFileName)
                | Left err => pure [FileErr sourceFileName err]
          catch (do errs <- logTime 1 ("Elaborating " ++ sourceFileName) $
                               processMod sourceFileName ttcFileName
                                          (msgPrefix <++> "Building" <++> buildMsg)
-                                         res ident
+                                         sb ident
                    if isNil errs
                       then
                         do makeBuildDirectory ident

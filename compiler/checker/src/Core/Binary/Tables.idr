@@ -33,6 +33,22 @@ Eq Locale where
   VirtualIn o == VirtualIn o' = o == o'
   _ == _ = False
 
+originOrder : OriginDesc -> OriginDesc -> Ordering
+originOrder (PhysicalIdrSrc a) (PhysicalIdrSrc b) = compare a b
+originOrder (PhysicalIdrSrc _) _ = LT
+originOrder (PhysicalPkgSrc _) (PhysicalIdrSrc _) = GT
+originOrder (PhysicalPkgSrc a) (PhysicalPkgSrc b) = compare a b
+originOrder (PhysicalPkgSrc _) (Virtual _) = LT
+originOrder (Virtual Interactive) (Virtual Interactive) = EQ
+originOrder (Virtual _) _ = GT
+
+export
+Ord Locale where
+  compare (InSourceOf o) (InSourceOf o') = originOrder o o'
+  compare (InSourceOf _) (VirtualIn _) = LT
+  compare (VirtualIn _) (InSourceOf _) = GT
+  compare (VirtualIn o) (VirtualIn o') = originOrder o o'
+
 ||| The location in a locale, from its start to its end.
 export
 locatedAt : Locale -> FilePos -> FilePos -> FC
@@ -77,4 +93,4 @@ noFileTables = MkFileTables noSpellings 0 (Array.fromList []) 0 (Array.fromList 
 ||| The full name at a number of a file's table of names.
 export
 tableName : (tables : FileTables) -> Fin tables.nameCount -> Name
-tableName tables k = tables.names !! [<k]
+tableName tables k = index1 tables.names k

@@ -6,7 +6,10 @@ import Core.Context
 import Core.Env
 import public Core.Evaluation
 
+import Array
+import Data.List.HasLength
 import Data.List.Quantifiers
+import Libraries.Data.List.SizeOf
 
 %default total
 
@@ -38,15 +41,16 @@ tcOnly : Evaluation
 tcOnly = MkEvaluation ByVisibility (RunsSome InlinesForTotality SolvesRelevantHoles) KeepsAs
 
 ||| What a term evaluated under a local environment is scoped over beyond
-||| the local environment's variables: the whole outer environment, or
-||| nothing. A case tree's leaf mentions only the variables its walk binds,
-||| which the local environment holds, so it is evaluated in its own scope
-||| (`Leaf`) and is never rebuilt into the scope of the term that unfolded
-||| it; every other term is scoped over the outer environment too (`Whole`).
+||| the local environment's variables: the whole outer environment (`Whole`),
+||| nothing (`Leaf`), or a defining tail scope of the outer environment
+||| (`Tail`), whose free variables shift by `size shift` into `free` without
+||| copying the term's AST by `weakenNs`.
 public export
 data Outer : (free, ext : Scope) -> Type where
   Whole : Outer free free
   Leaf : Outer free Scope.empty
+  Tail : {0 pref : Scope} -> (shift : SizeOf pref) -> (0 same : pref ++ ext = free) ->
+         Outer free ext
 
 ||| Whose evaluation answers a question a run stopped at: whichever run
 ||| reads the value again, or the evaluation a term the run read was made
@@ -99,14 +103,21 @@ nameTypeOf BoundName = Bound
 nameTypeOf (StuckOn _) = Func
 
 mutual
+  ||| A 2-tier chunked local environment: a flat `Vector` frame (`FrameL`) for
+  ||| function arguments populated once from the call stack (O(1) `index1`
+  ||| access), topped by a small linked prefix (`ConsL`) for pattern-match
+  ||| fields, lambdas, and `let`s, or empty (`EmptyL`).
   public export
-  LocalEnv : Scope -> Scope -> Type
-  LocalEnv free = All (\_ => Closure free)
+  data LocalEnv : Scope -> Scope -> Type where
+    EmptyL : LocalEnv free []
+    FrameL : (len : Nat) -> (0 _ : HasLength len args) ->
+             Vector len (Closure free) -> LocalEnv free args
+    ConsL  : Closure free -> LocalEnv free vs -> LocalEnv free (x :: vs)
 
   public export
   data Closure : Scoped where
        MkClosure : {vars : _} -> {0 ext : Scope} ->
-                   (0 _ : Outer free ext) ->
+                   (o : Outer free ext) ->
                    (opts : Evaluation) ->
                    LocalEnv free vars ->
                    Env Term free ->
@@ -150,7 +161,7 @@ mutual
   public export
   data ScopeClosure : Scoped where
        Evaluating : {x : Name} -> {vars : _} -> {0 ext : Scope} ->
-                    (0 _ : Outer free ext) ->
+                    (o : Outer free ext) ->
                     (opts : Evaluation) ->
                     Env Term free -> LocalEnv free vars ->
                     Term (x :: Scope.addInner ext vars) -> List (FC, Closure free) -> ScopeClosure free
@@ -159,7 +170,7 @@ mutual
        ||| the argument bound where the `let` bound it, shared with the
        ||| `let`'s value (`MkSharedClosure`).
        Sharing : {x : Name} -> {vars : _} -> {0 ext : Scope} ->
-                 (0 _ : Outer free ext) ->
+                 (o : Outer free ext) ->
                  (opts : Evaluation) ->
                  Env Term free -> LocalEnv free vars -> (value : Closure free) ->
                  Term (x :: Scope.addInner ext vars) -> List (FC, Closure free) -> ScopeClosure free
@@ -213,7 +224,7 @@ ClosedNF = NF []
 namespace LocalEnv
   public export
   empty : LocalEnv free Scope.empty
-  empty = []
+  empty = EmptyL
 
 ||| A constructor's field as a reader that takes values apart reads it
 ||| before evaluating it. The predecessor of a closed natural held as its

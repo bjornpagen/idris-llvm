@@ -15,6 +15,7 @@ import public Core.WithData
 
 import public Algebra.SizeChange
 
+import Data.Bits
 import Data.IOArray
 import Data.IORef
 import Data.List1
@@ -614,6 +615,221 @@ export
 decodedUnimported : Name -> GlobalDef -> Unimported -> Unimported
 decodedUnimported n def = { definitions $= insert n (Decoded def) }
 
+fnvOffset : Bits64
+fnvOffset = 14695981039346656037
+
+fnvPrime : Bits64
+fnvPrime = 1099511628211
+
+mixWord : Bits64 -> Bits64 -> Bits64
+mixWord h x = (xor h x) * fnvPrime
+
+mixInt : Bits64 -> Int -> Bits64
+mixInt h x = mixWord h (cast x)
+
+avalanche64 : Bits64 -> Bits64
+avalanche64 h0 =
+  let h1 = (xor h0 (shiftR h0 33)) * 0xff51afd7ed558ccd
+      h2 = (xor h1 (shiftR h1 33)) * 0xc4ceb9fe1a85ec53
+  in xor h2 (shiftR h2 33)
+
+hashIdents : Bits64 -> List Ident -> Bits64
+hashIdents h [] = h
+hashIdents h (i :: is) = hashIdents (mixInt h (identId i)) is
+
+hashUserName : Bits64 -> UserName -> Bits64
+hashUserName h (Basic i) = mixInt (mixWord h 0) (identId i)
+hashUserName h (Field i) = mixInt (mixWord h 2) (identId i)
+hashUserName h Underscore = mixWord h 3
+
+-- Matches `Eq Name` structurally: `DN _ n` ignores its display identifier.
+hashNameAcc : Bits64 -> Name -> Bits64
+hashNameAcc h (NS ns n) = hashIdents (hashNameAcc (mixWord h 0) n) (unsafeUnfoldNamespace ns)
+hashNameAcc h (UN un) = hashUserName (mixWord h 1) un
+hashNameAcc h (MN i y) = mixInt (mixInt (mixWord h 2) y) (identId i)
+hashNameAcc h (PV n y) = mixInt (hashNameAcc (mixWord h 3) n) y
+hashNameAcc h (DN _ n) = hashNameAcc (mixWord h 4) n
+hashNameAcc h (Nested (a, b) n) = mixInt (mixInt (hashNameAcc (mixWord h 6) n) a) b
+hashNameAcc h (CaseBlock owner ord) = mixWord (hashNameAcc (mixWord h 7) owner) (cast ord)
+hashNameAcc h (WithBlock owner ord) = mixWord (hashNameAcc (mixWord h 8) owner) (cast ord)
+hashNameAcc h (Resolved i) = mixInt (mixWord h 9) i
+
+||| Hash of a `Name` over its interned integer identifier ids and structure,
+||| consistent with `Eq Name`.
+export
+hashName : Name -> Bits64
+hashName n = avalanche64 (hashNameAcc fnvOffset n)
+
+baseBucket : Bits64 -> Int -> Int
+baseBucket h mask = cast {from = Bits64, to = Int} (h .&. cast {from = Int, to = Bits64} mask)
+
+%prefix_record_projections off
+
+record ResolvedEntry where
+  constructor MkResolvedEntry
+  entryHash : Bits64
+  entryName : Name
+  entryIdx : Int
+
+record ResolvedTable where
+  constructor MkResolvedTable
+  tblCap : Int
+  tblMask : Int
+  tblLimit : Int
+  tblUsed : Int
+  tblHwm : Int
+  tblSlots : IOArray ResolvedEntry
+
+%prefix_record_projections on
+
+||| Monotonic open-addressed flat hash table of top-level `(Name -> Int)`
+||| bindings. Entries are append-only while `Context.baseWatermark == tblHwm`:
+||| older snapshots see only entries with `entryIdx < snapshot.baseWatermark`
+||| and never observe later writes; branched or post-rollback writes stay in
+||| `Context.overlayResolved`.
+export
+record BaseResolved where
+  constructor MkBaseResolved
+  state : IORef ResolvedTable
+
+data BaseProbe = BaseHit Int | BaseEmpty Int | BaseFull
+
+probeBase : IOArray ResolvedEntry -> Int -> Bits64 -> Name -> Int -> Nat -> IO BaseProbe
+probeBase _ _ _ _ _ Z = pure BaseFull
+probeBase slots mask h n idx (S rem) = do
+  Nothing <- readArray slots idx
+    | Just e =>
+        if e.entryHash == h && e.entryName == n
+           then pure (BaseHit e.entryIdx)
+           else probeBase slots mask h n ((idx + 1) .&. mask) rem
+  pure (BaseEmpty idx)
+
+placeBaseFresh : IOArray ResolvedEntry -> Int -> ResolvedEntry -> Int -> Nat -> IO ()
+placeBaseFresh _ _ _ _ Z = pure ()
+placeBaseFresh dst mask e idx (S rem) = do
+  Nothing <- readArray dst idx
+    | Just _ => placeBaseFresh dst mask e ((idx + 1) .&. mask) rem
+  ignore (writeArray dst idx e)
+
+rehashBase : ResolvedTable -> IO ResolvedTable
+rehashBase tbl = do
+  let newCap = tbl.tblCap * 2
+  let newMask = newCap - 1
+  let newLimit = tbl.tblLimit * 2
+  newSlots <- newArray newCap
+  copyAll tbl.tblSlots newSlots newMask (cast {to = Nat} newCap) 0 (cast {to = Nat} tbl.tblCap)
+  pure (MkResolvedTable newCap newMask newLimit tbl.tblUsed tbl.tblHwm newSlots)
+  where
+    copyAll : IOArray ResolvedEntry -> IOArray ResolvedEntry -> Int -> Nat -> Int -> Nat -> IO ()
+    copyAll _ _ _ _ _ Z = pure ()
+    copyAll src dst mask capNat i (S rem) = do
+      Just e <- readArray src i
+        | Nothing => copyAll src dst mask capNat (i + 1) rem
+      placeBaseFresh dst mask e (baseBucket e.entryHash mask) capNat
+      copyAll src dst mask capNat (i + 1) rem
+
+initResolvedCap : Int
+initResolvedCap = 2048
+
+initResolvedLimit : Int
+initResolvedLimit = 1280
+
+export
+newBaseResolved : IO BaseResolved
+newBaseResolved = do
+  slots <- newArray initResolvedCap
+  ref <- newIORef (MkResolvedTable initResolvedCap (initResolvedCap - 1) initResolvedLimit 0 0 slots)
+  pure (MkBaseResolved ref)
+
+export
+baseLookupHashed : BaseResolved -> Bits64 -> Name -> Int -> IO (Maybe Int)
+baseLookupHashed (MkBaseResolved ref) h n watermark =
+  if watermark <= 0
+     then pure Nothing
+     else do
+       tbl <- readIORef ref
+       case !(probeBase tbl.tblSlots tbl.tblMask h n (baseBucket h tbl.tblMask) (cast {to = Nat} tbl.tblCap)) of
+         BaseHit idx => pure (if idx < watermark then Just idx else Nothing)
+         _ => pure Nothing
+
+export
+baseLookup : BaseResolved -> Name -> Int -> IO (Maybe Int)
+baseLookup br n watermark =
+  if watermark <= 0
+     then pure Nothing
+     else baseLookupHashed br (hashName n) n watermark
+
+-- Monotonically insert `(h, n, idx)` into `BaseResolved` when `watermark`
+-- equals the table's high-water mark, `idx >= tblHwm`, and `n` is absent.
+-- Returns `True` iff inserted (caller advances `baseWatermark := idx + 1`);
+-- otherwise leaves `BaseResolved` untouched (caller inserts into overlay).
+export
+baseTryInsert : BaseResolved -> Bits64 -> Name -> Int -> Int -> IO Bool
+baseTryInsert (MkBaseResolved ref) h n idx watermark = do
+  tbl <- readIORef ref
+  if watermark /= tbl.tblHwm || idx < tbl.tblHwm
+     then pure False
+     else do
+       case !(probeBase tbl.tblSlots tbl.tblMask h n (baseBucket h tbl.tblMask) (cast {to = Nat} tbl.tblCap)) of
+         BaseHit _ => pure False
+         BaseEmpty slot => do
+           if tbl.tblUsed < tbl.tblLimit
+              then do
+                ignore (writeArray tbl.tblSlots slot (MkResolvedEntry h n idx))
+                writeIORef ref ({ tblUsed := tbl.tblUsed + 1, tblHwm := idx + 1 } tbl)
+              else do
+                grown <- rehashBase tbl
+                placeBaseFresh grown.tblSlots grown.tblMask (MkResolvedEntry h n idx)
+                               (baseBucket h grown.tblMask) (cast {to = Nat} grown.tblCap)
+                writeIORef ref ({ tblUsed := grown.tblUsed + 1, tblHwm := idx + 1 } grown)
+           pure True
+         BaseFull => do
+           grown <- rehashBase tbl
+           placeBaseFresh grown.tblSlots grown.tblMask (MkResolvedEntry h n idx)
+                          (baseBucket h grown.tblMask) (cast {to = Nat} grown.tblCap)
+           writeIORef ref ({ tblUsed := grown.tblUsed + 1, tblHwm := idx + 1 } grown)
+           pure True
+
+-- Promote non-shadowed entries from a committing top-level branch overlay
+-- into `BaseResolved` when `watermark == tblHwm`, keeping `overlayResolved`
+-- empty on the common path after `commit`.
+export
+baseCommitOverlay : BaseResolved -> Int -> Int -> NameMap Int -> IO (Int, NameMap Int)
+baseCommitOverlay (MkBaseResolved ref) watermark nextIdx overlay = do
+  tbl <- readIORef ref
+  if watermark /= tbl.tblHwm || nextIdx < tbl.tblHwm
+     then pure (watermark, overlay)
+     else do
+       let oldHwm = tbl.tblHwm
+       (tbl', remOverlay) <- promoteAll oldHwm tbl NameMap.empty (NameMap.toList overlay)
+       writeIORef ref ({ tblHwm := nextIdx } tbl')
+       pure (nextIdx, remOverlay)
+  where
+    promoteAll : Int -> ResolvedTable -> NameMap Int -> List (Name, Int) -> IO (ResolvedTable, NameMap Int)
+    promoteAll _ cur rem [] = pure (cur, rem)
+    promoteAll oldHwm cur rem ((k, i) :: rest) =
+      if i < oldHwm
+         then promoteAll oldHwm cur (insert k i rem) rest
+         else do
+           let h = hashName k
+           case !(probeBase cur.tblSlots cur.tblMask h k (baseBucket h cur.tblMask) (cast {to = Nat} cur.tblCap)) of
+             BaseHit _ => promoteAll oldHwm cur (insert k i rem) rest
+             BaseEmpty slot =>
+               if cur.tblUsed < cur.tblLimit
+                  then do
+                    ignore (writeArray cur.tblSlots slot (MkResolvedEntry h k i))
+                    promoteAll oldHwm ({ tblUsed := cur.tblUsed + 1 } cur) rem rest
+                  else do
+                    grown <- rehashBase cur
+                    placeBaseFresh grown.tblSlots grown.tblMask (MkResolvedEntry h k i)
+                                   (baseBucket h grown.tblMask) (cast {to = Nat} grown.tblCap)
+                    promoteAll oldHwm ({ tblUsed := grown.tblUsed + 1 } grown) rem rest
+             BaseFull => do
+               grown <- rehashBase cur
+               placeBaseFresh grown.tblSlots grown.tblMask (MkResolvedEntry h k i)
+                              (baseBucket h grown.tblMask) (cast {to = Nat} grown.tblCap)
+               promoteAll oldHwm ({ tblUsed := grown.tblUsed + 1 } grown) rem rest
+
 -- All the GlobalDefs. We can only have one context, because name references
 -- point at locations in here, and if we have more than one the indices won't
 -- match up. So, this isn't polymorphic.
@@ -624,6 +840,12 @@ record Context where
     nextEntry : Int
     -- Map from full name to its position in the context
     resolvedAs : NameMap Int
+    -- Two-tier O(1) index for `Core` name resolution: monotonic flat hash
+    -- table up to `baseWatermark`, shadowed by `overlayResolved` for branched
+    -- or post-rollback entries.
+    baseResolved : BaseResolved
+    baseWatermark : Int
+    overlayResolved : NameMap Int
     -- Map from usernames to all the possible names in all namespaces
     possibles : UserNameMap (List PossibleName)
     -- Each position's slot (`ContextSlot`), indexed by Int. Its size is the
@@ -658,12 +880,12 @@ record Context where
     -- restore of a saved context rolls it back.
     workDone : Ref Tally WorkDone
     -- The names of each module's file as this context resolves them, by the
-    -- module's number: at a name's number in the file's table, its entry
-    -- here once the context holds the name. A context made from this one
-    -- (a branch, a saved one restored) shares it: a name a file holds is
-    -- given its entry where the module that defines it is read, before any
-    -- branch, so the entry stays that name's.
-    resolvedIn : IORef (IntMap (IOArray Name))
+    -- module's dense sequential number: at a name's number in the file's
+    -- table, its entry here once the context holds the name. A context made
+    -- from this one (a branch, a saved one restored) shares it: a name a file
+    -- holds is given its entry where the module that defines it is read,
+    -- before any branch, so the entry stays that name's.
+    resolvedIn : WorldArray (IOArray Name)
     -- What the context reaches without importing it (`Unimported`), shared
     -- by every context made from this one, as `resolvedIn` is: what one of
     -- them reads of a module it reaches is a fact of the module, which no

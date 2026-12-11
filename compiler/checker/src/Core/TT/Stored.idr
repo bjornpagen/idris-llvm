@@ -316,8 +316,8 @@ bounded bd (SType _) b = ()
 -- its parts', and its bound bounds its locals and its children's.
 0 Laid : Vector n (Node n) -> Vector n Nat -> Vector n Nat -> Fin n -> Type
 Laid nodes slots bounds c
-    = (slots !! [<c] = S (partSlots (\d => slots !! [<d]) (nodes !! [<c])),
-       bounded (\d => bounds !! [<d]) (nodes !! [<c]) (bounds !! [<c]))
+    = (index1 slots c = S (partSlots (index1 slots) (index1 nodes c)),
+       bounded (index1 bounds) (index1 nodes c) (index1 bounds c))
 
 ------------------------------------------------------------------------------
 -- The arena
@@ -352,17 +352,17 @@ record Arena where
   0 laid : (c : Fin nodeCount) -> Laid nodes slots bounds c
 
 nodeAt : (a : Arena) -> Fin (nodeCount a) -> Node (nodeCount a)
-nodeAt a i = nodes a !! [<i]
+nodeAt a = index1 (nodes a)
 
 sizeAt : (a : Arena) -> Fin (nodeCount a) -> Nat
-sizeAt a i = slots a !! [<i]
+sizeAt a = index1 (slots a)
 
 boundAt : (a : Arena) -> Fin (nodeCount a) -> Nat
-boundAt a i = bounds a !! [<i]
+boundAt a = index1 (bounds a)
 
 ||| The location of a slot: the arena's own, which the slot names.
 locAt : (a : Arena) -> Fin (locCount a) -> FC
-locAt a r = locations a !! [<locationAt a !! [<r]]
+locAt a r = index1 (locations a) (index1 (locationAt a) r)
 
 0 sized : (a : Arena) -> (c : Fin (nodeCount a)) ->
           sizeAt a c = S (partSlots (sizeAt a) (nodeAt a c))
@@ -381,28 +381,6 @@ data Root : Scoped where
   MkRoot : (arena : Arena) -> (node : Fin (nodeCount arena)) -> (slot : Nat) ->
            (0 fits : LTE (slot + sizeAt arena node) (locCount arena)) ->
            (0 scoped : LTE (boundAt arena node) (length vars)) -> Root vars
-
-------------------------------------------------------------------------------
--- Columns
-------------------------------------------------------------------------------
-
-||| A column being built: its cells in the order they were added, its
-||| length in its type.
-data Column : Nat -> Type -> Type where
-  NoCells : Column Z a
-  Then : Column n a -> a -> Column (S n) a
-
-||| A column's cells in the order they were added, and that there are `k`
-||| of them, which only the type says.
-cells : Column k a -> Subset (List a) (\xs => length xs = k)
-cells col = let Element xs same = after col [] in
-                Element xs (trans same (plusZeroRightNeutral k))
-  where
-    after : Column j a -> (acc : List a) -> Subset (List a) (\xs => length xs = j + length acc)
-    after NoCells acc = Element acc Refl
-    after {j = S i} (Then col x) acc
-        = let Element xs same = after col (x :: acc) in
-              Element xs (trans same (sym (plusSuccRightSucc i (length acc))))
 
 ------------------------------------------------------------------------------
 -- Deciding what an arena holds
@@ -471,8 +449,8 @@ boundHolds bd (SType _) b = Just (Holding ())
 laidHolds : (nodes : Vector n (Node n)) -> (slots, bounds : Vector n Nat) -> (c : Fin n) ->
             Maybe (Holds (Laid nodes slots bounds c))
 laidHolds nodes slots bounds c
-    = both (sameAs (slots !! [<c]) (S (partSlots (\d => slots !! [<d]) (nodes !! [<c]))))
-           (boundHolds (\d => bounds !! [<d]) (nodes !! [<c]) (bounds !! [<c]))
+    = both (sameAs (index1 slots c) (S (partSlots (index1 slots) (index1 nodes c))))
+           (boundHolds (index1 bounds) (index1 nodes c) (index1 bounds c))
 
 0 finToNatSame : (c, d : Fin n) -> finToNat c = finToNat d -> c = d
 finToNatSame FZ FZ _ = Refl
@@ -517,15 +495,15 @@ everyBelow decide (S i) fits above
 record Freezing where
   constructor MkFreezing
   made : Nat
-  built : Column made (NodeOf Nat)
-  sizes : Column made Nat
-  bounds : Column made Nat
+  built : SnocList (NodeOf Nat)
+  sizes : SnocList Nat
+  bounds : SnocList Nat
   seen : SortedMap (NodeOf Nat) Nat
   located : Nat
-  locations : Column located FC
+  locations : SnocList FC
 
 initial : Freezing
-initial = MkFreezing Z NoCells NoCells NoCells SortedMap.empty Z NoCells
+initial = MkFreezing Z [<] [<] [<] SortedMap.empty Z [<]
 
 ||| Freezing one definition's terms into one arena.
 export
@@ -578,7 +556,7 @@ intern n sz bd st
     = case SortedMap.lookup n st.seen of
            Just i => MkPart st i sz bd
            Nothing =>
-             MkPart (MkFreezing (S st.made) (Then st.built n) (Then st.sizes sz) (Then st.bounds bd)
+             MkPart (MkFreezing (S st.made) (st.built :< n) (st.sizes :< sz) (st.bounds :< bd)
                                 (SortedMap.insert n st.made st.seen)
                                 st.located st.locations)
                     st.made sz bd
@@ -586,7 +564,7 @@ intern n sz bd st
 -- An occurrence's location, the next in preorder.
 locate : FC -> Freezing -> Freezing
 locate fc st
-    = MkFreezing st.made st.built st.sizes st.bounds st.seen (S st.located) (Then st.locations fc)
+    = MkFreezing st.made st.built st.sizes st.bounds st.seen (S st.located) (st.locations :< fc)
 
 -- Each kind of node that holds terms is frozen by a function of its own,
 -- so that every recursive call is on a part of its argument. A node's
@@ -699,8 +677,8 @@ export
 frozenArena : Freeze a -> (FrozenTerms, a)
 frozenArena (MkFreeze run)
     = let (st, x) = run initial in
-          (MkFrozenTerms st.made (cells st.built).fst (cells st.sizes).fst (cells st.bounds).fst
-                         st.located (cells st.locations).fst, x)
+          (MkFrozenTerms st.made (st.built <>> []) (st.sizes <>> []) (st.bounds <>> [])
+                         st.located (st.locations <>> []), x)
 
 ------------------------------------------------------------------------------
 -- Reading an arena
@@ -734,21 +712,21 @@ arenaOf : {n, k, d, l : Nat} -> (nodes : Vector n (Node n)) -> (slots, bounds : 
           (startLines, startCols, endLines, endCols : Vector d Int) -> (rows : Vector l Nat) -> Maybe Arena
 arenaOf nodes slots bounds locales atLocale sls scs els ecs rows
     = do Holding laid <- everyBelow (laidHolds nodes slots bounds) n reflexive noneAbove
-         Holding inLocales <- everyBelow {p = \r => LTE (atLocale !! [<r]) k}
-                                         (\r => atMost (atLocale !! [<r]) k) d reflexive noneAbove
-         Holding named <- everyBelow {p = \s => LT (rows !! [<s]) d}
-                                     (\s => atMost (S (rows !! [<s])) d) l reflexive noneAbove
+         Holding inLocales <- everyBelow {p = \r => LTE (index1 atLocale r) k}
+                                         (\r => atMost (index1 atLocale r) k) d reflexive noneAbove
+         Holding named <- everyBelow {p = \s => LT (index1 rows s) d}
+                                     (\s => atMost (S (index1 rows s)) d) l reflexive noneAbove
          pure (MkArena n nodes slots bounds d (tabulate [<d] (located inLocales)) l
-                       (tabulate [<l] (\[<s] => natToFinLT (rows !! [<s]) {prf = named s})) laid)
+                       (tabulate [<l] (\[<s] => natToFinLT (index1 rows s) {prf = named s})) laid)
   where
     -- The location a row holds, made of its numbers: none, or one in its
     -- locale, from its start to its end.
-    located : (0 _ : (r : Fin d) -> LTE (atLocale !! [<r]) k) -> Index [<d] -> FC
-    located inLocales [<r] with (atLocale !! [<r]) proof at
+    located : (0 _ : (r : Fin d) -> LTE (index1 atLocale r) k) -> Index [<d] -> FC
+    located inLocales [<r] with (index1 atLocale r) proof at
       _ | Z = EmptyFC
-      _ | S j = locatedAt (locales !! [<natToFinLT j {prf = replace {p = \c => LTE c k} at (inLocales r)}])
-                          (sls !! [<r], scs !! [<r])
-                          (els !! [<r], ecs !! [<r])
+      _ | S j = locatedAt (index1 locales (natToFinLT j {prf = replace {p = \c => LTE c k} at (inLocales r)}))
+                          (index1 sls r, index1 scs r)
+                          (index1 els r, index1 ecs r)
 
 ||| The root of an arena at a term's place in it, in a scope of `s`
 ||| variables. Nothing for a place outside the arena, or whose term's

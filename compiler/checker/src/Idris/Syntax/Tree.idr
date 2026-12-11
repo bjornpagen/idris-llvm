@@ -1,19 +1,15 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2026 Bjorn Pagen
-||| The parse tree: what the parser makes of a source, as columns, and the
-||| syntax it decodes to.
+||| Flat Structure-of-Arrays parse tree (`AstBuilder` / `ParseTree`) with
+||| structural `child < parent` decoding.
 |||
-||| The parser makes a node for each form it parses, its children made
-||| before it, each node holding its location, its children's ids and how
-||| many nodes its unfolding has. A subtree the grammar uses twice (a data
-||| type's return type in each of its constructors, a tuple section's
-||| variable in its lambda and in its pair) is one node with two parents, so
-||| the tree is a graph without cycles, and every child unfolds to fewer
-||| nodes than its parent. The nodes are made in the parse's state, so a
-||| branch that fails drops the nodes it made with the rest of what it made.
-||| Once the parse is done the nodes are frozen into columns read by
-||| position, and decoding them gives the terms, clauses and declarations
-||| the rest of the compiler reads.
+||| Nodes are allocated post-order into 5 parallel unboxed linear arrays
+||| (`kind : Bits8`, `sLC : Bits64`, `eLC : Bits64`, `d0 : Bits32`,
+||| `d1 : Bits32`) sharing a single `(n, cap, fits)` invariant, plus a dense
+||| `extras` vector only for compound/payload forms. Every child is minted
+||| strictly before its parent (`child.place < parent.place`), which proves
+||| decoding terminates without a `sizes` column, without `unfolding`/`Count`,
+||| and without a second `bounded` traversal on freeze.
 module Idris.Syntax.Tree
 
 import Idris.Syntax
@@ -21,30 +17,22 @@ import Idris.Syntax.Traversals
 import TTImp.TTImp
 
 import Array
-
 import Control.WellFounded
-import Data.DPair
+import Data.Bits
 import Data.List
 import Data.List1
 import Data.Maybe
 import Data.Nat
+import Data.Nat.Order.Properties
+import Data.Singleton
 import Data.So
-
 import Libraries.Data.WithDefault
-import Libraries.Text.Parser.Core
+import Linear.Notation
+import Linear.Vec
+import Parser.Lexer.Tape
 
 %default total
 
--- Core's and the grammars' own monad functions are hidden: every
--- applicative and monadic step here is an interface's, at the type the step
--- is taken in, and this module builds no grammar.
-%hide Libraries.Text.Parser.Core.(>>=)
-%hide Libraries.Text.Parser.Core.(>>)
-%hide Libraries.Text.Parser.Core.pure
-%hide Libraries.Text.Parser.Core.(<*>)
-%hide Libraries.Text.Parser.Core.(<*)
-%hide Libraries.Text.Parser.Core.(*>)
-%hide Libraries.Text.Parser.Core.(<|>)
 %hide Core.Core.(>>=)
 %hide Core.Core.(>>)
 %hide Core.Core.pure
@@ -53,7 +41,7 @@ import Libraries.Text.Parser.Core
 %hide Core.Core.map
 
 ------------------------------------------------------------------------------
--- Forms
+-- Forms & typed node indices
 ------------------------------------------------------------------------------
 
 ||| The syntax a node of the parse tree stands for.
@@ -62,26 +50,65 @@ data Form
   = FTerm | FClause | FDecl | FDo | FStr | FUpdate | FOpt | FData | FRecord
   | FTyDecl | FField | FWith | FNames | FBinder | FPlain | FImplicit
 
-||| A node a parse has made, of the form its rule gives: its place among
-||| the nodes made, and how many nodes it unfolds to, which is what its
-||| parent's count adds up.
-export
+||| A node minted in the parse tree: its dense index (`place`). Every child
+||| has strictly smaller `place` than any parent built from it.
+public export
 record Id (x : Form) where
   constructor MkId
   place : Nat
-  size : Nat
-
-||| A node of a frozen tree of `n` nodes, of the form it stands for.
-export
-record Within (n : Nat) (x : Form) where
-  constructor At
-  pos : Fin n
 
 ------------------------------------------------------------------------------
--- Nodes
+-- Packed FC & inline node kind tags (bits 0..5 = kind, bit 6 = EmptyFC, bit 7 = Virtual)
 ------------------------------------------------------------------------------
 
-||| A declaration without its location, each child the node of its form.
+FLAG_EMPTY_FC : Bits8; FLAG_EMPTY_FC = 0x40
+FLAG_VIRTUAL  : Bits8; FLAG_VIRTUAL  = 0x80
+KIND_MASK     : Bits8; KIND_MASK     = 0x3F
+
+NK_APP           : Bits8; NK_APP           = 1
+NK_WITH_APP      : Bits8; NK_WITH_APP      = 2
+NK_AUTO_APP      : Bits8; NK_AUTO_APP      = 3
+NK_BRACKETED     : Bits8; NK_BRACKETED     = 4
+NK_DOTTED        : Bits8; NK_DOTTED        = 5
+NK_DELAY         : Bits8; NK_DELAY         = 6
+NK_FORCE         : Bits8; NK_FORCE         = 7
+NK_DELAYED_LAZY  : Bits8; NK_DELAYED_LAZY  = 8
+NK_DELAYED_INF   : Bits8; NK_DELAYED_INF   = 9
+NK_BANG          : Bits8; NK_BANG          = 10
+NK_QUOTE         : Bits8; NK_QUOTE         = 11
+NK_UNQUOTE       : Bits8; NK_UNQUOTE       = 12
+NK_RELOCATED     : Bits8; NK_RELOCATED     = 13
+NK_PAIR          : Bits8; NK_PAIR          = 14
+NK_REWRITE       : Bits8; NK_REWRITE       = 15
+NK_NEW_PI        : Bits8; NK_NEW_PI        = 16
+NK_TYPE          : Bits8; NK_TYPE          = 17
+NK_IMPLICIT      : Bits8; NK_IMPLICIT      = 18
+NK_INFER         : Bits8; NK_INFER         = 19
+NK_SEARCH        : Bits8; NK_SEARCH        = 20
+NK_UNIT          : Bits8; NK_UNIT          = 21
+NK_CL_IMPOSSIBLE : Bits8; NK_CL_IMPOSSIBLE = 22
+NK_ST_EXP        : Bits8; NK_ST_EXP        = 23
+NK_ST_REWRITE    : Bits8; NK_ST_REWRITE    = 24
+NK_PC_INTERP     : Bits8; NK_PC_INTERP     = 25
+NK_EXTRA         : Bits8; NK_EXTRA         = 26
+
+%inline
+packFC : FC -> (Bits8, Bits64, Bits64)
+packFC EmptyFC = (FLAG_EMPTY_FC, 0, 0)
+packFC (MkFC _ (sl, sc) (el, ec)) = (0, packLC sl sc, packLC el ec)
+packFC (MkVirtualFC _ (sl, sc) (el, ec)) = (FLAG_VIRTUAL, packLC sl sc, packLC el ec)
+
+%inline
+unpackFC : OriginDesc -> Bits8 -> Bits64 -> Bits64 -> FC
+unpackFC origin k sLC eLC =
+  if (k .&. FLAG_EMPTY_FC) /= 0 then EmptyFC
+  else if (k .&. FLAG_VIRTUAL) /= 0 then MkVirtualFC origin (unpackPos sLC) (unpackPos eLC)
+  else MkFC origin (unpackPos sLC) (unpackPos eLC)
+
+------------------------------------------------------------------------------
+-- Compound / payload node definitions (stored in `extras` only when needed)
+------------------------------------------------------------------------------
+
 public export
 data DeclOf : (Form -> Type) -> Type where
   DcClaim : RigCount -> Visibility -> List (c FOpt) -> c FTyDecl -> DeclOf c
@@ -110,11 +137,6 @@ data DeclOf : (Form -> Type) -> Type where
   DcDirective : Directive -> DeclOf c
   DcBuiltin : BuiltinType -> Name -> DeclOf c
 
-||| A node of the parse tree, each child the node of its form: an id while
-||| the tree is made, a position once it is frozen. Each form of the syntax
-||| the parser writes is a node, which decodes to its constructor; a
-||| declaration's lists of declarations decode to the definitions their
-||| neighbouring clauses make.
 public export
 data NodeOf : (Form -> Type) -> Type where
   -- Terms
@@ -128,8 +150,6 @@ data NodeOf : (Form -> Type) -> Type where
   TmLet : FC -> RigCount -> (pat : c FTerm) -> (nTy : c FTerm) -> (nVal : c FTerm) ->
           (scope : c FTerm) -> (alts : List (c FClause)) -> NodeOf c
   TmCase : FC -> List (c FOpt) -> c FTerm -> List (c FClause) -> NodeOf c
-  ||| A `let`'s local declarations, a block of them for each run its
-  ||| bindings do not break.
   TmLocal : FC -> List (List (c FDecl)) -> (scope : c FTerm) -> NodeOf c
   TmUpdate : FC -> List (c FUpdate) -> NodeOf c
   TmApp : FC -> c FTerm -> c FTerm -> NodeOf c
@@ -176,8 +196,6 @@ data NodeOf : (Form -> Type) -> Type where
   TmPostfixAppPartial : FC -> List (FC, Name) -> NodeOf c
   TmUnifyLog : FC -> LogLevel -> c FTerm -> NodeOf c
   TmWithNames : FC -> List (FC, Name) -> c FTerm -> NodeOf c
-  ||| A term with every location in it the one given: the left side of a
-  ||| `with` clause written `_`, which is its parent's, where the `_` is.
   TmRelocated : FC -> c FTerm -> NodeOf c
   -- Clauses
   ClPattern : FC -> (lhs : c FTerm) -> (rhs : c FTerm) -> (whereblock : List (c FDecl)) ->
@@ -191,7 +209,6 @@ data NodeOf : (Form -> Type) -> Type where
   StExp : FC -> c FTerm -> NodeOf c
   StBind : FC -> (nameFC : FC) -> Name -> RigCount -> Maybe (c FTerm) -> c FTerm -> NodeOf c
   StBindPat : FC -> c FTerm -> Maybe (c FTerm) -> c FTerm -> List (c FClause) -> NodeOf c
-  ||| A `let` binding: of a variable or a pattern, as its pattern decodes.
   StLet : FC -> RigCount -> (pat : c FTerm) -> (ty : c FTerm) -> (val : c FTerm) ->
           (alts : List (c FClause)) -> NodeOf c
   StLetLocal : FC -> List (List (c FDecl)) -> NodeOf c
@@ -202,17 +219,17 @@ data NodeOf : (Form -> Type) -> Type where
   -- Updates of a record's fields
   UpSet : (path : List Ident) -> c FTerm -> NodeOf c
   UpApply : (path : List Ident) -> c FTerm -> NodeOf c
-  -- A function's options
+  -- Function options
   OpFn : FnOpt' Name -> NodeOf c
   OpForeign : List (c FTerm) -> NodeOf c
-  -- The bodies of data and record declarations
+  -- Bodies of data and record declarations
   DtBody : FC -> (tyname : Name) -> (tycon : Maybe (c FTerm)) -> (opts : List DataOpt) ->
            (datacons : List (c FTyDecl)) -> NodeOf c
   DtLater : FC -> (tyname : Name) -> (tycon : c FTerm) -> NodeOf c
   RcBody : (tyname : Name) -> (params : List (c FBinder)) -> (opts : List DataOpt) ->
            (conName : Maybe (WithDocFC Name)) -> (decls : List (c FField)) -> NodeOf c
   RcLater : (tyname : Name) -> (params : List (c FBinder)) -> NodeOf c
-  -- Type declarations, a record's fields and a `with` clause's problems
+  -- Type declarations, record fields, `with` problems
   TyClaim : FC -> List1 (String, WithFC Name) -> (doc : String) -> (type : c FTerm) ->
             NodeOf c
   FdField : FC -> (doc : String) -> RigCount -> List (WithFC Name) -> PiInfo (c FTerm) ->
@@ -225,367 +242,250 @@ data NodeOf : (Form -> Type) -> Type where
   BnImplicit : FC -> RigCount -> WithFC Name -> PiInfo (c FTerm) -> (type : c FTerm) ->
                NodeOf c
 
-||| A node of a frozen tree of `n` nodes.
+------------------------------------------------------------------------------
+-- Linear 5-column SoA AstBuilder (O(1) push, O(1) rollback, O(1) freeze)
+------------------------------------------------------------------------------
+
+0 lteGrowAst : (n, cap, add : Nat) -> LTE n cap -> LTE (S n) (cap + S add)
+lteGrowAst n cap add fits =
+  replace {p = \m => LTE (S n) m} (plusSuccRightSucc cap add)
+          (LTESucc (transitive fits (lteAddRight cap {m = add})))
+
+||| Rollback mark for `AstBuilder`: node count and extras count.
 public export
-Node : Nat -> Type
-Node n = NodeOf (Within n)
+record AstMark where
+  constructor MkAstMark
+  nodeMark  : Nat
+  extraMark : Nat
+
+||| Linear 5-column Structure-of-Arrays AST builder.
+public export
+data AstBuilder : Type where
+  MkAstBuilder :
+    {0 ex : Nat}
+    -> (n      : Nat)
+    -> (cap    : Nat)
+    -> (0 fits : LTE n cap)
+    -> (1 kind : LArray [<cap] Bits8)
+    -> (1 sLC  : LArray [<cap] Bits64)
+    -> (1 eLC  : LArray [<cap] Bits64)
+    -> (1 d0   : LArray [<cap] Bits32)
+    -> (1 d1   : LArray [<cap] Bits32)
+    -> (1 extras : Vec ex (NodeOf Id))
+    -> AstBuilder
+
+||| Run a continuation with a fresh linear `AstBuilder` pre-sized to `initCap`.
+export
+withAstBuilder : (initCap : Nat) -> (1 _ : (1 _ : AstBuilder) -> !* a) -> !* a
+withAstBuilder initCap k =
+  let c = max 16 initCap in
+  withArray [<c] (the Bits8 0) (\ks =>
+  withArray [<c] (the Bits64 0) (\ss =>
+  withArray [<c] (the Bits64 0) (\es =>
+  withArray [<c] (the Bits32 0) (\d0s =>
+  withArray [<c] (the Bits32 0) (\d1s =>
+  withCapacity (max 8 (divNatNZ c 2 ItIsSucc)) (TmType EmptyFC) (\exs =>
+    k (MkAstBuilder 0 c LTEZero ks ss es d0s d1s exs)))))))
+
+||| Drop an `AstBuilder` cleanly on parse failure.
+export
+dropAstBuilder : (1 _ : AstBuilder) -> !* ()
+dropAstBuilder (MkAstBuilder _ _ _ ks ss es d0s d1s exs) =
+  case LArray.freeze ks of
+    MkBang _ => case LArray.freeze ss of
+      MkBang _ => case LArray.freeze es of
+        MkBang _ => case LArray.freeze d0s of
+          MkBang _ => case LArray.freeze d1s of
+            MkBang _ => case Linear.Vec.freeze exs of
+              MkBang _ => MkBang ()
+
+||| Snapshot current counts for O(1) rollback.
+export
+markAst : (1 _ : AstBuilder) -> Res AstMark (const AstBuilder)
+markAst (MkAstBuilder n cap fits ks ss es d0s d1s exs) =
+  case Linear.Vec.size exs of
+    Val exN # exs' =>
+      MkAstMark n exN # MkAstBuilder n cap fits ks ss es d0s d1s exs'
+
+trimExtras : (keep : Nat) -> (1 _ : Vec m (NodeOf Id)) -> Res Nat (\k => Vec k (NodeOf Id))
+trimExtras keep exs =
+  case Linear.Vec.size exs of
+    Val cur # exs' =>
+      case choose (keep < S cur) of
+        Left le => keep # Linear.Vec.truncate keep (fromLteSucc (ltOpReflectsLT keep (S cur) le)) exs'
+        Right _ => cur # exs'
+
+||| Roll back to a previously captured `AstMark` in-place.
+export
+rollbackAst : AstMark -> (1 _ : AstBuilder) -> AstBuilder
+rollbackAst (MkAstMark keepN keepEx) (MkAstBuilder n cap fits ks ss es d0s d1s exs) =
+  if keepN == n then MkAstBuilder n cap fits ks ss es d0s d1s exs
+  else
+    case trimExtras keepEx exs of
+      _ # exVec =>
+        case choose (keepN < S n) of
+          Left le =>
+            MkAstBuilder keepN cap
+              (transitive (fromLteSucc (ltOpReflectsLT keepN (S n) le)) fits)
+              ks ss es d0s d1s exVec
+          Right _ =>
+            MkAstBuilder n cap fits ks ss es d0s d1s exVec
+
+||| Push a raw unboxed 5-column node (zero `extras` allocation!).
+pushRaw : Bits8 -> Bits64 -> Bits64 -> Bits32 -> Bits32 ->
+          (1 _ : AstBuilder) -> Res (Id x) (const AstBuilder)
+pushRaw k s e a b (MkAstBuilder n cap fits ks ss es d0s d1s exs) =
+  case choose (n < cap) of
+    Left lt =>
+      let 0 fits' : LTE (S n) cap = ltOpReflectsLT n cap lt
+          slot : Fin cap = natToFinLT n {prf = fits'}
+      in MkId n # MkAstBuilder (S n) cap fits'
+           (LArray.write1 ks slot k)
+           (LArray.write1 ss slot s)
+           (LArray.write1 es slot e)
+           (LArray.write1 d0s slot a)
+           (LArray.write1 d1s slot b)
+           exs
+    Right _ =>
+      let add : Nat = max 16 cap
+          0 fits' : LTE (S n) (cap + S add) = lteGrowAst n cap add fits
+          slot : Fin (cap + S add) = natToFinLT n {prf = fits'}
+          ks'  = LArray.write1 (LArray.grow (S add) 0 ks) slot k
+          ss'  = LArray.write1 (LArray.grow (S add) 0 ss) slot s
+          es'  = LArray.write1 (LArray.grow (S add) 0 es) slot e
+          d0s' = LArray.write1 (LArray.grow (S add) 0 d0s) slot a
+          d1s' = LArray.write1 (LArray.grow (S add) 0 d1s) slot b
+      in MkId n # MkAstBuilder (S n) (cap + S add) fits' ks' ss' es' d0s' d1s' exs
+
+||| Push a compound node into `extras` and record its `NK_EXTRA` header.
+pushExtra : NodeOf Id -> (1 _ : AstBuilder) -> Res (Id x) (const AstBuilder)
+pushExtra nd (MkAstBuilder n cap fits ks ss es d0s d1s exs) =
+  case Linear.Vec.size exs of
+    Val exIdx # exs' =>
+      pushRaw NK_EXTRA 0 0 (cast exIdx) 0
+        (MkAstBuilder n cap fits ks ss es d0s d1s (push exs' nd))
+
+||| Push an unboxed node directly with packed `FC` flags.
+%inline
+pushInline : Bits8 -> FC -> Bits32 -> Bits32 -> (1 _ : AstBuilder) -> Res (Id x) (const AstBuilder)
+pushInline k fc a b ast =
+  let (fl, s, e) = packFC fc in
+  pushRaw (k .|. fl) s e a b ast
+
+||| Mint a node into the flat SoA `AstBuilder`: inline node forms write purely
+||| unboxed words across the 5 parallel columns with ZERO `extras` or `FC`
+||| allocation; compound/payload forms append to `extras`.
+export
+pushNode : NodeOf Id -> (1 _ : AstBuilder) -> Res (Id x) (const AstBuilder)
+pushNode (TmApp fc f a)         ast = pushInline NK_APP fc (cast f.place) (cast a.place) ast
+pushNode (TmWithApp fc f a)     ast = pushInline NK_WITH_APP fc (cast f.place) (cast a.place) ast
+pushNode (TmAutoApp fc f a)     ast = pushInline NK_AUTO_APP fc (cast f.place) (cast a.place) ast
+pushNode (TmBracketed fc e)     ast = pushInline NK_BRACKETED fc (cast e.place) 0 ast
+pushNode (TmDotted fc e)        ast = pushInline NK_DOTTED fc (cast e.place) 0 ast
+pushNode (TmDelay fc e)         ast = pushInline NK_DELAY fc (cast e.place) 0 ast
+pushNode (TmForce fc e)         ast = pushInline NK_FORCE fc (cast e.place) 0 ast
+pushNode (TmDelayed fc LLazy e) ast = pushInline NK_DELAYED_LAZY fc (cast e.place) 0 ast
+pushNode (TmDelayed fc LInf e)  ast = pushInline NK_DELAYED_INF fc (cast e.place) 0 ast
+pushNode (TmBang fc e)          ast = pushInline NK_BANG fc (cast e.place) 0 ast
+pushNode (TmQuote fc e)         ast = pushInline NK_QUOTE fc (cast e.place) 0 ast
+pushNode (TmUnquote fc e)       ast = pushInline NK_UNQUOTE fc (cast e.place) 0 ast
+pushNode (TmRelocated fc e)     ast = pushInline NK_RELOCATED fc (cast e.place) 0 ast
+pushNode (TmPair fc l r)        ast = pushInline NK_PAIR fc (cast l.place) (cast r.place) ast
+pushNode (TmRewrite fc r e)     ast = pushInline NK_REWRITE fc (cast r.place) (cast e.place) ast
+pushNode (TmNewPi fc b sc)      ast = pushInline NK_NEW_PI fc (cast b.place) (cast sc.place) ast
+pushNode (TmType fc)            ast = pushInline NK_TYPE fc 0 0 ast
+pushNode (TmImplicit fc)        ast = pushInline NK_IMPLICIT fc 0 0 ast
+pushNode (TmInfer fc)           ast = pushInline NK_INFER fc 0 0 ast
+pushNode (TmSearch fc)          ast = pushInline NK_SEARCH fc 0 0 ast
+pushNode (TmUnit fc)            ast = pushInline NK_UNIT fc 0 0 ast
+pushNode (ClImpossible fc l)    ast = pushInline NK_CL_IMPOSSIBLE fc (cast l.place) 0 ast
+pushNode (StExp fc e)           ast = pushInline NK_ST_EXP fc (cast e.place) 0 ast
+pushNode (StRewrite fc e)       ast = pushInline NK_ST_REWRITE fc (cast e.place) 0 ast
+pushNode (PcInterp fc e)        ast = pushInline NK_PC_INTERP fc (cast e.place) 0 ast
+pushNode nd                     ast = pushExtra nd ast
+
+||| Direct zero-allocation fast-path constructors for the hottest inline nodes.
+export %inline
+pushApp : FC -> Id FTerm -> Id FTerm -> (1 _ : AstBuilder) -> Res (Id FTerm) (const AstBuilder)
+pushApp fc f a = pushInline NK_APP fc (cast f.place) (cast a.place)
+
+export %inline
+pushImplicit : FC -> (1 _ : AstBuilder) -> Res (Id FTerm) (const AstBuilder)
+pushImplicit fc = pushInline NK_IMPLICIT fc 0 0
+
+export %inline
+pushInfer : FC -> (1 _ : AstBuilder) -> Res (Id FTerm) (const AstBuilder)
+pushInfer fc = pushInline NK_INFER fc 0 0
+
+export %inline
+pushType : FC -> (1 _ : AstBuilder) -> Res (Id FTerm) (const AstBuilder)
+pushType fc = pushInline NK_TYPE fc 0 0
+
+||| Check in O(1) whether `i` is an `NK_IMPLICIT` (`_`) node and recover its `FC`.
+export
+implicitAtAst : OriginDesc -> Id FTerm -> (1 _ : AstBuilder) -> Res (Maybe FC) (const AstBuilder)
+implicitAtAst origin (MkId idx) (MkAstBuilder n cap fits ks ss es d0s d1s exs) =
+  case choose (idx < n) of
+    Right _ => Nothing # MkAstBuilder n cap fits ks ss es d0s d1s exs
+    Left lt =>
+      let slot : Fin cap = natToFinLT idx {prf = transitive (ltOpReflectsLT idx n lt) fits} in
+      case LArray.read1 ks slot of
+        k # ks' =>
+          if (k .&. KIND_MASK) == NK_IMPLICIT then
+            case LArray.read1 ss slot of
+              s # ss' => case LArray.read1 es slot of
+                e # es' =>
+                  Just (unpackFC origin k s e) # MkAstBuilder n cap fits ks' ss' es' d0s d1s exs
+          else
+            Nothing # MkAstBuilder n cap fits ks' ss es d0s d1s exs
 
 ------------------------------------------------------------------------------
--- Children
+-- Frozen SoA ParseTree (O(1) freeze, zero traversal, zero `sizes` column)
 ------------------------------------------------------------------------------
 
-traverseLHS : Applicative f => (a -> f b) -> OperatorLHSInfo a -> f (OperatorLHSInfo b)
-traverseLHS g (NoBinder l) = NoBinder <$> g l
-traverseLHS g (BindType n ty) = BindType <$> g n <*> g ty
-traverseLHS g (BindExpr n e) = BindExpr <$> g n <*> g e
-traverseLHS g (BindExplicitType n ty e) = BindExplicitType <$> g n <*> g ty <*> g e
-
-traverseLocated : Applicative f => (a -> f b) -> List (FC, a) -> f (List (FC, b))
-traverseLocated g = traverse (\(fc, x) => MkPair fc <$> g x)
-
-traverseSnocLocated : Applicative f => (a -> f b) -> SnocList (FC, a) -> f (SnocList (FC, b))
-traverseSnocLocated g [<] = pure [<]
-traverseSnocLocated g (xs :< (fc, x)) = (\ys, y => ys :< (fc, y)) <$> traverseSnocLocated g xs <*> g x
-
-traverseNamed : Applicative f => (a -> f b) -> List (Maybe Name, a) -> f (List (Maybe Name, b))
-traverseNamed g = traverse (\(n, x) => MkPair n <$> g x)
-
--- Every child of a declaration, each changed by `g` at its form.
-traverseDecl : Applicative m => ({0 x : Form} -> src x -> m (dst x)) -> DeclOf src -> m (DeclOf dst)
-traverseDecl g (DcClaim rig vis opts ty) = DcClaim rig vis <$> traverse g opts <*> g ty
-traverseDecl g (DcDef cs) = DcDef <$> traverse g cs
-traverseDecl g (DcData doc vis tot d) = DcData doc vis tot <$> g d
-traverseDecl g (DcParameters (Left ps) ds)
-    = (\ps', ds' => DcParameters (Left ps') ds') <$> traverse g ps <*> traverse g ds
-traverseDecl g (DcParameters (Right ps) ds)
-    = (\ps', ds' => DcParameters (Right ps') ds') <$> traverse g ps <*> traverse g ds
-traverseDecl g (DcUsing us ds) = DcUsing <$> traverseNamed g us <*> traverse g ds
-traverseDecl g (DcInterface vis cons n doc ps det con ds)
-    = (\cons', ps', ds' => DcInterface vis cons' n doc ps' det con ds')
-        <$> traverseNamed g cons <*> traverse g ps <*> traverse g ds
-traverseDecl g (DcImplementation vis opts pass imps cons n ps iname nusing body)
-    = (\opts', imps', cons', ps', body' =>
-          DcImplementation vis opts' pass imps' cons' n ps' iname nusing body')
-        <$> traverse g opts <*> traverse g imps <*> traverseNamed g cons
-        <*> traverse g ps <*> traverse (traverse g) body
-traverseDecl g (DcRecord doc vis tot r) = DcRecord doc vis tot <$> g r
-traverseDecl g (DcFail msg ds) = DcFail msg <$> traverse g ds
-traverseDecl g (DcMutual ds) = DcMutual <$> traverse g ds
-traverseDecl g (DcFixity fx) = pure (DcFixity fx)
-traverseDecl g (DcNamespace ns ds) = DcNamespace ns <$> traverse g ds
-traverseDecl g (DcTransform n l r) = DcTransform n <$> g l <*> g r
-traverseDecl g (DcDirective d) = pure (DcDirective d)
-traverseDecl g (DcBuiltin ty n) = pure (DcBuiltin ty n)
-
--- Every child of a node, each changed by `g` at its form.
-traverseNode : Applicative m => ({0 x : Form} -> src x -> m (dst x)) -> NodeOf src -> m (NodeOf dst)
-traverseNode g (TmRef fc n) = pure (TmRef fc n)
-traverseNode g (TmNewPi fc b sc) = TmNewPi fc <$> g b <*> g sc
-traverseNode g (TmForall fc ns sc) = TmForall fc ns <$> g sc
-traverseNode g (TmPi fc rig p n a r) = TmPi fc rig <$> traverse g p <*> pure n <*> g a <*> g r
-traverseNode g (TmLam fc rig p pat a sc)
-    = TmLam fc rig <$> traverse g p <*> g pat <*> g a <*> g sc
-traverseNode g (TmLet fc rig pat ty val sc alts)
-    = TmLet fc rig <$> g pat <*> g ty <*> g val <*> g sc <*> traverse g alts
-traverseNode g (TmCase fc opts scr alts)
-    = TmCase fc <$> traverse g opts <*> g scr <*> traverse g alts
-traverseNode g (TmLocal fc dss sc) = TmLocal fc <$> traverse (traverse g) dss <*> g sc
-traverseNode g (TmUpdate fc us) = TmUpdate fc <$> traverse g us
-traverseNode g (TmApp fc f a) = TmApp fc <$> g f <*> g a
-traverseNode g (TmWithApp fc f a) = TmWithApp fc <$> g f <*> g a
-traverseNode g (TmNamedApp fc f n a) = (\f', a' => TmNamedApp fc f' n a') <$> g f <*> g a
-traverseNode g (TmAutoApp fc f a) = TmAutoApp fc <$> g f <*> g a
-traverseNode g (TmDelayed fc r e) = TmDelayed fc r <$> g e
-traverseNode g (TmDelay fc e) = TmDelay fc <$> g e
-traverseNode g (TmForce fc e) = TmForce fc <$> g e
-traverseNode g (TmSearch fc) = pure (TmSearch fc)
-traverseNode g (TmPrimVal fc k) = pure (TmPrimVal fc k)
-traverseNode g (TmQuote fc e) = TmQuote fc <$> g e
-traverseNode g (TmQuoteName fc n) = pure (TmQuoteName fc n)
-traverseNode g (TmQuoteDecl fc ds) = TmQuoteDecl fc <$> traverse g ds
-traverseNode g (TmUnquote fc e) = TmUnquote fc <$> g e
-traverseNode g (TmHole fc n) = pure (TmHole fc n)
-traverseNode g (TmType fc) = pure (TmType fc)
-traverseNode g (TmAs fc nfc n e) = TmAs fc nfc n <$> g e
-traverseNode g (TmDotted fc e) = TmDotted fc <$> g e
-traverseNode g (TmImplicit fc) = pure (TmImplicit fc)
-traverseNode g (TmInfer fc) = pure (TmInfer fc)
-traverseNode g (TmOp fc (MkFCVal lfc l) op r)
-    = (\l', r' => TmOp fc (MkFCVal lfc l') op r') <$> traverseLHS g l <*> g r
-traverseNode g (TmPrefixOp fc op e) = TmPrefixOp fc op <$> g e
-traverseNode g (TmSectionL fc op e) = TmSectionL fc op <$> g e
-traverseNode g (TmSectionR fc e op) = (\e' => TmSectionR fc e' op) <$> g e
-traverseNode g (TmBracketed fc e) = TmBracketed fc <$> g e
-traverseNode g (TmString fc h ps) = TmString fc h <$> traverse g ps
-traverseNode g (TmMultiline fc h i ls) = TmMultiline fc h i <$> traverse (traverse g) ls
-traverseNode g (TmDoBlock fc ns ss) = TmDoBlock fc ns <$> traverse g ss
-traverseNode g (TmBang fc e) = TmBang fc <$> g e
-traverseNode g (TmIdiom fc ns e) = TmIdiom fc ns <$> g e
-traverseNode g (TmList fc nfc xs) = TmList fc nfc <$> traverseLocated g xs
-traverseNode g (TmSnocList fc nfc xs) = TmSnocList fc nfc <$> traverseSnocLocated g xs
-traverseNode g (TmPair fc l r) = TmPair fc <$> g l <*> g r
-traverseNode g (TmDPair fc opfc l ty r) = TmDPair fc opfc <$> g l <*> g ty <*> g r
-traverseNode g (TmUnit fc) = pure (TmUnit fc)
-traverseNode g (TmIfThenElse fc c t e) = TmIfThenElse fc <$> g c <*> g t <*> g e
-traverseNode g (TmComprehension fc e ss) = TmComprehension fc <$> g e <*> traverse g ss
-traverseNode g (TmRewrite fc r e) = TmRewrite fc <$> g r <*> g e
-traverseNode g (TmRange fc x y z) = TmRange fc <$> g x <*> traverse g y <*> g z
-traverseNode g (TmRangeStream fc x y) = TmRangeStream fc <$> g x <*> traverse g y
-traverseNode g (TmPostfixApp fc e ps) = (\e' => TmPostfixApp fc e' ps) <$> g e
-traverseNode g (TmPostfixAppPartial fc ps) = pure (TmPostfixAppPartial fc ps)
-traverseNode g (TmUnifyLog fc lvl e) = TmUnifyLog fc lvl <$> g e
-traverseNode g (TmWithNames fc ns e) = TmWithNames fc ns <$> g e
-traverseNode g (TmRelocated fc e) = TmRelocated fc <$> g e
-traverseNode g (ClPattern fc l r ws) = ClPattern fc <$> g l <*> g r <*> traverse g ws
-traverseNode g (ClWith fc l wps flags cs)
-    = (\l', wps', cs' => ClWith fc l' wps' flags cs')
-        <$> g l <*> traverse g wps <*> traverse g cs
-traverseNode g (ClImpossible fc l) = ClImpossible fc <$> g l
-traverseNode g (Declared fc d) = Declared fc <$> traverseDecl g d
-traverseNode g (StExp fc e) = StExp fc <$> g e
-traverseNode g (StBind fc nfc n rig ty v) = StBind fc nfc n rig <$> traverse g ty <*> g v
-traverseNode g (StBindPat fc p ty v alts)
-    = StBindPat fc <$> g p <*> traverse g ty <*> g v <*> traverse g alts
-traverseNode g (StLet fc rig p ty v alts)
-    = StLet fc rig <$> g p <*> g ty <*> g v <*> traverse g alts
-traverseNode g (StLetLocal fc dss) = StLetLocal fc <$> traverse (traverse g) dss
-traverseNode g (StRewrite fc e) = StRewrite fc <$> g e
-traverseNode g (PcLiteral fc s) = pure (PcLiteral fc s)
-traverseNode g (PcInterp fc e) = PcInterp fc <$> g e
-traverseNode g (UpSet path e) = UpSet path <$> g e
-traverseNode g (UpApply path e) = UpApply path <$> g e
-traverseNode g (OpFn o) = pure (OpFn o)
-traverseNode g (OpForeign es) = OpForeign <$> traverse g es
-traverseNode g (DtBody fc n ty opts cons)
-    = (\ty', cons' => DtBody fc n ty' opts cons') <$> traverse g ty <*> traverse g cons
-traverseNode g (DtLater fc n ty) = DtLater fc n <$> g ty
-traverseNode g (RcBody n ps opts con fs)
-    = (\ps', fs' => RcBody n ps' opts con fs') <$> traverse g ps <*> traverse g fs
-traverseNode g (RcLater n ps) = RcLater n <$> traverse g ps
-traverseNode g (TyClaim fc ns doc ty) = TyClaim fc ns doc <$> g ty
-traverseNode g (FdField fc doc rig ns p ty) = FdField fc doc rig ns <$> traverse g p <*> g ty
-traverseNode g (WpValue rig v prf) = (\v' => WpValue rig v' prf) <$> g v
-traverseNode g (BnNames rig ns ty) = BnNames rig ns <$> g ty
-traverseNode g (BnPi p b) = BnPi <$> traverse g p <*> g b
-traverseNode g (BnPlain n ty) = BnPlain n <$> g ty
-traverseNode g (BnImplicit fc rig n p ty) = BnImplicit fc rig n <$> traverse g p <*> g ty
-
--- A count of nodes: the applicative that adds the counts of the parts and
--- builds nothing of them.
-data Count : Type -> Type where
-  Counting : Nat -> Count a
-
-counted : Count a -> Nat
-counted (Counting n) = n
-
-Functor Count where
-  map _ (Counting n) = Counting n
-
-Applicative Count where
-  pure _ = Counting Z
-  Counting m <*> Counting n = Counting (m + n)
-
--- How many nodes a node unfolds to: itself, and what each child unfolds to.
-unfolding : NodeOf Id -> Nat
-unfolding nd = S (counted (traverseNode {src = Id} {dst = Id} (\i => Counting i.size) nd))
-
-------------------------------------------------------------------------------
--- Columns
-------------------------------------------------------------------------------
-
--- A column being built: its cells in the order they were added, its length
--- in its type.
-data Growing : Nat -> Type -> Type where
-  NoCells : Growing Z a
-  AddCell : Growing n a -> a -> Growing (S n) a
-
--- A column's cells in the order they were added, and that there are `k` of
--- them, which only the type says.
-cells : Growing k a -> Subset (List a) (\xs => length xs = k)
-cells col = let Element xs same = after col [] in
-                Element xs (trans same (plusZeroRightNeutral k))
-  where
-    after : Growing j a -> (acc : List a) -> Subset (List a) (\xs => length xs = j + length acc)
-    after NoCells acc = Element acc Refl
-    after {j = S i} (AddCell col x) acc
-        = let Element xs same = after col (x :: acc) in
-              Element xs (trans same (sym (plusSuccRightSucc i (length acc))))
-
--- A column frozen, its cells in the order they were added.
-column : Growing k a -> Vector k a
-column col = let Element xs same = cells col in
-                 replace {p = \m => Vector m a} same (Array.fromList xs)
-
--- Every node's children as positions among `n` nodes, when each is one.
-bounded : (n : Nat) -> Growing k (NodeOf Id) -> Maybe (Growing k (Node n))
-bounded n NoCells = Just NoCells
-bounded n (AddCell col nd)
-    = AddCell <$> bounded n col
-           <*> traverseNode {src = Id} {dst = Within n} (\i => At <$> checkIndex n i.place) nd
-
-------------------------------------------------------------------------------
--- Making the tree
-------------------------------------------------------------------------------
-
-||| The nodes a parse has made so far, in the order it made them, and how
-||| many nodes each unfolds to.
-export
-record Builder where
-  constructor MkBuilder
-  made : Nat
-  built : Growing made (NodeOf Id)
-  sizes : Growing made Nat
-
-||| No nodes made.
-export
-noNodes : Builder
-noNodes = MkBuilder Z NoCells NoCells
-
--- The builder with every node made after the first `keep` dropped, the
--- newest first, both columns together. A builder only grows between its
--- mark and a cut, so `keep` is never more than it holds; were it more,
--- every node would be kept, which is what keeping the first `keep` means.
-keepNodes : (keep : Nat) -> (made : Nat) -> Growing made (NodeOf Id) -> Growing made Nat -> Builder
-keepNodes keep Z NoCells NoCells = MkBuilder Z NoCells NoCells
-keepNodes keep (S k) (AddCell built nd) (AddCell sizes size)
-    = if keep < S k
-         then keepNodes keep k built sizes
-         else MkBuilder (S k) (AddCell built nd) (AddCell sizes size)
-
-||| A builder stands at the number of nodes it has made, and goes back by
-||| cutting both its columns back to that many: a branch that fails drops
-||| the nodes it made, at the cost of those nodes.
-export
-Backtrack Nat Builder where
-  here (MkBuilder made built sizes) = MkStepped (MkBuilder made built sizes) made
-  backTo keep (MkBuilder made built sizes) = keepNodes keep made built sizes
-
-||| A step of making the parse tree: the builder taken once and given back,
-||| so that a parse holding it once updates it in place.
-export
-record Build (a : Type) where
-  constructor MkBuild
-  step : (1 b : Builder) -> Stepped Builder a
-
-||| A step of making the parse tree taken on the nodes made so far.
-export
-runBuild : Build a -> (1 b : Builder) -> Stepped Builder a
-runBuild m b = step m b
-
--- Each of the instances' steps is a function of its own, so that the
--- builder is bound once, by a pattern, where it is taken.
-
-mappedStep : (a -> c) -> (1 st : Stepped Builder a) -> Stepped Builder c
-mappedStep f (MkStepped b x) = MkStepped b (f x)
-
-mapBuild : (a -> c) -> Build a -> (1 b : Builder) -> Stepped Builder c
-mapBuild f m b = mappedStep f (step m b)
-
-pureBuild : a -> (1 b : Builder) -> Stepped Builder a
-pureBuild x b = MkStepped b x
-
-appliedStep : Build a -> (1 st : Stepped Builder (a -> c)) -> Stepped Builder c
-appliedStep m (MkStepped b h) = mappedStep h (step m b)
-
-applyBuild : Build (a -> c) -> Build a -> (1 b : Builder) -> Stepped Builder c
-applyBuild f m b = appliedStep m (step f b)
-
-boundStep : (a -> Build c) -> (1 st : Stepped Builder a) -> Stepped Builder c
-boundStep k (MkStepped b x) = step (k x) b
-
-bindBuild : Build a -> (a -> Build c) -> (1 b : Builder) -> Stepped Builder c
-bindBuild m k b = boundStep k (step m b)
-
-export
-Functor Build where
-  map f m = MkBuild (mapBuild f m)
-
-export
-Applicative Build where
-  pure x = MkBuild (pureBuild x)
-  f <*> m = MkBuild (applyBuild f m)
-
-export
-Monad Build where
-  m >>= k = MkBuild (bindBuild m k)
-
--- The builder with a node made.
-madeNode : NodeOf Id -> (1 b : Builder) -> Stepped Builder (Id x)
-madeNode nd (MkBuilder made built sizes)
-    = let size = unfolding nd in
-          MkStepped (MkBuilder (S made) (AddCell built nd) (AddCell sizes size)) (MkId made size)
-
-||| A node made of what its rule parsed, each child made before it: its id,
-||| at the form its rule gives.
-export
-make : NodeOf Id -> Build (Id x)
-make nd = MkBuild (madeNode nd)
-
--- Where `_` is written, if the node at `place` is the one made last and is
--- `_`, the builder given back.
-implicitLast : (place : Nat) -> (1 b : Builder) -> Stepped Builder (Maybe FC)
-implicitLast place (MkBuilder (S newest) (AddCell col (TmImplicit fc)) sizes)
-    = MkStepped (MkBuilder (S newest) (AddCell col (TmImplicit fc)) sizes)
-                (if place == newest then Just fc else Nothing)
-implicitLast place (MkBuilder made built sizes) = MkStepped (MkBuilder made built sizes) Nothing
-
-||| Where `_` is written, if the node made last is the given one and is `_`.
-export
-implicitAt : Id FTerm -> Build (Maybe FC)
-implicitAt i = MkBuild (implicitLast i.place)
-
-------------------------------------------------------------------------------
--- The frozen tree
-------------------------------------------------------------------------------
-
-||| A parse's nodes frozen into columns: each node, its children positions
-||| among them; and how many nodes each unfolds to.
-export
+||| Frozen 5-column Structure-of-Arrays parse tree.
+public export
 record ParseTree where
   constructor MkParseTree
-  nodeCount : Nat
-  nodes : Vector nodeCount (Node nodeCount)
-  sizes : Vector nodeCount Nat
+  origin     : OriginDesc
+  nodeCount  : Nat
+  kinds      : Vector nodeCount Bits8
+  sLCs       : Vector nodeCount Bits64
+  eLCs       : Vector nodeCount Bits64
+  d0s        : Vector nodeCount Bits32
+  d1s        : Vector nodeCount Bits32
+  extraCount : Nat
+  extras     : Vector extraCount (NodeOf Id)
 
-||| The tree a parse made, frozen. Nothing when a node's child is not among
-||| the nodes made, which making a child before its parent makes impossible.
+||| Freeze the linear `AstBuilder` in O(1) — zero traversal, zero node copying.
 export
-frozenTree : Builder -> Maybe ParseTree
-frozenTree (MkBuilder made built sizes)
-    = (\nds => MkParseTree made (column nds) (column sizes)) <$> bounded made built
-
-||| What a grammar gives: the syntax it parsed, read off the frozen tree.
-public export
-Read : Type -> Type
-Read a = ParseTree -> Maybe a
-
-nodeAt : (t : ParseTree) -> Fin (nodeCount t) -> Node (nodeCount t)
-nodeAt t i = t.nodes !! [<i]
-
-sizeAt : (t : ParseTree) -> Fin (nodeCount t) -> Nat
-sizeAt t i = t.sizes !! [<i]
+freezeAst : OriginDesc -> (1 _ : AstBuilder) -> !* ParseTree
+freezeAst origin (MkAstBuilder n _ fits ks ss es d0s d1s exs) =
+  case Linear.Vec.size exs of
+    Val exN # exs' => case LArray.freeze ks of
+      MkBang kA => case LArray.freeze ss of
+        MkBang sA => case LArray.freeze es of
+          MkBang eA => case LArray.freeze d0s of
+            MkBang d0A => case LArray.freeze d1s of
+              MkBang d1A => case Linear.Vec.freeze exs' of
+                MkBang exV =>
+                  MkBang (MkParseTree origin n
+                    (take n @{fits} kA)
+                    (take n @{fits} sA)
+                    (take n @{fits} eA)
+                    (take n @{fits} d0A)
+                    (take n @{fits} d1A)
+                    exN exV)
 
 ------------------------------------------------------------------------------
--- Decoding
+-- Structural `child < parent` decoding (zero `sizes`, zero `bounded` pass)
 ------------------------------------------------------------------------------
 
--- A definition's clauses joined to the definition that follows it, when
--- that one is a definition too, the joined one spanning both.
 joinDef : FC -> List PClause -> List PDecl -> List PDecl
 joinDef fc cs (MkFCVal fc' (PDef cs') :: ds)
     = MkFCVal (fromMaybe EmptyFC (mergeFC fc' fc)) (PDef (cs ++ cs')) :: ds
 joinDef fc cs ds = MkFCVal fc (PDef cs) :: ds
 
--- All the clauses get parsed as one-clause definitions. Collect any
--- neighbouring clauses into one definition. This might mean merging two
--- functions which are different, if there are forward declarations,
--- but we'll split them in Desugar.idr. We can't do this when parsing,
--- because we haven't resolved operator precedences yet. The declarations
--- after a definition are collected first, so the definitions following it
--- are already one when it is joined to them, and every recursive call is
--- on the rest of the list. The joined location is the same whichever order
--- a run's locations are merged in: a merge keeps the earliest start and the
--- latest end of two locations in one source file, and is empty otherwise.
 collectDefs : List PDecl -> List PDecl
 collectDefs [] = []
 collectDefs (MkFCVal fc (PDef cs) :: ds) = joinDef fc cs (collectDefs ds)
@@ -596,8 +496,6 @@ collectDefs (MkFCVal fc (PMutual nds) :: ds)
 collectDefs (d :: ds)
     = d :: collectDefs ds
 
--- A `let` in a `do` block binds a variable where its pattern is one, and
--- matches its pattern otherwise.
 letBound : FC -> RigCount -> PTerm -> PTerm -> PTerm -> List PClause -> PDo
 letBound fc rig (PRef fc' (UN un)) ty val []
     = if isPatternVariable un
@@ -606,406 +504,534 @@ letBound fc rig (PRef fc' (UN un)) ty val []
 letBound fc rig (PImplicit fc') ty val [] = DoLet fc fc' (UN Underscore) rig ty val
 letBound fc rig pat ty val alts = DoLetPat fc pat ty val alts
 
--- A child's measure, when it unfolds to fewer nodes than its parent's `m`.
-fewer : (t : ParseTree) -> (m : Nat) -> Fin (nodeCount t) -> Maybe (Subset Nat (\mc => LT mc m))
-fewer t m c
-    = let mc = sizeAt t c in
-      case choose (mc < m) of
-           Left lt => Just (Element mc (ltOpReflectsLT mc m lt))
-           Right _ => Nothing
+%inline
+extraAt : (t : ParseTree) -> Bits32 -> Maybe (NodeOf Id)
+extraAt t idx =
+  let i : Nat = cast idx in
+  case choose (i < t.extraCount) of
+    Left lt => Just (index1 t.extras (natToFinLt i @{lt}))
+    Right _ => Nothing
 
--- Decoding is a recursion over how many nodes the node being decoded
--- unfolds to. Each child unfolds to fewer than its parent, which is decided
--- as the child is reached (`fewer`), so the recursion descends a measure. A
--- tree the parser made breaks neither that nor the forms of its children; a
--- tree that does is no syntax, and decodes to nothing. Each form's child is
--- read by a decoder of its own, at the type of the syntax that form is, so
--- the form a child has fixes what it decodes to before decoding runs.
+0 childFits : LT c p -> LTE p n -> LT c n
+childFits lt le = transitive lt le
+
 mutual
-  childTerm : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-              Within (nodeCount t) FTerm -> Maybe PTerm
-  childTerm t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeTerm t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childTerm : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+              (0 _ : Accessible LT p) -> Id FTerm -> Maybe PTerm
+  childTerm t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeTermAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childClause : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-                Within (nodeCount t) FClause -> Maybe PClause
-  childClause t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeClause t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childClause : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+                (0 _ : Accessible LT p) -> Id FClause -> Maybe PClause
+  childClause t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeClauseAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childDecl : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-              Within (nodeCount t) FDecl -> Maybe PDecl
-  childDecl t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeDecl t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childDecl : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+              (0 _ : Accessible LT p) -> Id FDecl -> Maybe PDecl
+  childDecl t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeDeclAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childDo : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-            Within (nodeCount t) FDo -> Maybe PDo
-  childDo t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeStatement t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childDo : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+            (0 _ : Accessible LT p) -> Id FDo -> Maybe PDo
+  childDo t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeDoAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childStr : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-             Within (nodeCount t) FStr -> Maybe PStr
-  childStr t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodePiece t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childStr : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+             (0 _ : Accessible LT p) -> Id FStr -> Maybe PStr
+  childStr t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeStrAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childUpdate : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-                Within (nodeCount t) FUpdate -> Maybe PFieldUpdate
-  childUpdate t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeUpdate t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childUpdate : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+                (0 _ : Accessible LT p) -> Id FUpdate -> Maybe PFieldUpdate
+  childUpdate t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeUpdateAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childOpt : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-             Within (nodeCount t) FOpt -> Maybe PFnOpt
-  childOpt t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeOpt t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childOpt : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+             (0 _ : Accessible LT p) -> Id FOpt -> Maybe PFnOpt
+  childOpt t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeOptAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childData : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-              Within (nodeCount t) FData -> Maybe PDataDecl
-  childData t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeData t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childData : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+              (0 _ : Accessible LT p) -> Id FData -> Maybe PDataDecl
+  childData t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeDataAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childRecord : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-                Within (nodeCount t) FRecord -> Maybe (PRecordDecl' Name)
-  childRecord t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeRecord t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childRecord : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+                (0 _ : Accessible LT p) -> Id FRecord -> Maybe (PRecordDecl' Name)
+  childRecord t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeRecordAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childTyDecl : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-                Within (nodeCount t) FTyDecl -> Maybe PTypeDecl
-  childTyDecl t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeTyClaim t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childTyDecl : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+                (0 _ : Accessible LT p) -> Id FTyDecl -> Maybe PTypeDecl
+  childTyDecl t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeTyClaimAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childField : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-               Within (nodeCount t) FField -> Maybe PField
-  childField t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeField t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childField : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+               (0 _ : Accessible LT p) -> Id FField -> Maybe PField
+  childField t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeFieldAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childWith : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-              Within (nodeCount t) FWith -> Maybe PWithProblem
-  childWith t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeWith t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childWith : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+              (0 _ : Accessible LT p) -> Id FWith -> Maybe PWithProblem
+  childWith t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeWithAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childNames : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-               Within (nodeCount t) FNames -> Maybe BasicMultiBinder
-  childNames t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeNames t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childNames : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+               (0 _ : Accessible LT p) -> Id FNames -> Maybe BasicMultiBinder
+  childNames t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeNamesAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childBinder : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-                Within (nodeCount t) FBinder -> Maybe PBinder
-  childBinder t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeBinder t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childBinder : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+                (0 _ : Accessible LT p) -> Id FBinder -> Maybe PBinder
+  childBinder t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeBinderAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childPlain : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-               Within (nodeCount t) FPlain -> Maybe PlainBinder
-  childPlain t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodePlain t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childPlain : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+               (0 _ : Accessible LT p) -> Id FPlain -> Maybe PlainBinder
+  childPlain t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodePlainAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  childImplicit : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-                  Within (nodeCount t) FImplicit -> Maybe (WithFCRigName (PiBindData PTerm))
-  childImplicit t m (Access rec) (At c) = case fewer t m c of
-      Just (Element mc lt) => decodeImplicit t mc (rec mc lt) (nodeAt t c)
-      Nothing => Nothing
+  childImplicit : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+                  (0 _ : Accessible LT p) -> Id FImplicit -> Maybe (WithFCRigName (PiBindData PTerm))
+  childImplicit t p fits (Access rec) (MkId c) =
+    case choose (c < p) of
+      Left lt => let 0 clt = ltOpReflectsLT c p lt in decodeImplicitAt t c (childFits clt fits) (rec c clt)
+      Right _ => Nothing
 
-  locatedChildren : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-            List (FC, Within (nodeCount t) FTerm) -> Maybe (List (FC, PTerm))
-  locatedChildren t m acc [] = Just []
-  locatedChildren t m acc ((fc, c) :: cs)
-      = (\e, es => (fc, e) :: es) <$> childTerm t m acc c <*> locatedChildren t m acc cs
+  locatedChildren : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+                    (0 _ : Accessible LT p) -> List (FC, Id FTerm) -> Maybe (List (FC, PTerm))
+  locatedChildren _ _ _ _ [] = Just []
+  locatedChildren t p fits acc ((fc, c) :: cs) =
+    (\e, es => (fc, e) :: es) <$> childTerm t p fits acc c <*> locatedChildren t p fits acc cs
 
-  snocChildren : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-                SnocList (FC, Within (nodeCount t) FTerm) -> Maybe (SnocList (FC, PTerm))
-  snocChildren t m acc [<] = Just [<]
-  snocChildren t m acc (cs :< (fc, c))
-      = (\es, e => es :< (fc, e)) <$> snocChildren t m acc cs <*> childTerm t m acc c
+  snocChildren : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+                 (0 _ : Accessible LT p) -> SnocList (FC, Id FTerm) -> Maybe (SnocList (FC, PTerm))
+  snocChildren _ _ _ _ [<] = Just [<]
+  snocChildren t p fits acc (cs :< (fc, c)) =
+    (\es, e => es :< (fc, e)) <$> snocChildren t p fits acc cs <*> childTerm t p fits acc c
 
-  namedChildren : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-          List (Maybe Name, Within (nodeCount t) FTerm) -> Maybe (List (Maybe Name, PTerm))
-  namedChildren t m acc [] = Just []
-  namedChildren t m acc ((n, c) :: cs)
-      = (\e, es => (n, e) :: es) <$> childTerm t m acc c <*> namedChildren t m acc cs
+  namedChildren : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+                  (0 _ : Accessible LT p) -> List (Maybe Name, Id FTerm) -> Maybe (List (Maybe Name, PTerm))
+  namedChildren _ _ _ _ [] = Just []
+  namedChildren t p fits acc ((n, c) :: cs) =
+    (\e, es => (n, e) :: es) <$> childTerm t p fits acc c <*> namedChildren t p fits acc cs
 
-  piChild : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-           PiInfo (Within (nodeCount t) FTerm) -> Maybe (PiInfo PTerm)
-  piChild t m acc Implicit = Just Implicit
-  piChild t m acc Explicit = Just Explicit
-  piChild t m acc AutoImplicit = Just AutoImplicit
-  piChild t m acc (DefImplicit c) = DefImplicit <$> childTerm t m acc c
+  piChild : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+            (0 _ : Accessible LT p) -> PiInfo (Id FTerm) -> Maybe (PiInfo PTerm)
+  piChild _ _ _ _ Implicit = Just Implicit
+  piChild _ _ _ _ Explicit = Just Explicit
+  piChild _ _ _ _ AutoImplicit = Just AutoImplicit
+  piChild t p fits acc (DefImplicit c) = DefImplicit <$> childTerm t p fits acc c
 
-  lhsChild : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-            OperatorLHSInfo (Within (nodeCount t) FTerm) -> Maybe (OperatorLHSInfo PTerm)
-  lhsChild t m acc (NoBinder l) = NoBinder <$> childTerm t m acc l
-  lhsChild t m acc (BindType n ty)
-      = BindType <$> childTerm t m acc n <*> childTerm t m acc ty
-  lhsChild t m acc (BindExpr n e)
-      = BindExpr <$> childTerm t m acc n <*> childTerm t m acc e
-  lhsChild t m acc (BindExplicitType n ty e)
-      = BindExplicitType <$> childTerm t m acc n <*> childTerm t m acc ty
-                         <*> childTerm t m acc e
+  lhsChild : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+             (0 _ : Accessible LT p) -> OperatorLHSInfo (Id FTerm) -> Maybe (OperatorLHSInfo PTerm)
+  lhsChild t p fits acc (NoBinder l) = NoBinder <$> childTerm t p fits acc l
+  lhsChild t p fits acc (BindType n ty) = BindType <$> childTerm t p fits acc n <*> childTerm t p fits acc ty
+  lhsChild t p fits acc (BindExpr n e) = BindExpr <$> childTerm t p fits acc n <*> childTerm t p fits acc e
+  lhsChild t p fits acc (BindExplicitType n ty e) =
+    BindExplicitType <$> childTerm t p fits acc n <*> childTerm t p fits acc ty <*> childTerm t p fits acc e
 
-  -- A block of declarations, each run of neighbouring clauses one
-  -- definition.
-  declBlock : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-              List (Within (nodeCount t) FDecl) -> Maybe (List PDecl)
-  declBlock t m acc ds = collectDefs <$> traverse (childDecl t m acc) ds
+  declBlock : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+              (0 _ : Accessible LT p) -> List (Id FDecl) -> Maybe (List PDecl)
+  declBlock t p fits acc ds = collectDefs <$> traverse (childDecl t p fits acc) ds
 
-  -- A `let`'s local declarations: its blocks in turn, each collected on its
-  -- own.
-  declBlocks : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-               List (List (Within (nodeCount t) FDecl)) -> Maybe (List PDecl)
-  declBlocks t m acc [] = Just []
-  declBlocks t m acc (ds :: dss) = (++) <$> declBlock t m acc ds <*> declBlocks t m acc dss
+  declBlocks : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+               (0 _ : Accessible LT p) -> List (List (Id FDecl)) -> Maybe (List PDecl)
+  declBlocks _ _ _ _ [] = Just []
+  declBlocks t p fits acc (ds :: dss) = (++) <$> declBlock t p fits acc ds <*> declBlocks t p fits acc dss
 
-  stringLines : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-             List (List (Within (nodeCount t) FStr)) -> Maybe (List (List PStr))
-  stringLines t m acc [] = Just []
-  stringLines t m acc (l :: ls) = (::) <$> traverse (childStr t m acc) l <*> stringLines t m acc ls
+  stringLines : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+                (0 _ : Accessible LT p) -> List (List (Id FStr)) -> Maybe (List (List PStr))
+  stringLines _ _ _ _ [] = Just []
+  stringLines t p fits acc (l :: ls) = (::) <$> traverse (childStr t p fits acc) l <*> stringLines t p fits acc ls
 
-  decodeTerm : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-         Node (nodeCount t) -> Maybe PTerm
-  decodeTerm t m acc (TmRef fc n) = Just (PRef fc n)
-  decodeTerm t m acc (TmNewPi fc b sc)
-      = (\b', sc' => NewPi (MkFCVal fc (MkPBinderScope b' sc')))
-          <$> childBinder t m acc b <*> childTerm t m acc sc
-  decodeTerm t m acc (TmForall fc ns sc)
-      = (\sc' => Forall (MkFCVal fc (ns, sc'))) <$> childTerm t m acc sc
-  decodeTerm t m acc (TmPi fc rig p n a r)
-      = (\p', a', r' => PPi fc rig p' n a' r')
-          <$> piChild t m acc p <*> childTerm t m acc a <*> childTerm t m acc r
-  decodeTerm t m acc (TmLam fc rig p pat a sc)
-      = PLam fc rig <$> piChild t m acc p <*> childTerm t m acc pat
-                    <*> childTerm t m acc a <*> childTerm t m acc sc
-  decodeTerm t m acc (TmLet fc rig pat ty val sc alts)
-      = PLet fc rig <$> childTerm t m acc pat <*> childTerm t m acc ty
-                    <*> childTerm t m acc val <*> childTerm t m acc sc
-                    <*> traverse (childClause t m acc) alts
-  decodeTerm t m acc (TmCase fc opts scr alts)
-      = PCase fc <$> traverse (childOpt t m acc) opts <*> childTerm t m acc scr
-                 <*> traverse (childClause t m acc) alts
-  decodeTerm t m acc (TmLocal fc dss sc)
-      = PLocal fc <$> declBlocks t m acc dss <*> childTerm t m acc sc
-  decodeTerm t m acc (TmUpdate fc us) = PUpdate fc <$> traverse (childUpdate t m acc) us
-  decodeTerm t m acc (TmApp fc f a) = PApp fc <$> childTerm t m acc f <*> childTerm t m acc a
-  decodeTerm t m acc (TmWithApp fc f a)
-      = PWithApp fc <$> childTerm t m acc f <*> childTerm t m acc a
-  decodeTerm t m acc (TmNamedApp fc f n a)
-      = (\f', a' => PNamedApp fc f' n a') <$> childTerm t m acc f <*> childTerm t m acc a
-  decodeTerm t m acc (TmAutoApp fc f a)
-      = PAutoApp fc <$> childTerm t m acc f <*> childTerm t m acc a
-  decodeTerm t m acc (TmDelayed fc r e) = PDelayed fc r <$> childTerm t m acc e
-  decodeTerm t m acc (TmDelay fc e) = PDelay fc <$> childTerm t m acc e
-  decodeTerm t m acc (TmForce fc e) = PForce fc <$> childTerm t m acc e
-  decodeTerm t m acc (TmSearch fc) = Just (PSearch fc)
-  decodeTerm t m acc (TmPrimVal fc k) = Just (PPrimVal fc k)
-  decodeTerm t m acc (TmQuote fc e) = PQuote fc <$> childTerm t m acc e
-  decodeTerm t m acc (TmQuoteName fc n) = Just (PQuoteName fc n)
-  decodeTerm t m acc (TmQuoteDecl fc ds) = PQuoteDecl fc <$> declBlock t m acc ds
-  decodeTerm t m acc (TmUnquote fc e) = PUnquote fc <$> childTerm t m acc e
-  decodeTerm t m acc (TmHole fc n) = Just (PHole fc n)
-  decodeTerm t m acc (TmType fc) = Just (PType fc)
-  decodeTerm t m acc (TmAs fc nfc n e) = PAs fc nfc n <$> childTerm t m acc e
-  decodeTerm t m acc (TmDotted fc e) = PDotted fc <$> childTerm t m acc e
-  decodeTerm t m acc (TmImplicit fc) = Just (PImplicit fc)
-  decodeTerm t m acc (TmInfer fc) = Just (PInfer fc)
-  decodeTerm t m acc (TmOp fc (MkFCVal lfc l) op r)
-      = (\l', r' => POp fc (MkFCVal lfc l') op r')
-          <$> lhsChild t m acc l <*> childTerm t m acc r
-  decodeTerm t m acc (TmPrefixOp fc op e) = PPrefixOp fc op <$> childTerm t m acc e
-  decodeTerm t m acc (TmSectionL fc op e) = PSectionL fc op <$> childTerm t m acc e
-  decodeTerm t m acc (TmSectionR fc e op) = (\e' => PSectionR fc e' op) <$> childTerm t m acc e
-  decodeTerm t m acc (TmBracketed fc e) = PBracketed fc <$> childTerm t m acc e
-  decodeTerm t m acc (TmString fc h ps) = PString fc h <$> traverse (childStr t m acc) ps
-  decodeTerm t m acc (TmMultiline fc h i ls) = PMultiline fc h i <$> stringLines t m acc ls
-  decodeTerm t m acc (TmDoBlock fc ns ss) = PDoBlock fc ns <$> traverse (childDo t m acc) ss
-  decodeTerm t m acc (TmBang fc e) = PBang fc <$> childTerm t m acc e
-  decodeTerm t m acc (TmIdiom fc ns e) = PIdiom fc ns <$> childTerm t m acc e
-  decodeTerm t m acc (TmList fc nfc xs) = PList fc nfc <$> locatedChildren t m acc xs
-  decodeTerm t m acc (TmSnocList fc nfc xs) = PSnocList fc nfc <$> snocChildren t m acc xs
-  decodeTerm t m acc (TmPair fc l r) = PPair fc <$> childTerm t m acc l <*> childTerm t m acc r
-  decodeTerm t m acc (TmDPair fc opfc l ty r)
-      = PDPair fc opfc <$> childTerm t m acc l <*> childTerm t m acc ty
-                       <*> childTerm t m acc r
-  decodeTerm t m acc (TmUnit fc) = Just (PUnit fc)
-  decodeTerm t m acc (TmIfThenElse fc c th el)
-      = PIfThenElse fc <$> childTerm t m acc c <*> childTerm t m acc th
-                       <*> childTerm t m acc el
-  decodeTerm t m acc (TmComprehension fc e ss)
-      = PComprehension fc <$> childTerm t m acc e <*> traverse (childDo t m acc) ss
-  decodeTerm t m acc (TmRewrite fc r e)
-      = PRewrite fc <$> childTerm t m acc r <*> childTerm t m acc e
-  decodeTerm t m acc (TmRange fc x y z)
-      = PRange fc <$> childTerm t m acc x <*> traverse (childTerm t m acc) y <*> childTerm t m acc z
-  decodeTerm t m acc (TmRangeStream fc x y)
-      = PRangeStream fc <$> childTerm t m acc x <*> traverse (childTerm t m acc) y
-  decodeTerm t m acc (TmPostfixApp fc e ps) = (\e' => PPostfixApp fc e' ps) <$> childTerm t m acc e
-  decodeTerm t m acc (TmPostfixAppPartial fc ps) = Just (PPostfixAppPartial fc ps)
-  decodeTerm t m acc (TmUnifyLog fc lvl e) = PUnifyLog fc lvl <$> childTerm t m acc e
-  decodeTerm t m acc (TmWithNames fc ns e) = PWithUnambigNames fc ns <$> childTerm t m acc e
-  decodeTerm t m acc (TmRelocated fc e) = substFC fc <$> childTerm t m acc e
-  decodeTerm t m acc _ = Nothing
+  decodeTermAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                 (0 _ : Accessible LT p) -> Maybe PTerm
+  decodeTermAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        k = index1 t.kinds f
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+        tag = k .&. KIND_MASK
+    in if tag == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just nd => decodeTermNode t p pLe acc nd
+           Nothing => Nothing
+       else
+         let fc = unpackFC t.origin k (index1 t.sLCs f) (index1 t.eLCs f)
+             a  = cast {to = Nat} (index1 t.d0s f)
+             b  = cast {to = Nat} (index1 t.d1s f)
+         in case tag of
+              1  => PApp fc <$> childTerm t p pLe acc (MkId a) <*> childTerm t p pLe acc (MkId b)
+              2  => PWithApp fc <$> childTerm t p pLe acc (MkId a) <*> childTerm t p pLe acc (MkId b)
+              3  => PAutoApp fc <$> childTerm t p pLe acc (MkId a) <*> childTerm t p pLe acc (MkId b)
+              4  => PBracketed fc <$> childTerm t p pLe acc (MkId a)
+              5  => PDotted fc <$> childTerm t p pLe acc (MkId a)
+              6  => PDelay fc <$> childTerm t p pLe acc (MkId a)
+              7  => PForce fc <$> childTerm t p pLe acc (MkId a)
+              8  => PDelayed fc LLazy <$> childTerm t p pLe acc (MkId a)
+              9  => PDelayed fc LInf <$> childTerm t p pLe acc (MkId a)
+              10 => PBang fc <$> childTerm t p pLe acc (MkId a)
+              11 => PQuote fc <$> childTerm t p pLe acc (MkId a)
+              12 => PUnquote fc <$> childTerm t p pLe acc (MkId a)
+              13 => substFC fc <$> childTerm t p pLe acc (MkId a)
+              14 => PPair fc <$> childTerm t p pLe acc (MkId a) <*> childTerm t p pLe acc (MkId b)
+              15 => PRewrite fc <$> childTerm t p pLe acc (MkId a) <*> childTerm t p pLe acc (MkId b)
+              16 => (\bd, sc => NewPi (MkFCVal fc (MkPBinderScope bd sc)))
+                      <$> childBinder t p pLe acc (MkId a) <*> childTerm t p pLe acc (MkId b)
+              17 => Just (PType fc)
+              18 => Just (PImplicit fc)
+              19 => Just (PInfer fc)
+              20 => Just (PSearch fc)
+              21 => Just (PUnit fc)
+              _  => Nothing
 
-  decodeClause : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-           Node (nodeCount t) -> Maybe PClause
-  decodeClause t m acc (ClPattern fc l r ws)
-      = MkPatClause fc <$> childTerm t m acc l <*> childTerm t m acc r
-                       <*> declBlock t m acc ws
-  decodeClause t m acc (ClWith fc l wps flags cs)
-      = (\l', wps', cs' => MkWithClause fc l' wps' flags cs')
-          <$> childTerm t m acc l <*> traverse (childWith t m acc) wps <*> traverse (childClause t m acc) cs
-  decodeClause t m acc (ClImpossible fc l) = MkImpossible fc <$> childTerm t m acc l
-  decodeClause t m acc _ = Nothing
+  decodeTermNode : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+                   (0 _ : Accessible LT p) -> NodeOf Id -> Maybe PTerm
+  decodeTermNode t p fits acc (TmRef fc n) = Just (PRef fc n)
+  decodeTermNode t p fits acc (TmForall fc ns sc) =
+    (\sc' => Forall (MkFCVal fc (ns, sc'))) <$> childTerm t p fits acc sc
+  decodeTermNode t p fits acc (TmPi fc rig pi n a r) =
+    (\pi', a', r' => PPi fc rig pi' n a' r')
+      <$> piChild t p fits acc pi <*> childTerm t p fits acc a <*> childTerm t p fits acc r
+  decodeTermNode t p fits acc (TmLam fc rig pi pat a sc) =
+    PLam fc rig <$> piChild t p fits acc pi <*> childTerm t p fits acc pat
+                <*> childTerm t p fits acc a <*> childTerm t p fits acc sc
+  decodeTermNode t p fits acc (TmLet fc rig pat ty val sc alts) =
+    PLet fc rig <$> childTerm t p fits acc pat <*> childTerm t p fits acc ty
+                <*> childTerm t p fits acc val <*> childTerm t p fits acc sc
+                <*> traverse (childClause t p fits acc) alts
+  decodeTermNode t p fits acc (TmCase fc opts scr alts) =
+    PCase fc <$> traverse (childOpt t p fits acc) opts <*> childTerm t p fits acc scr
+             <*> traverse (childClause t p fits acc) alts
+  decodeTermNode t p fits acc (TmLocal fc dss sc) =
+    PLocal fc <$> declBlocks t p fits acc dss <*> childTerm t p fits acc sc
+  decodeTermNode t p fits acc (TmUpdate fc us) =
+    PUpdate fc <$> traverse (childUpdate t p fits acc) us
+  decodeTermNode t p fits acc (TmNamedApp fc f n a) =
+    (\f', a' => PNamedApp fc f' n a') <$> childTerm t p fits acc f <*> childTerm t p fits acc a
+  decodeTermNode t p fits acc (TmPrimVal fc k) = Just (PPrimVal fc k)
+  decodeTermNode t p fits acc (TmQuoteName fc n) = Just (PQuoteName fc n)
+  decodeTermNode t p fits acc (TmQuoteDecl fc ds) = PQuoteDecl fc <$> declBlock t p fits acc ds
+  decodeTermNode t p fits acc (TmHole fc n) = Just (PHole fc n)
+  decodeTermNode t p fits acc (TmAs fc nfc n e) = PAs fc nfc n <$> childTerm t p fits acc e
+  decodeTermNode t p fits acc (TmOp fc (MkFCVal lfc l) op r) =
+    (\l', r' => POp fc (MkFCVal lfc l') op r') <$> lhsChild t p fits acc l <*> childTerm t p fits acc r
+  decodeTermNode t p fits acc (TmPrefixOp fc op e) = PPrefixOp fc op <$> childTerm t p fits acc e
+  decodeTermNode t p fits acc (TmSectionL fc op e) = PSectionL fc op <$> childTerm t p fits acc e
+  decodeTermNode t p fits acc (TmSectionR fc e op) = (\e' => PSectionR fc e' op) <$> childTerm t p fits acc e
+  decodeTermNode t p fits acc (TmString fc h ps) = PString fc h <$> traverse (childStr t p fits acc) ps
+  decodeTermNode t p fits acc (TmMultiline fc h i ls) = PMultiline fc h i <$> stringLines t p fits acc ls
+  decodeTermNode t p fits acc (TmDoBlock fc ns ss) = PDoBlock fc ns <$> traverse (childDo t p fits acc) ss
+  decodeTermNode t p fits acc (TmIdiom fc ns e) = PIdiom fc ns <$> childTerm t p fits acc e
+  decodeTermNode t p fits acc (TmList fc nfc xs) = PList fc nfc <$> locatedChildren t p fits acc xs
+  decodeTermNode t p fits acc (TmSnocList fc nfc xs) = PSnocList fc nfc <$> snocChildren t p fits acc xs
+  decodeTermNode t p fits acc (TmDPair fc opfc l ty r) =
+    PDPair fc opfc <$> childTerm t p fits acc l <*> childTerm t p fits acc ty <*> childTerm t p fits acc r
+  decodeTermNode t p fits acc (TmIfThenElse fc c th el) =
+    PIfThenElse fc <$> childTerm t p fits acc c <*> childTerm t p fits acc th <*> childTerm t p fits acc el
+  decodeTermNode t p fits acc (TmComprehension fc e ss) =
+    PComprehension fc <$> childTerm t p fits acc e <*> traverse (childDo t p fits acc) ss
+  decodeTermNode t p fits acc (TmRange fc x y z) =
+    PRange fc <$> childTerm t p fits acc x <*> traverse (childTerm t p fits acc) y <*> childTerm t p fits acc z
+  decodeTermNode t p fits acc (TmRangeStream fc x y) =
+    PRangeStream fc <$> childTerm t p fits acc x <*> traverse (childTerm t p fits acc) y
+  decodeTermNode t p fits acc (TmPostfixApp fc e ps) = (\e' => PPostfixApp fc e' ps) <$> childTerm t p fits acc e
+  decodeTermNode t p fits acc (TmPostfixAppPartial fc ps) = Just (PPostfixAppPartial fc ps)
+  decodeTermNode t p fits acc (TmUnifyLog fc lvl e) = PUnifyLog fc lvl <$> childTerm t p fits acc e
+  decodeTermNode t p fits acc (TmWithNames fc ns e) = PWithUnambigNames fc ns <$> childTerm t p fits acc e
+  decodeTermNode _ _ _ _ _ = Nothing
 
-  decodeDecl : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-         Node (nodeCount t) -> Maybe PDecl
-  decodeDecl t m acc (Declared fc d) = MkFCVal fc <$> decodeDeclOf t m acc d
-  decodeDecl t m acc _ = Nothing
+  decodeClauseAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                   (0 _ : Accessible LT p) -> Maybe PClause
+  decodeClauseAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        k = index1 t.kinds f
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+        tag = k .&. KIND_MASK
+    in if tag == NK_CL_IMPOSSIBLE then
+         let fc = unpackFC t.origin k (index1 t.sLCs f) (index1 t.eLCs f) in
+         MkImpossible fc <$> childTerm t p pLe acc (MkId (cast (index1 t.d0s f)))
+       else if tag == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (ClPattern fc l r ws) =>
+             MkPatClause fc <$> childTerm t p pLe acc l <*> childTerm t p pLe acc r
+                            <*> declBlock t p pLe acc ws
+           Just (ClWith fc l wps flags cs) =>
+             (\l', wps', cs' => MkWithClause fc l' wps' flags cs')
+               <$> childTerm t p pLe acc l <*> traverse (childWith t p pLe acc) wps
+               <*> traverse (childClause t p pLe acc) cs
+           _ => Nothing
+       else Nothing
 
-  decodeDeclOf : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-           DeclOf (Within (nodeCount t)) -> Maybe PDeclNoFC
-  decodeDeclOf t m acc (DcClaim rig vis opts ty)
-      = (\opts', ty' => PClaim (MkPClaim rig vis opts' ty'))
-          <$> traverse (childOpt t m acc) opts <*> childTyDecl t m acc ty
-  decodeDeclOf t m acc (DcDef cs) = PDef <$> traverse (childClause t m acc) cs
-  decodeDeclOf t m acc (DcData doc vis tot d) = PData doc vis tot <$> childData t m acc d
-  decodeDeclOf t m acc (DcParameters (Left ps) ds)
-      = (\ps', ds' => PParameters (Left ps') ds')
-          <$> traverse (childPlain t m acc) ps <*> declBlock t m acc ds
-  decodeDeclOf t m acc (DcParameters (Right ps) ds)
-      = (\ps', ds' => PParameters (Right ps') ds')
-          <$> traverse (childBinder t m acc) ps <*> declBlock t m acc ds
-  decodeDeclOf t m acc (DcUsing us ds) = PUsing <$> namedChildren t m acc us <*> declBlock t m acc ds
-  decodeDeclOf t m acc (DcInterface vis cons n doc ps det con ds)
-      = (\cons', ps', ds' => PInterface vis cons' n doc ps' det con ds')
-          <$> namedChildren t m acc cons <*> traverse (childNames t m acc) ps <*> declBlock t m acc ds
-  decodeDeclOf t m acc (DcImplementation vis opts pass imps cons n ps iname nusing Nothing)
-      = (\opts', imps', cons', ps' =>
-            PImplementation vis opts' pass imps' cons' n ps' iname nusing Nothing)
-          <$> traverse (childOpt t m acc) opts <*> traverse (childImplicit t m acc) imps
-          <*> namedChildren t m acc cons <*> traverse (childTerm t m acc) ps
-  decodeDeclOf t m acc (DcImplementation vis opts pass imps cons n ps iname nusing (Just ds))
-      = (\opts', imps', cons', ps', ds' =>
-            PImplementation vis opts' pass imps' cons' n ps' iname nusing (Just ds'))
-          <$> traverse (childOpt t m acc) opts <*> traverse (childImplicit t m acc) imps
-          <*> namedChildren t m acc cons <*> traverse (childTerm t m acc) ps <*> declBlock t m acc ds
-  decodeDeclOf t m acc (DcRecord doc vis tot r) = PRecord doc vis tot <$> childRecord t m acc r
-  decodeDeclOf t m acc (DcFail msg ds) = PFail msg <$> declBlock t m acc ds
-  decodeDeclOf t m acc (DcMutual ds) = PMutual <$> declBlock t m acc ds
-  decodeDeclOf t m acc (DcFixity fx) = Just (PFixity fx)
-  decodeDeclOf t m acc (DcNamespace ns ds) = PNamespace ns <$> declBlock t m acc ds
-  decodeDeclOf t m acc (DcTransform n l r)
-      = PTransform n <$> childTerm t m acc l <*> childTerm t m acc r
-  decodeDeclOf t m acc (DcDirective d) = Just (PDirective d)
-  decodeDeclOf t m acc (DcBuiltin ty n) = Just (PBuiltin ty n)
+  decodeDeclAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                 (0 _ : Accessible LT p) -> Maybe PDecl
+  decodeDeclAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+    in if (index1 t.kinds f .&. KIND_MASK) == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (Declared fc d) => MkFCVal fc <$> decodeDeclOf t p pLe acc d
+           _ => Nothing
+       else Nothing
 
-  decodeStatement : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-              Node (nodeCount t) -> Maybe PDo
-  decodeStatement t m acc (StExp fc e) = DoExp fc <$> childTerm t m acc e
-  decodeStatement t m acc (StBind fc nfc n rig ty v)
-      = DoBind fc nfc n rig <$> traverse (childTerm t m acc) ty <*> childTerm t m acc v
-  decodeStatement t m acc (StBindPat fc p ty v alts)
-      = DoBindPat fc <$> childTerm t m acc p <*> traverse (childTerm t m acc) ty
-                     <*> childTerm t m acc v <*> traverse (childClause t m acc) alts
-  decodeStatement t m acc (StLet fc rig p ty v alts)
-      = letBound fc rig <$> childTerm t m acc p <*> childTerm t m acc ty
-                        <*> childTerm t m acc v <*> traverse (childClause t m acc) alts
-  decodeStatement t m acc (StLetLocal fc dss) = DoLetLocal fc <$> declBlocks t m acc dss
-  decodeStatement t m acc (StRewrite fc e) = DoRewrite fc <$> childTerm t m acc e
-  decodeStatement t m acc _ = Nothing
+  decodeDeclOf : (t : ParseTree) -> (p : Nat) -> (0 fits : LTE p t.nodeCount) ->
+                 (0 _ : Accessible LT p) -> DeclOf Id -> Maybe PDeclNoFC
+  decodeDeclOf t p fits acc (DcClaim rig vis opts ty) =
+    (\opts', ty' => PClaim (MkPClaim rig vis opts' ty'))
+      <$> traverse (childOpt t p fits acc) opts <*> childTyDecl t p fits acc ty
+  decodeDeclOf t p fits acc (DcDef cs) = PDef <$> traverse (childClause t p fits acc) cs
+  decodeDeclOf t p fits acc (DcData doc vis tot d) = PData doc vis tot <$> childData t p fits acc d
+  decodeDeclOf t p fits acc (DcParameters (Left ps) ds) =
+    (\ps', ds' => PParameters (Left ps') ds')
+      <$> traverse (childPlain t p fits acc) ps <*> declBlock t p fits acc ds
+  decodeDeclOf t p fits acc (DcParameters (Right ps) ds) =
+    (\ps', ds' => PParameters (Right ps') ds')
+      <$> traverse (childBinder t p fits acc) ps <*> declBlock t p fits acc ds
+  decodeDeclOf t p fits acc (DcUsing us ds) = PUsing <$> namedChildren t p fits acc us <*> declBlock t p fits acc ds
+  decodeDeclOf t p fits acc (DcInterface vis cons n doc ps det con ds) =
+    (\cons', ps', ds' => PInterface vis cons' n doc ps' det con ds')
+      <$> namedChildren t p fits acc cons <*> traverse (childNames t p fits acc) ps <*> declBlock t p fits acc ds
+  decodeDeclOf t p fits acc (DcImplementation vis opts pass imps cons n ps iname nusing Nothing) =
+    (\opts', imps', cons', ps' =>
+        PImplementation vis opts' pass imps' cons' n ps' iname nusing Nothing)
+      <$> traverse (childOpt t p fits acc) opts <*> traverse (childImplicit t p fits acc) imps
+      <*> namedChildren t p fits acc cons <*> traverse (childTerm t p fits acc) ps
+  decodeDeclOf t p fits acc (DcImplementation vis opts pass imps cons n ps iname nusing (Just ds)) =
+    (\opts', imps', cons', ps', ds' =>
+        PImplementation vis opts' pass imps' cons' n ps' iname nusing (Just ds'))
+      <$> traverse (childOpt t p fits acc) opts <*> traverse (childImplicit t p fits acc) imps
+      <*> namedChildren t p fits acc cons <*> traverse (childTerm t p fits acc) ps <*> declBlock t p fits acc ds
+  decodeDeclOf t p fits acc (DcRecord doc vis tot r) = PRecord doc vis tot <$> childRecord t p fits acc r
+  decodeDeclOf t p fits acc (DcFail msg ds) = PFail msg <$> declBlock t p fits acc ds
+  decodeDeclOf t p fits acc (DcMutual ds) = PMutual <$> declBlock t p fits acc ds
+  decodeDeclOf _ _ _ _ (DcFixity fx) = Just (PFixity fx)
+  decodeDeclOf t p fits acc (DcNamespace ns ds) = PNamespace ns <$> declBlock t p fits acc ds
+  decodeDeclOf t p fits acc (DcTransform n l r) =
+    PTransform n <$> childTerm t p fits acc l <*> childTerm t p fits acc r
+  decodeDeclOf _ _ _ _ (DcDirective d) = Just (PDirective d)
+  decodeDeclOf _ _ _ _ (DcBuiltin ty n) = Just (PBuiltin ty n)
 
-  decodePiece : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-          Node (nodeCount t) -> Maybe PStr
-  decodePiece t m acc (PcLiteral fc s) = Just (StrLiteral fc s)
-  decodePiece t m acc (PcInterp fc e) = StrInterp fc <$> childTerm t m acc e
-  decodePiece t m acc _ = Nothing
+  decodeDoAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+               (0 _ : Accessible LT p) -> Maybe PDo
+  decodeDoAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        k = index1 t.kinds f
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+        tag = k .&. KIND_MASK
+    in if tag == NK_ST_EXP then
+         let fc = unpackFC t.origin k (index1 t.sLCs f) (index1 t.eLCs f) in
+         DoExp fc <$> childTerm t p pLe acc (MkId (cast (index1 t.d0s f)))
+       else if tag == NK_ST_REWRITE then
+         let fc = unpackFC t.origin k (index1 t.sLCs f) (index1 t.eLCs f) in
+         DoRewrite fc <$> childTerm t p pLe acc (MkId (cast (index1 t.d0s f)))
+       else if tag == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (StBind fc nfc n rig ty v) =>
+             DoBind fc nfc n rig <$> traverse (childTerm t p pLe acc) ty <*> childTerm t p pLe acc v
+           Just (StBindPat fc pat ty v alts) =>
+             DoBindPat fc <$> childTerm t p pLe acc pat <*> traverse (childTerm t p pLe acc) ty
+                          <*> childTerm t p pLe acc v <*> traverse (childClause t p pLe acc) alts
+           Just (StLet fc rig pat ty v alts) =>
+             letBound fc rig <$> childTerm t p pLe acc pat <*> childTerm t p pLe acc ty
+                             <*> childTerm t p pLe acc v <*> traverse (childClause t p pLe acc) alts
+           Just (StLetLocal fc dss) => DoLetLocal fc <$> declBlocks t p pLe acc dss
+           _ => Nothing
+       else Nothing
 
-  decodeUpdate : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-                Node (nodeCount t) -> Maybe PFieldUpdate
-  decodeUpdate t m acc (UpSet path e) = PSetField path <$> childTerm t m acc e
-  decodeUpdate t m acc (UpApply path e) = PSetFieldApp path <$> childTerm t m acc e
-  decodeUpdate t m acc _ = Nothing
+  decodeStrAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                (0 _ : Accessible LT p) -> Maybe PStr
+  decodeStrAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        k = index1 t.kinds f
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+        tag = k .&. KIND_MASK
+    in if tag == NK_PC_INTERP then
+         let fc = unpackFC t.origin k (index1 t.sLCs f) (index1 t.eLCs f) in
+         StrInterp fc <$> childTerm t p pLe acc (MkId (cast (index1 t.d0s f)))
+       else if tag == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (PcLiteral fc s) => Just (StrLiteral fc s)
+           _ => Nothing
+       else Nothing
 
-  decodeOpt : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-          Node (nodeCount t) -> Maybe PFnOpt
-  decodeOpt t m acc (OpFn o) = Just (IFnOpt o)
-  decodeOpt t m acc (OpForeign es) = PForeign <$> traverse (childTerm t m acc) es
-  decodeOpt t m acc _ = Nothing
+  decodeUpdateAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                   (0 _ : Accessible LT p) -> Maybe PFieldUpdate
+  decodeUpdateAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+    in if (index1 t.kinds f .&. KIND_MASK) == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (UpSet path e)   => PSetField path <$> childTerm t p pLe acc e
+           Just (UpApply path e) => PSetFieldApp path <$> childTerm t p pLe acc e
+           _ => Nothing
+       else Nothing
 
-  decodeData : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-             Node (nodeCount t) -> Maybe PDataDecl
-  decodeData t m acc (DtBody fc n ty opts cons)
-      = (\ty', cons' => MkPData fc n ty' opts cons')
-          <$> traverse (childTerm t m acc) ty <*> traverse (childTyDecl t m acc) cons
-  decodeData t m acc (DtLater fc n ty) = MkPLater fc n <$> childTerm t m acc ty
-  decodeData t m acc _ = Nothing
+  decodeOptAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                (0 _ : Accessible LT p) -> Maybe PFnOpt
+  decodeOptAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+    in if (index1 t.kinds f .&. KIND_MASK) == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (OpFn o)       => Just (IFnOpt o)
+           Just (OpForeign es) => PForeign <$> traverse (childTerm t p pLe acc) es
+           _ => Nothing
+       else Nothing
 
-  decodeRecord : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-               Node (nodeCount t) -> Maybe (PRecordDecl' Name)
-  decodeRecord t m acc (RcBody n ps opts con fs)
-      = (\ps', fs' => MkPRecord n ps' opts con fs')
-          <$> traverse (childBinder t m acc) ps <*> traverse (childField t m acc) fs
-  decodeRecord t m acc (RcLater n ps) = MkPRecordLater n <$> traverse (childBinder t m acc) ps
-  decodeRecord t m acc _ = Nothing
+  decodeDataAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                 (0 _ : Accessible LT p) -> Maybe PDataDecl
+  decodeDataAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+    in if (index1 t.kinds f .&. KIND_MASK) == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (DtBody fc n ty opts cons) =>
+             (\ty', cons' => MkPData fc n ty' opts cons')
+               <$> traverse (childTerm t p pLe acc) ty <*> traverse (childTyDecl t p pLe acc) cons
+           Just (DtLater fc n ty) => MkPLater fc n <$> childTerm t p pLe acc ty
+           _ => Nothing
+       else Nothing
 
-  decodeTyClaim : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-            Node (nodeCount t) -> Maybe PTypeDecl
-  decodeTyClaim t m acc (TyClaim fc ns doc ty)
-      = (\ty' => MkFCVal fc (MkPTy ns doc ty')) <$> childTerm t m acc ty
-  decodeTyClaim t m acc _ = Nothing
+  decodeRecordAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                   (0 _ : Accessible LT p) -> Maybe (PRecordDecl' Name)
+  decodeRecordAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+    in if (index1 t.kinds f .&. KIND_MASK) == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (RcBody n ps opts con fs) =>
+             (\ps', fs' => MkPRecord n ps' opts con fs')
+               <$> traverse (childBinder t p pLe acc) ps <*> traverse (childField t p pLe acc) fs
+           Just (RcLater n ps) => MkPRecordLater n <$> traverse (childBinder t p pLe acc) ps
+           _ => Nothing
+       else Nothing
 
-  decodeField : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-          Node (nodeCount t) -> Maybe PField
-  decodeField t m acc (FdField fc doc rig ns p ty)
-      = (\p', ty' => MkWithFCDocRigNames fc doc rig ns (MkPiBindData p' ty'))
-          <$> piChild t m acc p <*> childTerm t m acc ty
-  decodeField t m acc _ = Nothing
+  decodeTyClaimAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                    (0 _ : Accessible LT p) -> Maybe PTypeDecl
+  decodeTyClaimAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+    in if (index1 t.kinds f .&. KIND_MASK) == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (TyClaim fc ns doc ty) =>
+             (\ty' => MkFCVal fc (MkPTy ns doc ty')) <$> childTerm t p pLe acc ty
+           _ => Nothing
+       else Nothing
 
-  decodeWith : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-                Node (nodeCount t) -> Maybe PWithProblem
-  decodeWith t m acc (WpValue rig v prf)
-      = (\v' => MkPWithProblem rig v' prf) <$> childTerm t m acc v
-  decodeWith t m acc _ = Nothing
+  decodeFieldAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                  (0 _ : Accessible LT p) -> Maybe PField
+  decodeFieldAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+    in if (index1 t.kinds f .&. KIND_MASK) == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (FdField fc doc rig ns pi ty) =>
+             (\pi', ty' => MkWithFCDocRigNames fc doc rig ns (MkPiBindData pi' ty'))
+               <$> piChild t p pLe acc pi <*> childTerm t p pLe acc ty
+           _ => Nothing
+       else Nothing
 
-  decodeNames : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-          Node (nodeCount t) -> Maybe BasicMultiBinder
-  decodeNames t m acc (BnNames rig ns ty) = MkBasicMultiBinder rig ns <$> childTerm t m acc ty
-  decodeNames t m acc _ = Nothing
+  decodeWithAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                 (0 _ : Accessible LT p) -> Maybe PWithProblem
+  decodeWithAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+    in if (index1 t.kinds f .&. KIND_MASK) == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (WpValue rig v prf) => (\v' => MkPWithProblem rig v' prf) <$> childTerm t p pLe acc v
+           _ => Nothing
+       else Nothing
 
-  decodeBinder : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-           Node (nodeCount t) -> Maybe PBinder
-  decodeBinder t m acc (BnPi p b) = MkPBinder <$> piChild t m acc p <*> childNames t m acc b
-  decodeBinder t m acc _ = Nothing
+  decodeNamesAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                  (0 _ : Accessible LT p) -> Maybe BasicMultiBinder
+  decodeNamesAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+    in if (index1 t.kinds f .&. KIND_MASK) == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (BnNames rig ns ty) => MkBasicMultiBinder rig ns <$> childTerm t p pLe acc ty
+           _ => Nothing
+       else Nothing
 
-  decodePlain : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-          Node (nodeCount t) -> Maybe PlainBinder
-  decodePlain t m acc (BnPlain n ty) = MkWithName n <$> childTerm t m acc ty
-  decodePlain t m acc _ = Nothing
+  decodeBinderAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                   (0 _ : Accessible LT p) -> Maybe PBinder
+  decodeBinderAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+    in if (index1 t.kinds f .&. KIND_MASK) == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (BnPi pi b) => MkPBinder <$> piChild t p pLe acc pi <*> childNames t p pLe acc b
+           _ => Nothing
+       else Nothing
 
-  decodeImplicit : (t : ParseTree) -> (m : Nat) -> (0 _ : Accessible LT m) ->
-                   Node (nodeCount t) -> Maybe (WithFCRigName (PiBindData PTerm))
-  decodeImplicit t m acc (BnImplicit fc rig n p ty)
-      = (\p', ty' => MkWithFCRigName fc rig n (MkPiBindData p' ty'))
-          <$> piChild t m acc p <*> childTerm t m acc ty
-  decodeImplicit t m acc _ = Nothing
+  decodePlainAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                  (0 _ : Accessible LT p) -> Maybe PlainBinder
+  decodePlainAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+    in if (index1 t.kinds f .&. KIND_MASK) == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (BnPlain n ty) => MkWithName n <$> childTerm t p pLe acc ty
+           _ => Nothing
+       else Nothing
 
-||| The declarations a parse gave, read off its tree, each run of
-||| neighbouring clauses one definition. Nothing for a node outside the
-||| tree, which only another parse gives.
+  decodeImplicitAt : (t : ParseTree) -> (p : Nat) -> (0 fits : LT p t.nodeCount) ->
+                     (0 _ : Accessible LT p) -> Maybe (WithFCRigName (PiBindData PTerm))
+  decodeImplicitAt t p fits acc =
+    let f : Fin t.nodeCount = natToFinLT p {prf = fits}
+        0 pLe : LTE p t.nodeCount = lteSuccLeft fits
+    in if (index1 t.kinds f .&. KIND_MASK) == NK_EXTRA then
+         case extraAt t (index1 t.d0s f) of
+           Just (BnImplicit fc rig n pi ty) =>
+             (\pi', ty' => MkWithFCRigName fc rig n (MkPiBindData pi' ty'))
+               <$> piChild t p pLe acc pi <*> childTerm t p pLe acc ty
+           _ => Nothing
+       else Nothing
+
+||| Decode a list of top-level declarations from the frozen SoA `ParseTree`,
+||| collecting neighbouring clauses into definitions.
 export
-declsIn : List (Id FDecl) -> Read (List PDecl)
+declsIn : List (Id FDecl) -> ParseTree -> Maybe (List PDecl)
 declsIn ds t = collectDefs <$> traverse root ds
   where
     root : Id FDecl -> Maybe PDecl
-    root i = do c <- checkIndex (nodeCount t) i.place
-                let m = sizeAt t c
-                decodeDecl t m (wellFounded m) (nodeAt t c)
+    root (MkId c) = case choose (c < t.nodeCount) of
+      Left lt => decodeDeclAt t c (ltOpReflectsLT c t.nodeCount lt) (wellFounded c)
+      Right _ => Nothing
+
+||| Decode a single expression from the frozen SoA `ParseTree`.
+export
+exprIn : Id FTerm -> ParseTree -> Maybe PTerm
+exprIn (MkId c) t = case choose (c < t.nodeCount) of
+  Left lt => decodeTermAt t c (ltOpReflectsLT c t.nodeCount lt) (wellFounded c)
+  Right _ => Nothing

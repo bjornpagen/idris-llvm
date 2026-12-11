@@ -13,13 +13,12 @@ import Core.TT.Stored
 import Idris.Syntax.Pragmas
 import Parser.Lexer.Pragma
 
-import Control.WellFounded
-
 import Data.Buffer
 
 import Data.DPair
 import Data.IOArray
 import Data.IORef
+import Data.List
 import Data.List1
 import Data.SortedMap
 import Libraries.Data.List.SizeOf
@@ -80,7 +79,7 @@ TTC Locale where
 localeAt : {auto ids : FileTables} -> Nat -> Core Locale
 localeAt k
     = case checkIndex ids.localeCount k of
-           Just l => pure (ids.locales !! [<l])
+           Just l => pure (index1 ids.locales l)
            Nothing => corrupt "Locale"
 
 ||| A location: none, or one past its locale's number in the file's table,
@@ -105,52 +104,54 @@ TTC FC where
                           ec <- getEitherSign
                           pure (locatedAt l (sl, sc) (el, ec))
 
--- Decoding a value that holds values of its own type is a recursion over
--- the bytes left to read, which every part it decodes finds fewer
--- (`fewer`): each decoder below is given those left when it began and their
--- accessibility, and passes on to its parts those left after its tag.
+-- Decoding a value that holds values of its own type descends structurally
+-- on an upper bound on the bytes left to read (read once at the root from
+-- `remaining`). Every call begins with `getTag`, consuming at least one byte
+-- (or failing with `EndOfBuffer`), so `n` is always `S m` on valid input and
+-- strictly decreases without re-reading the cursor or allocating a `Subset`.
 
 ||| A name of a file's table, whole: a namespace's, a pattern variable's, a
 ||| display name's or a nested name holds a name.
 total
-decodeName : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> (n : Nat) -> (0 _ : Accessible LT n) -> Core Name
-decodeName n (Access rec)
+decodeName : {auto b : BinCursor} -> {auto ids : FileTables} -> (n : Nat) -> Core Name
+decodeName n
     = do t <- getTag
-         Element m lt <- fewer n
-         case t of
-             0 => do xs <- fromBuf
-                     x <- decodeName m (rec m lt)
-                     pure (NS xs x)
-             1 => do x <- fromBuf
-                     pure (UN $ Basic x)
-             2 => do x <- fromBuf
-                     y <- fromBuf
-                     pure (MN x y)
-             3 => do x <- decodeName m (rec m lt)
-                     y <- fromBuf
-                     pure (PV x y)
-             4 => do x <- fromBuf
-                     y <- decodeName m (rec m lt)
-                     pure (DN x y)
-             5 => do x <- fromBuf
-                     pure (UN $ Field x)
-             6 => do x <- fromBuf
-                     y <- decodeName m (rec m lt)
-                     pure (Nested x y)
-             7 => do x <- decodeName m (rec m lt)
-                     y <- fromBuf
-                     pure (CaseBlock x y)
-             8 => do x <- decodeName m (rec m lt)
-                     y <- fromBuf
-                     pure (WithBlock x y)
-             9 => pure (UN Underscore)
-             _ => corrupt "Name"
+         case n of
+              Z => corrupt "TTC: a part that reads nothing"
+              S m => case t of
+                   0 => do xs <- fromBuf
+                           x <- decodeName m
+                           pure (NS xs x)
+                   1 => do x <- fromBuf
+                           pure (UN $ Basic x)
+                   2 => do x <- fromBuf
+                           y <- fromBuf
+                           pure (MN x y)
+                   3 => do x <- decodeName m
+                           y <- fromBuf
+                           pure (PV x y)
+                   4 => do x <- fromBuf
+                           y <- decodeName m
+                           pure (DN x y)
+                   5 => do x <- fromBuf
+                           pure (UN $ Field x)
+                   6 => do x <- fromBuf
+                           y <- decodeName m
+                           pure (Nested x y)
+                   7 => do x <- decodeName m
+                           y <- fromBuf
+                           pure (CaseBlock x y)
+                   8 => do x <- decodeName m
+                           y <- fromBuf
+                           pure (WithBlock x y)
+                   9 => pure (UN Underscore)
+                   _ => corrupt "Name"
 
 ||| A name of a file's table written whole, as `decodeName` reads it, each
 ||| identifier its number. A resolved name is no full name, and a file holds
 ||| none.
 total
-encodeName : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Name -> Core ()
+encodeName : {auto b : BinCursor} -> {auto sp : Spelling} -> Name -> Core ()
 encodeName (NS xs x) = do tag 0; toBuf xs; encodeName x
 encodeName (UN (Basic x)) = do tag 1; toBuf x
 encodeName (MN x y) = do tag 2; toBuf x; toBuf y
@@ -164,7 +165,7 @@ encodeName (Resolved x) = throw (InternalError ("Can't write resolved name " ++ 
 encodeName (UN Underscore) = tag 9
 
 ||| A name's number in the file's table of names.
-nameNumber : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> Core (Fin ids.nameCount)
+nameNumber : {auto b : BinCursor} -> {auto ids : FileTables} -> Core (Fin ids.nameCount)
 nameNumber
     = do k <- getNatural
          case checkIndex ids.nameCount k of
@@ -213,18 +214,16 @@ naturalIn buffer end at ok
 -- it (0 before the first) and the number. Refused once it is read when the
 -- bytes do not hold it, which only a file this compiler did not write
 -- gives.
-columnOf : {auto b : Ref Bin Binary} -> (n : Nat) -> (next : Fin n -> (before, number : Int) -> Int) ->
+columnOf : {auto b : BinCursor} -> (n : Nat) -> (next : Fin n -> (before, number : Int) -> Int) ->
            (cell : Int -> a) -> Core (Vector n a)
-columnOf n next cell
-    = do MkBin buffer start size used <- get Bin
-         at <- coreLift (newIORef (cast {to = Int} start))
+columnOf {b} n next cell
+    = do buffer <- coreLift (readIORef b.bufRef)
+         end <- coreLift (readIORef b.usedRef)
          ok <- coreLift (newIORef True)
          before <- coreLift (newIORef 0)
-         col <- coreLift (tabulateIO [<n] (\i => cellAt (cellOf i) buffer (cast used) at ok before))
+         col <- coreLift (tabulateIO [<n] (\i => cellAt (cellOf i) buffer end b.locRef ok before))
          True <- coreLift (readIORef ok)
            | False => corrupt "column"
-         end <- coreLift (readIORef at)
-         put Bin (MkBin buffer (cast end) size used)
          pure col
   where
     cellAt : Fin n -> Buffer -> Int -> IORef Int -> IORef Bool -> IORef Int -> IO a
@@ -235,22 +234,22 @@ columnOf n next cell
              pure (cell v)
 
 ||| A column of `n` numbers of no sign, as `putNatural` writes each.
-getNaturals : {auto b : Ref Bin Binary} -> (n : Nat) -> Core (Vector n Nat)
+getNaturals : {auto b : BinCursor} -> (n : Nat) -> Core (Vector n Nat)
 getNaturals n = columnOf n (\_, _, k => k) cast
 
 ||| A column of `n` numbers of either sign, as `putEitherSign` writes each.
-getEitherSigns : {auto b : Ref Bin Binary} -> (n : Nat) -> Core (Vector n Int)
+getEitherSigns : {auto b : BinCursor} -> (n : Nat) -> Core (Vector n Int)
 getEitherSigns n = columnOf n (\_, _, k => eitherSignOf k) id
 
 ||| A column of `n` numbers, each written by `putEitherSign` as how far it is
 ||| from the one before it, the first from 0.
-getRunning : {auto b : Ref Bin Binary} -> (n : Nat) -> Core (Vector n Int)
+getRunning : {auto b : BinCursor} -> (n : Nat) -> Core (Vector n Int)
 getRunning n = columnOf n (\_, before, k => before + eitherSignOf k) id
 
 ||| A column of numbers, each written by `putEitherSign` as how far it is from
 ||| the cell at its position of another column.
-getFrom : {auto b : Ref Bin Binary} -> {n : Nat} -> Vector n Int -> Core (Vector n Int)
-getFrom from = columnOf n (\i, _, k => from !! [<i] + eitherSignOf k) id
+getFrom : {auto b : BinCursor} -> {n : Nat} -> Vector n Int -> Core (Vector n Int)
+getFrom from = columnOf n (\i, _, k => index1 from i + eitherSignOf k) id
 
 ||| A column of `n` cells read in order by `get`, given each cell's
 ||| position, into an array made as they are read. A cell `get` cannot read
@@ -272,23 +271,21 @@ readCells n none get
 ||| the identifiers they hold, so they are written before the table of
 ||| identifiers is.
 export
-putTables : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Spelling -> Core ()
-putTables s
-    = do let ns = spelledNames s
-         putNatural (length ns)
-         traverse_ encodeName ns
-         let ls = spelledLocales s
-         putNatural (length ls)
-         traverse_ toBuf ls
+putTables : {auto b : BinCursor} -> (sp : Spelling) -> Core ()
+putTables sp
+    = do putNatural !(spelledNameCount sp)
+         forEachSpelledName sp encodeName
+         putNatural !(spelledLocaleCount sp)
+         forEachSpelledLocale sp toBuf
 
 ||| A file's tables, read once with its identifiers: its names, each whole,
 ||| and its locales.
 export
-getTables : {auto b : Ref Bin Binary} -> Spellings -> Core FileTables
+getTables : {auto b : BinCursor} -> Spellings -> Core FileTables
 getTables spellings
     = do let ids : FileTables = { identifiers := spellings } noFileTables
          k <- getNatural
-         names <- readCells k (UN Underscore) (\_ => do n <- remaining; decodeName n (wellFounded n))
+         names <- readCells k (UN Underscore) (\_ => do n <- remaining; decodeName n)
          l <- getNatural
          locales <- readCells l (VirtualIn (Virtual Interactive)) (\_ => fromBuf)
          pure (MkFileTables spellings k names l locales)
@@ -337,22 +334,22 @@ TTC t => TTC (PiBindData t) where
 -- its own fields, at the types its record gives them.
 
 export
-metaField : TTC a => Ref Bin Binary => Ref Spelt Spelling => a -> Core ()
+metaField : TTC a => BinCursor => Spelling => a -> Core ()
 metaField x = do tag 1; toBuf x
 
 export
-lastMetaField : TTC a => Ref Bin Binary => Ref Spelt Spelling => a -> Core ()
+lastMetaField : TTC a => BinCursor => Spelling => a -> Core ()
 lastMetaField x = do metaField x; tag 0
 
 export
-readMetaField : TTC a => Ref Bin Binary => {auto ids : FileTables} -> Core a
+readMetaField : TTC a => BinCursor => {auto ids : FileTables} -> Core a
 readMetaField
     = case !getTag of
            1 => fromBuf
            _ => corrupt "Record"
 
 export
-readLastMetaField : TTC a => Ref Bin Binary => {auto ids : FileTables} -> Core a
+readLastMetaField : TTC a => BinCursor => {auto ids : FileTables} -> Core a
 readLastMetaField
     = do x <- readMetaField
          case !getTag of
@@ -896,7 +893,7 @@ TTC SizeChange where
 ||| How a writer writes a name a definition holds that a reader resolves: a
 ||| resolved name made full once a file (`numberOfEntry`); any other is
 ||| full already.
-writeFull : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> Name -> Core ()
+writeFull : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> Name -> Core ()
 writeFull gam (Resolved i) = putNatural !(numberOfEntry i (full gam (Resolved i)))
 writeFull gam n = toBuf n
 
@@ -908,7 +905,7 @@ record ReadIn where
   resolving : IOArray Name
 
 ||| A name a writer wrote by `writeFull`, as the context resolves it.
-refName : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Core Name
+refName : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Name
 refName r = resolvedName r.inContext r.resolving ids !nameNumber
 
 ||| A metavariable's name as a writer writes it: the full name of the
@@ -923,7 +920,7 @@ metaName gam x i
 ||| A metavariable's name and entry as a reader reads them: the name the
 ||| file holds, and the entry the context resolves it to, or none (0) where
 ||| the context does not hold it.
-readMeta : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Core (Name, Int)
+readMeta : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core (Name, Int)
 readMeta r
     = do k <- nameNumber
          let x = tableName ids k
@@ -935,12 +932,12 @@ readMeta r
 -- The arena's columns
 ------------------------------------------------------------------------------
 
-writeIsLet : {auto b : Ref Bin Binary} -> Maybe Bool -> Core ()
+writeIsLet : {auto b : BinCursor} -> Maybe Bool -> Core ()
 writeIsLet Nothing = tag 0
 writeIsLet (Just False) = tag 1
 writeIsLet (Just True) = tag 2
 
-readIsLet : {auto b : Ref Bin Binary} -> Core (Maybe Bool)
+readIsLet : {auto b : BinCursor} -> Core (Maybe Bool)
 readIsLet
     = case !getTag of
            0 => pure Nothing
@@ -949,24 +946,24 @@ readIsLet
            _ => corrupt "Local"
 
 ||| A node's child, written as how many ids before the node's own it is.
-writeChild : {auto b : Ref Bin Binary} -> (own : Nat) -> Nat -> Core ()
+writeChild : {auto b : BinCursor} -> (own : Nat) -> Nat -> Core ()
 writeChild own c = putNatural (minus own c)
 
 ||| A node's child, read as `writeChild` writes it: a node of the arena.
-readChild : {auto b : Ref Bin Binary} -> (n : Nat) -> (own : Fin n) -> Core (Fin n)
+readChild : {auto b : BinCursor} -> (n : Nat) -> (own : Fin n) -> Core (Fin n)
 readChild n own
     = do d <- getNatural
          case (d <= finToNat own, checkIndex n (minus (finToNat own) d)) of
               (True, Just i) => pure i
               _ => corrupt "Node"
 
-writePi : {auto b : Ref Bin Binary} -> (own : Nat) -> PiInfo Nat -> Core ()
+writePi : {auto b : BinCursor} -> (own : Nat) -> PiInfo Nat -> Core ()
 writePi own Implicit = tag 0
 writePi own Explicit = tag 1
 writePi own AutoImplicit = tag 2
 writePi own (DefImplicit c) = do tag 3; writeChild own c
 
-readPi : {auto b : Ref Bin Binary} -> (n : Nat) -> Fin n -> Core (PiInfo (Fin n))
+readPi : {auto b : BinCursor} -> (n : Nat) -> Fin n -> Core (PiInfo (Fin n))
 readPi n own
     = case !getTag of
            0 => pure Implicit
@@ -975,7 +972,7 @@ readPi n own
            3 => DefImplicit <$> readChild n own
            _ => corrupt "PiInfo"
 
-writeSBinder : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> (own : Nat) -> SBinderOf Nat -> Core ()
+writeSBinder : {auto b : BinCursor} -> {auto sp : Spelling} -> (own : Nat) -> SBinderOf Nat -> Core ()
 writeSBinder own (BLam c p ty) = do tag 0; toBuf c; writePi own p; writeChild own ty
 writeSBinder own (BLet c v ty) = do tag 1; toBuf c; writeChild own v; writeChild own ty
 writeSBinder own (BPi c p ty) = do tag 2; toBuf c; writePi own p; writeChild own ty
@@ -983,7 +980,7 @@ writeSBinder own (BPVar c p ty) = do tag 3; toBuf c; writePi own p; writeChild o
 writeSBinder own (BPLet c v ty) = do tag 4; toBuf c; writeChild own v; writeChild own ty
 writeSBinder own (BPVTy c ty) = do tag 5; toBuf c; writeChild own ty
 
-readSBinder : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> (n : Nat) -> Fin n -> Core (SBinder n)
+readSBinder : {auto b : BinCursor} -> {auto ids : FileTables} -> (n : Nat) -> Fin n -> Core (SBinder n)
 readSBinder n own
     = case !getTag of
            0 => [| BLam fromBuf (readPi n own) (readChild n own) |]
@@ -997,7 +994,7 @@ readSBinder n own
 ||| A node of the arena at id `own`, its children before it: a reference
 ||| and a universe's name as the reader resolves them, a metavariable's as
 ||| `metaName` writes it, a binder's as it is.
-writeNode : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> (own : Nat) ->
+writeNode : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> (own : Nat) ->
             NodeOf Nat -> Core ()
 writeNode gam own (SLocal l idx) = do tag 0; writeIsLet l; putNatural idx
 writeNode gam own (SRef nt n) = do tag 1; toBuf nt; writeFull gam n
@@ -1016,7 +1013,7 @@ writeNode gam own (SErased Impossible) = tag 11
 writeNode gam own (SErased (Dotted t)) = do tag 12; writeChild own t
 writeNode gam own (SType u) = do tag 13; writeFull gam u
 
-readNode : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> (n : Nat) -> Fin n -> Core (Node n)
+readNode : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> (n : Nat) -> Fin n -> Core (Node n)
 readNode r n own
     = case !getTag of
            0 => do l <- readIsLet; idx <- getNatural; pure (SLocal l idx)
@@ -1042,10 +1039,9 @@ readNode r n own
     children Z acc = pure (reverse acc)
     children (S k) acc = children k (!(readChild n own) :: acc)
 
-||| Each item of a list with its position.
-withIds : Nat -> List a -> List (Nat, a)
-withIds i [] = []
-withIds i (x :: xs) = (i, x) :: withIds (S i) xs
+writeNodes : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> Nat -> List (NodeOf Nat) -> Core ()
+writeNodes _ _ [] = pure ()
+writeNodes gam i (nd :: nds) = do writeNode gam i nd; writeNodes gam (S i) nds
 
 -- A location's numbers as a row of the columns holds them: its locale's
 -- number in the file's table and its positions.
@@ -1054,53 +1050,49 @@ Row = (Nat, Int, Int, Int, Int)
 
 ||| A location as a row of the columns holds it: none (a row of zeros), or
 ||| one past its locale's number in the file's table, and its positions.
-rowOf : {auto sp : Ref Spelt Spelling} -> FC -> Core Row
+rowOf : {auto sp : Spelling} -> FC -> Core Row
 rowOf fc
     = case localeOf fc of
            Nothing => pure (0, 0, 0, 0, 0)
            Just (l, (sl, sc), (el, ec)) => pure (1 + !(numberOfLocale l), sl, sc, el, ec)
 
-||| The rows of a definition's locations, one for each slot, in order:
-||| those before `fcs` in `done`.
-rowsOf : {auto sp : Ref Spelt Spelling} -> List FC -> (done : SnocList Row) -> Core (List Row)
-rowsOf [] done = pure (done <>> [])
-rowsOf (fc :: fcs) done = rowsOf fcs (done :< !(rowOf fc))
-
 ||| A definition's locations as its arena holds them: each distinct row
 ||| once, in the order it is first met, and each slot's row by its number
 ||| among them, in order. Two slots at one location name one row, so the
-||| reader makes that location once.
-distinctRows : List Row -> (List Row, List Nat)
-distinctRows = go SortedMap.empty 0 [<] [<]
+||| reader makes that location once. Fused into one pass to avoid allocating
+||| an intermediate list of all location rows.
+distinctLocationRows : {auto sp : Spelling} -> List FC -> Core (List Row, List Nat)
+distinctLocationRows = go SortedMap.empty 0 [<] [<]
   where
     go : SortedMap Row Nat -> (next : Nat) -> (found : SnocList Row) -> (named : SnocList Nat) ->
-         List Row -> (List Row, List Nat)
-    go seen next found named [] = (found <>> [], named <>> [])
-    go seen next found named (r :: rs)
-        = case SortedMap.lookup r seen of
-               Just i => go seen next found (named :< i) rs
-               Nothing => go (SortedMap.insert r next seen) (S next) (found :< r) (named :< next) rs
+         List FC -> Core (List Row, List Nat)
+    go _ _ found named [] = pure (found <>> [], named <>> [])
+    go seen next found named (fc :: fcs)
+        = do r <- rowOf fc
+             case SortedMap.lookup r seen of
+                  Just i => go seen next found (named :< i) fcs
+                  Nothing => go (SortedMap.insert r next seen) (S next) (found :< r) (named :< next) fcs
 
 ||| Each row's start line as how far it is from the row's before it, the
 ||| first's from 0.
-startLines : {auto b : Ref Bin Binary} -> Int -> List Row -> Core ()
+startLines : {auto b : BinCursor} -> Int -> List Row -> Core ()
 startLines previous [] = pure ()
 startLines previous ((_, sl, _, _, _) :: rows) = do putEitherSign (sl - previous); startLines sl rows
 
 ||| A definition's arena, column by column: the nodes, by id, each after
 ||| the nodes it holds; each node's location slots, then its bound; then a
-||| row for each distinct location (`distinctRows`), the locales, the start
+||| row for each distinct location (`distinctLocationRows`), the locales, the start
 ||| lines (each from the row's before it), the start columns, the end lines
 ||| (each from its row's start line) and the end columns; then, for each
 ||| slot, the number of its location's row. A column of numbers is read as
 ||| one pass over its bytes (`getNaturals`).
-writeArena : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> FrozenTerms -> Core ()
+writeArena : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> FrozenTerms -> Core ()
 writeArena gam a
     = do putNatural a.nodeCount
-         traverse_ (\(i, nd) => writeNode gam i nd) (withIds 0 a.nodes)
+         writeNodes gam 0 a.nodes
          traverse_ putNatural a.sizes
          traverse_ putNatural a.bounds
-         (rows, named) <- distinctRows <$> rowsOf a.locations [<]
+         (rows, named) <- distinctLocationRows a.locations
          putNatural (length rows)
          traverse_ (\(k, _, _, _, _) => putNatural k) rows
          startLines 0 rows
@@ -1114,7 +1106,7 @@ writeArena gam a
 ||| resolved in the reader's context as its nodes are read, each distinct
 ||| location made once, and what a read relies on decided once
 ||| (`arenaOf`).
-readArena : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Core Arena
+readArena : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Arena
 readArena r
     = do n <- getNatural
          nodes <- readCells n (SErased Placeholder) (readNode r n)
@@ -1136,12 +1128,12 @@ readArena r
 -- Terms' places
 ------------------------------------------------------------------------------
 
-writePos : {auto b : Ref Bin Binary} -> Pos vars -> Core ()
+writePos : {auto b : BinCursor} -> Pos vars -> Core ()
 writePos p = do putNatural p.node; putNatural p.slot
 
 ||| The root of a term in the arena, at the place a writer wrote, in a
 ||| scope of `s` variables.
-readRoot : {auto b : Ref Bin Binary} -> Arena -> SizeOf vars -> Core (Root vars)
+readRoot : {auto b : BinCursor} -> Arena -> SizeOf vars -> Core (Root vars)
 readRoot a s
     = do node <- getNatural
          slot <- getNatural
@@ -1149,13 +1141,13 @@ readRoot a s
            | Nothing => corrupt "Root"
          pure r
 
-writePiPos : {auto b : Ref Bin Binary} -> PiInfo (Pos vars) -> Core ()
+writePiPos : {auto b : BinCursor} -> PiInfo (Pos vars) -> Core ()
 writePiPos Implicit = tag 0
 writePiPos Explicit = tag 1
 writePiPos AutoImplicit = tag 2
 writePiPos (DefImplicit t) = do tag 3; writePos t
 
-readPiRoot : {auto b : Ref Bin Binary} -> Arena -> SizeOf vars -> Core (PiInfo (Root vars))
+readPiRoot : {auto b : BinCursor} -> Arena -> SizeOf vars -> Core (PiInfo (Root vars))
 readPiRoot a s
     = case !getTag of
            0 => pure Implicit
@@ -1166,7 +1158,7 @@ readPiRoot a s
 
 ||| A binder of a clause's environment: its kind, its location, its
 ||| quantity, and the places of its terms.
-writeBinderPos : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Binder (Pos vars) -> Core ()
+writeBinderPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Binder (Pos vars) -> Core ()
 writeBinderPos (Lam fc c p ty) = do tag 0; toBuf fc; toBuf c; writePiPos p; writePos ty
 writeBinderPos (Let fc c v ty) = do tag 1; toBuf fc; toBuf c; writePos v; writePos ty
 writeBinderPos (Pi fc c p ty) = do tag 2; toBuf fc; toBuf c; writePiPos p; writePos ty
@@ -1174,7 +1166,7 @@ writeBinderPos (PVar fc c p ty) = do tag 3; toBuf fc; toBuf c; writePiPos p; wri
 writeBinderPos (PLet fc c v ty) = do tag 4; toBuf fc; toBuf c; writePos v; writePos ty
 writeBinderPos (PVTy fc c ty) = do tag 5; toBuf fc; toBuf c; writePos ty
 
-readBinderRoot : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> Arena -> SizeOf vars -> Core (Binder (Root vars))
+readBinderRoot : {auto b : BinCursor} -> {auto ids : FileTables} -> Arena -> SizeOf vars -> Core (Binder (Root vars))
 readBinderRoot a s
     = case !getTag of
            0 => [| Lam fromBuf fromBuf (readPiRoot a s) (readRoot a s) |]
@@ -1187,11 +1179,11 @@ readBinderRoot a s
 
 ||| A clause's environment, each binder's terms in the scope of the binders
 ||| after it.
-writeEnvPos : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Env Pos vars -> Core ()
+writeEnvPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Env Pos vars -> Core ()
 writeEnvPos [] = pure ()
 writeEnvPos (bnd :: env) = do writeBinderPos bnd; writeEnvPos env
 
-readEnvRoot : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> Arena -> (vars : Scope) -> Core (Env Root vars)
+readEnvRoot : {auto b : BinCursor} -> {auto ids : FileTables} -> Arena -> (vars : Scope) -> Core (Env Root vars)
 readEnvRoot a [] = pure Env.empty
 readEnvRoot a (x :: xs)
     = do bnd <- readBinderRoot a (mkSizeOf xs)
@@ -1205,7 +1197,7 @@ readEnvRoot a (x :: xs)
 -- A case tree's shape, each term its place: the variable a case splits is
 -- its index in the scope, which names it.
 mutual
-  writeTreePos : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> CaseTree' Pos vars -> Core ()
+  writeTreePos : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> CaseTree' Pos vars -> Core ()
   writeTreePos gam (Case idx _ scTy alts)
       = do tag 0; putNatural idx; writePos scTy
            putNatural (length alts); writeAltsPos gam alts
@@ -1213,11 +1205,11 @@ mutual
   writeTreePos gam Unmatched = tag 2
   writeTreePos gam Impossible = tag 3
 
-  writeAltsPos : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> List (CaseAlt' Pos vars) -> Core ()
+  writeAltsPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> List (CaseAlt' Pos vars) -> Core ()
   writeAltsPos gam [] = pure ()
   writeAltsPos gam (alt :: alts) = do writeAltPos gam alt; writeAltsPos gam alts
 
-  writeAltPos : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> CaseAlt' Pos vars -> Core ()
+  writeAltPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> CaseAlt' Pos vars -> Core ()
   writeAltPos gam (ConCase x t args sc) = do tag 0; writeFull gam x; toBuf t; toBuf args; writeTreePos gam sc
   writeAltPos gam (DelayCase ty arg sc) = do tag 1; toBuf ty; toBuf arg; writeTreePos gam sc
   writeAltPos gam (ConstCase c sc) = do tag 2; toBuf c; writeTreePos gam sc
@@ -1225,57 +1217,59 @@ mutual
 
 mutual
   total
-  readTreeRoot : {vars : _} -> {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Arena ->
-                 SizeOf vars -> (n : Nat) -> (0 _ : Accessible LT n) -> Core (CaseTree' Root vars)
-  readTreeRoot r a s n (Access rec)
+  readTreeRoot : {vars : _} -> {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena ->
+                 SizeOf vars -> (n : Nat) -> Core (CaseTree' Root vars)
+  readTreeRoot r a s n
       = do t <- getTag
-           Element m lt <- fewer n
-           case t of
-                0 => do idx <- getNatural
-                        scTy <- readRoot a s
-                        k <- getNatural
-                        alts <- readAltsRoot r a s k [] m (rec m lt)
-                        let Just (Element name p) = isVarAt idx vars
-                            | Nothing => corrupt "CaseTree"
-                        pure (Case {name} idx p scTy alts)
-                1 => [| STerm fromBuf (readRoot a s) |]
-                2 => pure Unmatched
-                3 => pure Impossible
-                _ => corrupt "CaseTree"
+           case n of
+                Z => corrupt "TTC: a part that reads nothing"
+                S m => case t of
+                     0 => do idx <- getNatural
+                             scTy <- readRoot a s
+                             k <- getNatural
+                             alts <- readAltsRoot r a s k [] m
+                             let Just (Element name p) = isVarAt idx vars
+                                 | Nothing => corrupt "CaseTree"
+                             pure (Case {name} idx p scTy alts)
+                     1 => [| STerm fromBuf (readRoot a s) |]
+                     2 => pure Unmatched
+                     3 => pure Impossible
+                     _ => corrupt "CaseTree"
 
   total
-  readAltsRoot : {vars : _} -> {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Arena ->
+  readAltsRoot : {vars : _} -> {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena ->
                  SizeOf vars -> (count : Nat) -> List (CaseAlt' Root vars) ->
-                 (n : Nat) -> (0 _ : Accessible LT n) -> Core (List (CaseAlt' Root vars))
-  readAltsRoot r a s Z acc n _ = pure (reverse acc)
-  readAltsRoot r a s (S k) acc n acc'
-      = do alt <- readAltRoot r a s n acc'
-           readAltsRoot r a s k (alt :: acc) n acc'
+                 (n : Nat) -> Core (List (CaseAlt' Root vars))
+  readAltsRoot r a s Z acc _ = pure (reverse acc)
+  readAltsRoot r a s (S k) acc n
+      = do alt <- readAltRoot r a s n
+           readAltsRoot r a s k (alt :: acc) n
 
   total
-  readAltRoot : {vars : _} -> {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Arena ->
-                SizeOf vars -> (n : Nat) -> (0 _ : Accessible LT n) -> Core (CaseAlt' Root vars)
-  readAltRoot r a s n (Access rec)
+  readAltRoot : {vars : _} -> {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena ->
+                SizeOf vars -> (n : Nat) -> Core (CaseAlt' Root vars)
+  readAltRoot r a s n
       = do t <- getTag
-           Element m lt <- fewer n
-           case t of
-                0 => do x <- refName r; tg <- fromBuf; args <- fromBuf
-                        sc <- readTreeRoot r a (mkSizeOf args + s) m (rec m lt)
-                        pure (ConCase x tg args sc)
-                1 => do ty <- fromBuf; arg <- fromBuf
-                        sc <- readTreeRoot r a (suc (suc s)) m (rec m lt)
-                        pure (DelayCase ty arg sc)
-                2 => do c <- fromBuf
-                        sc <- readTreeRoot r a s m (rec m lt)
-                        pure (ConstCase c sc)
-                3 => DefaultCase <$> readTreeRoot r a s m (rec m lt)
-                _ => corrupt "CaseAlt"
+           case n of
+                Z => corrupt "TTC: a part that reads nothing"
+                S m => case t of
+                     0 => do x <- refName r; tg <- fromBuf; args <- fromBuf
+                             sc <- readTreeRoot r a (mkSizeOf args + s) m
+                             pure (ConCase x tg args sc)
+                     1 => do ty <- fromBuf; arg <- fromBuf
+                             sc <- readTreeRoot r a (suc (suc s)) m
+                             pure (DelayCase ty arg sc)
+                     2 => do c <- fromBuf
+                             sc <- readTreeRoot r a s m
+                             pure (ConstCase c sc)
+                     3 => DefaultCase <$> readTreeRoot r a s m
+                     _ => corrupt "CaseAlt"
 
 -- A clause's argument as the case builder read it, its names as a reader
 -- resolves them but a variable's (`PLoc`) and an arrow's binder's, and a
 -- term it cannot match its place.
 mutual
-  writePatPos : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> Pat' (Pos []) -> Core ()
+  writePatPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> Pat' (Pos []) -> Core ()
   writePatPos gam (PAs fc x p) = do tag 0; toBuf fc; writeFull gam x; writePatPos gam p
   writePatPos gam (PCon fc x t arity ps)
       = do tag 1; toBuf fc; writeFull gam x; toBuf t; toBuf arity; writePatsPos gam ps
@@ -1289,72 +1283,73 @@ mutual
   writePatPos gam (PCount fc m i)
       = do tag 8; toBuf fc; writeFull gam m.maker; writeFull gam m.zero; writeFull gam m.succ; toBuf i
 
-  writePatsPos : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> List (Pat' (Pos [])) -> Core ()
+  writePatsPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> List (Pat' (Pos [])) -> Core ()
   writePatsPos gam ps = do putNatural (length ps); writeEachPatPos gam ps
 
-  writeEachPatPos : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> List (Pat' (Pos [])) -> Core ()
+  writeEachPatPos : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> List (Pat' (Pos [])) -> Core ()
   writeEachPatPos gam [] = pure ()
   writeEachPatPos gam (p :: ps) = do writePatPos gam p; writeEachPatPos gam ps
 
 mutual
   total
-  readPatRoot : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Arena ->
-                (n : Nat) -> (0 _ : Accessible LT n) -> Core (Pat' (Root []))
-  readPatRoot r a n (Access rec)
+  readPatRoot : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena ->
+                (n : Nat) -> Core (Pat' (Root []))
+  readPatRoot r a n
       = do t <- getTag
-           Element m lt <- fewer n
-           case t of
-                0 => do fc <- fromBuf; x <- refName r
-                        PAs fc x <$> readPatRoot r a m (rec m lt)
-                1 => do fc <- fromBuf; x <- refName r; tg <- fromBuf; arity <- fromBuf
-                        k <- getNatural
-                        PCon fc x tg arity <$> readPatsRoot r a k [] m (rec m lt)
-                2 => do fc <- fromBuf; x <- refName r; arity <- fromBuf
-                        k <- getNatural
-                        PTyCon fc x arity <$> readPatsRoot r a k [] m (rec m lt)
-                3 => [| PConst fromBuf fromBuf |]
-                4 => do fc <- fromBuf; x <- fromBuf
-                        s <- readPatRoot r a m (rec m lt)
-                        PArrow fc x s <$> readPatRoot r a m (rec m lt)
-                5 => do fc <- fromBuf; d <- fromBuf
-                        t <- readPatRoot r a m (rec m lt)
-                        PDelay fc d t <$> readPatRoot r a m (rec m lt)
-                6 => [| PLoc fromBuf fromBuf |]
-                7 => [| PUnmatchable fromBuf (readRoot a zero) |]
-                8 => do fc <- fromBuf; mk <- refName r; z <- refName r; s <- refName r
-                        PCount fc (MkNaturalMaker mk z s) <$> fromBuf
-                _ => corrupt "Pat"
+           case n of
+                Z => corrupt "TTC: a part that reads nothing"
+                S m => case t of
+                     0 => do fc <- fromBuf; x <- refName r
+                             PAs fc x <$> readPatRoot r a m
+                     1 => do fc <- fromBuf; x <- refName r; tg <- fromBuf; arity <- fromBuf
+                             k <- getNatural
+                             PCon fc x tg arity <$> readPatsRoot r a k [] m
+                     2 => do fc <- fromBuf; x <- refName r; arity <- fromBuf
+                             k <- getNatural
+                             PTyCon fc x arity <$> readPatsRoot r a k [] m
+                     3 => [| PConst fromBuf fromBuf |]
+                     4 => do fc <- fromBuf; x <- fromBuf
+                             s <- readPatRoot r a m
+                             PArrow fc x s <$> readPatRoot r a m
+                     5 => do fc <- fromBuf; d <- fromBuf
+                             t <- readPatRoot r a m
+                             PDelay fc d t <$> readPatRoot r a m
+                     6 => [| PLoc fromBuf fromBuf |]
+                     7 => [| PUnmatchable fromBuf (readRoot a zero) |]
+                     8 => do fc <- fromBuf; mk <- refName r; z <- refName r; s <- refName r
+                             PCount fc (MkNaturalMaker mk z s) <$> fromBuf
+                     _ => corrupt "Pat"
 
   total
-  readPatsRoot : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Arena ->
+  readPatsRoot : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena ->
                  (count : Nat) -> List (Pat' (Root [])) ->
-                 (n : Nat) -> (0 _ : Accessible LT n) -> Core (List (Pat' (Root [])))
-  readPatsRoot r a Z acc n _ = pure (reverse acc)
-  readPatsRoot r a (S k) acc n acc'
-      = do p <- readPatRoot r a n acc'
-           readPatsRoot r a k (p :: acc) n acc'
+                 (n : Nat) -> Core (List (Pat' (Root [])))
+  readPatsRoot r a Z acc _ = pure (reverse acc)
+  readPatsRoot r a (S k) acc n
+      = do p <- readPatRoot r a n
+           readPatsRoot r a k (p :: acc) n
 
 ||| Each clause's arguments as the case builder read them.
-readClausePats : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Arena -> Core (List (List (Pat' (Root []))))
+readClausePats : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena -> Core (List (List (Pat' (Root []))))
 readClausePats r a
     = do k <- getNatural
-         clauses k []
+         n <- remaining
+         clauses k n []
   where
-    clauses : Nat -> List (List (Pat' (Root []))) -> Core (List (List (Pat' (Root []))))
-    clauses Z acc = pure (reverse acc)
-    clauses (S j) acc
+    clauses : Nat -> Nat -> List (List (Pat' (Root []))) -> Core (List (List (Pat' (Root []))))
+    clauses Z _ acc = pure (reverse acc)
+    clauses (S j) n acc
         = do k <- getNatural
-             n <- remaining
-             ps <- readPatsRoot r a k [] n (wellFounded n)
-             clauses j (ps :: acc)
+             ps <- readPatsRoot r a k [] n
+             clauses j n (ps :: acc)
 
 ||| A clause as checked: the names of its environment's variables, the
 ||| environment, and the places of its two sides.
-writeClausePos : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} ->
+writeClausePos : {auto b : BinCursor} -> {auto sp : Spelling} ->
                  (vs : Scope ** (Env Pos vs, Pos vs, Pos vs)) -> Core ()
 writeClausePos (vs ** (env, lhs, rhs)) = do toBuf vs; writeEnvPos env; writePos lhs; writePos rhs
 
-readClauseRoot : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> Arena ->
+readClauseRoot : {auto b : BinCursor} -> {auto ids : FileTables} -> Arena ->
                  Core (vs : Scope ** (Env Root vs, Root vs, Root vs))
 readClauseRoot a
     = do vs <- fromBuf
@@ -1371,7 +1366,7 @@ readClauseRoot a
 -- Why a definition is not total, and whether it covers, each name as a
 -- reader resolves it, each term a missing case is its place.
 
-writePartial : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> PartialReason -> Core ()
+writePartial : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> PartialReason -> Core ()
 writePartial gam NotStrictlyPositive = tag 0
 writePartial gam (BadCall xs)
     = do tag 1; putNatural (length xs); traverse_ (writeFull gam) xs
@@ -1390,10 +1385,10 @@ readList k get = go k []
     go (S j) acc = go j (!get :: acc)
 
 ||| A list as a writer writes one: its length, then each.
-readCounted : {auto b : Ref Bin Binary} -> Core a -> Core (List a)
+readCounted : {auto b : BinCursor} -> Core a -> Core (List a)
 readCounted get = do k <- getNatural; readList k get
 
-readPartial : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Core PartialReason
+readPartial : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core PartialReason
 readPartial r
     = case !getTag of
            0 => pure NotStrictlyPositive
@@ -1409,12 +1404,12 @@ readPartial r
               x <- refName r
               pure (fc, x)
 
-writeTerminating : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> Terminating -> Core ()
+writeTerminating : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> Terminating -> Core ()
 writeTerminating gam Unchecked = tag 0
 writeTerminating gam IsTerminating = tag 1
 writeTerminating gam (NotTerminating p) = do tag 2; writePartial gam p
 
-readTerminating : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Core Terminating
+readTerminating : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Terminating
 readTerminating r
     = case !getTag of
            0 => pure Unchecked
@@ -1430,12 +1425,12 @@ frozenCovering IsCovering = pure IsCoveringAt
 frozenCovering (MissingCases ts) = MissingCasesAt <$> traverse freeze ts
 frozenCovering (NonCoveringCall ns) = pure (NonCoveringCallAt ns)
 
-writeCovering : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> CoveringAt -> Core ()
+writeCovering : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> CoveringAt -> Core ()
 writeCovering gam IsCoveringAt = tag 0
 writeCovering gam (MissingCasesAt ts) = do tag 1; putNatural (length ts); traverse_ writePos ts
 writeCovering gam (NonCoveringCallAt ns) = do tag 2; putNatural (length ns); traverse_ (writeFull gam) ns
 
-readCovering : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Arena -> Core Covering
+readCovering : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena -> Core Covering
 readCovering r a
     = case !getTag of
            0 => pure IsCovering
@@ -1446,7 +1441,7 @@ readCovering r a
 -- A natural operation's constructors, by the names a reader resolves them
 -- to, as the terms that build them name them.
 
-writeFlag : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> DefFlag -> Core ()
+writeFlag : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> DefFlag -> Core ()
 writeFlag gam Inline = tag 2
 writeFlag gam NoInline = tag 13
 writeFlag gam Deprecate = tag 15
@@ -1461,7 +1456,7 @@ writeFlag gam (NaturalPrimitive (x ** c))
     = do tag 12; toBuf x
          ignore (traverseConstructors Core.pure Core.(<*>) (\n => Core.map (const n) (writeFull gam n)) c)
 
-readFlag : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Core DefFlag
+readFlag : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core DefFlag
 readFlag r
     = case !getTag of
            2 => pure Inline
@@ -1485,10 +1480,10 @@ readFlag r
 -- A call the termination check found, the function called as a reader
 -- resolves it.
 
-writeCall : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> SCCall -> Core ()
+writeCall : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> SCCall -> Core ()
 writeCall gam c = do writeFull gam (fnCall c); toBuf (fnArgs c); toBuf (fnLoc c)
 
-readCall : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Core SCCall
+readCall : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core SCCall
 readCall r = [| MkSCCall (refName r) fromBuf fromBuf |]
 
 ------------------------------------------------------------------------------
@@ -1510,7 +1505,7 @@ frozenClause (vs ** (env, lhs, rhs)) = do env' <- frozenEnv env; lhs' <- freeze 
 ||| pattern-matching definition's case tree, clause patterns and clauses,
 ||| read from what it holds, live or stored; a guess's term), and what
 ||| writes it once the arena is written, each term its place there.
-frozenDefinition : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} ->
+frozenDefinition : {auto b : BinCursor} -> {auto sp : Spelling} ->
                    Context -> Def -> Core (Freeze (Core ()))
 frozenDefinition gam (PMDef pi args body)
     = do ct <- treeOf body
@@ -1544,14 +1539,14 @@ frozenDefinition gam ImpBind = pure (pure (tag 9))
 frozenDefinition gam Context.Delayed = pure (pure (tag 10))
 frozenDefinition gam (UniverseLevel i) = pure (pure (do tag 11; toBuf i))
 
-readDefinition : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Arena -> Core Def
+readDefinition : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Arena -> Core Def
 readDefinition r a
     = case !getTag of
            0 => pure None
            1 => do pi <- fromBuf
                    args <- fromBuf
                    n <- remaining
-                   ct <- readTreeRoot r a (mkSizeOf args) n (wellFounded n)
+                   ct <- readTreeRoot r a (mkSizeOf args) n
                    ps <- readClausePats r a
                    cs <- readCounted (readClauseRoot a)
                    slots <- coreLift (newIORef Nothing)
@@ -1578,7 +1573,7 @@ readDefinition r a
 -- into one arena: the type a reader reads for a name only a machine made
 -- (`isUserName`), which keeps no type, stands for nothing, where the
 -- definition is.
-frozenGlobal : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} ->
+frozenGlobal : {auto b : BinCursor} -> {auto sp : Spelling} ->
                Context -> GlobalDef -> Core (FrozenTerms, (Pos [], Core (), CoveringAt))
 frozenGlobal gam gdef
     = do let user = isUserName (fullname gdef)
@@ -1593,11 +1588,11 @@ frozenGlobal gam gdef
 ||| What a definition belongs to (`Belonging`), as its file holds it: the
 ||| definition a block belongs to is a reference, written by its full name
 ||| (`writeFull`) and read as the reader's context resolves it (`refName`).
-writeBelonging : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> Belonging -> Core ()
+writeBelonging : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> Belonging -> Core ()
 writeBelonging gam OwnDefinition = tag 0
 writeBelonging gam (BlockOf owner) = do tag 1; writeFull gam owner
 
-readBelonging : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Core Belonging
+readBelonging : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core Belonging
 readBelonging r
     = case !getTag of
            0 => pure OwnDefinition
@@ -1610,7 +1605,7 @@ readBelonging r
 ||| what a reader reads of it. Each term is frozen here, where the
 ||| definition is written, and only here.
 export
-writeGlobal : {auto b : Ref Bin Binary} -> {auto sp : Ref Spelt Spelling} -> Context -> GlobalDef -> Core ()
+writeGlobal : {auto b : BinCursor} -> {auto sp : Spelling} -> Context -> GlobalDef -> Core ()
 writeGlobal gam gdef
     = do (arena, (tyAt, writeDef, covAt)) <- frozenGlobal gam gdef
          toBuf (location gdef)
@@ -1621,7 +1616,7 @@ writeGlobal gam gdef
          case refersToM gdef of
               Nothing => tag 0
               Just refs => do tag 1
-                              let rs = NameMap.toList refs
+                              let rs = sortBy (\x, y => contentOrder (fst x) (fst y)) (NameMap.toList refs)
                               putNatural (length rs)
                               traverse_ (\(n, v) => do writeFull gam n; toBuf v) rs
          writeDef
@@ -1646,7 +1641,7 @@ writeGlobal gam gdef
 ||| they are read, its type decoded here, once, since nearly every lookup
 ||| reads it, and every other term a root of the arena, decoded where it is
 ||| read.
-readGlobal : {auto b : Ref Bin Binary} -> {auto ids : FileTables} -> ReadIn -> Core GlobalDef
+readGlobal : {auto b : BinCursor} -> {auto ids : FileTables} -> ReadIn -> Core GlobalDef
 readGlobal r
     = do loc <- fromBuf
          mul <- fromBuf
@@ -1695,7 +1690,7 @@ readGlobal r
 -- no definition, so nothing else is decoded, or written into the table,
 -- meanwhile.
 Core.Context.decode gam kept (Coded m _ tables bin)
-    = do b <- newRef Bin bin
+    = do b <- openBinary bin
          names <- namesOfFile gam m tables
          def <- readGlobal {ids = tables} (MkReadIn gam names)
          case kept of

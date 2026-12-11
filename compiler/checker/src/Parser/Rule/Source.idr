@@ -1,731 +1,608 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2020 Edwin Brady
+-- Copyright (c) 2026 Bjorn Pagen
+||| Direct-style terminal and lexical rules over flat `TokenTape` (`Parser.Cursor`).
+|||
+||| Zero `Grammar` closures, zero `List Char`, zero eager error-string
+||| concatenation: every terminal inspects a 1-byte `TokTag` directly in `TokenTape`.
 module Parser.Rule.Source
 
-import public Parser.Lexer.Source
+import public Parser.Cursor
+import public Parser.Lexer.Pragma
+import public Parser.Lexer.Reserved
+import public Parser.Lexer.Tape
 import public Parser.Support
 
+import Array
+import Control.WellFounded
+import Core.FC
+import Core.Name
+import Core.WithData
+import Data.List
 import Data.List1
+import Data.Nat
 import Data.String
 import Idris.Syntax
 import Idris.Syntax.Tree
 import Libraries.Text.Bounded
+import Linear.Bytes
+import Linear.Notation
+import Parser.Lexer.Tables
+
+%default total
 
 %hide Core.Core.(>>)
 %hide Core.Core.(>>=)
 
-%default total
-
-||| What parsing a source has made so far: the pragmas it writes, each where
-||| it is written, and its parse tree's nodes. The parse holds it once, so
-||| each is written in place; a branch that fails cuts what it wrote back
-||| off, so only what the parse kept is here.
-export
-data ParsingState : Type where
-  MkParsing : (1 pragmasWritten : Trail PragmaUse) ->
-              (1 tree : Builder) -> ParsingState
-
-||| Nothing parsed yet.
-export
-parsing : ParsingState
-parsing = MkParsing blank noNodes
-
-||| Where a parse's state stands: how far each of its parts is written.
-export
-record Marks where
-  constructor MkMarks
-  pragmasAt : Nat
-  nodesAt : Nat
-
--- The state given back, with where each of its parts stands.
-standing : (1 pragmasWritten : Stepped (Trail PragmaUse) Nat) ->
-           (1 tree : Stepped Builder Nat) -> Stepped ParsingState Marks
-standing (MkStepped ps p) (MkStepped t n) = MkStepped (MkParsing ps t) (MkMarks p n)
-
-||| A state stands where its parts do, and goes back by taking each back.
-export
-Backtrack Marks ParsingState where
-  here (MkParsing ps t) = standing (here ps) (here t)
-  backTo m (MkParsing ps t)
-      = MkParsing (backTo m.pragmasAt ps) (backTo m.nodesAt t)
-
-||| What a parse made, once it is done: the pragmas it writes, in the order
-||| written, and its tree's nodes.
-export
-madeBy : ParsingState -> (List PragmaUse, Builder)
-madeBy (MkParsing ps t) = (contents ps, t)
-
-||| A grammar of a source, at bound `n`, run below it if `r`, consuming if
-||| `c`.
-public export
-BRule : (n : Nat) -> (r : Bool) -> (c : Bool) -> Type -> Type
-BRule = Grammar ParsingState Token
-
-||| A grammar of a source that reads a token wherever it succeeds.
-public export
-Rule : (n : Nat) -> (r : Bool) -> Type -> Type
-Rule n r = BRule n r True
-
-||| A grammar of a source that may succeed reading nothing.
-public export
-EmptyRule : (n : Nat) -> (r : Bool) -> Type -> Type
-EmptyRule n r = BRule n r False
-
--- The state with its tree as a step of making it gave it back.
-withTree : (1 pragmasWritten : Trail PragmaUse) ->
-           (1 step : Stepped Builder a) -> Stepped ParsingState a
-withTree ps (MkStepped t x) = MkStepped (MkParsing ps t) x
-
--- The state with a step of making its tree taken.
-building : Build a -> (1 st : ParsingState) -> Stepped ParsingState a
-building b (MkParsing ps t) = withTree ps (runBuild b t)
-
-||| A step of making the parse tree, taken in the parse's state, so that a
-||| branch that fails drops the nodes it made.
-export
-build : Build a -> EmptyRule n r a
-build b = updateState (building b)
-
-||| A node of the parse tree, of the form its rule gives, made of what the
-||| rule parsed.
-export
-node : NodeOf Id -> EmptyRule n r (Id x)
-node nd = build (make nd)
-
-||| A magic debug directive, with where it is written.
-export
-debugInfo : Rule n r (DebugInfo, Bounds)
-debugInfo = terminalAt "Expected a magic debug info directive" $ \case
-  MagicDebugInfo di => Just di
-  _ => Nothing
+------------------------------------------------------------------------------
+-- Primitive terminals (1-byte TokTag dispatch, zero Grammar closures)
+------------------------------------------------------------------------------
 
 export
-eoi : EmptyRule n r ()
-eoi = ignore $ nextIs "Expected end of input" isEOI
+parseDebugInfo : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem (DebugInfo, Bounds)
+parseDebugInfo env st =
+  case getPos st of
+    pos # st0 =>
+      let t = tapeTag env.tape pos in
+      if t == TOK_DBG_LOC then go DebugLoc pos st0
+      else if t == TOK_DBG_FILE then go DebugFile pos st0
+      else if t == TOK_DBG_LINE then go DebugLine pos st0
+      else if t == TOK_DBG_COL then go DebugCol pos st0
+      else failExp ExpDebugInfo env st0
   where
-    isEOI : Token -> Bool
-    isEOI EndInput = True
-    isEOI _ = False
+    go : DebugInfo -> Nat -> (1 _ : PState n rem) -> PRes n True rem (DebugInfo, Bounds)
+    go di pos s =
+      case stepToken env s of
+        POk lt s1 _ => POk lt s1 (di, tapeBoundsAt env.tape pos)
+        PErr s1 sev es => PErr s1 sev es
 
 export
-constant : Rule n r Constant
-constant
-    = terminal "Expected constant" $ \case
-        CharLit c    => Ch <$> getCharLit c
-        DoubleLit d  => Just (Db d)
-        IntegerLit i => Just (BI i)
-        Ident s      => isConstantType (UN $ Basic s) >>=
-                             \case WorldType => Nothing
-                                   c         => Just $ PrT c
-        _            => Nothing
+parseConstant : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Constant
+parseConstant env st =
+  case getPos st of
+    pos # st0 =>
+      let t = tapeTag env.tape pos in
+      if t == TOK_SMALL_INT then
+        let v = smallIntVal (tapeAux env.tape pos) in
+        case stepToken env st0 of
+          POk lt st1 _ => POk lt st1 (BI v)
+          PErr st1 sev es => PErr st1 sev es
+      else if t == TOK_BIG_INT then
+        let v = tapeBigInt env.tape (tapeAux env.tape pos) in
+        case stepToken env st0 of
+          POk lt st1 _ => POk lt st1 (BI v)
+          PErr st1 sev es => PErr st1 sev es
+      else if t == TOK_DOUBLE then
+        let v = tapeDouble env.tape (tapeAux env.tape pos) in
+        case stepToken env st0 of
+          POk lt st1 _ => POk lt st1 (Db v)
+          PErr st1 sev es => PErr st1 sev es
+      else if t == TOK_CHAR then
+        let raw = tapePayloadText env.tape pos in
+        case getCharLit raw of
+          Just c =>
+            case stepToken env st0 of
+              POk lt st1 _ => POk lt st1 (Ch c)
+              PErr st1 sev es => PErr st1 sev es
+          Nothing => failExp ExpConstant env st0
+      else if t == TOK_IDENT then
+        let i = tapeIdent env.tape (tapeAux env.tape pos) in
+        case isConstantType (UN (Basic i)) of
+          Just WorldType => failExp ExpConstant env st0
+          Just c =>
+            case stepToken env st0 of
+              POk lt st1 _ => POk lt st1 (PrT c)
+              PErr st1 sev es => PErr st1 sev es
+          Nothing => failExp ExpConstant env st0
+      else failExp ExpConstant env st0
 
-documentation' : Rule n r String
-documentation' = terminal "Expected documentation comment" $
-                          \case
-                            DocComment d => Just d
-                            _ => Nothing
-
-documentation : Rule n r String
-documentation
-  = do ds <- some documentation'
-       pure (unlines $ forget ds)
+parseDocLine : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem String
+parseDocLine env st =
+  case expectTag TOK_DOC_COMMENT ExpDoc env st of
+    POk lt st1 pos => POk lt st1 (tapePayloadText env.tape pos)
+    PErr st1 sev es => PErr st1 sev es
 
 export
-optDocumentation : OriginDesc -> EmptyRule n r String
-optDocumentation fname = option "" documentation
+parseOptDocumentation : {n : Nat} -> {0 bound, rem : Nat} -> PRead n ->
+                        (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
+                        (1 _ : PState n rem) -> PRes n False rem String
+parseOptDocumentation env acc le st =
+  case getPos st of
+    pos # st0 =>
+      if tapeTag env.tape pos /= TOK_DOC_COMMENT then POk StepSame st0 ""
+      else
+        case parseSome acc le st0 (\_, s => parseDocLine env s) of
+          POk sp st1 ds => POk (stepWeaken sp) st1 (unlines (forget ds))
+          PErr st1 sev es => PErr st1 sev es
 
 export
-intLit : Rule n r Integer
-intLit
-    = terminal "Expected integer literal" $
-               \case
-                 IntegerLit i => Just i
-                 _ => Nothing
+parseIntLit : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Integer
+parseIntLit env st =
+  case getPos st of
+    pos # st0 =>
+      let t = tapeTag env.tape pos in
+      if t == TOK_SMALL_INT then
+        let v = smallIntVal (tapeAux env.tape pos) in
+        case stepToken env st0 of
+          POk lt st1 _ => POk lt st1 v
+          PErr st1 sev es => PErr st1 sev es
+      else if t == TOK_BIG_INT then
+        let v = tapeBigInt env.tape (tapeAux env.tape pos) in
+        case stepToken env st0 of
+          POk lt st1 _ => POk lt st1 v
+          PErr st1 sev es => PErr st1 sev es
+      else failExp ExpInt env st0
 
-simpleStrLit : Rule n r String
-simpleStrLit
-    = terminal "Expected string literal" $
-               \case
-                 StringLit s => unescape 0 s
-                 _ => Nothing
-
-||| String literal split by line wrap (not striped).
-export
-strLitLines : Rule n r (List1 String)
-strLitLines
-    = terminal "Expected string literal" $
-               \case
-                 StringLit s => Just $ map pack (linesHelp [] (unpack s))
-                 _ => Nothing
+||| Split a UTF-8 byte slice `[off .. off + len)` by line wraps (`\n`, `\r\n`, `\r`),
+||| preserving line endings — exact match with old `strLitLines`, zero `List Char`.
+splitLinesBytes : SourceBytes -> (off, len : Nat) -> List1 String
+splitLinesBytes sb@(MkSourceBytes n src _) off len = go [<] off off len
   where
-  linesHelp : List Char -> List Char -> List1 (List Char)
-  linesHelp [] [] = List1.singleton []
-  linesHelp acc [] = List1.singleton (reverse acc)
-  linesHelp acc ('\n' :: xs) = reverse ('\n' :: acc) `List1.cons` linesHelp [] xs
-  linesHelp acc ('\r' :: '\n' :: xs) = reverse ('\n' :: '\r' :: acc) `List1.cons` linesHelp [] xs
-  linesHelp acc ('\r' :: xs) = reverse ('\r' :: acc) `List1.cons` linesHelp [] xs
-  linesHelp acc (c :: xs) = linesHelp (c :: acc) xs
+    emitDone : SnocList String -> String -> List1 String
+    emitDone [<] last = last ::: []
+    emitDone (xs :< x) last =
+      case xs <>> [x] of
+        [] => last ::: []
+        (h :: t) => h ::: (t ++ [last])
+
+    go : SnocList String -> (segStart, cur, rem : Nat) -> List1 String
+    go acc segStart cur Z =
+      emitDone acc (sliceUtf8 sb (cast segStart) (cast (minus cur segStart)))
+    go acc segStart cur (S r) =
+      let b = peekByte src cur in
+      if b == 10 then -- '\n'
+        let nxt = S cur
+            seg = sliceUtf8 sb (cast segStart) (cast (minus nxt segStart))
+        in go (acc :< seg) nxt nxt r
+      else if b == 13 then -- '\r' or '\r\n'
+        if r > 0 && peekByte src (S cur) == 10 then
+          case r of
+            Z =>
+              let nxt = S cur
+                  seg = sliceUtf8 sb (cast segStart) (cast (minus nxt segStart))
+              in go (acc :< seg) nxt nxt Z
+            S r' =>
+              let nxt = S (S cur)
+                  seg = sliceUtf8 sb (cast segStart) (cast (minus nxt segStart))
+              in go (acc :< seg) nxt nxt r'
+        else
+          let nxt = S cur
+              seg = sliceUtf8 sb (cast segStart) (cast (minus nxt segStart))
+          in go (acc :< seg) nxt nxt r
+      else go acc segStart (S cur) r
 
 export
-strBegin : Rule n r Nat
-strBegin = terminal "Expected string begin" $
-                    \case
-                      StringBegin hashtag Single => Just hashtag
-                      _ => Nothing
+parseStrLitLines : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem (List1 String)
+parseStrLitLines env st =
+  case getPos st of
+    pos # st0 =>
+      let t = tapeTag env.tape pos in
+      if t == TOK_STR_RAW || t == TOK_STR_ESC then
+        let off = cast {to = Nat} (tapeByteOff env.tape pos)
+            len = cast {to = Nat} (tapeAux env.tape pos)
+            ls = splitLinesBytes env.tape.src off len
+        in case stepToken env st0 of
+             POk lt st1 _ => POk lt st1 ls
+             PErr st1 sev es => PErr st1 sev es
+      else failExp ExpStr env st0
+
+parseSimpleStrLit : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem String
+parseSimpleStrLit env st =
+  case getPos st of
+    pos # st0 =>
+      let t = tapeTag env.tape pos in
+      if t == TOK_STR_RAW then
+        let s = tapePayloadText env.tape pos in
+        case stepToken env st0 of
+          POk lt st1 _ => POk lt st1 s
+          PErr st1 sev es => PErr st1 sev es
+      else if t == TOK_STR_ESC then
+        case unescape 0 (tapePayloadText env.tape pos) of
+          Just s =>
+            case stepToken env st0 of
+              POk lt st1 _ => POk lt st1 s
+              PErr st1 sev es => PErr st1 sev es
+          Nothing => failExp ExpStr env st0
+      else failExp ExpStr env st0
 
 export
-multilineBegin : Rule n r Nat
-multilineBegin = terminal "Expected multiline string begin" $
-                          \case
-                            StringBegin hashtag Multi => Just hashtag
-                            _ => Nothing
+parseStrBegin : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Nat
+parseStrBegin env st =
+  case expectTag TOK_STR_BEGIN_SINGLE ExpStrBegin env st of
+    POk lt st1 pos => POk lt st1 (cast (tapeAux env.tape pos))
+    PErr st1 sev es => PErr st1 sev es
 
 export
-strEnd : Rule n r ()
-strEnd = terminal "Expected string end" $
-                  \case
-                    StringEnd => Just ()
-                    _ => Nothing
+parseMultilineBegin : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Nat
+parseMultilineBegin env st =
+  case expectTag TOK_STR_BEGIN_MULTI ExpMultiStrBegin env st of
+    POk lt st1 pos => POk lt st1 (cast (tapeAux env.tape pos))
+    PErr st1 sev es => PErr st1 sev es
 
 export
-interpBegin : Rule n r ()
-interpBegin = terminal "Expected string interp begin" $
-                       \case
-                         InterpBegin => Just ()
-                         _ => Nothing
+parseStrEnd : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem ()
+parseStrEnd env st =
+  case expectTag TOK_STR_END ExpStrEnd env st of
+    POk lt st1 _ => POk lt st1 ()
+    PErr st1 sev es => PErr st1 sev es
 
 export
-interpEnd : Rule n r ()
-interpEnd = terminal "Expected string interp end" $
-                     \case
-                       InterpEnd => Just ()
-                       _ => Nothing
+parseInterpBegin : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem ()
+parseInterpBegin env st =
+  case expectTag TOK_INTERP_BEGIN ExpInterpBegin env st of
+    POk lt st1 _ => POk lt st1 ()
+    PErr st1 sev es => PErr st1 sev es
 
 export
-simpleStr : Rule n r String
-simpleStr = strBegin *> commit *> (option "" simpleStrLit) <* strEnd
+parseInterpEnd : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem ()
+parseInterpEnd env st =
+  case expectTag TOK_INTERP_END ExpInterpEnd env st of
+    POk lt st1 _ => POk lt st1 ()
+    PErr st1 sev es => PErr st1 sev es
 
 export
-simpleMultiStr : Rule n r String
-simpleMultiStr = multilineBegin *> commit *> (option "" simpleStrLit) <* strEnd
-
-aDotIdent : Rule n r Ident
-aDotIdent = terminal "Expected dot+identifier" $
-                     \case
-                       DotIdent s => Just s
-                       _ => Nothing
-
-export
-postfixProj : Rule n r Name
-postfixProj = UN . Field <$> aDotIdent
-
-||| The reserved symbol given.
-export
-symbol : Reserved -> Rule n r ()
-symbol req
-    = terminal ("Expected '" ++ reservedText req ++ "'") $
-               \case
-                 Reserved r => guard (r == req)
-                 _ => Nothing
-
-||| The operator's symbol given, by its identifier.
-export
-exactSymbol : Known -> Rule n r ()
-exactSymbol req
-    = terminal ("Expected '" ++ spelling req ++ "'") $
-               \case
-                 Symbol s => guard (s == known req)
-                 _ => Nothing
+parseSimpleStr : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem String
+parseSimpleStr env st =
+  case parseStrBegin env st of
+    PErr st1 sev es => PErr st1 sev es
+    POk lt1 st1 _ =>
+      case optWith "" st1 (parseSimpleStrLit env) of
+        PErr st2 sev es => PErr st2 sev es
+        POk le2 st2 s =>
+          case parseStrEnd env st2 of
+            POk lt3 st3 () =>
+              POk (stepAdd (stepAdd lt1 le2) lt3) st3 s
+            PErr st3 sev es => PErr st3 sev es
 
 export
-anyKeyword : Rule n r Keyword
-anyKeyword
-  = terminal ("Expected a keyword") $
-             \case
-               Keyword k => Just k
-               _ => Nothing
-
-||| The keyword given.
-export
-keyword : Keyword -> Rule n r ()
-keyword req
-    = terminal ("Expected '" ++ keywordText req ++ "'") $
-               \case
-                 Keyword k => guard (k == req)
-                 _ => Nothing
-
-||| The identifier given, by its id.
-export
-exactIdent : Known -> Rule n r ()
-exactIdent req
-    = terminal ("Expected " ++ spelling req) $
-               \case
-                 Ident s => guard (s == known req)
-                 _ => Nothing
-
--- The state with a pragma's use written.
-usingPragma : PragmaUse -> (1 st : ParsingState) -> Stepped ParsingState ()
-usingPragma use (MkParsing ps t) = MkStepped (MkParsing (write use ps) t) ()
-
-||| The pragma given, its use recorded where it is written.
-export
-pragma : OriginDesc -> KwPragma -> Rule n r ()
-pragma fname kw
-    = do (_, b) <- terminalAt ("Expected pragma " ++ spelling kw) $
-                     \case
-                       Pragma k => guard (k == kw)
-                       _ => Nothing
-         updateState (usingPragma (MkPragmaUse kw (MkFC fname (startBounds b) (endBounds b))))
+parseSimpleMultiStr : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem String
+parseSimpleMultiStr env st =
+  case parseMultilineBegin env st of
+    PErr st1 sev es => PErr st1 sev es
+    POk lt1 st1 _ =>
+      case optWith "" st1 (parseSimpleStrLit env) of
+        PErr st2 sev es => PErr st2 sev es
+        POk le2 st2 s =>
+          case parseStrEnd env st2 of
+            POk lt3 st3 () =>
+              POk (stepAdd (stepAdd lt1 le2) lt3) st3 s
+            PErr st3 sev es => PErr st3 sev es
 
 export
-cgDirective : Rule n r ()
-cgDirective =
-  terminal "Expected CG directive" $
-    \case
-      CGDirective => Just ()
-      _ => Nothing
-
-export
-builtinType : Rule n r BuiltinType
-builtinType =
-    BuiltinNatural <$ exactIdent KNatural
-    <|> NaturalToInteger <$ exactIdent KNaturalToInteger
-    <|> IntegerToNatural <$ exactIdent KIntegerToNatural
-
--- An operator's name, or the reserved symbol written where one was
--- expected, which names none.
-operatorCandidate : Rule n r (Either Reserved Name)
-operatorCandidate
-    = terminal "Expected operator" $
-               \case
-                 Symbol s => Just (Right (UN $ Basic s))
-                 Reserved r => Just (Left r)
-                 _ => Nothing
-
-export
-unqualifiedOperatorName : Rule n r Ident
-unqualifiedOperatorName
-    = terminal "Expected operator" $
-               \case
-                 Symbol s => Just s
-                 _ => Nothing
-
-export
-operator : Rule n r Name
-operator = UN . Basic <$> unqualifiedOperatorName
-
-identPart : Rule n r Ident
-identPart
-    = terminal "Expected name" $
-               \case
-                 Ident str => Just str
-                 _ => Nothing
-
-export
-namespacedIdent : Rule n r (Maybe Namespace, Ident)
-namespacedIdent
-    = terminal "Expected namespaced name" $
-               \case
-                 DotSepIdent ns n => Just (Just (nsOf ns), n)
-                 Ident i => Just (Nothing, i)
-                 _ => Nothing
-
-isCapitalisedIdent : WithBounds Ident -> EmptyRule n r ()
-isCapitalisedIdent str = case identClass str.val of
-  Upper => pure ()
-  _ => failLoc str.bounds ("Expected a capitalised identifier, got: \{str.val.text}")
-
-export
-namespaceId : Rule n r Namespace
-namespaceId = do
-  nsid <- bounds namespacedIdent
-  isCapitalisedIdent (snd <$> nsid)
-  pure (uncurry mkNestedNamespace nsid.val)
-
-||| A bracket, or its namespaced form after a namespace.
-export
-namespacedSymbol : (plain, dotted : Reserved) -> Rule n r (Maybe Namespace)
-namespacedSymbol plain dotted = do
-  (symbol plain $> Nothing) <|> do
-    ns <- namespaceId
-    symbol dotted
-    pure (Just ns)
-
-export
-moduleIdent : Rule n r ModuleIdent
-moduleIdent = nsAsModuleIdent <$> namespaceId
-
-export
-unqualifiedName : Rule n r Ident
-unqualifiedName = identPart
-
-export
-userName : Rule n r Name
-userName = UN . Basic <$> unqualifiedName
-
-export
-holeName : Rule n r Ident
-holeName
-    = terminal "Expected hole name" $
-               \case
-                 HoleIdent str => Just str
-                 _ => Nothing
-
--- An identifier no definition may take: `Type`, a primitive type's name,
--- or a laziness primitive's.
-reservedName : Ident -> Bool
-reservedName i = case knownOf i of
-  Just KType => True
-  Just KInt => True
-  Just KInt8 => True
-  Just KInt16 => True
-  Just KInt32 => True
-  Just KInt64 => True
-  Just KInteger => True
-  Just KBits8 => True
-  Just KBits16 => True
-  Just KBits32 => True
-  Just KBits64 => True
-  Just KString => True
-  Just KChar => True
-  Just KDouble => True
-  Just KLazy => True
-  Just KInf => True
-  Just KForce => True
-  Just KDelay => True
-  _ => False
-
-export
-anyReservedIdent : Rule n r (WithBounds Ident)
-anyReservedIdent = do
-    id <- bounds identPart
-    unless (reservedName id.val) $ failLoc id.bounds "Expected reserved identifier"
-    pure id
-
-isNotReservedName : WithBounds Ident -> EmptyRule n r ()
-isNotReservedName x
-    = when (reservedName x.val) $
-        failLoc x.bounds $ "Can't use reserved name \{x.val.text}"
-
-opNonNS : Rule n r Name
-opNonNS = do
-  symbol SymParen
-  commit
-  id <- bounds (operatorCandidate <|> Right <$> postfixProj)
-  n <- operatorIn id
-  symbol SymParenClose
-  pure n
-  where
-    operatorIn : WithBounds (Either Reserved Name) -> EmptyRule n True Name
-    operatorIn x = case x.val of
-      Left r => failLoc x.bounds $ "Can't use reserved symbol \{reservedText r}"
-      Right n => pure n
-
-identWithCapital : (capitalised : Bool) -> WithBounds Ident ->
-                   EmptyRule n r ()
-identWithCapital b x = when b (isCapitalisedIdent x)
-
-nameWithCapital : (capitalised : Bool) -> Rule n r Name
-nameWithCapital b = opNonNS <|> do
-  nsx <- bounds namespacedIdent
-  opNS nsx <|> nameNS nsx
- where
-
-  nameNS : WithBounds (Maybe Namespace, Ident) -> EmptyRule n True Name
-  nameNS nsx = do
-    let id = snd <$> nsx
-    identWithCapital b id
-    isNotReservedName id
-    pure $ uncurry mkNamespacedName (map Basic nsx.val)
-
-  opNS : WithBounds (Maybe Namespace, Ident) -> Rule n True Name
-  opNS nsx = do
-    isCapitalisedIdent (snd <$> nsx)
-    let ns = uncurry mkNestedNamespace nsx.val
-    symbol SymDotParen
-    n <- (operator <|> postfixProj)
-    symbol SymParenClose
-    pure (NS ns n)
-
-export
-fixityNS : Rule n r HidingDirective
-fixityNS = do
-  namespacePrefix <- bounds namespacedIdent
-  let nsVal = namespacePrefix.val
-  fx <- checkFixity (knownOf (snd nsVal)) namespacePrefix.bounds
-  symbol SymDotParen
-  n <- unqualifiedOperatorName
-  symbol SymParenClose
-  pure (HideFixity fx (NS (uncurry mkNestedNamespace nsVal) $ UN $ Basic n))
-  where
-    checkFixity : Maybe Known -> Maybe Bounds -> EmptyRule n True Fixity
-    checkFixity (Just Kinfixl) _ = pure InfixL
-    checkFixity (Just Kinfixr) _ = pure InfixR
-    checkFixity (Just Kinfix)  _ = pure Infix
-    checkFixity (Just Kprefix) _ = pure Prefix
-    checkFixity _ loc =  failLoc loc ""
-
-export
-name : Rule n r Name
-name = nameWithCapital False
-
-capitalisedName : Rule n r Name
-capitalisedName = nameWithCapital True
-
-capitalisedIdent : Rule n r Ident
-capitalisedIdent = do
-  id <- bounds identPart
-  isCapitalisedIdent id
-  isNotReservedName id
-  pure id.val
-
-export
-dataConstructorName : Rule n r Name
-dataConstructorName = opNonNS <|> (UN . Basic) <$> capitalisedIdent
+parsePostfixProj : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Name
+parsePostfixProj env st =
+  case expectTag TOK_DOT_IDENT ExpDotIdent env st of
+    POk lt st1 pos => POk lt st1 (UN (Field (tapeIdent env.tape (tapeAux env.tape pos))))
+    PErr st1 sev es => PErr st1 sev es
 
 export %inline
-dataTypeName : Rule n r Name
-dataTypeName = opNonNS <|> capitalisedName
+parseExactSymbol : Known -> {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem ()
+parseExactSymbol req env st =
+  case getPos st of
+    pos # st0 =>
+      if tapeTag env.tape pos == TOK_SYMBOL && tapeIdent env.tape (tapeAux env.tape pos) == known req then
+        case stepToken env st0 of
+          POk lt st1 _ => POk lt st1 ()
+          PErr st1 sev es => PErr st1 sev es
+      else failExp (ExpKnownSym req) env st0
 
 export
-IndentInfo : Type
-IndentInfo = Int
+parseAnyKeyword : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Keyword
+parseAnyKeyword env st =
+  case getPos st of
+    pos # st0 =>
+      let t = tapeTag env.tape pos in
+      if isKeywordTag t then
+        case keywordAt (t - tokKwBase) of
+          Just k =>
+            case stepToken env st0 of
+              POk lt st1 _ => POk lt st1 k
+              PErr st1 sev es => PErr st1 sev es
+          Nothing => failExp ExpAnyKw env st0
+      else failExp ExpAnyKw env st0
+
+export %inline
+parseExactIdent : Known -> {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem ()
+parseExactIdent req env st =
+  case getPos st of
+    pos # st0 =>
+      if tapeTag env.tape pos == TOK_IDENT && tapeIdent env.tape (tapeAux env.tape pos) == known req then
+        case stepToken env st0 of
+          POk lt st1 _ => POk lt st1 ()
+          PErr st1 sev es => PErr st1 sev es
+      else failExp (ExpKnown req) env st0
 
 export
-init : IndentInfo
-init = 0
-
-continueF : EmptyRule n r () -> (indent : IndentInfo) -> EmptyRule n r ()
-continueF err indent
-    = do eoi; err
-  <|> do keyword KwWhere; later err
-  <|> do col <- column
-         when (col <= indent)
-            err
-
-||| Fail if this is the end of a block entry or end of file
-export
-continue : (indent : IndentInfo) -> EmptyRule n r ()
-continue = continueF (fail "Unexpected end of expression")
-
-||| As 'continue' but failing is fatal (i.e. entire parse fails)
-export
-mustContinue : (indent : IndentInfo) -> Maybe String -> EmptyRule n r ()
-mustContinue indent Nothing
-   = continueF (fatalError "Unexpected end of expression") indent
-mustContinue indent (Just req)
-   = continueF (fatalError ("Expected '" ++ req ++ "'")) indent
-
-data ValidIndent =
-  |||  In {}, entries can begin in any column
-  AnyIndent |
-  ||| Entry must begin in a specific column
-  AtPos Int |
-  ||| Entry can begin in this column or later
-  AfterPos Int |
-  ||| Block is finished
-  EndOfBlock
-
-Show ValidIndent where
-  show AnyIndent = "[any]"
-  show (AtPos i) = "[col " ++ show i ++ "]"
-  show (AfterPos i) = "[after " ++ show i ++ "]"
-  show EndOfBlock = "[EOB]"
-
-checkValid : ValidIndent -> Int -> EmptyRule n r ()
-checkValid AnyIndent c = pure ()
-checkValid (AtPos x) c = unless (c == x) $ fail "Invalid indentation"
-checkValid (AfterPos x) c = unless (c >= x) $ fail "Invalid indentation"
-checkValid EndOfBlock c = fail "End of block"
-
-||| A symbol which ends a statement/block/expression
-terminatorSymbol : Reserved -> Bool
-terminatorSymbol SymComma = True
-terminatorSymbol SymBracketClose = True
-terminatorSymbol SymSemicolon = True
-terminatorSymbol SymBraceClose = True
-terminatorSymbol SymParenClose = True
-terminatorSymbol SymBar = True
-terminatorSymbol SymStarStar = True
-terminatorSymbol _ = False
-
-||| Any token which indicates the end of a statement/block/expression
-isTerminator : Token -> Bool
-isTerminator (Reserved r) = terminatorSymbol r
-isTerminator (Keyword KwIn) = True
-isTerminator (Keyword KwThen) = True
-isTerminator (Keyword KwElse) = True
-isTerminator (Keyword KwWhere) = True
-isTerminator InterpEnd = True
-isTerminator EndInput = True
-isTerminator _ = False
-
-||| Check we're at the end of a block entry, given the start column
-||| of the block.
-||| It's the end if we have a terminating token, or the next token starts
-||| in or before indent. Works by looking ahead but not consuming.
-export
-atEnd : (indent : IndentInfo) -> EmptyRule n r ()
-atEnd indent
-    = eoi
-  <|> do ignore $ nextIs "Expected end of block" isTerminator
-  <|> do col <- column
-         when (not (col <= indent))
-            $ fail "Not the end of a block entry"
-
--- Check we're at the end, but only by looking at indentation
-export
-atEndIndent : (indent : IndentInfo) -> EmptyRule n r ()
-atEndIndent indent
-    = eoi
-  <|> do col <- column
-         when (not (col <= indent))
-            $ fail "Not the end of a block entry"
-
-
--- Parse a terminator, return where the next block entry
--- must start, given where the current block entry started
-terminator : ValidIndent -> Int -> EmptyRule n r ValidIndent
-terminator valid laststart
-    = do eoi
-         pure EndOfBlock
-  <|> do symbol SymSemicolon
-         pure (afterSemi valid)
-  <|> do col <- column
-         afterDedent valid col
-  <|> pure EndOfBlock
- where
-   -- Expected indentation for the next token can either be anything (if
-   -- we're inside a brace delimited block) or anywhere after the initial
-   -- column (if we're inside an indentation delimited block)
-   afterSemi : ValidIndent -> ValidIndent
-   afterSemi AnyIndent = AnyIndent -- in braces, anything goes
-   afterSemi (AtPos c) = AfterPos c -- not in braces, after the last start position
-   afterSemi (AfterPos c) = AfterPos c
-   afterSemi EndOfBlock = EndOfBlock
-
-   -- Expected indentation for the next token can either be anything (if
-   -- we're inside a brace delimited block) or in exactly the initial column
-   -- (if we're inside an indentation delimited block)
-   afterDedent : ValidIndent -> Int -> EmptyRule n r ValidIndent
-   afterDedent AnyIndent col
-       = if col <= laststart
-            then pure AnyIndent
-            else fail "Not the end of a block entry"
-   afterDedent (AfterPos c) col
-       = if col <= laststart
-            then pure (AtPos c)
-            else fail "Not the end of a block entry"
-   afterDedent (AtPos c) col
-       = if col <= laststart
-            then pure (AtPos c)
-            else fail "Not the end of a block entry"
-   afterDedent EndOfBlock col = pure EndOfBlock
-
--- Parse an entry in a block
-blockEntry : ValidIndent -> (IndentInfo -> Rule n r ty) ->
-             Rule n r (ty, ValidIndent)
-blockEntry valid rule
-    = do col <- column
-         checkValid valid col
-         p <- rule col
-         valid' <- terminator valid col
-         pure (p, valid')
-
--- A block's entries from the first, each entry's indentation given by the
--- one before it, until the end of input or an entry that is not there.
-blockEntries : ValidIndent -> (IndentInfo -> Rule n r ty) ->
-               EmptyRule n r (List ty)
-blockEntries valid rule = entries eoi (\v => blockEntry v rule) valid
-
-||| A block of entries: in braces, its entries after the brace, so below
-||| the bound; else from the column the first is at, where the block is.
-export
-block : (IndentInfo -> Rule n r ty) -> EmptyRule n r (List ty)
-block item
-    = do symbol SymBrace
-         commit
-         ps <- blockEntries AnyIndent (later . item)
-         symbol SymBraceClose
-         pure ps
-  <|> do col <- column
-         blockEntries (AtPos col) item
-
-
-||| `blockAfter col rule` parses a `rule`-block indented by at
-||| least `col` spaces (unless the block is explicitly delimited
-||| by curly braces). `rule` is a function of the actual indentation
-||| level.
-export
-blockAfter : Int -> (IndentInfo -> Rule n r ty) -> EmptyRule n r (List ty)
-blockAfter mincol item
-    = do symbol SymBrace
-         commit
-         ps <- blockEntries AnyIndent (later . item)
-         symbol SymBraceClose
-         pure ps
-  <|> do col <- column
-         ifThenElse (col <= mincol)
-            (pure [])
-            $ blockEntries (AtPos col) item
+parsePragma : KwPragma -> {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem ()
+parsePragma kw env st =
+  case getPos st of
+    pos # st0 =>
+      if tapeTag env.tape pos == TOK_PRAGMA && cast (tapeAux env.tape pos) == pragmaTag kw then
+        case stepToken env st0 of
+          POk lt st1 _ =>
+            let fc = tokFC env pos in
+            POk lt (pushPragma (MkPragmaUse kw fc) st1) ()
+          PErr st1 sev es => PErr st1 sev es
+      else failExp (ExpPragma kw) env st0
 
 export
-blockWithOptHeaderAfter :
-   (column : Int) ->
-   (header : IndentInfo -> Rule n r hd) ->
-   (item : IndentInfo -> Rule n r ty) ->
-   EmptyRule n r (Maybe hd, List ty)
-blockWithOptHeaderAfter {n} {ty} mincol header item
-    = do symbol SymBrace
-         commit
-         hidt <- optional $ blockEntry AnyIndent (later . header)
-         restOfBlock hidt
-  <|> do col <- column
-         ifThenElse (col <= mincol)
-            (pure (Nothing, []))
-            $ do hidt <- optional $ blockEntry (AtPos col) header
-                 ps <- blockEntries (AtPos col) item
-                 pure (map fst hidt, ps)
+parseCGDirective : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem ()
+parseCGDirective env st =
+  case expectTag TOK_CG_DIRECTIVE ExpCGDir env st of
+    POk lt st1 _ => POk lt st1 ()
+    PErr st1 sev es => PErr st1 sev es
+
+export
+parseBuiltinType : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem BuiltinType
+parseBuiltinType env st =
+  case getPos st of
+    pos # st0 =>
+      if tapeTag env.tape pos == TOK_IDENT then
+        let i = tapeIdent env.tape (tapeAux env.tape pos) in
+        if i == known KNatural then stepVal BuiltinNatural st0
+        else if i == known KNaturalToInteger then stepVal NaturalToInteger st0
+        else if i == known KIntegerToNatural then stepVal IntegerToNatural st0
+        else failExp (ExpKnown KNatural) env st0
+      else failExp (ExpKnown KNatural) env st0
   where
-  -- What follows the brace and the header, if there is one.
-  restOfBlock : Maybe (hd, ValidIndent) -> Rule n True (Maybe hd, List ty)
-  restOfBlock (Just (h, idt)) = do ps <- blockEntries idt (later . item)
-                                   symbol SymBraceClose
-                                   pure (Just h, ps)
-  restOfBlock Nothing = do ps <- blockEntries AnyIndent (later . item)
-                           symbol SymBraceClose
-                           pure (Nothing, ps)
+    stepVal : BuiltinType -> (1 _ : PState n rem) -> PRes n True rem BuiltinType
+    stepVal bt s = case stepToken env s of
+      POk lt s1 _ => POk lt s1 bt
+      PErr s1 sev es => PErr s1 sev es
 
 export
-nonEmptyBlock : (IndentInfo -> Rule n r ty) -> Rule n r (List1 ty)
-nonEmptyBlock item
-    = do symbol SymBrace
-         commit
-         res <- blockEntry AnyIndent (later . item)
-         ps <- blockEntries (snd res) (later . item)
-         symbol SymBraceClose
-         pure (fst res ::: ps)
-  <|> do col <- column
-         res <- blockEntry (AtPos col) item
-         ps <- blockEntries (snd res) (later . item)
-         pure (fst res ::: ps)
+parseUnqualOpName : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Ident
+parseUnqualOpName env st =
+  case expectTag TOK_SYMBOL ExpOp env st of
+    POk lt st1 pos => POk lt st1 (tapeIdent env.tape (tapeAux env.tape pos))
+    PErr st1 sev es => PErr st1 sev es
 
-||| `nonEmptyBlockAfter col rule` parses a non-empty `rule`-block indented
-||| by at least `col` spaces (unless the block is explicitly delimited
-||| by curly braces). `rule` is a function of the actual indentation
-||| level.
+export %inline
+parseOperator : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Name
+parseOperator env st =
+  case parseUnqualOpName env st of
+    POk lt st1 i => POk lt st1 (UN (Basic i))
+    PErr st1 sev es => PErr st1 sev es
+
+export %inline
+parseIdentPart : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Ident
+parseIdentPart env st =
+  case expectTag TOK_IDENT ExpIdent env st of
+    POk lt st1 pos => POk lt st1 (tapeIdent env.tape (tapeAux env.tape pos))
+    PErr st1 sev es => PErr st1 sev es
+
+export %inline
+parseUnqualifiedName : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Ident
+parseUnqualifiedName = parseIdentPart
+
+export %inline
+parseUserName : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Name
+parseUserName env st =
+  case parseIdentPart env st of
+    POk lt st1 i => POk lt st1 (UN (Basic i))
+    PErr st1 sev es => PErr st1 sev es
+
 export
-nonEmptyBlockAfter : Int -> (IndentInfo -> Rule n r ty) -> Rule n r (List1 ty)
-nonEmptyBlockAfter mincol item
-    = do symbol SymBrace
-         commit
-         res <- blockEntry AnyIndent (later . item)
-         ps <- blockEntries (snd res) (later . item)
-         symbol SymBraceClose
-         pure (fst res ::: ps)
-  <|> do col <- column
-         let False = col <= mincol
-            | True => fatalError "Expected an indented non-empty block"
-         res <- blockEntry (AtPos col) item
-         ps <- blockEntries (snd res) (later . item)
-         pure (fst res ::: ps)
+parseHoleName : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Ident
+parseHoleName env st =
+  case expectTag TOK_HOLE ExpHole env st of
+    POk lt st1 pos => POk lt st1 (tapeIdent env.tape (tapeAux env.tape pos))
+    PErr st1 sev es => PErr st1 sev es
+
+export
+parseNamespacedIdent : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem (Maybe Namespace, Ident)
+parseNamespacedIdent env st =
+  case getPos st of
+    pos # st0 =>
+      let t = tapeTag env.tape pos in
+      if t == TOK_DOT_SEP then
+        let (ns, i) = tapeDotSep env.tape (tapeAux env.tape pos) in
+        case stepToken env st0 of
+          POk lt st1 _ => POk lt st1 (Just ns, i)
+          PErr st1 sev es => PErr st1 sev es
+      else if t == TOK_IDENT then
+        let i = tapeIdent env.tape (tapeAux env.tape pos) in
+        case stepToken env st0 of
+          POk lt st1 _ => POk lt st1 (Nothing, i)
+          PErr st1 sev es => PErr st1 sev es
+      else failExp ExpNamespaced env st0
+
+export
+parseNamespaceId : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Namespace
+parseNamespaceId env st =
+  case withBounds env st (parseNamespacedIdent env) of
+    PErr st1 sev es => PErr st1 sev es
+    POk lt st1 nsid =>
+      let (mns, i) = nsid.val in
+      case identClass i of
+        Upper => POk lt st1 (mkNestedNamespace mns i)
+        _     => failAt nsid.bounds (ExpNeedCap i) st1
+
+export
+parseNamespacedSymbol : Reserved -> Reserved -> {n : Nat} -> PRead n ->
+                        (1 _ : PState n rem) -> PRes n True rem (Maybe Namespace)
+parseNamespacedSymbol plain dotted env st =
+  case getPos st of
+    pos # st0 =>
+      if tapeTag env.tape pos == reservedTokTag plain then
+        case stepToken env st0 of
+          POk lt st1 _ => POk lt st1 Nothing
+          PErr st1 sev es => PErr st1 sev es
+      else
+        case parseNamespaceId env st0 of
+          PErr st1 sev es => PErr st1 sev es
+          POk lt1 st1 ns =>
+            case expectSym dotted env st1 of
+              POk lt2 st2 () => POk (stepAdd lt1 lt2) st2 (Just ns)
+              PErr st2 sev es => PErr st2 sev es
+
+export
+parseModuleIdent : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem ModuleIdent
+parseModuleIdent env st =
+  case parseNamespaceId env st of
+    POk lt st1 ns => POk lt st1 (nsAsModuleIdent ns)
+    PErr st1 sev es => PErr st1 sev es
+
+export
+isReservedName : Ident -> Bool
+isReservedName i = case knownOf i of
+  Just KType    => True
+  Just KInt     => True
+  Just KInt8    => True
+  Just KInt16   => True
+  Just KInt32   => True
+  Just KInt64   => True
+  Just KInteger => True
+  Just KBits8   => True
+  Just KBits16  => True
+  Just KBits32  => True
+  Just KBits64  => True
+  Just KString  => True
+  Just KChar    => True
+  Just KDouble  => True
+  Just KLazy    => True
+  Just KInf     => True
+  Just KForce   => True
+  Just KDelay   => True
+  _             => False
+
+export
+parseAnyReservedIdent : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem (WithBounds Ident)
+parseAnyReservedIdent env st =
+  case withBounds env st (parseIdentPart env) of
+    PErr st1 sev es => PErr st1 sev es
+    POk lt st1 wb =>
+      if isReservedName wb.val
+        then POk lt st1 wb
+        else failAt wb.bounds ExpReservedIdent st1
+
+export
+parseOpNonNS : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Name
+parseOpNonNS env st =
+  case expectSym SymParen env st of
+    PErr st1 sev es => PErr st1 sev es
+    POk lt1 st1 () =>
+      case getPos st1 of
+        pos # st2 =>
+          let t = tapeTag env.tape pos
+              loc = tapeBounds env.tape pos
+          in if t == TOK_SYMBOL then
+               let nm = UN (Basic (tapeIdent env.tape (tapeAux env.tape pos))) in
+               finishOp lt1 nm st2
+             else if t == TOK_DOT_IDENT then
+               let nm = UN (Field (tapeIdent env.tape (tapeAux env.tape pos))) in
+               finishOp lt1 nm st2
+             else if isReservedTag t then
+               case reservedAt (t - tokSymBase) of
+                 Just r =>
+                   case stepToken env st2 of
+                     POk _ st3 _ => failAt loc (ExpCantUseReserved r) st3
+                     PErr st3 sev es => PErr st3 sev es
+                 Nothing => failExp ExpOp env st2
+             else failExp ExpOp env st2
+  where
+    finishOp : {0 r1 : Nat} -> (0 _ : Step True r1 rem) -> Name -> (1 _ : PState n r1) -> PRes n True rem Name
+    finishOp lt1 nm s =
+      case stepToken env s of
+        PErr s1 sev es => PErr s1 sev es
+        POk lt2 s1 _ =>
+          case expectSym SymParenClose env s1 of
+            POk lt3 s2 () =>
+              POk (stepAdd (stepAdd lt1 lt2) lt3) s2 nm
+            PErr s2 sev es => PErr s2 sev es
+
+parseNameWithCapital : Bool -> {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Name
+parseNameWithCapital cap env st =
+  case getPos st of
+    pos # st0 =>
+      if tapeTag env.tape pos == TOK_SYM_PAREN then
+        parseOpNonNS env st0
+      else
+        case withBounds env st0 (parseNamespacedIdent env) of
+          PErr st1 sev es => PErr st1 sev es
+          POk lt1 st1 nsx =>
+            case getPos st1 of
+              p2 # st2 =>
+                let (mns, i) = nsx.val in
+                if tapeTag env.tape p2 == TOK_SYM_DOT_PAREN then
+                  case identClass i of
+                    Upper =>
+                      let ns = mkNestedNamespace mns i in
+                      case stepToken env st2 of
+                        PErr st3 sev es => PErr st3 sev es
+                        POk lt2 st3 _ =>
+                          case alt st3 (parseOperator env) (parsePostfixProj env) of
+                            PErr st4 sev es => PErr st4 sev es
+                            POk lt3 st4 nm =>
+                              case expectSym SymParenClose env st4 of
+                                POk lt4 st5 () =>
+                                  POk (stepAdd (stepAdd (stepAdd lt1 lt2) lt3) lt4) st5 (NS ns nm)
+                                PErr st5 sev es => PErr st5 sev es
+                    _ => failAt nsx.bounds (ExpNeedCap i) st2
+                else
+                  if cap && identClass i /= Upper then
+                    failAt nsx.bounds (ExpNeedCap i) st2
+                  else if isReservedName i then
+                    failAt nsx.bounds (ExpCantUseReservedName i) st2
+                  else
+                    POk lt1 st2 (mkNamespacedName mns (Basic i))
+
+export %inline
+parseName : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Name
+parseName = parseNameWithCapital False
+
+export %inline
+parseCapName : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Name
+parseCapName = parseNameWithCapital True
+
+parseCapIdent : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Ident
+parseCapIdent env st =
+  case withBounds env st (parseIdentPart env) of
+    PErr st1 sev es => PErr st1 sev es
+    POk lt st1 wb =>
+      if identClass wb.val /= Upper then failAt wb.bounds (ExpNeedCap wb.val) st1
+      else if isReservedName wb.val then failAt wb.bounds (ExpCantUseReservedName wb.val) st1
+      else POk lt st1 wb.val
+
+export
+parseDataConName : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Name
+parseDataConName env st =
+  case getPos st of
+    pos # st0 =>
+      if tapeTag env.tape pos == TOK_SYM_PAREN then parseOpNonNS env st0
+      else case parseCapIdent env st0 of
+             POk lt st1 i => POk lt st1 (UN (Basic i))
+             PErr st1 sev es => PErr st1 sev es
+
+export %inline
+parseDataTypeName : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Name
+parseDataTypeName = parseCapName
+
+export
+parseFixityNS : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem HidingDirective
+parseFixityNS env st =
+  case withBounds env st (parseNamespacedIdent env) of
+    PErr st1 sev es => PErr st1 sev es
+    POk lt1 st1 nsPfx =>
+      let (mns, i) = nsPfx.val in
+      case checkFx (knownOf i) of
+        Nothing => failAt nsPfx.bounds (ExpMsg "") st1
+        Just fx =>
+          case expectSym SymDotParen env st1 of
+            PErr st2 sev es => PErr st2 sev es
+            POk lt2 st2 () =>
+              case parseUnqualOpName env st2 of
+                PErr st3 sev es => PErr st3 sev es
+                POk lt3 st3 op =>
+                  case expectSym SymParenClose env st3 of
+                    PErr st4 sev es => PErr st4 sev es
+                    POk lt4 st4 () =>
+                      POk (stepAdd (stepAdd (stepAdd lt1 lt2) lt3) lt4) st4
+                             (HideFixity fx (NS (mkNestedNamespace mns i) (UN (Basic op))))
+  where
+    checkFx : Maybe Known -> Maybe Fixity
+    checkFx (Just Kinfixl) = Just InfixL
+    checkFx (Just Kinfixr) = Just InfixR
+    checkFx (Just Kinfix)  = Just Infix
+    checkFx (Just Kprefix) = Just Prefix
+    checkFx _              = Nothing

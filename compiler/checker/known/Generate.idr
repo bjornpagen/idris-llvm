@@ -10,6 +10,7 @@ module Generate
 
 import Vocabulary
 
+import Data.Bits
 import Data.List
 import Data.String
 import System
@@ -82,6 +83,156 @@ numbering to from type toDoc fromDoc es
     table : String
     table = from ++ "Table"
 
+-- Render an uppercase constant name from a constructor name:
+-- "KwPublic" -> "TOK_KW_PUBLIC", "SymDotParen" -> "TOK_SYM_DOT_PAREN".
+upperSnake : String -> String
+upperSnake s = pack (go True (unpack s))
+  where
+    go : Bool -> List Char -> List Char
+    go _ [] = []
+    go first (c :: cs) =
+      if isUpper c && not first
+        then '_' :: c :: go False cs
+        else toUpper c :: go False cs
+
+-- Byte-slice helper emitted once per generated module with byte matchers.
+byteSliceHelpers : List String
+byteSliceHelpers =
+  [ ""
+  , "0 byteInSlice : (off, i, len, n : Nat) -> LT i len -> LTE (off + len) n -> LT (off + i) n"
+  , "byteInSlice off i len n ilt fits ="
+  , "  transitive (replace {p = \\m => LTE m (off + len)} (sym (plusSuccRightSucc off i))"
+  , "                      (plusLteMonotoneLeft off (S i) len ilt))"
+  , "             fits"
+  , ""
+  , "%inline"
+  , "sliceByte : Vector n Bits8 -> (off, len, i : Nat) -> (0 _ : LT i len) -> (0 _ : LTE (off + len) n) -> Bits8"
+  , "sliceByte src off len i ilt fits = index1 src (natToFinLT (off + i) {prf = byteInSlice off i len n ilt fits})"
+  ]
+
+-- Closed proof literal for `LT i len` when `i < len`.
+ltProofLit : Nat -> String
+ltProofLit Z = "LTESucc LTEZero"
+ltProofLit (S k) = "LTESucc (" ++ ltProofLit k ++ ")"
+
+-- Hex byte literal for an ASCII character.
+byteHex : Char -> String
+byteHex c = show (ord c)
+
+-- Group entries by byte length (all vocabularies are ASCII).
+groupByLen : List Entry -> List (Nat, List (String, List Char))
+groupByLen es =
+  let pairs = map (\(c, s) => (length (unpack s), (c, unpack s))) es
+      lens = nub (sort (map fst pairs))
+  in map (\l => (l, map snd (filter (\(k, _) => k == l) pairs))) lens
+
+-- Generate a radix-trie decision tree over `rem` remaining bytes starting at `pos`
+-- for entries of exact length `len = pos + rem`.
+genTrie : (indent : String) -> (len, pos, rem : Nat) -> List (String, List Char) -> List String
+genTrie ind _ _ _ [] = [ind ++ "Nothing"]
+genTrie ind _ _ Z [(ctor, _)] = [ind ++ "Just " ++ ctor]
+genTrie ind _ _ Z ((ctor, _) :: _) = [ind ++ "Just " ++ ctor]
+genTrie ind len pos (S _) [(ctor, cs)] =
+  case cs of
+    [] => [ind ++ "Just " ++ ctor]
+    _  =>
+      let checks = zipWith (\i, ch =>
+            "sliceByte src off " ++ show len ++ " " ++ show (pos + i) ++ " (" ++ ltProofLit (pos + i) ++ ") fits == " ++ byteHex ch)
+            [0 .. minus (length cs) 1] cs
+      in [ind ++ "if " ++ joinBy " && " checks ++ " then Just " ++ ctor ++ " else Nothing"]
+genTrie ind len pos (S r) entries =
+  let heads = nub (sort (mapMaybe (\(_, cs) => head' cs) entries))
+      scrut = "sliceByte src off " ++ show len ++ " " ++ show pos ++ " (" ++ ltProofLit pos ++ ") fits"
+      branch : Char -> List String
+      branch ch =
+        let matching = mapMaybe (\(c, cs) => case cs of
+                          (x :: xs) => if x == ch then Just (c, xs) else Nothing
+                          [] => Nothing) entries
+            sub = genTrie (ind ++ "    ") len (S pos) r matching
+        in case sub of
+             [one] => [ind ++ "  " ++ byteHex ch ++ " => " ++ ltrim one]
+             many  => (ind ++ "  " ++ byteHex ch ++ " =>") :: many
+  in (ind ++ "case " ++ scrut ++ " of")
+     :: concatMap branch heads
+     ++ [ind ++ "  _ => Nothing"]
+
+-- Emit `<name> : Vector n Bits8 -> (off, len : Nat) -> (0 fits : LTE (off + len) n) -> Maybe <type>`.
+byteMatcher : (name, type, noun : String) -> List Entry -> List String
+byteMatcher name type noun es =
+  let groups = groupByLen es
+      clause : (Nat, List (String, List Char)) -> List String
+      clause (l, grp) =
+        let body = genTrie "  " l 0 l grp in
+        case body of
+          [one] => [name ++ " src off " ++ show l ++ " fits = " ++ ltrim one]
+          many  => (name ++ " src off " ++ show l ++ " fits =") :: many
+  in [ ""
+     , "||| The " ++ noun ++ " the UTF-8 byte slice `[off, off + len)` spells, without allocating a `String`."
+     , "public export"
+     , name ++ " : Vector n Bits8 -> (off, len : Nat) -> (0 fits : LTE (off + len) n) -> Maybe " ++ type
+     ] ++ concatMap clause groups
+       ++ [name ++ " _ _ _ _ = Nothing"]
+
+-- Emit `Bits8` tag numbering (0..k-1), offset token-tag numbering (`base..base+k-1`),
+-- O(1) inverse table `Vector k <type>`, and named `TOK_*` constants.
+tokNumbering : (tagFn, tokTagFn, fromFn, baseName : String) -> (base : Nat) -> (type, prefixStr : String) -> List Entry -> List String
+tokNumbering tagFn tokTagFn fromFn baseName base type prefixStr es =
+  let table = fromFn ++ "Table" in
+  [ ""
+  , "||| Base `TokTag` offset for `" ++ type ++ "`."
+  , "public export"
+  , baseName ++ " : Bits8"
+  , baseName ++ " = " ++ show base
+  ] ++
+  byConstructor tagFn (type ++ " -> Bits8") ("Dense 0-based tag of a `" ++ type ++ "`.") (\i, _ => show i) es ++
+  [ ""
+  , "||| Flat `TokTag` (`Bits8`) of a `" ++ type ++ "` in `TokenTape`."
+  , "public export %inline"
+  , tokTagFn ++ " : " ++ type ++ " -> Bits8"
+  , tokTagFn ++ " x = " ++ baseName ++ " + " ++ tagFn ++ " x"
+  , ""
+  , "||| Every `" ++ type ++ "` at its dense tag, read by `" ++ fromFn ++ "`."
+  , "public export"
+  , table ++ " : Vector " ++ show (length es) ++ " " ++ type
+  , table ++ " = fromList"
+  ] ++
+  map (\(i, e) => (case i of Z => "  [ "; S _ => "  , ") ++ fst e) (numbered es) ++
+  [ "  ]"
+  , ""
+  , "||| Decode a 0-based `" ++ type ++ "` tag in O(1)."
+  , "public export"
+  , fromFn ++ " : Bits8 -> Maybe " ++ type
+  , fromFn ++ " b = index1 " ++ table ++ " <$> checkIndex " ++ show (length es) ++ " (cast b)"
+  , ""
+  , "||| Flat `TokTag` constants for `" ++ type ++ "`."
+  ] ++
+  concatMap (\(i, e) =>
+    let cname = prefixStr ++ upperSnake (fst e) in
+    [ "public export", cname ++ " : Bits8", cname ++ " = " ++ show (base + i) ]) (numbered es)
+
+-- Emit a 256-entry `Vector 256 Bits8` operator-byte table and O(1) `isOpByte : Bits8 -> Bool`.
+opByteDefs : List String
+opByteDefs =
+  let opChars = unpack operatorCharacters
+      opBytes = map ord opChars
+      row : Nat -> String
+      row r =
+        let vals = map (\c => let b = cast {to = Int} (r * 16 + c) in if elem b opBytes then "1" else "0") [0 .. 15] in
+        (if r == 0 then "  [ " else "  , ") ++ joinBy ", " vals
+  in [ ""
+     , "||| 256-entry byte classification table: 1 iff the byte is an operator character."
+     , "public export"
+     , "opByteTable : Vector 256 Bits8"
+     , "opByteTable = fromList"
+     ] ++ map row [0 .. 15] ++
+     [ "  ]"
+     , ""
+     , "||| Whether an ASCII byte is one an operator is spelled of (O(1), zero allocation)."
+     , "public export"
+     , "isOpByte : Bits8 -> Bool"
+     ] ++ map (\ch => "isOpByte " ++ byteHex ch ++ " = True") opChars ++
+     [ "isOpByte _ = False" ]
+
 -- The class the first character of a text gives it, as `identClasses`
 -- says: the first class one of whose initials the character is, `Other`
 -- for none or for no character.
@@ -115,8 +266,9 @@ classes es
       , "", "public export", "DecEq IdentClass where" ] ++
       concatMap (\a => map (decided a) classNames) classNames ++
       [ "", "||| Whether a character is one an operator is spelled of."
-      , "public export", "isOpChar : Char -> Bool"
-      , "isOpChar c = elem c (unpack " ++ literal operatorCharacters ++ ")"
+      , "public export"
+      , "isOpChar : Char -> Bool"
+      , "isOpChar c = let o = ord c in o >= 0 && o < 256 && isOpByte (cast o)"
       , "", "||| The class a text whose first character is this one has."
       , "public export", "initialClass : Char -> IdentClass"
       , "initialClass c" ] ++
@@ -171,6 +323,7 @@ knownModule es
         numbering "ordinal" "fromOrdinal" "Known"
                   "The identifier's id in every session's table."
                   "The known identifier at an id, if the id is one." es ++
+        opByteDefs ++
         classes es ++
         [ ""
         , "||| The first id a text the vocabulary does not spell gets."
@@ -212,10 +365,23 @@ reservedModule ws ss
         , "||| kinds, never text."
         , "module Parser.Lexer.Reserved"
         , ""
+        , "import Array"
+        , "import Data.Nat"
+        , ""
         , "%default total"
+        , ""
+        , "||| Compact 1-byte token kind stored in `TokenTape`."
+        , "public export"
+        , "TokTag : Type"
+        , "TokTag = Bits8"
         ] ++
+        byteSliceHelpers ++
         lexed "Keyword" "word" "keywordText" "keywordOf" ws ++
-        lexed "Reserved" "symbol" "reservedText" "reservedOf" ss
+        byteMatcher "keywordOfBytes" "Keyword" "word" ws ++
+        tokNumbering "keywordTag" "keywordTokTag" "keywordAt" "tokKwBase" 32 "Keyword" "TOK_" ws ++
+        lexed "Reserved" "symbol" "reservedText" "reservedOf" ss ++
+        byteMatcher "reservedOfBytes" "Reserved" "symbol" ss ++
+        tokNumbering "reservedTag" "reservedTokTag" "reservedAt" "tokSymBase" (32 + length ws) "Reserved" "TOK_" ss
 
 -- `Parser.Lexer.Pragma`: the pragmas, how the source writes each, the one
 -- a text spells, their equality, and each one's tag in a TTC with its
@@ -232,10 +398,13 @@ pragmaModule ps
         , "module Parser.Lexer.Pragma"
         , ""
         , "import Array"
+        , "import Data.Nat"
         , ""
         , "%default total"
         ] ++
+        byteSliceHelpers ++
         lexed "KwPragma" "pragma" "spelling" "pragmaOf" ps ++
+        byteMatcher "pragmaOfBytes" "KwPragma" "pragma" ps ++
         numbering "pragmaTag" "pragmaAt" "KwPragma"
                   "The pragma's tag in a TTC."
                   "The pragma at a tag, if the tag is one." ps
@@ -266,9 +435,14 @@ propertyModule ps
         , "||| compares kinds, never text."
         , "module Parser.Lexer.Property"
         , ""
+        , "import Array"
+        , "import Data.Nat"
+        , ""
         , "%default total"
         ] ++
+        byteSliceHelpers ++
         lexed "Property" "property" "propertySpelling" "propertyOf" (map propertyEntry ps) ++
+        byteMatcher "propertyOfBytes" "Property" "property" (map propertyEntry ps) ++
         [ ""
         , "||| How a package description writes a property: the word it opens with;"
         , "||| the property, then the bounds of the language's version it asks for; or"

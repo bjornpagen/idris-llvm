@@ -13,6 +13,7 @@ import Core.TTC
 import Core.UnifyState
 import Idris.Syntax.Pragmas
 
+import Data.Buffer
 import Data.String
 
 import System.File
@@ -45,11 +46,11 @@ checkTTCVersion : String -> Int -> Int -> Core ()
 checkTTCVersion file ver exp
   = when (ver /= exp) (throw $ TTCError $ Format file ver exp)
 
-record TTCFile extra where
+record TTCFile ctx extra where
   constructor MkTTCFile
   version : Int
   totalReq : TotalReq
-  context : List (Name, Binary)
+  context : ctx
   autoHints : List (Name, Bool)
   typeHints : List (Name, Name, Bool)
   imported : List Import
@@ -62,6 +63,19 @@ record TTCFile extra where
   rewritenames : Maybe RewriteNames
   primnames : PrimNames
   extraData : extra
+
+||| A definition's serialized payload inside the shared contiguous scratch buffer.
+record SavedDef where
+  constructor MkSavedDef
+  defName : Name
+  defStart : Int
+  defLen : Int
+
+||| Dedicated wrapper for the shared scratch cursor so it cannot be confused
+||| with the target TTC output cursor during auto-implicit resolution.
+record ScratchBuf where
+  constructor MkScratch
+  cursor : BinCursor
 
 HasNames a => HasNames (List a) where
   full c ns = full_aux c [] ns
@@ -90,7 +104,7 @@ HasNames (Name, Name, Bool) where
   full c (n1, n2, b) = pure (!(full c n1), !(full c n2), b)
   resolved c (n1, n2, b) = pure (!(resolved c n1), !(resolved c n2), b)
 
-HasNames e => HasNames (TTCFile e) where
+HasNames e => HasNames (TTCFile ctx e) where
   full gam (MkTTCFile version totalReq
                       context
                       autoHints typeHints
@@ -167,14 +181,6 @@ HasNames e => HasNames (TTCFile e) where
                             !(resolved gam mn)
                             !(resolved gam mdl)
 
-||| A value written into a blob of its own, its identifiers numbered in the
-||| file's table.
-encodeBlob : TTC a => {auto sp : Ref Spelt Spelling} -> a -> Core Binary
-encodeBlob x
-    = do b <- initBinaryS 1024
-         toBuf x
-         get Bin
-
 ||| Reads with the session's table of identifiers, in which a file's table
 ||| of identifiers is interned as it is read.
 withIdents : {auto c : Ref Ctxt Defs} ->
@@ -187,22 +193,22 @@ withIdents k
 ||| read by their numbers in the file's tables.
 decodeBlob : TTC a => FileTables -> Binary -> Core a
 decodeBlob tables blob
-    = do b <- newRef Bin blob
+    = do b <- openBinary blob
          fromBuf {ids = tables}
 
 ||| What a TTC file opens with, which a reader reads before the file's
 ||| tables: the format, its version and the totality the module asked for,
 ||| none of which holds an identifier, a name or a location.
-writeTTCHead : {auto b : Ref Bin Binary} -> TotalReq -> Core ()
+writeTTCHead : {auto b : BinCursor} -> TotalReq -> Core ()
 writeTTCHead req
-    = do sp <- newRef Spelt noSpelling
+    = do sp <- emptySpelling
          putText "TT2"
          toBuf @{Wasteful} ttcVersion
          toBuf req
 
 ||| A TTC file's head, as `writeTTCHead` writes it, its version checked:
 ||| the totality the module asked for.
-readTTCHead : {auto b : Ref Bin Binary} -> (file : String) -> Core TotalReq
+readTTCHead : {auto b : BinCursor} -> (file : String) -> Core TotalReq
 readTTCHead file
     = do hdr <- getText
          when (hdr /= "TT2") $
@@ -211,30 +217,56 @@ readTTCHead file
          checkTTCVersion file ver ttcVersion
          fromBuf {ids = noFileTables}
 
+writeSavedDefs : {auto b : BinCursor} -> {auto sp : Spelling} ->
+                 Buffer -> List SavedDef -> Core ()
+writeSavedDefs src defs
+    = do toBuf (tailRecLength defs 0)
+         writeEach defs
+  where
+    tailRecLength : List SavedDef -> Int -> Int
+    tailRecLength [] n = n
+    tailRecLength (_ :: xs) n = tailRecLength xs (n + 1)
+
+    writeEach : List SavedDef -> Core ()
+    writeEach [] = pure ()
+    writeEach (MkSavedDef nm start len :: xs)
+        = do toBuf nm
+             toBuf len
+             appendSlice src start len
+             writeEach xs
+
 -- NOTE: TTC files are only compatible if the version number is the same,
 -- *and* the 'annot/extra' type are the same, or there are no holes/constraints
 -- What follows the file's tables, each identifier, name and location's
 -- locale its number in its table.
 writeTTCFile : (HasNames extra, TTC extra) =>
-               {auto c : Ref Ctxt Defs} -> {auto sp : Ref Spelt Spelling} ->
-               Ref Bin Binary -> TTCFile extra -> Core ()
-writeTTCFile b file_in
+               {auto c : Ref Ctxt Defs} -> {auto sp : Spelling} ->
+               BinCursor -> ScratchBuf -> TTCFile (List SavedDef) extra -> Core ()
+writeTTCFile b (MkScratch scratch) file_in
       = do file <- toFullNames file_in
-           toBuf (imported file)
-           toBuf (pragmaUses file)
-           toBuf (sourceSpelling file)
+           toBuf {b} (imported file)
+           toBuf {b} (pragmaUses file)
+           toBuf {b} (sourceSpelling file)
            -- The extra data is a blob of its own, so that a reader that
            -- does not know its type passes over it (`readDefinitions`).
-           toBuf !(encodeBlob (extraData file))
-           toBuf (context file)
-           toBuf (autoHints file)
-           toBuf (typeHints file)
-           toBuf (nextVar file)
-           toBuf (currentNS file)
-           toBuf (nestedNS file)
-           toBuf (pairnames file)
-           toBuf (rewritenames file)
-           toBuf (primnames file)
+           -- Appended into the shared scratch buffer so no extra blob buffer
+           -- is allocated.
+           exStart <- getLoc {b = scratch}
+           toBuf {b = scratch} (extraData file)
+           exEnd <- getLoc {b = scratch}
+           scratchBin <- freezeBinary scratch
+           let exLen = exEnd - exStart
+           toBuf {b} exLen
+           appendSlice {b} scratchBin.buf exStart exLen
+           writeSavedDefs {b} scratchBin.buf (context file)
+           toBuf {b} (autoHints file)
+           toBuf {b} (typeHints file)
+           toBuf {b} (nextVar file)
+           toBuf {b} (currentNS file)
+           toBuf {b} (nestedNS file)
+           toBuf {b} (pairnames file)
+           toBuf {b} (rewritenames file)
+           toBuf {b} (primnames file)
 
 ||| A module's file's tables, read where the file's head ends: its
 ||| identifiers, interned in the session's table, its names and its
@@ -242,19 +274,19 @@ writeTTCFile b file_in
 ||| over at every later read, which starts at the body as the session found
 ||| it.
 tablesOfWith : Ref Files ModuleFiles -> Ref Interned Idents ->
-               {auto b : Ref Bin Binary} ->
+               {auto b : BinCursor} ->
                ModuleNumber -> Core FileTables
 tablesOfWith files idents m
     = do Nothing <- lookup m.number . (.identified) <$> get Files @{files}
-           | Just known => do update Bin { loc := known.bodyAt }
+           | Just known => do setLoc (cast known.bodyAt)
                               pure known.tables
          spellings <- getSpellings {ids = idents}
          tables <- getTables spellings
-         at <- (.loc) <$> get Bin
-         update Files @{files} { identified $= insert m.number (MkIdentifiedFile tables at) }
+         at <- getLoc
+         update Files @{files} { identified $= insert m.number (MkIdentifiedFile tables (cast at)) }
          pure tables
 
-tablesOf : {auto c : Ref Ctxt Defs} -> {auto b : Ref Bin Binary} ->
+tablesOf : {auto c : Ref Ctxt Defs} -> {auto b : BinCursor} ->
            ModuleNumber -> Core FileTables
 tablesOf m
     = do defs <- get Ctxt
@@ -263,13 +295,13 @@ tablesOf m
 readTTCFileWithIds : Ref Files ModuleFiles -> Ref Interned Idents ->
                      (readExtra : FileTables -> Binary -> Core extra) ->
                      Bool -> ModuleNumber -> String -> Maybe (Namespace) ->
-                     Ref Bin Binary -> Core (FileTables, TTCFile extra)
+                     BinCursor -> Core (FileTables, TTCFile (List (Name, Binary)) extra)
 readTTCFileWithIds files idents readExtra readall m file as b
       = do totalReq <- readTTCHead file
            tables <- tablesOfWith files idents m
            (tables,) <$> readBody tables totalReq
   where
-    readBody : (ids : FileTables) -> TotalReq -> Core (TTCFile extra)
+    readBody : (ids : FileTables) -> TotalReq -> Core (TTCFile (List (Name, Binary)) extra)
     readBody ids totalReq = do
            imp <- fromBuf
            uses <- fromBuf
@@ -304,7 +336,7 @@ readTTCFileWithIds files idents readExtra readall m file as b
 readTTCFileWith : {auto c : Ref Ctxt Defs} ->
                   (readExtra : FileTables -> Binary -> Core extra) ->
                   Bool -> ModuleNumber -> String -> Maybe (Namespace) ->
-                  Ref Bin Binary -> Core (FileTables, TTCFile extra)
+                  BinCursor -> Core (FileTables, TTCFile (List (Name, Binary)) extra)
 readTTCFileWith readExtra readall m file as b
       = do defs <- get Ctxt
            readTTCFileWithIds defs.files defs.gamma.idents readExtra readall m file as b
@@ -313,7 +345,7 @@ readTTCFileWith readExtra readall m file as b
 readTTCFile : TTC extra =>
               {auto c : Ref Ctxt Defs} ->
               Bool -> ModuleNumber -> String -> Maybe (Namespace) ->
-              Ref Bin Binary -> Core (FileTables, TTCFile extra)
+              BinCursor -> Core (FileTables, TTCFile (List (Name, Binary)) extra)
 readTTCFile = readTTCFileWith decodeBlob
 
 %prefix_record_projections off
@@ -341,7 +373,7 @@ readDefinitionsWith files idents checked
     = do let fname = checked.path
          Right buffer <- coreLift $ readFromFile fname
                | Left err => throw (InternalError (fname ++ ": " ++ show err))
-         bin <- newRef Bin buffer
+         bin <- openBinary buffer
          (tables, ttc) <- readTTCFileWithIds files idents (\_, _ => pure ()) True checked.numbered fname Nothing bin
          pure (MkModuleFile tables (imported ttc) (pragmaUses ttc) (context ttc))
 
@@ -363,7 +395,7 @@ readKeptSource : {auto c : Ref Ctxt Defs} -> ModuleIdent -> (fname : String) ->
 readKeptSource m fname
     = do Right buffer <- coreLift $ readFromFile fname
                | Left err => throw (InternalError (fname ++ ": " ++ show err))
-         bin <- newRef Bin buffer
+         bin <- openBinary buffer
          ignore $ readTTCHead fname
          ids <- tablesOf !(moduleNumber (!(get Ctxt)).files m)
          ignore $ the (Core (List Import)) fromBuf
@@ -372,21 +404,23 @@ readKeptSource m fname
          pure (uses, spelling)
 
 -- Pull out the list of GlobalDefs that we want to save, each written by
--- its full name (`writeGlobal`).
-getSaveDefs : {auto sp : Ref Spelt Spelling} ->
-              List Name -> List (Name, Binary) -> Defs ->
-              Core (List (Name, Binary))
-getSaveDefs [] acc _ = pure acc
-getSaveDefs (n :: ns) acc defs
+-- its full name (`writeGlobal`) sequentially into one shared growable
+-- buffer, recording its slice `(name, start, len)`.
+getSaveDefs : {auto sp : Spelling} ->
+              (scratch : BinCursor) ->
+              List Name -> List SavedDef -> Defs ->
+              Core (List SavedDef)
+getSaveDefs _ [] acc _ = pure acc
+getSaveDefs scratch (n :: ns) acc defs
     = do Just gdef <- lookupCtxtExact n (gamma defs)
-              | Nothing => getSaveDefs ns acc defs -- 'n' really should exist though!
+              | Nothing => getSaveDefs scratch ns acc defs -- 'n' really should exist though!
          -- No need to save builtins
          case definition gdef of
-              Builtin _ => getSaveDefs ns acc defs
-              _ => do bin <- initBinaryS 16384
-                      writeGlobal (gamma defs) gdef
-                      b <- get Bin
-                      getSaveDefs ns ((fullname gdef, b) :: acc) defs
+              Builtin _ => getSaveDefs scratch ns acc defs
+              _ => do start <- getLoc {b = scratch}
+                      writeGlobal {b = scratch} (gamma defs) gdef
+                      end <- getLoc {b = scratch}
+                      getSaveDefs scratch ns (MkSavedDef (fullname gdef) start (end - start) :: acc) defs
 
 -- Mark for saving every metavariable a definition marked for saving refers
 -- to, in its type or its case trees, and those their solutions refer to.
@@ -433,12 +467,14 @@ writeToTTC extradata sourceFileName m ttcFileName
          -- the file's fields hold is numbered in the file's tables as it is
          -- written; the tables are written ahead of them, after the file's
          -- head.
-         sp <- newRef Spelt noSpelling
-         gdefs <- getSaveDefs (savedNames defs) [] defs
+         sp <- initSpelling
+         scratch <- initBinaryS 65536
+         gdefs <- getSaveDefs scratch (savedNames defs) [] defs
          totalReq <- getDefaultTotalityOption
          log "ttc.write" 5 $ "Writing " ++ ttcFileName
-         body <- initBinary
-         writeTTCFile body
+         scratchUsed <- getLoc {b = scratch}
+         body <- initBinaryS (scratchUsed + 32768)
+         writeTTCFile body (MkScratch scratch)
                    (MkTTCFile ttcVersion totalReq
                               gdefs
                               (saveAutoHints defs)
@@ -454,13 +490,13 @@ writeToTTC extradata sourceFileName m ttcFileName
                               (primnames (options defs))
                               extradata)
 
-         written <- get Bin {ref = body}
+         written <- freezeBinary body
          -- The tables of names and locales number the identifiers they
          -- hold, so they are written before the table of identifiers is.
-         tables <- initBinary
-         putTables {b = tables} !(get Spelt)
-         spelt <- get Spelt
-         ttc <- assembled totalReq spelt !(get Bin {ref = tables}) written
+         tables <- initBinaryS 16384
+         putTables {b = tables} sp
+         tablesBin <- freezeBinary tables
+         ttc <- assembled totalReq sp tablesBin written
          Right ok <- coreLift $ writeToFile ttcFileName ttc
                | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
          -- The module's file is new: what the session found of the one it replaces goes.
@@ -469,12 +505,12 @@ writeToTTC extradata sourceFileName m ttcFileName
   where
     assembled : TotalReq -> Spelling -> (tables, written : Binary) -> Core Binary
     assembled req spelt tables written
-        = do b <- initBinaryS (cast (used tables + used written) + 65536)
+        = do b <- initBinaryS (used tables + used written + 65536)
              writeTTCHead req
              putSpellings spelt
              appendRaw tables
              appendRaw written
-             get Bin
+             freezeBinary b
 
 addGlobalDef : {auto c : Ref Ctxt Defs} ->
                (modns : ModuleIdent) -> ModuleNumber -> FileTables ->
@@ -563,7 +599,7 @@ readTTCAs nestedns loc loading@(MkLoaded fname _ modNS modNo reexp importAs)
 
          Right buffer <- coreLift $ readFromFile fname
                | Left err => throw (InternalError (fname ++ ": " ++ show err))
-         bin <- newRef Bin buffer -- for reading the file into
+         bin <- openBinary buffer -- for reading the file into
          let as = if importAs == miAsNamespace modNS
                      then Nothing
                      else Just importAs
@@ -639,6 +675,6 @@ readTotalReq : {auto c : Ref Ctxt Defs} ->
 readTotalReq fileName
     = do Right buffer <- coreLift $ readFromFile fileName
             | Left err => pure Nothing
-         b <- newRef Bin buffer
+         b <- openBinary buffer
          catch (Just <$> readTTCHead fileName)
                (\err => pure Nothing)

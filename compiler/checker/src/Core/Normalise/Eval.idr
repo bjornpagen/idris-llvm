@@ -11,9 +11,12 @@ import Core.Primitives
 import Core.TT.Stored
 import Core.Value
 
+import Array
 import Data.DPair
 import Data.List.Quantifiers
+import Data.So
 import Data.Vect
+import Libraries.Data.List.SizeOf
 
 -- The evaluator runs whatever a term computes, and Idris's theory is not
 -- strongly normalising, so it is covering.
@@ -49,7 +52,7 @@ toClosure opts env tm = MkClosure Whole opts LocalEnv.empty env tm
 ||| closure's evaluation, which is its own, and a definition's leaf use.
 evalRun : {auto c : Ref Ctxt Defs} ->
           {free, vars : _} -> {0 ext : Scope} ->
-          (defs : Defs) -> (opts : Evaluation) -> (src : Source) -> (0 o : Outer free ext) ->
+          (defs : Defs) -> (opts : Evaluation) -> (src : Source) -> (o : Outer free ext) ->
           (env : Env Term free) -> (locs : LocalEnv free vars) ->
           (tm : Term (vars ++ ext)) -> (stk : Stack free) ->
           {0 r : NF free -> Type} ->
@@ -274,7 +277,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
   mutual
     eval : {auto c : Ref Ctxt Defs} ->
            {free, vars : _} -> {0 ext : Scope} ->
-           (0 o : Outer free ext) ->
+           (o : Outer free ext) ->
            (env : Env Term free) -> (locs : LocalEnv free vars) ->
            (tm : Term (vars ++ ext)) -> (stk : Stack free) ->
            {0 r : NF free -> Type} ->
@@ -290,7 +293,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
     eval o env locs (Meta fc name idx args) stk lift
         = evalMeta env fc name idx (metaArgs o topopts locs env args) stk (\y => lift (EMeta y))
     eval o env locs (Bind fc x (Lam lfc r p ty) scope) (thunk :: stk) lift
-        = eval o env (snd thunk :: locs) scope stk (\y => lift (ELam y))
+        = eval o env (ConsL (snd thunk) locs) scope stk (\y => lift (ELam y))
     eval o env locs (Bind fc x b@(Lam {}) scope) [] lift
         = pure (Element (NBind fc x (map (mkClosure o topopts locs env) b) (Evaluating o topopts env locs scope []))
                         (lift (EBinder FloatingLam)))
@@ -300,7 +303,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
       _ | Shares = pure (Element (NBind fc x (map (mkClosure o topopts locs env) (Let lfc r val ty))
                                    (Sharing o topopts env locs (mkClosure o topopts locs env val) scope stk))
                                  (lift (ELetShared handling)))
-      _ | PutsIn = eval o env (mkClosure o topopts locs env val :: locs) scope stk (\y => lift (ELetPutIn handling y))
+      _ | PutsIn = eval o env (ConsL (mkClosure o topopts locs env val) locs) scope stk (\y => lift (ELetPutIn handling y))
     eval o env locs (Bind fc x b@(Pi {}) scope) stk lift
         = pure (Element (NBind fc x (map (mkClosure o topopts locs env) b) (Evaluating o topopts env locs scope stk))
                         (lift (EBinder FloatingPi)))
@@ -331,7 +334,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
              Element tm' ro <- opened tm0
              case forcedView tm' of
                IsADelay _ _ _ arg =>
-                 eval o env (arg :: locs) (Local {name = knownUN Kfvar} fc Nothing _ First) stk (\y => lift (EForced rtm ro y))
+                 eval o env (ConsL arg locs) (Local {name = knownUN Kfvar} fc Nothing _ First) stk (\y => lift (EForced rtm ro y))
                NotADelay notDelay => pure (Element (NForce fc r tm' stk) (lift (EForceStuck rtm ro notDelay)))
     eval o env locs (PrimVal fc c) stk lift = pure (Element (NPrimVal fc c) (lift EPrimVal))
     eval o env locs (Erased fc Placeholder) stk lift = pure (Element (NErased fc Placeholder) (lift EPlaceholder))
@@ -404,7 +407,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
              Element tm' ro <- opened tm0
              case forcedView tm' of
                IsADelay _ _ _ arg =>
-                 eval Whole env [arg] (Local {name = knownUN Kfvar} fc Nothing _ First) stk (\y => lift (AForced rtm ro y))
+                 eval Whole env (ConsL arg EmptyL) (Local {name = knownUN Kfvar} fc Nothing _ First) stk (\y => lift (AForced rtm ro y))
                NotADelay notDelay => pure (Element (NForce fc r tm' (args ++ stk)) (lift (AForceStuck rtm ro notDelay)))
     applyToStack env nf@(NPrimVal {}) _ lift = pure (Element nf (lift APrimVal))
     applyToStack env (NErased fc Placeholder) stk lift = pure (Element (NErased fc Placeholder) (lift APlaceholder))
@@ -436,7 +439,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
 
     evalLocal : {auto c : Ref Ctxt Defs} ->
                 {free, vars : _} -> {0 ext : Scope} ->
-                (0 o : Outer free ext) ->
+                (o : Outer free ext) ->
                 (env : Env Term free) ->
                 (fc : FC) -> (mrig : Maybe Bool) ->
                 (idx : Nat) -> (0 p : IsVar nm idx (vars ++ ext)) ->
@@ -446,14 +449,17 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
                 (0 lift : {v : NF free} -> LocalRuns src defs topopts o env fc mrig idx p stk locs v -> r v) ->
                 Core (Subset (NF free) r)
     -- One of the free variables: itself, unless the evaluation unfolds the
-    -- `let` it is bound to (`outerLet`), where a local known not to be a
-    -- `let` is not looked up.
-    evalLocal o env fc mrig idx prf stk [] lift with (outerLet topopts.running mrig (getBinder (outerVar o prf) env)) proof bound
-      _ | Just val = eval Whole env LocalEnv.empty val stk (\y => lift (LOuterLet bound y))
-      _ | Nothing = pure (Element (NApp fc (NLocal mrig idx (outerVar o prf)) stk) (lift (LOuter bound)))
-    evalLocal o env fc mrig Z First stk (x :: locs) lift
+    -- `let` it is bound to (`outerLetTail`), evaluated directly in its defining
+    -- tail scope via `Outer.Tail` with zero `weakenNs` AST copy.
+    evalLocal o env fc mrig idx prf stk EmptyL lift with (outerLetTail topopts.running mrig (outerVar o prf) env) proof bound
+      _ | IsOuterLet o' val = eval o' env LocalEnv.empty val stk (\y => lift (LOuterLet bound y))
+      _ | NoOuterLet = pure (Element (NApp fc (NLocal mrig (outerIdx o idx) (outerVar o prf)) stk) (lift (LOuter bound)))
+    evalLocal o env fc mrig idx prf stk (FrameL len hl vec) lift with (choose (idx < len)) proof inFrame
+      _ | Left lt = evalLocClosure stk (index1 vec (natToFinLt idx @{lt})) (\y => lift (LFrame inFrame y))
+      _ | Right ge = evalLocal o env fc mrig (minus idx len) (dropFrameIsVar hl ge prf) stk EmptyL (\y => lift (LPastFrame inFrame y))
+    evalLocal o env fc mrig Z First stk (ConsL x locs) lift
         = evalLocClosure stk x (\y => lift (LHere y))
-    evalLocal o env fc mrig (S idx) (Later p) stk (_ :: locs) lift
+    evalLocal o env fc mrig (S idx) (Later p) stk (ConsL _ locs) lift
         = evalLocal o env fc mrig idx p stk locs (\y => lift (LThere y))
 
     evalMeta : {auto c : Ref Ctxt Defs} ->
@@ -502,7 +508,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
       _ | Subtree sc = do Element w run <- evalTree env loc opts fc stk sc
                           pure (Element (Matched w) (ViaSubtree view run))
       _ | DelayParts {tyn} {argn} ty arg sc
-          = do Element w run <- evalTree env (ty :: arg :: loc) opts fc stk sc
+          = do Element w run <- evalTree env (ConsL ty (ConsL arg loc)) opts fc stk sc
                pure (Element (Matched (outerWalked [tyn, argn] w)) (ViaDelay view run))
       _ | Misses = pure (Element Missed (ViaMiss view))
       _ | Stuck = pure (Element (Matched (StuckWith (rebase asked (blockerOf env val)) loc)) (ViaStuck view))
@@ -672,12 +678,12 @@ closureRun defs src (MkSharedClosure _ val)
          pure (Element v (CShared rv))
 
 scopeRun defs src (Evaluating o opts env locs scope stk) arg
-    = eval defs opts src o env (arg :: locs) scope stk (\y => SEvaluating y)
+    = eval defs opts src o env (ConsL arg locs) scope stk (\y => SEvaluating y)
 scopeRun defs src (Applied defs' opts env sc stk) arg
     = do Element v' run <- scopeRun defs src sc arg
          applyToStack defs' opts src env v' stk (\y => SApplied run y)
 scopeRun defs src (Sharing o opts env locs val scope stk) arg
-    = eval defs opts src o env (MkSharedClosure arg val :: locs) scope stk (\y => SSharing y)
+    = eval defs opts src o env (ConsL (MkSharedClosure arg val) locs) scope stk (\y => SSharing y)
 
 -- A definition the live context holds that the run walks, applied to a
 -- stack (`DefRuns`): a function on naturals computed on its operands'
@@ -835,6 +841,20 @@ gnf env tm
              (\c => do defs <- get Ctxt
                        nf defs env tm)
 
+||| A binder's unweakened term in a defining tail scope `tail` (`pref ++ tail = vars`),
+||| evaluated directly in `env` via `Outer.Tail` without copying its AST;
+||| `weakenNs` runs only if `getTerm` is forced.
+export
+gnfTail : {0 pref, tail : Scope} -> {vars : Scope} ->
+          (0 same : pref ++ tail = vars) ->
+          (shift : SizeOf pref) ->
+          Env Term vars -> Term tail -> Glued vars
+gnfTail same shift env tm
+    = MkGlue True
+             (pure (rewrite sym same in weakenNs shift tm))
+             (\c => do defs <- get Ctxt
+                       (.fst) <$> eval defs defaultOpts Live (Tail shift same) env LocalEnv.empty tm [] id)
+
 ||| A closed term evaluated in an outer scope without copying its AST into
 ||| that scope (`Leaf` leaves the outer environment out of the term's scope).
 export
@@ -876,9 +896,9 @@ nfClosedWith defs env args tm = go LocalEnv.empty args tm
     go locs [] sc
         = (.fst) <$> eval defs defaultOpts Live Leaf env locs (ownScope sc) [] id
     go locs (a :: as) (Bind _ x (Pi {}) sc)
-        = go (toClosure defaultOpts env a :: locs) as sc
+        = go (ConsL (toClosure defaultOpts env a) locs) as sc
     go locs as (Bind _ x (Let _ _ val _) sc)
-        = go (mkClosure Leaf defaultOpts locs env (ownScope val) :: locs) as sc
+        = go (ConsL (mkClosure Leaf defaultOpts locs env (ownScope val)) locs) as sc
     go locs _ sc
         = (.fst) <$> eval defs defaultOpts Live Leaf env locs (ownScope sc) [] id
 

@@ -2747,6 +2747,53 @@ public export
 fromOrdinal : Int -> Maybe Known
 fromOrdinal i = if i < 0 then Nothing else (\f => fromOrdinalTable !! [<f]) <$> checkIndex 677 (integerToNat (cast i))
 
+||| 256-entry byte classification table: 1 iff the byte is an operator character.
+public export
+opByteTable : Vector 256 Bits8
+opByteTable = fromList
+  [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  , 0, 1, 0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1
+  , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1
+  , 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0
+  , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0
+  , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  , 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  ]
+
+||| Whether an ASCII byte is one an operator is spelled of (O(1), zero allocation).
+public export
+isOpByte : Bits8 -> Bool
+isOpByte 58 = True
+isOpByte 33 = True
+isOpByte 35 = True
+isOpByte 36 = True
+isOpByte 37 = True
+isOpByte 38 = True
+isOpByte 42 = True
+isOpByte 43 = True
+isOpByte 46 = True
+isOpByte 47 = True
+isOpByte 60 = True
+isOpByte 61 = True
+isOpByte 62 = True
+isOpByte 63 = True
+isOpByte 64 = True
+isOpByte 92 = True
+isOpByte 94 = True
+isOpByte 124 = True
+isOpByte 45 = True
+isOpByte 126 = True
+isOpByte _ = False
+
 ||| The class the first character of an identifier's text gives it.
 public export
 data IdentClass
@@ -2785,7 +2832,7 @@ DecEq IdentClass where
 ||| Whether a character is one an operator is spelled of.
 public export
 isOpChar : Char -> Bool
-isOpChar c = elem c (unpack ":!#$%&*+./<=>?@\\^|-~")
+isOpChar c = let o = ord c in o >= 0 && o < 256 && isOpByte (cast o)
 
 ||| The class a text whose first character is this one has.
 public export

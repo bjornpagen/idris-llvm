@@ -192,12 +192,10 @@ mutual
            RigCount -> Env Term vars -> Term vars ->
            Core (Term vars, Glued vars, Usage vars)
   lcheck {vars} rig env (Local {name} fc x idx prf)
-      = let b = getBinder prf env
-            rigb = multiplicity b
-            ty = binderType b in
-            do log "quantity" 15 "lcheck Local"
-               rigSafe rigb rig
-               pure (Local fc x idx prf, gnf env ty, used rig)
+      = do log "quantity" 15 "lcheck Local"
+           let MkBinderTail same shift b _ = getBinderTail prf env
+           rigSafe (multiplicity b) rig
+           pure (Local fc x idx prf, gnfTail same shift env (binderType b), used rig)
     where
       rigSafe : RigCount -> RigCount -> Core ()
       rigSafe l r = when (l < r)

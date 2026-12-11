@@ -2,64 +2,165 @@
 -- Copyright (c) 2020 Edwin Brady
 module Libraries.Data.NatSet
 
+import Array
 import Data.Bits
+import Data.DPair
+import Data.Nat
+import Data.So
+import Decidable.Equality
+import Linear.Notation
 
 %default total
 
-||| A finite set of naturals, as the bits of 64-bit words, the lowest
-||| positions first: `64 * k + b` is in the set when bit `b` of word `k` is
-||| set. A word has no sign, so no set is negative, and every walk over a
-||| set's positions is a walk over its words, each of a fixed size, where an
-||| integer would be halved until it reached zero, which a negative one never
-||| does. The last word is never zero, so the empty set is `[]` and each set
-||| has one representation: every operation builds its words through `word`.
+||| A finite set of naturals: a single 64-bit word when all members lie below
+||| 64 (`Small`, with `Small 0` the empty set), or a flat word vector of length
+||| at least 2 (`Wide`) whose last word is non-zero. Every set therefore has a
+||| single canonical representation, and small sets perform zero heap
+||| allocations and zero arbitrary-precision arithmetic.
 export
-NatSet : Type
-NatSet = List Bits64
-
--- A word before the words above it, dropped where it is zero and nothing is
--- above it, so that the last word is never zero.
-word : Bits64 -> List Bits64 -> List Bits64
-word 0 [] = []
-word w ws = w :: ws
-
--- A position as the words below its own and its bit in that word: the
--- position's binary digits above the sixth count the words, the six below
--- name the bit.
-place : Nat -> (Nat, Bits64)
-place n = let i = natToInteger n in
-              (integerToNat (shiftR i 6), cast (i .&. 63))
+data NatSet : Type where
+  Small : Bits64 -> NatSet
+  Wide  : (len : Nat) -> (0 _ : LTE 2 len) -> Vector len Bits64 -> NatSet
 
 -- The word with only bit `b` set, for `b` below 64.
+%inline
 bitAt : Bits64 -> Bits64
 bitAt b = prim__shl_Bits64 1 b
 
--- The lowest word, zero where there is none.
-lowest : List Bits64 -> Bits64
-lowest [] = 0
-lowest (w :: _) = w
+-- Fast 64-bit SWAR population count without dictionary dispatch.
+%inline
+popCount64 : Bits64 -> Nat
+popCount64 x0 =
+  let x1 = (x0 .&. 0x5555555555555555) + (prim__shr_Bits64 x0 1 .&. 0x5555555555555555)
+      x2 = (x1 .&. 0x3333333333333333) + (prim__shr_Bits64 x1 2 .&. 0x3333333333333333)
+      x3 = (x2 + prim__shr_Bits64 x2 4) .&. 0x0F0F0F0F0F0F0F0F
+      x4 = prim__shr_Bits64 (x3 * 0x0101010101010101) 56
+  in cast x4
 
--- `n` copies of a word below the words given.
-copies : Nat -> Bits64 -> List Bits64 -> List Bits64
-copies Z _ ws = ws
-copies (S k) w ws = w :: copies k w ws
+-- Erased arithmetic helpers: zero run-time cost.
+0 notLtToLte : (a, b : Nat) -> So (not (a < b)) -> LTE b a
+notLtToLte _     Z     _   = LTEZero
+notLtToLte Z     (S _) prf = absurd prf
+notLtToLte (S a) (S b) prf = LTESucc (notLtToLte a b prf)
+
+0 ge2ToPos : LTE 2 n -> LT 0 n
+ge2ToPos = lteSuccLeft
+
+0 predLtOfGe2 : (n : Nat) -> LTE 2 n -> LT (pred n) n
+predLtOfGe2 (S (S _)) _ = reflexive
+
+0 lteAddLeft : (a, b : Nat) -> LTE b (a + b)
+lteAddLeft a b = replace {p = LTE b} (plusCommutative b a) (lteAddRight b)
+
+pairVec : Bits64 -> Bits64 -> Vector 2 Bits64
+pairVec w0 w1 = unrestricted $ LArray.withArray [<2] w0 $ \arr =>
+  LArray.freeze (LArray.write1 arr (FS FZ) w1)
+
+-- Copy `left` words from `src[si..]` into `dst[di..]`.
+copyWords : Vector m Bits64 -> (si : Nat) -> (1 _ : LArray [<n] Bits64) -> (di, left : Nat) ->
+            (0 _ : LTE (si + left) m) -> (0 _ : LTE (di + left) n) -> LArray [<n] Bits64
+copyWords _ _ dst _ Z _ _ = dst
+copyWords src si dst di (S left) fm fn =
+  let 0 nextM = replace {p = \x => LTE x m} (sym (plusSuccRightSucc si left)) fm
+      0 nextN = replace {p = \x => LTE x n} (sym (plusSuccRightSucc di left)) fn
+      0 ltM   = transitive (lteAddRight (S si)) nextM
+      0 ltN   = transitive (lteAddRight (S di)) nextN
+      w       = index1 src (natToFinLT si {prf = ltM})
+  in copyWords src (S si) (LArray.write1 dst (natToFinLT di {prf = ltN}) w) (S di) left nextM nextN
+
+-- Return a fresh copy of `v` with slot `idx` overwritten by `w`.
+updateWord : (len : Nat) -> Vector len Bits64 -> Fin len -> Bits64 -> Vector len Bits64
+updateWord len v idx w = unrestricted $ LArray.withArray [<len] 0 $ \arr =>
+  LArray.freeze (LArray.write1 (copyWords v 0 arr 0 len reflexive reflexive) idx w)
+
+-- Highest index below `k` holding a non-zero word, if any.
+findLastNonZero : (v : Vector len Bits64) -> (k : Nat) -> (0 _ : LTE k len) ->
+                  Maybe (Subset Nat (\i => LT i len))
+findLastNonZero _ Z _ = Nothing
+findLastNonZero v (S j) fits =
+  if index1 v (natToFinLT j {prf = fits}) /= 0
+    then Just (Element j fits)
+    else findLastNonZero v j (lteSuccLeft fits)
+
+-- Canonicalize a word vector: trim trailing zero words and collapse widths < 2
+-- to `Small`, keeping `v` without copying when it is already canonical.
+normalize : (len : Nat) -> Vector len Bits64 -> NatSet
+normalize len v = case findLastNonZero v len reflexive of
+  Nothing => Small 0
+  Just (Element Z lt0) => Small (index1 v (natToFinLT 0 {prf = lt0}))
+  Just (Element (S hi) ltHi) =>
+    case decEq (S (S hi)) len of
+      Yes Refl => Wide (S (S hi)) (LTESucc (LTESucc LTEZero)) v
+      No _ =>
+        Wide (S (S hi)) (LTESucc (LTESucc LTEZero)) $
+          unrestricted $ LArray.withArray [<S (S hi)] 0 $ \arr =>
+            LArray.freeze (copyWords v 0 arr 0 (S (S hi)) ltHi reflexive)
+
+-- Shift `left` words from `src[si..]` up by `b` (`1 <= b <= 63`), writing to
+-- `dst[di..]` and carrying overflow bits into the next word.
+shiftUpCopy : (b : Bits64) -> Vector m Bits64 -> (si, left : Nat) ->
+              (1 _ : LArray [<n] Bits64) -> (di : Nat) -> (carry : Bits64) ->
+              (0 _ : LTE (si + left) m) -> (0 _ : LTE (di + left) n) -> LArray [<n] Bits64
+shiftUpCopy _ _ _ Z dst _ _ _ _ = dst
+shiftUpCopy b src si (S left) dst di carry fm fn =
+  let 0 nextM = replace {p = \x => LTE x m} (sym (plusSuccRightSucc si left)) fm
+      0 nextN = replace {p = \x => LTE x n} (sym (plusSuccRightSucc di left)) fn
+      0 ltM   = transitive (lteAddRight (S si)) nextM
+      0 ltN   = transitive (lteAddRight (S di)) nextN
+      w       = index1 src (natToFinLT si {prf = ltM})
+      out     = prim__or_Bits64 (prim__shl_Bits64 w b) carry
+      carry'  = prim__shr_Bits64 w (64 - b)
+  in shiftUpCopy b src (S si) left (LArray.write1 dst (natToFinLT di {prf = ltN}) out) (S di) carry' nextM nextN
+
+-- Combine `left` words pairwise with `op`, writing into `dst[done..]`.
+zipWords : (Bits64 -> Bits64 -> Bits64) -> Vector m1 Bits64 -> Vector m2 Bits64 ->
+           (1 _ : LArray [<n] Bits64) -> (done, left : Nat) ->
+           (0 _ : LTE (done + left) m1) -> (0 _ : LTE (done + left) m2) ->
+           (0 _ : LTE (done + left) n) -> LArray [<n] Bits64
+zipWords _ _ _ dst _ Z _ _ _ = dst
+zipWords op v1 v2 dst done (S left) f1 f2 fn =
+  let 0 n1  = replace {p = \x => LTE x m1} (sym (plusSuccRightSucc done left)) f1
+      0 n2  = replace {p = \x => LTE x m2} (sym (plusSuccRightSucc done left)) f2
+      0 nn  = replace {p = \x => LTE x n}  (sym (plusSuccRightSucc done left)) fn
+      0 lt1 = transitive (lteAddRight (S done)) n1
+      0 lt2 = transitive (lteAddRight (S done)) n2
+      0 ltn = transitive (lteAddRight (S done)) nn
+      w     = op (index1 v1 (natToFinLT done {prf = lt1}))
+                 (index1 v2 (natToFinLT done {prf = lt2}))
+  in zipWords op v1 v2 (LArray.write1 dst (natToFinLT done {prf = ltn}) w) (S done) left n1 n2 nn
 
 export %inline
 empty : NatSet
-empty = []
+empty = Small 0
 
 export
 elem : Nat -> NatSet -> Bool
-elem n ns = let (q, b) = place n in go q (bitAt b) ns
-  where
-    go : Nat -> Bits64 -> List Bits64 -> Bool
-    go _ _ [] = False
-    go Z m (w :: _) = (w .&. m) /= 0
-    go (S q) m (_ :: ws) = go q m ws
+elem n (Small w) =
+  let k : Int = cast n in
+  if prim__shr_Int k 6 == 0
+    then (w .&. bitAt (cast (prim__and_Int k 63))) /= 0
+    else False
+elem n (Wide len _ v) =
+  let k : Int = cast n
+      q : Int = prim__shr_Int k 6
+      b : Bits64 = cast (prim__and_Int k 63) in
+  if q < 0
+    then False
+    else case checkIndex len (cast q) of
+           Nothing => False
+           Just i  => (index1 v i .&. bitAt b) /= 0
 
 export
 drop : NatSet -> List a -> List a
-drop [] xs = xs
+drop (Small w) xs = goSmall w xs
+  where
+    goSmall : Bits64 -> List a -> List a
+    goSmall 0 xs = xs
+    goSmall _ [] = []
+    goSmall bits (x :: xs) =
+      if (bits .&. 1) /= 0
+        then goSmall (prim__shr_Bits64 bits 1) xs
+        else x :: goSmall (prim__shr_Bits64 bits 1) xs
 drop ds xs = go 0 xs
   where
     go : Nat -> List a -> List a
@@ -73,7 +174,16 @@ drop ds xs = go 0 xs
 -- `drop` would need is no finite set.
 export
 take : NatSet -> List a -> List a
-take ds = go 0
+take (Small w) xs = goSmall w xs
+  where
+    goSmall : Bits64 -> List a -> List a
+    goSmall 0 _ = []
+    goSmall _ [] = []
+    goSmall bits (x :: xs) =
+      if (bits .&. 1) /= 0
+        then x :: goSmall (prim__shr_Bits64 bits 1) xs
+        else goSmall (prim__shr_Bits64 bits 1) xs
+take ds xs = go 0 xs
   where
     go : Nat -> List a -> List a
     go _ [] = []
@@ -82,67 +192,130 @@ take ds = go 0
              then x :: go (S i) xs
              else go (S i) xs
 
-export
+export %inline
 isEmpty : NatSet -> Bool
-isEmpty [] = True
-isEmpty _ = False
+isEmpty (Small w) = w == 0
+isEmpty (Wide _ _ _) = False
 
 export
 size : NatSet -> Nat
-size = foldl (\n, w => n + popCount w) 0
+size (Small w) = popCount64 w
+size (Wide len _ v) = sumWords v len reflexive 0
+  where
+    sumWords : Vector len Bits64 -> (k : Nat) -> (0 _ : LTE k len) -> Nat -> Nat
+    sumWords _ Z _ acc = acc
+    sumWords v (S j) fits acc =
+      sumWords v j (lteSuccLeft fits) (acc + popCount64 (index1 v (natToFinLT j {prf = fits})))
 
--- The bit is set, so the word it is or-ed into is not zero, and a set's
--- last word stays non-zero; zero words are added below it where the set
--- has none.
 export
 insert : Nat -> NatSet -> NatSet
-insert n ns = let (q, b) = place n in go q (bitAt b) ns
-  where
-    go : Nat -> Bits64 -> List Bits64 -> List Bits64
-    go Z m [] = [m]
-    go Z m (w :: ws) = (w .|. m) :: ws
-    go (S q) m [] = 0 :: go q m []
-    go (S q) m (w :: ws) = w :: go q m ws
+insert n (Small w) =
+  let k : Int = cast n
+      q : Int = prim__shr_Int k 6
+      m : Bits64 = bitAt (cast (prim__and_Int k 63)) in
+  if q == 0
+    then Small (w .|. m)
+    else case cast {to = Nat} q of
+           Z    => Small (w .|. m)
+           S qm =>
+             Wide (S (S qm)) (LTESucc (LTESucc LTEZero)) $
+               unrestricted $ LArray.withArray [<S (S qm)] 0 $ \arr =>
+                 let arr1 = if w == 0 then arr else LArray.write1 arr FZ w
+                     arr2 = LArray.write1 arr1 (natToFinLT (S qm) {prf = reflexive}) m
+                 in LArray.freeze arr2
+insert n ns@(Wide len ge2 v) =
+  let k : Int = cast n
+      q : Int = prim__shr_Int k 6
+      m : Bits64 = bitAt (cast (prim__and_Int k 63)) in
+  if q < 0
+    then ns
+    else let qNat : Nat = cast q in
+         case choose (qNat < len) of
+           Left below =>
+             let i  = natToFinLt qNat @{below}
+                 w  = index1 v i
+                 w' = w .|. m
+             in if w == w'
+                  then ns
+                  else Wide len ge2 (updateWord len v i w')
+           Right notBelow =>
+             let 0 lenLeQ   : LTE len qNat     = notLtToLte qNat len notBelow
+                 0 ge2New   : LTE 2 (S qNat)   = transitive ge2 (lteSuccRight lenLeQ)
+                 0 lenLeNew : LTE len (S qNat) = lteSuccRight lenLeQ
+             in Wide (S qNat) ge2New $
+                  unrestricted $ LArray.withArray [<S qNat] 0 $ \arr =>
+                    let arr1 = copyWords v 0 arr 0 len reflexive lenLeNew
+                        arr2 = LArray.write1 arr1 (natToFinLT qNat {prf = reflexive}) m
+                    in LArray.freeze arr2
 
 export
 delete : Nat -> NatSet -> NatSet
-delete n ns = let (q, b) = place n in go q (complement (bitAt b)) ns
-  where
-    go : Nat -> Bits64 -> List Bits64 -> List Bits64
-    go _ _ [] = []
-    go Z m (w :: ws) = word (w .&. m) ws
-    go (S q) m (w :: ws) = word w (go q m ws)
+delete n (Small w) =
+  let k : Int = cast n in
+  if prim__shr_Int k 6 == 0
+    then Small (w .&. complement (bitAt (cast (prim__and_Int k 63))))
+    else Small w
+delete n ns@(Wide len ge2 v) =
+  let k : Int = cast n
+      q : Int = prim__shr_Int k 6
+      m : Bits64 = bitAt (cast (prim__and_Int k 63)) in
+  if q < 0
+    then ns
+    else let qNat : Nat = cast q in
+         case choose (qNat < len) of
+           Right _ => ns
+           Left below =>
+             let i  = natToFinLt qNat @{below}
+                 w  = index1 v i
+                 w' = w .&. complement m
+             in if w == w'
+                  then ns
+                  else let v' = updateWord len v i w' in
+                       if S qNat == len && w' == 0
+                         then normalize len v'
+                         else Wide len ge2 v'
 
--- A word is read a bit at a time, at most its 64, and no further once the
--- bits left are zero.
+-- Read the set bits of a 64-bit word starting at bit position `pos`,
+-- prepending them in ascending order onto `rest`.
+wordBits : (left : Nat) -> (pos : Nat) -> Bits64 -> List Nat -> List Nat
+wordBits Z _ _ rest = rest
+wordBits (S k) pos w rest
+    = if w == 0
+         then rest
+         else let more = wordBits k (S pos) (prim__shr_Bits64 w 1) rest in
+                  if (w .&. 1) == 0 then more else pos :: more
+
 export
 toList : NatSet -> List Nat
-toList = go 0
+toList (Small w) = wordBits 64 0 w []
+toList (Wide len _ v) = walkDown v len reflexive []
   where
-    bits : (left : Nat) -> (pos : Nat) -> Bits64 -> List Nat -> List Nat
-    bits Z _ _ rest = rest
-    bits (S k) pos w rest
-        = if w == 0
-             then rest
-             else let more = bits k (S pos) (prim__shr_Bits64 w 1) rest in
-                      if (w .&. 1) == 0 then more else pos :: more
+    walkDown : Vector len Bits64 -> (k : Nat) -> (0 _ : LTE k len) -> List Nat -> List Nat
+    walkDown _ Z _ acc = acc
+    walkDown v (S j) fits acc =
+      let w = index1 v (natToFinLT j {prf = fits}) in
+      walkDown v j (lteSuccLeft fits) (wordBits 64 (j * 64) w acc)
 
-    go : Nat -> List Bits64 -> List Nat
-    go _ [] = []
-    go pos (w :: ws) = bits 64 pos w (go (pos + 64) ws)
-
--- Within this module a set is a list of words, which the Prelude's
--- `toList` would print, so the positions are named in full.
 export
 Show NatSet where
   show ns = show (NatSet.toList ns)
 
 export
-partition : NatSet -> List a -> (List a , List a)
-partition ps = go 0
+partition : NatSet -> List a -> (List a, List a)
+partition (Small w) xs = goSmall w xs
   where
-    go : Nat -> List a -> (List a , List a)
-    go i [] = ([], [])
+    goSmall : Bits64 -> List a -> (List a, List a)
+    goSmall 0 xs = ([], xs)
+    goSmall _ [] = ([], [])
+    goSmall bits (x :: xs) =
+      let xys = goSmall (prim__shr_Bits64 bits 1) xs in
+      if (bits .&. 1) /= 0
+        then mapFst (x ::) xys
+        else mapSnd (x ::) xys
+partition ps xs = go 0 xs
+  where
+    go : Nat -> List a -> (List a, List a)
+    go _ [] = ([], [])
     go i (x :: xs)
       = let xys = go (S i) xs in
         if NatSet.elem i ps
@@ -151,29 +324,103 @@ partition ps = go 0
 
 export
 intersection : NatSet -> NatSet -> NatSet
-intersection (x :: xs) (y :: ys) = word (x .&. y) (intersection xs ys)
-intersection _ _ = []
+intersection (Small x) (Small y) = Small (x .&. y)
+intersection (Small 0) _ = Small 0
+intersection _ (Small 0) = Small 0
+intersection (Small x) (Wide _ ge2 v) =
+  Small (x .&. index1 v (natToFinLT 0 {prf = ge2ToPos ge2}))
+intersection (Wide _ ge2 v) (Small y) =
+  Small (index1 v (natToFinLT 0 {prf = ge2ToPos ge2}) .&. y)
+intersection (Wide l1 _ v1) (Wide l2 _ v2) =
+  case choose (l1 < l2) of
+    Left below =>
+      let 0 l1LeL2 = lteSuccLeft (ltOpReflectsLT l1 l2 below) in
+      normalize l1 $ unrestricted $ LArray.withArray [<l1] 0 $ \arr =>
+        LArray.freeze (zipWords (.&.) v1 v2 arr 0 l1 reflexive l1LeL2 reflexive)
+    Right notBelow =>
+      let 0 l2LeL1 = notLtToLte l1 l2 notBelow in
+      normalize l2 $ unrestricted $ LArray.withArray [<l2] 0 $ \arr =>
+        LArray.freeze (zipWords (.&.) v1 v2 arr 0 l2 l2LeL1 reflexive reflexive)
 
--- The longer set's last word is its own, or both last words are or-ed, so
--- the last word stays non-zero.
+-- Union two `Wide` sets where `l1 <= l2`: the result has width `l2` and its
+-- last word is non-zero (either `v2`'s own or OR-ed with `v1`'s).
+unionWideLe : (l1, l2 : Nat) -> (0 _ : LTE l1 l2) -> (0 _ : LTE 2 l2) ->
+              Vector l1 Bits64 -> Vector l2 Bits64 -> NatSet
+unionWideLe l1 l2 le g2 v1 v2 =
+  let 0 fits2 : LTE (l1 + minus l2 l1) l2
+              = replace {p = \x => LTE x l2}
+                  (sym (trans (plusCommutative l1 (minus l2 l1)) (plusMinusLte l1 l2 le)))
+                  reflexive
+  in Wide l2 g2 $ unrestricted $ LArray.withArray [<l2] 0 $ \arr =>
+       let arr1 = zipWords (.|.) v1 v2 arr 0 l1 reflexive le le
+           arr2 = copyWords v2 l1 arr1 l1 (minus l2 l1) fits2 fits2
+       in LArray.freeze arr2
+
 export
 union : NatSet -> NatSet -> NatSet
-union [] ys = ys
-union xs [] = xs
-union (x :: xs) (y :: ys) = (x .|. y) :: union xs ys
+union (Small x) (Small y) = Small (x .|. y)
+union (Small 0) ys = ys
+union xs (Small 0) = xs
+union (Small x) ns@(Wide len ge2 v) =
+  let i0 = natToFinLT 0 {prf = ge2ToPos ge2}
+      w0 = index1 v i0
+      w' = w0 .|. x
+  in if w0 == w' then ns else Wide len ge2 (updateWord len v i0 w')
+union ns@(Wide len ge2 v) (Small y) =
+  let i0 = natToFinLT 0 {prf = ge2ToPos ge2}
+      w0 = index1 v i0
+      w' = w0 .|. y
+  in if w0 == w' then ns else Wide len ge2 (updateWord len v i0 w')
+union (Wide l1 g1 v1) (Wide l2 g2 v2) =
+  case choose (l1 < l2) of
+    Left below =>
+      unionWideLe l1 l2 (lteSuccLeft (ltOpReflectsLT l1 l2 below)) g2 v1 v2
+    Right notBelow =>
+      unionWideLe l2 l1 (notLtToLte l1 l2 notBelow) g1 v2 v1
 
 export
 intersectAll : List NatSet -> NatSet
-intersectAll [] = []
-intersectAll (x::xs) = foldr intersection x xs
+intersectAll [] = Small 0
+intersectAll (x :: xs) = go x xs
+  where
+    go : NatSet -> List NatSet -> NatSet
+    go (Small 0) _ = Small 0
+    go acc [] = acc
+    go acc (y :: ys) = go (intersection acc y) ys
 
 export
 allLessThan : Nat -> NatSet
-allLessThan n = let (q, b) = place n in copies q oneBits (word (bitAt b - 1) [])
+allLessThan n =
+  let k : Int = cast n
+      q : Int = prim__shr_Int k 6
+      b : Bits64 = cast (prim__and_Int k 63) in
+  if q <= 0
+    then Small (bitAt b - 1)
+    else case cast {to = Nat} q of
+           Z => Small (bitAt b - 1)
+           S Z =>
+             if b == 0
+               then Small oneBits
+               else Wide 2 (LTESucc (LTESucc LTEZero)) (pairVec oneBits (bitAt b - 1))
+           S (S qm) =>
+             if b == 0
+               then Wide (S (S qm)) (LTESucc (LTESucc LTEZero)) $
+                      unrestricted $ LArray.withArray [<S (S qm)] oneBits LArray.freeze
+               else Wide (S (S (S qm))) (LTESucc (LTESucc LTEZero)) $
+                      unrestricted $ LArray.withArray [<S (S (S qm))] oneBits $ \arr =>
+                        LArray.freeze (LArray.write1 arr (natToFinLT (S (S qm)) {prf = reflexive}) (bitAt b - 1))
 
 export
 overwrite : a -> NatSet -> List a -> List a
-overwrite c [] xs = xs
+overwrite c (Small w) xs = goSmall w xs
+  where
+    goSmall : Bits64 -> List a -> List a
+    goSmall 0 xs = xs
+    goSmall _ [] = []
+    goSmall bits (x :: xs) =
+      if (bits .&. 1) /= 0
+        then c :: goSmall (prim__shr_Bits64 bits 1) xs
+        else x :: goSmall (prim__shr_Bits64 bits 1) xs
 overwrite c ds xs = go 0 xs
   where
     go : Nat -> List a -> List a
@@ -183,54 +430,140 @@ overwrite c ds xs = go 0 xs
              then c :: go (S i) xs
              else x :: go (S i) xs
 
--- The words shifted down by `b` bits, `b` from 1 to 63, each word taking the
--- low bits of the one above it.
-down : Bits64 -> List Bits64 -> List Bits64
-down b [] = []
-down b (w :: ws)
-    = word (prim__shr_Bits64 w b .|. prim__shl_Bits64 (lowest ws) (64 - b)) (down b ws)
-
--- The words shifted up by `b` bits, `b` from 1 to 63, the bits leaving each
--- word carried into the one above it.
-up : Bits64 -> (carry : Bits64) -> List Bits64 -> List Bits64
-up b c [] = word c []
-up b c (w :: ws) = word (prim__shl_Bits64 w b .|. c) (up b (prim__shr_Bits64 w (64 - b)) ws)
+-- Shift a `Wide` vector down by 1 bit, each word taking bit 0 of the next word
+-- into bit 63, then canonicalizing if the top word became zero.
+popZWide : (len : Nat) -> (0 _ : LTE 2 len) -> Vector len Bits64 -> NatSet
+popZWide len ge2 v = normalize len $ unrestricted $ LArray.withArray [<len] 0 $ \arr =>
+    LArray.freeze (go 0 len reflexive arr)
+  where
+    go : (done, left : Nat) -> (0 _ : done + left = len) -> (1 _ : LArray [<len] Bits64) -> LArray [<len] Bits64
+    go _ Z _ arr = arr
+    go done (S left) eq arr =
+      let 0 next  = trans (plusSuccRightSucc done left) eq
+          0 ltCur = replace {p = LTE (S done)} next (lteAddRight (S done))
+          cur     = index1 v (natToFinLT done {prf = ltCur})
+          hiBit : Bits64 = case left of
+            Z => 0
+            S l' =>
+              let 0 ltNext : LT (S done) len
+                           = replace {p = LTE (S (S done))}
+                               (trans (plusSuccRightSucc (S done) l') next)
+                               (lteAddRight (S (S done)))
+              in prim__shl_Bits64 (index1 v (natToFinLT (S done) {prf = ltNext})) 63
+          w = prim__or_Bits64 (prim__shr_Bits64 cur 1) hiBit
+      in go (S done) left next (LArray.write1 arr (natToFinLT done {prf = ltCur}) w)
 
 -- Pop the zero (whether or not in the set) and shift all the
 -- other positions by -1 (useful when coming back from under
 -- a binder)
 export %inline
 popZ : NatSet -> NatSet
-popZ = down 1
+popZ (Small w) = Small (prim__shr_Bits64 w 1)
+popZ (Wide len ge2 v) = popZWide len ge2 v
+
+-- Shift a `Wide` vector up by `b` bits (`1 <= b <= 63`) and prepend `qNat`
+-- zero words, in one allocation.
+shiftUpWide : (qNat : Nat) -> (b : Bits64) -> (len : Nat) -> (0 _ : LTE 2 len) ->
+              Vector len Bits64 -> NatSet
+shiftUpWide qNat b len ge2 v =
+  let topW     = index1 v (natToFinLT (pred len) {prf = predLtOfGe2 len ge2})
+      topCarry = prim__shr_Bits64 topW (64 - b)
+  in if topCarry == 0
+       then let 0 ge2New = transitive ge2 (lteAddLeft qNat len) in
+            Wide (qNat + len) ge2New $ unrestricted $ LArray.withArray [<qNat + len] 0 $ \arr =>
+              LArray.freeze (shiftUpCopy b v 0 len arr qNat 0 reflexive reflexive)
+       else let 0 ge2New  = transitive (lteSuccRight ge2) (lteAddLeft qNat (S len))
+                0 fitsLen : LTE (qNat + len) (qNat + S len)
+                          = replace {p = LTE (qNat + len)} (plusSuccRightSucc qNat len) (lteSuccRight reflexive)
+                0 ltLast  : LT (qNat + len) (qNat + S len)
+                          = replace {p = LTE (S (qNat + len))} (plusSuccRightSucc qNat len) reflexive
+            in Wide (qNat + S len) ge2New $ unrestricted $ LArray.withArray [<qNat + S len] 0 $ \arr =>
+                 let arr1 = shiftUpCopy b v 0 len arr qNat 0 reflexive fitsLen
+                     arr2 = LArray.write1 arr1 (natToFinLT (qNat + len) {prf = ltLast}) topCarry
+                 in LArray.freeze arr2
 
 -- Add a 'new' Zero (not in the set) and shift all the
 -- other positions by +1 (useful when going under a binder)
 export %inline
 addZ : NatSet -> NatSet
-addZ = up 1 0
+addZ (Small 0) = Small 0
+addZ (Small w) =
+  let carry = prim__shr_Bits64 w 63 in
+  if carry == 0
+    then Small (prim__shl_Bits64 w 1)
+    else Wide 2 (LTESucc (LTESucc LTEZero)) (pairVec (prim__shl_Bits64 w 1) carry)
+addZ (Wide len ge2 v) = shiftUpWide 0 1 len ge2 v
+
+shiftSmall : Bits64 -> Bits64 -> NatSet
+shiftSmall w 0 = Small w
+shiftSmall w b =
+  let lo = prim__shl_Bits64 w b
+      hi = prim__shr_Bits64 w (64 - b) in
+  if hi == 0
+    then Small lo
+    else Wide 2 (LTESucc (LTESucc LTEZero)) (pairVec lo hi)
 
 -- Add `n` new positions below the set's (none in the set) and shift the
 -- others by `+n`: the bits below 64 are shifted in, then whole zero words
 -- go below, none where the set is empty.
 export
 addNs : Nat -> NatSet -> NatSet
-addNs n ns = let (q, b) = place n in whole q (bits b ns)
-  where
-    bits : Bits64 -> List Bits64 -> List Bits64
-    bits 0 ws = ws
-    bits b ws = up b 0 ws
-
-    whole : Nat -> List Bits64 -> List Bits64
-    whole _ [] = []
-    whole q ws = copies q 0 ws
+addNs _ (Small 0) = Small 0
+addNs n (Small w) =
+  let k : Int = cast n
+      q : Int = prim__shr_Int k 6
+      b : Bits64 = cast (prim__and_Int k 63) in
+  if q <= 0
+    then shiftSmall w b
+    else case cast {to = Nat} q of
+           Z => shiftSmall w b
+           S qm =>
+             if b == 0
+               then Wide (S (S qm)) (LTESucc (LTESucc LTEZero)) $
+                      unrestricted $ LArray.withArray [<S (S qm)] 0 $ \arr =>
+                        LArray.freeze (LArray.write1 arr (natToFinLT (S qm) {prf = reflexive}) w)
+               else let lo = prim__shl_Bits64 w b
+                        hi = prim__shr_Bits64 w (64 - b) in
+                    if hi == 0
+                      then Wide (S (S qm)) (LTESucc (LTESucc LTEZero)) $
+                             unrestricted $ LArray.withArray [<S (S qm)] 0 $ \arr =>
+                               LArray.freeze (LArray.write1 arr (natToFinLT (S qm) {prf = reflexive}) lo)
+                      else Wide (S (S (S qm))) (LTESucc (LTESucc LTEZero)) $
+                             unrestricted $ LArray.withArray [<S (S (S qm))] 0 $ \arr =>
+                               let arr1 = LArray.write1 arr (natToFinLT (S qm) {prf = lteSuccRight reflexive}) lo
+                                   arr2 = LArray.write1 arr1 (natToFinLT (S (S qm)) {prf = reflexive}) hi
+                               in LArray.freeze arr2
+addNs n ns@(Wide len ge2 v) =
+  let k : Int = cast n
+      q : Int = prim__shr_Int k 6
+      b : Bits64 = cast (prim__and_Int k 63) in
+  if q < 0
+    then ns
+    else let qNat : Nat = cast q in
+         if b == 0
+           then case qNat of
+                  Z => ns
+                  _ => let 0 ge2New = transitive ge2 (lteAddLeft qNat len) in
+                       Wide (qNat + len) ge2New $ unrestricted $ LArray.withArray [<qNat + len] 0 $ \arr =>
+                         LArray.freeze (copyWords v 0 arr qNat len reflexive reflexive)
+           else shiftUpWide qNat b len ge2 v
 
 ||| The set's words, lowest first, as a TTC writes them.
 export
 toWords : NatSet -> List Bits64
-toWords ns = ns
+toWords (Small 0) = []
+toWords (Small w) = [w]
+toWords (Wide len _ v) = wordsDown v len reflexive []
+  where
+    wordsDown : Vector len Bits64 -> (k : Nat) -> (0 _ : LTE k len) -> List Bits64 -> List Bits64
+    wordsDown _ Z _ acc = acc
+    wordsDown v (S j) fits acc =
+      wordsDown v j (lteSuccLeft fits) (index1 v (natToFinLT j {prf = fits}) :: acc)
 
 ||| The set whose words these are, lowest first: a zero last word is dropped,
 ||| so any words a TTC holds read as a set.
 export
 fromWords : List Bits64 -> NatSet
-fromWords = foldr word []
+fromWords [] = Small 0
+fromWords [w] = Small w
+fromWords ws = normalize (length ws) (Array.fromList ws)

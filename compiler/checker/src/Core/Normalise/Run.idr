@@ -30,11 +30,15 @@ import Core.Value
 import Array
 
 import Data.DPair
-import Data.Nat
+import Data.List.HasLength
 import Data.List.Quantifiers
+import Data.Nat
+import Data.So
 import Data.Vect
 
+import Libraries.Data.List.SizeOf
 import Libraries.Data.WithDefault
+import Linear.Notation
 
 %default total
 
@@ -150,27 +154,57 @@ Stack vars = List (FC, Closure vars)
 ||| over the environment as it is.
 public export
 mkClosure : {vars : _} -> {0 ext : Scope} ->
-            (0 _ : Outer free ext) -> Evaluation ->
+            (o : Outer free ext) -> Evaluation ->
             LocalEnv free vars -> Env Term free ->
             Term (vars ++ ext) -> Closure free
 mkClosure o opts locs env tm@(Local _ _ idx prf)
     = fromMaybe (MkClosure o opts locs env tm) (localAt idx prf locs)
   where
-    localAt : {vars : _} ->
-              (idx : Nat) -> (0 p : IsVar nm idx (vars ++ ext)) ->
-              LocalEnv free vars -> Maybe (Closure free)
-    localAt idx prf [] = Nothing
-    localAt Z First (x :: locs) = Just x
-    localAt (S idx) (Later p) (_ :: locs) = localAt idx p locs
+    localAt : {0 vs : Scope} ->
+              (idx : Nat) -> (0 p : IsVar nm idx (vs ++ ext)) ->
+              LocalEnv free vs -> Maybe (Closure free)
+    localAt _ _ EmptyL = Nothing
+    localAt idx _ (FrameL len _ vec) = case choose (idx < len) of
+      Left lt => Just (index1 vec (natToFinLt idx @{lt}))
+      Right _ => Nothing
+    localAt Z First (ConsL x _) = Just x
+    localAt (S idx) (Later p) (ConsL _ locs) = localAt idx p locs
 mkClosure o opts locs env tm = MkClosure o opts locs env tm
 
-||| A variable past every local one is the outer environment's: a leaf binds
-||| none of its own past them, so in a leaf there is no such variable.
+||| The De Bruijn index in `free` of a variable at `idx` in `ext`.
 public export
-0 outerVar : Outer free ext -> IsVar nm idx ext -> IsVar nm idx free
+outerIdx : Outer free ext -> Nat -> Nat
+outerIdx Whole idx = idx
+outerIdx Leaf idx = idx
+outerIdx (Tail shift _) idx = size shift + idx
+
+||| A variable past every local one is the outer environment's: a leaf binds
+||| none of its own past them, so in a leaf there is no such variable; a tail
+||| shifts by its prefix size into `free`.
+public export
+0 outerVar : (o : Outer free ext) -> IsVar nm idx ext -> IsVar nm (outerIdx o idx) free
 outerVar Whole p = p
 outerVar Leaf First impossible
 outerVar Leaf (Later _) impossible
+outerVar (Tail shift same) p = rewrite sym same in weakenIsVar shift p
+
+||| Every variable inside a scope of length `len` has index strictly below `len`.
+public export
+0 isVarLT : HasLength len vars -> IsVar nm idx vars -> LT idx len
+isVarLT (S _) First = LTESucc LTEZero
+isVarLT (S hl) (Later p) = LTESucc (isVarLT hl p)
+isVarLT Z First impossible
+isVarLT Z (Later _) impossible
+
+||| A variable at or past a frame of length `len` sits in `ext` at `minus idx len`.
+public export
+0 dropFrameIsVar : {0 args, ext : Scope} -> {len, idx : Nat} ->
+                   HasLength len args -> So (not (idx < len)) ->
+                   IsVar nm idx (args ++ ext) ->
+                   IsVar nm (minus idx len) ext
+dropFrameIsVar {idx} Z _ p = rewrite minusZeroRight idx in p
+dropFrameIsVar {idx = S k} (S hl) ge (Later p) = dropFrameIsVar hl ge p
+dropFrameIsVar {idx = Z} (S _) ge _ = absurd ge
 
 ||| What an evaluation does with a `let` it meets (`LetHandling`): one
 ||| that runs every definition puts the value in; one that only reduces
@@ -303,7 +337,7 @@ caseBound : List (Closure free) -> (args : Scope) -> LocalEnv free more ->
 caseBound []            []        loc = Just loc
 caseBound []            (_ :: _)  loc = Nothing
 caseBound (arg :: args) []        loc = Nothing
-caseBound (arg :: args) (n :: ns) loc = (arg ::) <$> caseBound args ns loc
+caseBound (arg :: args) (n :: ns) loc = ConsL arg <$> caseBound args ns loc
 
 ||| What was applied where a run read a closure (`MkReadClosure`): what was
 ||| written, as a reader of what was written reads it.
@@ -354,8 +388,11 @@ rebase _ b = b
 ||| (`slotAsked`).
 public export
 localAsked : (idx : Nat) -> (0 _ : IsVar nm idx vars) -> LocalEnv free vars -> AskedOf
-localAsked Z First (x :: _) = slotAsked x
-localAsked (S idx) (Later p) (_ :: locs) = localAsked idx p locs
+localAsked Z First (ConsL x _) = slotAsked x
+localAsked (S idx) (Later p) (ConsL _ locs) = localAsked idx p locs
+localAsked idx p (FrameL len hl vec) = slotAsked (index1 vec (natToFinLT idx {prf = isVarLT hl p}))
+localAsked _ First EmptyL impossible
+localAsked _ (Later _) EmptyL impossible
 
 ||| A closure a run read on its own (`ClosureRuns`), with the value it read,
 ||| at the evaluation it read it at (`closureAsked`).
@@ -363,17 +400,57 @@ public export
 readClosure : Evaluation -> Env Term free -> Closure free -> NF free -> Closure free
 readClosure ev env cl v = MkReadClosure (appliedOf cl) (askedEvaluation ev (closureAsked cl)) env v
 
+||| Whether a value is already a settled WHNF that `applyToStack ... []`,
+||| `opened`, and `unfolded` leave unchanged.
+public export
+isSettledNF : NF free -> Bool
+isSettledNF (NDCon {}) = True
+isSettledNF (NTCon {}) = True
+isSettledNF (NPrimVal {}) = True
+isSettledNF (NType {}) = True
+isSettledNF (NDelay {}) = True
+isSettledNF (NErased _ Placeholder) = True
+isSettledNF (NErased _ Impossible) = True
+isSettledNF (NApp _ (NRef BoundName _) _) = True
+isSettledNF _ = False
+
+||| Whether a local slot already holds a settled WHNF or closed natural count,
+||| so `updateLocal` need not allocate or rebuild `LocalEnv`.
+public export
+isSettledClosure : Closure free -> Bool
+isSettledClosure (MkNFClosure _ _ nf) = isSettledNF nf
+isSettledClosure (MkReadClosure _ _ _ nf) = isSettledNF nf
+isSettledClosure (MkNatClosure _ _) = True
+isSettledClosure _ = False
+
 ||| A local environment with the local at an index read: held with what was
 ||| applied there and the value the walk read, at the evaluation it read it
 ||| at (`slotAsked`), so that the walk reads it as that value from then on,
 ||| and so does whoever reads the application the walk stopped at.
+||| Skips rebuilding when the slot already holds a settled WHNF or count.
 public export
 updateLocal : {0 ext : Scope} -> Evaluation -> Env Term free ->
               (idx : Nat) -> (0 p : IsVar nm idx (vars ++ ext)) ->
               LocalEnv free vars -> NF free -> LocalEnv free vars
-updateLocal opts env Z First (x :: locs) nf = MkReadClosure (appliedOf x) (askedEvaluation opts (slotAsked x)) env nf :: locs
-updateLocal opts env (S idx) (Later p) (x :: locs) nf = x :: updateLocal opts env idx p locs nf
-updateLocal _ _ _ _ locs nf = locs
+updateLocal opts env idx p locs nf = fromMaybe locs (tryUpdate idx p locs)
+  where
+    tryUpdate : {0 vs : Scope} -> (i : Nat) -> (0 q : IsVar nm i (vs ++ ext)) ->
+                LocalEnv free vs -> Maybe (LocalEnv free vs)
+    tryUpdate _ _ EmptyL = Nothing
+    tryUpdate i _ (FrameL len hl vec) = case choose (i < len) of
+      Left lt =>
+        let j = natToFinLt i @{lt}
+            old = index1 vec j in
+        if isSettledClosure old
+           then Nothing
+           else Just (FrameL len hl (Array.Core.update vec [<j]
+                        (MkReadClosure (appliedOf old) (askedEvaluation opts (slotAsked old)) env nf)))
+      Right _ => Nothing
+    tryUpdate Z First (ConsL x locs) =
+      if isSettledClosure x
+         then Nothing
+         else Just (ConsL (MkReadClosure (appliedOf x) (askedEvaluation opts (slotAsked x)) env nf) locs)
+    tryUpdate (S i) (Later q) (ConsL x locs) = ConsL x <$> tryUpdate i q locs
 
 ||| A definition's arguments taken from a stack, as many as its tree's
 ||| scope binds, the first applied first: each with the location of its
@@ -384,21 +461,58 @@ data ArgsTaken : (free, args : Scope) -> Type where
   AllGiven : All (\_ => FC) args -> LocalEnv free args -> (rest : Stack free) -> ArgsTaken free args
   ShortBy : (more : Nat) -> ArgsTaken free args
 
-||| A definition's arguments taken from a stack (`ArgsTaken`).
+takeFCs : (args : Scope) -> Stack free ->
+          Either Nat (SizeOf args, All (\_ => FC) args, Stack free)
+takeFCs [] stk = Right (zero, [], stk)
+takeFCs (_ :: ns) [] = Left (length ns)
+takeFCs (_ :: ns) ((fc, _) :: stk) = case takeFCs ns stk of
+  Left more => Left more
+  Right (sz, fcs, rest) => Right (suc sz, fc :: fcs, rest)
+
+fillFrame : (1 _ : LArray [<totalLen] (Closure free)) ->
+            (done, left : Nat) -> (0 _ : done + left = totalLen) ->
+            Stack free -> LArray [<totalLen] (Closure free)
+fillFrame arr done Z _ _ = arr
+fillFrame arr done (S left) eq ((_, cl) :: stk) =
+  let 0 next = trans (plusSuccRightSucc done left) eq
+      j = natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))} in
+  fillFrame (LArray.write1 arr j cl) (S done) left next stk
+fillFrame arr _ (S _) _ [] = arr
+
+||| A definition's arguments taken from a stack (`ArgsTaken`): populates a
+||| single flat `FrameL` via `LArray.withArray` + `LArray.write1` + `freeze`
+||| for 2+ arguments, `ConsL` for 1 argument, and `EmptyL` for 0.
 public export
 argsFromStack : (args : List Name) -> Stack free -> ArgsTaken free args
-argsFromStack [] stk = AllGiven [] [] stk
-argsFromStack (n :: ns) [] = ShortBy (length ns)
-argsFromStack (n :: ns) ((fc, arg) :: args) = case argsFromStack ns args of
-  AllGiven fcs locs rest => AllGiven (fc :: fcs) (arg :: locs) rest
-  ShortBy more => ShortBy more
+argsFromStack [] stk = AllGiven [] EmptyL stk
+argsFromStack (_ :: ns) [] = ShortBy (length ns)
+argsFromStack [_] ((fc, cl) :: rest) = AllGiven [fc] (ConsL cl EmptyL) rest
+argsFromStack (_ :: _ :: ns) [_] = ShortBy (length ns)
+argsFromStack (_ :: _ :: ns) ((fc1, c1) :: (fc2, c2) :: stk) =
+  case takeFCs ns stk of
+    Left more => ShortBy more
+    Right (MkSizeOf k hl, fcs, rest) =>
+      let vec = unrestricted (LArray.withArray [<S (S k)] c1 (\arr =>
+                  LArray.freeze (fillFrame (LArray.write1 arr (FS FZ) c2) 2 k Refl stk))) in
+      AllGiven (fc1 :: fc2 :: fcs) (FrameL (S (S k)) (S (S hl)) vec) rest
+
+respineFrame : {0 suf : Scope} -> Vector len (Closure free) ->
+               (done, left : Nat) -> (0 _ : done + left = len) ->
+               (0 _ : HasLength left suf) ->
+               All (\_ => FC) suf -> Stack free -> Stack free
+respineFrame vec done Z _ Z [] rest = rest
+respineFrame vec done (S left) eq (S hl) (fc :: fcs) rest =
+  let 0 next = trans (plusSuccRightSucc done left) eq
+      j = natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))} in
+  (fc, index1 vec j) :: respineFrame vec (S done) left next hl fcs rest
 
 ||| A definition's arguments as its walk left them, put back where they
 ||| were applied, over the rest of the stack.
 public export
 respine : All (\_ => FC) args -> LocalEnv free args -> Stack free -> Stack free
-respine [] [] rest = rest
-respine (fc :: fcs) (cl :: cls) rest = (fc, cl) :: respine fcs cls rest
+respine [] EmptyL rest = rest
+respine (fc :: fcs) (ConsL cl cls) rest = (fc, cl) :: respine fcs cls rest
+respine fcs (FrameL len hl vec) rest = respineFrame vec Z len Refl hl fcs rest
 
 ||| A definition that computes a type, applied to fewer arguments than it
 ||| takes, as a type's normalisation reads it: its eta-expansion, a lambda
@@ -412,7 +526,7 @@ respine (fc :: fcs) (cl :: cls) rest = (fc, cl) :: respine fcs cls rest
 ||| arguments given and one more.
 public export
 etaExpansion : (ev : Evaluation) -> Env Term free -> FC -> Name -> ClosedTerm -> Stack free -> Maybe (NF free)
-etaExpansion ev env fc hd ty stk = peel [] [] ty stk
+etaExpansion ev env fc hd ty stk = peel [] EmptyL ty stk
   where
     -- The definition applied to the variables of a scope, the outermost
     -- first.
@@ -421,7 +535,7 @@ etaExpansion ev env fc hd ty stk = peel [] [] ty stk
     applied (v :: vs) = App fc (weaken (applied vs)) (Local fc Nothing Z First)
 
     peel : (vs : Scope) -> LocalEnv free vs -> Term vs -> Stack free -> Maybe (NF free)
-    peel vs locs (Bind _ x (Pi pfc rig _ dom) sc) ((_, arg) :: rest) = peel (x :: vs) (arg :: locs) sc rest
+    peel vs locs (Bind _ x (Pi pfc rig _ dom) sc) ((_, arg) :: rest) = peel (x :: vs) (ConsL arg locs) sc rest
     peel vs locs (Bind _ x (Pi pfc rig _ dom) sc) [] =
       Just (NBind fc x (Lam pfc rig Explicit (MkClosure Leaf ev locs env (ownScope dom)))
                   (Evaluating {x} Leaf ev env locs (ownScope (App fc (weaken (applied vs)) (Local fc Nothing Z First))) []))
@@ -486,6 +600,14 @@ data AltOutcome : (t : Scoped) -> (free, args : Scope) -> Type where
   Matched : Walked t free args -> AltOutcome t free args
   Missed : AltOutcome t free args
 
+0 hasLengthSplit : {0 ns, more : Scope} -> {len : Nat} ->
+                   HasLength len (ns ++ more) ->
+                   (LTE (length ns) len, HasLength (minus len (length ns)) more)
+hasLengthSplit {ns = []} {len} hl = (LTEZero, rewrite minusZeroRight len in hl)
+hasLengthSplit {ns = _ :: _} {len = S _} (S hl) =
+  let (fits, rest) = hasLengthSplit hl in (LTESucc fits, rest)
+hasLengthSplit {ns = _ :: _} {len = Z} Z impossible
+
 ||| A walk under an alternative's bound names, as the walk of the
 ||| alternative's own scope: a stop leaves the closures the binding added,
 ||| which the scrutinee's value holds.
@@ -496,7 +618,11 @@ outerWalked inner (StuckWith b locs) = StuckWith b (dropInner inner locs)
   where
     dropInner : (ns : Scope) -> LocalEnv free (ns ++ more) -> LocalEnv free more
     dropInner [] locs = locs
-    dropInner (_ :: ns) (_ :: locs) = dropInner ns locs
+    dropInner (_ :: ns) (ConsL _ locs) = dropInner ns locs
+    dropInner ns (FrameL len hl vec) =
+      let 0 sp = hasLengthSplit {ns} hl in
+      FrameL (minus len (length ns)) (snd sp) (Array.Core.drop (length ns) @{fst sp} vec)
+    dropInner (_ :: _) EmptyL impossible
 
 ||| A metavariable's arguments put under a stack, as the stack its
 ||| solution is applied to: under no stack, the arguments alone.
@@ -511,8 +637,19 @@ metaStack args stk = map (EmptyFC,) args ++ stk
 ||| k; any other closed as it is, as is a local past the environment, which
 ||| stays a term of the outer one.
 public export
-metaArgs : {vars : _} -> {0 ext : Scope} -> (0 _ : Outer free ext) -> Evaluation ->
+metaArgs : {vars : _} -> {0 ext : Scope} -> (o : Outer free ext) -> Evaluation ->
            LocalEnv free vars -> Env Term free -> List (Term (Scope.addInner ext vars)) -> List (Closure free)
+metaArgs o opts EmptyL env args = map (MkClosure o opts EmptyL env) args
+metaArgs o opts locs@(FrameL len _ vec) env args = closeArgs len vec args
+  where
+    closeArgs : (n : Nat) -> Vector n (Closure free) -> List (Term (Scope.addInner ext vars)) -> List (Closure free)
+    closeArgs n near [] = []
+    closeArgs n near (t@(Local _ _ i _) :: ts)
+        = (case checkIndex n i of
+                Just j => index1 near j
+                Nothing => MkClosure o opts locs env t)
+            :: closeArgs n near ts
+    closeArgs n near (t :: ts) = MkClosure o opts locs env t :: closeArgs n near ts
 metaArgs o opts locs env args = let near = nearest (reach Z args) locs in closeArgs (length near) (fromList near) args
   where
     reach : Nat -> List (Term (Scope.addInner ext vars)) -> Nat
@@ -520,15 +657,23 @@ metaArgs o opts locs env args = let near = nearest (reach Z args) locs in closeA
     reach deepest (Local _ _ i _ :: ts) = reach (max (S i) deepest) ts
     reach deepest (_ :: ts) = reach deepest ts
 
+    takeFrame : {len : Nat} -> Vector len (Closure free) -> (done, want : Nat) -> List (Closure free)
+    takeFrame _ _ Z = []
+    takeFrame vec done (S want) = case checkIndex len done of
+      Just j => index1 vec j :: takeFrame vec (S done) want
+      Nothing => []
+
     nearest : Nat -> LocalEnv free vs -> List (Closure free)
-    nearest (S n) (c :: cs) = c :: nearest n cs
-    nearest _ _ = []
+    nearest Z _ = []
+    nearest _ EmptyL = []
+    nearest n (FrameL _ _ vec) = takeFrame vec Z n
+    nearest (S n) (ConsL c cs) = c :: nearest n cs
 
     closeArgs : (n : Nat) -> Vector n (Closure free) -> List (Term (Scope.addInner ext vars)) -> List (Closure free)
     closeArgs n near [] = []
     closeArgs n near (t@(Local _ _ i _) :: ts)
         = (case checkIndex n i of
-                Just j => near !! [<j]
+                Just j => index1 near j
                 Nothing => MkClosure o opts locs env t)
             :: closeArgs n near ts
     closeArgs n near (t :: ts) = MkClosure o opts locs env t :: closeArgs n near ts
@@ -750,20 +895,30 @@ data Floating : Binder a -> Stack free -> Type where
   FloatingPLet : Floating (PLet fc c val ty) stk
   FloatingPVTy : Floating (PVTy fc c ty) stk
 
-||| The value a `let` binds.
+||| What unfolding an outer local in `env` yields: the `Let`'s unweakened
+||| value in its defining tail scope (`IsOuterLet` with `Outer.Tail`), or
+||| `NoOuterLet`. Never calls `weakenNs`.
 public export
-letValue : Binder (Term free) -> Maybe (Term free)
-letValue (Let _ _ val _) = Just val
-letValue _ = Nothing
+data OuterLetRes : Scope -> Type where
+  NoOuterLet : OuterLetRes free
+  IsOuterLet : {0 tail : Scope} -> (o : Outer free tail) -> (val : Term tail) ->
+               OuterLetRes free
 
-||| The value an outer local is bound to where the evaluation unfolds it
-||| (`Eval.evalLocal`): a `let`'s, where every reduction runs and the local
-||| is not known to be no `let`; none otherwise. The binder is found only
-||| where it is asked for: finding it walks the environment.
+||| Look up an outer local in `env` for `Eval.evalLocal`: returns the
+||| unweakened `Let` value in its defining tail scope when `RunsAll` and the
+||| local is a `Let`, avoiding any `weakenNs` AST copy on both `Let` and
+||| non-`Let` binders.
 public export
-outerLet : Running -> Maybe Bool -> Lazy (Binder (Term free)) -> Maybe (Term free)
-outerLet (RunsAll _) mrig b = if fromMaybe True mrig then letValue b else Nothing
-outerLet _ _ _ = Nothing
+outerLetTail : Running -> Maybe Bool -> {idx : Nat} -> (0 _ : IsVar nm idx free) ->
+               Env Term free -> OuterLetRes free
+outerLetTail (RunsAll _) mrig p env =
+  if fromMaybe True mrig
+     then case getBinderTail p env of
+               MkBinderTail same shift (Let _ _ val _) _ =>
+                 IsOuterLet (Tail shift same) val
+               _ => NoOuterLet
+     else NoOuterLet
+outerLetTail _ _ _ _ = NoOuterLet
 
 ||| Whether an evaluation normalises a type.
 public export
@@ -855,7 +1010,7 @@ reducingSource (Fixed tbl) = Fixed (reducingTable tbl)
 
 ||| The identifier of the read-back's binder names, made once: a nullary
 ||| definition is computed when the program loads.
-export
+public export
 levelIdent : Ident
 levelIdent = known Kqv
 
@@ -866,16 +1021,24 @@ public export
 levelName : Int -> Name
 levelName level = MN levelIdent level
 
+||| Weaken an `IsVar` across `depth` binders, completely erased (quantity 0).
+export
+0 weakenIsVarHL : HasLength depth bound -> IsVar nm idx free ->
+                  IsVar nm (depth + idx) (bound ++ free)
+weakenIsVarHL Z p = p
+weakenIsVarHL (S hl) p = Later (weakenIsVarHL hl p)
+
+||| A free variable read back under `depth` binders in O(1) arithmetic.
+public export
+headLocalAt : (depth : Nat) -> (0 _ : HasLength depth bound) ->
+              FC -> Maybe Bool -> {idx : Nat} -> (0 _ : IsVar nm idx free) ->
+              Term (bound ++ free)
+headLocalAt depth hl fc mrig {idx} p = Local fc mrig (depth + idx) (weakenIsVarHL hl p)
+
 ||| A free variable read back under the binders the read-back is under.
 public export
 headLocal : (bound : Scope) -> FC -> Maybe Bool -> {idx : Nat} -> (0 _ : IsVar nm idx free) -> Term (bound ++ free)
-headLocal bound fc mrig p = case varUnder bound p of
-    MkVar p' => Local fc mrig _ p'
-  where
-    varUnder : {idx : Nat} -> (ys : Scope) -> (0 _ : IsVar nm idx free) -> Var (ys ++ free)
-    varUnder [] p = MkVar p
-    varUnder (_ :: ys) p = case varUnder ys p of
-      MkVar p' => MkVar (Later p')
+headLocal bound fc mrig p = headLocalAt (length bound) (hasLength bound) fc mrig p
 
 ||| A reference read back under the binders the read-back is under: under
 ||| none, the reference itself. A
@@ -894,6 +1057,104 @@ headRef : {free : Scope} -> Bounds bound -> FC -> NameType -> Name -> Term (boun
 headRef None fc nt n = Ref fc nt n
 headRef bounds fc Bound n@(MN {}) = refsToLocals bounds (Ref fc Bound n)
 headRef bounds fc nt n = Ref fc nt n
+
+0 boundNameAt : {0 bound : Scope} -> {depth : Nat} ->
+                HasLength depth bound -> (idx : Nat) -> LT idx depth -> Name
+boundNameAt {bound = x :: _} (S _) Z (LTESucc _) = x
+boundNameAt {bound = _ :: _} (S hl) (S k) (LTESucc lt) = boundNameAt hl k lt
+boundNameAt {bound = []} Z _ lt = absurd lt
+
+0 boundIsVarAt : {0 bound, free : Scope} -> {depth : Nat} ->
+                 (hl : HasLength depth bound) -> (idx : Nat) -> (lt : LT idx depth) ->
+                 IsVar (boundNameAt hl idx lt) idx (bound ++ free)
+boundIsVarAt {bound = x :: _} (S _) Z (LTESucc _) = First
+boundIsVarAt {bound = _ :: _} (S hl) (S k) (LTESucc lt) = Later (boundIsVarAt hl k lt)
+boundIsVarAt {bound = []} Z _ lt = absurd lt
+
+0 minusSuccLT : (off, depth : Nat) -> LT off depth -> LT (minus depth (S off)) depth
+minusSuccLT Z (S d) _ = rewrite minusZeroRight d in reflexive
+minusSuccLT (S o) (S d) (LTESucc lt) = lteSuccRight (minusSuccLT o d lt)
+minusSuccLT _ Z lt = absurd lt
+
+0 soLT : {a, b : Nat} -> So (a < b) -> LT a b
+soLT {a = Z} {b = S _} Oh = LTESucc LTEZero
+soLT {a = S j} {b = S k} so = LTESucc (soLT {a = j} {b = k} so)
+soLT {a = Z} {b = Z} Oh impossible
+soLT {a = S _} {b = Z} Oh impossible
+
+||| How the binders crossed by a read-back are held:
+||| - `QLevels base depth hl`: binders were added sequentially as
+|||   `levelName base .. levelName (base + depth - 1)`, resolving both
+|||   `headLocalQB` and `headRefQB` in O(1) arithmetic with zero `Bounds` walk.
+||| - `QGeneral depth hl bs`: arbitrary external `Bounds`, still resolving
+|||   `headLocalQB` in O(1) and falling back to `headRef bs` for bound refs.
+public export
+data QuoteBounds : (nextLevel : Int) -> Scope -> Type where
+  QLevels : (base : Int) -> (depth : Nat) -> (0 _ : HasLength depth bound) ->
+            QuoteBounds nextLevel bound
+  QGeneral : (depth : Nat) -> (0 _ : HasLength depth bound) ->
+             Bounds bound -> QuoteBounds nextLevel bound
+
+||| Empty `QuoteBounds` starting at `base`.
+public export
+emptyQuoteBounds : (base : Int) -> QuoteBounds base Scope.empty
+emptyQuoteBounds base = QLevels base Z Z
+
+||| Advance `QuoteBounds` across one more binder at `level`.
+public export
+pushBound : (x : Name) -> (level : Int) -> QuoteBounds level bound ->
+            QuoteBounds (level + 1) (x :: bound)
+pushBound _ _ (QLevels base depth hl) = QLevels base (S depth) (S hl)
+pushBound x level (QGeneral depth hl bs) = QGeneral (S depth) (S hl) (Add x (levelName level) bs)
+
+||| Parse an external `Bounds bound` at `level` into `QuoteBounds` once at the
+||| boundary: empty `None` is immediately `QLevels level Z Z`, and sequential
+||| `levelName (level - 1) .. levelName base` becomes `QLevels base depth hl`.
+public export
+parseBounds : (level : Int) -> (bounds : Bounds bound) -> QuoteBounds level bound
+parseBounds level None = QLevels level Z Z
+parseBounds level bs = case checkLevels level bs of
+  Just (base, MkSizeOf depth hl) => QLevels base depth hl
+  Nothing => let MkSizeOf depth hl = Bounds.sizeOf bs in QGeneral depth hl bs
+  where
+    checkLevels : Int -> Bounds b -> Maybe (Int, SizeOf b)
+    checkLevels cur None = Just (cur, zero)
+    checkLevels cur (Add _ nm rest) =
+      let prev = cur - 1 in
+      if nm == levelName prev
+         then do (base, sz) <- checkLevels prev rest
+                 pure (base, suc sz)
+         else Nothing
+
+||| A free variable read back under `QuoteBounds` in O(1).
+public export
+headLocalQB : QuoteBounds level bound -> FC -> Maybe Bool ->
+              {idx : Nat} -> (0 _ : IsVar nm idx free) ->
+              Term (bound ++ free)
+headLocalQB (QLevels _ depth hl) fc mrig p = headLocalAt depth hl fc mrig p
+headLocalQB (QGeneral depth hl _) fc mrig p = headLocalAt depth hl fc mrig p
+
+||| A reference read back under `QuoteBounds` in O(1) for sequential level
+||| binders (`QLevels`): checks `ident == levelIdent` (never colliding with
+||| `Kconv`/`Kx`/`Ktmp`) and computes De Bruijn index `minus depth (S off)`
+||| directly with an erased `IsVar` witness.
+public export
+headRefQB : {free : Scope} -> QuoteBounds level bound -> FC -> NameType -> Name ->
+            Term (bound ++ free)
+headRefQB (QLevels _ Z _) fc nt n = Ref fc nt n
+headRefQB (QLevels base depth hl) fc Bound n@(MN ident lvl) =
+  if ident == levelIdent && lvl >= base
+     then let off : Nat = cast (lvl - base) in
+          case choose (off < depth) of
+            Left lt =>
+              if base + cast off == lvl
+                 then Local fc Nothing (minus depth (S off))
+                        (boundIsVarAt hl (minus depth (S off)) (minusSuccLT off depth (soLT lt)))
+                 else Ref fc Bound n
+            Right _ => Ref fc Bound n
+     else Ref fc Bound n
+headRefQB (QLevels _ _ _) fc nt n = Ref fc nt n
+headRefQB (QGeneral _ _ bs) fc nt n = headRef bs fc nt n
 
 ||| Whether a head is a reference.
 public export
@@ -1456,7 +1717,7 @@ mutual
   ||| a value.
   public export
   data Evaluates : Source -> Defs -> Evaluation -> {free, vars : Scope} -> {0 ext : Scope} ->
-                   (0 _ : Outer free ext) -> Env Term free -> LocalEnv free vars ->
+                   (o : Outer free ext) -> Env Term free -> LocalEnv free vars ->
                    Term (vars ++ ext) -> Stack free -> NF free -> Type where
     ELocal : LocalRuns src defs ev o env fc mrig idx p stk locs v ->
              Evaluates src defs ev o env locs (Local fc mrig idx p) stk v
@@ -1464,7 +1725,7 @@ mutual
            Evaluates src defs ev o env locs (Ref fc nt n) stk v
     EMeta : MetaRuns src defs ev env fc m i (metaArgs o ev locs env args) stk v ->
             Evaluates src defs ev o env locs (Meta fc m i args) stk v
-    ELam : Evaluates src defs ev o env (snd thunk :: locs) sc stk v ->
+    ELam : Evaluates src defs ev o env (ConsL (snd thunk) locs) sc stk v ->
            Evaluates src defs ev o env locs (Bind fc x (Lam lfc r p ty) sc) (thunk :: stk) v
     ELetKept : (0 _ : letHandling ev.running = Keeps) ->
                Evaluates src defs ev o env locs (Bind fc x (Let lfc r val ty) sc) stk
@@ -1474,7 +1735,7 @@ mutual
                    (NBind fc x (map (mkClosure o ev locs env) (Let lfc r val ty))
                       (Sharing o ev env locs (mkClosure o ev locs env val) sc stk))
     ELetPutIn : (0 _ : letHandling ev.running = PutsIn) ->
-                Evaluates src defs ev o env (mkClosure o ev locs env val :: locs) sc stk v ->
+                Evaluates src defs ev o env (ConsL (mkClosure o ev locs env val) locs) sc stk v ->
                 Evaluates src defs ev o env locs (Bind fc x (Let lfc r val ty) sc) stk v
     EBinder : Floating b stk ->
               Evaluates src defs ev o env locs (Bind fc x b sc) stk
@@ -1491,7 +1752,7 @@ mutual
     EDelay : Evaluates src defs ev o env locs (TDelay fc r ty t) stk
                (NDelay fc r (mkClosure o ev locs env ty) (mkClosure o ev locs env t))
     EForced : Evaluates src defs ev o env locs t [] t0 -> OpenedRuns src defs ev t0 (NDelay dfc dr dty arg) ->
-              Evaluates src defs ev o env (arg :: locs) (Local {name = knownUN Kfvar} fc Nothing Z First) stk v ->
+              Evaluates src defs ev o env (ConsL arg locs) (Local {name = knownUN Kfvar} fc Nothing Z First) stk v ->
               Evaluates src defs ev o env locs (TForce fc r t) stk v
     EForceStuck : Evaluates src defs ev o env locs t [] t0 -> OpenedRuns src defs ev t0 t' -> (0 _ : isDelay t' = False) ->
                   Evaluates src defs ev o env locs (TForce fc r t) stk (NForce fc r t' stk)
@@ -1537,7 +1798,7 @@ mutual
     ADelayed : Applies src defs ev env tm stk tm' -> Applies src defs ev env (NDelayed fc r tm) stk (NDelayed fc r tm')
     ADelay : Applies src defs ev env (NDelay fc r ty tm) stk (NDelay fc r ty tm)
     AForced : Applies src defs ev env tm [] tm0 -> OpenedRuns src defs ev tm0 (NDelay dfc dr dty arg) ->
-              Evaluates src defs ev Whole env [arg] (Local {name = knownUN Kfvar} fc Nothing Z First) stk v ->
+              Evaluates src defs ev Whole env (ConsL arg EmptyL) (Local {name = knownUN Kfvar} fc Nothing Z First) stk v ->
               Applies src defs ev env (NForce fc r tm args) stk v
     AForceStuck : Applies src defs ev env tm [] tm0 -> OpenedRuns src defs ev tm0 tm' -> (0 _ : isDelay tm' = False) ->
                   Applies src defs ev env (NForce fc r tm args) stk (NForce fc r tm' (args ++ stk))
@@ -1550,11 +1811,11 @@ mutual
   ||| `applyScope`: a binder's scope applied to the argument it binds.
   public export
   data ScopeRuns : Source -> Defs -> {free : Scope} -> ScopeClosure free -> Closure free -> NF free -> Type where
-    SEvaluating : Evaluates src defs opts o env (arg :: locs) sc stk v ->
+    SEvaluating : Evaluates src defs opts o env (ConsL arg locs) sc stk v ->
                   ScopeRuns src defs (Evaluating o opts env locs sc stk) arg v
     SApplied : ScopeRuns src defs sc arg v' -> Applies src defs' opts env v' stk v ->
                ScopeRuns src defs (Applied defs' opts env sc stk) arg v
-    SSharing : Evaluates src defs opts o env (MkSharedClosure arg val :: locs) sc stk v ->
+    SSharing : Evaluates src defs opts o env (ConsL (MkSharedClosure arg val) locs) sc stk v ->
                ScopeRuns src defs (Sharing o opts env locs val sc stk) arg v
 
   ||| `evalClosure`: a closure evaluated, applied to nothing.
@@ -1581,16 +1842,22 @@ mutual
   ||| `evalLocal`: a local applied to a stack.
   public export
   data LocalRuns : Source -> Defs -> Evaluation -> {free, vars : Scope} -> {0 ext : Scope} ->
-                   (0 _ : Outer free ext) -> Env Term free -> FC -> Maybe Bool ->
+                   (o : Outer free ext) -> Env Term free -> FC -> Maybe Bool ->
                    (idx : Nat) -> (0 _ : IsVar nm idx (vars ++ ext)) -> Stack free -> LocalEnv free vars -> NF free -> Type where
-    LOuterLet : (0 _ : outerLet ev.running mrig (getBinder (outerVar o p) env) = Just val) ->
-                Evaluates src defs ev Whole env LocalEnv.empty val stk v ->
-                LocalRuns src defs ev o env fc mrig idx p stk [] v
-    LOuter : (0 _ : outerLet ev.running mrig (getBinder (outerVar o p) env) = Nothing) ->
-             LocalRuns src defs ev o env fc mrig idx p stk [] (NApp fc (NLocal mrig idx (outerVar o p)) stk)
-    LHere : LocClosureRuns src defs ev stk x v -> LocalRuns src defs ev o env fc mrig Z First stk (x :: locs) v
+    LOuterLet : (0 _ : outerLetTail ev.running mrig (outerVar o p) env = IsOuterLet o' val) ->
+                Evaluates src defs ev o' env LocalEnv.empty val stk v ->
+                LocalRuns src defs ev o env fc mrig idx p stk EmptyL v
+    LOuter : (0 _ : outerLetTail ev.running mrig (outerVar o p) env = NoOuterLet) ->
+             LocalRuns src defs ev o env fc mrig idx p stk EmptyL (NApp fc (NLocal mrig (outerIdx o idx) (outerVar o p)) stk)
+    LFrame : (0 inFrame : choose (idx < len) = Left lt) ->
+             LocClosureRuns src defs ev stk (index1 vec (natToFinLt idx @{lt})) v ->
+             LocalRuns src defs ev o env fc mrig idx p stk (FrameL len hl vec) v
+    LPastFrame : (0 outFrame : choose (idx < len) = Right ge) ->
+                 LocalRuns src defs ev o env fc mrig (minus idx len) (dropFrameIsVar hl ge p) stk EmptyL v ->
+                 LocalRuns src defs ev o env fc mrig idx p stk (FrameL len hl vec) v
+    LHere : LocClosureRuns src defs ev stk x v -> LocalRuns src defs ev o env fc mrig Z First stk (ConsL x locs) v
     LThere : LocalRuns src defs ev o env fc mrig idx p stk locs v ->
-             LocalRuns src defs ev o env fc mrig (S idx) (Later p) stk (y :: locs) v
+             LocalRuns src defs ev o env fc mrig (S idx) (Later p) stk (ConsL y locs) v
 
   ||| `evalMeta`: a metavariable applied to its scope and to a stack, run as
   ||| the reference to its entry its solution is at.
@@ -1742,7 +2009,7 @@ mutual
     ViaSubtree : (0 _ : altView opts env val alt = Subtree sc) -> TreeRuns src defs ev env loc opts fc stk sc w ->
                  AltRuns src defs ev env asked loc opts fc stk val alt (Matched w)
     ViaDelay : (0 _ : altView opts env val alt = DelayParts ty arg sc) ->
-               TreeRuns src defs ev env (ty :: arg :: loc) opts fc stk sc w ->
+               TreeRuns src defs ev env (ConsL ty (ConsL arg loc)) opts fc stk sc w ->
                AltRuns src defs ev env asked loc opts fc stk val alt (Matched (outerWalked [_, _] w))
     ViaMiss : (0 _ : altView opts env val alt = Misses) -> AltRuns src defs ev env asked loc opts fc stk val alt Missed
     ViaStuck : (0 _ : altView opts env val alt = Stuck) ->
@@ -1889,8 +2156,10 @@ mutual
   public export
   data HeadReadsBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {bound, free : Scope} ->
                        Bounds bound -> Env Term free -> FC -> NHead free -> Term (bound ++ free) -> Type where
-    HLocal : HeadReadsBack src defs mode level bounds env fc (NLocal mrig idx p) (headLocal bound fc mrig p)
-    HRef : HeadReadsBack src defs mode level bounds env fc (NRef k n) (headRef bounds fc (nameTypeOf k) n)
+    HLocal : {0 qb : QuoteBounds level bound} ->
+             HeadReadsBack src defs mode level bounds env fc (NLocal mrig idx p) (headLocalQB qb fc mrig p)
+    HRef : {0 qb : QuoteBounds level bound} ->
+           HeadReadsBack src defs mode level bounds env fc (NRef k n) (headRefQB qb fc (nameTypeOf k) n)
     HMeta : ArgsReadBack src defs mode level bounds env args args' ->
             HeadReadsBack src defs mode level bounds env fc (NMeta n i args) (Meta fc n i args')
 

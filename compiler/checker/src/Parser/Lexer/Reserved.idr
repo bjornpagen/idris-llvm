@@ -8,7 +8,25 @@
 ||| kinds, never text.
 module Parser.Lexer.Reserved
 
+import Array
+import Data.Nat
+
 %default total
+
+||| Compact 1-byte token kind stored in `TokenTape`.
+public export
+TokTag : Type
+TokTag = Bits8
+
+0 byteInSlice : (off, i, len, n : Nat) -> LT i len -> LTE (off + len) n -> LT (off + i) n
+byteInSlice off i len n ilt fits =
+  transitive (replace {p = \m => LTE m (off + len)} (sym (plusSuccRightSucc off i))
+                      (plusLteMonotoneLeft off (S i) len ilt))
+             fits
+
+%inline
+sliceByte : Vector n Bits8 -> (off, len, i : Nat) -> (0 _ : LT i len) -> (0 _ : LTE (off + len) n) -> Bits8
+sliceByte src off len i ilt fits = index1 src (natToFinLT (off + i) {prf = byteInSlice off i len n ilt fits})
 
 ||| A word the language reserves.
 public export
@@ -191,6 +209,335 @@ Eq Keyword where
   KwCovering == KwCovering = True
   _ == _ = False
 
+||| The word the UTF-8 byte slice `[off, off + len)` spells, without allocating a `String`.
+public export
+keywordOfBytes : Vector n Bits8 -> (off, len : Nat) -> (0 fits : LTE (off + len) n) -> Maybe Keyword
+keywordOfBytes src off 2 fits =
+  case sliceByte src off 2 0 (LTESucc LTEZero) fits of
+    100 => if sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits == 111 then Just KwDo else Nothing
+    105 =>
+      case sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits of
+        102 => Just KwIf
+        110 => Just KwIn
+        _ => Nothing
+    111 => if sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits == 102 then Just KwOf else Nothing
+    _ => Nothing
+keywordOfBytes src off 3 fits = if sliceByte src off 3 0 (LTESucc LTEZero) fits == 108 && sliceByte src off 3 1 (LTESucc (LTESucc LTEZero)) fits == 101 && sliceByte src off 3 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 116 then Just KwLet else Nothing
+keywordOfBytes src off 4 fits =
+  case sliceByte src off 4 0 (LTESucc LTEZero) fits of
+    97 => if sliceByte src off 4 1 (LTESucc (LTESucc LTEZero)) fits == 117 && sliceByte src off 4 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 116 && sliceByte src off 4 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 111 then Just KwAuto else Nothing
+    99 => if sliceByte src off 4 1 (LTESucc (LTESucc LTEZero)) fits == 97 && sliceByte src off 4 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 115 && sliceByte src off 4 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 101 then Just KwCase else Nothing
+    100 => if sliceByte src off 4 1 (LTESucc (LTESucc LTEZero)) fits == 97 && sliceByte src off 4 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 116 && sliceByte src off 4 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 97 then Just KwData else Nothing
+    101 => if sliceByte src off 4 1 (LTESucc (LTESucc LTEZero)) fits == 108 && sliceByte src off 4 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 115 && sliceByte src off 4 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 101 then Just KwElse else Nothing
+    111 => if sliceByte src off 4 1 (LTESucc (LTESucc LTEZero)) fits == 112 && sliceByte src off 4 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 101 && sliceByte src off 4 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 110 then Just KwOpen else Nothing
+    116 => if sliceByte src off 4 1 (LTESucc (LTESucc LTEZero)) fits == 104 && sliceByte src off 4 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 101 && sliceByte src off 4 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 110 then Just KwThen else Nothing
+    119 => if sliceByte src off 4 1 (LTESucc (LTESucc LTEZero)) fits == 105 && sliceByte src off 4 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 116 && sliceByte src off 4 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 104 then Just KwWith else Nothing
+    _ => Nothing
+keywordOfBytes src off 5 fits =
+  case sliceByte src off 5 0 (LTESucc LTEZero) fits of
+    105 => if sliceByte src off 5 1 (LTESucc (LTESucc LTEZero)) fits == 110 && sliceByte src off 5 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 102 && sliceByte src off 5 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 105 && sliceByte src off 5 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 120 then Just KwInfix else Nothing
+    112 => if sliceByte src off 5 1 (LTESucc (LTESucc LTEZero)) fits == 114 && sliceByte src off 5 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 111 && sliceByte src off 5 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 111 && sliceByte src off 5 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 102 then Just KwProof else Nothing
+    116 => if sliceByte src off 5 1 (LTESucc (LTESucc LTEZero)) fits == 111 && sliceByte src off 5 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 116 && sliceByte src off 5 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 97 && sliceByte src off 5 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 108 then Just KwTotal else Nothing
+    117 => if sliceByte src off 5 1 (LTESucc (LTESucc LTEZero)) fits == 115 && sliceByte src off 5 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 105 && sliceByte src off 5 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 110 && sliceByte src off 5 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 103 then Just KwUsing else Nothing
+    119 => if sliceByte src off 5 1 (LTESucc (LTESucc LTEZero)) fits == 104 && sliceByte src off 5 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 101 && sliceByte src off 5 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 114 && sliceByte src off 5 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 101 then Just KwWhere else Nothing
+    _ => Nothing
+keywordOfBytes src off 6 fits =
+  case sliceByte src off 6 0 (LTESucc LTEZero) fits of
+    101 => if sliceByte src off 6 1 (LTESucc (LTESucc LTEZero)) fits == 120 && sliceByte src off 6 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 112 && sliceByte src off 6 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 111 && sliceByte src off 6 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 114 && sliceByte src off 6 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 116 then Just KwExport else Nothing
+    102 => if sliceByte src off 6 1 (LTESucc (LTESucc LTEZero)) fits == 111 && sliceByte src off 6 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 114 && sliceByte src off 6 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 97 && sliceByte src off 6 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 108 && sliceByte src off 6 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 108 then Just KwForall else Nothing
+    105 =>
+      case sliceByte src off 6 1 (LTESucc (LTESucc LTEZero)) fits of
+        109 => if sliceByte src off 6 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 112 && sliceByte src off 6 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 111 && sliceByte src off 6 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 114 && sliceByte src off 6 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 116 then Just KwImport else Nothing
+        110 =>
+          case sliceByte src off 6 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits of
+            102 =>
+              case sliceByte src off 6 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits of
+                105 =>
+                  case sliceByte src off 6 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits of
+                    120 =>
+                      case sliceByte src off 6 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits of
+                        108 => Just KwInfixl
+                        114 => Just KwInfixr
+                        _ => Nothing
+                    _ => Nothing
+                _ => Nothing
+            _ => Nothing
+        _ => Nothing
+    109 =>
+      case sliceByte src off 6 1 (LTESucc (LTESucc LTEZero)) fits of
+        111 => if sliceByte src off 6 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 100 && sliceByte src off 6 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 117 && sliceByte src off 6 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 108 && sliceByte src off 6 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 101 then Just KwModule else Nothing
+        117 => if sliceByte src off 6 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 116 && sliceByte src off 6 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 117 && sliceByte src off 6 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 97 && sliceByte src off 6 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 108 then Just KwMutual else Nothing
+        _ => Nothing
+    112 =>
+      case sliceByte src off 6 1 (LTESucc (LTESucc LTEZero)) fits of
+        114 => if sliceByte src off 6 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 101 && sliceByte src off 6 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 102 && sliceByte src off 6 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 105 && sliceByte src off 6 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 120 then Just KwPrefix else Nothing
+        117 => if sliceByte src off 6 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 98 && sliceByte src off 6 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 108 && sliceByte src off 6 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 105 && sliceByte src off 6 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 99 then Just KwPublic else Nothing
+        _ => Nothing
+    114 => if sliceByte src off 6 1 (LTESucc (LTESucc LTEZero)) fits == 101 && sliceByte src off 6 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 99 && sliceByte src off 6 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 111 && sliceByte src off 6 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 114 && sliceByte src off 6 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 100 then Just KwRecord else Nothing
+    _ => Nothing
+keywordOfBytes src off 7 fits =
+  case sliceByte src off 7 0 (LTESucc LTEZero) fits of
+    100 => if sliceByte src off 7 1 (LTESucc (LTESucc LTEZero)) fits == 101 && sliceByte src off 7 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 102 && sliceByte src off 7 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 97 && sliceByte src off 7 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 117 && sliceByte src off 7 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 108 && sliceByte src off 7 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 116 then Just KwDefault else Nothing
+    102 => if sliceByte src off 7 1 (LTESucc (LTESucc LTEZero)) fits == 97 && sliceByte src off 7 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 105 && sliceByte src off 7 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 108 && sliceByte src off 7 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 105 && sliceByte src off 7 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 110 && sliceByte src off 7 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 103 then Just KwFailing else Nothing
+    112 =>
+      case sliceByte src off 7 1 (LTESucc (LTESucc LTEZero)) fits of
+        97 => if sliceByte src off 7 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 114 && sliceByte src off 7 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 116 && sliceByte src off 7 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 105 && sliceByte src off 7 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 97 && sliceByte src off 7 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 108 then Just KwPartial else Nothing
+        114 => if sliceByte src off 7 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 105 && sliceByte src off 7 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 118 && sliceByte src off 7 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 97 && sliceByte src off 7 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 116 && sliceByte src off 7 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 101 then Just KwPrivate else Nothing
+        _ => Nothing
+    114 => if sliceByte src off 7 1 (LTESucc (LTESucc LTEZero)) fits == 101 && sliceByte src off 7 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 119 && sliceByte src off 7 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 114 && sliceByte src off 7 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 105 && sliceByte src off 7 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 116 && sliceByte src off 7 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 101 then Just KwRewrite else Nothing
+    _ => Nothing
+keywordOfBytes src off 8 fits =
+  case sliceByte src off 8 0 (LTESucc LTEZero) fits of
+    97 => if sliceByte src off 8 1 (LTESucc (LTESucc LTEZero)) fits == 117 && sliceByte src off 8 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 116 && sliceByte src off 8 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 111 && sliceByte src off 8 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 98 && sliceByte src off 8 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 105 && sliceByte src off 8 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 110 && sliceByte src off 8 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 100 then Just KwAutobind else Nothing
+    99 => if sliceByte src off 8 1 (LTESucc (LTESucc LTEZero)) fits == 111 && sliceByte src off 8 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 118 && sliceByte src off 8 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 101 && sliceByte src off 8 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 114 && sliceByte src off 8 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 105 && sliceByte src off 8 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 110 && sliceByte src off 8 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 103 then Just KwCovering else Nothing
+    105 => if sliceByte src off 8 1 (LTESucc (LTESucc LTEZero)) fits == 109 && sliceByte src off 8 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 112 && sliceByte src off 8 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 108 && sliceByte src off 8 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 105 && sliceByte src off 8 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 99 && sliceByte src off 8 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 105 && sliceByte src off 8 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 116 then Just KwImplicit else Nothing
+    116 => if sliceByte src off 8 1 (LTESucc (LTESucc LTEZero)) fits == 121 && sliceByte src off 8 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 112 && sliceByte src off 8 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 101 && sliceByte src off 8 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 98 && sliceByte src off 8 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 105 && sliceByte src off 8 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 110 && sliceByte src off 8 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 100 then Just KwTypebind else Nothing
+    _ => Nothing
+keywordOfBytes src off 9 fits =
+  case sliceByte src off 9 0 (LTESucc LTEZero) fits of
+    105 => if sliceByte src off 9 1 (LTESucc (LTESucc LTEZero)) fits == 110 && sliceByte src off 9 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 116 && sliceByte src off 9 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 101 && sliceByte src off 9 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 114 && sliceByte src off 9 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 102 && sliceByte src off 9 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 97 && sliceByte src off 9 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 99 && sliceByte src off 9 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 101 then Just KwInterface else Nothing
+    110 => if sliceByte src off 9 1 (LTESucc (LTESucc LTEZero)) fits == 97 && sliceByte src off 9 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 109 && sliceByte src off 9 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 101 && sliceByte src off 9 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 115 && sliceByte src off 9 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 112 && sliceByte src off 9 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 97 && sliceByte src off 9 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 99 && sliceByte src off 9 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 101 then Just KwNamespace else Nothing
+    _ => Nothing
+keywordOfBytes src off 10 fits =
+  case sliceByte src off 10 0 (LTESucc LTEZero) fits of
+    105 => if sliceByte src off 10 1 (LTESucc (LTESucc LTEZero)) fits == 109 && sliceByte src off 10 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 112 && sliceByte src off 10 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 111 && sliceByte src off 10 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 115 && sliceByte src off 10 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 115 && sliceByte src off 10 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 105 && sliceByte src off 10 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 98 && sliceByte src off 10 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 108 && sliceByte src off 10 9 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))))) fits == 101 then Just KwImpossible else Nothing
+    112 => if sliceByte src off 10 1 (LTESucc (LTESucc LTEZero)) fits == 97 && sliceByte src off 10 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 114 && sliceByte src off 10 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 97 && sliceByte src off 10 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 109 && sliceByte src off 10 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 101 && sliceByte src off 10 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 116 && sliceByte src off 10 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 101 && sliceByte src off 10 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 114 && sliceByte src off 10 9 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))))) fits == 115 then Just KwParameters else Nothing
+    _ => Nothing
+keywordOfBytes src off 14 fits = if sliceByte src off 14 0 (LTESucc LTEZero) fits == 105 && sliceByte src off 14 1 (LTESucc (LTESucc LTEZero)) fits == 109 && sliceByte src off 14 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 112 && sliceByte src off 14 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 108 && sliceByte src off 14 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 101 && sliceByte src off 14 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 109 && sliceByte src off 14 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 101 && sliceByte src off 14 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 110 && sliceByte src off 14 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 116 && sliceByte src off 14 9 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))))) fits == 97 && sliceByte src off 14 10 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))))) fits == 116 && sliceByte src off 14 11 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))))))) fits == 105 && sliceByte src off 14 12 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))))))) fits == 111 && sliceByte src off 14 13 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))))))))) fits == 110 then Just KwImplementation else Nothing
+keywordOfBytes _ _ _ _ = Nothing
+
+||| Base `TokTag` offset for `Keyword`.
+public export
+tokKwBase : Bits8
+tokKwBase = 32
+
+||| Dense 0-based tag of a `Keyword`.
+public export
+keywordTag : Keyword -> Bits8
+keywordTag KwData = 0
+keywordTag KwModule = 1
+keywordTag KwWhere = 2
+keywordTag KwLet = 3
+keywordTag KwIn = 4
+keywordTag KwDo = 5
+keywordTag KwRecord = 6
+keywordTag KwAuto = 7
+keywordTag KwDefault = 8
+keywordTag KwImplicit = 9
+keywordTag KwFailing = 10
+keywordTag KwMutual = 11
+keywordTag KwNamespace = 12
+keywordTag KwParameters = 13
+keywordTag KwWith = 14
+keywordTag KwProof = 15
+keywordTag KwImpossible = 16
+keywordTag KwCase = 17
+keywordTag KwOf = 18
+keywordTag KwIf = 19
+keywordTag KwThen = 20
+keywordTag KwElse = 21
+keywordTag KwForall = 22
+keywordTag KwRewrite = 23
+keywordTag KwTypebind = 24
+keywordTag KwAutobind = 25
+keywordTag KwUsing = 26
+keywordTag KwInterface = 27
+keywordTag KwImplementation = 28
+keywordTag KwOpen = 29
+keywordTag KwImport = 30
+keywordTag KwPublic = 31
+keywordTag KwExport = 32
+keywordTag KwPrivate = 33
+keywordTag KwInfixl = 34
+keywordTag KwInfixr = 35
+keywordTag KwInfix = 36
+keywordTag KwPrefix = 37
+keywordTag KwTotal = 38
+keywordTag KwPartial = 39
+keywordTag KwCovering = 40
+
+||| Flat `TokTag` (`Bits8`) of a `Keyword` in `TokenTape`.
+public export %inline
+keywordTokTag : Keyword -> Bits8
+keywordTokTag x = tokKwBase + keywordTag x
+
+||| Every `Keyword` at its dense tag, read by `keywordAt`.
+public export
+keywordAtTable : Vector 41 Keyword
+keywordAtTable = fromList
+  [ KwData
+  , KwModule
+  , KwWhere
+  , KwLet
+  , KwIn
+  , KwDo
+  , KwRecord
+  , KwAuto
+  , KwDefault
+  , KwImplicit
+  , KwFailing
+  , KwMutual
+  , KwNamespace
+  , KwParameters
+  , KwWith
+  , KwProof
+  , KwImpossible
+  , KwCase
+  , KwOf
+  , KwIf
+  , KwThen
+  , KwElse
+  , KwForall
+  , KwRewrite
+  , KwTypebind
+  , KwAutobind
+  , KwUsing
+  , KwInterface
+  , KwImplementation
+  , KwOpen
+  , KwImport
+  , KwPublic
+  , KwExport
+  , KwPrivate
+  , KwInfixl
+  , KwInfixr
+  , KwInfix
+  , KwPrefix
+  , KwTotal
+  , KwPartial
+  , KwCovering
+  ]
+
+||| Decode a 0-based `Keyword` tag in O(1).
+public export
+keywordAt : Bits8 -> Maybe Keyword
+keywordAt b = index1 keywordAtTable <$> checkIndex 41 (cast b)
+
+||| Flat `TokTag` constants for `Keyword`.
+public export
+TOK_KW_DATA : Bits8
+TOK_KW_DATA = 32
+public export
+TOK_KW_MODULE : Bits8
+TOK_KW_MODULE = 33
+public export
+TOK_KW_WHERE : Bits8
+TOK_KW_WHERE = 34
+public export
+TOK_KW_LET : Bits8
+TOK_KW_LET = 35
+public export
+TOK_KW_IN : Bits8
+TOK_KW_IN = 36
+public export
+TOK_KW_DO : Bits8
+TOK_KW_DO = 37
+public export
+TOK_KW_RECORD : Bits8
+TOK_KW_RECORD = 38
+public export
+TOK_KW_AUTO : Bits8
+TOK_KW_AUTO = 39
+public export
+TOK_KW_DEFAULT : Bits8
+TOK_KW_DEFAULT = 40
+public export
+TOK_KW_IMPLICIT : Bits8
+TOK_KW_IMPLICIT = 41
+public export
+TOK_KW_FAILING : Bits8
+TOK_KW_FAILING = 42
+public export
+TOK_KW_MUTUAL : Bits8
+TOK_KW_MUTUAL = 43
+public export
+TOK_KW_NAMESPACE : Bits8
+TOK_KW_NAMESPACE = 44
+public export
+TOK_KW_PARAMETERS : Bits8
+TOK_KW_PARAMETERS = 45
+public export
+TOK_KW_WITH : Bits8
+TOK_KW_WITH = 46
+public export
+TOK_KW_PROOF : Bits8
+TOK_KW_PROOF = 47
+public export
+TOK_KW_IMPOSSIBLE : Bits8
+TOK_KW_IMPOSSIBLE = 48
+public export
+TOK_KW_CASE : Bits8
+TOK_KW_CASE = 49
+public export
+TOK_KW_OF : Bits8
+TOK_KW_OF = 50
+public export
+TOK_KW_IF : Bits8
+TOK_KW_IF = 51
+public export
+TOK_KW_THEN : Bits8
+TOK_KW_THEN = 52
+public export
+TOK_KW_ELSE : Bits8
+TOK_KW_ELSE = 53
+public export
+TOK_KW_FORALL : Bits8
+TOK_KW_FORALL = 54
+public export
+TOK_KW_REWRITE : Bits8
+TOK_KW_REWRITE = 55
+public export
+TOK_KW_TYPEBIND : Bits8
+TOK_KW_TYPEBIND = 56
+public export
+TOK_KW_AUTOBIND : Bits8
+TOK_KW_AUTOBIND = 57
+public export
+TOK_KW_USING : Bits8
+TOK_KW_USING = 58
+public export
+TOK_KW_INTERFACE : Bits8
+TOK_KW_INTERFACE = 59
+public export
+TOK_KW_IMPLEMENTATION : Bits8
+TOK_KW_IMPLEMENTATION = 60
+public export
+TOK_KW_OPEN : Bits8
+TOK_KW_OPEN = 61
+public export
+TOK_KW_IMPORT : Bits8
+TOK_KW_IMPORT = 62
+public export
+TOK_KW_PUBLIC : Bits8
+TOK_KW_PUBLIC = 63
+public export
+TOK_KW_EXPORT : Bits8
+TOK_KW_EXPORT = 64
+public export
+TOK_KW_PRIVATE : Bits8
+TOK_KW_PRIVATE = 65
+public export
+TOK_KW_INFIXL : Bits8
+TOK_KW_INFIXL = 66
+public export
+TOK_KW_INFIXR : Bits8
+TOK_KW_INFIXR = 67
+public export
+TOK_KW_INFIX : Bits8
+TOK_KW_INFIX = 68
+public export
+TOK_KW_PREFIX : Bits8
+TOK_KW_PREFIX = 69
+public export
+TOK_KW_TOTAL : Bits8
+TOK_KW_TOTAL = 70
+public export
+TOK_KW_PARTIAL : Bits8
+TOK_KW_PARTIAL = 71
+public export
+TOK_KW_COVERING : Bits8
+TOK_KW_COVERING = 72
+
 ||| A symbol the language reserves.
 public export
 data Reserved
@@ -359,3 +706,281 @@ Eq Reserved where
   SymTilde == SymTilde = True
   SymAt == SymAt = True
   _ == _ = False
+
+||| The symbol the UTF-8 byte slice `[off, off + len)` spells, without allocating a `String`.
+public export
+reservedOfBytes : Vector n Bits8 -> (off, len : Nat) -> (0 fits : LTE (off + len) n) -> Maybe Reserved
+reservedOfBytes src off 1 fits =
+  case sliceByte src off 1 0 (LTESucc LTEZero) fits of
+    33 => Just SymBang
+    37 => Just SymPercent
+    38 => Just SymAmpersand
+    40 => Just SymParen
+    41 => Just SymParenClose
+    44 => Just SymComma
+    58 => Just SymColon
+    59 => Just SymSemicolon
+    61 => Just SymEquals
+    63 => Just SymQuestion
+    64 => Just SymAt
+    91 => Just SymBracket
+    92 => Just SymBackslash
+    93 => Just SymBracketClose
+    95 => Just SymUnderscore
+    96 => Just SymBackquote
+    123 => Just SymBrace
+    124 => Just SymBar
+    125 => Just SymBraceClose
+    126 => Just SymTilde
+    _ => Nothing
+reservedOfBytes src off 2 fits =
+  case sliceByte src off 2 0 (LTESucc LTEZero) fits of
+    36 => if sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits == 61 then Just SymUpdate else Nothing
+    42 => if sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits == 42 then Just SymStarStar else Nothing
+    45 => if sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits == 62 then Just SymArrow else Nothing
+    46 =>
+      case sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits of
+        40 => Just SymDotParen
+        46 => Just SymDotDot
+        _ => Nothing
+    58 => if sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits == 61 then Just SymAssign else Nothing
+    60 => if sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits == 45 then Just SymLeftArrow else Nothing
+    61 => if sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits == 62 then Just SymFatArrow else Nothing
+    64 => if sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits == 123 then Just SymAtBrace else Nothing
+    91 =>
+      case sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits of
+        60 => Just SymSnocBracket
+        62 => Just SymListBracket
+        124 => Just SymIdiom
+        _ => Nothing
+    96 =>
+      case sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits of
+        40 => Just SymQuoteParen
+        91 => Just SymQuoteBracket
+        123 => Just SymQuoteBrace
+        _ => Nothing
+    124 => if sliceByte src off 2 1 (LTESucc (LTESucc LTEZero)) fits == 93 then Just SymIdiomClose else Nothing
+    _ => Nothing
+reservedOfBytes src off 3 fits =
+  case sliceByte src off 3 0 (LTESucc LTEZero) fits of
+    46 => if sliceByte src off 3 1 (LTESucc (LTESucc LTEZero)) fits == 91 && sliceByte src off 3 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 124 then Just SymDotIdiom else Nothing
+    124 => if sliceByte src off 3 1 (LTESucc (LTESucc LTEZero)) fits == 124 && sliceByte src off 3 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 124 then Just SymDocBar else Nothing
+    _ => Nothing
+reservedOfBytes _ _ _ _ = Nothing
+
+||| Base `TokTag` offset for `Reserved`.
+public export
+tokSymBase : Bits8
+tokSymBase = 73
+
+||| Dense 0-based tag of a `Reserved`.
+public export
+reservedTag : Reserved -> Bits8
+reservedTag SymComma = 0
+reservedTag SymSemicolon = 1
+reservedTag SymUnderscore = 2
+reservedTag SymBackquote = 3
+reservedTag SymDotParen = 4
+reservedTag SymDotIdiom = 5
+reservedTag SymAtBrace = 6
+reservedTag SymIdiom = 7
+reservedTag SymParen = 8
+reservedTag SymBrace = 9
+reservedTag SymSnocBracket = 10
+reservedTag SymListBracket = 11
+reservedTag SymBracket = 12
+reservedTag SymQuoteParen = 13
+reservedTag SymQuoteBrace = 14
+reservedTag SymQuoteBracket = 15
+reservedTag SymParenClose = 16
+reservedTag SymIdiomClose = 17
+reservedTag SymBraceClose = 18
+reservedTag SymBracketClose = 19
+reservedTag SymPercent = 20
+reservedTag SymBackslash = 21
+reservedTag SymColon = 22
+reservedTag SymEquals = 23
+reservedTag SymAssign = 24
+reservedTag SymUpdate = 25
+reservedTag SymBar = 26
+reservedTag SymDocBar = 27
+reservedTag SymLeftArrow = 28
+reservedTag SymArrow = 29
+reservedTag SymFatArrow = 30
+reservedTag SymQuestion = 31
+reservedTag SymBang = 32
+reservedTag SymAmpersand = 33
+reservedTag SymStarStar = 34
+reservedTag SymDotDot = 35
+reservedTag SymTilde = 36
+reservedTag SymAt = 37
+
+||| Flat `TokTag` (`Bits8`) of a `Reserved` in `TokenTape`.
+public export %inline
+reservedTokTag : Reserved -> Bits8
+reservedTokTag x = tokSymBase + reservedTag x
+
+||| Every `Reserved` at its dense tag, read by `reservedAt`.
+public export
+reservedAtTable : Vector 38 Reserved
+reservedAtTable = fromList
+  [ SymComma
+  , SymSemicolon
+  , SymUnderscore
+  , SymBackquote
+  , SymDotParen
+  , SymDotIdiom
+  , SymAtBrace
+  , SymIdiom
+  , SymParen
+  , SymBrace
+  , SymSnocBracket
+  , SymListBracket
+  , SymBracket
+  , SymQuoteParen
+  , SymQuoteBrace
+  , SymQuoteBracket
+  , SymParenClose
+  , SymIdiomClose
+  , SymBraceClose
+  , SymBracketClose
+  , SymPercent
+  , SymBackslash
+  , SymColon
+  , SymEquals
+  , SymAssign
+  , SymUpdate
+  , SymBar
+  , SymDocBar
+  , SymLeftArrow
+  , SymArrow
+  , SymFatArrow
+  , SymQuestion
+  , SymBang
+  , SymAmpersand
+  , SymStarStar
+  , SymDotDot
+  , SymTilde
+  , SymAt
+  ]
+
+||| Decode a 0-based `Reserved` tag in O(1).
+public export
+reservedAt : Bits8 -> Maybe Reserved
+reservedAt b = index1 reservedAtTable <$> checkIndex 38 (cast b)
+
+||| Flat `TokTag` constants for `Reserved`.
+public export
+TOK_SYM_COMMA : Bits8
+TOK_SYM_COMMA = 73
+public export
+TOK_SYM_SEMICOLON : Bits8
+TOK_SYM_SEMICOLON = 74
+public export
+TOK_SYM_UNDERSCORE : Bits8
+TOK_SYM_UNDERSCORE = 75
+public export
+TOK_SYM_BACKQUOTE : Bits8
+TOK_SYM_BACKQUOTE = 76
+public export
+TOK_SYM_DOT_PAREN : Bits8
+TOK_SYM_DOT_PAREN = 77
+public export
+TOK_SYM_DOT_IDIOM : Bits8
+TOK_SYM_DOT_IDIOM = 78
+public export
+TOK_SYM_AT_BRACE : Bits8
+TOK_SYM_AT_BRACE = 79
+public export
+TOK_SYM_IDIOM : Bits8
+TOK_SYM_IDIOM = 80
+public export
+TOK_SYM_PAREN : Bits8
+TOK_SYM_PAREN = 81
+public export
+TOK_SYM_BRACE : Bits8
+TOK_SYM_BRACE = 82
+public export
+TOK_SYM_SNOC_BRACKET : Bits8
+TOK_SYM_SNOC_BRACKET = 83
+public export
+TOK_SYM_LIST_BRACKET : Bits8
+TOK_SYM_LIST_BRACKET = 84
+public export
+TOK_SYM_BRACKET : Bits8
+TOK_SYM_BRACKET = 85
+public export
+TOK_SYM_QUOTE_PAREN : Bits8
+TOK_SYM_QUOTE_PAREN = 86
+public export
+TOK_SYM_QUOTE_BRACE : Bits8
+TOK_SYM_QUOTE_BRACE = 87
+public export
+TOK_SYM_QUOTE_BRACKET : Bits8
+TOK_SYM_QUOTE_BRACKET = 88
+public export
+TOK_SYM_PAREN_CLOSE : Bits8
+TOK_SYM_PAREN_CLOSE = 89
+public export
+TOK_SYM_IDIOM_CLOSE : Bits8
+TOK_SYM_IDIOM_CLOSE = 90
+public export
+TOK_SYM_BRACE_CLOSE : Bits8
+TOK_SYM_BRACE_CLOSE = 91
+public export
+TOK_SYM_BRACKET_CLOSE : Bits8
+TOK_SYM_BRACKET_CLOSE = 92
+public export
+TOK_SYM_PERCENT : Bits8
+TOK_SYM_PERCENT = 93
+public export
+TOK_SYM_BACKSLASH : Bits8
+TOK_SYM_BACKSLASH = 94
+public export
+TOK_SYM_COLON : Bits8
+TOK_SYM_COLON = 95
+public export
+TOK_SYM_EQUALS : Bits8
+TOK_SYM_EQUALS = 96
+public export
+TOK_SYM_ASSIGN : Bits8
+TOK_SYM_ASSIGN = 97
+public export
+TOK_SYM_UPDATE : Bits8
+TOK_SYM_UPDATE = 98
+public export
+TOK_SYM_BAR : Bits8
+TOK_SYM_BAR = 99
+public export
+TOK_SYM_DOC_BAR : Bits8
+TOK_SYM_DOC_BAR = 100
+public export
+TOK_SYM_LEFT_ARROW : Bits8
+TOK_SYM_LEFT_ARROW = 101
+public export
+TOK_SYM_ARROW : Bits8
+TOK_SYM_ARROW = 102
+public export
+TOK_SYM_FAT_ARROW : Bits8
+TOK_SYM_FAT_ARROW = 103
+public export
+TOK_SYM_QUESTION : Bits8
+TOK_SYM_QUESTION = 104
+public export
+TOK_SYM_BANG : Bits8
+TOK_SYM_BANG = 105
+public export
+TOK_SYM_AMPERSAND : Bits8
+TOK_SYM_AMPERSAND = 106
+public export
+TOK_SYM_STAR_STAR : Bits8
+TOK_SYM_STAR_STAR = 107
+public export
+TOK_SYM_DOT_DOT : Bits8
+TOK_SYM_DOT_DOT = 108
+public export
+TOK_SYM_TILDE : Bits8
+TOK_SYM_TILDE = 109
+public export
+TOK_SYM_AT : Bits8
+TOK_SYM_AT = 110

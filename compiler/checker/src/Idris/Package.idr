@@ -18,7 +18,6 @@ import System.File
 import Libraries.Data.StringMap
 import Libraries.Data.StringTrie
 import Libraries.Data.WithDefault
-import Libraries.Text.Parser
 import Libraries.Utils.Path
 import Libraries.Text.PrettyPrint.Prettyprinter.Render.String
 
@@ -64,11 +63,11 @@ data DescField  : Type where
   PUnsupported  : FC -> CheckerRefusal -> DescField
 
 -- A property written with a value, with the evidence that it is one.
-assignedProperty : Rule n r (Subset Property (\p => propertyForm p = Assigned))
-assignedProperty = terminal "Expected property" $
-                            \case
-                              PropertyWord p => assigned p
-                              _ => Nothing
+assignedProperty : Rule (Subset Property (\p => propertyForm p = Assigned))
+assignedProperty = pkgTerminal "Expected property" $
+                     \case
+                       PropertyWord p => assigned p
+                       _ => Nothing
   where
     assigned : (p : Property) -> Maybe (Subset Property (\q => propertyForm q = Assigned))
     assigned p with (propertyForm p) proof written
@@ -77,84 +76,99 @@ assignedProperty = terminal "Expected property" $
       _ | Bounded = Nothing
 
 -- The property written with bounds.
-langVersionProperty : Rule n r ()
-langVersionProperty = terminal "Expected property langversion" $
-                               \case
-                                 PropertyWord PropLangVersion => Just ()
-                                 _ => Nothing
+langVersionProperty : Rule ()
+langVersionProperty = pkgTerminal "Expected property langversion" $
+                        \case
+                          PropertyWord PropLangVersion => Just ()
+                          _ => Nothing
 
 -- A field: its property read once, as the lexer's kind, then what that
 -- property is written with.
 total
-field : String -> Rule n r DescField
-field fname
-      = do start <- location
-           langVersionProperty
-           mustWork $ do
-             lvs <- langversions
-             end <- location
-             pure (PLangVersions (fcFrom start end) lvs)
-    <|> do start <- location
-           Element p written <- assignedProperty
-           mustWork (valueOf p written start)
+field : String -> Rule DescField
+field fname =
+  pkgAlt
+    (\xs =>
+      let start = pkgLoc xs in
+      case langVersionProperty xs of
+        PkgErr f e => PkgErr f e
+        PkgOk {rest = r1} sp1 () =>
+          case pkgMustWork (langversions r1) of
+            PkgErr f e => PkgErr f e
+            PkgOk {rest = r2} sp2 lvs =>
+              PkgOk (stepAdd sp1 sp2) (PLangVersions (fcFrom start (pkgLoc r2)) lvs))
+    (\xs =>
+      let start = pkgLoc xs in
+      case assignedProperty xs of
+        PkgErr f e => PkgErr f e
+        PkgOk {rest = r1} sp1 (Element p written) =>
+          case pkgMustWork (valueOf p written start r1) of
+            PkgErr f e => PkgErr f e
+            PkgOk sp2 v => PkgOk (stepAdd sp1 sp2) v)
   where
     data Bound = LT PkgVersion Bool | GT PkgVersion Bool
 
     fcFrom : (Int, Int) -> (Int, Int) -> FC
     fcFrom start end = MkFC (PhysicalPkgSrc fname) start end
 
-    -- Each bound, and the grammars made of bounds, read after a property's
-    -- name, so below the field's bound.
-    bound : Rule n True (List Bound)
-    bound
-        = do lte
-             vs <- sepBy1 dot' integerLit
-             pure [LT (MkPkgVersion (fromInteger <$> vs)) True]
-      <|> do gte
-             vs <- sepBy1 dot' integerLit
-             pure [GT (MkPkgVersion (fromInteger <$> vs)) True]
-      <|> do lt
-             vs <- sepBy1 dot' integerLit
-             pure [LT (MkPkgVersion (fromInteger <$> vs)) False]
-      <|> do gt
-             vs <- sepBy1 dot' integerLit
-             pure [GT (MkPkgVersion (fromInteger <$> vs)) False]
-      <|> do eqop
-             vs <- sepBy1 dot' integerLit
-             pure [LT (MkPkgVersion (fromInteger <$> vs)) True,
-                   GT (MkPkgVersion (fromInteger <$> vs)) True]
+    boundOp : Rule () -> (PkgVersion -> List Bound) -> Rule (List Bound)
+    boundOp op mk xs =
+      case op xs of
+        PkgErr f e => PkgErr f e
+        PkgOk {rest = r1} sp1 () =>
+          case pkgSepBy1 dot' integerLit r1 of
+            PkgErr f e => PkgErr f e
+            PkgOk sp2 vs => PkgOk (stepAdd sp1 sp2) (mk (MkPkgVersion (fromInteger <$> vs)))
 
-    mkBound : List Bound -> PkgVersionBounds -> EmptyRule n True PkgVersionBounds
-    mkBound (LT b i :: bs) pkgbs
-        = maybe (mkBound bs ({ upperBound := Just b,
-                               upperInclusive := i } pkgbs))
-                (\_ => fail "Dependency already has an upper bound")
-                pkgbs.upperBound
-    mkBound (GT b i :: bs) pkgbs
-        = maybe (mkBound bs ({ lowerBound := Just b,
-                               lowerInclusive := i } pkgbs))
-                (\_ => fail "Dependency already has a lower bound")
-                pkgbs.lowerBound
-    mkBound [] pkgbs = pure pkgbs
+    bound : Rule (List Bound)
+    bound =
+      pkgAlt (boundOp lte (\v => [LT v True])) $
+      pkgAlt (boundOp gte (\v => [GT v True])) $
+      pkgAlt (boundOp lt  (\v => [LT v False])) $
+      pkgAlt (boundOp gt  (\v => [GT v False])) $
+             (boundOp eqop (\v => [LT v True, GT v True]))
 
-    langversions : EmptyRule n True PkgVersionBounds
-    langversions
-        = do bs <- sepBy andop bound
-             mkBound (concat bs) anyBounds
+    mkBound : List Bound -> PkgVersionBounds -> EmptyRule PkgVersionBounds
+    mkBound (LT b i :: bs) pkgbs xs =
+      maybe (mkBound bs ({ upperBound := Just b, upperInclusive := i } pkgbs) xs)
+            (\_ => pkgFail "Dependency already has an upper bound" xs)
+            pkgbs.upperBound
+    mkBound (GT b i :: bs) pkgbs xs =
+      maybe (mkBound bs ({ lowerBound := Just b, lowerInclusive := i } pkgbs) xs)
+            (\_ => pkgFail "Dependency already has a lower bound" xs)
+            pkgbs.lowerBound
+    mkBound [] pkgbs _ = PkgOk StepSame pkgbs
 
-    depends : Rule n True Depends
-    depends
-        = do name <- packageName
-             bs <- sepBy andop bound
-             pure (MkDepends name !(mkBound (concat bs) anyBounds))
+    langversions : EmptyRule PkgVersionBounds
+    langversions xs =
+      case pkgSepBy andop bound xs of
+        PkgErr f e => PkgErr f e
+        PkgOk {rest = r1} sp1 bs =>
+          case mkBound (concat bs) anyBounds r1 of
+            PkgErr f e => PkgErr f e
+            PkgOk sp2 v => PkgOk (stepAdd sp1 sp2) v
 
-    -- A string value, the field read from `start`.
-    str : (FC -> String -> DescField) -> (start : (Int, Int)) -> Rule n True DescField
-    str fieldConstructor start
-        = do equals
-             s <- stringLit
-             end <- location
-             pure $ fieldConstructor (fcFrom start end) s
+    depends : Rule Depends
+    depends xs =
+      case packageName xs of
+        PkgErr f e => PkgErr f e
+        PkgOk {rest = r1} sp1 name =>
+          case pkgSepBy andop bound r1 of
+            PkgErr f e => PkgErr f e
+            PkgOk {rest = r2} sp2 bs =>
+              case mkBound (concat bs) anyBounds r2 of
+                PkgErr f e => PkgErr f e
+                PkgOk sp3 bnds => PkgOk (stepAdd (stepAdd sp1 sp2) sp3) (MkDepends name bnds)
+
+    str : (FC -> String -> DescField) -> (start : (Int, Int)) -> Rule DescField
+    str fieldConstructor start xs =
+      case equals xs of
+        PkgErr f e => PkgErr f e
+        PkgOk {rest = r1} sp1 () =>
+          case stringLit r1 of
+            PkgErr f e => PkgErr f e
+            PkgOk {rest = r2} sp2 s =>
+              PkgOk (stepAdd sp1 sp2) (fieldConstructor (fcFrom start (pkgLoc r2)) s)
 
     describes : FC -> String -> DescField
     describes _ _ = PDescribes
@@ -162,73 +176,91 @@ field fname
     script : (p : Property) -> (0 _ : IsScript p) -> FC -> String -> DescField
     script p isScript fc _ = PUnsupported fc (Script p isScript)
 
-    -- What a property written with a value is written with, the field read
-    -- from `start`.
-    valueOf : (p : Property) -> (0 _ : propertyForm p = Assigned) -> (start : (Int, Int)) -> Rule n True DescField
-    valueOf PropPackage Refl _ impossible
-    valueOf PropLangVersion Refl _ impossible
-    valueOf PropAuthors _ start = str describes start
-    valueOf PropMaintainers _ start = str describes start
-    valueOf PropLicense _ start = str describes start
-    valueOf PropBrief _ start = str describes start
-    valueOf PropReadme _ start = str describes start
-    valueOf PropHomepage _ start = str describes start
-    valueOf PropSourceLoc _ start = str describes start
-    valueOf PropBugTracker _ start = str describes start
-    valueOf PropOptions _ start = str POpts start
-    valueOf PropOpts _ start = str POpts start
-    valueOf PropSourceDir _ start = str PSourceDir start
-    valueOf PropDataDir _ start = str PDataDir start
-    valueOf PropBuildDir _ start = str PBuildDir start
-    valueOf PropOutputDir _ start = str POutputDir start
-    valueOf PropPrebuild _ start = str (script PropPrebuild BeforeBuild) start
-    valueOf PropPostbuild _ start = str (script PropPostbuild AfterBuild) start
-    valueOf PropPreinstall _ start = str (script PropPreinstall BeforeInstall) start
-    valueOf PropPostinstall _ start = str (script PropPostinstall AfterInstall) start
-    valueOf PropPreclean _ start = str (script PropPreclean BeforeClean) start
-    valueOf PropPostclean _ start = str (script PropPostclean AfterClean) start
-    valueOf PropVersion _ start
-        = do equals
-             vs <- stringLit <||> sepBy1 dot' integerLit
-             end <- location
-             the (EmptyRule _ _ _) $ case vs of
-                Left v   => pure (PVersionDep (fcFrom start end) v)
-                Right vs => pure (PVersion (fcFrom start end)
-                                    (MkPkgVersion (fromInteger <$> vs)))
-    valueOf PropDepends _ _
-        = do equals
-             ds <- sep depends
-             pure (PDepends ds)
-    valueOf PropModules _ _
-        = do equals
-             ms <- sep (do start <- location
-                           m <- moduleIdent
-                           end <- location
-                           pure (fcFrom start end, m))
-             pure (PModules ms)
-    valueOf PropMain _ _
-        = do equals
-             start <- location
-             m <- moduleIdent
-             end <- location
-             pure (PMainMod (fcFrom start end) m)
-    valueOf PropExecutable _ start
-        = do equals
-             e <- (stringLit <|> packageName)
-             end <- location
-             pure (PUnsupported (fcFrom start end) (Executable e))
+    valueOf : (p : Property) -> (0 _ : propertyForm p = Assigned) -> (start : (Int, Int)) -> Rule DescField
+    valueOf PropPackage Refl _ _ impossible
+    valueOf PropLangVersion Refl _ _ impossible
+    valueOf PropAuthors _ start xs = str describes start xs
+    valueOf PropMaintainers _ start xs = str describes start xs
+    valueOf PropLicense _ start xs = str describes start xs
+    valueOf PropBrief _ start xs = str describes start xs
+    valueOf PropReadme _ start xs = str describes start xs
+    valueOf PropHomepage _ start xs = str describes start xs
+    valueOf PropSourceLoc _ start xs = str describes start xs
+    valueOf PropBugTracker _ start xs = str describes start xs
+    valueOf PropOptions _ start xs = str POpts start xs
+    valueOf PropOpts _ start xs = str POpts start xs
+    valueOf PropSourceDir _ start xs = str PSourceDir start xs
+    valueOf PropDataDir _ start xs = str PDataDir start xs
+    valueOf PropBuildDir _ start xs = str PBuildDir start xs
+    valueOf PropOutputDir _ start xs = str POutputDir start xs
+    valueOf PropPrebuild _ start xs = str (script PropPrebuild BeforeBuild) start xs
+    valueOf PropPostbuild _ start xs = str (script PropPostbuild AfterBuild) start xs
+    valueOf PropPreinstall _ start xs = str (script PropPreinstall BeforeInstall) start xs
+    valueOf PropPostinstall _ start xs = str (script PropPostinstall AfterInstall) start xs
+    valueOf PropPreclean _ start xs = str (script PropPreclean BeforeClean) start xs
+    valueOf PropPostclean _ start xs = str (script PropPostclean AfterClean) start xs
+    valueOf PropVersion _ start xs =
+      case equals xs of
+        PkgErr f e => PkgErr f e
+        PkgOk {rest = r1} sp1 () =>
+          case pkgAltEither stringLit (pkgSepBy1 dot' integerLit) r1 of
+            PkgErr f e => PkgErr f e
+            PkgOk {rest = r2} sp2 vs =>
+              let fc = fcFrom start (pkgLoc r2) in
+              case vs of
+                Left v   => PkgOk (stepAdd sp1 sp2) (PVersionDep fc v)
+                Right ns => PkgOk (stepAdd sp1 sp2) (PVersion fc (MkPkgVersion (fromInteger <$> ns)))
+    valueOf PropDepends _ _ xs =
+      case equals xs of
+        PkgErr f e => PkgErr f e
+        PkgOk {rest = r1} sp1 () =>
+          case sep depends r1 of
+            PkgErr f e => PkgErr f e
+            PkgOk sp2 ds => PkgOk (stepAdd sp1 sp2) (PDepends ds)
+    valueOf PropModules _ _ xs =
+      case equals xs of
+        PkgErr f e => PkgErr f e
+        PkgOk {rest = r1} sp1 () =>
+          case sep (\ys =>
+                     let s = pkgLoc ys in
+                     case moduleIdent ys of
+                       PkgErr f e => PkgErr f e
+                       PkgOk {rest = r2} spM m => PkgOk spM (fcFrom s (pkgLoc r2), m)) r1 of
+            PkgErr f e => PkgErr f e
+            PkgOk sp2 ms => PkgOk (stepAdd sp1 sp2) (PModules ms)
+    valueOf PropMain _ _ xs =
+      case equals xs of
+        PkgErr f e => PkgErr f e
+        PkgOk {rest = r1} sp1 () =>
+          let s = pkgLoc r1 in
+          case moduleIdent r1 of
+            PkgErr f e => PkgErr f e
+            PkgOk {rest = r2} sp2 m => PkgOk (stepAdd sp1 sp2) (PMainMod (fcFrom s (pkgLoc r2)) m)
+    valueOf PropExecutable _ start xs =
+      case equals xs of
+        PkgErr f e => PkgErr f e
+        PkgOk {rest = r1} sp1 () =>
+          case pkgAlt stringLit packageName r1 of
+            PkgErr f e => PkgErr f e
+            PkgOk {rest = r2} sp2 e => PkgOk (stepAdd sp1 sp2) (PUnsupported (fcFrom start (pkgLoc r2)) (Executable e))
 
 total
-parsePkgDesc : String -> Rule n r (String, List DescField)
-parsePkgDesc fname
-    = do packageHeading
-         name <- packageName
-         fields <- many (field fname)
-         EndOfInput <- peek
-            | DotSepIdent _ name => fail "Unrecognised property \{show name}"
-            | PropertyWord p => fail "Unrecognised property \{show (propertySpelling p)}"
-            | tok => fail "Expected end of file"
-         pure (name, fields)
+parsePkgDesc : String -> Rule (String, List DescField)
+parsePkgDesc fname xs =
+  case packageHeading xs of
+    PkgErr f e => PkgErr f e
+    PkgOk {rest = r1} sp1 () =>
+      case packageName r1 of
+        PkgErr f e => PkgErr f e
+        PkgOk {rest = r2} sp2 name =>
+          case pkgMany (field fname) r2 of
+            PkgErr f e => PkgErr f e
+            PkgOk {rest = r3} sp3 fields =>
+              case r3 of
+                MkLocated EndOfInput _ :: _ => PkgOk {rest = r3} (stepAdd (stepAdd sp1 sp2) sp3) (name, fields)
+                MkLocated (DotSepIdent _ nm) _ :: _ => pkgFail "Unrecognised property \{show nm}" r3
+                MkLocated (PropertyWord p) _ :: _ => pkgFail "Unrecognised property \{show (propertySpelling p)}" r3
+                _ => pkgFail "Expected end of file" r3
 
 data ParsedMods : Type where
 
