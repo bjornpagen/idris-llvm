@@ -146,6 +146,7 @@ int main(int argc, char **argv) {
 
   LlvmEmitOptions emitOpts{
       .target = target, .checkedRuntime = cli.checkedRuntime, .optimize = cli.optimize,
+      .emitIr = (cli.emit == EmitKind::Llvm),
       .emitAsm = (cli.emit == EmitKind::Asm),
       .emitObject = (cli.emit == EmitKind::Obj || cli.emit == EmitKind::Exe),
       .emitNvptxIr = (target.backend == BackendKind::PTX),

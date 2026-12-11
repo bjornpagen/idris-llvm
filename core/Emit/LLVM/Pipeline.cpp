@@ -7,16 +7,22 @@
 
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
+#include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/DiagnosticHandler.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Linker/Linker.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Object/Archive.h"
+#include "llvm/Object/ObjectFile.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Program.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
@@ -24,6 +30,11 @@
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/IPO/AlwaysInliner.h"
+#include "llvm/Transforms/IPO/GlobalDCE.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 
 #include <cstring>
@@ -154,6 +165,160 @@ uint64_t computeMaxStackBytes(const llvm::Module &llvmMod,
   return worst + redZoneBytes;
 }
 
+bool stripInlineIncompatibleAttrs(llvm::Function &fn) {
+  fn.removeFnAttr(llvm::Attribute::NoInline);
+  fn.removeFnAttr(llvm::Attribute::OptimizeNone);
+  fn.removeFnAttr(llvm::Attribute::StackProtect);
+  fn.removeFnAttr(llvm::Attribute::StackProtectReq);
+  fn.removeFnAttr(llvm::Attribute::StackProtectStrong);
+  fn.removeFnAttr("target-cpu");
+  fn.removeFnAttr("target-features");
+  fn.removeFnAttr("probe-stack");
+  fn.removeFnAttr("stack-protector-buffer-size");
+  fn.addFnAttr(llvm::Attribute::AlwaysInline);
+  return true;
+}
+
+bool linkRuntimeBitcode(llvm::Module &dst, const std::string &archivePath, bool postO3, bool checkedRuntime) {
+  if (archivePath.empty()) return false;
+  if (postO3 && checkedRuntime) return false;
+  auto bufOrErr = llvm::MemoryBuffer::getFile(archivePath);
+  if (!bufOrErr) return false;
+  auto archOrErr = llvm::object::Archive::create((*bufOrErr)->getMemBufferRef());
+  if (!archOrErr) { llvm::consumeError(archOrErr.takeError()); return false; }
+
+  const llvm::Triple dstTriple(dst.getTargetTriple());
+  auto wantMember = [&](llvm::StringRef name) -> bool {
+    if (postO3) return name == "Counting.cpp.o" || name == "Cells.cpp.o";
+    return name == "Arithmetic.cpp.o" || name == "Bitwise.cpp.o" || name == "Compare.cpp.o" ||
+           name == "Conversions.cpp.o" || name == "Words.cpp.o" || name == "Counting.cpp.o" ||
+           name == "Frames.cpp.o";
+  };
+  auto isEligibleFn = [&](llvm::StringRef member, const llvm::Function &fn) -> bool {
+    llvm::StringRef n = fn.getName();
+    if (postO3) {
+      if (member == "Counting.cpp.o") return n == "idris_rt_free_token" || n == "idris_rt_free_maybe_token";
+      if (member == "Cells.cpp.o") return n == "idris_rt_cell" || n == "_ZN2rt5alloc8freeCellEPv";
+      return false;
+    }
+    if (member == "Frames.cpp.o")
+      return n == "idris_rt_frame_push" || n == "idris_rt_frame_top" || n == "idris_rt_frame_pop";
+    if (member == "Counting.cpp.o")
+      return n.starts_with("idris_rt_") && n != "idris_rt_free_token" && n != "idris_rt_free_maybe_token";
+    return n.starts_with("idris_rt_") && fn.hasFnAttribute(llvm::Attribute::AlwaysInline);
+  };
+  auto dstUsesAny = [&](llvm::StringRef member, const llvm::Module &rtMod) -> bool {
+    for (const llvm::Function &f : rtMod) {
+      if (f.isDeclaration() || !isEligibleFn(member, f)) continue;
+      if (llvm::Function *df = dst.getFunction(f.getName()); df && df->isDeclaration() && !df->use_empty())
+        return true;
+    }
+    return false;
+  };
+
+  bool linkedAny = false;
+  llvm::Error err = llvm::Error::success();
+  for (const auto &child : (*archOrErr)->children(err)) {
+    auto nameOrErr = child.getName();
+    if (!nameOrErr) { llvm::consumeError(nameOrErr.takeError()); continue; }
+    llvm::StringRef memberName = *nameOrErr;
+    if (!wantMember(memberName)) continue;
+
+    auto objBufOrErr = child.getMemoryBufferRef();
+    if (!objBufOrErr) { llvm::consumeError(objBufOrErr.takeError()); continue; }
+    auto objOrErr = llvm::object::ObjectFile::createObjectFile(*objBufOrErr);
+    if (!objOrErr) { llvm::consumeError(objOrErr.takeError()); continue; }
+
+    llvm::StringRef bcBytes;
+    for (const auto &sec : (*objOrErr)->sections()) {
+      auto secName = sec.getName();
+      if (!secName) { llvm::consumeError(secName.takeError()); continue; }
+      if (*secName == "__bitcode" || *secName == ".llvmbc") {
+        if (auto c = sec.getContents()) { bcBytes = *c; break; }
+        else llvm::consumeError(c.takeError());
+      }
+    }
+    if (bcBytes.empty()) continue;
+
+    auto rtModOrErr = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bcBytes, memberName), dst.getContext());
+    if (!rtModOrErr) { llvm::consumeError(rtModOrErr.takeError()); continue; }
+    std::unique_ptr<llvm::Module> rtMod = std::move(*rtModOrErr);
+    llvm::Triple rtTriple(rtMod->getTargetTriple());
+    if (rtTriple.getArch() != dstTriple.getArch() || rtTriple.getOS() != dstTriple.getOS()) continue;
+
+    llvm::StripDebugInfo(*rtMod);
+    if (auto *u = rtMod->getNamedGlobal("llvm.used")) u->eraseFromParent();
+    if (auto *u = rtMod->getNamedGlobal("llvm.compiler.used")) u->eraseFromParent();
+    rtMod->setTargetTriple(dst.getTargetTriple());
+    rtMod->setDataLayout(dst.getDataLayout());
+
+    // Skip members none of whose eligible entry points are referenced by dst,
+    // except Cells.cpp.o post-O3 when free_token was just imported and calls freeCell.
+    bool needed = dstUsesAny(memberName, *rtMod);
+    if (postO3 && memberName == "Cells.cpp.o" && !needed) {
+      for (llvm::StringRef sym : {"_ZN2rt5alloc8freeCellEPv", "idris_rt_free_token", "idris_rt_free_maybe_token"})
+        if (llvm::Function *fc = dst.getFunction(sym); fc && !fc->use_empty()) { needed = true; break; }
+    }
+    if (!needed) continue;
+
+    const bool isWholeMember = (!postO3 && memberName == "Frames.cpp.o");
+    std::vector<std::string> linkedNames;
+    if (isWholeMember) {
+      for (llvm::Function &f : *rtMod) {
+        if (f.isDeclaration()) continue;
+        if (isEligibleFn(memberName, f)) {
+          stripInlineIncompatibleAttrs(f);
+          linkedNames.push_back(f.getName().str());
+        } else {
+          f.removeFnAttr("target-cpu"); f.removeFnAttr("target-features");
+        }
+      }
+    } else {
+      while (!rtMod->aliases().empty()) {
+        llvm::GlobalAlias &ga = *rtMod->aliases().begin();
+        ga.replaceAllUsesWith(ga.getAliasee());
+        ga.eraseFromParent();
+      }
+      for (llvm::GlobalVariable &gv : rtMod->globals()) {
+        if (gv.isDeclaration()) continue;
+        if (gv.isConstant() && (gv.hasLocalLinkage() || gv.getName().starts_with(".str"))) {
+          gv.setLinkage(llvm::GlobalValue::PrivateLinkage);
+          gv.setComdat(nullptr);
+        } else {
+          gv.setInitializer(nullptr);
+          gv.setLinkage(llvm::GlobalValue::ExternalLinkage);
+          gv.setComdat(nullptr);
+          gv.setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::None);
+        }
+      }
+      for (llvm::Function &f : *rtMod) {
+        if (f.isDeclaration()) continue;
+        if (isEligibleFn(memberName, f)) {
+          f.setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
+          f.setComdat(nullptr);
+          f.setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
+          stripInlineIncompatibleAttrs(f);
+          linkedNames.push_back(f.getName().str());
+        } else {
+          f.deleteBody();
+          f.setLinkage(llvm::GlobalValue::ExternalLinkage);
+          f.setComdat(nullptr);
+          f.setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::None);
+        }
+      }
+    }
+
+    if (llvm::Linker::linkModules(dst, std::move(rtMod))) continue;
+    if (isWholeMember) {
+      for (const std::string &fnName : linkedNames)
+        if (llvm::Function *f = dst.getFunction(fnName)) f->setLinkage(llvm::GlobalValue::InternalLinkage);
+    }
+    linkedAny = true;
+  }
+  llvm::consumeError(std::move(err));
+  return linkedAny;
+}
+
 } // namespace
 
 Result<LlvmEmitResult> emitLLVM(const UIRModule &mod, const LayoutTable &layouts, const LlvmEmitOptions &opts) {
@@ -183,6 +348,7 @@ Result<LlvmEmitResult> emitLLVM(const UIRModule &mod, const LayoutTable &layouts
   if (auto v = verifyLlvmModule(llvmMod, "pre-O3"); !v) return std::unexpected(v.error());
 
   if (opts.optimize && tm) {
+    if (!opts.emitNvptxIr) linkRuntimeBitcode(llvmMod, opts.runtimeArchivePath, false, opts.checkedRuntime);
     llvm::LoopAnalysisManager lam; llvm::FunctionAnalysisManager fam;
     llvm::CGSCCAnalysisManager cgam; llvm::ModuleAnalysisManager mam;
     llvm::PipelineTuningOptions pto;
@@ -192,11 +358,31 @@ Result<LlvmEmitResult> emitLLVM(const UIRModule &mod, const LayoutTable &layouts
     pb.registerFunctionAnalyses(fam); pb.registerLoopAnalyses(lam);
     pb.crossRegisterProxies(lam, fam, cgam, mam);
     pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3).run(llvmMod, mam);
+    if (!opts.emitNvptxIr && linkRuntimeBitcode(llvmMod, opts.runtimeArchivePath, true, opts.checkedRuntime)) {
+      llvm::LoopAnalysisManager lam2; llvm::FunctionAnalysisManager fam2;
+      llvm::CGSCCAnalysisManager cgam2; llvm::ModuleAnalysisManager mam2;
+      llvm::PassBuilder pb2(ctx, tm.get(), pto);
+      pb2.registerModuleAnalyses(mam2); pb2.registerCGSCCAnalyses(cgam2);
+      pb2.registerFunctionAnalyses(fam2); pb2.registerLoopAnalyses(lam2);
+      pb2.crossRegisterProxies(lam2, fam2, cgam2, mam2);
+      llvm::ModulePassManager mpm;
+      mpm.addPass(llvm::AlwaysInlinerPass());
+      mpm.addPass(llvm::AlwaysInlinerPass());
+      llvm::FunctionPassManager fpm;
+      fpm.addPass(llvm::InstCombinePass());
+      fpm.addPass(llvm::SimplifyCFGPass());
+      fpm.addPass(llvm::EarlyCSEPass());
+      mpm.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(fpm)));
+      mpm.addPass(llvm::GlobalDCEPass());
+      mpm.run(llvmMod, mam2);
+    }
     if (auto v = verifyLlvmModule(llvmMod, "post-O3"); !v) return std::unexpected(v.error());
   }
 
   LlvmEmitResult out;
-  { llvm::raw_string_ostream irOs(out.llvmIr); llvmMod.print(irOs, nullptr); }
+  if (opts.emitIr) {
+    llvm::raw_string_ostream irOs(out.llvmIr); llvmMod.print(irOs, nullptr);
+  }
   if (opts.emitAsm) {
     std::unique_ptr<llvm::Module> asmMod = opts.emitObject ? llvm::CloneModule(llvmMod) : nullptr;
     auto buf = emitCodeBuffer(*tm, asmMod ? *asmMod : llvmMod, llvm::CodeGenFileType::AssemblyFile, tripleStr);

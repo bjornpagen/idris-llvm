@@ -21,6 +21,7 @@ struct LlvmEmitOptions {
   HwTarget target;
   bool checkedRuntime = false;
   bool optimize = true;
+  bool emitIr = true;
   bool emitAsm = false;
   bool emitObject = false;
   bool emitNvptxIr = false;

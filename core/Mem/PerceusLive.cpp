@@ -222,8 +222,16 @@ PerceusScope analyzePerceusScope(const UIRModule &mod, const FnGraph &fg, Region
   }
   for (const UOpNode &nd : fg.nodes) {
     sc.ownKind[nd.nodeId] = classifyValue(nd);
+    if (nd.op == Op::Load && isPerceusTrackedTy(nd.ty) && !isStrictlyLinearTy(nd.ty)) {
+      // Mutable container slots (IORef/IOArray/LArray) may be overwritten by a
+      // later Store or IO call before the loaded value's last use; take an
+      // owned reference immediately so the slot overwrite cannot drop it live.
+      sc.promotedFieldOwned[nd.nodeId] = 1u;
+      sc.ownKind[nd.nodeId] = ValOwnKind::Owned;
+      continue;
+    }
     if (sc.ownKind[nd.nodeId] != ValOwnKind::BorrowedView) continue;
-    if ((nd.op == Op::Field || nd.op == Op::Load || nd.op == Op::ArrayIndex ||
+    if ((nd.op == Op::Field || nd.op == Op::ArrayIndex ||
          nd.op == Op::ArrayView || nd.op == Op::Guard || nd.op == Op::Cast) && !nd.src.empty()) {
       sc.viewContainers[nd.nodeId] = {nd.src[0]};
     } else if (nd.op == Op::Where && nd.src.size() >= 3u) {
