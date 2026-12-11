@@ -1,8 +1,8 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Function and structured region lowering, iterative pure-value materialization,
-||| fused unique/shared unpack optimization, exhaustive 45-op dispatch, `tailcc`
-||| + `musttail` call lowering, `OpGuard`, and demangled crash diagnostics.
+||| fused unique/shared unpack optimization, exhaustive direct 45-op dispatch,
+||| `tailcc` + `musttail` call lowering, `OpGuard`, and demangled crash diagnostics.
 module UOp.Emit.LLVM.Control
 
 import Data.Bits
@@ -12,13 +12,17 @@ import Data.String
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Analysis
-import UOp.Emit.LLVM.EmitIR
-import UOp.Emit.LLVM.Loops
+import UOp.Emit.LLVM.Types
+import UOp.Emit.LLVM.Constants
+import UOp.Emit.LLVM.RcFast
+import UOp.Emit.LLVM.Drop
+import UOp.Emit.LLVM.ScalarOps
+import UOp.Emit.LLVM.CellOps
 import UOp.Emit.LLVM.MemoStr
+import UOp.Emit.LLVM.Loops
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
-import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
 
@@ -54,13 +58,10 @@ stripLastFnSuffix cs =
     Just prefixRev => reverse prefixRev
     Nothing        => cs
   where
-    -- Look for reversed `"__f"` (`'f' :: '_' :: '_' :: rest`) after >= 1 digit.
     findLastTag : List Char -> List Char -> Maybe (List Char)
     findLastTag [] _ = Nothing
     findLastTag ('f' :: '_' :: '_' :: rest) digits =
-      if not (isNil digits) && all isAsciiDigitC digits
-        then Just rest
-        else Nothing
+      if not (isNil digits) && all isAsciiDigitC digits then Just rest else Nothing
     findLastTag (c :: rest) digits =
       if isAsciiDigitC c then findLastTag rest (c :: digits) else Nothing
 
@@ -116,106 +117,111 @@ emitCrashCall : EmitCrashFn
 emitCrashCall fs cause loc srcs = do
   fnTxt <- internTextConstant (demangleCrashFnName fs.fg.fnName)
   plTxt <- internTextConstant (formatCrashLoc loc)
-  let cCode = valI32 (cast (crashCauseCode cause))
+  let cCode = ci32 (cast (crashCauseCode cause))
   case (cause, srcs) of
     (CrashUserMessage, s0 :: _) => do
-      sym <- declRtSimple "idris_rt_crash_message_at" LLVoid [LLPtr, LLPtr, LLPtr] Nothing True True False
-      ignore (emitCall LLVoid sym [s0, fnTxt, plTxt])
+      sym <- declRt "idris_rt_crash_message_at" lVoid [lPtr, lPtr, lPtr] EffDefault True True False
+      _   <- emitCall CCC lVoid sym [s0, fnTxt, plTxt]
+      pure ()
     (CrashExitStatusOutOfRange, s0 :: _) => do
-      op64 <- if s0.ty == llI64 then pure s0 else emitCast "sext" s0 llI64
-      sym  <- declRtSimple "idris_rt_crash_operand_at" LLVoid [llI32, llI64, LLPtr, LLPtr] Nothing True True False
-      ignore (emitCall LLVoid sym [cCode, op64, fnTxt, plTxt])
+      op64 <- if s0.ty == lI64 then pure s0 else emitCastInst "sext" s0 lI64
+      sym  <- declRt "idris_rt_crash_operand_at" lVoid [lI32, lI64, lPtr, lPtr] EffDefault True True False
+      _    <- emitCall CCC lVoid sym [cCode, op64, fnTxt, plTxt]
+      pure ()
     _ => do
-      sym <- declRtSimple "idris_rt_crash_at" LLVoid [llI32, LLPtr, LLPtr] Nothing True True False
-      ignore (emitCall LLVoid sym [cCode, fnTxt, plTxt])
+      sym <- declRt "idris_rt_crash_at" lVoid [lI32, lPtr, lPtr] EffDefault True True False
+      _   <- emitCall CCC lVoid sym [cCode, fnTxt, plTxt]
+      pure ()
 
 -- 2. Fuel-Free Pure Operand Materialization (bounded structurally by fg.nodes)
 
-materializeGo : List UOpNode -> OpsCallbacks -> FnEmitCtx -> UOpId -> EmitM (LlvmVal, FnEmitCtx)
-materializeListGo : List UOpNode -> OpsCallbacks -> FnEmitCtx -> List UOpId -> EmitM (List LlvmVal, FnEmitCtx)
+materializeGo : List UOpNode -> FnState -> UOpId -> EmitM (LlvmVal, FnState)
+materializeListGo : List UOpNode -> FnState -> List UOpId -> EmitM (List LlvmVal, FnState)
 
-materializeGo bound ops fs uid =
+materializeGo bound fs uid =
   case nmLookup uid fs.vals of
     Just v  => pure (v, fs)
     Nothing =>
-      case nmLookup uid fs.nodeById of
-        Nothing => emitFail ("missing UOpId v" ++ show uid)
+      case nmLookup uid fs.nodeMap of
+        Nothing => failEmit ("missing UOpId v" ++ show uid)
         Just nd =>
           case bound of
-            []        => emitFail ("cyclic pure operand DAG at v" ++ show uid)
+            []        => failEmit ("cyclic pure operand DAG at v" ++ show uid)
             (_ :: b') => do
-              (_, fs1) <- materializeListGo b' ops fs nd.src
-              val      <- ops.emitPureNode fs1 nd
+              (srcVals, fs1) <- materializeListGo b' fs nd.src
+              val            <- emitPureNodeWith emitExtCall fs1 nd srcVals
               pure (val, { vals := nmInsert uid val fs1.vals } fs1)
 
-materializeListGo _ _ fs [] = pure ([], fs)
-materializeListGo bound ops fs (s :: ss) = do
-  (v, fs1)  <- materializeGo bound ops fs s
-  (vs, fs2) <- materializeListGo bound ops fs1 ss
+materializeListGo _ fs [] = pure ([], fs)
+materializeListGo bound fs (s :: ss) = do
+  (v, fs1)  <- materializeGo bound fs s
+  (vs, fs2) <- materializeListGo bound fs1 ss
   pure (v :: vs, fs2)
 
 public export
-materializeVal : OpsCallbacks -> FnEmitCtx -> UOpId -> EmitM (LlvmVal, FnEmitCtx)
-materializeVal ops fs uid = materializeGo fs.fg.nodes ops fs uid
+materializeVal : FnState -> UOpId -> EmitM (LlvmVal, FnState)
+materializeVal fs uid = materializeGo fs.fg.nodes fs uid
 
 public export
-materializeSrcs : OpsCallbacks -> FnEmitCtx -> UOpNode -> EmitM (List LlvmVal, FnEmitCtx)
-materializeSrcs ops fs nd = materializeListGo fs.fg.nodes ops fs nd.src
+materializeSrcs : FnState -> UOpNode -> EmitM (List LlvmVal, FnState)
+materializeSrcs fs nd = materializeListGo fs.fg.nodes fs nd.src
 
 -- 3. OpGuard Emission (all 8 GuardKinds returning witnessed srcs[0])
 
-emitGuard : FnEmitCtx -> UOpNode -> List LlvmVal -> EmitM LlvmVal
+emitGuard : FnState -> UOpNode -> List LlvmVal -> EmitM LlvmVal
 emitGuard fs nd srcs = do
   let (gk, cc, loc) = case nd.arg of
         ArgGuard g c l => (g, c, l)
         _              => (GuardNonZero, CrashPremiseFalse, MkLoc "" 0 0)
   s0 <- case srcs of
           (v0 :: _) => pure v0
-          []        => emitFail "OpGuard requires at least one operand"
-  cond <- buildGuardCond gk srcs
-  failLbl <- freshLabel "guard.fail"
-  okLbl   <- freshLabel "guard.ok"
-  emitCondBr cond okLbl failLbl
-  setCurBlock failLbl
+          []        => failEmit "OpGuard requires at least one operand"
+  cond   <- buildGuardCond gk srcs
+  failBB <- mkBB "guard.fail"
+  okBB   <- mkBB "guard.ok"
+  emitCondBr cond okBB failBB
+  setInsertPoint failBB
   emitCrashCall fs cc loc srcs
   emitUnreachable
-  setCurBlock okLbl
+  setInsertPoint okBB
   pure s0
   where
     buildGuardCond : GuardKind -> List LlvmVal -> EmitM LlvmVal
-    buildGuardCond GuardNonZero (v0 :: _) = emitICmp "ne" v0 (valIntZero v0.ty)
+    buildGuardCond GuardNonZero (v0 :: _) =
+      emitICmp "ne" v0 (mkConstInt (fromMaybe 64 (llvmIntBits v0.ty)) 0)
     buildGuardCond GuardInBounds (v0 :: v1 :: _) = emitICmp "ult" v0 v1
     buildGuardCond GuardInRange (v0 :: v1 :: v2 :: _) = do
-      let z = valI64 0
-      c0 <- emitICmp "sge" v0 z
-      c1 <- emitICmp "sge" v1 z
-      a0 <- emitBinOp "and" llI1 c0 c1
-      c2 <- emitICmp "sle" v0 v2
-      rem <- emitBinOp "sub" llI64 v2 v0
-      c3 <- emitICmp "sle" v1 rem
-      a1 <- emitBinOp "and" llI1 c2 c3
-      emitBinOp "and" llI1 a0 a1
+      let z = ci64 0
+      c0  <- emitICmp "sge" v0 z
+      c1  <- emitICmp "sge" v1 z
+      a0  <- emitBinOp "and" c0 c1
+      c2  <- emitICmp "sle" v0 v2
+      rem <- emitBinOp "sub" v2 v0
+      c3  <- emitICmp "sle" v1 rem
+      a1  <- emitBinOp "and" c2 c3
+      emitBinOp "and" a0 a1
     buildGuardCond GuardNonEmpty (v0 :: _) = do
-      lenSym <- declStrLenRt "idris_rt_str_bytes_length"
-      len    <- emitCall llI64 lenSym [v0]
-      emitICmp "ne" len (valI64 0)
+      lenSym <- rtStrBytesLen
+      len    <- emitCall CCC lI64 lenSym [v0]
+      emitICmp "ne" len (ci64 0)
     buildGuardCond GuardFinite (v0 :: _) = do
-      let inf = MkLlvmVal llI64 "9218868437227405312" -- 0x7FF0000000000000
-      bits   <- emitCast "bitcast" v0 llI64
-      masked <- emitBinOp "and" llI64 bits inf
+      let inf = mkConstInt 64 9218868437227405312 -- 0x7FF0000000000000
+      bits   <- emitCastInst "bitcast" v0 lI64
+      masked <- emitBinOp "and" bits inf
       emitICmp "ne" masked inf
     buildGuardCond GuardFitsByte (v0 :: _) =
-      if intLlvmBits v0.ty <= 8 then pure valTrue
-      else emitICmp "ult" v0 (MkLlvmVal v0.ty "256")
+      let bw = fromMaybe 64 (llvmIntBits v0.ty)
+      in if bw <= 8 then pure (boolVal True)
+         else emitICmp "ult" v0 (mkConstInt bw 256)
     buildGuardCond GuardHoldsString (v0 :: _) =
-      if v0.ty == llI64 then do
-        sym <- declRtSimple "idris_rt_handle_holds_string" llI1 [llI64] (Just MemRead) False False False
-        emitCall llI1 sym [v0]
-      else pure valTrue
+      if v0.ty == lI64 then do
+        sym <- declRt "idris_rt_handle_holds_string" lI1 [lI64] EffReadOnly False False False
+        emitCall CCC lI1 sym [v0]
+      else pure (boolVal True)
     buildGuardCond GuardDistinctBuf (v0 :: v1 :: _) = emitICmp "ne" v0 v1
-    buildGuardCond _ _ = pure valTrue
+    buildGuardCond _ _ = pure (boolVal True)
 
--- 4. Exhaustive 45-Op Dispatch, Fused Unpack & Region-Tree Lowering
+-- 4. Exhaustive 45-Op Direct Dispatch, Fused Unpack & Region-Tree Lowering
 
 record FieldDupInfo where
   constructor MkFieldDupInfo
@@ -226,21 +232,20 @@ record FieldDupInfo where
 asFieldNode : NatMap UOpNode -> UOpId -> Maybe (UOpId, Nat, Nat, Nat, Ty)
 asFieldNode nmap uid =
   case nmLookup uid nmap of
-    Just nd =>
-      case (nd.op, nd.src, nd.arg) of
-        (OpField, [xId], ArgField sid cid fidx) => Just (xId, sid, cid, fidx, nd.ty)
-        _ => Nothing
+    Just nd => case (nd.op, nd.src, nd.arg) of
+      (OpField, [xId], ArgField sid cid fidx) => Just (xId, sid, cid, fidx, nd.ty)
+      _ => Nothing
     Nothing => Nothing
 
 data UnpackPlan
   = NoUnpack
   | MkUnpackPlan (List UOpId) (List FieldDupInfo) UOpId Bool (List UOpId)
 
-scanFusedUnpack : FnEmitCtx -> UOpId -> Nat -> Nat -> List UOpId ->
+scanFusedUnpack : FnState -> UOpId -> Nat -> Nat -> List UOpId ->
                   List UOpId -> List FieldDupInfo -> UnpackPlan
 scanFusedUnpack _ _ _ _ [] _ _ = NoUnpack
 scanFusedUnpack fs xId sumId ctorId (sid :: rest) preRev fdupsRev =
-  case nmLookup sid fs.nodeById of
+  case nmLookup sid fs.nodeMap of
     Nothing => NoUnpack
     Just nd =>
       let isEndReset = nd.op == OpReset && nd.src == [xId]
@@ -251,7 +256,7 @@ scanFusedUnpack fs xId sumId ctorId (sid :: rest) preRev fdupsRev =
          else case (nd.op, nd.src) of
            (OpDup, [v]) =>
              if v == xId then NoUnpack
-             else case asFieldNode fs.nodeById v of
+             else case asFieldNode fs.nodeMap v of
                Just (vx, vs, vc, vf, vty) =>
                  if vx == xId && vs == sumId && vc == ctorId && isManagedTy vty
                    then scanFusedUnpack fs xId sumId ctorId rest preRev (MkFieldDupInfo sid vf v :: fdupsRev)
@@ -262,18 +267,17 @@ scanFusedUnpack fs xId sumId ctorId (sid :: rest) preRev fdupsRev =
                then scanFusedUnpack fs xId sumId ctorId rest (sid :: preRev) fdupsRev
                else NoUnpack
 
-findUnpackCandidate : LayoutTable -> FnEmitCtx -> List UOpId -> Maybe (UOpId, CtorLayout, UnpackPlan)
+findUnpackCandidate : LayoutTable -> FnState -> List UOpId -> Maybe (UOpId, CtorLayout, UnpackPlan)
 findUnpackCandidate _ _ [] = Nothing
 findUnpackCandidate tbl fs stmts@(s0 :: _) =
   let firstField =
-        case asFieldNode fs.nodeById s0 of
+        case asFieldNode fs.nodeMap s0 of
           Just info => Just info
           Nothing   =>
-            case nmLookup s0 fs.nodeById of
-              Just nd =>
-                case (nd.op, nd.src) of
-                  (OpDup, [v]) => asFieldNode fs.nodeById v
-                  _            => Nothing
+            case nmLookup s0 fs.nodeMap of
+              Just nd => case (nd.op, nd.src) of
+                (OpDup, [v]) => asFieldNode fs.nodeMap v
+                _            => Nothing
               Nothing => Nothing
   in case firstField of
        Nothing => Nothing
@@ -289,21 +293,20 @@ findUnpackCandidate tbl fs stmts@(s0 :: _) =
                    NoUnpack => Nothing
                    plan     => Just (xId, cl, plan)
 
-repeatDup : OpsCallbacks -> Nat -> LlvmVal -> Ty -> EmitM ()
-repeatDup _   Z     _ _ = pure ()
-repeatDup ops (S k) v t = ops.emitDup v t >> repeatDup ops k v t
+repeatDup : Nat -> LlvmVal -> Ty -> EmitM ()
+repeatDup Z     _ _ = pure ()
+repeatDup (S k) v t = emitDup v t >> repeatDup k v t
 
-emitExitVal : ReturnMode -> Maybe (String, Maybe LlvmVal) -> LlvmVal -> EmitM ()
-emitExitVal RetFn _ rv = emitRet rv
-emitExitVal RetInline Nothing rv = emitRet rv
-emitExitVal RetInline (Just (exitBlk, mPhi)) rv = do
-  cur <- getCurBlock
+emitExitVal : ReturnMode -> Maybe (BlockId, Maybe PhiId) -> LlvmVal -> EmitM ()
+emitExitVal RMFnReturn   _       rv = emitRet rv
+emitExitVal RMInlineExit Nothing rv = emitRet rv
+emitExitVal RMInlineExit (Just (exitBB, mPhi)) rv = do
+  cur <- getInsertBlock
   case mPhi of
-    Just phi => addPhiIncoming exitBlk phi rv cur
+    Just pid => addPhiIncoming pid rv cur
     Nothing  => pure ()
-  emitBr exitBlk
+  emitBr exitBB
 
--- Build non-inline region BFS tree order bounded structurally by `fg.regions`.
 bfsRegionOrder : List RegionNode -> RegionId -> List RegionId
 bfsRegionOrder allRgns rootRgn =
   let childMap = foldl addChild nmEmpty allRgns
@@ -323,309 +326,313 @@ bfsRegionOrder allRgns rootRgn =
     go (_ :: step) cm (r :: qs) acc =
       go step cm (qs ++ fromMaybe [] (nmLookup r cm)) (r :: acc)
 
-wirePhiArgs : List (LlvmVal, String) -> List LlvmVal -> String -> EmitM ()
+wirePhiArgs : List PhiId -> List LlvmVal -> BlockId -> EmitM ()
 wirePhiArgs [] [] _ = pure ()
-wirePhiArgs ((phi, blk) :: ps) (v :: vs) predLbl = do
-  addPhiIncoming blk phi v predLbl
-  wirePhiArgs ps vs predLbl
-wirePhiArgs _ _ _ = emitFail "OpJump arg count mismatch"
+wirePhiArgs (pid :: ps) (v :: vs) predBB = do
+  addPhiIncoming pid v predBB
+  wirePhiArgs ps vs predBB
+wirePhiArgs _ _ _ = failEmit "OpJump arg count mismatch"
+
+resolveCallee : ArgPayload -> EmitM (String, CallConv, LlvmTy)
+resolveCallee (ArgCall idx nm) = do
+  st <- getState
+  let resolvedName = if nm /= "" then nm else fromMaybe "" (nmLookup idx st.fnNameByIdx)
+  if resolvedName == ""
+    then failEmit ("call unknown callee idx " ++ show idx)
+    else case smLookup resolvedName st.fnRetTyByName of
+      Nothing  => failEmit ("call unknown callee '" ++ resolvedName ++ "'")
+      Just rty =>
+        let cc = fromMaybe CCC (smLookup resolvedName st.fnCCByName)
+        in pure (resolvedName, cc, rty)
+resolveCallee _ = failEmit "call node missing ArgCall payload"
+
+firstSrcWithTy : FnState -> UOpNode -> List LlvmVal -> EmitM (LlvmVal, Ty)
+firstSrcWithTy fs nd srcs =
+  case (nd.src, srcs) of
+    (id0 :: _, v0 :: _) =>
+      case nmLookup id0 fs.nodeMap of
+        Just n0 => pure (v0, n0.ty)
+        Nothing => failEmit ("missing source node v" ++ show id0)
+    _ => failEmit ("op " ++ show nd.op ++ " requires source operand")
 
 mutual
-  emitNodeWith : List RegionNode -> OpsCallbacks -> FnEmitCtx -> UOpId ->
-                 ReturnMode -> Maybe (String, Maybe LlvmVal) -> EmitM FnEmitCtx
-  emitNodeWith remRgns ops fs uid retMode inlineExit = do
-    nd <- case nmLookup uid fs.nodeById of
+  emitNodeWith : List RegionNode -> FnState -> UOpId ->
+                 ReturnMode -> Maybe (BlockId, Maybe PhiId) -> EmitM FnState
+  emitNodeWith remRgns fs uid retMode inlineExit = do
+    nd <- case nmLookup uid fs.nodeMap of
             Just n  => pure n
-            Nothing => emitFail ("missing UOpNode v" ++ show uid)
+            Nothing => failEmit ("missing UOpNode v" ++ show uid)
     if opRole nd.op == RolePure
       then case nmLookup uid fs.vals of
         Just _  => pure fs
         Nothing => do
-          (v, fs1) <- materializeVal ops fs uid
+          (v, fs1) <- materializeVal fs uid
           pure ({ vals := nmInsert uid v fs1.vals } fs1)
       else do
-      (srcs, fs1) <- materializeSrcs ops fs nd
-      let bindVal : LlvmVal -> FnEmitCtx -> EmitM FnEmitCtx
-          bindVal v ctx = pure ({ vals := nmInsert uid v ctx.vals } ctx)
-          lowerSub : LowerRegionFn
-          lowerSub = case remRgns of
-                       []         => \_, _, _, _ => emitFail "nested inline region depth exceeded region count"
-                       (_ :: r')  => lowerRegionTreeWith r' ops
-      case nd.op of
-        OpParam => pure fs1
-        OpJoin  => bindVal valUnit fs1
-        OpLoop  => bindVal valUnit fs1
-        OpJump  => do
-          let dstRgn = case nd.arg of ArgJump r => r; _ => 0
-          dstBlk <- case nmLookup dstRgn fs1.rgnEntryBlk of
-                      Just b  => pure b
-                      Nothing => emitFail "OpJump targets unknown region"
-          cur <- getCurBlock
-          case nmLookup dstRgn fs1.rgnPhis of
-            Just phis => wirePhiArgs phis srcs cur
-            Nothing   => pure ()
-          emitBr dstBlk
-          pure fs1
-        OpSwitch => do
-          let (arms, defRgn) = case nd.arg of ArgSwitch as d => (as, d); _ => ([], 0)
-          defBlk <- case nmLookup defRgn fs1.rgnEntryBlk of
-                      Just b  => pure b
-                      Nothing => emitFail "OpSwitch missing default region"
-          scrut <- case srcs of
-                     (s0 :: _) => pure s0
-                     []        => emitFail "OpSwitch missing scrutinee"
-          armPairs <- traverse (\(k, tgtR) =>
-                                  case nmLookup tgtR fs1.rgnEntryBlk of
-                                    Just b  => pure (maskIntConstVal scrut.ty k, b)
-                                    Nothing => emitFail "OpSwitch missing arm region")
-                               arms
-          emitSwitch scrut defBlk armPairs
-          pure fs1
-        OpReturn => do
-          let rv = case srcs of (s0 :: _) => s0; [] => valUnit
-          emitExitVal retMode inlineExit rv
-          pure fs1
-        OpCall => do
-          (calleeSym, calleeCC, calleeRetTy) <- resolveCallee nd.arg
-          res <- emitCallWith "" calleeCC calleeRetTy calleeSym srcs
-          bindVal res fs1
-        OpTailCall => do
-          (calleeSym, calleeCC, calleeRetTy) <- resolveCallee nd.arg
-          let canMust = hasFlag nd.flags nfMustTail
-                     && retMode == RetFn
-                     && fs1.usesTailCC
-                     && calleeCC == "tailcc"
-                     && calleeRetTy == fs1.retLlvmTy
-              tPrefix = if canMust then "musttail" else "tail"
-          res <- emitCallWith tPrefix calleeCC calleeRetTy calleeSym srcs
-          emitExitVal retMode inlineExit res
-          pure fs1
-        OpGuard => do
-          v <- emitGuard fs1 nd srcs
-          bindVal v fs1
-        OpCrash => do
-          let (cc, loc) = case nd.arg of ArgCrash c l => (c, l); _ => (CrashNoClauseMatched, MkLoc "" 0 0)
-          emitCrashCall fs1 cc loc srcs
-          emitUnreachable
-          pure fs1
-        OpUnreachable => emitUnreachable >> pure fs1
-        OpWait => do
-          let (resRgn, canRgn) = case nd.arg of ArgWait r c => (r, c); _ => (0, 0)
-          resBlk <- case nmLookup resRgn fs1.rgnEntryBlk of
-                      Just b  => pure b
-                      Nothing => emitFail "OpWait missing resume region"
-          canBlk <- case nmLookup canRgn fs1.rgnEntryBlk of
-                      Just b  => pure b
-                      Nothing => emitFail "OpWait missing cancel region"
-          s0 <- case srcs of (v0 :: _) => pure v0; [] => emitFail "OpWait missing handle"
-          awSym  <- declRtSimple "idris_rt_shard_await" LLPtr [llI64] Nothing False False False
-          resPtr <- emitCall LLPtr awSym [s0]
-          case nmLookup resRgn fs1.rgnPhis of
-            Just ((phi, phiBlk) :: _) => do
-              inV <- if phi.ty == LLPtr then pure resPtr else emitLoadAt phi.ty resPtr 0 0
-              cur <- getCurBlock
-              addPhiIncoming phiBlk phi inV cur
-            _ => pure ()
-          ne <- emitICmp "ne" resPtr valNullPtr
-          emitCondBr ne resBlk canBlk
-          pure fs1
-        OpCon => do
-          v <- ops.emitCon nd srcs
-          bindVal v fs1
-        OpLambda => emitFail "EmitLLVM requires Defunc pass before OpLambda/OpApply"
-        OpApply  => emitFail "EmitLLVM requires Defunc pass before OpLambda/OpApply"
-        OpMemoDelay => do
-          v <- emitMemoDelay ops lowerSub fs1 nd srcs
-          bindVal v fs1
-        OpMemoForce => do
-          s0 <- case srcs of (v0 :: _) => pure v0; [] => emitFail "OpMemoForce missing thunk"
-          v  <- emitMemoForce ops emitCrashCall fs1 nd s0
-          bindVal v fs1
-        OpArrayBuild => do
-          (v, fs2) <- emitArrayBuild lowerSub fs1 nd srcs
-          bindVal v fs2
-        OpRange => do
-          s0  <- case srcs of (v0 :: _) => pure v0; [] => emitFail "OpRange missing extent"
-          fs2 <- emitRange lowerSub fs1 nd s0
-          bindVal valUnit fs2
-        OpReduce =>
-          case srcs of
-            (s0 :: s1 :: _) => do
-              (v, fs2) <- emitReduce ops lowerSub fs1 nd s0 s1
-              bindVal v fs2
-            _ => emitFail "OpReduce requires extent and init"
-        OpBarrier => do
-          emitRawInst "fence seq_cst"
-          bindVal valUnit fs1
-        OpAlloc => do
-          s0 <- case srcs of (v0 :: _) => pure v0; [] => emitFail "OpAlloc missing count"
-          v  <- ops.emitAlloc fs1 nd s0
-          bindVal v fs1
-        OpLoad => do
-          v <- ops.emitLoad fs1 nd srcs
-          bindVal v fs1
-        OpStore => do
-          ops.emitStore fs1 nd srcs
-          bindVal valUnit fs1
-        OpExchange => do
-          v <- ops.emitExchange fs1 nd srcs
-          bindVal v fs1
-        OpSwap => do
-          ops.emitSwap fs1 nd srcs
-          bindVal valUnit fs1
-        OpArrayUpdate => do
-          fs2 <- emitArrayUpdate lowerSub fs1 nd srcs
-          bindVal valUnit fs2
-        OpStrConcat => do
-          v <- emitStrConcat srcs
-          bindVal v fs1
-        OpStrWrite => do
-          v <- emitStrWrite fs1 nd srcs
-          bindVal v fs1
-        OpDup => do
-          (s0, t0) <- firstSrcWithTy fs1 nd srcs
-          ops.emitDup s0 t0
-          bindVal valUnit fs1
-        OpDrop => do
-          (s0, t0) <- firstSrcWithTy fs1 nd srcs
-          let dk = case nd.arg of ArgDrop d => d; _ => DropFull
-          ops.emitDropOfTy s0 t0 dk
-          bindVal valUnit fs1
-        OpIsUnique => do
-          (s0, t0) <- firstSrcWithTy fs1 nd srcs
-          v <- ops.emitIsUnique s0 t0
-          bindVal v fs1
-        OpReset => do
-          (s0, t0) <- firstSrcWithTy fs1 nd srcs
-          v <- ops.emitReset s0 t0
-          bindVal v fs1
-        OpReuse => do
-          v <- ops.emitReuse nd srcs
-          bindVal v fs1
-        OpHole => do
-          v <- ops.emitHole fs1 nd srcs
-          bindVal v fs1
-        OpFrameOp => do
-          v <- ops.emitFrameOp nd srcs
-          bindVal v fs1
-        OpExtCall => do
-          v <- emitExtCall nd srcs
-          bindVal v fs1
-        _ => emitFail ("unhandled Op in EmitLLVM: " ++ show nd.op)
+        (srcs, fs1) <- materializeSrcs fs nd
+        let bindVal : LlvmVal -> FnState -> EmitM FnState
+            bindVal v ctx = pure ({ vals := nmInsert uid v ctx.vals } ctx)
+            lowerSub : LowerRegionFn
+            lowerSub = case remRgns of
+                         []        => \_, _, _, _ => failEmit "nested inline region depth exceeded region count"
+                         (_ :: r') => lowerRegionTreeWith r'
+        case nd.op of
+          OpParam => pure fs1
+          OpJoin  => bindVal unitVal fs1
+          OpLoop  => bindVal unitVal fs1
+          OpJump  => do
+            let dstRgn = case nd.arg of ArgJump r => r; _ => 0
+            dstBB <- case nmLookup dstRgn fs1.rgnEntryBB of
+                       Just b  => pure b
+                       Nothing => failEmit "OpJump targets unknown region"
+            cur <- getInsertBlock
+            case nmLookup dstRgn fs1.rgnPhis of
+              Just phis => wirePhiArgs phis srcs cur
+              Nothing   => pure ()
+            emitBr dstBB
+            pure fs1
+          OpSwitch => do
+            let (arms, defRgn) = case nd.arg of ArgSwitch as d => (as, d); _ => ([], 0)
+            defBB <- case nmLookup defRgn fs1.rgnEntryBB of
+                       Just b  => pure b
+                       Nothing => failEmit "OpSwitch missing default region"
+            scrut <- case srcs of
+                       (s0 :: _) => pure s0
+                       []        => failEmit "OpSwitch missing scrutinee"
+            let bw = fromMaybe 32 (llvmIntBits scrut.ty)
+            armPairs <- foldM (\acc, (k, tgtR) =>
+                          case nmLookup tgtR fs1.rgnEntryBB of
+                            Just b  => pure (acc ++ [(makeMaskedIntConst bw k, b)])
+                            Nothing => failEmit "OpSwitch missing arm region") [] arms
+            emitSwitch scrut defBB armPairs
+            pure fs1
+          OpReturn => do
+            let rv = case srcs of (s0 :: _) => s0; [] => unitVal
+            emitExitVal retMode inlineExit rv
+            pure fs1
+          OpCall => do
+            (calleeNm, calleeCC, calleeRetTy) <- resolveCallee nd.arg
+            res <- emitCall calleeCC calleeRetTy calleeNm srcs
+            bindVal res fs1
+          OpTailCall => do
+            (calleeNm, calleeCC, calleeRetTy) <- resolveCallee nd.arg
+            let canMust = hasNodeFlag nd.flags nfMustTail
+                       && retMode == RMFnReturn
+                       && fs1.fnCC == CCTail
+                       && calleeCC == CCTail
+                       && calleeRetTy == fs1.fnRetTy
+                tPrefix = if canMust then "musttail " else "tail "
+            res <- emitCallCore tPrefix calleeCC calleeRetTy (llvmGlobalRef calleeNm) srcs
+            emitExitVal retMode inlineExit res
+            pure fs1
+          OpGuard => do
+            v <- emitGuard fs1 nd srcs
+            bindVal v fs1
+          OpCrash => do
+            let (cc, loc) = case nd.arg of ArgCrash c l => (c, l); _ => (CrashNoClauseMatched, MkLoc "" 0 0)
+            emitCrashCall fs1 cc loc srcs
+            emitUnreachable
+            pure fs1
+          OpUnreachable => emitUnreachable >> pure fs1
+          OpWait => do
+            let (resRgn, canRgn) = case nd.arg of ArgWait r c => (r, c); _ => (0, 0)
+            resBB <- case nmLookup resRgn fs1.rgnEntryBB of
+                       Just b  => pure b
+                       Nothing => failEmit "OpWait missing resume region"
+            canBB <- case nmLookup canRgn fs1.rgnEntryBB of
+                       Just b  => pure b
+                       Nothing => failEmit "OpWait missing cancel region"
+            s0     <- case srcs of (v0 :: _) => pure v0; [] => failEmit "OpWait missing handle"
+            awSym  <- declRt "idris_rt_shard_await" lPtr [lI64] EffDefault False False False
+            resPtr <- emitCall CCC lPtr awSym [s0]
+            case nmLookup resRgn fs1.rgnPhis of
+              Just (phiId :: _) => do
+                pt  <- getPhiTy phiId
+                inV <- if pt == lPtr then pure resPtr else loadAt pt resPtr 0 0
+                cur <- getInsertBlock
+                addPhiIncoming phiId inV cur
+              _ => pure ()
+            ne <- emitICmp "ne" resPtr nullPtr
+            emitCondBr ne resBB canBB
+            pure fs1
+          OpCon => do
+            v <- emitCon nd srcs
+            bindVal v fs1
+          OpLambda => failEmit "EmitLLVM requires Defunc pass before OpLambda/OpApply"
+          OpApply  => failEmit "EmitLLVM requires Defunc pass before OpLambda/OpApply"
+          OpMemoDelay => do
+            v <- emitMemoDelay lowerSub fs1 nd srcs
+            bindVal v fs1
+          OpMemoForce => do
+            s0 <- case srcs of (v0 :: _) => pure v0; [] => failEmit "OpMemoForce missing thunk"
+            v  <- emitMemoForce emitCrashCall fs1 nd s0
+            bindVal v fs1
+          OpArrayBuild => do
+            v <- emitArrayBuild lowerSub fs1 nd srcs
+            bindVal v fs1
+          OpRange => do
+            s0 <- case srcs of (v0 :: _) => pure v0; [] => failEmit "OpRange missing extent"
+            emitRange lowerSub fs1 nd s0
+            bindVal unitVal fs1
+          OpReduce =>
+            case srcs of
+              (s0 :: s1 :: _) => do
+                v <- emitReduce lowerSub fs1 nd s0 s1
+                bindVal v fs1
+              _ => failEmit "OpReduce requires extent and init"
+          OpBarrier => do
+            emitLine "fence seq_cst"
+            bindVal unitVal fs1
+          OpAlloc => do
+            s0 <- case srcs of (v0 :: _) => pure v0; [] => failEmit "OpAlloc missing count"
+            v  <- emitAlloc nd s0
+            bindVal v fs1
+          OpLoad => do
+            v <- emitLoad fs1 nd srcs
+            bindVal v fs1
+          OpStore => do
+            emitStore fs1 nd srcs
+            bindVal unitVal fs1
+          OpExchange => do
+            v <- emitExchange fs1 nd srcs
+            bindVal v fs1
+          OpSwap => do
+            emitSwap fs1 nd srcs
+            bindVal unitVal fs1
+          OpArrayUpdate => do
+            emitArrayUpdate lowerSub fs1 nd srcs
+            bindVal unitVal fs1
+          OpStrConcat => do
+            v <- emitStrConcat srcs
+            bindVal v fs1
+          OpStrWrite => do
+            v <- emitStrWrite fs1 nd srcs
+            bindVal v fs1
+          OpDup => do
+            (s0, t0) <- firstSrcWithTy fs1 nd srcs
+            emitDup s0 t0
+            bindVal unitVal fs1
+          OpDrop => do
+            (s0, t0) <- firstSrcWithTy fs1 nd srcs
+            let dk = case nd.arg of ArgDrop d => d; _ => DropFull
+            emitDropOfTy s0 t0 dk
+            bindVal unitVal fs1
+          OpIsUnique => do
+            (s0, t0) <- firstSrcWithTy fs1 nd srcs
+            v <- emitIsUnique s0 t0
+            bindVal v fs1
+          OpReset => do
+            (s0, t0) <- firstSrcWithTy fs1 nd srcs
+            v <- emitReset s0 t0
+            bindVal v fs1
+          OpReuse => do
+            v <- emitReuse nd srcs
+            bindVal v fs1
+          OpHole => do
+            v <- emitHole fs1 nd srcs
+            bindVal v fs1
+          OpFrameOp => do
+            v <- emitFrameOp nd srcs
+            bindVal v fs1
+          OpExtCall => do
+            v <- emitExtCall nd srcs
+            bindVal v fs1
+          _ => failEmit ("unhandled Op in EmitLLVM: " ++ show nd.op)
 
-  resolveCallee : ArgPayload -> EmitM (String, String, LlvmTy)
-  resolveCallee (ArgCall idx nm) = do
-    st <- getState
-    let resolvedName = if nm /= "" then nm else fromMaybe "" (nmLookup idx st.fnNameByIdx)
-    if resolvedName == ""
-      then emitFail ("call unknown callee idx " ++ show idx)
-      else case smLookup resolvedName st.fnRetTyByName of
-      Nothing  => emitFail ("call unknown callee '" ++ resolvedName ++ "'")
-      Just rty =>
-        let cc = if fromMaybe False (smLookup resolvedName st.fnTailCCByName) then "tailcc" else ""
-        in pure (llvmGlobalName resolvedName, cc, rty)
-  resolveCallee _ = emitFail "call node missing ArgCall payload"
-
-  firstSrcWithTy : FnEmitCtx -> UOpNode -> List LlvmVal -> EmitM (LlvmVal, Ty)
-  firstSrcWithTy fs nd srcs =
-    case (nd.src, srcs) of
-      (id0 :: _, v0 :: _) =>
-        case nmLookup id0 fs.nodeById of
-          Just n0 => pure (v0, n0.ty)
-          Nothing => emitFail ("missing source node v" ++ show id0)
-      _ => emitFail ("op " ++ show nd.op ++ " requires source operand")
-
-  emitStmtsList : List RegionNode -> OpsCallbacks -> FnEmitCtx -> List UOpId -> List UOpId ->
-                  ReturnMode -> Maybe (String, Maybe LlvmVal) -> EmitM FnEmitCtx
-  emitStmtsList _ _ fs [] _ _ _ = pure fs
-  emitStmtsList _ _ fs _ [] _ _ = pure fs
-  emitStmtsList remRgns ops fs (_ :: step') stmts@(sid :: rest) retMode inlineExit = do
+  emitStmtsList : List RegionNode -> FnState -> List UOpId -> List UOpId ->
+                  ReturnMode -> Maybe (BlockId, Maybe PhiId) -> EmitM FnState
+  emitStmtsList _ fs [] _ _ _ = pure fs
+  emitStmtsList _ fs _ [] _ _ = pure fs
+  emitStmtsList remRgns fs (_ :: step') stmts@(sid :: rest) retMode inlineExit = do
     st <- getState
     case findUnpackCandidate st.layouts fs stmts of
       Just (xId, cl, MkUnpackPlan preStmts fdups endUid isReset tailStmts) => do
-        fs1 <- emitPlainStmts remRgns ops fs preStmts retMode inlineExit
-        (xVal, fs2) <- materializeVal ops fs1 xId
-        (fVals, fs3) <- matFieldDups ops fs2 fdups []
-        let (dupCnt, repVal) = foldl (\acc, (fd, v) => (nmAdd fd.logicalIdx 1 (fst acc), nmInsert fd.logicalIdx v (snd acc)))
-                                     (nmEmpty, nmEmpty) fVals
+        fs1 <- emitPlainStmts remRgns fs preStmts retMode inlineExit
+        (xVal, fs2) <- materializeVal fs1 xId
+        (fVals, fs3) <- matFieldDups fs2 fdups []
+        let (dupCnt, repVal) = foldl (\acc, (fd, v) =>
+              (nmAdd fd.logicalIdx 1 (Builtin.fst acc), nmInsert fd.logicalIdx v (Builtin.snd acc)))
+              (nmEmpty, nmEmpty) fVals
             onUniq : EmitM ()
             onUniq = do
-              traverse_ (\slot =>
-                when (isManagedTy slot.ty) $ do
+              forEachM (ctorFields cl) (\slot =>
+                if isManagedTy slot.ty then do
                   let cnt = fromMaybe 0 (nmLookup slot.logicalIdx dupCnt)
                   if cnt > 1
                     then case nmLookup slot.logicalIdx repVal of
-                           Just rv => repeatDup ops (minus cnt 1) rv slot.ty
+                           Just rv => repeatDup (minus cnt 1) rv slot.ty
                            Nothing => pure ()
                     else if cnt == 0
                       then do
                         let skipUnboxed = case slot.ty of
                               TSum sId => maybe False (\fsi => fsi.maxCellBytes == 0) (findSum sId st.layouts)
                               _        => False
-                        when (not skipUnboxed) $ do
-                          fv <- emitLoadDecorated (lowerTy st.layouts slot.ty) xVal slot.byteOffset
-                                  (maxOf (alignBytes slot.align) 1) slot.ty True False
-                          ops.emitDropOfTy fv slot.ty DropFull
-                      else pure ()) (ctorFields cl)
-              when (not isReset) (emitFreeSized xVal (ctorTotalBytes cl))
+                        if not skipUnboxed
+                          then do
+                            fv <- loadDecorated (llvmTy st.layouts slot.ty) slot.ty xVal slot.byteOffset
+                                    (max (alignBytes slot.align) 1) False True
+                            emitDropOfTy fv slot.ty DropFull
+                          else pure ()
+                      else pure ()
+                else pure ())
+              if not isReset then emitFreeSized xVal (ctorTotalBytes cl) else pure ()
             onShared : EmitM ()
             onShared = do
-              traverse_ (\(fd, v) =>
-                case nmLookup fd.fieldId fs3.nodeById of
-                  Just fn => ops.emitDup v fn.ty
-                  Nothing => pure ()) fVals
-              ops.emitUnshareFast xVal
-        isUniq <- ops.emitIsUniqueFast xVal
+              forEachM fVals (\(fd, v) =>
+                case nmLookup fd.fieldId fs3.nodeMap of
+                  Just fn => emitDup v fn.ty
+                  Nothing => pure ())
+              emitUnshareFast xVal
+        isUniq <- emitIsUniqueFast xVal
         fs4 <- if isReset
                  then do
-                   tok <- emitIfElseValue isUniq "unpk" (onUniq >> pure xVal) (onShared >> pure valNullPtr)
+                   tok <- emitIfElseValue isUniq "unpk" (onUniq >> pure xVal) (onShared >> pure nullPtr)
                    pure ({ vals := nmInsert endUid tok fs3.vals } fs3)
                  else do
                    emitIfElse isUniq "unpk" onUniq onShared
-                   pure ({ vals := nmInsert endUid valUnit fs3.vals } fs3)
-        let fs5 = foldl (\c, fd => { vals := nmInsert fd.dupId valUnit c.vals } c) fs4 fdups
-        emitStmtsList remRgns ops fs5 step' tailStmts retMode inlineExit
+                   pure ({ vals := nmInsert endUid unitVal fs3.vals } fs3)
+        let fs5 = foldl (\c, fd => { vals := nmInsert fd.dupId unitVal c.vals } c) fs4 fdups
+        emitStmtsList remRgns fs5 step' tailStmts retMode inlineExit
       _ => do
-        fs1 <- emitNodeWith remRgns ops fs sid retMode inlineExit
-        emitStmtsList remRgns ops fs1 step' rest retMode inlineExit
+        fs1 <- emitNodeWith remRgns fs sid retMode inlineExit
+        emitStmtsList remRgns fs1 step' rest retMode inlineExit
 
-  emitPlainStmts : List RegionNode -> OpsCallbacks -> FnEmitCtx -> List UOpId ->
-                   ReturnMode -> Maybe (String, Maybe LlvmVal) -> EmitM FnEmitCtx
-  emitPlainStmts _ _ fs [] _ _ = pure fs
-  emitPlainStmts remRgns ops fs (s :: ss) retMode inlineExit = do
-    fs1 <- emitNodeWith remRgns ops fs s retMode inlineExit
-    emitPlainStmts remRgns ops fs1 ss retMode inlineExit
+  emitPlainStmts : List RegionNode -> FnState -> List UOpId ->
+                   ReturnMode -> Maybe (BlockId, Maybe PhiId) -> EmitM FnState
+  emitPlainStmts _ fs [] _ _ = pure fs
+  emitPlainStmts remRgns fs (s :: ss) retMode inlineExit = do
+    fs1 <- emitNodeWith remRgns fs s retMode inlineExit
+    emitPlainStmts remRgns fs1 ss retMode inlineExit
 
-  matFieldDups : OpsCallbacks -> FnEmitCtx -> List FieldDupInfo -> List (FieldDupInfo, LlvmVal) ->
-                 EmitM (List (FieldDupInfo, LlvmVal), FnEmitCtx)
-  matFieldDups _ fs [] acc = pure (reverse acc, fs)
-  matFieldDups ops fs (fd :: rest) acc = do
-    (v, fs1) <- materializeVal ops fs fd.fieldId
-    matFieldDups ops fs1 rest ((fd, v) :: acc)
+  matFieldDups : FnState -> List FieldDupInfo -> List (FieldDupInfo, LlvmVal) ->
+                 EmitM (List (FieldDupInfo, LlvmVal), FnState)
+  matFieldDups fs [] acc = pure (reverse acc, fs)
+  matFieldDups fs (fd :: rest) acc = do
+    (v, fs1) <- materializeVal fs fd.fieldId
+    matFieldDups fs1 rest ((fd, v) :: acc)
 
-  setupRegionBlocks : LayoutTable -> FnEmitCtx -> RegionId -> ReturnMode ->
-                      List RegionId -> EmitM FnEmitCtx
+  setupRegionBlocks : LayoutTable -> FnState -> RegionId -> ReturnMode ->
+                      List RegionId -> EmitM FnState
   setupRegionBlocks _ fs _ _ [] = pure fs
   setupRegionBlocks tbl fs treeRoot retMode (rid :: rest) = do
-    rn <- case nmLookup rid fs.rgnById of
+    rn <- case nmLookup rid fs.rgnMap of
             Just r  => pure r
-            Nothing => emitFail ("missing region r" ++ show rid)
-    let isInlineRoot = rid == treeRoot && retMode == RetInline
-    blkLbl <- case (isInlineRoot, nmLookup rid fs.rgnEntryBlk) of
-                (True, Just existing) => pure existing
-                _                     =>
-                  if rid == fs.fg.root && retMode == RetFn
-                    then pure "entry"
-                    else freshLabel ("r" ++ show rid)
-    let fs1 = { rgnEntryBlk := nmInsert rid blkLbl fs.rgnEntryBlk } fs
-    fs2 <- if rid == fs.fg.root && retMode == RetFn
+            Nothing => failEmit ("missing region r" ++ show rid)
+    let isInlineRoot = rid == treeRoot && retMode == RMInlineExit
+    bid <- case (isInlineRoot, nmLookup rid fs.rgnEntryBB) of
+             (True, Just existing) => pure existing
+             _                     =>
+               if rid == fs.fg.root && retMode == RMFnReturn
+                 then pure 0
+                 else mkBB ("r" ++ show rid)
+    let fs1 = { rgnEntryBB := nmInsert rid bid fs.rgnEntryBB } fs
+    fs2 <- if rid == fs.fg.root && retMode == RMFnReturn
              then do
                let vals1 = bindFnParams tbl 0 rn.params fs1.vals
                pure ({ vals := vals1 } fs1)
              else if not isInlineRoot
                then do
-                 setCurBlock blkLbl
-                 (phis, vals1) <- createRegionPhis tbl blkLbl rn.params fs1.nodeById fs1.vals []
+                 (phis, vals1) <- createRegionPhis tbl bid rn.params fs1.nodeMap fs1.vals []
                  pure ({ vals := vals1, rgnPhis := nmInsert rid phis fs1.rgnPhis } fs1)
                else pure fs1
     setupRegionBlocks tbl fs2 treeRoot retMode rest
@@ -633,75 +640,77 @@ mutual
       bindFnParams : LayoutTable -> Nat -> List UOpId -> NatMap LlvmVal -> NatMap LlvmVal
       bindFnParams _ _ [] vm = vm
       bindFnParams t i (pid :: ps) vm =
-        case nmLookup pid fs.nodeById of
-          Just pn => bindFnParams t (S i) ps (nmInsert pid (MkLlvmVal (lowerTy t pn.ty) ("%arg" ++ show i)) vm)
+        case nmLookup pid fs.nodeMap of
+          Just pn => bindFnParams t (S i) ps (nmInsert pid (mkReg (llvmTy t pn.ty) ("%arg" ++ show i)) vm)
           Nothing => bindFnParams t (S i) ps vm
 
-      createRegionPhis : LayoutTable -> String -> List UOpId -> NatMap UOpNode ->
-                         NatMap LlvmVal -> List (LlvmVal, String) ->
-                         EmitM (List (LlvmVal, String), NatMap LlvmVal)
+      createRegionPhis : LayoutTable -> BlockId -> List UOpId -> NatMap UOpNode ->
+                         NatMap LlvmVal -> List PhiId ->
+                         EmitM (List PhiId, NatMap LlvmVal)
       createRegionPhis _ _ [] _ vm acc = pure (reverse acc, vm)
-      createRegionPhis t blk (pid :: ps) nmap vm acc =
+      createRegionPhis t b (pid :: ps) nmap vm acc =
         case nmLookup pid nmap of
-          Nothing => emitFail ("missing region param v" ++ show pid)
+          Nothing => failEmit ("missing region param v" ++ show pid)
           Just pn => do
-            phi <- createPhiIn blk (lowerTy t pn.ty) ("v" ++ show pid)
-            createRegionPhis t blk ps nmap (nmInsert pid phi vm) ((phi, blk) :: acc)
+            (phiId, phiVal) <- createPhiIn b (llvmTy t pn.ty) ("v" ++ show pid)
+            createRegionPhis t b ps nmap (nmInsert pid phiVal vm) (phiId :: acc)
 
-  emitRegionBodies : List RegionNode -> OpsCallbacks -> FnEmitCtx -> List RegionId ->
-                     ReturnMode -> Maybe (String, Maybe LlvmVal) -> EmitM FnEmitCtx
-  emitRegionBodies _ _ fs [] _ _ = pure fs
-  emitRegionBodies remRgns ops fs (rid :: rest) retMode inlineExit = do
-    rn  <- case nmLookup rid fs.rgnById of
+  emitRegionBodies : List RegionNode -> FnState -> List RegionId ->
+                     ReturnMode -> Maybe (BlockId, Maybe PhiId) -> EmitM FnState
+  emitRegionBodies _ fs [] _ _ = pure fs
+  emitRegionBodies remRgns fs (rid :: rest) retMode inlineExit = do
+    rn  <- case nmLookup rid fs.rgnMap of
              Just r  => pure r
-             Nothing => emitFail ("missing region r" ++ show rid)
-    blk <- case nmLookup rid fs.rgnEntryBlk of
+             Nothing => failEmit ("missing region r" ++ show rid)
+    bid <- case nmLookup rid fs.rgnEntryBB of
              Just b  => pure b
-             Nothing => emitFail ("missing block for region r" ++ show rid)
-    setCurBlock blk
-    fs1 <- emitStmtsList remRgns ops fs rn.stmts rn.stmts retMode inlineExit
+             Nothing => failEmit ("missing block for region r" ++ show rid)
+    setInsertPoint bid
+    fs1 <- emitStmtsList remRgns fs rn.stmts rn.stmts retMode inlineExit
     let pures = fromMaybe [] (nmLookup rid fs1.pureByRegion)
-    fs2 <- matPureNodes ops fs1 pures
-    fs3 <- case nmLookup rn.term fs2.nodeById of
-             Just _  => emitNodeWith remRgns ops fs2 rn.term retMode inlineExit
+    fs2 <- matPureNodes fs1 pures
+    fs3 <- case nmLookup rn.term fs2.nodeMap of
+             Just _  => emitNodeWith remRgns fs2 rn.term retMode inlineExit
              Nothing => do
-               hasT <- curBlockHasTerm
-               when (not hasT) emitUnreachable
+               hasT <- hasTerminator
+               if not hasT then emitUnreachable else pure ()
                pure fs2
-    emitRegionBodies remRgns ops fs3 rest retMode inlineExit
+    emitRegionBodies remRgns fs3 rest retMode inlineExit
 
-  matPureNodes : OpsCallbacks -> FnEmitCtx -> List UOpId -> EmitM FnEmitCtx
-  matPureNodes _ fs [] = pure fs
-  matPureNodes ops fs (pid :: ps) = do
-    (_, fs1) <- materializeVal ops fs pid
-    matPureNodes ops fs1 ps
+  matPureNodes : FnState -> List UOpId -> EmitM FnState
+  matPureNodes fs [] = pure fs
+  matPureNodes fs (pid :: ps) = do
+    (_, fs1) <- materializeVal fs pid
+    matPureNodes fs1 ps
 
-  lowerRegionTreeWith : List RegionNode -> OpsCallbacks -> FnEmitCtx -> RegionId ->
-                        ReturnMode -> Maybe (String, Maybe LlvmVal) -> EmitM FnEmitCtx
-  lowerRegionTreeWith remRgns ops fs treeRoot retMode inlineExit = do
-    when (isNothing (nmLookup treeRoot fs.rgnById))
-      (emitFail ("missing region r" ++ show treeRoot))
+  lowerRegionTreeWith : List RegionNode -> FnState -> RegionId ->
+                        ReturnMode -> Maybe (BlockId, Maybe PhiId) -> EmitM FnState
+  lowerRegionTreeWith remRgns fs treeRoot retMode inlineExit = do
+    case nmLookup treeRoot fs.rgnMap of
+      Nothing => failEmit ("missing region r" ++ show treeRoot)
+      Just _  => pure ()
     st <- getState
     let order = bfsRegionOrder fs.fg.regions treeRoot
     fs1 <- setupRegionBlocks st.layouts fs treeRoot retMode order
-    emitRegionBodies remRgns ops fs1 order retMode inlineExit
+    emitRegionBodies remRgns fs1 order retMode inlineExit
 
 public export
-lowerRegionTree : OpsCallbacks -> LowerRegionFn
-lowerRegionTree ops fs treeRoot retMode inlineExit =
-  lowerRegionTreeWith fs.fg.regions ops fs treeRoot retMode inlineExit
+lowerRegionTree : LowerRegionFn
+lowerRegionTree fs treeRoot retMode inlineExit =
+  lowerRegionTreeWith fs.fg.regions fs treeRoot retMode inlineExit
 
-||| Lower a complete `FnGraph` into the active `FnBuild` (called by `UOp.Emit.LLVM.Module`).
+||| Lower a complete `FnGraph` into the active `FnBuf` (called by `UOp.Emit.LLVM.Module`).
 public export
-emitFunctionBody : OpsCallbacks -> FnGraph -> Bool -> LlvmTy -> EmitM ()
-emitFunctionBody ops fg usesTail retLlvmTy = do
-  let nodeById = nmFromList (map (\n => (n.nodeId, n)) fg.nodes)
-      rgnById  = nmFromList (map (\r => (r.rgnId, r)) fg.regions)
-      stmtSet  = foldl (\s, rn => foldl (\s1, sid => nsInsert sid s1) s rn.stmts) nsEmpty fg.regions
-      pureByR  = foldl (\m, nd =>
-                          if opRole nd.op == RolePure && not (nsMember nd.nodeId stmtSet)
-                            then nmInsert nd.home (fromMaybe [] (nmLookup nd.home m) ++ [nd.nodeId]) m
-                            else m)
-                       nmEmpty fg.nodes
-      fs0      = MkFnEmitCtx fg fg.fnName usesTail retLlvmTy nodeById rgnById nmEmpty nmEmpty nmEmpty pureByR
-  ignore (lowerRegionTreeWith fg.regions ops fs0 fg.root RetFn Nothing)
+emitFunctionBody : FnGraph -> CallConv -> LlvmTy -> EmitM ()
+emitFunctionBody fg fnCC retLlvmTy = do
+  let nodeMap = nmFromList (map (\n => (n.nodeId, n)) fg.nodes)
+      rgnMap  = nmFromList (map (\r => (r.rgnId, r)) fg.regions)
+      stmtSet = foldl (\s, rn => foldl (\s1, sid => nsInsert sid s1) s rn.stmts) nsEmpty fg.regions
+      pureByR = foldl (\m, nd =>
+                         if opRole nd.op == RolePure && not (nsMember nd.nodeId stmtSet)
+                           then nmInsert nd.home (fromMaybe [] (nmLookup nd.home m) ++ [nd.nodeId]) m
+                           else m)
+                      nmEmpty fg.nodes
+      fs0     = MkFnState fg fg.fnName fnCC retLlvmTy nodeMap rgnMap nmEmpty nmEmpty nmEmpty pureByR stmtSet
+  _ <- lowerRegionTreeWith fg.regions fs0 fg.root RMFnReturn Nothing
+  pure ()

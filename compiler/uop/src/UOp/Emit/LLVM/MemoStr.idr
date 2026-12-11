@@ -7,10 +7,14 @@ module UOp.Emit.LLVM.MemoStr
 
 import Data.List
 import Data.Maybe
+import Data.SnocList
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Analysis
-import UOp.Emit.LLVM.EmitIR
+import UOp.Emit.LLVM.Types
+import UOp.Emit.LLVM.Constants
+import UOp.Emit.LLVM.RcFast
+import UOp.Emit.LLVM.Drop
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
@@ -19,263 +23,250 @@ import UOp.Types
 
 %default total
 
--- 1. Checked-runtime live memo intrusive doubly-linked list helpers
-
-public export
-ensureLiveMemoHead : EmitM LlvmVal
-ensureLiveMemoHead = do
-  st <- getState
-  case st.liveMemoHead of
-    Just sym => pure (valGlobalPtr sym)
-    Nothing  => do
-      let sym = "@__idris_live_memos"
-      addGlobalDef (sym ++ " = internal global ptr null, align 8")
-      modifyState ({ liveMemoHead := Just sym })
-      pure (valGlobalPtr sym)
+-- 1. Checked-runtime live memo tracking & exit teardown
 
 ensureMemoTrackFn : EmitM String
 ensureMemoTrackFn = do
   st <- getState
   case st.memoTrackFn of
-    Just sym => pure sym
-    Nothing  => do
+    Just fn => pure fn
+    Nothing => do
       let fnName = "__idris_memo_track"
-      modifyState ({ memoTrackFn := Just (llvmGlobalName fnName) })
-      emitHelperFn fnName LLVoid [(LLPtr, [], "%cell")] False False $ do
-        let cell = MkLlvmVal LLPtr "%cell"
-        headGv  <- ensureLiveMemoHead
-        oldHead <- emitLoadAt LLPtr headGv 0 0
-        emitStoreAt valNullPtr cell 24 0
-        emitStoreAt oldHead cell 32 0
-        ne <- emitICmp "ne" oldHead valNullPtr
-        emitIfTrue ne "mt" (emitStoreAt cell oldHead 24 0)
-        emitStoreAt cell headGv 0 0
-        emitRetVoid
-
-public export
-ensureMemoUntrackFn : EmitM String
-ensureMemoUntrackFn = do
-  st <- getState
-  case st.memoUntrackFn of
-    Just sym => pure sym
-    Nothing  => do
-      let fnName = "__idris_memo_untrack"
-      modifyState ({ memoUntrackFn := Just (llvmGlobalName fnName) })
-      emitHelperFn fnName LLVoid [(LLPtr, [], "%cell")] False False $ do
-        let cell = MkLlvmVal LLPtr "%cell"
-        headGv <- ensureLiveMemoHead
-        prev   <- emitLoadAt LLPtr cell 24 0
-        next   <- emitLoadAt LLPtr cell 32 0
-        hasPrev <- emitICmp "ne" prev valNullPtr
-        emitIfElse hasPrev "mu.p"
-          (emitStoreAt next prev 32 0)
-          (do curH <- emitLoadAt LLPtr headGv 0 0
-              isH  <- emitICmp "eq" curH cell
-              emitIfTrue isH "mu.h" (emitStoreAt next headGv 0 0))
-        hasNext <- emitICmp "ne" next valNullPtr
-        emitIfTrue hasNext "mu.n" (emitStoreAt prev next 24 0)
-        emitStoreAt valNullPtr cell 24 0
-        emitStoreAt valNullPtr cell 32 0
-        emitRetVoid
+      modifyState (\s => { memoTrackFn := Just fnName } s)
+      emitHelperFn fnName lVoid "" [(lPtr, "")] CCC False False (\args => case args of
+        [cell] => do
+          headNm  <- ensureLiveMemoHead
+          let headGv = mkConst lPtr (llvmGlobalRef headNm)
+          oldHead <- loadAt lPtr headGv 0 0
+          storeAt nullPtr cell 24 0
+          storeAt oldHead cell 32 0
+          ne <- emitICmp "ne" oldHead nullPtr
+          emitIfTrue ne "mt" (storeAt cell oldHead 24 0)
+          storeAt cell headGv 0 0
+          emitRetVoid
+        _ => emitRetVoid)
 
 public export
 emitClearLiveMemos : EmitM ()
 emitClearLiveMemos = do
   st <- getState
   case st.liveMemoHead of
-    Nothing  => pure ()
-    Just sym => do
-      let headGv = valGlobalPtr sym
-      scanStart <- freshLabel "memo.scan.start"
-      scanLoop  <- freshLabel "memo.scan.loop"
-      scanBody  <- freshLabel "memo.scan.body"
-      scanClear <- freshLabel "memo.scan.clear"
-      scanNext  <- freshLabel "memo.scan.next"
-      scanDone  <- freshLabel "memo.scan.done"
+    Nothing => pure ()
+    Just headNm => do
+      let headGv = mkConst lPtr (llvmGlobalRef headNm)
+      scanStart <- mkBB "memo.scan.start"
+      scanLoop  <- mkBB "memo.scan.loop"
+      scanBody  <- mkBB "memo.scan.body"
+      scanClear <- mkBB "memo.scan.clear"
+      scanNext  <- mkBB "memo.scan.next"
+      scanDone  <- mkBB "memo.scan.done"
       emitBr scanStart
-      setCurBlock scanStart
-      headVal <- emitLoadAt LLPtr headGv 0 0
+      setInsertPoint scanStart
+      headVal <- loadAt lPtr headGv 0 0
       emitBr scanLoop
-      setCurBlock scanLoop
-      curPhi <- createPhi LLPtr "mcur"
-      addPhiIncoming scanLoop curPhi headVal scanStart
-      hasCur <- emitICmp "ne" curPhi valNullPtr
+      setInsertPoint scanLoop
+      (curPhi, curVal) <- createPhi lPtr "mcur"
+      addPhiIncoming curPhi headVal scanStart
+      hasCur <- emitICmp "ne" curVal nullPtr
       emitCondBr hasCur scanBody scanDone
-      setCurBlock scanBody
-      stVal <- emitLoadAt llI32 curPhi 4 0
-      isCached <- emitICmp "eq" stVal (valI32 2)
+      setInsertPoint scanBody
+      stVal <- loadAt lI32 curVal 4 0
+      isCached <- emitICmp "eq" stVal (ci32 2)
       emitCondBr isCached scanClear scanNext
-      setCurBlock scanClear
-      emitStoreAt (valI32 4) curPhi 4 0
-      emitCallMemoDrop curPhi
+      setInsertPoint scanClear
+      storeAt (ci32 4) curVal 4 0
+      emitCallMemoDrop curVal
       emitBr scanStart
-      setCurBlock scanNext
-      nxt <- emitLoadAt LLPtr curPhi 32 0
-      addPhiIncoming scanLoop curPhi nxt scanNext
+      setInsertPoint scanNext
+      nxt <- loadAt lPtr curVal 32 0
+      addPhiIncoming curPhi nxt scanNext
       emitBr scanLoop
-      setCurBlock scanDone
+      setInsertPoint scanDone
 
 -- 2. OpMemoDelay & OpMemoForce
 
 loadCapturedParams : LayoutTable -> LlvmVal -> Nat -> Nat -> List UOpId ->
-                     NatMap UOpNode -> NatMap LlvmVal -> List Ty ->
-                     EmitM (NatMap LlvmVal, List Ty)
-loadCapturedParams _ _ _ _ [] _ valsAcc tysAcc = pure (valsAcc, reverse tysAcc)
-loadCapturedParams tbl th payOff idx (pid :: rest) nodes valsAcc tysAcc =
+                     NatMap UOpNode -> NatMap LlvmVal -> EmitM (NatMap LlvmVal)
+loadCapturedParams _ _ _ _ [] _ valsAcc = pure valsAcc
+loadCapturedParams tbl th payOff idx (pid :: rest) nodes valsAcc =
   case nmLookup pid nodes of
-    Nothing => emitFail ("OpMemoDelay missing capture param v" ++ show pid)
+    Nothing => failEmit ("OpMemoDelay missing capture param v" ++ show pid)
     Just nd => do
-      let cTy = nd.ty
-      v <- emitLoadAt (lowerTy tbl cTy) th (payOff + idx * 8) 0
-      loadCapturedParams tbl th payOff (S idx) rest nodes (nmInsert pid v valsAcc) (cTy :: tysAcc)
+      v <- loadAt (llvmTy tbl nd.ty) th (payOff + idx * 8) 0
+      loadCapturedParams tbl th payOff (S idx) rest nodes (nmInsert pid v valsAcc)
 
-dropCapturedParams : OpsCallbacks -> LayoutTable -> LlvmVal -> Nat -> Nat -> List Ty -> EmitM ()
-dropCapturedParams _ _ _ _ _ [] = pure ()
-dropCapturedParams ops tbl th payOff idx (cTy :: rest) = do
-  when (isManagedTy cTy) $ do
-    v <- emitLoadAt (lowerTy tbl cTy) th (payOff + idx * 8) 0
-    ops.emitDropOfTy v cTy DropFull
-  dropCapturedParams ops tbl th payOff (S idx) rest
+dropCapturedParams : LayoutTable -> LlvmVal -> Nat -> Nat -> List Ty -> EmitM ()
+dropCapturedParams _ _ _ _ [] = pure ()
+dropCapturedParams tbl th payOff idx (cTy :: rest) = do
+  if isManagedTy cTy
+    then do
+      v <- loadAt (llvmTy tbl cTy) th (payOff + idx * 8) 0
+      emitDropOfTy v cTy DropFull
+    else pure ()
+  dropCapturedParams tbl th payOff (S idx) rest
 
 storeCaptures : LlvmVal -> Nat -> Nat -> List LlvmVal -> EmitM ()
 storeCaptures _ _ _ [] = pure ()
 storeCaptures cell payOff idx (v :: vs) = do
-  emitStoreAt v cell (payOff + idx * 8) 0
+  storeAt v cell (payOff + idx * 8) 0
   storeCaptures cell payOff (S idx) vs
 
+collectCapTys : NatMap UOpNode -> List UOpId -> EmitM (List Ty)
+collectCapTys _ [] = pure []
+collectCapTys nmap (pid :: rest) =
+  case nmLookup pid nmap of
+    Nothing => failEmit ("OpMemoDelay missing param node v" ++ show pid)
+    Just cn => do
+      ts <- collectCapTys nmap rest
+      pure (cn.ty :: ts)
+
 public export
-emitMemoDelay : OpsCallbacks -> LowerRegionFn -> FnEmitCtx -> UOpNode -> List LlvmVal -> EmitM LlvmVal
-emitMemoDelay ops lowerRgn fs nd caps = do
+emitMemoDelay : LowerRegionFn -> FnState -> UOpNode -> List LlvmVal -> EmitM LlvmVal
+emitMemoDelay lowerRgn fs nd caps = do
   let (isCafFlag, memoRgn) = case nd.arg of
         ArgMemoDelay caf r => (caf, r)
         _                  => (False, 0)
-  rn <- case nmLookup memoRgn fs.rgnById of
+  rn <- case nmLookup memoRgn fs.rgnMap of
           Just r  => pure r
-          Nothing => emitFail "OpMemoDelay missing body region"
-  st     <- getState
-  payOff <- memoPayloadOffset
-  let resTy   = case nd.ty of TMemo r => r; _ => TUnit
-      resLlvm = lowerTy st.layouts resTy
-      cellPAttrs = ["nonnull", "align 8", "dereferenceable(24)"]
+          Nothing => failEmit "OpMemoDelay missing body region"
+  st <- getState
+  let payOff  = memoPayloadOffset st.opts
+      resTy   = case nd.ty of TMemo r => r; _ => TUnit
+      resLlvm = llvmTy st.layouts resTy
+      pAttrs  = cellArgAttrs 24
   evalUid <- freshUnique
   let evalName = "__idris_memo_" ++ show evalUid
-  -- Extract capture types cleanly before emitting the drop helper.
-  capTys <- traverse (\pid => case nmLookup pid fs.nodeById of
-                                Just cn => pure cn.ty
-                                Nothing => emitFail ("OpMemoDelay missing param node v" ++ show pid))
-                     rn.params
-  evalSym <- emitHelperFn evalName resLlvm [(LLPtr, cellPAttrs, "%th")] False False $ do
-    let th = MkLlvmVal LLPtr "%th"
-    (capVals, _) <- loadCapturedParams st.layouts th payOff 0 rn.params fs.nodeById nmEmpty []
-    retLbl <- freshLabel "memo.ret"
-    setCurBlock retLbl
-    retPhi <- createPhi resLlvm "memo.rv"
-    emitRet retPhi
-    setCurBlock "entry"
-    let subFs = { vals := capVals
-                , rgnEntryBlk := nmInsert memoRgn "entry" nmEmpty
-                , rgnPhis := nmEmpty
-                , retLlvmTy := resLlvm
-                , usesTailCC := False
-                } fs
-    ignore (lowerRgn subFs memoRgn RetInline (Just (retLbl, Just retPhi)))
+  capTys <- collectCapTys fs.nodeMap rn.params
+  evalSym <- emitHelperFn evalName resLlvm (retAttrsForTy st.layouts resTy) [(lPtr, pAttrs)] CCC False False (\args =>
+    case args of
+      [th] => do
+        evalEntry <- getInsertBlock
+        capVals <- loadCapturedParams st.layouts th payOff 0 rn.params fs.nodeMap nmEmpty
+        retBB <- mkBB "memo.ret"
+        setInsertPoint retBB
+        (retPhi, retVal) <- createPhi resLlvm "memo.rv"
+        emitRet retVal
+        setInsertPoint evalEntry
+        let subFs = { vals := capVals
+                    , rgnEntryBB := nmInsert memoRgn evalEntry nmEmpty
+                    , rgnPhis := nmEmpty
+                    , fnRetTy := resLlvm
+                    , fnCC := CCC
+                    } fs
+        _ <- lowerRgn subFs memoRgn RMInlineExit (Just (retBB, Just retPhi))
+        pure ()
+      _ => emitUnreachable)
   let isCaf          = isCafFlag && isNil caps
-      valBytes       = maxOf (maxOf (layoutTySize st.layouts resTy) 8) (length caps * 8)
+      valBytes       = max (max (tyLayoutSize st.layouts resTy) 8) (length caps * 8)
       totalMemoBytes = payOff + valBytes
   dropUid <- freshUnique
   let dropName = "__idris_memo_drop_" ++ show dropUid
-  dropSym <- emitHelperFn dropName LLVoid [(LLPtr, cellPAttrs, "%th")] True True $ do
-    let th = MkLlvmVal LLPtr "%th"
-    dUneval <- freshLabel "memo.drop.uneval"
-    dCached <- freshLabel "memo.drop.cached"
-    dClear  <- freshLabel "memo.drop.clear"
-    dFree   <- freshLabel "memo.drop.free"
-    stLd <- emitLoadRange llI32 th 4 0 False 32 0 5
-    emitSwitch stLd dFree [(valI32 0, dUneval), (valI32 2, dCached), (valI32 4, dClear)]
-    setCurBlock dUneval
-    dropCapturedParams ops st.layouts th payOff 0 capTys
-    emitBr dFree
-    let dropCached : EmitM () = do
-          emitStoreAt (valI32 3) th 4 0
-          when (isManagedTy resTy) $ do
-            cv <- emitLoadAt resLlvm th payOff 0
-            ops.emitDropOfTy cv resTy DropFull
-    setCurBlock dCached
-    dropCached
-    emitBr dFree
-    setCurBlock dClear
-    dropCached
-    emitRetVoid
-    setCurBlock dFree
-    when (not isCaf) $ do
-      when st.opts.checkedRuntime $ do
-        untrSym <- ensureMemoUntrackFn
-        ignore (emitCall LLVoid untrSym [th])
-      emitFreeSized th totalMemoBytes
-    emitRetVoid
+  dropSym <- emitHelperFn dropName lVoid "" [(lPtr, pAttrs)] CCC True True (\args =>
+    case args of
+      [th] => do
+        dUneval <- mkBB "memo.drop.uneval"
+        dCached <- mkBB "memo.drop.cached"
+        dClear  <- mkBB "memo.drop.clear"
+        dFree   <- mkBB "memo.drop.free"
+        stLd <- loadWithRange lI32 th 4 0 False 32 0 5
+        emitSwitch stLd dFree [(ci32 0, dUneval), (ci32 2, dCached), (ci32 4, dClear)]
+        setInsertPoint dUneval
+        dropCapturedParams st.layouts th payOff 0 capTys
+        emitBr dFree
+        let dropCached : EmitM () = do
+              storeAt (ci32 3) th 4 0
+              if isManagedTy resTy
+                then do
+                  cv <- loadAt resLlvm th payOff 0
+                  emitDropOfTy cv resTy DropFull
+                else pure ()
+        setInsertPoint dCached
+        dropCached
+        emitBr dFree
+        setInsertPoint dClear
+        dropCached
+        emitRetVoid
+        setInsertPoint dFree
+        if not isCaf
+          then do
+            if st.opts.checkedRuntime
+              then do
+                untrSym <- ensureMemoUntrackFn
+                _ <- emitCall CCC lVoid untrSym [th]
+                pure ()
+              else pure ()
+            emitFreeSized th totalMemoBytes
+          else pure ()
+        emitRetVoid
+      _ => emitRetVoid)
   if isCaf
     then do
       cafUid <- freshUnique
-      let cafSym = "@__idris_caf_" ++ show cafUid
+      let cafNm  = "__idris_caf_" ++ show cafUid
           padLen = minus payOff 24 + valBytes
           padTy  = "[" ++ show padLen ++ " x i8]"
-          def    = cafSym ++ " = private global { { i32, i32 }, ptr, ptr, " ++ padTy
-                   ++ " } { { i32, i32 } zeroinitializer, ptr " ++ evalSym ++ ", ptr " ++ dropSym
+          def    = llvmGlobalRef cafNm ++ " = private global { { i32, i32 }, ptr, ptr, " ++ padTy
+                   ++ " } { { i32, i32 } zeroinitializer, ptr " ++ llvmGlobalRef evalSym
+                   ++ ", ptr " ++ llvmGlobalRef dropSym
                    ++ ", " ++ padTy ++ " zeroinitializer }, align 8"
-      addGlobalDef def
-      modifyState (\s => { cafGlobals := (cafSym, dropSym) :: s.cafGlobals } s)
-      pure (valGlobalPtr cafSym)
+      addGlobal def
+      modifyState (\s => { cafGlobals := s.cafGlobals :< (cafNm, dropSym) } s)
+      pure (mkConst lPtr (llvmGlobalRef cafNm))
     else do
-      cell <- emitAllocCell (valI64 totalMemoBytes)
-      emitStoreHeader cell 1 0 False
-      emitStoreAt (valGlobalPtr evalSym) cell 8 0
-      emitStoreAt (valGlobalPtr dropSym) cell 16 0
-      when st.opts.checkedRuntime $ do
-        trSym <- ensureMemoTrackFn
-        ignore (emitCall LLVoid trSym [cell])
+      cell <- emitAllocCell (ci64 totalMemoBytes)
+      storeAt (ci32 1) cell 0 4
+      storeAt (ci32 0) cell 4 4
+      storeAt (mkConst lPtr (llvmGlobalRef evalSym)) cell 8 0
+      storeAt (mkConst lPtr (llvmGlobalRef dropSym)) cell 16 0
+      if st.opts.checkedRuntime
+        then do
+          trSym <- ensureMemoTrackFn
+          _ <- emitCall CCC lVoid trSym [cell]
+          pure ()
+        else pure ()
       storeCaptures cell payOff 0 caps
       pure cell
 
 public export
-emitMemoForce : OpsCallbacks -> EmitCrashFn -> FnEmitCtx -> UOpNode -> LlvmVal -> EmitM LlvmVal
-emitMemoForce ops emitCrash fs nd thunk = do
+emitMemoForce : EmitCrashFn -> FnState -> UOpNode -> LlvmVal -> EmitM LlvmVal
+emitMemoForce emitCrash fs nd thunk = do
   let (mode, loc) = case nd.arg of
         ArgMemoForce m l => (m, l)
         _                => (MemoShared, MkLoc "" 0 0)
-  st     <- getState
-  payOff <- memoPayloadOffset
-  let resLlvm = lowerTy st.layouts nd.ty
-  cachedLbl <- freshLabel "memo.cached"
-  evalLbl   <- freshLabel "memo.eval"
-  bhLbl     <- freshLabel "memo.bh"
-  doneLbl   <- freshLabel "memo.done"
-  stLd <- emitLoadRange llI32 thunk 4 0 False 32 0 5
-  emitSwitch stLd cachedLbl [(valI32 0, evalLbl), (valI32 1, bhLbl)]
-  setCurBlock bhLbl
+  st <- getState
+  let payOff  = memoPayloadOffset st.opts
+      resLlvm = llvmTy st.layouts nd.ty
+  cachedBB <- mkBB "memo.cached"
+  evalBB   <- mkBB "memo.eval"
+  bhBB     <- mkBB "memo.bh"
+  doneBB   <- mkBB "memo.done"
+  stLd <- loadWithRange lI32 thunk 4 0 False 32 0 5
+  emitSwitch stLd cachedBB [(ci32 0, evalBB), (ci32 1, bhBB)]
+  setInsertPoint bhBB
   emitCrash fs CrashSuspensionForcedItself loc []
   emitUnreachable
-  setCurBlock evalLbl
-  emitStoreAt (valI32 1) thunk 4 0
-  fnPtr    <- emitLoadAt LLPtr thunk 8 0
-  computed <- emitCall resLlvm fnPtr.ref [thunk]
+  setInsertPoint evalBB
+  storeAt (ci32 1) thunk 4 0
+  fnPtr    <- loadAt lPtr thunk 8 0
+  computed <- emitIndirectCall CCC resLlvm fnPtr [thunk]
   case mode of
-    MemoConsume => emitStoreAt (valI32 3) thunk 4 0
+    MemoConsume => storeAt (ci32 3) thunk 4 0
     MemoShared  => do
-      emitStoreAt computed thunk payOff 0
-      emitStoreAt (valI32 2) thunk 4 0
-      ops.emitDup computed nd.ty
-  evalEnd <- getCurBlock
-  emitBr doneLbl
-  setCurBlock cachedLbl
-  cached <- emitLoadAt resLlvm thunk payOff 0
-  ops.emitDup cached nd.ty
-  cachedEnd <- getCurBlock
-  emitBr doneLbl
-  setCurBlock doneLbl
-  phi <- createPhi resLlvm "memo.v"
-  addPhiIncoming doneLbl phi computed evalEnd
-  addPhiIncoming doneLbl phi cached cachedEnd
-  pure phi
+      storeAt computed thunk payOff 0
+      storeAt (ci32 2) thunk 4 0
+      emitDup computed nd.ty
+  evalEnd <- getInsertBlock
+  emitBr doneBB
+  setInsertPoint cachedBB
+  cached <- loadAt resLlvm thunk payOff 0
+  emitDup cached nd.ty
+  cachedEnd <- getInsertBlock
+  emitBr doneBB
+  setInsertPoint doneBB
+  (phiId, phiVal) <- createPhi resLlvm "memo.v"
+  addPhiIncoming phiId computed evalEnd
+  addPhiIncoming phiId cached cachedEnd
+  pure phiVal
 
 -- 3. String Concatenation & Mutable Builder Writes
 
@@ -283,28 +274,28 @@ public export
 emitStrConcat : List LlvmVal -> EmitM LlvmVal
 emitStrConcat [] = internStrConstant ""
 emitStrConcat parts = do
-  lenBytesSym  <- declStrLenRt "idris_rt_str_bytes_length"
-  lenScalarSym <- declStrLenRt "idris_rt_str_length"
-  (totB, totS) <- sumParts lenBytesSym lenScalarSym (valI64 0) (valI64 0) parts
-  allocSym     <- declRtSimple "idris_rt_str_alloc" LLPtr [llI64, llI64] Nothing False False True
-  out          <- emitCall LLPtr allocSym [totB, totS]
-  putSym       <- declRtSimple "idris_rt_str_put_str" llI64 [LLPtr, llI64, LLPtr] Nothing False False False
-  ignore (copyParts putSym out (valI64 0) parts)
+  lenBytesSym  <- rtStrBytesLen
+  lenScalarSym <- rtStrLen
+  (totB, totS) <- sumParts lenBytesSym lenScalarSym (ci64 0) (ci64 0) parts
+  allocSym     <- declRt "idris_rt_str_alloc" lPtr [lI64, lI64] EffDefault False False True
+  out          <- emitCall CCC lPtr allocSym [totB, totS]
+  putSym       <- declRt "idris_rt_str_put_str" lI64 [lPtr, lI64, lPtr] EffDefault False False False
+  _            <- copyParts putSym out (ci64 0) parts
   pure out
   where
     sumParts : String -> String -> LlvmVal -> LlvmVal -> List LlvmVal -> EmitM (LlvmVal, LlvmVal)
     sumParts _ _ b s [] = pure (b, s)
     sumParts lb ls b s (p :: ps) = do
-      pb <- emitCall llI64 lb [p]
-      ps' <- emitCall llI64 ls [p]
-      b1 <- emitBinOp "add" llI64 b pb
-      s1 <- emitBinOp "add" llI64 s ps'
+      pb  <- emitCall CCC lI64 lb [p]
+      ps' <- emitCall CCC lI64 ls [p]
+      b1  <- emitBinOp "add" b pb
+      s1  <- emitBinOp "add" s ps'
       sumParts lb ls b1 s1 ps
 
     copyParts : String -> LlvmVal -> LlvmVal -> List LlvmVal -> EmitM LlvmVal
     copyParts _ _ off [] = pure off
     copyParts putSym out off (p :: ps) = do
-      off1 <- emitCall llI64 putSym [out, off, p]
+      off1 <- emitCall CCC lI64 putSym [out, off, p]
       copyParts putSym out off1 ps
 
 appendBuilderPart : LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> Ty -> LlvmVal ->
@@ -314,99 +305,120 @@ appendBuilderPart cell bytes scalars room pTy rawArg = do
   case mPrepared of
     Nothing => pure (cell, bytes, scalars, room)
     Just (addB, addS, putName, putArg) => do
-      need    <- emitBinOp "add" llI64 bytes addB
-      preLbl  <- getCurBlock
-      growLbl <- freshLabel "strb.grow"
-      putLbl  <- freshLabel "strb.put"
-      tooBig  <- emitICmp "sgt" need room
-      emitCondBr tooBig growLbl putLbl
-      setCurBlock growLbl
-      growSym <- declRtSimple "idris_rt_str_grow" LLPtr [LLPtr, llI64] Nothing False True False
-      newCell <- emitCall LLPtr growSym [cell, need]
-      newRoom <- emitLoadAt llI64 newCell 8 0
-      growEnd <- getCurBlock
-      emitBr putLbl
-      setCurBlock putLbl
-      cPhi <- createPhi LLPtr "strb.c"
-      rPhi <- createPhi llI64 "strb.r"
-      addPhiIncoming putLbl cPhi cell preLbl
-      addPhiIncoming putLbl cPhi newCell growEnd
-      addPhiIncoming putLbl rPhi room preLbl
-      addPhiIncoming putLbl rPhi newRoom growEnd
-      putSym   <- declRtSimple putName llI64 [LLPtr, llI64, putArg.ty] Nothing False False False
-      bytes'   <- emitCall llI64 putSym [cPhi, bytes, putArg]
-      scalars' <- emitBinOp "add" llI64 scalars addS
+      need   <- emitBinOp "add" bytes addB
+      preBB  <- getInsertBlock
+      growBB <- mkBB "strb.grow"
+      putBB  <- mkBB "strb.put"
+      tooBig <- emitICmp "sgt" need room
+      emitCondBr tooBig growBB putBB
+      setInsertPoint growBB
+      growSym <- declRt "idris_rt_str_grow" lPtr [lPtr, lI64] EffDefault False True False
+      newCell <- emitCall CCC lPtr growSym [cell, need]
+      newRoom <- loadAt lI64 newCell 8 0
+      growEnd <- getInsertBlock
+      emitBr putBB
+      setInsertPoint putBB
+      (cPhiId, cPhi) <- createPhi lPtr "strb.c"
+      (rPhiId, rPhi) <- createPhi lI64 "strb.r"
+      addPhiIncoming cPhiId cell preBB
+      addPhiIncoming cPhiId newCell growEnd
+      addPhiIncoming rPhiId room preBB
+      addPhiIncoming rPhiId newRoom growEnd
+      putSym   <- declRt putName lI64 [lPtr, lI64, putArg.ty] EffDefault False False False
+      bytes'   <- emitCall CCC lI64 putSym [cPhi, bytes, putArg]
+      scalars' <- emitBinOp "add" scalars addS
       pure (cPhi, bytes', scalars', rPhi)
   where
     preparePart : Ty -> LlvmVal -> EmitM (Maybe (LlvmVal, LlvmVal, String, LlvmVal))
     preparePart TStr arg = do
-      lb <- declStrLenRt "idris_rt_str_bytes_length"
-      ls <- declStrLenRt "idris_rt_str_length"
-      ab <- emitCall llI64 lb [arg]
-      as <- emitCall llI64 ls [arg]
+      lb <- rtStrBytesLen
+      ls <- rtStrLen
+      ab <- emitCall CCC lI64 lb [arg]
+      as <- emitCall CCC lI64 ls [arg]
       pure (Just (ab, as, "idris_rt_str_put_str", arg))
     preparePart TChar arg = do
-      sb <- declRtSimple "idris_rt_str_scalar_bytes" llI64 [llI32] (Just MemNone) False False False
-      ab <- emitCall llI64 sb [arg]
-      pure (Just (ab, valI64 1, "idris_rt_str_put_char", arg))
+      sb <- declRt "idris_rt_str_scalar_bytes" lI64 [lI32] EffNone False False False
+      ab <- emitCall CCC lI64 sb [arg]
+      pure (Just (ab, ci64 1, "idris_rt_str_put_char", arg))
     preparePart (TInt _ sign) arg = do
       let isSigned = sign == Signed
-      wide <- if arg.ty == llI64 then pure arg
-              else emitCast (if isSigned then "sext" else "zext") arg llI64
+      wide <- if arg.ty == lI64 then pure arg
+              else emitCastInst (if isSigned then "sext" else "zext") arg lI64
       let bFn = if isSigned then "idris_rt_text_bytes_s" else "idris_rt_text_bytes_u"
           pFn = if isSigned then "idris_rt_str_put_s" else "idris_rt_str_put_u"
-      bs <- declRtSimple bFn llI64 [llI64] (Just MemNone) False False False
-      ab <- emitCall llI64 bs [wide]
+      bs <- declRt bFn lI64 [lI64] EffNone False False False
+      ab <- emitCall CCC lI64 bs [wide]
       pure (Just (ab, ab, pFn, wide))
     preparePart TF64 arg = do
-      bs <- declRtSimple "idris_rt_text_bytes_f64" llI64 [LLDouble] (Just MemNone) False False False
-      ab <- emitCall llI64 bs [arg]
+      bs <- declRt "idris_rt_text_bytes_f64" lI64 [lF64] EffNone False False False
+      ab <- emitCall CCC lI64 bs [arg]
       pure (Just (ab, ab, "idris_rt_str_put_f64", arg))
     preparePart TBig arg = do
-      bs <- declRtSimple "idris_rt_text_bytes_big" llI64 [llI64] (Just MemRead) False False False
-      ab <- emitCall llI64 bs [arg]
+      bs <- declRt "idris_rt_text_bytes_big" lI64 [lI64] EffReadOnly False False False
+      ab <- emitCall CCC lI64 bs [arg]
       pure (Just (ab, ab, "idris_rt_str_put_big", arg))
     preparePart _ _ = pure Nothing
 
 public export
-emitStrWrite : FnEmitCtx -> UOpNode -> List LlvmVal -> EmitM LlvmVal
+emitStrWrite : FnState -> UOpNode -> List LlvmVal -> EmitM LlvmVal
 emitStrWrite fs nd srcs =
   case (nd.src, srcs) of
     (_ :: srcIds, bVal :: partVals) => do
-      cell0    <- emitExtractValue bVal 0 LLPtr
-      bytes0   <- emitExtractValue bVal 1 llI64
-      scalars0 <- emitExtractValue bVal 2 llI64
-      room0    <- emitExtractValue bVal 3 llI64
+      cell0    <- emitExtractValue bVal 0 lPtr
+      bytes0   <- emitExtractValue bVal 1 lI64
+      scalars0 <- emitExtractValue bVal 2 lI64
+      room0    <- emitExtractValue bVal 3 lI64
       (c1, b1, s1, r1) <- stepParts cell0 bytes0 scalars0 room0 srcIds partVals
-      v0 <- emitInsertValue (valPoison llBuilderTy) c1 0
+      v0 <- emitInsertValue (poisonVal lBuilderTy) c1 0
       v1 <- emitInsertValue v0 b1 1
       v2 <- emitInsertValue v1 s1 2
       emitInsertValue v2 r1 3
-    _ => emitFail "OpStrWrite requires builder operand"
+    _ => failEmit "OpStrWrite requires builder operand"
   where
     stepParts : LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> List UOpId -> List LlvmVal ->
                 EmitM (LlvmVal, LlvmVal, LlvmVal, LlvmVal)
     stepParts c b s r [] _ = pure (c, b, s, r)
     stepParts c b s r _ [] = pure (c, b, s, r)
     stepParts c b s r (sid :: sids) (pv :: pvs) =
-      case nmLookup sid fs.nodeById of
-        Nothing => emitFail ("OpStrWrite missing operand node v" ++ show sid)
+      case nmLookup sid fs.nodeMap of
+        Nothing => failEmit ("OpStrWrite missing operand node v" ++ show sid)
         Just sn => do
           (c', b', s', r') <- appendBuilderPart c b s r sn.ty pv
           stepParts c' b' s' r' sids pvs
 
 -- 4. Runtime / Foreign / Shard-Fork External Call Lowering (`OpExtCall`)
 
+extRetAttrs : LayoutTable -> LlvmTy -> Ty -> Bool -> String
+extRetAttrs _    LVoid _  _       = ""
+extRetAttrs lays LPtr  ty isFresh =
+  let pf  = ptrFactsFor lays ty
+      nn  = isFresh || pf.nonNull
+      al  = if isFresh then max pf.align 8 else pf.align
+  in fmtAttrs
+       [ if isFresh then Just "noalias" else Nothing
+       , if nn then Just "nonnull" else Nothing
+       , if al > 1 then Just ("align " ++ show al) else Nothing
+       , if pf.derefBytes > 0 then Just ("dereferenceable(" ++ show pf.derefBytes ++ ")") else Nothing
+       ]
+extRetAttrs lays _ ty _ = retAttrsForTy lays ty
+
 buildExtParamSpecs : LayoutTable -> Bool -> List LlvmVal -> List (Ty, OwnershipMode) ->
-                     List (LlvmTy, List String)
+                     List (LlvmTy, String)
 buildExtParamSpecs _ _ [] _ = []
 buildExtParamSpecs tbl roPtr (v :: vs) [] =
-  let ro = if roPtr && v.ty == LLPtr then ["readonly", "captures(none)"] else []
+  let ro = if roPtr && v.ty == lPtr then "readonly captures(none)" else ""
   in (v.ty, ro) :: buildExtParamSpecs tbl roPtr vs []
 buildExtParamSpecs tbl roPtr (v :: vs) ((pTy, _) :: ps) =
-  let base = tyAttrSuffix tbl v.ty pTy False
-      ro   = if roPtr && v.ty == LLPtr then ["readonly", "captures(none)"] else []
-  in (v.ty, base ++ ro) :: buildExtParamSpecs tbl roPtr vs ps
+  let base = paramAttrsForTy tbl pTy False
+      ro   = if roPtr && v.ty == lPtr then "readonly captures(none)" else ""
+      attr = fmtAttrs [if base == "" then Nothing else Just base, if ro == "" then Nothing else Just ro]
+  in (v.ty, attr) :: buildExtParamSpecs tbl roPtr vs ps
+
+toLlvmMemEff : MemEffect -> LlvmMemEff
+toLlvmMemEff MemNone       = EffNone
+toLlvmMemEff MemRead       = EffReadOnly
+toLlvmMemEff MemArgMemRead = EffArgMemRead
+toLlvmMemEff MemWrite      = EffDefault
 
 public export
 emitExtCall : UOpNode -> List LlvmVal -> EmitM LlvmVal
@@ -418,37 +430,33 @@ emitExtCall nd srcs = do
       mSym    = map builtinExtSym mBsym
       symName = case mSym of Just s => s.name; Nothing => rawNm
   if symName == ""
-    then emitFail "OpExtCall missing symbol name"
+    then failEmit "OpExtCall missing symbol name"
     else case (mBsym, srcs) of
-    (Just SymIoArrayLen, [arr]) =>
-      emitLoadRange llI64 arr 8 8 True 64 0 9223372036854775808
-    (Just SymStrLength, [s]) => do
-      fnSym <- declStrLenRt symName
-      emitCall llI64 fnSym [s]
-    (Just SymStrBytesLength, [s]) => do
-      fnSym <- declStrLenRt symName
-      emitCall llI64 fnSym [s]
-    (Just SymStrFreeze, [b]) => do
-      c <- emitExtractValue b 0 LLPtr
-      n <- emitExtractValue b 1 llI64
-      s <- emitExtractValue b 2 llI64
-      fnSym <- declRtSimple "idris_rt_str_freeze" LLPtr [LLPtr, llI64, llI64] Nothing False False False
-      emitCall LLPtr fnSym [c, n, s]
-    _ => do
-      st <- getState
-      let returnsUnit = nd.ty == TUnit
-          cRetTy      = if returnsUnit then LLVoid else lowerTy st.layouts nd.ty
-          memEff      = case mSym of
-                          Nothing => Nothing
-                          Just s  => case s.mem of
-                                       MemWrite => Nothing
-                                       m        => Just m
-          noRet       = maybe False (\s => s.flags.noReturn) mSym
-          isCold      = maybe False (\s => s.flags.cold) mSym
-          isFresh     = maybe False (\s => s.allocates && not returnsUnit && cRetTy == LLPtr) mSym
-          roPtr       = maybe False (\s => s.mem == MemRead || s.mem == MemArgMemRead) mSym
-          retAttrs    = if returnsUnit then [] else tyAttrSuffix st.layouts cRetTy nd.ty False
-          pSpecs      = buildExtParamSpecs st.layouts roPtr srcs (maybe [] (.params) mSym)
-      fnSym <- declareRuntime (MkRtDeclSpec symName cRetTy retAttrs pSpecs memEff noRet isCold isFresh [])
-      res   <- emitCall cRetTy fnSym srcs
-      pure (if returnsUnit then valUnit else res)
+      (Just SymIoArrayLen, [arr]) =>
+        loadWithRange lI64 arr 8 8 True 64 0 9223372036854775808
+      (Just SymStrLength, [s]) => do
+        fnSym <- declStrLenRt symName
+        emitCall CCC lI64 fnSym [s]
+      (Just SymStrBytesLength, [s]) => do
+        fnSym <- declStrLenRt symName
+        emitCall CCC lI64 fnSym [s]
+      (Just SymStrFreeze, [b]) => do
+        c <- emitExtractValue b 0 lPtr
+        n <- emitExtractValue b 1 lI64
+        s <- emitExtractValue b 2 lI64
+        fnSym <- declRt "idris_rt_str_freeze" lPtr [lPtr, lI64, lI64] EffDefault False False False
+        emitCall CCC lPtr fnSym [c, n, s]
+      _ => do
+        st <- getState
+        let returnsUnit = nd.ty == TUnit
+            cRetTy      = if returnsUnit then lVoid else llvmTy st.layouts nd.ty
+            memEff      = maybe EffDefault (\s => toLlvmMemEff s.mem) mSym
+            noRet       = maybe False (\s => s.flags.noReturn) mSym
+            isCold      = maybe False (\s => s.flags.cold) mSym
+            isFresh     = maybe False (\s => s.allocates && not returnsUnit && cRetTy == lPtr) mSym
+            roPtr       = maybe False (\s => s.mem == MemRead || s.mem == MemArgMemRead) mSym
+            retAttrs    = extRetAttrs st.layouts cRetTy nd.ty isFresh
+            pSpecs      = buildExtParamSpecs st.layouts roPtr srcs (maybe [] (.params) mSym)
+        fnSym <- declRtFull symName cRetTy retAttrs pSpecs memEff noRet isCold ""
+        res   <- emitCall CCC cRetTy fnSym srcs
+        pure (if returnsUnit then unitVal else res)
