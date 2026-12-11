@@ -1,0 +1,360 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+||| Analytical Roofline + Latency + Occupancy Cost Model for `ValidSchedule`.
+|||
+||| Uses exact fixed-point `Nat` arithmetic (deterministic across Chez & native LLVM)
+||| to model both compute-bound dense GEMM/Attention and memory/launch-bound
+||| batch=1 GEMV/Softmax/LayerNorm across Apple M6, AMD Zen 3, Metal M6, and PTX sm_86.
+module UOp.Schedule.CostModel
+
+import Data.List
+import UOp.Op
+import UOp.Schedule.Spec
+import UOp.Schedule.Legality
+
+%default total
+
+public export
+data Bottleneck
+  = ComputeBound
+  | MemoryBound
+  | LaunchBound
+  | OccupancyBound
+
+public export
+Eq Bottleneck where
+  ComputeBound   == ComputeBound   = True
+  MemoryBound    == MemoryBound    = True
+  LaunchBound    == LaunchBound    = True
+  OccupancyBound == OccupancyBound = True
+  _              == _              = False
+
+public export
+Show Bottleneck where
+  show ComputeBound   = "ComputeBound"
+  show MemoryBound    = "MemoryBound"
+  show LaunchBound    = "LaunchBound"
+  show OccupancyBound = "OccupancyBound"
+
+||| Analytical roofline and wall-clock latency breakdown for a verified schedule.
+||| `arithmeticIntensityX100` stores FLOPs/byte scaled by 100 (e.g. 3250 = 32.50 FLOP/B).
+public export
+record CostEstimate where
+  constructor MkCostEstimate
+  totalFlops              : Nat
+  globalBytes             : Nat
+  sharedBytes             : Nat
+  arithmeticIntensityX100 : Nat
+  computeCycles           : Nat
+  memCycles               : Nat
+  launchOverheadNs        : Nat
+  occupancyPct            : Nat
+  estimatedNs             : Nat
+  achievedGflops          : Nat
+  bottleneck              : Bottleneck
+
+public export
+Eq CostEstimate where
+  a == b = a.totalFlops              == b.totalFlops
+        && a.globalBytes             == b.globalBytes
+        && a.sharedBytes             == b.sharedBytes
+        && a.arithmeticIntensityX100 == b.arithmeticIntensityX100
+        && a.computeCycles           == b.computeCycles
+        && a.memCycles               == b.memCycles
+        && a.launchOverheadNs        == b.launchOverheadNs
+        && a.occupancyPct            == b.occupancyPct
+        && a.estimatedNs             == b.estimatedNs
+        && a.achievedGflops          == b.achievedGflops
+        && a.bottleneck              == b.bottleneck
+
+public export
+showFixed2 : Nat -> String
+showFixed2 x100 =
+  let whole = natDiv x100 100
+      frac  = natMod x100 100
+      fStr  = if frac < 10 then "0" ++ show frac else show frac
+  in show whole ++ "." ++ fStr
+
+public export
+Show CostEstimate where
+  show c = show c.bottleneck
+        ++ " | " ++ show c.achievedGflops ++ " GFLOP/s"
+        ++ " | " ++ showFixed2 (natDiv c.estimatedNs 10) ++ " us"
+        ++ " | AI=" ++ showFixed2 c.arithmeticIntensityX100 ++ " F/B"
+        ++ " | occ=" ++ show c.occupancyPct ++ "%"
+        ++ " | shmem=" ++ show c.sharedBytes ++ "B"
+
+-- Helper queries over `SchedState`
+
+prodExtents : List AxisState -> Nat
+prodExtents = foldl (\acc, a => acc * a.origExtent) 1
+
+prodSpatialExtents : List AxisState -> Nat
+prodSpatialExtents = foldl (\acc, a => if a.role == AxisSpatial then acc * a.origExtent else acc) 1
+
+lookupStaged : Nat -> List StagedTile -> Maybe StagedTile
+lookupStaged _ [] = Nothing
+lookupStaged idx (s :: ss) = if s.operandIdx == idx then Just s else lookupStaged idx ss
+
+axisReuseFor : HwProfile -> Bool -> AxisState -> Nat
+axisReuseFor hw isStaged ax =
+  let regReuse = max 1 (ax.upcastFactor * ax.unrollFactor)
+  in if hw.isGpu then
+       if isStaged then
+         -- Staged in on-chip shared/threadgroup SRAM: full tile-factor reuse across the CTA
+         max regReuse (if ax.tileFactor > 1 then ax.tileFactor else 1)
+       else
+         -- Unstaged GPU global access: register blocking + modest L2 tile locality
+         let l2Reuse = if ax.tileFactor > 1 then min 8 (max 2 (natDiv ax.tileFactor 8)) else 1
+         in min ax.origExtent (max (min 4 regReuse) l2Reuse)
+     else
+       -- CPU L1/L2 cache hierarchy: cache tiling up to L1-friendly tile size + register blocking
+       let cacheReuse = if ax.tileFactor > 1 then min 64 ax.tileFactor else 1
+       in min ax.origExtent (max cacheReuse regReuse)
+
+otherAxesTrafficMult : HwProfile -> Bool -> Nat -> Nat -> Nat -> List AxisState -> Nat
+otherAxesTrafficMult _ _ _ _ _ [] = 1
+otherAxesTrafficMult hw isStaged rAx cAx idx (ax :: rest) =
+  let tailMult = otherAxesTrafficMult hw isStaged rAx cAx (S idx) rest
+  in if idx == rAx || idx == cAx then tailMult
+     else
+       let reuse = max 1 (axisReuseFor hw isStaged ax)
+           trips = natCeilDiv ax.origExtent reuse
+       in trips * tailMult
+
+operandGlobalBytes : HwProfile -> SchedState -> Nat -> OperandSpec -> Nat
+operandGlobalBytes hw st opIdx op =
+  let rExt = case nthList op.rowAxis st.axes of Just a => a.origExtent; Nothing => 1
+      cExt = case nthList op.colAxis st.axes of Just a => a.origExtent; Nothing => 1
+      uniqueB = rExt * cExt * op.elemBytes
+      isStaged = case lookupStaged opIdx st.staged of Just _ => True; Nothing => False
+      mult0 = otherAxesTrafficMult hw isStaged op.rowAxis op.colAxis 0 st.axes
+      -- On-chip L2/L3/SLC residency absorbs inter-CTA refetches when operand fits in L2
+      -- and the kernel is tiled/staged (never invents reuse when mult0 == 1, e.g. GEMV-b1!).
+      hasTiling = isStaged || any (\a => a.tileFactor > 1) st.axes
+      mult = if hasTiling && mult0 > 1 && uniqueB * 2 <= hw.l2CacheBytes
+               then max 2 (natCeilDiv mult0 4)
+               else mult0
+  in uniqueB * mult
+
+sumOperandBytes : HwProfile -> SchedState -> Nat -> List OperandSpec -> Nat
+sumOperandBytes _ _ _ [] = 0
+sumOperandBytes hw st idx (op :: ops) =
+  operandGlobalBytes hw st idx op + sumOperandBytes hw st (S idx) ops
+
+hasBankConflictRisk : HwProfile -> KernelShape -> SchedState -> Bool
+hasBankConflictRisk hw shape st =
+  hw.sharedBanks >= 32 && any risky st.staged
+  where
+    risky : StagedTile -> Bool
+    risky tile =
+      tile.padElems == 0 &&
+      case nthList tile.operandIdx shape.operands of
+        Nothing => False
+        Just op =>
+          let cTile = case nthList op.colAxis st.axes of Just a => activeExtent a; Nothing => 1
+              rowStrideBytes = cTile * op.elemBytes
+          in rowStrideBytes >= 32 && natMod rowStrideBytes 32 == 0
+
+countGridBlocks : HwProfile -> KernelShape -> SchedState -> Nat
+countGridBlocks hw shape st =
+  let spatialBlocks = foldl stepSpatial 1 st.axes
+      splitKBlocks  = foldl stepSplitK  1 st.axes
+  in max 1 (spatialBlocks * splitKBlocks)
+  where
+    stepSpatial : Nat -> AxisState -> Nat
+    stepSpatial acc ax =
+      if ax.role == AxisSpatial then
+        let blks = if ax.binding == AxisThread && not hw.isGpu
+                     then min ax.origExtent hw.smCount
+                     else
+                       let tileW = if ax.tileFactor > 1 then ax.tileFactor
+                                   else if ax.binding == AxisGlobal then 1
+                                   else if ax.binding == AxisLocal then min ax.origExtent 32
+                                   else ax.origExtent
+                       in natCeilDiv ax.origExtent (max 1 tileW)
+        in acc * max 1 blks
+      else acc
+
+    stepSplitK : Nat -> AxisState -> Nat
+    stepSplitK acc ax =
+      if ax.role == AxisReduction && ax.tileFactor > 1 &&
+         (ax.binding == AxisWarp || shape.kind == KGemvBatch1)
+        then acc * min 16 (natCeilDiv ax.origExtent ax.tileFactor)
+        else acc
+
+computeOccupancyParts : HwProfile -> KernelShape -> SchedState -> (Nat, Nat, Nat)
+computeOccupancyParts hw shape st =
+  let blocks = countGridBlocks hw shape st
+  in if not hw.isGpu then
+       -- Multi-core CPU utilization across available performance cores
+       let hasThread = any (\a => a.binding == AxisThread || a.tileFactor > 1) st.axes
+           effBlocks = if hasThread then blocks else 1
+           gridSat   = max 8 (min 100 (natDiv (effBlocks * 100) (max 1 hw.smCount)))
+       in (gridSat, max 15 gridSat, gridSat)
+     else
+       let warpsPerBlock = max 1 (natCeilDiv st.threadsPerGroup (max 1 hw.warpWidth))
+           limByWarps    = max 1 (natDiv hw.maxWarpsPerSm warpsPerBlock)
+           limByShared   = if st.sharedBytes == 0 then limByWarps
+                           else max 1 (natDiv hw.maxSharedBytes st.sharedBytes)
+           -- Register file per SM: 65536 32-bit registers on PTX / 32768 on Metal
+           smRegFile : Nat = if hw.hwId == HwPtxSm86 then 65536 else 32768
+           regsPerBlock  = max 1 (st.threadsPerGroup * st.regsPerThread)
+           limByRegs     = max 1 (natDiv smRegFile regsPerBlock)
+           blocksPerSm   = min limByWarps (min limByShared limByRegs)
+           activeWarps   = min hw.maxWarpsPerSm (blocksPerSm * warpsPerBlock)
+           smOcc         = max 10 (min 100 (natDiv (activeWarps * 100) (max 1 hw.maxWarpsPerSm)))
+           -- Grid saturation: launching too few CTAs leaves SMs idle
+           gridSat       = max 10 (min 100 (natDiv (blocks * 100) (max 1 hw.smCount)))
+           -- Little's Law saturation: cp.async double-buffering hides memory latency at
+           -- ~25% warp occupancy (CUTLASS sm_86 regime), vs ~40% without async copy.
+           smSatKnee : Nat = if st.pipelineStages >= 2 then 25 else 40
+           smEff         = min 100 (natDiv (smOcc * 100) smSatKnee)
+           effScale      = max 15 (natDiv (smEff * gridSat) 100)
+           rawOcc        = max 5 (natDiv (smOcc * gridSat) 100)
+       in (rawOcc, effScale, gridSat)
+
+computePeakAndEff : HwProfile -> KernelShape -> SchedState -> (Nat, Nat)
+computePeakAndEff hw shape st =
+  let elemB    = tyElemBytes shape.elemTy
+      upProd   = foldl (\acc, a => acc * a.upcastFactor) 1 st.axes
+      unProd   = foldl (\acc, a => acc * a.unrollFactor) 1 st.axes
+      hasTiled = any (\a => a.tileFactor > 1) st.axes
+      hasKTile = any (\a => a.role == AxisReduction && a.tileFactor > 1) st.axes
+      hasMma   = case st.mmaTile of Just _ => True; Nothing => False
+      stagedCnt = length st.staged
+  in if hasMma then
+       let peak = hw.peakFp16Gflops
+           eff : Nat =
+             if hw.isGpu then
+               let base : Nat = if stagedCnt >= 2 then 72
+                                else if stagedCnt == 1 then 52
+                                else 28
+                   kBon : Nat = if hasKTile then 10 else 0
+                   dbBon : Nat = if st.pipelineStages >= 2 then 10 else 0
+                   unBon : Nat = if unProd >= 2 then 4 else 0
+               in min 96 (base + kBon + dbBon + unBon)
+             else
+               -- Apple M6 SME2 matrix outer-product engine
+               let base : Nat = if hasTiled then 74 else 45
+                   kBon : Nat = if hasKTile then 10 else 0
+                   unBon : Nat = if unProd >= 2 then 8 else 0
+               in min 94 (base + kBon + unBon)
+       in (peak, eff)
+     else
+       let peak = hw.peakFp32Gflops
+           eff : Nat =
+             if hw.isGpu then
+               let hasBind = any (\a => a.binding == AxisGlobal || a.binding == AxisLocal || a.binding == AxisWarp) st.axes
+                   base : Nat = if hasBind then 48 else 22
+                   vBon : Nat = min 24 (upProd * 6)
+                   uBon : Nat = min 14 (unProd * 4)
+                   sBon : Nat = if stagedCnt > 0 then 8 else 0
+               in min 92 (base + vBon + uBon + sBon)
+             else
+               let simdLanes = max 1 (natDiv hw.simdWidthBytes (max 1 elemB))
+                   vecUtil   = min 100 (natDiv (upProd * 100) simdLanes)
+                   base      = max 12 (natDiv (vecUtil * 70) 100)
+                   uBon : Nat = min 16 (unProd * 4)
+                   tBon : Nat = if hasTiled then 10 else 0
+               in min 94 (base + uBon + tBon)
+       in (peak, eff)
+
+computeMemEffPct : HwProfile -> KernelShape -> SchedState -> Nat
+computeMemEffPct hw shape st =
+  let upProd   = foldl (\acc, a => acc * a.upcastFactor) 1 st.axes
+      hasWarp  = any (\a => a.binding == AxisWarp) st.axes
+      hasGlob  = any (\a => a.binding == AxisGlobal || a.binding == AxisLocal) st.axes
+      hasKTile = any (\a => a.role == AxisReduction && a.tileFactor > 1) st.axes
+      hasTiled = any (\a => a.tileFactor > 1) st.axes
+  in if hw.isGpu then
+       let base : Nat = if hasGlob || hasWarp || not (isNil st.staged) then 54 else 30
+           -- 128-bit coalesced vector loads (`UpcastAxis`) saturate GDDR6X / Unified Memory
+           vecBon : Nat = min 22 (if upProd >= 4 then 22 else if upProd >= 2 then 14 else 0)
+           -- Warp reduction / split-K unlocks memory-level parallelism on GEMV/Softmax/LayerNorm
+           redBon : Nat = if hasWarp then 12 else 0
+           kBon   : Nat = if hasKTile && shape.kind == KGemvBatch1 then 8 else 0
+           asyncB : Nat = if st.pipelineStages >= 2 then 6 else 0
+       in min 94 (base + vecBon + redBon + kBon + asyncB)
+     else
+       let base : Nat = 45
+           vecBon : Nat = min 28 (if upProd >= 4 then 28 else if upProd >= 2 then 16 else 0)
+           tBon   : Nat = if hasTiled || hasKTile then 15 else 0
+       in min 92 (base + vecBon + tBon)
+
+||| Evaluate the analytical roofline + latency model on a proof-carrying `ValidSchedule`.
+public export
+estimateCost : {0 hw0 : HwProfile} -> {0 sh0 : KernelShape} ->
+               (hw : HwProfile) -> (shape : KernelShape) ->
+               ValidSchedule hw0 sh0 -> CostEstimate
+estimateCost hw shape vs =
+  let st          = vs.state
+      elemB       = tyElemBytes shape.elemTy
+      iterProd    = prodExtents st.axes
+      spatialProd = prodSpatialExtents st.axes
+      epiFlops    = length shape.epilogues * spatialProd * 2
+      totalFlops  = iterProd * shape.flopsPerIter + epiFlops
+      -- Input reads (with tiling/SRAM reuse)
+      inBytesBase = sumOperandBytes hw st 0 shape.operands
+      -- 2-pass reduction (unfused) reads inputs twice; OnlineReduceFusion reads once!
+      passMult : Nat = if shape.reducePair /= PairNone && not st.onlineFused then 2 else 1
+      inBytes     = inBytesBase * passMult
+      -- Output write
+      outBytes    = spatialProd * elemB
+      -- Unfused epilogues add an extra global read + write + bias pass per epilogue
+      unfusedEpis = minus (length shape.epilogues) (length st.fusedEpilogues)
+      epiBytes    = unfusedEpis * (spatialProd * elemB * 2 + 4096)
+      -- FlashAttention quadratic N x N HBM score materialization unless SRAM-tiled + online-fused
+      sramAttn    = st.onlineFused && (if hw.isGpu then length st.staged >= 2 else any (\a => a.tileFactor > 1) st.axes)
+      quadBytes : Nat =
+        if shape.hasQuadScoreMat && not sramAttn then
+          let nSeq = case nthList 0 st.axes of Just a => a.origExtent; Nothing => 1
+          in nSeq * nSeq * elemB * 4
+        else 0
+      globalBytes = max 1 (inBytes + outBytes + epiBytes + quadBytes)
+      aiX100      = natDiv (totalFlops * 100) globalBytes
+
+      -- Occupancy & Little's Law saturation scaling
+      (occPct, effOccScale, _) = computeOccupancyParts hw shape st
+      (peakG, compEff) = computePeakAndEff hw shape st
+      memEff      = computeMemEffPct hw shape st
+
+      bankRisk    = hasBankConflictRisk hw shape st
+      rawCompNs   = natCeilDiv (totalFlops * 100) (max 1 (peakG * compEff))
+      compBankPen = if bankRisk then natDiv rawCompNs 4 else 0
+      compNs      = max 1 (natCeilDiv ((rawCompNs + compBankPen) * 100) effOccScale)
+
+      rawMemNs    = natCeilDiv (globalBytes * 100) (max 1 (hw.memBandwidthGBs * memEff))
+      bankPenNs   = if bankRisk then natDiv rawMemNs 4 else 0
+      memNs       = max 1 (natCeilDiv ((rawMemNs + bankPenNs) * 100) effOccScale)
+
+      -- Pipeline overlap: cp.async double-buffering hides memory latency behind MMA compute
+      domNs       = max compNs memNs
+      subNs       = min compNs memNs
+      overlapDiv : Nat = if st.pipelineStages >= 2 then 8 else 3
+      kernelNs    = domNs + natDiv subNs overlapDiv
+
+      -- Kernel launch overhead (unfused epilogues / 2-pass softmax / unfused attention launch extra kernels!)
+      extraLaunches = unfusedEpis
+                    + (if shape.reducePair /= PairNone && not st.onlineFused then 1 else 0)
+                    + (if shape.hasQuadScoreMat && not sramAttn then 1 else 0)
+      launchNs    = hw.launchOverheadNs * (1 + extraLaunches)
+      estNs       = max 1 (launchNs + kernelNs)
+      gflops      = natDiv totalFlops estNs
+
+      bneck : Bottleneck =
+        if launchNs * 2 >= estNs then LaunchBound
+        else if occPct < 25 then OccupancyBound
+        else if compNs >= memNs then ComputeBound
+        else MemoryBound
+  in MkCostEstimate
+       totalFlops globalBytes st.sharedBytes aiX100
+       compNs memNs launchNs occPct estNs gflops bneck
+
+||| Total ordering helper: True iff `a` is strictly preferred over `b`.
+public export
+costBetter : CostEstimate -> CostEstimate -> Bool
+costBetter a b =
+  if a.estimatedNs /= b.estimatedNs then a.estimatedNs < b.estimatedNs
+  else if a.achievedGflops /= b.achievedGflops then a.achievedGflops > b.achievedGflops
+  else a.globalBytes < b.globalBytes

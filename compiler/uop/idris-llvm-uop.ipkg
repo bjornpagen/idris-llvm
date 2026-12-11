@@ -29,6 +29,17 @@ modules
   , UOp.WireProofs
   , UOp.LowerProofs
   , UOp.TargetProofs
+  , UOp.Proof.Memory
+  , UOp.Proof.Layout
+  , UOp.Proof.TensorCore
+  , UOp.Proof.Algebra
+  , UOp.Proof.All
+  , UOp.Schedule.Spec
+  , UOp.Schedule.Legality
+  , UOp.Schedule.CostModel
+  , UOp.Schedule.Apply
+  , UOp.Schedule.Search
+  , UOp.Schedule.Test
   , UOp.Pass.Layout
   , UOp.Pass.DefuncCollect
   , UOp.Pass.Defunc
