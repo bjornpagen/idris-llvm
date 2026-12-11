@@ -281,15 +281,6 @@ compactFnGraphST fg rmNodeBits rmRgnBits = do
   pure (MkFnGraph fg.fnName fg.params fg.retTy newRoot nsOut rsOut)
 
 public export
-compactFnGraphSets : FnGraph -> NatSet -> NatSet -> FnGraph
-compactFnGraphSets fg rmNodeSet rmRgnSet = runST (\s => do
-  rmN <- newSTBitSet {s} (maxNodeCap fg.nodes)
-  rmR <- newSTBitSet {s} (maxRgnCap fg.regions)
-  forEachST (nmToList rmNodeSet) (\(u, _) => setBitST rmN u)
-  forEachST (nmToList rmRgnSet)  (\(r, _) => setBitST rmR r)
-  compactFnGraphST fg rmN rmR)
-
-public export
 compactFnGraph : FnGraph -> List UOpId -> List RegionId -> FnGraph
 compactFnGraph fg rmNodes rmRgns = runST (\s => do
   rmN <- newSTBitSet {s} (maxNodeCap fg.nodes)

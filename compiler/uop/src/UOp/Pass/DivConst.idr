@@ -12,15 +12,18 @@ module UOp.Pass.DivConst
 
 import Data.List
 import Data.Maybe
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Layout
+import UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
+%hide Prelude.(>>)
 %default total
 
 -- Exact bitwidth arithmetic helpers (total, structural recursion only)
@@ -316,62 +319,88 @@ tryPeepNodeWith gO res g ndOrig nd = case (nd.op, nd.arg, nd.src) of
 public export tryPeepNode : (UOpId -> Maybe UOpNode) -> UOpNode -> Maybe PeepExpr
 tryPeepNode g nd = tryPeepNodeWith g id g nd nd
 
--- Total O(N log N) FnGraph rewriter with local CSE dedup & topological preservation
-resolveSubM : NatMap UOpId -> UOpId -> UOpId
-resolveSubM subs u = fromMaybe u (nmLookup u subs)
+-- Total O(N) Linear.ST FnGraph rewriter with local CSE dedup & topological preservation
+record DivRwST (0 s : Type) where
+  constructor MkDivRwST
+  nextId  : STRef s UOpId; outNodes : STVec s UOpNode
+  origM, accM : STNatMap s UOpNode; rgnM : STNatMap s (List UOpNode); subs : STNatMap s UOpId
 
-maxNodeId : List UOpNode -> UOpId -> UOpId
-maxNodeId [] acc = acc
-maxNodeId (n :: ns) acc = maxNodeId ns (if S n.nodeId > acc then S n.nodeId else acc)
+needsPeep : UOpNode -> Bool
+needsPeep nd = case (nd.op, nd.arg) of
+  (OpAlu, ArgAlu AluUDiv) => True; (OpAlu, ArgAlu AluURem) => True
+  (OpAlu, ArgAlu AluEuclidDiv) => True; (OpAlu, ArgAlu AluEuclidMod) => True
+  (OpAlu, ArgAlu AluEq) => True; (OpAlu, ArgAlu AluNe) => True
+  (OpAlu, ArgAlu AluOr) => True; (OpWhere, ArgNone) => True; _ => False
 
-emitNode : RegionId -> Op -> Ty -> List UOpId -> ArgPayload -> UOpId -> List UOpNode -> NatMap UOpNode -> NatMap (List UOpNode) -> (UOpId, UOpId, List UOpNode, NatMap UOpNode, NatMap (List UOpNode))
-emitNode r o t ss a nxt acc accM rgnM =
-  let rNodes = fromMaybe [] (nmLookup r rgnM) in
+remapSrcST : STNatMap s UOpId -> List UOpId -> ST s (List UOpId)
+remapSrcST _ [] = pure []
+remapSrcST subs (u :: us) = do u' <- lookupNatMapOr subs u u; map (u' ::) (remapSrcST subs us)
+
+fetch2LvlST : STNatMap s UOpNode -> List UOpId -> ST s (List (UOpId, UOpNode))
+fetch2LvlST tbl ids = do
+  acc <- newSTRef (the (List (UOpId, UOpNode)) [])
+  forEachST ids (\u => do
+    mu <- lookupNatMap tbl u
+    whenJustST mu (\nd => do
+      modifySTRef acc ((u, nd) ::)
+      forEachST nd.src (\v => do mv <- lookupNatMap tbl v; whenJustST mv (\vnd => modifySTRef acc ((v, vnd) ::)))))
+  readSTRef acc
+
+emitNodeST : DivRwST s -> RegionId -> Op -> Ty -> List UOpId -> ArgPayload -> ST s UOpId
+emitNodeST rw r o t ss a = do
+  rNodes <- lookupNatMapOr rw.rgnM r []
   case find (\n => n.op == o && n.ty == t && n.src == ss && n.arg == a) rNodes of
-    Just hit => (hit.nodeId, nxt, acc, accM, rgnM)
-    Nothing  =>
-      let nd = MkUOpNode nxt o 0 t r ss a
-      in (nxt, S nxt, nd :: acc, nmInsert nxt nd accM, nmInsert r (nd :: rNodes) rgnM)
+    Just hit => pure hit.nodeId
+    Nothing  => do
+      nid <- readSTRef rw.nextId; writeSTRef rw.nextId (S nid)
+      let nd = MkUOpNode nid o 0 t r ss a
+      _ <- pushSTVec rw.outNodes nd; insertNatMap rw.accM nid nd; insertNatMap rw.rgnM r (nd :: rNodes); pure nid
 
-emitPeep : RegionId -> PeepExpr -> UOpId -> List UOpNode -> NatMap UOpNode -> NatMap (List UOpNode) -> (UOpId, UOpId, List UOpNode, NatMap UOpNode, NatMap (List UOpNode))
-emitPeep _ (PVar u) nxt acc accM rgnM = (u, nxt, acc, accM, rgnM)
-emitPeep r (PConst ty cv) nxt acc accM rgnM = emitNode r OpConst ty [] (ArgConst cv) nxt acc accM rgnM
-emitPeep r (PCast cop ty e) nxt acc accM rgnM =
-  let (u, n1, a1, m1, r1) = emitPeep r e nxt acc accM rgnM
-  in emitNode r OpCast ty [u] (ArgCast cop) n1 a1 m1 r1
-emitPeep r (PAlu aop ty es) nxt acc accM rgnM =
-  let (us, n1, a1, m1, r1) = emitL es nxt acc accM rgnM
-  in emitNode r OpAlu ty us (ArgAlu aop) n1 a1 m1 r1
-  where
-    emitL : List PeepExpr -> UOpId -> List UOpNode -> NatMap UOpNode -> NatMap (List UOpNode) -> (List UOpId, UOpId, List UOpNode, NatMap UOpNode, NatMap (List UOpNode))
-    emitL [] n a m rm = ([], n, a, m, rm)
-    emitL (x :: xs) n a m rm =
-      let (u, n1, a1, m1, rm1) = emitPeep r x n a m rm
-          (us, n2, a2, m2, rm2) = emitL xs n1 a1 m1 rm1
-      in (u :: us, n2, a2, m2, rm2)
+mutual
+  emitPeepST : DivRwST s -> RegionId -> PeepExpr -> ST s UOpId
+  emitPeepST _  _ (PVar u)         = pure u
+  emitPeepST rw r (PConst ty cv)   = emitNodeST rw r OpConst ty [] (ArgConst cv)
+  emitPeepST rw r (PCast cop ty e) = do u <- emitPeepST rw r e; emitNodeST rw r OpCast ty [u] (ArgCast cop)
+  emitPeepST rw r (PAlu aop ty es) = do us <- emitPeepListST rw r es; emitNodeST rw r OpAlu ty us (ArgAlu aop)
 
-||| Apply `DivConst` + branchless peepholes across a `FnGraph` in a single total O(N log N) pass.
+  emitPeepListST : DivRwST s -> RegionId -> List PeepExpr -> ST s (List UOpId)
+  emitPeepListST _  _ [] = pure []
+  emitPeepListST rw r (e :: es) = do u <- emitPeepST rw r e; map (u ::) (emitPeepListST rw r es)
+
+||| Apply `DivConst` + branchless peepholes across a `FnGraph` in a single total O(N) `Linear.ST` pass.
 public export rewriteDivConstFn : FnGraph -> FnGraph
-rewriteDivConstFn fg =
-  let origM = foldl (\m, n => nmInsert n.nodeId n m) nmEmpty fg.nodes
-      (nodesRev, subs, changed) = go origM fg.nodes (maxNodeId fg.nodes 0) [] nmEmpty nmEmpty nmEmpty False
-  in if not changed then fg
-     else let res = resolveSubM subs
-              rgns' = map (\rn => { stmts := map res rn.stmts, term := res rn.term } rn) fg.regions
-          in { nodes := reverse nodesRev, regions := rgns' } fg
-  where
-    go : NatMap UOpNode -> List UOpNode -> UOpId -> List UOpNode -> NatMap UOpNode -> NatMap (List UOpNode) -> NatMap UOpId -> Bool -> (List UOpNode, NatMap UOpId, Bool)
-    go _ [] _ acc _ _ subs ch = (acc, subs, ch)
-    go origM (nd :: rest) nxt acc accM rgnM subs ch =
-      let res = resolveSubM subs
-          nd1 = { src := map res nd.src } nd
-      in case tryPeepNodeWith (\u => nmLookup u origM) res (\u => nmLookup u accM) nd nd1 of
-           Nothing =>
-             let rNodes = fromMaybe [] (nmLookup nd1.home rgnM)
-             in go origM rest nxt (nd1 :: acc) (nmInsert nd1.nodeId nd1 accM) (nmInsert nd1.home (nd1 :: rNodes) rgnM) subs ch
-           Just pe =>
-             let (resId, nxt1, acc1, accM1, rgnM1) = emitPeep nd1.home pe nxt acc accM rgnM
-             in go origM rest nxt1 acc1 accM1 rgnM1 (nmInsert nd1.nodeId resId subs) True
+rewriteDivConstFn fg = runST (\s => do
+  let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes
+      rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
+  nxt <- newSTRef {s} nCap; out <- newSTVec {s} (length fg.nodes); chg <- newSTRef {s} False
+  origM <- newSTNatMap {s} nCap; accM <- newSTNatMap {s} nCap
+  rgnM <- newSTNatMap {s} rCap; subs <- newSTNatMap {s} nCap
+  forEachST fg.nodes (\n => insertNatMap origM n.nodeId n)
+  let rw = MkDivRwST nxt out origM accM rgnM subs
+  forEachST fg.nodes (\nd => do
+    src' <- remapSrcST subs nd.src
+    let nd1 = { src := src' } nd
+    mPeep <- ifST (not (needsPeep nd1)) (pure Nothing) (do
+      let isEqCmp = nd1.op == OpAlu && (nd1.arg == ArgAlu AluEq || nd1.arg == ArgAlu AluNe)
+      ifST isEqCmp
+        (do origL <- fetch2LvlST origM nd.src
+            subAcc <- newSTRef (the (List (UOpId, UOpId)) [])
+            forEachST origL (\(_, on) => forEachST on.src (\v => do mv <- lookupNatMap subs v; whenJustST mv (\v' => modifySTRef subAcc ((v, v') ::))))
+            subL <- readSTRef subAcc
+            pure (tryPeepNodeWith (\u => lookup u origL) (\u => fromMaybe u (lookup u subL)) (\_ => Nothing) nd nd1))
+        (do accL <- fetch2LvlST accM nd1.src
+            pure (tryPeepNodeWith (\_ => Nothing) id (\u => lookup u accL) nd nd1)))
+    case mPeep of
+      Nothing => do _ <- pushSTVec out nd1; insertNatMap accM nd1.nodeId nd1; consNatMap rgnM nd1.home nd1
+      Just pe => do resId <- emitPeepST rw nd1.home pe; insertNatMap subs nd1.nodeId resId; writeSTRef chg True)
+  didChg <- readSTRef chg
+  ifST (not didChg) (pure fg) (do
+    rgnsOut <- newSTVec {s} (length fg.regions)
+    forEachST fg.regions (\rn => do
+      ss' <- remapSrcST subs rn.stmts; tm' <- lookupNatMapOr subs rn.term rn.term
+      _ <- pushSTVec rgnsOut ({ stmts := ss', term := tm' } rn); pure ())
+    nds' <- toListSTVec out; rgs' <- toListSTVec rgnsOut
+    pure ({ nodes := nds', regions := rgs' } fg)))
 
 ||| Apply `DivConst` + branchless peepholes across every function in a `UIRModule`.
 public export rewriteDivConstModule : UIRModule -> UIRModule
