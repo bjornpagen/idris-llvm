@@ -21,7 +21,6 @@ module Linear.ST
 import Array
 import Data.Fin.Properties
 import Data.IOArray.Prims
-import Data.IORef
 import Data.Nat
 import Data.Singleton
 import Data.So
@@ -150,32 +149,50 @@ clearSlots slots slot (S left) w =
 -- STRef: Mutable Single-Cell Reference
 ------------------------------------------------------------------------------
 
+-- Backed by a 1-slot `ArrayData a` allocated via `%extern prim__newArray`
+-- rather than `Data.IORef.newIORef`: stock Idris 2's CSE pass can hoist
+-- `HasIO`-wrapped `newIORef` calls with identical initial values into a
+-- single global cell, whereas `%extern prim__newArray` always allocates fresh.
+
 ||| A mutable reference cell scoped to region `s`.
 export
 data STRef : (0 s : Type) -> Type -> Type where
-  MkSTRef : IORef a -> STRef s a
+  MkSTRef : ArrayData a -> STRef s a
+
+writeCellPrim : ArrayData a -> a -> PrimIO Int
+writeCellPrim cell v w =
+  let MkIORes _ w1 = prim__arraySet cell 0 v w
+  in MkIORes 0 w1
+
+modifyCellPrim : ArrayData a -> (a -> a) -> PrimIO Int
+modifyCellPrim cell f w =
+  let MkIORes v w1 = prim__arrayGet cell 0 w
+      MkIORes _ w2 = prim__arraySet cell 0 (f v) w1
+  in MkIORes 0 w2
 
 ||| Allocate a fresh mutable reference initialized to `x`.
 export
 newSTRef : a -> ST s (STRef s a)
-newSTRef x = MkST (\st => MkSTRes (MkSTRef (unsafePerformIO (newIORef x))) st)
+newSTRef x = MkST (\st =>
+  MkSTRes (MkSTRef (unsafePerformIO (fromPrim (prim__newArray 1 x)))) st)
 
 ||| Read the current value of an `STRef`.
 export
 readSTRef : STRef s a -> ST s a
-readSTRef (MkSTRef r) = MkST (\st => MkSTRes (unsafePerformIO (readIORef r)) st)
+readSTRef (MkSTRef cell) = MkST (\st =>
+  MkSTRes (unsafePerformIO (fromPrim (prim__arrayGet cell 0))) st)
 
 ||| Overwrite an `STRef` with `v`.
 export
 writeSTRef : STRef s a -> a -> ST s ()
-writeSTRef (MkSTRef r) v = MkST (\st =>
-  seqUnit (unsafePerformIO (writeIORef r v >> pure (the Int 0))) st)
+writeSTRef (MkSTRef cell) v = MkST (\st =>
+  seqUnit (unsafePerformIO (fromPrim (writeCellPrim cell v))) st)
 
 ||| Update an `STRef` in place by applying `f` to its current value.
 export
 modifySTRef : STRef s a -> (a -> a) -> ST s ()
-modifySTRef (MkSTRef r) f = MkST (\st =>
-  seqUnit (unsafePerformIO (do v <- readIORef r; writeIORef r (f v); pure (the Int 0))) st)
+modifySTRef (MkSTRef cell) f = MkST (\st =>
+  seqUnit (unsafePerformIO (fromPrim (modifyCellPrim cell f))) st)
 
 ------------------------------------------------------------------------------
 -- STArray: Fixed-Size O(1) Dense Mutable Array
@@ -287,22 +304,23 @@ freezeSTArray (MkSTArray len slots) = MkST (\st =>
 
 -- Pairing `cap` and `slots` in one record keeps capacity and backing storage
 -- inseparable, while storing the active length/high-water mark in a separate
--- `IORef Nat` makes fast-path pushes and writes allocate zero wrapper cells.
+-- 1-slot `ArrayData Nat` makes fast-path pushes/writes allocate zero wrapper
+-- cells and guarantees `%extern prim__newArray` is never CSE-hoisted.
 record CapSlots (a : Type) where
   constructor MkCapSlots
   cap   : Nat
   slots : ArrayData (Maybe a)
 
-ensureCapPrim : IORef (CapSlots a) -> (live : Nat) -> (need : Nat) -> PrimIO (ArrayData (Maybe a))
+ensureCapPrim : ArrayData (CapSlots a) -> (live : Nat) -> (need : Nat) -> PrimIO (ArrayData (Maybe a))
 ensureCapPrim bufRef live need w =
-  let MkIORes cs w1 = toPrim (readIORef bufRef) w
+  let MkIORes cs w1 = prim__arrayGet bufRef 0 w
   in if need <= cs.cap
        then MkIORes cs.slots w1
        else
          let newCap = roomFor cs.cap need
              MkIORes fresh w2 = prim__newArray (cast newCap) Nothing w1
              MkIORes () w3 = copySlots cs.slots fresh 0 live w2
-             MkIORes () w4 = toPrim (writeIORef bufRef (MkCapSlots newCap fresh)) w3
+             MkIORes _ w4 = prim__arraySet bufRef 0 (MkCapSlots newCap fresh) w3
          in MkIORes fresh w4
 
 ------------------------------------------------------------------------------
@@ -313,59 +331,59 @@ ensureCapPrim bufRef live need w =
 ||| immediately reset to `Nothing` so counted memory releases dropped elements.
 export
 data STVec : (0 s : Type) -> Type -> Type where
-  MkSTVec : (lenRef : IORef Nat) -> (bufRef : IORef (CapSlots a)) -> STVec s a
+  MkSTVec : (lenRef : ArrayData Nat) -> (bufRef : ArrayData (CapSlots a)) -> STVec s a
 
 newVecPrim : Nat -> PrimIO (STVec s a)
 newVecPrim initCap w =
   let cap0 = max 4 initCap
       MkIORes slots w1 = prim__newArray (cast cap0) Nothing w
-      MkIORes lenRef w2 = toPrim (newIORef (the Nat 0)) w1
-      MkIORes bufRef w3 = toPrim (newIORef (MkCapSlots cap0 slots)) w2
+      MkIORes lenRef w2 = prim__newArray 1 (the Nat 0) w1
+      MkIORes bufRef w3 = prim__newArray 1 (MkCapSlots cap0 slots) w2
   in MkIORes (MkSTVec lenRef bufRef) w3
 
-pushVecPrim : IORef Nat -> IORef (CapSlots a) -> a -> PrimIO Nat
+pushVecPrim : ArrayData Nat -> ArrayData (CapSlots a) -> a -> PrimIO Nat
 pushVecPrim lenRef bufRef x w =
-  let MkIORes len w1 = toPrim (readIORef lenRef) w
+  let MkIORes len w1 = prim__arrayGet lenRef 0 w
       MkIORes slots w2 = ensureCapPrim bufRef len (S len) w1
       MkIORes _ w3 = prim__arraySet slots (cast len) (Just x) w2
-      MkIORes () w4 = toPrim (writeIORef lenRef (S len)) w3
+      MkIORes _ w4 = prim__arraySet lenRef 0 (S len) w3
   in MkIORes len w4
 
-popVecPrim : IORef Nat -> IORef (CapSlots a) -> PrimIO (Maybe a)
+popVecPrim : ArrayData Nat -> ArrayData (CapSlots a) -> PrimIO (Maybe a)
 popVecPrim lenRef bufRef w =
-  let MkIORes len w1 = toPrim (readIORef lenRef) w
+  let MkIORes len w1 = prim__arrayGet lenRef 0 w
   in case len of
        Z => MkIORes Nothing w1
        S k =>
-         let MkIORes cs w2 = toPrim (readIORef bufRef) w1
+         let MkIORes cs w2 = prim__arrayGet bufRef 0 w1
              MkIORes val w3 = prim__arrayGet cs.slots (cast k) w2
              MkIORes _ w4 = prim__arraySet cs.slots (cast k) Nothing w3
-             MkIORes () w5 = toPrim (writeIORef lenRef k) w4
+             MkIORes _ w5 = prim__arraySet lenRef 0 k w4
          in MkIORes val w5
 
-readVecPrim : IORef Nat -> IORef (CapSlots a) -> Nat -> PrimIO (Maybe a)
+readVecPrim : ArrayData Nat -> ArrayData (CapSlots a) -> Nat -> PrimIO (Maybe a)
 readVecPrim lenRef bufRef i w =
-  let MkIORes len w1 = toPrim (readIORef lenRef) w
+  let MkIORes len w1 = prim__arrayGet lenRef 0 w
   in if i < len
-       then let MkIORes cs w2 = toPrim (readIORef bufRef) w1
+       then let MkIORes cs w2 = prim__arrayGet bufRef 0 w1
             in prim__arrayGet cs.slots (cast i) w2
        else MkIORes Nothing w1
 
-writeVecPrim : IORef Nat -> IORef (CapSlots a) -> Nat -> a -> PrimIO Int
+writeVecPrim : ArrayData Nat -> ArrayData (CapSlots a) -> Nat -> a -> PrimIO Int
 writeVecPrim lenRef bufRef i x w =
-  let MkIORes len w1 = toPrim (readIORef lenRef) w
+  let MkIORes len w1 = prim__arrayGet lenRef 0 w
   in if i < len
-       then let MkIORes cs w2 = toPrim (readIORef bufRef) w1
+       then let MkIORes cs w2 = prim__arrayGet bufRef 0 w1
                 MkIORes _ w3 = prim__arraySet cs.slots (cast i) (Just x) w2
             in MkIORes 0 w3
        else MkIORes 0 w1
 
-clearVecPrim : IORef Nat -> IORef (CapSlots a) -> PrimIO Int
+clearVecPrim : ArrayData Nat -> ArrayData (CapSlots a) -> PrimIO Int
 clearVecPrim lenRef bufRef w =
-  let MkIORes len w1 = toPrim (readIORef lenRef) w
-      MkIORes cs w2 = toPrim (readIORef bufRef) w1
+  let MkIORes len w1 = prim__arrayGet lenRef 0 w
+      MkIORes cs w2 = prim__arrayGet bufRef 0 w1
       MkIORes () w3 = clearSlots cs.slots 0 len w2
-      MkIORes () w4 = toPrim (writeIORef lenRef 0) w3
+      MkIORes _ w4 = prim__arraySet lenRef 0 0 w3
   in MkIORes 0 w4
 
 collectVecBack : ArrayData (Maybe a) -> (slot : Int) -> (left : Nat) -> List a -> PrimIO (List a)
@@ -375,13 +393,13 @@ collectVecBack slots slot (S left) acc w =
       acc1 = case mv of Just x => x :: acc; Nothing => acc
   in collectVecBack slots (slot - 1) left acc1 w1
 
-toListVecPrim : IORef Nat -> IORef (CapSlots a) -> PrimIO (List a)
+toListVecPrim : ArrayData Nat -> ArrayData (CapSlots a) -> PrimIO (List a)
 toListVecPrim lenRef bufRef w =
-  let MkIORes len w1 = toPrim (readIORef lenRef) w
+  let MkIORes len w1 = prim__arrayGet lenRef 0 w
   in case len of
        Z => MkIORes [] w1
        S k =>
-         let MkIORes cs w2 = toPrim (readIORef bufRef) w1
+         let MkIORes cs w2 = prim__arrayGet bufRef 0 w1
          in collectVecBack cs.slots (cast k) (S k) [] w2
 
 fillListSlots : ArrayData (Maybe a) -> (slot : Int) -> List a -> PrimIO ()
@@ -396,8 +414,8 @@ fromListVecPrim xs w =
       cap0 = max 4 len
       MkIORes slots w1 = prim__newArray (cast cap0) Nothing w
       MkIORes () w2 = fillListSlots slots 0 xs w1
-      MkIORes lenRef w3 = toPrim (newIORef len) w2
-      MkIORes bufRef w4 = toPrim (newIORef (MkCapSlots cap0 slots)) w3
+      MkIORes lenRef w3 = prim__newArray 1 len w2
+      MkIORes bufRef w4 = prim__newArray 1 (MkCapSlots cap0 slots) w3
   in MkIORes (MkSTVec lenRef bufRef) w4
 
 ||| Allocate an empty growable vector with initial capacity hint `initCap`.
@@ -408,7 +426,8 @@ newSTVec initCap = MkST (\st => MkSTRes (unsafePerformIO (fromPrim (newVecPrim i
 ||| Current number of elements in the vector.
 export
 lenSTVec : STVec s a -> ST s Nat
-lenSTVec (MkSTVec lenRef _) = MkST (\st => MkSTRes (unsafePerformIO (readIORef lenRef)) st)
+lenSTVec (MkSTVec lenRef _) = MkST (\st =>
+  MkSTRes (unsafePerformIO (fromPrim (prim__arrayGet lenRef 0))) st)
 
 ||| Append `x` in O(1) amortized time, returning its index.
 export
@@ -462,38 +481,38 @@ fromListSTVec xs = MkST (\st =>
 ||| `toListST`, `foldST`, and geometric growth touch only `[0, hi)`.
 export
 data STTable : (0 s : Type) -> Type -> Type where
-  MkSTTable : (hiRef : IORef Nat) -> (bufRef : IORef (CapSlots a)) -> STTable s a
+  MkSTTable : (hiRef : ArrayData Nat) -> (bufRef : ArrayData (CapSlots a)) -> STTable s a
 
 newTablePrim : Nat -> PrimIO (STTable s a)
 newTablePrim initCap w =
   let cap0 = max 4 initCap
       MkIORes slots w1 = prim__newArray (cast cap0) Nothing w
-      MkIORes hiRef w2 = toPrim (newIORef (the Nat 0)) w1
-      MkIORes bufRef w3 = toPrim (newIORef (MkCapSlots cap0 slots)) w2
+      MkIORes hiRef w2 = prim__newArray 1 (the Nat 0) w1
+      MkIORes bufRef w3 = prim__newArray 1 (MkCapSlots cap0 slots) w2
   in MkIORes (MkSTTable hiRef bufRef) w3
 
-lookupTablePrim : IORef Nat -> IORef (CapSlots a) -> Nat -> PrimIO (Maybe a)
+lookupTablePrim : ArrayData Nat -> ArrayData (CapSlots a) -> Nat -> PrimIO (Maybe a)
 lookupTablePrim hiRef bufRef k w =
-  let MkIORes hi w1 = toPrim (readIORef hiRef) w
+  let MkIORes hi w1 = prim__arrayGet hiRef 0 w
   in if k < hi
-       then let MkIORes cs w2 = toPrim (readIORef bufRef) w1
+       then let MkIORes cs w2 = prim__arrayGet bufRef 0 w1
             in prim__arrayGet cs.slots (cast k) w2
        else MkIORes Nothing w1
 
-insertTablePrim : IORef Nat -> IORef (CapSlots a) -> Nat -> a -> PrimIO Int
+insertTablePrim : ArrayData Nat -> ArrayData (CapSlots a) -> Nat -> a -> PrimIO Int
 insertTablePrim hiRef bufRef k v w =
-  let MkIORes hi w1 = toPrim (readIORef hiRef) w
+  let MkIORes hi w1 = prim__arrayGet hiRef 0 w
       MkIORes slots w2 = ensureCapPrim bufRef hi (S k) w1
       MkIORes _ w3 = prim__arraySet slots (cast k) (Just v) w2
   in if S k > hi
-       then let MkIORes () w4 = toPrim (writeIORef hiRef (S k)) w3 in MkIORes 0 w4
+       then let MkIORes _ w4 = prim__arraySet hiRef 0 (S k) w3 in MkIORes 0 w4
        else MkIORes 0 w3
 
-deleteTablePrim : IORef Nat -> IORef (CapSlots a) -> Nat -> PrimIO Int
+deleteTablePrim : ArrayData Nat -> ArrayData (CapSlots a) -> Nat -> PrimIO Int
 deleteTablePrim hiRef bufRef k w =
-  let MkIORes hi w1 = toPrim (readIORef hiRef) w
+  let MkIORes hi w1 = prim__arrayGet hiRef 0 w
   in if k < hi
-       then let MkIORes cs w2 = toPrim (readIORef bufRef) w1
+       then let MkIORes cs w2 = prim__arrayGet bufRef 0 w1
                 MkIORes _ w3 = prim__arraySet cs.slots (cast k) Nothing w2
             in MkIORes 0 w3
        else MkIORes 0 w1
@@ -502,10 +521,10 @@ readIfInRange : Bool -> ArrayData (Maybe a) -> Int -> PrimIO (Maybe a)
 readIfInRange True  slots i w = prim__arrayGet slots i w
 readIfInRange False _     _ w = MkIORes Nothing w
 
-modifyTablePrim : IORef Nat -> IORef (CapSlots a) -> Nat -> (Maybe a -> Maybe a) -> PrimIO Int
+modifyTablePrim : ArrayData Nat -> ArrayData (CapSlots a) -> Nat -> (Maybe a -> Maybe a) -> PrimIO Int
 modifyTablePrim hiRef bufRef k f w =
-  let MkIORes hi w1 = toPrim (readIORef hiRef) w
-      MkIORes cs w2 = toPrim (readIORef bufRef) w1
+  let MkIORes hi w1 = prim__arrayGet hiRef 0 w
+      MkIORes cs w2 = prim__arrayGet bufRef 0 w1
       MkIORes cur w3 = readIfInRange (k < hi) cs.slots (cast k) w2
   in case f cur of
        Nothing =>
@@ -516,7 +535,7 @@ modifyTablePrim hiRef bufRef k f w =
          let MkIORes slots w4 = ensureCapPrim bufRef hi (S k) w3
              MkIORes _ w5 = prim__arraySet slots (cast k) (Just v') w4
          in if S k > hi
-              then let MkIORes () w6 = toPrim (writeIORef hiRef (S k)) w5 in MkIORes 0 w6
+              then let MkIORes _ w6 = prim__arraySet hiRef 0 (S k) w5 in MkIORes 0 w6
               else MkIORes 0 w5
 
 collectTableBack : ArrayData (Maybe a) -> (idx : Nat) -> (slot : Int) -> (left : Nat) ->
@@ -527,13 +546,13 @@ collectTableBack slots idx slot (S left) acc w =
       acc1 = case mv of Just v => (idx, v) :: acc; Nothing => acc
   in collectTableBack slots (pred idx) (slot - 1) left acc1 w1
 
-toListTablePrim : IORef Nat -> IORef (CapSlots a) -> PrimIO (List (Nat, a))
+toListTablePrim : ArrayData Nat -> ArrayData (CapSlots a) -> PrimIO (List (Nat, a))
 toListTablePrim hiRef bufRef w =
-  let MkIORes hi w1 = toPrim (readIORef hiRef) w
+  let MkIORes hi w1 = prim__arrayGet hiRef 0 w
   in case hi of
        Z => MkIORes [] w1
        S k =>
-         let MkIORes cs w2 = toPrim (readIORef bufRef) w1
+         let MkIORes cs w2 = prim__arrayGet bufRef 0 w1
          in collectTableBack cs.slots k (cast k) (S k) [] w2
 
 foldTableGo : (acc -> Nat -> a -> acc) -> ArrayData (Maybe a) -> (idx : Nat) ->
@@ -544,10 +563,10 @@ foldTableGo f slots idx slot (S left) acc w =
       acc1 = case mv of Just v => f acc idx v; Nothing => acc
   in foldTableGo f slots (S idx) (slot + 1) left acc1 w1
 
-foldTablePrim : (acc -> Nat -> a -> acc) -> acc -> IORef Nat -> IORef (CapSlots a) -> PrimIO acc
+foldTablePrim : (acc -> Nat -> a -> acc) -> acc -> ArrayData Nat -> ArrayData (CapSlots a) -> PrimIO acc
 foldTablePrim f z hiRef bufRef w =
-  let MkIORes hi w1 = toPrim (readIORef hiRef) w
-      MkIORes cs w2 = toPrim (readIORef bufRef) w1
+  let MkIORes hi w1 = prim__arrayGet hiRef 0 w
+      MkIORes cs w2 = prim__arrayGet bufRef 0 w1
   in foldTableGo f cs.slots 0 0 hi z w2
 
 ||| Allocate an empty dense `Nat`-keyed table with initial slot hint `initCap`.
