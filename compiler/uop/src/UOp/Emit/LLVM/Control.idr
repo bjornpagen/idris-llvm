@@ -22,6 +22,7 @@ import UOp.Emit.LLVM.MemoStr
 import UOp.Emit.LLVM.Loops
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.DropSpec
 import UOp.Pass.Layout
 import UOp.Typed
 import UOp.Types
@@ -248,7 +249,7 @@ scanFusedUnpack fs xId sumId ctorId (sid :: rest) preRev fdupsRev =
   case nmLookup sid fs.nodeMap of
     Nothing => NoUnpack
     Just nd =>
-      let isEndReset = nd.op == OpReset && nd.src == [xId]
+      let isEndReset = nd.op == OpReset && not (hasNodeFlag nd.flags nfShallowReset) && nd.src == [xId]
           isEndDrop  = nd.op == OpDrop && nd.arg == ArgDrop DropFull && nd.src == [xId]
       in if isEndReset || isEndDrop then
            if isNil fdupsRev then NoUnpack
@@ -523,7 +524,7 @@ mutual
             bindVal v fs1
           OpReset => do
             (s0, t0) <- firstSrcWithTy fs1 nd srcs
-            v <- emitReset s0 t0
+            v <- if hasNodeFlag nd.flags nfShallowReset then pure s0 else emitReset s0 t0
             bindVal v fs1
           OpReuse => do
             v <- emitReuse nd srcs

@@ -12,6 +12,7 @@ import UOp.Bits
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
+import UOp.Pass.DropSpec
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
@@ -85,11 +86,20 @@ emitReuse nd srcs = do
             fn <- declFreeRt "idris_rt_free_maybe_token" [lPtr] False
             _ <- emitCall CCC lVoid fn [tok]
             emitAtomConstant sid cid
+          else if hasNodeFlag nd.flags nfReuseKnownNonNull then do
+            recycled <- emitLaunderInvGroup tok
+            if not (hasNodeFlag nd.flags nfReuseSameCtor)
+              then storeInv (ci32 cid) recycled 4 4
+              else pure ()
+            storeCtorFields recycled cl fieldVals mask False
+            pure recycled
           else do
             hasTok <- emitICmp "ne" tok nullPtr
             emitIfElseValue hasTok "reuse"
               (do recycled <- emitLaunderInvGroup tok
-                  storeInv (ci32 cid) recycled 4 4
+                  if not (hasNodeFlag nd.flags nfReuseSameCtor)
+                    then storeInv (ci32 cid) recycled 4 4
+                    else pure ()
                   storeCtorFields recycled cl fieldVals mask False
                   pure recycled)
               (do fresh <- emitAllocCell (ci64 (ctorTotalBytes cl))
