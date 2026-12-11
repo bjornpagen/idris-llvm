@@ -16,6 +16,8 @@ import Core.TT.Term
 import Core.TT.Term.Subst
 import Data.List
 import Data.Maybe
+import Data.SortedMap
+import Data.String
 import Front.Builder
 import Front.Diag
 import Front.Lower.Audit
@@ -28,6 +30,7 @@ import Front.Lower.SumType
 import Front.Lower.Types
 import Front.Prims.Arith
 import Front.Prims.Hooks
+import Libraries.Data.IntMap
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -126,10 +129,57 @@ applyOneClos cb fc lenv curUid cid a b0 =
     _ => failE (refuse RefUnsupported fc "closure signature arity mismatch in application"
                   "ensure higher-order applications are monomorphic")
 
+partitionPolyArgs : FC -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
+                    LowerM (List (Either ClosedTerm Ty), List (Term vars, Ty), ClosedTerm, List (Term vars))
+partitionPolyArgs _ rawTy [] _ = ok ([], [], rawTy, [])
+partitionPolyArgs fc rawTy (a :: as) lenv = do
+  ty <- normaliseHead rawTy
+  case ty of
+    Bind _ _ (Pi _ rig _ dom) cod =>
+      let ph = Erased fc Placeholder in
+      if isErased rig
+        then do
+          sArg <- normaliseTypeTerm (substStaticEnv lenv a)
+          bindL (partitionPolyArgs fc (subst sArg cod) as lenv) $ \(sp, rts, ret, ex) =>
+            ok (Left sArg :: sp, rts, ret, ex)
+        else bindL (isPolyPi dom) $ \dp =>
+             bindL (if dp then ok False else isStaticDomain dom) $ \stat => do
+               hasRt <- if stat then hasRuntimeArg lenv a else pure True
+               if stat && not hasRt
+                 then do
+                   sArg <- normaliseTypeTerm (substStaticEnv lenv a)
+                   bindL (partitionPolyArgs fc (subst sArg cod) as lenv) $ \(sp, rts, ret, ex) =>
+                     ok (Left sArg :: sp, rts, ret, ex)
+                 else bindL (lowerTypeTerm fc dom) $ \domTy =>
+                      bindL (partitionPolyArgs fc (subst ph cod) as lenv) $ \(sp, rts, ret, ex) =>
+                        ok (Right domTy :: sp, (a, domTy) :: rts, ret, ex)
+    _ => ok ([], [], ty, a :: as)
+
 public export
 applyClosureArgs : LowerCallbacks -> FC -> LocalEnv vars -> UOpId -> Ty -> Maybe ClosedTerm ->
                    List (Term vars) -> FnBuilder -> LowerM (UOpId, FnBuilder)
 applyClosureArgs _ _ _ curUid _ _ [] b = ok (curUid, b)
+applyClosureArgs cb fc lenv curUid (TSum sid) _ args@(_ :: _) b0 = do
+  st <- get LSt
+  case lookup (cast sid) st.polyTys of
+    Nothing     => ok (curUid, b0)
+    Just polyTy =>
+      bindL (partitionPolyArgs fc polyTy args lenv) $ \(argSpecs, rtExprs, remRetTy, extraArgs) =>
+      bindL (lowerTypeTerm fc remRetTy) $ \retTy => do
+        st1 <- get LSt
+        let key = show sid ++ "[" ++ joinBy "," (map (either termKey show) argSpecs) ++ "]->" ++ show retTy
+        site <- case SortedMap.lookup key st1.polySites of
+          Just s  => pure s
+          Nothing => do
+            let fnIdx = st1.nextFn
+                nm    = "__idris_poly_apply_" ++ show sid ++ "__f" ++ show fnIdx
+                s     = MkPolyApplySite fnIdx nm sid fc argSpecs retTy 0
+            put LSt ({ nextFn := S fnIdx, polySites $= insert key s } st1)
+            pure s
+        bindL (lowerExprListH cb fc lenv rtExprs b0) $ \(rtUids, b1) =>
+          let (resUid, b2) = emitCall site.paFnIdx site.paName retTy (curUid :: rtUids) b1 in
+          if isNil extraArgs then ok (resUid, b2)
+          else applyClosureArgs cb fc lenv resUid retTy (Just remRetTy) extraArgs b2
 applyClosureArgs cb fc lenv curUid curTy (Just rawRet) (a :: as) b0 = do
   retTy0 <- normaliseHead rawRet
   case retTy0 of
@@ -137,7 +187,8 @@ applyClosureArgs cb fc lenv curUid curTy (Just rawRet) (a :: as) b0 = do
       if isErased rig
         then do sArg <- normaliseTypeTerm (substStaticEnv lenv a)
                 applyClosureArgs cb fc lenv curUid curTy (Just (subst sArg cod)) as b0
-        else bindL (isStaticDomain dom) $ \stat => do
+        else bindL (isPolyPi dom) $ \dp =>
+             bindL (if dp then ok False else isStaticDomain dom) $ \stat => do
                hasRt <- hasRuntimeArg lenv a
                if stat && not hasRt
                  then do sArg <- normaliseTypeTerm (substStaticEnv lenv a)

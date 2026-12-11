@@ -103,7 +103,9 @@ closArgMask rawTy = do
       let cod0 = subst (Erased EmptyFC Placeholder) cod in
       if isErased rig
         then map (True ::) <$> closArgMask cod0
-        else bindL (isStaticDomain dom) $ \sd => map (sd ::) <$> closArgMask cod0
+        else bindL (isPolyPi dom) $ \dp =>
+               if dp then map (False ::) <$> closArgMask cod0
+               else bindL (isStaticDomain dom) $ \sd => map (sd ::) <$> closArgMask cod0
     _ => ok []
 
 public export

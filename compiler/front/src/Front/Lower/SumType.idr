@@ -300,6 +300,52 @@ mutual
       _ => failE (refuse RefUnsupported fc ("expected TCon for " ++ show fullN)
                     "ensure type aliases normalize to concrete data types")
 
+  piReturnsType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool
+  piReturnsType raw = do
+    t <- normaliseHead raw
+    case t of
+      TType _ _           => pure True
+      Bind _ _ (Pi {}) sc => piReturnsType (subst (Erased EmptyFC Placeholder) sc)
+      _                   => pure False
+
+  public export
+  isPolyPi : ClosedTerm -> LowerM Bool
+  isPolyPi rawTy = if !(piReturnsType rawTy) then ok False else go rawTy
+    where
+      go : ClosedTerm -> Core (Either FrontErr Bool)
+      go r = do
+        t <- normaliseHead r
+        case t of
+          Bind _ _ (Pi _ rig _ dom) cod =>
+            let next = subst (Erased EmptyFC Placeholder) cod in
+            if isErased rig
+              then if !(isRelevantInType 0 cod) then ok True else go next
+              else do
+                nd <- normaliseHead dom
+                case nd of
+                  Bind _ _ (Pi {}) _ => go next
+                  _ => bindL (isStaticDomain nd) $ \stat => if stat then ok True else go next
+          _ => ok False
+
+  ensurePolySum : FC -> ClosedTerm -> LowerM Nat
+  ensurePolySum fc rawTy = do
+    masked <- maskIndicesClosed False rawTy
+    let key = "@poly:" ++ termKey masked
+    st <- get LSt
+    case lookup key st.sumIdMap of
+      Just sid => ok sid
+      Nothing => do
+        let sid = st.nextSum
+        pn <- intern ("PolyFn_" ++ show sid)
+        let nm = UN (Basic pn)
+        put LSt ({ nextSum := S sid
+                 , sumIdMap $= insert key sid
+                 , sumInfos $= insert (cast sid) (MkSumInfo sid nm [] False)
+                 , polyTys $= insert (cast sid) masked
+                 , polyMems $= insert (cast sid) []
+                 } st)
+        ok sid
+
   public export
   lowerTypeTerm : FC -> ClosedTerm -> LowerM Ty
   lowerTypeTerm fc rawTy = do
@@ -310,13 +356,16 @@ mutual
       PrimVal _ (PrT pt) => ok (primTypeToTy pt)
       TDelayed _ _ inner => map TMemo <$> lowerTypeTerm fc inner
       Bind _ _ (Pi _ rig _ dom) cod =>
-        let cod0 = subst (Erased fc Placeholder) cod in
-        if isErased rig then lowerTypeTerm fc cod0
-        else bindL (isStaticDomain dom) $ \stat =>
-               if stat then lowerTypeTerm fc cod0
-               else bindL (lowerTypeTerm fc dom) $ \domTy =>
-                    bindL (lowerTypeTerm fc cod0) $ \retTy =>
-                    map TClosure <$> ensureClosId [domTy] retTy
+        bindL (isPolyPi ty) $ \poly =>
+          if poly then map TSum <$> ensurePolySum fc ty
+          else let cod0 = subst (Erased fc Placeholder) cod in
+               if isErased rig then lowerTypeTerm fc cod0
+               else bindL (isPolyPi dom) $ \domPoly =>
+                    bindL (if domPoly then ok False else isStaticDomain dom) $ \stat =>
+                      if stat then lowerTypeTerm fc cod0
+                      else bindL (lowerTypeTerm fc dom) $ \domTy =>
+                           bindL (lowerTypeTerm fc cod0) $ \retTy =>
+                           map TClosure <$> ensureClosId [domTy] retTy
       _ => case unwindApp ty of
         (Ref _ (TyCon _) tn, args) => do
           fullN <- toFullNames tn

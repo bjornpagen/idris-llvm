@@ -22,6 +22,7 @@ import Front.Lower.FnSig
 import Front.Lower.Hooks
 import Front.Lower.State
 import Front.Lower.SumType
+import Libraries.Data.IntMap
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
@@ -47,16 +48,42 @@ unwrapDelayedLet (Bind bfc x b@(PLet {}) sc) = Bind bfc x b <$> unwrapDelayedLet
 unwrapDelayedLet _                           = Nothing
 
 mutual
-  lowerLambda : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> Term vars -> Term (x :: vars) ->
+  packPolyFn : FC -> Nat -> LocalEnv vars -> Term vars -> FnBuilder -> LowerM (UOpId, FnBuilder)
+  packPolyFn fc sid lenv lamTm b0 = do
+    let (capTm0, capVals) = abstractRuntimeLocals fc lenv lamTm
+    capTm <- toFullNames capTm0
+    let capTys = map snd capVals
+        capKey = termKey capTm ++ "|" ++ show capTys
+    st <- get LSt
+    let mems = fromMaybe [] (lookup (cast sid) st.polyMems)
+    case find (\m => termKey m.pmCapTm ++ "|" ++ show m.pmCapTys == capKey) mems of
+      Just m  => ok (emitCon sid m.pmCtorId (map fst capVals) b0)
+      Nothing => do
+        let cid = length mems
+        cn <- intern ("PolyMem_" ++ show sid ++ "_" ++ show cid)
+        let newMem  = MkPolyMember cid capTm capTys fc
+            newCtor = MkCtorInfo (UN (Basic cn)) cid (length capTys) (replicate (length capTys) False) capTys False
+            sinfo'  = case lookup (cast sid) st.sumInfos of
+                        Just si => { ctors $= (++ [newCtor]) } si
+                        Nothing => MkSumInfo sid (UN (Basic cn)) [newCtor] False
+        put LSt ({ polyMems $= insert (cast sid) (mems ++ [newMem])
+                 , sumInfos $= insert (cast sid) sinfo' } st)
+        ok (emitCon sid cid (map fst capVals) b0)
+
+  lowerLambda : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> RigCount -> Term vars -> Term (x :: vars) ->
                 Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-  lowerLambda cb fc lenv rig domTm sc expTy b0 =
-    if isErased rig then lowerExpr cb fc (LCons VErased lenv) sc expTy b0
-    else case expTy of
-      TClosure cid =>
-        bindL (lookupClosSig cid) $ \case
-          Just ([argTy], retTy) => buildLam cid argTy retTy
-          _                     => inferAndBuild
-      _ => inferAndBuild
+  lowerLambda cb fc lenv fullTm rig domTm sc expTy b0 = do
+    st <- get LSt
+    let isPoly = case expTy of TSum sid => isJust (lookup (cast sid) st.polyTys); _ => False
+    case (isPoly, expTy) of
+      (True, TSum sid) => packPolyFn fc sid lenv fullTm b0
+      _ => if isErased rig then lowerExpr cb fc (LCons VErased lenv) sc expTy b0
+           else case expTy of
+             TClosure cid =>
+               bindL (lookupClosSig cid) $ \case
+                 Just ([argTy], retTy) => buildLam cid argTy retTy
+                 _                     => inferAndBuild
+             _ => inferAndBuild
     where
       buildLam : Nat -> Ty -> Ty -> Core (Either FrontErr (UOpId, FnBuilder))
       buildLam cid argTy retTy =
@@ -156,7 +183,7 @@ mutual
       Just (uid, ty) => coerceUnionVal fc uid ty expTy b0
       Nothing        => ok (emitConst CUnit b0)
   lowerExpr _ fc _ (PrimVal _ c) _ b0                      = lowerConstant fc c b0
-  lowerExpr cb fc lenv (Bind _ _ (Lam _ rig _ dom) sc) e b = lowerLambda cb fc lenv rig dom sc e b
+  lowerExpr cb fc lenv tm@(Bind _ _ (Lam _ rig _ dom) sc) e b = lowerLambda cb fc lenv tm rig dom sc e b
   lowerExpr cb fc lenv (Bind _ x (Let _ rig v t) sc) e b   = lowerLet cb fc lenv x rig v t sc e b
   lowerExpr cb fc lenv (Bind _ x (PLet _ rig v t) sc) e b  = lowerLet cb fc lenv x rig v t sc e b
   lowerExpr cb fc lenv (TDelay _ _ tyTm argTm) expTy b0    = lowerMemoDelay cb fc lenv tyTm argTm expTy b0

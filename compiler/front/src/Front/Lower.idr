@@ -317,6 +317,69 @@ mutual
           _              => failE (refuse RefUnsupported fc ("cannot compile non-function definition " ++ show fullN)
                               "ensure called definitions have executable pattern-matching bodies")
 
+  feedPolyArgs : {0 vs : Scope} -> FC -> LocalEnv vs -> Term vs ->
+                 List (Either ClosedTerm Ty) -> List UOpId -> List (Term vs) ->
+                 ({0 ws : Scope} -> LocalEnv ws -> Term ws -> List (Term ws) -> Core (Either FrontErr r)) ->
+                 Core (Either FrontErr r)
+  feedPolyArgs _ env body [] _ acc k = k env body (reverse acc)
+  feedPolyArgs fc env body (Left sArg :: sp) rts acc k =
+    feedPolyArgs fc env body sp rts (weakenClosed env sArg :: acc) k
+  feedPolyArgs fc env body (Right rtTy :: sp) (u :: rts) acc k =
+    let nm = MN (known Kx) 0 in
+    feedPolyArgs {vs = nm :: vs} fc (LCons {x = nm} (vRt u rtTy) env) (weaken body) sp rts
+      (Local fc Nothing 0 First :: map weaken acc) k
+  feedPolyArgs fc env body (Right _ :: sp) [] acc k = feedPolyArgs fc env body sp [] acc k
+
+  lowerPolySite : String -> PolyApplySite -> List PolyMember -> LowerM ()
+  lowerPolySite key site mems = do
+    let rtTys = mapMaybe (\case Right t => Just t; Left _ => Nothing) site.paArgSpecs
+        params = (TSum site.paPolySid, Owned) :: map (\t => (t, Owned)) rtTys
+        (pIds, b0) = initFnBuilder site.paName params site.paRetTy
+        polyUid = fromMaybe 0 (getAt 0 pIds)
+        rtUids  = drop 1 pIds
+        (tagUid, b1) = emitTag polyUid b0
+    st0 <- get LSt
+    put LSt ({ polySites $= insert key ({ paDoneCnt := length mems } site) } st0)
+    bindL (buildArms polyUid rtUids mems b1) $ \(arms, b2) => do
+      let (_, _, bd0) = enterSubRegion RgnSwitchArm [] b2
+          (defArm, b3) = finishSubRegion OpCrash [] (ArgCrash CrashPremiseFalse (fcToLoc site.paFc)) bd0
+          fg = finishRoot OpSwitch [tagUid] (ArgSwitch arms defArm) b3
+      st1 <- get LSt
+      put LSt ({ fnGraphs $= insert (cast site.paFnIdx) fg } st1)
+      ok ()
+    where
+      projCaps : UOpId -> Nat -> Nat -> List Ty -> FnBuilder -> (List (UOpId, Ty), FnBuilder)
+      projCaps _ _ _ [] b = ([], b)
+      projCaps pUid cid idx (t :: ts) b =
+        let (u, b1) = emitField site.paPolySid cid idx t pUid b
+            (rs, b2) = projCaps pUid cid (S idx) ts b1
+        in ((u, t) :: rs, b2)
+
+      buildArms : UOpId -> List UOpId -> List PolyMember -> FnBuilder ->
+                  Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
+      buildArms _ _ [] b = ok ([], b)
+      buildArms pUid rtUids (m :: ms) b =
+        let (_, _, ba0) = enterSubRegion RgnSwitchArm [] b
+            (capVals, ba1) = projCaps pUid m.pmCtorId 0 m.pmCapTys ba0 in
+        peelCapLams LNil m.pmCapTm capVals [] $ \capEnv, bodyTm, _ =>
+          feedPolyArgs m.pmFc capEnv bodyTm site.paArgSpecs rtUids [] $ \armEnv, armBody, argTms =>
+            bindL (lowerTail cbs m.pmFc False armEnv (foldl (\f, a => App m.pmFc f a) armBody argTms)
+                             (TargetReturn site.paRetTy) ba1) $ \(op, srcs, arg, ba2) =>
+              let (armR, ba3) = finishSubRegion op srcs arg ba2 in
+              bindL (buildArms pUid rtUids ms ba3) $ \(rest, bFin) => ok ((cast m.pmCtorId, armR) :: rest, bFin)
+
+  lowerPendingPolySites : LowerM ()
+  lowerPendingPolySites = do
+    st <- get LSt
+    let pending = filter (\(k, s) =>
+          let cnt = length (fromMaybe [] (lookup (cast s.paPolySid) st.polyMems))
+          in s.paDoneCnt /= cnt || isNothing (lookup (cast s.paFnIdx) st.fnGraphs)) (SortedMap.toList st.polySites)
+    case pending of
+      [] => ok ()
+      ((k, s) :: _) =>
+        let mems = fromMaybe [] (lookup (cast s.paPolySid) st.polyMems) in
+        bindL (lowerPolySite k s mems) $ \() => lowerPendingPolySites
+
 buildEntryWrapper : FnInfo -> LowerM FnGraph
 buildEntryWrapper mainInfo =
   let (_, b0) = initFnBuilder "idris_main" [] TUnit
@@ -418,9 +481,10 @@ lowerModule mainMod doVerify doTrace = do
     Just (mainName, mainDef) => do
       Right () <- auditBeforeLower mainMod mainName mainDef | Left err => failE err
       let buildMods = mapMaybe (\l => case l.foundIn of InBuild => Just l.ident; _ => Nothing) defs.allImported
-          st0 = MkLowerState buf 0 empty empty 0 empty empty 0 empty empty [] (mainMod :: buildMods) True "" Nothing empty empty Nothing False Nothing False False doTrace Nothing 0
+          st0 = MkLowerState buf 0 empty empty 0 empty empty 0 empty empty [] (mainMod :: buildMods) True "" Nothing empty empty Nothing False Nothing False False doTrace Nothing 0 empty empty empty
       ls <- newRef LSt st0
-      bindL (ensureFn mainDef.location mainName []) $ \mainInfo => do
+      bindL (ensureFn mainDef.location mainName []) $ \mainInfo =>
+        bindL lowerPendingPolySites $ \() => do
         when doTrace $ do
           stD <- get LSt
           coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stD.nextFn ++ " fns, " ++ show stD.nextSum ++ " sums"))

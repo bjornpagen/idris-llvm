@@ -216,6 +216,9 @@ emitNatDecEq cb fc decSid aTm bTm lenv b0 =
       _ => ok Nothing
     Nothing => ok Nothing
 
+isStdDecMod : {auto c : Ref Ctxt Defs} -> Name -> Core Bool
+isStdDecMod n = do s <- show <$> toFullNames n; pure (isPrefixOf "Decidable.Equality." s || isPrefixOf "Data.Fin." s)
+
 public export
 tryLowerNatDecEq : LowerCallbacks -> FC -> Name -> List (Term vars) -> LocalEnv vars -> Ty ->
                    FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
@@ -229,7 +232,7 @@ tryLowerNatDecEq cb fc fullN args lenv (TSum decSid) b0 =
         Just gd => case !(normaliseHead gd.type) of
           Bind _ _ (Pi _ _ _ dom) _ => case fst (unwindApp !(normaliseHead dom)) of
             Ref _ (TyCon _) tn => pure (show !(toFullNames tn) == "Prelude.Types.Nat")
-            _                  => pure False
+            _ => pure False
           _ => pure False
         Nothing => pure False
       if isNat then emitNatDecEq cb fc decSid aTm bTm lenv b0 else ok Nothing
@@ -242,15 +245,11 @@ tryLowerNatDecEq cb fc fullN args lenv (TSum decSid) b0 =
         else do
           dClosed <- normaliseTypeTerm (substStaticEnv lenv dictTm)
           isStdDict <- case unwindApp dClosed of
-            (Ref _ _ dn, dArgs) => do
-              ds <- show <$> toFullNames dn
-              if isPrefixOf "Decidable.Equality." ds || isPrefixOf "Data.Fin." ds
-                then pure True
-                else case dArgs of
-                (_ :: mTm :: _) => case fst (unwindApp mTm) of
-                  Ref _ _ mn => do ms <- show <$> toFullNames mn; pure (isPrefixOf "Decidable.Equality." ms || isPrefixOf "Data.Fin." ms)
-                  _ => pure False
-                _ => pure False
+            (Ref _ _ dn, dArgs) =>
+              if !(isStdDecMod dn) then pure True
+              else case dArgs of
+                (_ :: mTm :: _) => case fst (unwindApp mTm) of Ref _ _ mn => isStdDecMod mn; _ => pure False
+                _               => pure False
             _ => pure False
           if isStdDict then emitNatDecEq cb fc decSid aTm bTm lenv b0 else ok Nothing
     _ => ok Nothing

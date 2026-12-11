@@ -75,6 +75,25 @@ data ParamClass
   | PRuntime Ty OwnershipMode (List Bool) (Maybe ClosedTerm)
 
 public export
+record PolyMember where
+  constructor MkPolyMember
+  pmCtorId : Nat
+  pmCapTm  : ClosedTerm
+  pmCapTys : List Ty
+  pmFc     : FC
+
+public export
+record PolyApplySite where
+  constructor MkPolyApplySite
+  paFnIdx    : Nat
+  paName     : String
+  paPolySid  : Nat
+  paFc       : FC
+  paArgSpecs : List (Either ClosedTerm Ty)
+  paRetTy    : Ty
+  paDoneCnt  : Nat
+
+public export
 record LowerState where
   constructor MkLowerState
   scratchBuf  : Buffer
@@ -102,6 +121,9 @@ record LowerState where
   traceLower       : Bool
   curFnTy          : Maybe ClosedTerm
   curFnArity       : Nat
+  polyTys          : IntMap ClosedTerm
+  polyMems         : IntMap (List PolyMember)
+  polySites        : SortedMap String PolyApplySite
 
 public export
 data LSt : Type where
