@@ -126,11 +126,13 @@ public export
 data PipelineError
   = ErrVerifyStage String VerifyError
   | ErrPerceusStage String OwnershipError
+  | ErrRefusal UniquenessRefusal
 
 public export
 Show PipelineError where
   show (ErrVerifyStage stg e)  = "verify failed at " ++ stg ++ ": " ++ show e
   show (ErrPerceusStage stg e) = "Perceus ownership failed at " ++ stg ++ ": " ++ show e
+  show (ErrRefusal r)          = show r
 
 public export
 record PipelineStats where
@@ -208,6 +210,7 @@ runMiddleEnd target mod0 = do
   let layouts = computeLayouts mod3 target
   let (mod4, stProm) = runStaticPromotion (UOp.Pass.Rewrite.moduleTypeEnv mod3) mod3
   let (mod5, mStats) = runMemoryPassWithStats mod4 layouts
+  _           <- mapLeft ErrRefusal (checkUniquenessPromises mod5)
   vMemory     <- mapLeft (ErrVerifyStage "memory(PostMemory)") (verifyModule PhPostMemory mod5)
   _           <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts mod5)
   let (mod6, tStats) = runTailPassWithStats mod5 layouts

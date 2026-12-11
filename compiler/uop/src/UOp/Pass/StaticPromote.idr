@@ -9,7 +9,9 @@ module UOp.Pass.StaticPromote
 
 import Data.Bits
 import Data.List
+import Data.Maybe
 import UOp.Arena
+import UOp.ExtSym
 import UOp.Op
 import UOp.Types
 import UOp.Wire
@@ -27,12 +29,41 @@ public export
 staticFlagOnZero : isStaticCellFlag (setStaticFlag 0) = True
 staticFlagOnZero = Refl
 
-sumHasInPlacePromise : TypeEnv -> Ty -> Bool
-sumHasInPlacePromise tenv (TSum sid) =
-  case lookupSum sid tenv.sums of
-    Just sm => sm.hasInPlacePromise
-    Nothing => False
-sumHasInPlacePromise _ _ = False
+||| Sum IDs directly rebuilt in place through a `Unique` parameter (destructured
+||| and constructed in the same function). Static promotion excludes these sums
+||| and any type covering them (`coveredPromise`), including `TLArray`.
+inPlacePromisedSums : UIRModule -> List Nat
+inPlacePromisedSums mod = concatMap fnPromised mod.fns
+  where
+    destructures : FnGraph -> UOpId -> Bool
+    destructures fg pid =
+      any (\nd => case (nd.op, nd.src) of
+                    (OpTag,   s :: _) => s == pid
+                    (OpField, s :: _) => s == pid
+                    _                 => False) fg.nodes
+
+    constructsSum : FnGraph -> Nat -> Bool
+    constructsSum fg sid =
+      any (\nd => case (nd.op, nd.arg) of
+                    (OpCon, ArgCon csid _ 0) => csid == sid && not (isStaticCellFlag nd.flags)
+                    _                        => False) fg.nodes
+
+    fnPromised : FnGraph -> List Nat
+    fnPromised fg =
+      case lookupRegion fg.root fg.regions of
+        Nothing   => []
+        Just root =>
+          mapMaybe (\((ty, mode), pid) =>
+                      case (mode, ty) of
+                        (Unique, TSum sid) =>
+                          if destructures fg pid && constructsSum fg sid then Just sid else Nothing
+                        _ => Nothing)
+                   (zip fg.params root.params)
+
+enrichInPlaceEnv : UIRModule -> TypeEnv -> TypeEnv
+enrichInPlaceEnv mod tenv =
+  let promised = inPlacePromisedSums mod
+  in { sums := map (\sm => { hasInPlacePromise := sm.hasInPlacePromise || elem sm.sumId promised } sm) tenv.sums } tenv
 
 collectResetTargets : List UOpNode -> List UOpId
 collectResetTargets [] = []
@@ -63,7 +94,7 @@ promoteFnOnce tenv resetTargets nodes0 staticIds0 = go nodes0 staticIds0 0
                 && not (isStaticCellFlag nd.flags)
                 && not (elem nd.nodeId sids)
                 && not (elem nd.nodeId resetTargets)
-                && not (sumHasInPlacePromise tenv nd.ty)
+                && not (coveredPromise tenv nd.ty)
                 && all (isStaticOperand nodes0 sids) nd.src
               _ => False
           (nd1, sids1, cnt1) =
@@ -96,12 +127,13 @@ promoteStaticInFn tenv fg =
 public export
 runStaticPromotion : TypeEnv -> UIRModule -> (UIRModule, Nat)
 runStaticPromotion tenv mod =
-  let (fns', cnt) = go mod.fns
+  let tenv' = enrichInPlaceEnv mod tenv
+      (fns', cnt) = go tenv' mod.fns
   in ({ fns := fns' } mod, cnt)
   where
-    go : List FnGraph -> (List FnGraph, Nat)
-    go [] = ([], 0)
-    go (fg :: rest) =
-      let (fg1, c1) = promoteStaticInFn tenv fg
-          (rs1, c2) = go rest
+    go : TypeEnv -> List FnGraph -> (List FnGraph, Nat)
+    go _ [] = ([], 0)
+    go env (fg :: rest) =
+      let (fg1, c1) = promoteStaticInFn env fg
+          (rs1, c2) = go env rest
       in (fg1 :: rs1, c1 + c2)

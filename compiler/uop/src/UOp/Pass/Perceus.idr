@@ -8,7 +8,9 @@ module UOp.Pass.Perceus
 import Data.Bits
 import Data.List
 import Data.Maybe
+import Data.String
 import UOp.Arena
+import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Types
@@ -359,8 +361,8 @@ findKnownCtorId fg walk valId layouts =
               case findSum sid layouts of
                 Just si =>
                   if sumKind si == Single then Just 0
-                  else walkAncestors (S (length fg.regions)) walk False
-                Nothing => walkAncestors (S (length fg.regions)) walk False
+                  else walkAncestors (S (length fg.regions)) walk
+                Nothing => walkAncestors (S (length fg.regions)) walk
         _ => Nothing
   where
     matchArmKey : RegionId -> List (Integer, RegionId) -> Maybe Nat
@@ -368,14 +370,13 @@ findKnownCtorId fg walk valId layouts =
     matchArmKey r ((k, tgt) :: rest) =
       if tgt == r && k >= 0 then Just (cast k) else matchArmKey r rest
 
-    walkAncestors : Nat -> RegionId -> Bool -> Maybe Nat
-    walkAncestors Z _ _ = Nothing
-    walkAncestors (S fuel) cur checkSelf =
+    walkAncestors : Nat -> RegionId -> Maybe Nat
+    walkAncestors Z _ = Nothing
+    walkAncestors (S fuel) cur =
       case lookupRegion cur fg.regions of
         Nothing => Nothing
         Just rn =>
-          let hit = if not checkSelf then Nothing
-                    else case rn.parent of
+          let hit = case rn.parent of
                       Nothing => Nothing
                       Just pr => case lookupRegion pr fg.regions of
                         Nothing => Nothing
@@ -393,10 +394,9 @@ findKnownCtorId fg walk valId layouts =
           in case hit of
                Just cid => Just cid
                Nothing =>
-                 if isIsolatedMemRegion rn.kind then Nothing
-                 else case rn.parent of
+                 case rn.parent of
                    Nothing => Nothing
-                   Just p  => walkAncestors fuel p True
+                   Just p  => walkAncestors fuel p
 
 canReuseCell : FnGraph -> RegionId -> UOpId -> UOpNode -> LayoutTable -> Bool
 canReuseCell fg rgnId deadId conNd layouts =
@@ -609,7 +609,428 @@ runReusePairing layouts fg0 st0 =
       (fg1, st1) = foldl (\acc, rid => pairSameRegion layouts rid acc) (fg0, st0) rgnIds
   in foldl (\acc, rid => pairCrossRegion layouts rid acc) (fg1, st1) rgnIds
 
--- 3. Top-level memory pass orchestration
+-- 3. Dead-parameter stripping (matches C++ Perceus.cpp eliminateDeadParams)
+
+totalModuleParams : List FnGraph -> Nat
+totalModuleParams [] = 0
+totalModuleParams (fg :: rest) = length fg.params + totalModuleParams rest
+
+filterByMask : List Bool -> List a -> List a
+filterByMask [] _ = []
+filterByMask _ [] = []
+filterByMask (True :: ks) (x :: xs) = x :: filterByMask ks xs
+filterByMask (False :: ks) (_ :: xs) = filterByMask ks xs
+
+hasCallSiteFor : String -> List FnGraph -> Bool
+hasCallSiteFor nm fns =
+  any (\fg => any (\nd => case (nd.op, nd.arg) of
+                            (OpCall,     ArgCall _ cnm) => cnm == nm
+                            (OpTailCall, ArgCall _ cnm) => cnm == nm
+                            _                           => False) fg.nodes) fns
+
+renumberRootParams : List UOpId -> List UOpNode -> List UOpNode
+renumberRootParams keptIds nodes = map upd nodes
+  where
+    findSlot : UOpId -> Nat -> List UOpId -> Maybe Nat
+    findSlot _ _ [] = Nothing
+    findSlot u i (p :: ps) = if u == p then Just i else findSlot u (S i) ps
+
+    upd : UOpNode -> UOpNode
+    upd nd =
+      case (nd.op, nd.arg) of
+        (OpParam, ArgParamSlot _ m) =>
+          case findSlot nd.nodeId 0 keptIds of
+            Just newIdx => { arg := ArgParamSlot newIdx m } nd
+            Nothing     => nd
+        _ => nd
+
+stripCallArgsFor : String -> List Bool -> List FnGraph -> List FnGraph
+stripCallArgsFor targetNm keep fns = map updFn fns
+  where
+    kLen : Nat
+    kLen = length keep
+
+    updNode : UOpNode -> UOpNode
+    updNode nd =
+      case (nd.op, nd.arg) of
+        (OpCall, ArgCall _ nm) =>
+          if nm == targetNm && length nd.src == kLen
+            then { src := filterByMask keep nd.src } nd
+            else nd
+        (OpTailCall, ArgCall _ nm) =>
+          if nm == targetNm && length nd.src == kLen
+            then { src := filterByMask keep nd.src } nd
+            else nd
+        _ => nd
+
+    updFn : FnGraph -> FnGraph
+    updFn fg = { nodes := map updNode fg.nodes } fg
+
+eliminateDeadParamsStep : String -> List FnGraph -> (List FnGraph, Bool)
+eliminateDeadParamsStep entryNm fns0 = go fns0 fns0 False
+  where
+    replaceFn : FnGraph -> List FnGraph -> List FnGraph
+    replaceFn fg' [] = []
+    replaceFn fg' (f :: fs) = if f.fnName == fg'.fnName then fg' :: fs else f :: replaceFn fg' fs
+
+    go : List FnGraph -> List FnGraph -> Bool -> (List FnGraph, Bool)
+    go [] curFns ch = (curFns, ch)
+    go (fSnap :: rest) curFns ch =
+      let mFg = find (\f => f.fnName == fSnap.fnName) curFns
+      in case mFg of
+        Nothing => go rest curFns ch
+        Just fg =>
+          if fg.fnName == "idris_main" || fg.fnName == entryNm || isNil fg.params || not (hasCallSiteFor fg.fnName curFns)
+            then go rest curFns ch
+            else case lookupRegion fg.root fg.regions of
+              Nothing => go rest curFns ch
+              Just root =>
+                if length root.params /= length fg.params
+                  then go rest curFns ch
+                  else
+                    let usedIds = concatMap (.src) fg.nodes
+                        keep = map (\pid => elem pid usedIds) root.params
+                    in if all id keep
+                         then go rest curFns ch
+                         else
+                           let newParams = filterByMask keep fg.params
+                               newRootPs = filterByMask keep root.params
+                               nodes'    = renumberRootParams newRootPs fg.nodes
+                               root'     = { params := newRootPs } root
+                               fg'       = updateRegionFn root' ({ params := newParams, nodes := nodes' } fg)
+                               fns1      = stripCallArgsFor fg.fnName keep (replaceFn fg' curFns)
+                           in go rest fns1 True
+
+public export
+eliminateDeadParams : UIRModule -> UIRModule
+eliminateDeadParams mod =
+  { fns := iter (S (totalModuleParams mod.fns)) mod.fns } mod
+  where
+    iter : Nat -> List FnGraph -> List FnGraph
+    iter Z fns = fns
+    iter (S fuel) fns =
+      let (fns1, changed) = eliminateDeadParamsStep mod.entryName fns
+      in if changed then iter fuel fns1 else fns1
+
+-- 4. Uniqueness promise verification (`in_place` / `Unique` parameter checks)
+
+public export
+record UniquenessRefusal where
+  constructor MkUniquenessRefusal
+  what     : String
+  guidance : String
+
+public export
+Eq UniquenessRefusal where
+  a == b = a.what == b.what && a.guidance == b.guidance
+
+public export
+Show UniquenessRefusal where
+  show r = "unsupported (uniqueness): " ++ r.what
+        ++ "\n  where: <module>:0:0"
+        ++ "\n  why: uniqueness"
+        ++ "\n  guidance: " ++ r.guidance
+
+demangleIdrisFn : String -> String
+demangleIdrisFn raw =
+  let cs0 = stripIdrPrefix (unpack raw)
+      cs1 = stripLastFnSuffix cs0
+  in pack (map (\c => if c == '_' then '.' else c) cs1)
+  where
+    stripIdrPrefix : List Char -> List Char
+    stripIdrPrefix ('i' :: 'd' :: 'r' :: '_' :: rest) = rest
+    stripIdrPrefix cs = cs
+
+    stripLastFnSuffix : List Char -> List Char
+    stripLastFnSuffix cs =
+      case findLastCut [] Nothing cs of
+        Nothing  => cs
+        Just cut => reverse cut
+      where
+        findLastCut : List Char -> Maybe (List Char) -> List Char -> Maybe (List Char)
+        findLastCut _ lastHit [] = lastHit
+        findLastCut accRev lastHit ('_' :: '_' :: 'f' :: rest) =
+          findLastCut ('_' :: accRev) (Just accRev) ('_' :: 'f' :: rest)
+        findLastCut accRev lastHit (c :: rest) =
+          findLastCut (c :: accRev) lastHit rest
+
+takePrefix : Nat -> List a -> List a
+takePrefix Z _ = []
+takePrefix _ [] = []
+takePrefix (S k) (x :: xs) = x :: takePrefix k xs
+
+hasPrecedingDup : FnGraph -> RegionNode -> Nat -> UOpId -> Bool
+hasPrecedingDup fg rn stopIdx val = scan (reverse (takePrefix stopIdx rn.stmts))
+  where
+    scan : List UOpId -> Bool
+    scan [] = False
+    scan (sid :: rest) =
+      case lookupNode sid fg.nodes of
+        Nothing => False
+        Just nd =>
+          if nd.op /= OpDup then False
+          else case nd.src of
+            (s :: _) => if s == val then True else scan rest
+            []       => scan rest
+
+findParamSlot : RegionNode -> UOpId -> Maybe Nat
+findParamSlot root val = go 0 root.params
+  where
+    go : Nat -> List UOpId -> Maybe Nat
+    go _ [] = Nothing
+    go i (p :: ps) = if p == val then Just i else go (S i) ps
+
+listAtP : Nat -> List a -> Maybe a
+listAtP _ [] = Nothing
+listAtP Z (x :: _) = Just x
+listAtP (S k) (_ :: xs) = listAtP k xs
+
+setAtBoolP : Nat -> Bool -> List Bool -> List Bool
+setAtBoolP _ _ [] = []
+setAtBoolP Z v (_ :: xs) = v :: xs
+setAtBoolP (S k) v (x :: xs) = x :: setAtBoolP k v xs
+
+reqUniqRow : String -> List (String, List Bool) -> List Bool
+reqUniqRow _ [] = []
+reqUniqRow nm ((k, r) :: rest) = if k == nm then r else reqUniqRow nm rest
+
+reqUniqAt : List (String, List Bool) -> String -> Nat -> Bool
+reqUniqAt tbl nm slot = fromMaybe False (listAtP slot (reqUniqRow nm tbl))
+
+setReqUniq : String -> Nat -> List (String, List Bool) -> List (String, List Bool)
+setReqUniq _ _ [] = []
+setReqUniq nm slot ((k, r) :: rest) =
+  if k == nm then (k, setAtBoolP slot True r) :: rest
+  else (k, r) :: setReqUniq nm slot rest
+
+peelFields : Nat -> FnGraph -> UOpId -> UOpId
+peelFields Z _ u = u
+peelFields (S k) fg u =
+  case lookupNode u fg.nodes of
+    Just nd =>
+      case (nd.op, nd.src) of
+        (OpField, s :: _) => peelFields k fg s
+        _                 => u
+    Nothing => u
+
+reqArgsOfCall : UOpNode -> List (String, List Bool) -> List UOpId
+reqArgsOfCall cnd tbl =
+  case cnd.arg of
+    ArgCall _ nm => go (reqUniqRow nm tbl) cnd.src
+    _            => []
+  where
+    go : List Bool -> List UOpId -> List UOpId
+    go [] _ = []
+    go _ [] = []
+    go (True :: rs) (a :: as) = a :: go rs as
+    go (False :: rs) (_ :: as) = go rs as
+
+regionCalls : FnGraph -> RegionNode -> List (Nat, UOpNode)
+regionCalls fg rn = stmtCalls 0 rn.stmts ++ termCall
+  where
+    stmtCalls : Nat -> List UOpId -> List (Nat, UOpNode)
+    stmtCalls _ [] = []
+    stmtCalls si (sid :: rest) =
+      let restCalls = stmtCalls (S si) rest
+      in case lookupNode sid fg.nodes of
+           Just nd => if nd.op == OpCall then (si, nd) :: restCalls else restCalls
+           Nothing => restCalls
+
+    termCall : List (Nat, UOpNode)
+    termCall =
+      case lookupNode rn.term fg.nodes of
+        Just tn => if tn.op == OpTailCall then [(length rn.stmts, tn)] else []
+        Nothing => []
+
+initReqUniqTable : List FnGraph -> List (String, List Bool)
+initReqUniqTable = map initFn
+  where
+    hasResetOf : FnGraph -> UOpId -> Bool
+    hasResetOf fg pId =
+      any (\nd => case (nd.op, nd.src) of
+                    (OpReset, s :: _) => s == pId
+                    _                 => False) fg.nodes
+
+    initParams : FnGraph -> List (Ty, OwnershipMode) -> List UOpId -> List Bool
+    initParams _ [] _ = []
+    initParams fg (_ :: ps) [] = False :: initParams fg ps []
+    initParams fg ((ty, mode) :: ps) (pId :: pids) =
+      let isSum = case ty of TSum _ => True; _ => False
+          req   = mode == Unique && isSum && hasResetOf fg pId
+      in req :: initParams fg ps pids
+
+    initFn : FnGraph -> (String, List Bool)
+    initFn fg =
+      case lookupRegion fg.root fg.regions of
+        Nothing   => (fg.fnName, map (\_ => False) fg.params)
+        Just root => (fg.fnName, initParams fg fg.params root.params)
+
+propagateReqUniqStep : List FnGraph -> List (String, List Bool) -> List (String, List Bool)
+propagateReqUniqStep fns tbl0 = foldl propFn tbl0 fns
+  where
+    propArg : FnGraph -> RegionNode -> RegionNode -> Nat -> List (String, List Bool) -> UOpId -> List (String, List Bool)
+    propArg fg root rn stopIdx tbl arg =
+      let rootSrc = peelFields 8 fg arg
+      in if hasPrecedingDup fg rn stopIdx rootSrc then tbl
+         else case findParamSlot root rootSrc of
+           Nothing => tbl
+           Just pi => if reqUniqAt tbl fg.fnName pi then tbl else setReqUniq fg.fnName pi tbl
+
+    propRegion : FnGraph -> RegionNode -> List (String, List Bool) -> RegionNode -> List (String, List Bool)
+    propRegion fg root tbl rn =
+      foldl (\t, (stopIdx, cnd) =>
+               foldl (propArg fg root rn stopIdx) t (reqArgsOfCall cnd t))
+            tbl (regionCalls fg rn)
+
+    propFn : List (String, List Bool) -> FnGraph -> List (String, List Bool)
+    propFn tbl fg =
+      case lookupRegion fg.root fg.regions of
+        Nothing   => tbl
+        Just root => foldl (propRegion fg root) tbl fg.regions
+
+computeReqUniqFixpoint : List FnGraph -> List (String, List Bool)
+computeReqUniqFixpoint fns = iter (S (totalModuleParams fns)) (initReqUniqTable fns)
+  where
+    iter : Nat -> List (String, List Bool) -> List (String, List Bool)
+    iter Z tbl = tbl
+    iter (S fuel) tbl =
+      let tbl1 = propagateReqUniqStep fns tbl
+      in if tbl1 == tbl then tbl else iter fuel tbl1
+
+isResetOfNode : FnGraph -> UOpId -> UOpId -> Bool
+isResetOfNode fg target sid =
+  case lookupNode sid fg.nodes of
+    Just s => case (s.op, s.src) of
+      (OpReset, x :: _) => x == target
+      _                 => False
+    Nothing => False
+
+isExclusivelyUnpacked : FnGraph -> Maybe RegionNode -> List (String, List Bool) -> RegionId -> UOpId -> Bool
+isExclusivelyUnpacked fg mRoot reqUniq rgnId startCur = go 32 startCur
+  where
+    countFieldReads : UOpId -> Nat -> Nat -> Nat
+    countFieldReads parent cid fidx =
+      length (filter (\u => case (u.op, u.arg, u.src) of
+                              (OpField, ArgField _ ucid ufidx, up :: _) =>
+                                up == parent && ucid == cid && ufidx == fidx
+                              _ => False) fg.nodes)
+
+    paramIsUnique : Nat -> Bool
+    paramIsUnique slot =
+      case listAtP slot fg.params of
+        Just (_, Unique) => True
+        _                => reqUniqAt reqUniq fg.fnName slot
+
+    go : Nat -> UOpId -> Bool
+    go Z _ = False
+    go (S step) cur =
+      case lookupNode cur fg.nodes of
+        Nothing => False
+        Just nd =>
+          case (nd.op, nd.arg, nd.src) of
+            (OpField, ArgField _ cid fidx, parent :: _) =>
+              if countFieldReads parent cid fidx > 1 then False
+              else
+                let pnd    = lookupNode parent fg.nodes
+                    pi     = mRoot >>= (\rt => findParamSlot rt parent)
+                    uniqP  = maybe False paramIsUnique pi
+                    anyDup = any (\u => case (u.op, u.src) of
+                                          (OpDup, s :: _) => s == parent
+                                          _               => False) fg.nodes
+                    exclByDef = case pnd of
+                                  Just p  => (p.op == OpCall || p.op == OpCon || uniqP) && not anyDup
+                                  Nothing => False
+                    exclByReset = case pi of
+                                    Just slot => reqUniqAt reqUniq fg.fnName slot &&
+                                                 anyScopeAncestor fg rgnId True (\a => any (isResetOfNode fg parent) a.stmts)
+                                    Nothing => False
+                in if exclByDef || exclByReset then True else go step parent
+            _ => False
+
+memoCaptureRequiresUniq : FnGraph -> RegionId -> UOpId -> List (String, List Bool) -> Bool
+memoCaptureRequiresUniq fg memoR capParam reqUniq = any checkRegion fg.regions
+  where
+    checkRegion : RegionNode -> Bool
+    checkRegion rn =
+      if not (anyScopeAncestor fg rn.rgnId True (\a => a.rgnId == memoR)) then False
+      else any (\(stopIdx, cnd) =>
+                  any (\arg => arg == capParam && not (hasPrecedingDup fg rn stopIdx capParam))
+                      (reqArgsOfCall cnd reqUniq))
+               (regionCalls fg rn)
+
+||| Total interprocedural uniqueness-promise verifier (exact mirror of C++
+||| `Reuse.cpp` `checkUniquenessPromises`). Refuses any call or suspension
+||| capture that passes a shared value to an in-place rebuilding parameter.
+public export
+checkUniquenessPromises : UIRModule -> Either UniquenessRefusal ()
+checkUniquenessPromises mod =
+  let reqUniq = computeReqUniqFixpoint mod.fns
+  in checkFns reqUniq mod.fns
+  where
+    checkCallArgs : FnGraph -> Maybe RegionNode -> List (String, List Bool) ->
+                    RegionNode -> Nat -> String -> List UOpId -> Either UniquenessRefusal ()
+    checkCallArgs _ _ _ _ _ _ [] = Right ()
+    checkCallArgs fg mRoot reqUniq rn stopIdx rawCallee (arg :: rest) =
+      if hasPrecedingDup fg rn stopIdx arg && not (isExclusivelyUnpacked fg mRoot reqUniq rn.rgnId arg)
+        then let callee = demangleIdrisFn rawCallee
+             in Left (MkUniquenessRefusal
+                        ("shared argument passed to in-place parameter of " ++ callee)
+                        ("pass an unshared linear value to " ++ callee))
+        else checkCallArgs fg mRoot reqUniq rn stopIdx rawCallee rest
+
+    checkCallNode : FnGraph -> Maybe RegionNode -> List (String, List Bool) ->
+                    RegionNode -> Nat -> UOpNode -> Either UniquenessRefusal ()
+    checkCallNode fg mRoot reqUniq rn stopIdx cnd =
+      case cnd.arg of
+        ArgCall _ nm => checkCallArgs fg mRoot reqUniq rn stopIdx nm (reqArgsOfCall cnd reqUniq)
+        _            => Right ()
+
+    checkMemoCaptures : FnGraph -> List (String, List Bool) -> RegionNode -> Nat ->
+                        RegionId -> List (UOpId, UOpId) -> Either UniquenessRefusal ()
+    checkMemoCaptures _ _ _ _ _ [] = Right ()
+    checkMemoCaptures fg reqUniq rn si memoR ((arg, capParam) :: rest) =
+      if hasPrecedingDup fg rn si arg && memoCaptureRequiresUniq fg memoR capParam reqUniq
+        then Left (MkUniquenessRefusal
+                     "shared value captured into a suspension that rebuilds it in place"
+                     "finish reading the value before capturing it into a suspension")
+        else checkMemoCaptures fg reqUniq rn si memoR rest
+
+    checkStmts : FnGraph -> Maybe RegionNode -> List (String, List Bool) ->
+                 RegionNode -> Nat -> List UOpId -> Either UniquenessRefusal ()
+    checkStmts _ _ _ _ _ [] = Right ()
+    checkStmts fg mRoot reqUniq rn si (sid :: rest) = do
+      case lookupNode sid fg.nodes of
+        Nothing => Right ()
+        Just nd =>
+          case nd.op of
+            OpCall => checkCallNode fg mRoot reqUniq rn si nd
+            OpMemoDelay =>
+              case nd.arg of
+                ArgMemoDelay _ memoR =>
+                  case lookupRegion memoR fg.regions of
+                    Just mr => checkMemoCaptures fg reqUniq rn si mr.rgnId (zip nd.src mr.params)
+                    Nothing => Right ()
+                _ => Right ()
+            _ => Right ()
+      checkStmts fg mRoot reqUniq rn (S si) rest
+
+    checkRegions : FnGraph -> Maybe RegionNode -> List (String, List Bool) ->
+                   List RegionNode -> Either UniquenessRefusal ()
+    checkRegions _ _ _ [] = Right ()
+    checkRegions fg mRoot reqUniq (rn :: rest) = do
+      checkStmts fg mRoot reqUniq rn 0 rn.stmts
+      case lookupNode rn.term fg.nodes of
+        Just tn => if tn.op == OpTailCall then checkCallNode fg mRoot reqUniq rn (length rn.stmts) tn else Right ()
+        Nothing => Right ()
+      checkRegions fg mRoot reqUniq rest
+
+    checkFns : List (String, List Bool) -> List FnGraph -> Either UniquenessRefusal ()
+    checkFns _ [] = Right ()
+    checkFns reqUniq (fg :: rest) = do
+      checkRegions fg (lookupRegion fg.root fg.regions) reqUniq fg.regions
+      checkFns reqUniq rest
+
+-- 5. Top-level memory pass orchestration
 
 runPerceusOnFn : UIRModule -> LayoutTable -> FnGraph -> MemoryStats -> (FnGraph, MemoryStats)
 runPerceusOnFn mod layouts fg0 stats0 =
@@ -634,12 +1055,13 @@ runMemoryPassNoBorrow mod layouts =
           (rs1, s2)  = go rest s1
       in (fg1 :: rs1, s2)
 
-||| Full memory pass: interprocedural borrow inference -> floating heap-read
-||| anchoring -> Perceus DUP/DROP insertion -> FBIP Reset/Reuse pairing.
+||| Full memory pass: dead-parameter stripping -> interprocedural borrow inference
+||| -> floating heap-read anchoring -> Perceus DUP/DROP insertion -> FBIP Reset/Reuse pairing.
 public export
 runMemoryPassWithStats : UIRModule -> LayoutTable -> (UIRModule, MemoryStats)
 runMemoryPassWithStats mod layouts =
-  let (mod1, bCount) = runBorrowInference mod layouts
+  let mod0 = eliminateDeadParams mod
+      (mod1, bCount) = runBorrowInference mod0 layouts
       stInit = { borrowParams := bCount } zeroMemoryStats
       (fns', stFinal) = go mod1 mod1.fns stInit
   in ({ fns := fns' } mod1, stFinal)

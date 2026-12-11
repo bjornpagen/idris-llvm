@@ -78,16 +78,14 @@ sortNats (x :: xs) = insertNat x (sortNats xs)
 needsAnchoring : FnGraph -> LayoutTable -> List UOpId -> UOpNode -> Bool
 needsAnchoring fg layouts scheduled nd =
   if elem nd.nodeId scheduled then False
-  else case nd.op of
-    OpField      => True
-    OpTag        => True
-    OpArrayIndex => True
-    OpCast       => nd.ty == TBig
-    _ =>
-      opRole nd.op == RolePure && nd.op /= OpConst &&
-      any (\s => case lookupNode s fg.nodes of
-                   Just sn => isTrackedLayoutTy sn.ty layouts
-                   Nothing => False) nd.src
+  else nd.op == OpField
+    || nd.op == OpTag
+    || nd.op == OpArrayIndex
+    || (nd.op == OpCast && nd.ty == TBig)
+    || (opRole nd.op == RolePure && nd.op /= OpConst &&
+        any (\s => case lookupNode s fg.nodes of
+                     Just sn => isTrackedLayoutTy sn.ty layouts
+                     Nothing => False) nd.src)
 
 computeAnchorPos : FnGraph -> List UOpId -> UOpNode -> Nat
 computeAnchorPos fg stmts fnd = go (S (length fg.nodes)) fnd.src [] 0
@@ -156,7 +154,7 @@ collectFloatingPureDeps fg layouts scheduled rootVal =
           if nd.op == OpParam || elem cur scheduled || opRole nd.op /= RolePure
             then go fuel work (cur :: seen) acc
             else let trackedSrcs = filter (\s => case lookupNode s fg.nodes of
-                                                   Just sn => isTrackedLayoutTy sn.ty layouts && sn.op /= OpConst
+                                                   Just sn => isTrackedLayoutTy sn.ty layouts && not (isImmortalVal sn)
                                                    Nothing => False) nd.src
                  in go fuel (nd.src ++ work) (cur :: seen) (trackedSrcs ++ acc)
 
@@ -194,6 +192,7 @@ classifyNodeOperands mod fg layouts scheduled nd =
     OpExchange =>
       case nd.src of
         [a, b, c] => addRole False c (addRole True b (addRole True a emptyRoles))
+        [a, b]    => addRole True b (addRole True a emptyRoles)
         _         => addAll True nd.src emptyRoles
     OpStrWrite =>
       case nd.src of
@@ -236,7 +235,7 @@ classifyNodeOperands mod fg layouts scheduled nd =
     addRole : Bool -> UOpId -> OperandRoles -> OperandRoles
     addRole isBorrow u r =
       let tracked = case lookupNode u fg.nodes of
-                      Just sn => isTrackedLayoutTy sn.ty layouts && sn.op /= OpConst
+                      Just sn => isTrackedLayoutTy sn.ty layouts && not (isImmortalVal sn)
                       Nothing => False
           r1 = if tracked
                  then if isBorrow

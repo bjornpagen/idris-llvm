@@ -30,6 +30,12 @@ public export
 isStaticCellFlag : Bits16 -> Bool
 isStaticCellFlag fl = (fl .&. nfStaticCell) /= 0
 
+||| Compile-time constants and `.rodata` static cells (`rc == 0`, immortal):
+||| never dup'd, never dropped, never reset, and safe across tail calls.
+public export
+isImmortalVal : UOpNode -> Bool
+isImmortalVal nd = nd.op == OpConst || (nd.op == OpCon && isStaticCellFlag nd.flags)
+
 public export
 isStrictlyLinearTy : Ty -> Bool
 isStrictlyLinearTy TReuseTok    = True
@@ -95,7 +101,7 @@ isTrackedLayoutTy t layouts =
 public export
 classifyValue : UOpNode -> LayoutTable -> ValOwnKind
 classifyValue nd layouts =
-  if not (isTrackedLayoutTy nd.ty layouts) || nd.op == OpConst
+  if not (isTrackedLayoutTy nd.ty layouts) || isImmortalVal nd
     then VOUnmanaged
     else case nd.op of
       OpParam =>
@@ -224,7 +230,7 @@ isBorrowedInCaller fns layouts table caller startId =
       else case lookupNode cur caller.nodes of
         Nothing => go fuel work (cur :: seen)
         Just nd =>
-          if not (isTrackedLayoutTy nd.ty layouts) || nd.op == OpConst
+          if not (isTrackedLayoutTy nd.ty layouts) || isImmortalVal nd
             then go fuel work (cur :: seen)
           else case (nd.op, nd.arg, nd.src) of
             (OpParam, ArgParamSlot slot _, _) =>
@@ -243,8 +249,8 @@ allSlotsMatch _ _ _ [] = True
 allSlotsMatch pId ok idx (s :: ss) =
   (if s == pId then ok idx else True) && allSlotsMatch pId ok (S idx) ss
 
-useAllowsBorrow : List FnGraph -> List (String, List Bool) -> FnGraph -> UOpId -> UOpNode -> Bool
-useAllowsBorrow fns table fg pId nd =
+useAllowsBorrow : List FnGraph -> List (String, List Bool) -> FnGraph -> UOpId -> Bool -> UOpNode -> Bool
+useAllowsBorrow fns table fg pId destructured nd =
   case nd.op of
     OpField      => True
     OpTag        => True
@@ -254,6 +260,7 @@ useAllowsBorrow fns table fg pId nd =
     OpStrConcat  => True
     OpIsUnique   => True
     OpGuard      => True
+    OpReturn     => destructured
     OpStrWrite   => case nd.src of
                       (b :: _) => b /= pId
                       []       => True
@@ -331,7 +338,8 @@ stepUses fns table0 = foldl checkFn table0 fns
                      Just r  => fromMaybe False (listAt pi r)
                      Nothing => False
           tbl1 = if curCan
-                   then let bad = any (\nd => elem pId nd.src && not (useAllowsBorrow fns tbl fg pId nd)) fg.nodes
+                   then let destructured = isDestructuredInFn fg pId
+                            bad = any (\nd => elem pId nd.src && not (useAllowsBorrow fns tbl fg pId destructured nd)) fg.nodes
                         in if bad then clearBorrowSlot fg.fnName pi tbl else tbl
                    else tbl
       in checkParams fg (S pi) ps tbl1

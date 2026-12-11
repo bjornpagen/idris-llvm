@@ -6,9 +6,12 @@
 ||| and natively through `idris-llvm-front` + `idris-llvm --checked`.
 module UOp.Pass.Test
 
+import Data.Buffer
 import Data.List
 import Data.Nat
 import System
+import System.File
+import System.File.Buffer
 import UOp.Arena
 import UOp.Bits
 import UOp.Eval
@@ -16,6 +19,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Defunc
 import UOp.Pass.Layout
+import UOp.Pass.Pipeline as Pipe
 import UOp.Pass.TestInline
 import UOp.Pass.TestOpt
 import UOp.Pass.TestPipe
@@ -24,6 +28,7 @@ import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
+%hide Pipe.verifyModule
 %default total
 
 assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
@@ -426,6 +431,65 @@ runPassSuite = do
          , r18, r19, r20, r21, r22, r23, r24, r25, r26, r27, r28 ]
          ++ optLines ++ inlineLines ++ pipeLines)
 
+readUirmBytes : String -> IO (Either String (List Bits8))
+readUirmBytes path = do
+  Right fh <- openFile path Read
+    | Left err => pure (Left ("failed opening " ++ path ++ ": " ++ show err))
+  Right sz <- fileSize fh
+    | Left err => do closeFile fh; pure (Left ("failed sizing " ++ path ++ ": " ++ show err))
+  let cap = if sz > 0 then sz else 0
+  if cap == 0
+    then do closeFile fh; pure (Right [])
+    else do
+      Just buf <- newBuffer cap
+        | Nothing => do closeFile fh; pure (Left ("failed allocating " ++ show cap ++ "-byte read buffer"))
+      res <- readBufferData fh buf 0 cap
+      closeFile fh
+      case res of
+        Left err  => pure (Left ("failed reading " ++ path ++ ": " ++ show err))
+        Right got => do
+          let n : Nat = if got > 0 then cast got else 0
+          bs <- drainBuf buf n []
+          pure (Right bs)
+  where
+    drainBuf : Buffer -> Nat -> List Bits8 -> IO (List Bits8)
+    drainBuf _ Z acc = pure acc
+    drainBuf buf (S k) acc = do
+      b <- getBits8 buf (cast k)
+      drainBuf buf k (b :: acc)
+
+writeUirmBytes : String -> List Bits8 -> IO (Either String ())
+writeUirmBytes path bytes = do
+  let len = cast {to = Int} (length bytes)
+  Just buf <- newBuffer len
+    | Nothing => pure (Left ("failed to allocate " ++ show len ++ "-byte buffer"))
+  fillBuf buf 0 bytes
+  Right () <- writeBufferToFile path buf len
+    | Left (ferr, _) => pure (Left ("failed writing " ++ path ++ ": " ++ show ferr))
+  pure (Right ())
+  where
+    fillBuf : Buffer -> Int -> List Bits8 -> IO ()
+    fillBuf _ _ []            = pure ()
+    fillBuf buf idx (b :: bs) = setBits8 buf idx b >> fillBuf buf (idx + 1) bs
+
+runOptUirmCli : String -> String -> IO ()
+runOptUirmCli inPath outPath = do
+  Right inBytes <- readUirmBytes inPath
+    | Left ioErr => putStrLn ("FAIL: " ++ ioErr) >> exitFailure
+  case decodeModule inBytes of
+    Left decErr => putStrLn ("FAIL: decode failed on " ++ inPath ++ ": " ++ decErr) >> exitFailure
+    Right mod0  =>
+      case Pipe.compileMiddleEndToUirm targetAppleM6 mod0 of
+        Left (Pipe.ErrRefusal ref) => ignore (fPutStrLn stderr (show ref)) >> exitWith (ExitFailure 3)
+        Left pipeErr               => putStrLn ("FAIL: " ++ show pipeErr) >> exitFailure
+        Right (outBytes, res) => do
+          Right () <- writeUirmBytes outPath outBytes
+            | Left ioErr => putStrLn ("FAIL: " ++ ioErr) >> exitFailure
+          putStrLn ("OPT " ++ inPath ++ " (" ++ show (length inBytes) ++ "B -> "
+                    ++ show (length outBytes) ++ "B, "
+                    ++ show (length mod0.fns) ++ "->" ++ show (length res.postTail.mod.fns) ++ " fns) | "
+                    ++ show res.stats)
+
 export
 main : IO ()
 main = do
@@ -438,13 +502,7 @@ main = do
           putStrLn ("FAIL: " ++ err)
           exitFailure
         Right msg => putStrLn msg
-    [_, "--opt-uirm", inPath, outPath] => do
-      res <- optUirmFile inPath outPath
-      case res of
-        Left err => do
-          putStrLn ("FAIL: " ++ err)
-          exitFailure
-        Right msg => putStrLn msg
+    [_, "--opt-uirm", inPath, outPath] => runOptUirmCli inPath outPath
     _ => do
       putStrLn "=== idris-llvm Pure Idris 2 Pass Verification (Full Middle-End Pipeline) ==="
       case runPassSuite of
