@@ -136,6 +136,7 @@ mutual
                   put LSt ({ nextFn := S fnIdx, fnMap $= insert key info
                            , specStack $= ((fullN, curInfo) ::), inUserCode := fnInUser
                            , curModName := modStr, userCallFc := effUserFc, inCovering := isCov
+                           , curFnTy := Just gdef.type, curFnArity := length pmArgs
                            } st1)
                   let (paramUids, b0) = initFnBuilder mangled rtParams retTy
                       bodyFc = if gdef.location == EmptyFC then fc else gdef.location
@@ -144,6 +145,7 @@ mutual
                   st2 <- get LSt
                   put LSt ({ specStack := drop 1 st2.specStack, inUserCode := st1.inUserCode
                            , curModName := st1.curModName, userCallFc := st1.userCallFc, inCovering := st1.inCovering
+                           , curFnTy := st1.curFnTy, curFnArity := st1.curFnArity
                            } st2)
                   case res of
                     Left err => failE err
@@ -261,7 +263,7 @@ lowerModule mainMod doVerify doTrace = do
     Just (mainName, mainDef) => do
       Right () <- auditBeforeLower mainMod mainName mainDef | Left err => failE err
       let buildMods = mapMaybe (\l => case l.foundIn of InBuild => Just l.ident; _ => Nothing) defs.allImported
-          st0 = MkLowerState buf 0 empty empty 0 empty empty 0 empty empty [] (mainMod :: buildMods) True "" Nothing empty empty Nothing False Nothing False False doTrace
+          st0 = MkLowerState buf 0 empty empty 0 empty empty 0 empty empty [] (mainMod :: buildMods) True "" Nothing empty empty Nothing False Nothing False False doTrace Nothing 0
       ls <- newRef LSt st0
       bindL (ensureFn mainDef.location mainName []) $ \mainInfo => do
         when doTrace $ do

@@ -100,6 +100,8 @@ record LowerState where
   premiseIsRw      : Bool
   premiseFinClosed : Bool
   traceLower       : Bool
+  curFnTy          : Maybe ClosedTerm
+  curFnArity       : Nat
 
 public export
 data LSt : Type where

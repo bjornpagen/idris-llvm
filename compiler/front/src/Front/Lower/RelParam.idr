@@ -55,6 +55,20 @@ extractHoInst fullN hoBinds args = do
     normRef : FC -> NameType -> Name -> Core ClosedTerm
     normRef fc nt n = toFullNames n >>= normaliseHead . Ref fc nt
 
+    closeLamBody : {0 lx : Name} -> {0 vs : Scope} -> Term (lx :: vs) -> Maybe (Term [lx])
+    closeLamBody (Local lfc nt Z _)         = Just (Local lfc nt 0 First)
+    closeLamBody (Local _ _ (S _) _)        = Nothing
+    closeLamBody (Ref rfc nt n)             = Just (Ref rfc nt n)
+    closeLamBody (App afc f x)              = [| App (pure afc) (closeLamBody f) (closeLamBody x) |]
+    closeLamBody (TDelayed dfc r t)         = TDelayed dfc r <$> closeLamBody t
+    closeLamBody (PrimVal pfc c)            = Just (PrimVal pfc c)
+    closeLamBody (TType tfc u)              = Just (TType tfc u)
+    closeLamBody (As _ _ _ p)               = closeLamBody p
+    closeLamBody (Erased _ (Dotted t))      = closeLamBody t
+    closeLamBody (Erased efc Placeholder)   = Just (Erased efc Placeholder)
+    closeLamBody (Erased efc Impossible)    = Just (Erased efc Impossible)
+    closeLamBody _                          = Nothing
+
     go : Nat -> NatSet -> List (Term vars) -> Core (List (Nat, ClosedTerm))
     go _ _ [] = pure []
     go i hoPos (a :: as) = do
@@ -71,7 +85,9 @@ extractHoInst fullN hoBinds args = do
             then pure ((i, Bind lfc lx (Lam bfc rig Explicit (Erased EmptyFC Placeholder)) (Erased EmptyFC Placeholder)) :: rest)
             else case body of
               App _ (Ref fc nt n) (Local _ _ 0 _) => (\v => (i, v) :: rest) <$> normRef fc nt n
-              _ => pure rest
+              _ => case closeLamBody body of
+                     Just cBody => pure ((i, Bind lfc lx (Lam bfc rig Explicit (Erased EmptyFC Placeholder)) cBody) :: rest)
+                     Nothing    => pure rest
         _ => pure rest
 
 public export
@@ -82,11 +98,23 @@ extractHoInstClosed fullN args = do
   hoPos <- hoParamPositions 0 tdef.type
   if isNil (toList hoPos) then pure [] else go 0 hoPos args
   where
+    normHo : ClosedTerm -> Core ClosedTerm
+    normHo a = do
+      v <- normaliseHead a
+      case unwindApp v of
+        (Ref _ Func fn, [_, _, _, f, g]) => do
+          fnFull <- toFullNames fn
+          if show fnFull == "Prelude.Basics.(.)"
+            then pure (Bind EmptyFC (MN (known Kx) 0) (Lam EmptyFC top Explicit (Erased EmptyFC Placeholder))
+                         (App EmptyFC (weaken f) (App EmptyFC (weaken g) (Local EmptyFC Nothing 0 First))))
+            else pure v
+        _ => pure v
+
     go : Nat -> NatSet -> List ClosedTerm -> Core (List (Nat, ClosedTerm))
     go _ _ [] = pure []
     go i hoPos (a :: as) = do
       rest <- go (S i) hoPos as
-      if NatSet.elem i hoPos then (\v => (i, v) :: rest) <$> normaliseHead a else pure rest
+      if NatSet.elem i hoPos then (\v => (i, v) :: rest) <$> normHo a else pure rest
 
 data RelBatch : Type where
 
@@ -213,6 +241,9 @@ mutual
             (Ref _ (TyCon _) tn, preArgs) => do
               fullT <- toFullNames tn
               checkTyConArgs fullT (replicate (length preArgs) (Erased EmptyFC Placeholder) ++ args)
+            (Ref _ Func fn, preArgs) => do
+              fullN <- toFullNames fn
+              checkFuncRel fullN (replicate (length preArgs) (Erased EmptyFC Placeholder) ++ args)
             (Bind _ _ (Lam {}) body, []) => case args of
               (a0 :: rest) => do r0 <- isRelevantInTypeWith [] 0 body
                                  checkAny (if r0 then a0 :: rest else rest)
@@ -223,28 +254,7 @@ mutual
         fullN <- toFullNames fn
         if show fullN == "Builtin.(===)" || show fullN == "Builtin.(~=)"
           then pure False
-          else do
-          defs <- get Ctxt
-          case !(lookupCtxtExact fullN defs.gamma) of
-            Just gd => case gd.definition of
-              PMDef _ pmArgs body =>
-                if length args < length pmArgs then checkPair hb idx h (checkAny args)
-                else walkTree body (\leaf, tree => case tree of
-                  STerm _ rhs => do
-                    rhsTm <- leafTerm leaf rhs
-                    let fallbackUsed =
-                          let used = nubNat (freeIndicesTerm 0 rhsTm)
-                          in checkPair hb idx h (checkAny (mapMaybe (\i => getAt i args) used ++ drop (length pmArgs) args))
-                    case unwindApp rhsTm of
-                      (Ref _ (TyCon _) tn, rhsArgs) => do
-                        fullT <- toFullNames tn
-                        case traverse (subArg args 0) rhsArgs of
-                          Just instArgs => checkTyConArgs fullT (instArgs ++ drop (length pmArgs) args)
-                          Nothing       => fallbackUsed
-                      _ => fallbackUsed
-                  _ => checkPair hb idx h (checkAny args))
-              _ => checkPair hb idx h (checkAny args)
-            Nothing => checkPair hb idx h (checkAny args)
+          else checkFuncRel fullN args
       _ => checkPair hb idx h (checkAny args)
     where
       subArg : {0 vs : Scope} -> List (Term vars) -> Nat -> Term vs -> Maybe (Term vars)
@@ -284,6 +294,89 @@ mutual
             hoInst <- extractHoInst fullN hb as
             relPos <- discoverRelPos fullN hoInst
             checkParamArgs 0 relPos as
+
+      checkLeafTyCon : List (Term vars) -> Nat -> Nat -> Term vs -> Core (Maybe (Name, Bool))
+      checkLeafTyCon callArgs pmLen depth rhsTm =
+        case unwindApp rhsTm of
+          (Ref _ (TyCon _) tn, rhsArgs) => do
+            fullT <- toFullNames tn
+            let extra = drop pmLen callArgs
+            case classifyTyConName fullT of
+              Just stc => checkRelPosArgs fullT (specialTyConRelPos stc) rhsArgs extra
+              Nothing => do
+                relPos <- discoverRelPos fullT []
+                checkRelPosArgs fullT relPos rhsArgs extra
+          _ => pure Nothing
+        where
+          checkPosList : Nat -> NatSet -> List (Term vs) -> Core (Maybe Bool)
+          checkPosList _ _ [] = pure (Just False)
+          checkPosList p ppos (a :: as) =
+            if not (NatSet.elem p ppos)
+              then checkPosList (S p) ppos as
+              else case subArg callArgs depth a of
+                     Nothing => pure (Just True)
+                     Just subTm => do
+                       r <- isRelevantInTypeWith hb idx subTm
+                       if r then pure (Just True) else checkPosList (S p) ppos as
+
+          checkRelPosArgs : Name -> NatSet -> List (Term vs) -> List (Term vars) -> Core (Maybe (Name, Bool))
+          checkRelPosArgs fullT relPos rhsArgs extra = do
+            Just r1 <- checkPosList 0 relPos rhsArgs | Nothing => pure Nothing
+            if r1 then pure (Just (fullT, True))
+              else do r2 <- checkAny extra; pure (Just (fullT, r2))
+
+      walkCaseLeaves : {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> List (Term vars) -> Nat -> Nat ->
+                       CaseTree' t vs -> Core (Maybe (Maybe Name, Bool))
+      walkCaseLeaves leaf callArgs pmLen d (STerm _ rhs) = do
+        rhsTm <- leafTerm leaf rhs
+        Just (tn, r) <- checkLeafTyCon callArgs pmLen d rhsTm | Nothing => pure Nothing
+        pure (Just (Just tn, r))
+      walkCaseLeaves _ _ _ _ Unmatched  = pure (Just (Nothing, False))
+      walkCaseLeaves _ _ _ _ Impossible = pure (Just (Nothing, False))
+      walkCaseLeaves leaf callArgs pmLen d (Case _ _ _ alts) = goAlts alts Nothing False
+        where
+          goAlts : List (CaseAlt' t vs) -> Maybe Name -> Bool -> Core (Maybe (Maybe Name, Bool))
+          goAlts [] mHead anyR = pure (Just (mHead, anyR))
+          goAlts (alt :: rs) mHead anyR = do
+            res <- case alt of
+                     ConCase _ _ cargs sc => walkCaseLeaves leaf callArgs pmLen (d + length cargs) sc
+                     DelayCase _ _ sc     => walkCaseLeaves leaf callArgs pmLen (S (S d)) sc
+                     ConstCase _ sc       => walkCaseLeaves leaf callArgs pmLen d sc
+                     DefaultCase sc       => walkCaseLeaves leaf callArgs pmLen d sc
+            case res of
+              Nothing => pure Nothing
+              Just (Nothing, r) => goAlts rs mHead (anyR || r)
+              Just (Just tn, r) => case mHead of
+                Nothing => goAlts rs (Just tn) (anyR || r)
+                Just h0 => if h0 == tn then goAlts rs mHead (anyR || r) else pure Nothing
+
+      checkFuncRel : Name -> List (Term vars) -> Core Bool
+      checkFuncRel fullN callArgs = do
+        defs <- get Ctxt
+        case !(lookupCtxtExact fullN defs.gamma) of
+          Just gd => case gd.definition of
+            PMDef _ pmArgs body =>
+              if length callArgs < length pmArgs then checkAny callArgs
+              else walkTree body (\leaf, tree => case tree of
+                STerm _ rhs => do
+                  rhsTm <- leafTerm leaf rhs
+                  let fallbackUsed =
+                        let used = nubNat (freeIndicesTerm 0 rhsTm)
+                        in checkAny (mapMaybe (\i => getAt i callArgs) used ++ drop (length pmArgs) callArgs)
+                  case unwindApp rhsTm of
+                    (Ref _ (TyCon _) tn, rhsArgs) => do
+                      fullT <- toFullNames tn
+                      case traverse (subArg callArgs 0) rhsArgs of
+                        Just instArgs => checkTyConArgs fullT (instArgs ++ drop (length pmArgs) callArgs)
+                        Nothing       => fallbackUsed
+                    _ => fallbackUsed
+                _ => do
+                  res <- walkCaseLeaves leaf callArgs (length pmArgs) 0 tree
+                  case res of
+                    Just (Just _, r) => pure r
+                    _                => checkAny callArgs)
+            _ => checkAny callArgs
+          Nothing => checkAny callArgs
   isRelevantInTypeWith _ _ _ = pure False
 
   checkPair : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->

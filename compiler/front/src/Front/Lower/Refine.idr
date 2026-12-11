@@ -4,6 +4,7 @@
 ||| and compile-time static case-alternative matching.
 module Front.Lower.Refine
 
+import Algebra
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
@@ -103,16 +104,24 @@ ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
     goArgs : {0 vs : Scope} -> List (Term vs) -> List ClosedTerm -> Core Bool
     compatArg : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core Bool
 
+    etaTerm : {0 vs : Scope} -> Term vs -> Term vs
+    etaTerm tm@(Bind _ _ (Lam {}) (App _ f (Local _ _ 0 _))) =
+      if not (elem 0 (freeIndicesTerm 0 f)) then etaTerm (subst (Erased EmptyFC Placeholder) f) else tm
+    etaTerm t = t
+
     compatArg pat0 val0 = do
-      pat <- case pat0 of
-               Ref rfc Func fn => Core.Name.Scoped.embed <$> normaliseFullTerm (Ref rfc Func fn)
-               _               => pure pat0
-      val <- normClosed val0
-      let (ph, pArgs) = unwindApp pat
+      pat1 <- case etaTerm pat0 of
+                Ref rfc Func fn => Core.Name.Scoped.embed <$> normaliseFullTerm (Ref rfc Func fn)
+                other           => pure other
+      val1 <- normClosed (etaTerm val0)
+      let pat = etaTerm pat1
+          val = etaTerm val1
+          (ph, pArgs) = unwindApp pat
           (vh, vArgs) = unwindApp val
       case (ph, vh) of
-        (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) =>
-          if pn == vn && length pArgs == length vArgs then goArgs pArgs vArgs else pure False
+        (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) => do
+          pFull <- toFullNames pn; vFull <- toFullNames vn
+          if pFull == vFull && length pArgs == length vArgs then goArgs pArgs vArgs else pure False
         (Ref _ (DataCon pt _) _, Ref _ (DataCon vt _) _) =>
           if pt == vt && length pArgs == length vArgs then goArgs pArgs vArgs else pure False
         (Ref _ (TyCon _) _, Bind _ _ (Lam {}) _) => pure False
@@ -138,9 +147,64 @@ ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
       let (ch, cArgs) = unwindApp tm
           (sh, sArgs) = unwindApp scrut
       in case (ch, sh) of
-           (Ref _ (TyCon _) cn, Ref _ (TyCon _) sn) =>
-             if cn == sn && length cArgs == length sArgs then goArgs cArgs sArgs else pure True
+           (Ref _ (TyCon _) cn, Ref _ (TyCon _) sn) => do
+             cFull <- toFullNames cn; sFull <- toFullNames sn
+             if cFull == sFull && length cArgs == length sArgs then goArgs cArgs sArgs else pure True
            _ => pure True
+
+||| True when substituting the current branch's refined parameter values into
+||| the enclosing function's telescope renders an erased indexed data parameter
+||| uninhabited (zero constructors compatible under `ctorIndexCompat`).
+public export
+hasEmptyErasedWitness : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                        LocalEnv vars -> Core Bool
+hasEmptyErasedWitness lenv = do
+  st <- get LSt
+  case st.curFnTy of
+    Nothing => pure False
+    Just fnTy =>
+      let ss = localSubsts lenv
+          pVals = drop (minus (length ss) st.curFnArity) ss
+      in walkTele fnTy pVals
+  where
+    isPlaceholder : ClosedTerm -> Bool
+    isPlaceholder (Erased _ _) = True
+    isPlaceholder _            = False
+
+    anyCtorCompat : ClosedTerm -> List Name -> Core Bool
+    anyCtorCompat _ [] = pure False
+    anyCtorCompat domTy (cn :: rs) = do
+      defs <- get Ctxt
+      fullC <- toFullNames cn
+      Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => pure True
+      cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+      if !(ctorIndexCompat cTy domTy) then pure True else anyCtorCompat domTy rs
+
+    isUninhabited : ClosedTerm -> Core Bool
+    isUninhabited rawDom = do
+      dom <- normaliseTypeTerm rawDom
+      case unwindApp dom of
+        (Ref _ (TyCon _) tn, dArgs@(_ :: _)) =>
+          if all isPlaceholder dArgs then pure False
+            else do
+              defs <- get Ctxt
+              fullT <- toFullNames tn
+              Just tdef <- lookupCtxtExact fullT defs.gamma | Nothing => pure False
+              case tdef.definition of
+                TCon _ _ _ _ _ (Just dcons@(_ :: _)) _ => not <$> anyCtorCompat dom dcons
+                _ => pure False
+        _ => pure False
+
+    walkTele : ClosedTerm -> List ClosedTerm -> Core Bool
+    walkTele _ [] = pure False
+    walkTele rawTy (v :: vs) = do
+      ty <- normaliseTypeTerm rawTy
+      case ty of
+        Bind _ _ (Pi _ rig _ dom) sc =>
+          if isErased rig
+            then if !(isUninhabited dom) then pure True else walkTele (subst v sc) vs
+            else walkTele (subst v sc) vs
+        _ => pure False
 
 ||| Refine lexical environment and constructor fields for a matched GADT constructor branch.
 ||| Returns `Nothing` when the constructor's index pattern conflicts with the scrutinee type.

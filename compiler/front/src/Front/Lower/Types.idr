@@ -184,20 +184,28 @@ maskIndicesDeep env tm@(App afc _ _) =
                   Nothing  => extractHoInst fullN [] args >>= relevantParamPos fullN
       args' <- maskArgList 0 relPos args
       pure (foldl (\acc, x => App afc acc x) h args')
+    Bind _ _ (Lam {}) sc => case args of
+      (a :: rest) => maskIndicesDeep env (foldl (\acc, x => App afc acc x) (subst a sc) rest)
+      []          => pure tm
     Ref rfc Func fn => do
       fullN <- toFullNames fn
-      unfold <- isNonRecTypeAlias fullN
-      if unfold
-        then do
-          defs <- get Ctxt
-          tmR <- toResolvedNames tm
-          v <- nfOpts withAll defs env tmR
-          tm' <- quote (clearDefs defs) env v >>= toFullNames
-          let progressed = case fst (unwindApp tm') of Ref _ Func fn' => fn' /= fullN; _ => True
-          if progressed
-            then maskIndicesDeep env tm'
+      case (show fullN, args) of
+        ("Prelude.Basics.(.)", [_, _, _, f, g]) =>
+          maskIndicesDeep env (Bind afc (MN (known Kx) 0) (Lam afc top Explicit (Erased EmptyFC Placeholder))
+                                 (App afc (weaken f) (App afc (weaken g) (Local afc Nothing 0 First))))
+        _ => do
+          unfold <- isNonRecTypeAlias fullN
+          if unfold
+            then do
+              defs <- get Ctxt
+              tmR <- toResolvedNames tm
+              v <- nfOpts withAll defs env tmR
+              tm' <- quote (clearDefs defs) env v >>= toFullNames
+              let progressed = case fst (unwindApp tm') of Ref _ Func fn' => fn' /= fullN; _ => True
+              if progressed
+                then maskIndicesDeep env tm'
+                else foldl (\acc, x => App afc acc x) h <$> traverse (maskIndicesDeep env) args
             else foldl (\acc, x => App afc acc x) h <$> traverse (maskIndicesDeep env) args
-        else foldl (\acc, x => App afc acc x) h <$> traverse (maskIndicesDeep env) args
     _ => do
       h' <- maskIndicesDeep env h
       foldl (\acc, x => App afc acc x) h' <$> traverse (maskIndicesDeep env) args
@@ -267,6 +275,10 @@ mutual
               ("Prelude.Basics.const", [_, _, v]) => do
                 v' <- maskIndicesClosed unfoldPriv v
                 pure (Bind afc (MN (known Kx) 0) (Lam afc top Explicit (Erased EmptyFC Placeholder)) (weaken v'))
+              ("Prelude.Basics.(.)", [_, _, _, f, g]) =>
+                maskIndicesClosed unfoldPriv
+                  (Bind afc (MN (known Kx) 0) (Lam afc top Explicit (Erased EmptyFC Placeholder))
+                    (App afc (weaken f) (App afc (weaken g) (Local afc Nothing 0 First))))
               _ => pure tm
           _ => pure tm
       Bind fc x b@(Pi bfc rig info dom) sc =>
@@ -281,16 +293,17 @@ mutual
                       else weaken <$> maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
             pure (Bind fc x (Pi bfc rig info dom') sc')
       Bind fc x b@(Lam bfc rig info _) sc =>
+        let r' = if unfoldPriv then top else rig in
         case sc of
           App _ f (Local _ _ 0 _) =>
             if not (elem 0 (freeIndicesTerm 0 f))
               then maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) f)
-              else Bind fc x (Lam bfc rig info (Erased EmptyFC Placeholder)) <$> maskIndicesDeep (b :: Env.empty) sc
+              else Bind fc x (Lam bfc r' info (Erased EmptyFC Placeholder)) <$> maskIndicesDeep (b :: Env.empty) sc
           _ => do
             sc' <- if elem 0 (freeIndicesTerm 0 sc)
                      then maskIndicesDeep (b :: Env.empty) sc
                      else weaken <$> maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
-            pure (Bind fc x (Lam bfc rig info (Erased EmptyFC Placeholder)) sc')
+            pure (Bind fc x (Lam bfc r' info (Erased EmptyFC Placeholder)) sc')
       TDelayed fc r t      => TDelayed fc r <$> maskIndicesClosed unfoldPriv t
       As fc u a p          => As fc u a <$> maskIndicesClosed unfoldPriv p
       Erased fc (Dotted t) => Erased fc . Dotted <$> maskIndicesClosed unfoldPriv t

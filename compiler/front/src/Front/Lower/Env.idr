@@ -153,6 +153,19 @@ peelCapLams lenv tm _ args k = k lenv tm args
 
 ||| Refine static/erased index bindings using runtime fields unpacked from a GADT constructor.
 public export
+localSubsts : LocalEnv vars -> List ClosedTerm
+localSubsts LNil = []
+localSubsts (LCons (VStatic tm) vs)      = tm :: localSubsts vs
+localSubsts (LCons (VRefined _ _ tm) vs) = tm :: localSubsts vs
+localSubsts (LCons _ vs)                 = Erased EmptyFC Placeholder :: localSubsts vs
+
+public export
+setLocalVal : Nat -> LocalVal -> LocalEnv vars -> LocalEnv vars
+setLocalVal _ _ LNil = LNil
+setLocalVal Z     v (LCons _ rest) = LCons v rest
+setLocalVal (S k) v (LCons x rest) = LCons x (setLocalVal k v rest)
+
+public export
 refineLocalEnv : List (Nat, UOpId, Ty) -> LocalEnv vars -> LocalEnv vars
 refineLocalEnv [] lenv = lenv
 refineLocalEnv refs lenv = go 0 lenv
