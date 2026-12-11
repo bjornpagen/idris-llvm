@@ -109,11 +109,26 @@ ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
       if not (elem 0 (freeIndicesTerm 0 f)) then etaTerm (subst (Erased EmptyFC Placeholder) f) else tm
     etaTerm t = t
 
+    unfoldFuncLam : {0 vs : Scope} -> Term vs -> Core (Term vs)
+    unfoldFuncLam tm@(Ref _ Func fn) = do
+      defs <- get Ctxt
+      fullN <- toFullNames fn
+      case !(lookupCtxtExact fullN defs.gamma) of
+        Just gd => case gd.definition of
+          PMDef _ [p0] body => walkTree body (\leaf, tree => case tree of
+            STerm _ rhs => do
+              rhsTm <- leafTerm leaf rhs >>= toFullNames
+              let lamClosed : ClosedTerm =
+                    Bind EmptyFC p0 (Lam EmptyFC top Explicit (Erased EmptyFC Placeholder)) rhsTm
+              pure (Core.Name.Scoped.embed lamClosed)
+            _ => pure tm)
+          _ => pure tm
+        Nothing => pure tm
+    unfoldFuncLam tm = pure tm
+
     compatArg pat0 val0 = do
-      pat1 <- case etaTerm pat0 of
-                Ref rfc Func fn => Core.Name.Scoped.embed <$> normaliseFullTerm (Ref rfc Func fn)
-                other           => pure other
-      val1 <- normClosed (etaTerm val0)
+      pat1 <- unfoldFuncLam (etaTerm pat0)
+      val1 <- normClosed (etaTerm val0) >>= unfoldFuncLam
       let pat = etaTerm pat1
           val = etaTerm val1
           (ph, pArgs) = unwindApp pat
@@ -130,11 +145,6 @@ ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
           compatArg pSc (subst (Erased EmptyFC Placeholder) vSc)
         (Ref _ (TyCon _) _, PrimVal _ _)         => pure False
         (PrimVal _ _, Ref _ (TyCon _) _)         => pure False
-        (Ref _ (TyCon _) _, Ref _ Func _)        => pure False
-        (Ref _ Func _, Ref _ (TyCon _) _)        => pure False
-        (Ref _ Func pn, Ref _ Func vn)           => do
-          pFull <- toFullNames pn; vFull <- toFullNames vn
-          pure (pFull == vFull)
         (PrimVal _ c1, PrimVal _ c2)             => pure (c1 == c2)
         _                                        => pure True
 
