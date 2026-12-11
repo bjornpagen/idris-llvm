@@ -214,22 +214,30 @@ checkUntrustedPremise sFull callFc gdef callArgs lenv = do
   let isRw  = isSuffixOf ".rewrite__impl" sFull || sFull == "rewrite__impl"
            || isSuffixOf ".replace" sFull || sFull == "replace"
       isFin = isSuffixOf ".natToFinLT" sFull || sFull == "natToFinLT"
+           || isSuffixOf ".natToFinLt" sFull || sFull == "natToFinLt"
+      finClosed = isFin && case callArgs of
+                    (_ :: nTm :: _) => case substStaticEnv lenv nTm of
+                                         Erased _ _ => False
+                                         _          => True
+                    _               => False
   when (isRw || isFin || isUserFC st.userMods gdef.location) $
-    checkArgs isRw isFin gdef.type callArgs (if isRw || isFin then callFc else gdef.location)
+    checkArgs isRw isFin finClosed gdef.type callArgs (if isRw || isFin then callFc else gdef.location)
   where
     isProofDomain : {0 vs : Scope} -> Term vs -> Bool
     isProofDomain (TType _ _)          = False
     isProofDomain (Bind _ _ (Pi {}) _) = False
     isProofDomain dom = case fst (unwindApp dom) of Ref _ (TyCon _) tn => nameRoot tn /= "InBounds"; _ => True
 
-    checkArgs : {0 vs : Scope} -> Bool -> Bool -> Term vs -> List (Term vars) -> FC -> Core ()
-    checkArgs isRw isFin (Bind _ _ (Pi _ rig _ dom) cod) (a :: as) siteFc =
+    checkArgs : {0 vs : Scope} -> Bool -> Bool -> Bool -> Term vs -> List (Term vars) -> FC -> Core ()
+    checkArgs isRw isFin finClosed (Bind _ _ (Pi _ rig _ dom) cod) (a :: as) siteFc =
       if isErased rig && isProofDomain dom
         then do
           let closedA = substStaticEnv lenv a
           if isRw || isFin || not (isNil (collectTermRefs closedA))
             then do trusted <- isProofTermTrusted closedA
-                    if not trusted then notePremiseFc (isRw || isFin) isRw siteFc else checkArgs isRw isFin cod as siteFc
-            else checkArgs isRw isFin cod as siteFc
-        else checkArgs isRw isFin cod as siteFc
-    checkArgs _ _ _ _ _ = pure ()
+                    if not trusted
+                      then notePremiseFc (isRw || isFin) isRw finClosed siteFc
+                      else checkArgs isRw isFin finClosed cod as siteFc
+            else checkArgs isRw isFin finClosed cod as siteFc
+        else checkArgs isRw isFin finClosed cod as siteFc
+    checkArgs _ _ _ _ _ _ = pure ()

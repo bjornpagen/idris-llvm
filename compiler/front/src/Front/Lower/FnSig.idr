@@ -34,14 +34,48 @@ data RtArg : Scope -> Type where
   RtExpr : Term vars -> Ty -> RtArg vars
   RtVal  : UOpId -> RtArg vars
 
-ctorShell : {auto c : Ref Ctxt Defs} -> FC -> Term vars -> Core (Maybe ClosedTerm)
-ctorShell fc tm =
+ctorShellFull : {auto c : Ref Ctxt Defs} -> FC -> Term vars -> Core (Maybe ClosedTerm)
+ctorShellFull fc tm =
   case unwindApp tm of
     (Ref rfc (DataCon tag ar) cn, args) => do
       fullC <- toFullNames cn
-      let phs = replicate (length args) (Erased fc Placeholder)
-      pure (Just (foldl (\acc, a => App fc acc a) (Ref rfc (DataCon tag ar) fullC) phs))
+      shArgs <- traverse (\a => fromMaybe (Erased fc Placeholder) <$> ctorShellFull fc a) args
+      pure (Just (foldl (\acc, a => App fc acc a) (Ref rfc (DataCon tag ar) fullC) shArgs))
     _ => pure Nothing
+
+trimShell : FC -> Nat -> ClosedTerm -> ClosedTerm
+trimShell fc Z _ = Erased fc Placeholder
+trimShell fc (S d) tm =
+  case unwindApp tm of
+    (h@(Ref _ (DataCon _ _) _), args) =>
+      foldl (\acc, a => App fc acc a) h (map (trimShell fc d) args)
+    _ => Erased fc Placeholder
+
+normCodSpine : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
+normCodSpine raw = do
+  t <- normaliseHead raw
+  case t of
+    Bind bfc x (Pi pfc rig info dom) sc => do
+      dom' <- normaliseHead dom
+      sc'  <- normCodSpine (subst (Erased bfc Placeholder) sc)
+      pure (Bind bfc x (Pi pfc rig info dom') (weaken sc'))
+    _ => pure t
+
+ctorShellForCod : {auto c : Ref Ctxt Defs} -> FC -> Term vars -> Term [x] -> Core (Maybe ClosedTerm)
+ctorShellForCod fc tm cod = do
+  Just fullSh <- ctorShellFull fc tm | Nothing => pure Nothing
+  let fullKey = termKey fullSh
+  targetKey <- termKey <$> normCodSpine (subst fullSh cod)
+  go 1 fullSh fullKey targetKey
+  where
+    go : Nat -> ClosedTerm -> String -> String -> Core (Maybe ClosedTerm)
+    go d fullSh fullKey targetKey =
+      let cand = trimShell fc d fullSh in
+      if termKey cand == fullKey
+        then pure (Just fullSh)
+        else do
+          candKey <- termKey <$> normCodSpine (subst cand cod)
+          if candKey == targetKey then pure (Just cand) else go (S d) fullSh fullKey targetKey
 
 ||| Check whether bound variable 0 in `cod` is representation-relevant after
 ||| substituting any immediately following erased static-domain call arguments.
@@ -95,7 +129,7 @@ classifyFnParams fc (S k) rawTy staticVals = do
                 ok (PRuntime domTy mode mask mSh :: ps, retT)
       in if isErased rig
            then case staticVals of
-                  (SAStatic v :: rs) =>
+                  (SAStatic _ v :: rs) =>
                     bindL (classifyFnParams fc k (subst v cod) rs) $ \(ps, retT) => ok (PStatic v :: ps, retT)
                   (_ :: rs) =>
                     bindL (classifyFnParams fc k (subst ph cod) rs) $ \(ps, retT) => ok (PErased :: ps, retT)
@@ -112,7 +146,7 @@ classifyFnParams fc (S k) rawTy staticVals = do
                             ("parameter type depends on primitive runtime value: " ++ show cod)
                             "index type families by inductive data such as Nat instead of primitives")
                         _ => case staticVals of
-                               (SAStatic sVal :: rs) =>
+                               (SAStatic _ sVal :: rs) =>
                                  bindL (classifyFnParams fc k (subst sVal cod) rs) $ \(ps, retT) => ok (PStatic sVal :: ps, retT)
                                (SACap capTm capTys :: rs) =>
                                  bindL (classifyFnParams fc k (subst ph cod) rs) $ \(ps, retT) => ok (PStaticCap capTm capTys :: ps, retT)
@@ -141,19 +175,6 @@ mentionsArrayCore (Bind _ _ (Pi _ _ _ d) sc) = mentionsArrayCore d || mentionsAr
 mentionsArrayCore (TDelayed _ _ t)           = mentionsArrayCore t
 mentionsArrayCore _                          = False
 
-shapeSkeleton : ClosedTerm -> ClosedTerm
-shapeSkeleton tm =
-  case unwindApp tm of
-    (h@(Ref _ (DataCon _ _) dn), [tyA, xs, _]) =>
-      if show dn == "Prelude.Basics.(:<)"
-        then App EmptyFC (App EmptyFC (App EmptyFC h tyA) (shapeSkeleton xs)) (Erased EmptyFC Placeholder)
-        else tm
-    (h@(Ref _ (DataCon _ _) dn), [xs, _]) =>
-      if show dn == "Prelude.Basics.(:<)"
-        then App EmptyFC (App EmptyFC h (shapeSkeleton xs)) (Erased EmptyFC Placeholder)
-        else tm
-    _ => tm
-
 ||| Peel static vs runtime arguments of a function type at a call site.
 public export
 partitionCallArgs : FC -> Nat -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
@@ -174,7 +195,7 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
                 normArg0 <- normaliseTypeTerm (substStaticEnv lenv arg)
                 let normArg = if isArrShape then shapeSkeleton normArg0 else normArg0
                 bindL (partitionCallArgs fc k (subst normArg cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
-                  ok (SAStatic normArg :: sArgs, rArgs, retT)
+                  ok (SAStatic True normArg :: sArgs, rArgs, retT)
               else bindL (partitionCallArgs fc k (subst ph cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
                      ok (SARuntime Nothing :: sArgs, rArgs, retT)
         else bindL (isStaticDomain dom) $ \statDom => do
@@ -184,15 +205,17 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
                    hasRt <- hasRuntimeArg lenv arg
                    if not hasRt
                      then do
+                       domHead <- normaliseHead dom
+                       let shouldMask = case domHead of TType _ _ => False; _ => True
                        normArg <- normaliseTypeTerm (substStaticEnv lenv arg)
                        bindL (partitionCallArgs fc k (subst normArg cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
-                         ok (SAStatic normArg :: sArgs, rArgs, retT)
+                         ok (SAStatic shouldMask normArg :: sArgs, rArgs, retT)
                      else if statDom
                        then let (capTm, caps) = abstractRuntimeLocals fc lenv arg in
                             bindL (partitionCallArgs fc k (subst ph cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
                               ok (SACap capTm (map snd caps) :: sArgs, map (RtVal . fst) caps ++ rArgs, retT)
                        else bindL (lowerTypeTerm fc dom) $ \domTy => do
-                              mShell <- ctorShell fc arg
+                              mShell <- ctorShellForCod fc arg cod
                               bindL (partitionCallArgs fc k (subst (fromMaybe ph mShell) cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
                                 ok (SARuntime mShell :: sArgs, RtExpr arg domTy :: rArgs, retT)
                  else bindL (lowerTypeTerm fc dom) $ \domTy =>

@@ -64,7 +64,7 @@ record FnInfo where
 public export
 data StaticArg
   = SARuntime (Maybe ClosedTerm)
-  | SAStatic ClosedTerm
+  | SAStatic Bool ClosedTerm
   | SACap ClosedTerm (List Ty)
 
 public export
@@ -96,9 +96,10 @@ record LowerState where
   trustedMap  : SortedMap String Bool
   userCallFc  : Maybe FC
   inCovering  : Bool
-  premiseFc   : Maybe FC
-  premiseIsRw : Bool
-  traceLower  : Bool
+  premiseFc        : Maybe FC
+  premiseIsRw      : Bool
+  premiseFinClosed : Bool
+  traceLower       : Bool
 
 public export
 data LSt : Type where
@@ -150,26 +151,26 @@ public export
 showStaticArgKey : StaticArg -> String
 showStaticArgKey (SARuntime Nothing)  = "@RT"
 showStaticArgKey (SARuntime (Just s)) = "@RTS:" ++ termKey s
-showStaticArgKey (SAStatic tm)        = termKey tm
+showStaticArgKey (SAStatic _ tm)      = termKey tm
 showStaticArgKey (SACap tm tys)       = "@CAP(" ++ joinBy "," (map show tys) ++ "):" ++ termKey tm
 
 public export
 staticArgSubKey : StaticArg -> String
-staticArgSubKey (SARuntime _) = ""
-staticArgSubKey (SAStatic tm) = termKey tm
-staticArgSubKey (SACap tm _)  = termKey tm
+staticArgSubKey (SARuntime _)  = ""
+staticArgSubKey (SAStatic _ tm) = termKey tm
+staticArgSubKey (SACap tm _)   = termKey tm
 
 public export total
 staticArgSize : StaticArg -> Nat
-staticArgSize (SARuntime _) = 0
-staticArgSize (SAStatic tm) = termSize tm
-staticArgSize (SACap tm _)  = termSize tm
+staticArgSize (SARuntime _)  = 0
+staticArgSize (SAStatic _ tm) = termSize tm
+staticArgSize (SACap tm _)   = termSize tm
 
 public export total
 showStaticArgDisp : StaticArg -> String
-showStaticArgDisp (SARuntime _) = "<rt>"
-showStaticArgDisp (SAStatic tm) = show tm
-showStaticArgDisp (SACap tm _)  = show tm
+showStaticArgDisp (SARuntime _)  = "<rt>"
+showStaticArgDisp (SAStatic _ tm) = show tm
+showStaticArgDisp (SACap tm _)   = show tm
 
 public export
 normaliseTypeTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
@@ -192,14 +193,18 @@ public export
 normaliseFullTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
 normaliseFullTerm tm = do
   defs <- get Ctxt
-  v <- nfOpts withAll defs Env.empty tm
+  tmR <- toResolvedNames tm
+  v <- nfOpts withAll defs Env.empty tmR
   quote (clearDefs defs) Env.empty v >>= toFullNames
 
 ||| Normalise a closed type term and unfold a stuck `Func` head when present.
 public export
 normaliseHead : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
 normaliseHead rawTy = do
-  ty0 <- normaliseTypeTerm rawTy
+  rawR <- case fst (unwindApp rawTy) of
+            Ref _ Func _ => toResolvedNames rawTy
+            _            => pure rawTy
+  ty0 <- normaliseTypeTerm rawR
   case fst (unwindApp ty0) of
     Ref _ Func _ => normaliseFullTerm ty0
     _            => pure ty0
@@ -289,9 +294,9 @@ checkPolymorphicGrowth fc nm sArgs stack =
     snocDepth _                                          = 0
 
     growthNote : List StaticArg -> String
-    growthNote []                = ""
-    growthNote (SAStatic tm :: rs) = if snocDepth tm > 0 then " (growing it by 1 each round)" else growthNote rs
-    growthNote (_ :: rs)         = growthNote rs
+    growthNote []                    = ""
+    growthNote (SAStatic _ tm :: rs) = if snocDepth tm > 0 then " (growing it by 1 each round)" else growthNote rs
+    growthNote (_ :: rs)             = growthNote rs
 
     checkStack : Nat -> List (Name, List (Nat, String)) -> List (Nat, String) -> Either FrontErr ()
     checkStack _ [] _ = Right ()
@@ -323,9 +328,12 @@ crashLoc st fc =
   if not (isUserFC st.userMods fc) then fcToLoc (fromMaybe fc st.userCallFc) else fcToLoc fc
 
 public export
-notePremiseFc : {auto ls : Ref LSt LowerState} -> Bool -> Bool -> FC -> Core ()
-notePremiseFc overwrite isRw fc = do
+notePremiseFc : {auto ls : Ref LSt LowerState} -> Bool -> Bool -> Bool -> FC -> Core ()
+notePremiseFc overwrite isRw finClosed fc = do
   st <- get LSt
   when (isUserFC st.userMods fc) $
     when (overwrite || isNothing st.premiseFc) $
-      put LSt ({ premiseFc := Just fc, premiseIsRw := st.premiseIsRw || isRw } st)
+      put LSt ({ premiseFc := Just fc
+               , premiseIsRw := st.premiseIsRw || isRw
+               , premiseFinClosed := st.premiseFinClosed || finClosed
+               } st)

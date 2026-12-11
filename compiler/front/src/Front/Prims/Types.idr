@@ -73,7 +73,7 @@ bufScalarTy BSDouble    = TF64
 ||| Built-in type names with special representations or refusals.
 public export
 data SpecialTyCon
-  = STUnit | STBool | STNat | STIO | STIORes | STArrayData | STMut
+  = STUnit | STBool | STNat | STFin | STIO | STIORes | STArrayData | STMut
   | STBuffer | STOSClock | STHandle | STRefuseFinalizer | STRefuseThread
 
 specialTyConTable : List (String, SpecialTyCon)
@@ -81,6 +81,7 @@ specialTyConTable =
   [ ("Builtin.Unit",               STUnit)
   , ("Prelude.Basics.Bool",        STBool)
   , ("Prelude.Types.Nat",          STNat)
+  , ("Data.Fin.Fin",               STFin)
   , ("PrimIO.IO",                  STIO)
   , ("PrimIO.IORes",               STIORes)
   , ("Data.IOArray.Prims.ArrayData", STArrayData)

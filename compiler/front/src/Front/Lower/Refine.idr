@@ -117,8 +117,15 @@ ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
           if pt == vt && length pArgs == length vArgs then goArgs pArgs vArgs else pure False
         (Ref _ (TyCon _) _, Bind _ _ (Lam {}) _) => pure False
         (Bind _ _ (Lam {}) _, Ref _ (TyCon _) _) => pure False
+        (Bind _ _ (Lam {}) pSc, Bind _ _ (Lam {}) vSc) =>
+          compatArg pSc (subst (Erased EmptyFC Placeholder) vSc)
+        (Ref _ (TyCon _) _, PrimVal _ _)         => pure False
+        (PrimVal _ _, Ref _ (TyCon _) _)         => pure False
         (Ref _ (TyCon _) _, Ref _ Func _)        => pure False
         (Ref _ Func _, Ref _ (TyCon _) _)        => pure False
+        (Ref _ Func pn, Ref _ Func vn)           => do
+          pFull <- toFullNames pn; vFull <- toFullNames vn
+          pure (pFull == vFull)
         (PrimVal _ c1, PrimVal _ c2)             => pure (c1 == c2)
         _                                        => pure True
 

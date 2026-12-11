@@ -70,15 +70,17 @@ isPrimScalarTy TBig       = True
 isPrimScalarTy TBool      = True
 isPrimScalarTy _          = False
 
-rewritePremiseFns : Maybe FC -> Bool -> List FnGraph -> List FnGraph
-rewritePremiseFns Nothing _ fns = fns
-rewritePremiseFns (Just pFc) isRw fns = map (patchFn (fcToLoc pFc)) fns
+rewritePremiseFns : Maybe FC -> Bool -> Bool -> List FnGraph -> List FnGraph
+rewritePremiseFns Nothing _ _ fns = fns
+rewritePremiseFns (Just pFc) isRw finClosed fns = map (patchFn (fcToLoc pFc)) fns
   where
     patchNode : Bool -> Loc -> UOpNode -> UOpNode
     patchNode isArr pLoc nd = case (nd.op, nd.arg) of
       (OpCrash, ArgCrash CrashPremiseFalse _) => { arg := ArgCrash CrashPremiseFalse pLoc } nd
       (OpGuard, ArgGuard GuardInBounds CrashIndexOutOfBounds _) =>
-        if isArr then { arg := ArgGuard GuardInBounds (if isRw then CrashPremiseFalse else CrashIndexOutOfBounds) pLoc } nd else nd
+        if isArr && (isRw || finClosed)
+          then { arg := ArgGuard GuardInBounds (if isRw then CrashPremiseFalse else CrashIndexOutOfBounds) pLoc } nd
+          else nd
       _ => nd
 
     patchFn : Loc -> FnGraph -> FnGraph
@@ -90,7 +92,7 @@ mutual
 
   ensureFn : FC -> Name -> List StaticArg -> LowerM FnInfo
   ensureFn fc fullN staticArgs = do
-    normStatics <- traverse (\case SAStatic tm => SAStatic <$> maskIndicesClosed False tm; other => pure other) staticArgs
+    normStatics <- traverse (\case SAStatic True tm => SAStatic True <$> maskIndicesClosed False tm; other => pure other) staticArgs
     defs <- get Ctxt
     Just gdef <- lookupCtxtExact fullN defs.gamma
       | Nothing => failE (refuse RefUnsupported fc ("undefined function " ++ show fullN)
@@ -259,7 +261,7 @@ lowerModule mainMod doVerify doTrace = do
     Just (mainName, mainDef) => do
       Right () <- auditBeforeLower mainMod mainName mainDef | Left err => failE err
       let buildMods = mapMaybe (\l => case l.foundIn of InBuild => Just l.ident; _ => Nothing) defs.allImported
-          st0 = MkLowerState buf 0 empty empty 0 empty empty 0 empty empty [] (mainMod :: buildMods) True "" Nothing empty empty Nothing False Nothing False doTrace
+          st0 = MkLowerState buf 0 empty empty 0 empty empty 0 empty empty [] (mainMod :: buildMods) True "" Nothing empty empty Nothing False Nothing False False doTrace
       ls <- newRef LSt st0
       bindL (ensureFn mainDef.location mainName []) $ \mainInfo => do
         when doTrace $ do
@@ -269,7 +271,7 @@ lowerModule mainMod doVerify doTrace = do
         bindL (buildEntryWrapper mainInfo) $ \entryFn => do
           stFin <- get LSt
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
-              allFns  = rewritePremiseFns stFin.premiseFc stFin.premiseIsRw (values stFin.fnGraphs ++ [entryFn])
+              allFns  = rewritePremiseFns stFin.premiseFc stFin.premiseIsRw stFin.premiseFinClosed (values stFin.fnGraphs ++ [entryFn])
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles mainDef.location stFin.sumInfos allFns of
             Left err => failE err

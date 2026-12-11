@@ -41,6 +41,9 @@ strNatArity NatEq    = 2
 strNatArity NatCmp   = 2
 strNatArity _        = 1
 
+public export
+data FinHook = FinId Nat Nat | FinShift | FinFromNat
+
 ||| Recognized runtime external primitives vs trust-gated and refused names.
 public export
 data ExternalHook
@@ -59,6 +62,7 @@ data ExternalHook
   | HookNewIORef | HookReadIORef | HookWriteIORef
   | HookBuf BufHook
   | HookStrNat StrNatHook
+  | HookFin FinHook
   | HookHandleNull | HookHandleNullTyped | HookHandleIdentityTyped | HookHandleGetString | HookHandleFree
   | HookUnsafePerformIO
   | HookAssert String
@@ -188,6 +192,11 @@ exactHookTable =
     , ("prim__integerToNat", HookStrNat NatFromBig), ("natToInteger", HookStrNat NatToBig)
     , ("plus", HookStrNat NatPlus), ("minus", HookStrNat NatMinus), ("mult", HookStrNat NatMult)
     , ("equalNat", HookStrNat NatEq), ("compareNat", HookStrNat NatCmp) ] ++
+  pref "Data.Fin."
+    [ ("finToNat", HookFin (FinId 2 1)), ("finToInteger", HookFin (FinId 2 1))
+    , ("weaken", HookFin (FinId 2 1)), ("weakenN", HookFin (FinId 3 2))
+    , ("last", HookFin (FinId 1 0)), ("shift", HookFin FinShift)
+    , ("natToFinLT", HookFin FinFromNat), ("natToFinLt", HookFin FinFromNat) ] ++
   [ ("PrimIO.prim__nullAnyPtr", HookHandleNull), ("PrimIO.prim__nullPtr", HookHandleNullTyped)
   , ("PrimIO.prim__forgetPtr", HookHandleIdentityTyped), ("PrimIO.prim__castPtr", HookHandleIdentityTyped)
   , ("Prelude.IO.prim__getString", HookHandleGetString), ("System.FFI.prim__free", HookHandleFree)

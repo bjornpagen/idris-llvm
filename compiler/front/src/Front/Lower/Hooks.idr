@@ -3,6 +3,7 @@
 ||| External runtime hook dispatch (refusals, clocks, IOArray, IORef, handles, buffers, strings, Nat).
 module Front.Lower.Hooks
 
+import Core.Context
 import Core.Core
 import Core.FC
 import Core.Name
@@ -11,6 +12,7 @@ import Data.List
 import Data.Maybe
 import Front.Builder
 import Front.Diag
+import Front.Lower.Audit
 import Front.Lower.Env
 import public Front.Lower.Hooks.Util
 import Front.Lower.Hooks.Buffer
@@ -187,11 +189,13 @@ lowerExternalHook cb fc HookHandleNull fullN (hTm :: _) lenv _ b0 =
   bindL (cb.cbLowerExpr fc lenv hTm i64Ty b0) $ \(hU, b1) => ok (emitIsNullHandle hU b1)
 lowerExternalHook cb fc HookHandleNull fullN [] lenv expTy b0 = etaHook cb fc fullN 1 [] lenv expTy b0
 lowerExternalHook cb fc HookHandleNullTyped fullN args lenv expTy b0 =
-  case reverse args of
+  if length args < 2 then etaHook cb fc fullN 2 args lenv expTy b0
+  else case reverse args of
     (hTm :: _) => bindL (cb.cbLowerExpr fc lenv hTm i64Ty b0) $ \(hU, b1) => ok (emitIsNullHandle hU b1)
     []         => etaHook cb fc fullN 2 [] lenv expTy b0
-lowerExternalHook cb fc HookHandleIdentityTyped _ args lenv _ b0 =
-  case reverse args of
+lowerExternalHook cb fc HookHandleIdentityTyped fullN args lenv expTy b0 =
+  if length args < 2 then etaHook cb fc fullN 2 args lenv expTy b0
+  else case reverse args of
     (hTm :: _) => cb.cbLowerExpr fc lenv hTm i64Ty b0
     []         => ok (emitConst (CBits W64 Signed (-1)) b0)
 lowerExternalHook cb fc HookHandleGetString fullN (hTm :: _) lenv _ b0 =
@@ -207,5 +211,27 @@ lowerExternalHook cb fc (HookStrNat sh) fullN args lenv expTy b0 =
   let ar = strNatArity sh in
   if length args < ar then etaHook cb fc fullN ar args lenv expTy b0
   else lowerStrNatHook cb fc sh args lenv expTy b0
+lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 = case fh of
+  FinId ar idx =>
+    if length args < ar then etaHook cb fc fullN ar args lenv expTy b0
+    else case getAt idx args of
+           Just xTm => cb.cbLowerExpr fc lenv xTm TBig b0
+           Nothing  => failE (refuse RefPrimitive fc (show fullN ++ " missing Fin argument") "check arguments")
+  FinShift =>
+    if length args < 3 then etaHook cb fc fullN 3 args lenv expTy b0
+    else case args of
+           (_ :: mTm :: fTm :: _) =>
+             bindL (cb.cbLowerExpr fc lenv mTm TBig b0) $ \(mU, b1) =>
+             bindL (cb.cbLowerExpr fc lenv fTm TBig b1) $ \(fU, b2) => ok (emitCoreExt symBigAdd [mU, fU] b2)
+           _ => failE (refuse RefPrimitive fc "Data.Fin.shift expects Nat and Fin" "check arguments")
+  FinFromNat =>
+    if length args < 3 then etaHook cb fc fullN 3 args lenv expTy b0
+    else do
+      defs <- get Ctxt
+      whenJust !(lookupCtxtExact fullN defs.gamma) $ \gdef =>
+        checkUntrustedPremise (show fullN) fc gdef (take 3 args) lenv
+      case args of
+        (xTm :: _) => cb.cbLowerExpr fc lenv xTm TBig b0
+        []         => failE (refuse RefPrimitive fc (show fullN ++ " missing Nat argument") "check arguments")
 lowerExternalHook _ fc _ fullN _ _ _ _ =
   failE (refuse RefPrimitive fc (show fullN ++ " received unexpected arity") "check primitive arguments")

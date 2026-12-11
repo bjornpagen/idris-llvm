@@ -179,6 +179,7 @@ constDataCon "Builtin.MkUnit"       = Just (CUnit, TUnit)
 constDataCon "Prelude.Basics.False" = Just (CBool False, TBool)
 constDataCon "Prelude.Basics.True"  = Just (CBool True, TBool)
 constDataCon "Prelude.Types.Z"      = Just (CBig 0, TBig)
+constDataCon "Data.Fin.FZ"          = Just (CBig 0, TBig)
 constDataCon _                      = Nothing
 
 public export
@@ -196,6 +197,12 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
               (res, b3) = emitCoreExt symBigAdd [nU, one] b2
           in coerceUnionVal fc res TBig expTy b3
       ("Prelude.Types.S", _) => etaLower
+      ("Data.Fin.FS", [_, nTm]) =>
+        bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(nU, b1) =>
+          let (one, b2) = emitConst (CBig 1) b1
+              (res, b3) = emitCoreExt symBigAdd [nU, one] b2
+          in coerceUnionVal fc res TBig expTy b3
+      ("Data.Fin.FS", _) => etaLower
       ("PrimIO.MkIORes", [_, valTm, _]) => cb.cbLowerExpr fc lenv valTm expTy b0
       ("PrimIO.MkIORes", _) => etaLower
       ("PrimIO.MkIO", [_, fnTm]) => cb.cbLowerExpr fc lenv fnTm expTy b0

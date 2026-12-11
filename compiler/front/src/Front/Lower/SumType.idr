@@ -324,6 +324,7 @@ mutual
             Just STUnit      => ok TUnit
             Just STBool      => ok TBool
             Just STNat       => ok TBig
+            Just STFin       => ok TBig
             Just STIORes     => headArg id
             Just STIO        => bindL (headArg id) $ \rTy => map TClosure <$> ensureClosId [TUnit] rTy
             Just STArrayData => headArg TIOArray

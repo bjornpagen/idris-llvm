@@ -159,7 +159,9 @@ mutual
   lowerExpr cb fc lenv (Bind _ x (PLet _ rig v t) sc) e b  = lowerLet cb fc lenv x rig v t sc e b
   lowerExpr cb fc lenv (TDelay _ _ tyTm argTm) expTy b0    = lowerMemoDelay cb fc lenv tyTm argTm expTy b0
   lowerExpr cb fc lenv (TForce _ _ inner) expTy b0 =
-    bindL (lowerExpr cb fc lenv inner (TMemo expTy) b0) $ \(tUid, b1) => ok (emitMemoForceStmt MemoShared expTy tUid b1)
+    bindL (lowerExpr cb fc lenv inner (TMemo expTy) b0) $ \(tUid, b1) =>
+      let resTy = case tyOfNode b1 tUid of Just (TMemo innerTy) => innerTy; _ => expTy
+      in ok (emitMemoForceStmt MemoShared resTy tUid b1)
   lowerExpr cb fc lenv (As _ _ _ pat) expTy b0             = lowerExpr cb fc lenv pat expTy b0
   lowerExpr cb fc lenv (Erased _ (Dotted t)) expTy b0      = lowerExpr cb fc lenv t expTy b0
   lowerExpr _ _ _ (Erased _ Placeholder) _ b0              = ok (emitConst CUnit b0)
