@@ -271,7 +271,7 @@ PerceusScope analyzePerceusScope(const UIRModule &mod, const FnGraph &fg, Region
           firstCon < rn->stmts.size()
               ? (usedAtOrAfter(firstCon, fid) && !usedAtOrAfter(firstCon, cid))
               : (firstCall < rn->stmts.size() && usedAtOrAfter(firstCall + 1u, fid) &&
-                 !usedAtOrAfter(firstCall, cid));
+                 !usedAtOrAfter(firstCall + 1u, cid));
       if (promote) {
         sc.promotedFieldOwned[fid] = 1u;
         sc.ownKind[fid] = ValOwnKind::Owned;

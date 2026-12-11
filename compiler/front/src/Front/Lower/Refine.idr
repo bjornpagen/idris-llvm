@@ -95,7 +95,7 @@ emitUnmatchedCrash fc b = do
 ||| Check whether a constructor's return-type indices are compatible with a closed scrutinee type.
 public export
 ctorIndexCompat : {auto c : Ref Ctxt Defs} -> ClosedTerm -> ClosedTerm -> Core Bool
-ctorIndexCompat cTy closedScrut = peelAndGo cTy (snd (unwindApp closedScrut))
+ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
   where
     normClosed : ClosedTerm -> Core ClosedTerm
     normClosed t = case fst (unwindApp t) of Ref _ Func _ => normaliseFullTerm t; _ => pure t
@@ -122,9 +122,15 @@ ctorIndexCompat cTy closedScrut = peelAndGo cTy (snd (unwindApp closedScrut))
     goArgs (p :: ps) (v :: vs) = do ok1 <- compatArg p v; if ok1 then goArgs ps vs else pure False
     goArgs _ _                 = pure True
 
-    peelAndGo : {0 vs : Scope} -> Term vs -> List ClosedTerm -> Core Bool
-    peelAndGo (Bind _ _ (Pi {}) sc) vs = peelAndGo sc vs
-    peelAndGo tm vs                    = goArgs (snd (unwindApp tm)) vs
+    peelAndGo : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core Bool
+    peelAndGo (Bind _ _ (Pi {}) sc) scrut = peelAndGo sc scrut
+    peelAndGo tm scrut =
+      let (ch, cArgs) = unwindApp tm
+          (sh, sArgs) = unwindApp scrut
+      in case (ch, sh) of
+           (Ref _ (TyCon _) cn, Ref _ (TyCon _) sn) =>
+             if cn == sn && length cArgs == length sArgs then goArgs cArgs sArgs else pure True
+           _ => pure True
 
 ||| Refine lexical environment and constructor fields for a matched GADT constructor branch.
 ||| Returns `Nothing` when the constructor's index pattern conflicts with the scrutinee type.
@@ -138,7 +144,7 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
   let rawScrut = substStaticEnv lenv scrutTyTerm
   closedScrut0 <- normaliseTypeTerm rawScrut
-  True <- ctorIndexCompat cTy rawScrut | False => pure Nothing
+  True <- ctorIndexCompat cTy closedScrut0 | False => pure Nothing
   let stBinds = collectCtorStaticBinds cTy closedScrut0 ++ collectCtorStaticBinds cTy rawScrut
   let fillStatic : Nat -> List LocalVal -> List LocalVal
       fillStatic _ []              = []

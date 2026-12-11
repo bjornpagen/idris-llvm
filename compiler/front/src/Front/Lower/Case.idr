@@ -140,16 +140,28 @@ mutual
       (ConCase cn _ cargs sc :: _) => do
         fullC <- toFullNames cn
         case show fullC of
-          "PrimIO.MkIORes" =>
+          "PrimIO.MkIORes" => do
+            aVal <- case cargs of
+                      [_, _, _] => do
+                        nt <- normaliseHead (substStaticEnv lenv scrutTyTerm)
+                        pure $ case snd (unwindApp nt) of (aTm :: _) => VStatic aTm; [] => VErased
+                      _ => pure VErased
             let vals = case cargs of
-                         [_, _, _] => [VErased, vRt scrutUid scrutTy, VErased]
+                         [_, _, _] => [aVal, vRt scrutUid scrutTy, VErased]
                          [_, _]    => [vRt scrutUid scrutTy, VErased]
                          [_]       => [vRt scrutUid scrutTy]
                          _         => replicate (length cargs) VErased
-            in lowerTree cb fc trusted leaf (prependLocals cargs vals lenv) sc tgt b0
-          "PrimIO.MkIO" =>
-            let vals = replicate (minus (length cargs) 1) VErased ++ [vRt scrutUid scrutTy]
-            in lowerTree cb fc trusted leaf (prependLocals cargs vals lenv) sc tgt b0
+            lowerTree cb fc trusted leaf (prependLocals cargs vals lenv) sc tgt b0
+          "PrimIO.MkIO" => do
+            aVal <- case cargs of
+                      [_, _] => do
+                        nt <- normaliseHead (substStaticEnv lenv scrutTyTerm)
+                        pure $ case snd (unwindApp nt) of (aTm :: _) => VStatic aTm; [] => VErased
+                      _ => pure VErased
+            let vals = case cargs of
+                         [_, _] => [aVal, vRt scrutUid scrutTy]
+                         _      => replicate (minus (length cargs) 1) VErased ++ [vRt scrutUid scrutTy]
+            lowerTree cb fc trusted leaf (prependLocals cargs vals lenv) sc tgt b0
           _ => dispatchByTy
       _ => dispatchByTy
     where
