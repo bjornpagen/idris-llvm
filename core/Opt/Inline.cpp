@@ -21,8 +21,13 @@ bool isBlockOp(Op op) {
 
 struct FnInlineInfo {
   bool hasSingleUseBlock = false, isLeafTiny1Rgn = false, isLeafTinySwitch = false,
-       isParam0TagSwitch = false, isSingleUse1Rgn = false, isConDispatch = false;
+       isParam0TagSwitch = false, isSingleUse1Rgn = false, isTinyLam1Rgn = false, isConDispatch = false;
 };
+
+bool isHelperName(std::string_view n) {
+  return n.starts_with("__idris_lam_") || n.find("_case_block_in_") != std::string_view::npos ||
+         n.find("_with_block_in_") != std::string_view::npos;
+}
 
 FnInlineInfo classifyFn(const FnGraph &fg) {
   FnInlineInfo info;
@@ -34,12 +39,16 @@ FnInlineInfo classifyFn(const FnGraph &fg) {
     if (isBlockOp(nd.op) || nd.op == Op::Call || nd.op == Op::TailCall || nd.op == Op::Guard ||
         (nd.op == Op::Crash && static_cast<CrashCause>(nd.arg.sub2) != CrashCause::PremiseFalse)) leafOk = false;
   }
+  for (const FnParam &p : fg.params) if (p.mode == OwnershipMode::Unique) info.hasSingleUseBlock = true;
   const RegionNode &root = fg.regions[fg.root];
   const bool ret1 = root.term < fg.nodes.size() && fg.nodes[root.term].op == Op::Return && fg.nodes[root.term].src.size() == 1u;
   const bool tail1 = root.term < fg.nodes.size() && fg.nodes[root.term].op == Op::TailCall && fg.nodes[root.term].arg.tag == ArgTag::Call;
   const bool retCon = ret1 && fg.nodes[root.term].src[0] < fg.nodes.size() && fg.nodes[fg.nodes[root.term].src[0]].op == Op::Con;
   info.isLeafTiny1Rgn = leafOk && fg.regions.size() == 1u && root.stmts.size() <= (retCon ? 48u : 24u) && fg.nodes.size() <= 80u && ret1;
-  info.isSingleUse1Rgn = !info.hasSingleUseBlock && !anyBlock && fg.regions.size() == 1u && (ret1 || tail1);
+  info.isSingleUse1Rgn = !info.hasSingleUseBlock && !anyBlock && fg.regions.size() == 1u && (ret1 || tail1) &&
+                         (leafOk || isHelperName(fg.fnName));
+  info.isTinyLam1Rgn = !info.hasSingleUseBlock && !anyBlock && fg.regions.size() == 1u && ret1 &&
+                       fg.fnName.starts_with("__idris_lam_") && root.stmts.size() <= 4u;
   if (leafOk && fg.regions.size() >= 2u && fg.regions.size() <= 4u && fg.nodes.size() <= 32u) {
     info.isLeafTinySwitch = true;
     for (size_t i = 0; i < fg.regions.size(); ++i) if (i != fg.root && !fg.regions[i].params.empty()) info.isLeafTinySwitch = false;
@@ -369,7 +378,7 @@ void inlineSingleUseTailCalls(UIRModule &mod) {
         if (!calOpt) continue;
         const size_t calleeIdx = *calOpt;
         const bool singleUse = (callCount[calleeIdx] == 1u && !info[calleeIdx].hasSingleUseBlock);
-        if (singleUse || info[calleeIdx].isLeafTiny1Rgn || info[calleeIdx].isLeafTinySwitch) {
+        if (singleUse || info[calleeIdx].isLeafTiny1Rgn || info[calleeIdx].isLeafTinySwitch || info[calleeIdx].isTinyLam1Rgn) {
           const std::vector<UOpId> args = caller.nodes[tid].src;
           spliceSubgraph(caller, mod.fns[calleeIdx], curR, mod.fns[calleeIdx].root, args, kNoSubst, false, 0u, fnByName, callCount, false);
           if (singleUse) { dead[calleeIdx] = 1; callCount[calleeIdx] = 0; mod.fns[calleeIdx].nodes.clear(); mod.fns[calleeIdx].regions.clear(); anyRemoved = true; }
