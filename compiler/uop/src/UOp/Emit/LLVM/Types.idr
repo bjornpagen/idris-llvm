@@ -1,15 +1,15 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Core LLVM 24 text-IR emitter types, typed LLVM IR types/values,
-||| dense integer-indexed basic-block/PHI function buffer with typed CFG
-||| dead-block pruning, unified module state, and total `EmitM`.
+||| Core LLVM 24 text-IR emitter types, zero-alloc typed LLVM IR types/values,
+||| flat O(1) `Linear.ST` basic-block/PHI function buffer with `STWorklist`
+||| dead-block pruning, and split `ModCtx` / `EmitCtx` / `FnCtx` emission contexts.
 module UOp.Emit.LLVM.Types
 
 import Data.Bits
 import Data.List
 import Data.Maybe
-import Data.SnocList
 import Data.String
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Driver
@@ -18,8 +18,11 @@ import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
+import UOp.Pass.Borrow
 import UOp.Pass.Layout
+import UOp.Pass.STTables
 
+%hide Prelude.(>>)
 %default total
 
 -- 1. Emit Options & Canonical Node Flags
@@ -65,11 +68,29 @@ mutual
   showLlvmTyList [x]       = showLlvmTy x
   showLlvmTyList (x :: xs) = showLlvmTy x ++ ", " ++ showLlvmTyList xs
 
+mutual
+  eqLlvmTy : LlvmTy -> LlvmTy -> Bool
+  eqLlvmTy LVoid           LVoid           = True
+  eqLlvmTy LPtr            LPtr            = True
+  eqLlvmTy (LInt a)        (LInt b)        = a == b
+  eqLlvmTy LF16            LF16            = True
+  eqLlvmTy LBF16           LBF16           = True
+  eqLlvmTy LF32            LF32            = True
+  eqLlvmTy LF64            LF64            = True
+  eqLlvmTy (LArray n1 e1)  (LArray n2 e2)  = n1 == n2 && eqLlvmTy e1 e2
+  eqLlvmTy (LStruct p1 f1) (LStruct p2 f2) = p1 == p2 && eqLlvmTyList f1 f2
+  eqLlvmTy _               _               = False
+
+  eqLlvmTyList : List LlvmTy -> List LlvmTy -> Bool
+  eqLlvmTyList []        []        = True
+  eqLlvmTyList (x :: xs) (y :: ys) = eqLlvmTy x y && eqLlvmTyList xs ys
+  eqLlvmTyList _         _         = False
+
 public export
 Show LlvmTy where show = showLlvmTy
 
 public export
-Eq LlvmTy where a == b = showLlvmTy a == showLlvmTy b
+Eq LlvmTy where (==) = eqLlvmTy
 
 public export lVoid, lPtr, lI1, lI8, lI16, lI32, lI64, lF16, lBF16, lF32, lF64, lHeaderTy, lBuilderTy : LlvmTy
 lVoid = LVoid; lPtr = LPtr; lI1 = LInt 1; lI8 = LInt 8; lI16 = LInt 16; lI32 = LInt 32; lI64 = LInt 64
@@ -179,6 +200,17 @@ public export
 asConstInt : LlvmVal -> Maybe Integer
 asConstInt v = case v.kind of VKConstInt n => Just n; _ => Nothing
 
+||| Linear O(total bytes) string join via `fastConcat` (avoids quadratic `joinBy`).
+public export
+fastJoinBy : String -> List String -> String
+fastJoinBy _   []        = ""
+fastJoinBy _   [x]       = x
+fastJoinBy sep (x :: xs) = fastConcat (x :: go xs)
+  where
+    go : List String -> List String
+    go []        = []
+    go (y :: ys) = sep :: y :: go ys
+
 public export
 hexNibble : Bits8 -> Char
 hexNibble n = if n < 10 then chr (ord '0' + cast n) else chr (ord 'A' + cast (n - 10))
@@ -219,7 +251,7 @@ public export
 llvmLocalRef : String -> String
 llvmLocalRef s = "%" ++ llvmIdent s
 
--- 3. Conventions, Runtime Declarations, Typed Blocks/PHIs & Unified State
+-- 3. Conventions, Extern Declarations & Function Signature Summary
 
 public export data ReturnMode = RMFnReturn | RMInlineExit
 public export data CallConv   = CCC | CCTail
@@ -231,6 +263,20 @@ Eq ReturnMode where
   RMFnReturn   == RMFnReturn   = True
   RMInlineExit == RMInlineExit = True
   _            == _            = False
+
+public export
+Eq CallConv where
+  CCC    == CCC    = True
+  CCTail == CCTail = True
+  _      == _      = False
+
+public export
+Eq LlvmMemEff where
+  EffDefault    == EffDefault    = True
+  EffNone       == EffNone       = True
+  EffReadOnly   == EffReadOnly   = True
+  EffArgMemRead == EffArgMemRead = True
+  _             == _             = False
 
 public export
 showCC : CallConv -> String
@@ -245,12 +291,6 @@ showMemEff EffReadOnly   = "memory(read)"
 showMemEff EffArgMemRead = "memory(argmem: read)"
 
 public export
-Eq CallConv where a == b = showCC a == showCC b
-
-public export
-Eq LlvmMemEff where a == b = showMemEff a == showMemEff b
-
-public export
 record ExternDecl where
   constructor MkExternDecl
   name, retAttrs, fnAttrs : String
@@ -260,431 +300,614 @@ record ExternDecl where
   cc       : CallConv
 
 public export
-record RuntimeDecls where
-  constructor MkRuntimeDecls
-  byName : StrMap ExternDecl
-  order  : SnocList String
-
-public export
 formatExternDecl : Maybe Nat -> ExternDecl -> String
 formatExternDecl mGrp d =
   let dso = if d.dsoLocal then "dso_local " else ""
       ra  = if d.retAttrs == "" then "" else d.retAttrs ++ " "
-      ps  = joinBy ", " (map (\(t, a) => if a == "" then showLlvmTy t else showLlvmTy t ++ " " ++ a) d.params)
+      ps  = fastJoinBy ", " (map (\(t, a) => if a == "" then showLlvmTy t else showLlvmTy t ++ " " ++ a) d.params)
       ga  = maybe "" (\g => " #" ++ show g) mGrp
   in "declare " ++ dso ++ showCC d.cc ++ ra ++ showLlvmTy d.retTy ++ " " ++ llvmGlobalRef d.name ++ "(" ++ ps ++ ")" ++ ga
+
+||| Unified per-function call signature computed once at module entry.
+public export
+record FnEmitSig where
+  constructor MkFnEmitSig
+  name      : String
+  globalRef : String
+  cc        : CallConv
+  retTy     : LlvmTy
+
+-- 4. Flat Linear.ST Basic Block, PHI, and Function IR Buffer
 
 public export BlockId, PhiId : Type
 BlockId = Nat
 PhiId   = Nat
 
+||| Terminator line paired with its typed CFG successors: an unterminated block
+||| cannot carry stray successor edges.
 public export
-record PhiNode where
-  constructor MkPhiNode
+record BlockTerm where
+  constructor MkBlockTerm
+  line  : String
+  succs : List BlockId
+
+public export
+record STPhi (0 s : Type) where
+  constructor MkSTPhi
   reg      : String
   ty       : LlvmTy
-  incoming : SnocList (String, BlockId)
+  incoming : STVec s (String, BlockId)
 
 public export
-record BasicBlock where
-  constructor MkBasicBlock
-  bbId   : BlockId
-  label  : String
-  phiIds : SnocList PhiId
-  insts  : SnocList String
-  term   : Maybe String
-  succs  : List BlockId
+record STBlock (0 s : Type) where
+  constructor MkSTBlock
+  bbId     : BlockId
+  label    : String
+  labelRef : String
+  phiIds   : STVec s PhiId
+  insts    : STVec s String
+  termRef  : STRef s (Maybe BlockTerm)
 
+||| Dense O(1) mutable function IR buffer: `blocks[bid]` IS block `bid` in
+||| exact creation order, `phis[pid]` IS PHI `pid`, and `curBlockRef` points
+||| directly to the active block (invalid current block is unrepresentable).
 public export
-record FnBuf where
-  constructor MkFnBuf
+record STFnBuf (0 s : Type) where
+  constructor MkSTFnBuf
   header       : String
-  nextBlock    : Nat
-  nextPhi      : Nat
-  nextReg      : Nat
-  curBlock     : BlockId
-  blocks       : NatMap BasicBlock
-  blockOrder   : SnocList BlockId
-  phis         : NatMap PhiNode
-  entryAllocas : SnocList String
+  nextRegRef   : STRef s Nat
+  curBlockRef  : STRef s (STBlock s)
+  blocks       : STVec s (STBlock s)
+  phis         : STVec s (STPhi s)
+  entryAllocas : STVec s String
 
 public export
-initFnBuf : String -> FnBuf
-initFnBuf hdr =
-  MkFnBuf hdr 1 0 0 0
-    (nmInsert 0 (MkBasicBlock 0 "entry" [<] [<] Nothing []) nmEmpty)
-    [< 0] nmEmpty [<]
+forEachVecST : STVec s a -> (a -> ST s ()) -> ST s ()
+forEachVecST v f = do
+  n <- lenSTVec v
+  forRangeST 0 n (\i => do mx <- readSTVec v i; whenJustST mx f)
 
 public export
-record FnState where
-  constructor MkFnState
+mapListST : (a -> ST s b) -> List a -> ST s (List b)
+mapListST _ [] = pure []
+mapListST f xs = do
+  acc <- newSTRef (the (List b) [])
+  forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
+  rev <- readSTRef acc
+  pure (reverse rev)
+
+newSTBlock : BlockId -> String -> ST s (STBlock s)
+newSTBlock bid lbl = do
+  ps <- newSTVec 4
+  is <- newSTVec 8
+  tr <- newSTRef (the (Maybe BlockTerm) Nothing)
+  pure (MkSTBlock bid lbl ("%" ++ lbl) ps is tr)
+
+public export
+newSTFnBuf : String -> ST s (STFnBuf s)
+newSTFnBuf hdr = do
+  nr <- newSTRef (the Nat 0)
+  bb0 <- newSTBlock 0 "entry"
+  cb <- newSTRef bb0
+  bs <- newSTVec 8
+  _ <- pushSTVec bs bb0
+  ps <- newSTVec 8
+  as <- newSTVec 4
+  pure (MkSTFnBuf hdr nr cb bs ps as)
+
+||| Reusable per-function scratch tables allocated once per module and cleared
+||| in O(high-water mark) between top-level functions (zero per-fn table churn).
+public export
+record FnScratch (0 s : Type) where
+  constructor MkFnScratch
+  nodeMap      : STNatMap s UOpNode
+  rgnMap       : STNatMap s RegionNode
+  stmtBitsRef  : STRef s (STBitSet s)
+  pureByRegion : STNatMap s (List UOpId)
+  vals         : STNatMap s LlvmVal
+  valTrail     : STVec s (UOpId, Maybe LlvmVal)
+  scopeDepth   : STRef s Nat
+  rgnEntryBB   : STNatMap s BlockId
+  rgnPhis      : STNatMap s (List PhiId)
+  bfsChildMap  : STNatMap s (List RegionId)
+  bfsQueue     : STVec s RegionId
+  renderLines  : STVec s String
+  renderIncBuf : STVec s String
+
+newFnScratch : ST s (FnScratch s)
+newFnScratch = do
+  nm <- newSTNatMap 64
+  rm <- newSTNatMap 32
+  sb <- newSTBitSet 64
+  sbRef <- newSTRef sb
+  pr <- newSTNatMap 32
+  vs <- newSTNatMap 64
+  vt <- newSTVec 16
+  sd <- newSTRef (the Nat 0)
+  rb <- newSTNatMap 32
+  rp <- newSTNatMap 32
+  bc <- newSTNatMap 32
+  bq <- newSTVec 32
+  rl <- newSTVec 64
+  ri <- newSTVec 8
+  pure (MkFnScratch nm rm sbRef pr vs vt sd rb rp bc bq rl ri)
+
+||| O(V + E) dead-block pruning via `STWorklist s VisitOnce` + `STBitSet` and
+||| linear single-pass LLVM text rendering via `fastUnlines`.
+public export
+renderFnBufST : FnScratch s -> STFnBuf s -> ST s String
+renderFnBufST sc fb = do
+  nBlocks <- lenSTVec fb.blocks
+  let outLines = sc.renderLines
+      incBuf   = sc.renderIncBuf
+  clearSTVec outLines
+  _ <- pushSTVec outLines fb.header
+  ifST (nBlocks <= 1)
+    (do mbb <- readSTVec fb.blocks 0
+        whenJustST mbb (\bb => do
+          _ <- pushSTVec outLines (bb.label ++ ":")
+          forEachVecST bb.phiIds (\pid => do
+            mpn <- readSTVec fb.phis pid
+            whenJustST mpn (\pn => do
+              clearSTVec incBuf
+              forEachVecST pn.incoming (\(vStr, predId) =>
+                whenST (predId == 0) (do _ <- pushSTVec incBuf ("[ " ++ vStr ++ ", %entry ]"); pure ()))
+              pairs <- toListSTVec incBuf
+              let rhs = case pairs of [] => "[ poison, %entry ]"; xs => fastJoinBy ", " xs
+              _ <- pushSTVec outLines ("  " ++ pn.reg ++ " = phi " ++ showLlvmTy pn.ty ++ " " ++ rhs)
+              pure ()))
+          forEachVecST fb.entryAllocas (\al => do _ <- pushSTVec outLines al; pure ())
+          forEachVecST bb.insts (\inst => do _ <- pushSTVec outLines inst; pure ())
+          mt <- readSTRef bb.termRef
+          _ <- pushSTVec outLines (maybe "  unreachable" (.line) mt)
+          pure ()))
+    (do wl <- newVisitWorklist nBlocks
+        _ <- pushWorklist wl 0
+        drainVisitOnce wl (\bid => do
+          mbb <- readSTVec fb.blocks bid
+          whenJustST mbb (\bb => do
+            mt <- readSTRef bb.termRef
+            whenJustST mt (\tm => pushAllWorklist wl tm.succs)))
+        let reach = visitedSet wl
+        forRangeST 0 nBlocks (\bid => do
+          live <- testBitST reach bid
+          whenST live $ do
+            mbb <- readSTVec fb.blocks bid
+            whenJustST mbb (\bb => do
+              _ <- pushSTVec outLines (bb.label ++ ":")
+              forEachVecST bb.phiIds (\pid => do
+                mpn <- readSTVec fb.phis pid
+                whenJustST mpn (\pn => do
+                  clearSTVec incBuf
+                  forEachVecST pn.incoming (\(vStr, predId) => do
+                    pl <- testBitST reach predId
+                    whenST pl $ do
+                      mpb <- readSTVec fb.blocks predId
+                      let plbl = maybe "%entry" (.labelRef) mpb
+                      _ <- pushSTVec incBuf ("[ " ++ vStr ++ ", " ++ plbl ++ " ]")
+                      pure ())
+                  pairs <- toListSTVec incBuf
+                  let rhs = case pairs of
+                              [] => "[ poison, %entry ]"
+                              xs => fastJoinBy ", " xs
+                  _ <- pushSTVec outLines ("  " ++ pn.reg ++ " = phi " ++ showLlvmTy pn.ty ++ " " ++ rhs)
+                  pure ()))
+              whenST (bid == 0) $
+                forEachVecST fb.entryAllocas (\al => do _ <- pushSTVec outLines al; pure ())
+              forEachVecST bb.insts (\inst => do _ <- pushSTVec outLines inst; pure ())
+              mt <- readSTRef bb.termRef
+              _ <- pushSTVec outLines (maybe "  unreachable" (.line) mt)
+              pure ())))
+  _ <- pushSTVec outLines "}"
+  lines <- toListSTVec outLines
+  pure (fastUnlines lines)
+
+-- 5. Module, Function-Builder, and Per-Function Lowering Contexts (`ModCtx`, `EmitCtx`, `FnCtx`)
+
+||| Module-scoped mutable LLVM emission context (allocated once per module, never copied).
+public export
+record ModCtx (0 s : Type) where
+  constructor MkModCtx
+  uir                 : UIRModule
+  layouts             : LayoutTable
+  opts                : LlvmEmitOptions
+  sumTbl              : STNatMap s SumLayoutInfo
+  sumCap              : Nat
+  fnSigsByIdx         : STVec s FnEmitSig
+  fnSigByName         : StrMap FnEmitSig
+  externSeenRef       : STRef s (StrMap ())
+  externDecls         : STVec s String
+  globals             : STVec s String
+  helperFns           : STVec s String
+  emittedFns          : STVec s String
+  nvptxKernels        : STVec s String
+  strPoolRef          : STRef s (StrMap String)
+  textPoolRef         : STRef s (StrMap String)
+  atomPool            : STNatMap s (STNatMap s String)
+  sumReleaseDone      : STBitSet s
+  sumReleaseChildDone : STBitSet s
+  sumSccStepDone      : STBitSet s
+  sumSccGroup         : STNatMap s Nat
+  sccPopDoneRef       : STRef s Bool
+  memoTrackDoneRef    : STRef s Bool
+  memoUntrackDoneRef  : STRef s Bool
+  liveMemoHeadRef     : STRef s Bool
+  cafGlobals          : STVec s (String, String)
+  mdPoolRef           : STRef s (StrMap Nat)
+  mdList              : STVec s String
+  attrGroupMapRef     : STRef s (StrMap Nat)
+  attrGroupList       : STVec s String
+  uniqueCounterRef    : STRef s Nat
+  errRef              : STRef s (Maybe String)
+  scratch             : FnScratch s
+
+||| Active-function builder context: pairs module state with a live `STFnBuf`
+||| so emitting into a missing function is unrepresentable by type.
+public export
+record EmitCtx (0 s : Type) where
+  constructor MkEmitCtx
+  mod : ModCtx s
+  fb  : STFnBuf s
+
+||| Per-function UOp lowering context with flat O(1) tables and an undo trail
+||| that isolates inline loop/update sub-region SSA bindings with zero top-level cost.
+public export
+record FnCtx (0 s : Type) where
+  constructor MkFnCtx
+  emit         : EmitCtx s
   fg           : FnGraph
-  fnName       : String
   fnCC         : CallConv
   fnRetTy      : LlvmTy
-  nodeMap      : NatMap UOpNode
-  rgnMap       : NatMap RegionNode
-  vals         : NatMap LlvmVal
-  rgnEntryBB   : NatMap BlockId
-  rgnPhis      : NatMap (List PhiId)
-  pureByRegion : NatMap (List UOpId)
-  stmtNodes    : NatSet
+  nodeCap      : Nat
+  rgnCap       : Nat
+  nodeMap      : STNatMap s UOpNode
+  rgnMap       : STNatMap s RegionNode
+  pureByRegion : STNatMap s (List UOpId)
+  vals         : STNatMap s LlvmVal
+  valTrail     : STVec s (UOpId, Maybe LlvmVal)
+  scopeDepth   : STRef s Nat
+  rgnEntryBB   : STNatMap s BlockId
+  rgnPhis      : STNatMap s (List PhiId)
+
+buildFnSigsST : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (STVec s FnEmitSig, StrMap FnEmitSig)
+buildFnSigsST uir lays opts = do
+  let nFns = length uir.fns
+  sigsVec <- newSTVec nFns
+  ifST opts.emitNvptxIr
+    (do sigMapRef <- newSTRef (the (StrMap FnEmitSig) smEmpty)
+        forEachST uir.fns (\fg => do
+          let sig = MkFnEmitSig fg.fnName (llvmGlobalRef fg.fnName) CCC (llvmTy lays fg.retTy)
+          _ <- pushSTVec sigsVec sig
+          modifySTRef sigMapRef (smInsert fg.fnName sig))
+        sm <- readSTRef sigMapRef
+        pure (sigsVec, sm))
+    (do retByIdx <- newSTVec nFns
+        nameIdxRef <- newSTRef (the (StrMap Nat) smEmpty)
+        idxRef <- newSTRef (the Nat 0)
+        forEachST uir.fns (\fg => do
+          i <- readSTRef idxRef
+          writeSTRef idxRef (S i)
+          _ <- pushSTVec retByIdx fg.retTy
+          modifySTRef nameIdxRef (smInsert fg.fnName i))
+        nameIdx <- readSTRef nameIdxRef
+        tailBits <- newSTBitSet nFns
+        writeSTRef idxRef 0
+        forEachST uir.fns (\fg => do
+          callerIdx <- readSTRef idxRef
+          writeSTRef idxRef (S callerIdx)
+          let callerRet = fg.retTy
+          forEachST fg.nodes (\nd =>
+            whenST (nd.op == OpTailCall && hasNodeFlag nd.flags nfMustTail) $
+              case nd.arg of
+                ArgCall idx nm =>
+                  let mCallee = if nm /= "" then smLookup nm nameIdx else Just idx
+                  in whenJustST mCallee (\ci => do
+                       mCret <- readSTVec retByIdx ci
+                       whenST (mCret == Just callerRet) $ do
+                         setBitST tailBits callerIdx
+                         setBitST tailBits ci)
+                _ => pure ()))
+        sigMapRef <- newSTRef (the (StrMap FnEmitSig) smEmpty)
+        writeSTRef idxRef 0
+        forEachST uir.fns (\fg => do
+          i <- readSTRef idxRef
+          writeSTRef idxRef (S i)
+          isTail <- testBitST tailBits i
+          let cc  = if isTail then CCTail else CCC
+              sig = MkFnEmitSig fg.fnName (llvmGlobalRef fg.fnName) cc (llvmTy lays fg.retTy)
+          _ <- pushSTVec sigsVec sig
+          modifySTRef sigMapRef (smInsert fg.fnName sig))
+        sm <- readSTRef sigMapRef
+        pure (sigsVec, sm))
 
 public export
-record LlvmEmitState where
-  constructor MkLlvmEmitState
-  uir                    : UIRModule
-  layouts                : LayoutTable
-  opts                   : LlvmEmitOptions
-  usesTailCC             : NatSet
-  neededSumHelpers       : NatSet
-  neededSccStepHelpers   : NatSet
-  fnCCByName             : StrMap CallConv
-  fnRetTyByName          : StrMap LlvmTy
-  fnNameByIdx            : NatMap String
-  externs                : RuntimeDecls
-  globals                : SnocList String
-  helperFns              : SnocList String
-  emittedFns             : SnocList String
-  nvptxKernels           : SnocList String
-  strPool                : StrMap String
-  textPool               : StrMap String
-  atomPool               : StrMap String
-  sumReleaseHelpers      : NatMap String
-  sumReleaseChildHelpers : NatMap String
-  sumSccStepHelpers      : NatMap String
-  sumSccGroup            : NatMap Nat
-  sumSccsComputed        : Bool
-  sccPopFn               : Maybe String
-  memoTrackFn            : Maybe String
-  memoUntrackFn          : Maybe String
-  liveMemoHead           : Maybe String
-  cafGlobals             : SnocList (String, String)
-  mdPool                 : StrMap Nat
-  attrGroupMap           : StrMap Nat
-  mdList                 : SnocList (Nat, String)
-  attrGroupList          : SnocList (Nat, String)
-  nextMd                 : Nat
-  nextAttrGroup          : Nat
-  uniqueCounter          : Nat
-  curFn                  : Maybe FnBuf
+newModCtx : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (ModCtx s)
+newModCtx uir lays opts = do
+  (sumTbl, sumCap) <- buildSumLayoutTblST lays
+  (fnSigsByIdx, fnSigByName) <- buildFnSigsST uir lays opts
+  externSeenRef <- newSTRef (the (StrMap ()) smEmpty)
+  externDecls <- newSTVec 32
+  globals <- newSTVec 32
+  helperFns <- newSTVec 16
+  emittedFns <- newSTVec (max 16 (length uir.fns))
+  nvptxKernels <- newSTVec 4
+  strPoolRef <- newSTRef (the (StrMap String) smEmpty)
+  textPoolRef <- newSTRef (the (StrMap String) smEmpty)
+  atomPool <- newSTNatMap 16
+  sumReleaseDone <- newSTBitSet sumCap
+  sumReleaseChildDone <- newSTBitSet sumCap
+  sumSccStepDone <- newSTBitSet sumCap
+  sumSccGroup <- newSTNatMap sumCap
+  sccPopDoneRef <- newSTRef False
+  memoTrackDoneRef <- newSTRef False
+  memoUntrackDoneRef <- newSTRef False
+  liveMemoHeadRef <- newSTRef False
+  cafGlobals <- newSTVec 8
+  mdPoolRef <- newSTRef (smInsert "!{}" (the Nat 0) smEmpty)
+  mdList <- newSTVec 16
+  _ <- pushSTVec mdList "!{}"
+  attrGroupMapRef <- newSTRef (the (StrMap Nat) smEmpty)
+  attrGroupList <- newSTVec 16
+  uniqueCounterRef <- newSTRef (the Nat 0)
+  errRef <- newSTRef (the (Maybe String) Nothing)
+  scratch <- newFnScratch
+  pure (MkModCtx uir lays opts sumTbl sumCap fnSigsByIdx fnSigByName
+          externSeenRef externDecls globals helperFns emittedFns nvptxKernels
+          strPoolRef textPoolRef atomPool
+          sumReleaseDone sumReleaseChildDone sumSccStepDone sumSccGroup
+          sccPopDoneRef memoTrackDoneRef memoUntrackDoneRef liveMemoHeadRef
+          cafGlobals mdPoolRef mdList attrGroupMapRef attrGroupList
+          uniqueCounterRef errRef scratch)
+
+||| Bind an SSA value in `fc.vals`, logging to `valTrail` only inside inline scopes.
+public export
+bindVal : FnCtx s -> UOpId -> LlvmVal -> ST s ()
+bindVal fc uid val = do
+  d <- readSTRef fc.scopeDepth
+  whenST (d > 0) $ do
+    prev <- lookupNatMap fc.vals uid
+    _ <- pushSTVec fc.valTrail (uid, prev)
+    pure ()
+  insertNatMap fc.vals uid val
+
+||| Isolate inner `vals` mutations inside an inline loop/update sub-region so
+||| inner SSA definitions can never escape to violate outer LLVM dominance.
+public export
+withInlineScope : FnCtx s -> ST s a -> ST s a
+withInlineScope fc act = do
+  mark <- lenSTVec fc.valTrail
+  modifySTRef fc.scopeDepth S
+  res <- act
+  modifySTRef fc.scopeDepth pred
+  curLen <- lenSTVec fc.valTrail
+  forRangeST mark curLen (\_ => do
+    mp <- popSTVec fc.valTrail
+    whenJustST mp (\(uid, mPrev) => case mPrev of
+      Just old => insertNatMap fc.vals uid old
+      Nothing  => deleteNatMap fc.vals uid))
+  pure res
+
+||| Build a fresh isolated `FnCtx` for a memo eval helper sharing read-only graph tables.
+public export
+newIsolatedFnCtx : EmitCtx s -> FnCtx s -> CallConv -> LlvmTy -> ST s (FnCtx s)
+newIsolatedFnCtx subEmit fc cc retTy = do
+  vals <- newSTNatMap fc.nodeCap
+  trail <- newSTVec 8
+  depth <- newSTRef (the Nat 0)
+  rgnBB <- newSTNatMap fc.rgnCap
+  rgnPh <- newSTNatMap fc.rgnCap
+  pure (MkFnCtx subEmit fc.fg cc retTy fc.nodeCap fc.rgnCap
+          fc.nodeMap fc.rgnMap fc.pureByRegion vals trail depth rgnBB rgnPh)
+
+-- 6. Module-Level and Hot Per-Function IR Builder Primitives
 
 public export
-initEmitState : UIRModule -> LayoutTable -> LlvmEmitOptions -> LlvmEmitState
-initEmitState mod lays opts = MkLlvmEmitState
-  mod lays opts nsEmpty nsEmpty nsEmpty smEmpty smEmpty nmEmpty
-  (MkRuntimeDecls smEmpty [<])
-  [<] [<] [<] [<] smEmpty smEmpty smEmpty
-  nmEmpty nmEmpty nmEmpty nmEmpty False
-  Nothing Nothing Nothing Nothing [<]
-  (smInsert "!{}" 0 smEmpty) smEmpty [< (0, "!{}")] [<] 1 0 0 Nothing
-
--- 4. Total State+Either Monad (`EmitM`) and Core IR Builder Primitives
+recordError : ModCtx s -> String -> ST s ()
+recordError mod msg = do
+  cur <- readSTRef mod.errRef
+  whenST (isNothing cur) (writeSTRef mod.errRef (Just msg))
 
 public export
-data EmitM : Type -> Type where
-  MkEmitM : (LlvmEmitState -> Either String (a, LlvmEmitState)) -> EmitM a
+hasError : ModCtx s -> ST s Bool
+hasError mod = do cur <- readSTRef mod.errRef; pure (isJust cur)
 
 public export
-runEmitM : EmitM a -> LlvmEmitState -> Either String (a, LlvmEmitState)
-runEmitM (MkEmitM f) st = f st
+failEmitVal : EmitCtx s -> String -> ST s LlvmVal
+failEmitVal ctx msg = do recordError ctx.mod msg; pure unitVal
 
 public export
-Functor EmitM where
-  map g (MkEmitM f) = MkEmitM (\st => case f st of Left e => Left e; Right (x, s1) => Right (g x, s1))
+lookupSum : ModCtx s -> Nat -> ST s (Maybe SumLayoutInfo)
+lookupSum mod sid = lookupNatMap mod.sumTbl sid
 
 public export
-Applicative EmitM where
-  pure x = MkEmitM (\st => Right (x, st))
-  MkEmitM ff <*> MkEmitM fx = MkEmitM (\st => case ff st of
-    Left e        => Left e
-    Right (g, s1) => case fx s1 of
-      Left e        => Left e
-      Right (x, s2) => Right (g x, s2))
+freshUnique : ModCtx s -> ST s Nat
+freshUnique mod = do
+  n <- readSTRef mod.uniqueCounterRef
+  writeSTRef mod.uniqueCounterRef (S n)
+  pure n
 
 public export
-Monad EmitM where
-  MkEmitM fx >>= k = MkEmitM (\st => case fx st of Left e => Left e; Right (x, s1) => runEmitM (k x) s1)
-
-public export
-getState : EmitM LlvmEmitState
-getState = MkEmitM (\st => Right (st, st))
-
-public export
-putState : LlvmEmitState -> EmitM ()
-putState st = MkEmitM (\_ => Right ((), st))
-
-public export
-modifyState : (LlvmEmitState -> LlvmEmitState) -> EmitM ()
-modifyState f = MkEmitM (\st => Right ((), f st))
-
-public export
-failEmit : String -> EmitM a
-failEmit msg = MkEmitM (\_ => Left msg)
-
-public export
-forEachM : List a -> (a -> EmitM ()) -> EmitM ()
-forEachM []        _ = pure ()
-forEachM (x :: xs) f = do f x; forEachM xs f
-
-public export
-foldM : (acc -> a -> EmitM acc) -> acc -> List a -> EmitM acc
-foldM _ acc []        = pure acc
-foldM f acc (x :: xs) = do acc1 <- f acc x; foldM f acc1 xs
-
-public export
-freshUnique : EmitM Nat
-freshUnique = do
-  st <- getState
-  putState ({ uniqueCounter := S st.uniqueCounter } st)
-  pure st.uniqueCounter
-
-public export
-internAttrGroup : String -> EmitM (Maybe Nat)
-internAttrGroup "" = pure Nothing
-internAttrGroup txt = do
-  st <- getState
-  case smLookup txt st.attrGroupMap of
+internAttrGroup : ModCtx s -> String -> ST s (Maybe Nat)
+internAttrGroup _ "" = pure Nothing
+internAttrGroup mod txt = do
+  am <- readSTRef mod.attrGroupMapRef
+  case smLookup txt am of
     Just gid => pure (Just gid)
-    Nothing  =>
-      let gid = st.nextAttrGroup
-      in do
-        putState ({ attrGroupMap := smInsert txt gid st.attrGroupMap
-                  , attrGroupList := st.attrGroupList :< (gid, txt)
-                  , nextAttrGroup := S gid } st)
-        pure (Just gid)
+    Nothing  => do
+      gid <- pushSTVec mod.attrGroupList txt
+      writeSTRef mod.attrGroupMapRef (smInsert txt gid am)
+      pure (Just gid)
 
 public export
-internMd : String -> EmitM Nat
-internMd body = do
-  st <- getState
-  case smLookup body st.mdPool of
+internMd : ModCtx s -> String -> ST s Nat
+internMd mod body = do
+  mp <- readSTRef mod.mdPoolRef
+  case smLookup body mp of
     Just mid => pure mid
-    Nothing  =>
-      let mid = st.nextMd
-      in do
-        putState ({ mdPool := smInsert body mid st.mdPool
-                  , mdList := st.mdList :< (mid, body)
-                  , nextMd := S mid } st)
-        pure mid
+    Nothing  => do
+      mid <- pushSTVec mod.mdList body
+      writeSTRef mod.mdPoolRef (smInsert body mid mp)
+      pure mid
 
 public export
-freshDistinctMd : String -> EmitM Nat
-freshDistinctMd body = do
-  st <- getState
-  let mid = st.nextMd
-  putState ({ mdList := st.mdList :< (mid, "distinct " ++ body), nextMd := S mid } st)
-  pure mid
+freshDistinctMd : ModCtx s -> String -> ST s Nat
+freshDistinctMd mod body = pushSTVec mod.mdList ("distinct " ++ body)
 
 ||| Allocate a self-referencing distinct loop metadata node `!lid = distinct !{!lid, !m1, ...}`.
 public export
-freshSelfRefLoopMd : List Nat -> EmitM Nat
-freshSelfRefLoopMd extras = do
-  st <- getState
-  let lid  = st.nextMd
-      refs = joinBy ", " (map (\m => "!" ++ show m) (lid :: extras))
-      rhs  = "distinct !{" ++ refs ++ "}"
-  putState ({ mdList := st.mdList :< (lid, rhs), nextMd := S lid } st)
+freshSelfRefLoopMd : ModCtx s -> List Nat -> ST s Nat
+freshSelfRefLoopMd mod extras = do
+  lid <- lenSTVec mod.mdList
+  let refs = fastJoinBy ", " (map (\m => "!" ++ show m) (lid :: extras))
+  _ <- pushSTVec mod.mdList ("distinct !{" ++ refs ++ "}")
   pure lid
 
 public export
-declareExtern : ExternDecl -> EmitM String
-declareExtern decl = do
-  st <- getState
-  case smLookup decl.name st.externs.byName of
+declareExtern : ModCtx s -> ExternDecl -> ST s String
+declareExtern mod decl = do
+  seen <- readSTRef mod.externSeenRef
+  case smLookup decl.name seen of
     Just _  => pure decl.name
     Nothing => do
-      _ <- internAttrGroup decl.fnAttrs
-      st1 <- getState
-      putState ({ externs := MkRuntimeDecls (smInsert decl.name decl st1.externs.byName) (st1.externs.order :< decl.name) } st1)
+      mGrp <- internAttrGroup mod decl.fnAttrs
+      _ <- pushSTVec mod.externDecls (formatExternDecl mGrp decl)
+      modifySTRef mod.externSeenRef (smInsert decl.name ())
       pure decl.name
 
 public export
-addGlobal : String -> EmitM ()
-addGlobal l = modifyState (\st => { globals := st.globals :< l } st)
+addGlobal : ModCtx s -> String -> ST s ()
+addGlobal mod l = do _ <- pushSTVec mod.globals l; pure ()
 
 public export
-withCurFn : (FnBuf -> Either String (a, FnBuf)) -> EmitM a
-withCurFn f = MkEmitM (\st => case st.curFn of
-  Nothing => Left "no active function"
-  Just fb => case f fb of
-    Left e        => Left e
-    Right (x, b1) => Right (x, { curFn := Just b1 } st))
-
-updCurBB : (BasicBlock -> BasicBlock) -> EmitM ()
-updCurBB f = withCurFn (\fb => case nmLookup fb.curBlock fb.blocks of
-  Just bb => Right ((), { blocks := nmInsert fb.curBlock (f bb) fb.blocks } fb)
-  Nothing => Left "invalid block")
+withHelperFnBuf : ModCtx s -> String -> (EmitCtx s -> ST s ()) -> ST s ()
+withHelperFnBuf mod hdr body = do
+  fb <- newSTFnBuf hdr
+  body (MkEmitCtx mod fb)
+  ir <- renderFnBufST mod.scratch fb
+  _ <- pushSTVec mod.helperFns ir
+  pure ()
 
 public export
-freshReg : String -> EmitM String
-freshReg tag = withCurFn (\fb =>
-  let n = fb.nextReg
-  in Right (llvmLocalRef (if tag == "" then "t" ++ show n else tag ++ "." ++ show n), { nextReg := S n } fb))
+withEmittedFnBuf : ModCtx s -> String -> (EmitCtx s -> ST s ()) -> ST s ()
+withEmittedFnBuf mod hdr body = do
+  fb <- newSTFnBuf hdr
+  body (MkEmitCtx mod fb)
+  ir <- renderFnBufST mod.scratch fb
+  _ <- pushSTVec mod.emittedFns ir
+  pure ()
 
 public export
-mkBB : String -> EmitM BlockId
-mkBB tag = withCurFn (\fb =>
-  let bid = fb.nextBlock
-      lbl = if tag == "" then "bb." ++ show bid else tag ++ "." ++ show bid
-  in Right (bid, { nextBlock := S bid
-                 , blocks := nmInsert bid (MkBasicBlock bid lbl [<] [<] Nothing []) fb.blocks
-                 , blockOrder := fb.blockOrder :< bid } fb))
+freshReg : EmitCtx s -> String -> ST s String
+freshReg ctx tag = do
+  n <- readSTRef ctx.fb.nextRegRef
+  writeSTRef ctx.fb.nextRegRef (S n)
+  pure ("%" ++ (if tag == "" then "t" ++ show n else tag ++ "." ++ show n))
 
 public export
-getInsertBlock : EmitM BlockId
-getInsertBlock = withCurFn (\fb => Right (fb.curBlock, fb))
+mkBB : EmitCtx s -> String -> ST s BlockId
+mkBB ctx tag = do
+  bid <- lenSTVec ctx.fb.blocks
+  let lbl = if tag == "" then "bb." ++ show bid else tag ++ "." ++ show bid
+  bb <- newSTBlock bid lbl
+  _ <- pushSTVec ctx.fb.blocks bb
+  pure bid
 
 public export
-setInsertPoint : BlockId -> EmitM ()
-setInsertPoint bid = withCurFn (\fb => Right ((), { curBlock := bid } fb))
+getInsertBlock : EmitCtx s -> ST s BlockId
+getInsertBlock ctx = do
+  bb <- readSTRef ctx.fb.curBlockRef
+  pure bb.bbId
 
 public export
-getBlockLabel : BlockId -> EmitM String
-getBlockLabel bid = withCurFn (\fb => case nmLookup bid fb.blocks of
-  Just bb => Right (bb.label, fb)
-  Nothing => Left ("unknown block " ++ show bid))
+setInsertPoint : EmitCtx s -> BlockId -> ST s ()
+setInsertPoint ctx bid = do
+  mbb <- readSTVec ctx.fb.blocks bid
+  case mbb of
+    Just bb => writeSTRef ctx.fb.curBlockRef bb
+    Nothing => recordError ctx.mod ("setInsertPoint: unknown block " ++ show bid)
 
 public export
-hasTerminator : EmitM Bool
-hasTerminator = withCurFn (\fb => case nmLookup fb.curBlock fb.blocks of
-  Just bb => Right (isJust bb.term, fb)
-  Nothing => Left "invalid block")
+getBlockLabelRef : EmitCtx s -> BlockId -> ST s String
+getBlockLabelRef ctx bid = do
+  mbb <- readSTVec ctx.fb.blocks bid
+  case mbb of
+    Just bb => pure bb.labelRef
+    Nothing => do recordError ctx.mod ("unknown block " ++ show bid); pure "%entry"
 
 public export
-emitLine : String -> EmitM ()
-emitLine line = updCurBB (\bb => { insts := bb.insts :< ("  " ++ line) } bb)
+hasTerminator : EmitCtx s -> ST s Bool
+hasTerminator ctx = do
+  bb <- readSTRef ctx.fb.curBlockRef
+  mt <- readSTRef bb.termRef
+  pure (isJust mt)
 
 public export
-emitTermWithSuccs : String -> List BlockId -> EmitM ()
-emitTermWithSuccs line scs = updCurBB (\bb =>
-  case bb.term of
-    Just _  => bb
-    Nothing => { term := Just ("  " ++ line), succs := scs } bb)
+emitLine : EmitCtx s -> String -> ST s ()
+emitLine ctx line = do
+  bb <- readSTRef ctx.fb.curBlockRef
+  _ <- pushSTVec bb.insts ("  " ++ line)
+  pure ()
 
 public export
-emitTerm : String -> EmitM ()
-emitTerm line = emitTermWithSuccs line []
+emitTermWithSuccs : EmitCtx s -> String -> List BlockId -> ST s ()
+emitTermWithSuccs ctx line scs = do
+  bb <- readSTRef ctx.fb.curBlockRef
+  mt <- readSTRef bb.termRef
+  whenST (isNothing mt) (writeSTRef bb.termRef (Just (MkBlockTerm ("  " ++ line) scs)))
 
 public export
-emitEntryAlloca : String -> LlvmTy -> Nat -> EmitM LlvmVal
-emitEntryAlloca tag ty align = do
-  reg <- freshReg tag
+emitTerm : EmitCtx s -> String -> ST s ()
+emitTerm ctx line = emitTermWithSuccs ctx line []
+
+public export
+emitEntryAlloca : EmitCtx s -> String -> LlvmTy -> Nat -> ST s LlvmVal
+emitEntryAlloca ctx tag ty align = do
+  reg <- freshReg ctx tag
   let al = if align > 1 then ", align " ++ show align else ""
-  withCurFn (\fb => Right ((), { entryAllocas := fb.entryAllocas :< ("  " ++ reg ++ " = alloca " ++ showLlvmTy ty ++ al) } fb))
+  _ <- pushSTVec ctx.fb.entryAllocas ("  " ++ reg ++ " = alloca " ++ showLlvmTy ty ++ al)
   pure (mkReg lPtr reg)
 
 public export
-createPhiIn : BlockId -> LlvmTy -> String -> EmitM (PhiId, LlvmVal)
-createPhiIn bid ty tag = do
-  reg <- freshReg tag
-  withCurFn (\fb => case nmLookup bid fb.blocks of
-    Nothing => Left ("createPhiIn: unknown block " ++ show bid)
-    Just bb =>
-      let pid = fb.nextPhi
-      in Right ((pid, mkReg ty reg),
-                { nextPhi := S pid
-                , blocks := nmInsert bid ({ phiIds := bb.phiIds :< pid } bb) fb.blocks
-                , phis := nmInsert pid (MkPhiNode reg ty [<]) fb.phis } fb))
+createPhiIn : EmitCtx s -> BlockId -> LlvmTy -> String -> ST s (PhiId, LlvmVal)
+createPhiIn ctx bid ty tag = do
+  reg <- freshReg ctx tag
+  mbb <- readSTVec ctx.fb.blocks bid
+  case mbb of
+    Nothing => do recordError ctx.mod ("createPhiIn: unknown block " ++ show bid); pure (0, mkReg ty reg)
+    Just bb => do
+      inc <- newSTVec 4
+      pid <- pushSTVec ctx.fb.phis (MkSTPhi reg ty inc)
+      _ <- pushSTVec bb.phiIds pid
+      pure (pid, mkReg ty reg)
 
 public export
-createPhi : LlvmTy -> String -> EmitM (PhiId, LlvmVal)
-createPhi ty tag = do
-  cur <- getInsertBlock
-  createPhiIn cur ty tag
+createPhi : EmitCtx s -> LlvmTy -> String -> ST s (PhiId, LlvmVal)
+createPhi ctx ty tag = do
+  cur <- getInsertBlock ctx
+  createPhiIn ctx cur ty tag
 
 public export
-getPhiTy : PhiId -> EmitM LlvmTy
-getPhiTy pid = withCurFn (\fb => case nmLookup pid fb.phis of
-  Just pn => Right (pn.ty, fb)
-  Nothing => Left ("unknown phi " ++ show pid))
+getPhiTy : EmitCtx s -> PhiId -> ST s LlvmTy
+getPhiTy ctx pid = do
+  mpn <- readSTVec ctx.fb.phis pid
+  case mpn of
+    Just pn => pure pn.ty
+    Nothing => do recordError ctx.mod ("unknown phi " ++ show pid); pure lPtr
 
 public export
-addPhiIncoming : PhiId -> LlvmVal -> BlockId -> EmitM ()
-addPhiIncoming pid val predBB =
-  withCurFn (\fb => case nmLookup pid fb.phis of
-    Nothing => Left ("unknown phi " ++ show pid)
-    Just pn => Right ((), { phis := nmInsert pid ({ incoming := pn.incoming :< (val.repr, predBB) } pn) fb.phis } fb))
+addPhiIncoming : EmitCtx s -> PhiId -> LlvmVal -> BlockId -> ST s ()
+addPhiIncoming ctx pid val predBB = do
+  mpn <- readSTVec ctx.fb.phis pid
+  case mpn of
+    Nothing => recordError ctx.mod ("unknown phi " ++ show pid)
+    Just pn => do _ <- pushSTVec pn.incoming (val.repr, predBB); pure ()
 
--- Dead-block pruning over typed `BasicBlock.succs` (zero IR string parsing)
-
-reachableBlocks : List BlockId -> NatMap BasicBlock -> List BlockId -> NatSet -> NatSet
-reachableBlocks [] _ _ vis = vis
-reachableBlocks (_ :: fuel) blks frontier vis =
-  case frontier of
-    [] => vis
-    _  =>
-      let nexts = concatMap (\bid => case nmLookup bid blks of
-                    Nothing => []
-                    Just bb => filter (\s => not (nsMember s vis)) bb.succs) frontier
-          (vis', uniqNext) : (NatSet, List BlockId) =
-            foldl (\(v, acc), s =>
-              if nsMember s v then (v, acc) else (nsInsert s v, s :: acc))
-              (vis, []) nexts
-      in reachableBlocks fuel blks uniqNext vis'
+-- 7. Callback Signatures Breaking Module Cycles Cleanly (Control -> MemoStr/Loops)
 
 public export
-renderFnBuf : FnBuf -> String
-renderFnBuf fb =
-  let ordered = fb.blockOrder <>> []
-      reach   = reachableBlocks ordered fb.blocks [0] (nsInsert 0 nsEmpty)
-      kept    = filter (\bid => nsMember bid reach) ordered
-  in unlines ((fb.header :: concatMap (renderBlock reach) kept) ++ ["}"])
-  where
-    labelOf : BlockId -> String
-    labelOf bid = case nmLookup bid fb.blocks of
-      Just bb => llvmLocalRef bb.label
-      Nothing => "%entry"
-
-    renderPhi : NatSet -> PhiId -> List String
-    renderPhi reach pid = case nmLookup pid fb.phis of
-      Nothing => []
-      Just pn =>
-        let liveIncs = filter (\(_, predId) => nsMember predId reach) (pn.incoming <>> [])
-            pairs    = case liveIncs of
-                         [] => ["[ poison, %entry ]"]
-                         xs => map (\(v, pId) => "[ " ++ v ++ ", " ++ labelOf pId ++ " ]") xs
-        in ["  " ++ pn.reg ++ " = phi " ++ showLlvmTy pn.ty ++ " " ++ joinBy ", " pairs]
-
-    renderBlock : NatSet -> BlockId -> List String
-    renderBlock reach bid = case nmLookup bid fb.blocks of
-      Nothing => []
-      Just bb =>
-        (llvmIdent bb.label ++ ":") ::
-        (concatMap (renderPhi reach) (bb.phiIds <>> [])
-         ++ (if bid == 0 then fb.entryAllocas <>> [] else [])
-         ++ (bb.insts <>> [])
-         ++ [fromMaybe "  unreachable" bb.term])
+LowerRegionFn : Type -> Type
+LowerRegionFn s = FnCtx s -> RegionId -> ReturnMode -> Maybe (BlockId, Maybe PhiId) -> ST s ()
 
 public export
-beginFn : String -> EmitM (Maybe FnBuf)
-beginFn hdr = do
-  st <- getState
-  putState ({ curFn := Just (initFnBuf hdr) } st)
-  pure st.curFn
-
-public export
-finishHelperFn : Maybe FnBuf -> EmitM ()
-finishHelperFn prev = do
-  st <- getState
-  case st.curFn of
-    Nothing => failEmit "finishHelperFn without active fn"
-    Just fb => putState ({ helperFns := st.helperFns :< renderFnBuf fb, curFn := prev } st)
-
-public export
-finishFn : Maybe FnBuf -> EmitM ()
-finishFn prev = do
-  st <- getState
-  case st.curFn of
-    Nothing => failEmit "finishFn without active fn"
-    Just fb => putState ({ emittedFns := st.emittedFns :< renderFnBuf fb, curFn := prev } st)
-
--- 5. Callback Signatures Breaking Module Cycles cleanly (Control -> MemoStr/Loops)
-
-public export
-LowerRegionFn : Type
-LowerRegionFn = FnState -> RegionId -> ReturnMode -> Maybe (BlockId, Maybe PhiId) -> EmitM FnState
-
-public export
-EmitCrashFn : Type
-EmitCrashFn = FnState -> CrashCause -> Loc -> List LlvmVal -> EmitM ()
+EmitCrashFn : Type -> Type
+EmitCrashFn s = FnCtx s -> CrashCause -> Loc -> List LlvmVal -> ST s ()

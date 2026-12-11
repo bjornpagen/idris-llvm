@@ -2,24 +2,25 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Typed O(1)-stack Perceus release helpers (0-self direct, 1-self spine loop,
 ||| multi-self dying-list worklist, and mutually recursive tailcc SCC step
-||| helpers with fuel-free Kosaraju SCC detection).
+||| helpers with O(V + E) iterative `Linear.ST` Kosaraju SCC detection).
 module UOp.Emit.LLVM.Drop
 
-import Control.WellFounded
 import Data.List
 import Data.Maybe
 import Data.Nat
-import Data.SnocList
+import Linear.ST
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
+import UOp.Pass.STTables
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
 
+%hide Prelude.(>>)
 %default total
 
--- 1. Helper Symbol Naming & Fuel-Free Kosaraju SCC Detection
+-- 1. Helper Symbol Naming & O(V + E) Iterative Linear.ST Kosaraju SCC Detection
 
 public export sumReleaseName, sumReleaseChildName, sumSccStepName : Nat -> String
 sumReleaseName      sid = "__idris_release_sum_" ++ show sid
@@ -31,360 +32,469 @@ extractSumRef (TSum sid)         = Just (sid, False)
 extractSumRef (TMemo (TSum sid)) = Just (sid, True)
 extractSumRef _                  = Nothing
 
-data RemoveRes : Nat -> Type where
-  RemNone : RemoveRes n
-  RemHit  : (rem : List Nat) -> (0 lt : LT (length rem) n) -> RemoveRes n
+addEdgeST : STNatMap s (List Nat) -> STRef s Nat -> Nat -> Nat -> ST s ()
+addEdgeST m edgeCnt u v = do
+  cur <- lookupNatMapOr m u []
+  unlessST (elem v cur) $ do
+    insertNatMap m u (v :: cur)
+    modifySTRef edgeCnt S
 
-removeNatView : Nat -> (xs : List Nat) -> RemoveRes (length xs)
-removeNatView _ [] = RemNone
-removeNatView k (x :: xs) = if k == x then RemHit xs reflexive else case removeNatView k xs of
-  RemNone => RemNone; RemHit r lt => RemHit (x :: r) (LTESucc lt)
-
-data DfsRes : Nat -> Type where
-  DfsSame : List Nat -> DfsRes n
-  DfsDrop : (rem : List Nat) -> (0 lt : LT (length rem) n) -> List Nat -> DfsRes n
-
-dfsNode : NatMap (List Nat) -> Nat -> (unvis : List Nat) -> (0 acc : SizeAccessible unvis) -> List Nat -> DfsRes (length unvis)
-dfsNode adj u unvis (Access rec) out = case removeNatView u unvis of
-  RemNone => DfsSame out
-  RemHit u1 lt => case go (fromMaybe [] (nmLookup u adj)) u1 (rec u1 lt) out of
-    DfsSame o1       => DfsDrop u1 lt (u :: o1)
-    DfsDrop u2 lt2 o1 => DfsDrop u2 (transitive lt2 (lteSuccLeft lt)) (u :: o1)
-  where
-    go : List Nat -> (cur : List Nat) -> (0 cacc : SizeAccessible cur) -> List Nat -> DfsRes (length cur)
-    go [] _ _ accOut = DfsSame accOut
-    go (v :: vs) cur cacc@(Access crec) accOut = case dfsNode adj v cur cacc accOut of
-      DfsSame o1 => go vs cur cacc o1
-      DfsDrop uN ltN o1 => case go vs uN (crec uN ltN) o1 of
-        DfsSame o2        => DfsDrop uN ltN o2
-        DfsDrop u3 lt3 o2 => DfsDrop u3 (transitive lt3 (lteSuccLeft ltN)) o2
-
-dfsAll : NatMap (List Nat) -> List Nat -> (unvis : List Nat) -> (0 acc : SizeAccessible unvis) -> List Nat -> List Nat
-dfsAll _ [] _ _ out = out
-dfsAll adj (v :: vs) unvis acc@(Access rec) out = case dfsNode adj v unvis acc out of
-  DfsSame o1 => dfsAll adj vs unvis acc o1; DfsDrop u1 lt1 o1 => dfsAll adj vs u1 (rec u1 lt1) o1
-
-collectComps : NatMap (List Nat) -> List Nat -> (unvis : List Nat) -> (0 acc : SizeAccessible unvis) -> List (List Nat)
-collectComps _ [] _ _ = []
-collectComps revAdj (u :: rest) unvis acc@(Access rec) = case dfsNode revAdj u unvis acc [] of
-  DfsSame _ => collectComps revAdj rest unvis acc; DfsDrop u1 lt1 comp => comp :: collectComps revAdj rest u1 (rec u1 lt1)
-
-public export ensureSumSccsComputed : EmitM ()
-ensureSumSccsComputed = do
-  st <- getState
-  if st.sumSccsComputed then pure () else do
-    let allIds = map (.sumId) st.layouts.sums
-        (adj, revAdj, selfMemo) = buildGraph st.layouts st.layouts.sums nmEmpty nmEmpty nsEmpty
-        order = dfsAll adj allIds allIds (sizeAccessible allIds) []
-        grpMap = assignGroups 1 selfMemo (collectComps revAdj order allIds (sizeAccessible allIds)) nmEmpty
-    putState ({ sumSccGroup := grpMap, sumSccsComputed := True } st)
-  where
-    addEdge : Nat -> Nat -> NatMap (List Nat) -> NatMap (List Nat)
-    addEdge u v m = let cur = fromMaybe [] (nmLookup u m) in if elem v cur then m else nmInsert u (v :: cur) m
-    buildGraph : LayoutTable -> List SumLayoutInfo -> NatMap (List Nat) -> NatMap (List Nat) -> NatSet -> (NatMap (List Nat), NatMap (List Nat), NatSet)
-    buildGraph _ [] a r sm = (a, r, sm)
-    buildGraph lays (si :: rest) a r sm = if si.maxCellBytes == 0 then buildGraph lays rest a r sm else
-      let (a1, r1, sm1) = foldl (\(aa, rr, ss), cl => if ctorIsAtom cl then (aa, rr, ss) else foldl (\(a0, r0, s0), slot => case extractSumRef slot.ty of
-            Just (tid, isM) => case findSum tid lays of Just _ => (addEdge si.sumId tid a0, addEdge tid si.sumId r0, if isM && tid == si.sumId then nsInsert si.sumId s0 else s0); Nothing => (a0, r0, s0)
-            Nothing => (a0, r0, s0)) (aa, rr, ss) (ctorFields cl)) (a, r, sm) si.ctors
-      in buildGraph lays rest a1 r1 sm1
-    assignGroups : Nat -> NatSet -> List (List Nat) -> NatMap Nat -> NatMap Nat
-    assignGroups _ _ [] acc = acc
-    assignGroups gid sm (c :: cs) acc = case c of
-      [] => assignGroups gid sm cs acc
-      [w] => if nsMember w sm then assignGroups (S gid) sm cs (nmInsert w gid acc) else assignGroups gid sm cs acc
-      _ => assignGroups (S gid) sm cs (foldl (\m, w => nmInsert w gid m) acc c)
+||| Populate `mod.sumSccGroup` in O(S + E) using flat `STBitSet` + `STVec` Kosaraju.
+public export
+computeSumSccs : ModCtx s -> ST s ()
+computeSumSccs mod = do
+  let cap = mod.sumCap
+      nSums = length mod.layouts.sums
+  adj <- newSTNatMap cap
+  revAdj <- newSTNatMap cap
+  selfMemo <- newSTBitSet cap
+  edgeCntRef <- newSTRef (the Nat 0)
+  forEachST mod.layouts.sums (\si =>
+    whenST (si.maxCellBytes > 0) $
+      forEachST si.ctors (\cl =>
+        unlessST (ctorIsAtom cl) $
+          forEachST (ctorFields cl) (\slot =>
+            case extractSumRef slot.ty of
+              Just (tid, isM) => do
+                mt <- lookupSum mod tid
+                whenJustST mt (\_ => do
+                  addEdgeST adj edgeCntRef si.sumId tid
+                  addEdgeST revAdj edgeCntRef tid si.sumId
+                  whenST (isM && tid == si.sumId) (setBitST selfMemo si.sumId))
+              Nothing => pure ())))
+  -- Pass 1: iterative postorder DFS on `adj` (exact upper bound: 2 * nSums + edges + 1).
+  edgeCnt <- readSTRef edgeCntRef
+  let maxSteps = 2 * nSums + edgeCnt + 1
+  vis1 <- newSTBitSet cap
+  order <- newSTVec nSums
+  stk <- newSTVec (max 16 (2 * nSums))
+  forEachST mod.layouts.sums (\si => do
+    let root = si.sumId
+    seen <- testBitST vis1 root
+    unlessST seen $ do
+      _ <- pushSTVec stk (root, False)
+      whileFuelST maxSteps (do
+        mp <- popSTVec stk
+        case mp of
+          Nothing => pure False
+          Just (u, True) => do
+            _ <- pushSTVec order u
+            pure True
+          Just (u, False) => do
+            done <- testBitST vis1 u
+            ifST done (pure True) $ do
+              setBitST vis1 u
+              _ <- pushSTVec stk (u, True)
+              nbrs <- lookupNatMapOr adj u []
+              forEachST nbrs (\v => do
+                vs <- testBitST vis1 v
+                unlessST vs (do _ <- pushSTVec stk (v, False); pure ()))
+              pure True))
+  -- Pass 2: reverse-postorder components on `revAdj`.
+  vis2 <- newSTBitSet cap
+  compStk <- newSTVec (max 8 nSums)
+  compMem <- newSTVec (max 8 nSums)
+  nextGrpRef <- newSTRef (the Nat 1)
+  ordLen <- lenSTVec order
+  forDownST ordLen (\idx => do
+    mu <- readSTVec order idx
+    whenJustST mu (\u => do
+      seen <- testBitST vis2 u
+      unlessST seen $ do
+        clearSTVec compMem
+        setBitST vis2 u
+        _ <- pushSTVec compStk u
+        whileFuelST (S nSums) (do
+          mp <- popSTVec compStk
+          case mp of
+            Nothing => pure False
+            Just w => do
+              _ <- pushSTVec compMem w
+              nbrs <- lookupNatMapOr revAdj w []
+              forEachST nbrs (\v => do
+                vs <- testBitST vis2 v
+                unlessST vs (do setBitST vis2 v; _ <- pushSTVec compStk v; pure ()))
+              pure True)
+        cLen <- lenSTVec compMem
+        isSelfM <- testBitST selfMemo u
+        whenST (cLen > 1 || (cLen == 1 && isSelfM)) $ do
+          gid <- readSTRef nextGrpRef
+          writeSTRef nextGrpRef (S gid)
+          forEachVecST compMem (\w => insertNatMap mod.sumSccGroup w gid)))
 
 -- 2. Shared Ctor-Field Switch and Container/Value Drops
 
-public export emitSumCtorFieldSwitch : LlvmVal -> SumLayoutInfo -> String -> BlockId -> (CtorLayout -> EmitM ()) -> EmitM ()
-emitSumCtorFieldSwitch cell si armPfx defBB onCtor = case filter (not . ctorIsAtom) si.ctors of
-  [] => emitBr defBB
+public export
+emitSumCtorFieldSwitch : EmitCtx s -> LlvmVal -> SumLayoutInfo -> String -> BlockId ->
+                         (CtorLayout -> ST s ()) -> ST s ()
+emitSumCtorFieldSwitch ctx cell si armPfx defBB onCtor = case filter (not . ctorIsAtom) si.ctors of
+  [] => emitBr ctx defBB
   [cl] => onCtor cl
   pCtors => do
-    raw <- loadAt lI32 cell 4 4; tag <- emitBinOp "and" raw (ci32 0xFFFF)
-    arms <- foldM (\acc, cl => do bb <- mkBB (armPfx ++ show cl.ctorId); pure (acc :< (cl, bb))) [<] pCtors
-    let armList = arms <>> []
-    emitSwitch tag defBB (map (\(cl, bb) => (ci32 cl.ctorId, bb)) armList)
-    forEachM armList (\(cl, bb) => do setInsertPoint bb; onCtor cl)
+    raw <- loadAt ctx lI32 cell 4 4
+    tag <- emitBinOp ctx "and" raw (ci32 0xFFFF)
+    armList <- mapListST (\cl => do bb <- mkBB ctx (armPfx ++ show cl.ctorId); pure (cl, bb)) pCtors
+    emitSwitch ctx tag defBB (map (\(cl, bb) => (ci32 cl.ctorId, bb)) armList)
+    forEachST armList (\(cl, bb) => do setInsertPoint ctx bb; onCtor cl)
 
 uniformNonAtomBytes : List CtorLayout -> Nat -> Maybe Nat
 uniformNonAtomBytes [] acc = if acc > 0 then Just acc else Nothing
 uniformNonAtomBytes (cl :: rest) acc = if ctorIsAtom cl then uniformNonAtomBytes rest acc else
   let sz = ctorTotalBytes cl in if acc == 0 || acc == sz then uniformNonAtomBytes rest sz else Nothing
 
-freeTokCall : LlvmVal -> EmitM ()
-freeTokCall v = do ft <- rtFreeToken; _ <- emitCall CCC lVoid ft [v]; pure ()
+freeTokCall : EmitCtx s -> LlvmVal -> ST s ()
+freeTokCall ctx v = do ft <- rtFreeToken ctx.mod; _ <- emitCall ctx CCC lVoid ft [v]; pure ()
 
 mutual
-  public export emitDropIfNonNull : LlvmVal -> Ty -> EmitM ()
-  emitDropIfNonNull elem elTy = if not (isManagedTy elTy) then pure () else case elTy of
-    TSum sid => do st <- getState; case findSum sid st.layouts of Just si => if si.maxCellBytes == 0 then pure () else dropNZ elem elTy; Nothing => dropNZ elem elTy
-    TProd els => do st <- getState; dropProd st.layouts elem 0 els Nothing
+  public export emitDropIfNonNull : EmitCtx s -> LlvmVal -> Ty -> ST s ()
+  emitDropIfNonNull ctx elem elTy = whenST (isManagedTy elTy) $ case elTy of
+    TSum sid => do
+      msi <- lookupSum ctx.mod sid
+      case msi of
+        Just si => unlessST (si.maxCellBytes == 0) (dropNZ elem elTy)
+        Nothing => dropNZ elem elTy
+    TProd els => dropProd ctx elem 0 els Nothing
     _ => dropNZ elem elTy
     where
-      dropNZ : LlvmVal -> Ty -> EmitM ()
+      dropNZ : LlvmVal -> Ty -> ST s ()
       dropNZ v t = case v.ty of
-        LPtr    => do nn <- emitICmp "ne" v nullPtr; emitIfTrue nn "drop.nn" (emitDropOfTy v t DropFull)
-        LInt bw => do nz <- emitICmp "ne" v (mkConstInt bw 0); emitIfTrue nz "drop.nz" (emitDropOfTy v t DropFull)
-        _       => emitDropOfTy v t DropFull
+        LPtr    => do nn <- emitICmp ctx "ne" v nullPtr; emitIfTrue ctx nn "drop.nn" (emitDropOfTy ctx v t DropFull)
+        LInt bw => do nz <- emitICmp ctx "ne" v (mkConstInt bw 0); emitIfTrue ctx nz "drop.nz" (emitDropOfTy ctx v t DropFull)
+        _       => emitDropOfTy ctx v t DropFull
 
-  dropProd : LayoutTable -> LlvmVal -> Nat -> List Ty -> Maybe DropKind -> EmitM ()
+  dropProd : EmitCtx s -> LlvmVal -> Nat -> List Ty -> Maybe DropKind -> ST s ()
   dropProd _ _ _ [] _ = pure ()
-  dropProd lays agg i (t :: ts) mDk = do
-    if isManagedTy t
-      then do fv <- emitExtractValue agg i (llvmTy lays t); case mDk of Nothing => emitDropIfNonNull fv t; Just dk => emitDropOfTy fv t dk
-      else pure ()
-    dropProd lays agg (S i) ts mDk
+  dropProd ctx agg i (t :: ts) mDk = do
+    whenST (isManagedTy t) $ do
+      fv <- emitExtractValue ctx agg i (llvmTy ctx.mod.layouts t)
+      case mDk of
+        Nothing => emitDropIfNonNull ctx fv t
+        Just dk => emitDropOfTy ctx fv t dk
+    dropProd ctx agg (S i) ts mDk
 
-  dropObjArray : LayoutTable -> LlvmVal -> Ty -> EmitM ()
-  dropObjArray lays val elTy = do
-    if isManagedTy elTy
-      then do
-        let eb = max (tyLayoutSize lays elTy) 1; al = max (alignBytes (tyLayoutAlign lays elTy)) 1
-        len <- loadAt lI64 val 8 8; preBB <- getInsertBlock
-        condBB <- mkBB "drop.oarr.cond"; bodyBB <- mkBB "drop.oarr.body"; doneBB <- mkBB "drop.oarr.done"
-        emitBr condBB; setInsertPoint condBB; (ivPhi, iv) <- createPhi lI64 "drop.oarr.i"; addPhiIncoming ivPhi (ci64 0) preBB
-        lt <- emitICmp "slt" iv len; emitCondBr lt bodyBB doneBB; setInsertPoint bodyBB
-        ep <- emitElemPtr val iv eb 16; el <- loadAt (llvmTy lays elTy) ep 0 al; emitDropIfNonNull el elTy
-        nxt <- emitBinOpFlags "add" "nuw nsw" iv (ci64 1); bEnd <- getInsertBlock; addPhiIncoming ivPhi nxt bEnd; emitBr condBB
-        setInsertPoint doneBB
-      else pure ()
-    freeTokCall val
+  dropObjArray : EmitCtx s -> LlvmVal -> Ty -> ST s ()
+  dropObjArray ctx val elTy = do
+    whenST (isManagedTy elTy) $ do
+      let lays = ctx.mod.layouts
+          eb = max (tyLayoutSize lays elTy) 1
+          al = max (alignBytes (tyLayoutAlign lays elTy)) 1
+      len <- loadAt ctx lI64 val 8 8; preBB <- getInsertBlock ctx
+      condBB <- mkBB ctx "drop.oarr.cond"; bodyBB <- mkBB ctx "drop.oarr.body"; doneBB <- mkBB ctx "drop.oarr.done"
+      emitBr ctx condBB; setInsertPoint ctx condBB
+      (ivPhi, iv) <- createPhi ctx lI64 "drop.oarr.i"; addPhiIncoming ctx ivPhi (ci64 0) preBB
+      lt <- emitICmp ctx "slt" iv len; emitCondBr ctx lt bodyBB doneBB; setInsertPoint ctx bodyBB
+      ep <- emitElemPtr ctx val iv eb 16; el <- loadAt ctx (llvmTy lays elTy) ep 0 al; emitDropIfNonNull ctx el elTy
+      nxt <- emitBinOpFlags ctx "add" "nuw nsw" iv (ci64 1); bEnd <- getInsertBlock ctx
+      addPhiIncoming ctx ivPhi nxt bEnd; emitBr ctx condBB
+      setInsertPoint ctx doneBB
+    freeTokCall ctx val
 
-  public export emitDropOfTy : LlvmVal -> Ty -> DropKind -> EmitM ()
-  emitDropOfTy val ty dk = if not (isManagedTy ty) && ty /= TReuseTok then pure () else case dk of
-    DropToken      => freeTokCall val
-    DropMaybeToken => do fn <- declFreeRt "idris_rt_free_maybe_token" [lPtr] False; _ <- emitCall CCC lVoid fn [val]; pure ()
+  public export emitDropOfTy : EmitCtx s -> LlvmVal -> Ty -> DropKind -> ST s ()
+  emitDropOfTy ctx val ty dk = whenST (isManagedTy ty || ty == TReuseTok) $ case dk of
+    DropToken      => freeTokCall ctx val
+    DropMaybeToken => do fn <- declFreeRt ctx.mod "idris_rt_free_maybe_token" [lPtr] False; _ <- emitCall ctx CCC lVoid fn [val]; pure ()
     _ => case ty of
-      TProd els => do st <- getState; dropProd st.layouts val 0 els (Just dk)
+      TProd els => dropProd ctx val 0 els (Just dk)
       TBuilder => do
-        cell <- emitExtractValue val 0 lPtr; lfn <- declRt "idris_rt_last_maybe_cell" lI1 [lPtr] EffDefault False False False
-        isL <- emitCall CCC lI1 lfn [cell]; emitIfTrue isL "drop.bld" (freeTokCall cell)
+        cell <- emitExtractValue ctx val 0 lPtr
+        lfn <- declRt ctx.mod "idris_rt_last_maybe_cell" lI1 [lPtr] EffDefault False False False
+        isL <- emitCall ctx CCC lI1 lfn [cell]
+        emitIfTrue ctx isL "drop.bld" (freeTokCall ctx cell)
       _ => case dk of
         DropUnshare => case ty of
-          TSum sid => do st <- getState; case findSum sid st.layouts of Just si => if si.maxCellBytes > 0 then emitOnSumHeap val (Just si) "unsh" (emitUnshareFast val) else pure (); Nothing => emitUnshareFast val
-          _ => emitUnshareFast val
-        _ => case ty of
-          TBig => do isL <- emitLastBigFast val; emitIfTrue isL "drop.big" (do p <- emitCastInst "inttoptr" val lPtr; freeTokCall p)
           TSum sid => do
-            st <- getState
-            case findSum sid st.layouts of
-              Nothing => pure ()
-              Just si => if si.maxCellBytes == 0 then pure () else emitOnSumHeap val (Just si) "niche" $ do
-                isL <- emitLastCellFast val
-                emitIfTrue isL "drop.sum" $
-                  if sumNeedsReleaseHelper si
-                    then do modifyState (\s => { neededSumHelpers := nsInsert sid s.neededSumHelpers } s); _ <- emitCall CCC lVoid (sumReleaseName sid) [val]; pure ()
-                    else case uniformNonAtomBytes si.ctors 0 of Just sz => emitFreeSized val sz; Nothing => freeTokCall val
+            msi <- lookupSum ctx.mod sid
+            case msi of
+              Just si => whenST (si.maxCellBytes > 0) (emitOnSumHeap ctx val (Just si) "unsh" (emitUnshareFast ctx val))
+              Nothing => emitUnshareFast ctx val
+          _ => emitUnshareFast ctx val
+        _ => case ty of
+          TBig => do
+            isL <- emitLastBigFast ctx val
+            emitIfTrue ctx isL "drop.big" (do p <- emitCastInst ctx "inttoptr" val lPtr; freeTokCall ctx p)
+          TSum sid => do
+            msi <- lookupSum ctx.mod sid
+            whenJustST msi (\si =>
+              unlessST (si.maxCellBytes == 0) $
+                emitOnSumHeap ctx val (Just si) "niche" $ do
+                  isL <- emitLastCellFast ctx val
+                  emitIfTrue ctx isL "drop.sum" $
+                    ifST (sumNeedsReleaseHelper si)
+                      (do _ <- emitCall ctx CCC lVoid (sumReleaseName sid) [val]; pure ())
+                      (case uniformNonAtomBytes si.ctors 0 of
+                         Just sz => emitFreeSized ctx val sz
+                         Nothing => freeTokCall ctx val))
           _ => do
-            st <- getState; isL <- emitLastMaybeCellFast val
-            emitIfTrue isL "drop.cell" $ case ty of
-              TMemo _      => emitCallMemoDrop val
-              TIORef el    => if isManagedTy el then do v <- loadAt (llvmTy st.layouts el) val 8 (max (alignBytes (tyLayoutAlign st.layouts el)) 1); emitDropIfNonNull v el; emitFreeSized val (8 + tyLayoutSize st.layouts el) else freeTokCall val
-              TIOArray el  => dropObjArray st.layouts val el
-              TArray _ el  => dropObjArray st.layouts val el
-              TLArray _ el => dropObjArray st.layouts val el
-              _            => freeTokCall val
+            let lays = ctx.mod.layouts
+            isL <- emitLastMaybeCellFast ctx val
+            emitIfTrue ctx isL "drop.cell" $ case ty of
+              TMemo _      => emitCallMemoDrop ctx val
+              TIORef el    =>
+                ifST (isManagedTy el)
+                  (do v <- loadAt ctx (llvmTy lays el) val 8 (max (alignBytes (tyLayoutAlign lays el)) 1)
+                      emitDropIfNonNull ctx v el
+                      emitFreeSized ctx val (8 + tyLayoutSize lays el))
+                  (freeTokCall ctx val)
+              TIOArray el  => dropObjArray ctx val el
+              TArray _ el  => dropObjArray ctx val el
+              TLArray _ el => dropObjArray ctx val el
+              _            => freeTokCall ctx val
 
 -- 3. Sum Child-Release, Iterative 0/1/Multi-Self Release, and SCC Step Helpers
 
-public export ensureSumReleaseChildrenHelper : SumLayoutInfo -> EmitM String
-ensureSumReleaseChildrenHelper si = do
-  st <- getState
-  case nmLookup si.sumId st.sumReleaseChildHelpers of
-    Just nm => pure nm
-    Nothing => let nm = sumReleaseChildName si.sumId in do
-      putState ({ sumReleaseChildHelpers := nmInsert si.sumId nm st.sumReleaseChildHelpers } st)
-      emitHelperFn nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC True True (\args => case args of
-        [cur] => do exitBB <- mkBB "exit"; emitSumCtorFieldSwitch cur si "relc.c" exitBB (\cl => do forEachManagedField cur cl (\s, fv => emitDropOfTy fv s.ty DropFull); emitBr exitBB); setInsertPoint exitBB; emitRetVoid
-        _ => emitRetVoid)
+public export ensureSumReleaseChildrenHelper : ModCtx s -> SumLayoutInfo -> ST s String
+ensureSumReleaseChildrenHelper mod si = do
+  let nm = sumReleaseChildName si.sumId
+  done <- testBitST mod.sumReleaseChildDone si.sumId
+  unlessST done $ do
+    setBitST mod.sumReleaseChildDone si.sumId
+    _ <- emitHelperFn mod nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC True True (\ctx, args => case args of
+      [cur] => do
+        exitBB <- mkBB ctx "exit"
+        emitSumCtorFieldSwitch ctx cur si "relc.c" exitBB (\cl => do
+          forEachManagedField ctx cur cl (\s, fv => emitDropOfTy ctx fv s.ty DropFull)
+          emitBr ctx exitBB)
+        setInsertPoint ctx exitBB; emitRetVoid ctx
+      _ => emitRetVoid ctx)
+    pure ()
+  pure nm
 
-public export ensureSccPopFn : EmitM String
-ensureSccPopFn = do
-  st <- getState
-  case st.sccPopFn of
-    Just nm => pure nm
-    Nothing => let nm = "__idris_release_scc_pop" in do
-      putState ({ sccPopFn := Just nm } st)
-      emitHelperFn nm lVoid "" [(lPtr, ""), (lI64, "")] CCTail False True (\args => case args of
-        [_, cnt] => do
-          topFn <- declRt "idris_rt_frame_top" lPtr [] EffDefault False False False; popFn <- declRt "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False
-          top <- emitCall CCC lPtr topFn []; itemPtr <- gep8Signed top (-16)
-          curCell <- loadAt lPtr itemPtr 0 0; curStep <- loadAt lPtr itemPtr 8 0
-          _ <- emitCall CCC lVoid popFn [ci64 16]; rem <- emitBinOpFlags "sub" "nsw" cnt (ci64 1)
-          emitMustTailIndirectVoid curStep [curCell, rem]
-        _ => emitRetVoid)
+public export ensureSccPopFn : ModCtx s -> ST s String
+ensureSccPopFn mod = do
+  let nm = "__idris_release_scc_pop"
+  done <- readSTRef mod.sccPopDoneRef
+  unlessST done $ do
+    writeSTRef mod.sccPopDoneRef True
+    _ <- emitHelperFn mod nm lVoid "" [(lPtr, ""), (lI64, "")] CCTail False True (\ctx, args => case args of
+      [_, cnt] => do
+        topFn <- declRt mod "idris_rt_frame_top" lPtr [] EffDefault False False False
+        popFn <- declRt mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False
+        top <- emitCall ctx CCC lPtr topFn []; itemPtr <- gep8Signed ctx top (-16)
+        curCell <- loadAt ctx lPtr itemPtr 0 0; curStep <- loadAt ctx lPtr itemPtr 8 0
+        _ <- emitCall ctx CCC lVoid popFn [ci64 16]; rem <- emitBinOpFlags ctx "sub" "nsw" cnt (ci64 1)
+        emitMustTailIndirectVoid ctx curStep [curCell, rem]
+      _ => emitRetVoid ctx)
+    pure ()
+  pure nm
 
-public export ensureSumSccStepHelper : Nat -> EmitM String
-ensureSumSccStepHelper sid = do
-  ensureSumSccsComputed; st <- getState
-  case nmLookup sid st.sumSccStepHelpers of
-    Just nm => pure nm
-    Nothing => let nm = sumSccStepName sid in do
-      popName <- ensureSccPopFn
-      modifyState (\s => { sumSccStepHelpers := nmInsert sid nm s.sumSccStepHelpers } s)
-      emitHelperFn nm lVoid "" [(lPtr, cellArgAttrs 8), (lI64, "")] CCTail False True (\args => case args of [c, p] => emitStepBody sid popName c p; _ => emitRetVoid)
+public export ensureSumSccStepHelper : ModCtx s -> Nat -> ST s String
+ensureSumSccStepHelper mod sid = do
+  let nm = sumSccStepName sid
+  done <- testBitST mod.sumSccStepDone sid
+  unlessST done $ do
+    popName <- ensureSccPopFn mod
+    setBitST mod.sumSccStepDone sid
+    _ <- emitHelperFn mod nm lVoid "" [(lPtr, cellArgAttrs 8), (lI64, "")] CCTail False True (\ctx, args =>
+      case args of [c, p] => emitStepBody ctx sid popName c p; _ => emitRetVoid ctx)
+    pure ()
+  pure nm
   where
-    emitStepBody : Nat -> String -> LlvmVal -> LlvmVal -> EmitM ()
-    emitStepBody sid popName curCell initPushed = do
-      st <- getState; entryBB <- getInsertBlock
-      defBB <- mkBB "def"; popOrRetBB <- mkBB "pop.ret"; retBB <- mkBB "ret"; popBB <- mkBB "pop"
-      setInsertPoint popOrRetBB; (popPushedPhi, popPushed) <- createPhi lI64 "pushed"
-      isZ <- emitICmp "eq" popPushed (ci64 0); emitCondBr isZ retBB popBB
-      setInsertPoint retBB; emitRetVoid; setInsertPoint popBB; emitMustTailVoid popName [nullPtr, popPushed]
-      setInsertPoint defBB; freeTokCall curCell; addPhiIncoming popPushedPhi initPushed defBB; emitBr popOrRetBB
-      setInsertPoint entryBB
-      case (findSum sid st.layouts, nmLookup sid st.sumSccGroup) of
+    emitMultiScc : EmitCtx s -> Maybe (LlvmVal, LlvmVal, LlvmVal) -> String -> LlvmVal -> LlvmVal ->
+                   CtorLayout -> List (FieldSlot, LlvmVal) ->
+                   (LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> ST s ()) -> ST s ()
+    emitMultiScc ctx Nothing _ curCell _ cl _ _ = do emitFreeSized ctx curCell (ctorTotalBytes cl); emitRetVoid ctx
+    emitMultiScc ctx (Just (ncS, nsS, npS)) fPush curCell initPushed cl fields tailOrPop = do
+      let mod = ctx.mod
+      storeAt ctx nullPtr ncS 0 0; storeAt ctx nullPtr nsS 0 0; storeAt ctx initPushed npS 0 0
+      let enqueue : LlvmVal -> Nat -> Bool -> ST s ()
+          enqueue v cSid mayPrev = do
+            let chFn = mkConst lPtr (llvmGlobalRef (sumSccStepName cSid))
+            mChSi <- lookupSum mod cSid
+            emitOnSumHeap ctx v mChSi "scc.h" $ do
+              isL <- emitLastCellFast ctx v
+              emitIfTrue ctx isL "scc.p" $ do
+                whenST mayPrev $ do
+                  prev <- loadAt ctx lPtr ncS 0 0; hasP <- emitICmp ctx "ne" prev nullPtr
+                  emitIfTrue ctx hasP "scc.sp" $ do
+                    sl <- emitCall ctx CCC lPtr fPush [ci64 16]; ps <- loadAt ctx lPtr nsS 0 0
+                    storeAt ctx prev sl 0 0; storeAt ctx ps sl 8 0
+                    oldNp <- loadAt ctx lI64 npS 0 0; newNp <- emitBinOp ctx "add" oldNp (ci64 1); storeAt ctx newNp npS 0 0
+                storeAt ctx v ncS 0 0; storeAt ctx chFn nsS 0 0
+      let goFields : Nat -> List (FieldSlot, LlvmVal) -> ST s ()
+          goFields _ [] = pure ()
+          goFields idx ((slot, fv) :: rest) = do
+            case slot.ty of
+              TSum cSid => enqueue fv cSid (idx > 0)
+              TMemo (TSum elSid) => do
+                isL <- emitLastMaybeCellFast ctx fv
+                emitIfTrue ctx isL "scc.memo" $ do
+                  stPtr <- gep8 ctx fv 4; stVal <- loadAt ctx lI32 stPtr 0 0; isC <- emitICmp ctx "eq" stVal (ci32 2)
+                  emitIfElse ctx isC "scc.m"
+                    (do storeAt ctx (ci32 3) stPtr 0 0
+                        rv <- loadAt ctx (llvmTy mod.layouts (TSum elSid)) fv (memoPayloadOffset mod.opts) 0
+                        whenST mod.opts.checkedRuntime $ do
+                          ut <- ensureMemoUntrackFn mod; _ <- emitCall ctx CCC lVoid ut [fv]; pure ()
+                        freeTokCall ctx fv; enqueue rv elSid (idx > 0))
+                    (emitCallMemoDrop ctx fv)
+              _ => pure ()
+            goFields (S idx) rest
+      goFields 0 fields; emitFreeSized ctx curCell (ctorTotalBytes cl)
+      nc <- loadAt ctx lPtr ncS 0 0; ns <- loadAt ctx lPtr nsS 0 0; np <- loadAt ctx lI64 npS 0 0
+      hasNc <- emitICmp ctx "ne" nc nullPtr; tailOrPop hasNc ns nc np
+
+    emitStepBody : EmitCtx s -> Nat -> String -> LlvmVal -> LlvmVal -> ST s ()
+    emitStepBody ctx sid popName curCell initPushed = do
+      let mod = ctx.mod
+      entryBB <- getInsertBlock ctx
+      defBB <- mkBB ctx "def"; popOrRetBB <- mkBB ctx "pop.ret"; retBB <- mkBB ctx "ret"; popBB <- mkBB ctx "pop"
+      setInsertPoint ctx popOrRetBB; (popPushedPhi, popPushed) <- createPhi ctx lI64 "pushed"
+      isZ <- emitICmp ctx "eq" popPushed (ci64 0); emitCondBr ctx isZ retBB popBB
+      setInsertPoint ctx retBB; emitRetVoid ctx; setInsertPoint ctx popBB; emitMustTailVoid ctx popName [nullPtr, popPushed]
+      setInsertPoint ctx defBB; freeTokCall ctx curCell; addPhiIncoming ctx popPushedPhi initPushed defBB; emitBr ctx popOrRetBB
+      setInsertPoint ctx entryBB
+      msi <- lookupSum mod sid
+      mGrp <- lookupNatMap mod.sumSccGroup sid
+      case (msi, mGrp) of
         (Just si, Just myGrp) => do
-          let isSccF : Ty -> Bool
-              isSccF t = case extractSumRef t of Just (tid, _) => nmLookup tid st.sumSccGroup == Just myGrp; Nothing => False
-              needsM = any (\cl => not (ctorIsAtom cl) && let sf = filter (\s => isSccF s.ty) (ctorFields cl) in length sf > 1 || any (\s => case s.ty of TMemo _ => True; _ => False) sf) si.ctors
-          mSlots <- if needsM then do nc <- emitEntryAlloca "nc" lPtr 0; ns <- emitEntryAlloca "ns" lPtr 0; np <- emitEntryAlloca "np" lI64 0; pure (Just (nc, ns, np)) else pure Nothing
-          fPush <- declRt "idris_rt_frame_push" lPtr [lI64] EffDefault False False False
-          let tailOrPop : LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> EmitM ()
-              tailOrPop cond fp cell pushed = do goBB <- mkBB "scc.go"; curBB <- getInsertBlock; addPhiIncoming popPushedPhi pushed curBB; emitCondBr cond goBB popOrRetBB; setInsertPoint goBB; emitMustTailIndirectVoid fp [cell, pushed]
-          emitSumCtorFieldSwitch curCell si "c" defBB (\cl => do
-            sccRev <- foldM (\acc, slot => if isManagedTy slot.ty then do
-                fv <- loadDecorated (llvmTy st.layouts slot.ty) slot.ty curCell slot.byteOffset (max (alignBytes slot.align) 1) False True
-                if isSccF slot.ty then pure ((slot, fv) :: acc) else do emitDropOfTy fv slot.ty DropFull; pure acc
-              else pure acc) [] (ctorFields cl)
+          let isSccFST : Ty -> ST s Bool
+              isSccFST t = case extractSumRef t of
+                Just (tid, _) => do tg <- lookupNatMap mod.sumSccGroup tid; pure (tg == Just myGrp)
+                Nothing => pure False
+          needsMRef <- newSTRef False
+          forEachST si.ctors (\cl =>
+            unlessST (ctorIsAtom cl) $ do
+              cntRef <- newSTRef (the Nat 0)
+              hasMemoRef <- newSTRef False
+              forEachST (ctorFields cl) (\s => do
+                ok <- isSccFST s.ty
+                whenST ok $ do
+                  modifySTRef cntRef S
+                  case s.ty of TMemo _ => writeSTRef hasMemoRef True; _ => pure ())
+              c <- readSTRef cntRef; hm <- readSTRef hasMemoRef
+              whenST (c > 1 || hm) (writeSTRef needsMRef True))
+          needsM <- readSTRef needsMRef
+          mSlots <- ifST needsM
+                      (do nc <- emitEntryAlloca ctx "nc" lPtr 0; ns <- emitEntryAlloca ctx "ns" lPtr 0; np <- emitEntryAlloca ctx "np" lI64 0; pure (Just (nc, ns, np)))
+                      (pure Nothing)
+          fPush <- declRt mod "idris_rt_frame_push" lPtr [lI64] EffDefault False False False
+          let tailOrPop : LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> ST s ()
+              tailOrPop cond fp cell pushed = do
+                goBB <- mkBB ctx "scc.go"; curBB <- getInsertBlock ctx
+                addPhiIncoming ctx popPushedPhi pushed curBB
+                emitCondBr ctx cond goBB popOrRetBB; setInsertPoint ctx goBB
+                emitMustTailIndirectVoid ctx fp [cell, pushed]
+          emitSumCtorFieldSwitch ctx curCell si "c" defBB (\cl => do
+            sccRef <- newSTRef (the (List (FieldSlot, LlvmVal)) [])
+            forEachST (ctorFields cl) (\slot =>
+              whenST (isManagedTy slot.ty) $ do
+                fv <- loadDecorated ctx (llvmTy mod.layouts slot.ty) slot.ty curCell slot.byteOffset (max (alignBytes slot.align) 1) False True
+                inScc <- isSccFST slot.ty
+                ifST inScc
+                  (modifySTRef sccRef ((slot, fv) ::))
+                  (emitDropOfTy ctx fv slot.ty DropFull))
+            sccRev <- readSTRef sccRef
             case reverse sccRev of
-              [] => do emitFreeSized curCell (ctorTotalBytes cl); bb <- getInsertBlock; addPhiIncoming popPushedPhi initPushed bb; emitBr popOrRetBB
+              [] => do
+                emitFreeSized ctx curCell (ctorTotalBytes cl)
+                bb <- getInsertBlock ctx; addPhiIncoming ctx popPushedPhi initPushed bb; emitBr ctx popOrRetBB
               [(s0, fv0)] => case s0.ty of
                 TSum cSid => do
-                  modifyState (\s => { neededSccStepHelpers := nsInsert cSid s.neededSccStepHelpers } s)
-                  dying <- emitIsDyingSum fv0 (findSum cSid st.layouts); emitFreeSized curCell (ctorTotalBytes cl)
+                  mChSi <- lookupSum mod cSid
+                  dying <- emitIsDyingSum ctx fv0 mChSi; emitFreeSized ctx curCell (ctorTotalBytes cl)
                   tailOrPop dying (mkConst lPtr (llvmGlobalRef (sumSccStepName cSid))) fv0 initPushed
-                _ => emitMultiScc st mSlots fPush curCell initPushed cl [(s0, fv0)] tailOrPop
-              fs => emitMultiScc st mSlots fPush curCell initPushed cl fs tailOrPop)
-        _ => emitBr defBB
-      where
-        emitMultiScc : LlvmEmitState -> Maybe (LlvmVal, LlvmVal, LlvmVal) -> String -> LlvmVal -> LlvmVal -> CtorLayout -> List (FieldSlot, LlvmVal) -> (LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> EmitM ()) -> EmitM ()
-        emitMultiScc _ Nothing _ curCell _ cl _ _ = do emitFreeSized curCell (ctorTotalBytes cl); emitRetVoid
-        emitMultiScc st (Just (ncS, nsS, npS)) fPush curCell initPushed cl fields tailOrPop = do
-          storeAt nullPtr ncS 0 0; storeAt nullPtr nsS 0 0; storeAt initPushed npS 0 0
-          let enqueue : LlvmVal -> Nat -> Bool -> EmitM ()
-              enqueue v cSid mayPrev = do
-                modifyState (\s => { neededSccStepHelpers := nsInsert cSid s.neededSccStepHelpers } s)
-                let chFn = mkConst lPtr (llvmGlobalRef (sumSccStepName cSid))
-                emitOnSumHeap v (findSum cSid st.layouts) "scc.h" $ do
-                  isL <- emitLastCellFast v
-                  emitIfTrue isL "scc.p" $ do
-                    if mayPrev
-                      then do
-                        prev <- loadAt lPtr ncS 0 0; hasP <- emitICmp "ne" prev nullPtr
-                        emitIfTrue hasP "scc.sp" $ do
-                          sl <- emitCall CCC lPtr fPush [ci64 16]; ps <- loadAt lPtr nsS 0 0
-                          storeAt prev sl 0 0; storeAt ps sl 8 0
-                          oldNp <- loadAt lI64 npS 0 0; newNp <- emitBinOp "add" oldNp (ci64 1); storeAt newNp npS 0 0
-                      else pure ()
-                    storeAt v ncS 0 0; storeAt chFn nsS 0 0
-          let goFields : Nat -> List (FieldSlot, LlvmVal) -> EmitM ()
-              goFields _ [] = pure ()
-              goFields idx ((slot, fv) :: rest) = do
-                case slot.ty of
-                  TSum cSid => enqueue fv cSid (idx > 0)
-                  TMemo (TSum elSid) => do
-                    isL <- emitLastMaybeCellFast fv
-                    emitIfTrue isL "scc.memo" $ do
-                      stPtr <- gep8 fv 4; stVal <- loadAt lI32 stPtr 0 0; isC <- emitICmp "eq" stVal (ci32 2)
-                      emitIfElse isC "scc.m"
-                        (do storeAt (ci32 3) stPtr 0 0; rv <- loadAt (llvmTy st.layouts (TSum elSid)) fv (memoPayloadOffset st.opts) 0
-                            if st.opts.checkedRuntime then do ut <- ensureMemoUntrackFn; _ <- emitCall CCC lVoid ut [fv]; pure () else pure ()
-                            freeTokCall fv; enqueue rv elSid (idx > 0))
-                        (emitCallMemoDrop fv)
-                  _ => pure ()
-                goFields (S idx) rest
-          goFields 0 fields; emitFreeSized curCell (ctorTotalBytes cl)
-          nc <- loadAt lPtr ncS 0 0; ns <- loadAt lPtr nsS 0 0; np <- loadAt lI64 npS 0 0
-          hasNc <- emitICmp "ne" nc nullPtr; tailOrPop hasNc ns nc np
+                _ => emitMultiScc ctx mSlots fPush curCell initPushed cl [(s0, fv0)] tailOrPop
+              fs => emitMultiScc ctx mSlots fPush curCell initPushed cl fs tailOrPop)
+        _ => emitBr ctx defBB
 
-public export ensureSumReleaseHelper : SumLayoutInfo -> EmitM String
-ensureSumReleaseHelper si = do
-  ensureSumSccsComputed; st <- getState
-  case nmLookup si.sumId st.sumReleaseHelpers of
-    Just nm => pure nm
-    Nothing => let nm = sumReleaseName si.sumId in do
-      putState ({ sumReleaseHelpers := nmInsert si.sumId nm st.sumReleaseHelpers } st)
-      case nmLookup si.sumId st.sumSccGroup of
-        Just _ => do
-          modifyState (\s => { neededSccStepHelpers := nsInsert si.sumId s.neededSccStepHelpers } s)
-          emitHelperFn nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC True True (\args => case args of
-            [a0] => do _ <- emitCall CCTail lVoid (sumSccStepName si.sumId) [a0, ci64 0]; emitRetVoid
-            _ => emitRetVoid)
-        Nothing => emitNonScc nm si
+public export ensureSumReleaseHelper : ModCtx s -> SumLayoutInfo -> ST s String
+ensureSumReleaseHelper mod si = do
+  let nm = sumReleaseName si.sumId
+  done <- testBitST mod.sumReleaseDone si.sumId
+  unlessST done $ do
+    setBitST mod.sumReleaseDone si.sumId
+    mGrp <- lookupNatMap mod.sumSccGroup si.sumId
+    case mGrp of
+      Just _ => do
+        _ <- emitHelperFn mod nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC True True (\ctx, args => case args of
+          [a0] => do _ <- emitCall ctx CCTail lVoid (sumSccStepName si.sumId) [a0, ci64 0]; emitRetVoid ctx
+          _ => emitRetVoid ctx)
+        pure ()
+      Nothing => do _ <- emitNonScc nm si; pure ()
+  pure nm
   where
     maxSelfOf : SumLayoutInfo -> Nat
     maxSelfOf info = foldl (\m, cl => max m (if ctorIsAtom cl then 0 else length (filter (\s => s.ty == TSum info.sumId) (ctorFields cl)))) 0 info.ctors
-    foldSelf : SumLayoutInfo -> List LlvmVal -> LlvmVal -> LlvmVal -> Nat -> EmitM (LlvmVal, LlvmVal)
-    foldSelf _ [] nc wl _ = pure (nc, wl)
-    foldSelf sinfo (fv :: rest) nc wl i = do
-      dying <- emitIsDyingSum fv (Just sinfo)
-      if i == 0 then do nc1 <- emitSelect dying fv nullPtr; foldSelf sinfo rest nc1 wl 1
-        else do
-          preBB <- getInsertBlock; dBB <- mkBB "sd"; mBB <- mkBB "sm"; emitCondBr dying dBB mBB; setInsertPoint dBB
-          hasP <- emitICmp "ne" nc nullPtr
-          newWl <- emitIfValue hasP wl "sp" (do dp <- declRt "idris_rt_dying_push" lPtr [lPtr, lPtr] EffDefault False False False; emitCall CCC lPtr dp [nc, wl])
-          dEnd <- getInsertBlock; emitBr mBB; setInsertPoint mBB
-          (ncP, nc1) <- createPhi lPtr "nc"; addPhiIncoming ncP nc preBB; addPhiIncoming ncP fv dEnd
-          (wP, wl1) <- createPhi lPtr "nw"; addPhiIncoming wP wl preBB; addPhiIncoming wP newWl dEnd
-          foldSelf sinfo rest nc1 wl1 (S i)
-    emitNonScc : String -> SumLayoutInfo -> EmitM String
+
+    foldSelf : EmitCtx s -> SumLayoutInfo -> List LlvmVal -> LlvmVal -> LlvmVal -> Nat -> ST s (LlvmVal, LlvmVal)
+    foldSelf _ _ [] nc wl _ = pure (nc, wl)
+    foldSelf ctx sinfo (fv :: rest) nc wl i = do
+      dying <- emitIsDyingSum ctx fv (Just sinfo)
+      ifST (i == 0)
+        (do nc1 <- emitSelect ctx dying fv nullPtr; foldSelf ctx sinfo rest nc1 wl 1)
+        (do preBB <- getInsertBlock ctx; dBB <- mkBB ctx "sd"; mBB <- mkBB ctx "sm"
+            emitCondBr ctx dying dBB mBB; setInsertPoint ctx dBB
+            hasP <- emitICmp ctx "ne" nc nullPtr
+            newWl <- emitIfValue ctx hasP wl "sp" (do dp <- declRt ctx.mod "idris_rt_dying_push" lPtr [lPtr, lPtr] EffDefault False False False; emitCall ctx CCC lPtr dp [nc, wl])
+            dEnd <- getInsertBlock ctx; emitBr ctx mBB; setInsertPoint ctx mBB
+            (ncP, nc1) <- createPhi ctx lPtr "nc"; addPhiIncoming ctx ncP nc preBB; addPhiIncoming ctx ncP fv dEnd
+            (wP, wl1) <- createPhi ctx lPtr "nw"; addPhiIncoming ctx wP wl preBB; addPhiIncoming ctx wP newWl dEnd
+            foldSelf ctx sinfo rest nc1 wl1 (S i))
+
+    emitNonScc : String -> SumLayoutInfo -> ST s String
     emitNonScc nm info = let maxSelf = maxSelfOf info in
-      emitHelperFn nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC True True (\args => case args of
+      emitHelperFn mod nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC True True (\ctx, args => case args of
         [arg0] => do
-          entryBB <- getInsertBlock; defBB <- mkBB "def"
-          if maxSelf == 0
-            then do
-              emitSumCtorFieldSwitch arg0 info "rel.c" defBB (\cl => do forEachManagedField arg0 cl (\s, fv => emitDropOfTy fv s.ty DropFull); emitFreeSized arg0 (ctorTotalBytes cl); emitRetVoid)
-              setInsertPoint defBB; freeTokCall arg0; emitRetVoid
-            else do
-              let needWl = maxSelf > 1
-              loopBB <- mkBB "loop"; mPopBB <- if needWl then map Just (mkBB "pop") else pure Nothing; exitBB <- mkBB "exit"
-              emitBr loopBB; setInsertPoint loopBB
-              (curPhi, curV) <- createPhi lPtr "cur"; addPhiIncoming curPhi arg0 entryBB
-              mWl <- if needWl then do (p, v) <- createPhi lPtr "wl"; addPhiIncoming p nullPtr entryBB; pure (Just (p, v)) else pure Nothing
-              mPopWl : Maybe PhiId <- case mPopBB of
-                Nothing => pure Nothing
-                Just popBB => do
-                  setInsertPoint popBB; (pPhi, pVal) <- createPhi lPtr "pop.wl"; takeBB <- mkBB "take"
-                  hasW <- emitICmp "ne" pVal nullPtr; emitCondBr hasW takeBB exitBB; setInsertPoint takeBB; addPhiIncoming curPhi pVal takeBB
-                  dnFn <- declRt "idris_rt_dying_next" lPtr [lPtr] EffDefault False False False; nxtWl <- emitCall CCC lPtr dnFn [pVal]
-                  case mWl of Just (wp, _) => addPhiIncoming wp nxtWl takeBB; Nothing => pure ()
-                  emitBr loopBB; pure (Just pPhi)
-              let branchDone : Maybe LlvmVal -> EmitM ()
-                  branchDone mwl = case (mPopBB, mPopWl, mwl) of
-                    (Just pB, Just pP, Just wV) => do bb <- getInsertBlock; addPhiIncoming pP wV bb; emitBr pB
-                    _ => emitBr exitBB
-              setInsertPoint defBB; freeTokCall curV; branchDone (map Builtin.snd mWl); setInsertPoint loopBB
-              emitSumCtorFieldSwitch curV info "rel.c" defBB (\cl => do
-                selfRev <- foldM (\acc, slot => if isManagedTy slot.ty then do
-                    st1 <- getState; fv <- loadDecorated (llvmTy st1.layouts slot.ty) slot.ty curV slot.byteOffset (max (alignBytes slot.align) 1) False True
-                    if slot.ty == TSum info.sumId then pure (fv :: acc) else do emitDropOfTy fv slot.ty DropFull; pure acc
-                  else pure acc) [] (ctorFields cl)
-                (nextCur, wlOut) <- foldSelf info (reverse selfRev) nullPtr (fromMaybe nullPtr (map Builtin.snd mWl)) 0
-                emitFreeSized curV (ctorTotalBytes cl)
-                case selfRev of
-                  [] => branchDone (map (const wlOut) mWl)
-                  _ => do
-                    endBB <- getInsertBlock; addPhiIncoming curPhi nextCur endBB
-                    case mWl of Just (wp, _) => addPhiIncoming wp wlOut endBB; Nothing => pure ()
-                    case mPopWl of Just pp => addPhiIncoming pp wlOut endBB; Nothing => pure ()
-                    hasNc <- emitICmp "ne" nextCur nullPtr; emitCondBr hasNc loopBB (fromMaybe exitBB mPopBB))
-              setInsertPoint exitBB; emitRetVoid
-        _ => emitRetVoid)
+          entryBB <- getInsertBlock ctx; defBB <- mkBB ctx "def"
+          ifST (maxSelf == 0)
+            (do emitSumCtorFieldSwitch ctx arg0 info "rel.c" defBB (\cl => do
+                  forEachManagedField ctx arg0 cl (\s, fv => emitDropOfTy ctx fv s.ty DropFull)
+                  emitFreeSized ctx arg0 (ctorTotalBytes cl); emitRetVoid ctx)
+                setInsertPoint ctx defBB; freeTokCall ctx arg0; emitRetVoid ctx)
+            (do let needWl = maxSelf > 1
+                loopBB <- mkBB ctx "loop"
+                mPopBB <- ifST needWl (map Just (mkBB ctx "pop")) (pure Nothing)
+                exitBB <- mkBB ctx "exit"
+                emitBr ctx loopBB; setInsertPoint ctx loopBB
+                (curPhi, curV) <- createPhi ctx lPtr "cur"; addPhiIncoming ctx curPhi arg0 entryBB
+                mWl <- ifST needWl
+                         (do (p, v) <- createPhi ctx lPtr "wl"; addPhiIncoming ctx p nullPtr entryBB; pure (Just (p, v)))
+                         (pure Nothing)
+                mPopWl : Maybe PhiId <- case mPopBB of
+                  Nothing => pure Nothing
+                  Just popBB => do
+                    setInsertPoint ctx popBB; (pPhi, pVal) <- createPhi ctx lPtr "pop.wl"; takeBB <- mkBB ctx "take"
+                    hasW <- emitICmp ctx "ne" pVal nullPtr; emitCondBr ctx hasW takeBB exitBB
+                    setInsertPoint ctx takeBB; addPhiIncoming ctx curPhi pVal takeBB
+                    dnFn <- declRt ctx.mod "idris_rt_dying_next" lPtr [lPtr] EffDefault False False False
+                    nxtWl <- emitCall ctx CCC lPtr dnFn [pVal]
+                    whenJustST mWl (\(wp, _) => addPhiIncoming ctx wp nxtWl takeBB)
+                    emitBr ctx loopBB; pure (Just pPhi)
+                let branchDone : Maybe LlvmVal -> ST s ()
+                    branchDone mwl = case (mPopBB, mPopWl, mwl) of
+                      (Just pB, Just pP, Just wV) => do bb <- getInsertBlock ctx; addPhiIncoming ctx pP wV bb; emitBr ctx pB
+                      _ => emitBr ctx exitBB
+                setInsertPoint ctx defBB; freeTokCall ctx curV; branchDone (map Builtin.snd mWl); setInsertPoint ctx loopBB
+                emitSumCtorFieldSwitch ctx curV info "rel.c" defBB (\cl => do
+                  selfRef <- newSTRef (the (List LlvmVal) [])
+                  forEachST (ctorFields cl) (\slot =>
+                    whenST (isManagedTy slot.ty) $ do
+                      fv <- loadDecorated ctx (llvmTy ctx.mod.layouts slot.ty) slot.ty curV slot.byteOffset (max (alignBytes slot.align) 1) False True
+                      ifST (slot.ty == TSum info.sumId)
+                        (modifySTRef selfRef (fv ::))
+                        (emitDropOfTy ctx fv slot.ty DropFull))
+                  selfRev <- readSTRef selfRef
+                  (nextCur, wlOut) <- foldSelf ctx info (reverse selfRev) nullPtr (fromMaybe nullPtr (map Builtin.snd mWl)) 0
+                  emitFreeSized ctx curV (ctorTotalBytes cl)
+                  case selfRev of
+                    [] => branchDone (map (const wlOut) mWl)
+                    _ => do
+                      endBB <- getInsertBlock ctx; addPhiIncoming ctx curPhi nextCur endBB
+                      whenJustST mWl (\(wp, _) => addPhiIncoming ctx wp wlOut endBB)
+                      whenJustST mPopWl (\pp => addPhiIncoming ctx pp wlOut endBB)
+                      hasNc <- emitICmp ctx "ne" nextCur nullPtr
+                      emitCondBr ctx hasNc loopBB (fromMaybe exitBB mPopBB))
+                setInsertPoint ctx exitBB; emitRetVoid ctx)
+        _ => emitRetVoid ctx)
 
-public export emitAllSumReleaseHelpers : EmitM ()
-emitAllSumReleaseHelpers = do
-  st <- getState
-  if st.opts.emitNvptxIr then pure () else do
-    ensureSumSccsComputed
-    forEachM st.layouts.sums (\si => if sumNeedsReleaseHelper si then do _ <- ensureSumReleaseHelper si; pure () else pure ())
-    st1 <- getState
-    forEachM st1.layouts.sums (\si => case nmLookup si.sumId st1.sumSccGroup of
-      Just _ => do _ <- ensureSumSccStepHelper si.sumId; pure ()
-      Nothing => pure ())
+public export emitAllSumReleaseHelpers : ModCtx s -> ST s ()
+emitAllSumReleaseHelpers mod =
+  unlessST mod.opts.emitNvptxIr $ do
+    computeSumSccs mod
+    forEachST mod.layouts.sums (\si =>
+      whenST (sumNeedsReleaseHelper si) (do _ <- ensureSumReleaseHelper mod si; pure ()))
+    forEachST mod.layouts.sums (\si => do
+      mg <- lookupNatMap mod.sumSccGroup si.sumId
+      whenJustST mg (\_ => do _ <- ensureSumSccStepHelper mod si.sumId; pure ()))
 
-public export emitReset : LlvmVal -> Ty -> EmitM LlvmVal
+public export emitReset : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
 emitReset = emitResetWith ensureSumReleaseChildrenHelper

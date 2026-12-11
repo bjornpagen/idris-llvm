@@ -1,7 +1,8 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| LLVM 24 type/layout facts, attribute builders, instruction and structured
-||| control-flow emitters, runtime ABI declarations, and static constant pools.
+||| LLVM 24 type/layout facts, attribute builders, flat `Linear.ST` instruction
+||| and structured control-flow emitters, runtime ABI declarations, and static
+||| constant pools.
 module UOp.Emit.LLVM.Constants
 
 import Data.Bits
@@ -10,6 +11,7 @@ import Data.Maybe
 import Data.Nat
 import Data.SnocList
 import Data.String
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Effects
@@ -21,8 +23,10 @@ import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.Layout
+import UOp.Pass.STTables
 import UOp.Emit.LLVM.Types
 
+%hide Prelude.(>>)
 %default total
 
 -- 1. Layout Size/Alignment, Type Facts, and Function Attribute Builders
@@ -126,7 +130,7 @@ intRangeFor _ _ = Nothing
 
 public export
 fmtAttrs : List (Maybe String) -> String
-fmtAttrs = joinBy " " . catMaybes
+fmtAttrs = fastJoinBy " " . catMaybes
 
 public export
 paramAttrsForTy : LayoutTable -> Ty -> Bool -> String
@@ -224,53 +228,6 @@ public export
 isKernelFn : FnGraph -> Bool
 isKernelFn fg = any (\nd => hasNodeFlag nd.flags nfGpuKernel) fg.nodes
 
-||| Exact fuel-free fixpoint over `mod.fns` computing which functions use `tailcc`
-||| so every eligible `OpTailCall` with `nfMustTail` and matching `retTy` lowers
-||| to `musttail call tailcc`.
-public export
-computeTailCallConventions : UIRModule -> LlvmEmitOptions -> (NatSet, StrMap CallConv)
-computeTailCallConventions mod opts =
-  if opts.emitNvptxIr then (nsEmpty, smEmpty)
-  else
-    let indexed  = zipIdx 0 mod.fns
-        nameIdx  = smFromList (map (\(i, f) => (f.fnName, i)) indexed)
-        retByIdx = nmFromList (map (\(i, f) => (i, f.retTy)) indexed)
-        flags    = fixpoint mod.fns indexed nameIdx retByIdx nsEmpty
-        byName   = smFromList (map (\(i, f) => (f.fnName, if nsMember i flags then CCTail else CCC)) indexed)
-    in (flags, byName)
-  where
-    zipIdx : Nat -> List a -> List (Nat, a)
-    zipIdx _ []        = []
-    zipIdx i (x :: xs) = (i, x) :: zipIdx (S i) xs
-
-    stepFn : StrMap Nat -> NatMap Ty -> (NatSet, Bool) -> (Nat, FnGraph) -> (NatSet, Bool)
-    stepFn nameIdx retByIdx acc (i, fg) = foldl (stepNode i fg.retTy) acc fg.nodes
-      where
-        markBoth : Nat -> Nat -> (NatSet, Bool) -> (NatSet, Bool)
-        markBoth a b (s, chg) =
-          let ca = not (nsMember a s)
-              s1 = if ca then nsInsert a s else s
-              cb = not (nsMember b s1)
-              s2 = if cb then nsInsert b s1 else s1
-          in (s2, chg || ca || cb)
-
-        stepNode : Nat -> Ty -> (NatSet, Bool) -> UOpNode -> (NatSet, Bool)
-        stepNode callerIdx callerRet st nd =
-          if nd.op /= OpTailCall || not (hasNodeFlag nd.flags nfMustTail) then st
-          else case nd.arg of
-            ArgCall idx nm =>
-              let mCallee = if nm /= "" then smLookup nm nameIdx else Just idx
-              in case mCallee of
-                Nothing => st
-                Just ci => if nmLookup ci retByIdx == Just callerRet then markBoth callerIdx ci st else st
-            _ => st
-
-    fixpoint : List FnGraph -> List (Nat, FnGraph) -> StrMap Nat -> NatMap Ty -> NatSet -> NatSet
-    fixpoint [] _ _ _ s = s
-    fixpoint (_ :: rest) indexed nameIdx retByIdx s =
-      let (s', changed) = foldl (stepFn nameIdx retByIdx) (s, False) indexed
-      in if changed then fixpoint rest indexed nameIdx retByIdx s' else s'
-
 pow2Int : Nat -> Integer
 pow2Int Z     = 1
 pow2Int (S k) = 2 * pow2Int k
@@ -285,256 +242,261 @@ makeMaskedIntConst bw raw =
 -- 2. Low-Level LLVM 24 Instruction Builders
 
 public export
-gep8 : LlvmVal -> Nat -> EmitM LlvmVal
-gep8 p Z   = pure p
-gep8 p off = do
-  r <- freshReg "gep"
-  emitLine (r ++ " = getelementptr inbounds i8, ptr " ++ p.repr ++ ", i64 " ++ show off)
+gep8 : EmitCtx s -> LlvmVal -> Nat -> ST s LlvmVal
+gep8 _   p Z   = pure p
+gep8 ctx p off = do
+  r <- freshReg ctx "gep"
+  emitLine ctx (r ++ " = getelementptr inbounds i8, ptr " ++ p.repr ++ ", i64 " ++ show off)
   pure (mkReg lPtr r)
 
 public export
-gep8Signed : LlvmVal -> Integer -> EmitM LlvmVal
-gep8Signed p 0   = pure p
-gep8Signed p off = do
-  r <- freshReg "gep"
-  emitLine (r ++ " = getelementptr inbounds i8, ptr " ++ p.repr ++ ", i64 " ++ show off)
+gep8Signed : EmitCtx s -> LlvmVal -> Integer -> ST s LlvmVal
+gep8Signed _   p 0   = pure p
+gep8Signed ctx p off = do
+  r <- freshReg ctx "gep"
+  emitLine ctx (r ++ " = getelementptr inbounds i8, ptr " ++ p.repr ++ ", i64 " ++ show off)
   pure (mkReg lPtr r)
 
 public export
-emitElemPtr : LlvmVal -> LlvmVal -> Nat -> Nat -> EmitM LlvmVal
-emitElemPtr base idx eb hdr = do
+emitElemPtr : EmitCtx s -> LlvmVal -> LlvmVal -> Nat -> Nat -> ST s LlvmVal
+emitElemPtr ctx base idx eb hdr = do
   let stepTy = if max eb 1 == 1 then lI8 else LArray (max eb 1) lI8
-  b <- gep8 base hdr
-  r <- freshReg "ep"
-  emitLine (r ++ " = getelementptr inbounds " ++ showLlvmTy stepTy ++ ", ptr " ++ b.repr ++ ", " ++ showTypedVal idx)
+  b <- gep8 ctx base hdr
+  r <- freshReg ctx "ep"
+  emitLine ctx (r ++ " = getelementptr inbounds " ++ showLlvmTy stepTy ++ ", ptr " ++ b.repr ++ ", " ++ showTypedVal idx)
   pure (mkReg lPtr r)
 
-emitLoadRaw : LlvmTy -> LlvmVal -> Nat -> Nat -> List String -> EmitM LlvmVal
-emitLoadRaw ty p off al mds = do
-  ptr <- gep8 p off
-  r   <- freshReg "ld"
-  emitLine (r ++ " = load " ++ showLlvmTy ty ++ ", ptr " ++ ptr.repr
-            ++ (if al > 0 then ", align " ++ show al else "")
-            ++ concatMap (", " ++) mds)
+emitLoadRaw : EmitCtx s -> LlvmTy -> LlvmVal -> Nat -> Nat -> List String -> ST s LlvmVal
+emitLoadRaw ctx ty p off al mds = do
+  ptr <- gep8 ctx p off
+  r   <- freshReg ctx "ld"
+  let mdStr = case mds of
+                [] => ""
+                xs => fastConcat (map (", " ++) xs)
+  emitLine ctx (r ++ " = load " ++ showLlvmTy ty ++ ", ptr " ++ ptr.repr
+                ++ (if al > 0 then ", align " ++ show al else "") ++ mdStr)
   pure (mkReg ty r)
 
 public export
-loadAt : LlvmTy -> LlvmVal -> Nat -> Nat -> EmitM LlvmVal
-loadAt ty p off al = emitLoadRaw ty p off al []
+loadAt : EmitCtx s -> LlvmTy -> LlvmVal -> Nat -> Nat -> ST s LlvmVal
+loadAt ctx ty p off al = emitLoadRaw ctx ty p off al []
 
 public export
-loadInv : LlvmTy -> LlvmVal -> Nat -> Nat -> EmitM LlvmVal
-loadInv ty p off al = emitLoadRaw ty p off al ["!invariant.group !0"]
+loadInv : EmitCtx s -> LlvmTy -> LlvmVal -> Nat -> Nat -> ST s LlvmVal
+loadInv ctx ty p off al = emitLoadRaw ctx ty p off al ["!invariant.group !0"]
 
 public export
-loadWithRange : LlvmTy -> LlvmVal -> Nat -> Nat -> Bool -> Nat -> Integer -> Integer -> EmitM LlvmVal
-loadWithRange ty p off al isInv bits lo hi =
+loadWithRange : EmitCtx s -> LlvmTy -> LlvmVal -> Nat -> Nat -> Bool -> Nat -> Integer -> Integer -> ST s LlvmVal
+loadWithRange ctx ty p off al isInv bits lo hi =
   let base = if isInv then ["!invariant.group !0"] else []
   in if lo == hi || (bits < 64 && hi >= pow2Int bits)
-       then emitLoadRaw ty p off al base
+       then emitLoadRaw ctx ty p off al base
        else do
-         m <- internMd ("!{i" ++ show bits ++ " " ++ show lo ++ ", i" ++ show bits ++ " " ++ show hi ++ "}")
-         emitLoadRaw ty p off al (base ++ ["!range !" ++ show m])
+         m <- internMd ctx.mod ("!{i" ++ show bits ++ " " ++ show lo ++ ", i" ++ show bits ++ " " ++ show hi ++ "}")
+         emitLoadRaw ctx ty p off al (base ++ ["!range !" ++ show m])
 
 public export
-loadDecorated : LlvmTy -> Ty -> LlvmVal -> Nat -> Nat -> Bool -> Bool -> EmitM LlvmVal
-loadDecorated lty ty p off al isInv attachPtr = do
-  st <- getState
+loadDecorated : EmitCtx s -> LlvmTy -> Ty -> LlvmVal -> Nat -> Nat -> Bool -> Bool -> ST s LlvmVal
+loadDecorated ctx lty ty p off al isInv attachPtr =
   let inv = if isInv then ["!invariant.group !0"] else []
-  case lty of
+  in case lty of
     LPtr =>
-      if not attachPtr then emitLoadRaw lty p off al inv
+      if not attachPtr then emitLoadRaw ctx lty p off al inv
       else
-        let pf = ptrFactsFor st.layouts ty
+        let pf = ptrFactsFor ctx.mod.layouts ty
             nn = if pf.nonNull then ["!nonnull !0"] else []
         in do
           am <- if pf.align > 1
-                  then do m <- internMd ("!{i64 " ++ show pf.align ++ "}"); pure ["!align !" ++ show m]
+                  then do m <- internMd ctx.mod ("!{i64 " ++ show pf.align ++ "}"); pure ["!align !" ++ show m]
                   else pure []
-          emitLoadRaw lty p off al (inv ++ nn ++ am)
-    LInt bw => case intRangeFor st.layouts ty of
-      Just rg => if rg.bits == bw then loadWithRange lty p off al isInv bw 0 rg.hi else emitLoadRaw lty p off al inv
-      Nothing => emitLoadRaw lty p off al inv
-    _ => emitLoadRaw lty p off al inv
+          emitLoadRaw ctx lty p off al (inv ++ nn ++ am)
+    LInt bw => case intRangeFor ctx.mod.layouts ty of
+      Just rg => if rg.bits == bw then loadWithRange ctx lty p off al isInv bw 0 rg.hi else emitLoadRaw ctx lty p off al inv
+      Nothing => emitLoadRaw ctx lty p off al inv
+    _ => emitLoadRaw ctx lty p off al inv
 
-emitStoreRaw : LlvmVal -> LlvmVal -> Nat -> Nat -> Bool -> EmitM ()
-emitStoreRaw v p off al isInv = do
-  ptr <- gep8 p off
-  emitLine ("store " ++ showLlvmTy v.ty ++ " " ++ v.repr ++ ", ptr " ++ ptr.repr
-            ++ (if al > 0 then ", align " ++ show al else "")
-            ++ (if isInv then ", !invariant.group !0" else ""))
-
-public export
-storeAt : LlvmVal -> LlvmVal -> Nat -> Nat -> EmitM ()
-storeAt v p off al = emitStoreRaw v p off al False
+emitStoreRaw : EmitCtx s -> LlvmVal -> LlvmVal -> Nat -> Nat -> Bool -> ST s ()
+emitStoreRaw ctx v p off al isInv = do
+  ptr <- gep8 ctx p off
+  emitLine ctx ("store " ++ showLlvmTy v.ty ++ " " ++ v.repr ++ ", ptr " ++ ptr.repr
+                ++ (if al > 0 then ", align " ++ show al else "")
+                ++ (if isInv then ", !invariant.group !0" else ""))
 
 public export
-storeInv : LlvmVal -> LlvmVal -> Nat -> Nat -> EmitM ()
-storeInv v p off al = emitStoreRaw v p off al True
+storeAt : EmitCtx s -> LlvmVal -> LlvmVal -> Nat -> Nat -> ST s ()
+storeAt ctx v p off al = emitStoreRaw ctx v p off al False
 
 public export
-emitBr : BlockId -> EmitM ()
-emitBr dst = do
-  lbl <- getBlockLabel dst
-  emitTermWithSuccs ("br label " ++ llvmLocalRef lbl) [dst]
+storeInv : EmitCtx s -> LlvmVal -> LlvmVal -> Nat -> Nat -> ST s ()
+storeInv ctx v p off al = emitStoreRaw ctx v p off al True
 
 public export
-emitBrLoopMd : BlockId -> Nat -> EmitM ()
-emitBrLoopMd dst mdId = do
-  lbl <- getBlockLabel dst
-  emitTermWithSuccs ("br label " ++ llvmLocalRef lbl ++ ", !llvm.loop !" ++ show mdId) [dst]
+emitBr : EmitCtx s -> BlockId -> ST s ()
+emitBr ctx dst = do
+  lbl <- getBlockLabelRef ctx dst
+  emitTermWithSuccs ctx ("br label " ++ lbl) [dst]
 
 public export
-emitCondBr : LlvmVal -> BlockId -> BlockId -> EmitM ()
-emitCondBr c t f = do
-  tl <- getBlockLabel t
-  fl <- getBlockLabel f
-  emitTermWithSuccs ("br i1 " ++ c.repr ++ ", label " ++ llvmLocalRef tl ++ ", label " ++ llvmLocalRef fl) [t, f]
+emitBrLoopMd : EmitCtx s -> BlockId -> Nat -> ST s ()
+emitBrLoopMd ctx dst mdId = do
+  lbl <- getBlockLabelRef ctx dst
+  emitTermWithSuccs ctx ("br label " ++ lbl ++ ", !llvm.loop !" ++ show mdId) [dst]
 
 public export
-emitSwitch : LlvmVal -> BlockId -> List (LlvmVal, BlockId) -> EmitM ()
-emitSwitch scrut defBB arms = do
-  dl <- getBlockLabel defBB
-  as <- foldM (\acc, (cv, bb) => do
-          l <- getBlockLabel bb
-          pure (acc :< ("    " ++ showLlvmTy cv.ty ++ " " ++ cv.repr ++ ", label " ++ llvmLocalRef l)))
-        [<] arms
-  let pfx  = "switch " ++ showLlvmTy scrut.ty ++ " " ++ scrut.repr ++ ", label " ++ llvmLocalRef dl
+emitCondBr : EmitCtx s -> LlvmVal -> BlockId -> BlockId -> ST s ()
+emitCondBr ctx c t f = do
+  tl <- getBlockLabelRef ctx t
+  fl <- getBlockLabelRef ctx f
+  emitTermWithSuccs ctx ("br i1 " ++ c.repr ++ ", label " ++ tl ++ ", label " ++ fl) [t, f]
+
+public export
+emitSwitch : EmitCtx s -> LlvmVal -> BlockId -> List (LlvmVal, BlockId) -> ST s ()
+emitSwitch ctx scrut defBB arms = do
+  dl <- getBlockLabelRef ctx defBB
+  armLines <- mapListST (\(cv, bb) => do
+                l <- getBlockLabelRef ctx bb
+                pure ("    " ++ showLlvmTy cv.ty ++ " " ++ cv.repr ++ ", label " ++ l)) arms
+  let pfx  = "switch " ++ showLlvmTy scrut.ty ++ " " ++ scrut.repr ++ ", label " ++ dl
       scs  = defBB :: map Builtin.snd arms
-      body = case as <>> [] of
+      body = case armLines of
                [] => pfx ++ " []"
-               xs => pfx ++ " [\n" ++ unlines xs ++ "  ]"
-  emitTermWithSuccs body scs
+               xs => pfx ++ " [\n" ++ fastUnlines xs ++ "  ]"
+  emitTermWithSuccs ctx body scs
 
 public export
-emitRet : LlvmVal -> EmitM ()
-emitRet v = emitTerm ("ret " ++ showLlvmTy v.ty ++ " " ++ v.repr)
+emitRet : EmitCtx s -> LlvmVal -> ST s ()
+emitRet ctx v = emitTerm ctx ("ret " ++ showLlvmTy v.ty ++ " " ++ v.repr)
 
 public export
-emitRetVoid : EmitM ()
-emitRetVoid = emitTerm "ret void"
+emitRetVoid : EmitCtx s -> ST s ()
+emitRetVoid ctx = emitTerm ctx "ret void"
 
 public export
-emitUnreachable : EmitM ()
-emitUnreachable = emitTerm "unreachable"
+emitUnreachable : EmitCtx s -> ST s ()
+emitUnreachable ctx = emitTerm ctx "unreachable"
 
-emitCmp : String -> String -> LlvmVal -> LlvmVal -> EmitM LlvmVal
-emitCmp ins p a b = do
-  r <- freshReg ins
-  emitLine (r ++ " = " ++ ins ++ " " ++ p ++ " " ++ showLlvmTy a.ty ++ " " ++ a.repr ++ ", " ++ b.repr)
+emitCmp : EmitCtx s -> String -> String -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitCmp ctx ins p a b = do
+  r <- freshReg ctx ins
+  emitLine ctx (r ++ " = " ++ ins ++ " " ++ p ++ " " ++ showLlvmTy a.ty ++ " " ++ a.repr ++ ", " ++ b.repr)
   pure (mkReg lI1 r)
 
-public export emitICmp, emitFCmp : String -> LlvmVal -> LlvmVal -> EmitM LlvmVal
-emitICmp = emitCmp "icmp"
-emitFCmp = emitCmp "fcmp"
+public export
+emitICmp : EmitCtx s -> String -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitICmp ctx = emitCmp ctx "icmp"
 
 public export
-emitBinOpFlags : String -> String -> LlvmVal -> LlvmVal -> EmitM LlvmVal
-emitBinOpFlags op fl a b = do
-  r <- freshReg op
-  emitLine (r ++ " = " ++ op ++ (if fl == "" then "" else " " ++ fl) ++ " " ++ showLlvmTy a.ty ++ " " ++ a.repr ++ ", " ++ b.repr)
+emitFCmp : EmitCtx s -> String -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitFCmp ctx = emitCmp ctx "fcmp"
+
+public export
+emitBinOpFlags : EmitCtx s -> String -> String -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitBinOpFlags ctx op fl a b = do
+  r <- freshReg ctx op
+  emitLine ctx (r ++ " = " ++ op ++ (if fl == "" then "" else " " ++ fl) ++ " " ++ showLlvmTy a.ty ++ " " ++ a.repr ++ ", " ++ b.repr)
   pure (mkReg a.ty r)
 
 public export
-emitBinOp : String -> LlvmVal -> LlvmVal -> EmitM LlvmVal
-emitBinOp op = emitBinOpFlags op ""
+emitBinOp : EmitCtx s -> String -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitBinOp ctx op = emitBinOpFlags ctx op ""
 
 public export
-emitSelect : LlvmVal -> LlvmVal -> LlvmVal -> EmitM LlvmVal
-emitSelect c t f = do
-  r <- freshReg "sel"
-  emitLine (r ++ " = select i1 " ++ c.repr ++ ", " ++ showLlvmTy t.ty ++ " " ++ t.repr ++ ", " ++ showLlvmTy f.ty ++ " " ++ f.repr)
+emitSelect : EmitCtx s -> LlvmVal -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitSelect ctx c t f = do
+  r <- freshReg ctx "sel"
+  emitLine ctx (r ++ " = select i1 " ++ c.repr ++ ", " ++ showLlvmTy t.ty ++ " " ++ t.repr ++ ", " ++ showLlvmTy f.ty ++ " " ++ f.repr)
   pure (mkReg t.ty r)
 
 public export
-emitCastInst : String -> LlvmVal -> LlvmTy -> EmitM LlvmVal
-emitCastInst op v dst =
+emitCastInst : EmitCtx s -> String -> LlvmVal -> LlvmTy -> ST s LlvmVal
+emitCastInst ctx op v dst =
   if v.ty == dst && elem op ["sext", "zext", "trunc", "bitcast", "fpext", "fptrunc"]
     then pure v
     else do
-      r <- freshReg op
-      emitLine (r ++ " = " ++ op ++ " " ++ showLlvmTy v.ty ++ " " ++ v.repr ++ " to " ++ showLlvmTy dst)
+      r <- freshReg ctx op
+      emitLine ctx (r ++ " = " ++ op ++ " " ++ showLlvmTy v.ty ++ " " ++ v.repr ++ " to " ++ showLlvmTy dst)
       pure (mkReg dst r)
 
 public export
-emitExtractValue : LlvmVal -> Nat -> LlvmTy -> EmitM LlvmVal
-emitExtractValue agg i elTy = do
-  r <- freshReg "ev"
-  emitLine (r ++ " = extractvalue " ++ showLlvmTy agg.ty ++ " " ++ agg.repr ++ ", " ++ show i)
+emitExtractValue : EmitCtx s -> LlvmVal -> Nat -> LlvmTy -> ST s LlvmVal
+emitExtractValue ctx agg i elTy = do
+  r <- freshReg ctx "ev"
+  emitLine ctx (r ++ " = extractvalue " ++ showLlvmTy agg.ty ++ " " ++ agg.repr ++ ", " ++ show i)
   pure (mkReg elTy r)
 
 public export
-emitInsertValue : LlvmVal -> LlvmVal -> Nat -> EmitM LlvmVal
-emitInsertValue agg val i = do
-  r <- freshReg "iv"
-  emitLine (r ++ " = insertvalue " ++ showLlvmTy agg.ty ++ " " ++ agg.repr ++ ", " ++ showLlvmTy val.ty ++ " " ++ val.repr ++ ", " ++ show i)
+emitInsertValue : EmitCtx s -> LlvmVal -> LlvmVal -> Nat -> ST s LlvmVal
+emitInsertValue ctx agg val i = do
+  r <- freshReg ctx "iv"
+  emitLine ctx (r ++ " = insertvalue " ++ showLlvmTy agg.ty ++ " " ++ agg.repr ++ ", " ++ showLlvmTy val.ty ++ " " ++ val.repr ++ ", " ++ show i)
   pure (mkReg agg.ty r)
 
 public export
-emitCallCore : String -> CallConv -> LlvmTy -> String -> List LlvmVal -> EmitM LlvmVal
-emitCallCore tp cc rt ref args =
+emitCallCore : EmitCtx s -> String -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
+emitCallCore ctx tp cc rt ref args =
   let rhs = tp ++ "call " ++ showCC cc ++ showLlvmTy rt ++ " " ++ ref
-            ++ "(" ++ joinBy ", " (map (\v => showLlvmTy v.ty ++ " " ++ v.repr) args) ++ ")"
+            ++ "(" ++ fastJoinBy ", " (map (\v => showLlvmTy v.ty ++ " " ++ v.repr) args) ++ ")"
   in case rt of
-    LVoid => do emitLine rhs; pure unitVal
-    _     => do r <- freshReg "c"; emitLine (r ++ " = " ++ rhs); pure (mkReg rt r)
+    LVoid => do emitLine ctx rhs; pure unitVal
+    _     => do r <- freshReg ctx "c"; emitLine ctx (r ++ " = " ++ rhs); pure (mkReg rt r)
 
 public export
-emitCall : CallConv -> LlvmTy -> String -> List LlvmVal -> EmitM LlvmVal
-emitCall cc rt nm = emitCallCore "" cc rt (llvmGlobalRef nm)
+emitCall : EmitCtx s -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
+emitCall ctx cc rt nm = emitCallCore ctx "" cc rt (llvmGlobalRef nm)
 
 public export
-emitIndirectCall : CallConv -> LlvmTy -> LlvmVal -> List LlvmVal -> EmitM LlvmVal
-emitIndirectCall cc rt fp = emitCallCore "" cc rt fp.repr
+emitCallRef : EmitCtx s -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
+emitCallRef ctx cc rt ref = emitCallCore ctx "" cc rt ref
 
 public export
-emitMustTailVoid : String -> List LlvmVal -> EmitM ()
-emitMustTailVoid nm args = do
-  _ <- emitCallCore "musttail " CCTail lVoid (llvmGlobalRef nm) args
-  emitRetVoid
+emitIndirectCall : EmitCtx s -> CallConv -> LlvmTy -> LlvmVal -> List LlvmVal -> ST s LlvmVal
+emitIndirectCall ctx cc rt fp = emitCallCore ctx "" cc rt fp.repr
 
 public export
-emitMustTailIndirectVoid : LlvmVal -> List LlvmVal -> EmitM ()
-emitMustTailIndirectVoid fp args = do
-  _ <- emitCallCore "musttail " CCTail lVoid fp.repr args
-  emitRetVoid
+emitMustTailVoid : EmitCtx s -> String -> List LlvmVal -> ST s ()
+emitMustTailVoid ctx nm args = do
+  _ <- emitCallCore ctx "musttail " CCTail lVoid (llvmGlobalRef nm) args
+  emitRetVoid ctx
 
 public export
-emitIntrinsic : String -> LlvmTy -> List LlvmVal -> EmitM LlvmVal
-emitIntrinsic nm rt args = do
-  _ <- declareExtern (MkExternDecl nm "" "" rt (map (\v => (v.ty, "")) args) False CCC)
-  emitCall CCC rt nm args
+emitMustTailIndirectVoid : EmitCtx s -> LlvmVal -> List LlvmVal -> ST s ()
+emitMustTailIndirectVoid ctx fp args = do
+  _ <- emitCallCore ctx "musttail " CCTail lVoid fp.repr args
+  emitRetVoid ctx
 
 public export
-emitLaunderInvGroup : LlvmVal -> EmitM LlvmVal
-emitLaunderInvGroup p = emitIntrinsic "llvm.launder.invariant.group.p0" lPtr [p]
+emitIntrinsic : EmitCtx s -> String -> LlvmTy -> List LlvmVal -> ST s LlvmVal
+emitIntrinsic ctx nm rt args = do
+  _ <- declareExtern ctx.mod (MkExternDecl nm "" "" rt (map (\v => (v.ty, "")) args) False CCC)
+  emitCall ctx CCC rt nm args
 
 public export
-emitMemSetZero : LlvmVal -> LlvmVal -> Nat -> EmitM ()
-emitMemSetZero dst len al = do
-  _ <- declareExtern (MkExternDecl "llvm.memset.p0.i64" "" "" lVoid
+emitLaunderInvGroup : EmitCtx s -> LlvmVal -> ST s LlvmVal
+emitLaunderInvGroup ctx p = emitIntrinsic ctx "llvm.launder.invariant.group.p0" lPtr [p]
+
+public export
+emitMemSetZero : EmitCtx s -> LlvmVal -> LlvmVal -> Nat -> ST s ()
+emitMemSetZero ctx dst len al = do
+  _ <- declareExtern ctx.mod (MkExternDecl "llvm.memset.p0.i64" "" "" lVoid
          [(lPtr, "writeonly captures(none)"), (lI8, ""), (lI64, ""), (lI1, "immarg")] False CCC)
-  emitLine ("call void @llvm.memset.p0.i64("
-            ++ (if al > 1 then "ptr align " ++ show al ++ " " else "ptr ")
-            ++ dst.repr ++ ", i8 0, i64 " ++ len.repr ++ ", i1 false)")
+  emitLine ctx ("call void @llvm.memset.p0.i64("
+                ++ (if al > 1 then "ptr align " ++ show al ++ " " else "ptr ")
+                ++ dst.repr ++ ", i8 0, i64 " ++ len.repr ++ ", i1 false)")
 
 -- 3. Helper Function Emitter & Structured Control-Flow Combinators
 
 public export
-emitHelperFn : String -> LlvmTy -> String -> List (LlvmTy, String) -> CallConv -> Bool -> Bool ->
-               (List LlvmVal -> EmitM ()) -> EmitM String
-emitHelperFn name retTy retAttrs params cc cold noInline body = do
-  st   <- getState
-  mGrp <- internAttrGroup (targetFnAttrs st.opts cold noInline)
+emitHelperFn : ModCtx s -> String -> LlvmTy -> String -> List (LlvmTy, String) -> CallConv -> Bool -> Bool ->
+               (EmitCtx s -> List LlvmVal -> ST s ()) -> ST s String
+emitHelperFn mod name retTy retAttrs params cc cold noInline body = do
+  mGrp <- internAttrGroup mod (targetFnAttrs mod.opts cold noInline)
   let (pStrs, argVals) = mkP 0 params
-      hdr = "define internal " ++ (if st.opts.emitNvptxIr then "" else "dso_local ")
+      hdr = "define internal " ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")
             ++ showCC cc ++ (if retAttrs == "" then "" else retAttrs ++ " ")
             ++ showLlvmTy retTy ++ " " ++ llvmGlobalRef name
-            ++ "(" ++ joinBy ", " pStrs ++ ")"
+            ++ "(" ++ fastJoinBy ", " pStrs ++ ")"
             ++ maybe "" (\g => " #" ++ show g) mGrp ++ " {"
-  prev <- beginFn hdr
-  body argVals
-  finishHelperFn prev
+  withHelperFnBuf mod hdr (\subCtx => body subCtx argVals)
   pure name
   where
     mkP : Nat -> List (LlvmTy, String) -> (List String, List LlvmVal)
@@ -545,78 +507,77 @@ emitHelperFn name retTy retAttrs params cc cold noInline body = do
       in ((showLlvmTy t ++ (if a == "" then " " else " " ++ a ++ " ") ++ nm) :: rs, mkReg t nm :: vs)
 
 public export
-emitIfTrue : LlvmVal -> String -> EmitM () -> EmitM ()
-emitIfTrue c tag body = do
-  t <- mkBB (tag ++ ".then")
-  d <- mkBB (tag ++ ".done")
-  emitCondBr c t d
-  setInsertPoint t
+emitIfTrue : EmitCtx s -> LlvmVal -> String -> ST s () -> ST s ()
+emitIfTrue ctx c tag body = do
+  t <- mkBB ctx (tag ++ ".then")
+  d <- mkBB ctx (tag ++ ".done")
+  emitCondBr ctx c t d
+  setInsertPoint ctx t
   body
-  ht <- hasTerminator
-  if ht then pure () else emitBr d
-  setInsertPoint d
+  ht <- hasTerminator ctx
+  unlessST ht (emitBr ctx d)
+  setInsertPoint ctx d
 
 public export
-emitIfElse : LlvmVal -> String -> EmitM () -> EmitM () -> EmitM ()
-emitIfElse c tag tFn eFn = do
-  t <- mkBB (tag ++ ".t")
-  e <- mkBB (tag ++ ".f")
-  d <- mkBB (tag ++ ".d")
-  emitCondBr c t e
-  setInsertPoint t
+emitIfElse : EmitCtx s -> LlvmVal -> String -> ST s () -> ST s () -> ST s ()
+emitIfElse ctx c tag tFn eFn = do
+  t <- mkBB ctx (tag ++ ".t")
+  e <- mkBB ctx (tag ++ ".f")
+  d <- mkBB ctx (tag ++ ".d")
+  emitCondBr ctx c t e
+  setInsertPoint ctx t
   tFn
-  ht <- hasTerminator
-  if ht then pure () else emitBr d
-  setInsertPoint e
+  ht <- hasTerminator ctx
+  unlessST ht (emitBr ctx d)
+  setInsertPoint ctx e
   eFn
-  he <- hasTerminator
-  if he then pure () else emitBr d
-  setInsertPoint d
+  he <- hasTerminator ctx
+  unlessST he (emitBr ctx d)
+  setInsertPoint ctx d
 
 public export
-emitIfValue : LlvmVal -> LlvmVal -> String -> EmitM LlvmVal -> EmitM LlvmVal
-emitIfValue c ev tag tFn = do
-  pre <- getInsertBlock
-  t   <- mkBB (tag ++ ".then")
-  d   <- mkBB (tag ++ ".done")
-  emitCondBr c t d
-  setInsertPoint t
+emitIfValue : EmitCtx s -> LlvmVal -> LlvmVal -> String -> ST s LlvmVal -> ST s LlvmVal
+emitIfValue ctx c ev tag tFn = do
+  pre <- getInsertBlock ctx
+  t   <- mkBB ctx (tag ++ ".then")
+  d   <- mkBB ctx (tag ++ ".done")
+  emitCondBr ctx c t d
+  setInsertPoint ctx t
   tv  <- tFn
-  te  <- getInsertBlock
-  emitBr d
-  setInsertPoint d
-  (pid, pv) <- createPhi ev.ty tag
-  addPhiIncoming pid ev pre
-  addPhiIncoming pid tv te
+  te  <- getInsertBlock ctx
+  emitBr ctx d
+  setInsertPoint ctx d
+  (pid, pv) <- createPhi ctx ev.ty tag
+  addPhiIncoming ctx pid ev pre
+  addPhiIncoming ctx pid tv te
   pure pv
 
 public export
-emitIfElseValue : LlvmVal -> String -> EmitM LlvmVal -> EmitM LlvmVal -> EmitM LlvmVal
-emitIfElseValue c tag tFn eFn = do
-  t  <- mkBB (tag ++ ".t")
-  e  <- mkBB (tag ++ ".f")
-  d  <- mkBB (tag ++ ".d")
-  emitCondBr c t e
-  setInsertPoint t
+emitIfElseValue : EmitCtx s -> LlvmVal -> String -> ST s LlvmVal -> ST s LlvmVal -> ST s LlvmVal
+emitIfElseValue ctx c tag tFn eFn = do
+  t  <- mkBB ctx (tag ++ ".t")
+  e  <- mkBB ctx (tag ++ ".f")
+  d  <- mkBB ctx (tag ++ ".d")
+  emitCondBr ctx c t e
+  setInsertPoint ctx t
   tv <- tFn
-  te <- getInsertBlock
-  emitBr d
-  setInsertPoint e
+  te <- getInsertBlock ctx
+  emitBr ctx d
+  setInsertPoint ctx e
   fv <- eFn
-  fe <- getInsertBlock
-  emitBr d
-  setInsertPoint d
-  (pid, pv) <- createPhi tv.ty tag
-  addPhiIncoming pid tv te
-  addPhiIncoming pid fv fe
+  fe <- getInsertBlock ctx
+  emitBr ctx d
+  setInsertPoint ctx d
+  (pid, pv) <- createPhi ctx tv.ty tag
+  addPhiIncoming ctx pid tv te
+  addPhiIncoming ctx pid fv fe
   pure pv
 
 -- 4. Runtime ABI Declarations
 
 public export
-declRtFull : String -> LlvmTy -> String -> List (LlvmTy, String) -> LlvmMemEff -> Bool -> Bool -> String -> EmitM String
-declRtFull name rt ra ps memEff noRet cold extra = do
-  st <- getState
+declRtFull : ModCtx s -> String -> LlvmTy -> String -> List (LlvmTy, String) -> LlvmMemEff -> Bool -> Bool -> String -> ST s String
+declRtFull mod name rt ra ps memEff noRet cold extra =
   let ms  = let s = showMemEff memEff in if s == "" then Nothing else Just s
       fna = fmtAttrs
               [ Just "nounwind"
@@ -626,23 +587,27 @@ declRtFull name rt ra ps memEff noRet cold extra = do
               , if cold then Just "cold" else Nothing
               , if extra /= "" then Just extra else Nothing
               ]
-  declareExtern (MkExternDecl name ra fna rt ps (not st.opts.emitNvptxIr) CCC)
+  in declareExtern mod (MkExternDecl name ra fna rt ps (not mod.opts.emitNvptxIr) CCC)
 
 public export
-declRt : String -> LlvmTy -> List LlvmTy -> LlvmMemEff -> Bool -> Bool -> Bool -> EmitM String
-declRt nm rt ats me nr c fa =
-  declRtFull nm rt (if fa then "noalias nonnull align 8" else "") (map (\t => (t, "")) ats) me nr c ""
+declRt : ModCtx s -> String -> LlvmTy -> List LlvmTy -> LlvmMemEff -> Bool -> Bool -> Bool -> ST s String
+declRt mod nm rt ats me nr c fa =
+  declRtFull mod nm rt (if fa then "noalias nonnull align 8" else "") (map (\t => (t, "")) ats) me nr c ""
 
 public export
-declStrLenRt : String -> EmitM String
-declStrLenRt nm =
-  declRtFull nm lI64 "range(i64 0, 9223372036854775808)"
+declStrLenRt : ModCtx s -> String -> ST s String
+declStrLenRt mod nm =
+  declRtFull mod nm lI64 "range(i64 0, 9223372036854775808)"
     [(lPtr, "nonnull readonly align 8 dereferenceable(24) captures(none)")]
     EffArgMemRead False False ""
 
-public export rtStrBytesLen, rtStrLen : EmitM String
-rtStrBytesLen = declStrLenRt "idris_rt_str_bytes_length"
-rtStrLen      = declStrLenRt "idris_rt_str_length"
+public export
+rtStrBytesLen : ModCtx s -> ST s String
+rtStrBytesLen mod = declStrLenRt mod "idris_rt_str_bytes_length"
+
+public export
+rtStrLen : ModCtx s -> ST s String
+rtStrLen mod = declStrLenRt mod "idris_rt_str_length"
 
 -- 5. Static Constant Pools (Strings, Texts, BigInts, Atoms, Static Cells)
 
@@ -672,40 +637,40 @@ staticHeaderConst : Nat -> String
 staticHeaderConst info = "{ i32, i32 } { i32 0, i32 " ++ show info ++ " }"
 
 public export
-internStrConstant : String -> EmitM LlvmVal
-internStrConstant s = do
-  st <- getState
-  case smLookup s st.strPool of
+internStrConstant : ModCtx s -> String -> ST s LlvmVal
+internStrConstant mod s = do
+  sp <- readSTRef mod.strPoolRef
+  case smLookup s sp of
     Just gv => pure (mkConst lPtr (llvmGlobalRef gv))
     Nothing => do
-      uid <- freshUnique
+      uid <- freshUnique mod
       let bs = utf8Bytes s
           nb = length bs
           gv = "__idris_str." ++ show uid
           bt = "[" ++ show nb ++ " x i8]"
-          cl = st.opts.target.hw.cacheLineBytes
+          cl = mod.opts.target.hw.cacheLineBytes
           al = if nb >= cl && cl >= 8 then cl else 8
-      addGlobal (llvmGlobalRef gv ++ " = private unnamed_addr constant { { i32, i32 }, i64, i64, " ++ bt
-                 ++ " } { " ++ staticHeaderConst 0 ++ ", i64 " ++ show nb ++ ", i64 " ++ show (length (unpack s))
-                 ++ ", " ++ bt ++ " " ++ formatLlvmBytes bs ++ " }, align " ++ show al)
-      modifyState (\s1 => { strPool := smInsert s gv s1.strPool } s1)
+      addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant { { i32, i32 }, i64, i64, " ++ bt
+                     ++ " } { " ++ staticHeaderConst 0 ++ ", i64 " ++ show nb ++ ", i64 " ++ show (length (unpack s))
+                     ++ ", " ++ bt ++ " " ++ formatLlvmBytes bs ++ " }, align " ++ show al)
+      writeSTRef mod.strPoolRef (smInsert s gv sp)
       pure (mkConst lPtr (llvmGlobalRef gv))
 
 public export
-internTextConstant : String -> EmitM LlvmVal
-internTextConstant s = do
-  st <- getState
-  case smLookup s st.textPool of
+internTextConstant : ModCtx s -> String -> ST s LlvmVal
+internTextConstant mod s = do
+  tp <- readSTRef mod.textPoolRef
+  case smLookup s tp of
     Just gv => pure (mkConst lPtr (llvmGlobalRef gv))
     Nothing => do
-      uid <- freshUnique
+      uid <- freshUnique mod
       let bs = utf8Bytes s
           nb = length bs
           gv = "__idris_txt." ++ show uid
           bt = "[" ++ show nb ++ " x i8]"
-      addGlobal (llvmGlobalRef gv ++ " = private unnamed_addr constant { i32, " ++ bt
-                 ++ " } { i32 " ++ show nb ++ ", " ++ bt ++ " " ++ formatLlvmBytes bs ++ " }, align 4")
-      modifyState (\s1 => { textPool := smInsert s gv s1.textPool } s1)
+      addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant { i32, " ++ bt
+                     ++ " } { i32 " ++ show nb ++ ", " ++ bt ++ " " ++ formatLlvmBytes bs ++ " }, align 4")
+      writeSTRef mod.textPoolRef (smInsert s gv tp)
       pure (mkConst lPtr (llvmGlobalRef gv))
 
 extractLimbs64 : Integer -> List Integer
@@ -716,27 +681,27 @@ extractLimbs64 mag = go (unpack (show mag)) mag
     go (_ :: rs) x = if x == 0 then [] else (x `mod` 18446744073709551616) :: go rs (x `div` 18446744073709551616)
 
 public export
-emitBigIntConst : Integer -> EmitM LlvmVal
-emitBigIntConst v =
+emitBigIntConst : ModCtx s -> Integer -> ST s LlvmVal
+emitBigIntConst mod v =
   if v >= -4611686018427387904 && v <= 4611686018427387903
     then pure (makeMaskedIntConst 64 (v * 2 + 1))
     else do
-      uid <- freshUnique
+      uid <- freshUnique mod
       let ls = extractLimbs64 (abs v)
           n  = length ls
           sc = the Integer (if v < 0 then negate (cast n) else cast n)
           gv = "__idris_big." ++ show uid
           lt = "[" ++ show n ++ " x i64]"
-          la = if n == 0 then "zeroinitializer" else "[" ++ joinBy ", " (map (\l => "i64 " ++ show l) ls) ++ "]"
-      addGlobal (llvmGlobalRef gv ++ " = private unnamed_addr constant { { i32, i32 }, i64, " ++ lt
-                 ++ " } { " ++ staticHeaderConst 0 ++ ", i64 " ++ show sc ++ ", " ++ lt ++ " " ++ la ++ " }, align 8")
+          la = if n == 0 then "zeroinitializer" else "[" ++ fastJoinBy ", " (map (\l => "i64 " ++ show l) ls) ++ "]"
+      addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant { { i32, i32 }, i64, " ++ lt
+                     ++ " } { " ++ staticHeaderConst 0 ++ ", i64 " ++ show sc ++ ", " ++ lt ++ " " ++ la ++ " }, align 8")
       pure (mkConst lI64 ("ptrtoint (ptr " ++ llvmGlobalRef gv ++ " to i64)"))
 
 public export
-emitAtomConstant : Nat -> Nat -> EmitM LlvmVal
-emitAtomConstant sumId ctorId = do
-  st <- getState
-  case findSum sumId st.layouts of
+emitAtomConstant : ModCtx s -> Nat -> Nat -> ST s LlvmVal
+emitAtomConstant mod sumId ctorId = do
+  msi <- lookupSum mod sumId
+  case msi of
     Nothing => pure nullPtr
     Just si => case si.repr of
       SLZeroWord     => pure (mkConstInt 8 0)
@@ -744,26 +709,29 @@ emitAtomConstant sumId ctorId = do
       SLPtrNiche _ _ _ => case nicheValueForAtom si ctorId of
         Just nv => pure (if nv == 0 then nullPtr else mkConst lPtr ("inttoptr (i64 " ++ show nv ++ " to ptr)"))
         Nothing => pure nullPtr
-      _ =>
-        let key = show sumId ++ "_" ++ show ctorId
-        in case smLookup key st.atomPool of
+      _ => do
+        mInner <- lookupNatMap mod.atomPool sumId
+        inner <- case mInner of
+                   Just t  => pure t
+                   Nothing => do t <- newSTNatMap 4; insertNatMap mod.atomPool sumId t; pure t
+        mGv <- lookupNatMap inner ctorId
+        case mGv of
           Just gv => pure (mkConst lPtr (llvmGlobalRef gv))
-          Nothing =>
+          Nothing => do
             let gv = "__idris_atom_s" ++ show sumId ++ "_c" ++ show ctorId
-            in do
-              addGlobal (llvmGlobalRef gv ++ " = private unnamed_addr constant { i32, i32 } { i32 0, i32 " ++ show ctorId ++ " }, align 8")
-              modifyState (\s1 => { atomPool := smInsert key gv s1.atomPool } s1)
-              pure (mkConst lPtr (llvmGlobalRef gv))
+            addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant { i32, i32 } { i32 0, i32 " ++ show ctorId ++ " }, align 8")
+            insertNatMap inner ctorId gv
+            pure (mkConst lPtr (llvmGlobalRef gv))
 
 public export
-emitStaticCellConstant : CtorLayout -> List LlvmVal -> EmitM LlvmVal
-emitStaticCellConstant cl fieldVals = do
-  uid <- freshUnique
+emitStaticCellConstant : ModCtx s -> CtorLayout -> List LlvmVal -> ST s LlvmVal
+emitStaticCellConstant mod cl fieldVals = do
+  uid <- freshUnique mod
   let (tys, vals, cur) = packSlots (ctorFields cl) [< "{ i32, i32 }"] [< staticHeaderConst cl.ctorId] 8
       (tysF, valsF)    = padTo (ctorTotalBytes cl) cur tys vals
       gv               = "__idris_static_cell." ++ show uid
-  addGlobal (llvmGlobalRef gv ++ " = private unnamed_addr constant <{ " ++ joinBy ", " (tysF <>> [])
-             ++ " }> <{ " ++ joinBy ", " (valsF <>> []) ++ " }>, align " ++ show (max (alignBytes (ctorAlign cl)) 8))
+  addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant <{ " ++ fastJoinBy ", " (tysF <>> [])
+                 ++ " }> <{ " ++ fastJoinBy ", " (valsF <>> []) ++ " }>, align " ++ show (max (alignBytes (ctorAlign cl)) 8))
   pure (mkConst lPtr (llvmGlobalRef gv))
   where
     padTo : Nat -> Nat -> SnocList String -> SnocList String -> (SnocList String, SnocList String)

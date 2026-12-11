@@ -1,21 +1,24 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Pure op LLVM 24 lowering: Const, Alu, Cast, Where, Field, Tag,
-||| ArrayIndex, ArrayView, and exact IEEE-754 float constant formatting.
+||| Pure op LLVM 24 lowering in flat `Linear.ST`: Const, Alu, Cast, Where,
+||| Field, Tag, ArrayIndex, ArrayView, and exact IEEE-754 float formatting.
 module UOp.Emit.LLVM.ScalarOps
 
 import Data.Bits
 import Data.List
 import Data.Maybe
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Op
 import UOp.Typed
 import UOp.Types
 import UOp.Pass.Layout
+import UOp.Pass.STTables
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 
+%hide Prelude.(>>)
 %default total
 
 -- 1. Exact IEEE-754 Float Constant Formatting & Narrowing (RNE)
@@ -92,69 +95,69 @@ emitFloatConst _ bits = mkConst lF64 ("0x" ++ hexBits 16 bits)
 
 -- 2. Min/Max, Total Shifts, and Euclidean Division
 
-public export emitMinMax : Bool -> Ty -> LlvmVal -> LlvmVal -> EmitM LlvmVal
-emitMinMax isMin ty lhs rhs =
+public export emitMinMax : EmitCtx s -> Bool -> Ty -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitMinMax ctx isMin ty lhs rhs =
   let base = if isFloatTy ty then (if isMin then "minnum" else "maxnum")
              else case ty of
                TInt _ Signed => if isMin then "smin" else "smax"
                _             => if isMin then "umin" else "umax"
-  in emitIntrinsic ("llvm." ++ base ++ "." ++ llvmIntrSuffix lhs.ty) lhs.ty [lhs, rhs]
+  in emitIntrinsic ctx ("llvm." ++ base ++ "." ++ llvmIntrSuffix lhs.ty) lhs.ty [lhs, rhs]
 
-emitTotalShift : LlvmVal -> LlvmVal -> Bool -> Bool -> EmitM LlvmVal
-emitTotalShift a places left isSigned = do
+emitTotalShift : EmitCtx s -> LlvmVal -> LlvmVal -> Bool -> Bool -> ST s LlvmVal
+emitTotalShift ctx a places left isSigned = do
   let bw = fromMaybe 64 (llvmIntBits a.ty)
       bwM1 = minus bw 1
-  huge <- emitICmp "uge" places (mkConstInt bw (cast bw))
-  masked <- emitBinOp "and" places (mkConstInt bw (cast bwM1))
-  bigVal <- if not left && isSigned then emitBinOp "ashr" a (mkConstInt bw (cast bwM1)) else pure (mkConstInt bw 0)
-  sh <- emitBinOp (if left then "shl" else if isSigned then "ashr" else "lshr") a masked
-  emitSelect huge bigVal sh
+  huge <- emitICmp ctx "uge" places (mkConstInt bw (cast bw))
+  masked <- emitBinOp ctx "and" places (mkConstInt bw (cast bwM1))
+  bigVal <- ifST (not left && isSigned)
+              (emitBinOp ctx "ashr" a (mkConstInt bw (cast bwM1)))
+              (pure (mkConstInt bw 0))
+  sh <- emitBinOp ctx (if left then "shl" else if isSigned then "ashr" else "lshr") a masked
+  emitSelect ctx huge bigVal sh
 
 pow2Nat : Nat -> Integer
 pow2Nat Z = 1
 pow2Nat (S k) = 2 * pow2Nat k
 
-emitEuclid : LlvmVal -> LlvmVal -> Bool -> EmitM LlvmVal
-emitEuclid a bVal isMod = do
+emitEuclid : EmitCtx s -> LlvmVal -> LlvmVal -> Bool -> ST s LlvmVal
+emitEuclid ctx a bVal isMod = do
   let bw = fromMaybe 64 (llvmIntBits a.ty)
       zero = mkConstInt bw 0
       one  = mkConstInt bw 1
       intMin = mkConstInt bw (negate (pow2Nat (minus bw 1)))
-  eqMin <- emitICmp "eq" a intMin
-  eqNeg1 <- emitICmp "eq" bVal (mkConstInt bw (-1))
-  ovf <- emitBinOp "and" eqMin eqNeg1
-  safeDiv <- emitSelect ovf one bVal
-  q <- emitBinOp "sdiv" a safeDiv
-  r <- emitBinOp "srem" a safeDiv
-  negRem <- emitICmp "slt" r zero
-  posDiv <- emitICmp "sgt" safeDiv zero
+  eqMin <- emitICmp ctx "eq" a intMin
+  eqNeg1 <- emitICmp ctx "eq" bVal (mkConstInt bw (-1))
+  ovf <- emitBinOp ctx "and" eqMin eqNeg1
+  safeDiv <- emitSelect ctx ovf one bVal
+  q <- emitBinOp ctx "sdiv" a safeDiv
+  r <- emitBinOp ctx "srem" a safeDiv
+  negRem <- emitICmp ctx "slt" r zero
+  posDiv <- emitICmp ctx "sgt" safeDiv zero
   let base = if isMod then r else q
       step = if isMod then safeDiv else one
-  added <- emitBinOp "add" base step
-  subbed <- emitBinOp "sub" base step
-  adj <- emitSelect posDiv (if isMod then added else subbed) (if isMod then subbed else added)
-  emitSelect negRem adj base
+  added <- emitBinOp ctx "add" base step
+  subbed <- emitBinOp ctx "sub" base step
+  adj <- emitSelect ctx posDiv (if isMod then added else subbed) (if isMod then subbed else added)
+  emitSelect ctx negRem adj base
 
 -- 3. Const, Alu, Cast, Field, Tag, ArrayIndex, ArrayView
 
-public export emitConst : UOpNode -> EmitM LlvmVal
-emitConst nd = do
-  st <- getState
-  case nd.arg of
-    ArgConst cv => case cv of
-      CUnit         => pure unitVal
-      CBool b       => pure (boolVal b)
-      CBits _ _ n   => case llvmTy st.layouts nd.ty of
-        LInt bw => pure (makeMaskedIntConst bw n)
-        _       => pure unitVal
-      CF64 bits     => pure (emitFloatConst nd.ty bits)
-      CChar c       => pure (ci32 (cast (ord c)))
-      CBig n        => emitBigIntConst n
-      CStr s        => internStrConstant s
-      CAtom sid cid => emitAtomConstant sid cid
-      CEmptyBuilder => pure (mkConst lBuilderTy "zeroinitializer")
-      CNullToken    => pure nullPtr
-    _ => failEmit ("Op::Const missing ArgConst at v" ++ show nd.nodeId)
+public export emitConst : EmitCtx s -> UOpNode -> ST s LlvmVal
+emitConst ctx nd = case nd.arg of
+  ArgConst cv => case cv of
+    CUnit         => pure unitVal
+    CBool b       => pure (boolVal b)
+    CBits _ _ n   => case llvmTy ctx.mod.layouts nd.ty of
+      LInt bw => pure (makeMaskedIntConst bw n)
+      _       => pure unitVal
+    CF64 bits     => pure (emitFloatConst nd.ty bits)
+    CChar c       => pure (ci32 (cast (ord c)))
+    CBig n        => emitBigIntConst ctx.mod n
+    CStr s        => internStrConstant ctx.mod s
+    CAtom sid cid => emitAtomConstant ctx.mod sid cid
+    CEmptyBuilder => pure (mkConst lBuilderTy "zeroinitializer")
+    CNullToken    => pure nullPtr
+  _ => failEmitVal ctx ("Op::Const missing ArgConst at v" ++ show nd.nodeId)
 
 unaryIntrName : AluOp -> Maybe String
 unaryIntrName AluSqrt  = Just "sqrt"
@@ -201,191 +204,201 @@ fcmpPredName AluFLt = Just "olt"
 fcmpPredName AluFLe = Just "ole"
 fcmpPredName _      = Nothing
 
-lookupSrcTy : FnState -> List UOpId -> Maybe Ty
-lookupSrcTy fs (s0 :: _) = map (.ty) (nmLookup s0 fs.nodeMap)
-lookupSrcTy _  []        = Nothing
+lookupSrcTy : FnCtx s -> List UOpId -> ST s (Maybe Ty)
+lookupSrcTy fc (s0 :: _) = do mn <- lookupNatMap fc.nodeMap s0; pure (map (.ty) mn)
+lookupSrcTy _  []        = pure Nothing
 
-public export emitAlu : FnState -> UOpNode -> List LlvmVal -> EmitM LlvmVal
-emitAlu fs nd srcs = case nd.arg of
+public export emitAlu : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
+emitAlu fc nd srcs = let ctx = fc.emit in case nd.arg of
   ArgAlu op => case unaryIntrName op of
     Just iname => case srcs of
-      (s0 :: _) => emitIntrinsic ("llvm." ++ iname ++ "." ++ llvmIntrSuffix s0.ty) s0.ty [s0]
-      _ => failEmit "unary intrinsic missing operand"
+      (s0 :: _) => emitIntrinsic ctx ("llvm." ++ iname ++ "." ++ llvmIntrSuffix s0.ty) s0.ty [s0]
+      _ => failEmitVal ctx "unary intrinsic missing operand"
     Nothing => case binOpName op of
       Just bname => case srcs of
-        (s0 :: s1 :: _) => emitBinOp bname s0 s1
-        _ => failEmit "binary alu missing operands"
+        (s0 :: s1 :: _) => emitBinOp ctx bname s0 s1
+        _ => failEmitVal ctx "binary alu missing operands"
       Nothing => case icmpPredName op of
         Just ip => case srcs of
-          (s0 :: s1 :: _) => emitICmp ip s0 s1
-          _ => failEmit "icmp missing operands"
+          (s0 :: s1 :: _) => emitICmp ctx ip s0 s1
+          _ => failEmitVal ctx "icmp missing operands"
         Nothing => case fcmpPredName op of
           Just fp => case srcs of
-            (s0 :: s1 :: _) => emitFCmp fp s0 s1
-            _ => failEmit "fcmp missing operands"
-          Nothing => emitSpecialAlu op
-  _ => failEmit ("Op::Alu missing ArgAlu at v" ++ show nd.nodeId)
+            (s0 :: s1 :: _) => emitFCmp ctx fp s0 s1
+            _ => failEmitVal ctx "fcmp missing operands"
+          Nothing => emitSpecialAlu ctx op
+  _ => failEmitVal ctx ("Op::Alu missing ArgAlu at v" ++ show nd.nodeId)
   where
-    emitToChar : String -> LlvmVal -> EmitM LlvmVal
-    emitToChar ext s0 = do
-      w <- emitCastInst ext s0 lI64
-      c1 <- emitICmp "ule" w (ci64 0xD7FF); c2 <- emitICmp "uge" w (ci64 0xE000); c3 <- emitICmp "ule" w (ci64 0x10FFFF)
-      hi <- emitBinOp "and" c2 c3; ok <- emitBinOp "or" c1 hi; w32 <- emitCastInst "trunc" w lI32; emitSelect ok w32 (ci32 0)
-    emitSignedShift : Bool -> LlvmVal -> LlvmVal -> EmitM LlvmVal
-    emitSignedShift isLeft s0 s1 = do
+    emitToChar : EmitCtx s -> String -> LlvmVal -> ST s LlvmVal
+    emitToChar ctx ext s0 = do
+      w <- emitCastInst ctx ext s0 lI64
+      c1 <- emitICmp ctx "ule" w (ci64 0xD7FF); c2 <- emitICmp ctx "uge" w (ci64 0xE000); c3 <- emitICmp ctx "ule" w (ci64 0x10FFFF)
+      hi <- emitBinOp ctx "and" c2 c3; ok <- emitBinOp ctx "or" c1 hi; w32 <- emitCastInst ctx "trunc" w lI32; emitSelect ctx ok w32 (ci32 0)
+    emitSignedShift : EmitCtx s -> Bool -> LlvmVal -> LlvmVal -> ST s LlvmVal
+    emitSignedShift ctx isLeft s0 s1 = do
       let bw = fromMaybe 64 (llvmIntBits s1.ty); zero = mkConstInt bw 0
-      turned <- emitICmp "slt" s1 zero; neg1 <- emitBinOp "sub" zero s1; places <- emitSelect turned neg1 s1
-      l <- emitTotalShift s0 places True True; r <- emitTotalShift s0 places False True; emitSelect turned (if isLeft then r else l) (if isLeft then l else r)
-    emitSpecialAlu : AluOp -> EmitM LlvmVal
-    emitSpecialAlu AluNeg = case srcs of
-      (s0 :: _) => let bw = fromMaybe 64 (llvmIntBits s0.ty) in emitBinOp "sub" (mkConstInt bw 0) s0
-      _ => failEmit "AluNeg missing operand"
-    emitSpecialAlu AluBitNot = case srcs of
-      (s0 :: _) => let bw = fromMaybe 64 (llvmIntBits s0.ty) in emitBinOp "xor" s0 (mkConstInt bw (-1))
-      _ => failEmit "AluBitNot missing operand"
-    emitSpecialAlu AluNot = case srcs of
-      (s0 :: _) => emitBinOp "xor" s0 (boolVal True)
-      _ => failEmit "AluNot missing operand"
-    emitSpecialAlu AluFNeg = case srcs of
-      (s0 :: _) => do r <- freshReg "fneg"; emitLine (r ++ " = fneg " ++ showLlvmTy s0.ty ++ " " ++ s0.repr); pure (mkReg s0.ty r)
-      _ => failEmit "AluFNeg missing operand"
-    emitSpecialAlu AluRecip = case srcs of
-      (s0 :: _) => emitBinOp "fdiv" (mkConst s0.ty "1.0") s0
-      _ => failEmit "AluRecip missing operand"
-    emitSpecialAlu AluToCharS = case srcs of (s0 :: _) => emitToChar "sext" s0; _ => failEmit "AluToCharS missing operand"
-    emitSpecialAlu AluToCharU = case srcs of (s0 :: _) => emitToChar "zext" s0; _ => failEmit "AluToCharU missing operand"
-    emitSpecialAlu AluMinusLeadsS = case srcs of
-      (s0 :: _) => case lookupSrcTy fs nd.src of
-        Just (TInt _ Unsigned) => pure (boolVal False)
-        _ => let bw = fromMaybe 64 (llvmIntBits s0.ty) in emitICmp "slt" s0 (mkConstInt bw 0)
-      _ => failEmit "AluMinusLeadsS missing operand"
-    emitSpecialAlu AluMinusLeadsF = case srcs of
+      turned <- emitICmp ctx "slt" s1 zero; neg1 <- emitBinOp ctx "sub" zero s1; places <- emitSelect ctx turned neg1 s1
+      l <- emitTotalShift ctx s0 places True True; r <- emitTotalShift ctx s0 places False True
+      emitSelect ctx turned (if isLeft then r else l) (if isLeft then l else r)
+    emitSpecialAlu : EmitCtx s -> AluOp -> ST s LlvmVal
+    emitSpecialAlu ctx AluNeg = case srcs of
+      (s0 :: _) => let bw = fromMaybe 64 (llvmIntBits s0.ty) in emitBinOp ctx "sub" (mkConstInt bw 0) s0
+      _ => failEmitVal ctx "AluNeg missing operand"
+    emitSpecialAlu ctx AluBitNot = case srcs of
+      (s0 :: _) => let bw = fromMaybe 64 (llvmIntBits s0.ty) in emitBinOp ctx "xor" s0 (mkConstInt bw (-1))
+      _ => failEmitVal ctx "AluBitNot missing operand"
+    emitSpecialAlu ctx AluNot = case srcs of
+      (s0 :: _) => emitBinOp ctx "xor" s0 (boolVal True)
+      _ => failEmitVal ctx "AluNot missing operand"
+    emitSpecialAlu ctx AluFNeg = case srcs of
+      (s0 :: _) => do r <- freshReg ctx "fneg"; emitLine ctx (r ++ " = fneg " ++ showLlvmTy s0.ty ++ " " ++ s0.repr); pure (mkReg s0.ty r)
+      _ => failEmitVal ctx "AluFNeg missing operand"
+    emitSpecialAlu ctx AluRecip = case srcs of
+      (s0 :: _) => emitBinOp ctx "fdiv" (mkConst s0.ty "1.0") s0
+      _ => failEmitVal ctx "AluRecip missing operand"
+    emitSpecialAlu ctx AluToCharS = case srcs of (s0 :: _) => emitToChar ctx "sext" s0; _ => failEmitVal ctx "AluToCharS missing operand"
+    emitSpecialAlu ctx AluToCharU = case srcs of (s0 :: _) => emitToChar ctx "zext" s0; _ => failEmitVal ctx "AluToCharU missing operand"
+    emitSpecialAlu ctx AluMinusLeadsS = case srcs of
+      (s0 :: _) => do
+        mst <- lookupSrcTy fc nd.src
+        case mst of
+          Just (TInt _ Unsigned) => pure (boolVal False)
+          _ => let bw = fromMaybe 64 (llvmIntBits s0.ty) in emitICmp ctx "slt" s0 (mkConstInt bw 0)
+      _ => failEmitVal ctx "AluMinusLeadsS missing operand"
+    emitSpecialAlu ctx AluMinusLeadsF = case srcs of
       (s0 :: _) => do
         let bw = fromMaybe 64 (llvmFloatBits s0.ty)
-        asI <- emitCastInst "bitcast" s0 (LInt bw); neg <- emitICmp "slt" asI (mkConstInt bw 0); ord <- emitFCmp "ord" s0 s0
-        emitBinOp "and" neg ord
-      _ => failEmit "AluMinusLeadsF missing operand"
-    emitSpecialAlu AluEuclidDiv = case srcs of (s0 :: s1 :: _) => emitEuclid s0 s1 False; _ => failEmit "AluEuclidDiv missing operands"
-    emitSpecialAlu AluEuclidMod = case srcs of (s0 :: s1 :: _) => emitEuclid s0 s1 True; _ => failEmit "AluEuclidMod missing operands"
-    emitSpecialAlu AluFPow = case srcs of (s0 :: s1 :: _) => emitIntrinsic ("llvm.pow." ++ llvmIntrSuffix s0.ty) s0.ty [s0, s1]; _ => failEmit "AluFPow missing operands"
-    emitSpecialAlu AluShlU = case srcs of (s0 :: s1 :: _) => emitTotalShift s0 s1 True False; _ => failEmit "AluShlU missing operands"
-    emitSpecialAlu AluShrU = case srcs of (s0 :: s1 :: _) => emitTotalShift s0 s1 False False; _ => failEmit "AluShrU missing operands"
-    emitSpecialAlu AluShlS = case srcs of (s0 :: s1 :: _) => emitSignedShift True s0 s1; _ => failEmit "AluShlS missing operands"
-    emitSpecialAlu AluShrS = case srcs of (s0 :: s1 :: _) => emitSignedShift False s0 s1; _ => failEmit "AluShrS missing operands"
-    emitSpecialAlu AluMin = case srcs of (s0 :: s1 :: _) => emitMinMax True nd.ty s0 s1; _ => failEmit "AluMin missing operands"
-    emitSpecialAlu AluMax = case srcs of (s0 :: s1 :: _) => emitMinMax False nd.ty s0 s1; _ => failEmit "AluMax missing operands"
-    emitSpecialAlu AluFma = case srcs of (s0 :: s1 :: s2 :: _) => emitIntrinsic ("llvm.fma." ++ llvmIntrSuffix s0.ty) s0.ty [s0, s1, s2]; _ => failEmit "AluFma missing operands"
-    emitSpecialAlu op = failEmit ("unhandled AluOp " ++ show op)
+        asI <- emitCastInst ctx "bitcast" s0 (LInt bw); neg <- emitICmp ctx "slt" asI (mkConstInt bw 0); ord <- emitFCmp ctx "ord" s0 s0
+        emitBinOp ctx "and" neg ord
+      _ => failEmitVal ctx "AluMinusLeadsF missing operand"
+    emitSpecialAlu ctx AluEuclidDiv = case srcs of (s0 :: s1 :: _) => emitEuclid ctx s0 s1 False; _ => failEmitVal ctx "AluEuclidDiv missing operands"
+    emitSpecialAlu ctx AluEuclidMod = case srcs of (s0 :: s1 :: _) => emitEuclid ctx s0 s1 True; _ => failEmitVal ctx "AluEuclidMod missing operands"
+    emitSpecialAlu ctx AluFPow = case srcs of (s0 :: s1 :: _) => emitIntrinsic ctx ("llvm.pow." ++ llvmIntrSuffix s0.ty) s0.ty [s0, s1]; _ => failEmitVal ctx "AluFPow missing operands"
+    emitSpecialAlu ctx AluShlU = case srcs of (s0 :: s1 :: _) => emitTotalShift ctx s0 s1 True False; _ => failEmitVal ctx "AluShlU missing operands"
+    emitSpecialAlu ctx AluShrU = case srcs of (s0 :: s1 :: _) => emitTotalShift ctx s0 s1 False False; _ => failEmitVal ctx "AluShrU missing operands"
+    emitSpecialAlu ctx AluShlS = case srcs of (s0 :: s1 :: _) => emitSignedShift ctx True s0 s1; _ => failEmitVal ctx "AluShlS missing operands"
+    emitSpecialAlu ctx AluShrS = case srcs of (s0 :: s1 :: _) => emitSignedShift ctx False s0 s1; _ => failEmitVal ctx "AluShrS missing operands"
+    emitSpecialAlu ctx AluMin = case srcs of (s0 :: s1 :: _) => emitMinMax ctx True nd.ty s0 s1; _ => failEmitVal ctx "AluMin missing operands"
+    emitSpecialAlu ctx AluMax = case srcs of (s0 :: s1 :: _) => emitMinMax ctx False nd.ty s0 s1; _ => failEmitVal ctx "AluMax missing operands"
+    emitSpecialAlu ctx AluFma = case srcs of (s0 :: s1 :: s2 :: _) => emitIntrinsic ctx ("llvm.fma." ++ llvmIntrSuffix s0.ty) s0.ty [s0, s1, s2]; _ => failEmitVal ctx "AluFma missing operands"
+    emitSpecialAlu ctx op = failEmitVal ctx ("unhandled AluOp " ++ show op)
 
-public export emitCast : FnState -> UOpNode -> LlvmVal -> EmitM LlvmVal
-emitCast fs nd srcVal = do
-  st <- getState
-  let dst = llvmTy st.layouts nd.ty
-      srcTy = fromMaybe TUnit (lookupSrcTy fs nd.src)
+public export emitCast : FnCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
+emitCast fc nd srcVal = do
+  let ctx = fc.emit
+      dst = llvmTy ctx.mod.layouts nd.ty
+  mst <- lookupSrcTy fc nd.src
+  let srcTy = fromMaybe TUnit mst
   case nd.arg of
-    ArgCast CastZExt    => emitCastInst "zext" srcVal dst
-    ArgCast CastSExt    => emitCastInst "sext" srcVal dst
-    ArgCast CastTrunc   => emitCastInst "trunc" srcVal dst
-    ArgCast CastSIToFP  => emitCastInst "sitofp" srcVal dst
-    ArgCast CastUIToFP  => emitCastInst "uitofp" srcVal dst
-    ArgCast CastBitcast => emitCastInst "bitcast" srcVal dst
-    ArgCast CastFPToSI  => emitFPToInt "fptosi" srcTy srcVal dst
-    ArgCast CastFPToUI  => emitFPToInt "fptoui" srcTy srcVal dst
+    ArgCast CastZExt    => emitCastInst ctx "zext" srcVal dst
+    ArgCast CastSExt    => emitCastInst ctx "sext" srcVal dst
+    ArgCast CastTrunc   => emitCastInst ctx "trunc" srcVal dst
+    ArgCast CastSIToFP  => emitCastInst ctx "sitofp" srcVal dst
+    ArgCast CastUIToFP  => emitCastInst ctx "uitofp" srcVal dst
+    ArgCast CastBitcast => emitCastInst ctx "bitcast" srcVal dst
+    ArgCast CastFPToSI  => emitFPToInt ctx "fptosi" srcTy srcVal dst
+    ArgCast CastFPToUI  => emitFPToInt ctx "fptoui" srcTy srcVal dst
     ArgCast CastNumWiden =>
-      if nd.ty == TBig then do
-        let s = case srcTy of TInt _ Signed => True; _ => False
-        w64 <- emitCastInst (if s then "sext" else "zext") srcVal lI64
-        fn <- declRt (if s then "idris_rt_big_from_int_s" else "idris_rt_big_from_int_u") lI64 [lI64] EffDefault False False False
-        emitCall CCC lI64 fn [w64]
-      else emitCastInst "fpext" srcVal dst
+      ifST (nd.ty == TBig)
+        (do let s = case srcTy of TInt _ Signed => True; _ => False
+            w64 <- emitCastInst ctx (if s then "sext" else "zext") srcVal lI64
+            fn <- declRt ctx.mod (if s then "idris_rt_big_from_int_s" else "idris_rt_big_from_int_u") lI64 [lI64] EffDefault False False False
+            emitCall ctx CCC lI64 fn [w64])
+        (emitCastInst ctx "fpext" srcVal dst)
     ArgCast CastNumNarrow =>
-      if srcTy == TBig then do
-        fn <- declRt "idris_rt_big_to_int" lI64 [lI64] EffReadOnly False False False
-        v64 <- emitCall CCC lI64 fn [srcVal]; emitCastInst "trunc" v64 dst
-      else emitCastInst "fptrunc" srcVal dst
-    _ => failEmit ("Op::Cast missing ArgCast at v" ++ show nd.nodeId)
+      ifST (srcTy == TBig)
+        (do fn <- declRt ctx.mod "idris_rt_big_to_int" lI64 [lI64] EffReadOnly False False False
+            v64 <- emitCall ctx CCC lI64 fn [srcVal]; emitCastInst ctx "trunc" v64 dst)
+        (emitCastInst ctx "fptrunc" srcVal dst)
+    _ => failEmitVal ctx ("Op::Cast missing ArgCast at v" ++ show nd.nodeId)
   where
-    emitFPToInt : String -> Ty -> LlvmVal -> LlvmTy -> EmitM LlvmVal
-    emitFPToInt op st0 sv d =
-      if st0 == TF64 then do fn <- declRt "idris_rt_to_int" lI64 [lF64] EffNone False False False; v64 <- emitCall CCC lI64 fn [sv]; emitCastInst "trunc" v64 d
-      else emitCastInst op sv d
+    emitFPToInt : EmitCtx s -> String -> Ty -> LlvmVal -> LlvmTy -> ST s LlvmVal
+    emitFPToInt ctx op st0 sv d =
+      ifST (st0 == TF64)
+        (do fn <- declRt ctx.mod "idris_rt_to_int" lI64 [lF64] EffNone False False False
+            v64 <- emitCall ctx CCC lI64 fn [sv]; emitCastInst ctx "trunc" v64 d)
+        (emitCastInst ctx op sv d)
 
-public export emitField : UOpNode -> LlvmVal -> EmitM LlvmVal
-emitField nd cell = do
-  st <- getState
-  case nd.arg of
-    ArgField sid cid fidx => case findSum sid st.layouts >>= findCtor cid >>= findLogicalField fidx of
-      Nothing => failEmit ("Op::Field unknown layout for sum " ++ show sid)
+public export emitField : EmitCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
+emitField ctx nd cell = case nd.arg of
+  ArgField sid cid fidx => do
+    msi <- lookupSum ctx.mod sid
+    case msi >>= findCtor cid >>= findLogicalField fidx of
+      Nothing => failEmitVal ctx ("Op::Field unknown layout for sum " ++ show sid)
       Just slot =>
-        if slot.byteSize == 0 then pure unitVal
-        else loadDecorated (llvmTy st.layouts nd.ty) nd.ty cell slot.byteOffset (max (alignBytes slot.align) 1) True True
-    _ => failEmit ("Op::Field missing ArgField at v" ++ show nd.nodeId)
+        ifST (slot.byteSize == 0)
+          (pure unitVal)
+          (loadDecorated ctx (llvmTy ctx.mod.layouts nd.ty) nd.ty cell slot.byteOffset (max (alignBytes slot.align) 1) True True)
+  _ => failEmitVal ctx ("Op::Field missing ArgField at v" ++ show nd.nodeId)
 
-public export emitTag : FnState -> UOpNode -> LlvmVal -> EmitM LlvmVal
-emitTag fs nd cell = do
-  st <- getState
-  case lookupSrcTy fs nd.src of
-    Just (TSum sid) => case findSum sid st.layouts of
-      Nothing => failEmit ("Op::Tag unknown sumId " ++ show sid)
-      Just si => case si.repr of
-        SLZeroWord => pure (ci32 0)
-        SLSingle => pure (ci32 (case si.ctors of (c :: _) => c.ctorId; [] => 0))
-        SLPureEnum _ => emitCastInst "zext" cell lI32
-        SLPtrNiche untagged fn nc =>
-          if fn == 0 && nc == 1 then
-            let atomId = case filter ctorIsAtom si.ctors of (a :: _) => a.ctorId; [] => 0
-            in do isN <- emitICmp "eq" cell nullPtr; emitSelect isN (ci32 atomId) (ci32 untagged)
-          else do
-            asInt <- emitCastInst "ptrtoint" cell lI64
-            foldAtoms asInt fn 0 (filter ctorIsAtom si.ctors) (ci32 untagged)
-        SLTagged _ =>
-          if isNil si.ctors then loadInv lI32 cell 4 4
-          else loadWithRange lI32 cell 4 4 True 32 0 (cast (length si.ctors))
-    _ => failEmit ("Op::Tag non-sum operand at v" ++ show nd.nodeId)
+public export emitTag : FnCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
+emitTag fc nd cell = do
+  let ctx = fc.emit
+  mst <- lookupSrcTy fc nd.src
+  case mst of
+    Just (TSum sid) => do
+      msi <- lookupSum ctx.mod sid
+      case msi of
+        Nothing => failEmitVal ctx ("Op::Tag unknown sumId " ++ show sid)
+        Just si => case si.repr of
+          SLZeroWord => pure (ci32 0)
+          SLSingle => pure (ci32 (case si.ctors of (c :: _) => c.ctorId; [] => 0))
+          SLPureEnum _ => emitCastInst ctx "zext" cell lI32
+          SLPtrNiche untagged fn nc =>
+            ifST (fn == 0 && nc == 1)
+              (let atomId = case filter ctorIsAtom si.ctors of (a :: _) => a.ctorId; [] => 0
+               in do isN <- emitICmp ctx "eq" cell nullPtr; emitSelect ctx isN (ci32 atomId) (ci32 untagged))
+              (do asInt <- emitCastInst ctx "ptrtoint" cell lI64
+                  foldAtoms ctx asInt fn 0 (filter ctorIsAtom si.ctors) (ci32 untagged))
+          SLTagged _ =>
+            ifST (isNil si.ctors)
+              (loadInv ctx lI32 cell 4 4)
+              (loadWithRange ctx lI32 cell 4 4 True 32 0 (cast (length si.ctors)))
+    _ => failEmitVal ctx ("Op::Tag non-sum operand at v" ++ show nd.nodeId)
   where
-    foldAtoms : LlvmVal -> Nat -> Nat -> List CtorLayout -> LlvmVal -> EmitM LlvmVal
-    foldAtoms _ _ _ [] acc = pure acc
-    foldAtoms asInt fn rk (cl :: rest) acc = do
-      eq <- emitICmp "eq" asInt (ci64 (fn + rk))
-      acc1 <- emitSelect eq (ci32 cl.ctorId) acc
-      foldAtoms asInt fn (S rk) rest acc1
+    foldAtoms : EmitCtx s -> LlvmVal -> Nat -> Nat -> List CtorLayout -> LlvmVal -> ST s LlvmVal
+    foldAtoms _ _ _ _ [] acc = pure acc
+    foldAtoms ctx asInt fn rk (cl :: rest) acc = do
+      eq <- emitICmp ctx "eq" asInt (ci64 (fn + rk))
+      acc1 <- emitSelect ctx eq (ci32 cl.ctorId) acc
+      foldAtoms ctx asInt fn (S rk) rest acc1
 
-public export emitArrayIndex : FnState -> UOpNode -> List LlvmVal -> EmitM LlvmVal
-emitArrayIndex fs nd srcs = do
-  st <- getState
-  case srcs of
-    (s0 :: rest) => do
-      let arrTy = fromMaybe TUnit (lookupSrcTy fs nd.src)
-          idxVal = case reverse rest of (lv :: _) => lv; [] => ci64 0
-      ep <- emitElemPtr s0 idxVal (tyLayoutSize st.layouts nd.ty) (arrayHeaderBytes arrTy)
-      loadDecorated (llvmTy st.layouts nd.ty) nd.ty ep 0 (max (alignBytes (tyLayoutAlign st.layouts nd.ty)) 1) (hasNodeFlag nd.flags nfInvariantLoad) False
-    [] => failEmit "Op::ArrayIndex missing array operand"
+public export emitArrayIndex : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
+emitArrayIndex fc nd srcs = let ctx = fc.emit in case srcs of
+  (s0 :: rest) => do
+    mst <- lookupSrcTy fc nd.src
+    let arrTy = fromMaybe TUnit mst
+        idxVal = case reverse rest of (lv :: _) => lv; [] => ci64 0
+        lays = ctx.mod.layouts
+    ep <- emitElemPtr ctx s0 idxVal (tyLayoutSize lays nd.ty) (arrayHeaderBytes arrTy)
+    loadDecorated ctx (llvmTy lays nd.ty) nd.ty ep 0 (max (alignBytes (tyLayoutAlign lays nd.ty)) 1) (hasNodeFlag nd.flags nfInvariantLoad) False
+  [] => failEmitVal ctx "Op::ArrayIndex missing array operand"
 
-public export emitArrayView : UOpNode -> List LlvmVal -> EmitM LlvmVal
-emitArrayView nd srcs = do
-  st <- getState
-  case srcs of
-    (s0 :: rest) => do
-      let eb = case nd.ty of
-                 TArray _ el => max (tyLayoutSize st.layouts el) 1
-                 TLArray _ el => max (tyLayoutSize st.layouts el) 1
-                 _ => 1
-          offVal = case rest of (s1 :: _) => s1; [] => ci64 0
-          stepTy = if eb == 1 then lI8 else LArray eb lI8
-      r <- freshReg "view"
-      emitLine (r ++ " = getelementptr inbounds " ++ showLlvmTy stepTy ++ ", ptr " ++ s0.repr ++ ", i64 " ++ offVal.repr)
-      pure (mkReg lPtr r)
-    [] => failEmit "Op::ArrayView missing source"
+public export emitArrayView : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
+emitArrayView ctx nd srcs = case srcs of
+  (s0 :: rest) => do
+    let lays = ctx.mod.layouts
+        eb = case nd.ty of
+               TArray _ el  => max (tyLayoutSize lays el) 1
+               TLArray _ el => max (tyLayoutSize lays el) 1
+               _ => 1
+        offVal = case rest of (s1 :: _) => s1; [] => ci64 0
+        stepTy = if eb == 1 then lI8 else LArray eb lI8
+    r <- freshReg ctx "view"
+    emitLine ctx (r ++ " = getelementptr inbounds " ++ showLlvmTy stepTy ++ ", ptr " ++ s0.repr ++ ", i64 " ++ offVal.repr)
+    pure (mkReg lPtr r)
+  [] => failEmitVal ctx "Op::ArrayView missing source"
 
-public export emitPureNodeWith : (UOpNode -> List LlvmVal -> EmitM LlvmVal) -> FnState -> UOpNode -> List LlvmVal -> EmitM LlvmVal
-emitPureNodeWith onExtCall fs nd srcs = case nd.op of
-  OpConst      => emitConst nd
-  OpAlu        => emitAlu fs nd srcs
-  OpCast       => case srcs of (s0 :: _) => emitCast fs nd s0; [] => failEmit "Op::Cast missing operand"
-  OpWhere      => case srcs of (c :: t :: f :: _) => emitSelect c t f; _ => failEmit "Op::Where missing operands"
-  OpField      => case srcs of (s0 :: _) => emitField nd s0; [] => failEmit "Op::Field missing operand"
-  OpTag        => case srcs of (s0 :: _) => emitTag fs nd s0; [] => failEmit "Op::Tag missing operand"
-  OpArrayIndex => emitArrayIndex fs nd srcs
-  OpArrayView  => emitArrayView nd srcs
-  OpExtCall    => onExtCall nd srcs
-  _            => failEmit ("non-pure op " ++ opName nd.op ++ " at v" ++ show nd.nodeId)
+public export emitPureNodeWith : (EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal) ->
+                               FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
+emitPureNodeWith onExtCall fc nd srcs = let ctx = fc.emit in case nd.op of
+  OpConst      => emitConst ctx nd
+  OpAlu        => emitAlu fc nd srcs
+  OpCast       => case srcs of (s0 :: _) => emitCast fc nd s0; [] => failEmitVal ctx "Op::Cast missing operand"
+  OpWhere      => case srcs of (c :: t :: f :: _) => emitSelect ctx c t f; _ => failEmitVal ctx "Op::Where missing operands"
+  OpField      => case srcs of (s0 :: _) => emitField ctx nd s0; [] => failEmitVal ctx "Op::Field missing operand"
+  OpTag        => case srcs of (s0 :: _) => emitTag fc nd s0; [] => failEmitVal ctx "Op::Tag missing operand"
+  OpArrayIndex => emitArrayIndex fc nd srcs
+  OpArrayView  => emitArrayView ctx nd srcs
+  OpExtCall    => onExtCall ctx nd srcs
+  _            => failEmitVal ctx ("non-pure op " ++ opName nd.op ++ " at v" ++ show nd.nodeId)
