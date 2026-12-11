@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// Typed O(1)-stack dying-list release helpers, shared ctor-field switch
-// dispatch, and recursive container drops.
+// Typed O(1)-stack release helpers (0-self direct, 1-self spine loop,
+// multi-self dying-list worklist), shared ctor-field switch, and container drops.
 
 #include "Emit/LLVM/Emitter.h"
 
 namespace idr::ll {
 
 bool LlvmEmitter::sumNeedsReleaseHelper(const SumLayoutInfo &sumInfo) const {
-  if (sumInfo.kind == SumLayoutKind::ZeroWord) return false;
+  if (sumInfo.maxCellBytes == 0u) return false;
   for (const CtorLayout &cl : sumInfo.ctors)
     if (!cl.isAtom)
       for (const FieldSlot &slot : cl.fields)
@@ -69,7 +69,7 @@ void LlvmEmitter::emitDropOfTy(llvm::Value *val, const Ty &ty, DropKind dk) {
   }
   if (dk == DropKind::Unshare) {
     const SumLayoutInfo *si = (ty.tag == TyTag::TSum) ? layouts.findSum(ty.meta) : nullptr;
-    if (si && si->kind == SumLayoutKind::ZeroWord) return;
+    if (si && si->maxCellBytes == 0u) return;
     emitOnSumHeap(val, si, "unsh", [&] { emitUnshareFast(val); });
     return;
   }
@@ -80,10 +80,17 @@ void LlvmEmitter::emitDropOfTy(llvm::Value *val, const Ty &ty, DropKind dk) {
   }
   if (ty.tag == TyTag::TSum) {
     const SumLayoutInfo *si = layouts.findSum(ty.meta);
-    if (!si || si->kind == SumLayoutKind::ZeroWord) return;
+    if (!si || si->maxCellBytes == 0u) return;
     emitOnSumHeap(val, si, "niche", [&] {
       emitIfTrue(emitLastCellFast(val), "drop.sum", [&] {
-        if (sumNeedsReleaseHelper(*si)) builder.CreateCall(ensureSumReleaseHelper(*si), {val});
+        if (sumNeedsReleaseHelper(*si)) { builder.CreateCall(ensureSumReleaseHelper(*si), {val}); return; }
+        uint32_t uniformSz = 0u;
+        for (const CtorLayout &cl : si->ctors) {
+          if (cl.isAtom) continue;
+          if (uniformSz == 0u) uniformSz = cl.totalBytes;
+          else if (uniformSz != cl.totalBytes) { uniformSz = 0u; break; }
+        }
+        if (uniformSz > 0u) emitFreeSized(val, uniformSz);
         else builder.CreateCall(rtFreeToken(), {val});
       });
     });
@@ -98,7 +105,7 @@ void LlvmEmitter::emitDropOfTy(llvm::Value *val, const Ty &ty, DropKind dk) {
   if (ty.tag == TyTag::TIORef && !ty.elems.empty() && isManagedTy(ty.elems[0])) {
     emitIfTrue(emitLastMaybeCellFast(val), "drop.ioref", [&] {
       emitDropIfNonNull(loadAt(lowerTy(ty.elems[0]), val, 8u), ty.elems[0]);
-      builder.CreateCall(rtFreeToken(), {val});
+      emitFreeSized(val, 8ULL + layouts.tySize(ty.elems[0]));
     });
     return;
   }
@@ -153,59 +160,89 @@ llvm::Function *LlvmEmitter::ensureSumReleaseHelper(const SumLayoutInfo &sumInfo
   if (sumSccGroup.contains(sumInfo.sumId)) {
     llvm::Function *w = createHelperFn(voidTy, {ptrTy}, "__idris_release_sum_" + std::to_string(sumInfo.sumId), true, true);
     sumReleaseHelpers.emplace(sumInfo.sumId, w);
-    llvm::Function *stepFn = ensureSumSccStepHelper(sumInfo.sumId), *loopFn = ensureSccLoopFn();
+    llvm::Function *stepFn = ensureSumSccStepHelper(sumInfo.sumId);
     auto sip = builder.saveIP();
     builder.SetInsertPoint(mkBB("entry", w));
-    builder.CreateCall(loopFn, {w->getArg(0), stepFn});
+    auto *call = builder.CreateCall(stepFn, {w->getArg(0), ci64(0u)});
+    call->setCallingConv(llvm::CallingConv::Tail);
     builder.CreateRetVoid();
     builder.restoreIP(sip);
     return w;
   }
 
+  uint32_t maxSelf = 0u;
+  for (const CtorLayout &cl : sumInfo.ctors)
+    if (!cl.isAtom) {
+      uint32_t n = 0u;
+      for (const FieldSlot &s : cl.fields) if (s.ty.tag == TyTag::TSum && s.ty.meta == sumInfo.sumId) ++n;
+      maxSelf = std::max(maxSelf, n);
+    }
+
   llvm::Function *helper = createHelperFn(voidTy, {ptrTy}, "__idris_release_sum_" + std::to_string(sumInfo.sumId), true, true);
   sumReleaseHelpers[sumInfo.sumId] = helper;
   auto savedIp = builder.saveIP();
-  llvm::BasicBlock *entryBB = mkBB("entry", helper), *loopBB = mkBB("loop", helper),
-                   *bodyBB = mkBB("body", helper), *freeBB = mkBB("free", helper), *exitBB = mkBB("exit", helper);
-  builder.SetInsertPoint(entryBB);
-  llvm::Value *initTop = builder.CreateCall(rtDyingPush(), {helper->getArg(0), nullPtr()});
-  builder.CreateBr(loopBB);
+  llvm::BasicBlock *entryBB = mkBB("entry", helper), *defBB = mkBB("def", helper);
+  if (maxSelf == 0u) {
+    builder.SetInsertPoint(entryBB);
+    llvm::Value *cur = helper->getArg(0);
+    emitSumCtorFieldSwitch(helper, cur, sumInfo, "rel.c", defBB, [&](const CtorLayout &cl) {
+      forEachManagedField(cur, cl, [&](const FieldSlot &slot, llvm::Value *fVal) { emitDropOfTy(fVal, slot.ty, DropKind::Full); });
+      emitFreeSized(cur, cl.totalBytes); builder.CreateRetVoid();
+    });
+    builder.SetInsertPoint(defBB); builder.CreateCall(rtFreeToken(), {cur}); builder.CreateRetVoid();
+    builder.restoreIP(savedIp); return helper;
+  }
+
+  const bool needWl = (maxSelf > 1u);
+  llvm::BasicBlock *loopBB = mkBB("loop", helper), *popBB = needWl ? mkBB("pop", helper) : nullptr, *exitBB = mkBB("exit", helper);
+  builder.SetInsertPoint(entryBB); builder.CreateBr(loopBB);
   builder.SetInsertPoint(loopBB);
-  llvm::PHINode *topPhi = builder.CreatePHI(ptrTy, 2, "top");
-  topPhi->addIncoming(initTop, entryBB);
-  builder.CreateCondBr(builder.CreateICmpNE(topPhi, nullPtr()), bodyBB, exitBB);
-  builder.SetInsertPoint(bodyBB);
-  llvm::Value *cur = topPhi, *nextTopInit = builder.CreateCall(rtDyingNext(), {cur});
-  builder.SetInsertPoint(freeBB);
-  llvm::PHINode *nextTopPhi = builder.CreatePHI(ptrTy, static_cast<unsigned>(sumInfo.ctors.size() + 1), "next.top");
-  builder.CreateCall(rtFreeToken(), {cur});
-  builder.CreateBr(loopBB);
-  topPhi->addIncoming(nextTopPhi, freeBB);
+  llvm::PHINode *curPhi = builder.CreatePHI(ptrTy, 3, "cur"), *wlPhi = needWl ? builder.CreatePHI(ptrTy, 3, "wl") : nullptr, *popWlPhi = nullptr;
+  curPhi->addIncoming(helper->getArg(0), entryBB);
+  if (wlPhi) wlPhi->addIncoming(nullPtr(), entryBB);
+  if (popBB) {
+    builder.SetInsertPoint(popBB);
+    popWlPhi = builder.CreatePHI(ptrTy, static_cast<unsigned>(sumInfo.ctors.size() + 1), "pop.wl");
+    llvm::BasicBlock *takeBB = mkBB("take", helper);
+    builder.CreateCondBr(builder.CreateICmpNE(popWlPhi, nullPtr()), takeBB, exitBB);
+    builder.SetInsertPoint(takeBB);
+    curPhi->addIncoming(popWlPhi, takeBB); wlPhi->addIncoming(builder.CreateCall(rtDyingNext(), {popWlPhi}), takeBB);
+    builder.CreateBr(loopBB);
+  }
+  builder.SetInsertPoint(defBB); builder.CreateCall(rtFreeToken(), {curPhi});
+  if (popBB) { popWlPhi->addIncoming(wlPhi, defBB); builder.CreateBr(popBB); } else builder.CreateBr(exitBB);
 
-  builder.SetInsertPoint(bodyBB);
-  emitSumCtorFieldSwitch(
-      helper, cur, sumInfo, "rel.c", freeBB,
-      [&](const CtorLayout &cl) {
-        llvm::Value *wlTop = nextTopInit;
-        forEachManagedField(cur, cl, [&](const FieldSlot &slot, llvm::Value *fVal) {
-          if (slot.ty.tag == TyTag::TSum && slot.ty.meta == sumInfo.sumId) {
-            auto pushIfLast = [&] {
-              return emitIfValue(emitLastCellFast(fVal), wlTop, "push",
-                                 [&] { return builder.CreateCall(rtDyingPush(), {fVal, wlTop}); });
-            };
-            wlTop = (sumInfo.kind == SumLayoutKind::Niched)
-                        ? emitIfValue(emitIsHeapCell(fVal, sumInfo), wlTop, "self.heap", pushIfLast)
-                        : pushIfLast();
-          } else emitDropOfTy(fVal, slot.ty, DropKind::Full);
-        });
-        nextTopPhi->addIncoming(wlTop, builder.GetInsertBlock());
-        builder.CreateBr(freeBB);
-      },
-      [&](llvm::BasicBlock *bb) { nextTopPhi->addIncoming(nextTopInit, bb); });
-
-  builder.SetInsertPoint(exitBB);
-  builder.CreateRetVoid();
-  builder.restoreIP(savedIp);
+  auto isDyingSelf = [&](llvm::Value *fVal) -> llvm::Value * {
+    return (sumInfo.kind == SumLayoutKind::Niched)
+               ? emitIfValue(emitIsHeapCell(fVal, sumInfo), llvm::ConstantInt::getFalse(ctx), "sh", [&] { return emitLastCellFast(fVal); })
+               : emitLastCellFast(fVal);
+  };
+  builder.SetInsertPoint(loopBB);
+  emitSumCtorFieldSwitch(helper, curPhi, sumInfo, "rel.c", defBB, [&](const CtorLayout &cl) {
+    llvm::SmallVector<llvm::Value *, 4> selfVals;
+    forEachManagedField(curPhi, cl, [&](const FieldSlot &slot, llvm::Value *fVal) {
+      if (slot.ty.tag == TyTag::TSum && slot.ty.meta == sumInfo.sumId) selfVals.push_back(fVal);
+      else emitDropOfTy(fVal, slot.ty, DropKind::Full);
+    });
+    llvm::Value *nextCur = nullPtr(), *wl = wlPhi;
+    for (size_t i = 0; i < selfVals.size(); ++i) {
+      llvm::Value *fVal = selfVals[i], *dying = isDyingSelf(fVal);
+      if (i == 0u) { nextCur = builder.CreateSelect(dying, fVal, nullPtr()); continue; }
+      llvm::BasicBlock *preBB = builder.GetInsertBlock(), *dBB = mkBB("sd", helper), *mBB = mkBB("sm", helper);
+      builder.CreateCondBr(dying, dBB, mBB); builder.SetInsertPoint(dBB);
+      llvm::Value *newWl = emitIfValue(builder.CreateICmpNE(nextCur, nullPtr()), wl, "sp", [&] { return builder.CreateCall(rtDyingPush(), {nextCur, wl}); });
+      llvm::BasicBlock *dEnd = builder.GetInsertBlock(); builder.CreateBr(mBB); builder.SetInsertPoint(mBB);
+      auto *ncPhi = builder.CreatePHI(ptrTy, 2); ncPhi->addIncoming(nextCur, preBB); ncPhi->addIncoming(fVal, dEnd);
+      auto *wPhi = builder.CreatePHI(ptrTy, 2); wPhi->addIncoming(wl, preBB); wPhi->addIncoming(newWl, dEnd);
+      nextCur = ncPhi; wl = wPhi;
+    }
+    emitFreeSized(curPhi, cl.totalBytes);
+    llvm::BasicBlock *endBB = builder.GetInsertBlock();
+    if (selfVals.empty()) { if (popBB) { popWlPhi->addIncoming(wl, endBB); builder.CreateBr(popBB); } else builder.CreateBr(exitBB); return; }
+    curPhi->addIncoming(nextCur, endBB); if (wlPhi) wlPhi->addIncoming(wl, endBB); if (popBB) popWlPhi->addIncoming(wl, endBB);
+    builder.CreateCondBr(builder.CreateICmpNE(nextCur, nullPtr()), loopBB, popBB ? popBB : exitBB);
+  });
+  builder.SetInsertPoint(exitBB); builder.CreateRetVoid(); builder.restoreIP(savedIp);
   return helper;
 }
 

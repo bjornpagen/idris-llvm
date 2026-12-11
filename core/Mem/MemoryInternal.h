@@ -32,8 +32,16 @@ constexpr DropKind dropKindForTy(const Ty &t) {
 
 enum class ValOwnKind : uint8_t { Unmanaged = 0, Owned = 1, Borrowed = 2, BorrowedView = 3 };
 
-inline ValOwnKind classifyValue(const UOpNode &nd) {
-  if (!isPerceusTrackedTy(nd.ty) || nd.op == Op::Const) return ValOwnKind::Unmanaged;
+inline bool isTrackedLayoutTy(const Ty &t, const LayoutTable &layouts) {
+  if (!isPerceusTrackedTy(t)) return false;
+  if (t.tag == TyTag::TSum) { const SumLayoutInfo *si = layouts.findSum(t.meta); return !si || si->maxCellBytes > 0u; }
+  if (t.tag == TyTag::TProd)
+    return std::any_of(t.elems.begin(), t.elems.end(), [&](const Ty &e) { return isTrackedLayoutTy(e, layouts); });
+  return true;
+}
+
+inline ValOwnKind classifyValue(const UOpNode &nd, const LayoutTable &layouts) {
+  if (!isTrackedLayoutTy(nd.ty, layouts) || nd.op == Op::Const) return ValOwnKind::Unmanaged;
   switch (nd.op) {
   case Op::Param:
     return static_cast<OwnershipMode>(nd.arg.sub) == OwnershipMode::Borrow ? ValOwnKind::Borrowed : ValOwnKind::Owned;
@@ -92,17 +100,18 @@ struct PerceusScope {
   void markLive(std::vector<uint8_t> &live, UOpId rootVal) const;
   void markRoles(std::vector<uint8_t> &live, const OperandRoles &roles) const;
   void unionChildMinusParams(const FnGraph &fg, std::vector<uint8_t> &live, RegionId childR) const;
-  void stepBackwardStmt(const UIRModule &mod, const FnGraph &fg, const FnNameMap &fnByName,
-                        std::vector<uint8_t> &live, UOpId sid) const;
-  std::vector<uint8_t> computeTermLive(const UIRModule &mod, const FnGraph &fg,
+  void stepBackwardStmt(const UIRModule &mod, const FnGraph &fg, const LayoutTable &layouts,
+                        const FnNameMap &fnByName, std::vector<uint8_t> &live, UOpId sid) const;
+  std::vector<uint8_t> computeTermLive(const UIRModule &mod, const FnGraph &fg, const LayoutTable &layouts,
                                        const FnNameMap &fnByName, const RegionNode &rn) const;
 };
 
-void anchorFloatingHeapReads(FnGraph &fg);
-OperandRoles classifyNodeOperands(const UIRModule &mod, const FnGraph &fg, const FnNameMap &fnByName,
-                                  const std::vector<uint8_t> &isScheduled, const UOpNode &nd);
-PerceusScope analyzePerceusScope(const UIRModule &mod, const FnGraph &fg, RegionId scopeRoot,
-                                 const FnNameMap &fnByName);
+void anchorFloatingHeapReads(FnGraph &fg, const LayoutTable &layouts);
+OperandRoles classifyNodeOperands(const UIRModule &mod, const FnGraph &fg, const LayoutTable &layouts,
+                                  const FnNameMap &fnByName, const std::vector<uint8_t> &isScheduled,
+                                  const UOpNode &nd);
+PerceusScope analyzePerceusScope(const UIRModule &mod, const FnGraph &fg, const LayoutTable &layouts,
+                                 RegionId scopeRoot, const FnNameMap &fnByName);
 void runStaticPromotion(UIRModule &mod, const ModuleProps &props, MemoryStats &stats);
 void runBorrowInference(UIRModule &mod, const LayoutTable &layouts, const FnNameMap &fnByName,
                         MemoryStats &stats);

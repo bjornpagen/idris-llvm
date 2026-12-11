@@ -89,7 +89,7 @@ void LlvmEmitter::emitDup(llvm::Value *val, const Ty &ty) {
   if (ty.tag == TyTag::TBig) { emitIncBigFast(val); return; }
   if (ty.tag == TyTag::TSum) {
     const SumLayoutInfo *si = layouts.findSum(ty.meta);
-    if (!si || si->kind == SumLayoutKind::ZeroWord) return;
+    if (!si || si->maxCellBytes == 0u) return;
     emitOnSumHeap(val, si, "dup", [&] { emitIncCellFast(val); });
     return;
   }
@@ -99,7 +99,7 @@ void LlvmEmitter::emitDup(llvm::Value *val, const Ty &ty) {
 llvm::Value *LlvmEmitter::emitIsUnique(llvm::Value *val, const Ty &ty) {
   if (ty.tag == TyTag::TSum) {
     const SumLayoutInfo *si = layouts.findSum(ty.meta);
-    if (!si || si->kind == SumLayoutKind::ZeroWord) return llvm::ConstantInt::getFalse(ctx);
+    if (!si || si->maxCellBytes == 0u) return llvm::ConstantInt::getFalse(ctx);
     if (si->kind == SumLayoutKind::Niched)
       return emitIfValue(emitIsHeapCell(val, *si), llvm::ConstantInt::getFalse(ctx), "uniq",
                          [&] { return emitIsUniqueFast(val); });
@@ -109,7 +109,7 @@ llvm::Value *LlvmEmitter::emitIsUnique(llvm::Value *val, const Ty &ty) {
 
 llvm::Value *LlvmEmitter::emitReset(llvm::Value *cell, const Ty &ty) {
   const SumLayoutInfo *si = (ty.tag == TyTag::TSum) ? layouts.findSum(ty.meta) : nullptr;
-  if (si && si->kind == SumLayoutKind::ZeroWord) return nullPtr();
+  if (si && si->maxCellBytes == 0u) return nullPtr();
   auto resetHeap = [&]() -> llvm::Value * {
     llvm::BasicBlock *uniqBB = mkBB("reset.uniq"), *sharedBB = mkBB("reset.shared"),
                      *doneBB = mkBB("reset.done");

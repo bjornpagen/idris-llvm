@@ -39,7 +39,10 @@ FnInlineInfo classifyFn(const FnGraph &fg) {
     if (isBlockOp(nd.op) || nd.op == Op::Call || nd.op == Op::TailCall || nd.op == Op::Guard ||
         (nd.op == Op::Crash && static_cast<CrashCause>(nd.arg.sub2) != CrashCause::PremiseFalse)) leafOk = false;
   }
-  for (const FnParam &p : fg.params) if (p.mode == OwnershipMode::Unique) info.hasSingleUseBlock = true;
+  for (const FnParam &p : fg.params)
+    if (p.mode == OwnershipMode::Unique &&
+        !(isHelperName(fg.fnName) && p.ty.tag == TyTag::TSum && fg.regions.size() <= 4u && fg.nodes.size() <= 40u))
+      info.hasSingleUseBlock = true;
   const RegionNode &root = fg.regions[fg.root];
   const bool ret1 = root.term < fg.nodes.size() && fg.nodes[root.term].op == Op::Return && fg.nodes[root.term].src.size() == 1u;
   const bool tail1 = root.term < fg.nodes.size() && fg.nodes[root.term].op == Op::TailCall && fg.nodes[root.term].arg.tag == ArgTag::Call;

@@ -24,10 +24,10 @@ std::vector<std::pair<UOpId, uint32_t>> countMultiplicities(const std::vector<UO
   return out;
 }
 
-void runPerceusForScope(const UIRModule &mod, FnGraph &fg, RegionId scopeRoot,
-                        const FnNameMap &fnByName, MemoryStats &stats) {
+void runPerceusForScope(const UIRModule &mod, FnGraph &fg, const LayoutTable &layouts,
+                        RegionId scopeRoot, const FnNameMap &fnByName, MemoryStats &stats) {
   if (fg.nodes.empty() || fg.regions.empty()) return;
-  const PerceusScope sc = analyzePerceusScope(mod, fg, scopeRoot, fnByName);
+  const PerceusScope sc = analyzePerceusScope(mod, fg, layouts, scopeRoot, fnByName);
   const uint32_t nCap = sc.origNodeCap, rCap = sc.rgnCap;
 
   std::vector<std::vector<uint8_t>> ownedAtEntry(rCap, std::vector<uint8_t>(nCap, 0u));
@@ -46,131 +46,83 @@ void runPerceusForScope(const UIRModule &mod, FnGraph &fg, RegionId scopeRoot,
   };
   auto emitDup = [&](RegionId home, UOpId val, std::vector<UOpId> &out) {
     if (const UOpNode *vn = fg.findNode(val); !vn || isStrictlyLinearTy(vn->ty)) return;
-    out.push_back(appendNode(fg, Op::Dup, NF_NONE, Ty::unit(), home, {val}, ArgPayload::none()));
-    ++stats.dupsInserted;
+    out.push_back(appendNode(fg, Op::Dup, NF_NONE, Ty::unit(), home, {val}, ArgPayload::none())); ++stats.dupsInserted;
   };
   auto emitDrop = [&](RegionId home, UOpId val, std::vector<UOpId> &out) {
     if (const UOpNode *vn = fg.findNode(val)) {
-      out.push_back(appendNode(fg, Op::Drop, NF_NONE, Ty::unit(), home, {val},
-                               ArgPayload::makeDrop(dropKindForTy(vn->ty))));
-      ++stats.dropsInserted;
+      out.push_back(appendNode(fg, Op::Drop, NF_NONE, Ty::unit(), home, {val}, ArgPayload::makeDrop(dropKindForTy(vn->ty)))); ++stats.dropsInserted;
     }
   };
-  auto dropDead = [&](RegionId home, std::vector<uint8_t> &owned,
-                      const std::vector<uint8_t> *kA, const std::vector<uint8_t> *kB,
-                      std::vector<UOpId> &out) {
-    for (uint32_t v = 0u; v < nCap; ++v) {
-      if (owned[v] != 0u && (!kA || (*kA)[v] == 0u) && (!kB || (*kB)[v] == 0u)) {
-        emitDrop(home, v, out);
-        owned[v] = 0u;
-      }
-    }
+  auto dropDead = [&](RegionId home, std::vector<uint8_t> &owned, const std::vector<uint8_t> *kA, const std::vector<uint8_t> *kB, std::vector<UOpId> &out) {
+    for (uint32_t v = 0u; v < nCap; ++v)
+      if (owned[v] != 0u && (!kA || (*kA)[v] == 0u) && (!kB || (*kB)[v] == 0u)) { emitDrop(home, v, out); owned[v] = 0u; }
   };
-  auto consumeOperands = [&](RegionId home, const OperandRoles &roles,
-                             const std::vector<uint8_t> &keepMask, std::vector<uint8_t> &owned,
-                             std::vector<UOpId> &out) {
+  auto consumeOperands = [&](RegionId home, const OperandRoles &roles, const std::vector<uint8_t> &keepMask,
+                             std::vector<uint8_t> &owned, std::vector<UOpId> &out) {
     for (const auto &[u, cnt] : countMultiplicities(roles.consumed)) {
       if (u >= nCap) continue;
       if (sc.ownKind[u] == ValOwnKind::Owned && owned[u] != 0u) {
         const bool keep = (keepMask[u] != 0u) || containsId(roles.borrowed, u);
         for (uint32_t d = 0u, dups = keep ? cnt : (cnt - 1u); d < dups; ++d) emitDup(home, u, out);
         if (!keep) owned[u] = 0u;
-      } else if (sc.ownKind[u] == ValOwnKind::Borrowed || sc.ownKind[u] == ValOwnKind::BorrowedView) {
+      } else if (sc.ownKind[u] == ValOwnKind::Borrowed || sc.ownKind[u] == ValOwnKind::BorrowedView)
         for (uint32_t d = 0u; d < cnt; ++d) emitDup(home, u, out);
-      }
     }
   };
-
   const std::vector<uint8_t> emptyMask(nCap, 0u);
   for (size_t qi = 0u; qi < order.size(); ++qi) {
-    const RegionId r = order[qi];
-    const RegionNode *rnConst = fg.findRegion(r);
-    if (!rnConst) continue;
+    const RegionId r = order[qi]; const RegionNode *rnConst = fg.findRegion(r); if (!rnConst) continue;
     const std::vector<UOpId> origParams = rnConst->params, origStmts = rnConst->stmts;
-    const UOpId origTerm = rnConst->term;
-    const RegionKind rKind = rnConst->kind;
-
+    const UOpId origTerm = rnConst->term; const RegionKind rKind = rnConst->kind;
     std::vector<std::vector<uint8_t>> liveAfterStmt(origStmts.size());
-    std::vector<uint8_t> liveAtStart = sc.computeTermLive(mod, fg, fnByName, *rnConst);
-    for (size_t i = origStmts.size(); i > 0u; --i) {
-      liveAfterStmt[i - 1u] = liveAtStart;
-      sc.stepBackwardStmt(mod, fg, fnByName, liveAtStart, origStmts[i - 1u]);
-    }
-
-    std::vector<uint8_t> owned = ownedAtEntry[r];
-    std::vector<UOpId> newStmts;
-    newStmts.reserve(origStmts.size() + 8u);
-
-    if (rKind == RegionKind::SwitchArm || rKind == RegionKind::WaitResume ||
-        rKind == RegionKind::WaitCancel) {
-      dropDead(r, owned, &sc.liveIn[r], nullptr, newStmts);
-    }
-    for (UOpId p : origParams) {
-      if (p < nCap && sc.ownKind[p] == ValOwnKind::Owned) {
-        if (liveAtStart[p] == 0u) emitDrop(r, p, newStmts);
-        else owned[p] = 1u;
-      }
-    }
-
+    std::vector<uint8_t> liveAtStart = sc.computeTermLive(mod, fg, layouts, fnByName, *rnConst);
+    for (size_t i = origStmts.size(); i > 0u; --i) { liveAfterStmt[i - 1u] = liveAtStart; sc.stepBackwardStmt(mod, fg, layouts, fnByName, liveAtStart, origStmts[i - 1u]); }
+    std::vector<uint8_t> owned = ownedAtEntry[r]; std::vector<UOpId> newStmts; newStmts.reserve(origStmts.size() + 8u);
+    if (rKind == RegionKind::SwitchArm || rKind == RegionKind::WaitResume || rKind == RegionKind::WaitCancel) dropDead(r, owned, &sc.liveIn[r], nullptr, newStmts);
+    for (UOpId p : origParams) if (p < nCap && sc.ownKind[p] == ValOwnKind::Owned) { if (liveAtStart[p] == 0u) emitDrop(r, p, newStmts); else owned[p] = 1u; }
     for (size_t i = 0u; i < origStmts.size(); ++i) {
-      const UOpId sid = origStmts[i];
-      const UOpNode sCopy = *fg.findNode(sid);
-      const auto &liveAfter = liveAfterStmt[i];
-      const bool hasChildBody =
-          sCopy.op == Op::ArrayBuild || sCopy.op == Op::Range || sCopy.op == Op::Reduce;
+      const UOpId sid = origStmts[i]; const UOpNode sCopy = *fg.findNode(sid); const auto &liveAfter = liveAfterStmt[i];
+      const bool hasChildBody = sCopy.op == Op::ArrayBuild || sCopy.op == Op::Range || sCopy.op == Op::Reduce;
       if (hasChildBody) enqueueChild(sCopy.arg.b, emptyMask, false);
-
-      const OperandRoles roles = classifyNodeOperands(mod, fg, fnByName, sc.isScheduled, sCopy);
+      const OperandRoles roles = classifyNodeOperands(mod, fg, layouts, fnByName, sc.isScheduled, sCopy);
       std::vector<uint8_t> needDuring(nCap, 0u);
       if (hasChildBody) sc.unionChildMinusParams(fg, needDuring, sCopy.arg.b);
       for (UOpId b : roles.borrowed) sc.markLive(needDuring, b);
       for (UOpId c : roles.consumed) if (c < nCap) needDuring[c] = 1u;
-
       consumeOperands(r, roles, liveAfter, owned, newStmts);
       dropDead(r, owned, &liveAfter, &needDuring, newStmts);
       newStmts.push_back(sid);
       if (sid < nCap && sc.ownKind[sid] == ValOwnKind::Owned) {
-        if (sc.promotedFieldOwned[sid] != 0u) {
-          if (liveAfter[sid] != 0u) { emitDup(r, sid, newStmts); owned[sid] = 1u; }
-        } else if (liveAfter[sid] == 0u) emitDrop(r, sid, newStmts);
+        if (sc.promotedFieldOwned[sid] != 0u) { if (liveAfter[sid] != 0u) { emitDup(r, sid, newStmts); owned[sid] = 1u; } }
+        else if (liveAfter[sid] == 0u) emitDrop(r, sid, newStmts);
         else owned[sid] = 1u;
       }
       dropDead(r, owned, &liveAfter, nullptr, newStmts);
     }
-
-    UOpId finalTerm = origTerm;
-    const UOpNode termCopy = *fg.findNode(origTerm);
-    const OperandRoles termRoles = classifyNodeOperands(mod, fg, fnByName, sc.isScheduled, termCopy);
-    if (termCopy.op == Op::Return) {
-      consumeOperands(r, termRoles, emptyMask, owned, newStmts);
-      dropDead(r, owned, nullptr, nullptr, newStmts);
-    } else if (termCopy.op == Op::TailCall) {
-      std::vector<uint8_t> borAtTail(nCap, 0u);
-      for (UOpId b : termRoles.borrowed) sc.markLive(borAtTail, b);
-      bool demote = false;
-      for (uint32_t v = 0u; v < nCap; ++v) if (owned[v] != 0u && borAtTail[v] != 0u) { demote = true; break; }
+    UOpId finalTerm = origTerm; const UOpNode termCopy = *fg.findNode(origTerm);
+    const OperandRoles termRoles = classifyNodeOperands(mod, fg, layouts, fnByName, sc.isScheduled, termCopy);
+    if (termCopy.op == Op::Return) { consumeOperands(r, termRoles, emptyMask, owned, newStmts); dropDead(r, owned, nullptr, nullptr, newStmts); }
+    else if (termCopy.op == Op::TailCall) {
+      std::vector<uint8_t> borAtTail(nCap, 0u); for (UOpId b : termRoles.borrowed) sc.markLive(borAtTail, b);
+      bool demote = false; for (uint32_t v = 0u; v < nCap; ++v) if (owned[v] != 0u && borAtTail[v] != 0u) { demote = true; break; }
       consumeOperands(r, termRoles, borAtTail, owned, newStmts);
       if (demote) {
         dropDead(r, owned, &borAtTail, nullptr, newStmts);
         UOpNode *tn = fg.findNode(origTerm); tn->op = Op::Call; tn->ty = fg.retTy;
-        newStmts.push_back(origTerm);
-        finalTerm = appendNode(fg, Op::Return, NF_NONE, Ty::unit(), r, {origTerm}, ArgPayload::none());
+        newStmts.push_back(origTerm); finalTerm = appendNode(fg, Op::Return, NF_NONE, Ty::unit(), r, {origTerm}, ArgPayload::none());
       }
       dropDead(r, owned, nullptr, nullptr, newStmts);
     } else if (termCopy.op == Op::Switch || termCopy.op == Op::Wait) {
       std::vector<RegionId> children{termCopy.arg.b};
-      if (termCopy.op == Op::Switch) {
-        for (const SwitchArm &arm : termCopy.arg.switchArms) children.push_back(arm.target);
-      } else children.push_back(termCopy.arg.c);
+      if (termCopy.op == Op::Switch) for (const SwitchArm &arm : termCopy.arg.switchArms) children.push_back(arm.target);
+      else children.push_back(termCopy.arg.c);
       std::vector<uint8_t> liveAny(nCap, 0u);
       for (RegionId cr : children) if (cr < rCap && sc.inScope[cr] != 0u) unionMask(liveAny, sc.liveIn[cr]);
       dropDead(r, owned, &liveAny, nullptr, newStmts);
       for (RegionId cr : children) enqueueChild(cr, owned, false);
     } else if (termCopy.op == Op::Jump) {
-      std::vector<uint8_t> keepAcross(nCap, 0u);
-      sc.unionChildMinusParams(fg, keepAcross, termCopy.arg.b);
-      consumeOperands(r, termRoles, keepAcross, owned, newStmts);
-      dropDead(r, owned, &keepAcross, nullptr, newStmts);
+      std::vector<uint8_t> keepAcross(nCap, 0u); sc.unionChildMinusParams(fg, keepAcross, termCopy.arg.b);
+      consumeOperands(r, termRoles, keepAcross, owned, newStmts); dropDead(r, owned, &keepAcross, nullptr, newStmts);
       enqueueChild(termCopy.arg.b, owned, true);
     }
     if (RegionNode *rnMut = fg.findRegion(r)) { rnMut->stmts = std::move(newStmts); rnMut->term = finalTerm; }
@@ -235,12 +187,12 @@ MemoryStats runMemoryPass(UIRModule &mod, const LayoutTable &layouts) {
   eliminateDeadParams(mod, fnByName);
   mem::runBorrowInference(mod, layouts, fnByName, stats);
   for (FnGraph &fg : mod.fns) {
-    mem::anchorFloatingHeapReads(fg);
+    mem::anchorFloatingHeapReads(fg, layouts);
     std::vector<RegionId> scopeRoots{fg.root};
     for (const RegionNode &rn : fg.regions) {
       if (rn.rgnId != fg.root && mem::isIsolatedRegionKind(rn.kind)) scopeRoots.push_back(rn.rgnId);
     }
-    for (RegionId rootR : scopeRoots) runPerceusForScope(mod, fg, rootR, fnByName, stats);
+    for (RegionId rootR : scopeRoots) runPerceusForScope(mod, fg, layouts, rootR, fnByName, stats);
   }
   for (FnGraph &fg : mod.fns) mem::runReusePairing(fg, layouts, stats);
   mem::checkUniquenessPromises(mod, fnByName, stats);

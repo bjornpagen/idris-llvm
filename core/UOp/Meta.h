@@ -41,6 +41,7 @@ bool aluRequiresNonZero(AluOp op);
 bool aluTypesOk(AluOp op, std::span<const Ty> srcTys, const Ty &retTy);
 bool castTypesOk(CastOp op, const Ty &srcTy, const Ty &dstTy);
 bool guardTypesOk(GuardKind gk, std::span<const Ty> srcTys, const Ty &retTy);
+std::vector<std::vector<uint32_t>> computeTarjanSccs(const std::vector<std::vector<uint32_t>> &adj);
 
 } // namespace idr
 

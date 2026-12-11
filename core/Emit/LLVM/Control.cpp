@@ -103,8 +103,12 @@ Result<void> LlvmEmitter::lowerRegionTree(FnState &fs, RegionId treeRoot, Return
   for (RegionId rid : order) {
     const RegionNode *rn = fs.rgnById[rid];
     builder.SetInsertPoint(fs.rgnEntryBB[rid]);
-    for (UOpId sid : rn->stmts)
-      if (auto r = emitNode(fs, sid, retMode, inlineExitBB, inlineExitPhi); !r) return r;
+    for (size_t si = 0; si < rn->stmts.size();) {
+      auto fused = tryEmitFusedUnpack(fs, *rn, si, retMode, inlineExitBB, inlineExitPhi);
+      if (!fused) return std::unexpected(fused.error());
+      if (*fused > 0u) { si += *fused; continue; }
+      if (auto r = emitNode(fs, rn->stmts[si++], retMode, inlineExitBB, inlineExitPhi); !r) return r;
+    }
     if (auto pit = fs.pureByRegion.find(rid); pit != fs.pureByRegion.end())
       for (UOpId pid : pit->second)
         if (auto r = materializeVal(fs, pid); !r) return std::unexpected(r.error());
@@ -154,6 +158,92 @@ llvm::Function *LlvmEmitter::resolveCallee(const UOpNode &nd) {
   return (nd.arg.a < fnDeclByIdx.size()) ? fnDeclByIdx[nd.arg.a] : nullptr;
 }
 
+Result<size_t> LlvmEmitter::tryEmitFusedUnpack(FnState &fs, const RegionNode &rn, size_t startIdx, ReturnMode retMode,
+                                               llvm::BasicBlock *inlineExitBB, llvm::PHINode *inlineExitPhi) {
+  const UOpNode *s0 = fs.nodeById[rn.stmts[startIdx]];
+  UOpId xId = kNoUOp; uint32_t sumId = 0u, ctorId = 0u;
+  if (s0->op == Op::Field && s0->src.size() == 1u) { xId = s0->src[0]; sumId = s0->arg.a; ctorId = s0->arg.b; }
+  else if (s0->op == Op::Dup && s0->src.size() == 1u) {
+    const UOpNode *fn = fs.nodeById[s0->src[0]];
+    if (fn && fn->op == Op::Field && fn->src.size() == 1u) { xId = fn->src[0]; sumId = fn->arg.a; ctorId = fn->arg.b; }
+  }
+  if (xId == kNoUOp) return 0u;
+  const SumLayoutInfo *si = layouts.findSum(sumId);
+  const CtorLayout *cl = si ? si->findCtor(ctorId) : nullptr;
+  if (!si || !cl || cl->isAtom || si->maxCellBytes == 0u || cl->totalBytes < 8u) return 0u;
+
+  struct FieldDup { UOpId dupId; uint32_t logicalIdx; UOpId fieldId; llvm::Value *val; };
+  llvm::SmallVector<UOpId, 16> preStmts;
+  llvm::SmallVector<FieldDup, 8> fieldDups;
+  size_t endIdx = SIZE_MAX; bool isReset = false;
+  for (size_t j = startIdx; j < rn.stmts.size(); ++j) {
+    const UOpId sid = rn.stmts[j];
+    const UOpNode *nd = fs.nodeById[sid];
+    if ((nd->op == Op::Reset || (nd->op == Op::Drop && static_cast<DropKind>(nd->arg.sub) == DropKind::Full)) &&
+        nd->src.size() == 1u && nd->src[0] == xId) {
+      endIdx = j; isReset = (nd->op == Op::Reset); break;
+    }
+    if (nd->op == Op::Dup && nd->src.size() == 1u) {
+      const UOpId v = nd->src[0];
+      if (v == xId) return 0u;
+      const UOpNode *vn = fs.nodeById[v];
+      if (vn && vn->op == Op::Field && vn->src.size() == 1u && vn->src[0] == xId &&
+          vn->arg.a == sumId && vn->arg.b == ctorId && isManagedTy(vn->ty))
+        fieldDups.push_back({sid, vn->arg.c, v, nullptr});
+      else preStmts.push_back(sid);
+    } else if (opRole(nd->op) == OpRole::RolePure || nd->op == Op::Con) {
+      preStmts.push_back(sid);
+    } else return 0u;
+  }
+  if (endIdx == SIZE_MAX || fieldDups.empty()) return 0u;
+
+  for (UOpId sid : preStmts)
+    if (auto r = emitNode(fs, sid, retMode, inlineExitBB, inlineExitPhi); !r) return std::unexpected(r.error());
+  auto xRes = materializeVal(fs, xId);
+  if (!xRes) return std::unexpected(xRes.error());
+  llvm::Value *xVal = *xRes;
+  llvm::SmallVector<uint32_t, 8> dupCnt(cl->fields.size(), 0u);
+  llvm::SmallVector<llvm::Value *, 8> repVal(cl->fields.size(), nullptr);
+  for (FieldDup &fd : fieldDups) {
+    auto vRes = materializeVal(fs, fd.fieldId);
+    if (!vRes) return std::unexpected(vRes.error());
+    fd.val = *vRes;
+    if (fd.logicalIdx < dupCnt.size()) { ++dupCnt[fd.logicalIdx]; repVal[fd.logicalIdx] = fd.val; }
+  }
+
+  llvm::BasicBlock *uniqBB = mkBB("unpk.u"), *sharedBB = mkBB("unpk.s"), *doneBB = mkBB("unpk.d");
+  builder.CreateCondBr(emitIsUniqueFast(xVal), uniqBB, sharedBB);
+  builder.SetInsertPoint(uniqBB);
+  for (const FieldSlot &slot : cl->fields) {
+    if (!isManagedTy(slot.ty) || slot.logicalIdx >= dupCnt.size() || dupCnt[slot.logicalIdx] <= 1u) continue;
+    for (uint32_t k = 1u; k < dupCnt[slot.logicalIdx]; ++k) emitDup(repVal[slot.logicalIdx], slot.ty);
+  }
+  for (const FieldSlot &slot : cl->fields) {
+    if (!isManagedTy(slot.ty) || (slot.logicalIdx < dupCnt.size() && dupCnt[slot.logicalIdx] > 0u)) continue;
+    if (slot.ty.tag == TyTag::TSum)
+      if (const SumLayoutInfo *fsi = layouts.findSum(slot.ty.meta); fsi && fsi->maxCellBytes == 0u) continue;
+    emitDropOfTy(loadAt(lowerTy(slot.ty), xVal, slot.byteOffset, std::max<uint32_t>(slot.align, 1u)), slot.ty, DropKind::Full);
+  }
+  if (!isReset) emitFreeSized(xVal, cl->totalBytes);
+  llvm::BasicBlock *uniqEnd = builder.GetInsertBlock();
+  builder.CreateBr(doneBB);
+
+  builder.SetInsertPoint(sharedBB);
+  for (const FieldDup &fd : fieldDups) emitDup(fd.val, fs.nodeById[fd.fieldId]->ty);
+  emitUnshareFast(xVal);
+  llvm::BasicBlock *sharedEnd = builder.GetInsertBlock();
+  builder.CreateBr(doneBB);
+
+  builder.SetInsertPoint(doneBB);
+  for (const FieldDup &fd : fieldDups) fs.vals[fd.dupId] = unitVal();
+  if (isReset) {
+    llvm::PHINode *phi = builder.CreatePHI(ptrTy, 2, "reuse.tok");
+    phi->addIncoming(xVal, uniqEnd); phi->addIncoming(nullPtr(), sharedEnd);
+    fs.vals[rn.stmts[endIdx]] = phi;
+  } else fs.vals[rn.stmts[endIdx]] = unitVal();
+  return endIdx - startIdx + 1u;
+}
+
 Result<void> LlvmEmitter::emitNode(FnState &fs, UOpId uid, ReturnMode retMode,
                                    llvm::BasicBlock *inlineExitBB, llvm::PHINode *inlineExitPhi) {
   const UOpNode &nd = *fs.nodeById[uid];
@@ -168,7 +258,6 @@ Result<void> LlvmEmitter::emitNode(FnState &fs, UOpId uid, ReturnMode retMode,
     builder.CreateBr(inlineExitBB);
   };
   auto finishUnit = [&](Result<void> r) -> Result<void> { if (!r) return r; fs.vals[uid] = unitVal(); return {}; };
-
   switch (nd.op) {
   case Op::Const: case Op::Param: case Op::Alu: case Op::Cast: case Op::Where:
   case Op::Field: case Op::Tag: case Op::ArrayIndex: case Op::ArrayView: return {};
@@ -177,8 +266,7 @@ Result<void> LlvmEmitter::emitNode(FnState &fs, UOpId uid, ReturnMode retMode,
     auto bbIt = fs.rgnEntryBB.find(nd.arg.b);
     if (bbIt == fs.rgnEntryBB.end()) return std::unexpected("Op::Jump targets unknown region r" + std::to_string(nd.arg.b));
     if (auto phiIt = fs.rgnPhis.find(nd.arg.b); phiIt != fs.rgnPhis.end()) {
-      if (phiIt->second.size() != srcs.size())
-        return std::unexpected("Op::Jump arg count mismatch to r" + std::to_string(nd.arg.b));
+      if (phiIt->second.size() != srcs.size()) return std::unexpected("Op::Jump arg count mismatch to r" + std::to_string(nd.arg.b));
       for (size_t i = 0; i < srcs.size(); ++i) phiIt->second[i]->addIncoming(srcs[i], builder.GetInsertBlock());
     }
     builder.CreateBr(bbIt->second); return {};
@@ -196,17 +284,14 @@ Result<void> LlvmEmitter::emitNode(FnState &fs, UOpId uid, ReturnMode retMode,
     return {};
   }
   case Op::Return: emitExit(srcs.empty() ? unitVal() : srcs[0]); return {};
-  case Op::Call:
-  case Op::TailCall: {
+  case Op::Call: case Op::TailCall: {
     llvm::Function *callee = resolveCallee(nd);
     if (!callee) return std::unexpected("call unknown callee '" + nd.arg.name + "'");
-    llvm::CallInst *ci = builder.CreateCall(callee, srcs);
-    ci->setCallingConv(callee->getCallingConv());
+    llvm::CallInst *ci = builder.CreateCall(callee, srcs); ci->setCallingConv(callee->getCallingConv());
     if (nd.op == Op::Call) { fs.vals[uid] = ci; return {}; }
     const bool canMust = ((nd.flags & NF_MUST_TAIL) != 0) && retMode == ReturnMode::FnReturn &&
                          fs.llvmFn->getCallingConv() == llvm::CallingConv::Tail &&
-                         callee->getCallingConv() == llvm::CallingConv::Tail &&
-                         callee->getReturnType() == fs.llvmFn->getReturnType();
+                         callee->getCallingConv() == llvm::CallingConv::Tail && callee->getReturnType() == fs.llvmFn->getReturnType();
     ci->setTailCallKind(canMust ? llvm::CallInst::TCK_MustTail : llvm::CallInst::TCK_Tail);
     emitExit(ci); return {};
   }

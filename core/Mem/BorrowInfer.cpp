@@ -14,7 +14,7 @@ namespace {
 
 bool hasReusableConForSum(const FnGraph &fg, uint32_t paramSumId, const LayoutTable &layouts) {
   const SumLayoutInfo *pSum = layouts.findSum(paramSumId);
-  if (!pSum || pSum->kind == SumLayoutKind::ZeroWord) return false;
+  if (!pSum || pSum->maxCellBytes == 0u) return false;
   for (const UOpNode &nd : fg.nodes) {
     if (nd.op != Op::Con || nd.arg.mask != 0u || (nd.flags & NF_STATIC_CELL) != 0u || nd.arg.a != paramSumId) continue;
     const CtorLayout *c = pSum->findCtor(nd.arg.b);
@@ -44,7 +44,7 @@ void runBorrowInference(UIRModule &mod, const LayoutTable &layouts, const FnName
     if (!root) continue;
     for (size_t pi = 0u; pi < fg.params.size() && pi < root->params.size(); ++pi) {
       const FnParam &fp = fg.params[pi];
-      if (fp.mode != OwnershipMode::Owned || !isPerceusTrackedTy(fp.ty) || isStrictlyLinearTy(fp.ty)) continue;
+      if (fp.mode != OwnershipMode::Owned || !isTrackedLayoutTy(fp.ty, layouts) || isStrictlyLinearTy(fp.ty)) continue;
       if (fp.ty.tag == TyTag::TSum && isDestructuredInFn(fg, root->params[pi]) &&
           hasReusableConForSum(fg, fp.ty.meta, layouts)) continue;
       canBorrow[fi][pi] = 1u;
@@ -65,7 +65,7 @@ void runBorrowInference(UIRModule &mod, const LayoutTable &layouts, const FnName
       if (containsId(seen, cur)) continue;
       seen.push_back(cur);
       const UOpNode *nd = caller.findNode(cur);
-      if (!nd || !isPerceusTrackedTy(nd->ty) || nd->op == Op::Const) continue;
+      if (!nd || !isTrackedLayoutTy(nd->ty, layouts) || nd->op == Op::Const) continue;
       if (nd->op == Op::Param && root && nd->home == caller.root && nd->arg.a < caller.params.size()) {
         if (paramAllowsBorrow(callerIdx, nd->arg.a)) continue;
         return false;

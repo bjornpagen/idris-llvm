@@ -332,9 +332,20 @@ inline void Allocators<Threads::One>::make() noexcept { OneAllocator::make(); }
 // allocation can meet ends the process as out of memory, its output
 // written first and nothing allocated on the way down; the language
 // promises nothing of which allocation that is.
+struct TryEnds {
+  static void *success(void *p, size_t, bool = false) { return p; }
+  static void *failure(size_t) noexcept { return nullptr; }
+};
+
+void *flushAllAndRetry(size_t size) noexcept;
+
 struct Ends {
   static void *success(void *p, size_t, bool = false) { return p; }
-  [[noreturn]] static void *failure(size_t) noexcept { rt::end::end(rt::end::OutOfMemory{}); }
+  static void *failure(size_t size) noexcept {
+    if constexpr (threads == Threads::One && !checked)
+      return flushAllAndRetry(size);
+    rt::end::end(rt::end::OutOfMemory{});
+  }
 };
 
 } // namespace rt::alloc
@@ -387,8 +398,71 @@ static_assert(snmalloc::sizeclass_to_size(snmalloc::size_to_sizeclass_const(24))
               "a header and two fields are one size class, with no slack");
 static_assert(snmalloc::mitigations(snmalloc::pal_enforce_access),
               "a reservation stays inaccessible until snmalloc commits it");
+static_assert(snmalloc::sizeclass_to_size(snmalloc::smallsizeclass_t{0}) >= sizeof(void *),
+              "every cached small cell can hold an intrusive freelist link");
 
 namespace rt::alloc {
+
+// Bounded per-sizeclass LIFO cache for single-threaded shipped builds:
+// snmalloc::dealloc pushes onto each slab's FIFO tail via the pagemap, so
+// short-lived RC churn misses pagemap, slab metadata, and old tail lines.
+// Indexing by `(size - 1) >> 3` (8-byte steps, 1..128 bytes) keeps every
+// inlined alloc/free to ~7 scalar instructions and ~384 KiB worst-case
+// retention, draining back to snmalloc on cap overflow or OOM retry.
+inline constexpr size_t smallBinCount = 16;
+inline constexpr uint32_t smallBinCap = 4096;
+inline constexpr uint32_t smallBinFlush = 2048;
+inline constexpr size_t smallBinMaxBytes = smallBinCount * 8;
+
+static_assert(snmalloc::size_to_sizeclass_const(8) == snmalloc::size_to_sizeclass_const(1), "8-byte bin 0 uniform");
+static_assert(snmalloc::size_to_sizeclass_const(16) == snmalloc::size_to_sizeclass_const(9), "8-byte bin 1 uniform");
+static_assert(snmalloc::size_to_sizeclass_const(24) == snmalloc::size_to_sizeclass_const(17), "8-byte bin 2 uniform");
+static_assert(snmalloc::size_to_sizeclass_const(32) == snmalloc::size_to_sizeclass_const(25), "8-byte bin 3 uniform");
+static_assert(snmalloc::size_to_sizeclass_const(128) == snmalloc::size_to_sizeclass_const(121), "8-byte bin 15 uniform");
+
+struct SmallBin {
+  void *head = nullptr;
+  uint32_t count = 0;
+};
+
+// External linkage so post-O3 inlined idris_rt_cell / idris_rt_free_cell_sized
+// in compiled objects resolve to the single BSS table in Cells.cpp.o.
+SNMALLOC_REQUIRE_CONSTINIT SmallBin smallBins[smallBinCount]{};
+
+[[gnu::noinline]] void *allocBlockSlow(size_t size) noexcept { return snmalloc::alloc<Ends>(size); }
+[[gnu::noinline]] void freeCellSlow(void *cell) noexcept { snmalloc::dealloc(cell); }
+
+[[gnu::noinline]] void flushSmallBin(size_t sc, void *extra) noexcept {
+  SmallBin &b = smallBins[sc];
+  void *cur = b.head;
+  for (uint32_t i = 0; i < smallBinFlush && cur != nullptr; ++i) {
+    void *next = *static_cast<void **>(cur);
+    snmalloc::dealloc(cur);
+    cur = next;
+    --b.count;
+  }
+  *static_cast<void **>(extra) = cur;
+  b.head = extra;
+  ++b.count;
+}
+
+[[gnu::noinline]] void *flushAllAndRetry(size_t size) noexcept {
+  if constexpr (threads == Threads::One && !checked) {
+    bool any = false;
+    for (SmallBin &b : smallBins) {
+      while (void *cur = b.head) {
+        b.head = *static_cast<void **>(cur);
+        snmalloc::dealloc(cur);
+        any = true;
+      }
+      b.count = 0;
+    }
+    if (any)
+      if (void *p = snmalloc::alloc<TryEnds>(size))
+        return p;
+  }
+  rt::end::end(rt::end::OutOfMemory{});
+}
 
 bool initialise(size_t limit) noexcept {
   if (!HeapConfig::init(rt::platform::heapSpan(size_t{1} << regionBits),
@@ -445,6 +519,17 @@ void release(void *block) { snmalloc::dealloc(block); }
 // A block of `size` bytes for a counted cell, as the allocator gave it,
 // which the checked runtime counts as the cell its maker heads.
 [[gnu::always_inline]] void *newBlock(size_t size) {
+  if constexpr (threads == Threads::One && !checked) {
+    if (size > 0 && size <= smallBinMaxBytes) {
+      SmallBin &b = smallBins[(size - 1) >> 3];
+      if (void *p = b.head) [[likely]] {
+        b.head = *static_cast<void **>(p);
+        --b.count;
+        return p;
+      }
+    }
+    return allocBlockSlow(size);
+  }
   void *block = allocate(size);
   if constexpr (checked) {
     ++cellsHeld;
@@ -470,6 +555,30 @@ void release(void *block) { snmalloc::dealloc(block); }
   snmalloc::dealloc(cell);
 }
 
+[[gnu::always_inline]] void freeCellSized(void *cell, size_t size) {
+  if constexpr (checked) {
+    if (snmalloc::alloc_size(cell) != snmalloc::round_size(size)) [[unlikely]]
+      rt::end::end(rt::end::AllocatorFailed{"freeCellSized size class mismatch"});
+    freeCell(cell);
+    return;
+  }
+  if constexpr (threads == Threads::One) {
+    if (size > 0 && size <= smallBinMaxBytes) {
+      const size_t sc = (size - 1) >> 3;
+      SmallBin &b = smallBins[sc];
+      if (b.count < smallBinCap) [[likely]] {
+        *static_cast<void **>(cell) = b.head;
+        b.head = cell;
+        ++b.count;
+        return;
+      }
+      flushSmallBin(sc, cell);
+      return;
+    }
+  }
+  freeCellSlow(cell);
+}
+
 } // namespace rt::alloc
 
 // A new block of `size` bytes for a counted cell idr-lower builds, a box,
@@ -480,4 +589,8 @@ void release(void *block) { snmalloc::dealloc(block); }
 // fresh block through every pass; the driver inlines it after them.
 extern "C" [[gnu::noinline]] idris_rt_header *idris_rt_cell(int64_t size) {
   return static_cast<idris_rt_header *>(rt::alloc::newBlock(static_cast<size_t>(size)));
+}
+
+extern "C" [[gnu::always_inline]] void idris_rt_free_cell_sized(void *cell, size_t size) {
+  rt::alloc::freeCellSized(cell, size);
 }

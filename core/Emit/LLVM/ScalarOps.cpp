@@ -232,7 +232,9 @@ Result<llvm::Value *> LlvmEmitter::emitTag(FnState &fs, const UOpNode &nd, llvm:
   case SumLayoutKind::ZeroWord: return ci32(0u);
   case SumLayoutKind::Single: return ci32(si->untaggedCtor);
   case SumLayoutKind::Niched: {
-    llvm::Value *asInt = builder.CreatePtrToInt(cell, i64Ty), *tag = ci32(si->untaggedCtor);
+    llvm::Value *asInt = builder.CreatePtrToInt(cell, i64Ty);
+    if (si->maxCellBytes == 0u) return builder.CreateTrunc(asInt, i32Ty);
+    llvm::Value *tag = ci32(si->untaggedCtor);
     uint32_t rank = 0;
     for (const CtorLayout &cl : si->ctors)
       if (cl.isAtom)

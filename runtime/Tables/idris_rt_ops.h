@@ -225,6 +225,8 @@ bool idris_rt_is_unique(const idris_rt_header *cell);
 void idris_rt_unshare(idris_rt_header *cell);
 // frees the memory of a dead cell: a reuse token proved exclusive whose fields were moved out, or a cell its type's release has released
 void idris_rt_free_token(idris_rt_header *cell);
+// frees the memory of a dead cell whose allocated byte size is statically known
+void idris_rt_free_sized(idris_rt_header *cell, int64_t size);
 // frees the memory of a reuse token that may be null, whose fields were moved out
 void idris_rt_free_maybe_token(idris_rt_header *cell);
 // a dead cell on top of a dying list whose top was top, null for an empty list: the new top, the link in the cell's count and its info word's upper half

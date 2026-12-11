@@ -13,7 +13,7 @@ namespace idr {
 
 namespace {
 
-constexpr uint32_t kCellHeaderBytes = 8u, kWordBytes = 8u, kBuilderBytes = 32u, kMaxCellPointerNiches = 2u;
+constexpr uint32_t kCellHeaderBytes = 8u, kWordBytes = 8u, kBuilderBytes = 32u, kMaxCellPointerNiches = 256u;
 constexpr uint32_t alignUp(uint32_t v, uint32_t a) { return (a <= 1u || v % a == 0u) ? v : (v + (a - (v % a))); }
 struct SizeAlign { uint32_t size = 0u, align = 1u; };
 
@@ -76,7 +76,11 @@ LayoutTable computeLayouts(const UIRModule &mod, const HwTarget &target) {
       else { ++payloadCtors; solePayload = static_cast<uint32_t>(i); }
     }
     if (numCtors == 0u || (numCtors == 1u && atomCtors == 1u)) { info.kind = SumLayoutKind::ZeroWord; info.maxCellBytes = 0u; }
-    else if (numCtors == 1u) info.kind = SumLayoutKind::Single;
+    else if (payloadCtors == 0u && atomCtors <= 4095u) {
+      // Pure-atom enums (Ordering, Visibility, ...) live as unboxed tag words
+      // 0..atomCtors-1 in the unmapped null guard page: zero heap cells, zero RC.
+      info.kind = SumLayoutKind::Niched; info.firstNiche = 0u; info.nicheCount = atomCtors; info.maxCellBytes = 0u;
+    } else if (numCtors == 1u) info.kind = SumLayoutKind::Single;
     else if (payloadCtors == 1u && atomCtors >= 1u && atomCtors <= kMaxCellPointerNiches) {
       // Cell pointers never take sentinel words 0 or 1, so 1..2 atoms live in pointer niches.
       info.kind = SumLayoutKind::Niched; info.untaggedCtor = solePayload; info.firstNiche = 0u; info.nicheCount = atomCtors;

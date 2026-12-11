@@ -60,7 +60,7 @@ private:
   std::unordered_map<uint32_t, llvm::Function *> sumReleaseHelpers, sumReleaseChildHelpers, sumSccStepHelpers;
   std::unordered_map<uint32_t, uint32_t> sumSccGroup;
   bool sumSccsComputed = false;
-  llvm::Function *sccLoopFn = nullptr, *memoTrackFn = nullptr, *memoUntrackFn = nullptr;
+  llvm::Function *sccPopFn = nullptr, *memoTrackFn = nullptr, *memoUntrackFn = nullptr;
   std::vector<std::pair<llvm::GlobalVariable *, llvm::Function *>> cafGlobals;
   llvm::GlobalVariable *liveMemoHead = nullptr;
   uint32_t uniqueCounter = 0;
@@ -157,6 +157,8 @@ private:
 
   llvm::FunctionCallee rtCell() { return declRt("idris_rt_cell", ptrTy, {i64Ty}, std::nullopt, false, false, true); }
   llvm::FunctionCallee rtFreeToken() { return declRt("idris_rt_free_token", voidTy, {ptrTy}); }
+  llvm::FunctionCallee rtFreeSized() { return declRt("idris_rt_free_sized", voidTy, {ptrTy, i64Ty}); }
+  void emitFreeSized(llvm::Value *cell, uint64_t bytes) { builder.CreateCall(rtFreeSized(), {cell, ci64(bytes)}); }
   llvm::FunctionCallee rtDyingPush() { return declRt("idris_rt_dying_push", ptrTy, {ptrTy, ptrTy}); }
   llvm::FunctionCallee rtDyingNext() { return declRt("idris_rt_dying_next", ptrTy, {ptrTy}); }
   llvm::FunctionCallee rtStrBytesLen() {
@@ -208,7 +210,7 @@ private:
   llvm::Function *ensureSumReleaseChildrenHelper(const SumLayoutInfo &sumInfo);
   llvm::Function *ensureSumReleaseHelper(const SumLayoutInfo &sumInfo);
   void ensureSumSccsComputed();
-  llvm::Function *ensureSccLoopFn();
+  llvm::Function *ensureSccPopFn();
   llvm::Function *ensureSumSccStepHelper(uint32_t sumId);
 
   // ScalarOps.cpp
@@ -231,6 +233,8 @@ private:
   Result<llvm::Value *> materializeVal(FnState &fs, UOpId uid);
   Result<llvm::SmallVector<llvm::Value *, 8>> materializeSrcs(FnState &fs, const UOpNode &nd);
   Result<void> emitNode(FnState &fs, UOpId uid, ReturnMode retMode, llvm::BasicBlock *inlineExitBB, llvm::PHINode *inlineExitPhi);
+  Result<size_t> tryEmitFusedUnpack(FnState &fs, const RegionNode &rn, size_t startIdx, ReturnMode retMode,
+                                    llvm::BasicBlock *inlineExitBB, llvm::PHINode *inlineExitPhi);
   llvm::Function *resolveCallee(const UOpNode &nd);
   void emitCrashCall(FnState &fs, CrashCause cause, const Loc &loc, llvm::ArrayRef<llvm::Value *> srcs);
   Result<llvm::Value *> emitGuard(FnState &fs, const UOpNode &nd, llvm::ArrayRef<llvm::Value *> srcs);

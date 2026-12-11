@@ -106,6 +106,7 @@ void *newBlock(size_t size);
 
 // Frees the memory of a counted heap cell.
 void freeCell(void *cell);
+void freeCellSized(void *cell, size_t size);
 
 // The heap cells the checked runtime allocated and has not freed, which a
 // program case reads when main returns, and those it has made, which the

@@ -176,4 +176,34 @@ bool guardTypesOk(GuardKind gk, std::span<const Ty> s, const Ty &r) {
   return pat[0] == 'I' ? (r == s[0]) : match(pat[0], r);
 }
 
+std::vector<std::vector<uint32_t>> computeTarjanSccs(const std::vector<std::vector<uint32_t>> &adj) {
+  const size_t n = adj.size();
+  std::vector<uint32_t> disc(n, 0u), low(n, 0u), st;
+  std::vector<uint8_t> onSt(n, 0u);
+  std::vector<std::vector<uint32_t>> sccs;
+  std::vector<std::pair<uint32_t, size_t>> dfs;
+  uint32_t timer = 0u;
+  for (uint32_t root = 0u; root < n; ++root) {
+    if (disc[root] != 0u) continue;
+    disc[root] = low[root] = ++timer; st.push_back(root); onSt[root] = 1u; dfs.push_back({root, 0u});
+    while (!dfs.empty()) {
+      auto &[u, ei] = dfs.back();
+      if (ei < adj[u].size()) {
+        const uint32_t v = adj[u][ei++];
+        if (disc[v] == 0u) { disc[v] = low[v] = ++timer; st.push_back(v); onSt[v] = 1u; dfs.push_back({v, 0u}); }
+        else if (onSt[v]) low[u] = std::min(low[u], disc[v]);
+      } else {
+        const uint32_t doneU = u; dfs.pop_back();
+        if (!dfs.empty()) low[dfs.back().first] = std::min(low[dfs.back().first], low[doneU]);
+        if (low[doneU] == disc[doneU]) {
+          std::vector<uint32_t> comp;
+          for (;;) { const uint32_t w = st.back(); st.pop_back(); onSt[w] = 0u; comp.push_back(w); if (w == doneU) break; }
+          sccs.push_back(std::move(comp));
+        }
+      }
+    }
+  }
+  return sccs;
+}
+
 } // namespace idr

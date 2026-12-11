@@ -184,14 +184,14 @@ bool linkRuntimeBitcode(llvm::Module &dst, const std::string &archivePath, bool 
   auto isEligibleFn = [&](llvm::StringRef member, const llvm::Function &fn) -> bool {
     llvm::StringRef n = fn.getName();
     if (postO3) {
-      if (member == "Counting.cpp.o") return n == "idris_rt_free_token" || n == "idris_rt_free_maybe_token";
-      if (member == "Cells.cpp.o") return n == "idris_rt_cell" || n == "_ZN2rt5alloc8freeCellEPv";
+      if (member == "Counting.cpp.o")
+        return n == "idris_rt_free_token" || n == "idris_rt_free_maybe_token" || n == "idris_rt_free_sized";
+      if (member == "Cells.cpp.o") return n == "idris_rt_cell" || n == "idris_rt_free_cell_sized";
       return false;
     }
     if (member == "Frames.cpp.o")
       return n == "idris_rt_frame_push" || n == "idris_rt_frame_top" || n == "idris_rt_frame_pop";
-    if (member == "Counting.cpp.o")
-      return n.starts_with("idris_rt_") && n != "idris_rt_free_token" && n != "idris_rt_free_maybe_token";
+    if (member == "Counting.cpp.o") return n.starts_with("idris_rt_") && !n.starts_with("idris_rt_free_");
     return n.starts_with("idris_rt_") && fn.hasFnAttribute(llvm::Attribute::AlwaysInline);
   };
   auto dstUsesAny = [&](llvm::StringRef member, const llvm::Module &rtMod) -> bool {
@@ -203,13 +203,23 @@ bool linkRuntimeBitcode(llvm::Module &dst, const std::string &archivePath, bool 
     return false;
   };
 
-  bool linkedAny = false;
+  std::vector<std::pair<llvm::StringRef, llvm::MemoryBufferRef>> members;
   llvm::Error err = llvm::Error::success();
   for (const auto &child : (*archOrErr)->children(err)) {
     auto nameOrErr = child.getName(); if (!nameOrErr) { llvm::consumeError(nameOrErr.takeError()); continue; }
-    llvm::StringRef memberName = *nameOrErr; if (!wantMember(memberName)) continue;
+    if (!wantMember(*nameOrErr)) continue;
     auto objBufOrErr = child.getMemoryBufferRef(); if (!objBufOrErr) { llvm::consumeError(objBufOrErr.takeError()); continue; }
-    auto objOrErr = llvm::object::ObjectFile::createObjectFile(*objBufOrErr); if (!objOrErr) { llvm::consumeError(objOrErr.takeError()); continue; }
+    members.emplace_back(*nameOrErr, *objBufOrErr);
+  }
+  llvm::consumeError(std::move(err));
+  // Post-O3: link Counting.cpp.o before Cells.cpp.o so dst declares and uses
+  // idris_rt_free_cell_sized before Cells.cpp.o supplies its body.
+  if (postO3)
+    std::stable_partition(members.begin(), members.end(), [](const auto &p) { return p.first == "Counting.cpp.o"; });
+
+  bool linkedAny = false;
+  for (const auto &[memberName, objBuf] : members) {
+    auto objOrErr = llvm::object::ObjectFile::createObjectFile(objBuf); if (!objOrErr) { llvm::consumeError(objOrErr.takeError()); continue; }
     llvm::StringRef bcBytes;
     for (const auto &sec : (*objOrErr)->sections()) {
       auto secName = sec.getName(); if (!secName) { llvm::consumeError(secName.takeError()); continue; }
@@ -227,12 +237,7 @@ bool linkRuntimeBitcode(llvm::Module &dst, const std::string &archivePath, bool 
     if (auto *u = rtMod->getNamedGlobal("llvm.used")) u->eraseFromParent();
     if (auto *u = rtMod->getNamedGlobal("llvm.compiler.used")) u->eraseFromParent();
     rtMod->setTargetTriple(dst.getTargetTriple()); rtMod->setDataLayout(dst.getDataLayout());
-    bool needed = dstUsesAny(memberName, *rtMod);
-    if (postO3 && memberName == "Cells.cpp.o" && !needed) {
-      for (llvm::StringRef sym : {"_ZN2rt5alloc8freeCellEPv", "idris_rt_free_token", "idris_rt_free_maybe_token"})
-        if (llvm::Function *fc = dst.getFunction(sym); fc && !fc->use_empty()) { needed = true; break; }
-    }
-    if (!needed) continue;
+    if (!dstUsesAny(memberName, *rtMod)) continue;
     const bool isWholeMember = (!postO3 && memberName == "Frames.cpp.o");
     std::vector<std::string> linkedNames;
     if (isWholeMember) {
@@ -266,7 +271,6 @@ bool linkRuntimeBitcode(llvm::Module &dst, const std::string &archivePath, bool 
     if (isWholeMember) for (const std::string &fnName : linkedNames) if (llvm::Function *f = dst.getFunction(fnName)) f->setLinkage(llvm::GlobalValue::InternalLinkage);
     linkedAny = true;
   }
-  llvm::consumeError(std::move(err));
   return linkedAny;
 }
 

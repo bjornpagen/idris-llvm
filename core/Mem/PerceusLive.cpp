@@ -13,23 +13,16 @@ namespace idr::mem {
 
 namespace {
 
-void collectFloatingPureDeps(const FnGraph &fg, const std::vector<uint8_t> &isScheduled,
+void collectFloatingPureDeps(const FnGraph &fg, const LayoutTable &layouts, const std::vector<uint8_t> &isScheduled,
                              UOpId rootVal, std::vector<UOpId> &outBorrowed) {
-  std::vector<UOpId> work{rootVal}, seen;
-  while (!work.empty()) {
-    const UOpId cur = work.back();
-    work.pop_back();
+  for (std::vector<UOpId> work{rootVal}, seen; !work.empty();) {
+    const UOpId cur = work.back(); work.pop_back();
     if (containsId(seen, cur)) continue;
     seen.push_back(cur);
     const UOpNode *nd = fg.findNode(cur);
-    if (!nd || nd->op == Op::Param || (cur < isScheduled.size() && isScheduled[cur] != 0u) ||
-        opRole(nd->op) != OpRole::RolePure) {
-      continue;
-    }
+    if (!nd || nd->op == Op::Param || (cur < isScheduled.size() && isScheduled[cur] != 0u) || opRole(nd->op) != OpRole::RolePure) continue;
     for (UOpId s : nd->src) {
-      if (const UOpNode *sn = fg.findNode(s); sn && isPerceusTrackedTy(sn->ty) && sn->op != Op::Const) {
-        outBorrowed.push_back(s);
-      }
+      if (const UOpNode *sn = fg.findNode(s); sn && isTrackedLayoutTy(sn->ty, layouts) && sn->op != Op::Const) outBorrowed.push_back(s);
       work.push_back(s);
     }
   }
@@ -37,7 +30,7 @@ void collectFloatingPureDeps(const FnGraph &fg, const std::vector<uint8_t> &isSc
 
 } // namespace
 
-void anchorFloatingHeapReads(FnGraph &fg) {
+void anchorFloatingHeapReads(FnGraph &fg, const LayoutTable &layouts) {
   if (fg.nodes.empty()) return;
   const uint32_t nCap = maxNodeId(fg) + 1u, rCap = maxRegionId(fg) + 1u;
   std::vector<uint8_t> inStmts(nCap, 0u);
@@ -45,84 +38,52 @@ void anchorFloatingHeapReads(FnGraph &fg) {
   std::vector<std::vector<UOpId>> floating(rCap);
   for (const UOpNode &nd : fg.nodes) {
     if (nd.home >= rCap || inStmts[nd.nodeId] != 0u) continue;
-    bool anchor = nd.op == Op::Field || nd.op == Op::Tag || nd.op == Op::ArrayIndex ||
-                  (nd.op == Op::Cast && nd.ty.tag == TyTag::TBig) ||
+    bool anchor = nd.op == Op::Field || nd.op == Op::Tag || nd.op == Op::ArrayIndex || (nd.op == Op::Cast && nd.ty.tag == TyTag::TBig) ||
                   (opRole(nd.op) == OpRole::RolePure && nd.op != Op::Const &&
-                   std::any_of(nd.src.begin(), nd.src.end(), [&](UOpId s) {
-                     const UOpNode *sn = fg.findNode(s);
-                     return sn && isPerceusTrackedTy(sn->ty);
-                   }));
+                   std::any_of(nd.src.begin(), nd.src.end(), [&](UOpId s) { const UOpNode *sn = fg.findNode(s); return sn && isTrackedLayoutTy(sn->ty, layouts); }));
     if (anchor) floating[nd.home].push_back(nd.nodeId);
   }
   for (RegionNode &rn : fg.regions) {
-    auto &flt = floating[rn.rgnId];
-    std::sort(flt.begin(), flt.end());
+    auto &flt = floating[rn.rgnId]; std::sort(flt.begin(), flt.end());
     for (UOpId fid : flt) {
-      const UOpNode *fnd = fg.findNode(fid);
-      if (!fnd) continue;
-      size_t pos = 0u;
-      std::vector<UOpId> work(fnd->src.begin(), fnd->src.end());
-      std::vector<uint8_t> vis(nCap, 0u);
-      while (!work.empty()) {
-        const UOpId s = work.back();
-        work.pop_back();
+      const UOpNode *fnd = fg.findNode(fid); if (!fnd) continue;
+      size_t pos = 0u; std::vector<uint8_t> vis(nCap, 0u);
+      for (std::vector<UOpId> work(fnd->src.begin(), fnd->src.end()); !work.empty();) {
+        const UOpId s = work.back(); work.pop_back();
         if (s >= nCap || vis[s] != 0u) continue;
         vis[s] = 1u;
-        if (auto it = std::find(rn.stmts.begin(), rn.stmts.end(), s); it != rn.stmts.end()) {
-          pos = std::max(pos, static_cast<size_t>(it - rn.stmts.begin()) + 1u);
-        } else if (const UOpNode *sn = fg.findNode(s); sn && opRole(sn->op) == OpRole::RolePure) {
-          work.insert(work.end(), sn->src.begin(), sn->src.end());
-        }
+        if (auto it = std::find(rn.stmts.begin(), rn.stmts.end(), s); it != rn.stmts.end()) pos = std::max(pos, static_cast<size_t>(it - rn.stmts.begin()) + 1u);
+        else if (const UOpNode *sn = fg.findNode(s); sn && opRole(sn->op) == OpRole::RolePure) work.insert(work.end(), sn->src.begin(), sn->src.end());
       }
-      rn.stmts.insert(rn.stmts.begin() + static_cast<std::ptrdiff_t>(pos), fid);
-      inStmts[fid] = 1u;
+      rn.stmts.insert(rn.stmts.begin() + static_cast<std::ptrdiff_t>(pos), fid); inStmts[fid] = 1u;
     }
   }
 }
 
-OperandRoles classifyNodeOperands(const UIRModule &mod, const FnGraph &fg, const FnNameMap &fnByName,
-                                  const std::vector<uint8_t> &isScheduled, const UOpNode &nd) {
+OperandRoles classifyNodeOperands(const UIRModule &mod, const FnGraph &fg, const LayoutTable &layouts,
+                                  const FnNameMap &fnByName, const std::vector<uint8_t> &isScheduled, const UOpNode &nd) {
   OperandRoles roles;
   auto addRole = [&](UOpId id, bool borrow) {
-    if (const UOpNode *sn = fg.findNode(id); sn && isPerceusTrackedTy(sn->ty) && sn->op != Op::Const) {
+    if (const UOpNode *sn = fg.findNode(id); sn && isTrackedLayoutTy(sn->ty, layouts) && sn->op != Op::Const)
       (borrow ? roles.borrowed : roles.consumed).push_back(id);
-    }
-    collectFloatingPureDeps(fg, isScheduled, id, roles.borrowed);
+    collectFloatingPureDeps(fg, layouts, isScheduled, id, roles.borrowed);
   };
   auto addByParams = [&](const std::vector<FnParam> *ps) {
-    for (size_t i = 0u; i < nd.src.size(); ++i) {
-      addRole(nd.src[i], ps && i < ps->size() && (*ps)[i].mode == OwnershipMode::Borrow);
-    }
+    for (size_t i = 0u; i < nd.src.size(); ++i) addRole(nd.src[i], ps && i < ps->size() && (*ps)[i].mode == OwnershipMode::Borrow);
   };
-
   switch (nd.op) {
   case Op::Con: case Op::MemoDelay: for (UOpId s : nd.src) addRole(s, false); break;
   case Op::Reuse: for (size_t i = 1u; i < nd.src.size(); ++i) addRole(nd.src[i], false); break;
   case Op::Reset: case Op::Drop: case Op::Return: if (!nd.src.empty()) addRole(nd.src[0], false); break;
-  case Op::MemoForce:
-    if (!nd.src.empty()) addRole(nd.src[0], static_cast<MemoMode>(nd.arg.sub) != MemoMode::Consume);
-    break;
+  case Op::MemoForce: if (!nd.src.empty()) addRole(nd.src[0], static_cast<MemoMode>(nd.arg.sub) != MemoMode::Consume); break;
   case Op::Hole:
-    if (static_cast<HoleKind>(nd.arg.sub) == HoleKind::Fill) {
-      if (nd.src.size() >= 2u) addRole(nd.src[1], false);
-    } else {
-      for (UOpId s : nd.src) addRole(s, true);
-    }
+    if (static_cast<HoleKind>(nd.arg.sub) == HoleKind::Fill) { if (nd.src.size() >= 2u) addRole(nd.src[1], false); }
+    else for (UOpId s : nd.src) addRole(s, true);
     break;
-  case Op::Exchange:
-    for (size_t i = 0u; i < std::min<size_t>(nd.src.size(), 3u); ++i) addRole(nd.src[i], i < 2u);
-    break;
+  case Op::Exchange: for (size_t i = 0u; i < std::min<size_t>(nd.src.size(), 3u); ++i) addRole(nd.src[i], i < 2u); break;
   case Op::StrWrite: for (size_t i = 0u; i < nd.src.size(); ++i) addRole(nd.src[i], i != 0u); break;
-  case Op::Call: case Op::TailCall: {
-    auto it = fnByName.find(nd.arg.name);
-    addByParams(it != fnByName.end() ? &mod.fns[it->second].params : nullptr);
-    break;
-  }
-  case Op::ExtCall: {
-    const ExtSym *sym = resolveExtSym(nd.arg);
-    addByParams(sym ? &sym->params : nullptr);
-    break;
-  }
+  case Op::Call: case Op::TailCall: { auto it = fnByName.find(nd.arg.name); addByParams(it != fnByName.end() ? &mod.fns[it->second].params : nullptr); break; }
+  case Op::ExtCall: { const ExtSym *sym = resolveExtSym(nd.arg); addByParams(sym ? &sym->params : nullptr); break; }
   case Op::Jump: {
     const RegionNode *trn = fg.findRegion(nd.arg.b);
     for (size_t i = 0u; i < nd.src.size(); ++i) {
@@ -138,62 +99,42 @@ OperandRoles classifyNodeOperands(const UIRModule &mod, const FnGraph &fg, const
 }
 
 void PerceusScope::markLive(std::vector<uint8_t> &live, UOpId rootVal) const {
-  std::vector<UOpId> work{rootVal};
-  while (!work.empty()) {
-    const UOpId cur = work.back();
-    work.pop_back();
+  for (std::vector<UOpId> work{rootVal}; !work.empty();) {
+    const UOpId cur = work.back(); work.pop_back();
     if (cur >= origNodeCap || ownKind[cur] == ValOwnKind::Unmanaged || live[cur] != 0u) continue;
-    live[cur] = 1u;
-    work.insert(work.end(), viewContainers[cur].begin(), viewContainers[cur].end());
+    live[cur] = 1u; work.insert(work.end(), viewContainers[cur].begin(), viewContainers[cur].end());
   }
 }
-
 void PerceusScope::markRoles(std::vector<uint8_t> &live, const OperandRoles &roles) const {
   for (UOpId u : roles.consumed) markLive(live, u);
   for (UOpId u : roles.borrowed) markLive(live, u);
 }
-
-void PerceusScope::unionChildMinusParams(const FnGraph &fg, std::vector<uint8_t> &live,
-                                         RegionId childR) const {
+void PerceusScope::unionChildMinusParams(const FnGraph &fg, std::vector<uint8_t> &live, RegionId childR) const {
   if (childR >= rgnCap || inScope[childR] == 0u) return;
   unionMask(live, liveIn[childR]);
-  if (const RegionNode *crn = fg.findRegion(childR)) {
-    for (UOpId p : crn->params) if (p < origNodeCap) live[p] = 0u;
-  }
+  if (const RegionNode *crn = fg.findRegion(childR)) for (UOpId p : crn->params) if (p < origNodeCap) live[p] = 0u;
 }
-
-void PerceusScope::stepBackwardStmt(const UIRModule &mod, const FnGraph &fg, const FnNameMap &fnByName,
-                                    std::vector<uint8_t> &live, UOpId sid) const {
+void PerceusScope::stepBackwardStmt(const UIRModule &mod, const FnGraph &fg, const LayoutTable &layouts,
+                                    const FnNameMap &fnByName, std::vector<uint8_t> &live, UOpId sid) const {
   if (sid < origNodeCap) live[sid] = 0u;
-  const UOpNode *sn = fg.findNode(sid);
-  if (!sn) return;
-  if (sn->op == Op::ArrayBuild || sn->op == Op::Range || sn->op == Op::Reduce) {
-    unionChildMinusParams(fg, live, sn->arg.b);
-  }
-  markRoles(live, classifyNodeOperands(mod, fg, fnByName, isScheduled, *sn));
+  const UOpNode *sn = fg.findNode(sid); if (!sn) return;
+  if (sn->op == Op::ArrayBuild || sn->op == Op::Range || sn->op == Op::Reduce) unionChildMinusParams(fg, live, sn->arg.b);
+  markRoles(live, classifyNodeOperands(mod, fg, layouts, fnByName, isScheduled, *sn));
 }
-
-std::vector<uint8_t> PerceusScope::computeTermLive(const UIRModule &mod, const FnGraph &fg,
-                                                   const FnNameMap &fnByName,
-                                                   const RegionNode &rn) const {
+std::vector<uint8_t> PerceusScope::computeTermLive(const UIRModule &mod, const FnGraph &fg, const LayoutTable &layouts,
+                                                   const FnNameMap &fnByName, const RegionNode &rn) const {
   std::vector<uint8_t> live(origNodeCap, 0u);
-  const UOpNode *tn = fg.findNode(rn.term);
-  if (!tn) return live;
+  const UOpNode *tn = fg.findNode(rn.term); if (!tn) return live;
   auto unionR = [&](RegionId r) { if (r < rgnCap && inScope[r] != 0u) unionMask(live, liveIn[r]); };
-  if (tn->op == Op::Switch) {
-    for (const SwitchArm &arm : tn->arg.switchArms) unionR(arm.target);
-    unionR(tn->arg.b);
-  } else if (tn->op == Op::Wait) {
-    unionR(tn->arg.b); unionR(tn->arg.c);
-  } else if (tn->op == Op::Jump) {
-    unionChildMinusParams(fg, live, tn->arg.b);
-  }
-  markRoles(live, classifyNodeOperands(mod, fg, fnByName, isScheduled, *tn));
+  if (tn->op == Op::Switch) { for (const SwitchArm &arm : tn->arg.switchArms) unionR(arm.target); unionR(tn->arg.b); }
+  else if (tn->op == Op::Wait) { unionR(tn->arg.b); unionR(tn->arg.c); }
+  else if (tn->op == Op::Jump) unionChildMinusParams(fg, live, tn->arg.b);
+  markRoles(live, classifyNodeOperands(mod, fg, layouts, fnByName, isScheduled, *tn));
   return live;
 }
 
-PerceusScope analyzePerceusScope(const UIRModule &mod, const FnGraph &fg, RegionId scopeRoot,
-                                 const FnNameMap &fnByName) {
+PerceusScope analyzePerceusScope(const UIRModule &mod, const FnGraph &fg, const LayoutTable &layouts,
+                                 RegionId scopeRoot, const FnNameMap &fnByName) {
   PerceusScope sc;
   sc.origNodeCap = maxNodeId(fg) + 1u;
   sc.rgnCap = maxRegionId(fg) + 1u;
@@ -221,8 +162,8 @@ PerceusScope analyzePerceusScope(const UIRModule &mod, const FnGraph &fg, Region
     }
   }
   for (const UOpNode &nd : fg.nodes) {
-    sc.ownKind[nd.nodeId] = classifyValue(nd);
-    if (nd.op == Op::Load && isPerceusTrackedTy(nd.ty) && !isStrictlyLinearTy(nd.ty)) {
+    sc.ownKind[nd.nodeId] = classifyValue(nd, layouts);
+    if (nd.op == Op::Load && isTrackedLayoutTy(nd.ty, layouts) && !isStrictlyLinearTy(nd.ty)) {
       // Mutable container slots (IORef/IOArray/LArray) may be overwritten by a
       // later Store or IO call before the loaded value's last use; take an
       // owned reference immediately so the slot overwrite cannot drop it live.
@@ -294,8 +235,8 @@ PerceusScope analyzePerceusScope(const UIRModule &mod, const FnGraph &fg, Region
     for (RegionId r : sc.scopeRgns) {
       const RegionNode *rn = fg.findRegion(r);
       if (!rn) continue;
-      std::vector<uint8_t> live = sc.computeTermLive(mod, fg, fnByName, *rn);
-      for (size_t i = rn->stmts.size(); i > 0u; --i) sc.stepBackwardStmt(mod, fg, fnByName, live, rn->stmts[i - 1u]);
+      std::vector<uint8_t> live = sc.computeTermLive(mod, fg, layouts, fnByName, *rn);
+      for (size_t i = rn->stmts.size(); i > 0u; --i) sc.stepBackwardStmt(mod, fg, layouts, fnByName, live, rn->stmts[i - 1u]);
       for (UOpId p : rn->params) if (p < sc.origNodeCap) live[p] = 0u;
       if (live != sc.liveIn[r]) { sc.liveIn[r] = std::move(live); changed = true; }
     }

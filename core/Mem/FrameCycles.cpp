@@ -183,39 +183,9 @@ CallSccInfo computeCallSccs(const UIRModule &mod) {
     }
   }
 
-  std::vector<int32_t> index(nFns, -1), lowlink(nFns, -1);
-  std::vector<uint8_t> onStack(nFns, 0u);
-  std::vector<uint32_t> tarjanStack;
-  int32_t nextIdx = 0;
-  struct DfsFrame { uint32_t v; size_t edgeIdx; };
-  std::vector<DfsFrame> dfs;
-  for (size_t start = 0u; start < nFns; ++start) {
-    if (index[start] != -1) continue;
-    const uint32_t s = static_cast<uint32_t>(start);
-    index[s] = lowlink[s] = nextIdx++; tarjanStack.push_back(s); onStack[s] = 1u; dfs.push_back({s, 0u});
-    while (!dfs.empty()) {
-      DfsFrame &top = dfs.back();
-      const uint32_t v = top.v;
-      if (top.edgeIdx < info.adj[v].size()) {
-        const uint32_t w = info.adj[v][top.edgeIdx++];
-        if (index[w] == -1) { index[w] = lowlink[w] = nextIdx++; tarjanStack.push_back(w); onStack[w] = 1u; dfs.push_back({w, 0u}); }
-        else if (onStack[w] != 0u) lowlink[v] = std::min(lowlink[v], index[w]);
-      } else {
-        dfs.pop_back();
-        if (!dfs.empty()) lowlink[dfs.back().v] = std::min(lowlink[dfs.back().v], lowlink[v]);
-        if (lowlink[v] == index[v]) {
-          const uint32_t sccId = static_cast<uint32_t>(info.sccs.size());
-          std::vector<uint32_t> members;
-          while (!tarjanStack.empty()) {
-            const uint32_t m = tarjanStack.back(); tarjanStack.pop_back();
-            onStack[m] = 0u; info.sccOf[m] = sccId; members.push_back(m);
-            if (m == v) break;
-          }
-          info.sccs.push_back(std::move(members));
-        }
-      }
-    }
-  }
+  info.sccs = computeTarjanSccs(info.adj);
+  for (uint32_t cid = 0u; cid < static_cast<uint32_t>(info.sccs.size()); ++cid)
+    for (uint32_t m : info.sccs[cid]) info.sccOf[m] = cid;
   return info;
 }
 

@@ -115,10 +115,18 @@ extern "C" void idris_rt_unshare(idris_rt_header *cell) {
 // tests that alone. Never inlined while a program is optimized, so that
 // every pass sees the free LLVM is told of at its call, the end of the
 // cell's block; the driver inlines both after them.
+extern "C" void idris_rt_free_cell_sized(void *cell, size_t size);
+
 extern "C" [[gnu::noinline]] void idris_rt_free_token(idris_rt_header *cell) {
   rt::rc::touch(cell);
   rt::rc::claimed(cell);
   rt::alloc::freeCell(cell);
+}
+
+extern "C" [[gnu::noinline]] void idris_rt_free_sized(idris_rt_header *cell, int64_t size) {
+  rt::rc::touch(cell);
+  rt::rc::claimed(cell);
+  idris_rt_free_cell_sized(cell, static_cast<size_t>(size));
 }
 
 extern "C" [[gnu::noinline]] void idris_rt_free_maybe_token(idris_rt_header *cell) {
