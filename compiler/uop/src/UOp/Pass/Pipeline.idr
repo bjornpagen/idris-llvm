@@ -20,11 +20,16 @@ import public UOp.Pass.Layout
 import public UOp.Pass.Defunc
 import public UOp.Pass.Inline
 import public UOp.Pass.Rewrite
+import public UOp.Pass.DivConst
+import public UOp.Pass.Aegraph
 import public UOp.Pass.StrWriter
+import public UOp.Pass.SoAUnbox
 import public UOp.Pass.Rangeify
 import public UOp.Pass.StaticPromote
 import public UOp.Pass.Borrow
 import public UOp.Pass.Perceus
+import public UOp.Pass.DropSpec
+import public UOp.Pass.ExpandReuse
 import public UOp.Pass.Tail
 import public UOp.Pass.FrameCycles
 
@@ -201,19 +206,23 @@ runMiddleEndOpts skipRewrite target mod0 = do
   let (mod1i, iStats0) = inlineModuleWithStats (UOp.Pass.Rewrite.moduleTypeEnv mod1) mod1
   vInline     <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (verifyModule PhPostDefunc mod1i)
   let (mod2, rStats) = if skipRewrite then (mod1i, MkRewriteStats 0 0 0 0 0) else rewriteModuleWithStats mod1i
-  let (mod2c, cafCnt) = memoizePureCafs (UOp.Pass.Rewrite.moduleTypeEnv mod2) mod2
+  let mod2a = if skipRewrite then mod2 else Builtin.fst (aegraphModuleWithStats target (rewriteDivConstModule mod2))
+  let (mod2c, cafCnt) = memoizePureCafs (UOp.Pass.Rewrite.moduleTypeEnv mod2a) mod2a
   let iStats = { cafsMemoized $= (+ cafCnt) } iStats0
   let (mod2s, swStats) = lowerStringWritersWithStats mod2c
-  vRewrite    <- mapLeft (ErrVerifyStage "rewrite+caf+strwriter(PostDefunc)") (verifyModule PhPostDefunc mod2s)
-  let (mod3, aStats) = runArraysPassWithStats target mod2s
+  vRewrite    <- mapLeft (ErrVerifyStage "rewrite+aegraph+caf+strwriter(PostDefunc)") (verifyModule PhPostDefunc mod2s)
+  let (mod2u, _) = runSoAUnboxWithStats mod2s
+  let (mod3, aStats) = runArraysPassWithStats target mod2u
   vArrays     <- mapLeft (ErrVerifyStage "arrays(PostArrays)") (verifyModule PhPostArrays mod3)
   let layouts = computeLayouts mod3 target
   let (mod4, stProm) = runStaticPromotion (UOp.Pass.Rewrite.moduleTypeEnv mod3) mod3
   let (mod5, mStats) = runMemoryPassWithStats mod4 layouts
   _           <- mapLeft ErrRefusal (checkUniquenessPromises mod5)
-  vMemory     <- mapLeft (ErrVerifyStage "memory(PostMemory)") (verifyModule PhPostMemory mod5)
+  _           <- mapLeft (ErrVerifyStage "memory(PostMemory)") (verifyModule PhPostMemory mod5)
   _           <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts mod5)
-  let (mod6, tStats) = runTailPassWithStats mod5 layouts
+  let (mod5s, _) = runDropSpecAndExpandReuseWithStats layouts mod5
+  vMemory     <- mapLeft (ErrVerifyStage "dropspec+expandreuse(PostMemory)") (verifyModule PhPostMemory mod5s)
+  let (mod6, tStats) = runTailPassWithStats mod5s layouts
   let (mod7, fStats) = runFrameCyclePlanningWithStats mod6 layouts
   vTail       <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (verifyModule PhPostFrames mod7)
   Right (MkPipelineResult vDefunc vInline vRewrite vArrays layouts vMemory vTail

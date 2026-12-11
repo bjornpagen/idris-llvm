@@ -1466,7 +1466,10 @@ applySoAPlan fg gi plan =
 ||| fixpoint converges in at most `length fg.nodes` steps.
 public export
 runSoAUnboxFnWithStats : List (Nat, List (List Ty)) -> FnGraph -> (FnGraph, SoAStats)
-runSoAUnboxFnWithStats sums fg0 = go (S (length fg0.nodes)) fg0 zeroSoAStats
+runSoAUnboxFnWithStats sums fg0 =
+  if not (any (\n => n.op == OpArrayBuild) fg0.nodes)
+    then (fg0, zeroSoAStats)
+    else go (S (length fg0.nodes)) fg0 zeroSoAStats
   where
     go : Nat -> FnGraph -> SoAStats -> (FnGraph, SoAStats)
     go Z fg acc = (fg, acc)
