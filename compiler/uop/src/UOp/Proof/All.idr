@@ -5,10 +5,14 @@
 module UOp.Proof.All
 
 import Data.Fin
+import Data.Vect
 import public UOp.Proof.Memory
 import public UOp.Proof.Layout
 import public UOp.Proof.TensorCore
 import public UOp.Proof.Algebra
+import public UOp.Proof.Targets
+import public UOp.Proof.Quant
+import public UOp.Proof.TpuV7
 
 %default total
 
@@ -55,6 +59,29 @@ theoremWitness =
   , dbmInBoundsSound
   )
 
+||| Erased compile-time witness pinning key exported theorems across all seven
+||| proof modules (`Memory`, `Layout`, `TensorCore`, `Algebra`, `Targets`,
+||| `Quant`, `TpuV7`) so `--total` guarantees total, escape-hatch-free checking.
+public export
+0 extendedTheoremWitness :
+  ( length UOp.Proof.Targets.allTargetFamilies = 7
+  , (x86Profile Zen3).hasAvx512 = False
+  , (t : MetalTier) -> (metalProfile t).allowsCrossTgSpin = False
+  , SwizzleBijection (Vect 10 Bool)
+  , (n : Fin 16) -> (LTE (e2m1TwiceMag n * shiftPow2 3) 96, LTE (S (e2m1TwiceMag n * shiftPow2 3)) 127)
+  , ValidScStep ScPush ActScReadDest (ScSrcFree, ScDestPending) (ScSrcFree, ScDestReady) -> Void
+  , ValidScStep ScPush ActScPushWaitWrite (ScSrcFree, ScDestPending) (ScSrcFree, ScDestReady)
+  )
+extendedTheoremWitness =
+  ( sevenTargetFamilies
+  , zen3NoAvx512Proof
+  , metalForbidsCrossTgSpin
+  , swizzle343Bijective
+  , \n => integerExactMicroscalingFitsInt8 n 3
+  , scPushReadAfterSrcWaitImpossible
+  , scPushWaitWriteEnablesDestRead
+  )
+
 ||| Compile-time ISA spot-check confirming exact bit mapping against Metal 8x8x8
 ||| and NVIDIA Ampere `sm_86` `m16n8k16` hardware specs.
 public export
@@ -80,6 +107,12 @@ ledgerLines =
   , "  [PASS] UOp.Proof.Algebra:    branchlessCmpSound, whereToMinMaxSound,"
   , "                               branchlessUtf8BytesSound, dbmTriangleSound,"
   , "                               dbmInBoundsSound, dbmNonZeroSound"
+  , "  [PASS] UOp.Proof.Targets:    sevenTargetFamilies, mteTopByteDisjointFromNiches,"
+  , "                               zen3NoAvx512Proof, metalForbidsCrossTgSpin, allTpuProfiles256Mxu"
+  , "  [PASS] UOp.Proof.Quant:      swizzle343Bijective, swizzle343ZeroBankConflicts,"
+  , "                               e2m1LowByteZeroFp16Exact, tpuV7E2M1ToE4M3FNExact, integerExactMicroscalingFitsInt8"
+  , "  [PASS] UOp.Proof.TpuV7:      (8,128) VREG bijection, 256x256 MXU 2x2 sub-tiles, 64 MiB VMEM overlay,"
+  , "                               scPushReadAfterSrcWaitImpossible, scPushWaitWriteEnablesDestRead"
   ]
 
 printLines : List String -> IO ()
