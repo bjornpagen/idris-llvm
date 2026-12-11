@@ -36,11 +36,16 @@ modules
   , UOp.Pass.RewritePure
   , UOp.Pass.Dce
   , UOp.Pass.Rewrite
+  , UOp.Pass.ArraysFuse
+  , UOp.Pass.Rangeify
+  , UOp.Pass.StaticPromote
   , UOp.Pass.Borrow
   , UOp.Pass.PerceusLive
   , UOp.Pass.Perceus
   , UOp.Pass.TailLoop
   , UOp.Pass.Tail
+  , UOp.Pass.FrameTransform
+  , UOp.Pass.FrameCycles
   , UOp.Pass.Pipeline
   , UOp.Pass.TestOpt
   , UOp.Pass.TestPipe

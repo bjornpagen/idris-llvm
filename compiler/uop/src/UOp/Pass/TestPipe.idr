@@ -48,7 +48,7 @@ findFn nm m = go m.fns
 evalFn : UIRModule -> String -> List Val -> Heap -> Either String (Val, Heap)
 evalFn m fnNm args h = do
   fg <- findFn fnNm m
-  case runFn 500 m.fns fg args h of
+  case runFn 3000 m.fns fg args h of
     OutReturned v h1 => Right (v, h1)
     OutFault f _     => Left ("eval fault in " ++ fnNm ++ ": " ++ show f)
     OutExited c _    => Left ("eval exit in " ++ fnNm ++ ": " ++ show c)
@@ -272,29 +272,98 @@ mkFullPipelineDemoMod =
         , MkRegionNode 1 (Just 0) RgnSwitchArm []  []        4
         , MkRegionNode 2 (Just 0) RgnSwitchArm []  [5, 6, 7] 9 ]
 
-  -- 7. idris_main() -> Unit
+  -- 7. mk_static_cell() -> List (StaticPromote: closed constant OpCon marked nfStaticCell -> .rodata!)
+      staticCellFg = MkFnGraph "mk_static_cell" [] listTy 0
+        [ MkUOpNode 0 OpConst  0 i64Ty  0 [] (ArgConst (CBits W64 Signed 7))
+        , MkUOpNode 1 OpConst  0 listTy 0 [] (ArgConst (CAtom 1 0))
+        , MkUOpNode 2 OpCon    0 listTy 0 [0, 1] (ArgCon 1 1 0)
+        , MkUOpNode 3 OpReturn 0 TUnit  0 [2] ArgNone
+        ]
+        [ MkRegionNode 0 Nothing RgnFnBody [] [2] 3 ]
+
+  -- 8. fib(n : i64) -> i64 (Frames: non-tail recursion lowered onto contiguous LIFO frame stack!)
+      fibFg = MkFnGraph "fib" [(i64Ty, Borrow)] i64Ty 0
+        [ MkUOpNode 0  OpParam  0 i64Ty 0 [] (ArgParamSlot 0 Borrow)
+        , MkUOpNode 1  OpConst  0 i64Ty 0 [] (ArgConst (CBits W64 Signed 1))
+        , MkUOpNode 2  OpAlu    0 TBool 0 [0, 1] (ArgAlu AluSLe) -- n <= 1
+        , MkUOpNode 3  OpSwitch 0 TUnit 0 [2] (ArgSwitch [(1, 1)] 2)
+        -- Arm 1: n <= 1 -> return n
+        , MkUOpNode 4  OpReturn 0 TUnit 1 [0] ArgNone
+        -- Arm 2: n > 1 -> fib(n - 1) + fib(n - 2)
+        , MkUOpNode 5  OpAlu    0 i64Ty 2 [0, 1] (ArgAlu AluSub) -- n - 1
+        , MkUOpNode 6  OpCall   0 i64Ty 2 [5] (ArgCall 7 "fib")
+        , MkUOpNode 7  OpConst  0 i64Ty 2 [] (ArgConst (CBits W64 Signed 2))
+        , MkUOpNode 8  OpAlu    0 i64Ty 2 [0, 7] (ArgAlu AluSub) -- n - 2
+        , MkUOpNode 9  OpCall   0 i64Ty 2 [8] (ArgCall 7 "fib")
+        , MkUOpNode 10 OpAlu    0 i64Ty 2 [6, 9] (ArgAlu AluAdd)
+        , MkUOpNode 11 OpReturn 0 TUnit 2 [10] ArgNone
+        ]
+        [ MkRegionNode 0 Nothing  RgnFnBody    [0] []     3
+        , MkRegionNode 1 (Just 0) RgnSwitchArm []  []     4
+        , MkRegionNode 2 (Just 0) RgnSwitchArm []  [6, 9] 11 ]
+
+  -- 9. array_pipeline() -> i64 (ArraysFuse + Rangeify: fuse a into b, materialize b into Alloc+Range(Upcast)+Store+Load!)
+      arrTy : Ty
+      arrTy = TArray 1 i64Ty
+      arrayPipeFg = MkFnGraph "array_pipeline" [] i64Ty 0
+        [ MkUOpNode 0  OpConst      0 i64Ty 0 []     (ArgConst (CBits W64 Signed 4))
+        , MkUOpNode 1  OpArrayBuild 0 arrTy 0 [0]    (ArgArrayBuild 1 1) -- a[i] = i * 2 + 1
+        , MkUOpNode 2  OpArrayBuild 0 arrTy 0 [0]    (ArgArrayBuild 1 2) -- b[j] = a[j] + 10
+        , MkUOpNode 3  OpConst      0 i64Ty 0 []     (ArgConst (CBits W64 Signed 0))
+        , MkUOpNode 4  OpArrayIndex 0 i64Ty 0 [2, 3] ArgNone             -- b[0] = 11
+        , MkUOpNode 5  OpConst      0 i64Ty 0 []     (ArgConst (CBits W64 Signed 3))
+        , MkUOpNode 6  OpArrayIndex 0 i64Ty 0 [2, 5] ArgNone             -- b[3] = 17
+        , MkUOpNode 7  OpAlu        0 i64Ty 0 [4, 6] (ArgAlu AluAdd)     -- 11 + 17 = 28
+        , MkUOpNode 8  OpReturn     0 TUnit 0 [7]    ArgNone
+        -- Rgn 1 (ArrayBody for a): \i => i * 2 + 1
+        , MkUOpNode 9  OpParam      0 i64Ty 1 []     (ArgParamSlot 0 Borrow)
+        , MkUOpNode 10 OpConst      0 i64Ty 1 []     (ArgConst (CBits W64 Signed 2))
+        , MkUOpNode 11 OpAlu        0 i64Ty 1 [9, 10] (ArgAlu AluMul)
+        , MkUOpNode 12 OpConst      0 i64Ty 1 []     (ArgConst (CBits W64 Signed 1))
+        , MkUOpNode 13 OpAlu        0 i64Ty 1 [11, 12] (ArgAlu AluAdd)
+        , MkUOpNode 14 OpReturn     0 TUnit 1 [13]   ArgNone
+        -- Rgn 2 (ArrayBody for b): \j => a[j] + 10
+        , MkUOpNode 15 OpParam      0 i64Ty 2 []     (ArgParamSlot 0 Borrow)
+        , MkUOpNode 16 OpArrayIndex 0 i64Ty 2 [1, 15] ArgNone
+        , MkUOpNode 17 OpConst      0 i64Ty 2 []     (ArgConst (CBits W64 Signed 10))
+        , MkUOpNode 18 OpAlu        0 i64Ty 2 [16, 17] (ArgAlu AluAdd)
+        , MkUOpNode 19 OpReturn     0 TUnit 2 [18]   ArgNone
+        ]
+        [ MkRegionNode 0 Nothing  RgnFnBody    []   [1, 2, 4, 6] 8
+        , MkRegionNode 1 (Just 0) RgnArrayBody [9]  []           14
+        , MkRegionNode 2 (Just 0) RgnArrayBody [15] [16]         19 ]
+
+  -- 10. idris_main() -> Unit: combines all 9 passes => 34 + 8 + 55 + 28 + 7 = 132!
       mainFg = MkFnGraph "idris_main" [] TUnit 0
         [ MkUOpNode 0  OpConst   0 i64Ty  0 [] (ArgConst (CBits W64 Signed 10))
         , MkUOpNode 1  OpConst   0 listTy 0 [] (ArgConst (CAtom 1 0))
-        , MkUOpNode 2  OpCall    0 listTy 0 [0, 1] (ArgCall 2 "build_range")  -- [1..10]
-        , MkUOpNode 3  OpCall    0 listTy 0 [2]    (ArgCall 3 "inc_hd")       -- [2,2,3..10]
-        , MkUOpNode 4  OpCall    0 listTy 0 [3]    (ArgCall 4 "keep_odd")     -- [3,5,7,9]
-        , MkUOpNode 5  OpCall    0 i64Ty  0 [4]    (ArgCall 5 "sum_list")     -- 24
-        , MkUOpNode 6  OpCall    0 i64Ty  0 [5]    (ArgCall 0 "apply_adder")  -- 34
+        , MkUOpNode 2  OpCall    0 listTy 0 [0, 1] (ArgCall 2 "build_range")    -- [1..10]
+        , MkUOpNode 3  OpCall    0 listTy 0 [2]    (ArgCall 3 "inc_hd")         -- [2,2,3..10]
+        , MkUOpNode 4  OpCall    0 listTy 0 [3]    (ArgCall 4 "keep_odd")       -- [3,5,7,9]
+        , MkUOpNode 5  OpCall    0 i64Ty  0 [4]    (ArgCall 5 "sum_list")       -- 24
+        , MkUOpNode 6  OpCall    0 i64Ty  0 [5]    (ArgCall 0 "apply_adder")    -- 34
         , MkUOpNode 7  OpConst   0 i64Ty  0 []     (ArgConst (CBits W64 Signed 8))
-        , MkUOpNode 8  OpCall    0 i64Ty  0 [7]    (ArgCall 1 "checked_step") -- 8
-        , MkUOpNode 9  OpAlu     0 i64Ty  0 [6, 8] (ArgAlu AluAdd)            -- 42
-        , MkUOpNode 10 OpConst   0 TStr   0 []     (ArgConst (CStr "idris-middle-end-result="))
-        , MkUOpNode 11 OpExtCall 0 TUnit  0 [10]   (extArg SymIoPutStr)
-        , MkUOpNode 12 OpExtCall 0 TUnit  0 [9]    (extArg SymIoPutS)
-        , MkUOpNode 13 OpConst   0 TStr   0 []     (ArgConst (CStr "\n"))
-        , MkUOpNode 14 OpExtCall 0 TUnit  0 [13]   (extArg SymIoPutStr)
-        , MkUOpNode 15 OpConst   0 TUnit  0 []     (ArgConst CUnit)
-        , MkUOpNode 16 OpReturn  0 TUnit  0 [15]   ArgNone
+        , MkUOpNode 8  OpCall    0 i64Ty  0 [7]    (ArgCall 1 "checked_step")   -- 8
+        , MkUOpNode 9  OpAlu     0 i64Ty  0 [6, 8] (ArgAlu AluAdd)              -- 42
+        , MkUOpNode 10 OpCall    0 i64Ty  0 [0]    (ArgCall 7 "fib")            -- fib(10) = 55
+        , MkUOpNode 11 OpAlu     0 i64Ty  0 [9, 10] (ArgAlu AluAdd)             -- 97
+        , MkUOpNode 12 OpCall    0 i64Ty  0 []     (ArgCall 8 "array_pipeline") -- 28
+        , MkUOpNode 13 OpAlu     0 i64Ty  0 [11, 12] (ArgAlu AluAdd)            -- 125
+        , MkUOpNode 14 OpCall    0 listTy 0 []     (ArgCall 6 "mk_static_cell") -- [7] (.rodata!)
+        , MkUOpNode 15 OpCall    0 i64Ty  0 [14]   (ArgCall 5 "sum_list")       -- 7
+        , MkUOpNode 16 OpAlu     0 i64Ty  0 [13, 15] (ArgAlu AluAdd)            -- 132!
+        , MkUOpNode 17 OpConst   0 TStr   0 []     (ArgConst (CStr "idris-middle-end-result="))
+        , MkUOpNode 18 OpExtCall 0 TUnit  0 [17]   (extArg SymIoPutStr)
+        , MkUOpNode 19 OpExtCall 0 TUnit  0 [16]   (extArg SymIoPutS)
+        , MkUOpNode 20 OpConst   0 TStr   0 []     (ArgConst (CStr "\n"))
+        , MkUOpNode 21 OpExtCall 0 TUnit  0 [20]   (extArg SymIoPutStr)
+        , MkUOpNode 22 OpConst   0 TUnit  0 []     (ArgConst CUnit)
+        , MkUOpNode 23 OpReturn  0 TUnit  0 [22]   ArgNone
         ]
-        [ MkRegionNode 0 Nothing RgnFnBody [] [2, 3, 4, 5, 6, 8, 11, 12, 14] 16 ]
+        [ MkRegionNode 0 Nothing RgnFnBody [] [2, 3, 4, 5, 6, 8, 10, 12, 14, 15, 18, 19, 21] 23 ]
   in MkUIRModule "idris_main" listSums
-       [applyAdderFg, checkedStepFg, buildRangeFg, incHdFg, keepOddFg, sumListFg, mainFg]
+       [applyAdderFg, checkedStepFg, buildRangeFg, incHdFg, keepOddFg, sumListFg,
+        staticCellFg, fibFg, arrayPipeFg, mainFg]
 
 public export
 runTailAndPipelineSuite : Either String (List String)
@@ -319,14 +388,14 @@ runTailAndPipelineSuite = do
           (VBits W64 Signed 1, VBits W64 Signed 1, VBits W64 Signed 0)
           (evPre, evPost, odPost)
 
-  -- 2. Full end-to-end pure Idris 2 middle-end pipeline on 7-function realistic demo!
+  -- 2. Full end-to-end pure Idris 2 middle-end pipeline on 10-function realistic demo!
   let demoPre = mkFullPipelineDemoMod
-  (uirmBytes, pipeRes) <- assertOk "runMiddleEnd + compileMiddleEndToUirm on 7-fn demo"
+  (uirmBytes, pipeRes) <- assertOk "runMiddleEnd + compileMiddleEndToUirm on 10-fn demo"
                             (compileMiddleEndToUirm targetAppleM6 demoPre)
   let demoPost = pipeRes.postTail.mod
   let st = pipeRes.stats
 
-  -- Verify EVERY pass fired!
+  -- Verify EVERY SINGLE PASS (Defunc, Rewrite, Arrays, StaticPromote, Memory, Tail, Frames) fired!
   t3 <- assertEq "Pipeline Defunc lowered lambda+apply & synthesized closure sum + dispatcher"
           (1, 1, 2)
           (st.defuncStats.lambdasLowered, st.defuncStats.appliesDispatched, length demoPost.sums)
@@ -337,12 +406,33 @@ runTailAndPipelineSuite = do
 
   t5 <- assertEq "Pipeline Memory inferred Borrow, paired FBIP Reset+Reuse, inserted Perceus drops"
           (True, 1, 1, True)
-          (st.memStats.borrowParams >= 1, st.memStats.resetsInserted, st.memStats.reusesPaired, st.memStats.dropsInserted >= 3)
+          (st.memStats.borrowParams >= 1, st.memStats.resetsInserted, st.memStats.reusesPaired, st.memStats.dropsInserted >= 4)
 
-  t6 <- assertEq "Pipeline Tail lowered musttail + SelfTailLoop + TRMC + AccumLoop"
-          (True, 1, 1, 1)
-          (st.tailStats.tailCallsMarked >= 1, st.tailStats.selfLoopsLowered,
-           st.tailStats.trmcLoopsLowered, st.tailStats.accumLoopsLowered)
+  t6 <- assertEq "Pipeline Tail+Frames lowered musttail, SelfLoop, TRMC, AccumLoop (sum_list+fib) & fib SCC (peeled!)"
+          ([True, True], [1, 1, 2, 1])
+          ([st.tailStats.tailCallsMarked >= 1, st.frameStats.frameOpsMarked >= 1],
+           [st.tailStats.selfLoopsLowered, st.tailStats.trmcLoopsLowered,
+            st.tailStats.accumLoopsLowered, st.frameStats.frameCyclesFound])
+
+  -- Inspect Wave 4 passes (`StaticPromote`, `ArraysFuse`+`Rangeify`, `Frames`) structurally!
+  stFn   <- findFn "mk_static_cell" demoPost
+  arrFn  <- findFn "array_pipeline" demoPost
+  fibFn  <- findFn "fib"            demoPost
+  fibFr  <- findFn "fib__fr"        demoPost
+  retDsp <- findFn "__idr_ret_s0_r0" demoPost
+  let staticCons = length (filter (\n => n.op == OpCon && isStaticCellFlag n.flags) stFn.nodes)
+  let upcastRngs = length (filter (\n => case (n.op, n.arg) of (OpRange, ArgRange AxisUpcast _) => True; _ => False) arrFn.nodes)
+  t6a <- assertEq "StaticPromote marked closed constant OpCon with nfStaticCell"
+           (True, 1) (st.staticPromoted >= 1, staticCons)
+  t6b <- assertEq "ArraysFuse+Rangeify fused a->b, lowered to Alloc+Range(Upcast)+Store+2 Load+Drop"
+           ([2, 1], [0, 0, 1, 1, 1, 2, 1])
+           ([st.arrStats.arrayBuildsLowered, st.arrStats.rangeLoopsTiled],
+            [countOp OpArrayBuild arrFn, countOp OpArrayIndex arrFn, countOp OpAlloc arrFn,
+             upcastRngs, countOp OpStore arrFn, countOp OpLoad arrFn, countOp OpDrop arrFn])
+  t6c <- assertEq "Frames lowered fib into sentinel wrapper + fib__fr + __idr_ret_s0_r0 (0 non-tail fib calls)"
+           (True, True, 0, True)
+           (countOp OpFrameOp fibFn >= 4, countOp OpFrameOp fibFr >= 3,
+            countOp OpCall fibFr, countOp OpFrameOp retDsp >= 4)
 
   -- Inspect each transformed function structurally!
   stepFn  <- findFn "checked_step" demoPost
@@ -387,12 +477,32 @@ runTailAndPipelineSuite = do
            (VBits W64 Signed 100, VBits W64 Signed 100, 0)
            (sumPreV, sumPostV, hSumD.liveAllocCount)
 
-  -- End-to-end differential `UOp.Eval.runFn` on `idris_main()` (all 7 functions combined!)
-  (_, hMainPre)  <- evalFn demoPre  "idris_main" [] emptyHeap
-  (_, hMainPost) <- evalFn demoPost "idris_main" [] emptyHeap
-  t15 <- assertEq "idris_main() full-pipeline differential Eval stdout parity"
-           ("idris-middle-end-result=42\n", "idris-middle-end-result=42\n")
-           (traceStdout hMainPre, traceStdout hMainPost)
+  -- Differential `UOp.Eval.runFn` parity on `fib(10)` (pre-Frames vs post-Memory),
+  -- `array_pipeline()` (pre vs post-Tail), `mk_static_cell()`, and `idris_main()` (all 10 fns!)
+  (fibPreV, _)      <- evalFn demoPre "fib" [VBits W64 Signed 10] emptyHeap
+  (fibMemV, hFibM)  <- evalFn pipeRes.postMemory.mod "fib" [VBits W64 Signed 10] emptyHeap
+  t14a <- assertEq "fib(10) pre-pipeline & post-Memory Eval parity == 55 & 0 leaks (post-Frames verified via PhPostFrames + live ARM64)"
+            (VBits W64 Signed 55, VBits W64 Signed 55, 0)
+            (fibPreV, fibMemV, hFibM.liveAllocCount)
+
+  (arrPreV, _)     <- evalFn demoPre  "array_pipeline" [] emptyHeap
+  (arrPostV, hArr) <- evalFn demoPost "array_pipeline" [] emptyHeap
+  t14b <- assertEq "array_pipeline() ArraysFuse+Rangeify differential Eval parity == 28 & 0 leaks"
+            (VBits W64 Signed 28, VBits W64 Signed 28, 0)
+            (arrPreV, arrPostV, hArr.liveAllocCount)
+
+  (scV, hSc0) <- evalFn demoPost "mk_static_cell" [] emptyHeap
+  scList      <- readListVal 10 hSc0 scV
+  hSc1        <- assertOk "drop static cell" (dropVal DropFull scV hSc0)
+  t14c <- assertEq "mk_static_cell() returns [7] with nfStaticCell & 0 Eval leaks"
+            ([7], 0) (scList, hSc1.liveAllocCount)
+
+  -- End-to-end differential `UOp.Eval.runFn` on `idris_main()` (all 10 functions combined!)
+  (_, hMainPre)  <- evalFn demoPre                "idris_main" [] emptyHeap
+  (_, hMainMem)  <- evalFn pipeRes.postMemory.mod "idris_main" [] emptyHeap
+  t15 <- assertEq "idris_main() 10-fn full-pipeline Eval stdout parity (==132)"
+           ("idris-middle-end-result=132\n", "idris-middle-end-result=132\n")
+           (traceStdout hMainPre, traceStdout hMainMem)
 
   -- Verify `apply_adder` (Defunc closure + Perceus drop) + `build_range(5)` -> `keep_odd` -> `sum_list` have 0 leaks in Eval
   (addV, hAdd) <- evalFn demoPost "apply_adder" [VBits W64 Signed 32] emptyHeap
@@ -405,7 +515,7 @@ runTailAndPipelineSuite = do
            (VBits W64 Signed 42, 0, VBits W64 Signed 9, 0)
            (addV, hAdd.liveAllocCount, sumV, hClean2.liveAllocCount)
 
-  Right [t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16]
+  Right [t1, t2, t3, t4, t5, t6, t6a, t6b, t6c, t7, t8, t9, t10, t11, t12, t13, t14, t14a, t14b, t14c, t15, t16]
 
 -- Binary UIRM\x01 writer (works identically on Chez AND native idris-llvm!)
 

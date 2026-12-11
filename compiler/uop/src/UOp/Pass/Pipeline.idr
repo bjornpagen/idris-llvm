@@ -17,9 +17,12 @@ import UOp.Wire
 import public UOp.Pass.Layout
 import public UOp.Pass.Defunc
 import public UOp.Pass.Rewrite
+import public UOp.Pass.Rangeify
+import public UOp.Pass.StaticPromote
 import public UOp.Pass.Borrow
 import public UOp.Pass.Perceus
 import public UOp.Pass.Tail
+import public UOp.Pass.FrameCycles
 
 %default total
 
@@ -128,29 +131,38 @@ Show PipelineError where
 public export
 record PipelineStats where
   constructor MkPipelineStats
-  defuncStats : DefuncStats
-  rwStats     : RewriteStats
-  memStats    : MemoryStats
-  tailStats   : TailStats
+  defuncStats    : DefuncStats
+  rwStats        : RewriteStats
+  arrStats       : ArraysStats
+  staticPromoted : Nat
+  memStats       : MemoryStats
+  tailStats      : TailStats
+  frameStats     : FrameStats
 
 public export
 Eq PipelineStats where
   a == b = a.defuncStats == b.defuncStats && a.rwStats == b.rwStats
+        && a.arrStats == b.arrStats && a.staticPromoted == b.staticPromoted
         && a.memStats == b.memStats && a.tailStats == b.tailStats
+        && a.frameStats == b.frameStats
 
 public export
 Show PipelineStats where
   show s = "PipelineStats{"
         ++ show s.defuncStats ++ ", "
         ++ show s.rwStats ++ ", "
+        ++ show s.arrStats ++ ", "
+        ++ "staticPromoted=" ++ show s.staticPromoted ++ ", "
         ++ show s.memStats ++ ", "
-        ++ show s.tailStats ++ "}"
+        ++ show s.tailStats ++ ", "
+        ++ show s.frameStats ++ "}"
 
 public export
 record PipelineResult where
   constructor MkPipelineResult
   postDefunc  : VerifiedModule PhPostDefunc
   postRewrite : VerifiedModule PhPostDefunc
+  postArrays  : VerifiedModule PhPostArrays
   layouts     : LayoutTable
   postMemory  : VerifiedModule PhPostMemory
   postTail    : VerifiedModule PhPostFrames
@@ -163,8 +175,10 @@ mapLeft _ (Right x) = Right x
 ||| Execute the complete pure Idris 2 middle-end with phase verification gates
 ||| after every single stage:
 |||   Input(PreDefunc) -> Defunc(PostDefunc) -> Rewrite(PostDefunc)
-|||   -> Layout -> Borrow + Perceus + FBIP Reuse(PostMemory + verifyPerceus)
-|||   -> Tail (musttail + TRMC + AccumLoop + SelfTailLoop)(PostFrames).
+|||   -> Arrays+Rangeify(PostArrays) -> Layout -> StaticPromote
+|||   -> Borrow + Perceus + FBIP Reuse(PostMemory + verifyPerceus)
+|||   -> Tail (musttail + TRMC + AccumLoop + SelfTailLoop)
+|||   -> Frames (non-tail recursive SCC LIFO frame-stack CPS)(PostFrames).
 public export
 runMiddleEnd : HwTarget -> UIRModule -> Either PipelineError PipelineResult
 runMiddleEnd target mod0 = do
@@ -173,14 +187,18 @@ runMiddleEnd target mod0 = do
   vDefunc     <- mapLeft (ErrVerifyStage "defunc(PostDefunc)") (verifyModule PhPostDefunc mod1)
   let (mod2, rStats) = rewriteModuleWithStats mod1
   vRewrite    <- mapLeft (ErrVerifyStage "rewrite(PostDefunc)") (verifyModule PhPostDefunc mod2)
-  let layouts = computeLayouts mod2 target
-  let (mod3, mStats) = runMemoryPassWithStats mod2 layouts
-  vMemory     <- mapLeft (ErrVerifyStage "memory(PostMemory)") (verifyModule PhPostMemory mod3)
-  _           <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts mod3)
-  let (mod4, tStats) = runTailPassWithStats mod3 layouts
-  vTail       <- mapLeft (ErrVerifyStage "tail(PostFrames)") (verifyModule PhPostFrames mod4)
-  Right (MkPipelineResult vDefunc vRewrite layouts vMemory vTail
-           (MkPipelineStats dStats rStats mStats tStats))
+  let (mod3, aStats) = runArraysPassWithStats target mod2
+  vArrays     <- mapLeft (ErrVerifyStage "arrays(PostArrays)") (verifyModule PhPostArrays mod3)
+  let layouts = computeLayouts mod3 target
+  let (mod4, stProm) = runStaticPromotion (UOp.Pass.Rewrite.moduleTypeEnv mod3) mod3
+  let (mod5, mStats) = runMemoryPassWithStats mod4 layouts
+  vMemory     <- mapLeft (ErrVerifyStage "memory(PostMemory)") (verifyModule PhPostMemory mod5)
+  _           <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts mod5)
+  let (mod6, tStats) = runTailPassWithStats mod5 layouts
+  let (mod7, fStats) = runFrameCyclePlanningWithStats mod6 layouts
+  vTail       <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (verifyModule PhPostFrames mod7)
+  Right (MkPipelineResult vDefunc vRewrite vArrays layouts vMemory vTail
+           (MkPipelineStats dStats rStats aStats stProm mStats tStats fStats))
 
 ||| Run the full pure Idris 2 middle-end and serialize the verified `PhPostFrames`
 ||| module directly to canonical `UIRM\x01` binary wire bytes for LLVM codegen.
