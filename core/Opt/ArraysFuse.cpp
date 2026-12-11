@@ -127,7 +127,7 @@ bool lowerOneArrayBuild(FnGraph &fg, ArraysResult &res) {
   UOpId total = exts.empty() ? appendFreshNode(fg, Op::Const, Ty::i64(), home, {}, ArgPayload::makeConst(ConstVal::bits(Width::W64, Signedness::Signed, 1))) : exts[0];
   for (size_t d = 1u; d < exts.size(); ++d) total = appendFreshNode(fg, Op::Alu, Ty::i64(), home, {total, exts[d]}, ArgPayload::makeAlu(AluOp::Mul));
   UOpNode *allocNd = fg.findNode(bldId);
-  allocNd->op = Op::Alloc; allocNd->arg = ArgPayload::makeAlloc(AllocKind::HeapUncounted); allocNd->src = {total};
+  allocNd->op = Op::Alloc; allocNd->arg = ArgPayload::makeAlloc(AllocKind::HeapObject); allocNd->src = {total};
   if (!escapes) allocNd->ty = Ty::larray(1u, elemTy);
 
   UOpId elemVal = termP->src[0], outerRange = kNoUOp;
