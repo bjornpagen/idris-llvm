@@ -1,12 +1,14 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Pure algebraic simplification, exact constant folding (ALU, Cast, and typed
-||| `BuiltinSym` ops with zero string comparisons), scoped CSE / constructor
-||| tracking, and machine-checked memory-barrier heap-read eviction proofs.
+||| `BuiltinSym` ops with UTF-8 byte-length semantics and zero string comparisons),
+||| `SortedMap`-backed scoped CSE / constructor tracking, and machine-checked
+||| memory-barrier heap-read eviction proofs.
 module UOp.Pass.RewritePure
 
 import Data.Bits
 import Data.List
+import Data.SortedMap
 import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
@@ -33,7 +35,78 @@ isIsolatedRgnKind RgnLambda     = True
 isIsolatedRgnKind RgnMemo       = True
 isIsolatedRgnKind _             = False
 
--- Scoped CSE & constructor tracking with memory-barrier eviction proofs
+-- Optional SortedMap: EmptyMap reduces definitionally in proofs while FilledMap gives O(log N)
+
+public export
+data OptMap : Type -> Type -> Type where
+  EmptyMap  : OptMap k v
+  FilledMap : SortedMap k v -> OptMap k v
+
+public export
+lookupOptMap : k -> OptMap k v -> Maybe v
+lookupOptMap _ EmptyMap      = Nothing
+lookupOptMap k (FilledMap m) = lookup k m
+
+public export
+insertOptMap : Ord k => k -> v -> OptMap k v -> OptMap k v
+insertOptMap k v EmptyMap      = FilledMap (singleton k v)
+insertOptMap k v (FilledMap m) = FilledMap (insert k v m)
+
+-- Scoped CSE bucket keys & constructor tracking
+
+public export
+data CseKey
+  = CKConstStr String
+  | CKConstInt Nat Integer
+  | CKConstAtom Nat Nat
+  | CKOp Bits8 (List UOpId)
+
+public export
+Eq CseKey where
+  CKConstStr a       == CKConstStr b       = a == b
+  CKConstInt t1 v1   == CKConstInt t2 v2   = t1 == t2 && v1 == v2
+  CKConstAtom s1 c1  == CKConstAtom s2 c2  = s1 == s2 && c1 == c2
+  CKOp o1 ss1        == CKOp o2 ss2        = o1 == o2 && ss1 == ss2
+  _                  == _                  = False
+
+cseKeyTag : CseKey -> Nat
+cseKeyTag (CKConstStr _)    = 0
+cseKeyTag (CKConstInt _ _)  = 1
+cseKeyTag (CKConstAtom _ _) = 2
+cseKeyTag (CKOp _ _)        = 3
+
+public export
+Ord CseKey where
+  compare (CKConstStr a) (CKConstStr b) = compare a b
+  compare (CKConstInt t1 v1) (CKConstInt t2 v2) =
+    case compare t1 t2 of
+      EQ => compare v1 v2
+      r  => r
+  compare (CKConstAtom s1 c1) (CKConstAtom s2 c2) =
+    case compare s1 s2 of
+      EQ => compare c1 c2
+      r  => r
+  compare (CKOp o1 ss1) (CKOp o2 ss2) =
+    case compare o1 o2 of
+      EQ => compare ss1 ss2
+      r  => r
+  compare a b = compare (cseKeyTag a) (cseKeyTag b)
+
+public export
+cseKeyOf : Op -> List UOpId -> ArgPayload -> CseKey
+cseKeyOf OpConst _ (ArgConst cv) =
+  case cv of
+    CStr s        => CKConstStr s
+    CUnit         => CKConstInt 0 0
+    CBool b       => CKConstInt 1 (if b then 1 else 0)
+    CBits w s raw => CKConstInt (2 + cast (widthCode w) * 2 + cast (signedCode s)) (maskBits w raw)
+    CF64 bits     => CKConstInt 10 (cast bits)
+    CChar c       => CKConstInt 11 (cast (ord c))
+    CBig n        => CKConstInt 12 n
+    CAtom sid cid => CKConstAtom sid cid
+    CEmptyBuilder => CKConstInt 13 0
+    CNullToken    => CKConstInt 14 0
+cseKeyOf o ss _ = CKOp (opCode o) ss
 
 public export
 record CseEntry where
@@ -53,13 +126,16 @@ record ConInfo where
   holeMask : Bits64
   fields   : List UOpId
 
+-- Separating pureCse and heapCse makes barrier eviction O(depth) and reduces
+-- the heap-read eviction theorem directly without scanning every op.
 public export
 record ScopeLayer where
   constructor MkScopeLayer
   rgnId    : RegionId
   isolated : Bool
-  cse      : List CseEntry
-  cons     : List ConInfo
+  pureCse  : OptMap CseKey (List CseEntry)
+  heapCse  : OptMap CseKey (List CseEntry)
+  cons     : OptMap UOpId ConInfo
 
 public export
 ScopeStack : Type
@@ -67,23 +143,32 @@ ScopeStack = List ScopeLayer
 
 public export
 pushScopeLayer : RegionId -> Bool -> ScopeStack -> ScopeStack
-pushScopeLayer rid iso sc = MkScopeLayer rid iso [] [] :: sc
+pushScopeLayer rid iso sc = MkScopeLayer rid iso EmptyMap EmptyMap EmptyMap :: sc
+
+insertBucket : CseKey -> CseEntry -> OptMap CseKey (List CseEntry) -> OptMap CseKey (List CseEntry)
+insertBucket k e m =
+  let prev = case lookupOptMap k m of
+               Just es => es
+               Nothing => []
+  in insertOptMap k (e :: prev) m
+
+public export
+insertCseLayer : CseEntry -> ScopeLayer -> ScopeLayer
+insertCseLayer e l =
+  let k = cseKeyOf e.op e.src e.arg
+  in if isHeapReadOp e.op
+       then { heapCse := insertBucket k e l.heapCse } l
+       else { pureCse := insertBucket k e l.pureCse } l
 
 public export
 insertCseTop : CseEntry -> ScopeStack -> ScopeStack
 insertCseTop _ [] = []
-insertCseTop e (l :: ls) = ({ cse := e :: l.cse } l) :: ls
+insertCseTop e (l :: ls) = insertCseLayer e l :: ls
 
 public export
 insertConTop : ConInfo -> ScopeStack -> ScopeStack
 insertConTop _ [] = []
-insertConTop ci (l :: ls) = ({ cons := ci :: l.cons } l) :: ls
-
-public export
-evictCseList : List CseEntry -> List CseEntry
-evictCseList [] = []
-evictCseList (e :: es) =
-  if isHeapReadOp e.op then evictCseList es else e :: evictCseList es
+insertConTop ci (l :: ls) = ({ cons := insertOptMap ci.cellId ci l.cons } l) :: ls
 
 ||| Evict every heap-reading CSE entry (`FIELD`, `TAG`, `ARRAY_INDEX`) and clear
 ||| all active `ConInfo` records across every enclosing scope layer on a memory barrier.
@@ -91,7 +176,7 @@ public export
 barrierHeapReads : ScopeStack -> ScopeStack
 barrierHeapReads [] = []
 barrierHeapReads (l :: ls) =
-  MkScopeLayer l.rgnId l.isolated (evictCseList l.cse) [] :: barrierHeapReads ls
+  MkScopeLayer l.rgnId l.isolated l.pureCse EmptyMap EmptyMap :: barrierHeapReads ls
 
 public export
 lookupCseList : List CseEntry -> Op -> Ty -> List UOpId -> ArgPayload -> Maybe UOpId
@@ -104,123 +189,30 @@ lookupCseList (e :: es) o t ss a =
     else lookupCseList es o t ss a
 
 public export
+lookupCseLayer : ScopeLayer -> Op -> Ty -> List UOpId -> ArgPayload -> Maybe UOpId
+lookupCseLayer l o t ss a =
+  let mp = if isHeapReadOp o then l.heapCse else l.pureCse
+  in case lookupOptMap (cseKeyOf o ss a) mp of
+       Nothing => Nothing
+       Just es => lookupCseList es o t ss a
+
+public export
 lookupCse : ScopeStack -> Op -> Ty -> List UOpId -> ArgPayload -> Maybe UOpId
 lookupCse [] _ _ _ _ = Nothing
 lookupCse (l :: ls) o t ss a =
-  case lookupCseList l.cse o t ss a of
+  case lookupCseLayer l o t ss a of
     Just hit => Just hit
     Nothing  => if l.isolated then Nothing else lookupCse ls o t ss a
-
-public export
-lookupConList : List ConInfo -> UOpId -> Maybe ConInfo
-lookupConList [] _ = Nothing
-lookupConList (c :: cs) u = if c.cellId == u then Just c else lookupConList cs u
 
 public export
 lookupCon : ScopeStack -> UOpId -> Maybe ConInfo
 lookupCon [] _ = Nothing
 lookupCon (l :: ls) u =
-  case lookupConList l.cons u of
+  case lookupOptMap u l.cons of
     Just ci => Just ci
     Nothing => if l.isolated then Nothing else lookupCon ls u
 
 -- Machine-checked memory-barrier eviction theorems
-
-notHeapReadNot : (eop : Op) -> isHeapReadOp eop = False ->
-                 ((eop == OpField) = False, (eop == OpTag) = False, (eop == OpArrayIndex) = False)
-notHeapReadNot OpField       h = absurd h
-notHeapReadNot OpTag         h = absurd h
-notHeapReadNot OpArrayIndex  h = absurd h
-notHeapReadNot OpConst       _ = (Refl, Refl, Refl)
-notHeapReadNot OpParam       _ = (Refl, Refl, Refl)
-notHeapReadNot OpAlu         _ = (Refl, Refl, Refl)
-notHeapReadNot OpCast        _ = (Refl, Refl, Refl)
-notHeapReadNot OpWhere       _ = (Refl, Refl, Refl)
-notHeapReadNot OpJoin        _ = (Refl, Refl, Refl)
-notHeapReadNot OpLoop        _ = (Refl, Refl, Refl)
-notHeapReadNot OpJump        _ = (Refl, Refl, Refl)
-notHeapReadNot OpSwitch      _ = (Refl, Refl, Refl)
-notHeapReadNot OpReturn      _ = (Refl, Refl, Refl)
-notHeapReadNot OpCall        _ = (Refl, Refl, Refl)
-notHeapReadNot OpTailCall    _ = (Refl, Refl, Refl)
-notHeapReadNot OpGuard       _ = (Refl, Refl, Refl)
-notHeapReadNot OpCrash       _ = (Refl, Refl, Refl)
-notHeapReadNot OpUnreachable _ = (Refl, Refl, Refl)
-notHeapReadNot OpWait        _ = (Refl, Refl, Refl)
-notHeapReadNot OpCon         _ = (Refl, Refl, Refl)
-notHeapReadNot OpLambda      _ = (Refl, Refl, Refl)
-notHeapReadNot OpApply       _ = (Refl, Refl, Refl)
-notHeapReadNot OpMemoDelay   _ = (Refl, Refl, Refl)
-notHeapReadNot OpMemoForce   _ = (Refl, Refl, Refl)
-notHeapReadNot OpArrayBuild  _ = (Refl, Refl, Refl)
-notHeapReadNot OpArrayView   _ = (Refl, Refl, Refl)
-notHeapReadNot OpRange       _ = (Refl, Refl, Refl)
-notHeapReadNot OpReduce      _ = (Refl, Refl, Refl)
-notHeapReadNot OpBarrier     _ = (Refl, Refl, Refl)
-notHeapReadNot OpAlloc       _ = (Refl, Refl, Refl)
-notHeapReadNot OpLoad        _ = (Refl, Refl, Refl)
-notHeapReadNot OpStore       _ = (Refl, Refl, Refl)
-notHeapReadNot OpExchange    _ = (Refl, Refl, Refl)
-notHeapReadNot OpSwap        _ = (Refl, Refl, Refl)
-notHeapReadNot OpArrayUpdate _ = (Refl, Refl, Refl)
-notHeapReadNot OpStrConcat   _ = (Refl, Refl, Refl)
-notHeapReadNot OpStrWrite    _ = (Refl, Refl, Refl)
-notHeapReadNot OpDup         _ = (Refl, Refl, Refl)
-notHeapReadNot OpDrop        _ = (Refl, Refl, Refl)
-notHeapReadNot OpIsUnique    _ = (Refl, Refl, Refl)
-notHeapReadNot OpReset       _ = (Refl, Refl, Refl)
-notHeapReadNot OpReuse       _ = (Refl, Refl, Refl)
-notHeapReadNot OpHole        _ = (Refl, Refl, Refl)
-notHeapReadNot OpFrameOp     _ = (Refl, Refl, Refl)
-notHeapReadNot OpExtCall     _ = (Refl, Refl, Refl)
-
-opEqFalseWhenHeapMismatch : (eop, o : Op) -> isHeapReadOp eop = False -> isHeapReadOp o = True ->
-                            (eop == o) = False
-opEqFalseWhenHeapMismatch eop OpField       h _  = fst (notHeapReadNot eop h)
-opEqFalseWhenHeapMismatch eop OpTag         h _  = fst (snd (notHeapReadNot eop h))
-opEqFalseWhenHeapMismatch eop OpArrayIndex  h _  = snd (snd (notHeapReadNot eop h))
-opEqFalseWhenHeapMismatch _   OpConst       _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpParam       _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpAlu         _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpCast        _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpWhere       _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpJoin        _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpLoop        _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpJump        _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpSwitch      _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpReturn      _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpCall        _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpTailCall    _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpGuard       _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpCrash       _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpUnreachable _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpWait        _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpCon         _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpLambda      _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpApply       _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpMemoDelay   _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpMemoForce   _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpArrayBuild  _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpArrayView   _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpRange       _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpReduce      _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpBarrier     _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpAlloc       _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpLoad        _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpStore       _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpExchange    _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpSwap        _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpArrayUpdate _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpStrConcat   _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpStrWrite    _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpDup         _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpDrop        _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpIsUnique    _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpReset       _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpReuse       _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpHole        _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpFrameOp     _ ho = absurd ho
-opEqFalseWhenHeapMismatch _   OpExtCall     _ ho = absurd ho
 
 ||| Universal theorem: after a memory barrier, NO heap-reading CSE entry
 ||| (`OpField`, `OpTag`, `OpArrayIndex`) can EVER be returned from any scope layer.
@@ -229,31 +221,40 @@ barrierEvictsHeapCse : (sc : ScopeStack) -> (o : Op) -> isHeapReadOp o = True ->
                        (t : Ty) -> (ss : List UOpId) -> (a : ArgPayload) ->
                        lookupCse (barrierHeapReads sc) o t ss a = Nothing
 barrierEvictsHeapCse [] _ _ _ _ _ = Refl
-barrierEvictsHeapCse (MkScopeLayer rid iso cse _ :: ls) o ho t ss a =
-  rewrite evictListLemma cse o ho t ss a in
+barrierEvictsHeapCse (MkScopeLayer rid iso pureM _ _ :: ls) o ho t ss a =
+  rewrite ho in
   case iso of
     True  => Refl
     False => barrierEvictsHeapCse ls o ho t ss a
-  where
-    evictListLemma : (es : List CseEntry) -> (op' : Op) -> isHeapReadOp op' = True ->
-                     (ty' : Ty) -> (srcs : List UOpId) -> (arg' : ArgPayload) ->
-                     lookupCseList (evictCseList es) op' ty' srcs arg' = Nothing
-    evictListLemma [] _ _ _ _ _ = Refl
-    evictListLemma (MkCseEntry eop ety esrc earg eid :: es) op' h' ty' srcs arg' with (isHeapReadOp eop) proof eqH
-      _ | True  = evictListLemma es op' h' ty' srcs arg'
-      _ | False =
-        rewrite opEqFalseWhenHeapMismatch eop op' eqH h' in
-        evictListLemma es op' h' ty' srcs arg'
 
 ||| Universal theorem: after a memory barrier, NO stale `ConInfo` cell record
 ||| remains visible in any scope layer.
 public export
 barrierClearsAllCons : (sc : ScopeStack) -> (u : UOpId) -> lookupCon (barrierHeapReads sc) u = Nothing
 barrierClearsAllCons [] _ = Refl
-barrierClearsAllCons (MkScopeLayer _ True  _ _ :: _)  _ = Refl
-barrierClearsAllCons (MkScopeLayer _ False _ _ :: ls) u = barrierClearsAllCons ls u
+barrierClearsAllCons (MkScopeLayer _ True  _ _ _ :: _)  _ = Refl
+barrierClearsAllCons (MkScopeLayer _ False _ _ _ :: ls) u = barrierClearsAllCons ls u
 
 -- Exact constant folding for ALU, Cast, and typed BuiltinSym calls
+
+public export
+canonicalBits : Width -> Signedness -> Integer -> ConstVal
+canonicalBits w s raw = CBits w s (interpBits w s raw)
+
+||| UTF-8 byte width of a Unicode scalar value (shared by `SymStrScalarBytes` and `SymStrBytesLength`).
+public export
+utf8ScalarBytes : Char -> Nat
+utf8ScalarBytes c =
+  let cp = ord c
+  in if cp <= 0x7F then 1
+     else if cp <= 0x7FF then 2
+     else if cp <= 0xFFFF then 3
+     else 4
+
+||| Exact UTF-8 encoded byte length of a string (matches `idris_rt_str_bytes_length`).
+public export
+utf8ByteLength : String -> Nat
+utf8ByteLength s = foldl (\acc, c => acc + utf8ScalarBytes c) 0 (unpack s)
 
 public export
 evalAluConst : AluOp -> Ty -> List ConstVal -> Maybe ConstVal
@@ -261,9 +262,9 @@ evalAluConst AluFNeg TF64 [CF64 bits] = Just (CF64 (xor bits doubleSignBit))
 evalAluConst AluMinusLeadsF TBool [CF64 bits] = Just (CBool (minusLeadsF64Bits bits))
 evalAluConst AluNot TBool [CBool b] = Just (CBool (not b))
 evalAluConst AluNeg (TInt w s) [CBits w1 _ a] =
-  if w == w1 then Just (CBits w s (bitNeg w a)) else Nothing
+  if w == w1 then Just (canonicalBits w s (bitNeg w a)) else Nothing
 evalAluConst AluBitNot (TInt w s) [CBits w1 _ a] =
-  if w == w1 then Just (CBits w s (bitNot w a)) else Nothing
+  if w == w1 then Just (canonicalBits w s (bitNot w a)) else Nothing
 evalAluConst AluToCharS TChar [CBits w _ a] =
   Just (CChar (chr (cast (intToCharCode w Signed a))))
 evalAluConst AluToCharU TChar [CBits w _ a] =
@@ -277,73 +278,74 @@ evalAluConst AluNe TBool [CChar a, CChar b] = Just (CBool (a /= b))
 evalAluConst aop _ [CBits w s a, CBits w2 _ b] =
   if w /= w2 then Nothing
   else case aop of
-    AluAdd       => Just (CBits w s (bitAdd w a b))
-    AluSub       => Just (CBits w s (bitSub w a b))
-    AluMul       => Just (CBits w s (bitMul w a b))
-    AluAnd       => Just (CBits w s (bitAnd w a b))
-    AluOr        => Just (CBits w s (bitOr w a b))
-    AluXor       => Just (CBits w s (bitXor w a b))
-    AluShlS      => Just (CBits w Signed (bitShl w Signed a b))
-    AluShlU      => Just (CBits w Unsigned (bitShl w Unsigned a b))
-    AluShrS      => Just (CBits w Signed (bitShr w Signed a b))
-    AluShrU      => Just (CBits w Unsigned (bitShr w Unsigned a b))
-    AluUDiv      => if maskBits w b == 0 then Nothing else Just (CBits w Unsigned (bitUDiv w a b))
-    AluURem      => if maskBits w b == 0 then Nothing else Just (CBits w Unsigned (bitURem w a b))
-    AluEuclidDiv => if maskBits w b == 0 then Nothing else Just (CBits w Signed (bitEuclidDiv w a b))
-    AluEuclidMod => if maskBits w b == 0 then Nothing else Just (CBits w Signed (bitEuclidMod w a b))
+    AluAdd       => Just (canonicalBits w s (bitAdd w a b))
+    AluSub       => Just (canonicalBits w s (bitSub w a b))
+    AluMul       => Just (canonicalBits w s (bitMul w a b))
+    AluAnd       => Just (canonicalBits w s (bitAnd w a b))
+    AluOr        => Just (canonicalBits w s (bitOr w a b))
+    AluXor       => Just (canonicalBits w s (bitXor w a b))
+    AluShlS      => Just (canonicalBits w Signed (bitShl w Signed a b))
+    AluShlU      => Just (canonicalBits w Unsigned (bitShl w Unsigned a b))
+    AluShrS      => Just (canonicalBits w Signed (bitShr w Signed a b))
+    AluShrU      => Just (canonicalBits w Unsigned (bitShr w Unsigned a b))
+    AluUDiv      => if maskBits w b == 0 then Nothing else Just (canonicalBits w Unsigned (bitUDiv w a b))
+    AluURem      => if maskBits w b == 0 then Nothing else Just (canonicalBits w Unsigned (bitURem w a b))
+    AluEuclidDiv => if maskBits w b == 0 then Nothing else Just (canonicalBits w Signed (bitEuclidDiv w a b))
+    AluEuclidMod => if maskBits w b == 0 then Nothing else Just (canonicalBits w Signed (bitEuclidMod w a b))
     AluEq        => Just (CBool (bitEq w a b))
     AluNe        => Just (CBool (not (bitEq w a b)))
     AluSLt       => Just (CBool (bitSLt w a b))
     AluSLe       => Just (CBool (bitSLe w a b))
     AluULt       => Just (CBool (bitULt w a b))
     AluULe       => Just (CBool (bitULe w a b))
-    AluMin       => Just (CBits w s (bitMin w s a b))
-    AluMax       => Just (CBits w s (bitMax w s a b))
+    AluMin       => Just (canonicalBits w s (bitMin w s a b))
+    AluMax       => Just (canonicalBits w s (bitMax w s a b))
     _            => Nothing
 evalAluConst _ _ _ = Nothing
 
 public export
 evalCastConst : CastOp -> Ty -> ConstVal -> Maybe ConstVal
-evalCastConst CastZExt (TInt w2 s2) (CBits w1 _ a) = Just (CBits w2 s2 (castZExtBits w1 w2 a))
-evalCastConst CastSExt (TInt w2 s2) (CBits w1 _ a) = Just (CBits w2 s2 (castSExtBits w1 w2 a))
-evalCastConst CastTrunc (TInt w2 s2) (CBits w1 _ a) = Just (CBits w2 s2 (castTruncBits w1 w2 a))
+evalCastConst CastZExt (TInt w2 s2) (CBits w1 _ a) = Just (canonicalBits w2 s2 (castZExtBits w1 w2 a))
+evalCastConst CastSExt (TInt w2 s2) (CBits w1 _ a) = Just (canonicalBits w2 s2 (castSExtBits w1 w2 a))
+evalCastConst CastTrunc (TInt w2 s2) (CBits w1 _ a) = Just (canonicalBits w2 s2 (castTruncBits w1 w2 a))
 evalCastConst CastBitcast (TInt w2 s2) (CBits w1 _ a) =
-  if w1 == w2 then Just (CBits w2 s2 (maskBits w2 a)) else Nothing
+  if w1 == w2 then Just (canonicalBits w2 s2 a) else Nothing
 evalCastConst CastBitcast TF64 (CBits W64 _ a) = Just (CF64 (cast (maskBits W64 a)))
-evalCastConst CastBitcast (TInt W64 s2) (CF64 bits) = Just (CBits W64 s2 (maskBits W64 (cast bits)))
+evalCastConst CastBitcast (TInt W64 s2) (CF64 bits) = Just (canonicalBits W64 s2 (cast bits))
 evalCastConst CastBitcast TChar (CBits W32 _ a) =
   let u = maskBits W32 a
   in if isUnicodeScalar64 u then Just (CChar (chr (cast u))) else Nothing
-evalCastConst CastBitcast (TInt W32 Unsigned) (CChar c) = Just (CBits W32 Unsigned (maskBits W32 (cast (ord c))))
+evalCastConst CastBitcast (TInt W32 Unsigned) (CChar c) = Just (canonicalBits W32 Unsigned (cast (ord c)))
 evalCastConst CastNumWiden TBig (CBits w s a) = Just (CBig (interpBits w s a))
-evalCastConst CastNumNarrow (TInt w s) (CBig n) = Just (CBits w s (maskBits w n))
+evalCastConst CastNumNarrow (TInt w s) (CBig n) = Just (canonicalBits w s n)
 evalCastConst _ _ _ = Nothing
 
 ||| Pure typed constant folding over the closed `BuiltinSym` ADT (ZERO strings!).
 public export
+foldBuiltinExtCallWithTy : BuiltinSym -> Ty -> List ConstVal -> Maybe ConstVal
+foldBuiltinExtCallWithTy SymNatFromBig _ [CBig n] = Just (CBig (if n < 0 then 0 else n))
+foldBuiltinExtCallWithTy SymBigAdd _ [CBig a, CBig b] = Just (CBig (a + b))
+foldBuiltinExtCallWithTy SymBigSub _ [CBig a, CBig b] = Just (CBig (a - b))
+foldBuiltinExtCallWithTy SymBigMul _ [CBig a, CBig b] = Just (CBig (a * b))
+foldBuiltinExtCallWithTy SymBigNeg _ [CBig a] = Just (CBig (negate a))
+foldBuiltinExtCallWithTy SymBigPred _ [CBig a] = Just (CBig (if a > 0 then a - 1 else 0))
+foldBuiltinExtCallWithTy SymBigCmp _ [CBig a, CBig b] =
+  let r : Integer = if a < b then -1 else if a > b then 1 else 0
+  in Just (canonicalBits W32 Signed r)
+foldBuiltinExtCallWithTy SymBigFromIntS _ [CBits w _ a] = Just (CBig (toSigned w a))
+foldBuiltinExtCallWithTy SymBigFromIntU _ [CBits w _ a] = Just (CBig (maskBits w a))
+foldBuiltinExtCallWithTy SymBigToInt (TInt w s) [CBig a] = Just (canonicalBits w s a)
+foldBuiltinExtCallWithTy SymStrLength _ [CStr s] = Just (canonicalBits W64 Signed (cast (length s)))
+foldBuiltinExtCallWithTy SymStrBytesLength _ [CStr s] = Just (canonicalBits W64 Signed (cast (utf8ByteLength s)))
+foldBuiltinExtCallWithTy SymStrScalarBytes _ [CChar c] = Just (canonicalBits W64 Signed (cast (utf8ScalarBytes c)))
+foldBuiltinExtCallWithTy SymStrCmp _ [CStr a, CStr b] =
+  let r : Integer = if a < b then -1 else if a > b then 1 else 0
+  in Just (canonicalBits W32 Signed r)
+foldBuiltinExtCallWithTy _ _ _ = Nothing
+
+public export
 foldBuiltinExtCall : BuiltinSym -> List ConstVal -> Maybe ConstVal
-foldBuiltinExtCall SymNatFromBig [CBig n] = Just (CBig (if n < 0 then 0 else n))
-foldBuiltinExtCall SymBigAdd [CBig a, CBig b] = Just (CBig (a + b))
-foldBuiltinExtCall SymBigSub [CBig a, CBig b] = Just (CBig (a - b))
-foldBuiltinExtCall SymBigMul [CBig a, CBig b] = Just (CBig (a * b))
-foldBuiltinExtCall SymBigNeg [CBig a] = Just (CBig (negate a))
-foldBuiltinExtCall SymBigPred [CBig a] = Just (CBig (if a > 0 then a - 1 else 0))
-foldBuiltinExtCall SymBigCmp [CBig a, CBig b] =
-  let r : Integer = if a < b then -1 else if a > b then 1 else 0
-  in Just (CBits W32 Signed (maskBits W32 r))
-foldBuiltinExtCall SymBigFromIntS [CBits W64 Signed a] = Just (CBig (toSigned W64 a))
-foldBuiltinExtCall SymBigFromIntU [CBits W64 Unsigned a] = Just (CBig (maskBits W64 a))
-foldBuiltinExtCall SymBigToInt [CBig a] = Just (CBits W64 Signed (maskBits W64 a))
-foldBuiltinExtCall SymStrLength [CStr s] = Just (CBits W64 Signed (maskBits W64 (cast (length s))))
-foldBuiltinExtCall SymStrBytesLength [CStr s] = Just (CBits W64 Signed (maskBits W64 (cast (length s))))
-foldBuiltinExtCall SymStrScalarBytes [CChar c] =
-  let cp = ord c
-      nb : Integer = if cp <= 0x7F then 1 else if cp <= 0x7FF then 2 else if cp <= 0xFFFF then 3 else 4
-  in Just (CBits W64 Signed nb)
-foldBuiltinExtCall SymStrCmp [CStr a, CStr b] =
-  let r : Integer = if a < b then -1 else if a > b then 1 else 0
-  in Just (CBits W32 Signed (maskBits W32 r))
-foldBuiltinExtCall _ _ = Nothing
+foldBuiltinExtCall bs args = foldBuiltinExtCallWithTy bs (builtinExtSym bs).ret args
 
 -- Pure algebraic simplification (closed outcome ADT replaces in-place mutation + Maybe)
 
@@ -395,17 +397,18 @@ mkZeroConst : Ty -> SimplifyOutcome
 mkZeroConst (TInt w s) = SimpConst (TInt w s) (CBits w s 0)
 mkZeroConst _          = SimpNone
 
-||| Pure algebraic simplification over a single already-operand-resolved node.
+||| Pure algebraic simplification over a single already-operand-resolved node,
+||| parameterized by an O(log N) node lookup function.
 public export
-trySimplifyPure : FnGraph -> (UOpId -> UOpId) -> ScopeStack -> UOpNode -> SimplifyOutcome
-trySimplifyPure fg resolve sc nd =
+trySimplifyPureWith : (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> ScopeStack -> UOpNode -> SimplifyOutcome
+trySimplifyPureWith getNd resolve sc nd =
   let getC : UOpId -> Maybe ConstVal
-      getC u = case lookupNode (resolve u) fg.nodes of
+      getC u = case getNd (resolve u) of
                  Just cn => case (cn.op, cn.arg) of (OpConst, ArgConst cv) => Just cv; _ => Nothing
                  Nothing => Nothing
       isUnaryAlu : UOpId -> AluOp -> Maybe UOpId
       isUnaryAlu u target =
-        case lookupNode u fg.nodes of
+        case getNd u of
           Just un =>
             case (un.op, un.arg, un.src) of
               (OpAlu, ArgAlu a, [inner]) => if a == target then Just (resolve inner) else Nothing
@@ -420,15 +423,15 @@ trySimplifyPure fg resolve sc nd =
             Nothing => tryAluAlgebra getC isUnaryAlu aop srcs
         _ => tryAluAlgebra getC isUnaryAlu aop srcs
     (OpCast, ArgCast cop, [s0]) =>
-      let sameTy = case lookupNode s0 fg.nodes of Just sn => sn.ty == nd.ty; Nothing => False
+      let sameTy = case getNd s0 of Just sn => sn.ty == nd.ty; Nothing => False
       in if sameTy && (cop == CastBitcast || cop == CastSExt || cop == CastZExt || cop == CastTrunc)
            then SimpAlias s0
-         else case (cop, lookupNode s0 fg.nodes) of
+         else case (cop, getNd s0) of
            (CastTrunc, Just inner) =>
              case (inner.op, inner.arg, inner.src) of
                (OpCast, ArgCast inCop, [xRaw]) =>
                  let x = resolve xRaw
-                     xSameTy = case lookupNode x fg.nodes of Just xn => xn.ty == nd.ty; Nothing => False
+                     xSameTy = case getNd x of Just xn => xn.ty == nd.ty; Nothing => False
                  in if (inCop == CastSExt || inCop == CastZExt) && xSameTy
                       then SimpAlias x
                       else foldCastConst getC cop s0
@@ -446,7 +449,7 @@ trySimplifyPure fg resolve sc nd =
             _ =>
               let tryMinMax : SimplifyOutcome
                   tryMinMax =
-                    case (nd.ty, lookupNode c fg.nodes) of
+                    case (nd.ty, getNd c) of
                       (TInt _ sgn, Just cnd) =>
                         case (cnd.op, cnd.arg, cnd.src) of
                           (OpAlu, ArgAlu cmp, [xRaw, yRaw]) =>
@@ -481,7 +484,7 @@ trySimplifyPure fg resolve sc nd =
       case lookupCon sc cell of
         Just ci => SimpConst (TInt W32 Unsigned) (CBits W32 Unsigned (cast ci.ctorId))
         Nothing =>
-          case lookupNode cell fg.nodes of
+          case getNd cell of
             Just cn =>
               case (cn.op, cn.arg) of
                 (OpReuse, ArgReuse _ cid _)     => SimpConst (TInt W32 Unsigned) (CBits W32 Unsigned (cast cid))
@@ -501,7 +504,7 @@ trySimplifyPure fg resolve sc nd =
 
     notFloat : UOpId -> Bool
     notFloat u =
-      case lookupNode u fg.nodes of
+      case getNd u of
         Just n =>
           case n.ty of
             TF64  => False
@@ -519,7 +522,7 @@ trySimplifyPure fg resolve sc nd =
           Just inner => SimpAlias inner
           Nothing =>
             if aop == AluNot then
-              case lookupNode s0 fg.nodes of
+              case getNd s0 of
                 Just inner =>
                   case (inner.op, inner.arg, inner.src) of
                     (OpAlu, ArgAlu AluEq, [a, b]) => SimpRewriteNode OpAlu [resolve a, resolve b] (ArgAlu AluNe)
@@ -567,3 +570,7 @@ trySimplifyPure fg resolve sc nd =
         AluULt => if x == y then SimpConst TBool (CBool False) else SimpNone
         _ => SimpNone
     tryAluAlgebra _ _ _ _ = SimpNone
+
+public export
+trySimplifyPure : FnGraph -> (UOpId -> UOpId) -> ScopeStack -> UOpNode -> SimplifyOutcome
+trySimplifyPure fg = trySimplifyPureWith (\u => lookupNode u fg.nodes)

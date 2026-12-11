@@ -2,10 +2,13 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Miné Difference-Bound Matrix (DBM) zone abstract domain over exact
 ||| mathematical integers (`Integer` + `BInf` — zero overflow or sentinel
-||| collisions), with guard redundancy checks and boolean branch refinement.
+||| collisions), backed by `SortedMap`/`SortedSet` for O(log N) queries and
+||| updates, with guard redundancy checks and boolean branch refinement.
 module UOp.Pass.Zone
 
 import Data.List
+import Data.SortedMap
+import Data.SortedSet
 import UOp.Arena
 import UOp.Bits
 import UOp.Op
@@ -77,18 +80,22 @@ public export
 maxZoneVars : Nat
 maxZoneVars = 48
 
+-- Packed matrix key: i, j < maxZoneVars (48) < 64, so `i * 64 + j` is injective.
+edgeKey : Nat -> Nat -> Nat
+edgeKey i j = i * 64 + j
+
 public export
 record ZoneState where
   constructor MkZoneState
   dim        : Nat
-  slots      : List (UOpId, Nat)
-  edges      : List ((Nat, Nat), Integer)
-  nonZero    : List UOpId
+  slots      : SortedMap UOpId Nat
+  edges      : SortedMap Nat Integer
+  nonZero    : SortedSet UOpId
   infeasible : Bool
 
 public export
 emptyZone : ZoneState
-emptyZone = MkZoneState 1 [] [] [] False
+emptyZone = MkZoneState 1 empty empty empty False
 
 public export
 zoneLookup : ZoneState -> UOpId -> Maybe Nat
@@ -97,16 +104,16 @@ zoneLookup z u = lookup u z.slots
 public export
 zoneAt : ZoneState -> Nat -> Nat -> Bound
 zoneAt z i j =
-  case lookup (i, j) z.edges of
+  case lookup (edgeKey i j) z.edges of
     Just c  => BFin c
     Nothing => if i == j then BFin 0 else BInf
 
-setEdge : (Nat, Nat) -> Integer -> List ((Nat, Nat), Integer) -> List ((Nat, Nat), Integer)
-setEdge key c [] = [(key, c)]
-setEdge key c ((k, v) :: rest) =
-  if k == key
-    then (k, if c < v then c else v) :: rest
-    else (k, v) :: setEdge key c rest
+tightenEdge : Nat -> Nat -> Integer -> SortedMap Nat Integer -> SortedMap Nat Integer
+tightenEdge i j c es =
+  let k = edgeKey i j
+  in case lookup k es of
+       Just old => if c < old then insert k c es else es
+       Nothing  => insert k c es
 
 public export
 zoneIntern : UOpId -> ZoneState -> (Maybe Nat, ZoneState)
@@ -117,7 +124,7 @@ zoneIntern u z =
       if z.dim >= maxZoneVars then (Nothing, z)
       else
         let idx = z.dim
-        in (Just idx, { dim := S idx, slots := (u, idx) :: z.slots } z)
+        in (Just idx, { dim := S idx, slots := insert u idx z.slots } z)
 
 ||| Assert difference constraint `v_u - v_v <= c` and restore incremental
 ||| Floyd-Warshall closure over finite incident edges (`inU x outV`).
@@ -126,25 +133,43 @@ addDiff : Nat -> Nat -> Integer -> ZoneState -> ZoneState
 addDiff u v c z =
   if z.infeasible || leBound (zoneAt z u v) (BFin c) then z
   else
-    let es0  = setEdge (u, v) c z.edges
-        inU  = (u, 0) :: mapMaybe (\((i, j), w) => if j == u && i /= u then Just (i, w) else Nothing) es0
-        outV = (v, 0) :: mapMaybe (\((i, j), w) => if i == v && j /= v then Just (j, w) else Nothing) es0
+    let es0  = tightenEdge u v c z.edges
+        inU  = (u, 0) :: collectIn z.dim u es0
+        outV = (v, 0) :: collectOut z.dim v es0
         (bad, es1) = closePairs inU outV es0
     in { edges := es1, infeasible := bad } z
   where
-    closeOne : Nat -> Integer -> List (Nat, Integer) -> List ((Nat, Nat), Integer) ->
-               (Bool, List ((Nat, Nat), Integer))
+    collectIn : Nat -> Nat -> SortedMap Nat Integer -> List (Nat, Integer)
+    collectIn Z _ _ = []
+    collectIn (S i) target es =
+      let rest = collectIn i target es
+      in if i == target then rest
+         else case lookup (edgeKey i target) es of
+                Just w  => (i, w) :: rest
+                Nothing => rest
+
+    collectOut : Nat -> Nat -> SortedMap Nat Integer -> List (Nat, Integer)
+    collectOut Z _ _ = []
+    collectOut (S j) src es =
+      let rest = collectOut j src es
+      in if j == src then rest
+         else case lookup (edgeKey src j) es of
+                Just w  => (j, w) :: rest
+                Nothing => rest
+
+    closeOne : Nat -> Integer -> List (Nat, Integer) -> SortedMap Nat Integer ->
+               (Bool, SortedMap Nat Integer)
     closeOne _ _ [] es = (False, es)
     closeOne i a ((j, b) :: rest) es =
       let cand = a + c + b
       in if i == j && cand < 0
            then (True, es)
            else
-             let es' = if i == j then es else setEdge (i, j) cand es
+             let es' = if i == j then es else tightenEdge i j cand es
              in closeOne i a rest es'
 
-    closePairs : List (Nat, Integer) -> List (Nat, Integer) -> List ((Nat, Nat), Integer) ->
-                 (Bool, List ((Nat, Nat), Integer))
+    closePairs : List (Nat, Integer) -> List (Nat, Integer) -> SortedMap Nat Integer ->
+                 (Bool, SortedMap Nat Integer)
     closePairs [] _ es = (False, es)
     closePairs ((i, a) :: rest) outs es =
       case closeOne i a outs es of
@@ -154,7 +179,7 @@ addDiff u v c z =
 public export
 addNonZero : UOpId -> ZoneState -> ZoneState
 addNonZero x z =
-  if elem x z.nonZero then z else { nonZero := x :: z.nonZero } z
+  if contains x z.nonZero then z else { nonZero := insert x z.nonZero } z
 
 public export
 addLeConst : UOpId -> Integer -> ZoneState -> ZoneState
@@ -190,8 +215,8 @@ public export
 addAlias : UOpId -> UOpId -> ZoneState -> ZoneState
 addAlias x y z =
   let z1 = addVarDiff y x 0 (addVarDiff x y 0 z)
-      z2 = if elem y z1.nonZero then addNonZero x z1 else z1
-  in if elem x z2.nonZero then addNonZero y z2 else z2
+      z2 = if contains y z1.nonZero then addNonZero x z1 else z1
+  in if contains x z2.nonZero then addNonZero y z2 else z2
 
 -- Entailment queries (exact mirrors of core/Opt/Zone.cpp)
 
@@ -199,7 +224,7 @@ public export
 impliesNonZero : ZoneState -> UOpId -> Bool
 impliesNonZero z x =
   if z.infeasible then False
-  else if elem x z.nonZero then True
+  else if contains x z.nonZero then True
   else case zoneLookup z x of
     Nothing => False
     Just ix => leConstBound (zoneAt z ix 0) (-1) || leConstBound (zoneAt z 0 ix) (-1)
@@ -270,25 +295,25 @@ infeasibleImpliesNoInRange (MkZoneState _ _ _ _ True) Refl _ _ _ = Refl
 
 -- Scalar fact extraction, guard checking/recording, and boolean branch refinement
 
-getConstResolved : FnGraph -> (UOpId -> UOpId) -> UOpId -> Maybe ConstVal
-getConstResolved fg resolve u =
-  case lookupNode (resolve u) fg.nodes of
+getConstWith : (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> UOpId -> Maybe ConstVal
+getConstWith getNd resolve u =
+  case getNd (resolve u) of
     Just nd =>
       case (nd.op, nd.arg) of
         (OpConst, ArgConst cv) => Just cv
         _ => Nothing
     Nothing => Nothing
 
-getSignedConst : FnGraph -> (UOpId -> UOpId) -> UOpId -> Maybe Integer
-getSignedConst fg resolve u =
-  case getConstResolved fg resolve u of
+getSignedConstWith : (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> UOpId -> Maybe Integer
+getSignedConstWith getNd resolve u =
+  case getConstWith getNd resolve u of
     Just (CBits w _ raw) => Just (toSigned w raw)
     _ => Nothing
 
 public export
-recordScalarFacts : FnGraph -> (UOpId -> UOpId) -> UOpId -> ZoneState -> ZoneState
-recordScalarFacts fg resolve u z =
-  case lookupNode u fg.nodes of
+recordScalarFactsWith : (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> UOpId -> ZoneState -> ZoneState
+recordScalarFactsWith getNd resolve u z =
+  case getNd u of
     Nothing => z
     Just nd =>
       case (nd.op, nd.arg, nd.src) of
@@ -302,7 +327,7 @@ recordScalarFacts fg resolve u z =
           addEqConst u (cast (ord c)) z
         (OpCast, ArgCast CastZExt, [s0Raw]) =>
           let s0 = resolve s0Raw
-          in case lookupNode s0 fg.nodes of
+          in case getNd s0 of
                Just sn =>
                  case sn.ty of
                    TInt w _ =>
@@ -314,38 +339,46 @@ recordScalarFacts fg resolve u z =
         _ => z
 
 public export
-checkGuardRedundant : FnGraph -> (UOpId -> UOpId) -> UOpNode -> ZoneState -> Bool
-checkGuardRedundant fg resolve nd z =
+recordScalarFacts : FnGraph -> (UOpId -> UOpId) -> UOpId -> ZoneState -> ZoneState
+recordScalarFacts fg = recordScalarFactsWith (\u => lookupNode u fg.nodes)
+
+public export
+checkGuardRedundantWith : (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> UOpNode -> ZoneState -> Bool
+checkGuardRedundantWith getNd resolve nd z =
   case (nd.arg, nd.src) of
     (ArgGuard GuardNonZero _ _, [x]) =>
-      (case getConstResolved fg resolve x of
+      (case getConstWith getNd resolve x of
          Just (CBits w _ raw) => maskBits w raw /= 0
          _ => False)
       || impliesNonZero z x
     (ArgGuard GuardInBounds _ _, [i, len]) =>
-      (case (getSignedConst fg resolve i, getSignedConst fg resolve len) of
+      (case (getSignedConstWith getNd resolve i, getSignedConstWith getNd resolve len) of
          (Just si, Just sl) => si >= 0 && si < sl
          _ => False)
       || impliesInBounds z i len
     (ArgGuard GuardInRange _ _, [off, cnt, sz]) =>
-      (case (getSignedConst fg resolve off, getSignedConst fg resolve cnt, getSignedConst fg resolve sz) of
+      (case (getSignedConstWith getNd resolve off, getSignedConstWith getNd resolve cnt, getSignedConstWith getNd resolve sz) of
          (Just so, Just sc, Just ss) => so >= 0 && sc >= 0 && so <= ss && sc <= ss - so
          _ => False)
       || impliesInRange z off cnt sz
     (ArgGuard GuardFitsByte _ _, [x]) =>
-      (case getSignedConst fg resolve x of
+      (case getSignedConstWith getNd resolve x of
          Just sx => sx >= 0 && sx < 256
          _ => False)
       || impliesFitsByte z x
     (ArgGuard GuardFinite _ _, [x]) =>
-      case getConstResolved fg resolve x of
+      case getConstWith getNd resolve x of
         Just (CF64 bits) => isFiniteF64Bits bits
         _ => False
     (ArgGuard GuardNonEmpty _ _, [x]) =>
-      case getConstResolved fg resolve x of
+      case getConstWith getNd resolve x of
         Just (CStr s) => s /= ""
         _ => False
     _ => False
+
+public export
+checkGuardRedundant : FnGraph -> (UOpId -> UOpId) -> UOpNode -> ZoneState -> Bool
+checkGuardRedundant fg = checkGuardRedundantWith (\u => lookupNode u fg.nodes)
 
 public export
 recordGuardFacts : UOpNode -> ZoneState -> ZoneState
@@ -363,27 +396,27 @@ recordGuardFacts nd z =
     _ => z
 
 public export
-refineBool : FnGraph -> (UOpId -> UOpId) -> UOpId -> Bool -> ZoneState -> ZoneState
-refineBool fg resolve startScrut startVal z0 = go fg.nodes startScrut startVal z0
+refineBoolWith : Nat -> (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> UOpId -> Bool -> ZoneState -> ZoneState
+refineBoolWith fuel getNd resolve startScrut startVal z0 = go fuel startScrut startVal z0
   where
     isZeroConst : UOpId -> Bool
     isZeroConst u =
-      case getConstResolved fg resolve u of
+      case getConstWith getNd resolve u of
         Just (CBits w _ raw) => maskBits w raw == 0
         _ => False
 
-    go : List UOpNode -> UOpId -> Bool -> ZoneState -> ZoneState
-    go [] _ _ z = z
-    go (_ :: rest) scrut val z =
-      case lookupNode scrut fg.nodes of
+    go : Nat -> UOpId -> Bool -> ZoneState -> ZoneState
+    go Z _ _ z = z
+    go (S k) scrut val z =
+      case getNd scrut of
         Nothing => z
         Just sn =>
           case (sn.op, sn.arg, sn.src) of
-            (OpAlu, ArgAlu AluNot, [inner]) => go rest (resolve inner) (not val) z
+            (OpAlu, ArgAlu AluNot, [inner]) => go k (resolve inner) (not val) z
             (OpAlu, ArgAlu aop, [aRaw, bRaw]) =>
               let a = resolve aRaw
                   b = resolve bRaw
-              in case (lookupNode a fg.nodes, lookupNode b fg.nodes) of
+              in case (getNd a, getNd b) of
                 (Just an, Just bn) =>
                   let bothS = case an.ty of
                                 TInt _ Signed => bn.ty == an.ty
@@ -396,7 +429,7 @@ refineBool fg resolve startScrut startVal z0 = go fg.nodes startScrut startVal z
                         let bNonNeg = (case zoneLookup z b of
                                          Just ib => leConstBound (zoneAt z 0 ib) 0
                                          Nothing => False)
-                                   || (case getSignedConst fg resolve b of
+                                   || (case getSignedConstWith getNd resolve b of
                                          Just sb => sb >= 0
                                          Nothing => False)
                         in if bNonNeg then addVarDiff a b (-1) (addGeConst a 0 z) else z
@@ -414,3 +447,7 @@ refineBool fg resolve startScrut startVal z0 = go fg.nodes startScrut startVal z
                     _ => z
                 _ => z
             _ => z
+
+public export
+refineBool : FnGraph -> (UOpId -> UOpId) -> UOpId -> Bool -> ZoneState -> ZoneState
+refineBool fg = refineBoolWith (length fg.nodes) (\u => lookupNode u fg.nodes)
