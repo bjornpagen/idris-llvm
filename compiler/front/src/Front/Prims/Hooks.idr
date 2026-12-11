@@ -188,7 +188,8 @@ exactHookTable =
   ] ++ bufScalarHooks ++
   pref "Prelude.Types."
     [ ("fastConcat", HookStrNat StrFastConcat), ("fastPack", HookStrNat StrFastPack)
-    , ("fastUnpack", HookStrNat StrFastUnpack), ("integerToNat", HookStrNat NatFromBig)
+    , ("pack", HookStrNat StrFastPack), ("fastUnpack", HookStrNat StrFastUnpack)
+    , ("unpack", HookStrNat StrFastUnpack), ("integerToNat", HookStrNat NatFromBig)
     , ("prim__integerToNat", HookStrNat NatFromBig), ("natToInteger", HookStrNat NatToBig)
     , ("plus", HookStrNat NatPlus), ("minus", HookStrNat NatMinus), ("mult", HookStrNat NatMult)
     , ("equalNat", HookStrNat NatEq), ("compareNat", HookStrNat NatCmp) ] ++
