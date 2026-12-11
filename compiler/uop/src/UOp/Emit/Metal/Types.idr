@@ -129,25 +129,84 @@ fnUsesF64 fg =
 
 -- 2. Metal Emitter Configuration & Pure State
 
+||| Closed 2D threadgroup tile rasterization order for SLC/L2 cache locality.
+||| - `RasterLinear`: identity `(tgid2.y, tgid2.x)` letting Apple Silicon's
+|||   hardware 2D rasterizer schedule tiles directly.
+||| - `RasterSerpentineM bandMinus1`: serpentine row-band swizzle of strictly
+|||   positive height `S bandMinus1` (zero band height unrepresentable by type),
+|||   activating when `num_m > bandHeight` to keep each `A` row-band resident
+|||   in SLC while reversing `B` column sweep direction at band boundaries.
+public export
+data TileRasterOrder
+  = RasterLinear
+  | RasterSerpentineM Nat
+
+public export
+Eq TileRasterOrder where
+  RasterLinear        == RasterLinear        = True
+  RasterSerpentineM a == RasterSerpentineM b = a == b
+  _                   == _                   = False
+
+||| Closed staging strategy for MSL 3.2 `simdgroup_matrix` GEMM emission.
+||| - `StageThreadgroup`: 2-stage ping-pong threadgroup SRAM with alignment-
+|||   preserving CuTe XOR swizzle (`Swizzle<3,4,3>` / `Swizzle<2,4,3>`).
+||| - `StageDirectRegister`: zero-SRAM, zero-barrier register-first WMMA loading
+|||   `vec2` fragments directly via the machine-proved `metalFragA` 8x8 lane
+|||   bijection (`UOp.Proof.TensorCore`), unlocking 3-4 TGs/core (768-1024
+|||   threads/core) on Apple Silicon unified memory while keeping the
+|||   CuTe-swizzled threadgroup path selectable via `-DIDR_DIRECT=0`.
+public export
+data SimdgroupStaging
+  = StageThreadgroup
+  | StageDirectRegister
+
+public export
+Eq SimdgroupStaging where
+  StageThreadgroup    == StageThreadgroup    = True
+  StageDirectRegister == StageDirectRegister = True
+  _                   == _                   = False
+
+||| Closed MMA lowering plan pairing each backend mode strictly with the
+||| parameters meaningful to it, making `(Metal4CoopTensor, SimdgroupStaging)`
+||| unrepresentable by type.
+public export
+data MetalMmaPlan
+  = PlanSimdgroup SimdgroupStaging TileRasterOrder
+  | PlanMetal4Coop TileRasterOrder
+
+public export
+Eq MetalMmaPlan where
+  PlanSimdgroup s1 r1 == PlanSimdgroup s2 r2 = s1 == s2 && r1 == r2
+  PlanMetal4Coop r1   == PlanMetal4Coop r2   = r1 == r2
+  _                   == _                   = False
+
+public export
+mmaModeOf : MetalMmaPlan -> MetalMmaMode
+mmaModeOf (PlanSimdgroup _ _) = ModeSimdgroupMatrix
+mmaModeOf (PlanMetal4Coop _)  = ModeMetal4CoopTensor
+
 public export
 record MetalEmitConfig where
   constructor MkMetalEmitConfig
   tier          : MetalTier
-  mmaMode       : MetalMmaMode
+  mmaPlan       : MetalMmaPlan
   emitResidency : Bool
   tileOverride  : Maybe GpuTileConfig
 
 public export
 defaultMetalM2Config : MetalEmitConfig
-defaultMetalM2Config = MkMetalEmitConfig GpuMetalM2 ModeSimdgroupMatrix False Nothing
+defaultMetalM2Config =
+  MkMetalEmitConfig GpuMetalM2 (PlanSimdgroup StageDirectRegister RasterLinear) False Nothing
 
 public export
 defaultMetalM6Config : MetalEmitConfig
-defaultMetalM6Config = MkMetalEmitConfig GpuMetalM6 ModeSimdgroupMatrix True Nothing
+defaultMetalM6Config =
+  MkMetalEmitConfig GpuMetalM6 (PlanSimdgroup StageDirectRegister (RasterSerpentineM 31)) True Nothing
 
 public export
 metal4CoopTensorConfig : MetalEmitConfig
-metal4CoopTensorConfig = MkMetalEmitConfig GpuMetalM6 ModeMetal4CoopTensor True Nothing
+metal4CoopTensorConfig =
+  MkMetalEmitConfig GpuMetalM6 (PlanMetal4Coop RasterLinear) True Nothing
 
 public export
 record MetalState where

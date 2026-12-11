@@ -121,6 +121,12 @@ modules
   , UOp.Emit.LLVM.Module
   , UOp.Emit.LLVM.EmitIR
   , UOp.Emit.GpuCommon
+  , UOp.Emit.Metal.Types
+  , UOp.Emit.Metal.Expr
+  , UOp.Emit.Metal.Reduce
+  , UOp.Emit.Metal.Mma
+  , UOp.Emit.Metal.Kernel
+  , UOp.Emit.Metal
   , UOp.Emit.PTX.Types
   , UOp.Emit.PTX.Alu
   , UOp.Emit.PTX.Reduce

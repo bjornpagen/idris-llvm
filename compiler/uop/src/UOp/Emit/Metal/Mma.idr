@@ -51,6 +51,9 @@ record MmaTypeSpec where
   constructor MkMmaTypeSpec
   inTy    : String
   accTy   : String
+  inVec2  : String
+  accVec2 : String
+  outVec2 : Maybe String
   vec4Ty  : String
   matIn   : String
   matAcc  : String
@@ -70,6 +73,8 @@ mmaTypeSpecFor tier aTy bTy cTy =
       accF16 = isF16 && cEl == TF16
       it     = if isBf16 then "bfloat" else if isF16 then "half" else "float"
       at     = if accF16 then "half" else "float"
+      iv2    = if isBf16 then "bfloat2" else if isF16 then "half2" else "float2"
+      av2    = if accF16 then "half2" else "float2"
       v4     = if isBf16 then "bfloat4" else if isF16 then "half4" else "float4"
       mIn    = if isBf16 then "simdgroup_bfloat8x8"
                else if isF16 then "simdgroup_half8x8"
@@ -78,8 +83,32 @@ mmaTypeSpecFor tier aTy bTy cTy =
       zl     = if isBf16 then "bfloat(0.0f)" else if isF16 then "half(0.0h)" else "0.0f"
       azl    = if accF16 then "half(0.0h)" else "0.0f"
       outT   = (mslTyInfo cEl).name
+      ov2    = if outT == "bfloat" then Just "bfloat2"
+               else if outT == "half" then Just "half2"
+               else if outT == "float" then Just "float2"
+               else Nothing
       v4Ok   = (mslTyInfo aTy).name == it && (mslTyInfo bTy).name == it
-  in MkMmaTypeSpec it at v4 mIn mAcc zl azl outT v4Ok
+  in MkMmaTypeSpec it at iv2 av2 ov2 v4 mIn mAcc zl azl outT v4Ok
+
+emitTileCoords : Nat -> TileRasterOrder -> String -> String -> MetalState -> MetalState
+emitTileCoords ind RasterLinear bmE bnE st =
+  emitLine ind ("const uint row_base = tgid2.y * " ++ bmE ++ ", col_base = tgid2.x * " ++ bnE ++ ";") st
+emitTileCoords ind (RasterSerpentineM bandM1) bmE bnE st =
+  let gS = show (S bandM1) ++ "u"
+  in emitLines ind
+       [ "const uint num_m = (dim_m + " ++ bmE ++ " - 1u) / " ++ bmE
+         ++ ", num_n = (dim_n + " ++ bnE ++ " - 1u) / " ++ bnE ++ ";"
+       , "uint tile_m = tgid2.y, tile_n = tgid2.x;"
+       , "if (num_m > " ++ gS ++ ") {"
+       , "  const uint lin = tgid2.y * num_n + tgid2.x;"
+       , "  const uint grp = lin / (" ++ gS ++ " * num_n), fm = grp * " ++ gS
+         ++ ", gm = min(num_m - fm, " ++ gS ++ "), ig = lin % (" ++ gS ++ " * num_n);"
+       , "  tile_m = fm + (ig % gm);"
+       , "  tile_n = ig / gm;"
+       , "  if (grp & 1u) tile_n = (num_n - 1u) - tile_n;"
+       , "}"
+       , "const uint row_base = tile_m * " ++ bmE ++ ", col_base = tile_n * " ++ bnE ++ ";"
+       ] st
 
 emitEpilogueNodes : IndexedGraph -> Nat ->
                     (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
@@ -112,10 +141,10 @@ emitStoreEpi ig m pC outTy redTy ind accExpr emitStmtFn st0 =
 
 -- 1. Metal 4.0 Cooperative Tensor (`mpp::tensor_ops::matmul2d`) Emitter
 
-emitMetal4CoopTensorMma : MetalEmitConfig -> GpuKernelSpec -> IndexedGraph -> MmaMatch ->
+emitMetal4CoopTensorMma : MetalEmitConfig -> TileRasterOrder -> GpuKernelSpec -> IndexedGraph -> MmaMatch ->
                           (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
                           MetalState -> Either String MetalState
-emitMetal4CoopTensorMma cfg spec ig m emitStmtFn st0 =
+emitMetal4CoopTensorMma cfg raster spec ig m emitStmtFn st0 =
   let pA    = paramAt spec m.aIdx
       pB    = paramAt spec m.bIdx
       pC    = paramAt spec m.cIdx
@@ -128,11 +157,13 @@ emitMetal4CoopTensorMma cfg spec ig m emitStmtFn st0 =
       eN    = dimExprM ig spec st1 m.nNode m.scalars 1 eM
       eK    = dimExprM ig spec st1 m.kNode m.scalars 2 eN
       st2   = emitSignature spec ig False st1
-      st3   = emitLines 1
+      st2b  = emitLines 1
                 [ "constexpr int32_t BM = " ++ show tc.tileM ++ ", BN = " ++ show tc.tileN ++ ";"
                 , "const uint dim_m = " ++ eM ++ ", dim_n = " ++ eN ++ ", dim_k = " ++ eK ++ ";"
-                , "const uint row_base = tgid2.y * uint(BM), col_base = tgid2.x * uint(BN);"
-                , "if (row_base >= dim_m || col_base >= dim_n) { return; }"
+                ] st2
+      st2c  = emitTileCoords 1 raster "uint(BM)" "uint(BN)" st2b
+      st3   = emitLines 1
+                [ "if (row_base >= dim_m || col_base >= dim_n) { return; }"
                 , "auto tA = tensor<device " ++ ts.inTy ++ ", dextents<int32_t, 2>, tensor_inline>("
                   ++ "const_cast<device " ++ ts.inTy ++ "*>(" ++ pA.name ++ "), dextents<int32_t, 2>(int32_t(dim_k), int32_t(dim_m)));"
                 , "auto tB = tensor<device " ++ ts.inTy ++ ", dextents<int32_t, 2>, tensor_inline>("
@@ -146,7 +177,7 @@ emitMetal4CoopTensorMma cfg spec ig m emitStmtFn st0 =
                 , "auto sC = tC.slice(int32_t(col_base), int32_t(row_base));"
                 , "auto coopC = matmulOp.get_destination_cooperative_tensor<decltype(sA), decltype(sB), " ++ ts.accTy ++ ">();"
                 , "matmulOp.run(sA, sB, coopC);"
-                ] st2
+                ] st2c
   in if isNil m.epiNodes then
        Right (emitLines 0 ["  coopC.store(sC);", "}"] st3)
      else
@@ -226,10 +257,142 @@ emitTileLoad ind ts tPtr buf rDim cDim ld rBase rLim cBase cLim stride st =
          ] st
      else emitLine ind sLoop st
 
-emitSimdgroupMma : MetalEmitConfig -> GpuKernelSpec -> IndexedGraph -> MmaMatch ->
+emitWmma888Helper : String -> MmaTypeSpec -> MetalState -> MetalState
+emitWmma888Helper fnName ts = emitLines 0
+  [ "static inline " ++ ts.accVec2 ++ " idr_wmma888_" ++ fnName
+    ++ "(" ++ ts.inVec2 ++ " a, " ++ ts.inVec2 ++ " b, " ++ ts.accVec2 ++ " c) {"
+  , "  " ++ ts.matIn ++ " ma, mb; " ++ ts.matAcc ++ " mc;"
+  , "  ma.thread_elements()[0] = a[0]; ma.thread_elements()[1] = a[1];"
+  , "  mb.thread_elements()[0] = b[0]; mb.thread_elements()[1] = b[1];"
+  , "  mc.thread_elements()[0] = c[0]; mc.thread_elements()[1] = c[1];"
+  , "  simdgroup_multiply_accumulate(mc, ma, mb, mc);"
+  , "  return " ++ ts.accVec2 ++ "(mc.thread_elements()[0], mc.thread_elements()[1]);"
+  , "}"
+  ]
+
+emitDirectWmmaStep : Nat -> String -> MmaTypeSpec -> String -> String -> MetalState -> MetalState
+emitDirectWmmaStep ind wmmaFn ts loadA loadB = emitLines ind
+  [ ts.inVec2 ++ " aV[TM], bV[TN];"
+  , "#pragma clang loop unroll(full)"
+  , "for (uint mi = 0u; mi < TM; ++mi) aV[mi] = " ++ loadA ++ ";"
+  , "#pragma clang loop unroll(full)"
+  , "for (uint ni = 0u; ni < TN; ++ni) bV[ni] = " ++ loadB ++ ";"
+  , "gA += 8u; gB += sB8;"
+  , "#pragma clang loop unroll(full)"
+  , "for (uint ni = 0u; ni < TN; ++ni) {"
+  , "  #pragma clang loop unroll(full)"
+  , "  for (uint mi = 0u; mi < TM; ++mi) accV[mi][ni] = " ++ wmmaFn ++ "(aV[mi], bV[ni], accV[mi][ni]);"
+  , "}"
+  ]
+
+emitDirectWmmaBody : IndexedGraph -> GpuKernelSpec -> MmaMatch -> MmaTypeSpec ->
+                     GpuKernelParam -> GpuKernelParam -> GpuKernelParam -> String ->
+                     (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
+                     MetalState -> Either String MetalState
+emitDirectWmmaBody ig spec m ts pA pB pC redTy emitStmtFn st0 =
+  let wmmaFn  = "idr_wmma888_" ++ spec.name
+      aBufTy  = (mslTyInfo pA.ty).name
+      bBufTy  = (mslTyInfo pB.ty).name
+      loadA   = if ts.vec4Ok
+                  then "*(device const " ++ ts.inVec2 ++ "*)(gA + mi * sA8)"
+                  else ts.inVec2 ++ "(" ++ ts.inTy ++ "((gA + mi * sA8)[0]), " ++ ts.inTy ++ "((gA + mi * sA8)[1]))"
+      loadB   = if ts.vec4Ok
+                  then "*(device const " ++ ts.inVec2 ++ "*)(gB + ni * 8u)"
+                  else ts.inVec2 ++ "(" ++ ts.inTy ++ "((gB + ni * 8u)[0]), " ++ ts.inTy ++ "((gB + ni * 8u)[1]))"
+      fastOutLines : List String
+      fastOutLines =
+        case (if isNil m.epiNodes then ts.outVec2 else Nothing) of
+          Nothing  => []
+          Just ov2 =>
+            let outPair = if ts.outTy == ts.accTy
+                            then "accV[mi][ni]"
+                            else ov2 ++ "(" ++ ts.outTy ++ "(accV[mi][ni][0]), " ++ ts.outTy ++ "(accV[mi][ni][1]))"
+            in [ "device " ++ ts.outTy ++ "* gC = " ++ pC.name ++ " + ulong(row_base + sg_r + l_row) * dim_n + col_base + sg_c + l_col;"
+               , "#pragma clang loop unroll(full)"
+               , "for (uint ni = 0u; ni < TN; ++ni) {"
+               , "  #pragma clang loop unroll(full)"
+               , "  for (uint mi = 0u; mi < TM; ++mi) *((device " ++ ov2 ++ "*)(gC + ulong(mi * 8u) * dim_n + ni * 8u)) = " ++ outPair ++ ";"
+               , "}"
+               , "return;"
+               ]
+      st1 = emitLines 1
+              [ "constexpr uint TM = (BM / SGM) / 8u, TN = (BN / SGN) / 8u;"
+              , "const uint sg_r = (simd_id / SGN) * (TM * 8u), sg_c = (simd_id % SGN) * (TN * 8u);"
+              , "// Apple 8x8 simdgroup_matrix lane bijection (`UOp.Proof.TensorCore.metalFragA`):"
+              , "const uint l_row = ((simd_lane >> 1u) & 3u) + ((simd_lane >> 4u) << 2u);"
+              , "const uint l_col = ((simd_lane & 1u) << 1u) + (((simd_lane >> 3u) & 1u) << 2u);"
+              , ts.accVec2 ++ " accV[TM][TN];"
+              , "#pragma clang loop unroll(full)"
+              , "for (uint mi = 0u; mi < TM; ++mi) {"
+              , "  #pragma clang loop unroll(full)"
+              , "  for (uint ni = 0u; ni < TN; ++ni) accV[mi][ni] = " ++ ts.accVec2 ++ "(" ++ ts.zeroAcc ++ ");"
+              , "}"
+              , "if (row_base + BM <= dim_m && col_base + BN <= dim_n && ((dim_n | dim_k) & 1u) == 0u && (dim_k & 7u) == 0u) {"
+              , "  device const " ++ aBufTy ++ "* gA = " ++ pA.name ++ " + ulong(row_base + sg_r + l_row) * dim_k + l_col;"
+              , "  device const " ++ bBufTy ++ "* gB = " ++ pB.name ++ " + ulong(l_row) * dim_n + col_base + sg_c + l_col;"
+              , "  const uint sA8 = 8u * dim_k, sB8 = 8u * dim_n;"
+              , "  uint kb = 0u;"
+              , "  for (; kb + BK <= dim_k; kb += BK) {"
+              , "    #pragma clang loop unroll(full)"
+              , "    for (uint kk = 0u; kk < BK; kk += 8u) {"
+              ] st0
+      st2 = emitDirectWmmaStep 3 wmmaFn ts loadA loadB st1
+      st3 = emitLines 2
+              [ "  }"
+              , "}"
+              , "for (; kb < dim_k; kb += 8u) {"
+              ] st2
+      st4 = emitDirectWmmaStep 3 wmmaFn ts loadA loadB st3
+      st5 = emitLines 2 ("}" :: fastOutLines) st4
+      st6 = emitLines 1
+              [ "} else {"
+              , "  #pragma clang loop unroll(full)"
+              , "  for (uint ni = 0u; ni < TN; ++ni) {"
+              , "    #pragma clang loop unroll(full)"
+              , "    for (uint mi = 0u; mi < TM; ++mi) {"
+              , "      const uint gr = row_base + sg_r + mi * 8u + l_row;"
+              , "      const uint gc0 = col_base + sg_c + ni * 8u + l_col;"
+              , "      if (gr < dim_m) {"
+              , "        #pragma clang loop unroll(full)"
+              , "        for (uint e = 0u; e < 2u; ++e) {"
+              , "          const uint gc = gc0 + e;"
+              , "          if (gc < dim_n) {"
+              , "            " ++ ts.accTy ++ " sum = " ++ ts.zeroAcc ++ ";"
+              , "            for (uint k = 0u; k < dim_k; ++k) {"
+              , "              sum = fma(" ++ ts.accTy ++ "(" ++ pA.name ++ "[ulong(gr) * dim_k + k]), "
+                ++ ts.accTy ++ "(" ++ pB.name ++ "[ulong(k) * dim_n + gc]), sum);"
+              , "            }"
+              , "            accV[mi][ni][e] = sum;"
+              , "          }"
+              , "        }"
+              , "      }"
+              , "    }"
+              , "  }"
+              , "}"
+              , "#pragma clang loop unroll(full)"
+              , "for (uint ni = 0u; ni < TN; ++ni) {"
+              , "  #pragma clang loop unroll(full)"
+              , "  for (uint mi = 0u; mi < TM; ++mi) {"
+              , "    const uint gr = row_base + sg_r + mi * 8u + l_row;"
+              , "    const uint gc0 = col_base + sg_c + ni * 8u + l_col;"
+              , "    if (gr < dim_m) {"
+              , "      if (gc0 < dim_n) {"
+              , "        const uint gc = gc0;"
+              ] st5
+  in do
+    st7 <- emitStoreEpi ig m pC ts.outTy redTy 4 "accV[mi][ni][0]" emitStmtFn st6
+    let st8 = emitLines 3
+                [ "}"
+                , "if (gc0 + 1u < dim_n) {"
+                , "  const uint gc = gc0 + 1u;"
+                ] st7
+    st9 <- emitStoreEpi ig m pC ts.outTy redTy 4 "accV[mi][ni][1]" emitStmtFn st8
+    Right (emitLines 1 ["      }", "    }", "  }", "}"] st9)
+
+emitSimdgroupMma : MetalEmitConfig -> SimdgroupStaging -> TileRasterOrder -> GpuKernelSpec -> IndexedGraph -> MmaMatch ->
                    (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
                    MetalState -> Either String MetalState
-emitSimdgroupMma cfg spec ig m emitStmtFn st0 =
+emitSimdgroupMma cfg staging raster spec ig m emitStmtFn st0 =
   let pA        = paramAt spec m.aIdx
       pB        = paramAt spec m.bIdx
       pC        = paramAt spec m.cIdx
@@ -237,7 +400,8 @@ emitSimdgroupMma cfg spec ig m emitStmtFn st0 =
       tc        = resolveTileCfg cfg spec (arrayElemTy pA.ty)
       redTy     = maybe "float" (\nd => (mslTyInfo nd.ty).name) (m.redNode >>= findNodeM ig)
       directOut = isNil m.epiNodes && ts.outTy == ts.accTy
-      st1       = emitCuteSwizzleHelpers (bindRootParams spec ig st0)
+      useDirect = staging == StageDirectRegister || tc.useDirectLoad
+      st1       = emitWmma888Helper spec.name ts (emitCuteSwizzleHelpers (bindRootParams spec ig st0))
       eM        = dimExprM ig spec st1 m.mNode m.scalars 0 "8u"
       eN        = dimExprM ig spec st1 m.nNode m.scalars 1 eM
       eK        = dimExprM ig spec st1 m.kNode m.scalars 2 eN
@@ -251,135 +415,138 @@ emitSimdgroupMma cfg spec ig m emitStmtFn st0 =
         , ("IDR_PINGPONG", if tc.pingPong then "1u" else "0u")
         , ("IDR_SCALAR",   "0u")
         , ("IDR_UNROLL",   show tc.unrollK ++ "u")
-        , ("IDR_DIRECT",   if tc.useDirectLoad then "1u" else "0u")
+        , ("IDR_DIRECT",   if useDirect then "1u" else "0u")
         , ("IDR_PAD",      show tc.padElems ++ "u")
         ]
-      st2 = foldl (\s, (nm, dv) => emitLines 0 ["#ifndef " ++ nm, "#define " ++ nm ++ " " ++ dv, "#endif"] s) st1 macros
-      st3 = emitSignature spec ig False st2
-      st4 = emitLines 1
-              [ "constexpr uint BM = IDR_BM, BN = IDR_BN, BK = IDR_BK, SGM = IDR_SG_M, SGN = IDR_SG_N, ntid = SGM * SGN * 32u;"
-              , "constexpr uint kPad = IDR_SWIZZLE ? 0u : IDR_PAD;"
-              , "constexpr uint ldA = BK + kPad, ldB = (BN == 8u && kPad == 8u) ? 12u : (BN + kPad);"
-              , "constexpr uint rowBA = ldA * uint(sizeof(" ++ ts.inTy ++ ")), rowBB = ldB * uint(sizeof(" ++ ts.inTy ++ "));"
-              , "constexpr uint kStages = IDR_PINGPONG ? 2u : 1u;"
-              , "const uint dim_m = " ++ eM ++ ", dim_n = " ++ eN ++ ", dim_k = " ++ eK ++ ";"
-              , "const uint row_base = tgid2.y * BM, col_base = tgid2.x * BN;"
-              , "if (row_base >= dim_m || col_base >= dim_n) { return; }"
-              , "const uint tid = simd_id * 32u + simd_lane;"
-              , "#if !IDR_SCALAR"
-              , "constexpr uint TM = (BM / SGM) / 8u, TN = (BN / SGN) / 8u;"
-              , "const uint sg_r = (simd_id / SGN) * (TM * 8u), sg_c = (simd_id % SGN) * (TN * 8u);"
-              , ts.matAcc ++ " acc[TM][TN]; " ++ ts.matIn ++ " mA[TM], mB[TN];"
-              , "for (uint mi = 0u; mi < TM; ++mi) for (uint ni = 0u; ni < TN; ++ni) acc[mi][ni] = make_filled_simdgroup_matrix<" ++ ts.accTy ++ ", 8, 8>(" ++ ts.zeroAcc ++ ");"
-              , "#if IDR_DIRECT"
-              , "device const " ++ ts.inTy ++ "* gA = " ++ pA.name ++ " + (row_base + sg_r) * dim_k; device const " ++ ts.inTy ++ "* gB = " ++ pB.name ++ " + col_base + sg_c;"
-              , "for (uint kb = 0u; kb < dim_k; kb += BK) {"
-              , "#if IDR_UNROLL > 1"
-              , "#pragma unroll"
-              , "#endif"
-              , "  for (uint kk = 0u; kk < BK; kk += 8u) {"
-              , "    for (uint mi = 0u; mi < TM; ++mi) simdgroup_load(mA[mi], gA + mi * 8u * dim_k + kb + kk, dim_k);"
-              , "    for (uint ni = 0u; ni < TN; ++ni) simdgroup_load(mB[ni], gB + (kb + kk) * dim_n + ni * 8u, dim_n);"
-              , "    for (uint mi = 0u; mi < TM; ++mi) for (uint ni = 0u; ni < TN; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], mA[mi], mB[ni], acc[mi][ni]);"
-              , "  } }"
-              , "#else"
-              , "threadgroup union { struct { " ++ ts.inTy ++ " a[kStages][BM * ldA]; " ++ ts.inTy ++ " b[kStages][BK * ldB]; } ab; " ++ ts.accTy ++ " c[SGM * SGN * 96u]; } smem;"
-              , "#endif"
-              , "#else"
-              , "threadgroup union { struct { " ++ ts.inTy ++ " a[kStages][BM * ldA]; " ++ ts.inTy ++ " b[kStages][BK * ldB]; } ab; " ++ ts.accTy ++ " c[SGM * SGN * 96u]; } smem;"
-              , "constexpr uint RT = (BM * BN + SGM * SGN * 32u - 1u) / (SGM * SGN * 32u);"
-              , ts.accTy ++ " sAcc[RT]; for (uint i = 0u; i < RT; ++i) sAcc[i] = " ++ ts.zeroAcc ++ ";"
-              , "#endif"
-              , "#if IDR_SCALAR || !IDR_DIRECT"
-              , "#if IDR_PINGPONG"
-              , "uint cur = 0u;"
-              , "if (0u < dim_k) {"
-              ] st3
-      -- Ping-pong prologue: prefetch kb = 0 into stage 0
-      st5 = emitTileLoad 2 ts "smem.ab.a[0]" pA.name "BM" "BK" "ldA" "row_base" "dim_m" "0u" "dim_k" "dim_k" st4
-      st6 = emitTileLoad 2 ts "smem.ab.b[0]" pB.name "BK" "BN" "ldB" "0u" "dim_k" "col_base" "dim_n" "dim_n" st5
-      st7 = emitLines 1
-              [ "} threadgroup_barrier(mem_flags::mem_threadgroup);"
-              , "for (uint kb = 0u; kb < dim_k; kb += BK) {"
-              , "  const uint nxt = cur ^ 1u, nxt_kb = kb + BK;"
-              , "  if (nxt_kb < dim_k) {"
-              ] st6
-      st8 = emitTileLoad 2 ts "smem.ab.a[nxt]" pA.name "BM" "BK" "ldA" "row_base" "dim_m" "nxt_kb" "dim_k" "dim_k" st7
-      st9 = emitTileLoad 2 ts "smem.ab.b[nxt]" pB.name "BK" "BN" "ldB" "nxt_kb" "dim_k" "col_base" "dim_n" "dim_n" st8
-      st10 = emitLines 1
-               [ "  }"
-               , "  threadgroup " ++ ts.inTy ++ "* curA = smem.ab.a[cur]; threadgroup " ++ ts.inTy ++ "* curB = smem.ab.b[cur];"
-               , "#else"
-               , "for (uint kb = 0u; kb < dim_k; kb += BK) {"
-               ] st9
-      st11 = emitTileLoad 2 ts "smem.ab.a[0]" pA.name "BM" "BK" "ldA" "row_base" "dim_m" "kb" "dim_k" "dim_k" st10
-      st12 = emitTileLoad 2 ts "smem.ab.b[0]" pB.name "BK" "BN" "ldB" "kb" "dim_k" "col_base" "dim_n" "dim_n" st11
-      st13 = emitLines 2
-               [ "threadgroup_barrier(mem_flags::mem_threadgroup);"
-               , "threadgroup " ++ ts.inTy ++ "* curA = smem.ab.a[0]; threadgroup " ++ ts.inTy ++ "* curB = smem.ab.b[0];"
-               , "#endif"
-               , "#if !IDR_SCALAR"
-               , "#if IDR_UNROLL > 1"
-               , "#pragma unroll"
-               , "#endif"
-               , "for (uint kk = 0u; kk < BK; kk += 8u) {"
-               , "  for (uint mi = 0u; mi < TM; ++mi) {"
-               , "    const uint rA = sg_r + mi * 8u, cBA = (IDR_SWIZZLE && rowBA >= 64u) ? cute_swizzle_col(rA, kk * uint(sizeof(" ++ ts.inTy ++ ")), rowBA, true, uint(sizeof(" ++ ts.inTy ++ "))) : (kk * uint(sizeof(" ++ ts.inTy ++ ")));"
-               , "    simdgroup_load(mA[mi], (threadgroup " ++ ts.inTy ++ "*)((threadgroup uchar*)curA + rA * rowBA + cBA), ldA);"
-               , "  }"
-               , "  for (uint ni = 0u; ni < TN; ++ni) {"
-               , "    const uint cB = sg_c + ni * 8u, cBB = (IDR_SWIZZLE && rowBB >= 64u) ? cute_swizzle_col(kk, cB * uint(sizeof(" ++ ts.inTy ++ ")), rowBB, true, uint(sizeof(" ++ ts.inTy ++ "))) : (cB * uint(sizeof(" ++ ts.inTy ++ ")));"
-               , "    simdgroup_load(mB[ni], (threadgroup " ++ ts.inTy ++ "*)((threadgroup uchar*)curB + kk * rowBB + cBB), ldB);"
-               , "  }"
-               , "  for (uint mi = 0u; mi < TM; ++mi) for (uint ni = 0u; ni < TN; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], mA[mi], mB[ni], acc[mi][ni]); }"
-               , "#else"
-               , "for (uint i = 0u, e = tid; e < BM * BN; ++i, e += ntid) { const uint r = e / BN, c = e % BN; " ++ ts.accTy ++ " v = sAcc[i];"
-               , "#if IDR_UNROLL > 1"
-               , "#pragma unroll"
-               , "#endif"
-               , "  for (uint k = 0u; k < BK; ++k) {"
-               , "    const uint cBA = (IDR_SWIZZLE && rowBA >= 64u) ? cute_swizzle_col(r, k * uint(sizeof(" ++ ts.inTy ++ ")), rowBA, false, uint(sizeof(" ++ ts.inTy ++ "))) : (k * uint(sizeof(" ++ ts.inTy ++ ")));"
-               , "    const uint cBB = (IDR_SWIZZLE && rowBB >= 64u) ? cute_swizzle_col(k, c * uint(sizeof(" ++ ts.inTy ++ ")), rowBB, false, uint(sizeof(" ++ ts.inTy ++ "))) : (c * uint(sizeof(" ++ ts.inTy ++ ")));"
-               , "    const " ++ ts.accTy ++ " av = " ++ ts.accTy ++ "(*((threadgroup " ++ ts.inTy ++ "*)((threadgroup uchar*)curA + r * rowBA + cBA)));"
-               , "    const " ++ ts.accTy ++ " bv = " ++ ts.accTy ++ "(*((threadgroup " ++ ts.inTy ++ "*)((threadgroup uchar*)curB + k * rowBB + cBB)));"
-               , "    v = fma(av, bv, v); }"
-               , "  sAcc[i] = v; }"
-               , "#endif"
-               , "#if IDR_PINGPONG"
-               , "cur ^= 1u;"
-               , "#endif"
-               , "threadgroup_barrier(mem_flags::mem_threadgroup); }"
-               , "#endif"
-               , "#if !IDR_SCALAR"
-               ] st12
-      st14 = if directOut then
-               emitLines 1
-                 [ "if (row_base + BM <= dim_m && col_base + BN <= dim_n) {"
-                 , "  for (uint mi = 0u; mi < TM; ++mi) for (uint ni = 0u; ni < TN; ++ni) simdgroup_store(acc[mi][ni], "
-                   ++ pC.name ++ " + ulong(row_base + sg_r + mi * 8u) * dim_n + col_base + sg_c + ni * 8u, dim_n);"
-                 , "  return; }"
-                 , "#if !IDR_DIRECT"
-                 ] st13
-             else st13
-      st15 = emitLines 1
-               [ "#if IDR_DIRECT"
-               , "threadgroup " ++ ts.accTy ++ " tileC[SGM * SGN * 96u]; threadgroup " ++ ts.accTy ++ "* sC = tileC + simd_id * 96u;"
-               , "#else"
-               , "threadgroup " ++ ts.accTy ++ "* sC = smem.c + simd_id * 96u;"
-               , "#endif"
-               , "for (uint mi = 0u; mi < TM; ++mi) for (uint ni = 0u; ni < TN; ++ni) {"
-               , "  simdgroup_store(acc[mi][ni], sC, 12ul); simdgroup_barrier(mem_flags::mem_threadgroup);"
-               , "  for (uint e = simd_lane; e < 64u; e += 32u) { const uint gr = row_base + sg_r + mi * 8u + (e >> 3u), gc = col_base + sg_c + ni * 8u + (e & 7u); if (gr < dim_m && gc < dim_n) {"
-               ] st14
+      st2  = foldl (\s, (nm, dv) => emitLines 0 ["#ifndef " ++ nm, "#define " ++ nm ++ " " ++ dv, "#endif"] s) st1 macros
+      st3  = emitSignature spec ig False st2
+      st3b = emitLines 1
+               [ "constexpr uint BM = IDR_BM, BN = IDR_BN, BK = IDR_BK, SGM = IDR_SG_M, SGN = IDR_SG_N, ntid = SGM * SGN * 32u;"
+               , "constexpr uint kPad = IDR_SWIZZLE ? 0u : IDR_PAD;"
+               , "constexpr uint ldA = BK + kPad, ldB = (BN == 8u && kPad == 8u) ? 12u : (BN + kPad);"
+               , "constexpr uint rowBA = ldA * uint(sizeof(" ++ ts.inTy ++ ")), rowBB = ldB * uint(sizeof(" ++ ts.inTy ++ "));"
+               , "constexpr uint kStages = IDR_PINGPONG ? 2u : 1u;"
+               , "const uint dim_m = " ++ eM ++ ", dim_n = " ++ eN ++ ", dim_k = " ++ eK ++ ";"
+               ] st3
+      st3c = emitTileCoords 1 raster "BM" "BN" st3b
+      st3d = emitLines 1
+               [ "if (row_base >= dim_m || col_base >= dim_n) { return; }"
+               , "const uint tid = simd_id * 32u + simd_lane;"
+               , "#if !IDR_SCALAR && IDR_DIRECT"
+               ] st3c
   in do
+    stD <- emitDirectWmmaBody ig spec m ts pA pB pC redTy emitStmtFn st3d
+    let st4 = emitLines 1
+                [ "#else"
+                , "threadgroup union { struct { " ++ ts.inTy ++ " a[kStages][BM * ldA]; " ++ ts.inTy ++ " b[kStages][BK * ldB]; } ab; " ++ ts.accTy ++ " c[SGM * SGN * 96u]; } smem;"
+                , "#if !IDR_SCALAR"
+                , "constexpr uint TM = (BM / SGM) / 8u, TN = (BN / SGN) / 8u;"
+                , "const uint sg_r = (simd_id / SGN) * (TM * 8u), sg_c = (simd_id % SGN) * (TN * 8u);"
+                , ts.matAcc ++ " acc[TM][TN]; " ++ ts.matIn ++ " mA[TM], mB[TN];"
+                , "#pragma clang loop unroll(full)"
+                , "for (uint mi = 0u; mi < TM; ++mi) {"
+                , "  #pragma clang loop unroll(full)"
+                , "  for (uint ni = 0u; ni < TN; ++ni) acc[mi][ni] = make_filled_simdgroup_matrix<" ++ ts.accTy ++ ", 8, 8>(" ++ ts.zeroAcc ++ ");"
+                , "}"
+                , "#else"
+                , "constexpr uint RT = (BM * BN + SGM * SGN * 32u - 1u) / (SGM * SGN * 32u);"
+                , ts.accTy ++ " sAcc[RT]; for (uint i = 0u; i < RT; ++i) sAcc[i] = " ++ ts.zeroAcc ++ ";"
+                , "#endif"
+                , "#if IDR_PINGPONG"
+                , "uint cur = 0u;"
+                , "if (0u < dim_k) {"
+                ] stD
+        -- Ping-pong prologue: prefetch kb = 0 into stage 0
+        st5 = emitTileLoad 2 ts "smem.ab.a[0]" pA.name "BM" "BK" "ldA" "row_base" "dim_m" "0u" "dim_k" "dim_k" st4
+        st6 = emitTileLoad 2 ts "smem.ab.b[0]" pB.name "BK" "BN" "ldB" "0u" "dim_k" "col_base" "dim_n" "dim_n" st5
+        st7 = emitLines 1
+                [ "} threadgroup_barrier(mem_flags::mem_threadgroup);"
+                , "for (uint kb = 0u; kb < dim_k; kb += BK) {"
+                , "  const uint nxt = cur ^ 1u, nxt_kb = kb + BK;"
+                , "  if (nxt_kb < dim_k) {"
+                ] st6
+        st8 = emitTileLoad 2 ts "smem.ab.a[nxt]" pA.name "BM" "BK" "ldA" "row_base" "dim_m" "nxt_kb" "dim_k" "dim_k" st7
+        st9 = emitTileLoad 2 ts "smem.ab.b[nxt]" pB.name "BK" "BN" "ldB" "nxt_kb" "dim_k" "col_base" "dim_n" "dim_n" st8
+        st10 = emitLines 1
+                 [ "  }"
+                 , "  threadgroup " ++ ts.inTy ++ "* curA = smem.ab.a[cur]; threadgroup " ++ ts.inTy ++ "* curB = smem.ab.b[cur];"
+                 , "#else"
+                 , "for (uint kb = 0u; kb < dim_k; kb += BK) {"
+                 ] st9
+        st11 = emitTileLoad 2 ts "smem.ab.a[0]" pA.name "BM" "BK" "ldA" "row_base" "dim_m" "kb" "dim_k" "dim_k" st10
+        st12 = emitTileLoad 2 ts "smem.ab.b[0]" pB.name "BK" "BN" "ldB" "kb" "dim_k" "col_base" "dim_n" "dim_n" st11
+        st13 = emitLines 2
+                 [ "threadgroup_barrier(mem_flags::mem_threadgroup);"
+                 , "threadgroup " ++ ts.inTy ++ "* curA = smem.ab.a[0]; threadgroup " ++ ts.inTy ++ "* curB = smem.ab.b[0];"
+                 , "#endif"
+                 , "#if !IDR_SCALAR"
+                 , "#if IDR_UNROLL > 1"
+                 , "#pragma clang loop unroll(full)"
+                 , "#endif"
+                 , "for (uint kk = 0u; kk < BK; kk += 8u) {"
+                 , "  #pragma clang loop unroll(full)"
+                 , "  for (uint mi = 0u; mi < TM; ++mi) {"
+                 , "    const uint rA = sg_r + mi * 8u, cBA = (IDR_SWIZZLE && rowBA >= 64u) ? cute_swizzle_col(rA, kk * uint(sizeof(" ++ ts.inTy ++ ")), rowBA, true, uint(sizeof(" ++ ts.inTy ++ "))) : (kk * uint(sizeof(" ++ ts.inTy ++ ")));"
+                 , "    simdgroup_load(mA[mi], (threadgroup " ++ ts.inTy ++ "*)((threadgroup uchar*)curA + rA * rowBA + cBA), ldA);"
+                 , "  }"
+                 , "  #pragma clang loop unroll(full)"
+                 , "  for (uint ni = 0u; ni < TN; ++ni) {"
+                 , "    const uint cB = sg_c + ni * 8u, cBB = (IDR_SWIZZLE && rowBB >= 64u) ? cute_swizzle_col(kk, cB * uint(sizeof(" ++ ts.inTy ++ ")), rowBB, true, uint(sizeof(" ++ ts.inTy ++ "))) : (cB * uint(sizeof(" ++ ts.inTy ++ ")));"
+                 , "    simdgroup_load(mB[ni], (threadgroup " ++ ts.inTy ++ "*)((threadgroup uchar*)curB + kk * rowBB + cBB), ldB);"
+                 , "  }"
+                 , "  #pragma clang loop unroll(full)"
+                 , "  for (uint ni = 0u; ni < TN; ++ni) {"
+                 , "    #pragma clang loop unroll(full)"
+                 , "    for (uint mi = 0u; mi < TM; ++mi) simdgroup_multiply_accumulate(acc[mi][ni], mA[mi], mB[ni], acc[mi][ni]);"
+                 , "  }"
+                 , "}"
+                 , "#else"
+                 , "for (uint i = 0u, e = tid; e < BM * BN; ++i, e += ntid) { const uint r = e / BN, c = e % BN; " ++ ts.accTy ++ " v = sAcc[i];"
+                 , "#if IDR_UNROLL > 1"
+                 , "#pragma unroll"
+                 , "#endif"
+                 , "  for (uint k = 0u; k < BK; ++k) {"
+                 , "    const uint cBA = (IDR_SWIZZLE && rowBA >= 64u) ? cute_swizzle_col(r, k * uint(sizeof(" ++ ts.inTy ++ ")), rowBA, false, uint(sizeof(" ++ ts.inTy ++ "))) : (k * uint(sizeof(" ++ ts.inTy ++ ")));"
+                 , "    const uint cBB = (IDR_SWIZZLE && rowBB >= 64u) ? cute_swizzle_col(k, c * uint(sizeof(" ++ ts.inTy ++ ")), rowBB, false, uint(sizeof(" ++ ts.inTy ++ "))) : (c * uint(sizeof(" ++ ts.inTy ++ ")));"
+                 , "    const " ++ ts.accTy ++ " av = " ++ ts.accTy ++ "(*((threadgroup " ++ ts.inTy ++ "*)((threadgroup uchar*)curA + r * rowBA + cBA)));"
+                 , "    const " ++ ts.accTy ++ " bv = " ++ ts.accTy ++ "(*((threadgroup " ++ ts.inTy ++ "*)((threadgroup uchar*)curB + k * rowBB + cBB)));"
+                 , "    v = fma(av, bv, v); }"
+                 , "  sAcc[i] = v; }"
+                 , "#endif"
+                 , "#if IDR_PINGPONG"
+                 , "cur ^= 1u;"
+                 , "#endif"
+                 , "threadgroup_barrier(mem_flags::mem_threadgroup); }"
+                 , "#if !IDR_SCALAR"
+                 ] st12
+        st14 = if directOut then
+                 emitLines 1
+                   [ "if (row_base + BM <= dim_m && col_base + BN <= dim_n) {"
+                   , "  #pragma clang loop unroll(full)"
+                   , "  for (uint mi = 0u; mi < TM; ++mi) {"
+                   , "    #pragma clang loop unroll(full)"
+                   , "    for (uint ni = 0u; ni < TN; ++ni) simdgroup_store(acc[mi][ni], "
+                     ++ pC.name ++ " + ulong(row_base + sg_r + mi * 8u) * dim_n + col_base + sg_c + ni * 8u, dim_n);"
+                   , "  }"
+                   , "  return; }"
+                   ] st13
+               else st13
+        st15 = emitLines 1
+                 [ "threadgroup " ++ ts.accTy ++ "* sC = smem.c + simd_id * 96u;"
+                 , "#pragma clang loop unroll(full)"
+                 , "for (uint mi = 0u; mi < TM; ++mi) {"
+                 , "  #pragma clang loop unroll(full)"
+                 , "  for (uint ni = 0u; ni < TN; ++ni) {"
+                 , "    simdgroup_store(acc[mi][ni], sC, 12ul); simdgroup_barrier(mem_flags::mem_threadgroup);"
+                 , "    for (uint e = simd_lane; e < 64u; e += 32u) { const uint gr = row_base + sg_r + mi * 8u + (e >> 3u), gc = col_base + sg_c + ni * 8u + (e & 7u); if (gr < dim_m && gc < dim_n) {"
+                 ] st14
     st16 <- emitStoreEpi ig m pC ts.outTy redTy 4 "sC[(e >> 3u) * 12u + (e & 7u)]" emitStmtFn st15
     let st17 = emitLines 1
-                 ([ "  } } simdgroup_barrier(mem_flags::mem_threadgroup); }" ]
-                  ++ (if directOut then ["#endif"] else [])
-                  ++ [ "#else"
-                     , "for (uint i = 0u, e = tid; e < BM * BN; ++i, e += ntid) { const uint gr = row_base + (e / BN), gc = col_base + (e % BN); if (gr < dim_m && gc < dim_n) {" ]) st16
+                 [ "  } } simdgroup_barrier(mem_flags::mem_threadgroup); } }"
+                 , "#else"
+                 , "for (uint i = 0u, e = tid; e < BM * BN; ++i, e += ntid) { const uint gr = row_base + (e / BN), gc = col_base + (e % BN); if (gr < dim_m && gc < dim_n) {" ] st16
     st18 <- emitStoreEpi ig m pC ts.outTy redTy 3 "sAcc[i]" emitStmtFn st17
-    Right (emitLines 0 ["  } }", "#endif", "}"] st18)
+    Right (emitLines 0 ["  } }", "#endif", "#endif", "}"] st18)
 
 public export
 tryEmitTensorMmaKernel : MetalEmitConfig -> GpuKernelSpec -> IndexedGraph ->
@@ -389,6 +556,6 @@ tryEmitTensorMmaKernel cfg spec ig emitStmtFn st0 =
   case matchMmaKernel spec ig of
     Nothing => Nothing
     Just m  =>
-      Just $ case cfg.mmaMode of
-        ModeMetal4CoopTensor => emitMetal4CoopTensorMma cfg spec ig m emitStmtFn st0
-        ModeSimdgroupMatrix  => emitSimdgroupMma cfg spec ig m emitStmtFn st0
+      Just $ case cfg.mmaPlan of
+        PlanMetal4Coop raster    => emitMetal4CoopTensorMma cfg raster spec ig m emitStmtFn st0
+        PlanSimdgroup stg raster => emitSimdgroupMma cfg stg raster spec ig m emitStmtFn st0
