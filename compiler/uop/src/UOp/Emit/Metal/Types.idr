@@ -1,0 +1,281 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+||| Apple Metal Shading Language (MSL 3.2 / 4.0) type descriptors, reduction
+||| identities, literal formatting, emitter configuration (`GpuMetalM2` vs
+||| `GpuMetalM6` + `ModeMetal4CoopTensor`), and pure `MetalState` builder.
+module UOp.Emit.Metal.Types
+
+import Data.Bits
+import Data.List
+import Data.Maybe
+import Data.SortedMap as SM
+import Data.SortedSet as SS
+import Data.String
+import UOp.Arena
+import UOp.Bits
+import UOp.Emit.GpuCommon
+import UOp.ExtSym
+import UOp.Op
+import UOp.Typed
+import UOp.Types
+
+%default total
+
+-- 1. Metal Scalar Type Info, Identities, and SIMDgroup Combinators
+
+public export
+record MslTyInfo where
+  constructor MkMslTyInfo
+  name                  : String
+  zeroLit               : String
+  bitWidth              : Nat
+  isFloat               : Bool
+  isInt                 : Bool
+  isSigned              : Bool
+  supportsSimdIntrinsic : Bool
+
+public export
+mslTyInfo : Ty -> MslTyInfo
+mslTyInfo TBool              = MkMslTyInfo "bool"   "false"        8  False False False False
+mslTyInfo TF16               = MkMslTyInfo "half"   "half(0.0h)"   16 True  False True  True
+mslTyInfo TBF16              = MkMslTyInfo "bfloat" "bfloat(0.0f)" 16 True  False True  False
+mslTyInfo TF32               = MkMslTyInfo "float"  "0.0f"         32 True  False True  True
+mslTyInfo TF64               = MkMslTyInfo "float"  "0.0f"         32 True  False True  True
+mslTyInfo (TInt W8  Unsigned) = MkMslTyInfo "uchar"  "uchar(0)"    8  False True  False True
+mslTyInfo (TInt W8  Signed)   = MkMslTyInfo "char"   "char(0)"     8  False True  True  True
+mslTyInfo (TInt W16 Unsigned) = MkMslTyInfo "ushort" "ushort(0)"   16 False True  False True
+mslTyInfo (TInt W16 Signed)   = MkMslTyInfo "short"  "short(0)"    16 False True  True  True
+mslTyInfo (TInt W32 Unsigned) = MkMslTyInfo "uint"   "0u"          32 False True  False True
+mslTyInfo (TInt W32 Signed)   = MkMslTyInfo "int"    "0"           32 False True  True  True
+mslTyInfo (TInt W64 Unsigned) = MkMslTyInfo "ulong"  "0ul"         64 False True  False False
+mslTyInfo (TInt W64 Signed)   = MkMslTyInfo "long"   "0l"          64 False True  True  False
+mslTyInfo (TArray _ el)      = mslTyInfo el
+mslTyInfo (TLArray _ el)     = mslTyInfo el
+mslTyInfo _                  = MkMslTyInfo "uint"   "0u"           32 False True  False True
+
+public export
+mslIdentity : AcOp -> Ty -> String
+mslIdentity ac t =
+  let i = mslTyInfo t
+      nm = i.name
+  in case ac of
+       AcMul => nm ++ (if i.isFloat then "(1.0f)" else "(1)")
+       AcAnd => if i.isInt then "~" ++ nm ++ "(0)" else i.zeroLit
+       AcMin =>
+         if i.isFloat then nm ++ "(INFINITY)"
+         else if not i.isSigned then "~" ++ nm ++ "(0)"
+         else case i.bitWidth of
+                8  => "char(127)"
+                16 => "short(32767)"
+                32 => "2147483647"
+                _  => "9223372036854775807l"
+       AcMax =>
+         if i.isFloat then nm ++ "(-INFINITY)"
+         else if not i.isSigned then i.zeroLit
+         else case i.bitWidth of
+                8  => "char(-128)"
+                16 => "short(-32768)"
+                32 => "(-2147483647 - 1)"
+                _  => "(-9223372036854775807l - 1l)"
+       _ => i.zeroLit
+
+public export
+mslCombine : AcOp -> String -> String -> String
+mslCombine AcAdd a b = "(" ++ a ++ " + " ++ b ++ ")"
+mslCombine AcMul a b = "(" ++ a ++ " * " ++ b ++ ")"
+mslCombine AcMin a b = "min(" ++ a ++ ", " ++ b ++ ")"
+mslCombine AcMax a b = "max(" ++ a ++ ", " ++ b ++ ")"
+mslCombine AcAnd a b = "(" ++ a ++ " & " ++ b ++ ")"
+mslCombine AcOr  a b = "(" ++ a ++ " | " ++ b ++ ")"
+mslCombine AcXor a b = "(" ++ a ++ " ^ " ++ b ++ ")"
+
+public export
+mslSimdFn : AcOp -> String
+mslSimdFn AcAdd = "simd_sum"
+mslSimdFn AcMul = "simd_product"
+mslSimdFn AcMin = "simd_min"
+mslSimdFn AcMax = "simd_max"
+mslSimdFn AcAnd = "simd_and"
+mslSimdFn AcOr  = "simd_or"
+mslSimdFn AcXor = "simd_xor"
+
+public export
+formatConstLit : ConstVal -> Ty -> String
+formatConstLit (CBool True)  _  = "true"
+formatConstLit (CBool False) _  = "false"
+formatConstLit (CF64 bits)   ty = formatMslFloatBits bits (mslTyInfo ty).name ty
+formatConstLit (CBits w s raw) ty =
+  let i = mslTyInfo ty
+  in if i.isSigned then
+       let v = interpBits w Signed raw
+       in case i.bitWidth of
+            64 => if v == (-9223372036854775808) then "(-9223372036854775807l - 1l)" else show v ++ "l"
+            32 => if v == (-2147483648) then "(-2147483647 - 1)" else show v
+            _  => i.name ++ "(" ++ show v ++ ")"
+     else
+       let uv = interpBits w Unsigned raw
+       in case i.bitWidth of
+            64 => show uv ++ "ul"
+            32 => show uv ++ "u"
+            _  => i.name ++ "(" ++ show uv ++ "u)"
+formatConstLit _ _ = "0u"
+
+public export
+fnUsesF64 : FnGraph -> Bool
+fnUsesF64 fg =
+  fg.retTy == TF64
+  || any (\(t, _) => t == TF64 || arrayElemTy t == TF64) fg.params
+  || any (\n => n.ty == TF64) fg.nodes
+
+-- 2. Metal Emitter Configuration & Pure State
+
+public export
+record MetalEmitConfig where
+  constructor MkMetalEmitConfig
+  tier          : MetalTier
+  mmaMode       : MetalMmaMode
+  emitResidency : Bool
+  tileOverride  : Maybe GpuTileConfig
+
+public export
+defaultMetalM2Config : MetalEmitConfig
+defaultMetalM2Config = MkMetalEmitConfig GpuMetalM2 ModeSimdgroupMatrix False Nothing
+
+public export
+defaultMetalM6Config : MetalEmitConfig
+defaultMetalM6Config = MkMetalEmitConfig GpuMetalM6 ModeSimdgroupMatrix True Nothing
+
+public export
+metal4CoopTensorConfig : MetalEmitConfig
+metal4CoopTensorConfig = MkMetalEmitConfig GpuMetalM6 ModeMetal4CoopTensor True Nothing
+
+public export
+record MetalState where
+  constructor MkMetalState
+  linesRev      : List String
+  varMap        : SM.SortedMap UOpId String
+  emitted       : SS.SortedSet UOpId
+  views         : SM.SortedMap UOpId ArrayViewInfo
+  pendingJoins  : List RegionId
+  globalAxisIdx : Nat
+  localAxisIdx  : Nat
+
+public export
+initMetalState : MetalState
+initMetalState = MkMetalState [] SM.empty SS.empty SM.empty [] 0 0
+
+public export
+indentStr : Nat -> String
+indentStr Z     = ""
+indentStr (S k) = "  " ++ indentStr k
+
+public export
+emitLine : Nat -> String -> MetalState -> MetalState
+emitLine ind txt st = { linesRev := (indentStr ind ++ txt) :: st.linesRev } st
+
+public export
+emitLines : Nat -> List String -> MetalState -> MetalState
+emitLines ind ls st = foldl (\s, l => emitLine ind l s) st ls
+
+public export
+bindVar : UOpId -> String -> MetalState -> MetalState
+bindVar u nm st =
+  { varMap  := SM.insert u nm st.varMap
+  , emitted := SS.insert u st.emitted } st
+
+public export
+unmarkEmitted : List UOpId -> MetalState -> MetalState
+unmarkEmitted us st =
+  { emitted := foldl (\s, u => SS.delete u s) st.emitted us } st
+
+public export
+nameOf : MetalState -> UOpId -> String
+nameOf st u = fromMaybe ("v" ++ show u) (SM.lookup u st.varMap)
+
+public export
+isEmitted : MetalState -> UOpId -> Bool
+isEmitted st u = SS.contains u st.emitted
+
+public export
+finishMetalLines : MetalState -> String
+finishMetalLines st = fastUnlines (reverse st.linesRev)
+
+-- 3. Kernel Signature, Hoisted Threadgroup Allocations, and Parameter Binding
+
+formatCommaArgs : List String -> List String
+formatCommaArgs []        = []
+formatCommaArgs [a]       = ["    " ++ a ++ ") {"]
+formatCommaArgs (a :: as) = ("    " ++ a ++ ",") :: formatCommaArgs as
+
+public export
+emitSignature : GpuKernelSpec -> IndexedGraph -> Bool -> MetalState -> MetalState
+emitSignature spec ig includeGridSize st0 =
+  let st1 = if fnUsesF64 spec.body
+              then emitLine 0 "// Note: Metal GPUs have no hardware fp64; f64 lowers to float." st0
+              else st0
+      st2 = emitLine 0 ("kernel void " ++ spec.name ++ "(") st1
+      (pArgs, nextSlot) = mkParamArgs 0 spec.params
+      impArgs = if ig.hasImplicitOut
+                  then ["device " ++ (mslTyInfo spec.body.retTy).name
+                        ++ "* out_result [[buffer(" ++ show nextSlot ++ ")]]"]
+                  else []
+      sfx = if ig.use2D then "2" else ""
+      baseCoords : List (String, String) =
+        [ ("gid", "thread_position_in_grid")
+        , ("lid", "thread_position_in_threadgroup")
+        , ("tgid", "threadgroup_position_in_grid")
+        , ("tg_size", "threads_per_threadgroup")
+        ]
+      coords = if includeGridSize
+                 then baseCoords ++ [("grid_size", "threads_per_grid")]
+                 else baseCoords
+      cArgs = map (\(nm, attr) => "uint" ++ sfx ++ " " ++ nm ++ sfx ++ " [[" ++ attr ++ "]]") coords
+      sgArgs = [ "uint simd_lane [[thread_index_in_simdgroup]]"
+               , "uint simd_id [[simdgroup_index_in_threadgroup]]" ]
+      allArgs = pArgs ++ impArgs ++ cArgs ++ sgArgs
+  in emitLines 0 (formatCommaArgs allArgs) st2
+  where
+    mkParamArgs : Nat -> List GpuKernelParam -> (List String, Nat)
+    mkParamArgs idx [] = ([], idx)
+    mkParamArgs idx (p :: ps) =
+      let isBuf = isArrayTy p.ty
+          qual  = if isBuf then (if p.access == ParamReadWrite then "device " else "device const ") else "constant "
+          ptrS  = if isBuf then "* " else "& "
+          arg   = qual ++ (mslTyInfo p.ty).name ++ ptrS ++ p.name ++ " [[buffer(" ++ show idx ++ ")]]"
+          (rest, endI) = mkParamArgs (S idx) ps
+      in (arg :: rest, endI)
+
+public export
+emitHoistedLocalAllocs : FnGraph -> IndexedGraph -> MetalState -> MetalState
+emitHoistedLocalAllocs fg ig st0 = foldl step st0 fg.nodes
+  where
+    step : MetalState -> UOpNode -> MetalState
+    step st nd =
+      if nd.op == OpAlloc && nd.arg == ArgAlloc AllocLocal then
+        let cnt : Integer = case nd.src of
+              (e :: _) => case constInt64M ig e of
+                            Just v => if v > 0 then v else 256
+                            Nothing => 256
+              [] => 256
+            sn = "s" ++ show nd.nodeId
+            st1 = emitLine 1 ("threadgroup " ++ (mslTyInfo nd.ty).name ++ " " ++ sn ++ "[" ++ show cnt ++ "];") st
+        in bindVar nd.nodeId sn st1
+      else st
+
+public export
+bindRootParams : GpuKernelSpec -> IndexedGraph -> MetalState -> MetalState
+bindRootParams spec ig st0 =
+  case findRgnM ig spec.body.root of
+    Nothing => st0
+    Just rr => foldl step st0 rr.params
+  where
+    step : MetalState -> UOpId -> MetalState
+    step st pid =
+      case findNodeM ig pid of
+        Just pn => case pn.arg of
+          ArgParamSlot sl _ =>
+            case listNth sl spec.params of
+              Just p  => bindVar pid p.name st
+              Nothing => st
+          _ => st
+        Nothing => st
