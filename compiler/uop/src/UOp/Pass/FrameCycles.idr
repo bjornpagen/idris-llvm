@@ -1,13 +1,15 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Interprocedural call-graph SCC detection for non-tail recursive call cycles,
-||| thin sentinel-frame entry wrappers, return dispatchers (`__idr_ret_s<N>_r<M>`)
-||| with pure-continuation inlining, and cyclic SCC orchestration.
+||| Interprocedural call-graph Tarjan SCC detection for non-tail recursive call
+||| cycles, thin sentinel-frame entry wrappers, return dispatchers
+||| (`__idr_ret_s<N>_r<M>`) with pure-continuation inlining, and cyclic SCC
+||| orchestration in flat O(1) `Linear.ST` (`STTables`).
 module UOp.Pass.FrameCycles
 
 import Data.Bits
 import Data.List
 import Data.Maybe
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -16,10 +18,11 @@ import UOp.Typed
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.Layout
+import UOp.Pass.STTables
 import UOp.Pass.TailLoop
-import UOp.Pass.Rangeify
 import public UOp.Pass.FrameTransform
 
+%hide Prelude.(>>)
 %default total
 
 -- Frame-cycle planning statistics
@@ -49,404 +52,429 @@ zeroFrameStats = MkFrameStats 0 0
 retDispName : Nat -> Nat -> String
 retDispName sccId rtIdx = "__idr_ret_s" ++ show sccId ++ "_r" ++ show rtIdx
 
-lookupTyIdx : Ty -> Nat -> List Ty -> Maybe Nat
-lookupTyIdx _ _ [] = Nothing
-lookupTyIdx t idx (x :: xs) = if t == x then Just idx else lookupTyIdx t (S idx) xs
-
-addRetTy : Ty -> List Ty -> (String, Nat, List Ty)
-addRetTy t rts =
-  case lookupTyIdx t 0 rts of
-    Just idx => ("", idx, rts)
-    Nothing  => ("", length rts, rts ++ [t])
-
-findFnIdxByName : String -> Nat -> List FnGraph -> Maybe Nat
-findFnIdxByName _ _ [] = Nothing
-findFnIdxByName nm idx (f :: fs) = if f.fnName == nm then Just idx else findFnIdxByName nm (S idx) fs
-
-fnAt : Nat -> List FnGraph -> Maybe FnGraph
-fnAt _ [] = Nothing
-fnAt Z (f :: _) = Just f
-fnAt (S k) (_ :: fs) = fnAt k fs
-
-setFnAt : Nat -> FnGraph -> List FnGraph -> List FnGraph
-setFnAt _ _ [] = []
-setFnAt Z f (_ :: fs) = f :: fs
-setFnAt (S k) f (x :: fs) = x :: setFnAt k f fs
-
-findFnByName : String -> List FnGraph -> Maybe FnGraph
-findFnByName _ [] = Nothing
-findFnByName nm (f :: fs) = if f.fnName == nm then Just f else findFnByName nm fs
+ensureRetTyST : STVec s Ty -> Ty -> ST s Nat
+ensureRetTyST vec ty = do
+  n <- lenSTVec vec
+  foundRef <- newSTRef (the (Maybe Nat) Nothing)
+  forRangeST 0 n (\i => do
+    cur <- readSTRef foundRef
+    whenST (isNothing cur) $ do
+      mt <- readSTVec vec i
+      whenJustST mt (\t => whenST (t == ty) (writeSTRef foundRef (Just i))))
+  mHit <- readSTRef foundRef
+  case mHit of
+    Just idx => pure idx
+    Nothing  => pushSTVec vec ty
 
 -- 1. Entry wrapper: pushes sentinel frame (tag=0), calls `__fr`, loads return slot, pops sentinel
 
-buildEntryWrapper : SccMember -> LayoutTable -> FnGraph
-buildEntryWrapper m layouts =
-  let w0 = makeFrameFn m.origName m.origRetTy
-      (initArg, w1) = case m.loopInit of
-                        Nothing => ([], w0)
-                        Just (iTy, iCv) =>
-                          let (ic, w') = appendFreshNode OpConst 0 iTy 0 [] (ArgConst iCv) w0
-                          in ([ic], w')
-      (paramIds, w2) = addOrigParams m.origParams w1 []
-      pIds      = initArg ++ paramIds
-      retSz     = layoutTySize layouts m.origRetTy
-      slotBytes = if retSz > 0 then alignUpWord (max retSz kWordBytes) else 0
-      sentBytes = slotBytes + kWordBytes
-      (sfp, w3) = emitFrameOp 0 (TInt W64 Signed) FramePush sentBytes [] True w2
-      (c0,  w4) = emitConstI64 0 0 w3
-      (_,   w5) = emitFrameOp 0 TUnit FrameFieldStore slotBytes [sfp, c0] True w4
-      (callId, w6) = appendFreshNode OpCall nfFrameStack TUnit 0 pIds (ArgCall 0 m.frName) w5
-      w7 = case lookupRegion 0 w6.regions of
-             Just r0 => updateRegionT ({ stmts := r0.stmts ++ [callId] } r0) w6
-             Nothing => w6
-      (retVal, w8) = if retSz > 0
-                       then emitFrameOp 0 m.origRetTy FrameFieldLoad 0 [sfp] True w7
-                       else case m.origRetTy of
-                         TSum sid => appendFreshNode OpConst 0 m.origRetTy 0 [] (ArgConst (CAtom sid 0)) w7
-                         _        => emitConstUnit 0 w7
-      (_, w9) = emitFrameOp 0 TUnit FramePop sentBytes [] True w8
-      (retId, w10) = appendFreshNode OpReturn 0 TUnit 0 [retVal] ArgNone w9
-  in case lookupRegion 0 w10.regions of
-       Just r0 => updateRegionT ({ term := retId } r0) w10
-       Nothing => w10
-  where
-    addOrigParams : List (Ty, OwnershipMode) -> FnGraph -> List UOpId -> (List UOpId, FnGraph)
-    addOrigParams [] f acc = (reverse acc, f)
-    addOrigParams ((ty, mode) :: ps) f acc =
-      let (pid, f1) = addFrameFnParam ty mode f
-      in addOrigParams ps f1 (pid :: acc)
+buildEntryWrapperST : SccMember -> LayoutTable -> ST s FnGraph
+buildEntryWrapperST m layouts = do
+  arena <- newEmptyFnArenaST m.origName m.origRetTy (length m.origParams + 12) 2
+  initArg <- case m.loopInit of
+    Nothing => pure (the (List UOpId) [])
+    Just (iTy, iCv) => do
+      ic <- appendFreshNodeST arena OpConst 0 iTy 0 [] (ArgConst iCv)
+      pure [ic]
+  paramIdsVec <- newSTVec (max 4 (length m.origParams))
+  forEachST m.origParams (\(ty, mode) => do
+    pid <- addFrameFnParamST arena ty mode
+    _ <- pushSTVec paramIdsVec pid
+    pure ())
+  paramIds <- toListSTVec paramIdsVec
+  let pIds      = initArg ++ paramIds
+  let retSz     = layoutTySize layouts m.origRetTy
+  let slotBytes = if retSz > 0 then alignUpWord (max retSz kWordBytes) else 0
+  let sentBytes = slotBytes + kWordBytes
+  sfp <- emitFrameOpST arena 0 (TInt W64 Signed) FramePush sentBytes [] True
+  c0  <- emitConstI64ST arena 0 0
+  _   <- emitFrameOpST arena 0 TUnit FrameFieldStore slotBytes [sfp, c0] True
+  callId <- appendFreshNodeST arena OpCall nfFrameStack TUnit 0 pIds (ArgCall 0 m.frName)
+  mR0a <- lookupRegionST arena 0
+  whenJustST mR0a (\r0 => putRegionST arena ({ stmts := r0.stmts ++ [callId] } r0))
+  retVal <- ifST (retSz > 0)
+              (emitFrameOpST arena 0 m.origRetTy FrameFieldLoad 0 [sfp] True)
+              (case m.origRetTy of
+                 TSum sid => appendFreshNodeST arena OpConst 0 m.origRetTy 0 [] (ArgConst (CAtom sid 0))
+                 _        => emitConstUnitST arena 0)
+  _     <- emitFrameOpST arena 0 TUnit FramePop sentBytes [] True
+  retId <- appendFreshNodeST arena OpReturn 0 TUnit 0 [retVal] ArgNone
+  mR0b  <- lookupRegionST arena 0
+  whenJustST mR0b (\r0 => putRegionST arena ({ term := retId } r0))
+  freezeFnArenaST arena
 
 -- 2. Pure single-region continuation inlining directly into return dispatcher switch arm
 
-tryInlinePureCont : RegionId -> List UOpId -> FnGraph -> FnGraph -> Maybe FnGraph
-tryInlinePureCont rArm contArgs cfg dfg0 =
+tryInlinePureContST : RegionId -> List UOpId -> FnGraph -> STFnArena s -> ST s Bool
+tryInlinePureContST rArm contArgs cfg dfgArena =
   case cfg.regions of
     [r0] =>
-      if not (isNil r0.stmts) || length r0.params /= length contArgs then Nothing
-      else case lookupNode r0.term cfg.nodes of
-        Nothing => Nothing
-        Just ct =>
-          if ct.op /= OpTailCall then Nothing
-          else
-            let allPure = all (\nd => nd.nodeId == ct.nodeId || nd.op == OpParam || opRole nd.op == RolePure) cfg.nodes
-            in if not allPure then Nothing
-               else
-                 let initMap = zip r0.params contArgs
-                     startLen = length dfg0.nodes
-                     (dfg1, nmap) = cloneNonParams cfg.nodes dfg0 initMap
-                     dfg2 = patchNodes startLen nmap dfg1
-                     newTerm = fromMaybe ct.nodeId (lookupNM ct.nodeId nmap)
-                 in case lookupRegion rArm dfg2.regions of
-                      Just armRn => Just (updateRegionT ({ term := newTerm } armRn) dfg2)
-                      Nothing    => Nothing
-    _ => Nothing
-  where
-    lookupNM : UOpId -> List (UOpId, UOpId) -> Maybe UOpId
-    lookupNM _ [] = Nothing
-    lookupNM u ((k, v) :: rest) = if u == k then Just v else lookupNM u rest
-
-    cloneNonParams : List UOpNode -> FnGraph -> List (UOpId, UOpId) -> (FnGraph, List (UOpId, UOpId))
-    cloneNonParams [] f nm = (f, nm)
-    cloneNonParams (nd :: rest) f nm =
-      if nd.op == OpParam then cloneNonParams rest f nm
-      else let (nid, f1) = appendFreshNode nd.op nd.flags nd.ty rArm nd.src nd.arg f
-           in cloneNonParams rest f1 ((nd.nodeId, nid) :: nm)
-
-    patchNodes : Nat -> List (UOpId, UOpId) -> FnGraph -> FnGraph
-    patchNodes startIdx nm f = { nodes := go 0 f.nodes } f
-      where
-        go : Nat -> List UOpNode -> List UOpNode
-        go _ [] = []
-        go idx (nd :: rest) =
-          let nd1 = if idx < startIdx then nd
-                    else { src := map (\s => fromMaybe s (lookupNM s nm)) nd.src } nd
-          in nd1 :: go (S idx) rest
+      ifST (not (isNil r0.stmts) || length r0.params /= length contArgs) (pure False) $
+        case lookupNode r0.term cfg.nodes of
+          Nothing => pure False
+          Just ct =>
+            let allPure = ct.op == OpTailCall &&
+                  all (\nd => nd.nodeId == ct.nodeId || nd.op == OpParam || opRole nd.op == RolePure) cfg.nodes
+            in ifST (not allPure) (pure False) $ do
+                 let nCap = max 4 (nextNodeIdT cfg)
+                 nodeMap   <- newSTNatMap nCap
+                 clonedIds <- newSTVec (max 4 (length cfg.nodes))
+                 forEachST (zip r0.params contArgs) (\(p, a) => insertNatMap nodeMap p a)
+                 forEachST cfg.nodes (\nd =>
+                   unlessST (nd.op == OpParam) $ do
+                     nid <- appendFreshNodeST dfgArena nd.op nd.flags nd.ty rArm nd.src nd.arg
+                     insertNatMap nodeMap nd.nodeId nid
+                     _ <- pushSTVec clonedIds nid
+                     pure ())
+                 cLen <- lenSTVec clonedIds
+                 forRangeST 0 cLen (\i => do
+                   mNid <- readSTVec clonedIds i
+                   whenJustST mNid (\nid => do
+                     mNd <- lookupNodeST dfgArena nid
+                     whenJustST mNd (\nd => do
+                       src' <- mapListST (\u => lookupNatMapOr nodeMap u u) nd.src
+                       putNodeST dfgArena ({ src := src' } nd))))
+                 newTerm <- lookupNatMapOr nodeMap ct.nodeId ct.nodeId
+                 mArm <- lookupRegionST dfgArena rArm
+                 case mArm of
+                   Nothing => pure False
+                   Just armRn => do
+                     putRegionST dfgArena ({ term := newTerm } armRn)
+                     pure True
+    _ => pure False
 
 -- 3. Return dispatcher `__idr_ret_s<sccId>_r<rtIdx>(vVal : Owned retTy) -> Unit`
 
-buildRetDispatcher : Nat -> Nat -> Ty -> List FnGraph -> List ContRec -> LayoutTable ->
-                     (FnGraph, List String)
-buildRetDispatcher sccId rtIdx retTy allFns conts layouts =
-  let dfg0 = makeFrameFn (retDispName sccId rtIdx) TUnit
-      (vVal, dfg1) = addFrameFnParam retTy Owned dfg0
-      (topId, dfg2) = emitFrameOp 0 (TInt W64 Signed) FrameTop 0 [] True dfg1
-      (tagPtr, dfg3) = emitSubI64 0 topId kWordBytes dfg2
-      (tagId, dfg4) = emitFrameOp 0 (TInt W64 Signed) FrameFieldLoad 0 [tagPtr] True dfg3
-      -- Arm 0: external caller sentinel frame
-      (rSent, dfg5) = allocArm dfg4
-      retSz = layoutTySize layouts retTy
-      dfg6 = if retSz > 0
-               then let sentBytes = alignUpWord (max retSz kWordBytes) + kWordBytes
-                        (retSlotPtr, f1) = emitSubI64 rSent topId sentBytes dfg5
-                    in Builtin.snd (emitFrameOp rSent TUnit FrameFieldStore 0 [retSlotPtr, vVal] True f1)
-               else dfg5
-      (uConst, dfg7) = emitConstUnit rSent dfg6
-      (sentRet, dfg8) = appendFreshNode OpReturn 0 TUnit rSent [uConst] ArgNone dfg7
-      dfg9 = case lookupRegion rSent dfg8.regions of
-               Just rs => updateRegionT ({ term := sentRet } rs) dfg8
-               Nothing => dfg8
-      -- Continuation arms
-      (dfg10, contArms, inlinedNames) = addContArms conts topId vVal dfg9 [] []
-      -- Default arm: trusted unreachable
-      (rDef, dfg11) = allocArm dfg10
-      (unrId, dfg12) = appendFreshNode OpUnreachable 0 TUnit rDef [] (ArgUnreachable True) dfg11
-      dfg13 = case lookupRegion rDef dfg12.regions of
-                Just rd => updateRegionT ({ term := unrId } rd) dfg12
-                Nothing => dfg12
-      allArms = (0, rSent) :: contArms
-      (swId, dfg14) = appendFreshNode OpSwitch 0 TUnit 0 [tagId] (ArgSwitch allArms rDef) dfg13
-      dfg15 = case lookupRegion 0 dfg14.regions of
-                Just r0 => updateRegionT ({ term := swId } r0) dfg14
-                Nothing => dfg14
-  in (dfg15, inlinedNames)
-  where
-    allocArm : FnGraph -> (RegionId, FnGraph)
-    allocArm f =
-      let rid = nextRegionIdT f
-          arm = MkRegionNode rid (Just 0) RgnSwitchArm [] [] 0
-      in (rid, { regions := f.regions ++ [arm] } f)
+buildRetDispatcherST : Nat -> Nat -> Ty -> STVec s FnGraph -> List ContRec ->
+                       LayoutTable -> STNatMap s () -> ST s FnGraph
+buildRetDispatcherST sccId rtIdx retTy fnsVec conts layouts removedConts = do
+  dfgArena <- newEmptyFnArenaST (retDispName sccId rtIdx) TUnit 32 (length conts + 4)
+  vVal   <- addFrameFnParamST dfgArena retTy Owned
+  topId  <- emitFrameOpST dfgArena 0 (TInt W64 Signed) FrameTop 0 [] True
+  tagPtr <- emitSubI64ST dfgArena 0 topId kWordBytes
+  tagId  <- emitFrameOpST dfgArena 0 (TInt W64 Signed) FrameFieldLoad 0 [tagPtr] True
 
-    loadFields : RegionId -> UOpId -> List (Nat, Ty) -> FnGraph -> List UOpId -> (List UOpId, FnGraph)
-    loadFields _ _ [] f acc = (reverse acc, f)
-    loadFields r base ((off, fTy) :: rest) f acc =
-      let (lid, f1) = emitFrameOp r fTy FrameFieldLoad off [base] True f
-      in loadFields r base rest f1 (lid :: acc)
+  -- Arm 0: external caller sentinel frame
+  rSent <- appendFreshRegionST dfgArena (Just 0) RgnSwitchArm [] [] 0
+  let retSz = layoutTySize layouts retTy
+  whenST (retSz > 0) $ do
+    let sentBytes = alignUpWord (max retSz kWordBytes) + kWordBytes
+    retSlotPtr <- emitSubI64ST dfgArena rSent topId sentBytes
+    _ <- emitFrameOpST dfgArena rSent TUnit FrameFieldStore 0 [retSlotPtr, vVal] True
+    pure ()
+  uConst  <- emitConstUnitST dfgArena rSent
+  sentRet <- appendFreshNodeST dfgArena OpReturn 0 TUnit rSent [uConst] ArgNone
+  mRs <- lookupRegionST dfgArena rSent
+  whenJustST mRs (\rs => putRegionST dfgArena ({ term := sentRet } rs))
 
-    addContArms : List ContRec -> UOpId -> UOpId -> FnGraph ->
-                  List (Integer, RegionId) -> List String ->
-                  (FnGraph, List (Integer, RegionId), List String)
-    addContArms [] _ _ f arms inl = (f, reverse arms, inl)
-    addContArms (cr :: rest) topId vVal f arms inl =
-      if cr.retTy /= retTy then addContArms rest topId vVal f arms inl
-      else
-        let (rArm, f1) = allocArm f
-            (baseId, f2) = emitSubI64 rArm topId cr.frameBytes f1
-            (loaded, f3) = loadFields rArm baseId cr.fields f2 []
-            (_, f4) = emitFrameOp rArm TUnit FramePop cr.frameBytes [] True f3
-            contArgs = loaded ++ [vVal]
-            (f5, inl1) =
-              case findFnByName cr.contName allFns >>= (\cfg => tryInlinePureCont rArm contArgs cfg f4) of
-                Just fInl => (fInl, cr.contName :: inl)
-                Nothing   =>
-                  let (tcId, f4a) = emitFrameTailCall rArm contArgs cr.contName f4
-                      f4b = case lookupRegion rArm f4a.regions of
-                              Just rn => updateRegionT ({ term := tcId } rn) f4a
-                              Nothing => f4a
-                  in (f4b, inl)
-        in addContArms rest topId vVal f5 ((cast cr.tag, rArm) :: arms) inl1
+  -- Continuation arms
+  contArmsVec <- newSTVec (max 4 (length conts))
+  forEachST conts (\cr =>
+    whenST (cr.retTy == retTy) $ do
+      rArm   <- appendFreshRegionST dfgArena (Just 0) RgnSwitchArm [] [] 0
+      baseId <- emitSubI64ST dfgArena rArm topId cr.frameBytes
+      loadedVec <- newSTVec (max 4 (length cr.fields))
+      forEachST cr.fields (\(off, fTy) => do
+        lid <- emitFrameOpST dfgArena rArm fTy FrameFieldLoad off [baseId] True
+        _ <- pushSTVec loadedVec lid
+        pure ())
+      loaded <- toListSTVec loadedVec
+      _ <- emitFrameOpST dfgArena rArm TUnit FramePop cr.frameBytes [] True
+      let contArgs = loaded ++ [vVal]
+      mCfg <- readSTVec fnsVec cr.contFnIdx
+      inlined <- case mCfg of
+        Nothing  => pure False
+        Just cfg => tryInlinePureContST rArm contArgs cfg dfgArena
+      ifST inlined
+        (insertNatMap removedConts cr.contFnIdx ())
+        (do tcId <- emitFrameTailCallST dfgArena rArm contArgs cr.contName
+            mRn <- lookupRegionST dfgArena rArm
+            whenJustST mRn (\rn => putRegionST dfgArena ({ term := tcId } rn)))
+      _ <- pushSTVec contArmsVec (cast cr.tag, rArm)
+      pure ())
+  contArms <- toListSTVec contArmsVec
+
+  -- Default arm: trusted unreachable
+  rDef  <- appendFreshRegionST dfgArena (Just 0) RgnSwitchArm [] [] 0
+  unrId <- appendFreshNodeST dfgArena OpUnreachable 0 TUnit rDef [] (ArgUnreachable True)
+  mRd   <- lookupRegionST dfgArena rDef
+  whenJustST mRd (\rd => putRegionST dfgArena ({ term := unrId } rd))
+
+  let allArms = (0, rSent) :: contArms
+  swId <- appendFreshNodeST dfgArena OpSwitch 0 TUnit 0 [tagId] (ArgSwitch allArms rDef)
+  mR0  <- lookupRegionST dfgArena 0
+  whenJustST mR0 (\r0 => putRegionST dfgArena ({ term := swId } r0))
+  freezeFnArenaST dfgArena
 
 -- 4. Optional AccumLoop peeling into `__fr` worker (matching `FrameCycles.cpp`)
 
-peelAccumLoopInPlace : FnGraph -> (FnGraph, Maybe (Ty, ConstVal))
-peelAccumLoopInPlace frFg =
-  if any (\nd => nd.op == OpHole) frFg.nodes then (frFg, Nothing)
-  else case lookupRegion frFg.root frFg.regions of
-    Nothing => (frFg, Nothing)
+matchPeelHeaderST : STFnArena s -> FnGraph -> ST s (Maybe (RegionId, RegionNode, Ty, ConstVal))
+matchPeelHeaderST arena frFg = do
+  mRoot <- lookupRegionST arena frFg.root
+  case mRoot of
+    Nothing => pure Nothing
     Just rootRn =>
       case rootRn.stmts of
-        [lpId] =>
-          case (lookupNode lpId frFg.nodes, lookupNode rootRn.term frFg.nodes) of
+        [lpId] => do
+          mLp  <- lookupNodeST arena lpId
+          mJmp <- lookupNodeST arena rootRn.term
+          case (mLp, mJmp) of
             (Just lpNd, Just jmpNd) =>
               case (lpNd.op, lpNd.arg, jmpNd.op, jmpNd.arg) of
                 (OpLoop, ArgRegion loopR, OpJump, ArgJump jR) =>
-                  if jR /= loopR then (frFg, Nothing)
-                  else case lookupRegion loopR frFg.regions of
-                    Nothing => (frFg, Nothing)
-                    Just loopRn =>
-                      if loopRn.kind /= RgnLoop || loopRn.parent /= Just frFg.root
-                         || length jmpNd.src /= S (length rootRn.params)
-                         || length loopRn.params /= length jmpNd.src
-                        then (frFg, Nothing)
-                        else case jmpNd.src of
-                          [] => (frFg, Nothing)
-                          (initId :: restArgs) =>
-                            if restArgs /= rootRn.params then (frFg, Nothing)
-                            else case lookupNode initId frFg.nodes of
-                              Just initNd =>
-                                case (initNd.op, initNd.arg) of
-                                  (OpConst, ArgConst initCv) =>
-                                    let inLoopRgns = map (.rgnId) (filter (\r => isDescendantOfRgn frFg r.rgnId loopR) frFg.regions)
-                                        inLoopNds  = map (.nodeId) (filter (\n => elem n.home inLoopRgns) frFg.nodes)
-                                        closed = all (\nd =>
-                                          not (elem nd.nodeId inLoopNds) ||
-                                          (all (\s => elem s inLoopNds) nd.src &&
-                                           all (\t => elem t inLoopRgns) (argRegions nd.arg))) frFg.nodes
-                                    in if not closed then (frFg, Nothing)
-                                       else
-                                         let newParams = mapMaybe (\p => case lookupNode p frFg.nodes of
-                                                           Just pn => case pn.arg of
-                                                             ArgParamSlot _ m => Just (pn.ty, m)
-                                                             _                => Just (pn.ty, Owned)
-                                                           Nothing => Nothing) loopRn.params
-                                             nodes1 = map (\nd =>
-                                               if elem nd.nodeId inLoopNds && nd.op == OpJump && nd.arg == ArgJump loopR
-                                                 then { op := OpTailCall
-                                                      , flags := nfMustTail .|. nfFrameStack
-                                                      , ty := TUnit
-                                                      , arg := ArgCall 0 frFg.fnName } nd
-                                                 else nd) frFg.nodes
-                                             removed = map (.nodeId) (filter (\n => not (elem n.nodeId inLoopNds)) nodes1)
-                                             rgns1 = map (\r => if r.rgnId == loopR
-                                                                  then { parent := Nothing, kind := RgnFnBody } r
-                                                                  else r)
-                                                         (filter (\r => elem r.rgnId inLoopRgns) frFg.regions)
-                                             fg1 = { nodes := nodes1, regions := rgns1, root := loopR, params := newParams } frFg
-                                         in (compactRemovedNodes removed fg1, Just (initNd.ty, initCv))
-                                  _ => (frFg, Nothing)
-                              Nothing => (frFg, Nothing)
-                _ => (frFg, Nothing)
-            _ => (frFg, Nothing)
-        _ => (frFg, Nothing)
+                  ifST (jR /= loopR) (pure Nothing) $ do
+                    mLoopRn <- lookupRegionST arena loopR
+                    case mLoopRn of
+                      Nothing => pure Nothing
+                      Just loopRn =>
+                        ifST (loopRn.kind /= RgnLoop || loopRn.parent /= Just frFg.root
+                              || length jmpNd.src /= S (length rootRn.params)
+                              || length loopRn.params /= length jmpNd.src)
+                          (pure Nothing) $
+                          case jmpNd.src of
+                            (initId :: restArgs) =>
+                              ifST (restArgs /= rootRn.params) (pure Nothing) $ do
+                                mInit <- lookupNodeST arena initId
+                                pure $ case mInit of
+                                  Just initNd => case (initNd.op, initNd.arg) of
+                                    (OpConst, ArgConst initCv) => Just (loopR, loopRn, initNd.ty, initCv)
+                                    _                          => Nothing
+                                  Nothing => Nothing
+                            [] => pure Nothing
+                _ => pure Nothing
+            _ => pure Nothing
+        _ => pure Nothing
+
+peelAccumLoopInPlaceST : FnGraph -> ST s (FnGraph, Maybe (Ty, ConstVal))
+peelAccumLoopInPlaceST frFg =
+  ifST (any (\nd => nd.op == OpHole) frFg.nodes) (pure (frFg, Nothing)) $ do
+    arena <- loadFnArenaST frFg
+    mHdr  <- matchPeelHeaderST arena frFg
+    case mHdr of
+      Nothing => pure (frFg, Nothing)
+      Just (loopR, loopRn, initTy, initCv) => do
+        nCap0 <- readSTRef arena.nextNode
+        rCap0 <- readSTRef arena.nextRgn
+        let nCap = max 1 nCap0
+        let rCap = max 1 rCap0
+        inLoopRgnBS <- computeDescRgnsST arena.rgnMap frFg.regions rCap loopR
+        inLoopNdBS  <- newSTBitSet nCap
+        removedBS   <- newSTBitSet nCap
+        forEachST frFg.nodes (\nd => do
+          inR <- testBitST inLoopRgnBS nd.home
+          ifST inR (setBitST inLoopNdBS nd.nodeId) (setBitST removedBS nd.nodeId))
+        closedRef <- newSTRef True
+        forEachST frFg.nodes (\nd => do
+          ok0 <- readSTRef closedRef
+          whenST ok0 $ do
+            inN <- testBitST inLoopNdBS nd.nodeId
+            whenST inN $ do
+              forEachST nd.src (\u => do
+                ok1 <- readSTRef closedRef
+                whenST ok1 $ do
+                  sIn <- testBitST inLoopNdBS u
+                  unlessST sIn (writeSTRef closedRef False))
+              forEachST (argRegions nd.arg) (\t => do
+                ok2 <- readSTRef closedRef
+                whenST ok2 $ do
+                  tIn <- testBitST inLoopRgnBS t
+                  unlessST tIn (writeSTRef closedRef False)))
+        closed <- readSTRef closedRef
+        ifST (not closed) (pure (frFg, Nothing)) $ do
+          newParamsVec <- newSTVec (max 4 (length loopRn.params))
+          forEachST loopRn.params (\p => do
+            mPn <- lookupNodeST arena p
+            whenJustST mPn (\pn => do
+              let mode = case pn.arg of ArgParamSlot _ m => m; _ => Owned
+              _ <- pushSTVec newParamsVec (pn.ty, mode)
+              pure ()))
+          newParams <- toListSTVec newParamsVec
+          forEachST frFg.nodes (\nd =>
+            whenST (nd.op == OpJump && nd.arg == ArgJump loopR) $ do
+              inN <- testBitST inLoopNdBS nd.nodeId
+              whenST inN $
+                putNodeST arena ({ op := OpTailCall
+                                 , flags := nfMustTail .|. nfFrameStack
+                                 , ty := TUnit
+                                 , arg := ArgCall 0 frFg.fnName } nd))
+          forEachST frFg.regions (\r => do
+            inR <- testBitST inLoopRgnBS r.rgnId
+            ifST inR
+              (whenST (r.rgnId == loopR) $
+                putRegionST arena ({ parent := Nothing, kind := RgnFnBody } r))
+              (deleteRegionST arena r.rgnId))
+          writeSTRef arena.rootRef loopR
+          writeSTRef arena.paramsRef newParams
+          fgComp <- compactFnArenaST arena removedBS
+          pure (fgComp, Just (initTy, initCv))
 
 -- 5. Rewrite one cyclic SCC onto the contiguous LIFO frame stack
 
-rewriteFrReturns : Nat -> SccMember -> List SccMember -> List Ty -> FnGraph -> (FnGraph, List Ty)
-rewriteFrReturns sccId selfMem members retTys0 frFg0 =
-  let (_, rtIdx, retTys1) = addRetTy selfMem.origRetTy retTys0
-      retDisp = retDispName sccId rtIdx
-      rgnIds  = map (.rgnId) frFg0.regions
-      frFg1   = foldl (stepRgn retDisp) frFg0 rgnIds
-  in (frFg1, retTys1)
+rewriteFrReturnsST : Nat -> SccMember -> StrMap SccMember -> STVec s Ty -> FnGraph -> ST s FnGraph
+rewriteFrReturnsST sccId selfMem memMap retTysVec frFg0 = do
+  rtIdx <- ensureRetTyST retTysVec selfMem.origRetTy
+  let retDisp = retDispName sccId rtIdx
+  arena   <- loadFnArenaST frFg0
+  rCap    <- readSTRef arena.nextRgn
+  fnRetBS <- computeFnRetRgnsST arena.rgnMap frFg0.regions (max 1 rCap)
+  forEachST frFg0.regions (\rn0 => do
+    let rid = rn0.rgnId
+    isFr <- testBitST fnRetBS rid
+    whenST isFr $ do
+      mRn <- lookupRegionST arena rid
+      whenJustST mRn (\rn => do
+        mTn <- lookupNodeST arena rn.term
+        whenJustST mTn (\tn =>
+          case (tn.op, tn.arg) of
+            (OpReturn, _) => do
+              retArg <- case tn.src of
+                          (v :: _) => pure v
+                          []       => emitConstUnitST arena rid
+              putNodeST arena (MkUOpNode rn.term OpTailCall (nfMustTail .|. nfFrameStack) TUnit rid [retArg] (ArgCall 0 retDisp))
+            (OpTailCall, ArgCall _ nm) =>
+              case smLookup nm memMap of
+                Just callee => do
+                  newSrc <- case callee.loopInit of
+                    Nothing => pure tn.src
+                    Just (iTy, iCv) => do
+                      ic <- appendFreshNodeST arena OpConst 0 iTy rid [] (ArgConst iCv)
+                      pure (ic :: tn.src)
+                  putNodeST arena ({ src := newSrc
+                                   , arg := ArgCall 0 callee.frName
+                                   , flags := tn.flags .|. nfMustTail .|. nfFrameStack } tn)
+                Nothing =>
+                  unlessST (nm == selfMem.frName) $ do
+                    putNodeST arena ({ op := OpCall, ty := selfMem.origRetTy
+                                     , flags := tn.flags .&. complement nfMustTail } tn)
+                    tcId <- emitFrameTailCallST arena rid [rn.term] retDisp
+                    putRegionST arena ({ stmts := rn.stmts ++ [rn.term], term := tcId } rn)
+            _ => pure ())))
+  freezeFnArenaST arena
+
+countCallsInFn : FnGraph -> Nat
+countCallsInFn fg = go 0 fg.nodes
   where
-    findMem : String -> Maybe SccMember
-    findMem nm = go members
-      where
-        go : List SccMember -> Maybe SccMember
-        go [] = Nothing
-        go (m :: ms) = if m.origName == nm then Just m else go ms
+    go : Nat -> List UOpNode -> Nat
+    go acc [] = acc
+    go acc (n :: ns) = go (if n.op == OpCall then S acc else acc) ns
 
-    stepRgn : String -> FnGraph -> RegionId -> FnGraph
-    stepRgn retDisp fg rid =
-      if not (isFnReturningRegion fg rid) then fg
-      else case lookupRegion rid fg.regions of
-        Nothing => fg
-        Just rn =>
-          case lookupNode rn.term fg.nodes of
-            Nothing => fg
-            Just tn =>
-              case (tn.op, tn.arg) of
-                (OpReturn, _) =>
-                  let (retArg, fg1) = case tn.src of
-                                        (v :: _) => (v, fg)
-                                        []       => emitConstUnit rid fg
-                      tn' = MkUOpNode rn.term OpTailCall (nfMustTail .|. nfFrameStack) TUnit rid [retArg] (ArgCall 0 retDisp)
-                  in updateNodeT tn' fg1
-                (OpTailCall, ArgCall _ nm) =>
-                  case findMem nm of
-                    Just callee =>
-                      let (newSrc, fg1) = case callee.loopInit of
-                            Nothing => (tn.src, fg)
-                            Just (iTy, iCv) =>
-                              let (ic, f') = appendFreshNode OpConst 0 iTy rid [] (ArgConst iCv) fg
-                              in (ic :: tn.src, f')
-                          tn' = { src := newSrc
-                                , arg := ArgCall 0 callee.frName
-                                , flags := tn.flags .|. nfMustTail .|. nfFrameStack } tn
-                      in updateNodeT tn' fg1
-                    Nothing =>
-                      if nm == selfMem.frName then fg
-                      else
-                        let callNd = { op := OpCall, ty := selfMem.origRetTy
-                                     , flags := tn.flags .&. complement nfMustTail } tn
-                            fg1 = updateNodeT callNd fg
-                            (tcId, fg2) = emitFrameTailCall rid [rn.term] retDisp fg1
-                            rn' = { stmts := rn.stmts ++ [rn.term], term := tcId } rn
-                        in updateRegionT rn' fg2
-                _ => fg
+lowerCyclicSccST : Nat -> List Nat -> LayoutTable -> STVec s FnGraph -> STNatMap s () ->
+                   ST s (Bool, Nat)
+lowerCyclicSccST sccId memberIdxs layouts fnsVec removedConts = do
+  baseLen   <- lenSTVec fnsVec
+  memsVec   <- newSTVec (max 4 (length memberIdxs))
+  frsVec    <- newSTVec (max 4 (length memberIdxs))
+  memMapRef <- newSTRef (the (StrMap SccMember) smEmpty)
+  forEachST memberIdxs (\fi => do
+    mFg <- readSTVec fnsVec fi
+    whenJustST mFg (\fg => do
+      let frName = fg.fnName ++ "__fr"
+      let frBase = { fnName := frName, retTy := TUnit } fg
+      (frPeeled, mInit) <- peelAccumLoopInPlaceST frBase
+      let mem = MkSccMember fi fg.fnName frName fg.params fg.retTy mInit
+      _ <- pushSTVec memsVec mem
+      _ <- pushSTVec frsVec frPeeled
+      modifySTRef memMapRef (smInsert fg.fnName mem)))
+  members <- toListSTVec memsVec
+  memMap  <- readSTRef memMapRef
+  retTysVec <- newSTVec 4
+  workStk   <- newSTVec (max 8 (length members * 2))
+  callsRef  <- newSTRef (the Nat 0)
+  mLen <- lenSTVec memsVec
+  forRangeST 0 mLen (\i => do
+    mMem <- readSTVec memsVec i
+    mFr  <- readSTVec frsVec i
+    case (mMem, mFr) of
+      (Just mem, Just fr) => do
+        fr1 <- rewriteFrReturnsST sccId mem memMap retTysVec fr
+        modifySTRef callsRef (+ countCallsInFn fr1)
+        frIdx <- pushSTVec fnsVec fr1
+        _ <- pushSTVec workStk frIdx
+        pure ()
+      _ => pure ())
+  -- Count calls across the full module to preserve the exact total split bound
+  baseCalls <- foldRangeST 0 baseLen (the Nat 0) (\acc, i => do
+    mFg <- readSTVec fnsVec i
+    pure (case mFg of Just fg => acc + countCallsInFn fg; Nothing => acc))
+  frCalls <- readSTRef callsRef
+  let totalCallBound = S (16 * (baseCalls + frCalls) + 4 * length members + 64)
+  contsVec   <- newSTVec 8
+  nextTagRef <- newSTRef (the Nat 1)
+  opsRef     <- newSTRef (the Nat 0)
+  whileFuelST totalCallBound $ do
+    mIdx <- popSTVec workStk
+    case mIdx of
+      Nothing => pure False
+      Just fIdx => do
+        mFg <- readSTVec fnsVec fIdx
+        whenJustST mFg (\fg => do
+          newContIdx <- lenSTVec fnsVec
+          nextTag    <- readSTRef nextTagRef
+          mRes <- splitOneCyclicCallSiteST sccId nextTag newContIdx memMap layouts fg
+          whenJustST mRes (\res => do
+            writeSTVec fnsVec fIdx res.updatedCaller
+            _ <- pushSTVec fnsVec res.newContFn
+            _ <- ensureRetTyST retTysVec res.callRetTy
+            _ <- pushSTVec contsVec res.newContRec
+            writeSTRef nextTagRef (S nextTag)
+            modifySTRef opsRef S
+            _ <- pushSTVec workStk newContIdx
+            _ <- pushSTVec workStk fIdx
+            pure ()))
+        pure True
+  contCnt <- lenSTVec contsVec
+  ifST (contCnt == 0)
+    (do curLen <- lenSTVec fnsVec
+        forRangeST baseLen curLen (\_ => do _ <- popSTVec fnsVec; pure ())
+        pure (False, 0))
+    (do forEachST members (\m => do
+          ew <- buildEntryWrapperST m layouts
+          writeSTVec fnsVec m.fnIdx ew)
+        conts  <- toListSTVec contsVec
+        retCnt <- lenSTVec retTysVec
+        forRangeST 0 retCnt (\rtIdx => do
+          mRt <- readSTVec retTysVec rtIdx
+          whenJustST mRt (\rt => do
+            disp <- buildRetDispatcherST sccId rtIdx rt fnsVec conts layouts removedConts
+            _ <- pushSTVec fnsVec disp
+            pure ()))
+        opsAdded <- readSTRef opsRef
+        pure (True, opsAdded))
 
-lowerCyclicScc : Nat -> List Nat -> LayoutTable -> UIRModule -> FrameStats ->
-                 (UIRModule, FrameStats, Bool)
-lowerCyclicScc sccId memberIdxs layouts mod0 stats0 =
-  let (members0, memberFrs0) = buildMembers memberIdxs mod0.fns [] []
-      (memberFrs1, retTys1)  = rewriteAllFrs members0 members0 memberFrs0 [] []
-      baseFns = length mod0.fns
-      (fnsWithFrs, initWork) = appendFrs baseFns memberFrs1 mod0.fns []
-      totalCallBound = S (16 * countCallsIn fnsWithFrs + 4 * length members0 + 64)
-      (fnsSplit, retTys2, conts, frameOpsAdded) =
-        drainWork totalCallBound members0 fnsWithFrs retTys1 [] 1 initWork 0
-  in if isNil conts
-       then (mod0, stats0, False)
-       else
-         let fnsWrapped = foldl (\fs, m => setFnAt m.fnIdx (buildEntryWrapper m layouts) fs) fnsSplit members0
-             (disps, inlinedNames) = buildAllDisps 0 retTys2 fnsWrapped conts [] []
-             fnsNoInlined = filter (\f => not (elem f.fnName inlinedNames)) fnsWrapped
-             fnsFinal = fnsNoInlined ++ disps
-             stats1 = { frameCyclesFound := S stats0.frameCyclesFound
-                      , frameOpsMarked   := stats0.frameOpsMarked + frameOpsAdded } stats0
-         in ({ fns := fnsFinal } mod0, stats1, True)
-  where
-    buildMembers : List Nat -> List FnGraph -> List SccMember -> List FnGraph ->
-                   (List SccMember, List FnGraph)
-    buildMembers [] _ ms frs = (reverse ms, reverse frs)
-    buildMembers (fi :: rest) fns ms frs =
-      case fnAt fi fns of
-        Nothing => buildMembers rest fns ms frs
-        Just fg =>
-          let frName = fg.fnName ++ "__fr"
-              frBase = { fnName := frName, retTy := TUnit } fg
-              (frPeeled, mInit) = peelAccumLoopInPlace frBase
-              mem = MkSccMember fi fg.fnName frName fg.params fg.retTy mInit
-          in buildMembers rest fns (mem :: ms) (frPeeled :: frs)
-
-    rewriteAllFrs : List SccMember -> List SccMember -> List FnGraph -> List FnGraph -> List Ty ->
-                    (List FnGraph, List Ty)
-    rewriteAllFrs _ [] _ acc rts = (reverse acc, rts)
-    rewriteAllFrs _ _ [] acc rts = (reverse acc, rts)
-    rewriteAllFrs allMems (m :: ms) (fr :: frs) acc rts =
-      let (fr1, rts1) = rewriteFrReturns sccId m allMems rts fr
-      in rewriteAllFrs allMems ms frs (fr1 :: acc) rts1
-
-    appendFrs : Nat -> List FnGraph -> List FnGraph -> List Nat -> (List FnGraph, List Nat)
-    appendFrs _ [] fns wrk = (fns, wrk)
-    appendFrs idx (fr :: rest) fns wrk =
-      appendFrs (S idx) rest (fns ++ [fr]) (idx :: wrk)
-
-    countCallsIn : List FnGraph -> Nat
-    countCallsIn [] = 0
-    countCallsIn (f :: fs) = length (filter (\n => n.op == OpCall) f.nodes) + countCallsIn fs
-
-    drainWork : Nat -> List SccMember -> List FnGraph -> List Ty -> List ContRec ->
-                Nat -> List Nat -> Nat -> (List FnGraph, List Ty, List ContRec, Nat)
-    drainWork Z _ fns rts cs _ _ ops = (fns, rts, reverse cs, ops)
-    drainWork _ _ fns rts cs _ [] ops = (fns, rts, reverse cs, ops)
-    drainWork (S fuel) mems fns rts cs nextTag (fIdx :: work) ops =
-      case fnAt fIdx fns of
-        Nothing => drainWork fuel mems fns rts cs nextTag work ops
-        Just fg =>
-          let newContIdx = length fns
-          in case splitOneCyclicCallSite sccId nextTag newContIdx mems layouts fg of
-            Nothing => drainWork fuel mems fns rts cs nextTag work ops
-            Just res =>
-              let fns1 = setFnAt fIdx res.updatedCaller fns ++ [res.newContFn]
-                  (_, _, rts1) = addRetTy res.callRetTy rts
-              in drainWork fuel mems fns1 rts1 (res.newContRec :: cs) (S nextTag)
-                   (fIdx :: newContIdx :: work) (S ops)
-
-    buildAllDisps : Nat -> List Ty -> List FnGraph -> List ContRec ->
-                    List FnGraph -> List String -> (List FnGraph, List String)
-    buildAllDisps _ [] _ _ ds inl = (reverse ds, inl)
-    buildAllDisps idx (rt :: rest) allFns cs ds inl =
-      let (d, inl1) = buildRetDispatcher sccId idx rt allFns cs layouts
-      in buildAllDisps (S idx) rest allFns cs (d :: ds) (inl1 ++ inl)
-
--- 6. Top-level frame-cycle planning (uses unified `computeCallGraphSccs` from `TailLoop`)
+-- 6. Top-level frame-cycle planning (unified Tarjan SCC + STBitMatrix non-tail detection)
 
 ||| Plan and lower every non-tail recursive call cycle onto the contiguous LIFO
 ||| frame stack (`OpFrameOp` + `NF_MUST_TAIL` + `NF_FRAME_STACK`).
 public export
 runFrameCyclePlanningWithStats : UIRModule -> LayoutTable -> (UIRModule, FrameStats)
-runFrameCyclePlanningWithStats mod0 layouts =
-  let info = computeCallGraphSccs mod0
-  in go info info.sccs 0 mod0 zeroFrameStats
-  where
-    go : CallGraphInfo -> List (List Nat) -> Nat -> UIRModule -> FrameStats -> (UIRModule, FrameStats)
-    go _ [] _ mod st = (mod, st)
-    go info (scc :: rest) sccId mod st =
-      if not (sccHasIntraNonTail info scc)
-        then go info rest sccId mod st
-        else
-          let (mod1, st1, ok) = lowerCyclicScc sccId scc layouts mod st
-          in go info rest (if ok then S sccId else sccId) mod1 st1
+runFrameCyclePlanningWithStats mod0 layouts = runST (\s => do
+  cg           <- computeCallGraphST {s} mod0
+  scratchBS    <- newSTBitSet (max 1 cg.nFns)
+  fnsVec       <- fromListSTVec mod0.fns
+  removedConts <- newSTNatMap (max 16 cg.nFns)
+  sccIdRef     <- newSTRef (the Nat 0)
+  cyclesRef    <- newSTRef (the Nat 0)
+  opsRef       <- newSTRef (the Nat 0)
+  forEachST cg.sccs (\scc => do
+    hasNt <- sccHasIntraNonTailST cg scratchBS scc
+    whenST hasNt $ do
+      sccId <- readSTRef sccIdRef
+      (ok, added) <- lowerCyclicSccST sccId scc layouts fnsVec removedConts
+      whenST ok $ do
+        writeSTRef sccIdRef (S sccId)
+        modifySTRef cyclesRef S
+        modifySTRef opsRef (+ added))
+  totalFns <- lenSTVec fnsVec
+  outVec   <- newSTVec totalFns
+  forRangeST 0 totalFns (\i => do
+    isRem <- containsNatMap removedConts i
+    unlessST isRem $ do
+      mFg <- readSTVec fnsVec i
+      whenJustST mFg (\fg => do _ <- pushSTVec outVec fg; pure ()))
+  fnsFinal <- toListSTVec outVec
+  cycles   <- readSTRef cyclesRef
+  ops      <- readSTRef opsRef
+  pure ({ fns := fnsFinal } mod0, MkFrameStats cycles ops))
 
 public export
 runFrameCyclePlanning : UIRModule -> LayoutTable -> UIRModule
