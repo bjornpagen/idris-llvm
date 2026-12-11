@@ -421,8 +421,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 # Every C++ unit of the build, ours and the runtime's, is compiled as LLVM
-# and MLIR are, without exceptions or RTTI, and against libc++'s extensive
-# hardening.
+# is, without exceptions or RTTI, and against libc++'s extensive hardening.
 string(APPEND CMAKE_CXX_FLAGS " -fno-exceptions -fno-rtti -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE")
 
 include(CheckCXXSourceCompiles)
@@ -466,12 +465,8 @@ set(IDRIS_LLVM_STACK_PROBES -fstack-clash-protection)
 
 # The language profile of our tools. No FP contraction anywhere, and stack
 # probes (above). LTO of our code is one knob, IDRIS_LLVM_LTO (OFF, Thin
-# or Full), in every configuration, and OFF by default (the owner,
-# 2026-11-03: slow, and not needed for development). Either way our code
-# links with LLVM's and MLIR's libraries as the native code stage 2 built
-# them. The precompiled header our libraries share
-# (core/lib/IR) holds no timestamp, so the compile cache takes it,
-# and every compile that reads it, by content.
+# or Full), in every configuration, and OFF by default. Our code links
+# statically with LLVM's libraries as stage 2 built them.
 set(IDRIS_LLVM_LTO OFF CACHE STRING "LTO of our code: OFF, Thin or Full")
 set_property(CACHE IDRIS_LLVM_LTO PROPERTY STRINGS OFF Thin Full)
 if(IDRIS_LLVM_LTO STREQUAL "Thin")
@@ -488,6 +483,7 @@ add_library(idris_llvm_language_profile INTERFACE)
 target_link_libraries(idris_llvm_language_profile INTERFACE idris_llvm_warnings)
 
 target_compile_options(idris_llvm_language_profile INTERFACE
+	-UNDEBUG
 	-ffp-contract=off
 	${IDRIS_LLVM_STACK_PROBES}
 	"$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>"
@@ -504,7 +500,6 @@ target_link_options(idris_llvm_language_profile INTERFACE
 	"$<$<CONFIG:Release>:${IDRIS_LLVM_TOOL_RELEASE_LINK_FLAGS}>"
 )
 
-# The runtime, then the dialect and its tools, which read where the
-# runtime's archive is.
+# The runtime, then the UOp compiler core and its driver/tests.
 add_subdirectory(runtime)
-# core/ added in Rung 1 (see BANKRUPTCY.md)
+add_subdirectory(core)

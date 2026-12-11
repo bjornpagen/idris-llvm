@@ -800,7 +800,7 @@ groupCons fc fn pvars scrut (x :: xs) {isCons = p :: ps}
         = do defs <- get Ctxt
              Just t <- lookupTyExact (splitName by) (gamma defs)
                   | Nothing => pure (NErased fc Placeholder)
-             nf defs (mkEnv fc vars') (embed t)
+             nfClosed defs (mkEnv fc vars') t
 
     addConG : {vars', todo' : _} ->
               Term vars' -> Unified -> (pargs : List Pat) -> SplitBy pargs ->
@@ -1356,12 +1356,36 @@ mutual
       = do alts' <- traverseList01 updateVar cs
            match fc fn phase ts alts' err
     where
+      namesInSplit : Pat -> List Name
+      namesInSplit (PAs _ n p) = n :: namesInSplit p
+      namesInSplit (PCon _ _ _ ar ps) = if ar == length ps then concatMap namesInSplit ps else []
+      namesInSplit (PLoc _ n) = [n]
+      namesInSplit _ = []
+
+      hasLaterRuntimeBind : {td, vs : _} -> Name -> NamedPats td vs -> Bool
+      hasLaterRuntimeBind _ [] = False
+      hasLaterRuntimeBind n (MkInfo p _ (Known r _) _ :: ps) =
+        (not (isErased r) && elem n (namesInSplit p)) || hasLaterRuntimeBind n ps
+      hasLaterRuntimeBind n (_ :: ps) = hasLaterRuntimeBind n ps
+
+      deferErasedBind : {td, vs : _} -> ArgType vs -> Name -> NamedPats td vs -> Bool
+      deferErasedBind (Known r _) n rest =
+        case phase of
+          CompileTime cr Evaluating =>
+            isErased r && not (isErased cr) && hasLaterRuntimeBind n rest
+          _ => False
+      deferErasedBind _ _ _ = False
+
       updateVar : PatClause (a :: todo) vars -> Core (PatClause todo vars)
-      -- replace the name with the relevant variable on the rhs
+      -- replace the name with the relevant variable on the rhs, deferring
+      -- erased columns when a later runtime column binds the same pattern name
       updateVar (MkPatClause pvars (MkInfo (PLoc pfc n) prf fty _ :: pats) pid rhs)
-          = pure $ MkPatClause (n :: pvars)
+          = let defer = deferErasedBind fty n pats
+                pvars' = if defer then pvars else n :: pvars
+                rhs' = if defer then rhs else substName n (Local pfc (Just False) _ prf) rhs
+            in pure $ MkPatClause pvars'
                         !(substInPats fc a (Local pfc (Just False) _ prf) pats)
-                        pid (substName n (Local pfc (Just False) _ prf) rhs)
+                        pid rhs'
       -- If it's an as pattern, replace the name with the relevant variable on
       -- the rhs then continue with the inner pattern
       updateVar (MkPatClause pvars (MkInfo (PAs pfc n pat) prf fty un :: pats) pid rhs)
@@ -1447,49 +1471,58 @@ mkPat _ args orig tm
 argToPat : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Pat
 argToPat tm = mkPat True [] tm tm
 
+-- Compute the initial column types for a function once in `args` directly,
+-- avoiding both per-clause normalisation/quoting and `embed` AST copies.
+mkColTypes : {auto c : Ref Ctxt Defs} ->
+             Defs -> FC -> (args : Scope) -> ClosedTerm ->
+             Core (ColumnTypes args args)
+mkColTypes defs fc args ty
+    = do let env = mkEnv fc args
+         let empty = clearDefs defs
+         nty <- nfClosed defs env ty
+         mkTypes empty env args (Just nty)
+  where
+    mkTypes : Defs -> Env Term args -> (todo : Scope) -> Maybe (NF args) ->
+              Core (ColumnTypes todo args)
+    mkTypes empty env [] _ = pure []
+    mkTypes empty env (arg :: rest) Nothing
+        = (CaseBuilder.Unknown ::) <$> mkTypes empty env rest Nothing
+    mkTypes empty env (arg :: rest) (Just (NBind pfc _ (Pi _ c _ farg) fsc))
+        = do argTy <- quote empty env farg
+             scNF <- applyScope defs fsc (toClosure defaultOpts env (Ref pfc Bound arg))
+             (Known c argTy ::) <$> mkTypes empty env rest (Just scNF)
+    mkTypes empty env (arg :: rest) (Just t)
+        = do stuckTy <- quote empty env t
+             (Stuck stuckTy ::) <$> mkTypes empty env rest Nothing
+
 mkPatClause : {auto c : Ref Ctxt Defs} ->
               FC -> Name ->
-              (args : Scope) -> ClosedTerm ->
+              (args : Scope) -> ColumnTypes args args ->
               (pid : Int) -> Unified -> (List Pat, ClosedTerm) ->
               Core (PatClause args args)
-mkPatClause fc fn args ty pid un (ps, rhs)
-    = maybe (throw (CaseCompile fc fn DifferingArgNumbers))
-            (\eq =>
-               do defs <- get Ctxt
-                  nty <- nf defs Env.empty ty
-                  ns <- mkNames zero args ps eq (Just nty)
-                  log "compile.casetree" 20 $
-                    "Make pat clause for names " ++ show ns
-                     ++ " in LHS " ++ show ps
-                  pure (MkPatClause [] ns pid
-                          (rewrite sym (appendNilRightNeutral args) in
-                                   (weakenNs (mkSizeOf args) rhs))))
-            (checkLengthMatch args ps)
+mkPatClause fc fn args colTys pid un (ps, rhs)
+    = case checkLengthMatch args ps of
+           Nothing => throw (CaseCompile fc fn DifferingArgNumbers)
+           Just eq =>
+             do let ns = mkNames zero args colTys ps eq
+                log "compile.casetree" 20 $
+                  "Make pat clause for names " ++ show ns
+                   ++ " in LHS " ++ show ps
+                pure (MkPatClause [] ns pid
+                        (rewrite sym (appendNilRightNeutral args) in
+                                 (weakenNs (mkSizeOf args) rhs)))
   where
     -- Each argument's pattern at its place among all the arguments, with
-    -- what of it is unified, its type closed and embedded there once. The
-    -- arguments passed are counted as the walk passes them (`SizeOf`), where
-    -- weakening the rest of the row past each argument rebuilt every later
-    -- argument's type once for each argument before it.
+    -- what of it is unified and its precomputed column type.
     mkNames : {0 done : SnocList Name} -> SizeOf done ->
-              (todo : Scope) -> (ps : List Pat) ->
-              LengthMatch todo ps -> Maybe (NF []) ->
-              Core (NamedPats todo (done <>> todo))
-    mkNames s [] [] NilMatch fty = pure []
-    mkNames s (arg :: args) (p :: ps) (ConsMatch eq) fty
-        = do defs <- get Ctxt
-             let empty = clearDefs defs
-             fa_tys <- the (Core (Maybe _, ArgType _)) $
-                case fty of
-                     Nothing => pure (Nothing, CaseBuilder.Unknown)
-                     Just (NBind pfc _ (Pi _ c _ farg) fsc) =>
-                        pure (Just !(applyScope defs fsc (toClosure defaultOpts [] (Ref pfc Bound arg))),
-                              Known c (embed !(quote empty [] farg)))
-                     Just t =>
-                        pure (Nothing, Stuck (embed !(quote empty [] t)))
-             pure (MkInfo p (mkIsVarChiply {nm = arg} {outer = args} (hasLength s))
-                          (Builtin.snd fa_tys) (unifiedPart (size s) un)
-                      :: !(mkNames (s :< arg) args ps eq (Builtin.fst fa_tys)))
+              (todo : Scope) -> ColumnTypes todo (done <>> todo) ->
+              (ps : List Pat) -> LengthMatch todo ps ->
+              NamedPats todo (done <>> todo)
+    mkNames s [] [] [] NilMatch = []
+    mkNames s (arg :: rest) (ty :: tys) (p :: ps) (ConsMatch eq)
+        = MkInfo p (mkIsVarChiply {nm = arg} {outer = rest} (hasLength s))
+                 ty (unifiedPart (size s) un)
+            :: mkNames (s :< arg) rest tys ps eq
 
 -- Each clause comes with what of it is left to unification (`Unified`).
 patCompile : {auto c : Ref Ctxt Defs} ->
@@ -1498,7 +1531,9 @@ patCompile : {auto c : Ref Ctxt Defs} ->
              Core (args ** CaseTree args)
 patCompile fc fn phase ty (p :: ps)
     = do let (ns ** n) = getNames 0 (fst (snd p))
-         pats <- mkPatClausesFrom 0 ns (p :: ps)
+         defs <- get Ctxt
+         colTys <- mkColTypes defs fc ns ty
+         pats <- mkPatClausesFrom 0 ns colTys (p :: ps)
          -- low verbosity level: pretty print fully resolved names
          logC "compile.casetree" 5 $ do
            pats <- traverse toFullNames $ forget pats
@@ -1507,22 +1542,17 @@ patCompile fc fn phase ty (p :: ps)
          -- higher verbosity: dump the raw data structure
          log "compile.casetree" 10 $ show pats
          i <- newRef PName (the Int 0)
-         cases <- match fc fn phase (startColumns pats) pats Nothing
+         cases <- match fc fn phase colTys pats Nothing
          pure (_ ** cases)
   where
-    mkPatClausesFrom : Int -> (args : Scope) ->
+    mkPatClausesFrom : Int -> (args : Scope) -> ColumnTypes args args ->
                        List01 ne (Unified, List Pat, ClosedTerm) ->
                        Core (List01 ne (PatClause args args))
-    mkPatClausesFrom i ns [] = pure []
-    mkPatClausesFrom i ns ((un, p) :: ps)
-        = do p' <- mkPatClause fc fn ns ty i un p
-             ps' <- mkPatClausesFrom (i + 1) ns ps
+    mkPatClausesFrom i ns colTys [] = pure []
+    mkPatClausesFrom i ns colTys ((un, p) :: ps)
+        = do p' <- mkPatClause fc fn ns colTys i un p
+             ps' <- mkPatClausesFrom (i + 1) ns colTys ps
              pure (p' :: ps')
-
-    -- Where the tree starts, every clause's types are the function type's
-    -- (`typesOf`).
-    startColumns : List01 True (PatClause todo vs) -> ColumnTypes todo vs
-    startColumns (c :: _) = typesOf (getNPs c)
 
     getNames : Int -> List Pat -> (ns : Scope ** SizeOf ns)
     getNames i [] = ([] ** zero)

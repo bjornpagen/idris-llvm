@@ -24,7 +24,7 @@ checkout's `build/idris2-host`, where the frontend's build finds it
 the checker writes are read by nothing else, so the frontend builds the
 packages Idris ships itself, into `build/idris2` (`make prefix`).
 
-It depends on prelude, base, `mlir-linear` and `mlir-array`, using only
+It depends on prelude, base, `idris-linear` and `idris-array`, using only
 the functions of the last two that have bodies, which both hosts run
 (the term arena's frozen columns, the size-change composition and the
 multiplicity fold, below); its growing context table is base's `IOArray`
@@ -371,7 +371,7 @@ so that every recursive call is on a part of its argument:
   functions it starts and ends at (`Walk n from to`), so walks join only in
   path order (`andThen : Walk n a b -> Walk n b c -> Walk n a c`, the
   matrix product of the later graph by the earlier in the size-change
-  semiring, `contract` of `mlir-array`, since a call's rows are the
+  semiring, `contract` of `idris-array`, since a call's rows are the
   callee's arguments). Each function keeps only the weakest walks to it,
   and a walk back to the searched function is judged as it is found: its
   powers are taken until one repeats, and the one that goes round twice as
@@ -515,7 +515,7 @@ known only when the checker runs.
   is stored as the TTC holds them: columns in preorder, one node per
   distinct subterm of the definition, children by position, with a row
   of numbers for every occurrence's location (its locale in the file's
-  table of locales and its positions), frozen as `mlir-array` arrays, so
+  table of locales and its positions), frozen as `idris-array` arrays, so
   every read is a pure read of an immutable value; a location is made of
   its row only where a term is decoded. A TTC holds each identifier,
   full name and locale once, in its tables, and its body each as its
@@ -544,7 +544,7 @@ known only when the checker runs.
   root, so decoding a stored term, and reading what its type computes,
   check nothing and cannot fail. Freezing lays all of it; it is decided
   there rather than proved only because a TTC is bytes, and a type knows
-  nothing of an `mlir-array` array element by element.
+  nothing of an `idris-array` array element by element.
 - The parser makes a flat parse tree (`Idris.Syntax.Tree`): a node for
   each form of the syntax it parses, made in the parse's state, so a
   branch that fails drops its nodes; children before parents, each node
@@ -814,7 +814,7 @@ known only when the checker runs.
   could weaken with depth. The pragma is refused; every program upstream
   accepts is accepted.
 - A binder's quantity is the sum of its uses in 0/1/ω, folded in one pass
-  over the uses by `accumulate` of `mlir-array`, each use naming its
+  over the uses by `accumulate` of `idris-array`, each use naming its
   binder, where upstream counted each binder's uses by a scan of the list
   (`count`); closing a binder's scope sums its own uses and keeps the
   others' (`Core.LinearCheck`: `Uses`, `usesOf`, `closeScope`).

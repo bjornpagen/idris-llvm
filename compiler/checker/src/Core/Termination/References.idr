@@ -37,7 +37,8 @@ lookupReached n
              case walks of
                   [] => pure ()
                   _ => do coreLift (writeIORef here u)
-                          traverse_ coreLift walks
+                          traverse_ (\w => do walked <- coreLift w
+                                              coreLift (modifyIORef here (applyWalked walked))) walks
                           walkAll here
 
 ||| Records whether a definition the check met terminates, where it is

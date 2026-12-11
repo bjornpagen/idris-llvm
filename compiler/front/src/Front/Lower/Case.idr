@@ -1,0 +1,349 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+||| CaseTree lowering: compile-time static dispatch, erased matches, Nat/IORes/IO
+||| special cases, and runtime `OpSwitch` lowering.
+module Front.Lower.Case
+
+import Core.Case.CaseTree
+import Core.Context
+import Core.Core
+import Core.Env
+import Core.FC
+import Core.Name
+import Core.Name.Scoped
+import Core.Normalise
+import Core.TT.Primitive
+import Core.TT.Term
+import Core.Value
+import Data.List
+import Data.Maybe
+import Front.Builder
+import Front.Diag
+import Front.Lower.Env
+import Front.Lower.Hooks
+import Front.Lower.Refine
+import Front.Lower.State
+import Front.Lower.SumType
+import Front.Prims.Arith
+import UOp.Arena
+import UOp.Bits
+import UOp.ExtSym
+import UOp.Op
+import UOp.Typed
+import UOp.Types
+
+%default covering
+
+cmpEqZero : UOpId -> FnBuilder -> (UOpId, FnBuilder)
+cmpEqZero cmp32 b0 =
+  let (z32, b1) = emitConst (CBits W32 Signed 0) b0 in emitAlu AluEq TBool [cmp32, z32] b1
+
+mutual
+  lowerStaticCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Bool -> Leaves t -> LocalEnv vars ->
+                    ClosedTerm -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
+                    LowerM (Op, List UOpId, ArgPayload, FnBuilder)
+  lowerStaticCase cb fc trusted leaf lenv staticTm alts tgt b0 = do
+    defs <- get Ctxt
+    val <- nfOpts withAll defs Env.empty staticTm
+    go val alts
+    where
+      go : NF [] -> List (CaseAlt' t vars) -> Core (Either FrontErr (Op, List UOpId, ArgPayload, FnBuilder))
+      go _ [] = ok (OpCrash, [], ArgCrash CrashNoClauseMatched (fcToLoc fc), b0)
+      go v (alt :: rest) =
+        case !(matchStaticAlt fc v alt) of
+          Nothing   => go v rest
+          Just vals => case alt of
+            DefaultCase sc    => lowerTree cb fc trusted leaf lenv sc tgt b0
+            ConstCase _ sc    => lowerTree cb fc trusted leaf lenv sc tgt b0
+            ConCase _ _ cs sc => lowerTree cb fc trusted leaf (prependLocals cs vals lenv) sc tgt b0
+            DelayCase _ _ sc  =>
+              let env' = case vals of [qTy, qArg] => LCons qTy (LCons qArg lenv); _ => LCons VErased (LCons VErased lenv)
+              in lowerTree cb fc trusted leaf env' sc tgt b0
+
+  buildDefaultArm : {0 t : Scoped} -> LowerCallbacks -> FC -> Bool -> Leaves t -> LocalEnv vars ->
+                    Maybe (CaseTree' t vars) -> LowerTarget -> FnBuilder ->
+                    LowerM (RegionId, FnBuilder)
+  buildDefaultArm cb fc trusted leaf lenv mDef tgt b0 =
+    let (_, _, b1) = enterSubRegion RgnSwitchArm [] b0 in
+    case mDef of
+      Just defTree => bindL (lowerTree cb fc trusted leaf lenv defTree tgt b1) $ \(op, srcs, arg, b2) =>
+                        ok (finishSubRegion op srcs arg b2)
+      Nothing      => bindL (emitUnmatchedCrash fc b1) $ \(op, srcs, arg, b2) =>
+                        ok (finishSubRegion op srcs arg b2)
+
+  lowerNatCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Bool -> Leaves t -> LocalEnv vars ->
+                 UOpId -> List (CaseAlt' t vars) -> Maybe (CaseTree' t vars) -> LowerTarget ->
+                 FnBuilder -> LowerM (Op, List UOpId, ArgPayload, FnBuilder)
+  lowerNatCase cb fc trusted leaf lenv scrutUid alts mDef tgt b0 =
+    let (zBig, b1)  = emitConst (CBig 0) b0
+        (ord32, b2) = emitCoreExt symBigCmp [scrutUid, zBig] b1
+        (isZ, b3)   = cmpEqZero ord32 b2
+        (_, _, b4)  = enterSubRegion RgnSwitchArm [] b3
+    in bindL (runBranch True alts b4) $ \(zOp, zS, zA, b5) =>
+       let (zRgn, b6) = finishSubRegion zOp zS zA b5
+           (_, _, b7) = enterSubRegion RgnSwitchArm [] b6
+       in bindL (runBranch False alts b7) $ \(sOp, sS, sA, b8) =>
+          let (sRgn, b9) = finishSubRegion sOp sS sA b8
+          in ok (OpSwitch, [isZ], ArgSwitch [(1, zRgn)] sRgn, b9)
+    where
+      runBranch : Bool -> List (CaseAlt' t vars) -> FnBuilder ->
+                  Core (Either FrontErr (Op, List UOpId, ArgPayload, FnBuilder))
+      runBranch _ [] b = maybe (emitUnmatchedCrash fc b) (\def => lowerTree cb fc trusted leaf lenv def tgt b) mDef
+      runBranch isZero (ConCase cn ctag cargs sc :: rs) b = do
+        fullC <- toFullNames cn
+        let matchZero = isZero && (show fullC == "Prelude.Types.Z" || ctag == 0)
+            matchSucc = not isZero && (show fullC == "Prelude.Types.S" || ctag == 1)
+        if matchZero
+          then lowerTree cb fc trusted leaf (prependLocals cargs (replicate (length cargs) VErased) lenv) sc tgt b
+          else if matchSucc
+            then let (predU, ba) = emitExtPair extBigPred TBig [scrutUid] b
+                     vals = replicate (minus (length cargs) 1) VErased ++ [vRt predU TBig]
+                 in lowerTree cb fc trusted leaf (prependLocals cargs vals lenv) sc tgt ba
+            else runBranch isZero rs b
+      runBranch isZero (_ :: rs) b = runBranch isZero rs b
+
+  lowerNonScrutConstCases : {0 t : Scoped} -> LowerCallbacks -> FC -> Bool -> Leaves t -> LocalEnv vars ->
+                            UOpId -> Ty -> List (Constant, CaseTree' t vars) ->
+                            Maybe (CaseTree' t vars) -> LowerTarget -> FnBuilder ->
+                            LowerM (Op, List UOpId, ArgPayload, FnBuilder)
+  lowerNonScrutConstCases cb fc trusted leaf lenv _ _ [] mDef tgt b0 =
+    maybe (emitUnmatchedCrash fc b0) (\def => lowerTree cb fc trusted leaf lenv def tgt b0) mDef
+  lowerNonScrutConstCases cb fc trusted leaf lenv scrutUid scrutTy ((c, armTree) :: rest) mDef tgt b0 =
+    case (scrutTy, c) of
+      (TF64, Db _) => failE (refuse RefPrimitive fc "pattern matching on Double literals is not supported"
+                               "compare Doubles with == or < instead of pattern matching")
+      _ =>
+        bindL (lowerConstant fc c b0) $ \(cUid, b1) =>
+          let (eqBool, b2) = case scrutTy of
+                TF64 => emitAlu AluFEq TBool [scrutUid, cUid] b1
+                TStr => let (cmp32, ba) = emitExtPair extStrCmp (TInt W32 Signed) [scrutUid, cUid] b1 in cmpEqZero cmp32 ba
+                TBig => let (cmp32, ba) = emitCoreExt symBigCmp [scrutUid, cUid] b1 in cmpEqZero cmp32 ba
+                _    => emitAlu AluEq TBool [scrutUid, cUid] b1
+              (_, _, b3) = enterSubRegion RgnSwitchArm [] b2
+          in bindL (lowerTree cb fc trusted leaf lenv armTree tgt b3) $ \(mOp, mS, mA, b4) =>
+             let (matchR, b5) = finishSubRegion mOp mS mA b4
+                 (_, _, b6)   = enterSubRegion RgnSwitchArm [] b5
+             in bindL (lowerNonScrutConstCases cb fc trusted leaf lenv scrutUid scrutTy rest mDef tgt b6) $ \(eOp, eS, eA, b7) =>
+                let (elseR, b8) = finishSubRegion eOp eS eA b7
+                in ok (OpSwitch, [eqBool], ArgSwitch [(1, matchR)] elseR, b8)
+
+  lowerRuntimeCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Bool -> Leaves t -> LocalEnv vars ->
+                     UOpId -> Ty -> Term vars -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
+                     LowerM (Op, List UOpId, ArgPayload, FnBuilder)
+  lowerRuntimeCase cb fc trusted leaf lenv scrutUid scrutTy scrutTyTerm alts tgt b0 =
+    case alts of
+      [DefaultCase sc]   => lowerTree cb fc trusted leaf lenv sc tgt b0
+      [DelayCase _ _ sc] =>
+        let elemTy = case scrutTy of TMemo el => el; other => other
+            (fUid, b1) = emitMemoForceStmt MemoShared elemTy scrutUid b0
+        in lowerTree cb fc trusted leaf (LCons VErased (LCons (vRt fUid elemTy) lenv)) sc tgt b1
+      (ConCase cn _ cargs sc :: _) => do
+        fullC <- toFullNames cn
+        case show fullC of
+          "PrimIO.MkIORes" =>
+            let vals = case cargs of
+                         [_, _, _] => [VErased, vRt scrutUid scrutTy, VErased]
+                         [_, _]    => [vRt scrutUid scrutTy, VErased]
+                         [_]       => [vRt scrutUid scrutTy]
+                         _         => replicate (length cargs) VErased
+            in lowerTree cb fc trusted leaf (prependLocals cargs vals lenv) sc tgt b0
+          "PrimIO.MkIO" =>
+            let vals = replicate (minus (length cargs) 1) VErased ++ [vRt scrutUid scrutTy]
+            in lowerTree cb fc trusted leaf (prependLocals cargs vals lenv) sc tgt b0
+          _ => dispatchByTy
+      _ => dispatchByTy
+    where
+      mDef : Maybe (CaseTree' t vars)
+      mDef = findDefault alts
+
+      lowerBoolArms : List Integer -> List (CaseAlt' t vars) -> FnBuilder ->
+                      Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
+      lowerBoolArms _ [] b = ok ([], b)
+      lowerBoolArms seen (ConCase cn ctag cargs sc :: rs) b = do
+        fullC <- toFullNames cn
+        let key : Integer = if show fullC == "Prelude.Basics.True" || ctag == 1 then 1 else 0
+        if elem key seen
+          then lowerBoolArms seen rs b
+          else let (_, _, ba) = enterSubRegion RgnSwitchArm [] b
+                   innerEnv = prependLocals cargs (replicate (length cargs) VErased) lenv
+             in bindL (lowerTree cb fc trusted leaf innerEnv sc tgt ba) $ \(op, srcs, arg, bb) =>
+                let (armR, bc) = finishSubRegion op srcs arg bb
+                in bindL (lowerBoolArms (key :: seen) rs bc) $ \(rest, bd) => ok ((key, armR) :: rest, bd)
+      lowerBoolArms seen (_ :: rs) b = lowerBoolArms seen rs b
+
+      lowerSumArms : Nat -> SumInfo -> List Integer -> List (CaseAlt' t vars) -> FnBuilder ->
+                     Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
+      lowerSumArms _ _ _ [] b = ok ([], b)
+      lowerSumArms sid sinfo seen (ConCase cn _ cargs sc :: rs) b = do
+        fullC <- toFullNames cn
+        case find (\ci => ci.ctorName == fullC) sinfo.ctors of
+          Nothing => lowerSumArms sid sinfo seen rs b
+          Just ci =>
+            let key : Integer = cast ci.ctorId in
+            if elem key seen
+              then lowerSumArms sid sinfo seen rs b
+              else if ci.isImpossible
+                then let (_, _, ba) = enterSubRegion RgnSwitchArm [] b
+                         (armR, bd) = finishSubRegion OpCrash [] (ArgCrash CrashNoClauseMatched (fcToLoc fc)) ba
+                     in bindL (lowerSumArms sid sinfo (key :: seen) rs bd) $ \(rest, be) => ok ((key, armR) :: rest, be)
+                else do
+                let (_, _, ba) = enterSubRegion RgnSwitchArm [] b
+                    (fVals, bb) = bindConFields sid ci.ctorId scrutUid ci.erasedPos ci.fieldTys 0 ba
+                case !(refineEnvForCtor fc lenv scrutTyTerm ci.ctorName fVals bb) of
+                  Nothing =>
+                    let (armR, bd) = finishSubRegion OpCrash [] (ArgCrash CrashPremiseFalse (fcToLoc fc)) bb
+                    in bindL (lowerSumArms sid sinfo (key :: seen) rs bd) $ \(rest, be) => ok ((key, armR) :: rest, be)
+                  Just (refEnv, fVals', bb') =>
+                    let innerEnv = prependLocals cargs (drop (minus (length fVals') (length cargs)) fVals') refEnv
+                    in bindL (lowerTree cb fc trusted leaf innerEnv sc tgt bb') $ \(op, srcs, arg, bc) =>
+                       let (armR, bd) = finishSubRegion op srcs arg bc
+                       in bindL (lowerSumArms sid sinfo (key :: seen) rs bd) $ \(rest, be) => ok ((key, armR) :: rest, be)
+      lowerSumArms sid sinfo seen (_ :: rs) b = lowerSumArms sid sinfo seen rs b
+
+      lowerIntArms : List Integer -> List (CaseAlt' t vars) -> FnBuilder ->
+                     Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
+      lowerIntArms _ [] b = ok ([], b)
+      lowerIntArms seen (ConstCase c sc :: rs) b =
+        case constToSwitchKey c of
+          Nothing  => lowerIntArms seen rs b
+          Just key => if elem key seen then lowerIntArms seen rs b
+                      else let (_, _, ba) = enterSubRegion RgnSwitchArm [] b in
+                           bindL (lowerTree cb fc trusted leaf lenv sc tgt ba) $ \(op, srcs, arg, bb) =>
+                           let (armR, bc) = finishSubRegion op srcs arg bb
+                           in bindL (lowerIntArms (key :: seen) rs bc) $ \(rest, bd) => ok ((key, armR) :: rest, bd)
+      lowerIntArms seen (_ :: rs) b = lowerIntArms seen rs b
+
+      dispatchUnionScalar : Nat -> SumInfo -> Ty -> String ->
+                            Core (Either FrontErr (Op, List UOpId, ArgPayload, FnBuilder))
+      dispatchUnionScalar sid sinfo innerTy label =
+        case find (\ci => ci.fieldTys == [innerTy]) sinfo.ctors of
+          Just uci => let (u, b1) = emitField sid uci.ctorId 0 innerTy scrutUid b0
+                      in lowerRuntimeCase cb fc trusted leaf lenv u innerTy scrutTyTerm alts tgt b1
+          Nothing  => failE (refuse RefUnsupported fc ("missing " ++ label ++ " arm in union sum#" ++ show sid) "report this issue")
+
+      dispatchByTy : Core (Either FrontErr (Op, List UOpId, ArgPayload, FnBuilder))
+      dispatchByTy = case scrutTy of
+        TUnit => case alts of
+          (ConCase _ _ cargs sc :: _) => lowerTree cb fc trusted leaf (prependLocals cargs (replicate (length cargs) VErased) lenv) sc tgt b0
+          _ => maybe (emitUnmatchedCrash fc b0) (\sc => lowerTree cb fc trusted leaf lenv sc tgt b0) mDef
+        TBool =>
+          bindL (lowerBoolArms [] alts b0) $ \(arms, b1) =>
+          bindL (buildDefaultArm cb fc trusted leaf lenv mDef tgt b1) $ \(defR, b2) =>
+            ok (OpSwitch, [scrutUid], ArgSwitch arms defR, b2)
+        TBig =>
+          if hasConAlt alts then lowerNatCase cb fc trusted leaf lenv scrutUid alts mDef tgt b0
+          else let cArms = mapMaybe (\case ConstCase c sc => Just (c, sc); _ => Nothing) alts
+               in lowerNonScrutConstCases cb fc trusted leaf lenv scrutUid scrutTy cArms mDef tgt b0
+        TSum sid =>
+          bindL (lookupSumInfo sid) $ \case
+            Nothing    => failE (refuse RefUnsupported fc ("unknown sum#" ++ show sid ++ " in case") "report this issue")
+            Just sinfo =>
+              if sinfo.isUnion
+                then case find (\case ConCase {} => True; _ => False) alts of
+                  Just (ConCase cn ctag _ _) => do
+                    fullC <- toFullNames cn
+                    case show fullC of
+                      "Builtin.MkUnit" => case alts of
+                        (ConCase _ _ cargs sc :: _) =>
+                          lowerTree cb fc trusted leaf (prependLocals cargs (replicate (length cargs) VErased) lenv) sc tgt b0
+                        _ => ok (OpCrash, [], ArgCrash CrashNoClauseMatched (fcToLoc fc), b0)
+                      "Prelude.Basics.True"  => dispatchUnionScalar sid sinfo TBool "Bool"
+                      "Prelude.Basics.False" => dispatchUnionScalar sid sinfo TBool "Bool"
+                      "Prelude.Types.Z"      => dispatchUnionScalar sid sinfo TBig "Nat"
+                      "Prelude.Types.S"      => dispatchUnionScalar sid sinfo TBig "Nat"
+                      _ => bindL (findUnionMemberForCtor fullC ctag sinfo.ctors) $ \case
+                             Just (uci, innerSid) =>
+                               let (u, b1) = emitField sid uci.ctorId 0 (TSum innerSid) scrutUid b0
+                               in lowerRuntimeCase cb fc trusted leaf lenv u (TSum innerSid) scrutTyTerm alts tgt b1
+                             Nothing => failE (refuse RefUnsupported fc ("missing ctor " ++ show fullC ++ " in union sum#" ++ show sid) "report this issue")
+                  _ => maybe (ok (OpCrash, [], ArgCrash CrashNoClauseMatched (fcToLoc fc), b0))
+                             (\sc => lowerTree cb fc trusted leaf lenv sc tgt b0) mDef
+                else case (sinfo.ctors, alts) of
+                  ([c0], ConCase _ _ cargs sc :: _) =>
+                    if c0.isImpossible
+                      then ok (OpCrash, [], ArgCrash CrashNoClauseMatched (fcToLoc fc), b0)
+                      else do
+                      let (fVals, b1) = bindConFields sid 0 scrutUid c0.erasedPos c0.fieldTys 0 b0
+                      case !(refineEnvForCtor fc lenv scrutTyTerm c0.ctorName fVals b1) of
+                        Nothing => ok (OpCrash, [], ArgCrash CrashPremiseFalse (fcToLoc fc), b1)
+                        Just (refEnv, fVals', b1') =>
+                          lowerTree cb fc trusted leaf (prependLocals cargs (drop (minus (length fVals') (length cargs)) fVals') refEnv) sc tgt b1'
+                  _ =>
+                    let (tagUid, b1) = emitTag scrutUid b0
+                    in bindL (lowerSumArms sid sinfo [] alts b1) $ \(arms, b2) =>
+                       bindL (buildDefaultArm cb fc trusted leaf lenv mDef tgt b2) $ \(defR, b3) =>
+                         ok (OpSwitch, [tagUid], ArgSwitch arms defR, b3)
+        _ =>
+          if isScrutTyBool scrutTy
+            then bindL (lowerIntArms [] alts b0) $ \(arms, b1) =>
+                 bindL (buildDefaultArm cb fc trusted leaf lenv mDef tgt b1) $ \(defR, b2) =>
+                   ok (OpSwitch, [scrutUid], ArgSwitch arms defR, b2)
+            else let cArms = mapMaybe (\case ConstCase c sc => Just (c, sc); _ => Nothing) alts
+                 in lowerNonScrutConstCases cb fc trusted leaf lenv scrutUid scrutTy cArms mDef tgt b0
+
+  public export
+  lowerTree : {0 t : Scoped} -> LowerCallbacks -> FC -> Bool -> Leaves t -> LocalEnv vars ->
+              CaseTree' t vars -> LowerTarget -> FnBuilder ->
+              LowerM (Op, List UOpId, ArgPayload, FnBuilder)
+  lowerTree cb fc trusted leaf lenv (STerm _ rhs) tgt b0 = do
+    tm <- leafTerm leaf rhs
+    cb.cbLowerTail fc trusted lenv (replace {p = Term} (appendNilRightNeutral vars) tm) tgt b0
+  lowerTree _ fc _ _ _ Unmatched _ b0 = emitUnmatchedCrash fc b0
+  lowerTree _ fc _ _ _ Impossible _ b0 = do
+    st <- get LSt
+    ok (OpCrash, [], ArgCrash CrashPremiseFalse (crashLoc st fc), b0)
+  lowerTree cb fc trusted leaf lenv (Case idx p scrutTyLeaf alts) tgt b0 =
+    let scrutTyAct : Core (Term vars)
+        scrutTyAct = do st0 <- leafTerm leaf scrutTyLeaf; pure (replace {p = Term} (appendNilRightNeutral vars) st0)
+    in case lookupLocal idx lenv p of
+      VStatic sTm => lowerStaticCase cb fc trusted leaf lenv sTm alts tgt b0
+      VStaticCap capTm capVals =>
+        peelCapLams lenv (weakenClosed lenv capTm) capVals [] $ \extEnv, bodyTm, _ =>
+          let (h, hArgs) = unwindApp bodyTm in
+          case h of
+            Ref _ (DataCon dtag _) dname => do
+              fullD <- toFullNames dname
+              let matchAlt : List (CaseAlt' t vars) -> Core (Either FrontErr (Op, List UOpId, ArgPayload, FnBuilder))
+                  matchAlt [] = ok (OpCrash, [], ArgCrash CrashNoClauseMatched (fcToLoc fc), b0)
+                  matchAlt (DefaultCase sc :: _) = lowerTree cb fc trusted leaf lenv sc tgt b0
+                  matchAlt (ConCase cname ctag cargs sc :: rest) = do
+                    fullC <- toFullNames cname
+                    if fullD == fullC || dtag == ctag
+                      then let fArgs = drop (minus (length hArgs) (length cargs)) hArgs
+                               fVals = map (\fa => let (ct, cs) = abstractRuntimeLocals fc extEnv fa
+                                                   in if isNil cs then VStatic ct else VStaticCap ct cs) fArgs
+                           in lowerTree cb fc trusted leaf (prependLocals cargs fVals lenv) sc tgt b0
+                      else matchAlt rest
+                  matchAlt (_ :: rest) = matchAlt rest
+              matchAlt alts
+            _ => do
+              st <- scrutTyAct
+              bindL (lowerTypeTerm fc (substStaticEnv lenv st)) $ \sTy =>
+                bindL (cb.cbLowerExpr fc extEnv bodyTm sTy b0) $ \(u, b1) =>
+                  lowerRuntimeCase cb fc trusted leaf lenv u sTy st alts tgt b1
+      VErased =>
+        let isLiveTree : {0 vs : Scope} -> CaseTree' t vs -> Bool
+            isLiveTree Unmatched  = False
+            isLiveTree Impossible = False
+            isLiveTree _          = True
+            isLiveAlt : CaseAlt' t vars -> Bool
+            isLiveAlt (ConCase _ _ _ sc) = isLiveTree sc
+            isLiveAlt (DelayCase _ _ sc) = isLiveTree sc
+            isLiveAlt (ConstCase _ sc)   = isLiveTree sc
+            isLiveAlt (DefaultCase sc)   = isLiveTree sc
+            liveAlts = filter isLiveAlt alts
+        in case find (\case ConCase {} => True; _ => False) liveAlts of
+             Just (ConCase cn _ cargs sc) => do
+               st <- scrutTyAct
+               fullC <- toFullNames cn
+               case !(refineEnvForCtor fc lenv st fullC [] b0) of
+                 Nothing => ok (OpCrash, [], ArgCrash CrashPremiseFalse (fcToLoc fc), b0)
+                 Just (refEnv, _, b1) =>
+                   lowerTree cb fc trusted leaf (prependLocals cargs (replicate (length cargs) VErased) refEnv) sc tgt b1
+             _ => case findDefault liveAlts of
+                    Just sc => lowerTree cb fc trusted leaf lenv sc tgt b0
+                    Nothing => if trusted then ok (OpUnreachable, [], ArgUnreachable True, b0)
+                               else ok (OpCrash, [], ArgCrash CrashPremiseFalse (fcToLoc fc), b0)
+      v => case rtValOf v of
+        Just (uid, ty) => scrutTyAct >>= \st => lowerRuntimeCase cb fc trusted leaf lenv uid ty st alts tgt b0
+        Nothing        => emitUnmatchedCrash fc b0

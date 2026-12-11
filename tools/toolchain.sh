@@ -61,13 +61,10 @@ prefix_stamp=.built
 # knowngen, which `make check` runs; and specgen, which writes the
 # specification's outputs and which `make build` runs to compare them.
 idris_build=$root/build/idris
-idris_llvm_front_built=$root/compiler/build/exec/idris-llvm-front
-knowngen=$root/build/knowngen/exec/knowngen
-specgen=$root/compiler/spec/build/exec/specgen
-# The stage-2 LLVM/MLIR: clang, lld, mlir-opt, mlir-translate,
-# opt, llc, llvm-nm, FileCheck, not, count, with the runtimes beside them,
-# their configuration file and the CMake toolchain file every preset reads.
-# One prefix on every host (tools/bootstrap.sh).
+idris_llvm_front_built=$root/compiler/front/build/exec/idris-llvm-front
+# The stage-2 LLVM: clang, lld, opt, llc, llvm-nm, FileCheck, not, count,
+# with the runtimes beside them, their configuration file and the CMake
+# toolchain file every preset reads. One prefix on every host (tools/bootstrap.sh).
 llvm_prefix=$toolchain/llvm
 llvm_bin=$llvm_prefix/bin
 # The configure preset `make build` uses (CMakePresets.json) and the
@@ -88,15 +85,11 @@ pinned_cc=$llvm_bin/clang
 # The sysroot programs link against: GMP, beside the system's C library.
 sysroot=$toolchain/sysroot
 cmake=$toolchain/cmake/bin/cmake
-# What `make build` makes: idris-llvm, the one command, with its frontend
-# beside it, where idris-llvm runs it (a link to the frontend Idris
-# builds, idris_llvm_front_built), and the dialect's tools.
+# What `make build` makes: idris-llvm (C++ backend) and idris-llvm-front (Idris 2 frontend).
 idris_llvm=$dev_prefix/core/idris-llvm
-idris_llvm_front=$dev_prefix/core/idris-llvm-front
-idris_llvm_opt=$dev_prefix/core/idris-llvm-opt
+idris_llvm_front=$idris_llvm_front_built
 self_idris_llvm=$self_prefix/core/idris-llvm
-self_idris_llvm_front=$self_prefix/core/idris-llvm-front
-idris_llvm_tblgen=$dev_prefix/core/idris-llvm-tblgen
+self_idris_llvm_front=$idris_llvm_front_built
 
 # stamp_field PREFIX KEY: a string of PREFIX/provenance.json, the stamp a
 # bootstrap writes once every step of it succeeded.

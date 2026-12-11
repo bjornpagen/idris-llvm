@@ -388,7 +388,9 @@ checkAlternativeDelayed : {vars : _} ->
                           (delayed : Bool) -> (expected : Glued vars) ->
                           Core (Term vars, Glued vars)
 checkAlternativeDelayed rig elabinfo nest env fc uniq alts solvemode delayed expected
-    = do alts' <- pruneByType env !(getNF expected) alts
+    = do alts' <- if delayed
+                     then pruneByType env !(getNF expected) alts
+                     else pure alts
 
          logGlueNF "elab.ambiguous" 5 (fastConcat
              [ "Ambiguous elaboration"
@@ -406,12 +408,14 @@ checkAlternativeDelayed rig elabinfo nest env fc uniq alts solvemode delayed exp
              (getName t,
               do res <- checkImp rig elabinfo
                                  nest env t (Just expected)
-                 -- Do it twice for interface resolution;
-                 -- first pass gets the determining argument
-                 -- (maybe rethink this, there should be a better
-                 -- way that allows one pass)
+                 -- Run a second pass for interface resolution only if the first
+                 -- pass solved a hole/guess or made a hole invertible;
+                 -- otherwise a second pass repeats identical work.
+                 before <- solvedCount <$> get UST
                  solveConstraints solvemode Normal
-                 solveConstraints solvemode Normal
+                 after <- solvedCount <$> get UST
+                 when (after /= before) $
+                   solveConstraints solvemode Normal
                  log "elab.ambiguous" 10 $ show (getName t) ++ " success"
                  logTermNF "elab.ambiguous" 10 "Result" env (fst res)
                  pure res)) alts')
@@ -441,10 +445,10 @@ checkAlternative rig elabinfo nest env fc (UniqueDefault def) alts mexpected
              \dl, delayed, exp =>
                checkDefaultDelayed {dl} rig elabinfo nest env fc def alts solvemode delayed exp
 checkAlternative rig elabinfo nest env fc uniq alts mexpected
-    = do alts' <- maybe (Core.pure [])
+    = do alts' <- maybe (Core.pure alts)
                         (\exp => pruneByType env !(getNF exp) alts) mexpected
-         case alts' of
-           [alt] => checkImp rig elabinfo nest env alt mexpected
+         case (mexpected, alts') of
+           (Just _, [alt]) => checkImp rig elabinfo nest env alt mexpected
            _ =>
              do expected <- maybe (do nm <- genName (known KaltTy)
                                       u <- uniVar fc
@@ -456,7 +460,7 @@ checkAlternative rig elabinfo nest env fc uniq alts mexpected
                                       _ => inTerm
                 delayOnFailure fc rig env expected ambiguous Ambiguity $
                      \dl, delayed, exp =>
-                       checkAlternativeDelayed {dl} rig elabinfo nest env fc uniq alts solvemode delayed exp
+                       checkAlternativeDelayed {dl} rig elabinfo nest env fc uniq alts' solvemode delayed exp
 
 ------------------------------------------------------------------------------
 -- The syntax that writes a type and a value of it alike

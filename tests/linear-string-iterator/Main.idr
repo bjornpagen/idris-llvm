@@ -1,4 +1,4 @@
--- The linear string iterator of libs/mlir-linear, with contrib's API: for
+-- The linear string iterator of libs/idris-linear, with contrib's API: for
 -- each string, constant or read from stdin, its characters counted by
 -- foldl, the sum of their code points by a loop over uncons, what is left
 -- after two characters (withIteratorString), and whether unpack gives the

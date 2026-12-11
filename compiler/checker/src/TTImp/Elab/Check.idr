@@ -461,11 +461,11 @@ searchVar fc rig def env nest n ty
              Just ndef <- lookupCtxtExact n' (gamma defs)
                  | Nothing => pure (vs ** (f, env'))
              let nt = getDefNameType ndef
-             let app = tmf fc nt
+             let s = mkSizeOf vs
+             let app' = weakenNs s (tmf fc nt)
              let ty = ndef.type
-             let tyenv = useVars (getArgs app) (embed ty)
-             let binder = Let fc top (weakenNs (mkSizeOf vs) app)
-                                     (weakenNs (mkSizeOf vs) tyenv)
+             let tyenv = useVars (getArgs app') (embed ty)
+             let binder = Let fc top app' tyenv
              varn <- toFullNames n'
              pure ((varn :: vs) **
                     (\t => f (Bind fc varn binder t),

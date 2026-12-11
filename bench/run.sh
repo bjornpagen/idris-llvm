@@ -206,7 +206,7 @@ idris_sources() {
 
 # build LABEL: the command that runs the benchmark built one way, in $cmd,
 # or nothing if that compiler has no build of it (Chez, for a program over
-# mlir-array) or failed; a failure is reported.
+# idris-array) or failed; a failure is reported.
 build() {
   cmd=
   missing=
@@ -223,7 +223,7 @@ build() {
     'Idris Chez')
       # The array library's generating set means only what this compiler
       # makes of it, so a program over it has no Chez column.
-      case " $packages " in *' -p mlir-array '*) missing=yes; return ;; esac
+      case " $packages " in *' -p idris-array '*) missing=yes; return ;; esac
       idris_sources "$work/chez"
       # shellcheck disable=SC2086 # the packages are words
       (cd "$work/chez" && export IDRIS2_PREFIX="$idris_prefix" IDRIS2_PACKAGE_PATH="$host_packages" &&

@@ -11,6 +11,7 @@ import Core.Options
 import Core.UnifyState
 import Core.Value
 
+import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
 import Libraries.Data.SnocList.SizeOf
 
@@ -82,6 +83,10 @@ data HoleUse = TakesUse | TakesNone
 ||| The hole use of a variable used as `used` outside its holes.
 holeUseOf : RigCount -> HoleUse
 holeUseOf used = if isErased used then TakesUse else TakesNone
+
+-- Short-circuit hole usage traversals in O(1) when no open holes remain.
+hasOpenHoles : {auto u : Ref UST UState} -> Core Bool
+hasOpenHoles = pure (not (IntMap.isEmpty (holes !(get UST))))
 
 mutual
   updateHoleUsageArgs : {0 vars : _} ->
@@ -206,7 +211,7 @@ mutual
   lcheck rig env (Ref fc nt fn)
       = do logC "quantity" 15 $ do pure "lcheck Ref \{show (nt)} \{show !(toFullNames fn)}"
            ty <- lcheckDef fc rig env fn
-           pure (Ref fc nt fn, gnf env (embed ty), [])
+           pure (Ref fc nt fn, gnfClosed env ty, [])
 
   -- If the meta has a definition, and we're not in Rig0, expand it first
   -- and check the result.
@@ -249,7 +254,7 @@ mutual
                              = case definition gdef of
                                     Hole {} => unusedHoleArgs args gty
                                     _ => gty
-                      nty <- nf defs env (embed ty)
+                      nty <- nfClosed defs env ty
                       lcheckMeta rig env fc n idx args [] nty
     where
       unusedHoleArgs : List a -> Term vs -> Term vs
@@ -273,10 +278,12 @@ mutual
 
            let (used_in, usedOutside) = closeScope usedsc
            holeFound <- if isLinear (multiplicity b')
-                           then updateHoleUsage (holeUseOf used_in)
-                                         first
-                                         (map weaken (getErased env'))
-                                         sc'
+                           then if !(hasOpenHoles)
+                                   then updateHoleUsage (holeUseOf used_in)
+                                                 first
+                                                 (map weaken (getErased env'))
+                                                 sc'
+                                   else pure False
                            else pure False
 
            -- if there's a hole, assume it will contain the missing usage
@@ -477,7 +484,9 @@ mutual
                  (True, Local _ _ idx p) =>
                    do rest <- getCaseUsage tel env args uses rhs
                       let used_in = uses !! binderOf (MkVar p)
-                      holeFound <- updateHoleUsage (holeUseOf used_in) (MkVar p) [] rhs
+                      holeFound <- if !(hasOpenHoles)
+                                      then updateHoleUsage (holeUseOf used_in) (MkVar p) [] rhs
+                                      else pure False
                       let ause = case used_in of
                                       Rig0 => if holeFound then UseUnknown else Use0
                                       _ => Use1
@@ -520,7 +529,9 @@ mutual
                let used_in = uses !! binderOf pos
 
                holeFound <- if isLinear (multiplicity b)
-                               then updateHoleUsage (holeUseOf used_in) pos [] tm
+                               then if !(hasOpenHoles)
+                                       then updateHoleUsage (holeUseOf used_in) pos [] tm
+                                       else pure False
                                else pure False
                let used = if isLinear ((multiplicity b) |*| rig) &&
                              holeFound && isErased used_in
@@ -707,7 +718,9 @@ checkEnvUsage fc s rig {vars = nm :: xs} (b :: env) usage uses tm
          let used_in = uses !! binderOf pos
 
          holeFound <- if isLinear (multiplicity b)
-                         then updateHoleUsage (holeUseOf used_in) pos [] tm
+                         then if !(hasOpenHoles)
+                                 then updateHoleUsage (holeUseOf used_in) pos [] tm
+                                 else pure False
                          else pure False
          let used = if isLinear ((multiplicity b) |*| rig) &&
                        holeFound && isErased used_in

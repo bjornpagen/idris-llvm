@@ -235,6 +235,11 @@ empty : IntMap v
 empty = Empty
 
 export
+isEmpty : IntMap v -> Bool
+isEmpty Empty = True
+isEmpty _ = False
+
+export
 lookup : Int -> IntMap v -> Maybe v
 lookup _ Empty = Nothing
 lookup k (M _ t) = treeLookup k t

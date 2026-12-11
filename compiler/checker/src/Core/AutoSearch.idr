@@ -220,12 +220,13 @@ viaHints : Via -> List Name
 viaHints (ByHint n) = [n]
 viaHints _ = []
 
--- A goal the search took up, as the path rule reads it.
+-- A goal the search took up, as the path rule reads it. Its closed term is
+-- built lazily because it is only inspected if a later goal grows from it.
 record Visited where
   constructor MkVisited
   family : Name
   arguments : List Shape
-  goal : ClosedTerm
+  goal : () -> ClosedTerm
   reachedBy : Via
 
 -- What the search knows of the path that led to the goal it is given: how
@@ -436,6 +437,19 @@ getUsableEnv {vars = v :: vs} {done} fc rigc p (b :: env)
 ||| upstream's context holds no such definition either, and its search
 ||| fails there with the name undefined, as this one does, which the retry
 ||| turns into a failed goal.
+||| The determining argument positions of the type constructor `target`
+||| (empty when `defaults` is set, since default hints ignore determining
+||| positions), read directly from its `TCon` entry without scanning hints.
+getDetArgs : {auto c : Ref Ctxt Defs} ->
+             FC -> (defaults : Bool) -> Name -> Core NatSet
+getDetArgs fc defaults target
+    = do defs <- get Ctxt
+         Just (_, def) <- lookupCtxtExactI target (gamma defs)
+           | Nothing => throw (UndefinedName fc target)
+         let TCon _ _ dets _ _ _ _ = definition def
+           | _ => throw (UndefinedName fc target)
+         pure (if defaults then NatSet.empty else dets)
+
 getSearchData : {auto c : Ref Ctxt Defs} ->
                 FC -> (defaults : Bool) -> Name ->
                 Core SearchData
@@ -445,24 +459,21 @@ getSearchData fc defaults target
            | Nothing => throw (UndefinedName fc target)
          let TCon _ _ dets u _ _ _ = definition def
            | _ => throw (UndefinedName fc target)
+         let noHidden = NameMap.null (hidden (gamma defs))
          hs <- case lookup !(toFullNames target) (typeHints defs) of
-                       Just hs => filterM (\x => notHidden x (gamma defs)) hs
+                       Just hs => filterVisible noHidden (gamma defs) hs
                        Nothing => pure []
          if defaults
-            then let defns = map fst !(filterM (\x => if isDefault x
-                                                         then notHidden x (gamma defs)
-                                                         else pure False)
-                                             (toList (autoHints defs))) in
-                     pure (MkSearchData NatSet.empty [(False, defns)])
-            else let opens = map fst !(filterM (\x => notHidden x (gamma defs))
-                                             (toList (openHints defs)))
-                     autos = map fst !(filterM (\x => if isDefault x
-                                                         then pure False
-                                                         else notHidden x (gamma defs))
-                                             (toList (autoHints defs)))
-                     tyhs = map fst (filter direct hs)
-                     chasers = map fst (filter (not . direct) hs) in
-                     pure (MkSearchData dets (filter (isCons . snd)
+            then do defns <- map fst <$> filterVisible noHidden (gamma defs)
+                                           (filter isDefault (toList (autoHints defs)))
+                    pure (MkSearchData NatSet.empty [(False, defns)])
+            else do opens <- map fst <$> filterVisible noHidden (gamma defs)
+                                           (toList (openHints defs))
+                    autos <- map fst <$> filterVisible noHidden (gamma defs)
+                                           (filter (not . isDefault) (toList (autoHints defs)))
+                    let tyhs = map fst (filter direct hs)
+                    let chasers = map fst (filter (not . direct) hs)
+                    pure (MkSearchData dets (filter (isCons . snd)
                                [(False, opens),
                                 (False, autos),
                                 (not (uniqueAuto u), tyhs),
@@ -474,6 +485,11 @@ getSearchData fc defaults target
     notHidden (n, _) ctxt = do
       fulln <- toFullNames n
       pure $ not (isHidden fulln ctxt)
+
+    -- Skip per-hint `toFullNames` + `isHidden` lookups when nothing is hidden.
+    filterVisible : forall a. Bool -> Context -> List (Name, a) -> Core (List (Name, a))
+    filterVisible True _ xs = pure xs
+    filterVisible False ctxt xs = filterM (\x => notHidden x ctxt) xs
 
     isDefault : (Name, Bool) -> Bool
     isDefault = snd
@@ -492,8 +508,10 @@ usableLocal defaults env (NApp fc (NMeta (PV {}) _ _) args)
 usableLocal defaults env (NApp fc (NMeta {}) args)
     = pure False
 usableLocal {vars} defaults env (NTCon tfc n _ args)
-    = do sd <- getSearchData tfc (not defaults) n
-         usableLocalArg 0 (detArgs sd) (map snd args)
+    = do dets <- getDetArgs tfc (not defaults) n
+         if not defaults
+            then pure True
+            else usableLocalArg 0 dets (map snd args)
   -- usable if none of the determining arguments of the local's type are
   -- holes
   where
@@ -687,17 +705,8 @@ searchName : {vars : _} ->
              Core (Searched (Term vars))
 searchName fc rigc defaults trying track def top env target (n, ndef)
     = do defs <- get Ctxt
-         when (not (visibleInAny (!getNS :: !getNestedNS)
-                                 (fullname ndef) (collapseDefault $ visibility ndef))) $
-            throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing)
-         when (BlockedHint `elem` flags ndef) $
-            throw (CantSolveGoal fc (gamma defs) Env.empty top Nothing)
-
          let ty = ndef.type
-         when (isErased ty) $
-            throw (CantSolveGoal fc (gamma defs) [] top Nothing)
-
-         nty <- nf defs env (embed ty)
+         nty <- nfClosed defs env ty
          logNF "auto" 10 ("Searching Name " ++ show n) env nty
          (args, appTy) <- mkArgs fc rigc env nty
          ures <- unify inTerm fc env target appTy
@@ -733,14 +742,18 @@ searchNames fc rigc defaults trying track defining topty env ambig (n :: ns) tar
             then anyOne fc env topty elabs
             else exactlyOne fc env topty target elabs
   where
+    -- Filter visibility, blocked hints, and erased types once up front before
+    -- spawning speculative search branches in `anyOne` / `exactlyOne`.
     visible : Context ->
               List Namespace -> Name -> Core (Maybe (Name, GlobalDef))
     visible gam nspace n
         = do Just def <- lookupCtxtExact n gam
                   | Nothing => pure Nothing
-             if visibleInAny nspace n (collapseDefault $ visibility def)
+             if visibleInAny nspace (fullname def) (collapseDefault $ visibility def)
+                && not (BlockedHint `elem` flags def)
+                && not (isErased def.type)
                 then pure $ Just (n, def)
-                else pure $ Nothing
+                else pure Nothing
 
 concreteDets : {vars : _} ->
                {auto c : Ref Ctxt Defs} ->
@@ -765,8 +778,8 @@ concreteDets {vars} fc defaults env top pos dets (arg :: args)
         = do scnf <- applyScope defs sc (toClosure defaultOpts env (Erased nfc Placeholder))
              concrete defs scnf False
     concrete defs (NTCon _ n a args) atTop
-        = do sd <- getSearchData fc False n
-             let args' = NatSet.take (detArgs sd) args
+        = do dets <- getDetArgs fc False n
+             let args' = NatSet.take dets args
              traverse_ (\ parg => do argnf <- evalClosure defs parg
                                      concrete defs argnf False) (map snd args')
     concrete defs (NDCon nfc n t a args) atTop
@@ -799,14 +812,14 @@ checkConcreteDets fc defaults env top (NTCon tfc tyn a args)
                              bnf <- evalClosure defs bty
                              checkConcreteDets fc defaults env top anf
                              checkConcreteDets fc defaults env top bnf
-                      _ => do sd <- getSearchData fc defaults tyn
-                              concreteDets fc defaults env top 0 (detArgs sd) (map snd args)
+                      _ => do dets <- getDetArgs fc defaults tyn
+                              concreteDets fc defaults env top 0 dets (map snd args)
             else
-              do sd <- getSearchData fc defaults tyn
+              do dets <- getDetArgs fc defaults tyn
                  logC "auto.determining" 10 $
                    do pure $ "Determining arguments for " ++ show !(toFullNames tyn)
-                                 ++ " " ++ show (detArgs sd)
-                 concreteDets fc defaults env top 0 (detArgs sd) (map snd args)
+                                 ++ " " ++ show dets
+                 concreteDets fc defaults env top 0 dets (map snd args)
 checkConcreteDets fc defaults env top _
     = pure ()
 
@@ -870,14 +883,14 @@ searchType {vars} fc rigc defaults trying track def checkdets top env target
         = do defs <- get Ctxt
              tms <- traverse (\a => quote defs env (toHolesOnly a)) args
              let shapes = map (shapeIn track.bound 0) tms
-             let goal = abstractEnvType fc env target
              case grownFrom tyn shapes track of
-                  Nothing => pure (Found ({ visited $= (MkVisited tyn shapes goal track.via ::) } track))
+                  Nothing =>
+                    pure (Found ({ visited $= (MkVisited tyn shapes (\() => abstractEnvType fc env target) track.via ::) } track))
                   Just (earlier, hints) =>
-                     let growth = if any hasUnknown earlier.arguments || any hasUnknown shapes
-                                     then ThroughUnknowns
-                                     else Settled in
-                         pure (Grows (MkGrown growth (gamma defs) earlier.goal goal hints))
+                    let growth = if any hasUnknown earlier.arguments || any hasUnknown shapes
+                                    then ThroughUnknowns
+                                    else Settled in
+                        pure (Grows (MkGrown growth (gamma defs) (earlier.goal ()) (abstractEnvType fc env target) hints))
 
     -- Take the earliest failure (that's when we look inside pairs,
     -- typically, and it's best to be more precise)

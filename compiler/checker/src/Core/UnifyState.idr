@@ -276,6 +276,10 @@ record UState where
   -- solution that is no alias retries every search the class holds back,
   -- an alias and the unknown made invertible only the woken.
   waits : UnionFind Waits
+  -- Monotonic revision counter incremented whenever a hole or guess is solved
+  -- or made invertible, allowing O(1) progress checks across solver passes and
+  -- delayed elaboration retries.
+  solvedCount : Int
   logging : Bool
 
 export
@@ -293,6 +297,7 @@ initUState = MkUState
   , blockOrdinals = empty
   , nextConstraint = 0
   , waits = UnionFind.empty
+  , solvedCount = 0
   , logging = False
   }
 
@@ -436,7 +441,9 @@ madeInvertible : {auto u : Ref UST UState} -> Int -> Core ()
 madeInvertible n
     = update UST $ \ust =>
         let (woken, rest) = takeWoken n ust.waits in
-            { waits := rest, guesses $= release woken } ust
+            { waits := rest,
+              guesses $= release woken,
+              solvedCount $= (+ 1) } ust
 
 -- A search woken by a change to any of the unknowns.
 wokenBy : (search : Int) -> (unknowns : List Int) ->
@@ -492,7 +499,8 @@ dropHole : {auto u : Ref UST UState} -> Int -> Core ()
 dropHole n
     = update UST { holes $= delete n,
                    currentHoles $= delete n,
-                   delayedHoles $= delete n }
+                   delayedHoles $= delete n,
+                   solvedCount $= (+ 1) }
 
 ||| A hole solved: every search its class holds back is retried.
 export
@@ -546,7 +554,10 @@ export
 removeGuess : {auto u : Ref UST UState} ->
               Int -> Core ()
 removeGuess n
-    = do update UST { guesses $= \gs => maybe gs snd (takeGuess n gs) }
+    = do update UST (\ust =>
+           case takeGuess n ust.guesses of
+                Just (_, gs') => { guesses := gs', solvedCount $= (+ 1) } ust
+                Nothing => ust)
          settle n
 
 -- Get all of the hole data

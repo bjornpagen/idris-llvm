@@ -26,12 +26,12 @@ mutual
       = do defs <- get Ctxt
            Just ty <- lookupTyExact n (gamma defs)
                | Nothing => throw (UndefinedName fc n)
-           pure $ gnf env (embed ty)
+           pure $ gnfClosed env ty
   chk env (Meta fc n i args)
       = do defs <- get Ctxt
            Just mty <- lookupTyExact (Resolved i) (gamma defs)
                | Nothing => throw (UndefinedName fc n)
-           chkMeta fc env !(nf defs env (embed mty)) args
+           chkMeta fc env !(nfClosed defs env mty) args
   chk env (Bind fc nm b sc)
       = do bt <- chkBinder env b
            sct <- chk {vars = nm :: _} (b :: env) sc

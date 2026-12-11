@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2026 Bjorn Pagen
 ||| A stored definition's terms: columns in preorder, frozen arrays of
-||| `mlir-array`, so that every read of one is a pure read of an immutable
+||| `idris-array`, so that every read of one is a pure read of an immutable
 ||| value.
 |||
 ||| A definition's terms (its type, its case tree's, its clauses' and their
@@ -24,7 +24,7 @@
 ||| a node's slots are its own and its parts', its bound bounds its locals,
 ||| a location's locale is in the table, a row names one of the locations,
 ||| and a root's slots are in the column and its scope holds its locals.
-||| Freezing lays every one, but the columns are `mlir-array`'s arrays, of
+||| Freezing lays every one, but the columns are `idris-array`'s arrays, of
 ||| which a type knows nothing element by element, and a TTC is bytes, so
 ||| `arenaOf` and `rootIn` decide them, once, where the columns are read,
 ||| and every read after takes them, erased or in its type, and checks

@@ -1,6 +1,6 @@
 module Main
 
--- XXH3's 128-bit hash, seed 0 and the default secret, from the mlir-hash
+-- XXH3's 128-bit hash, seed 0 and the default secret, from the idris-hash
 -- library: the hash the frontend takes the low half of when a key's print
 -- loses part of an instance's identity. Its oracle is the reference's own
 -- values: the hash of the first n bytes of the reference's sanity buffer

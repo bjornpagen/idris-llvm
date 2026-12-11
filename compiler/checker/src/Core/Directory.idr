@@ -66,6 +66,13 @@ extraSearchDirectories =
      pure (map (\x => (x </> show ttcVersion, InExtraDir x)) (extra_dirs d)
            ++ map (\p => (p.dir </> show ttcVersion, InPackage p)) (package_dirs d))
 
+export
+ttcSearchDirectories : {auto c : Ref Ctxt Defs} -> Core (List (String, Found))
+ttcSearchDirectories =
+  do bdir <- ttcBuildDirectory
+     ttcs <- extraSearchDirectories
+     pure ((bdir, InBuild) :: ttcs)
+
 ------------------------------------------------------------------------
 
 ||| List of valid extensions in Idris as strings.
@@ -104,6 +111,27 @@ firstAvailable (f :: fs)
          coreLift $ closeFile ok
          pure (Just f)
 
+export
+nsToPathWith : Ref Files ModuleFiles -> List (String, Found) ->
+               FC -> ModuleIdent -> Core (Either Error CheckedFile)
+nsToPathWith files dirs loc ns
+    = do m <- moduleNumber files ns
+         Nothing <- lookup m.number . (.found) <$> get Files @{files}
+           | Just f => pure (Right f)
+         let fnameBase = ModuleIdent.toPath ns
+         Just f <- firstFound m (map (\(p, w) => (cleanPath $ p </> fnameBase <.> "ttc", w)) dirs)
+            | Nothing => pure (Left (ModuleNotFound loc ns))
+         update Files @{files} { found $= insert m.number f }
+         pure (Right f)
+  where
+    firstFound : ModuleNumber -> List (String, Found) -> Core (Maybe CheckedFile)
+    firstFound m [] = pure Nothing
+    firstFound m ((f, w) :: fs)
+        = do Right ok <- coreLift $ openFile f Read
+               | Left _ => firstFound m fs
+             coreLift $ closeFile ok
+             pure (Just (MkCheckedFile f w m))
+
 -- Given a namespace, return the checked module, looking first in the build
 -- directory then in the extra directories and the packages: searched the
 -- first time the session asks, and kept until it writes the module's file.
@@ -112,24 +140,8 @@ nsToPath : {auto c : Ref Ctxt Defs} ->
            FC -> ModuleIdent -> Core (Either Error CheckedFile)
 nsToPath loc ns
     = do files <- (.files) <$> get Ctxt
-         m <- moduleNumber files ns
-         Nothing <- lookup m.number . (.found) <$> get Files @{files}
-           | Just f => pure (Right f)
-         bdir <- ttcBuildDirectory
-         ttcs <- extraSearchDirectories
-         let fnameBase = ModuleIdent.toPath ns
-         Just f <- firstFound m (map (\(p, w) => (cleanPath $ p </> fnameBase <.> "ttc", w))
-                                     ((bdir, InBuild) :: ttcs))
-            | Nothing => pure (Left (ModuleNotFound loc ns))
-         update Files @{files} { found $= insert m.number f }
-         pure (Right f)
-  where
-    firstFound : ModuleNumber -> List (String, Found) -> Core (Maybe CheckedFile)
-    firstFound m [] = pure Nothing
-    firstFound m ((f, w) :: fs)
-        = do Just _ <- firstAvailable [f]
-               | Nothing => firstFound m fs
-             pure (Just (MkCheckedFile f w m))
+         dirs <- ttcSearchDirectories
+         nsToPathWith files dirs loc ns
 
 ||| The source of a module of the project, by the path its name gives,
 ||| relative to the working directory; none for a module the project holds

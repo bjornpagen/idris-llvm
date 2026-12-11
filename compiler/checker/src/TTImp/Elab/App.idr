@@ -59,7 +59,7 @@ getNameType elabMode rigc env fc x
                    checkDeprecation fc def
                  rigSafe (multiplicity def) rigc
                  let nt = getDefNameType def
-                 pure (Ref fc nt (Resolved i), gnf env (embed def.type))
+                 pure (Ref fc nt (Resolved i), gnfClosed env def.type)
   where
     rigSafe : RigCount -> RigCount -> Core ()
     rigSafe lhs rhs = when (lhs < rhs) $
@@ -95,22 +95,13 @@ getVarType elabMode rigc nest env fc x
                          let nt = getDefNameType ndef
                              tm = tmf fc nt in
                              do let ty = ndef.type
-                                let tyenv = useVars (getArgs tm) (embed ty)
+                                let gty = gnfClosedWith env (getArgs tm) ty
                                 checkVisibleNS fc (fullname ndef) (collapseDefault $ visibility ndef)
-                                logTerm "elab" 5 ("Type of " ++ show n') tyenv
+                                logGlue "elab" 5 ("Type of " ++ show n') gty
                                 logTerm "elab" 5 ("Expands to") tm
                                 log "elab" 5 $ "Arg length " ++ show arglen
 
-                                pure (tm, arglen, gnf env tyenv)
-    where
-      useVars : {vars : _} ->
-                List (Term vars) -> Term vars -> Term vars
-      useVars [] sc = sc
-      useVars (a :: as) (Bind bfc n (Pi fc c _ ty) sc)
-           = Bind bfc n (Let fc c a ty) (useVars (map weaken as) sc)
-      useVars as (Bind bfc n (Let fc c v ty) sc)
-           = Bind bfc n (Let fc c v ty) (useVars (map weaken as) sc)
-      useVars _ sc = sc -- Can't happen?
+                                pure (tm, arglen, gty)
 
 mutual
   makeImplicit : {vars : _} ->

@@ -241,30 +241,32 @@ writeTTCFile b file_in
 ||| locales, read the first time the session reads the file, and passed
 ||| over at every later read, which starts at the body as the session found
 ||| it.
-tablesOf : {auto c : Ref Ctxt Defs} -> {auto b : Ref Bin Binary} ->
-           ModuleNumber -> Core FileTables
-tablesOf m
-    = do files <- (.files) <$> get Ctxt
-         Nothing <- lookup m.number . (.identified) <$> get Files @{files}
+tablesOfWith : Ref Files ModuleFiles -> Ref Interned Idents ->
+               {auto b : Ref Bin Binary} ->
+               ModuleNumber -> Core FileTables
+tablesOfWith files idents m
+    = do Nothing <- lookup m.number . (.identified) <$> get Files @{files}
            | Just known => do update Bin { loc := known.bodyAt }
                               pure known.tables
-         spellings <- withIdents getSpellings
+         spellings <- getSpellings {ids = idents}
          tables <- getTables spellings
          at <- (.loc) <$> get Bin
          update Files @{files} { identified $= insert m.number (MkIdentifiedFile tables at) }
          pure tables
 
-||| The fields of a TTC file, in order, the extra data read by
-||| `readExtra` from its blob, with the file's tables, which its
-||| definitions' blobs are read with. Without `readall`, only up to the
-||| extra data.
-readTTCFileWith : {auto c : Ref Ctxt Defs} ->
-                  (readExtra : FileTables -> Binary -> Core extra) ->
-                  Bool -> ModuleNumber -> String -> Maybe (Namespace) ->
-                  Ref Bin Binary -> Core (FileTables, TTCFile extra)
-readTTCFileWith readExtra readall m file as b
+tablesOf : {auto c : Ref Ctxt Defs} -> {auto b : Ref Bin Binary} ->
+           ModuleNumber -> Core FileTables
+tablesOf m
+    = do defs <- get Ctxt
+         tablesOfWith defs.files defs.gamma.idents m
+
+readTTCFileWithIds : Ref Files ModuleFiles -> Ref Interned Idents ->
+                     (readExtra : FileTables -> Binary -> Core extra) ->
+                     Bool -> ModuleNumber -> String -> Maybe (Namespace) ->
+                     Ref Bin Binary -> Core (FileTables, TTCFile extra)
+readTTCFileWithIds files idents readExtra readall m file as b
       = do totalReq <- readTTCHead file
-           tables <- tablesOf m
+           tables <- tablesOfWith files idents m
            (tables,) <$> readBody tables totalReq
   where
     readBody : (ids : FileTables) -> TotalReq -> Core (TTCFile extra)
@@ -295,6 +297,18 @@ readTTCFileWith readExtra readall m file as b
                                  autohs typehs imp uses spelling nextv cns nns
                                  pns rws prims ex)
 
+||| The fields of a TTC file, in order, the extra data read by
+||| `readExtra` from its blob, with the file's tables, which its
+||| definitions' blobs are read with. Without `readall`, only up to the
+||| extra data.
+readTTCFileWith : {auto c : Ref Ctxt Defs} ->
+                  (readExtra : FileTables -> Binary -> Core extra) ->
+                  Bool -> ModuleNumber -> String -> Maybe (Namespace) ->
+                  Ref Bin Binary -> Core (FileTables, TTCFile extra)
+readTTCFileWith readExtra readall m file as b
+      = do defs <- get Ctxt
+           readTTCFileWithIds defs.files defs.gamma.idents readExtra readall m file as b
+
 
 readTTCFile : TTC extra =>
               {auto c : Ref Ctxt Defs} ->
@@ -318,17 +332,26 @@ record ModuleFile where
 
 %prefix_record_projections on
 
+||| A module's TTC file, as a reader that does not import the module sees it,
+||| using only the session's file and identifier tables.
+export
+readDefinitionsWith : Ref Files ModuleFiles -> Ref Interned Idents ->
+                      CheckedFile -> Core ModuleFile
+readDefinitionsWith files idents checked
+    = do let fname = checked.path
+         Right buffer <- coreLift $ readFromFile fname
+               | Left err => throw (InternalError (fname ++ ": " ++ show err))
+         bin <- newRef Bin buffer
+         (tables, ttc) <- readTTCFileWithIds files idents (\_, _ => pure ()) True checked.numbered fname Nothing bin
+         pure (MkModuleFile tables (imported ttc) (pragmaUses ttc) (context ttc))
+
 ||| A module's TTC file, as a reader that does not import the module sees it.
 export
 readDefinitions : {auto c : Ref Ctxt Defs} ->
                   CheckedFile -> Core ModuleFile
 readDefinitions checked
-    = do let fname = checked.path
-         Right buffer <- coreLift $ readFromFile fname
-               | Left err => throw (InternalError (fname ++ ": " ++ show err))
-         bin <- newRef Bin buffer
-         (tables, ttc) <- readTTCFileWith (\_, _ => pure ()) True checked.numbered fname Nothing bin
-         pure (MkModuleFile tables (imported ttc) (pragmaUses ttc) (context ttc))
+    = do defs <- get Ctxt
+         readDefinitionsWith defs.files defs.gamma.idents checked
 
 ||| What a module's TTC file keeps of its source: the pragmas it writes,
 ||| each where it is written, and what its tokens spell. Read as

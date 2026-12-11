@@ -510,10 +510,18 @@ Ord UConstraint where
 public export
 data LookupScope = ReturnsEvery | ReturnsReducing
 
+||| What walking an unimported module yields: its definitions and the walks of
+||| any further unimported modules it reaches. Returning this value instead of
+||| closing over the context's `IORef Unimported` keeps `Unimported` acyclic.
+public export
+data WalkedModule : Type where
+  MkWalkedModule : (definitions : List (Name, ContextEntry)) ->
+                   (reached : List (Namespace, IO WalkedModule)) ->
+                   WalkedModule
+
 -- A module that a module the context imports imports, and that no import of
--- the context reads: the walk that reads its definitions into the context's
--- table, until it is walked.
-data UnimportedModule = Unwalked (IO ()) | Walked
+-- the context reads: the walk that reads its definitions, until it is walked.
+data UnimportedModule = Unwalked (IO WalkedModule) | Walked
 
 ||| What a context reaches without importing it: each such module, by its
 ||| namespace, and the definitions of those walked, by full name, as their
@@ -537,7 +545,7 @@ noneUnimported = MkUnimported empty empty
 ||| Reaches a module, with the walk that reads it, unless it is reached
 ||| already.
 export
-reachUnimported : Namespace -> (walk : IO ()) -> Unimported -> Unimported
+reachUnimported : Namespace -> (walk : IO WalkedModule) -> Unimported -> Unimported
 reachUnimported ns walk u
     = case lookup ns u.modules of
            Nothing => { modules $= insert ns (Unwalked walk) } u
@@ -552,10 +560,10 @@ importedHere ns = { modules $= delete ns }
 ||| holds the given one (the namespace itself first, then each that encloses
 ||| it), with that module counted walked.
 export
-takeUnwalked : Namespace -> Unimported -> Maybe (IO (), Unimported)
+takeUnwalked : Namespace -> Unimported -> Maybe (IO WalkedModule, Unimported)
 takeUnwalked ns u = go (allParents ns)
   where
-    go : List Namespace -> Maybe (IO (), Unimported)
+    go : List Namespace -> Maybe (IO WalkedModule, Unimported)
     go [] = Nothing
     go (p :: ps)
         = case lookup p u.modules of
@@ -566,17 +574,17 @@ takeUnwalked ns u = go (allParents ns)
 ||| walked, in the order of the modules' content: of two that define one
 ||| name, the one walked first keeps it, the same in every session.
 export
-takeAllUnwalked : Unimported -> (List (IO ()), Unimported)
+takeAllUnwalked : Unimported -> (List (IO WalkedModule), Unimported)
 takeAllUnwalked u
     = let unwalked = sortBy (\x, y => contentOrder (fst x) (fst y))
                        (mapMaybe walkOf (SortedMap.toList u.modules)) in
           (map snd unwalked, { modules $= \ms => foldl walked ms unwalked } u)
   where
-    walkOf : (Namespace, UnimportedModule) -> Maybe (Namespace, IO ())
+    walkOf : (Namespace, UnimportedModule) -> Maybe (Namespace, IO WalkedModule)
     walkOf (ns, Unwalked walk) = Just (ns, walk)
     walkOf (ns, Walked) = Nothing
 
-    walked : SortedMap Namespace UnimportedModule -> (Namespace, IO ()) ->
+    walked : SortedMap Namespace UnimportedModule -> (Namespace, IO WalkedModule) ->
              SortedMap Namespace UnimportedModule
     walked ms (ns, _) = insert ns Walked ms
 
@@ -588,6 +596,13 @@ addWalked defs = { definitions $= \ds => foldl add ds defs }
   where
     add : NameMap ContextEntry -> (Name, ContextEntry) -> NameMap ContextEntry
     add ds (n, entry) = maybe (insert n entry ds) (const ds) (lookup n ds)
+
+||| Applies the result of walking an unimported module: installs its
+||| definitions and registers any further unimported modules it reached.
+export
+applyWalked : WalkedModule -> Unimported -> Unimported
+applyWalked (MkWalkedModule defs reached) u
+    = foldl (\acc, (ns, w) => reachUnimported ns w acc) (addWalked defs u) reached
 
 export
 unimportedEntry : Name -> Unimported -> Maybe ContextEntry

@@ -44,20 +44,19 @@ addToHier : Name -> a ->
             UserNameMap (List (Name, a)) -> UserNameMap (List (Name, a))
 addToHier n val hier
      -- Only add user defined names. Machine generated names can only be
-     -- found with the exactNames
+     -- found with the exactNames. Keeping each bucket ordered by contentOrder
+     -- makes lookup order deterministic without sorting the whole map on merge.
      = case userNameRoot n of
             Nothing => hier
-            Just root =>
-                 case lookup root hier of
-                      Nothing => insert root [(n, val)] hier
-                      Just ns => insert root (update val ns) hier
+            Just root => insertWith (\_, ns => insertOrdered ns) root [(n, val)] hier
   where
-    update : a -> List (Name, a) -> List (Name, a)
-    update val [] = [(n, val)]
-    update val (old :: xs)
-      = if n == fst old
-          then (n, val) :: xs
-          else old :: update val xs
+    insertOrdered : List (Name, a) -> List (Name, a)
+    insertOrdered [] = [(n, val)]
+    insertOrdered (old :: xs)
+      = case contentOrder n (fst old) of
+             EQ => (n, val) :: xs
+             LT => (n, val) :: old :: xs
+             GT => old :: insertOrdered xs
 
 export
 addName : Name -> a -> ANameMap a -> ANameMap a
@@ -99,14 +98,23 @@ fromList = fromList' empty
     fromList' acc [] = acc
     fromList' acc ((k, v) :: ns) = fromList' (addName k v acc) ns
 
+-- Merge two contexts directly from the first map's structure, with entries in
+-- the first overriding entries in the second.
+export
+mergeDirect : ANameMap a -> ANameMap a -> ANameMap a
+mergeDirect new ctxt
+    = foldlNames (\acc, n, val => addName n val acc) ctxt (exactNames new)
+
+-- Merge entries in the first map satisfying the predicate directly into the
+-- second, without materialising an intermediate ANameMap or sorted list.
+export
+mergeDirectFilter : (a -> Bool) -> ANameMap a -> ANameMap a -> ANameMap a
+mergeDirectFilter pred new ctxt
+    = foldlNames (\acc, n, val => if pred val then addName n val acc else acc)
+                 ctxt (exactNames new)
+
 -- Merge two contexts, with entries in the first overriding entries in
 -- the second
 export
 merge : ANameMap a -> ANameMap a -> ANameMap a
-merge new ctxt
-    = insertFrom (toList new) ctxt
-  where
-    insertFrom : List (Name, a) -> ANameMap a -> ANameMap a
-    insertFrom [] ctxt = ctxt
-    insertFrom ((n, val) :: cs) ctxt
-        = insertFrom cs (addName n val ctxt)
+merge = mergeDirect

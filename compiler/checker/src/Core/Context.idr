@@ -254,7 +254,8 @@ lookupUnimported n@(NS ns _) ctxt = rounds (allParents ns)
              let Just (walk, u') = takeUnwalked ns u
                    | Nothing => pure Nothing
              coreLift (writeIORef ctxt.unimported u')
-             coreLift walk
+             walked <- coreLift walk
+             coreLift (modifyIORef ctxt.unimported (applyWalked walked))
              rounds more
 lookupUnimported _ _ = pure Nothing
 
@@ -283,39 +284,39 @@ lookupCtxtName' which n ctxt
            Just r =>
               do let Just ps = lookup r (possibles ctxt)
                       | Nothing => pure []
-                 lookupPossibles [] ps
+                 lookupPossibles IntMap.empty [] ps
   where
 
-    resn : (Name, Int, GlobalDef) -> Int
-    resn (_, i, _) = i
+    possibleParts : PossibleName -> (Name, Name, Int)
+    possibleParts (Direct fulln i) = (fulln, fulln, i)
+    possibleParts (Alias asn fulln i) = (asn, fulln, i)
 
     hlookup : Name -> NameMap () -> Maybe ()
     hlookup fulln hiddens = case which of
       FindsHidden => Nothing
       SkipsHidden => lookup fulln hiddens
 
-    lookupPossibles : List (Name, Int, GlobalDef) -> -- accumulator
+    -- Filter by name match, duplicate ID, and %hide before looking up the
+    -- resolved entry so non-matching TTC entries are never decoded.
+    lookupPossibles : IntMap () ->
+                      List (Name, Int, GlobalDef) -> -- accumulator
                       List PossibleName ->
                       Core (List (Name, Int, GlobalDef))
-    lookupPossibles acc [] = pure (reverse acc)
-    lookupPossibles acc (Direct fulln i :: ps)
-       = case (hlookup fulln (hidden ctxt)) of
-              Nothing =>
-                do Just res <- lookupCtxtExact (Resolved i) ctxt
-                        | Nothing => lookupPossibles acc ps
-                   if matches n fulln && not (i `elem` map resn acc)
-                      then lookupPossibles ((fulln, i, res) :: acc) ps
-                      else lookupPossibles acc ps
-              _ => lookupPossibles acc ps
-    lookupPossibles acc (Alias asn fulln i :: ps)
-       = case (hlookup fulln (hidden ctxt)) of
-              Nothing =>
-                do Just res <- lookupCtxtExact (Resolved i) ctxt
-                        | Nothing => lookupPossibles acc ps
-                   if (matches n asn) && not (i `elem` map resn acc)
-                      then lookupPossibles ((fulln, i, res) :: acc) ps
-                      else lookupPossibles acc ps
-              _ => lookupPossibles acc ps
+    lookupPossibles seen acc [] = pure (reverse acc)
+    lookupPossibles seen acc (p :: ps)
+       = let (matchName, fulln, i) = possibleParts p in
+         if matches n matchName
+            then case IntMap.lookup i seen of
+                      Just () => lookupPossibles seen acc ps
+                      Nothing =>
+                        case hlookup fulln (hidden ctxt) of
+                             Nothing =>
+                               do let seen' = IntMap.insert i () seen
+                                  Just res <- lookupCtxtExact (Resolved i) ctxt
+                                       | Nothing => lookupPossibles seen' acc ps
+                                  lookupPossibles seen' ((fulln, i, res) :: acc) ps
+                             Just () => lookupPossibles seen acc ps
+            else lookupPossibles seen acc ps
 
 ||| Look up a name in the context, ignoring names hidden by `%hide`.
 export
@@ -1559,7 +1560,8 @@ addContextAlias : {auto c : Ref Ctxt Defs} ->
                   Name -> Name -> Core ()
 addContextAlias alias full
     = do defs <- get Ctxt
-         Nothing <- lookupCtxtExact alias (gamma defs)
+         -- Check presence without decoding an existing coded TTC entry.
+         Nothing <- lookupContextEntry alias (gamma defs)
              | _ => pure () -- Don't add the alias if the name exists already
          gam' <- newAlias alias full (gamma defs)
          put Ctxt ({ gamma := gam' } defs)

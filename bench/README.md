@@ -14,7 +14,7 @@ measured, and nothing in it is a benchmark.
 `make bench` runs `bench/run.sh` (`make bench ARGS='--runs 3 fib tak'`
 runs fewer), which builds each program three ways and times each on the
 input: this compiler on `Main.idr`; the same source through the stock
-Idris Chez backend, except a program over `libs/mlir-array`, whose
+Idris Chez backend, except a program over `libs/idris-array`, whose
 generating set means only what this compiler makes of it; and the pinned
 clang at `-O2` on `main.c`, for this compiler's target CPU, without
 floating-point contraction, linked as `idris-llvm --print-link-flags` says
@@ -46,7 +46,7 @@ same lines of JSON values and arithmetic expressions (`json-lines` writes
 them), by hand (`json-hand`) and over three combinator libraries, a
 classic backtracking one (`json-comb`), typed algebraic parsing's one-byte
 lookahead (`json-linear`), and the library's linear parser over a frozen
-byte handle (`json-bytes`, `libs/mlir-array`'s `Linear.Parser`). Each
+byte handle (`json-bytes`, `libs/idris-array`'s `Linear.Parser`). Each
 `Main.idr` says what it computes and how.
 
 A run record is `bench/records/<date>-<revision>-<os>-<arch>/`, kept by

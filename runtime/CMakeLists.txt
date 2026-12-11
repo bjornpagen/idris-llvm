@@ -7,9 +7,9 @@
 # (--prepare-runtime, core/CMakeLists.txt) into the object every
 # executable links, whose bitcode joins every program's module for inlining.
 # The same sources, built for many threads, are a second archive, which
-# links into idris-llvm and its sibling tools, where the folders call it on
-# MLIR's worker threads. Every program links the runtime with no C++
-# library, so it has its own profile, not the tools'.
+# links into idris-llvm where compile-time folders call it on worker threads.
+# Every program links the runtime with no C++ library, so it has its own
+# profile, not the tools'.
 
 set(IDRIS_LLVM_THIRD_PARTY "${PROJECT_SOURCE_DIR}/third_party")
 foreach(file
@@ -125,18 +125,16 @@ set(IDRIS_RT_SOURCES
 # What a unit that includes the runtime's headers reads: this directory
 # (idris_rt.h, the C ABI; cpu_features.h; each part's header, by its path
 # from here); the declarations generated from the dialect's specification
-# (Generated/idris_rt_ops.h: the functions lowered code calls;
-# Generated/idris_rt_records.h: the records it lays out), committed
-# beside the sources; the specification's other headers the runtime reads
-# and the numeric meanings it shares with the compiler (idr/IR/Generated,
-# idr/IR/Numeric), each freestanding; and the target entry's list of the
+# (Tables/idris_rt_ops.h: the functions lowered code calls;
+# Tables/idris_rt_records.h: the records it lays out), committed
+# beside the sources; the runtime's numeric meanings shared with the compiler
+# (Numeric/), each freestanding; and the target entry's list of the
 # processor features programs may be compiled to use, which cpu_features.h
-# includes and idr-lower and idris-llvm read too. TARGET, a runtime archive,
+# includes and idris-llvm reads too. TARGET, a runtime archive,
 # carries them with SCOPE: idris_rt to the link check, and the tools'
 # runtime, idris_rt_threads, to every library that links it.
 set(IDRIS_RT_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}"
-	"${CMAKE_CURRENT_SOURCE_DIR}/Generated"
-	"${CMAKE_CURRENT_SOURCE_DIR}")
+	"${CMAKE_CURRENT_SOURCE_DIR}/Tables")
 set(IDRIS_RT_HEADER_DEFINITIONS
 	"IDRIS_RT_CPU_FEATURES_FILE=\"${IDRIS_LLVM_RUNTIME_CPU_FEATURES}\"")
 function(idris_rt_headers target scope)

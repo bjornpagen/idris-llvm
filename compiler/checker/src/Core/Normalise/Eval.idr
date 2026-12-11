@@ -835,6 +835,75 @@ gnf env tm
              (\c => do defs <- get Ctxt
                        nf defs env tm)
 
+||| A closed term evaluated in an outer scope without copying its AST into
+||| that scope (`Leaf` leaves the outer environment out of the term's scope).
+export
+evalClosed : {auto c : Ref Ctxt Defs} ->
+             {vars : _} ->
+             Defs -> Evaluation -> Env Term vars -> ClosedTerm -> Core (NF vars)
+evalClosed defs opts env tm
+    = (.fst) <$> eval defs opts Live Leaf env LocalEnv.empty tm [] id
+
+||| A closed term normalised in an outer scope without copying its AST.
+export
+nfClosed : {auto c : Ref Ctxt Defs} ->
+           {vars : _} ->
+           Defs -> Env Term vars -> ClosedTerm -> Core (NF vars)
+nfClosed defs env tm = evalClosed defs defaultOpts env tm
+
+||| A glued closed term in an outer scope: `getNF` evaluates the closed term
+||| directly (`nfClosed`) and `embed` copies the AST only if `getTerm` is forced.
+export
+gnfClosed : {vars : _} ->
+            Env Term vars -> ClosedTerm -> Glued vars
+gnfClosed env tm
+    = MkGlue True
+             (do t <- pure tm
+                 pure (embed t))
+             (\c => do defs <- get Ctxt
+                       nfClosed defs env tm)
+
+||| A closed type evaluated with leading `Pi` binders instantiated to `args`,
+||| without copying its AST into `vars`.
+export
+nfClosedWith : {auto c : Ref Ctxt Defs} ->
+               {vars : _} ->
+               Defs -> Env Term vars -> List (Term vars) -> ClosedTerm -> Core (NF vars)
+nfClosedWith defs env args tm = go LocalEnv.empty args tm
+  where
+    go : {inner : _} ->
+         LocalEnv vars inner -> List (Term vars) -> Term inner -> Core (NF vars)
+    go locs [] sc
+        = (.fst) <$> eval defs defaultOpts Live Leaf env locs (ownScope sc) [] id
+    go locs (a :: as) (Bind _ x (Pi {}) sc)
+        = go (toClosure defaultOpts env a :: locs) as sc
+    go locs as (Bind _ x (Let _ _ val _) sc)
+        = go (mkClosure Leaf defaultOpts locs env (ownScope val) :: locs) as sc
+    go locs _ sc
+        = (.fst) <$> eval defs defaultOpts Live Leaf env locs (ownScope sc) [] id
+
+||| A glued closed type with leading `Pi` binders instantiated to `args`:
+||| `getNF` runs `nfClosedWith` without copying `tm`, and `embed` + `useVars`
+||| run only if `getTerm` is forced.
+export
+gnfClosedWith : {vars : _} ->
+                Env Term vars -> List (Term vars) -> ClosedTerm -> Glued vars
+gnfClosedWith env [] tm = gnfClosed env tm
+gnfClosedWith env args tm
+    = MkGlue True
+             (do t <- pure tm
+                 pure (useVars args (embed t)))
+             (\c => do defs <- get Ctxt
+                       nfClosedWith defs env args tm)
+  where
+    useVars : {vs : _} -> List (Term vs) -> Term vs -> Term vs
+    useVars [] sc = sc
+    useVars (a :: as) (Bind bfc n (Pi fc c _ ty) sc)
+        = Bind bfc n (Let fc c a ty) (useVars (map weaken as) sc)
+    useVars as (Bind bfc n (Let fc c v ty) sc)
+        = Bind bfc n (Let fc c v ty) (useVars (map weaken as) sc)
+    useVars _ sc = sc
+
 export
 gType : FC -> Name -> Glued vars
 gType fc u = MkGlue True (pure (TType fc u)) (const (pure (NType fc u)))

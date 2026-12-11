@@ -279,7 +279,7 @@ Replaces `Grades`, `Restate`, `OpsCast`, `Slots`, `Lifetimes`, `Ownership`, `InP
 2. **Thread-per-Core Shards & Async Rust (`0017`):**
    - Locked seams: `WAIT` bit in 5-bit effect mask, 2-branch `WAIT` (`resume`/`cancel`) lowering straight to LLVM `llvm.coro.*` switched-resume coroutines + indirect `musttail` symmetric transfer, `Borrowed` cannot cross `WAIT` without frame-pinned owner, cancel path drops `has_effectful_drop` + owned values, per-shard runtime context struct (handles reserving shard bits above bit 47, 1-word `Waker` = `shard:8 | slot:24 | gen:32`), `Static i` memo arm for per-shard CAF tables, isolated `FORK` operands + post-defunc recursive `unsupported (send)` check. Single-shard programs pay zero overhead; Rust never calls back into Idris; plain non-atomic `++rc` stays sound forever.
 3. **10-411 ML / Array Kernels (`0019` + 10-411):**
-   - `libs/mlir-array` lowers to `ARRAY_BUILD`/`ARRAY_INDEX`/`ARRAY_VIEW`/`REDUCE` + `RANGE`/`BARRIER` on the exact same UOp IR.
+   - `libs/idris-array` lowers to `ARRAY_BUILD`/`ARRAY_INDEX`/`ARRAY_VIEW`/`REDUCE` + `RANGE`/`BARRIER` on the exact same UOp IR.
    - Rangeify + tiling + fusion + SoA record splitting (`0019`) compile to vectorized LLVM CPU SIMD today, and later emit LLVM NVPTX/AMDGPU or ~250-LOC Metal MSL text directly — plus an optional userspace typed Idris kernel library using dependent shapes & QTT linear tiles.
 
 ---
@@ -301,7 +301,7 @@ core/           ~13k LOC  NEW C++ backend (UOp, Props, Rewrite, Layout, Defunc, 
                           Arrays, Memory, Tail, EmitLLVM, Driver, Target) + unit tests
 runtime/        ~9.6k LOC SALVAGED freestanding C++ runtime (decoupled from specgen:
                           3 plain hand-maintained headers idris_rt_{ops,records,counting}.h)
-libs/           ~2.2k LOC SALVAGED mlir-array, mlir-linear, mlir-hash
+libs/           ~2.2k LOC SALVAGED idris-array, idris-linear, idris-hash
 tests/          SALVAGED  625 real Idris programs + 72 rejects (with near/) + runtime tests
                           (428 MLIR dialect fixtures deleted; replaced by lean .uir tests)
 bench/          SALVAGED  34 benchmarks with C -O2 baselines + run.sh/report.sh
@@ -337,7 +337,7 @@ Every single proposal was audited before bankruptcy. Nothing real is lost:
 - **`0016` (qualification)** — **KEPT (Rung 6/7).** 4-field structured refusals built Day 1; `≤ 2%` best-of-5 vs C parity across all 34 benchmarks; bounded memory (`10^6` vs `10^5` < `2×`); assertions-on shipped toolchain.
 - **`0017` (shards)** — **DEFERRED (AFTER-SELF, SEAM LOCKED DAY 1).** All seams locked in §4.7 (`WAIT` effect + 2-branch `WAIT` → `llvm.coro.*`, per-shard runtime struct, handle shard bits > 47, 1-word `8|24|32` waker, `Static i` memo arm, post-defunc `unsupported (send)`). Deleted: MLIR `shard.grid` / `DeviceMappingAttrInterface` ideas.
 - **`0018` (sharded-whole-program-compiler)** — **CORE INVARIANTS ABSORBED; FULL SHARDING DEFERRED.** Kept Day 1: XXH3-128 content naming, stripped locations, strict determinism across threads/schedules, SCC parallel codegen bins keeping `musttail` together. Deferred: 4-level disk cache & sharded fixpoint engine until profiled > 5% wall.
-- **`0019` (typed-apl)** — **RE-ARCHITECTED ON 10-411 UOp IR (`Arrays.cpp`, Rung 4).** Keeps `libs/mlir-array`, unchecked `Index`, strict float left-fold order, SoA record splitting, persistent constant arrays, separate effect-ordered mutable memory, `Faster` hooks. Replaces MLIR's `tensor`/`linalg`/`transform`/One-Shot Bufferize (6 upstream patches!) with 10-411 movement ops + Rangeify + direct LLVM SIMD (+ future NVPTX/AMDGPU/Metal). Sparse tensors (`Stage 6`) deferred post-self-host.
+- **`0019` (typed-apl)** — **RE-ARCHITECTED ON 10-411 UOp IR (`Arrays.cpp`, Rung 4).** Keeps `libs/idris-array`, unchecked `Index`, strict float left-fold order, SoA record splitting, persistent constant arrays, separate effect-ordered mutable memory, `Faster` hooks. Replaces MLIR's `tensor`/`linalg`/`transform`/One-Shot Bufferize (6 upstream patches!) with 10-411 movement ops + Rangeify + direct LLVM SIMD (+ future NVPTX/AMDGPU/Metal). Sparse tensors (`Stage 6`) deferred post-self-host.
 - **`0020` (array-interpreter)** — **DEFERRED (AFTER-SELF, SEAM LOCKED).** Backend stays interpreter-free (only folds primitives via `runtime/`); checker keeps `Core/TT/Stored.idr` arena. Full wavefront evaluator (A1–A6) & REPL (A7) post-self-host.
 - **`0021` (flattened-data)** — **SEAM LOCKED (`Layout.cpp`).** Orthogonal layout wrapper on ADT decl, shared slot-sharing algorithm for columnar sum arrays, exclusivity-before-RC pipeline order, single-count relative-offset packed buffer design. Full automatic packing post-self-host.
 - **`0022` (typechecker)** — **DEFERRED (AFTER-SELF); BUG FIXES KEPT.** Fix `Core/LinearCheck.idr:143` as-pattern bug immediately; strip `Run.idr` proof bloat; defer smalltt/wavefront/kernel/SMT rewrite until self-host is green and profiled.

@@ -501,6 +501,16 @@ coreRun : Core a ->
           (Error -> IO b) -> (a -> IO b) -> IO b
 coreRun (MkCore act) err ok = fromPrim (seqCore act (\r => toPrim (either err ok r)))
 
+||| Runs a `Core` action constructed on demand inside the resulting `IO`, so
+||| the `IO` closure captures only the thunk's own arguments rather than a
+||| pre-built `Core` closure.
+export
+coreRunLazy : (() -> Core a) -> (Error -> IO a) -> IO a
+coreRunLazy mk err = fromPrim (\w =>
+  case runCore (mk ()) w of
+    MkIORes (Right x) w' => MkIORes x w'
+    MkIORes (Left e)  w' => toPrim (err e) w')
+
 export
 coreFail : Error -> Core a
 coreFail e = MkCore (\w => MkIORes (Left e) w)

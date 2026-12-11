@@ -5,6 +5,6 @@ version = 0.1.0
 
 brief = "A library tests/uniqueness-trusted-library's planted trust table lists"
 
-depends = base, mlir-linear
+depends = base, idris-linear
 
 modules = Rebuilds

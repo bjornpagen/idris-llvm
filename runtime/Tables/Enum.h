@@ -14,8 +14,6 @@
 #ifndef IDR_SUPPORT_ENUM_H
 #define IDR_SUPPORT_ENUM_H
 
-#include "idr/Support/Changed.h"
-
 #include <array>
 #include <bit>
 #include <concepts>
@@ -28,6 +26,12 @@
 #include <utility>
 
 namespace idr {
+
+enum class Changed : bool { No = false, Yes = true };
+constexpr Changed &operator|=(Changed &lhs, Changed rhs) {
+  lhs = static_cast<Changed>(static_cast<bool>(lhs) || static_cast<bool>(rhs));
+  return lhs;
+}
 
 // Specialized for every closed set: `count`, the number of cases. A
 // generated specialization also holds `names`, the cases' printed names.

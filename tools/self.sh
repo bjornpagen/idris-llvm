@@ -135,11 +135,11 @@ stage() {
   # The frontend as the driver runs it on a program: its prefix, a -p for
   # each package the program reads and its main file. The packages are
   # compiler/idris-llvm.ipkg's depends and the checker's own (its ipkg's
-  # mlir-linear and mlir-array), since -p loads the one package it names,
+  # idris-linear and idris-array), since -p loads the one package it names,
   # as upstream's does, and only a package build reads an installed
   # package's ipkg for what that package depends on.
   half frontend "$frontend_limit" "$front" --prefix "$checkout_prefix" \
-    -p idris-llvm-checker -p mlir-linear -p mlir-array -p idris-llvm-spec -p mlir-hash \
+    -p idris-llvm-checker -p idris-linear -p idris-array -p idris-llvm-spec -p idris-hash \
     --timing "$out/frontend-timing" \
     -o "$out/idris-llvm-front.mlirbc" IdrisLLVM/Frontend/Driver.idr
   cp -R "$self/src/build" "$out/ttc" || exit 1

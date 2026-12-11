@@ -7,7 +7,7 @@ license = "BSD-3-Clause (see LICENSE)"
 
 sourcedir = "src"
 
-depends = mlir-linear, mlir-array
+depends = idris-linear, idris-array
 
 modules =
     Algebra,

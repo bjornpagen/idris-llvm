@@ -79,7 +79,7 @@ linear_case() {
     head -n 5 "$work/twin.err" | sed 's/^/  | /' >> "$work/linear.twin"
     return
   fi
-  compile_checked -p mlir-linear --idr-contracts "--report=$lc_dir/report" "$lc_dir/linear/Main.idr" prog
+  compile_checked -p idris-linear --idr-contracts "--report=$lc_dir/report" "$lc_dir/linear/Main.idr" prog
   "$runtests" --linear-check "$1" "$2" "$compiled" "$lc_dir/report" > "$lc_dir/check.out" 2>&1
   if [ -s "$lc_dir/check.out" ]; then
     sed "s/^/case $2: /" "$lc_dir/check.out" >> "$work/linear.verdict"

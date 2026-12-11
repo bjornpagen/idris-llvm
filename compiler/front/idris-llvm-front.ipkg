@@ -1,0 +1,39 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package idris-llvm-front
+version = 0.1.0
+authors = "Bjorn Pagen"
+license = "0BSD"
+brief = "Idris 2 strict-subset frontend emitting canonical 45-op UIRM binary modules"
+
+sourcedir = "src"
+depends = base, idris-llvm-checker, idris-llvm-uop
+
+main = Front.Main
+executable = idris-llvm-front
+
+modules
+  = Front.Diag
+  , Front.Builder
+  , Front.Prims.Types
+  , Front.Prims.Arith
+  , Front.Prims.Hooks
+  , Front.Lower.Unify
+  , Front.Lower.Env
+  , Front.Lower.State
+  , Front.Lower.RelParam
+  , Front.Lower.Types
+  , Front.Lower.SumType
+  , Front.Lower.FnSig
+  , Front.Lower.Hooks.Util
+  , Front.Lower.Hooks.Buffer
+  , Front.Lower.Hooks.Strings
+  , Front.Lower.Hooks
+  , Front.Lower.Refine
+  , Front.Lower.Case
+  , Front.Lower.Audit
+  , Front.Lower.Call
+  , Front.Lower.Expr
+  , Front.Lower.Tail
+  , Front.Lower
+  , Front.Main

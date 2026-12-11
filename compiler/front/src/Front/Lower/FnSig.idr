@@ -1,0 +1,216 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+||| Function signature classification, call-argument partitioning, and closure masks.
+module Front.Lower.FnSig
+
+import Algebra
+import Core.Context
+import Core.Core
+import Core.FC
+import Core.Name
+import Core.Name.Scoped
+import Core.TT
+import Core.TT.Binder
+import Core.TT.Primitive
+import Core.TT.Term
+import Core.TT.Term.Subst
+import Data.List
+import Data.Maybe
+import Data.String
+import Front.Diag
+import Front.Lower.Env
+import Front.Lower.RelParam
+import Front.Lower.State
+import Front.Lower.SumType
+import Front.Lower.Types
+import UOp.Arena
+import UOp.ExtSym
+import UOp.Types
+
+%default covering
+
+public export
+data RtArg : Scope -> Type where
+  RtExpr : Term vars -> Ty -> RtArg vars
+  RtVal  : UOpId -> RtArg vars
+
+ctorShell : {auto c : Ref Ctxt Defs} -> FC -> Term vars -> Core (Maybe ClosedTerm)
+ctorShell fc tm =
+  case unwindApp tm of
+    (Ref rfc (DataCon tag ar) cn, args) => do
+      fullC <- toFullNames cn
+      let phs = replicate (length args) (Erased fc Placeholder)
+      pure (Just (foldl (\acc, a => App fc acc a) (Ref rfc (DataCon tag ar) fullC) phs))
+    _ => pure Nothing
+
+||| Check whether bound variable 0 in `cod` is representation-relevant after
+||| substituting any immediately following erased static-domain call arguments.
+checkRelWithLater : FC -> Term [x] -> List (Term vars) -> LocalEnv vars -> LowerM Bool
+checkRelWithLater fc cod [] _ = ok !(isRelevantInType 0 cod)
+checkRelWithLater fc cod (a :: as) lenv =
+  case cod of
+    Bind _ _ (Pi _ rig _ dom) sc =>
+      if isErased rig
+        then bindL (isStaticDomain (subst (Erased fc Placeholder) dom)) $ \sd =>
+               if sd
+                 then do
+                   sArg <- maskIndicesClosed False (substStaticEnv lenv a)
+                   checkRelWithLater fc (subst (weaken sArg) sc) as lenv
+                 else checkRelWithLater fc (subst (Erased fc Placeholder) sc) as lenv
+        else ok !(isRelevantInType 0 cod)
+    _ => ok !(isRelevantInType 0 cod)
+
+public export
+closArgMask : ClosedTerm -> LowerM (List Bool)
+closArgMask rawTy = do
+  ty <- normaliseHead rawTy
+  case ty of
+    Bind _ _ (Pi _ rig _ dom) cod =>
+      let cod0 = subst (Erased EmptyFC Placeholder) cod in
+      if isErased rig
+        then map (True ::) <$> closArgMask cod0
+        else bindL (isStaticDomain dom) $ \sd => map (sd ::) <$> closArgMask cod0
+    _ => ok []
+
+public export
+closMaskFor : Ty -> ClosedTerm -> LowerM (List Bool)
+closMaskFor (TClosure _) dom = closArgMask dom
+closMaskFor _ _              = ok []
+
+public export
+classifyFnParams : FC -> Nat -> ClosedTerm -> List StaticArg ->
+                   LowerM (List ParamClass, ClosedTerm)
+classifyFnParams fc Z remTy _ = ok ([], remTy)
+classifyFnParams fc (S k) rawTy staticVals = do
+  ty <- normaliseHead rawTy
+  case ty of
+    Bind _ _ (Pi _ rig _ dom) cod =>
+      let rtParam = \codSub, nextS =>
+            bindL (lowerTypeTerm fc dom) $ \domTy =>
+            bindL (closMaskFor domTy dom) $ \mask =>
+              let mode = if isLinear rig then Unique else Owned in
+              bindL (classifyFnParams fc k (subst codSub cod) nextS) $ \(ps, retT) =>
+                ok (PRuntime domTy mode mask :: ps, retT)
+          ph = Erased fc Placeholder
+      in if isErased rig
+           then case staticVals of
+                  (SAStatic v :: rs) =>
+                    bindL (classifyFnParams fc k (subst v cod) rs) $ \(ps, retT) => ok (PStatic v :: ps, retT)
+                  (_ :: rs) =>
+                    bindL (classifyFnParams fc k (subst ph cod) rs) $ \(ps, retT) => ok (PErased :: ps, retT)
+                  [] =>
+                    bindL (classifyFnParams fc k (subst ph cod) []) $ \(ps, retT) => ok (PErased :: ps, retT)
+           else bindL (isStaticDomain dom) $ \statDom => do
+                  rel <- isRelevantInType 0 cod
+                  if statDom || rel
+                    then do
+                      domNorm <- normaliseTypeTerm dom
+                      case (not statDom && rel, domNorm) of
+                        (True, PrimVal _ (PrT _)) =>
+                          failE (refuse RefType fc
+                            ("parameter type depends on primitive runtime value: " ++ show cod)
+                            "index type families by inductive data such as Nat instead of primitives")
+                        _ => case staticVals of
+                               (SAStatic sVal :: rs) =>
+                                 bindL (classifyFnParams fc k (subst sVal cod) rs) $ \(ps, retT) => ok (PStatic sVal :: ps, retT)
+                               (SACap capTm capTys :: rs) =>
+                                 bindL (classifyFnParams fc k (subst ph cod) rs) $ \(ps, retT) => ok (PStaticCap capTm capTys :: ps, retT)
+                               (SARuntime mShell :: rs) => rtParam (fromMaybe ph mShell) rs
+                               []                       => rtParam ph []
+                    else rtParam ph staticVals
+    _ => ok ([], ty)
+
+isShapeDomain : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool
+isShapeDomain dom0 = do
+  dom' <- normaliseHead dom0
+  case unwindApp dom' of
+    (Ref _ (TyCon _) tn, [arg]) => do
+      fullT <- toFullNames tn
+      if show fullT == "Prelude.Basics.SnocList"
+        then case arg of
+               Ref _ (TyCon _) an => pure (show !(toFullNames an) == "Prelude.Types.Nat")
+               _                  => pure False
+        else pure False
+    _ => pure False
+
+mentionsArrayCore : Term vs -> Bool
+mentionsArrayCore (Ref _ (TyCon _) n)        = isPrefixOf "Array.Core." (show n)
+mentionsArrayCore (App _ f a)                = mentionsArrayCore f || mentionsArrayCore a
+mentionsArrayCore (Bind _ _ (Pi _ _ _ d) sc) = mentionsArrayCore d || mentionsArrayCore sc
+mentionsArrayCore (TDelayed _ _ t)           = mentionsArrayCore t
+mentionsArrayCore _                          = False
+
+shapeSkeleton : ClosedTerm -> ClosedTerm
+shapeSkeleton tm =
+  case unwindApp tm of
+    (h@(Ref _ (DataCon _ _) dn), [tyA, xs, _]) =>
+      if show dn == "Prelude.Basics.(:<)"
+        then App EmptyFC (App EmptyFC (App EmptyFC h tyA) (shapeSkeleton xs)) (Erased EmptyFC Placeholder)
+        else tm
+    (h@(Ref _ (DataCon _ _) dn), [xs, _]) =>
+      if show dn == "Prelude.Basics.(:<)"
+        then App EmptyFC (App EmptyFC h (shapeSkeleton xs)) (Erased EmptyFC Placeholder)
+        else tm
+    _ => tm
+
+||| Peel static vs runtime arguments of a function type at a call site.
+public export
+partitionCallArgs : FC -> Nat -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
+                    LowerM (List StaticArg, List (RtArg vars), ClosedTerm)
+partitionCallArgs _ Z remTy _ _ = ok ([], [], remTy)
+partitionCallArgs _ (S _) rawTy [] _ = ok ([], [], rawTy)
+partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
+  ty <- normaliseHead rawTy
+  case ty of
+    Bind _ _ (Pi _ rig _ dom) cod =>
+      let ph = Erased fc Placeholder in
+      if isErased rig
+        then do
+          isArrShape <- if mentionsArrayCore cod then isShapeDomain dom else pure False
+          bindL (if isArrShape then ok True else checkRelWithLater fc cod restArgs lenv) $ \rel =>
+            if rel
+              then do
+                normArg0 <- normaliseTypeTerm (substStaticEnv lenv arg)
+                let normArg = if isArrShape then shapeSkeleton normArg0 else normArg0
+                bindL (partitionCallArgs fc k (subst normArg cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+                  ok (SAStatic normArg :: sArgs, rArgs, retT)
+              else bindL (partitionCallArgs fc k (subst ph cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+                     ok (SARuntime Nothing :: sArgs, rArgs, retT)
+        else bindL (isStaticDomain dom) $ \statDom => do
+               rel <- isRelevantInType 0 cod
+               if statDom || rel
+                 then do
+                   hasRt <- hasRuntimeArg lenv arg
+                   if not hasRt
+                     then do
+                       normArg <- normaliseTypeTerm (substStaticEnv lenv arg)
+                       bindL (partitionCallArgs fc k (subst normArg cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+                         ok (SAStatic normArg :: sArgs, rArgs, retT)
+                     else if statDom
+                       then let (capTm, caps) = abstractRuntimeLocals fc lenv arg in
+                            bindL (partitionCallArgs fc k (subst ph cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+                              ok (SACap capTm (map snd caps) :: sArgs, map (RtVal . fst) caps ++ rArgs, retT)
+                       else bindL (lowerTypeTerm fc dom) $ \domTy => do
+                              mShell <- ctorShell fc arg
+                              bindL (partitionCallArgs fc k (subst (fromMaybe ph mShell) cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+                                ok (SARuntime mShell :: sArgs, RtExpr arg domTy :: rArgs, retT)
+                 else bindL (lowerTypeTerm fc dom) $ \domTy =>
+                        bindL (partitionCallArgs fc k (subst ph cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+                          ok (sArgs, RtExpr arg domTy :: rArgs, retT)
+    _ => ok ([], [], ty)
+
+||| Peel `need` Pi binder multiplicities after skipping `skip` leading binders.
+export
+peelRemainingRigs : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+                    {auto ls : Ref LSt LowerState} ->
+                    Nat -> Nat -> ClosedTerm -> Core (List RigCount)
+peelRemainingRigs _ Z _ = pure []
+peelRemainingRigs skip need rawTy = do
+  ty <- normaliseHead rawTy
+  case ty of
+    Bind _ _ (Pi _ rig _ _) cod =>
+      let nextCod = subst (Erased EmptyFC Placeholder) cod in
+      case skip of
+        S k => peelRemainingRigs k need nextCod
+        Z   => ((if isErased rig then erased else rig) ::) <$> peelRemainingRigs 0 (minus need 1) nextCod
+    _ => pure (replicate need top)

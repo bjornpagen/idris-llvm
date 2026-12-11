@@ -24,13 +24,14 @@ All 76 MLIR patches, Clang patch `176` (`Kernel.h`), and LLVM patches `72`,
 - **GMP:** `v6.3.0` (`1ef03152c0041ed837532012de171a55d44f50ef`)
 - **Ryu:** `4c0618b0e44f7ef027ebae05d2cc7812048f7c8f`
 
-## LLVM & Clang Patches (5 patches, 385 lines — re-verify on `a0aba9f5`)
+## LLVM & Clang Patches (6 patches — re-verify on `a0aba9f5`)
 
 - `upstream/30-aarch64-sibcall-callee-pop` — AArch64 `tailcc` callee-pop sibcall miscompile; retire when upstream fixes.
 - `upstream/86-darwin-stack-clash` — Clang driver `-fstack-clash-protection` on arm64 Darwin; retire when upstream enables Darwin probes.
 - `upstream/121-constant-fold-fp-arguments` — `canConstantFoldCallTo` crash under `-disable-fp-call-folding`; retire when upstream fixes.
 - `upstream/157-aarch64-callee-pop-reserved-area` — AArch64 `tailcc` callee-pop reserved-area clobber; retire when upstream fixes.
 - `upstream/161-function-attrs-argument-modref` — `FunctionAttrs` `addArgLocs` ModRef bound; retire when upstream fixes.
+- `upstream/174-aarch64-tailcc-callee-pop-reload` — AArch64 `tailcc` callee-pop SP restoration emitted after RA reloads; retire when upstream fixes.
 
 ## Runtime Dependency Patches (8 patches)
 
@@ -56,6 +57,3 @@ after dropping the deleted proof tower.
 - `idris-support-host-cc`: Chez Scheme dynamically loads Idris 2's C support
   library during bootstrap only; compiled `idris-llvm` programs and tools link
   statically against everything except the OS libc (`libSystem` / `glibc`).
-- `libs/` package names (`mlir-array`, `mlir-linear`, `mlir-hash`): retained
-  temporarily during Rung 0–4 salvage so the 714 imported tests and 34
-  benchmarks compile without churn; rename once Rung 4 is 100% green.

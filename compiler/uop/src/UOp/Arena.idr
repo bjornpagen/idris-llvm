@@ -890,23 +890,41 @@ verifyFn ph tenv sigs fg = do
   -- 4. Unique statements across all regions + every RoleStmt scheduled
   let allStmtIds = concatMap (.stmts) fg.regions
   checkUniqueBy ErrDuplicateEffectfulStmt [] allStmtIds
-  -- 5. Pure DAG acyclicity check
-  checkAll (\nd => if opRole nd.op == RolePure then checkPureAcyclic (length fg.nodes) [] nd.nodeId else Right ()) fg.nodes
+  -- 5. Pure DAG acyclicity check (3-color DFS threading visited set -> O(|V|+|E|))
+  _ <- checkAllPure (length fg.nodes) [] fg.nodes
   -- 6. Check every node (phase, scheduling, types, dominance, isolation, children)
   checkAll (checkNode allStmtIds) fg.nodes
   -- 7. Check every region (params, stmts causal order, terminator, jumps)
   checkAll checkRegion fg.regions
   Right (MkVerifiedFn ph fg)
   where
-    checkPureAcyclic : Nat -> List UOpId -> UOpId -> Either VerifyError ()
-    checkPureAcyclic Z _ u = Left (ErrCyclicPureDag u)
-    checkPureAcyclic (S k) stack u =
-      if elem u stack then Left (ErrCyclicPureDag u)
-      else case lookupNode u fg.nodes of
-        Nothing => Left (ErrMissingNode u)
-        Just nd =>
-          if opRole nd.op /= RolePure then Right ()
-          else checkAll (checkPureAcyclic k (u :: stack)) nd.src
+    mutual
+      checkPureAcyclic : Nat -> List UOpId -> List UOpId -> UOpId -> Either VerifyError (List UOpId)
+      checkPureAcyclic Z _ _ u = Left (ErrCyclicPureDag u)
+      checkPureAcyclic (S k) stack done u =
+        if elem u done then Right done
+        else if elem u stack then Left (ErrCyclicPureDag u)
+        else case lookupNode u fg.nodes of
+          Nothing => Left (ErrMissingNode u)
+          Just nd =>
+            if opRole nd.op /= RolePure then Right (u :: done)
+            else do
+              done' <- checkPureList k (u :: stack) done nd.src
+              Right (u :: done')
+
+      checkPureList : Nat -> List UOpId -> List UOpId -> List UOpId -> Either VerifyError (List UOpId)
+      checkPureList _ _ done [] = Right done
+      checkPureList k stack done (u :: us) = do
+        done1 <- checkPureAcyclic k stack done u
+        checkPureList k stack done1 us
+
+      checkAllPure : Nat -> List UOpId -> List UOpNode -> Either VerifyError (List UOpId)
+      checkAllPure _ done [] = Right done
+      checkAllPure k done (nd :: ns) =
+        if opRole nd.op /= RolePure then checkAllPure k done ns
+        else do
+          done1 <- checkPureAcyclic k [] done nd.nodeId
+          checkAllPure k done1 ns
 
     checkChild : RegionId -> RegionKind -> RegionId -> Either VerifyError ()
     checkChild parentR expectedKind childR =
@@ -1036,14 +1054,14 @@ verifyFn ph tenv sigs fg = do
             [TLArray 1 a, TInt W64 Signed]  => if nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "load larray mismatch")
             [TIOArray a, TInt W64 Signed]   => if nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "load ioarray mismatch")
             [TIORef a]                      => if nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "load ioref mismatch")
-            [TBuffer, TInt W64 Signed]      => if nd.ty == TInt W8 Unsigned then Right () else Left (ErrTypeMismatch nd.nodeId "load buffer expects u8")
+            [TBuffer, TInt W64 Signed]      => if isUnboxedScalar nd.ty then Right () else Left (ErrTypeMismatch nd.nodeId "load buffer expects scalar")
             _ => Left (ErrTypeMismatch nd.nodeId "invalid load target")
         (OpStore, ArgStore _) =>
           case tys of
             [TLArray 1 a, TInt W64 Signed, v] => if a == v then Right () else Left (ErrTypeMismatch nd.nodeId "store larray mismatch")
             [TIOArray a, TInt W64 Signed, v]  => if a == v then Right () else Left (ErrTypeMismatch nd.nodeId "store ioarray mismatch")
             [TIORef a, v]                     => if a == v then Right () else Left (ErrTypeMismatch nd.nodeId "store ioref mismatch")
-            [TBuffer, TInt W64 Signed, TInt W8 Unsigned] => Right ()
+            [TBuffer, TInt W64 Signed, v]     => if isUnboxedScalar v then Right () else Left (ErrTypeMismatch nd.nodeId "store buffer expects scalar")
             _ => Left (ErrTypeMismatch nd.nodeId "invalid store target")
         (OpExchange, ArgNone) =>
           case tys of

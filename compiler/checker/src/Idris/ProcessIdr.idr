@@ -86,30 +86,43 @@ processDecls decls
 -- inside a lookup, so its failure (the TTC of a module of the program's
 -- import graph that cannot be read) is no failure of the elaboration that
 -- looked, which could catch it and try another way: it ends the run.
-reachImport : {auto c : Ref Ctxt Defs} ->
-              FC -> IORef Unimported -> ModuleIdent -> Core ()
-reachImport loc here imp
-    = do defs <- get Ctxt
-         unless (imp `elem` map (.ident) (allImported defs)) $
-           coreLift (modifyIORef here (reachUnimported (miAsNamespace imp) (ending walk)))
+-- Builds the lazy walk for an unimported module without closing over
+-- `IORef Unimported` or `Ref Ctxt Defs`, keeping mutable references acyclic.
+walkUnimported : Ref Files ModuleFiles -> Ref Interned Idents ->
+                 List (String, Found) -> List ModuleIdent ->
+                 FC -> ModuleIdent -> IO WalkedModule
+walkUnimported files idents dirs imported loc imp =
+  coreRunLazy (\() => walk)
+              (\err => dieWalk ("fatal: the definitions of " ++ show imp ++
+                                ", which the program reaches, cannot be read: " ++
+                                failure err))
   where
-    readOf : Ref Files ModuleFiles -> ModuleNumber -> Core ReadUnimported
-    readOf files m
+    -- Sequence stderr write and exit without `io_bind` over `IO ()`, so this
+    -- `IO WalkedModule` closure never merges with unrelated `IO ()` closures.
+    dieWalk : String -> IO WalkedModule
+    dieWalk msg = fromPrim (\w =>
+      case toPrim (fPutStrLn stderr msg) w of
+        MkIORes _ w' => toPrim (exitWith {a = WalkedModule} (ExitFailure 1)) w')
+    readOf : ModuleNumber -> Core ReadUnimported
+    readOf m
         = do Nothing <- lookup m.number . (.reached) <$> get Files @{files}
                | Just read => pure read
-             Right checked <- nsToPath loc imp
+             Right checked <- nsToPathWith files dirs loc imp
                | Left err => throw err
-             file <- readDefinitions checked
+             file <- readDefinitionsWith files idents checked
              let read = MkReadUnimported (map path file.imports)
                           (map (\(n, bin) => (n, Coded m n file.tables bin)) file.definitions)
              update Files @{files} { reached $= insert m.number read }
              pure read
 
-    walk : Core ()
-    walk = do files <- (.files) <$> get Ctxt
-              read <- readOf files !(moduleNumber files imp)
-              coreLift (modifyIORef here (addWalked read.definitions))
-              traverse_ (reachImport loc here) read.imports
+    walk : Core WalkedModule
+    walk = do read <- readOf !(moduleNumber files imp)
+              let next = mapMaybe (\m => if m `elem` imported
+                                            then Nothing
+                                            else Just (miAsNamespace m,
+                                                       walkUnimported files idents dirs imported loc m))
+                                  read.imports
+              pure (MkWalkedModule read.definitions next)
 
     failure : Error -> String
     failure (ModuleNotFound _ m) = "no TTC of " ++ show m ++ " is found"
@@ -117,11 +130,16 @@ reachImport loc here imp
     failure (TTCError msg) = show msg
     failure _ = "its TTC cannot be read"
 
-    ending : Core () -> IO ()
-    ending act = coreRun act (\ err => die ("fatal: the definitions of " ++ show imp ++
-                                            ", which the program reaches, cannot be read: " ++
-                                            failure err))
-                             pure
+reachImport : {auto c : Ref Ctxt Defs} ->
+              FC -> IORef Unimported -> ModuleIdent -> Core ()
+reachImport loc here imp
+    = do defs <- get Ctxt
+         let imported = map (.ident) (allImported defs)
+         unless (imp `elem` imported) $ do
+           dirs <- ttcSearchDirectories
+           coreLift (modifyIORef here
+                       (reachUnimported (miAsNamespace imp)
+                          (walkUnimported defs.files defs.gamma.idents dirs imported loc imp)))
 
 -- Reads a module and what it imports, and gives the module as the session
 -- read it, now or before, in the same way: an import of it is resolved

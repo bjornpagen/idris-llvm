@@ -1,0 +1,350 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+||| Monomorphic sum-type construction, non-regularity checks, type-function unions,
+||| and closed type-term lowering into UOp `Ty`.
+module Front.Lower.SumType
+
+import Algebra
+import Core.Case.CaseTree
+import Core.Context
+import Core.Core
+import Core.Env
+import Core.FC
+import Core.Name
+import Core.Name.Scoped
+import Core.TT
+import Core.TT.Binder
+import Core.TT.Primitive
+import Core.TT.Term
+import Core.TT.Term.Subst
+import Data.List
+import Data.Maybe
+import Data.SortedMap
+import Data.String
+import Front.Diag
+import Front.Lower.Env
+import Front.Lower.RelParam
+import Front.Lower.State
+import Front.Lower.Types
+import Front.Prims.Types
+import Libraries.Data.IntMap
+import Libraries.Data.NatSet
+import UOp.Arena
+import UOp.Bits
+import UOp.Types
+
+%default covering
+
+collectTyFnLeaves : {0 t : Scoped} -> {0 vs : Scope} -> FC -> Leaves t -> LocalEnv vs ->
+                    List ClosedTerm -> CaseTree' t vs -> Core (List ClosedTerm)
+collectTyFnLeaves fc leaf lenv extra (STerm _ rhs) = do
+  tm0 <- leafTerm leaf rhs
+  let tm = replace {p = Term} (appendNilRightNeutral vs) tm0
+  pure [foldl (\acc, a => App fc acc a) (substStaticEnv lenv tm) extra]
+collectTyFnLeaves fc leaf lenv extra (Case _ _ _ alts) =
+  concat <$> traverse goAlt alts
+  where
+    goAlt : CaseAlt' t vs -> Core (List ClosedTerm)
+    goAlt (ConCase _ _ cargs sc) =
+      collectTyFnLeaves fc leaf (prependLocals cargs (replicate (length cargs) VErased) lenv) extra sc
+    goAlt (DelayCase _ _ sc) =
+      collectTyFnLeaves fc leaf (LCons VErased (LCons VErased lenv)) extra sc
+    goAlt (ConstCase _ sc) = collectTyFnLeaves fc leaf lenv extra sc
+    goAlt (DefaultCase sc) = collectTyFnLeaves fc leaf lenv extra sc
+collectTyFnLeaves _ _ _ _ _ = pure []
+
+mentionsFnName : Name -> Term vs -> Bool
+mentionsFnName target (Ref _ Func n)            = n == target
+mentionsFnName target (App _ f a)               = mentionsFnName target f || mentionsFnName target a
+mentionsFnName target (Bind _ _ (Pi _ _ _ d) s) = mentionsFnName target d || mentionsFnName target s
+mentionsFnName target (TDelayed _ _ t)          = mentionsFnName target t
+mentionsFnName _ _                              = False
+
+dedupTys : List Ty -> List Ty
+dedupTys = go []
+  where
+    go : List Ty -> List Ty -> List Ty
+    go acc []        = let rev = reverse acc in filter (== TUnit) rev ++ filter (/= TUnit) rev
+    go acc (t :: ts) = if elem t acc then go acc ts else go (t :: acc) ts
+
+typeArgPositions : {0 vs : Scope} -> Nat -> Term vs -> NatSet
+typeArgPositions i (Bind _ _ (Pi _ _ _ (TType _ _)) sc) = NatSet.insert i (typeArgPositions (S i) sc)
+typeArgPositions i (Bind _ _ (Pi {}) sc)                = typeArgPositions (S i) sc
+typeArgPositions _ _                                    = NatSet.empty
+
+||| Reject non-regular recursive data types whose constructor instantiates the
+||| type constructor at strictly larger arguments.
+checkNonRegularData : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+                      {auto ls : Ref LSt LowerState} ->
+                      FC -> Name -> NatSet -> List Name -> Core (Either FrontErr ())
+checkNonRegularData _ _ _ [] = pure (Right ())
+checkNonRegularData fc tyN paramPos (cn :: cns) = do
+  defs <- get Ctxt
+  fullC <- toFullNames cn
+  Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => checkNonRegularData fc tyN paramPos cns
+  cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+  case checkCtor [] 0 (peelRetArgs 0 cTy) cTy of
+    Just msg => pure (Left (refuse RefPolymorphism fc msg
+                  "keep recursive data type parameters regular instead of growing them"))
+    Nothing  => checkNonRegularData fc tyN paramPos cns
+  where
+    firstJust : List (Maybe String) -> Maybe String
+    firstJust []             = Nothing
+    firstJust (Just m :: _)  = Just m
+    firstJust (Nothing :: r) = firstJust r
+
+    peelRetArgs : {vs : Scope} -> Nat -> Term vs -> List (Nat, Maybe Nat)
+    peelRetArgs d (Bind _ nm (Pi {}) sc) = peelRetArgs {vs = nm :: vs} (S d) sc
+    peelRetArgs d retTm =
+      let (_, rArgs) = unwindApp retTm
+      in zipWith (\i, a => (i, case a of Local _ _ k _ => Just (minus (minus d 1) k); _ => Nothing))
+                 [0 .. length rArgs] rArgs
+
+    stripIdx : List Char -> List Char
+    stripIdx []          = []
+    stripIdx ('[' :: cs) = stripIdx (drop 1 (dropWhile (/= ']') cs))
+    stripIdx (c :: cs)   = c :: stripIdx cs
+
+    checkArgs : {vs : Scope} -> Nat -> List (Nat, Maybe Nat) -> Nat -> List (Term vs) -> Maybe String
+    checkArgs _ _ _ [] = Nothing
+    checkArgs depth retBinds idx (a :: as) =
+      let s = pack (stripIdx (unpack (show a)))
+          growsParam = case lookup idx retBinds of
+                         Just (Just bPos) =>
+                           let relIdx = minus (minus depth 1) bPos
+                           in termSize a > 1 && bPos < depth && elem relIdx (freeIndicesTerm 0 a)
+                         _ => False
+      in if growsParam
+           then if isInfixOf ":<" s
+                  then Just ("non-regular recursive type " ++ show tyN ++ " has a shape whose rank no analysis fixes: " ++ s)
+                  else if NatSet.elem idx paramPos
+                    then Just ("non-regular recursive data type " ++ show tyN ++ " grows parameter to " ++ s)
+                    else checkArgs depth retBinds (S idx) as
+           else checkArgs depth retBinds (S idx) as
+
+    findGrowth : {vs : Scope} -> Nat -> List (Nat, Maybe Nat) -> Term vs -> Maybe String
+    findGrowth depth retBinds tm@(App {}) =
+      let (h, args) = unwindApp tm in
+      case h of
+        Ref _ (TyCon _) tn =>
+          if tn == tyN then checkArgs depth retBinds 0 args else firstJust (map (findGrowth depth retBinds) args)
+        _ => findGrowth depth retBinds h <|> firstJust (map (findGrowth depth retBinds) args)
+    findGrowth depth retBinds (Bind _ nm (Pi _ rig _ dom) sc) =
+      if isErased rig then findGrowth {vs = nm :: vs} (S depth) retBinds sc
+      else findGrowth depth retBinds dom <|> findGrowth {vs = nm :: vs} (S depth) retBinds sc
+    findGrowth _ _ _ = Nothing
+
+    checkCtor : (vs : Scope) -> Nat -> List (Nat, Maybe Nat) -> Term vs -> Maybe String
+    checkCtor vs d retBinds (Bind _ nm (Pi _ rig _ dom) sc) =
+      (if isErased rig then Nothing else findGrowth {vs} d retBinds dom)
+        <|> checkCtor (nm :: vs) (S d) retBinds sc
+    checkCtor _ _ _ _ = Nothing
+
+||| Look up the member sum inside a closed type-function union matching `fullN`/`tag`.
+public export
+findUnionMemberForCtor : Name -> Int -> List CtorInfo -> LowerM (Maybe (CtorInfo, Nat))
+findUnionMemberForCtor _ _ [] = ok Nothing
+findUnionMemberForCtor fullN tag (ci :: rest) =
+  case ci.fieldTys of
+    [TSum innerSid] =>
+      bindL (lookupSumInfo innerSid) $ \case
+        Just isi =>
+          if any (\c => c.ctorName == fullN || c.ctorId == cast tag) isi.ctors
+            then ok (Just (ci, innerSid))
+            else findUnionMemberForCtor fullN tag rest
+        Nothing => findUnionMemberForCtor fullN tag rest
+    _ => findUnionMemberForCtor fullN tag rest
+
+mutual
+  lowerTypeFnUnion : FC -> Name -> List ClosedTerm -> ClosedTerm -> LowerM Ty
+  lowerTypeFnUnion fc fn args origTy = do
+    fullN <- toFullNames fn
+    defs <- get Ctxt
+    Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => failUnk
+    case gdef.definition of
+      PMDef _ pmArgs body =>
+        if length args < length pmArgs then failUnk
+        else do
+          let (pArgs, extra) = splitAt (length pmArgs) args
+          let toVal = \a => case a of Erased _ _ => VErased; _ => VStatic a
+          let initEnv : LocalEnv pmArgs =
+                replace {p = LocalEnv} (appendNilRightNeutral pmArgs) (prependLocals pmArgs (map toVal pArgs) LNil)
+          leaves <- walkTree body (\leaf, tree => collectTyFnLeaves fc leaf initEnv extra tree)
+          leavesFull <- traverse toFullNames leaves
+          if isNil leavesFull || any (mentionsFnName fullN) leavesFull
+            then failUnk
+            else bindL (lowerAll leavesFull) $ \branchTys =>
+            case dedupTys branchTys of
+              []   => failUnk
+              [t0] => ok t0
+              uniq => do
+                let key = "@tyfn:" ++ canonicalNameKey fullN ++ "(" ++ joinBy "," (map show uniq) ++ ")"
+                st <- get LSt
+                case lookup key st.sumIdMap of
+                  Just sid => ok (TSum sid)
+                  Nothing => do
+                    let sid = st.nextSum
+                    let mkC = \cid, t => if t == TUnit then MkCtorInfo fullN cid 0 [] [] False
+                                         else MkCtorInfo fullN cid 1 [False] [t] False
+                    let cInfos = zipWith mkC [0 .. length uniq] uniq
+                    put LSt ({ nextSum := S sid
+                             , sumIdMap $= insert key sid
+                             , sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos True)
+                             } st)
+                    ok (TSum sid)
+      _ => failUnk
+    where
+      failUnk : Core (Either FrontErr Ty)
+      failUnk = failE (refuse RefUnsupported fc ("unsupported type expression: " ++ show origTy)
+                  "use monomorphic primitive, function, lazy, or algebraic data types")
+
+      lowerAll : List ClosedTerm -> Core (Either FrontErr (List Ty))
+      lowerAll []        = ok []
+      lowerAll (t :: ts) = bindL (lowerTypeTerm fc t) $ \ty => bindL (lowerAll ts) $ \rs => ok (ty :: rs)
+
+  lowerCtorFields : FC -> Name -> IntMap ClosedTerm -> Nat -> ClosedTerm -> LowerM (List Bool, List Ty)
+  lowerCtorFields fc ctorName bindMap pos rawTy = do
+    ty <- normaliseTypeTerm rawTy
+    case ty of
+      Bind _ _ (Pi _ rig _ dom) cod =>
+        let substVal = fromMaybe (Erased fc Placeholder) (lookup (cast pos) bindMap)
+            cont = \isE, mTy => bindL (lowerCtorFields fc ctorName bindMap (S pos) (subst substVal cod)) $ \(es, fs) =>
+                                  ok (isE :: es, maybe fs (:: fs) mTy)
+        in if isErased rig then cont True Nothing
+           else do
+             ndom <- normaliseTypeTerm dom
+             case ndom of
+               TType _ _ =>
+                 if isJust (lookup (cast pos) bindMap)
+                   then cont True Nothing
+                   else failE (refuse RefDependentField fc
+                        ("constructor " ++ show ctorName ++ " stores a non-erased Type field")
+                        "mark type fields as quantity 0 or hoist them to data type parameters")
+               _ => do
+                 rTy <- lowerTypeTerm fc ndom
+                 case rTy of
+                   Left (ErrDiag d) =>
+                     if d.kind == RefPolymorphism
+                       then failE (refuse RefDependentField fc
+                              ("dependent field in constructor " ++ show ctorName ++ ": " ++ d.what)
+                              "make the field type depend only on uniform data type parameters")
+                       else failE (ErrDiag d)
+                   Left e    => failE e
+                   Right fTy => cont False (Just fTy)
+      _ => ok ([], [])
+
+  lowerCtors : FC -> NatSet -> List ClosedTerm -> Nat -> List Name -> LowerM (List CtorInfo)
+  lowerCtors _ _ _ _ [] = ok []
+  lowerCtors fc paramPos tyArgs cid (cn :: cns) = do
+    defs <- get Ctxt
+    fullC <- toFullNames cn
+    Just cdef <- lookupCtxtExact fullC defs.gamma
+      | Nothing => failE (refuse RefUnsupported fc ("missing constructor " ++ show fullC)
+                            "ensure all imported data constructors are available")
+    let ar = case cdef.definition of DCon _ a _ => a; _ => 0
+    cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+    case binderParamMap paramPos tyArgs cTy of
+      Nothing =>
+        bindL (lowerCtors fc paramPos tyArgs (S cid) cns) $ \rest =>
+          ok (MkCtorInfo fullC cid ar [] [] True :: rest)
+      Just bMap =>
+        bindL (lowerCtorFields fc fullC bMap 0 cTy) $ \(erasedPos, fieldTys) =>
+        bindL (lowerCtors fc paramPos tyArgs (S cid) cns) $ \rest =>
+          ok (MkCtorInfo fullC cid ar erasedPos fieldTys False :: rest)
+
+  public export
+  ensureSum : FC -> Name -> List ClosedTerm -> LowerM Nat
+  ensureSum fc fullN rawArgs = do
+    defs <- get Ctxt
+    Just tdef <- lookupCtxtExact fullN defs.gamma
+      | Nothing => failE (refuse RefUnsupported fc ("unknown type constructor " ++ show fullN)
+                            "import the module defining this data type")
+    case tdef.definition of
+      TCon _ _ _ fl _ mCons _ =>
+        if fl.external
+          then failE (refuse RefRawPointer fc ("external opaque type " ++ show fullN ++ " is not supported")
+                 "replace external host pointers with algebraic data types")
+          else do
+            hoInst <- extractHoInstClosed fullN rawArgs
+            relPos <- relevantParamPos fullN hoInst
+            keyArgs <- maskNonParams 0 relPos rawArgs
+            if sum (map termSize keyArgs) > 256
+              then failE (refuse RefPolymorphism fc ("unbounded type instantiation depth in " ++ show fullN)
+                     "avoid polymorphic recursion that grows data type parameters")
+              else do
+                let key = canonicalNameKey fullN ++ "(" ++ joinBy "," (map termKey keyArgs) ++ ")"
+                st <- get LSt
+                case lookup key st.sumIdMap of
+                  Just sid => ok sid
+                  Nothing => do
+                    let sid = st.nextSum
+                    let dcons = fromMaybe [] mCons
+                    put LSt ({ nextSum := S sid
+                             , sumIdMap $= insert key sid
+                             , sumInfos $= insert (cast sid) (MkSumInfo sid fullN [] False)
+                             } st)
+                    bindL (lowerCtors fc relPos keyArgs 0 dcons) $ \cInfos => do
+                      st' <- get LSt
+                      Right () <- checkNonRegularData fc fullN (typeArgPositions 0 tdef.type) dcons
+                        | Left err => failE err
+                      let payloadCtors = filter (\ci => not (isNil ci.fieldTys)) cInfos
+                      if show fullN == "Linear.Nat.LNat" && isUserFC st'.userMods tdef.location && length payloadCtors > 1
+                        then failE (refuse RefHook fc
+                               ("in-place hook type " ++ show fullN ++ " has more than one constructor with fields")
+                               "an in-place type may have at most one constructor holding fields")
+                        else do
+                          put LSt ({ sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos False) } st')
+                          ok sid
+      _ => failE (refuse RefUnsupported fc ("expected TCon for " ++ show fullN)
+                    "ensure type aliases normalize to concrete data types")
+
+  public export
+  lowerTypeTerm : FC -> ClosedTerm -> LowerM Ty
+  lowerTypeTerm fc rawTy = do
+    ty <- normaliseHead rawTy
+    case ty of
+      TType _ _          => ok TUnit
+      Erased _ _         => ok TUnit
+      PrimVal _ (PrT pt) => ok (primTypeToTy pt)
+      TDelayed _ _ inner => map TMemo <$> lowerTypeTerm fc inner
+      Bind _ _ (Pi _ rig _ dom) cod =>
+        let cod0 = subst (Erased fc Placeholder) cod in
+        if isErased rig then lowerTypeTerm fc cod0
+        else bindL (isStaticDomain dom) $ \stat =>
+               if stat then lowerTypeTerm fc cod0
+               else bindL (lowerTypeTerm fc dom) $ \domTy =>
+                    bindL (lowerTypeTerm fc cod0) $ \retTy =>
+                    map TClosure <$> ensureClosId [domTy] retTy
+      _ => case unwindApp ty of
+        (Ref _ (TyCon _) tn, args) => do
+          fullN <- toFullNames tn
+          let headArg : (Ty -> Ty) -> Core (Either FrontErr Ty)
+              headArg f = case args of (a :: _) => map f <$> lowerTypeTerm fc a; [] => ok (f TUnit)
+          case classifyTyConName fullN of
+            Just STUnit      => ok TUnit
+            Just STBool      => ok TBool
+            Just STNat       => ok TBig
+            Just STIORes     => headArg id
+            Just STIO        => bindL (headArg id) $ \rTy => map TClosure <$> ensureClosId [TUnit] rTy
+            Just STArrayData => headArg TIOArray
+            Just STMut       => headArg TIORef
+            Just STBuffer    => map TSum <$> ensureBufSumId
+            Just STOSClock   => ok (TInt W64 Signed)
+            Just STHandle    => ok (TInt W64 Signed)
+            Just STRefuseFinalizer =>
+              failE (refuse RefFinalizer fc ("GC finalizer pointer type " ++ show fullN ++ " is forbidden")
+                "the runtime uses counted memory without GC finalizers")
+            Just STRefuseThread =>
+              failE (refuse RefThreads fc ("concurrency primitive type " ++ show fullN ++ " is not supported")
+                "remove System.Concurrency thread primitives")
+            Nothing => map TSum <$> ensureSum fc fullN args
+        (Ref _ Func fn, args) => lowerTypeFnUnion fc fn args ty
+        (Local {}, _) =>
+          failE (refuse RefPolymorphism fc ("unresolved polymorphic type variable in " ++ show ty)
+            "instantiate polymorphic functions at concrete monomorphic types")
+        (Meta {}, _) =>
+          failE (refuse RefElaboration fc ("unsolved metavariable in type " ++ show ty)
+            "provide explicit type annotations so all types resolve")
+        _ =>
+          failE (refuse RefUnsupported fc ("unsupported type expression: " ++ show ty)
+            "use monomorphic primitive, function, lazy, or algebraic data types")

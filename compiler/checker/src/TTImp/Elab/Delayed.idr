@@ -281,23 +281,12 @@ Show RetryError where
   show RecoverableErrors = "RecoverableErrors"
   show AllErrors = "AllErrors"
 
--- The metavariables unsolved at some point: the holes, and the guesses
--- that wait on constraints.
-record Unsolved where
-  constructor MkUnsolved
-  openHoles : IntMap (FC, Name)
-  openGuesses : Guesses
-
-unsolvedNow : {auto u : Ref UST UState} -> Core Unsolved
-unsolvedNow
-    = do ust <- get UST
-         pure (MkUnsolved (holes ust) (guesses ust))
-
--- What a pass learnt of a delayed elaborator that failed recoverably: what
--- was unsolved when its failing attempt began, and its error.
+-- What a pass learnt of a delayed elaborator that failed recoverably: the
+-- unification state's solvedCount when its failing attempt began, and its
+-- error.
 record Failed where
   constructor MkFailed
-  unsolvedThen : Unsolved
+  solvedThen : Int
   failure : Error
 
 -- The delayed elaborators that failed recoverably, by their holes.
@@ -305,29 +294,19 @@ Failures : Type
 Failures = IntMap Failed
 
 -- How a delayed elaborator's attempt would end, where that is known without
--- running it: an attempt that begins with every metavariable unsolved when
--- its failing attempt began still unsolved knows no more than that one did,
--- so it fails the same way. Each delayed elaborator may retry delayed
--- elaborators of its own, so running such a failure again at every level of
--- a nest, once in each pass, costs time exponential in the nesting before
--- the same error is reported. Any metavariable solved since, by another
+-- running it: an attempt that begins at the same solvedCount as its failing
+-- attempt began with has had no hole or guess solved and no unknown made
+-- invertible since, so it fails the same way. Each delayed elaborator may
+-- retry delayed elaborators of its own, so running such a failure again at
+-- every level of a nest, once in each pass, costs time exponential in the
+-- nesting before the same error is reported. Any progress since, by another
 -- elaborator or by solving constraints between passes, runs it again.
-knownFailure : Failures -> Int -> Unsolved -> Maybe Failed
+knownFailure : Failures -> Int -> Int -> Maybe Failed
 knownFailure fs i now
     = do f <- lookup i fs
-         if stillOpen (openHoles (unsolvedThen f)) (openHoles now)
-               && guessesOpen (openGuesses (unsolvedThen f)) (openGuesses now)
+         if solvedThen f == now
             then Just f
             else Nothing
-  where
-    stillOpen : IntMap (FC, Name) -> IntMap (FC, Name) -> Bool
-    stillOpen before after = all (\k => isJust (lookup k after)) (keys before)
-
-    -- Every guess then is a guess still, in whichever state.
-    guessesOpen : Guesses -> Guesses -> Bool
-    guessesOpen before after
-        = all (\k => isGuess k after)
-              (keys before.ready ++ keys before.waiting ++ keys before.determined)
 
 -- Try all the delayed elaborators. If there's a failure, we want to
 -- show the ambiguity errors first (since that's the likely cause)
@@ -349,7 +328,7 @@ retryDelayed' errmode p fs acc (d@(_, i, hints, elab) :: ds)
     = do defs <- get Ctxt
          Just Delayed <- lookupDefExact (Resolved i) (gamma defs)
               | _ => retryDelayed' errmode p fs acc ds
-         before <- unsolvedNow
+         before <- solvedCount <$> get UST
          case knownFailure fs i before of
               Just f =>
                  do logC "elab.retry" 5 $ do pure $ "Not retrying unchanged delayed hole " ++ show !(getFullName (Resolved i))
@@ -381,7 +360,7 @@ retryDelayed' errmode p fs acc (d@(_, i, hints, elab) :: ds)
                          throw (failure f))
                      (\err' => throw (better (failure f) err'))
 
-    attempt : Unsolved -> Core (Bool, Failures, DelayedElabs)
+    attempt : Int -> Core (Bool, Failures, DelayedElabs)
     attempt before
         = recover [dl, e]
            (do logC "elab.retry" 5 $ do pure $ "Retrying delayed hole " ++ show !(getFullName (Resolved i))
