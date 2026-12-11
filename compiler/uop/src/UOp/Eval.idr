@@ -855,8 +855,9 @@ evalFieldVal idx (VCell a) h =
   case lookup a h.cells of
     Just (CellLive _ _ _ fs) =>
       case listGet idx fs of
-        Just fv => Right fv
-        Nothing => Left (FaultOutOfBounds a (cast idx))
+        Just (VHole ha) => peekHole ha h
+        Just fv         => Right fv
+        Nothing         => Left (FaultOutOfBounds a (cast idx))
     Just (CellStatic _ _ fs) =>
       case listGet idx fs of
         Just fv => Right fv

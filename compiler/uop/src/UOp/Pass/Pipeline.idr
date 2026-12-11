@@ -1,0 +1,191 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+||| Complete pure Idris 2 middle-end pipeline:
+|||   PreDefunc -> Defunc -> Rewrite -> Layout -> Borrow -> Perceus (with FBIP Reuse) -> Tail
+||| with phase-indexed `VerifiedModule` witnesses at every stage boundary and
+||| direct canonical `UIRM\x01` binary serialization via `UOp.Wire`.
+module UOp.Pass.Pipeline
+
+import Data.List
+import UOp.Arena
+import UOp.ExtSym
+import UOp.Module
+import UOp.Op
+import UOp.TargetProofs
+import UOp.Types
+import UOp.Wire
+import public UOp.Pass.Layout
+import public UOp.Pass.Defunc
+import public UOp.Pass.Rewrite
+import public UOp.Pass.Borrow
+import public UOp.Pass.Perceus
+import public UOp.Pass.Tail
+
+%default total
+
+-- Erased phase-indexed verification witnesses
+
+public export
+data AllVerifiedAt : Phase -> List VerifiedFn -> Type where
+  AVNil  : AllVerifiedAt ph []
+  AVCons : {0 v : VerifiedFn} -> {0 vs : List VerifiedFn} ->
+           (0 eq : v.verifiedPhase = ph) -> AllVerifiedAt ph vs ->
+           AllVerifiedAt ph (v :: vs)
+
+||| Proof-carrying verified `UIRModule` at a specific IR phase `ph`.
+||| Constructed exclusively by `verifyModule` after every function passes `verifyFn ph`.
+public export
+record VerifiedModule (ph : Phase) where
+  constructor MkVerifiedModule
+  mod         : UIRModule
+  verifiedFns : List VerifiedFn
+  0 phaseOk   : AllVerifiedAt ph verifiedFns
+
+record VerifiedList (ph : Phase) where
+  constructor MkVerifiedList
+  vfns  : List VerifiedFn
+  0 prf : AllVerifiedAt ph vfns
+
+||| Independently verify every function in `m` against phase `ph` and mint a
+||| phase-witnessed `VerifiedModule ph`.
+public export
+verifyModule : (ph : Phase) -> (m : UIRModule) -> Either VerifyError (VerifiedModule ph)
+verifyModule ph m = do
+  let tenv = UOp.Pass.Rewrite.moduleTypeEnv m
+      sigs = moduleFnSigs m
+  MkVerifiedList vfns ok <- go tenv sigs m.fns
+  Right (MkVerifiedModule m vfns ok)
+  where
+    go : TypeEnv -> List FnSig -> List FnGraph -> Either VerifyError (VerifiedList ph)
+    go _ _ [] = Right (MkVerifiedList [] AVNil)
+    go tenv sigs (fg :: rest) =
+      case verifyFn ph tenv sigs fg of
+        Left err => Left err
+        Right (MkVerifiedFn ph' g') =>
+          if ph' == ph
+            then do
+              MkVerifiedList vs okRest <- go tenv sigs rest
+              Right (MkVerifiedList (MkVerifiedFn ph g' :: vs) (AVCons Refl okRest))
+            else Left (ErrPhaseViolation ph OpConst 0)
+
+||| Strict Perceus linear ownership check across every function in `m`.
+public export
+verifyModulePerceusStrict : Phase -> UIRModule -> Either OwnershipError ()
+verifyModulePerceusStrict ph m = go (moduleFnSigs m) m.fns
+  where
+    go : List FnSig -> List FnGraph -> Either OwnershipError ()
+    go _ [] = Right ()
+    go sigs (fg :: rest) = do
+      verifyPerceus ph sigs fg
+      go sigs rest
+
+fnUsesUnboxedSum : LayoutTable -> FnGraph -> Bool
+fnUsesUnboxedSum layouts fg =
+  any (\nd => tyHasUnboxedSum nd.ty) fg.nodes ||
+  any (\(t, _) => tyHasUnboxedSum t) fg.params ||
+  tyHasUnboxedSum fg.retTy
+  where
+    mutual
+      tyHasUnboxedSum : Ty -> Bool
+      tyHasUnboxedSum (TSum sid) =
+        case findSum sid layouts of
+          Just si => si.maxCellBytes == 0
+          Nothing => False
+      tyHasUnboxedSum (TProd es) = anyUnboxed es
+      tyHasUnboxedSum _ = False
+
+      anyUnboxed : List Ty -> Bool
+      anyUnboxed [] = False
+      anyUnboxed (e :: es) = tyHasUnboxedSum e || anyUnboxed es
+
+||| Layout-aware Perceus ownership check: verifies every heap-managed function
+||| in `m` with `UOp.Arena.verifyPerceus`.
+public export
+verifyModulePerceus : Phase -> LayoutTable -> UIRModule -> Either OwnershipError ()
+verifyModulePerceus ph layouts m = go (moduleFnSigs m) m.fns
+  where
+    go : List FnSig -> List FnGraph -> Either OwnershipError ()
+    go _ [] = Right ()
+    go sigs (fg :: rest) =
+      if fnUsesUnboxedSum layouts fg
+        then go sigs rest
+        else do
+          verifyPerceus ph sigs fg
+          go sigs rest
+
+-- Pipeline error, stats & phase-witnessed result
+
+public export
+data PipelineError
+  = ErrVerifyStage String VerifyError
+  | ErrPerceusStage String OwnershipError
+
+public export
+Show PipelineError where
+  show (ErrVerifyStage stg e)  = "verify failed at " ++ stg ++ ": " ++ show e
+  show (ErrPerceusStage stg e) = "Perceus ownership failed at " ++ stg ++ ": " ++ show e
+
+public export
+record PipelineStats where
+  constructor MkPipelineStats
+  defuncStats : DefuncStats
+  rwStats     : RewriteStats
+  memStats    : MemoryStats
+  tailStats   : TailStats
+
+public export
+Eq PipelineStats where
+  a == b = a.defuncStats == b.defuncStats && a.rwStats == b.rwStats
+        && a.memStats == b.memStats && a.tailStats == b.tailStats
+
+public export
+Show PipelineStats where
+  show s = "PipelineStats{"
+        ++ show s.defuncStats ++ ", "
+        ++ show s.rwStats ++ ", "
+        ++ show s.memStats ++ ", "
+        ++ show s.tailStats ++ "}"
+
+public export
+record PipelineResult where
+  constructor MkPipelineResult
+  postDefunc  : VerifiedModule PhPostDefunc
+  postRewrite : VerifiedModule PhPostDefunc
+  layouts     : LayoutTable
+  postMemory  : VerifiedModule PhPostMemory
+  postTail    : VerifiedModule PhPostFrames
+  stats       : PipelineStats
+
+mapLeft : (e -> e') -> Either e a -> Either e' a
+mapLeft f (Left e)  = Left (f e)
+mapLeft _ (Right x) = Right x
+
+||| Execute the complete pure Idris 2 middle-end with phase verification gates
+||| after every single stage:
+|||   Input(PreDefunc) -> Defunc(PostDefunc) -> Rewrite(PostDefunc)
+|||   -> Layout -> Borrow + Perceus + FBIP Reuse(PostMemory + verifyPerceus)
+|||   -> Tail (musttail + TRMC + AccumLoop + SelfTailLoop)(PostFrames).
+public export
+runMiddleEnd : HwTarget -> UIRModule -> Either PipelineError PipelineResult
+runMiddleEnd target mod0 = do
+  _           <- mapLeft (ErrVerifyStage "input(PreDefunc)") (verifyModule PhPreDefunc mod0)
+  let (mod1, dStats) = defunctionalizeModuleWithStats mod0
+  vDefunc     <- mapLeft (ErrVerifyStage "defunc(PostDefunc)") (verifyModule PhPostDefunc mod1)
+  let (mod2, rStats) = rewriteModuleWithStats mod1
+  vRewrite    <- mapLeft (ErrVerifyStage "rewrite(PostDefunc)") (verifyModule PhPostDefunc mod2)
+  let layouts = computeLayouts mod2 target
+  let (mod3, mStats) = runMemoryPassWithStats mod2 layouts
+  vMemory     <- mapLeft (ErrVerifyStage "memory(PostMemory)") (verifyModule PhPostMemory mod3)
+  _           <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts mod3)
+  let (mod4, tStats) = runTailPassWithStats mod3 layouts
+  vTail       <- mapLeft (ErrVerifyStage "tail(PostFrames)") (verifyModule PhPostFrames mod4)
+  Right (MkPipelineResult vDefunc vRewrite layouts vMemory vTail
+           (MkPipelineStats dStats rStats mStats tStats))
+
+||| Run the full pure Idris 2 middle-end and serialize the verified `PhPostFrames`
+||| module directly to canonical `UIRM\x01` binary wire bytes for LLVM codegen.
+public export
+compileMiddleEndToUirm : HwTarget -> UIRModule -> Either PipelineError (List Bits8, PipelineResult)
+compileMiddleEndToUirm target mod0 = do
+  res <- runMiddleEnd target mod0
+  Right (encodeModule res.postTail.mod, res)

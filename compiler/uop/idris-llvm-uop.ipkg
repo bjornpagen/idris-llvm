@@ -39,7 +39,11 @@ modules
   , UOp.Pass.Borrow
   , UOp.Pass.PerceusLive
   , UOp.Pass.Perceus
+  , UOp.Pass.TailLoop
+  , UOp.Pass.Tail
+  , UOp.Pass.Pipeline
   , UOp.Pass.TestOpt
+  , UOp.Pass.TestPipe
   , UOp.Pass.Test
   , UOp.Examples
   , UOp.Main
