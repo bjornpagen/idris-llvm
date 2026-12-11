@@ -7,6 +7,7 @@ authors = "Bjorn Pagen"
 license = "0BSD"
 
 sourcedir = "src"
+depends = base, idris-linear, idris-array
 main = UOp.Main
 executable = uop-check
 opts = "--total"
@@ -22,6 +23,8 @@ modules
   , UOp.Arena
   , UOp.Wire
   , UOp.Codec
+  , UOp.Decide
+  , UOp.DecideTest
   , UOp.Eval
   , UOp.Props
   , UOp.Rewrite
@@ -33,6 +36,9 @@ modules
   , UOp.Proof.Layout
   , UOp.Proof.TensorCore
   , UOp.Proof.Algebra
+  , UOp.Proof.Targets
+  , UOp.Proof.Quant
+  , UOp.Proof.TpuV7
   , UOp.Proof.All
   , UOp.Schedule.Spec
   , UOp.Schedule.Legality
@@ -40,24 +46,56 @@ modules
   , UOp.Schedule.Apply
   , UOp.Schedule.Search
   , UOp.Schedule.Test
+  , UOp.Pass.STTables
+  , UOp.Pass.STDbm
+  , UOp.Pass.STOctagon
+  , UOp.Pass.STTablesTest
+  , UOp.Pass.STOctagonTest
   , UOp.Pass.Layout
+  , UOp.Pass.DefuncTypes
+  , UOp.Pass.DefuncGraph
+  , UOp.Pass.DefuncLift
   , UOp.Pass.DefuncCollect
   , UOp.Pass.Defunc
   , UOp.Pass.InlineUtil
+  , UOp.Pass.InlineGraph
+  , UOp.Pass.InlineScore
+  , UOp.Pass.InlineFold
+  , UOp.Pass.InlineSwitch
+  , UOp.Pass.InlineClone
+  , UOp.Pass.InlineJoinUnbox
   , UOp.Pass.InlineJoin
+  , UOp.Pass.InlineMemo
+  , UOp.Pass.InlineCaf
+  , UOp.Pass.InlineEnv
+  , UOp.Pass.InlineFuse
+  , UOp.Pass.InlineSpec
   , UOp.Pass.Inline
   , UOp.Pass.Zone
   , UOp.Pass.RewritePure
   , UOp.Pass.Dce
   , UOp.Pass.Rewrite
+  , UOp.Pass.DivConst
+  , UOp.Pass.Aegraph
+  , UOp.Pass.AegraphTest
   , UOp.Pass.StrWriter
+  , UOp.Pass.SoAUnboxTypes
+  , UOp.Pass.SoAUnboxPlan
+  , UOp.Pass.SoAUnboxApply
+  , UOp.Pass.SoAUnbox
+  , UOp.Pass.SoAUnboxTest
   , UOp.Pass.ArraysFuse
   , UOp.Pass.Rangeify
   , UOp.Pass.StaticPromote
   , UOp.Pass.Borrow
   , UOp.Pass.PerceusLive
   , UOp.Pass.Perceus
+  , UOp.Pass.DropSpec
+  , UOp.Pass.ExpandReuse
+  , UOp.Pass.DropSpecTest
   , UOp.Pass.TailLoop
+  , UOp.Pass.TailTrmc
+  , UOp.Pass.TailTrmcTest
   , UOp.Pass.Tail
   , UOp.Pass.FrameTransform
   , UOp.Pass.FrameCycles
@@ -66,5 +104,37 @@ modules
   , UOp.Pass.TestInline
   , UOp.Pass.TestPipe
   , UOp.Pass.Test
+  , UOp.Emit.Analysis
+  , UOp.Emit.Driver
+  , UOp.Emit.CpuMicrokernel
+  , UOp.Emit.Megakernel
+  , UOp.Emit.MegakernelTest
+  , UOp.Emit.LLVM.Types
+  , UOp.Emit.LLVM.Constants
+  , UOp.Emit.LLVM.RcFast
+  , UOp.Emit.LLVM.Drop
+  , UOp.Emit.LLVM.ScalarOps
+  , UOp.Emit.LLVM.CellOps
+  , UOp.Emit.LLVM.MemoStr
+  , UOp.Emit.LLVM.Loops
+  , UOp.Emit.LLVM.Control
+  , UOp.Emit.LLVM.Module
+  , UOp.Emit.LLVM.EmitIR
+  , UOp.Emit.GpuCommon
+  , UOp.Emit.PTX.Types
+  , UOp.Emit.PTX.Alu
+  , UOp.Emit.PTX.Reduce
+  , UOp.Emit.PTX.Mma
+  , UOp.Emit.PTX.Kernel
+  , UOp.Emit.PTX.BlackwellDequant
+  , UOp.Emit.PTX.Blackwell
+  , UOp.Emit.PTX.BlackwellTest
+  , UOp.Emit.PTX
+  , UOp.Emit.TPU.Types
+  , UOp.Emit.TPU.StableHLO
+  , UOp.Emit.TPU.Mosaic
+  , UOp.Emit.TPU.Kernels
+  , UOp.Emit.TPU.Test
+  , UOp.Emit.CpuTpuKernelsTest
   , UOp.Examples
   , UOp.Main

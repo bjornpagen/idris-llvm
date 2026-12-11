@@ -133,7 +133,7 @@ stage() {
   half frontend "$frontend_limit" "$front" --prefix "$checkout_prefix" \
     -p idris-llvm-checker -p idris-llvm-uop -p idris-linear -p idris-array \
     -o "$out/idris-llvm-front.uirm" Front/Main.idr
-  cp -R "$self/src/build" "$out/ttc" || exit 1
+  cp -R "$out/idris-llvm-front.uirm.idris-build" "$out/ttc" || exit 1
   half pipeline "$pipeline_limit" "$self_idris_llvm" --stats \
     "$out/idris-llvm-front.uirm" -o "$out/idris-llvm-front"
 }

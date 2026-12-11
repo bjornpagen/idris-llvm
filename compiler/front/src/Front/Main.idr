@@ -166,7 +166,7 @@ compileFile cfg inputPath outputPath = withSession (defaultOpts ErrorLvl) $
     let (dir, fname) = case cfg.sourceDir of
           Just sdir => let pref = sdir ++ "/" in (sdir, if isPrefixOf pref inputPath then pack (drop (length pref) (unpack inputPath)) else inputPath)
           Nothing   => fromMaybe (".", inputPath) (splitParent inputPath)
-    setWorkingDir dir; setBuildDir (maybe "." fst (splitParent outputPath) </> ".idris-build")
+    setWorkingDir dir; setBuildDir (outputPath ++ ".idris-build")
     mainMod <- ctxtPathToNS fname
     case !(host.buildMain mainMod fname) of
       NotBuilt (e ::: _) => Left <$> errorToRefusal cfg e
