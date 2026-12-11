@@ -274,7 +274,7 @@ mutual
             erFlags <- case !(lookupCtxtExact fullD defs.gamma) of
                          Just cdef => ctorErasedFlags (length args) cdef.type
                          Nothing   => pure (replicate (length args) False)
-            args' <- traverse (\(isEr, x) => if isEr then pure (Erased EmptyFC Placeholder) else maskIndicesClosed True x)
+            args' <- traverse (\(isEr, x) => if isEr then pure (Erased EmptyFC Placeholder) else maskIndicesClosed unfoldPriv x)
                               (zip erFlags args)
             pure (foldl (\acc, x => App afc acc x) h args')
           Ref _ Func fn => do

@@ -196,44 +196,65 @@ ensureNatDecEqFn fc decSid yesTys noTys =
     _ => ok Nothing
 
 public export
-tryLowerNatDecEq : LowerCallbacks -> FC -> List (Term vars) -> LocalEnv vars -> Ty ->
-                   FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
-tryLowerNatDecEq cb fc [tyTm, dictTm, aTm, bTm] lenv (TSum decSid) b0 = do
-  tyH <- normaliseHead (substStaticEnv lenv tyTm)
-  isNatOrFin <- case fst (unwindApp tyH) of
-    Ref _ (TyCon _) tn => do
-      s <- show <$> toFullNames tn
-      pure (s == "Prelude.Types.Nat" || s == "Data.Fin.Fin")
-    _ => pure False
-  if not isNatOrFin then ok Nothing
-    else do
-      dClosed <- normaliseTypeTerm (substStaticEnv lenv dictTm)
-      isStdDict <- case unwindApp dClosed of
-        (Ref _ _ dn, dArgs) => do
-          ds <- show <$> toFullNames dn
-          if isPrefixOf "Decidable.Equality." ds || isPrefixOf "Data.Fin." ds
-            then pure True
-            else case dArgs of
-              (_ :: mTm :: _) => case fst (unwindApp mTm) of
-                Ref _ _ mn => do
-                  ms <- show <$> toFullNames mn
-                  pure (isPrefixOf "Decidable.Equality." ms || isPrefixOf "Data.Fin." ms)
-                _ => pure False
-              _ => pure False
-        _ => pure False
-      if not isStdDict then ok Nothing
-        else bindL (lookupSumInfo decSid) $ \case
-          Just sinfo => case sinfo.ctors of
-            [cYes, cNo] =>
-              bindL (ensureNatDecEqFn fc decSid cYes.fieldTys cNo.fieldTys) $ \case
-                Nothing => ok Nothing
-                Just info =>
-                  bindL (cb.cbLowerExpr fc lenv aTm TBig b0) $ \(aU, b1) =>
-                  bindL (cb.cbLowerExpr fc lenv bTm TBig b1) $ \(bU, b2) =>
-                    ok (Just (emitCall info.fnIdx info.mangledName (TSum decSid) [aU, bU] b2))
-            _ => ok Nothing
+isNatDecEqName : Name -> Bool
+isNatDecEqName n =
+  let s = show n in
+  s == "Decidable.Equality.Core.decEq" || s == "Decidable.Equality.decEq" || s == "Data.Fin.decEq"
+
+emitNatDecEq : LowerCallbacks -> FC -> Nat -> Term vars -> Term vars -> LocalEnv vars ->
+               FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
+emitNatDecEq cb fc decSid aTm bTm lenv b0 =
+  bindL (lookupSumInfo decSid) $ \case
+    Just sinfo => case sinfo.ctors of
+      [cYes, cNo] =>
+        bindL (ensureNatDecEqFn fc decSid cYes.fieldTys cNo.fieldTys) $ \case
           Nothing => ok Nothing
-tryLowerNatDecEq _ _ _ _ _ _ = ok Nothing
+          Just info =>
+            bindL (cb.cbLowerExpr fc lenv aTm TBig b0) $ \(aU, b1) =>
+            bindL (cb.cbLowerExpr fc lenv bTm TBig b1) $ \(bU, b2) =>
+              ok (Just (emitCall info.fnIdx info.mangledName (TSum decSid) [aU, bU] b2))
+      _ => ok Nothing
+    Nothing => ok Nothing
+
+public export
+tryLowerNatDecEq : LowerCallbacks -> FC -> Name -> List (Term vars) -> LocalEnv vars -> Ty ->
+                   FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
+tryLowerNatDecEq cb fc fullN args lenv (TSum decSid) b0 =
+  case (show fullN, args) of
+    ("Data.Fin.decEq", [_, aTm, bTm]) => emitNatDecEq cb fc decSid aTm bTm lenv b0
+    ("Data.Fin.decEq", [aTm, bTm])    => emitNatDecEq cb fc decSid aTm bTm lenv b0
+    ("Decidable.Equality.decEq", [aTm, bTm]) => do
+      defs <- get Ctxt
+      isNat <- case !(lookupCtxtExact fullN defs.gamma) of
+        Just gd => case !(normaliseHead gd.type) of
+          Bind _ _ (Pi _ _ _ dom) _ => case fst (unwindApp !(normaliseHead dom)) of
+            Ref _ (TyCon _) tn => pure (show !(toFullNames tn) == "Prelude.Types.Nat")
+            _                  => pure False
+          _ => pure False
+        Nothing => pure False
+      if isNat then emitNatDecEq cb fc decSid aTm bTm lenv b0 else ok Nothing
+    ("Decidable.Equality.Core.decEq", [tyTm, dictTm, aTm, bTm]) => do
+      tyH <- normaliseHead (substStaticEnv lenv tyTm)
+      isNatOrFin <- case fst (unwindApp tyH) of
+        Ref _ (TyCon _) tn => do s <- show <$> toFullNames tn; pure (s == "Prelude.Types.Nat" || s == "Data.Fin.Fin")
+        _ => pure False
+      if not isNatOrFin then ok Nothing
+        else do
+          dClosed <- normaliseTypeTerm (substStaticEnv lenv dictTm)
+          isStdDict <- case unwindApp dClosed of
+            (Ref _ _ dn, dArgs) => do
+              ds <- show <$> toFullNames dn
+              if isPrefixOf "Decidable.Equality." ds || isPrefixOf "Data.Fin." ds
+                then pure True
+                else case dArgs of
+                (_ :: mTm :: _) => case fst (unwindApp mTm) of
+                  Ref _ _ mn => do ms <- show <$> toFullNames mn; pure (isPrefixOf "Decidable.Equality." ms || isPrefixOf "Data.Fin." ms)
+                  _ => pure False
+                _ => pure False
+            _ => pure False
+          if isStdDict then emitNatDecEq cb fc decSid aTm bTm lenv b0 else ok Nothing
+    _ => ok Nothing
+tryLowerNatDecEq _ _ _ _ _ _ _ = ok Nothing
 
 evalClosedNat : ClosedTerm -> Maybe Integer
 evalClosedNat (Ref _ (DataCon _ _) dn) = if nameRoot dn == "Z" then Just 0 else Nothing

@@ -268,8 +268,8 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
   case classifyExternalName fullN of
     Just hook => lowerExternalHook cb (if hookUsesRefFc hook then fc else userLoc) hook fullN args lenv expTy b0
     Nothing   =>
-      if show fullN == "Decidable.Equality.decEq"
-        then bindL (tryLowerNatDecEq cb userLoc args lenv expTy b0) $ \case
+      if isNatDecEqName fullN
+        then bindL (tryLowerNatDecEq cb userLoc fullN args lenv expTy b0) $ \case
                Just r  => ok r
                Nothing => dispatchRegular fullN userLoc
         else dispatchRegular fullN userLoc

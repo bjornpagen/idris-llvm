@@ -169,7 +169,7 @@ isShapeDomain dom0 = do
     _ => pure False
 
 mentionsArrayCore : Term vs -> Bool
-mentionsArrayCore (Ref _ (TyCon _) n)        = isPrefixOf "Array.Core." (show n)
+mentionsArrayCore (Ref _ (TyCon _) n)        = let s = show n in s == "Array.Core.Array" || s == "Array.Core.LArray"
 mentionsArrayCore (App _ f a)                = mentionsArrayCore f || mentionsArrayCore a
 mentionsArrayCore (Bind _ _ (Pi _ _ _ d) sc) = mentionsArrayCore d || mentionsArrayCore sc
 mentionsArrayCore (TDelayed _ _ t)           = mentionsArrayCore t

@@ -219,6 +219,23 @@ enrichGrowthError fullN stack origErr = do
             Nothing           => findCycleGrowth cyc rs
         _ => findCycleGrowth cyc rs
 
+record FnScopeSave where
+  constructor MkFnScopeSave
+  sInUser : Bool
+  sMod    : String
+  sCallFc : Maybe FC
+  sCov    : Bool
+  sFnTy   : Maybe ClosedTerm
+  sFnAr   : Nat
+
+record FnLookupRes where
+  constructor MkFnLookupRes
+  lInUser : Bool
+  lCallFc : Maybe FC
+  lKey    : String
+  lHit    : Maybe FnInfo
+  lStack  : List (Name, List (Nat, String))
+
 mutual
   cbs : LowerCallbacks
   cbs = MkCallbacks ensureFn (lowerExpr cbs) (lowerTail cbs)
@@ -230,18 +247,20 @@ mutual
     Just gdef <- lookupCtxtExact fullN defs.gamma
       | Nothing => failE (refuse RefUnsupported fc ("undefined function " ++ show fullN)
                             "ensure all referenced definitions are imported")
-    st <- get LSt
-    let fnInUser  = isUserFC st.userMods gdef.location
-        modStr    = nameModuleString fullN
-        effUserFc = if fnInUser then Nothing else if isUserFC st.userMods fc then Just fc else st.userCallFc
-        locKey    = case (not fnInUser && isCrashCapableLib fullN modStr gdef, effUserFc) of
-                      (True, Just ufc) => "@" ++ show (fcToLoc ufc)
-                      _                => ""
-        key       = canonicalNameKey fullN ++ "[" ++ joinBy ";" (map showStaticArgKey normStatics) ++ "]" ++ locKey
-    case lookup key st.fnMap of
+    let modStr = nameModuleString fullN
+    MkFnLookupRes fnInUser effUserFc key mHit curStack <- do
+      st <- get LSt
+      let inU = isUserFC st.userMods gdef.location
+          uFc = if inU then Nothing else if isUserFC st.userMods fc then Just fc else st.userCallFc
+          lK  = case (not inU && isCrashCapableLib fullN modStr gdef, uFc) of
+                  (True, Just u) => "@" ++ show (fcToLoc u)
+                  _              => ""
+          k   = canonicalNameKey fullN ++ "[" ++ joinBy ";" (map showStaticArgKey normStatics) ++ "]" ++ lK
+      pure (MkFnLookupRes inU uFc k (SortedMap.lookup k st.fnMap) st.specStack)
+    case mHit of
       Just info => ok info
-      Nothing => case checkPolymorphicGrowth fc fullN normStatics st.specStack of
-        Left err => enrichGrowthError fullN st.specStack err >>= failE
+      Nothing => case checkPolymorphicGrowth fc fullN normStatics curStack of
+        Left err => enrichGrowthError fullN curStack err >>= failE
         Right () => case gdef.definition of
           PMDef _ pmArgs body =>
             bindL (classifyFnParams fc (length pmArgs) gdef.type normStatics) $ \(pClasses, retTyTerm) =>
@@ -258,33 +277,36 @@ mutual
                        "Decidable.Equality.FromEq reaches Builtin.believe_me on a non-primitive type"
                        "define DecEq by pattern matching instead of FromEq")
                 else do
-                  st1 <- get LSt
-                  let fnIdx   = st1.nextFn
-                      mangled = "idr_" ++ mangleIdent (show fullN) ++ "__f" ++ show fnIdx
-                      info    = MkFnInfo fnIdx mangled rtParams retTy
-                      curInfo = map (\a => (staticArgSize a, staticArgSubKey a)) normStatics
+                  let curInfo = map (\a => (staticArgSize a, staticArgSubKey a)) normStatics
                       isCov   = case gdef.totality.isCovering of IsCovering => True; _ => False
-                  when (st1.traceLower && mod (cast {to = Int} fnIdx) 1000 == 0) $
-                    coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show fnIdx ++ " sums=" ++ show st1.nextSum ++ " " ++ show fullN))
-                  put LSt ({ nextFn := S fnIdx, fnMap $= insert key info
-                           , specStack $= ((fullN, curInfo) ::), inUserCode := fnInUser
-                           , curModName := modStr, userCallFc := effUserFc, inCovering := isCov
-                           , curFnTy := Just gdef.type, curFnArity := length pmArgs
-                           } st1)
-                  let (paramUids, b0) = initFnBuilder mangled rtParams retTy
+                  (info, saved) <- do
+                    st1 <- get LSt
+                    let fnIdx   = st1.nextFn
+                        mangled = "idr_" ++ mangleIdent (show fullN) ++ "__f" ++ show fnIdx
+                        fnInfo  = MkFnInfo fnIdx mangled rtParams retTy
+                        prev    = MkFnScopeSave st1.inUserCode st1.curModName st1.userCallFc st1.inCovering st1.curFnTy st1.curFnArity
+                    when (st1.traceLower && mod (cast {to = Int} fnIdx) 1000 == 0) $
+                      coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show fnIdx ++ " sums=" ++ show st1.nextSum ++ " " ++ show fullN))
+                    put LSt ({ nextFn := S fnIdx, fnMap $= insert key fnInfo
+                             , specStack $= ((fullN, curInfo) ::), inUserCode := fnInUser
+                             , curModName := modStr, userCallFc := effUserFc, inCovering := isCov
+                             , curFnTy := Just gdef.type, curFnArity := length pmArgs
+                             } st1)
+                    pure (fnInfo, prev)
+                  let (paramUids, b0) = initFnBuilder info.mangledName rtParams retTy
                       bodyFc = if gdef.location == EmptyFC then fc else gdef.location
                   res <- walkTree body (\leaf, tree =>
                     lowerTree cbs bodyFc (isTrustedTotal gdef) leaf (bindPmArgs pmArgs pClasses paramUids) tree (TargetReturn retTy) b0)
                   st2 <- get LSt
-                  put LSt ({ specStack := drop 1 st2.specStack, inUserCode := st1.inUserCode
-                           , curModName := st1.curModName, userCallFc := st1.userCallFc, inCovering := st1.inCovering
-                           , curFnTy := st1.curFnTy, curFnArity := st1.curFnArity
+                  put LSt ({ specStack := drop 1 st2.specStack, inUserCode := saved.sInUser
+                           , curModName := saved.sMod, userCallFc := saved.sCallFc, inCovering := saved.sCov
+                           , curFnTy := saved.sFnTy, curFnArity := saved.sFnAr
                            } st2)
                   case res of
                     Left err => failE err
                     Right (termOp, termSrcs, termArg, bFin) => do
                       st3 <- get LSt
-                      put LSt ({ fnGraphs $= insert (cast fnIdx) (finishRoot termOp termSrcs termArg bFin) } st3)
+                      put LSt ({ fnGraphs $= insert (cast info.fnIdx) (finishRoot termOp termSrcs termArg bFin) } st3)
                       ok info
           ForeignDef _ _ => failE (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
                               "foreign C/Scheme declarations are not supported; use pure Idris or supported runtime primitives")

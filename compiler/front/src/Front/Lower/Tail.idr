@@ -22,6 +22,7 @@ import Front.Lower.Call
 import Front.Lower.Env
 import Front.Lower.Expr
 import Front.Lower.FnSig
+import Front.Lower.Hooks.Strings
 import Front.Lower.State
 import Front.Prims.Hooks
 import UOp.Arena
@@ -131,7 +132,7 @@ mutual
                 else fallbackExpr
           else case tgt of
             TargetReturn retTy =>
-              if length args == ar && show fullN /= "Decidable.Equality.decEq"
+              if length args == ar && not (isNatDecEqName fullN)
                 then do
                   untrustedRw <- checkUntrustedPremise (show fullN) callFc gdef args lenv
                   if untrustedRw
