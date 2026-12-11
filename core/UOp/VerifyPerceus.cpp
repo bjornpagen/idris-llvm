@@ -6,7 +6,6 @@
 #include "UOp/Internal.h"
 
 #include <algorithm>
-#include <sstream>
 #include <utility>
 
 namespace idr {
@@ -16,21 +15,18 @@ std::optional<std::string> verifyPerceus(const FnGraph &fg, const UIRModule *mod
     std::vector<std::pair<UOpId, uint32_t>> owned;
     std::vector<UOpId> borrowed, filledH;
     void addOwn(UOpId u) { for (auto &[k, n] : owned) if (k == u) { ++n; return; } owned.push_back({u, 1}); }
-    bool has(const std::vector<UOpId> &v, UOpId u) const { return std::find(v.begin(), v.end(), u) != v.end(); }
+    static bool has(const std::vector<UOpId> &v, UOpId u) { return std::find(v.begin(), v.end(), u) != v.end(); }
     bool decOwn(UOpId u) {
-      for (auto it = owned.begin(); it != owned.end(); ++it) {
-        if (it->first != u) continue;
-        if (it->second == 0) return false;
-        if (--it->second == 0) owned.erase(it);
-        return true;
-      }
-      return false;
+      auto it = std::find_if(owned.begin(), owned.end(), [&](const auto &kv) { return kv.first == u; });
+      if (it == owned.end() || it->second == 0) return false;
+      if (--it->second == 0) owned.erase(it);
+      return true;
     }
   };
   auto consumeOwn = [&](UOpId u, OwnState &st) -> std::optional<std::string> {
     const UOpNode *nd = fg.findNode(u);
     if (!nd || nd->op == Op::Const || !isManagedTy(nd->ty) || st.decOwn(u)) return std::nullopt;
-    return (st.has(st.borrowed, u) ? "cannot consume borrowed v" : "use of already-consumed owned/linear v") + std::to_string(u);
+    return (OwnState::has(st.borrowed, u) ? "cannot consume borrowed v" : "use of already-consumed owned/linear v") + std::to_string(u);
   };
   auto consumeAll = [&](std::span<const UOpId> us, OwnState &st) -> std::optional<std::string> {
     for (UOpId u : us) if (auto e = consumeOwn(u, st)) return e;
@@ -49,10 +45,9 @@ std::optional<std::string> verifyPerceus(const FnGraph &fg, const UIRModule *mod
   };
   auto leakErr = [](const OwnState &st, RegionId rid) -> std::optional<std::string> {
     if (st.owned.empty()) return std::nullopt;
-    std::ostringstream os; os << "leaked owned values [";
-    for (size_t i = 0; i < st.owned.size(); ++i) os << (i > 0 ? ", v" : "v") << st.owned[i].first;
-    os << "] at terminator of r" << rid;
-    return os.str();
+    std::string out = "leaked owned values [";
+    for (size_t i = 0; i < st.owned.size(); ++i) out += (i > 0 ? ", v" : "v") + std::to_string(st.owned[i].first);
+    return out + "] at terminator of r" + std::to_string(rid);
   };
 
   struct Work { RegionId rgn; OwnState st; uint32_t budget; };
@@ -71,6 +66,7 @@ std::optional<std::string> verifyPerceus(const FnGraph &fg, const UIRModule *mod
     for (UOpId uid : rn->stmts) {
       const UOpNode *nd = fg.findNode(uid);
       if (!nd) continue;
+      bool produces = false;
       switch (nd->op) {
       case Op::Dup:
         if (nd->src.size() == 1) if (const UOpNode *v = fg.findNode(nd->src[0])) {
@@ -82,59 +78,60 @@ std::optional<std::string> verifyPerceus(const FnGraph &fg, const UIRModule *mod
       case Op::Reset: case Op::StrWrite:
         if (nd->op == Op::Reset ? nd->src.size() == 1 : !nd->src.empty()) {
           if (auto e = consumeOwn(nd->src[0], st)) return e;
-          st.addOwn(uid);
+          produces = true;
         }
         break;
       case Op::Reuse: if (nd->src.empty()) break; [[fallthrough]];
-      case Op::Con: if (auto e = consumeAll(nd->src, st)) return e; st.addOwn(uid); break;
+      case Op::Con: if (auto e = consumeAll(nd->src, st)) return e; produces = true; break;
       case Op::Hole:
         if (nd->arg.tag != ArgTag::Hole) break;
         switch (static_cast<HoleKind>(nd->arg.sub)) {
-        case HoleKind::Root: case HoleKind::Field: st.addOwn(uid); break;
+        case HoleKind::Root: case HoleKind::Field: produces = true; break;
         case HoleKind::Fill:
           if (nd->src.size() == 2) {
-            if (st.has(st.filledH, nd->src[0])) return "double hole.fill on v" + std::to_string(nd->src[0]);
+            if (OwnState::has(st.filledH, nd->src[0])) return "double hole.fill on v" + std::to_string(nd->src[0]);
             if (auto e = consumeAll(nd->src, st)) return e;
             st.filledH.push_back(nd->src[0]);
           }
           break;
         case HoleKind::Take:
           if (nd->src.size() == 1) {
-            if (!st.has(st.filledH, nd->src[0])) return "hole.take before hole.fill on v" + std::to_string(nd->src[0]);
-            if (isManagedTy(nd->ty)) st.addOwn(uid);
+            if (!OwnState::has(st.filledH, nd->src[0])) return "hole.take before hole.fill on v" + std::to_string(nd->src[0]);
+            produces = true;
           }
           break;
         }
         break;
-      case Op::Alloc: case Op::ArrayBuild: case Op::StrConcat: if (isManagedTy(nd->ty)) st.addOwn(uid); break;
+      case Op::Alloc: case Op::ArrayBuild: case Op::StrConcat: produces = true; break;
       case Op::ArrayUpdate: if (nd->arg.tag == ArgTag::ArrayUpdate) work.push_back({nd->arg.b, {}, nextB}); break;
       case Op::MemoDelay:
         if (auto e = consumeAll(nd->src, st)) return e;
         if (nd->arg.tag == ArgTag::MemoDelay) work.push_back({nd->arg.b, {}, nextB});
-        st.addOwn(uid);
+        produces = true;
         break;
       case Op::MemoForce:
         if (nd->arg.tag == ArgTag::MemoForce && static_cast<MemoMode>(nd->arg.sub) == MemoMode::Consume && nd->src.size() == 1)
           if (auto e = consumeOwn(nd->src[0], st)) return e;
-        if (isManagedTy(nd->ty)) st.addOwn(uid);
+        produces = true;
         break;
       case Op::Exchange:
         if (nd->src.size() == 2 || nd->src.size() == 3) {
           if (auto e = consumeOwn(nd->src.back(), st)) return e;
-          if (isManagedTy(nd->ty)) st.addOwn(uid);
+          produces = true;
         }
         break;
       case Op::ExtCall:
         if (const ExtSym *sym = (nd->arg.tag == ArgTag::ExtSym) ? resolveExtSym(nd->arg) : nullptr) {
           if (auto e = consumeModes(nd->src, sym->params, st)) return e;
-          if (isManagedTy(nd->ty)) st.addOwn(uid);
+          produces = true;
         }
         break;
       case Op::Call:
-        if (nd->arg.tag == ArgTag::Call) { if (auto e = consumeCall(*nd, st)) return e; if (isManagedTy(nd->ty)) st.addOwn(uid); }
+        if (nd->arg.tag == ArgTag::Call) { if (auto e = consumeCall(*nd, st)) return e; produces = true; }
         break;
       default: break;
       }
+      if (produces && isManagedTy(nd->ty)) st.addOwn(uid);
     }
     const UOpNode *tn = fg.findNode(rn->term);
     if (!tn) continue;

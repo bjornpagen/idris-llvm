@@ -1,19 +1,14 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// Apple Metal (MSL) pure expression lowering: ALU ops, casts, selects,
-// array views/indexing, and dependency-ordered pure node flushing.
+// Apple Metal (MSL) pure expression lowering: ALU ops, casts, selects, and array indexing.
 
 #include "Emit/Metal/MetalInternal.h"
-
-#include <algorithm>
-#include <utility>
 
 namespace idr::mtl {
 
 Result<std::string> MetalKernelEmitter::emitAluExpr(const UOpNode &n) {
   const auto aop = static_cast<AluOp>(n.arg.sub);
   auto arg = [&](size_t i) { return i < n.src.size() ? nameOf(n.src[i]) : std::string("0"); };
-
   enum Kind : uint8_t { kUnPfx, kUnFn, kBinOp, kBinFn };
   struct AluEntry { AluOp op; Kind kind; std::string_view sym; };
   static constexpr AluEntry kTable[] = {
@@ -36,29 +31,22 @@ Result<std::string> MetalKernelEmitter::emitAluExpr(const UOpNode &n) {
     if (kind == kBinOp) return "(" + arg(0) + " " + std::string(sym) + " " + arg(1) + ")";
     return std::string(sym) + "(" + arg(0) + ", " + arg(1) + ")";
   }
+  const std::string a = arg(0), b = arg(1);
   switch (aop) {
-  case AluOp::Recip: return "(" + std::string(mslTyInfo(n.ty).name) + "(1.0f) / " + arg(0) + ")";
-  case AluOp::MinusLeadsS: case AluOp::MinusLeadsF: return "(" + arg(0) + " < 0)";
+  case AluOp::Recip: return "(" + std::string(mslTyInfo(n.ty).name) + "(1.0f) / " + a + ")";
+  case AluOp::MinusLeadsS: case AluOp::MinusLeadsF: return "(" + a + " < 0)";
   case AluOp::Fma:
-    return n.ty.tag == TyTag::TBF16
-               ? ("bfloat(fma(float(" + arg(0) + "), float(" + arg(1) + "), float(" + arg(2) + ")))")
-               : ("fma(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")");
-  case AluOp::EuclidDiv: {
-    const std::string a = arg(0), b = arg(1);
-    return "((" + a + " % " + b + " < 0) ? ((" + a + " / " + b + ") - ((" + b + " > 0) ? 1 : -1)) : (" + a + " / " + b + "))";
-  }
-  case AluOp::EuclidMod: {
-    const std::string a = arg(0), b = arg(1);
-    return "(((" + a + " % " + b + ") < 0) ? ((" + a + " % " + b + ") + ((" + b + " > 0) ? " + b + " : -" + b + ")) : (" + a + " % " + b + "))";
-  }
+    return n.ty.tag == TyTag::TBF16 ? ("bfloat(fma(float(" + a + "), float(" + b + "), float(" + arg(2) + ")))")
+                                    : ("fma(" + a + ", " + b + ", " + arg(2) + ")");
+  case AluOp::EuclidDiv: return "((" + a + " % " + b + " < 0) ? ((" + a + " / " + b + ") - ((" + b + " > 0) ? 1 : -1)) : (" + a + " / " + b + "))";
+  case AluOp::EuclidMod: return "(((" + a + " % " + b + ") < 0) ? ((" + a + " % " + b + ") + ((" + b + " > 0) ? " + b + " : -" + b + ")) : (" + a + " % " + b + "))";
   default: return std::unexpected("unsupported ALU op in Metal emitter");
   }
 }
 
 std::string MetalKernelEmitter::indexExpr(UOpId arrId, std::span<const UOpId> idxs) const {
   if (arrId < views.size() && views[arrId]) {
-    const gpu::ArrayViewInfo &vi = *views[arrId];
-    std::string off = nameOf(vi.offset);
+    const gpu::ArrayViewInfo &vi = *views[arrId]; std::string off = nameOf(vi.offset);
     for (size_t k = 0; k < idxs.size() && k < vi.strides.size(); ++k) off += " + (" + nameOf(idxs[k]) + " * " + nameOf(vi.strides[k]) + ")";
     return nameOf(vi.base) + "[" + off + "]";
   }
@@ -70,36 +58,20 @@ std::string MetalKernelEmitter::indexExpr(UOpId arrId, std::span<const UOpId> id
 
 bool MetalKernelEmitter::emitPureNode(const UOpNode &n, uint32_t indent) {
   if (n.nodeId < emitted.size() && emitted[n.nodeId]) return true;
-  const MslTyInfo info = mslTyInfo(n.ty);
-  const std::string vn = "v" + std::to_string(n.nodeId);
-  auto bindDecl = [&](const std::string &rhs) {
-    line(indent, "const " + std::string(info.name) + " " + vn + " = " + rhs + ";");
-    bindVar(n.nodeId, vn);
-    return true;
-  };
+  const MslTyInfo info = mslTyInfo(n.ty); const std::string vn = "v" + std::to_string(n.nodeId);
+  auto bindDecl = [&](const std::string &rhs) { line(indent, "const " + std::string(info.name) + " " + vn + " = " + rhs + ";"); bindVar(n.nodeId, vn); return true; };
   switch (n.op) {
-  case Op::Const:
-    if (n.ty.tag == TyTag::TUnit) { bindVar(n.nodeId, "0u"); return true; }
-    return bindDecl(formatConstLit(n.arg.constVal, n.ty));
-  case Op::Alu: {
-    auto expr = emitAluExpr(n);
-    return expr ? bindDecl(*expr) : fail(expr.error());
-  }
+  case Op::Const: return n.ty.tag == TyTag::TUnit ? (bindVar(n.nodeId, "0u"), true) : bindDecl(formatConstLit(n.arg.constVal, n.ty));
+  case Op::Alu: { auto expr = emitAluExpr(n); return expr ? bindDecl(*expr) : fail(expr.error()); }
   case Op::Cast: {
     if (n.src.empty()) return fail("cast missing operand");
     const UOpNode *sNd = fg.findNode(n.src[0]);
     const bool bit = static_cast<CastOp>(n.arg.sub) == CastOp::Bitcast && sNd && mslTyInfo(sNd->ty).bitWidth == info.bitWidth;
     return bindDecl(std::string(bit ? "as_type<" : "static_cast<") + std::string(info.name) + ">(" + nameOf(n.src[0]) + ")");
   }
-  case Op::Where:
-    return n.src.size() == 3u
-               ? bindDecl("select(" + nameOf(n.src[2]) + ", " + nameOf(n.src[1]) + ", " + nameOf(n.src[0]) + ")")
-               : fail("where expects 3 operands");
+  case Op::Where: return n.src.size() == 3u ? bindDecl("select(" + nameOf(n.src[2]) + ", " + nameOf(n.src[1]) + ", " + nameOf(n.src[0]) + ")") : fail("where expects 3 operands");
   case Op::ArrayView: return recordArrayView(n, n.src.empty() ? std::string() : nameOf(n.src[0]));
-  case Op::ArrayIndex:
-    return n.src.size() >= 2u
-               ? bindDecl(indexExpr(n.src[0], std::span<const UOpId>(n.src.data() + 1, n.src.size() - 1u)))
-               : fail("array_index missing operands");
+  case Op::ArrayIndex: return n.src.size() >= 2u ? bindDecl(indexExpr(n.src[0], std::span<const UOpId>(n.src.data() + 1, n.src.size() - 1u))) : fail("array_index missing operands");
   default: return fail("unsupported pure op in Metal kernel: " + std::string(opName(n.op)));
   }
 }

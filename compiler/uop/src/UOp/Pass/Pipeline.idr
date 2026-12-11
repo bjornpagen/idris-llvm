@@ -193,14 +193,14 @@ mapLeft _ (Right x) = Right x
 |||   -> Tail (musttail + TRMC + AccumLoop + SelfTailLoop)
 |||   -> Frames (non-tail recursive SCC LIFO frame-stack CPS)(PostFrames).
 public export
-runMiddleEnd : HwTarget -> UIRModule -> Either PipelineError PipelineResult
-runMiddleEnd target mod0 = do
+runMiddleEndOpts : Bool -> HwTarget -> UIRModule -> Either PipelineError PipelineResult
+runMiddleEndOpts skipRewrite target mod0 = do
   _           <- mapLeft (ErrVerifyStage "input(PreDefunc)") (verifyModule PhPreDefunc mod0)
   let (mod1, dStats) = defunctionalizeModuleWithStats mod0
   vDefunc     <- mapLeft (ErrVerifyStage "defunc(PostDefunc)") (verifyModule PhPostDefunc mod1)
   let (mod1i, iStats0) = inlineModuleWithStats (UOp.Pass.Rewrite.moduleTypeEnv mod1) mod1
   vInline     <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (verifyModule PhPostDefunc mod1i)
-  let (mod2, rStats) = rewriteModuleWithStats mod1i
+  let (mod2, rStats) = if skipRewrite then (mod1i, MkRewriteStats 0 0 0 0 0) else rewriteModuleWithStats mod1i
   let (mod2c, cafCnt) = memoizePureCafs (UOp.Pass.Rewrite.moduleTypeEnv mod2) mod2
   let iStats = { cafsMemoized $= (+ cafCnt) } iStats0
   let (mod2s, swStats) = lowerStringWritersWithStats mod2c
@@ -218,6 +218,10 @@ runMiddleEnd target mod0 = do
   vTail       <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (verifyModule PhPostFrames mod7)
   Right (MkPipelineResult vDefunc vInline vRewrite vArrays layouts vMemory vTail
            (MkPipelineStats dStats iStats rStats swStats aStats stProm mStats tStats fStats))
+
+public export
+runMiddleEnd : HwTarget -> UIRModule -> Either PipelineError PipelineResult
+runMiddleEnd = runMiddleEndOpts False
 
 ||| Run the full pure Idris 2 middle-end and serialize the verified `PhPostFrames`
 ||| module directly to canonical `UIRM\x01` binary wire bytes for LLVM codegen.

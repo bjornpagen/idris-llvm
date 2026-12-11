@@ -279,9 +279,16 @@ def execute_test(
             baseline[case.name] = (r_rc, r_out, r_err)
 
         if differential:
+            diff_uir = tmp_dir / "prog_norewrite.uir"
             diff_exe = tmp_dir / "prog_norewrite"
+            df_rc, df_out, df_err = run_cmd([*front_base, str(diff_uir), *front_tail, "--skip-rewrite"], timeout)
+            if df_rc is None:
+                return TestResult(spec.name, Outcome.TIMED_OUT, "differential frontend timed out", dt())
+            if df_rc != 0:
+                df_diag = (df_err + df_out).decode("utf-8", "replace")
+                return TestResult(spec.name, Outcome.FAILED, f"differential frontend exit {df_rc}: {df_diag[:200]}", dt())
             d_rc, d_out, d_err = run_cmd(
-                [str(compiler), str(uir_path), "-o", str(diff_exe), *comp_flags, "--skip-pass=rewrite"], timeout,
+                [str(compiler), str(diff_uir), "-o", str(diff_exe), *comp_flags], timeout,
             )
             if d_rc is None:
                 return TestResult(spec.name, Outcome.TIMED_OUT, "differential compile timed out", dt())

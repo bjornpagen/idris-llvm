@@ -48,30 +48,7 @@ set(IDRIS_CORE_SOURCES
 	UOp/VerifyOps.cpp
 	UOp/VerifyPerceus.cpp
 	UOp/Builder.cpp
-	Opt/PropsTypes.cpp
-	Opt/PropsEffects.cpp
-	Opt/ConstFold.cpp
-	Opt/Zone.cpp
-	Opt/Inline.cpp
-	Opt/Dce.cpp
-	Opt/RewriteAlu.cpp
-	Opt/StrWriter.cpp
-	Opt/Rewrite.cpp
-	Opt/DefuncCollect.cpp
-	Opt/DefuncLower.cpp
-	Opt/ArraysFuse.cpp
-	Opt/Rangeify.cpp
-	Mem/Layout.cpp
-	Mem/StaticPromote.cpp
-	Mem/BorrowInfer.cpp
-	Mem/PerceusLive.cpp
-	Mem/Perceus.cpp
-	Mem/Reuse.cpp
-	Mem/TailPromote.cpp
-	Mem/Trmc.cpp
-	Mem/AccumLoop.cpp
-	Mem/FrameCycles.cpp
-	Mem/FrameTransform.cpp
+	UOp/Analysis.cpp
 	Emit/Metal/MetalTypes.cpp
 	Emit/Metal/MetalExpr.cpp
 	Emit/Metal/MetalKernel.cpp

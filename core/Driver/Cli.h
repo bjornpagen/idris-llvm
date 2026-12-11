@@ -19,17 +19,14 @@ enum class EmitKind : uint8_t { Exe, Obj, Llvm, Asm, Uir, Metal, Ptx };
 enum class DemoKind : uint8_t { None, GpuSaxpy, GpuReduce, GpuGemm };
 enum class QueryKind : uint8_t { None, Help, CpuFlags, TargetTriple, LinkFlags };
 
-struct SkipPasses { bool rewrite = false, defunc = false, arrays = false, memory = false, tail = false; };
-
 struct CliOptions {
   std::string inputPath, outputPath;
   DemoKind demo = DemoKind::None;
   TargetId targetId = TargetId::Host;
   EmitKind emit = EmitKind::Exe;
   QueryKind query = QueryKind::None;
-  bool emitExplicit = false, checkedRuntime = false, verifyEveryPass = false;
+  bool emitExplicit = false, checkedRuntime = false, verifyInput = false;
   bool runMetal = false, showStats = false, dumpLayout = false, optimize = true;
-  SkipPasses skip;
 };
 
 void printUsage(std::ostream &os);

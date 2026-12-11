@@ -4,14 +4,15 @@
 
 #include "Emit/LLVM/Emitter.h"
 
+#include "llvm/Support/ModRef.h"
+
 namespace idr::ll {
 
 namespace {
 
 llvm::GlobalVariable *ensureLiveMemoHead(LlvmEmitter &e) {
   if (!e.liveMemoHead) {
-    e.liveMemoHead = new llvm::GlobalVariable(e.mod, e.ptrTy, false, llvm::GlobalValue::InternalLinkage,
-                                              e.nullPtr(), "__idris_live_memos");
+    e.liveMemoHead = new llvm::GlobalVariable(e.mod, e.ptrTy, false, llvm::GlobalValue::InternalLinkage, e.nullPtr(), "__idris_live_memos");
     e.liveMemoHead->setAlignment(llvm::Align(8));
   }
   return e.liveMemoHead;
@@ -21,8 +22,7 @@ llvm::Function *ensureMemoTrackFn(LlvmEmitter &e) {
   if (e.memoTrackFn) return e.memoTrackFn;
   e.memoTrackFn = e.createHelperFn(e.voidTy, {e.ptrTy}, "__idris_memo_track");
   e.emitHelperBody(e.memoTrackFn, [&] {
-    llvm::Value *cell = e.memoTrackFn->getArg(0);
-    llvm::GlobalVariable *headGv = ensureLiveMemoHead(e);
+    llvm::Value *cell = e.memoTrackFn->getArg(0); llvm::GlobalVariable *headGv = ensureLiveMemoHead(e);
     llvm::Value *oldHead = e.builder.CreateLoad(e.ptrTy, headGv);
     e.storeAt(e.nullPtr(), cell, 24u); e.storeAt(oldHead, cell, 32u);
     e.emitIfTrue(e.builder.CreateICmpNE(oldHead, e.nullPtr()), "mt", [&] { e.storeAt(cell, oldHead, 24u); });
@@ -37,17 +37,12 @@ llvm::Function *LlvmEmitter::ensureMemoUntrackFn() {
   if (memoUntrackFn) return memoUntrackFn;
   memoUntrackFn = createHelperFn(voidTy, {ptrTy}, "__idris_memo_untrack");
   emitHelperBody(memoUntrackFn, [&] {
-    llvm::Value *cell = memoUntrackFn->getArg(0);
-    llvm::GlobalVariable *headGv = ensureLiveMemoHead(*this);
+    llvm::Value *cell = memoUntrackFn->getArg(0); llvm::GlobalVariable *headGv = ensureLiveMemoHead(*this);
     llvm::Value *prev = loadAt(ptrTy, cell, 24u), *next = loadAt(ptrTy, cell, 32u);
-    emitIfElse(
-        builder.CreateICmpNE(prev, nullPtr()), "mu.p",
-        [&] { storeAt(next, prev, 32u); },
-        [&] { emitIfTrue(builder.CreateICmpEQ(builder.CreateLoad(ptrTy, headGv), cell), "mu.h",
-                         [&] { builder.CreateStore(next, headGv); }); });
+    emitIfElse(builder.CreateICmpNE(prev, nullPtr()), "mu.p", [&] { storeAt(next, prev, 32u); },
+               [&] { emitIfTrue(builder.CreateICmpEQ(builder.CreateLoad(ptrTy, headGv), cell), "mu.h", [&] { builder.CreateStore(next, headGv); }); });
     emitIfTrue(builder.CreateICmpNE(next, nullPtr()), "mu.n", [&] { storeAt(prev, next, 24u); });
-    storeAt(nullPtr(), cell, 24u); storeAt(nullPtr(), cell, 32u);
-    builder.CreateRetVoid();
+    storeAt(nullPtr(), cell, 24u); storeAt(nullPtr(), cell, 32u); builder.CreateRetVoid();
   });
   return memoUntrackFn;
 }
@@ -56,21 +51,15 @@ void LlvmEmitter::emitClearLiveMemos(llvm::Function *relFn) {
   llvm::BasicBlock *scanStart = mkBB("memo.scan.start", relFn), *scanLoop = mkBB("memo.scan.loop", relFn),
                    *scanBody = mkBB("memo.scan.body", relFn), *scanClear = mkBB("memo.scan.clear", relFn),
                    *scanNext = mkBB("memo.scan.next", relFn), *scanDone = mkBB("memo.scan.done", relFn);
-  builder.CreateBr(scanStart);
-  builder.SetInsertPoint(scanStart);
+  builder.CreateBr(scanStart); builder.SetInsertPoint(scanStart);
   llvm::Value *headVal = builder.CreateLoad(ptrTy, liveMemoHead);
-  builder.CreateBr(scanLoop);
-  builder.SetInsertPoint(scanLoop);
-  llvm::PHINode *curPhi = builder.CreatePHI(ptrTy, 2, "mcur");
-  curPhi->addIncoming(headVal, scanStart);
+  builder.CreateBr(scanLoop); builder.SetInsertPoint(scanLoop);
+  llvm::PHINode *curPhi = builder.CreatePHI(ptrTy, 2, "mcur"); curPhi->addIncoming(headVal, scanStart);
   builder.CreateCondBr(builder.CreateICmpNE(curPhi, nullPtr()), scanBody, scanDone);
-  builder.SetInsertPoint(scanBody);
-  llvm::Value *stPtr = gep8(curPhi, 4u);
+  builder.SetInsertPoint(scanBody); llvm::Value *stPtr = gep8(curPhi, 4u);
   builder.CreateCondBr(builder.CreateICmpEQ(builder.CreateLoad(i32Ty, stPtr), ci32(2u)), scanClear, scanNext);
-  builder.SetInsertPoint(scanClear);
-  builder.CreateStore(ci32(4u), stPtr); emitCallMemoDrop(curPhi); builder.CreateBr(scanStart);
-  builder.SetInsertPoint(scanNext);
-  curPhi->addIncoming(loadAt(ptrTy, curPhi, 32u), scanNext); builder.CreateBr(scanLoop);
+  builder.SetInsertPoint(scanClear); builder.CreateStore(ci32(4u), stPtr); emitCallMemoDrop(curPhi); builder.CreateBr(scanStart);
+  builder.SetInsertPoint(scanNext); curPhi->addIncoming(loadAt(ptrTy, curPhi, 32u), scanNext); builder.CreateBr(scanLoop);
   builder.SetInsertPoint(scanDone);
 }
 
@@ -82,6 +71,7 @@ Result<llvm::Value *> LlvmEmitter::emitMemoDelay(FnState &fs, const UOpNode &nd,
   Ty resTy = !nd.ty.elems.empty() ? nd.ty.elems[0] : Ty::unit();
   llvm::Type *resLlvm = lowerTy(resTy);
   llvm::Function *evalFn = createHelperFn(resLlvm, {ptrTy}, "__idris_memo_" + std::to_string(uniqueCounter++));
+  setCellArgAttrs(*evalFn, 0u, 24u); applyTyAttrs(*evalFn, std::nullopt, resTy);
   std::vector<Ty> capTys;
   Result<void> subRes;
   emitHelperBody(evalFn, [&] {
@@ -109,11 +99,13 @@ Result<llvm::Value *> LlvmEmitter::emitMemoDelay(FnState &fs, const UOpNode &nd,
   const uint64_t valBytes = std::max<uint64_t>(std::max<uint64_t>(layouts.tySize(resTy), 8ULL), caps.size() * 8ULL);
   const uint64_t totalMemoBytes = payOff + valBytes;
   llvm::Function *dropFn = createHelperFn(voidTy, {ptrTy}, "__idris_memo_drop_" + std::to_string(uniqueCounter++), true, true);
+  setCellArgAttrs(*dropFn, 0u, 24u);
   emitHelperBody(dropFn, [&] {
     llvm::BasicBlock *dUneval = mkBB("memo.drop.uneval", dropFn), *dCached = mkBB("memo.drop.cached", dropFn),
                      *dClear = mkBB("memo.drop.clear", dropFn), *dFree = mkBB("memo.drop.free", dropFn);
     llvm::Value *th = dropFn->getArg(0), *stPtr = gep8(th, 4u);
-    llvm::SwitchInst *sw = builder.CreateSwitch(builder.CreateLoad(i32Ty, stPtr), dFree, 3);
+    llvm::LoadInst *stLd = builder.CreateLoad(i32Ty, stPtr); setRangeMd(stLd, 32u, 0u, 5u);
+    llvm::SwitchInst *sw = builder.CreateSwitch(stLd, dFree, 3);
     sw->addCase(ci32(0u), dUneval); sw->addCase(ci32(2u), dCached); sw->addCase(ci32(4u), dClear);
     builder.SetInsertPoint(dUneval);
     for (size_t i = 0; i < capTys.size(); ++i)
@@ -157,7 +149,8 @@ Result<llvm::Value *> LlvmEmitter::emitMemoForce(FnState &fs, const UOpNode &nd,
   llvm::BasicBlock *cachedBB = mkBB("memo.cached"), *evalBB = mkBB("memo.eval"),
                    *bhBB = mkBB("memo.bh"), *doneBB = mkBB("memo.done");
   llvm::Value *infoPtr = gep8(thunk, 4u);
-  llvm::SwitchInst *sw = builder.CreateSwitch(builder.CreateLoad(i32Ty, infoPtr), cachedBB, 2);
+  llvm::LoadInst *stLd = builder.CreateLoad(i32Ty, infoPtr); setRangeMd(stLd, 32u, 0u, 5u);
+  llvm::SwitchInst *sw = builder.CreateSwitch(stLd, cachedBB, 2);
   sw->addCase(ci32(0u), evalBB); sw->addCase(ci32(1u), bhBB);
 
   builder.SetInsertPoint(bhBB);
@@ -229,7 +222,7 @@ llvm::Value *LlvmEmitter::emitStrWrite(FnState &fs, const UOpNode &nd, llvm::Arr
     llvm::BasicBlock *preBB = builder.GetInsertBlock(), *growBB = mkBB("strb.grow", fs.llvmFn), *putBB = mkBB("strb.put", fs.llvmFn);
     builder.CreateCondBr(builder.CreateICmpSGT(need, room), growBB, putBB);
     builder.SetInsertPoint(growBB);
-    llvm::Value *newCell = builder.CreateCall(declRt("idris_rt_str_grow", ptrTy, {ptrTy, i64Ty}), {cell, need});
+    llvm::Value *newCell = builder.CreateCall(declRt("idris_rt_str_grow", ptrTy, {ptrTy, i64Ty}, std::nullopt, false, true, false), {cell, need});
     llvm::Value *newRoom = loadAt(i64Ty, newCell, 8u);
     builder.CreateBr(putBB);
     builder.SetInsertPoint(putBB);
@@ -251,7 +244,13 @@ Result<llvm::Value *> LlvmEmitter::emitExtCall(const UOpNode &nd, llvm::ArrayRef
   std::string_view symName = sym ? sym->name : std::string_view(nd.arg.name);
   if (symName.empty()) return std::unexpected("Op::ExtCall missing symbol name");
   const BuiltinSym bsym = sym ? static_cast<BuiltinSym>(sym->symId) : BuiltinSym::Unknown;
-  if (bsym == BuiltinSym::IoArrayLen && srcs.size() == 1) return loadInv(i64Ty, srcs[0], 8u, 8u);
+  if (bsym == BuiltinSym::IoArrayLen && srcs.size() == 1) {
+    llvm::LoadInst *ld = loadInv(i64Ty, srcs[0], 8u, 8u);
+    setRangeMd(ld, 64u, 0u, uint64_t{1} << 63u);
+    return ld;
+  }
+  if ((sym && (sym->symId == 4u || sym->symId == 5u)) && srcs.size() == 1)
+    return builder.CreateCall(declStrLenRt(symName), srcs);
   if (bsym == BuiltinSym::StrFreeze && srcs.size() == 1)
     return builder.CreateCall(declRt("idris_rt_str_freeze", ptrTy, {ptrTy, i64Ty, i64Ty}),
                               {builder.CreateExtractValue(srcs[0], {0u}), builder.CreateExtractValue(srcs[0], {1u}),
@@ -261,17 +260,25 @@ Result<llvm::Value *> LlvmEmitter::emitExtCall(const UOpNode &nd, llvm::ArrayRef
   for (llvm::Value *v : srcs) argTys.push_back(v->getType());
   const bool returnsUnit = (nd.ty.tag == TyTag::TUnit);
   llvm::Type *cRetTy = returnsUnit ? voidTy : lowerTy(nd.ty);
-  std::optional<llvm::MemoryEffects> memEff;
-  bool noRet = false, cold = false, fresh = false;
-  if (sym) {
-    static const std::optional<llvm::MemoryEffects> kMem[4] = {
-        llvm::MemoryEffects::none(), llvm::MemoryEffects::readOnly(),
-        llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref), std::nullopt};
-    memEff = kMem[static_cast<size_t>(sym->mem) & 3u];
-    noRet = sym->noReturn; cold = sym->cold;
-    fresh = sym->allocates && !returnsUnit && cRetTy == ptrTy;
-  }
-  llvm::CallInst *ci = builder.CreateCall(declRt(symName, cRetTy, argTys, memEff, noRet, cold, fresh), srcs);
+  static const std::optional<llvm::MemoryEffects> kMem[4] = {
+      llvm::MemoryEffects::none(), llvm::MemoryEffects::readOnly(),
+      llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref), std::nullopt};
+  const auto memEff = sym ? kMem[static_cast<size_t>(sym->mem) & 3u] : std::nullopt;
+  const bool fresh = sym && sym->allocates && !returnsUnit && cRetTy == ptrTy;
+  llvm::FunctionCallee fc = declRt(symName, cRetTy, argTys, memEff, sym && sym->noReturn, sym && sym->cold, fresh);
+  if (sym)
+    if (auto *fn = llvm::dyn_cast<llvm::Function>(fc.getCallee())) {
+      if (!returnsUnit) applyTyAttrs(*fn, std::nullopt, nd.ty);
+      const bool roPtr = (sym->mem == MemEffect::MemRead || sym->mem == MemEffect::MemArgMemRead);
+      for (unsigned i = 0; i < static_cast<unsigned>(sym->params.size()) && i < fn->arg_size(); ++i) {
+        applyTyAttrs(*fn, i, sym->params[i].ty);
+        if (roPtr && fn->getFunctionType()->getParamType(i)->isPointerTy()) {
+          fn->addParamAttr(i, llvm::Attribute::ReadOnly);
+          fn->addParamAttr(i, llvm::Attribute::getWithCaptureInfo(ctx, llvm::CaptureInfo::none()));
+        }
+      }
+    }
+  llvm::CallInst *ci = builder.CreateCall(fc, srcs);
   return returnsUnit ? unitVal() : static_cast<llvm::Value *>(ci);
 }
 

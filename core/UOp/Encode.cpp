@@ -24,14 +24,21 @@ struct WireWriter {
   void writeVec(const Range &r, F &&fn) { writeNat(r.size()); for (const auto &el : r) fn(el); }
   void writeIds(std::span<const UOpId> ids) { writeVec(ids, [&](UOpId u) { writeNat(u); }); }
   void writeInteger(const BigIntVal &raw) {
-    size_t cnt = raw.magLE.size();
-    while (cnt > 0 && raw.magLE[cnt - 1] == 0) --cnt;
+    const size_t cnt = detail::trimmedMagLen(raw.magLE);
     writeBool(cnt > 0 && raw.negative); writeNat(cnt);
     out.insert(out.end(), raw.magLE.begin(), raw.magLE.begin() + static_cast<std::ptrdiff_t>(cnt));
   }
   void writeString(std::string_view s) {
     std::vector<uint32_t> cps;
-    detail::utf8ToCodePoints(s, cps);
+    for (size_t i = 0, n = s.size(); i < n;) {
+      const auto b0 = static_cast<uint8_t>(s[i]);
+      const uint32_t len = (b0 < 0x80u) ? 1u : ((b0 & 0xE0u) == 0xC0u) ? 2u
+                         : ((b0 & 0xF0u) == 0xE0u) ? 3u : ((b0 & 0xF8u) == 0xF0u) ? 4u : 0u;
+      if (len <= 1u || i + len > n) { cps.push_back(b0); ++i; continue; }
+      uint32_t cp = b0 & ((1u << (7u - len)) - 1u);
+      for (uint32_t k = 1u; k < len; ++k) cp = (cp << 6u) | (static_cast<uint8_t>(s[i + k]) & 0x3Fu);
+      cps.push_back(cp); i += len;
+    }
     writeVec(cps, [&](uint32_t cp) { writeNat(cp); });
   }
   void writeTy(const Ty &root) {

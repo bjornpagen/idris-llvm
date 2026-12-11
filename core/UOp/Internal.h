@@ -63,10 +63,9 @@ constexpr uint64_t widthMaskU64(Width w) {
   return bits >= 64u ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1u);
 }
 
+size_t trimmedMagLen(const std::vector<uint8_t> &mag);
 void normalizeBig(BigIntVal &v);
 int compareBig(const BigIntVal &a, const BigIntVal &b);
-void utf8ToCodePoints(std::string_view s, std::vector<uint32_t> &out);
-bool appendCodePointUtf8(uint32_t cp, std::string &out);
 
 std::optional<std::string> verifyNodeTyping(const FnGraph &fg, const UIRModule *mod,
                                             const UOpNode &nd, std::span<const Ty> tys,

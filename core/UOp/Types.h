@@ -72,13 +72,13 @@ struct Ty {
   Width width = Width::W64;
   Signedness sign = Signedness::Signed;
   uint32_t meta = 0;
-  std::vector<Ty> elems;
+  std::vector<Ty> elems = {};
 
   bool operator==(const Ty &o) const = default;
 
-  static Ty unit() { return Ty{TyTag::TUnit, Width::W64, Signedness::Signed, 0, {}}; }
-  static Ty boolean() { return Ty{TyTag::TBool, Width::W8, Signedness::Unsigned, 0, {}}; }
-  static Ty integer(Width w, Signedness s) { return Ty{TyTag::TInt, w, s, 0, {}}; }
+  static Ty unit() { return {}; }
+  static Ty boolean() { return {.tag = TyTag::TBool, .width = Width::W8, .sign = Signedness::Unsigned}; }
+  static Ty integer(Width w, Signedness s) { return {.tag = TyTag::TInt, .width = w, .sign = s}; }
   static Ty i8() { return integer(Width::W8, Signedness::Signed); }
   static Ty u8() { return integer(Width::W8, Signedness::Unsigned); }
   static Ty i16() { return integer(Width::W16, Signedness::Signed); }
@@ -87,27 +87,27 @@ struct Ty {
   static Ty u32() { return integer(Width::W32, Signedness::Unsigned); }
   static Ty i64() { return integer(Width::W64, Signedness::Signed); }
   static Ty u64() { return integer(Width::W64, Signedness::Unsigned); }
-  static Ty f64() { return Ty{TyTag::TF64, Width::W64, Signedness::Signed, 0, {}}; }
-  static Ty f32() { return Ty{TyTag::TF32, Width::W32, Signedness::Signed, 0, {}}; }
-  static Ty f16() { return Ty{TyTag::TF16, Width::W16, Signedness::Signed, 0, {}}; }
-  static Ty bf16() { return Ty{TyTag::TBF16, Width::W16, Signedness::Signed, 0, {}}; }
-  static Ty ch() { return Ty{TyTag::TChar, Width::W32, Signedness::Unsigned, 0, {}}; }
-  static Ty big() { return Ty{TyTag::TBig, Width::W64, Signedness::Signed, 0, {}}; }
-  static Ty str() { return Ty{TyTag::TStr, Width::W64, Signedness::Signed, 0, {}}; }
-  static Ty builder() { return Ty{TyTag::TBuilder, Width::W64, Signedness::Signed, 0, {}}; }
-  static Ty handle() { return Ty{TyTag::THandle, Width::W64, Signedness::Signed, 0, {}}; }
-  static Ty sum(uint32_t id) { return Ty{TyTag::TSum, Width::W64, Signedness::Signed, id, {}}; }
-  static Ty prod(std::vector<Ty> fs) { return Ty{TyTag::TProd, Width::W64, Signedness::Signed, 0, std::move(fs)}; }
-  static Ty array(uint32_t rank, Ty el) { return Ty{TyTag::TArray, Width::W64, Signedness::Signed, rank, {std::move(el)}}; }
-  static Ty larray(uint32_t rank, Ty el) { return Ty{TyTag::TLArray, Width::W64, Signedness::Signed, rank, {std::move(el)}}; }
-  static Ty buffer() { return Ty{TyTag::TBuffer, Width::W64, Signedness::Signed, 0, {}}; }
-  static Ty ioref(Ty el) { return Ty{TyTag::TIORef, Width::W64, Signedness::Signed, 0, {std::move(el)}}; }
-  static Ty ioarray(Ty el) { return Ty{TyTag::TIOArray, Width::W64, Signedness::Signed, 0, {std::move(el)}}; }
-  static Ty closure(uint32_t id) { return Ty{TyTag::TClosure, Width::W64, Signedness::Signed, id, {}}; }
-  static Ty memo(Ty el) { return Ty{TyTag::TMemo, Width::W64, Signedness::Signed, 0, {std::move(el)}}; }
-  static Ty holePtr(Ty el) { return Ty{TyTag::THolePtr, Width::W64, Signedness::Signed, 0, {std::move(el)}}; }
-  static Ty reuseTok() { return Ty{TyTag::TReuseTok, Width::W64, Signedness::Signed, 0, {}}; }
-  static Ty foreign(uint32_t id) { return Ty{TyTag::TForeign, Width::W64, Signedness::Signed, id, {}}; }
+  static Ty f64() { return {.tag = TyTag::TF64}; }
+  static Ty f32() { return {.tag = TyTag::TF32, .width = Width::W32}; }
+  static Ty f16() { return {.tag = TyTag::TF16, .width = Width::W16}; }
+  static Ty bf16() { return {.tag = TyTag::TBF16, .width = Width::W16}; }
+  static Ty ch() { return {.tag = TyTag::TChar, .width = Width::W32, .sign = Signedness::Unsigned}; }
+  static Ty big() { return {.tag = TyTag::TBig}; }
+  static Ty str() { return {.tag = TyTag::TStr}; }
+  static Ty builder() { return {.tag = TyTag::TBuilder}; }
+  static Ty handle() { return {.tag = TyTag::THandle}; }
+  static Ty sum(uint32_t id) { return {.tag = TyTag::TSum, .meta = id}; }
+  static Ty prod(std::vector<Ty> fs) { return {.tag = TyTag::TProd, .elems = std::move(fs)}; }
+  static Ty array(uint32_t rank, Ty el) { return {.tag = TyTag::TArray, .meta = rank, .elems = {std::move(el)}}; }
+  static Ty larray(uint32_t rank, Ty el) { return {.tag = TyTag::TLArray, .meta = rank, .elems = {std::move(el)}}; }
+  static Ty buffer() { return {.tag = TyTag::TBuffer}; }
+  static Ty ioref(Ty el) { return {.tag = TyTag::TIORef, .elems = {std::move(el)}}; }
+  static Ty ioarray(Ty el) { return {.tag = TyTag::TIOArray, .elems = {std::move(el)}}; }
+  static Ty closure(uint32_t id) { return {.tag = TyTag::TClosure, .meta = id}; }
+  static Ty memo(Ty el) { return {.tag = TyTag::TMemo, .elems = {std::move(el)}}; }
+  static Ty holePtr(Ty el) { return {.tag = TyTag::THolePtr, .elems = {std::move(el)}}; }
+  static Ty reuseTok() { return {.tag = TyTag::TReuseTok}; }
+  static Ty foreign(uint32_t id) { return {.tag = TyTag::TForeign, .meta = id}; }
 };
 
 namespace detail {

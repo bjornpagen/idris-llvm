@@ -30,6 +30,8 @@
 namespace idr::ll {
 
 enum class ReturnMode : uint8_t { FnReturn, InlineExit };
+struct PtrFacts { bool nonNull = false; uint32_t align = 0u; uint64_t derefBytes = 0u; };
+struct IntRange { uint32_t bits = 0u; uint64_t hi = 0u; };
 llvm::ConstantInt *makeMaskedIntConst(llvm::IntegerType *intTy, uint64_t raw);
 
 struct LlvmEmitter {
@@ -94,28 +96,23 @@ struct LlvmEmitter {
   }
   llvm::Value *gep8(llvm::Value *p, uint64_t off) { return off ? builder.CreateConstInBoundsGEP1_64(i8Ty, p, off) : p; }
   llvm::LoadInst *loadAt(llvm::Type *t, llvm::Value *p, uint64_t off, uint32_t align = 0u) {
-    llvm::LoadInst *ld = builder.CreateLoad(t, gep8(p, off));
-    if (align) ld->setAlignment(llvm::Align(align));
-    return ld;
+    llvm::LoadInst *ld = builder.CreateLoad(t, gep8(p, off)); if (align) ld->setAlignment(llvm::Align(align)); return ld;
   }
   llvm::LoadInst *loadInv(llvm::Type *t, llvm::Value *p, uint64_t off, uint32_t align = 0u) {
-    llvm::LoadInst *ld = loadAt(t, p, off, align);
-    ld->setMetadata(llvm::LLVMContext::MD_invariant_group, invariantGroupMd());
-    return ld;
+    llvm::LoadInst *ld = loadAt(t, p, off, align); ld->setMetadata(llvm::LLVMContext::MD_invariant_group, invariantGroupMd()); return ld;
   }
   llvm::StoreInst *storeAt(llvm::Value *v, llvm::Value *p, uint64_t off, uint32_t align = 0u) {
-    llvm::StoreInst *st = builder.CreateStore(v, gep8(p, off));
-    if (align) st->setAlignment(llvm::Align(align));
-    return st;
+    llvm::StoreInst *st = builder.CreateStore(v, gep8(p, off)); if (align) st->setAlignment(llvm::Align(align)); return st;
   }
-
+  llvm::StoreInst *storeInv(llvm::Value *v, llvm::Value *p, uint64_t off, uint32_t align = 0u) {
+    llvm::StoreInst *st = storeAt(v, p, off, align); st->setMetadata(llvm::LLVMContext::MD_invariant_group, invariantGroupMd()); return st;
+  }
   template <class BodyFn> void emitHelperBody(llvm::Function *fn, BodyFn &&body) {
     auto savedIp = builder.saveIP(); builder.SetInsertPoint(mkBB("entry", fn)); body(); builder.restoreIP(savedIp);
   }
   template <class BodyFn> void emitIfTrue(llvm::Value *cond, llvm::StringRef tag, BodyFn &&body) {
     llvm::BasicBlock *thenBB = mkBB(tag + ".then"), *doneBB = mkBB(tag + ".done");
-    builder.CreateCondBr(cond, thenBB, doneBB);
-    builder.SetInsertPoint(thenBB); body();
+    builder.CreateCondBr(cond, thenBB, doneBB); builder.SetInsertPoint(thenBB); body();
     if (!builder.GetInsertBlock()->hasTerminator()) builder.CreateBr(doneBB);
     builder.SetInsertPoint(doneBB);
   }
@@ -131,8 +128,7 @@ struct LlvmEmitter {
     builder.CreateCondBr(cond, thenBB, doneBB);
     builder.SetInsertPoint(thenBB); llvm::Value *tv = thenFn(); llvm::BasicBlock *tEnd = builder.GetInsertBlock();
     builder.CreateBr(doneBB); builder.SetInsertPoint(doneBB);
-    llvm::PHINode *phi = builder.CreatePHI(elseVal->getType(), 2);
-    phi->addIncoming(elseVal, preBB); phi->addIncoming(tv, tEnd); return phi;
+    llvm::PHINode *phi = builder.CreatePHI(elseVal->getType(), 2); phi->addIncoming(elseVal, preBB); phi->addIncoming(tv, tEnd); return phi;
   }
   template <class ThenFn, class ElseFn> llvm::Value *emitIfElseValue(llvm::Value *cond, llvm::StringRef tag, ThenFn &&thenFn, ElseFn &&elseFn) {
     llvm::BasicBlock *thenBB = mkBB(tag + ".t"), *elseBB = mkBB(tag + ".f"), *doneBB = mkBB(tag + ".d");
@@ -140,8 +136,7 @@ struct LlvmEmitter {
     builder.SetInsertPoint(thenBB); llvm::Value *tv = thenFn(); llvm::BasicBlock *tEnd = builder.GetInsertBlock(); builder.CreateBr(doneBB);
     builder.SetInsertPoint(elseBB); llvm::Value *fv = elseFn(); llvm::BasicBlock *fEnd = builder.GetInsertBlock(); builder.CreateBr(doneBB);
     builder.SetInsertPoint(doneBB);
-    llvm::PHINode *phi = builder.CreatePHI(tv->getType(), 2);
-    phi->addIncoming(tv, tEnd); phi->addIncoming(fv, fEnd); return phi;
+    llvm::PHINode *phi = builder.CreatePHI(tv->getType(), 2); phi->addIncoming(tv, tEnd); phi->addIncoming(fv, fEnd); return phi;
   }
   template <class BodyFn> void emitOnSumHeap(llvm::Value *cell, const SumLayoutInfo *si, llvm::StringRef tag, BodyFn &&body) {
     if (si && si->kind == SumLayoutKind::Niched) emitIfTrue(emitIsHeapCell(cell, *si), tag, body); else body();
@@ -154,26 +149,34 @@ struct LlvmEmitter {
   }
   template <class FieldFn> void forEachManagedField(llvm::Value *cell, const CtorLayout &cl, FieldFn &&onField) {
     for (const FieldSlot &slot : cl.fields)
-      if (isManagedTy(slot.ty)) onField(slot, loadAt(lowerTy(slot.ty), cell, slot.byteOffset, std::max<uint32_t>(slot.align, 1u)));
+      if (isManagedTy(slot.ty)) onField(slot, decorateLoad(loadAt(lowerTy(slot.ty), cell, slot.byteOffset, std::max<uint32_t>(slot.align, 1u)), slot.ty, true));
   }
   template <class Fn> void forEachManagedProdField(llvm::Value *val, const Ty &ty, Fn &&onField) {
     for (uint32_t i = 0; i < static_cast<uint32_t>(ty.elems.size()); ++i)
       if (isManagedTy(ty.elems[i])) onField(builder.CreateExtractValue(val, {i}), ty.elems[i]);
   }
 
-  llvm::FunctionCallee rtCell() { return declRt("idris_rt_cell", ptrTy, {i64Ty}, std::nullopt, false, false, true); }
+  llvm::FunctionCallee rtCell();
   llvm::Value *emitAllocCell(llvm::Value *bytes) { return builder.CreateLaunderInvariantGroup(builder.CreateCall(rtCell(), {bytes})); }
-  llvm::FunctionCallee rtFreeToken() { return declRt("idris_rt_free_token", voidTy, {ptrTy}); }
-  void emitFreeSized(llvm::Value *cell, uint64_t bytes) { builder.CreateCall(declRt("idris_rt_free_sized", voidTy, {ptrTy, i64Ty}), {cell, ci64(bytes)}); }
+  llvm::FunctionCallee declFreeRt(llvm::StringRef name, llvm::ArrayRef<llvm::Type *> argTys, bool nonNullArg0);
+  llvm::FunctionCallee rtFreeToken() { return declFreeRt("idris_rt_free_token", {ptrTy}, true); }
+  void emitFreeSized(llvm::Value *cell, uint64_t bytes) { builder.CreateCall(declFreeRt("idris_rt_free_sized", {ptrTy, i64Ty}, true), {cell, ci64(bytes)}); }
   void emitCallMemoDrop(llvm::Value *cell) { builder.CreateCall(llvm::FunctionType::get(voidTy, {ptrTy}, false), loadAt(ptrTy, cell, 16u), {cell}); }
   void emitMustTailVoid(llvm::FunctionType *ft, llvm::Value *callee, llvm::ArrayRef<llvm::Value *> args) {
     auto *tc = builder.CreateCall(ft, callee, args);
     tc->setCallingConv(llvm::CallingConv::Tail); tc->setTailCallKind(llvm::CallInst::TCK_MustTail); builder.CreateRetVoid();
   }
-  llvm::FunctionCallee rtStrBytesLen() { return declRt("idris_rt_str_bytes_length", i64Ty, {ptrTy}, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref)); }
-  llvm::FunctionCallee rtStrLen() { return declRt("idris_rt_str_length", i64Ty, {ptrTy}, llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref)); }
+  llvm::FunctionCallee declStrLenRt(llvm::StringRef name);
+  llvm::FunctionCallee rtStrBytesLen() { return declStrLenRt("idris_rt_str_bytes_length"); }
+  llvm::FunctionCallee rtStrLen() { return declStrLenRt("idris_rt_str_length"); }
 
   // Cross-TU entry points implemented in Constants/RcFast/Drop/DropScc/ScalarOps/Control/CellOps/Loops/MemoStr.cpp
+  PtrFacts ptrFactsFor(const Ty &ty) const;
+  std::optional<IntRange> intRangeFor(const Ty &ty) const;
+  void applyTyAttrs(llvm::Function &fn, std::optional<unsigned> argNo, const Ty &ty, bool addNoAlias = false);
+  void setCellArgAttrs(llvm::Function &fn, unsigned idx, uint64_t derefBytes = 8u);
+  void setRangeMd(llvm::LoadInst *ld, uint32_t bits, uint64_t lo, uint64_t hi);
+  llvm::LoadInst *decorateLoad(llvm::LoadInst *ld, const Ty &ty, bool attachPtrFacts);
   void applyTargetAttrs(llvm::Function &fn);
   llvm::Function *createHelperFn(llvm::Type *retTy, llvm::ArrayRef<llvm::Type *> argTys, const llvm::Twine &name, bool cold = false, bool noInline = false);
   llvm::Type *lowerTy(const Ty &ty);
@@ -215,7 +218,7 @@ struct LlvmEmitter {
   Result<llvm::SmallVector<llvm::Value *, 8>> materializeSrcs(FnState &fs, const UOpNode &nd);
   void emitCrashCall(FnState &fs, CrashCause cause, const Loc &loc, llvm::ArrayRef<llvm::Value *> srcs);
 
-  void storeHeader(llvm::Value *cell, uint32_t count, uint32_t info);
+  void storeHeader(llvm::Value *cell, uint32_t count, uint32_t info, bool invInfo = false);
   Result<llvm::Value *> emitCon(const UOpNode &nd, llvm::ArrayRef<llvm::Value *> srcs);
   Result<llvm::Value *> emitReuse(const UOpNode &nd, llvm::ArrayRef<llvm::Value *> srcs);
   Result<llvm::Value *> emitHole(FnState &fs, const UOpNode &nd, llvm::ArrayRef<llvm::Value *> srcs);

@@ -22,14 +22,14 @@
 namespace idr::tst {
 
 void testMetalGpuLive() {
-  std::cout << "[4/7] Arrays/Rangeify + LIVE Apple Metal GPU tests...\n";
+  std::cout << "[3/6] Read-only GPU extraction + LIVE Apple Metal GPU tests...\n";
   const HwTarget metalTarget = hwTargetFor(TargetId::MetalM6);
 
   {
     UIRModule mod = buildSaxpyModule();
-    ArraysResult ar = runArraysAndRangeify(mod, metalTarget);
-    CHECK(ar.gpuKernelsExtracted == 1, "SAXPY must extract 1 GPU kernel");
-    auto mRes = emitMetal(mod, ar.gpuKernels, metalTarget);
+    auto kernels = extractGpuKernels(mod, metalTarget);
+    CHECK(kernels.size() == 1, "SAXPY must extract 1 GPU kernel");
+    auto mRes = emitMetal(mod, kernels, metalTarget);
     CHECK(mRes.has_value(), "emitMetal(SAXPY) must succeed");
     if (mRes) {
       CHECK(mRes->mslSource.find("fma(") != std::string::npos, "SAXPY MSL must use fma()");
@@ -65,9 +65,9 @@ void testMetalGpuLive() {
 
   {
     UIRModule mod = buildReduceModule();
-    ArraysResult ar = runArraysAndRangeify(mod, metalTarget);
-    CHECK(ar.gpuKernelsExtracted == 1, "Reduce must extract 1 GPU kernel");
-    auto mRes = emitMetal(mod, ar.gpuKernels, metalTarget);
+    auto kernels = extractGpuKernels(mod, metalTarget);
+    CHECK(kernels.size() == 1, "Reduce must extract 1 GPU kernel");
+    auto mRes = emitMetal(mod, kernels, metalTarget);
     CHECK(mRes.has_value(), "emitMetal(Reduce) must succeed");
     if (mRes) {
       CHECK(mRes->mslSource.find("simd_sum(") != std::string::npos, "Reduce MSL must use simd_sum()");
@@ -101,10 +101,10 @@ void testMetalGpuLive() {
 
   {
     UIRModule mod = buildGemmModule();
-    ArraysResult ar = runArraysAndRangeify(mod, metalTarget);
-    CHECK(ar.gpuKernelsExtracted == 1 && ar.gpuKernels[0].usesTensorMma,
+    auto kernels = extractGpuKernels(mod, metalTarget);
+    CHECK(kernels.size() == 1 && kernels[0].usesTensorMma,
           "GEMM must extract 1 tensor MMA GPU kernel");
-    auto mRes = emitMetal(mod, ar.gpuKernels, metalTarget);
+    auto mRes = emitMetal(mod, kernels, metalTarget);
     CHECK(mRes.has_value(), "emitMetal(GEMM) must succeed");
     if (mRes) {
       CHECK(mRes->mslSource.find("simdgroup_float8x8") != std::string::npos,
@@ -157,13 +157,13 @@ void testMetalGpuLive() {
 }
 
 void testNvidiaPtxAmpere() {
-  std::cout << "[5/7] NVIDIA PTX Ampere sm_86 codegen contracts...\n";
+  std::cout << "[4/6] NVIDIA PTX Ampere sm_86 codegen contracts...\n";
   const HwTarget ptxTarget = hwTargetFor(TargetId::PtxSm86);
 
   {
     UIRModule mod = buildSaxpyModule();
-    ArraysResult ar = runArraysAndRangeify(mod, ptxTarget);
-    auto pRes = emitPTX(mod, ar.gpuKernels, ptxTarget);
+    auto kernels = extractGpuKernels(mod, ptxTarget);
+    auto pRes = emitPTX(mod, kernels, ptxTarget);
     CHECK(pRes.has_value(), "emitPTX(SAXPY) must succeed");
     if (pRes) {
       CHECK(pRes->ptxSource.find(".version 8.0") != std::string::npos, "PTX version 8.0");
@@ -173,8 +173,8 @@ void testNvidiaPtxAmpere() {
   }
   {
     UIRModule mod = buildReduceModule();
-    ArraysResult ar = runArraysAndRangeify(mod, ptxTarget);
-    auto pRes = emitPTX(mod, ar.gpuKernels, ptxTarget);
+    auto kernels = extractGpuKernels(mod, ptxTarget);
+    auto pRes = emitPTX(mod, kernels, ptxTarget);
     CHECK(pRes.has_value(), "emitPTX(Reduce) must succeed");
     if (pRes) {
       CHECK(pRes->ptxSource.find("shfl.sync.bfly.b32") != std::string::npos,
@@ -185,8 +185,8 @@ void testNvidiaPtxAmpere() {
   }
   {
     UIRModule mod = buildGemmModule();
-    ArraysResult ar = runArraysAndRangeify(mod, ptxTarget);
-    auto pRes = emitPTX(mod, ar.gpuKernels, ptxTarget);
+    auto kernels = extractGpuKernels(mod, ptxTarget);
+    auto pRes = emitPTX(mod, kernels, ptxTarget);
     CHECK(pRes.has_value(), "emitPTX(GEMM) must succeed");
     if (pRes) {
       CHECK(pRes->ptxSource.find("cp.async.ca.shared.global") != std::string::npos,
@@ -198,10 +198,9 @@ void testNvidiaPtxAmpere() {
 }
 
 void testAmdZen3Codegen() {
-  std::cout << "[6/7] AMD Zen 3 x86-64 AVX2/FMA (zero AVX-512 zmm) contracts...\n";
+  std::cout << "[5/6] AMD Zen 3 x86-64 AVX2/FMA (zero AVX-512 zmm) contracts...\n";
   const HwTarget zen3 = hwTargetFor(TargetId::Zen3);
   UIRModule mod = buildSaxpyModule();
-  runArraysAndRangeify(mod, zen3);
   LayoutTable lt = computeLayouts(mod, zen3);
 
   LlvmEmitOptions opts;

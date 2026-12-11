@@ -14,8 +14,8 @@ namespace {
 enum SymFlag : uint16_t {
   kIo = EFF_IO, kEx = EFF_EXIT,
   kMR = 1u << 5, kMA = 2u << 5, kMW = 3u << 5,
-  kAl = 1u << 7, kFk = 1u << 8, kFl = 1u << 9, kRc = 1u << 10, kNr = 1u << 11, kIn = 1u << 12,
-  kIoW = kIo | kMW, kIoR = kIo | kMR, kBgW = kMW | kAl | kFl, kBgIn = kBgW | kIn, kStA = kMA | kFl,
+  kAl = 1u << 7, kFk = 1u << 8, kFl = 1u << 9, kRc = 1u << 10, kNr = 1u << 11,
+  kIoW = kIo | kMW, kIoR = kIo | kMR, kBgW = kMW | kAl | kFl, kStA = kMA | kFl,
 };
 
 struct SymRow { std::string_view name; const char *sig; uint16_t f; };
@@ -25,13 +25,13 @@ constexpr std::array<SymRow, 109> kRows = {{
     {"idris_rt_io_put_s", "l>v", kIoW}, {"idris_rt_exit", "b>v", kEx | kMW | kNr},
     {"idris_rt_str_length", "s>l", kStA}, {"idris_rt_str_bytes_length", "s>l", kStA},
     {"idris_rt_str_scalar_bytes", "c>l", kFl}, {"idris_rt_str_freeze", "R>s", kMW},
-    {"idris_rt_big_add", "gg>g", kBgIn}, {"idris_rt_big_cmp", "gg>i", kMR | kFl | kIn},
-    {"idris_rt_nat_from_big", "g>g", kMW | kFl | kRc | kIn}, {"idris_rt_to_int", "d>l", kFl},
+    {"idris_rt_big_add", "gg>g", kBgW}, {"idris_rt_big_cmp", "gg>i", kMR | kFl},
+    {"idris_rt_nat_from_big", "g>g", kMW | kFl | kRc}, {"idris_rt_to_int", "d>l", kFl},
     {"idris_rt_arena_open", "l>h", kMW | kAl}, {"idris_rt_arena_close", "H>v", kMW},
     {"idris_rt_memref_copy", "lihh>v", kMW}, {"idris_rt_shard_fork", "K>h", kIoW | kAl | kFk},
-    {"idris_rt_big_sub", "gg>g", kBgIn}, {"idris_rt_big_mul", "gg>g", kBgIn},
+    {"idris_rt_big_sub", "gg>g", kBgW}, {"idris_rt_big_mul", "gg>g", kBgW},
     {"idris_rt_big_div", "gg>g", kBgW}, {"idris_rt_big_mod", "gg>g", kBgW},
-    {"idris_rt_big_neg", "g>g", kBgIn}, {"idris_rt_big_and", "gg>g", kBgW},
+    {"idris_rt_big_neg", "g>g", kBgW}, {"idris_rt_big_and", "gg>g", kBgW},
     {"idris_rt_big_or", "gg>g", kBgW}, {"idris_rt_big_xor", "gg>g", kBgW},
     {"idris_rt_big_shl", "gg>g", kBgW}, {"idris_rt_big_shr", "gg>g", kBgW},
     {"idris_rt_big_from_double", "d>g", kBgW}, {"idris_rt_big_to_double", "g>d", kMR | kFl},
@@ -42,10 +42,10 @@ constexpr std::array<SymRow, 109> kRows = {{
     {"idris_rt_str_to_double", "s>d", kMR | kFl}, {"idris_rt_io_get_line", ">s", kIoW | kAl},
     {"idris_rt_io_get_byte", ">i", kIoW}, {"idris_rt_io_put_u", "u>v", kIoW},
     {"idris_rt_io_put_f64", "d>v", kIoW}, {"idris_rt_io_put_big", "g>v", kIoW},
-    {"idris_rt_big_from_int_s", "l>g", kBgIn}, {"idris_rt_big_from_int_u", "u>g", kBgIn},
-    {"idris_rt_big_to_int", "g>l", kMR | kFl | kIn}, {"idris_rt_io_arg_count", ">l", kMR},
-    {"idris_rt_io_arg", "l>s", kMW | kAl}, {"idris_rt_big_pred", "g>g", kBgIn},
-    {"idris_rt_small_word", "l>g", kFl | kIn}, {"idris_rt_str_scalar_at", "sl>c", kStA},
+    {"idris_rt_big_from_int_s", "l>g", kBgW}, {"idris_rt_big_from_int_u", "u>g", kBgW},
+    {"idris_rt_big_to_int", "g>l", kMR | kFl}, {"idris_rt_io_arg_count", ">l", kMR},
+    {"idris_rt_io_arg", "l>s", kMW | kAl}, {"idris_rt_big_pred", "g>g", kBgW},
+    {"idris_rt_small_word", "l>g", kFl}, {"idris_rt_str_scalar_at", "sl>c", kStA},
     {"idris_rt_str_drop_bytes", "sl>s", kBgW}, {"idris_rt_io_strerror", "l>s", kMW | kAl},
     {"idris_rt_io_buffer_copy", "fllfl>v", kIoW}, {"idris_rt_io_buffer_set_string", "fls>v", kIoW},
     {"idris_rt_io_buffer_get_string", "fll>s", kIoW | kAl}, {"idris_rt_io_read_bytes", "hfll>l", kIoW},
@@ -97,37 +97,24 @@ std::vector<ExtSym> buildCoreExtSyms() {
     const SymRow &r = kRows[id];
     std::vector<FnParam> ps;
     const char *p = r.sig;
-    for (; *p && *p != '>'; ++p) {
-      const bool owned = (*p >= 'A' && *p <= 'Z');
-      ps.push_back({decodeSigTy(*p), owned ? OwnershipMode::Owned : OwnershipMode::Borrow});
-    }
+    for (; *p && *p != '>'; ++p)
+      ps.push_back({decodeSigTy(*p), (*p >= 'A' && *p <= 'Z') ? OwnershipMode::Owned : OwnershipMode::Borrow});
     const Ty ret = (*p == '>' && p[1]) ? decodeSigTy(p[1]) : Ty::unit();
     syms.push_back({id, r.name, std::move(ps), ret, static_cast<uint8_t>(r.f & 0x1Fu),
                     static_cast<MemEffect>((r.f >> 5) & 3u), (r.f & kAl) != 0, (r.f & kFk) != 0,
-                    false, (r.f & kFl) != 0, (r.f & kRc) != 0, (r.f & kNr) != 0, false, (r.f & kIn) != 0});
+                    (r.f & kFl) != 0, (r.f & kRc) != 0, (r.f & kNr) != 0, false});
   }
   return syms;
 }
 
 } // namespace
 
-const std::vector<ExtSym> &coreExtSyms() { static const auto kSyms = buildCoreExtSyms(); return kSyms; }
-
-const ExtSym *lookupExtSym(uint32_t symId) {
-  const auto &syms = coreExtSyms();
-  if (symId < syms.size() && syms[symId].symId == symId) return &syms[symId];
-  for (const auto &s : syms) if (s.symId == symId) return &s;
-  return nullptr;
-}
-
-const ExtSym *lookupExtSymByName(std::string_view name) {
-  for (const auto &s : coreExtSyms()) if (s.name == name) return &s;
-  return nullptr;
-}
-
 const ExtSym *resolveExtSym(const ArgPayload &arg) {
-  if (!arg.name.empty()) if (const ExtSym *byName = lookupExtSymByName(arg.name)) return byName;
-  return lookupExtSym(arg.a);
+  static const auto kSyms = buildCoreExtSyms();
+  if (!arg.name.empty()) {
+    for (const auto &s : kSyms) if (s.name == arg.name) return &s;
+  }
+  return arg.a < kSyms.size() ? &kSyms[arg.a] : nullptr;
 }
 
 } // namespace idr

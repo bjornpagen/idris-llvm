@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// MSL scalar type mapping, reduction identities, literal formatting, and
-// kernel graph utility helpers.
+// MSL scalar type mapping, reduction identities, literal formatting, and kernel helpers.
 
 #include "Emit/Metal/MetalInternal.h"
 
@@ -26,8 +25,7 @@ MslTyInfo mslTyInfo(const Ty &t) {
   case TyTag::TBF16: return {"bfloat", "bfloat(0.0f)", 16u, true, false, true, false};
   case TyTag::TF32: case TyTag::TF64: return {"float", "0.0f", 32u, true, false, true, true};
   case TyTag::TInt: return kInt[static_cast<size_t>(t.width) & 3u][t.sign == Signedness::Signed ? 1 : 0];
-  case TyTag::TArray: case TyTag::TLArray:
-    return t.elems.empty() ? MslTyInfo{"float", "0.0f", 32u, true, false, true, true} : mslTyInfo(t.elems[0]);
+  case TyTag::TArray: case TyTag::TLArray: return t.elems.empty() ? MslTyInfo{"float", "0.0f", 32u, true, false, true, true} : mslTyInfo(t.elems[0]);
   default: return {"uint", "0u", 32u, false, true, false, true};
   }
 }
@@ -35,11 +33,10 @@ MslTyInfo mslTyInfo(const Ty &t) {
 std::string mslIdentity(AcOp ac, const Ty &t) {
   static constexpr std::string_view kSMax[4] = {"char(127)", "short(32767)", "2147483647", "9223372036854775807l"};
   static constexpr std::string_view kSMin[4] = {"char(-128)", "short(-32768)", "(-2147483647 - 1)", "(-9223372036854775807l - 1l)"};
-  const MslTyInfo i = mslTyInfo(t);
-  const std::string nm(i.name);
+  const MslTyInfo i = mslTyInfo(t); const std::string nm(i.name);
   const size_t wi = i.bitWidth == 8u ? 0u : i.bitWidth == 16u ? 1u : i.bitWidth == 32u ? 2u : 3u;
   switch (ac) {
-  case AcOp::Mul: return i.isFloat ? (nm + "(1.0f)") : (nm + "(1)");
+  case AcOp::Mul: return nm + (i.isFloat ? "(1.0f)" : "(1)");
   case AcOp::And: return i.isInt ? ("~" + nm + "(0)") : std::string(i.zeroLit);
   case AcOp::Min: return i.isFloat ? (nm + "(INFINITY)") : (!i.isSigned ? ("~" + nm + "(0)") : std::string(kSMax[wi]));
   case AcOp::Max: return i.isFloat ? (nm + "(-INFINITY)") : (!i.isSigned ? std::string(i.zeroLit) : std::string(kSMin[wi]));
@@ -49,29 +46,23 @@ std::string mslIdentity(AcOp ac, const Ty &t) {
 
 std::string mslCombine(AcOp ac, std::string_view a, std::string_view b) {
   static constexpr std::string_view kOp[7] = {"+", "*", "min", "max", "&", "|", "^"};
-  const auto idx = static_cast<size_t>(ac);
-  const std::string_view sym = idx < 7u ? kOp[idx] : "+";
+  const std::string_view sym = static_cast<size_t>(ac) < 7u ? kOp[static_cast<size_t>(ac)] : "+";
   return (ac == AcOp::Min || ac == AcOp::Max) ? (std::string(sym) + "(" + std::string(a) + ", " + std::string(b) + ")")
                                               : ("(" + std::string(a) + " " + std::string(sym) + " " + std::string(b) + ")");
 }
 
 std::string_view mslSimdFn(AcOp ac) {
   static constexpr std::string_view kFns[7] = {"simd_sum", "simd_product", "simd_min", "simd_max", "simd_and", "simd_or", "simd_xor"};
-  const auto idx = static_cast<size_t>(ac);
-  return idx < 7u ? kFns[idx] : "simd_sum";
+  return static_cast<size_t>(ac) < 7u ? kFns[static_cast<size_t>(ac)] : "simd_sum";
 }
 
 std::string formatFloatLit(double d, const Ty &t) {
   const std::string nm(mslTyInfo(t).name);
   if (std::isnan(d)) return nm + "(NAN)";
   if (std::isinf(d)) return nm + (d < 0.0 ? "(-INFINITY)" : "(INFINITY)");
-  char buf[64];
-  std::snprintf(buf, sizeof(buf), "%.9g", d);
-  std::string s(buf);
-  if (s.find_first_of(".eE") == std::string::npos) s += ".0";
-  if (t.tag == TyTag::TF16) return "half(" + s + "f)";
-  if (t.tag == TyTag::TBF16) return "bfloat(" + s + "f)";
-  return s + "f";
+  char buf[64]; std::snprintf(buf, sizeof(buf), "%.9g", d);
+  std::string s(buf); if (s.find_first_of(".eE") == std::string::npos) s += ".0";
+  return t.tag == TyTag::TF16 ? ("half(" + s + "f)") : t.tag == TyTag::TBF16 ? ("bfloat(" + s + "f)") : (s + "f");
 }
 
 std::string formatConstLit(const ConstVal &cv, const Ty &ty) {

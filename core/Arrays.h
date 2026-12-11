@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// LArray move algebra verification and 10-411 Rangeify tiling, fusion, and
-// GPU kernel extraction over the closed 45-op UOp IR.
+// Read-only GPU kernel specification and admissibility extraction over UOp IR.
 #ifndef IDR_ARRAYS_H
 #define IDR_ARRAYS_H
 
@@ -42,22 +41,12 @@ struct GpuKernelSpec {
   FnGraph body;
 };
 
-struct ArraysResult {
-  uint32_t arrayBuildsLowered = 0;
-  uint32_t rangeLoopsTiled = 0;
-  uint32_t gpuKernelsExtracted = 0;
-  uint32_t larrayMovesVerified = 0;
-  std::vector<GpuKernelSpec> gpuKernels;
-};
-
 // Verify GPU kernel admissibility matching UOp.TargetProofs.gpuOpAllowed +
 // UOp.TargetProofs.isGpuParamTy.
 bool isFnGpuAdmissible(const FnGraph &fg);
 
-// Lower pull-arrays (Op::ArrayBuild), verify linear LArray move algebra,
-// tile Op::Range/Op::Reduce loops for the active HwTarget, and extract
-// GPU-admissible kernels for Metal M6 and NVIDIA Ampere sm_86.
-ArraysResult runArraysAndRangeify(UIRModule &mod, const HwTarget &target);
+// Read-only extraction of GPU-admissible kernels for Metal M6 and PTX sm_86.
+std::vector<GpuKernelSpec> extractGpuKernels(const UIRModule &mod, const HwTarget &target);
 
 } // namespace idr
 

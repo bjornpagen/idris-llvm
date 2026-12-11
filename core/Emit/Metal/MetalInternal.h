@@ -6,17 +6,11 @@
 
 #include "Emit/GpuCommon.h"
 #include "EmitMetal.h"
-
 #include <initializer_list>
 
 namespace idr::mtl {
 
-struct MslTyInfo {
-  std::string_view name, zeroLit;
-  uint32_t bitWidth;
-  bool isFloat, isInt, isSigned, supportsSimdIntrinsic;
-};
-
+struct MslTyInfo { std::string_view name, zeroLit; uint32_t bitWidth; bool isFloat, isInt, isSigned, supportsSimdIntrinsic; };
 MslTyInfo mslTyInfo(const Ty &t);
 std::string mslIdentity(AcOp ac, const Ty &t);
 std::string mslCombine(AcOp ac, std::string_view a, std::string_view b);
@@ -27,17 +21,10 @@ bool fnUsesF64(const FnGraph &fg);
 
 struct MetalKernelEmitter : gpu::GpuKernelBase {
   std::string out;
-
   explicit MetalKernelEmitter(const GpuKernelSpec &s) : GpuKernelBase(s) {}
-
-  void line(uint32_t indent, std::string_view text) {
-    out.append(static_cast<size_t>(indent) * 2u, ' '); out.append(text); out.push_back('\n');
-  }
-  void lines(uint32_t indent, std::initializer_list<std::string_view> ls) { for (auto s : ls) line(indent, s); }
-  std::string nameOf(UOpId id) const {
-    return (id < varName.size() && !varName[id].empty()) ? varName[id] : ("v" + std::to_string(id));
-  }
-
+  void line(uint32_t ind, std::string_view t) { out.append(static_cast<size_t>(ind) * 2u, ' '); out.append(t); out.push_back('\n'); }
+  void lines(uint32_t ind, std::initializer_list<std::string_view> ls) { for (auto s : ls) line(ind, s); }
+  std::string nameOf(UOpId id) const { return (id < varName.size() && !varName[id].empty()) ? varName[id] : ("v" + std::to_string(id)); }
   void emitSignature(bool includeGridSize);
   void emitHoistedLocalAllocs();
   void bindRootParams();
@@ -45,9 +32,8 @@ struct MetalKernelEmitter : gpu::GpuKernelBase {
   std::string indexExpr(UOpId arrId, std::span<const UOpId> idxs) const;
   bool emitPureNode(const UOpNode &n, uint32_t indent);
   bool emitStmtsSpan(RegionId rgnId, std::span<const UOpId> stmts, uint32_t indent) {
-    return GpuKernelBase::emitStmtsSpan(
-        rgnId, stmts, [&](const UOpNode &n) { return emitPureNode(n, indent); },
-        [&](const UOpNode &n) { return emitStmt(n, indent); });
+    return GpuKernelBase::emitStmtsSpan(rgnId, stmts, [&](const UOpNode &n) { return emitPureNode(n, indent); },
+                                        [&](const UOpNode &n) { return emitStmt(n, indent); });
   }
   bool emitReduceBodyStep(RegionId bodyRgn, uint32_t indent, const std::string &accVar, AcOp ac);
   bool emitStmt(const UOpNode &n, uint32_t indent);
@@ -58,5 +44,4 @@ struct MetalKernelEmitter : gpu::GpuKernelBase {
 };
 
 } // namespace idr::mtl
-
 #endif // IDR_EMIT_METAL_INTERNAL_H

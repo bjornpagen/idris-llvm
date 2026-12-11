@@ -38,6 +38,10 @@ import System.File
 import System.File.Buffer
 import UOp.Arena
 import UOp.Codec
+import UOp.Op
+import UOp.Pass.Perceus
+import UOp.Pass.Pipeline
+import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -51,10 +55,22 @@ record CliConfig where
   action       : Maybe Action
   inputFile, outputFile, sourceDir, prefixDir : Maybe String
   pkgPaths, packages : List String
-  noPrelude, dumpUir, verifyUir, totalDefault, traceLower : Bool
+  noPrelude, dumpUir, verifyUir, totalDefault, traceLower, rawUir, skipRewrite : Bool
+  hwTarget     : HwTarget
 
 defaultConfig : CliConfig
-defaultConfig = MkCliConfig Nothing Nothing Nothing Nothing Nothing [] [] False False True False False
+defaultConfig = MkCliConfig Nothing Nothing Nothing Nothing Nothing [] [] False False True False False False False targetAppleM6
+
+parseHwTarget : String -> Maybe HwTarget
+parseHwTarget "apple-m6"        = Just targetAppleM6
+parseHwTarget "host"            = Just targetAppleM6
+parseHwTarget "arm64-linux-16k" = Just targetAppleM6
+parseHwTarget "arm64-linux-4k"  = Just targetAppleM6
+parseHwTarget "zen3"            = Just targetZen3
+parseHwTarget "x86_64-linux-4k" = Just targetZen3
+parseHwTarget "metal-m6"        = Just targetMetalM6
+parseHwTarget "ptx-sm86"        = Just targetPtxSm86
+parseHwTarget _                 = Nothing
 
 parseCli : List String -> Either String CliConfig
 parseCli args = go args defaultConfig
@@ -71,6 +87,11 @@ parseCli args = go args defaultConfig
     go ("--no-prelude" :: r) c          = go r ({ noPrelude := True } c)
     go ("--total" :: r) c               = go r ({ totalDefault := True } c)
     go ("--trace" :: r) c               = go r ({ traceLower := True } c)
+    go ("--raw-uir" :: r) c             = go r ({ rawUir := True } c)
+    go ("--skip-rewrite" :: r) c        = go r ({ skipRewrite := True } c)
+    go ("--target" :: t :: r) c         = case parseHwTarget t of
+                                            Just hw => go r ({ hwTarget := hw } c)
+                                            Nothing => Left ("unknown target: " ++ t)
     go ("--source-dir" :: d :: r) c     = go r ({ sourceDir := Just d } c)
     go ("--prefix" :: d :: r) c         = go r ({ prefixDir := Just d } c)
     go ("--package-path" :: d :: r) c   = go r ({ pkgPaths $= (++ [d]) } c)
@@ -79,7 +100,12 @@ parseCli args = go args defaultConfig
     go ("--install-pkg" :: p :: r) c    = go r ({ action := Just (ActBuildPkg Install p) } c)
     go ("--build-pkg" :: p :: r) c      = go r ({ action := Just (ActBuildPkg Build p) } c)
     go (arg :: r) c =
-      if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
+      if isPrefixOf "--target=" arg then
+        let t = substr 9 (length arg) arg in
+        case parseHwTarget t of
+          Just hw => go r ({ hwTarget := hw } c)
+          Nothing => Left ("unknown target: " ++ t)
+      else if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
       else case c.inputFile of Nothing => go r ({ inputFile := Just arg } c); Just _ => Left ("multiple input files given: " ++ arg)
 
 writeBytesRaw : String -> List Bits8 -> IO (Either String ())
@@ -145,7 +171,14 @@ compileFile cfg inputPath outputPath = withSession (defaultOpts ErrorLvl) $
     case !(host.buildMain mainMod fname) of
       NotBuilt (e ::: _) => Left <$> errorToRefusal cfg e
       Reloaded _ => do
-        Right mod <- lowerModule mainMod cfg.verifyUir cfg.traceLower | Left ferr => pure (Left ferr)
+        Right mod0 <- lowerModule mainMod cfg.verifyUir cfg.traceLower | Left ferr => pure (Left ferr)
+        let optRes : Either FrontErr UIRModule
+            optRes = if cfg.rawUir then Right mod0 else
+              case runMiddleEndOpts cfg.skipRewrite cfg.hwTarget mod0 of
+                Right res               => Right res.postTail.mod
+                Left (ErrRefusal ref)   => Left (ErrDiag (MkDiag RefUniqueness ref.what (MkLoc inputPath 0 0) ref.guidance))
+                Left perr               => Left (ErrIO ("middle-end failed: " ++ show perr))
+        Right mod <- pure optRes | Left ferr => pure (Left ferr)
         when cfg.dumpUir $ coreLift (putStr (dumpModuleAscii mod))
         Right () <- coreLift (writeBytesRaw outputPath (encodeModule mod)) | Left ioMsg => pure (Left (ErrIO ioMsg))
         pure (Right ()))

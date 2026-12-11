@@ -15,7 +15,7 @@ data RefusalKind
   = RefForeign | RefRawPointer | RefFinalizer | RefEscapeHatch | RefPolymorphism
   | RefPrimitive | RefElaboration | RefDependentField | RefLibrary | RefThreads
   | RefProcess | RefSignal | RefCycle | RefPragma | RefProgram | RefDeprecated
-  | RefType | RefHook | RefUnsupported
+  | RefType | RefHook | RefUniqueness | RefUnsupported
 
 public export
 refusalKindName : RefusalKind -> String
@@ -28,7 +28,7 @@ refusalKindName RefProcess = "process";           refusalKindName RefSignal = "s
 refusalKindName RefCycle = "cycle";               refusalKindName RefPragma = "pragma"
 refusalKindName RefProgram = "program";           refusalKindName RefDeprecated = "deprecated"
 refusalKindName RefType = "type";                 refusalKindName RefHook = "hook"
-refusalKindName RefUnsupported = "unsupported"
+refusalKindName RefUniqueness = "uniqueness";     refusalKindName RefUnsupported = "unsupported"
 
 public export
 Eq RefusalKind where

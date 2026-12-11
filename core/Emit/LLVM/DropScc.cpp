@@ -73,6 +73,7 @@ llvm::Function *LlvmEmitter::ensureSumSccStepHelper(uint32_t sid) {
   if (auto it = sumSccStepHelpers.find(sid); it != sumSccStepHelpers.end()) return it->second;
   llvm::Function *stepFn = createHelperFn(voidTy, {ptrTy, i64Ty}, "__idris_release_step_" + std::to_string(sid), false, true);
   stepFn->setCallingConv(llvm::CallingConv::Tail);
+  setCellArgAttrs(*stepFn, 0u, 8u);
   sumSccStepHelpers.emplace(sid, stepFn);
 
   emitHelperBody(stepFn, [&] {

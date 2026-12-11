@@ -5,12 +5,51 @@
 #include "UOp/Codec.h"
 #include "UOp/Meta.h"
 
+#include <array>
+#include <span>
 #include <sstream>
 #include <unordered_map>
 
 namespace idr {
 
 namespace {
+
+constexpr std::array<std::string_view, 52> kAluNames = {{
+    "neg", "bitnot", "not", "fneg", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan",
+    "exp", "log", "floor", "ceil", "recip", "to_char_s", "to_char_u", "minus_leads_s", "minus_leads_f",
+    "add", "sub", "mul", "udiv", "urem", "ediv", "emod", "fadd", "fsub", "fmul", "fdiv", "fpow",
+    "and", "or", "xor", "shl_s", "shl_u", "shr_s", "shr_u", "eq", "ne", "slt", "sle", "ult", "ule",
+    "feq", "fne", "flt", "fle", "min", "max", "fma",
+}};
+constexpr std::array<std::string_view, 10> kCastNames = {{"zext", "sext", "trunc", "sitofp", "uitofp", "fptosi", "fptoui", "bitcast", "num_widen", "num_narrow"}};
+constexpr std::array<std::string_view, 8> kGuardNames = {{"nonzero", "in_bounds", "in_range", "nonempty", "finite", "fits_byte", "holds_str", "distinct_buf"}};
+constexpr std::array<std::string_view, 13> kCrashNames = {{"division_by_zero", "index_out_of_bounds", "string_index_out_of_range", "head_of_empty_string", "tail_of_empty_string", "byte_range_outside_buffer", "non_finite_cast", "not_a_string", "no_clause_matched", "suspension_forced_itself", "exit_status_out_of_range", "premise_false", "user_message"}};
+constexpr std::array<std::string_view, 2> kMemoNames = {{"shared", "consume"}};
+constexpr std::array<std::string_view, 8> kAxisNames = {{"loop", "unroll", "upcast", "thread", "global", "local", "warp", "tensor"}};
+constexpr std::array<std::string_view, 7> kAcNames = {{"add", "mul", "min", "max", "and", "or", "xor"}};
+constexpr std::array<std::string_view, 7> kAllocNames = {{"heap_raw", "heap_obj", "buffer", "ioref", "ioarr", "arena", "local"}};
+constexpr std::array<std::string_view, 3> kLoadNames = {{"borrow", "maybe_cell", "unaligned"}};
+constexpr std::array<std::string_view, 2> kStoreNames = {{"raw", "unaligned"}};
+constexpr std::array<std::string_view, 5> kDropNames = {{"full", "unique", "unshare", "token", "maybe_token"}};
+constexpr std::array<std::string_view, 5> kFrameNames = {{"push", "top", "pop", "fload", "fstore"}};
+constexpr std::array<std::string_view, 12> kRegionNames = {{"fn", "join", "loop", "arm", "lam", "memo", "arr", "range", "reduce", "upd", "resume", "cancel"}};
+constexpr std::array<std::string_view, 3> kOwnershipNames = {{"borrow", "own", "uniq"}};
+
+std::string_view tblName(std::span<const std::string_view> t, uint8_t i) {
+  return i < t.size() ? t[i] : "invalid";
+}
+
+std::span<const std::string_view> subTableFor(ArgTag tag) {
+  switch (tag) {
+  case ArgTag::Alu: return kAluNames;       case ArgTag::Cast: return kCastNames;
+  case ArgTag::Guard: return kGuardNames;   case ArgTag::MemoForce: return kMemoNames;
+  case ArgTag::Range: return kAxisNames;    case ArgTag::Reduce: return kAcNames;
+  case ArgTag::Alloc: return kAllocNames;   case ArgTag::Load: return kLoadNames;
+  case ArgTag::Store: return kStoreNames;   case ArgTag::Drop: return kDropNames;
+  case ArgTag::Frame: return kFrameNames;
+  default: return {};
+  }
+}
 
 template <class Vec, class F>
 void joinWith(std::ostringstream &os, const Vec &v, const char *sep, F &&fn) {
@@ -33,14 +72,19 @@ void printConst(std::ostringstream &os, const ConstVal &cv) {
 }
 
 void printArg(std::ostringstream &os, const ArgPayload &a) {
+  if (auto subT = subTableFor(a.tag); !subT.empty()) {
+    os << "." << tblName(subT, a.sub);
+    if (a.tag == ArgTag::Guard) os << " cause=" << tblName(kCrashNames, a.sub2);
+    else if (a.tag == ArgTag::MemoForce && !a.loc.file.empty()) os << " @" << a.loc.file << ":" << a.loc.line << ":" << a.loc.col;
+    else if (a.tag == ArgTag::Range || a.tag == ArgTag::Reduce) os << " r" << a.b;
+    else if (a.tag == ArgTag::Frame) os << " " << a.a;
+    return;
+  }
   switch (a.tag) {
   case ArgTag::None: break;
   case ArgTag::Const: os << " "; printConst(os, a.constVal); break;
-  case ArgTag::ParamSlot: os << " slot=" << a.a << " " << ownershipName(static_cast<OwnershipMode>(a.sub)); break;
-  case ArgTag::Alu: os << "." << aluOpName(static_cast<AluOp>(a.sub)); break;
-  case ArgTag::Cast: os << "." << castOpName(static_cast<CastOp>(a.sub)); break;
-  case ArgTag::Guard: os << "." << guardKindName(static_cast<GuardKind>(a.sub)) << " cause=" << crashCauseName(static_cast<CrashCause>(a.sub2)); break;
-  case ArgTag::Crash: os << "." << crashCauseName(static_cast<CrashCause>(a.sub2)); break;
+  case ArgTag::ParamSlot: os << " slot=" << a.a << " " << tblName(kOwnershipNames, a.sub); break;
+  case ArgTag::Crash: os << "." << tblName(kCrashNames, a.sub2); break;
   case ArgTag::Unreachable: os << (a.flag ? " trusted" : " untrusted"); break;
   case ArgTag::Call: case ArgTag::ExtSym: os << " @" << a.name << "#" << a.a; break;
   case ArgTag::Region: case ArgTag::ArrayUpdate: os << " r" << a.b; break;
@@ -56,19 +100,12 @@ void printArg(std::ostringstream &os, const ArgPayload &a) {
   case ArgTag::Field: os << " sum#" << a.a << "." << a.b << "[" << a.c << "]"; break;
   case ArgTag::Lambda: os << " clos#" << a.a << " r" << a.b; break;
   case ArgTag::MemoDelay: os << (a.flag ? " caf" : "") << " r" << a.b; break;
-  case ArgTag::MemoForce: os << "." << memoModeName(static_cast<MemoMode>(a.sub)); if (!a.loc.file.empty()) os << " @" << a.loc.file << ":" << a.loc.line << ":" << a.loc.col; break;
   case ArgTag::ArrayBuild: os << " rank=" << a.a << " r" << a.b; break;
   case ArgTag::ArrayView: os << " rank=" << a.a; break;
-  case ArgTag::Range: os << "." << axisKindName(static_cast<AxisKind>(a.sub)) << " r" << a.b; break;
-  case ArgTag::Reduce: os << "." << acOpName(static_cast<AcOp>(a.sub)) << " r" << a.b; break;
-  case ArgTag::Alloc: os << "." << allocKindName(static_cast<AllocKind>(a.sub)); break;
-  case ArgTag::Load: os << "." << loadModeName(static_cast<LoadMode>(a.sub)); break;
-  case ArgTag::Store: os << "." << storeModeName(static_cast<StoreMode>(a.sub)); break;
-  case ArgTag::Drop: os << "." << dropKindName(static_cast<DropKind>(a.sub)); break;
   case ArgTag::Hole:
     static constexpr std::string_view kHoles[4] = {".root", ".field#", ".fill", ".take"};
     os << kHoles[a.sub & 3u]; if (static_cast<HoleKind>(a.sub) == HoleKind::Field) os << a.a; break;
-  case ArgTag::Frame: os << "." << frameKindName(static_cast<FrameKind>(a.sub)) << " " << a.a; break;
+  default: break;
   }
 }
 
@@ -85,21 +122,21 @@ void printNodeLine(std::ostringstream &os, const UOpNode &nd) {
 std::string printFn(const FnGraph &fg) {
   std::ostringstream os;
   os << "fn @" << fg.fnName << "(";
-  joinWith(os, fg.params, ", ", [&](const FnParam &p) { os << ownershipName(p.mode) << " " << showTy(p.ty); });
+  joinWith(os, fg.params, ", ", [&](const FnParam &p) { os << tblName(kOwnershipNames, static_cast<uint8_t>(p.mode)) << " " << showTy(p.ty); });
   os << ") -> " << showTy(fg.retTy) << " {\n";
   std::unordered_map<UOpId, bool> inStmts;
   for (const auto &rn : fg.regions) for (UOpId s : rn.stmts) inStmts[s] = true;
   std::unordered_map<RegionId, std::vector<const UOpNode *>> pureByRgn;
   for (const auto &nd : fg.nodes) if (opRole(nd.op) == OpRole::RolePure && !inStmts.contains(nd.nodeId)) pureByRgn[nd.home].push_back(&nd);
   for (const auto &rn : fg.regions) {
-    os << "  region r" << rn.rgnId << " " << regionKindName(rn.kind);
+    os << "  region r" << rn.rgnId << " " << tblName(kRegionNames, static_cast<uint8_t>(rn.kind));
     if (rn.parent) os << " parent=r" << *rn.parent;
     os << "(";
     joinWith(os, rn.params, ", ", [&](UOpId p) {
       os << "v" << p;
       if (const auto *pn = fg.findNode(p)) {
         os << ":" << showTy(pn->ty);
-        if (pn->arg.tag == ArgTag::ParamSlot) os << " " << ownershipName(static_cast<OwnershipMode>(pn->arg.sub));
+        if (pn->arg.tag == ArgTag::ParamSlot) os << " " << tblName(kOwnershipNames, pn->arg.sub);
       }
     });
     os << ") {\n";

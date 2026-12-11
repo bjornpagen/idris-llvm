@@ -46,15 +46,18 @@ UIRModule makeEuclidAndFbipMod() {
 
     std::vector<UOpId> p0, p1;
     RegionId r0 = fb.enterSubRegion(RegionKind::SwitchArm, {}, &p0);
+    fb.emitStmt(Op::Drop, Ty::unit(), {xs}, ArgPayload::makeDrop(DropKind::Full));
     UOpId nilV = fb.emitConst(ConstVal::atom(0, 0));
     fb.finishSubRegion(fb.emitTerm(Op::Return, {nilV}, ArgPayload::none()));
 
     RegionId r1 = fb.enterSubRegion(RegionKind::SwitchArm, {}, &p1);
     UOpId hd = fb.emitField(0, 1, 0, Ty::i64(), xs);
     UOpId tl = fb.emitField(0, 1, 1, Ty::sum(0), xs);
+    fb.emitStmt(Op::Dup, Ty::unit(), {tl}, ArgPayload::none());
+    UOpId tok = fb.emitStmt(Op::Reset, Ty::reuseTok(), {xs}, ArgPayload::none());
     UOpId one = fb.emitConst(ConstVal::bits(Width::W64, Signedness::Signed, 1));
     UOpId hd1 = fb.emitAlu(AluOp::Add, Ty::i64(), {hd, one});
-    UOpId out = fb.emitStmt(Op::Con, Ty::sum(0), {hd1, tl}, ArgPayload::makeCon(0, 1));
+    UOpId out = fb.emitStmt(Op::Reuse, Ty::sum(0), {tok, hd1, tl}, ArgPayload::makeReuse(0, 1));
     fb.finishSubRegion(fb.emitTerm(Op::Return, {out}, ArgPayload::none()));
 
     mod.fns.push_back(fb.finish(fb.emitTerm(
@@ -77,7 +80,7 @@ UIRModule makeEuclidAndFbipMod() {
     UOpId one = fb.emitConst(ConstVal::bits(Width::W64, Signedness::Signed, 1));
     UOpId n1 = fb.emitAlu(AluOp::Sub, Ty::i64(), {n, one});
     UOpId acc1 = fb.emitAlu(AluOp::Add, Ty::i64(), {acc, n});
-    fb.finishSubRegion(fb.emitTerm(Op::TailCall, {n1, acc1}, ArgPayload::makeCall(1, "sum_down")));
+    fb.finishSubRegion(fb.emitTerm(Op::TailCall, {n1, acc1}, ArgPayload::makeCall(1, "sum_down"), NF_MUST_TAIL));
 
     mod.fns.push_back(fb.finish(fb.emitTerm(
         Op::Switch, {le}, ArgPayload::makeSwitch({{BigIntVal::fromUInt64(1), r0}}, r1))));
@@ -99,6 +102,7 @@ UIRModule makeEuclidAndFbipMod() {
     UOpId node1 = fb.emitStmt(Op::Con, Ty::sum(0), {v41, node2}, ArgPayload::makeCon(0, 1));
     UOpId upd = fb.emitStmt(Op::Call, Ty::sum(0), {node1}, ArgPayload::makeCall(0, "inc_head"));
     UOpId hd = fb.emitField(0, 1, 0, Ty::i64(), upd);
+    fb.emitStmt(Op::Drop, Ty::unit(), {upd}, ArgPayload::makeDrop(DropKind::Full));
 
     UOpId n50k = fb.emitConst(ConstVal::bits(Width::W64, Signedness::Signed, 50000));
     UOpId z0 = fb.emitConst(ConstVal::bits(Width::W64, Signedness::Signed, 0));
@@ -124,7 +128,7 @@ UIRModule makeEuclidAndFbipMod() {
 } // namespace
 
 void testNativeCheckedExecutables() {
-  std::cout << "[7/7] Native executables linked against libidris_rt_checked.a...\n";
+  std::cout << "[6/6] Native executables linked against libidris_rt_checked.a...\n";
 
   {
     auto rr = compileLinkAndRunChecked(makeHelloMod(), "hello");
@@ -146,19 +150,17 @@ void testNativeCheckedExecutables() {
     }
   }
   {
-    auto rrOpt = compileLinkAndRunChecked(makeEuclidAndFbipMod(), "fbip_opt", false);
-    auto rrNoRw = compileLinkAndRunChecked(makeEuclidAndFbipMod(), "fbip_norw", true);
-    CHECK(rrOpt.has_value(), "fbip_opt build/run failed: " + (rrOpt ? "" : rrOpt.error()));
-    CHECK(rrNoRw.has_value(), "fbip_norw build/run failed: " + (rrNoRw ? "" : rrNoRw.error()));
-    if (rrOpt && rrNoRw) {
+    UIRModule m = makeEuclidAndFbipMod();
+    auto vErr = verifyModule(m, Phase::PostFrames);
+    CHECK(!vErr.has_value(), "PostFrames FBIP+musttail module must verify: " + (vErr ? *vErr : ""));
+    auto rr = compileLinkAndRunChecked(m, "fbip_postframes");
+    CHECK(rr.has_value(), "fbip_postframes build/run failed: " + (rr ? "" : rr.error()));
+    if (rr) {
       const std::string expected = "-3 2 42 1250025000\n";
-      CHECK(rrOpt->termSignal == 0 && rrOpt->exitCode == 0,
-            "fbip_opt must exit 0 with zero leaks (err=" + rrOpt->err + ")");
-      CHECK(rrNoRw->termSignal == 0 && rrNoRw->exitCode == 0,
-            "fbip_norw must exit 0 with zero leaks (err=" + rrNoRw->err + ")");
-      CHECK(rrOpt->out == expected,
-            "fbip_opt stdout mismatch: got '" + rrOpt->out + "' expected '" + expected + "'");
-      CHECK(rrOpt->out == rrNoRw->out, "differential oracle mismatch: Rewrite changed output");
+      CHECK(rr->termSignal == 0 && rr->exitCode == 0,
+            "fbip_postframes must exit 0 with zero leaks (err=" + rr->err + ")");
+      CHECK(rr->out == expected,
+            "fbip_postframes stdout mismatch: got '" + rr->out + "' expected '" + expected + "'");
     }
   }
 }
@@ -167,8 +169,7 @@ void testNativeCheckedExecutables() {
 
 int main() {
   idr::tst::testCodecAndVerifier();
-  idr::tst::testPropsAndRewrite();
-  idr::tst::testLayoutDefuncMemoryTail();
+  idr::tst::testLayoutAndGpuExtraction();
   idr::tst::testMetalGpuLive();
   idr::tst::testNvidiaPtxAmpere();
   idr::tst::testAmdZen3Codegen();

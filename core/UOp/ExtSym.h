@@ -35,12 +35,10 @@ struct ExtSym {
   MemEffect mem = MemEffect::MemNone;
   bool allocates = false;
   bool isFork = false;
-  bool isAllocatorHelper = false;
   bool foldable = false;
   bool writesRc = false;
   bool noReturn = false;
   bool cold = false;
-  bool alwaysInline = false;
 
   bool canHashCons() const {
     return effectsCanEliminate(effects) && mem == MemEffect::MemNone && !allocates &&
@@ -48,9 +46,6 @@ struct ExtSym {
   }
 };
 
-const std::vector<ExtSym> &coreExtSyms();
-const ExtSym *lookupExtSym(uint32_t symId);
-const ExtSym *lookupExtSymByName(std::string_view name);
 const ExtSym *resolveExtSym(const ArgPayload &arg);
 
 } // namespace idr

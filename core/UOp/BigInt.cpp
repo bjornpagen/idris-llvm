@@ -1,21 +1,17 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// BigIntVal arithmetic/formatting, Ty helpers, ConstVal/ArgPayload builders, and graph lookups.
+// BigIntVal arithmetic/formatting, Ty helpers, ConstVal builders, and graph lookups.
 
 #include "UOp/Graph.h"
 #include "UOp/Internal.h"
 
 #include <algorithm>
 #include <limits>
-#include <sstream>
 #include <utility>
 
 namespace idr {
 
 namespace {
-size_t trimmedMagLen(const std::vector<uint8_t> &mag) {
-  size_t len = mag.size(); while (len > 0 && mag[len - 1] == 0) --len; return len;
-}
 uint64_t packMagU64(const std::vector<uint8_t> &mag, size_t n) {
   uint64_t v = 0; for (size_t i = 0; i < n; ++i) v |= static_cast<uint64_t>(mag[i]) << (i * 8u); return v;
 }
@@ -24,12 +20,22 @@ template <class Vec, class Id, class MemPtr> auto *findById(Vec &vec, Id id, Mem
   for (auto &el : vec) if (el.*field == id) return &el;
   return static_cast<decltype(&vec[0])>(nullptr);
 }
+template <class Vec> auto *findFnByName(Vec &fns, std::string_view name) {
+  for (auto &f : fns) if (f.fnName == name) return &f;
+  return static_cast<decltype(&fns[0])>(nullptr);
+}
 } // namespace
 
 namespace detail {
 
+size_t trimmedMagLen(const std::vector<uint8_t> &mag) {
+  size_t len = mag.size();
+  while (len > 0 && mag[len - 1] == 0) --len;
+  return len;
+}
+
 void normalizeBig(BigIntVal &v) {
-  while (!v.magLE.empty() && v.magLE.back() == 0) v.magLE.pop_back();
+  v.magLE.resize(trimmedMagLen(v.magLE));
   if (v.magLE.empty()) v.negative = false;
 }
 
@@ -41,27 +47,6 @@ int compareBig(const BigIntVal &a, const BigIntVal &b) {
   if (la != lb) return cmp(la, lb);
   for (size_t i = la; i > 0; --i) if (a.magLE[i - 1] != b.magLE[i - 1]) return cmp(a.magLE[i - 1], b.magLE[i - 1]);
   return 0;
-}
-
-void utf8ToCodePoints(std::string_view s, std::vector<uint32_t> &out) {
-  out.clear();
-  for (size_t i = 0, n = s.size(); i < n;) {
-    const auto b0 = static_cast<uint8_t>(s[i]);
-    const uint32_t len = (b0 < 0x80u) ? 1u : ((b0 & 0xE0u) == 0xC0u) ? 2u : ((b0 & 0xF0u) == 0xE0u) ? 3u : ((b0 & 0xF8u) == 0xF0u) ? 4u : 0u;
-    if (len <= 1u || i + len > n) { out.push_back(b0); ++i; continue; }
-    uint32_t cp = b0 & ((1u << (7u - len)) - 1u);
-    for (uint32_t k = 1u; k < len; ++k) cp = (cp << 6u) | (static_cast<uint8_t>(s[i + k]) & 0x3Fu);
-    out.push_back(cp); i += len;
-  }
-}
-
-bool appendCodePointUtf8(uint32_t cp, std::string &out) {
-  if (cp <= 0x7Fu) { out.push_back(static_cast<char>(cp)); return true; }
-  if (cp > 0x10FFFFu) return false;
-  const uint32_t n = cp <= 0x7FFu ? 2u : (cp <= 0xFFFFu ? 3u : 4u), lead = (n - 1u) * 6u;
-  out.push_back(static_cast<char>((0xFFu << (8u - n)) | (cp >> lead)));
-  for (uint32_t s = lead; s > 0u; s -= 6u) out.push_back(static_cast<char>(0x80u | ((cp >> (s - 6u)) & 0x3Fu)));
-  return true;
 }
 
 } // namespace detail
@@ -80,7 +65,7 @@ uint64_t BigIntVal::toUInt64() const {
 }
 int64_t BigIntVal::toInt64() const { return static_cast<int64_t>(toUInt64()); }
 bool BigIntVal::fitsInt64() const {
-  const size_t len = trimmedMagLen(magLE);
+  const size_t len = detail::trimmedMagLen(magLE);
   if (len == 0) return true;
   if (len > 8) return false;
   constexpr uint64_t kMaxPos = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
@@ -88,7 +73,7 @@ bool BigIntVal::fitsInt64() const {
   return negative ? (mag <= kMaxPos + 1u) : (mag <= kMaxPos);
 }
 std::string BigIntVal::toDecimal() const {
-  const size_t len = trimmedMagLen(magLE);
+  const size_t len = detail::trimmedMagLen(magLE);
   if (len == 0) return "0";
   std::vector<uint8_t> work(magLE.begin(), magLE.begin() + static_cast<std::ptrdiff_t>(len));
   std::string digits;
@@ -120,29 +105,30 @@ bool canBitcastTy(const Ty &a, const Ty &b) {
 
 std::string showTy(const Ty &root) {
   struct Task { const Ty *ty = nullptr; std::string_view lit; };
-  std::ostringstream os;
+  std::string out;
   for (std::vector<Task> st{{&root, {}}}; !st.empty();) {
     Task cur = st.back(); st.pop_back();
-    if (!cur.ty) { os << cur.lit; continue; }
+    if (!cur.ty) { out += cur.lit; continue; }
     const Ty &t = *cur.ty;
     const auto &d = detail::kTyDesc[static_cast<size_t>(t.tag)];
     switch (d.kind) {
-    case detail::TyKind::Leaf: os << d.name; break;
-    case detail::TyKind::Int: os << (t.sign == Signedness::Signed ? "i" : "u") << widthBits(t.width); break;
-    case detail::TyKind::Meta: os << d.name << t.meta; break;
+    case detail::TyKind::Leaf: out += d.name; break;
+    case detail::TyKind::Int: out += (t.sign == Signedness::Signed ? "i" : "u") + std::to_string(widthBits(t.width)); break;
+    case detail::TyKind::Meta: out += d.name; out += std::to_string(t.meta); break;
     case detail::TyKind::MetaUnary: case detail::TyKind::Unary:
-      os << d.name; if (d.kind == detail::TyKind::MetaUnary) os << t.meta << ",";
+      out += d.name;
+      if (d.kind == detail::TyKind::MetaUnary) { out += std::to_string(t.meta); out.push_back(','); }
       st.push_back({nullptr, ">"}); if (!t.elems.empty()) st.push_back({&t.elems[0], {}});
       break;
     case detail::TyKind::Prod:
-      os << "prod("; st.push_back({nullptr, ")"});
+      out += "prod("; st.push_back({nullptr, ")"});
       for (size_t i = t.elems.size(); i > 0; --i) {
         st.push_back({&t.elems[i - 1], {}}); if (i > 1) st.push_back({nullptr, ","});
       }
       break;
     }
   }
-  return os.str();
+  return out;
 }
 
 ConstVal ConstVal::bits(Width w, Signedness s, int64_t v) {
@@ -174,7 +160,7 @@ UOpNode *FnGraph::findNode(UOpId id) { return findById(nodes, id, &UOpNode::node
 const RegionNode *FnGraph::findRegion(RegionId id) const { return findById(regions, id, &RegionNode::rgnId); }
 RegionNode *FnGraph::findRegion(RegionId id) { return findById(regions, id, &RegionNode::rgnId); }
 const SumDecl *UIRModule::findSum(uint32_t sumId) const { return findById(sums, sumId, &SumDecl::sumId); }
-const FnGraph *UIRModule::findFn(std::string_view name) const { for (const auto &f : fns) if (f.fnName == name) return &f; return nullptr; }
-FnGraph *UIRModule::findFn(std::string_view name) { for (auto &f : fns) if (f.fnName == name) return &f; return nullptr; }
+const FnGraph *UIRModule::findFn(std::string_view name) const { return findFnByName(fns, name); }
+FnGraph *UIRModule::findFn(std::string_view name) { return findFnByName(fns, name); }
 
 } // namespace idr

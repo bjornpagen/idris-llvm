@@ -26,14 +26,9 @@ llvm::Value *LlvmEmitter::emitIsUniqueFast(llvm::Value *cell) {
 llvm::Value *LlvmEmitter::emitLastCellFast(llvm::Value *cell) {
   if (opts.checkedRuntime) return builder.CreateCall(declRt("idris_rt_last_cell", i1Ty, {ptrTy}), {cell});
   llvm::Value *cnt = loadAt(i32Ty, cell, 0u, 4u);
-  return emitIfElseValue(
-      builder.CreateICmpEQ(cnt, ci32(1u)), "last",
-      [&] { return llvm::ConstantInt::getTrue(ctx); },
-      [&] {
-        llvm::Value *sub1 = builder.CreateSub(cnt, ci32(1u));
-        emitIfTrue(builder.CreateICmpULT(sub1, ci32(0xFFFFFFFEu)), "last.dec", [&] { storeAt(sub1, cell, 0u, 4u); });
-        return llvm::ConstantInt::getFalse(ctx);
-      });
+  emitIfTrue(builder.CreateICmpULT(builder.CreateSub(cnt, ci32(2u)), ci32(0xFFFFFFFDu)), "last.dec",
+             [&] { storeAt(builder.CreateSub(cnt, ci32(1u)), cell, 0u, 4u); });
+  return builder.CreateICmpEQ(cnt, ci32(1u));
 }
 
 llvm::Value *LlvmEmitter::emitLastMaybeCellFast(llvm::Value *cell) {

@@ -56,12 +56,12 @@ std::optional<std::string> verifyFn(const FnGraph &fg, Phase ph, const UIRModule
       if (!rn.parent) return "region r" + std::to_string(rn.rgnId) + " does not reach root";
       auto pPos = findRgn(*rn.parent);
       if (!pPos) return pPos.error();
+      children[*pPos].push_back(cur);
       cur = *pPos;
       if (rgnState[cur] == 1) return "cyclic region parent tree at r" + std::to_string(fg.regions[cur].rgnId);
     }
     for (size_t t : trail) rgnState[t] = 2;
   }
-  for (size_t i = 0; i < nRgns; ++i) if (fg.regions[i].parent) children[rgnIdx.at(*fg.regions[i].parent)].push_back(i);
 
   auto isValueSubRgn = [](RegionKind rk) {
     return rk == RegionKind::Lambda || rk == RegionKind::Memo || rk == RegionKind::ArrayBody ||
@@ -101,16 +101,6 @@ std::optional<std::string> verifyFn(const FnGraph &fg, Phase ph, const UIRModule
     }
   }
 
-  auto collectSrcTys = [&](std::span<const UOpId> srcs, std::vector<Ty> &out) -> std::optional<std::string> {
-    out.clear();
-    for (UOpId s : srcs) {
-      auto sp = findNode(s);
-      if (!sp) return sp.error();
-      out.push_back(fg.nodes[*sp].ty);
-    }
-    return std::nullopt;
-  };
-
   std::vector<Ty> tys;
   for (const auto &nd : fg.nodes) {
     if (!allowedInPhase(ph, nd.op)) return "op " + std::string(opName(nd.op)) + " forbidden in phase at v" + std::to_string(nd.nodeId);
@@ -139,7 +129,6 @@ std::optional<std::string> verifyFn(const FnGraph &fg, Phase ph, const UIRModule
     if (auto err = detail::verifyNodeTyping(fg, mod, nd, tys, extSym, rgnIdx)) return err;
   }
 
-  std::vector<Ty> argTys, parTys;
   for (size_t rPos = 0; rPos < nRgns; ++rPos) {
     const RegionNode &rn = fg.regions[rPos];
     for (size_t idx = 0; idx < rn.params.size(); ++idx) {
@@ -156,9 +145,7 @@ std::optional<std::string> verifyFn(const FnGraph &fg, Phase ph, const UIRModule
       const UOpNode &nd = fg.nodes[*up];
       if (opRole(nd.op) == OpRole::RoleTerm) return "terminator " + std::string(opName(nd.op)) + " inside stmts at v" + std::to_string(u);
       for (UOpId s : nd.src) {
-        auto sp = findNode(s);
-        if (!sp) return sp.error();
-        if (fg.nodes[*sp].home != rn.rgnId) continue;
+        if (fg.nodes[nodeIdx.at(s)].home != rn.rgnId) continue;
         if (auto sl = stmtLoc.find(s); sl != stmtLoc.end() && sl->second.first == rn.rgnId && sl->second.second >= pos)
           return "v" + std::to_string(u) + " uses later stmt v" + std::to_string(s) + " in r" + std::to_string(rn.rgnId);
       }
@@ -175,15 +162,17 @@ std::optional<std::string> verifyFn(const FnGraph &fg, Phase ph, const UIRModule
         if (dominatesPos(*toP, rPos)) return "cyclic jump from r" + std::to_string(rn.rgnId) + " to join r" + std::to_string(tn.arg.b);
       } else if (tgt.kind != RegionKind::Loop || (!dominatesPos(*toP, rPos) && tgt.parent != rn.rgnId))
         return "invalid jump from r" + std::to_string(rn.rgnId) + " to r" + std::to_string(tn.arg.b);
-      if (auto e = collectSrcTys(tn.src, argTys)) return e;
-      if (auto e = collectSrcTys(tgt.params, parTys)) return e;
-      if (argTys != parTys) return "jump args mismatch from r" + std::to_string(rn.rgnId) + " to r" + std::to_string(tn.arg.b);
+      if (tn.src.size() != tgt.params.size())
+        return "jump args mismatch from r" + std::to_string(rn.rgnId) + " to r" + std::to_string(tn.arg.b);
+      for (size_t i = 0; i < tn.src.size(); ++i) {
+        auto pp = findNode(tgt.params[i]);
+        if (!pp) return pp.error();
+        if (fg.nodes[nodeIdx.at(tn.src[i])].ty != fg.nodes[*pp].ty)
+          return "jump args mismatch from r" + std::to_string(rn.rgnId) + " to r" + std::to_string(tn.arg.b);
+      }
     }
-    if (isFnRet[rPos] && tn.op == Op::Return && tn.src.size() == 1) {
-      auto rp = findNode(tn.src[0]);
-      if (!rp) return rp.error();
-      if (fg.nodes[*rp].ty != fg.retTy) return "type error at v" + std::to_string(tn.nodeId) + ": return type != fn retTy";
-    }
+    if (isFnRet[rPos] && tn.op == Op::Return && tn.src.size() == 1 && fg.nodes[nodeIdx.at(tn.src[0])].ty != fg.retTy)
+      return "type error at v" + std::to_string(tn.nodeId) + ": return type != fn retTy";
   }
   return std::nullopt;
 }

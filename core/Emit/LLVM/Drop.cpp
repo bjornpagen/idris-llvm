@@ -51,17 +51,13 @@ void LlvmEmitter::emitDropIfNonNull(llvm::Value *elem, const Ty &elTy) {
 void LlvmEmitter::emitDropOfTy(llvm::Value *val, const Ty &ty, DropKind dk) {
   if (!isManagedTy(ty) && ty.tag != TyTag::TReuseTok) return;
   if (dk == DropKind::Token || dk == DropKind::MaybeToken) {
-    builder.CreateCall(dk == DropKind::Token ? rtFreeToken() : declRt("idris_rt_free_maybe_token", voidTy, {ptrTy}), {val});
+    builder.CreateCall(dk == DropKind::Token ? rtFreeToken() : declFreeRt("idris_rt_free_maybe_token", {ptrTy}, false), {val});
     return;
   }
-  if (ty.tag == TyTag::TProd) {
-    forEachManagedProdField(val, ty, [&](llvm::Value *f, const Ty &ft) { emitDropOfTy(f, ft, dk); });
-    return;
-  }
+  if (ty.tag == TyTag::TProd) { forEachManagedProdField(val, ty, [&](llvm::Value *f, const Ty &ft) { emitDropOfTy(f, ft, dk); }); return; }
   if (ty.tag == TyTag::TBuilder) {
     llvm::Value *cell = builder.CreateExtractValue(val, {0u});
-    emitIfTrue(builder.CreateCall(declRt("idris_rt_last_maybe_cell", i1Ty, {ptrTy}), {cell}),
-               "drop.bld", [&] { builder.CreateCall(rtFreeToken(), {cell}); });
+    emitIfTrue(builder.CreateCall(declRt("idris_rt_last_maybe_cell", i1Ty, {ptrTy}), {cell}), "drop.bld", [&] { builder.CreateCall(rtFreeToken(), {cell}); });
     return;
   }
   if (dk == DropKind::Unshare) {
@@ -69,10 +65,7 @@ void LlvmEmitter::emitDropOfTy(llvm::Value *val, const Ty &ty, DropKind dk) {
     if (!si || si->maxCellBytes > 0u) emitOnSumHeap(val, si, "unsh", [&] { emitUnshareFast(val); });
     return;
   }
-  if (ty.tag == TyTag::TBig) {
-    emitIfTrue(emitLastBigFast(val), "drop.big", [&] { builder.CreateCall(rtFreeToken(), {builder.CreateIntToPtr(val, ptrTy)}); });
-    return;
-  }
+  if (ty.tag == TyTag::TBig) { emitIfTrue(emitLastBigFast(val), "drop.big", [&] { builder.CreateCall(rtFreeToken(), {builder.CreateIntToPtr(val, ptrTy)}); }); return; }
   if (ty.tag == TyTag::TSum) {
     const SumLayoutInfo *si = layouts.findSum(ty.meta);
     if (!si || si->maxCellBytes == 0u) return;
@@ -80,13 +73,11 @@ void LlvmEmitter::emitDropOfTy(llvm::Value *val, const Ty &ty, DropKind dk) {
       emitIfTrue(emitLastCellFast(val), "drop.sum", [&] {
         if (sumNeedsReleaseHelper(*si)) { builder.CreateCall(ensureSumReleaseHelper(*si), {val}); return; }
         uint32_t uniformSz = 0u;
-        for (const CtorLayout &cl : si->ctors) {
-          if (cl.isAtom) continue;
+        for (const CtorLayout &cl : si->ctors) if (!cl.isAtom) {
           if (uniformSz == 0u) uniformSz = cl.totalBytes;
           else if (uniformSz != cl.totalBytes) { uniformSz = 0u; break; }
         }
-        if (uniformSz > 0u) emitFreeSized(val, uniformSz);
-        else builder.CreateCall(rtFreeToken(), {val});
+        if (uniformSz > 0u) emitFreeSized(val, uniformSz); else builder.CreateCall(rtFreeToken(), {val});
       });
     });
     return;
@@ -94,26 +85,19 @@ void LlvmEmitter::emitDropOfTy(llvm::Value *val, const Ty &ty, DropKind dk) {
   emitIfTrue(emitLastMaybeCellFast(val), "drop.cell", [&] {
     if (ty.tag == TyTag::TMemo) { emitCallMemoDrop(val); return; }
     if (ty.tag == TyTag::TIORef && !ty.elems.empty() && isManagedTy(ty.elems[0])) {
-      emitDropIfNonNull(loadAt(lowerTy(ty.elems[0]), val, 8u), ty.elems[0]);
-      emitFreeSized(val, 8ULL + layouts.tySize(ty.elems[0]));
-      return;
+      emitDropIfNonNull(loadAt(lowerTy(ty.elems[0]), val, 8u, std::max<uint32_t>(layouts.tyAlign(ty.elems[0]), 1u)), ty.elems[0]);
+      emitFreeSized(val, 8ULL + layouts.tySize(ty.elems[0])); return;
     }
     if (isObjectArrayTy(ty)) {
-      const Ty &elTy = ty.elems[0];
-      const uint32_t eb = std::max<uint32_t>(layouts.tySize(elTy), 1u);
-      llvm::Value *len = loadAt(i64Ty, val, 8u);
-      llvm::BasicBlock *preBB = builder.GetInsertBlock(), *condBB = mkBB("drop.oarr.cond"),
-                       *bodyBB = mkBB("drop.oarr.body"), *doneBB = mkBB("drop.oarr.done");
-      builder.CreateBr(condBB);
-      builder.SetInsertPoint(condBB);
-      llvm::PHINode *iv = builder.CreatePHI(i64Ty, 2, "drop.oarr.i");
-      iv->addIncoming(ci64(0u), preBB);
-      builder.CreateCondBr(builder.CreateICmpSLT(iv, len), bodyBB, doneBB);
-      builder.SetInsertPoint(bodyBB);
-      emitDropIfNonNull(builder.CreateLoad(lowerTy(elTy), emitElemPtr(val, iv, eb, 16ULL)), elTy);
+      const Ty &elTy = ty.elems[0]; const uint32_t eb = std::max<uint32_t>(layouts.tySize(elTy), 1u), al = std::max<uint32_t>(layouts.tyAlign(elTy), 1u);
+      llvm::Value *len = loadAt(i64Ty, val, 8u, 8u);
+      llvm::BasicBlock *preBB = builder.GetInsertBlock(), *condBB = mkBB("drop.oarr.cond"), *bodyBB = mkBB("drop.oarr.body"), *doneBB = mkBB("drop.oarr.done");
+      builder.CreateBr(condBB); builder.SetInsertPoint(condBB);
+      llvm::PHINode *iv = builder.CreatePHI(i64Ty, 2, "drop.oarr.i"); iv->addIncoming(ci64(0u), preBB);
+      builder.CreateCondBr(builder.CreateICmpSLT(iv, len), bodyBB, doneBB); builder.SetInsertPoint(bodyBB);
+      emitDropIfNonNull(loadAt(lowerTy(elTy), emitElemPtr(val, iv, eb, 16ULL), 0u, al), elTy);
       iv->addIncoming(builder.CreateAdd(iv, ci64(1u), "", true, true), builder.GetInsertBlock());
-      builder.CreateBr(condBB);
-      builder.SetInsertPoint(doneBB);
+      builder.CreateBr(condBB); builder.SetInsertPoint(doneBB);
     }
     builder.CreateCall(rtFreeToken(), {val});
   });
@@ -122,6 +106,7 @@ void LlvmEmitter::emitDropOfTy(llvm::Value *val, const Ty &ty, DropKind dk) {
 llvm::Function *LlvmEmitter::ensureSumReleaseChildrenHelper(const SumLayoutInfo &sumInfo) {
   if (auto it = sumReleaseChildHelpers.find(sumInfo.sumId); it != sumReleaseChildHelpers.end()) return it->second;
   llvm::Function *helper = createHelperFn(voidTy, {ptrTy}, "__idris_release_children_sum_" + std::to_string(sumInfo.sumId), true, true);
+  setCellArgAttrs(*helper, 0u, 8u);
   sumReleaseChildHelpers[sumInfo.sumId] = helper;
   emitHelperBody(helper, [&] {
     llvm::BasicBlock *exitBB = mkBB("exit", helper);
@@ -139,6 +124,7 @@ llvm::Function *LlvmEmitter::ensureSumReleaseHelper(const SumLayoutInfo &sumInfo
   if (auto it = sumReleaseHelpers.find(sumInfo.sumId); it != sumReleaseHelpers.end()) return it->second;
   ensureSumSccsComputed();
   llvm::Function *helper = createHelperFn(voidTy, {ptrTy}, "__idris_release_sum_" + std::to_string(sumInfo.sumId), true, true);
+  setCellArgAttrs(*helper, 0u, 8u);
   sumReleaseHelpers[sumInfo.sumId] = helper;
   if (sumSccGroup.contains(sumInfo.sumId)) {
     llvm::Function *stepFn = ensureSumSccStepHelper(sumInfo.sumId);

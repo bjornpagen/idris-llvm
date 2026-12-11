@@ -63,66 +63,51 @@ void initializeLlvmTargetsOnce() {
 class StackSizeHandler final : public llvm::DiagnosticHandler {
 public:
   bool handleDiagnostics(const llvm::DiagnosticInfo &di) override {
-    if (const auto *sz = llvm::dyn_cast<llvm::DiagnosticInfoStackSize>(&di)) {
-      uint64_t bytes = sz->getStackSize();
-      frameByFn[sz->getFunction().getName().str()] = bytes;
-      maxFrame = std::max(maxFrame, bytes);
-      return true;
-    }
-    return false;
+    const auto *sz = llvm::dyn_cast<llvm::DiagnosticInfoStackSize>(&di);
+    if (!sz) return false;
+    uint64_t bytes = sz->getStackSize();
+    frameByFn[sz->getFunction().getName().str()] = bytes;
+    maxFrame = std::max(maxFrame, bytes);
+    return true;
   }
   std::unordered_map<std::string, uint64_t> frameByFn;
   uint64_t maxFrame = 0;
 };
 
-template <class T>
-std::optional<T> takeOrConsume(llvm::Expected<T> &&e) {
+template <class T> std::optional<T> takeOrConsume(llvm::Expected<T> &&e) {
   if (e) return std::move(*e);
-  llvm::consumeError(e.takeError());
-  return std::nullopt;
+  llvm::consumeError(e.takeError()); return std::nullopt;
 }
-
-bool inList(llvm::StringRef s, std::initializer_list<llvm::StringRef> xs) {
-  return std::find(xs.begin(), xs.end(), s) != xs.end();
-}
-
+bool inList(llvm::StringRef s, std::initializer_list<llvm::StringRef> xs) { return std::find(xs.begin(), xs.end(), s) != xs.end(); }
 Result<void> verifyLlvmModule(const llvm::Module &m, const char *stage) {
   std::string msg; llvm::raw_string_ostream os(msg);
   if (llvm::verifyModule(m, &os)) return std::unexpected(std::string("LLVM IR verification failed (") + stage + "): " + msg);
   return {};
 }
-
 std::string resolveTripleStr(const LlvmEmitOptions &opts, bool allowNvptx) {
   if (allowNvptx && opts.emitNvptxIr) return "nvptx64-nvidia-cuda";
   return !opts.target.triple.empty() ? std::string(opts.target.triple) : llvm::sys::getDefaultTargetTriple();
 }
-
-std::unique_ptr<llvm::TargetMachine> makeTargetMachine(const llvm::Triple &triple, std::string_view cpu,
-                                                       std::string_view feat, bool opt,
-                                                       bool fnDataSections, std::string &targetErr) {
+std::unique_ptr<llvm::TargetMachine> makeTargetMachine(const llvm::Triple &triple, std::string_view cpu, std::string_view feat,
+                                                       bool opt, bool fnDataSections, std::string &targetErr) {
   const llvm::Target *t = llvm::TargetRegistry::lookupTarget(triple, targetErr);
   if (!t) return nullptr;
-  llvm::TargetOptions topts;
-  topts.FunctionSections = topts.DataSections = fnDataSections;
+  llvm::TargetOptions topts; topts.FunctionSections = topts.DataSections = fnDataSections;
   return std::unique_ptr<llvm::TargetMachine>(t->createTargetMachine(
       triple, cpu, feat, topts, llvm::Reloc::PIC_, std::nullopt,
       opt ? llvm::CodeGenOptLevel::Aggressive : llvm::CodeGenOptLevel::Default));
 }
-
-Result<llvm::SmallVector<char, 0>> emitCodeBuffer(llvm::TargetMachine &tm, llvm::Module &m,
-                                                  llvm::CodeGenFileType ft, const std::string &label) {
+Result<llvm::SmallVector<char, 0>> emitCodeBuffer(llvm::TargetMachine &tm, llvm::Module &m, llvm::CodeGenFileType ft, const std::string &label) {
   llvm::SmallVector<char, 0> buf; llvm::raw_svector_ostream os(buf); llvm::legacy::PassManager pm;
   if (tm.addPassesToEmitFile(pm, os, nullptr, ft)) return std::unexpected("TargetMachine cannot emit code for " + label);
   pm.run(m); return buf;
 }
 
-uint64_t computeMaxStackBytes(const llvm::Module &llvmMod,
-                              const std::unordered_map<std::string, uint64_t> &frames,
+uint64_t computeMaxStackBytes(const llvm::Module &llvmMod, const std::unordered_map<std::string, uint64_t> &frames,
                               uint64_t redZoneBytes, bool hasFrameStackCycle) {
   std::vector<const llvm::Function *> fns;
   std::unordered_map<const llvm::Function *, size_t> fnIndex;
-  for (const llvm::Function &fn : llvmMod)
-    if (!fn.isDeclaration()) { fnIndex[&fn] = fns.size(); fns.push_back(&fn); }
+  for (const llvm::Function &fn : llvmMod) if (!fn.isDeclaration()) { fnIndex[&fn] = fns.size(); fns.push_back(&fn); }
   const size_t n = fns.size();
   std::vector<uint64_t> selfFrame(n, 0);
   std::vector<std::vector<std::pair<size_t, bool>>> edges(n);
@@ -137,19 +122,17 @@ uint64_t computeMaxStackBytes(const llvm::Module &llvmMod,
   }
   bool hasNonTailCycle = hasFrameStackCycle;
   if (!hasNonTailCycle && n > 0) {
-    std::vector<uint8_t> color(n, 0u);
-    std::vector<std::pair<size_t, size_t>> dfs;
+    std::vector<uint8_t> color(n, 0u); std::vector<std::pair<size_t, size_t>> dfs;
     for (size_t start = 0; start < n && !hasNonTailCycle; ++start) {
       if (color[start] != 0u) continue;
       color[start] = 1u; dfs.push_back({start, 0u});
-      while (!dfs.empty() && !hasNonTailCycle) {
+      while (!dfs.empty() && !hasNonTailCycle)
         if (auto &[u, ei] = dfs.back(); ei < edges[u].size()) {
           const auto [callee, isMustTail] = edges[u][ei++];
           if (isMustTail) continue;
           if (color[callee] == 1u) { hasNonTailCycle = true; break; }
           if (color[callee] == 0u) { color[callee] = 1u; dfs.push_back({callee, 0u}); }
         } else { color[u] = 2u; dfs.pop_back(); }
-      }
     }
   }
   if (hasNonTailCycle) return 8ULL * 1024ULL * 1024ULL;
@@ -158,9 +141,7 @@ uint64_t computeMaxStackBytes(const llvm::Module &llvmMod,
     bool changed = false;
     for (size_t i = 0; i < n; ++i)
       for (auto [callee, isMustTail] : edges[i])
-        if (uint64_t cand = isMustTail ? depth[callee] : (selfFrame[i] + depth[callee]); cand > depth[i]) {
-          depth[i] = cand; changed = true;
-        }
+        if (uint64_t cand = isMustTail ? depth[callee] : (selfFrame[i] + depth[callee]); cand > depth[i]) { depth[i] = cand; changed = true; }
     if (!changed) break;
   }
   return (depth.empty() ? 0ULL : *std::max_element(depth.begin(), depth.end())) + redZoneBytes;
@@ -205,16 +186,12 @@ bool linkRuntimeBitcode(llvm::Module &dst, const std::string &archivePath, bool 
 
   std::vector<std::pair<llvm::StringRef, llvm::MemoryBufferRef>> members;
   llvm::Error err = llvm::Error::success();
-  for (const auto &child : (*arch)->children(err)) {
-    auto name = takeOrConsume(child.getName());
-    if (!name || !wantMember(*name)) continue;
-    if (auto objBuf = takeOrConsume(child.getMemoryBufferRef())) members.emplace_back(*name, *objBuf);
-  }
+  for (const auto &child : (*arch)->children(err))
+    if (auto name = takeOrConsume(child.getName()); name && wantMember(*name))
+      if (auto objBuf = takeOrConsume(child.getMemoryBufferRef())) members.emplace_back(*name, *objBuf);
   llvm::consumeError(std::move(err));
-  // Post-O3: link Counting.cpp.o before Cells.cpp.o so dst declares and uses
-  // idris_rt_free_cell_sized before Cells.cpp.o supplies its body.
-  if (postO3)
-    std::stable_partition(members.begin(), members.end(), [](const auto &p) { return p.first == "Counting.cpp.o"; });
+  // Post-O3: link Counting.cpp.o before Cells.cpp.o so dst declares and uses idris_rt_free_cell_sized first.
+  if (postO3) std::stable_partition(members.begin(), members.end(), [](const auto &p) { return p.first == "Counting.cpp.o"; });
 
   bool linkedAny = false;
   for (const auto &[memberName, objBuf] : members) {
@@ -231,8 +208,7 @@ bool linkRuntimeBitcode(llvm::Module &dst, const std::string &archivePath, bool 
     llvm::Triple rtTriple(rtMod->getTargetTriple());
     if (rtTriple.getArch() != dstTriple.getArch() || rtTriple.getOS() != dstTriple.getOS()) continue;
     llvm::StripDebugInfo(*rtMod);
-    for (const char *uName : {"llvm.used", "llvm.compiler.used"})
-      if (auto *u = rtMod->getNamedGlobal(uName)) u->eraseFromParent();
+    for (const char *uName : {"llvm.used", "llvm.compiler.used"}) if (auto *u = rtMod->getNamedGlobal(uName)) u->eraseFromParent();
     rtMod->setTargetTriple(dst.getTargetTriple()); rtMod->setDataLayout(dst.getDataLayout());
     if (!dstUsesAny(memberName, *rtMod)) continue;
 
@@ -255,16 +231,17 @@ bool linkRuntimeBitcode(llvm::Module &dst, const std::string &archivePath, bool 
       if (isEligibleFn(memberName, f)) {
         if (!isWholeMember) { f.setLinkage(llvm::GlobalValue::AvailableExternallyLinkage); f.setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass); }
         stripInlineIncompatibleAttrs(f); linkedNames.push_back(f.getName().str());
-      } else if (isWholeMember) {
-        f.removeFnAttr("target-cpu"); f.removeFnAttr("target-features");
-      } else {
-        f.deleteBody(); f.setLinkage(llvm::GlobalValue::ExternalLinkage); f.setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::None);
-      }
+      } else if (isWholeMember) { f.removeFnAttr("target-cpu"); f.removeFnAttr("target-features"); }
+      else { f.deleteBody(); f.setLinkage(llvm::GlobalValue::ExternalLinkage); f.setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::None); }
     }
-    if (llvm::Linker::linkModules(dst, std::move(rtMod))) continue;
-    if (isWholeMember)
+    if (postO3)
       for (const std::string &fnName : linkedNames)
-        if (llvm::Function *f = dst.getFunction(fnName)) f->setLinkage(llvm::GlobalValue::InternalLinkage);
+        if (llvm::Function *df = dst.getFunction(fnName); df && df->isDeclaration()) {
+          df->removeFnAttr(llvm::Attribute::AllocKind); df->removeFnAttr(llvm::Attribute::AllocSize); df->removeFnAttr("alloc-family");
+          if (df->arg_size() > 0u) df->removeParamAttr(0u, llvm::Attribute::AllocatedPointer);
+        }
+    if (llvm::Linker::linkModules(dst, std::move(rtMod))) continue;
+    if (isWholeMember) for (const std::string &fnName : linkedNames) if (llvm::Function *f = dst.getFunction(fnName)) f->setLinkage(llvm::GlobalValue::InternalLinkage);
     linkedAny = true;
   }
   return linkedAny;
@@ -283,6 +260,7 @@ Result<LlvmEmitResult> emitLLVM(const UIRModule &mod, const LayoutTable &layouts
   std::string tripleStr = resolveTripleStr(opts, true), targetErr;
   llvm::Triple triple(tripleStr);
   llvmMod.setTargetTriple(triple);
+  if (!opts.emitNvptxIr) { llvmMod.setPICLevel(llvm::PICLevel::BigPIC); llvmMod.setPIELevel(llvm::PIELevel::Large); }
 
   auto tm = makeTargetMachine(triple, opts.emitNvptxIr ? std::string_view("sm_86") : opts.target.cpu,
                               opts.emitNvptxIr ? std::string_view("+ptx80") : opts.target.features,
@@ -320,7 +298,7 @@ Result<LlvmEmitResult> emitLLVM(const UIRModule &mod, const LayoutTable &layouts
   LlvmEmitResult out;
   if (opts.emitIr) { llvm::raw_string_ostream irOs(out.llvmIr); llvmMod.print(irOs, nullptr); }
   if (opts.emitAsm) {
-    std::unique_ptr<llvm::Module> asmMod = opts.emitObject ? llvm::CloneModule(llvmMod) : nullptr;
+    auto asmMod = opts.emitObject ? llvm::CloneModule(llvmMod) : nullptr;
     auto buf = emitCodeBuffer(*tm, asmMod ? *asmMod : llvmMod, llvm::CodeGenFileType::AssemblyFile, tripleStr);
     if (!buf) return std::unexpected(buf.error());
     out.asmText.assign(buf->data(), buf->size());
@@ -328,10 +306,8 @@ Result<LlvmEmitResult> emitLLVM(const UIRModule &mod, const LayoutTable &layouts
   if (opts.emitObject) {
     auto buf = emitCodeBuffer(*tm, llvmMod, llvm::CodeGenFileType::ObjectFile, tripleStr);
     if (!buf) return std::unexpected(buf.error());
-    out.objectBytes.resize(buf->size());
-    if (!buf->empty()) std::memcpy(out.objectBytes.data(), buf->data(), buf->size());
+    out.objectBytes.assign(reinterpret_cast<const uint8_t *>(buf->data()), reinterpret_cast<const uint8_t *>(buf->data() + buf->size()));
   }
-
   const bool hasFrameStackCycle = std::any_of(mod.fns.begin(), mod.fns.end(), [](const FnGraph &fg) {
     return std::any_of(fg.nodes.begin(), fg.nodes.end(), [](const UOpNode &nd) { return (nd.flags & NF_FRAME_STACK) != 0u; });
   });
@@ -345,57 +321,42 @@ Result<void> linkExecutable(std::string_view objPath, std::string_view outExePat
   initializeLlvmTargetsOnce();
   if (opts.clangPath.empty() || opts.runtimeArchivePath.empty())
     return std::unexpected("linkExecutable: clangPath and runtimeArchivePath are required");
-
   std::string tripleStr = resolveTripleStr(opts, false), targetErr;
   llvm::Triple triple(tripleStr);
   auto tm = makeTargetMachine(triple, opts.target.cpu, opts.target.features, false, false, targetErr);
   if (!tm) return std::unexpected("linkExecutable: target machine failed: " + targetErr);
-
   std::string builtObjPath = std::string(objPath) + ".built.o";
   {
-    llvm::LLVMContext ctx;
-    llvm::Module builtMod("idris_rt_program_built", ctx);
+    llvm::LLVMContext ctx; llvm::Module builtMod("idris_rt_program_built", ctx);
     builtMod.setTargetTriple(triple); builtMod.setDataLayout(tm->createDataLayout());
-
+    builtMod.setPICLevel(llvm::PICLevel::BigPIC); builtMod.setPIELevel(llvm::PIELevel::Large);
     llvm::Type *i8Ty = llvm::Type::getInt8Ty(ctx), *i64Ty = llvm::Type::getInt64Ty(ctx);
-    llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(ctx);
     std::string progName = opts.programName.empty() ? std::string("a.out") : opts.programName;
     llvm::Constant *nameArr = llvm::ConstantDataArray::getRaw(progName, progName.size(), i8Ty);
-    auto *nameGv = new llvm::GlobalVariable(builtMod, nameArr->getType(), true,
-                                            llvm::GlobalValue::PrivateLinkage, nameArr, "__idris_prog_name");
+    auto *nameGv = new llvm::GlobalVariable(builtMod, nameArr->getType(), true, llvm::GlobalValue::PrivateLinkage, nameArr, "__idris_prog_name");
     nameGv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-
     uint64_t stackBytes = std::max<uint64_t>(maxStackBytes + opts.target.redZoneBytes + 65536ULL, 65536ULL);
-    uint64_t frameBytes = std::max<uint64_t>(maxFrameBytes, 4096ULL);
-    llvm::StructType *builtTy = llvm::StructType::get(ctx, {i64Ty, i64Ty, i64Ty, ptrTy, i64Ty});
+    llvm::StructType *builtTy = llvm::StructType::get(ctx, {i64Ty, i64Ty, i64Ty, llvm::PointerType::getUnqual(ctx), i64Ty});
     llvm::Constant *init = llvm::ConstantStruct::get(
-        builtTy, {llvm::ConstantInt::get(i64Ty, stackBytes), llvm::ConstantInt::get(i64Ty, frameBytes),
+        builtTy, {llvm::ConstantInt::get(i64Ty, stackBytes), llvm::ConstantInt::get(i64Ty, std::max<uint64_t>(maxFrameBytes, 4096ULL)),
                   llvm::ConstantInt::get(i64Ty, 65536ULL), nameGv, llvm::ConstantInt::get(i64Ty, progName.size())});
-    (new llvm::GlobalVariable(builtMod, builtTy, true, llvm::GlobalValue::ExternalLinkage, init,
-                              "idris_rt_program_built"))->setAlignment(llvm::Align(8));
-
+    (new llvm::GlobalVariable(builtMod, builtTy, true, llvm::GlobalValue::ExternalLinkage, init, "idris_rt_program_built"))->setAlignment(llvm::Align(8));
     auto buf = emitCodeBuffer(*tm, builtMod, llvm::CodeGenFileType::ObjectFile, builtObjPath);
     if (!buf) return std::unexpected("linkExecutable: " + buf.error());
-    std::error_code ec;
-    llvm::raw_fd_ostream outStream(builtObjPath, ec, llvm::sys::fs::OF_None);
+    std::error_code ec; llvm::raw_fd_ostream outStream(builtObjPath, ec, llvm::sys::fs::OF_None);
     if (ec) return std::unexpected("linkExecutable: cannot write " + builtObjPath + ": " + ec.message());
     outStream.write(buf->data(), buf->size()); outStream.flush();
   }
-
-  std::vector<std::string> args = {opts.clangPath, "--target=" + tripleStr, "-fuse-ld=lld",
-                                   std::string(objPath), builtObjPath, opts.runtimeArchivePath};
+  std::vector<std::string> args = {opts.clangPath, "--target=" + tripleStr, "-fuse-ld=lld", std::string(objPath), builtObjPath, opts.runtimeArchivePath};
   if (!opts.gmpArchivePath.empty()) args.push_back(opts.gmpArchivePath);
   args.push_back(opts.target.isDarwin ? "-Wl,-dead_strip" : "-Wl,--gc-sections");
   args.push_back("-o"); args.emplace_back(outExePath);
-
   std::vector<llvm::StringRef> argv(args.begin(), args.end());
-  std::string execErr;
-  bool execFailed = false;
+  std::string execErr; bool execFailed = false;
   int rc = llvm::sys::ExecuteAndWait(opts.clangPath, argv, std::nullopt, {}, 0, 0, &execErr, &execFailed);
   llvm::sys::fs::remove(builtObjPath);
   if (execFailed || rc != 0)
-    return std::unexpected("linkExecutable: linker failed (status " + std::to_string(rc) + ")" +
-                           (execErr.empty() ? "" : ": " + execErr));
+    return std::unexpected("linkExecutable: linker failed (status " + std::to_string(rc) + ")" + (execErr.empty() ? "" : ": " + execErr));
   return {};
 }
 

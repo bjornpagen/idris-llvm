@@ -16,9 +16,7 @@ bool isInlineSubRegionKind(RegionKind rk) {
          rk == RegionKind::ArrayBody || rk == RegionKind::Lambda || rk == RegionKind::Memo;
 }
 
-std::string formatCrashLoc(const Loc &loc) {
-  return loc.file.empty() ? "" : loc.file + ":" + std::to_string(loc.line) + ":" + std::to_string(loc.col) + ": ";
-}
+std::string formatCrashLoc(const Loc &loc) { return loc.file.empty() ? "" : loc.file + ":" + std::to_string(loc.line) + ":" + std::to_string(loc.col) + ": "; }
 
 std::string demangleCrashFnName(std::string_view fnName) {
   if (!fnName.starts_with("idr_")) return std::string(fnName);
@@ -61,8 +59,7 @@ Result<llvm::Value *> materializeVal(LlvmEmitter &e, LlvmEmitter::FnState &fs, U
 }
 
 Result<llvm::Value *> emitGuard(LlvmEmitter &e, LlvmEmitter::FnState &fs, const UOpNode &nd, llvm::ArrayRef<llvm::Value *> srcs) {
-  auto &b = e.builder;
-  llvm::Value *kTrue = llvm::ConstantInt::getTrue(e.ctx);
+  auto &b = e.builder; llvm::Value *kTrue = llvm::ConstantInt::getTrue(e.ctx);
   llvm::Value *cond = [&]() -> llvm::Value * {
     switch (static_cast<GuardKind>(nd.arg.sub)) {
     case GuardKind::NonZero: return b.CreateICmpNE(srcs[0], llvm::ConstantInt::get(srcs[0]->getType(), 0u));
@@ -73,28 +70,18 @@ Result<llvm::Value *> emitGuard(LlvmEmitter &e, LlvmEmitter::FnState &fs, const 
                          b.CreateAnd(b.CreateICmpSLE(srcs[0], srcs[2]), b.CreateICmpSLE(srcs[1], b.CreateSub(srcs[2], srcs[0]))));
     }
     case GuardKind::NonEmpty: return b.CreateICmpNE(b.CreateCall(e.rtStrBytesLen(), {srcs[0]}), e.ci64(0u));
-    case GuardKind::Finite: {
-      llvm::Value *inf = e.ci64(0x7FF0000000000000ULL);
-      return b.CreateICmpNE(b.CreateAnd(b.CreateBitCast(srcs[0], e.i64Ty), inf), inf);
-    }
-    case GuardKind::FitsByte:
-      return (srcs[0]->getType()->getIntegerBitWidth() <= 8u)
-                 ? kTrue : b.CreateICmpULT(srcs[0], llvm::ConstantInt::get(srcs[0]->getType(), 256u));
+    case GuardKind::Finite: { llvm::Value *inf = e.ci64(0x7FF0000000000000ULL); return b.CreateICmpNE(b.CreateAnd(b.CreateBitCast(srcs[0], e.i64Ty), inf), inf); }
+    case GuardKind::FitsByte: return srcs[0]->getType()->getIntegerBitWidth() <= 8u ? kTrue : b.CreateICmpULT(srcs[0], llvm::ConstantInt::get(srcs[0]->getType(), 256u));
     case GuardKind::HoldsString:
-      return (srcs[0]->getType() == e.i64Ty)
-                 ? static_cast<llvm::Value *>(b.CreateCall(
-                       e.declRt("idris_rt_handle_holds_string", e.i1Ty, {e.i64Ty}, llvm::MemoryEffects::readOnly()), {srcs[0]})) : kTrue;
+      return srcs[0]->getType() == e.i64Ty ? static_cast<llvm::Value *>(b.CreateCall(e.declRt("idris_rt_handle_holds_string", e.i1Ty, {e.i64Ty}, llvm::MemoryEffects::readOnly()), {srcs[0]})) : kTrue;
     case GuardKind::DistinctBuf: return b.CreateICmpNE(srcs[0], srcs[1]);
     }
     return kTrue;
   }();
   llvm::BasicBlock *failBB = e.mkBB("guard.fail", fs.llvmFn), *okBB = e.mkBB("guard.ok", fs.llvmFn);
-  b.CreateCondBr(cond, okBB, failBB);
-  b.SetInsertPoint(failBB);
+  b.CreateCondBr(cond, okBB, failBB); b.SetInsertPoint(failBB);
   e.emitCrashCall(fs, static_cast<CrashCause>(nd.arg.sub2), nd.arg.loc, srcs);
-  b.CreateUnreachable();
-  b.SetInsertPoint(okBB);
-  return srcs[0];
+  b.CreateUnreachable(); b.SetInsertPoint(okBB); return srcs[0];
 }
 
 Result<void> emitNode(LlvmEmitter &e, LlvmEmitter::FnState &fs, UOpId uid, ReturnMode retMode,
@@ -258,7 +245,7 @@ Result<size_t> tryEmitFusedUnpack(LlvmEmitter &e, LlvmEmitter::FnState &fs, cons
       } else if (cnt == 0u) {
         if (slot.ty.tag == TyTag::TSum)
           if (const SumLayoutInfo *fsi = e.layouts.findSum(slot.ty.meta); fsi && fsi->maxCellBytes == 0u) continue;
-        e.emitDropOfTy(e.loadAt(e.lowerTy(slot.ty), xVal, slot.byteOffset, std::max<uint32_t>(slot.align, 1u)), slot.ty, DropKind::Full);
+        e.emitDropOfTy(e.decorateLoad(e.loadAt(e.lowerTy(slot.ty), xVal, slot.byteOffset, std::max<uint32_t>(slot.align, 1u)), slot.ty, true), slot.ty, DropKind::Full);
       }
     }
     if (!isReset) e.emitFreeSized(xVal, cl->totalBytes);
@@ -291,23 +278,15 @@ Result<void> LlvmEmitter::emitFunction(const FnGraph &fg, llvm::Function *llvmFn
   fs.nodeById.assign(nCap, nullptr); fs.vals.assign(nCap, nullptr); fs.isStmtNode.assign(nCap, 0u);
   fs.rgnById.assign(fg.regions.empty() ? 0 : static_cast<size_t>(maxRgnId) + 1, nullptr);
   for (const UOpNode &nd : fg.nodes) fs.nodeById[nd.nodeId] = &nd;
-  for (const RegionNode &rn : fg.regions) {
-    fs.rgnById[rn.rgnId] = &rn;
-    for (UOpId s : rn.stmts) if (s < fs.isStmtNode.size()) fs.isStmtNode[s] = 1u;
-  }
-  for (const UOpNode &nd : fg.nodes)
-    if (opRole(nd.op) == OpRole::RolePure && !fs.isStmtNode[nd.nodeId]) fs.pureByRegion[nd.home].push_back(nd.nodeId);
+  for (const RegionNode &rn : fg.regions) { fs.rgnById[rn.rgnId] = &rn; for (UOpId s : rn.stmts) if (s < fs.isStmtNode.size()) fs.isStmtNode[s] = 1u; }
+  for (const UOpNode &nd : fg.nodes) if (opRole(nd.op) == OpRole::RolePure && !fs.isStmtNode[nd.nodeId]) fs.pureByRegion[nd.home].push_back(nd.nodeId);
   if (auto res = lowerRegionTree(fs, fg.root, ReturnMode::FnReturn, nullptr, nullptr); !res) return res;
-
   for (bool pruned = true; pruned;) {
-    pruned = false;
-    llvm::SmallVector<llvm::BasicBlock *, 8> dead;
-    for (llvm::BasicBlock &bb : *llvmFn)
-      if (&bb != &llvmFn->getEntryBlock() && llvm::pred_empty(&bb)) dead.push_back(&bb);
+    pruned = false; llvm::SmallVector<llvm::BasicBlock *, 8> dead;
+    for (llvm::BasicBlock &bb : *llvmFn) if (&bb != &llvmFn->getEntryBlock() && llvm::pred_empty(&bb)) dead.push_back(&bb);
     for (llvm::BasicBlock *bb : dead) {
       for (llvm::BasicBlock *succ : llvm::successors(bb)) succ->removePredecessor(bb);
-      for (llvm::Instruction &inst : *bb)
-        if (!inst.use_empty()) inst.replaceAllUsesWith(llvm::PoisonValue::get(inst.getType()));
+      for (llvm::Instruction &inst : *bb) if (!inst.use_empty()) inst.replaceAllUsesWith(llvm::PoisonValue::get(inst.getType()));
       bb->dropAllReferences();
     }
     for (llvm::BasicBlock *bb : dead) { bb->eraseFromParent(); pruned = true; }
@@ -317,34 +296,25 @@ Result<void> LlvmEmitter::emitFunction(const FnGraph &fg, llvm::Function *llvmFn
 
 Result<void> LlvmEmitter::lowerRegionTree(FnState &fs, RegionId treeRoot, ReturnMode retMode,
                                           llvm::BasicBlock *inlineExitBB, llvm::PHINode *inlineExitPhi) {
-  if (treeRoot >= fs.rgnById.size() || !fs.rgnById[treeRoot])
-    return std::unexpected("missing region r" + std::to_string(treeRoot));
+  if (treeRoot >= fs.rgnById.size() || !fs.rgnById[treeRoot]) return std::unexpected("missing region r" + std::to_string(treeRoot));
   std::unordered_map<RegionId, std::vector<RegionId>> children;
-  for (const RegionNode &rn : fs.fg->regions)
-    if (rn.parent && !isInlineSubRegionKind(rn.kind)) children[*rn.parent].push_back(rn.rgnId);
+  for (const RegionNode &rn : fs.fg->regions) if (rn.parent && !isInlineSubRegionKind(rn.kind)) children[*rn.parent].push_back(rn.rgnId);
   std::vector<RegionId> order{treeRoot};
-  for (size_t i = 0; i < order.size(); ++i)
-    for (RegionId ch : children[order[i]]) order.push_back(ch);
-
+  for (size_t i = 0; i < order.size(); ++i) for (RegionId ch : children[order[i]]) order.push_back(ch);
   for (RegionId rid : order) {
     const RegionNode *rn = fs.rgnById[rid];
     const bool isInlineRoot = (rid == treeRoot && retMode == ReturnMode::InlineExit);
-    llvm::BasicBlock *bb = (isInlineRoot && fs.rgnEntryBB.contains(rid))
-                               ? fs.rgnEntryBB[rid] : mkBB("r" + std::to_string(rid), fs.llvmFn);
+    llvm::BasicBlock *bb = (isInlineRoot && fs.rgnEntryBB.contains(rid)) ? fs.rgnEntryBB[rid] : mkBB("r" + std::to_string(rid), fs.llvmFn);
     fs.rgnEntryBB[rid] = bb;
     if (rid == fs.fg->root && retMode == ReturnMode::FnReturn) {
-      for (size_t i = 0; i < rn->params.size() && i < fs.llvmFn->arg_size(); ++i)
-        fs.vals[rn->params[i]] = fs.llvmFn->getArg(static_cast<unsigned>(i));
+      for (size_t i = 0; i < rn->params.size() && i < fs.llvmFn->arg_size(); ++i) fs.vals[rn->params[i]] = fs.llvmFn->getArg(static_cast<unsigned>(i));
     } else if (!isInlineRoot) {
-      builder.SetInsertPoint(bb);
-      auto &phis = fs.rgnPhis[rid]; phis.reserve(rn->params.size());
-      for (UOpId pid : rn->params)
-        phis.push_back(static_cast<llvm::PHINode *>(fs.vals[pid] = builder.CreatePHI(lowerTy(fs.nodeById[pid]->ty), 2, "v" + std::to_string(pid))));
+      builder.SetInsertPoint(bb); auto &phis = fs.rgnPhis[rid]; phis.reserve(rn->params.size());
+      for (UOpId pid : rn->params) phis.push_back(static_cast<llvm::PHINode *>(fs.vals[pid] = builder.CreatePHI(lowerTy(fs.nodeById[pid]->ty), 2, "v" + std::to_string(pid))));
     }
   }
   for (RegionId rid : order) {
-    const RegionNode *rn = fs.rgnById[rid];
-    builder.SetInsertPoint(fs.rgnEntryBB[rid]);
+    const RegionNode *rn = fs.rgnById[rid]; builder.SetInsertPoint(fs.rgnEntryBB[rid]);
     for (size_t si = 0; si < rn->stmts.size();) {
       auto fused = tryEmitFusedUnpack(*this, fs, *rn, si, retMode, inlineExitBB, inlineExitPhi);
       if (!fused) return std::unexpected(fused.error());
@@ -353,20 +323,15 @@ Result<void> LlvmEmitter::lowerRegionTree(FnState &fs, RegionId treeRoot, Return
     }
     if (auto pit = fs.pureByRegion.find(rid); pit != fs.pureByRegion.end())
       for (UOpId pid : pit->second) if (auto r = materializeVal(*this, fs, pid); !r) return std::unexpected(r.error());
-    if (rn->term != kNoUOp) {
-      if (auto r = emitNode(*this, fs, rn->term, retMode, inlineExitBB, inlineExitPhi); !r) return r;
-    } else if (!builder.GetInsertBlock()->getTerminator()) builder.CreateUnreachable();
+    if (rn->term != kNoUOp) { if (auto r = emitNode(*this, fs, rn->term, retMode, inlineExitBB, inlineExitPhi); !r) return r; }
+    else if (!builder.GetInsertBlock()->getTerminator()) builder.CreateUnreachable();
   }
   return {};
 }
 
 Result<llvm::SmallVector<llvm::Value *, 8>> LlvmEmitter::materializeSrcs(FnState &fs, const UOpNode &nd) {
   llvm::SmallVector<llvm::Value *, 8> out; out.reserve(nd.src.size());
-  for (UOpId sid : nd.src) {
-    auto v = materializeVal(*this, fs, sid);
-    if (!v) return std::unexpected(v.error());
-    out.push_back(*v);
-  }
+  for (UOpId sid : nd.src) { auto v = materializeVal(*this, fs, sid); if (!v) return std::unexpected(v.error()); out.push_back(*v); }
   return out;
 }
 

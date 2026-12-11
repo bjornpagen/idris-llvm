@@ -59,12 +59,10 @@ llvm::Value *emitFloatConst(llvm::LLVMContext &ctx, const Ty &ty, uint64_t bits)
 }
 
 llvm::Value *emitTotalShift(llvm::IRBuilder<> &b, llvm::Value *a, llvm::Value *places, bool left, bool isSigned) {
-  llvm::Type *ty = a->getType();
-  unsigned bits = ty->getIntegerBitWidth();
+  llvm::Type *ty = a->getType(); unsigned bits = ty->getIntegerBitWidth();
   llvm::Value *huge = b.CreateICmpUGE(places, llvm::ConstantInt::get(ty, bits));
   llvm::Value *masked = b.CreateAnd(places, llvm::ConstantInt::get(ty, bits - 1u));
-  llvm::Value *bigVal = (!left && isSigned) ? b.CreateAShr(a, llvm::ConstantInt::get(ty, bits - 1u))
-                                            : static_cast<llvm::Value *>(llvm::ConstantInt::get(ty, 0u));
+  llvm::Value *bigVal = (!left && isSigned) ? b.CreateAShr(a, llvm::ConstantInt::get(ty, bits - 1u)) : static_cast<llvm::Value *>(llvm::ConstantInt::get(ty, 0u));
   llvm::Value *sh = left ? b.CreateShl(a, masked) : (isSigned ? b.CreateAShr(a, masked) : b.CreateLShr(a, masked));
   return b.CreateSelect(huge, bigVal, sh);
 }
@@ -74,8 +72,7 @@ llvm::Value *emitEuclid(llvm::IRBuilder<> &b, llvm::Value *a, llvm::Value *bVal,
   llvm::Value *zero = llvm::ConstantInt::get(ty, 0u), *one = llvm::ConstantInt::get(ty, 1u);
   llvm::Value *intMin = llvm::ConstantInt::get(b.getContext(), llvm::APInt::getSignedMinValue(ty->getIntegerBitWidth()));
   llvm::Value *ovf = b.CreateAnd(b.CreateICmpEQ(a, intMin), b.CreateICmpEQ(bVal, llvm::ConstantInt::getSigned(ty, -1)));
-  llvm::Value *safeDiv = b.CreateSelect(ovf, one, bVal);
-  llvm::Value *q = b.CreateSDiv(a, safeDiv), *r = b.CreateSRem(a, safeDiv);
+  llvm::Value *safeDiv = b.CreateSelect(ovf, one, bVal), *q = b.CreateSDiv(a, safeDiv), *r = b.CreateSRem(a, safeDiv);
   llvm::Value *negRem = b.CreateICmpSLT(r, zero), *posDiv = b.CreateICmpSGT(safeDiv, zero);
   llvm::Value *base = isMod ? r : q, *step = isMod ? safeDiv : one;
   llvm::Value *adj = isMod ? b.CreateSelect(posDiv, b.CreateAdd(base, step), b.CreateSub(base, step))
@@ -180,7 +177,8 @@ Result<llvm::Value *> emitField(LlvmEmitter &e, const UOpNode &nd, llvm::Value *
   const CtorLayout *cl = si ? si->findCtor(nd.arg.b) : nullptr;
   const FieldSlot *slot = cl ? cl->findLogicalField(nd.arg.c) : nullptr;
   if (!slot) return std::unexpected("Op::Field unknown layout for sum " + std::to_string(nd.arg.a));
-  return slot->byteSize == 0u ? e.unitVal() : e.loadInv(e.lowerTy(nd.ty), cell, slot->byteOffset, std::max<uint32_t>(slot->align, 1u));
+  if (slot->byteSize == 0u) return e.unitVal();
+  return e.decorateLoad(e.loadInv(e.lowerTy(nd.ty), cell, slot->byteOffset, std::max<uint32_t>(slot->align, 1u)), nd.ty, true);
 }
 
 Result<llvm::Value *> emitTag(LlvmEmitter &e, LlvmEmitter::FnState &fs, const UOpNode &nd, llvm::Value *cell) {
@@ -192,8 +190,12 @@ Result<llvm::Value *> emitTag(LlvmEmitter &e, LlvmEmitter::FnState &fs, const UO
   case SumLayoutKind::Single: return e.ci32(si->untaggedCtor);
   case SumLayoutKind::Niched: {
     if (si->maxCellBytes == 0u) return e.builder.CreateZExt(cell, e.i32Ty);
-    llvm::Value *asInt = e.builder.CreatePtrToInt(cell, e.i64Ty);
-    llvm::Value *tag = e.ci32(si->untaggedCtor);
+    if (si->firstNiche == 0u && si->nicheCount == 1u) {
+      uint32_t atomId = 0u;
+      for (const CtorLayout &cl : si->ctors) if (cl.isAtom) { atomId = cl.ctorId; break; }
+      return e.builder.CreateSelect(e.builder.CreateICmpEQ(cell, e.nullPtr()), e.ci32(atomId), e.ci32(si->untaggedCtor));
+    }
+    llvm::Value *asInt = e.builder.CreatePtrToInt(cell, e.i64Ty), *tag = e.ci32(si->untaggedCtor);
     uint32_t rank = 0;
     for (const CtorLayout &cl : si->ctors)
       if (cl.isAtom)
@@ -201,7 +203,11 @@ Result<llvm::Value *> emitTag(LlvmEmitter &e, LlvmEmitter::FnState &fs, const UO
                                      e.ci32(cl.ctorId), tag);
     return tag;
   }
-  case SumLayoutKind::Tagged: return e.loadInv(e.i32Ty, cell, 4u, 4u);
+  case SumLayoutKind::Tagged: {
+    llvm::LoadInst *ld = e.loadInv(e.i32Ty, cell, 4u, 4u);
+    if (!si->ctors.empty()) e.setRangeMd(ld, 32u, 0u, static_cast<uint64_t>(si->ctors.size()));
+    return ld;
+  }
   }
   return e.ci32(0u);
 }
@@ -209,11 +215,10 @@ Result<llvm::Value *> emitTag(LlvmEmitter &e, LlvmEmitter::FnState &fs, const UO
 } // namespace
 
 llvm::Value *LlvmEmitter::emitMinMax(bool isMin, const Ty &ty, llvm::Value *lhs, llvm::Value *rhs) {
-  llvm::Intrinsic::ID id = isFloatTy(ty)
-                               ? (isMin ? llvm::Intrinsic::minnum : llvm::Intrinsic::maxnum)
-                               : ((ty.tag == TyTag::TInt && ty.sign == Signedness::Signed)
-                                      ? (isMin ? llvm::Intrinsic::smin : llvm::Intrinsic::smax)
-                                      : (isMin ? llvm::Intrinsic::umin : llvm::Intrinsic::umax));
+  llvm::Intrinsic::ID id = isFloatTy(ty) ? (isMin ? llvm::Intrinsic::minnum : llvm::Intrinsic::maxnum)
+                                         : ((ty.tag == TyTag::TInt && ty.sign == Signedness::Signed)
+                                                ? (isMin ? llvm::Intrinsic::smin : llvm::Intrinsic::smax)
+                                                : (isMin ? llvm::Intrinsic::umin : llvm::Intrinsic::umax));
   return builder.CreateIntrinsic(id, {lhs->getType()}, {lhs, rhs});
 }
 
@@ -230,15 +235,14 @@ Result<llvm::Value *> LlvmEmitter::emitPureNode(FnState &fs, const UOpNode &nd) 
   case Op::Tag: return emitTag(*this, fs, nd, srcs[0]);
   case Op::ArrayIndex: {
     const Ty &arrTy = fs.nodeById[nd.src[0]]->ty;
-    llvm::LoadInst *ld = builder.CreateLoad(
-        lowerTy(nd.ty), emitElemPtr(srcs[0], (srcs.size() >= 2) ? srcs.back() : ci64(0u), layouts.tySize(nd.ty), arrayHeaderBytes(arrTy)));
-    ld->setAlignment(llvm::Align(std::max<uint32_t>(layouts.tyAlign(nd.ty), 1u)));
+    llvm::LoadInst *ld = loadAt(lowerTy(nd.ty), emitElemPtr(srcs[0], (srcs.size() >= 2) ? srcs.back() : ci64(0u), layouts.tySize(nd.ty), arrayHeaderBytes(arrTy)),
+                                0u, std::max<uint32_t>(layouts.tyAlign(nd.ty), 1u));
     if ((nd.flags & NF_INVARIANT_LOAD) != 0) ld->setMetadata(llvm::LLVMContext::MD_invariant_group, invariantGroupMd());
-    return ld;
+    return decorateLoad(ld, nd.ty, false);
   }
   case Op::ArrayView: {
-    uint32_t eb = !nd.ty.elems.empty() ? std::max<uint32_t>(layouts.tySize(nd.ty.elems[0]), 1u) : 1u;
-    return builder.CreateInBoundsGEP(i8Ty, srcs[0], builder.CreateMul((srcs.size() >= 2) ? srcs[1] : ci64(0u), ci64(eb)));
+    const uint32_t eb = !nd.ty.elems.empty() ? std::max<uint32_t>(layouts.tySize(nd.ty.elems[0]), 1u) : 1u;
+    return builder.CreateInBoundsGEP(eb == 1u ? static_cast<llvm::Type *>(i8Ty) : llvm::ArrayType::get(i8Ty, eb), srcs[0], (srcs.size() >= 2) ? srcs[1] : ci64(0u));
   }
   case Op::ExtCall: return emitExtCall(nd, srcs);
   default: return std::unexpected("non-pure op " + std::string(opName(nd.op)) + " at v" + std::to_string(nd.nodeId));

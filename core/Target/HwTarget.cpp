@@ -27,13 +27,13 @@ constexpr std::string_view kNvptx64DL =
 //         dmp, fastBmi2, fma, unifiedMem, asyncCopy, darwin, prefer256.
 constexpr std::array<HwTarget, 7> kTargets = {{
     {TargetId::Host, "apple-host", BackendKind::LLVM, "arm64-apple-macosx14.0", "apple-m1",
-     "+fp-armv8,+neon,+fullfp16,+dotprod,+rcpc,+lse,-ssbs", kDarwinArm64DL,
+     "+fp-armv8,+neon,+crc,+fullfp16,+dotprod,+rcpc,+lse,+lse2,-ssbs", kDarwinArm64DL,
      16384, 128, 128, 1, 0, 0, 0, 0, 128, true, false, true, true, false, true, false},
-    {TargetId::AppleM6, "apple-m6", BackendKind::LLVM, "arm64-apple-macosx14.0", "apple-m4",
-     "+fp-armv8,+neon,+fullfp16,+dotprod,+rcpc,+lse,+sme,+sme2", kDarwinArm64DL,
+    {TargetId::AppleM6, "apple-m6", BackendKind::LLVM, "arm64-apple-macosx14.0", "apple-m6",
+     "+fp-armv8,+neon,+crc,+fullfp16,+dotprod,+rcpc,+lse,+lse2,+cssc,+faminmax,+sme,+sme2", kDarwinArm64DL,
      16384, 128, 512, 1, 0, 16, 16, 16, 128, true, false, true, true, false, true, false},
     {TargetId::Zen3, "zen3", BackendKind::LLVM, "x86_64-unknown-linux-gnu", "znver3",
-     "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,-avx512f", kX8664LinuxDL,
+     "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx,-avx512f", kX8664LinuxDL,
      4096, 64, 256, 1, 0, 0, 0, 0, 128, false, true, true, false, false, false, true},
     {TargetId::MetalM6, "metal-m6", BackendKind::Metal, "air64-apple-macos", "metal3.2",
      "", kDarwinArm64DL,
@@ -42,37 +42,23 @@ constexpr std::array<HwTarget, 7> kTargets = {{
      "+ptx80,+sm_86", kNvptx64DL,
      4096, 128, 1024, 32, 102400, 16, 8, 16, 0, false, false, true, false, true, false, false},
     {TargetId::Arm64Linux16K, "aarch64-linux-16k", BackendKind::LLVM, "aarch64-unknown-linux-gnu",
-     "cortex-a76", "+fp-armv8,+neon,+dotprod,+lse,+rcpc", kAarch64LinuxDL,
+     "cortex-a76", "+fp-armv8,+neon,+crc,+dotprod,+lse,+rcpc", kAarch64LinuxDL,
      16384, 64, 128, 1, 0, 0, 0, 0, 0, false, false, true, false, false, false, false},
     {TargetId::Arm64Linux4K, "aarch64-linux-4k", BackendKind::LLVM, "aarch64-unknown-linux-gnu",
      "generic", "+fp-armv8,+neon", kAarch64LinuxDL,
      4096, 64, 128, 1, 0, 0, 0, 0, 0, false, false, true, false, false, false, false},
 }};
 
-struct TargetAlias {
-  std::string_view key;
-  TargetId id;
-};
+struct TargetAlias { std::string_view key; TargetId id; };
 
 constexpr std::array<TargetAlias, 18> kAliases = {{
-    {"host", TargetId::Host},
-    {"apple-host", TargetId::Host},
-    {"native", TargetId::Host},
-    {"arm64-apple-darwin", TargetId::Host},
-    {"apple-m6", TargetId::AppleM6},
-    {"m6", TargetId::AppleM6},
-    {"zen3", TargetId::Zen3},
-    {"amd-zen3", TargetId::Zen3},
-    {"x86_64-linux", TargetId::Zen3},
-    {"metal-m6", TargetId::MetalM6},
-    {"metal", TargetId::MetalM6},
-    {"ptx-sm86", TargetId::PtxSm86},
-    {"ptx", TargetId::PtxSm86},
-    {"rtx3090", TargetId::PtxSm86},
-    {"aarch64-linux-16k", TargetId::Arm64Linux16K},
-    {"arm64-linux-16k", TargetId::Arm64Linux16K},
-    {"aarch64-linux-4k", TargetId::Arm64Linux4K},
-    {"arm64-linux-4k", TargetId::Arm64Linux4K},
+    {"host", TargetId::Host}, {"apple-host", TargetId::Host}, {"native", TargetId::Host},
+    {"arm64-apple-darwin", TargetId::Host}, {"apple-m6", TargetId::AppleM6}, {"m6", TargetId::AppleM6},
+    {"zen3", TargetId::Zen3}, {"amd-zen3", TargetId::Zen3}, {"x86_64-linux", TargetId::Zen3},
+    {"metal-m6", TargetId::MetalM6}, {"metal", TargetId::MetalM6},
+    {"ptx-sm86", TargetId::PtxSm86}, {"ptx", TargetId::PtxSm86}, {"rtx3090", TargetId::PtxSm86},
+    {"aarch64-linux-16k", TargetId::Arm64Linux16K}, {"arm64-linux-16k", TargetId::Arm64Linux16K},
+    {"aarch64-linux-4k", TargetId::Arm64Linux4K}, {"arm64-linux-4k", TargetId::Arm64Linux4K},
 }};
 
 constexpr std::string_view backendName(BackendKind kind) {
@@ -121,13 +107,11 @@ std::string describeHwTarget(const HwTarget &t) {
   if (t.sharedMemBytes > 0) os << ", shared-mem: " << t.sharedMemBytes << "B";
   if (t.mmaM > 0) os << ", mma: " << t.mmaM << "x" << t.mmaN << "x" << t.mmaK;
   os << "\n  flags:";
-  if (t.hasDmp) os << " dmp";
-  if (t.hasFastBmi2) os << " fast-bmi2";
-  if (t.hasFma) os << " fma";
-  if (t.hasUnifiedMemory) os << " unified-mem";
-  if (t.hasAsyncCopy) os << " async-copy";
-  if (t.isDarwin) os << " darwin";
-  if (t.prefer256BitVec) os << " prefer-256b-vec";
+  for (auto [on, lbl] : std::array<std::pair<bool, const char *>, 7>{{
+           {t.hasDmp, " dmp"}, {t.hasFastBmi2, " fast-bmi2"}, {t.hasFma, " fma"},
+           {t.hasUnifiedMemory, " unified-mem"}, {t.hasAsyncCopy, " async-copy"},
+           {t.isDarwin, " darwin"}, {t.prefer256BitVec, " prefer-256b-vec"}}})
+    if (on) os << lbl;
   os << "\n";
   return os.str();
 }

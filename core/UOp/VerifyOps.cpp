@@ -10,6 +10,71 @@ namespace idr::detail {
 
 namespace {
 
+enum class AluSig : uint8_t { I1, B1, F1, SCh, UCh, IBl, FBl, I2, SI2, UI2, F2, N2, Eq2, IC2, FC2, F3 };
+using AS = AluSig;
+constexpr std::array<AluSig, 52> kAluSig = {{
+    AS::I1, AS::I1, AS::B1, AS::F1, AS::F1, AS::F1, AS::F1, AS::F1, AS::F1, AS::F1, AS::F1,
+    AS::F1, AS::F1, AS::F1, AS::F1, AS::F1, AS::SCh, AS::UCh, AS::IBl, AS::FBl,
+    AS::I2, AS::I2, AS::I2, AS::UI2, AS::UI2, AS::SI2, AS::SI2, AS::F2, AS::F2, AS::F2, AS::F2, AS::F2,
+    AS::I2, AS::I2, AS::I2, AS::SI2, AS::UI2, AS::SI2, AS::UI2, AS::Eq2, AS::Eq2,
+    AS::IC2, AS::IC2, AS::IC2, AS::IC2, AS::FC2, AS::FC2, AS::FC2, AS::FC2, AS::N2, AS::N2, AS::F3,
+}};
+
+bool aluTypesOk(AluOp op, std::span<const Ty> s, const Ty &r) {
+  const auto i = static_cast<size_t>(op);
+  if (i >= kAluSig.size()) return false;
+  const AluSig sig = kAluSig[i];
+  const size_t arity = sig == AS::F3 ? 3u : (static_cast<uint8_t>(sig) >= static_cast<uint8_t>(AS::I2) ? 2u : 1u);
+  if (s.size() != arity) return false;
+  const bool isInt = s[0].tag == TyTag::TInt, isFlt = isFloatTy(s[0]);
+  const bool eq = arity < 2u || (s[0] == s[1] && (arity < 3u || s[0] == s[2]));
+  switch (sig) {
+  case AS::I1: case AS::I2: return isInt && eq && r == s[0];
+  case AS::SI2: case AS::UI2: return isInt && eq && r == s[0] && s[0].sign == (sig == AS::SI2 ? Signedness::Signed : Signedness::Unsigned);
+  case AS::B1: return s[0].tag == TyTag::TBool && r.tag == TyTag::TBool;
+  case AS::F1: case AS::F2: case AS::F3: return isFlt && eq && r == s[0];
+  case AS::SCh: case AS::UCh: return isInt && r.tag == TyTag::TChar && s[0].sign == (sig == AS::SCh ? Signedness::Signed : Signedness::Unsigned);
+  case AS::IBl: case AS::IC2: return isInt && eq && r.tag == TyTag::TBool;
+  case AS::FBl: case AS::FC2: return isFlt && eq && r.tag == TyTag::TBool;
+  case AS::N2: return (isFlt || isInt) && eq && r == s[0];
+  case AS::Eq2: return r.tag == TyTag::TBool && eq && (isInt || s[0].tag == TyTag::TBool || s[0].tag == TyTag::TChar);
+  }
+  return false;
+}
+
+bool castTypesOk(CastOp op, const Ty &src, const Ty &dst) {
+  const bool bothInt = dst.tag == TyTag::TInt && src.tag == TyTag::TInt;
+  const bool bothFlt = isFloatTy(dst) && isFloatTy(src);
+  switch (op) {
+  case CastOp::Bitcast: return canBitcastTy(src, dst);
+  case CastOp::ZExt: case CastOp::SExt: return bothInt && widthBits(src.width) < widthBits(dst.width);
+  case CastOp::Trunc: return bothInt && widthBits(dst.width) < widthBits(src.width);
+  case CastOp::SIToFP: case CastOp::UIToFP:
+    return (dst.tag == TyTag::TF64 || dst.tag == TyTag::TF32) && src.tag == TyTag::TInt &&
+           src.sign == (op == CastOp::SIToFP ? Signedness::Signed : Signedness::Unsigned);
+  case CastOp::FPToSI: case CastOp::FPToUI:
+    return dst.tag == TyTag::TInt && isFloatTy(src) &&
+           dst.sign == (op == CastOp::FPToSI ? Signedness::Signed : Signedness::Unsigned);
+  case CastOp::NumWiden: return (dst.tag == TyTag::TBig && src.tag == TyTag::TInt) || (bothFlt && floatRank(src) < floatRank(dst));
+  case CastOp::NumNarrow: return (dst.tag == TyTag::TInt && src.tag == TyTag::TBig) || (bothFlt && floatRank(dst) < floatRank(src));
+  }
+  return false;
+}
+
+bool guardTypesOk(GuardKind gk, std::span<const Ty> s, const Ty &r) {
+  static constexpr const char *kGuardSig[8] = {"I", "ll", "lll", "S", "F", "l", "Bll", "BB"};
+  const auto idx = static_cast<size_t>(gk);
+  if (idx >= 8u) return false;
+  const std::string_view pat = kGuardSig[idx];
+  if (s.size() != pat.size()) return false;
+  auto match = [&](char c, const Ty &t) {
+    return c == 'I' ? t.tag == TyTag::TInt : c == 'l' ? t == Ty::i64() : c == 'S' ? t.tag == TyTag::TStr
+         : c == 'F' ? t.tag == TyTag::TF64 : t.tag == TyTag::TBuffer;
+  };
+  for (size_t i = 0; i < pat.size(); ++i) if (!match(pat[i], s[i])) return false;
+  return pat[0] == 'I' ? (r == s[0]) : match(pat[0], r);
+}
+
 bool extTyMatches(const Ty &actual, const Ty &expected) {
   if (actual == expected) return true;
   auto isH = [](const Ty &t) { return t == Ty::i64() || t.tag == TyTag::THandle; };
@@ -97,9 +162,11 @@ std::optional<std::string> verifyNodeTyping(const FnGraph &fg, const UIRModule *
     if (mod) {
       const auto *allF = lookupCtor(nd.arg.a, nd.arg.b);
       if (!allF) return err("unknown sum/ctor in con");
-      std::vector<Ty> exp;
-      for (size_t i = 0; i < allF->size(); ++i) if (i >= 64 || (nd.arg.mask & (uint64_t{1} << i)) == 0) exp.push_back((*allF)[i]);
-      return req(std::equal(tys.begin(), tys.end(), exp.begin(), exp.end()), "con field types mismatch");
+      size_t ti = 0;
+      for (size_t i = 0; i < allF->size(); ++i)
+        if (i >= 64 || (nd.arg.mask & (uint64_t{1} << i)) == 0)
+          if (ti >= tys.size() || tys[ti++] != (*allF)[i]) return err("con field types mismatch");
+      return req(ti == tys.size(), "con field types mismatch");
     }
     return std::nullopt;
   case Op::Field:
@@ -128,8 +195,8 @@ std::optional<std::string> verifyNodeTyping(const FnGraph &fg, const UIRModule *
   case Op::Dup: return req(tys.size() == 1, "dup expects 1 arg");
   case Op::Drop: {
     const auto dk = static_cast<DropKind>(nd.arg.sub);
-    if ((dk == DropKind::Token || dk == DropKind::MaybeToken) && (tys.size() != 1 || tys[0].tag != TyTag::TReuseTok)) return err("drop token expects reuse_tok");
-    return req(tys.size() == 1, "drop expects 1 arg");
+    const bool tok = dk == DropKind::Token || dk == DropKind::MaybeToken;
+    return req(tys.size() == 1 && (!tok || tys[0].tag == TyTag::TReuseTok), tok ? "drop token expects reuse_tok" : "drop expects 1 arg");
   }
   case Op::IsUnique: return req(tys.size() == 1 && nd.ty.tag == TyTag::TBool, "is_unique expects 1 arg -> bool");
   case Op::Reset: return req(tys.size() == 1 && tys[0].tag == TyTag::TSum && nd.ty.tag == TyTag::TReuseTok, "reset expects sum -> reuse_tok");

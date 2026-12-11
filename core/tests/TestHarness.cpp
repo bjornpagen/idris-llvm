@@ -6,12 +6,8 @@
 #include "tests/TestHarness.h"
 
 #include "Arrays.h"
-#include "Defunc.h"
 #include "EmitLLVM.h"
 #include "Layout.h"
-#include "Memory.h"
-#include "Rewrite.h"
-#include "Tail.h"
 #include "Target/HwTarget.h"
 
 #include <filesystem>
@@ -89,14 +85,9 @@ RunResult runExe(const std::string &path) {
 
 } // namespace
 
-Result<RunResult> compileLinkAndRunChecked(UIRModule mod, const std::string &tag, bool skipRewrite) {
+Result<RunResult> compileLinkAndRunChecked(const UIRModule &mod, const std::string &tag) {
   const HwTarget host = hostHwTarget();
-  defunctionalizeModule(mod);
-  if (!skipRewrite) rewriteModule(mod);
-  runArraysAndRangeify(mod, host);
   LayoutTable layouts = computeLayouts(mod, host);
-  runMemoryPass(mod, layouts);
-  runTailAndFramePass(mod, layouts);
 
   LlvmEmitOptions opts;
   opts.target = host;
@@ -151,7 +142,7 @@ UIRModule buildSaxpyModule() {
   UOpId bu = fb.emitConst(ConstVal::unit());
   fb.finishSubRegion(fb.emitTerm(Op::Return, {bu}, ArgPayload::none()));
 
-  fb.emitStmt(Op::Range, Ty::unit(), {n}, ArgPayload::makeRange(AxisKind::Loop, br));
+  fb.emitStmt(Op::Range, Ty::unit(), {n}, ArgPayload::makeRange(AxisKind::Global, br), NF_GPU_KERNEL);
   UOpId u = fb.emitConst(ConstVal::unit());
   mod.fns.push_back(fb.finish(fb.emitTerm(Op::Return, {u}, ArgPayload::none())));
   return mod;
@@ -218,11 +209,11 @@ UIRModule buildGemmModule() {
   UOpId cu = fb.emitConst(ConstVal::unit());
   fb.finishSubRegion(fb.emitTerm(Op::Return, {cu}, ArgPayload::none()));
 
-  fb.emitStmt(Op::Range, Ty::unit(), {dimN}, ArgPayload::makeRange(AxisKind::Loop, colR));
+  fb.emitStmt(Op::Range, Ty::unit(), {dimN}, ArgPayload::makeRange(AxisKind::Tensor, colR), NF_GPU_KERNEL | NF_TENSOR_MMA);
   UOpId ru = fb.emitConst(ConstVal::unit());
   fb.finishSubRegion(fb.emitTerm(Op::Return, {ru}, ArgPayload::none()));
 
-  fb.emitStmt(Op::Range, Ty::unit(), {dimM}, ArgPayload::makeRange(AxisKind::Loop, rowR));
+  fb.emitStmt(Op::Range, Ty::unit(), {dimM}, ArgPayload::makeRange(AxisKind::Global, rowR), NF_GPU_KERNEL | NF_TENSOR_MMA);
   UOpId u = fb.emitConst(ConstVal::unit());
   mod.fns.push_back(fb.finish(fb.emitTerm(Op::Return, {u}, ArgPayload::none())));
   return mod;

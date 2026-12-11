@@ -31,19 +31,14 @@ constexpr std::array<std::pair<std::string_view, EmitKind>, 7> kEmitNames = {{
 constexpr std::array<std::pair<std::string_view, DemoKind>, 3> kDemoNames = {{
     {"gpu_saxpy", DemoKind::GpuSaxpy}, {"gpu_reduce", DemoKind::GpuReduce}, {"gpu_gemm", DemoKind::GpuGemm},
 }};
-constexpr std::array<std::pair<std::string_view, bool SkipPasses::*>, 5> kSkipFlags = {{
-    {"rewrite", &SkipPasses::rewrite}, {"defunc", &SkipPasses::defunc}, {"arrays", &SkipPasses::arrays},
-    {"memory", &SkipPasses::memory}, {"tail", &SkipPasses::tail},
-}};
 constexpr std::array<std::pair<std::string_view, QueryKind>, 3> kQueryFlags = {{
     {"--print-cpu-flags", QueryKind::CpuFlags}, {"--print-target-triple", QueryKind::TargetTriple},
     {"--print-link-flags", QueryKind::LinkFlags},
 }};
-struct BoolOpt { std::string_view flag; bool CliOptions::*field; bool val; };
-constexpr std::array<BoolOpt, 6> kBoolFlags = {{
-    {"--checked", &CliOptions::checkedRuntime, true}, {"--verify", &CliOptions::verifyEveryPass, true},
-    {"--run-metal", &CliOptions::runMetal, true},     {"--stats", &CliOptions::showStats, true},
-    {"--dump-layout", &CliOptions::dumpLayout, true}, {"--no-opt", &CliOptions::optimize, false},
+constexpr std::array<std::pair<std::string_view, std::pair<bool CliOptions::*, bool>>, 6> kBoolFlags = {{
+    {"--checked", {&CliOptions::checkedRuntime, true}},  {"--verify", {&CliOptions::verifyInput, true}},
+    {"--run-metal", {&CliOptions::runMetal, true}},      {"--stats", {&CliOptions::showStats, true}},
+    {"--dump-layout", {&CliOptions::dumpLayout, true}},  {"--no-opt", {&CliOptions::optimize, false}},
 }};
 constexpr std::array<std::string_view, 4> kSumKindNames = {{"ZeroWord", "Single", "Niched", "Tagged"}};
 
@@ -56,8 +51,7 @@ void printUsage(std::ostream &os) {
         "  --emit=<exe|obj|llvm|asm|uir|metal|ptx>\n"
         "  -o <path>                     Output file path\n"
         "  --checked                     Link libidris_rt_checked.a (leak/UAF checks)\n"
-        "  --verify                      Run UOp verifier after every pass\n"
-        "  --skip-pass=<pass>            Skip rewrite|defunc|arrays|memory|tail (repeatable)\n"
+        "  --verify                      Run UOp verifier on input UIRM module\n"
         "  --run-metal                   Execute emitted Metal kernel live on Apple GPU\n"
         "  --no-opt                      Disable LLVM O3 optimization\n"
         "  --stats                       Print pass statistics, layout, and stack sizes\n"
@@ -69,15 +63,8 @@ void printUsage(std::ostream &os) {
 }
 
 std::string cpuFlagsForTarget(const HwTarget &target) {
-  switch (target.id) {
-  case TargetId::Host: return target.isDarwin ? "-mcpu=apple-m1+nossbs" : ("-mcpu=" + std::string(target.cpu));
-  case TargetId::AppleM6: return "-mcpu=apple-m4";
-  case TargetId::Zen3: return "-march=znver3";
-  case TargetId::Arm64Linux16K: return "-mcpu=cortex-a76";
-  case TargetId::Arm64Linux4K: return "-mcpu=generic";
-  case TargetId::MetalM6: case TargetId::PtxSm86: return "-mcpu=" + std::string(target.cpu);
-  }
-  return "-mcpu=generic";
+  if (target.id == TargetId::Host && target.isDarwin) return "-mcpu=apple-m1+nossbs";
+  return (target.id == TargetId::Zen3 ? "-march=" : "-mcpu=") + std::string(target.cpu);
 }
 
 std::string linkFlagsForTarget(const HwTarget &target) {
@@ -91,29 +78,23 @@ Result<CliOptions> parseCli(int argc, char **argv) {
     std::string_view arg(argv[i]);
     if (arg == "--help" || arg == "-h") { opts.query = QueryKind::Help; return opts; }
     if (auto q = lookup(kQueryFlags, arg)) { opts.query = *q; continue; }
-    bool matched = false;
-    for (const auto &bf : kBoolFlags)
-      if (arg == bf.flag) { opts.*(bf.field) = bf.val; matched = true; break; }
-    if (matched) continue;
+    if (auto b = lookup(kBoolFlags, arg)) { opts.*(b->first) = b->second; continue; }
     if (arg == "-o") {
       if (i + 1 >= argc) return std::unexpected("missing argument after -o");
       opts.outputPath = argv[++i]; continue;
     }
-    if (auto v = strip(arg, "--target=")) {
-      if (auto tid = parseTargetId(*v)) { opts.targetId = *tid; continue; }
-      return std::unexpected("unknown target: " + std::string(*v));
-    }
-    if (auto v = strip(arg, "--emit=")) {
-      if (auto ek = lookup(kEmitNames, *v)) { opts.emit = *ek; opts.emitExplicit = true; continue; }
-      return std::unexpected("unknown emit kind: " + std::string(*v));
-    }
-    if (auto v = strip(arg, "--demo=")) {
-      if (auto dk = lookup(kDemoNames, *v)) { opts.demo = *dk; continue; }
-      return std::unexpected("unknown demo: " + std::string(*v));
-    }
-    if (auto v = strip(arg, "--skip-pass=")) {
-      if (auto f = lookup(kSkipFlags, *v)) { opts.skip.*(*f) = true; continue; }
-      return std::unexpected("unknown pass to skip: " + std::string(*v));
+    std::string optErr;
+    auto take = [&](std::string_view pfx, auto &&parse, auto &&apply, const char *errPfx) {
+      auto v = strip(arg, pfx);
+      if (!v) return false;
+      if (auto val = parse(*v)) apply(*val); else optErr = std::string(errPfx) + std::string(*v);
+      return true;
+    };
+    if (take("--target=", parseTargetId, [&](TargetId t) { opts.targetId = t; }, "unknown target: ") ||
+        take("--emit=", [](auto v) { return lookup(kEmitNames, v); }, [&](EmitKind e) { opts.emit = e; opts.emitExplicit = true; }, "unknown emit kind: ") ||
+        take("--demo=", [](auto v) { return lookup(kDemoNames, v); }, [&](DemoKind d) { opts.demo = d; }, "unknown demo: ")) {
+      if (!optErr.empty()) return std::unexpected(std::move(optErr));
+      continue;
     }
     if (arg.starts_with("-")) return std::unexpected("unknown option: " + std::string(arg));
     if (!opts.inputPath.empty()) return std::unexpected("multiple input files specified");

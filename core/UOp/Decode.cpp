@@ -86,7 +86,14 @@ struct WireReader {
   std::string readString() {
     const uint32_t len = readCount("string");
     std::string s; s.reserve(len);
-    for (uint32_t i = 0; ok() && i < len; ++i) if (!detail::appendCodePointUtf8(readChar(), s)) fail("invalid Unicode scalar");
+    for (uint32_t i = 0; ok() && i < len; ++i) {
+      const uint32_t cp = readChar();
+      if (!ok()) break;
+      if (cp <= 0x7Fu) { s.push_back(static_cast<char>(cp)); continue; }
+      const uint32_t n = cp <= 0x7FFu ? 2u : (cp <= 0xFFFFu ? 3u : 4u), lead = (n - 1u) * 6u;
+      s.push_back(static_cast<char>((0xFFu << (8u - n)) | (cp >> lead)));
+      for (uint32_t sh = lead; sh > 0u; sh -= 6u) s.push_back(static_cast<char>(0x80u | ((cp >> (sh - 6u)) & 0x3Fu)));
+    }
     return s;
   }
   Ty readTy() {

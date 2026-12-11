@@ -24,15 +24,13 @@ struct RunResult {
   std::string err;
 };
 
-Result<RunResult> compileLinkAndRunChecked(UIRModule mod, const std::string &tag,
-                                           bool skipRewrite = false);
+Result<RunResult> compileLinkAndRunChecked(const UIRModule &mod, const std::string &tag);
 UIRModule buildSaxpyModule();
 UIRModule buildReduceModule();
 UIRModule buildGemmModule();
 
 void testCodecAndVerifier();
-void testPropsAndRewrite();
-void testLayoutDefuncMemoryTail();
+void testLayoutAndGpuExtraction();
 void testMetalGpuLive();
 void testNvidiaPtxAmpere();
 void testAmdZen3Codegen();

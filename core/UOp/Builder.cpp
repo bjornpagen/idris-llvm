@@ -51,18 +51,17 @@ UOpId FnBuilder::emitPure(Op op, Ty ty, std::vector<UOpId> src, ArgPayload arg, 
   if (!hashable) return emitStmt(op, std::move(ty), std::move(src), std::move(arg), flags);
   if (flags == 0) {
     for (size_t d = pureScopes.size(); d > 0; --d) {
-      for (const auto &e : pureScopes[d - 1]) if (e.op == op && e.ty == ty && e.src == src && e.arg == arg) return e.id;
+      for (UOpId eid : pureScopes[d - 1]) {
+        const UOpNode &e = fn.nodes[eid];
+        if (e.op == op && e.ty == ty && e.src == src && e.arg == arg) return eid;
+      }
       if (detail::isIsolatedRegionKind(fn.regions[rgnStack[d - 1]].kind)) break;
     }
   }
-  const UOpId id = allocRaw(op, flags, ty, curRgn, src, arg);
-  if (flags == 0) pureScopes.back().push_back({op, std::move(ty), std::move(src), std::move(arg), id});
+  const UOpId id = allocRaw(op, flags, std::move(ty), curRgn, std::move(src), std::move(arg));
+  if (flags == 0) pureScopes.back().push_back(id);
   if (detail::isHeapReadOp(op)) fn.regions[curRgn].stmts.push_back(id);
   return id;
-}
-
-void FnBuilder::barrierHeapReads() {
-  for (auto &layer : pureScopes) std::erase_if(layer, [](const ScopeEntry &e) { return detail::isHeapReadOp(e.op); });
 }
 
 UOpId FnBuilder::emitStmt(Op op, Ty ty, std::vector<UOpId> src, ArgPayload arg, uint16_t flags) {
@@ -72,7 +71,10 @@ UOpId FnBuilder::emitStmt(Op op, Ty ty, std::vector<UOpId> src, ArgPayload arg, 
   } else if (op == Op::Hole && arg.tag == ArgTag::Hole) {
     barrier = (static_cast<HoleKind>(arg.sub) == HoleKind::Fill);
   }
-  if (barrier) barrierHeapReads();
+  if (barrier) {
+    for (auto &layer : pureScopes)
+      std::erase_if(layer, [&](UOpId id) { return detail::isHeapReadOp(fn.nodes[id].op); });
+  }
   const UOpId id = allocRaw(op, flags, std::move(ty), curRgn, std::move(src), std::move(arg));
   fn.regions[curRgn].stmts.push_back(id);
   return id;

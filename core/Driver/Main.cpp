@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// Clean idris-llvm CLI driver entrypoint over the closed UOp IR pipeline.
+// Thin idris-llvm codegen backend driver (LLVM 24, Metal M6, PTX sm_86).
+// All middle-end optimization passes live in pure Idris 2 (compiler/uop/).
 
 #include "Arrays.h"
-#include "Defunc.h"
 #include "Driver/Cli.h"
 #include "EmitLLVM.h"
 #include "EmitMetal.h"
 #include "EmitPTX.h"
 #include "Layout.h"
-#include "Memory.h"
-#include "Rewrite.h"
-#include "Tail.h"
 
 #include <filesystem>
 #include <fstream>
@@ -46,20 +43,19 @@ Result<std::vector<uint8_t>> readBinaryFile(const std::string &path) {
   return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
-Result<void> writeBytes(const std::string &path, const char *data, size_t len, bool allowStdout) {
+int writeOrFail(const std::string &path, const char *data, size_t len, bool allowStdout) {
   if (allowStdout && (path.empty() || path == "-")) {
     if (len > 0) std::cout.write(data, static_cast<std::streamsize>(len));
-    return {};
+    return 0;
   }
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  if (!out) return std::unexpected("cannot write output file: " + path);
+  if (!out) return fail("cannot write output file: " + path);
   if (len > 0) out.write(data, static_cast<std::streamsize>(len));
-  return out ? Result<void>{} : std::unexpected("write failed for: " + path);
+  return out ? 0 : fail("write failed for: " + path);
 }
 
 int emitTextOrFail(const std::string &path, std::string_view text) {
-  auto w = writeBytes(path, text.data(), text.size(), true);
-  return w ? 0 : fail(w.error());
+  return writeOrFail(path, text.data(), text.size(), true);
 }
 
 } // namespace
@@ -94,57 +90,32 @@ int main(int argc, char **argv) {
     mod = std::move(*dec);
   }
 
-  auto checkStage = [&](std::string_view stage, Phase ph) -> bool {
-    if (!cli.verifyEveryPass) return true;
+  if (cli.verifyInput) {
+    const Phase ph = (cli.emit == EmitKind::Metal || cli.emit == EmitKind::Ptx) ? Phase::PreDefunc : Phase::PostFrames;
     if (auto err = verifyModule(mod, ph)) {
-      std::cerr << "idris-llvm: verify failed after " << stage << ": " << *err << "\n";
-      return false;
+      std::cerr << "idris-llvm: verify failed: " << *err << "\n";
+      return 1;
     }
-    return true;
-  };
-  if (!checkStage("input", Phase::PreDefunc)) return 1;
+  }
 
-  DefuncStats ds{}; RewriteStats rs{}; ArraysResult arr{}; MemoryStats ms{}; TailStats ts{};
-  if (!cli.skip.defunc) { ds = defunctionalizeModule(mod); if (!checkStage("defunc", Phase::PostDefunc)) return 1; }
-  if (!cli.skip.rewrite) { rs = rewriteModule(mod); if (!checkStage("rewrite", cli.skip.defunc ? Phase::PreDefunc : Phase::PostDefunc)) return 1; }
-  if (!cli.skip.arrays) { arr = runArraysAndRangeify(mod, target); if (!checkStage("arrays", cli.skip.defunc ? Phase::PreDefunc : Phase::PostArrays)) return 1; }
   const LayoutTable layouts = computeLayouts(mod, target);
   if (cli.dumpLayout) dumpLayoutTable(std::cerr, layouts);
-  if (!cli.skip.memory && target.backend == BackendKind::LLVM) {
-    ms = runMemoryPass(mod, layouts);
-    if (!ms.refusalError.empty()) { std::cerr << ms.refusalError << "\n"; return 3; }
-    if (!checkStage("memory", Phase::PostMemory)) return 1;
-  }
-  if (!cli.skip.tail && target.backend == BackendKind::LLVM) {
-    ts = runTailAndFramePass(mod, layouts);
-    if (!checkStage("tail", Phase::PostFrames)) return 1;
-  }
-
-  if (cli.showStats)
-    std::cerr << describeHwTarget(target)
-              << "stats: defunc(lam=" << ds.lambdasLowered << ",app=" << ds.appliesDispatched
-              << ") rewrite(fold=" << rs.folded << ",cse=" << rs.csed
-              << ",guard=" << rs.guardsEliminated << ",dce=" << rs.dced
-              << ") arrays(tiled=" << arr.rangeLoopsTiled << ",gpuKernels=" << arr.gpuKernelsExtracted
-              << ") memory(borrow=" << ms.borrowParams << ",dup=" << ms.dupsInserted
-              << ",drop=" << ms.dropsInserted << ",reset=" << ms.resetsInserted << ",reuse=" << ms.reusesPaired
-              << ") tail(musttail=" << ts.tailCallsMarked << ",trmc=" << ts.trmcLoopsLowered
-              << ",frames=" << ts.frameCyclesFound << ")\n";
 
   if (cli.emit == EmitKind::Uir) return emitTextOrFail(cli.outputPath, printModule(mod));
   if (cli.emit == EmitKind::Metal || cli.emit == EmitKind::Ptx) {
     const bool isMetal = (cli.emit == EmitKind::Metal);
-    HwTarget gpuT = (target.backend == (isMetal ? BackendKind::Metal : BackendKind::PTX))
-                        ? target : hwTargetFor(isMetal ? TargetId::MetalM6 : TargetId::PtxSm86);
-    if (arr.gpuKernels.empty() && !cli.skip.arrays) arr = runArraysAndRangeify(mod, gpuT);
+    const HwTarget gpuT = (target.backend == (isMetal ? BackendKind::Metal : BackendKind::PTX))
+                              ? target : hwTargetFor(isMetal ? TargetId::MetalM6 : TargetId::PtxSm86);
+    const std::vector<GpuKernelSpec> kernels = extractGpuKernels(mod, gpuT);
+    if (cli.showStats) std::cerr << describeHwTarget(gpuT) << "gpuKernels=" << kernels.size() << "\n";
     if (isMetal) {
-      auto mRes = emitMetal(mod, arr.gpuKernels, gpuT);
+      auto mRes = emitMetal(mod, kernels, gpuT);
       if (!mRes) return fail(mRes.error());
       if (int rc = emitTextOrFail(cli.outputPath, mRes->mslSource); rc != 0) return rc;
       if (cli.runMetal) { if (auto r = runLiveMetalDemo(cli.demo, *mRes); !r) return fail(r.error()); }
       return 0;
     }
-    auto pRes = emitPTX(mod, arr.gpuKernels, gpuT);
+    auto pRes = emitPTX(mod, kernels, gpuT);
     return pRes ? emitTextOrFail(cli.outputPath, pRes->ptxSource) : fail(pRes.error());
   }
 
@@ -162,19 +133,17 @@ int main(int argc, char **argv) {
   auto llvmRes = emitLLVM(mod, layouts, emitOpts);
   if (!llvmRes) return fail(llvmRes.error());
   if (cli.showStats)
-    std::cerr << "llvm: maxFrame=" << llvmRes->maxFrameBytes << "B maxStack=" << llvmRes->maxStackBytes << "B\n";
-  if (cli.emit == EmitKind::Llvm) return emitTextOrFail(cli.outputPath, llvmRes->llvmIr);
-  if (cli.emit == EmitKind::Asm) return emitTextOrFail(cli.outputPath, llvmRes->asmText);
+    std::cerr << describeHwTarget(target)
+              << "llvm: maxFrame=" << llvmRes->maxFrameBytes << "B maxStack=" << llvmRes->maxStackBytes << "B\n";
+  if (cli.emit == EmitKind::Llvm || cli.emit == EmitKind::Asm)
+    return emitTextOrFail(cli.outputPath, cli.emit == EmitKind::Llvm ? llvmRes->llvmIr : llvmRes->asmText);
   auto writeObj = [&](const std::string &p) {
-    return writeBytes(p, reinterpret_cast<const char *>(llvmRes->objectBytes.data()),
-                      llvmRes->objectBytes.size(), false);
+    return writeOrFail(p, reinterpret_cast<const char *>(llvmRes->objectBytes.data()),
+                       llvmRes->objectBytes.size(), false);
   };
-  if (cli.emit == EmitKind::Obj) {
-    auto w = writeObj(cli.outputPath.empty() ? "a.o" : cli.outputPath);
-    return w ? 0 : fail(w.error());
-  }
-  std::string exeOut = cli.outputPath.empty() ? "a.out" : cli.outputPath, tmpObj = exeOut + ".tmp.o";
-  if (auto w = writeObj(tmpObj); !w) return fail(w.error());
+  if (cli.emit == EmitKind::Obj) return writeObj(cli.outputPath.empty() ? "a.o" : cli.outputPath);
+  const std::string exeOut = cli.outputPath.empty() ? "a.out" : cli.outputPath, tmpObj = exeOut + ".tmp.o";
+  if (int rc = writeObj(tmpObj); rc != 0) return rc;
   auto linkRes = linkExecutable(tmpObj, exeOut, emitOpts, llvmRes->maxStackBytes, llvmRes->maxFrameBytes);
   std::error_code rmEc;
   std::filesystem::remove(tmpObj, rmEc);
