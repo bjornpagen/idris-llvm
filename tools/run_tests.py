@@ -136,11 +136,13 @@ def discover_test(test_dir: Path) -> Optional[TestSpec]:
     cases: list[RunCase] = []
     if refusal is None:
         cases_dir = test_dir / "cases"
+        exp_file = test_dir / "expected"
+        compile_only = exp_file.is_file() and "cases:" not in exp_file.read_text(encoding="utf-8", errors="replace")
         if cases_dir.is_dir():
             cases = [load_case(c, c.name) for c in sorted(cases_dir.iterdir()) if c.is_dir()]
         elif (test_dir / "expected-stdout").is_file() or (test_dir / "expected-ending").is_file():
             cases = [load_case(test_dir, "default")]
-        else:
+        elif not compile_only:
             cases = [RunCase("default", b"", None, None, Ending(EndingKind.RETURNED, 0))]
     return TestSpec(test_dir.name, test_dir, main_idr, pkgs, refusal, tuple(cases))
 

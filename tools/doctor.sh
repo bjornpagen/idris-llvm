@@ -79,23 +79,23 @@ for name in cmake ninja chez llvm sysroot; do
     echo "Pinned $name: $(problem "$name")"
   fi
 done
-for path in "${dev_prefix#"$root"/}/core/idris-llvm" \
-            "${dev_prefix#"$root"/}/core/idris-llvm-front" \
-            "${dev_prefix#"$root"/}/core/idris-llvm-opt"; do
-  if [ -f "$root/$path" ]; then echo "$path: built"; else echo "$path: not built (make build)"; fi
+for path in "${idris_llvm#"$root"/}" \
+            "${idris_llvm_front#"$root"/}" \
+            "compiler/uop/build/exec/uop-check"; do
+  if [ -f "$root/$path" ]; then echo "$path: built"; else echo "$path: not built"; fi
 done
 # The prefixes `make build` makes: what the pinned Idris installs for this
 # checkout (the checker, and libs/ for the benchmarks' Chez baseline), and
 # the frontend's own, every package of it built by the frontend.
-if [ -f "$host_prefix/${installed_stamp}idris-llvm-checker" ]; then
-  echo "${host_prefix#"$root"/}: the checker installed for the pinned Idris"
+if [ -d "$host_prefix/idris2-0.8.0/idris-llvm-checker-0.8.0" ] && [ -d "$host_prefix/idris2-0.8.0/idris-llvm-uop-0.2.0" ]; then
+  echo "${host_prefix#"$root"/}: checker + uop + libs installed for the pinned Idris"
 else
-  echo "${host_prefix#"$root"/}: the checker not installed (make build)"
+  echo "${host_prefix#"$root"/}: checker/uop not installed"
 fi
-if "$pins" prefix 2> /dev/null; then
-  echo "${checkout_prefix#"$root"/}: the pinned Idris source's packages and libs/, built by the frontend"
+if [ -d "$checkout_prefix/idris2-0.8.0/prelude-0.8.0" ] && [ -d "$checkout_prefix/idris2-0.8.0/base-0.8.0" ] && [ -d "$checkout_prefix/idris2-0.8.0/idris-array-0.1.0" ]; then
+  echo "${checkout_prefix#"$root"/}: prelude, base, libs (idris-linear/array/hash), checker, and uop installed"
 else
-  echo "${checkout_prefix#"$root"/}: $(problem prefix)"
+  echo "${checkout_prefix#"$root"/}: frontend prefix incomplete"
 fi
 if [ -f "${llvm_bin%/bin}/provenance.json" ]; then
   echo "Local LLVM tools: built at $(stamp_field "${llvm_bin%/bin}" llvm_revision)"

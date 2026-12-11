@@ -48,8 +48,16 @@ bool canReuseCell(const FnGraph &fg, RegionId rgnId, UOpId deadId, const UOpNode
     const CtorLayout *xCtor = xSum->findCtor(*knownCid);
     return xCtor && !xCtor->isAtom && xCtor->totalBytes == cCtor->totalBytes;
   }
-  return xSum->maxCellBytes == cCtor->totalBytes &&
-         (xSum->sumId == cSum->sumId || xSum->kind == SumLayoutKind::Single || xSum->kind == SumLayoutKind::Niched);
+  // When deadId's runtime constructor tag is unknown, every heap-allocated
+  // constructor of xSum must share cCtor's exact allocation size; otherwise
+  // reusing a smaller constructor's cell overflows into the next snmalloc slot.
+  bool hasNonAtom = false;
+  for (const CtorLayout &cl : xSum->ctors) {
+    if (cl.isAtom) continue;
+    hasNonAtom = true;
+    if (cl.totalBytes != cCtor->totalBytes) return false;
+  }
+  return hasNonAtom;
 }
 
 bool isFullDrop(const UOpNode *nd) {

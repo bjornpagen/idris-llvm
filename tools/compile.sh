@@ -1,61 +1,35 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# Compiles an Idris 2 program or canonical .uir module with idris-llvm:
-#     tools/compile.sh [OPTION]... SOURCE OUTPUT
-# Runs the two-stage pipeline (idris-llvm-front -> .uir -> idris-llvm -> native PIE)
-# and leaves the executable at build/exec/<name of OUTPUT> in SOURCE's directory.
+# Compile an Idris 2 program to a native executable via idris-llvm-front + idris-llvm.
+# Usage: tools/compile.sh [-p PKG ...] [--checked] [--no-opt] <Main.idr> <out-name>
+set -eu
+
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tools/toolchain.sh"
 
-[ $# -ge 2 ] || { echo "usage: tools/compile.sh [OPTION]... SOURCE OUTPUT" >&2; exit 2; }
-n=$#
-i=0
-front_opts=""
-comp_opts=""
-expect_pkg=0
-for argument do
-  i=$((i + 1))
-  if [ "$i" -eq $((n - 1)) ]; then
-    source=$argument
-  elif [ "$i" -eq "$n" ]; then
-    output=$argument
-  elif [ "$expect_pkg" -eq 1 ]; then
-    front_opts="$front_opts -p $argument"
-    expect_pkg=0
-  else
-    case $argument in
-      -p|--package) expect_pkg=1 ;;
-      --no-prelude|--total|--no-verify|--dump-uir) front_opts="$front_opts $argument" ;;
-      --num-threads=*) ;;
-      *) comp_opts="$comp_opts $argument" ;;
-    esac
-  fi
+pkgs=""
+comp_flags=""
+while [ $# -gt 2 ]; do
+  case "$1" in
+    -p) pkgs="$pkgs -p $2"; shift 2 ;;
+    --checked|--no-opt|--verify) comp_flags="$comp_flags $1"; shift ;;
+    *) break ;;
+  esac
 done
-[ -f "$source" ] || { echo "error: $source: no such file" >&2; exit 1; }
-directory=$(cd "$(dirname "$source")" && pwd)
-name=${output##*/}
-cd "$directory" || exit 1
-mkdir -p build/exec
 
-case ${source##*.} in
-  uir)
-    # shellcheck disable=SC2086
-    "$idris_llvm" $comp_opts "${source##*/}" -o "build/exec/$name"
-    status=$?
-    ;;
-  *)
-    uir_out="build/exec/$name.uir"
-    # shellcheck disable=SC2086
-    CHEZ="$chez_scheme" PATH="$chez_prefix/bin:$PATH" \
-      "$idris_llvm_front" "${source##*/}" -o "$uir_out" --prefix "$checkout_prefix" --no-verify $front_opts
-    status=$?
-    if [ "$status" -eq 0 ]; then
-      # shellcheck disable=SC2086
-      "$idris_llvm" $comp_opts "$uir_out" -o "build/exec/$name"
-      status=$?
-    fi
-    ;;
-esac
-[ "$status" -eq 0 ] || { echo "error: compiling $source failed" >&2; exit "$status"; }
-echo "$directory/build/exec/$name"
+[ $# -eq 2 ] || { echo "usage: tools/compile.sh [-p PKG ...] [--checked] [--no-opt] <Main.idr> <out-name>" >&2; exit 2; }
+src=$1
+out_name=$2
+src_dir=$(cd "$(dirname "$src")" && pwd)
+src_base=$(basename "$src")
+out_dir="$src_dir/build/exec"
+mkdir -p "$out_dir"
+uir="$out_dir/$out_name.uir"
+exe="$out_dir/$out_name"
+
+# shellcheck disable=SC2086
+(cd "$src_dir" && "$idris_llvm_front" "$src_base" $pkgs --prefix "$checkout_prefix" -o "$uir")
+# shellcheck disable=SC2086
+"$idris_llvm" "$uir" $comp_flags -o "$exe"
+rm -f "$uir"
