@@ -395,11 +395,16 @@ rewriteDivConstFn fg = runST (\s => do
       Just pe => do resId <- emitPeepST rw nd1.home pe; insertNatMap subs nd1.nodeId resId; writeSTRef chg True)
   didChg <- readSTRef chg
   ifST (not didChg) (pure fg) (do
+    ndsRaw <- toListSTVec out
+    ndsOut <- newSTVec {s} (length ndsRaw)
+    forEachST ndsRaw (\nd => do
+      ss' <- remapSrcST subs nd.src
+      _ <- pushSTVec ndsOut ({ src := ss' } nd); pure ())
     rgnsOut <- newSTVec {s} (length fg.regions)
     forEachST fg.regions (\rn => do
       ss' <- remapSrcST subs rn.stmts; tm' <- lookupNatMapOr subs rn.term rn.term
       _ <- pushSTVec rgnsOut ({ stmts := ss', term := tm' } rn); pure ())
-    nds' <- toListSTVec out; rgs' <- toListSTVec rgnsOut
+    nds' <- toListSTVec ndsOut; rgs' <- toListSTVec rgnsOut
     pure ({ nodes := nds', regions := rgs' } fg)))
 
 ||| Apply `DivConst` + branchless peepholes across every function in a `UIRModule`.

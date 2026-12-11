@@ -289,7 +289,7 @@ record VerifiedDFlashT16 where
   spec            : DFlashT16Spec
   profile         : TpuGenProfile
   0 vmemOk        : LTE spec.vmemEstBytes profile.vmemPerCoreBytes
-  0 hiddenAligned : AlignedVregTile dflashBlockT spec.hiddenDim
+  0 hiddenAligned : AlignedVregTile UOp.Emit.TPU.Kernels.dflashBlockT spec.hiddenDim
 
 ||| Parse and verify a DFlash `T=16` schedule against `tpu-v6e` (`32 MiB`) or
 ||| `tpu-v7` (`64 MiB`) static VMEM capacity and `(8, 128)` VREG alignment.

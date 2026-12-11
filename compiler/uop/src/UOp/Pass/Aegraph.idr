@@ -25,9 +25,14 @@ import UOp.Wire
 %hide Prelude.(>>)
 %default total
 
--- 1. Stats, target cost model, deterministic order, and barrier classification
+-- 1. Stats, FP contraction policy, target cost model, deterministic order, and barrier classification
 public export maxEClassAlts : Nat; maxEClassAlts = 4
 public export ChoiceKey : Type; ChoiceKey = (Nat, Bits8, UOpId)
+||| Floating-point contraction policy: `FpStrict` enforces IEEE-754 two-rounding
+||| semantics (never contracts `fmul + fadd -> fma` or unfuses explicit `AluFma`);
+||| `FpAllowContract` permits bidirectional FMA fusion/unfusion according to `tgt.hasFma`.
+public export data FpContract = FpStrict | FpAllowContract
+public export Eq FpContract where FpStrict == FpStrict = True; FpAllowContract == FpAllowContract = True; _ == _ = False
 public export
 record AegraphStats where
   constructor MkAegraphStats
@@ -57,6 +62,12 @@ public export isMemBarrierStmt : UOpNode -> Bool
 isMemBarrierStmt nd = case (nd.op, nd.arg) of
   (OpExtCall, ArgExtSym sid nm) => maybe True (\bs => let s = builtinExtSym bs in s.mem == MemWrite || s.flags.writesRc) (resolveBuiltinSym sid nm)
   (OpApply, _) => True; (OpBarrier, _) => True; (OpLoop, _) => True; (OpRange, _) => True; (OpReduce, _) => True; (OpJoin, _) => True; _ => opWritesMemory nd.op
+isPureExtNode : UOpNode -> Bool
+isPureExtNode nd = case (nd.op, nd.arg) of
+  (OpExtCall, ArgExtSym sid nm) => maybe False (extCanHashCons . builtinExtSym) (resolveBuiltinSym sid nm)
+  _ => False
+isAePureNode : UOpNode -> Bool
+isAePureNode nd = opRole nd.op == RolePure || isPureExtNode nd
 
 -- 2. Dual-epoch `ScopedGvn`: `PlanePure` (never evicted) vs `PlaneHeap` (O(1) epoch barrier)
 public export data GvnPlane = PlanePure | PlaneHeap
@@ -114,11 +125,11 @@ emptyClass : Nat -> EClass; emptyClass cap = MkEClass [] (999999999, 255, cap) 0
 export
 record AeGraph (0 s : Type) where
   constructor MkAeGraph
-  tgt : HwTarget; cap : Nat; nextId : STRef s UOpId; uf : STUnionFind s; nodes : STIdTable s (Maybe UOpNode); classes : STIdTable s EClass
+  fpMode : FpContract; tgt : HwTarget; cap : Nat; nextId : STRef s UOpId; uf : STUnionFind s; nodes : STIdTable s (Maybe UOpNode); classes : STIdTable s EClass
   gvn : ScopedGvn s; conInfo : STNatMap s (Nat, ConInfo); resetSet : STBitSet s; inNodes : STIdTable s (Maybe UOpNode); pureDone : STBitSet s; keptStmts : STIdTable s (List UOpId)
   mergedRef, rwRef, gvnHitRef : STRef s Nat
-export newAeGraph : HwTarget -> (inCap, aeCap, rgnCap : Nat) -> ST s (AeGraph s)
-newAeGraph tgt inCap aeCap rgnCap = pure (MkAeGraph tgt aeCap !(newSTRef inCap) !(newSTUnionFind aeCap) !(newSTIdTable aeCap Nothing) !(newSTIdTable aeCap (emptyClass aeCap)) !(newScopedGvn (max 64 inCap)) !(newSTNatMap (max 16 (divNatNZ inCap 4 ItIsSucc))) !(newSTBitSet (max 1 inCap)) !(newSTIdTable (max 1 inCap) Nothing) !(newSTBitSet aeCap) !(newSTIdTable (max 1 rgnCap) []) !(newSTRef 0) !(newSTRef 0) !(newSTRef 0))
+export newAeGraph : FpContract -> HwTarget -> (inCap, aeCap, rgnCap : Nat) -> ST s (AeGraph s)
+newAeGraph fpMode tgt inCap aeCap rgnCap = pure (MkAeGraph fpMode tgt aeCap !(newSTRef inCap) !(newSTUnionFind aeCap) !(newSTIdTable aeCap Nothing) !(newSTIdTable aeCap (emptyClass aeCap)) !(newScopedGvn (max 64 inCap)) !(newSTNatMap (max 16 (divNatNZ inCap 4 ItIsSucc))) !(newSTBitSet (max 1 inCap)) !(newSTIdTable (max 1 inCap) Nothing) !(newSTBitSet aeCap) !(newSTIdTable (max 1 rgnCap) []) !(newSTRef 0) !(newSTRef 0) !(newSTRef 0))
 readClass : AeGraph s -> UOpId -> ST s EClass; readClass ae u = readIdTableOr ae.classes !(findUF ae.uf u) (emptyClass ae.cap)
 export extractBest : AeGraph s -> UOpId -> ST s ChoiceKey; extractBest ae u = map (.best) (readClass ae u)
 nodeTyOf : AeGraph s -> EClass -> ST s (Maybe Ty); nodeTyOf ae ec = map (map (.ty)) (readIdTableOr ae.nodes (snd (snd ec.best)) Nothing)
@@ -132,7 +143,7 @@ nodeDagCost ae op arg repSrcs = let uniq = dedupUIds repSrcs in pure (targetOpCo
     cOf : UOpId -> ST s Nat; cOf r = map Builtin.fst (extractBest ae r)
     goSum : List UOpId -> Nat -> ST s Nat; goSum [] a = pure a; goSum (r :: rs) a = goSum rs (a + !(cOf r))
     anyRep : List UOpId -> UOpId -> ST s Bool; anyRep [] _ = pure False; anyRep (x :: xs) t = ifST (!(findUF ae.uf x) == t) (pure True) (anyRep xs t)
-    inOth : UOpId -> List UOpId -> ST s Bool; inOth _ [] = pure False; inOth t (o :: os) = ifST (o == t) (inOth t os) (do (_, _, bid) <- extractBest ae o; hit <- (case !(readIdTableOr ae.nodes bid Nothing) of Just nd => if opRole nd.op == RolePure && nd.op /= OpConst then anyRep nd.src t else pure False; Nothing => pure False); ifST hit (pure True) (inOth t os))
+    inOth : UOpId -> List UOpId -> ST s Bool; inOth _ [] = pure False; inOth t (o :: os) = ifST (o == t) (inOth t os) (do (_, _, bid) <- extractBest ae o; hit <- (case !(readIdTableOr ae.nodes bid Nothing) of Just nd => if isAePureNode nd && nd.op /= OpConst then anyRep nd.src t else pure False; Nothing => pure False); ifST hit (pure True) (inOth t os))
     goSh : List UOpId -> List UOpId -> Nat -> ST s Nat; goSh [] _ a = pure a; goSh (r :: rs) u a = ifST !(inOth r u) (goSh rs u (a + !(cOf r))) (goSh rs u a)
 
 unionInto : AeGraph s -> UOpId -> UOpId -> ST s UOpId
@@ -278,14 +289,14 @@ addEagerAlts ae cls OpAlu ty home [r1, r2] (ArgAlu aop) = do
   case mAsc of
     Just c => pure (Just c)
     Nothing => case aop of
-      AluFAdd => do whenST (isFloatTy ty) (do whenJustST !(matchBin ae r1 (== AluFMul)) (\(_, a, b) => attachAlt ae cls OpAlu ty home [a, b, r2] (ArgAlu AluFma)); whenJustST !(matchBin ae r2 (== AluFMul)) (\(_, a, b) => attachAlt ae cls OpAlu ty home [a, b, r1] (ArgAlu AluFma))); pure Nothing
+      AluFAdd => do whenST (ae.fpMode == FpAllowContract && isFloatTy ty) (do whenJustST !(matchBin ae r1 (== AluFMul)) (\(_, a, b) => attachAlt ae cls OpAlu ty home [a, b, r2] (ArgAlu AluFma)); whenJustST !(matchBin ae r2 (== AluFMul)) (\(_, a, b) => attachAlt ae cls OpAlu ty home [a, b, r1] (ArgAlu AluFma))); pure Nothing
       AluAdd => case ty of TInt w s => (case (!(matchBinC ae r1 (== AluMul)), !(matchBinC ae r2 (== AluMul))) of (Just (_, x1, v1), Just (_, x2, v2)) => ifST (x1 == x2) (emitMulC ae cls home w s x1 (bitAdd w v1 v2)) (pure Nothing); _ => pure Nothing); _ => pure Nothing
       AluSub => do whenJustST !(matchUn ae r2 AluNeg) (\y => attachAlt ae cls OpAlu ty home [r1, y] (ArgAlu AluAdd)); pure Nothing
       AluMul => case (ty, bitsVal e2.constOf) of (TInt w s, Just (_, _, u)) => (do mulStrength ae cls home w s r1 u; pure Nothing); _ => pure Nothing
       AluXor => do whenJustST (bitsVal e2.constOf) (\(w, _, u) => whenST (u == widthMod w - 1) (attachAlt ae cls OpAlu ty home [r1] (ArgAlu AluBitNot))); pure Nothing
       AluAnd => (do deM AluOr; pure Nothing); AluOr => (do deM AluAnd; pure Nothing); _ => pure Nothing
   where deM : AluOp -> ST s (); deM dual = case (!(matchUn ae r1 AluBitNot), !(matchUn ae r2 AluBitNot)) of (Just a, Just b) => (do u <- internFresh ae OpAlu ty home [a, b] (ArgAlu dual) Nothing; attachAlt ae cls OpAlu ty home [u] (ArgAlu AluBitNot)); _ => pure ()
-addEagerAlts ae cls OpAlu ty home [a, b, c] (ArgAlu AluFma) = do whenST (isFloatTy ty) (do m <- internFresh ae OpAlu ty home [a, b] (ArgAlu AluFMul) Nothing; attachAlt ae cls OpAlu ty home [m, c] (ArgAlu AluFAdd)); pure Nothing
+addEagerAlts ae cls OpAlu ty home [a, b, c] (ArgAlu AluFma) = do whenST (ae.fpMode == FpAllowContract && isFloatTy ty) (do m <- internFresh ae OpAlu ty home [a, b] (ArgAlu AluFMul) Nothing; attachAlt ae cls OpAlu ty home [m, c] (ArgAlu AluFAdd)); pure Nothing
 addEagerAlts ae cls OpWhere ty home [c, t, f] ArgNone = do
   et <- readClass ae t; ef <- readClass ae f
   case (et.constOf, ef.constOf) of
@@ -323,7 +334,7 @@ mutual
   processPureId Z ae _ u = findUF ae.uf u
   processPureId (S fuel) ae curR u = ifST !(testBitST ae.pureDone u) (findUF ae.uf u) (do
     Just nd <- readIdTableOr ae.inNodes u Nothing | Nothing => findUF ae.uf u
-    ifST (opRole nd.op /= RolePure) (findUF ae.uf u) (do
+    ifST (not (isAePureNode nd)) (findUF ae.uf u) (do
       rSrcs <- canonSrcs ae nd.op nd.arg !(mapListST (processPureId fuel ae curR) nd.src)
       (isH, plane) <- pure (let h = isHeapReadOp nd.op in (h, if h then PlaneHeap else PlanePure))
       case !(ifST (nd.flags /= 0) (pure Nothing) (lookupGvn ae.gvn plane nd.op nd.ty rSrcs nd.arg)) of
@@ -344,11 +355,12 @@ mutual
       keptRev <- newSTRef (the (List UOpId) []); defRgns <- newSTRef (the (List RegionId) [])
       forEachST rn.stmts (\sid => whenJustST !(readIdTableOr ae.inNodes sid Nothing) (\nd => do
         rSrcs <- mapListST (processPureId (S ae.cap) ae rid) nd.src; nd1 <- pure ({ src := rSrcs } nd)
-        ifST (isHeapReadOp nd1.op || nd1.op == OpLoad) (handleHeap rid sid nd1 keptRev) (do
-          _ <- setClassNode ae sid nd1 0 0 Nothing; modifySTRef keptRev (sid ::)
-          case (nd1.op, nd1.arg) of (OpCon, ArgCon sId cId 0) => unlessST !(testBitST ae.resetSet sid) (insertNatMap ae.conInfo sid (!(readSTRef ae.gvn.heapEp), MkConInfo sid sId cId 0 rSrcs)); _ => pure ()
-          (immK, latK) <- pure (stmtKids nd1); forEachST immK (\(kr, md) => withGvnScope ae.gvn md (processRegionP1 rFuel ae rTbl vis kr)); forEachST latK (\kr => modifySTRef defRgns (kr ::))
-          whenST (isMemBarrierStmt nd1) (evictHeapGvn ae.gvn))))
+        ifST (isHeapReadOp nd1.op || nd1.op == OpLoad) (handleHeap rid sid nd1 keptRev)
+          (ifST (isPureExtNode nd1 && nd1.flags == 0) (do _ <- processPureId (S ae.cap) ae rid sid; pure ()) (do
+            _ <- setClassNode ae sid nd1 0 0 Nothing; modifySTRef keptRev (sid ::)
+            case (nd1.op, nd1.arg) of (OpCon, ArgCon sId cId 0) => unlessST !(testBitST ae.resetSet sid) (insertNatMap ae.conInfo sid (!(readSTRef ae.gvn.heapEp), MkConInfo sid sId cId 0 rSrcs)); _ => pure ()
+            (immK, latK) <- pure (stmtKids nd1); forEachST immK (\(kr, md) => withGvnScope ae.gvn md (processRegionP1 rFuel ae rTbl vis kr)); forEachST latK (\kr => modifySTRef defRgns (kr ::))
+            whenST (isMemBarrierStmt nd1) (evictHeapGvn ae.gvn)))))
       writeIdTable ae.keptStmts rid !(map reverse (readSTRef keptRev))
       whenJustST !(readIdTableOr ae.inNodes rn.term Nothing) (\tn => do rSrcs <- mapListST (processPureId (S ae.cap) ae rid) tn.src; writeIdTable ae.nodes tn.nodeId (Just ({ src := rSrcs } tn)); forEachST (termKids tn) (\(kr, md) => withGvnScope ae.gvn md (processRegionP1 rFuel ae rTbl vis kr)))
       forEachST !(map reverse (readSTRef defRgns)) (\kr => withGvnScope ae.gvn ScopeBarrier (processRegionP1 rFuel ae rTbl vis kr))))
@@ -368,7 +380,7 @@ mutual
 
 record ElabST (0 s : Type) where
   constructor MkElabST
-  ae : AeGraph s; outN : STVec s UOpNode; outR : STVec s RegionNode; elabMap : STIdTable s (Maybe (Nat, UOpId)); elabTr : STVec s (UOpId, Maybe (Nat, UOpId)); isoEp, nextIso : STRef s Nat
+  ae : AeGraph s; outN : STVec s UOpNode; outRTbl : STIdTable s (Maybe RegionNode); elabMap : STIdTable s (Maybe (Nat, UOpId)); elabTr : STVec s (UOpId, Maybe (Nat, UOpId)); isoEp, nextIso : STRef s Nat
 bindElab : ElabST s -> UOpId -> UOpId -> ST s (); bindElab el rep oid = do _ <- pushSTVec el.elabTr (rep, !(readIdTableOr el.elabMap rep Nothing)); writeIdTable el.elabMap rep (Just (!(readSTRef el.isoEp), oid))
 emitOut : ElabST s -> Op -> Bits16 -> Ty -> RegionId -> List UOpId -> ArgPayload -> ST s UOpId; emitOut el op fl ty h ss a = do oid <- lenSTVec el.outN; _ <- pushSTVec el.outN (MkUOpNode oid op fl ty h ss a); pure oid
 
@@ -396,22 +408,29 @@ mutual
       oid <- emitOut el nd.op nd.flags nd.ty rid !(mapListST (elabClass (S el.ae.cap) el rid) nd.src) nd.arg; bindElab el !(findUF el.ae.uf sid) oid; modifySTRef outS (oid ::)
       (immK, latK) <- pure (stmtKids nd); forEachST immK (\(kr, _) => elabRegionP2 rFuel el rTbl vis kr); forEachST latK (\kr => modifySTRef defR (kr ::))))
     Just tn <- readIdTableOr el.ae.nodes rn.term Nothing | Nothing => pure ()
-    outT <- emitOut el tn.op tn.flags tn.ty rid !(mapListST (elabClass (S el.ae.cap) el rid) tn.src) tn.arg; _ <- pushSTVec el.outR (MkRegionNode rid rn.parent rn.kind outP !(map reverse (readSTRef outS)) outT)
+    outT <- emitOut el tn.op tn.flags tn.ty rid !(mapListST (elabClass (S el.ae.cap) el rid) tn.src) tn.arg; writeIdTable el.outRTbl rid (Just (MkRegionNode rid rn.parent rn.kind outP !(map reverse (readSTRef outS)) outT))
     forEachST (termKids tn) (\(kr, _) => elabRegionP2 rFuel el rTbl vis kr); forEachST !(map reverse (readSTRef defR)) (\kr => elabRegionP2 rFuel el rTbl vis kr)
     forRangeST savedTr !(lenSTVec el.elabTr) (\_ => whenJustST !(popSTVec el.elabTr) (\(r, prev) => writeIdTable el.elabMap r prev)); writeSTRef el.isoEp savedIso)
 
-public export aegraphFn : HwTarget -> TypeEnv -> FnGraph -> (FnGraph, AegraphStats)
-aegraphFn tgt _ fg =
+public export aegraphFnWith : FpContract -> HwTarget -> TypeEnv -> FnGraph -> (FnGraph, AegraphStats)
+aegraphFnWith fpMode tgt _ fg =
   let inCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes; rgnCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions; aeCap = max 32 (inCap + length fg.nodes * 8 + 32); rFuel = S (S (length fg.regions)) in
   runST (\s => do
-    ae <- newAeGraph {s} tgt inCap aeCap rgnCap; rTbl <- newSTIdTable rgnCap (the (Maybe RegionNode) Nothing)
+    ae <- newAeGraph {s} fpMode tgt inCap aeCap rgnCap; rTbl <- newSTIdTable rgnCap (the (Maybe RegionNode) Nothing)
     forEachST fg.nodes (\nd => do writeIdTable ae.inNodes nd.nodeId (Just nd); case (nd.op, nd.src) of (OpReset, x :: _) => setBitST ae.resetSet x; _ => pure ())
     forEachST fg.regions (\rn => writeIdTable rTbl rn.rgnId (Just rn)); processRegionP1 rFuel ae rTbl !(newSTBitSet rgnCap) fg.root
-    outN <- newSTVec (length fg.nodes); outR <- newSTVec (length fg.regions)
-    elabRegionP2 rFuel (MkElabST ae outN outR !(newSTIdTable aeCap Nothing) !(newSTVec (max 32 (length fg.nodes))) !(newSTRef 0) !(newSTRef 0)) rTbl !(newSTBitSet rgnCap) fg.root
+    outN <- newSTVec (length fg.nodes); outRTbl <- newSTIdTable rgnCap (the (Maybe RegionNode) Nothing)
+    elabRegionP2 rFuel (MkElabST ae outN outRTbl !(newSTIdTable aeCap Nothing) !(newSTVec (max 32 (length fg.nodes))) !(newSTRef 0) !(newSTRef 0)) rTbl !(newSTBitSet rgnCap) fg.root
+    outR <- newSTVec (length fg.regions)
+    forRangeST 0 rgnCap (\rid => whenJustST !(readIdTableOr outRTbl rid Nothing) (\rn => do _ <- pushSTVec outR rn; pure ()))
     ns' <- toListSTVec outN; rs' <- toListSTVec outR
     pure (MkFnGraph fg.fnName fg.params fg.retTy fg.root ns' rs', MkAegraphStats !(readSTRef ae.mergedRef) !(readSTRef ae.rwRef) !(readSTRef ae.gvnHitRef) (length ns') (minus (length fg.nodes) (length ns'))))
 
+public export aegraphFn : HwTarget -> TypeEnv -> FnGraph -> (FnGraph, AegraphStats)
+aegraphFn = aegraphFnWith FpAllowContract
+
+public export aegraphModuleWith : FpContract -> HwTarget -> UIRModule -> (UIRModule, AegraphStats)
+aegraphModuleWith fpMode tgt m = let tenv = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums) []; (fnsRev, st) = foldl (\(acc, s), fg => let (f1, s1) = aegraphFnWith fpMode tgt tenv fg in (f1 :: acc, addAegraphStats s s1)) ([], zeroAegraphStats) m.fns in ({ fns := reverse fnsRev } m, st)
 public export aegraphModuleWithStats : HwTarget -> UIRModule -> (UIRModule, AegraphStats)
-aegraphModuleWithStats tgt m = let tenv = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums) []; (fnsRev, st) = foldl (\(acc, s), fg => let (f1, s1) = aegraphFn tgt tenv fg in (f1 :: acc, addAegraphStats s s1)) ([], zeroAegraphStats) m.fns in ({ fns := reverse fnsRev } m, st)
+aegraphModuleWithStats = aegraphModuleWith FpStrict
 public export aegraphModule : HwTarget -> UIRModule -> UIRModule; aegraphModule tgt m = Builtin.fst (aegraphModuleWithStats tgt m)

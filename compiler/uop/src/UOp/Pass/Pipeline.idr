@@ -189,10 +189,20 @@ mapLeft : (e -> e') -> Either e a -> Either e' a
 mapLeft f (Left e)  = Left (f e)
 mapLeft _ (Right x) = Right x
 
+runAegraphAndDivConst : HwTarget -> UIRModule -> UIRModule
+runAegraphAndDivConst target m0 =
+  let tenv = UOp.Pass.Rewrite.moduleTypeEnv m0
+      fns' = map (\fg0 =>
+               let fg1 = Builtin.fst (aegraphFnWith FpStrict target tenv fg0)
+                   fg2 = rewriteDivConstFn fg1
+               in if fg2 == fg1 then fg1
+                  else Builtin.fst (aegraphFnWith FpStrict target tenv fg2)) m0.fns
+  in { fns := fns' } m0
+
 ||| Execute the complete pure Idris 2 middle-end with phase verification gates
 ||| after every single stage:
 |||   Input(PreDefunc) -> Defunc(PostDefunc) -> Inline(PostDefunc)
-|||   -> Rewrite+Zone -> MemoizeCafs -> StrWriter(PostDefunc)
+|||   -> Rewrite+Zone -> Aegraph+DivConst -> MemoizeCafs -> StrWriter(PostDefunc)
 |||   -> Arrays+Rangeify(PostArrays) -> Layout -> StaticPromote
 |||   -> Borrow + Perceus + FBIP Reuse(PostMemory + verifyPerceus)
 |||   -> Tail (musttail + TRMC + AccumLoop + SelfTailLoop)
@@ -206,7 +216,7 @@ runMiddleEndOpts skipRewrite target mod0 = do
   let (mod1i, iStats0) = inlineModuleWithStats (UOp.Pass.Rewrite.moduleTypeEnv mod1) mod1
   vInline     <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (verifyModule PhPostDefunc mod1i)
   let (mod2, rStats) = if skipRewrite then (mod1i, MkRewriteStats 0 0 0 0 0) else rewriteModuleWithStats mod1i
-  let mod2a = if skipRewrite then mod2 else Builtin.fst (aegraphModuleWithStats target (rewriteDivConstModule mod2))
+  let mod2a = if skipRewrite then mod2 else runAegraphAndDivConst target mod2
   let (mod2c, cafCnt) = memoizePureCafs (UOp.Pass.Rewrite.moduleTypeEnv mod2a) mod2a
   let iStats = { cafsMemoized $= (+ cafCnt) } iStats0
   let (mod2s, swStats) = lowerStringWritersWithStats mod2c
