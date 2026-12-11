@@ -561,9 +561,7 @@ splitOneCyclicCallSite sccId nextTag newContFnIdx members layouts fg0 =
                     List RegionId -> List RegionId -> List UOpId -> FnGraph
     rewriteCaller fg origRn rId preStmts cArgs cMem sCaps tOff fBytes tagVal tRgns sDesc td =
       let kept0 = filter (\sid => case lookupNode sid fg.nodes of
-                                    Just sn => case (sn.op, sn.arg) of
-                                      (OpJoin, ArgRegion jr) => not (elem jr sDesc)
-                                      _                      => True
+                                    Just sn => not (isDeadJoin sn)
                                     Nothing => True) preStmts
           (fpId, fg1) = emitFrameOp rId (TInt W64 Signed) FramePush fBytes [] False fg
           (storeIds, fg2) = emitCapStores rId fpId sCaps fg1 []
@@ -579,10 +577,16 @@ splitOneCyclicCallSite sccId nextTag newContFnIdx members layouts fg0 =
           (tcId, fg6) = emitFrameTailCall rId tailArgs cMem.frName fg5
           fg7 = updateRegionT ({ stmts := keptFinal, term := tcId } origRn) fg6
           rgnsPruned  = filter (\r => not (elem r.rgnId sDesc)) fg7.regions
-          nodesPruned = filter (\n => not (elem n.nodeId td &&
+          nodesPruned = filter (\n => not (isDeadJoin n) &&
+                                      not (elem n.nodeId td &&
                                            not (elem n.home tRgns && not (elem n.home sDesc)))) fg7.nodes
       in { regions := rgnsPruned, nodes := nodesPruned } fg7
       where
+        isDeadJoin : UOpNode -> Bool
+        isDeadJoin sn = case (sn.op, sn.arg) of
+          (OpJoin, ArgRegion jr) => elem jr sDesc
+          _                      => False
+
         emitCapStores : RegionId -> UOpId -> List (UOpId, Nat, Ty) -> FnGraph -> List UOpId ->
                         (List UOpId, FnGraph)
         emitCapStores _ _ [] f acc = (reverse acc, f)
