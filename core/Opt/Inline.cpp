@@ -367,7 +367,7 @@ void inlineSingleUseTailCalls(UIRModule &mod) {
                              (mod.fns[calleeIdx].regions[mod.fns[calleeIdx].root].stmts.size() <= 16u || callCount[calleeIdx] <= 16u);
           if (singleUse1 || tiny1) {
             const std::vector<UOpId> args = caller.nodes[sid].src;
-            spliceSubgraph(caller, mod.fns[calleeIdx], curR, mod.fns[calleeIdx].root, args, kNoSubst, true, si, fnByName, callCount, false);
+            spliceSubgraph(caller, mod.fns[calleeIdx], curR, mod.fns[calleeIdx].root, args, kNoSubst, true, si, fnByName, callCount, !singleUse1);
             if (singleUse1) { dead[calleeIdx] = 1; callCount[calleeIdx] = 0; mod.fns[calleeIdx].nodes.clear(); mod.fns[calleeIdx].regions.clear(); anyRemoved = true; }
             else if (callCount[calleeIdx] > 0u) --callCount[calleeIdx];
             changed = progress = true; si = static_cast<size_t>(-1);
@@ -380,7 +380,7 @@ void inlineSingleUseTailCalls(UIRModule &mod) {
         const bool singleUse = (callCount[calleeIdx] == 1u && !info[calleeIdx].hasSingleUseBlock);
         if (singleUse || info[calleeIdx].isLeafTiny1Rgn || info[calleeIdx].isLeafTinySwitch || info[calleeIdx].isTinyLam1Rgn) {
           const std::vector<UOpId> args = caller.nodes[tid].src;
-          spliceSubgraph(caller, mod.fns[calleeIdx], curR, mod.fns[calleeIdx].root, args, kNoSubst, false, 0u, fnByName, callCount, false);
+          spliceSubgraph(caller, mod.fns[calleeIdx], curR, mod.fns[calleeIdx].root, args, kNoSubst, false, 0u, fnByName, callCount, !singleUse);
           if (singleUse) { dead[calleeIdx] = 1; callCount[calleeIdx] = 0; mod.fns[calleeIdx].nodes.clear(); mod.fns[calleeIdx].regions.clear(); anyRemoved = true; }
           else if (callCount[calleeIdx] > 0u) --callCount[calleeIdx];
           changed = progress = true; --ri;
