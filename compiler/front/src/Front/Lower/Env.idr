@@ -134,15 +134,13 @@ remapEnvCaps mapping = go 0
 
     go : Nat -> LocalEnv vs -> LocalEnv vs
     go _ LNil = LNil
-    go i (LCons (VRuntime u t m) rest) =
-      let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping)
-      in LCons (VRuntime u' t' m) (go (S i) rest)
-    go i (LCons (VRefined u t stm) rest) =
-      let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping)
-      in LCons (VRefined u' t' stm) (go (S i) rest)
-    go i (LCons (VStaticCap stm caps) rest) =
-      LCons (VStaticCap stm (remapCaps i 0 caps)) (go (S i) rest)
-    go i (LCons v rest) = LCons v (go (S i) rest)
+    go i (LCons v rest) =
+      let v' = case v of
+                 VRuntime u t m      => let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping) in VRuntime u' t' m
+                 VRefined u t stm    => let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping) in VRefined u' t' stm
+                 VStaticCap stm caps => VStaticCap stm (remapCaps i 0 caps)
+                 _                   => v
+      in LCons v' (go (S i) rest)
 
 public export
 peelCapLams : {0 vars : Scope} -> LocalEnv vars -> Term vars -> List (UOpId, Ty) -> List (Term vars) ->
@@ -189,12 +187,10 @@ public export
 abstractRuntimeLocals : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
                         (ClosedTerm, List (UOpId, Ty))
 abstractRuntimeLocals fc lenv (Local _ _ idx p) =
+  let idLam = Bind fc (MN (known Kx) 0) (Lam fc top Explicit (Erased fc Placeholder)) (Local fc Nothing 0 First) in
   case lookupLocal idx lenv p of
-    VStaticCap cTm cCaps => (cTm, cCaps)
-    VStatic sTm          => (sTm, [])
-    VRuntime u t _       => (Bind fc (MN (known Kx) 0) (Lam fc top Explicit (Erased fc Placeholder)) (Local fc Nothing 0 First), [(u, t)])
-    VRefined u t _       => (Bind fc (MN (known Kx) 0) (Lam fc top Explicit (Erased fc Placeholder)) (Local fc Nothing 0 First), [(u, t)])
-    VErased              => (Erased fc Placeholder, [])
+    VStaticCap cTm cCaps => (cTm, cCaps); VStatic sTm => (sTm, []); VErased => (Erased fc Placeholder, [])
+    VRuntime u t _ => (idLam, [(u, t)]);  VRefined u t _ => (idLam, [(u, t)])
 abstractRuntimeLocals fc lenv tm =
   let slots = collectCaptureSlots (nubNat (liveFreeIndices 0 tm)) lenv
       mkScope : Nat -> List (Nat, Nat, UOpId, Ty) -> (sc : Scope ** SizeOf sc)

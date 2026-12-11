@@ -25,6 +25,7 @@ import Front.Lower.Refine
 import Front.Lower.State
 import Front.Lower.SumType
 import Front.Prims.Arith
+import Front.Prims.Types
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -90,8 +91,8 @@ mutual
         (ord32, b2) = emitCoreExt symBigCmp [scrutUid, zBig] b1
         (isZ, b3)   = cmpEqZero ord32 b2
         (_, _, b4)  = enterSubRegion RgnSwitchArm [] b3
-        zDead = maybe False (\n => let s = show n in s == "Prelude.Types.S" || s == "Data.Fin.FS") mShName
-        sDead = maybe False (\n => let s = show n in s == "Prelude.Types.Z" || s == "Data.Fin.FZ") mShName
+        zDead = maybe False (\n => case classifyDataCon n of Just DCS => True; Just DCFS => True; _ => False) mShName
+        sDead = maybe False (\n => case classifyDataCon n of Just DCZ => True; Just DCFZ => True; _ => False) mShName
         deadArm : FnBuilder -> Core (Either FrontErr (Op, List UOpId, ArgPayload, FnBuilder))
         deadArm bx = ok (OpCrash, [], ArgCrash CrashPremiseFalse (fcToLoc fc), bx)
     bindL (if zDead then deadArm b4 else runBranch innerPredShell True alts b4) $ \(zOp, zS, zA, b5) =>
@@ -106,27 +107,18 @@ mutual
       runBranch _ _ [] b = maybe (emitUnmatchedCrash fc b) (\def => lowerTree cb fc trusted leaf lenv def tgt b) mDef
       runBranch mInnerSh isZero (ConCase cn ctag cargs sc :: rs) b = do
         fullC <- toFullNames cn
-        let sFull = show fullC
-            matchZero = isZero && (sFull == "Prelude.Types.Z" || sFull == "Data.Fin.FZ" || ctag == 0)
-            matchSucc = not isZero && (sFull == "Prelude.Types.S" || sFull == "Data.Fin.FS" || ctag == 1)
-        if matchZero
-          then let vals0 = replicate (length cargs) VErased in
-               if sFull == "Data.Fin.FZ"
-                 then case !(refineEnvForCtor fc lenv scrutTyTerm fullC vals0 b) of
-                        Nothing => ok (OpCrash, [], ArgCrash CrashPremiseFalse (fcToLoc fc), b)
-                        Just (refEnv, vals', b') =>
-                          lowerTree cb fc trusted leaf (prependLocals cargs vals' refEnv) sc tgt b'
-                 else lowerTree cb fc trusted leaf (prependLocals cargs vals0 lenv) sc tgt b
-          else if matchSucc
-            then let (predU, ba) = emitExtPair extBigPred TBig [scrutUid] b
+        let dc = classifyDataCon fullC
+            enterCtor : Bool -> List LocalVal -> FnBuilder -> Core (Either FrontErr (Op, List UOpId, ArgPayload, FnBuilder))
+            enterCtor False vals bx = lowerTree cb fc trusted leaf (prependLocals cargs vals lenv) sc tgt bx
+            enterCtor True vals bx = case !(refineEnvForCtor fc lenv scrutTyTerm fullC vals bx) of
+              Nothing                 => ok (OpCrash, [], ArgCrash CrashPremiseFalse (fcToLoc fc), bx)
+              Just (refEnv, vals', b') => lowerTree cb fc trusted leaf (prependLocals cargs vals' refEnv) sc tgt b'
+        if isZero && (dc == Just DCZ || dc == Just DCFZ || ctag == 0)
+          then enterCtor (dc == Just DCFZ) (replicate (length cargs) VErased) b
+          else if not isZero && (dc == Just DCS || dc == Just DCFS || ctag == 1)
+            then let (predU, ba) = emitRt rtBigPred [scrutUid] b
                      predV = maybe (vRt predU TBig) (VRefined predU TBig) mInnerSh
-                     vals0 = replicate (minus (length cargs) 1) VErased ++ [predV]
-                 in if sFull == "Data.Fin.FS"
-                      then case !(refineEnvForCtor fc lenv scrutTyTerm fullC vals0 ba) of
-                             Nothing => ok (OpCrash, [], ArgCrash CrashPremiseFalse (fcToLoc fc), ba)
-                             Just (refEnv, vals', ba') =>
-                               lowerTree cb fc trusted leaf (prependLocals cargs vals' refEnv) sc tgt ba'
-                      else lowerTree cb fc trusted leaf (prependLocals cargs vals0 lenv) sc tgt ba
+                 in enterCtor (dc == Just DCFS) (replicate (minus (length cargs) 1) VErased ++ [predV]) ba
             else runBranch mInnerSh isZero rs b
       runBranch mInnerSh isZero (_ :: rs) b = runBranch mInnerSh isZero rs b
 
@@ -144,7 +136,7 @@ mutual
         bindL (lowerConstant fc c b0) $ \(cUid, b1) =>
           let (eqBool, b2) = case scrutTy of
                 TF64 => emitAlu AluFEq TBool [scrutUid, cUid] b1
-                TStr => let (cmp32, ba) = emitExtPair extStrCmp (TInt W32 Signed) [scrutUid, cUid] b1 in cmpEqZero cmp32 ba
+                TStr => let (cmp32, ba) = emitRt rtStrCmp [scrutUid, cUid] b1 in cmpEqZero cmp32 ba
                 TBig => let (cmp32, ba) = emitCoreExt symBigCmp [scrutUid, cUid] b1 in cmpEqZero cmp32 ba
                 _    => emitAlu AluEq TBool [scrutUid, cUid] b1
               (_, _, b3) = enterSubRegion RgnSwitchArm [] b2
@@ -168,25 +160,22 @@ mutual
         lowerTree cb fc trusted leaf (LCons VErased (LCons (vRt fUid elemTy) lenv)) sc tgt b1
       (ConCase cn _ cargs sc :: _) => do
         fullC <- toFullNames cn
-        case show fullC of
-          "PrimIO.MkIORes" => do
-            aVal <- case cargs of
-                      [_, _, _] => do
-                        nt <- normaliseHead (substStaticEnv lenv scrutTyTerm)
-                        pure $ case snd (unwindApp nt) of (aTm :: _) => VStatic aTm; [] => VErased
-                      _ => pure VErased
+        let firstTyArg : Bool -> Core LocalVal
+            firstTyArg False = pure VErased
+            firstTyArg True  = do
+              nt <- normaliseHead (substStaticEnv lenv scrutTyTerm)
+              pure $ case snd (unwindApp nt) of (aTm :: _) => VStatic aTm; [] => VErased
+        case classifyDataCon fullC of
+          Just DCMkIORes => do
+            aVal <- firstTyArg (length cargs == 3)
             let vals = case cargs of
                          [_, _, _] => [aVal, vRt scrutUid scrutTy, VErased]
                          [_, _]    => [vRt scrutUid scrutTy, VErased]
                          [_]       => [vRt scrutUid scrutTy]
                          _         => replicate (length cargs) VErased
             lowerTree cb fc trusted leaf (prependLocals cargs vals lenv) sc tgt b0
-          "PrimIO.MkIO" => do
-            aVal <- case cargs of
-                      [_, _] => do
-                        nt <- normaliseHead (substStaticEnv lenv scrutTyTerm)
-                        pure $ case snd (unwindApp nt) of (aTm :: _) => VStatic aTm; [] => VErased
-                      _ => pure VErased
+          Just DCMkIO => do
+            aVal <- firstTyArg (length cargs == 2)
             let vals = case cargs of
                          [_, _] => [aVal, vRt scrutUid scrutTy]
                          _      => replicate (minus (length cargs) 1) VErased ++ [vRt scrutUid scrutTy]
@@ -202,14 +191,13 @@ mutual
       lowerBoolArms _ [] b = ok ([], b)
       lowerBoolArms seen (ConCase cn ctag cargs sc :: rs) b = do
         fullC <- toFullNames cn
-        let key : Integer = if show fullC == "Prelude.Basics.True" || ctag == 1 then 1 else 0
-        if elem key seen
-          then lowerBoolArms seen rs b
+        let key : Integer = if classifyDataCon fullC == Just DCTrue || ctag == 1 then 1 else 0
+        if elem key seen then lowerBoolArms seen rs b
           else let (_, _, ba) = enterSubRegion RgnSwitchArm [] b
-                   innerEnv = prependLocals cargs (replicate (length cargs) VErased) lenv
-             in bindL (lowerTree cb fc trusted leaf innerEnv sc tgt ba) $ \(op, srcs, arg, bb) =>
-                let (armR, bc) = finishSubRegion op srcs arg bb
-                in bindL (lowerBoolArms (key :: seen) rs bc) $ \(rest, bd) => ok ((key, armR) :: rest, bd)
+                   innerEnv   = prependLocals cargs (replicate (length cargs) VErased) lenv in
+               bindL (lowerTree cb fc trusted leaf innerEnv sc tgt ba) $ \(op, srcs, arg, bb) =>
+                 let (armR, bc) = finishSubRegion op srcs arg bb in
+                 bindL (lowerBoolArms (key :: seen) rs bc) $ \(rest, bd) => ok ((key, armR) :: rest, bd)
       lowerBoolArms seen (_ :: rs) b = lowerBoolArms seen rs b
 
       shellCtorName : Core (Maybe Name)
@@ -298,17 +286,17 @@ mutual
                 then case find (\case ConCase {} => True; _ => False) alts of
                   Just (ConCase cn ctag _ _) => do
                     fullC <- toFullNames cn
-                    case show fullC of
-                      "Builtin.MkUnit" => case alts of
+                    case classifyDataCon fullC of
+                      Just DCMkUnit => case alts of
                         (ConCase _ _ cargs sc :: _) =>
                           lowerTree cb fc trusted leaf (prependLocals cargs (replicate (length cargs) VErased) lenv) sc tgt b0
                         _ => ok (OpCrash, [], ArgCrash CrashNoClauseMatched (fcToLoc fc), b0)
-                      "Prelude.Basics.True"  => dispatchUnionScalar sid sinfo TBool "Bool"
-                      "Prelude.Basics.False" => dispatchUnionScalar sid sinfo TBool "Bool"
-                      "Prelude.Types.Z"      => dispatchUnionScalar sid sinfo TBig "Nat"
-                      "Prelude.Types.S"      => dispatchUnionScalar sid sinfo TBig "Nat"
-                      "Data.Fin.FZ"          => dispatchUnionScalar sid sinfo TBig "Fin"
-                      "Data.Fin.FS"          => dispatchUnionScalar sid sinfo TBig "Fin"
+                      Just DCTrue  => dispatchUnionScalar sid sinfo TBool "Bool"
+                      Just DCFalse => dispatchUnionScalar sid sinfo TBool "Bool"
+                      Just DCZ     => dispatchUnionScalar sid sinfo TBig "Nat"
+                      Just DCS     => dispatchUnionScalar sid sinfo TBig "Nat"
+                      Just DCFZ    => dispatchUnionScalar sid sinfo TBig "Fin"
+                      Just DCFS    => dispatchUnionScalar sid sinfo TBig "Fin"
                       _ => bindL (findUnionMemberForCtor fullC ctag sinfo.ctors) $ \case
                              Just (uci, innerSid) =>
                                let (u, b1) = emitField sid uci.ctorId 0 (TSum innerSid) scrutUid b0

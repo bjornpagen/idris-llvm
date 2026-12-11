@@ -45,17 +45,6 @@ idris_rt_big largeOfMagnitude(uint64_t magnitude, int64_t size) {
 
 namespace rt::big {
 
-Operand::Operand(idris_rt_big a) {
-  if (!idris_rt_word_is_small(a)) {
-    const idris_rt_bignum *b = bignum(a);
-    mpz_roinit_n(&view, limbsOf(b), static_cast<mp_size_t>(b->size));
-    return;
-  }
-  int64_t v = idris_rt_small_value(a);
-  limb = v < 0 ? 0 - static_cast<uint64_t>(v) : static_cast<uint64_t>(v);
-  mpz_roinit_n(&view, &limb, v < 0 ? -1 : v > 0 ? 1 : 0);
-}
-
 Made::Made(size_t room) {
   reach(room);
   cell = newBignum(room);
@@ -106,12 +95,7 @@ idris_rt_big Result::finish() {
   return largeOfMagnitude(value, static_cast<int64_t>(wordLimbs));
 }
 
-// The small range's least value is the negative of a magnitude a word
-// holds, so a negative magnitude no greater than it is small.
-idris_rt_big negativeOf(uint64_t magnitude) {
-  constexpr auto smallest = 0 - static_cast<uint64_t>(IDRIS_RT_SMALL_MIN);
-  if (magnitude <= smallest)
-    return idris_rt_small_word(static_cast<int64_t>(0 - magnitude));
+[[gnu::noinline]] idris_rt_big fromNegativeLarge(uint64_t magnitude) {
   return largeOfMagnitude(magnitude, -static_cast<int64_t>(wordLimbs));
 }
 

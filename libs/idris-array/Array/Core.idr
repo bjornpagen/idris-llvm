@@ -12,8 +12,8 @@
 |||
 ||| Every function of the generating set has a body over base's primitive
 ||| arrays: that body is its one meaning, which both hosts run, and
-||| idris-llvm writes each call of one as the tensor operation that
-||| computes the same.
+||| idris-llvm lowers calls on them to the UOp array operations that
+||| compute the same.
 module Array.Core
 
 import public Data.Fin
@@ -126,11 +126,12 @@ following (e :< S m) (p :< j) = case choose (S (finToNat j) < S m) of
 
 ||| The position of an index among the elements of extents, in row-major
 ||| order: the natural it is, as the extents and the index hold their
-||| lengths and positions. An index of one axis is its position, read off
-||| it with no walk of the extents; of more, each axis's position is added
-||| to the frame's times the axis's length.
+||| lengths and positions. One- and two-axis indices compute their offsets
+||| directly without recursing; of more, each axis's position is added to
+||| the frame's times the axis's length.
 position : Extents s -> Index s -> Nat
 position _ ([<] :< j) = finToNat j
+position (_ :< n) ([<] :< i :< j) = finToNat i * n + finToNat j
 position [<] [<] = 0
 position (e :< n) (p :< j) = position e p * n + finToNat j
 
@@ -203,11 +204,15 @@ data Array : (0 s : Shape) -> Type -> Type where
 ||| place. One is only ever given at quantity 1, fresh, to a continuation
 ||| that returns an unrestricted value, so no two references to one exist,
 ||| and no old version of it is read again; it leaves only by `freeze`. It
-||| holds an array whose slots no other reference reaches while it lives,
-||| which is what lets it write them.
+||| holds its extents and slots directly (one cell, not a wrapper around an
+||| immutable `Array`), so every read, write, exchange, and swap chases one
+||| pointer.
 export
 data LArray : (0 s : Shape) -> Type -> Type where
-  Writing : (elements : Array s a) -> LArray s a
+  ||| No element: some axis has no position, so no index reads or writes one.
+  LEmpty : (e : Extents s) -> (0 empty : volume e = Z) -> LArray s a
+  ||| An element at every index, in row-major order, in uniquely owned slots.
+  LStored : (e : Extents s) -> (slots : ArrayData a) -> LArray s a
 
 ||| An array of no axes: one element.
 public export
@@ -281,10 +286,6 @@ build e first write = case start e of
   Elementless empty => Empty e empty
   From i => unsafePerformIO (fromPrim (freshly e (first i) (write i)))
 
-||| Nothing written: every slot keeps what it was made with.
-kept : Index s -> ArrayData a -> PrimIO ()
-kept _ _ w = MkIORes () w
-
 ------------------------------------------------------------------------------
 -- The generating set
 ------------------------------------------------------------------------------
@@ -316,12 +317,23 @@ export
 tabulate : Extents s -> (Index s -> a) -> Array s a
 tabulate e f = build e f (storeRest e f)
 
+||| Read one slot directly from `slots`.
+readSlot : ArrayData a -> (slot : Int) -> a
+readSlot slots slot = unsafePerformIO (fromPrim (prim__arrayGet slots slot))
+
 ||| The element at an index. The index is inside the array by its type, so
 ||| nothing is checked, and an array with no element has no index.
 export
 (!!) : Array s a -> Index s -> a
 Empty e empty !! i = noElement e empty i
-Stored e slots !! i = unsafePerformIO (fromPrim (prim__arrayGet slots (offset e i)))
+Stored e slots !! i = readSlot slots (offset e i)
+
+||| The element of a 1D vector at a `Fin` position: direct offset into
+||| `slots` without constructing an `Index` cell or walking `Extents`.
+export
+index1 : Vector n a -> Fin n -> a
+index1 (Empty e empty) j = noElement e empty [<j]
+index1 (Stored _ slots) j = readSlot slots (cast (finToNat j))
 
 ||| The left fold from `acc` over the elements of `x` under `q` along the
 ||| last axis, from position `done`, `left` of them still to come.
@@ -550,36 +562,93 @@ update (Stored e slots) i v = unsafePerformIO (fromPrim (freshly e v (copiedWith
 -- Linear arrays
 ------------------------------------------------------------------------------
 
-||| The array's elements in slots of their own.
-copied : Array s a -> Array s a
-copied x = build (shape x) (x !!) (\i, target => copyRun (slotsOf x i) 0 1 target 0 1 (volume (shape x)))
+||| Fresh linear slots for the extents' elements, every slot holding `v`.
+freshlyL : Extents s -> a -> PrimIO (LArray s a)
+freshlyL e v w =
+  let MkIORes slots w = prim__newArray (cast (volume e)) v w
+  in MkIORes (LStored e slots) w
 
-||| `v` put in a slot, in place, and the array that holds it: the array is
-||| the write's result, so nothing reads it before the write.
-writeSlot : Array s a -> ArrayData a -> (slot : Int) -> a -> PrimIO (Array s a)
-writeSlot x slots slot v w = let MkIORes _ w = prim__arraySet slots slot v w in MkIORes x w
+||| Fresh linear slots copied from `slots` for non-empty extents `e`.
+copySlotsL : Extents s -> ArrayData a -> PrimIO (LArray s a)
+copySlotsL e slots w =
+  let MkIORes first w = prim__arrayGet slots 0 w
+      MkIORes target w = prim__newArray (cast (volume e)) first w
+      MkIORes _ w = copyRun slots 1 1 target 1 1 (pred (volume e)) w
+  in MkIORes (LStored e target) w
 
-||| `v` put in the slot of `i`, in place: the same array, its slot written.
-overwrite : Array s a -> Index s -> a -> Array s a
-overwrite (Empty e empty) i v = noElement e empty i
-overwrite x@(Stored e slots) i v = unsafePerformIO (fromPrim (writeSlot x slots (offset e i) v))
+||| Fresh linear slots with `k` more positions on the last axis, copying `n`
+||| positions per row from `slots` and filling the new positions with `v`.
+growSlotsL : Extents f -> (n, k : Nat) -> a -> ArrayData a -> PrimIO (LArray (f :< n + k) a)
+growSlotsL fe n k v slots w =
+  let e = fe :< n + k
+      MkIORes target w = prim__newArray (cast (volume e)) v w
+      MkIORes _ w = copyRows slots 0 (cast n) target 0 (cast (n + k)) n (volume fe) w
+  in MkIORes (LStored e target) w
 
--- Declared outside its namespace, as `LArray` is, so that its constructor
--- stays this module's alone yet both `Frozen.read` and `LArray.withFrozen`
--- reach it.
+||| Write `v` into `slot` in place, returning `slots` so the caller depends on
+||| the write on every host.
+writeSlot : ArrayData a -> (slot : Int) -> a -> PrimIO (ArrayData a)
+writeSlot slots slot v w = let MkIORes _ w = prim__arraySet slots slot v w in MkIORes slots w
+
+||| Swap `v` into `slot` in place, returning the previous element. Hooked
+||| directly to `Op::Exchange` on `idris-llvm` for zero-RC element moves.
+exchangeRaw : ArrayData a -> (slot : Int) -> a -> PrimIO a
+exchangeRaw slots slot v w =
+  let MkIORes old w = prim__arrayGet slots slot w
+      MkIORes _ w = prim__arraySet slots slot v w
+  in MkIORes old w
+
+||| Swap `v` into `slot` in place, returning the previous element and the
+||| linear array in one chained world action.
+exchangeSlot : Extents s -> ArrayData a -> (slot : Int) -> a -> PrimIO (Res a (const (LArray s a)))
+exchangeSlot e slots slot v w =
+  let MkIORes old w = exchangeRaw slots slot v w
+  in MkIORes (old # LStored e slots) w
+
+||| Swap slots `i` and `j` in place, returning `slots`. Total when `i == j`.
+swapSlots : ArrayData a -> (i, j : Int) -> PrimIO (ArrayData a)
+swapSlots slots i j w =
+  let MkIORes x w = prim__arrayGet slots i w
+      MkIORes y w = prim__arrayGet slots j w
+      MkIORes _ w = prim__arraySet slots i y w
+      MkIORes _ w = prim__arraySet slots j x w
+  in MkIORes slots w
+
+||| Replace `slot` with `f` of its current element in place, returning `slots`.
+modifySlot : ArrayData a -> (slot : Int) -> (a -> a) -> PrimIO (ArrayData a)
+modifySlot slots slot f w =
+  let MkIORes old w = prim__arrayGet slots slot w
+      MkIORes _ w = prim__arraySet slots slot (f old) w
+  in MkIORes slots w
+
+-- Declared outside its namespace, as `LArray` is, so that its constructors
+-- stay this module's alone yet both `Frozen` and `LArray.withFrozen` reach
+-- them.
 
 ||| A linear array frozen in place, behind a handle used once in the
-||| region `r`: the handle holds the linear array itself, at quantity 1,
-||| and offers only its read, which gives it back unchanged, so nothing
-||| writes the slots while the handle lives and a read through it is a
-||| value of the handle and the index. When the handle is given back it is
-||| the linear array again, in the same slots. Only `LArray.withFrozen`
-||| makes one, for a region fresh to its continuation, and only it ends
-||| one, so neither the handle nor the array it holds outlives that
-||| continuation; what leaves it is elements.
+||| region `r`: it holds the extents and slots directly (one flat cell) and
+||| offers only reads, which give the handle back unchanged, so nothing writes
+||| the slots while the handle lives. When the handle is given back it becomes
+||| the linear array again in O(1), over the same slots. Only
+||| `LArray.withFrozen` makes one, for a region fresh to its continuation, and
+||| only it ends one, so neither the handle nor the array it holds outlives
+||| that continuation; what leaves it is elements.
 export
 data Frozen : (0 r : Type) -> (0 s : Shape) -> Type -> Type where
-  Held : (1 array : LArray s a) -> Frozen r s a
+  ||| No element: some axis has no position, so every peek is at the end.
+  FEmpty : (e : Extents s) -> (0 empty : volume e = Z) -> Frozen r s a
+  ||| Uniquely held slots frozen read-only for the lifetime of region `r`.
+  FStored : (e : Extents s) -> (slots : ArrayData a) -> Frozen r s a
+
+||| Freeze a linear array into a read-only handle over the same slots, O(1).
+freezeRegion : (1 _ : LArray s a) -> Frozen r s a
+freezeRegion (LEmpty e empty) = FEmpty e empty
+freezeRegion (LStored e slots) = FStored e slots
+
+||| Thaw a frozen handle back into the linear array over the same slots, O(1).
+thawRegion : (1 _ : Res b (const (Frozen r s a))) -> Res b (const (LArray s a))
+thawRegion (y # FEmpty e empty) = y # LEmpty e empty
+thawRegion (y # FStored e slots) = y # LStored e slots
 
 ||| The room an array of `room` slots moves to when it needs `need`: at
 ||| least twice what it had, at least 4, and at least `need`, so that `k`
@@ -590,13 +659,6 @@ data Frozen : (0 r : Type) -> (0 s : Shape) -> Type -> Type where
 public export
 roomFor : (room, need : Nat) -> Nat
 roomFor room need = need + minus (max 4 (2 * room)) need
-
-||| The array of `k` more positions on the last axis: the old elements at
-||| their indices, `v` at each new one.
-grown : (k : Nat) -> a -> Array (f :< n) a -> Extents (f :< n) -> Array (f :< n + k) a
-grown k v x (fe :< n) =
-  build (fe :< n + k) (const v)
-    (\_, target => withSlots x (\slots => copyRows slots 0 (cast n) target 0 (cast (n + k)) n (volume fe)))
 
 -- A function on linear arrays whose name a function on arrays or on
 -- another type also has is told apart by this namespace, as Prelude tells
@@ -611,34 +673,102 @@ namespace LArray
   ||| included, so no slot is ever unset.
   export
   withArray : Extents s -> a -> (1 _ : (1 _ : LArray s a) -> !* b) -> !* b
-  withArray e v k = k (Writing (build e (const v) kept))
+  withArray e v k = case start e of
+    Elementless empty => k (LEmpty e empty)
+    From _ => k (unsafePerformIO (fromPrim (freshlyL e v)))
 
   ||| The element at an index, and the array given back unchanged.
   export
   read : (1 _ : LArray s a) -> Index s -> Res a (const (LArray s a))
-  read (Writing x) i = (x !! i) # Writing x
+  read (LEmpty e empty) i = noElement e empty i
+  read (LStored e slots) i = readSlot slots (offset e i) # LStored e slots
 
   ||| The array with `v` at `i`, written in place. No old version of the
   ||| array is read again, so writing in place is the value's meaning.
   export
   write : (1 _ : LArray s a) -> Index s -> a -> LArray s a
-  write (Writing x) i v = Writing (overwrite x i v)
+  write (LEmpty e empty) i _ = noElement e empty i
+  write (LStored e slots) i v =
+    LStored e (unsafePerformIO (fromPrim (writeSlot slots (offset e i) v)))
+
+  ||| Swap `v` into slot `i` in place, returning the previous element and the
+  ||| array in one atomic linear move.
+  export
+  exchange : (1 _ : LArray s a) -> Index s -> a -> Res a (const (LArray s a))
+  exchange (LEmpty e empty) i _ = noElement e empty i
+  exchange (LStored e slots) i v =
+    unsafePerformIO (fromPrim (exchangeSlot e slots (offset e i) v))
+
+  ||| Swap the elements at `i` and `j` in place. Total when `i` and `j` name
+  ||| the same slot.
+  export
+  swap : (1 _ : LArray s a) -> Index s -> Index s -> LArray s a
+  swap (LEmpty e empty) i _ = noElement e empty i
+  swap (LStored e slots) i j =
+    LStored e (unsafePerformIO (fromPrim (swapSlots slots (offset e i) (offset e j))))
+
+  ||| Update slot `i` in place with `f` of its current element, computing the
+  ||| slot offset once.
+  export
+  modify : (1 _ : LArray s a) -> Index s -> (a -> a) -> LArray s a
+  modify (LEmpty e empty) i _ = noElement e empty i
+  modify (LStored e slots) i f =
+    LStored e (unsafePerformIO (fromPrim (modifySlot slots (offset e i) f)))
+
+  ||| The element of a 1D linear array at `j`, and the array given back:
+  ||| direct offset into `slots` with no `Index` cell and no `Extents` walk.
+  export
+  read1 : (1 _ : LArray [<n] a) -> Fin n -> Res a (const (LArray [<n] a))
+  read1 (LEmpty e empty) j = noElement e empty [<j]
+  read1 (LStored e slots) j = readSlot slots (cast (finToNat j)) # LStored e slots
+
+  ||| A 1D linear array with `v` written at `j` in place: direct offset into
+  ||| `slots` with no `Index` cell and no `Extents` walk.
+  export
+  write1 : (1 _ : LArray [<n] a) -> Fin n -> a -> LArray [<n] a
+  write1 (LEmpty e empty) j _ = noElement e empty [<j]
+  write1 (LStored e slots) j v =
+    LStored e (unsafePerformIO (fromPrim (writeSlot slots (cast (finToNat j)) v)))
+
+  ||| Swap `v` into slot `j` of a 1D linear array in place, returning the
+  ||| previous element and the array in one atomic linear move.
+  export
+  exchange1 : (1 _ : LArray [<n] a) -> Fin n -> a -> Res a (const (LArray [<n] a))
+  exchange1 (LEmpty e empty) j _ = noElement e empty [<j]
+  exchange1 (LStored e slots) j v =
+    unsafePerformIO (fromPrim (exchangeSlot e slots (cast (finToNat j)) v))
+
+  ||| Swap slots `i` and `j` of a 1D linear array in place. Total when `i` and
+  ||| `j` name the same slot.
+  export
+  swap1 : (1 _ : LArray [<n] a) -> Fin n -> Fin n -> LArray [<n] a
+  swap1 (LEmpty e empty) i _ = noElement e empty [<i]
+  swap1 (LStored e slots) i j =
+    LStored e (unsafePerformIO (fromPrim (swapSlots slots (cast (finToNat i)) (cast (finToNat j)))))
+
+  ||| Update slot `j` of a 1D linear array in place with `f` of its current
+  ||| element, computing the offset once with no `Index` cell.
+  export
+  modify1 : (1 _ : LArray [<n] a) -> Fin n -> (a -> a) -> LArray [<n] a
+  modify1 (LEmpty e empty) j _ = noElement e empty [<j]
+  modify1 (LStored e slots) j f =
+    LStored e (unsafePerformIO (fromPrim (modifySlot slots (cast (finToNat j)) f)))
 
   ||| The linear array's elements as an array, with no copy: the linear
   ||| array is consumed, so nothing writes them again.
   export
   freeze : (1 _ : LArray s a) -> !* (Array s a)
-  freeze (Writing x) = MkBang x
+  freeze (LEmpty e empty) = MkBang (Empty e empty)
+  freeze (LStored e slots) = MkBang (Stored e slots)
 
   ||| The result of `k`, given a fresh linear array with the array's
   ||| elements, as `withArray` gives one; the array is unchanged.
   export
   thaw : Array s a -> (1 _ : (1 _ : LArray s a) -> !* b) -> !* b
-  thaw x k = k (Writing (copied x))
-
-  ||| The handle given back, the linear array it holds.
-  thawed : (1 _ : Res b (const (Frozen r s a))) -> Res b (const (LArray s a))
-  thawed (y # Held arr) = y # arr
+  thaw (Empty e empty) k = k (LEmpty e empty)
+  thaw (Stored e slots) k = case start e of
+    Elementless empty => k (LEmpty e empty)
+    From _ => k (unsafePerformIO (fromPrim (copySlotsL e slots)))
 
   ||| What `k` returns, given the linear array's elements frozen in place
   ||| behind a handle of a fresh region, and the linear array back with
@@ -650,19 +780,25 @@ namespace LArray
   withFrozen : (1 _ : LArray s a) ->
                (1 k : {0 r : Type} -> (1 _ : Frozen r s a) -> Res b (const (Frozen r s a))) ->
                Res b (const (LArray s a))
-  withFrozen arr k = thawed (k {r = ()} (Held arr))
+  withFrozen arr k = thawRegion (k {r = ()} (freezeRegion arr))
 
   ||| The extents, and the array given back unchanged.
   export
   shape : (1 _ : LArray s a) -> Res (Extents s) (const (LArray s a))
-  shape (Writing x) = Array.Core.shape x # Writing x
+  shape (LEmpty e empty) = e # LEmpty e empty
+  shape (LStored e slots) = e # LStored e slots
 
   ||| A fresh linear array `k` positions longer on the last axis: the old
   ||| elements at their indices and `v` in every new slot. The old array
   ||| is consumed.
   export
   grow : (k : Nat) -> a -> (1 _ : LArray (f :< n) a) -> LArray (f :< n + k) a
-  grow k v (Writing x) = Writing (grown k v x (Array.Core.shape x))
+  grow k v (LEmpty (fe :< n) _) = case start (fe :< n + k) of
+    Elementless empty => LEmpty (fe :< n + k) empty
+    From _ => unsafePerformIO (fromPrim (freshlyL (fe :< n + k) v))
+  grow k v (LStored (fe :< n) slots) = case start (fe :< n + k) of
+    Elementless empty => LEmpty (fe :< n + k) empty
+    From _ => unsafePerformIO (fromPrim (growSlotsL fe n k v slots))
 
 ||| What a frozen axis holds at a natural position: its end, or an element,
 ||| which leaves room for the position after it. The handle comes back
@@ -672,26 +808,29 @@ data Peeked : (0 r : Type) -> (0 n : Nat) -> Type -> (0 at : Nat) -> Type where
   End : (1 input : Frozen r [<n] a) -> Peeked r n a at
   Holds : (1 input : Frozen r [<n] a) -> (x : a) -> (0 more : LT at n) -> Peeked r n a at
 
-||| The element of an axis at a natural position, below the length its
-||| extents hold, or the end.
-peekAt : Array [<n] a -> Extents [<n] -> (at : Nat) -> Peeked r n a at
-peekAt x [<m] at = case choose (at < m) of
-  Left more => Holds (Held (Writing x)) (x !! [<natToFinLt at @{more}]) (ltOpReflectsLT at m more)
-  Right _ => End (Held (Writing x))
-
 namespace Frozen
-  ||| The element at an index, and the handle given back: the linear
-  ||| array's own read, which gives the array back unchanged.
+  ||| The element at an index, and the handle given back unchanged.
   export
   read : (1 _ : Frozen r s a) -> Index s -> Res a (const (Frozen r s a))
-  read (Held arr) i = let x # arr = LArray.read arr i in x # Held arr
+  read (FEmpty e empty) i = noElement e empty i
+  read (FStored e slots) i = readSlot slots (offset e i) # FStored e slots
+
+  ||| The element of a 1D frozen array at `j`, and the handle given back:
+  ||| direct offset into `slots` with no `Index` cell and no `Extents` walk.
+  export
+  read1 : (1 _ : Frozen r [<n] a) -> Fin n -> Res a (const (Frozen r [<n] a))
+  read1 (FEmpty e empty) j = noElement e empty [<j]
+  read1 (FStored e slots) j = readSlot slots (cast (finToNat j)) # FStored e slots
 
   ||| The element at a natural position, or the end: one comparison with
   ||| the length the frozen array's own extents hold, the program's own, its
-  ||| evidence erased.
+  ||| evidence erased. An empty array ends immediately without comparing.
   export
   peek : (1 _ : Frozen r [<n] a) -> (at : Nat) -> Peeked r n a at
-  peek (Held (Writing x)) at = peekAt x (Array.Core.shape x) at
+  peek (FEmpty e empty) _ = End (FEmpty e empty)
+  peek (FStored [<m] slots) at = case choose (at < m) of
+    Left more => Holds (FStored [<m] slots) (readSlot slots (cast at)) (ltOpReflectsLT at m more)
+    Right _ => End (FStored [<m] slots)
 
 ------------------------------------------------------------------------------
 -- From the world

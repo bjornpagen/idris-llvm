@@ -63,7 +63,7 @@ mutual
   public export
   termSize : Term vars -> Nat
   termSize (Meta _ _ _ args)     = S (termSizeList args)
-  termSize (Bind _ _ b sc)       = S (termSizeBinder b + termSize sc)
+  termSize (Bind _ _ b sc)       = S (termSizeB b + termSize sc)
   termSize (App _ f a)           = S (termSize f + termSize a)
   termSize (As _ _ _ p)          = S (termSize p)
   termSize (TDelayed _ _ t)      = S (termSize t)
@@ -72,24 +72,20 @@ mutual
   termSize (Erased _ (Dotted t)) = S (termSize t)
   termSize _                     = 1
 
-  termSizeList : List (Term vars) -> Nat
-  termSizeList []        = 0
-  termSizeList (t :: ts) = termSize t + termSizeList ts
+  termSizeB : Binder (Term vars) -> Nat
+  termSizeB (Let _ _ v t) = termSize v + termSize t; termSizeB (PLet _ _ v t) = termSize v + termSize t
+  termSizeB (Lam _ _ _ t) = termSize t; termSizeB (Pi _ _ _ t) = termSize t
+  termSizeB (PVar _ _ _ t) = termSize t; termSizeB (PVTy _ _ t) = termSize t
 
-  termSizeBinder : Binder (Term vars) -> Nat
-  termSizeBinder (Lam _ _ _ t)  = termSize t
-  termSizeBinder (Let _ _ v t)  = termSize v + termSize t
-  termSizeBinder (Pi _ _ _ t)   = termSize t
-  termSizeBinder (PVar _ _ _ t) = termSize t
-  termSizeBinder (PLet _ _ v t) = termSize v + termSize t
-  termSizeBinder (PVTy _ _ t)   = termSize t
+  termSizeList : List (Term vars) -> Nat
+  termSizeList [] = 0; termSizeList (t :: ts) = termSize t + termSizeList ts
 
 mutual
   public export
   freeIndicesTerm : Nat -> Term vars -> List Nat
   freeIndicesTerm d (Local _ _ idx _)     = if idx >= d then [minus idx d] else []
   freeIndicesTerm d (Meta _ _ _ xs)       = freeIndicesList d xs
-  freeIndicesTerm d (Bind _ _ b sc)       = freeIndicesBinder d b ++ freeIndicesTerm (S d) sc
+  freeIndicesTerm d (Bind _ _ b sc)       = freeIndicesB d b ++ freeIndicesTerm (S d) sc
   freeIndicesTerm d (App _ f a)           = freeIndicesTerm d f ++ freeIndicesTerm d a
   freeIndicesTerm d (As _ _ _ p)          = freeIndicesTerm d p
   freeIndicesTerm d (TDelayed _ _ t)      = freeIndicesTerm d t
@@ -98,32 +94,27 @@ mutual
   freeIndicesTerm d (Erased _ (Dotted t)) = freeIndicesTerm d t
   freeIndicesTerm _ _                     = []
 
-  freeIndicesList : Nat -> List (Term vars) -> List Nat
-  freeIndicesList _ []        = []
-  freeIndicesList d (t :: ts) = freeIndicesTerm d t ++ freeIndicesList d ts
+  freeIndicesB : Nat -> Binder (Term vars) -> List Nat
+  freeIndicesB d (Let _ _ v t) = freeIndicesTerm d v ++ freeIndicesTerm d t; freeIndicesB d (PLet _ _ v t) = freeIndicesTerm d v ++ freeIndicesTerm d t
+  freeIndicesB d (Lam _ _ _ t) = freeIndicesTerm d t; freeIndicesB d (Pi _ _ _ t) = freeIndicesTerm d t
+  freeIndicesB d (PVar _ _ _ t) = freeIndicesTerm d t; freeIndicesB d (PVTy _ _ t) = freeIndicesTerm d t
 
-  freeIndicesBinder : Nat -> Binder (Term vars) -> List Nat
-  freeIndicesBinder d (Lam _ _ _ t)  = freeIndicesTerm d t
-  freeIndicesBinder d (Let _ _ v t)  = freeIndicesTerm d v ++ freeIndicesTerm d t
-  freeIndicesBinder d (Pi _ _ _ t)   = freeIndicesTerm d t
-  freeIndicesBinder d (PVar _ _ _ t) = freeIndicesTerm d t
-  freeIndicesBinder d (PLet _ _ v t) = freeIndicesTerm d v ++ freeIndicesTerm d t
-  freeIndicesBinder d (PVTy _ _ t)   = freeIndicesTerm d t
+  freeIndicesList : Nat -> List (Term vars) -> List Nat
+  freeIndicesList _ [] = []; freeIndicesList d (t :: ts) = freeIndicesTerm d t ++ freeIndicesList d ts
 
 mutual
   public export
   liveFreeIndices : Nat -> Term vars -> List Nat
-  liveFreeIndices d (Local _ _ idx _) = if idx >= d then [minus idx d] else []
-  liveFreeIndices d (Meta _ _ _ xs)   = liveFreeList d xs
+  liveFreeIndices d (Local _ _ idx _)            = if idx >= d then [minus idx d] else []
+  liveFreeIndices d (Meta _ _ _ xs)              = liveFreeList d xs
   liveFreeIndices d (Bind _ _ (Let _ rig v _) sc) =
-    let scF = liveFreeIndices (S d) sc
-    in if not (isErased rig) then liveFreeIndices d v ++ scF else scF
+    let scF = liveFreeIndices (S d) sc in if not (isErased rig) then liveFreeIndices d v ++ scF else scF
   liveFreeIndices d (Bind _ _ (PLet _ rig v _) sc) =
-    let scF = liveFreeIndices (S d) sc
-    in if elem 0 (liveFreeIndices 0 sc) && not (isErased rig) then liveFreeIndices d v ++ scF else scF
+    let scF = liveFreeIndices (S d) sc in if elem 0 (liveFreeIndices 0 sc) && not (isErased rig) then liveFreeIndices d v ++ scF else scF
   liveFreeIndices d (Bind _ _ (Lam {}) sc)       = liveFreeIndices (S d) sc
   liveFreeIndices d (Bind _ _ (Pi _ _ _ dom) sc) = liveFreeIndices d dom ++ liveFreeIndices (S d) sc
-  liveFreeIndices d (Bind _ _ b sc)              = freeIndicesBinder d b ++ liveFreeIndices (S d) sc
+  liveFreeIndices d (Bind _ _ (PVar _ _ _ t) sc) = freeIndicesTerm d t ++ liveFreeIndices (S d) sc
+  liveFreeIndices d (Bind _ _ (PVTy _ _ t) sc)   = freeIndicesTerm d t ++ liveFreeIndices (S d) sc
   liveFreeIndices d (App _ f a)                  = liveFreeIndices d f ++ liveFreeIndices d a
   liveFreeIndices d (As _ _ _ p)                 = liveFreeIndices d p
   liveFreeIndices d (TDelayed _ _ t)             = liveFreeIndices d t
@@ -133,8 +124,7 @@ mutual
   liveFreeIndices _ _                            = []
 
   liveFreeList : Nat -> List (Term vars) -> List Nat
-  liveFreeList _ []        = []
-  liveFreeList d (t :: ts) = liveFreeIndices d t ++ liveFreeList d ts
+  liveFreeList _ [] = []; liveFreeList d (t :: ts) = liveFreeIndices d t ++ liveFreeList d ts
 
 mutual
   ||| Alpha-canonical De Bruijn term key (ignores binder names, LazyReason, As, Dotted).
@@ -176,7 +166,7 @@ collectCtorRefinements ctorTy scrutTy = peel 0 ctorTy
     peelSucc : {0 ss : Scope} -> Nat -> Term ss -> Maybe (Nat, Nat)
     peelSucc d (Local _ _ outIdx _) = Just (outIdx, d)
     peelSucc d (Ref _ Bound (MN _ outI)) = if outI >= 0 then Just (cast outI, d) else Nothing
-    peelSucc d (App _ (Ref _ (DataCon _ _) cn) arg) = if nameRoot cn == "S" then peelSucc (S d) arg else Nothing
+    peelSucc d (App _ (Ref _ (DataCon _ _) cn) arg) = case knownRoot (dropAllNS cn) of Just KS => peelSucc (S d) arg; _ => Nothing
     peelSucc d (As _ _ _ p) = peelSucc d p
     peelSucc d (Erased _ (Dotted p)) = peelSucc d p
     peelSucc _ _ = Nothing

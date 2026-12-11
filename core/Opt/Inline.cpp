@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// Dense graph normalization, single-use tail-call inlining, tiny leaf wrapper
-// inlining, and known-constructor 1-step peeling before per-function rewriting.
+// Dense graph normalization, single-use/leaf/switch inlining, known-constructor
+// peeling, dispatch fusion, invariant ctor specialization, memo inlining, and CAF memoization.
 
 #include "Opt/RewriteInternal.h"
 
@@ -18,51 +18,64 @@ bool isBlockOp(Op op) {
   default: return false;
   }
 }
+bool isHelperName(std::string_view n) {
+  return n.starts_with("__idris_lam_") || n.starts_with("__idris_apply_clos_") ||
+         n.find("_case_block_in_") != std::string_view::npos || n.find("_with_block_in_") != std::string_view::npos;
+}
+bool matchConOrAtom(const UOpNode &nd, uint32_t &sid, uint32_t &cid) {
+  if (nd.op == Op::Con && nd.arg.tag == ArgTag::Con && nd.arg.mask == 0u) { sid = nd.arg.a; cid = nd.arg.b; return true; }
+  if (nd.op == Op::Const && nd.arg.tag == ArgTag::Const && nd.arg.constVal.tag == ConstTag::Atom) { sid = nd.arg.constVal.sumId; cid = nd.arg.constVal.ctorId; return true; }
+  return false;
+}
 
 struct FnInlineInfo {
   bool hasSingleUseBlock = false, isLeafTiny1Rgn = false, isLeafTinySwitch = false,
-       isParam0TagSwitch = false, isSingleUse1Rgn = false, isTinyLam1Rgn = false, isConDispatch = false;
+       isParam0TagSwitch = false, isSingleUse1Rgn = false, isSingleUseSwitch = false,
+       isTinyLam1Rgn = false, isTinyDelay = false, isConDispatch = false,
+       hasMemoForce = false, hasExitVal = false;
 };
-
-bool isHelperName(std::string_view n) {
-  return n.starts_with("__idris_lam_") || n.find("_case_block_in_") != std::string_view::npos ||
-         n.find("_with_block_in_") != std::string_view::npos;
-}
 
 FnInlineInfo classifyFn(const FnGraph &fg) {
   FnInlineInfo info;
   if (fg.regions.empty() || fg.root >= fg.regions.size()) return info;
-  bool leafOk = true, anyBlock = false;
+  bool leafOk = true, anyBlock = false, hasJoin = false, delayOther = false;
+  uint32_t nonCafDelays = 0u;
   for (const UOpNode &nd : fg.nodes) {
     if (nd.op == Op::Dup || nd.op == Op::Drop || nd.op == Op::Reset || nd.op == Op::Reuse || isNoClauseCrash(nd)) info.hasSingleUseBlock = true;
+    if (nd.op == Op::MemoForce) info.hasMemoForce = true;
+    if (nd.op == Op::Return || nd.op == Op::TailCall) info.hasExitVal = true;
+    if (nd.op == Op::Join || nd.op == Op::Jump) hasJoin = true;
     if (isBlockOp(nd.op)) anyBlock = true;
-    if (isBlockOp(nd.op) || nd.op == Op::Call || nd.op == Op::TailCall || nd.op == Op::Guard ||
-        (nd.op == Op::Crash && static_cast<CrashCause>(nd.arg.sub2) != CrashCause::PremiseFalse)) leafOk = false;
+    const bool nonLeaf = isBlockOp(nd.op) || nd.op == Op::Call || nd.op == Op::TailCall || nd.op == Op::Guard ||
+                         (nd.op == Op::Crash && static_cast<CrashCause>(nd.arg.sub2) != CrashCause::PremiseFalse);
+    if (nonLeaf) leafOk = false;
+    if (nd.op == Op::MemoDelay && nd.arg.tag == ArgTag::MemoDelay && !nd.arg.flag) ++nonCafDelays;
+    else if (nonLeaf) delayOther = true;
   }
+  const bool helper = isHelperName(fg.fnName);
   for (const FnParam &p : fg.params)
-    if (p.mode == OwnershipMode::Unique &&
-        !(isHelperName(fg.fnName) && p.ty.tag == TyTag::TSum && fg.regions.size() <= 4u && fg.nodes.size() <= 40u))
+    if (p.mode == OwnershipMode::Unique && !(helper && p.ty.tag == TyTag::TSum && fg.regions.size() <= 4u && fg.nodes.size() <= 40u))
       info.hasSingleUseBlock = true;
   const RegionNode &root = fg.regions[fg.root];
-  const bool ret1 = root.term < fg.nodes.size() && fg.nodes[root.term].op == Op::Return && fg.nodes[root.term].src.size() == 1u;
-  const bool tail1 = root.term < fg.nodes.size() && fg.nodes[root.term].op == Op::TailCall && fg.nodes[root.term].arg.tag == ArgTag::Call;
-  const bool retCon = ret1 && fg.nodes[root.term].src[0] < fg.nodes.size() && fg.nodes[fg.nodes[root.term].src[0]].op == Op::Con;
-  info.isLeafTiny1Rgn = leafOk && fg.regions.size() == 1u && root.stmts.size() <= (retCon ? 48u : 24u) && fg.nodes.size() <= 80u && ret1;
-  info.isSingleUse1Rgn = !info.hasSingleUseBlock && !anyBlock && fg.regions.size() == 1u && (ret1 || tail1) &&
-                         (leafOk || isHelperName(fg.fnName));
-  info.isTinyLam1Rgn = !info.hasSingleUseBlock && !anyBlock && fg.regions.size() == 1u && ret1 &&
-                       fg.fnName.starts_with("__idris_lam_") && root.stmts.size() <= 4u;
-  if (leafOk && fg.regions.size() >= 2u && fg.regions.size() <= 4u && fg.nodes.size() <= 32u) {
-    info.isLeafTinySwitch = true;
-    for (size_t i = 0; i < fg.regions.size(); ++i) if (i != fg.root && !fg.regions[i].params.empty()) info.isLeafTinySwitch = false;
-  }
-  if (!root.params.empty() && root.term < fg.nodes.size() && fg.nodes[root.term].op == Op::Switch &&
-      fg.nodes[root.term].arg.tag == ArgTag::Switch && fg.nodes[root.term].src.size() == 1u) {
-    const UOpId sc = fg.nodes[root.term].src[0];
+  const UOpNode *rt = root.term < fg.nodes.size() ? &fg.nodes[root.term] : nullptr;
+  const bool ret1 = rt && rt->op == Op::Return && rt->src.size() == 1u;
+  const bool tail1 = rt && rt->op == Op::TailCall && rt->arg.tag == ArgTag::Call;
+  const UOpNode *rv0 = (ret1 && rt->src[0] < fg.nodes.size()) ? &fg.nodes[rt->src[0]] : nullptr;
+  const bool ok1Rgn = !info.hasSingleUseBlock && !anyBlock && fg.regions.size() == 1u;
+  info.isLeafTiny1Rgn = leafOk && fg.regions.size() == 1u && root.stmts.size() <= (rv0 && rv0->op == Op::Con ? 48u : 24u) && fg.nodes.size() <= 80u && ret1;
+  info.isSingleUse1Rgn = ok1Rgn && (ret1 || tail1) && (leafOk || helper);
+  info.isTinyLam1Rgn = ok1Rgn && ret1 && fg.fnName.starts_with("__idris_lam_") && root.stmts.size() <= 4u;
+  info.isTinyDelay = !info.hasSingleUseBlock && !delayOther && nonCafDelays == 1u && fg.regions.size() == 2u && fg.nodes.size() <= 12u && rv0 && rv0->op == Op::MemoDelay;
+  bool noNonRootParams = !hasJoin;
+  for (size_t i = 0; i < fg.regions.size() && noNonRootParams; ++i) if (i != fg.root && !fg.regions[i].params.empty()) noNonRootParams = false;
+  info.isLeafTinySwitch = leafOk && noNonRootParams && fg.regions.size() >= 2u && fg.regions.size() <= 4u && fg.nodes.size() <= 32u;
+  info.isSingleUseSwitch = !info.hasSingleUseBlock && !anyBlock && noNonRootParams && info.hasExitVal && fg.regions.size() >= 2u && fg.regions.size() <= 16u && fg.nodes.size() <= 80u && (leafOk || helper);
+  if (!root.params.empty() && rt && rt->op == Op::Switch && rt->arg.tag == ArgTag::Switch && rt->src.size() == 1u) {
+    const UOpId sc = rt->src[0];
     const bool pureSt = std::all_of(root.stmts.begin(), root.stmts.end(), [&](UOpId s) { return s < fg.nodes.size() && opRole(fg.nodes[s].op) == OpRole::RolePure; });
     info.isParam0TagSwitch = pureSt && sc < fg.nodes.size() && fg.nodes[sc].op == Op::Tag && fg.nodes[sc].src.size() == 1u && fg.nodes[sc].src[0] == root.params[0];
   }
-  if (info.isParam0TagSwitch && !info.hasSingleUseBlock && fg.regions.size() >= 2u && fg.regions.size() <= 9u) {
+  if (info.isParam0TagSwitch && !info.hasSingleUseBlock && fg.regions.size() >= 2u && fg.regions.size() <= 32u) {
     bool allCon = true, anyCon = false;
     for (size_t ri = 0; ri < fg.regions.size() && allCon; ++ri) {
       if (ri == fg.root) continue;
@@ -71,18 +84,11 @@ FnInlineInfo classifyFn(const FnGraph &fg) {
       const UOpNode &tn = fg.nodes[rn.term];
       if (tn.op == Op::Unreachable || tn.op == Op::Crash) continue;
       if (tn.op != Op::Return || tn.src.size() != 1u || tn.src[0] >= fg.nodes.size()) { allCon = false; break; }
-      const UOpNode &rv = fg.nodes[tn.src[0]];
-      const bool okRv = (rv.home == ri) && ((rv.op == Op::Con && rv.arg.tag == ArgTag::Con && rv.arg.mask == 0u) ||
-                                            (rv.op == Op::Const && rv.arg.tag == ArgTag::Const && rv.arg.constVal.tag == ConstTag::Atom));
-      if (!okRv) { allCon = false; break; }
+      const UOpNode &rv = fg.nodes[tn.src[0]]; uint32_t dSid = 0u, dCid = 0u;
+      if (rv.home != ri || !matchConOrAtom(rv, dSid, dCid)) { allCon = false; break; }
       anyCon = true;
-      for (UOpId s : rn.stmts) {
-        if (s >= fg.nodes.size()) { allCon = false; break; }
-        const Op op = fg.nodes[s].op;
-        if (s != tn.src[0] && op != Op::Field && op != Op::Const) { allCon = false; break; }
-      }
-      for (UOpId s : rv.src)
-        if (s >= fg.nodes.size() || (fg.nodes[s].home != fg.root && fg.nodes[s].home != ri)) { allCon = false; break; }
+      for (UOpId s : rn.stmts) if (s >= fg.nodes.size() || (s != tn.src[0] && fg.nodes[s].op != Op::Field && fg.nodes[s].op != Op::Const)) { allCon = false; break; }
+      for (UOpId s : rv.src) if (s >= fg.nodes.size() || (fg.nodes[s].home != fg.root && fg.nodes[s].home != ri)) { allCon = false; break; }
     }
     info.isConDispatch = allCon && anyCon;
   }
@@ -90,26 +96,17 @@ FnInlineInfo classifyFn(const FnGraph &fg) {
 }
 
 bool findKnownCon(const FnGraph &caller, RegionId curR, UOpId val, uint32_t &sid, uint32_t &cid, std::vector<UOpId> &fields) {
-  if (val >= caller.nodes.size()) return false;
-  const UOpNode &nd = caller.nodes[val];
-  bool dom = false;
-  for (RegionId c = curR, s = 0; s <= caller.regions.size() && c < caller.regions.size(); ++s) {
-    if (c == nd.home) { dom = true; break; }
-    if (!caller.regions[c].parent) break;
-    c = *caller.regions[c].parent;
-  }
-  if (!dom) return false;
-  if (nd.op == Op::Con && nd.arg.tag == ArgTag::Con && nd.arg.mask == 0u) { sid = nd.arg.a; cid = nd.arg.b; fields = nd.src; return true; }
-  if (nd.op == Op::Const && nd.arg.tag == ArgTag::Const && nd.arg.constVal.tag == ConstTag::Atom) { sid = nd.arg.constVal.sumId; cid = nd.arg.constVal.ctorId; fields.clear(); return true; }
-  return false;
+  if (val >= caller.nodes.size() || !isDescendantOf(caller, curR, caller.nodes[val].home) || !matchConOrAtom(caller.nodes[val], sid, cid)) return false;
+  if (caller.nodes[val].op == Op::Con) fields = caller.nodes[val].src; else fields.clear();
+  return true;
 }
 
 bool canPeelArm(const FnGraph &callee, RegionId armR, uint32_t sid, uint32_t cid,
-                const std::vector<UOpId> &fields, bool isCall, std::unordered_map<UOpId, UOpId> &fieldSubst) {
+                const std::vector<UOpId> &fields, bool isCall, std::unordered_map<UOpId, UOpId> &fieldSubst, bool forbidP0Use = false) {
   fieldSubst.clear();
   if (armR >= callee.regions.size()) return false;
   const auto subRgns = collectSubtreeRegions(callee, armR);
-  if (isCall ? (subRgns.size() != 1u) : (subRgns.size() > 4u)) return false;
+  if (isCall ? (subRgns.size() != 1u) : (subRgns.size() > 12u)) return false;
   std::vector<uint8_t> inSub(callee.regions.size(), 0u), isRootP(callee.nodes.size(), 0u);
   for (RegionId r : subRgns) inSub[r] = 1u;
   const RegionNode &cRoot = callee.regions[callee.root];
@@ -121,15 +118,17 @@ bool canPeelArm(const FnGraph &callee, RegionId armR, uint32_t sid, uint32_t cid
     if (!((tn.op == Op::Return && tn.src.size() == 1u) || (tn.op == Op::TailCall && tn.arg.tag == ArgTag::Call))) return false;
   }
   uint32_t nodeCnt = 0u;
+  const UOpId p0 = cRoot.params[0];
   for (const UOpNode &nd : callee.nodes) {
     if (nd.home >= inSub.size() || !inSub[nd.home]) continue;
-    if (++nodeCnt > (isCall ? 16u : 24u) || isBlockOp(nd.op) || isNoClauseCrash(nd)) return false;
+    if (++nodeCnt > (isCall ? 24u : 48u) || isBlockOp(nd.op) || isNoClauseCrash(nd)) return false;
     if (nd.op == Op::Field && nd.arg.tag == ArgTag::Field && nd.src.size() == 1u &&
-        nd.src[0] == cRoot.params[0] && nd.arg.a == sid && nd.arg.b == cid && nd.arg.c < fields.size()) {
+        nd.src[0] == p0 && nd.arg.a == sid && nd.arg.b == cid && nd.arg.c < fields.size()) {
       fieldSubst.emplace(nd.nodeId, fields[nd.arg.c]); continue;
     }
     for (UOpId s : nd.src)
-      if (s >= callee.nodes.size() || (!inSub[callee.nodes[s].home] && !isRootP[s] && !(callee.nodes[s].home == callee.root && callee.nodes[s].op == Op::Const))) return false;
+      if (s >= callee.nodes.size() || (forbidP0Use && s == p0) ||
+          (!inSub[callee.nodes[s].home] && !isRootP[s] && !(callee.nodes[s].home == callee.root && callee.nodes[s].op == Op::Const))) return false;
   }
   return true;
 }
@@ -159,16 +158,15 @@ void spliceSubgraph(FnGraph &caller, const FnGraph &callee, RegionId curR, Regio
   const size_t nodeBase = caller.nodes.size();
   for (size_t cn = 0; cn < callee.nodes.size(); ++cn) {
     if (nMap[cn] != kNoUOp || (dropRet && cn == entryTermId) || callee.nodes[cn].home >= rMap.size() || (rMap[callee.nodes[cn].home] == kNoRegion && !cloneC[cn])) continue;
-    const UOpId newId = static_cast<UOpId>(caller.nodes.size()); nMap[cn] = newId;
-    UOpNode cp = callee.nodes[cn]; cp.nodeId = newId; cp.home = cloneC[cn] ? curR : mapR(cp.home); mapArgRegions(cp.arg, mapR);
+    const auto newId = static_cast<UOpId>(caller.nodes.size()); nMap[cn] = newId;
+    UOpNode cp = callee.nodes[cn]; cp.nodeId = newId; cp.home = cloneC[cn] ? curR : mapR(cp.home); remapArgRegions(cp.arg, rMap);
     if (isCall && cn == entryTermId && cp.op == Op::TailCall) { cp.op = Op::Call; cp.ty = callTy; cp.flags &= static_cast<uint16_t>(~NF_MUST_TAIL); }
     caller.nodes.push_back(std::move(cp));
   }
   auto mapN = [&](UOpId u) { return (u < nMap.size() && nMap[u] != kNoUOp) ? nMap[u] : u; };
   for (size_t ni = nodeBase; ni < caller.nodes.size(); ++ni) {
     for (UOpId &s : caller.nodes[ni].src) s = mapN(s);
-    if (countCloned && (caller.nodes[ni].op == Op::Call || caller.nodes[ni].op == Op::TailCall) && caller.nodes[ni].arg.tag == ArgTag::Call)
-      if (auto it = fnByName.find(caller.nodes[ni].arg.name); it != fnByName.end()) ++callCount[it->second];
+    if (countCloned && isCallNode(caller.nodes[ni])) if (auto it = fnByName.find(caller.nodes[ni].arg.name); it != fnByName.end()) ++callCount[it->second];
   }
   for (size_t nr = rgnBase; nr < caller.regions.size(); ++nr) {
     auto &rn = caller.regions[nr]; rn.rgnId = static_cast<RegionId>(nr);
@@ -186,10 +184,47 @@ void spliceSubgraph(FnGraph &caller, const FnGraph &callee, RegionId curR, Regio
   } else {
     const UOpId mappedRet = dropRet ? mapN(callee.nodes[entryTermId].src[0]) : mapN(entryTermId);
     if (!dropRet) est.push_back(mappedRet);
-    st.erase(st.begin() + static_cast<std::ptrdiff_t>(stmtPos));
-    st.insert(st.begin() + static_cast<std::ptrdiff_t>(stmtPos), est.begin(), est.end());
-    for (UOpNode &nd : caller.nodes) for (UOpId &s : nd.src) if (s == callId) s = mappedRet;
-    killNode(caller, callId, curR);
+    spliceReplace(st, stmtPos, est); replaceAllUses(caller, callId, mappedRet); killNode(caller, callId, curR);
+  }
+}
+
+void spliceCallWithJoin(FnGraph &caller, const FnGraph &callee, RegionId curR, size_t stmtPos,
+                        const std::vector<UOpId> &args, const std::unordered_map<std::string_view, size_t> &fnByName,
+                        std::vector<uint32_t> &callCount, bool countCloned) {
+  const UOpId callId = caller.regions[curR].stmts[stmtPos]; const Ty callTy = caller.nodes[callId].ty;
+  const auto joinR = static_cast<RegionId>(caller.regions.size());
+  caller.regions.push_back(RegionNode{joinR, curR, RegionKind::Join, {}, {}, kNoUOp});
+  const UOpId jParam = addDenseNode(caller, Op::Param, callTy, joinR, {}, ArgPayload::makeParamSlot(0u, OwnershipMode::Owned));
+  caller.regions[joinR].params.push_back(jParam);
+  {
+    auto &st = caller.regions[curR].stmts;
+    caller.regions[joinR].stmts.assign(st.begin() + static_cast<std::ptrdiff_t>(stmtPos + 1u), st.end());
+    st.resize(stmtPos); caller.regions[joinR].term = caller.regions[curR].term; caller.regions[curR].term = kNoUOp;
+  }
+  replaceAllUses(caller, callId, jParam); killNode(caller, callId, curR);
+  std::vector<uint8_t> moved(caller.nodes.size(), 0u); moved[jParam] = 1u;
+  for (UOpId s : caller.regions[joinR].stmts) if (s < moved.size()) moved[s] = 1u;
+  if (caller.regions[joinR].term < moved.size()) moved[caller.regions[joinR].term] = 1u;
+  for (bool mprog = true; mprog;) {
+    mprog = false;
+    for (const UOpNode &nd : caller.nodes) {
+      if (nd.home != curR || moved[nd.nodeId]) continue;
+      for (UOpId s : nd.src) if (s < moved.size() && moved[s]) { moved[nd.nodeId] = 1u; mprog = true; break; }
+    }
+  }
+  for (UOpId u = 0; u < moved.size(); ++u) {
+    if (!moved[u]) continue;
+    caller.nodes[u].home = joinR;
+    forEachArgRegion(caller.nodes[u].arg, [&](RegionId cr) { if (cr < caller.regions.size() && caller.regions[cr].parent == curR) caller.regions[cr].parent = joinR; }, false);
+  }
+  caller.regions[curR].stmts.push_back(addDenseNode(caller, Op::Join, Ty::unit(), curR, {}, ArgPayload::makeRegion(joinR)));
+  const std::unordered_map<UOpId, UOpId> kNoSubst; const size_t spliceBase = caller.nodes.size();
+  spliceSubgraph(caller, callee, curR, callee.root, args, kNoSubst, false, 0u, fnByName, callCount, countCloned);
+  for (size_t ni = spliceBase, nEnd = caller.nodes.size(); ni < nEnd; ++ni) {
+    if (caller.nodes[ni].op == Op::Return && caller.nodes[ni].src.size() == 1u) {
+      caller.nodes[ni].op = Op::Jump; caller.nodes[ni].ty = Ty::unit(); caller.nodes[ni].flags = 0u; caller.nodes[ni].arg = ArgPayload::makeJump(joinR);
+    } else if (caller.nodes[ni].op == Op::TailCall && caller.nodes[ni].arg.tag == ArgTag::Call)
+      demoteTailCall(caller, static_cast<UOpId>(ni), caller.nodes[ni].home, callTy, Op::Jump, ArgPayload::makeJump(joinR));
   }
 }
 
@@ -197,28 +232,15 @@ std::optional<FnGraph> buildFusedDispatch(const FnGraph &calA, const FnGraph &ca
   const RegionNode &rA = calA.regions[calA.root], &rB = calB.regions[calB.root];
   const UOpNode &swA = calA.nodes[rA.term], &swB = calB.nodes[rB.term];
   if (rA.params.empty() || rB.params.empty() || swA.op != Op::Switch || swB.op != Op::Switch) return std::nullopt;
-  auto matchArmB = [&](uint32_t cid) -> RegionId {
-    for (const SwitchArm &a : swB.arg.switchArms)
-      if (a.key.fitsInt64() && a.key.toInt64() == static_cast<int64_t>(cid)) return a.target;
-    return swB.arg.b;
-  };
-  FnGraph out; out.fnName = std::move(name); out.params = calA.params;
+  FnGraph out{std::move(name), calA.params, calB.retTy, 0u, {}, {RegionNode{0u, std::nullopt, RegionKind::FnBody, {}, {}, kNoUOp}}};
   out.params.insert(out.params.end(), calB.params.begin() + 1, calB.params.end());
-  out.retTy = calB.retTy; out.root = 0u;
-  out.regions.push_back(RegionNode{0u, std::nullopt, RegionKind::FnBody, {}, {}, kNoUOp});
   std::vector<UOpId> pMapA(calA.nodes.size(), kNoUOp), extraBParams;
-  for (size_t i = 0; i < rA.params.size(); ++i) {
-    const UOpId id = static_cast<UOpId>(out.nodes.size());
-    out.nodes.push_back(UOpNode{id, Op::Param, 0, calA.params[i].ty, 0u, {}, ArgPayload::makeParamSlot(static_cast<uint32_t>(i), calA.params[i].mode)});
-    out.regions[0].params.push_back(id); pMapA[rA.params[i]] = id;
+  for (size_t i = 0; i < out.params.size(); ++i) {
+    const UOpId id = addDenseNode(out, Op::Param, out.params[i].ty, 0u, {}, ArgPayload::makeParamSlot(static_cast<uint32_t>(i), out.params[i].mode));
+    out.regions[0].params.push_back(id);
+    if (i < rA.params.size()) pMapA[rA.params[i]] = id; else extraBParams.push_back(id);
   }
-  for (size_t i = 1; i < rB.params.size(); ++i) {
-    const UOpId id = static_cast<UOpId>(out.nodes.size());
-    out.nodes.push_back(UOpNode{id, Op::Param, 0, calB.params[i].ty, 0u, {}, ArgPayload::makeParamSlot(static_cast<uint32_t>(rA.params.size() + i - 1), calB.params[i].mode)});
-    out.regions[0].params.push_back(id); extraBParams.push_back(id);
-  }
-  const UOpId tagId = static_cast<UOpId>(out.nodes.size());
-  out.nodes.push_back(UOpNode{tagId, Op::Tag, 0, Ty::u32(), 0u, {pMapA[rA.params[0]]}, ArgPayload::none()});
+  const UOpId tagId = addDenseNode(out, Op::Tag, Ty::u32(), 0u, {pMapA[rA.params[0]]}, ArgPayload::none());
   out.regions[0].stmts.push_back(tagId);
 
   std::unordered_map<RegionId, RegionId> armMapA;
@@ -226,44 +248,36 @@ std::optional<FnGraph> buildFusedDispatch(const FnGraph &calA, const FnGraph &ca
   auto emitArmA = [&](RegionId srcArm) -> std::optional<RegionId> {
     if (auto it = armMapA.find(srcArm); it != armMapA.end()) return it->second;
     const RegionNode &rnA = calA.regions[srcArm];
-    const RegionId dstArm = static_cast<RegionId>(out.regions.size());
+    const auto dstArm = static_cast<RegionId>(out.regions.size());
     out.regions.push_back(RegionNode{dstArm, 0u, RegionKind::SwitchArm, {}, {}, kNoUOp});
     armMapA.emplace(srcArm, dstArm);
     const UOpNode &tnA = calA.nodes[rnA.term];
     if (tnA.op == Op::Unreachable || tnA.op == Op::Crash) {
-      const UOpId tid = static_cast<UOpId>(out.nodes.size());
-      UOpNode cp = tnA; cp.nodeId = tid; cp.home = dstArm; cp.src.clear();
-      out.nodes.push_back(std::move(cp)); out.regions[dstArm].term = tid; return dstArm;
+      out.regions[dstArm].term = addDenseNode(out, tnA.op, tnA.ty, dstArm, {}, tnA.arg, tnA.flags); return dstArm;
     }
     std::vector<UOpId> localMapA = pMapA;
     const UOpId retValA = tnA.src[0]; const UOpNode &rv = calA.nodes[retValA];
     for (UOpId s : rnA.stmts) {
       if (s == retValA) continue;
-      const UOpId nid = static_cast<UOpId>(out.nodes.size());
-      UOpNode cp = calA.nodes[s]; cp.nodeId = nid; cp.home = dstArm;
+      UOpNode cp = calA.nodes[s];
       for (UOpId &x : cp.src) { if (x >= localMapA.size() || localMapA[x] == kNoUOp) return std::nullopt; x = localMapA[x]; }
-      out.nodes.push_back(std::move(cp)); out.regions[dstArm].stmts.push_back(nid); localMapA[s] = nid;
+      const UOpId nid = addDenseNode(out, cp.op, std::move(cp.ty), dstArm, std::move(cp.src), std::move(cp.arg), cp.flags);
+      out.regions[dstArm].stmts.push_back(nid); localMapA[s] = nid;
     }
     uint32_t sid = 0u, cid = 0u; std::vector<UOpId> mappedFields;
+    if (!matchConOrAtom(rv, sid, cid)) return std::nullopt;
     if (rv.op == Op::Con) {
-      sid = rv.arg.a; cid = rv.arg.b;
       for (UOpId f : rv.src) {
         if (f < localMapA.size() && localMapA[f] != kNoUOp) mappedFields.push_back(localMapA[f]);
         else if (f < calA.nodes.size() && calA.nodes[f].op == Op::Const) {
-          const UOpId cidN = static_cast<UOpId>(out.nodes.size());
-          UOpNode cp = calA.nodes[f]; cp.nodeId = cidN; cp.home = dstArm;
-          out.nodes.push_back(std::move(cp)); localMapA[f] = cidN; mappedFields.push_back(cidN);
+          const auto &cf = calA.nodes[f];
+          localMapA[f] = addDenseNode(out, cf.op, cf.ty, dstArm, cf.src, cf.arg, cf.flags); mappedFields.push_back(localMapA[f]);
         } else return std::nullopt;
       }
-    } else { sid = rv.arg.constVal.sumId; cid = rv.arg.constVal.ctorId; }
-    const RegionId armB = matchArmB(cid);
+    }
+    const RegionId armB = switchArmFor(swB, static_cast<int64_t>(cid));
     std::unordered_map<UOpId, UOpId> fSubst;
-    if (!canPeelArm(calB, armB, sid, cid, mappedFields, false, fSubst)) return std::nullopt;
-    // Reject if any non-substituted node in armB subtree directly references calB's param0.
-    for (RegionId sr : collectSubtreeRegions(calB, armB))
-      for (const UOpNode &nd : calB.nodes)
-        if (nd.home == sr && !fSubst.contains(nd.nodeId))
-          for (UOpId s : nd.src) if (s == rB.params[0]) return std::nullopt;
+    if (!canPeelArm(calB, armB, sid, cid, mappedFields, false, fSubst, true)) return std::nullopt;
     std::vector<UOpId> argsB{kNoUOp}; argsB.insert(argsB.end(), extraBParams.begin(), extraBParams.end());
     spliceSubgraph(out, calB, dstArm, armB, argsB, fSubst, false, 0u, noMap, noCnt, false);
     return dstArm;
@@ -271,66 +285,140 @@ std::optional<FnGraph> buildFusedDispatch(const FnGraph &calA, const FnGraph &ca
   std::vector<SwitchArm> newArms;
   for (const SwitchArm &a : swA.arg.switchArms) { auto r = emitArmA(a.target); if (!r) return std::nullopt; newArms.push_back(SwitchArm{a.key, *r}); }
   auto defR = emitArmA(swA.arg.b); if (!defR) return std::nullopt;
-  const UOpId swId = static_cast<UOpId>(out.nodes.size());
-  out.nodes.push_back(UOpNode{swId, Op::Switch, 0, Ty::unit(), 0u, {tagId}, ArgPayload::makeSwitch(std::move(newArms), *defR)});
-  out.regions[0].term = swId;
+  out.regions[0].term = addDenseNode(out, Op::Switch, Ty::unit(), 0u, {tagId}, ArgPayload::makeSwitch(std::move(newArms), *defR));
   return out;
 }
 
-} // namespace
+bool collapseBoolSwitches(FnGraph &fg) {
+  bool any = false;
+  for (size_t ri = 0; ri < fg.regions.size(); ++ri) {
+    const UOpId tid = fg.regions[ri].term;
+    if (tid >= fg.nodes.size()) continue;
+    const UOpNode &sw = fg.nodes[tid];
+    if (sw.op != Op::Switch || sw.arg.tag != ArgTag::Switch || sw.src.size() != 1u || sw.src[0] >= fg.nodes.size()) continue;
+    const UOpId sc = sw.src[0]; const UOpNode &scNd = fg.nodes[sc];
+    UOpId cond = kNoUOp; int64_t kT = 1, kF = 0;
+    if (scNd.ty.tag == TyTag::TBool) cond = sc;
+    else if (scNd.op == Op::Where && scNd.src.size() == 3u && scNd.src[0] < fg.nodes.size() && fg.nodes[scNd.src[0]].ty.tag == TyTag::TBool) {
+      const UOpNode &cT = fg.nodes[scNd.src[1]], &cF = fg.nodes[scNd.src[2]];
+      if (cT.op == Op::Const && cT.arg.constVal.tag == ConstTag::Bits && cF.op == Op::Const && cF.arg.constVal.tag == ConstTag::Bits) {
+        kT = toSigned(cT.arg.constVal.width, rawBitsOf(cT.arg.constVal));
+        kF = toSigned(cF.arg.constVal.width, rawBitsOf(cF.arg.constVal));
+        if (kT != kF) cond = scNd.src[0];
+      }
+    }
+    if (cond == kNoUOp) continue;
+    auto pureBoolRet = [&](RegionId ar) -> std::optional<bool> {
+      if (ar >= fg.regions.size() || !fg.regions[ar].params.empty() || !fg.regions[ar].stmts.empty()) return std::nullopt;
+      const UOpId at = fg.regions[ar].term;
+      if (at >= fg.nodes.size() || fg.nodes[at].op != Op::Return || fg.nodes[at].src.size() != 1u) return std::nullopt;
+      const UOpId rv = fg.nodes[at].src[0];
+      return (rv < fg.nodes.size() && fg.nodes[rv].op == Op::Const && fg.nodes[rv].arg.constVal.tag == ConstTag::Bool)
+                 ? std::optional(fg.nodes[rv].arg.constVal.boolVal) : std::nullopt;
+    };
+    auto bT = pureBoolRet(switchArmFor(sw, kT)), bF = pureBoolRet(switchArmFor(sw, kF));
+    if (!bT || !bF) continue;
+    const auto r = static_cast<RegionId>(ri);
+    UOpId res = cond;
+    if (*bT == *bF) res = addDenseNode(fg, Op::Const, Ty::boolean(), r, {}, ArgPayload::makeConst(ConstVal::boolean(*bT)));
+    else if (!*bT && *bF) res = addDenseNode(fg, Op::Alu, Ty::boolean(), r, {cond}, ArgPayload::makeAlu(AluOp::Not));
+    fg.nodes[tid] = UOpNode{tid, Op::Return, 0, Ty::unit(), r, {res}, ArgPayload::none()};
+    any = true;
+  }
+  return any;
+}
 
-void collectChildRegions(const UOpNode &nd, std::vector<RegionId> &out) {
-  switch (nd.arg.tag) {
-  case ArgTag::Region: case ArgTag::Lambda: case ArgTag::MemoDelay: case ArgTag::ArrayBuild:
-  case ArgTag::Range: case ArgTag::Reduce: case ArgTag::ArrayUpdate: out.push_back(nd.arg.b); break;
-  case ArgTag::Switch: for (const auto &a : nd.arg.switchArms) out.push_back(a.target); out.push_back(nd.arg.b); break;
-  case ArgTag::Wait: out.push_back(nd.arg.b); out.push_back(nd.arg.c); break;
-  default: break;
+void foldLocalConFields(FnGraph &fg) {
+  for (const UOpNode &nd : fg.nodes) if (nd.op == Op::Reset || nd.op == Op::Reuse || nd.op == Op::Hole) return;
+  for (bool progress = true; progress;) {
+    progress = false;
+    for (size_t i = 0; i < fg.nodes.size(); ++i) {
+      const UOpNode &nd = fg.nodes[i];
+      if ((nd.op != Op::Field && nd.op != Op::Tag) || nd.src.size() != 1u) continue;
+      uint32_t sid = 0u, cid = 0u; std::vector<UOpId> flds;
+      if (!findKnownCon(fg, nd.home, nd.src[0], sid, cid, flds)) continue;
+      if (nd.op == Op::Field) {
+        if (nd.arg.tag != ArgTag::Field || sid != nd.arg.a || cid != nd.arg.b || nd.arg.c >= flds.size()) continue;
+        replaceAllUses(fg, nd.nodeId, flds[nd.arg.c]); killNode(fg, nd.nodeId, nd.home);
+      } else fg.nodes[i] = UOpNode{nd.nodeId, Op::Const, 0, Ty::u32(), nd.home, {}, ArgPayload::makeConst(ConstVal::bitsU(Width::W32, cid))};
+      for (RegionNode &rn : fg.regions) std::erase(rn.stmts, nd.nodeId);
+      progress = true;
+    }
   }
 }
 
-std::vector<RegionId> collectSubtreeRegions(const FnGraph &fg, RegionId entryR) {
-  std::vector<RegionId> out{entryR}; std::vector<uint8_t> seen(fg.regions.size(), 0u); seen[entryR] = 1u;
-  for (size_t qi = 0; qi < out.size(); ++qi)
-    for (size_t r = 0; r < fg.regions.size(); ++r)
-      if (!seen[r] && fg.regions[r].parent && *fg.regions[r].parent == out[qi]) { seen[r] = 1u; out.push_back(static_cast<RegionId>(r)); }
-  return out;
+FnGraph buildSpecializedClone(const FnGraph &cal, uint32_t k, uint32_t sumId, uint32_t ctorId,
+                              const std::vector<Ty> &fieldTys, uint32_t newFnIdx, std::string newName) {
+  FnGraph g = cal; const std::string origName = cal.fnName; g.fnName = std::move(newName);
+  const UOpId oldPk = g.regions[g.root].params[k];
+  std::vector<FnParam> newFPs; std::vector<UOpId> newPs;
+  for (const Ty &ft : fieldTys) {
+    newFPs.push_back(FnParam{ft, OwnershipMode::Owned});
+    newPs.push_back(addDenseNode(g, Op::Param, ft, g.root, {}, ArgPayload::makeParamSlot(0u, OwnershipMode::Owned)));
+  }
+  spliceReplace(g.params, k, newFPs); spliceReplace(g.regions[g.root].params, k, newPs);
+  for (size_t pi = 0; pi < g.regions[g.root].params.size(); ++pi) g.nodes[g.regions[g.root].params[pi]].arg.a = static_cast<uint32_t>(pi);
+  const UOpId synId = newPs.empty()
+                          ? addDenseNode(g, Op::Const, Ty::sum(sumId), g.root, {}, ArgPayload::makeConst(ConstVal::atom(sumId, ctorId)))
+                          : addDenseNode(g, Op::Con, Ty::sum(sumId), g.root, newPs, ArgPayload::makeCon(sumId, ctorId, 0u));
+  if (!newPs.empty()) g.regions[g.root].stmts.insert(g.regions[g.root].stmts.begin(), synId);
+  for (UOpNode &nd : g.nodes) {
+    if (isCallNode(nd) && nd.arg.name == origName) { spliceReplace(nd.src, k, newPs); nd.arg = ArgPayload::makeCall(newFnIdx, g.fnName); }
+    else for (UOpId &s : nd.src) if (s == oldPk) s = synId;
+  }
+  killNode(g, oldPk, g.root); foldLocalConFields(g); collapseBoolSwitches(g); dceAndCompactFn(g, nullptr, nullptr);
+  return g;
 }
+
+bool isPureCafRetTy(const UIRModule &mod, const Ty &rootTy) {
+  std::vector<Ty> wl{rootTy}; std::unordered_set<uint32_t> seen;
+  while (!wl.empty()) {
+    Ty t = std::move(wl.back()); wl.pop_back();
+    if (t.tag == TyTag::TSum) {
+      const SumDecl *sd = mod.findSum(t.meta);
+      if (!sd || sd->hasInPlacePromise) return false;
+      if (seen.insert(t.meta).second) for (const auto &c : sd->ctors) wl.insert(wl.end(), c.begin(), c.end());
+    } else if (t.tag == TyTag::TProd || t.tag == TyTag::TMemo) wl.insert(wl.end(), t.elems.begin(), t.elems.end());
+    else if (t.tag != TyTag::TBool && t.tag != TyTag::TInt && !isFloatTy(t) && t.tag != TyTag::TChar && t.tag != TyTag::TBig && t.tag != TyTag::TStr && t.tag != TyTag::TUnit) return false;
+  }
+  return true;
+}
+
+} // namespace
 
 bool normalizeDenseIds(FnGraph &fg) {
   bool dense = fg.root < fg.regions.size();
   for (size_t i = 0; dense && i < fg.nodes.size(); ++i) dense = (fg.nodes[i].nodeId == i);
   for (size_t i = 0; dense && i < fg.regions.size(); ++i) dense = (fg.regions[i].rgnId == i);
   if (dense) return true;
-  std::unordered_map<UOpId, UOpId> nMap; std::unordered_map<RegionId, RegionId> rMap;
-  for (size_t i = 0; i < fg.nodes.size(); ++i) { nMap[fg.nodes[i].nodeId] = static_cast<UOpId>(i); fg.nodes[i].nodeId = static_cast<UOpId>(i); }
-  for (size_t i = 0; i < fg.regions.size(); ++i) { rMap[fg.regions[i].rgnId] = static_cast<RegionId>(i); fg.regions[i].rgnId = static_cast<RegionId>(i); }
-  if (!rMap.contains(fg.root)) return false;
-  auto mapN = [&](UOpId u) { auto it = nMap.find(u); return it != nMap.end() ? it->second : u; };
-  auto mapR = [&](RegionId r) { auto it = rMap.find(r); return it != rMap.end() ? it->second : r; };
-  fg.root = mapR(fg.root);
-  for (auto &nd : fg.nodes) { nd.home = mapR(nd.home); for (UOpId &s : nd.src) s = mapN(s); mapArgRegions(nd.arg, mapR); }
-  for (auto &rn : fg.regions) {
-    if (rn.parent) rn.parent = mapR(*rn.parent);
-    for (UOpId &p : rn.params) p = mapN(p); for (UOpId &s : rn.stmts) s = mapN(s); rn.term = mapN(rn.term);
-  }
+  if (!fg.findRegion(fg.root)) return false;
+  compactFnGraphPred(fg, [](UOpId) { return true; }, [](RegionId) { return true; });
   return true;
 }
 
 void inlineSingleUseTailCalls(UIRModule &mod) {
-  const size_t nFns = mod.fns.size();
-  if (nFns < 2) return;
-  std::unordered_map<std::string_view, size_t> fnByName; fnByName.reserve(nFns);
-  std::vector<uint32_t> callCount(nFns, 0); std::vector<FnInlineInfo> info(nFns);
-  for (size_t i = 0; i < nFns; ++i) { normalizeDenseIds(mod.fns[i]); dceAndCompactFn(mod.fns[i], nullptr, nullptr); fnByName.emplace(mod.fns[i].fnName, i); info[i] = classifyFn(mod.fns[i]); }
-  for (size_t fi = 0; fi < nFns; ++fi) {
-    if (mod.fns[fi].fnName == mod.entryName) callCount[fi] += 2u;
-    for (const auto &nd : mod.fns[fi].nodes)
-      if ((nd.op == Op::Call || nd.op == Op::TailCall) && nd.arg.tag == ArgTag::Call)
-        if (auto it = fnByName.find(nd.arg.name); it != fnByName.end()) ++callCount[it->second];
-  }
-  std::vector<uint8_t> dead(nFns, 0); std::unordered_map<uint64_t, uint32_t> peelCounts;
-  const std::unordered_map<UOpId, UOpId> kNoSubst; bool anyRemoved = false;
+  if (mod.fns.size() < 2u) return;
+  for (auto &fg : mod.fns) { normalizeDenseIds(fg); collapseBoolSwitches(fg); dceAndCompactFn(fg, nullptr, nullptr); }
+  std::vector<uint8_t> dead(mod.fns.size(), 0u);
+  std::unordered_map<std::string_view, size_t> fnByName;
+  std::vector<uint32_t> callCount; std::vector<FnInlineInfo> info;
+  auto rebuildIndex = [&]() {
+    const size_t n = mod.fns.size();
+    dead.resize(n, 0u); fnByName.clear(); fnByName.reserve(n); callCount.assign(n, 0u); info.assign(n, {});
+    for (size_t i = 0; i < n; ++i) if (!dead[i]) { fnByName.emplace(mod.fns[i].fnName, i); info[i] = classifyFn(mod.fns[i]); }
+    for (size_t i = 0; i < n; ++i) if (!dead[i]) {
+      if (mod.fns[i].fnName == mod.entryName) callCount[i] += 2u;
+      for (const auto &nd : mod.fns[i].nodes) if (isCallNode(nd)) if (auto it = fnByName.find(nd.arg.name); it != fnByName.end()) ++callCount[it->second];
+    }
+  };
+  rebuildIndex();
+  std::unordered_map<uint64_t, uint32_t> peelCounts;
+  const std::unordered_map<UOpId, UOpId> kNoSubst;
+  bool anyRemoved = false, anyAdded = false;
+  auto retireCallee = [&](size_t idx, bool dropFn) {
+    if (dropFn) { dead[idx] = 1u; callCount[idx] = 0u; mod.fns[idx].nodes.clear(); mod.fns[idx].regions.clear(); anyRemoved = true; }
+    else if (callCount[idx] > 0u) --callCount[idx];
+  };
   auto findTarget = [&](size_t callerIdx, UOpId siteId, Op expectOp, const Ty &expRet) -> std::optional<size_t> {
     const FnGraph &caller = mod.fns[callerIdx];
     if (siteId >= caller.nodes.size() || caller.nodes[siteId].op != expectOp || caller.nodes[siteId].arg.tag != ArgTag::Call) return std::nullopt;
@@ -342,134 +430,187 @@ void inlineSingleUseTailCalls(UIRModule &mod) {
   auto tryPeel = [&](size_t callerIdx, size_t calleeIdx, RegionId curR, UOpId siteId, bool isCall, size_t si) {
     FnGraph &caller = mod.fns[callerIdx]; const FnGraph &callee = mod.fns[calleeIdx];
     const uint64_t pKey = (static_cast<uint64_t>(callerIdx) << 32) | calleeIdx;
-    uint32_t sid = 0, cid = 0; std::vector<UOpId> flds;
+    uint32_t sid = 0u, cid = 0u; std::vector<UOpId> flds;
     if (!info[calleeIdx].isParam0TagSwitch || peelCounts[pKey] >= 8u || caller.nodes[siteId].src.empty() || !findKnownCon(caller, curR, caller.nodes[siteId].src[0], sid, cid, flds)) return false;
-    const UOpNode &sw = callee.nodes[callee.regions[callee.root].term]; RegionId armR = sw.arg.b;
-    for (const SwitchArm &a : sw.arg.switchArms) if (a.key.fitsInt64() && a.key.toInt64() == static_cast<int64_t>(cid)) { armR = a.target; break; }
+    const RegionId armR = switchArmFor(callee.nodes[callee.regions[callee.root].term], static_cast<int64_t>(cid));
     std::unordered_map<UOpId, UOpId> fSubst;
     if (!canPeelArm(callee, armR, sid, cid, flds, isCall, fSubst)) return false;
     const std::vector<UOpId> args = caller.nodes[siteId].src;
     spliceSubgraph(caller, callee, curR, armR, args, fSubst, isCall, si, fnByName, callCount, true);
-    if (callCount[calleeIdx] > 0u) --callCount[calleeIdx];
-    ++peelCounts[pKey]; return true;
+    retireCallee(calleeIdx, false); ++peelCounts[pKey]; return true;
   };
-  for (bool progress = true; progress;) {
-    progress = false;
-    for (size_t callerIdx = 0; callerIdx < nFns; ++callerIdx) {
-      if (dead[callerIdx]) continue;
-      FnGraph &caller = mod.fns[callerIdx]; bool changed = false;
-      for (size_t ri = 0; ri < caller.regions.size(); ++ri) {
-        const RegionId curR = static_cast<RegionId>(ri);
-        for (size_t si = 0; si < caller.regions[ri].stmts.size(); ++si) {
-          const UOpId sid = caller.regions[ri].stmts[si];
-          auto calOpt = sid < caller.nodes.size() ? findTarget(callerIdx, sid, Op::Call, caller.nodes[sid].ty) : std::nullopt;
-          if (!calOpt) continue;
-          const size_t calleeIdx = *calOpt;
-          const bool singleUse1 = (callCount[calleeIdx] == 1u && info[calleeIdx].isSingleUse1Rgn);
-          const bool tiny1 = info[calleeIdx].isLeafTiny1Rgn &&
-                             (mod.fns[calleeIdx].regions[mod.fns[calleeIdx].root].stmts.size() <= 16u || callCount[calleeIdx] <= 16u);
-          if (singleUse1 || tiny1) {
-            const std::vector<UOpId> args = caller.nodes[sid].src;
-            spliceSubgraph(caller, mod.fns[calleeIdx], curR, mod.fns[calleeIdx].root, args, kNoSubst, true, si, fnByName, callCount, !singleUse1);
-            if (singleUse1) { dead[calleeIdx] = 1; callCount[calleeIdx] = 0; mod.fns[calleeIdx].nodes.clear(); mod.fns[calleeIdx].regions.clear(); anyRemoved = true; }
-            else if (callCount[calleeIdx] > 0u) --callCount[calleeIdx];
-            changed = progress = true; si = static_cast<size_t>(-1);
-          } else if (tryPeel(callerIdx, calleeIdx, curR, sid, true, si)) { changed = progress = true; si = static_cast<size_t>(-1); }
-        }
-        const UOpId tid = caller.regions[ri].term;
-        auto calOpt = findTarget(callerIdx, tid, Op::TailCall, caller.retTy);
-        if (!calOpt) continue;
-        const size_t calleeIdx = *calOpt;
-        const bool singleUse = (callCount[calleeIdx] == 1u && !info[calleeIdx].hasSingleUseBlock);
-        if (singleUse || info[calleeIdx].isLeafTiny1Rgn || info[calleeIdx].isLeafTinySwitch || info[calleeIdx].isTinyLam1Rgn) {
-          const std::vector<UOpId> args = caller.nodes[tid].src;
-          spliceSubgraph(caller, mod.fns[calleeIdx], curR, mod.fns[calleeIdx].root, args, kNoSubst, false, 0u, fnByName, callCount, !singleUse);
-          if (singleUse) { dead[calleeIdx] = 1; callCount[calleeIdx] = 0; mod.fns[calleeIdx].nodes.clear(); mod.fns[calleeIdx].regions.clear(); anyRemoved = true; }
-          else if (callCount[calleeIdx] > 0u) --callCount[calleeIdx];
-          changed = progress = true; --ri;
-        } else if (tryPeel(callerIdx, calleeIdx, curR, tid, false, 0u)) { changed = progress = true; --ri; }
-      }
-      if (changed) { dceAndCompactFn(caller, nullptr, nullptr); info[callerIdx] = classifyFn(caller); }
-    }
-  }
-  // Now that single-use lambdas are inlined into closure dispatchers, fuse chained Con-returning dispatches.
-  std::vector<FnGraph> newFused;
-  std::unordered_map<uint64_t, size_t> fusedCache;
-  for (size_t callerIdx = 0; callerIdx < nFns; ++callerIdx) {
-    if (dead[callerIdx]) continue;
-    FnGraph &caller = mod.fns[callerIdx];
-    std::vector<uint32_t> uses(caller.nodes.size(), 0u);
-    for (const UOpNode &nd : caller.nodes) for (UOpId s : nd.src) if (s < uses.size()) ++uses[s];
-    for (size_t ri = 0; ri < caller.regions.size(); ++ri) {
-      auto &stmts = caller.regions[ri].stmts;
-      for (size_t si = 0; si < stmts.size(); ++si) {
-        const UOpId s1 = stmts[si];
-        if (s1 >= uses.size() || uses[s1] != 1u) continue;
-        const UOpNode &n1 = caller.nodes[s1];
-        if (n1.op != Op::Call || n1.arg.tag != ArgTag::Call) continue;
-        auto itA = fnByName.find(n1.arg.name);
-        if (itA == fnByName.end() || dead[itA->second] || itA->second == callerIdx || !info[itA->second].isConDispatch) continue;
-        const size_t calA = itA->second;
-        UOpId s2 = kNoUOp;
-        for (size_t sj = si + 1; sj < stmts.size(); ++sj) {
-          const UOpId u = stmts[sj];
-          if (u < caller.nodes.size() && caller.nodes[u].op == Op::Call && !caller.nodes[u].src.empty() && caller.nodes[u].src[0] == s1) { s2 = u; break; }
-        }
-        if (s2 == kNoUOp) {
+  auto runInlinePeel = [&]() {
+    const size_t nFns = mod.fns.size();
+    for (bool progress = true; progress;) {
+      progress = false;
+      for (size_t callerIdx = 0; callerIdx < nFns; ++callerIdx) {
+        if (dead[callerIdx]) continue;
+        FnGraph &caller = mod.fns[callerIdx]; bool changed = false;
+        for (size_t ri = 0; ri < caller.regions.size(); ++ri) {
+          const auto curR = static_cast<RegionId>(ri);
+          for (size_t si = 0; si < caller.regions[ri].stmts.size(); ++si) {
+            const UOpId sid = caller.regions[ri].stmts[si];
+            auto calOpt = sid < caller.nodes.size() ? findTarget(callerIdx, sid, Op::Call, caller.nodes[sid].ty) : std::nullopt;
+            if (!calOpt) continue;
+            const size_t ci = *calOpt; const auto &inf = info[ci];
+            const bool s1 = (callCount[ci] == 1u && inf.isSingleUse1Rgn);
+            const bool t1 = inf.isLeafTiny1Rgn && (mod.fns[ci].regions[mod.fns[ci].root].stmts.size() <= 16u || callCount[ci] <= 16u);
+            const bool sSw = (callCount[ci] == 1u && inf.isSingleUseSwitch);
+            const bool tSw = inf.isLeafTinySwitch && inf.hasExitVal && (inf.hasMemoForce || callCount[ci] <= 8u || mod.fns[ci].nodes.size() <= 16u);
+            if (s1 || t1 || inf.isTinyDelay) {
+              const std::vector<UOpId> args = caller.nodes[sid].src;
+              spliceSubgraph(caller, mod.fns[ci], curR, mod.fns[ci].root, args, kNoSubst, true, si, fnByName, callCount, !s1);
+              retireCallee(ci, s1); changed = progress = true; si = static_cast<size_t>(-1);
+            } else if (sSw || tSw) {
+              const std::vector<UOpId> args = caller.nodes[sid].src;
+              spliceCallWithJoin(caller, mod.fns[ci], curR, si, args, fnByName, callCount, !sSw);
+              retireCallee(ci, sSw); changed = progress = true; break;
+            } else if (tryPeel(callerIdx, ci, curR, sid, true, si)) { changed = progress = true; si = static_cast<size_t>(-1); }
+          }
           const UOpId tid = caller.regions[ri].term;
-          if (tid < caller.nodes.size() && caller.nodes[tid].op == Op::TailCall && !caller.nodes[tid].src.empty() && caller.nodes[tid].src[0] == s1) s2 = tid;
+          auto calOpt = findTarget(callerIdx, tid, Op::TailCall, caller.retTy);
+          if (!calOpt) continue;
+          const size_t ci = *calOpt; const bool singleUse = (callCount[ci] == 1u && !info[ci].hasSingleUseBlock);
+          if (singleUse || info[ci].isLeafTiny1Rgn || info[ci].isLeafTinySwitch || info[ci].isTinyLam1Rgn) {
+            const std::vector<UOpId> args = caller.nodes[tid].src;
+            spliceSubgraph(caller, mod.fns[ci], curR, mod.fns[ci].root, args, kNoSubst, false, 0u, fnByName, callCount, !singleUse);
+            retireCallee(ci, singleUse); changed = progress = true; --ri;
+          } else if (tryPeel(callerIdx, ci, curR, tid, false, 0u)) { changed = progress = true; --ri; }
         }
-        if (s2 == kNoUOp || caller.nodes[s2].arg.tag != ArgTag::Call) continue;
-        auto itB = fnByName.find(caller.nodes[s2].arg.name);
-        if (itB == fnByName.end() || dead[itB->second] || itB->second == callerIdx || !info[itB->second].isParam0TagSwitch) continue;
-        const size_t calB = itB->second;
-        if (mod.fns[calA].params.size() != n1.src.size() || mod.fns[calB].params.size() != caller.nodes[s2].src.size()) continue;
-        const uint64_t fKey = (static_cast<uint64_t>(calA) << 32) | calB;
-        size_t fusedIdx = 0; std::string fusedName;
-        if (auto fc = fusedCache.find(fKey); fc != fusedCache.end()) { fusedIdx = fc->second; fusedName = newFused[fusedIdx - nFns].fnName; }
-        else {
-          fusedName = "__idris_fused_" + std::to_string(calA) + "_" + std::to_string(calB);
-          auto fgOpt = buildFusedDispatch(mod.fns[calA], mod.fns[calB], fusedName);
-          if (!fgOpt) continue;
-          fusedIdx = nFns + newFused.size();
-          newFused.push_back(std::move(*fgOpt));
-          fusedCache.emplace(fKey, fusedIdx);
+        if (changed) {
+          inlineNonEscapingMemos(caller); foldLocalConFields(caller); collapseBoolSwitches(caller);
+          dceAndCompactFn(caller, nullptr, nullptr); info[callerIdx] = classifyFn(caller);
         }
-        std::vector<UOpId> newSrc = caller.nodes[s1].src;
-        newSrc.insert(newSrc.end(), caller.nodes[s2].src.begin() + 1, caller.nodes[s2].src.end());
-        caller.nodes[s2].src = std::move(newSrc);
-        caller.nodes[s2].arg = ArgPayload::makeCall(static_cast<uint32_t>(fusedIdx), fusedName);
-        stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(si));
-        killNode(caller, s1, static_cast<RegionId>(ri));
-        --si;
       }
     }
+  };
+  runInlinePeel();
+  // Fuse chained Con-returning dispatches to fixpoint across original and newly fused functions.
+  std::unordered_map<uint64_t, std::pair<size_t, std::string>> fusedCache;
+  for (size_t scanFrom = 0; scanFrom < mod.fns.size();) {
+    const size_t base = mod.fns.size(); std::vector<FnGraph> newFused;
+    for (size_t callerIdx = scanFrom; callerIdx < base; ++callerIdx) {
+      if (dead[callerIdx]) continue;
+      FnGraph &caller = mod.fns[callerIdx]; const auto uses = countUses(caller);
+      for (size_t ri = 0; ri < caller.regions.size(); ++ri) {
+        auto &stmts = caller.regions[ri].stmts;
+        for (size_t si = 0; si < stmts.size(); ++si) {
+          const UOpId s1 = stmts[si];
+          if (s1 >= uses.size() || uses[s1] != 1u || caller.nodes[s1].op != Op::Call || caller.nodes[s1].arg.tag != ArgTag::Call) continue;
+          auto itA = fnByName.find(caller.nodes[s1].arg.name);
+          if (itA == fnByName.end() || dead[itA->second] || !info[itA->second].isConDispatch) continue;
+          const size_t calA = itA->second; UOpId s2 = kNoUOp;
+          for (size_t sj = si + 1; sj < stmts.size(); ++sj)
+            if (const UOpId u = stmts[sj]; u < caller.nodes.size() && caller.nodes[u].op == Op::Call && !caller.nodes[u].src.empty() && caller.nodes[u].src[0] == s1) { s2 = u; break; }
+          if (s2 == kNoUOp) if (const UOpId tid = caller.regions[ri].term; tid < caller.nodes.size() && caller.nodes[tid].op == Op::TailCall && !caller.nodes[tid].src.empty() && caller.nodes[tid].src[0] == s1) s2 = tid;
+          if (s2 == kNoUOp || caller.nodes[s2].arg.tag != ArgTag::Call) continue;
+          auto itB = fnByName.find(caller.nodes[s2].arg.name);
+          if (itB == fnByName.end() || dead[itB->second] || !info[itB->second].isParam0TagSwitch) continue;
+          const size_t calB = itB->second;
+          if (mod.fns[calA].params.size() != caller.nodes[s1].src.size() || mod.fns[calB].params.size() != caller.nodes[s2].src.size()) continue;
+          const uint64_t fKey = (static_cast<uint64_t>(calA) << 32) | calB;
+          auto fc = fusedCache.find(fKey);
+          if (fc == fusedCache.end()) {
+            std::string fnm = "__idris_fused_" + std::to_string(calA) + "_" + std::to_string(calB);
+            auto fgOpt = buildFusedDispatch(mod.fns[calA], mod.fns[calB], fnm);
+            if (!fgOpt) continue;
+            fc = fusedCache.emplace(fKey, std::pair{base + newFused.size(), std::move(fnm)}).first;
+            newFused.push_back(std::move(*fgOpt));
+          }
+          std::vector<UOpId> newSrc = caller.nodes[s1].src;
+          newSrc.insert(newSrc.end(), caller.nodes[s2].src.begin() + 1, caller.nodes[s2].src.end());
+          caller.nodes[s2].src = std::move(newSrc); caller.nodes[s2].arg = ArgPayload::makeCall(static_cast<uint32_t>(fc->second.first), fc->second.second);
+          stmts.erase(stmts.begin() + static_cast<std::ptrdiff_t>(si)); killNode(caller, s1, static_cast<RegionId>(ri)); --si;
+        }
+      }
+    }
+    scanFrom = base;
+    if (newFused.empty()) break;
+    anyAdded = true; for (auto &nf : newFused) mod.fns.push_back(std::move(nf));
+    rebuildIndex();
   }
-  for (auto &nf : newFused) { mod.fns.push_back(std::move(nf)); dead.push_back(0); }
-  const size_t totalFns = mod.fns.size();
-  if (!anyRemoved && newFused.empty()) return;
-  std::vector<FnGraph> liveFns; liveFns.reserve(totalFns);
-  for (size_t i = 0; i < totalFns; ++i) if (!dead[i]) liveFns.push_back(std::move(mod.fns[i]));
+  // Specialize invariant known-constructor (0-capture atom or 1..2-capture Con) parameters.
+  struct SpecKey { size_t fnIdx; uint32_t paramIdx, sumId, ctorId; bool operator==(const SpecKey &) const = default; };
+  struct SpecHash { size_t operator()(const SpecKey &k) const noexcept { return (k.fnIdx * 1315423911u) ^ (size_t{k.paramIdx} << 24) ^ (size_t{k.sumId} << 12) ^ k.ctorId; } };
+  std::unordered_map<SpecKey, std::pair<size_t, std::string>, SpecHash> specCache;
+  uint32_t totalSpecs = 0u;
+  for (uint32_t round = 0; round < 3u && totalSpecs < 64u; ++round) {
+    rebuildIndex(); const size_t base = mod.fns.size(); std::vector<FnGraph> newSpecs; bool anyRewritten = false;
+    for (size_t callerIdx = 0; callerIdx < base; ++callerIdx) {
+      if (dead[callerIdx]) continue;
+      FnGraph &caller = mod.fns[callerIdx];
+      for (size_t ri = 0; ri < caller.regions.size(); ++ri) {
+        const auto curR = static_cast<RegionId>(ri);
+        auto trySite = [&](UOpId siteId) {
+          if (siteId >= caller.nodes.size() || !isCallNode(caller.nodes[siteId])) return;
+          auto it = fnByName.find(caller.nodes[siteId].arg.name);
+          if (it == fnByName.end() || it->second == callerIdx || dead[it->second]) return;
+          const size_t calleeIdx = it->second; const FnGraph &cal = mod.fns[calleeIdx];
+          if (cal.fnName == mod.entryName || cal.regions.empty() || cal.nodes.size() > 96u || cal.regions.size() > 16u ||
+              info[calleeIdx].hasSingleUseBlock || cal.params.size() != caller.nodes[siteId].src.size() || cal.regions[cal.root].params.size() != cal.params.size()) return;
+          for (uint32_t k = 0; k < cal.params.size(); ++k) {
+            if ((k == 0u && info[calleeIdx].isParam0TagSwitch) || cal.params[k].mode == OwnershipMode::Unique) continue;
+            uint32_t sid = 0u, cid = 0u; std::vector<UOpId> flds;
+            if (!findKnownCon(caller, curR, caller.nodes[siteId].src[k], sid, cid, flds) || cal.params[k].ty != Ty::sum(sid) || flds.size() > 2u || cal.params.size() + flds.size() - 1u > 12u) continue;
+            const SumDecl *sd = mod.findSum(sid);
+            if (!sd || cid >= sd->ctors.size() || sd->ctors[cid].size() != flds.size()) continue;
+            const SpecKey key{calleeIdx, k, sid, cid}; auto sc = specCache.find(key);
+            if (sc == specCache.end() || (sc->second.first < dead.size() && dead[sc->second.first])) {
+              if (totalSpecs >= 64u) continue;
+              const UOpId pk = cal.regions[cal.root].params[k];
+              bool ok = true, useful = false, hasSelf = false; std::unordered_map<size_t, uint32_t> tgtCnt;
+              for (const UOpNode &nd : cal.nodes) {
+                if (nd.op == Op::FrameOp || nd.op == Op::Lambda || nd.op == Op::Apply) { ok = false; break; }
+                if (isCallNode(nd) && nd.arg.name == cal.fnName) {
+                  hasSelf = true;
+                  if (nd.src.size() != cal.params.size() || nd.src[k] != pk || std::count(nd.src.begin(), nd.src.end(), pk) != 1) { ok = false; break; }
+                  continue;
+                }
+                if (!containsId(nd.src, pk)) continue;
+                if (nd.op == Op::Tag && nd.src.size() == 1u) { useful = true; continue; }
+                if (nd.op == Op::Field && nd.arg.tag == ArgTag::Field && nd.src.size() == 1u && nd.arg.a == sid) {
+                  if (nd.arg.b == cid && nd.arg.c < flds.size()) useful = true; else if (!flds.empty()) { ok = false; break; }
+                  continue;
+                }
+                if (isCallNode(nd) && nd.src[0] == pk && std::count(nd.src.begin(), nd.src.end(), pk) == 1)
+                  if (auto ti = fnByName.find(nd.arg.name); ti != fnByName.end() && !dead[ti->second] && info[ti->second].isParam0TagSwitch) {
+                    if (flds.empty()) { useful = true; continue; }
+                    const FnGraph &tcal = mod.fns[ti->second]; std::unordered_map<UOpId, UOpId> fs; std::vector<UOpId> dummy(flds.size(), 0u);
+                    if (canPeelArm(tcal, switchArmFor(tcal.nodes[tcal.regions[tcal.root].term], static_cast<int64_t>(cid)), sid, cid, dummy, nd.op == Op::Call, fs, true) && ++tgtCnt[ti->second] <= 8u) { useful = true; continue; }
+                  }
+                if (!flds.empty()) { ok = false; break; }
+              }
+              if (!ok || !useful || (!hasSelf && cal.nodes.size() > 48u)) continue;
+              const size_t specIdx = base + newSpecs.size(); std::string specName = cal.fnName + "__sp" + std::to_string(totalSpecs++);
+              newSpecs.push_back(buildSpecializedClone(cal, k, sid, cid, sd->ctors[cid], static_cast<uint32_t>(specIdx), specName));
+              sc = specCache.insert_or_assign(key, std::pair{specIdx, std::move(specName)}).first;
+            }
+            spliceReplace(caller.nodes[siteId].src, k, flds);
+            caller.nodes[siteId].arg = ArgPayload::makeCall(static_cast<uint32_t>(sc->second.first), sc->second.second);
+            anyRewritten = true; return;
+          }
+        };
+        for (UOpId sid : caller.regions[ri].stmts) trySite(sid);
+        trySite(caller.regions[ri].term);
+      }
+    }
+    if (!anyRewritten && newSpecs.empty()) break;
+    if (!newSpecs.empty()) { anyAdded = true; for (auto &ns : newSpecs) mod.fns.push_back(std::move(ns)); }
+    rebuildIndex(); runInlinePeel();
+  }
+  if (!anyRemoved && !anyAdded) return;
+  std::vector<FnGraph> liveFns; liveFns.reserve(mod.fns.size());
+  for (size_t i = 0; i < mod.fns.size(); ++i) if (!dead[i]) liveFns.push_back(std::move(mod.fns[i]));
   mod.fns = std::move(liveFns);
-  std::unordered_map<std::string_view, uint32_t> newIdx; newIdx.reserve(mod.fns.size());
-  for (size_t i = 0; i < mod.fns.size(); ++i) newIdx.emplace(mod.fns[i].fnName, static_cast<uint32_t>(i));
-  for (auto &fg : mod.fns) for (auto &nd : fg.nodes)
-    if ((nd.op == Op::Call || nd.op == Op::TailCall) && nd.arg.tag == ArgTag::Call)
-      if (auto it = newIdx.find(nd.arg.name); it != newIdx.end()) nd.arg.a = it->second;
+  const auto newIdx = buildFnNameMap<uint32_t>(mod);
+  for (auto &fg : mod.fns) for (auto &nd : fg.nodes) if (isCallNode(nd)) if (auto it = newIdx.find(nd.arg.name); it != newIdx.end()) nd.arg.a = it->second;
 }
 
 void inlineNonEscapingMemos(FnGraph &fg) {
   if (fg.regions.empty() || !normalizeDenseIds(fg)) return;
   for (bool changed = true; changed;) {
     changed = false;
-    std::vector<uint8_t> rgnReach(fg.regions.size(), 0u);
-    std::vector<RegionId> rq{fg.root}, cbuf; rgnReach[fg.root] = 1u;
-    for (size_t qi = 0; qi < rq.size(); ++qi) {
-      const auto &rn = fg.regions[rq[qi]]; cbuf.clear();
-      for (UOpId s : rn.stmts) if (s < fg.nodes.size()) collectChildRegions(fg.nodes[s], cbuf);
-      if (rn.term < fg.nodes.size()) collectChildRegions(fg.nodes[rn.term], cbuf);
-      for (RegionId cr : cbuf) if (cr < rgnReach.size() && !rgnReach[cr]) { rgnReach[cr] = 1u; rq.push_back(cr); }
-    }
+    std::vector<uint8_t> rgnReach; const auto rq = collectReachableRegions(fg, rgnReach);
     std::vector<uint32_t> uses(fg.nodes.size(), 0u); std::vector<UOpId> lastUser(fg.nodes.size(), kNoUOp);
     for (const UOpNode &nd : fg.nodes) if (nd.home < rgnReach.size() && rgnReach[nd.home])
       for (UOpId s : nd.src) if (s < uses.size()) { ++uses[s]; lastUser[s] = nd.nodeId; }
@@ -484,48 +625,113 @@ void inlineNonEscapingMemos(FnGraph &fg) {
         const RegionId memoR = m.arg.b, fR = fg.nodes[fId].home;
         if (memoR >= fg.regions.size() || fR >= fg.regions.size() || memoR == fR || memoR == mR || fg.regions[memoR].params.size() != m.src.size()) continue;
         const auto &fStmts = fg.regions[fR].stmts;
-        auto fIt = std::find(fStmts.begin(), fStmts.end(), fId);
-        if (fIt == fStmts.end()) continue;
-        const size_t fi = static_cast<size_t>(fIt - fStmts.begin());
-        if (fR == mR && fi <= si) continue;
-        bool onceDom = (fR == mR);
-        for (RegionId cur = fR, s = 0; !onceDom && s <= fg.regions.size() && cur < fg.regions.size(); ++s) {
-          if (cur == mR) { onceDom = true; break; }
-          const RegionKind k = fg.regions[cur].kind;
-          if ((k != RegionKind::SwitchArm && k != RegionKind::Join) || !fg.regions[cur].parent) break;
-          cur = *fg.regions[cur].parent;
+        const auto fiOpt = findStmtIndex(fg.regions[fR], fId);
+        if (!fiOpt || (fR == mR && *fiOpt <= si)) continue;
+        const size_t fi = *fiOpt;
+        // Never sink a MemoDelay past intervening uses of a managed capture in the same region:
+        // that would hide shared suspension captures from Memory.cpp's uniqueness checker.
+        if (fR == mR && fi > si + 1u) {
+          bool sharedCap = false;
+          for (UOpId cap : m.src)
+            if (cap < fg.nodes.size() && isManagedTy(fg.nodes[cap].ty))
+              for (size_t k = si + 1u; k < fi && !sharedCap; ++k) if (containsId(fg.nodes[fStmts[k]].src, cap)) sharedCap = true;
+          if (sharedCap) continue;
         }
-        if (!onceDom) continue;
+        RegionId cur = fR;
+        for (size_t s = 0; cur != mR && s <= fg.regions.size() && cur < fg.regions.size() && fg.regions[cur].parent &&
+                           (fg.regions[cur].kind == RegionKind::SwitchArm || fg.regions[cur].kind == RegionKind::Join); ++s) cur = *fg.regions[cur].parent;
+        if (cur != mR) continue;
         const auto subRgns = collectSubtreeRegions(fg, memoR);
         std::vector<uint8_t> inSub(fg.regions.size(), 0u); for (RegionId r : subRgns) inSub[r] = 1u;
-        bool hasTail = false;
-        for (const UOpNode &nd : fg.nodes) if (nd.home < inSub.size() && inSub[nd.home] && nd.op == Op::TailCall) { hasTail = true; break; }
-        if (hasTail) continue;
+        if (std::any_of(fg.nodes.begin(), fg.nodes.end(), [&](const UOpNode &nd) { return nd.home < inSub.size() && inSub[nd.home] && nd.op == Op::TailCall; })) continue;
         const UOpId fTerm = fg.regions[fR].term, mTerm = fg.regions[memoR].term;
-        const bool isTailForce = (fi + 1u == fStmts.size()) && fTerm < fg.nodes.size() && fg.nodes[fTerm].op == Op::Return && fg.nodes[fTerm].src.size() == 1u && fg.nodes[fTerm].src[0] == fId && uses[fId] == 1u;
+        const bool termTakesF = (fi + 1u == fStmts.size()) && fTerm < fg.nodes.size() && fg.nodes[fTerm].src.size() == 1u && fg.nodes[fTerm].src[0] == fId && uses[fId] == 1u;
+        const bool isTailForce = termTakesF && fg.nodes[fTerm].op == Op::Return, isJumpForce = termTakesF && fg.nodes[fTerm].op == Op::Jump;
         const bool isSingleRgnMemo = (subRgns.size() == 1u) && mTerm < fg.nodes.size() && fg.nodes[mTerm].op == Op::Return && fg.nodes[mTerm].src.size() == 1u;
-        if (!isTailForce && !isSingleRgnMemo) continue;
-        std::unordered_map<UOpId, UOpId> pSub; std::unordered_set<UOpId> pSet;
-        const std::vector<UOpId> caps = m.src;
-        for (size_t k = 0; k < caps.size(); ++k) { pSub.emplace(fg.regions[memoR].params[k], caps[k]); pSet.insert(fg.regions[memoR].params[k]); }
+        if (!isTailForce && !isJumpForce && !isSingleRgnMemo) continue;
+        std::vector<uint8_t> inRetScope(fg.regions.size(), 0u);
+        if (isJumpForce && !isSingleRgnMemo) for (RegionId r : collectSubtreeRegions(fg, memoR, true)) inRetScope[r] = 1u;
+        std::unordered_map<UOpId, UOpId> pSub; const std::vector<UOpId> caps = m.src;
+        for (size_t k = 0; k < caps.size(); ++k) pSub.emplace(fg.regions[memoR].params[k], caps[k]);
+        const RegionId jumpTgt = isJumpForce ? fg.nodes[fTerm].arg.b : kNoRegion;
         for (UOpNode &nd : fg.nodes) if (nd.home < inSub.size() && inSub[nd.home]) {
           for (UOpId &s : nd.src) if (auto it = pSub.find(s); it != pSub.end()) s = it->second;
-          if (nd.home == memoR && !pSet.contains(nd.nodeId)) nd.home = fR;
+          if (isJumpForce && !isSingleRgnMemo && nd.home < inRetScope.size() && inRetScope[nd.home] && nd.op == Op::Return && nd.src.size() == 1u) {
+            nd.op = Op::Jump; nd.ty = Ty::unit(); nd.flags = 0u; nd.arg = ArgPayload::makeJump(jumpTgt);
+          }
+          if (nd.home == memoR && !pSub.contains(nd.nodeId)) nd.home = fR;
         }
-        for (RegionNode &rn : fg.regions) if (rn.parent && *rn.parent == memoR) rn.parent = fR;
+        for (RegionNode &rn : fg.regions) if (rn.parent == memoR) rn.parent = fR;
         const std::vector<UOpId> mStmts = fg.regions[memoR].stmts;
-        auto &dstStmts = fg.regions[fR].stmts;
-        dstStmts.erase(dstStmts.begin() + static_cast<std::ptrdiff_t>(fi));
-        dstStmts.insert(dstStmts.begin() + static_cast<std::ptrdiff_t>(fi), mStmts.begin(), mStmts.end());
-        if (isTailForce) { fg.regions[fR].term = mTerm; killNode(fg, fTerm, fR); killNode(fg, fId, fR); }
-        else { const UOpId rv = fg.nodes[mTerm].src[0]; for (UOpNode &nd : fg.nodes) for (UOpId &s : nd.src) if (s == fId) s = rv; killNode(fg, mTerm, memoR); killNode(fg, fId, fR); }
+        spliceReplace(fg.regions[fR].stmts, fi, mStmts);
+        if (isTailForce || (isJumpForce && !isSingleRgnMemo)) { fg.regions[fR].term = mTerm; killNode(fg, fTerm, fR); }
+        else { replaceAllUses(fg, fId, fg.nodes[mTerm].src[0]); killNode(fg, mTerm, memoR); }
+        killNode(fg, fId, fR);
         for (UOpId p : fg.regions[memoR].params) killNode(fg, p, memoR);
-        fg.regions[memoR].params.clear(); fg.regions[memoR].stmts.clear(); fg.regions[memoR].term = kNoUOp; fg.regions[memoR].parent = std::nullopt;
+        fg.regions[memoR] = RegionNode{memoR, std::nullopt, fg.regions[memoR].kind, {}, {}, kNoUOp};
         fg.regions[mR].stmts.erase(fg.regions[mR].stmts.begin() + static_cast<std::ptrdiff_t>(si));
         killNode(fg, mId, mR); changed = true; break;
       }
       if (changed) break;
     }
+  }
+}
+
+void memoizePureCafs(UIRModule &mod, const ModuleProps &props) {
+  const size_t nFns = mod.fns.size();
+  if (nFns == 0u || props.fns.size() != nFns) return;
+  const auto fnByName = buildFnNameMap<uint32_t>(mod);
+  std::vector<Ty> uniqueParamTys;
+  for (const FnGraph &fg : mod.fns) {
+    for (const FnParam &p : fg.params) if (p.mode == OwnershipMode::Unique) uniqueParamTys.push_back(p.ty);
+    for (const UOpNode &nd : fg.nodes)
+      if (nd.op == Op::Wait || (nd.op == Op::ExtCall && nd.arg.tag == ArgTag::ExtSym && resolveExtSym(nd.arg) && resolveExtSym(nd.arg)->isFork)) return;
+  }
+  std::vector<std::vector<uint32_t>> adj(nFns);
+  std::vector<uint32_t> callSites(nFns, 0u);
+  std::vector<uint8_t> inLoopCall(nFns, 0u), inCycle(nFns, 0u), mayMulti(nFns, 0u);
+  for (size_t u = 0; u < nFns; ++u) {
+    const FnGraph &fg = mod.fns[u]; std::vector<uint8_t> inLoopRgn(fg.regions.size(), 0u);
+    for (size_t r = 0; r < fg.regions.size(); ++r)
+      inLoopRgn[r] = anyRegionAnc(fg, static_cast<RegionId>(r), false, [](const RegionNode &rn) {
+        return rn.kind == RegionKind::Loop || rn.kind == RegionKind::RangeBody || rn.kind == RegionKind::ReduceBody || rn.kind == RegionKind::ArrayBody;
+      }) ? 1u : 0u;
+    for (const UOpNode &nd : fg.nodes)
+      if (isCallNode(nd)) if (auto it = fnByName.find(nd.arg.name); it != fnByName.end()) {
+        adj[u].push_back(it->second); ++callSites[it->second];
+        if (nd.home < inLoopRgn.size() && inLoopRgn[nd.home]) inLoopCall[it->second] = 1u;
+      }
+  }
+  for (const auto &scc : computeTarjanSccs(adj))
+    if (scc.size() > 1u || (scc.size() == 1u && containsId(adj[scc[0]], scc[0]))) for (uint32_t u : scc) inCycle[u] = 1u;
+  std::vector<uint32_t> mq;
+  for (uint32_t u = 0; u < nFns; ++u) if (inCycle[u] || callSites[u] >= 2u || inLoopCall[u]) { mayMulti[u] = 1u; mq.push_back(u); }
+  for (size_t qi = 0; qi < mq.size(); ++qi) for (uint32_t v : adj[mq[qi]]) if (!mayMulti[v]) { mayMulti[v] = 1u; mq.push_back(v); }
+  for (size_t fi = 0; fi < nFns; ++fi) {
+    FnGraph &fg = mod.fns[fi];
+    if (!fg.params.empty() || fg.fnName == mod.entryName || fg.retTy.tag == TyTag::TUnit || fg.regions.empty() || fg.root >= fg.regions.size()) continue;
+    if (inCycle[fi] || !mayMulti[fi] || (props.fns[fi].fnEffects & (EFF_IO | EFF_EXIT | EFF_WAIT)) != 0u) continue;
+    if (props.tyHasEffectfulDrop(mod, fg.retTy) || !isPureCafRetTy(mod, fg.retTy) || std::find(uniqueParamTys.begin(), uniqueParamTys.end(), fg.retTy) != uniqueParamTys.end()) continue;
+    const auto &rSt = fg.regions[fg.root].stmts;
+    if (rSt.size() == 2u && rSt[0] < fg.nodes.size() && rSt[1] < fg.nodes.size() && fg.nodes[rSt[0]].op == Op::MemoDelay && fg.nodes[rSt[0]].arg.flag && fg.nodes[rSt[1]].op == Op::MemoForce) continue;
+    bool ok = true, doesWork = false;
+    for (const UOpNode &nd : fg.nodes) {
+      if ((nd.flags & NF_GPU_KERNEL) != 0u || (isBlockOp(nd.op) && nd.op != Op::MemoDelay && nd.op != Op::Loop) ||
+          nd.op == Op::Load || nd.op == Op::Store || nd.op == Op::Exchange || nd.op == Op::Swap || nd.op == Op::Barrier) { ok = false; break; }
+      if (nd.op == Op::Call || nd.op == Op::TailCall || nd.op == Op::Loop || nd.op == Op::StrConcat || nd.op == Op::ExtCall) doesWork = true;
+    }
+    if (!ok || !doesWork || !normalizeDenseIds(fg)) continue;
+    const RegionId oldRoot = fg.root;
+    for (RegionId r : collectSubtreeRegions(fg, oldRoot, true))
+      if (const UOpId tid = fg.regions[r].term; tid < fg.nodes.size() && fg.nodes[tid].op == Op::TailCall && fg.nodes[tid].arg.tag == ArgTag::Call)
+        demoteTailCall(fg, tid, r, fg.retTy, Op::Return, ArgPayload::none());
+    const auto newRoot = static_cast<RegionId>(fg.regions.size());
+    fg.regions[oldRoot].kind = RegionKind::Memo; fg.regions[oldRoot].parent = newRoot;
+    const UOpId mId = addDenseNode(fg, Op::MemoDelay, Ty::memo(fg.retTy), newRoot, {}, ArgPayload::makeMemoDelay(true, oldRoot));
+    const UOpId fId = addDenseNode(fg, Op::MemoForce, fg.retTy, newRoot, {mId}, ArgPayload::makeMemoForce(MemoMode::Shared));
+    const UOpId rId = addDenseNode(fg, Op::Return, Ty::unit(), newRoot, {fId}, ArgPayload::none());
+    fg.regions.push_back(RegionNode{newRoot, std::nullopt, RegionKind::FnBody, {}, {mId, fId}, rId});
+    fg.root = newRoot;
   }
 }
 

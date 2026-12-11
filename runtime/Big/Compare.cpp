@@ -10,11 +10,19 @@
 
 using namespace rt::big;
 
-// Two large ones are GMP's to compare, out of line (Big/Big.h).
+// Two large ones are compared directly over their normalized limbs, out of line
+// (Big/Big.h): differing signed sizes decide without reading any limb.
 [[gnu::noinline]] int32_t rt::big::cmpLarge(idris_rt_big a, idris_rt_big b) {
-  Operand x(a), y(b);
-  int c = mpz_cmp(x.get(), y.get());
-  return c < 0 ? -1 : c > 0 ? 1 : 0;
+  if (a == b)
+    return 0;
+  const idris_rt_bignum *x = bignum(a);
+  const idris_rt_bignum *y = bignum(b);
+  int64_t xs = x->size;
+  int64_t ys = y->size;
+  if (xs != ys)
+    return xs < ys ? -1 : 1;
+  int c = mpn_cmp(limbsOf(x), limbsOf(y), static_cast<mp_size_t>(xs < 0 ? -xs : xs));
+  return xs < 0 ? -c : c;
 }
 
 // The order of two bigs, or two naturals: -1, 0 or 1 as the first is less

@@ -3,9 +3,10 @@
 package idris-hash
 version = 0.1.0
 
-brief = "XXH3's 128-bit hash of a byte array in plain Idris over base's Bits64, every read typed inside the bytes it reads, the one copy the frontend and the type checker import"
+brief = "XXH3 128-bit byte hashing, 64-bit string hashing, and a linear Robin Hood open-addressed hash table over LArray"
 authors = "idris-llvm"
 
 depends = base, idris-linear, idris-array
 
-modules = Hash.XXH3
+modules = Hash.XXH3,
+          Linear.Hash

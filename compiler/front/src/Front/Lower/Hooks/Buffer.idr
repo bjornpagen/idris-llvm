@@ -76,24 +76,24 @@ lowerBufHook cb fc hook args lenv expTy b0 =
             let ln = at2 us
                 (sRaw, okSo, ba) = bufCheckRange bufSid loc (at0 us) (at1 us) ln b
                 (dRaw, okDo, bb) = bufCheckRange bufSid loc (at3 us) (at4 us) ln ba
-            in emitExtCallNamed "idris_rt_io_buffer_copy" TUnit [sRaw, okSo, ln, dRaw, okDo] bb) b0
+            in emitRt rtBufCopy [sRaw, okSo, ln, dRaw, okDo] bb) b0
       (BufSetString, bTm :: oTm :: sTm :: rest) =>
         lowerWithIO cb fc lenv [(bTm, bt), (oTm, i64Ty), (sTm, TStr)] (not (isNil rest)) expTy
           (\us, b =>
             let su = at2 us
                 (blen, ba)     = emitCoreExt symStrBytesLength [su] b
                 (raw, okO, bb) = bufCheckRange bufSid loc (at0 us) (at1 us) blen ba
-            in emitExtCallNamed "idris_rt_io_buffer_set_string" TUnit [raw, okO, su] bb) b0
+            in emitRt rtBufSetString [raw, okO, su] bb) b0
       (BufGetString, bTm :: oTm :: lTm :: rest) =>
         lowerWithIO cb fc lenv [(bTm, bt), (oTm, i64Ty), (lTm, i64Ty)] (not (isNil rest)) expTy
           (\us, b =>
             let ln = at2 us
                 (raw, okO, ba) = bufCheckRange bufSid loc (at0 us) (at1 us) ln b
-            in emitExtCallNamed "idris_rt_io_buffer_get_string" TStr [raw, okO, ln] ba) b0
+            in emitRt rtBufGetString [raw, okO, ln] ba) b0
       (BufFileIO sym, hTm :: bTm :: oTm :: mTm :: rest) =>
         lowerWithIO cb fc lenv [(hTm, i64Ty), (bTm, bt), (oTm, i64Ty), (mTm, i64Ty)] (not (isNil rest)) expTy
           (\us, b =>
             let mu = at3 us
                 (raw, okO, ba) = bufCheckRange bufSid loc (at1 us) (at2 us) mu b
-            in emitExtCallNamed sym i64Ty [at0 us, raw, okO, mu] ba) b0
+            in emitRt sym [at0 us, raw, okO, mu] ba) b0
       _ => failE (refuse RefPrimitive fc "buffer primitive received unexpected arity" "use Data.Buffer")

@@ -5,10 +5,6 @@
 
 #include "Mem/MemoryInternal.h"
 
-#include <algorithm>
-#include <utility>
-#include <vector>
-
 namespace idr::mem {
 
 namespace {
@@ -38,9 +34,9 @@ void anchorFloatingHeapReads(FnGraph &fg, const LayoutTable &layouts) {
   std::vector<std::vector<UOpId>> floating(rCap);
   for (const UOpNode &nd : fg.nodes) {
     if (nd.home >= rCap || inStmts[nd.nodeId] != 0u) continue;
-    bool anchor = nd.op == Op::Field || nd.op == Op::Tag || nd.op == Op::ArrayIndex || (nd.op == Op::Cast && nd.ty.tag == TyTag::TBig) ||
-                  (opRole(nd.op) == OpRole::RolePure && nd.op != Op::Const &&
-                   std::any_of(nd.src.begin(), nd.src.end(), [&](UOpId s) { const UOpNode *sn = fg.findNode(s); return sn && isTrackedLayoutTy(sn->ty, layouts); }));
+    const bool anchor = nd.op == Op::Field || nd.op == Op::Tag || nd.op == Op::ArrayIndex || (nd.op == Op::Cast && nd.ty.tag == TyTag::TBig) ||
+                        (opRole(nd.op) == OpRole::RolePure && nd.op != Op::Const &&
+                         std::any_of(nd.src.begin(), nd.src.end(), [&](UOpId s) { const UOpNode *sn = fg.findNode(s); return sn && isTrackedLayoutTy(sn->ty, layouts); }));
     if (anchor) floating[nd.home].push_back(nd.nodeId);
   }
   for (RegionNode &rn : fg.regions) {
@@ -52,7 +48,7 @@ void anchorFloatingHeapReads(FnGraph &fg, const LayoutTable &layouts) {
         const UOpId s = work.back(); work.pop_back();
         if (s >= nCap || vis[s] != 0u) continue;
         vis[s] = 1u;
-        if (auto it = std::find(rn.stmts.begin(), rn.stmts.end(), s); it != rn.stmts.end()) pos = std::max(pos, static_cast<size_t>(it - rn.stmts.begin()) + 1u);
+        if (auto p = findStmtIndex(rn, s)) pos = std::max(pos, *p + 1u);
         else if (const UOpNode *sn = fg.findNode(s); sn && opRole(sn->op) == OpRole::RolePure) work.insert(work.end(), sn->src.begin(), sn->src.end());
       }
       rn.stmts.insert(rn.stmts.begin() + static_cast<std::ptrdiff_t>(pos), fid); inStmts[fid] = 1u;
@@ -125,9 +121,8 @@ std::vector<uint8_t> PerceusScope::computeTermLive(const UIRModule &mod, const F
                                                    const FnNameMap &fnByName, const RegionNode &rn) const {
   std::vector<uint8_t> live(origNodeCap, 0u);
   const UOpNode *tn = fg.findNode(rn.term); if (!tn) return live;
-  auto unionR = [&](RegionId r) { if (r < rgnCap && inScope[r] != 0u) unionMask(live, liveIn[r]); };
-  if (tn->op == Op::Switch) { for (const SwitchArm &arm : tn->arg.switchArms) unionR(arm.target); unionR(tn->arg.b); }
-  else if (tn->op == Op::Wait) { unionR(tn->arg.b); unionR(tn->arg.c); }
+  if (tn->op == Op::Switch || tn->op == Op::Wait)
+    forEachArgRegion(tn->arg, [&](RegionId r) { if (r < rgnCap && inScope[r] != 0u) unionMask(live, liveIn[r]); }, false);
   else if (tn->op == Op::Jump) unionChildMinusParams(fg, live, tn->arg.b);
   markRoles(live, classifyNodeOperands(mod, fg, layouts, fnByName, isScheduled, *tn));
   return live;
@@ -136,69 +131,88 @@ std::vector<uint8_t> PerceusScope::computeTermLive(const UIRModule &mod, const F
 PerceusScope analyzePerceusScope(const UIRModule &mod, const FnGraph &fg, const LayoutTable &layouts,
                                  RegionId scopeRoot, const FnNameMap &fnByName) {
   PerceusScope sc;
-  sc.origNodeCap = maxNodeId(fg) + 1u;
-  sc.rgnCap = maxRegionId(fg) + 1u;
+  sc.origNodeCap = maxNodeId(fg) + 1u; sc.rgnCap = maxRegionId(fg) + 1u;
   sc.inScope.assign(sc.rgnCap, 0u);
-  sc.inScope[scopeRoot] = 1u;
-  for (std::vector<RegionId> work{scopeRoot}; !work.empty();) {
-    const RegionId r = work.back();
-    work.pop_back();
-    sc.scopeRgns.push_back(r);
-    for (const RegionNode &c : fg.regions) {
-      if (c.parent == r && !isIsolatedRegionKind(c.kind) && sc.inScope[c.rgnId] == 0u) {
-        sc.inScope[c.rgnId] = 1u;
-        work.push_back(c.rgnId);
-      }
-    }
-  }
+  sc.scopeRgns = collectSubtreeRegions(fg, scopeRoot, true);
+  for (RegionId r : sc.scopeRgns) sc.inScope[r] = 1u;
 
   sc.ownKind.assign(sc.origNodeCap, ValOwnKind::Unmanaged);
   sc.viewContainers.resize(sc.origNodeCap);
   sc.promotedFieldOwned.assign(sc.origNodeCap, 0u);
   sc.isScheduled.assign(sc.origNodeCap, 0u);
-  for (RegionId r : sc.scopeRgns) {
-    if (const RegionNode *rn = fg.findRegion(r)) {
-      for (UOpId s : rn->stmts) if (s < sc.origNodeCap) sc.isScheduled[s] = 1u;
-    }
-  }
+  for (RegionId r : sc.scopeRgns) if (const RegionNode *rn = fg.findRegion(r)) for (UOpId s : rn->stmts) if (s < sc.origNodeCap) sc.isScheduled[s] = 1u;
   for (const UOpNode &nd : fg.nodes) {
     sc.ownKind[nd.nodeId] = classifyValue(nd, layouts);
     if (nd.op == Op::Load && isTrackedLayoutTy(nd.ty, layouts) && !isStrictlyLinearTy(nd.ty)) {
-      // Mutable container slots (IORef/IOArray/LArray) may be overwritten by a
-      // later Store or IO call before the loaded value's last use; take an
-      // owned reference immediately so the slot overwrite cannot drop it live.
-      sc.promotedFieldOwned[nd.nodeId] = 1u;
-      sc.ownKind[nd.nodeId] = ValOwnKind::Owned;
-      continue;
+      // Take an owned reference immediately so later mutable slot overwrites cannot drop it live.
+      sc.promotedFieldOwned[nd.nodeId] = 1u; sc.ownKind[nd.nodeId] = ValOwnKind::Owned; continue;
     }
     if (sc.ownKind[nd.nodeId] != ValOwnKind::BorrowedView) continue;
-    if ((nd.op == Op::Field || nd.op == Op::ArrayIndex ||
-         nd.op == Op::ArrayView || nd.op == Op::Guard || nd.op == Op::Cast) && !nd.src.empty()) {
+    if ((nd.op == Op::Field || nd.op == Op::ArrayIndex || nd.op == Op::ArrayView || nd.op == Op::Guard || nd.op == Op::Cast) && !nd.src.empty())
       sc.viewContainers[nd.nodeId] = {nd.src[0]};
-    } else if (nd.op == Op::Where && nd.src.size() >= 3u) {
-      sc.viewContainers[nd.nodeId] = {nd.src[1], nd.src[2]};
-    }
+    else if (nd.op == Op::Where && nd.src.size() >= 3u) sc.viewContainers[nd.nodeId] = {nd.src[1], nd.src[2]};
   }
 
   // Promote extracted fields of an owned container to Owned when a same-sum Con
-  // or Call follows after the container's last use (enabling FBIP Reset+Reuse
-  // and RC == 1 preservation across monadic loops).
+  // or Call follows (in this region or descendant SwitchArms) after the container's
+  // last use, enabling FBIP Reset+Reuse and RC == 1 across calls.
+  std::vector<std::vector<const UOpNode *>> nodesByRgn(sc.rgnCap);
+  for (const UOpNode &nd : fg.nodes) if (nd.home < sc.rgnCap && sc.inScope[nd.home] != 0u) nodesByRgn[nd.home].push_back(&nd);
+  auto isReusableCon = [](const UOpNode &nd, uint32_t sumId) {
+    return sumId != UINT32_MAX && nd.op == Op::Con && nd.arg.a == sumId && nd.arg.mask == 0u && (nd.flags & NF_STATIC_CELL) == 0u;
+  };
   for (RegionId r : sc.scopeRgns) {
     const RegionNode *rn = fg.findRegion(r);
-    if (!rn || rn->stmts.size() < 2u) continue;
-    auto usedAtOrAfter = [&](size_t startIdx, UOpId val) {
-      for (size_t j = startIdx; j < rn->stmts.size(); ++j) {
-        if (const UOpNode *jn = fg.findNode(rn->stmts[j]); jn && containsId(jn->src, val)) return true;
+    if (!rn || rn->stmts.empty() || std::none_of(rn->stmts.begin(), rn->stmts.end(), [&](UOpId s) {
+          const UOpNode *sn = fg.findNode(s); return sn && sn->op == Op::Field && s < sc.origNodeCap && sc.ownKind[s] == ValOwnKind::BorrowedView;
+        })) continue;
+
+    std::vector<RegionId> descRgns, forwardRgns, backLoops;
+    std::vector<uint8_t> inFwd(sc.rgnCap, 0u);
+    auto addFwd = [&](RegionId tgt) {
+      if (tgt >= sc.rgnCap || sc.inScope[tgt] == 0u || tgt == r || inFwd[tgt] != 0u) return;
+      const RegionNode *trn = fg.findRegion(tgt); if (!trn) return;
+      if (trn->kind == RegionKind::Loop && anyRegionAnc(fg, r, true, [&](const RegionNode &a) { return a.rgnId == tgt; })) {
+        if (!containsId(backLoops, tgt)) backLoops.push_back(tgt);
+        return;
       }
+      inFwd[tgt] = 1u; forwardRgns.push_back(tgt);
+    };
+    for (RegionId cr : sc.scopeRgns)
+      if (cr != r && anyRegionAnc(fg, cr, true, [&](const RegionNode &a) { return a.parent == r; })) {
+        descRgns.push_back(cr); inFwd[cr] = 1u; forwardRgns.push_back(cr);
+      }
+    auto scanTargets = [&](const RegionNode *reg) {
+      if (!reg) return;
+      for (UOpId s : reg->stmts)
+        if (const UOpNode *sn = fg.findNode(s); sn && (sn->op == Op::ArrayBuild || sn->op == Op::Range || sn->op == Op::Reduce)) addFwd(sn->arg.b);
+      if (const UOpNode *tn = fg.findNode(reg->term)) forEachArgRegion(tn->arg, addFwd);
+    };
+    scanTargets(rn);
+    for (size_t fi = 0u; fi < forwardRgns.size(); ++fi) scanTargets(fg.findRegion(forwardRgns[fi]));
+
+    auto descMatches = [&](auto pred) {
+      for (RegionId cr : descRgns) for (const UOpNode *nd : nodesByRgn[cr]) if (pred(*nd)) return true;
+      return false;
+    };
+    const bool descHasCall = descMatches([](const UOpNode &nd) { return nd.op == Op::Call; });
+    auto usedAtOrAfter = [&](size_t startIdx, UOpId val) {
+      for (size_t j = startIdx; j < rn->stmts.size(); ++j)
+        if (const UOpNode *jn = fg.findNode(rn->stmts[j]); jn && containsId(jn->src, val)) return true;
       if (const UOpNode *tn = fg.findNode(rn->term); tn && containsId(tn->src, val)) return true;
-      for (RegionId cr : sc.scopeRgns) {
-        if (cr == r || !anyScopeAncestor(fg, cr, true, [&](const RegionNode &a) { return a.parent == r; })) {
-          continue;
+      for (RegionId cr : forwardRgns) for (const UOpNode *nd : nodesByRgn[cr]) if (containsId(nd->src, val)) return true;
+      if (!backLoops.empty()) {
+        const UOpNode *vnd = fg.findNode(val);
+        for (RegionId lp : backLoops) {
+          if (vnd && anyRegionAnc(fg, vnd->home, true, [&](const RegionNode &a) { return a.rgnId == lp; })) continue;
+          for (RegionId cr : sc.scopeRgns)
+            if (anyRegionAnc(fg, cr, true, [&](const RegionNode &a) { return a.rgnId == lp; }))
+              for (const UOpNode *nd : nodesByRgn[cr]) if (containsId(nd->src, val)) return true;
         }
-        for (const UOpNode &nd : fg.nodes) if (nd.home == cr && containsId(nd.src, val)) return true;
       }
       return false;
     };
+
     for (size_t i = 0u; i < rn->stmts.size(); ++i) {
       const UOpId fid = rn->stmts[i];
       if (fid >= sc.origNodeCap || sc.ownKind[fid] != ValOwnKind::BorrowedView) continue;
@@ -210,22 +224,15 @@ PerceusScope analyzePerceusScope(const UIRModule &mod, const FnGraph &fg, const 
       const uint32_t cSum = (cnd && cnd->ty.tag == TyTag::TSum) ? cnd->ty.meta : UINT32_MAX;
       size_t firstCon = rn->stmts.size(), firstCall = rn->stmts.size();
       for (size_t j = i + 1u; j < rn->stmts.size(); ++j) {
-        const UOpNode *jn = fg.findNode(rn->stmts[j]);
-        if (!jn) continue;
-        if (firstCon == rn->stmts.size() && jn->op == Op::Con && jn->arg.a == cSum &&
-            jn->arg.mask == 0u && (jn->flags & NF_STATIC_CELL) == 0u) firstCon = j;
+        const UOpNode *jn = fg.findNode(rn->stmts[j]); if (!jn) continue;
+        if (firstCon == rn->stmts.size() && isReusableCon(*jn, cSum)) firstCon = j;
         if (firstCall == rn->stmts.size() && jn->op == Op::Call) firstCall = j;
       }
-      const bool promote =
-          firstCon < rn->stmts.size()
-              ? (usedAtOrAfter(firstCon, fid) && !usedAtOrAfter(firstCon, cid))
-              : (firstCall < rn->stmts.size() && usedAtOrAfter(firstCall + 1u, fid) &&
-                 !usedAtOrAfter(firstCall + 1u, cid));
-      if (promote) {
-        sc.promotedFieldOwned[fid] = 1u;
-        sc.ownKind[fid] = ValOwnKind::Owned;
-        sc.viewContainers[fid].clear();
-      }
+      auto survivesPastContainer = [&](size_t at) { return usedAtOrAfter(at, fid) && !usedAtOrAfter(at, cid); };
+      bool promote = (firstCon < rn->stmts.size() && survivesPastContainer(firstCon)) ||
+                     (firstCall < rn->stmts.size() && (survivesPastContainer(firstCall) || survivesPastContainer(firstCall + 1u))) ||
+                     ((descHasCall || descMatches([&](const UOpNode &nd) { return isReusableCon(nd, cSum); })) && survivesPastContainer(rn->stmts.size()));
+      if (promote) { sc.promotedFieldOwned[fid] = 1u; sc.ownKind[fid] = ValOwnKind::Owned; sc.viewContainers[fid].clear(); }
     }
   }
 
@@ -233,8 +240,7 @@ PerceusScope analyzePerceusScope(const UIRModule &mod, const FnGraph &fg, const 
   for (bool changed = true; changed;) {
     changed = false;
     for (RegionId r : sc.scopeRgns) {
-      const RegionNode *rn = fg.findRegion(r);
-      if (!rn) continue;
+      const RegionNode *rn = fg.findRegion(r); if (!rn) continue;
       std::vector<uint8_t> live = sc.computeTermLive(mod, fg, layouts, fnByName, *rn);
       for (size_t i = rn->stmts.size(); i > 0u; --i) sc.stepBackwardStmt(mod, fg, layouts, fnByName, live, rn->stmts[i - 1u]);
       for (UOpId p : rn->params) if (p < sc.origNodeCap) live[p] = 0u;

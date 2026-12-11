@@ -43,8 +43,8 @@ import Data.Nat.Order.Properties
 
 ||| The number of bytes of a character's UTF-8, 1 to 4: the byte length of
 ||| its own string. idris-llvm's registry lowers its calls to the runtime's
-||| one rule for that length (`idr.str.scalar_bytes`); any other host runs
-||| the body.
+||| one rule for that length (`idris_rt_str_scalar_bytes`); any other host
+||| runs the body.
 scalarBytes : Char -> Int
 scalarBytes c = stringByteLength (cast c)
 

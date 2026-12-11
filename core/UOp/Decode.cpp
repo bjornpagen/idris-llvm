@@ -38,11 +38,7 @@ struct WireReader {
     if (ok() && b > maxVal) { fail("invalid " + std::string(label) + " code " + std::to_string(b)); return 0; }
     return b;
   }
-  bool readBool() {
-    const uint8_t b = readByte();
-    if (ok() && b > 1) { fail("invalid bool byte"); return false; }
-    return ok() && b == 1;
-  }
+  bool readBool() { return readTag("bool", 1) == 1; }
   uint64_t readLE(uint32_t bytes, std::string_view label) {
     if (!ok() || remaining() < bytes) { if (ok()) fail("unexpected EOF reading " + std::string(label)); return 0; }
     uint64_t v = 0;
@@ -121,7 +117,7 @@ struct WireReader {
     return Ty::unit();
   }
   ConstVal readConst() {
-    switch (const uint8_t tag = readByte()) {
+    switch (readTag("ConstVal", 9)) {
     case 0: return ConstVal::unit();
     case 1: return ConstVal::boolean(readBool());
     case 2: { ConstVal c; c.tag = ConstTag::Bits; c.width = static_cast<Width>(readTag("width", 3)); c.sign = static_cast<Signedness>(readTag("signed", 1)); c.intVal = readInteger(); return c; }
@@ -132,12 +128,12 @@ struct WireReader {
     case 7: { const uint32_t s = readNat32(); return ConstVal::atom(s, readNat32()); }
     case 8: return ConstVal::emptyBuilder();
     case 9: return ConstVal::nullToken();
-    default: fail("unknown ConstVal tag " + std::to_string(tag)); return ConstVal::unit();
+    default: return ConstVal::unit();
     }
   }
   ArgPayload readArg() {
-    const uint8_t tag = readByte();
-    if (tag >= detail::kArgWire.size()) { fail("unknown ArgPayload tag " + std::to_string(tag)); return ArgPayload::none(); }
+    const uint8_t tag = readTag("ArgPayload", static_cast<uint8_t>(detail::kArgWire.size() - 1));
+    if (!ok()) return ArgPayload::none();
     const auto &sp = detail::kArgWire[tag];
     ArgPayload p; p.tag = static_cast<ArgTag>(tag);
     for (const char *f = sp.fmt; *f != '\0'; ++f) {
@@ -167,7 +163,7 @@ struct WireReader {
     });
     fg.regions = readVec("regions", [&] {
       RegionNode rn; rn.rgnId = readNat32();
-      if (const uint8_t hasP = readByte(); ok()) { if (hasP == 1) rn.parent = readNat32(); else if (hasP != 0) fail("invalid maybe tag"); }
+      if (const uint8_t hasP = readTag("maybe", 1); ok() && hasP == 1) rn.parent = readNat32();
       rn.kind = static_cast<RegionKind>(readTag("rgn_kind", 11));
       rn.params = readIdList(); rn.stmts = readIdList(); rn.term = readNat32(); return rn;
     });

@@ -745,29 +745,45 @@ data EvalOutcome
   | OutCrashed CrashCause Loc Heap
   | OutFault MachineFault Heap
 
-evalExt : String -> List Val -> Heap -> Either MachineFault (Either Int (Val, Heap))
-evalExt "idris_rt_io_put_str" [VStr s] h =
+evalExtSym : BuiltinSym -> List Val -> Heap -> Either MachineFault (Either Int (Val, Heap))
+evalExtSym SymIoPutStr [VStr s] h =
   Right (Right (VUnit, { traceRev := EvStdout s :: h.traceRev } h))
-evalExt "idris_rt_io_put_char" [VChar c] h =
+evalExtSym SymIoPutChar [VChar c] h =
   Right (Right (VUnit, { traceRev := EvStdout (pack [c]) :: h.traceRev } h))
-evalExt "idris_rt_io_put_s" [VBits W64 Signed n] h =
+evalExtSym SymIoPutS [VBits W64 Signed n] h =
   Right (Right (VUnit, { traceRev := EvStdout (show (toSigned W64 n)) :: h.traceRev } h))
-evalExt "idris_rt_exit" [VBits W8 Unsigned n] h =
+evalExtSym SymExit [VBits W8 Unsigned n] h =
   let code : Int = cast (maskBits W8 n)
   in Right (Left code)
-evalExt "idris_rt_str_freeze" [VBuilder s] h = Right (Right (VStr s, h))
-evalExt "idris_rt_str_length" [VStr s] h = Right (Right (VBits W64 Signed (maskBits W64 (cast (length s))), h))
-evalExt "idris_rt_str_bytes_length" [VStr s] h = Right (Right (VBits W64 Signed (maskBits W64 (cast (length s))), h))
-evalExt "idris_rt_str_scalar_bytes" [VChar c] h =
+evalExtSym SymStrFreeze [VBuilder s] h = Right (Right (VStr s, h))
+evalExtSym SymStrLength [VStr s] h = Right (Right (VBits W64 Signed (maskBits W64 (cast (length s))), h))
+evalExtSym SymStrBytesLength [VStr s] h = Right (Right (VBits W64 Signed (maskBits W64 (cast (length s))), h))
+evalExtSym SymStrScalarBytes [VChar c] h =
   let cp = ord c
       nb : Integer = if cp <= 0x7F then 1 else if cp <= 0x7FF then 2 else if cp <= 0xFFFF then 3 else 4
   in Right (Right (VBits W64 Signed nb, h))
-evalExt "idris_rt_big_add" [VBig a, VBig b] h = Right (Right (VBig (a + b), h))
-evalExt "idris_rt_big_cmp" [VBig a, VBig b] h =
+evalExtSym SymStrCmp [VStr a, VStr b] h =
   let r : Integer = if a < b then -1 else if a > b then 1 else 0
   in Right (Right (VBits W32 Signed (maskBits W32 r), h))
-evalExt "idris_rt_nat_from_big" [VBig a] h = Right (Right (VBig (if a < 0 then 0 else a), h))
-evalExt nm _ _ = Left (FaultMissingEntity ("ext @" ++ nm))
+evalExtSym SymBigAdd [VBig a, VBig b] h = Right (Right (VBig (a + b), h))
+evalExtSym SymBigSub [VBig a, VBig b] h = Right (Right (VBig (a - b), h))
+evalExtSym SymBigMul [VBig a, VBig b] h = Right (Right (VBig (a * b), h))
+evalExtSym SymBigNeg [VBig a] h = Right (Right (VBig (negate a), h))
+evalExtSym SymBigPred [VBig a] h = Right (Right (VBig (if a > 0 then a - 1 else 0), h))
+evalExtSym SymBigCmp [VBig a, VBig b] h =
+  let r : Integer = if a < b then -1 else if a > b then 1 else 0
+  in Right (Right (VBits W32 Signed (maskBits W32 r), h))
+evalExtSym SymNatFromBig [VBig a] h = Right (Right (VBig (if a < 0 then 0 else a), h))
+evalExtSym SymBigFromIntS [VBits W64 Signed a] h = Right (Right (VBig (toSigned W64 a), h))
+evalExtSym SymBigFromIntU [VBits W64 Unsigned a] h = Right (Right (VBig (maskBits W64 a), h))
+evalExtSym SymBigToInt [VBig a] h = Right (Right (VBits W64 Signed (maskBits W64 a), h))
+evalExtSym s _ _ = Left (FaultMissingEntity ("ext @" ++ symName s))
+
+evalExt : Nat -> String -> List Val -> Heap -> Either MachineFault (Either Int (Val, Heap))
+evalExt sid nm vs h =
+  case resolveBuiltinSym sid nm of
+    Just s  => evalExtSym s vs h
+    Nothing => Left (FaultMissingEntity ("ext @" ++ nm))
 
 evalAcOp : AcOp -> Val -> Val -> Either MachineFault Val
 evalAcOp AcAdd (VBits w s a) (VBits _ _ b) = Right (VBits w s (bitAdd w a b))
@@ -918,8 +934,8 @@ evalPureNode nd vs h =
         _ => Left (FaultTypeError "array_view expects (base, off, exts..., strs...)")
     OpExtCall =>
       case nd.arg of
-        ArgExtSym _ nm =>
-          case evalExt nm vs h of
+        ArgExtSym sid nm =>
+          case evalExt sid nm vs h of
             Left f => Left f
             Right (Left _) => Left (FaultTypeError "pure ext_call exited")
             Right (Right (v, _)) => Right v
@@ -1353,11 +1369,11 @@ mutual
               _ => Left (OutFault (FaultTypeError "frame_op missing arg") h)
           OpExtCall =>
             case nd.arg of
-              ArgExtSym _ nm =>
+              ArgExtSym sid nm =>
                 case demandVals nodeBound fg nd.src env h of
                   Left f => Left (OutFault f h)
                   Right (vs, env1) =>
-                    case evalExt nm vs h of
+                    case evalExt sid nm vs h of
                       Left f => Left (OutFault f h)
                       Right (Left code) =>
                         let hE = { traceRev := EvExit code :: h.traceRev } h
@@ -1478,9 +1494,9 @@ evalWhereVal (VBool b) vt vf = Right (if b then vt else vf)
 evalWhereVal _ _ _           = Left (FaultTypeError "where condition not bool")
 
 public export
-evalExtPureVal : String -> List Val -> Heap -> Either MachineFault Val
-evalExtPureVal nm vs h =
-  case evalExt nm vs h of
+evalExtPureVal : Nat -> String -> List Val -> Heap -> Either MachineFault Val
+evalExtPureVal sid nm vs h =
+  case evalExt sid nm vs h of
     Left f => Left f
     Right (Left _) => Left (FaultTypeError "pure ext exited")
     Right (Right (v, _)) => Right v
@@ -1503,7 +1519,7 @@ evalPureTyped (EArrayIndex _ arr idxs) env h =
 evalPureTyped (EArrayView _ arr _ off exts strs) env _ =
   evalArrayViewVal (lookupVar env arr) (lookupVar env off) (lookupVectVars env exts) (lookupVectVars env strs)
 evalPureTyped (EExtPure sym args) env h =
-  evalExtPureVal sym.name (lookupAllVars env args) h
+  evalExtPureVal sym.symId sym.name (lookupAllVars env args) h
 
 ||| Total conversion from `AllVars` into a length-indexed `Env` (zero `Maybe`).
 public export
@@ -1654,7 +1670,7 @@ mutual
         lEnv'  = LECons jEnv lEnv vEnv body lEnv
     in evalRegionTypedS fuel st jEnv lEnv' (appendEnv argEnv vEnv) body h
   evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SExtCall sym args k) h =
-    case evalExt sym.name (lookupAllVars vEnv args) h of
+    case evalExt sym.symId sym.name (lookupAllVars vEnv args) h of
       Left f => (OutFault f h, st)
       Right (Left code) => (OutExited code ({ traceRev := EvExit code :: h.traceRev } h), st)
       Right (Right (v, h1)) => evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) k h1

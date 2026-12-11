@@ -137,7 +137,9 @@ def discover_test(test_dir: Path) -> Optional[TestSpec]:
     if refusal is None:
         cases_dir = test_dir / "cases"
         exp_file = test_dir / "expected"
-        compile_only = exp_file.is_file() and "cases:" not in exp_file.read_text(encoding="utf-8", errors="replace")
+        compile_only = (test_dir / "run").is_file() or (
+            exp_file.is_file() and "cases:" not in exp_file.read_text(encoding="utf-8", errors="replace")
+        )
         if cases_dir.is_dir():
             cases = [load_case(c, c.name) for c in sorted(cases_dir.iterdir()) if c.is_dir()]
         elif (test_dir / "expected-stdout").is_file() or (test_dir / "expected-ending").is_file():
@@ -147,9 +149,9 @@ def discover_test(test_dir: Path) -> Optional[TestSpec]:
     return TestSpec(test_dir.name, test_dir, main_idr, pkgs, refusal, tuple(cases))
 
 
-def run_cmd(cmd: list[str], timeout: float, stdin_bytes: bytes = b"") -> tuple[Optional[int], bytes, bytes]:
+def run_cmd(cmd: list[str], timeout: float, stdin_bytes: bytes = b"", cwd: Optional[Path] = None) -> tuple[Optional[int], bytes, bytes]:
     try:
-        p = subprocess.run(cmd, input=stdin_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False)
+        p = subprocess.run(cmd, input=stdin_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False, cwd=cwd)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return None, b"", b""
@@ -222,6 +224,23 @@ def execute_test(
 
     with tempfile.TemporaryDirectory(prefix="idris_llvm_test_") as tmp:
         tmp_dir = Path(tmp)
+        lib_dir = spec.test_dir / "library"
+        if lib_dir.is_dir():
+            lib_pfx = tmp_dir / "lib_pfx"
+            for ipkg in sorted(lib_dir.glob("*.ipkg")):
+                lrc, _, lerr = run_cmd(
+                    [str(frontend.resolve()), "--install-pkg", ipkg.name, "--prefix", str(lib_pfx)]
+                    + (["--package-path", str(prefix.resolve() / "idris2-0.8.0")] if prefix else []),
+                    timeout, cwd=lib_dir,
+                )
+                if lrc != 0:
+                    return TestResult(spec.name, Outcome.FAILED, f"library install {ipkg.name} failed: {lerr.decode('utf-8', 'replace')[:180]}", dt())
+                front_tail += ["--package-path", str(lib_pfx / "idris2-0.8.0"), "-p", ipkg.stem]
+                for line in ipkg.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.strip().startswith("depends"):
+                        for dep in line.split("=", 1)[1].replace(",", " ").split():
+                            if dep not in ("base", "prelude", ipkg.stem):
+                                front_tail += ["-p", dep]
         uir_path, exe_path = tmp_dir / "prog.uir", tmp_dir / "prog"
         rc, out, err = run_cmd([*front_base, str(uir_path), *front_tail], timeout)
         if rc is None:

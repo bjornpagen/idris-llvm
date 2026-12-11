@@ -29,5 +29,17 @@ modules
   , UOp.WireProofs
   , UOp.LowerProofs
   , UOp.TargetProofs
+  , UOp.Pass.Layout
+  , UOp.Pass.DefuncCollect
+  , UOp.Pass.Defunc
+  , UOp.Pass.Zone
+  , UOp.Pass.RewritePure
+  , UOp.Pass.Dce
+  , UOp.Pass.Rewrite
+  , UOp.Pass.Borrow
+  , UOp.Pass.PerceusLive
+  , UOp.Pass.Perceus
+  , UOp.Pass.TestOpt
+  , UOp.Pass.Test
   , UOp.Examples
   , UOp.Main

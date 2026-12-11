@@ -24,7 +24,7 @@ inline constexpr idris_rt_str emptyString{{IDRIS_RT_START_UNCOUNTED, IDRIS_RT_IN
 
 // Every byte ASCII. A scalar takes one byte exactly when it is ASCII, so the
 // lengths say it, and say it of every string, a slice included.
-inline bool isAscii(const idris_rt_str *s) { return s->bytes == s->scalars; }
+[[gnu::always_inline]] inline bool isAscii(const idris_rt_str *s) { return s->bytes == s->scalars; }
 
 // Where a string's bytes go, after its lengths in the same cell.
 inline char *mutableBytes(idris_rt_str *s) { return reinterpret_cast<char *>(s + 1); }
@@ -147,7 +147,7 @@ inline constexpr size_t decimalMax = decimalLength(UINT64_MAX);
 // The number of bytes of c's UTF-8: 1 below 0x80, 2 below 0x800, 3 below
 // 0x10000, else 4, of its bits read unsigned, so that every int32_t has
 // one, the length encodeUtf8 writes it in.
-inline size_t utf8Length(int32_t c) {
+[[gnu::always_inline]] inline size_t utf8Length(int32_t c) {
   auto u = static_cast<uint32_t>(c);
   return u < 0x80 ? 1 : u < 0x800 ? 2 : u < 0x10000 ? 3 : 4;
 }

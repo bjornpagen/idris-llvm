@@ -48,8 +48,3 @@ extern "C" const idris_rt_str *idris_rt_str_from_utf8(const char *p, size_t n) {
 extern "C" idris_rt_str *idris_rt_str_alloc(int64_t bytes, int64_t scalars) {
   return rt::strings::newString(static_cast<uint64_t>(bytes), static_cast<uint64_t>(scalars));
 }
-
-// The number of bytes of a string.
-extern "C" int64_t idris_rt_str_bytes_length(const idris_rt_str *s) {
-  return static_cast<int64_t>(s->bytes);
-}

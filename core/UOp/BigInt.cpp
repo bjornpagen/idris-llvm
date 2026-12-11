@@ -6,7 +6,6 @@
 #include "UOp/Internal.h"
 
 #include <algorithm>
-#include <bit>
 #include <limits>
 #include <sstream>
 #include <utility>
@@ -24,9 +23,6 @@ template <class Vec, class Id, class MemPtr> auto *findById(Vec &vec, Id id, Mem
   if (id < vec.size() && vec[id].*field == id) return &vec[id];
   for (auto &el : vec) if (el.*field == id) return &el;
   return static_cast<decltype(&vec[0])>(nullptr);
-}
-ArgPayload makeArg(ArgTag t, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, uint8_t s = 0, uint64_t m = 0) {
-  ArgPayload p; p.tag = t; p.a = a; p.b = b; p.c = c; p.sub = s; p.mask = m; return p;
 }
 } // namespace
 
@@ -149,28 +145,18 @@ std::string showTy(const Ty &root) {
   return os.str();
 }
 
-ConstVal ConstVal::unit() { return {}; }
-ConstVal ConstVal::boolean(bool b) { ConstVal c; c.tag = ConstTag::Bool; c.boolVal = b; return c; }
 ConstVal ConstVal::bits(Width w, Signedness s, int64_t v) {
-  ConstVal c; c.tag = ConstTag::Bits; c.width = w; c.sign = s;
-  c.intVal = (s == Signedness::Unsigned)
-                 ? BigIntVal::fromUInt64(static_cast<uint64_t>(v) & detail::widthMaskU64(w))
-                 : BigIntVal::fromInt64(w == Width::W8 ? static_cast<int8_t>(v) : w == Width::W16 ? static_cast<int16_t>(v)
-                                        : w == Width::W32 ? static_cast<int32_t>(v) : v);
-  return c;
+  BigIntVal iv = (s == Signedness::Unsigned)
+                     ? BigIntVal::fromUInt64(static_cast<uint64_t>(v) & detail::widthMaskU64(w))
+                     : BigIntVal::fromInt64(w == Width::W8 ? static_cast<int8_t>(v)
+                                            : w == Width::W16 ? static_cast<int16_t>(v)
+                                            : w == Width::W32 ? static_cast<int32_t>(v) : v);
+  return {.tag = ConstTag::Bits, .width = w, .sign = s, .intVal = std::move(iv)};
 }
-ConstVal ConstVal::bitsU(Width w, uint64_t v) {
-  ConstVal c; c.tag = ConstTag::Bits; c.width = w; c.sign = Signedness::Unsigned;
-  c.intVal = BigIntVal::fromUInt64(v & detail::widthMaskU64(w)); return c;
+ConstVal ConstVal::big(BigIntVal v) {
+  detail::normalizeBig(v);
+  return {.tag = ConstTag::Big, .intVal = std::move(v)};
 }
-ConstVal ConstVal::f64FromBits(uint64_t b) { ConstVal c; c.tag = ConstTag::F64; c.f64Bits = b; return c; }
-ConstVal ConstVal::f64(double d) { return f64FromBits(std::bit_cast<uint64_t>(d)); }
-ConstVal ConstVal::ch(uint32_t cp) { ConstVal c; c.tag = ConstTag::Char; c.charVal = cp; return c; }
-ConstVal ConstVal::big(BigIntVal v) { detail::normalizeBig(v); ConstVal c; c.tag = ConstTag::Big; c.intVal = std::move(v); return c; }
-ConstVal ConstVal::str(std::string s) { ConstVal c; c.tag = ConstTag::Str; c.strVal = std::move(s); return c; }
-ConstVal ConstVal::atom(uint32_t sid, uint32_t cid) { ConstVal c; c.tag = ConstTag::Atom; c.sumId = sid; c.ctorId = cid; return c; }
-ConstVal ConstVal::emptyBuilder() { ConstVal c; c.tag = ConstTag::EmptyBuilder; return c; }
-ConstVal ConstVal::nullToken() { ConstVal c; c.tag = ConstTag::NullToken; return c; }
 
 Ty ConstVal::typeOf() const {
   switch (tag) {
@@ -182,37 +168,6 @@ Ty ConstVal::typeOf() const {
   }
   return Ty::unit();
 }
-
-ArgPayload ArgPayload::makeConst(ConstVal cv) { ArgPayload p; p.tag = ArgTag::Const; p.constVal = std::move(cv); return p; }
-ArgPayload ArgPayload::makeParamSlot(uint32_t slot, OwnershipMode m) { return makeArg(ArgTag::ParamSlot, slot, 0, 0, static_cast<uint8_t>(m)); }
-ArgPayload ArgPayload::makeAlu(AluOp op) { return makeArg(ArgTag::Alu, 0, 0, 0, static_cast<uint8_t>(op)); }
-ArgPayload ArgPayload::makeCast(CastOp op) { return makeArg(ArgTag::Cast, 0, 0, 0, static_cast<uint8_t>(op)); }
-ArgPayload ArgPayload::makeGuard(GuardKind gk, CrashCause cc, Loc l) { ArgPayload p = makeArg(ArgTag::Guard, 0, 0, 0, static_cast<uint8_t>(gk)); p.sub2 = static_cast<uint8_t>(cc); p.loc = std::move(l); return p; }
-ArgPayload ArgPayload::makeCrash(CrashCause cc, Loc l) { ArgPayload p = makeArg(ArgTag::Crash); p.sub2 = static_cast<uint8_t>(cc); p.loc = std::move(l); return p; }
-ArgPayload ArgPayload::makeUnreachable(bool tr) { ArgPayload p = makeArg(ArgTag::Unreachable); p.flag = tr; return p; }
-ArgPayload ArgPayload::makeCall(uint32_t idx, std::string nm) { ArgPayload p = makeArg(ArgTag::Call, idx); p.name = std::move(nm); return p; }
-ArgPayload ArgPayload::makeExtSym(uint32_t id, std::string nm) { ArgPayload p = makeArg(ArgTag::ExtSym, id); p.name = std::move(nm); return p; }
-ArgPayload ArgPayload::makeRegion(RegionId r) { return makeArg(ArgTag::Region, 0, r); }
-ArgPayload ArgPayload::makeJump(RegionId r) { return makeArg(ArgTag::Jump, 0, r); }
-ArgPayload ArgPayload::makeSwitch(std::vector<SwitchArm> arms, RegionId defR) { ArgPayload p = makeArg(ArgTag::Switch, 0, defR); p.switchArms = std::move(arms); return p; }
-ArgPayload ArgPayload::makeWait(RegionId resR, RegionId canR) { return makeArg(ArgTag::Wait, 0, resR, canR); }
-ArgPayload ArgPayload::makeCon(uint32_t sid, uint32_t cid, uint64_t hm) { return makeArg(ArgTag::Con, sid, cid, 0, 0, hm); }
-ArgPayload ArgPayload::makeField(uint32_t sid, uint32_t cid, uint32_t fi) { return makeArg(ArgTag::Field, sid, cid, fi); }
-ArgPayload ArgPayload::makeLambda(uint32_t cid, RegionId r) { return makeArg(ArgTag::Lambda, cid, r); }
-ArgPayload ArgPayload::makeMemoDelay(bool caf, RegionId r) { ArgPayload p = makeArg(ArgTag::MemoDelay, 0, r); p.flag = caf; return p; }
-ArgPayload ArgPayload::makeMemoForce(MemoMode m, Loc loc) { ArgPayload p = makeArg(ArgTag::MemoForce, 0, 0, 0, static_cast<uint8_t>(m)); p.loc = std::move(loc); return p; }
-ArgPayload ArgPayload::makeArrayBuild(uint32_t rk, RegionId r) { return makeArg(ArgTag::ArrayBuild, rk, r); }
-ArgPayload ArgPayload::makeArrayView(uint32_t rk) { return makeArg(ArgTag::ArrayView, rk); }
-ArgPayload ArgPayload::makeRange(AxisKind ax, RegionId r) { return makeArg(ArgTag::Range, 0, r, 0, static_cast<uint8_t>(ax)); }
-ArgPayload ArgPayload::makeReduce(AcOp ac, RegionId r) { return makeArg(ArgTag::Reduce, 0, r, 0, static_cast<uint8_t>(ac)); }
-ArgPayload ArgPayload::makeAlloc(AllocKind ak) { return makeArg(ArgTag::Alloc, 0, 0, 0, static_cast<uint8_t>(ak)); }
-ArgPayload ArgPayload::makeLoad(LoadMode lm) { return makeArg(ArgTag::Load, 0, 0, 0, static_cast<uint8_t>(lm)); }
-ArgPayload ArgPayload::makeStore(StoreMode sm) { return makeArg(ArgTag::Store, 0, 0, 0, static_cast<uint8_t>(sm)); }
-ArgPayload ArgPayload::makeArrayUpdate(RegionId r) { return makeArg(ArgTag::ArrayUpdate, 0, r); }
-ArgPayload ArgPayload::makeDrop(DropKind dk) { return makeArg(ArgTag::Drop, 0, 0, 0, static_cast<uint8_t>(dk)); }
-ArgPayload ArgPayload::makeReuse(uint32_t sid, uint32_t cid, uint64_t um) { return makeArg(ArgTag::Reuse, sid, cid, 0, 0, um); }
-ArgPayload ArgPayload::makeHole(HoleKind hk, uint32_t fi) { return makeArg(ArgTag::Hole, fi, 0, 0, static_cast<uint8_t>(hk)); }
-ArgPayload ArgPayload::makeFrame(FrameKind fk, uint32_t n) { return makeArg(ArgTag::Frame, n, 0, 0, static_cast<uint8_t>(fk)); }
 
 const UOpNode *FnGraph::findNode(UOpId id) const { return findById(nodes, id, &UOpNode::nodeId); }
 UOpNode *FnGraph::findNode(UOpId id) { return findById(nodes, id, &UOpNode::nodeId); }

@@ -5,39 +5,31 @@
 
 #include "Mem/MemoryInternal.h"
 
-#include <algorithm>
-#include <optional>
-#include <vector>
+#include <bit>
 
 namespace idr::mem {
 
 namespace {
 
-std::optional<uint32_t> findKnownCtorId(const FnGraph &fg, RegionId walk, UOpId valId,
-                                        const LayoutTable &layouts) {
+std::optional<uint32_t> findKnownCtorId(const FnGraph &fg, RegionId walk, UOpId valId, const LayoutTable &layouts) {
   const UOpNode *vnd = fg.findNode(valId);
   if (!vnd || vnd->ty.tag != TyTag::TSum) return std::nullopt;
   if (vnd->op == Op::Con || vnd->op == Op::Reuse) return vnd->arg.b;
   if (const SumLayoutInfo *si = layouts.findSum(vnd->ty.meta); si && si->kind == SumLayoutKind::Single) return 0u;
   std::optional<uint32_t> found;
-  anyScopeAncestor(fg, walk, false, [&](const RegionNode &rn) {
+  anyRegionAnc(fg, walk, false, [&](const RegionNode &rn) {
     const RegionNode *p = rn.parent ? fg.findRegion(*rn.parent) : nullptr;
     const UOpNode *pt = p ? fg.findNode(p->term) : nullptr;
     const UOpNode *sc = (pt && pt->op == Op::Switch && pt->src.size() == 1u) ? fg.findNode(pt->src[0]) : nullptr;
     if (!sc || sc->op != Op::Tag || sc->src.size() != 1u || sc->src[0] != valId) return false;
-    for (const SwitchArm &arm : pt->arg.switchArms) {
-      if (arm.target == rn.rgnId && !arm.key.negative) {
-        found = static_cast<uint32_t>(arm.key.toUInt64());
-        return true;
-      }
-    }
+    for (const SwitchArm &arm : pt->arg.switchArms)
+      if (arm.target == rn.rgnId && !arm.key.negative) { found = static_cast<uint32_t>(arm.key.toUInt64()); return true; }
     return false;
   });
   return found;
 }
 
-bool canReuseCell(const FnGraph &fg, RegionId rgnId, UOpId deadId, const UOpNode &conNd,
-                  const LayoutTable &layouts) {
+bool canReuseCell(const FnGraph &fg, RegionId rgnId, UOpId deadId, const UOpNode &conNd, const LayoutTable &layouts) {
   const UOpNode *xNd = fg.findNode(deadId);
   if (!xNd || xNd->ty.tag != TyTag::TSum || xNd->op == Op::Const || (xNd->flags & NF_STATIC_CELL) != 0u ||
       conNd.op != Op::Con || conNd.arg.mask != 0u || (conNd.flags & NF_STATIC_CELL) != 0u) return false;
@@ -59,13 +51,35 @@ void turnDropToReset(UOpNode &dropNd, MemoryStats &stats) {
   if (stats.dropsInserted > 0u) --stats.dropsInserted;
   ++stats.resetsInserted;
 }
-void rewriteConToReuse(const FnGraph &fg, UOpId deadId, UOpId tokId, UOpNode &conNd) {
+uint64_t reuseUnchangedMask(const FnGraph &fg, UOpId deadId, const UOpNode &conNd) {
   uint64_t mask = 0u;
   for (size_t i = 0u, lim = std::min<size_t>(conNd.src.size(), 64u); i < lim; ++i)
     if (const UOpNode *fn = fg.findNode(conNd.src[i]); fn && fn->op == Op::Field && fn->src.size() == 1u &&
         fn->src[0] == deadId && fn->arg.a == conNd.arg.a && fn->arg.b == conNd.arg.b && fn->arg.c == static_cast<uint32_t>(i))
       mask |= (uint64_t{1} << i);
+  return mask;
+}
+void rewriteConToReuse(const FnGraph &fg, UOpId deadId, UOpId tokId, UOpNode &conNd) {
+  const uint64_t mask = reuseUnchangedMask(fg, deadId, conNd);
   conNd.op = Op::Reuse; conNd.src.insert(conNd.src.begin(), tokId); conNd.arg = ArgPayload::makeReuse(conNd.arg.a, conNd.arg.b, mask);
+}
+UOpId findBestConInRegion(const FnGraph &fg, RegionId rgnId, UOpId xId, const LayoutTable &layouts, size_t startIdx) {
+  const RegionNode *rn = fg.findRegion(rgnId);
+  if (!rn) return kNoUOp;
+  UOpId best = kNoUOp; int bestScore = -1;
+  for (size_t j = startIdx; j < rn->stmts.size(); ++j) {
+    const UOpNode *c = fg.findNode(rn->stmts[j]);
+    if (!c || !canReuseCell(fg, rgnId, xId, *c, layouts)) continue;
+    if (const int sc = std::popcount(reuseUnchangedMask(fg, xId, *c)); sc > bestScore) { best = c->nodeId; bestScore = sc; }
+  }
+  return best;
+}
+std::vector<RegionId> switchArmTargets(const FnGraph &fg, RegionId rgnId) {
+  std::vector<RegionId> arms;
+  const RegionNode *rn = fg.findRegion(rgnId);
+  const UOpNode *tn = rn ? fg.findNode(rn->term) : nullptr;
+  if (tn && tn->op == Op::Switch) forEachArgRegion(tn->arg, [&](RegionId ar) { if (!containsId(arms, ar)) arms.push_back(ar); }, false);
+  return arms;
 }
 std::string demangleIdrisFn(std::string_view raw) {
   if (raw.starts_with("idr_")) raw.remove_prefix(4u);
@@ -103,7 +117,7 @@ bool forEachCallInRegion(const FnGraph &fg, const RegionNode &rn, F &&fn) {
 }
 bool memoCaptureRequiresUniq(const FnGraph &fg, RegionId memoR, UOpId capParam, const FnNameMap &fnByName, const std::vector<std::vector<uint8_t>> &reqUniq) {
   for (const RegionNode &rn : fg.regions) {
-    if (!anyScopeAncestor(fg, rn.rgnId, true, [&](const RegionNode &a) { return a.rgnId == memoR; })) continue;
+    if (!anyRegionAnc(fg, rn.rgnId, true, [&](const RegionNode &a) { return a.rgnId == memoR; })) continue;
     if (!forEachCallInRegion(fg, rn, [&](size_t stopIdx, const UOpNode &cnd) {
           return forEachReqArg(cnd, fnByName, reqUniq, [&](UOpId arg) { return !(arg == capParam && !hasPrecedingDup(fg, rn, stopIdx, capParam)); });
         })) return true;
@@ -115,42 +129,45 @@ bool memoCaptureRequiresUniq(const FnGraph &fg, RegionId memoR, UOpId capParam, 
 
 void runReusePairing(FnGraph &fg, const LayoutTable &layouts, MemoryStats &stats) {
   for (const RegionNode &rn : fg.regions) {
-    const size_t n = rn.stmts.size();
-    std::vector<uint8_t> paired(n, 0u);
-    for (size_t i = 0u; i < n; ++i) {
-      UOpNode *dropNd = paired[i] == 0u ? fg.findNode(rn.stmts[i]) : nullptr;
+    for (size_t i = 0u; i < rn.stmts.size(); ++i) {
+      UOpNode *dropNd = fg.findNode(rn.stmts[i]);
       if (!isFullDrop(dropNd)) continue;
-      const UOpId xId = dropNd->src[0];
-      for (size_t j = i + 1u; j < n; ++j) {
-        UOpNode *conNd = paired[j] == 0u ? fg.findNode(rn.stmts[j]) : nullptr;
-        if (!conNd || !canReuseCell(fg, rn.rgnId, xId, *conNd, layouts)) continue;
-        turnDropToReset(*dropNd, stats); rewriteConToReuse(fg, xId, dropNd->nodeId, *conNd);
-        paired[i] = paired[j] = 1u; ++stats.reusesPaired; break;
-      }
+      const UOpId xId = dropNd->src[0], best = findBestConInRegion(fg, rn.rgnId, xId, layouts, i + 1u);
+      if (best == kNoUOp) continue;
+      turnDropToReset(*dropNd, stats); rewriteConToReuse(fg, xId, dropNd->nodeId, *fg.findNode(best)); ++stats.reusesPaired;
     }
   }
+  const uint32_t rCap = fg.regions.empty() ? 0u : (maxRegionId(fg) + 1u);
   for (size_t ri = 0u, numRgns = fg.regions.size(); ri < numRgns; ++ri) {
-    const UOpNode *termNd = fg.findNode(fg.regions[ri].term);
-    if (!termNd || termNd->op != Op::Switch) continue;
-    std::vector<RegionId> arms;
-    auto pushArm = [&](RegionId ar) { if (!containsId(arms, ar)) arms.push_back(ar); };
-    for (const SwitchArm &a : termNd->arg.switchArms) pushArm(a.target);
-    pushArm(termNd->arg.b);
+    const std::vector<RegionId> rootArms = switchArmTargets(fg, fg.regions[ri].rgnId);
+    if (rootArms.empty()) continue;
     for (UOpId stmtId : std::vector<UOpId>(fg.regions[ri].stmts)) {
-      UOpNode *dropNd = fg.findNode(stmtId); if (!isFullDrop(dropNd)) continue;
+      UOpNode *dropNd = fg.findNode(stmtId);
+      if (!isFullDrop(dropNd)) continue;
       const UOpId xId = dropNd->src[0];
-      std::vector<UOpId> targets(arms.size(), kNoUOp); bool any = false;
-      for (size_t ai = 0u; ai < arms.size(); ++ai)
-        if (const RegionNode *arn = fg.findRegion(arms[ai]))
-          for (UOpId s : arn->stmts)
-            if (const UOpNode *c = fg.findNode(s); c && canReuseCell(fg, arms[ai], xId, *c, layouts)) { targets[ai] = s; any = true; break; }
-      if (!any) continue;
+      std::vector<UOpId> directCon(rCap, kNoUOp); std::vector<uint8_t> hasReuse(rCap, 0u);
+      std::vector<RegionId> bfs = rootArms;
+      for (size_t bi = 0u; bi < bfs.size(); ++bi) {
+        const RegionId cr = bfs[bi]; if (cr >= rCap) continue;
+        directCon[cr] = findBestConInRegion(fg, cr, xId, layouts, 0u);
+        if (directCon[cr] != kNoUOp) { hasReuse[cr] = 1u; continue; }
+        for (RegionId ar : switchArmTargets(fg, cr)) bfs.push_back(ar);
+      }
+      for (size_t bi = bfs.size(); bi > 0u; --bi) {
+        const RegionId cr = bfs[bi - 1u]; if (cr >= rCap || hasReuse[cr] != 0u) continue;
+        for (RegionId ar : switchArmTargets(fg, cr)) if (ar < rCap && hasReuse[ar] != 0u) { hasReuse[cr] = 1u; break; }
+      }
+      if (std::none_of(rootArms.begin(), rootArms.end(), [&](RegionId ar) { return ar < rCap && hasReuse[ar] != 0u; })) continue;
       const UOpId tokId = dropNd->nodeId; turnDropToReset(*dropNd, stats);
-      for (size_t ai = 0u; ai < arms.size(); ++ai) {
-        if (targets[ai] != kNoUOp) { if (UOpNode *c = fg.findNode(targets[ai])) { rewriteConToReuse(fg, xId, tokId, *c); ++stats.reusesPaired; } }
-        else {
-          const UOpId dropTok = appendNode(fg, Op::Drop, NF_NONE, Ty::unit(), arms[ai], {tokId}, ArgPayload::makeDrop(DropKind::MaybeToken));
-          if (RegionNode *arn = fg.findRegion(arms[ai])) arn->stmts.insert(arn->stmts.begin(), dropTok);
+      for (std::vector<RegionId> work = rootArms; !work.empty();) {
+        const RegionId cr = work.back(); work.pop_back(); if (cr >= rCap) continue;
+        if (directCon[cr] != kNoUOp) {
+          if (UOpNode *c = fg.findNode(directCon[cr])) { rewriteConToReuse(fg, xId, tokId, *c); ++stats.reusesPaired; }
+        } else if (hasReuse[cr] != 0u) {
+          for (RegionId ar : switchArmTargets(fg, cr)) work.push_back(ar);
+        } else {
+          const UOpId dropTok = addDenseNode(fg, Op::Drop, Ty::unit(), cr, {tokId}, ArgPayload::makeDrop(DropKind::MaybeToken));
+          if (RegionNode *crn = fg.findRegion(cr)) crn->stmts.insert(crn->stmts.begin(), dropTok);
           ++stats.dropsInserted;
         }
       }
@@ -202,7 +219,7 @@ void checkUniquenessPromises(const UIRModule &mod, const FnNameMap &fnByName, Me
         const bool uniqP = pi && (fg.params[*pi].mode == OwnershipMode::Unique || reqUniq[fi][*pi] != 0u);
         const bool anyDup = std::any_of(fg.nodes.begin(), fg.nodes.end(), [&](const UOpNode &u) { return u.op == Op::Dup && !u.src.empty() && u.src[0] == cur; });
         if (pnd && (pnd->op == Op::Call || pnd->op == Op::Con || uniqP) && !anyDup) return true;
-        if (pi && reqUniq[fi][*pi] != 0u && anyScopeAncestor(fg, rgnId, true, [&](const RegionNode &a) {
+        if (pi && reqUniq[fi][*pi] != 0u && anyRegionAnc(fg, rgnId, true, [&](const RegionNode &a) {
               return std::any_of(a.stmts.begin(), a.stmts.end(), [&](UOpId sid) {
                 const UOpNode *s = fg.findNode(sid); return s && s->op == Op::Reset && !s->src.empty() && s->src[0] == cur;
               });

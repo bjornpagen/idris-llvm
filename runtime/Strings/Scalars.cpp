@@ -15,11 +15,8 @@ namespace {
 bool isContinuation(char byte) { return (static_cast<unsigned char>(byte) & 0xC0) == 0x80; }
 
 // The byte offset `count` scalars on from the scalar that starts at byte
-// `at` of s; the scalars it passes are within s. An ASCII string's scalars
-// are its bytes.
-uint64_t advance(const idris_rt_str *s, uint64_t at, uint64_t count) {
-  if (rt::strings::isAscii(s))
-    return at + count;
+// `at` of a non-ASCII string s; the scalars it passes are within s.
+uint64_t advanceUtf8(const idris_rt_str *s, uint64_t at, uint64_t count) {
   const char *p = idris_rt_str_bytes(s);
   for (uint64_t seen = 0; seen < count; ++seen) {
     ++at;
@@ -27,6 +24,13 @@ uint64_t advance(const idris_rt_str *s, uint64_t at, uint64_t count) {
       ++at;
   }
   return at;
+}
+
+// The byte offset `count` scalars on from the scalar that starts at byte
+// `at` of s; the scalars it passes are within s. An ASCII string's scalars
+// are its bytes.
+uint64_t advance(const idris_rt_str *s, uint64_t at, uint64_t count) {
+  return rt::strings::isAscii(s) ? at + count : advanceUtf8(s, at, count);
 }
 
 // The scalar of well-formed UTF-8 at p.
@@ -71,21 +75,50 @@ const idris_rt_str *slice(const idris_rt_str *s, uint64_t from, uint64_t to) {
 
 } // namespace
 
+// Out-of-line slow paths for the pre-O3 inlined ASCII fast paths below:
+// external linkage so pre-O3 bitcode inlining resolves calls against
+// Scalars.cpp.o in libidris_rt.a.
+namespace rt::strings {
+
+[[gnu::noinline]] int32_t decodeUtf8(const char *p) { return decode(p); }
+
+[[gnu::noinline]] int32_t indexUtf8(const idris_rt_str *s, uint64_t i) {
+  return decode(idris_rt_str_bytes(s) + advanceUtf8(s, 0, i));
+}
+
+[[gnu::noinline]] int32_t scalarAtSlow(const idris_rt_str *s, int64_t offset) {
+  uint64_t at = boundary(s, offset);
+  return at == s->bytes ? 0 : decode(idris_rt_str_bytes(s) + at);
+}
+
+} // namespace rt::strings
+
 // The number of scalar values of a string.
-extern "C" int64_t idris_rt_str_length(const idris_rt_str *s) {
+extern "C" [[gnu::always_inline]] int64_t idris_rt_str_length(const idris_rt_str *s) {
   return static_cast<int64_t>(s->scalars);
 }
 
-// The scalar at an index, 0 <= index < length, which idr-lower checks first
-// and crashes on.
-extern "C" int32_t idris_rt_str_index(const idris_rt_str *s, int64_t i) {
-  return decode(idris_rt_str_bytes(s) + advance(s, 0, static_cast<uint64_t>(i)));
+// The number of bytes of a string.
+extern "C" [[gnu::always_inline]] int64_t idris_rt_str_bytes_length(const idris_rt_str *s) {
+  return static_cast<int64_t>(s->bytes);
 }
 
-// The first scalar of a string that is not empty, which idr-lower checks
-// first and crashes on.
-extern "C" int32_t idris_rt_str_head(const idris_rt_str *s) {
-  return decode(idris_rt_str_bytes(s));
+// The scalar at an index, 0 <= index < length, which lowering checks first.
+// ASCII strings (bytes == scalars) index directly; multi-byte UTF-8 strings
+// tail-call out of line so LLVM O3 hoists the ASCII check out of loops.
+extern "C" [[gnu::always_inline]] int32_t idris_rt_str_index(const idris_rt_str *s, int64_t i) {
+  if (rt::strings::isAscii(s)) [[likely]]
+    return static_cast<unsigned char>(idris_rt_str_bytes(s)[i]);
+  return rt::strings::indexUtf8(s, static_cast<uint64_t>(i));
+}
+
+// The first scalar of a non-empty string, which lowering checks first.
+extern "C" [[gnu::always_inline]] int32_t idris_rt_str_head(const idris_rt_str *s) {
+  const char *p = idris_rt_str_bytes(s);
+  auto b0 = static_cast<unsigned char>(p[0]);
+  if (b0 < 0x80) [[likely]]
+    return b0;
+  return rt::strings::decodeUtf8(p);
 }
 
 // The string without its first scalar, of a string that is not empty, which
@@ -136,15 +169,24 @@ extern "C" const idris_rt_str *idris_rt_str_reverse(const idris_rt_str *s) {
 }
 
 // The scalar that starts at the boundary an offset stands for; 0 at the end.
-extern "C" int32_t idris_rt_str_scalar_at(const idris_rt_str *s, int64_t offset) {
-  uint64_t at = boundary(s, offset);
-  return at == s->bytes ? 0 : decode(idris_rt_str_bytes(s) + at);
+// In-bounds ASCII bytes and at/past-end offsets stay inline; negative offsets
+// and multi-byte UTF-8 bytes tail-call out of line.
+extern "C" [[gnu::always_inline]] int32_t idris_rt_str_scalar_at(const idris_rt_str *s,
+                                                                 int64_t offset) {
+  if (static_cast<uint64_t>(offset) < s->bytes) [[likely]] {
+    auto b0 = static_cast<unsigned char>(idris_rt_str_bytes(s)[offset]);
+    if (b0 < 0x80) [[likely]]
+      return b0;
+  } else if (offset >= 0) {
+    return 0;
+  }
+  return rt::strings::scalarAtSlow(s, offset);
 }
 
 // The iterator's step past the scalar it read: the number of bytes of a
 // character's UTF-8, 1 to 4; for an int32_t that is no scalar value, the
 // length its encoding as idris_rt_str_put_char writes it has.
-extern "C" int64_t idris_rt_str_scalar_bytes(int32_t c) {
+extern "C" [[gnu::always_inline]] int64_t idris_rt_str_scalar_bytes(int32_t c) {
   return static_cast<int64_t>(rt::strings::utf8Length(c));
 }
 

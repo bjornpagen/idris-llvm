@@ -22,6 +22,7 @@ import Data.String
 import Front.Builder
 import Front.Diag
 import Front.Lower.Env
+import Front.Prims.Types
 import public Idris.Syntax
 import Libraries.Data.ANameMap
 import Libraries.Data.IntMap
@@ -109,7 +110,7 @@ record LowerState where
   specStack   : List (Name, List (Nat, String))
   userMods    : List ModuleIdent
   inUserCode  : Bool
-  curModName  : String
+  inDecEqCore : Bool
   bufSumId    : Maybe Nat
   relParamMap : SortedMap String NatSet
   trustedMap  : SortedMap String Bool
@@ -137,11 +138,14 @@ LowerM a = {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
 public export
 record LowerCallbacks where
   constructor MkCallbacks
-  cbEnsureFn  : FC -> Name -> List StaticArg -> LowerM FnInfo
-  cbLowerExpr : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
-                FnBuilder -> LowerM (UOpId, FnBuilder)
-  cbLowerTail : {0 vars : Scope} -> FC -> Bool -> LocalEnv vars -> Term vars ->
-                LowerTarget -> FnBuilder -> LowerM (Op, List UOpId, ArgPayload, FnBuilder)
+  cbEnsureFn    : FC -> Name -> List StaticArg -> LowerM FnInfo
+  cbEnsureFnIO  : FC -> Name -> List StaticArg -> LowerM FnInfo
+  cbLowerExpr   : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
+                  FnBuilder -> LowerM (UOpId, FnBuilder)
+  cbLowerTail   : {0 vars : Scope} -> FC -> Bool -> LocalEnv vars -> Term vars ->
+                  LowerTarget -> FnBuilder -> LowerM (Op, List UOpId, ArgPayload, FnBuilder)
+  cbLowerExecIO : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
+                  FnBuilder -> LowerM (UOpId, FnBuilder)
 
 public export
 ok : a -> Core (Either FrontErr a)
@@ -153,48 +157,32 @@ failE = pure . Left
 
 public export
 bindL : Core (Either FrontErr a) -> (a -> Core (Either FrontErr b)) -> Core (Either FrontErr b)
-bindL m k = do
-  Right x <- m | Left e => pure (Left e)
-  k x
+bindL m k = m >>= either (pure . Left) k
 
 public export
 doubleToBits64 : {auto ls : Ref LSt LowerState} -> Double -> Core Bits64
-doubleToBits64 d = do
-  st <- get LSt
-  coreLift (setDouble st.scratchBuf 0 d >> getBits64 st.scratchBuf 0)
+doubleToBits64 d = get LSt >>= \st => coreLift (setDouble st.scratchBuf 0 d >> getBits64 st.scratchBuf 0)
 
 public export
 mangleIdent : String -> String
 mangleIdent s = pack (map (\c => if isAlphaNum c || c == '_' then c else '_') (unpack s))
 
 public export
-showTermKey : ClosedTerm -> String
-showTermKey = termKey
-
-public export
 showStaticArgKey : StaticArg -> String
-showStaticArgKey (SARuntime Nothing)  = "@RT"
-showStaticArgKey (SARuntime (Just s)) = "@RTS:" ++ termKey s
-showStaticArgKey (SAStatic _ tm)      = termKey tm
-showStaticArgKey (SACap tm tys)       = "@CAP(" ++ joinBy "," (map show tys) ++ "):" ++ termKey tm
+showStaticArgKey (SARuntime Nothing) = "@RT"; showStaticArgKey (SARuntime (Just s)) = "@RTS:" ++ termKey s
+showStaticArgKey (SAStatic _ tm) = termKey tm; showStaticArgKey (SACap tm tys) = "@CAP(" ++ joinBy "," (map show tys) ++ "):" ++ termKey tm
 
 public export
 staticArgSubKey : StaticArg -> String
-staticArgSubKey (SARuntime _)  = ""
-staticArgSubKey (SAStatic _ tm) = termKey tm
-staticArgSubKey (SACap tm _)   = termKey tm
+staticArgSubKey (SARuntime _) = ""; staticArgSubKey (SAStatic _ tm) = termKey tm; staticArgSubKey (SACap tm _) = termKey tm
 
 public export total
 staticArgSize : StaticArg -> Nat
-staticArgSize (SARuntime _)  = 0
-staticArgSize (SAStatic _ tm) = termSize tm
-staticArgSize (SACap tm _)   = termSize tm
+staticArgSize (SARuntime _) = 0; staticArgSize (SAStatic _ tm) = termSize tm; staticArgSize (SACap tm _) = termSize tm
 
 public export total
 showStaticArgDisp : StaticArg -> String
-showStaticArgDisp (SARuntime _)  = "<rt>"
-showStaticArgDisp (SAStatic _ tm) = show tm
-showStaticArgDisp (SACap tm _)   = show tm
+showStaticArgDisp (SARuntime _) = "<rt>"; showStaticArgDisp (SAStatic _ tm) = show tm; showStaticArgDisp (SACap tm _) = show tm
 
 public export
 normaliseTypeTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
@@ -247,15 +235,11 @@ ensureClosId argTys retTy = do
 
 public export
 lookupClosSig : Nat -> LowerM (Maybe (List Ty, Ty))
-lookupClosSig cid = do
-  st <- get LSt
-  ok (lookup (cast cid) st.closSigs)
+lookupClosSig cid = ok . lookup (cast cid) . (.closSigs) =<< get LSt
 
 public export
 lookupSumInfo : Nat -> LowerM (Maybe SumInfo)
-lookupSumInfo sid = do
-  st <- get LSt
-  ok (lookup (cast sid) st.sumInfos)
+lookupSumInfo sid = ok . lookup (cast sid) . (.sumInfos) =<< get LSt
 
 public export
 mkNS : {auto c : Ref Ctxt Defs} -> List String -> Core Namespace
@@ -269,19 +253,16 @@ ensureBufSumId = do
   case st.bufSumId of
     Just sid => ok sid
     Nothing => do
-      let sid = st.nextSum
       ns <- mkNS ["Data", "Buffer"]
       bi <- intern "Buffer"
-      let nm = NS ns (UN (Basic bi))
-      let si = MkSumInfo sid nm [MkCtorInfo nm 0 2 [False, False] [TBuffer, TInt W64 Signed] False] False
+      let sid = st.nextSum; nm = NS ns (UN (Basic bi))
+          si  = MkSumInfo sid nm [MkCtorInfo nm 0 2 [False, False] [TBuffer, TInt W64 Signed] False] False
       put LSt ({ nextSum := S sid, sumInfos $= insert (cast sid) si, bufSumId := Just sid } st)
       ok sid
 
 public export
 isInterfaceTyCon : {auto s : Ref Syn SyntaxInfo} -> Name -> Core Bool
-isInterfaceTyCon nm = do
-  syn <- get Syn
-  pure (not (isNil (lookupName nm syn.ifaces)))
+isInterfaceTyCon nm = (\syn => not (isNil (lookupName nm syn.ifaces))) <$> get Syn
 
 fcModuleIdent : FC -> Maybe ModuleIdent
 fcModuleIdent (MkFC (PhysicalIdrSrc mi) _ _)        = Just mi
@@ -297,8 +278,16 @@ isUserFC : List ModuleIdent -> FC -> Bool
 isUserFC umods = isUserSite umods False
 
 public export total
-fcModuleString : FC -> Maybe String
-fcModuleString = map show . fcModuleIdent
+pickCallFc : LowerState -> FC -> FC -> FC
+pickCallFc st fc rfc = if rfc == EmptyFC || (isUserFC st.userMods fc && not (isUserFC st.userMods rfc)) then fc else rfc
+
+public export
+tryUnfoldStaticApp : {auto c : Ref Ctxt Defs} -> FC -> Name -> List (Term vars) -> LocalEnv vars -> Core (Maybe ClosedTerm)
+tryUnfoldStaticApp fc fullN callArgs lenv = do
+  let staticApp = foldl (\acc, a => App fc acc (substStaticEnv lenv a)) (Ref fc Func fullN) callArgs
+  unfolded <- normaliseFullTerm staticApp
+  let progressed = case fst (unwindApp unfolded) of Ref _ Func n' => n' /= fullN; _ => True
+  pure (if progressed then Just unfolded else Nothing)
 
 ||| Reject polymorphic recursion that strictly embeds and grows a static type argument.
 public export total
@@ -313,8 +302,8 @@ checkPolymorphicGrowth fc nm sArgs stack =
     embedsGrowth _ _ = False
 
     snocDepth : ClosedTerm -> Nat
-    snocDepth (App _ (App _ (App _ (Ref _ _ n) xs) _) _) = if show n == "Prelude.Basics.(:<)" then S (snocDepth xs) else 0
-    snocDepth (App _ (App _ (Ref _ _ n) xs) _)           = if show n == "Prelude.Basics.(:<)" then S (snocDepth xs) else 0
+    snocDepth (App _ (App _ (App _ (Ref _ _ n) xs) _) _) = if classifyDataCon n == Just DCSnoc then S (snocDepth xs) else 0
+    snocDepth (App _ (App _ (Ref _ _ n) xs) _)           = if classifyDataCon n == Just DCSnoc then S (snocDepth xs) else 0
     snocDepth _                                          = 0
 
     growthNote : List StaticArg -> String
@@ -333,11 +322,6 @@ checkPolymorphicGrowth fc nm sArgs stack =
                       "rewrite recursive function without growing type arguments")
                else checkStack (S hits) rs prevInfo
         else checkStack hits rs curInfo
-
-public export
-nameModuleString : Name -> String
-nameModuleString (NS ns _) = show ns
-nameModuleString _         = ""
 
 public export
 isTrustedTotal : GlobalDef -> Bool

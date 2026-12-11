@@ -89,23 +89,6 @@ std::string formatConstLit(const ConstVal &cv, const Ty &ty) {
   return i.bitWidth == 64u ? (std::to_string(uv) + "ul") : i.bitWidth == 32u ? (std::to_string(uv) + "u") : (std::string(i.name) + "(" + std::to_string(uv) + "u)");
 }
 
-uint32_t maxNodeId(const FnGraph &fg) { uint32_t m = 0; for (const UOpNode &n : fg.nodes) m = std::max(m, n.nodeId); return m; }
-std::optional<int64_t> constInt64(const FnGraph &fg, UOpId id) {
-  const UOpNode *n = fg.findNode(id);
-  return (n && n->op == Op::Const && n->arg.tag == ArgTag::Const && n->arg.constVal.tag == ConstTag::Bits && n->arg.constVal.intVal.fitsInt64())
-             ? std::optional<int64_t>(n->arg.constVal.intVal.toInt64()) : std::nullopt;
-}
-uint32_t rangeDepth(const FnGraph &fg, RegionId cur) {
-  uint32_t d = 0;
-  for (size_t s = 0; s <= fg.regions.size(); ++s) {
-    const RegionNode *rn = fg.findRegion(cur);
-    if (!rn) break;
-    if (rn->kind == RegionKind::RangeBody) ++d;
-    if (!rn->parent) break;
-    cur = *rn->parent;
-  }
-  return d;
-}
 bool fnUsesF64(const FnGraph &fg) {
   if (fg.retTy.tag == TyTag::TF64) return true;
   for (const FnParam &p : fg.params) if (p.ty.tag == TyTag::TF64 || (!p.ty.elems.empty() && p.ty.elems[0].tag == TyTag::TF64)) return true;

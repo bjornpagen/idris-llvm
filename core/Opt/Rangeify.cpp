@@ -5,11 +5,8 @@
 
 #include "Opt/ArraysInternal.h"
 
-#include <algorithm>
 #include <cctype>
 #include <string>
-#include <utility>
-#include <vector>
 
 namespace idr {
 
@@ -30,8 +27,8 @@ uint32_t scalarElemBytes(const Ty &t) {
 std::string sanitizeKernelName(std::string_view raw) {
   std::string out; out.reserve(raw.size() + 2u);
   for (size_t i = 0; i < raw.size(); ++i) {
-    const unsigned char c = static_cast<unsigned char>(raw[i]);
-    if (std::isalnum(c) != 0 || c == '_') { if (i == 0 && std::isdigit(c) != 0) out.push_back('k'); out.push_back(static_cast<char>(c)); }
+    const auto c = static_cast<unsigned char>(raw[i]);
+    if (std::isalnum(c) != 0 || c == '_') { if (i == 0u && std::isdigit(c) != 0) out.push_back('k'); out.push_back(static_cast<char>(c)); }
     else out.push_back('_');
   }
   return out.empty() ? "idris_kernel" : out;
@@ -58,7 +55,7 @@ bool hasUnitStrideAccess(const FnGraph &fg, const UOpNode &rangeNd) {
     return en && en->op == Op::Alu && static_cast<AluOp>(en->arg.sub) == AluOp::Add && en->src.size() == 2u && (en->src[0] == idx || en->src[1] == idx);
   };
   for (const UOpNode &n : fg.nodes)
-    if (regionHasAncestor(fg, n.home, rangeNd.arg.b) &&
+    if (isDescendantOf(fg, n.home, rangeNd.arg.b) &&
         (((n.op == Op::Load || n.op == Op::Store) && n.src.size() >= 2u && isUnit(n.src[1])) ||
          (n.op == Op::ArrayIndex && !n.src.empty() && isUnit(n.src.back())))) return true;
   return false;
@@ -67,9 +64,9 @@ bool isGemmReducePattern(const FnGraph &fg, const UOpNode &redNd) {
   if (redNd.op != Op::Reduce || static_cast<AcOp>(redNd.arg.sub) != AcOp::Add) return false;
   if ((redNd.flags & NF_TENSOR_MMA) != 0u) return true;
   if (rangeNestingDepth(fg, redNd) < 2u) return false;
-  bool hasMul = false; uint32_t loads = 0;
+  bool hasMul = false; uint32_t loads = 0u;
   for (const UOpNode &n : fg.nodes) {
-    if (!regionHasAncestor(fg, n.home, redNd.arg.b)) continue;
+    if (!isDescendantOf(fg, n.home, redNd.arg.b)) continue;
     if (n.op == Op::Alu) { const auto op = static_cast<AluOp>(n.arg.sub); if (op == AluOp::FMul || op == AluOp::Fma || op == AluOp::Mul) hasMul = true; }
     else if (n.op == Op::Load || n.op == Op::ArrayIndex) ++loads;
   }
@@ -93,7 +90,7 @@ void scheduleRangeifyAxes(FnGraph &fg, const HwTarget &target, ArraysResult &res
       } else if (n.op == Op::Range) {
         const auto ax = static_cast<AxisKind>(n.arg.sub); const uint32_t d = rangeNestingDepth(fg, n);
         n.flags = static_cast<uint16_t>(n.flags | NF_GPU_KERNEL);
-        if (canMma && std::any_of(gemmHomes.begin(), gemmHomes.end(), [&](RegionId r) { return regionHasAncestor(fg, r, n.arg.b); })) {
+        if (canMma && std::any_of(gemmHomes.begin(), gemmHomes.end(), [&](RegionId r) { return isDescendantOf(fg, r, n.arg.b); })) {
           if (ax == AxisKind::Loop) n.arg.sub = static_cast<uint8_t>(d == 0u ? AxisKind::Global : AxisKind::Tensor);
           n.flags = static_cast<uint16_t>(n.flags | NF_TENSOR_MMA);
         } else if (ax == AxisKind::Loop) {

@@ -51,9 +51,9 @@ isStaticDomain rawDom = do
         iface <- isInterfaceTyCon fullN
         if iface
           then ok True
-          else case (show fullN, args) of
-          ("Builtin.Pair", [a, b]) => bindL (isStaticDomain a) $ \sa => if sa then isStaticDomain b else ok False
-          _                        => ok False
+          else case (isBuiltinPair fullN, args) of
+            (True, [a, b]) => bindL (isStaticDomain a) $ \sa => if sa then isStaticDomain b else ok False
+            _              => ok False
       _ => ok False
 
 mutual
@@ -121,9 +121,9 @@ shapeRank = go 0
   where
     go : Nat -> Term vs -> Maybe Nat
     go acc tm = case unwindApp tm of
-      (Ref _ (DataCon _ _) dn, [_, xs, _]) => if show dn == "Prelude.Basics.(:<)" then go (S acc) xs else Nothing
-      (Ref _ (DataCon _ _) dn, [xs, _])    => if show dn == "Prelude.Basics.(:<)" then go (S acc) xs else Nothing
-      (Ref _ (DataCon _ _) dn, _)          => if show dn == "Prelude.Basics.Lin" then Just acc else Nothing
+      (Ref _ (DataCon _ _) dn, [_, xs, _]) => if classifyDataCon dn == Just DCSnoc then go (S acc) xs else Nothing
+      (Ref _ (DataCon _ _) dn, [xs, _])    => if classifyDataCon dn == Just DCSnoc then go (S acc) xs else Nothing
+      (Ref _ (DataCon _ _) dn, _)          => if classifyDataCon dn == Just DCLin then Just acc else Nothing
       _                                    => Nothing
 
 ||| Replace each axis extent of a snoc-list array shape with a placeholder so
@@ -138,11 +138,11 @@ shapeSkeleton tm =
     skel : {0 ws : Scope} -> Term ws -> Term ws
     skel t = case unwindApp t of
       (h@(Ref _ (DataCon _ _) dn), [tyA, xs, _]) =>
-        if show dn == "Prelude.Basics.(:<)"
+        if classifyDataCon dn == Just DCSnoc
           then App EmptyFC (App EmptyFC (App EmptyFC h tyA) (skel xs)) (Erased EmptyFC Placeholder)
           else t
       (h@(Ref _ (DataCon _ _) dn), [xs, _]) =>
-        if show dn == "Prelude.Basics.(:<)"
+        if classifyDataCon dn == Just DCSnoc
           then App EmptyFC (App EmptyFC h (skel xs)) (Erased EmptyFC Placeholder)
           else t
       _ => t
@@ -158,18 +158,19 @@ ctorErasedFlags (S k) rawTy = do
       (isErased rig ::) <$> ctorErasedFlags k (subst (Erased EmptyFC Placeholder) sc)
     _ => pure (replicate (S k) False)
 
+public export
 returnsType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool
 returnsType (TType _ _)                = pure True
 returnsType (Bind _ _ (Pi {}) sc)      = returnsType (subst (Erased EmptyFC Placeholder) sc)
-returnsType rawTm =
-  case fst (unwindApp rawTm) of
-    Ref _ Func _ => do
-      t <- normaliseTypeTerm rawTm
-      case t of
-        TType _ _           => pure True
-        Bind _ _ (Pi {}) sc => returnsType (subst (Erased EmptyFC Placeholder) sc)
-        _                   => pure False
-    _ => pure False
+returnsType rawTm = case fst (unwindApp rawTm) of
+  Ref _ Func _ => case !(normaliseTypeTerm rawTm) of
+    TType _ _ => pure True; Bind _ _ (Pi {}) sc => returnsType (subst (Erased EmptyFC Placeholder) sc); _ => pure False
+  _ => pure False
+
+mkComposeLam : {0 vs : Scope} -> FC -> Term vs -> Term vs -> Term vs
+mkComposeLam afc f g =
+  Bind afc (MN (known Kx) 0) (Lam afc top Explicit (Erased EmptyFC Placeholder))
+    (App afc (weaken f) (App afc (weaken g) (Local afc Nothing 0 First)))
 
 isNonRecTypeAlias : {auto c : Ref Ctxt Defs} -> Name -> Core Bool
 isNonRecTypeAlias fullN = do
@@ -204,23 +205,16 @@ maskIndicesDeep env tm@(App afc _ _) =
       []          => pure tm
     Ref rfc Func fn => do
       fullN <- toFullNames fn
-      case (show fullN, args) of
-        ("Prelude.Basics.(.)", [_, _, _, f, g]) =>
-          maskIndicesDeep env (Bind afc (MN (known Kx) 0) (Lam afc top Explicit (Erased EmptyFC Placeholder))
-                                 (App afc (weaken f) (App afc (weaken g) (Local afc Nothing 0 First))))
-        _ => do
-          unfold <- isNonRecTypeAlias fullN
-          if unfold
-            then do
-              defs <- get Ctxt
-              tmR <- toResolvedNames tm
-              v <- nfOpts withAll defs env tmR
-              tm' <- quote (clearDefs defs) env v >>= toFullNames
-              let progressed = case fst (unwindApp tm') of Ref _ Func fn' => fn' /= fullN; _ => True
-              if progressed
-                then maskIndicesDeep env tm'
-                else foldl (\acc, x => App afc acc x) h <$> traverse (maskIndicesDeep env) args
-            else foldl (\acc, x => App afc acc x) h <$> traverse (maskIndicesDeep env) args
+      case (isBasicsCompose fullN, args) of
+        (True, [_, _, _, f, g]) => maskIndicesDeep env (mkComposeLam afc f g)
+        _ => if !(isNonRecTypeAlias fullN)
+               then do
+                 defs <- get Ctxt; tmR <- toResolvedNames tm
+                 tm' <- nfOpts withAll defs env tmR >>= quote (clearDefs defs) env >>= toFullNames
+                 if case fst (unwindApp tm') of Ref _ Func fn' => fn' /= fullN; _ => True
+                   then maskIndicesDeep env tm'
+                   else foldl (\acc, x => App afc acc x) h <$> traverse (maskIndicesDeep env) args
+               else foldl (\acc, x => App afc acc x) h <$> traverse (maskIndicesDeep env) args
     _ => do
       h' <- maskIndicesDeep env h
       foldl (\acc, x => App afc acc x) h' <$> traverse (maskIndicesDeep env) args
@@ -294,14 +288,12 @@ mutual
             pure (foldl (\acc, x => App afc acc x) h args')
           Ref _ Func fn => do
             fullN <- toFullNames fn
-            case (show fullN, args) of
-              ("Prelude.Basics.const", [_, _, v]) => do
-                v' <- maskIndicesClosed unfoldPriv v
-                pure (Bind afc (MN (known Kx) 0) (Lam afc top Explicit (Erased EmptyFC Placeholder)) (weaken v'))
-              ("Prelude.Basics.(.)", [_, _, _, f, g]) =>
-                maskIndicesClosed unfoldPriv
-                  (Bind afc (MN (known Kx) 0) (Lam afc top Explicit (Erased EmptyFC Placeholder))
-                    (App afc (weaken f) (App afc (weaken g) (Local afc Nothing 0 First))))
+            case args of
+              [_, _, v] =>
+                if isBasicsConst fullN
+                  then (\v' => Bind afc (MN (known Kx) 0) (Lam afc top Explicit (Erased EmptyFC Placeholder)) (weaken v')) <$> maskIndicesClosed unfoldPriv v
+                  else pure tm
+              [_, _, _, f, g] => if isBasicsCompose fullN then maskIndicesClosed unfoldPriv (mkComposeLam afc f g) else pure tm
               _ => pure tm
           _ => pure tm
       Bind fc x b@(Pi bfc rig info dom) sc =>

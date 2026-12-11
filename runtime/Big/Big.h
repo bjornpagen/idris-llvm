@@ -68,17 +68,40 @@ inline void release(idris_rt_big a) {
 // Bigs as GMP reads and writes them (Operands.cpp).
 
 // A read-only GMP view of any big, which copies nothing: a large one's limbs
-// in its cell, or a small one's value in one limb on the stack.
+// in its cell, or a small one's value in one limb on the stack. Every large
+// bignum is already normalized (top limb nonzero) and within limbLimit, so
+// constructing the read-only __mpz_struct inline matches MPZ_ROINIT_N without
+// a library call.
 struct Operand {
   mp_limb_t limb;
   __mpz_struct view;
 
-  explicit Operand(idris_rt_big a);
+  explicit Operand(idris_rt_big a) {
+    if (!idris_rt_word_is_small(a)) {
+      const idris_rt_bignum *b = bignum(a);
+      view = __mpz_struct{0, static_cast<int>(b->size), const_cast<mp_limb_t *>(limbsOf(b))};
+      return;
+    }
+    int64_t v = idris_rt_small_value(a);
+    limb = v < 0 ? 0 - static_cast<uint64_t>(v) : static_cast<uint64_t>(v);
+    view = __mpz_struct{0, v < 0 ? -1 : v > 0 ? 1 : 0, &limb};
+  }
+  Operand(const Operand &) = delete;
+  Operand &operator=(const Operand &) = delete;
+
   mpz_srcptr get() const { return &view; }
   // Its limbs, least significant first, and their count signed by its sign.
   const mp_limb_t *limbs() const { return view._mp_d; }
   mp_size_t size() const { return view._mp_size; }
 };
+
+// The limb count of a non-negative limb array with leading zero limbs stripped
+// (0 when every limb is zero).
+inline mp_size_t trimLimbs(const mp_limb_t *limbs, mp_size_t count) {
+  while (count > 0 && limbs[count - 1] == 0)
+    --count;
+  return count;
+}
 
 // A result made straight in its cell, where an operation writes its limbs
 // itself (mpn's, given the room): a cell of room for `room` limbs, which
@@ -156,56 +179,41 @@ template <class Op, class... Words>
   return Op::large(words...);
 }
 
-// The order of two large bigs, and an unsigned integer past the small
-// range, out of line as a split op's large path is.
+// The order of two large bigs, and one-limb integers past the small range,
+// out of line as a split op's large path is (Compare.cpp, Operands.cpp).
 int32_t cmpLarge(idris_rt_big a, idris_rt_big b);
 idris_rt_big fromUnsignedLarge(uint64_t value);
+idris_rt_big fromNegativeLarge(uint64_t magnitude);
 
-// The negative of a magnitude below 2^64 as a big: its small word, or a
-// large one's cell with its limbs written straight in (Operands.cpp).
-idris_rt_big negativeOf(uint64_t magnitude);
+// The negative of a magnitude below 2^64 as a big: its small word when it
+// fits, or a fresh one-limb cell (Operands.cpp).
+inline idris_rt_big negativeOf(uint64_t magnitude) {
+  constexpr uint64_t smallest = 0 - static_cast<uint64_t>(IDRIS_RT_SMALL_MIN);
+  if (magnitude <= smallest) [[likely]]
+    return idris_rt_small_word(static_cast<int64_t>(0 - magnitude));
+  return fromNegativeLarge(magnitude);
+}
+
+// A signed one-limb magnitude in its one canonical representation: a small
+// word when it fits, else a fresh one-limb cell (no allocation for smalls).
+inline idris_rt_big ofLimb(mp_limb_t magnitude, bool negative) {
+  if (negative)
+    return negativeOf(magnitude);
+  if (magnitude <= static_cast<uint64_t>(IDRIS_RT_SMALL_MAX)) [[likely]]
+    return idris_rt_small_word(static_cast<int64_t>(magnitude));
+  return fromUnsignedLarge(magnitude);
+}
 
 // The most limbs GMP holds in one integer, whose count is an int. GMP asks
 // for its result's room before it computes, and raises SIGFPE when the
 // room it asks for passes this, which is no ending of the table. So every
-// operation asks reach of the room GMP will ask for first: a result that
+// operation asks reach of the room it will ask for first: a result that
 // may need more is memory the machine cannot give, the out-of-memory
 // ending.
 inline constexpr size_t limbLimit = INT_MAX;
 inline void reach(size_t limbs) {
   if (limbs > limbLimit) [[unlikely]]
     rt::end::end(rt::end::OutOfMemory{});
-}
-
-// The room, in limbs, that GMP asks for the result of a binary operation of
-// operands of n and m limbs, by the operation's kind: one more than the
-// wider for a sum, a difference or a bitwise operation of two's
-// complements (a carry); their sum for a product; for a quotient rounded to
-// the floor or the ceiling, a truncated quotient's n - m + 1 and one more
-// for the rounding; for a modulus, the divisor's and one more for the
-// divisor it may add. Operands of at most limbLimit limbs each sum to no
-// more than a size holds.
-enum class Reach : uint8_t { Carry, Product, Quotient, Modulus };
-
-constexpr size_t roomOf(Reach kind, size_t n, size_t m) {
-  switch (kind) {
-  case Reach::Carry:
-    return (n > m ? n : m) + 1;
-  case Reach::Product:
-    return n + m;
-  case Reach::Quotient:
-    return n >= m ? n - m + 2 : 2;
-  case Reach::Modulus:
-    return m + 1;
-  }
-}
-
-template <Reach R, typename Op> idris_rt_big binary(idris_rt_big a, idris_rt_big b, Op op) {
-  Operand x(a), y(b);
-  reach(roomOf(R, mpz_size(x.get()), mpz_size(y.get())));
-  Result r;
-  op(r.get(), x.get(), y.get());
-  return r.finish();
 }
 
 // The natural number the n bytes at p write in `base`, digits that

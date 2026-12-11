@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// Defunctionalization analysis: graph helpers, lambda/apply collection, and
-// deterministic closed-sum environment allocation.
+// Defunctionalization analysis: lambda/apply collection and deterministic
+// closed-sum environment allocation.
 
 #include "Opt/DefuncInternal.h"
-
-#include <utility>
 
 namespace idr::defunc {
 
@@ -19,7 +17,7 @@ std::optional<Ty> inferLambdaRetTy(const UIRModule &mod, const FnGraph &fg, Regi
     for (size_t s = 0u; s < lim; ++s) {
       if (cur == bodyRgn) { ok = true; break; }
       const RegionNode *cr = fg.findRegion(cur);
-      if (!cr || isValueSubRegion(cr->kind) || !cr->parent.has_value()) break;
+      if (!cr || isValueSubRegion(cr->kind) || !cr->parent) break;
       cur = *cr->parent;
     }
     if (!ok) continue;
@@ -36,21 +34,9 @@ std::optional<Ty> inferLambdaRetTy(const UIRModule &mod, const FnGraph &fg, Regi
 
 } // namespace
 
-void remapArgRegions(ArgPayload &arg, const std::vector<RegionId> &rgnMap) {
-  auto mapR = [&](RegionId r) { return (r < rgnMap.size() && rgnMap[r] != kNoRegion) ? rgnMap[r] : r; };
-  switch (arg.tag) {
-  case ArgTag::Region: case ArgTag::Jump: case ArgTag::Lambda: case ArgTag::MemoDelay:
-  case ArgTag::ArrayBuild: case ArgTag::Range: case ArgTag::Reduce: case ArgTag::ArrayUpdate: arg.b = mapR(arg.b); break;
-  case ArgTag::Switch: arg.b = mapR(arg.b); for (SwitchArm &arm : arg.switchArms) arm.target = mapR(arm.target); break;
-  case ArgTag::Wait: arg.b = mapR(arg.b); arg.c = mapR(arg.c); break;
-  default: break;
-  }
-}
-
 Ty rewriteClosureTy(const Ty &root, const std::unordered_map<uint32_t, uint32_t> &closToSum) {
   Ty out = root;
-  std::vector<Ty *> work{&out};
-  while (!work.empty()) {
+  for (std::vector<Ty *> work{&out}; !work.empty();) {
     Ty *cur = work.back(); work.pop_back();
     if (cur->tag == TyTag::TClosure) {
       if (auto it = closToSum.find(cur->meta); it != closToSum.end()) *cur = Ty::sum(it->second);
@@ -59,51 +45,6 @@ Ty rewriteClosureTy(const Ty &root, const std::unordered_map<uint32_t, uint32_t>
     for (Ty &child : cur->elems) work.push_back(&child);
   }
   return out;
-}
-
-bool isInSubtree(const FnGraph &fg, RegionId r, RegionId anc) {
-  for (size_t s = 0u, lim = fg.regions.size() + 1u; s < lim; ++s) {
-    if (r == anc) return true;
-    const RegionNode *rn = fg.findRegion(r);
-    if (!rn || !rn->parent.has_value()) return false;
-    r = *rn->parent;
-  }
-  return false;
-}
-
-bool isFnReturningRegion(const FnGraph &fg, RegionId r) {
-  for (size_t s = 0u, lim = fg.regions.size() + 1u; s < lim; ++s) {
-    const RegionNode *rn = fg.findRegion(r);
-    if (!rn || isValueSubRegion(rn->kind)) return false;
-    if (r == fg.root) return true;
-    if (!rn->parent.has_value()) return false;
-    r = *rn->parent;
-  }
-  return false;
-}
-
-void compactFnGraph(FnGraph &fg, const std::vector<bool> &removedNode, const std::vector<bool> &removedRgn) {
-  std::vector<RegionId> rgnMap(removedRgn.size(), kNoRegion);
-  std::vector<RegionNode> newRgns; newRgns.reserve(fg.regions.size());
-  for (const RegionNode &rn : fg.regions) {
-    if (rn.rgnId < removedRgn.size() && removedRgn[rn.rgnId]) continue;
-    const RegionId nid = static_cast<RegionId>(newRgns.size());
-    rgnMap[rn.rgnId] = nid; newRgns.push_back(rn); newRgns.back().rgnId = nid;
-  }
-  std::vector<UOpId> nodeMap(removedNode.size(), kNoUOp);
-  std::vector<UOpNode> newNodes; newNodes.reserve(fg.nodes.size());
-  for (const UOpNode &nd : fg.nodes) {
-    if (nd.nodeId < removedNode.size() && removedNode[nd.nodeId]) continue;
-    const UOpId nid = static_cast<UOpId>(newNodes.size());
-    nodeMap[nd.nodeId] = nid; newNodes.push_back(nd); newNodes.back().nodeId = nid;
-  }
-  for (UOpNode &nd : newNodes) { nd.home = rgnMap[nd.home]; for (UOpId &s : nd.src) s = nodeMap[s]; remapArgRegions(nd.arg, rgnMap); }
-  for (RegionNode &rn : newRgns) {
-    if (rn.parent) rn.parent = rgnMap[*rn.parent];
-    for (UOpId &p : rn.params) p = nodeMap[p]; for (UOpId &s : rn.stmts) s = nodeMap[s];
-    if (rn.term != kNoUOp) rn.term = nodeMap[rn.term];
-  }
-  fg.root = rgnMap[fg.root]; fg.nodes = std::move(newNodes); fg.regions = std::move(newRgns);
 }
 
 DefuncPlan collectAndAllocateClosureSums(UIRModule &mod, DefuncStats &stats) {

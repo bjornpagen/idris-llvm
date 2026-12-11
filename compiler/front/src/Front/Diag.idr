@@ -12,47 +12,23 @@ import UOp.Typed
 ||| Closed taxonomy of user-program refusal categories.
 public export
 data RefusalKind
-  = RefForeign
-  | RefRawPointer
-  | RefFinalizer
-  | RefEscapeHatch
-  | RefPolymorphism
-  | RefPrimitive
-  | RefElaboration
-  | RefDependentField
-  | RefLibrary
-  | RefThreads
-  | RefProcess
-  | RefSignal
-  | RefCycle
-  | RefPragma
-  | RefProgram
-  | RefDeprecated
-  | RefType
-  | RefHook
-  | RefUnsupported
+  = RefForeign | RefRawPointer | RefFinalizer | RefEscapeHatch | RefPolymorphism
+  | RefPrimitive | RefElaboration | RefDependentField | RefLibrary | RefThreads
+  | RefProcess | RefSignal | RefCycle | RefPragma | RefProgram | RefDeprecated
+  | RefType | RefHook | RefUnsupported
 
 public export
 refusalKindName : RefusalKind -> String
-refusalKindName RefForeign        = "foreign"
-refusalKindName RefRawPointer     = "raw pointer"
-refusalKindName RefFinalizer      = "finalizer"
-refusalKindName RefEscapeHatch    = "escape hatch"
-refusalKindName RefPolymorphism   = "polymorphism"
-refusalKindName RefPrimitive      = "primitive"
-refusalKindName RefElaboration    = "elaboration"
-refusalKindName RefDependentField = "dependent field"
-refusalKindName RefLibrary        = "library"
-refusalKindName RefThreads        = "threads"
-refusalKindName RefProcess        = "process"
-refusalKindName RefSignal         = "signal"
-refusalKindName RefCycle          = "cycle"
-refusalKindName RefPragma         = "pragma"
-refusalKindName RefProgram        = "program"
-refusalKindName RefDeprecated     = "deprecated"
-refusalKindName RefType           = "type"
-refusalKindName RefHook           = "hook"
-refusalKindName RefUnsupported    = "unsupported"
+refusalKindName RefForeign = "foreign";           refusalKindName RefRawPointer = "raw pointer"
+refusalKindName RefFinalizer = "finalizer";       refusalKindName RefEscapeHatch = "escape hatch"
+refusalKindName RefPolymorphism = "polymorphism"; refusalKindName RefPrimitive = "primitive"
+refusalKindName RefElaboration = "elaboration";   refusalKindName RefDependentField = "dependent field"
+refusalKindName RefLibrary = "library";           refusalKindName RefThreads = "threads"
+refusalKindName RefProcess = "process";           refusalKindName RefSignal = "signal"
+refusalKindName RefCycle = "cycle";               refusalKindName RefPragma = "pragma"
+refusalKindName RefProgram = "program";           refusalKindName RefDeprecated = "deprecated"
+refusalKindName RefType = "type";                 refusalKindName RefHook = "hook"
+refusalKindName RefUnsupported = "unsupported"
 
 public export
 Eq RefusalKind where

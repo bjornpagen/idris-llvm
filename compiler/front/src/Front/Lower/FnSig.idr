@@ -23,6 +23,7 @@ import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Lower.SumType
 import Front.Lower.Types
+import Front.Prims.Types
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Types
@@ -161,17 +162,12 @@ isShapeDomain : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool
 isShapeDomain dom0 = do
   dom' <- normaliseHead dom0
   case unwindApp dom' of
-    (Ref _ (TyCon _) tn, [arg]) => do
-      fullT <- toFullNames tn
-      if show fullT == "Prelude.Basics.SnocList"
-        then case arg of
-               Ref _ (TyCon _) an => pure (show !(toFullNames an) == "Prelude.Types.Nat")
-               _                  => pure False
-        else pure False
+    (Ref _ (TyCon _) tn, [Ref _ (TyCon _) an]) =>
+      pure (isSnocListTyCon !(toFullNames tn) && classifyTyConName !(toFullNames an) == Just STNat)
     _ => pure False
 
 mentionsArrayCore : Term vs -> Bool
-mentionsArrayCore (Ref _ (TyCon _) n)        = let s = show n in s == "Array.Core.Array" || s == "Array.Core.LArray"
+mentionsArrayCore (Ref _ (TyCon _) n)        = isArrayCoreTyCon n
 mentionsArrayCore (App _ f a)                = mentionsArrayCore f || mentionsArrayCore a
 mentionsArrayCore (Bind _ _ (Pi _ _ _ d) sc) = mentionsArrayCore d || mentionsArrayCore sc
 mentionsArrayCore (TDelayed _ _ t)           = mentionsArrayCore t

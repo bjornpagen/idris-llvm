@@ -5,9 +5,34 @@
 
 #include "Emit/LLVM/Emitter.h"
 
-#include "llvm/IR/CallingConv.h"
-
 namespace idr::ll {
+
+namespace {
+
+std::optional<std::pair<uint32_t, bool>> extractSumRef(const Ty &ty) {
+  if (ty.tag == TyTag::TSum) return std::make_pair(ty.meta, false);
+  if (ty.tag == TyTag::TMemo && !ty.elems.empty() && ty.elems[0].tag == TyTag::TSum)
+    return std::make_pair(ty.elems[0].meta, true);
+  return std::nullopt;
+}
+
+llvm::Function *ensureSccPopFn(LlvmEmitter &e) {
+  if (e.sccPopFn) return e.sccPopFn;
+  e.sccPopFn = e.createHelperFn(e.voidTy, {e.ptrTy, e.i64Ty}, "__idris_release_scc_pop", false, true);
+  e.sccPopFn->setCallingConv(llvm::CallingConv::Tail);
+  e.emitHelperBody(e.sccPopFn, [&] {
+    llvm::Value *itemPtr = e.builder.CreateInBoundsGEP(
+        e.i8Ty, e.builder.CreateCall(e.declRt("idris_rt_frame_top", e.ptrTy, {}), {}),
+        {llvm::ConstantInt::getSigned(e.i64Ty, -16)});
+    llvm::Value *curCell = e.loadAt(e.ptrTy, itemPtr, 0u), *curStep = e.loadAt(e.ptrTy, itemPtr, 8u);
+    e.builder.CreateCall(e.declRt("idris_rt_frame_pop", e.voidTy, {e.i64Ty}), {e.ci64(16u)});
+    llvm::Value *rem = e.builder.CreateSub(e.sccPopFn->getArg(1), e.ci64(1u), "", false, true);
+    e.emitMustTailVoid(llvm::FunctionType::get(e.voidTy, {e.ptrTy, e.i64Ty}, false), curStep, {curCell, rem});
+  });
+  return e.sccPopFn;
+}
+
+} // namespace
 
 void LlvmEmitter::ensureSumSccsComputed() {
   if (sumSccsComputed) return;
@@ -26,18 +51,12 @@ void LlvmEmitter::ensureSumSccsComputed() {
     if (si.maxCellBytes == 0u) continue;
     for (const CtorLayout &cl : si.ctors)
       if (!cl.isAtom)
-        for (const FieldSlot &slot : cl.fields) {
-          uint32_t tgt = 0u;
-          bool isMemo = false;
-          if (slot.ty.tag == TyTag::TSum) tgt = slot.ty.meta;
-          else if (slot.ty.tag == TyTag::TMemo && !slot.ty.elems.empty() && slot.ty.elems[0].tag == TyTag::TSum) {
-            tgt = slot.ty.elems[0].meta; isMemo = true;
-          } else continue;
-          if (auto it = idxBySum.find(tgt); it != idxBySum.end()) {
-            adj[i].push_back(it->second);
-            if (isMemo && it->second == i) hasSelfMemo[i] = 1u;
-          }
-        }
+        for (const FieldSlot &slot : cl.fields)
+          if (auto ref = extractSumRef(slot.ty))
+            if (auto it = idxBySum.find(ref->first); it != idxBySum.end()) {
+              adj[i].push_back(it->second);
+              if (ref->second && it->second == i) hasSelfMemo[i] = 1u;
+            }
     std::sort(adj[i].begin(), adj[i].end());
     adj[i].erase(std::unique(adj[i].begin(), adj[i].end()), adj[i].end());
   }
@@ -50,62 +69,36 @@ void LlvmEmitter::ensureSumSccsComputed() {
     }
 }
 
-llvm::Function *LlvmEmitter::ensureSccPopFn() {
-  if (sccPopFn) return sccPopFn;
-  sccPopFn = createHelperFn(voidTy, {ptrTy, i64Ty}, "__idris_release_scc_pop", false, true);
-  sccPopFn->setCallingConv(llvm::CallingConv::Tail);
-  auto savedIp = builder.saveIP();
-  builder.SetInsertPoint(mkBB("entry", sccPopFn));
-  llvm::Value *itemPtr = builder.CreateInBoundsGEP(
-      i8Ty, builder.CreateCall(declRt("idris_rt_frame_top", ptrTy, {}), {}),
-      {llvm::ConstantInt::getSigned(i64Ty, -16)});
-  llvm::Value *curCell = loadAt(ptrTy, itemPtr, 0u), *curStep = loadAt(ptrTy, itemPtr, 8u);
-  builder.CreateCall(declRt("idris_rt_frame_pop", voidTy, {i64Ty}), {ci64(16u)});
-  llvm::Value *rem = builder.CreateSub(sccPopFn->getArg(1), ci64(1u), "", false, true);
-  auto *tc = builder.CreateCall(llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false), curStep, {curCell, rem});
-  tc->setCallingConv(llvm::CallingConv::Tail);
-  tc->setTailCallKind(llvm::CallInst::TCK_MustTail);
-  builder.CreateRetVoid();
-  builder.restoreIP(savedIp);
-  return sccPopFn;
-}
-
 llvm::Function *LlvmEmitter::ensureSumSccStepHelper(uint32_t sid) {
   if (auto it = sumSccStepHelpers.find(sid); it != sumSccStepHelpers.end()) return it->second;
   llvm::Function *stepFn = createHelperFn(voidTy, {ptrTy, i64Ty}, "__idris_release_step_" + std::to_string(sid), false, true);
   stepFn->setCallingConv(llvm::CallingConv::Tail);
   sumSccStepHelpers.emplace(sid, stepFn);
 
-  auto savedIp = builder.saveIP();
-  llvm::FunctionType *stepTy = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
-  llvm::BasicBlock *entryBB = mkBB("entry", stepFn), *defBB = mkBB("def", stepFn),
-                   *popOrRetBB = mkBB("pop.ret", stepFn), *retBB = mkBB("ret", stepFn), *popBB = mkBB("pop", stepFn);
-  builder.SetInsertPoint(popOrRetBB);
-  llvm::PHINode *popPushedPhi = builder.CreatePHI(i64Ty, 4, "pushed");
-  builder.CreateCondBr(builder.CreateICmpEQ(popPushedPhi, ci64(0u)), retBB, popBB);
-  builder.SetInsertPoint(retBB); builder.CreateRetVoid();
-  builder.SetInsertPoint(popBB);
-  auto *popCall = builder.CreateCall(ensureSccPopFn(), {nullPtr(), popPushedPhi});
-  popCall->setCallingConv(llvm::CallingConv::Tail); popCall->setTailCallKind(llvm::CallInst::TCK_MustTail);
-  builder.CreateRetVoid();
+  emitHelperBody(stepFn, [&] {
+    llvm::FunctionType *stepTy = llvm::FunctionType::get(voidTy, {ptrTy, i64Ty}, false);
+    llvm::BasicBlock *entryBB = builder.GetInsertBlock(), *defBB = mkBB("def", stepFn),
+                     *popOrRetBB = mkBB("pop.ret", stepFn), *retBB = mkBB("ret", stepFn), *popBB = mkBB("pop", stepFn);
+    builder.SetInsertPoint(popOrRetBB);
+    llvm::PHINode *popPushedPhi = builder.CreatePHI(i64Ty, 4, "pushed");
+    builder.CreateCondBr(builder.CreateICmpEQ(popPushedPhi, ci64(0u)), retBB, popBB);
+    builder.SetInsertPoint(retBB); builder.CreateRetVoid();
+    builder.SetInsertPoint(popBB); emitMustTailVoid(stepTy, ensureSccPopFn(*this), {nullPtr(), popPushedPhi});
 
-  llvm::Value *curCell = stepFn->getArg(0), *initPushed = stepFn->getArg(1);
-  builder.SetInsertPoint(defBB); builder.CreateCall(rtFreeToken(), {curCell});
-  popPushedPhi->addIncoming(initPushed, defBB); builder.CreateBr(popOrRetBB);
+    llvm::Value *curCell = stepFn->getArg(0), *initPushed = stepFn->getArg(1);
+    builder.SetInsertPoint(defBB); builder.CreateCall(rtFreeToken(), {curCell});
+    popPushedPhi->addIncoming(initPushed, defBB); builder.CreateBr(popOrRetBB);
 
-  auto emitTailJump = [&](llvm::Value *fnPtr, llvm::Value *cell, llvm::Value *pushed) {
-    auto *tc = builder.CreateCall(stepTy, fnPtr, {cell, pushed});
-    tc->setCallingConv(llvm::CallingConv::Tail); tc->setTailCallKind(llvm::CallInst::TCK_MustTail);
-    builder.CreateRetVoid();
-  };
-  builder.SetInsertPoint(entryBB);
-  const SumLayoutInfo *si = layouts.findSum(sid);
-  if (!si) { builder.CreateBr(defBB); } else {
+    builder.SetInsertPoint(entryBB);
+    const SumLayoutInfo *si = layouts.findSum(sid);
+    if (!si) { builder.CreateBr(defBB); return; }
+
     const uint32_t myGroup = sumSccGroup.at(sid);
-    auto inMyScc = [&](uint32_t targetSid) { auto it = sumSccGroup.find(targetSid); return it != sumSccGroup.end() && it->second == myGroup; };
     auto isSccField = [&](const Ty &ty) -> bool {
-      return ty.tag == TyTag::TSum ? inMyScc(ty.meta)
-             : (ty.tag == TyTag::TMemo && !ty.elems.empty() && ty.elems[0].tag == TyTag::TSum && inMyScc(ty.elems[0].meta));
+      auto ref = extractSumRef(ty);
+      if (!ref) return false;
+      auto it = sumSccGroup.find(ref->first);
+      return it != sumSccGroup.end() && it->second == myGroup;
     };
     bool needsMultiSlots = false;
     for (const CtorLayout &cl : si->ctors) if (!cl.isAtom) {
@@ -118,6 +111,14 @@ llvm::Function *LlvmEmitter::ensureSumSccStepHelper(uint32_t sid) {
                      *pushedSlot = needsMultiSlots ? builder.CreateAlloca(i64Ty, nullptr, "np") : nullptr;
     auto fPush = declRt("idris_rt_frame_push", ptrTy, {i64Ty});
 
+    auto tailOrPop = [&](llvm::Value *cond, llvm::Value *fnPtr, llvm::Value *cell, llvm::Value *pushed) {
+      llvm::BasicBlock *goBB = mkBB("scc.go", stepFn);
+      popPushedPhi->addIncoming(pushed, builder.GetInsertBlock());
+      builder.CreateCondBr(cond, goBB, popOrRetBB);
+      builder.SetInsertPoint(goBB);
+      emitMustTailVoid(stepTy, fnPtr, {cell, pushed});
+    };
+
     emitSumCtorFieldSwitch(stepFn, curCell, *si, "c", defBB, [&](const CtorLayout &cl) {
       llvm::SmallVector<std::pair<const FieldSlot *, llvm::Value *>, 4> sccFields;
       forEachManagedField(curCell, cl, [&](const FieldSlot &slot, llvm::Value *fVal) {
@@ -129,14 +130,9 @@ llvm::Function *LlvmEmitter::ensureSumSccStepHelper(uint32_t sid) {
       }
       if (sccFields.size() == 1u && sccFields[0].first->ty.tag == TyTag::TSum) {
         const uint32_t childSid = sccFields[0].first->ty.meta; llvm::Value *fVal = sccFields[0].second;
-        const SumLayoutInfo *chSi = layouts.findSum(childSid);
-        llvm::Value *dying = (chSi && chSi->kind == SumLayoutKind::Niched)
-                                 ? emitIfValue(emitIsHeapCell(fVal, *chSi), llvm::ConstantInt::getFalse(ctx), "sh", [&] { return emitLastCellFast(fVal); })
-                                 : emitLastCellFast(fVal);
+        llvm::Value *dying = emitIsDyingSum(fVal, layouts.findSum(childSid));
         emitFreeSized(curCell, cl.totalBytes);
-        llvm::BasicBlock *goBB = mkBB("scc.go", stepFn); popPushedPhi->addIncoming(initPushed, builder.GetInsertBlock());
-        builder.CreateCondBr(dying, goBB, popOrRetBB); builder.SetInsertPoint(goBB);
-        emitTailJump(ensureSumSccStepHelper(childSid), fVal, initPushed); return;
+        tailOrPop(dying, ensureSumSccStepHelper(childSid), fVal, initPushed); return;
       }
       builder.CreateStore(nullPtr(), nextCellSlot); builder.CreateStore(nullPtr(), nextStepSlot); builder.CreateStore(initPushed, pushedSlot);
       auto enqueue = [&](llvm::Value *val, uint32_t childSid, bool mayHavePrev) {
@@ -161,25 +157,22 @@ llvm::Function *LlvmEmitter::ensureSumSccStepHelper(uint32_t sid) {
         const uint32_t elSid = slot.ty.elems[0].meta;
         emitIfTrue(emitLastMaybeCellFast(fVal), "scc.memo", [&] {
           llvm::Value *stPtr = gep8(fVal, 4u);
-          llvm::BasicBlock *cachedBB = mkBB("scc.mc", stepFn), *otherBB = mkBB("scc.mo", stepFn), *contBB = mkBB("scc.mk", stepFn);
-          builder.CreateCondBr(builder.CreateICmpEQ(builder.CreateLoad(i32Ty, stPtr), ci32(2u)), cachedBB, otherBB);
-          builder.SetInsertPoint(cachedBB); builder.CreateStore(ci32(3u), stPtr);
-          llvm::Value *rv = loadAt(lowerTy(slot.ty.elems[0]), fVal, memoPayloadOffset());
-          if (opts.checkedRuntime) builder.CreateCall(ensureMemoUntrackFn(), {fVal});
-          builder.CreateCall(rtFreeToken(), {fVal}); enqueue(rv, elSid, i > 0u); builder.CreateBr(contBB);
-          builder.SetInsertPoint(otherBB);
-          builder.CreateCall(llvm::FunctionType::get(voidTy, {ptrTy}, false), loadAt(ptrTy, fVal, 16u), {fVal});
-          builder.CreateBr(contBB); builder.SetInsertPoint(contBB);
+          emitIfElse(
+              builder.CreateICmpEQ(builder.CreateLoad(i32Ty, stPtr), ci32(2u)), "scc.m",
+              [&] {
+                builder.CreateStore(ci32(3u), stPtr);
+                llvm::Value *rv = loadAt(lowerTy(slot.ty.elems[0]), fVal, memoPayloadOffset());
+                if (opts.checkedRuntime) builder.CreateCall(ensureMemoUntrackFn(), {fVal});
+                builder.CreateCall(rtFreeToken(), {fVal}); enqueue(rv, elSid, i > 0u);
+              },
+              [&] { emitCallMemoDrop(fVal); });
         });
       }
       emitFreeSized(curCell, cl.totalBytes);
       llvm::Value *nc = builder.CreateLoad(ptrTy, nextCellSlot), *np = builder.CreateLoad(i64Ty, pushedSlot);
-      llvm::BasicBlock *goBB = mkBB("scc.go", stepFn); popPushedPhi->addIncoming(np, builder.GetInsertBlock());
-      builder.CreateCondBr(builder.CreateICmpNE(nc, nullPtr()), goBB, popOrRetBB); builder.SetInsertPoint(goBB);
-      emitTailJump(builder.CreateLoad(ptrTy, nextStepSlot), nc, np);
+      tailOrPop(builder.CreateICmpNE(nc, nullPtr()), builder.CreateLoad(ptrTy, nextStepSlot), nc, np);
     });
-  }
-  builder.restoreIP(savedIp);
+  });
   return stepFn;
 }
 

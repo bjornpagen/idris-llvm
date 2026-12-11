@@ -57,7 +57,7 @@ Result<std::string> MetalKernelEmitter::emitAluExpr(const UOpNode &n) {
 
 std::string MetalKernelEmitter::indexExpr(UOpId arrId, std::span<const UOpId> idxs) const {
   if (arrId < views.size() && views[arrId]) {
-    const ArrayViewInfo &vi = *views[arrId];
+    const gpu::ArrayViewInfo &vi = *views[arrId];
     std::string off = nameOf(vi.offset);
     for (size_t k = 0; k < idxs.size() && k < vi.strides.size(); ++k) off += " + (" + nameOf(idxs[k]) + " * " + nameOf(vi.strides[k]) + ")";
     return nameOf(vi.base) + "[" + off + "]";
@@ -83,47 +83,25 @@ bool MetalKernelEmitter::emitPureNode(const UOpNode &n, uint32_t indent) {
     return bindDecl(formatConstLit(n.arg.constVal, n.ty));
   case Op::Alu: {
     auto expr = emitAluExpr(n);
-    if (!expr) { error = expr.error(); return false; }
-    return bindDecl(*expr);
+    return expr ? bindDecl(*expr) : fail(expr.error());
   }
   case Op::Cast: {
-    if (n.src.empty()) { error = "cast missing operand"; return false; }
+    if (n.src.empty()) return fail("cast missing operand");
     const UOpNode *sNd = fg.findNode(n.src[0]);
     const bool bit = static_cast<CastOp>(n.arg.sub) == CastOp::Bitcast && sNd && mslTyInfo(sNd->ty).bitWidth == info.bitWidth;
     return bindDecl(std::string(bit ? "as_type<" : "static_cast<") + std::string(info.name) + ">(" + nameOf(n.src[0]) + ")");
   }
   case Op::Where:
-    if (n.src.size() != 3u) { error = "where expects 3 operands"; return false; }
-    return bindDecl("select(" + nameOf(n.src[2]) + ", " + nameOf(n.src[1]) + ", " + nameOf(n.src[0]) + ")");
-  case Op::ArrayView: {
-    const uint32_t rk = n.arg.a;
-    if (n.src.size() < 2u + static_cast<size_t>(rk) * 2u) { error = "array_view operand mismatch"; return false; }
-    ArrayViewInfo vi{n.src[0], n.src[1], {}};
-    for (uint32_t k = 0; k < rk; ++k) vi.strides.push_back(n.src[2u + rk + k]);
-    if (n.nodeId < views.size()) views[n.nodeId] = std::move(vi);
-    bindVar(n.nodeId, nameOf(n.src[0]));
-    return true;
-  }
+    return n.src.size() == 3u
+               ? bindDecl("select(" + nameOf(n.src[2]) + ", " + nameOf(n.src[1]) + ", " + nameOf(n.src[0]) + ")")
+               : fail("where expects 3 operands");
+  case Op::ArrayView: return recordArrayView(n, n.src.empty() ? std::string() : nameOf(n.src[0]));
   case Op::ArrayIndex:
-    if (n.src.size() < 2u) { error = "array_index missing operands"; return false; }
-    return bindDecl(indexExpr(n.src[0], std::span<const UOpId>(n.src.data() + 1, n.src.size() - 1u)));
-  default: error = "unsupported pure op in Metal kernel: " + std::string(opName(n.op)); return false;
+    return n.src.size() >= 2u
+               ? bindDecl(indexExpr(n.src[0], std::span<const UOpId>(n.src.data() + 1, n.src.size() - 1u)))
+               : fail("array_index missing operands");
+  default: return fail("unsupported pure op in Metal kernel: " + std::string(opName(n.op)));
   }
-}
-
-bool MetalKernelEmitter::flushReadyPures(RegionId rgnId, uint32_t indent) {
-  for (bool progress = true; progress;) {
-    progress = false;
-    for (const UOpNode &n : fg.nodes) {
-      if (n.home != rgnId || opRole(n.op) != OpRole::RolePure) continue;
-      if ((n.nodeId < emitted.size() && emitted[n.nodeId]) || (n.nodeId < anchored.size() && anchored[n.nodeId])) continue;
-      if (std::all_of(n.src.begin(), n.src.end(), [&](UOpId s) { return s < emitted.size() && emitted[s]; })) {
-        if (!emitPureNode(n, indent)) return false;
-        progress = true;
-      }
-    }
-  }
-  return true;
 }
 
 } // namespace idr::mtl

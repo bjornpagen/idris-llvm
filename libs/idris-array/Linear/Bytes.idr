@@ -20,6 +20,8 @@ import Array
 import Data.Buffer
 import Data.Nat
 import Linear.Notation
+import System.File
+import System.File.Buffer
 
 %default total
 
@@ -48,6 +50,95 @@ bufferBytes : Buffer -> (n : Nat) -> IO (Array [<n] Bits8)
 bufferBytes buf n = tabulateIO [<n] (byteOf buf)
 
 ------------------------------------------------------------------------------
+-- Immutable UTF-8 source bytes
+------------------------------------------------------------------------------
+
+||| Immutable source bytes paired with their read-only backing `Buffer`: pure
+||| scanning reads `bytes` via `index1`, and UTF-8 slices materialize in
+||| O(sliceLen) via `Data.Buffer.getString` without `List Char`.
+public export
+record SourceBytes where
+  constructor MkSourceBytes
+  len   : Nat
+  bytes : Vector len Bits8
+  buf   : Buffer
+
+||| Convert a `String`'s UTF-8 bytes once into `SourceBytes`.
+export
+stringBytes : HasIO io => String -> io SourceBytes
+stringBytes str = do
+  let nInt = stringByteLength str
+  let n : Nat = if nInt > 0 then cast nInt else 0
+  buf <- case !(newBuffer nInt) of
+           Just b  => do setString b 0 str; pure b
+           Nothing => emptyBuffer
+  arr <- liftIO (bufferBytes buf n)
+  pure (MkSourceBytes n arr buf)
+
+||| Read a file's raw bytes directly from disk into `SourceBytes`, avoiding
+||| intermediate `String` / `List Char` conversion.
+export
+fileBytes : HasIO io => String -> io (Either FileError SourceBytes)
+fileBytes path = do
+  Right fh <- openFile path Read
+    | Left err => pure (Left err)
+  Right sz <- fileSize fh
+    | Left err => do closeFile fh; pure (Left err)
+  let cap = if sz > 0 then sz else 0
+  Just buf <- newBuffer cap
+    | Nothing => do closeFile fh; pure (Left FileReadError)
+  res <- if cap == 0
+           then pure {f = io} (Right {a = FileError} (the Int 0))
+           else readBufferData {io} fh buf 0 cap
+  closeFile fh
+  case res of
+    Left err => pure (Left err)
+    Right got => do
+      let n : Nat = if got > 0 then cast got else 0
+      arr <- liftIO (bufferBytes buf n)
+      pure (Right (MkSourceBytes n arr buf))
+
+||| Materialize the UTF-8 byte slice `[off, off + len)` from `SourceBytes`.
+export
+sliceString : HasIO io => SourceBytes -> (off, len : Int) -> io String
+sliceString sb off len =
+  if len <= 0 then pure "" else getString sb.buf off len
+
+||| Pure view of a `String`'s UTF-8 bytes: allocates one private immutable
+||| `Buffer` and `Vector`, never mutated after return.
+export
+utf8Bytes : String -> SourceBytes
+utf8Bytes str = unsafePerformIO (stringBytes str)
+
+||| Pure UTF-8 slice `[off, off + len)` from immutable `SourceBytes`.
+export
+sliceUtf8 : SourceBytes -> (off, len : Int) -> String
+sliceUtf8 sb off len =
+  if len <= 0 then "" else unsafePerformIO (getString sb.buf off len)
+
+writeBytesLoop : Buffer -> Vector n Bits8 -> (i, left : Nat) -> (0 _ : i + left = n) -> IO ()
+writeBytesLoop _ _ _ Z _ = pure ()
+writeBytesLoop buf v i (S left) prf = do
+  let 0 next = trans (plusSuccRightSucc i left) prf
+  setBits8 buf (cast i) (index1 v (natToFinLT i {prf = replace {p = LTE (S i)} next (lteAddRight (S i))}))
+  writeBytesLoop buf v (S i) left next
+
+packBytesIO : Vector n Bits8 -> Extents [<n] -> IO String
+packBytesIO v [<Z] = pure ""
+packBytesIO v [<S m] = do
+  let nInt : Int = cast (S m)
+  Just buf <- newBuffer nInt
+    | Nothing => pure ""
+  writeBytesLoop buf v 0 (S m) Refl
+  getString buf 0 nInt
+
+||| Materialize a `Vector n Bits8` of well-formed UTF-8 bytes into a `String`
+||| in one `Buffer` copy without `List Char`.
+export
+bytesToString : Vector n Bits8 -> String
+bytesToString v = unsafePerformIO (packBytesIO v (shape v))
+
+------------------------------------------------------------------------------
 -- Views
 ------------------------------------------------------------------------------
 
@@ -69,7 +160,7 @@ collect : (1 _ : Bytes r n) -> (s, k : Nat) -> (0 _ : LTE (s + k) n) -> List Bit
 collect bytes s Z _ acc = acc # bytes
 collect bytes s (S k) fits acc =
   let 0 last = replace {p = \m => LTE m n} (sym (plusSuccRightSucc s k)) fits in
-  let b # bytes = Frozen.read bytes [<natToFinLT (s + k) {prf = last}] in
+  let b # bytes = Frozen.read1 bytes (natToFinLT (s + k) {prf = last}) in
   collect bytes s k (lteSuccLeft last) (b :: acc)
 
 ||| A span's bytes, copied out of the handle, for a value that must outlive

@@ -112,10 +112,8 @@ struct Piped {
 // Bugs of the compiler's or the runtime's, found as the program runs: the
 // stack reaching a guard, which every frame was sized not to; in the checked
 // runtime, cells live when main returns, a count operation on a cell that
-// died, a cell freed by a claim that another reference still holds, and a
-// call that held more bytes it no longer needs than the bound
-// the compiler computed for its function; the allocator's own fatal error; a
-// library's hardening check.
+// died, and a cell freed by a claim that another reference still holds; the
+// allocator's own fatal error; a library's hardening check.
 struct StackExhausted {
   static constexpr idr::endings::SignalEnding kind = idr::endings::SignalEnding::StackExhausted;
 };
@@ -129,13 +127,6 @@ struct CountOfDeadCell {
 struct ClaimedCellReferenced {
   static constexpr idr::endings::SignalEnding kind =
       idr::endings::SignalEnding::ClaimedCellReferenced;
-};
-struct FrameBoundExceeded {
-  static constexpr idr::endings::SignalEnding kind =
-      idr::endings::SignalEnding::FrameBoundExceeded;
-  const idris_rt_text *function;
-  uint64_t held;
-  uint64_t bound;
 };
 struct AllocatorFailed {
   static constexpr idr::endings::SignalEnding kind = idr::endings::SignalEnding::AllocatorFailed;

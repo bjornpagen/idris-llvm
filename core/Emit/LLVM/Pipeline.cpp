@@ -38,6 +38,7 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 
@@ -73,6 +74,17 @@ public:
   std::unordered_map<std::string, uint64_t> frameByFn;
   uint64_t maxFrame = 0;
 };
+
+template <class T>
+std::optional<T> takeOrConsume(llvm::Expected<T> &&e) {
+  if (e) return std::move(*e);
+  llvm::consumeError(e.takeError());
+  return std::nullopt;
+}
+
+bool inList(llvm::StringRef s, std::initializer_list<llvm::StringRef> xs) {
+  return std::find(xs.begin(), xs.end(), s) != xs.end();
+}
 
 Result<void> verifyLlvmModule(const llvm::Module &m, const char *stage) {
   std::string msg; llvm::raw_string_ostream os(msg);
@@ -116,14 +128,12 @@ uint64_t computeMaxStackBytes(const llvm::Module &llvmMod,
   std::vector<std::vector<std::pair<size_t, bool>>> edges(n);
   for (size_t i = 0; i < n; ++i) {
     if (auto it = frames.find(fns[i]->getName().str()); it != frames.end()) selfFrame[i] = it->second;
-    for (const llvm::Instruction &inst : llvm::instructions(*fns[i])) {
-      const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
-      if (!call || !call->getCalledFunction()) continue;
-      if (auto cit = fnIndex.find(call->getCalledFunction()); cit != fnIndex.end()) {
-        const auto *ci = llvm::dyn_cast<llvm::CallInst>(call);
-        edges[i].push_back({cit->second, ci && ci->isMustTailCall()});
-      }
-    }
+    for (const llvm::Instruction &inst : llvm::instructions(*fns[i]))
+      if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst); call && call->getCalledFunction())
+        if (auto cit = fnIndex.find(call->getCalledFunction()); cit != fnIndex.end()) {
+          const auto *ci = llvm::dyn_cast<llvm::CallInst>(call);
+          edges[i].push_back({cit->second, ci && ci->isMustTailCall()});
+        }
   }
   bool hasNonTailCycle = hasFrameStackCycle;
   if (!hasNonTailCycle && n > 0) {
@@ -133,8 +143,7 @@ uint64_t computeMaxStackBytes(const llvm::Module &llvmMod,
       if (color[start] != 0u) continue;
       color[start] = 1u; dfs.push_back({start, 0u});
       while (!dfs.empty() && !hasNonTailCycle) {
-        auto &[u, ei] = dfs.back();
-        if (ei < edges[u].size()) {
+        if (auto &[u, ei] = dfs.back(); ei < edges[u].size()) {
           const auto [callee, isMustTail] = edges[u][ei++];
           if (isMustTail) continue;
           if (color[callee] == 1u) { hasNonTailCycle = true; break; }
@@ -154,62 +163,52 @@ uint64_t computeMaxStackBytes(const llvm::Module &llvmMod,
         }
     if (!changed) break;
   }
-  uint64_t worst = 0;
-  for (uint64_t d : depth) worst = std::max(worst, d);
-  return worst + redZoneBytes;
+  return (depth.empty() ? 0ULL : *std::max_element(depth.begin(), depth.end())) + redZoneBytes;
 }
 
-bool stripInlineIncompatibleAttrs(llvm::Function &fn) {
+void stripInlineIncompatibleAttrs(llvm::Function &fn) {
   for (auto a : {llvm::Attribute::NoInline, llvm::Attribute::OptimizeNone, llvm::Attribute::StackProtect,
                  llvm::Attribute::StackProtectReq, llvm::Attribute::StackProtectStrong}) fn.removeFnAttr(a);
   for (const char *s : {"target-cpu", "target-features", "probe-stack", "stack-protector-buffer-size"}) fn.removeFnAttr(s);
-  fn.addFnAttr(llvm::Attribute::AlwaysInline); return true;
+  fn.addFnAttr(llvm::Attribute::AlwaysInline);
 }
 
 bool linkRuntimeBitcode(llvm::Module &dst, const std::string &archivePath, bool postO3, bool checkedRuntime) {
-  if (archivePath.empty()) return false;
-  if (postO3 && checkedRuntime) return false;
+  if (archivePath.empty() || (postO3 && checkedRuntime)) return false;
   auto bufOrErr = llvm::MemoryBuffer::getFile(archivePath);
   if (!bufOrErr) return false;
-  auto archOrErr = llvm::object::Archive::create((*bufOrErr)->getMemBufferRef());
-  if (!archOrErr) { llvm::consumeError(archOrErr.takeError()); return false; }
+  auto arch = takeOrConsume(llvm::object::Archive::create((*bufOrErr)->getMemBufferRef()));
+  if (!arch) return false;
 
   const llvm::Triple dstTriple(dst.getTargetTriple());
-  auto wantMember = [&](llvm::StringRef name) -> bool {
-    if (postO3) return name == "Counting.cpp.o" || name == "Cells.cpp.o";
-    return name == "Arithmetic.cpp.o" || name == "Bitwise.cpp.o" || name == "Compare.cpp.o" ||
-           name == "Conversions.cpp.o" || name == "Words.cpp.o" || name == "Counting.cpp.o" ||
-           name == "Frames.cpp.o";
+  auto wantMember = [&](llvm::StringRef name) {
+    return postO3 ? inList(name, {"Counting.cpp.o", "Cells.cpp.o"})
+                  : inList(name, {"Arithmetic.cpp.o", "Bitwise.cpp.o", "Compare.cpp.o", "Conversions.cpp.o",
+                                  "Words.cpp.o", "Counting.cpp.o", "Frames.cpp.o", "Scalars.cpp.o"});
   };
-  auto isEligibleFn = [&](llvm::StringRef member, const llvm::Function &fn) -> bool {
+  auto isEligibleFn = [&](llvm::StringRef member, const llvm::Function &fn) {
     llvm::StringRef n = fn.getName();
-    if (postO3) {
-      if (member == "Counting.cpp.o")
-        return n == "idris_rt_free_token" || n == "idris_rt_free_maybe_token" || n == "idris_rt_free_sized";
-      if (member == "Cells.cpp.o") return n == "idris_rt_cell" || n == "idris_rt_free_cell_sized";
-      return false;
-    }
-    if (member == "Frames.cpp.o")
-      return n == "idris_rt_frame_push" || n == "idris_rt_frame_top" || n == "idris_rt_frame_pop";
+    if (postO3)
+      return member == "Counting.cpp.o"
+                 ? inList(n, {"idris_rt_free_token", "idris_rt_free_maybe_token", "idris_rt_free_sized"})
+                 : (member == "Cells.cpp.o" && inList(n, {"idris_rt_cell", "idris_rt_free_cell_sized"}));
+    if (member == "Frames.cpp.o") return inList(n, {"idris_rt_frame_push", "idris_rt_frame_top", "idris_rt_frame_pop"});
     if (member == "Counting.cpp.o") return n.starts_with("idris_rt_") && !n.starts_with("idris_rt_free_");
     return n.starts_with("idris_rt_") && fn.hasFnAttribute(llvm::Attribute::AlwaysInline);
   };
-  auto dstUsesAny = [&](llvm::StringRef member, const llvm::Module &rtMod) -> bool {
-    for (const llvm::Function &f : rtMod) {
-      if (f.isDeclaration() || !isEligibleFn(member, f)) continue;
-      if (llvm::Function *df = dst.getFunction(f.getName()); df && df->isDeclaration() && !df->use_empty())
-        return true;
-    }
+  auto dstUsesAny = [&](llvm::StringRef member, const llvm::Module &rtMod) {
+    for (const llvm::Function &f : rtMod)
+      if (!f.isDeclaration() && isEligibleFn(member, f))
+        if (llvm::Function *df = dst.getFunction(f.getName()); df && df->isDeclaration() && !df->use_empty()) return true;
     return false;
   };
 
   std::vector<std::pair<llvm::StringRef, llvm::MemoryBufferRef>> members;
   llvm::Error err = llvm::Error::success();
-  for (const auto &child : (*archOrErr)->children(err)) {
-    auto nameOrErr = child.getName(); if (!nameOrErr) { llvm::consumeError(nameOrErr.takeError()); continue; }
-    if (!wantMember(*nameOrErr)) continue;
-    auto objBufOrErr = child.getMemoryBufferRef(); if (!objBufOrErr) { llvm::consumeError(objBufOrErr.takeError()); continue; }
-    members.emplace_back(*nameOrErr, *objBufOrErr);
+  for (const auto &child : (*arch)->children(err)) {
+    auto name = takeOrConsume(child.getName());
+    if (!name || !wantMember(*name)) continue;
+    if (auto objBuf = takeOrConsume(child.getMemoryBufferRef())) members.emplace_back(*name, *objBuf);
   }
   llvm::consumeError(std::move(err));
   // Post-O3: link Counting.cpp.o before Cells.cpp.o so dst declares and uses
@@ -219,34 +218,27 @@ bool linkRuntimeBitcode(llvm::Module &dst, const std::string &archivePath, bool 
 
   bool linkedAny = false;
   for (const auto &[memberName, objBuf] : members) {
-    auto objOrErr = llvm::object::ObjectFile::createObjectFile(objBuf); if (!objOrErr) { llvm::consumeError(objOrErr.takeError()); continue; }
+    auto obj = takeOrConsume(llvm::object::ObjectFile::createObjectFile(objBuf));
+    if (!obj) continue;
     llvm::StringRef bcBytes;
-    for (const auto &sec : (*objOrErr)->sections()) {
-      auto secName = sec.getName(); if (!secName) { llvm::consumeError(secName.takeError()); continue; }
-      if (*secName == "__bitcode" || *secName == ".llvmbc") {
-        if (auto c = sec.getContents()) { bcBytes = *c; break; } else llvm::consumeError(c.takeError());
-      }
-    }
+    for (const auto &sec : (*obj)->sections())
+      if (auto sn = takeOrConsume(sec.getName()); sn && (*sn == "__bitcode" || *sn == ".llvmbc"))
+        if (auto c = takeOrConsume(sec.getContents())) { bcBytes = *c; break; }
     if (bcBytes.empty()) continue;
-    auto rtModOrErr = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bcBytes, memberName), dst.getContext());
-    if (!rtModOrErr) { llvm::consumeError(rtModOrErr.takeError()); continue; }
-    std::unique_ptr<llvm::Module> rtMod = std::move(*rtModOrErr);
+    auto rtModOpt = takeOrConsume(llvm::parseBitcodeFile(llvm::MemoryBufferRef(bcBytes, memberName), dst.getContext()));
+    if (!rtModOpt) continue;
+    std::unique_ptr<llvm::Module> rtMod = std::move(*rtModOpt);
     llvm::Triple rtTriple(rtMod->getTargetTriple());
     if (rtTriple.getArch() != dstTriple.getArch() || rtTriple.getOS() != dstTriple.getOS()) continue;
     llvm::StripDebugInfo(*rtMod);
-    if (auto *u = rtMod->getNamedGlobal("llvm.used")) u->eraseFromParent();
-    if (auto *u = rtMod->getNamedGlobal("llvm.compiler.used")) u->eraseFromParent();
+    for (const char *uName : {"llvm.used", "llvm.compiler.used"})
+      if (auto *u = rtMod->getNamedGlobal(uName)) u->eraseFromParent();
     rtMod->setTargetTriple(dst.getTargetTriple()); rtMod->setDataLayout(dst.getDataLayout());
     if (!dstUsesAny(memberName, *rtMod)) continue;
+
     const bool isWholeMember = (!postO3 && memberName == "Frames.cpp.o");
     std::vector<std::string> linkedNames;
-    if (isWholeMember) {
-      for (llvm::Function &f : *rtMod) {
-        if (f.isDeclaration()) continue;
-        if (isEligibleFn(memberName, f)) { stripInlineIncompatibleAttrs(f); linkedNames.push_back(f.getName().str()); }
-        else { f.removeFnAttr("target-cpu"); f.removeFnAttr("target-features"); }
-      }
-    } else {
+    if (!isWholeMember) {
       while (!rtMod->aliases().empty()) {
         llvm::GlobalAlias &ga = *rtMod->aliases().begin(); ga.replaceAllUsesWith(ga.getAliasee()); ga.eraseFromParent();
       }
@@ -256,19 +248,23 @@ bool linkRuntimeBitcode(llvm::Module &dst, const std::string &archivePath, bool 
         if (gv.isConstant() && (gv.hasLocalLinkage() || gv.getName().starts_with(".str"))) gv.setLinkage(llvm::GlobalValue::PrivateLinkage);
         else { gv.setInitializer(nullptr); gv.setLinkage(llvm::GlobalValue::ExternalLinkage); gv.setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::None); }
       }
-      for (llvm::Function &f : *rtMod) {
-        if (f.isDeclaration()) continue;
-        f.setComdat(nullptr);
-        if (isEligibleFn(memberName, f)) {
-          f.setLinkage(llvm::GlobalValue::AvailableExternallyLinkage); f.setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
-          stripInlineIncompatibleAttrs(f); linkedNames.push_back(f.getName().str());
-        } else {
-          f.deleteBody(); f.setLinkage(llvm::GlobalValue::ExternalLinkage); f.setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::None);
-        }
+    }
+    for (llvm::Function &f : *rtMod) {
+      if (f.isDeclaration()) continue;
+      if (!isWholeMember) f.setComdat(nullptr);
+      if (isEligibleFn(memberName, f)) {
+        if (!isWholeMember) { f.setLinkage(llvm::GlobalValue::AvailableExternallyLinkage); f.setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass); }
+        stripInlineIncompatibleAttrs(f); linkedNames.push_back(f.getName().str());
+      } else if (isWholeMember) {
+        f.removeFnAttr("target-cpu"); f.removeFnAttr("target-features");
+      } else {
+        f.deleteBody(); f.setLinkage(llvm::GlobalValue::ExternalLinkage); f.setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::None);
       }
     }
     if (llvm::Linker::linkModules(dst, std::move(rtMod))) continue;
-    if (isWholeMember) for (const std::string &fnName : linkedNames) if (llvm::Function *f = dst.getFunction(fnName)) f->setLinkage(llvm::GlobalValue::InternalLinkage);
+    if (isWholeMember)
+      for (const std::string &fnName : linkedNames)
+        if (llvm::Function *f = dst.getFunction(fnName)) f->setLinkage(llvm::GlobalValue::InternalLinkage);
     linkedAny = true;
   }
   return linkedAny;
@@ -284,11 +280,10 @@ Result<LlvmEmitResult> emitLLVM(const UIRModule &mod, const LayoutTable &layouts
   ctx.setDiagnosticHandler(std::move(stackHandler));
 
   llvm::Module llvmMod(opts.programName.empty() ? "idris_module" : opts.programName, ctx);
-  std::string tripleStr = resolveTripleStr(opts, true);
+  std::string tripleStr = resolveTripleStr(opts, true), targetErr;
   llvm::Triple triple(tripleStr);
   llvmMod.setTargetTriple(triple);
 
-  std::string targetErr;
   auto tm = makeTargetMachine(triple, opts.emitNvptxIr ? std::string_view("sm_86") : opts.target.cpu,
                               opts.emitNvptxIr ? std::string_view("+ptx80") : opts.target.features,
                               opts.optimize, !opts.target.isDarwin && !opts.emitNvptxIr, targetErr);
@@ -323,9 +318,7 @@ Result<LlvmEmitResult> emitLLVM(const UIRModule &mod, const LayoutTable &layouts
   }
 
   LlvmEmitResult out;
-  if (opts.emitIr) {
-    llvm::raw_string_ostream irOs(out.llvmIr); llvmMod.print(irOs, nullptr);
-  }
+  if (opts.emitIr) { llvm::raw_string_ostream irOs(out.llvmIr); llvmMod.print(irOs, nullptr); }
   if (opts.emitAsm) {
     std::unique_ptr<llvm::Module> asmMod = opts.emitObject ? llvm::CloneModule(llvmMod) : nullptr;
     auto buf = emitCodeBuffer(*tm, asmMod ? *asmMod : llvmMod, llvm::CodeGenFileType::AssemblyFile, tripleStr);
@@ -339,10 +332,9 @@ Result<LlvmEmitResult> emitLLVM(const UIRModule &mod, const LayoutTable &layouts
     if (!buf->empty()) std::memcpy(out.objectBytes.data(), buf->data(), buf->size());
   }
 
-  bool hasFrameStackCycle = false;
-  for (const FnGraph &fg : mod.fns)
-    for (const UOpNode &nd : fg.nodes)
-      if ((nd.flags & NF_FRAME_STACK) != 0u) { hasFrameStackCycle = true; break; }
+  const bool hasFrameStackCycle = std::any_of(mod.fns.begin(), mod.fns.end(), [](const FnGraph &fg) {
+    return std::any_of(fg.nodes.begin(), fg.nodes.end(), [](const UOpNode &nd) { return (nd.flags & NF_FRAME_STACK) != 0u; });
+  });
   out.maxFrameBytes = stackHandlerPtr->maxFrame;
   out.maxStackBytes = computeMaxStackBytes(llvmMod, stackHandlerPtr->frameByFn, opts.target.redZoneBytes, hasFrameStackCycle);
   return out;
@@ -363,8 +355,7 @@ Result<void> linkExecutable(std::string_view objPath, std::string_view outExePat
   {
     llvm::LLVMContext ctx;
     llvm::Module builtMod("idris_rt_program_built", ctx);
-    builtMod.setTargetTriple(triple);
-    builtMod.setDataLayout(tm->createDataLayout());
+    builtMod.setTargetTriple(triple); builtMod.setDataLayout(tm->createDataLayout());
 
     llvm::Type *i8Ty = llvm::Type::getInt8Ty(ctx), *i64Ty = llvm::Type::getInt64Ty(ctx);
     llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(ctx);
@@ -388,8 +379,7 @@ Result<void> linkExecutable(std::string_view objPath, std::string_view outExePat
     std::error_code ec;
     llvm::raw_fd_ostream outStream(builtObjPath, ec, llvm::sys::fs::OF_None);
     if (ec) return std::unexpected("linkExecutable: cannot write " + builtObjPath + ": " + ec.message());
-    outStream.write(buf->data(), buf->size());
-    outStream.flush();
+    outStream.write(buf->data(), buf->size()); outStream.flush();
   }
 
   std::vector<std::string> args = {opts.clangPath, "--target=" + tripleStr, "-fuse-ld=lld",

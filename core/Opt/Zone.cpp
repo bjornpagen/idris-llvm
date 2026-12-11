@@ -9,10 +9,10 @@ namespace idr::rw {
 
 namespace {
 int64_t satAdd(int64_t a, int64_t b) {
-  if (a >= ZoneState::kInf || b >= ZoneState::kInf) return ZoneState::kInf;
   int64_t s = 0;
-  return (__builtin_add_overflow(a, b, &s) || s >= ZoneState::kInf) ? ZoneState::kInf : s;
+  return (a >= ZoneState::kInf || b >= ZoneState::kInf || __builtin_add_overflow(a, b, &s) || s >= ZoneState::kInf) ? ZoneState::kInf : s;
 }
+constexpr bool inBoundRange(int64_t c) { return c < ZoneState::kInf / 2 && c > -(ZoneState::kInf / 2); }
 } // namespace
 
 std::optional<size_t> ZoneState::lookup(UOpId u) const { auto it = slot.find(u); return it == slot.end() ? std::nullopt : std::optional(it->second); }
@@ -35,10 +35,10 @@ void ZoneState::addDiff(size_t u, size_t v, int64_t c) {
   }
   for (size_t i = 0; i < dim; ++i) if (at(i, i) < 0) { infeasible = true; return; }
 }
-void ZoneState::addLeConst(UOpId x, int64_t hi) { if (hi < kInf / 2 && hi > -(kInf / 2)) if (auto ix = intern(x)) addDiff(*ix, 0, hi); }
-void ZoneState::addGeConst(UOpId x, int64_t lo) { if (lo < kInf / 2 && lo > -(kInf / 2)) if (auto ix = intern(x)) addDiff(0, *ix, -lo); }
+void ZoneState::addLeConst(UOpId x, int64_t hi) { if (inBoundRange(hi)) if (auto ix = intern(x)) addDiff(*ix, 0, hi); }
+void ZoneState::addGeConst(UOpId x, int64_t lo) { if (inBoundRange(lo)) if (auto ix = intern(x)) addDiff(0, *ix, -lo); }
 void ZoneState::addEqConst(UOpId x, int64_t c) { addLeConst(x, c); addGeConst(x, c); if (c != 0) nonZero.insert(x); }
-void ZoneState::addVarDiff(UOpId x, UOpId y, int64_t c) { if (c < kInf / 2 && c > -(kInf / 2)) if (auto ix = intern(x), iy = intern(y); ix && iy) addDiff(*ix, *iy, c); }
+void ZoneState::addVarDiff(UOpId x, UOpId y, int64_t c) { if (inBoundRange(c)) if (auto ix = intern(x), iy = intern(y); ix && iy) addDiff(*ix, *iy, c); }
 void ZoneState::addAlias(UOpId x, UOpId y) {
   addVarDiff(x, y, 0); addVarDiff(y, x, 0);
   if (nonZero.contains(y)) nonZero.insert(x); if (nonZero.contains(x)) nonZero.insert(y);
@@ -46,17 +46,14 @@ void ZoneState::addAlias(UOpId x, UOpId y) {
 bool ZoneState::impliesNonZero(UOpId x) const {
   if (infeasible) return false;
   if (nonZero.contains(x)) return true;
-  if (auto ix = lookup(x)) return at(*ix, 0) <= -1 || at(0, *ix) <= -1;
-  return false;
+  auto ix = lookup(x); return ix && (at(*ix, 0) <= -1 || at(0, *ix) <= -1);
 }
 bool ZoneState::impliesInBounds(UOpId idx, UOpId len) const {
-  if (infeasible) return false;
-  auto ii = lookup(idx), il = lookup(len);
+  auto ii = infeasible ? std::nullopt : lookup(idx), il = infeasible ? std::nullopt : lookup(len);
   return ii && il && at(0, *ii) <= 0 && at(*ii, *il) <= -1;
 }
 bool ZoneState::impliesFitsByte(UOpId x) const {
-  if (infeasible) return false;
-  auto ix = lookup(x);
+  auto ix = infeasible ? std::nullopt : lookup(x);
   return ix && at(0, *ix) <= 0 && at(*ix, 0) <= 255;
 }
 bool ZoneState::impliesInRange(UOpId off, UOpId cnt, UOpId sz) const {

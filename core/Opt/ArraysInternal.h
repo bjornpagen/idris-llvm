@@ -5,16 +5,12 @@
 #define IDR_OPT_ARRAYS_INTERNAL_H
 
 #include "Arrays.h"
-
-#include <cstdint>
-#include <optional>
+#include "Opt/GraphUtil.h"
 
 namespace idr::arr {
 
-uint32_t maxNodeId(const FnGraph &fg);
-UOpId addNode(FnGraph &fg, Op op, Ty ty, RegionId home, std::vector<UOpId> src, ArgPayload arg, uint16_t flags = NF_NONE);
-RegionId freshRegionId(const FnGraph &fg);
-bool regionHasAncestor(const FnGraph &fg, RegionId cur, RegionId anc);
+using namespace idr::gu;
+
 uint32_t rangeNestingDepth(const FnGraph &fg, const UOpNode &nd);
 std::optional<int64_t> constInt64(const FnGraph &fg, UOpId id);
 bool fuseOnePullArray(FnGraph &fg, ArraysResult &res);

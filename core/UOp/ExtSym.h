@@ -11,6 +11,21 @@
 
 namespace idr {
 
+enum class BuiltinSym : uint16_t {
+  StrBytesLen = 5,
+  StrScalarBytes = 6,
+  StrFreeze = 7,
+  BigAdd = 8,
+  BigCmp = 9,
+  NatFromBig = 10,
+  BigFromIntS = 42,
+  BigFromIntU = 43,
+  BigToInt = 44,
+  BigPred = 47,
+  IoArrayLen = 108,
+  Unknown = 0xFFFFu,
+};
+
 struct ExtSym {
   uint32_t symId = 0;
   std::string_view name;

@@ -37,8 +37,15 @@ bool isMutOpOk(std::span<const Ty> tys, const Ty &valTy, size_t idxArity, size_t
 
 std::optional<std::string> verifyNodeTyping(const FnGraph &fg, const UIRModule *mod,
                                             const UOpNode &nd, std::span<const Ty> tys,
-                                            const ExtSym *extSym, ChildCheckFn checkChild,
-                                            const void *checkCtx) {
+                                            const ExtSym *extSym,
+                                            const std::unordered_map<RegionId, size_t> &rgnIdx) {
+  auto checkChild = [&](RegionId par, RegionKind rk, RegionId ch) -> std::optional<std::string> {
+    auto it = rgnIdx.find(ch);
+    if (it == rgnIdx.end()) return "missing region r" + std::to_string(ch);
+    const auto &rn = fg.regions[it->second];
+    if (rn.parent != par || rn.kind != rk) return "bad child region r" + std::to_string(ch) + " under r" + std::to_string(par);
+    return std::nullopt;
+  };
   static constexpr std::pair<Op, RegionKind> kChildRgn[] = {
       {Op::Join, RegionKind::Join},         {Op::Loop, RegionKind::Loop},
       {Op::Lambda, RegionKind::Lambda},     {Op::MemoDelay, RegionKind::Memo},
@@ -46,7 +53,7 @@ std::optional<std::string> verifyNodeTyping(const FnGraph &fg, const UIRModule *
       {Op::Reduce, RegionKind::ReduceBody}, {Op::ArrayUpdate, RegionKind::UpdateBody},
   };
   for (const auto &[o, rk] : kChildRgn) {
-    if (nd.op == o) { if (auto e = checkChild(checkCtx, nd.home, rk, nd.arg.b)) return e; break; }
+    if (nd.op == o) { if (auto e = checkChild(nd.home, rk, nd.arg.b)) return e; break; }
   }
 
   const Ty i64 = Ty::i64();
@@ -73,18 +80,18 @@ std::optional<std::string> verifyNodeTyping(const FnGraph &fg, const UIRModule *
     std::vector<const BigIntVal *> keys;
     for (const auto &arm : nd.arg.switchArms) {
       keys.push_back(&arm.key);
-      if (auto e = checkChild(checkCtx, nd.home, RegionKind::SwitchArm, arm.target)) return e;
+      if (auto e = checkChild(nd.home, RegionKind::SwitchArm, arm.target)) return e;
     }
     std::sort(keys.begin(), keys.end(), [](const BigIntVal *a, const BigIntVal *b) { return compareBig(*a, *b) < 0; });
     for (size_t i = 1; i < keys.size(); ++i) {
       if (compareBig(*keys[i - 1], *keys[i]) == 0) return "duplicate switch key " + keys[i]->toDecimal() + " at v" + std::to_string(nd.nodeId);
     }
-    return checkChild(checkCtx, nd.home, RegionKind::SwitchArm, nd.arg.b);
+    return checkChild(nd.home, RegionKind::SwitchArm, nd.arg.b);
   }
   case Op::Wait:
     if (tys.size() != 1 || tys[0].tag != TyTag::THandle) return err("wait expects handle");
-    if (auto e = checkChild(checkCtx, nd.home, RegionKind::WaitResume, nd.arg.b)) return e;
-    return checkChild(checkCtx, nd.home, RegionKind::WaitCancel, nd.arg.c);
+    if (auto e = checkChild(nd.home, RegionKind::WaitResume, nd.arg.b)) return e;
+    return checkChild(nd.home, RegionKind::WaitCancel, nd.arg.c);
   case Op::Con:
     if (nd.ty != Ty::sum(nd.arg.a)) return err("con return sum mismatch");
     if (mod) {
@@ -114,7 +121,7 @@ std::optional<std::string> verifyNodeTyping(const FnGraph &fg, const UIRModule *
   case Op::Load: return req(isMutOpOk(tys, nd.ty, 2, 1, true, true, false), "invalid load target");
   case Op::Store: return req((tys.size() == 3 || tys.size() == 2) && isMutOpOk(tys, tys.back(), 3, 2, true, true, false), "invalid store target");
   case Op::Exchange: return req((tys.size() == 3 || tys.size() == 2) && nd.ty == tys.back() && isMutOpOk(tys, tys.back(), 3, 2, false, false, true), "exchange expects (larr/ioarr, i64, a) or (ioref, a)");
-  case Op::Swap: return req(tys.size() == 3 && tys[0].tag == TyTag::TLArray && tys[0].meta == 1 && tys[1] == i64 && tys[2] == i64, "swap expects (larr, i64, i64)");
+  case Op::Swap: return req(tys.size() == 3 && ((tys[0].tag == TyTag::TLArray && tys[0].meta == 1) || tys[0].tag == TyTag::TIOArray) && tys[1] == i64 && tys[2] == i64, "swap expects (larr/ioarr, i64, i64)");
   case Op::ArrayUpdate: return req(tys.size() == 2 && tys[0].tag == TyTag::TLArray && tys[0].meta == 1 && tys[1] == i64, "array_update expects (larr, i64)");
   case Op::StrConcat: return req(nd.ty.tag == TyTag::TStr, "str_concat must return str");
   case Op::StrWrite: return req(!tys.empty() && tys[0].tag == TyTag::TBuilder && nd.ty.tag == TyTag::TBuilder, "str_write expects builder");
@@ -141,20 +148,20 @@ std::optional<std::string> verifyNodeTyping(const FnGraph &fg, const UIRModule *
     case HoleKind::Take: return req(tys.size() == 1 && tys[0].tag == TyTag::THolePtr && !tys[0].elems.empty() && nd.ty == tys[0].elems[0], "hole.take mismatch");
     }
     return std::nullopt;
-  case Op::Call: case Op::TailCall:
-    if (const FnGraph *cal = mod ? mod->findFn(nd.arg.name) : nullptr) {
-      bool ok = tys.size() == cal->params.size() && cal->retTy == (nd.op == Op::Call ? nd.ty : fg.retTy);
-      for (size_t i = 0; ok && i < tys.size(); ++i) ok = (tys[i] == cal->params[i].ty);
-      return req(ok, "call @" + nd.arg.name + " signature mismatch");
+  case Op::Call: case Op::TailCall: case Op::ExtCall: {
+    auto sigOk = [&](std::span<const FnParam> ps, const Ty &expRet, const Ty &actRet, auto &&eq) {
+      if (tys.size() != ps.size() || !eq(actRet, expRet)) return false;
+      for (size_t i = 0; i < tys.size(); ++i) if (!eq(tys[i], ps[i].ty)) return false;
+      return true;
+    };
+    if (nd.op == Op::ExtCall) {
+      return extSym ? req(sigOk(extSym->params, extSym->ret, nd.ty, extTyMatches),
+                          "ext_call @" + std::string(extSym->name) + " signature mismatch") : std::nullopt;
     }
-    return std::nullopt;
-  case Op::ExtCall:
-    if (extSym) {
-      bool ok = tys.size() == extSym->params.size() && extTyMatches(nd.ty, extSym->ret);
-      for (size_t i = 0; ok && i < tys.size(); ++i) ok = extTyMatches(tys[i], extSym->params[i].ty);
-      return req(ok, "ext_call @" + std::string(extSym->name) + " signature mismatch");
-    }
-    return std::nullopt;
+    const FnGraph *cal = mod ? mod->findFn(nd.arg.name) : nullptr;
+    return cal ? req(sigOk(cal->params, cal->retTy, nd.op == Op::Call ? nd.ty : fg.retTy, std::equal_to<Ty>{}),
+                     "call @" + nd.arg.name + " signature mismatch") : std::nullopt;
+  }
   case Op::Return: return req(tys.size() <= 1, "return expects 0 or 1 val");
   default: return std::nullopt;
   }

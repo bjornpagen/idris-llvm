@@ -77,7 +77,7 @@ counted e = sym (trans (multOneLeftNeutral (volume e)) (volumeIsCount e))
 ||| list, in a loop that keeps nothing but the accumulator.
 foldBack : (a -> b -> b) -> Vector n a -> (k : Nat) -> (0 _ : LTE k n) -> b -> b
 foldBack g v Z _ acc = acc
-foldBack g v (S k) fits acc = foldBack g v k (lteSuccLeft fits) (g (v !! [<natToFinLT k {prf = fits}]) acc)
+foldBack g v (S k) fits acc = foldBack g v k (lteSuccLeft fits) (g (index1 v (natToFinLT k {prf = fits})) acc)
 
 export
 Functor (Array s) where
@@ -133,12 +133,8 @@ visit (e :< n) step st = visit e (\st, p => along n (\st, j => step st (p :< j))
 -- inside a lambda's delayed case block, where a clause with a signature
 -- settles it at once.
 namespace LArray
-  ||| `f` of the element read, written back where it was read.
-  rewriteAt : (a -> a) -> Index s -> (1 _ : Res a (const (LArray s a))) -> LArray s a
-  rewriteAt f i (x # arr) = LArray.write arr i (f x)
-
   mapOver : (a -> a) -> (1 _ : Res (Extents s) (const (LArray s a))) -> LArray s a
-  mapOver f (e # arr) = visit e (\arr, i => rewriteAt f i (LArray.read arr i)) arr
+  mapOver f (e # arr) = visit e (\arr, i => LArray.modify arr i f) arr
 
   ||| The array with each element replaced by `f` of it, in place, in
   ||| row-major order.
@@ -232,7 +228,7 @@ writeFrom : (1 _ : LArray [<n] a) -> (done : Nat) -> (xs : List a) -> (0 _ : don
 writeFrom arr done [] _ = arr
 writeFrom arr done (x :: xs) fills =
   let 0 next = trans (plusSuccRightSucc done (length xs)) fills in
-  writeFrom (LArray.write arr [<natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))}] x)
+  writeFrom (LArray.write1 arr (natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))}) x)
     (S done) xs next
 
 ||| The empty axis has no position, so nothing is ever read from it.

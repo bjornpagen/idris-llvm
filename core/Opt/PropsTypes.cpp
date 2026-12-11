@@ -4,11 +4,6 @@
 
 #include "Opt/PropsInternal.h"
 
-#include <algorithm>
-#include <limits>
-#include <optional>
-#include <vector>
-
 namespace idr {
 
 namespace detail {
@@ -19,10 +14,6 @@ std::optional<size_t> findSumIndex(const UIRModule &mod, uint32_t sumId) {
   if (sumId < mod.sums.size() && mod.sums[sumId].sumId == sumId) return sumId;
   for (size_t i = 0; i < mod.sums.size(); ++i) if (mod.sums[i].sumId == sumId) return i;
   return std::nullopt;
-}
-const ForeignMeta *findForeignMeta(const UIRModule &mod, uint32_t fid) {
-  for (const auto &f : mod.foreigns) if (f.foreignId == fid) return &f;
-  return nullptr;
 }
 Interval clampToTy(const Interval &iv, const Ty &t) {
   if (!iv.known || t.tag != TyTag::TInt) return Interval::top();
@@ -40,9 +31,8 @@ Interval widthInterval(Width w, Signedness s) {
   static const Interval kUnsigned[4] = {
       Interval::range(0, 255), Interval::range(0, 65535), Interval::range(0, 4294967295LL), Interval::top()};
   const auto i = static_cast<size_t>(w);
-  return i < 4 ? (s == Signedness::Signed ? kSigned[i] : kUnsigned[i]) : Interval::top();
+  return i < 4u ? (s == Signedness::Signed ? kSigned[i] : kUnsigned[i]) : Interval::top();
 }
-
 Interval defaultTyInterval(const Ty &t) {
   return t.tag == TyTag::TBool ? Interval::range(0, 1)
        : t.tag == TyTag::TChar ? Interval::range(0, 0x10FFFF)
@@ -63,7 +53,7 @@ Interval evalAluInterval(AluOp op, const Ty &resTy, std::span<const Interval> in
   if (in.empty()) return dom;
   if (op == AluOp::Neg && in[0].known && in[0].lo != std::numeric_limits<int64_t>::min())
     return clampToTy(Interval::range(-in[0].hi, -in[0].lo), resTy);
-  if (in.size() != 2 || !in[0].known || !in[1].known) return dom;
+  if (in.size() != 2u || !in[0].known || !in[1].known) return dom;
   int64_t lo = 0, hi = 0;
   switch (op) {
   case AluOp::Add: return (!__builtin_add_overflow(in[0].lo, in[1].lo, &lo) && !__builtin_add_overflow(in[0].hi, in[1].hi, &hi)) ? clampToTy(Interval::range(lo, hi), resTy) : dom;
@@ -84,18 +74,18 @@ Interval evalAluInterval(AluOp op, const Ty &resTy, std::span<const Interval> in
 
 bool evalTyProp(TyPropKind kind, const UIRModule &mod, const std::vector<bool> &sumVals, const Ty &root) {
   const bool wantAny = (kind != TyPropKind::IsSend);
-  std::vector<const Ty *> stack{&root};
-  while (!stack.empty()) {
+  for (std::vector<const Ty *> stack{&root}; !stack.empty();) {
     const Ty *t = stack.back(); stack.pop_back();
     switch (t->tag) {
     case TyTag::TForeign: {
-      const ForeignMeta *fm = findForeignMeta(mod, t->meta);
+      const ForeignMeta *fm = nullptr;
+      for (const auto &f : mod.foreigns) if (f.foreignId == t->meta) { fm = &f; break; }
       if (kind == TyPropKind::HasDrop && (!fm || fm->hasDrop)) return true;
       if (kind == TyPropKind::IsSend && (!fm || !fm->isSend)) return false;
       break;
     }
     case TyTag::TSum: {
-      auto idx = findSumIndex(mod, t->meta);
+      const auto idx = findSumIndex(mod, t->meta);
       const bool v = (idx && *idx < sumVals.size()) ? sumVals[*idx] : wantAny;
       if (wantAny ? v : !v) return wantAny;
       break;
@@ -125,10 +115,8 @@ void runSumFixpoint(TyPropKind kind, const UIRModule &mod, std::vector<bool> &va
     for (size_t i = 0; i < n; ++i) {
       if (isGfp ? !vals[i] : vals[i]) continue;
       bool hit = false;
-      for (const auto &ctor : mod.sums[i].ctors) {
-        for (const auto &ft : ctor) { const bool r = evalTyProp(kind, mod, vals, ft); if (isGfp ? !r : r) { hit = true; break; } }
-        if (hit) break;
-      }
+      for (const auto &ctor : mod.sums[i].ctors)
+        for (const auto &ft : ctor) if (const bool r = evalTyProp(kind, mod, vals, ft); isGfp ? !r : r) { hit = true; break; }
       if (hit) { vals[i] = !isGfp; changed = true; }
     }
   }

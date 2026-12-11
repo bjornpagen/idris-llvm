@@ -4,8 +4,8 @@
 # The runtime archive references no symbol of the C++ runtime, not even
 # weakly, has no static constructors or destructors, holds no thread-local
 # storage and defines no thread teardown, since a program runs on one
-# thread (Threads::One, Alloc/Alloc.h), and defines no count of cells and
-# no account of what a call holds, which only the checked runtime keeps.
+# thread (Threads::One, Alloc/Alloc.h), and defines no count of live cells,
+# which only the checked runtime keeps.
 # The build runs it after the link check (runtime/CMakeLists.txt), through
 # the wrapper it writes with the target entry's spellings
 # (build/<preset>/runtime/check-archive), and so does
@@ -101,10 +101,9 @@ sections_named() {
 sections_named "$constructors" "$work/constructors"
 sections_named "$thread_locals" "$work/thread-locals"
 
-# The counts of the cells a program holds and makes, and the accounts of
-# what its calls hold, are the checked runtime's alone: a shipped program
-# counts nothing for a test.
-grep -E 'cellsHeld|cellsMade|peakAccounts' "$work/defined" > "$work/counts" || true
+# The count of cells a program holds is the checked runtime's alone: a shipped
+# program counts nothing for a test.
+grep -E 'cellsHeld' "$work/defined" > "$work/counts" || true
 
 # A thread's teardown, which the C library would call as a thread ends: a
 # program's runtime has no thread state to tear down.

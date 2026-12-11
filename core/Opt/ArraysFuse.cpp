@@ -5,19 +5,13 @@
 
 #include "Opt/ArraysInternal.h"
 
-#include <algorithm>
-#include <span>
-#include <utility>
-#include <vector>
-
 namespace idr::arr {
 
 namespace {
 
 bool stmtUsesPureTransitively(const FnGraph &fg, RegionId rgnId, UOpId startId, UOpId targetId) {
-  std::vector<UOpId> work{startId};
   std::vector<bool> seen(static_cast<size_t>(maxNodeId(fg)) + 1u, false);
-  while (!work.empty()) {
+  for (std::vector<UOpId> work{startId}; !work.empty();) {
     const UOpId u = work.back(); work.pop_back();
     if (u == targetId) return true;
     if (u >= seen.size() || seen[u]) continue;
@@ -44,11 +38,10 @@ void insertStmtsBeforeUse(const FnGraph &fg, RegionNode &rgn, UOpId anchorId, co
 void rehomeBodyAndPrune(FnGraph &fg, const RegionNode &oldBody, RegionId newHome,
                         std::span<const std::pair<UOpId, UOpId>> substs, std::span<const UOpId> extraDead) {
   for (UOpNode &nd : fg.nodes) {
-    if (nd.home == oldBody.rgnId && nd.nodeId != oldBody.term &&
-        std::find(oldBody.params.begin(), oldBody.params.end(), nd.nodeId) == oldBody.params.end()) nd.home = newHome;
+    if (nd.home == oldBody.rgnId && nd.nodeId != oldBody.term && !containsId(oldBody.params, nd.nodeId)) nd.home = newHome;
     for (UOpId &s : nd.src) for (const auto &[f, t] : substs) if (s == f) { s = t; break; }
   }
-  for (RegionNode &rn : fg.regions) if (rn.parent && *rn.parent == oldBody.rgnId) rn.parent = newHome;
+  for (RegionNode &rn : fg.regions) if (rn.parent == oldBody.rgnId) rn.parent = newHome;
   std::vector<bool> deadN(static_cast<size_t>(maxNodeId(fg)) + 1u, false);
   deadN[oldBody.term] = true;
   for (UOpId p : oldBody.params) deadN[p] = true;
@@ -60,46 +53,25 @@ void rehomeBodyAndPrune(FnGraph &fg, const RegionNode &oldBody, RegionId newHome
 }
 
 UOpId emitFlatIndex(FnGraph &fg, RegionId home, const std::vector<UOpId> &idxs, const std::vector<UOpId> &exts) {
-  if (idxs.empty()) return addNode(fg, Op::Const, Ty::i64(), home, {}, ArgPayload::makeConst(ConstVal::bits(Width::W64, Signedness::Signed, 0)));
+  if (idxs.empty()) return appendFreshNode(fg, Op::Const, Ty::i64(), home, {}, ArgPayload::makeConst(ConstVal::bits(Width::W64, Signedness::Signed, 0)));
   UOpId flat = idxs[0];
-  for (size_t d = 1; d < idxs.size() && d < exts.size(); ++d) {
-    const UOpId mul = addNode(fg, Op::Alu, Ty::i64(), home, {flat, exts[d]}, ArgPayload::makeAlu(AluOp::Mul));
-    flat = addNode(fg, Op::Alu, Ty::i64(), home, {mul, idxs[d]}, ArgPayload::makeAlu(AluOp::Add));
+  for (size_t d = 1u; d < idxs.size() && d < exts.size(); ++d) {
+    const UOpId mul = appendFreshNode(fg, Op::Alu, Ty::i64(), home, {flat, exts[d]}, ArgPayload::makeAlu(AluOp::Mul));
+    flat = appendFreshNode(fg, Op::Alu, Ty::i64(), home, {mul, idxs[d]}, ArgPayload::makeAlu(AluOp::Add));
   }
   return flat;
 }
 
 UOpId emitUnitRet(FnGraph &fg, RegionId r) {
-  const UOpId uc = addNode(fg, Op::Const, Ty::unit(), r, {}, ArgPayload::makeConst(ConstVal::unit()));
-  return addNode(fg, Op::Return, Ty::unit(), r, {uc}, ArgPayload::none());
+  const UOpId uc = appendFreshNode(fg, Op::Const, Ty::unit(), r, {}, ArgPayload::makeConst(ConstVal::unit()));
+  return appendFreshNode(fg, Op::Return, Ty::unit(), r, {uc}, ArgPayload::none());
 }
 
 } // namespace
 
-uint32_t maxNodeId(const FnGraph &fg) { uint32_t m = 0; for (const UOpNode &n : fg.nodes) m = std::max(m, n.nodeId); return m; }
-UOpId addNode(FnGraph &fg, Op op, Ty ty, RegionId home, std::vector<UOpId> src, ArgPayload arg, uint16_t flags) {
-  const UOpId id = fg.nodes.empty() ? 0u : (maxNodeId(fg) + 1u);
-  fg.nodes.push_back(UOpNode{id, op, flags, std::move(ty), home, std::move(src), std::move(arg)}); return id;
-}
-RegionId freshRegionId(const FnGraph &fg) { RegionId m = 0; for (const RegionNode &r : fg.regions) m = std::max(m, r.rgnId); return fg.regions.empty() ? 0u : (m + 1u); }
-bool regionHasAncestor(const FnGraph &fg, RegionId cur, RegionId anc) {
-  for (size_t s = 0; s <= fg.regions.size(); ++s) {
-    if (cur == anc) return true;
-    const RegionNode *rn = fg.findRegion(cur);
-    if (!rn || !rn->parent) return false;
-    cur = *rn->parent;
-  }
-  return false;
-}
 uint32_t rangeNestingDepth(const FnGraph &fg, const UOpNode &nd) {
-  uint32_t d = 0; RegionId cur = nd.home;
-  for (size_t s = 0; s <= fg.regions.size(); ++s) {
-    const RegionNode *rn = fg.findRegion(cur);
-    if (!rn) break;
-    if (rn->kind == RegionKind::RangeBody) ++d;
-    if (!rn->parent) break;
-    cur = *rn->parent;
-  }
+  uint32_t d = 0u;
+  anyRegionAnc(fg, nd.home, false, [&](const RegionNode &rn) { if (rn.kind == RegionKind::RangeBody) ++d; return false; });
   return d;
 }
 std::optional<int64_t> constInt64(const FnGraph &fg, UOpId id) {
@@ -110,8 +82,7 @@ std::optional<int64_t> constInt64(const FnGraph &fg, UOpId id) {
 
 bool fuseOnePullArray(FnGraph &fg, ArraysResult &res) {
   if (fg.nodes.empty()) return false;
-  std::vector<uint32_t> uses(static_cast<size_t>(maxNodeId(fg)) + 1u, 0u);
-  for (const UOpNode &n : fg.nodes) for (UOpId s : n.src) if (s < uses.size()) ++uses[s];
+  const auto uses = countUses(fg);
   UOpId idxId = kNoUOp, bldId = kNoUOp;
   for (const UOpNode &n : fg.nodes) {
     if (n.op != Op::ArrayIndex || n.src.empty()) continue;
@@ -128,12 +99,12 @@ bool fuseOnePullArray(FnGraph &fg, ArraysResult &res) {
   const RegionNode bodyC = *fg.findRegion(bldC.arg.b);
   UOpId retVal = fg.findNode(bodyC.term)->src[0];
   std::vector<std::pair<UOpId, UOpId>> substs;
-  for (size_t k = 0; k < bodyC.params.size(); ++k) {
+  for (size_t k = 0u; k < bodyC.params.size(); ++k) {
     substs.emplace_back(bodyC.params[k], idxC.src[1u + k]);
     if (retVal == bodyC.params[k]) retVal = idxC.src[1u + k];
   }
   if (RegionNode *h = fg.findRegion(idxC.home)) insertStmtsBeforeUse(fg, *h, idxId, bodyC.stmts);
-  for (UOpNode &nd : fg.nodes) for (UOpId &s : nd.src) if (s == idxId) s = retVal;
+  replaceAllUses(fg, idxId, retVal);
   const UOpId dead[2] = {idxId, bldId};
   rehomeBodyAndPrune(fg, bodyC, idxC.home, substs, dead);
   ++res.arrayBuildsLowered; return true;
@@ -152,9 +123,9 @@ bool lowerOneArrayBuild(FnGraph &fg, ArraysResult &res) {
   const RegionId home = bldC.home; const std::vector<UOpId> exts = bldC.src;
   const Ty elemTy = bldC.ty.elems.empty() ? Ty::f64() : bldC.ty.elems[0];
   bool escapes = false;
-  for (const UOpNode &n : fg.nodes) for (size_t i = 0; i < n.src.size(); ++i) if (n.src[i] == bldId && !(n.op == Op::ArrayIndex && i == 0u)) escapes = true;
-  UOpId total = exts.empty() ? addNode(fg, Op::Const, Ty::i64(), home, {}, ArgPayload::makeConst(ConstVal::bits(Width::W64, Signedness::Signed, 1))) : exts[0];
-  for (size_t d = 1; d < exts.size(); ++d) total = addNode(fg, Op::Alu, Ty::i64(), home, {total, exts[d]}, ArgPayload::makeAlu(AluOp::Mul));
+  for (const UOpNode &n : fg.nodes) for (size_t i = 0u; i < n.src.size(); ++i) if (n.src[i] == bldId && !(n.op == Op::ArrayIndex && i == 0u)) escapes = true;
+  UOpId total = exts.empty() ? appendFreshNode(fg, Op::Const, Ty::i64(), home, {}, ArgPayload::makeConst(ConstVal::bits(Width::W64, Signedness::Signed, 1))) : exts[0];
+  for (size_t d = 1u; d < exts.size(); ++d) total = appendFreshNode(fg, Op::Alu, Ty::i64(), home, {total, exts[d]}, ArgPayload::makeAlu(AluOp::Mul));
   UOpNode *allocNd = fg.findNode(bldId);
   allocNd->op = Op::Alloc; allocNd->arg = ArgPayload::makeAlloc(AllocKind::HeapUncounted); allocNd->src = {total};
   if (!escapes) allocNd->ty = Ty::larray(1u, elemTy);
@@ -162,20 +133,20 @@ bool lowerOneArrayBuild(FnGraph &fg, ArraysResult &res) {
   UOpId elemVal = termP->src[0], outerRange = kNoUOp;
   std::vector<std::pair<UOpId, UOpId>> substs; std::vector<UOpId> loopIdxs;
   RegionId dstRgn = home;
-  for (size_t d = 0; d < exts.size(); ++d) {
-    const RegionId rId = freshRegionId(fg);
-    const UOpId pId = addNode(fg, Op::Param, Ty::i64(), rId, {}, ArgPayload::makeParamSlot(0u, OwnershipMode::Borrow));
+  for (size_t d = 0u; d < exts.size(); ++d) {
+    const RegionId rId = fg.regions.empty() ? 0u : (maxRegionId(fg) + 1u);
+    const UOpId pId = appendFreshNode(fg, Op::Param, Ty::i64(), rId, {}, ArgPayload::makeParamSlot(0u, OwnershipMode::Borrow));
     fg.regions.push_back(RegionNode{rId, dstRgn, RegionKind::RangeBody, {pId}, {}, kNoUOp});
-    const UOpId rngId = addNode(fg, Op::Range, Ty::unit(), dstRgn, {exts[d]}, ArgPayload::makeRange(AxisKind::Loop, rId));
+    const UOpId rngId = appendFreshNode(fg, Op::Range, Ty::unit(), dstRgn, {exts[d]}, ArgPayload::makeRange(AxisKind::Loop, rId));
     if (d == 0u) outerRange = rngId;
     else { RegionNode *prev = fg.findRegion(dstRgn); prev->stmts.push_back(rngId); prev->term = emitUnitRet(fg, dstRgn); }
     loopIdxs.push_back(pId); dstRgn = rId;
   }
-  for (size_t d = 0; d < std::min(bodyC.params.size(), loopIdxs.size()); ++d) {
+  for (size_t d = 0u; d < std::min(bodyC.params.size(), loopIdxs.size()); ++d) {
     substs.emplace_back(bodyC.params[d], loopIdxs[d]);
     if (elemVal == bodyC.params[d]) elemVal = loopIdxs[d];
   }
-  const UOpId stId = addNode(fg, Op::Store, Ty::unit(), dstRgn, {bldId, emitFlatIndex(fg, dstRgn, loopIdxs, exts), elemVal}, ArgPayload::makeStore(StoreMode::Raw));
+  const UOpId stId = appendFreshNode(fg, Op::Store, Ty::unit(), dstRgn, {bldId, emitFlatIndex(fg, dstRgn, loopIdxs, exts), elemVal}, ArgPayload::makeStore(StoreMode::Raw));
   std::vector<UOpId> toInsert;
   if (exts.empty()) { toInsert = bodyC.stmts; toInsert.push_back(stId); }
   else {
@@ -196,7 +167,7 @@ bool lowerOneArrayBuild(FnGraph &fg, ArraysResult &res) {
       const UOpId lf = emitFlatIndex(fg, snap.home, std::vector<UOpId>(snap.src.begin() + 1, snap.src.end()), exts);
       UOpNode *nd = fg.findNode(uid); nd->op = Op::Load; nd->arg = ArgPayload::makeLoad(LoadMode::Borrow); nd->src = {bldId, lf};
       if (RegionNode *rn = fg.findRegion(snap.home))
-        if (std::find(rn->stmts.begin(), rn->stmts.end(), uid) == rn->stmts.end()) insertStmtsBeforeUse(fg, *rn, uid, {uid});
+        if (!containsId(rn->stmts, uid)) insertStmtsBeforeUse(fg, *rn, uid, {uid});
     }
   }
   ++res.arrayBuildsLowered; return true;
@@ -209,10 +180,8 @@ void verifyLinearMoves(const FnGraph &fg, ArraysResult &res) {
     if ((n.op != Op::Exchange && n.op != Op::Swap && n.op != Op::ArrayUpdate) || n.src.empty()) continue;
     const UOpId bufId = n.src[0]; const UOpNode *bufNd = fg.findNode(bufId);
     if (!bufNd || bufNd->ty.tag != TyTag::TLArray || (bufId < duped.size() && duped[bufId])) continue;
-    if (std::find(n.src.begin() + 1, n.src.end(), bufId) != n.src.end()) continue;
-    if (n.op == Op::ArrayUpdate && std::any_of(fg.nodes.begin(), fg.nodes.end(), [&](const UOpNode &in) {
-          return in.home == n.arg.b && std::find(in.src.begin(), in.src.end(), bufId) != in.src.end();
-        })) continue;
+    if (containsId(std::span<const UOpId>(n.src).subspan(1u), bufId)) continue;
+    if (n.op == Op::ArrayUpdate && std::any_of(fg.nodes.begin(), fg.nodes.end(), [&](const UOpNode &in) { return in.home == n.arg.b && containsId(in.src, bufId); })) continue;
     ++res.larrayMovesVerified;
   }
 }

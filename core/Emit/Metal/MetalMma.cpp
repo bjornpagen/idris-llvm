@@ -8,17 +8,9 @@
 namespace idr::mtl {
 
 bool MetalKernelEmitter::tryEmitTensorMmaKernel() {
-  std::vector<size_t> roBufs, scalars;
-  std::optional<size_t> outBuf;
-  for (size_t i = 0; i < spec.params.size(); ++i) {
-    const Ty &pt = spec.params[i].ty;
-    if (pt.tag == TyTag::TArray || pt.tag == TyTag::TLArray) {
-      if (spec.params[i].isOutput && !outBuf) outBuf = i; else roBufs.push_back(i);
-    } else if (pt.tag == TyTag::TInt) scalars.push_back(i);
-  }
-  if (roBufs.size() < 2u || !outBuf) return false;
-
-  const GpuKernelParam &pA = spec.params[roBufs[0]], &pB = spec.params[roBufs[1]], &pC = spec.params[*outBuf];
+  auto m = matchMmaKernel();
+  if (!m) return false;
+  const GpuKernelParam &pA = spec.params[m->aIdx], &pB = spec.params[m->bIdx], &pC = spec.params[m->cIdx];
   const Ty elemTy = pC.ty.elems.empty() ? Ty::f32() : pC.ty.elems[0];
   const bool useHalf = elemTy.tag == TyTag::TF16 && !pA.ty.elems.empty() && pA.ty.elems[0].tag == TyTag::TF16 &&
                        !pB.ty.elems.empty() && pB.ty.elems[0].tag == TyTag::TF16;
@@ -26,21 +18,16 @@ bool MetalKernelEmitter::tryEmitTensorMmaKernel() {
                     zl = useHalf ? "half(0.0h)" : "0.0f";
 
   bindRootParams();
-  auto extExpr = [&](UOpId id) {
-    if (auto c = constInt64(fg, id); c && *c > 0) return std::to_string(*c) + "ul";
-    return "ulong(" + nameOf(id) + ")";
+  auto dimExpr = [&](UOpId node, size_t scIdx, std::string fb) {
+    if (node != kNoUOp) {
+      if (auto c = gpu::constInt64(fg, node); c && *c > 0) return std::to_string(*c) + "ul";
+      return "ulong(" + nameOf(node) + ")";
+    }
+    return scIdx < m->scalars.size() ? ("ulong(" + spec.params[m->scalars[scIdx]].name + ")") : fb;
   };
-  std::string eM, eN, eK;
-  for (const UOpNode &n : fg.nodes) {
-    if (n.op == Op::Range && !n.src.empty()) {
-      const uint32_t d = rangeDepth(fg, n.home);
-      if (d == 0u && eM.empty()) eM = extExpr(n.src[0]);
-      else if (d == 1u && eN.empty()) eN = extExpr(n.src[0]);
-    } else if (n.op == Op::Reduce && !n.src.empty() && eK.empty()) eK = extExpr(n.src[0]);
-  }
-  if (eM.empty()) eM = !scalars.empty() ? ("ulong(" + spec.params[scalars[0]].name + ")") : "8ul";
-  if (eN.empty()) eN = scalars.size() >= 2u ? ("ulong(" + spec.params[scalars[1]].name + ")") : eM;
-  if (eK.empty()) eK = scalars.size() >= 3u ? ("ulong(" + spec.params[scalars[2]].name + ")") : eN;
+  const std::string eM = dimExpr(m->mNode, 0u, "8ul"),
+                    eN = dimExpr(m->nNode, 1u, eM),
+                    eK = dimExpr(m->kNode, 2u, eN);
 
   emitSignature(false);
   line(1, "const ulong dim_m = " + eM + ", dim_n = " + eN + ", dim_k = " + eK + ";");
@@ -66,17 +53,9 @@ bool MetalKernelEmitter::tryEmitTensorMmaKernel() {
 }
 
 bool MetalKernelEmitter::tryEmitWarpReduceKernel() {
-  const RegionNode *rootR = fg.findRegion(fg.root);
-  if (!rootR) return false;
-  size_t redPos = rootR->stmts.size();
-  const UOpNode *redNd = nullptr;
-  for (size_t i = 0; i < rootR->stmts.size(); ++i) {
-    if (const UOpNode *c = fg.findNode(rootR->stmts[i]); c && c->op == Op::Reduce) { redPos = i; redNd = c; break; }
-  }
-  if (!redNd || redNd->src.size() < 2u) return false;
-  const RegionNode *redBody = fg.findRegion(redNd->arg.b);
-  if (!redBody || redBody->params.empty()) return false;
-
+  auto m = matchWarpReduceKernel();
+  if (!m) return false;
+  const auto [rootR, redBody, redNd, redPos] = *m;
   const auto ac = static_cast<AcOp>(redNd->arg.sub);
   const MslTyInfo info = mslTyInfo(redNd->ty);
   const std::string tnm(info.name), ident = mslIdentity(ac, redNd->ty);
@@ -100,7 +79,6 @@ bool MetalKernelEmitter::tryEmitWarpReduceKernel() {
     line(1, "if (simd_id == 0u) {");
     line(2, tnm + " _v = (simd_lane < ((tg_size + 31u) / 32u)) ? _smem[simd_lane] : " + ident + ";");
     line(2, rv + " = " + sfn + "(_v);");
-    line(2, "if (simd_lane == 0u && tgid == 0u) { " + rv + " = " + mslCombine(ac, nameOf(redNd->src[1]), rv) + "; }");
     line(1, "}");
   } else {
     line(1, "threadgroup " + tnm + " _smem[1024];");
@@ -109,13 +87,13 @@ bool MetalKernelEmitter::tryEmitWarpReduceKernel() {
     line(2, "if (lid < _s) { _smem[lid] = " + mslCombine(ac, "_smem[lid]", "_smem[lid + _s]") + "; }");
     lines(1, {"  threadgroup_barrier(mem_flags::mem_threadgroup);", "}"});
     line(1, tnm + " " + rv + " = _smem[0];");
-    line(1, "if (lid == 0u && tgid == 0u) { " + rv + " = " + mslCombine(ac, nameOf(redNd->src[1]), rv) + "; }");
   }
   bindVar(redNd->nodeId, rv);
 
   line(1, "if (lid == 0u) {");
+  line(2, "if (tgid == 0u) { " + rv + " = " + mslCombine(ac, nameOf(redNd->src[1]), rv) + "; }");
   if (!emitStmtsSpan(fg.root, std::span<const UOpId>(rootR->stmts).subspan(redPos + 1u), 2u)) return true;
-  if (const UOpNode *term = fg.findNode(rootR->term); term && term->op == Op::Return && hasImplicitOutBuf && !term->src.empty())
+  if (const UOpNode *term = fg.findNode(rootR->term); term && term->op == Op::Return && hasImplicitOut && !term->src.empty())
     line(2, "out_result[tgid] = " + nameOf(term->src[0]) + ";");
   lines(0, {"  }", "}"});
   return true;

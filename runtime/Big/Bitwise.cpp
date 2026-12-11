@@ -6,7 +6,11 @@
 #include "Big/Big.h"
 #include "idris_rt.h"
 
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+
+#include <utility>
 
 #include <gmp.h>
 
@@ -36,10 +40,10 @@ bool smallUp(idris_rt_big a, uint64_t k, idris_rt_big &result) {
 // which the tag replaces; from 63 places on only the sign is left.
 idris_rt_big smallDown(idris_rt_big a, uint64_t k) { return (a >> (k < 63 ? k : 63)) | 1; }
 
-// a * 2^k, a new value whatever k is: a move of 0 places copies a large a,
-// since the result is fresh and never the argument. GMP asks for a's limbs,
-// k's whole limbs and one more, of which reach makes a result too large for
-// GMP the out-of-memory ending. 0 moved any number of places is 0.
+// a * 2^k, written straight into its cell via mpn_lshift: a move of 0 places
+// copies a large a, since the result is fresh and never the argument. Made
+// checks reach before allocating, so a shift past limbLimit is out-of-memory.
+// 0 moved any number of places is 0.
 idris_rt_big up(idris_rt_big a, uint64_t k) {
   if (signOf(a) == 0)
     return a;
@@ -47,26 +51,84 @@ idris_rt_big up(idris_rt_big a, uint64_t k) {
   if (idris_rt_word_is_small(a) && smallUp(a, k, product))
     return product;
   Operand x(a);
-  reach(mpz_size(x.get()) + k / uint64_t{GMP_NUMB_BITS} + 1);
-  Result r;
-  mpz_mul_2exp(r.get(), x.get(), k);
-  return r.finish();
+  mp_size_t us = x.size();
+  mp_size_t un = us < 0 ? -us : us;
+  uint64_t whole = k / GMP_NUMB_BITS;
+  unsigned bits = static_cast<unsigned>(k % GMP_NUMB_BITS);
+  size_t room = static_cast<size_t>(un) + static_cast<size_t>(whole) + (bits != 0 ? 1u : 0u);
+  Made made(room);
+  mp_limb_t *wp = made.limbs();
+  if (whole != 0)
+    memset(wp, 0, static_cast<size_t>(whole) * sizeof(mp_limb_t));
+  mp_size_t wn = un + static_cast<mp_size_t>(whole);
+  if (bits == 0) {
+    mpn_copyi(wp + whole, x.limbs(), un);
+  } else {
+    mp_limb_t top = mpn_lshift(wp + whole, x.limbs(), un, bits);
+    if (top != 0)
+      wp[wn++] = top;
+  }
+  return made.finish(us < 0 ? -wn : wn);
 }
 
-// floor(a / 2^k): the two's complement moved right, filling with the sign,
-// a new value whatever k is, as up's is. A quotient past a large one's
-// limbs is 0 or -1. GMP asks for the limbs a keeps past k's whole limbs and
-// one more for the rounding, of which reach takes the case of a value of
-// GMP's most limbs.
+// floor(a / 2^k): written straight into its cell via mpn_rshift, adding 1 to
+// the magnitude when a < 0 and any shifted-out bit is nonzero. A quotient past
+// a large one's limbs is 0 or -1.
 idris_rt_big down(idris_rt_big a, uint64_t k) {
   if (idris_rt_word_is_small(a))
     return smallDown(a, k);
   Operand x(a);
-  size_t limbs = mpz_size(x.get());
+  mp_size_t us = x.size();
+  mp_size_t un = us < 0 ? -us : us;
   uint64_t whole = k / GMP_NUMB_BITS;
-  reach((whole < limbs ? limbs - whole : 0) + 1);
+  if (whole >= static_cast<uint64_t>(un))
+    return idris_rt_small_word(us < 0 ? -1 : 0);
+  unsigned bits = static_cast<unsigned>(k % GMP_NUMB_BITS);
+  const mp_limb_t *xp = x.limbs();
+  mp_size_t w = static_cast<mp_size_t>(whole);
+  mp_size_t rn = un - w;
+  if (rn == 1) {
+    mp_limb_t val = bits == 0 ? xp[w] : (xp[w] >> bits);
+    mp_limb_t out = bits == 0 ? 0 : (xp[w] & ((mp_limb_t{1} << bits) - 1));
+    if (us < 0 && (out != 0 || (w > 0 && !mpn_zero_p(xp, w)))) {
+      if (val == ~mp_limb_t{0}) {
+        Made made(2);
+        mp_limb_t *wp = made.limbs();
+        wp[0] = 0;
+        wp[1] = 1;
+        return made.finish(-2);
+      }
+      ++val;
+    }
+    return ofLimb(val, us < 0);
+  }
+  // Carry out of rn limbs is only possible when bits == 0, w > 0, and every
+  // kept limb is all-ones (so rn + 1 <= un <= limbLimit).
+  bool carryPossible = us < 0 && bits == 0 && w > 0;
+  Made made(static_cast<size_t>(rn) + (carryPossible ? 1u : 0u));
+  mp_limb_t *wp = made.limbs();
+  mp_limb_t out = 0;
+  if (bits == 0)
+    mpn_copyi(wp, xp + w, rn);
+  else
+    out = mpn_rshift(wp, xp + w, rn, bits);
+  if (us < 0 && (out != 0 || (w > 0 && !mpn_zero_p(xp, w)))) {
+    mp_limb_t carry = mpn_add_1(wp, wp, rn, 1);
+    if (carry != 0)
+      wp[rn++] = carry;
+  }
+  mp_size_t wn = trimLimbs(wp, rn);
+  return made.finish(us < 0 ? -wn : wn);
+}
+
+// Two's-complement bitwise ops when at least one operand is negative, left to
+// GMP's mpz layer so the negative borrow/complement cases stay in one place.
+template <typename Op> idris_rt_big mpzBitwise(const Operand &x, const Operand &y, Op op) {
+  mp_size_t xn = x.size() < 0 ? -x.size() : x.size();
+  mp_size_t yn = y.size() < 0 ? -y.size() : y.size();
+  reach(static_cast<size_t>(xn > yn ? xn : yn) + 1);
   Result r;
-  mpz_fdiv_q_2exp(r.get(), x.get(), k);
+  op(r.get(), x.get(), y.get());
   return r.finish();
 }
 
@@ -95,7 +157,18 @@ struct And {
     return true;
   }
   [[gnu::noinline]] static idris_rt_big large(idris_rt_big a, idris_rt_big b) {
-    return binary<Reach::Carry>(a, b, mpz_and);
+    Operand x(a), y(b);
+    if (x.size() < 0 || y.size() < 0)
+      return mpzBitwise(x, y, mpz_and);
+    mp_size_t n = x.size() < y.size() ? x.size() : y.size();
+    if (n == 0)
+      return idris_rt_small_word(0);
+    if (n == 1)
+      return ofLimb(x.limbs()[0] & y.limbs()[0], false);
+    Made made(static_cast<size_t>(n));
+    mp_limb_t *wp = made.limbs();
+    mpn_and_n(wp, x.limbs(), y.limbs(), n);
+    return made.finish(trimLimbs(wp, n));
   }
 };
 
@@ -105,7 +178,28 @@ struct Or {
     return true;
   }
   [[gnu::noinline]] static idris_rt_big large(idris_rt_big a, idris_rt_big b) {
-    return binary<Reach::Carry>(a, b, mpz_ior);
+    Operand x(a), y(b);
+    if (x.size() < 0 || y.size() < 0)
+      return mpzBitwise(x, y, mpz_ior);
+    const mp_limb_t *xp = x.limbs();
+    const mp_limb_t *yp = y.limbs();
+    mp_size_t xn = x.size();
+    mp_size_t yn = y.size();
+    if (xn < yn) {
+      std::swap(xp, yp);
+      std::swap(xn, yn);
+    }
+    if (xn == 0)
+      return idris_rt_small_word(0);
+    if (xn == 1)
+      return ofLimb(yn == 0 ? xp[0] : (xp[0] | yp[0]), false);
+    Made made(static_cast<size_t>(xn));
+    mp_limb_t *wp = made.limbs();
+    if (yn != 0)
+      mpn_ior_n(wp, xp, yp, yn);
+    if (xn > yn)
+      mpn_copyi(wp + yn, xp + yn, xn - yn);
+    return made.finish(xn);
   }
 };
 
@@ -115,7 +209,28 @@ struct Xor {
     return true;
   }
   [[gnu::noinline]] static idris_rt_big large(idris_rt_big a, idris_rt_big b) {
-    return binary<Reach::Carry>(a, b, mpz_xor);
+    Operand x(a), y(b);
+    if (x.size() < 0 || y.size() < 0)
+      return mpzBitwise(x, y, mpz_xor);
+    const mp_limb_t *xp = x.limbs();
+    const mp_limb_t *yp = y.limbs();
+    mp_size_t xn = x.size();
+    mp_size_t yn = y.size();
+    if (xn < yn) {
+      std::swap(xp, yp);
+      std::swap(xn, yn);
+    }
+    if (xn == 0)
+      return idris_rt_small_word(0);
+    if (xn == 1)
+      return ofLimb(yn == 0 ? xp[0] : (xp[0] ^ yp[0]), false);
+    Made made(static_cast<size_t>(xn));
+    mp_limb_t *wp = made.limbs();
+    if (yn != 0)
+      mpn_xor_n(wp, xp, yp, yn);
+    if (xn > yn)
+      mpn_copyi(wp + yn, xp + yn, xn - yn);
+    return made.finish(trimLimbs(wp, xn));
   }
 };
 

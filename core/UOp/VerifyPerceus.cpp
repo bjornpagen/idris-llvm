@@ -18,19 +18,18 @@ std::optional<std::string> verifyPerceus(const FnGraph &fg, const UIRModule *mod
     void addOwn(UOpId u) { for (auto &[k, n] : owned) if (k == u) { ++n; return; } owned.push_back({u, 1}); }
     bool has(const std::vector<UOpId> &v, UOpId u) const { return std::find(v.begin(), v.end(), u) != v.end(); }
     bool decOwn(UOpId u) {
-      for (size_t i = 0; i < owned.size(); ++i) {
-        if (owned[i].first != u) continue;
-        if (owned[i].second == 0) return false;
-        if (--owned[i].second == 0) owned.erase(owned.begin() + static_cast<std::ptrdiff_t>(i));
+      for (auto it = owned.begin(); it != owned.end(); ++it) {
+        if (it->first != u) continue;
+        if (it->second == 0) return false;
+        if (--it->second == 0) owned.erase(it);
         return true;
       }
       return false;
     }
   };
-  auto trackedTy = [](const Ty &t) { return isManagedTy(t) || detail::isStrictlyLinearTy(t); };
   auto consumeOwn = [&](UOpId u, OwnState &st) -> std::optional<std::string> {
     const UOpNode *nd = fg.findNode(u);
-    if (!nd || nd->op == Op::Const || !trackedTy(nd->ty) || st.decOwn(u)) return std::nullopt;
+    if (!nd || nd->op == Op::Const || !isManagedTy(nd->ty) || st.decOwn(u)) return std::nullopt;
     return (st.has(st.borrowed, u) ? "cannot consume borrowed v" : "use of already-consumed owned/linear v") + std::to_string(u);
   };
   auto consumeAll = [&](std::span<const UOpId> us, OwnState &st) -> std::optional<std::string> {
@@ -67,7 +66,7 @@ std::optional<std::string> verifyPerceus(const FnGraph &fg, const UIRModule *mod
       const UOpNode *pn = fg.findNode(p);
       if (!pn || pn->arg.tag != ArgTag::ParamSlot) continue;
       if (static_cast<OwnershipMode>(pn->arg.sub) == OwnershipMode::Borrow) st.borrowed.push_back(p);
-      else if (trackedTy(pn->ty)) st.addOwn(p);
+      else if (isManagedTy(pn->ty)) st.addOwn(p);
     }
     for (UOpId uid : rn->stmts) {
       const UOpNode *nd = fg.findNode(uid);
@@ -107,8 +106,7 @@ std::optional<std::string> verifyPerceus(const FnGraph &fg, const UIRModule *mod
           break;
         }
         break;
-      case Op::Alloc: if (isManagedTy(nd->ty)) st.addOwn(uid); break;
-      case Op::ArrayBuild: case Op::StrConcat: st.addOwn(uid); break;
+      case Op::Alloc: case Op::ArrayBuild: case Op::StrConcat: if (isManagedTy(nd->ty)) st.addOwn(uid); break;
       case Op::ArrayUpdate: if (nd->arg.tag == ArgTag::ArrayUpdate) work.push_back({nd->arg.b, {}, nextB}); break;
       case Op::MemoDelay:
         if (auto e = consumeAll(nd->src, st)) return e;
@@ -129,11 +127,11 @@ std::optional<std::string> verifyPerceus(const FnGraph &fg, const UIRModule *mod
       case Op::ExtCall:
         if (const ExtSym *sym = (nd->arg.tag == ArgTag::ExtSym) ? resolveExtSym(nd->arg) : nullptr) {
           if (auto e = consumeModes(nd->src, sym->params, st)) return e;
-          if (trackedTy(nd->ty)) st.addOwn(uid);
+          if (isManagedTy(nd->ty)) st.addOwn(uid);
         }
         break;
       case Op::Call:
-        if (nd->arg.tag == ArgTag::Call) { if (auto e = consumeCall(*nd, st)) return e; if (trackedTy(nd->ty)) st.addOwn(uid); }
+        if (nd->arg.tag == ArgTag::Call) { if (auto e = consumeCall(*nd, st)) return e; if (isManagedTy(nd->ty)) st.addOwn(uid); }
         break;
       default: break;
       }
@@ -141,12 +139,8 @@ std::optional<std::string> verifyPerceus(const FnGraph &fg, const UIRModule *mod
     const UOpNode *tn = fg.findNode(rn->term);
     if (!tn) continue;
     switch (tn->op) {
-    case Op::Return:
-      if (tn->src.size() == 1) if (auto e = consumeOwn(tn->src[0], st)) return e;
-      if (auto e = leakErr(st, rn->rgnId)) return e;
-      break;
-    case Op::TailCall:
-      if (auto e = consumeCall(*tn, st)) return e;
+    case Op::Return: case Op::TailCall:
+      if (auto e = (tn->op == Op::TailCall ? consumeCall(*tn, st) : (tn->src.size() == 1 ? consumeOwn(tn->src[0], st) : std::nullopt))) return e;
       if (auto e = leakErr(st, rn->rgnId)) return e;
       break;
     case Op::Switch:

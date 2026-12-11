@@ -30,6 +30,7 @@ import Front.Lower.SumType
 import Front.Lower.Types
 import Front.Prims.Arith
 import Front.Prims.Hooks
+import Front.Prims.Types
 import Libraries.Data.IntMap
 import UOp.Arena
 import UOp.Bits
@@ -226,62 +227,50 @@ applyClosureMasked cb fc lenv curUid (TClosure cid) (False :: ms) (a :: as) b0 =
     applyClosureMasked cb fc lenv nu rt ms as b1
 applyClosureMasked _ _ _ curUid _ (False :: _) (_ :: _) b0 = ok (curUid, b0)
 
-constDataCon : String -> Maybe (ConstVal, Ty)
-constDataCon "Builtin.MkUnit"       = Just (CUnit, TUnit)
-constDataCon "Prelude.Basics.False" = Just (CBool False, TBool)
-constDataCon "Prelude.Basics.True"  = Just (CBool True, TBool)
-constDataCon "Prelude.Types.Z"      = Just (CBig 0, TBig)
-constDataCon "Data.Fin.FZ"          = Just (CBig 0, TBig)
-constDataCon _                      = Nothing
-
 public export
 lowerDataCon : LowerCallbacks -> FC -> Name -> Int -> Nat -> List (Term vars) -> LocalEnv vars ->
                Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
   fullN <- toFullNames dconName
-  let sName = show fullN
-  case constDataCon sName of
-    Just (cv, ty) => let (u, b1) = emitConst cv b0 in coerceUnionVal fc u ty expTy b1
-    Nothing => case (sName, args) of
-      ("Prelude.Types.S", [nTm]) =>
-        bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(nU, b1) =>
-          let (one, b2) = emitConst (CBig 1) b1
-              (res, b3) = emitCoreExt symBigAdd [nU, one] b2
-          in coerceUnionVal fc res TBig expTy b3
-      ("Prelude.Types.S", _) => etaLower
-      ("Data.Fin.FS", [_, nTm]) =>
-        bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(nU, b1) =>
-          let (one, b2) = emitConst (CBig 1) b1
-              (res, b3) = emitCoreExt symBigAdd [nU, one] b2
-          in coerceUnionVal fc res TBig expTy b3
-      ("Data.Fin.FS", _) => etaLower
-      ("PrimIO.MkIORes", [_, valTm, _]) => cb.cbLowerExpr fc lenv valTm expTy b0
-      ("PrimIO.MkIORes", _) => etaLower
-      ("PrimIO.MkIO", [_, fnTm]) => cb.cbLowerExpr fc lenv fnTm expTy b0
-      ("PrimIO.MkIO", _) => etaLower
-      _ => if length args < arity then etaLower
-           else case expTy of
-             TSum sid =>
-               bindL (lookupSumInfo sid) $ \case
-                 Nothing => failE (refuse RefUnsupported fc ("missing sum info for sum#" ++ show sid) "report this issue")
-                 Just sinfo =>
-                   if sinfo.isUnion
-                     then bindL (findUnionMemberForCtor fullN tag sinfo.ctors) $ \case
-                            Just (uci, innerSid) =>
-                              bindL (lowerDataCon cb fc dconName tag arity args lenv (TSum innerSid) b0) $ \(innerU, b1) =>
-                                ok (emitCon sid uci.ctorId [innerU] b1)
-                            Nothing => failE (refuse RefUnsupported fc ("constructor " ++ sName ++ " not found in union sum#" ++ show sid)
-                                                "ensure data constructor matches its type")
-                     else case find (\ci => ci.ctorName == fullN || ci.ctorId == cast tag) sinfo.ctors of
-                       Just ci =>
-                         let trimmed = drop (minus (length ci.erasedPos) (length args)) ci.erasedPos
-                         in bindL (lowerExprListH cb fc lenv (zipFilter trimmed args ci.fieldTys) b0) $ \(fUids, b1) =>
-                              ok (emitCon sid ci.ctorId fUids b1)
-                       Nothing => failE (refuse RefUnsupported fc ("constructor " ++ sName ++ " not found in sum#" ++ show sid)
-                                           "check constructor declaration and type arguments")
-             TUnit => ok (emitConst CUnit b0)
-             _     => failE (refuse RefUnsupported fc ("constructor " ++ sName ++ " has non-sum expected type " ++ show expTy)
-                               "ensure constructor applications have concrete algebraic data types")
+  let emitConstCoerce : ConstVal -> Ty -> Core (Either FrontErr (UOpId, FnBuilder))
+      emitConstCoerce cv ty = let (u, b1) = emitConst cv b0 in coerceUnionVal fc u ty expTy b1
+      succOf : Term vars -> Core (Either FrontErr (UOpId, FnBuilder))
+      succOf nTm = bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(nU, b1) =>
+        let (one, b2) = emitConst (CBig 1) b1; (res, b3) = emitCoreExt symBigAdd [nU, one] b2
+        in coerceUnionVal fc res TBig expTy b3
+  case classifyDataCon fullN of
+    Just DCMkUnit  => emitConstCoerce CUnit TUnit
+    Just DCFalse   => emitConstCoerce (CBool False) TBool
+    Just DCTrue    => emitConstCoerce (CBool True) TBool
+    Just DCZ       => emitConstCoerce (CBig 0) TBig
+    Just DCFZ      => emitConstCoerce (CBig 0) TBig
+    Just DCS       => case args of [nTm] => succOf nTm; _ => etaLower
+    Just DCFS      => case args of [_, nTm] => succOf nTm; _ => etaLower
+    Just DCMkIORes => case args of [_, valTm, _] => cb.cbLowerExpr fc lenv valTm expTy b0; _ => etaLower
+    Just DCMkIO    => case args of [_, fnTm] => cb.cbLowerExpr fc lenv fnTm expTy b0; _ => etaLower
+    _ => if length args < arity then etaLower
+         else case expTy of
+           TSum sid =>
+             bindL (lookupSumInfo sid) $ \case
+               Nothing => failE (refuse RefUnsupported fc ("missing sum info for sum#" ++ show sid) "report this issue")
+               Just sinfo =>
+                 if sinfo.isUnion
+                   then bindL (findUnionMemberForCtor fullN tag sinfo.ctors) $ \case
+                          Just (uci, innerSid) =>
+                            bindL (lowerDataCon cb fc dconName tag arity args lenv (TSum innerSid) b0) $ \(innerU, b1) =>
+                              ok (emitCon sid uci.ctorId [innerU] b1)
+                          Nothing => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " not found in union sum#" ++ show sid)
+                                              "ensure data constructor matches its type")
+                   else case find (\ci => ci.ctorName == fullN || ci.ctorId == cast tag) sinfo.ctors of
+                     Just ci =>
+                       let trimmed = drop (minus (length ci.erasedPos) (length args)) ci.erasedPos
+                       in bindL (lowerExprListH cb fc lenv (zipFilter trimmed args ci.fieldTys) b0) $ \(fUids, b1) =>
+                            ok (emitCon sid ci.ctorId fUids b1)
+                     Nothing => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " not found in sum#" ++ show sid)
+                                         "check constructor declaration and type arguments")
+           TUnit => ok (emitConst CUnit b0)
+           _     => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " has non-sum expected type " ++ show expTy)
+                             "ensure constructor applications have concrete algebraic data types")
   where
     etaLower : Core (Either FrontErr (UOpId, FnBuilder))
     etaLower = do
@@ -314,16 +303,14 @@ lowerFuncApp : LowerCallbacks -> FC -> FC -> Name -> List (Term vars) -> LocalEn
 lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
   fullN <- toFullNames fnName
   st <- get LSt
-  let userLoc = if refFc == EmptyFC || (isUserFC st.userMods callFc && not (isUserFC st.userMods refFc)) then callFc else refFc
+  let userLoc = pickCallFc st callFc refFc
       fc      = if refFc == EmptyFC then callFc else refFc
-  case classifyExternalName fullN of
-    Just hook => lowerExternalHook cb (if hookUsesRefFc hook then fc else userLoc) hook fullN args lenv expTy b0
-    Nothing   =>
-      if isNatDecEqName fullN
-        then bindL (tryLowerNatDecEq cb userLoc fullN args lenv expTy b0) $ \case
-               Just r  => ok r
-               Nothing => dispatchRegular fullN userLoc
-        else dispatchRegular fullN userLoc
+  case classifyKnownFn fullN of
+    Just (FnHook hook) => lowerExternalHook cb (if hookUsesRefFc hook then fc else userLoc) hook fullN args lenv expTy b0
+    Just (FnDecEq dk)  => bindL (tryLowerNatDecEq cb userLoc dk fullN args lenv expTy b0) $ \case
+                            Just r  => ok r
+                            Nothing => dispatchRegular fullN userLoc
+    _ => dispatchRegular fullN userLoc
   where
     dispatchRegular : Name -> FC -> Core (Either FrontErr (UOpId, FnBuilder))
     dispatchRegular fullN fc = do
@@ -345,37 +332,27 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
               cb.cbLowerExpr fc lenv (etaExpandRigs fc rigs applied) expTy b0
             else
               let (callArgs, extraArgs) = splitAt ar args
-                  rwTargetTy : ClosedTerm -> ClosedTerm
-                  rwTargetTy fallback =
-                    let rn = nameRoot fullN in
-                    case callArgs of
-                      (_ :: xTm :: yTm :: pTm :: _ :: _ :: _) =>
-                        if rn == "rewrite__impl"
-                          then App fc (substStaticEnv lenv pTm) (substStaticEnv lenv xTm)
-                        else if rn == "replace"
-                          then App fc (substStaticEnv lenv pTm) (substStaticEnv lenv yTm)
-                        else fallback
-                      _ => fallback
-                  callMono : Bool -> List StaticArg -> List (RtArg vars) -> ClosedTerm -> Core (Either FrontErr (UOpId, FnBuilder))
-                  callMono untrustedRw sArgs rtTerms retT =
+                  rwTargetTy : RewriteKind -> ClosedTerm -> ClosedTerm
+                  rwTargetTy RwImpl    fallback = case callArgs of (_ :: xTm :: _ :: pTm :: _ :: _ :: _) => App fc (substStaticEnv lenv pTm) (substStaticEnv lenv xTm); _ => fallback
+                  rwTargetTy RwReplace fallback = case callArgs of (_ :: _ :: yTm :: pTm :: _ :: _ :: _) => App fc (substStaticEnv lenv pTm) (substStaticEnv lenv yTm); _ => fallback
+                  callMono : Maybe RewriteKind -> List StaticArg -> List (RtArg vars) -> ClosedTerm -> Core (Either FrontErr (UOpId, FnBuilder))
+                  callMono mUntrustedRw sArgs rtTerms retT =
                     bindL (cb.cbEnsureFn fc fullN sArgs) $ \fnInfo =>
                     bindL (lowerRtArgList cb fc lenv rtTerms b0) $ \(aUids, b1) =>
                       let (resUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1
-                          checked = if untrustedRw then emitUntrustedFinCheck fc resUid (rwTargetTy retT) fnInfo.retTy b2 else ok (resUid, b2)
+                          checked = case mUntrustedRw of
+                                      Just rwK => emitUntrustedFinCheck fc resUid (rwTargetTy rwK retT) fnInfo.retTy b2
+                                      Nothing  => ok (resUid, b2)
                       in bindL checked $ \(chkUid, b3) =>
                            if isNil extraArgs then coerceUnionVal fc chkUid fnInfo.retTy expTy b3
                            else applyClosureArgs cb fc lenv chkUid fnInfo.retTy (Just retT) extraArgs b3
               in do
-                untrustedRw <- checkUntrustedPremise (show fullN) fc gdef callArgs lenv
+                mUntrustedRw <- checkUntrustedPremise fullN fc gdef callArgs lenv
                 bindL (partitionCallArgs fc ar gdef.type callArgs lenv) $ \(sArgs, rtTerms, retT) =>
                   if isNil rtTerms && not (isNil extraArgs)
-                    then do
-                      let staticApp = foldl (\acc, a => App fc acc (substStaticEnv lenv a)) (Ref fc Func fullN) callArgs
-                      unfolded <- normaliseFullTerm staticApp
-                      let progressed = case fst (unwindApp unfolded) of Ref _ Func n' => n' /= fullN; _ => True
-                      if progressed
-                        then cb.cbLowerExpr fc lenv (foldl (\acc, a => App fc acc a) (weakenClosed lenv unfolded) extraArgs) expTy b0
-                        else callMono untrustedRw sArgs rtTerms retT
-                    else callMono untrustedRw sArgs rtTerms retT
+                    then case !(tryUnfoldStaticApp fc fullN callArgs lenv) of
+                           Just unfolded => cb.cbLowerExpr fc lenv (foldl (\acc, a => App fc acc a) (weakenClosed lenv unfolded) extraArgs) expTy b0
+                           Nothing       => callMono mUntrustedRw sArgs rtTerms retT
+                    else callMono mUntrustedRw sArgs rtTerms retT
         _ => failE (refuse RefUnsupported fc ("cannot invoke definition " ++ show fullN)
                       "ensure callee is a defined function or constructor")

@@ -89,56 +89,44 @@ checkNonRegularData fc tyN paramPos (cn :: cns) = do
                   "keep recursive data type parameters regular instead of growing them"))
     Nothing  => checkNonRegularData fc tyN paramPos cns
   where
-    firstJust : List (Maybe String) -> Maybe String
-    firstJust []             = Nothing
-    firstJust (Just m :: _)  = Just m
-    firstJust (Nothing :: r) = firstJust r
-
     peelRetArgs : {vs : Scope} -> Nat -> Term vs -> List (Nat, Maybe Nat)
     peelRetArgs d (Bind _ nm (Pi {}) sc) = peelRetArgs {vs = nm :: vs} (S d) sc
     peelRetArgs d retTm =
       let (_, rArgs) = unwindApp retTm
-      in zipWith (\i, a => (i, case a of Local _ _ k _ => Just (minus (minus d 1) k); _ => Nothing))
-                 [0 .. length rArgs] rArgs
+      in zipWith (\i, a => (i, case a of Local _ _ k _ => Just (minus (minus d 1) k); _ => Nothing)) [0 .. length rArgs] rArgs
 
     stripIdx : List Char -> List Char
-    stripIdx []          = []
-    stripIdx ('[' :: cs) = stripIdx (drop 1 (dropWhile (/= ']') cs))
-    stripIdx (c :: cs)   = c :: stripIdx cs
+    stripIdx [] = []; stripIdx ('[' :: cs) = stripIdx (drop 1 (dropWhile (/= ']') cs)); stripIdx (c :: cs) = c :: stripIdx cs
+
+    mentionsSnoc : {0 ws : Scope} -> Term ws -> Bool
+    mentionsSnoc (Ref _ _ n) = classifyDataCon n == Just DCSnoc
+    mentionsSnoc (App _ f x) = mentionsSnoc f || mentionsSnoc x
+    mentionsSnoc _           = False
 
     checkArgs : {vs : Scope} -> Nat -> List (Nat, Maybe Nat) -> Nat -> List (Term vs) -> Maybe String
     checkArgs _ _ _ [] = Nothing
     checkArgs depth retBinds idx (a :: as) =
-      let s = pack (stripIdx (unpack (show a)))
-          growsParam = case lookup idx retBinds of
-                         Just (Just bPos) =>
-                           let relIdx = minus (minus depth 1) bPos
-                           in termSize a > 1 && bPos < depth && elem relIdx (freeIndicesTerm 0 a)
+      let growsParam = case lookup idx retBinds of
+                         Just (Just bPos) => termSize a > 1 && bPos < depth && elem (minus (minus depth 1) bPos) (freeIndicesTerm 0 a)
                          _ => False
       in if growsParam
-           then if isInfixOf ":<" s
-                  then Just ("non-regular recursive type " ++ show tyN ++ " has a shape whose rank no analysis fixes: " ++ s)
-                  else if NatSet.elem idx paramPos
-                    then Just ("non-regular recursive data type " ++ show tyN ++ " grows parameter to " ++ s)
-                    else checkArgs depth retBinds (S idx) as
+           then let s = pack (stripIdx (unpack (show a))) in
+                if mentionsSnoc a then Just ("non-regular recursive type " ++ show tyN ++ " has a shape whose rank no analysis fixes: " ++ s)
+                else if NatSet.elem idx paramPos then Just ("non-regular recursive data type " ++ show tyN ++ " grows parameter to " ++ s)
+                else checkArgs depth retBinds (S idx) as
            else checkArgs depth retBinds (S idx) as
 
     findGrowth : {vs : Scope} -> Nat -> List (Nat, Maybe Nat) -> Term vs -> Maybe String
-    findGrowth depth retBinds tm@(App {}) =
-      let (h, args) = unwindApp tm in
-      case h of
-        Ref _ (TyCon _) tn =>
-          if tn == tyN then checkArgs depth retBinds 0 args else firstJust (map (findGrowth depth retBinds) args)
-        _ => findGrowth depth retBinds h <|> firstJust (map (findGrowth depth retBinds) args)
+    findGrowth depth retBinds tm@(App {}) = case unwindApp tm of
+      (Ref _ (TyCon _) tn, args) => if tn == tyN then checkArgs depth retBinds 0 args else head' (mapMaybe (findGrowth depth retBinds) args)
+      (h, args) => findGrowth depth retBinds h <|> head' (mapMaybe (findGrowth depth retBinds) args)
     findGrowth depth retBinds (Bind _ nm (Pi _ rig _ dom) sc) =
-      if isErased rig then findGrowth {vs = nm :: vs} (S depth) retBinds sc
-      else findGrowth depth retBinds dom <|> findGrowth {vs = nm :: vs} (S depth) retBinds sc
+      (if isErased rig then Nothing else findGrowth depth retBinds dom) <|> findGrowth {vs = nm :: vs} (S depth) retBinds sc
     findGrowth _ _ _ = Nothing
 
     checkCtor : (vs : Scope) -> Nat -> List (Nat, Maybe Nat) -> Term vs -> Maybe String
     checkCtor vs d retBinds (Bind _ nm (Pi _ rig _ dom) sc) =
-      (if isErased rig then Nothing else findGrowth {vs} d retBinds dom)
-        <|> checkCtor (nm :: vs) (S d) retBinds sc
+      (if isErased rig then Nothing else findGrowth {vs} d retBinds dom) <|> checkCtor (nm :: vs) (S d) retBinds sc
     checkCtor _ _ _ _ = Nothing
 
 ||| Look up the member sum inside a closed type-function union matching `fullN`/`tag`.
@@ -290,7 +278,7 @@ mutual
                     bindL (lowerCtors fc relPos keyArgs 0 dcons) $ \cInfos => do
                       st' <- get LSt
                       let payloadCtors = filter (\ci => not (isNil ci.fieldTys)) cInfos
-                      if show fullN == "Linear.Nat.LNat" && isUserFC st'.userMods tdef.location && length payloadCtors > 1
+                      if isLNatTyCon fullN && isUserFC st'.userMods tdef.location && length payloadCtors > 1
                         then failE (refuse RefHook fc
                                ("in-place hook type " ++ show fullN ++ " has more than one constructor with fields")
                                "an in-place type may have at most one constructor holding fields")
@@ -300,17 +288,9 @@ mutual
       _ => failE (refuse RefUnsupported fc ("expected TCon for " ++ show fullN)
                     "ensure type aliases normalize to concrete data types")
 
-  piReturnsType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool
-  piReturnsType raw = do
-    t <- normaliseHead raw
-    case t of
-      TType _ _           => pure True
-      Bind _ _ (Pi {}) sc => piReturnsType (subst (Erased EmptyFC Placeholder) sc)
-      _                   => pure False
-
   public export
   isPolyPi : ClosedTerm -> LowerM Bool
-  isPolyPi rawTy = if !(piReturnsType rawTy) then ok False else go rawTy
+  isPolyPi rawTy = if !(returnsType rawTy) then ok False else go rawTy
     where
       go : ClosedTerm -> Core (Either FrontErr Bool)
       go r = do

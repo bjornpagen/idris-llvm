@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 /* The runtime's C interface: the layouts lowered code and the runtime
- * share, which idr-lower writes constants of into static data; the ownership
+ * share, which lowering writes constants of into static data; the ownership
  * rules every entry point keeps; the ABI's constants; and the prototypes of
- * the functions lowered code does not call. idris_rt_ops.h, generated from
- * the dialect's specification, declares every function idr-lower calls. A function's
- * meaning is documented beside its definition, in runtime/.
+ * the functions lowered code does not call. idris_rt_ops.h declares every
+ * runtime entry point lowered code calls. A function's meaning is documented
+ * beside its definition, in runtime/.
  *
  * Every function the runtime exports is named by a C identifier, with no
  * `$`: each name the compiler reserves for a symbol of its own has a `$`
@@ -146,16 +146,7 @@ extern const idris_rt_built idris_rt_program_built;
 /* Its name, which the driver defines it by. */
 #define IDRIS_RT_PROGRAM_BUILT_NAME "idris_rt_program_built"
 
-/* A lifetime the program allocates into by a bump: a chain of chunks, and a
- * cursor, the first free byte of its newest chunk, which compiled code
- * threads from one cell to the next: idris_rt_arena_chunk gives where a cell
- * goes, and the next cursor is that plus the cell's bytes, a multiple of the
- * word. Its cells carry no count (their headers' count is 0) and die with
- * it: closing the chain gives every chunk back (idris_rt_arena_close), and a
- * stack lifetime's end gives back the chunks taken since its mark, the
- * cursor when it opened (idris_rt_stack_reset).
- *
- * The thread's frame stack, where a recursion on a cycle of calls keeps its
+/* The thread's frame stack, where a recursion on a cycle of calls keeps its
  * depth: frames contiguous within chunks, each its fields and its tag with
  * no header and no link, pushed once by its size (idris_rt_frame_push), read
  * below where the top frame ends (idris_rt_frame_top), and popped by its
@@ -163,12 +154,9 @@ extern const idris_rt_built idris_rt_program_built;
  * one as the spare, so a push and a pop alternating at a chunk's edge call
  * the allocator at most once. */
 
-/* The functions idr-lower calls, the ops' runtime functions and the helpers
- * no op names (the cell, array, counting, token, string-building, crash,
- * lifetime, frame-stack, account and entry functions), declared from the
- * dialect's specification, each pointer with the C type it points to, so
- * that a definition in runtime/ that does not take what lowered code passes
- * and give what it expects fails to compile. */
+/* The runtime entry points lowered code calls (declared in idris_rt_ops.h),
+ * each pointer with the C type it points to so a definition in runtime/ that
+ * drifts fails to compile. */
 #include "idris_rt_ops.h"
 
 /* The runtime a unit is compiled for, which its archive's IDRIS_RT_CHECKED
@@ -191,12 +179,12 @@ typedef idris_rt_program idris_rt_joined_program;
 #endif
 
 /* Counting has one increment and one decrement for each kind of word a
- * counted reference may be: a cell, a cell or NULL, a cell or a small value,
- * or any of the three. The lowering calls the one its type says, so each
- * tests exactly what the kind leaves open and nothing it rules out; a static
- * or saturated count is left as it is (count 0 and UINT32_MAX, above). A
- * reuse token's memory is freed with no test of its count: one proved
- * exclusive with no test at all, one that may be null testing that alone.
+ * counted reference may be: a cell, a cell or NULL, or a cell or a small
+ * value. The lowering calls the one its type says, so each tests exactly
+ * what the kind leaves open and nothing it rules out; a static or saturated
+ * count is left as it is (count 0 and UINT32_MAX, above). A reuse token's
+ * memory is freed with no test of its count: one proved exclusive with no
+ * test at all, one that may be null testing that alone.
  *
  * Ownership at the other entry points. A primitive (the string, big, output,
  * show and parse operations, which the folders call too) borrows its

@@ -4,6 +4,7 @@
 #ifndef IDR_UOP_TYPES_H
 #define IDR_UOP_TYPES_H
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <limits>
@@ -27,13 +28,8 @@ enum class OwnershipMode : uint8_t { Borrow = 0, Owned = 1, Unique = 2 };
 enum class MemEffect : uint8_t { MemNone = 0, MemRead = 1, MemArgMemRead = 2, MemWrite = 3 };
 
 constexpr uint32_t widthBits(Width w) {
-  switch (w) {
-  case Width::W8: return 8;
-  case Width::W16: return 16;
-  case Width::W32: return 32;
-  case Width::W64: return 64;
-  }
-  return 64;
+  const auto i = static_cast<uint32_t>(w);
+  return i <= 3u ? (8u << i) : 64u;
 }
 
 constexpr uint32_t widthBytes(Width w) { return widthBits(w) / 8; }
@@ -114,68 +110,39 @@ struct Ty {
   static Ty foreign(uint32_t id) { return Ty{TyTag::TForeign, Width::W64, Signedness::Signed, id, {}}; }
 };
 
-constexpr bool isFloatTy(const Ty &t) {
-  return t.tag == TyTag::TF64 || t.tag == TyTag::TF32 || t.tag == TyTag::TF16 || t.tag == TyTag::TBF16;
+namespace detail {
+enum TyFlag : uint8_t {
+  kTyScrut = 1u << 2, kTyUnbox = 1u << 3, kTyManaged = 1u << 4, kTyGpu = 1u << 5, kTyDmp = 1u << 6,
+};
+// Indexed by TyTag (0..23): low 2 bits = floatRank (0..3), upper bits = TyFlag.
+inline constexpr std::array<uint8_t, 24> kTyFlags = {{
+    kTyUnbox | kTyGpu,              kTyScrut | kTyUnbox | kTyGpu,   kTyScrut | kTyUnbox | kTyGpu,
+    3u | kTyUnbox | kTyGpu,         kTyScrut | kTyUnbox,            kTyManaged | kTyDmp,
+    kTyManaged | kTyDmp,            kTyManaged,                     kTyUnbox,
+    kTyManaged | kTyDmp,            kTyManaged,                     kTyManaged | kTyDmp,
+    kTyManaged | kTyDmp,            kTyManaged | kTyDmp,            kTyManaged | kTyDmp,
+    kTyManaged | kTyDmp,            kTyManaged | kTyDmp,            kTyManaged | kTyDmp,
+    kTyUnbox | kTyManaged,          kTyUnbox | kTyManaged,          kTyManaged,
+    2u | kTyUnbox | kTyGpu,         1u | kTyUnbox | kTyGpu,         1u | kTyUnbox | kTyGpu,
+}};
+static_assert(static_cast<size_t>(TyTag::TBF16) + 1 == kTyFlags.size(), "TyTag flag table sync");
+constexpr uint8_t tyFlags(const Ty &t) {
+  const auto i = static_cast<size_t>(t.tag);
+  return i < kTyFlags.size() ? kTyFlags[i] : kTyManaged;
 }
+} // namespace detail
 
-constexpr uint32_t floatRank(const Ty &t) {
-  switch (t.tag) {
-  case TyTag::TF16:
-  case TyTag::TBF16: return 1;
-  case TyTag::TF32: return 2;
-  case TyTag::TF64: return 3;
-  default: return 0;
-  }
-}
-
-constexpr bool isScrutTy(const Ty &t) {
-  return t.tag == TyTag::TBool || t.tag == TyTag::TInt || t.tag == TyTag::TChar;
-}
-
-constexpr bool isUnboxedScalar(const Ty &t) {
-  switch (t.tag) {
-  case TyTag::TUnit: case TyTag::TBool: case TyTag::TInt:
-  case TyTag::TF64: case TyTag::TF32: case TyTag::TF16: case TyTag::TBF16:
-  case TyTag::TChar: case TyTag::THandle: case TyTag::THolePtr: case TyTag::TReuseTok:
-    return true;
-  default: return false;
-  }
-}
-
-constexpr bool isManagedTy(const Ty &t) {
-  switch (t.tag) {
-  case TyTag::TUnit: case TyTag::TBool: case TyTag::TInt:
-  case TyTag::TF64: case TyTag::TF32: case TyTag::TF16: case TyTag::TBF16:
-  case TyTag::TChar: case TyTag::THandle:
-    return false;
-  default: return true;
-  }
-}
-
-constexpr bool isGpuScalarTy(const Ty &t) {
-  switch (t.tag) {
-  case TyTag::TUnit: case TyTag::TBool: case TyTag::TInt:
-  case TyTag::TF64: case TyTag::TF32: case TyTag::TF16: case TyTag::TBF16:
-    return true;
-  default: return false;
-  }
-}
-
+constexpr uint32_t floatRank(const Ty &t) { return detail::tyFlags(t) & 3u; }
+constexpr bool isFloatTy(const Ty &t) { return floatRank(t) != 0u; }
+constexpr bool isScrutTy(const Ty &t) { return (detail::tyFlags(t) & detail::kTyScrut) != 0u; }
+constexpr bool isUnboxedScalar(const Ty &t) { return (detail::tyFlags(t) & detail::kTyUnbox) != 0u; }
+constexpr bool isManagedTy(const Ty &t) { return (detail::tyFlags(t) & detail::kTyManaged) != 0u; }
+constexpr bool isGpuScalarTy(const Ty &t) { return (detail::tyFlags(t) & detail::kTyGpu) != 0u; }
 inline bool isGpuParamTy(const Ty &t) {
-  if ((t.tag == TyTag::TArray || t.tag == TyTag::TLArray) && !t.elems.empty())
-    return isGpuScalarTy(t.elems[0]);
-  return isGpuScalarTy(t);
+  return ((t.tag == TyTag::TArray || t.tag == TyTag::TLArray) && !t.elems.empty())
+             ? isGpuScalarTy(t.elems[0]) : isGpuScalarTy(t);
 }
-
-constexpr bool isDmpPtrTy(const Ty &t) {
-  switch (t.tag) {
-  case TyTag::TSum: case TyTag::TArray: case TyTag::TLArray: case TyTag::TStr:
-  case TyTag::TBig: case TyTag::TIORef: case TyTag::TIOArray: case TyTag::TClosure:
-  case TyTag::TMemo: case TyTag::TBuffer:
-    return true;
-  default: return false;
-  }
-}
+constexpr bool isDmpPtrTy(const Ty &t) { return (detail::tyFlags(t) & detail::kTyDmp) != 0u; }
 
 bool canBitcastTy(const Ty &a, const Ty &b);
 std::string showTy(const Ty &t);

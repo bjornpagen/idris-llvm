@@ -5,9 +5,6 @@
 
 #include "Mem/MemoryInternal.h"
 
-#include <utility>
-#include <vector>
-
 namespace idr {
 
 namespace {
@@ -18,8 +15,7 @@ std::vector<std::pair<UOpId, uint32_t>> countMultiplicities(const std::vector<UO
   std::vector<std::pair<UOpId, uint32_t>> out;
   for (UOpId u : ids) {
     auto it = std::find_if(out.begin(), out.end(), [&](const auto &p) { return p.first == u; });
-    if (it != out.end()) ++it->second;
-    else out.emplace_back(u, 1u);
+    if (it != out.end()) ++it->second; else out.emplace_back(u, 1u);
   }
   return out;
 }
@@ -29,7 +25,6 @@ void runPerceusForScope(const UIRModule &mod, FnGraph &fg, const LayoutTable &la
   if (fg.nodes.empty() || fg.regions.empty()) return;
   const PerceusScope sc = analyzePerceusScope(mod, fg, layouts, scopeRoot, fnByName);
   const uint32_t nCap = sc.origNodeCap, rCap = sc.rgnCap;
-
   std::vector<std::vector<uint8_t>> ownedAtEntry(rCap, std::vector<uint8_t>(nCap, 0u));
   std::vector<uint8_t> hasEntry(rCap, 0u), queued(rCap, 0u);
   hasEntry[scopeRoot] = queued[scopeRoot] = 1u;
@@ -46,11 +41,11 @@ void runPerceusForScope(const UIRModule &mod, FnGraph &fg, const LayoutTable &la
   };
   auto emitDup = [&](RegionId home, UOpId val, std::vector<UOpId> &out) {
     if (const UOpNode *vn = fg.findNode(val); !vn || isStrictlyLinearTy(vn->ty)) return;
-    out.push_back(appendNode(fg, Op::Dup, NF_NONE, Ty::unit(), home, {val}, ArgPayload::none())); ++stats.dupsInserted;
+    out.push_back(addDenseNode(fg, Op::Dup, Ty::unit(), home, {val}, ArgPayload::none())); ++stats.dupsInserted;
   };
   auto emitDrop = [&](RegionId home, UOpId val, std::vector<UOpId> &out) {
     if (const UOpNode *vn = fg.findNode(val)) {
-      out.push_back(appendNode(fg, Op::Drop, NF_NONE, Ty::unit(), home, {val}, ArgPayload::makeDrop(dropKindForTy(vn->ty)))); ++stats.dropsInserted;
+      out.push_back(addDenseNode(fg, Op::Drop, Ty::unit(), home, {val}, ArgPayload::makeDrop(dropKindForTy(vn->ty)))); ++stats.dropsInserted;
     }
   };
   auto dropDead = [&](RegionId home, std::vector<uint8_t> &owned, const std::vector<uint8_t> *kA, const std::vector<uint8_t> *kB, std::vector<UOpId> &out) {
@@ -109,13 +104,11 @@ void runPerceusForScope(const UIRModule &mod, FnGraph &fg, const LayoutTable &la
       if (demote) {
         dropDead(r, owned, &borAtTail, nullptr, newStmts);
         UOpNode *tn = fg.findNode(origTerm); tn->op = Op::Call; tn->ty = fg.retTy;
-        newStmts.push_back(origTerm); finalTerm = appendNode(fg, Op::Return, NF_NONE, Ty::unit(), r, {origTerm}, ArgPayload::none());
+        newStmts.push_back(origTerm); finalTerm = addDenseNode(fg, Op::Return, Ty::unit(), r, {origTerm}, ArgPayload::none());
       }
       dropDead(r, owned, nullptr, nullptr, newStmts);
     } else if (termCopy.op == Op::Switch || termCopy.op == Op::Wait) {
-      std::vector<RegionId> children{termCopy.arg.b};
-      if (termCopy.op == Op::Switch) for (const SwitchArm &arm : termCopy.arg.switchArms) children.push_back(arm.target);
-      else children.push_back(termCopy.arg.c);
+      std::vector<RegionId> children; collectChildRegions(termCopy, children);
       std::vector<uint8_t> liveAny(nCap, 0u);
       for (RegionId cr : children) if (cr < rCap && sc.inScope[cr] != 0u) unionMask(liveAny, sc.liveIn[cr]);
       dropDead(r, owned, &liveAny, nullptr, newStmts);
@@ -129,18 +122,12 @@ void runPerceusForScope(const UIRModule &mod, FnGraph &fg, const LayoutTable &la
   }
 }
 
-// Strip unused parameters from internally-called functions using an O(|N|)
-// callee->callSite index, eliminating false liveness before BorrowInfer/Perceus.
 void eliminateDeadParams(UIRModule &mod, const FnNameMap &fnByName) {
   std::vector<std::vector<std::pair<size_t, size_t>>> callSites(mod.fns.size());
-  for (size_t ci = 0u; ci < mod.fns.size(); ++ci) {
-    const auto &nodes = mod.fns[ci].nodes;
-    for (size_t ni = 0u; ni < nodes.size(); ++ni) {
-      if (nodes[ni].op == Op::Call || nodes[ni].op == Op::TailCall) {
-        if (auto it = fnByName.find(nodes[ni].arg.name); it != fnByName.end()) callSites[it->second].push_back({ci, ni});
-      }
-    }
-  }
+  for (size_t ci = 0u; ci < mod.fns.size(); ++ci)
+    for (size_t ni = 0u; ni < mod.fns[ci].nodes.size(); ++ni)
+      if (const auto &nd = mod.fns[ci].nodes[ni]; nd.op == Op::Call || nd.op == Op::TailCall)
+        if (auto it = fnByName.find(nd.arg.name); it != fnByName.end()) callSites[it->second].push_back({ci, ni});
   for (bool changed = true; changed;) {
     changed = false;
     for (size_t fi = 0u; fi < mod.fns.size(); ++fi) {
@@ -153,8 +140,7 @@ void eliminateDeadParams(UIRModule &mod, const FnNameMap &fnByName) {
         for (UOpId s : nd.src) for (size_t pi = 0u; pi < root->params.size(); ++pi) if (root->params[pi] == s) keep[pi] = 1u;
       if (std::all_of(keep.begin(), keep.end(), [](uint8_t k) { return k != 0u; })) continue;
       changed = true;
-      std::vector<FnParam> newParams; std::vector<UOpId> newRootParams;
-      uint32_t nextIdx = 0u;
+      std::vector<FnParam> newParams; std::vector<UOpId> newRootParams; uint32_t nextIdx = 0u;
       for (size_t pi = 0u; pi < fg.params.size(); ++pi) {
         if (keep[pi] == 0u) continue;
         newParams.push_back(fg.params[pi]); newRootParams.push_back(root->params[pi]);
@@ -163,8 +149,7 @@ void eliminateDeadParams(UIRModule &mod, const FnNameMap &fnByName) {
       }
       fg.params = std::move(newParams); root->params = std::move(newRootParams);
       for (auto [ci, ni] : callSites[fi]) {
-        UOpNode &nd = mod.fns[ci].nodes[ni];
-        if (nd.src.size() != keep.size()) continue;
+        UOpNode &nd = mod.fns[ci].nodes[ni]; if (nd.src.size() != keep.size()) continue;
         std::vector<UOpId> filtered; filtered.reserve(nextIdx);
         for (size_t pi = 0u; pi < keep.size(); ++pi) if (keep[pi] != 0u) filtered.push_back(nd.src[pi]);
         nd.src = std::move(filtered);
@@ -179,19 +164,13 @@ MemoryStats runMemoryPass(UIRModule &mod, const LayoutTable &layouts) {
   MemoryStats stats;
   const ModuleProps props = analyzeModule(mod);
   mem::runStaticPromotion(mod, props, stats);
-
-  mem::FnNameMap fnByName;
-  fnByName.reserve(mod.fns.size());
-  for (size_t i = 0u; i < mod.fns.size(); ++i) fnByName.emplace(mod.fns[i].fnName, i);
-
+  const auto fnByName = gu::buildFnNameMap<>(mod);
   eliminateDeadParams(mod, fnByName);
   mem::runBorrowInference(mod, layouts, fnByName, stats);
   for (FnGraph &fg : mod.fns) {
     mem::anchorFloatingHeapReads(fg, layouts);
     std::vector<RegionId> scopeRoots{fg.root};
-    for (const RegionNode &rn : fg.regions) {
-      if (rn.rgnId != fg.root && mem::isIsolatedRegionKind(rn.kind)) scopeRoots.push_back(rn.rgnId);
-    }
+    for (const RegionNode &rn : fg.regions) if (rn.rgnId != fg.root && gu::isIsolatedRegionKind(rn.kind)) scopeRoots.push_back(rn.rgnId);
     for (RegionId rootR : scopeRoots) runPerceusForScope(mod, fg, layouts, rootR, fnByName, stats);
   }
   for (FnGraph &fg : mod.fns) mem::runReusePairing(fg, layouts, stats);

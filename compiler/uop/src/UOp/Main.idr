@@ -17,6 +17,7 @@ import UOp.ExtSym
 import UOp.LowerProofs
 import UOp.Module
 import UOp.Op
+import UOp.Pass.Test
 import UOp.Proofs
 import UOp.Props
 import UOp.Rewrite
@@ -558,10 +559,14 @@ runSuite = do
   searchCount <- runSmallScopeSearch [0, 1, -1, 42, 9223372036854775807] [0, 1, -1, 7, -9223372036854775808] [False, True] [0, 1, -5, 1000]
   r73 <- assertEq "small-scope search 200/200 diff+wire+rewrite cases" 200 searchCount
 
-  Right [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17, r18, r19, r20,
-         r21, r22, r23, r24, r25, r26, r27, r28, r29, r30, r31, r31b, r32, r33, r34, r35, r36, r37, r38, r39, r40,
-         r41, r42, r43, r44, r45, r46, r47, r48, r49, r50, r51, r51b, r52, r53, r54, r55, r56, r57, r58, r59, r60,
-         r61, r62, r63, r64, r65, r66, r67, r68, r69, r70, r71, r72a, r72b, r72c, r72d, r72e, r72f, r72g, r73]
+  -- 17. Pure Idris 2 middle-end passes (Defunc & Layout)
+  passLines <- runPassSuite
+
+  Right ([r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17, r18, r19, r20,
+          r21, r22, r23, r24, r25, r26, r27, r28, r29, r30, r31, r31b, r32, r33, r34, r35, r36, r37, r38, r39, r40,
+          r41, r42, r43, r44, r45, r46, r47, r48, r49, r50, r51, r51b, r52, r53, r54, r55, r56, r57, r58, r59, r60,
+          r61, r62, r63, r64, r65, r66, r67, r68, r69, r70, r71, r72a, r72b, r72c, r72d, r72e, r72f, r72g, r73]
+         ++ passLines)
   where
     checkLebCases : List (Nat, Nat) -> Either String String
     checkLebCases [] = Right "PASS: compact LEB128 exact byte lengths & round-trips (0..2^21)"

@@ -11,14 +11,7 @@ namespace idr {
 
 FnBuilder::FnBuilder(std::string fnName, std::vector<FnParam> params, Ty retTy) {
   fn.fnName = std::move(fnName); fn.params = std::move(params); fn.retTy = std::move(retTy);
-  fn.root = 0; curRgn = 0;
-  fn.regions.push_back(RegionNode{0, std::nullopt, RegionKind::FnBody, {}, {}, kNoUOp});
-  rgnStack.push_back(0); pureScopes.emplace_back();
-  for (uint32_t i = 0; i < static_cast<uint32_t>(fn.params.size()); ++i) {
-    const UOpId pid = allocRaw(Op::Param, 0, fn.params[i].ty, 0, {}, ArgPayload::makeParamSlot(i, fn.params[i].mode));
-    fn.regions[0].params.push_back(pid);
-    rootParamIds.push_back(pid);
-  }
+  fn.root = pushRegion(std::nullopt, RegionKind::FnBody, fn.params, &rootParamIds);
 }
 
 UOpId FnBuilder::allocRaw(Op op, uint16_t flags, Ty ty, RegionId home, std::vector<UOpId> src, ArgPayload arg) {
@@ -27,9 +20,10 @@ UOpId FnBuilder::allocRaw(Op op, uint16_t flags, Ty ty, RegionId home, std::vect
   return id;
 }
 
-RegionId FnBuilder::enterSubRegion(RegionKind kind, std::span<const FnParam> params, std::vector<UOpId> *outParamIds) {
+RegionId FnBuilder::pushRegion(std::optional<RegionId> parent, RegionKind kind, std::span<const FnParam> params,
+                               std::vector<UOpId> *outParamIds) {
   const auto rid = static_cast<RegionId>(fn.regions.size());
-  fn.regions.push_back(RegionNode{rid, curRgn, kind, {}, {}, kNoUOp});
+  fn.regions.push_back(RegionNode{rid, parent, kind, {}, {}, kNoUOp});
   rgnStack.push_back(rid); pureScopes.emplace_back(); curRgn = rid;
   if (outParamIds) outParamIds->clear();
   for (uint32_t i = 0; i < static_cast<uint32_t>(params.size()); ++i) {
@@ -38,6 +32,10 @@ RegionId FnBuilder::enterSubRegion(RegionKind kind, std::span<const FnParam> par
     if (outParamIds) outParamIds->push_back(pid);
   }
   return rid;
+}
+
+RegionId FnBuilder::enterSubRegion(RegionKind kind, std::span<const FnParam> params, std::vector<UOpId> *outParamIds) {
+  return pushRegion(curRgn, kind, params, outParamIds);
 }
 
 void FnBuilder::finishSubRegion(UOpId terminator) {
@@ -63,18 +61,6 @@ UOpId FnBuilder::emitPure(Op op, Ty ty, std::vector<UOpId> src, ArgPayload arg, 
   return id;
 }
 
-UOpId FnBuilder::emitConst(ConstVal cv, std::optional<Ty> explicitTy) {
-  Ty t = explicitTy ? std::move(*explicitTy) : cv.typeOf();
-  return emitPure(Op::Const, std::move(t), {}, ArgPayload::makeConst(std::move(cv)));
-}
-UOpId FnBuilder::emitAlu(AluOp op, Ty resTy, std::vector<UOpId> src) { return emitPure(Op::Alu, std::move(resTy), std::move(src), ArgPayload::makeAlu(op)); }
-UOpId FnBuilder::emitCast(CastOp op, Ty dstTy, UOpId src) { return emitPure(Op::Cast, std::move(dstTy), {src}, ArgPayload::makeCast(op)); }
-UOpId FnBuilder::emitWhere(Ty ty, UOpId cond, UOpId tVal, UOpId fVal) { return emitPure(Op::Where, std::move(ty), {cond, tVal, fVal}, ArgPayload::none()); }
-UOpId FnBuilder::emitField(uint32_t sumId, uint32_t ctorId, uint32_t fieldIdx, Ty fTy, UOpId cell) {
-  return emitPure(Op::Field, std::move(fTy), {cell}, ArgPayload::makeField(sumId, ctorId, fieldIdx));
-}
-UOpId FnBuilder::emitTag(UOpId cell) { return emitPure(Op::Tag, Ty::u32(), {cell}, ArgPayload::none()); }
-
 void FnBuilder::barrierHeapReads() {
   for (auto &layer : pureScopes) std::erase_if(layer, [](const ScopeEntry &e) { return detail::isHeapReadOp(e.op); });
 }
@@ -91,10 +77,5 @@ UOpId FnBuilder::emitStmt(Op op, Ty ty, std::vector<UOpId> src, ArgPayload arg, 
   fn.regions[curRgn].stmts.push_back(id);
   return id;
 }
-
-UOpId FnBuilder::emitTerm(Op op, std::vector<UOpId> src, ArgPayload arg, uint16_t flags) {
-  return allocRaw(op, flags, Ty::unit(), curRgn, std::move(src), std::move(arg));
-}
-FnGraph FnBuilder::finish(UOpId rootTerm) { fn.regions[fn.root].term = rootTerm; return std::move(fn); }
 
 } // namespace idr

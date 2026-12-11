@@ -4,15 +4,10 @@
 #ifndef IDR_EMIT_PTX_INTERNAL_H
 #define IDR_EMIT_PTX_INTERNAL_H
 
+#include "Emit/GpuCommon.h"
 #include "EmitPTX.h"
 
-#include <cstdint>
-#include <optional>
-#include <span>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
+#include <array>
 
 namespace idr::ptx {
 
@@ -28,6 +23,9 @@ struct PtxTyInfo {
 struct PtxRegBank {
   uint32_t cnt[6] = {};
   std::string alloc(PtxRegClass c);
+  template <size_t N> std::array<std::string, N> allocN(PtxRegClass c) {
+    std::array<std::string, N> r; for (auto &s : r) s = alloc(c); return r;
+  }
   std::string rP() { return alloc(PtxRegClass::Pred); }
   std::string r32() { return alloc(PtxRegClass::S32); }
   std::string r64() { return alloc(PtxRegClass::S64); }
@@ -41,44 +39,46 @@ PtxTyInfo ptxElemInfo(const Ty &t);
 std::string hexF32(float f);
 std::string hexF64(double d);
 std::string ptxIdentityLit(AcOp ac, const Ty &t);
-uint32_t maxNodeId(const FnGraph &fg);
-std::optional<int64_t> constInt64(const FnGraph &fg, UOpId id);
-uint32_t rangeDepth(const FnGraph &fg, RegionId cur);
 
-struct PtxArrayViewInfo { UOpId base = kNoUOp, offset = kNoUOp; std::vector<UOpId> strides; };
-
-struct PtxKernelEmitter {
-  const GpuKernelSpec &spec;
-  const FnGraph &fg;
-  bool hasImplicitOut = false, use2D = false;
-  uint32_t globalAxisIdx = 0, localAxisIdx = 0, lblIdx = 0;
+struct PtxKernelEmitter : gpu::GpuKernelBase {
+  uint32_t lblIdx = 0;
   PtxRegBank regs;
   std::string sharedDecls, body, outBufReg;
-  std::vector<std::string> regOf;
-  std::vector<bool> emitted, anchored, sharedBuf;
-  std::vector<std::optional<PtxArrayViewInfo>> views;
-  std::vector<RegionId> pendingJoins;
-  std::optional<std::string> error;
+  std::vector<bool> sharedBuf;
 
-  explicit PtxKernelEmitter(const GpuKernelSpec &s);
+  explicit PtxKernelEmitter(const GpuKernelSpec &s) : GpuKernelBase(s), sharedBuf(varName.size(), false) {}
 
   void insn(std::string_view t) { body += "  "; body.append(t); body.push_back('\n'); }
   void label(std::string_view n) { body.append(n); body += ":\n"; }
   std::string freshLbl(std::string_view p) { return "L_" + std::string(p) + "_" + std::to_string(lblIdx++); }
-  void bind(UOpId id, std::string r) { if (id < regOf.size()) { regOf[id] = std::move(r); emitted[id] = true; } }
-  std::string reg(UOpId id) const { return (id < regOf.size() && !regOf[id].empty()) ? regOf[id] : "%r0"; }
+  void bind(UOpId id, std::string r) { bindVar(id, std::move(r)); }
+  std::string reg(UOpId id) const { return (id < varName.size() && !varName[id].empty()) ? varName[id] : "%r0"; }
   void mov(std::string_view ty, std::string_view dst, std::string_view src) {
-    insn("mov" + std::string(ty) + " " + std::string(dst) + ", " + std::string(src) + ";");
+    op("mov" + std::string(ty), dst, src);
+  }
+  void op(std::string_view opc, std::string_view a, std::string_view b) {
+    insn(std::string(opc) + " " + std::string(a) + ", " + std::string(b) + ";");
+  }
+  void op(std::string_view opc, std::string_view a, std::string_view b, std::string_view c) {
+    insn(std::string(opc) + " " + std::string(a) + ", " + std::string(b) + ", " + std::string(c) + ";");
+  }
+  std::string cvt64(std::string_view r32) {
+    std::string r = regs.r64();
+    insn("cvt.s64.s32 " + r + ", " + std::string(r32) + ";");
+    return r;
+  }
+  void brUnless(std::string_view cmp, std::string_view a, std::string_view b, std::string_view lbl) {
+    const std::string p = regs.rP();
+    insn("setp." + std::string(cmp) + " " + p + ", " + std::string(a) + ", " + std::string(b) + ";");
+    insn("@!" + p + " bra " + std::string(lbl) + ";");
   }
 
   template <class BodyFn>
   bool emitCountedLoop(std::string_view pfx, const std::string &iv, const std::string &limit,
                        const std::string &step, BodyFn &&emitBody) {
     const std::string hdr = freshLbl(std::string(pfx) + "_hdr"), end = freshLbl(std::string(pfx) + "_end");
-    const std::string pDone = regs.rP();
     label(hdr);
-    insn("setp.ge.s64 " + pDone + ", " + iv + ", " + limit + ";");
-    insn("@" + pDone + " bra " + end + ";");
+    brUnless("lt.s64", iv, limit, end);
     if (!emitBody()) return false;
     insn("add.s64 " + iv + ", " + iv + ", " + step + ";");
     insn("bra " + hdr + ";");
@@ -98,8 +98,11 @@ struct PtxKernelEmitter {
 
   bool emitAlu(const UOpNode &n);
   bool emitPureNode(const UOpNode &n);
-  bool flushReadyPures(RegionId rgnId);
-  bool emitStmtsSpan(RegionId rgnId, std::span<const UOpId> stmts);
+  bool emitStmtsSpan(RegionId rgnId, std::span<const UOpId> stmts) {
+    return GpuKernelBase::emitStmtsSpan(
+        rgnId, stmts, [&](const UOpNode &n) { return emitPureNode(n); },
+        [&](const UOpNode &n) { return emitStmt(n); });
+  }
   bool emitReduceStep(RegionId bodyRgn, const std::string &accReg, AcOp ac, const Ty &accTy);
   bool emitStmt(const UOpNode &n);
   bool emitRegion(RegionId rgnId, std::optional<std::pair<RegionId, std::string>> activeLoop);

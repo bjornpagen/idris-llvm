@@ -168,15 +168,6 @@ void say(Message &m, const CountOfDeadCell &) noexcept {
 void say(Message &m, const ClaimedCellReferenced &) noexcept {
   internal(m, idr::endings::Internal::ClaimedCellReferenced);
 }
-void say(Message &m, const FrameBoundExceeded &ending) noexcept {
-  internal(m, idr::endings::Internal::FrameBoundExceeded);
-  m.add(" ");
-  m.add(ending.function);
-  m.add(" held ");
-  m.number(rt::strings::decimalOf(ending.held));
-  m.add(", its bound ");
-  m.number(rt::strings::decimalOf(ending.bound));
-}
 void say(Message &m, const AllocatorFailed &ending) noexcept {
   internal(m, idr::endings::Internal::AllocatorFailed);
   m.add(" ");
@@ -259,7 +250,6 @@ template void end(const StackExhausted &) noexcept;
 template void end(const CellsLeaked &) noexcept;
 template void end(const CountOfDeadCell &) noexcept;
 template void end(const ClaimedCellReferenced &) noexcept;
-template void end(const FrameBoundExceeded &) noexcept;
 template void end(const AllocatorFailed &) noexcept;
 template void end(const LibraryFailed &) noexcept;
 

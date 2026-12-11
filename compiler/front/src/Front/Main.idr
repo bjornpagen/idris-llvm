@@ -49,17 +49,9 @@ data Action = ActCompile String String | ActBuildPkg PkgCommand String
 record CliConfig where
   constructor MkCliConfig
   action       : Maybe Action
-  inputFile    : Maybe String
-  outputFile   : Maybe String
-  sourceDir    : Maybe String
-  prefixDir    : Maybe String
-  pkgPaths     : List String
-  packages     : List String
-  noPrelude    : Bool
-  dumpUir      : Bool
-  verifyUir    : Bool
-  totalDefault : Bool
-  traceLower   : Bool
+  inputFile, outputFile, sourceDir, prefixDir : Maybe String
+  pkgPaths, packages : List String
+  noPrelude, dumpUir, verifyUir, totalDefault, traceLower : Bool
 
 defaultConfig : CliConfig
 defaultConfig = MkCliConfig Nothing Nothing Nothing Nothing Nothing [] [] False False True False False
@@ -67,34 +59,28 @@ defaultConfig = MkCliConfig Nothing Nothing Nothing Nothing Nothing [] [] False 
 parseCli : List String -> Either String CliConfig
 parseCli args = go args defaultConfig
   where
-    finish : CliConfig -> Either String CliConfig
-    finish cfg = case cfg.action of
+    go : List String -> CliConfig -> Either String CliConfig
+    go [] cfg = case cfg.action of
       Just _  => Right cfg
       Nothing => case (cfg.inputFile, cfg.outputFile) of
         (Just inp, Just out) => Right ({ action := Just (ActCompile inp out) } cfg)
-        (Nothing, _)         => Left "missing input .idr file"
-        (_, Nothing)         => Left "missing -o <output.uir>"
-
-    go : List String -> CliConfig -> Either String CliConfig
-    go [] cfg = finish cfg
-    go ("-o" :: out :: rest) cfg             = go rest ({ outputFile := Just out } cfg)
-    go ("--dump-uir" :: rest) cfg            = go rest ({ dumpUir := True } cfg)
-    go ("--no-verify" :: rest) cfg           = go rest ({ verifyUir := False } cfg)
-    go ("--no-prelude" :: rest) cfg          = go rest ({ noPrelude := True } cfg)
-    go ("--total" :: rest) cfg               = go rest ({ totalDefault := True } cfg)
-    go ("--trace" :: rest) cfg               = go rest ({ traceLower := True } cfg)
-    go ("--source-dir" :: dir :: rest) cfg   = go rest ({ sourceDir := Just dir } cfg)
-    go ("--prefix" :: dir :: rest) cfg       = go rest ({ prefixDir := Just dir } cfg)
-    go ("--package-path" :: dir :: rest) cfg = go rest ({ pkgPaths $= (++ [dir]) } cfg)
-    go ("-p" :: pkg :: rest) cfg             = go rest ({ packages $= (++ [pkg]) } cfg)
-    go ("--package" :: pkg :: rest) cfg      = go rest ({ packages $= (++ [pkg]) } cfg)
-    go ("--install-pkg" :: p :: rest) cfg    = go rest ({ action := Just (ActBuildPkg Install p) } cfg)
-    go ("--build-pkg" :: p :: rest) cfg      = go rest ({ action := Just (ActBuildPkg Build p) } cfg)
-    go (arg :: rest) cfg =
+        (Nothing, _) => Left "missing input .idr file"; (_, Nothing) => Left "missing -o <output.uir>"
+    go ("-o" :: out :: r) c             = go r ({ outputFile := Just out } c)
+    go ("--dump-uir" :: r) c            = go r ({ dumpUir := True } c)
+    go ("--no-verify" :: r) c           = go r ({ verifyUir := False } c)
+    go ("--no-prelude" :: r) c          = go r ({ noPrelude := True } c)
+    go ("--total" :: r) c               = go r ({ totalDefault := True } c)
+    go ("--trace" :: r) c               = go r ({ traceLower := True } c)
+    go ("--source-dir" :: d :: r) c     = go r ({ sourceDir := Just d } c)
+    go ("--prefix" :: d :: r) c         = go r ({ prefixDir := Just d } c)
+    go ("--package-path" :: d :: r) c   = go r ({ pkgPaths $= (++ [d]) } c)
+    go ("-p" :: p :: r) c               = go r ({ packages $= (++ [p]) } c)
+    go ("--package" :: p :: r) c        = go r ({ packages $= (++ [p]) } c)
+    go ("--install-pkg" :: p :: r) c    = go r ({ action := Just (ActBuildPkg Install p) } c)
+    go ("--build-pkg" :: p :: r) c      = go r ({ action := Just (ActBuildPkg Build p) } c)
+    go (arg :: r) c =
       if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
-      else case cfg.inputFile of
-        Nothing => go rest ({ inputFile := Just arg } cfg)
-        Just _  => Left ("multiple input files given: " ++ arg)
+      else case c.inputFile of Nothing => go r ({ inputFile := Just arg } c); Just _ => Left ("multiple input files given: " ++ arg)
 
 writeBytesRaw : String -> List Bits8 -> IO (Either String ())
 writeBytesRaw path bytes = do
@@ -130,80 +116,54 @@ configurePkgPaths cfg = do
   whenJust cfg.prefixDir $ \dir => setPrefix dir >> pkgGlobalDirectory >>= addPackageSearchPath
   traverse_ addPackageSearchPath cfg.pkgPaths
 
-configureSession : {auto c : Ref Ctxt Defs} -> CliConfig -> Core ()
-configureSession cfg = do
-  configurePkgPaths cfg
-  when cfg.noPrelude $ updateSession { noprelude := True }
-  when cfg.totalDefault $ updateSession { totalReq := Total }
-  when (not cfg.noPrelude) $ addPkgIfPresent "prelude" >> addPkgIfPresent "base"
-  traverse_ (\p => if p == "contrib" then addPkgIfPresent p else addPkgDir p anyBounds) cfg.packages
-
 errorToRefusal : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                  {auto o : Ref ROpts REPLOpts} -> CliConfig -> Error -> Core FrontErr
 errorToRefusal cfg err = do
   txt <- host.errorText err
   let loc = fcToLoc (fromMaybe EmptyFC (getErrorLoc err))
-  case err of
-    Unsupported fc _ => pure (ErrDiag (MkDiag RefUnsupported txt (fcToLoc fc) "remove the unsupported construct"))
-    ModuleNotFound fc _ =>
-      let kind = if elem "contrib" cfg.packages then RefProgram else RefElaboration in
-      pure (ErrDiag (MkDiag kind txt (fcToLoc fc) "ensure all imported modules are available"))
-    _ => pure (ErrDiag (MkDiag RefElaboration txt loc "fix the Idris 2 type or elaboration error"))
+  pure $ ErrDiag $ case err of
+    Unsupported fc _    => MkDiag RefUnsupported txt (fcToLoc fc) "remove the unsupported construct"
+    ModuleNotFound fc _ => MkDiag (if elem "contrib" cfg.packages then RefProgram else RefElaboration) txt (fcToLoc fc) "ensure all imported modules are available"
+    _                   => MkDiag RefElaboration txt loc "fix the Idris 2 type or elaboration error"
+
+withSession : REPLOpts -> ({auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto o : Ref ROpts REPLOpts} -> Core a) -> Core a
+withSession opts act = do c <- newRef Ctxt !initDefs; s <- newRef Syn initSyntax; o <- newRef ROpts opts; act
 
 compileFile : CliConfig -> String -> String -> Core (Either FrontErr ())
-compileFile cfg inputPath outputPath = do
-  defs0 <- initDefs
-  c <- newRef Ctxt defs0
-  s <- newRef Syn initSyntax
-  o <- newRef ROpts (defaultOpts ErrorLvl)
-  catch runCompile (\err => Left <$> errorToRefusal cfg err)
-  where
-    runCompile : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                 {auto o : Ref ROpts REPLOpts} -> Core (Either FrontErr ())
-    runCompile = do
-      configureSession cfg
-      let (dir, fname) = case cfg.sourceDir of
-            Just sdir =>
-              let pref = sdir ++ "/"
-                  rel  = if isPrefixOf pref inputPath then pack (drop (length pref) (unpack inputPath)) else inputPath
-              in (sdir, rel)
-            Nothing => fromMaybe (".", inputPath) (splitParent inputPath)
-      setWorkingDir dir
-      setBuildDir (maybe "." fst (splitParent outputPath) </> ".idris-build")
-      mainMod <- ctxtPathToNS fname
-      case !(host.buildMain mainMod fname) of
-        NotBuilt (e ::: _) => Left <$> errorToRefusal cfg e
-        Reloaded _ => do
-          Right mod <- lowerModule mainMod cfg.verifyUir cfg.traceLower | Left ferr => pure (Left ferr)
-          when cfg.dumpUir $ coreLift (putStr (dumpModuleAscii mod))
-          Right () <- coreLift (writeBytesRaw outputPath (encodeModule mod)) | Left ioMsg => pure (Left (ErrIO ioMsg))
-          pure (Right ())
+compileFile cfg inputPath outputPath = withSession (defaultOpts ErrorLvl) $
+  catch (do
+    configurePkgPaths cfg
+    when cfg.noPrelude $ updateSession { noprelude := True }
+    when cfg.totalDefault $ updateSession { totalReq := Total }
+    when (not cfg.noPrelude) $ addPkgIfPresent "prelude" >> addPkgIfPresent "base"
+    traverse_ (\p => if p == "contrib" then addPkgIfPresent p else addPkgDir p anyBounds) cfg.packages
+    let (dir, fname) = case cfg.sourceDir of
+          Just sdir => let pref = sdir ++ "/" in (sdir, if isPrefixOf pref inputPath then pack (drop (length pref) (unpack inputPath)) else inputPath)
+          Nothing   => fromMaybe (".", inputPath) (splitParent inputPath)
+    setWorkingDir dir; setBuildDir (maybe "." fst (splitParent outputPath) </> ".idris-build")
+    mainMod <- ctxtPathToNS fname
+    case !(host.buildMain mainMod fname) of
+      NotBuilt (e ::: _) => Left <$> errorToRefusal cfg e
+      Reloaded _ => do
+        Right mod <- lowerModule mainMod cfg.verifyUir cfg.traceLower | Left ferr => pure (Left ferr)
+        when cfg.dumpUir $ coreLift (putStr (dumpModuleAscii mod))
+        Right () <- coreLift (writeBytesRaw outputPath (encodeModule mod)) | Left ioMsg => pure (Left (ErrIO ioMsg))
+        pure (Right ()))
+    (\err => Left <$> errorToRefusal cfg err)
 
 runPkgAction : CliConfig -> PkgCommand -> String -> Core (Either FrontErr ())
-runPkgAction cfg cmd pkgFile = do
-  defs0 <- initDefs
-  c <- newRef Ctxt defs0
-  s <- newRef Syn initSyntax
-  o <- newRef ROpts (defaultOpts InfoLvl)
-  configurePkgPaths cfg
-  when (not cfg.noPrelude) $ addPkgIfPresent "prelude"
-  host.processPackage cmd pkgFile
-  pure (Right ())
+runPkgAction cfg cmd pkgFile = withSession (defaultOpts InfoLvl) $ do
+  configurePkgPaths cfg; when (not cfg.noPrelude) $ addPkgIfPresent "prelude"
+  host.processPackage cmd pkgFile; pure (Right ())
 
 resolveOutputPath : String -> IO String
-resolveOutputPath p =
-  if isAbsolute p then pure p else maybe p (</> p) <$> currentDir
+resolveOutputPath p = if isAbsolute p then pure p else maybe p (</> p) <$> currentDir
 
 usageText : String
-usageText =
-  "usage: idris-llvm-front <input.idr> -o <output.uir> [--dump-uir] [--no-prelude] "
-  ++ "[--prefix <dir>] [--package-path <dir>] [-p <pkg>] [--total] [--no-verify]\n"
-  ++ "       idris-llvm-front --install-pkg <pkg.ipkg> --prefix <dir>"
+usageText = "usage: idris-llvm-front <input.idr> -o <output.uir> [--dump-uir] [--no-prelude] [--prefix <dir>] [--package-path <dir>] [-p <pkg>] [--total] [--no-verify]\n       idris-llvm-front --install-pkg <pkg.ipkg> --prefix <dir>"
 
 frontErrExit : FrontErr -> ExitCode
-frontErrExit (ErrDiag _)  = ExitFailure 3
-frontErrExit (ErrUsage _) = ExitFailure 2
-frontErrExit (ErrIO _)    = ExitFailure 1
+frontErrExit (ErrDiag _) = ExitFailure 3; frontErrExit (ErrUsage _) = ExitFailure 2; frontErrExit (ErrIO _) = ExitFailure 1
 
 runCoreAction : Core (Either FrontErr ()) -> (Error -> String) -> ExitCode -> IO ()
 runCoreAction act fmtErr errCode =

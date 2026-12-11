@@ -4,30 +4,17 @@
 #ifndef IDR_OPT_REWRITE_INTERNAL_H
 #define IDR_OPT_REWRITE_INTERNAL_H
 
+#include "Opt/GraphUtil.h"
 #include "Props.h"
 #include "Rewrite.h"
 
-#include <algorithm>
 #include <cstddef>
-#include <limits>
-#include <optional>
-#include <span>
-#include <string>
-#include <string_view>
-#include <unordered_map>
 #include <unordered_set>
-#include <vector>
 
 namespace idr::rw {
 
-constexpr uint64_t widthMask(Width w) { return w == Width::W8 ? 0xFFu : w == Width::W16 ? 0xFFFFu : w == Width::W32 ? 0xFFFFFFFFu : ~uint64_t{0}; }
-constexpr int64_t widthMinSigned(Width w) { return w == Width::W8 ? -128 : w == Width::W16 ? -32768 : w == Width::W32 ? -2147483648LL : std::numeric_limits<int64_t>::min(); }
-constexpr int64_t widthMaxSigned(Width w) { return w == Width::W8 ? 127 : w == Width::W16 ? 32767 : w == Width::W32 ? 2147483647LL : std::numeric_limits<int64_t>::max(); }
-constexpr uint64_t maskBits(Width w, uint64_t x) { return x & widthMask(w); }
-constexpr int64_t toSigned(Width w, uint64_t raw) {
-  const uint64_t u = maskBits(w, raw);
-  return w == Width::W8 ? static_cast<int8_t>(u) : w == Width::W16 ? static_cast<int16_t>(u) : w == Width::W32 ? static_cast<int32_t>(u) : static_cast<int64_t>(u);
-}
+using namespace idr::gu;
+
 inline ConstVal canonicalBits(Width w, Signedness s, uint64_t raw) {
   const uint64_t u = maskBits(w, raw);
   return s == Signedness::Signed ? ConstVal::bits(w, s, toSigned(w, u)) : ConstVal::bitsU(w, u);
@@ -35,9 +22,23 @@ inline ConstVal canonicalBits(Width w, Signedness s, uint64_t raw) {
 constexpr uint64_t rawBitsOf(const ConstVal &c) { return maskBits(c.width, c.intVal.toUInt64()); }
 constexpr bool isFiniteF64Bits(uint64_t b) { return (b & 0x7FF0000000000000uLL) != 0x7FF0000000000000uLL; }
 constexpr bool isHeapReadOp(Op op) { return op == Op::Field || op == Op::Tag || op == Op::ArrayIndex; }
-constexpr bool isIsolatedRegionKind(RegionKind rk) { return rk == RegionKind::UpdateBody || rk == RegionKind::Lambda || rk == RegionKind::Memo; }
 inline void killNode(FnGraph &fg, UOpId u, RegionId home) {
   fg.nodes[u] = UOpNode{u, Op::Const, 0, Ty::unit(), home, {}, ArgPayload::makeConst(ConstVal::unit())};
+}
+inline void reparentRegion(FnGraph &fg, RegionId fromR, RegionId toR) {
+  for (UOpNode &nd : fg.nodes) if (nd.home == fromR) nd.home = toR;
+  for (RegionNode &rn : fg.regions) if (rn.parent == fromR) rn.parent = toR;
+}
+template <class T, class R>
+void spliceReplace(std::vector<T> &v, size_t pos, const R &repl) {
+  v.erase(v.begin() + static_cast<std::ptrdiff_t>(pos));
+  v.insert(v.begin() + static_cast<std::ptrdiff_t>(pos), repl.begin(), repl.end());
+}
+inline void demoteTailCall(FnGraph &fg, UOpId tid, RegionId h, const Ty &retTy, Op newTermOp, ArgPayload newTermArg) {
+  fg.nodes[tid].op = Op::Call; fg.nodes[tid].ty = retTy;
+  fg.nodes[tid].flags &= static_cast<uint16_t>(~NF_MUST_TAIL);
+  fg.regions[h].stmts.push_back(tid);
+  fg.regions[h].term = addDenseNode(fg, newTermOp, Ty::unit(), h, {tid}, std::move(newTermArg));
 }
 
 struct ZoneState {
@@ -72,9 +73,12 @@ struct ScopeStack {
   std::vector<std::vector<CseEntry>> layers;
   std::vector<std::unordered_map<UOpId, ConInfo>> conLayers;
   void push(RegionId r) { rgns.push_back(r); layers.emplace_back(); conLayers.emplace_back(); }
-  void barrierHeapReads() {
+  void barrierHeapReads(bool dropImmutableCons = false) {
     for (auto &l : layers) std::erase_if(l, [](const CseEntry &e) { return isHeapReadOp(e.op); });
-    for (auto &cl : conLayers) cl.clear();
+    for (auto &cl : conLayers) {
+      if (dropImmutableCons) cl.clear();
+      else std::erase_if(cl, [](const auto &kv) { return kv.second.holeMask != 0u; });
+    }
   }
   std::optional<UOpId> lookupCse(const FnGraph &fg, Op op, const Ty &ty, const std::vector<UOpId> &src, const ArgPayload &arg) const {
     for (size_t d = layers.size(); d > 0; --d) {
@@ -101,37 +105,32 @@ struct RewriteCtx {
   UOpId emitConstIn(RegionId home, ScopeStack &sc, const Ty &ty, ConstVal cv) const {
     const ArgPayload arg = ArgPayload::makeConst(std::move(cv)); static const std::vector<UOpId> kNoSrc;
     if (auto hit = sc.lookupCse(fg, Op::Const, ty, kNoSrc, arg)) return *hit;
-    const auto id = static_cast<UOpId>(fg.nodes.size());
-    fg.nodes.push_back(UOpNode{id, Op::Const, 0, ty, home, {}, arg});
+    const UOpId id = addDenseNode(fg, Op::Const, ty, home, {}, arg);
     alias.push_back(id); pureDone.push_back(1); isStmt.push_back(0);
     sc.layers.back().push_back(CseEntry{Op::Const, ty, {}, arg, id}); return id;
   }
 };
 
-template <class F>
-void mapArgRegions(ArgPayload &arg, F &&mapR) {
-  switch (arg.tag) {
-  case ArgTag::Region: case ArgTag::Jump: case ArgTag::Lambda: case ArgTag::MemoDelay:
-  case ArgTag::ArrayBuild: case ArgTag::Range: case ArgTag::Reduce: case ArgTag::ArrayUpdate: arg.b = mapR(arg.b); break;
-  case ArgTag::Switch: arg.b = mapR(arg.b); for (auto &arm : arg.switchArms) arm.target = mapR(arm.target); break;
-  case ArgTag::Wait: arg.b = mapR(arg.b); arg.c = mapR(arg.c); break;
-  default: break;
-  }
-}
+struct ModuleEffSummary {
+  ModuleProps props;
+  std::unordered_set<std::string_view> pureCallees;
+  std::unordered_map<std::string_view, uint8_t> effMap;
+};
+ModuleEffSummary summarizeModuleEffects(const UIRModule &mod);
 
 bool fnWritesCallerMemory(const FnGraph &fg);
 std::optional<ConstVal> evalAluConst(AluOp op, const Ty &resTy, std::span<const ConstVal> args);
 std::optional<ConstVal> evalCastConst(CastOp op, const Ty &dstTy, const Ty &srcTy, const ConstVal &src);
+std::optional<ConstVal> evalExtCallConst(uint32_t symId, const Ty &resTy, std::span<const ConstVal> args);
 void recordScalarFacts(const RewriteCtx &ctx, UOpId id, ZoneState &z);
 std::optional<UOpId> trySimplifyPure(const RewriteCtx &ctx, UOpId pid, RegionId curR, ScopeStack &sc);
 bool checkGuardRedundant(const RewriteCtx &ctx, const UOpNode &nd, const ZoneState &z);
 void recordGuardFacts(const UOpNode &nd, ZoneState &z);
 void refineBool(const RewriteCtx &ctx, UOpId scrut, bool val, ZoneState &z);
-void collectChildRegions(const UOpNode &nd, std::vector<RegionId> &out);
-std::vector<RegionId> collectSubtreeRegions(const FnGraph &fg, RegionId entryR);
 bool normalizeDenseIds(FnGraph &fg);
 void inlineSingleUseTailCalls(UIRModule &mod);
 void inlineNonEscapingMemos(FnGraph &fg);
+void memoizePureCafs(UIRModule &mod, const ModuleProps &props);
 void lowerStringWriters(UIRModule &mod);
 uint32_t dceAndCompactFn(FnGraph &fg, const UIRModule *mod, const std::unordered_set<std::string_view> *pureCallees,
                          const ModuleProps *mp = nullptr, const std::unordered_map<std::string_view, uint8_t> *effMap = nullptr);

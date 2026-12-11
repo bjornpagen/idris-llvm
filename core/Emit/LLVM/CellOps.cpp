@@ -15,29 +15,28 @@ llvm::AllocaInst *entryAlloca(llvm::Module &m, llvm::Function *fn, llvm::Type *t
   return entryB.CreateAlloca(ty, nullptr, name);
 }
 
-} // namespace
-
-void LlvmEmitter::storeHeader(llvm::Value *cell, uint32_t count, uint32_t info) {
-  storeAt(ci32(count), cell, 0u, 4u);
-  storeAt(ci32(info), cell, 4u, 4u);
-}
-
-Result<void> LlvmEmitter::storeCtorFields(llvm::Value *cell, const CtorLayout &cl, llvm::ArrayRef<llvm::Value *> vals,
-                                          uint64_t skipMask, bool compactSources) {
+Result<void> storeCtorFields(LlvmEmitter &e, llvm::Value *cell, const CtorLayout &cl, llvm::ArrayRef<llvm::Value *> vals,
+                             uint64_t skipMask, bool compactSources) {
   size_t srcPos = 0;
   for (uint32_t i = 0; i < static_cast<uint32_t>(cl.fields.size()); ++i) {
     if (((skipMask >> i) & 1ULL) != 0) continue;
     const FieldSlot *slot = cl.findLogicalField(i);
     const size_t idx = compactSources ? srcPos++ : static_cast<size_t>(i);
     if (!slot || idx >= vals.size()) return std::unexpected("constructor field slot/operand mismatch");
-    if (slot->byteSize != 0u) storeAt(vals[idx], cell, slot->byteOffset, std::max<uint32_t>(slot->align, 1u));
+    if (slot->byteSize != 0u) e.storeAt(vals[idx], cell, slot->byteOffset, std::max<uint32_t>(slot->align, 1u));
   }
   return {};
 }
 
-llvm::Value *LlvmEmitter::emitBufSlotPtr(const Ty &bufTy, llvm::Value *buf, llvm::Value *idx, const Ty &elTy) {
-  if (!idx) return gep8(buf, 8u);
-  return emitElemPtr(buf, idx, (bufTy.tag == TyTag::TBuffer) ? 1u : layouts.tySize(elTy), arrayHeaderBytes(bufTy));
+llvm::Value *emitBufSlotPtr(LlvmEmitter &e, const Ty &bufTy, llvm::Value *buf, llvm::Value *idx, const Ty &elTy) {
+  return idx ? e.emitElemPtr(buf, idx, (bufTy.tag == TyTag::TBuffer) ? 1u : e.layouts.tySize(elTy), LlvmEmitter::arrayHeaderBytes(bufTy))
+             : e.gep8(buf, 8u);
+}
+
+} // namespace
+
+void LlvmEmitter::storeHeader(llvm::Value *cell, uint32_t count, uint32_t info) {
+  storeAt(ci32(count), cell, 0u, 4u); storeAt(ci32(info), cell, 4u, 4u);
 }
 
 Result<llvm::Value *> LlvmEmitter::emitCon(const UOpNode &nd, llvm::ArrayRef<llvm::Value *> srcs) {
@@ -53,9 +52,9 @@ Result<llvm::Value *> LlvmEmitter::emitCon(const UOpNode &nd, llvm::ArrayRef<llv
     }
     if (constFields.size() == srcs.size()) return emitStaticCellConstant(*cl, constFields);
   }
-  llvm::Value *cell = builder.CreateLaunderInvariantGroup(builder.CreateCall(rtCell(), {ci64(cl->totalBytes)}));
+  llvm::Value *cell = emitAllocCell(ci64(cl->totalBytes));
   storeHeader(cell, 1u, nd.arg.b);
-  if (auto r = storeCtorFields(cell, *cl, srcs, nd.arg.mask, true); !r) return std::unexpected(r.error());
+  if (auto r = storeCtorFields(*this, cell, *cl, srcs, nd.arg.mask, true); !r) return std::unexpected(r.error());
   return cell;
 }
 
@@ -69,25 +68,23 @@ Result<llvm::Value *> LlvmEmitter::emitReuse(const UOpNode &nd, llvm::ArrayRef<l
     builder.CreateCall(declRt("idris_rt_free_maybe_token", voidTy, {ptrTy}), {tok});
     return emitAtomConstant(nd.arg.a, nd.arg.b);
   }
-  llvm::BasicBlock *fastBB = mkBB("reuse.fast"), *allocBB = mkBB("reuse.alloc"), *mergeBB = mkBB("reuse.merge");
-  builder.CreateCondBr(builder.CreateICmpNE(tok, nullPtr()), fastBB, allocBB);
-
-  builder.SetInsertPoint(fastBB);
-  llvm::Value *recycled = builder.CreateLaunderInvariantGroup(tok);
-  storeAt(ci32(nd.arg.b), recycled, 4u, 4u);
-  if (auto r = storeCtorFields(recycled, *cl, fieldVals, nd.arg.mask, false); !r) return std::unexpected(r.error());
-  builder.CreateBr(mergeBB);
-
-  builder.SetInsertPoint(allocBB);
-  llvm::Value *fresh = builder.CreateLaunderInvariantGroup(builder.CreateCall(rtCell(), {ci64(cl->totalBytes)}));
-  storeHeader(fresh, 1u, nd.arg.b);
-  if (auto r = storeCtorFields(fresh, *cl, fieldVals, 0ULL, false); !r) return std::unexpected(r.error());
-  builder.CreateBr(mergeBB);
-
-  builder.SetInsertPoint(mergeBB);
-  llvm::PHINode *phi = builder.CreatePHI(ptrTy, 2, "reused");
-  phi->addIncoming(recycled, fastBB); phi->addIncoming(fresh, allocBB);
-  return phi;
+  std::optional<std::string> err;
+  llvm::Value *res = emitIfElseValue(
+      builder.CreateICmpNE(tok, nullPtr()), "reuse",
+      [&]() -> llvm::Value * {
+        llvm::Value *recycled = builder.CreateLaunderInvariantGroup(tok);
+        storeAt(ci32(nd.arg.b), recycled, 4u, 4u);
+        if (auto r = storeCtorFields(*this, recycled, *cl, fieldVals, nd.arg.mask, false); !r) err = r.error();
+        return recycled;
+      },
+      [&]() -> llvm::Value * {
+        llvm::Value *fresh = emitAllocCell(ci64(cl->totalBytes));
+        storeHeader(fresh, 1u, nd.arg.b);
+        if (auto r = storeCtorFields(*this, fresh, *cl, fieldVals, 0ULL, false); !r && !err) err = r.error();
+        return fresh;
+      });
+  if (err) return std::unexpected(*err);
+  return res;
 }
 
 Result<llvm::Value *> LlvmEmitter::emitHole(FnState &fs, const UOpNode &nd, llvm::ArrayRef<llvm::Value *> srcs) {
@@ -141,8 +138,7 @@ llvm::Value *LlvmEmitter::emitAlloc(FnState &fs, const UOpNode &nd, llvm::Value 
   const bool isObjArr = isObjectArrayTy(nd.ty);
   const uint64_t hdrBytes = arrayHeaderBytes(nd.ty);
   const bool storesLen = (hdrBytes == 16ULL);
-  const uint32_t eb = (nd.ty.tag == TyTag::TBuffer || nd.ty.elems.empty())
-                          ? 1u : std::max<uint32_t>(layouts.tySize(nd.ty.elems[0]), 1u);
+  const uint32_t eb = (nd.ty.tag == TyTag::TBuffer || nd.ty.elems.empty()) ? 1u : std::max<uint32_t>(layouts.tySize(nd.ty.elems[0]), 1u);
   llvm::Value *safeCount = countVal;
   if (nd.ty.tag == TyTag::TIOArray || nd.ty.tag == TyTag::TBuffer) {
     llvm::Value *zero = ci64(0u);
@@ -156,10 +152,8 @@ llvm::Value *LlvmEmitter::emitAlloc(FnState &fs, const UOpNode &nd, llvm::Value 
         builder.CreateMemSet(gep8(localBuf, 8u), llvm::ConstantInt::get(i8Ty, 0u), ci64(payloadSz), llvm::MaybeAlign(1));
       return localBuf;
     }
-  llvm::Value *payload = (nd.ty.tag == TyTag::TIORef) ? static_cast<llvm::Value *>(ci64(eb))
-                                                      : builder.CreateMul(safeCount, ci64(eb));
-  llvm::Value *cell = builder.CreateLaunderInvariantGroup(
-      builder.CreateCall(rtCell(), {builder.CreateAdd(ci64(hdrBytes), payload)}));
+  llvm::Value *payload = (nd.ty.tag == TyTag::TIORef) ? static_cast<llvm::Value *>(ci64(eb)) : builder.CreateMul(safeCount, ci64(eb));
+  llvm::Value *cell = emitAllocCell(builder.CreateAdd(ci64(hdrBytes), payload));
   storeHeader(cell, (ak == AllocKind::HeapUncounted || ak == AllocKind::Arena) ? 0u : 1u, 0u);
   if (storesLen) storeAt(safeCount, cell, 8u, 8u);
   if (isObjArr || nd.ty.tag == TyTag::TIORef || nd.ty.tag == TyTag::TBuffer || nd.ty.tag == TyTag::TIOArray)
@@ -168,17 +162,15 @@ llvm::Value *LlvmEmitter::emitAlloc(FnState &fs, const UOpNode &nd, llvm::Value 
 }
 
 llvm::Value *LlvmEmitter::emitLoad(FnState &fs, const UOpNode &nd, llvm::ArrayRef<llvm::Value *> srcs) {
-  llvm::Value *ptr = emitBufSlotPtr(fs.nodeById[nd.src[0]]->ty, srcs[0], srcs.size() == 1 ? nullptr : srcs[1], nd.ty);
-  const uint32_t align = static_cast<LoadMode>(nd.arg.sub) == LoadMode::UnalignedBytes
-                             ? 1u : std::max<uint32_t>(layouts.tyAlign(nd.ty), 1u);
+  llvm::Value *ptr = emitBufSlotPtr(*this, fs.nodeById[nd.src[0]]->ty, srcs[0], srcs.size() == 1 ? nullptr : srcs[1], nd.ty);
+  const uint32_t align = static_cast<LoadMode>(nd.arg.sub) == LoadMode::UnalignedBytes ? 1u : std::max<uint32_t>(layouts.tyAlign(nd.ty), 1u);
   return loadAt(lowerTy(nd.ty), ptr, 0u, align);
 }
 
 void LlvmEmitter::emitStore(FnState &fs, const UOpNode &nd, llvm::ArrayRef<llvm::Value *> srcs) {
   const Ty &bufTy = fs.nodeById[nd.src[0]]->ty, &valTy = fs.nodeById[nd.src.back()]->ty;
-  llvm::Value *ptr = emitBufSlotPtr(bufTy, srcs[0], srcs.size() == 2 ? nullptr : srcs[1], valTy);
-  const uint32_t align = static_cast<StoreMode>(nd.arg.sub) == StoreMode::UnalignedBytes
-                             ? 1u : std::max<uint32_t>(layouts.tyAlign(valTy), 1u);
+  llvm::Value *ptr = emitBufSlotPtr(*this, bufTy, srcs[0], srcs.size() == 2 ? nullptr : srcs[1], valTy);
+  const uint32_t align = static_cast<StoreMode>(nd.arg.sub) == StoreMode::UnalignedBytes ? 1u : std::max<uint32_t>(layouts.tyAlign(valTy), 1u);
   if (isManagedTy(valTy) && (bufTy.tag == TyTag::TIORef || bufTy.tag == TyTag::TIOArray ||
                              bufTy.tag == TyTag::TArray || bufTy.tag == TyTag::TLArray)) {
     emitDup(srcs.back(), valTy);
@@ -191,7 +183,7 @@ void LlvmEmitter::emitStore(FnState &fs, const UOpNode &nd, llvm::ArrayRef<llvm:
 }
 
 llvm::Value *LlvmEmitter::emitExchange(FnState &fs, const UOpNode &nd, llvm::ArrayRef<llvm::Value *> srcs) {
-  llvm::Value *ptr = emitBufSlotPtr(fs.nodeById[nd.src[0]]->ty, srcs[0], srcs.size() == 2 ? nullptr : srcs[1], nd.ty);
+  llvm::Value *ptr = emitBufSlotPtr(*this, fs.nodeById[nd.src[0]]->ty, srcs[0], srcs.size() == 2 ? nullptr : srcs[1], nd.ty);
   llvm::Value *old = builder.CreateLoad(lowerTy(nd.ty), ptr);
   builder.CreateStore(srcs.back(), ptr);
   return old;
@@ -204,8 +196,7 @@ void LlvmEmitter::emitSwap(FnState &fs, const UOpNode &nd, llvm::ArrayRef<llvm::
   const uint64_t hdrBytes = arrayHeaderBytes(bufTy);
   llvm::Value *pi = emitElemPtr(srcs[0], srcs[1], eb, hdrBytes), *pj = emitElemPtr(srcs[0], srcs[2], eb, hdrBytes);
   llvm::Value *vi = builder.CreateLoad(lowerTy(elemTy), pi), *vj = builder.CreateLoad(lowerTy(elemTy), pj);
-  builder.CreateStore(vj, pi);
-  builder.CreateStore(vi, pj);
+  builder.CreateStore(vj, pi); builder.CreateStore(vi, pj);
 }
 
 } // namespace idr::ll

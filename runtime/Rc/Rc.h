@@ -71,13 +71,14 @@ concept WordKind = requires {
 namespace rt::rc {
 
 // Whether a word of the kind holds a cell: exactly what the kind leaves
-// open is tested, so a cell's word tests nothing.
+// open is tested, so a cell's word tests nothing. A word is never both
+// nullable and small-tagged.
 template <WordKind K>
 [[gnu::always_inline]] inline bool holdsCell(const void *o) {
+  static_assert(!(K::null == Null::Maybe && K::small == Small::Maybe),
+                "no counted word kind is both nullable and small-tagged");
   auto word = reinterpret_cast<uintptr_t>(o);
-  if constexpr (K::null == Null::Maybe && K::small == Small::Maybe)
-    return word != 0 && !idris_rt_word_is_small(static_cast<idris_rt_big>(word));
-  else if constexpr (K::null == Null::Maybe)
+  if constexpr (K::null == Null::Maybe)
     return word != 0;
   else if constexpr (K::small == Small::Maybe)
     return !idris_rt_word_is_small(static_cast<idris_rt_big>(word));

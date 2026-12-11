@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace idr::detail {
@@ -67,11 +68,10 @@ int compareBig(const BigIntVal &a, const BigIntVal &b);
 void utf8ToCodePoints(std::string_view s, std::vector<uint32_t> &out);
 bool appendCodePointUtf8(uint32_t cp, std::string &out);
 
-using ChildCheckFn = std::optional<std::string> (*)(const void *ctx, RegionId par, RegionKind rk, RegionId ch);
 std::optional<std::string> verifyNodeTyping(const FnGraph &fg, const UIRModule *mod,
                                             const UOpNode &nd, std::span<const Ty> tys,
-                                            const ExtSym *extSym, ChildCheckFn checkChild,
-                                            const void *checkCtx);
+                                            const ExtSym *extSym,
+                                            const std::unordered_map<RegionId, size_t> &rgnIdx);
 
 } // namespace idr::detail
 

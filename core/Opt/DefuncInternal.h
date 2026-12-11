@@ -5,15 +5,13 @@
 #define IDR_OPT_DEFUNC_INTERNAL_H
 
 #include "Defunc.h"
+#include "Opt/GraphUtil.h"
 
-#include <algorithm>
-#include <cstdint>
-#include <optional>
 #include <string>
-#include <unordered_map>
-#include <vector>
 
 namespace idr::defunc {
+
+using namespace idr::gu;
 
 struct LambdaSite {
   uint32_t fnIdx = 0u, closId = 0u, depth = 0u, ctorId = 0u, liftedFnIdx = 0u;
@@ -43,18 +41,7 @@ struct DefuncPlan {
   std::unordered_map<uint32_t, uint32_t> closToSum;
 };
 
-inline bool isValueSubRegion(RegionKind rk) {
-  return rk == RegionKind::Lambda || rk == RegionKind::Memo || rk == RegionKind::ArrayBody ||
-         rk == RegionKind::RangeBody || rk == RegionKind::ReduceBody || rk == RegionKind::UpdateBody;
-}
-inline uint32_t maxRegionId(const FnGraph &fg) { uint32_t m = 0u; for (const auto &r : fg.regions) m = std::max(m, r.rgnId); return m; }
-inline uint32_t maxNodeId(const FnGraph &fg) { uint32_t m = 0u; for (const auto &n : fg.nodes) m = std::max(m, n.nodeId); return m; }
-
-void remapArgRegions(ArgPayload &arg, const std::vector<RegionId> &rgnMap);
 Ty rewriteClosureTy(const Ty &root, const std::unordered_map<uint32_t, uint32_t> &closToSum);
-bool isInSubtree(const FnGraph &fg, RegionId r, RegionId anc);
-bool isFnReturningRegion(const FnGraph &fg, RegionId r);
-void compactFnGraph(FnGraph &fg, const std::vector<bool> &removedNode, const std::vector<bool> &removedRgn);
 DefuncPlan collectAndAllocateClosureSums(UIRModule &mod, DefuncStats &stats);
 
 } // namespace idr::defunc

@@ -116,14 +116,29 @@ fewer n at fits =
 -- Reading
 ------------------------------------------------------------------------------
 
-||| The little-endian word of the `k` bytes from `at`, each byte below the
-||| word of the bytes after it.
-littleEndian : Vector n Bits8 -> (at, k : Nat) -> (0 _ : LTE (at + k) n) -> Bits64
-littleEndian v at Z _ = 0
-littleEndian v at (S k) fits =
-  let 0 rest = replace {p = \m => LTE m n} (sym (plusSuccRightSucc at k)) fits in
-  or64 (shl (littleEndian v (S at) k rest) 8)
-       (cast (v !! [<natToFinLT at {prf = transitive (LTESucc (lteAddRight at)) rest}]))
+||| One byte at `at` inside `n` means `at < n`.
+0 oneMore : LTE (k + 1) n -> LT k n
+oneMore {k} fits = replace {p = \m => LTE m n} (plusCommutative k 1) fits
+
+||| The byte at `at`, widened to 64 bits: direct 1D read, no `Index` cell.
+byteAt : Vector n Bits8 -> (at : Nat) -> (0 _ : LTE (at + 1) n) -> Bits64
+byteAt v at fits = cast (index1 v (natToFinLT at {prf = oneMore fits}))
+
+||| The little-endian 32-bit word of the four bytes from `at`, unrolled with no
+||| recursion or `Index` allocation.
+word32 : Vector n Bits8 -> (at : Nat) -> (0 _ : LTE (at + 4) n) -> Bits64
+word32 v at fits =
+  or64 (or64 (byteAt v at (leading (atMost 1 4) fits))
+             (shl (byteAt v (at + 1) (inside (atMost 2 4) fits)) 8))
+       (or64 (shl (byteAt v (at + 2) (inside (atMost 3 4) fits)) 16)
+             (shl (byteAt v (at + 3) (inside (atMost 4 4) fits)) 24))
+
+||| The little-endian 64-bit word of the eight bytes from `at`, unrolled as two
+||| 32-bit halves with no recursion or `Index` allocation.
+word64 : Vector n Bits8 -> (at : Nat) -> (0 _ : LTE (at + 8) n) -> Bits64
+word64 v at fits =
+  or64 (word32 v at (leading (atMost 4 8) fits))
+       (shl (word32 v (at + 4) (inside (atMost 8 8) fits)) 32)
 
 ||| Sixteen bytes as two little-endian words, as the hash reads them.
 Block : Type
@@ -132,7 +147,7 @@ Block = (Bits64, Bits64)
 ||| The block of the sixteen bytes from `at`.
 block : Vector n Bits8 -> (at : Nat) -> (0 _ : LTE (at + 16) n) -> Block
 block v at fits =
-  (littleEndian v at 8 (leading (atMost 8 16) fits), littleEndian v (at + 8) 8 (inside (atMost 16 16) fits))
+  (word64 v at (leading (atMost 8 16) fits), word64 v (at + 8) (inside (atMost 16 16) fits))
 
 ||| Eight words of the long hash, as it reads a stripe of the input, its
 ||| secret and its accumulators: four pairs of neighbours, which each step
@@ -168,9 +183,13 @@ secret = Array.fromList
   , 0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce
   , 0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e ]
 
-||| The secret's little-endian word of `k` bytes from a numeral offset.
-secretWord : (k, at : Nat) -> {auto 0 fits : So (at + k < S 192)} -> Bits64
-secretWord k at = littleEndian secret at k (atMost (at + k) 192)
+||| The secret's little-endian 32-bit word from a numeral offset.
+secretWord32 : (at : Nat) -> {auto 0 fits : So (at + 4 < S 192)} -> Bits64
+secretWord32 at = word32 secret at (atMost (at + 4) 192)
+
+||| The secret's little-endian 64-bit word from a numeral offset.
+secretWord64 : (at : Nat) -> {auto 0 fits : So (at + 8 < S 192)} -> Bits64
+secretWord64 at = word64 secret at (atMost (at + 8) 192)
 
 ||| The secret's 32 bytes from a numeral offset, as two blocks: the key a
 ||| round of the mid-size hashes mixes its two blocks of the input with.
@@ -190,15 +209,15 @@ secretLanes at = stripeAt secret at (atMost (at + 64) 192)
 
 ||| What one to three bytes are flipped with, low and high.
 tinyFlip : Block
-tinyFlip = (xor64 (secretWord 4 0) (secretWord 4 4), xor64 (secretWord 4 8) (secretWord 4 12))
+tinyFlip = (xor64 (secretWord32 0) (secretWord32 4), xor64 (secretWord32 8) (secretWord32 12))
 
 ||| What four to eight bytes are flipped with.
 smallFlip : Bits64
-smallFlip = xor64 (secretWord 8 16) (secretWord 8 24)
+smallFlip = xor64 (secretWord64 16) (secretWord64 24)
 
 ||| What nine to sixteen bytes are flipped with, low and high.
 shortFlip : Block
-shortFlip = (xor64 (secretWord 8 32) (secretWord 8 40), xor64 (secretWord 8 48) (secretWord 8 56))
+shortFlip = (xor64 (secretWord64 32) (secretWord64 40), xor64 (secretWord64 48) (secretWord64 56))
 
 ||| The keys of the mid-size hashes' rounds, by their offsets.
 key0, key32, key64, key96, key3, key35, key67, key103 : RoundKey
@@ -361,8 +380,8 @@ size (S (S (S (S m)))) = fromFour m
 ||| The hash of no bytes: the secret's words alone.
 nothing : Hash128
 nothing =
-  MkHash128 (avalanche64 (xor64 (secretWord 8 64) (secretWord 8 72)))
-            (avalanche64 (xor64 (secretWord 8 80) (secretWord 8 88)))
+  MkHash128 (avalanche64 (xor64 (secretWord64 64) (secretWord64 72)))
+            (avalanche64 (xor64 (secretWord64 80) (secretWord64 88)))
 
 ||| The hash of one to three bytes: the first, the middle and the last.
 tiny : (first, middle, last : Bits8) -> (len : Bits64) -> Hash128
@@ -375,8 +394,8 @@ tiny first middle last len =
 small : (n : Nat) -> Vector n Bits8 -> (0 _ : LTE 4 n) -> Hash128
 small n v four =
   let len = the Bits64 (cast n)
-      inputLo = littleEndian v 0 4 four
-      inputHi = littleEndian v (minus n 4) 4 (fromEnd 4 4 reflexive four)
+      inputLo = word32 v 0 four
+      inputHi = word32 v (minus n 4) (fromEnd 4 4 reflexive four)
       input64 = inputLo + shl inputHi 32
       keyed = xor64 input64 smallFlip
       m = mult128 keyed (prime64_1 + shl len 2)
@@ -392,8 +411,8 @@ short : (n : Nat) -> Vector n Bits8 -> (0 _ : LTE 9 n) -> Hash128
 short n v nine =
   let 0 eight = lteSuccLeft nine in
   let len = the Bits64 (cast n)
-      inputLo = littleEndian v 0 8 eight
-      inputHi = littleEndian v (minus n 8) 8 (fromEnd 8 8 reflexive eight)
+      inputLo = word64 v 0 eight
+      inputHi = word64 v (minus n 8) (fromEnd 8 8 reflexive eight)
       m = mult128 (xor64 (xor64 inputLo inputHi) (fst shortFlip)) prime64_1
       mLow = m.low + shl (len - 1) 54
       inputHi' = xor64 inputHi (snd shortFlip)
@@ -487,9 +506,9 @@ long n v low =
 ||| The hash of an input of a length, by its range.
 sized : (n : Nat) -> Vector n Bits8 -> Size n -> Hash128
 sized _ v Zero = nothing
-sized _ v One = tiny (v !! [<0]) (v !! [<0]) (v !! [<0]) 1
-sized _ v Two = tiny (v !! [<0]) (v !! [<1]) (v !! [<1]) 2
-sized _ v Three = tiny (v !! [<0]) (v !! [<1]) (v !! [<2]) 3
+sized _ v One = let b = index1 v 0 in tiny b b b 1
+sized _ v Two = let b1 = index1 v 1 in tiny (index1 v 0) b1 b1 2
+sized _ v Three = tiny (index1 v 0) (index1 v 1) (index1 v 2) 3
 sized n v (Small low _) = small n v low
 sized n v (Short low _) = short n v low
 sized n v (Mid low _) = mid n v low
@@ -504,3 +523,23 @@ hashOf v [<m] = sized m v (size m)
 export
 xxh3_128 : Vector n Bits8 -> Hash128
 xxh3_128 v = hashOf v (shape v)
+
+||| Fast, deterministic, zero-allocation 64-bit hash of a string's Unicode
+||| scalar values using XXH3's prime multipliers and `avalanche3` finalizer.
+||| Produces identical values on stock Chez and idris-llvm without allocating
+||| intermediate character lists. `prim__strIndex` is marked `partial` in
+||| upstream Prelude (no bounds-indexed variant exists), while `go` visits
+||| strictly `0 <= i < prim__strLength s`.
+export
+hashString : String -> Bits64
+hashString s =
+  let len = prim__strLength s
+      seed = xor64 (cast len * prime64_1) prime64_5
+  in avalanche3 (go seed 0 (cast len))
+  where
+    go : Bits64 -> Int -> Nat -> Bits64
+    go acc _ Z = acc
+    go acc i (S left) =
+      let c : Bits64 = cast (ord (assert_total (prim__strIndex s i)))
+          h = xor64 (acc + c + prime64_5) (shr acc 31)
+      in go (h * prime64_1) (i + 1) left

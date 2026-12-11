@@ -66,39 +66,9 @@ std::string PtxRegBank::decls() const {
   return out;
 }
 
-uint32_t maxNodeId(const FnGraph &fg) { uint32_t m = 0; for (const UOpNode &n : fg.nodes) m = std::max(m, n.nodeId); return m; }
-std::optional<int64_t> constInt64(const FnGraph &fg, UOpId id) {
-  const UOpNode *n = fg.findNode(id);
-  return (n && n->op == Op::Const && n->arg.tag == ArgTag::Const && n->arg.constVal.tag == ConstTag::Bits && n->arg.constVal.intVal.fitsInt64())
-             ? std::optional<int64_t>(n->arg.constVal.intVal.toInt64()) : std::nullopt;
-}
-uint32_t rangeDepth(const FnGraph &fg, RegionId cur) {
-  uint32_t d = 0;
-  for (size_t s = 0; s <= fg.regions.size(); ++s) {
-    const RegionNode *rn = fg.findRegion(cur); if (!rn) break;
-    if (rn->kind == RegionKind::RangeBody) ++d;
-    if (!rn->parent) break;
-    cur = *rn->parent;
-  }
-  return d;
-}
-
-PtxKernelEmitter::PtxKernelEmitter(const GpuKernelSpec &s) : spec(s), fg(s.body) {
-  const size_t cap = fg.nodes.empty() ? 1u : (static_cast<size_t>(maxNodeId(fg)) + 1u);
-  regOf.resize(cap); emitted.assign(cap, false); anchored.assign(cap, false); sharedBuf.assign(cap, false); views.resize(cap);
-  for (const RegionNode &r : fg.regions) for (UOpId sid : r.stmts) if (sid < anchored.size()) anchored[sid] = true;
-  hasImplicitOut = (fg.retTy.tag != TyTag::TUnit) &&
-                   std::none_of(spec.params.begin(), spec.params.end(), [](const GpuKernelParam &p) { return p.isOutput; });
-  uint32_t maxD = 0;
-  for (const UOpNode &n : fg.nodes) if (n.op == Op::Range) maxD = std::max(maxD, rangeDepth(fg, n.home) + 1u);
-  use2D = spec.usesTensorMma || (maxD >= 2u && !spec.usesWarpReduce);
-}
-
 std::string PtxKernelEmitter::emitOffAddr32(const std::string &base, const std::string &idx32, uint32_t shift) {
-  const std::string off = regs.r64(), addr = regs.r64();
-  insn("cvt.s64.s32 " + off + ", " + idx32 + ";");
-  insn("shl.b64 " + off + ", " + off + ", " + std::to_string(shift) + ";");
-  insn("add.u64 " + addr + ", " + base + ", " + off + ";");
+  const std::string off = cvt64(idx32), addr = regs.r64();
+  op("shl.b64", off, off, std::to_string(shift)); op("add.u64", addr, base, off);
   return addr;
 }
 
@@ -114,49 +84,42 @@ std::string PtxKernelEmitter::wrapKernel() const {
 
 std::string PtxKernelEmitter::emitLoadVal(const Ty &ty, const std::string &addr, std::string_view space) {
   const PtxTyInfo elem = ptxTyInfo(ty);
-  const std::string dst = regs.alloc(elem.rc), sp(space);
+  const std::string dst = regs.alloc(elem.rc), sp(space), mem = "[" + addr + "]";
   if (ty.tag == TyTag::TBool) {
     const std::string t = regs.r32();
-    insn("ld" + sp + ".u8 " + t + ", [" + addr + "];"); insn("setp.ne.u32 " + dst + ", " + t + ", 0;");
+    op("ld" + sp + ".u8", t, mem); op("setp.ne.u32", dst, t, "0");
   } else if (ty.tag == TyTag::TF16 || ty.tag == TyTag::TBF16) {
     const std::string t = regs.rB32();
-    insn("ld" + sp + ".b16 " + t + ", [" + addr + "];");
-    insn("cvt.f32." + std::string(ty.tag == TyTag::TF16 ? "f16" : "bf16") + " " + dst + ", " + t + ";");
-  } else insn("ld" + sp + std::string(elem.memTy) + " " + dst + ", [" + addr + "];");
+    op("ld" + sp + ".b16", t, mem); op(ty.tag == TyTag::TF16 ? "cvt.f32.f16" : "cvt.f32.bf16", dst, t);
+  } else op("ld" + sp + std::string(elem.memTy), dst, mem);
   return dst;
 }
 
 void PtxKernelEmitter::emitStoreVal(const Ty &ty, const std::string &addr, const std::string &val, bool shared) {
-  const std::string sp = shared ? ".shared" : ".global";
+  const std::string sp = shared ? ".shared" : ".global", mem = "[" + addr + "]";
   if (ty.tag == TyTag::TBool) {
     const std::string t = regs.r32();
-    insn("selp.u32 " + t + ", 1, 0, " + val + ";"); insn("st" + sp + ".u8 [" + addr + "], " + t + ";");
+    insn("selp.u32 " + t + ", 1, 0, " + val + ";"); op("st" + sp + ".u8", mem, t);
   } else if (ty.tag == TyTag::TF16 || ty.tag == TyTag::TBF16) {
     const std::string t = regs.rB32();
-    insn("cvt.rn." + std::string(ty.tag == TyTag::TF16 ? "f16" : "bf16") + ".f32 " + t + ", " + val + ";");
-    insn("st" + sp + ".b16 [" + addr + "], " + t + ";");
-  } else insn("st" + sp + std::string(ptxTyInfo(ty).memTy) + " [" + addr + "], " + val + ";");
+    op(ty.tag == TyTag::TF16 ? "cvt.rn.f16.f32" : "cvt.rn.bf16.f32", t, val); op("st" + sp + ".b16", mem, t);
+  } else op("st" + sp + std::string(ptxTyInfo(ty).memTy), mem, val);
 }
 
 void PtxKernelEmitter::loadRootParams() {
-  if (const RegionNode *rootR = fg.findRegion(fg.root))
-    for (UOpId pid : rootR->params)
-      if (const UOpNode *pn = fg.findNode(pid); pn && pn->arg.tag == ArgTag::ParamSlot && pn->arg.a < spec.params.size())
-        bind(pid, emitLoadVal(spec.params[pn->arg.a].ty, spec.params[pn->arg.a].name, ".param"));
-  if (hasImplicitOut) { outBufReg = regs.r64(); insn("ld.param.u64 " + outBufReg + ", [out_result];"); }
+  forEachRootParam([&](UOpId pid, const GpuKernelParam &p) { bind(pid, emitLoadVal(p.ty, p.name, ".param")); });
+  if (hasImplicitOut) { outBufReg = regs.r64(); op("ld.param.u64", outBufReg, "[out_result]"); }
 }
 
 void PtxKernelEmitter::declareHoistedLocalAllocs() {
-  for (const UOpNode &n : fg.nodes) {
-    if (n.op != Op::Alloc || static_cast<AllocKind>(n.arg.sub) != AllocKind::Local) continue;
-    int64_t cnt = 256;
-    if (!n.src.empty()) if (auto c = constInt64(fg, n.src[0]); c && *c > 0) cnt = *c;
+  forEachHoistedLocalAlloc([&](const UOpNode &n, int64_t cnt) {
     const std::string sym = "smem_n" + std::to_string(n.nodeId), ptr = regs.r64();
-    sharedDecls += "  .shared .align 16 .b8 " + sym + "[" + std::to_string(static_cast<uint64_t>(cnt) * ptxElemInfo(n.ty).elemBytes) + "];\n";
+    sharedDecls += "  .shared .align 16 .b8 " + sym + "[" +
+                   std::to_string(static_cast<uint64_t>(cnt) * ptxElemInfo(n.ty).elemBytes) + "];\n";
     mov(".u64", ptr, sym);
     if (n.nodeId < sharedBuf.size()) sharedBuf[n.nodeId] = true;
     bind(n.nodeId, ptr);
-  }
+  });
 }
 
 void PtxKernelEmitter::emitCombine(AcOp ac, const Ty &t, const std::string &dst, const std::string &a, const std::string &b) {
@@ -165,22 +128,24 @@ void PtxKernelEmitter::emitCombine(AcOp ac, const Ty &t, const std::string &dst,
                                      {"max", "max", false}, {"and", "and", true}, {"or", "or", true}, {"xor", "xor", true}};
   const PtxTyInfo i = ptxTyInfo(t);
   const CombSpec &cs = kC[static_cast<size_t>(ac) < 7u ? static_cast<size_t>(ac) : 0u];
-  insn(std::string(i.isFloat ? cs.flt : cs.in) + (cs.bw ? (i.is64 ? ".b64" : ".b32") : std::string(i.arithTy)) + " " + dst + ", " + a + ", " + b + ";");
+  op(std::string(i.isFloat ? cs.flt : cs.in) + (cs.bw ? (i.is64 ? ".b64" : ".b32") : std::string(i.arithTy)), dst, a, b);
 }
 
 void PtxKernelEmitter::emitWarpButterfly(AcOp ac, const Ty &t, const std::string &acc) {
   const PtxTyInfo i = ptxTyInfo(t);
+  auto shfl = [&](const std::string &dst, const std::string &src, const std::string &os) {
+    insn("shfl.sync.bfly.b32 " + dst + ", " + src + ", " + os + ", 0x1f, 0xffffffff;");
+  };
   for (uint32_t off : {16u, 8u, 4u, 2u, 1u}) {
     const std::string peer = regs.alloc(i.rc), os = std::to_string(off);
     if (i.is64) {
-      const std::string l0 = regs.rB32(), h0 = regs.rB32(), l1 = regs.rB32(), h1 = regs.rB32();
-      insn("mov.b64 {" + l0 + ", " + h0 + "}, " + acc + ";");
-      insn("shfl.sync.bfly.b32 " + l1 + ", " + l0 + ", " + os + ", 0x1f, 0xffffffff;");
-      insn("shfl.sync.bfly.b32 " + h1 + ", " + h0 + ", " + os + ", 0x1f, 0xffffffff;");
-      insn("mov.b64 " + peer + ", {" + l1 + ", " + h1 + "};");
+      auto [l0, h0, l1, h1] = regs.allocN<4>(PtxRegClass::B32);
+      op("mov.b64", "{" + l0 + ", " + h0 + "}", acc);
+      shfl(l1, l0, os); shfl(h1, h0, os);
+      op("mov.b64", peer, "{" + l1 + ", " + h1 + "}");
     } else {
-      const std::string bs = regs.rB32(), bp = regs.rB32();
-      mov(".b32", bs, acc); insn("shfl.sync.bfly.b32 " + bp + ", " + bs + ", " + os + ", 0x1f, 0xffffffff;"); mov(".b32", peer, bp);
+      auto [bs, bp] = regs.allocN<2>(PtxRegClass::B32);
+      mov(".b32", bs, acc); shfl(bp, bs, os); mov(".b32", peer, bp);
     }
     emitCombine(ac, t, acc, acc, peer);
   }
@@ -190,12 +155,11 @@ std::string PtxKernelEmitter::emitElemAddr(UOpId bufId, const std::string &idxRe
   const UOpId base = (bufId < views.size() && views[bufId]) ? views[bufId]->base : bufId;
   outShared = (base < sharedBuf.size() && sharedBuf[base]);
   const std::string addr = regs.r64();
-  if (eb == 1u) { insn("add.u64 " + addr + ", " + reg(base) + ", " + idxReg + ";"); return addr; }
+  if (eb == 1u) { op("add.u64", addr, reg(base), idxReg); return addr; }
   const std::string off = regs.r64();
   const uint32_t sh = (eb == 2u ? 1u : (eb == 4u ? 2u : (eb == 8u ? 3u : 0u)));
-  insn(sh > 0u ? ("shl.b64 " + off + ", " + idxReg + ", " + std::to_string(sh) + ";")
-               : ("mul.lo.s64 " + off + ", " + idxReg + ", " + std::to_string(eb) + ";"));
-  insn("add.u64 " + addr + ", " + reg(base) + ", " + off + ";");
+  op(sh > 0u ? "shl.b64" : "mul.lo.s64", off, idxReg, std::to_string(sh > 0u ? sh : eb));
+  op("add.u64", addr, reg(base), off);
   return addr;
 }
 

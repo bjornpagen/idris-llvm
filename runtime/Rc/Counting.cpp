@@ -66,10 +66,10 @@ inline void claimed(const idris_rt_header *cell) {
 // released here. The compiler's release of the cell's type releases it, a
 // worklist threaded through the dying cells themselves (dying_push,
 // dying_next), so freeing takes constant stack however deep the structure
-// is. A word's kind is its type's: a cell; a cell or NULL; a cell or a small
-// value; or any of the three. Every entry is one line of the generated list
-// (idris_rt_counting.h), its symbol, word type and kind together, defined
-// here against its prototype, so no entry counts a word of another kind.
+// is. A word's kind is its type's: a cell, a cell or NULL, or a cell or a
+// small value. Every entry is one line of idris_rt_counting.h, its symbol,
+// word type and kind together, defined here against its prototype, so no entry
+// counts a word of another kind.
 #define IDRIS_RT_COUNTING_ENTRY(Gives, symbol, Word, count, Kind)                                 \
   extern "C" Gives symbol(Word word) { return rt::rc::count<rt::rc::Kind>(wordOf(word)); }
 IDRIS_RT_COUNTING_ENTRIES(IDRIS_RT_COUNTING_ENTRY)

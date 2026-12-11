@@ -76,7 +76,11 @@ int main(int argc, char **argv) {
   case QueryKind::Help: printUsage(std::cout); return 0;
   case QueryKind::CpuFlags: std::cout << cpuFlagsForTarget(target) << "\n"; return 0;
   case QueryKind::TargetTriple: std::cout << target.triple << "\n"; return 0;
-  case QueryKind::LinkFlags: std::cout << linkFlagsForTarget(target) << "\n"; return 0;
+  case QueryKind::LinkFlags:
+    std::cout << linkFlagsForTarget(target)
+              << (std::string_view(IDRIS_LLVM_DEFAULT_GMP).empty() ? "" : std::string(" ") + IDRIS_LLVM_DEFAULT_GMP)
+              << "\n";
+    return 0;
   case QueryKind::None: break;
   }
 

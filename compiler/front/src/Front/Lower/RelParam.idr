@@ -56,38 +56,31 @@ extractHoInst fullN hoBinds args = do
     normRef fc nt n = toFullNames n >>= normaliseHead . Ref fc nt
 
     closeLamBody : {0 lx : Name} -> {0 vs : Scope} -> Term (lx :: vs) -> Maybe (Term [lx])
-    closeLamBody (Local lfc nt Z _)         = Just (Local lfc nt 0 First)
-    closeLamBody (Local _ _ (S _) _)        = Nothing
-    closeLamBody (Ref rfc nt n)             = Just (Ref rfc nt n)
-    closeLamBody (App afc f x)              = [| App (pure afc) (closeLamBody f) (closeLamBody x) |]
-    closeLamBody (TDelayed dfc r t)         = TDelayed dfc r <$> closeLamBody t
-    closeLamBody (PrimVal pfc c)            = Just (PrimVal pfc c)
-    closeLamBody (TType tfc u)              = Just (TType tfc u)
-    closeLamBody (As _ _ _ p)               = closeLamBody p
-    closeLamBody (Erased _ (Dotted t))      = closeLamBody t
-    closeLamBody (Erased efc Placeholder)   = Just (Erased efc Placeholder)
-    closeLamBody (Erased efc Impossible)    = Just (Erased efc Impossible)
-    closeLamBody _                          = Nothing
+    closeLamBody (Local lfc nt Z _)       = Just (Local lfc nt 0 First)
+    closeLamBody (Ref rfc nt n)           = Just (Ref rfc nt n)
+    closeLamBody (App afc f x)            = [| App (pure afc) (closeLamBody f) (closeLamBody x) |]
+    closeLamBody (TDelayed dfc r t)       = TDelayed dfc r <$> closeLamBody t
+    closeLamBody (PrimVal pfc c)          = Just (PrimVal pfc c); closeLamBody (TType tfc u) = Just (TType tfc u)
+    closeLamBody (As _ _ _ p)             = closeLamBody p;       closeLamBody (Erased _ (Dotted t)) = closeLamBody t
+    closeLamBody (Erased efc Placeholder) = Just (Erased efc Placeholder); closeLamBody (Erased efc Impossible) = Just (Erased efc Impossible)
+    closeLamBody _                        = Nothing
 
     go : Nat -> NatSet -> List (Term vars) -> Core (List (Nat, ClosedTerm))
     go _ _ [] = pure []
     go i hoPos (a :: as) = do
       rest <- go (S i) hoPos as
-      if not (NatSet.elem i hoPos)
-        then pure rest
+      if not (NatSet.elem i hoPos) then pure rest
         else case a of
         Local _ _ k _ => pure (maybe rest (\v => (i, v) :: rest) (lookup k hoBinds))
         Ref fc nt n   => (\v => (i, v) :: rest) <$> normRef fc nt n
-        Bind lfc lx (Lam bfc rig _ _) (Local vfc nt 0 _) =>
-          pure ((i, Bind lfc lx (Lam bfc rig Explicit (Erased EmptyFC Placeholder)) (Local vfc nt 0 First)) :: rest)
         Bind lfc lx (Lam bfc rig _ _) body =>
-          if not (elem 0 (freeIndicesTerm 0 body))
-            then pure ((i, Bind lfc lx (Lam bfc rig Explicit (Erased EmptyFC Placeholder)) (Erased EmptyFC Placeholder)) :: rest)
-            else case body of
-              App _ (Ref fc nt n) (Local _ _ 0 _) => (\v => (i, v) :: rest) <$> normRef fc nt n
-              _ => case closeLamBody body of
-                     Just cBody => pure ((i, Bind lfc lx (Lam bfc rig Explicit (Erased EmptyFC Placeholder)) cBody) :: rest)
-                     Nothing    => pure rest
+          let mkLam = \b => Bind lfc lx (Lam bfc rig Explicit (Erased EmptyFC Placeholder)) b in
+          case body of
+            Local vfc nt 0 _ => pure ((i, mkLam (Local vfc nt 0 First)) :: rest)
+            _ => if not (elem 0 (freeIndicesTerm 0 body)) then pure ((i, mkLam (Erased EmptyFC Placeholder)) :: rest)
+                 else case body of
+                   App _ (Ref fc nt n) (Local _ _ 0 _) => (\v => (i, v) :: rest) <$> normRef fc nt n
+                   _ => pure (maybe rest (\cBody => (i, mkLam cBody) :: rest) (closeLamBody body))
         _ => pure rest
 
 public export
@@ -104,7 +97,7 @@ extractHoInstClosed fullN args = do
       case unwindApp v of
         (Ref _ Func fn, [_, _, _, f, g]) => do
           fnFull <- toFullNames fn
-          if show fnFull == "Prelude.Basics.(.)"
+          if isBasicsCompose fnFull
             then pure (Bind EmptyFC (MN (known Kx) 0) (Lam EmptyFC top Explicit (Erased EmptyFC Placeholder))
                          (App EmptyFC (weaken f) (App EmptyFC (weaken g) (Local EmptyFC Nothing 0 First))))
             else pure v
@@ -252,7 +245,7 @@ mutual
           Nothing => checkAny args
       Ref _ Func fn => do
         fullN <- toFullNames fn
-        if show fullN == "Builtin.(===)" || show fullN == "Builtin.(~=)"
+        if isBuiltinEq fullN
           then pure False
           else checkFuncRel fullN args
       _ => checkPair hb idx h (checkAny args)
@@ -262,16 +255,13 @@ mutual
       subArg _  _  (Ref rfc nt n)           = Just (Ref rfc nt n)
       subArg as sh (App afc f x)            = [| App (pure afc) (subArg as sh f) (subArg as sh x) |]
       subArg as sh (TDelayed dfc lr t)      = TDelayed dfc lr <$> subArg as sh t
-      subArg _  _  (PrimVal pfc c)          = Just (PrimVal pfc c)
-      subArg _  _  (TType tfc u)            = Just (TType tfc u)
-      subArg as sh (As _ _ _ p)             = subArg as sh p
-      subArg as sh (Erased _ (Dotted t))    = subArg as sh t
-      subArg _  _  (Erased efc Placeholder) = Just (Erased efc Placeholder)
-      subArg _  _  (Erased efc Impossible)  = Just (Erased efc Impossible)
+      subArg _  _  (PrimVal pfc c)          = Just (PrimVal pfc c); subArg _ _ (TType tfc u) = Just (TType tfc u)
+      subArg as sh (As _ _ _ p)             = subArg as sh p;       subArg as sh (Erased _ (Dotted t)) = subArg as sh t
+      subArg _  _  (Erased efc Placeholder) = Just (Erased efc Placeholder); subArg _ _ (Erased efc Impossible) = Just (Erased efc Impossible)
       subArg as sh (Bind bfc x (Lam lfc rig _ dom) body) =
         if not (elem 0 (freeIndicesTerm 0 body))
-          then do d <- subArg as sh dom; b <- subArg as (S sh) body
-                  Just (Bind bfc x (Lam lfc rig Explicit d) (weaken b))
+          then do d' <- subArg as sh dom; b' <- subArg as (S sh) body
+                  pure (Bind bfc x (Lam lfc rig Explicit d') (weaken b'))
           else Nothing
       subArg _  _  _                        = Nothing
 
@@ -396,15 +386,10 @@ runRelBatchFixpoint = do
     stepAll : List RelEntry -> Bool -> Core Bool
     stepAll [] ch = pure ch
     stepAll ((k, iArgs, pPos, dcons) :: rest) ch = do
-      st0 <- get LSt
-      let prev = fromMaybe NatSet.empty (lookup k st0.relParamMap)
+      st0 <- get LSt; let prev = fromMaybe NatSet.empty (lookup k st0.relParamMap)
       next <- scanCtorsRel iArgs pPos dcons prev
-      if toList next == toList prev
-        then stepAll rest ch
-        else do
-          st1 <- get LSt
-          put LSt ({ relParamMap $= insert k next } st1)
-          stepAll rest True
+      if toList next == toList prev then stepAll rest ch
+        else get LSt >>= \st1 => put LSt ({ relParamMap $= insert k next } st1) >> stepAll rest True
 
 public export
 relevantParamPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->

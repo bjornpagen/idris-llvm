@@ -531,10 +531,8 @@ void release(void *block) { snmalloc::dealloc(block); }
     return allocBlockSlow(size);
   }
   void *block = allocate(size);
-  if constexpr (checked) {
+  if constexpr (checked)
     ++cellsHeld;
-    ++cellsMade;
-  }
   return block;
 }
 

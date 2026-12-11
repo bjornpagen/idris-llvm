@@ -28,21 +28,15 @@ i64Ty = TInt W64 Signed
 
 public export
 lowerConstant : FC -> Constant -> FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerConstant _ (I n)     b = ok (emitConst (CBits W64 Signed (cast n)) b)
-lowerConstant _ (I8 n)    b = ok (emitConst (CBits W8 Signed (cast n)) b)
-lowerConstant _ (I16 n)   b = ok (emitConst (CBits W16 Signed (cast n)) b)
-lowerConstant _ (I32 n)   b = ok (emitConst (CBits W32 Signed (cast n)) b)
-lowerConstant _ (I64 n)   b = ok (emitConst (CBits W64 Signed (cast n)) b)
-lowerConstant _ (B8 n)    b = ok (emitConst (CBits W8 Unsigned (cast n)) b)
-lowerConstant _ (B16 n)   b = ok (emitConst (CBits W16 Unsigned (cast n)) b)
-lowerConstant _ (B32 n)   b = ok (emitConst (CBits W32 Unsigned (cast n)) b)
-lowerConstant _ (B64 n)   b = ok (emitConst (CBits W64 Unsigned (cast n)) b)
-lowerConstant _ (BI n)    b = ok (emitConst (CBig n) b)
-lowerConstant _ (Ch c)    b = ok (emitConst (CChar c) b)
-lowerConstant _ (Str s)   b = ok (emitConst (CStr s) b)
-lowerConstant _ WorldVal  b = ok (emitConst CUnit b)
-lowerConstant _ (PrT _)   b = ok (emitConst CUnit b)
-lowerConstant _ (Db d)    b = doubleToBits64 d >>= \bits => ok (emitConst (CF64 bits) b)
+lowerConstant _ c b = case c of
+  I n   => ok (emitConst (CBits W64 Signed (cast n)) b);   I8 n  => ok (emitConst (CBits W8 Signed (cast n)) b)
+  I16 n => ok (emitConst (CBits W16 Signed (cast n)) b);   I32 n => ok (emitConst (CBits W32 Signed (cast n)) b)
+  I64 n => ok (emitConst (CBits W64 Signed (cast n)) b);   B8 n  => ok (emitConst (CBits W8 Unsigned (cast n)) b)
+  B16 n => ok (emitConst (CBits W16 Unsigned (cast n)) b); B32 n => ok (emitConst (CBits W32 Unsigned (cast n)) b)
+  B64 n => ok (emitConst (CBits W64 Unsigned (cast n)) b); BI n  => ok (emitConst (CBig n) b)
+  Ch ch => ok (emitConst (CChar ch) b);                    Str s => ok (emitConst (CStr s) b)
+  Db d  => doubleToBits64 d >>= \bits => ok (emitConst (CF64 bits) b)
+  _     => ok (emitConst CUnit b)
 
 public export
 lowerExprListH : LowerCallbacks -> FC -> LocalEnv vars -> List (Term vars, Ty) ->

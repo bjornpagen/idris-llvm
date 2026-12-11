@@ -37,17 +37,10 @@ import UOp.Types
 
 public export total
 constToSwitchKey : Constant -> Maybe Integer
-constToSwitchKey (I n)   = Just (cast n)
-constToSwitchKey (I8 n)  = Just (cast n)
-constToSwitchKey (I16 n) = Just (cast n)
-constToSwitchKey (I32 n) = Just (cast n)
-constToSwitchKey (I64 n) = Just (cast n)
-constToSwitchKey (B8 n)  = Just (cast n)
-constToSwitchKey (B16 n) = Just (cast n)
-constToSwitchKey (B32 n) = Just (cast n)
-constToSwitchKey (B64 n) = Just (cast n)
-constToSwitchKey (Ch c)  = Just (cast (ord c))
-constToSwitchKey _       = Nothing
+constToSwitchKey (I n) = Just (cast n);   constToSwitchKey (I8 n) = Just (cast n);  constToSwitchKey (I16 n) = Just (cast n)
+constToSwitchKey (I32 n) = Just (cast n); constToSwitchKey (I64 n) = Just (cast n); constToSwitchKey (B8 n) = Just (cast n)
+constToSwitchKey (B16 n) = Just (cast n); constToSwitchKey (B32 n) = Just (cast n); constToSwitchKey (B64 n) = Just (cast n)
+constToSwitchKey (Ch c) = Just (cast (ord c)); constToSwitchKey _ = Nothing
 
 public export total
 bindConFields : Nat -> Nat -> UOpId -> List Bool -> List Ty -> Nat -> FnBuilder ->
@@ -84,7 +77,7 @@ hasBoundRef _                     = False
 public export total
 emitPredN : Nat -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
 emitPredN Z     u b = (u, b)
-emitPredN (S d) u b = let (p, b1) = emitExtPair extBigPred TBig [u] b in emitPredN d p b1
+emitPredN (S d) u b = let (p, b1) = emitRt rtBigPred [u] b in emitPredN d p b1
 
 public export
 emitUnmatchedCrash : FC -> FnBuilder -> LowerM (Op, List UOpId, ArgPayload, FnBuilder)
@@ -194,30 +187,24 @@ hasEmptyErasedWitness lenv = do
       if !(ctorIndexCompat cTy domTy) then pure True else anyCtorCompat domTy rs
 
     isUninhabited : ClosedTerm -> Core Bool
-    isUninhabited rawDom = do
-      dom <- normaliseTypeTerm rawDom
-      case unwindApp dom of
-        (Ref _ (TyCon _) tn, dArgs@(_ :: _)) =>
-          if all isPlaceholder dArgs then pure False
-            else do
-              defs <- get Ctxt
-              fullT <- toFullNames tn
-              Just tdef <- lookupCtxtExact fullT defs.gamma | Nothing => pure False
-              case tdef.definition of
-                TCon _ _ _ _ _ (Just dcons@(_ :: _)) _ => not <$> anyCtorCompat dom dcons
-                _ => pure False
-        _ => pure False
+    isUninhabited rawDom = case unwindApp !(normaliseTypeTerm rawDom) of
+      (Ref _ (TyCon _) tn, dArgs@(_ :: _)) =>
+        if all isPlaceholder dArgs then pure False
+        else do defs <- get Ctxt; fullT <- toFullNames tn
+                case !(lookupCtxtExact fullT defs.gamma) of
+                  Just tdef => case tdef.definition of
+                    TCon _ _ _ _ _ (Just dcons@(_ :: _)) _ => not <$> anyCtorCompat !(normaliseTypeTerm rawDom) dcons
+                    _ => pure False
+                  Nothing => pure False
+      _ => pure False
 
     walkTele : ClosedTerm -> List ClosedTerm -> Core Bool
     walkTele _ [] = pure False
-    walkTele rawTy (v :: vs) = do
-      ty <- normaliseTypeTerm rawTy
-      case ty of
-        Bind _ _ (Pi _ rig _ dom) sc =>
-          if isErased rig
-            then if !(isUninhabited dom) then pure True else walkTele (subst v sc) vs
-            else walkTele (subst v sc) vs
-        _ => pure False
+    walkTele rawTy (v :: vs) = case !(normaliseTypeTerm rawTy) of
+      Bind _ _ (Pi _ rig _ dom) sc =>
+        if isErased rig then if !(isUninhabited dom) then pure True else walkTele (subst v sc) vs
+        else walkTele (subst v sc) vs
+      _ => pure False
 
 ||| Refine lexical environment and constructor fields for a matched GADT constructor branch.
 ||| Returns `Nothing` when the constructor's index pattern conflicts with the scrutinee type.
@@ -290,9 +277,9 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
                   Nothing => pure (rest, b1)
               Just (_, u, TBig) => do
                 fullCn <- toFullNames cn
-                if nameRoot fullCn == "S"
-                  then let (pu, b2) = emitExtPair extBigPred TBig [u] b1 in pure ((outIdx, pu, TBig) :: rest, b2)
-                  else pure (rest, b1)
+                case knownRoot (dropAllNS fullCn) of
+                  Just KS => let (pu, b2) = emitRt rtBigPred [u] b1 in pure ((outIdx, pu, TBig) :: rest, b2)
+                  _       => pure (rest, b1)
               _ => pure (rest, b1)
   (fromExt, bOut2) <- resolveExtract pairs bOut
   pure (Just (refineLocalEnv (fromFields ++ fromEq ++ fromExt) lenv, fVals', bOut2))

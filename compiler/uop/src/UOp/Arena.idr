@@ -1066,13 +1066,17 @@ verifyFn ph tenv sigs fg = do
         (OpExchange, ArgNone) =>
           case tys of
             [TLArray 1 a, TInt W64 Signed, v] =>
-              if a == v && nd.ty == a then Right ()
-              else Left (ErrTypeMismatch nd.nodeId "exchange type mismatch")
-            _ => Left (ErrTypeMismatch nd.nodeId "exchange expects (larr, i64, a)")
+              if a == v && nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "exchange type mismatch")
+            [TIOArray a, TInt W64 Signed, v] =>
+              if a == v && nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "exchange ioarray mismatch")
+            [TIORef a, v] =>
+              if a == v && nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "exchange ioref mismatch")
+            _ => Left (ErrTypeMismatch nd.nodeId "exchange expects (larr/ioarr, i64, a) or (ioref, a)")
         (OpSwap, ArgNone) =>
           case tys of
             [TLArray 1 _, TInt W64 Signed, TInt W64 Signed] => Right ()
-            _ => Left (ErrTypeMismatch nd.nodeId "swap expects (larr, i64, i64)")
+            [TIOArray _, TInt W64 Signed, TInt W64 Signed]  => Right ()
+            _ => Left (ErrTypeMismatch nd.nodeId "swap expects (larr/ioarr, i64, i64)")
         (OpArrayUpdate, ArgArrayUpdate uR) => do
           checkChild nd.home RgnUpdateBody uR
           case tys of
@@ -1144,8 +1148,18 @@ verifyFn ph tenv sigs fg = do
           case lookupExtSym sid coreExtSyms of
             Nothing => Right ()
             Just sym =>
-              if tys == map Builtin.fst sym.params && nd.ty == sym.ret then Right ()
-              else Left (ErrTypeMismatch nd.nodeId ("ext_call @" ++ sym.name ++ " signature mismatch"))
+              let matchTy : Ty -> Ty -> Bool
+                  matchTy a e =
+                    a == e
+                    || (case (a, e) of (TIOArray _, TIOArray TUnit) => True; _ => False)
+                    || ((a == TInt W64 Signed || a == THandle) && (e == TInt W64 Signed || e == THandle))
+                    || ((a == TInt W32 Signed || a == TChar) && (e == TInt W32 Signed || e == TChar))
+                  matchList : List Ty -> List Ty -> Bool
+                  matchList [] [] = True
+                  matchList (x :: xs) (y :: ys) = matchTy x y && matchList xs ys
+                  matchList _ _ = False
+              in if matchList tys (map Builtin.fst sym.params) && matchTy nd.ty sym.ret then Right ()
+                 else Left (ErrTypeMismatch nd.nodeId ("ext_call @" ++ sym.name ++ " signature mismatch"))
         (OpReturn, ArgNone) =>
           if length tys <= 1 then Right ()
           else Left (ErrTypeMismatch nd.nodeId "return expects 0 or 1 val")
