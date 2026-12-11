@@ -151,7 +151,7 @@ llvm::Function *LlvmEmitter::ensureSumReleaseHelper(const SumLayoutInfo &sumInfo
   if (auto it = sumReleaseHelpers.find(sumInfo.sumId); it != sumReleaseHelpers.end()) return it->second;
   ensureSumSccsComputed();
   if (sumSccGroup.contains(sumInfo.sumId)) {
-    llvm::Function *w = createHelperFn(voidTy, {ptrTy}, "__idris_release_sum_" + std::to_string(sumInfo.sumId), true, false);
+    llvm::Function *w = createHelperFn(voidTy, {ptrTy}, "__idris_release_sum_" + std::to_string(sumInfo.sumId), true, true);
     sumReleaseHelpers.emplace(sumInfo.sumId, w);
     llvm::Function *stepFn = ensureSumSccStepHelper(sumInfo.sumId), *loopFn = ensureSccLoopFn();
     auto sip = builder.saveIP();

@@ -187,8 +187,12 @@ void runTailCallMarking(UIRModule &mod, TailStats &stats) {
 TailStats runTailAndFramePass(UIRModule &mod, const LayoutTable &layouts) {
   TailStats stats;
   runTailCallMarking(mod, stats);
-  for (FnGraph &fg : mod.fns) {
-    if (tail::lowerTrmcInFn(mod, fg, layouts) || tail::lowerAccumInFn(fg)) ++stats.trmcLoopsLowered;
+  const std::vector<uint8_t> inMultiScc = tail::computeMultiFnSccMask(mod);
+  for (size_t i = 0u; i < mod.fns.size(); ++i) {
+    FnGraph &fg = mod.fns[i];
+    if ((!inMultiScc[i] && tail::lowerTrmcInFn(mod, fg, layouts)) || tail::lowerAccumInFn(fg)) {
+      ++stats.trmcLoopsLowered;
+    }
   }
   tail::runFrameCyclePlanning(mod, layouts, stats);
   return stats;

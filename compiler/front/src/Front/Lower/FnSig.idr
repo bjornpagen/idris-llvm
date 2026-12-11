@@ -85,13 +85,14 @@ classifyFnParams fc (S k) rawTy staticVals = do
   ty <- normaliseHead rawTy
   case ty of
     Bind _ _ (Pi _ rig _ dom) cod =>
-      let rtParam = \codSub, nextS =>
+      let ph = Erased fc Placeholder
+          rtParam = \mSh, nextS =>
+            let codSub = fromMaybe ph mSh in
             bindL (lowerTypeTerm fc dom) $ \domTy =>
             bindL (closMaskFor domTy dom) $ \mask =>
               let mode = if isLinear rig then Unique else Owned in
               bindL (classifyFnParams fc k (subst codSub cod) nextS) $ \(ps, retT) =>
-                ok (PRuntime domTy mode mask :: ps, retT)
-          ph = Erased fc Placeholder
+                ok (PRuntime domTy mode mask mSh :: ps, retT)
       in if isErased rig
            then case staticVals of
                   (SAStatic v :: rs) =>
@@ -115,9 +116,9 @@ classifyFnParams fc (S k) rawTy staticVals = do
                                  bindL (classifyFnParams fc k (subst sVal cod) rs) $ \(ps, retT) => ok (PStatic sVal :: ps, retT)
                                (SACap capTm capTys :: rs) =>
                                  bindL (classifyFnParams fc k (subst ph cod) rs) $ \(ps, retT) => ok (PStaticCap capTm capTys :: ps, retT)
-                               (SARuntime mShell :: rs) => rtParam (fromMaybe ph mShell) rs
-                               []                       => rtParam ph []
-                    else rtParam ph staticVals
+                               (SARuntime mShell :: rs) => rtParam mShell rs
+                               []                       => rtParam Nothing []
+                    else rtParam Nothing staticVals
     _ => ok ([], ty)
 
 isShapeDomain : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool

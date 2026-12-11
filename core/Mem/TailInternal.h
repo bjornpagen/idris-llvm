@@ -130,6 +130,7 @@ bool splitCyclicCallSite(UIRModule &mod, size_t fIdx, uint32_t sccId, const std:
                          std::vector<Ty> &retTys, std::vector<ContRec> &conts, uint32_t &nextTag,
                          std::vector<size_t> &worklist, TailStats &stats);
 
+std::vector<uint8_t> computeMultiFnSccMask(const UIRModule &mod);
 bool lowerTrmcInFn(const UIRModule &mod, FnGraph &fg, const LayoutTable &layouts);
 bool lowerAccumInFn(FnGraph &fg);
 void runFrameCyclePlanning(UIRModule &mod, const LayoutTable &layouts, TailStats &stats);

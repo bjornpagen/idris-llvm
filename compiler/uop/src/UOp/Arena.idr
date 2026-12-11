@@ -1250,7 +1250,7 @@ verifyFn ph tenv sigs fg = do
           case tn.arg of
             ArgJump toR => checkJump rn.rgnId tn.src toR
             _ => Right ()
-          if rn.kind == RgnFnBody && tn.op == OpReturn
+          if isFnReturningRgn (S (length fg.regions)) rn.rgnId && tn.op == OpReturn
             then case tn.src of
               [rv] => case lookupNode rv fg.nodes of
                         Just rvNd => if rvNd.ty == fg.retTy then Right ()
@@ -1259,6 +1259,25 @@ verifyFn ph tenv sigs fg = do
               _ => Right ()
             else Right ()
       where
+        isValueSubRgn : RegionKind -> Bool
+        isValueSubRgn RgnLambda     = True
+        isValueSubRgn RgnMemo       = True
+        isValueSubRgn RgnArrayBody  = True
+        isValueSubRgn RgnRangeBody  = True
+        isValueSubRgn RgnReduceBody = True
+        isValueSubRgn RgnUpdateBody = True
+        isValueSubRgn _             = False
+
+        isFnReturningRgn : Nat -> RegionId -> Bool
+        isFnReturningRgn Z _ = False
+        isFnReturningRgn (S fuel) rid =
+          case lookupRegion rid fg.regions of
+            Nothing => False
+            Just r  =>
+              if isValueSubRgn r.kind then False
+              else if r.rgnId == fg.root then True
+              else maybe False (isFnReturningRgn fuel) r.parent
+
         checkParams : Nat -> List UOpId -> Either VerifyError ()
         checkParams _ [] = Right ()
         checkParams idx (p :: ps) =

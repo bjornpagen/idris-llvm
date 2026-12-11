@@ -51,7 +51,8 @@ bindPmArgs (_ :: ns) (PStaticCap cTm cTys :: ps) rts =
   let (taken, rest) = splitAt (length cTys) rts
   in LCons (VStaticCap cTm (zip taken cTys)) (bindPmArgs ns ps rest)
 bindPmArgs (_ :: ns) (PErased :: ps) rts = LCons VErased (bindPmArgs ns ps rts)
-bindPmArgs (_ :: ns) (PRuntime t _ m :: ps) (u :: us) = LCons (VRuntime u t m) (bindPmArgs ns ps us)
+bindPmArgs (_ :: ns) (PRuntime t _ _ (Just sh) :: ps) (u :: us) = LCons (VRefined u t sh) (bindPmArgs ns ps us)
+bindPmArgs (_ :: ns) (PRuntime t _ m Nothing :: ps) (u :: us) = LCons (VRuntime u t m) (bindPmArgs ns ps us)
 bindPmArgs (_ :: ns) _ us = LCons VErased (bindPmArgs ns [] us)
 
 isCrashCapableLib : String -> GlobalDef -> Bool
@@ -110,7 +111,7 @@ mutual
           PMDef _ pmArgs body =>
             bindL (classifyFnParams fc (length pmArgs) gdef.type normStatics) $ \(pClasses, retTyTerm) =>
               bindL (lowerTypeTerm fc retTyTerm) $ \retTy => do
-              let rtParams = concatMap (\case PRuntime t m _ => [(t, m)]
+              let rtParams = concatMap (\case PRuntime t m _ _ => [(t, m)]
                                               PStaticCap _ ts => map (\t => (t, Owned)) ts
                                               _ => []) pClasses
                   rootN = nameRoot fullN

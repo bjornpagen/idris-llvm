@@ -104,8 +104,11 @@ ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
     compatArg : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core Bool
 
     compatArg pat0 val0 = do
+      pat <- case pat0 of
+               Ref rfc Func fn => Core.Name.Scoped.embed <$> normaliseFullTerm (Ref rfc Func fn)
+               _               => pure pat0
       val <- normClosed val0
-      let (ph, pArgs) = unwindApp pat0
+      let (ph, pArgs) = unwindApp pat
           (vh, vArgs) = unwindApp val
       case (ph, vh) of
         (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) =>

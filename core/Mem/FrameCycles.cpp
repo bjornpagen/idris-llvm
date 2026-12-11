@@ -150,14 +150,24 @@ void lowerCyclicScc(UIRModule &mod, uint32_t sccId, const std::vector<uint32_t> 
 
 } // namespace
 
-void runFrameCyclePlanning(UIRModule &mod, const LayoutTable &layouts, TailStats &stats) {
+namespace {
+
+struct CallSccInfo {
+  std::vector<std::vector<uint32_t>> adj, nonTailAdj, sccs;
+  std::vector<uint32_t> sccOf;
+};
+
+CallSccInfo computeCallSccs(const UIRModule &mod) {
   const size_t nFns = mod.fns.size();
-  if (nFns == 0u) return;
+  CallSccInfo info;
+  info.adj.resize(nFns);
+  info.nonTailAdj.resize(nFns);
+  info.sccOf.assign(nFns, 0u);
+  if (nFns == 0u) return info;
   std::unordered_map<std::string_view, uint32_t> fnByName;
   fnByName.reserve(nFns);
   for (size_t i = 0u; i < nFns; ++i) fnByName.emplace(mod.fns[i].fnName, static_cast<uint32_t>(i));
 
-  std::vector<std::vector<uint32_t>> adj(nFns), nonTailAdj(nFns);
   auto addEdge = [](std::vector<uint32_t> &vec, uint32_t v) {
     if (std::find(vec.begin(), vec.end(), v) == vec.end()) vec.push_back(v);
   };
@@ -167,18 +177,16 @@ void runFrameCyclePlanning(UIRModule &mod, const LayoutTable &layouts, TailStats
     for (const UOpNode &nd : fg.nodes) {
       if ((nd.op != Op::Call && nd.op != Op::TailCall) || !isFnReturningRegion(fg, nd.home)) continue;
       if (auto it = fnByName.find(nd.arg.name); it != fnByName.end()) {
-        addEdge(adj[u], it->second);
-        if (nd.op == Op::Call && !isInsideLoop(fg, nd.home)) addEdge(nonTailAdj[u], it->second);
+        addEdge(info.adj[u], it->second);
+        if (nd.op == Op::Call) addEdge(info.nonTailAdj[u], it->second);
       }
     }
   }
 
   std::vector<int32_t> index(nFns, -1), lowlink(nFns, -1);
   std::vector<uint8_t> onStack(nFns, 0u);
-  std::vector<uint32_t> tarjanStack, sccOf(nFns, 0u);
-  std::vector<std::vector<uint32_t>> sccs;
+  std::vector<uint32_t> tarjanStack;
   int32_t nextIdx = 0;
-
   struct DfsFrame { uint32_t v; size_t edgeIdx; };
   std::vector<DfsFrame> dfs;
   for (size_t start = 0u; start < nFns; ++start) {
@@ -188,35 +196,54 @@ void runFrameCyclePlanning(UIRModule &mod, const LayoutTable &layouts, TailStats
     while (!dfs.empty()) {
       DfsFrame &top = dfs.back();
       const uint32_t v = top.v;
-      if (top.edgeIdx < adj[v].size()) {
-        const uint32_t w = adj[v][top.edgeIdx++];
+      if (top.edgeIdx < info.adj[v].size()) {
+        const uint32_t w = info.adj[v][top.edgeIdx++];
         if (index[w] == -1) { index[w] = lowlink[w] = nextIdx++; tarjanStack.push_back(w); onStack[w] = 1u; dfs.push_back({w, 0u}); }
         else if (onStack[w] != 0u) lowlink[v] = std::min(lowlink[v], index[w]);
       } else {
         dfs.pop_back();
         if (!dfs.empty()) lowlink[dfs.back().v] = std::min(lowlink[dfs.back().v], lowlink[v]);
         if (lowlink[v] == index[v]) {
-          const uint32_t sccId = static_cast<uint32_t>(sccs.size());
+          const uint32_t sccId = static_cast<uint32_t>(info.sccs.size());
           std::vector<uint32_t> members;
           while (!tarjanStack.empty()) {
             const uint32_t m = tarjanStack.back(); tarjanStack.pop_back();
-            onStack[m] = 0u; sccOf[m] = sccId; members.push_back(m);
+            onStack[m] = 0u; info.sccOf[m] = sccId; members.push_back(m);
             if (m == v) break;
           }
-          sccs.push_back(std::move(members));
+          info.sccs.push_back(std::move(members));
         }
       }
     }
   }
+  return info;
+}
 
+} // namespace
+
+std::vector<uint8_t> computeMultiFnSccMask(const UIRModule &mod) {
+  const CallSccInfo info = computeCallSccs(mod);
+  std::vector<uint8_t> mask(mod.fns.size(), 0u);
+  for (size_t c = 0u; c < info.sccs.size(); ++c) {
+    if (info.sccs[c].size() <= 1u) continue;
+    const bool hasNonTail = std::any_of(info.sccs[c].begin(), info.sccs[c].end(), [&](uint32_t u) {
+      return std::any_of(info.nonTailAdj[u].begin(), info.nonTailAdj[u].end(), [&](uint32_t v) { return info.sccOf[v] == c; });
+    });
+    if (hasNonTail) for (uint32_t u : info.sccs[c]) mask[u] = 1u;
+  }
+  return mask;
+}
+
+void runFrameCyclePlanning(UIRModule &mod, const LayoutTable &layouts, TailStats &stats) {
+  const CallSccInfo info = computeCallSccs(mod);
   uint32_t loweredSccId = 0u;
-  for (size_t c = 0u; c < sccs.size(); ++c) {
-    const bool hasIntraNonTail = std::any_of(sccs[c].begin(), sccs[c].end(), [&](uint32_t u) {
-      return std::any_of(nonTailAdj[u].begin(), nonTailAdj[u].end(), [&](uint32_t v) { return sccOf[v] == c; });
+  for (size_t c = 0u; c < info.sccs.size(); ++c) {
+    const bool hasIntraNonTail = std::any_of(info.sccs[c].begin(), info.sccs[c].end(), [&](uint32_t u) {
+      return std::any_of(info.nonTailAdj[u].begin(), info.nonTailAdj[u].end(), [&](uint32_t v) { return info.sccOf[v] == c; });
     });
     if (!hasIntraNonTail) continue;
     ++stats.frameCyclesFound;
-    lowerCyclicScc(mod, loweredSccId++, sccs[c], layouts, stats);
+    lowerCyclicScc(mod, loweredSccId++, info.sccs[c], layouts, stats);
   }
 }
 

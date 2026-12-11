@@ -136,11 +136,14 @@ lowerExternalHook cb fc HookOsClockValid _ (clkTm :: rest) lenv expTy b0 =
                    (ge, bb) = emitAlu AluSLe TBool [z, fromMaybe 0 (getAt 0 us)] ba
                in boolToInt64 ge bb) b0
 lowerExternalHook cb fc (HookOsClockPart op) _ (clkTm :: rest) lenv expTy b0 =
-  let resTy = case expTy of TClosure _ => TBig; other => other in
-  lowerWithIO cb fc lenv [(clkTm, i64Ty)] (not (isNil rest)) expTy
-    (\us, b => let (bil, ba) = emitConst (CBits W64 Signed 1000000000) b
-                   (v, bb)   = emitAlu op i64Ty [fromMaybe 0 (getAt 0 us), bil] ba
-               in coerceI64ToExp resTy v bb) b0
+  let resTyAct = case expTy of
+                   TClosure cid => bindL (lookupClosSig cid) $ \ms => ok (maybe TBig snd ms)
+                   other        => ok other
+  in bindL resTyAct $ \resTy =>
+     lowerWithIO cb fc lenv [(clkTm, i64Ty)] (not (isNil rest)) expTy
+       (\us, b => let (bil, ba) = emitConst (CBits W64 Signed 1000000000) b
+                      (v, bb)   = emitAlu op i64Ty [fromMaybe 0 (getAt 0 us), bil] ba
+                  in coerceI64ToExp resTy v bb) b0
 lowerExternalHook cb fc HookNewArray _ (tyTm :: lenTm :: defTm :: rest) lenv expTy b0 =
   bindL (lowerTypeTerm fc (substStaticEnv lenv tyTm)) $ \elTy =>
   lowerWithIO cb fc lenv [(lenTm, i64Ty), (defTm, elTy)] (not (isNil rest)) expTy

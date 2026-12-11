@@ -185,7 +185,23 @@ std::optional<std::string> verifyFn(const FnGraph &fg, Phase ph, const UIRModule
       if (auto e = collectSrcTys(tgt.params, parTys)) return e;
       if (argTys != parTys) return "jump args mismatch from r" + std::to_string(rn.rgnId) + " to r" + std::to_string(tn.arg.b);
     }
-    if (rn.kind == RegionKind::FnBody && tn.op == Op::Return && tn.src.size() == 1) {
+    auto isValueSubRgn = [](RegionKind rk) {
+      return rk == RegionKind::Lambda || rk == RegionKind::Memo || rk == RegionKind::ArrayBody ||
+             rk == RegionKind::RangeBody || rk == RegionKind::ReduceBody || rk == RegionKind::UpdateBody;
+    };
+    auto isFnReturningPos = [&](size_t pos) {
+      for (size_t step = 0; step <= nRgns; ++step) {
+        const RegionNode &cur = fg.regions[pos];
+        if (isValueSubRgn(cur.kind)) return false;
+        if (cur.rgnId == fg.root) return true;
+        if (!cur.parent) return false;
+        auto pit = rgnIdx.find(*cur.parent);
+        if (pit == rgnIdx.end()) return false;
+        pos = pit->second;
+      }
+      return false;
+    };
+    if (isFnReturningPos(rPos) && tn.op == Op::Return && tn.src.size() == 1) {
       auto rvIt = nodeIdx.find(tn.src[0]);
       if (rvIt == nodeIdx.end()) return missNode(tn.src[0]);
       if (fg.nodes[rvIt->second].ty != fg.retTy) return "type error at v" + std::to_string(tn.nodeId) + ": return type != fn retTy";

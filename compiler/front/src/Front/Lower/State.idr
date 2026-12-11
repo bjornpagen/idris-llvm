@@ -72,7 +72,7 @@ data ParamClass
   = PStatic ClosedTerm
   | PStaticCap ClosedTerm (List Ty)
   | PErased
-  | PRuntime Ty OwnershipMode (List Bool)
+  | PRuntime Ty OwnershipMode (List Bool) (Maybe ClosedTerm)
 
 public export
 record LowerState where

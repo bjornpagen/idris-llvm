@@ -279,14 +279,14 @@ mutual
                   Nothing => do
                     let sid = st.nextSum
                     let dcons = fromMaybe [] mCons
+                    Right () <- checkNonRegularData fc fullN (typeArgPositions 0 tdef.type) dcons
+                      | Left err => failE err
                     put LSt ({ nextSum := S sid
                              , sumIdMap $= insert key sid
                              , sumInfos $= insert (cast sid) (MkSumInfo sid fullN [] False)
                              } st)
                     bindL (lowerCtors fc relPos keyArgs 0 dcons) $ \cInfos => do
                       st' <- get LSt
-                      Right () <- checkNonRegularData fc fullN (typeArgPositions 0 tdef.type) dcons
-                        | Left err => failE err
                       let payloadCtors = filter (\ci => not (isNil ci.fieldTys)) cInfos
                       if show fullN == "Linear.Nat.LNat" && isUserFC st'.userMods tdef.location && length payloadCtors > 1
                         then failE (refuse RefHook fc

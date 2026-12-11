@@ -51,15 +51,45 @@ bool splitCyclicCallSite(UIRModule &mod, size_t fIdx, uint32_t sccId, const std:
   size_t foundRi = SIZE_MAX, foundSi = SIZE_MAX, calleeMember = SIZE_MAX;
   {
     const FnGraph &fg = mod.fns[fIdx];
+    const uint32_t rCapScan = maxRegionId(fg) + 1u;
     for (size_t ri = 0u; ri < fg.regions.size() && foundRi == SIZE_MAX; ++ri) {
       const RegionId rgnId = fg.regions[ri].rgnId;
-      if (!isFnReturningRegion(fg, rgnId) || isInsideLoop(fg, rgnId)) continue;
+      if (!isFnReturningRegion(fg, rgnId)) continue;
+      std::vector<uint8_t> ancLoop(rCapScan, 0u);
+      bool inLoop = false;
+      anyRegionAnc(fg, rgnId, [&](const RegionNode &arn) {
+        if (arn.kind == RegionKind::Loop && arn.rgnId < rCapScan) { ancLoop[arn.rgnId] = 1u; inLoop = true; }
+        return false;
+      });
       for (size_t si = 0u; si < fg.regions[ri].stmts.size(); ++si) {
         const UOpNode *nd = fg.findNode(fg.regions[ri].stmts[si]);
         if (!nd || nd->op != Op::Call) continue;
-        if (auto it = memberByName.find(nd->arg.name); it != memberByName.end()) {
-          foundRi = ri; foundSi = si; calleeMember = it->second; break;
+        auto it = memberByName.find(nd->arg.name);
+        if (it == memberByName.end()) continue;
+        if (inLoop) {
+          // Only split calls inside a Loop when the continuation exits the loop
+          // (no Jump in the continuation targets any enclosing Loop header).
+          std::vector<uint8_t> seen(rCapScan, 0u);
+          std::vector<RegionId> q;
+          bool backToLoop = false;
+          auto visit = [&](const UOpNode *un) {
+            if (!un) return;
+            if (un->op == Op::Jump && un->arg.b < rCapScan && ancLoop[un->arg.b] != 0u) backToLoop = true;
+            forEachArgRegion(un->arg, [&](RegionId t) {
+              if (t < rCapScan && t != rgnId && !seen[t] && !ancLoop[t]) { seen[t] = 1u; q.push_back(t); }
+            });
+          };
+          for (size_t sj = si + 1u; sj < fg.regions[ri].stmts.size() && !backToLoop; ++sj)
+            visit(fg.findNode(fg.regions[ri].stmts[sj]));
+          visit(fg.findNode(fg.regions[ri].term));
+          for (size_t qi = 0u; qi < q.size() && !backToLoop; ++qi)
+            if (const RegionNode *trn = fg.findRegion(q[qi])) {
+              for (UOpId s : trn->stmts) visit(fg.findNode(s));
+              visit(fg.findNode(trn->term));
+            }
+          if (backToLoop) continue;
         }
+        foundRi = ri; foundSi = si; calleeMember = it->second; break;
       }
     }
   }

@@ -121,6 +121,15 @@ bool lowerTrmcInFn(const UIRModule &mod, FnGraph &fg, const LayoutTable &layouts
     }
   }
   if (trmcArms.empty()) return false;
+  // A function lowered to a stack-allocated hole.root must have no remaining
+  // non-tail self-calls, or FrameCycles would later split it across musttail
+  // and invalidate the stack slot holding hole.root.
+  for (const UOpNode &nd : fg.nodes) {
+    if (nd.op == Op::Call && nd.arg.name == fg.fnName && isFnReturningRegion(fg, nd.home) &&
+        std::none_of(trmcArms.begin(), trmcArms.end(), [&](const TrmcArm &a) { return a.callId == nd.nodeId; })) {
+      return false;
+    }
+  }
 
   const Ty holeTy = Ty::holePtr(fg.retTy);
   const StateLoopInfo lp = wrapFnBodyInStateLoop(
