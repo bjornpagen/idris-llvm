@@ -4,12 +4,13 @@
 |||
 ||| Marks closed `OpCon` cells (zero holes, non-`in_place`-promised sum, not a
 ||| `Reset` target, and every operand either `OpConst` or an already-static `OpCon`)
-||| with `nfStaticCell` via a fuel-free monotone fixpoint.
+||| with `nfStaticCell` using flat `Linear.ST` bitsets and an O(N + E) Kahn worklist.
 module UOp.Pass.StaticPromote
 
 import Data.Bits
 import Data.List
 import Data.Maybe
+import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
@@ -18,6 +19,7 @@ import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
 
+%hide Prelude.(>>)
 %default total
 
 ||| Machine-checked invariant: OR-ing `nfStaticCell` (`1`) into any `Bits16` flag
@@ -30,162 +32,191 @@ public export
 staticFlagOnZero : isStaticCellFlag (setStaticFlag 0) = True
 staticFlagOnZero = Refl
 
--- Cached per-module `coveredPromise` least fixpoint over `NatMap Bool`.
--- Computes the exact same fixpoint as `UOp.Types.coveredPromise` ONCE per module
--- with early termination and O(log S) lookup per `OpCon`.
+-- Cached per-module promise-free `STBitSet` (De Morgan dual of `coveredPromise`).
+-- Bit `sid` is 1 iff `sid` is a known sum in `env.sums` with no `in_place`
+-- promise and no reachable `in_place` / `TLArray` field. Unknown sums (and
+-- out-of-range IDs) read `False` from `testBitST`, eliminating `Maybe Bool`.
+
+maxSumMetaCap : List SumMeta -> Nat -> Nat
+maxSumMetaCap [] acc = acc
+maxSumMetaCap (sm :: rest) acc = maxSumMetaCap rest (max acc (S sm.sumId))
 
 mutual
-  coveredByMap : NatMap Bool -> Ty -> Bool
-  coveredByMap pm (TSum sid)    = fromMaybe True (nmLookup sid pm)
-  coveredByMap pm (TProd xs)    = coveredListByMap pm xs
-  coveredByMap pm (TArray _ a)  = coveredByMap pm a
-  coveredByMap _  (TLArray _ _) = True
-  coveredByMap pm (TMemo a)     = coveredByMap pm a
-  coveredByMap _  _             = False
+  tyPromFreeST : STBitSet s -> Ty -> ST s Bool
+  tyPromFreeST pf (TSum sid)    = testBitST pf sid
+  tyPromFreeST pf (TProd xs)    = listPromFreeST pf xs
+  tyPromFreeST pf (TArray _ a)  = tyPromFreeST pf a
+  tyPromFreeST _  (TLArray _ _) = pure False
+  tyPromFreeST pf (TMemo a)     = tyPromFreeST pf a
+  tyPromFreeST _  _             = pure True
 
-  coveredListByMap : NatMap Bool -> List Ty -> Bool
-  coveredListByMap _  []        = False
-  coveredListByMap pm (x :: xs) = coveredByMap pm x || coveredListByMap pm xs
+  listPromFreeST : STBitSet s -> List Ty -> ST s Bool
+  listPromFreeST _  []        = pure True
+  listPromFreeST pf (x :: xs) = do
+    ok <- tyPromFreeST pf x
+    ifST ok (listPromFreeST pf xs) (pure False)
 
-computePromiseMap : TypeEnv -> NatMap Bool
-computePromiseMap env =
-  let init = nmFromList (map (\sm => (sm.sumId, sm.hasInPlacePromise)) env.sums)
-  in iter (S (length env.sums)) init
-  where
-    stepSums : List SumMeta -> NatMap Bool -> NatMap Bool -> Bool -> (NatMap Bool, Bool)
-    stepSums [] _ acc ch = (acc, ch)
-    stepSums (sm :: rest) cur acc ch =
-      if fromMaybe False (nmLookup sm.sumId cur)
-        then stepSums rest cur acc ch
-        else if any (coveredListByMap cur) sm.ctors
-          then stepSums rest cur (nmInsert sm.sumId True acc) True
-          else stepSums rest cur acc ch
+ctorsPromFreeST : STBitSet s -> List (List Ty) -> ST s Bool
+ctorsPromFreeST _  []        = pure True
+ctorsPromFreeST pf (c :: cs) = do
+  ok <- listPromFreeST pf c
+  ifST ok (ctorsPromFreeST pf cs) (pure False)
 
-    iter : Nat -> NatMap Bool -> NatMap Bool
-    iter Z m = m
-    iter (S k) m =
-      let (m1, ch) = stepSums env.sums m m False
-      in if ch then iter k m1 else m1
-
-||| Sum IDs directly rebuilt in place through a `Unique` parameter (destructured
-||| and constructed in the same function). Static promotion excludes these sums
-||| and any type covering them (`coveredPromise`), including `TLArray`.
-inPlacePromisedSums : UIRModule -> NatSet
-inPlacePromisedSums mod = foldl collectFn nsEmpty mod.fns
+buildPromFreeST : TypeEnv -> List FnGraph -> ST s (STBitSet s)
+buildPromFreeST env fns = do
+  let sumCap = maxSumMetaCap env.sums 1
+  pf <- newSTBitSet sumCap
+  forEachST env.sums (\sm => unlessST sm.hasInPlacePromise (setBitST pf sm.sumId))
+  -- Exclude sum IDs directly rebuilt in place through a `Unique` parameter.
+  constr <- newSTBitSet sumCap
+  forEachST fns (\fg =>
+    whenST (hasUniqueSumParam fg.params) $
+      whenJustST (lookupRegion fg.root fg.regions) (\root => do
+        destr <- newSTBitSet (maxNodeCap fg.nodes 1)
+        clearAllST constr
+        forEachST fg.nodes (\nd =>
+          case (nd.op, nd.arg, nd.src) of
+            (OpTag,   _, s :: _) => setBitST destr s
+            (OpField, _, s :: _) => setBitST destr s
+            (OpCon, ArgCon csid _ 0, _) =>
+              unlessST (isStaticCellFlag nd.flags) (setBitST constr csid)
+            _ => pure ())
+        clearMatched pf destr constr fg.params root.params))
+  -- Greatest-fixpoint clearing on `pf` (monotone shrinking, <= |sums| rounds).
+  chRef <- newSTRef False
+  whileFuelST (S (length env.sums)) $ do
+    writeSTRef chRef False
+    forEachST env.sums (\sm => do
+      still <- testBitST pf sm.sumId
+      whenST still $ do
+        ok <- ctorsPromFreeST pf sm.ctors
+        unlessST ok (clearBitST pf sm.sumId >> writeSTRef chRef True))
+    readSTRef chRef
+  pure pf
   where
     hasUniqueSumParam : List (Ty, OwnershipMode) -> Bool
     hasUniqueSumParam [] = False
     hasUniqueSumParam ((TSum _, Unique) :: _) = True
     hasUniqueSumParam (_ :: rest) = hasUniqueSumParam rest
 
-    scanFnNodes : List UOpNode -> NatSet -> NatSet -> (NatSet, NatSet)
-    scanFnNodes [] destr constr = (destr, constr)
-    scanFnNodes (nd :: rest) destr constr =
-      case (nd.op, nd.arg, nd.src) of
-        (OpTag,   _, s :: _) => scanFnNodes rest (nsInsert s destr) constr
-        (OpField, _, s :: _) => scanFnNodes rest (nsInsert s destr) constr
-        (OpCon, ArgCon csid _ 0, _) =>
-          if not (isStaticCellFlag nd.flags)
-            then scanFnNodes rest destr (nsInsert csid constr)
-            else scanFnNodes rest destr constr
-        _ => scanFnNodes rest destr constr
+    clearMatched : STBitSet s -> STBitSet s -> STBitSet s ->
+                   List (Ty, OwnershipMode) -> List UOpId -> ST s ()
+    clearMatched _ _ _ [] _ = pure ()
+    clearMatched _ _ _ _ [] = pure ()
+    clearMatched pf destr constr ((ty, mode) :: ps) (pid :: pids) = do
+      case (mode, ty) of
+        (Unique, TSum sid) => do
+          d <- testBitST destr pid
+          whenST d $ do
+            c <- testBitST constr sid
+            whenST c (clearBitST pf sid)
+        _ => pure ()
+      clearMatched pf destr constr ps pids
 
-    matchParams : NatSet -> NatSet -> List (Ty, OwnershipMode) -> List UOpId -> NatSet -> NatSet
-    matchParams _ _ [] _ acc = acc
-    matchParams _ _ _ [] acc = acc
-    matchParams destr constr ((ty, mode) :: ps) (pid :: pids) acc =
-      let acc1 = case (mode, ty) of
-                   (Unique, TSum sid) =>
-                     if nsMember pid destr && nsMember sid constr
-                       then nsInsert sid acc
-                       else acc
-                   _ => acc
-      in matchParams destr constr ps pids acc1
-
-    collectFn : NatSet -> FnGraph -> NatSet
-    collectFn acc fg =
-      if not (hasUniqueSumParam fg.params) then acc
-      else case lookupRegion fg.root fg.regions of
-        Nothing   => acc
-        Just root =>
-          let (destr, constr) = scanFnNodes fg.nodes nsEmpty nsEmpty
-          in matchParams destr constr fg.params root.params acc
-
-enrichInPlaceEnv : UIRModule -> TypeEnv -> TypeEnv
-enrichInPlaceEnv mod tenv =
-  let promised = inPlacePromisedSums mod
-  in if nsIsEmpty promised then tenv
-     else { sums := map (\sm => { hasInPlacePromise := sm.hasInPlacePromise || nsMember sm.sumId promised } sm) tenv.sums } tenv
-
-promoteFnWithMap : NatMap Bool -> FnGraph -> (FnGraph, Nat)
-promoteFnWithMap promMap fg =
-  if isNil fg.nodes then (fg, 0)
-  else
-    let (known0, resets, cands0) = scanNodes fg.nodes nsEmpty nsEmpty []
-        cands = filter (\nd => not (nsMember nd.nodeId resets)) cands0
-    in if isNil cands then (fg, 0)
-       else
-         let (promotedSet, totalCnt) = fix (S (length cands)) cands known0 nsEmpty 0
-         in if totalCnt == 0 then (fg, 0)
-            else
-              let nodes' = map (\nd => if nsMember nd.nodeId promotedSet
-                                         then { flags := setStaticFlag nd.flags } nd
-                                         else nd) fg.nodes
-              in ({ nodes := nodes' } fg, totalCnt)
-  where
-    scanNodes : List UOpNode -> NatSet -> NatSet -> List UOpNode -> (NatSet, NatSet, List UOpNode)
-    scanNodes [] known resets candsRev = (known, resets, reverse candsRev)
-    scanNodes (nd :: rest) known resets candsRev =
+-- O(N + E) Kahn-worklist static promotion on a single function graph
+promoteFnST : STBitSet s -> FnGraph -> ST s (FnGraph, Nat)
+promoteFnST pf fg =
+  ifST (isNil fg.nodes) (pure (fg, 0)) $ do
+    let nCap = maxNodeCap fg.nodes 1
+    known    <- newSTBitSet nCap
+    resets   <- newSTBitSet nCap
+    promoted <- newSTBitSet nCap
+    rawCands <- newSTVec 16
+    forEachST fg.nodes (\nd =>
       case nd.op of
-        OpConst => scanNodes rest (nsInsert nd.nodeId known) resets candsRev
-        OpReset =>
-          let resets1 = case nd.src of
-                          (x :: _) => nsInsert x resets
-                          []       => resets
-          in scanNodes rest known resets1 candsRev
+        OpConst => setBitST known nd.nodeId
+        OpReset => case nd.src of (x :: _) => setBitST resets x; [] => pure ()
         OpCon =>
-          if isStaticCellFlag nd.flags
-            then scanNodes rest (nsInsert nd.nodeId known) resets candsRev
-            else case nd.arg of
-              ArgCon _ _ 0 =>
-                if not (coveredByMap promMap nd.ty)
-                  then scanNodes rest known resets (nd :: candsRev)
-                  else scanNodes rest known resets candsRev
-              _ => scanNodes rest known resets candsRev
-        _ => scanNodes rest known resets candsRev
-
-    stepCands : List UOpNode -> NatSet -> NatSet -> List UOpNode -> Nat ->
-                (List UOpNode, NatSet, NatSet, Nat)
-    stepCands [] known prom remRev added = (reverse remRev, known, prom, added)
-    stepCands (nd :: rest) known prom remRev added =
-      if all (\s => nsMember s known) nd.src
-        then stepCands rest (nsInsert nd.nodeId known) (nsInsert nd.nodeId prom) remRev (S added)
-        else stepCands rest known prom (nd :: remRev) added
-
-    fix : Nat -> List UOpNode -> NatSet -> NatSet -> Nat -> (NatSet, Nat)
-    fix Z _ _ prom totalCnt = (prom, totalCnt)
-    fix (S fuel) cands known prom totalCnt =
-      let (rem, known1, prom1, added) = stepCands cands known prom [] 0
-      in if added == 0 || isNil rem
-           then (prom1, totalCnt + added)
-           else fix fuel rem known1 prom1 (totalCnt + added)
+          ifST (isStaticCellFlag nd.flags)
+            (setBitST known nd.nodeId)
+            (case nd.arg of
+               ArgCon _ _ 0 => do
+                 ok <- tyPromFreeST pf nd.ty
+                 whenST ok (do _ <- pushSTVec rawCands nd; pure ())
+               _ => pure ())
+        _ => pure ())
+    nRaw <- lenSTVec rawCands
+    elig <- newSTVec nRaw
+    forRangeST 0 nRaw (\i => do
+      mNd <- readSTVec rawCands i
+      whenJustST mNd (\nd => do
+        isR <- testBitST resets nd.nodeId
+        unlessST isR (do _ <- pushSTVec elig nd; pure ())))
+    nElig <- lenSTVec elig
+    ifST (nElig == 0) (pure (fg, 0)) $ do
+      waiting <- newSTTable nCap
+      remDeps <- newSTArray nElig (the Nat 0)
+      ready   <- newSTVec nElig
+      totRef  <- newSTRef (the Nat 0)
+      unkRef  <- newSTRef (the Nat 0)
+      let markReady : UOpNode -> ST s ()
+          markReady nd = do
+            already <- testBitST known nd.nodeId
+            unlessST already $ do
+              setBitST known nd.nodeId
+              setBitST promoted nd.nodeId
+              _ <- pushSTVec ready nd.nodeId
+              modifySTRef totRef S
+      forRangeST 0 nElig (\ci => do
+        mNd <- readSTVec elig ci
+        whenJustST mNd (\nd => do
+          writeSTRef unkRef 0
+          forEachST nd.src (\sId => do
+            k <- testBitST known sId
+            unlessST k $ do
+              modifySTRef unkRef S
+              modifyST waiting sId (\cur => Just (ci :: fromMaybe [] cur)))
+          unk <- readSTRef unkRef
+          ifST (unk == 0) (markReady nd) (writeSTArrayNat remDeps ci unk)))
+      whileFuelST (S nElig) $ do
+        mU <- popSTVec ready
+        case mU of
+          Nothing => pure False
+          Just u => do
+            mWaiters <- lookupST waiting u
+            whenJustST mWaiters (\ws =>
+              forEachST ws (\ci => do
+                mRem <- readSTArrayNat remDeps ci
+                case mRem of
+                  Just (S k) => do
+                    writeSTArrayNat remDeps ci k
+                    whenST (k == 0) $ do
+                      mCnd <- readSTVec elig ci
+                      whenJustST mCnd markReady
+                  _ => pure ()))
+            pure True
+      tot <- readSTRef totRef
+      ifST (tot == 0) (pure (fg, 0)) $ do
+        outNodes <- newSTVec (length fg.nodes)
+        forEachST fg.nodes (\nd => do
+          p <- testBitST promoted nd.nodeId
+          let nd' = if p then { flags := setStaticFlag nd.flags } nd else nd
+          _ <- pushSTVec outNodes nd'
+          pure ())
+        nodes' <- toListSTVec outNodes
+        pure ({ nodes := nodes' } fg, tot)
 
 ||| Promote closed constant `OpCon` cells in a single function graph.
 public export
 promoteStaticInFn : TypeEnv -> FnGraph -> (FnGraph, Nat)
-promoteStaticInFn tenv fg = promoteFnWithMap (computePromiseMap tenv) fg
+promoteStaticInFn tenv fg =
+  runST (\s => do
+    pf <- buildPromFreeST {s} tenv []
+    promoteFnST pf fg)
 
 ||| Run static `.rodata` cell promotion across every function in `mod`.
 public export
 runStaticPromotion : TypeEnv -> UIRModule -> (UIRModule, Nat)
 runStaticPromotion tenv mod =
-  let tenv'   = enrichInPlaceEnv mod tenv
-      promMap = computePromiseMap tenv'
-      (fns', cnt) = go promMap mod.fns [] 0
-  in ({ fns := fns' } mod, cnt)
-  where
-    go : NatMap Bool -> List FnGraph -> List FnGraph -> Nat -> (List FnGraph, Nat)
-    go _ [] accRev totalCnt = (reverse accRev, totalCnt)
-    go pm (fg :: rest) accRev totalCnt =
-      let (fg1, c1) = promoteFnWithMap pm fg
-      in go pm rest (fg1 :: accRev) (totalCnt + c1)
+  if isNil mod.fns then (mod, 0)
+  else runST (\s => do
+    pf <- buildPromFreeST {s} tenv mod.fns
+    outFns <- newSTVec (length mod.fns)
+    totRef <- newSTRef (the Nat 0)
+    forEachST mod.fns (\fg => do
+      (fg', c) <- promoteFnST pf fg
+      _ <- pushSTVec outFns fg'
+      modifySTRef totRef (+ c))
+    fns' <- toListSTVec outFns
+    tot  <- readSTRef totRef
+    pure ({ fns := fns' } mod, tot))

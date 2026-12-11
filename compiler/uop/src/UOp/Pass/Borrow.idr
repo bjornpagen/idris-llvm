@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Ownership classification helpers and fuel-free Knaster-Tarski greatest-fixpoint
-||| interprocedural borrow inference.
+||| Ownership classification helpers and flat O(1) `Linear.ST` greatest-fixpoint
+||| interprocedural borrow inference over parameter dependency graphs.
 |||
 ||| Preserves FBIP reuse candidates (`TSum` destructured and rebuilt at the same
 ||| cell byte size via `UOp.Pass.Layout`) and preserves tail calls (never borrowing
@@ -10,6 +10,8 @@ module UOp.Pass.Borrow
 
 import Data.Bits
 import Data.List
+import Data.Maybe
+import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Module
@@ -18,51 +20,44 @@ import UOp.Types
 import UOp.Wire
 import UOp.Pass.Layout
 
+%hide Prelude.(>>)
 %default total
 
--- Shared ownership classification helpers (used by Borrow, PerceusLive, Perceus)
+-- Shared ownership classification helpers (used by Borrow, StaticPromote, PerceusLive, Perceus)
 
-public export
-nfStaticCell : Bits16
+public export nfStaticCell : Bits16
 nfStaticCell = 1
 
-public export
-isStaticCellFlag : Bits16 -> Bool
+public export isStaticCellFlag : Bits16 -> Bool
 isStaticCellFlag fl = (fl .&. nfStaticCell) /= 0
 
 ||| Compile-time constants and `.rodata` static cells (`rc == 0`, immortal):
 ||| never dup'd, never dropped, never reset, and safe across tail calls.
-public export
-isImmortalVal : UOpNode -> Bool
+public export isImmortalVal : UOpNode -> Bool
 isImmortalVal nd = nd.op == OpConst || (nd.op == OpCon && isStaticCellFlag nd.flags)
 
-public export
-isStrictlyLinearTy : Ty -> Bool
+public export isStrictlyLinearTy : Ty -> Bool
 isStrictlyLinearTy TReuseTok    = True
 isStrictlyLinearTy (THolePtr _) = True
 isStrictlyLinearTy TBuilder     = True
 isStrictlyLinearTy _            = False
 
-public export
-isPerceusTrackedTy : Ty -> Bool
+public export isPerceusTrackedTy : Ty -> Bool
 isPerceusTrackedTy (THolePtr _) = False
 isPerceusTrackedTy TReuseTok    = False
 isPerceusTrackedTy t            = isManagedTy t
 
-public export
-isIsolatedMemRegion : RegionKind -> Bool
+public export isIsolatedMemRegion : RegionKind -> Bool
 isIsolatedMemRegion RgnLambda     = True
 isIsolatedMemRegion RgnMemo       = True
 isIsolatedMemRegion RgnUpdateBody = True
 isIsolatedMemRegion _             = False
 
-public export
-dropKindForTy : Ty -> DropKind
+public export dropKindForTy : Ty -> DropKind
 dropKindForTy TReuseTok = DropMaybeToken
 dropKindForTy _         = DropFull
 
-public export
-data ValOwnKind = VOUnmanaged | VOOwned | VOBorrowed | VOBorrowedView
+public export data ValOwnKind = VOUnmanaged | VOOwned | VOBorrowed | VOBorrowedView
 
 public export
 Eq ValOwnKind where
@@ -86,12 +81,9 @@ isTrackedLayoutTy : Ty -> LayoutTable -> Bool
 isTrackedLayoutTy t layouts =
   if not (isPerceusTrackedTy t) then False
   else case t of
-    TSum sid =>
-      case findSum sid layouts of
-        Just si => si.maxCellBytes > 0
-        Nothing => True
+    TSum sid    => case findSum sid layouts of Just si => si.maxCellBytes > 0; Nothing => True
     TProd elems => anyTracked elems
-    _ => True
+    _           => True
   where
     anyTracked : List Ty -> Bool
     anyTracked [] = False
@@ -101,44 +93,34 @@ isTrackedLayoutTy t layouts =
 public export
 classifyValue : UOpNode -> LayoutTable -> ValOwnKind
 classifyValue nd layouts =
-  if not (isTrackedLayoutTy nd.ty layouts) || isImmortalVal nd
-    then VOUnmanaged
-    else case nd.op of
-      OpParam =>
-        case nd.arg of
-          ArgParamSlot _ Borrow => VOBorrowed
-          _                     => VOOwned
-      OpCon        => VOOwned
-      OpReuse      => VOOwned
-      OpReset      => VOOwned
-      OpAlloc      => VOOwned
-      OpArrayBuild => VOOwned
-      OpMemoDelay  => VOOwned
-      OpMemoForce  => VOOwned
-      OpExchange   => VOOwned
-      OpStrConcat  => VOOwned
-      OpStrWrite   => VOOwned
-      OpCall       => VOOwned
-      OpExtCall    => VOOwned
-      OpApply      => VOOwned
-      OpLambda     => VOOwned
-      OpHole       =>
-        case nd.arg of
-          ArgHole HoleTake => VOOwned
-          _                => VOUnmanaged
-      OpCast =>
-        case nd.ty of
-          TBig => VOOwned
-          _    => VOBorrowedView
-      OpField      => VOBorrowedView
-      OpLoad       => VOBorrowedView
-      OpArrayIndex => VOBorrowedView
-      OpArrayView  => VOBorrowedView
-      OpWhere      => VOBorrowedView
-      OpGuard      => VOBorrowedView
-      OpReduce     => VOBorrowedView
-      OpFrameOp    => VOBorrowedView
-      _            => VOUnmanaged
+  if not (isTrackedLayoutTy nd.ty layouts) || isImmortalVal nd then VOUnmanaged
+  else case nd.op of
+    OpParam      => case nd.arg of ArgParamSlot _ Borrow => VOBorrowed; _ => VOOwned
+    OpCon        => VOOwned
+    OpReuse      => VOOwned
+    OpReset      => VOOwned
+    OpAlloc      => VOOwned
+    OpArrayBuild => VOOwned
+    OpMemoDelay  => VOOwned
+    OpMemoForce  => VOOwned
+    OpExchange   => VOOwned
+    OpStrConcat  => VOOwned
+    OpStrWrite   => VOOwned
+    OpCall       => VOOwned
+    OpExtCall    => VOOwned
+    OpApply      => VOOwned
+    OpLambda     => VOOwned
+    OpHole       => case nd.arg of ArgHole HoleTake => VOOwned; _ => VOUnmanaged
+    OpCast       => case nd.ty of TBig => VOOwned; _ => VOBorrowedView
+    OpField      => VOBorrowedView
+    OpLoad       => VOBorrowedView
+    OpArrayIndex => VOBorrowedView
+    OpArrayView  => VOBorrowedView
+    OpWhere      => VOBorrowedView
+    OpGuard      => VOBorrowedView
+    OpReduce     => VOBorrowedView
+    OpFrameOp    => VOBorrowedView
+    _            => VOUnmanaged
 
 ||| Machine-checked invariant: pure-atom sum types (`maxCellBytes == 0`) are
 ||| never RC-tracked, so Perceus inserts zero `OpDup`/`OpDrop` on enum values.
@@ -146,285 +128,315 @@ public export
 pureAtomSumUntracked : (sid : Nat) -> (layouts : LayoutTable) -> (si : SumLayoutInfo) ->
                        findSum sid layouts = Just si -> si.maxCellBytes = 0 ->
                        isTrackedLayoutTy (TSum sid) layouts = False
-pureAtomSumUntracked sid layouts si fEq zEq =
-  rewrite fEq in rewrite zEq in Refl
+pureAtomSumUntracked sid layouts si fEq zEq = rewrite fEq in rewrite zEq in Refl
 
--- FBIP reuse-candidate preservation check
+-- Shared flat Linear.ST helpers (one source of truth across Borrow, StaticPromote, PerceusLive, Perceus)
 
-hasReusableConForSum : FnGraph -> Nat -> LayoutTable -> Bool
-hasReusableConForSum fg paramSumId layouts =
-  case findSum paramSumId layouts of
-    Nothing => False
-    Just pSum =>
-      if pSum.maxCellBytes == 0 then False
-      else any (isMatchingCon pSum) fg.nodes
+public export maxNodeCap : List UOpNode -> Nat -> Nat
+maxNodeCap [] acc = acc
+maxNodeCap (nd :: rest) acc = maxNodeCap rest (max acc (S nd.nodeId))
+
+public export maxRgnCap : List RegionNode -> Nat -> Nat
+maxRgnCap [] acc = acc
+maxRgnCap (rn :: rest) acc = maxRgnCap rest (max acc (S rn.rgnId))
+
+public export maxSumLayoutCap : List SumLayoutInfo -> Nat -> Nat
+maxSumLayoutCap [] acc = acc
+maxSumLayoutCap (si :: rest) acc = maxSumLayoutCap rest (max acc (S si.sumId))
+
+public export
+buildSumLayoutTblST : LayoutTable -> ST s (STTable s SumLayoutInfo, Nat)
+buildSumLayoutTblST layouts = do
+  let sCap = maxSumLayoutCap layouts.sums 1
+  tbl <- newSTTable sCap
+  forEachST layouts.sums (\si => insertST tbl si.sumId si)
+  pure (tbl, sCap)
+
+public export
+isTrackedTyST : STTable s SumLayoutInfo -> Ty -> ST s Bool
+isTrackedTyST sumTbl t =
+  ifST (not (isPerceusTrackedTy t)) (pure False) $ case t of
+    TSum sid => do msi <- lookupST sumTbl sid; pure (maybe True (\si => si.maxCellBytes > 0) msi)
+    TProd es => anyTrk es
+    _        => pure True
   where
-    isMatchingCon : SumLayoutInfo -> UOpNode -> Bool
-    isMatchingCon pSum nd =
-      case (nd.op, nd.arg) of
-        (OpCon, ArgCon sid cid hmask) =>
-          if hmask /= 0 || isStaticCellFlag nd.flags || sid /= paramSumId then False
-          else case findCtor cid pSum of
-            Nothing => False
-            Just c  =>
-              if ctorIsAtom c || ctorTotalBytes c < 8 then False
-              else any (\pc => not (ctorIsAtom pc) && ctorTotalBytes pc == ctorTotalBytes c) pSum.ctors
-        _ => False
+    anyTrk : List Ty -> ST s Bool
+    anyTrk [] = pure False
+    anyTrk (e :: es) = do ok <- isTrackedTyST sumTbl e; ifST ok (pure True) (anyTrk es)
 
-isDestructuredInFn : FnGraph -> UOpId -> Bool
-isDestructuredInFn fg valId =
-  any (\nd => case (nd.op, nd.src) of
-                (OpField, s :: _) => s == valId
-                (OpTag,   s :: _) => s == valId
-                _                 => False) fg.nodes
+public export
+anyInBitSetST : STBitSet s -> List Nat -> ST s Bool
+anyInBitSetST _ [] = pure False
+anyInBitSetST bs (x :: xs) = do m <- testBitST bs x; ifST m (pure True) (anyInBitSetST bs xs)
 
--- Borrow candidate table indexed by `(fnName, List Bool)`
+public export
+clearDirtyBitsST : STBitSet s -> STVec s Nat -> ST s ()
+clearDirtyBitsST bs dirty = do
+  n <- lenSTVec dirty
+  forRangeST 0 n (\i => do mu <- readSTVec dirty i; whenJustST mu (clearBitST bs))
+  clearSTVec dirty
 
-lookupBorrowRow : String -> List (String, List Bool) -> Maybe (List Bool)
-lookupBorrowRow _ [] = Nothing
-lookupBorrowRow nm ((k, r) :: rest) = if nm == k then Just r else lookupBorrowRow nm rest
+-- Flat O(1) Linear.ST interprocedural borrow inference
 
-lookupFnByName : String -> List FnGraph -> Maybe FnGraph
-lookupFnByName _ [] = Nothing
-lookupFnByName nm (fg :: rest) = if fg.fnName == nm then Just fg else lookupFnByName nm rest
+listAtB : Nat -> List a -> Maybe a
+listAtB _ [] = Nothing
+listAtB Z (x :: _) = Just x
+listAtB (S k) (_ :: xs) = listAtB k xs
 
-listAt : Nat -> List a -> Maybe a
-listAt _ [] = Nothing
-listAt Z (x :: _) = Just x
-listAt (S k) (_ :: xs) = listAt k xs
+record FnBorrowMeta (0 s : Type) where
+  constructor MkFnBorrowMeta
+  fg         : FnGraph
+  pOff, pLen, nodeCap : Nat
+  nodeTbl    : STTable s UOpNode
+  rgnTbl     : STTable s RegionNode
+  mRoot      : Maybe RegionNode
+  destructed : STBitSet s
 
-setAtBool : Nat -> Bool -> List Bool -> List Bool
-setAtBool _ _ [] = []
-setAtBool Z v (_ :: xs) = v :: xs
-setAtBool (S k) v (x :: xs) = x :: setAtBool k v xs
+record BorrowEnv (0 s : Type) where
+  constructor MkBorrowEnv
+  sumTbl     : STTable s SumLayoutInfo
+  fnIdByName : StrMap Nat
+  fnMetas    : STVec s (FnBorrowMeta s)
+  origBorrow : STBitSet s
+  candBorrow : STBitSet s
+  clearDeps  : STTable s (List Nat)
+  clearWork  : STVec s Nat
+  clearInQ   : STBitSet s
 
-clearBorrowSlot : String -> Nat -> List (String, List Bool) -> List (String, List Bool)
-clearBorrowSlot _ _ [] = []
-clearBorrowSlot nm slot ((k, r) :: rest) =
-  if nm == k then (k, setAtBool slot False r) :: rest
-  else (k, r) :: clearBorrowSlot nm slot rest
+enqueueClear : BorrowEnv s -> Nat -> ST s ()
+enqueueClear env gs = do
+  isCand <- testBitST env.candBorrow gs
+  whenST isCand $ do
+    clearBitST env.candBorrow gs
+    inQ <- testBitST env.clearInQ gs
+    unlessST inQ (setBitST env.clearInQ gs >> (do _ <- pushSTVec env.clearWork gs; pure ()))
 
-paramAllowsBorrow : List FnGraph -> List (String, List Bool) -> String -> Nat -> Bool
-paramAllowsBorrow fns table calleeNm slot =
-  case lookupFnByName calleeNm fns of
-    Nothing => False
-    Just callee =>
-      case listAt slot callee.params of
-        Nothing => False
-        Just (_, Borrow) => True
-        Just (_, _) =>
-          case lookupBorrowRow calleeNm table of
-            Just row => fromMaybe False (listAt slot row)
-            Nothing  => False
+addClearDep : BorrowEnv s -> Nat -> Nat -> ST s ()
+addClearDep env depGs targetGs = do
+  isOrig <- testBitST env.origBorrow depGs
+  unlessST isOrig $ do
+    isCand <- testBitST env.candBorrow depGs
+    ifST isCand
+      (modifyST env.clearDeps depGs (\cur => Just (targetGs :: fromMaybe [] cur)))
+      (enqueueClear env targetGs)
 
-isBorrowedInCaller : List FnGraph -> LayoutTable -> List (String, List Bool) ->
-                     FnGraph -> UOpId -> Bool
-isBorrowedInCaller fns layouts table caller startId =
-  go (S (length caller.nodes)) [startId] []
+-- Tail-call argument derivation via OpField/OpGuard/OpWhere: disqualifies `calleeGs`
+-- immediately if an owned/non-root source is reachable, else links reached caller params.
+linkTailArg : BorrowEnv s -> FnBorrowMeta s -> Nat -> UOpId ->
+              STBitSet s -> STVec s UOpId -> STVec s UOpId -> STVec s Nat -> ST s ()
+linkTailArg env caller calleeGs startId vis dirty stk reached = do
+  clearSTVec stk; clearSTVec reached
+  badRef <- newSTRef False
+  _ <- pushSTVec stk startId
+  whileFuelST (S caller.nodeCap) $ do
+    mCur <- popSTVec stk
+    case mCur of
+      Nothing => pure False
+      Just cur => do
+        bad <- readSTRef badRef
+        ifST bad (pure False) $ do
+          seen <- testBitST vis cur
+          ifST seen (pure True) $ do
+            setBitST vis cur; _ <- pushSTVec dirty cur
+            mNd <- lookupST caller.nodeTbl cur
+            case mNd of
+              Nothing => pure True
+              Just nd => do
+                trk <- isTrackedTyST env.sumTbl nd.ty
+                ifST (not trk || isImmortalVal nd) (pure True) $ case (nd.op, nd.arg, nd.src) of
+                  (OpParam, ArgParamSlot slot _, _) =>
+                    ifST (nd.home == caller.fg.root && slot < caller.pLen)
+                      (do _ <- pushSTVec reached (caller.pOff + slot); pure True)
+                      (writeSTRef badRef True >> pure False)
+                  (OpField, _, s :: _)    => do _ <- pushSTVec stk s; pure True
+                  (OpGuard, _, s :: _)    => do _ <- pushSTVec stk s; pure True
+                  (OpWhere, _, [_, t, f]) => do _ <- pushSTVec stk t; _ <- pushSTVec stk f; pure True
+                  _ => writeSTRef badRef True >> pure False
+  clearDirtyBitsST vis dirty
+  bad <- readSTRef badRef
+  ifST bad (enqueueClear env calleeGs) $ do
+    nR <- lenSTVec reached
+    forRangeST 0 nR (\i => do mg <- readSTVec reached i; whenJustST mg (\cgs => addClearDep env cgs calleeGs))
+
+jumpOrLoopAllows : FnBorrowMeta s -> RegionId -> Nat -> ST s Bool
+jumpOrLoopAllows meta targetR slotIdx = do
+  mTrn <- lookupST meta.rgnTbl targetR
+  case mTrn >>= (\trn => listAtB slotIdx trn.params) of
+    Nothing   => pure False
+    Just tpId => do
+      mTp <- lookupST meta.nodeTbl tpId
+      pure $ case mTp of Just tp => (case tp.arg of ArgParamSlot _ Borrow => True; _ => False); Nothing => False
+
+checkParamUseAt : BorrowEnv s -> FnBorrowMeta s -> Nat -> UOpId -> UOpNode -> Nat -> ST s ()
+checkParamUseAt env meta gs pId nd slotIdx = case nd.op of
+  OpField      => pure ()
+  OpTag        => pure ()
+  OpLoad       => pure ()
+  OpArrayIndex => pure ()
+  OpArrayView  => pure ()
+  OpStrConcat  => pure ()
+  OpIsUnique   => pure ()
+  OpGuard      => pure ()
+  OpReturn     => do d <- testBitST meta.destructed pId; unlessST d (enqueueClear env gs)
+  OpStrWrite   => whenST (slotIdx == 0) (enqueueClear env gs)
+  OpMemoForce  => case nd.arg of ArgMemoForce MemoShared _ => pure (); _ => enqueueClear env gs
+  OpExtCall    => case nd.arg of
+    ArgExtSym sid nm => case resolveBuiltinSym sid nm of
+      Just bs => unlessST (case listAtB slotIdx (builtinExtSym bs).params of Just (_, Borrow) => True; _ => False) (enqueueClear env gs)
+      Nothing => enqueueClear env gs
+    _ => enqueueClear env gs
+  OpCall       => checkCallTarget nd.arg
+  OpTailCall   => checkCallTarget nd.arg
+  OpJump       => case nd.arg of
+    ArgJump tR => do ok <- jumpOrLoopAllows meta tR slotIdx; unlessST ok (enqueueClear env gs)
+    _          => enqueueClear env gs
+  OpLoop       => case nd.arg of
+    ArgRegion tR => do ok <- jumpOrLoopAllows meta tR slotIdx; unlessST ok (enqueueClear env gs)
+    _            => enqueueClear env gs
+  _            => enqueueClear env gs
   where
-    go : Nat -> List UOpId -> List UOpId -> Bool
-    go _ [] _ = True
-    go Z _ _ = False
-    go (S fuel) (cur :: work) seen =
-      if elem cur seen then go fuel work seen
-      else case lookupNode cur caller.nodes of
-        Nothing => go fuel work (cur :: seen)
-        Just nd =>
-          if not (isTrackedLayoutTy nd.ty layouts) || isImmortalVal nd
-            then go fuel work (cur :: seen)
-          else case (nd.op, nd.arg, nd.src) of
-            (OpParam, ArgParamSlot slot _, _) =>
-              if nd.home == caller.root && paramAllowsBorrow fns table caller.fnName slot
-                then go fuel work (cur :: seen)
-                else False
-            (OpField, _, s :: _) => go fuel (s :: work) (cur :: seen)
-            (OpGuard, _, s :: _) => go fuel (s :: work) (cur :: seen)
-            (OpWhere, _, [_, t, f]) => go fuel (t :: f :: work) (cur :: seen)
-            _ => False
+    checkCallTarget : ArgPayload -> ST s ()
+    checkCallTarget (ArgCall _ calleeNm) = case smLookup calleeNm env.fnIdByName of
+      Nothing  => enqueueClear env gs
+      Just cfi => do
+        mC <- readSTVec env.fnMetas cfi
+        case mC of
+          Just cMeta => ifST (slotIdx < cMeta.pLen) (addClearDep env (cMeta.pOff + slotIdx) gs) (enqueueClear env gs)
+          Nothing    => enqueueClear env gs
+    checkCallTarget _ = enqueueClear env gs
 
--- Single monotone step of the greatest fixpoint
+checkSrcUses : BorrowEnv s -> FnBorrowMeta s -> STTable s Nat -> UOpNode -> Nat -> List UOpId -> ST s ()
+checkSrcUses _ _ _ _ _ [] = pure ()
+checkSrcUses env meta pSlotTbl nd slotIdx (u :: us) = do
+  mPi <- lookupST pSlotTbl u
+  whenJustST mPi (\pi => do
+    let gs = meta.pOff + pi
+    still <- testBitST env.candBorrow gs
+    whenST still (checkParamUseAt env meta gs u nd slotIdx))
+  checkSrcUses env meta pSlotTbl nd (S slotIdx) us
 
-allSlotsMatch : UOpId -> (Nat -> Bool) -> Nat -> List UOpId -> Bool
-allSlotsMatch _ _ _ [] = True
-allSlotsMatch pId ok idx (s :: ss) =
-  (if s == pId then ok idx else True) && allSlotsMatch pId ok (S idx) ss
+checkTailCallArgs : BorrowEnv s -> FnBorrowMeta s -> FnBorrowMeta s ->
+                    STBitSet s -> STVec s UOpId -> STVec s UOpId -> STVec s Nat ->
+                    Nat -> List UOpId -> ST s ()
+checkTailCallArgs _ _ _ _ _ _ _ _ [] = pure ()
+checkTailCallArgs env caller callee vis dirty stk reached idx (argId :: rest) = do
+  whenST (idx < callee.pLen) $ do
+    let calleeGs = callee.pOff + idx
+    isCand <- testBitST env.candBorrow calleeGs
+    whenST isCand (linkTailArg env caller calleeGs argId vis dirty stk reached)
+  checkTailCallArgs env caller callee vis dirty stk reached (S idx) rest
 
-useAllowsBorrow : List FnGraph -> List (String, List Bool) -> FnGraph -> UOpId -> Bool -> UOpNode -> Bool
-useAllowsBorrow fns table fg pId destructured nd =
-  case nd.op of
-    OpField      => True
-    OpTag        => True
-    OpLoad       => True
-    OpArrayIndex => True
-    OpArrayView  => True
-    OpStrConcat  => True
-    OpIsUnique   => True
-    OpGuard      => True
-    OpReturn     => destructured
-    OpStrWrite   => case nd.src of
-                      (b :: _) => b /= pId
-                      []       => True
-    OpMemoForce  => case nd.arg of
-                      ArgMemoForce MemoShared _ => True
-                      _                         => False
-    OpExtCall    =>
-      case nd.arg of
-        ArgExtSym sid nm =>
-          case resolveBuiltinSym sid nm of
-            Nothing => False
-            Just bs =>
-              let sym = builtinExtSym bs
-              in allSlotsMatch pId (\k => case listAt k sym.params of
-                                            Just (_, Borrow) => True
-                                            _                => False) 0 nd.src
-        _ => False
-    OpCall       =>
-      case nd.arg of
-        ArgCall _ calleeNm =>
-          allSlotsMatch pId (\k => paramAllowsBorrow fns table calleeNm k) 0 nd.src
-        _ => False
-    OpTailCall   =>
-      case nd.arg of
-        ArgCall _ calleeNm =>
-          allSlotsMatch pId (\k => paramAllowsBorrow fns table calleeNm k) 0 nd.src
-        _ => False
-    OpJump       =>
-      case nd.arg of
-        ArgJump targetR => jumpOrLoopOk targetR
-        _ => False
-    OpLoop       =>
-      case nd.arg of
-        ArgRegion targetR => jumpOrLoopOk targetR
-        _ => False
-    _            => False
+buildBorrowEnv : List FnGraph -> LayoutTable -> ST s (BorrowEnv s, Nat)
+buildBorrowEnv fns layouts = do
+  (sumTbl, sumCap) <- buildSumLayoutTblST layouts
+  let (fnMap, totP) = indexNames fns 0 smEmpty 0
+  fnMetas <- newSTVec (length fns); origBorrow <- newSTBitSet totP; candBorrow <- newSTBitSet totP
+  clearDeps <- newSTTable totP; clearWork <- newSTVec (min totP 64); clearInQ <- newSTBitSet totP
+  reuseSums <- newSTBitSet sumCap; offRef <- newSTRef (the Nat 0)
+  forEachST fns (\fg => do
+    pOff <- readSTRef offRef
+    let pLen = length fg.params
+    writeSTRef offRef (pOff + pLen)
+    let nCap = maxNodeCap fg.nodes 1
+    nodeTbl <- newSTTable nCap; rgnTbl <- newSTTable (maxRgnCap fg.regions 1); destr <- newSTBitSet nCap
+    clearAllST reuseSums
+    forEachST fg.regions (\rn => insertST rgnTbl rn.rgnId rn)
+    forEachST fg.nodes (\nd => do
+      insertST nodeTbl nd.nodeId nd
+      case (nd.op, nd.arg, nd.src) of
+        (OpField, _, s :: _) => setBitST destr s
+        (OpTag,   _, s :: _) => setBitST destr s
+        (OpCon, ArgCon sid cid 0, _) => unlessST (isStaticCellFlag nd.flags) $ do
+          msi <- lookupST sumTbl sid
+          whenJustST msi (\si => whenST (si.maxCellBytes > 0) $
+            whenJustST (findCtor cid si) (\c => whenST (not (ctorIsAtom c) && ctorTotalBytes c >= 8) (setBitST reuseSums sid)))
+        _ => pure ())
+    mRoot <- lookupST rgnTbl fg.root
+    initFnSlots sumTbl origBorrow candBorrow destr reuseSums pOff fg.params (maybe [] (.params) mRoot)
+    _ <- pushSTVec fnMetas (MkFnBorrowMeta fg pOff pLen nCap nodeTbl rgnTbl mRoot destr); pure ())
+  pure (MkBorrowEnv sumTbl fnMap fnMetas origBorrow candBorrow clearDeps clearWork clearInQ, totP)
   where
-    jumpOrLoopOk : RegionId -> Bool
-    jumpOrLoopOk targetR =
-      case lookupRegion targetR fg.regions of
-        Nothing => False
-        Just trn =>
-          allSlotsMatch pId (\k => case listAt k trn.params of
-                                     Just tpId => case lookupNode tpId fg.nodes of
-                                       Just tp => case tp.arg of
-                                         ArgParamSlot _ Borrow => True
-                                         _                     => False
-                                       Nothing => False
-                                     Nothing => False) 0 nd.src
+    indexNames : List FnGraph -> Nat -> StrMap Nat -> Nat -> (StrMap Nat, Nat)
+    indexNames [] _ m tot = (m, tot)
+    indexNames (fg :: rest) fi m tot =
+      indexNames rest (S fi) (maybe (smInsert fg.fnName fi m) (const m) (smLookup fg.fnName m)) (tot + length fg.params)
 
-stepTailCalls : List FnGraph -> LayoutTable -> List (String, List Bool) -> List (String, List Bool)
-stepTailCalls fns layouts table0 = foldl checkFn table0 fns
-  where
-    checkArgs : FnGraph -> String -> Nat -> List UOpId -> List (String, List Bool) -> List (String, List Bool)
-    checkArgs _ _ _ [] tbl = tbl
-    checkArgs caller calleeNm idx (argId :: rest) tbl =
-      let tbl1 = if not (isBorrowedInCaller fns layouts tbl caller argId)
-                   then clearBorrowSlot calleeNm idx tbl
-                   else tbl
-      in checkArgs caller calleeNm (S idx) rest tbl1
+    initFnSlots : STTable s SumLayoutInfo -> STBitSet s -> STBitSet s -> STBitSet s -> STBitSet s ->
+                  Nat -> List (Ty, OwnershipMode) -> List UOpId -> ST s ()
+    initFnSlots _ _ _ _ _ _ [] _ = pure ()
+    initFnSlots sumTbl origB candB destr rSums gs ((ty, mode) :: ps) pids = do
+      whenST (mode == Borrow) (setBitST origB gs)
+      case pids of
+        [] => initFnSlots sumTbl origB candB destr rSums (S gs) ps []
+        (pId :: pRest) => do
+          whenST (mode == Owned && not (isStrictlyLinearTy ty)) $ do
+            trk <- isTrackedTyST sumTbl ty
+            whenST trk $ do
+              okFbip <- case ty of
+                TSum sid => do d <- testBitST destr pId; ifST d (map not (testBitST rSums sid)) (pure True)
+                _ => pure True
+              whenST okFbip (setBitST candB gs)
+          initFnSlots sumTbl origB candB destr rSums (S gs) ps pRest
 
-    checkFn : List (String, List Bool) -> FnGraph -> List (String, List Bool)
-    checkFn tbl caller =
-      foldl (\t, nd => case (nd.op, nd.arg) of
-                         (OpTailCall, ArgCall _ calleeNm) => checkArgs caller calleeNm 0 nd.src t
-                         _ => t) tbl caller.nodes
-
-stepUses : List FnGraph -> List (String, List Bool) -> List (String, List Bool)
-stepUses fns table0 = foldl checkFn table0 fns
-  where
-    checkParams : FnGraph -> Nat -> List UOpId -> List (String, List Bool) -> List (String, List Bool)
-    checkParams _ _ [] tbl = tbl
-    checkParams fg pi (pId :: ps) tbl =
-      let curCan = case lookupBorrowRow fg.fnName tbl of
-                     Just r  => fromMaybe False (listAt pi r)
-                     Nothing => False
-          tbl1 = if curCan
-                   then let destructured = isDestructuredInFn fg pId
-                            bad = any (\nd => elem pId nd.src && not (useAllowsBorrow fns tbl fg pId destructured nd)) fg.nodes
-                        in if bad then clearBorrowSlot fg.fnName pi tbl else tbl
-                   else tbl
-      in checkParams fg (S pi) ps tbl1
-
-    checkFn : List (String, List Bool) -> FnGraph -> List (String, List Bool)
-    checkFn tbl fg =
-      case lookupRegion fg.root fg.regions of
-        Nothing   => tbl
-        Just root => checkParams fg 0 root.params tbl
-
-fixpointBorrow : Nat -> List FnGraph -> LayoutTable -> List (String, List Bool) -> List (String, List Bool)
-fixpointBorrow Z _ _ tbl = tbl
-fixpointBorrow (S k) fns layouts tbl =
-  let tbl1 = stepTailCalls fns layouts tbl
-      tbl2 = stepUses fns tbl1
-  in if tbl2 == tbl then tbl else fixpointBorrow k fns layouts tbl2
-
--- Initial candidate table (optimistic top of the greatest-fixpoint lattice)
-
-initBorrowRow : LayoutTable -> FnGraph -> (String, List Bool)
-initBorrowRow layouts fg =
-  case lookupRegion fg.root fg.regions of
-    Nothing   => (fg.fnName, map (\_ => False) fg.params)
-    Just root => (fg.fnName, go fg.params root.params)
-  where
-    go : List (Ty, OwnershipMode) -> List UOpId -> List Bool
-    go [] _ = []
-    go (_ :: ps) [] = False :: go ps []
-    go ((ty, mode) :: ps) (pId :: pids) =
-      let okBase = mode == Owned && isTrackedLayoutTy ty layouts && not (isStrictlyLinearTy ty)
-          okFbip = case ty of
-                     TSum sid => not (isDestructuredInFn fg pId && hasReusableConForSum fg sid layouts)
-                     _        => True
-      in (okBase && okFbip) :: go ps pids
-
--- Apply surviving borrow candidates to `FnGraph.params` and root `OpParam` nodes
-
-applyBorrowFn : List Bool -> FnGraph -> (FnGraph, Nat)
-applyBorrowFn row fg =
-  let (params', cnt) = updateParams row fg.params
-      nodes' = case lookupRegion fg.root fg.regions of
-                 Nothing   => fg.nodes
-                 Just root => updateRootParamNodes 0 row root.params fg.nodes
-  in ({ params := params', nodes := nodes' } fg, cnt)
-  where
-    updateParams : List Bool -> List (Ty, OwnershipMode) -> (List (Ty, OwnershipMode), Nat)
-    updateParams _ [] = ([], 0)
-    updateParams [] ps = (ps, 0)
-    updateParams (b :: bs) ((t, m) :: ps) =
-      let (rest, c) = updateParams bs ps
-      in if b then ((t, Borrow) :: rest, S c) else ((t, m) :: rest, c)
-
-    setParamBorrow : UOpId -> Nat -> List UOpNode -> List UOpNode
-    setParamBorrow _ _ [] = []
-    setParamBorrow pid slot (n :: ns) =
-      if n.nodeId == pid
-        then { arg := ArgParamSlot slot Borrow } n :: ns
-        else n :: setParamBorrow pid slot ns
-
-    updateRootParamNodes : Nat -> List Bool -> List UOpId -> List UOpNode -> List UOpNode
-    updateRootParamNodes _ [] _ ns = ns
-    updateRootParamNodes _ _ [] ns = ns
-    updateRootParamNodes slot (b :: bs) (pid :: pids) ns =
-      let ns1 = if b then setParamBorrow pid slot ns else ns
-      in updateRootParamNodes (S slot) bs pids ns1
-
-totalParamCount : List FnGraph -> Nat
-totalParamCount [] = 0
-totalParamCount (fg :: rest) = length fg.params + totalParamCount rest
+applyBorrowToFn : STBitSet s -> FnBorrowMeta s -> ST s (FnGraph, Nat)
+applyBorrowToFn candBorrow meta = do
+  anyProm <- foldRangeST 0 meta.pLen False (\acc, i => ifST acc (pure True) (testBitST candBorrow (meta.pOff + i)))
+  ifST (not anyProm) (pure (meta.fg, 0)) $ do
+    pVec <- newSTVec meta.pLen; cntRef <- newSTRef (the Nat 0); idxRef <- newSTRef (the Nat 0)
+    forEachST meta.fg.params (\(t, m) => do
+      i <- readSTRef idxRef; writeSTRef idxRef (S i)
+      prom <- testBitST candBorrow (meta.pOff + i)
+      ifST prom (do _ <- pushSTVec pVec (t, Borrow); modifySTRef cntRef S) (do _ <- pushSTVec pVec (t, m); pure ()))
+    params' <- toListSTVec pVec; cnt <- readSTRef cntRef
+    case meta.mRoot of
+      Nothing   => pure ({ params := params' } meta.fg, cnt)
+      Just root => do
+        promSlotTbl <- newSTTable meta.nodeCap; writeSTRef idxRef 0
+        forEachST root.params (\pid => do
+          i <- readSTRef idxRef; writeSTRef idxRef (S i)
+          whenST (i < meta.pLen) $ do prom <- testBitST candBorrow (meta.pOff + i); whenST prom (insertST promSlotTbl pid i))
+        nVec <- newSTVec (length meta.fg.nodes)
+        forEachST meta.fg.nodes (\nd => do
+          mSl <- lookupST promSlotTbl nd.nodeId
+          _ <- pushSTVec nVec (maybe nd (\sl => { arg := ArgParamSlot sl Borrow } nd) mSl); pure ())
+        nodes' <- toListSTVec nVec
+        pure ({ params := params', nodes := nodes' } meta.fg, cnt)
 
 ||| Run interprocedural borrow inference on a module, returning the rewritten
 ||| module and the exact number of parameters promoted from `Owned` to `Borrow`.
 public export
 runBorrowInference : UIRModule -> LayoutTable -> (UIRModule, Nat)
 runBorrowInference mod layouts =
-  let initTbl = map (initBorrowRow layouts) mod.fns
-      bound   = S (totalParamCount mod.fns)
-      finalTbl = fixpointBorrow bound mod.fns layouts initTbl
-      (fns', count) = applyAll finalTbl mod.fns
-  in ({ fns := fns' } mod, count)
-  where
-    applyAll : List (String, List Bool) -> List FnGraph -> (List FnGraph, Nat)
-    applyAll _ [] = ([], 0)
-    applyAll tbl (fg :: rest) =
-      let row = fromMaybe [] (lookupBorrowRow fg.fnName tbl)
-          (fg1, c1) = applyBorrowFn row fg
-          (rs1, c2) = applyAll tbl rest
-      in (fg1 :: rs1, c1 + c2)
+  if isNil mod.fns then (mod, 0)
+  else runST (\s => do
+    (env, totP) <- buildBorrowEnv {s} mod.fns layouts
+    nFns <- lenSTVec env.fnMetas
+    forRangeST 0 nFns (\fi => do
+      mMeta <- readSTVec env.fnMetas fi
+      whenJustST mMeta (\meta => do
+        vis <- newSTBitSet meta.nodeCap; dirty <- newSTVec 16; stk <- newSTVec 16; reached <- newSTVec 8
+        forEachST meta.fg.nodes (\nd => case (nd.op, nd.arg) of
+          (OpTailCall, ArgCall _ calleeNm) => whenJustST (smLookup calleeNm env.fnIdByName) (\cfi => do
+            mCallee <- readSTVec env.fnMetas cfi
+            whenJustST mCallee (\cMeta => checkTailCallArgs env meta cMeta vis dirty stk reached 0 nd.src))
+          _ => pure ())
+        whenJustST meta.mRoot (\root => do
+          pSlotTbl <- newSTTable meta.nodeCap; hasCand <- newSTRef False; idxRef <- newSTRef (the Nat 0)
+          forEachST root.params (\pid => do
+            pi <- readSTRef idxRef; writeSTRef idxRef (S pi)
+            whenST (pi < meta.pLen) $ do
+              isCand <- testBitST env.candBorrow (meta.pOff + pi)
+              whenST isCand (insertST pSlotTbl pid pi >> writeSTRef hasCand True))
+          anyC <- readSTRef hasCand
+          whenST anyC $ forEachST meta.fg.nodes (\nd => checkSrcUses env meta pSlotTbl nd 0 nd.src))))
+    whileFuelST (S totP) $ do
+      mDep <- popSTVec env.clearWork
+      case mDep of
+        Nothing    => pure False
+        Just depGs => do mTs <- lookupST env.clearDeps depGs; whenJustST mTs (\ts => forEachST ts (enqueueClear env)); pure True
+    outFns <- newSTVec nFns; totCnt <- newSTRef (the Nat 0)
+    forRangeST 0 nFns (\fi => do
+      mMeta <- readSTVec env.fnMetas fi
+      whenJustST mMeta (\meta => do (fg', c) <- applyBorrowToFn env.candBorrow meta; _ <- pushSTVec outFns fg'; modifySTRef totCnt (+ c)))
+    fns' <- toListSTVec outFns; cnt <- readSTRef totCnt
+    pure ({ fns := fns' } mod, cnt))

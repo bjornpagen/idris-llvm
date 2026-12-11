@@ -3,13 +3,14 @@
 ||| Exact Perceus DUP/DROP insertion, FBIP Reset+Reuse pairing (same-region and
 ||| cross-region switch-arm trees using target-exact 2-pass physical cell byte
 ||| sizes matching `core/Mem/Layout.cpp`), dead-parameter stripping, uniqueness
-||| promise verification, and top-level `runMemoryPass` orchestration.
+||| promise verification, and top-level `runMemoryPass` orchestration on `Linear.ST`.
 module UOp.Pass.Perceus
 
 import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.String
+import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Module
@@ -20,40 +21,46 @@ import UOp.Pass.Layout
 import public UOp.Pass.Borrow
 import public UOp.Pass.PerceusLive
 
+%hide Prelude.(>>)
 %default total
 
--- Memory pass statistics
+-- Memory pass statistics & mutable counters
 
 public export
 record MemoryStats where
   constructor MkMemoryStats
-  borrowParams   : Nat
-  dupsInserted   : Nat
-  dropsInserted  : Nat
-  resetsInserted : Nat
-  reusesPaired   : Nat
+  borrowParams, dupsInserted, dropsInserted, resetsInserted, reusesPaired : Nat
 
 public export
 Eq MemoryStats where
-  a == b = a.borrowParams   == b.borrowParams
-        && a.dupsInserted   == b.dupsInserted
-        && a.dropsInserted  == b.dropsInserted
-        && a.resetsInserted == b.resetsInserted
-        && a.reusesPaired   == b.reusesPaired
+  a == b = a.borrowParams == b.borrowParams && a.dupsInserted == b.dupsInserted
+        && a.dropsInserted == b.dropsInserted && a.resetsInserted == b.resetsInserted
+        && a.reusesPaired == b.reusesPaired
 
 public export
 Show MemoryStats where
-  show s = "MemoryStats{borrow=" ++ show s.borrowParams
-        ++ ", dups=" ++ show s.dupsInserted
-        ++ ", drops=" ++ show s.dropsInserted
-        ++ ", resets=" ++ show s.resetsInserted
+  show s = "MemoryStats{borrow=" ++ show s.borrowParams ++ ", dups=" ++ show s.dupsInserted
+        ++ ", drops=" ++ show s.dropsInserted ++ ", resets=" ++ show s.resetsInserted
         ++ ", reuses=" ++ show s.reusesPaired ++ "}"
 
-public export
-zeroMemoryStats : MemoryStats
+public export zeroMemoryStats : MemoryStats
 zeroMemoryStats = MkMemoryStats 0 0 0 0 0
 
--- Small flat helper for multiplicity counting over tiny operand lists
+record MemCounters (0 s : Type) where
+  constructor MkMemCounters
+  dupsRef, dropsRef, resetsRef, reusesRef : STRef s Nat
+
+newMemCounters : MemoryStats -> ST s (MemCounters s)
+newMemCounters st = do
+  d1 <- newSTRef st.dupsInserted; d2 <- newSTRef st.dropsInserted
+  r1 <- newSTRef st.resetsInserted; r2 <- newSTRef st.reusesPaired
+  pure (MkMemCounters d1 d2 r1 r2)
+
+readMemStats : Nat -> MemCounters s -> ST s MemoryStats
+readMemStats bCnt c = do
+  dups <- readSTRef c.dupsRef; drops <- readSTRef c.dropsRef
+  resets <- readSTRef c.resetsRef; reuses <- readSTRef c.reusesRef
+  pure (MkMemoryStats bCnt dups drops resets reuses)
 
 countMultiplicities : List UOpId -> List (UOpId, Nat)
 countMultiplicities [] = []
@@ -63,677 +70,620 @@ countMultiplicities (u :: us) = inc u (countMultiplicities us)
     inc k [] = [(k, 1)]
     inc k ((k', n) :: rest) = if k == k' then (k', S n) :: rest else (k', n) :: inc k rest
 
--- 1. Exact Perceus DUP/DROP insertion (O((N+R) log N) via NatMap + BitSet)
+intersectsST : STBitSet s -> STBitSet s -> ST s Bool
+intersectsST a b = do
+  hit <- newSTRef False
+  forEachBitST a (\x => do h <- readSTRef hit; unlessST h (do m <- testBitST b x; whenST m (writeSTRef hit True)))
+  readSTRef hit
 
-record PState where
-  constructor MkPState
-  retTy        : Ty
-  nodeMap      : NatMap UOpNode
-  rgnMap       : NatMap RegionNode
-  nextId       : Nat
-  newNodesRev  : List UOpNode
-  stats        : MemoryStats
-  ownedAtEntry : NatMap BitSet
-  hasEntry     : BitSet
-  queued       : BitSet
-  queueFront   : List RegionId
-  queueBack    : List RegionId
+-- 1. Exact Perceus DUP/DROP insertion in flat Linear.ST
+--    Uses one reusable `lastNeed : STArray s nodeCap Nat` per scope instead of
+--    allocating one BitSet per statement (O(S + |uses|) time & O(1) queries).
 
-appendNodeP : Op -> Bits16 -> Ty -> RegionId -> List UOpId -> ArgPayload -> PState -> (UOpId, PState)
-appendNodeP op flags ty home srcs arg pst =
-  let nid = pst.nextId
-      nd  = MkUOpNode nid op flags ty home srcs arg
-      pst1 = { nodeMap := nmInsert nid nd pst.nodeMap
-             , nextId := S nid
-             , newNodesRev := nd :: pst.newNodesRev } pst
-  in (nid, pst1)
+record FnMutEnv (0 s : Type) where
+  constructor MkFnMutEnv
+  retTy             : Ty
+  nodeTbl           : STTable s UOpNode
+  rgnTbl            : STTable s RegionNode
+  nextIdRef         : STRef s Nat
+  newNodesVec       : STVec s UOpNode
+  rgnCount, rgnCap  : Nat
+  counters          : MemCounters s
 
-enqueueChildP : PerceusScope -> RegionId -> BitSet -> Bool -> PState -> PState
-enqueueChildP sc childR ownedOut maskLive pst =
-  if not (bsMember childR sc.scopeSet) then pst
-  else
-    let pst1 = if bsMember childR pst.hasEntry then pst
-               else let entry = if maskLive then bsInter ownedOut (scopeLiveIn sc childR) else ownedOut
-                    in { ownedAtEntry := nmInsert childR entry pst.ownedAtEntry
-                       , hasEntry     := bsInsert childR pst.hasEntry } pst
-    in if bsMember childR pst1.queued then pst1
-       else { queued := bsInsert childR pst1.queued
-            , queueBack := childR :: pst1.queueBack } pst1
+appendNodeST : FnMutEnv s -> Op -> Bits16 -> Ty -> RegionId -> List UOpId -> ArgPayload -> ST s UOpId
+appendNodeST env op flags ty home srcs arg = do
+  nid <- readSTRef env.nextIdRef; writeSTRef env.nextIdRef (S nid)
+  let nd = MkUOpNode nid op flags ty home srcs arg
+  insertST env.nodeTbl nid nd; _ <- pushSTVec env.newNodesVec nd
+  pure nid
 
-dequeueRegionP : PState -> Maybe (RegionId, PState)
-dequeueRegionP pst =
-  case pst.queueFront of
-    (r :: rest) => Just (r, { queueFront := rest } pst)
-    [] =>
-      case reverse pst.queueBack of
-        []          => Nothing
-        (r :: rest) => Just (r, { queueFront := rest, queueBack := [] } pst)
+emitDupST : FnMutEnv s -> RegionId -> UOpId -> STVec s UOpId -> ST s ()
+emitDupST env home val outStmts = do
+  mVn <- lookupST env.nodeTbl val
+  whenJustST mVn (\vn => unlessST (isStrictlyLinearTy vn.ty) $ do
+    nid <- appendNodeST env OpDup 0 TUnit home [val] ArgNone
+    modifySTRef env.counters.dupsRef S; _ <- pushSTVec outStmts nid; pure ())
 
-emitDupP : RegionId -> UOpId -> List UOpId -> PState -> (List UOpId, PState)
-emitDupP home val outRev pst =
-  case nmLookup val pst.nodeMap of
-    Nothing => (outRev, pst)
-    Just vn =>
-      if isStrictlyLinearTy vn.ty then (outRev, pst)
-      else let (nid, pst1) = appendNodeP OpDup 0 TUnit home [val] ArgNone pst
-               pst2 = { stats := { dupsInserted := S pst1.stats.dupsInserted } pst1.stats } pst1
-           in (nid :: outRev, pst2)
+emitDropST : FnMutEnv s -> RegionId -> UOpId -> STVec s UOpId -> ST s ()
+emitDropST env home val outStmts = do
+  mVn <- lookupST env.nodeTbl val
+  whenJustST mVn (\vn => do
+    nid <- appendNodeST env OpDrop 0 TUnit home [val] (ArgDrop (dropKindForTy vn.ty))
+    modifySTRef env.counters.dropsRef S; _ <- pushSTVec outStmts nid; pure ())
 
-emitDupN : Nat -> RegionId -> UOpId -> List UOpId -> PState -> (List UOpId, PState)
-emitDupN Z _ _ outRev pst = (outRev, pst)
-emitDupN (S k) home val outRev pst =
-  let (out1, pst1) = emitDupP home val outRev pst
-  in emitDupN k home val out1 pst1
+runPerceusForScopeST : StrMap (List (Ty, OwnershipMode)) -> FnIndexST s -> FnMutEnv s -> RegionId -> ST s ()
+runPerceusForScopeST fnParamsMap idx env scopeRoot = do
+  sc <- analyzePerceusScopeST fnParamsMap idx scopeRoot
+  let nCap = idx.nodeCap
+  ownedAtEntry <- newSTTable idx.rgnCap; hasEntry <- newSTBitSet idx.rgnCap; queued <- newSTBitSet idx.rgnCap
+  qVec <- newSTVec (max 4 (length sc.scopeRgns)); qHead <- newSTRef (the Nat 0)
+  rootOwn <- newSTBitSet nCap
+  insertST ownedAtEntry scopeRoot rootOwn; setBitST hasEntry scopeRoot; setBitST queued scopeRoot
+  _ <- pushSTVec qVec scopeRoot
+  lastNeed <- newSTArray nCap (the Nat 0); lnDirty <- newSTVec 32; termLive <- newSTBitSet nCap
+  markStk <- newSTVec 32; stmtNeed <- newSTBitSet nCap; needDirty <- newSTVec 16
+  outStmts <- newSTVec 32; borAtTail <- newSTBitSet nCap; liveAny <- newSTBitSet nCap; keepAcross <- newSTBitSet nCap
+  let enqueueChild : RegionId -> Maybe (STBitSet s) -> Bool -> ST s ()
+      enqueueChild childR mOwnedOut maskLive = do
+        inSc <- testBitST sc.scopeSet childR
+        whenST inSc $ do
+          hasE <- testBitST hasEntry childR
+          unlessST hasE $ do
+            entry <- newSTBitSet nCap
+            whenJustST mOwnedOut (unionInPlaceST entry)
+            whenST maskLive $ do
+              mCl <- scopeLiveInST sc childR
+              case mCl of Just cl => intersectInPlaceST entry cl; Nothing => clearAllST entry
+            insertST ownedAtEntry childR entry; setBitST hasEntry childR
+          isQ <- testBitST queued childR
+          unlessST isQ (setBitST queued childR >> (do _ <- pushSTVec qVec childR; pure ()))
+  let setLastNeed : UOpId -> Nat -> ST s ()
+      setLastNeed u tag = do
+        prev <- map (fromMaybe 0) (readSTArrayNat lastNeed u)
+        whenST (tag > prev) $ do
+          whenST (prev == 0) (do _ <- pushSTVec lnDirty u; pure ())
+          writeSTArrayNat lastNeed u tag
+  let markLastNeed : Nat -> UOpId -> ST s ()
+      markLastNeed tag rootVal = do
+        clearSTVec markStk; _ <- pushSTVec markStk rootVal
+        whileFuelST (S idx.nodeCount) $ do
+          mCur <- popSTVec markStk
+          case mCur of
+            Nothing => pure False
+            Just cur => do
+              prev <- map (fromMaybe 0) (readSTArrayNat lastNeed cur)
+              unlessST (prev >= tag) $ do
+                k <- scopeOwnKindST idx sc cur
+                unlessST (k == VOUnmanaged) $ do
+                  whenST (prev == 0) (do _ <- pushSTVec lnDirty cur; pure ())
+                  writeSTArrayNat lastNeed cur tag
+                  vcs <- scopeViewContainersST idx sc cur
+                  forEachST vcs (\vc => do _ <- pushSTVec markStk vc; pure ())
+              pure True
+  let dropDeadKeepMask : RegionId -> STBitSet s -> Maybe (STBitSet s) -> ST s ()
+      dropDeadKeepMask r owned mKeep =
+        forEachBitST owned (\v => do
+          k <- case mKeep of Just km => testBitST km v; Nothing => pure False
+          unlessST k (clearBitST owned v >> emitDropST env r v outStmts))
+  let consumeWithPred : RegionId -> OperandRoles -> STBitSet s -> (UOpId -> ST s Bool) -> ST s ()
+      consumeWithPred r roles owned keepPred =
+        forEachST (countMultiplicities roles.consumed) (\(u, cnt) => do
+          k <- scopeOwnKindST idx sc u
+          case k of
+            VOOwned => do
+              isOwn <- testBitST owned u
+              whenST isOwn $ do
+                kp <- keepPred u
+                let keep = kp || elem u roles.borrowed
+                forRangeST 0 (if keep then cnt else minus cnt 1) (\_ => emitDupST env r u outStmts)
+                unlessST keep (clearBitST owned u)
+            VOBorrowed     => forRangeST 0 cnt (\_ => emitDupST env r u outStmts)
+            VOBorrowedView => forRangeST 0 cnt (\_ => emitDupST env r u outStmts)
+            VOUnmanaged    => pure ())
+  let markNeedDirty : UOpId -> ST s ()
+      markNeedDirty rootVal = do
+        clearSTVec markStk; _ <- pushSTVec markStk rootVal
+        whileFuelST (S idx.nodeCount) $ do
+          mCur <- popSTVec markStk
+          case mCur of
+            Nothing => pure False
+            Just cur => do
+              seen <- testBitST stmtNeed cur
+              unlessST seen $ do
+                k <- scopeOwnKindST idx sc cur
+                unlessST (k == VOUnmanaged) $ do
+                  setBitST stmtNeed cur; _ <- pushSTVec needDirty cur
+                  vcs <- scopeViewContainersST idx sc cur
+                  forEachST vcs (\vc => do _ <- pushSTVec markStk vc; pure ())
+              pure True
+  let emitBranchTerm : RegionId -> RegionNode -> STBitSet s -> List RegionId -> ST s ()
+      emitBranchTerm r rn owned children = do
+        clearAllST liveAny
+        forEachST children (\cr => do
+          inSc <- testBitST sc.scopeSet cr
+          whenST inSc (do mL <- scopeLiveInST sc cr; whenJustST mL (unionInPlaceST liveAny)))
+        dropDeadKeepMask r owned (Just liveAny)
+        forEachST children (\cr => enqueueChild cr (Just owned) False)
+        stmts' <- toListSTVec outStmts
+        insertST env.rgnTbl r ({ stmts := stmts' } rn)
+  whileFuelST (S (length sc.scopeRgns)) $ do
+    hd <- readSTRef qHead; qLen <- lenSTVec qVec
+    ifST (hd >= qLen) (pure False) $ do
+      writeSTRef qHead (S hd)
+      mR <- readSTVec qVec hd
+      whenJustST mR (\r => do
+        mRn <- lookupST env.rgnTbl r
+        whenJustST mRn (\rn => do
+          clearSTVec outStmts
+          let kLen = length rn.stmts
+          computeTermLiveIntoST idx sc termLive markStk rn
+          forEachBitST termLive (\u => setLastNeed u (S kLen))
+          jRef <- newSTRef kLen
+          forEachST (reverse rn.stmts) (\sid => do
+            j1 <- readSTRef jRef; writeSTRef jRef (minus j1 1)
+            mSn <- lookupST env.nodeTbl sid
+            whenJustST mSn (\sn => do
+              whenJustST (childBodyOf sn) (\bR => do
+                inSc <- testBitST sc.scopeSet bR
+                whenST inSc $ do
+                  mBl <- scopeLiveInST sc bR; mBr <- lookupST env.rgnTbl bR
+                  let bPs = maybe [] (.params) mBr
+                  whenJustST mBl (\bl => forEachBitST bl (\u => unlessST (elem u bPs) (setLastNeed u j1))))
+              roles <- scopeRolesST sc sid
+              forEachST roles.consumed (markLastNeed j1)
+              forEachST roles.borrowed (markLastNeed j1)))
+          mOwn0 <- lookupST ownedAtEntry r
+          owned <- case mOwn0 of Just o => pure o; Nothing => newSTBitSet nCap
+          case rn.kind of
+            RgnSwitchArm  => do mLi <- scopeLiveInST sc r; dropDeadKeepMask r owned mLi
+            RgnWaitResume => do mLi <- scopeLiveInST sc r; dropDeadKeepMask r owned mLi
+            RgnWaitCancel => do mLi <- scopeLiveInST sc r; dropDeadKeepMask r owned mLi
+            _             => pure ()
+          forEachST rn.params (\p => do
+            k <- scopeOwnKindST idx sc p
+            whenST (k == VOOwned) $ do
+              ln <- map (fromMaybe 0) (readSTArrayNat lastNeed p)
+              ifST (ln == 0) (emitDropST env r p outStmts) (setBitST owned p))
+          idxRef <- newSTRef (the Nat 0)
+          forEachST rn.stmts (\sid => do
+            curIdx <- readSTRef idxRef; writeSTRef idxRef (S curIdx)
+            let afterTag = S curIdx
+            mSCopy <- lookupST env.nodeTbl sid
+            whenJustST mSCopy (\sCopy => do
+              let mChildBody = childBodyOf sCopy
+              whenJustST mChildBody (\bR => enqueueChild bR Nothing False)
+              roles <- scopeRolesST sc sid
+              consumeWithPred r roles owned (\u => map (\m => fromMaybe 0 m > afterTag) (readSTArrayNat lastNeed u))
+              forEachST roles.borrowed markNeedDirty
+              forEachST roles.consumed (\c => do
+                s <- testBitST stmtNeed c
+                unlessST s (setBitST stmtNeed c >> (do _ <- pushSTVec needDirty c; pure ())))
+              mChildLiveInfo <- case mChildBody of
+                Nothing => pure Nothing
+                Just bR => do
+                  inSc <- testBitST sc.scopeSet bR
+                  ifST inSc
+                    (do mBl <- scopeLiveInST sc bR; mBr <- lookupST env.rgnTbl bR
+                        pure (map (\bl => (bl, maybe [] (.params) mBr)) mBl))
+                    (pure Nothing)
+              forEachBitST owned (\v => do
+                ln <- map (fromMaybe 0) (readSTArrayNat lastNeed v)
+                unlessST (ln > afterTag) $ do
+                  inN <- testBitST stmtNeed v
+                  unlessST inN $ do
+                    inCh <- case mChildLiveInfo of
+                              Nothing => pure False
+                              Just (bl, bPs) => do b <- testBitST bl v; pure (b && not (elem v bPs))
+                    unlessST inCh (clearBitST owned v >> emitDropST env r v outStmts))
+              clearDirtyBitsST stmtNeed needDirty
+              _ <- pushSTVec outStmts sid
+              kSid <- scopeOwnKindST idx sc sid
+              whenST (kSid == VOOwned) $ do
+                liveAft <- map (\m => fromMaybe 0 m > afterTag) (readSTArrayNat lastNeed sid)
+                isProm <- testBitST sc.promotedFieldOwned sid
+                ifST isProm
+                  (whenST liveAft (emitDupST env r sid outStmts >> setBitST owned sid))
+                  (ifST (not liveAft) (emitDropST env r sid outStmts) (setBitST owned sid))
+              forEachBitST owned (\v => do
+                ln <- map (fromMaybe 0) (readSTArrayNat lastNeed v)
+                unlessST (ln > afterTag) (clearBitST owned v >> emitDropST env r v outStmts))))
+          mTerm <- lookupST env.nodeTbl rn.term
+          whenJustST mTerm (\termCopy => do
+            termRoles <- scopeRolesST sc rn.term
+            case termCopy.op of
+              OpReturn => do
+                consumeWithPred r termRoles owned (\_ => pure False)
+                dropDeadKeepMask r owned Nothing
+                stmts' <- toListSTVec outStmts; insertST env.rgnTbl r ({ stmts := stmts' } rn)
+              OpTailCall => do
+                clearAllST borAtTail
+                forEachST termRoles.borrowed (markLiveIntoST idx sc borAtTail markStk)
+                demote <- intersectsST owned borAtTail
+                consumeWithPred r termRoles owned (testBitST borAtTail)
+                ifST demote
+                  (do dropDeadKeepMask r owned (Just borAtTail)
+                      insertST env.nodeTbl termCopy.nodeId ({ op := OpCall, ty := env.retTy } termCopy)
+                      _ <- pushSTVec outStmts rn.term
+                      retId <- appendNodeST env OpReturn 0 TUnit r [rn.term] ArgNone
+                      dropDeadKeepMask r owned Nothing
+                      stmts' <- toListSTVec outStmts
+                      insertST env.rgnTbl r ({ stmts := stmts', term := retId } rn))
+                  (do dropDeadKeepMask r owned Nothing
+                      stmts' <- toListSTVec outStmts; insertST env.rgnTbl r ({ stmts := stmts' } rn))
+              OpSwitch => case termCopy.arg of ArgSwitch arms defR => emitBranchTerm r rn owned (defR :: map Builtin.snd arms); _ => pure ()
+              OpWait   => case termCopy.arg of ArgWait resR canR   => emitBranchTerm r rn owned [resR, canR]; _ => pure ()
+              OpJump   => case termCopy.arg of
+                ArgJump targetR => do
+                  clearAllST keepAcross
+                  unionChildMinusParamsIntoST idx sc targetR keepAcross
+                  consumeWithPred r termRoles owned (testBitST keepAcross)
+                  dropDeadKeepMask r owned (Just keepAcross)
+                  enqueueChild targetR (Just owned) True
+                  stmts' <- toListSTVec outStmts; insertST env.rgnTbl r ({ stmts := stmts' } rn)
+                _ => pure ()
+              _ => do stmts' <- toListSTVec outStmts; insertST env.rgnTbl r ({ stmts := stmts' } rn))
+          nLn <- lenSTVec lnDirty
+          forRangeST 0 nLn (\di => do mu <- readSTVec lnDirty di; whenJustST mu (\u => writeSTArrayNat lastNeed u 0))
+          clearSTVec lnDirty))
+      pure True
 
-emitDropP : RegionId -> UOpId -> List UOpId -> PState -> (List UOpId, PState)
-emitDropP home val outRev pst =
-  case nmLookup val pst.nodeMap of
-    Nothing => (outRev, pst)
-    Just vn =>
-      let (nid, pst1) = appendNodeP OpDrop 0 TUnit home [val] (ArgDrop (dropKindForTy vn.ty)) pst
-          pst2 = { stats := { dropsInserted := S pst1.stats.dropsInserted } pst1.stats } pst1
-      in (nid :: outRev, pst2)
-
-emitDropsList : RegionId -> List UOpId -> List UOpId -> PState -> (List UOpId, PState)
-emitDropsList _ [] outRev pst = (outRev, pst)
-emitDropsList home (v :: vs) outRev pst =
-  let (out1, pst1) = emitDropP home v outRev pst
-  in emitDropsList home vs out1 pst1
-
-dropDeadP : RegionId -> BitSet -> BitSet -> BitSet -> List UOpId -> PState ->
-            (BitSet, List UOpId, PState)
-dropDeadP home owned keepA keepB outRev pst =
-  let keep = bsUnion keepA keepB
-      dead = bsDiff owned keep
-  in if bsIsEmpty dead
-       then (owned, outRev, pst)
-       else let kept = bsDiff owned dead
-                (out1, pst1) = emitDropsList home (bsToList dead) outRev pst
-            in (kept, out1, pst1)
-
-consumeOperandsP : PerceusScope -> RegionId -> OperandRoles -> BitSet ->
-                   BitSet -> List UOpId -> PState -> (BitSet, List UOpId, PState)
-consumeOperandsP sc home roles keepMask owned0 outRev0 pst0 =
-  go (countMultiplicities roles.consumed) owned0 outRev0 pst0
-  where
-    go : List (UOpId, Nat) -> BitSet -> List UOpId -> PState -> (BitSet, List UOpId, PState)
-    go [] ow o p = (ow, o, p)
-    go ((u, cnt) :: rest) ow o p =
-      case scopeOwnKind sc u of
-        VOOwned =>
-          if bsMember u ow
-            then let keep = bsMember u keepMask || elem u roles.borrowed
-                     dups = if keep then cnt else minus cnt 1
-                     (o1, p1) = emitDupN dups home u o p
-                     ow1 = if keep then ow else bsDelete u ow
-                 in go rest ow1 o1 p1
-            else go rest ow o p
-        VOBorrowed =>
-          let (o1, p1) = emitDupN cnt home u o p
-          in go rest ow o1 p1
-        VOBorrowedView =>
-          let (o1, p1) = emitDupN cnt home u o p
-          in go rest ow o1 p1
-        VOUnmanaged => go rest ow o p
-
--- Compute `(liveAtStart, zip origStmts liveAfterStmt)` backward across a region
-
-computeStmtLives : NatMap UOpNode -> NatMap RegionNode -> PerceusScope -> RegionNode ->
-                   (BitSet, List (UOpId, BitSet))
-computeStmtLives nodeMap rgnMap sc rn =
-  let liveTerm = computeTermLive nodeMap rgnMap sc rn
-  in go (reverse rn.stmts) liveTerm []
-  where
-    go : List UOpId -> BitSet -> List (UOpId, BitSet) -> (BitSet, List (UOpId, BitSet))
-    go [] curLive acc = (curLive, acc)
-    go (s :: revRest) curLive acc =
-      let prevLive = stepBackwardStmt nodeMap rgnMap sc s curLive
-      in go revRest prevLive ((s, curLive) :: acc)
-
-bindRegionParamsP : PerceusScope -> RegionId -> BitSet -> List UOpId ->
-                    BitSet -> List UOpId -> PState -> (BitSet, List UOpId, PState)
-bindRegionParamsP _ _ _ [] owned outRev pst = (owned, outRev, pst)
-bindRegionParamsP sc r liveAtStart (p :: ps) owned outRev pst =
-  if scopeOwnKind sc p == VOOwned
-    then if not (bsMember p liveAtStart)
-           then let (out1, pst1) = emitDropP r p outRev pst
-                in bindRegionParamsP sc r liveAtStart ps owned out1 pst1
-           else bindRegionParamsP sc r liveAtStart ps (bsInsert p owned) outRev pst
-    else bindRegionParamsP sc r liveAtStart ps owned outRev pst
-
-processStmtsP : PerceusScope -> RegionId ->
-                List (UOpId, BitSet) -> BitSet -> List UOpId -> PState ->
-                (BitSet, List UOpId, PState)
-processStmtsP _ _ [] owned outRev pst = (owned, outRev, pst)
-processStmtsP sc r ((sid, liveAfter) :: rest) owned outRev pst =
-  case nmLookup sid pst.nodeMap of
-    Nothing => processStmtsP sc r rest owned outRev pst
-    Just sCopy =>
-      let childBody = case (sCopy.op, sCopy.arg) of
-                        (OpArrayBuild, ArgArrayBuild _ bR) => Just bR
-                        (OpRange,      ArgRange _ bR)      => Just bR
-                        (OpReduce,     ArgReduce _ bR)     => Just bR
-                        _                                  => Nothing
-          pst1 = case childBody of
-                   Just bR => enqueueChildP sc bR bsEmpty False pst
-                   Nothing => pst
-          roles = scopeRoles sc sid
-          need0 = case childBody of
-                    Just bR => unionChildMinusParams pst1.rgnMap sc bR bsEmpty
-                    Nothing => bsEmpty
-          need1 = foldl (markLive sc) need0 roles.borrowed
-          need2 = foldl (\acc, c => bsInsert c acc) need1 roles.consumed
-          (owned1, out1, pst2) = consumeOperandsP sc r roles liveAfter owned outRev pst1
-          (owned2, out2, pst3) = dropDeadP r owned1 liveAfter need2 out1 pst2
-          out3 = sid :: out2
-          (owned3, out4, pst4) =
-            if scopeOwnKind sc sid == VOOwned
-              then if bsMember sid sc.promotedFieldOwned
-                     then if bsMember sid liveAfter
-                            then let (o', p') = emitDupP r sid out3 pst3
-                                 in (bsInsert sid owned2, o', p')
-                            else (owned2, out3, pst3)
-                     else if not (bsMember sid liveAfter)
-                            then let (o', p') = emitDropP r sid out3 pst3
-                                 in (owned2, o', p')
-                            else (bsInsert sid owned2, out3, pst3)
-              else (owned2, out3, pst3)
-          (owned4, out5, pst5) = dropDeadP r owned3 liveAfter bsEmpty out4 pst4
-      in processStmtsP sc r rest owned4 out5 pst5
-
-processRegionP : PerceusScope -> RegionId -> PState -> PState
-processRegionP sc r pst =
-  case nmLookup r pst.rgnMap of
-    Nothing => pst
-    Just rn =>
-      let (liveAtStart, stmtLives) = computeStmtLives pst.nodeMap pst.rgnMap sc rn
-          owned0 = fromMaybe bsEmpty (nmLookup r pst.ownedAtEntry)
-          (owned1, out1, pst1) =
-            case rn.kind of
-              RgnSwitchArm  => dropDeadP r owned0 (scopeLiveIn sc r) bsEmpty [] pst
-              RgnWaitResume => dropDeadP r owned0 (scopeLiveIn sc r) bsEmpty [] pst
-              RgnWaitCancel => dropDeadP r owned0 (scopeLiveIn sc r) bsEmpty [] pst
-              _             => (owned0, [], pst)
-          (owned2, out2, pst2) = bindRegionParamsP sc r liveAtStart rn.params owned1 out1 pst1
-          (owned3, out3, pst3) = processStmtsP sc r stmtLives owned2 out2 pst2
-      in case nmLookup rn.term pst3.nodeMap of
-           Nothing => pst3
-           Just termCopy =>
-             let termRoles = scopeRoles sc rn.term
-             in case termCopy.op of
-                  OpReturn =>
-                    let (ow4, o4, p4) = consumeOperandsP sc r termRoles bsEmpty owned3 out3 pst3
-                        (_, o5, p5)   = dropDeadP r ow4 bsEmpty bsEmpty o4 p4
-                        rn' = { stmts := reverse o5 } rn
-                    in { rgnMap := nmInsert rn'.rgnId rn' p5.rgnMap } p5
-                  OpTailCall =>
-                    let borAtTail = foldl (markLive sc) bsEmpty termRoles.borrowed
-                        demote    = bsIntersects owned3 borAtTail
-                        (ow4, o4, p4) = consumeOperandsP sc r termRoles borAtTail owned3 out3 pst3
-                    in if demote
-                         then let (ow5, o5, p5) = dropDeadP r ow4 borAtTail bsEmpty o4 p4
-                                  callNd = { op := OpCall, ty := p5.retTy } termCopy
-                                  p5' = { nodeMap := nmInsert callNd.nodeId callNd p5.nodeMap } p5
-                                  o6  = rn.term :: o5
-                                  (retId, p6) = appendNodeP OpReturn 0 TUnit r [rn.term] ArgNone p5'
-                                  (_, o7, p7) = dropDeadP r ow5 bsEmpty bsEmpty o6 p6
-                                  rn' = { stmts := reverse o7, term := retId } rn
-                              in { rgnMap := nmInsert rn'.rgnId rn' p7.rgnMap } p7
-                         else let (_, o5, p5) = dropDeadP r ow4 bsEmpty bsEmpty o4 p4
-                                  rn' = { stmts := reverse o5 } rn
-                              in { rgnMap := nmInsert rn'.rgnId rn' p5.rgnMap } p5
-                  OpSwitch =>
-                    case termCopy.arg of
-                      ArgSwitch arms defR =>
-                        let children = defR :: map Builtin.snd arms
-                            liveAny  = foldl (\acc, cr => if bsMember cr sc.scopeSet
-                                                            then bsUnion (scopeLiveIn sc cr) acc
-                                                            else acc) bsEmpty children
-                            (ow4, o4, p4) = dropDeadP r owned3 liveAny bsEmpty out3 pst3
-                            p5 = foldl (\st', cr => enqueueChildP sc cr ow4 False st') p4 children
-                            rn' = { stmts := reverse o4 } rn
-                        in { rgnMap := nmInsert rn'.rgnId rn' p5.rgnMap } p5
-                      _ => pst3
-                  OpWait =>
-                    case termCopy.arg of
-                      ArgWait resR canR =>
-                        let children = [resR, canR]
-                            liveAny  = foldl (\acc, cr => if bsMember cr sc.scopeSet
-                                                            then bsUnion (scopeLiveIn sc cr) acc
-                                                            else acc) bsEmpty children
-                            (ow4, o4, p4) = dropDeadP r owned3 liveAny bsEmpty out3 pst3
-                            p5 = foldl (\st', cr => enqueueChildP sc cr ow4 False st') p4 children
-                            rn' = { stmts := reverse o4 } rn
-                        in { rgnMap := nmInsert rn'.rgnId rn' p5.rgnMap } p5
-                      _ => pst3
-                  OpJump =>
-                    case termCopy.arg of
-                      ArgJump targetR =>
-                        let keepAcross = unionChildMinusParams pst3.rgnMap sc targetR bsEmpty
-                            (ow4, o4, p4) = consumeOperandsP sc r termRoles keepAcross owned3 out3 pst3
-                            (ow5, o5, p5) = dropDeadP r ow4 keepAcross bsEmpty o4 p4
-                            p6 = enqueueChildP sc targetR ow5 True p5
-                            rn' = { stmts := reverse o5 } rn
-                        in { rgnMap := nmInsert rn'.rgnId rn' p6.rgnMap } p6
-                      _ => pst3
-                  _ =>
-                    let rn' = { stmts := reverse out3 } rn
-                    in { rgnMap := nmInsert rn'.rgnId rn' pst3.rgnMap } pst3
-
-runPerceusForScopeAcc : StrMap (List (Ty, OwnershipMode)) -> FnIndex -> RegionId ->
-                        (Ty, NatMap UOpNode, NatMap RegionNode, Nat, List UOpNode, MemoryStats) ->
-                        (Ty, NatMap UOpNode, NatMap RegionNode, Nat, List UOpNode, MemoryStats)
-runPerceusForScopeAcc fnParamsMap idx scopeRoot (retTy, nMap, rMap, nxtId, newRev, stats0) =
-  let sc = analyzePerceusScopeFast fnParamsMap idx scopeRoot
-      pst0 = MkPState retTy nMap rMap nxtId newRev stats0
-               (nmInsert scopeRoot bsEmpty nmEmpty)
-               (bsInsert scopeRoot bsEmpty)
-               (bsInsert scopeRoot bsEmpty)
-               [scopeRoot] []
-      pstFinal = drain sc (S (length sc.scopeRgns)) pst0
-  in (retTy, pstFinal.nodeMap, pstFinal.rgnMap, pstFinal.nextId, pstFinal.newNodesRev, pstFinal.stats)
-  where
-    drain : PerceusScope -> Nat -> PState -> PState
-    drain _ Z pst = pst
-    drain sc (S k) pst =
-      case dequeueRegionP pst of
-        Nothing       => pst
-        Just (r, pst') => drain sc k (processRegionP sc r pst')
-
--- 2. FBIP Reset+Reuse pairing using exact 2-pass physical cell sizes matching `core/Mem/Layout.cpp`
-
--- In `core/Mem/Layout.cpp`, Pass 2 sizes `ZeroWord` `TSum` fields as (0B, A1)
--- and `PureEnum` `TSum` fields as (1B, A1) / (2B, A2), while `Layout.idr`
--- computes 1-pass `tySizeAlign (TSum _) = (8B, A8)`. Computing the exact 2-pass
--- byte size here prevents cross-sum Reset/Reuse size-class mismatches on sums
--- carrying ZeroWord/PureEnum fields (such as specialized `Ord` dictionaries).
+-- 2. FBIP Reset+Reuse pairing using target-exact 2-pass physical cell sizes
 
 mutual
-  realTySizeAlign : LayoutTable -> Ty -> SizeAlign
-  realTySizeAlign layouts (TProd elems) = realProdSizeAlign layouts elems 0 A1
-  realTySizeAlign layouts (TSum sid) =
-    case findSum sid layouts of
-      Just si =>
-        case si.repr of
-          SLZeroWord     => MkSizeAlign 0 A1
-          SLPureEnum cnt => if cnt <= 256 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
-          _              => MkSizeAlign wordBytes A8
+  realTySizeAlignST : STTable s SumLayoutInfo -> Ty -> ST s SizeAlign
+  realTySizeAlignST sumTbl (TProd elems) = realProdSizeAlignST sumTbl elems 0 A1
+  realTySizeAlignST sumTbl (TSum sid) = do
+    mSi <- lookupST sumTbl sid
+    pure $ case mSi of
+      Just si => case si.repr of
+        SLZeroWord     => MkSizeAlign 0 A1
+        SLPureEnum cnt => if cnt <= 256 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
+        _              => MkSizeAlign wordBytes A8
       Nothing => MkSizeAlign wordBytes A8
-  realTySizeAlign _ t = scalarSizeAlign t
+  realTySizeAlignST _ t = pure (scalarSizeAlign t)
 
-  realProdSizeAlign : LayoutTable -> List Ty -> Nat -> Align -> SizeAlign
-  realProdSizeAlign _ [] off maxAl = MkSizeAlign (alignUp off maxAl) maxAl
-  realProdSizeAlign layouts (t :: ts) off maxAl =
-    case realTySizeAlign layouts t of
-      MkSizeAlign bsz al =>
-        realProdSizeAlign layouts ts (alignUp off al + bsz) (maxAlign maxAl al)
+  realProdSizeAlignST : STTable s SumLayoutInfo -> List Ty -> Nat -> Align -> ST s SizeAlign
+  realProdSizeAlignST _ [] off maxAl = pure (MkSizeAlign (alignUp off maxAl) maxAl)
+  realProdSizeAlignST sumTbl (t :: ts) off maxAl = do
+    MkSizeAlign bsz al <- realTySizeAlignST sumTbl t
+    realProdSizeAlignST sumTbl ts (alignUp off al + bsz) (maxAlign maxAl al)
 
--- Every type's byteSize is an exact multiple of its alignment, so descending
--- alignment packing from the 8-byte cell header introduces zero internal gaps.
-realCtorTotalBytes : LayoutTable -> CtorLayout -> Nat
-realCtorTotalBytes layouts cl =
-  if ctorIsAtom cl then ctorTotalBytes cl
-  else alignUp (go cellHeaderBytes (ctorFields cl)) A8
+realCtorTotalBytesST : STTable s SumLayoutInfo -> CtorLayout -> ST s Nat
+realCtorTotalBytesST sumTbl cl =
+  ifST (ctorIsAtom cl) (pure (ctorTotalBytes cl)) (map (\t => alignUp t A8) (go cellHeaderBytes (ctorFields cl)))
   where
-    go : Nat -> List FieldSlot -> Nat
-    go acc [] = acc
-    go acc (s :: ss) = go (acc + (realTySizeAlign layouts s.ty).byteSize) ss
+    go : Nat -> List FieldSlot -> ST s Nat
+    go acc [] = pure acc
+    go acc (s :: ss) = do MkSizeAlign bsz _ <- realTySizeAlignST sumTbl s.ty; go (acc + bsz) ss
 
 data UniformBytes = UBNone | UBOne Nat | UBMismatch
 
-||| Parsed per-sum reuse table entry: atoms and `< 8`-byte constructors are
-||| absent from `ctorSizes` (making illegal reuse targets unrepresentable), and
-||| zero-word/pure-enum sums are absent from the outer `NatMap`.
-record SumReuseInfo where
-  constructor MkSumReuseInfo
+record SumReuseInfoST (0 s : Type) where
+  constructor MkSumReuseInfoST
   isSingle            : Bool
-  ctorSizes           : NatMap Nat
+  ctorSizes           : STTable s Nat
   uniformNonAtomBytes : Maybe Nat
 
-buildReuseTable : LayoutTable -> NatMap SumReuseInfo
-buildReuseTable layouts = foldl addSum nmEmpty layouts.sums
-  where
-    stepUniform : UniformBytes -> Nat -> UniformBytes
-    stepUniform UBNone sz = UBOne sz
-    stepUniform (UBOne s0) sz = if s0 == sz then UBOne s0 else UBMismatch
-    stepUniform UBMismatch _ = UBMismatch
-
-    collectCtors : List CtorLayout -> NatMap Nat -> UniformBytes -> (NatMap Nat, UniformBytes)
-    collectCtors [] cm ub = (cm, ub)
-    collectCtors (cl :: rest) cm ub =
-      if ctorIsAtom cl then collectCtors rest cm ub
-      else
-        let sz  = realCtorTotalBytes layouts cl
-            cm1 = if sz >= cellHeaderBytes then nmInsert cl.ctorId sz cm else cm
-            ub1 = stepUniform ub sz
-        in collectCtors rest cm1 ub1
-
-    addSum : NatMap SumReuseInfo -> SumLayoutInfo -> NatMap SumReuseInfo
-    addSum acc si =
-      if si.maxCellBytes == 0 then acc
-      else
-        let (cm, ub) = collectCtors si.ctors nmEmpty UBNone
-            unif = case ub of
-                     UBOne sz => if sz >= cellHeaderBytes then Just sz else Nothing
-                     _        => Nothing
-            info = MkSumReuseInfo (sumKind si == Single) cm unif
-        in nmInsert si.sumId info acc
-
-record ReuseState where
-  constructor MkReuseState
-  nodeMap     : NatMap UOpNode
-  rgnMap      : NatMap RegionNode
-  nextId      : Nat
-  newNodesRev : List UOpNode
-  rgnCount    : Nat
-  stats       : MemoryStats
-
-findKnownCtorIdFast : ReuseState -> NatMap SumReuseInfo -> RegionId -> UOpId -> Maybe Nat
-findKnownCtorIdFast rst reuseTbl walk valId =
-  case nmLookup valId rst.nodeMap of
-    Nothing => Nothing
-    Just vnd =>
-      case vnd.ty of
-        TSum sid =>
-          case (vnd.op, vnd.arg) of
-            (OpCon,   ArgCon _ cid _)   => Just cid
-            (OpReuse, ArgReuse _ cid _) => Just cid
-            _ =>
-              case nmLookup sid reuseTbl of
-                Just info =>
-                  if info.isSingle then Just 0
-                  else walkAncestors (S rst.rgnCount) walk
-                Nothing => walkAncestors (S rst.rgnCount) walk
-        _ => Nothing
-  where
-    matchArmKey : RegionId -> List (Integer, RegionId) -> Maybe Nat
-    matchArmKey _ [] = Nothing
-    matchArmKey r ((k, tgt) :: rest) =
-      if tgt == r && k >= 0 then Just (cast k) else matchArmKey r rest
-
-    walkAncestors : Nat -> RegionId -> Maybe Nat
-    walkAncestors Z _ = Nothing
-    walkAncestors (S fuel) cur =
-      case nmLookup cur rst.rgnMap of
-        Nothing => Nothing
-        Just rn =>
-          let hit = case rn.parent of
-                      Nothing => Nothing
-                      Just pr => case nmLookup pr rst.rgnMap of
-                        Nothing => Nothing
-                        Just prn => case nmLookup prn.term rst.nodeMap of
-                          Just pt => case (pt.op, pt.arg, pt.src) of
-                            (OpSwitch, ArgSwitch arms _, [scId]) =>
-                              case nmLookup scId rst.nodeMap of
-                                Just sc => case (sc.op, sc.src) of
-                                  (OpTag, [tVal]) =>
-                                    if tVal == valId then matchArmKey rn.rgnId arms else Nothing
-                                  _ => Nothing
-                                Nothing => Nothing
-                            _ => Nothing
-                          Nothing => Nothing
-          in case hit of
-               Just cid => Just cid
-               Nothing =>
-                 case rn.parent of
-                   Nothing => Nothing
-                   Just p  => walkAncestors fuel p
-
-canReuseCellFast : ReuseState -> NatMap SumReuseInfo -> RegionId -> UOpId -> UOpNode -> Bool
-canReuseCellFast rst reuseTbl rgnId deadId conNd =
-  case (nmLookup deadId rst.nodeMap, conNd.op, conNd.arg) of
-    (Just xNd, OpCon, ArgCon cSid cCid 0) =>
-      if isStaticCellFlag conNd.flags || xNd.op == OpConst || isStaticCellFlag xNd.flags
-        then False
-        else case xNd.ty of
-          TSum xSid =>
-            case (nmLookup xSid reuseTbl, nmLookup cSid reuseTbl) of
-              (Just xInfo, Just cInfo) =>
-                case nmLookup cCid cInfo.ctorSizes of
-                  Nothing     => False
-                  Just cBytes =>
-                    case findKnownCtorIdFast rst reuseTbl rgnId deadId of
-                      Just knownCid => nmLookup knownCid xInfo.ctorSizes == Just cBytes
-                      Nothing       => xInfo.uniformNonAtomBytes == Just cBytes
-              _ => False
-          _ => False
-    _ => False
-
-isFullDropNode : UOpNode -> Maybe UOpId
-isFullDropNode nd =
-  case (nd.op, nd.arg, nd.src) of
-    (OpDrop, ArgDrop DropFull, [x]) => Just x
-    _                               => Nothing
+buildReuseTableST : STTable s SumLayoutInfo -> Nat -> LayoutTable -> ST s (STTable s (SumReuseInfoST s))
+buildReuseTableST sumTbl sumCap layouts = do
+  tbl <- newSTTable sumCap
+  forEachST layouts.sums (\si =>
+    whenST (si.maxCellBytes > 0) $ do
+      cm <- newSTTable (max 4 (length si.ctors)); ubRef <- newSTRef UBNone
+      forEachST si.ctors (\cl =>
+        unlessST (ctorIsAtom cl) $ do
+          sz <- realCtorTotalBytesST sumTbl cl
+          whenST (sz >= cellHeaderBytes) (insertST cm cl.ctorId sz)
+          modifySTRef ubRef (\ub => case ub of
+            UBNone => UBOne sz; UBOne s0 => if s0 == sz then UBOne s0 else UBMismatch; UBMismatch => UBMismatch))
+      ub <- readSTRef ubRef
+      let unif = case ub of UBOne sz => if sz >= cellHeaderBytes then Just sz else Nothing; _ => Nothing
+      insertST tbl si.sumId (MkSumReuseInfoST (sumKind si == Single) cm unif))
+  pure tbl
 
 popcount64 : Bits64 -> Nat
 popcount64 m = go 64 m 0
   where
     go : Nat -> Bits64 -> Nat -> Nat
     go Z _ acc = acc
-    go (S k) v acc =
-      if v == 0 then acc
-      else let acc1 = if prim__and_Bits64 v 1 /= 0 then S acc else acc
-           in go k (prim__shr_Bits64 v 1) acc1
+    go (S k) v acc = if v == 0 then acc else go k (prim__shr_Bits64 v 1) (if prim__and_Bits64 v 1 /= 0 then S acc else acc)
 
-reuseUnchangedMaskFast : NatMap UOpNode -> UOpId -> UOpNode -> Bits64
-reuseUnchangedMaskFast nodeMap deadId conNd =
-  case conNd.arg of
-    ArgCon sid cid _ => go sid cid 0 conNd.src 0
-    _                => 0
+reuseUnchangedMaskST : STTable s UOpNode -> UOpId -> UOpNode -> ST s Bits64
+reuseUnchangedMaskST nodeTbl deadId conNd = case conNd.arg of ArgCon sid cid _ => go sid cid 0 conNd.src 0; _ => pure 0
   where
-    go : Nat -> Nat -> Nat -> List UOpId -> Bits64 -> Bits64
-    go _ _ _ [] acc = acc
-    go sid cid idx (fId :: rest) acc =
-      if idx >= 64 then acc
-      else let bit : Bits64 =
-                 case nmLookup fId nodeMap of
-                   Just fnd =>
-                     case (fnd.op, fnd.arg, fnd.src) of
-                       (OpField, ArgField fsid fcid fidx, [cell]) =>
-                         if cell == deadId && fsid == sid && fcid == cid && fidx == idx
-                           then prim__shl_Bits64 1 (cast (cast {to = Integer} idx))
-                           else 0
-                       _ => 0
-                   Nothing => 0
-           in go sid cid (S idx) rest (prim__or_Bits64 acc bit)
+    go : Nat -> Nat -> Nat -> List UOpId -> Bits64 -> ST s Bits64
+    go _ _ _ [] acc = pure acc
+    go sid cid idx (fId :: rest) acc = ifST (idx >= 64) (pure acc) $ do
+      mFnd <- lookupST nodeTbl fId
+      let bit : Bits64 = case mFnd of
+            Just fnd => case (fnd.op, fnd.arg, fnd.src) of
+              (OpField, ArgField fsid fcid fidx, [cell]) =>
+                if cell == deadId && fsid == sid && fcid == cid && fidx == idx
+                  then prim__shl_Bits64 1 (cast (cast {to = Integer} idx)) else 0
+              _ => 0
+            Nothing => 0
+      go sid cid (S idx) rest (prim__or_Bits64 acc bit)
 
-findBestConInStmtsFast : ReuseState -> NatMap SumReuseInfo -> RegionId -> UOpId ->
-                         List UOpId -> Maybe UOpId
-findBestConInStmtsFast rst reuseTbl rgnId deadId stmts = go stmts Nothing
+findKnownCtorIdST : FnMutEnv s -> STTable s (SumReuseInfoST s) -> RegionId -> UOpId -> ST s (Maybe Nat)
+findKnownCtorIdST env reuseTbl walk valId = do
+  mVnd <- lookupST env.nodeTbl valId
+  case mVnd of
+    Nothing  => pure Nothing
+    Just vnd => case vnd.ty of
+      TSum sid => case (vnd.op, vnd.arg) of
+        (OpCon,   ArgCon _ cid _)   => pure (Just cid)
+        (OpReuse, ArgReuse _ cid _) => pure (Just cid)
+        _ => do
+          mInfo <- lookupST reuseTbl sid
+          case mInfo of Just info => ifST info.isSingle (pure (Just 0)) walkAnc; Nothing => walkAnc
+      _ => pure Nothing
   where
-    go : List UOpId -> Maybe (UOpId, Nat) -> Maybe UOpId
-    go [] best = map Builtin.fst best
-    go (s :: rest) best =
-      case nmLookup s rst.nodeMap of
-        Nothing => go rest best
-        Just cNd =>
-          if not (canReuseCellFast rst reuseTbl rgnId deadId cNd) then go rest best
-          else let sc = popcount64 (reuseUnchangedMaskFast rst.nodeMap deadId cNd)
-                   best1 = case best of
-                             Nothing       => Just (s, sc)
-                             Just (_, bsc) => if sc > bsc then Just (s, sc) else best
-               in go rest best1
+    matchArmKey : RegionId -> List (Integer, RegionId) -> Maybe Nat
+    matchArmKey _ [] = Nothing
+    matchArmKey r ((k, tgt) :: rest) = if tgt == r && k >= 0 then Just (cast k) else matchArmKey r rest
 
-turnDropToResetR : UOpNode -> ReuseState -> ReuseState
-turnDropToResetR dropNd rst =
-  let resetNd = { op := OpReset, ty := TReuseTok, arg := ArgNone } dropNd
-      st1 = { dropsInserted := minus rst.stats.dropsInserted 1
-            , resetsInserted := S rst.stats.resetsInserted } rst.stats
-  in { nodeMap := nmInsert resetNd.nodeId resetNd rst.nodeMap, stats := st1 } rst
+    walkAnc : ST s (Maybe Nat)
+    walkAnc = do
+      curRef <- newSTRef (Just walk); hitRef <- newSTRef (the (Maybe Nat) Nothing)
+      whileFuelST (S env.rgnCount) $ do
+        mCur <- readSTRef curRef
+        case mCur of
+          Nothing => pure False
+          Just cur => do
+            mRn <- lookupST env.rgnTbl cur
+            case mRn of
+              Nothing => writeSTRef curRef Nothing >> pure False
+              Just rn => do
+                mHit <- case rn.parent of
+                  Nothing => pure Nothing
+                  Just pr => do
+                    mPrn <- lookupST env.rgnTbl pr
+                    case mPrn of
+                      Nothing  => pure Nothing
+                      Just prn => do
+                        mPt <- lookupST env.nodeTbl prn.term
+                        case mPt of
+                          Just pt => case (pt.op, pt.arg, pt.src) of
+                            (OpSwitch, ArgSwitch arms _, [scId]) => do
+                              mSc <- lookupST env.nodeTbl scId
+                              pure $ case mSc of
+                                Just sc => case (sc.op, sc.src) of
+                                  (OpTag, [tVal]) => if tVal == valId then matchArmKey rn.rgnId arms else Nothing
+                                  _ => Nothing
+                                Nothing => Nothing
+                            _ => pure Nothing
+                          Nothing => pure Nothing
+                case mHit of Just cid => writeSTRef hitRef (Just cid) >> pure False; Nothing => writeSTRef curRef rn.parent >> pure True
+      readSTRef hitRef
 
-rewriteConToReuseR : UOpId -> UOpId -> UOpNode -> ReuseState -> ReuseState
-rewriteConToReuseR deadId tokId conNd rst =
-  case conNd.arg of
-    ArgCon sid cid _ =>
-      let mask = reuseUnchangedMaskFast rst.nodeMap deadId conNd
-          rNd  = { op := OpReuse, src := tokId :: conNd.src, arg := ArgReuse sid cid mask } conNd
-          st1  = { reusesPaired := S rst.stats.reusesPaired } rst.stats
-      in { nodeMap := nmInsert rNd.nodeId rNd rst.nodeMap, stats := st1 } rst
-    _ => rst
+lookupDropSumInfoST : FnMutEnv s -> STTable s (SumReuseInfoST s) -> UOpId -> ST s (Maybe (SumReuseInfoST s))
+lookupDropSumInfoST env reuseTbl deadId = do
+  mX <- lookupST env.nodeTbl deadId
+  case mX of
+    Just xNd => ifST (xNd.op == OpConst || isStaticCellFlag xNd.flags) (pure Nothing) $
+                  case xNd.ty of TSum xSid => lookupST reuseTbl xSid; _ => pure Nothing
+    Nothing => pure Nothing
 
-switchArmTargetsR : ReuseState -> RegionId -> List RegionId
-switchArmTargetsR rst rgnId =
-  case nmLookup rgnId rst.rgnMap of
-    Nothing => []
-    Just rn =>
-      case nmLookup rn.term rst.nodeMap of
-        Just tn =>
-          case (tn.op, tn.arg) of
-            (OpSwitch, ArgSwitch arms defR) => dedup (map Builtin.snd arms ++ [defR]) bsEmpty []
-            _ => []
-        Nothing => []
-  where
-    dedup : List RegionId -> BitSet -> List RegionId -> List RegionId
-    dedup [] _ accRev = reverse accRev
-    dedup (r :: rs) seen accRev =
-      if bsMember r seen then dedup rs seen accRev
-      else dedup rs (bsInsert r seen) (r :: accRev)
+dropReuseBytesWithInfoST : FnMutEnv s -> STTable s (SumReuseInfoST s) -> SumReuseInfoST s ->
+                           RegionId -> UOpId -> ST s (Maybe Nat)
+dropReuseBytesWithInfoST env reuseTbl xInfo rgnId deadId = do
+  mCid <- findKnownCtorIdST env reuseTbl rgnId deadId
+  case mCid of Just knownCid => lookupST xInfo.ctorSizes knownCid; Nothing => pure xInfo.uniformNonAtomBytes
 
--- Same-region Drop(Full, x) + Con -> Reset(x) + Reuse(tok, ...)
+conReuseBytesST : STTable s (SumReuseInfoST s) -> UOpNode -> ST s (Maybe Nat)
+conReuseBytesST reuseTbl conNd = case (conNd.op, conNd.arg) of
+  (OpCon, ArgCon cSid cCid 0) =>
+    ifST (isStaticCellFlag conNd.flags) (pure Nothing) $ do
+      mInfo <- lookupST reuseTbl cSid
+      case mInfo of Just cInfo => lookupST cInfo.ctorSizes cCid; Nothing => pure Nothing
+  _ => pure Nothing
 
-pairSameRegionR : NatMap SumReuseInfo -> RegionId -> ReuseState -> ReuseState
-pairSameRegionR reuseTbl rgnId rst0 =
-  case nmLookup rgnId rst0.rgnMap of
-    Nothing => rst0
-    Just rn => walk rn.stmts rst0
-  where
-    walk : List UOpId -> ReuseState -> ReuseState
-    walk [] rst = rst
-    walk (s :: afterStmts) rst =
-      case nmLookup s rst.nodeMap of
-        Nothing => walk afterStmts rst
-        Just dropNd =>
-          case isFullDropNode dropNd of
-            Nothing => walk afterStmts rst
-            Just xId =>
-              case findBestConInStmtsFast rst reuseTbl rgnId xId afterStmts of
-                Nothing => walk afterStmts rst
-                Just bestId =>
-                  case nmLookup bestId rst.nodeMap of
-                    Nothing => walk afterStmts rst
-                    Just conNd =>
-                      let rst1 = turnDropToResetR dropNd rst
-                          rst2 = rewriteConToReuseR xId dropNd.nodeId conNd rst1
-                      in walk afterStmts rst2
+isFullDropNode : UOpNode -> Maybe UOpId
+isFullDropNode nd = case (nd.op, nd.arg, nd.src) of (OpDrop, ArgDrop DropFull, [x]) => Just x; _ => Nothing
+
+turnDropToResetST : FnMutEnv s -> UOpNode -> ST s ()
+turnDropToResetST env dropNd = do
+  insertST env.nodeTbl dropNd.nodeId ({ op := OpReset, ty := TReuseTok, arg := ArgNone } dropNd)
+  modifySTRef env.counters.dropsRef (\d => minus d 1); modifySTRef env.counters.resetsRef S
+
+rewriteConToReuseST : FnMutEnv s -> UOpId -> UOpId -> UOpNode -> ST s ()
+rewriteConToReuseST env deadId tokId conNd = case conNd.arg of
+  ArgCon sid cid _ => do
+    mask <- reuseUnchangedMaskST env.nodeTbl deadId conNd
+    insertST env.nodeTbl conNd.nodeId ({ op := OpReuse, src := tokId :: conNd.src, arg := ArgReuse sid cid mask } conNd)
+    modifySTRef env.counters.reusesRef S
+  _ => pure ()
+
+-- Same-region pairing using per-byte-size-class `STTable s (STVec s (Nat, UOpId))` pools
+pairSameRegionST : FnMutEnv s -> STTable s (SumReuseInfoST s) -> RegionId -> ST s ()
+pairSameRegionST env reuseTbl rgnId = do
+  mRn <- lookupST env.rgnTbl rgnId
+  whenJustST mRn (\rn => do
+    consBySize <- newSTTable 64; hasDropRef <- newSTRef False; hasConRef <- newSTRef False; idxRef <- newSTRef (the Nat 0)
+    forEachST rn.stmts (\s => do
+      i <- readSTRef idxRef; writeSTRef idxRef (S i)
+      mNd <- lookupST env.nodeTbl s
+      whenJustST mNd (\nd => do
+        whenST (isJust (isFullDropNode nd)) (writeSTRef hasDropRef True)
+        mSz <- conReuseBytesST reuseTbl nd
+        whenJustST mSz (\sz => do
+          writeSTRef hasConRef True
+          mPool <- lookupST consBySize sz
+          pool <- case mPool of Just p => pure p; Nothing => do p <- newSTVec 4; insertST consBySize sz p; pure p
+          _ <- pushSTVec pool (i, s); pure ())))
+    hd <- readSTRef hasDropRef; hc <- readSTRef hasConRef
+    whenST (hd && hc) $ do
+      bestRef <- newSTRef (the (Maybe (UOpNode, Nat)) Nothing); writeSTRef idxRef 0
+      forEachST rn.stmts (\s => do
+        i <- readSTRef idxRef; writeSTRef idxRef (S i)
+        mNd <- lookupST env.nodeTbl s
+        whenJustST mNd (\dropNd =>
+          whenJustST (isFullDropNode dropNd) (\xId => do
+            mInfo <- lookupDropSumInfoST env reuseTbl xId
+            whenJustST mInfo (\xInfo => do
+              mBytes <- dropReuseBytesWithInfoST env reuseTbl xInfo rgnId xId
+              whenJustST mBytes (\bytes => do
+                mPool <- lookupST consBySize bytes
+                whenJustST mPool (\pool => do
+                  writeSTRef bestRef Nothing; pLen <- lenSTVec pool
+                  forRangeST 0 pLen (\pi => do
+                    mEntry <- readSTVec pool pi
+                    whenJustST mEntry (\(j, cId) => whenST (j > i) $ do
+                      mCNd <- lookupST env.nodeTbl cId
+                      whenJustST mCNd (\cNd => whenST (cNd.op == OpCon) $ do
+                        mask <- reuseUnchangedMaskST env.nodeTbl xId cNd
+                        let sc = popcount64 mask
+                        b <- readSTRef bestRef
+                        whenST (maybe True (\(_, bsc) => sc > bsc) b) (writeSTRef bestRef (Just (cNd, sc))))))
+                  mBest <- readSTRef bestRef
+                  whenJustST mBest (\(conNd, _) => turnDropToResetST env dropNd >> rewriteConToReuseST env xId dropNd.nodeId conNd))))))))
+
+switchArmTargetsST : FnMutEnv s -> STBitSet s -> RegionId -> ST s (List RegionId)
+switchArmTargetsST env dedupBs rgnId = do
+  mRn <- lookupST env.rgnTbl rgnId
+  case mRn of
+    Nothing => pure []
+    Just rn => do
+      mTn <- lookupST env.nodeTbl rn.term
+      case mTn of
+        Just tn => case (tn.op, tn.arg) of
+          (OpSwitch, ArgSwitch arms defR) => do
+            out <- newSTVec 8
+            forEachST (map Builtin.snd arms ++ [defR]) (\r => do
+              seen <- testBitST dedupBs r; unlessST seen (setBitST dedupBs r >> (do _ <- pushSTVec out r; pure ())))
+            res <- toListSTVec out; forEachST res (clearBitST dedupBs); pure res
+          _ => pure []
+        Nothing => pure []
+
+findBestConInArmST : FnMutEnv s -> STTable s (SumReuseInfoST s) -> Nat -> UOpId -> List UOpId -> ST s (Maybe UOpId)
+findBestConInArmST env reuseTbl targetBytes deadId stmts = do
+  bestRef <- newSTRef (the (Maybe (UOpId, Nat)) Nothing)
+  forEachST stmts (\s => do
+    mCNd <- lookupST env.nodeTbl s
+    whenJustST mCNd (\cNd => do
+      mSz <- conReuseBytesST reuseTbl cNd
+      whenST (mSz == Just targetBytes) $ do
+        mask <- reuseUnchangedMaskST env.nodeTbl deadId cNd
+        let sc = popcount64 mask
+        b <- readSTRef bestRef
+        whenST (maybe True (\(_, bsc) => sc > bsc) b) (writeSTRef bestRef (Just (s, sc)))))
+  map (map Builtin.fst) (readSTRef bestRef)
 
 -- Cross-region switch-arm Drop(Full, x) -> Reset(x) + arm Reuse + sibling Drop(MaybeToken).
--- Computes `directCon` + `hasReuse` bottom-up in ONE O(|arm tree|) walk (matching `Reuse.cpp`).
+-- Computes per-arm `dropReuseBytesWithInfoST ... cr xId` so multi-size sums learn
+-- `x`'s constructor tag from the dominating switch arm `cr`.
+pairCrossRegionST : FnMutEnv s -> STTable s (SumReuseInfoST s) ->
+                    STBitSet s -> STBitSet s -> STBitSet s ->
+                    STVec s RegionId -> STVec s RegionId -> RegionId -> ST s ()
+pairCrossRegionST env reuseTbl dedupBs seenBs hasRBs workVec orderVec rgnId = do
+  rootArms <- switchArmTargetsST env dedupBs rgnId
+  unlessST (isNil rootArms) $ do
+    mRn <- lookupST env.rgnTbl rgnId
+    whenJustST mRn (\rn =>
+      forEachST rn.stmts (\s => do
+        mNd <- lookupST env.nodeTbl s
+        whenJustST mNd (\dropNd =>
+          whenJustST (isFullDropNode dropNd) (\xId => do
+            mInfo <- lookupDropSumInfoST env reuseTbl xId
+            whenJustST mInfo (\xInfo => do
+              clearAllST seenBs; clearAllST hasRBs; clearSTVec workVec; clearSTVec orderVec
+              direct <- newSTTable env.rgnCap
+              forEachST (reverse rootArms) (\cr => do _ <- pushSTVec workVec cr; pure ())
+              whileFuelST (S env.rgnCount) $ do
+                mCr <- popSTVec workVec
+                case mCr of
+                  Nothing => pure False
+                  Just cr => do
+                    vis <- testBitST seenBs cr
+                    unlessST vis $ do
+                      setBitST seenBs cr; _ <- pushSTVec orderVec cr
+                      mCrn <- lookupST env.rgnTbl cr
+                      whenJustST mCrn (\crn => do
+                        mArmBytes <- dropReuseBytesWithInfoST env reuseTbl xInfo cr xId
+                        mHit <- case mArmBytes of
+                                  Just tb => findBestConInArmST env reuseTbl tb xId crn.stmts
+                                  Nothing => pure Nothing
+                        case mHit of
+                          Just conId => insertST direct cr conId >> setBitST hasRBs cr
+                          Nothing => do
+                            subArms <- switchArmTargetsST env dedupBs cr
+                            forEachST (reverse subArms) (\sa => do _ <- pushSTVec workVec sa; pure ()))
+                    pure True
+              ordLen <- lenSTVec orderVec
+              forDownST ordLen (\oi => do
+                mCr <- readSTVec orderVec oi
+                whenJustST mCr (\cr => do
+                  hr <- testBitST hasRBs cr
+                  unlessST hr $ do
+                    subArms <- switchArmTargetsST env dedupBs cr
+                    anySub <- anyInBitSetST hasRBs subArms
+                    whenST anySub (setBitST hasRBs cr)))
+              anyRoot <- anyInBitSetST hasRBs rootArms
+              whenST anyRoot $ do
+                turnDropToResetST env dropNd
+                let tokId = dropNd.nodeId
+                clearSTVec workVec
+                forEachST (reverse rootArms) (\cr => do _ <- pushSTVec workVec cr; pure ())
+                whileFuelST (S env.rgnCount) $ do
+                  mCr <- popSTVec workVec
+                  case mCr of
+                    Nothing => pure False
+                    Just cr => do
+                      mDir <- lookupST direct cr
+                      case mDir of
+                        Just conId => do mCNd <- lookupST env.nodeTbl conId; whenJustST mCNd (rewriteConToReuseST env xId tokId)
+                        Nothing => do
+                          hr <- testBitST hasRBs cr
+                          ifST hr
+                            (do subArms <- switchArmTargetsST env dedupBs cr
+                                forEachST (reverse subArms) (\sa => do _ <- pushSTVec workVec sa; pure ()))
+                            (do mCrn <- lookupST env.rgnTbl cr
+                                whenJustST mCrn (\crn => do
+                                  dropTok <- appendNodeST env OpDrop 0 TUnit cr [tokId] (ArgDrop DropMaybeToken)
+                                  modifySTRef env.counters.dropsRef S
+                                  insertST env.rgnTbl cr ({ stmts := dropTok :: crn.stmts } crn)))
+                      pure True)))))
 
-pairCrossRegionR : NatMap SumReuseInfo -> RegionId -> ReuseState -> ReuseState
-pairCrossRegionR reuseTbl rgnId rst0 =
-  let rootArms = switchArmTargetsR rst0 rgnId
-  in if isNil rootArms then rst0
-     else case nmLookup rgnId rst0.rgnMap of
-       Nothing => rst0
-       Just rn => walk rootArms rn.stmts rst0
-  where
-    collectArms : Nat -> ReuseState -> UOpId -> List RegionId ->
-                  BitSet -> List RegionId -> NatMap UOpId -> BitSet ->
-                  (List RegionId, NatMap UOpId, BitSet)
-    collectArms _ _ _ [] _ orderRev direct hasR = (orderRev, direct, hasR)
-    collectArms Z _ _ _ _ orderRev direct hasR = (orderRev, direct, hasR)
-    collectArms (S fuel) rst xId (cr :: work) seen orderRev direct hasR =
-      if bsMember cr seen then collectArms fuel rst xId work seen orderRev direct hasR
-      else
-        let seen1 = bsInsert cr seen
-            order1 = cr :: orderRev
-        in case nmLookup cr rst.rgnMap of
-             Nothing  => collectArms fuel rst xId work seen1 order1 direct hasR
-             Just crn =>
-               case findBestConInStmtsFast rst reuseTbl cr xId crn.stmts of
-                 Just conId =>
-                   collectArms fuel rst xId work seen1 order1 (nmInsert cr conId direct) (bsInsert cr hasR)
-                 Nothing =>
-                   let subArms = switchArmTargetsR rst cr
-                   in collectArms fuel rst xId (subArms ++ work) seen1 order1 direct hasR
+runReusePairingOnEnvST : FnMutEnv s -> STTable s (SumReuseInfoST s) -> List RegionId -> ST s ()
+runReusePairingOnEnvST env reuseTbl rgnIds = do
+  forEachST rgnIds (pairSameRegionST env reuseTbl)
+  dedupBs <- newSTBitSet env.rgnCap; seenBs <- newSTBitSet env.rgnCap; hasRBs <- newSTBitSet env.rgnCap
+  workVec <- newSTVec 16; orderVec <- newSTVec 16
+  forEachST rgnIds (pairCrossRegionST env reuseTbl dedupBs seenBs hasRBs workVec orderVec)
 
-    propagateUp : ReuseState -> List RegionId -> BitSet -> BitSet
-    propagateUp _ [] hasR = hasR
-    propagateUp rst (cr :: rest) hasR =
-      if bsMember cr hasR then propagateUp rst rest hasR
-      else
-        let subArms = switchArmTargetsR rst cr
-            hasR1   = if bsAnyMember subArms hasR then bsInsert cr hasR else hasR
-        in propagateUp rst rest hasR1
-
-    applyArms : Nat -> UOpId -> UOpId -> NatMap UOpId -> BitSet -> List RegionId ->
-                ReuseState -> ReuseState
-    applyArms _ _ _ _ _ [] rst = rst
-    applyArms Z _ _ _ _ _ rst = rst
-    applyArms (S fuel) xId tokId direct hasR (cr :: work) rst =
-      case nmLookup cr direct of
-        Just conId =>
-          let rst1 = case nmLookup conId rst.nodeMap of
-                       Just conNd => rewriteConToReuseR xId tokId conNd rst
-                       Nothing    => rst
-          in applyArms fuel xId tokId direct hasR work rst1
-        Nothing =>
-          if bsMember cr hasR
-            then let subArms = switchArmTargetsR rst cr
-                 in applyArms fuel xId tokId direct hasR (subArms ++ work) rst
-            else
-              let rst1 = case nmLookup cr rst.rgnMap of
-                           Nothing  => rst
-                           Just crn =>
-                             let dropTok = rst.nextId
-                                 dropNd  = MkUOpNode dropTok OpDrop 0 TUnit cr [tokId] (ArgDrop DropMaybeToken)
-                                 crn'    = { stmts := dropTok :: crn.stmts } crn
-                                 st'     = { dropsInserted := S rst.stats.dropsInserted } rst.stats
-                             in { nodeMap     := nmInsert dropTok dropNd rst.nodeMap
-                                , rgnMap      := nmInsert cr crn' rst.rgnMap
-                                , nextId      := S dropTok
-                                , newNodesRev := dropNd :: rst.newNodesRev
-                                , stats       := st' } rst
-              in applyArms fuel xId tokId direct hasR work rst1
-
-    walk : List RegionId -> List UOpId -> ReuseState -> ReuseState
-    walk _ [] rst = rst
-    walk rootArms (s :: rest) rst =
-      case nmLookup s rst.nodeMap of
-        Nothing => walk rootArms rest rst
-        Just dropNd =>
-          case isFullDropNode dropNd of
-            Nothing => walk rootArms rest rst
-            Just xId =>
-              let (orderRev, direct, hasR0) = collectArms (S rst.rgnCount) rst xId rootArms bsEmpty [] nmEmpty bsEmpty
-                  hasR = propagateUp rst orderRev hasR0
-              in if not (bsAnyMember rootArms hasR)
-                   then walk rootArms rest rst
-                   else let rst1 = turnDropToResetR dropNd rst
-                            rst2 = applyArms (S rst1.rgnCount) xId dropNd.nodeId direct hasR rootArms rst1
-                        in walk rootArms rest rst2
-
-runReusePairingWith : NatMap SumReuseInfo -> FnGraph -> MemoryStats -> (FnGraph, MemoryStats)
-runReusePairingWith reuseTbl fg0 st0 =
-  if isNil fg0.nodes || isNil fg0.regions then (fg0, st0)
-  else
-    let (nMap, nxtId) = buildNMap fg0.nodes nmEmpty 0
-        (rMap, rCnt)  = buildRMap fg0.regions nmEmpty 0
-        rst0 = MkReuseState nMap rMap nxtId [] rCnt st0
-        rgnIds = map (.rgnId) fg0.regions
-        rst1 = foldl (\st, rid => pairSameRegionR reuseTbl rid st) rst0 rgnIds
-        rst2 = foldl (\st, rid => pairCrossRegionR reuseTbl rid st) rst1 rgnIds
-    in if rst2.stats.resetsInserted == st0.resetsInserted
-         then (fg0, rst2.stats)
-         else
-           let nodes' = map (\nd => fromMaybe nd (nmLookup nd.nodeId rst2.nodeMap)) fg0.nodes
-                        ++ reverse rst2.newNodesRev
-               rgns'  = map (\rn => fromMaybe rn (nmLookup rn.rgnId rst2.rgnMap)) fg0.regions
-           in ({ nodes := nodes', regions := rgns' } fg0, rst2.stats)
-  where
-    buildNMap : List UOpNode -> NatMap UOpNode -> Nat -> (NatMap UOpNode, Nat)
-    buildNMap [] acc nxt = (acc, nxt)
-    buildNMap (nd :: rest) acc nxt = buildNMap rest (nmInsert nd.nodeId nd acc) (max nxt (S nd.nodeId))
-
-    buildRMap : List RegionNode -> NatMap RegionNode -> Nat -> (NatMap RegionNode, Nat)
-    buildRMap [] acc cnt = (acc, cnt)
-    buildRMap (rn :: rest) acc cnt = buildRMap rest (nmInsert rn.rgnId rn acc) (S cnt)
+materializeFnST : FnGraph -> STTable s UOpNode -> STTable s RegionNode -> STVec s UOpNode -> ST s FnGraph
+materializeFnST fg nTbl rTbl newVec = do
+  nNew <- lenSTVec newVec
+  outNodes <- newSTVec (length fg.nodes + nNew)
+  forEachST fg.nodes (\nd => do m <- lookupST nTbl nd.nodeId; _ <- pushSTVec outNodes (fromMaybe nd m); pure ())
+  forRangeST 0 nNew (\i => do
+    mN <- readSTVec newVec i
+    whenJustST mN (\nd => do m <- lookupST nTbl nd.nodeId; _ <- pushSTVec outNodes (fromMaybe nd m); pure ()))
+  outRgns <- newSTVec (length fg.regions)
+  forEachST fg.regions (\rn => do m <- lookupST rTbl rn.rgnId; _ <- pushSTVec outRgns (fromMaybe rn m); pure ())
+  ns' <- toListSTVec outNodes; rs' <- toListSTVec outRgns
+  pure ({ nodes := ns', regions := rs' } fg)
 
 public export
 runReusePairing : LayoutTable -> FnGraph -> MemoryStats -> (FnGraph, MemoryStats)
-runReusePairing layouts fg0 st0 = runReusePairingWith (buildReuseTable layouts) fg0 st0
+runReusePairing layouts fg0 st0 =
+  if isNil fg0.nodes || isNil fg0.regions then (fg0, st0)
+  else runST (\s => do
+    (sumTbl, sumCap) <- buildSumLayoutTblST {s} layouts
+    reuseTbl <- buildReuseTableST sumTbl sumCap layouts
+    let nCap = maxNodeCap fg0.nodes 1; rCap = maxRgnCap fg0.regions 1
+    nTbl <- newSTTable nCap; rTbl <- newSTTable rCap
+    forEachST fg0.nodes (\nd => insertST nTbl nd.nodeId nd)
+    forEachST fg0.regions (\rn => insertST rTbl rn.rgnId rn)
+    nxtRef <- newSTRef nCap; newVec <- newSTVec 16; cnts <- newMemCounters st0
+    let env = MkFnMutEnv fg0.retTy nTbl rTbl nxtRef newVec (length fg0.regions) rCap cnts
+    runReusePairingOnEnvST env reuseTbl (map (.rgnId) fg0.regions)
+    st1 <- readMemStats st0.borrowParams cnts
+    ifST (st1.resetsInserted == st0.resetsInserted) (pure (fg0, st1)) $ do
+      fg' <- materializeFnST fg0 nTbl rTbl newVec
+      pure (fg', st1))
 
--- 3. Dead-parameter stripping (O(TotalNodes * log F), matches C++ `eliminateDeadParams`)
+-- 3. Dead-parameter stripping in Linear.ST
 
 totalModuleParams : List FnGraph -> Nat
 totalModuleParams [] = 0
@@ -745,113 +695,76 @@ filterByMask _ [] = []
 filterByMask (True :: ks) (x :: xs) = x :: filterByMask ks xs
 filterByMask (False :: ks) (_ :: xs) = filterByMask ks xs
 
-collectCalledFns : List FnGraph -> StrMap ()
-collectCalledFns fns = foldl addFn smEmpty fns
-  where
-    addNode : StrMap () -> UOpNode -> StrMap ()
-    addNode acc nd =
-      case (nd.op, nd.arg) of
-        (OpCall,     ArgCall _ cnm) => smInsert cnm () acc
-        (OpTailCall, ArgCall _ cnm) => smInsert cnm () acc
-        _                           => acc
-
-    addFn : StrMap () -> FnGraph -> StrMap ()
-    addFn acc fg = foldl addNode acc fg.nodes
-
-renumberRootParams : List UOpId -> List UOpNode -> List UOpNode
-renumberRootParams keptIds nodes =
-  let slotMap = buildSlots 0 keptIds nmEmpty
-  in map (upd slotMap) nodes
-  where
-    buildSlots : Nat -> List UOpId -> NatMap Nat -> NatMap Nat
-    buildSlots _ [] acc = acc
-    buildSlots i (p :: ps) acc = buildSlots (S i) ps (nmInsert p i acc)
-
-    upd : NatMap Nat -> UOpNode -> UOpNode
-    upd slotMap nd =
-      case (nd.op, nd.arg) of
-        (OpParam, ArgParamSlot _ m) =>
-          case nmLookup nd.nodeId slotMap of
-            Just newIdx => { arg := ArgParamSlot newIdx m } nd
-            Nothing     => nd
-        _ => nd
-
 updateRegionInList : RegionNode -> List RegionNode -> List RegionNode
 updateRegionInList rn [] = [rn]
 updateRegionInList rn (x :: xs) = if x.rgnId == rn.rgnId then rn :: xs else x :: updateRegionInList rn xs
 
-eliminateDeadParamsStep : String -> StrMap () -> List FnGraph -> (List FnGraph, Bool)
-eliminateDeadParamsStep entryNm calledFns fns0 =
-  let (fns1Rev, strippedMap, changed) = scanFns fns0 [] smEmpty False
-  in if not changed then (fns0, False)
-     else (map (stripCallsInFn strippedMap) (reverse fns1Rev), True)
-  where
-    collectUsedIds : List UOpNode -> BitSet
-    collectUsedIds ns = foldl (\acc, nd => foldl (\s, u => bsInsert u s) acc nd.src) bsEmpty ns
-
-    scanFns : List FnGraph -> List FnGraph -> StrMap (Nat, List Bool) -> Bool ->
-              (List FnGraph, StrMap (Nat, List Bool), Bool)
-    scanFns [] accRev sm ch = (accRev, sm, ch)
-    scanFns (fg :: rest) accRev sm ch =
-      if fg.fnName == "idris_main" || fg.fnName == entryNm || isNil fg.params ||
-         isNothing (smLookup fg.fnName calledFns)
-        then scanFns rest (fg :: accRev) sm ch
-        else case lookupRegion fg.root fg.regions of
-          Nothing => scanFns rest (fg :: accRev) sm ch
-          Just root =>
-            if length root.params /= length fg.params
-              then scanFns rest (fg :: accRev) sm ch
-              else
-                let usedSet = collectUsedIds fg.nodes
-                    keep    = map (\pid => bsMember pid usedSet) root.params
-                in if all id keep
-                     then scanFns rest (fg :: accRev) sm ch
-                     else
-                       let newParams = filterByMask keep fg.params
-                           newRootPs = filterByMask keep root.params
-                           nodes'    = renumberRootParams newRootPs fg.nodes
-                           root'     = { params := newRootPs } root
-                           fg'       = { params := newParams
-                                       , nodes := nodes'
-                                       , regions := updateRegionInList root' fg.regions } fg
-                           sm1       = smInsert fg.fnName (length keep, keep) sm
-                       in scanFns rest (fg' :: accRev) sm1 True
-
-    stripNode : StrMap (Nat, List Bool) -> UOpNode -> UOpNode
-    stripNode sm nd =
-      case (nd.op, nd.arg) of
-        (OpCall, ArgCall _ nm) =>
-          case smLookup nm sm of
-            Just (kLen, keep) => if length nd.src == kLen then { src := filterByMask keep nd.src } nd else nd
-            Nothing           => nd
-        (OpTailCall, ArgCall _ nm) =>
-          case smLookup nm sm of
-            Just (kLen, keep) => if length nd.src == kLen then { src := filterByMask keep nd.src } nd else nd
-            Nothing           => nd
-        _ => nd
-
-    stripCallsInFn : StrMap (Nat, List Bool) -> FnGraph -> FnGraph
-    stripCallsInFn sm fg = { nodes := map (stripNode sm) fg.nodes } fg
-
 public export
 eliminateDeadParams : UIRModule -> UIRModule
 eliminateDeadParams mod =
-  let calledFns = collectCalledFns mod.fns
-  in { fns := iter (S (totalModuleParams mod.fns)) calledFns mod.fns } mod
+  if isNil mod.fns then mod
+  else runST (\s => do
+    let calledFns = foldl (\acc, fg => foldl addCall acc fg.nodes) smEmpty mod.fns
+    fnsRef <- newSTRef {s} mod.fns
+    whileFuelST (S (totalModuleParams mod.fns)) $ do
+      curFns <- readSTRef fnsRef
+      strippedRef <- newSTRef (the (StrMap (Nat, List Bool)) smEmpty)
+      changedRef <- newSTRef False; outFns <- newSTVec (length curFns)
+      forEachST curFns (\fg =>
+        ifST (fg.fnName == "idris_main" || fg.fnName == mod.entryName || isNil fg.params || isNothing (smLookup fg.fnName calledFns))
+          (do _ <- pushSTVec outFns fg; pure ())
+          (case lookupRegion fg.root fg.regions of
+             Nothing => do _ <- pushSTVec outFns fg; pure ()
+             Just root =>
+               ifST (length root.params /= length fg.params) (do _ <- pushSTVec outFns fg; pure ()) $ do
+                 let nCap = maxNodeCap fg.nodes 1
+                 usedBs <- newSTBitSet nCap
+                 forEachST fg.nodes (\nd => forEachST nd.src (setBitST usedBs))
+                 kVec <- newSTVec (length root.params); allK <- newSTRef True
+                 forEachST root.params (\pid => do
+                   u <- testBitST usedBs pid; unlessST u (writeSTRef allK False); _ <- pushSTVec kVec u; pure ())
+                 ak <- readSTRef allK
+                 ifST ak (do _ <- pushSTVec outFns fg; pure ()) $ do
+                   keep <- toListSTVec kVec
+                   let newParams = filterByMask keep fg.params; newRootPs = filterByMask keep root.params
+                   slotTbl <- newSTTable nCap; idxRef <- newSTRef (the Nat 0)
+                   forEachST newRootPs (\p => do i <- readSTRef idxRef; writeSTRef idxRef (S i); insertST slotTbl p i)
+                   nVec <- newSTVec (length fg.nodes)
+                   forEachST fg.nodes (\nd => do
+                     nd' <- case (nd.op, nd.arg) of
+                       (OpParam, ArgParamSlot _ m) => map (maybe nd (\ni => { arg := ArgParamSlot ni m } nd)) (lookupST slotTbl nd.nodeId)
+                       _ => pure nd
+                     _ <- pushSTVec nVec nd'; pure ())
+                   nodes' <- toListSTVec nVec
+                   let fg' = { params := newParams, nodes := nodes'
+                             , regions := updateRegionInList ({ params := newRootPs } root) fg.regions } fg
+                   _ <- pushSTVec outFns fg'
+                   modifySTRef strippedRef (smInsert fg.fnName (length keep, keep))
+                   writeSTRef changedRef True))
+      ch <- readSTRef changedRef
+      ifST (not ch) (pure False) $ do
+        sm <- readSTRef strippedRef; fns1 <- toListSTVec outFns
+        writeSTRef fnsRef (map (\fg => { nodes := map (stripNode sm) fg.nodes } fg) fns1)
+        pure True
+    fns' <- readSTRef fnsRef
+    pure ({ fns := fns' } mod))
   where
-    iter : Nat -> StrMap () -> List FnGraph -> List FnGraph
-    iter Z _ fns = fns
-    iter (S fuel) called fns =
-      let (fns1, changed) = eliminateDeadParamsStep mod.entryName called fns
-      in if changed then iter fuel called fns1 else fns1
+    addCall : StrMap () -> UOpNode -> StrMap ()
+    addCall acc nd = case (nd.op, nd.arg) of
+      (OpCall, ArgCall _ cnm) => smInsert cnm () acc; (OpTailCall, ArgCall _ cnm) => smInsert cnm () acc; _ => acc
+
+    stripNode : StrMap (Nat, List Bool) -> UOpNode -> UOpNode
+    stripNode sm nd = case (nd.op, nd.arg) of
+      (OpCall,     ArgCall _ nm) => case smLookup nm sm of Just (kLen, keep) => if length nd.src == kLen then { src := filterByMask keep nd.src } nd else nd; Nothing => nd
+      (OpTailCall, ArgCall _ nm) => case smLookup nm sm of Just (kLen, keep) => if length nd.src == kLen then { src := filterByMask keep nd.src } nd else nd; Nothing => nd
+      _ => nd
 
 -- 4. Uniqueness promise verification (`in_place` / `Unique` parameter checks)
 
 public export
 record UniquenessRefusal where
   constructor MkUniquenessRefusal
-  what     : String
-  guidance : String
+  what, guidance : String
 
 public export
 Eq UniquenessRefusal where
@@ -859,289 +772,53 @@ Eq UniquenessRefusal where
 
 public export
 Show UniquenessRefusal where
-  show r = "unsupported (uniqueness): " ++ r.what
-        ++ "\n  where: <module>:0:0"
-        ++ "\n  why: uniqueness"
-        ++ "\n  guidance: " ++ r.guidance
+  show r = "unsupported (uniqueness): " ++ r.what ++ "\n  where: <module>:0:0\n  why: uniqueness\n  guidance: " ++ r.guidance
 
 demangleIdrisFn : String -> String
-demangleIdrisFn raw =
-  let cs0 = stripIdrPrefix (unpack raw)
-      cs1 = stripLastFnSuffix cs0
-  in pack (map (\c => if c == '_' then '.' else c) cs1)
+demangleIdrisFn raw = pack (map (\c => if c == '_' then '.' else c) (stripLastFnSuffix (stripIdrPrefix (unpack raw))))
   where
     stripIdrPrefix : List Char -> List Char
     stripIdrPrefix ('i' :: 'd' :: 'r' :: '_' :: rest) = rest
     stripIdrPrefix cs = cs
 
     stripLastFnSuffix : List Char -> List Char
-    stripLastFnSuffix cs =
-      case findLastCut [] Nothing cs of
-        Nothing  => cs
-        Just cut => reverse cut
+    stripLastFnSuffix cs = maybe cs reverse (findLastCut [] Nothing cs)
       where
         findLastCut : List Char -> Maybe (List Char) -> List Char -> Maybe (List Char)
         findLastCut _ lastHit [] = lastHit
-        findLastCut accRev lastHit ('_' :: '_' :: 'f' :: rest) =
-          findLastCut ('_' :: accRev) (Just accRev) ('_' :: 'f' :: rest)
-        findLastCut accRev lastHit (c :: rest) =
-          findLastCut (c :: accRev) lastHit rest
+        findLastCut accRev _ ('_' :: '_' :: 'f' :: rest) = findLastCut ('_' :: accRev) (Just accRev) ('_' :: 'f' :: rest)
+        findLastCut accRev lastHit (c :: rest) = findLastCut (c :: accRev) lastHit rest
 
-hasPrecedingDupRev : NatMap UOpNode -> List UOpId -> UOpId -> Bool
-hasPrecedingDupRev _ [] _ = False
-hasPrecedingDupRev nodeMap (sid :: rest) val =
-  case nmLookup sid nodeMap of
-    Nothing => False
-    Just nd =>
-      if nd.op /= OpDup then False
-      else case nd.src of
-        (s :: _) => if s == val then True else hasPrecedingDupRev nodeMap rest val
-        []       => hasPrecedingDupRev nodeMap rest val
+record UniqFnIdxST (0 s : Type) where
+  constructor MkUniqFnIdxST
+  fg        : FnGraph
+  pOff, pLen, rgnCount : Nat
+  nodeTbl   : STTable s UOpNode
+  rgnTbl    : STTable s RegionNode
+  mRoot     : Maybe RegionNode
+  paramSlot : STTable s Nat
+  dupVals   : STBitSet s
 
-findParamSlot : RegionNode -> UOpId -> Maybe Nat
-findParamSlot root val = go 0 root.params
-  where
-    go : Nat -> List UOpId -> Maybe Nat
-    go _ [] = Nothing
-    go i (p :: ps) = if p == val then Just i else go (S i) ps
+hasPrecedingDupRevST : STTable s UOpNode -> List UOpId -> UOpId -> ST s Bool
+hasPrecedingDupRevST _ [] _ = pure False
+hasPrecedingDupRevST nodeTbl (sid :: rest) val = do
+  mNd <- lookupST nodeTbl sid
+  case mNd of
+    Nothing => pure False
+    Just nd => ifST (nd.op /= OpDup) (pure False) $ case nd.src of
+      (s :: _) => ifST (s == val) (pure True) (hasPrecedingDupRevST nodeTbl rest val)
+      []       => hasPrecedingDupRevST nodeTbl rest val
 
-listAtP : Nat -> List a -> Maybe a
-listAtP _ [] = Nothing
-listAtP Z (x :: _) = Just x
-listAtP (S k) (_ :: xs) = listAtP k xs
+peelFieldsST : Nat -> STTable s UOpNode -> UOpId -> ST s UOpId
+peelFieldsST Z _ u = pure u
+peelFieldsST (S k) nodeTbl u = do
+  mNd <- lookupST nodeTbl u
+  case mNd of Just nd => (case (nd.op, nd.src) of (OpField, s :: _) => peelFieldsST k nodeTbl s; _ => pure u); Nothing => pure u
 
-setAtBoolP : Nat -> Bool -> List Bool -> List Bool
-setAtBoolP _ _ [] = []
-setAtBoolP Z v (_ :: xs) = v :: xs
-setAtBoolP (S k) v (x :: xs) = x :: setAtBoolP k v xs
-
-reqUniqAt : StrMap (List Bool) -> String -> Nat -> Bool
-reqUniqAt tbl nm slot =
-  case smLookup nm tbl of
-    Just row => fromMaybe False (listAtP slot row)
-    Nothing  => False
-
-setReqUniq : String -> Nat -> Nat -> StrMap (List Bool) -> StrMap (List Bool)
-setReqUniq nm paramCount slot tbl =
-  let base = fromMaybe (replicate paramCount False) (smLookup nm tbl)
-  in smInsert nm (setAtBoolP slot True base) tbl
-
-peelFieldsFast : Nat -> NatMap UOpNode -> UOpId -> UOpId
-peelFieldsFast Z _ u = u
-peelFieldsFast (S k) nodeMap u =
-  case nmLookup u nodeMap of
-    Just nd =>
-      case (nd.op, nd.src) of
-        (OpField, s :: _) => peelFieldsFast k nodeMap s
-        _                 => u
-    Nothing => u
-
-reqArgsOfCall : UOpNode -> StrMap (List Bool) -> List UOpId
-reqArgsOfCall cnd tbl =
-  case cnd.arg of
-    ArgCall _ nm =>
-      case smLookup nm tbl of
-        Nothing  => []
-        Just row => go row cnd.src
-    _ => []
-  where
-    go : List Bool -> List UOpId -> List UOpId
-    go [] _ = []
-    go _ [] = []
-    go (True :: rs) (a :: as) = a :: go rs as
-    go (False :: rs) (_ :: as) = go rs as
-
--- Indexed per-function bundle for O(N log N) uniqueness verification
-record UniqFnIdx where
-  constructor MkUniqFnIdx
-  fg       : FnGraph
-  nodeMap  : NatMap UOpNode
-  rgnMap   : NatMap RegionNode
-  rgnCount : Nat
-  mRoot    : Maybe RegionNode
-  paramLen : Nat
-  dupVals  : BitSet
-
-buildUniqFnIdx : FnGraph -> UniqFnIdx
-buildUniqFnIdx fg =
-  let (nMap, dups) = scanN fg.nodes nmEmpty bsEmpty
-      (rMap, rCnt) = scanR fg.regions nmEmpty 0
-  in MkUniqFnIdx fg nMap rMap rCnt (nmLookup fg.root rMap) (length fg.params) dups
-  where
-    scanN : List UOpNode -> NatMap UOpNode -> BitSet -> (NatMap UOpNode, BitSet)
-    scanN [] nm ds = (nm, ds)
-    scanN (nd :: rest) nm ds =
-      let ds1 = case (nd.op, nd.src) of
-                  (OpDup, s :: _) => bsInsert s ds
-                  _               => ds
-      in scanN rest (nmInsert nd.nodeId nd nm) ds1
-
-    scanR : List RegionNode -> NatMap RegionNode -> Nat -> (NatMap RegionNode, Nat)
-    scanR [] rm cnt = (rm, cnt)
-    scanR (rn :: rest) rm cnt = scanR rest (nmInsert rn.rgnId rn rm) (S cnt)
-
-initReqUniqTable : List FnGraph -> (StrMap (List Bool), Bool)
-initReqUniqTable fns = foldl initFn (smEmpty, False) fns
-  where
-    hasUniqueSumParam : List (Ty, OwnershipMode) -> Bool
-    hasUniqueSumParam [] = False
-    hasUniqueSumParam ((TSum _, Unique) :: _) = True
-    hasUniqueSumParam (_ :: rest) = hasUniqueSumParam rest
-
-    collectResets : List UOpNode -> BitSet
-    collectResets ns = foldl (\acc, nd => case (nd.op, nd.src) of
-                                            (OpReset, s :: _) => bsInsert s acc
-                                            _                 => acc) bsEmpty ns
-
-    initParams : BitSet -> List (Ty, OwnershipMode) -> List UOpId -> (List Bool, Bool)
-    initParams _ [] _ = ([], False)
-    initParams rs (_ :: ps) [] =
-      let (rest, anyT) = initParams rs ps []
-      in (False :: rest, anyT)
-    initParams rs ((ty, mode) :: ps) (pId :: pids) =
-      let isSum = case ty of TSum _ => True; _ => False
-          req   = mode == Unique && isSum && bsMember pId rs
-          (rest, anyT) = initParams rs ps pids
-      in (req :: rest, req || anyT)
-
-    initFn : (StrMap (List Bool), Bool) -> FnGraph -> (StrMap (List Bool), Bool)
-    initFn (tbl, anyT) fg =
-      if not (hasUniqueSumParam fg.params) then (tbl, anyT)
-      else case lookupRegion fg.root fg.regions of
-        Nothing   => (tbl, anyT)
-        Just root =>
-          let resets = collectResets fg.nodes
-              (row, hasOne) = initParams resets fg.params root.params
-          in if hasOne then (smInsert fg.fnName row tbl, True) else (tbl, anyT)
-
-propagateReqUniqStep : List UniqFnIdx -> StrMap (List Bool) -> (StrMap (List Bool), Bool)
-propagateReqUniqStep fns tbl0 = foldl propFn (tbl0, False) fns
-  where
-    propArg : UniqFnIdx -> RegionNode -> List UOpId ->
-              (StrMap (List Bool), Bool) -> UOpId -> (StrMap (List Bool), Bool)
-    propArg ufn root revPrev (tbl, ch) arg =
-      let rootSrc = peelFieldsFast 8 ufn.nodeMap arg
-      in if hasPrecedingDupRev ufn.nodeMap revPrev rootSrc then (tbl, ch)
-         else case findParamSlot root rootSrc of
-           Nothing => (tbl, ch)
-           Just pi =>
-             if reqUniqAt tbl ufn.fg.fnName pi then (tbl, ch)
-             else (setReqUniq ufn.fg.fnName ufn.paramLen pi tbl, True)
-
-    propStmts : UniqFnIdx -> RegionNode -> List UOpId -> List UOpId ->
-                (StrMap (List Bool), Bool) -> (StrMap (List Bool), Bool)
-    propStmts _ _ _ [] st = st
-    propStmts ufn root revPrev (sid :: rest) st@(tbl, _) =
-      let st1 = case nmLookup sid ufn.nodeMap of
-                  Just nd =>
-                    if nd.op == OpCall
-                      then foldl (propArg ufn root revPrev) st (reqArgsOfCall nd tbl)
-                      else st
-                  Nothing => st
-      in propStmts ufn root (sid :: revPrev) rest st1
-
-    propRegion : UniqFnIdx -> RegionNode -> (StrMap (List Bool), Bool) -> RegionNode ->
-                 (StrMap (List Bool), Bool)
-    propRegion ufn root st rn =
-      let st1@(tbl1, _) = propStmts ufn root [] rn.stmts st
-      in case nmLookup rn.term ufn.nodeMap of
-           Just tn =>
-             if tn.op == OpTailCall
-               then foldl (propArg ufn root (reverse rn.stmts)) st1 (reqArgsOfCall tn tbl1)
-               else st1
-           Nothing => st1
-
-    propFn : (StrMap (List Bool), Bool) -> UniqFnIdx -> (StrMap (List Bool), Bool)
-    propFn st ufn =
-      case ufn.mRoot of
-        Nothing   => st
-        Just root => foldl (propRegion ufn root) st ufn.fg.regions
-
-computeReqUniqFixpoint : Nat -> List UniqFnIdx -> StrMap (List Bool) -> StrMap (List Bool)
-computeReqUniqFixpoint bound fns initTbl = iter bound initTbl
-  where
-    iter : Nat -> StrMap (List Bool) -> StrMap (List Bool)
-    iter Z tbl = tbl
-    iter (S fuel) tbl =
-      let (tbl1, changed) = propagateReqUniqStep fns tbl
-      in if changed then iter fuel tbl1 else tbl1
-
-isResetOfNodeFast : NatMap UOpNode -> UOpId -> UOpId -> Bool
-isResetOfNodeFast nodeMap target sid =
-  case nmLookup sid nodeMap of
-    Just s => case (s.op, s.src) of
-      (OpReset, x :: _) => x == target
-      _                 => False
-    Nothing => False
-
-isExclusivelyUnpackedFast : UniqFnIdx -> StrMap (List Bool) -> RegionId -> UOpId -> Bool
-isExclusivelyUnpackedFast ufn reqUniq rgnId startCur = go 32 startCur
-  where
-    countFieldReads : UOpId -> Nat -> Nat -> Nat
-    countFieldReads parent cid fidx =
-      length (filter (\u => case (u.op, u.arg, u.src) of
-                              (OpField, ArgField _ ucid ufidx, up :: _) =>
-                                up == parent && ucid == cid && ufidx == fidx
-                              _ => False) ufn.fg.nodes)
-
-    paramIsUnique : Nat -> Bool
-    paramIsUnique slot =
-      case listAtP slot ufn.fg.params of
-        Just (_, Unique) => True
-        _                => reqUniqAt reqUniq ufn.fg.fnName slot
-
-    go : Nat -> UOpId -> Bool
-    go Z _ = False
-    go (S step) cur =
-      case nmLookup cur ufn.nodeMap of
-        Nothing => False
-        Just nd =>
-          case (nd.op, nd.arg, nd.src) of
-            (OpField, ArgField _ cid fidx, parent :: _) =>
-              if countFieldReads parent cid fidx > 1 then False
-              else
-                let pnd    = nmLookup parent ufn.nodeMap
-                    pi     = ufn.mRoot >>= (\rt => findParamSlot rt parent)
-                    uniqP  = maybe False paramIsUnique pi
-                    anyDup = bsMember parent ufn.dupVals
-                    exclByDef = case pnd of
-                                  Just p  => (p.op == OpCall || p.op == OpCon || uniqP) && not anyDup
-                                  Nothing => False
-                    exclByReset = case pi of
-                                    Just slot => reqUniqAt reqUniq ufn.fg.fnName slot &&
-                                                 anyScopeAncestorMap ufn.rgnCount ufn.rgnMap rgnId True
-                                                   (\a => any (isResetOfNodeFast ufn.nodeMap parent) a.stmts)
-                                    Nothing => False
-                in if exclByDef || exclByReset then True else go step parent
-            _ => False
-
-memoCaptureRequiresUniqFast : UniqFnIdx -> RegionId -> UOpId -> StrMap (List Bool) -> Bool
-memoCaptureRequiresUniqFast ufn memoR capParam reqUniq = any checkRegion ufn.fg.regions
-  where
-    checkStmts : List UOpId -> List UOpId -> Bool
-    checkStmts _ [] = False
-    checkStmts revPrev (sid :: rest) =
-      let hit = case nmLookup sid ufn.nodeMap of
-                  Just nd =>
-                    if nd.op == OpCall
-                      then any (\arg => arg == capParam && not (hasPrecedingDupRev ufn.nodeMap revPrev capParam))
-                               (reqArgsOfCall nd reqUniq)
-                      else False
-                  Nothing => False
-      in hit || checkStmts (sid :: revPrev) rest
-
-    checkRegion : RegionNode -> Bool
-    checkRegion rn =
-      if not (anyScopeAncestorMap ufn.rgnCount ufn.rgnMap rn.rgnId True (\a => a.rgnId == memoR)) then False
-      else
-        checkStmts [] rn.stmts ||
-        (case nmLookup rn.term ufn.nodeMap of
-           Just tn =>
-             if tn.op == OpTailCall
-               then any (\arg => arg == capParam && not (hasPrecedingDupRev ufn.nodeMap (reverse rn.stmts) capParam))
-                        (reqArgsOfCall tn reqUniq)
-               else False
-           Nothing => False)
+listAtU : Nat -> List a -> Maybe a
+listAtU _ [] = Nothing
+listAtU Z (x :: _) = Just x
+listAtU (S k) (_ :: xs) = listAtU k xs
 
 ||| Total interprocedural uniqueness-promise verifier (exact mirror of C++
 ||| `Reuse.cpp` `checkUniquenessPromises`). Refuses any call or suspension
@@ -1149,113 +826,250 @@ memoCaptureRequiresUniqFast ufn memoR capParam reqUniq = any checkRegion ufn.fg.
 public export
 checkUniquenessPromises : UIRModule -> Either UniquenessRefusal ()
 checkUniquenessPromises mod =
-  let (initTbl, hasAny) = initReqUniqTable mod.fns
-  in if not hasAny then Right ()
-     else
-       let ufns    = map buildUniqFnIdx mod.fns
-           reqUniq = computeReqUniqFixpoint (S (totalModuleParams mod.fns)) ufns initTbl
-       in checkFns reqUniq ufns
-  where
-    checkCallArgs : UniqFnIdx -> StrMap (List Bool) -> RegionNode -> List UOpId ->
-                    String -> List UOpId -> Either UniquenessRefusal ()
-    checkCallArgs _ _ _ _ _ [] = Right ()
-    checkCallArgs ufn reqUniq rn revPrev rawCallee (arg :: rest) =
-      if hasPrecedingDupRev ufn.nodeMap revPrev arg &&
-         not (isExclusivelyUnpackedFast ufn reqUniq rn.rgnId arg)
-        then let callee = demangleIdrisFn rawCallee
-             in Left (MkUniquenessRefusal
+  if isNil mod.fns then Right ()
+  else runST (\s => do
+    let (fnMap, totP) = indexFnSlots mod.fns 0 smEmpty 0
+    reqUniq <- newSTBitSet {s} totP; offRef <- newSTRef (the Nat 0)
+    forEachST mod.fns (\fg => do
+      pOff <- readSTRef offRef; writeSTRef offRef (pOff + length fg.params)
+      whenST (hasUniqueSumParam fg.params) $
+        whenJustST (lookupRegion fg.root fg.regions) (\root => do
+          resets <- newSTBitSet (maxNodeCap fg.nodes 1)
+          forEachST fg.nodes (\nd => case (nd.op, nd.src) of (OpReset, x :: _) => setBitST resets x; _ => pure ())
+          seedParams reqUniq resets pOff fg.params root.params))
+    empty0 <- isEmptyST reqUniq
+    ifST empty0 (pure (Right ())) $ do
+      ufns <- newSTVec (length mod.fns); writeSTRef offRef 0
+      forEachST mod.fns (\fg => do
+        pOff <- readSTRef offRef
+        let pLen = length fg.params
+        writeSTRef offRef (pOff + pLen)
+        let nCap = maxNodeCap fg.nodes 1
+        nTbl <- newSTTable nCap; rTbl <- newSTTable (maxRgnCap fg.regions 1)
+        dups <- newSTBitSet nCap; pSlot <- newSTTable nCap
+        forEachST fg.nodes (\nd => do
+          insertST nTbl nd.nodeId nd
+          case (nd.op, nd.src) of (OpDup, x :: _) => setBitST dups x; _ => pure ())
+        forEachST fg.regions (\rn => insertST rTbl rn.rgnId rn)
+        mRoot <- lookupST rTbl fg.root
+        whenJustST mRoot (\rt => do
+          iRef <- newSTRef (the Nat 0)
+          forEachST rt.params (\p => do i <- readSTRef iRef; writeSTRef iRef (S i); insertST pSlot p i))
+        _ <- pushSTVec ufns (MkUniqFnIdxST fg pOff pLen (length fg.regions) nTbl rTbl mRoot pSlot dups); pure ())
+      nFns <- lenSTVec ufns
+      let reqArgsOf : UOpNode -> ST s (List UOpId)
+          reqArgsOf cnd = case cnd.arg of
+            ArgCall _ nm => case smLookup nm fnMap of Just (cOff, cLen) => collectReqArgs reqUniq cOff cLen 0 cnd.src; Nothing => pure []
+            _ => pure []
+      chRef <- newSTRef False
+      whileFuelST (S totP) $ do
+        writeSTRef chRef False
+        forRangeST 0 nFns (\fi => do
+          mU <- readSTVec ufns fi
+          whenJustST mU (\ufn => whenJustST ufn.mRoot (\_ =>
+            forEachST ufn.fg.regions (\rn => do
+              let propArg : List UOpId -> UOpId -> ST s ()
+                  propArg revPrev arg = do
+                    rootSrc <- peelFieldsST 8 ufn.nodeTbl arg
+                    hasD <- hasPrecedingDupRevST ufn.nodeTbl revPrev rootSrc
+                    unlessST hasD $ do
+                      mPi <- lookupST ufn.paramSlot rootSrc
+                      whenJustST mPi (\pi => whenST (pi < ufn.pLen) $ do
+                        let gs = ufn.pOff + pi
+                        already <- testBitST reqUniq gs
+                        unlessST already (setBitST reqUniq gs >> writeSTRef chRef True))
+              revRef <- newSTRef (the (List UOpId) [])
+              forEachST rn.stmts (\sid => do
+                revPrev <- readSTRef revRef; mNd <- lookupST ufn.nodeTbl sid
+                whenJustST mNd (\nd => whenST (nd.op == OpCall) (do args <- reqArgsOf nd; forEachST args (propArg revPrev)))
+                writeSTRef revRef (sid :: revPrev))
+              mTn <- lookupST ufn.nodeTbl rn.term
+              whenJustST mTn (\tn => whenST (tn.op == OpTailCall) $ do
+                revAll <- readSTRef revRef; args <- reqArgsOf tn; forEachST args (propArg revAll))))))
+        readSTRef chRef
+      errRef <- newSTRef (the (Maybe UniquenessRefusal) Nothing)
+      let failIfNone : UniquenessRefusal -> ST s ()
+          failIfNone ref = do e <- readSTRef errRef; whenST (isNothing e) (writeSTRef errRef (Just ref))
+      let isExclUnpacked : UniqFnIdxST s -> RegionId -> UOpId -> ST s Bool
+          isExclUnpacked ufn rgnId startCur = go 32 startCur
+            where
+              go : Nat -> UOpId -> ST s Bool
+              go Z _ = pure False
+              go (S step) cur = do
+                mNd <- lookupST ufn.nodeTbl cur
+                case mNd of
+                  Nothing => pure False
+                  Just nd => case (nd.op, nd.arg, nd.src) of
+                    (OpField, ArgField _ cid fidx, parent :: _) =>
+                      let reads = length (filter (\u => case (u.op, u.arg, u.src) of
+                                    (OpField, ArgField _ ucid ufidx, up :: _) => up == parent && ucid == cid && ufidx == fidx
+                                    _ => False) ufn.fg.nodes)
+                      in ifST (reads > 1) (pure False) $ do
+                           mPnd <- lookupST ufn.nodeTbl parent; mPi <- lookupST ufn.paramSlot parent
+                           uniqP <- case mPi of
+                             Nothing => pure False
+                             Just sl => case listAtU sl ufn.fg.params of
+                               Just (_, Unique) => pure True
+                               _ => ifST (sl < ufn.pLen) (testBitST reqUniq (ufn.pOff + sl)) (pure False)
+                           anyDup <- testBitST ufn.dupVals parent
+                           ifST (maybe False (\p => (p.op == OpCall || p.op == OpCon || uniqP) && not anyDup) mPnd) (pure True) $ do
+                             exclByReset <- case mPi of
+                               Nothing => pure False
+                               Just sl => do
+                                 rq <- ifST (sl < ufn.pLen) (testBitST reqUniq (ufn.pOff + sl)) (pure False)
+                                 ifST (not rq) (pure False) $
+                                   anyScopeAncestorST ufn.rgnCount ufn.rgnTbl rgnId True (\a => anyResetOf ufn.nodeTbl parent a.stmts)
+                             ifST exclByReset (pure True) (go step parent)
+                    _ => pure False
+      let memoCapReqUniq : UniqFnIdxST s -> RegionId -> UOpId -> ST s Bool
+          memoCapReqUniq ufn memoR capParam = do
+            hitRef <- newSTRef False
+            forEachST ufn.fg.regions (\rn => do
+              h <- readSTRef hitRef
+              unlessST h $ do
+                inMemo <- anyScopeAncestorST ufn.rgnCount ufn.rgnTbl rn.rgnId True (\a => pure (a.rgnId == memoR))
+                whenST inMemo $ do
+                  revRef <- newSTRef (the (List UOpId) [])
+                  forEachST rn.stmts (\sid => do
+                    h2 <- readSTRef hitRef
+                    unlessST h2 $ do
+                      revPrev <- readSTRef revRef; mNd <- lookupST ufn.nodeTbl sid
+                      whenJustST mNd (\nd => whenST (nd.op == OpCall) $ do
+                        args <- reqArgsOf nd
+                        forEachST args (\arg => whenST (arg == capParam) $ do
+                          hd <- hasPrecedingDupRevST ufn.nodeTbl revPrev capParam; unlessST hd (writeSTRef hitRef True)))
+                      writeSTRef revRef (sid :: revPrev))
+                  h3 <- readSTRef hitRef
+                  unlessST h3 $ do
+                    mTn <- lookupST ufn.nodeTbl rn.term
+                    whenJustST mTn (\tn => whenST (tn.op == OpTailCall) $ do
+                      revAll <- readSTRef revRef; args <- reqArgsOf tn
+                      forEachST args (\arg => whenST (arg == capParam) $ do
+                        hd <- hasPrecedingDupRevST ufn.nodeTbl revAll capParam; unlessST hd (writeSTRef hitRef True))))
+            readSTRef hitRef
+      let checkCallNode : UniqFnIdxST s -> RegionNode -> List UOpId -> UOpNode -> ST s ()
+          checkCallNode ufn rn revPrev cnd = case cnd.arg of
+            ArgCall _ rawCallee => do
+              args <- reqArgsOf cnd
+              forEachST args (\arg => do
+                e <- readSTRef errRef
+                whenST (isNothing e) $ do
+                  hd <- hasPrecedingDupRevST ufn.nodeTbl revPrev arg
+                  whenST hd $ do
+                    ex <- isExclUnpacked ufn rn.rgnId arg
+                    unlessST ex $ do
+                      let callee = demangleIdrisFn rawCallee
+                      failIfNone (MkUniquenessRefusal
                         ("shared argument passed to in-place parameter of " ++ callee)
-                        ("pass an unshared linear value to " ++ callee))
-        else checkCallArgs ufn reqUniq rn revPrev rawCallee rest
+                        ("pass an unshared linear value to " ++ callee)))
+            _ => pure ()
+      forRangeST 0 nFns (\fi => do
+        e0 <- readSTRef errRef
+        whenST (isNothing e0) $ do
+          mU <- readSTVec ufns fi
+          whenJustST mU (\ufn =>
+            forEachST ufn.fg.regions (\rn => do
+              e1 <- readSTRef errRef
+              whenST (isNothing e1) $ do
+                revRef <- newSTRef (the (List UOpId) [])
+                forEachST rn.stmts (\sid => do
+                  e2 <- readSTRef errRef
+                  whenST (isNothing e2) $ do
+                    revPrev <- readSTRef revRef; mNd <- lookupST ufn.nodeTbl sid
+                    whenJustST mNd (\nd => case nd.op of
+                      OpCall => checkCallNode ufn rn revPrev nd
+                      OpMemoDelay => case nd.arg of
+                        ArgMemoDelay _ memoR => do
+                          mMr <- lookupST ufn.rgnTbl memoR
+                          whenJustST mMr (\mr =>
+                            forEachST (zip nd.src mr.params) (\(arg, capParam) => do
+                              e3 <- readSTRef errRef
+                              whenST (isNothing e3) $ do
+                                hd <- hasPrecedingDupRevST ufn.nodeTbl revPrev arg
+                                whenST hd $ do
+                                  rq <- memoCapReqUniq ufn mr.rgnId capParam
+                                  whenST rq $ failIfNone (MkUniquenessRefusal
+                                    "shared value captured into a suspension that rebuilds it in place"
+                                    "finish reading the value before capturing it into a suspension")))
+                        _ => pure ()
+                      _ => pure ())
+                    writeSTRef revRef (sid :: revPrev))
+                e4 <- readSTRef errRef
+                whenST (isNothing e4) $ do
+                  mTn <- lookupST ufn.nodeTbl rn.term
+                  whenJustST mTn (\tn => whenST (tn.op == OpTailCall) $ do
+                    revAll <- readSTRef revRef; checkCallNode ufn rn revAll tn))))
+      map (maybe (Right ()) Left) (readSTRef errRef))
+  where
+    indexFnSlots : List FnGraph -> Nat -> StrMap (Nat, Nat) -> Nat -> (StrMap (Nat, Nat), Nat)
+    indexFnSlots [] _ m tot = (m, tot)
+    indexFnSlots (fg :: rest) off m tot =
+      let pLen = length fg.params
+      in indexFnSlots rest (off + pLen) (maybe (smInsert fg.fnName (off, pLen) m) (const m) (smLookup fg.fnName m)) (tot + pLen)
 
-    checkCallNode : UniqFnIdx -> StrMap (List Bool) -> RegionNode -> List UOpId ->
-                    UOpNode -> Either UniquenessRefusal ()
-    checkCallNode ufn reqUniq rn revPrev cnd =
-      case cnd.arg of
-        ArgCall _ nm => checkCallArgs ufn reqUniq rn revPrev nm (reqArgsOfCall cnd reqUniq)
-        _            => Right ()
+    hasUniqueSumParam : List (Ty, OwnershipMode) -> Bool
+    hasUniqueSumParam [] = False
+    hasUniqueSumParam ((TSum _, Unique) :: _) = True
+    hasUniqueSumParam (_ :: rest) = hasUniqueSumParam rest
 
-    checkMemoCaptures : UniqFnIdx -> StrMap (List Bool) -> List UOpId ->
-                        RegionId -> List (UOpId, UOpId) -> Either UniquenessRefusal ()
-    checkMemoCaptures _ _ _ _ [] = Right ()
-    checkMemoCaptures ufn reqUniq revPrev memoR ((arg, capParam) :: rest) =
-      if hasPrecedingDupRev ufn.nodeMap revPrev arg &&
-         memoCaptureRequiresUniqFast ufn memoR capParam reqUniq
-        then Left (MkUniquenessRefusal
-                     "shared value captured into a suspension that rebuilds it in place"
-                     "finish reading the value before capturing it into a suspension")
-        else checkMemoCaptures ufn reqUniq revPrev memoR rest
+    seedParams : STBitSet s -> STBitSet s -> Nat -> List (Ty, OwnershipMode) -> List UOpId -> ST s ()
+    seedParams _ _ _ [] _ = pure ()
+    seedParams _ _ _ _ [] = pure ()
+    seedParams reqUniq resets gs ((ty, mode) :: ps) (pId :: pids) = do
+      case (mode, ty) of
+        (Unique, TSum _) => do r <- testBitST resets pId; whenST r (setBitST reqUniq gs)
+        _                => pure ()
+      seedParams reqUniq resets (S gs) ps pids
 
-    checkStmts : UniqFnIdx -> StrMap (List Bool) -> RegionNode -> List UOpId ->
-                 List UOpId -> Either UniquenessRefusal ()
-    checkStmts _ _ _ _ [] = Right ()
-    checkStmts ufn reqUniq rn revPrev (sid :: rest) = do
-      case nmLookup sid ufn.nodeMap of
-        Nothing => Right ()
-        Just nd =>
-          case nd.op of
-            OpCall => checkCallNode ufn reqUniq rn revPrev nd
-            OpMemoDelay =>
-              case nd.arg of
-                ArgMemoDelay _ memoR =>
-                  case nmLookup memoR ufn.rgnMap of
-                    Just mr => checkMemoCaptures ufn reqUniq revPrev mr.rgnId (zip nd.src mr.params)
-                    Nothing => Right ()
-                _ => Right ()
-            _ => Right ()
-      checkStmts ufn reqUniq rn (sid :: revPrev) rest
+    collectReqArgs : STBitSet s -> Nat -> Nat -> Nat -> List UOpId -> ST s (List UOpId)
+    collectReqArgs _ _ _ _ [] = pure []
+    collectReqArgs reqUniq cOff cLen idx (a :: as) =
+      ifST (idx >= cLen) (pure []) $ do
+        r <- testBitST reqUniq (cOff + idx); rest <- collectReqArgs reqUniq cOff cLen (S idx) as
+        pure (if r then a :: rest else rest)
 
-    checkRegions : UniqFnIdx -> StrMap (List Bool) -> List RegionNode -> Either UniquenessRefusal ()
-    checkRegions _ _ [] = Right ()
-    checkRegions ufn reqUniq (rn :: rest) = do
-      checkStmts ufn reqUniq rn [] rn.stmts
-      case nmLookup rn.term ufn.nodeMap of
-        Just tn => if tn.op == OpTailCall then checkCallNode ufn reqUniq rn (reverse rn.stmts) tn else Right ()
-        Nothing => Right ()
-      checkRegions ufn reqUniq rest
-
-    checkFns : StrMap (List Bool) -> List UniqFnIdx -> Either UniquenessRefusal ()
-    checkFns _ [] = Right ()
-    checkFns reqUniq (ufn :: rest) = do
-      checkRegions ufn reqUniq ufn.fg.regions
-      checkFns reqUniq rest
+    anyResetOf : STTable s UOpNode -> UOpId -> List UOpId -> ST s Bool
+    anyResetOf _ _ [] = pure False
+    anyResetOf nodeTbl target (sid :: rest) = do
+      mS <- lookupST nodeTbl sid
+      let hit = case mS of Just nd => (case (nd.op, nd.src) of (OpReset, x :: _) => x == target; _ => False); Nothing => False
+      ifST hit (pure True) (anyResetOf nodeTbl target rest)
 
 -- 5. Top-level memory pass orchestration
 
-runPerceusOnFn : StrMap (List (Ty, OwnershipMode)) -> LayoutTable -> NatMap SumReuseInfo ->
-                 FnGraph -> MemoryStats -> (FnGraph, MemoryStats)
-runPerceusOnFn fnParamsMap layouts reuseTbl fg0 stats0 =
-  if isNil fg0.nodes || isNil fg0.regions then (fg0, stats0)
-  else
-    let fg1 = anchorFloatingHeapReads fg0 layouts
-        idx = buildFnIndex layouts fg1
-        isoRoots = map (.rgnId) (filter (\rn => rn.rgnId /= fg1.root && isIsolatedMemRegion rn.kind) fg1.regions)
-        scopeRoots = fg1.root :: isoRoots
-        (_, nMapF, rMapF, _, newRevF, stats1) =
-          foldl (\acc, r => runPerceusForScopeAcc fnParamsMap idx r acc)
-                (fg1.retTy, idx.nodeMap, idx.rgnMap, idx.nextNodeId, [], stats0)
-                scopeRoots
-        nodes2 = map (\nd => fromMaybe nd (nmLookup nd.nodeId nMapF)) fg1.nodes ++ reverse newRevF
-        rgns2  = map (\rn => fromMaybe rn (nmLookup rn.rgnId rMapF)) fg1.regions
-        fg2    = { nodes := nodes2, regions := rgns2 } fg1
-    in runReusePairingWith reuseTbl fg2 stats1
+runPerceusOnFnST : StrMap (List (Ty, OwnershipMode)) -> STTable s SumLayoutInfo -> Nat ->
+                   STTable s (SumReuseInfoST s) -> MemCounters s -> FnGraph -> ST s FnGraph
+runPerceusOnFnST fnParamsMap sumTbl sumCap reuseTbl counters fg0 =
+  ifST (isNil fg0.nodes || isNil fg0.regions) (pure fg0) $ do
+    fg1 <- anchorFloatingHeapReadsST sumTbl fg0
+    idx <- buildFnIndexST sumTbl sumCap fg1
+    nxtRef <- newSTRef idx.nodeCap; newVec <- newSTVec 32
+    let env = MkFnMutEnv fg1.retTy idx.nodeTbl idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap counters
+    let isoRoots = map (.rgnId) (filter (\rn => rn.rgnId /= fg1.root && isIsolatedMemRegion rn.kind) fg1.regions)
+    forEachST (fg1.root :: isoRoots) (runPerceusForScopeST fnParamsMap idx env)
+    runReusePairingOnEnvST env reuseTbl (map (.rgnId) fg1.regions)
+    materializeFnST fg1 idx.nodeTbl idx.rgnTbl newVec
+
+runMemoryModule : UIRModule -> LayoutTable -> Nat -> (UIRModule, MemoryStats)
+runMemoryModule mod layouts borrowCnt =
+  if isNil mod.fns then (mod, { borrowParams := borrowCnt } zeroMemoryStats)
+  else runST (\s => do
+    (sumTbl, sumCap) <- buildSumLayoutTblST {s} layouts
+    reuseTbl <- buildReuseTableST sumTbl sumCap layouts
+    counters <- newMemCounters zeroMemoryStats
+    let fnParamsMap = buildFnParamsMap mod
+    outFns <- newSTVec (length mod.fns)
+    forEachST mod.fns (\fg => do
+      fg' <- runPerceusOnFnST fnParamsMap sumTbl sumCap reuseTbl counters fg
+      _ <- pushSTVec outFns fg'; pure ())
+    fns' <- toListSTVec outFns; st <- readMemStats borrowCnt counters
+    pure ({ fns := fns' } mod, st))
 
 ||| Run Perceus RC insertion + FBIP Reset/Reuse pairing WITHOUT borrow inference
 ||| (preserves caller-specified parameter ownership modes).
 public export
 runMemoryPassNoBorrow : UIRModule -> LayoutTable -> (UIRModule, MemoryStats)
-runMemoryPassNoBorrow mod layouts =
-  let fnParamsMap = buildFnParamsMap mod
-      reuseTbl    = buildReuseTable layouts
-      (fns', st)  = go fnParamsMap reuseTbl mod.fns [] zeroMemoryStats
-  in ({ fns := fns' } mod, st)
-  where
-    go : StrMap (List (Ty, OwnershipMode)) -> NatMap SumReuseInfo ->
-         List FnGraph -> List FnGraph -> MemoryStats -> (List FnGraph, MemoryStats)
-    go _ _ [] accRev s = (reverse accRev, s)
-    go fpm rt (fg :: rest) accRev s =
-      let (fg1, s1) = runPerceusOnFn fpm layouts rt fg s
-      in go fpm rt rest (fg1 :: accRev) s1
+runMemoryPassNoBorrow mod layouts = runMemoryModule mod layouts 0
 
 ||| Full memory pass: dead-parameter stripping -> interprocedural borrow inference
 ||| -> floating heap-read anchoring -> Perceus DUP/DROP insertion -> FBIP Reset/Reuse pairing.
@@ -1264,18 +1078,7 @@ runMemoryPassWithStats : UIRModule -> LayoutTable -> (UIRModule, MemoryStats)
 runMemoryPassWithStats mod layouts =
   let mod0 = eliminateDeadParams mod
       (mod1, bCount) = runBorrowInference mod0 layouts
-      fnParamsMap = buildFnParamsMap mod1
-      reuseTbl    = buildReuseTable layouts
-      stInit = { borrowParams := bCount } zeroMemoryStats
-      (fns', stFinal) = go fnParamsMap reuseTbl mod1.fns [] stInit
-  in ({ fns := fns' } mod1, stFinal)
-  where
-    go : StrMap (List (Ty, OwnershipMode)) -> NatMap SumReuseInfo ->
-         List FnGraph -> List FnGraph -> MemoryStats -> (List FnGraph, MemoryStats)
-    go _ _ [] accRev s = (reverse accRev, s)
-    go fpm rt (fg :: rest) accRev s =
-      let (fg1, s1) = runPerceusOnFn fpm layouts rt fg s
-      in go fpm rt rest (fg1 :: accRev) s1
+  in runMemoryModule mod1 layouts bCount
 
 public export
 runMemoryPass : UIRModule -> LayoutTable -> UIRModule
