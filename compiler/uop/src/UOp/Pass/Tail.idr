@@ -23,6 +23,7 @@ import UOp.Pass.Layout
 import UOp.Pass.Borrow
 import UOp.Pass.STTables
 import public UOp.Pass.TailLoop
+import public UOp.Pass.TailTrmc
 
 %hide Prelude.(>>)
 %default total
@@ -144,260 +145,7 @@ runTailCallMarking mod = runST (\s => do
   cnt  <- readSTRef cntRef
   pure ({ fns := fns' } mod, cnt))
 
--- 2. TRMC destination-passing hole transformation (`OpHole` + `OpLoop`)
-
-listAtT : Nat -> List a -> Maybe a
-listAtT _ [] = Nothing
-listAtT Z (x :: _) = Just x
-listAtT (S k) (_ :: xs) = listAtT k xs
-
-buildSumTablesST : UIRModule -> LayoutTable -> ST s (STNatMap s (List (List Ty)), STNatMap s SumLayoutInfo)
-buildSumTablesST mod layouts = do
-  let sCap = max 4 (foldl (\m, (sid, _) => max m (S sid)) 0 mod.sums)
-  let lCap = max 4 (foldl (\m, si => max m (S si.sumId)) 0 layouts.sums)
-  cTbl <- newSTNatMap sCap
-  lTbl <- newSTNatMap lCap
-  forEachST mod.sums     (\(sid, cs) => insertNatMap cTbl sid cs)
-  forEachST layouts.sums (\si        => insertNatMap lTbl si.sumId si)
-  pure (cTbl, lTbl)
-
-isTrmcCtorNodeST : STNatMap s (List (List Ty)) -> STNatMap s SumLayoutInfo -> UOpNode -> ST s Bool
-isTrmcCtorNodeST sumCtorsTbl sumLayoutTbl nd =
-  case (nd.op, nd.arg) of
-    (OpCon, ArgCon sid cid hmask) =>
-      ifST (hmask == 0 && not (isStaticCellFlag nd.flags)) (ctorValidST sid cid) (pure False)
-    (OpReuse, ArgReuse sid cid _) =>
-      ifST (not (isNil nd.src)) (ctorValidST sid cid) (pure False)
-    _ => pure False
-  where
-    ctorValidST : Nat -> Nat -> ST s Bool
-    ctorValidST sid cid = do
-      mCs <- lookupNatMap sumCtorsTbl sid
-      case mCs of
-        Nothing => pure False
-        Just cs =>
-          ifST (cid >= length cs) (pure False) $ do
-            mSl <- lookupNatMap sumLayoutTbl sid
-            pure $ case mSl of
-              Nothing => True
-              Just sl =>
-                sumKind sl /= ZeroWord &&
-                case findCtor cid sl of
-                  Just cl => not (ctorIsAtom cl)
-                  Nothing => True
-
-record TrmcArm where
-  constructor MkTrmcArm
-  rgnId        : RegionId
-  callId       : UOpId
-  topId        : UOpId
-  botId        : UOpId
-  holeFieldIdx : Nat
-  botIsReuse   : Bool
-
-ctorSidCid : UOpNode -> Maybe (Nat, Nat, Bool, List UOpId)
-ctorSidCid nd =
-  case (nd.op, nd.arg, nd.src) of
-    (OpCon,   ArgCon sid cid _,   fs)      => Just (sid, cid, False, fs)
-    (OpReuse, ArgReuse sid cid _, _ :: fs) => Just (sid, cid, True, fs)
-    _ => Nothing
-
-findTrmcArmInRegionST : STNatMap s (List (List Ty)) -> STNatMap s SumLayoutInfo ->
-                        STFnArena s -> Nat -> FnGraph -> STIdTable s Nat ->
-                        STBitSet s -> STNatMap s Nat -> RegionNode -> ST s (Maybe TrmcArm)
-findTrmcArmInRegionST sumCtorsTbl sumLayoutTbl arena nCap fg uses fnRetBS stmtPos rn = do
-  isFr <- testBitST fnRetBS rn.rgnId
-  ifST (not isFr || length rn.stmts < 2) (pure Nothing) $ do
-    mTerm <- lookupNodeST arena rn.term
-    case mTerm of
-      Just termNd =>
-        case (termNd.op, termNd.src) of
-          (OpReturn, [topId]) => do
-            mTop <- lookupNodeST arena topId
-            case mTop of
-              Just topNd => do
-                topUses <- readIdTableOr uses topId 0
-                isCtor  <- isTrmcCtorNodeST sumCtorsTbl sumLayoutTbl topNd
-                ifST (topNd.home /= rn.rgnId || topNd.ty /= fg.retTy || topUses /= 1 || not isCtor)
-                  (pure Nothing) $ do
-                    idxRef <- newSTRef (the Nat 0)
-                    forEachST rn.stmts (\sId => do
-                      i <- readSTRef idxRef
-                      writeSTRef idxRef (S i)
-                      insertNatMap stmtPos sId i)
-                    hasTop <- containsNatMap stmtPos topId
-                    foundRef <- newSTRef (the (Maybe TrmcArm) Nothing)
-                    whenST hasTop $ do
-                      curIdRef <- newSTRef topId
-                      chainRef <- newSTRef [topId]
-                      let paramLen = length fg.params
-                      whileFuelST 8 $ do
-                        curId <- readSTRef curIdRef
-                        mCur  <- lookupNodeST arena curId
-                        case mCur >>= ctorSidCid of
-                          Nothing => pure False
-                          Just (sid, cid, isReuse, fieldIds) => do
-                            mCs <- lookupNatMap sumCtorsTbl sid
-                            case mCs >>= listAtT cid of
-                              Nothing => pure False
-                              Just ctorFieldTys => do
-                                -- Pick self-call field with latest statement index in `rn.stmts`
-                                bestSelfRef <- newSTRef (the (Maybe (Nat, Nat, UOpId)) Nothing)
-                                fiRef       <- newSTRef (the Nat 0)
-                                forEachST (zip fieldIds ctorFieldTys) (\(fid, fty) => do
-                                  fi <- readSTRef fiRef
-                                  writeSTRef fiRef (S fi)
-                                  whenST (fi < 64 && fty == fg.retTy) $ do
-                                    mFnd <- lookupNodeST arena fid
-                                    whenJustST mFnd (\fNd =>
-                                      case (fNd.op, fNd.arg) of
-                                        (OpCall, ArgCall _ nm) => do
-                                          fUses <- readIdTableOr uses fid 0
-                                          whenST (nm == fg.fnName && length fNd.src == paramLen
-                                                  && fNd.home == rn.rgnId && fUses == 1) $ do
-                                            mCIdx <- lookupNatMap stmtPos fid
-                                            whenJustST mCIdx (\cIdx => do
-                                              curBest <- readSTRef bestSelfRef
-                                              let better = case curBest of
-                                                             Just (bIdx, _, _) => cIdx > bIdx
-                                                             Nothing           => True
-                                              whenST better (writeSTRef bestSelfRef (Just (cIdx, fi, fid))))
-                                        _ => pure ()))
-                                mBestSelf <- readSTRef bestSelfRef
-                                case mBestSelf of
-                                  Just (callIdx, holeIdx, callId) => do
-                                    chain <- readSTRef chainRef
-                                    clean <- hasCleanTrailingGapST arena.nodeMap nCap fg.params rn callIdx callId (\u => elem u chain)
-                                    whenST clean $
-                                      writeSTRef foundRef (Just (MkTrmcArm rn.rgnId callId topId curId holeIdx isReuse))
-                                    pure False
-                                  Nothing => do
-                                    mCurIdx <- lookupNatMap stmtPos curId
-                                    case mCurIdx of
-                                      Nothing => pure False
-                                      Just curIdx => do
-                                        chain <- readSTRef chainRef
-                                        bestNextRef <- newSTRef (the (Maybe (Nat, UOpId)) Nothing)
-                                        forEachST fieldIds (\fid =>
-                                          unlessST (elem fid chain) $ do
-                                            mFnd <- lookupNodeST arena fid
-                                            whenJustST mFnd (\fNd => do
-                                              fUses <- readIdTableOr uses fid 0
-                                              whenST (fNd.home == rn.rgnId && fUses == 1) $ do
-                                                okC <- isTrmcCtorNodeST sumCtorsTbl sumLayoutTbl fNd
-                                                whenST okC $ do
-                                                  mNIdx <- lookupNatMap stmtPos fid
-                                                  whenJustST mNIdx (\nIdx =>
-                                                    whenST (nIdx < curIdx) $ do
-                                                      curBest <- readSTRef bestNextRef
-                                                      let better = case curBest of
-                                                                     Just (bIdx, _) => nIdx > bIdx
-                                                                     Nothing        => True
-                                                      whenST better (writeSTRef bestNextRef (Just (nIdx, fid))))))
-                                        mBestNext <- readSTRef bestNextRef
-                                        case mBestNext of
-                                          Nothing => pure False
-                                          Just (_, nextId) => do
-                                            writeSTRef chainRef (nextId :: chain)
-                                            writeSTRef curIdRef nextId
-                                            pure True
-                    forEachST rn.stmts (deleteNatMap stmtPos)
-                    readSTRef foundRef
-              Nothing => pure Nothing
-          _ => pure Nothing
-      Nothing => pure Nothing
-
-lowerTrmcInFnST : STNatMap s (List (List Ty)) -> STNatMap s SumLayoutInfo -> FnGraph -> ST s (Maybe FnGraph)
-lowerTrmcInFnST sumCtorsTbl sumLayoutTbl fg0 =
-  case fg0.retTy of
-    TSum retSid =>
-      ifST (isNil fg0.nodes || isNil fg0.regions || hasLoopBlockingOps fg0) (pure Nothing) $ do
-        arena   <- loadFnArenaST fg0
-        nCap0   <- readSTRef arena.nextNode
-        rCap0   <- readSTRef arena.nextRgn
-        let nCap = max 1 nCap0
-        let rCap = max 1 rCap0
-        uses      <- countNodeUsesTableST nCap fg0.nodes
-        fnRetBS   <- computeFnRetRgnsST arena.rgnMap fg0.regions rCap
-        stmtPos   <- newSTNatMap (max 4 nCap)
-        armsVec   <- newSTVec 4
-        armRgnBS  <- newSTBitSet rCap
-        armCallBS <- newSTBitSet nCap
-        forEachST fg0.regions (\rn => do
-          mArm <- findTrmcArmInRegionST sumCtorsTbl sumLayoutTbl arena nCap fg0 uses fnRetBS stmtPos rn
-          whenJustST mArm (\arm => do
-            _ <- pushSTVec armsVec arm
-            setBitST armRgnBS  arm.rgnId
-            setBitST armCallBS arm.callId))
-        armCnt <- lenSTVec armsVec
-        ifST (armCnt == 0) (pure Nothing) $ do
-          otherRef <- newSTRef False
-          forEachST fg0.nodes (\nd => do
-            bad <- readSTRef otherRef
-            unlessST bad $
-              case (nd.op, nd.arg) of
-                (OpCall, ArgCall _ nm) =>
-                  whenST (nm == fg0.fnName) $ do
-                    isFr <- testBitST fnRetBS nd.home
-                    isAr <- testBitST armCallBS nd.nodeId
-                    whenST (isFr && not isAr) (writeSTRef otherRef True)
-                _ => pure ())
-          hasOther <- readSTRef otherRef
-          ifST hasOther (pure Nothing) $ do
-            let holeTy = THolePtr fg0.retTy
-            lp <- wrapFnBodyInStateLoopST arena holeTy Owned OpHole (ArgHole HoleRoot) True
-            removedBS <- newSTBitSet nCap
-            forRangeST 0 armCnt (\i => do
-              mArm <- readSTVec armsVec i
-              whenJustST mArm (\arm => do
-                mCall <- lookupNodeST arena arm.callId
-                let callArgs = case mCall of Just cn => cn.src; Nothing => []
-                let bitMask : Bits64 = shiftL 1 (restrict 63 (cast arm.holeFieldIdx))
-                ifST arm.botIsReuse
-                  (do phId <- appendFreshNodeST arena OpConst 0 fg0.retTy arm.rgnId [] (ArgConst (CAtom retSid 0))
-                      mBot <- lookupNodeST arena arm.botId
-                      whenJustST mBot (\bNd =>
-                        case bNd.arg of
-                          ArgReuse sid cid mask =>
-                            putNodeST arena ({ src := replaceAtIdx (S arm.holeFieldIdx) phId bNd.src
-                                             , arg := ArgReuse sid cid (mask .&. complement bitMask) } bNd)
-                          _ => pure ()))
-                  (do mBot <- lookupNodeST arena arm.botId
-                      whenJustST mBot (\bNd =>
-                        case bNd.arg of
-                          ArgCon sid cid _ =>
-                            putNodeST arena ({ src := removeAtIdx arm.holeFieldIdx bNd.src
-                                             , arg := ArgCon sid cid bitMask } bNd)
-                          _ => pure ()))
-                fillId     <- appendFreshNodeST arena OpHole 0 TUnit  arm.rgnId [lp.loopStateId, arm.topId] (ArgHole HoleFill)
-                nextHoleId <- appendFreshNodeST arena OpHole 0 holeTy arm.rgnId [arm.botId] (ArgHole (HoleField arm.holeFieldIdx))
-                mArn <- lookupRegionST arena arm.rgnId
-                whenJustST mArn (\arn => do
-                  let stmts1 = case findStmtIdx arn arm.callId of
-                                 Just cPos => removeAtIdx cPos arn.stmts
-                                 Nothing   => arn.stmts
-                  putRegionST arena ({ stmts := stmts1 ++ [fillId, nextHoleId] } arn)
-                  rewriteTermToJumpST arena arn.term nextHoleId callArgs lp.loopR)
-                setBitST removedBS arm.callId))
-            rewriteStateLoopExitsST arena fnRetBS lp (testBitST armRgnBS) (\rid, val, _ => do
-              fillId <- appendFreshNodeST arena OpHole 0 TUnit     rid [lp.loopStateId, val] (ArgHole HoleFill)
-              takeId <- appendFreshNodeST arena OpHole 0 fg0.retTy rid [lp.initStateId]      (ArgHole HoleTake)
-              mRn <- lookupRegionST arena rid
-              whenJustST mRn (\rn => putRegionST arena ({ stmts := rn.stmts ++ [fillId, takeId] } rn))
-              pure takeId)
-            fgOut <- compactFnArenaST arena removedBS
-            pure (Just fgOut)
-    _ => pure Nothing
-
-||| Lower self-recursive constructor-chain functions into destination-passing
-||| `OpHole` (`HoleRoot`/`HoleField`/`HoleFill`/`HoleTake`) + `OpLoop` loops.
-public export
-lowerTrmcInFn : UIRModule -> LayoutTable -> FnGraph -> Maybe FnGraph
-lowerTrmcInFn mod layouts fg0 = runST (\s => do
-  (cTbl, lTbl) <- buildSumTablesST {s} mod layouts
-  lowerTrmcInFnST cTbl lTbl fg0)
-
--- 3. Associative + commutative accumulator loop lowering (`AccumLoop`, ZERO strings!)
+-- 2. Associative + commutative accumulator loop lowering (`AccumLoop`, ZERO strings!)
 
 public export
 data AccumOp = AccAdd | AccMul | AccAnd | AccOr | AccXor | AccBigAdd | AccBigMul
@@ -698,15 +446,17 @@ public export
 lowerAccumInFn : FnGraph -> Maybe FnGraph
 lowerAccumInFn fg0 = runST (\s => lowerAccumInFnST {s} fg0)
 
--- 4. Top-level Tail pass orchestration
+-- 3. Top-level Tail pass orchestration
 
 public export
 runTailPassWithStats : UIRModule -> LayoutTable -> (UIRModule, TailStats)
 runTailPassWithStats mod0 layouts =
   let (mod1, marked) = runTailCallMarking mod0
       multiSccMap    = computeMultiFnSccSet mod1
+      usedNames0     = foldl (\m, f => smInsert f.fnName () m) smEmpty mod1.fns
   in runST (\s => do
     (cTbl, lTbl) <- buildSumTablesST {s} mod1 layouts
+    usedRef <- newSTRef usedNames0
     outVec  <- newSTVec (max 4 (length mod1.fns))
     selfRef <- newSTRef (the Nat 0)
     trmcRef <- newSTRef (the Nat 0)
@@ -718,9 +468,17 @@ runTailPassWithStats mod0 layouts =
             case mAcc of
               Just fgA => do _ <- pushSTVec outVec fgA; modifySTRef accRef S
               Nothing  => do _ <- pushSTVec outVec fg; pure ())
-        (do mTrmc <- lowerTrmcInFnST cTbl lTbl fg
-            case mTrmc of
-              Just fgT => do _ <- pushSTVec outVec fgT; modifySTRef trmcRef S
+        (do used <- readSTRef usedRef
+            mPlan <- lowerTrmcPlanInFnST used cTbl lTbl fg
+            case mPlan of
+              Just (TrmcSingleLoop fgT) => do
+                _ <- pushSTVec outVec fgT
+                modifySTRef trmcRef S
+              Just (TrmcSplitWorker fgE fgW) => do
+                writeSTRef usedRef (smInsert fgW.fnName () used)
+                _ <- pushSTVec outVec fgE
+                _ <- pushSTVec outVec fgW
+                modifySTRef trmcRef S
               Nothing  => do
                 mAcc <- lowerAccumInFnST fg
                 case mAcc of
