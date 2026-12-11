@@ -1,0 +1,51 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package idris-llvm-emit
+
+version = 0.2.0
+authors = "Bjorn Pagen"
+license = "0BSD"
+brief = "Pure Idris 2 LLVM 24 backend driver (zero C++ core, default LTO + lld)"
+
+sourcedir = "src"
+builddir = "build-emit"
+outputdir = "build/exec"
+depends = base, idris-linear, idris-array
+
+main = UOp.Emit.Main
+executable = idris-llvm
+
+modules
+  = UOp.Bits
+  , UOp.Effects
+  , UOp.Types
+  , UOp.ExtSym
+  , UOp.Module
+  , UOp.Op
+  , UOp.Typed
+  , UOp.Arena
+  , UOp.TargetProofs
+  , UOp.Wire
+  , UOp.Codec
+  , UOp.Pass.STTables
+  , UOp.Pass.Layout
+  , UOp.Pass.Borrow
+  , UOp.Pass.TailLoop
+  , UOp.Pass.FrameTransform
+  , UOp.Pass.ArraysFuse
+  , UOp.Pass.Rangeify
+  , UOp.Pass.DropSpec
+  , UOp.Emit.Analysis
+  , UOp.Emit.Driver
+  , UOp.Emit.LLVM.Types
+  , UOp.Emit.LLVM.Constants
+  , UOp.Emit.LLVM.RcFast
+  , UOp.Emit.LLVM.Drop
+  , UOp.Emit.LLVM.ScalarOps
+  , UOp.Emit.LLVM.CellOps
+  , UOp.Emit.LLVM.MemoStr
+  , UOp.Emit.LLVM.Loops
+  , UOp.Emit.LLVM.Control
+  , UOp.Emit.LLVM.Module
+  , UOp.Emit.LLVM.EmitIR
+  , UOp.Emit.Main

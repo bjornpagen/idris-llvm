@@ -12,7 +12,11 @@
 extern "C" {
 #endif
 
+#ifdef __cplusplus
+#define PJRT_STRUCT_SIZE(T, last) (offsetof(T, last) + sizeof(T::last))
+#else
 #define PJRT_STRUCT_SIZE(T, last) (offsetof(T, last) + sizeof(((T*)0)->last))
+#endif
 #define PJRT_HDR size_t struct_size; PJRT_Extension_Base* extension_start
 
 typedef struct PJRT_Error PJRT_Error; typedef struct PJRT_Event PJRT_Event;

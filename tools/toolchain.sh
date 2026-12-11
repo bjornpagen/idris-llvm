@@ -85,10 +85,10 @@ pinned_cc=$llvm_bin/clang
 # The sysroot programs link against: GMP, beside the system's C library.
 sysroot=$toolchain/sysroot
 cmake=$toolchain/cmake/bin/cmake
-# What `make build` makes: idris-llvm (C++ backend) and idris-llvm-front (Idris 2 frontend).
-idris_llvm=$dev_prefix/core/idris-llvm
+# Pure-Idris compiler executables: idris-llvm (LLVM 24 backend) and idris-llvm-front (frontend).
+idris_llvm=$root/compiler/uop/build/exec/idris-llvm
 idris_llvm_front=$idris_llvm_front_built
-self_idris_llvm=$self_prefix/core/idris-llvm
+self_idris_llvm=$root/compiler/uop/build/exec/idris-llvm
 self_idris_llvm_front=$idris_llvm_front_built
 
 # stamp_field PREFIX KEY: a string of PREFIX/provenance.json, the stamp a

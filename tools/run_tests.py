@@ -328,7 +328,7 @@ def run_uop_binary(uop_bin: Path, timeout: float) -> bool:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="idris-llvm lean contract test runner")
-    ap.add_argument("--uop-tests", type=Path, help="Path to C++ uop_core_test binary")
+    ap.add_argument("--uop-tests", type=Path, help="Path to pure-Idris uop-check oracle binary")
     ap.add_argument("--suite", type=Path, help="Directory of contract test subdirectories")
     ap.add_argument("--compiler", type=Path, help="Path to idris-llvm compiler binary")
     ap.add_argument("--frontend", type=Path, help="Path to idris-llvm-front binary")

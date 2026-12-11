@@ -2,12 +2,8 @@
 # Copyright (c) 2026 Bjorn Pagen
 # The runtime:
 # C++ with no exceptions, no RTTI and no C++ library at link time, built into
-# an archive of objects that carry their bitcode as the target entry says
-# (fat LTO objects on ELF). idris-llvm prepares their bitcode once
-# (--prepare-runtime, core/CMakeLists.txt) into the object every
-# executable links, whose bitcode joins every program's module for inlining.
-# The same sources, built for many threads, are a second archive, which
-# links into idris-llvm where compile-time folders call it on worker threads.
+# static archives (`libidris_rt.a`, `libidris_rt_checked.a`, and optional
+# `libidris_rt_tpu.a`) linked directly by pure-Idris `idris-llvm`.
 # Every program links the runtime with no C++ library, so it has its own
 # profile, not the tools'.
 
@@ -419,14 +415,18 @@ set_target_properties(idris_rt_simdutf PROPERTIES CXX_CLANG_TIDY "")
 set_target_properties(idris_rt_ryu PROPERTIES C_CLANG_TIDY "")
 set_target_properties(idris_rt PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
-# idris-llvm reads the runtime's bitcode from here, and the checked
-# runtime's from beside it; the build identifies each archive by its digest
-# (core/CMakeLists.txt). The tools link idris_rt_threads, a target.
+# Optional Google TPU PJRT dynamic loader bridge (`dlopen("libtpu.so")`),
+# kept separate from `idris_rt` so pure CPU executables link zero `dlopen` refs.
+add_library(idris_rt_tpu STATIC Tpu/Pjrt.cpp)
+idris_rt_headers(idris_rt_tpu PUBLIC)
+target_compile_options(idris_rt_tpu PRIVATE -O3 ${IDRIS_LLVM_BASELINE_CPU} -ffp-contract=off -UNDEBUG)
+target_link_libraries(idris_rt_tpu PRIVATE idris_llvm_warnings)
+set_target_properties(idris_rt_tpu PROPERTIES CXX_CLANG_TIDY ""
+	ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+# idris-llvm links these runtime archives directly (no C++ core wrapper).
 set(IDRIS_LLVM_RUNTIME_ARCHIVE "${CMAKE_CURRENT_BINARY_DIR}/libidris_rt.a" PARENT_SCOPE)
 set(IDRIS_LLVM_CHECKED_RUNTIME_ARCHIVE "${CMAKE_CURRENT_BINARY_DIR}/libidris_rt_checked.a" PARENT_SCOPE)
-# Where the runtime's facts are written (codegen-symbols, symbol-prefix,
-# each archive's flags above, thread-local-sections below), for the facts the build
-# writes after the runtime is prepared (core/CMakeLists.txt).
 set(IDRIS_LLVM_RUNTIME_FACTS "${CMAKE_CURRENT_BINARY_DIR}" PARENT_SCOPE)
 
 # The link check. Every member of the archive is linked into one

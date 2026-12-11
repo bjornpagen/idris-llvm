@@ -40,8 +40,6 @@ third_party/* -- the pinned submodules: their parties' trees, untouched
 LICENSE LICENSES/*.txt compiler/checker/LICENSE -- the licence texts themselves
 NOTICE -- the attribution notices, which quote the parties' own
 *.json *.tsv *.svg -- a kind with no comment syntax
-*.mlirbc -- MLIR bytecode, a binary a test reads byte for byte, with no comment syntax
-core/generated.manifest -- the generated files' fingerprints, one `hash path` line each, which the specification's generator writes and checks
 *.patch *.diff -- a patch or a diff, every line of which is applied
 */expected */expected-* */expected.* *.check *.expect *.expected -- what a test compares its output with
 */stdin */input */input-from *.in *.out -- what a test or a benchmark reads, byte for byte
@@ -58,9 +56,9 @@ EOF
 # kind listed that starts with #! is a script, whose comments open with #.
 kinds() {
   cat << 'EOF'
-*.md -- <!-- -->
+*.md *.html -- <!-- -->
 *.idr *.ipkg -- --
-*.c *.cc *.cpp *.h *.hpp *.inc *.td -- //
+*.c *.cc *.cpp *.mm *.h *.hpp *.inc *.td -- //
 *.sh */run *.py *.txt *.yml *.yaml *.toml Makefile */Makefile CMakeLists.txt */CMakeLists.txt .gitignore .editorconfig .clang-tidy -- #
 EOF
 }

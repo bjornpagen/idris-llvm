@@ -176,10 +176,11 @@ check() {
       if [ "$1" = chez ]; then patched chez "$toolchain/chez/provenance.json"; fi
       ;;
     built)
-      for path in "${dev_prefix#"$root"/}/core/idris-llvm" \
-                  "${dev_prefix#"$root"/}/core/idris-llvm-front" \
-                  "${dev_prefix#"$root"/}/core/idris-llvm-opt"; do
-        [ -f "$root/$path" ] || fail "$path is missing; run: make build"
+      for path in "compiler/uop/build/exec/idris-llvm" \
+                  "compiler/front/build/exec/idris-llvm-front" \
+                  "${dev_prefix#"$root"/}/runtime/libidris_rt.a" \
+                  "${dev_prefix#"$root"/}/runtime/libidris_rt_checked.a"; do
+        [ -f "$root/$path" ] || fail "$path is missing; run: make build front"
       done
       ;;
     prefix)

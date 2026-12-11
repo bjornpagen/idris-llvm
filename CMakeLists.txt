@@ -500,6 +500,6 @@ target_link_options(idris_llvm_language_profile INTERFACE
 	"$<$<CONFIG:Release>:${IDRIS_LLVM_TOOL_RELEASE_LINK_FLAGS}>"
 )
 
-# The runtime, then the UOp compiler core and its driver/tests.
+# The freestanding runtime (the only C++ in the repository; the compiler
+# frontend, middle-end, and LLVM/Metal/PTX/TPU emitters are 100% pure Idris 2).
 add_subdirectory(runtime)
-add_subdirectory(core)

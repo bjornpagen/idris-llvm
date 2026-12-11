@@ -20,23 +20,21 @@
 # the compiler has, and the dev build, which the tests run, is not
 # optimized.
 #
-# Each stage compiles a fresh copy of compiler/src, at the one path
+# Each stage compiles a fresh copy of compiler/front/src, at the one path
 # build/self/src, against the same prefix, so that nothing differs between
 # two stages but the frontend, and no TTC one stage wrote is loaded by the
 # next. Stage N keeps, in build/self/stageN/:
-#   idris-llvm-front.mlirbc
-#                        the frontend's module
-#   frontend-timing      the frontend's phases (its --timing)
+#   idris-llvm-front.uirm
+#                        the frontend's canonical 45-op UIRM binary module
 #   frontend-stdout, frontend-stderr
 #   frontend-kib         the frontend's peak memory, in KiB, as peak_memory
 #                        (tools/host.sh) reads it: on macOS its physical
 #                        footprint, on Linux its resident set
 #   frontend-seconds     its wall time, from which later stages' limits are set
 #   ttc/                 build/self/src/build as the frontend left it: the
-#                        TTCs of compiler/src
+#                        TTCs of compiler/front/src
 #   pipeline-stdout, pipeline-stderr
-#                        idris-llvm's; the stderr ends with its phases'
-#                        times (-mlir-timing)
+#                        pure-Idris idris-llvm's LLVM 24 + LTO + lld output
 #   pipeline-kib         idris-llvm's peak memory, in KiB, read the same way
 #   pipeline-seconds     its wall time
 #   idris-llvm-front     the executable
@@ -129,22 +127,15 @@ stage() {
   # there would copy into it, beside what an earlier stage left.
   rm -rf "$out" "$self/src" &&
     mkdir -p "$out" &&
-    cp -R "$root/compiler/src" "$self/src" &&
+    cp -R "$root/compiler/front/src" "$self/src" &&
     rm -rf "$self/src/build" &&
     cd "$self/src" || exit 1
-  # The frontend as the driver runs it on a program: its prefix, a -p for
-  # each package the program reads and its main file. The packages are
-  # compiler/idris-llvm.ipkg's depends and the checker's own (its ipkg's
-  # idris-linear and idris-array), since -p loads the one package it names,
-  # as upstream's does, and only a package build reads an installed
-  # package's ipkg for what that package depends on.
   half frontend "$frontend_limit" "$front" --prefix "$checkout_prefix" \
-    -p idris-llvm-checker -p idris-linear -p idris-array -p idris-llvm-spec -p idris-hash \
-    --timing "$out/frontend-timing" \
-    -o "$out/idris-llvm-front.mlirbc" IdrisLLVM/Frontend/Driver.idr
+    -p idris-llvm-checker -p idris-llvm-uop -p idris-linear -p idris-array \
+    -o "$out/idris-llvm-front.uirm" Front/Main.idr
   cp -R "$self/src/build" "$out/ttc" || exit 1
-  half pipeline "$pipeline_limit" "$self_idris_llvm" --num-threads="$ncpu" -mlir-timing \
-    "$out/idris-llvm-front.mlirbc" -o "$out/idris-llvm-front"
+  half pipeline "$pipeline_limit" "$self_idris_llvm" --stats \
+    "$out/idris-llvm-front.uirm" -o "$out/idris-llvm-front"
 }
 
 n=1
@@ -154,7 +145,7 @@ while [ "$n" -le "$last" ]; do
 done
 
 if [ "$last" -ge 3 ]; then
-  for artifact in idris-llvm-front idris-llvm-front.mlirbc; do
+  for artifact in idris-llvm-front idris-llvm-front.uirm; do
     cmp "$self/stage2/$artifact" "$self/stage3/$artifact" ||
       { echo "error: stage 2 and stage 3 differ in $artifact" >&2; exit 1; }
   done
