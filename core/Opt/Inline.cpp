@@ -31,7 +31,7 @@ FnInlineInfo classifyFn(const FnGraph &fg) {
         (nd.op == Op::Crash && static_cast<CrashCause>(nd.arg.sub2) != CrashCause::PremiseFalse)) leafOk = false;
   }
   const RegionNode &root = fg.regions[fg.root];
-  info.isLeafTiny1Rgn = leafOk && fg.regions.size() == 1u && fg.nodes.size() <= 14u && root.term < fg.nodes.size() &&
+  info.isLeafTiny1Rgn = leafOk && fg.regions.size() == 1u && fg.nodes.size() <= 40u && root.term < fg.nodes.size() &&
                         fg.nodes[root.term].op == Op::Return && fg.nodes[root.term].src.size() == 1u;
   if (leafOk && fg.regions.size() >= 2u && fg.regions.size() <= 4u && fg.nodes.size() <= 32u) {
     info.isLeafTinySwitch = true;
@@ -270,6 +270,113 @@ void inlineSingleUseTailCalls(UIRModule &mod) {
   for (auto &fg : mod.fns) for (auto &nd : fg.nodes)
     if ((nd.op == Op::Call || nd.op == Op::TailCall) && nd.arg.tag == ArgTag::Call)
       if (auto it = newIdx.find(nd.arg.name); it != newIdx.end()) nd.arg.a = it->second;
+}
+
+void inlineNonEscapingMemos(FnGraph &fg) {
+  if (fg.regions.empty() || !normalizeDenseIds(fg)) return;
+  for (bool changed = true; changed;) {
+    changed = false;
+    std::vector<uint8_t> rgnReach(fg.regions.size(), 0u);
+    std::vector<RegionId> rq{fg.root}, cbuf; rgnReach[fg.root] = 1u;
+    for (size_t qi = 0; qi < rq.size(); ++qi) {
+      const auto &rn = fg.regions[rq[qi]]; cbuf.clear();
+      for (UOpId s : rn.stmts) if (s < fg.nodes.size()) collectChildRegions(fg.nodes[s], cbuf);
+      if (rn.term < fg.nodes.size()) collectChildRegions(fg.nodes[rn.term], cbuf);
+      for (RegionId cr : cbuf) if (cr < rgnReach.size() && !rgnReach[cr]) { rgnReach[cr] = 1u; rq.push_back(cr); }
+    }
+    std::vector<uint32_t> uses(fg.nodes.size(), 0u);
+    std::vector<UOpId> lastUser(fg.nodes.size(), kNoUOp);
+    for (const UOpNode &nd : fg.nodes) {
+      if (nd.home >= rgnReach.size() || !rgnReach[nd.home]) continue;
+      for (UOpId s : nd.src) if (s < uses.size()) { ++uses[s]; lastUser[s] = nd.nodeId; }
+    }
+    for (RegionId mR : rq) {
+      for (size_t si = 0; si < fg.regions[mR].stmts.size(); ++si) {
+        const UOpId mId = fg.regions[mR].stmts[si];
+        if (mId >= fg.nodes.size()) continue;
+        const UOpNode &m = fg.nodes[mId];
+        if (m.op != Op::MemoDelay || m.arg.tag != ArgTag::MemoDelay || m.arg.flag) continue;
+        if (uses[mId] != 1u) continue;
+        const UOpId fId = lastUser[mId];
+        if (fId >= fg.nodes.size() || fg.nodes[fId].op != Op::MemoForce ||
+            fg.nodes[fId].src.size() != 1u || fg.nodes[fId].src[0] != mId) continue;
+        const RegionId memoR = m.arg.b, fR = fg.nodes[fId].home;
+        if (memoR >= fg.regions.size() || fR >= fg.regions.size() || memoR == fR || memoR == mR) continue;
+        if (fg.regions[memoR].params.size() != m.src.size()) continue;
+        const auto &fStmts = fg.regions[fR].stmts;
+        auto fIt = std::find(fStmts.begin(), fStmts.end(), fId);
+        if (fIt == fStmts.end()) continue;
+        const size_t fi = static_cast<size_t>(fIt - fStmts.begin());
+        if (fR == mR && fi <= si) continue;
+        // Verify fR is reachable from mR via at-most-once control regions only.
+        bool onceDom = (fR == mR);
+        if (!onceDom) {
+          RegionId cur = fR;
+          for (size_t s = 0; s <= fg.regions.size() && cur < fg.regions.size(); ++s) {
+            if (cur == mR) { onceDom = true; break; }
+            const RegionKind k = fg.regions[cur].kind;
+            if ((k != RegionKind::SwitchArm && k != RegionKind::Join) || !fg.regions[cur].parent) break;
+            cur = *fg.regions[cur].parent;
+          }
+        }
+        if (!onceDom) continue;
+        const auto subRgns = collectSubtreeRegions(fg, memoR);
+        std::vector<uint8_t> inSub(fg.regions.size(), 0u);
+        for (RegionId r : subRgns) inSub[r] = 1u;
+        bool hasTailCall = false;
+        for (const UOpNode &nd : fg.nodes)
+          if (nd.home < inSub.size() && inSub[nd.home] && nd.op == Op::TailCall) { hasTailCall = true; break; }
+        if (hasTailCall) continue;
+        const UOpId fTerm = fg.regions[fR].term, mTerm = fg.regions[memoR].term;
+        const bool isTailForce = (fi + 1u == fStmts.size()) && fTerm < fg.nodes.size() &&
+                                 fg.nodes[fTerm].op == Op::Return && fg.nodes[fTerm].src.size() == 1u &&
+                                 fg.nodes[fTerm].src[0] == fId && uses[fId] == 1u;
+        const bool isSingleRgnMemo = (subRgns.size() == 1u) && mTerm < fg.nodes.size() &&
+                                     fg.nodes[mTerm].op == Op::Return && fg.nodes[mTerm].src.size() == 1u;
+        if (!isTailForce && !isSingleRgnMemo) continue;
+
+        // Substitute memoR params with captured values and move memoR into fR.
+        std::unordered_map<UOpId, UOpId> pSub;
+        std::unordered_set<UOpId> pSet;
+        const std::vector<UOpId> caps = m.src;
+        for (size_t k = 0; k < caps.size(); ++k) {
+          pSub.emplace(fg.regions[memoR].params[k], caps[k]);
+          pSet.insert(fg.regions[memoR].params[k]);
+        }
+        for (UOpNode &nd : fg.nodes) {
+          if (nd.home < inSub.size() && inSub[nd.home]) {
+            for (UOpId &s : nd.src) if (auto it = pSub.find(s); it != pSub.end()) s = it->second;
+            if (nd.home == memoR && !pSet.contains(nd.nodeId)) nd.home = fR;
+          }
+        }
+        for (RegionNode &rn : fg.regions) if (rn.parent && *rn.parent == memoR) rn.parent = fR;
+        const std::vector<UOpId> mStmts = fg.regions[memoR].stmts;
+        auto &dstStmts = fg.regions[fR].stmts;
+        dstStmts.erase(dstStmts.begin() + static_cast<std::ptrdiff_t>(fi));
+        dstStmts.insert(dstStmts.begin() + static_cast<std::ptrdiff_t>(fi), mStmts.begin(), mStmts.end());
+        if (isTailForce) {
+          fg.regions[fR].term = mTerm;
+          killNode(fg, fTerm, fR);
+          killNode(fg, fId, fR);
+        } else {
+          const UOpId retVal = fg.nodes[mTerm].src[0];
+          for (UOpNode &nd : fg.nodes) for (UOpId &s : nd.src) if (s == fId) s = retVal;
+          killNode(fg, mTerm, memoR);
+          killNode(fg, fId, fR);
+        }
+        for (UOpId p : fg.regions[memoR].params) killNode(fg, p, memoR);
+        fg.regions[memoR].params.clear();
+        fg.regions[memoR].stmts.clear();
+        fg.regions[memoR].term = kNoUOp;
+        fg.regions[memoR].parent = std::nullopt;
+        fg.regions[mR].stmts.erase(fg.regions[mR].stmts.begin() + static_cast<std::ptrdiff_t>(si));
+        killNode(fg, mId, mR);
+        changed = true;
+        break;
+      }
+      if (changed) break;
+    }
+  }
 }
 
 } // namespace idr::rw

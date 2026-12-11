@@ -131,6 +131,7 @@ void collectChildRegions(const UOpNode &nd, std::vector<RegionId> &out);
 std::vector<RegionId> collectSubtreeRegions(const FnGraph &fg, RegionId entryR);
 bool normalizeDenseIds(FnGraph &fg);
 void inlineSingleUseTailCalls(UIRModule &mod);
+void inlineNonEscapingMemos(FnGraph &fg);
 void lowerStringWriters(UIRModule &mod);
 uint32_t dceAndCompactFn(FnGraph &fg, const UIRModule *mod, const std::unordered_set<std::string_view> *pureCallees,
                          const ModuleProps *mp = nullptr, const std::unordered_map<std::string_view, uint8_t> *effMap = nullptr);

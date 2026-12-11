@@ -206,6 +206,7 @@ RewriteStats rewriteFn(FnGraph &fg, const UIRModule *mod) {
 
 RewriteStats rewriteModule(UIRModule &mod) {
   inlineSingleUseTailCalls(mod);
+  for (auto &fg : mod.fns) inlineNonEscapingMemos(fg);
   const ModuleEffSummary es = summarizeModuleEffects(mod);
   RewriteStats total;
   for (auto &fg : mod.fns) {
