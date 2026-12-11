@@ -96,6 +96,142 @@ leafAt leaves x
     = do tm <- leafTerm leaves x
          pure (replace {p = Term} (appendNilRightNeutral vs) tm)
 
+-- A syntactic atom whose WHNF and conversion outcome against another such atom
+-- are fixed without running the evaluator: constants, types, nullary data/type
+-- constructors, bound names, non-let locals (at their outer index), closed
+-- natural counts, and non-dotted erasures.
+data ClosedAtom : Type where
+  APrim    : Constant -> ClosedAtom
+  AType    : ClosedAtom
+  ADCon0   : Int -> ClosedAtom
+  ATCon0   : Name -> ClosedAtom
+  ABound   : Name -> ClosedAtom
+  ALocal0  : Nat -> ClosedAtom
+  ANat     : Integer -> ClosedAtom
+  AErased0 : ClosedAtom
+
+tyConAtom : Nat -> Name -> ClosedAtom
+tyConAtom Z n = case knownRoot n of
+  Just KType => AType
+  _ => case isConstantType n of
+         Just c => APrim (PrT c)
+         Nothing => ATCon0 n
+tyConAtom _ n = ATCon0 n
+
+termAtom : Term vars -> Maybe ClosedAtom
+termAtom (PrimVal _ c) = Just (APrim c)
+termAtom (TType _ _) = Just AType
+termAtom (Erased _ Placeholder) = Just AErased0
+termAtom (Erased _ Impossible) = Just AErased0
+termAtom (Ref _ (DataCon t _) _) = Just (ADCon0 t)
+termAtom (Ref _ (TyCon a) n) = Just (tyConAtom a n)
+termAtom (Ref _ Bound n) = Just (ABound n)
+termAtom (Local _ (Just False) idx _) = Just (ALocal0 idx)
+termAtom _ = Nothing
+
+nfAtom : NF vars -> Maybe ClosedAtom
+nfAtom (NPrimVal _ c) = Just (APrim c)
+nfAtom (NType _ _) = Just AType
+nfAtom (NErased _ Placeholder) = Just AErased0
+nfAtom (NErased _ Impossible) = Just AErased0
+nfAtom (NDCon _ _ t _ []) = Just (ADCon0 t)
+nfAtom (NTCon _ n _ []) = Just (ATCon0 n)
+nfAtom (NApp _ (NRef BoundName n) []) = Just (ABound n)
+nfAtom (NApp _ (NLocal (Just False) idx _) []) = Just (ALocal0 idx)
+nfAtom _ = Nothing
+
+closureAtom : Closure free -> Maybe ClosedAtom
+closureAtom (MkNatClosure _ i) = Just (ANat i)
+closureAtom (MkSharedClosure _ val) = closureAtom val
+closureAtom (MkClosure o _ locs _ tm) = case tm of
+  PrimVal _ c => Just (APrim c)
+  TType _ _ => Just AType
+  Erased _ Placeholder => Just AErased0
+  Erased _ Impossible => Just AErased0
+  Ref _ (DataCon t _) _ => Just (ADCon0 t)
+  Ref _ (TyCon a) n => Just (tyConAtom a n)
+  Ref _ Bound n => Just (ABound n)
+  Local _ (Just False) idx _ => case locs of
+    EmptyL => case o of
+      Whole => Just (ALocal0 idx)
+      Tail shift _ => Just (ALocal0 (size shift + idx))
+      Leaf => Nothing
+    _ => Nothing
+  _ => Nothing
+closureAtom (MkNFClosure _ _ nf) = nfAtom nf
+closureAtom (MkReadClosure _ _ _ nf) = nfAtom nf
+
+compareAtom : ClosedAtom -> ClosedAtom -> Maybe Bool
+compareAtom AErased0 _ = Just True
+compareAtom _ AErased0 = Just True
+compareAtom (APrim c) (APrim c') = Just (identicalConstants c c')
+compareAtom AType AType = Just True
+compareAtom (ADCon0 t) (ADCon0 t') = Just (t == t')
+compareAtom (ANat a) (ANat b) = Just (a == b)
+compareAtom (ADCon0 _) (ANat _) = Nothing
+compareAtom (ANat _) (ADCon0 _) = Nothing
+compareAtom (ATCon0 n) (ATCon0 n') = Just (n == n')
+compareAtom (ALocal0 i) (ALocal0 j) = Just (i == j)
+compareAtom (ABound n) (ABound n') = if n == n' then Just True else Nothing
+compareAtom _ _ = Just False
+
+fastConvClosures : Closure free -> Closure free -> Maybe Bool
+fastConvClosures x y = do
+  ax <- closureAtom x
+  ay <- closureAtom y
+  compareAtom ax ay
+
+data SpineCheck : Type -> Type where
+  SpineNeq     : SpineCheck a
+  SpineEq      : SpineCheck a
+  SpineSingle  : a -> a -> SpineCheck a
+  SpinePending : List a -> List a -> SpineCheck a
+
+sameLength : List a -> List b -> Bool
+sameLength [] [] = True
+sameLength (_ :: xs) (_ :: ys) = sameLength xs ys
+sameLength _ _ = False
+
+checkSpine : List (Closure vars) -> List (Closure vars) -> SpineCheck (Closure vars)
+checkSpine [] [] = SpineEq
+checkSpine [x] [y] = case fastConvClosures x y of
+  Just True => SpineEq
+  Just False => SpineNeq
+  Nothing => SpineSingle x y
+checkSpine xs ys = go xs ys
+  where
+    go : List (Closure vars) -> List (Closure vars) -> SpineCheck (Closure vars)
+    go [] [] = SpineEq
+    go (x :: xs) (y :: ys) = case fastConvClosures x y of
+      Just False => SpineNeq
+      Just True => go xs ys
+      Nothing => case go xs ys of
+        SpineNeq => SpineNeq
+        SpineEq => SpineSingle x y
+        SpineSingle x' y' => SpinePending (x :: [x']) (y :: [y'])
+        SpinePending rx ry => SpinePending (x :: rx) (y :: ry)
+    go _ _ = SpineNeq
+
+checkSpineFC : List (FC, Closure vars) -> List (FC, Closure vars) -> SpineCheck (Closure vars)
+checkSpineFC [] [] = SpineEq
+checkSpineFC [(_, x)] [(_, y)] = case fastConvClosures x y of
+  Just True => SpineEq
+  Just False => SpineNeq
+  Nothing => SpineSingle x y
+checkSpineFC xs ys = go xs ys
+  where
+    go : List (FC, Closure vars) -> List (FC, Closure vars) -> SpineCheck (Closure vars)
+    go [] [] = SpineEq
+    go ((_, x) :: xs) ((_, y) :: ys) = case fastConvClosures x y of
+      Just False => SpineNeq
+      Just True => go xs ys
+      Nothing => case go xs ys of
+        SpineNeq => SpineNeq
+        SpineEq => SpineSingle x y
+        SpineSingle x' y' => SpinePending (x :: [x']) (y :: [y'])
+        SpinePending rx ry => SpinePending (x :: rx) (y :: ry)
+    go _ _ = SpineNeq
+
 mutual
   allConvNF : {auto c : Ref Ctxt Defs} ->
               {vars : _} ->
@@ -117,21 +253,22 @@ mutual
   quickConv (x :: xs) (y :: ys) = quickConvArg x y && quickConv xs ys
     where
       quickConvHead : NHead vars -> NHead vars -> Bool
-      quickConvHead (NLocal {}) (NLocal {}) = True
+      quickConvHead (NLocal _ idx _) (NLocal _ idx' _) = idx == idx'
       quickConvHead (NRef _ n) (NRef _ n') = n == n'
-      quickConvHead (NMeta n _ _) (NMeta n' _ _) = n == n'
+      quickConvHead (NMeta _ i _) (NMeta _ i' _) = i == i'
       quickConvHead _ _ = False
 
       quickConvArg : NF vars -> NF vars -> Bool
       quickConvArg (NBind {}) _ = True -- let's not worry about eta here...
       quickConvArg _ (NBind {}) = True
       quickConvArg (NApp _ h _) (NApp _ h' _) = quickConvHead h h'
-      quickConvArg (NDCon _ _ t _ _) (NDCon _ _ t' _ _) = t == t'
-      quickConvArg (NTCon _ n _ _) (NTCon _ n' _ _) = n == n'
+      quickConvArg (NDCon _ _ t _ xs) (NDCon _ _ t' _ ys) = t == t' && sameLength xs ys
+      quickConvArg (NTCon _ n _ xs) (NTCon _ n' _ ys) = n == n' && sameLength xs ys
       quickConvArg (NAs _ _ _ t) (NAs _ _ _ t') = quickConvArg t t'
-      quickConvArg (NDelayed _ _ t) (NDelayed _ _ t') = quickConvArg t t'
-      quickConvArg (NDelay {}) (NDelay {}) = True
-      quickConvArg (NForce _ _ t _) (NForce _ _ t' _) = quickConvArg t t'
+      quickConvArg (NDelayed _ r t) (NDelayed _ r' t') = compatible r r' && quickConvArg t t'
+      quickConvArg (NDelay _ d _ _) (NDelay _ d' _ _) = compatible d.reason d'.reason
+      quickConvArg (NForce _ r t xs) (NForce _ r' t' ys) =
+        compatible r r' && sameLength xs ys && quickConvArg t t'
       quickConvArg (NPrimVal _ c) (NPrimVal _ c') = identicalConstants c c'
       quickConvArg (NType {}) (NType {}) = True
       quickConvArg (NErased {}) _ = True
@@ -139,20 +276,31 @@ mutual
       quickConvArg _ _ = False
   quickConv _ _ = False
 
-  allConv : {auto c : Ref Ctxt Defs} ->
-            {vars : _} ->
-            Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
-            List (Closure vars) -> List (Closure vars) -> Core Bool
-  -- Two closed naturals held as their counts are one where their counts
-  -- are, compared without a constructor's walk.
-  allConv q i defs env (MkNatClosure _ a :: xs) (MkNatClosure _ b :: ys)
-      = if a == b then allConv q i defs env xs ys else pure False
-  allConv q i defs env xs ys
+  runSpineCheck : {auto c : Ref Ctxt Defs} ->
+                  {vars : _} ->
+                  Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
+                  SpineCheck (Closure vars) -> Core Bool
+  runSpineCheck _ _ _ _ SpineNeq = pure False
+  runSpineCheck _ _ _ _ SpineEq = pure True
+  runSpineCheck q i defs env (SpineSingle x y) = convGen q i defs env x y
+  runSpineCheck q i defs env (SpinePending xs ys)
       = do xsnf <- traverse (evalClosure defs) xs
            ysnf <- traverse (evalClosure defs) ys
            if quickConv xsnf ysnf
               then allConvNF q i defs env xsnf ysnf
               else pure False
+
+  allConv : {auto c : Ref Ctxt Defs} ->
+            {vars : _} ->
+            Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
+            List (Closure vars) -> List (Closure vars) -> Core Bool
+  allConv q i defs env xs ys = runSpineCheck q i defs env (checkSpine xs ys)
+
+  allConvFC : {auto c : Ref Ctxt Defs} ->
+              {vars : _} ->
+              Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
+              List (FC, Closure vars) -> List (FC, Closure vars) -> Core Bool
+  allConvFC q i defs env xs ys = runSpineCheck q i defs env (checkSpineFC xs ys)
 
   -- If the case trees match in structure, get the list of variables which
   -- have to match in the call. The trees are walked as they are held: a
@@ -391,36 +539,39 @@ mutual
                                 (Local fc Nothing _ First)))
              convGen q i defs env etax tmy
 
+    convGen q inf defs env (NApp fc val []) (NApp _ val' [])
+        = if !(chkConvHead q inf defs env val val')
+             then pure True
+             else chkConvCaseBlock fc q inf defs env val [] val' []
     convGen q inf defs env (NApp fc val args) (NApp _ val' args')
         = if !(chkConvHead q inf defs env val val')
-             then do i <- getInfPos val
-                     allConv q inf defs env (drop i args1) (drop i args2)
-             else chkConvCaseBlock fc q inf defs env val args1 val' args2
+             then case inf of
+                       ComparesInferrable => allConvFC q inf defs env args args'
+                       SkipsInferrable =>
+                         do i <- getInfPos val
+                            if NatSet.isEmpty i
+                               then allConvFC q inf defs env args args'
+                               else allConvFC q inf defs env (drop i args) (drop i args')
+             else chkConvCaseBlock fc q inf defs env val (map snd args) val' (map snd args')
         where
           getInfPos : NHead vars -> Core NatSet
           getInfPos (NRef _ n)
-              = case inf of
-                     SkipsInferrable =>
-                       do Just gdef <- lookupCtxtExact n (gamma defs)
-                               | _ => pure NatSet.empty
-                          pure (inferrable gdef)
-                     ComparesInferrable => pure NatSet.empty
+              = do Just gdef <- lookupCtxtExact n (gamma defs)
+                        | _ => pure NatSet.empty
+                   pure (inferrable gdef)
           getInfPos _ = pure NatSet.empty
 
-          -- Discard file context information irrelevant for conversion checking
-          args1 : List (Closure vars)
-          args1 = map snd args
-
-          args2 : List (Closure vars)
-          args2 = map snd args'
-
+    convGen q i defs env (NDCon _ nm tag _ []) (NDCon _ nm' tag' _ [])
+        = pure (tag == tag')
     convGen q i defs env (NDCon _ nm tag _ args) (NDCon _ nm' tag' _ args')
         = if tag == tag'
-             then allConv q i defs env (map snd args) (map snd args')
+             then allConvFC q i defs env args args'
              else pure False
+    convGen q i defs env (NTCon _ nm _ []) (NTCon _ nm' _ [])
+        = pure (nm == nm')
     convGen q i defs env (NTCon _ nm _ args) (NTCon _ nm' _ args')
         = if nm == nm'
-             then allConv q i defs env (map snd args) (map snd args')
+             then allConvFC q i defs env args args'
              else pure False
     convGen q i defs env (NAs _ _ _ tm) (NAs _ _ _ tm')
         = convGen q i defs env tm tm'
@@ -443,7 +594,7 @@ mutual
     convGen q i defs env (NForce _ r arg args) (NForce _ r' arg' args')
         = if compatible r r'
              then if !(convGen q i defs env arg arg')
-                     then allConv q i defs env (map snd args) (map snd args')
+                     then allConvFC q i defs env args args'
                      else pure False
              else pure False
 
@@ -461,10 +612,16 @@ mutual
   export
   Convert Term where
     convGen q i defs env x y
-        = convGen q i defs env !(nf defs env x) !(nf defs env y)
+        = case (termAtom x, termAtom y) of
+               (Just ax, Just ay) =>
+                 case compareAtom ax ay of
+                      Just res => pure res
+                      Nothing => convGen q i defs env !(nf defs env x) !(nf defs env y)
+               _ => convGen q i defs env !(nf defs env x) !(nf defs env y)
 
   export
   Convert Closure where
-    convGen q i defs env (MkNatClosure _ a) (MkNatClosure _ b) = pure (a == b)
     convGen q i defs env x y
-        = convGen q i defs env !(evalClosure defs x) !(evalClosure defs y)
+        = case fastConvClosures x y of
+               Just res => pure res
+               Nothing => convGen q i defs env !(evalClosure defs x) !(evalClosure defs y)
