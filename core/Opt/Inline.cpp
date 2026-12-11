@@ -837,7 +837,7 @@ void inlineSingleUseTailCalls(UIRModule &mod) {
   struct SpecHash { size_t operator()(const SpecKey &k) const noexcept { return (k.fnIdx * 1315423911u) ^ (size_t{k.paramIdx} << 24) ^ (size_t{k.sumId} << 12) ^ k.ctorId; } };
   std::unordered_map<SpecKey, std::pair<size_t, std::string>, SpecHash> specCache;
   uint32_t totalSpecs = 0u;
-  for (uint32_t round = 0; round < 5u && totalSpecs < 128u; ++round) {
+  for (uint32_t round = 0; round < 8u && totalSpecs < 128u; ++round) {
     rebuildIndex(); const size_t base = mod.fns.size(); std::vector<FnGraph> newSpecs; bool anyRewritten = false;
     for (size_t callerIdx = 0; callerIdx < base; ++callerIdx) {
       if (dead[callerIdx]) continue;
@@ -875,15 +875,20 @@ void inlineSingleUseTailCalls(UIRModule &mod) {
                   if (nd.arg.b == cid && nd.arg.c < flds.size()) useful = true;
                   continue;
                 }
-                if (isCallNode(nd) && std::count(nd.src.begin(), nd.src.end(), pk) == 1)
-                  if (auto ti = fnByName.find(nd.arg.name); ti != fnByName.end() && !dead[ti->second] && info[ti->second].switchParamIdx >= 0) {
-                    const uint32_t tsw = static_cast<uint32_t>(info[ti->second].switchParamIdx);
-                    if (tsw < nd.src.size() && nd.src[tsw] == pk) {
-                      if (flds.empty()) { useful = true; continue; }
-                      const FnGraph &tcal = mod.fns[ti->second]; std::unordered_map<UOpId, UOpId> fs; std::vector<UOpId> dummy(flds.size(), 0u);
-                      if (canPeelArm(tcal, switchArmFor(tcal.nodes[tcal.regions[tcal.root].term], static_cast<int64_t>(cid)), tsw, sid, cid, dummy, nd.op == Op::Call, fs, true) && ++tgtCnt[ti->second] <= 8u) { useful = true; continue; }
+                if (isCallNode(nd) && std::count(nd.src.begin(), nd.src.end(), pk) == 1) {
+                  if (auto ti = fnByName.find(nd.arg.name); ti != fnByName.end() && !dead[ti->second]) {
+                    if (info[ti->second].switchParamIdx >= 0) {
+                      const uint32_t tsw = static_cast<uint32_t>(info[ti->second].switchParamIdx);
+                      if (tsw < nd.src.size() && nd.src[tsw] == pk) {
+                        if (flds.empty()) { useful = true; continue; }
+                        const FnGraph &tcal = mod.fns[ti->second]; std::unordered_map<UOpId, UOpId> fs; std::vector<UOpId> dummy(flds.size(), 0u);
+                        if (canPeelArm(tcal, switchArmFor(tcal.nodes[tcal.regions[tcal.root].term], static_cast<int64_t>(cid)), tsw, sid, cid, dummy, nd.op == Op::Call, fs, true) && ++tgtCnt[ti->second] <= 8u) { useful = true; continue; }
+                      }
+                    } else if (!hasSelf && mod.fns[ti->second].nodes.size() <= 144u && mod.fns[ti->second].regions.size() <= 16u && !info[ti->second].hasSingleUseBlock) {
+                      useful = true; continue;
                     }
                   }
+                }
                 if (!flds.empty()) { ok = false; break; }
               }
               if (!ok || !useful || (!hasSelf && cal.nodes.size() > 128u)) continue;
@@ -901,6 +906,7 @@ void inlineSingleUseTailCalls(UIRModule &mod) {
       }
     }
     if (!anyRewritten && newSpecs.empty()) break;
+    if (anyRewritten) for (size_t i = 0; i < base; ++i) if (!dead[i]) dceAndCompactFn(mod.fns[i], nullptr, nullptr);
     if (!newSpecs.empty()) { anyAdded = true; for (auto &ns : newSpecs) mod.fns.push_back(std::move(ns)); }
     rebuildIndex(); runInlinePeel();
   }
