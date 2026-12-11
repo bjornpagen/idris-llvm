@@ -53,7 +53,7 @@ showArg (ArgCon sid cid hmask) =
 showArg (ArgField sid cid idx) = " sum#" ++ show sid ++ ".c" ++ show cid ++ "." ++ show idx
 showArg (ArgLambda cid r) = " clos#" ++ show cid ++ " r" ++ show r
 showArg (ArgMemoDelay caf r) = (if caf then " caf r" else " r") ++ show r
-showArg (ArgMemoForce m) = " ." ++ memoModeName m
+showArg (ArgMemoForce m l) = " ." ++ memoModeName m ++ "@" ++ show l
 showArg (ArgArrayBuild rk r) = " rank=" ++ show rk ++ " r" ++ show r
 showArg (ArgArrayView rk) = " rank=" ++ show rk
 showArg (ArgRange ax r) = " ." ++ axisKindName ax ++ " r" ++ show r

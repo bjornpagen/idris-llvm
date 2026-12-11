@@ -268,9 +268,9 @@ badPerceusDupLinearTok =
 blackholeMemoFn : FnGraph
 blackholeMemoFn =
   let m0 = MkUOpNode 0 OpMemoDelay 0 (TMemo (TInt W64 Signed)) 0 [] (ArgMemoDelay True 1)
-      f0 = MkUOpNode 1 OpMemoForce 0 (TInt W64 Signed) 0 [0] (ArgMemoForce MemoShared)
+      f0 = MkUOpNode 1 OpMemoForce 0 (TInt W64 Signed) 0 [0] (ArgMemoForce MemoShared (MkLoc "test" 1 1))
       t0 = MkUOpNode 2 OpReturn 0 TUnit 0 [1] ArgNone
-      f1 = MkUOpNode 3 OpMemoForce 0 (TInt W64 Signed) 1 [0] (ArgMemoForce MemoShared)
+      f1 = MkUOpNode 3 OpMemoForce 0 (TInt W64 Signed) 1 [0] (ArgMemoForce MemoShared (MkLoc "test" 1 2))
       t1 = MkUOpNode 4 OpReturn 0 TUnit 1 [3] ArgNone
       r0 = MkRegionNode 0 Nothing RgnFnBody [] [0, 1] 2
       r1 = MkRegionNode 1 (Just 0) RgnMemo [] [3] 4

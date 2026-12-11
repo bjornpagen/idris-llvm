@@ -1251,7 +1251,7 @@ mutual
               _ => Left (OutFault (FaultTypeError "memo_delay missing arg") h)
           OpMemoForce =>
             case nd.arg of
-              ArgMemoForce mode =>
+              ArgMemoForce mode _ =>
                 case demandVals nodeBound fg nd.src env h of
                   Left f => Left (OutFault f h)
                   Right ([VMemo a], env1) =>

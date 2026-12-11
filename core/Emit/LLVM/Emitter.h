@@ -265,7 +265,7 @@ private:
   llvm::Function *ensureMemoUntrackFn();
   void emitClearLiveMemos(llvm::Function *relFn);
   Result<llvm::Value *> emitMemoDelay(FnState &fs, const UOpNode &nd, llvm::ArrayRef<llvm::Value *> caps);
-  Result<llvm::Value *> emitMemoForce(const UOpNode &nd, llvm::Value *thunk);
+  Result<llvm::Value *> emitMemoForce(FnState &fs, const UOpNode &nd, llvm::Value *thunk);
   llvm::Value *emitStrConcat(llvm::ArrayRef<llvm::Value *> parts);
   llvm::Value *emitStrWrite(FnState &fs, const UOpNode &nd, llvm::ArrayRef<llvm::Value *> srcs);
   Result<llvm::Value *> emitExtCall(const UOpNode &nd, llvm::ArrayRef<llvm::Value *> srcs);

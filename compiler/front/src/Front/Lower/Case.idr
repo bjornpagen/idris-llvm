@@ -161,10 +161,11 @@ mutual
   lowerRuntimeCase cb fc trusted leaf lenv mScrutIdx scrutUid scrutTy mShell scrutTyTerm alts tgt b0 =
     case alts of
       [DefaultCase sc]   => lowerTree cb fc trusted leaf lenv sc tgt b0
-      [DelayCase _ _ sc] =>
+      [DelayCase _ _ sc] => do
+        st <- get LSt
         let elemTy = case scrutTy of TMemo el => el; other => other
-            (fUid, b1) = emitMemoForceStmt MemoShared elemTy scrutUid b0
-        in lowerTree cb fc trusted leaf (LCons VErased (LCons (vRt fUid elemTy) lenv)) sc tgt b1
+            (fUid, b1) = emitMemoForceStmt MemoShared (crashLoc st fc) elemTy scrutUid b0
+        lowerTree cb fc trusted leaf (LCons VErased (LCons (vRt fUid elemTy) lenv)) sc tgt b1
       (ConCase cn _ cargs sc :: _) => do
         fullC <- toFullNames cn
         case show fullC of

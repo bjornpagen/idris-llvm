@@ -103,7 +103,7 @@ struct ArgPayload {
   static ArgPayload makeField(uint32_t sumId, uint32_t ctorId, uint32_t fieldIdx);
   static ArgPayload makeLambda(uint32_t closId, RegionId bodyRgn);
   static ArgPayload makeMemoDelay(bool isCaf, RegionId bodyRgn);
-  static ArgPayload makeMemoForce(MemoMode m);
+  static ArgPayload makeMemoForce(MemoMode m, Loc loc = {});
   static ArgPayload makeArrayBuild(uint32_t rank, RegionId bodyRgn);
   static ArgPayload makeArrayView(uint32_t rank);
   static ArgPayload makeRange(AxisKind ax, RegionId bodyRgn);

@@ -112,16 +112,18 @@ mutual
     lowerFuncApp cb fc rfc fn args lenv expTy b0
   lowerApp cb fc lenv (As _ _ _ pat) args expTy b0        = lowerApp cb fc lenv pat args expTy b0
   lowerApp cb fc lenv (Erased _ (Dotted t)) args expTy b0 = lowerApp cb fc lenv t args expTy b0
-  lowerApp cb fc lenv (TForce _ _ inner) args expTy b0 =
-    let fallback = bindL (lowerExpr cb fc lenv (TForce fc LLazy inner) expTy b0) $ \(fnUid, b1) =>
+  lowerApp cb fc lenv (TForce tfc _ inner) args expTy b0 =
+    let useFc = if tfc == EmptyFC then fc else tfc
+        fallback = bindL (lowerExpr cb useFc lenv (TForce tfc LLazy inner) expTy b0) $ \(fnUid, b1) =>
                      applyClosureArgs cb fc lenv fnUid (fromMaybe expTy (tyOfNode b1 fnUid)) Nothing args b1 in
     case inner of
       Local _ _ idx p => case lookupLocal idx lenv p of
-        VStatic sTm => lowerApp cb fc lenv (TForce fc LLazy (weakenClosed lenv sTm)) args expTy b0
+        VStatic sTm => lowerApp cb fc lenv (TForce tfc LLazy (weakenClosed lenv sTm)) args expTy b0
         v => case rtValOf v of
-          Just (uid, TMemo innerTy) =>
-            let (fUid, b1) = emitMemoForceStmt MemoShared innerTy uid b0
-            in applyClosureArgs cb fc lenv fUid innerTy Nothing args b1
+          Just (uid, TMemo innerTy) => do
+            st <- get LSt
+            let (fUid, b1) = emitMemoForceStmt MemoShared (crashLoc st useFc) innerTy uid b0
+            applyClosureArgs cb fc lenv fUid innerTy Nothing args b1
           _ => fallback
       _ => fallback
   lowerApp cb fc lenv head [] expTy b0 = lowerExpr cb fc lenv head expTy b0
@@ -158,10 +160,12 @@ mutual
   lowerExpr cb fc lenv (Bind _ x (Let _ rig v t) sc) e b   = lowerLet cb fc lenv x rig v t sc e b
   lowerExpr cb fc lenv (Bind _ x (PLet _ rig v t) sc) e b  = lowerLet cb fc lenv x rig v t sc e b
   lowerExpr cb fc lenv (TDelay _ _ tyTm argTm) expTy b0    = lowerMemoDelay cb fc lenv tyTm argTm expTy b0
-  lowerExpr cb fc lenv (TForce _ _ inner) expTy b0 =
-    bindL (lowerExpr cb fc lenv inner (TMemo expTy) b0) $ \(tUid, b1) =>
+  lowerExpr cb fc lenv (TForce tfc _ inner) expTy b0 =
+    let useFc = if tfc == EmptyFC then fc else tfc in
+    bindL (lowerExpr cb fc lenv inner (TMemo expTy) b0) $ \(tUid, b1) => do
+      st <- get LSt
       let resTy = case tyOfNode b1 tUid of Just (TMemo innerTy) => innerTy; _ => expTy
-      in ok (emitMemoForceStmt MemoShared resTy tUid b1)
+      ok (emitMemoForceStmt MemoShared (crashLoc st useFc) resTy tUid b1)
   lowerExpr cb fc lenv (As _ _ _ pat) expTy b0             = lowerExpr cb fc lenv pat expTy b0
   lowerExpr cb fc lenv (Erased _ (Dotted t)) expTy b0      = lowerExpr cb fc lenv t expTy b0
   lowerExpr _ _ _ (Erased _ Placeholder) _ b0              = ok (emitConst CUnit b0)

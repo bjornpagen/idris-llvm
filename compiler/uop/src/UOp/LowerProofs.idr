@@ -612,12 +612,12 @@ mutual
           in stepComp (stepComp sWrap s4) s5
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SMemoForce mode a thunk k) st inv
-      with (allocNode OpMemoForce 0 a r [lookupVar vEnv thunk] (ArgMemoForce mode) (barrierScopes st)) proof eqA
+      with (allocNode OpMemoForce 0 a r [lookupVar vEnv thunk] (ArgMemoForce mode (MkLoc "" 0 0)) (barrierScopes st)) proof eqA
     _ | (u, st1) =
       let sb = stepBarrier st inv
           s1 : StepPost ph (barrierScopes st) st1
           s1 = rewrite sym (pairSnd eqA) in
-               stepAllocNode OpMemoForce 0 a r [lookupVar vEnv thunk] (ArgMemoForce mode) (barrierScopes st)
+               stepAllocNode OpMemoForce 0 a r [lookupVar vEnv thunk] (ArgMemoForce mode (MkLoc "" 0 0)) (barrierScopes st)
                  (allPhasesAllowed ph OpMemoForce Refl Refl) () sb.inv1
       in stepComp (stepComp sb s1) (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
 

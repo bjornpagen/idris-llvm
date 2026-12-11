@@ -200,7 +200,7 @@ ArgPayload ArgPayload::makeCon(uint32_t sid, uint32_t cid, uint64_t hm) { return
 ArgPayload ArgPayload::makeField(uint32_t sid, uint32_t cid, uint32_t fi) { return makeArg(ArgTag::Field, sid, cid, fi); }
 ArgPayload ArgPayload::makeLambda(uint32_t cid, RegionId r) { return makeArg(ArgTag::Lambda, cid, r); }
 ArgPayload ArgPayload::makeMemoDelay(bool caf, RegionId r) { ArgPayload p = makeArg(ArgTag::MemoDelay, 0, r); p.flag = caf; return p; }
-ArgPayload ArgPayload::makeMemoForce(MemoMode m) { return makeArg(ArgTag::MemoForce, 0, 0, 0, static_cast<uint8_t>(m)); }
+ArgPayload ArgPayload::makeMemoForce(MemoMode m, Loc loc) { ArgPayload p = makeArg(ArgTag::MemoForce, 0, 0, 0, static_cast<uint8_t>(m)); p.loc = std::move(loc); return p; }
 ArgPayload ArgPayload::makeArrayBuild(uint32_t rk, RegionId r) { return makeArg(ArgTag::ArrayBuild, rk, r); }
 ArgPayload ArgPayload::makeArrayView(uint32_t rk) { return makeArg(ArgTag::ArrayView, rk); }
 ArgPayload ArgPayload::makeRange(AxisKind ax, RegionId r) { return makeArg(ArgTag::Range, 0, r, 0, static_cast<uint8_t>(ax)); }

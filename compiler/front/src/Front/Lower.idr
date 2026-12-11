@@ -63,9 +63,10 @@ bindPmArgs (_ :: ns) (PRuntime t _ _ (Just sh) :: ps) (u :: us) = LCons (VRefine
 bindPmArgs (_ :: ns) (PRuntime t _ m Nothing :: ps) (u :: us) = LCons (VRuntime u t m) (bindPmArgs ns ps us)
 bindPmArgs (_ :: ns) _ us = LCons VErased (bindPmArgs ns [] us)
 
-isCrashCapableLib : String -> GlobalDef -> Bool
-isCrashCapableLib modStr gdef =
+isCrashCapableLib : Name -> String -> GlobalDef -> Bool
+isCrashCapableLib fullN modStr gdef =
   not (isTrustedTotal gdef)
+  || show fullN == "Builtin.force"
   || elem modStr ["Prelude.Num", "Data.Buffer", "Array.Core", "Array.LArray",
                   "Data.Vect", "Control.Monad.Identity", "Prelude.Uninhabited"]
 
@@ -233,7 +234,7 @@ mutual
     let fnInUser  = isUserFC st.userMods gdef.location
         modStr    = nameModuleString fullN
         effUserFc = if fnInUser then Nothing else if isUserFC st.userMods fc then Just fc else st.userCallFc
-        locKey    = case (not fnInUser && isCrashCapableLib modStr gdef, effUserFc) of
+        locKey    = case (not fnInUser && isCrashCapableLib fullN modStr gdef, effUserFc) of
                       (True, Just ufc) => "@" ++ show (fcToLoc ufc)
                       _                => ""
         key       = canonicalNameKey fullN ++ "[" ++ joinBy ";" (map showStaticArgKey normStatics) ++ "]" ++ locKey

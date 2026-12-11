@@ -47,7 +47,7 @@ data ArgPayload : Type where
   ArgField       : (sumId : Nat) -> (ctorId : Nat) -> (fieldIdx : Nat) -> ArgPayload
   ArgLambda      : Nat -> RegionId -> ArgPayload
   ArgMemoDelay   : Bool -> RegionId -> ArgPayload
-  ArgMemoForce   : MemoMode -> ArgPayload
+  ArgMemoForce   : MemoMode -> Loc -> ArgPayload
   ArgArrayBuild  : Nat -> RegionId -> ArgPayload
   ArgArrayView   : Nat -> ArgPayload
   ArgRange       : AxisKind -> RegionId -> ArgPayload
@@ -81,7 +81,7 @@ eqArgPayload (ArgCon s1 c1 m1) (ArgCon s2 c2 m2) = s1 == s2 && c1 == c2 && m1 ==
 eqArgPayload (ArgField s1 c1 f1) (ArgField s2 c2 f2) = s1 == s2 && c1 == c2 && f1 == f2
 eqArgPayload (ArgLambda c1 r1) (ArgLambda c2 r2) = c1 == c2 && r1 == r2
 eqArgPayload (ArgMemoDelay f1 r1) (ArgMemoDelay f2 r2) = f1 == f2 && r1 == r2
-eqArgPayload (ArgMemoForce a) (ArgMemoForce b) = a == b
+eqArgPayload (ArgMemoForce a l1) (ArgMemoForce b l2) = a == b && l1 == l2
 eqArgPayload (ArgArrayBuild k1 r1) (ArgArrayBuild k2 r2) = k1 == k2 && r1 == r2
 eqArgPayload (ArgArrayView a) (ArgArrayView b) = a == b
 eqArgPayload (ArgRange a1 r1) (ArgRange a2 r2) = a1 == a2 && r1 == r2
@@ -481,7 +481,7 @@ mutual
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SMemoForce mode a thunk k) st =
     let ut = lookupVar vEnv thunk
-        (u, st1) = allocNode OpMemoForce 0 a r [ut] (ArgMemoForce mode) (barrierScopes st)
+        (u, st1) = allocNode OpMemoForce 0 a r [ut] (ArgMemoForce mode (MkLoc "" 0 0)) (barrierScopes st)
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SArrayBuild rank elemTy exts body k) st =
@@ -1009,7 +1009,7 @@ verifyFn ph tenv sigs fg = do
             (TClosure _ :: _) => Right ()
             _ => Left (ErrTypeMismatch nd.nodeId "apply expects closure")
         (OpMemoDelay, ArgMemoDelay _ memoR) => checkChild nd.home RgnMemo memoR
-        (OpMemoForce, ArgMemoForce _) =>
+        (OpMemoForce, ArgMemoForce _ _) =>
           case tys of
             [TMemo a] => if nd.ty == a then Right ()
                          else Left (ErrTypeMismatch nd.nodeId "memo_force return mismatch")
@@ -1463,7 +1463,7 @@ verifyPerceus ph sigs fg =
                 Right (addOwn uid st1)
               OpMemoForce =>
                 case (nd.arg, nd.src) of
-                  (ArgMemoForce MemoConsume, [m]) => do
+                  (ArgMemoForce MemoConsume _, [m]) => do
                     st1 <- consumeOwn fg m st
                     Right (if isManagedTy nd.ty then addOwn uid st1 else st1)
                   _ => Right (if isManagedTy nd.ty then addOwn uid st else st)

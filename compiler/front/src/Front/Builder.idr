@@ -236,8 +236,8 @@ emitMemoDelayStmt : Ty -> Bool -> RegionId -> List UOpId -> FnBuilder -> (UOpId,
 emitMemoDelayStmt resTy isCaf memoR caps = emitStmt OpMemoDelay (TMemo resTy) caps (ArgMemoDelay isCaf memoR)
 
 public export
-emitMemoForceStmt : MemoMode -> Ty -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitMemoForceStmt mode resTy thunk = emitStmt OpMemoForce resTy [thunk] (ArgMemoForce mode)
+emitMemoForceStmt : MemoMode -> Loc -> Ty -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
+emitMemoForceStmt mode loc resTy thunk = emitStmt OpMemoForce resTy [thunk] (ArgMemoForce mode loc)
 
 public export
 data LowerTarget = TargetReturn Ty | TargetSubReturn Ty | TargetJoin RegionId Ty

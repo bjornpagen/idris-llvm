@@ -56,7 +56,7 @@ void printArg(std::ostringstream &os, const ArgPayload &a) {
   case ArgTag::Field: os << " sum#" << a.a << "." << a.b << "[" << a.c << "]"; break;
   case ArgTag::Lambda: os << " clos#" << a.a << " r" << a.b; break;
   case ArgTag::MemoDelay: os << (a.flag ? " caf" : "") << " r" << a.b; break;
-  case ArgTag::MemoForce: os << "." << memoModeName(static_cast<MemoMode>(a.sub)); break;
+  case ArgTag::MemoForce: os << "." << memoModeName(static_cast<MemoMode>(a.sub)); if (!a.loc.file.empty()) os << " @" << a.loc.file << ":" << a.loc.line << ":" << a.loc.col; break;
   case ArgTag::ArrayBuild: os << " rank=" << a.a << " r" << a.b; break;
   case ArgTag::ArrayView: os << " rank=" << a.a; break;
   case ArgTag::Range: os << "." << axisKindName(static_cast<AxisKind>(a.sub)) << " r" << a.b; break;

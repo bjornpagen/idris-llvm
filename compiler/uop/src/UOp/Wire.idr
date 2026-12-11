@@ -411,7 +411,7 @@ encodeArg (ArgCon s c m)        = 14 :: encodeNat s ++ encodeNat c ++ encodeBits
 encodeArg (ArgField s c f)      = 15 :: encodeNat s ++ encodeNat c ++ encodeNat f
 encodeArg (ArgLambda c r)       = 16 :: encodeNat c ++ encodeNat r
 encodeArg (ArgMemoDelay b r)    = 17 :: encodeBool b ++ encodeNat r
-encodeArg (ArgMemoForce m)      = [18, memoModeCode m]
+encodeArg (ArgMemoForce m l)    = 18 :: memoModeCode m :: encodeLoc l
 encodeArg (ArgArrayBuild rk r)  = 19 :: encodeNat rk ++ encodeNat r
 encodeArg (ArgArrayView rk)     = 20 :: encodeNat rk
 encodeArg (ArgRange ax r)       = 21 :: axisKindCode ax :: encodeNat r
@@ -469,7 +469,8 @@ decodeArg bs =
       Right (ArgField s c f, r3)
     16 => bindE (decodeNat rest) $ \(c, r1) => bindE (decodeNat r1) $ \(r, r2) => Right (ArgLambda c r, r2)
     17 => bindE (decodeBool rest) $ \(b, r1) => bindE (decodeNat r1) $ \(r, r2) => Right (ArgMemoDelay b r, r2)
-    18 => bindE (decodeTag "memo" memoModeFromCode rest) $ \(m, r1) => Right (ArgMemoForce m, r1)
+    18 => bindE (decodeTag "memo" memoModeFromCode rest) $ \(m, r1) =>
+          bindE (decodeLoc r1) $ \(l, r2) => Right (ArgMemoForce m l, r2)
     19 => bindE (decodeNat rest) $ \(rk, r1) => bindE (decodeNat r1) $ \(r, r2) => Right (ArgArrayBuild rk r, r2)
     20 => bindE (decodeNat rest) $ \(rk, r1) => Right (ArgArrayView rk, r1)
     21 =>

@@ -360,7 +360,9 @@ wireArgRoundtrip laws (ArgLambda c r) rest =
   rewrite laws.natLaw r rest in Refl
 wireArgRoundtrip laws (ArgMemoDelay False r) rest = rewrite laws.natLaw r rest in Refl
 wireArgRoundtrip laws (ArgMemoDelay True r) rest = rewrite laws.natLaw r rest in Refl
-wireArgRoundtrip _ (ArgMemoForce m) _ = rewrite wireMemoRoundtrip m in Refl
+wireArgRoundtrip laws (ArgMemoForce m l) rest =
+  rewrite wireMemoRoundtrip m in
+  rewrite wireLocRoundtrip laws l rest in Refl
 wireArgRoundtrip laws (ArgArrayBuild rk r) rest =
   rewrite sym (appendAssociative (encodeNat rk) (encodeNat r) rest) in
   rewrite laws.natLaw rk (encodeNat r ++ rest) in

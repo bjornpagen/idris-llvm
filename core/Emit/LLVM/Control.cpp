@@ -226,7 +226,7 @@ Result<void> LlvmEmitter::emitNode(FnState &fs, UOpId uid, ReturnMode retMode,
   case Op::Con: return assignVal(fs, uid, emitCon(nd, srcs));
   case Op::Lambda: case Op::Apply: return std::unexpected("EmitLLVM requires Defunc pass before Op::Lambda/Op::Apply");
   case Op::MemoDelay: return assignVal(fs, uid, emitMemoDelay(fs, nd, srcs));
-  case Op::MemoForce: return assignVal(fs, uid, emitMemoForce(nd, srcs[0]));
+  case Op::MemoForce: return assignVal(fs, uid, emitMemoForce(fs, nd, srcs[0]));
   case Op::ArrayBuild: return assignVal(fs, uid, emitArrayBuild(fs, nd, srcs));
   case Op::Range: return finishUnit(emitRange(fs, nd, srcs[0]));
   case Op::Reduce: return assignVal(fs, uid, emitReduce(fs, nd, srcs[0], srcs[1]));

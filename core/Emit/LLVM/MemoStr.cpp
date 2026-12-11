@@ -165,7 +165,7 @@ Result<llvm::Value *> LlvmEmitter::emitMemoDelay(FnState &fs, const UOpNode &nd,
   return cell;
 }
 
-Result<llvm::Value *> LlvmEmitter::emitMemoForce(const UOpNode &nd, llvm::Value *thunk) {
+Result<llvm::Value *> LlvmEmitter::emitMemoForce(FnState &fs, const UOpNode &nd, llvm::Value *thunk) {
   const uint64_t payOff = memoPayloadOffset();
   llvm::Type *resLlvm = lowerTy(nd.ty);
   llvm::BasicBlock *cachedBB = mkBB("memo.cached"), *evalBB = mkBB("memo.eval"),
@@ -175,9 +175,7 @@ Result<llvm::Value *> LlvmEmitter::emitMemoForce(const UOpNode &nd, llvm::Value 
   sw->addCase(ci32(0u), evalBB); sw->addCase(ci32(1u), bhBB);
 
   builder.SetInsertPoint(bhBB);
-  builder.CreateCall(declRt("idris_rt_crash_at", voidTy, {i32Ty, ptrTy, ptrTy}, std::nullopt, true, true),
-                     {ci32(static_cast<uint32_t>(CrashCause::SuspensionForcedItself)),
-                      internTextConstant("memo_force"), internTextConstant("")});
+  emitCrashCall(fs, CrashCause::SuspensionForcedItself, nd.arg.loc, {});
   builder.CreateUnreachable();
 
   builder.SetInsertPoint(evalBB);
