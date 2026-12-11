@@ -12,6 +12,7 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Pass.Layout
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -197,21 +198,58 @@ isClosureFree m =
 
 -- Shared graph helpers
 
-mutual
-  collectClosIdsTy : Ty -> List Nat
-  collectClosIdsTy (TClosure cid) = [cid]
-  collectClosIdsTy (TProd xs)     = collectClosIdsTyList xs
-  collectClosIdsTy (TArray _ a)   = collectClosIdsTy a
-  collectClosIdsTy (TLArray _ a)  = collectClosIdsTy a
-  collectClosIdsTy (TIORef a)     = collectClosIdsTy a
-  collectClosIdsTy (TIOArray a)   = collectClosIdsTy a
-  collectClosIdsTy (TMemo a)      = collectClosIdsTy a
-  collectClosIdsTy (THolePtr a)   = collectClosIdsTy a
-  collectClosIdsTy _              = []
+public export
+nodeMapOf : FnGraph -> NatMap UOpNode
+nodeMapOf fg = go fg.nodes nmEmpty
+  where
+    go : List UOpNode -> NatMap UOpNode -> NatMap UOpNode
+    go [] acc = acc
+    go (nd :: rest) acc = go rest (nmInsert nd.nodeId nd acc)
 
-  collectClosIdsTyList : List Ty -> List Nat
-  collectClosIdsTyList []        = []
-  collectClosIdsTyList (t :: ts) = collectClosIdsTy t ++ collectClosIdsTyList ts
+public export
+rgnMapOf : FnGraph -> NatMap RegionNode
+rgnMapOf fg = go fg.regions nmEmpty
+  where
+    go : List RegionNode -> NatMap RegionNode -> NatMap RegionNode
+    go [] acc = acc
+    go (rn :: rest) acc = go rest (nmInsert rn.rgnId rn acc)
+
+mutual
+  public export
+  rewriteClosureTyMap : NatMap Nat -> Ty -> Ty
+  rewriteClosureTyMap m (TClosure cid) =
+    case nmLookup cid m of
+      Just sid => TSum sid
+      Nothing  => TClosure cid
+  rewriteClosureTyMap m (TProd xs)     = TProd (rewriteClosureTyListMap m xs)
+  rewriteClosureTyMap m (TArray r a)   = TArray r (rewriteClosureTyMap m a)
+  rewriteClosureTyMap m (TLArray r a)  = TLArray r (rewriteClosureTyMap m a)
+  rewriteClosureTyMap m (TIORef a)     = TIORef (rewriteClosureTyMap m a)
+  rewriteClosureTyMap m (TIOArray a)   = TIOArray (rewriteClosureTyMap m a)
+  rewriteClosureTyMap m (TMemo a)      = TMemo (rewriteClosureTyMap m a)
+  rewriteClosureTyMap m (THolePtr a)   = THolePtr (rewriteClosureTyMap m a)
+  rewriteClosureTyMap _ t              = t
+
+  public export
+  rewriteClosureTyListMap : NatMap Nat -> List Ty -> List Ty
+  rewriteClosureTyListMap _ []        = []
+  rewriteClosureTyListMap m (t :: ts) = rewriteClosureTyMap m t :: rewriteClosureTyListMap m ts
+
+mutual
+  collectClosIdsTyAcc : Ty -> NatSet -> NatSet
+  collectClosIdsTyAcc (TClosure cid) acc = nsInsert cid acc
+  collectClosIdsTyAcc (TProd xs)     acc = collectClosIdsTyListAcc xs acc
+  collectClosIdsTyAcc (TArray _ a)   acc = collectClosIdsTyAcc a acc
+  collectClosIdsTyAcc (TLArray _ a)  acc = collectClosIdsTyAcc a acc
+  collectClosIdsTyAcc (TIORef a)     acc = collectClosIdsTyAcc a acc
+  collectClosIdsTyAcc (TIOArray a)   acc = collectClosIdsTyAcc a acc
+  collectClosIdsTyAcc (TMemo a)      acc = collectClosIdsTyAcc a acc
+  collectClosIdsTyAcc (THolePtr a)   acc = collectClosIdsTyAcc a acc
+  collectClosIdsTyAcc _              acc = acc
+
+  collectClosIdsTyListAcc : List Ty -> NatSet -> NatSet
+  collectClosIdsTyListAcc []        acc = acc
+  collectClosIdsTyListAcc (t :: ts) acc = collectClosIdsTyListAcc ts (collectClosIdsTyAcc t acc)
 
 public export
 isValueSubRegion : RegionKind -> Bool
@@ -229,72 +267,88 @@ lookupIdMap x [] = x
 lookupIdMap x ((k, v) :: rest) = if x == k then v else lookupIdMap x rest
 
 public export
+lookupIdMapM : Nat -> NatMap Nat -> Nat
+lookupIdMapM x mp = fromMaybe x (nmLookup x mp)
+
+public export
+remapArgRegionsM : NatMap RegionId -> ArgPayload -> ArgPayload
+remapArgRegionsM rm (ArgRegion r)        = ArgRegion (lookupIdMapM r rm)
+remapArgRegionsM rm (ArgJump r)          = ArgJump (lookupIdMapM r rm)
+remapArgRegionsM rm (ArgSwitch arms d)   = ArgSwitch (map (\(k, r) => (k, lookupIdMapM r rm)) arms) (lookupIdMapM d rm)
+remapArgRegionsM rm (ArgWait r1 r2)      = ArgWait (lookupIdMapM r1 rm) (lookupIdMapM r2 rm)
+remapArgRegionsM rm (ArgLambda c r)      = ArgLambda c (lookupIdMapM r rm)
+remapArgRegionsM rm (ArgMemoDelay b r)   = ArgMemoDelay b (lookupIdMapM r rm)
+remapArgRegionsM rm (ArgArrayBuild rk r) = ArgArrayBuild rk (lookupIdMapM r rm)
+remapArgRegionsM rm (ArgRange ax r)      = ArgRange ax (lookupIdMapM r rm)
+remapArgRegionsM rm (ArgReduce ac r)     = ArgReduce ac (lookupIdMapM r rm)
+remapArgRegionsM rm (ArgArrayUpdate r)   = ArgArrayUpdate (lookupIdMapM r rm)
+remapArgRegionsM _  a                    = a
+
+public export
 remapArgRegions : List (RegionId, RegionId) -> ArgPayload -> ArgPayload
-remapArgRegions rm (ArgRegion r)        = ArgRegion (lookupIdMap r rm)
-remapArgRegions rm (ArgJump r)          = ArgJump (lookupIdMap r rm)
-remapArgRegions rm (ArgSwitch arms d)   = ArgSwitch (map (\(k, r) => (k, lookupIdMap r rm)) arms) (lookupIdMap d rm)
-remapArgRegions rm (ArgWait r1 r2)      = ArgWait (lookupIdMap r1 rm) (lookupIdMap r2 rm)
-remapArgRegions rm (ArgLambda c r)      = ArgLambda c (lookupIdMap r rm)
-remapArgRegions rm (ArgMemoDelay b r)   = ArgMemoDelay b (lookupIdMap r rm)
-remapArgRegions rm (ArgArrayBuild rk r) = ArgArrayBuild rk (lookupIdMap r rm)
-remapArgRegions rm (ArgRange ax r)      = ArgRange ax (lookupIdMap r rm)
-remapArgRegions rm (ArgReduce ac r)     = ArgReduce ac (lookupIdMap r rm)
-remapArgRegions rm (ArgArrayUpdate r)   = ArgArrayUpdate (lookupIdMap r rm)
-remapArgRegions _  a                    = a
+remapArgRegions rm = remapArgRegionsM (nmFromList rm)
 
 public export
 isInSubtree : FnGraph -> RegionId -> RegionId -> Bool
-isInSubtree fg start anc = go fg.regions start
+isInSubtree fg start anc = go (S (length fg.regions)) start (rgnMapOf fg)
   where
-    go : List RegionNode -> RegionId -> Bool
-    go [] r = r == anc
-    go (_ :: rest) r =
+    go : Nat -> RegionId -> NatMap RegionNode -> Bool
+    go Z r _ = r == anc
+    go (S k) r rm =
       if r == anc then True
-      else case lookupRegion r fg.regions of
+      else case nmLookup r rm of
         Nothing => False
         Just rn => case rn.parent of
           Nothing => False
-          Just p  => go rest p
+          Just p  => go k p rm
+
+public export
+regionDepthM : Nat -> NatMap RegionNode -> RegionId -> Nat
+regionDepthM limit rm start =
+  case nmLookup start rm of
+    Nothing => 0
+    Just rn => go limit rn.parent 0
+  where
+    go : Nat -> Maybe RegionId -> Nat -> Nat
+    go _     Nothing  acc = acc
+    go Z     (Just _) acc = acc
+    go (S k) (Just p) acc =
+      case nmLookup p rm of
+        Nothing => S acc
+        Just pn => go k pn.parent (S acc)
 
 public export
 regionDepth : FnGraph -> RegionId -> Nat
-regionDepth fg start =
-  case lookupRegion start fg.regions of
-    Nothing => 0
-    Just rn => go fg.regions rn.parent 0
-  where
-    go : List RegionNode -> Maybe RegionId -> Nat -> Nat
-    go _           Nothing  acc = acc
-    go []          (Just _) acc = acc
-    go (_ :: rest) (Just p) acc =
-      case lookupRegion p fg.regions of
-        Nothing => S acc
-        Just pn => go rest pn.parent (S acc)
+regionDepth fg start = regionDepthM (length fg.regions) (rgnMapOf fg) start
 
 public export
-isFnReturningRegion : FnGraph -> RegionId -> Bool
-isFnReturningRegion fg start = go fg.regions start
+isFnReturningRegionM : Nat -> RegionId -> NatMap RegionNode -> RegionId -> Bool
+isFnReturningRegionM limit rootR rm start = go limit start
   where
-    go : List RegionNode -> RegionId -> Bool
-    go [] _ = False
-    go (_ :: rest) r =
-      case lookupRegion r fg.regions of
+    go : Nat -> RegionId -> Bool
+    go Z _ = False
+    go (S k) r =
+      case nmLookup r rm of
         Nothing => False
         Just rn =>
           if isValueSubRegion rn.kind then False
-          else if r == fg.root then True
+          else if r == rootR then True
           else case rn.parent of
             Nothing => False
-            Just p  => go rest p
+            Just p  => go k p
 
-inSameValueBody : FnGraph -> RegionId -> RegionId -> Bool
-inSameValueBody fg bodyRgn start = go (S (length fg.regions)) start
+public export
+isFnReturningRegion : FnGraph -> RegionId -> Bool
+isFnReturningRegion fg start = isFnReturningRegionM (S (length fg.regions)) fg.root (rgnMapOf fg) start
+
+inSameValueBodyM : Nat -> NatMap RegionNode -> RegionId -> RegionId -> Bool
+inSameValueBodyM limit rm bodyRgn start = go limit start
   where
     go : Nat -> RegionId -> Bool
     go Z _ = False
     go (S k) cur =
       if cur == bodyRgn then True
-      else case lookupRegion cur fg.regions of
+      else case nmLookup cur rm of
         Nothing => False
         Just cr =>
           if isValueSubRegion cr.kind then False
@@ -302,76 +356,76 @@ inSameValueBody fg bodyRgn start = go (S (length fg.regions)) start
             Nothing => False
             Just p  => go k p
 
-lookupFnByName : String -> List FnGraph -> Maybe FnGraph
-lookupFnByName _ [] = Nothing
-lookupFnByName nm (f :: fs) = if f.fnName == nm then Just f else lookupFnByName nm fs
-
-inferLambdaRetTy : UIRModule -> FnGraph -> RegionId -> Maybe Ty
-inferLambdaRetTy mod fg bodyRgn = go fg.regions Nothing
+inferLambdaRetTyM : StrMap Ty -> Nat -> NatMap UOpNode -> NatMap RegionNode ->
+                    List RegionNode -> RegionId -> Maybe Ty
+inferLambdaRetTyM fnRets limit nm rm rgns bodyRgn = go rgns Nothing
   where
     go : List RegionNode -> Maybe Ty -> Maybe Ty
     go [] fallback = fallback
     go (rn :: rest) fallback =
-      if not (inSameValueBody fg bodyRgn rn.rgnId)
+      if not (inSameValueBodyM limit rm bodyRgn rn.rgnId)
         then go rest fallback
-        else case lookupNode rn.term fg.nodes of
+        else case nmLookup rn.term nm of
           Nothing => go rest fallback
           Just term =>
             case term.op of
               OpReturn =>
                 case term.src of
                   [rv] =>
-                    case lookupNode rv fg.nodes of
+                    case nmLookup rv nm of
                       Just rvNd => Just rvNd.ty
                       Nothing   => Just TUnit
                   _ => Just TUnit
               OpTailCall =>
                 let fb' = case (fallback, term.arg) of
-                            (Nothing, ArgCall _ nm) => map (.retTy) (lookupFnByName nm mod.fns)
+                            (Nothing, ArgCall _ nmS) => smLookup nmS fnRets
                             _ => fallback
                 in go rest fb'
               _ => go rest fallback
 
 public export
-compactFnGraph : FnGraph -> List UOpId -> List RegionId -> FnGraph
-compactFnGraph fg rmNodes rmRgns =
-  let (rgnMap, newRgns0) = buildRgnMap 0 fg.regions
-      (nodeMap, newNodes0) = buildNodeMap 0 fg.nodes
-      newNodes = map (remapNode rgnMap nodeMap) newNodes0
-      newRgns  = map (remapRgn rgnMap nodeMap) newRgns0
-      newRoot  = lookupIdMap fg.root rgnMap
+compactFnGraphSets : FnGraph -> NatSet -> NatSet -> FnGraph
+compactFnGraphSets fg rmNodeSet rmRgnSet =
+  let (rgnMap, newRgnsRev) = buildRgnMap 0 fg.regions nmEmpty []
+      (nodeMap, newNodesRev) = buildNodeMap 0 fg.nodes nmEmpty []
+      newNodes = map (remapNode rgnMap nodeMap) (reverse newNodesRev)
+      newRgns  = map (remapRgn rgnMap nodeMap) (reverse newRgnsRev)
+      newRoot  = lookupIdMapM fg.root rgnMap
   in MkFnGraph fg.fnName fg.params fg.retTy newRoot newNodes newRgns
   where
-    buildRgnMap : Nat -> List RegionNode -> (List (RegionId, RegionId), List RegionNode)
-    buildRgnMap _ [] = ([], [])
-    buildRgnMap nextId (rn :: rest) =
-      if elem rn.rgnId rmRgns then buildRgnMap nextId rest
-      else
-        let (mp, rs) = buildRgnMap (S nextId) rest
-        in ((rn.rgnId, nextId) :: mp, ({ rgnId := nextId } rn) :: rs)
+    buildRgnMap : Nat -> List RegionNode -> NatMap RegionId -> List RegionNode ->
+                  (NatMap RegionId, List RegionNode)
+    buildRgnMap _ [] mp acc = (mp, acc)
+    buildRgnMap nextId (rn :: rest) mp acc =
+      if nsMember rn.rgnId rmRgnSet then buildRgnMap nextId rest mp acc
+      else buildRgnMap (S nextId) rest (nmInsert rn.rgnId nextId mp) (({ rgnId := nextId } rn) :: acc)
 
-    buildNodeMap : Nat -> List UOpNode -> (List (UOpId, UOpId), List UOpNode)
-    buildNodeMap _ [] = ([], [])
-    buildNodeMap nextId (nd :: rest) =
-      if elem nd.nodeId rmNodes then buildNodeMap nextId rest
-      else
-        let (mp, ns) = buildNodeMap (S nextId) rest
-        in ((nd.nodeId, nextId) :: mp, ({ nodeId := nextId } nd) :: ns)
+    buildNodeMap : Nat -> List UOpNode -> NatMap UOpId -> List UOpNode ->
+                   (NatMap UOpId, List UOpNode)
+    buildNodeMap _ [] mp acc = (mp, acc)
+    buildNodeMap nextId (nd :: rest) mp acc =
+      if nsMember nd.nodeId rmNodeSet then buildNodeMap nextId rest mp acc
+      else buildNodeMap (S nextId) rest (nmInsert nd.nodeId nextId mp) (({ nodeId := nextId } nd) :: acc)
 
-    remapNode : List (RegionId, RegionId) -> List (UOpId, UOpId) -> UOpNode -> UOpNode
+    remapNode : NatMap RegionId -> NatMap UOpId -> UOpNode -> UOpNode
     remapNode rm nm nd =
-      { home := lookupIdMap nd.home rm
-      , src  := map (\s => lookupIdMap s nm) nd.src
-      , arg  := remapArgRegions rm nd.arg
+      { home := lookupIdMapM nd.home rm
+      , src  := map (\s => lookupIdMapM s nm) nd.src
+      , arg  := remapArgRegionsM rm nd.arg
       } nd
 
-    remapRgn : List (RegionId, RegionId) -> List (UOpId, UOpId) -> RegionNode -> RegionNode
+    remapRgn : NatMap RegionId -> NatMap UOpId -> RegionNode -> RegionNode
     remapRgn rm nm rn =
-      { parent := map (\p => lookupIdMap p rm) rn.parent
-      , params := map (\p => lookupIdMap p nm) (filter (\p => not (elem p rmNodes)) rn.params)
-      , stmts  := map (\s => lookupIdMap s nm) (filter (\s => not (elem s rmNodes)) rn.stmts)
-      , term   := lookupIdMap rn.term nm
+      { parent := map (\p => lookupIdMapM p rm) rn.parent
+      , params := map (\p => lookupIdMapM p nm) (filter (\p => not (nsMember p rmNodeSet)) rn.params)
+      , stmts  := map (\s => lookupIdMapM s nm) (filter (\s => not (nsMember s rmNodeSet)) rn.stmts)
+      , term   := lookupIdMapM rn.term nm
       } rn
+
+public export
+compactFnGraph : FnGraph -> List UOpId -> List RegionId -> FnGraph
+compactFnGraph fg rmNodes rmRgns =
+  compactFnGraphSets fg (nsFromList rmNodes) (nsFromList rmRgns)
 
 -- Step 1: Dead capture pruning (fixpoint bounded by finite total capture count)
 
@@ -405,37 +459,60 @@ totalCaptureEdges fg = go fg.nodes 0
         then go rest (acc + length nd.src)
         else go rest acc
 
+insertAllSet : List Nat -> NatSet -> NatSet
+insertAllSet [] s = s
+insertAllSet (x :: xs) s = insertAllSet xs (nsInsert x s)
+
+buildUsedSet : FnGraph -> NatSet
+buildUsedSet fg =
+  let s1 = goNodes fg.nodes nsEmpty
+  in goRgns fg.regions s1
+  where
+    goNodes : List UOpNode -> NatSet -> NatSet
+    goNodes [] acc = acc
+    goNodes (nd :: rest) acc = goNodes rest (insertAllSet nd.src acc)
+
+    goRgns : List RegionNode -> NatSet -> NatSet
+    goRgns [] acc = acc
+    goRgns (rn :: rest) acc = goRgns rest (nsInsert rn.term acc)
+
+insertRenums : Nat -> List UOpId -> NatMap Nat -> NatMap Nat
+insertRenums _ [] mp = mp
+insertRenums idx (pid :: rest) mp = insertRenums (S idx) rest (nmInsert pid idx mp)
+
 pruneDeadCapturesStep : FnGraph -> (Bool, FnGraph)
 pruneDeadCapturesStep fg =
-  let used  = concatMap (.src) fg.nodes
-      terms = map (.term) fg.regions
-      (changed, newNodes, newRgns, deadParams, slotRenums) = walkNodes used terms fg.nodes fg.regions False [] [] []
+  let usedSet = buildUsedSet fg
+      rMap0   = rgnMapOf fg
+      (changed, newNodes, rMap1, deadSet, renumMap) =
+        walkNodes usedSet fg.nodes rMap0 False [] nsEmpty nmEmpty
   in if not changed then (False, fg)
      else
-       let cleanedNodes = map (renumParam slotRenums) (filter (\n => not (elem n.nodeId deadParams)) newNodes)
+       let cleanedNodes = applyClean deadSet renumMap newNodes []
+           newRgns = map (\rn => fromMaybe rn (nmLookup rn.rgnId rMap1)) fg.regions
        in (True, { nodes := cleanedNodes, regions := newRgns } fg)
   where
-    updateRegion : RegionId -> List UOpId -> List RegionNode -> List RegionNode
-    updateRegion _ _ [] = []
-    updateRegion rid ps (rn :: rest) =
-      if rn.rgnId == rid then ({ params := ps } rn) :: rest
-      else rn :: updateRegion rid ps rest
-
-    renumParam : List (UOpId, Nat) -> UOpNode -> UOpNode
+    renumParam : NatMap Nat -> UOpNode -> UOpNode
     renumParam rmap nd =
-      case lookup nd.nodeId rmap of
+      case nmLookup nd.nodeId rmap of
         Nothing => nd
         Just idx =>
           case nd.arg of
             ArgParamSlot _ m => { arg := ArgParamSlot idx m } nd
             _ => nd
 
-    filterLiveCaps : List UOpId -> List UOpId -> List (UOpId, UOpId) ->
+    applyClean : NatSet -> NatMap Nat -> List UOpNode -> List UOpNode -> List UOpNode
+    applyClean _ _ [] acc = reverse acc
+    applyClean dSet rMap (nd :: rest) acc =
+      if nsMember nd.nodeId dSet then applyClean dSet rMap rest acc
+      else applyClean dSet rMap rest (renumParam rMap nd :: acc)
+
+    filterLiveCaps : NatSet -> List (UOpId, UOpId) ->
                      (List UOpId, List UOpId, List UOpId)
-    filterLiveCaps _ _ [] = ([], [], [])
-    filterLiveCaps used terms ((s, p) :: rest) =
-      let (liveS, liveP, deadP) = filterLiveCaps used terms rest
-      in if elem p used || elem p terms
+    filterLiveCaps _ [] = ([], [], [])
+    filterLiveCaps used ((s, p) :: rest) =
+      let (liveS, liveP, deadP) = filterLiveCaps used rest
+      in if nsMember p used
            then (s :: liveS, p :: liveP, deadP)
            else (liveS, liveP, p :: deadP)
 
@@ -446,41 +523,44 @@ pruneDeadCapturesStep fg =
         (OpMemoDelay, ArgMemoDelay _ brId) => Just (True, brId)
         _                                  => Nothing
 
-    walkNodes : List UOpId -> List UOpId -> List UOpNode -> List RegionNode ->
-                Bool -> List UOpNode -> List UOpId -> List (UOpId, Nat) ->
-                (Bool, List UOpNode, List RegionNode, List UOpId, List (UOpId, Nat))
-    walkNodes _ _ [] rgns ch nodesRev deadP renums = (ch, reverse nodesRev, rgns, deadP, renums)
-    walkNodes used terms (nd :: rest) rgns ch nodesRev deadP renums =
+    walkNodes : NatSet -> List UOpNode -> NatMap RegionNode ->
+                Bool -> List UOpNode -> NatSet -> NatMap Nat ->
+                (Bool, List UOpNode, NatMap RegionNode, NatSet, NatMap Nat)
+    walkNodes _ [] rMap ch nodesRev deadS renums = (ch, reverse nodesRev, rMap, deadS, renums)
+    walkNodes used (nd :: rest) rMap ch nodesRev deadS renums =
       case (nd.src, targetCapRegion nd) of
         (_ :: _, Just (isMemo, brId)) =>
-          case lookupRegion brId rgns of
-            Nothing => walkNodes used terms rest rgns ch (nd :: nodesRev) deadP renums
+          case nmLookup brId rMap of
+            Nothing => walkNodes used rest rMap ch (nd :: nodesRev) deadS renums
             Just br =>
               let nSrc = length nd.src
                   nPar = length br.params
-              in if nPar < nSrc then walkNodes used terms rest rgns ch (nd :: nodesRev) deadP renums
+              in if nPar < nSrc then walkNodes used rest rMap ch (nd :: nodesRev) deadS renums
                  else
                    let capOff = minus nPar nSrc
                    in if isMemo && capOff /= 0
-                        then walkNodes used terms rest rgns ch (nd :: nodesRev) deadP renums
+                        then walkNodes used rest rMap ch (nd :: nodesRev) deadS renums
                         else
                           let argPs  = takeNat capOff br.params
                               capPs  = dropNat capOff br.params
-                              (liveSrc, liveCapP, deadCapP) = filterLiveCaps used terms (zipPairs nd.src capPs)
+                              (liveSrc, liveCapP, deadCapP) = filterLiveCaps used (zipPairs nd.src capPs)
                           in case deadCapP of
-                               [] => walkNodes used terms rest rgns ch (nd :: nodesRev) deadP renums
+                               [] => walkNodes used rest rMap ch (nd :: nodesRev) deadS renums
                                _  =>
                                  let newP = argPs ++ liveCapP
                                      newArg = if isMemo && isNil liveSrc then ArgMemoDelay True brId else nd.arg
                                      nd' = { src := liveSrc, arg := newArg } nd
-                                     rgns' = updateRegion brId newP rgns
-                                     newRenums = map (\(idx, pid) => (pid, idx)) (indexFrom 0 newP)
-                                 in walkNodes used terms rest rgns' True (nd' :: nodesRev) (deadCapP ++ deadP) (newRenums ++ renums)
-        _ => walkNodes used terms rest rgns ch (nd :: nodesRev) deadP renums
+                                     rMap' = nmInsert brId ({ params := newP } br) rMap
+                                     deadS' = insertAllSet deadCapP deadS
+                                     renums' = insertRenums 0 newP renums
+                                 in walkNodes used rest rMap' True (nd' :: nodesRev) deadS' renums'
+        _ => walkNodes used rest rMap ch (nd :: nodesRev) deadS renums
 
 public export
 pruneDeadCapturesFn : FnGraph -> FnGraph
-pruneDeadCapturesFn fg = go (totalCaptureEdges fg) fg
+pruneDeadCapturesFn fg =
+  let edges = totalCaptureEdges fg
+  in if edges == 0 then fg else go edges fg
   where
     go : Nat -> FnGraph -> FnGraph
     go Z     g = g
@@ -539,112 +619,163 @@ upsertFamily cid upd (f :: fs) =
   if f.closId == cid then upd f :: fs
   else f :: upsertFamily cid upd fs
 
-insertSortedNat : Nat -> List Nat -> List Nat
-insertSortedNat x [] = [x]
-insertSortedNat x (y :: ys) =
-  if x == y then y :: ys
-  else if x < y then x :: y :: ys
-  else y :: insertSortedNat x ys
+defaultFamily : Nat -> ClosFamily
+defaultFamily cid = MkClosFamily cid 0 0 ("__idris_apply_clos_" ++ show cid) Nothing Nothing []
 
-sortDedupNats : List Nat -> List Nat
-sortDedupNats []        = []
-sortDedupNats (x :: xs) = insertSortedNat x (sortDedupNats xs)
-
-nodeTyOrUnit : FnGraph -> UOpId -> Ty
-nodeTyOrUnit fg u =
-  case lookupNode u fg.nodes of
+nodeTyOrUnitM : NatMap UOpNode -> UOpId -> Ty
+nodeTyOrUnitM nm u =
+  case nmLookup u nm of
     Just nd => nd.ty
     Nothing => TUnit
+
+fnHasLamOrApply : FnGraph -> Bool
+fnHasLamOrApply fg = go fg.nodes
+  where
+    go : List UOpNode -> Bool
+    go [] = False
+    go (nd :: rest) = nd.op == OpLambda || nd.op == OpApply || go rest
+
+buildFnRetMap : List FnGraph -> StrMap Ty
+buildFnRetMap fns = go fns smEmpty
+  where
+    go : List FnGraph -> StrMap Ty -> StrMap Ty
+    go [] acc = acc
+    go (fg :: rest) acc = go rest (smInsert fg.fnName fg.retTy acc)
+
+collectAllClosIdSet : UIRModule -> NatSet
+collectAllClosIdSet mod =
+  let s1 = goSums mod.sums nsEmpty
+  in goFns mod.fns s1
+  where
+    goCtors : List (List Ty) -> NatSet -> NatSet
+    goCtors [] acc = acc
+    goCtors (fs :: rest) acc = goCtors rest (collectClosIdsTyListAcc fs acc)
+
+    goSums : List (Nat, List (List Ty)) -> NatSet -> NatSet
+    goSums [] acc = acc
+    goSums ((_, cs) :: rest) acc = goSums rest (goCtors cs acc)
+
+    goParams : List (Ty, OwnershipMode) -> NatSet -> NatSet
+    goParams [] acc = acc
+    goParams ((t, _) :: rest) acc = goParams rest (collectClosIdsTyAcc t acc)
+
+    goNodes : List UOpNode -> NatSet -> NatSet
+    goNodes [] acc = acc
+    goNodes (nd :: rest) acc = goNodes rest (collectClosIdsTyAcc nd.ty acc)
+
+    goFns : List FnGraph -> NatSet -> NatSet
+    goFns [] acc = acc
+    goFns (fg :: rest) acc =
+      let a1 = collectClosIdsTyAcc fg.retTy acc
+          a2 = goParams fg.params a1
+          a3 = goNodes fg.nodes a2
+      in goFns rest a3
 
 public export
 collectPlan : UIRModule -> (DefuncPlan, List (Nat, List (List Ty)), Nat)
 collectPlan mod =
   let origCnt = length mod.fns
-      (lamsRev, fams0, hasApp) = scanFns 0 mod.fns [] [] False
+      fnRets  = buildFnRetMap mod.fns
+      (lamsRev, lamCnt, famMap0, famCntMap0, hasApp) = scanFns 0 mod.fns fnRets [] 0 nmEmpty nmEmpty False
       allLams = reverse lamsRev
-      sumClosIds = concatMap (\(_, cs) => concatMap collectClosIdsTyList cs) mod.sums
-      fnClosIds  = concatMap (\fg => collectClosIdsTy fg.retTy
-                                  ++ concatMap (collectClosIdsTy . Builtin.fst) fg.params
-                                  ++ concatMap (collectClosIdsTy . (.ty)) fg.nodes) mod.fns
-      fams1 = foldl (\fs, cid => upsertFamily cid id fs) fams0 (sumClosIds ++ fnClosIds)
-  in if isNil allLams && not hasApp && isNil fams1
+      closIdSet0 = collectAllClosIdSet mod
+      closIdSet  = foldl (\s, (cid, _) => nsInsert cid s) closIdSet0 (nmToList famMap0)
+      sortedIds  = map Builtin.fst (nmToList closIdSet)
+  in if isNil allLams && not hasApp && isNil sortedIds
        then (MkDefuncPlan origCnt False [] [] [] [], [], 0)
        else
-         let sortedIds = sortDedupNats (map (.closId) fams1)
-             nextSumId = foldl (\acc, (sid, _) => if acc <= sid then S sid else acc) 0 mod.sums
-             (closToSum, fams2) = assignSums nextSumId sortedIds fams1
-             newSums = buildClosureSums sortedIds fams2 allLams closToSum
-             plan = MkDefuncPlan origCnt hasApp allLams fams2 sortedIds closToSum
+         let nextSumId = foldl (\acc, (sid, _) => if acc <= sid then S sid else acc) 0 mod.sums
+             (c2sRev, c2sMap, famMap1) = assignSums nextSumId sortedIds famMap0 [] nmEmpty
+             closToSum = reverse c2sRev
+             lamsMap   = nmFromIndexed 0 allLams
+             famsList  = finalizeFams sortedIds famMap1
+             newSums   = buildClosureSums famsList lamsMap c2sMap
+             plan = MkDefuncPlan origCnt hasApp allLams famsList sortedIds closToSum
          in (plan, newSums, length newSums)
   where
-    scanNodes : Nat -> FnGraph -> List UOpNode ->
-                List LambdaSite -> List ClosFamily -> Bool ->
-                (List LambdaSite, List ClosFamily, Bool)
-    scanNodes _ _ [] lamsRev fams hasApp = (lamsRev, fams, hasApp)
-    scanNodes fnIdx fg (nd :: rest) lamsRev fams hasApp =
+    scanNodes : Nat -> FnGraph -> StrMap Ty -> Nat -> NatMap UOpNode -> NatMap RegionNode ->
+                List UOpNode -> List LambdaSite -> Nat ->
+                NatMap ClosFamily -> NatMap Nat -> Bool ->
+                (List LambdaSite, Nat, NatMap ClosFamily, NatMap Nat, Bool)
+    scanNodes _ _ _ _ _ _ [] lamsRev lamCnt fams fCnts hasApp = (lamsRev, lamCnt, fams, fCnts, hasApp)
+    scanNodes fnIdx fg fnRets rgnLim nm rm (nd :: rest) lamsRev lamCnt fams fCnts hasApp =
       case (nd.op, nd.arg) of
         (OpLambda, ArgLambda cid bodyRgn) =>
-          case lookupRegion bodyRgn fg.regions of
-            Nothing => scanNodes fnIdx fg rest lamsRev fams hasApp
+          case nmLookup bodyRgn rm of
+            Nothing => scanNodes fnIdx fg fnRets rgnLim nm rm rest lamsRev lamCnt fams fCnts hasApp
             Just br =>
-              let dep    = regionDepth fg bodyRgn
-                  nArgs  = if length br.params >= length nd.src then minus (length br.params) (length nd.src) else 0
-                  argTys = map (nodeTyOrUnit fg) (takeNat nArgs br.params)
-                  capTys = map (nodeTyOrUnit fg) nd.src
-                  retInf = inferLambdaRetTy mod fg bodyRgn
-                  lamIdx = length lamsRev
-                  curCtorId = case lookupFamily cid fams of
-                                Nothing  => 0
-                                Just fam => length fam.lambdaIndices
+              let dep    = regionDepthM rgnLim rm bodyRgn
+                  nSrc   = length nd.src
+                  nPar   = length br.params
+                  nArgs  = if nPar >= nSrc then minus nPar nSrc else 0
+                  argTys = map (nodeTyOrUnitM nm) (takeNat nArgs br.params)
+                  capTys = map (nodeTyOrUnitM nm) nd.src
+                  retInf = inferLambdaRetTyM fnRets (S rgnLim) nm rm fg.regions bodyRgn
+                  curCtorId = fromMaybe 0 (nmLookup cid fCnts)
                   site   = MkLambdaSite fnIdx cid dep curCtorId 0 nd.nodeId bodyRgn
                              ("__idris_lam_" ++ show fnIdx ++ "_" ++ show nd.nodeId)
                              argTys capTys retInf
-                  fams'  = upsertFamily cid (\fam =>
-                             { argTys        := case fam.argTys of Just ts => Just ts; Nothing => Just argTys
-                             , retTy         := case fam.retTy of Just rt => Just rt; Nothing => retInf
-                             , lambdaIndices := fam.lambdaIndices ++ [lamIdx]
-                             } fam) fams
-              in scanNodes fnIdx fg rest (site :: lamsRev) fams' hasApp
+                  fam0   = fromMaybe (defaultFamily cid) (nmLookup cid fams)
+                  fam'   = { argTys        := case fam0.argTys of Just ts => Just ts; Nothing => Just argTys
+                           , retTy         := case fam0.retTy of Just rt => Just rt; Nothing => retInf
+                           , lambdaIndices := lamCnt :: fam0.lambdaIndices
+                           } fam0
+                  fams'  = nmInsert cid fam' fams
+                  fCnts' = nmInsert cid (S curCtorId) fCnts
+              in scanNodes fnIdx fg fnRets rgnLim nm rm rest (site :: lamsRev) (S lamCnt) fams' fCnts' hasApp
         (OpApply, _) =>
           case nd.src of
-            [] => scanNodes fnIdx fg rest lamsRev fams True
+            [] => scanNodes fnIdx fg fnRets rgnLim nm rm rest lamsRev lamCnt fams fCnts True
             (closU :: argUs) =>
-              case lookupNode closU fg.nodes of
+              case nmLookup closU nm of
                 Just cn =>
                   case cn.ty of
                     TClosure cid =>
-                      let aTys = map (nodeTyOrUnit fg) argUs
-                          fams' = upsertFamily cid (\fam =>
-                                    { argTys := case fam.argTys of Just ts => Just ts; Nothing => Just aTys
-                                    , retTy  := case fam.retTy of Just rt => Just rt; Nothing => Just nd.ty
-                                    } fam) fams
-                      in scanNodes fnIdx fg rest lamsRev fams' True
-                    _ => scanNodes fnIdx fg rest lamsRev fams True
-                Nothing => scanNodes fnIdx fg rest lamsRev fams True
-        _ => scanNodes fnIdx fg rest lamsRev fams hasApp
+                      let aTys = map (nodeTyOrUnitM nm) argUs
+                          fam0 = fromMaybe (defaultFamily cid) (nmLookup cid fams)
+                          fam' = { argTys := case fam0.argTys of Just ts => Just ts; Nothing => Just aTys
+                                 , retTy  := case fam0.retTy of Just rt => Just rt; Nothing => Just nd.ty
+                                 } fam0
+                          fams' = nmInsert cid fam' fams
+                      in scanNodes fnIdx fg fnRets rgnLim nm rm rest lamsRev lamCnt fams' fCnts True
+                    _ => scanNodes fnIdx fg fnRets rgnLim nm rm rest lamsRev lamCnt fams fCnts True
+                Nothing => scanNodes fnIdx fg fnRets rgnLim nm rm rest lamsRev lamCnt fams fCnts True
+        _ => scanNodes fnIdx fg fnRets rgnLim nm rm rest lamsRev lamCnt fams fCnts hasApp
 
-    scanFns : Nat -> List FnGraph -> List LambdaSite -> List ClosFamily -> Bool ->
-              (List LambdaSite, List ClosFamily, Bool)
-    scanFns _ [] lamsRev fams hasApp = (lamsRev, fams, hasApp)
-    scanFns idx (fg :: rest) lamsRev fams hasApp =
-      let (l1, f1, a1) = scanNodes idx fg fg.nodes lamsRev fams hasApp
-      in scanFns (S idx) rest l1 f1 a1
+    scanFns : Nat -> List FnGraph -> StrMap Ty -> List LambdaSite -> Nat ->
+              NatMap ClosFamily -> NatMap Nat -> Bool ->
+              (List LambdaSite, Nat, NatMap ClosFamily, NatMap Nat, Bool)
+    scanFns _ [] _ lamsRev lamCnt fams fCnts hasApp = (lamsRev, lamCnt, fams, fCnts, hasApp)
+    scanFns idx (fg :: rest) fnRets lamsRev lamCnt fams fCnts hasApp =
+      if not (fnHasLamOrApply fg)
+        then scanFns (S idx) rest fnRets lamsRev lamCnt fams fCnts hasApp
+        else
+          let nm = nodeMapOf fg
+              rm = rgnMapOf fg
+              rLim = length fg.regions
+              (l1, c1, f1, fc1, a1) = scanNodes idx fg fnRets rLim nm rm fg.nodes lamsRev lamCnt fams fCnts hasApp
+          in scanFns (S idx) rest fnRets l1 c1 f1 fc1 a1
 
-    assignSums : Nat -> List Nat -> List ClosFamily -> (List (Nat, Nat), List ClosFamily)
-    assignSums _ [] fams = ([], fams)
-    assignSums nextSid (cid :: rest) fams =
-      let fams1 = upsertFamily cid (\f => { sumId := nextSid } f) fams
-          (mp, fams2) = assignSums (S nextSid) rest fams1
-      in ((cid, nextSid) :: mp, fams2)
+    assignSums : Nat -> List Nat -> NatMap ClosFamily -> List (Nat, Nat) -> NatMap Nat ->
+                 (List (Nat, Nat), NatMap Nat, NatMap ClosFamily)
+    assignSums _ [] fams c2sRev c2sM = (c2sRev, c2sM, fams)
+    assignSums nextSid (cid :: rest) fams c2sRev c2sM =
+      let fam0  = fromMaybe (defaultFamily cid) (nmLookup cid fams)
+          fams1 = nmInsert cid ({ sumId := nextSid } fam0) fams
+      in assignSums (S nextSid) rest fams1 ((cid, nextSid) :: c2sRev) (nmInsert cid nextSid c2sM)
 
-    buildClosureSums : List Nat -> List ClosFamily -> List LambdaSite -> List (Nat, Nat) ->
+    finalizeFams : List Nat -> NatMap ClosFamily -> List ClosFamily
+    finalizeFams [] _ = []
+    finalizeFams (cid :: rest) fams =
+      case nmLookup cid fams of
+        Nothing  => finalizeFams rest fams
+        Just fam => ({ lambdaIndices := reverse fam.lambdaIndices } fam) :: finalizeFams rest fams
+
+    buildClosureSums : List ClosFamily -> NatMap LambdaSite -> NatMap Nat ->
                        List (Nat, List (List Ty))
-    buildClosureSums [] _ _ _ = []
-    buildClosureSums (cid :: rest) fams lams c2s =
-      case lookupFamily cid fams of
-        Nothing => buildClosureSums rest fams lams c2s
-        Just fam =>
-          let ctors = map (\idx => case listNth idx lams of
-                                     Just s  => rewriteClosureTyList c2s s.capTys
-                                     Nothing => []) fam.lambdaIndices
-          in (fam.sumId, ctors) :: buildClosureSums rest fams lams c2s
+    buildClosureSums [] _ _ = []
+    buildClosureSums (fam :: rest) lamsM c2sM =
+      let ctors = map (\idx => case nmLookup idx lamsM of
+                                 Just s  => rewriteClosureTyListMap c2sM s.capTys
+                                 Nothing => []) fam.lambdaIndices
+      in (fam.sumId, ctors) :: buildClosureSums rest lamsM c2sM

@@ -13,6 +13,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.Layout
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -27,7 +28,7 @@ public export
 nfGpuKernelBit : Bits16
 nfGpuKernelBit = 4
 
--- List & association helpers
+-- List, association & indexed graph helpers
 
 public export
 lookupAssoc : Eq k => k -> List (k, v) -> Maybe v
@@ -78,6 +79,67 @@ public export
 findSumCtors : Nat -> List (Nat, List (List Ty)) -> Maybe (List (List Ty))
 findSumCtors _ [] = Nothing
 findSumCtors sid ((s, cs) :: rest) = if s == sid then Just cs else findSumCtors sid rest
+
+public export
+buildNodeMap : FnGraph -> NatMap UOpNode
+buildNodeMap fg = go fg.nodes nmEmpty
+  where
+    go : List UOpNode -> NatMap UOpNode -> NatMap UOpNode
+    go [] acc = acc
+    go (nd :: rest) acc = go rest (nmInsert nd.nodeId nd acc)
+
+public export
+buildRgnMap : FnGraph -> NatMap RegionNode
+buildRgnMap fg = go fg.regions nmEmpty
+  where
+    go : List RegionNode -> NatMap RegionNode -> NatMap RegionNode
+    go [] acc = acc
+    go (rn :: rest) acc = go rest (nmInsert rn.rgnId rn acc)
+
+public export
+buildChildRgnMap : Bool -> List RegionNode -> NatMap (List RegionId)
+buildChildRgnMap stopAtNested rgns = go (reverse rgns) nmEmpty
+  where
+    isNested : RegionKind -> Bool
+    isNested RgnLambda     = True
+    isNested RgnMemo       = True
+    isNested RgnArrayBody  = True
+    isNested RgnRangeBody  = True
+    isNested RgnReduceBody = True
+    isNested RgnUpdateBody = True
+    isNested _             = False
+
+    go : List RegionNode -> NatMap (List RegionId) -> NatMap (List RegionId)
+    go [] acc = acc
+    go (rn :: rest) acc =
+      if stopAtNested && isNested rn.kind then go rest acc
+      else case rn.parent of
+             Nothing => go rest acc
+             Just p  => go rest (nmCons p rn.rgnId acc)
+
+public export
+buildNodesByRgnMap : List UOpNode -> NatMap (List UOpNode)
+buildNodesByRgnMap nds = go (reverse nds) nmEmpty
+  where
+    go : List UOpNode -> NatMap (List UOpNode) -> NatMap (List UOpNode)
+    go [] acc = acc
+    go (nd :: rest) acc = go rest (nmCons nd.home nd acc)
+
+public export
+buildSumCtorsMap : List (Nat, List (List Ty)) -> NatMap (List (List Ty))
+buildSumCtorsMap sums = go sums nmEmpty
+  where
+    go : List (Nat, List (List Ty)) -> NatMap (List (List Ty)) -> NatMap (List (List Ty))
+    go [] acc = acc
+    go ((sid, cs) :: rest) acc = go rest (nmInsert sid cs acc)
+
+public export
+resolveSubstM : Nat -> NatMap UOpId -> UOpId -> UOpId
+resolveSubstM Z _ u = u
+resolveSubstM (S fuel) mp u =
+  case nmLookup u mp of
+    Nothing => u
+    Just v  => if v == u then u else resolveSubstM fuel mp v
 
 -- Op classification & machine-checked structural proofs
 
@@ -174,15 +236,23 @@ isCallNode nd =
     _           => False
 
 startsWithStr : String -> String -> Bool
-startsWithStr pref s = isPrefixOf (unpack pref) (unpack s)
+startsWithStr pref s =
+  let plen = length pref
+  in length s >= plen && substr 0 plen s == pref
 
 containsSubstr : String -> String -> Bool
-containsSubstr needle hay = go (unpack needle) (unpack hay)
+containsSubstr needle hay =
+  let nlen = length needle
+      hlen = length hay
+  in if nlen == 0 then True
+     else if hlen < nlen then False
+     else go 0 (S (minus hlen nlen)) nlen
   where
-    go : List Char -> List Char -> Bool
-    go [] _ = True
-    go _ [] = False
-    go ns hs@(_ :: t) = isPrefixOf ns hs || go ns t
+    go : Nat -> Nat -> Nat -> Bool
+    go _ Z _ = False
+    go i (S rem) nlen =
+      if substr i nlen hay == needle then True
+      else go (S i) rem nlen
 
 public export
 isHelperName : String -> Bool
@@ -272,62 +342,88 @@ remapArgPayload f (ArgArrayUpdate r)  = ArgArrayUpdate (f r)
 remapArgPayload _ other               = other
 
 public export
-isRgnDescendantOf : FnGraph -> RegionId -> RegionId -> Bool
-isRgnDescendantOf fg cur anc = go (S (length fg.regions)) cur
-  where
-    go : Nat -> RegionId -> Bool
-    go Z r = r == anc
-    go (S fuel) r =
-      if r == anc then True
-      else case lookupRegion r fg.regions of
-             Just rn => case rn.parent of
-                          Just p  => go fuel p
-                          Nothing => False
-             Nothing => False
+isRgnDescendantOfM : Nat -> NatMap RegionNode -> RegionId -> RegionId -> Bool
+isRgnDescendantOfM Z _ cur anc = cur == anc
+isRgnDescendantOfM (S fuel) rm cur anc =
+  if cur == anc then True
+  else case nmLookup cur rm of
+         Just rn => case rn.parent of
+                      Just p  => isRgnDescendantOfM fuel rm p anc
+                      Nothing => False
+         Nothing => False
 
-isNestedScopeKind : RegionKind -> Bool
-isNestedScopeKind RgnLambda     = True
-isNestedScopeKind RgnMemo       = True
-isNestedScopeKind RgnArrayBody  = True
-isNestedScopeKind RgnRangeBody  = True
-isNestedScopeKind RgnReduceBody = True
-isNestedScopeKind RgnUpdateBody = True
-isNestedScopeKind _             = False
+public export
+isRgnDescendantOf : FnGraph -> RegionId -> RegionId -> Bool
+isRgnDescendantOf fg cur anc = isRgnDescendantOfM (S (length fg.regions)) (buildRgnMap fg) cur anc
+
+public export
+collectSubtreeRegionsM : Nat -> NatMap (List RegionId) -> RegionId -> List RegionId
+collectSubtreeRegionsM limit childMap start = go limit [start] nsEmpty []
+  where
+    pushKids : List RegionId -> List RegionId -> List RegionId
+    pushKids [] stk = stk
+    pushKids (c :: cs) stk = c :: pushKids cs stk
+
+    go : Nat -> List RegionId -> NatSet -> List RegionId -> List RegionId
+    go _ [] _ acc = reverse acc
+    go Z _ _ acc = reverse acc
+    go (S fuel) (r :: stk) vis acc =
+      if nsMember r vis then go fuel stk vis acc
+      else
+        let kids = fromMaybe [] (nmLookup r childMap)
+        in go fuel (pushKids kids stk) (nsInsert r vis) (r :: acc)
 
 public export
 collectSubtreeRegions : Bool -> FnGraph -> RegionId -> List RegionId
-collectSubtreeRegions stopAtNested fg start = go (S (length fg.regions)) [start] []
-  where
-    childrenOf : RegionId -> List RegionId
-    childrenOf r =
-      map (.rgnId) (filter (\rn =>
-        rn.parent == Just r && not (stopAtNested && isNestedScopeKind rn.kind)) fg.regions)
+collectSubtreeRegions stopAtNested fg start =
+  collectSubtreeRegionsM (S (length fg.regions)) (buildChildRgnMap stopAtNested fg.regions) start
 
-    go : Nat -> List RegionId -> List RegionId -> List RegionId
-    go _ [] acc = reverse acc
-    go Z _ acc = reverse acc
-    go (S fuel) (r :: stk) acc =
-      if elem r acc then go fuel stk acc
-      else go fuel (childrenOf r ++ stk) (r :: acc)
+public export
+collectReachableRegionsM : Nat -> NatMap UOpNode -> NatMap RegionNode -> RegionId -> List RegionId
+collectReachableRegionsM limit nm rm rootR = go limit [rootR] nsEmpty []
+  where
+    pushList : List RegionId -> List RegionId -> List RegionId
+    pushList [] stk = stk
+    pushList (x :: xs) stk = x :: pushList xs stk
+
+    pushArgKids : ArgPayload -> List RegionId -> List RegionId
+    pushArgKids (ArgRegion r)       stk = r :: stk
+    pushArgKids (ArgSwitch arms d)  stk = pushList (map Builtin.snd arms) (d :: stk)
+    pushArgKids (ArgWait r c)       stk = r :: c :: stk
+    pushArgKids (ArgLambda _ r)     stk = r :: stk
+    pushArgKids (ArgMemoDelay _ r)  stk = r :: stk
+    pushArgKids (ArgArrayBuild _ r) stk = r :: stk
+    pushArgKids (ArgRange _ r)      stk = r :: stk
+    pushArgKids (ArgReduce _ r)     stk = r :: stk
+    pushArgKids (ArgArrayUpdate r)  stk = r :: stk
+    pushArgKids _                   stk = stk
+
+    pushStmtsKids : List UOpId -> List RegionId -> List RegionId
+    pushStmtsKids [] stk = stk
+    pushStmtsKids (s :: ss) stk =
+      let stk1 = case nmLookup s nm of
+                   Just nd => pushArgKids nd.arg stk
+                   Nothing => stk
+      in pushStmtsKids ss stk1
+
+    go : Nat -> List RegionId -> NatSet -> List RegionId -> List RegionId
+    go _ [] _ acc = reverse acc
+    go Z _ _ acc = reverse acc
+    go (S fuel) (r :: stk) vis acc =
+      if nsMember r vis then go fuel stk vis acc
+      else case nmLookup r rm of
+             Nothing => go fuel stk (nsInsert r vis) acc
+             Just rn =>
+               let stk1 = case nmLookup rn.term nm of
+                            Just nd => pushArgKids nd.arg stk
+                            Nothing => stk
+                   stk2 = pushStmtsKids rn.stmts stk1
+               in go fuel stk2 (nsInsert r vis) (r :: acc)
 
 public export
 collectReachableRegions : FnGraph -> List RegionId
-collectReachableRegions fg = go (S (length fg.regions)) [fg.root] []
-  where
-    directChildren : RegionNode -> List RegionId
-    directChildren rn =
-      let stKids = concatMap (\s => maybe [] (\nd => argChildRegions nd.arg) (lookupNode s fg.nodes)) rn.stmts
-          tmKids = maybe [] (\nd => argChildRegions nd.arg) (lookupNode rn.term fg.nodes)
-      in stKids ++ tmKids
-
-    go : Nat -> List RegionId -> List RegionId -> List RegionId
-    go _ [] acc = reverse acc
-    go Z _ acc = reverse acc
-    go (S fuel) (r :: stk) acc =
-      if elem r acc then go fuel stk acc
-      else case lookupRegion r fg.regions of
-             Nothing => go fuel stk acc
-             Just rn => go fuel (stk ++ directChildren rn) (r :: acc)
+collectReachableRegions fg =
+  collectReachableRegionsM (S (length fg.regions)) (buildNodeMap fg) (buildRgnMap fg) fg.root
 
 public export
 switchArmFor : UOpNode -> Integer -> RegionId
@@ -341,16 +437,22 @@ switchArmFor sw key =
     findArm ((k, r) :: rest) d = if k == key then r else findArm rest d
 
 public export
-findKnownCon : FnGraph -> RegionId -> UOpId -> Maybe (Nat, Nat, List UOpId)
-findKnownCon fg curR val =
-  case lookupNode val fg.nodes of
+findKnownConM : Nat -> NatMap UOpNode -> NatMap RegionNode -> RegionId -> UOpId ->
+                Maybe (Nat, Nat, List UOpId)
+findKnownConM rLim nm rm curR val =
+  case nmLookup val nm of
     Nothing => Nothing
     Just nd =>
-      if not (isRgnDescendantOf fg curR nd.home) then Nothing
+      if not (isRgnDescendantOfM rLim rm curR nd.home) then Nothing
       else case matchConOrAtom nd of
              Nothing => Nothing
              Just (sid, cid) =>
                if nd.op == OpCon then Just (sid, cid, nd.src) else Just (sid, cid, [])
+
+public export
+findKnownCon : FnGraph -> RegionId -> UOpId -> Maybe (Nat, Nat, List UOpId)
+findKnownCon fg curR val =
+  findKnownConM (S (length fg.regions)) (buildNodeMap fg) (buildRgnMap fg) curR val
 
 public export
 normalizeDenseIds : FnGraph -> FnGraph
@@ -358,10 +460,10 @@ normalizeDenseIds fg =
   if isDense 0 fg.nodes && isDenseR 0 fg.regions && fg.root < length fg.regions
     then fg
     else
-      let nMap = buildMap 0 (map (.nodeId) fg.nodes)
-          rMap = buildMap 0 (map (.rgnId) fg.regions)
-          mapN = \u => fromMaybe u (lookupAssoc u nMap)
-          mapR = \r => fromMaybe r (lookupAssoc r rMap)
+      let nMap = buildMapN 0 fg.nodes nmEmpty
+          rMap = buildMapR 0 fg.regions nmEmpty
+          mapN = \u => fromMaybe u (nmLookup u nMap)
+          mapR = \r => fromMaybe r (nmLookup r rMap)
           nds' = map (\n => MkUOpNode (mapN n.nodeId) n.op n.flags n.ty (mapR n.home)
                               (map mapN n.src) (remapArgPayload mapR n.arg)) fg.nodes
           rgs' = map (\r => MkRegionNode (mapR r.rgnId) (map mapR r.parent) r.kind
@@ -376,9 +478,13 @@ normalizeDenseIds fg =
     isDenseR _ [] = True
     isDenseR i (r :: rs) = r.rgnId == i && isDenseR (S i) rs
 
-    buildMap : Nat -> List Nat -> List (Nat, Nat)
-    buildMap _ [] = []
-    buildMap i (k :: ks) = (k, i) :: buildMap (S i) ks
+    buildMapN : Nat -> List UOpNode -> NatMap Nat -> NatMap Nat
+    buildMapN _ [] acc = acc
+    buildMapN i (n :: ns) acc = buildMapN (S i) ns (nmInsert n.nodeId i acc)
+
+    buildMapR : Nat -> List RegionNode -> NatMap Nat -> NatMap Nat
+    buildMapR _ [] acc = acc
+    buildMapR i (r :: rs) acc = buildMapR (S i) rs (nmInsert r.rgnId i acc)
 
 -- Function inline classification (`classifyFn`)
 
@@ -401,13 +507,13 @@ public export
 emptyInlineInfo : FnInlineInfo
 emptyInlineInfo = MkFnInlineInfo False False False False False False False False False False Nothing
 
-uniqueParamAlwaysLiveAtExit : FnGraph -> UOpId -> Nat -> Bool
-uniqueParamAlwaysLiveAtExit fg pId pSumId = checkRgns fg.regions False
+uniqueParamAlwaysLiveAtExit : NatMap UOpNode -> List RegionNode -> UOpId -> Nat -> Bool
+uniqueParamAlwaysLiveAtExit nm rgns pId pSumId = checkRgns rgns False
   where
     checkRgns : List RegionNode -> Bool -> Bool
     checkRgns [] anyRet = anyRet
     checkRgns (rn :: rest) anyRet =
-      case lookupNode rn.term fg.nodes of
+      case nmLookup rn.term nm of
         Nothing => checkRgns rest anyRet
         Just tn =>
           case tn.op of
@@ -419,7 +525,7 @@ uniqueParamAlwaysLiveAtExit fg pId pSumId = checkRgns fg.regions False
               case tn.src of
                 [rv] =>
                   if rv == pId then checkRgns rest True
-                  else case lookupNode rv fg.nodes of
+                  else case nmLookup rv nm of
                          Just rnd =>
                            case (rnd.op, rnd.arg) of
                              (OpCon, ArgCon s _ _) =>
@@ -431,36 +537,58 @@ uniqueParamAlwaysLiveAtExit fg pId pSumId = checkRgns fg.regions False
                 _ => False
             _ => False
 
+record NodeScanAcc where
+  constructor MkNodeScanAcc
+  hasSuBlock0 : Bool
+  hasMF       : Bool
+  hasExit     : Bool
+  hasJoin     : Bool
+  anyBlock    : Bool
+  leafOk      : Bool
+  nonCafDels  : Nat
+  delayOther  : Bool
+  nNodes      : Nat
+  nodeMap     : NatMap UOpNode
+
+scanFnNodes : List UOpNode -> NodeScanAcc -> NodeScanAcc
+scanFnNodes [] acc = acc
+scanFnNodes (nd :: rest) acc =
+  let op      = nd.op
+      suB     = acc.hasSuBlock0 || op == OpDup || op == OpDrop || op == OpReset
+                || op == OpReuse || isNoClauseCrash nd
+      mf      = acc.hasMF || op == OpMemoForce
+      ex      = acc.hasExit || op == OpReturn || op == OpTailCall
+      jn      = acc.hasJoin || op == OpJoin || op == OpJump
+      blk     = isBlockOp op
+      anyB    = acc.anyBlock || blk
+      nonLeaf = blk || op == OpCall || op == OpTailCall ||
+                (op == OpCrash &&
+                  case nd.arg of
+                    ArgCrash CrashPremiseFalse _ => False
+                    _ => True)
+      lOk     = acc.leafOk && not nonLeaf
+      isNCD   = case (op, nd.arg) of
+                  (OpMemoDelay, ArgMemoDelay False _) => True
+                  _ => False
+      ncdCnt  = if isNCD then S acc.nonCafDels else acc.nonCafDels
+      dOth    = acc.delayOther || (not isNCD && nonLeaf)
+      nm'     = nmInsert nd.nodeId nd acc.nodeMap
+  in scanFnNodes rest (MkNodeScanAcc suB mf ex jn anyB lOk ncdCnt dOth (S acc.nNodes) nm')
+
 public export
 classifyFn : FnGraph -> FnInlineInfo
 classifyFn fg =
   case lookupRegion fg.root fg.regions of
     Nothing => emptyInlineInfo
     Just root =>
-      let hasSuBlock0 = any (\nd => nd.op == OpDup || nd.op == OpDrop || nd.op == OpReset
-                                    || nd.op == OpReuse || isNoClauseCrash nd) fg.nodes
-          hasMF       = any (\nd => nd.op == OpMemoForce) fg.nodes
-          hasExit     = any (\nd => nd.op == OpReturn || nd.op == OpTailCall) fg.nodes
-          hasJoin     = any (\nd => nd.op == OpJoin || nd.op == OpJump) fg.nodes
-          anyBlock    = any (\nd => isBlockOp nd.op) fg.nodes
-          isNonLeaf   = \nd : UOpNode =>
-                          isBlockOp nd.op || nd.op == OpCall || nd.op == OpTailCall ||
-                          (nd.op == OpCrash &&
-                            case nd.arg of
-                              ArgCrash CrashPremiseFalse _ => False
-                              _ => True)
-          leafOk      = not (any isNonLeaf fg.nodes)
-          isNonCafDel = \nd : UOpNode =>
-                          case (nd.op, nd.arg) of
-                            (OpMemoDelay, ArgMemoDelay False _) => True
-                            _ => False
-          nonCafDels  = length (filter isNonCafDel fg.nodes)
-          delayOther  = any (\nd => not (isNonCafDel nd) && isNonLeaf nd) fg.nodes
+      let sc          = scanFnNodes fg.nodes (MkNodeScanAcc False False False False False True 0 False 0 nmEmpty)
+          nm          = sc.nodeMap
           helper      = isHelperName fg.fnName
           nRgns       = length fg.regions
-          nNodes      = length fg.nodes
-          (rebuildsU, hasSuBlock) = checkUniqueParams 0 fg.params root.params leafOk helper nRgns nNodes False hasSuBlock0
-          rt          = lookupNode root.term fg.nodes
+          nNodes      = sc.nNodes
+          (rebuildsU, hasSuBlock) =
+            checkUniqueParams nm 0 fg.params root.params sc.leafOk helper nRgns nNodes False sc.hasSuBlock0
+          rt          = nmLookup root.term nm
           ret1        = case rt of
                           Just tn => tn.op == OpReturn && length tn.src == 1
                           Nothing => False
@@ -469,186 +597,208 @@ classifyFn fg =
                           Nothing => False
           rv0         = case rt of
                           Just tn => case tn.src of
-                                       [v] => if ret1 then lookupNode v fg.nodes else Nothing
+                                       [v] => if ret1 then nmLookup v nm else Nothing
                                        _   => Nothing
                           Nothing => Nothing
-          ok1Rgn      = not hasSuBlock && not anyBlock && nRgns == 1
+          ok1Rgn      = not hasSuBlock && not sc.anyBlock && nRgns == 1
           stmtLimit   : Nat
           stmtLimit   = case rv0 of
                           Just r => if r.op == OpCon then 48 else 24
                           Nothing => 24
-          leafTiny1   = leafOk && not rebuildsU && nRgns == 1
+          leafTiny1   = sc.leafOk && not rebuildsU && nRgns == 1
                         && length root.stmts <= stmtLimit && nNodes <= 80 && ret1
-          singleUse1  = ok1Rgn && (ret1 || tail1) && (leafOk || helper)
+          singleUse1  = ok1Rgn && (ret1 || tail1) && (sc.leafOk || helper)
           tinyLam1    = ok1Rgn && ret1 && isLamHelperName fg.fnName && length root.stmts <= 4
-          tinyDel     = not hasSuBlock && not delayOther && nonCafDels == 1
+          tinyDel     = not hasSuBlock && not sc.delayOther && sc.nonCafDels == 1
                         && nRgns == 2 && nNodes <= 12
                         && (case rv0 of Just r => r.op == OpMemoDelay; Nothing => False)
-          noNonRootPs = not hasJoin && all (\rn => rn.rgnId == fg.root || null rn.params) fg.regions
-          leafTinySw  = leafOk && not rebuildsU && noNonRootPs && nRgns >= 2 && nRgns <= 8 && nNodes <= 40
-          singleUseSw = not hasSuBlock && not anyBlock && noNonRootPs && hasExit
-                        && nRgns >= 2 && nRgns <= 16 && nNodes <= 80 && (leafOk || helper)
-          swParamIdx  = findSwitchParam root rt
+          noNonRootPs = not sc.hasJoin && all (\rn => rn.rgnId == fg.root || null rn.params) fg.regions
+          leafTinySw  = sc.leafOk && not rebuildsU && noNonRootPs && nRgns >= 2 && nRgns <= 8 && nNodes <= 40
+          singleUseSw = not hasSuBlock && not sc.anyBlock && noNonRootPs && sc.hasExit
+                        && nRgns >= 2 && nRgns <= 16 && nNodes <= 80 && (sc.leafOk || helper)
+          swParamIdx  = findSwitchParam nm root rt
           conDisp     = swParamIdx == Just 0 && not hasSuBlock && nRgns >= 2 && nRgns <= 32
-                        && checkConDispatch fg.regions False
+                        && checkConDispatch nm fg.regions False
       in MkFnInlineInfo hasSuBlock leafTiny1 leafTinySw singleUse1 singleUseSw
-                        tinyLam1 tinyDel conDisp hasMF hasExit swParamIdx
+                        tinyLam1 tinyDel conDisp sc.hasMF sc.hasExit swParamIdx
   where
-    checkUniqueParams : Nat -> List (Ty, OwnershipMode) -> List UOpId -> Bool -> Bool -> Nat -> Nat ->
-                        Bool -> Bool -> (Bool, Bool)
-    checkUniqueParams _ [] _ _ _ _ _ reb su = (reb, su)
-    checkUniqueParams pi ((ty, mode) :: ps) rps leafOk helper nRgns nNodes reb su =
+    checkUniqueParams : NatMap UOpNode -> Nat -> List (Ty, OwnershipMode) -> List UOpId ->
+                        Bool -> Bool -> Nat -> Nat -> Bool -> Bool -> (Bool, Bool)
+    checkUniqueParams _ _ [] _ _ _ _ _ reb su = (reb, su)
+    checkUniqueParams nm pi ((ty, mode) :: ps) rps leafOk helper nRgns nNodes reb su =
       case (mode, ty) of
         (Unique, TSum sid) =>
           let liveLeaf = leafOk && case nthList pi rps of
-                                     Just pid => uniqueParamAlwaysLiveAtExit fg pid sid
+                                     Just pid => uniqueParamAlwaysLiveAtExit nm fg.regions pid sid
                                      Nothing  => False
           in if liveLeaf
-               then checkUniqueParams (S pi) ps rps leafOk helper nRgns nNodes reb su
+               then checkUniqueParams nm (S pi) ps rps leafOk helper nRgns nNodes reb su
                else let su' = if helper && nRgns <= 12 && nNodes <= 120 then su else True
-                    in checkUniqueParams (S pi) ps rps leafOk helper nRgns nNodes True su'
-        _ => checkUniqueParams (S pi) ps rps leafOk helper nRgns nNodes reb su
+                    in checkUniqueParams nm (S pi) ps rps leafOk helper nRgns nNodes True su'
+        _ => checkUniqueParams nm (S pi) ps rps leafOk helper nRgns nNodes reb su
 
     findIdxOf : UOpId -> Nat -> List UOpId -> Maybe Nat
     findIdxOf _ _ [] = Nothing
     findIdxOf u i (x :: xs) = if x == u then Just i else findIdxOf u (S i) xs
 
-    findSwitchParam : RegionNode -> Maybe UOpNode -> Maybe Nat
-    findSwitchParam root (Just tn) =
+    findSwitchParam : NatMap UOpNode -> RegionNode -> Maybe UOpNode -> Maybe Nat
+    findSwitchParam nm root (Just tn) =
       case (tn.op, tn.arg, tn.src) of
         (OpSwitch, ArgSwitch _ _, [sc]) =>
-          let pureSt = all (\s => maybe False (\n => opRole n.op == RolePure) (lookupNode s fg.nodes)) root.stmts
+          let pureSt = all (\s => maybe False (\n => opRole n.op == RolePure) (nmLookup s nm)) root.stmts
           in if not pureSt then Nothing
-             else case lookupNode sc fg.nodes of
+             else case nmLookup sc nm of
                     Just sn => case (sn.op, sn.src) of
                                  (OpTag, [p]) => findIdxOf p 0 root.params
                                  _            => Nothing
                     Nothing => Nothing
         _ => Nothing
-    findSwitchParam _ Nothing = Nothing
+    findSwitchParam _ _ Nothing = Nothing
 
-    checkConDispatch : List RegionNode -> Bool -> Bool
-    checkConDispatch [] anyCon = anyCon
-    checkConDispatch (rn :: rest) anyCon =
-      if rn.rgnId == fg.root then checkConDispatch rest anyCon
+    checkConDispatch : NatMap UOpNode -> List RegionNode -> Bool -> Bool
+    checkConDispatch _ [] anyCon = anyCon
+    checkConDispatch nm (rn :: rest) anyCon =
+      if rn.rgnId == fg.root then checkConDispatch nm rest anyCon
       else if not (null rn.params) then False
-      else case lookupNode rn.term fg.nodes of
+      else case nmLookup rn.term nm of
              Nothing => False
              Just tn =>
                if tn.op == OpUnreachable || tn.op == OpCrash
-                 then checkConDispatch rest anyCon
+                 then checkConDispatch nm rest anyCon
                  else case (tn.op, tn.src) of
                         (OpReturn, [retV]) =>
-                          case lookupNode retV fg.nodes of
+                          case nmLookup retV nm of
                             Nothing => False
                             Just rv =>
                               if rv.home /= rn.rgnId || isNothing (matchConOrAtom rv) then False
                               else
-                                let stOk = all (\s => s == retV || maybe False (\n => n.op == OpField || n.op == OpConst) (lookupNode s fg.nodes)) rn.stmts
-                                    srcOk = all (\s => maybe False (\n => n.home == fg.root || n.home == rn.rgnId) (lookupNode s fg.nodes)) rv.src
-                                in if stOk && srcOk then checkConDispatch rest True else False
+                                let stOk = all (\s => s == retV || maybe False (\n => n.op == OpField || n.op == OpConst) (nmLookup s nm)) rn.stmts
+                                    srcOk = all (\s => maybe False (\n => n.home == fg.root || n.home == rn.rgnId) (nmLookup s nm)) rv.src
+                                in if stOk && srcOk then checkConDispatch nm rest True else False
                         _ => False
 
--- Local constructor/field/tag folding (incl. OpCon eta-reduction)
-
-eraseStmtEverywhere : UOpId -> List RegionNode -> List RegionNode
-eraseStmtEverywhere uid = map (\rn => { stmts := filter (/= uid) rn.stmts } rn)
+-- Local constructor/field/tag folding (batched O(N log N) per round, incl. OpCon eta-reduction)
 
 public export
-foldLocalConFields : UIRModule -> FnGraph -> FnGraph
-foldLocalConFields mod fg =
+foldLocalConFieldsWithMap : NatMap (List (List Ty)) -> FnGraph -> (FnGraph, Bool)
+foldLocalConFieldsWithMap sumMap fg =
   if any (\nd => nd.op == OpReset || nd.op == OpReuse || nd.op == OpHole) fg.nodes
-    then fg
-    else go (S (length fg.nodes)) fg
+    then (fg, False)
+    else if not (any (\nd => nd.op == OpField || nd.op == OpTag || nd.op == OpCon) fg.nodes)
+      then (fg, False)
+      else go (S (length fg.nodes)) fg False
   where
-    checkEtaFields : List UOpNode -> Nat -> Nat -> Nat -> List UOpId -> Maybe UOpId -> Maybe UOpId
+    checkEtaFields : NatMap UOpNode -> Nat -> Nat -> Nat -> List UOpId -> Maybe UOpId -> Maybe UOpId
     checkEtaFields _ _ _ _ [] mBase = mBase
-    checkEtaFields nodes sid cid fi (fv :: rest) mBase =
-      case lookupNode fv nodes of
+    checkEtaFields nm sid cid fi (fv :: rest) mBase =
+      case nmLookup fv nm of
         Just fnd =>
           case (fnd.op, fnd.arg, fnd.src) of
             (OpField, ArgField s c f, [cand]) =>
               if s == sid && c == cid && f == fi then
                 case mBase of
-                  Nothing => checkEtaFields nodes sid cid (S fi) rest (Just cand)
-                  Just b  => if b == cand then checkEtaFields nodes sid cid (S fi) rest (Just b) else Nothing
+                  Nothing => checkEtaFields nm sid cid (S fi) rest (Just cand)
+                  Just b  => if b == cand then checkEtaFields nm sid cid (S fi) rest (Just b) else Nothing
               else Nothing
             _ => Nothing
         Nothing => Nothing
 
-    stepNodes : List UOpNode -> FnGraph -> (FnGraph, Bool)
-    stepNodes [] g = (g, False)
-    stepNodes (nd0 :: rest) g =
-      case lookupNode nd0.nodeId g.nodes of
-        Nothing => stepNodes rest g
-        Just nd =>
-          -- Case 1: OpCon eta-reduction: Con(Field 0 x, Field 1 x, ...) -> x
-          let tryEta : Maybe FnGraph
-              tryEta =
-                case (nd.op, nd.arg) of
-                  (OpCon, ArgCon sid cid 0) =>
-                    if nd.flags /= 0 || null nd.src then Nothing
-                    else case findSumCtors sid mod.sums >>= nthList cid of
-                           Nothing => Nothing
-                           Just ctorTys =>
-                             if length ctorTys /= length nd.src then Nothing
-                             else case checkEtaFields g.nodes sid cid 0 nd.src Nothing of
+    scanPass : Nat -> NatMap UOpNode -> NatMap RegionNode -> List UOpNode ->
+               NatMap UOpId -> NatSet -> NatMap UOpNode -> NatSet -> Bool ->
+               (NatMap UOpId, NatSet, NatMap UOpNode, NatSet, Bool)
+    scanPass _ _ _ [] subst killed tConsts erased prog = (subst, killed, tConsts, erased, prog)
+    scanPass rLim nm rm (nd :: rest) subst killed tConsts erased prog =
+      -- Case 1: OpCon eta-reduction: Con(Field 0 x, Field 1 x, ...) -> x
+      let tryEta : Maybe UOpId
+          tryEta =
+            case (nd.op, nd.arg) of
+              (OpCon, ArgCon sid cid 0) =>
+                if nd.flags /= 0 || null nd.src then Nothing
+                else case nmLookup sid sumMap >>= nthList cid of
+                       Nothing => Nothing
+                       Just ctorTys =>
+                         if length ctorTys /= length nd.src then Nothing
+                         else case checkEtaFields nm sid cid 0 nd.src Nothing of
+                                Nothing => Nothing
+                                Just base =>
+                                  case nmLookup base nm of
                                     Nothing => Nothing
-                                    Just base =>
-                                      case lookupNode base g.nodes of
-                                        Nothing => Nothing
-                                        Just bnd =>
-                                          let bHasMask = case (bnd.op, bnd.arg) of
-                                                           (OpCon, ArgCon _ _ m) => m /= 0
-                                                           _ => False
-                                          in if bnd.ty == nd.ty && isRgnDescendantOf g nd.home bnd.home && not bHasMask
-                                               then
-                                                 let g1 = replaceAllUses nd.nodeId base g
-                                                     g2 = killNode nd.nodeId nd.home g1
-                                                     g3 = { regions := eraseStmtEverywhere nd.nodeId g2.regions } g2
-                                                 in Just g3
-                                               else Nothing
-                  _ => Nothing
-          in case tryEta of
-               Just g' => (g', True)
-               Nothing =>
-                 -- Case 2: Field(Con) -> field arg, Tag(Con/Atom) -> Const u32 cid
-                 case (nd.op, nd.src) of
-                   (OpField, [src0]) =>
-                     case (nd.arg, findKnownCon g nd.home src0) of
-                       (ArgField asid acid afi, Just (sid, cid, flds)) =>
-                         if sid == asid && cid == acid then
-                           case nthList afi flds of
-                             Just rep =>
-                               let g1 = replaceAllUses nd.nodeId rep g
-                                   g2 = killNode nd.nodeId nd.home g1
-                                   g3 = { regions := eraseStmtEverywhere nd.nodeId g2.regions } g2
-                               in (g3, True)
-                             Nothing => stepNodes rest g
-                         else stepNodes rest g
-                       _ => stepNodes rest g
-                   (OpTag, [src0]) =>
-                     case findKnownCon g nd.home src0 of
-                       Just (_, cid, _) =>
-                         let cNd = MkUOpNode nd.nodeId OpConst 0 (TInt W32 Unsigned) nd.home []
-                                     (ArgConst (CBits W32 Unsigned (cast cid)))
-                             g1  = { nodes := replaceNode cNd g.nodes
-                                   , regions := eraseStmtEverywhere nd.nodeId g.regions } g
-                         in (g1, True)
-                       Nothing => stepNodes rest g
-                   _ => stepNodes rest g
+                                    Just bnd =>
+                                      let bHasMask = case (bnd.op, bnd.arg) of
+                                                       (OpCon, ArgCon _ _ m) => m /= 0
+                                                       _ => False
+                                      in if bnd.ty == nd.ty && isRgnDescendantOfM rLim rm nd.home bnd.home && not bHasMask
+                                           then Just base
+                                           else Nothing
+              _ => Nothing
+      in case tryEta of
+           Just base =>
+             scanPass rLim nm rm rest (nmInsert nd.nodeId base subst)
+               (nsInsert nd.nodeId killed) tConsts (nsInsert nd.nodeId erased) True
+           Nothing =>
+             -- Case 2: Field(Con) -> field arg, Tag(Con/Atom) -> Const u32 cid
+             case (nd.op, nd.src) of
+               (OpField, [src0]) =>
+                 case (nd.arg, findKnownConM rLim nm rm nd.home src0) of
+                   (ArgField asid acid afi, Just (sid, cid, flds)) =>
+                     if sid == asid && cid == acid then
+                       case nthList afi flds of
+                         Just rep =>
+                           scanPass rLim nm rm rest (nmInsert nd.nodeId rep subst)
+                             (nsInsert nd.nodeId killed) tConsts (nsInsert nd.nodeId erased) True
+                         Nothing => scanPass rLim nm rm rest subst killed tConsts erased prog
+                     else scanPass rLim nm rm rest subst killed tConsts erased prog
+                   _ => scanPass rLim nm rm rest subst killed tConsts erased prog
+               (OpTag, [src0]) =>
+                 case findKnownConM rLim nm rm nd.home src0 of
+                   Just (_, cid, _) =>
+                     let cNd = MkUOpNode nd.nodeId OpConst 0 (TInt W32 Unsigned) nd.home []
+                                 (ArgConst (CBits W32 Unsigned (cast cid)))
+                     in scanPass rLim nm rm rest subst killed
+                          (nmInsert nd.nodeId cNd tConsts) (nsInsert nd.nodeId erased) True
+                   Nothing => scanPass rLim nm rm rest subst killed tConsts erased prog
+               _ => scanPass rLim nm rm rest subst killed tConsts erased prog
 
-    go : Nat -> FnGraph -> FnGraph
-    go Z g = g
-    go (S fuel) g =
-      let (g1, prog) = stepNodes g.nodes g
-      in if prog then go fuel g1 else g1
+    applyBatch : Nat -> NatMap UOpId -> NatSet -> NatMap UOpNode -> NatSet -> FnGraph -> FnGraph
+    applyBatch nLim subst killed tConsts erased g =
+      let hasSub = not (nmIsEmpty subst)
+          nds' = map (\nd =>
+                   if nsMember nd.nodeId killed then
+                     MkUOpNode nd.nodeId OpConst 0 TUnit nd.home [] (ArgConst CUnit)
+                   else case nmLookup nd.nodeId tConsts of
+                          Just cNd => cNd
+                          Nothing  =>
+                            if hasSub then { src := map (resolveSubstM nLim subst) nd.src } nd
+                            else nd) g.nodes
+          rgs' = if nsIsEmpty erased then g.regions
+                 else map (\rn => { stmts := filter (\s => not (nsMember s erased)) rn.stmts } rn) g.regions
+      in { nodes := nds', regions := rgs' } g
+
+    go : Nat -> FnGraph -> Bool -> (FnGraph, Bool)
+    go Z g anyP = (g, anyP)
+    go (S fuel) g anyP =
+      let nm   = buildNodeMap g
+          rm   = buildRgnMap g
+          rLim = S (length g.regions)
+          (subst, killed, tConsts, erased, prog) =
+            scanPass rLim nm rm g.nodes nmEmpty nsEmpty nmEmpty nsEmpty False
+      in if not prog then (g, anyP)
+         else
+           let g1 = applyBatch (S (length g.nodes)) subst killed tConsts erased g
+           in go fuel g1 True
+
+public export
+foldLocalConFields : UIRModule -> FnGraph -> FnGraph
+foldLocalConFields mod fg =
+  Builtin.fst (foldLocalConFieldsWithMap (buildSumCtorsMap mod.sums) fg)
 
 -- Constant switch folding
 
 public export
 foldConstSwitches : FnGraph -> (FnGraph, Bool)
-foldConstSwitches fg = go (S (length fg.regions)) fg False
+foldConstSwitches fg =
+  if not (any (\nd => nd.op == OpSwitch) fg.nodes) then (fg, False)
+  else go (S (length fg.regions)) fg False
   where
     constKey : UOpNode -> Maybe Integer
     constKey sc =
@@ -659,40 +809,50 @@ foldConstSwitches fg = go (S (length fg.regions)) fg False
           Just (if b then 1 else 0)
         _ => Nothing
 
-    stepRgns : List RegionNode -> FnGraph -> (FnGraph, Bool)
-    stepRgns [] g = (g, False)
-    stepRgns (rn0 :: rest) g =
-      case lookupRegion rn0.rgnId g.regions of
-        Nothing => stepRgns rest g
-        Just rn =>
-          case lookupNode rn.term g.nodes of
-            Just sw =>
-              case (sw.op, sw.arg, sw.src) of
-                (OpSwitch, ArgSwitch _ _, [scId]) =>
-                  case lookupNode scId g.nodes >>= constKey of
-                    Nothing => stepRgns rest g
-                    Just kv =>
-                      let chosen = switchArmFor sw kv
-                      in if chosen == rn.rgnId then stepRgns rest g
-                         else case lookupRegion chosen g.regions of
-                                Just cr =>
-                                  if not (null cr.params) then stepRgns rest g
-                                  else
-                                    let g1  = reparentRegion chosen rn.rgnId g
-                                        rn' = { stmts := rn.stmts ++ cr.stmts, term := cr.term } rn
-                                        g2  = killNode rn.term rn.rgnId g1
-                                        cr' = MkRegionNode chosen Nothing RgnSwitchArm [] [] 0
-                                        g3  = { regions := replaceRegion cr' (replaceRegion rn' g2.regions) } g2
-                                    in (g3, True)
-                                Nothing => stepRgns rest g
-                _ => stepRgns rest g
-            Nothing => stepRgns rest g
+    findConstSwitch : NatMap UOpNode -> NatMap RegionNode -> List RegionNode ->
+                      Maybe (RegionNode, RegionNode)
+    findConstSwitch _ _ [] = Nothing
+    findConstSwitch nm rm (rn :: rest) =
+      case nmLookup rn.term nm of
+        Just sw =>
+          case (sw.op, sw.arg, sw.src) of
+            (OpSwitch, ArgSwitch _ _, [scId]) =>
+              case nmLookup scId nm >>= constKey of
+                Nothing => findConstSwitch nm rm rest
+                Just kv =>
+                  let chosen = switchArmFor sw kv
+                  in if chosen == rn.rgnId then findConstSwitch nm rm rest
+                     else case nmLookup chosen rm of
+                            Just cr =>
+                              if not (null cr.params) then findConstSwitch nm rm rest
+                              else Just (rn, cr)
+                            Nothing => findConstSwitch nm rm rest
+            _ => findConstSwitch nm rm rest
+        Nothing => findConstSwitch nm rm rest
 
     go : Nat -> FnGraph -> Bool -> (FnGraph, Bool)
     go Z g anyC = (g, anyC)
     go (S fuel) g anyC =
-      let (g1, prog) = stepRgns g.regions g
-      in if prog then go fuel g1 True else (g1, anyC)
+      let nm = buildNodeMap g
+          rm = buildRgnMap g
+      in case findConstSwitch nm rm g.regions of
+           Nothing => (g, anyC)
+           Just (rn, cr) =>
+             let chosen = cr.rgnId
+                 nds' = map (\nd =>
+                          if nd.nodeId == rn.term then
+                            MkUOpNode nd.nodeId OpConst 0 TUnit rn.rgnId [] (ArgConst CUnit)
+                          else if nd.home == chosen then
+                            { home := rn.rgnId } nd
+                          else nd) g.nodes
+                 rn' = { stmts := rn.stmts ++ cr.stmts, term := cr.term } rn
+                 cr' = MkRegionNode chosen Nothing RgnSwitchArm [] [] 0
+                 rgs' = map (\r =>
+                          if r.rgnId == rn.rgnId then rn'
+                          else if r.rgnId == chosen then cr'
+                          else if r.parent == Just chosen then { parent := Just rn.rgnId } r
+                          else r) g.regions
+             in go fuel ({ nodes := nds', regions := rgs' } g) True
 
 -- Pure-arm boolean switch if-conversion (`Switch -> OpWhere`)
 
@@ -750,12 +910,21 @@ ifConvertPureSwitches fg0 =
   if any (\nd => nd.op == OpDup || nd.op == OpDrop || nd.op == OpReset
                  || nd.op == OpReuse || nd.op == OpHole) fg0.nodes
     then (fg0, False)
-    else go (S (length fg0.regions)) fg0 False
+    else if not (any (\nd => nd.op == OpSwitch) fg0.nodes)
+      then (fg0, False)
+      else go (S (length fg0.regions)) fg0 False
   where
-    otherArmDead : FnGraph -> RegionId -> RegionId -> RegionId -> Bool
-    otherArmDead g armT armF ar =
+    buildHasChildSet : List RegionNode -> NatSet -> NatSet
+    buildHasChildSet [] acc = acc
+    buildHasChildSet (rn :: rest) acc =
+      case rn.parent of
+        Just p  => buildHasChildSet rest (nsInsert p acc)
+        Nothing => buildHasChildSet rest acc
+
+    otherArmDead : NatMap UOpNode -> NatMap RegionNode -> RegionId -> RegionId -> RegionId -> Bool
+    otherArmDead nm rm armT armF ar =
       if ar == armT || ar == armF then True
-      else case lookupRegion ar g.regions >>= (\r => lookupNode r.term g.nodes) of
+      else case nmLookup ar rm >>= (\r => nmLookup r.term nm) of
              Just ot =>
                ot.op == OpUnreachable ||
                case (ot.op, ot.arg) of
@@ -763,211 +932,245 @@ ifConvertPureSwitches fg0 =
                  _ => False
              Nothing => False
 
-    argsOk : FnGraph -> List UOpId -> List UOpId -> Bool
+    argsOk : NatMap UOpNode -> List UOpId -> List UOpId -> Bool
     argsOk _ [] [] = True
-    argsOk g (a :: as) (b :: bs) =
-      case (lookupNode a g.nodes, lookupNode b g.nodes) of
+    argsOk nm (a :: as) (b :: bs) =
+      case (nmLookup a nm, nmLookup b nm) of
         (Just na, Just nb) =>
-          na.ty == nb.ty && (a == b || not (isManagedIfConvTy na.ty)) && argsOk g as bs
+          na.ty == nb.ty && (a == b || not (isManagedIfConvTy na.ty)) && argsOk nm as bs
         _ => False
     argsOk _ _ _ = False
 
-    mergeArgs : RegionId -> UOpId -> List UOpId -> List UOpId -> FnGraph -> (List UOpId, FnGraph)
-    mergeArgs _ _ [] _ g = ([], g)
-    mergeArgs _ _ _ [] g = ([], g)
-    mergeArgs r cond (a :: as) (b :: bs) g =
-      let (v, g1) = if a == b then (a, g)
-                    else let ty = maybe TUnit (.ty) (lookupNode a g.nodes)
-                         in addDenseNode OpWhere 0 ty r [cond, a, b] ArgNone g
-          (rest, g2) = mergeArgs r cond as bs g1
-      in (v :: rest, g2)
+    mergeArgs : NatMap UOpNode -> RegionId -> UOpId -> List UOpId -> List UOpId ->
+                Nat -> List UOpNode -> (List UOpId, Nat, List UOpNode)
+    mergeArgs _ _ _ [] _ nextId addedRev = ([], nextId, addedRev)
+    mergeArgs _ _ _ _ [] nextId addedRev = ([], nextId, addedRev)
+    mergeArgs nm r cond (a :: as) (b :: bs) nextId addedRev =
+      if a == b then
+        let (rest, nid', add') = mergeArgs nm r cond as bs nextId addedRev
+        in (a :: rest, nid', add')
+      else
+        let ty = maybe TUnit (.ty) (nmLookup a nm)
+            wNd = MkUOpNode nextId OpWhere 0 ty r [cond, a, b] ArgNone
+            (rest, nid', add') = mergeArgs nm r cond as bs (S nextId) (wNd :: addedRev)
+        in (nextId :: rest, nid', add')
 
-    stepRgns : List RegionNode -> FnGraph -> (FnGraph, Bool)
-    stepRgns [] g = (g, False)
-    stepRgns (rn0 :: rest) g =
-      let hasChild = \rid : RegionId => any (\x => x.parent == Just rid) g.regions
-      in case lookupRegion rn0.rgnId g.regions of
-           Nothing => stepRgns rest g
-           Just rn =>
-             case lookupNode rn.term g.nodes of
-               Nothing => stepRgns rest g
-               Just sw =>
-                 case (sw.op, sw.arg, sw.src) of
-                   (OpSwitch, ArgSwitch arms defR, [cond]) =>
-                     case lookupNode cond g.nodes of
-                       Just cnd =>
-                         if cnd.ty /= TBool then stepRgns rest g
-                         else
-                           let armT = switchArmFor sw 1
-                               armF = switchArmFor sw 0
-                           in if armT == armF || armT == rn.rgnId || armF == rn.rgnId
-                                 || hasChild armT || hasChild armF
-                                then stepRgns rest g
-                                else case (lookupRegion armT g.regions, lookupRegion armF g.regions) of
-                                       (Just rT, Just rF) =>
-                                         if not (null rT.params) || not (null rF.params)
-                                            || not (null rT.stmts) || not (null rF.stmts)
-                                           then stepRgns rest g
-                                           else case (lookupNode rT.term g.nodes, lookupNode rF.term g.nodes) of
-                                                  (Just tnT, Just tnF) =>
-                                                    let bothRet = tnT.op == OpReturn && tnF.op == OpReturn
-                                                                  && length tnT.src == 1 && length tnF.src == 1
-                                                        bothJmp = case (tnT.op, tnT.arg, tnF.op, tnF.arg) of
-                                                                    (OpJump, ArgJump j1, OpJump, ArgJump j2) =>
-                                                                      j1 == j2 && length tnT.src == length tnF.src
-                                                                    _ => False
-                                                        defOk = all (otherArmDead g armT armF) (defR :: map Builtin.snd arms)
-                                                        armNodesT = filter (\nd => nd.home == armT && nd.nodeId /= rT.term) g.nodes
-                                                        armNodesF = filter (\nd => nd.home == armF && nd.nodeId /= rF.term) g.nodes
-                                                        pureOk = length armNodesT <= 6 && length armNodesF <= 6
-                                                                 && all isSpeculatablePure armNodesT
-                                                                 && all isSpeculatablePure armNodesF
-                                                    in if (bothRet || bothJmp) && defOk && argsOk g tnT.src tnF.src && pureOk then
-                                                         let ndsMoved = map (\nd =>
-                                                               if nd.nodeId /= rT.term && nd.nodeId /= rF.term
-                                                                  && (nd.home == armT || nd.home == armF)
-                                                                 then { home := rn.rgnId } nd
-                                                                 else nd) g.nodes
-                                                             g1 = { nodes := ndsMoved } g
-                                                             (merged, g2) = mergeArgs rn.rgnId cond tnT.src tnF.src g1
-                                                             newTerm =
-                                                               if bothRet then MkUOpNode rn.term OpReturn 0 TUnit rn.rgnId merged ArgNone
-                                                               else MkUOpNode rn.term OpJump 0 TUnit rn.rgnId merged tnT.arg
-                                                             g3 = { nodes := replaceNode newTerm g2.nodes } g2
-                                                             g4 = killNode rF.term armF (killNode rT.term armT g3)
-                                                             dT = MkRegionNode armT Nothing RgnSwitchArm [] [] 0
-                                                             dF = MkRegionNode armF Nothing RgnSwitchArm [] [] 0
-                                                             g5 = { regions := replaceRegion dF (replaceRegion dT g4.regions) } g4
-                                                         in (g5, True)
-                                                       else stepRgns rest g
-                                                  _ => stepRgns rest g
-                                       _ => stepRgns rest g
-                       Nothing => stepRgns rest g
-                   _ => stepRgns rest g
+    findConvertible : NatMap UOpNode -> NatMap RegionNode -> NatSet -> NatMap (List UOpNode) ->
+                      List RegionNode ->
+                      Maybe (RegionNode, UOpId, RegionNode, RegionNode, UOpNode, UOpNode, Bool)
+    findConvertible _ _ _ _ [] = Nothing
+    findConvertible nm rm hasChild byRgn (rn :: rest) =
+      case nmLookup rn.term nm of
+        Nothing => findConvertible nm rm hasChild byRgn rest
+        Just sw =>
+          case (sw.op, sw.arg, sw.src) of
+            (OpSwitch, ArgSwitch arms defR, [cond]) =>
+              case nmLookup cond nm of
+                Just cnd =>
+                  if cnd.ty /= TBool then findConvertible nm rm hasChild byRgn rest
+                  else
+                    let armT = switchArmFor sw 1
+                        armF = switchArmFor sw 0
+                    in if armT == armF || armT == rn.rgnId || armF == rn.rgnId
+                          || nsMember armT hasChild || nsMember armF hasChild
+                         then findConvertible nm rm hasChild byRgn rest
+                         else case (nmLookup armT rm, nmLookup armF rm) of
+                                (Just rT, Just rF) =>
+                                  if not (null rT.params) || not (null rF.params)
+                                     || not (null rT.stmts) || not (null rF.stmts)
+                                    then findConvertible nm rm hasChild byRgn rest
+                                    else case (nmLookup rT.term nm, nmLookup rF.term nm) of
+                                           (Just tnT, Just tnF) =>
+                                             let bothRet = tnT.op == OpReturn && tnF.op == OpReturn
+                                                           && length tnT.src == 1 && length tnF.src == 1
+                                                 bothJmp = case (tnT.op, tnT.arg, tnF.op, tnF.arg) of
+                                                             (OpJump, ArgJump j1, OpJump, ArgJump j2) =>
+                                                               j1 == j2 && length tnT.src == length tnF.src
+                                                             _ => False
+                                                 defOk = all (otherArmDead nm rm armT armF) (defR :: map Builtin.snd arms)
+                                                 armNodesT = filter (\nd => nd.nodeId /= rT.term) (fromMaybe [] (nmLookup armT byRgn))
+                                                 armNodesF = filter (\nd => nd.nodeId /= rF.term) (fromMaybe [] (nmLookup armF byRgn))
+                                                 pureOk = length armNodesT <= 6 && length armNodesF <= 6
+                                                          && all isSpeculatablePure armNodesT
+                                                          && all isSpeculatablePure armNodesF
+                                             in if (bothRet || bothJmp) && defOk && argsOk nm tnT.src tnF.src && pureOk
+                                                  then Just (rn, cond, rT, rF, tnT, tnF, bothRet)
+                                                  else findConvertible nm rm hasChild byRgn rest
+                                           _ => findConvertible nm rm hasChild byRgn rest
+                                _ => findConvertible nm rm hasChild byRgn rest
+                Nothing => findConvertible nm rm hasChild byRgn rest
+            _ => findConvertible nm rm hasChild byRgn rest
 
     go : Nat -> FnGraph -> Bool -> (FnGraph, Bool)
     go Z g anyC = (g, anyC)
     go (S fuel) g anyC =
-      let (g1, prog) = stepRgns g.regions g
-      in if prog then go fuel g1 True else (g1, anyC)
+      let nm       = buildNodeMap g
+          rm       = buildRgnMap g
+          hasChild = buildHasChildSet g.regions nsEmpty
+          byRgn    = buildNodesByRgnMap g.nodes
+      in case findConvertible nm rm hasChild byRgn g.regions of
+           Nothing => (g, anyC)
+           Just (rn, cond, rT, rF, tnT, tnF, bothRet) =>
+             let armT = rT.rgnId
+                 armF = rF.rgnId
+                 (merged, _, addedRev) = mergeArgs nm rn.rgnId cond tnT.src tnF.src (length g.nodes) []
+                 newTerm =
+                   if bothRet then MkUOpNode rn.term OpReturn 0 TUnit rn.rgnId merged ArgNone
+                   else MkUOpNode rn.term OpJump 0 TUnit rn.rgnId merged tnT.arg
+                 nds' = map (\nd =>
+                          if nd.nodeId == rn.term then newTerm
+                          else if nd.nodeId == rT.term then MkUOpNode rT.term OpConst 0 TUnit armT [] (ArgConst CUnit)
+                          else if nd.nodeId == rF.term then MkUOpNode rF.term OpConst 0 TUnit armF [] (ArgConst CUnit)
+                          else if nd.home == armT || nd.home == armF then { home := rn.rgnId } nd
+                          else nd) g.nodes ++ reverse addedRev
+                 dT = MkRegionNode armT Nothing RgnSwitchArm [] [] 0
+                 dF = MkRegionNode armF Nothing RgnSwitchArm [] [] 0
+                 rgs' = map (\r =>
+                          if r.rgnId == armT then dT
+                          else if r.rgnId == armF then dF
+                          else r) g.regions
+             in go fuel ({ nodes := nds', regions := rgs' } g) True
 
 -- Boolean switch collapse (handles CBits, TBool, Where, and Tag(Con/Atom/Where))
 
+record BoolBuild where
+  constructor MkBoolBuild
+  nextId   : UOpId
+  nodeMap  : NatMap UOpNode
+  addedRev : List UOpNode
+  updates  : NatMap UOpNode
+
 public export
 collapseBoolSwitches : FnGraph -> (FnGraph, Bool)
-collapseBoolSwitches fg = walkRgns fg.regions fg False
+collapseBoolSwitches fg =
+  if not (any (\nd => nd.op == OpSwitch) fg.nodes) then (fg, False)
+  else
+    let nm = buildNodeMap fg
+        rm = buildRgnMap fg
+        b0 = MkBoolBuild (length fg.nodes) nm [] nmEmpty
+        (b1, anyC) = walkRgns rm fg.regions b0 False
+    in if not anyC then (fg, False)
+       else
+         let nds' = map (\nd => fromMaybe nd (nmLookup nd.nodeId b1.updates)) fg.nodes ++ reverse b1.addedRev
+         in ({ nodes := nds' } fg, True)
   where
-    pureBoolRet : FnGraph -> RegionId -> Maybe Bool
-    pureBoolRet g ar =
-      case lookupRegion ar g.regions of
+    addNodeB : Op -> Ty -> RegionId -> List UOpId -> ArgPayload -> BoolBuild -> (UOpId, BoolBuild)
+    addNodeB op ty r src arg b =
+      let nid = b.nextId
+          nd  = MkUOpNode nid op 0 ty r src arg
+      in (nid, { nextId := S nid, nodeMap := nmInsert nid nd b.nodeMap, addedRev := nd :: b.addedRev } b)
+
+    pureBoolRet : NatMap RegionNode -> BoolBuild -> RegionId -> Maybe Bool
+    pureBoolRet rm b ar =
+      case nmLookup ar rm of
         Nothing => Nothing
         Just arn =>
           if not (null arn.params) || not (null arn.stmts) then Nothing
-          else case lookupNode arn.term g.nodes of
+          else case nmLookup arn.term b.nodeMap of
                  Just at =>
                    case (at.op, at.src) of
                      (OpReturn, [rv]) =>
-                       case lookupNode rv g.nodes of
+                       case nmLookup rv b.nodeMap of
                          Just rvNd => case (rvNd.op, rvNd.arg) of
-                                        (OpConst, ArgConst (CBool b)) => Just b
+                                        (OpConst, ArgConst (CBool bv)) => Just bv
                                         _ => Nothing
                          Nothing => Nothing
                      _ => Nothing
                  Nothing => Nothing
 
-    constBool : FnGraph -> UOpId -> Maybe Bool
-    constBool g u =
-      case lookupNode u g.nodes of
+    constBool : BoolBuild -> UOpId -> Maybe Bool
+    constBool b u =
+      case nmLookup u b.nodeMap of
         Just nd => case (nd.op, nd.arg) of
-                     (OpConst, ArgConst (CBool b)) => Just b
+                     (OpConst, ArgConst (CBool bv)) => Just bv
                      _ => Nothing
         Nothing => Nothing
 
-    mkBool : RegionId -> Bool -> FnGraph -> (UOpId, FnGraph)
-    mkBool r b = addDenseNode OpConst 0 TBool r [] (ArgConst (CBool b))
+    mkBool : RegionId -> Bool -> BoolBuild -> (UOpId, BoolBuild)
+    mkBool r bv = addNodeB OpConst TBool r [] (ArgConst (CBool bv))
 
-    combineWhere : RegionId -> UOpId -> UOpId -> UOpId -> FnGraph -> (UOpId, FnGraph)
-    combineWhere r cond vt vf g =
-      if vt == vf then (vt, g)
-      else case (constBool g vt, constBool g vf) of
+    combineWhere : RegionId -> UOpId -> UOpId -> UOpId -> BoolBuild -> (UOpId, BoolBuild)
+    combineWhere r cond vt vf b =
+      if vt == vf then (vt, b)
+      else case (constBool b vt, constBool b vf) of
              (Just bt, Just bf) =>
-               if bt == bf then mkBool r bt g
-               else if bt then (cond, g)
-               else addDenseNode OpAlu 0 TBool r [cond] (ArgAlu AluNot) g
-             _ => addDenseNode OpWhere 0 TBool r [cond, vt, vf] ArgNone g
+               if bt == bf then mkBool r bt b
+               else if bt then (cond, b)
+               else addNodeB OpAlu TBool r [cond] (ArgAlu AluNot) b
+             _ => addNodeB OpWhere TBool r [cond, vt, vf] ArgNone b
 
-    evalTag : Nat -> RegionId -> UOpNode -> UOpId -> FnGraph -> Maybe (UOpId, FnGraph)
-    evalTag Z _ _ _ _ = Nothing
-    evalTag (S d) r sw u g =
-      case lookupNode u g.nodes of
+    evalTag : NatMap RegionNode -> Nat -> RegionId -> UOpNode -> UOpId -> BoolBuild ->
+              Maybe (UOpId, BoolBuild)
+    evalTag _ Z _ _ _ _ = Nothing
+    evalTag rm (S d) r sw u b =
+      case nmLookup u b.nodeMap of
         Nothing => Nothing
         Just un =>
           case matchConOrAtom un of
             Just (_, cid) =>
-              case pureBoolRet g (switchArmFor sw (cast cid)) of
-                Just b  => Just (mkBool r b g)
+              case pureBoolRet rm b (switchArmFor sw (cast cid)) of
+                Just bv => Just (mkBool r bv b)
                 Nothing => Nothing
             Nothing =>
               case (un.op, un.src) of
-                (OpWhere, [c, a, b]) =>
-                  case lookupNode c g.nodes of
+                (OpWhere, [c, x, y]) =>
+                  case nmLookup c b.nodeMap of
                     Just cnd =>
                       if cnd.ty /= TBool then Nothing
                       else do
-                        (va, g1) <- evalTag d r sw a g
-                        (vb, g2) <- evalTag d r sw b g1
-                        Just (combineWhere r c va vb g2)
+                        (va, b1) <- evalTag rm d r sw x b
+                        (vb, b2) <- evalTag rm d r sw y b1
+                        Just (combineWhere r c va vb b2)
                     Nothing => Nothing
                 _ => Nothing
 
-    evalInt : Nat -> RegionId -> UOpNode -> UOpId -> FnGraph -> Maybe (UOpId, FnGraph)
-    evalInt Z _ _ _ _ = Nothing
-    evalInt (S d) r sw u g =
-      case lookupNode u g.nodes of
+    evalInt : NatMap RegionNode -> Nat -> RegionId -> UOpNode -> UOpId -> BoolBuild ->
+              Maybe (UOpId, BoolBuild)
+    evalInt _ Z _ _ _ _ = Nothing
+    evalInt rm (S d) r sw u b =
+      case nmLookup u b.nodeMap of
         Nothing => Nothing
         Just un =>
           case (un.op, un.arg) of
             (OpConst, ArgConst (CBits w s raw)) =>
               let k = if s == Signed then toSigned w raw else raw
-              in case pureBoolRet g (switchArmFor sw k) of
-                   Just b  => Just (mkBool r b g)
+              in case pureBoolRet rm b (switchArmFor sw k) of
+                   Just bv => Just (mkBool r bv b)
                    Nothing => Nothing
             _ =>
               if un.ty == TBool then
-                case (pureBoolRet g (switchArmFor sw 1), pureBoolRet g (switchArmFor sw 0)) of
+                case (pureBoolRet rm b (switchArmFor sw 1), pureBoolRet rm b (switchArmFor sw 0)) of
                   (Just bT, Just bF) =>
-                    let (vT, g1) = mkBool r bT g
-                        (vF, g2) = mkBool r bF g1
-                    in Just (combineWhere r u vT vF g2)
+                    let (vT, b1) = mkBool r bT b
+                        (vF, b2) = mkBool r bF b1
+                    in Just (combineWhere r u vT vF b2)
                   _ => Nothing
               else case (un.op, un.src) of
-                (OpWhere, [c, a, b]) =>
-                  case lookupNode c g.nodes of
+                (OpWhere, [c, x, y]) =>
+                  case nmLookup c b.nodeMap of
                     Just cnd =>
                       if cnd.ty /= TBool then Nothing
                       else do
-                        (va, g1) <- evalInt d r sw a g
-                        (vb, g2) <- evalInt d r sw b g1
-                        Just (combineWhere r c va vb g2)
+                        (va, b1) <- evalInt rm d r sw x b
+                        (vb, b2) <- evalInt rm d r sw y b1
+                        Just (combineWhere r c va vb b2)
                     Nothing => Nothing
-                (OpTag, [x]) => evalTag (S d) r sw x g
+                (OpTag, [x]) => evalTag rm (S d) r sw x b
                 _ => Nothing
 
-    walkRgns : List RegionNode -> FnGraph -> Bool -> (FnGraph, Bool)
-    walkRgns [] g anyC = (g, anyC)
-    walkRgns (rn0 :: rest) g anyC =
-      case lookupRegion rn0.rgnId g.regions of
-        Nothing => walkRgns rest g anyC
-        Just rn =>
-          case lookupNode rn.term g.nodes of
-            Nothing => walkRgns rest g anyC
-            Just sw =>
-              case (sw.op, sw.arg, sw.src) of
-                (OpSwitch, ArgSwitch _ _, [sc]) =>
-                  case evalInt 5 rn.rgnId sw sc g of
-                    Nothing => walkRgns rest g anyC
-                    Just (resId, g1) =>
-                      let retNd = MkUOpNode rn.term OpReturn 0 TUnit rn.rgnId [resId] ArgNone
-                          g2 = { nodes := replaceNode retNd g1.nodes } g1
-                      in walkRgns rest g2 True
-                _ => walkRgns rest g anyC
+    walkRgns : NatMap RegionNode -> List RegionNode -> BoolBuild -> Bool -> (BoolBuild, Bool)
+    walkRgns _ [] b anyC = (b, anyC)
+    walkRgns rm (rn :: rest) b anyC =
+      case nmLookup rn.term b.nodeMap of
+        Nothing => walkRgns rm rest b anyC
+        Just sw =>
+          case (sw.op, sw.arg, sw.src) of
+            (OpSwitch, ArgSwitch _ _, [sc]) =>
+              case evalInt rm 5 rn.rgnId sw sc b of
+                Nothing => walkRgns rm rest b anyC
+                Just (resId, b1) =>
+                  let retNd = MkUOpNode rn.term OpReturn 0 TUnit rn.rgnId [resId] ArgNone
+                      b2 = { nodeMap := nmInsert rn.term retNd b1.nodeMap
+                           , updates := nmInsert rn.term retNd b1.updates } b1
+                  in walkRgns rm rest b2 True
+            _ => walkRgns rm rest b anyC
