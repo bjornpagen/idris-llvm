@@ -16,6 +16,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Defunc
 import UOp.Pass.Layout
+import UOp.Pass.TestInline
 import UOp.Pass.TestOpt
 import UOp.Pass.TestPipe
 import UOp.TargetProofs
@@ -417,11 +418,13 @@ runPassSuite = do
   r28 <- assertEq "all 24 permutations of (i64, TStr, u8, TSum) pack identically to 40B [8,16,24,32]"
            (24, True) (length allPerms, all checkPermInvariant allPerms)
 
-  optLines  <- runOptAndMemorySuite
-  pipeLines <- runTailAndPipelineSuite
+  optLines    <- runOptAndMemorySuite
+  inlineLines <- runInlineAndStrWriterSuite
+  pipeLines   <- runTailAndPipelineSuite
 
   Right ([ r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17
-         , r18, r19, r20, r21, r22, r23, r24, r25, r26, r27, r28 ] ++ optLines ++ pipeLines)
+         , r18, r19, r20, r21, r22, r23, r24, r25, r26, r27, r28 ]
+         ++ optLines ++ inlineLines ++ pipeLines)
 
 export
 main : IO ()
@@ -430,6 +433,13 @@ main = do
   case args of
     [_, "--emit-demo-uirm", outPath] => do
       res <- emitDemoUirm outPath
+      case res of
+        Left err => do
+          putStrLn ("FAIL: " ++ err)
+          exitFailure
+        Right msg => putStrLn msg
+    [_, "--opt-uirm", inPath, outPath] => do
+      res <- optUirmFile inPath outPath
       case res of
         Left err => do
           putStrLn ("FAIL: " ++ err)

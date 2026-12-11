@@ -441,10 +441,32 @@ trySimplifyPure fg resolve sc nd =
         _ =>
           if t == f then SimpAlias t
           else case (getC t, getC f) of
-            (Just (CBool True), Just (CBool False)) => SimpAlias c
-            _ => case isUnaryAlu c AluNot of
-                   Just cInner => SimpRewriteNode OpWhere [cInner, f, t] ArgNone
-                   Nothing     => SimpNone
+            (Just (CBool True),  Just (CBool False)) => SimpAlias c
+            (Just (CBool False), Just (CBool True))  => SimpRewriteNode OpAlu [c] (ArgAlu AluNot)
+            _ =>
+              let tryMinMax : SimplifyOutcome
+                  tryMinMax =
+                    case (nd.ty, lookupNode c fg.nodes) of
+                      (TInt _ sgn, Just cnd) =>
+                        case (cnd.op, cnd.arg, cnd.src) of
+                          (OpAlu, ArgAlu cmp, [xRaw, yRaw]) =>
+                            let sCmp = (cmp == AluSLt || cmp == AluSLe) && sgn == Signed
+                                uCmp = (cmp == AluULt || cmp == AluULe) && sgn == Unsigned
+                                x = resolve xRaw
+                                y = resolve yRaw
+                            in if sCmp || uCmp then
+                                 if x == t && y == f then SimpRewriteNode OpAlu [x, y] (ArgAlu AluMin)
+                                 else if x == f && y == t then SimpRewriteNode OpAlu [x, y] (ArgAlu AluMax)
+                                 else SimpNone
+                               else SimpNone
+                          _ => SimpNone
+                      _ => SimpNone
+              in case tryMinMax of
+                   SimpNone =>
+                     case isUnaryAlu c AluNot of
+                       Just cInner => SimpRewriteNode OpWhere [cInner, f, t] ArgNone
+                       Nothing     => SimpNone
+                   hit => hit
     (OpField, ArgField sid cid fidx, [cell]) =>
       case lookupCon sc cell of
         Just ci =>

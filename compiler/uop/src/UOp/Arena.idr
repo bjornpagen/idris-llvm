@@ -1359,7 +1359,7 @@ consumeOwn : FnGraph -> UOpId -> OwnState -> Either OwnershipError OwnState
 consumeOwn fg u st =
   case lookupNode u fg.nodes of
     Just nd =>
-      if nd.op == OpConst then Right st
+      if nd.op == OpConst || (nd.op == OpCon && (nd.flags .&. 1) /= 0) then Right st
       else if not (isManagedTy nd.ty) && not (isStrictlyLinearTy nd.ty) then Right st
       else if elem u st.borrowed then Left (ErrConsumeBorrowed u)
       else case dec u st.owned of
@@ -1446,7 +1446,7 @@ verifyPerceus ph sigs fg =
                   _ => Right st
               OpCon => do
                 st1 <- consumeAllOwn fg nd.src st
-                Right (addOwn uid st1)
+                Right (if (nd.flags .&. 1) /= 0 then st1 else addOwn uid st1)
               OpHole =>
                 case (nd.arg, nd.src) of
                   (ArgHole HoleRoot, _) => Right (addOwn uid st)
@@ -1512,6 +1512,7 @@ verifyPerceus ph sigs fg =
                         Right (if isManagedTy nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1)
                       Nothing => Right st
                   _ => Right st
+              OpCast => Right (if nd.ty == TBig then addOwn uid st else st)
               _ => Right st
 
       stepStmts : Nat -> List UOpId -> OwnState -> Either OwnershipError OwnState

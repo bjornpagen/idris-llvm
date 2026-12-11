@@ -32,10 +32,14 @@ modules
   , UOp.Pass.Layout
   , UOp.Pass.DefuncCollect
   , UOp.Pass.Defunc
+  , UOp.Pass.InlineUtil
+  , UOp.Pass.InlineJoin
+  , UOp.Pass.Inline
   , UOp.Pass.Zone
   , UOp.Pass.RewritePure
   , UOp.Pass.Dce
   , UOp.Pass.Rewrite
+  , UOp.Pass.StrWriter
   , UOp.Pass.ArraysFuse
   , UOp.Pass.Rangeify
   , UOp.Pass.StaticPromote
@@ -48,6 +52,7 @@ modules
   , UOp.Pass.FrameCycles
   , UOp.Pass.Pipeline
   , UOp.Pass.TestOpt
+  , UOp.Pass.TestInline
   , UOp.Pass.TestPipe
   , UOp.Pass.Test
   , UOp.Examples
