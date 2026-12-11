@@ -306,8 +306,11 @@ Result<void> LlvmEmitter::emitFunction(const FnGraph &fg, llvm::Function *llvmFn
       if (&bb != &llvmFn->getEntryBlock() && llvm::pred_empty(&bb)) dead.push_back(&bb);
     for (llvm::BasicBlock *bb : dead) {
       for (llvm::BasicBlock *succ : llvm::successors(bb)) succ->removePredecessor(bb);
-      bb->eraseFromParent(); pruned = true;
+      for (llvm::Instruction &inst : *bb)
+        if (!inst.use_empty()) inst.replaceAllUsesWith(llvm::PoisonValue::get(inst.getType()));
+      bb->dropAllReferences();
     }
+    for (llvm::BasicBlock *bb : dead) { bb->eraseFromParent(); pruned = true; }
   }
   return {};
 }
