@@ -12,7 +12,7 @@
 #   revision    the same, printing the revision
 #   idris       the local Idris 2 was built from that checkout, on the pinned
 #               Chez Scheme
-#   llvm        the stage-2 LLVM/MLIR and clang were built at the lock's revision
+#   llvm        the stage-2 LLVM and clang were built at the lock's revision
 #   sysroot     the target's C library, the LLVM runtimes, GMP and the
 #               runtime's snmalloc and simdutf are the ones the toolchain
 #               was built with: the lock's revisions, and the SDK the host

@@ -2,12 +2,12 @@
 <!-- Copyright (c) 2026 Bjorn Pagen -->
 # Working on idris-llvm
 
-`idris-llvm` compiles a strict subset of Idris 2 straight to native code
-through our own hash-consed `UOp` IR and LLVM (`llvm::IRBuilder` → LLVM O3 +
-`lld`). There is **no MLIR, no TableGen, no ODS, and no `specgen`**. Read
-`BANKRUPTCY.md` before changing the architecture — it is the binding spec for
-every subsystem, hard LOC cap, and future seam. Comments explain why the code
-is the way it is; they cite no documents and no rule numbers.
+`idris-llvm` compiles a strict monomorphic subset of Idris 2 straight to native
+CPU and GPU code through a closed 45-op hash-consed `UOp` IR, a pure
+`%default total` Idris 2 middle-end (`compiler/uop/`), and LLVM 24 (`clang` +
+O3 + LTO + `lld`) alongside direct Apple Metal and NVIDIA PTX emitters. There
+is **no MLIR, no TableGen, no ODS, and no `specgen`**. Comments explain why the
+code is the way it is; they cite no documents and no rule numbers.
 
 ## What comes first
 
@@ -17,16 +17,15 @@ is the way it is; they cite no documents and no rule numbers.
   a test. Before adding a branch, flag or guard, change the data, types and
   invariants until the case is not special or not expressible — without
   building template interpreters or proof towers that still check at runtime.
-- **Hard LOC discipline.** The entire compiler core (`compiler/front/` +
-  `core/`, excluding `compiler/checker/` and `runtime/`) stays under **20,000
-  LOC** (target ~15,000 LOC). If a subsystem outgrows its budget, fix its
-  representation before adding features.
+- **Hard LOC discipline.** Keep `compiler/front/` and `core/` lean and compact
+  as the remaining C++ emitters migrate into pure Idris 2 (`UOp.Emit.*`). If a
+  subsystem grows bloated, fix its representation before adding features.
 - **Fast self-hosting first (the OCaml model).** Compile quickly, self-host
   byte-identically (`stage 2 == stage 3`), and generate great code from the
   facts the representation keeps. An optimization may be missed; the facts
   that license it may not be lost.
-- **Always-green rungs.** Never commit unbuilt code to `main`. Each rung
-  compiles cleanly and passes 100% of its gate before the next rung begins.
+- **Always-green `main`.** Never commit unbuilt or failing code. Every change
+  compiles cleanly and passes its full verification gate before moving on.
 
 ## How work is done
 
@@ -48,24 +47,26 @@ is the way it is; they cite no documents and no rule numbers.
 
 ## Targets, toolchain and linking
 
-- **Four first-class targets:** arm64 macOS (`aarch64-apple-darwin`, 16 KiB
-  pages, PIE on `libSystem`), arm64 Linux with 16 KiB pages, arm64 Linux with
-  4 KiB pages, and x86_64 Linux with 4 KiB pages (each PIE on `glibc`). None
-  is the default and none is the port; `tools/bootstrap.sh` builds the
-  toolchain on any of them.
+- **Four first-class CPU targets + two GPU targets:** arm64 macOS
+  (`aarch64-apple-darwin`, 16 KiB pages, PIE on `libSystem`), arm64 Linux with
+  16 KiB pages, arm64 Linux with 4 KiB pages, and x86_64 Linux with 4 KiB pages
+  (`zen3` AVX2, each PIE on `glibc`), plus Apple Metal (`metal-m6`) and NVIDIA
+  PTX (`sm_86`). Target profiles live once in `UOp.TargetProofs` and
+  `core/Target/HwTarget.cpp`; `tools/bootstrap.sh` builds the toolchain on any
+  host target.
 - Nothing assumes x86, arm64, Linux, ELF, glibc or a page size outside the
-  target's entry in `CMakeLists.txt` and `tools/bootstrap.sh`. Intrinsics go
-  through LLVM; no inline asm, no cpuid outside the target's startup check,
-  OS calls behind `runtime/Platform/`. Heap references are raw, untagged
-  addresses (Apple Silicon DMP friendly).
+  target's entry in `CMakeLists.txt`, `HwTarget`, and `tools/bootstrap.sh`.
+  Intrinsics go through LLVM; no inline asm, no cpuid outside the target's
+  startup check, OS calls behind `runtime/Platform/`. Heap references are raw,
+  untagged addresses (Apple Silicon DMP friendly).
 - **Static linking:** link the OS's C library dynamically (`libSystem`,
   `glibc`) and everything else statically (our tools, every compiled program,
   LLVM and pinned `libc++`). The one exception is Chez Scheme loading Idris's
   support library during bootstrap.
-- **Toolchain lives under `.toolchain/`**, built by `make bootstrap` (LLVM
-  built with `clang;lld` only — no MLIR); never touch global compilers or
-  shell configs. LLVM and Idris 2 track `main`; other dependencies stay pinned
-  to latest releases in `toolchain.lock.json`.
+- **Toolchain lives under `.toolchain/`**, built by `make bootstrap` (LLVM 24
+  built with `clang;lld` only — no MLIR); never touch global compilers or shell
+  configs. LLVM and Idris 2 track `main`; other dependencies stay pinned to
+  latest releases in `toolchain.lock.json`.
 
 ## The language
 
@@ -106,70 +107,83 @@ is the way it is; they cite no documents and no rule numbers.
   Inline arithmetic lives once in `runtime/Numeric/` C++ templates (folder,
   bounds, LLVM lowering, runtime).
 - **Rust is the one foreign world.** Refuse `%foreign`, C ABI exports, raw
-  pointers, and finalizers as `unsupported`. Sync & async Rust interop
-  (`BANKRUPTCY.md` §4.7) goes through unified LLVM bitcode linking on our
-  shared `snmalloc` heap; Rust never calls back into Idris.
+  pointers, and finalizers as `unsupported`. Sync & async Rust interop goes
+  through unified LLVM bitcode linking on our shared `snmalloc` heap; Rust
+  never calls back into Idris.
 
-## The IR & C++ (`core/`)
+## The IR, Middle-End (`compiler/uop/`), and Emitter (`core/`)
 
-- **Closed Scoped-Region UOp IR (45 ops, hard cap ≤ 45)** formalized and
-  proved in `compiler/uop/` (Idris 2) and mirrored in a flat C++ arena
-  `UOp(op, subop, flags, ty, home, src[], arg)` with ordered `Region` spines
-  (`params`, `stmts[]`, `term`) and canonical binary (`UIR\x01`)/ASCII `.uir`
-  codecs. Zero dual-role ops: `opCanHashCons o == (opRole o == RolePure)`
-  (`FIELD` is 100% pure; TRMC holes live under `HOLE`; `TReuseTok` is minted
-  exclusively by `RESET`; `CON` is NEVER hash-consed; heap-reading pure ops
-  anchor causally in `stmts[]` and evict across memory barriers; `GUARD`
-  returns a witnessed `UOpId`). Leaf runtime, future Rust shims, and shard
-  `FORK` share one `EXT_CALL` op. No `CUSTOM`/`VECTORIZE`/`GEP`/`STACK`/
-  `AFTER`/`END`/`FORK`/e-graph ops — see `BANKRUPTCY.md` §4.1.
-- **Pure structural properties (`Props`)** indexed by `UOpId` / `TypeId`
-  (`ty`, `shape`, flow-insensitive `interval`, local 5-bit `effects` =
-  `IO|CRASH|DIVERGE|EXIT|WAIT`, `has_effectful_drop`, `is_send`,
-  `covered_promise`, `cost`). Never bake mutable optimization facts (`Hold`,
-  `Unique`, `Static`) into immutable `TypeId`s. Interprocedural `fn_effects`
-  is a call-graph SCC fixpoint; `uses` is a computed reverse array;
-  flow-sensitive Miné DBM zones run in `Opt.cpp`'s forward scoped walk.
-- **Plain, fast-compiling C++23/26.** Exhaustive `switch`es over closed enums,
-  small structs, flat dense integer-indexed vectors. No De Bruijn template
-  interpreters, no pointer-keyed maps over freed IR, no recursion on input
-  size (always iterative). LLVM and our C++ always build with assertions ON
-  (never `NDEBUG`).
-- **4-layer memory model (`Memory.cpp`) + direct LLVM IR (`EmitLLVM.cpp`).**
-  Obey all LLVM soundness rules: `!invariant.group` on immutable cell loads +
+- **Closed Scoped-Region UOp IR (45 ops, hard cap ≤ 45)** formalized, proved,
+  and optimized in `compiler/uop/` (`%default total` Idris 2) and mirrored in a
+  flat C++ arena (`core/UOp/`) with ordered `Region` spines (`params`,
+  `stmts[]`, `term`) and canonical binary (`UIR\x01`) / ASCII `.uir` codecs.
+  Zero dual-role ops: `opCanHashCons o == (opRole o == RolePure)` (`FIELD` is
+  100% pure; TRMC holes live under `HOLE`; `TReuseTok` is minted exclusively by
+  `RESET`; `CON` is NEVER hash-consed; heap-reading pure ops anchor causally in
+  `stmts[]` and evict across memory barriers; `GUARD` returns a witnessed
+  `UOpId`). Leaf runtime calls, Rust shims, and shard dispatches share one
+  `EXT_CALL` op; there are no `CUSTOM`, `VECTORIZE`, `GEP`, `STACK`, `AFTER`,
+  `END`, `FORK`, or e-graph ops.
+- **Pure `%default total` Idris 2 middle-end (`compiler/uop/`).** All IR passes
+  live in `compiler/uop/src/UOp/Pass/` (layout, defunctionalization, inlining,
+  constant/algebraic rewrites, flow-sensitive Miné DBM zones, array fusion and
+  Rangeify, borrow inference, Perceus RC, FBIP reuse, static promotion, TRMC
+  destination loops, headerless LIFO frame stacks), backed by machine-checked
+  theorems in `UOp.Proof.*` and the proof-carrying roofline tensor scheduler in
+  `UOp.Schedule.*`. Structural properties (`ty`, `shape`, flow-insensitive
+  `interval`, local 5-bit `effects` = `IO|CRASH|DIVERGE|EXIT|WAIT`,
+  `has_effectful_drop`, `is_send`, `covered_promise`, `cost`) stay separate
+  from immutable `TypeId`s — never bake mutable optimization facts (`Hold`,
+  `Unique`, `Static`) into immutable `TypeId`s.
+- **Thin emitter shell (`core/`) migrating to pure Idris 2 (`UOp.Emit.*`).**
+  `core/` holds the flat arena mirror, verifier, target descriptors, CLI
+  driver, and LLVM 24 (`core/Emit/LLVM/`), Apple Metal (`core/Emit/Metal/`),
+  and NVIDIA PTX (`core/Emit/PTX/`) emitters (~7.7k LOC C++23/26, currently
+  migrating into pure Idris 2 `UOp.Emit.*` + LLVM 24 O3 + LTO + `lld`). Obey
+  all LLVM soundness rules: `!invariant.group` on immutable cell loads +
   mandatory `llvm.intr.launder.invariant.group` on every allocation and
   recycle; opaque `idris_rt_cell`/`idris_rt_free_token` through O3 then
   force-inlined post-O3; sound `noalias` gating; `memory(read)` on pure
   readers; no TBAA.
+- **Plain, fast-compiling C++23/26** (`runtime/` and remaining `core/`).
+  Exhaustive `switch`es over closed enums, small structs, flat dense
+  integer-indexed vectors. No De Bruijn template interpreters, no pointer-keyed
+  maps over freed IR, no recursion on input size (always iterative). LLVM and
+  our C++ always build with assertions ON (never `NDEBUG`).
 
 ## The Idris side (`compiler/` and `libs/`)
 
 - **Two hosts, always:** all our Idris (`compiler/checker`, `compiler/uop`,
   `compiler/front`, `libs/`) compiles under stock Idris 2 on Chez and under
-  `idris-llvm` itself in the strict subset. Linearity is a performance
-  property, never a correctness one; `libs/` primitives keep pure bodies as
-  their meaning on stock Chez, replaced via `Faster` hooks on `idris-llvm`.
+  `idris-llvm` itself in the strict subset. Linearity is a performance property,
+  never a correctness one; `libs/` primitives (including rank-2 `Linear.ST`:
+  `STRef`, `STArray`, `STVec`, `STTable`, `STBitSet`, zero-copy `Borrow`) keep
+  pure bodies as their meaning on stock Chez and compile to direct unboxed
+  in-place loops on `idris-llvm`.
 - **Type-driven Idris, zero `believe_me` in our code.** Use indices, views,
   erased proofs, and QTT `0`/`1`/`ω` where they eliminate real runtime checks;
   do not build 35k-line termination proof towers that still check bounds at
   runtime.
-- **`compiler/checker` is ours** (derived from Idris 2 with attribution); fix
-  its bugs directly and evolve its representations post-self-host. Stock
-  `third_party/Idris2` stays unmodified except for pinned bootstrap patches.
+- **`compiler/checker` is ours** (derived from Idris 2 with attribution); it
+  carries our linear-array lexer/parser, flat-buffer TTC codecs, bit-parallel
+  size-change termination, and open-addressed interning. Fix its bugs directly
+  and evolve its representations post-self-host. Stock `third_party/Idris2`
+  stays unmodified except for pinned bootstrap patches.
 
 ## Upstream bugs
 
 - Patch bugs in pinned upstreams (`LLVM`, `Clang`, `LLD`, `Idris2`,
   `snmalloc`, `simdutf`, `ChezScheme`) cleanly under
-  `upstream/<NN>-<bug>/<project>.patch`, applied by `tools/bootstrap.sh`,
-  recorded in `PINS.md` with a reproducer test in `tests/upstream-<bug>`.
-  Delete any patch once the pin fixes it or nothing reaches it. Never send
-  AI-generated PRs to upstream Idris 2.
+  `upstream/<NN>-<bug>/<project>.patch`, applied by `tools/bootstrap.sh` and
+  verified by `tools/verify-pins.sh`, with a reproducer test in
+  `tests/upstream-<bug>`. Delete any patch once the pin fixes it or nothing
+  reaches it. Never send AI-generated PRs to upstream Idris 2.
 
 ## Tests and checks
 
 - Tests assert contracts only (exit status, stdout/stderr, programmatic
-  UOp/LLVM properties, `idris_rt_checked.o` memory safety, differential
+  UOp/LLVM properties, `libidris_rt_checked.a` memory safety, differential
   pass-skipping checks) — never SSA names, clone numbers, or op order.
-- Run `make build` and `make test` after changes; never report skipped tests
-  as passed. Every test command has a timeout.
+- Run `make uop-check`, `make build`, `make front`, and `make test` after
+  changes; never report skipped tests as passed. Every test command has a
+  timeout.

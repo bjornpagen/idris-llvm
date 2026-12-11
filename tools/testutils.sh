@@ -1,9 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# Minimal test helpers for Rung 0. The lean runner (BANKRUPTCY.md Rung 3)
-# replaces the deleted harness/; until then these keep run scripts sourcing
-# a real path under IDRIS_LLVM_ROOT.
+# Minimal shell test helpers for standalone run scripts under IDRIS_LLVM_ROOT.
 set -u
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

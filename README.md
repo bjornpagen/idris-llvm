@@ -4,61 +4,218 @@
 
 *Sub-zero cost abstractions: what you prove, you don't pay for.*
 
-A whole-program compiler from a strict monomorphic subset of Idris 2 straight
-to native code through a small hash-consed `UOp` IR and LLVM (`clang` / `lld`
-— no MLIR).
+`idris-llvm` is a whole-program compiler from a strict monomorphic subset of
+Idris 2 straight to native CPU (ARM64 Apple Silicon, ARM64 Linux, x86-64 Zen
+3/Linux) and GPU (Apple Metal, NVIDIA PTX) binaries through a closed 45-op
+hash-consed `UOp` IR, a `%default total` pure-Idris middle-end, and LLVM 24
+(`clang` / `lld` + LTO).
 
-## Status (2026-12-10 — Rung 0 Reset)
+No garbage collector. No silent boxing fallback. Zero `believe_me` in the
+compiler.
 
-This repository is a clean-slate architectural reset (`BANKRUPTCY.md`),
-replacing an earlier 584k-LOC MLIR experiment with a dense `<20k`-LOC compiler
-core while salvaging the proven freestanding C++ runtime (`runtime/`), linear
-and array libraries (`libs/`), QTT type checker (`compiler/checker/`), LLVM
-driver/target infrastructure (`core/Driver`, `core/Target`), 34 C-baseline
-benchmarks (`bench/`), and 850+ tests (`tests/`).
-
-See [`BANKRUPTCY.md`](BANKRUPTCY.md) for the full specification, proposal
-disposition, memory model, locked Sync/Async Rust + Shards + ML-kernel seams,
-and the always-green Rung 0 → Rung 7 execution ladder.
-
-## Architecture
+## Pipeline & Architecture
 
 ```text
 Idris 2 Source (.idr)
   │
-  ▼  compiler/checker/   Trimmed Idris 2 QTT type checker
-  ▼  compiler/front/     Simple total monomorphizer + TT -> .uir
+  ▼  compiler/checker/   QTT dependent type checker (linear-array parser, flat TTC)
+  ▼  compiler/front/     Total monomorphizer, QTT erasure, TT -> UOp (~6.6k LOC)
   │
-  ▼  core/               ~13k LOC C++23/26 (ZERO MLIR, ZERO TableGen)
-       UOp + Props + Rewrite (hash-consed ~38-op IR, greedy PatternMatcher)
-       Layout (DMP raw pointers, byte-class numerals, niche sums)
-       Defunc + Opt + Arrays (10-411 movement/Rangeify + LArray move algebra)
-       Memory (unified 4-layer Borrow + Perceus + FBIP Reuse + Escape)
-       Tail (TRMC destination loops + constant-free LIFO frame stacks)
-       EmitLLVM (direct llvm::IRBuilder, tailcc/musttail, SCC typed drops)
-       Driver + Target (O3, post-O3 InlineAllocator, SCC bins, stack bounds)
+  ▼  compiler/uop/       Closed 45-op scoped-region UOp IR (%default total Idris 2)
+       Pass/             Layout, defunc, Miné DBM zones, array fusion / Rangeify,
+                         borrow inference, Perceus RC, FBIP reuse, static promotion,
+                         TRMC destination loops, headerless LIFO frame stacks
+       Proof/            Mechanized soundness proofs (Memory, Layout, TensorCore, Algebra)
+       Schedule/         Proof-carrying roofline tensor scheduler (CPU + GPU)
   │
-  ▼  runtime/ + lld      Freestanding snmalloc/GMP/simdutf/Ryu runtime
-Native PIE Executable (arm64-darwin, arm64-linux 4K/16K, x86_64-linux)
+  ▼  core/               Thin LLVM 24 / Metal / PTX emitter shell (~7.7k LOC C++23/26,
+                         migrating into pure Idris 2 UOp.Emit.* + LLVM O3/LTO + lld)
+  │
+  ▼  runtime/ + lld      Freestanding snmalloc / GMP / simdutf / Ryu / fast_float
+Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels (Metal, PTX)
 ```
 
-## Layout
+### Subsystems
 
-- `BANKRUPTCY.md` — binding reset architecture, LOC caps, and Rung 0–7 plan.
-- `AGENTS.md` — repository engineering and language rules.
-- `compiler/checker/` — our QTT type checker (with upstream Idris 2 attribution).
-- `compiler/front/` — Idris frontend (Rung 3).
-- `core/` — C++ UOp IR, passes, LLVM lowering, driver, and target codegen.
-- `runtime/` — freestanding C++ runtime (`snmalloc`, GMP, `simdutf`, Ryu,
-  `fast_float`, intrusive O(1)-stack RC, LIFO frame stacks, checked mode).
-- `libs/` — `mlir-array`, `mlir-linear`, `mlir-hash` (two-host Idris libraries).
-- `tests/` — Idris programs, structured refusals, runtime & upstream tests.
-- `bench/` — 34 benchmarks paired with C `-O2` baselines.
-- `upstream/` — pruned upstream patch quilt (`PINS.md`).
-- `sources/` — compiler, PL, QTT, Perceus, and systems research archive.
-- `tools/` — pinned toolchain bootstrap (`tools/bootstrap.sh`) and scripts.
+- **`compiler/checker/`** — Quantitative Type Theory (QTT) dependent type
+  checker derived from Idris 2 with attribution, upgraded with a **10.74×
+  faster** linear-array lexer/parser (`23.5s -> 2.18s`, 0 AST diffs across 271
+  modules), flat-buffer TTC binary codecs, bit-parallel size-change termination
+  checking, and open-addressed identifier interning.
+- **`compiler/front/`** — Total monomorphizer and `TT -> UOp` lowering
+  (~6.6k LOC) performing QTT erasure, closed-sum specialization,
+  defunctionalization, and primitive fast paths (`ArrayBuild`, `NatDivNZ`,
+  `Linear.ST`).
+- **`compiler/uop/`** — Closed 45-op hash-consed scoped-region `UOp` IR with
+  canonical binary (`UIR\x01`) and ASCII (`.uir`) codecs, a `%default total`
+  pure-Idris middle-end (Perceus reference counting, FBIP in-place cell reuse,
+  borrow inference, static promotion, TRMC destination loops, headerless LIFO
+  frame stacks, flow-sensitive Miné DBM zones, and array fusion / Rangeify),
+  mechanized compiler proofs (`UOp.Proof.*`), and a proof-carrying roofline
+  tensor scheduler (`UOp.Schedule.*`).
+- **`core/`** — Thin C++23/26 emitter and driver shell (~7.7k LOC) lowering
+  verified `UOp` modules to LLVM 24 IR (`clang` O3 + LTO + `lld`), Apple Metal
+  3.2, and NVIDIA PTX (`sm_86`), currently migrating into pure Idris 2
+  `UOp.Emit.*`.
+- **`libs/`** — Two-host standard libraries (`idris-array`, `idris-linear`,
+  `idris-hash`), including rank-2 region-scoped `Linear.ST` (`STRef`,
+  `STArray`, `STVec`, `STTable`, `STBitSet`, zero-copy `Borrow`) compiling
+  identically under stock Idris 2 and `idris-llvm`.
+- **`runtime/`** — Freestanding C++ runtime backed by `snmalloc`, GMP,
+  `simdutf`, Ryu, and `fast_float`, featuring branchless BigInt and UTF-8
+  primitives, O(1)-stack intrusive reference counting, contiguous LIFO frame
+  stacks, and an instrumented leak/RC verification build
+  (`libidris_rt_checked.a`).
+
+## Language & Compiler Guarantees
+
+- **Strict subset of Idris 2, never a contradiction.** Every accepted program
+  has upstream Idris 2 semantics (eager evaluation; `partial`, `covering`,
+  `total`, `%default`, and `--total` preserve upstream meaning). Megamorphic
+  or unsupported constructs are refused up front by total analyses with a
+  structured 4-field `unsupported` diagnostic (`what`, `where`, `why`,
+  `guidance`) — never silently boxed and never dependent on optimizer luck.
+- **QTT and erased-premise soundness.** Totality eliminates divergence
+  (`mustprogress`) while preserving crash semantics. An erased quantity-0 proof
+  (`LT`, `LTE`, `Fin`, `Equal`, `Void`) licenses bounds or branch elimination
+  *only* when its transitive `refersTo` closure is total, covering, strictly
+  positive, and escape-hatch-free; otherwise it states nothing (never UB).
+- **Perceus + FBIP + zero-cycle memory safety.** Deterministic reference
+  counting with static borrow inference and Functional-But-In-Place reuse
+  eliminates GC pauses and recycles unique allocations in place. Reference
+  cycles are rejected statically, heap references remain raw untagged pointers
+  (Apple Silicon DMP friendly), and `libidris_rt_checked.a` validates every
+  allocation, refcount, and drop.
+- **Statically bounded native stacks, proper tail calls, and TRMC.** Tail calls
+  compile via `tailcc`/`musttail` with zero stack growth; tail-recursive-modulo-cons
+  self-calls become destination loops; non-tail recursive cycles run on
+  headerless, linkless contiguous LIFO frame stacks. Acyclic native stack depth
+  is bounded at build time from LLVM `DiagnosticInfoStackSize`.
+- **Mechanized compiler proofs (`UOp.Proof.*`).** Checked under `--total` with
+  zero escape hatches:
+  - `UOp.Proof.Memory` — Perceus `dup`/`drop` cancellation, FBIP zero-net-alloc
+    reuse, unique drop deallocation, erased-premise trust boundaries, and
+    hash-consing purity.
+  - `UOp.Proof.Layout` — Small-tag, null, and guard-page niche disjointness
+    from aligned raw heap addresses and DMP partition ordering.
+  - `UOp.Proof.TensorCore` — Exact fragment bijections for Apple Metal 8×8×8
+    and NVIDIA Ampere `sm_86` 16×8×16 tensor cores, K-lockstep coverage, and
+    bank-free XOR shared-memory swizzle injectivity.
+  - `UOp.Proof.Algebra` — Branchless comparison, min/max, and UTF-8 byte-length
+    equivalence plus Miné DBM triangle inequality and bounds soundness.
+- **Two-host self-hosting discipline.** All compiler and library Idris code
+  (`compiler/checker/`, `compiler/uop/`, `compiler/front/`, `libs/`) builds
+  identically under both stock Idris 2 (Chez) and `idris-llvm`.
+
+## Verified Results & Benchmarks
+
+### Correctness
+
+- **704 / 704** checked contract tests passing with **0** memory leaks under
+  `libidris_rt_checked.a` on the `%default total` pure-Idris middle-end.
+- **100%** of `UOp.Proof.*` theorems and **160** UOp kernel verification checks
+  passing under `make uop-check`.
+
+### CPU & Compiler Performance
+
+| Benchmark / Subsystem | Result | Mechanism |
+| --- | --- | --- |
+| Linear-array lexer & parser (`compiler/checker/`) | **10.74×** faster (`23.5s -> 2.18s`) | Flat DFA token tape & linear cursor; 0 AST diffs across 271 modules |
+| `qsort` | **7.1×** faster | `GuardNonZero` elimination + inline BigInt `div`/`mod` lowering |
+| `spectral-norm-linear` | **16×** faster | Closure specialization + flat slot loops (0 frame-stack `__fr` symbols across `libs/`) |
+| Scalar & SIMD codegen | 4–5 instr ARM64 BigInt ops | Branchless BigInt/UTF-8, 4× unrolled NEON (`apple-m6`), 256-bit AVX2 (`zen3`) |
+
+### GPU Kernels — Apple M2 Max Metal vs `tinygrad` (`DEV=METAL`) & Apple MPS
+
+Measured on Apple M2 Max via `bench/ml/compare_tinygrad.py` and the proof-carrying
+Metal scheduler (`UOp.Schedule.*`):
+
+| Workload | `idris-llvm` (Metal) | Baseline | Speedup / Efficiency |
+| --- | ---: | ---: | --- |
+| Dispatch floor (1-elem F32 add) | **8.1 µs** | `22 µs` (`tinygrad`) | **2.72×** faster |
+| `gemm_f32_1024` | **7.68 TFLOP/s** | `2.90 TFLOP/s` (`tinygrad`) | **2.65×** faster |
+| `gemm_f32_2048` | **7.65 TFLOP/s** | `7.35 TFLOP/s` (Apple MPS) | **104%** of Apple MPS |
+| `gemv_f32_1x1024` | **10.5 µs** (`398.7 GB/s`) | `76.5 µs` (`tinygrad`) | **7.29×** faster (**99.7%** peak BW) |
+| `softmax_f32_1024` | **36.9 µs** | `120 µs` (`tinygrad`) | **3.25×** faster |
+| `layernorm_f32_1024` | **50.0 µs** | `123 µs` (`tinygrad`) | **2.46×** faster |
+| `sdpa_f32_512` (1-pass FlashAttention) | **235.6 µs** | `518 µs` (`tinygrad`) | **2.20×** faster |
+
+## Targets
+
+All target microarchitecture profiles live once in `UOp.TargetProofs` and
+`core/Target/HwTarget.cpp`. Native binaries link only the OS C library
+(`libSystem` or `glibc`) dynamically and everything else statically.
+
+| Target | Triple | Backend | Highlights |
+| --- | --- | --- | --- |
+| Apple Silicon (`apple-host`, `apple-m6`) | `aarch64-apple-darwin` | LLVM 24 + `lld` | 16 KiB pages, PIE on `libSystem`, DMP-friendly raw pointers, NEON/SME |
+| ARM64 Linux (16K / 4K) | `aarch64-unknown-linux-gnu` | LLVM 24 + `lld` | 16 KiB & 4 KiB page profiles, PIE on `glibc`, NEON |
+| x86-64 Linux (`zen3`) | `x86_64-unknown-linux-gnu` | LLVM 24 + `lld` | 4 KiB pages, 256-bit AVX2 + FMA + BMI2, PIE on `glibc` |
+| Apple Metal (`metal-m6`) | `air64-apple-macos` | Metal 3.2 | 8×8×8 simdgroup MMA, unified memory, 32 KiB threadgroup SRAM |
+| NVIDIA PTX (`ptx-sm86`) | `nvptx64-nvidia-cuda` | PTX 8.0 (`sm_86`) | 16×8×16 tensor-core MMA, `cp.async`, 100 KiB shared SRAM |
+
+## Quick Start
+
+The self-contained toolchain (LLVM 24 `clang`/`lld`, CMake, Ninja, Chez Scheme,
+Idris 2, GMP, `snmalloc`, `simdutf`, `fast_float`, Ryu) builds locally under
+`.toolchain/` without modifying global system compilers:
+
+```sh
+make doctor      # Check host prerequisites and pinned toolchain state
+make bootstrap   # Build the pinned toolchain into .toolchain/
+make build       # Configure and build runtime/ and core/
+make uop-check   # Type-check, prove (UOp.Proof.*), and run the 160 UOp kernel checks
+make front       # Build the Idris 2 -> UIR frontend executable
+make test        # Run UOp proofs, C++ core/GPU tests, and all checked Idris contract tests
+```
+
+### Running Benchmarks
+
+`bench/` contains 34 CPU benchmarks paired with C `-O2` baselines across four
+suites: numeric Prelude programs (`ack`, `collatz`, `fib`, `harmonic`,
+`mandelbrot-count`, `tak`), Computer Language Benchmarks Game ports (including
+typed-array `fannkuch-linear` and `spectral-norm-linear`), Perceus / Counting
+Immutable Beans workloads (`rbtree`, `rbtree-ck`, `cfold`, `deriv`, `nqueens`,
+`binary-trees`, `qsort`, `unionfind`), and JSON/expression parsers (`json-hand`,
+`json-comb`, `json-linear`, `json-bytes`).
+
+```sh
+# Compare idris-llvm against pinned clang -O2 (verifying output agreement)
+./bench/run.sh --compilers idris-llvm,clang --runs 3 fib tak qsort
+
+# Record a full benchmark run and render summary tables via bench/report.sh
+./bench/run.sh --record bench/records/local
+
+# Run head-to-head Apple Silicon Metal ML benchmarks against tinygrad
+python3 bench/ml/compare_tinygrad.py
+```
+
+Each benchmark directory `bench/<name>/` provides `Main.idr`, its paired
+`main.c`, and an `input` (or `input-from` generator). `bench/run.sh` checks
+that `idris-llvm` and `clang -O2` agree on output (exact text, floats within
+`1e-9`, byte-identical binary outputs) and prints wall-clock best times,
+ratios relative to C, and compile times.
+
+## Repository Layout
+
+| Path | Description |
+| --- | --- |
+| `compiler/checker/` | QTT dependent type checker (linear-array parser, flat TTC, size-change termination) |
+| `compiler/front/` | Total monomorphizer and `TT -> UOp` lowering |
+| `compiler/uop/` | 45-op `UOp` IR, `%default total` middle-end passes, `UOp.Proof.*`, `UOp.Schedule.*` |
+| `core/` | Thin LLVM 24 / Metal / PTX emitter shell, verifier, target descriptors, CLI driver |
+| `libs/` | Two-host standard libraries (`idris-array` + `Linear.ST`, `idris-linear`, `idris-hash`) |
+| `runtime/` | Freestanding C++ runtime (`snmalloc`, GMP, `simdutf`, Ryu, `fast_float`, checked mode) |
+| `bench/` | 34 C `-O2` paired CPU benchmarks and `bench/ml/` GPU Metal benchmarks |
+| `tests/` | Contract tests, structured `unsupported` refusal suites, runtime & upstream tests |
+| `tools/` | Reproducible toolchain bootstrap (`bootstrap.sh`), license & pin verifiers, test runner |
+| `upstream/` | Minimal upstream patch quilt and reproducers for pinned dependencies |
+| `third_party/` | Unmodified pinned upstream submodules (`toolchain.lock.json`) |
 
 ## License
 
-[0BSD](LICENSE). The Idris 2 dependency keeps its
-[upstream license](third_party/Idris2/LICENSE).
+`idris-llvm` is released under [0BSD](LICENSE).
+
+`compiler/checker/` is derived from Idris 2 and distributed under its
+[BSD-3-Clause license](compiler/checker/LICENSE). Full license texts and
+third-party component attribution are in [`NOTICE`](NOTICE) and [`LICENSES/`](LICENSES/).

@@ -35,7 +35,6 @@ trap 'rm -rf "$work"' EXIT
 exclusions() {
   cat << 'EOF'
 third_party/* -- the pinned submodules: their parties' trees, untouched
-sources/* -- the research library: each item is its party's, its provenance beside it
 .claude/* -- the agent harness's configuration, whose front matter must open each file
 .gitmodules -- git's record of the submodules, which git submodule writes
 LICENSE LICENSES/*.txt compiler/checker/LICENSE -- the licence texts themselves

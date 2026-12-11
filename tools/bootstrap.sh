@@ -844,7 +844,7 @@ llvm_revision_flags() {
 
 # verify_release TOOL PATH: the lock's release tarball, when it can be
 # fetched, has the lock's SHA-256, and every file it ships is the pinned
-# commit's, byte for byte (PINS.md: mirrored-sources). A release may ship
+# commit's, byte for byte. A release may ship
 # fewer files than its repository (GMP's leaves out its development
 # tests); those the commit has beyond the release are named in the check.
 # Sets release_check.
@@ -857,7 +857,7 @@ verify_release() {
   if ! command -v curl > /dev/null 2>&1 ||
     ! curl -fsSL --max-time 300 -o "$release_dir/release" "$release_url" >> "$log" 2>&1; then
     release_check="not verified: $release_url could not be fetched"
-    say "    release: $release_url could not be fetched; $1 rests on its pinned mirror commit (PINS.md: mirrored-sources)"
+    say "    release: $release_url could not be fetched; $1 rests on its pinned mirror commit"
     rm -rf "$release_dir"
     return 0
   fi

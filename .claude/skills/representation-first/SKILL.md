@@ -19,7 +19,7 @@ essential.
 ## Program with the types: Idris 2, not Haskell
 
 Type-driven development (Brady, *Type-Driven Development with Idris*; Idris 2
-in `sources/papers/brady-2021-idris2-qtt`): the type comes first and says
+QTT): the type comes first and says
 what is true; the definition follows it; when they fight, refine the type.
 
 - **Type, define, refine.** Write the type with the invariant in it before
@@ -92,12 +92,11 @@ idris-llvm compiles (the refused programs of `tests/` list the rules):
 ## Map onto dense UOp IR and Brooks's Limit
 
 Representation first in `idris-llvm` means keeping one tiny, closed hash-consed
-`UOp` IR (`BANKRUPTCY.md` §4) with pure memoized recursive properties, never
+45-op `UOp` IR (`compiler/uop/`) with pure structural properties, never
 baking mutable optimization facts into immutable SSA types and never building
-multi-thousand-line template interpreters (`Kernel.h`) or runtime-checked
-termination proof towers (`Growth/`). Respect Insight 16 (Brooks's Limit):
-when an abstraction adds more complexity than the branches it eliminates,
-delete it.
+multi-thousand-line template interpreters or runtime-checked termination proof
+towers. Respect Insight 16 (Brooks's Limit): when an abstraction adds more
+complexity than the branches it eliminates, delete it.
 
 ## The guideline, verbatim
 
