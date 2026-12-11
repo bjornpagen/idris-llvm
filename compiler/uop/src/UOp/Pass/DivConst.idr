@@ -14,9 +14,12 @@ import Data.List
 import Data.Maybe
 import UOp.Arena
 import UOp.Bits
+import UOp.Module
 import UOp.Op
+import UOp.Pass.Layout
 import UOp.Typed
 import UOp.Types
+import UOp.Wire
 
 %default total
 
@@ -313,34 +316,63 @@ tryPeepNodeWith gO res g ndOrig nd = case (nd.op, nd.arg, nd.src) of
 public export tryPeepNode : (UOpId -> Maybe UOpNode) -> UOpNode -> Maybe PeepExpr
 tryPeepNode g nd = tryPeepNodeWith g id g nd nd
 
--- Total FnGraph rewriter with local CSE dedup & topological preservation
-resolveSub : List (UOpId, UOpId) -> UOpId -> UOpId; resolveSub [] u = u; resolveSub ((k, v) :: r) u = if k == u then v else resolveSub r u
-maxNodeId  : List UOpNode -> UOpId -> UOpId; maxNodeId [] acc = acc; maxNodeId (n :: ns) acc = maxNodeId ns (if S n.nodeId > acc then S n.nodeId else acc)
+-- Total O(N log N) FnGraph rewriter with local CSE dedup & topological preservation
+resolveSubM : NatMap UOpId -> UOpId -> UOpId
+resolveSubM subs u = fromMaybe u (nmLookup u subs)
 
-emitNode : RegionId -> Op -> Ty -> List UOpId -> ArgPayload -> UOpId -> List UOpNode -> (UOpId, UOpId, List UOpNode)
-emitNode r o t ss a nxt acc = case find (\n => n.home == r && n.op == o && n.ty == t && n.src == ss && n.arg == a) acc of
-  Just hit => (hit.nodeId, nxt, acc); Nothing => (nxt, S nxt, MkUOpNode nxt o 0 t r ss a :: acc)
+maxNodeId : List UOpNode -> UOpId -> UOpId
+maxNodeId [] acc = acc
+maxNodeId (n :: ns) acc = maxNodeId ns (if S n.nodeId > acc then S n.nodeId else acc)
 
-emitPeep : RegionId -> PeepExpr -> UOpId -> List UOpNode -> (UOpId, UOpId, List UOpNode)
-emitPeep _ (PVar u) nxt acc = (u, nxt, acc)
-emitPeep r (PConst ty cv) nxt acc = emitNode r OpConst ty [] (ArgConst cv) nxt acc
-emitPeep r (PCast cop ty e) nxt acc = let (u, n1, a1) = emitPeep r e nxt acc in emitNode r OpCast ty [u] (ArgCast cop) n1 a1
-emitPeep r (PAlu aop ty es) nxt acc = let (us, n1, a1) = emitL es nxt acc in emitNode r OpAlu ty us (ArgAlu aop) n1 a1 where
-  emitL : List PeepExpr -> UOpId -> List UOpNode -> (List UOpId, UOpId, List UOpNode)
-  emitL [] n a = ([], n, a); emitL (x :: xs) n a = let (u, n1, a1) = emitPeep r x n a; (us, n2, a2) = emitL xs n1 a1 in (u :: us, n2, a2)
+emitNode : RegionId -> Op -> Ty -> List UOpId -> ArgPayload -> UOpId -> List UOpNode -> NatMap UOpNode -> NatMap (List UOpNode) -> (UOpId, UOpId, List UOpNode, NatMap UOpNode, NatMap (List UOpNode))
+emitNode r o t ss a nxt acc accM rgnM =
+  let rNodes = fromMaybe [] (nmLookup r rgnM) in
+  case find (\n => n.op == o && n.ty == t && n.src == ss && n.arg == a) rNodes of
+    Just hit => (hit.nodeId, nxt, acc, accM, rgnM)
+    Nothing  =>
+      let nd = MkUOpNode nxt o 0 t r ss a
+      in (nxt, S nxt, nd :: acc, nmInsert nxt nd accM, nmInsert r (nd :: rNodes) rgnM)
 
-||| Apply `DivConst` + branchless peepholes across a `FnGraph` in a single total pass.
+emitPeep : RegionId -> PeepExpr -> UOpId -> List UOpNode -> NatMap UOpNode -> NatMap (List UOpNode) -> (UOpId, UOpId, List UOpNode, NatMap UOpNode, NatMap (List UOpNode))
+emitPeep _ (PVar u) nxt acc accM rgnM = (u, nxt, acc, accM, rgnM)
+emitPeep r (PConst ty cv) nxt acc accM rgnM = emitNode r OpConst ty [] (ArgConst cv) nxt acc accM rgnM
+emitPeep r (PCast cop ty e) nxt acc accM rgnM =
+  let (u, n1, a1, m1, r1) = emitPeep r e nxt acc accM rgnM
+  in emitNode r OpCast ty [u] (ArgCast cop) n1 a1 m1 r1
+emitPeep r (PAlu aop ty es) nxt acc accM rgnM =
+  let (us, n1, a1, m1, r1) = emitL es nxt acc accM rgnM
+  in emitNode r OpAlu ty us (ArgAlu aop) n1 a1 m1 r1
+  where
+    emitL : List PeepExpr -> UOpId -> List UOpNode -> NatMap UOpNode -> NatMap (List UOpNode) -> (List UOpId, UOpId, List UOpNode, NatMap UOpNode, NatMap (List UOpNode))
+    emitL [] n a m rm = ([], n, a, m, rm)
+    emitL (x :: xs) n a m rm =
+      let (u, n1, a1, m1, rm1) = emitPeep r x n a m rm
+          (us, n2, a2, m2, rm2) = emitL xs n1 a1 m1 rm1
+      in (u :: us, n2, a2, m2, rm2)
+
+||| Apply `DivConst` + branchless peepholes across a `FnGraph` in a single total O(N log N) pass.
 public export rewriteDivConstFn : FnGraph -> FnGraph
 rewriteDivConstFn fg =
-  let (nodesRev, subs) = go fg.nodes (maxNodeId fg.nodes 0) [] []
-      res = resolveSub subs
-      rgns' = map (\rn => { stmts := map res rn.stmts, term := res rn.term } rn) fg.regions
-  in { nodes := reverse nodesRev, regions := rgns' } fg
+  let origM = foldl (\m, n => nmInsert n.nodeId n m) nmEmpty fg.nodes
+      (nodesRev, subs, changed) = go origM fg.nodes (maxNodeId fg.nodes 0) [] nmEmpty nmEmpty nmEmpty False
+  in if not changed then fg
+     else let res = resolveSubM subs
+              rgns' = map (\rn => { stmts := map res rn.stmts, term := res rn.term } rn) fg.regions
+          in { nodes := reverse nodesRev, regions := rgns' } fg
   where
-    go : List UOpNode -> UOpId -> List UOpNode -> List (UOpId, UOpId) -> (List UOpNode, List (UOpId, UOpId))
-    go [] _ acc subs = (acc, subs)
-    go (nd :: rest) nxt acc subs =
-      let res = resolveSub subs; nd1 = { src := map res nd.src } nd
-      in case tryPeepNodeWith (\u => lookupNode u fg.nodes) res (\u => lookupNode u acc) nd nd1 of
-           Nothing => go rest nxt (nd1 :: acc) subs
-           Just pe => let (resId, nxt1, acc1) = emitPeep nd1.home pe nxt acc in go rest nxt1 acc1 ((nd1.nodeId, resId) :: subs)
+    go : NatMap UOpNode -> List UOpNode -> UOpId -> List UOpNode -> NatMap UOpNode -> NatMap (List UOpNode) -> NatMap UOpId -> Bool -> (List UOpNode, NatMap UOpId, Bool)
+    go _ [] _ acc _ _ subs ch = (acc, subs, ch)
+    go origM (nd :: rest) nxt acc accM rgnM subs ch =
+      let res = resolveSubM subs
+          nd1 = { src := map res nd.src } nd
+      in case tryPeepNodeWith (\u => nmLookup u origM) res (\u => nmLookup u accM) nd nd1 of
+           Nothing =>
+             let rNodes = fromMaybe [] (nmLookup nd1.home rgnM)
+             in go origM rest nxt (nd1 :: acc) (nmInsert nd1.nodeId nd1 accM) (nmInsert nd1.home (nd1 :: rNodes) rgnM) subs ch
+           Just pe =>
+             let (resId, nxt1, acc1, accM1, rgnM1) = emitPeep nd1.home pe nxt acc accM rgnM
+             in go origM rest nxt1 acc1 accM1 rgnM1 (nmInsert nd1.nodeId resId subs) True
+
+||| Apply `DivConst` + branchless peepholes across every function in a `UIRModule`.
+public export rewriteDivConstModule : UIRModule -> UIRModule
+rewriteDivConstModule m = { fns := map rewriteDivConstFn m.fns } m
