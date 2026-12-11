@@ -112,15 +112,12 @@ export
 eof : Parser r n ()
 eof = \input, from, within, far => atEnd from within far (peek input from)
 
-mutual
-  spellFrom : List Bits8 -> (1 input : Bytes r n) -> (at : Nat) -> (0 _ : LTE at n) -> (far : Nat) -> Result r n ()
-  spellFrom [] input at within far = Ok input at within far ()
-  spellFrom (b :: bs) input at within far = spellNext b bs at far (peek input at)
-
-  spellNext : Bits8 -> List Bits8 -> (at : Nat) -> (far : Nat) -> (1 _ : Peeked r n Bits8 at) -> Result r n ()
-  spellNext b bs at far (Holds input c more) =
-    if c == b then spellFrom bs input (S at) more far else Fail input (max far at)
-  spellNext b bs at far (End input) = Fail input (max far at)
+spellFrom : List Bits8 -> (1 input : Bytes r n) -> (at : Nat) -> (0 _ : LTE at n) -> (far : Nat) -> Result r n ()
+spellFrom [] input at within far = Ok input at within far ()
+spellFrom (b :: bs) input at within far = case peek input at of
+  Holds input' c more =>
+    if c == b then spellFrom bs input' (S at) more far else Fail input' (max far at)
+  End input' => Fail input' (max far at)
 
 ||| These bytes, in order.
 export

@@ -88,21 +88,20 @@ uncons str (MkStringIterator offset) =
 ||| The characters of a string folded from the left.
 export
 foldl : (accTy -> Char -> accTy) -> accTy -> String -> accTy
-foldl op acc0 str = go acc0 bytes (wellFounded bytes)
+foldl op acc0 str = go acc0 0 bytes (wellFounded bytes)
   where
-    end : Int
-    end = stringByteLength str
-
     bytes : Nat
-    bytes = cast end
+    bytes = cast (stringByteLength str)
 
-    -- `left` bytes remain, so the character read starts `left` before the
-    -- end, and fewer remain after it.
-    go : accTy -> (left : Nat) -> (0 _ : Accessible LT left) -> accTy
-    go acc Z _ = acc
-    go acc (S l) (Access rec) =
-      let c = prim__scalarAt str (end - cast (S l)) in
-      go (op acc c) (minus l (continuation c)) (rec _ (LTESucc (minusLTE (continuation c) l)))
+    -- `left` bytes remain starting at byte offset `off`, and each character
+    -- consumes at least its first byte plus any UTF-8 continuation bytes.
+    go : accTy -> Int -> (left : Nat) -> (0 _ : Accessible LT left) -> accTy
+    go acc _ Z _ = acc
+    go acc off (S l) (Access rec) =
+      let c = prim__scalarAt str off
+          step = scalarBytes c
+          cont : Nat = cast (step - 1)
+      in go (op acc c) (off + step) (minus l cont) (rec _ (LTESucc (minusLTE cont l)))
 
 ||| The characters of a string, each read when the list reaches it.
 export

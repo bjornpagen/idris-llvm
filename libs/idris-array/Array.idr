@@ -23,7 +23,7 @@ export infixl 10 !?
 ||| The array of the extents with every element `v`.
 export
 fill : Extents s -> a -> Array s a
-fill e v = tabulate e (const v)
+fill = fillArray
 
 ||| The array of one element.
 export
@@ -53,13 +53,30 @@ namespace Coordinates
     Lin : Coordinates [<]
     (:<) : Coordinates s -> Integer -> Coordinates (s :< n)
 
+data RevIndex : List Nat -> Type where
+  RNil : RevIndex []
+  RCons : Fin n -> RevIndex ns -> RevIndex (n :: ns)
+
+snocIndex : Index f -> RevIndex ns -> Index (f <>< ns)
+snocIndex acc RNil = acc
+snocIndex acc (RCons j rest) = snocIndex (acc :< j) rest
+
+indexOfAcc : Extents f -> Coordinates f -> RevIndex ns -> Maybe (Index (f <>< ns))
+indexOfAcc [<] [<] suf = Just (snocIndex [<] suf)
+indexOfAcc (e :< n) (is :< i) suf = case coordinate n i of
+  Nothing => Nothing
+  Just j => indexOfAcc e is (RCons j suf)
+
 ||| The index coordinates name, when each is a position of its axis.
 indexOf : Extents s -> Coordinates s -> Maybe (Index s)
 indexOf [<] [<] = Just [<]
-indexOf (e :< n) (is :< i) = do
-  p <- indexOf e is
-  j <- coordinate n i
-  Just (p :< j)
+indexOf ([<] :< n) ([<] :< i) = map (\j => [<j]) (coordinate n i)
+indexOf ([<] :< m :< n) ([<] :< i :< j) = case coordinate m i of
+  Nothing => Nothing
+  Just fi => case coordinate n j of
+    Nothing => Nothing
+    Just fj => Just [<fi, fj]
+indexOf e is = indexOfAcc e is RNil
 
 ||| The element at coordinates computed from integers: `Nothing` for a
 ||| negative coordinate, or one at or past its axis's length.
@@ -67,30 +84,16 @@ export
 (!?) : Array s a -> Coordinates s -> Maybe a
 x !? is = map (x !!) (indexOf (shape x) is)
 
-||| An array of any shape has as many elements as one axis of its volume,
-||| so it can be read as that axis, in row-major order.
-0 counted : (e : Extents s) -> count s = count [<volume e]
-counted e = sym (trans (multOneLeftNeutral (volume e)) (volumeIsCount e))
-
-||| The right fold of the first `k` elements of `v` onto `acc`, the last of
-||| them combined first: a list's right fold of the elements, without the
-||| list, in a loop that keeps nothing but the accumulator.
-foldBack : (a -> b -> b) -> Vector n a -> (k : Nat) -> (0 _ : LTE k n) -> b -> b
-foldBack g v Z _ acc = acc
-foldBack g v (S k) fits acc = foldBack g v k (lteSuccLeft fits) (g (index1 v (natToFinLT k {prf = fits})) acc)
-
 export
 Functor (Array s) where
-  map f x = tabulate (shape x) (\i => f (x !! i))
+  map = mapArray
 
 ||| Folds in row-major order. `foldMap` is the left fold, not the default
 ||| right one, so the Prelude's `sum` and `product` combine from the left.
 export
 Foldable (Array s) where
-  foldl g z x =
-    let e = shape x in foldLast g (scalar z) (reshape [<volume e] @{counted e} x) !! [<]
-  foldr g z x =
-    let e = shape x in foldBack g (reshape [<volume e] @{counted e} x) (volume e) reflexive z
+  foldl = foldlArray
+  foldr = foldrArray
   toList x = foldl (:<) [<] x <>> []
   null x = volume (shape x) == 0
   foldMap f x = foldl (\acc, v => acc <+> f v) neutral x
@@ -99,80 +102,25 @@ Foldable (Array s) where
 ||| `f` once at each index and takes both arrays from its results.
 export
 Zippable (Array s) where
-  zipWith f x y = tabulate (shape x) (\i => f (x !! i) (y !! i))
+  zipWith = zipArray
   unzipWith f x = let ys = map f x in (map fst ys, map snd ys)
 
 ------------------------------------------------------------------------------
 -- Linear arrays, element by element
 ------------------------------------------------------------------------------
 
-||| `step` at every position of an axis of `n`, in order, each given the
-||| state the one before it returned. The state is linear, so it may be a
-||| linear array each step reads or writes in place.
-along : (n : Nat) -> ((1 _ : t) -> Fin n -> t) -> (1 _ : t) -> t
-along n step st = go Z n Refl st
-  where
-    -- `done` positions are visited and `left` remain; the position visited
-    -- next is `done`, below `n` because one remains.
-    go : (done, left : Nat) -> (0 _ : done + left = n) -> (1 _ : t) -> t
-    go done Z _ st = st
-    go done (S left) prf st =
-      let 0 next = trans (plusSuccRightSucc done left) prf in
-      go (S done) left next
-        (step st (natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))}))
-
-||| `step` at every index of the extents, in row-major order with the last
-||| axis fastest, each given the state the one before it returned.
-visit : Extents s -> ((1 _ : t) -> Index s -> t) -> (1 _ : t) -> t
-visit [<] step st = step st [<]
-visit (e :< n) step st = visit e (\st, p => along n (\st, j => step st (p :< j)) st) st
-
--- Each step below takes its state apart in a top-level clause of its own,
--- never in the lambda `visit` runs: `#` names both `Res`'s constructor and
--- `LPair`'s, and the stock host is slow to elaborate a match on such a name
--- inside a lambda's delayed case block, where a clause with a signature
--- settles it at once.
 namespace LArray
-  mapOver : (a -> a) -> (1 _ : Res (Extents s) (const (LArray s a))) -> LArray s a
-  mapOver f (e # arr) = visit e (\arr, i => LArray.modify arr i f) arr
-
   ||| The array with each element replaced by `f` of it, in place, in
   ||| row-major order.
   export
   map : (a -> a) -> (1 _ : LArray s a) -> LArray s a
-  map f arr = mapOver f (LArray.shape arr)
-
-  ||| The accumulator combined with the element read, the array given back.
-  foldRead : (b -> a -> b) -> b -> (1 _ : Res a (const (LArray s a))) -> Res b (const (LArray s a))
-  foldRead g acc (x # arr) = g acc x # arr
-
-  foldStep : (b -> a -> b) -> (1 _ : Res b (const (LArray s a))) -> Index s -> Res b (const (LArray s a))
-  foldStep g (acc # arr) i = foldRead g acc (LArray.read arr i)
-
-  foldOver : (b -> a -> b) -> b -> (1 _ : Res (Extents s) (const (LArray s a))) -> Res b (const (LArray s a))
-  foldOver g z (e # arr) = visit e (foldStep g) (z # arr)
+  map = mapLArray
 
   ||| The left fold of the elements in row-major order, and the array given
   ||| back unchanged.
   export
   foldl : (b -> a -> b) -> b -> (1 _ : LArray s a) -> Res b (const (LArray s a))
-  foldl g z arr = foldOver g z (LArray.shape arr)
-
-  ||| The new element written where the old one was read, after the state.
-  traverseWrite : Index s -> (1 _ : LArray s a) -> (1 _ : Res a (const t)) -> LPair t (LArray s a)
-  traverseWrite i arr (y # after) = after # LArray.write arr i y
-
-  traverseRead : (Index s -> a -> (1 _ : t) -> Res a (const t)) -> Index s -> (1 _ : t) ->
-                 (1 _ : Res a (const (LArray s a))) -> LPair t (LArray s a)
-  traverseRead f i before (x # arr) = traverseWrite i arr (f i x before)
-
-  traverseStep : (Index s -> a -> (1 _ : t) -> Res a (const t)) -> (1 _ : LPair t (LArray s a)) -> Index s ->
-                 LPair t (LArray s a)
-  traverseStep f (before # arr) i = traverseRead f i before (LArray.read arr i)
-
-  traverseOver : (Index s -> a -> (1 _ : t) -> Res a (const t)) -> (1 _ : t) ->
-                 (1 _ : Res (Extents s) (const (LArray s a))) -> LPair t (LArray s a)
-  traverseOver f st (e # arr) = visit e (traverseStep f) (st # arr)
+  foldl = foldlLArray
 
   ||| Each element replaced, in place, by what `f` gives for its index, the
   ||| element and the state, the elements taken in row-major order and the
@@ -182,30 +130,11 @@ namespace LArray
   export
   traverse : (Index s -> a -> (1 _ : t) -> Res a (const t)) -> (1 _ : t) -> (1 _ : LArray s a) ->
              LPair t (LArray s a)
-  traverse f st arr = traverseOver f st (LArray.shape arr)
+  traverse = traverseLArray
 
 ------------------------------------------------------------------------------
 -- Scattering
 ------------------------------------------------------------------------------
-
--- Each takes the combining functions it folds with as arguments, not an
--- interface: the element type alone does not fix them (a size-change graph
--- and a quantity each have their own sum and product, and a caller may
--- fold one type two ways).
-
--- Each step takes the read's result apart in a top-level clause of its
--- own, for the reason the linear steps above do.
-
-||| The element combined into the slot it was read from.
-combineRead : (b -> a -> b) -> Index t -> a -> (1 _ : Res b (const (LArray t b))) -> LArray t b
-combineRead g o v (x # acc) = LArray.write acc o (g x v)
-
-||| The element of `values` at `i` combined into the slot of `acc` that
-||| `owners` holds at `i`.
-combineAt : (b -> a -> b) -> Array s (Index t) -> Array s a -> (1 _ : LArray t b) -> Index s -> LArray t b
-combineAt g owners values acc i =
-  let o = owners !! i in
-  combineRead g o (values !! i) (LArray.read acc o)
 
 ||| At each index of `z`'s extents, the left fold from `z`'s element there,
 ||| by `g`, over the elements of `values` at the positions where `owners`
@@ -214,8 +143,7 @@ combineAt g owners values acc i =
 ||| each binder's uses in a semiring, each use naming its binder, is one.
 export
 accumulate : (b -> a -> b) -> Array t b -> Array s (Index t) -> Array s a -> Array t b
-accumulate g z owners values =
-  unrestricted (thaw z (\acc => freeze (visit (shape values) (combineAt g owners values) acc)))
+accumulate = scatterArray
 
 ------------------------------------------------------------------------------
 -- From a list

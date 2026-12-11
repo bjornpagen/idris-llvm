@@ -116,12 +116,12 @@ sliceUtf8 : SourceBytes -> (off, len : Int) -> String
 sliceUtf8 sb off len =
   if len <= 0 then "" else unsafePerformIO (getString sb.buf off len)
 
-writeBytesLoop : Buffer -> Vector n Bits8 -> (i, left : Nat) -> (0 _ : i + left = n) -> IO ()
-writeBytesLoop _ _ _ Z _ = pure ()
-writeBytesLoop buf v i (S left) prf = do
+writeBytesLoop : Buffer -> Vector n Bits8 -> (slot : Int) -> (i, left : Nat) -> (0 _ : i + left = n) -> IO ()
+writeBytesLoop _ _ _ _ Z _ = pure ()
+writeBytesLoop buf v slot i (S left) prf = do
   let 0 next = trans (plusSuccRightSucc i left) prf
-  setBits8 buf (cast i) (index1 v (natToFinLT i {prf = replace {p = LTE (S i)} next (lteAddRight (S i))}))
-  writeBytesLoop buf v (S i) left next
+  setBits8 buf slot (index1 v (natToFinLT i {prf = replace {p = LTE (S i)} next (lteAddRight (S i))}))
+  writeBytesLoop buf v (slot + 1) (S i) left next
 
 packBytesIO : Vector n Bits8 -> Extents [<n] -> IO String
 packBytesIO v [<Z] = pure ""
@@ -129,7 +129,7 @@ packBytesIO v [<S m] = do
   let nInt : Int = cast (S m)
   Just buf <- newBuffer nInt
     | Nothing => pure ""
-  writeBytesLoop buf v 0 (S m) Refl
+  writeBytesLoop buf v 0 0 (S m) Refl
   getString buf 0 nInt
 
 ||| Materialize a `Vector n Bits8` of well-formed UTF-8 bytes into a `String`

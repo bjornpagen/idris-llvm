@@ -67,21 +67,57 @@ namespace Cell
     Lin : Cell [<]
     (:<) : Cell s -> (0 n : Nat) -> Cell (s :< n)
 
+volAcc : Nat -> Extents s -> Nat
+volAcc acc [<] = acc
+volAcc acc (e :< n) = volAcc (n * acc) e
+
 ||| The number of elements of an array of these extents, at run time.
 export
 volume : Extents s -> Nat
 volume [<] = 1
-volume (e :< n) = volume e * n
+volume ([<] :< n) = n
+volume ([<] :< m :< n) = m * n
+volume (e :< n) = volAcc n e
+
+0 volAccIsCount : (acc : Nat) -> (e : Extents s) -> volAcc acc e = count s * acc
+volAccIsCount acc [<] = sym (multOneLeftNeutral acc)
+volAccIsCount acc (e :< n) =
+  trans (volAccIsCount (n * acc) e) (multAssociative (count _) n acc)
 
 ||| The run-time count is the count of the shape.
 export
 0 volumeIsCount : (e : Extents s) -> volume e = count s
 volumeIsCount [<] = Refl
-volumeIsCount (e :< n) = cong (* n) (volumeIsCount e)
+volumeIsCount ([<] :< n) = sym (multOneLeftNeutral n)
+volumeIsCount ([<] :< m :< n) = cong (* n) (sym (multOneLeftNeutral m))
+volumeIsCount ((e :< k :< m) :< n) = volAccIsCount n (e :< k :< m)
+
+0 volumeSnoc : (e : Extents s) -> (n : Nat) -> volume (e :< n) = volume e * n
+volumeSnoc e n = trans (volumeIsCount (e :< n)) (cong (* n) (sym (volumeIsCount e)))
 
 ------------------------------------------------------------------------------
 -- Positions
 ------------------------------------------------------------------------------
+
+||| Trailing axis positions accumulated right-to-left so index traversals
+||| run in tail position without spilling onto the frame stack.
+data RevIndex : List Nat -> Type where
+  RNil : RevIndex []
+  RCons : Fin n -> RevIndex ns -> RevIndex (n :: ns)
+
+snocIndex : Index f -> RevIndex ns -> Index (f <>< ns)
+snocIndex acc RNil = acc
+snocIndex acc (RCons j rest) = snocIndex (acc :< j) rest
+
+||| Trailing axis extents accumulated right-to-left so extent joins and
+||| splits run in tail position without spilling onto the frame stack.
+data RevExtents : List Nat -> Type where
+  RENil : RevExtents []
+  RECons : (n : Nat) -> RevExtents ns -> RevExtents (n :: ns)
+
+snocExtents : Extents f -> RevExtents ns -> Extents (f <>< ns)
+snocExtents acc RENil = acc
+snocExtents acc (RECons n rest) = snocExtents (acc :< n) rest
 
 ||| A product of successors is one.
 0 bothOccupied : IsSucc a -> IsSucc b -> IsSucc (a * b)
@@ -95,7 +131,8 @@ positioned (FS _) = ItIsSucc
 ||| Extents that have an index have an element.
 0 occupied : (e : Extents s) -> Index s -> IsSucc (volume e)
 occupied [<] [<] = ItIsSucc
-occupied (e :< _) (p :< j) = bothOccupied (occupied e p) (positioned j)
+occupied (e :< n) (p :< j) =
+  replace {p = IsSucc} (sym (volumeSnoc e n)) (bothOccupied (occupied e p) (positioned j))
 
 ||| Extents with no element have no index: what one would read is absurd.
 noElement : (0 e : Extents s) -> (0 empty : volume e = Z) -> (0 i : Index s) -> b
@@ -107,33 +144,70 @@ data Start : Extents s -> Type where
   Elementless : (0 empty : volume e = Z) -> Start e
   From : {0 e : Extents s} -> Index s -> Start e
 
+0 countChipsZero : (f : Shape) -> (ns : List Nat) -> count f = Z -> count (f <>< ns) = Z
+countChipsZero f [] eq = eq
+countChipsZero f (n :: ns) eq = countChipsZero (f :< n) ns (rewrite eq in Refl)
+
+startAcc : (0 orig : Extents (f <>< ns)) -> (0 origEq : volume orig = count (f <>< ns)) ->
+           Extents f -> RevIndex ns -> Start orig
+startAcc _ _ [<] suf = From (snocIndex [<] suf)
+startAcc _ origEq (_ :< Z) _ =
+  Elementless (trans origEq (countChipsZero (_ :< Z) _ (multZeroRightZero (count _))))
+startAcc orig origEq (e :< S _) suf = startAcc orig origEq e (RCons FZ suf)
+
 ||| Where the elements of extents start, read off their lengths.
 start : (e : Extents s) -> Start e
 start [<] = From [<]
-start (e :< Z) = Elementless (multZeroRightZero (volume e))
-start (e :< S m) = case start e of
-  Elementless empty => Elementless (cong (* S m) empty)
-  From i => From (i :< FZ)
+start ([<] :< Z) = Elementless Refl
+start ([<] :< S _) = From [<FZ]
+start ([<] :< Z :< _) = Elementless Refl
+start ([<] :< S m :< Z) = Elementless (multZeroRightZero (S m))
+start ([<] :< S _ :< S _) = From [<FZ, FZ]
+start e = startAcc e (volumeIsCount e) e RNil
+
+followAcc : Extents f -> Index f -> RevIndex ns -> Index (f <>< ns)
+followAcc [<] [<] suf = snocIndex [<] suf
+followAcc (_ :< Z) (_ :< j) _ = absurd j
+followAcc (e :< S m) (p :< j) suf = case choose (S (finToNat j) < S m) of
+  Left more => snocIndex (p :< natToFinLt (S (finToNat j)) @{more}) suf
+  Right _ => followAcc e p (RCons FZ suf)
 
 ||| The index after `i` in row-major order, the last axis fastest; after the
 ||| last index, the first.
 following : Extents s -> Index s -> Index s
 following [<] [<] = [<]
+following ([<] :< Z) ([<] :< j) = absurd j
+following ([<] :< S m) ([<] :< j) = case choose (S (finToNat j) < S m) of
+  Left more => [<natToFinLt (S (finToNat j)) @{more}]
+  Right _ => [<FZ]
+following ([<] :< Z :< _) ([<] :< i :< _) = absurd i
+following ([<] :< _ :< Z) ([<] :< _ :< j) = absurd j
+following ([<] :< S m :< S n) ([<] :< i :< j) = case choose (S (finToNat j) < S n) of
+  Left more => [<i, natToFinLt (S (finToNat j)) @{more}]
+  Right _ => case choose (S (finToNat i) < S m) of
+    Left more => [<natToFinLt (S (finToNat i)) @{more}, FZ]
+    Right _ => [<FZ, FZ]
 following (e :< Z) (_ :< j) = absurd j
 following (e :< S m) (p :< j) = case choose (S (finToNat j) < S m) of
   Left more => p :< natToFinLt (S (finToNat j)) @{more}
-  Right _ => following e p :< FZ
+  Right _ => followAcc e p (RCons FZ RNil)
+
+||| Tail-recursive Horner accumulation of row-major position from innermost
+||| axis outward, tracking the running trailing-axes stride.
+posAcc : (stride, acc : Nat) -> Extents s -> Index s -> Nat
+posAcc _ acc [<] [<] = acc
+posAcc stride acc _ ([<] :< j) = acc + finToNat j * stride
+posAcc stride acc (e :< n) (p :< j) = posAcc (stride * n) (acc + finToNat j * stride) e p
 
 ||| The position of an index among the elements of extents, in row-major
 ||| order: the natural it is, as the extents and the index hold their
 ||| lengths and positions. One- and two-axis indices compute their offsets
-||| directly without recursing; of more, each axis's position is added to
-||| the frame's times the axis's length.
+||| directly without recursing; higher ranks tail-accumulate via `posAcc`.
 position : Extents s -> Index s -> Nat
 position _ ([<] :< j) = finToNat j
 position (_ :< n) ([<] :< i :< j) = finToNat i * n + finToNat j
 position [<] [<] = 0
-position (e :< n) (p :< j) = position e p * n + finToNat j
+position (e :< n) (p :< j) = posAcc n (finToNat j) e p
 
 ||| The slot of an index: its position, as the offset the slots take.
 ||| Computed as a natural and cast once: the stock host adds and multiplies
@@ -142,26 +216,34 @@ position (e :< n) (p :< j) = position e p * n + finToNat j
 offset : Extents s -> Index s -> Int
 offset e i = cast (position e i)
 
+joinExtentsAcc : Extents f -> Extents c -> RevExtents ns -> Extents ((f ++ c) <>< ns)
+joinExtentsAcc ef [<] suf = snocExtents ef suf
+joinExtentsAcc ef (ec :< n) suf = joinExtentsAcc ef ec (RECons n suf)
+
 ||| The extents of a frame and of its cells together.
 joinExtents : Extents f -> Extents c -> Extents (f ++ c)
 joinExtents ef [<] = ef
-joinExtents ef (ec :< n) = joinExtents ef ec :< n
+joinExtents ef ([<] :< n) = ef :< n
+joinExtents ef ec = joinExtentsAcc ef ec RENil
+
+splitExtentsAcc : Cell c -> Extents (f ++ c) -> RevExtents ns -> (Extents f, Extents (c <>< ns))
+splitExtentsAcc [<] e suf = (e, snocExtents [<] suf)
+splitExtentsAcc (form :< _) (e :< n) suf = splitExtentsAcc form e (RECons n suf)
 
 ||| The extents of a frame and of its cells, apart, the cells' form
 ||| saying how many trailing axes are theirs.
 splitExtents : Cell c -> Extents (f ++ c) -> (Extents f, Extents c)
 splitExtents [<] e = (e, [<])
-splitExtents (form :< _) (e :< n) = let (ef, ec) = splitExtents form e in (ef, ec :< n)
+splitExtents ([<] :< _) (e :< n) = (e, [<n])
+splitExtents form e = splitExtentsAcc form e RENil
 
-||| An index of the frame and one of a cell together.
-joinIndex : Index f -> Index c -> Index (f ++ c)
-joinIndex p [<] = p
-joinIndex p (q :< j) = joinIndex p q :< j
+0 countAppend : (f, c : Shape) -> count (f ++ c) = count f * count c
+countAppend f [<] = sym (multOneRightNeutral (count f))
+countAppend f (c :< n) = rewrite countAppend f c in sym (multAssociative (count f) (count c) n)
 
-||| An index of a frame and its cells, apart, as the cells' extents say.
-splitIndex : Extents c -> Index (f ++ c) -> (Index f, Index c)
-splitIndex [<] i = (i, [<])
-splitIndex (ec :< _) (i :< j) = let (p, q) = splitIndex ec i in (p, q :< j)
+0 multSuccZeroRight : {a, b : Nat} -> IsSucc a -> a * b = Z -> b = Z
+multSuccZeroRight {a = S _} {b = Z} ItIsSucc _ = Refl
+multSuccZeroRight {a = S _} {b = S _} ItIsSucc eq = absurd eq
 
 ||| A position below `k` as one below `n`, which is no less: the same
 ||| number.
@@ -263,29 +345,6 @@ copyRows source from across target to along width (S rows) w =
   let MkIORes _ w = copyRun source from 1 target to 1 width w
   in copyRows source (from + across) across target (to + along) along width rows w
 
-||| `act` on an array's slots. An array with no element holds none, and
-||| every reader below reads only runs of its source's elements, so of an
-||| empty source it reads nothing: `act` does not run.
-withSlots : Array s a -> (ArrayData a -> PrimIO ()) -> PrimIO ()
-withSlots (Empty _ _) act w = MkIORes () w
-withSlots (Stored _ slots) act w = act slots w
-
-||| Fresh slots for the extents' elements, each `v` as it is made, then
-||| written by `write`, and the array that holds them.
-freshly : Extents s -> a -> (ArrayData a -> PrimIO ()) -> PrimIO (Array s a)
-freshly e v write w =
-  let MkIORes slots w = prim__newArray (cast (volume e)) v w
-      MkIORes _ w = write slots w
-  in MkIORes (Stored e slots) w
-
-||| The array of the extents: none of their slots when they have no
-||| element; else fresh ones, each `first` of the first index as it is
-||| made, then written by `write`, given that index.
-build : (e : Extents s) -> (first : Index s -> a) -> (write : Index s -> ArrayData a -> PrimIO ()) -> Array s a
-build e first write = case start e of
-  Elementless empty => Empty e empty
-  From i => unsafePerformIO (fromPrim (freshly e (first i) (write i)))
-
 ------------------------------------------------------------------------------
 -- The generating set
 ------------------------------------------------------------------------------
@@ -296,6 +355,17 @@ shape : Array s a -> Extents s
 shape (Empty e _) = e
 shape (Stored e _) = e
 
+||| Direct 1D tabulation tail loop: advances native slot counter and `Nat`
+||| index together without calling `following` or checking axis bounds.
+storeAfter1 : (Index [<n] -> a) -> ArrayData a -> (done : Nat) -> (slot : Int) -> (left : Nat) ->
+              (0 _ : done + left = n) -> PrimIO ()
+storeAfter1 _ _ _ _ Z _ w = MkIORes () w
+storeAfter1 f slots done slot (S left) fits w =
+  let 0 next = trans (plusSuccRightSucc done left) fits
+      MkIORes _ w = prim__arraySet slots slot
+        (f [<natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))}]) w
+  in storeAfter1 f slots (S done) (slot + 1) left next w
+
 ||| `f` at each of the `left` indices after `i` in row-major order, put in
 ||| the slots from `slot` on.
 storeAfter : Extents s -> (Index s -> a) -> Index s -> ArrayData a -> (slot : Int) -> (left : Nat) -> PrimIO ()
@@ -305,17 +375,46 @@ storeAfter e f i slots slot (S left) w =
       MkIORes _ w = prim__arraySet slots slot (f next) w
   in storeAfter e f next slots (slot + 1) left w
 
-||| `f` at every index after the first, the first's element in every slot
-||| as it is made.
-storeRest : Extents s -> (Index s -> a) -> Index s -> ArrayData a -> PrimIO ()
-storeRest e f i slots = storeAfter e f i slots 1 (pred (volume e))
+tabulateInit0 : (Index [<] -> a) -> PrimIO (Array [<] a)
+tabulateInit0 f w =
+  let MkIORes slots w = prim__newArray 1 (f [<]) w
+  in MkIORes (Stored [<] slots) w
+
+tabulateInit1 : (m : Nat) -> (Index [<S m] -> a) -> PrimIO (Array [<S m] a)
+tabulateInit1 m f w =
+  let MkIORes slots w = prim__newArray (cast (S m)) (f [<FZ]) w
+      MkIORes _ w = storeAfter1 f slots 1 1 m Refl w
+  in MkIORes (Stored ([<] :< S m) slots) w
+
+tabulateInit : Extents s -> (Index s -> a) -> Index s -> PrimIO (Array s a)
+tabulateInit e f i w =
+  let MkIORes slots w = prim__newArray (cast (volume e)) (f i) w
+      MkIORes _ w = storeAfter e f i slots 1 (pred (volume e)) w
+  in MkIORes (Stored e slots) w
 
 ||| The array whose element at each index is `f` of the index: `f` is
 ||| applied once at each index, in row-major order (the last axis fastest),
 ||| and never when the shape has no element.
 export
 tabulate : Extents s -> (Index s -> a) -> Array s a
-tabulate e f = build e f (storeRest e f)
+tabulate [<] f = unsafePerformIO (fromPrim (tabulateInit0 f))
+tabulate ([<] :< Z) _ = Empty ([<] :< Z) Refl
+tabulate ([<] :< S m) f = unsafePerformIO (fromPrim (tabulateInit1 m f))
+tabulate e f = case start e of
+  Elementless empty => Empty e empty
+  From i => unsafePerformIO (fromPrim (tabulateInit e f i))
+
+fillInit : Extents s -> a -> PrimIO (Array s a)
+fillInit e v w =
+  let MkIORes slots w = prim__newArray (cast (volume e)) v w
+  in MkIORes (Stored e slots) w
+
+||| Array filled with `v` in a single allocation pass (no second write loop).
+export
+fillArray : Extents s -> a -> Array s a
+fillArray e v = case start e of
+  Elementless empty => Empty e empty
+  From _ => unsafePerformIO (fromPrim (fillInit e v))
 
 ||| Read one slot directly from `slots`.
 readSlot : ArrayData a -> (slot : Int) -> a
@@ -335,17 +434,93 @@ index1 : Vector n a -> Fin n -> a
 index1 (Empty e empty) j = noElement e empty [<j]
 index1 (Stored _ slots) j = readSlot slots (cast (finToNat j))
 
-||| The left fold from `acc` over the elements of `x` under `q` along the
-||| last axis, from position `done`, `left` of them still to come.
-foldAxis : (b -> a -> b) -> Array (f :< n) a -> Index f -> (done, left : Nat) -> (0 _ : done + left = n) -> b -> b
-foldAxis g x q done Z _ acc = acc
-foldAxis g x q done (S left) fits acc =
-  let 0 next = trans (plusSuccRightSucc done left) fits in
-  foldAxis g x q (S done) left next
-    (g acc (x !! (q :< natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))})))
+||| Flat left fold over `left` contiguous slots starting at `slot`.
+foldSlotsL : (b -> a -> b) -> ArrayData a -> (slot : Int) -> (left : Nat) -> b -> PrimIO b
+foldSlotsL _ _ _ Z acc w = MkIORes acc w
+foldSlotsL g slots slot (S left) acc w =
+  let MkIORes x w = prim__arrayGet slots slot w
+  in foldSlotsL g slots (slot + 1) left (g acc x) w
+
+||| Flat right fold over `left` contiguous slots stepping down from `slot`.
+foldSlotsBack : (a -> b -> b) -> ArrayData a -> (slot : Int) -> (left : Nat) -> b -> PrimIO b
+foldSlotsBack _ _ _ Z acc w = MkIORes acc w
+foldSlotsBack g slots slot (S left) acc w =
+  let MkIORes x w = prim__arrayGet slots slot w
+  in foldSlotsBack g slots (slot - 1) left (g x acc) w
+
+||| Flat left fold over every element of `x` in row-major order without
+||| constructing intermediate `Index` cells or 1-element scalar arrays.
+export
+foldlArray : (b -> a -> b) -> b -> Array s a -> b
+foldlArray _ z (Empty _ _) = z
+foldlArray g z (Stored e slots) = unsafePerformIO (fromPrim (foldSlotsL g slots 0 (volume e) z))
+
+||| Flat right fold over every element of `x` in row-major order without
+||| reshaping or casting indices per element.
+export
+foldrArray : (a -> b -> b) -> b -> Array s a -> b
+foldrArray _ z (Empty _ _) = z
+foldrArray g z (Stored e slots) = case volume e of
+  Z => z
+  S rest => unsafePerformIO (fromPrim (foldSlotsBack g slots (cast rest) (S rest) z))
+
+mapRun : (a -> b) -> (source : ArrayData a) -> (target : ArrayData b) -> (slot : Int) -> (left : Nat) -> PrimIO ()
+mapRun _ _ _ _ Z w = MkIORes () w
+mapRun f source target slot (S left) w =
+  let MkIORes x w = prim__arrayGet source slot w
+      MkIORes _ w = prim__arraySet target slot (f x) w
+  in mapRun f source target (slot + 1) left w
+
+mapInit : (a -> b) -> Extents s -> ArrayData a -> (rest : Nat) -> PrimIO (Array s b)
+mapInit f e slots rest w =
+  let MkIORes x0 w = prim__arrayGet slots 0 w
+      MkIORes target w = prim__newArray (cast (S rest)) (f x0) w
+      MkIORes _ w = mapRun f slots target 1 rest w
+  in MkIORes (Stored e target) w
+
+mapStored : (a -> b) -> (e : Extents s) -> ArrayData a -> (n : Nat) -> (0 _ : volume e = n) -> Array s b
+mapStored _ e _ Z empty = Empty e empty
+mapStored f e slots (S rest) _ = unsafePerformIO (fromPrim (mapInit f e slots rest))
+
+||| Elementwise map in row-major slot order with zero `Index` allocation.
+export
+mapArray : (a -> b) -> Array s a -> Array s b
+mapArray _ (Empty e empty) = Empty e empty
+mapArray f (Stored e slots) = mapStored f e slots (volume e) Refl
+
+zipRun : (a -> b -> c) -> (xs : ArrayData a) -> (ys : ArrayData b) -> (target : ArrayData c) ->
+         (slot : Int) -> (left : Nat) -> PrimIO ()
+zipRun _ _ _ _ _ Z w = MkIORes () w
+zipRun f xs ys target slot (S left) w =
+  let MkIORes x w = prim__arrayGet xs slot w
+      MkIORes y w = prim__arrayGet ys slot w
+      MkIORes _ w = prim__arraySet target slot (f x y) w
+  in zipRun f xs ys target (slot + 1) left w
+
+zipInit : (a -> b -> c) -> Extents s -> ArrayData a -> ArrayData b -> (rest : Nat) -> PrimIO (Array s c)
+zipInit f e xs ys rest w =
+  let MkIORes x0 w = prim__arrayGet xs 0 w
+      MkIORes y0 w = prim__arrayGet ys 0 w
+      MkIORes target w = prim__newArray (cast (S rest)) (f x0 y0) w
+      MkIORes _ w = zipRun f xs ys target 1 rest w
+  in MkIORes (Stored e target) w
+
+zipStored : (a -> b -> c) -> (e : Extents s) -> ArrayData a -> ArrayData b ->
+            (n : Nat) -> (0 _ : volume e = n) -> Array s c
+zipStored _ e _ _ Z empty = Empty e empty
+zipStored f e xs ys (S rest) _ = unsafePerformIO (fromPrim (zipInit f e xs ys rest))
+
+||| Elementwise zip in row-major slot order with zero `Index` allocation.
+export
+zipArray : (a -> b -> c) -> Array s a -> Array s b -> Array s c
+zipArray _ (Empty e empty) _ = Empty e empty
+zipArray _ _ (Empty e empty) = Empty e empty
+zipArray f (Stored e xs) (Stored _ ys) = zipStored f e xs ys (volume e) Refl
 
 foldFrame : (b -> a -> b) -> Array f b -> Array (f :< n) a -> Extents (f :< n) -> Array f b
-foldFrame g z x (fe :< len) = tabulate fe (\q => foldAxis g x q 0 len Refl (z !! q))
+foldFrame _ z (Empty _ _) _ = z
+foldFrame g z (Stored _ slots) (fe :< len) =
+  tabulate fe (\q => unsafePerformIO (fromPrim (foldSlotsL g slots (offset fe q * cast len) len (z !! q))))
 
 ||| For each index `p` of the frame, in row-major order, the left fold over
 ||| the last axis from the frame's element of `z`:
@@ -374,14 +549,25 @@ scanRows g starts row source target at across width (S rows) w =
       MkIORes _ w = scanRun g acc source target at width w
   in scanRows g starts (row + 1) source target (at + across) across width rows w
 
-||| The frame's element of `z` at the frame of an index.
-startOf : Array f b -> Index (f :< n) -> b
-startOf z (p :< _) = z !! p
+scanInit : (b -> a -> b) -> Extents (f :< n) -> ArrayData b -> ArrayData a -> (width, rows : Nat) ->
+           PrimIO (Array (f :< n) b)
+scanInit g e starts slots width rows w =
+  let MkIORes z0 w = prim__arrayGet starts 0 w
+      MkIORes target w = prim__newArray (cast (volume e)) z0 w
+      MkIORes _ w = scanRows g starts 0 slots target 0 (cast width) width rows w
+  in MkIORes (Stored e target) w
+
+0 emptyFrameScan : (fe' : Extents f) -> (fe : Extents f) -> (n : Nat) -> volume fe' = Z -> volume (fe :< n) = Z
+emptyFrameScan fe' fe n emptyF =
+  trans (volumeIsCount (fe :< n))
+    (rewrite sym (volumeIsCount fe') in rewrite emptyF in Refl)
 
 scanned : (b -> a -> b) -> Array f b -> Array (f :< n) a -> Extents (f :< n) -> Array (f :< n) b
-scanned g z x (fe :< n) =
-  build (fe :< n) (startOf z)
-    (\_, target => withSlots z (\starts => withSlots x (\slots => scanRows g starts 0 slots target 0 (cast n) n (volume fe))))
+scanned _ _ (Empty e empty) _ = Empty e empty
+scanned _ (Empty fe' emptyF) _ (fe :< n) = Empty (fe :< n) (emptyFrameScan fe' fe n emptyF)
+scanned g (Stored _ starts) (Stored _ slots) (fe :< n) = case start (fe :< n) of
+  Elementless empty => Empty (fe :< n) empty
+  From _ => unsafePerformIO (fromPrim (scanInit g (fe :< n) starts slots n (volume fe)))
 
 ||| At `p :< j`, the left fold from `z !! p` over `x !! (p :< 0)` to
 ||| `x !! (p :< j)`, inclusive.
@@ -389,18 +575,42 @@ export
 scanLast : (b -> a -> b) -> Array f b -> Array (f :< n) a -> Array (f :< n) b
 scanLast g z x = scanned g z x (shape x)
 
-||| The cell of `x` under the frame index `p`: its run of the cells'
-||| volume, from where the frame index puts it.
-cellAt : Extents f -> Extents c -> Array (f ++ c) a -> Index f -> Array c a
-cellAt ef ec x p =
-  build ec (\q => x !! joinIndex p q)
-    (\_, target => withSlots x (\slots => copyRun slots (offset ef p * cast (volume ec)) 1 target 0 1 (volume ec)))
+copySlice : Extents c -> ArrayData a -> (from : Int) -> (len : Nat) -> PrimIO (Array c a)
+copySlice ec src from len w =
+  let MkIORes first w = prim__arrayGet src from w
+      MkIORes target w = prim__newArray (cast len) first w
+      MkIORes _ w = copyRun src (from + 1) 1 target 1 1 (pred len) w
+  in MkIORes (Stored ec target) w
+
+0 emptyCellOf : {f, c : Shape} -> (e : Extents (f ++ c)) -> (ef : Extents f) -> (ec : Extents c) ->
+                Index f -> volume e = Z -> volume ec = Z
+emptyCellOf {f} {c} e ef ec p empty =
+  let 0 prodZ : (volume ef * volume ec = Z)
+      prodZ = trans (cong2 (*) (volumeIsCount ef) (volumeIsCount ec))
+                (trans (sym (countAppend f c)) (trans (sym (volumeIsCount e)) empty))
+  in multSuccZeroRight (occupied ef p) prodZ
 
 ||| At each index `p` of the frame, the cell of `x` under `p`, its shape the
 ||| trailing axes the cell's form takes.
 export
 nest : Cell c -> Array (f ++ c) a -> Array f (Array c a)
-nest form x = let (ef, ec) = splitExtents form (shape x) in tabulate ef (cellAt ef ec x)
+nest form (Empty e empty) =
+  let (ef, ec) = splitExtents form e in
+  case start ef of
+    Elementless emptyF => Empty ef emptyF
+    From p => fillArray ef (Empty ec (emptyCellOf e ef ec p empty))
+nest form (Stored e slots) =
+  let (ef, ec) = splitExtents form e in
+  case start ec of
+    Elementless emptyC => fillArray ef (Empty ec emptyC)
+    From _ =>
+      let volEc = volume ec
+          volEcInt : Int = cast volEc
+      in tabulate ef (\p => unsafePerformIO (fromPrim (copySlice ec slots (offset ef p * volEcInt) volEc)))
+
+copyCellRun : Array c a -> ArrayData a -> (to : Int) -> (width : Nat) -> PrimIO ()
+copyCellRun (Empty _ _) _ _ _ w = MkIORes () w
+copyCellRun (Stored _ slots) target to width w = copyRun slots 0 1 target to 1 width w
 
 ||| The cells of `left` slots of `cells` from `at` on, each a run of
 ||| `width` slots copied into `target`, the runs one after another from
@@ -410,17 +620,36 @@ mergeRuns : (cells : ArrayData (Array c a)) -> (at : Int) -> (target : ArrayData
 mergeRuns cells at target to width' width Z w = MkIORes () w
 mergeRuns cells at target to width' width (S left) w =
   let MkIORes cell w = prim__arrayGet cells at w
-      MkIORes _ w = withSlots cell (\slots => copyRun slots 0 1 target to 1 width) w
+      MkIORes _ w = copyCellRun cell target to width w
   in mergeRuns cells (at + 1) target (to + width') width' width left w
 
-||| The element of the cells at an index of the whole.
-cellElement : Extents c -> Array f (Array c a) -> Index (f ++ c) -> a
-cellElement ec x i = let (p, q) = splitIndex ec i in (x !! p) !! q
+mergeInit : Extents (f ++ c) -> ArrayData (Array c a) -> a -> (width, rows : Nat) -> PrimIO (Array (f ++ c) a)
+mergeInit e cells first width rows w =
+  let MkIORes target w = prim__newArray (cast (volume e)) first w
+      MkIORes _ w = mergeRuns cells 0 target 0 (cast width) width rows w
+  in MkIORes (Stored e target) w
+
+0 emptyJoinLeft : {f, c : Shape} -> (ef : Extents f) -> (ec : Extents c) -> volume ef = Z -> volume (joinExtents ef ec) = Z
+emptyJoinLeft {f} {c} ef ec emptyF =
+  trans (volumeIsCount (joinExtents ef ec))
+    (trans (countAppend f c) (rewrite sym (volumeIsCount ef) in rewrite emptyF in Refl))
+
+0 emptyJoinRight : {f, c : Shape} -> (e : Extents (f ++ c)) -> (ec' : Extents c) -> volume ec' = Z -> volume e = Z
+emptyJoinRight {f} {c} e ec' emptyC =
+  trans (volumeIsCount e)
+    (trans (countAppend f c)
+      (rewrite sym (volumeIsCount ec') in rewrite emptyC in multZeroRightZero (count f)))
 
 merged : Extents c -> Array f (Array c a) -> Extents f -> Array (f ++ c) a
-merged ec x ef =
-  build (joinExtents ef ec) (cellElement ec x)
-    (\_, target => withSlots x (\cells => mergeRuns cells 0 target 0 (cast (volume ec)) (volume ec) (volume ef)))
+merged ec (Empty ef emptyF) _ = Empty (joinExtents ef ec) (emptyJoinLeft ef ec emptyF)
+merged ec (Stored ef cells) _ =
+  let e = joinExtents ef ec in
+  case start e of
+    Elementless empty => Empty e empty
+    From _ => case readSlot cells 0 of
+      Empty ec' emptyC => Empty e (emptyJoinRight e ec' emptyC)
+      Stored _ firstSlots =>
+        unsafePerformIO (fromPrim (mergeInit e cells (readSlot firstSlots 0) (volume ec) (volume ef)))
 
 ||| The cells put back together: the inverse of `nest`. The cells' extents
 ||| are given, so that an empty frame, which has no cell to read them
@@ -436,11 +665,6 @@ reshape : Extents t -> {auto 0 same : count s = count t} -> Array s a -> Array t
 reshape et @{same} (Empty e empty) =
   Empty et (trans (volumeIsCount et) (trans (sym same) (trans (sym (volumeIsCount e)) empty)))
 reshape et (Stored e slots) = Stored et slots
-
-||| The index of `x` an index of its transpose names: the last two
-||| positions swapped back.
-unswapped : Index (f :< n :< m) -> Index (f :< m :< n)
-unswapped (p :< j :< i) = p :< i :< j
 
 ||| `rows` rows of `width` adjacent slots of `source` from `from` on, each
 ||| copied as a column of `target` from `to` on, its slots `height` apart,
@@ -460,10 +684,28 @@ turnFrames source target at size m n (S frames) w =
   let MkIORes _ w = turnRows source at (cast n) target at (cast m) n m w
   in turnFrames source target (at + size) size m n frames w
 
+transposeInit : Extents (f :< n :< m) -> ArrayData a -> (rows, cols, frames : Nat) -> PrimIO (Array (f :< n :< m) a)
+transposeInit e slots rows cols frames w =
+  let MkIORes first w = prim__arrayGet slots 0 w
+      MkIORes target w = prim__newArray (cast (volume e)) first w
+      MkIORes _ w = turnFrames slots target 0 (cast (rows * cols)) rows cols frames w
+  in MkIORes (Stored e target) w
+
+0 emptyTranspose : {f : Shape} -> {m, n : Nat} -> (e0 : Extents (f :< m :< n)) -> (fe : Extents f) ->
+                   volume e0 = Z -> volume (fe :< n :< m) = Z
+emptyTranspose {f} {m} {n} e0 fe empty =
+  let 0 swapCount : (Array.Core.count (f :< n :< m) = Array.Core.count (f :< m :< n))
+      swapCount = trans (sym (multAssociative (Array.Core.count f) n m))
+                    (trans (cong (Array.Core.count f *) (multCommutative n m))
+                           (multAssociative (Array.Core.count f) m n))
+  in trans (volumeIsCount (fe :< n :< m))
+       (trans swapCount (trans (sym (volumeIsCount e0)) empty))
+
 transposed : Array (f :< m :< n) a -> Extents (f :< m :< n) -> Array (f :< n :< m) a
-transposed x (fe :< m :< n) =
-  build (fe :< n :< m) (\i => x !! unswapped i)
-    (\_, target => withSlots x (\slots => turnFrames slots target 0 (cast (m * n)) m n (volume fe)))
+transposed (Empty e0 empty) (fe :< m :< n) = Empty (fe :< n :< m) (emptyTranspose e0 fe empty)
+transposed (Stored _ slots) (fe :< m :< n) = case start (fe :< n :< m) of
+  Elementless empty => Empty (fe :< n :< m) empty
+  From _ => unsafePerformIO (fromPrim (transposeInit (fe :< n :< m) slots m n (volume fe)))
 
 ||| The last two axes swapped: at `p :< j :< i`, the element of `x` at
 ||| `p :< i :< j`. With `nest` and `merge` it moves any axis to the end,
@@ -482,6 +724,13 @@ slotsOf : Array s a -> Index s -> ArrayData a
 slotsOf (Empty e empty) i = noElement e empty i
 slotsOf (Stored _ slots) _ = slots
 
+takeInit : Extents (f :< k) -> ArrayData a -> (srcWidth, dstWidth, rows : Nat) -> PrimIO (Array (f :< k) a)
+takeInit e slots srcWidth dstWidth rows w =
+  let MkIORes first w = prim__arrayGet slots 0 w
+      MkIORes target w = prim__newArray (cast (volume e)) first w
+      MkIORes _ w = copyRows slots 0 (cast srcWidth) target 0 (cast dstWidth) dstWidth rows w
+  in MkIORes (Stored e target) w
+
 ||| An array of one row of `n`, or of many: the first `k` elements of one
 ||| row are the leading slots of its own, so the result holds them as
 ||| they are; of many rows, each row's first `k` are copied, after one
@@ -489,10 +738,11 @@ slotsOf (Stored _ slots) _ = slots
 taken : (k : Nat) -> (0 fits : LTE k n) -> Array (f :< n) a -> Extents (f :< n) -> Array (f :< k) a
 taken k fits x (fe :< n) = case start (fe :< k) of
   Elementless empty => Empty (fe :< k) empty
-  From i => case volume fe of
-    1 => Stored (fe :< k) (slotsOf x (leading fits i))
-    rows => unsafePerformIO (fromPrim (freshly (fe :< k) (x !! leading fits i)
-              (\target => copyRows (slotsOf x (leading fits i)) 0 (cast n) target 0 (cast k) k rows)))
+  From i =>
+    let slots = slotsOf x (leading fits i) in
+    case volume fe of
+      1 => Stored (fe :< k) slots
+      rows => unsafePerformIO (fromPrim (takeInit (fe :< k) slots n k rows))
 
 ||| The first `k` positions of the last axis: at `p :< j`, `x !! (p :< j)`.
 export
@@ -504,10 +754,20 @@ take k @{fits} x = taken k fits x (shape x)
 trailing : (k : Nat) -> (0 _ : LTE k n) -> Index (f :< minus n k) -> Index (f :< n)
 trailing k fits (p :< j) = p :< past k fits j
 
+dropInit : Extents (f :< minus n k) -> ArrayData a -> (skip, srcWidth, rows : Nat) -> PrimIO (Array (f :< minus n k) a)
+dropInit e slots skip srcWidth rows w =
+  let width = minus srcWidth skip
+      MkIORes first w = prim__arrayGet slots (cast skip) w
+      MkIORes target w = prim__newArray (cast (volume e)) first w
+      MkIORes _ w = copyRows slots (cast skip) (cast srcWidth) target 0 (cast width) width rows w
+  in MkIORes (Stored e target) w
+
 dropped : (k : Nat) -> (0 fits : LTE k n) -> Array (f :< n) a -> Extents (f :< n) -> Array (f :< minus n k) a
-dropped k fits x (fe :< n) =
-  build (fe :< minus n k) (\i => x !! trailing k fits i)
-    (\i, target => copyRows (slotsOf x (trailing k fits i)) (cast k) (cast n) target 0 (cast (minus n k)) (minus n k) (volume fe))
+dropped k fits x (fe :< n) = case start (fe :< minus n k) of
+  Elementless empty => Empty (fe :< minus n k) empty
+  From i =>
+    let slots = slotsOf x (trailing k fits i) in
+    unsafePerformIO (fromPrim (dropInit (fe :< minus n k) slots k n (volume fe)))
 
 ||| The positions of the last axis after the first `k`: at `p :< j`,
 ||| `x !! (p :< k + j)`.
@@ -522,12 +782,24 @@ joinedAt n x y (p :< j) = case splitSum {m = n} j of
   Left jx => x !! (p :< jx)
   Right jy => y !! (p :< jy)
 
+copyArrRows : Array s a -> (across : Int) -> ArrayData a -> (to, along : Int) -> (width, rows : Nat) -> PrimIO ()
+copyArrRows (Empty _ _) _ _ _ _ _ _ w = MkIORes () w
+copyArrRows (Stored _ slots) across target to along width rows w =
+  copyRows slots 0 across target to along width rows w
+
+appendInit : Extents (f :< n + m) -> a -> Array (f :< n) a -> Array (f :< m) a -> (w1, w2, rows : Nat) ->
+             PrimIO (Array (f :< n + m) a)
+appendInit e first x y w1 w2 rows w =
+  let MkIORes target w = prim__newArray (cast (volume e)) first w
+      along : Int = cast (w1 + w2)
+      MkIORes _ w = copyArrRows x (cast w1) target 0 along w1 rows w
+      MkIORes _ w = copyArrRows y (cast w2) target (cast w1) along w2 rows w
+  in MkIORes (Stored e target) w
+
 appended : Array (f :< n) a -> Array (f :< m) a -> Extents (f :< n) -> Extents (f :< m) -> Array (f :< n + m) a
-appended x y (fe :< n) (_ :< m) =
-  build (fe :< n + m) (joinedAt n x y)
-    (\_, target, w =>
-       let MkIORes _ w = withSlots x (\slots => copyRows slots 0 (cast n) target 0 (cast (n + m)) n (volume fe)) w
-       in withSlots y (\slots => copyRows slots 0 (cast m) target (cast n) (cast (n + m)) m (volume fe)) w)
+appended x y (fe :< n) (_ :< m) = case start (fe :< n + m) of
+  Elementless empty => Empty (fe :< n + m) empty
+  From i => unsafePerformIO (fromPrim (appendInit (fe :< n + m) (joinedAt n x y i) x y n m (volume fe)))
 
 ||| The two arrays one after the other along the last axis: at `p :< j`,
 ||| `x !! (p :< j)` for `j < n`, else `y !! (p :< j - n)`.
@@ -535,10 +807,17 @@ export
 (++) : Array (f :< n) a -> Array (f :< m) a -> Array (f :< n + m) a
 x ++ y = appended x y (shape x) (shape y)
 
+padInit : Extents (f :< lo + n + hi) -> a -> Array (f :< n) a -> (padLo, width, padHi, rows : Nat) ->
+          PrimIO (Array (f :< lo + n + hi) a)
+padInit e v x padLo width padHi rows w =
+  let MkIORes target w = prim__newArray (cast (volume e)) v w
+      MkIORes _ w = copyArrRows x (cast width) target (cast padLo) (cast (padLo + width + padHi)) width rows w
+  in MkIORes (Stored e target) w
+
 padded : (lo, hi : Nat) -> a -> Array (f :< n) a -> Extents (f :< n) -> Array (f :< lo + n + hi) a
-padded lo hi v x (fe :< n) =
-  build (fe :< lo + n + hi) (const v)
-    (\_, target => withSlots x (\slots => copyRows slots 0 (cast n) target (cast lo) (cast (lo + n + hi)) n (volume fe)))
+padded lo hi v x (fe :< n) = case start (fe :< lo + n + hi) of
+  Elementless empty => Empty (fe :< lo + n + hi) empty
+  From _ => unsafePerformIO (fromPrim (padInit (fe :< lo + n + hi) v x lo n hi (volume fe)))
 
 ||| `lo` copies of `v`, the elements, then `hi` copies of `v`, along the last
 ||| axis.
@@ -546,17 +825,18 @@ export
 pad : (lo, hi : Nat) -> a -> Array (f :< n) a -> Array (f :< lo + n + hi) a
 pad lo hi v x = padded lo hi v x (shape x)
 
-||| Every element of `slots` copied, then `v` at `at`.
-copiedWith : Extents s -> ArrayData a -> (at : Int) -> a -> ArrayData a -> PrimIO ()
-copiedWith e slots at v target w =
-  let MkIORes _ w = copyRun slots 0 1 target 0 1 (volume e) w
-  in prim__arraySet target at v w
+updateInit : Extents s -> ArrayData a -> (at : Int) -> a -> PrimIO (Array s a)
+updateInit e slots at v w =
+  let MkIORes target w = prim__newArray (cast (volume e)) v w
+      MkIORes _ w = copyRun slots 0 1 target 0 1 (volume e) w
+      MkIORes _ w = prim__arraySet target at v w
+  in MkIORes (Stored e target) w
 
 ||| A new array equal to `x` but `v` at `i`; `x` itself is unchanged.
 export
 update : Array s a -> Index s -> a -> Array s a
 update (Empty e empty) i v = noElement e empty i
-update (Stored e slots) i v = unsafePerformIO (fromPrim (freshly e v (copiedWith e slots (offset e i) v)))
+update (Stored e slots) i v = unsafePerformIO (fromPrim (updateInit e slots (offset e i) v))
 
 ------------------------------------------------------------------------------
 -- Linear arrays
@@ -832,9 +1112,125 @@ namespace Frozen
     Left more => Holds (FStored [<m] slots) (readSlot slots (cast at)) (ltOpReflectsLT at m more)
     Right _ => End (FStored [<m] slots)
 
+||| Replace every slot in place with `f` of its element, in row-major order.
+mapSlotsL : (a -> a) -> ArrayData a -> (slot : Int) -> (left : Nat) -> PrimIO (ArrayData a)
+mapSlotsL _ slots _ Z w = MkIORes slots w
+mapSlotsL f slots slot (S left) w =
+  let MkIORes x w = prim__arrayGet slots slot w
+      MkIORes _ w = prim__arraySet slots slot (f x) w
+  in mapSlotsL f slots (slot + 1) left w
+
+||| Left-fold every slot in row-major order, returning the accumulator and
+||| linear array in one chained world action.
+foldlSlots : (b -> a -> b) -> b -> Extents s -> ArrayData a -> PrimIO (Res b (const (LArray s a)))
+foldlSlots g z e slots w =
+  let MkIORes acc w = foldSlotsL g slots 0 (volume e) z w
+  in MkIORes (acc # LStored e slots) w
+
+traverseLoop1 : (Index [<n] -> a -> (1 _ : t) -> Res a (const t)) ->
+                Extents [<n] -> ArrayData a -> (done : Nat) -> (slot : Int) -> (left : Nat) ->
+                (0 _ : done + left = n) -> (1 _ : t) -> LPair t (LArray [<n] a)
+traverseLoop1 _ e slots _ _ Z _ st = st # LStored e slots
+traverseLoop1 f e slots done slot (S left) fits st =
+  let 0 next = trans (plusSuccRightSucc done left) fits
+      x = readSlot slots slot
+      y # st' = f [<natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))}] x st
+      slots' = unsafePerformIO (fromPrim (writeSlot slots slot y))
+  in traverseLoop1 f e slots' (S done) (slot + 1) left next st'
+
+traverseLoop : (Index s -> a -> (1 _ : t) -> Res a (const t)) ->
+               Extents s -> ArrayData a -> Index s -> (slot : Int) -> (left : Nat) ->
+               (1 _ : t) -> LPair t (LArray s a)
+traverseLoop _ e slots _ _ Z st = st # LStored e slots
+traverseLoop f e slots i slot (S left) st =
+  let x = readSlot slots slot
+      y # st' = f i x st
+      slots' = unsafePerformIO (fromPrim (writeSlot slots slot y))
+  in case left of
+       Z => st' # LStored e slots'
+       S _ => traverseLoop f e slots' (following e i) (slot + 1) left st'
+
+scatterSlots : (b -> a -> b) -> Extents t -> ArrayData b ->
+               ArrayData (Index t) -> ArrayData a -> (slot : Int) -> (left : Nat) -> PrimIO ()
+scatterSlots _ _ _ _ _ _ Z w = MkIORes () w
+scatterSlots g te accSlots oSlots vSlots slot (S left) w =
+  let MkIORes o w = prim__arrayGet oSlots slot w
+      MkIORes v w = prim__arrayGet vSlots slot w
+      at = offset te o
+      MkIORes x w = prim__arrayGet accSlots at w
+      MkIORes _ w = prim__arraySet accSlots at (g x v) w
+  in scatterSlots g te accSlots oSlots vSlots (slot + 1) left w
+
+scatterCopy : (b -> a -> b) -> Extents t -> ArrayData b ->
+              ArrayData (Index t) -> ArrayData a -> (left : Nat) -> PrimIO (Array t b)
+scatterCopy g te zSlots oSlots vSlots left w =
+  let MkIORes first w = prim__arrayGet zSlots 0 w
+      MkIORes target w = prim__newArray (cast (volume te)) first w
+      MkIORes _ w = copyRun zSlots 1 1 target 1 1 (pred (volume te)) w
+      MkIORes _ w = scatterSlots g te target oSlots vSlots 0 left w
+  in MkIORes (Stored te target) w
+
+||| Replace every element of a linear array in place in row-major order.
+export
+mapLArray : (a -> a) -> (1 _ : LArray s a) -> LArray s a
+mapLArray _ (LEmpty e empty) = LEmpty e empty
+mapLArray f (LStored e slots) =
+  LStored e (unsafePerformIO (fromPrim (mapSlotsL f slots 0 (volume e))))
+
+||| Left-fold every element of a linear array in row-major order, returning
+||| the array unchanged.
+export
+foldlLArray : (b -> a -> b) -> b -> (1 _ : LArray s a) -> Res b (const (LArray s a))
+foldlLArray _ z (LEmpty e empty) = z # LEmpty e empty
+foldlLArray g z (LStored e slots) = unsafePerformIO (fromPrim (foldlSlots g z e slots))
+
+||| Traverse a linear array in place in row-major order, threading linear
+||| state without intermediate `LPair`/`Res` allocations or `offset` calls.
+export
+traverseLArray : (Index s -> a -> (1 _ : t) -> Res a (const t)) -> (1 _ : t) -> (1 _ : LArray s a) ->
+                 LPair t (LArray s a)
+traverseLArray _ st (LEmpty e empty) = st # LEmpty e empty
+traverseLArray f st (LStored ([<] :< n) slots) = traverseLoop1 f ([<] :< n) slots 0 0 n Refl st
+traverseLArray f st (LStored e slots) = case start e of
+  Elementless empty => st # LEmpty e empty
+  From i => traverseLoop f e slots i 0 (volume e) st
+
+||| Scatter-fold `values` into a copy of `z` at the indices given by `owners`
+||| in flat row-major slot order.
+export
+scatterArray : (b -> a -> b) -> Array t b -> Array s (Index t) -> Array s a -> Array t b
+scatterArray _ z (Empty _ _) _ = z
+scatterArray _ z _ (Empty _ _) = z
+scatterArray _ (Empty te empty) _ _ = Empty te empty
+scatterArray g (Stored te zSlots) (Stored _ oSlots) (Stored e vSlots) = case start te of
+  Elementless empty => Empty te empty
+  From _ => unsafePerformIO (fromPrim (scatterCopy g te zSlots oSlots vSlots (volume e)))
+
 ------------------------------------------------------------------------------
 -- From the world
 ------------------------------------------------------------------------------
+
+actAfter1 : (Index [<n] -> IO a) -> ArrayData a -> (done : Nat) -> (slot : Int) -> (left : Nat) ->
+            (0 _ : done + left = n) -> PrimIO ()
+actAfter1 _ _ _ _ Z _ w = MkIORes () w
+actAfter1 act slots done slot (S left) fits w =
+  let 0 next = trans (plusSuccRightSucc done left) fits
+      MkIORes v w = toPrim (act [<natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))}]) w
+      MkIORes _ w = prim__arraySet slots slot v w
+  in actAfter1 act slots (S done) (slot + 1) left next w
+
+actFrom0 : (Index [<] -> IO a) -> PrimIO (Array [<] a)
+actFrom0 act w =
+  let MkIORes v w = toPrim (act [<]) w
+      MkIORes slots w = prim__newArray 1 v w
+  in MkIORes (Stored [<] slots) w
+
+actFrom1 : (m : Nat) -> (Index [<S m] -> IO a) -> PrimIO (Array [<S m] a)
+actFrom1 m act w =
+  let MkIORes v w = toPrim (act [<FZ]) w
+      MkIORes slots w = prim__newArray (cast (S m)) v w
+      MkIORes _ w = actAfter1 act slots 1 1 m Refl w
+  in MkIORes (Stored ([<] :< S m) slots) w
 
 ||| The result of `act` at each of the `left` indices after `i` in
 ||| row-major order, run in that order, put in the slots from `slot` on.
@@ -852,7 +1248,9 @@ actAfter e act i slots slot (S left) w =
 actFrom : Extents s -> (Index s -> IO a) -> Index s -> PrimIO (Array s a)
 actFrom e act i w =
   let MkIORes v w = toPrim (act i) w
-  in freshly e v (\slots => actAfter e act i slots 1 (pred (volume e))) w
+      MkIORes slots w = prim__newArray (cast (volume e)) v w
+      MkIORes _ w = actAfter e act i slots 1 (pred (volume e)) w
+  in MkIORes (Stored e slots) w
 
 ||| The array whose element at each index is the result of `act` at the
 ||| index: the actions run once each, in row-major order and in the
@@ -861,6 +1259,9 @@ actFrom e act i w =
 ||| `IOArray`) once, so that the code that reads it after is pure.
 export
 tabulateIO : Extents s -> (Index s -> IO a) -> IO (Array s a)
+tabulateIO [<] act = fromPrim (actFrom0 act)
+tabulateIO ([<] :< Z) _ = pure (Empty ([<] :< Z) Refl)
+tabulateIO ([<] :< S m) act = fromPrim (actFrom1 m act)
 tabulateIO e act = case start e of
   Elementless empty => pure (Empty e empty)
   From i => fromPrim (actFrom e act i)

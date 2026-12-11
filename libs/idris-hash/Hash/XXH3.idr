@@ -21,7 +21,6 @@ import Data.List1
 import Data.Nat
 import Data.Nat.Order.Properties
 import Data.So
-import Data.Vect
 
 %default total
 
@@ -150,18 +149,24 @@ block v at fits =
   (word64 v at (leading (atMost 8 16) fits), word64 v (at + 8) (inside (atMost 16 16) fits))
 
 ||| Eight words of the long hash, as it reads a stripe of the input, its
-||| secret and its accumulators: four pairs of neighbours, which each step
-||| mixes into each other.
-Lanes : Type
-Lanes = Vect 4 Block
+||| secret and its accumulators: four pairs of neighbours held flat with no
+||| `Vect` spine or `Block` pairs.
+record Lanes where
+  constructor MkLanes
+  l0, l1, l2, l3, l4, l5, l6, l7 : Bits64
 
 ||| The stripe of the sixty-four bytes from `at`.
 stripeAt : Vector n Bits8 -> (at : Nat) -> (0 _ : LTE (at + 64) n) -> Lanes
 stripeAt v at fits =
-  [ block v at (leading (atMost 16 64) fits)
-  , block v (at + 16) (inside (atMost 32 64) fits)
-  , block v (at + 32) (inside (atMost 48 64) fits)
-  , block v (at + 48) (inside (atMost 64 64) fits) ]
+  MkLanes
+    (word64 v at        (leading (atMost 8  64) fits))
+    (word64 v (at + 8)  (inside  (atMost 16 64) fits))
+    (word64 v (at + 16) (inside  (atMost 24 64) fits))
+    (word64 v (at + 24) (inside  (atMost 32 64) fits))
+    (word64 v (at + 32) (inside  (atMost 40 64) fits))
+    (word64 v (at + 40) (inside  (atMost 48 64) fits))
+    (word64 v (at + 48) (inside  (atMost 56 64) fits))
+    (word64 v (at + 56) (inside  (atMost 64 64) fits))
 
 ------------------------------------------------------------------------------
 -- The secret
@@ -317,26 +322,39 @@ finishMid acc len =
       high = acc.low * prime64_1 + acc.high * prime64_4 + len * prime64_2
   in MkHash128 (avalanche3 low) (0 - avalanche3 high)
 
+laneProd : Bits64 -> Bits64
+laneProd k = low32 k * shr k 32
+
 ||| One 64-byte stripe accumulated with its secret.
 accumulateStripe : Lanes -> Lanes -> Lanes -> Lanes
-accumulateStripe = zipWith3 step
-  where
-    product : Bits64 -> Bits64
-    product k = low32 k * shr k 32
-    step : Block -> Block -> Block -> Block
-    step (a0, a1) (d0, d1) (k0, k1) = (a0 + d1 + product (xor64 d0 k0), a1 + d0 + product (xor64 d1 k1))
+accumulateStripe a d k =
+  MkLanes
+    (a.l0 + d.l1 + laneProd (xor64 d.l0 k.l0)) (a.l1 + d.l0 + laneProd (xor64 d.l1 k.l1))
+    (a.l2 + d.l3 + laneProd (xor64 d.l2 k.l2)) (a.l3 + d.l2 + laneProd (xor64 d.l3 k.l3))
+    (a.l4 + d.l5 + laneProd (xor64 d.l4 k.l4)) (a.l5 + d.l4 + laneProd (xor64 d.l5 k.l5))
+    (a.l6 + d.l7 + laneProd (xor64 d.l6 k.l6)) (a.l7 + d.l6 + laneProd (xor64 d.l7 k.l7))
+
+scrambleLane : Bits64 -> Bits64 -> Bits64
+scrambleLane a k = xor64 (xor64 a (shr a 47)) k * prime32_1
 
 ||| The accumulators scrambled with the secret.
 scramble : Lanes -> Lanes
-scramble acc = zipWith (\(a0, a1), (k0, k1) => (one a0 k0, one a1 k1)) acc scrambleKey
-  where
-    one : Bits64 -> Bits64 -> Bits64
-    one a k = xor64 (xor64 a (shr a 47)) k * prime32_1
+scramble a =
+  let k = scrambleKey in
+  MkLanes
+    (scrambleLane a.l0 k.l0) (scrambleLane a.l1 k.l1)
+    (scrambleLane a.l2 k.l2) (scrambleLane a.l3 k.l3)
+    (scrambleLane a.l4 k.l4) (scrambleLane a.l5 k.l5)
+    (scrambleLane a.l6 k.l6) (scrambleLane a.l7 k.l7)
 
 ||| The accumulators merged into one word, with the secret `key`.
 mergeLanes : Lanes -> Lanes -> Bits64 -> Bits64
-mergeLanes acc key start =
-  avalanche3 (foldl (\r, ((a0, a1), (k0, k1)) => r + fold64 (xor64 a0 k0) (xor64 a1 k1)) start (zip acc key))
+mergeLanes a k start =
+  let s0 = start + fold64 (xor64 a.l0 k.l0) (xor64 a.l1 k.l1)
+      s1 = s0    + fold64 (xor64 a.l2 k.l2) (xor64 a.l3 k.l3)
+      s2 = s1    + fold64 (xor64 a.l4 k.l4) (xor64 a.l5 k.l5)
+      s3 = s2    + fold64 (xor64 a.l6 k.l6) (xor64 a.l7 k.l7)
+  in avalanche3 s3
 
 ------------------------------------------------------------------------------
 -- The ranges
@@ -496,7 +514,7 @@ stripes n v acc (key ::: keys) at (Access rec) = case choose (at + 64 < n) of
 ||| block, then the last 64 bytes.
 long : (n : Nat) -> Vector n Bits8 -> (0 _ : LTE 241 n) -> Hash128
 long n v low =
-  let acc0 : Lanes = [(prime32_3, prime64_1), (prime64_2, prime64_3), (prime64_4, prime32_2), (prime64_5, prime32_1)]
+  let acc0 = MkLanes prime32_3 prime64_1 prime64_2 prime64_3 prime64_4 prime32_2 prime64_5 prime32_1
       acc1 = stripes n v acc0 stripeKeys 0 (wellFounded (minus n 0))
       acc2 = accumulateStripe acc1 (stripeAt v (minus n 64) (fromEnd 64 64 reflexive (transitive (atMost 64 241) low))) lastKey
       len = the Bits64 (cast n)
