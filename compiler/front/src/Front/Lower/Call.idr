@@ -22,6 +22,7 @@ import Front.Lower.Audit
 import Front.Lower.Env
 import Front.Lower.FnSig
 import Front.Lower.Hooks
+import Front.Lower.Hooks.Strings
 import Front.Lower.State
 import Front.Lower.SumType
 import Front.Lower.Types
@@ -266,7 +267,12 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
       fc      = if refFc == EmptyFC then callFc else refFc
   case classifyExternalName fullN of
     Just hook => lowerExternalHook cb (if hookUsesRefFc hook then fc else userLoc) hook fullN args lenv expTy b0
-    Nothing   => dispatchRegular fullN userLoc
+    Nothing   =>
+      if show fullN == "Decidable.Equality.decEq"
+        then bindL (tryLowerNatDecEq cb userLoc args lenv expTy b0) $ \case
+               Just r  => ok r
+               Nothing => dispatchRegular fullN userLoc
+        else dispatchRegular fullN userLoc
   where
     dispatchRegular : Name -> FC -> Core (Either FrontErr (UOpId, FnBuilder))
     dispatchRegular fullN fc = do
@@ -288,15 +294,28 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
               cb.cbLowerExpr fc lenv (etaExpandRigs fc rigs applied) expTy b0
             else
               let (callArgs, extraArgs) = splitAt ar args
-                  callMono : List StaticArg -> List (RtArg vars) -> ClosedTerm -> Core (Either FrontErr (UOpId, FnBuilder))
-                  callMono sArgs rtTerms retT =
+                  rwTargetTy : ClosedTerm -> ClosedTerm
+                  rwTargetTy fallback =
+                    let rn = nameRoot fullN in
+                    case callArgs of
+                      (_ :: xTm :: yTm :: pTm :: _ :: _ :: _) =>
+                        if rn == "rewrite__impl"
+                          then App fc (substStaticEnv lenv pTm) (substStaticEnv lenv xTm)
+                        else if rn == "replace"
+                          then App fc (substStaticEnv lenv pTm) (substStaticEnv lenv yTm)
+                        else fallback
+                      _ => fallback
+                  callMono : Bool -> List StaticArg -> List (RtArg vars) -> ClosedTerm -> Core (Either FrontErr (UOpId, FnBuilder))
+                  callMono untrustedRw sArgs rtTerms retT =
                     bindL (cb.cbEnsureFn fc fullN sArgs) $ \fnInfo =>
                     bindL (lowerRtArgList cb fc lenv rtTerms b0) $ \(aUids, b1) =>
                       let (resUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1
-                      in if isNil extraArgs then coerceUnionVal fc resUid fnInfo.retTy expTy b2
-                         else applyClosureArgs cb fc lenv resUid fnInfo.retTy (Just retT) extraArgs b2
+                          checked = if untrustedRw then emitUntrustedFinCheck fc resUid (rwTargetTy retT) fnInfo.retTy b2 else ok (resUid, b2)
+                      in bindL checked $ \(chkUid, b3) =>
+                           if isNil extraArgs then coerceUnionVal fc chkUid fnInfo.retTy expTy b3
+                           else applyClosureArgs cb fc lenv chkUid fnInfo.retTy (Just retT) extraArgs b3
               in do
-                checkUntrustedPremise (show fullN) fc gdef callArgs lenv
+                untrustedRw <- checkUntrustedPremise (show fullN) fc gdef callArgs lenv
                 bindL (partitionCallArgs fc ar gdef.type callArgs lenv) $ \(sArgs, rtTerms, retT) =>
                   if isNil rtTerms && not (isNil extraArgs)
                     then do
@@ -305,7 +324,7 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                       let progressed = case fst (unwindApp unfolded) of Ref _ Func n' => n' /= fullN; _ => True
                       if progressed
                         then cb.cbLowerExpr fc lenv (foldl (\acc, a => App fc acc a) (weakenClosed lenv unfolded) extraArgs) expTy b0
-                        else callMono sArgs rtTerms retT
-                    else callMono sArgs rtTerms retT
+                        else callMono untrustedRw sArgs rtTerms retT
+                    else callMono untrustedRw sArgs rtTerms retT
         _ => failE (refuse RefUnsupported fc ("cannot invoke definition " ++ show fullN)
                       "ensure callee is a defined function or constructor")

@@ -4,16 +4,24 @@
 ||| lowering into canonical 45-op `UOp.Wire.UIRModule`.
 module Front.Lower
 
+import Algebra
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
+import Core.Env
+import Core.Evaluation
 import Core.FC
 import Core.Name
 import Core.Name.Namespace
 import Core.Name.Scoped
+import Core.Normalise
 import Core.Options
 import Core.TT
+import Core.TT.Binder
 import Core.TT.Term
+import Core.TT.Term.Subst
+import Core.Value
+import Front.Lower.RelParam
 import Data.Buffer
 import Data.List
 import Data.Maybe
@@ -86,6 +94,130 @@ rewritePremiseFns (Just pFc) isRw finClosed fns = map (patchFn (fcToLoc pFc)) fn
     patchFn : Loc -> FnGraph -> FnGraph
     patchFn pLoc fg = { nodes $= map (patchNode (isInfixOf "Array_" fg.fnName) pLoc) } fg
 
+enrichGrowthError : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto ls : Ref LSt LowerState} ->
+                    Name -> List (Name, List (Nat, String)) -> FrontErr -> Core FrontErr
+enrichGrowthError fullN stack origErr = do
+  st <- get LSt
+  let cyc = nubBy (==) (fullN :: takeWhile (/= fullN) (map fst stack))
+  mHit <- findCycleGrowth cyc cyc
+  pure $ case mHit of
+    Nothing => origErr
+    Just (loc, fnN, pNm, argStr) => case origErr of
+      ErrDiag d =>
+        let effLoc = if isUserFC st.userMods loc then fcToLoc loc else d.whereLoc in
+        ErrDiag ({ whereLoc := effLoc, what := d.what ++ "; " ++ show fnN ++ " passes " ++ show pNm ++ " as " ++ argStr } d)
+      _ => origErr
+  where
+    peelPiMeta : ClosedTerm -> Core (List (Name, Bool))
+    peelPiMeta (Bind _ x (Pi _ rig _ dom) sc) = do
+      isStat <- if isErased rig then pure True
+                  else do
+                    Right sd <- isStaticDomain dom | Left _ => pure False
+                    if sd then pure True else isRelevantInType 0 sc
+      ((x, isStat) ::) <$> peelPiMeta (subst (Erased EmptyFC Placeholder) sc)
+    peelPiMeta _ = pure []
+
+    mkDummyEnv : (vs : Scope) -> Env Term vs
+    mkDummyEnv []        = Env.empty
+    mkDummyEnv (_ :: rs) = PVar EmptyFC top Explicit (Erased EmptyFC Placeholder) :: mkDummyEnv rs
+
+    normInScope : {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
+    normInScope env tm@(Meta _ _ _ _) = do
+      defs <- get Ctxt
+      tmR <- toResolvedNames tm
+      v <- nfOpts (evaluationOf OfNormaliseTypes) defs env tmR
+      quote (clearDefs defs) env v >>= toFullNames
+    normInScope _ tm = toFullNames tm
+
+    renderSym : List Name -> Term vs -> String
+    renderSym nms (Local _ _ idx _)       = maybe "_" show (getAt idx nms)
+    renderSym _   (Ref _ _ n)             = show n
+    renderSym _   (PrimVal _ c)           = show c
+    renderSym nms (As _ _ _ p)            = renderSym nms p
+    renderSym nms (Erased _ (Dotted t))   = renderSym nms t
+    renderSym nms tm@(App {})             =
+      let (h, as) = unwindApp tm in
+      "(" ++ joinBy " " (map (renderSym nms) (h :: as)) ++ ")"
+    renderSym _   _                       = "_"
+
+    scanTerm : {vs : Scope} -> List Name -> List (Name, Bool) -> Nat -> List Name -> Env Term vs -> Term vs -> Core (Maybe (Name, String))
+    scanTerm cyc pMeta depth scNms env tm = case unwindApp tm of
+      (Ref _ Func callee, cArgs@(_ :: _)) => do
+        cFull <- toFullNames callee
+        hit <- if elem cFull cyc then checkArgs 0 pMeta cArgs else pure Nothing
+        case hit of
+          Just r  => pure (Just r)
+          Nothing => scanList cArgs
+      (Bind _ x b sc, _) => do
+        r1 <- case b of
+                Let _ _ v _  => scanTerm cyc pMeta depth scNms env v
+                PLet _ _ v _ => scanTerm cyc pMeta depth scNms env v
+                _            => pure Nothing
+        case r1 of
+          Just r  => pure (Just r)
+          Nothing => scanTerm cyc pMeta (S depth) (x :: scNms) (b :: env) sc
+      (TDelay _ _ _ a, _) => scanTerm cyc pMeta depth scNms env a
+      (TForce _ _ a, _)   => scanTerm cyc pMeta depth scNms env a
+      (h, as@(_ :: _))    => scanList (h :: as)
+      _                   => pure Nothing
+      where
+        checkArgs : Nat -> List (Name, Bool) -> List (Term vs) -> Core (Maybe (Name, String))
+        checkArgs i ((pn, isStat) :: pns) (a :: as) =
+          if not isStat then checkArgs (S i) pns as
+            else do
+              aFull <- normInScope env a
+              let fvs = freeIndicesTerm 0 aFull
+              if termSize aFull > 1 && (elem (depth + i) fvs || not (isNil fvs))
+                then pure (Just (pn, renderSym scNms aFull))
+                else checkArgs (S i) pns as
+        checkArgs _ _ _ = pure Nothing
+
+        scanList : List (Term vs) -> Core (Maybe (Name, String))
+        scanList []        = pure Nothing
+        scanList (x :: xs) = do
+          r <- scanTerm cyc pMeta depth scNms env x
+          maybe (scanList xs) (pure . Just) r
+
+    pushDummy : (cargs : Scope) -> Env Term vs -> Env Term (Scope.addInner vs cargs)
+    pushDummy []        env = env
+    pushDummy (_ :: rs) env = PVar EmptyFC top Explicit (Erased EmptyFC Placeholder) :: pushDummy rs env
+
+    scanTree : {0 t : Scoped} -> {vs : Scope} -> List Name -> List (Name, Bool) -> Leaves t ->
+               Nat -> List Name -> Env Term vs -> CaseTree' t vs -> Core (Maybe (Name, String))
+    scanTree cyc pMeta leaf d scNms env (STerm _ rhs) = do
+      tm <- leafTerm leaf rhs
+      scanTerm cyc pMeta d scNms env (replace {p = Term} (appendNilRightNeutral vs) tm)
+    scanTree cyc pMeta leaf d scNms env (Case _ _ _ alts) = goAlts alts
+      where
+        goAlts : List (CaseAlt' t vs) -> Core (Maybe (Name, String))
+        goAlts [] = pure Nothing
+        goAlts (alt :: rs) = do
+          r <- case alt of
+                 ConCase _ _ cargs sc => scanTree cyc pMeta leaf (d + length cargs) (cargs ++ scNms) (pushDummy cargs env) sc
+                 DelayCase ty a sc    => scanTree cyc pMeta leaf (S (S d)) (ty :: a :: scNms)
+                                           (PVar EmptyFC top Explicit (Erased EmptyFC Placeholder) :: PVar EmptyFC top Explicit (Erased EmptyFC Placeholder) :: env) sc
+                 ConstCase _ sc       => scanTree cyc pMeta leaf d scNms env sc
+                 DefaultCase sc       => scanTree cyc pMeta leaf d scNms env sc
+          maybe (goAlts rs) (pure . Just) r
+    scanTree _ _ _ _ _ _ _ = pure Nothing
+
+    findCycleGrowth : List Name -> List Name -> Core (Maybe (FC, Name, Name, String))
+    findCycleGrowth _ [] = pure Nothing
+    findCycleGrowth cyc (fnN :: rs) = do
+      defs <- get Ctxt
+      Just gd <- lookupCtxtExact fnN defs.gamma | Nothing => findCycleGrowth cyc rs
+      case gd.definition of
+        PMDef _ pmArgs body => do
+          tyFull <- unfoldPiSpine Env.empty gd.type >>= toFullNames
+          pMeta0 <- peelPiMeta tyFull
+          let pMeta = take (length pmArgs) (pMeta0 ++ map (\n => (n, False)) pmArgs)
+              pNms  = map fst pMeta
+          mRes <- walkTree body (\leaf, tree => scanTree cyc pMeta leaf 0 pNms (mkDummyEnv pmArgs) tree)
+          case mRes of
+            Just (pn, argStr) => pure (Just (gd.location, fnN, pn, argStr))
+            Nothing           => findCycleGrowth cyc rs
+        _ => findCycleGrowth cyc rs
+
 mutual
   cbs : LowerCallbacks
   cbs = MkCallbacks ensureFn (lowerExpr cbs) (lowerTail cbs)
@@ -108,7 +240,7 @@ mutual
     case lookup key st.fnMap of
       Just info => ok info
       Nothing => case checkPolymorphicGrowth fc fullN normStatics st.specStack of
-        Left err => failE err
+        Left err => enrichGrowthError fullN st.specStack err >>= failE
         Right () => case gdef.definition of
           PMDef _ pmArgs body =>
             bindL (classifyFnParams fc (length pmArgs) gdef.type normStatics) $ \(pClasses, retTyTerm) =>

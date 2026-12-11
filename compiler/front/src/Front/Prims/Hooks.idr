@@ -30,7 +30,7 @@ data BufHook
 public export
 data StrNatHook
   = StrByteLen | StrFastConcat | StrFastPack | StrFastUnpack
-  | NatFromBig | NatToBig | NatPlus | NatMinus | NatMult | NatEq | NatCmp
+  | NatFromBig | NatToBig | NatPlus | NatMinus | NatMult | NatEq | NatCmp | NatLte
 
 public export
 strNatArity : StrNatHook -> Nat
@@ -39,6 +39,7 @@ strNatArity NatMinus = 2
 strNatArity NatMult  = 2
 strNatArity NatEq    = 2
 strNatArity NatCmp   = 2
+strNatArity NatLte   = 2
 strNatArity _        = 1
 
 public export
@@ -193,6 +194,7 @@ exactHookTable =
     , ("prim__integerToNat", HookStrNat NatFromBig), ("natToInteger", HookStrNat NatToBig)
     , ("plus", HookStrNat NatPlus), ("minus", HookStrNat NatMinus), ("mult", HookStrNat NatMult)
     , ("equalNat", HookStrNat NatEq), ("compareNat", HookStrNat NatCmp) ] ++
+  [ ("Data.Nat.lte", HookStrNat NatLte) ] ++
   pref "Data.Fin."
     [ ("finToNat", HookFin (FinId 2 1)), ("finToInteger", HookFin (FinId 2 1))
     , ("weaken", HookFin (FinId 2 1)), ("weakenN", HookFin (FinId 3 2))

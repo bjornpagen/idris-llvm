@@ -29,6 +29,7 @@ import Front.Lower.Types
 import Front.Prims.Types
 import Libraries.Data.IntMap
 import Libraries.Data.NatSet
+import System.File
 import UOp.Arena
 import UOp.Bits
 import UOp.Types
@@ -279,6 +280,7 @@ mutual
                   Nothing => do
                     let sid = st.nextSum
                     let dcons = fromMaybe [] mCons
+                    when st.traceLower $ coreLift (ignore $ fPutStrLn stderr ("[sum#" ++ show sid ++ "] " ++ key))
                     Right () <- checkNonRegularData fc fullN (typeArgPositions 0 tdef.type) dcons
                       | Left err => failE err
                     put LSt ({ nextSum := S sid

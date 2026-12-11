@@ -3,14 +3,19 @@
 ||| String bulk operations (fastConcat, fastPack, fastUnpack) and Nat arithmetic hooks.
 module Front.Lower.Hooks.Strings
 
+import Algebra
 import Core.Context
+import Core.Env
 import Core.FC
 import Core.Name
+import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
+import Core.TT.Term.Subst
 import Data.List
 import Data.Maybe
 import Data.SortedMap
+import Data.String
 import Front.Builder
 import Front.Diag
 import Front.Lower.Env
@@ -20,6 +25,7 @@ import Front.Lower.SumType
 import Front.Prims.Arith
 import Front.Prims.Hooks
 import Libraries.Data.IntMap
+import Libraries.Data.NatSet
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -145,5 +151,182 @@ lowerStrNatHook cb fc NatCmp args lenv (TSum ordSid) b0 = lowerNatBin cb fc lenv
       (cGT, s7)  = emitCon ordSid 2 [] s6
       (eg, s8)   = emitWhere (TSum ordSid) isEq cEQ cGT s7
   in emitWhere (TSum ordSid) isLt cLT eg s8
+lowerStrNatHook cb fc NatLte args lenv _ b0 = lowerNatBin cb fc lenv args b0 $ \a, b, s =>
+  let (ord, s1) = emitCoreExt symBigCmp [a, b] s
+      (z32, s2) = emitConst (CBits W32 Signed 0) s1
+  in emitAlu AluSLe TBool [ord, z32] s2
 lowerStrNatHook _ fc _ _ _ _ _ =
   failE (refuse RefPrimitive fc "string/Nat primitive received unexpected arity or type" "check primitive arguments")
+
+ensureNatDecEqFn : FC -> Nat -> List Ty -> List Ty -> LowerM (Maybe FnInfo)
+ensureNatDecEqFn fc decSid yesTys noTys =
+  case (yesTys, noTys) of
+    ([TSum eqSid], [TClosure noCid]) =>
+      bindL (lookupClosSig noCid) $ \case
+        Just ([eqArgTy], _) => do
+          st <- get LSt
+          let key = "__idr_nat_deceq[" ++ show decSid ++ "," ++ show eqSid ++ "," ++ show noCid ++ "]"
+          case lookup key st.fnMap of
+            Just info => ok (Just info)
+            Nothing => do
+              let fnIdx = st.nextFn
+                  mangled = "idr___nat_deceq__f" ++ show fnIdx
+                  params = [(TBig, Borrow), (TBig, Borrow)]
+                  info = MkFnInfo fnIdx mangled params (TSum decSid)
+                  (pIds, b0) = initFnBuilder mangled params (TSum decSid)
+                  aP = fromMaybe 0 (getAt 0 pIds)
+                  bP = fromMaybe 0 (getAt 1 pIds)
+                  (ord, b1)  = emitCoreExt symBigCmp [aP, bP] b0
+                  (z32, b2)  = emitConst (CBits W32 Signed 0) b1
+                  (isEq, b3) = emitAlu AluEq TBool [ord, z32] b2
+                  (_, _, ba0)     = enterSubRegion RgnSwitchArm [] b3
+                  (reflU, ba1)    = emitConst (CAtom eqSid 0) ba0
+                  (yesU, ba2)     = emitCon decSid 0 [reflU] ba1
+                  (yesArm, b4)    = finishSubRegion OpReturn [yesU] ArgNone ba2
+                  (_, _, bb0)     = enterSubRegion RgnSwitchArm [] b4
+                  (lamR, _, bl0)  = enterSubRegion RgnLambda [(eqArgTy, Owned)] bb0
+                  (_, bb1)        = finishSubRegion OpCrash [] (ArgCrash CrashPremiseFalse (fcToLoc fc)) bl0
+                  (noLam, bb2)    = emitLambdaStmt noCid lamR [] bb1
+                  (noU, bb3)      = emitCon decSid 1 [noLam] bb2
+                  (noArm, b5)     = finishSubRegion OpReturn [noU] ArgNone bb3
+                  fg              = finishRoot OpSwitch [isEq] (ArgSwitch [(1, yesArm)] noArm) b5
+              put LSt ({ nextFn := S fnIdx, fnMap $= insert key info, fnGraphs $= insert (cast fnIdx) fg } st)
+              ok (Just info)
+        _ => ok Nothing
+    _ => ok Nothing
+
+public export
+tryLowerNatDecEq : LowerCallbacks -> FC -> List (Term vars) -> LocalEnv vars -> Ty ->
+                   FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
+tryLowerNatDecEq cb fc [tyTm, dictTm, aTm, bTm] lenv (TSum decSid) b0 = do
+  tyH <- normaliseHead (substStaticEnv lenv tyTm)
+  isNatOrFin <- case fst (unwindApp tyH) of
+    Ref _ (TyCon _) tn => do
+      s <- show <$> toFullNames tn
+      pure (s == "Prelude.Types.Nat" || s == "Data.Fin.Fin")
+    _ => pure False
+  if not isNatOrFin then ok Nothing
+    else do
+      dClosed <- normaliseTypeTerm (substStaticEnv lenv dictTm)
+      isStdDict <- case unwindApp dClosed of
+        (Ref _ _ dn, dArgs) => do
+          ds <- show <$> toFullNames dn
+          if isPrefixOf "Decidable.Equality." ds || isPrefixOf "Data.Fin." ds
+            then pure True
+            else case dArgs of
+              (_ :: mTm :: _) => case fst (unwindApp mTm) of
+                Ref _ _ mn => do
+                  ms <- show <$> toFullNames mn
+                  pure (isPrefixOf "Decidable.Equality." ms || isPrefixOf "Data.Fin." ms)
+                _ => pure False
+              _ => pure False
+        _ => pure False
+      if not isStdDict then ok Nothing
+        else bindL (lookupSumInfo decSid) $ \case
+          Just sinfo => case sinfo.ctors of
+            [cYes, cNo] =>
+              bindL (ensureNatDecEqFn fc decSid cYes.fieldTys cNo.fieldTys) $ \case
+                Nothing => ok Nothing
+                Just info =>
+                  bindL (cb.cbLowerExpr fc lenv aTm TBig b0) $ \(aU, b1) =>
+                  bindL (cb.cbLowerExpr fc lenv bTm TBig b1) $ \(bU, b2) =>
+                    ok (Just (emitCall info.fnIdx info.mangledName (TSum decSid) [aU, bU] b2))
+            _ => ok Nothing
+          Nothing => ok Nothing
+tryLowerNatDecEq _ _ _ _ _ _ = ok Nothing
+
+evalClosedNat : ClosedTerm -> Maybe Integer
+evalClosedNat (Ref _ (DataCon _ _) dn) = if nameRoot dn == "Z" then Just 0 else Nothing
+evalClosedNat (App _ (Ref _ (DataCon _ _) dn) x) =
+  if nameRoot dn == "S" then (+ 1) <$> evalClosedNat x else Nothing
+evalClosedNat (App _ (Ref _ Func fn) x) =
+  let rn = nameRoot fn in
+  if rn == "integerToNat" || rn == "prim__integerToNat" then evalClosedNat x else Nothing
+evalClosedNat (PrimVal _ (BI n)) = if n >= 0 then Just n else Nothing
+evalClosedNat _ = Nothing
+
+ensureFinBoundFn : FC -> Integer -> LowerM FnInfo
+ensureFinBoundFn fc bound = do
+  st <- get LSt
+  let loc = fcToLoc fc
+      key = "__idr_fin_bound[" ++ show bound ++ "@" ++ show loc ++ "]"
+  case lookup key st.fnMap of
+    Just info => ok info
+    Nothing => do
+      let fnIdx = st.nextFn
+          mangled = "idr___fin_bound__f" ++ show fnIdx
+          params = [(TBig, Borrow)]
+          info = MkFnInfo fnIdx mangled params TUnit
+          (pIds, b0) = initFnBuilder mangled params TUnit
+          vP = fromMaybe 0 (getAt 0 pIds)
+          (bndU, b1) = emitConst (CBig bound) b0
+          (ord, b2)  = emitCoreExt symBigCmp [vP, bndU] b1
+          (z32, b3)  = emitConst (CBits W32 Signed 0) b2
+          (okB, b4)  = emitAlu AluSLt TBool [ord, z32] b3
+          (_, _, ba0)  = enterSubRegion RgnSwitchArm [] b4
+          (u0, ba1)    = emitConst CUnit ba0
+          (okArm, b5)  = finishSubRegion OpReturn [u0] ArgNone ba1
+          (_, _, bb0)  = enterSubRegion RgnSwitchArm [] b5
+          (badArm, b6) = finishSubRegion OpCrash [] (ArgCrash CrashPremiseFalse loc) bb0
+          fg           = finishRoot OpSwitch [okB] (ArgSwitch [(1, okArm)] badArm) b6
+      put LSt ({ nextFn := S fnIdx, fnMap $= insert key info, fnGraphs $= insert (cast fnIdx) fg } st)
+      ok info
+
+extractFinBound : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe Integer)
+extractFinBound rawTy = do
+  ty <- normaliseHead rawTy
+  case unwindApp ty of
+    (Ref _ (TyCon _) tn, [nTm]) => do
+      s <- show <$> toFullNames tn
+      if s == "Data.Fin.Fin"
+        then evalClosedNat <$> normaliseFullTerm nTm
+        else pure Nothing
+    _ => pure Nothing
+
+||| When an untrusted `rewrite`/`replace` targets a fixed-bound `Fin N` (or a
+||| single-constructor container holding `Fin N` field(s)), emit a runtime
+||| `< N` check crashing with `premise_false` at `fc` if violated.
+public export
+emitUntrustedFinCheck : FC -> UOpId -> ClosedTerm -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+emitUntrustedFinCheck fc valUid retT TBig b0 = do
+  Just bnd <- extractFinBound retT | Nothing => ok (valUid, b0)
+  bindL (ensureFinBoundFn fc bnd) $ \info =>
+    let (_, b1) = emitCall info.fnIdx info.mangledName TUnit [valUid] b0
+    in ok (valUid, b1)
+emitUntrustedFinCheck fc valUid retT (TSum sid) b0 = do
+  ty <- normaliseHead retT
+  case unwindApp ty of
+    (Ref _ (TyCon _) tn, tArgs) =>
+      bindL (lookupSumInfo sid) $ \case
+        Just sinfo => case sinfo.ctors of
+          [c0] => do
+            defs <- get Ctxt
+            Just cdef <- lookupCtxtExact c0.ctorName defs.gamma | Nothing => ok (valUid, b0)
+            cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+            let allPos = foldl (flip NatSet.insert) NatSet.empty [0 .. length tArgs]
+            let bMap = fromMaybe empty (binderParamMap allPos tArgs cTy)
+            bFin <- checkCtorFields bMap 0 0 cTy b0
+            pure (map (\b => (valUid, b)) bFin)
+          _ => ok (valUid, b0)
+        Nothing => ok (valUid, b0)
+    _ => ok (valUid, b0)
+  where
+    checkCtorFields : IntMap ClosedTerm -> Nat -> Nat -> ClosedTerm -> FnBuilder -> Core (Either FrontErr FnBuilder)
+    checkCtorFields bMap pos rtIdx rawTy b = do
+      t <- normaliseTypeTerm rawTy
+      case t of
+        Bind _ _ (Pi _ rig _ dom) cod =>
+          let sub = fromMaybe (Erased fc Placeholder) (lookup (cast pos) bMap) in
+          if isErased rig
+            then checkCtorFields bMap (S pos) rtIdx (subst sub cod) b
+            else do
+              mBnd <- extractFinBound dom
+              case mBnd of
+                Just bnd =>
+                  let (fUid, b1) = emitField sid 0 rtIdx TBig valUid b in
+                  bindL (ensureFinBoundFn fc bnd) $ \info =>
+                    let (_, b2) = emitCall info.fnIdx info.mangledName TUnit [fUid] b1
+                    in checkCtorFields bMap (S pos) (S rtIdx) (subst sub cod) b2
+                Nothing => checkCtorFields bMap (S pos) (S rtIdx) (subst sub cod) b
+        _ => ok b
+emitUntrustedFinCheck _ valUid _ _ b0 = ok (valUid, b0)

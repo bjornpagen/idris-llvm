@@ -229,7 +229,7 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 = case fh of
     else do
       defs <- get Ctxt
       whenJust !(lookupCtxtExact fullN defs.gamma) $ \gdef =>
-        checkUntrustedPremise (show fullN) fc gdef (take 3 args) lenv
+        ignore $ checkUntrustedPremise (show fullN) fc gdef (take 3 args) lenv
       case args of
         (xTm :: _) => cb.cbLowerExpr fc lenv xTm TBig b0
         []         => failE (refuse RefPrimitive fc (show fullN ++ " missing Nat argument") "check arguments")

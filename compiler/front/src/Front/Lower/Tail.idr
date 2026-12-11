@@ -131,16 +131,19 @@ mutual
                 else fallbackExpr
           else case tgt of
             TargetReturn retTy =>
-              if length args == ar
+              if length args == ar && show fullN /= "Decidable.Equality.decEq"
                 then do
-                  checkUntrustedPremise (show fullN) callFc gdef args lenv
-                  bindL (partitionCallArgs callFc ar gdef.type args lenv) $ \(sArgs, rtTerms, _) =>
-                    bindL (cb.cbEnsureFn callFc fullN sArgs) $ \fnInfo =>
-                    bindL (lowerRtArgList cb callFc lenv rtTerms b0) $ \(aUids, b1) =>
-                      if fnInfo.retTy == retTy
-                        then ok (OpTailCall, aUids, ArgCall fnInfo.fnIdx fnInfo.mangledName, b1)
-                        else let (rUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1 in
-                             bindL (coerceUnionVal callFc rUid fnInfo.retTy retTy b2) $ \(cUid, b3) =>
-                               let (op, srcs, arg) = terminateWith tgt cUid in ok (op, srcs, arg, b3)
+                  untrustedRw <- checkUntrustedPremise (show fullN) callFc gdef args lenv
+                  if untrustedRw
+                    then fallbackExpr
+                    else
+                      bindL (partitionCallArgs callFc ar gdef.type args lenv) $ \(sArgs, rtTerms, _) =>
+                        bindL (cb.cbEnsureFn callFc fullN sArgs) $ \fnInfo =>
+                        bindL (lowerRtArgList cb callFc lenv rtTerms b0) $ \(aUids, b1) =>
+                          if fnInfo.retTy == retTy
+                            then ok (OpTailCall, aUids, ArgCall fnInfo.fnIdx fnInfo.mangledName, b1)
+                            else let (rUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1 in
+                                 bindL (coerceUnionVal callFc rUid fnInfo.retTy retTy b2) $ \(cUid, b3) =>
+                                   let (op, srcs, arg) = terminateWith tgt cUid in ok (op, srcs, arg, b3)
                 else fallbackExpr
             _ => fallbackExpr

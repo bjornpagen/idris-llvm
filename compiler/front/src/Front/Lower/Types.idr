@@ -236,6 +236,14 @@ maskIndicesDeep env (Ref rfc Func fn) = do
   t' <- normaliseFullTerm (Ref rfc Func fullN)
   let progressed = case fst (unwindApp t') of Ref _ Func fn' => fn' /= fullN; _ => True
   if progressed then maskIndicesDeep env (Core.Name.Scoped.embed t') else pure (Ref rfc Func fn)
+maskIndicesDeep env tm@(Meta _ _ _ _) = do
+  defs <- get Ctxt
+  tmR <- toResolvedNames tm
+  v <- nfOpts (evaluationOf OfNormaliseTypes) defs env tmR
+  tm' <- quote (clearDefs defs) env v >>= toFullNames
+  case tm' of
+    Meta {} => pure tm'
+    _       => maskIndicesDeep env tm'
 maskIndicesDeep _ other = pure other
 
 mutual
