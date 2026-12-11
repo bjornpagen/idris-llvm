@@ -46,9 +46,6 @@ zeroFrameStats = MkFrameStats 0 0
 
 -- Helpers
 
-isGpuKernelFn : FnGraph -> Bool
-isGpuKernelFn fg = any (\nd => hasFlag nd.flags nfGpuKernel) fg.nodes
-
 retDispName : Nat -> Nat -> String
 retDispName sccId rtIdx = "__idr_ret_s" ++ show sccId ++ "_r" ++ show rtIdx
 
@@ -104,7 +101,9 @@ buildEntryWrapper m layouts =
              Nothing => w6
       (retVal, w8) = if retSz > 0
                        then emitFrameOp 0 m.origRetTy FrameFieldLoad 0 [sfp] True w7
-                       else emitConstUnit 0 w7
+                       else case m.origRetTy of
+                         TSum sid => appendFreshNode OpConst 0 m.origRetTy 0 [] (ArgConst (CAtom sid 0)) w7
+                         _        => emitConstUnit 0 w7
       (_, w9) = emitFrameOp 0 TUnit FramePop sentBytes [] True w8
       (retId, w10) = appendFreshNode OpReturn 0 TUnit 0 [retVal] ArgNone w9
   in case lookupRegion 0 w10.regions of
@@ -362,7 +361,7 @@ lowerCyclicScc sccId memberIdxs layouts mod0 stats0 =
       (memberFrs1, retTys1)  = rewriteAllFrs members0 members0 memberFrs0 [] []
       baseFns = length mod0.fns
       (fnsWithFrs, initWork) = appendFrs baseFns memberFrs1 mod0.fns []
-      totalCallBound = S (4 * countCallsIn fnsWithFrs + 2 * length members0)
+      totalCallBound = S (16 * countCallsIn fnsWithFrs + 4 * length members0 + 64)
       (fnsSplit, retTys2, conts, frameOpsAdded) =
         drainWork totalCallBound members0 fnsWithFrs retTys1 [] 1 initWork 0
   in if isNil conts
@@ -430,81 +429,7 @@ lowerCyclicScc sccId memberIdxs layouts mod0 stats0 =
       let (d, inl1) = buildRetDispatcher sccId idx rt allFns cs layouts
       in buildAllDisps (S idx) rest allFns cs (d :: ds) (inl1 ++ inl)
 
--- 6. Exact interprocedural call-graph SCC partitioning (100% total, zero fuel hacks)
-
-record CallGraphInfo where
-  constructor MkCallGraphInfo
-  adj        : List (Nat, List Nat)
-  nonTailAdj : List (Nat, List Nat)
-  sccs       : List (List Nat)
-
-lookupNatAdj : Nat -> List (Nat, List Nat) -> List Nat
-lookupNatAdj _ [] = []
-lookupNatAdj k ((k', vs) :: rest) = if k == k' then vs else lookupNatAdj k rest
-
-canReachNat : Nat -> List (Nat, List Nat) -> Nat -> Nat -> Bool
-canReachNat bound adj start target = bfs bound (lookupNatAdj start adj) []
-  where
-    bfs : Nat -> List Nat -> List Nat -> Bool
-    bfs _ [] _ = False
-    bfs Z _ _ = False
-    bfs (S fuel) (cur :: work) seen =
-      if cur == target then True
-      else if elem cur seen then bfs fuel work seen
-      else bfs fuel (lookupNatAdj cur adj ++ work) (cur :: seen)
-
-partitionSccs : Nat -> Nat -> List (Nat, List Nat) -> List Nat -> List (List Nat)
-partitionSccs Z _ _ _ = []
-partitionSccs _ _ _ [] = []
-partitionSccs (S fuel) bound adj (u :: rest) =
-  let same = filter (\v => canReachNat bound adj u v && canReachNat bound adj v u) rest
-      rem  = filter (\v => not (elem v same)) rest
-  in (u :: same) :: partitionSccs fuel bound adj rem
-
-computeCallGraphSccs : UIRModule -> CallGraphInfo
-computeCallGraphSccs mod =
-  let nFns = length mod.fns
-      (aList, ntList) = buildEdges 0 mod.fns
-      allIdxs = rangeN 0 nFns
-      sccs = partitionSccs (S nFns) (S nFns) aList allIdxs
-  in MkCallGraphInfo aList ntList sccs
-  where
-    rangeN : Nat -> Nat -> List Nat
-    rangeN _ Z = []
-    rangeN cur (S k) = cur :: rangeN (S cur) k
-
-    addU : Nat -> List Nat -> List Nat
-    addU x xs = if elem x xs then xs else x :: xs
-
-    collectFnEdges : FnGraph -> (List Nat, List Nat)
-    collectFnEdges fg =
-      if fg.fnName == "idris_main" || isGpuKernelFn fg then ([], [])
-      else foldl stepNd ([], []) fg.nodes
-      where
-        stepNd : (List Nat, List Nat) -> UOpNode -> (List Nat, List Nat)
-        stepNd (a, nt) nd =
-          if not (isFnReturningRegion fg nd.home) then (a, nt)
-          else case (nd.op, nd.arg) of
-            (OpCall, ArgCall _ nm) =>
-              case findFnIdxByName nm 0 mod.fns of
-                Just v  => (addU v a, addU v nt)
-                Nothing => (a, nt)
-            (OpTailCall, ArgCall _ nm) =>
-              case findFnIdxByName nm 0 mod.fns of
-                Just v  => (addU v a, nt)
-                Nothing => (a, nt)
-            _ => (a, nt)
-
-    buildEdges : Nat -> List FnGraph -> (List (Nat, List Nat), List (Nat, List Nat))
-    buildEdges _ [] = ([], [])
-    buildEdges idx (fg :: rest) =
-      let (a, nt) = collectFnEdges fg
-          (aR, ntR) = buildEdges (S idx) rest
-      in ((idx, a) :: aR, (idx, nt) :: ntR)
-
-sccHasIntraNonTail : CallGraphInfo -> List Nat -> Bool
-sccHasIntraNonTail info scc =
-  any (\u => any (\v => elem v scc) (lookupNatAdj u info.nonTailAdj)) scc
+-- 6. Top-level frame-cycle planning (uses unified `computeCallGraphSccs` from `TailLoop`)
 
 ||| Plan and lower every non-tail recursive call cycle onto the contiguous LIFO
 ||| frame stack (`OpFrameOp` + `NF_MUST_TAIL` + `NF_FRAME_STACK`).

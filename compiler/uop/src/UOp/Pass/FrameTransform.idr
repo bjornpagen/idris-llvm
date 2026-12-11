@@ -30,21 +30,33 @@ public export
 kWordBytes : Nat
 kWordBytes = 8
 
+mutual
+  public export
+  layoutTySizeAlign : LayoutTable -> Ty -> SizeAlign
+  layoutTySizeAlign layouts (TSum sid) =
+    case findSum sid layouts of
+      Just si => case si.repr of
+        SLZeroWord   => MkSizeAlign 0 A1
+        SLPureEnum c => if c <= 256 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
+        _            => MkSizeAlign wordBytes A8
+      Nothing => MkSizeAlign wordBytes A8
+  layoutTySizeAlign layouts (TProd elems) = prodLayoutSizeAlign layouts elems 0 A1
+  layoutTySizeAlign _ t = scalarSizeAlign t
+
+  prodLayoutSizeAlign : LayoutTable -> List Ty -> Nat -> Align -> SizeAlign
+  prodLayoutSizeAlign _ [] off maxAl = MkSizeAlign (alignUp off maxAl) maxAl
+  prodLayoutSizeAlign layouts (t :: ts) off maxAl =
+    let sa   = layoutTySizeAlign layouts t
+        off' = alignUp off sa.align + sa.byteSize
+    in prodLayoutSizeAlign layouts ts off' (maxAlign maxAl sa.align)
+
 public export
 layoutTySize : LayoutTable -> Ty -> Nat
-layoutTySize layouts (TSum sid) =
-  case findSum sid layouts of
-    Just si => if sumKind si == ZeroWord then 0 else 8
-    Nothing => 8
-layoutTySize _ t = tySize t
+layoutTySize layouts t = (layoutTySizeAlign layouts t).byteSize
 
 public export
 layoutTyAlign : LayoutTable -> Ty -> Align
-layoutTyAlign layouts (TSum sid) =
-  case findSum sid layouts of
-    Just si => if sumKind si == ZeroWord then A1 else A8
-    Nothing => A8
-layoutTyAlign _ t = tyAlign t
+layoutTyAlign layouts t = (layoutTySizeAlign layouts t).align
 
 public export
 alignUpWord : Nat -> Nat
@@ -243,7 +255,7 @@ insertCapDesc _ _ u [] = [u]
 insertCapDesc fg layouts u (x :: xs) =
   let au = case lookupNode u fg.nodes of Just nu => alignBytes (layoutTyAlign layouts nu.ty); Nothing => 1
       ax = case lookupNode x fg.nodes of Just nx => alignBytes (layoutTyAlign layouts nx.ty); Nothing => 1
-  in if au > ax then u :: x :: xs else x :: insertCapDesc fg layouts u xs
+  in if au >= ax then u :: x :: xs else x :: insertCapDesc fg layouts u xs
 
 sortCapsDesc : FnGraph -> LayoutTable -> List UOpId -> List UOpId
 sortCapsDesc _ _ [] = []
@@ -324,24 +336,36 @@ splitOneCyclicCallSite sccId nextTag newContFnIdx members layouts fg0 =
       let initTgts = concatMap (\uid => case lookupNode uid fg.nodes of
                                           Just nd => argRegions nd.arg
                                           Nothing => []) seedNodes
-      in bfs (S (length fg.regions)) initTgts [] [] []
+          (work0, tR0, sD0, cJ0) = enqueueRgns initTgts [] [] [] []
+      in bfs (S (length fg.regions)) work0 tR0 sD0 cJ0
       where
+        enqueueRgns : List RegionId -> List RegionId -> List RegionId -> List RegionId -> List RegionId ->
+                      (List RegionId, List RegionId, List RegionId, List RegionId)
+        enqueueRgns [] work tR sD cJ = (work, tR, sD, cJ)
+        enqueueRgns (tgt :: rest) work tR sD cJ =
+          if tgt == curR || elem tgt tR
+            then enqueueRgns rest work tR sD cJ
+            else case lookupRegion tgt fg.regions of
+              Nothing  => enqueueRgns rest work tR sD cJ
+              Just trn =>
+                let sD1 = if isDescendantOfRgn fg tgt curR then tgt :: sD else sD
+                    cJ1 = if not (isDescendantOfRgn fg tgt curR) && trn.kind == RgnJoin
+                            then tgt :: cJ else cJ
+                in enqueueRgns rest (work ++ [tgt]) (tgt :: tR) sD1 cJ1
+
         bfs : Nat -> List RegionId -> List RegionId -> List RegionId -> List RegionId ->
               (List RegionId, List RegionId, List RegionId)
         bfs _ [] tR sD cJ = (reverse tR, sD, cJ)
         bfs Z _  tR sD cJ = (reverse tR, sD, cJ)
         bfs (S fuel) (tgt :: work) tR sD cJ =
-          if tgt == curR || elem tgt tR then bfs fuel work tR sD cJ
-          else case lookupRegion tgt fg.regions of
+          case lookupRegion tgt fg.regions of
             Nothing  => bfs fuel work tR sD cJ
             Just trn =>
-              let sD1 = if isDescendantOfRgn fg tgt curR then tgt :: sD else sD
-                  cJ1 = if not (isDescendantOfRgn fg tgt curR) && trn.kind == RgnJoin
-                          then tgt :: cJ else cJ
-                  more = concatMap (\uid => case lookupNode uid fg.nodes of
+              let more = concatMap (\uid => case lookupNode uid fg.nodes of
                                               Just nd => argRegions nd.arg
                                               Nothing => []) (trn.term :: trn.stmts)
-              in bfs fuel (more ++ work) (tgt :: tR) sD1 cJ1
+                  (work1, tR1, sD1, cJ1) = enqueueRgns more work tR sD cJ
+              in bfs fuel work1 tR1 sD1 cJ1
 
     collectPreNodes : FnGraph -> RegionNode -> List UOpId -> List UOpId
     collectPreNodes fg rn preStmts =

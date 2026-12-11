@@ -189,7 +189,7 @@ findTrmcArmInRegion mod layouts fg uses rn =
               if topNd.home /= rn.rgnId || topNd.ty /= fg.retTy || useCountOf topId uses /= 1
                  || isNothing (findStmtIdx rn topId) || not (isTrmcCtorNode mod layouts topNd)
                 then Nothing
-                else walkChain 8 [topId] topId
+                else walkChain 8 topId [topId] topId
             Nothing => Nothing
         _ => Nothing
     Nothing => Nothing
@@ -247,9 +247,9 @@ findTrmcArmInRegion mod layouts fg uses rn =
                     (Nothing, _) => best
       in findBestNextCtor chain curIdx rest best1
 
-    walkChain : Nat -> List UOpId -> UOpId -> Maybe TrmcArm
-    walkChain Z _ _ = Nothing
-    walkChain (S depth) chain curId =
+    walkChain : Nat -> UOpId -> List UOpId -> UOpId -> Maybe TrmcArm
+    walkChain Z _ _ _ = Nothing
+    walkChain (S depth) topId chain curId =
       case lookupNode curId fg.nodes >>= ctorSidCid of
         Nothing => Nothing
         Just (sid, cid, isReuse, fieldIds) =>
@@ -259,9 +259,7 @@ findTrmcArmInRegion mod layouts fg uses rn =
               case findBestSelfField ctorFieldTys 0 fieldIds Nothing of
                 Just (callIdx, holeIdx, callId) =>
                   if hasCleanTrailingGap fg rn callIdx callId (\s => elem s chain)
-                    then case chain of
-                      [] => Nothing
-                      _  => Just (MkTrmcArm rn.rgnId callId (fromMaybe curId (lastElem (reverse chain))) curId holeIdx isReuse)
+                    then Just (MkTrmcArm rn.rgnId callId topId curId holeIdx isReuse)
                     else Nothing
                 Nothing =>
                   case findStmtIdx rn curId of
@@ -269,7 +267,7 @@ findTrmcArmInRegion mod layouts fg uses rn =
                     Just curIdx =>
                       case findBestNextCtor chain curIdx fieldIds Nothing of
                         Nothing => Nothing
-                        Just (_, nextId) => walkChain depth (nextId :: chain) nextId
+                        Just (_, nextId) => walkChain depth topId (nextId :: chain) nextId
 
 ||| Lower self-recursive constructor-chain functions into destination-passing
 ||| `OpHole` (`HoleRoot`/`HoleField`/`HoleFill`/`HoleTake`) + `OpLoop` loops.
@@ -643,7 +641,9 @@ runTailPassWithStats mod0 layouts =
     stepOne : UIRModule -> List String -> FnGraph -> (FnGraph, Nat, Nat, Nat)
     stepOne m multiScc fg =
       if elem fg.fnName multiScc
-        then (fg, 0, 0, 0)
+        then case lowerAccumInFn fg of
+          Just fgA => (fgA, 0, 0, 1)
+          Nothing  => (fg, 0, 0, 0)
         else case lowerTrmcInFn m layouts fg of
           Just fgT => (fgT, 0, 1, 0)
           Nothing  => case lowerAccumInFn fg of

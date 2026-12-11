@@ -338,51 +338,141 @@ rewriteStateLoopExits lp skipRgn finishVal fg0 =
                       in updateNodeT retNd fg3
                 _ => fg
 
--- Interprocedural multi-function SCC detection (mutual recursion check, 100% total)
+-- Interprocedural call-graph SCC partitioning (shared by Tail & FrameCycles, 100% total)
 
-fnCallees : FnGraph -> List String
-fnCallees fg = go fg.nodes []
+gpuKernelFlagBit : Bits16
+gpuKernelFlagBit = 4
+
+public export
+isGpuKernelFn : FnGraph -> Bool
+isGpuKernelFn fg = any (\nd => hasFlag nd.flags gpuKernelFlagBit) fg.nodes
+
+public export
+record CallGraphInfo where
+  constructor MkCallGraphInfo
+  adj        : List (Nat, List Nat)
+  nonTailAdj : List (Nat, List Nat)
+  sccs       : List (List Nat)
+
+public export
+lookupNatAdj : Nat -> List (Nat, List Nat) -> List Nat
+lookupNatAdj _ [] = []
+lookupNatAdj k ((k', vs) :: rest) = if k == k' then vs else lookupNatAdj k rest
+
+||| Enqueue-time deduplicated BFS returning every vertex reachable from `start`
+||| via one or more directed edges in `adj`. Every vertex enters `seen` and
+||| `work` at most once, so `S nFns` steps strictly suffice for any graph.
+bfsReachFrom : Nat -> List (Nat, List Nat) -> Nat -> List Nat
+bfsReachFrom bound adj start =
+  let init0 = dedup (lookupNatAdj start adj) []
+  in bfs bound init0 init0
   where
-    go : List UOpNode -> List String -> List String
-    go [] acc = acc
-    go (nd :: ns) acc =
-      case (nd.op, nd.arg) of
-        (OpCall,     ArgCall _ nm) => go ns (if elem nm acc then acc else nm :: acc)
-        (OpTailCall, ArgCall _ nm) => go ns (if elem nm acc then acc else nm :: acc)
-        _                          => go ns acc
+    dedup : List Nat -> List Nat -> List Nat
+    dedup [] acc = acc
+    dedup (x :: xs) acc = if elem x acc then dedup xs acc else dedup xs (x :: acc)
 
-canReach : List (String, List String) -> String -> String -> Bool
-canReach adj start target =
-  let init = lookupAdj start adj
-  in bfs (S (length adj)) init []
-  where
-    lookupAdj : String -> List (String, List String) -> List String
-    lookupAdj _ [] = []
-    lookupAdj k ((k', vs) :: rest) = if k == k' then vs else lookupAdj k rest
+    enqueueNew : List Nat -> List Nat -> List Nat -> (List Nat, List Nat)
+    enqueueNew [] seen work = (seen, work)
+    enqueueNew (v :: vs) seen work =
+      if elem v seen then enqueueNew vs seen work
+      else enqueueNew vs (v :: seen) (v :: work)
 
-    bfs : Nat -> List String -> List String -> Bool
-    bfs _ [] _ = False
-    bfs Z _ _ = False
+    bfs : Nat -> List Nat -> List Nat -> List Nat
+    bfs _ [] seen = seen
+    bfs Z _  seen = seen
     bfs (S fuel) (cur :: work) seen =
-      if cur == target then True
-      else if elem cur seen then bfs fuel work seen
-      else bfs fuel (lookupAdj cur adj ++ work) (cur :: seen)
+      let (seen1, work1) = enqueueNew (lookupNatAdj cur adj) seen work
+      in bfs fuel work1 seen1
+
+findFnIdxByNameT : String -> Nat -> List FnGraph -> Maybe Nat
+findFnIdxByNameT _ _ [] = Nothing
+findFnIdxByNameT nm idx (f :: fs) = if f.fnName == nm then Just idx else findFnIdxByNameT nm (S idx) fs
+
+partitionSccs : Nat -> List (Nat, List Nat) -> List Nat -> List (List Nat)
+partitionSccs Z _ _ = []
+partitionSccs _ _ [] = []
+partitionSccs (S fuel) reachTbl (u :: rest) =
+  let reachU = lookupNatAdj u reachTbl
+      same   = filter (\v => elem v reachU && elem u (lookupNatAdj v reachTbl)) rest
+      rem    = filter (\v => not (elem v same)) rest
+  in (u :: same) :: partitionSccs fuel reachTbl rem
+
+public export
+computeCallGraphSccs : UIRModule -> CallGraphInfo
+computeCallGraphSccs mod =
+  let nFns = length mod.fns
+      (aList, ntList) = buildEdges 0 mod.fns
+      allIdxs = rangeN 0 nFns
+      reachTbl = map (\u => (u, bfsReachFrom (S nFns) aList u)) allIdxs
+      sccs = partitionSccs (S nFns) reachTbl allIdxs
+  in MkCallGraphInfo aList ntList sccs
+  where
+    rangeN : Nat -> Nat -> List Nat
+    rangeN _ Z = []
+    rangeN cur (S k) = cur :: rangeN (S cur) k
+
+    addU : Nat -> List Nat -> List Nat
+    addU x xs = if elem x xs then xs else x :: xs
+
+    collectFnEdges : FnGraph -> (List Nat, List Nat)
+    collectFnEdges fg =
+      if fg.fnName == "idris_main" || isGpuKernelFn fg then ([], [])
+      else foldl stepNd ([], []) fg.nodes
+      where
+        stepNd : (List Nat, List Nat) -> UOpNode -> (List Nat, List Nat)
+        stepNd (a, nt) nd =
+          if not (isFnReturningRegion fg nd.home) then (a, nt)
+          else case (nd.op, nd.arg) of
+            (OpCall, ArgCall _ nm) =>
+              case findFnIdxByNameT nm 0 mod.fns of
+                Just v  => (addU v a, addU v nt)
+                Nothing => (a, nt)
+            (OpTailCall, ArgCall _ nm) =>
+              case findFnIdxByNameT nm 0 mod.fns of
+                Just v  => (addU v a, nt)
+                Nothing => (a, nt)
+            _ => (a, nt)
+
+    buildEdges : Nat -> List FnGraph -> (List (Nat, List Nat), List (Nat, List Nat))
+    buildEdges _ [] = ([], [])
+    buildEdges idx (fg :: rest) =
+      let (a, nt) = collectFnEdges fg
+          (aR, ntR) = buildEdges (S idx) rest
+      in ((idx, a) :: aR, (idx, nt) :: ntR)
+
+public export
+sccHasIntraNonTail : CallGraphInfo -> List Nat -> Bool
+sccHasIntraNonTail info scc =
+  any (\u => any (\v => elem v scc) (lookupNatAdj u info.nonTailAdj)) scc
 
 ||| Names of functions belonging to a multi-function mutually recursive SCC
-||| (`f ->+ g` and `g ->+ f` for some `g /= f`).
+||| containing at least one intra-SCC non-tail call (matching `FrameCycles.cpp`).
 public export
 computeMultiFnSccNames : UIRModule -> List String
 computeMultiFnSccNames mod =
-  let adj   = map (\fg => (fg.fnName, fnCallees fg)) mod.fns
-      names = map (.fnName) mod.fns
-  in filter (\f => any (\g => g /= f && canReach adj f g && canReach adj g f) names) names
+  let info = computeCallGraphSccs mod
+      multiIdxs = concatMap (\scc => if length scc > 1 && sccHasIntraNonTail info scc then scc else []) info.sccs
+  in collectNames 0 mod.fns multiIdxs
+  where
+    collectNames : Nat -> List FnGraph -> List Nat -> List String
+    collectNames _ [] _ = []
+    collectNames idx (fg :: rest) idxs =
+      if elem idx idxs
+        then fg.fnName :: collectNames (S idx) rest idxs
+        else collectNames (S idx) rest idxs
 
 -- Pure self-recursive `OpTailCall` -> `OpLoop` + `OpJump` promotion
+
+hasNonTailSelfCall : FnGraph -> Bool
+hasNonTailSelfCall fg =
+  any (\nd => case (nd.op, nd.arg) of
+                (OpCall, ArgCall _ nm) => nm == fg.fnName && isFnReturningRegion fg nd.home
+                _ => False) fg.nodes
 
 public export
 lowerSelfTailLoopInFn : FnGraph -> Maybe FnGraph
 lowerSelfTailLoopInFn fg0 =
-  if isNil fg0.nodes || isNil fg0.regions || hasLoopBlockingOps fg0 then Nothing
+  if isNil fg0.nodes || isNil fg0.regions || hasLoopBlockingOps fg0 || hasNonTailSelfCall fg0 then Nothing
   else
     let selfTailRgns = filter isSelfTailRgn fg0.regions
     in if isNil selfTailRgns then Nothing
