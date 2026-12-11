@@ -13,4 +13,5 @@ modules = Array,
           Array.World,
           Linear.Bytes,
           Linear.Parser,
+          Linear.ST,
           Linear.Vec
