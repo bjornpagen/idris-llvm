@@ -27,5 +27,5 @@ static_assert(sizeof(idris_rt_big) == sizeof(void *) && alignof(idris_rt_header)
 // inlined wherever the runtime's bitcode is joined, so the word is a shift
 // and an or in the caller.
 extern "C" [[gnu::always_inline]] idris_rt_big idris_rt_small_word(int64_t value) {
-  return static_cast<idris_rt_big>(static_cast<uint64_t>(value) << 1 | 1);
+  return rt::big::smallWord(value);
 }

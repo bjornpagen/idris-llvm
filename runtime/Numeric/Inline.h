@@ -36,17 +36,19 @@ namespace idr::numeric {
 // (`divisible`).
 template <Part P, Arithmetic D>
 constexpr typename D::Value euclid(const D &d, typename D::Value a, typename D::Value b) {
-  auto zero = d.constant(0, a), one = d.constant(1, a);
+  auto zero = d.constant(0, a);
   auto s = divisible(d, a, b);
-  auto q = d.quotientTowardZero(a, s);
   auto r = d.remainderTowardZero(a, s);
   auto negative = d.lessSigned(r, zero);
   auto positiveDivisor = d.lessSigned(zero, s.value());
-  if constexpr (P == Part::Quotient)
-    return d.select(negative, d.select(positiveDivisor, d.sub(q, one), d.add(q, one)), q);
-  else
-    return d.select(negative,
-                    d.select(positiveDivisor, d.add(r, s.value()), d.sub(r, s.value())), r);
+  if constexpr (P == Part::Quotient) {
+    auto q = d.quotientTowardZero(a, s);
+    auto step = d.select(positiveDivisor, d.constant(-1, a), d.constant(1, a));
+    return d.add(q, d.select(negative, step, zero));
+  } else {
+    auto absDivisor = d.select(positiveDivisor, s.value(), d.sub(zero, s.value()));
+    return d.add(r, d.select(negative, absDivisor, zero));
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -109,14 +111,14 @@ constexpr typename D::Value shift(const D &d, typename D::Value a, typename D::V
 inline constexpr unsigned charWidth = 32;
 inline constexpr unsigned wideWidth = 64;
 
-// Whether `x`, read unsigned, is a Unicode scalar value: below the
-// surrogates, or past them and at most the last code point. A negative
-// signed integer read so is past every code point.
+// Whether `x`, read unsigned, is a Unicode scalar value: below 0x110000 and
+// outside the surrogate block [0xD800, 0xDFFF]. Subtracting 0xD800 wraps
+// values below it past 0x800, so two unsigned comparisons cover all ranges.
 template <Domain D>
 constexpr typename D::Truth isScalarValue(const D &d, typename D::Value x) {
-  auto atMost = [&](std::int64_t bound) { return d.negation(d.lessUnsigned(d.constant(bound, x), x)); };
-  auto atLeast = [&](std::int64_t bound) { return d.negation(d.lessUnsigned(x, d.constant(bound, x))); };
-  return d.either(atMost(0xD7FF), d.both(atLeast(0xE000), atMost(0x10FFFF)));
+  auto inRange = d.lessUnsigned(x, d.constant(0x110000, x));
+  auto surrogate = d.lessUnsigned(d.sub(x, d.constant(0xD800, x)), d.constant(0x800, x));
+  return d.both(inRange, d.negation(surrogate));
 }
 
 // An integer as a Char: itself, if it is a scalar value read as `S` says,
@@ -153,20 +155,17 @@ constexpr typename D::Truth inBounds(const D &d, typename D::Value index,
   return d.lessUnsigned(index, length);
 }
 
-// The bytes [offset, offset + count) lie in `size` bytes: both at least 0,
-// the offset at most the size, and the count at most what is left after
-// it. What is left is computed only where the offset is within the size;
-// where it is not, the difference wraps, and the conjunction is false by
-// its other part.
+// The bytes [offset, offset + count) lie in `size` bytes: size >= 0,
+// 0 <= offset <= size, and 0 <= count <= size - offset. Once size >= 0,
+// unsigned comparisons reject negative offset and count in the same test.
 template <Domain D>
 constexpr typename D::Truth inRange(const D &d, typename D::Value offset, typename D::Value count,
                                     typename D::Value size) {
   auto zero = d.constant(0, offset);
-  auto notNegative = d.both(d.negation(d.lessSigned(offset, zero)),
-                            d.negation(d.lessSigned(count, zero)));
-  auto within = d.both(d.negation(d.lessSigned(size, offset)),
-                       d.negation(d.lessSigned(d.sub(size, offset), count)));
-  return d.both(notNegative, within);
+  auto nonNegativeSize = d.negation(d.lessSigned(size, zero));
+  auto offsetFits = d.negation(d.lessUnsigned(size, offset));
+  auto countFits = d.negation(d.lessUnsigned(d.sub(size, offset), count));
+  return d.both(nonNegativeSize, d.both(offsetFits, countFits));
 }
 
 // A string is not empty: its length, the runtime's count of its

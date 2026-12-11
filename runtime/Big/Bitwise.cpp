@@ -27,12 +27,17 @@ uint64_t places(idris_rt_big amount) {
   return v < 0 ? 0 - static_cast<uint64_t>(v) : static_cast<uint64_t>(v);
 }
 
-// x * 2^k for a small word 2x + 1 and k < 63: 2x * 2^k, tagged after,
-// which overflows exactly when x * 2^k is not small. False for any other.
+// x * 2^k for a small word 2x + 1 and k < 63: shift the untagged even word
+// 2x left by k and verify round-trip arithmetic right shift (exact iff no
+// signed bit was shifted out), then re-apply the tag bit.
 bool smallUp(idris_rt_big a, uint64_t k, idris_rt_big &result) {
-  if (k >= 63 || __builtin_mul_overflow(a - 1, idris_rt_big{1} << k, &result))
+  if (k >= 63)
     return false;
-  result += 1;
+  int64_t even = a - 1;
+  int64_t shifted = static_cast<int64_t>(static_cast<uint64_t>(even) << k);
+  if ((shifted >> k) != even)
+    return false;
+  result = shifted | 1;
   return true;
 }
 
@@ -82,7 +87,7 @@ idris_rt_big down(idris_rt_big a, uint64_t k) {
   mp_size_t un = us < 0 ? -us : us;
   uint64_t whole = k / GMP_NUMB_BITS;
   if (whole >= static_cast<uint64_t>(un))
-    return idris_rt_small_word(us < 0 ? -1 : 0);
+    return smallWord(us < 0 ? -1 : 0);
   unsigned bits = static_cast<unsigned>(k % GMP_NUMB_BITS);
   const mp_limb_t *xp = x.limbs();
   mp_size_t w = static_cast<mp_size_t>(whole);
@@ -162,7 +167,7 @@ struct And {
       return mpzBitwise(x, y, mpz_and);
     mp_size_t n = x.size() < y.size() ? x.size() : y.size();
     if (n == 0)
-      return idris_rt_small_word(0);
+      return smallWord(0);
     if (n == 1)
       return ofLimb(x.limbs()[0] & y.limbs()[0], false);
     Made made(static_cast<size_t>(n));
@@ -190,7 +195,7 @@ struct Or {
       std::swap(xn, yn);
     }
     if (xn == 0)
-      return idris_rt_small_word(0);
+      return smallWord(0);
     if (xn == 1)
       return ofLimb(yn == 0 ? xp[0] : (xp[0] | yp[0]), false);
     Made made(static_cast<size_t>(xn));
@@ -221,7 +226,7 @@ struct Xor {
       std::swap(xn, yn);
     }
     if (xn == 0)
-      return idris_rt_small_word(0);
+      return smallWord(0);
     if (xn == 1)
       return ofLimb(yn == 0 ? xp[0] : (xp[0] ^ yp[0]), false);
     Made made(static_cast<size_t>(xn));
@@ -235,9 +240,10 @@ struct Xor {
 };
 
 struct Shl {
+  // Negative small shift counts wrap to >= 2^63 as uint64_t, so smallUp's
+  // k >= 63 check rejects negative and overflowing counts in one test.
   static bool small(idris_rt_big a, idris_rt_big n, idris_rt_big &result) {
-    return n >= idris_rt_small_word(0) &&
-           smallUp(a, static_cast<uint64_t>(idris_rt_small_value(n)), result);
+    return smallUp(a, static_cast<uint64_t>(idris_rt_small_value(n)), result);
   }
   [[gnu::noinline]] static idris_rt_big large(idris_rt_big a, idris_rt_big amount) {
     return shift(a, amount, Toward::Left);
@@ -246,7 +252,7 @@ struct Shl {
 
 struct Shr {
   static bool small(idris_rt_big a, idris_rt_big n, idris_rt_big &result) {
-    if (n < idris_rt_small_word(0))
+    if (n < smallWord(0))
       return false;
     result = smallDown(a, static_cast<uint64_t>(idris_rt_small_value(n)));
     return true;

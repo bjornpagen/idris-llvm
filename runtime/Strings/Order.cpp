@@ -28,5 +28,5 @@ extern "C" int32_t idris_rt_str_cmp(const idris_rt_str *a, const idris_rt_str *b
         return c < 0 ? -1 : 1;
     }
   }
-  return a->bytes < b->bytes ? -1 : a->bytes > b->bytes ? 1 : 0;
+  return static_cast<int32_t>(a->bytes > b->bytes) - static_cast<int32_t>(a->bytes < b->bytes);
 }

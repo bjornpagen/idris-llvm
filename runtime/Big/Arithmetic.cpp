@@ -47,7 +47,7 @@ enum class Variation : uint8_t { Add, Subtract };
 // returned reference.
 idris_rt_big copyFresh(const mp_limb_t *up, mp_size_t un, bool negative) {
   if (un == 0)
-    return idris_rt_small_word(0);
+    return smallWord(0);
   if (un == 1)
     return ofLimb(up[0], negative);
   Made made(static_cast<size_t>(un));
@@ -173,9 +173,7 @@ idris_rt_big sum(idris_rt_big a, idris_rt_big b) {
   }
   if (un == 1) {
     mp_limb_t u = up[0], v = vp[0];
-    if (u == v)
-      return idris_rt_small_word(0);
-    return u > v ? ofLimb(u - v, us < 0) : ofLimb(v - u, us >= 0);
+    return ofLimb(u > v ? u - v : v - u, (us < 0) != (u < v));
   }
   if (vn == 1) {
     // un >= 2 and vn == 1 guarantees |u| > |v|, so mpn_sub_1 cannot borrow out.
@@ -187,7 +185,7 @@ idris_rt_big sum(idris_rt_big a, idris_rt_big b) {
   }
   int order = un != vn ? 1 : mpn_cmp(up, vp, un);
   if (order == 0)
-    return idris_rt_small_word(0);
+    return smallWord(0);
   Made made(static_cast<size_t>(un));
   mp_limb_t *wp = made.limbs();
   if (order > 0) {
@@ -245,7 +243,7 @@ struct Mul {
     mp_size_t un = us < 0 ? -us : us;
     mp_size_t vn = vs < 0 ? -vs : vs;
     if (un == 0 || vn == 0)
-      return idris_rt_small_word(0);
+      return smallWord(0);
     if (un < vn) {
       std::swap(up, vp);
       std::swap(un, vn);
@@ -270,12 +268,12 @@ struct Mul {
       mp_limb_t *wp = made.limbs();
       mp_limb_t top = mpn_mul_1(wp, up, un, v);
       wp[un] = top;
-      mp_size_t wn = un + (top != 0 ? 1 : 0);
+      mp_size_t wn = un + static_cast<mp_size_t>(top != 0);
       return made.finish(neg ? -wn : wn);
     }
     Made made(static_cast<size_t>(un) + static_cast<size_t>(vn));
     mp_limb_t top = mpn_mul(made.limbs(), up, un, vp, vn);
-    mp_size_t wn = un + vn - (top == 0 ? 1 : 0);
+    mp_size_t wn = un + vn - static_cast<mp_size_t>(top == 0);
     return made.finish(neg ? -wn : wn);
   }
 };
@@ -303,18 +301,17 @@ struct Div {
     mp_size_t un = us < 0 ? -us : us;
     mp_size_t vn = vs < 0 ? -vs : vs;
     if (un == 0)
-      return idris_rt_small_word(0);
+      return smallWord(0);
     bool qNeg = (us ^ vs) < 0;
     if (un < vn)
-      return us < 0 ? idris_rt_small_word(qNeg ? -1 : 1) : idris_rt_small_word(0);
+      return us < 0 ? smallWord(qNeg ? -1 : 1) : smallWord(0);
     if (vn == 1) {
       mp_limb_t v = vp[0];
       if (un == 1) {
         mp_limb_t u = up[0];
         mp_limb_t q = u / v;
         // r != 0 implies v >= 2, so q <= 2^63 - 1 and q + 1 never overflows.
-        if (us < 0 && (u % v) != 0)
-          ++q;
+        q += static_cast<mp_limb_t>(us < 0 && (u % v) != 0);
         return ofLimb(q, qNeg);
       }
       Made made(static_cast<size_t>(un));
@@ -327,18 +324,18 @@ struct Div {
       return made.finish(qNeg ? -qn : qn);
     }
     if (un == vn && up[un - 1] < vp[vn - 1])
-      return us < 0 ? idris_rt_small_word(qNeg ? -1 : 1) : idris_rt_small_word(0);
+      return us < 0 ? smallWord(qNeg ? -1 : 1) : smallWord(0);
     if (un <= vn + 1) {
       uint64_t q;
       if (tryTopQuotient(up, un, vp, vn, q))
-        return ofLimb(us < 0 ? q + 1 : q, qNeg);
+        return ofLimb(q + static_cast<uint64_t>(us < 0), qNeg);
     }
     if (un == vn) {
       int order = mpn_cmp(up, vp, un);
       if (order < 0)
-        return us < 0 ? idris_rt_small_word(qNeg ? -1 : 1) : idris_rt_small_word(0);
+        return us < 0 ? smallWord(qNeg ? -1 : 1) : smallWord(0);
       if (order == 0)
-        return idris_rt_small_word(qNeg ? -1 : 1);
+        return smallWord(qNeg ? -1 : 1);
     }
     mp_size_t qn = un - vn + 1;
     Scratch rScratch(vn);
@@ -356,7 +353,7 @@ struct Div {
 // The remainder, below the divisor's magnitude, so small when both are.
 struct Mod {
   static bool small(idris_rt_big a, idris_rt_big b, idris_rt_big &result) {
-    result = idris_rt_small_word(idr::numeric::euclid<idr::numeric::Part::Remainder>(
+    result = smallWord(idr::numeric::euclid<idr::numeric::Part::Remainder>(
         Smalls{}, idris_rt_small_value(a), idris_rt_small_value(b)));
     return true;
   }
@@ -369,17 +366,16 @@ struct Mod {
     mp_size_t un = us < 0 ? -us : us;
     mp_size_t vn = vs < 0 ? -vs : vs;
     if (un == 0)
-      return idris_rt_small_word(0);
+      return smallWord(0);
     if (vn == 1) {
       mp_limb_t v = vp[0];
       mp_limb_t rem = un == 1 ? up[0] % v : mpn_mod_1(up, un, v);
-      if (us < 0 && rem != 0)
-        rem = v - rem;
+      rem = (us < 0 && rem != 0) ? v - rem : rem;
       return ofLimb(rem, false);
     }
     int order = un < vn ? -1 : un > vn ? 1 : mpn_cmp(up, vp, un);
     if (order == 0)
-      return idris_rt_small_word(0);
+      return smallWord(0);
     if (order < 0) {
       if (us > 0)
         return copyFresh(up, un, false);
@@ -424,17 +420,31 @@ struct Neg {
   }
 };
 
+// Predecessor of a natural: on small words, clamping at smallWord(0) keeps
+// the fast path free of signed-overflow checks while matching saturating pred
+// for every non-positive value and returning a - 2 for every positive small
+// natural without leaving the small range.
+struct Pred {
+  static bool small(idris_rt_big a, idris_rt_big &result) {
+    result = a > smallWord(0) ? a - 2 : smallWord(0);
+    return true;
+  }
+  [[gnu::noinline]] static idris_rt_big large(idris_rt_big a) {
+    return signOfLarge(a) < 0 ? smallWord(0) : sum<Variation::Subtract>(a, smallWord(1));
+  }
+};
+
 // A small word's order is its value's, so a small one is the larger of its
 // word and the word of 0. A large Integer is no small 0: a negative one is
 // the natural 0, any other itself, with one more reference, since the
 // result is owned.
 struct NatFromBig {
   static bool small(idris_rt_big a, idris_rt_big &result) {
-    result = a > idris_rt_small_word(0) ? a : idris_rt_small_word(0);
+    result = a > smallWord(0) ? a : smallWord(0);
     return true;
   }
   [[gnu::noinline]] static idris_rt_big large(idris_rt_big a) {
-    return signOf(a) < 0 ? idris_rt_small_word(0) : owned(a);
+    return signOfLarge(a) < 0 ? smallWord(0) : ownedLarge(a);
   }
 };
 
@@ -450,10 +460,9 @@ extern "C" [[gnu::always_inline]] idris_rt_big idris_rt_big_sub(idris_rt_big a, 
   return split<Sub>(a, b);
 }
 
-// The value minus 1, for a natural that is not zero: it never leaves the
-// small range when the natural is small.
+// The value minus 1, for a natural (clamped at 0 for non-positive inputs).
 extern "C" [[gnu::always_inline]] idris_rt_big idris_rt_big_pred(idris_rt_big a) {
-  return split<Sub>(a, idris_rt_small_word(1));
+  return split<Pred>(a);
 }
 
 // An Integer as a natural: 0 if it is negative, else itself, as Idris's

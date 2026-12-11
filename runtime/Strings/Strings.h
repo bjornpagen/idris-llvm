@@ -146,23 +146,39 @@ inline constexpr size_t decimalMax = decimalLength(UINT64_MAX);
 
 // The number of bytes of c's UTF-8: 1 below 0x80, 2 below 0x800, 3 below
 // 0x10000, else 4, of its bits read unsigned, so that every int32_t has
-// one, the length encodeUtf8 writes it in.
+// one, the length encodeUtf8 writes it in. Written as a threshold sum so
+// both arm64 (cmp/cinc) and x86_64 (cmp/sbb) lower it with zero branches.
 [[gnu::always_inline]] inline size_t utf8Length(int32_t c) {
   auto u = static_cast<uint32_t>(c);
-  return u < 0x80 ? 1 : u < 0x800 ? 2 : u < 0x10000 ? 3 : 4;
+  return size_t{1} + static_cast<size_t>(u >= 0x80u) + static_cast<size_t>(u >= 0x800u) +
+         static_cast<size_t>(u >= 0x10000u);
 }
 
 // The UTF-8 encoding of c into out, which has room for 4 bytes; returns its
-// length. A one-byte encoding's lead byte has no prefix, so ASCII is
-// written by the rule every length is.
+// length. Direct per-width emission keeps the ASCII path one byte store and
+// avoids variable shift/multiply loops on multi-byte scalars.
 inline size_t encodeUtf8(int32_t c, char *out) {
   auto u = static_cast<uint32_t>(c);
-  size_t n = utf8Length(c);
-  static constexpr uint32_t prefix[] = {0, 0, 0xC0, 0xE0, 0xF0};
-  out[0] = static_cast<char>(prefix[n] | (u >> (6 * (n - 1))));
-  for (size_t k = 1; k < n; ++k)
-    out[k] = static_cast<char>(0x80 | ((u >> (6 * (n - 1 - k))) & 0x3F));
-  return n;
+  if (u < 0x80u) [[likely]] {
+    out[0] = static_cast<char>(u);
+    return 1;
+  }
+  if (u < 0x800u) {
+    out[0] = static_cast<char>(0xC0u | (u >> 6));
+    out[1] = static_cast<char>(0x80u | (u & 0x3Fu));
+    return 2;
+  }
+  if (u < 0x10000u) {
+    out[0] = static_cast<char>(0xE0u | (u >> 12));
+    out[1] = static_cast<char>(0x80u | ((u >> 6) & 0x3Fu));
+    out[2] = static_cast<char>(0x80u | (u & 0x3Fu));
+    return 3;
+  }
+  out[0] = static_cast<char>(0xF0u | (u >> 18));
+  out[1] = static_cast<char>(0x80u | ((u >> 12) & 0x3Fu));
+  out[2] = static_cast<char>(0x80u | ((u >> 6) & 0x3Fu));
+  out[3] = static_cast<char>(0x80u | (u & 0x3Fu));
+  return 4;
 }
 
 } // namespace rt::strings

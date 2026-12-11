@@ -14,15 +14,21 @@ namespace {
 
 bool isContinuation(char byte) { return (static_cast<unsigned char>(byte) & 0xC0) == 0x80; }
 
+// Byte length of a well-formed UTF-8 scalar from its lead byte: 1 for ASCII,
+// 2 for C2..DF, 3 for E0..EF, 4 for F0..F4, branchless.
+inline uint64_t leadBytes(unsigned char b) {
+  return uint64_t{1} + static_cast<uint64_t>(b >= 0xC0u) + static_cast<uint64_t>(b >= 0xE0u) +
+         static_cast<uint64_t>(b >= 0xF0u);
+}
+
 // The byte offset `count` scalars on from the scalar that starts at byte
-// `at` of a non-ASCII string s; the scalars it passes are within s.
+// `at` of a non-ASCII string s; the scalars it passes are within s. Every
+// string holds well-formed UTF-8, so each lead byte gives the exact step
+// directly without scanning continuation bytes.
 uint64_t advanceUtf8(const idris_rt_str *s, uint64_t at, uint64_t count) {
   const char *p = idris_rt_str_bytes(s);
-  for (uint64_t seen = 0; seen < count; ++seen) {
-    ++at;
-    while (at < s->bytes && isContinuation(p[at]))
-      ++at;
-  }
+  for (uint64_t seen = 0; seen < count; ++seen)
+    at += leadBytes(static_cast<unsigned char>(p[at]));
   return at;
 }
 
@@ -36,14 +42,16 @@ uint64_t advance(const idris_rt_str *s, uint64_t at, uint64_t count) {
 // The scalar of well-formed UTF-8 at p.
 int32_t decode(const char *p) {
   auto b0 = static_cast<unsigned char>(p[0]);
-  if (b0 < 0x80)
+  if (b0 < 0x80u) [[likely]]
     return b0;
-  size_t n = b0 >= 0xF0 ? 4 : b0 >= 0xE0 ? 3 : 2;
-  static constexpr unsigned char lead[] = {0, 0, 0x1F, 0x0F, 0x07};
-  int32_t value = b0 & lead[n];
-  for (size_t k = 1; k < n; ++k)
-    value = (value << 6) | (static_cast<unsigned char>(p[k]) & 0x3F);
-  return value;
+  uint32_t b1 = static_cast<unsigned char>(p[1]) & 0x3Fu;
+  if (b0 < 0xE0u)
+    return static_cast<int32_t>(((b0 & 0x1Fu) << 6) | b1);
+  uint32_t b2 = static_cast<unsigned char>(p[2]) & 0x3Fu;
+  if (b0 < 0xF0u)
+    return static_cast<int32_t>(((b0 & 0x0Fu) << 12) | (b1 << 6) | b2);
+  uint32_t b3 = static_cast<unsigned char>(p[3]) & 0x3Fu;
+  return static_cast<int32_t>(((b0 & 0x07u) << 18) | (b1 << 12) | (b2 << 6) | b3);
 }
 
 // A string by byte offset, as the linear string iterator walks it: every
@@ -158,12 +166,10 @@ extern "C" const idris_rt_str *idris_rt_str_reverse(const idris_rt_str *s) {
   }
   uint64_t at = 0;
   while (at < s->bytes) {
-    uint64_t next = at + 1;
-    while (next < s->bytes && isContinuation(from[next]))
-      ++next;
-    to -= next - at;
-    memcpy(to, from + at, next - at);
-    at = next;
+    uint64_t step = leadBytes(static_cast<unsigned char>(from[at]));
+    to -= step;
+    memcpy(to, from + at, step);
+    at += step;
   }
   return result;
 }

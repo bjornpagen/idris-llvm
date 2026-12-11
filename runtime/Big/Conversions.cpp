@@ -20,7 +20,7 @@ extern "C" [[gnu::always_inline]] idris_rt_big idris_rt_big_from_int_s(int64_t v
 
 extern "C" [[gnu::always_inline]] idris_rt_big idris_rt_big_from_int_u(uint64_t value) {
   if (value <= static_cast<uint64_t>(IDRIS_RT_SMALL_MAX)) [[likely]]
-    return idris_rt_small_word(static_cast<int64_t>(value));
+    return smallWord(static_cast<int64_t>(value));
   return fromUnsignedLarge(value);
 }
 
@@ -37,8 +37,8 @@ extern "C" [[gnu::always_inline]] int64_t idris_rt_big_to_int(idris_rt_big a) {
 
 // A double truncated toward zero. It is finite: idr-lower checks it first.
 extern "C" idris_rt_big idris_rt_big_from_double(double x) {
-  if (x > -smallBound && x < smallBound)
-    return idris_rt_small_word(static_cast<int64_t>(x));
+  if (x > -smallBound && x < smallBound) [[likely]]
+    return smallWord(static_cast<int64_t>(x));
   Result r;
   mpz_set_d(r.get(), x);
   return r.finish();
@@ -50,7 +50,7 @@ extern "C" idris_rt_big idris_rt_big_from_double(double x) {
 // sticky bit for any bit below them, convert with one correct rounding, and
 // the scaling by a power of two is exact or overflows to the infinity.
 extern "C" double idris_rt_big_to_double(idris_rt_big a) {
-  if (idris_rt_word_is_small(a))
+  if (idris_rt_word_is_small(a)) [[likely]]
     return static_cast<double>(idris_rt_small_value(a));
   Operand x(a);
   mpz_srcptr z = x.get();

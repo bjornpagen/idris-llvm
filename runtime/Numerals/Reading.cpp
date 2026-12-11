@@ -15,13 +15,11 @@ using rt::numerals::Fits;
 
 // The value of c as a digit, 0 to 15, or 16 for a character that is no
 // digit of any base: a digit of a base exactly when it is below it.
-unsigned digitOf(char c) {
-  if (c >= '0' && c <= '9')
-    return static_cast<unsigned>(c - '0');
-  char lower = static_cast<char>(c | 0x20);
-  if (lower >= 'a' && lower <= 'f')
-    return static_cast<unsigned>(lower - 'a' + 10);
-  return 16;
+inline unsigned digitOf(char c) {
+  auto u = static_cast<unsigned char>(c);
+  uint32_t dec = static_cast<uint32_t>(u) - '0';
+  uint32_t hex = static_cast<uint32_t>(u | 0x20u) - 'a';
+  return dec < 10u ? dec : (hex < 6u ? hex + 10u : 16u);
 }
 
 // An integer's magnitude as its digits are read: modulo 2^64, and whether
@@ -29,19 +27,32 @@ unsigned digitOf(char c) {
 struct Magnitude {
   uint64_t value = 0;
   Fits fits = Fits::Word;
-
-  void push(unsigned digit, Base base) {
-    bool beyond = __builtin_mul_overflow(value, static_cast<uint64_t>(base), &value);
-    beyond |= __builtin_add_overflow(value, uint64_t{digit}, &value);
-    if (beyond)
-      fits = Fits::Beyond;
-  }
 };
 
 // The end of the digits of `base` from `at`, each pushed onto `magnitude`.
+// Keeps the accumulator and overflow flag in registers across the loop, and
+// avoids hex classification on binary/octal/decimal bases where every valid
+// digit lies in '0'..'0' + base - 1.
 size_t digitsFrom(const char *p, size_t n, size_t at, Base base, Magnitude &magnitude) {
-  for (unsigned digit; at < n && (digit = digitOf(p[at])) < static_cast<unsigned>(base); ++at)
-    magnitude.push(digit, base);
+  uint64_t val = magnitude.value;
+  bool beyond = magnitude.fits == Fits::Beyond;
+  if (base == Base::Hexadecimal) {
+    for (unsigned digit; at < n && (digit = digitOf(p[at])) < 16u; ++at) {
+      beyond |= __builtin_mul_overflow(val, uint64_t{16}, &val);
+      beyond |= __builtin_add_overflow(val, uint64_t{digit}, &val);
+    }
+  } else {
+    auto limit = static_cast<uint32_t>(base);
+    auto radix = static_cast<uint64_t>(base);
+    for (uint32_t digit;
+         at < n && (digit = static_cast<uint32_t>(static_cast<unsigned char>(p[at])) - '0') < limit;
+         ++at) {
+      beyond |= __builtin_mul_overflow(val, radix, &val);
+      beyond |= __builtin_add_overflow(val, uint64_t{digit}, &val);
+    }
+  }
+  magnitude.value = val;
+  magnitude.fits = beyond ? Fits::Beyond : Fits::Word;
   return at;
 }
 
@@ -59,12 +70,14 @@ size_t groupsFrom(const char *p, size_t n, size_t at, Base base, Magnitude &magn
 }
 
 // Whether the n bytes at p are `word`, in any case.
-bool isWord(const char *p, size_t n, const char *word) {
-  size_t i = 0;
-  for (; i < n && word[i] != '\0'; ++i)
+template <size_t N>
+bool isWord(const char *p, size_t n, const char (&word)[N]) {
+  if (n != N - 1)
+    return false;
+  for (size_t i = 0; i < N - 1; ++i)
     if ((p[i] | 0x20) != word[i])
       return false;
-  return i == n && word[i] == '\0';
+  return true;
 }
 
 // The base a prefix's letter after its 0 names: b, o, and x or X; false
@@ -126,12 +139,17 @@ Numeral readNumeral(const char *p, size_t n) {
     numeral.sign = p[0] == '-' ? Sign::Minus : Sign::Plus;
     at = 1;
   }
-  if (isWord(p + at, n - at, "inf") || isWord(p + at, n - at, "infinity")) {
-    numeral.kind = Numeral::Infinity;
+  if (at == n)
     return numeral;
-  }
-  if (isWord(p + at, n - at, "nan")) {
-    numeral.kind = Numeral::NaN;
+  if (static_cast<uint32_t>(static_cast<unsigned char>(p[at])) - '0' >= 10u) [[unlikely]] {
+    if (isWord(p + at, n - at, "inf") || isWord(p + at, n - at, "infinity")) {
+      numeral.kind = Numeral::Infinity;
+      return numeral;
+    }
+    if (isWord(p + at, n - at, "nan")) {
+      numeral.kind = Numeral::NaN;
+      return numeral;
+    }
     return numeral;
   }
   bool grouped = false;

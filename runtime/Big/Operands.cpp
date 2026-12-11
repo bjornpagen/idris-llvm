@@ -53,15 +53,14 @@ Made::Made(size_t room) {
 // The small range holds a magnitude of one limb up to its bound on its
 // sign's side: 2^62 - 1 above zero, 2^62 below it.
 idris_rt_big Made::finish(mp_size_t size) {
-  mp_size_t count = size < 0 ? -size : size;
+  bool neg = size < 0;
+  mp_size_t count = neg ? -size : size;
   if (count <= 1) {
     mp_limb_t magnitude = count == 0 ? 0 : limbs()[0];
-    uint64_t most = size < 0 ? 0 - static_cast<uint64_t>(IDRIS_RT_SMALL_MIN)
-                             : static_cast<uint64_t>(IDRIS_RT_SMALL_MAX);
+    uint64_t most = static_cast<uint64_t>(IDRIS_RT_SMALL_MAX) + static_cast<uint64_t>(neg);
     if (magnitude <= most) {
       rt::alloc::freeCell(cell);
-      return idris_rt_small_word(size < 0 ? static_cast<int64_t>(0 - magnitude)
-                                          : static_cast<int64_t>(magnitude));
+      return smallWord(static_cast<int64_t>(neg ? 0 - magnitude : magnitude));
     }
   }
   cell->size = static_cast<int64_t>(size);
@@ -74,7 +73,7 @@ idris_rt_big Result::finish() {
   if (mpz_fits_slong_p(&value) && fits(mpz_get_si(&value))) {
     int64_t v = mpz_get_si(&value);
     mpz_clear(&value);
-    return idris_rt_small_word(v);
+    return smallWord(v);
   }
   size_t count = mpz_size(&value);
   idris_rt_bignum *b = newBignum(count);

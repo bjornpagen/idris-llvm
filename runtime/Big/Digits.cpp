@@ -132,7 +132,7 @@ extern "C" idris_rt_big idris_rt_big_from_str(const idris_rt_str *s) {
   const char *p = idris_rt_str_bytes(s);
   rt::numerals::Numeral numeral = rt::numerals::readNumeral(p, s->bytes);
   if (numeral.kind != rt::numerals::Numeral::Integer)
-    return idris_rt_small_word(0);
+    return smallWord(0);
   if (numeral.fits == rt::numerals::Fits::Word)
     return numeral.sign == rt::numerals::Sign::Plus ? idris_rt_big_from_int_u(numeral.magnitude)
                                                     : negativeOf(numeral.magnitude);

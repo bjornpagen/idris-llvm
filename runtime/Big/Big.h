@@ -31,6 +31,14 @@ namespace rt::big {
 inline constexpr double smallBound = 0x1p62;
 static_assert(smallBound == -static_cast<double>(IDRIS_RT_SMALL_MIN));
 
+// A small value's tagged word, 2v + 1, for a v in the small range. Defined
+// inline here so every runtime/Big unit folds constants and emits the shift
+// and tag directly without a cross-unit call; idris_rt_small_word (Words.cpp)
+// is the C ABI entry over this same definition.
+inline constexpr idris_rt_big smallWord(int64_t value) {
+  return static_cast<idris_rt_big>((static_cast<uint64_t>(value) << 1) | 1);
+}
+
 // Both small, in one test of the two words' tag bits.
 inline bool bothSmall(idris_rt_big a, idris_rt_big b) { return idris_rt_word_is_small(a & b); }
 inline bool fits(int64_t v) { return v >= IDRIS_RT_SMALL_MIN && v <= IDRIS_RT_SMALL_MAX; }
@@ -43,18 +51,30 @@ inline const mp_limb_t *limbsOf(const idris_rt_bignum *b) {
   return reinterpret_cast<const mp_limb_t *>(b + 1);
 }
 
-// A large big is never 0, which is small: its size's sign is its own.
+// A large big is never 0, which is small: its size's sign bit alone fixes
+// -1 or 1, with low bit 1 so inlined equality tests against smalls know the
+// sign is never 0 without loading the cell.
+inline int32_t signOfLarge(idris_rt_big a) { return static_cast<int32_t>(bignum(a)->size >> 63) | 1; }
+
+// The sign of any big: -1, 0 or 1. Small words preserve order, so comparing
+// against smallWord(0) avoids shifting.
 inline int32_t signOf(idris_rt_big a) {
   if (idris_rt_word_is_small(a))
-    return idris_rt_small_value(a) < 0 ? -1 : idris_rt_small_value(a) > 0 ? 1 : 0;
-  return bignum(a)->size < 0 ? -1 : 1;
+    return static_cast<int32_t>(a > smallWord(0)) - static_cast<int32_t>(a < smallWord(0));
+  return signOfLarge(a);
+}
+
+// One more owned reference to a big already known to be large.
+inline idris_rt_big ownedLarge(idris_rt_big a) {
+  rt::rc::incCell(bignum(a));
+  return a;
 }
 
 // A reference to `a` itself that the caller owns: a small big is its word,
 // and a large one gets one more reference.
 inline idris_rt_big owned(idris_rt_big a) {
   if (!idris_rt_word_is_small(a))
-    rt::rc::incCell(bignum(a));
+    return ownedLarge(a);
   return a;
 }
 
@@ -84,7 +104,7 @@ struct Operand {
     }
     int64_t v = idris_rt_small_value(a);
     limb = v < 0 ? 0 - static_cast<uint64_t>(v) : static_cast<uint64_t>(v);
-    view = __mpz_struct{0, v < 0 ? -1 : v > 0 ? 1 : 0, &limb};
+    view = __mpz_struct{0, static_cast<int>(v > 0) - static_cast<int>(v < 0), &limb};
   }
   Operand(const Operand &) = delete;
   Operand &operator=(const Operand &) = delete;
@@ -148,7 +168,9 @@ private:
 // cell with no GMP temporary, signed or unsigned (Operands.cpp).
 idris_rt_big largeOfInt64(int64_t v);
 inline idris_rt_big ofInt64(int64_t v) {
-  return fits(v) ? idris_rt_small_word(v) : largeOfInt64(v);
+  if (fits(v)) [[likely]]
+    return smallWord(v);
+  return largeOfInt64(v);
 }
 
 // The ops of bigs whose small case is a word op are split in two, each op
@@ -190,18 +212,19 @@ idris_rt_big fromNegativeLarge(uint64_t magnitude);
 inline idris_rt_big negativeOf(uint64_t magnitude) {
   constexpr uint64_t smallest = 0 - static_cast<uint64_t>(IDRIS_RT_SMALL_MIN);
   if (magnitude <= smallest) [[likely]]
-    return idris_rt_small_word(static_cast<int64_t>(0 - magnitude));
+    return smallWord(static_cast<int64_t>(0 - magnitude));
   return fromNegativeLarge(magnitude);
 }
 
 // A signed one-limb magnitude in its one canonical representation: a small
 // word when it fits, else a fresh one-limb cell (no allocation for smalls).
+// The negative bound exceeds IDRIS_RT_SMALL_MAX by 1, so one range check
+// covers both signs without branching on `negative` on the fast path.
 inline idris_rt_big ofLimb(mp_limb_t magnitude, bool negative) {
-  if (negative)
-    return negativeOf(magnitude);
-  if (magnitude <= static_cast<uint64_t>(IDRIS_RT_SMALL_MAX)) [[likely]]
-    return idris_rt_small_word(static_cast<int64_t>(magnitude));
-  return fromUnsignedLarge(magnitude);
+  uint64_t most = static_cast<uint64_t>(IDRIS_RT_SMALL_MAX) + static_cast<uint64_t>(negative);
+  if (magnitude <= most) [[likely]]
+    return smallWord(static_cast<int64_t>(negative ? 0 - magnitude : magnitude));
+  return negative ? fromNegativeLarge(magnitude) : fromUnsignedLarge(magnitude);
 }
 
 // The most limbs GMP holds in one integer, whose count is an int. GMP asks

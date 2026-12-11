@@ -34,10 +34,10 @@ using namespace rt::big;
 // this is inlined, with no load. Always inlined (Big/Big.h).
 extern "C" [[gnu::always_inline]] int32_t idris_rt_big_cmp(idris_rt_big a, idris_rt_big b) {
   if (bothSmall(a, b)) [[likely]]
-    return a < b ? -1 : a > b ? 1 : 0;
+    return static_cast<int32_t>(a > b) - static_cast<int32_t>(a < b);
   if (idris_rt_word_is_small(a))
-    return -signOf(b);
+    return -signOfLarge(b);
   if (idris_rt_word_is_small(b))
-    return signOf(a);
+    return signOfLarge(a);
   return cmpLarge(a, b);
 }
