@@ -1,34 +1,30 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Pure, total, proof-carrying scoped UOp rewrite pass:
-|||   - Algebraic & constant simplification (`UOp.Pass.RewritePure`)
-|||   - Typed `BuiltinSym` constant folding (zero string comparisons)
-|||   - Scoped forward CSE with memory-barrier heap-read eviction
-|||   - Miné DBM Zone guard elimination & branch-condition refinement (`UOp.Pass.Zone`)
-|||   - Constant `OpSwitch` folding, `OpStrConcat` flattening, constructor eta
-|||   - Effect-gated reachability DCE & dense node/region compaction (`UOp.Pass.Dce`)
-|||   - Cold-branch `OpCon` sinking to LCA `SwitchArm`/`Join` (`sinkConToUses`)
+||| Scoped UOp rewrite pass backed by `Linear.ST` (`STNatMap`, `STBitSet`,
+||| `STVec`, and flat `48x48` `STDbm` with O(1) snapshot/rollback):
+||| algebraic/constant folding, scoped CSE with memory-barrier eviction,
+||| Miné DBM guard elimination, constant switch folding, string-concat
+||| flattening, constructor eta, reachability DCE, and cold-branch `OpCon` sinking.
 module UOp.Pass.Rewrite
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.SortedMap
-import Data.SortedSet
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
-import UOp.Module
+import UOp.Wire
 import UOp.Op
-import UOp.Props
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
+import UOp.Pass.STTables
 import public UOp.Pass.Zone
 import public UOp.Pass.RewritePure
 import public UOp.Pass.Dce
 
+%hide Prelude.(>>)
 %default total
 
 -- Rewrite statistics
@@ -36,814 +32,402 @@ import public UOp.Pass.Dce
 public export
 record RewriteStats where
   constructor MkRewriteStats
-  folded           : Nat
-  csed             : Nat
-  guardsEliminated : Nat
-  switchesFolded   : Nat
-  dced             : Nat
+  folded, csed, guardsEliminated, switchesFolded, dced : Nat
 
 public export
 Eq RewriteStats where
-  a == b = a.folded == b.folded
-        && a.csed == b.csed
-        && a.guardsEliminated == b.guardsEliminated
-        && a.switchesFolded == b.switchesFolded
-        && a.dced == b.dced
+  a == b = a.folded == b.folded && a.csed == b.csed && a.guardsEliminated == b.guardsEliminated
+        && a.switchesFolded == b.switchesFolded && a.dced == b.dced
 
 public export
 Show RewriteStats where
-  show s = "RewriteStats{folded=" ++ show s.folded
-        ++ ", csed=" ++ show s.csed
-        ++ ", guards=" ++ show s.guardsEliminated
-        ++ ", switches=" ++ show s.switchesFolded
+  show s = "RewriteStats{folded=" ++ show s.folded ++ ", csed=" ++ show s.csed
+        ++ ", guards=" ++ show s.guardsEliminated ++ ", switches=" ++ show s.switchesFolded
         ++ ", dced=" ++ show s.dced ++ "}"
 
-public export
-zeroRewriteStats : RewriteStats
-zeroRewriteStats = MkRewriteStats 0 0 0 0 0
+public export zeroRewriteStats : RewriteStats; zeroRewriteStats = MkRewriteStats 0 0 0 0 0
 
 public export
 addRewriteStats : RewriteStats -> RewriteStats -> RewriteStats
 addRewriteStats a b = MkRewriteStats
-  (a.folded + b.folded)
-  (a.csed + b.csed)
-  (a.guardsEliminated + b.guardsEliminated)
-  (a.switchesFolded + b.switchesFolded)
-  (a.dced + b.dced)
+  (a.folded + b.folded) (a.csed + b.csed) (a.guardsEliminated + b.guardsEliminated)
+  (a.switchesFolded + b.switchesFolded) (a.dced + b.dced)
 
--- Indexed rewriter state (O(log N) node/region/alias/done lookups & updates)
+-- Mutable `Linear.ST` rewriter state & dense helpers
 
-maxNodeId : List UOpNode -> Nat
-maxNodeId [] = 0
-maxNodeId (n :: ns) = max (S n.nodeId) (maxNodeId ns)
+record RwST (0 s : Type) where
+  constructor MkRwST
+  tenv : TypeEnv; nodes : STNatMap s UOpNode; rgns : STNatMap s RegionNode
+  rgnCap : Nat; nextId : STRef s UOpId; aliases : STNatMap s UOpId
+  resetTargets : STBitSet s; pureDone : STNatMap s ()
+  foldedRef, csedRef, guardsRef, switchesRef : STRef s Nat
 
-lookupCtorArity : TypeEnv -> Nat -> Nat -> Maybe Nat
-lookupCtorArity tenv sid cid =
-  case lookupCtorFields tenv sid cid of
-    Nothing => Nothing
-    Just fs => Just (length fs)
+mapListST : (a -> ST s b) -> List a -> ST s (List b)
+mapListST _ [] = pure []
+mapListST f xs = do
+  acc <- newSTRef (the (List b) [])
+  forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
+  map reverse (readSTRef acc)
 
-record RwState where
-  constructor MkRwState
-  tenv         : TypeEnv
-  fnName       : String
-  fnParams     : List (Ty, OwnershipMode)
-  fnRetTy      : Ty
-  fnRoot       : RegionId
-  nodeMap      : SortedMap UOpId UOpNode
-  rgnMap       : SortedMap RegionId RegionNode
-  rgnCount     : Nat
-  nextId       : UOpId
-  aliases      : SortedMap UOpId UOpId
-  resetTargets : SortedSet UOpId
-  pureDone     : SortedSet UOpId
-  stats        : RewriteStats
+resolveSt : RwST s -> UOpId -> ST s UOpId
+resolveSt st u = do n <- readSTRef st.nextId; resolveAliasST (S n) st.aliases u
 
-initRwState : TypeEnv -> FnGraph -> RwState
-initRwState tenv fg =
-  let nMap = foldl (\m, nd => insert nd.nodeId nd m) (the (SortedMap UOpId UOpNode) empty) fg.nodes
-      rMap = foldl (\m, rn => insert rn.rgnId rn m) (the (SortedMap RegionId RegionNode) empty) fg.regions
-      rts  = foldl collectReset (the (SortedSet UOpId) empty) fg.nodes
-  in MkRwState tenv fg.fnName fg.params fg.retTy fg.root nMap rMap (length fg.regions)
-       (maxNodeId fg.nodes) empty rts empty zeroRewriteStats
-  where
-    collectReset : SortedSet UOpId -> UOpNode -> SortedSet UOpId
-    collectReset acc nd =
-      case (nd.op, nd.src) of
-        (OpReset, x :: _) => insert x acc
-        _                 => acc
+setAliasSt : RwST s -> UOpId -> UOpId -> ST s ()
+setAliasSt st from to = whenST (from /= to) (insertNatMap st.aliases from to)
 
-getNodeSt : RwState -> UOpId -> Maybe UOpNode
-getNodeSt st u = lookup u st.nodeMap
+allocConstSt : RwST s -> RegionId -> Ty -> ConstVal -> ST s UOpId
+allocConstSt st home ty cv = do
+  cid <- readSTRef st.nextId; writeSTRef st.nextId (S cid)
+  insertNatMap st.nodes cid (MkUOpNode cid OpConst 0 ty home [] (ArgConst cv))
+  pure cid
 
-putNodeSt : UOpNode -> RwState -> RwState
-putNodeSt nd st = { nodeMap := insert nd.nodeId nd st.nodeMap } st
+recordFactsSt : RwST s -> STDbm s -> UOpId -> ST s ()
+recordFactsSt st dbm u = do pF <- map S (readSTRef st.nextId); recordScalarFactsST pF st.nodes st.aliases u dbm
 
-getRgnSt : RwState -> RegionId -> Maybe RegionNode
-getRgnSt st r = lookup r st.rgnMap
+foldToAliasST : RwST s -> STDbm s -> UOpId -> UOpId -> ST s UOpId
+foldToAliasST st dbm u targetRaw = do
+  target <- resolveSt st targetRaw
+  setAliasSt st u target; insertNatMap st.pureDone u (); modifySTRef st.foldedRef S
+  recordFactsSt st dbm target; pure target
 
-putRgnSt : RegionNode -> RwState -> RwState
-putRgnSt rn st = { rgnMap := insert rn.rgnId rn st.rgnMap } st
+foldToConstST : RwST s -> STDbm s -> RegionId -> UOpId -> Ty -> ConstVal -> ST s UOpId
+foldToConstST st dbm home u ty cv = do
+  cid <- allocConstSt st home ty cv
+  setAliasSt st u cid; insertNatMap st.pureDone u (); insertNatMap st.pureDone cid ()
+  modifySTRef st.foldedRef S; recordFactsSt st dbm cid; pure cid
 
-resolveAliasFuel : Nat -> SortedMap UOpId UOpId -> UOpId -> UOpId
-resolveAliasFuel Z _ u = u
-resolveAliasFuel (S k) als u =
-  case lookup u als of
-    Nothing => u
-    Just v  => if v == u then u else resolveAliasFuel k als v
-
-resolveSt : RwState -> UOpId -> UOpId
-resolveSt st u = resolveAliasFuel (S st.nextId) st.aliases u
-
-setAliasSt : UOpId -> UOpId -> RwState -> RwState
-setAliasSt from to st =
-  if from == to then st else { aliases := insert from to st.aliases } st
-
-markPureDoneSt : UOpId -> RwState -> RwState
-markPureDoneSt u st = { pureDone := insert u st.pureDone } st
-
-allocConstSt : RegionId -> Ty -> ConstVal -> RwState -> (UOpId, RwState)
-allocConstSt home ty cv st =
-  let cid = st.nextId
-      nd  = MkUOpNode cid OpConst 0 ty home [] (ArgConst cv)
-  in (cid, { nodeMap := insert cid nd st.nodeMap, nextId := S cid } st)
-
-bumpFolded : RwState -> RwState
-bumpFolded st = { stats := { folded := S st.stats.folded } st.stats } st
-
-bumpCsed : RwState -> RwState
-bumpCsed st = { stats := { csed := S st.stats.csed } st.stats } st
-
-bumpGuard : RwState -> RwState
-bumpGuard st = { stats := { guardsEliminated := S st.stats.guardsEliminated } st.stats } st
-
-bumpSwitch : RwState -> RwState
-bumpSwitch st = { stats := { switchesFolded := S st.stats.switchesFolded } st.stats } st
-
--- Dominance-safe scope slicing: every layer in `sc` is an ancestor of `curR`
--- up to the nearest isolated boundary, so peeling to `targetHome` is O(depth).
+-- Dominance-safe scope helpers & O(1) depth-2 snapshot for `RewritePure`
 
 dominatingScopesFor : RegionId -> ScopeStack -> ScopeStack
 dominatingScopesFor _ [] = []
-dominatingScopesFor targetHome (l :: ls) =
-  if l.rgnId == targetHome then l :: ls
-  else if l.isolated then []
-  else dominatingScopesFor targetHome ls
+dominatingScopesFor target (l :: ls) =
+  if l.rgnId == target then l :: ls else if l.isolated then [] else dominatingScopesFor target ls
 
-lookupDominatingCse : RegionId -> ScopeStack ->
-                      Op -> Ty -> List UOpId -> ArgPayload -> Maybe UOpId
-lookupDominatingCse targetHome sc o t ss a =
-  lookupCse (dominatingScopesFor targetHome sc) o t ss a
-
-insertCseInLayer : RegionId -> CseEntry -> ScopeStack -> ScopeStack
-insertCseInLayer _ _ [] = []
-insertCseInLayer targetR e (l :: ls) =
-  if l.rgnId == targetR
-    then insertCseLayer e l :: ls
-    else if l.isolated
-           then l :: ls
-           else l :: insertCseInLayer targetR e ls
-
-insertConInLayer : RegionId -> ConInfo -> ScopeStack -> ScopeStack
-insertConInLayer _ _ [] = []
-insertConInLayer targetR ci (l :: ls) =
-  if l.rgnId == targetR
-    then ({ cons := insertOptMap ci.cellId ci l.cons } l) :: ls
-    else if l.isolated
-           then l :: ls
-           else l :: insertConInLayer targetR ci ls
+updateScopeLayer : RegionId -> (ScopeLayer -> ScopeLayer) -> ScopeStack -> ScopeStack
+updateScopeLayer _ _ [] = []
+updateScopeLayer target f (l :: ls) =
+  if l.rgnId == target then f l :: ls
+  else if l.isolated then l :: ls else l :: updateScopeLayer target f ls
 
 isPureExtNode : UOpNode -> Bool
 isPureExtNode nd =
   case (nd.op, nd.arg) of
-    (OpExtCall, ArgExtSym sid nm) =>
-      case resolveBuiltinSym sid nm of
-        Just bs => extCanHashCons (builtinExtSym bs)
-        Nothing => False
+    (OpExtCall, ArgExtSym sid nm) => maybe False (extCanHashCons . builtinExtSym) (resolveBuiltinSym sid nm)
     _ => False
 
-collectConstVals : RwState -> List UOpId -> Maybe (List ConstVal)
-collectConstVals _ [] = Just []
-collectConstVals st (u :: us) =
-  case getNodeSt st u of
-    Just n =>
-      case (n.op, n.arg) of
-        (OpConst, ArgConst cv) =>
-          case collectConstVals st us of
-            Just rest => Just (cv :: rest)
-            Nothing   => Nothing
-        _ => Nothing
-    Nothing => Nothing
+collectConstValsST : RwST s -> List UOpId -> ST s (Maybe (List ConstVal))
+collectConstValsST _ [] = pure (Just [])
+collectConstValsST st (u :: us) = do
+  Just (MkUOpNode _ OpConst _ _ _ _ (ArgConst cv)) <- lookupNatMap st.nodes u | _ => pure Nothing
+  map (map (cv ::)) (collectConstValsST st us)
 
-tryFoldExtCallNode : RwState -> UOpNode -> Maybe ConstVal
-tryFoldExtCallNode st nd =
+tryFoldExtCallST : RwST s -> UOpNode -> ST s (Maybe ConstVal)
+tryFoldExtCallST st nd =
   case nd.arg of
     ArgExtSym extId extNm =>
       case resolveBuiltinSym extId extNm of
-        Nothing => Nothing
-        Just bs =>
-          case collectConstVals st nd.src of
-            Nothing  => Nothing
-            Just cvs => foldBuiltinExtCallWithTy bs nd.ty cvs
-    _ => Nothing
+        Nothing => pure Nothing
+        Just bs => map (>>= foldBuiltinExtCallWithTy bs nd.ty) (collectConstValsST st nd.src)
+    _ => pure Nothing
 
--- Pure DAG topological resolution (bounded by node count, guaranteed total)
+assocGet : List (UOpId, a) -> UOpId -> Maybe a
+assocGet [] _ = Nothing
+assocGet ((k, v) :: rest) u = if k == u then Just v else assocGet rest u
+
+simplifyPureST : RwST s -> ScopeStack -> UOpNode -> ST s SimplifyOutcome
+simplifyPureST st sc nd = do
+  let needSub = nd.op == OpCast || nd.op == OpWhere || (nd.op == OpAlu && case nd.src of [_] => True; _ => False)
+      needSubNode = nd.op == OpCast
+  locN <- newSTRef (the (List (UOpId, UOpNode)) []); locA <- newSTRef (the (List (UOpId, UOpId)) [])
+  forEachST nd.src (\sId => do
+    msn <- lookupNatMap st.nodes sId
+    whenJustST msn (\sn => do
+      modifySTRef locN ((sId, sn) ::)
+      whenST needSub (forEachST sn.src (\t => do
+        rt <- resolveSt st t; modifySTRef locA ((t, rt) ::)
+        whenST needSubNode (do mrn <- lookupNatMap st.nodes rt; whenJustST mrn (\rn => modifySTRef locN ((rt, rn) ::)))))))
+  ns <- readSTRef locN; als <- readSTRef locA
+  pure (trySimplifyPureWith (assocGet ns) (\u => fromMaybe u (assocGet als u)) sc nd)
+
+-- Unified CSE lookup/insertion + pure DAG resolution
+
+cseOrKeepST : RegionId -> UOpNode -> Bool -> ScopeStack -> STDbm s -> RwST s -> ST s (Bool, UOpId, ScopeStack)
+cseOrKeepST layerR nd doFacts sc dbm st =
+  let u = nd.nodeId
+      keepSelf : ScopeStack -> ST s (Bool, UOpId, ScopeStack)
+      keepSelf sc' = do whenST doFacts (recordFactsSt st dbm u); insertNatMap st.pureDone u (); pure (True, u, sc')
+  in ifST (nd.flags /= 0) (keepSelf sc)
+       (case lookupCse (dominatingScopesFor layerR sc) nd.op nd.ty nd.src nd.arg of
+          Just hit =>
+            ifST (hit == u) (keepSelf sc) (do
+              setAliasSt st u hit; insertNatMap st.pureDone u (); modifySTRef st.csedRef S; pure (False, hit, sc))
+          Nothing =>
+            keepSelf (updateScopeLayer layerR (insertCseLayer (MkCseEntry nd.op nd.ty nd.src nd.arg u)) sc))
 
 mutual
-  resolvePureFuel : Nat -> ScopeStack -> ZoneState -> UOpId -> RwState ->
-                    (UOpId, ScopeStack, ZoneState, RwState)
-  resolvePureFuel Z sc z u st = (resolveSt st u, sc, z, st)
-  resolvePureFuel (S fuel) sc z rawU st =
-    let u = resolveSt st rawU
-    in if contains u st.pureDone then (u, sc, z, st)
-       else case getNodeSt st u of
-         Nothing => (u, sc, z, st)
-         Just nd =>
-           if opRole nd.op /= RolePure && not (isPureExtNode nd)
-             then (u, sc, z, st)
-             else
-               let (resolvedSrc, sc1, z1, st1) = resolvePureList fuel sc z nd.src st
-                   nd1 = { src := resolvedSrc } nd
-                   st2 = putNodeSt nd1 st1
-                   domSc = dominatingScopesFor nd1.home sc1
-                   simp = if isPureExtNode nd1
-                            then case tryFoldExtCallNode st2 nd1 of
-                                   Just cv => SimpConst nd1.ty cv
-                                   Nothing => SimpNone
-                            else trySimplifyPureWith (getNodeSt st2) (resolveSt st2) domSc nd1
-               in case simp of
-                    SimpAlias targetRaw =>
-                      let target = resolveSt st2 targetRaw
-                          st3 = bumpFolded (markPureDoneSt u (setAliasSt u target st2))
-                          z2  = recordScalarFactsWith (getNodeSt st3) (resolveSt st3) target z1
-                      in (target, sc1, z2, st3)
-                    SimpConst ty cv =>
-                      let (cid, st3) = allocConstSt nd1.home ty cv st2
-                          st4 = bumpFolded (markPureDoneSt cid (markPureDoneSt u (setAliasSt u cid st3)))
-                          z2  = recordScalarFactsWith (getNodeSt st4) (resolveSt st4) cid z1
-                      in (cid, sc1, z2, st4)
-                    SimpRewriteNode newOp newSrc newArg =>
-                      let (rSrc2, sc2, z2, st3) = resolvePureList fuel sc1 z1 newSrc st2
-                          nd2 = { op := newOp, src := rSrc2, arg := newArg } nd1
-                          st4 = bumpFolded (markPureDoneSt u (putNodeSt nd2 st3))
-                          z3  = recordScalarFactsWith (getNodeSt st4) (resolveSt st4) u z2
-                          sc3 = if nd2.flags == 0
-                                  then insertCseInLayer nd2.home (MkCseEntry nd2.op nd2.ty nd2.src nd2.arg u) sc2
-                                  else sc2
-                      in (u, sc3, z3, st4)
-                    SimpNone =>
-                      if nd1.flags /= 0
-                        then let z2  = recordScalarFactsWith (getNodeSt st2) (resolveSt st2) u z1
-                                 st3 = markPureDoneSt u st2
-                             in (u, sc1, z2, st3)
-                        else case lookupDominatingCse nd1.home sc1 nd1.op nd1.ty nd1.src nd1.arg of
-                               Just hit =>
-                                 if hit == u
-                                   then let z2  = recordScalarFactsWith (getNodeSt st2) (resolveSt st2) u z1
-                                            st3 = markPureDoneSt u st2
-                                        in (u, sc1, z2, st3)
-                                   else let st3 = bumpCsed (markPureDoneSt u (setAliasSt u hit st2))
-                                        in (hit, sc1, z1, st3)
-                               Nothing =>
-                                 let sc2 = insertCseInLayer nd1.home (MkCseEntry nd1.op nd1.ty nd1.src nd1.arg u) sc1
-                                     z2  = recordScalarFactsWith (getNodeSt st2) (resolveSt st2) u z1
-                                     st3 = markPureDoneSt u st2
-                                 in (u, sc2, z2, st3)
+  resolvePureST : Nat -> ScopeStack -> STDbm s -> UOpId -> RwST s -> ST s (UOpId, ScopeStack)
+  resolvePureST Z sc _ u st = do ru <- resolveSt st u; pure (ru, sc)
+  resolvePureST (S fuel) sc dbm rawU st = do
+    u <- resolveSt st rawU
+    done <- containsNatMap st.pureDone u
+    ifST done
+      (do ms <- lookupVarDbm dbm u; whenST (isNothing ms) (recordFactsSt st dbm u); pure (u, sc))
+      (do Just nd <- lookupNatMap st.nodes u | Nothing => pure (u, sc)
+          ifST (opRole nd.op /= RolePure && not (isPureExtNode nd)) (pure (u, sc)) (do
+            (rSrc, sc1) <- resolvePureListST fuel sc dbm nd.src st
+            let nd1 = { src := rSrc } nd; domSc = dominatingScopesFor nd1.home sc1
+            insertNatMap st.nodes u nd1
+            simp <- ifST (isPureExtNode nd1)
+                      (map (maybe SimpNone (SimpConst nd1.ty)) (tryFoldExtCallST st nd1))
+                      (simplifyPureST st domSc nd1)
+            case simp of
+              SimpAlias targetRaw => do target <- foldToAliasST st dbm u targetRaw; pure (target, sc1)
+              SimpConst ty cv     => do cid <- foldToConstST st dbm nd1.home u ty cv; pure (cid, sc1)
+              SimpRewriteNode newOp newSrc newArg => do
+                (rSrc2, sc2) <- resolvePureListST fuel sc1 dbm newSrc st
+                let nd2 = { op := newOp, src := rSrc2, arg := newArg } nd1
+                insertNatMap st.nodes u nd2; insertNatMap st.pureDone u (); modifySTRef st.foldedRef S
+                recordFactsSt st dbm u
+                let sc3 = if nd2.flags == 0
+                            then updateScopeLayer nd2.home (insertCseLayer (MkCseEntry nd2.op nd2.ty nd2.src nd2.arg u)) sc2
+                            else sc2
+                pure (u, sc3)
+              SimpNone => do (_, resId, sc2) <- cseOrKeepST nd1.home nd1 True sc1 dbm st; pure (resId, sc2)))
 
-  resolvePureList : Nat -> ScopeStack -> ZoneState -> List UOpId -> RwState ->
-                    (List UOpId, ScopeStack, ZoneState, RwState)
-  resolvePureList _ sc z [] st = ([], sc, z, st)
-  resolvePureList fuel sc z (u :: us) st =
-    let (u1, sc1, z1, st1)   = resolvePureFuel fuel sc z u st
-        (us1, sc2, z2, st2)  = resolvePureList fuel sc1 z1 us st1
-    in (u1 :: us1, sc2, z2, st2)
+  resolvePureListST : Nat -> ScopeStack -> STDbm s -> List UOpId -> RwST s -> ST s (List UOpId, ScopeStack)
+  resolvePureListST _ sc _ [] _ = pure ([], sc)
+  resolvePureListST fuel sc dbm (u :: us) st = do
+    (u1, sc1) <- resolvePureST fuel sc dbm u st; (us1, sc2) <- resolvePureListST fuel sc1 dbm us st
+    pure (u1 :: us1, sc2)
 
--- OpStrConcat flattening & adjacent constant-string merging
+-- OpStrConcat flattening, constructor eta, and switch folding helpers
 
-flattenStrArgs : RwState -> List UOpId -> List UOpId
-flattenStrArgs _ [] = []
-flattenStrArgs st (u :: us) =
-  let rest = flattenStrArgs st us
-  in case getNodeSt st u of
-       Just nd =>
-         case (nd.op, nd.arg) of
-           (OpConst, ArgConst (CStr "")) => rest
-           (OpStrConcat, _)              => nd.src ++ rest
-           _                             => u :: rest
-       Nothing => u :: rest
+flattenAndMergeStrsST : RwST s -> RegionId -> List UOpId -> ST s (List UOpId)
+flattenAndMergeStrsST st home us = do
+  flat <- newSTVec (length us)
+  forEachST us (\u => do
+    mnd <- lookupNatMap st.nodes u
+    case mnd of
+      Just (MkUOpNode _ OpConst _ _ _ _ (ArgConst (CStr ""))) => pure ()
+      Just (MkUOpNode _ OpStrConcat _ _ _ ss _) => forEachST ss (\x => do _ <- pushSTVec flat x; pure ())
+      _ => do _ <- pushSTVec flat u; pure ())
+  fList <- toListSTVec flat; out <- newSTVec (length fList)
+  accRef <- newSTRef (the (Maybe (UOpId, String)) Nothing)
+  forEachST fList (\u => do
+    mnd <- lookupNatMap st.nodes u
+    case mnd of
+      Just (MkUOpNode _ OpConst _ _ _ _ (ArgConst (CStr s))) => do
+        cur <- readSTRef accRef
+        case cur of
+          Nothing => writeSTRef accRef (Just (u, s))
+          Just (_, sPrev) => do cid <- allocConstSt st home TStr (CStr (sPrev ++ s)); writeSTRef accRef (Just (cid, sPrev ++ s))
+      _ => do
+        cur <- readSTRef accRef; whenJustST cur (\(uid, _) => do _ <- pushSTVec out uid; writeSTRef accRef Nothing)
+        _ <- pushSTVec out u; pure ())
+  cur <- readSTRef accRef; whenJustST cur (\(uid, _) => do _ <- pushSTVec out uid; pure ())
+  toListSTVec out
 
-mergeAdjStrs : RegionId -> List UOpId -> RwState -> (List UOpId, RwState)
-mergeAdjStrs home us st = go us Nothing st
+checkConEtaST : RwST s -> UOpNode -> ST s (Maybe UOpId)
+checkConEtaST st nd = do
+  let ArgCon sid cid 0 = nd.arg | _ => pure Nothing
+  isRst <- testBitST st.resetTargets nd.nodeId
+  ifST (nd.flags /= 0 || isRst) (pure Nothing) (do
+    let Just fs = lookupCtorFields st.tenv sid cid | Nothing => pure Nothing
+    ifST (null fs || length nd.src /= length fs) (pure Nothing) (do
+      Just base <- matchFields sid cid 0 Nothing nd.src | Nothing => pure Nothing
+      Just bnd <- lookupNatMap st.nodes base | Nothing => pure Nothing
+      let holed = case (bnd.op, bnd.arg) of (OpCon, ArgCon _ _ bm) => bm /= 0; _ => False
+      pure (if bnd.ty == nd.ty && not holed then Just base else Nothing)))
   where
-    flush : Maybe (UOpId, String) -> RwState -> (List UOpId, RwState)
-    flush Nothing st0 = ([], st0)
-    flush (Just (uid, _)) st0 = ([uid], st0)
+    matchFields : Nat -> Nat -> Nat -> Maybe UOpId -> List UOpId -> ST s (Maybe UOpId)
+    matchFields _ _ _ base [] = pure base
+    matchFields sid cid idx base (f :: fs) = do
+      rf <- resolveSt st f
+      Just (MkUOpNode _ OpField _ _ _ [cellRaw] (ArgField fsid fcid fidx)) <- lookupNatMap st.nodes rf | _ => pure Nothing
+      ifST (fsid /= sid || fcid /= cid || fidx /= idx) (pure Nothing) (do
+        cell <- resolveSt st cellRaw
+        case base of
+          Nothing => do rC <- testBitST st.resetTargets cell
+                        ifST rC (pure Nothing) (matchFields sid cid (S idx) (Just cell) fs)
+          Just b  => ifST (b == cell) (matchFields sid cid (S idx) (Just b) fs) (pure Nothing))
 
-    go : List UOpId -> Maybe (UOpId, String) -> RwState -> (List UOpId, RwState)
-    go [] acc st0 = flush acc st0
-    go (u :: rest) acc st0 =
-      case getNodeSt st0 u of
-        Just nd =>
-          case (nd.op, nd.arg) of
-            (OpConst, ArgConst (CStr s)) =>
-              case acc of
-                Nothing => go rest (Just (u, s)) st0
-                Just (_, sPrev) =>
-                  let sMerged = sPrev ++ s
-                      (cid, st1) = allocConstSt home TStr (CStr sMerged) st0
-                  in go rest (Just (cid, sMerged)) st1
-            _ =>
-              let (pre, st1) = flush acc st0
-                  (tailRes, st2) = go rest Nothing st1
-              in (pre ++ (u :: tailRes), st2)
-        Nothing =>
-          let (pre, st1) = flush acc st0
-              (tailRes, st2) = go rest Nothing st1
-          in (pre ++ (u :: tailRes), st2)
-
--- Constructor eta: `Con(sid, cid, hmask=0, [Field(sid,cid,0,x), ..., Field(sid,cid,k-1,x)]) => x`
-
-checkConEta : RwState -> UOpNode -> Maybe UOpId
-checkConEta st nd =
-  case nd.arg of
-    ArgCon sid cid hmask =>
-      if hmask /= 0 || nd.flags /= 0 || contains nd.nodeId st.resetTargets then Nothing
-      else case lookupCtorArity st.tenv sid cid of
-        Nothing => Nothing
-        Just ar =>
-          if ar == 0 || length nd.src /= ar then Nothing
-          else case matchFields sid cid 0 Nothing nd.src of
-                 Nothing   => Nothing
-                 Just base =>
-                   case getNodeSt st base of
-                     Nothing => Nothing
-                     Just bnd =>
-                       let holedCon = case (bnd.op, bnd.arg) of
-                                        (OpCon, ArgCon _ _ bm) => bm /= 0
-                                        _                      => False
-                       in if bnd.ty == nd.ty && not holedCon then Just base else Nothing
-    _ => Nothing
-  where
-    matchFields : Nat -> Nat -> Nat -> Maybe UOpId -> List UOpId -> Maybe UOpId
-    matchFields _ _ _ base [] = base
-    matchFields sid cid idx base (f :: fs) =
-      case getNodeSt st (resolveSt st f) of
-        Just fnd =>
-          case (fnd.op, fnd.arg, fnd.src) of
-            (OpField, ArgField fsid fcid fidx, [cellRaw]) =>
-              let cell = resolveSt st cellRaw
-              in if fsid == sid && fcid == cid && fidx == idx
-                   then case base of
-                          Nothing =>
-                            if contains cell st.resetTargets then Nothing
-                            else matchFields sid cid (S idx) (Just cell) fs
-                          Just b =>
-                            if b == cell then matchFields sid cid (S idx) (Just b) fs else Nothing
-                   else Nothing
-            _ => Nothing
-        Nothing => Nothing
-
--- Constant switch scrutinee key extraction (exact match with `UOp.Eval`)
-
-switchConstKey : RwState -> UOpId -> Maybe Integer
-switchConstKey st u =
-  case getNodeSt st u of
-    Just nd =>
-      case (nd.op, nd.arg) of
-        (OpConst, ArgConst (CBits w s raw)) => Just (interpBits w s raw)
-        (OpConst, ArgConst (CBool b))       => Just (if b then 1 else 0)
-        (OpConst, ArgConst (CChar c))       => Just (cast (ord c))
-        _ => Nothing
-    Nothing => Nothing
+switchConstKeyST : RwST s -> UOpId -> ST s (Maybe Integer)
+switchConstKeyST st u = do
+  mnd <- lookupNatMap st.nodes u
+  pure (case mnd of
+    Just (MkUOpNode _ OpConst _ _ _ _ (ArgConst (CBits w s raw))) => Just (interpBits w s raw)
+    Just (MkUOpNode _ OpConst _ _ _ _ (ArgConst (CBool b)))       => Just (if b then 1 else 0)
+    Just (MkUOpNode _ OpConst _ _ _ _ (ArgConst (CChar c)))       => Just (cast (ord c))
+    _ => Nothing)
 
 lookupSwitchTarget : Integer -> List (Integer, RegionId) -> RegionId -> RegionId
 lookupSwitchTarget _ [] defR = defR
-lookupSwitchTarget k ((ak, ar) :: rest) defR =
-  if k == ak then ar else lookupSwitchTarget k rest defR
+lookupSwitchTarget k ((ak, ar) :: rest) defR = if k == ak then ar else lookupSwitchTarget k rest defR
 
--- Re-home nodes & reparent child regions when folding a constant `OpSwitch` arm into `curR`
-
-rehomeArmInto : RegionId -> RegionId -> RwState -> RwState
-rehomeArmInto armR curR st =
-  let nodes' = map (\n => if n.home == armR then { home := curR } n else n) st.nodeMap
-      rgns'  = map (\r => if r.parent == Just armR then { parent := Just curR } r else r) st.rgnMap
-  in { nodeMap := nodes', rgnMap := rgns' } st
-
--- Child region worklist extraction for statement ops
+rehomeArmIntoST : RegionId -> RegionId -> RwST s -> ST s ()
+rehomeArmIntoST armR curR st = do
+  nLim <- readSTRef st.nextId
+  forRangeST 0 nLim (\uid => do
+    mnd <- lookupNatMap st.nodes uid; whenJustST mnd (\nd => whenST (nd.home == armR) (insertNatMap st.nodes uid ({ home := curR } nd))))
+  forRangeST 0 st.rgnCap (\rid => do
+    mrn <- lookupNatMap st.rgns rid; whenJustST mrn (\rn => whenST (rn.parent == Just armR) (insertNatMap st.rgns rid ({ parent := Just curR } rn))))
 
 stmtChildRegions : UOpNode -> List (RegionId, Bool)
 stmtChildRegions nd =
   case (nd.op, nd.arg) of
-    (OpJoin,        ArgRegion r)       => [(r, False)]
-    (OpLoop,        ArgRegion r)       => [(r, False)]
-    (OpLambda,      ArgLambda _ r)     => [(r, True)]
-    (OpMemoDelay,   ArgMemoDelay _ r)  => [(r, True)]
-    (OpArrayBuild,  ArgArrayBuild _ r) => [(r, False)]
-    (OpRange,       ArgRange _ r)      => [(r, False)]
-    (OpReduce,      ArgReduce _ r)     => [(r, False)]
-    (OpArrayUpdate, ArgArrayUpdate r)  => [(r, True)]
+    (OpJoin, ArgRegion r) => [(r, False)]; (OpLoop, ArgRegion r) => [(r, False)]
+    (OpLambda, ArgLambda _ r) => [(r, True)]; (OpMemoDelay, ArgMemoDelay _ r) => [(r, True)]
+    (OpArrayBuild, ArgArrayBuild _ r) => [(r, False)]; (OpRange, ArgRange _ r) => [(r, False)]
+    (OpReduce, ArgReduce _ r) => [(r, False)]; (OpArrayUpdate, ArgArrayUpdate r) => [(r, True)]
     _ => []
 
-isBoolNode : RwState -> UOpId -> Bool
-isBoolNode st u =
-  case getNodeSt st u of
-    Just nd => nd.ty == TBool
-    Nothing => False
+finalizeRgnST : RegionId -> List UOpId -> UOpId -> RwST s -> ST s ()
+finalizeRgnST rid kRev tId st = do
+  mrn <- lookupNatMap st.rgns rid
+  whenJustST mrn (\rn => insertNatMap st.rgns rid ({ stmts := reverse kRev, term := tId } rn))
 
--- Scoped forward region walk (structurally bounded by region count, 100% total)
+-- Scoped forward region walk with O(1) `STDbm` scope rollback
 
 mutual
-  rewriteStmt : Nat -> RegionId -> UOpId -> ScopeStack -> ZoneState -> RwState ->
-                (Maybe UOpId, ScopeStack, ZoneState, RwState)
-  rewriteStmt rgnFuel curR sid sc z st =
-    case getNodeSt st sid of
-      Nothing => (Nothing, sc, z, st)
-      Just nd =>
-        let pFuel = S st.nextId
-            (rSrc, sc1, z1, st1) = resolvePureList pFuel sc z nd.src st
-            nd1 = { src := rSrc } nd
-            st2 = putNodeSt nd1 st1
-        in case nd1.op of
-             -- Heap-read anchored pure ops: algebraic fold + barrier-safe CSE
-             OpField      => rewriteHeapRead curR sid nd1 sc1 z1 st2
-             OpTag        => rewriteHeapRead curR sid nd1 sc1 z1 st2
-             OpArrayIndex => rewriteHeapRead curR sid nd1 sc1 z1 st2
+  rewriteHeapReadST : RegionId -> UOpId -> UOpNode -> ScopeStack -> STDbm s -> RwST s -> ST s (Maybe UOpId, ScopeStack)
+  rewriteHeapReadST curR sid nd sc dbm st = do
+    simp <- simplifyPureST st sc nd
+    case simp of
+      SimpAlias targetRaw => do _ <- foldToAliasST st dbm sid targetRaw; pure (Nothing, sc)
+      SimpConst ty cv     => do _ <- foldToConstST st dbm curR sid ty cv; pure (Nothing, sc)
+      _ => do (kept, _, sc1) <- cseOrKeepST curR nd True sc dbm st; pure (if kept then Just sid else Nothing, sc1)
 
-             -- Miné DBM Zone guard elimination & fact recording
-             OpGuard =>
-               case (nd1.arg, nd1.src) of
-                 (ArgGuard _ _ _, v :: _) =>
-                   if checkGuardRedundantWith (getNodeSt st2) (resolveSt st2) nd1 z1
-                     then let st3 = bumpGuard (setAliasSt sid v st2)
-                          in (Nothing, sc1, z1, st3)
-                     else let z2 = recordGuardFacts nd1 z1
-                          in (Just sid, sc1, z2, st2)
-                 _ => (Just sid, sc1, z1, st2)
+  rewriteStmtST : Nat -> RegionId -> UOpId -> ScopeStack -> STDbm s -> RwST s -> ST s (Maybe UOpId, ScopeStack)
+  rewriteStmtST rgnFuel curR sid sc dbm st = do
+    Just nd <- lookupNatMap st.nodes sid | Nothing => pure (Nothing, sc)
+    pFuel <- map S (readSTRef st.nextId)
+    (rSrc, sc1) <- resolvePureListST pFuel sc dbm nd.src st
+    let nd1 = { src := rSrc } nd
+    insertNatMap st.nodes sid nd1
+    case nd1.op of
+      OpField => rewriteHeapReadST curR sid nd1 sc1 dbm st
+      OpTag => rewriteHeapReadST curR sid nd1 sc1 dbm st
+      OpArrayIndex => rewriteHeapReadST curR sid nd1 sc1 dbm st
+      OpGuard =>
+        case (nd1.arg, nd1.src) of
+          (ArgGuard _ _ _, v :: _) => do
+            red <- checkGuardRedundantST pFuel st.nodes st.aliases nd1 dbm
+            ifST red (do setAliasSt st sid v; modifySTRef st.guardsRef S; pure (Nothing, sc1))
+                     (do recordGuardFactsST nd1 dbm; pure (Just sid, sc1))
+          _ => pure (Just sid, sc1)
+      OpStrConcat => do
+        flat1 <- flattenAndMergeStrsST st curR nd1.src
+        case flat1 of
+          []       => do cid <- allocConstSt st curR TStr (CStr ""); setAliasSt st sid cid; modifySTRef st.foldedRef S; pure (Nothing, sc1)
+          [single] => do setAliasSt st sid single; modifySTRef st.foldedRef S; pure (Nothing, sc1)
+          _ => ifST (flat1 == nd1.src) (pure (Just sid, sc1))
+                 (do insertNatMap st.nodes sid ({ src := flat1 } nd1); modifySTRef st.foldedRef S; pure (Just sid, sc1))
+      OpExtCall => do
+        mcv <- tryFoldExtCallST st nd1
+        case mcv of
+          Just cv => do _ <- foldToConstST st dbm curR sid nd1.ty cv; pure (Nothing, sc1)
+          Nothing =>
+            ifST (isPureExtNode nd1 && nd1.flags == 0)
+              (do (kept, _, sc2) <- cseOrKeepST curR nd1 False sc1 dbm st; pure (if kept then Just sid else Nothing, sc2))
+              (pure (Just sid, if nodeIsMemoryBarrier nd1 then barrierHeapReads sc1 else sc1))
+      OpCon => do
+        mEta <- checkConEtaST st nd1
+        case mEta of
+          Just base => do setAliasSt st sid base; modifySTRef st.foldedRef S; pure (Nothing, sc1)
+          Nothing => do
+            isRst <- testBitST st.resetTargets sid
+            let sc2 = if isRst then sc1
+                      else case nd1.arg of
+                        ArgCon sId cId hm => updateScopeLayer curR (\l => { cons := insertOptMap sid (MkConInfo sid sId cId hm nd1.src) l.cons } l) sc1
+                        _ => sc1
+            pure (Just sid, sc2)
+      _ => do
+        forEachST (stmtChildRegions nd1) (\(childR, isIso) =>
+          withChildRegionZoneST isIso dbm (\cDbm =>
+            rewriteRegionST rgnFuel childR (if isIso then [] else barrierHeapReads sc1) cDbm st))
+        recordFactsSt st dbm sid
+        pure (Just sid, if nodeIsMemoryBarrier nd1 then barrierHeapReads sc1 else sc1)
 
-             -- String concatenation flattening & constant literal merging
-             OpStrConcat =>
-               let flat0 = flattenStrArgs st2 nd1.src
-                   (flat1, st3) = mergeAdjStrs curR flat0 st2
-               in case flat1 of
-                    [] =>
-                      let (cid, st4) = allocConstSt curR TStr (CStr "") st3
-                          st5 = bumpFolded (setAliasSt sid cid st4)
-                      in (Nothing, sc1, z1, st5)
-                    [single] =>
-                      let st4 = bumpFolded (setAliasSt sid single st3)
-                      in (Nothing, sc1, z1, st4)
-                    _ =>
-                      if flat1 == nd1.src
-                        then (Just sid, sc1, z1, st3)
-                        else let nd2 = { src := flat1 } nd1
-                                 st4 = bumpFolded (putNodeSt nd2 st3)
-                             in (Just sid, sc1, z1, st4)
+  rewriteStmtListST : Nat -> RegionId -> List UOpId -> ScopeStack -> STDbm s -> RwST s -> ST s (List UOpId, ScopeStack)
+  rewriteStmtListST _ _ [] sc _ _ = pure ([], sc)
+  rewriteStmtListST rgnFuel curR (s :: ss) sc dbm st = do
+    (kept, sc1) <- rewriteStmtST rgnFuel curR s sc dbm st
+    (rest, sc2) <- rewriteStmtListST rgnFuel curR ss sc1 dbm st
+    pure (maybe rest (:: rest) kept, sc2)
 
-             -- Typed BuiltinSym constant folding + pure CSE + memory-barrier eviction (ZERO strings!)
-             OpExtCall =>
-               case tryFoldExtCallNode st2 nd1 of
-                 Just cv =>
-                   let (cid, st3) = allocConstSt curR nd1.ty cv st2
-                       st4 = bumpFolded (markPureDoneSt cid (markPureDoneSt sid (setAliasSt sid cid st3)))
-                       z2  = recordScalarFactsWith (getNodeSt st4) (resolveSt st4) cid z1
-                   in (Nothing, sc1, z2, st4)
-                 Nothing =>
-                   if isPureExtNode nd1 && nd1.flags == 0
-                     then case lookupDominatingCse curR sc1 nd1.op nd1.ty nd1.src nd1.arg of
-                            Just hit =>
-                              if hit == sid
-                                then (Just sid, sc1, z1, markPureDoneSt sid st2)
-                                else let st3 = bumpCsed (markPureDoneSt sid (setAliasSt sid hit st2))
-                                     in (Nothing, sc1, z1, st3)
-                            Nothing =>
-                              let sc2 = insertCseInLayer curR (MkCseEntry nd1.op nd1.ty nd1.src nd1.arg sid) sc1
-                              in (Just sid, sc2, z1, markPureDoneSt sid st2)
-                     else let sc2 = if nodeIsMemoryBarrier nd1 then barrierHeapReads sc1 else sc1
-                          in (Just sid, sc2, z1, st2)
+  rewriteRegionTailST : Nat -> RegionId -> List UOpId -> List UOpId -> UOpId -> ScopeStack -> STDbm s -> RwST s -> ST s ()
+  rewriteRegionTailST Z curR keptRev _ termId _ _ st = finalizeRgnST curR keptRev termId st
+  rewriteRegionTailST (S rgnFuel) curR keptRev pendingStmts termId sc dbm st = do
+    (newKept, sc1) <- rewriteStmtListST rgnFuel curR pendingStmts sc dbm st
+    let keptRev1 = reverse newKept ++ keptRev
+    Just tn <- lookupNatMap st.nodes termId | Nothing => pure ()
+    pFuel <- map S (readSTRef st.nextId)
+    (rSrc, sc2) <- resolvePureListST pFuel sc1 dbm tn.src st
+    let tn1 = { src := rSrc } tn
+    insertNatMap st.nodes termId tn1
+    case (tn1.op, tn1.arg, tn1.src) of
+      (OpSwitch, ArgSwitch arms defR, [scrut]) => do
+        mk <- switchConstKeyST st scrut
+        case mk of
+          Just k => do
+            let targetArm = lookupSwitchTarget k arms defR
+            Just armRn <- lookupNatMap st.rgns targetArm | Nothing => finalizeRgnST curR keptRev1 termId st
+            ifST (not (null armRn.params)) (finalizeRgnST curR keptRev1 termId st) (do
+              modifySTRef st.switchesRef S; rehomeArmIntoST targetArm curR st
+              rewriteRegionTailST rgnFuel curR keptRev1 armRn.stmts armRn.term sc2 dbm st)
+          Nothing => do
+            finalizeRgnST curR keptRev1 termId st
+            msn <- lookupNatMap st.nodes scrut
+            let scrutIsBool = case msn of Just sn => sn.ty == TBool; Nothing => False
+            pF <- map S (readSTRef st.nextId)
+            forEachST arms (\(key, armR) =>
+              withSwitchArmZoneST pF st.nodes st.aliases dbm scrut scrutIsBool key (rewriteRegionST rgnFuel armR sc2 dbm st))
+            pF2 <- map S (readSTRef st.nextId)
+            withSwitchDefaultZoneST pF2 st.nodes st.aliases dbm scrut scrutIsBool arms (rewriteRegionST rgnFuel defR sc2 dbm st)
+      (OpWait, ArgWait resR canR, _) => do
+        finalizeRgnST curR keptRev1 termId st
+        let scB = barrierHeapReads sc2
+        withDbmScope dbm (rewriteRegionST rgnFuel resR scB dbm st)
+        withDbmScope dbm (rewriteRegionST rgnFuel canR scB dbm st)
+      _ => finalizeRgnST curR keptRev1 termId st
 
-             -- Constructor eta reduction & ConInfo recording
-             OpCon =>
-               case checkConEta st2 nd1 of
-                 Just base =>
-                   let st3 = bumpFolded (setAliasSt sid base st2)
-                   in (Nothing, sc1, z1, st3)
-                 Nothing =>
-                   let sc2 = if contains sid st2.resetTargets
-                               then sc1
-                               else case nd1.arg of
-                                      ArgCon sumId ctorId hmask =>
-                                        insertConInLayer curR (MkConInfo sid sumId ctorId hmask nd1.src) sc1
-                                      _ => sc1
-                   in (Just sid, sc2, z1, st2)
-
-             -- All other statements (including regions & memory barriers)
-             _ =>
-               let st3 = rewriteStmtChildren rgnFuel (stmtChildRegions nd1) sc1 z1 st2
-                   sc2 = if nodeIsMemoryBarrier nd1 then barrierHeapReads sc1 else sc1
-                   z2  = recordScalarFactsWith (getNodeSt st3) (resolveSt st3) sid z1
-               in (Just sid, sc2, z2, st3)
-
-  rewriteHeapRead : RegionId -> UOpId -> UOpNode -> ScopeStack -> ZoneState -> RwState ->
-                    (Maybe UOpId, ScopeStack, ZoneState, RwState)
-  rewriteHeapRead curR sid nd sc z st =
-    case trySimplifyPureWith (getNodeSt st) (resolveSt st) sc nd of
-      SimpAlias targetRaw =>
-        let target = resolveSt st targetRaw
-            st1 = bumpFolded (markPureDoneSt sid (setAliasSt sid target st))
-            z1  = recordScalarFactsWith (getNodeSt st1) (resolveSt st1) target z
-        in (Nothing, sc, z1, st1)
-      SimpConst ty cv =>
-        let (cid, st1) = allocConstSt curR ty cv st
-            st2 = bumpFolded (markPureDoneSt cid (markPureDoneSt sid (setAliasSt sid cid st1)))
-            z1  = recordScalarFactsWith (getNodeSt st2) (resolveSt st2) cid z
-        in (Nothing, sc, z1, st2)
-      _ =>
-        if nd.flags /= 0
-          then let z1 = recordScalarFactsWith (getNodeSt st) (resolveSt st) sid z
-               in (Just sid, sc, z1, markPureDoneSt sid st)
-          else case lookupDominatingCse curR sc nd.op nd.ty nd.src nd.arg of
-                 Just hit =>
-                   if hit == sid
-                     then let z1 = recordScalarFactsWith (getNodeSt st) (resolveSt st) sid z
-                          in (Just sid, sc, z1, markPureDoneSt sid st)
-                     else let st1 = bumpCsed (markPureDoneSt sid (setAliasSt sid hit st))
-                          in (Nothing, sc, z, st1)
-                 Nothing =>
-                   let sc1 = insertCseInLayer curR (MkCseEntry nd.op nd.ty nd.src nd.arg sid) sc
-                       z1  = recordScalarFactsWith (getNodeSt st) (resolveSt st) sid z
-                   in (Just sid, sc1, z1, markPureDoneSt sid st)
-
-  rewriteStmtChildren : Nat -> List (RegionId, Bool) -> ScopeStack -> ZoneState -> RwState -> RwState
-  rewriteStmtChildren _ [] _ _ st = st
-  rewriteStmtChildren rgnFuel ((childR, isIso) :: rest) sc z st =
-    let st1 = if isIso
-                then rewriteRegion rgnFuel childR [] emptyZone st
-                else rewriteRegion rgnFuel childR (barrierHeapReads sc) z st
-    in rewriteStmtChildren rgnFuel rest sc z st1
-
-  rewriteStmtList : Nat -> RegionId -> List UOpId -> ScopeStack -> ZoneState -> RwState ->
-                    (List UOpId, ScopeStack, ZoneState, RwState)
-  rewriteStmtList _ _ [] sc z st = ([], sc, z, st)
-  rewriteStmtList rgnFuel curR (s :: ss) sc z st =
-    let (kept, sc1, z1, st1)  = rewriteStmt rgnFuel curR s sc z st
-        (rest, sc2, z2, st2)  = rewriteStmtList rgnFuel curR ss sc1 z1 st1
-    in case kept of
-         Nothing => (rest, sc2, z2, st2)
-         Just s1 => (s1 :: rest, sc2, z2, st2)
-
-  rewriteSwitchArms : Nat -> UOpId -> Bool -> List (Integer, RegionId) -> ScopeStack -> ZoneState -> RwState -> RwState
-  rewriteSwitchArms _ _ _ [] _ _ st = st
-  rewriteSwitchArms rgnFuel scrut scrutIsBool ((key, armR) :: rest) sc z st =
-    let z1  = addEqConst scrut key z
-        z2  = if scrutIsBool
-                then refineBoolWith (S st.nextId) (getNodeSt st) (resolveSt st) scrut (key /= 0) z1
-                else z1
-        st1 = rewriteRegion rgnFuel armR sc z2 st
-    in rewriteSwitchArms rgnFuel scrut scrutIsBool rest sc z st1
-
-  hasZeroArm : List (Integer, RegionId) -> Bool
-  hasZeroArm [] = False
-  hasZeroArm ((k, _) :: rest) = k == 0 || hasZeroArm rest
-
-  rewriteRegionTail : Nat -> RegionId -> List UOpId -> List UOpId -> UOpId ->
-                      ScopeStack -> ZoneState -> RwState -> RwState
-  rewriteRegionTail Z curR keptRev _ termId _ _ st =
-    case getRgnSt st curR of
-      Nothing => st
-      Just rn => putRgnSt ({ stmts := reverse keptRev, term := termId } rn) st
-  rewriteRegionTail (S rgnFuel) curR keptRev pendingStmts termId sc z st =
-    let (newKept, sc1, z1, st1) = rewriteStmtList rgnFuel curR pendingStmts sc z st
-        keptRev1 = reverse newKept ++ keptRev
-        pFuel = S st1.nextId
-    in case getNodeSt st1 termId of
-         Nothing => st1
-         Just tn =>
-           let (rSrc, sc2, z2, st2) = resolvePureList pFuel sc1 z1 tn.src st1
-               tn1 = { src := rSrc } tn
-               st3 = putNodeSt tn1 st2
-           in case (tn1.op, tn1.arg, tn1.src) of
-                (OpSwitch, ArgSwitch arms defR, [scrut]) =>
-                  case switchConstKey st3 scrut of
-                    Just k =>
-                      let targetArm = lookupSwitchTarget k arms defR
-                      in case getRgnSt st3 targetArm of
-                           Nothing => finalizeRegion curR keptRev1 termId st3
-                           Just armRn =>
-                             if not (null armRn.params)
-                               then finalizeRegion curR keptRev1 termId st3
-                               else let st4 = bumpSwitch (rehomeArmInto targetArm curR st3)
-                                    in rewriteRegionTail rgnFuel curR keptRev1 armRn.stmts armRn.term sc2 z2 st4
-                    Nothing =>
-                      let st4 = finalizeRegion curR keptRev1 termId st3
-                          scrutIsBool = isBoolNode st4 scrut
-                          st5 = rewriteSwitchArms rgnFuel scrut scrutIsBool arms sc2 z2 st4
-                          zDef0 = if hasZeroArm arms then addNonZero scrut z2 else z2
-                          zDef  = if scrutIsBool
-                                    then case arms of
-                                           [(k, _)] => refineBoolWith (S st5.nextId) (getNodeSt st5) (resolveSt st5) scrut (k == 0) zDef0
-                                           _        => zDef0
-                                    else zDef0
-                      in rewriteRegion rgnFuel defR sc2 zDef st5
-                (OpWait, ArgWait resR canR, _) =>
-                  let st4 = finalizeRegion curR keptRev1 termId st3
-                      scB = barrierHeapReads sc2
-                      st5 = rewriteRegion rgnFuel resR scB z2 st4
-                  in rewriteRegion rgnFuel canR scB z2 st5
-                _ => finalizeRegion curR keptRev1 termId st3
-    where
-      finalizeRegion : RegionId -> List UOpId -> UOpId -> RwState -> RwState
-      finalizeRegion rid kRev tId s =
-        case getRgnSt s rid of
-          Nothing => s
-          Just rn => putRgnSt ({ stmts := reverse kRev, term := tId } rn) s
-
-  rewriteRegion : Nat -> RegionId -> ScopeStack -> ZoneState -> RwState -> RwState
-  rewriteRegion Z _ _ _ st = st
-  rewriteRegion (S rgnFuel) curR sc z st =
-    case getRgnSt st curR of
-      Nothing => st
-      Just rn =>
-        let iso = isIsolatedRgnKind rn.kind
-            sc1 = pushScopeLayer curR iso sc
-        in rewriteRegionTail (S rgnFuel) curR [] rn.stmts rn.term sc1 z st
-
--- Final alias substitution & materialization from indexed maps
-
-materializeAliasesFn : RwState -> FnGraph
-materializeAliasesFn st =
-  let nodes' = map (\nd => { src := map (resolveSt st) nd.src } nd) (values st.nodeMap)
-      rgns'  = values st.rgnMap
-  in MkFnGraph st.fnName st.fnParams st.fnRetTy st.fnRoot nodes' rgns'
-
--- Cold-branch constructor sinking: sinks pure `OpCon` (hmask=0, flags=0) to the
--- lowest SwitchArm/Join ancestor dominating all its users (mirrors Rewrite.cpp).
-
-isMemOrHoleOp : Op -> Bool
-isMemOrHoleOp OpDup   = True
-isMemOrHoleOp OpDrop  = True
-isMemOrHoleOp OpReset = True
-isMemOrHoleOp OpReuse = True
-isMemOrHoleOp OpHole  = True
-isMemOrHoleOp _       = False
-
-||| Sink pure `OpCon` statements down into the deepest dominating `RgnSwitchArm`
-||| or `RgnJoin` ancestor of all their uses, avoiding allocation on cold paths.
-public export
-sinkConToUses : FnGraph -> FnGraph
-sinkConToUses fg =
-  if length fg.regions < 2 || null fg.nodes || any (\nd => isMemOrHoleOp nd.op) fg.nodes
-    then fg
-    else
-      let nodeMap0 = foldl (\m, nd => insert nd.nodeId nd m) (the (SortedMap UOpId UOpNode) empty) fg.nodes
-          rgnMap0  = foldl (\m, rn => insert rn.rgnId rn m) (the (SortedMap RegionId RegionNode) empty) fg.regions
-      in case lookup fg.root rgnMap0 of
-           Nothing => fg
-           Just _  =>
-             let rFuel    = S (length fg.regions)
-                 users    = buildUsers fg.nodes
-                 children = buildChildren fg.regions
-                 (orderBottomUp, seen, depth) = walkSubtree rFuel children [(fg.root, 0)] [] empty empty
-                 (nodeMap1, rgnMap1) = sinkRegions rFuel orderBottomUp seen depth users (nodeMap0, rgnMap0)
-             in { nodes := values nodeMap1, regions := values rgnMap1 } fg
-  where
-    buildUsers : List UOpNode -> SortedMap UOpId (List UOpId)
-    buildUsers = foldl (\m, nd => foldl (\m1, s => insertWith (++) s [nd.nodeId] m1) m nd.src) empty
-
-    buildChildren : List RegionNode -> SortedMap RegionId (List RegionId)
-    buildChildren = foldl (\m, rn =>
-      case rn.parent of
-        Nothing => m
-        Just p  => insertWith (++) p [rn.rgnId] m) empty
-
-    walkSubtree : Nat -> SortedMap RegionId (List RegionId) ->
-                  List (RegionId, Nat) -> List RegionId ->
-                  SortedSet RegionId -> SortedMap RegionId Nat ->
-                  (List RegionId, SortedSet RegionId, SortedMap RegionId Nat)
-    walkSubtree Z _ _ ordRev seen depth = (ordRev, seen, depth)
-    walkSubtree _ _ [] ordRev seen depth = (ordRev, seen, depth)
-    walkSubtree (S k) children ((r, d) :: stk) ordRev seen depth =
-      if contains r seen
-        then walkSubtree k children stk ordRev seen depth
-        else let seen1  = insert r seen
-                 depth1 = insert r d depth
-                 kids   = map (\c => (c, S d)) (fromMaybe [] (lookup r children))
-             in walkSubtree k children (kids ++ stk) (r :: ordRev) seen1 depth1
-
-    lcaR : Nat -> SortedMap RegionId RegionNode -> SortedMap RegionId Nat ->
-           RegionId -> RegionId -> RegionId
-    lcaR Z _ _ a _ = a
-    lcaR (S k) rMap depth a b =
-      if a == b then a
-      else
-        let da = fromMaybe 0 (lookup a depth)
-            db = fromMaybe 0 (lookup b depth)
-        in if da > db then
-             case lookup a rMap >>= (.parent) of
-               Just pa => lcaR k rMap depth pa b
-               Nothing => a
-           else if db > da then
-             case lookup b rMap >>= (.parent) of
-               Just pb => lcaR k rMap depth a pb
-               Nothing => b
-           else
-             case (lookup a rMap >>= (.parent), lookup b rMap >>= (.parent)) of
-               (Just pa, Just pb) => lcaR k rMap depth pa pb
-               _ => a
-
-    computeLca : Nat -> RegionId -> SortedSet RegionId -> SortedMap RegionId Nat ->
-                 SortedMap UOpId UOpNode -> SortedMap RegionId RegionNode ->
-                 List UOpId -> Maybe RegionId
-    computeLca _ _ _ _ _ _ [] = Nothing
-    computeLca rFuel r seen depth nMap rMap (u0 :: rest) =
-      case lookup u0 nMap of
-        Nothing => Nothing
-        Just n0 =>
-          if not (contains n0.home seen) then Nothing
-          else Just (go rest n0.home)
-      where
-        go : List UOpId -> RegionId -> RegionId
-        go [] acc = acc
-        go (u :: us) acc =
-          if acc == r then r
-          else case lookup u nMap of
-                 Nothing => r
-                 Just nu =>
-                   if contains nu.home seen
-                     then go us (lcaR rFuel rMap depth acc nu.home)
-                     else r
-
-    pathDown : Nat -> SortedMap RegionId RegionNode -> RegionId -> RegionId ->
-               List RegionId -> Maybe (List RegionId)
-    pathDown Z _ _ _ _ = Nothing
-    pathDown (S k) rMap rootR cur acc =
-      if cur == rootR then Just acc
-      else case lookup cur rMap >>= (.parent) of
-             Just p  => pathDown k rMap rootR p (cur :: acc)
-             Nothing => Nothing
-
-    pickDest : SortedMap RegionId RegionNode -> RegionId -> List RegionId -> RegionId
-    pickDest _ dst [] = dst
-    pickDest rMap dst (p :: ps) =
-      case lookup p rMap of
-        Just rn =>
-          if rn.kind == RgnSwitchArm || rn.kind == RgnJoin
-            then pickDest rMap p ps
-            else dst
-        Nothing => dst
-
-    sinkStmtsRev : Nat -> RegionId -> SortedSet RegionId -> SortedMap RegionId Nat ->
-                   SortedMap UOpId (List UOpId) -> List UOpId ->
-                   (List UOpId, SortedMap UOpId UOpNode, SortedMap RegionId RegionNode) ->
-                   (List UOpId, SortedMap UOpId UOpNode, SortedMap RegionId RegionNode)
-    sinkStmtsRev _ _ _ _ _ [] acc = acc
-    sinkStmtsRev rFuel r seen depth users (cid :: rest) (kept, nMap, rMap) =
-      let nextAcc =
-            case lookup cid nMap of
-              Just cnd =>
-                case (cnd.op, cnd.arg) of
-                  (OpCon, ArgCon _ _ 0) =>
-                    if cnd.flags /= 0 then (cid :: kept, nMap, rMap)
-                    else case lookup cid users of
-                      Nothing => (cid :: kept, nMap, rMap)
-                      Just us =>
-                        case computeLca rFuel r seen depth nMap rMap us of
-                          Nothing => (cid :: kept, nMap, rMap)
-                          Just lca =>
-                            if lca == r then (cid :: kept, nMap, rMap)
-                            else case pathDown rFuel rMap r lca [] of
-                              Nothing => (cid :: kept, nMap, rMap)
-                              Just path =>
-                                let dst = pickDest rMap r path
-                                in if dst == r then (cid :: kept, nMap, rMap)
-                                   else case lookup dst rMap of
-                                     Nothing => (cid :: kept, nMap, rMap)
-                                     Just drn =>
-                                       let nMap1 = insert cid ({ home := dst } cnd) nMap
-                                           rMap1 = insert dst ({ stmts := cid :: drn.stmts } drn) rMap
-                                       in (kept, nMap1, rMap1)
-                  _ => (cid :: kept, nMap, rMap)
-              Nothing => (cid :: kept, nMap, rMap)
-      in sinkStmtsRev rFuel r seen depth users rest nextAcc
-
-    sinkRegions : Nat -> List RegionId -> SortedSet RegionId -> SortedMap RegionId Nat ->
-                  SortedMap UOpId (List UOpId) ->
-                  (SortedMap UOpId UOpNode, SortedMap RegionId RegionNode) ->
-                  (SortedMap UOpId UOpNode, SortedMap RegionId RegionNode)
-    sinkRegions _ [] _ _ _ st = st
-    sinkRegions rFuel (r :: rs) seen depth users (nMap, rMap) =
-      case lookup r rMap of
-        Nothing => sinkRegions rFuel rs seen depth users (nMap, rMap)
-        Just rn =>
-          let (kept, nMap1, rMap1) = sinkStmtsRev rFuel r seen depth users (reverse rn.stmts) ([], nMap, rMap)
-              rMap2 = case lookup r rMap1 of
-                        Just rnNow => insert r ({ stmts := kept } rnNow) rMap1
-                        Nothing    => rMap1
-          in sinkRegions rFuel rs seen depth users (nMap1, rMap2)
+  rewriteRegionST : Nat -> RegionId -> ScopeStack -> STDbm s -> RwST s -> ST s ()
+  rewriteRegionST Z _ _ _ _ = pure ()
+  rewriteRegionST (S rgnFuel) curR sc dbm st = do
+    Just rn <- lookupNatMap st.rgns curR | Nothing => pure ()
+    rewriteRegionTailST (S rgnFuel) curR [] rn.stmts rn.term (pushScopeLayer curR (isIsolatedRgnKind rn.kind) sc) dbm st
 
 -- Public entry points
 
 public export
-rewriteFnWithEffects : TypeEnv -> (String -> Effects) -> (String -> Bool) -> FnGraph ->
-                       (FnGraph, RewriteStats)
+rewriteFnWithEffects : TypeEnv -> (String -> Effects) -> (String -> Bool) -> FnGraph -> (FnGraph, RewriteStats)
 rewriteFnWithEffects tenv fnEff fnWrites fg =
-  let st0 = initRwState tenv fg
-      rgnFuel = S (S st0.rgnCount)
-      st1 = rewriteRegion rgnFuel fg.root [] emptyZone st0
-      fg1 = materializeAliasesFn st1
+  let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes
+      rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
+      (fg1, stRaw) = runST (\s => do
+        nodes <- newSTNatMap {s} nCap; rgns <- newSTNatMap rCap; aliases <- newSTNatMap nCap; pDone <- newSTNatMap nCap
+        rsts <- newSTBitSet nCap; nextRef <- newSTRef nCap
+        fRef <- newSTRef (the Nat 0); cRef <- newSTRef (the Nat 0); gRef <- newSTRef (the Nat 0); sRef <- newSTRef (the Nat 0)
+        forEachST fg.nodes (\nd => do
+          insertNatMap nodes nd.nodeId nd
+          case (nd.op, nd.src) of (OpReset, x :: _) => setBitST rsts x; _ => pure ())
+        forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
+        let st = MkRwST tenv nodes rgns rCap nextRef aliases rsts pDone fRef cRef gRef sRef
+        dbm <- newSTDbm
+        rewriteRegionST (S (S (length fg.regions))) fg.root [] dbm st
+        rawNodes <- valuesNatMap nodes
+        nodes' <- mapListST (\nd => do ss <- mapListST (resolveSt st) nd.src; pure ({ src := ss } nd)) rawNodes
+        rgns' <- valuesNatMap rgns
+        fC <- readSTRef fRef; cC <- readSTRef cRef; gC <- readSTRef gRef; sC <- readSTRef sRef
+        pure (MkFnGraph fg.fnName fg.params fg.retTy fg.root nodes' rgns', MkRewriteStats fC cC gC sC 0))
       (fg2, dcedCnt) = dceAndCompactFn tenv fnEff fnWrites fg1
-      fg3 = sinkConToUses fg2
-      stats' = { dced := st1.stats.dced + dcedCnt } st1.stats
-  in (fg3, stats')
+  in (sinkConToUses fg2, { dced := dcedCnt } stRaw)
 
 public export
 rewriteFn : TypeEnv -> FnGraph -> (FnGraph, RewriteStats)
 rewriteFn tenv fg =
-  let effMap = computeFnEffectsMap tenv [fg]
-      wrMap  = computeFnWritesMemMap [fg]
-  in rewriteFnWithEffects tenv
-       (\nm => fromMaybe pureEff (lookup nm effMap))
-       (\nm => fromMaybe True (lookup nm wrMap))
-       fg
+  let effMap = computeFnEffectsMap tenv [fg]; wrMap = computeFnWritesMemMap [fg]
+  in rewriteFnWithEffects tenv (\nm => fromMaybe pureEff (lookup nm effMap)) (\nm => fromMaybe True (lookup nm wrMap)) fg
 
 public export
 moduleTypeEnv : UIRModule -> TypeEnv
@@ -852,21 +436,10 @@ moduleTypeEnv m = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums) 
 public export
 rewriteModuleWithStats : UIRModule -> (UIRModule, RewriteStats)
 rewriteModuleWithStats m =
-  let tenv   = moduleTypeEnv m
-      effMap = computeFnEffectsMap tenv m.fns
-      wrMap  = computeFnWritesMemMap m.fns
-      fnEff  = \nm => fromMaybe pureEff (lookup nm effMap)
-      fnWr   = \nm => fromMaybe True (lookup nm wrMap)
-      (fns', st) = go tenv fnEff fnWr m.fns
-  in ({ fns := fns' } m, st)
-  where
-    go : TypeEnv -> (String -> Effects) -> (String -> Bool) -> List FnGraph ->
-         (List FnGraph, RewriteStats)
-    go _ _ _ [] = ([], zeroRewriteStats)
-    go tenv fnEff fnWr (fg :: rest) =
-      let (fg1, s1)  = rewriteFnWithEffects tenv fnEff fnWr fg
-          (rs1, s2)  = go tenv fnEff fnWr rest
-      in (fg1 :: rs1, addRewriteStats s1 s2)
+  let tenv = moduleTypeEnv m; effMap = computeFnEffectsMap tenv m.fns; wrMap = computeFnWritesMemMap m.fns
+      fnEff = \nm => fromMaybe pureEff (lookup nm effMap); fnWr = \nm => fromMaybe True (lookup nm wrMap)
+      (fnsRev, st) = foldl (\(acc, s), fg => let (f1, s1) = rewriteFnWithEffects tenv fnEff fnWr fg in (f1 :: acc, addRewriteStats s s1)) ([], zeroRewriteStats) m.fns
+  in ({ fns := reverse fnsRev } m, st)
 
 public export
 rewriteModule : UIRModule -> UIRModule

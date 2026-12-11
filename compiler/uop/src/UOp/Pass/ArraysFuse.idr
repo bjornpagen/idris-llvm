@@ -2,19 +2,22 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Producer-consumer pull-array fusion (`OpArrayBuild` -> `OpArrayIndex`),
 ||| `OpArrayBuild` materialization into `OpAlloc` + nested `OpRange` + `OpStore`
-||| loops, and linear `TLArray` move verification.
+||| loops, and linear `TLArray` move verification in `Linear.ST`
+||| (`STNatMap`, `STIdTable`, `STBitSet`, `STWorklist`, `STVec`).
 module UOp.Pass.ArraysFuse
 
 import Data.List
 import Data.Maybe
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
-import UOp.Pass.TailLoop
 
+%hide Prelude.(>>)
 %default total
 
 -- Arrays & Rangeify statistics
@@ -22,172 +25,177 @@ import UOp.Pass.TailLoop
 public export
 record ArraysStats where
   constructor MkArraysStats
-  arrayBuildsLowered  : Nat
-  rangeLoopsTiled     : Nat
-  larrayMovesVerified : Nat
-  gpuKernelsExtracted : Nat
+  arrayBuildsLowered, rangeLoopsTiled, larrayMovesVerified, gpuKernelsExtracted : Nat
 
 public export
 Eq ArraysStats where
-  a == b = a.arrayBuildsLowered  == b.arrayBuildsLowered
-        && a.rangeLoopsTiled     == b.rangeLoopsTiled
-        && a.larrayMovesVerified == b.larrayMovesVerified
-        && a.gpuKernelsExtracted == b.gpuKernelsExtracted
+  a == b = a.arrayBuildsLowered == b.arrayBuildsLowered && a.rangeLoopsTiled == b.rangeLoopsTiled
+        && a.larrayMovesVerified == b.larrayMovesVerified && a.gpuKernelsExtracted == b.gpuKernelsExtracted
 
 public export
 Show ArraysStats where
-  show s = "ArraysStats{builds=" ++ show s.arrayBuildsLowered
-        ++ ", tiled=" ++ show s.rangeLoopsTiled
-        ++ ", larrayMoves=" ++ show s.larrayMovesVerified
-        ++ ", gpuKernels=" ++ show s.gpuKernelsExtracted ++ "}"
+  show s = "ArraysStats{builds=" ++ show s.arrayBuildsLowered ++ ", tiled=" ++ show s.rangeLoopsTiled
+        ++ ", larrayMoves=" ++ show s.larrayMovesVerified ++ ", gpuKernels=" ++ show s.gpuKernelsExtracted ++ "}"
 
-public export
-zeroArraysStats : ArraysStats
-zeroArraysStats = MkArraysStats 0 0 0 0
+public export zeroArraysStats : ArraysStats; zeroArraysStats = MkArraysStats 0 0 0 0
 
--- Pure-DAG transitively-used stmt insertion & region re-homing helpers
+-- Mutable `Linear.ST` arena state & O(1) graph helpers
 
-stmtUsesPureTransitively : FnGraph -> RegionId -> UOpId -> UOpId -> Bool
-stmtUsesPureTransitively fg rgnId startId targetId =
-  go (S (length fg.nodes)) [startId] []
+record ArrST (0 s : Type) where
+  constructor MkArrST
+  nodes   : STNatMap s UOpNode
+  rgns    : STNatMap s RegionNode
+  nextNId : STRef s UOpId
+  nextRId : STRef s RegionId
+
+loadArrST : FnGraph -> ST s (ArrST s)
+loadArrST fg = do
+  let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes
+      rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
+  nodes <- newSTNatMap nCap; rgns <- newSTNatMap rCap
+  nextN <- newSTRef nCap; nextR <- newSTRef rCap
+  forEachST fg.nodes (\nd => insertNatMap nodes nd.nodeId nd)
+  forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
+  pure (MkArrST nodes rgns nextN nextR)
+
+freshNodeST : ArrST s -> Op -> Bits16 -> Ty -> RegionId -> List UOpId -> ArgPayload -> ST s UOpId
+freshNodeST st op fl ty home srcs arg = do
+  nid <- readSTRef st.nextNId; writeSTRef st.nextNId (S nid)
+  insertNatMap st.nodes nid (MkUOpNode nid op fl ty home srcs arg)
+  pure nid
+
+freshRgnST : ArrST s -> Maybe RegionId -> RegionKind -> List UOpId -> List UOpId -> UOpId -> ST s RegionId
+freshRgnST st par kind ps ss tm = do
+  rid <- readSTRef st.nextRId; writeSTRef st.nextRId (S rid)
+  insertNatMap st.rgns rid (MkRegionNode rid par kind ps ss tm)
+  pure rid
+
+remapListST : STNatMap s UOpId -> List UOpId -> ST s (List UOpId)
+remapListST _ [] = pure []
+remapListST mp (u :: us) = do u' <- lookupNatMapOr mp u u; map (u' ::) (remapListST mp us)
+
+filterNotInBitsST : STBitSet s -> List UOpId -> ST s (List UOpId)
+filterNotInBitsST _ [] = pure []
+filterNotInBitsST bs (u :: us) = do
+  dead <- testBitST bs u; rest <- filterNotInBitsST bs us
+  pure (if dead then rest else u :: rest)
+
+stmtUsesPureTransitivelyST : ArrST s -> RegionId -> UOpId -> UOpId -> ST s Bool
+stmtUsesPureTransitivelyST st rgnId startId targetId =
+  ifST (startId == targetId) (pure True) (do
+    nCap <- readSTRef st.nextNId
+    wl <- newVisitWorklist nCap; found <- newSTRef False
+    _ <- pushWorklist wl startId
+    drainVisitOnce wl (\u => do
+      False <- readSTRef found | True => pure ()
+      ifST (u == targetId) (writeSTRef found True) (do
+        Just nd <- lookupNatMap st.nodes u | Nothing => pure ()
+        whenST (nd.home == rgnId) (
+          ifST (elem targetId nd.src) (writeSTRef found True)
+            (forEachST nd.src (\s => do
+              Just sn <- lookupNatMap st.nodes s | Nothing => pure ()
+              whenST (sn.home == rgnId && opRole sn.op == RolePure) (do _ <- pushWorklist wl s; pure ()))))))
+    readSTRef found)
+
+insertStmtsBeforeUseST : ArrST s -> RegionNode -> UOpId -> List UOpId -> ST s RegionNode
+insertStmtsBeforeUseST st rgn anchorId extra =
+  ifST (isNil extra) (pure rgn) (do
+    ss' <- insertIn (elem anchorId rgn.stmts) rgn.stmts
+    pure ({ stmts := ss' } rgn))
   where
-    go : Nat -> List UOpId -> List UOpId -> Bool
-    go _ [] _ = False
-    go Z _ _ = False
-    go (S fuel) (u :: work) seen =
-      if u == targetId then True
-      else if elem u seen then go fuel work seen
-      else case lookupNode u fg.nodes of
-        Nothing => go fuel work (u :: seen)
-        Just nd =>
-          if nd.home /= rgnId then go fuel work (u :: seen)
-          else if elem targetId nd.src then True
-          else let pureSrcs = filter (\s => case lookupNode s fg.nodes of
-                                              Just sn => sn.home == rgnId && opRole sn.op == RolePure
-                                              Nothing => False) nd.src
-               in go fuel (pureSrcs ++ work) (u :: seen)
-
-insertStmtsBeforeUse : FnGraph -> RegionNode -> UOpId -> List UOpId -> RegionNode
-insertStmtsBeforeUse fg rgn anchorId extra =
-  if isNil extra then rgn
-  else { stmts := insertIn rgn.stmts } rgn
-  where
-    hasExact : Bool
-    hasExact = elem anchorId rgn.stmts
-
-    insertIn : List UOpId -> List UOpId
-    insertIn [] = extra
-    insertIn (s :: ss) =
-      if hasExact
-        then if s == anchorId then extra ++ (s :: ss) else s :: insertIn ss
-        else if stmtUsesPureTransitively fg rgn.rgnId s anchorId
-               then extra ++ (s :: ss)
-               else s :: insertIn ss
+    insertIn : Bool -> List UOpId -> ST s (List UOpId)
+    insertIn _ [] = pure extra
+    insertIn True (s :: ss) =
+      ifST (s == anchorId) (pure (extra ++ (s :: ss))) (map (s ::) (insertIn True ss))
+    insertIn False (s :: ss) = do
+      hit <- stmtUsesPureTransitivelyST st rgn.rgnId s anchorId
+      ifST hit (pure (extra ++ (s :: ss))) (map (s ::) (insertIn False ss))
 
 insertAfterStmt : UOpId -> List UOpId -> List UOpId -> List UOpId
 insertAfterStmt _ extra [] = extra
 insertAfterStmt anchor extra (s :: ss) =
   if s == anchor then s :: (extra ++ ss) else s :: insertAfterStmt anchor extra ss
 
-applySubst : List (UOpId, UOpId) -> UOpId -> UOpId
-applySubst [] u = u
-applySubst ((f, t) :: rest) u = if u == f then t else applySubst rest u
-
-replaceAllUsesFn : UOpId -> UOpId -> FnGraph -> FnGraph
-replaceAllUsesFn fromId toId fg =
-  { nodes := map (\nd => { src := map (\s => if s == fromId then toId else s) nd.src } nd) fg.nodes } fg
-
-rehomeBodyAndPrune : RegionNode -> RegionId -> List (UOpId, UOpId) -> List UOpId -> FnGraph -> FnGraph
-rehomeBodyAndPrune oldBody newHome substs extraDead fg =
-  let deadIds = oldBody.term :: (oldBody.params ++ extraDead)
-      nodes1 = map (\nd =>
-                      let h1 = if nd.home == oldBody.rgnId && nd.nodeId /= oldBody.term
-                                  && not (elem nd.nodeId oldBody.params)
-                                 then newHome else nd.home
-                      in { home := h1, src := map (applySubst substs) nd.src } nd)
-                   fg.nodes
-      nodes2 = filter (\nd => not (elem nd.nodeId deadIds)) nodes1
-      rgns1  = filter (\rn => rn.rgnId /= oldBody.rgnId) fg.regions
-      rgns2  = map (\rn =>
-                      let p1 = if rn.parent == Just oldBody.rgnId then Just newHome else rn.parent
-                      in { parent := p1
-                         , params := filter (\u => not (elem u deadIds)) rn.params
-                         , stmts  := filter (\u => not (elem u deadIds)) rn.stmts } rn)
-                   rgns1
-  in { nodes := nodes2, regions := rgns2 } fg
+rehomeBodyAndPruneST : ArrST s -> RegionNode -> RegionId -> STNatMap s UOpId -> List UOpId -> ST s ()
+rehomeBodyAndPruneST st oldBody newHome substMap extraDead = do
+  nCap <- readSTRef st.nextNId
+  dead <- newSTBitSet nCap
+  setBitST dead oldBody.term
+  forEachST oldBody.params (setBitST dead)
+  forEachST extraDead (setBitST dead)
+  forEachBitST dead (deleteNatMap st.nodes)
+  deleteNatMap st.rgns oldBody.rgnId
+  allN <- valuesNatMap st.nodes
+  forEachST allN (\nd => do
+    let h1 = if nd.home == oldBody.rgnId then newHome else nd.home
+    ss' <- remapListST substMap nd.src
+    insertNatMap st.nodes nd.nodeId ({ home := h1, src := ss' } nd))
+  allR <- valuesNatMap st.rgns
+  forEachST allR (\rn => do
+    let p1 = if rn.parent == Just oldBody.rgnId then Just newHome else rn.parent
+    ps' <- filterNotInBitsST dead rn.params
+    ss' <- filterNotInBitsST dead rn.stmts
+    insertNatMap st.rgns rn.rgnId ({ parent := p1, params := ps', stmts := ss' } rn))
 
 i64TyA : Ty
 i64TyA = TInt W64 Signed
 
-emitFlatIndex : RegionId -> List UOpId -> List UOpId -> FnGraph -> (UOpId, FnGraph)
-emitFlatIndex home [] _ fg =
-  appendFreshNode OpConst 0 i64TyA home [] (ArgConst (CBits W64 Signed 0)) fg
-emitFlatIndex home (i0 :: restIdxs) exts fg =
+emitFlatIndexST : ArrST s -> RegionId -> List UOpId -> List UOpId -> ST s UOpId
+emitFlatIndexST st home [] _ = freshNodeST st OpConst 0 i64TyA home [] (ArgConst (CBits W64 Signed 0))
+emitFlatIndexST st home (i0 :: restIdxs) exts =
   case exts of
-    []           => (i0, fg)
-    (_ :: eRest) => go i0 restIdxs eRest fg
+    [] => pure i0
+    (_ :: eRest) => go i0 restIdxs eRest
   where
-    go : UOpId -> List UOpId -> List UOpId -> FnGraph -> (UOpId, FnGraph)
-    go flat [] _ f = (flat, f)
-    go flat _ [] f = (flat, f)
-    go flat (i :: is) (e :: es) f =
-      let (mulId, f1) = appendFreshNode OpAlu 0 i64TyA home [flat, e] (ArgAlu AluMul) f
-          (addId, f2) = appendFreshNode OpAlu 0 i64TyA home [mulId, i] (ArgAlu AluAdd) f1
-      in go addId is es f2
+    go : UOpId -> List UOpId -> List UOpId -> ST s UOpId
+    go flat [] _ = pure flat
+    go flat _ [] = pure flat
+    go flat (i :: is) (e :: es) = do
+      mulId <- freshNodeST st OpAlu 0 i64TyA home [flat, e] (ArgAlu AluMul)
+      addId <- freshNodeST st OpAlu 0 i64TyA home [mulId, i] (ArgAlu AluAdd)
+      go addId is es
 
-emitUnitRet : RegionId -> FnGraph -> (UOpId, FnGraph)
-emitUnitRet r fg =
-  let (uc, fg1) = appendFreshNode OpConst 0 TUnit r [] (ArgConst CUnit) fg
-  in appendFreshNode OpReturn 0 TUnit r [uc] ArgNone fg1
+emitUnitRetST : ArrST s -> RegionId -> ST s UOpId
+emitUnitRetST st r = do
+  uc <- freshNodeST st OpConst 0 TUnit r [] (ArgConst CUnit)
+  freshNodeST st OpReturn 0 TUnit r [uc] ArgNone
 
 -- 1. Single-use producer-consumer pull-array fusion (`ArrayBuild` -> `ArrayIndex`)
 
-findFusiblePair : FnGraph -> List (UOpId, Nat) -> Maybe (UOpNode, UOpNode, RegionNode, UOpId)
-findFusiblePair fg uses = go fg.nodes
-  where
-    go : List UOpNode -> Maybe (UOpNode, UOpNode, RegionNode, UOpId)
-    go [] = Nothing
-    go (n :: ns) =
-      case (n.op, n.src) of
-        (OpArrayIndex, prodId :: idxArgs) =>
-          case lookupNode prodId fg.nodes of
-            Just prod =>
-              case (prod.op, prod.arg) of
-                (OpArrayBuild, ArgArrayBuild rk bodyR) =>
-                  if useCountOf prod.nodeId uses /= 1 || length idxArgs /= rk
-                    then go ns
-                    else case lookupRegion bodyR fg.regions of
-                      Just body =>
-                        if length body.params /= rk then go ns
-                        else case lookupNode body.term fg.nodes of
-                          Just termNd =>
-                            case (termNd.op, termNd.src) of
-                              (OpReturn, [retVal]) => Just (n, prod, body, retVal)
-                              _ => go ns
-                          Nothing => go ns
-                      Nothing => go ns
-                _ => go ns
-            Nothing => go ns
-        _ => go ns
+findFusiblePairST : ArrST s -> STIdTable s Nat -> List UOpNode -> ST s (Maybe (UOpNode, UOpNode, RegionNode, UOpId))
+findFusiblePairST _ _ [] = pure Nothing
+findFusiblePairST st uses (n :: ns) =
+  case (n.op, n.src) of
+    (OpArrayIndex, prodId :: idxArgs) => do
+      Just prod@(MkUOpNode _ OpArrayBuild _ _ _ _ (ArgArrayBuild rk bodyR)) <- lookupNatMap st.nodes prodId
+        | _ => findFusiblePairST st uses ns
+      uCnt <- readIdTableOr uses prod.nodeId 0
+      ifST (uCnt /= 1 || length idxArgs /= rk) (findFusiblePairST st uses ns) (do
+        Just body <- lookupNatMap st.rgns bodyR | Nothing => findFusiblePairST st uses ns
+        ifST (length body.params /= rk) (findFusiblePairST st uses ns) (do
+          Just (MkUOpNode _ OpReturn _ _ _ [retVal] _) <- lookupNatMap st.nodes body.term
+            | _ => findFusiblePairST st uses ns
+          pure (Just (n, prod, body, retVal))))
+    _ => findFusiblePairST st uses ns
 
 public export
 fuseOnePullArray : FnGraph -> Maybe FnGraph
 fuseOnePullArray fg0 =
   if isNil fg0.nodes then Nothing
-  else
-    let uses = countNodeUses fg0
-    in case findFusiblePair fg0 uses of
-      Nothing => Nothing
-      Just (idxNd, bldNd, bodyRn, retVal0) =>
-        let idxArgs = case idxNd.src of (_ :: rs) => rs; [] => []
-            substs  = zip bodyRn.params idxArgs
-            retVal  = applySubst substs retVal0
-            fg1 = case lookupRegion idxNd.home fg0.regions of
-                    Just hr => updateRegionT (insertStmtsBeforeUse fg0 hr idxNd.nodeId bodyRn.stmts) fg0
-                    Nothing => fg0
-            fg2 = replaceAllUsesFn idxNd.nodeId retVal fg1
-            fg3 = rehomeBodyAndPrune bodyRn idxNd.home substs [idxNd.nodeId, bldNd.nodeId] fg2
-        in Just fg3
+  else runST (\s => do
+    st <- loadArrST {s} fg0; nCap <- readSTRef st.nextNId
+    uses <- newSTIdTable nCap (the Nat 0)
+    forEachST fg0.nodes (\nd => forEachST nd.src (\u => modifyIdTable uses u S))
+    Just (idxNd, bldNd, bodyRn, retVal0) <- findFusiblePairST st uses fg0.nodes | Nothing => pure Nothing
+    let idxArgs = case idxNd.src of (_ :: rs) => rs; [] => []
+    substMap <- fromListNatMap nCap (zip bodyRn.params idxArgs)
+    retVal <- lookupNatMapOr substMap retVal0 retVal0
+    mhr <- lookupNatMap st.rgns idxNd.home
+    whenJustST mhr (\hr => do hr' <- insertStmtsBeforeUseST st hr idxNd.nodeId bodyRn.stmts; insertNatMap st.rgns hr'.rgnId hr')
+    insertNatMap substMap idxNd.nodeId retVal
+    rehomeBodyAndPruneST st bodyRn idxNd.home substMap [idxNd.nodeId, bldNd.nodeId]
+    ns <- valuesNatMap st.nodes; rs <- valuesNatMap st.rgns
+    pure (Just ({ nodes := ns, regions := rs } fg0)))
 
 -- 2. Materialize remaining `OpArrayBuild` into `OpAlloc` + nested `OpRange` + `OpStore`
 
@@ -201,74 +209,52 @@ arrayElemTy (TLArray _ e) = e
 arrayElemTy _             = TF64
 
 arrayEscapes : FnGraph -> UOpId -> Bool
-arrayEscapes fg bldId = any escapesIn fg.nodes
-  where
-    escapesIn : UOpNode -> Bool
-    escapesIn n =
-      case (n.op, n.src) of
-        (OpArrayIndex, s0 :: rest) => elem bldId rest
-        _                          => elem bldId n.src
+arrayEscapes fg bldId = any escapesIn fg.nodes where
+  escapesIn : UOpNode -> Bool
+  escapesIn n = case (n.op, n.src) of (OpArrayIndex, _ :: rest) => elem bldId rest; _ => elem bldId n.src
 
-emitExtentProduct : RegionId -> List UOpId -> FnGraph -> (UOpId, FnGraph)
-emitExtentProduct home [] fg =
-  appendFreshNode OpConst 0 i64TyA home [] (ArgConst (CBits W64 Signed 1)) fg
-emitExtentProduct home (e0 :: es) fg = go e0 es fg
-  where
-    go : UOpId -> List UOpId -> FnGraph -> (UOpId, FnGraph)
-    go acc [] f = (acc, f)
-    go acc (e :: rest) f =
-      let (mId, f1) = appendFreshNode OpAlu 0 i64TyA home [acc, e] (ArgAlu AluMul) f
-      in go mId rest f1
+emitExtentProductST : ArrST s -> RegionId -> List UOpId -> ST s UOpId
+emitExtentProductST st home [] = freshNodeST st OpConst 0 i64TyA home [] (ArgConst (CBits W64 Signed 1))
+emitExtentProductST st home (e0 :: es) = go e0 es where
+  go : UOpId -> List UOpId -> ST s UOpId
+  go acc [] = pure acc
+  go acc (e :: rest) = do mId <- freshNodeST st OpAlu 0 i64TyA home [acc, e] (ArgAlu AluMul); go mId rest
 
-buildNestedRanges : RegionId -> List UOpId -> FnGraph ->
-                    (RegionId, Maybe UOpId, List UOpId, FnGraph)
-buildNestedRanges home exts fg0 = go home Nothing [] exts fg0
-  where
-    go : RegionId -> Maybe UOpId -> List UOpId -> List UOpId -> FnGraph ->
-         (RegionId, Maybe UOpId, List UOpId, FnGraph)
-    go dstR outerR idxsRev [] f = (dstR, outerR, reverse idxsRev, f)
-    go dstR outerR idxsRev (ext :: rest) f =
-      let rId = nextRegionIdT f
-          (pId, f1) = appendFreshNode OpParam 0 i64TyA rId [] (ArgParamSlot 0 Borrow) f
-          newRgn = MkRegionNode rId (Just dstR) RgnRangeBody [pId] [] 0
-          f2 = { regions := f1.regions ++ [newRgn] } f1
-          (rngId, f3) = appendFreshNode OpRange 0 TUnit dstR [ext] (ArgRange AxisLoop rId) f2
-          (outer1, f4) =
-            case outerR of
-              Nothing => (Just rngId, f3)
-              Just o  =>
-                let (retId, f3a) = emitUnitRet dstR f3
-                    f3b = case lookupRegion dstR f3a.regions of
-                            Just prev => updateRegionT ({ stmts := prev.stmts ++ [rngId], term := retId } prev) f3a
-                            Nothing   => f3a
-                in (Just o, f3b)
-      in go rId outer1 (pId :: idxsRev) rest f4
+buildNestedRangesST : ArrST s -> RegionId -> List UOpId -> ST s (RegionId, Maybe UOpId, List UOpId)
+buildNestedRangesST st home exts = go home Nothing [] exts where
+  go : RegionId -> Maybe UOpId -> List UOpId -> List UOpId -> ST s (RegionId, Maybe UOpId, List UOpId)
+  go dstR outerR idxsRev [] = pure (dstR, outerR, reverse idxsRev)
+  go dstR outerR idxsRev (ext :: rest) = do
+    rId <- freshRgnST st (Just dstR) RgnRangeBody [] [] 0
+    pId <- freshNodeST st OpParam 0 i64TyA rId [] (ArgParamSlot 0 Borrow)
+    insertNatMap st.rgns rId (MkRegionNode rId (Just dstR) RgnRangeBody [pId] [] 0)
+    rngId <- freshNodeST st OpRange 0 TUnit dstR [ext] (ArgRange AxisLoop rId)
+    outer1 <- case outerR of
+      Nothing => pure (Just rngId)
+      Just o  => do
+        retId <- emitUnitRetST st dstR
+        mPrev <- lookupNatMap st.rgns dstR
+        whenJustST mPrev (\prev => insertNatMap st.rgns dstR ({ stmts := prev.stmts ++ [rngId], term := retId } prev))
+        pure (Just o)
+    go rId outer1 (pId :: idxsRev) rest
 
-rewriteIndexUsersToLoads : UOpId -> List UOpId -> FnGraph -> FnGraph
-rewriteIndexUsersToLoads bldId exts fg0 =
-  let idxIds = map (.nodeId) (filter isIdxUser fg0.nodes)
-  in foldl rewriteOne fg0 idxIds
-  where
-    isIdxUser : UOpNode -> Bool
-    isIdxUser n =
-      case (n.op, n.src) of
-        (OpArrayIndex, s0 :: _) => s0 == bldId
-        _                       => False
-
-    rewriteOne : FnGraph -> UOpId -> FnGraph
-    rewriteOne fg uid =
-      case lookupNode uid fg.nodes of
-        Nothing => fg
-        Just snap =>
-          let idxs = case snap.src of (_ :: rs) => rs; [] => []
-              (lf, fg1) = emitFlatIndex snap.home idxs exts fg
-              nd1 = { op := OpLoad, arg := ArgLoad LoadBorrow, src := [bldId, lf] } snap
-              fg2 = updateNodeT nd1 fg1
-          in case lookupRegion snap.home fg2.regions of
-               Nothing => fg2
-               Just rn =>
-                 if elem uid rn.stmts then fg2
-                 else updateRegionT (insertStmtsBeforeUse fg2 rn uid [uid]) fg2
+rewriteIndexUsersToLoadsST : ArrST s -> UOpId -> List UOpId -> ST s ()
+rewriteIndexUsersToLoadsST st bldId exts = do
+  allN <- valuesNatMap st.nodes
+  idxIds <- newSTVec 8
+  forEachST allN (\n => case (n.op, n.src) of
+    (OpArrayIndex, s0 :: _) => whenST (s0 == bldId) (do _ <- pushSTVec idxIds n.nodeId; pure ())
+    _ => pure ())
+  ids <- toListSTVec idxIds
+  forEachST ids (\uid => do
+    Just snap <- lookupNatMap st.nodes uid | Nothing => pure ()
+    let idxs = case snap.src of (_ :: rs) => rs; [] => []
+    lf <- emitFlatIndexST st snap.home idxs exts
+    insertNatMap st.nodes uid ({ op := OpLoad, arg := ArgLoad LoadBorrow, src := [bldId, lf] } snap)
+    Just rn <- lookupNatMap st.rgns snap.home | Nothing => pure ()
+    unlessST (elem uid rn.stmts) (do
+      rn' <- insertStmtsBeforeUseST st rn uid [uid]
+      insertNatMap st.rgns snap.home rn'))
 
 public export
 lowerOneArrayBuild : FnGraph -> Maybe FnGraph
@@ -277,74 +263,63 @@ lowerOneArrayBuild fg0 =
     Nothing => Nothing
     Just bldNd =>
       case bldNd.arg of
-        ArgArrayBuild _ bodyR =>
-          case lookupRegion bodyR fg0.regions of
-            Nothing => Nothing
-            Just bodyRn =>
-              case lookupNode bodyRn.term fg0.nodes of
-                Nothing => Nothing
-                Just termNd =>
-                  case termNd.src of
-                    [] => Nothing
-                    (elemVal0 :: _) =>
-                      let home    = bldNd.home
-                          exts    = bldNd.src
-                          elemTy  = arrayElemTy bldNd.ty
-                          escapes = arrayEscapes fg0 bldNd.nodeId
-                          (totalId, fg1) = emitExtentProduct home exts fg0
-                          allocTy = if escapes then bldNd.ty else TLArray 1 elemTy
-                          allocNd = { op := OpAlloc, ty := allocTy
-                                    , arg := ArgAlloc AllocHeapObject
-                                    , src := [totalId] } bldNd
-                          fg2 = updateNodeT allocNd fg1
-                          (dstRgn, mOuterRng, loopIdxs, fg3) = buildNestedRanges home exts fg2
-                          substs  = zip bodyRn.params loopIdxs
-                          elemVal = applySubst substs elemVal0
-                          (flatId, fg4) = emitFlatIndex dstRgn loopIdxs exts fg3
-                          (stId,   fg5) = appendFreshNode OpStore 0 TUnit dstRgn
-                                            [bldNd.nodeId, flatId, elemVal] (ArgStore StoreRaw) fg4
-                          (toInsert, fg6) =
-                            case mOuterRng of
-                              Nothing => (bodyRn.stmts ++ [stId], fg5)
-                              Just outerRng =>
-                                let (retId, fg5a) = emitUnitRet dstRgn fg5
-                                    fg5b = case lookupRegion dstRgn fg5a.regions of
-                                             Just ir => updateRegionT
-                                                          ({ stmts := ir.stmts ++ bodyRn.stmts ++ [stId]
-                                                           , term  := retId } ir) fg5a
-                                             Nothing => fg5a
-                                in ([outerRng], fg5b)
-                          fg7 = case lookupRegion home fg6.regions of
-                                  Just hr => updateRegionT
-                                               ({ stmts := insertAfterStmt bldNd.nodeId toInsert hr.stmts } hr) fg6
-                                  Nothing => fg6
-                          fg8 = rehomeBodyAndPrune bodyRn dstRgn substs [] fg7
-                          fg9 = if escapes then fg8 else rewriteIndexUsersToLoads bldNd.nodeId exts fg8
-                      in Just fg9
+        ArgArrayBuild _ bodyR => runST (\s => do
+          st <- loadArrST {s} fg0
+          Just bodyRn <- lookupNatMap st.rgns bodyR | Nothing => pure Nothing
+          Just termNd <- lookupNatMap st.nodes bodyRn.term | Nothing => pure Nothing
+          let (elemVal0 :: _) = termNd.src | [] => pure Nothing
+          let home = bldNd.home; exts = bldNd.src; elemTy = arrayElemTy bldNd.ty; escapes = arrayEscapes fg0 bldNd.nodeId
+          totalId <- emitExtentProductST st home exts
+          let allocTy = if escapes then bldNd.ty else TLArray 1 elemTy
+          insertNatMap st.nodes bldNd.nodeId ({ op := OpAlloc, ty := allocTy, arg := ArgAlloc AllocHeapObject, src := [totalId] } bldNd)
+          (dstRgn, mOuterRng, loopIdxs) <- buildNestedRangesST st home exts
+          nCap <- readSTRef st.nextNId
+          substMap <- fromListNatMap nCap (zip bodyRn.params loopIdxs)
+          elemVal <- lookupNatMapOr substMap elemVal0 elemVal0
+          flatId <- emitFlatIndexST st dstRgn loopIdxs exts
+          stId <- freshNodeST st OpStore 0 TUnit dstRgn [bldNd.nodeId, flatId, elemVal] (ArgStore StoreRaw)
+          toInsert <- case mOuterRng of
+            Nothing => pure (bodyRn.stmts ++ [stId])
+            Just outerRng => do
+              retId <- emitUnitRetST st dstRgn
+              mir <- lookupNatMap st.rgns dstRgn
+              whenJustST mir (\ir => insertNatMap st.rgns dstRgn ({ stmts := ir.stmts ++ bodyRn.stmts ++ [stId], term := retId } ir))
+              pure [outerRng]
+          mhr <- lookupNatMap st.rgns home
+          whenJustST mhr (\hr => insertNatMap st.rgns home ({ stmts := insertAfterStmt bldNd.nodeId toInsert hr.stmts } hr))
+          rehomeBodyAndPruneST st bodyRn dstRgn substMap []
+          unlessST escapes (rewriteIndexUsersToLoadsST st bldNd.nodeId exts)
+          ns <- valuesNatMap st.nodes; rs <- valuesNatMap st.rgns
+          pure (Just ({ nodes := ns, regions := rs } fg0)))
         _ => Nothing
 
--- 3. Linear `TLArray` move algebra verification
+-- 3. Linear `TLArray` move algebra verification (`STBitSet` + `STNatMap`)
 
 public export
 verifyLinearMoves : FnGraph -> Nat
 verifyLinearMoves fg =
-  let duped = mapMaybe (\n => case (n.op, n.src) of (OpDup, x :: _) => Just x; _ => Nothing) fg.nodes
-  in length (filter (isCleanMove duped) fg.nodes)
-  where
-    isCleanMove : List UOpId -> UOpNode -> Bool
-    isCleanMove duped n =
-      if n.op /= OpExchange && n.op /= OpSwap && n.op /= OpArrayUpdate then False
-      else case n.src of
-        [] => False
-        (bufId :: restSrc) =>
-          case lookupNode bufId fg.nodes of
-            Nothing => False
-            Just bufNd =>
-              case bufNd.ty of
-                TLArray _ _ =>
-                  if elem bufId duped || elem bufId restSrc then False
-                  else case (n.op, n.arg) of
-                    (OpArrayUpdate, ArgArrayUpdate updR) =>
-                      not (any (\inNd => inNd.home == updR && elem bufId inNd.src) fg.nodes)
-                    _ => True
-                _ => False
+  let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes
+      rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
+  in runST (\s => do
+       duped <- newSTBitSet {s} nCap; nodesTbl <- newSTNatMap nCap; rgnNodes <- newSTNatMap rCap
+       forEachST fg.nodes (\nd => do
+         insertNatMap nodesTbl nd.nodeId nd; consNatMap rgnNodes nd.home nd
+         case (nd.op, nd.src) of (OpDup, x :: _) => setBitST duped x; _ => pure ())
+       cntRef <- newSTRef (the Nat 0)
+       forEachST fg.nodes (\n =>
+         whenST (n.op == OpExchange || n.op == OpSwap || n.op == OpArrayUpdate) (
+           case n.src of
+             [] => pure ()
+             (bufId :: restSrc) => do
+               Just bufNd <- lookupNatMap nodesTbl bufId | Nothing => pure ()
+               case bufNd.ty of
+                 TLArray _ _ => do
+                   isDup <- testBitST duped bufId
+                   unlessST (isDup || elem bufId restSrc) (
+                     case (n.op, n.arg) of
+                       (OpArrayUpdate, ArgArrayUpdate updR) => do
+                         inR <- lookupNatMapOr rgnNodes updR []
+                         unlessST (any (\inNd => elem bufId inNd.src) inR) (modifySTRef cntRef S)
+                       _ => modifySTRef cntRef S)
+                 _ => pure ()))
+       readSTRef cntRef)
