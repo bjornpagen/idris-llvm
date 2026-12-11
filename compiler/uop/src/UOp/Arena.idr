@@ -1361,10 +1361,11 @@ consumeOwn fg u st =
     Just nd =>
       if nd.op == OpConst || (nd.op == OpCon && (nd.flags .&. 1) /= 0) then Right st
       else if not (isManagedTy nd.ty) && not (isStrictlyLinearTy nd.ty) then Right st
-      else if elem u st.borrowed then Left (ErrConsumeBorrowed u)
       else case dec u st.owned of
-        Nothing  => Left (ErrUseAfterConsume u)
         Just ow' => Right ({ owned := ow' } st)
+        Nothing  =>
+          if elem u st.borrowed then Left (ErrConsumeBorrowed u)
+          else Left (ErrUseAfterConsume u)
     Nothing => Right st
   where
     dec : UOpId -> List (UOpId, Nat) -> Maybe (List (UOpId, Nat))
