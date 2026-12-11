@@ -25,14 +25,10 @@ i64 = TInt W64 Signed
 ||| Typed external runtime symbols used by buffer, handle, and IOArray hooks.
 public export
 rtBufCopy, rtBufSetString, rtBufGetString, rtIoReadBytes, rtIoWriteBytes, rtHandleString, rtHandleFree, rtIoArrayLen : RtSym
-rtBufCopy      = MkRtSym 52  "idris_rt_io_buffer_copy"       TUnit
-rtBufSetString = MkRtSym 53  "idris_rt_io_buffer_set_string" TUnit
-rtBufGetString = MkRtSym 54  "idris_rt_io_buffer_get_string" TStr
-rtIoReadBytes  = MkRtSym 55  "idris_rt_io_read_bytes"        i64
-rtIoWriteBytes = MkRtSym 56  "idris_rt_io_write_bytes"       i64
-rtHandleString = MkRtSym 104 "idris_rt_handle_string"        TStr
-rtHandleFree   = MkRtSym 105 "idris_rt_io_handle_free"       TUnit
-rtIoArrayLen   = MkRtSym 108 "idris_rt_ioarray_len"          i64
+rtBufCopy      = rtFromExt (builtinExtSym SymIoBufferCopy);      rtBufSetString = rtFromExt (builtinExtSym SymIoBufferSetString)
+rtBufGetString = rtFromExt (builtinExtSym SymIoBufferGetString); rtIoReadBytes  = rtFromExt (builtinExtSym SymIoReadBytes)
+rtIoWriteBytes = rtFromExt (builtinExtSym SymIoWriteBytes);      rtHandleString = rtFromExt (builtinExtSym SymHandleString)
+rtHandleFree   = rtFromExt (builtinExtSym SymIoHandleFree);      rtIoArrayLen   = rtFromExt (builtinExtSym SymIoArrayLen)
 
 ||| Uniform descriptor for a direct `PrimIO` or pure external C runtime call.
 public export
@@ -49,13 +45,13 @@ data BufHook
 public export
 data StrNatHook
   = StrByteLen | StrFastConcat | StrFastPack | StrFastUnpack
-  | NatFromBig | NatToBig | NatPlus | NatMinus | NatMult | NatEq | NatCmp | NatLte
+  | NatFromBig | NatToBig | NatPlus | NatMinus | NatMult | NatEq | NatCmp | NatLte | NatDivMod BuiltinSym
 
 public export
 strNatArity : StrNatHook -> Nat
-strNatArity NatPlus  = 2; strNatArity NatMinus = 2; strNatArity NatMult = 2
-strNatArity NatEq    = 2; strNatArity NatCmp   = 2; strNatArity NatLte  = 2
-strNatArity _        = 1
+strNatArity NatPlus       = 2; strNatArity NatMinus = 2; strNatArity NatMult = 2
+strNatArity NatEq         = 2; strNatArity NatCmp   = 2; strNatArity NatLte  = 2
+strNatArity (NatDivMod _) = 2; strNatArity _        = 1
 
 public export
 data FinHook = FinId Nat Nat | FinShift | FinFromNat
@@ -66,9 +62,9 @@ data KnownControl
   = CtrlAnd | CtrlOr | CtrlIfThenElse
   | CtrlPrimUnwrap | CtrlIOLift | CtrlIOPure | CtrlIOBind | CtrlIOSeq | CtrlIOMap | CtrlIOIgnore
 
-||| Standard `DecEq` entrypoints eligible for O(1) big-int Nat/Fin lowering.
+||| Fast-path overrides (`DecEq` on Nat/Fin and 1D `Array.Core` ops) with fallback to regular lowering.
 public export
-data DecEqKind = DecEqCore | DecEqStd | DecEqFin
+data DecEqKind = DecEqCore | DecEqStd | DecEqFin | FastArrTab1D | FastArrIdx1D
 
 ||| Recognized runtime external primitives vs trust-gated and refused names.
 public export
@@ -192,10 +188,13 @@ classifyExact [b, a] leaf = case a.text of
       "mult" => hk (HookStrNat NatMult); "equalNat" => hk (HookStrNat NatEq); "compareNat" => hk (HookStrNat NatCmp); _ => Nothing
     _ => Nothing
   "Array" => if b.text == "Core" then case leaf.text of
-               "exchangeRaw" => hk HookArrayExchange; "swapSlots" => hk HookArraySwap; _ => Nothing
+               "exchangeRaw" => hk HookArrayExchange; "swapSlots" => hk HookArraySwap
+               "tabulate" => Just (FnDecEq FastArrTab1D); "!!" => Just (FnDecEq FastArrIdx1D); _ => Nothing
              else Nothing
   "Data" => case b.text of
-    "Nat"    => if leaf.text == "lte" then hk (HookStrNat NatLte) else Nothing
+    "Nat" => case leaf.text of
+      "lte" => hk (HookStrNat NatLte); "divNatNZ" => hk (HookStrNat (NatDivMod SymBigDiv))
+      "modNatNZ" => hk (HookStrNat (NatDivMod SymBigMod)); _ => Nothing
     "Buffer" => classifyBufLeaf leaf.text
     "IORef"  => case leaf.text of
       "prim__newIORef" => hk HookNewIORef; "prim__readIORef" => hk HookReadIORef; "prim__writeIORef" => hk HookWriteIORef; _ => Nothing
