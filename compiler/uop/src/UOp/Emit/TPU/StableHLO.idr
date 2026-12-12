@@ -1138,11 +1138,21 @@ rowOffsets k ix =
   , ShloBinary "%ri" ShloMul "%i" "%rs" ix
   , ShloBinary "%offsets" ShloAdd "%ri" "%base" ix ]
 
+-- Signed byte addressing applies to physical tensors, including temporary
+-- indices. A logical view can be larger than any one tensor in the program.
+tensorFits : ShloTensorTy -> Bool
+tensorFits ty =
+  let limit : Nat = 0x7FFFFFFFFFFFFFFF in
+  all (<= limit) ty.shape && tpuTensorBytes (foldl (*) 1 ty.shape) ty.dtype <= limit
+
+matrixIndices : ShloTensorTy -> ShloTensorTy
+matrixIndices view = MkShloTensorTy view.shape TpuS64
+
 -- Only maps and tree reductions require a matrix of indices.
 matrixRead : AffineRead -> Bool -> ShloTensorTy -> ShloTensorTy -> List ShloInst
 matrixRead _ True src view = [ShloReshape "%view" "%arg0" src view]
 matrixRead k False src view =
-  let ix = MkShloTensorTy view.shape TpuS64
+  let ix = matrixIndices view
   in rowOffsets k ix ++
      [ ShloIota "%j" ix 1, ShloConst "%cs" ix (show k.colStride)
      , ShloBinary "%cj" ShloMul "%j" "%cs" ix
@@ -1199,19 +1209,18 @@ lowerAffine fg k = do
       let read = matrixRead source dense src view
       in Right (MkKernelCore ps (oneOutput "%scaled" view) (read ++ scaleValue "%view" view factor) ArithFpExactOrder)
     SumRows _ seed policy outputs =>
-      let arith = tpuFpArithmetic policy
-          init = f32Splat "%seed" out (f64BitsToF32Bits seed)
+      let init = f32Splat "%seed" out (f64BitsToF32Bits seed)
           scalar = MkShloTensorTy [] TpuF32
-          -- An ordered fold carries the exact seed into the first step.
-          -- A tree can insert its identity repeatedly, so add the seed once
-          -- outside that tree only when reassociation is authorized.
-          (value, steps) = if empty then ("%seed", the (List ShloInst) [])
-            else if policy.allowReassoc
-            then ("%sum", matrixRead source dense src view ++
+          -- Reassociation permits a tree only if its read can be represented.
+          -- Its identity can occur repeatedly, so apply the seed once outside.
+          tree = policy.allowReassoc && (dense || tensorFits (matrixIndices view))
+          (value, arith, steps) = if empty then ("%seed", ArithFpExactOrder, the (List ShloInst) [])
+            else if tree
+            then ("%sum", tpuFpArithmetic policy, matrixRead source dense src view ++
                  [ ShloConst "%identity" scalar "-0.000000e+00"
                  , ShloReduce "%subtotal" ShloRedAdd "%view" view "%identity" scalar [1] out
                  , ShloBinary "%sum" ShloAdd "%seed" "%subtotal" out ])
-            else ("%sum", foldColumns source dense src rows cols)
+            else ("%sum", ArithFpExactOrder, foldColumns source dense src rows cols)
           (results, epilogue) = sumResults value out outputs
       in Right (MkKernelCore ps results (init ++ steps ++ epilogue) arith)
   if length fg.params == S (length core.outputs)
@@ -1266,8 +1275,7 @@ checkKernelStorage fn = do
   where
     check : ShloTensorTy -> Either TpuEmitErr ()
     check ty =
-      let limit : Nat = 0x7FFFFFFFFFFFFFFF in
-      if all (<= limit) ty.shape && tpuTensorBytes (foldl (*) 1 ty.shape) ty.dtype <= limit
+      if tensorFits ty
         then Right ()
         else refuse fn.funcName RuleNonStaticShape
                (formatShloTy ty ++ " exceeds signed 64-bit tensor addressing")
