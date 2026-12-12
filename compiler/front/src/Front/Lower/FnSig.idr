@@ -310,7 +310,7 @@ prepareStaticGo env (As fc u a p) = As fc u a (prepareStaticGo env p)
 prepareStaticGo env (Erased fc (Dotted t)) = Erased fc (Dotted (prepareStaticGo env t))
 prepareStaticGo _ tm = tm
 
-total
+public export total
 prepareStatic : LocalEnv vars -> Term vars -> Term vars
 prepareStatic env = prepareStaticGo (inertLocal env)
 

@@ -110,11 +110,12 @@ bindLocalArg cb fc lenv rig val ty b0 =
   if isErased rig then ok (VStatic (substStaticEnv lenv val), b0)
   else let closedTy = substStaticEnv lenv ty in
        bindL (isStaticDomain closedTy) $ \stat => do
-         hasRt <- hasRuntimeArg lenv val
+         let prepVal = if stat then prepareStatic lenv val else val
+         hasRt <- hasRuntimeArg lenv prepVal
          if stat && not hasRt
-           then (\sVal => Right (VStatic sVal, b0)) <$> normaliseTypeTerm (substStaticEnv lenv val)
+           then (\sVal => Right (VStatic sVal, b0)) <$> normaliseTypeTerm (substStaticEnv lenv prepVal)
            else if stat
-             then let (cTm, caps) = abstractRuntimeLocals fc lenv val in ok (VStaticCap cTm caps, b0)
+             then let (cTm, caps) = abstractRuntimeLocals fc lenv prepVal in ok (VStaticCap cTm caps, b0)
              else bindL (lowerTypeTerm fc closedTy) $ \vTy =>
                   bindL (cb.cbLowerExpr fc lenv val vTy b0) $ \(vUid, b1) =>
                   bindL (closMaskFor vTy closedTy) $ \vMask => ok (VRuntime vUid vTy vMask, b1)
