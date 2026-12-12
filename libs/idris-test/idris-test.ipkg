@@ -1,0 +1,24 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package idris-test
+version = 0.1.0
+
+brief = "Dependently-typed search, swarm, stateful, and interleaving property testing extending Test.Golden"
+authors = "idris-llvm"
+
+depends = base, contrib, test, idris-linear, idris-array, idris-hash
+
+modules = Test.Search,
+          Test.Search.Finite,
+          Test.Search.Random,
+          Test.Search.Tape,
+          Test.Search.Gen,
+          Test.Search.Swarm,
+          Test.Search.Features,
+          Test.Search.Mutate,
+          Test.Search.Shrink,
+          Test.Search.Oracle,
+          Test.Search.Machine,
+          Test.Search.Interleave,
+          Test.Search.Property,
+          Test.Search.Golden

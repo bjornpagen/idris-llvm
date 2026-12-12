@@ -1,0 +1,12 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package idris-test-self
+version = 0.1.0
+
+brief = "End-to-end self-verification suite for idris-test"
+authors = "idris-llvm"
+
+depends = base, contrib, test, idris-linear, idris-array, idris-hash, idris-test
+
+main = Test.Search.SelfTest
+executable = idris-test-self
