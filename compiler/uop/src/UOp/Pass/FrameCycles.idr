@@ -357,9 +357,9 @@ countCallsInFn fg = go 0 fg.nodes
     go acc [] = acc
     go acc (n :: ns) = go (if n.op == OpCall then S acc else acc) ns
 
-lowerCyclicSccST : Nat -> List Nat -> LayoutTable -> STVec s FnGraph -> STNatMap s () ->
+lowerCyclicSccST : Nat -> List Nat -> LayoutTable -> STVec s FnGraph -> STRef s Nat -> STNatMap s () ->
                    ST s (Bool, Nat)
-lowerCyclicSccST sccId memberIdxs layouts fnsVec removedConts = do
+lowerCyclicSccST sccId memberIdxs layouts fnsVec moduleCalls removedConts = do
   baseLen   <- lenSTVec fnsVec
   memsVec   <- newSTVec (max 4 (length memberIdxs))
   frsVec    <- newSTVec (max 4 (length memberIdxs))
@@ -391,15 +391,13 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec removedConts = do
         _ <- pushSTVec workStk frIdx
         pure ()
       _ => pure ())
-  -- Count calls across the full module to preserve the exact total split bound
-  baseCalls <- foldRangeST 0 baseLen (the Nat 0) (\acc, i => do
-    mFg <- readSTVec fnsVec i
-    pure (case mFg of Just fg => acc + countCallsInFn fg; Nothing => acc))
+  -- Only wrappers replace functions below baseLen. Splits mutate the
+  -- appended suffix, so a rollback leaves the original count intact.
+  baseCalls <- readSTRef moduleCalls
   frCalls <- readSTRef callsRef
   let totalCallBound = S (16 * (baseCalls + frCalls) + 4 * length members + 64)
   contsVec   <- newSTVec 8
   nextTagRef <- newSTRef (the Nat 1)
-  opsRef     <- newSTRef (the Nat 0)
   whileFuelST totalCallBound $ do
     mIdx <- popSTVec workStk
     case mIdx of
@@ -411,15 +409,15 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec removedConts = do
           nextTag    <- readSTRef nextTagRef
           mRes <- splitOneCyclicCallSiteST sccId nextTag newContIdx memMap layouts fg
           whenJustST mRes (\res => do
-            writeSTVec fnsVec fIdx res.updatedCaller
-            _ <- pushSTVec fnsVec res.newContFn
-            _ <- ensureRetTyST retTysVec res.callRetTy
-            _ <- pushSTVec contsVec res.newContRec
-            writeSTRef nextTagRef (S nextTag)
-            modifySTRef opsRef S
-            _ <- pushSTVec workStk newContIdx
-            _ <- pushSTVec workStk fIdx
-            pure ()))
+            prev <- replaceSTVec fnsVec fIdx res.updatedCaller
+            whenJustST prev (\_ => do
+              _ <- pushSTVec fnsVec res.newContFn
+              _ <- ensureRetTyST retTysVec res.callRetTy
+              _ <- pushSTVec contsVec res.newContRec
+              writeSTRef nextTagRef (S nextTag)
+              _ <- pushSTVec workStk newContIdx
+              _ <- pushSTVec workStk fIdx
+              pure ())))
         pure True
   contCnt <- lenSTVec contsVec
   ifST (contCnt == 0)
@@ -428,7 +426,9 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec removedConts = do
         pure (False, 0))
     (do forEachST members (\m => do
           ew <- buildEntryWrapperST m layouts
-          writeSTVec fnsVec m.fnIdx ew)
+          prev <- replaceSTVec fnsVec m.fnIdx ew
+          whenJustST prev (\old =>
+            modifySTRef moduleCalls (\n => minus n (countCallsInFn old) + countCallsInFn ew)))
         conts  <- toListSTVec contsVec
         retCnt <- lenSTVec retTysVec
         forRangeST 0 retCnt (\rtIdx => do
@@ -437,10 +437,14 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec removedConts = do
             disp <- buildRetDispatcherST sccId rtIdx rt fnsVec conts layouts removedConts
             _ <- pushSTVec fnsVec disp
             pure ()))
-        opsAdded <- readSTRef opsRef
-        pure (True, opsAdded))
+        -- A continuation can copy a shared join. Count the final suffix
+        -- directly, including continuations retained until compaction.
+        kept <- readSTRef moduleCalls
+        totalCalls <- foldSTVecFrom baseLen (\n, _, fg => n + countCallsInFn fg) kept fnsVec
+        writeSTRef moduleCalls totalCalls
+        pure (True, contCnt))
 
--- 6. Top-level frame-cycle planning (unified Tarjan SCC + STBitMatrix non-tail detection)
+-- 6. Top-level frame-cycle planning
 
 ||| Plan and lower every non-tail recursive call cycle onto the contiguous LIFO
 ||| frame stack (`OpFrameOp` + `NF_MUST_TAIL` + `NF_FRAME_STACK`).
@@ -450,6 +454,7 @@ runFrameCyclePlanningWithStats mod0 layouts = runST (\s => do
   cg           <- computeCallGraphST {s} mod0
   scratchBS    <- newSTBitSet (max 1 cg.nFns)
   fnsVec       <- fromListSTVec mod0.fns
+  moduleCalls  <- newSTRef (foldl (\n, fg => n + countCallsInFn fg) 0 mod0.fns)
   removedConts <- newSTNatMap (max 16 cg.nFns)
   sccIdRef     <- newSTRef (the Nat 0)
   cyclesRef    <- newSTRef (the Nat 0)
@@ -458,7 +463,7 @@ runFrameCyclePlanningWithStats mod0 layouts = runST (\s => do
     hasNt <- sccHasIntraNonTailST cg scratchBS scc
     whenST hasNt $ do
       sccId <- readSTRef sccIdRef
-      (ok, added) <- lowerCyclicSccST sccId scc layouts fnsVec removedConts
+      (ok, added) <- lowerCyclicSccST sccId scc layouts fnsVec moduleCalls removedConts
       whenST ok $ do
         writeSTRef sccIdRef (S sccId)
         modifySTRef cyclesRef S

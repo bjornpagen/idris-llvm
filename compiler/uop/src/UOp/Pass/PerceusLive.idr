@@ -186,13 +186,19 @@ anchorFloatingHeapReadsST sumTbl fg =
                       pure True
                 clearDirtyBitsST vis dirty
                 pos <- readSTRef posRef; len <- lenSTVec stmtsVec
-                _ <- pushSTVec stmtsVec fid
-                let p = min pos len
-                forRangeST 0 (minus len p) (\d => do
-                  let dst = minus len d; src = minus dst 1
-                  mEl <- readSTVec stmtsVec src
-                  whenJustST mEl (\el => writeSTVec stmtsVec dst el >> insertST posTbl el dst))
-                writeSTVec stmtsVec p fid; insertST posTbl fid p; setBitST inRgn fid))
+                -- Carry the displaced statement forward and append only
+                -- the last one. Publish each position after its slot changes.
+                carry <- foldRangeST (min pos len) len (Just fid) (\pending, i =>
+                  case pending of
+                    Nothing => pure Nothing
+                    Just u => do
+                      old <- replaceSTVec stmtsVec i u
+                      whenJustST old (\_ => insertST posTbl u i)
+                      pure old)
+                whenJustST carry (\u => do
+                  dst <- pushSTVec stmtsVec u
+                  insertST posTbl u dst
+                  setBitST inRgn fid)))
             newStmts <- toListSTVec stmtsVec
             forEachST newStmts (clearBitST inRgn)
             _ <- pushSTVec outRgns ({ stmts := newStmts } rn); pure ())

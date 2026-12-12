@@ -8,9 +8,8 @@
 ||| returning an opaque `STRes s a`: external modules cannot forge or unwrap
 ||| `ST` actions, rank-2 quantification over `0 s` prevents references,
 ||| borrows, or `ST` closures from escaping `runST`/`withBorrow*`, and the
-||| compiler frontend specializes `ST` interface parameters at call sites so
-||| `do`-blocks and `forRangeST` loops compile without heap closures, frame
-||| stacks, or world-token overhead while running identically on stock Chez.
+||| compiler frontend specializes `ST` interface parameters at call sites.
+||| Bulk operations keep the state transition outside the element loop.
 |||
 ||| Because `ST s` linearly threads `(1 st : s)`, `withBorrowArray` and
 ||| `withBorrowVec` instantiate `s` to the borrowed `LArray`/`Vec` directly,
@@ -139,11 +138,18 @@ copySlots src dst slot (S left) w =
       MkIORes _ w2 = prim__arraySet dst slot x w1
   in copySlots src dst (slot + 1) left w2
 
-clearSlots : ArrayData (Maybe a) -> (slot : Int) -> (left : Nat) -> PrimIO ()
-clearSlots _ _ Z w = MkIORes () w
-clearSlots slots slot (S left) w =
-  let MkIORes _ w1 = prim__arraySet slots slot Nothing w
-  in clearSlots slots (slot + 1) left w1
+fillSlots : ArrayData a -> (slot : Int) -> (left : Nat) -> a -> PrimIO Int
+fillSlots _ _ Z _ w = MkIORes 0 w
+fillSlots slots slot (S left) v w =
+  let MkIORes _ w1 = prim__arraySet slots slot v w
+  in fillSlots slots (slot + 1) left v w1
+
+foldSlots : (acc -> Nat -> a -> acc) -> ArrayData a -> (idx : Nat) ->
+            (slot : Int) -> (left : Nat) -> acc -> PrimIO acc
+foldSlots _ _ _ _ Z acc w = MkIORes acc w
+foldSlots f slots idx slot (S left) acc w =
+  let MkIORes v w1 = prim__arrayGet slots slot w
+  in foldSlots f slots (S idx) (slot + 1) left (f acc idx v) w1
 
 ------------------------------------------------------------------------------
 -- STRef: Mutable Single-Cell Reference
@@ -213,6 +219,19 @@ newSTArray n v = MkST (\st =>
 export
 stArrayLen : STArray s n a -> Nat
 stArrayLen (MkSTArray len _) = len
+
+||| Overwrite exactly the live extent in a single state transition.
+export
+fillSTArray : STArray s n a -> a -> ST s ()
+fillSTArray (MkSTArray len slots) v = MkST (\st =>
+  seqUnit (unsafePerformIO (fromPrim (fillSlots slots 0 len v))) st)
+
+||| A fixed array has a value in every slot. The loop derives its extent
+||| from the handle and visits each index once in ascending order.
+export
+foldSTArray : (acc -> Nat -> a -> acc) -> acc -> STArray s n a -> ST s acc
+foldSTArray f z (MkSTArray len slots) = MkST (\st =>
+  MkSTRes (unsafePerformIO (fromPrim (foldSlots f slots 0 0 len z))) st)
 
 ||| Read slot `i`, proven in bounds by erased witness `ok`.
 export
@@ -333,13 +352,15 @@ export
 data STVec : (0 s : Type) -> Type -> Type where
   MkSTVec : (lenRef : ArrayData Nat) -> (bufRef : ArrayData (CapSlots a)) -> STVec s a
 
-newVecPrim : Nat -> PrimIO (STVec s a)
-newVecPrim initCap w =
+-- The extent is the length of a vector or the high-water mark of a table.
+-- The constructor determines which mutations are available to its owner.
+newSlotsPrim : (ArrayData Nat -> ArrayData (CapSlots a) -> b) -> Nat -> PrimIO b
+newSlotsPrim build initCap w =
   let cap0 = max 4 initCap
       MkIORes slots w1 = prim__newArray (cast cap0) Nothing w
       MkIORes lenRef w2 = prim__newArray 1 (the Nat 0) w1
       MkIORes bufRef w3 = prim__newArray 1 (MkCapSlots cap0 slots) w2
-  in MkIORes (MkSTVec lenRef bufRef) w3
+  in MkIORes (build lenRef bufRef) w3
 
 pushVecPrim : ArrayData Nat -> ArrayData (CapSlots a) -> a -> PrimIO Nat
 pushVecPrim lenRef bufRef x w =
@@ -361,28 +382,30 @@ popVecPrim lenRef bufRef w =
              MkIORes _ w5 = prim__arraySet lenRef 0 k w4
          in MkIORes val w5
 
-readVecPrim : ArrayData Nat -> ArrayData (CapSlots a) -> Nat -> PrimIO (Maybe a)
-readVecPrim lenRef bufRef i w =
+lookupSlotPrim : ArrayData Nat -> ArrayData (CapSlots a) -> Nat -> PrimIO (Maybe a)
+lookupSlotPrim lenRef bufRef i w =
   let MkIORes len w1 = prim__arrayGet lenRef 0 w
   in if i < len
        then let MkIORes cs w2 = prim__arrayGet bufRef 0 w1
             in prim__arrayGet cs.slots (cast i) w2
        else MkIORes Nothing w1
 
-writeVecPrim : ArrayData Nat -> ArrayData (CapSlots a) -> Nat -> a -> PrimIO Int
-writeVecPrim lenRef bufRef i x w =
+replaceVecPrim : ArrayData Nat -> ArrayData (CapSlots a) -> Nat -> a -> PrimIO (Maybe a)
+replaceVecPrim lenRef bufRef i x w =
   let MkIORes len w1 = prim__arrayGet lenRef 0 w
   in if i < len
        then let MkIORes cs w2 = prim__arrayGet bufRef 0 w1
-                MkIORes _ w3 = prim__arraySet cs.slots (cast i) (Just x) w2
-            in MkIORes 0 w3
-       else MkIORes 0 w1
+                slot = cast {to = Int} i
+                MkIORes old w3 = prim__arrayGet cs.slots slot w2
+                MkIORes _ w4 = prim__arraySet cs.slots slot (Just x) w3
+            in MkIORes old w4
+       else MkIORes Nothing w1
 
-clearVecPrim : ArrayData Nat -> ArrayData (CapSlots a) -> PrimIO Int
-clearVecPrim lenRef bufRef w =
+clearLivePrim : ArrayData Nat -> ArrayData (CapSlots a) -> PrimIO Int
+clearLivePrim lenRef bufRef w =
   let MkIORes len w1 = prim__arrayGet lenRef 0 w
       MkIORes cs w2 = prim__arrayGet bufRef 0 w1
-      MkIORes () w3 = clearSlots cs.slots 0 len w2
+      MkIORes _ w3 = fillSlots cs.slots 0 len Nothing w2
       MkIORes _ w4 = prim__arraySet lenRef 0 0 w3
   in MkIORes 0 w4
 
@@ -421,7 +444,7 @@ fromListVecPrim xs w =
 ||| Allocate an empty growable vector with initial capacity hint `initCap`.
 export
 newSTVec : Nat -> ST s (STVec s a)
-newSTVec initCap = MkST (\st => MkSTRes (unsafePerformIO (fromPrim (newVecPrim initCap))) st)
+newSTVec initCap = MkST (\st => MkSTRes (unsafePerformIO (fromPrim (newSlotsPrim MkSTVec initCap))) st)
 
 ||| Current number of elements in the vector.
 export
@@ -445,20 +468,21 @@ popSTVec (MkSTVec lenRef bufRef) = MkST (\st =>
 export
 readSTVec : STVec s a -> Nat -> ST s (Maybe a)
 readSTVec (MkSTVec lenRef bufRef) i = MkST (\st =>
-  MkSTRes (unsafePerformIO (fromPrim (readVecPrim lenRef bufRef i))) st)
+  MkSTRes (unsafePerformIO (fromPrim (lookupSlotPrim lenRef bufRef i))) st)
 
-||| Bounds-checked element write at index `i` (no-op if `i >= len`).
+||| Replace a live element, returning the displaced value. An absent index
+||| returns Nothing and leaves the vector unchanged.
 export
-writeSTVec : STVec s a -> Nat -> a -> ST s ()
-writeSTVec (MkSTVec lenRef bufRef) i x = MkST (\st =>
-  seqUnit (unsafePerformIO (fromPrim (writeVecPrim lenRef bufRef i x))) st)
+replaceSTVec : STVec s a -> Nat -> a -> ST s (Maybe a)
+replaceSTVec (MkSTVec lenRef bufRef) i x = MkST (\st =>
+  MkSTRes (unsafePerformIO (fromPrim (replaceVecPrim lenRef bufRef i x))) st)
 
 ||| Remove all elements, releasing references in every live slot while keeping
 ||| the allocated capacity.
 export
 clearSTVec : STVec s a -> ST s ()
 clearSTVec (MkSTVec lenRef bufRef) = MkST (\st =>
-  seqUnit (unsafePerformIO (fromPrim (clearVecPrim lenRef bufRef))) st)
+  seqUnit (unsafePerformIO (fromPrim (clearLivePrim lenRef bufRef))) st)
 
 ||| Materialize the vector's elements in order as a `List`.
 export
@@ -482,22 +506,6 @@ fromListSTVec xs = MkST (\st =>
 export
 data STTable : (0 s : Type) -> Type -> Type where
   MkSTTable : (hiRef : ArrayData Nat) -> (bufRef : ArrayData (CapSlots a)) -> STTable s a
-
-newTablePrim : Nat -> PrimIO (STTable s a)
-newTablePrim initCap w =
-  let cap0 = max 4 initCap
-      MkIORes slots w1 = prim__newArray (cast cap0) Nothing w
-      MkIORes hiRef w2 = prim__newArray 1 (the Nat 0) w1
-      MkIORes bufRef w3 = prim__newArray 1 (MkCapSlots cap0 slots) w2
-  in MkIORes (MkSTTable hiRef bufRef) w3
-
-lookupTablePrim : ArrayData Nat -> ArrayData (CapSlots a) -> Nat -> PrimIO (Maybe a)
-lookupTablePrim hiRef bufRef k w =
-  let MkIORes hi w1 = prim__arrayGet hiRef 0 w
-  in if k < hi
-       then let MkIORes cs w2 = prim__arrayGet bufRef 0 w1
-            in prim__arrayGet cs.slots (cast k) w2
-       else MkIORes Nothing w1
 
 insertTablePrim : ArrayData Nat -> ArrayData (CapSlots a) -> Nat -> a -> PrimIO Int
 insertTablePrim hiRef bufRef k v w =
@@ -555,30 +563,29 @@ toListTablePrim hiRef bufRef w =
          let MkIORes cs w2 = prim__arrayGet bufRef 0 w1
          in collectTableBack cs.slots k (cast k) (S k) [] w2
 
-foldTableGo : (acc -> Nat -> a -> acc) -> ArrayData (Maybe a) -> (idx : Nat) ->
-              (slot : Int) -> (left : Nat) -> acc -> PrimIO acc
-foldTableGo _ _ _ _ Z acc w = MkIORes acc w
-foldTableGo f slots idx slot (S left) acc w =
-  let MkIORes mv w1 = prim__arrayGet slots slot w
-      acc1 = case mv of Just v => f acc idx v; Nothing => acc
-  in foldTableGo f slots (S idx) (slot + 1) left acc1 w1
-
-foldTablePrim : (acc -> Nat -> a -> acc) -> acc -> ArrayData Nat -> ArrayData (CapSlots a) -> PrimIO acc
-foldTablePrim f z hiRef bufRef w =
+foldSlotsFrom : Nat -> (acc -> Nat -> a -> acc) -> acc -> ArrayData Nat -> ArrayData (CapSlots a) -> PrimIO acc
+foldSlotsFrom start f z hiRef bufRef w =
   let MkIORes hi w1 = prim__arrayGet hiRef 0 w
       MkIORes cs w2 = prim__arrayGet bufRef 0 w1
-  in foldTableGo f cs.slots 0 0 hi z w2
+  in foldSlots (\acc, i, mv => case mv of Just v => f acc i v; Nothing => acc)
+               cs.slots start (cast start) (minus hi start) z w2
+
+||| Fold the suffix starting at a saved length in one state transition.
+export
+foldSTVecFrom : Nat -> (acc -> Nat -> a -> acc) -> acc -> STVec s a -> ST s acc
+foldSTVecFrom start f z (MkSTVec lenRef bufRef) = MkST (\st =>
+  MkSTRes (unsafePerformIO (fromPrim (foldSlotsFrom start f z lenRef bufRef))) st)
 
 ||| Allocate an empty dense `Nat`-keyed table with initial slot hint `initCap`.
 export
 newSTTable : Nat -> ST s (STTable s a)
-newSTTable initCap = MkST (\st => MkSTRes (unsafePerformIO (fromPrim (newTablePrim initCap))) st)
+newSTTable initCap = MkST (\st => MkSTRes (unsafePerformIO (fromPrim (newSlotsPrim MkSTTable initCap))) st)
 
 ||| O(1) lookup by `Nat` key.
 export
 lookupST : STTable s a -> Nat -> ST s (Maybe a)
 lookupST (MkSTTable hiRef bufRef) k = MkST (\st =>
-  MkSTRes (unsafePerformIO (fromPrim (lookupTablePrim hiRef bufRef k))) st)
+  MkSTRes (unsafePerformIO (fromPrim (lookupSlotPrim hiRef bufRef k))) st)
 
 ||| O(1)-amortized insert/overwrite at `Nat` key `k`.
 export
@@ -596,7 +603,7 @@ deleteST (MkSTTable hiRef bufRef) k = MkST (\st =>
 export
 containsST : STTable s a -> Nat -> ST s Bool
 containsST (MkSTTable hiRef bufRef) k = MkST (\st =>
-  let present = case unsafePerformIO (fromPrim (lookupTablePrim hiRef bufRef k)) of
+  let present = case unsafePerformIO (fromPrim (lookupSlotPrim hiRef bufRef k)) of
                   Just _ => True
                   Nothing => False
   in MkSTRes present st)
@@ -612,7 +619,7 @@ modifyST (MkSTTable hiRef bufRef) k f = MkST (\st =>
 export
 clearST : STTable s a -> ST s ()
 clearST (MkSTTable hiRef bufRef) = MkST (\st =>
-  seqUnit (unsafePerformIO (fromPrim (clearVecPrim hiRef bufRef))) st)
+  seqUnit (unsafePerformIO (fromPrim (clearLivePrim hiRef bufRef))) st)
 
 ||| All present `(key, value)` pairs in ascending key order.
 export
@@ -624,7 +631,7 @@ toListST (MkSTTable hiRef bufRef) = MkST (\st =>
 export
 foldST : (acc -> Nat -> a -> acc) -> acc -> STTable s a -> ST s acc
 foldST f z (MkSTTable hiRef bufRef) = MkST (\st =>
-  MkSTRes (unsafePerformIO (fromPrim (foldTablePrim f z hiRef bufRef))) st)
+  MkSTRes (unsafePerformIO (fromPrim (foldSlotsFrom 0 f z hiRef bufRef))) st)
 
 ------------------------------------------------------------------------------
 -- STBitSet: Packed 64-Bits-Per-Word Dense Bitset
@@ -670,12 +677,6 @@ testBitPrim words wi mask w =
   let MkIORes cur w1 = prim__arrayGet words wi w
   in MkIORes (prim__and_Bits64 cur mask /= 0) w1
 
-clearWordsPrim : ArrayData Bits64 -> (slot : Int) -> (left : Nat) -> PrimIO Int
-clearWordsPrim _ _ Z w = MkIORes 0 w
-clearWordsPrim words slot (S left) w =
-  let MkIORes _ w1 = prim__arraySet words slot 0 w
-  in clearWordsPrim words (slot + 1) left w1
-
 tailMask : Nat -> Bits64
 tailMask nBits =
   let rem = modNatNZ nBits 64 ItIsSucc
@@ -714,7 +715,7 @@ unionWordsChangedPrim dst src slot (S left) lastMask changed w =
        else unionWordsChangedPrim dst src (slot + 1) left lastMask changed w2
 
 intersectWordsPrim : ArrayData Bits64 -> ArrayData Bits64 -> (slot : Int) -> (common, tailClear : Nat) -> PrimIO Int
-intersectWordsPrim dst _ slot Z tailClear w = clearWordsPrim dst slot tailClear w
+intersectWordsPrim dst _ slot Z tailClear w = fillSlots dst slot tailClear 0 w
 intersectWordsPrim dst src slot (S left) tailClear w =
   let MkIORes d w1 = prim__arrayGet dst slot w
       MkIORes s w2 = prim__arrayGet src slot w1
@@ -819,7 +820,7 @@ intersectInPlaceST (MkSTBitSet _ dstW dst) (MkSTBitSet _ srcW src) = MkST (\st =
 export
 clearAllST : STBitSet s -> ST s ()
 clearAllST (MkSTBitSet _ nw words) = MkST (\st =>
-  seqUnit (unsafePerformIO (fromPrim (clearWordsPrim words 0 nw))) st)
+  seqUnit (unsafePerformIO (fromPrim (fillSlots words 0 nw 0))) st)
 
 ||| `True` iff no bit is set, scanning 64 bits per step.
 export

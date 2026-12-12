@@ -2,12 +2,9 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Flat O(1) mutable compiler data structures in rank-2 `Linear.ST`:
 ||| `STNatMap` (growable dense `Nat` map), `STIdTable` (fixed `[0, cap)` array),
-||| `STWorklist` (mode-indexed dedup worklist), `STUnionFind` (path-halving DSU),
-||| and `STBitMatrix` (packed `Bits64` matrix with Warshall transitive closure).
-||| Loops use `Linear.ST` tail-recursive combinators so binaries emit zero `__fr`.
+||| `STWorklist` (mode-indexed dedup worklist), and `STUnionFind` (path-halving DSU).
 module UOp.Pass.STTables
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -70,14 +67,8 @@ writeIdTable (MkSTIdTable _ arr) = writeSTArrayNat arr
 export modifyIdTable : STIdTable s a -> Nat -> (a -> a) -> ST s ()
 modifyIdTable (MkSTIdTable _ arr) = modifySTArrayNat arr
 
-export fillIdTable : STIdTable s a -> a -> ST s ()
-fillIdTable (MkSTIdTable cap arr) v = forRangeST 0 cap (\i => writeSTArrayNat arr i v)
-
 export foldIdTable : (acc -> Nat -> a -> acc) -> acc -> STIdTable s a -> ST s acc
-foldIdTable f z (MkSTIdTable cap arr) =
-  foldRangeST 0 cap z (\acc, i => do
-    mv <- readSTArrayNat arr i
-    pure (case mv of Just v => f acc i v; Nothing => acc))
+foldIdTable f z (MkSTIdTable _ arr) = foldSTArray f z arr
 
 export fromPairsIdTable : (cap : Nat) -> a -> List (Nat, a) -> ST s (STIdTable s a)
 fromPairsIdTable cap def kvs = do
@@ -211,126 +202,4 @@ numComponentsUF (MkSTUnionFind _ _ comps _) = readSTRef comps
 
 export resetUF : STUnionFind s -> ST s ()
 resetUF (MkSTUnionFind cap arr comps _) = do
-  forRangeST 0 cap (\i => writeSTArrayNat arr i (-1)); writeSTRef comps cap
-
--- 5. STBitMatrix: flat packed Bits64 matrix with Warshall transitive closure
-
-||| Contiguous `rows x cols` bit-matrix; trailing bits `>= cols` stay zero so
-||| whole-row bitwise scans and unions need no per-word tail masks.
-export
-data STBitMatrix : (0 s : Type) -> Type where
-  MkSTBitMatrix : (rows, cols, rowWords, totalWords : Nat) ->
-                  (words : STArray s totalWords Bits64) -> STBitMatrix s
-
-wordsPerRow : Nat -> Nat
-wordsPerRow cols = cast (prim__shr_Bits64 (cast (cols + 63)) 6)
-
-colWord : Nat -> Nat
-colWord c = cast (prim__shr_Bits64 (cast c) 6)
-
-colMask : Nat -> Bits64
-colMask c = prim__shl_Bits64 1 (prim__and_Bits64 (cast c) 63)
-
-swarPopcount : Bits64 -> Nat
-swarPopcount x0 =
-  let x1 = x0 - prim__and_Bits64 (prim__shr_Bits64 x0 1) 0x5555555555555555
-      x2 = prim__and_Bits64 x1 0x3333333333333333 + prim__and_Bits64 (prim__shr_Bits64 x1 2) 0x3333333333333333
-      x3 = prim__and_Bits64 (x2 + prim__shr_Bits64 x2 4) 0x0f0f0f0f0f0f0f0f
-  in cast (prim__shr_Bits64 (x3 * 0x0101010101010101) 56)
-
-readMatWord : STBitMatrix s -> Nat -> ST s Bits64
-readMatWord (MkSTBitMatrix _ _ _ _ arr) idx = do mv <- readSTArrayNat arr idx; pure (fromMaybe 0 mv)
-
-export newSTBitMatrix : (rows, cols : Nat) -> ST s (STBitMatrix s)
-newSTBitMatrix rows cols = do
-  let rw = wordsPerRow cols; tw = rows * rw
-  arr <- newSTArray tw (the Bits64 0)
-  pure (MkSTBitMatrix rows cols rw tw arr)
-
-export matrixRows : STBitMatrix s -> Nat
-matrixRows (MkSTBitMatrix r _ _ _ _) = r
-
-export matrixCols : STBitMatrix s -> Nat
-matrixCols (MkSTBitMatrix _ c _ _ _) = c
-
-export setMatrixBit : STBitMatrix s -> (r, c : Nat) -> ST s ()
-setMatrixBit bm@(MkSTBitMatrix rows cols rw _ arr) r c =
-  whenST (r < rows && c < cols) (do
-    let idx = r * rw + colWord c
-    cur <- readMatWord bm idx; writeSTArrayNat arr idx (prim__or_Bits64 cur (colMask c)))
-
-export clearMatrixBit : STBitMatrix s -> (r, c : Nat) -> ST s ()
-clearMatrixBit bm@(MkSTBitMatrix rows cols rw _ arr) r c =
-  whenST (r < rows && c < cols) (do
-    let idx = r * rw + colWord c
-    cur <- readMatWord bm idx
-    writeSTArrayNat arr idx (prim__and_Bits64 cur (prim__xor_Bits64 0xffffffffffffffff (colMask c))))
-
-export testMatrixBit : STBitMatrix s -> (r, c : Nat) -> ST s Bool
-testMatrixBit bm@(MkSTBitMatrix rows cols rw _ _) r c =
-  ifST (r < rows && c < cols)
-    (do cur <- readMatWord bm (r * rw + colWord c); pure (prim__and_Bits64 cur (colMask c) /= 0))
-    (pure False)
-
-export clearMatrixRow : STBitMatrix s -> (r : Nat) -> ST s ()
-clearMatrixRow (MkSTBitMatrix rows _ rw _ arr) r =
-  whenST (r < rows) (forRangeST 0 rw (\w => writeSTArrayNat arr (r * rw + w) 0))
-
-export clearMatrixAll : STBitMatrix s -> ST s ()
-clearMatrixAll (MkSTBitMatrix _ _ _ tw arr) = forRangeST 0 tw (\i => writeSTArrayNat arr i 0)
-
-export copyMatrixRow : STBitMatrix s -> (dstR, srcR : Nat) -> ST s ()
-copyMatrixRow bm@(MkSTBitMatrix rows _ rw _ arr) dstR srcR =
-  whenST (dstR < rows && srcR < rows && dstR /= srcR) (
-    forRangeST 0 rw (\w => do sv <- readMatWord bm (srcR * rw + w); writeSTArrayNat arr (dstR * rw + w) sv))
-
-export orMatrixRow : STBitMatrix s -> (dstR, srcR : Nat) -> ST s Bool
-orMatrixRow bm@(MkSTBitMatrix rows _ rw _ arr) dstR srcR =
-  ifST (dstR < rows && srcR < rows && dstR /= srcR)
-    (foldRangeST 0 rw False (\chg, w => do
-      dv <- readMatWord bm (dstR * rw + w); sv <- readMatWord bm (srcR * rw + w)
-      let u = prim__or_Bits64 dv sv
-      ifST (u /= dv) (do writeSTArrayNat arr (dstR * rw + w) u; pure True) (pure chg)))
-    (pure False)
-
-export andMatrixRow : STBitMatrix s -> (dstR, srcR : Nat) -> ST s ()
-andMatrixRow bm@(MkSTBitMatrix rows _ rw _ arr) dstR srcR =
-  whenST (dstR < rows && srcR < rows && dstR /= srcR) (
-    forRangeST 0 rw (\w => do
-      dv <- readMatWord bm (dstR * rw + w); sv <- readMatWord bm (srcR * rw + w)
-      writeSTArrayNat arr (dstR * rw + w) (prim__and_Bits64 dv sv)))
-
-export diffMatrixRow : STBitMatrix s -> (dstR, srcR : Nat) -> ST s ()
-diffMatrixRow bm@(MkSTBitMatrix rows _ rw _ arr) dstR srcR =
-  whenST (dstR < rows && srcR < rows) (
-    forRangeST 0 rw (\w => do
-      dv <- readMatWord bm (dstR * rw + w); sv <- readMatWord bm (srcR * rw + w)
-      writeSTArrayNat arr (dstR * rw + w) (prim__and_Bits64 dv (prim__xor_Bits64 0xffffffffffffffff sv))))
-
-export rowIsEmptyMatrix : STBitMatrix s -> (r : Nat) -> ST s Bool
-rowIsEmptyMatrix bm@(MkSTBitMatrix rows _ rw _ _) r =
-  ifST (r < rows)
-    (foldRangeST 0 rw True (\empty, w =>
-      ifST empty (do v <- readMatWord bm (r * rw + w); pure (v == 0)) (pure False)))
-    (pure True)
-
-export rowCountMatrix : STBitMatrix s -> (r : Nat) -> ST s Nat
-rowCountMatrix bm@(MkSTBitMatrix rows _ rw _ _) r =
-  ifST (r < rows)
-    (foldRangeST 0 rw 0 (\acc, w => do v <- readMatWord bm (r * rw + w); pure (acc + swarPopcount v)))
-    (pure 0)
-
-export forEachRowBit : STBitMatrix s -> (r : Nat) -> (Nat -> ST s ()) -> ST s ()
-forEachRowBit bm@(MkSTBitMatrix rows _ rw _ _) r f =
-  whenST (r < rows) (forRangeST 0 rw (\wIdx => do
-    word <- readMatWord bm (r * rw + wIdx)
-    whenST (word /= 0) (forRangeST 0 8 (\byteIdx => do
-      let bv = prim__and_Bits64 (prim__shr_Bits64 word (cast (byteIdx * 8))) 0xff
-      whenST (bv /= 0) (forRangeST 0 8 (\bitIdx =>
-        whenST (prim__and_Bits64 bv (prim__shl_Bits64 1 (cast bitIdx)) /= 0)
-          (f (wIdx * 64 + byteIdx * 8 + bitIdx))))))))
-
-export transitiveClosureMatrix : STBitMatrix s -> ST s ()
-transitiveClosureMatrix bm@(MkSTBitMatrix rows cols _ _ _) =
-  forRangeST 0 (min rows cols) (\k => forRangeST 0 (min rows cols) (\i => do
-    edge <- testMatrixBit bm i k; whenST edge (do _ <- orMatrixRow bm i k; pure ())))
+  fillSTArray arr (-1); writeSTRef comps cap

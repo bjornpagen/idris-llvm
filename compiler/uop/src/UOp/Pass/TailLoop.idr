@@ -3,7 +3,7 @@
 ||| Shared tail-pass primitives in flat O(1) `Linear.ST` (`STTables`):
 ||| `NF_MUST_TAIL` / `NF_TRMC_LOOP` flags, `STFnArena` mutable graph builder,
 ||| O(R) memoized region-chain bitsets, iterative Tarjan call-graph SCCs over
-||| `STBitMatrix`/`STIdTable`/`STVec`, trailing-gap safety checks, state-loop
+||| sparse adjacency lists, trailing-gap safety checks, state-loop
 ||| wrapping, and self-recursive `OpTailCall` -> `OpLoop` + `OpJump` promotion.
 module UOp.Pass.TailLoop
 
@@ -532,7 +532,7 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
                       putNodeST arena (MkUOpNode rn.term 0 TUnit rid [resId] InstReturn))
               _ => pure ()))))
 
--- Interprocedural call-graph Iterative Tarjan SCC in Linear.ST (`STBitMatrix` + `STIdTable` + `STVec`)
+-- Interprocedural call-graph Iterative Tarjan SCC in Linear.ST
 
 gpuKernelFlagBit : Bits16
 gpuKernelFlagBit = 4
@@ -559,7 +559,6 @@ record STCallGraph (0 s : Type) where
   nFns   : Nat
   adjTbl : STIdTable s (List Nat)
   ntTbl  : STIdTable s (List Nat)
-  ntMat  : STBitMatrix s
   sccs   : List (List Nat)
 
 buildNameIndexMap : Nat -> List FnGraph -> StrMap Nat -> StrMap Nat
@@ -568,15 +567,18 @@ buildNameIndexMap i (fg :: rest) acc =
   let acc1 = case smLookup fg.fnName acc of Just _ => acc; Nothing => smInsert fg.fnName i acc
   in buildNameIndexMap (S i) rest acc1
 
-||| O(F + E + N log F) interprocedural call graph and Iterative Tarjan SCC
-||| decomposition backed by `STBitMatrix`, `STIdTable`, `STVec`, and `STBitSet`.
+-- Callers are scanned once, in order. A callee needs only its latest
+-- caller and whether that caller has made a non-tail call yet.
+data LastEdge = NoEdge | TailFrom Nat | NonTailFrom Nat
+
+||| O(F + E + N log F) interprocedural call graph and iterative Tarjan SCC
+||| decomposition with O(F + E) graph storage.
 public export
 computeCallGraphST : UIRModule -> ST s (STCallGraph s)
 computeCallGraphST mod = do
   let nFns    = length mod.fns
   let nameMap = buildNameIndexMap 0 mod.fns smEmpty
-  adjMat   <- newSTBitMatrix nFns nFns
-  ntMat    <- newSTBitMatrix nFns nFns
+  seen     <- newSTIdTable nFns NoEdge
   adjTbl   <- newSTIdTable nFns (the (List Nat) [])
   ntTbl    <- newSTIdTable nFns (the (List Nat) [])
   edgesRef <- newSTRef (the Nat 0)
@@ -592,25 +594,25 @@ computeCallGraphST mod = do
       forEachST fg.nodes (\nd => do
         inRet <- testBitST fnRetBS nd.home
         whenST inRet $
-          case (nd.op, nd.arg) of
-            (OpCall, ArgCall _ nm) =>
+          case nd.arg of
+            ArgCall _ nm =>
               whenJustST (smLookup nm nameMap) (\v => do
-                hasA <- testMatrixBit adjMat u v
-                unlessST hasA $ do
-                  setMatrixBit adjMat u v
+                prev <- readIdTableOr seen v NoEdge
+                let hasEdge = case prev of
+                                TailFrom c => c == u
+                                NonTailFrom c => c == u
+                                NoEdge => False
+                    hasNonTail = case prev of
+                                   NonTailFrom c => c == u
+                                   _ => False
+                unlessST hasEdge $ do
                   modifyIdTable adjTbl u (v ::)
                   modifySTRef edgesRef S
-                hasNt <- testMatrixBit ntMat u v
-                unlessST hasNt $ do
-                  setMatrixBit ntMat u v
-                  modifyIdTable ntTbl u (v ::))
-            (OpTailCall, ArgCall _ nm) =>
-              whenJustST (smLookup nm nameMap) (\v => do
-                hasA <- testMatrixBit adjMat u v
-                unlessST hasA $ do
-                  setMatrixBit adjMat u v
-                  modifyIdTable adjTbl u (v ::)
-                  modifySTRef edgesRef S)
+                ifST (nd.op == OpCall)
+                  (unlessST hasNonTail $ do
+                    modifyIdTable ntTbl u (v ::)
+                    writeIdTable seen v (NonTailFrom u))
+                  (unlessST hasEdge (writeIdTable seen v (TailFrom u))))
             _ => pure ()))
   -- Iterative Tarjan SCC (1-based `disc`, 0 = unvisited)
   totalEdges <- readSTRef edgesRef
@@ -680,14 +682,13 @@ computeCallGraphST mod = do
                     whenST (dv < lu) (writeIdTable low u dv)
                   pure True))
   sccs <- toListSTVec sccsVec
-  pure (MkSTCallGraph nFns adjTbl ntTbl ntMat sccs)
+  pure (MkSTCallGraph nFns adjTbl ntTbl sccs)
 
-||| O(1) for singleton SCCs via `STBitMatrix`, O(|scc| + intra-nt-edges) for
-||| multi-function SCCs using a caller-owned scratch `STBitSet`.
+||| O(F + E) over all SCCs. Singletons only need to check for a self edge.
 public export
 sccHasIntraNonTailST : STCallGraph s -> STBitSet s -> List Nat -> ST s Bool
 sccHasIntraNonTailST cg _ [] = pure False
-sccHasIntraNonTailST cg _ [u] = testMatrixBit cg.ntMat u u
+sccHasIntraNonTailST cg _ [u] = elem u <$> readIdTableOr cg.ntTbl u []
 sccHasIntraNonTailST cg scratchBS scc = do
   forEachST scc (setBitST scratchBS)
   hitRef <- newSTRef False

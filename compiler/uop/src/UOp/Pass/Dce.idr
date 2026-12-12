@@ -75,11 +75,16 @@ indexFns i (fg :: rest) = (i, fg) :: indexFns (S i) rest
 buildNameIndex : List (Nat, FnGraph) -> SortedMap String Nat
 buildNameIndex = foldl (\m, (i, fg) => insert fg.fnName i m) empty
 
-addRevEdgeST : STIdTable s (List Nat) -> STBitSet s -> Nat -> Nat -> ST s ()
-addRevEdgeST revCallers seenCallee caller callee =
-  whenST (callee /= caller) (do
-    seen <- testBitST seenCallee callee
-    unlessST seen (do setBitST seenCallee callee; modifyIdTable revCallers callee (caller ::)))
+-- A caller's nodes are contiguous, so its first edge stays at the head
+-- of each callee's reverse list until the next function.
+addRevEdgeST : STIdTable s (List Nat) -> Nat -> Nat -> ST s ()
+addRevEdgeST revCallers caller callee =
+  whenST (callee /= caller) $ do
+    callers <- readIdTableOr revCallers callee []
+    let seen = case callers of
+                 c :: _ => c == caller
+                 [] => False
+    unlessST seen (writeIdTable revCallers callee (caller :: callers))
 
 -- O(V + E) reverse-worklist interprocedural effects
 
@@ -92,13 +97,12 @@ computeFnEffectsMap tenv fns =
   let indexed = indexFns 0 fns; nFns = length indexed; nameToIdx = buildNameIndex indexed
   in runST (\s => do
        effTbl <- newSTIdTable {s} nFns pureEff; revCallers <- newSTIdTable nFns (the (List Nat) [])
-       wl <- newSTWorklist nFns; seenCallee <- newSTBitSet nFns; locRef <- newSTRef pureEff
+       wl <- newSTWorklist nFns; locRef <- newSTRef pureEff
        forEachST indexed (\(i, fg) => do
-         writeSTRef locRef pureEff; clearAllST seenCallee
+         writeSTRef locRef pureEff
          forEachST fg.nodes (\nd =>
-           case (nd.op, nd.arg) of
-             (OpCall,     ArgCall _ nm) => whenJustST (lookup nm nameToIdx) (addRevEdgeST revCallers seenCallee i)
-             (OpTailCall, ArgCall _ nm) => whenJustST (lookup nm nameToIdx) (addRevEdgeST revCallers seenCallee i)
+           case nd.arg of
+             ArgCall _ nm => whenJustST (lookup nm nameToIdx) (addRevEdgeST revCallers i)
              _ => let e = fastNodeLocalEffects tenv (\_ => pureEff) nd
                   in unlessST (canEliminate e) (modifySTRef locRef (\cur => joinEff cur e)))
          loc <- readSTRef locRef
