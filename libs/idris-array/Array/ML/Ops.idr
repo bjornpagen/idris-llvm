@@ -320,17 +320,21 @@ public export
 Show BindingRole where
   show = bindingRoleTag
 
+||| Scaling follows the final addition. Both results may share that sum.
+public export
+data RowResult a = RawRows | ScaledRows a | BothRows a
+
 ||| Operation signature described by an execution plan.
 public export
 data OpKind
   = OpProject Nat Nat Nat Double
-  | OpRowReduce RowReduceKind Nat Nat Double
+  | OpRowReduce RowReduceKind Nat Nat Double (RowResult Double)
   | OpScale Nat Nat Double
 
 public export
 opKindTag : OpKind -> String
 opKindTag (OpProject _ _ _ _)       = "project"
-opKindTag (OpRowReduce kind _ _ _)  = "row_reduce_" ++ rowReduceTag kind
+opKindTag (OpRowReduce kind _ _ _ _) = "row_reduce_" ++ rowReduceTag kind
 opKindTag (OpScale _ _ _)           = "scale"
 
 ||| Concrete binding descriptor for one tensor operand or result.
@@ -512,16 +516,20 @@ planRowReduce : String
              -> PrecisionSpec
              -> RowReduceKind
              -> Double
+             -> RowResult Double
              -> MatrixView m k a
              -> ExecutionPlanDesc
-planRowReduce name target policy prec kind seed x =
+planRowReduce name target policy prec kind seed outputs x =
   let [<r, k] = x.extents
       bIn     = describeBinding "input" RoleReduceInput x
-      bOut    = describeOutputBinding "out" 0 r 1 prec.outputDType
-      bs      = [bIn, bOut]
+      result  = \slot => describeOutputBinding slot 0 r 1 prec.outputDType
+      bs      = bIn :: case outputs of
+                  RawRows => [result "out"]
+                  ScaledRows _ => [result "scaled"]
+                  BothRows _ => [result "out", result "scaled"]
   in MkExecutionPlanDesc
        { planName    = name
-       , opKind      = OpRowReduce kind r k seed
+       , opKind      = OpRowReduce kind r k seed outputs
        , target      = target
        , arithPolicy = policy
        , precision   = prec
@@ -603,7 +611,11 @@ renderAliasTsv g =
 
 opDimsTsv : OpKind -> List String
 opDimsTsv (OpProject m k n seed)    = [show m, show k, show n, formatDoubleToken seed]
-opDimsTsv (OpRowReduce _ m k seed)  = [show m, show k, "1", formatDoubleToken seed]
+opDimsTsv (OpRowReduce _ m k seed outputs) = [show m, show k, "1", formatDoubleToken seed] ++
+  case outputs of
+    RawRows => []
+    ScaledRows f => ["scaled", formatDoubleToken f]
+    BothRows f => ["both", formatDoubleToken f]
 opDimsTsv (OpScale m n factor)      = [show m, "1", show n, formatDoubleToken factor]
 
 ||| Render a single execution plan as tab-separated records (`PLAN`, `BINDING`, `ALIAS`).
@@ -669,10 +681,14 @@ renderOpJson (OpScale m n factor) =
 renderOpJson (OpProject m k n seed) =
   "{\"kind\":\"project\",\"m\":" ++ show m ++ ",\"k\":" ++ show k ++
   ",\"n\":" ++ show n ++ ",\"seed\":" ++ formatDoubleJson seed ++ "}"
-renderOpJson (OpRowReduce kind m k seed) =
+renderOpJson (OpRowReduce kind m k seed outputs) =
   "{\"kind\":\"row_reduce\",\"reduce\":\"" ++ rowReduceTag kind ++
   "\",\"m\":" ++ show m ++ ",\"k\":" ++ show k ++
-  ",\"seed\":" ++ formatDoubleJson seed ++ "}"
+  ",\"seed\":" ++ formatDoubleJson seed ++
+  case outputs of
+    RawRows => "}"
+    ScaledRows f => ",\"outputs\":\"scaled\",\"factor\":" ++ formatDoubleJson f ++ "}"
+    BothRows f => ",\"outputs\":\"both\",\"factor\":" ++ formatDoubleJson f ++ "}"
 
 ||| Render a single execution plan as compact valid JSON.
 public export

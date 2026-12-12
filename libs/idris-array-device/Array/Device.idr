@@ -50,7 +50,7 @@ public export
 data ArrayCall : Type where
   Multiply : Storage a -> ArithPolicy -> Double -> MatrixView m k a -> MatrixView k n a -> ArrayCall
   Gram : MatrixView m k Double -> ArrayCall
-  RowSum : Double -> MatrixView m k Double -> ArrayCall
+  RowSum : Double -> RowResult Double -> MatrixView m k Double -> ArrayCall
   ScaleBy : Double -> MatrixView m n Double -> ArrayCall
 
 data Input : Type where
@@ -67,8 +67,8 @@ describe target (Multiply fmt arith seed x w) =
   (planProjection "projection" target arith (precision fmt) seed x w, [input fmt x, input fmt w])
 describe target (Gram x) =
   (planProjectionTransposed "gram" target StrictOrder f32Precision 0.0 x x, [input Singles x])
-describe target (RowSum seed x) =
-  (planRowReduce "row_sum" target StrictOrder f32Precision ReduceSum seed x, [input Singles x])
+describe target (RowSum seed outputs x) =
+  (planRowReduce "row_sum" target StrictOrder f32Precision ReduceSum seed outputs x, [input Singles x])
 describe target (ScaleBy factor x) =
   (planScale "scale" target factor x, [input Singles x])
 
@@ -103,8 +103,8 @@ checkView storage b =
 dense : TensorBindingDesc -> Bool
 dense x = x.offset == 0 && x.rowStride == x.cols && x.colStride == 1
 
-lower : RowBinding -> ExecutionPlanDesc -> Bits64 -> Either Refusal VerifiedKernel
-lower mode p bits = do
+lower : RowBinding -> ExecutionPlanDesc -> Bits64 -> RowResult Bits64 -> Either Refusal VerifiedKernel
+lower mode p bits outputs = do
   prec <- case p.precision.storageDType of
     F32 => Right PrecF32
     F16 => Right PrecF16F32
@@ -122,8 +122,8 @@ lower mode p bits = do
       if dense a
         then Right (denseGraph p.planName (rows m) n k prec layout (flags p.arithPolicy) bits)
         else refuse UnsupportedShape a.slotName "Use contiguous left-hand rows."
-    (OpRowReduce ReduceSum m _ _, [x, _]) =>
-      Right (rowGraph p.planName (rows m) x (Sum (flags p.arithPolicy) bits))
+    (OpRowReduce ReduceSum m _ _ _, x :: _) =>
+      Right (rowGraph p.planName (rows m) x (Sum (flags p.arithPolicy) bits outputs))
     (OpScale m _ _, [x, _]) => Right (rowGraph p.planName (rows m) x (Scale bits))
     _ => refuse UnsupportedShape p.planName "Use a projection, row sum or scale."
   compiled (verifyKernel fg)
@@ -183,7 +183,8 @@ emit p args verified =
     TargetTpuStableHlo => case lowerUOpWithBindingPlan verified [] of
       Left err => refuse UnsupportedTarget (show err) "Retain the source arithmetic contract on a supported backend."
       Right hlo => Right (Emitted "mlir" hlo.stableHloText
-        ("\"profile\":\"stablehlo\",\"argumentShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.argBindings)))
+        ("\"profile\":\"stablehlo\",\"argumentShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.argBindings)
+          ++ ",\"resultShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.outBindings)))
   where
     argument : Nat -> List Nat -> Nat -> Maybe Integer
     argument slot [n] i = if slot == i then Just (cast n) else Nothing
@@ -234,17 +235,21 @@ export
 compileArray : String -> DeviceTarget -> RowBinding -> ArrayCall -> IO (Either Refusal ())
 compileArray dir target mode call = do
   let (p, sources) = describe target call
-      (rows, literal) = case p.opKind of
-        OpProject m _ _ seed => (m, seed)
-        OpRowReduce _ m _ seed => (m, seed)
-        OpScale m _ factor => (m, factor)
+      (rows, literal, results) = case p.opKind of
+        OpProject m _ _ seed => (m, seed, RawRows)
+        OpRowReduce _ m _ seed outs => (m, seed, outs)
+        OpScale m _ factor => (m, factor, RawRows)
       args : List Nat = case mode of
         StaticRows => []
         RuntimeRows => [rows]
   Just scratch <- newBuffer 8
     | Nothing => pure (refuse CompileError "scalar conversion" "Provide an eight-byte scratch buffer.")
   bits <- payload scratch literal
-  let Right kernel = lower mode p bits | Left err => pure (Left err)
+  outputs <- case results of
+    RawRows => pure RawRows
+    ScaledRows f => ScaledRows <$> payload scratch f
+    BothRows f => BothRows <$> payload scratch f
+  let Right kernel = lower mode p bits outputs | Left err => pure (Left err)
   let Right artifact = emit p args kernel | Left err => pure (Left err)
   if length (nub (map identity sources)) /= length sources
     then pure (refuse InvalidBounds "ambiguous allocation identity"

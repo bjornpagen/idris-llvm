@@ -62,7 +62,8 @@ int main(int argc, char **argv) {
     NSArray *bindings = op[@"bindings"];
     NSMutableDictionary *allocs = [NSMutableDictionary dictionary];
     NSMutableArray<NSMutableData *> *buffers = [NSMutableArray array];
-    NSMutableData *result = nil;
+    struct Output { NSUInteger slot, bytes; };
+    std::vector<Output> results;
     NSUInteger resultBytes = 0, backingBytes = 0;
     for (NSDictionary *b in bindings) {
       const NSUInteger bytes = [b[@"backingBytes"] unsignedIntegerValue];
@@ -71,8 +72,9 @@ int main(int argc, char **argv) {
       NSMutableData *storage = output ? nil : allocs[key];
       if (!storage) {
         if (output) {
-          resultBytes = bytes;
-          result = storage = [NSMutableData dataWithLength:bytes];
+          results.push_back({buffers.count, bytes});
+          resultBytes += bytes;
+          storage = [NSMutableData dataWithLength:bytes];
         } else {
           NSString *file = [key.stringValue stringByAppendingString:@".bin"];
           storage = [NSMutableData dataWithContentsOfFile:file];
@@ -85,7 +87,7 @@ int main(int argc, char **argv) {
       }
       [buffers addObject:storage];
     }
-    if (!result) return fail(@"expected a fresh output");
+    if (results.empty()) return fail(@"expected a fresh output");
     for (NSNumber *scalar in plan[@"args"]) {
       int64_t value = scalar.longLongValue;
       [buffers addObject:[NSMutableData dataWithBytes:&value length:sizeof(value)]];
@@ -162,15 +164,18 @@ int main(int argc, char **argv) {
       gpu.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e6);
 #endif
     }
+    printf("completed=%zu/%lu setup_us=%.3f backing_bytes=%lu footprint_bytes=%llu outputs=%lu",
+           complete, iterations, setup, backingBytes, footprint(), resultBytes / sizeof(float));
+    for (auto [slot, bytes] : results) {
 #ifdef ARRAY_ENTRY
-    const float *values = static_cast<const float *>(result.bytes);
+      const float *values = static_cast<const float *>(args[slot]);
 #else
-    const float *values = static_cast<const float *>([[bound objectForKey:result] contents]);
+      const float *values = static_cast<const float *>(slots[slot].contents);
 #endif
-    double sum = 0;
-    for (NSUInteger i = 0; i < resultBytes / sizeof(float); ++i) sum += values[i];
-    printf("completed=%zu/%lu setup_us=%.3f backing_bytes=%lu footprint_bytes=%llu outputs=%lu sum=%.17g",
-           complete, iterations, setup, backingBytes, footprint(), resultBytes / sizeof(float), sum);
+      double sum = 0;
+      for (NSUInteger i = 0; i < bytes / sizeof(float); ++i) sum += values[i];
+      printf(" %s_sum=%.17g", [bindings[slot][@"slot"] UTF8String], sum);
+    }
     report("host", wall);
     if (!gpu.empty()) report("gpu", gpu);
     puts("");

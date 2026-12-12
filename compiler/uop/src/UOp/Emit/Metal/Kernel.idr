@@ -38,6 +38,20 @@ record MetalEmitResult where
 flushPureM : FnGraph -> IndexedGraph -> RegionId -> Nat -> MetalState -> Either String MetalState
 flushPureM fg ig rid indent = flushReadyPure fg.nodes rid ig (emitPureNode ig indent) (.emitted)
 
+-- The 2D launch proves a root range and its direct child. Both local and
+-- global axes follow this nesting. A local extent fits in one group along
+-- its dimension, so the other dimension cannot replicate its iterations.
+threadCoord : FnGraph -> IndexedGraph -> UOpNode -> AxisKind -> Either String (Maybe String)
+threadCoord fg ig n axis =
+  let dim = if not ig.use2D then "" else if n.home == fg.root then "2.y" else "2.x"
+  in case axis of
+    AxisGlobal => Right (Just ("gid" ++ dim))
+    AxisLocal => Right (Just ("lid" ++ dim))
+    AxisWarp => Right (Just "simd_lane")
+    AxisLoop => Right Nothing
+    AxisUnroll => Right Nothing
+    _ => Left ("unsupported Metal range axis " ++ axisKindName axis)
+
 emitJoinOrLoop : IndexedGraph -> Bool -> UOpNode -> Nat -> MetalState -> Either String MetalState
 emitJoinOrLoop ig isJoin nd indent st0 =
   case nd.arg of
@@ -156,35 +170,14 @@ mutual
                     let iv   = "v" ++ show p0
                         extS = nameOf st ext
                         st1  = bindVar p0 iv st
-                    in case ax of
-                         AxisGlobal =>
-                           let (coord, st2) =
-                                 if ig.use2D then
-                                   if st1.globalAxisIdx == 0
-                                     then ("long(gid2.y)", { globalAxisIdx := S st1.globalAxisIdx } st1)
-                                     else ("long(gid2.x)", { globalAxisIdx := S st1.globalAxisIdx } st1)
-                                 else ("long(gid)", st1)
-                               st3 = emitLine indent ("const long " ++ iv ++ " = " ++ coord ++ "; if (" ++ iv ++ " < " ++ extS ++ ") {") st2
-                           in do
-                             st4 <- emitRegionM fg ig depth body.rgnId (S indent) Nothing st3
-                             Right (emitLine indent "}" st4)
-                         AxisLocal =>
-                           let (coord, st2) =
-                                 if ig.use2D then
-                                   if st1.localAxisIdx == 0
-                                     then ("long(lid2.y)", { localAxisIdx := S st1.localAxisIdx } st1)
-                                     else ("long(lid2.x)", { localAxisIdx := S st1.localAxisIdx } st1)
-                                 else ("long(lid)", st1)
-                               st3 = emitLine indent ("const long " ++ iv ++ " = " ++ coord ++ "; if (" ++ iv ++ " < " ++ extS ++ ") {") st2
-                           in do
-                             st4 <- emitRegionM fg ig depth body.rgnId (S indent) Nothing st3
-                             Right (emitLine indent "}" st4)
-                         AxisWarp =>
-                           let st2 = emitLine indent ("const long " ++ iv ++ " = long(simd_lane); if (" ++ iv ++ " < " ++ extS ++ ") {") st1
+                    in case threadCoord fg ig nd ax of
+                         Left err => Left err
+                         Right (Just coord) =>
+                           let st2 = emitLine indent ("const long " ++ iv ++ " = long(" ++ coord ++ "); if (" ++ iv ++ " < " ++ extS ++ ") {") st1
                            in do
                              st3 <- emitRegionM fg ig depth body.rgnId (S indent) Nothing st2
                              Right (emitLine indent "}" st3)
-                         _ =>
+                         Right Nothing =>
                            let st2 = if ax == AxisUnroll then emitLine indent "#pragma unroll" st1 else st1
                                st3 = emitLine indent ("for (long " ++ iv ++ " = 0l; " ++ iv ++ " < " ++ extS ++ "; ++" ++ iv ++ ") {") st2
                            in do

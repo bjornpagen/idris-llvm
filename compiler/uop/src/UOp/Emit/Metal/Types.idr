@@ -259,12 +259,10 @@ record MetalState where
   emitted       : SS.SortedSet UOpId
   views         : SM.SortedMap UOpId ArrayViewInfo
   pendingJoins  : List RegionId
-  globalAxisIdx : Nat
-  localAxisIdx  : Nat
 
 public export
 initMetalState : MetalState
-initMetalState = MkMetalState [] SM.empty SS.empty SM.empty [] 0 0
+initMetalState = MkMetalState [] SM.empty SS.empty SM.empty []
 
 public export
 indentStr : Nat -> String

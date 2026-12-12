@@ -353,13 +353,42 @@ denseGraph nm rows cols inner prec layout redFl seed =
 ||| Both consumers read the original backing. A transpose exchanges
 ||| coefficients, and a broadcast has a zero coefficient.
 public export
-data RowAction = Scale Bits64 | Sum Bits16 Bits64
+data RowAction = Scale Bits64 | Sum Bits16 Bits64 (RowResult Bits64)
+
+scaleInto : RegionId -> UOpId -> Bits64 -> UOpId -> UOpId -> BuildM UOpId
+scaleInto r dst bits index val = do
+  factor <- emitFloatBits TF32 bits r
+  scaled <- emitAlu AluFMul TF32 r [val, factor]
+  emitStore r dst index scaled
+
+-- The writer closes over the result parameters of this signature.
+-- Every store consumes the same completed reduction directly.
+data RowBody = MapBody UOpId Bits64
+             | FoldBody Bits16 Bits64 (UOpId -> UOpId -> BuildM (List UOpId))
 
 export
 rowGraph : String -> RowExtent -> TensorBindingDesc -> RowAction -> FnGraph
 rowGraph nm rows x action =
-  let arr = TLArray 1 TF32
-  in arrayKernel nm rows [(arr, Borrow), (arr, Unique)] $ \[src, dst], m => do
+  let src = (TLArray 1 TF32, Borrow)
+      out = (TLArray 1 TF32, Unique)
+  in case action of
+       Scale f => arrayKernel nm rows [src, out] $ \[buf, dst] => build buf (MapBody dst f)
+       Sum flags seed RawRows => arrayKernel nm rows [src, out] $ \[buf, dst] =>
+         build buf (FoldBody flags seed (\i, red => do
+           st <- emitStore 1 dst i red
+           pure [st]))
+       Sum flags seed (ScaledRows f) => arrayKernel nm rows [src, out] $ \[buf, dst] =>
+         build buf (FoldBody flags seed (\i, red => do
+           st <- scaleInto 1 dst f i red
+           pure [st]))
+       Sum flags seed (BothRows f) => arrayKernel nm rows [src, out, out] $ \[buf, raw, dst] =>
+         build buf (FoldBody flags seed (\i, red => do
+           st <- emitStore 1 raw i red
+           scaled <- scaleInto 1 dst f i red
+           pure [st, scaled]))
+  where
+    build : UOpId -> RowBody -> UOpId -> BuildM (UOpId, List RegionNode)
+    build src body m = do
        n <- emitI64 (cast x.cols) 0
        rs <- emitI64 (cast x.rowStride) 0
        cs <- emitI64 (cast x.colStride) 0
@@ -371,22 +400,20 @@ rowGraph nm rows x action =
        base <- emitAlu AluAdd i64T 2 [ri, cj]
        ix <- emitAlu AluAdd i64T 2 [base, off]
        val <- emitLoad TF32 2 src ix
-       (stmts, inner) <- case action of
-         Scale bits => do
-           factor <- emitFloatBits TF32 bits 2
-           scaled <- emitAlu AluFMul TF32 2 [val, factor]
+       (stmts, inner) <- case body of
+         MapBody dst bits => do
            start <- emitAlu AluMul i64T 2 [i, n]
            out <- emitAlu AluAdd i64T 2 [start, j]
-           store <- emitStore 2 dst out scaled
+           store <- scaleInto 2 dst bits out val
            ret <- emitUnitRet 2
            loop <- emitRange nfGpuKernel AxisGlobal 1 n 2
            pure (the (List UOpId) [loop], MkRegionNode 2 (Just 1) RgnRangeBody [j] [val, store] ret)
-         Sum flags bits => do
+         FoldBody flags bits write => do
            ret <- emitReturn 2 val
            seed <- emitFloatBits TF32 bits 1
            red <- emitReduce flags AcAdd TF32 1 n seed 2
-           store <- emitStore 1 dst i red
-           pure (the (List UOpId) [red, store], MkRegionNode 2 (Just 1) RgnReduceBody [j] [val] ret)
+           stores <- write i red
+           pure (red :: stores, MkRegionNode 2 (Just 1) RgnReduceBody [j] [val] ret)
        exit <- emitUnitRet 1
        outer <- emitRange nfGpuKernel AxisGlobal 0 m 1
        pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [i] stmts exit, inner])

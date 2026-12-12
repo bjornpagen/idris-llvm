@@ -43,19 +43,26 @@ Eq AffineBound where
   BoundArg a == BoundArg b = a == b
   _ == _ = False
 
-||| Keep the binary64 payload until the explicit narrowing to binary32.
-||| The seed is observed even when no element of the row is read.
+||| A row can expose the ordered result, a scaled result, or both.
+||| Scaling follows the reduction, including when it returns the seed.
 public export
-data ArrayAction = ScaleMap Bits64 | SumRows Bits64 FpContract
+data SumOutput
+  = SumOnly Nat
+  | ScaledOnly Bits64 Nat
+  | SumAndScaled Nat Bits64 Nat
+
+||| Keep the binary64 payload until the explicit narrowing to binary32.
+public export
+data ArrayAction = ScaleMap Bits64 Nat | SumRows Bits64 FpContract SumOutput
 
 ||| The single read is at offset + row * rowStride + col * colStride.
 ||| A zero stride broadcasts. The caller owns the allocation extent and
-||| must establish exclusivity of the contiguous output.
+||| must establish exclusivity of every contiguous output.
 public export
 record ArrayKernel where
   constructor MkArrayKernel
   rows, cols : AffineBound
-  inputSlot, outputSlot : Nat
+  inputSlot : Nat
   offset, rowStride, colStride : Nat
   action : ArrayAction
 
@@ -158,6 +165,37 @@ counted fg parent n = do
     then Right (MkCounted bound iv body)
     else Left RejectNoContractionNest
 
+output : FnGraph -> UOpId -> Either ContractionReject (Nat, UOpId, UOpId)
+output fg id = do
+  st <- node fg id
+  let (InstStore StoreRaw, TUnit, [dst, ix, val]) = (st.instr, st.ty, st.src)
+        | _ => Left RejectNoOutputStore
+  slot <- node fg dst >>= slotOf fg (TLArray 1 TF32) Unique
+  Right (slot, ix, val)
+
+scale : FnGraph -> UOpId -> UOpId -> Either ContractionReject Bits64
+scale fg source scaled = do
+  (v, coeff) <- binary fg TF32 AluFMul scaled
+  if v == source then floatOperand fg coeff
+                 else Left (RejectUnsupportedEpilogue "unrelated scale operand")
+
+||| Preserve both the value and the order of the stores. Unique arguments
+||| require disjoint bindings, and the same destination cannot occur twice.
+rowOutputs : FnGraph -> UOpId -> UOpId -> List UOpId -> Either ContractionReject SumOutput
+rowOutputs fg i red [st] = do
+  (slot, ix, val) <- output fg st
+  if ix /= i then Left RejectNoOutputStore
+    else if val == red then Right (SumOnly slot)
+    else [| ScaledOnly (scale fg red val) (pure slot) |]
+rowOutputs fg i red [raw, scaled] = do
+  (first, ix, val) <- output fg raw
+  (second, jx, result) <- output fg scaled
+  bits <- scale fg red result
+  if ix == i && jx == i && val == red && first /= second
+    then Right (SumAndScaled first bits second)
+    else Left (RejectUnsupportedEpilogue "expected distinct raw and scaled row outputs")
+rowOutputs _ _ _ _ = Left (RejectUnsupportedEpilogue "unaccounted row statements")
+
 ||| A verified function anchors heap reads and effects in statement spines.
 ||| Consume the entire three-region spine, including all return values.
 ||| Any extra use or effect keeps the ordinary graph lowering.
@@ -174,46 +212,39 @@ parseArrayKernel (MkVerifiedKernel fg) = do
   let (inner :: rest) = row.body.stmts | _ => Left RejectNoContractionNest
   axis <- node fg inner
   col <- counted fg row.body axis
-  -- Only the map has a second free axis. The reduction stores once
-  -- outside its loop and returns exactly the read value on every step.
-  (loadId, storeId, action) <- case (axis.instr, rest, col.body.stmts) of
+  -- Only the map has a second free axis. A reduction stores its results
+  -- outside the loop and returns exactly the read value on every step.
+  (loadId, action) <- case (axis.instr, rest, col.body.stmts) of
     (InstRange _ _, [], [ld, st]) => do
       unitExit fg col.body
-      store <- node fg st
-      let [_, ix, v] = store.src | _ => Left RejectNoOutputStore
+      (slot, ix, v) <- output fg st
       (base, j) <- binary fg i64 AluAdd ix
       (i, width) <- binary fg i64 AluMul base
       stride <- affineBound fg width
-      (read, coeff) <- binary fg TF32 AluFMul v
-      bits <- floatOperand fg coeff
-      if i == row.iv && j == col.iv && stride == col.extent && read == ld
-        then Right (ld, st, ScaleMap bits)
+      bits <- scale fg ld v
+      if i == row.iv && j == col.iv && stride == col.extent
+        then Right (ld, ScaleMap bits slot)
         else Left (RejectUnsupportedEpilogue "expected contiguous scaled map")
-    (InstReduce AcAdd _, [st], [ld]) => do
+    (InstReduce AcAdd _, stores, [ld]) => do
       let [_, seed] = axis.src | _ => Left RejectNoContractionNest
       bits <- floatOperand fg seed
       value <- returned fg col.body
-      store <- node fg st
-      let [_, i, v] = store.src | _ => Left RejectNoOutputStore
-      if i == row.iv && v == inner && value == ld
-        then Right (ld, st, SumRows bits (parseFpContract axis.flags))
+      outputs <- rowOutputs fg row.iv inner stores
+      if value == ld
+        then Right (ld, SumRows bits (parseFpContract axis.flags) outputs)
         else Left (RejectUnsupportedEpilogue "expected contiguous row sum")
     _ => Left (RejectUnsupportedEpilogue "unaccounted statement in array body")
   load <- node fg loadId
   let (InstLoad LoadBorrow, TF32, [src, ix]) = (load.instr, load.ty, load.src)
         | _ => Left (RejectMissingOperand "borrowed f32 read")
-  store <- node fg storeId
-  let (InstStore StoreRaw, TUnit, [dst, _, _]) = (store.instr, store.ty, store.src)
-        | _ => Left RejectNoOutputStore
   input <- node fg src >>= slotOf fg (TLArray 1 TF32) Borrow
-  output <- node fg dst >>= slotOf fg (TLArray 1 TF32) Unique
   (off, rs, cs) <- inputMap fg row.iv col.iv ix
   -- Shape verification establishes scope. Even an unreferenced read
   -- or effect outside the matched spines cannot disappear on emission.
-  let consumed = [outer, inner, loadId, storeId, root.term, row.body.term, col.body.term]
+  let consumed = [outer, root.term, row.body.term, col.body.term] ++ row.body.stmts ++ col.body.stmts
   case find (uncovered consumed) fg.nodes of
     Just n => Left (RejectUnsupportedEpilogue ("unaccounted " ++ opName n.op ++ " in array graph"))
-    Nothing => Right (MkArrayKernel row.extent col.extent input output off rs cs action)
+    Nothing => Right (MkArrayKernel row.extent col.extent input off rs cs action)
   where
     uncovered : List UOpId -> UOpNode -> Bool
     uncovered ids n = case n.instr of

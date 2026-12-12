@@ -14,7 +14,7 @@ import System.File
 %default total
 
 usage : String
-usage = "resident_projection DIR cpu|metal|sm_86|tpu static|dynamic product|half|bf16|transpose|gram|sum|scale M K N"
+usage = "resident_projection DIR cpu|metal|sm_86|tpu static|dynamic product|half|bf16|transpose|gram|sum|scaled|fanout|scale M K N"
 
 refuse : String -> Either Refusal a
 refuse msg = Left (MkRefusal msg "resident_projection" UnsupportedShape usage)
@@ -47,7 +47,9 @@ operation "bf16" m k n = Right (Multiply BrainBits StrictOrder 0.0
   (fillView 1 [<m,k] BF16 CallerInput 0x3F80) (fillView 2 [<k,n] BF16 ResidentReadOnly 0x3F00))
 operation "transpose" m k n = Right (Multiply Singles StrictOrder 0.0 (signal m k) (transposeView (weights n k)))
 operation "gram" m k _ = Right (Gram (signal m k))
-operation "sum" m k _ = Right (RowSum 1.5 (signal m k))
+operation "sum" m k _ = Right (RowSum 1.5 RawRows (signal m k))
+operation "scaled" m k _ = Right (RowSum 1.5 (ScaledRows 0.5) (signal m k))
+operation "fanout" m k _ = Right (RowSum 1.5 (BothRows 0.5) (signal m k))
 operation "scale" m k _ = do
   let width = 2 * k + 1
       samples = tabulate [<m * width] (\[<i] => sample (finToNat i))

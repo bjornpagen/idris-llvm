@@ -193,8 +193,21 @@ dot op =
 
 -- The literal's exact 64-bit payload survives the same explicit narrowing
 -- on the host and in the UOp expression, including signed zero.
-literal : Bits64 -> String
-literal bits = "  %literal = fptrunc double bitcast (i64 " ++ show bits ++ " to double) to float"
+literal : String -> Bits64 -> String
+literal name bits = "  " ++ name ++ " = fptrunc double bitcast (i64 " ++ show bits ++ " to double) to float"
+
+-- Both results use the same completed fold. No input is reread and the
+-- scale never crosses a rounding point in the reduction.
+sumOutput : SumOutput -> List String
+sumOutput result =
+  let save = \slot => address "float" "%raw" slot "%row" "1" "0" ++ [store "%raw" "float" "%sum"]
+      scale = \bits, slot =>
+        [literal "%factor" bits, "  %scaled = fmul float %sum, %factor"] ++
+        address "float" "%out" slot "%row" "1" "0" ++ [store "%out" "float" "%scaled"]
+  in case result of
+    SumOnly dst => save dst
+    ScaledOnly bits dst => scale bits dst
+    SumAndScaled raw bits dst => save raw ++ scale bits dst
 
 arrayBody : ArrayKernel -> List String
 arrayBody op =
@@ -204,13 +217,13 @@ arrayBody op =
       rows = \body => tiles "row" op.rows 1 $ \_, _, _ =>
                ["  %row.base = mul i64 %row, " ++ show op.rowStride] ++ body
   in case op.action of
-    ScaleMap bits =>
-      literal bits :: rows (tiles "col" op.cols 1 $ \_, _, _ =>
-        readAt "%item" ++ ["  %scaled = fmul float %item, %literal"] ++
-        address "float" "%out" op.outputSlot "%row" (bound op.cols) "%col" ++ [store "%out" "float" "%scaled"])
-    SumRows bits _ =>
-      literal bits :: rows (reduce "col" op.cols "float" "%literal" ["%sum"] (readAt "%sum.term") ++
-        address "float" "%out" op.outputSlot "%row" "1" "0" ++ [store "%out" "float" "%sum"])
+    ScaleMap bits dst =>
+      literal "%factor" bits :: rows (tiles "col" op.cols 1 $ \_, _, _ =>
+        readAt "%item" ++ ["  %scaled = fmul float %item, %factor"] ++
+        address "float" "%out" dst "%row" (bound op.cols) "%col" ++ [store "%out" "float" "%scaled"])
+    SumRows seed _ result =>
+      literal "%seed" seed :: rows (reduce "col" op.cols "float" "%seed" ["%sum"] (readAt "%sum.term") ++
+        sumOutput result)
 
 ||| The bridge verifies the graph and provides nonnegative dimensions,
 ||| in-range views, a fresh output, and a validated LLVM symbol.
