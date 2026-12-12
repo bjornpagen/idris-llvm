@@ -67,44 +67,77 @@ tryCollapseUniformJumpSwitchST nm rm rq fg = do
 
 -- Rule 2: Single-predecessor join inlining
 
-trySinglePredJoinST : Nat -> STTable s UOpNode -> STTable s RegionNode ->
-                      RegionId -> Nat -> UOpId -> RegionId -> List RegionId ->
-                      FnGraph -> ST s (Maybe FnGraph)
-trySinglePredJoinST rLim nm rm ownerR si jStmt jr [jmpR] fg = do
-  desc <- isRgnDescendantST rLim rm jmpR jr
-  ifST (desc || jr == fg.root) (pure Nothing) (do
-    mJrn   <- lookupST rm jr
-    mJmprn <- lookupST rm jmpR
-    mOrn   <- lookupST rm ownerR
-    case (mJrn, mJmprn, mOrn) of
-      (Just jrn, Just jmprn, Just _) => do
-        mJmpNd <- lookupST nm jmprn.term
-        case mJmpNd of
-          Nothing => pure Nothing
-          Just jmpNd =>
-            ifST (length jmpNd.src /= length jrn.params) (pure Nothing) (do
-              let nCap = maxNodeCapI fg.nodes
-                  nLim = S (length fg.nodes)
-              subst  <- newSTTable nCap
-              killed <- newSTBitSet nCap
-              setBitST killed jStmt; setBitST killed jmprn.term
-              forEachST (zip jrn.params jmpNd.src) (\(p, a) => do insertST subst p a; setBitST killed p)
-              let hasSub = not (null jrn.params)
-              nds' <- mapListST (\nd => do
-                let h' = if nd.home == jr then jmpR else nd.home
-                k <- testBitST killed nd.nodeId
-                ifST k (pure (mkUnitTombstoneNode nd.nodeId h')) (do
-                  s' <- ifST hasSub (mapListST (resolveSubstST nLim subst) nd.src) (pure nd.src)
-                  pure ({ home := h', src := s' } nd))) fg.nodes
-              let rgs' = mapMaybe (\rn =>
-                           if rn.rgnId == jr then Nothing
-                           else
-                             let rn1 = { parent := if rn.parent == Just jr then Just jmpR else rn.parent } rn
-                                 rn2 = if rn1.rgnId == ownerR then { stmts := removeAt si rn1.stmts } rn1 else rn1
-                             in Just (if rn2.rgnId == jmpR then { stmts := rn2.stmts ++ jrn.stmts, term := jrn.term } rn2 else rn2)) fg.regions
-              pure (Just ({ nodes := nds', regions := rgs' } fg)))
-      _ => pure Nothing)
-trySinglePredJoinST _ _ _ _ _ _ _ _ _ = pure Nothing
+-- A join moves to its sole predecessor. Sibling moves on disjoint
+-- regions commute, so their edits share one SSA substitution walk.
+record JoinMove where
+  constructor MoveJoin
+  owner, body, predR : RegionNode
+  slot : Nat
+  stmt : UOpId
+  args : List UOpId
+
+siblings : JoinMove -> Bool
+siblings m = m.predR.parent == Just m.owner.rgnId && m.body.parent == Just m.owner.rgnId
+
+data JoinStep = Searching | Moving JoinMove (List JoinMove) | Rewritten FnGraph
+
+-- Nonlocal moves can change another candidate's ancestry. Commit them alone.
+canContinue : JoinStep -> Bool
+canContinue Searching = True
+canContinue (Moving m _) = siblings m
+canContinue (Rewritten _) = False
+
+planMoveST : Nat -> STTable s UOpNode -> STTable s RegionNode -> STBitSet s ->
+             RegionNode -> Nat -> UOpId -> RegionId -> RegionId -> RegionId -> JoinStep -> ST s JoinStep
+planMoveST rLim nm rm used owner si jStmt jr jmpR root step = do
+  Just jrn <- lookupST rm jr | Nothing => pure step
+  Just jmprn <- lookupST rm jmpR | Nothing => pure step
+  usedOwner <- testBitST used owner.rgnId
+  usedBody <- testBitST used jr
+  usedPred <- testBitST used jmpR
+  ifST (jr == root || usedOwner || usedBody || usedPred) (pure step) (do
+    Just jmp <- lookupST nm jmprn.term | Nothing => pure step
+    desc <- isRgnDescendantST rLim rm jmpR jr
+    let move = MoveJoin owner jrn jmprn si jStmt jmp.src
+        reserve = do setBitST used owner.rgnId; setBitST used jr; setBitST used jmpR
+    ifST (desc || length jmp.src /= length jrn.params) (pure step) (case step of
+      Searching => do reserve; pure (Moving move [])
+      Moving first ms => ifST (siblings move) (do reserve; pure (Moving first (move :: ms))) (pure step)
+      Rewritten _ => pure step))
+
+applyMovesST : Nat -> STTable s RegionNode -> List JoinMove -> FnGraph -> ST s FnGraph
+applyMovesST rCap rm moves fg = do
+  let nCap = maxNodeCapI fg.nodes
+      nLim = S (length fg.nodes)
+      hasSub = any (\m => not (null m.body.params)) moves
+  subst <- newSTTable nCap
+  killed <- newSTBitSet nCap
+  dest <- newSTTable rCap
+  forEachST moves (\m => do
+    let owner = { stmts := removeAt m.slot m.owner.stmts } m.owner
+        predR = if owner.rgnId == m.predR.rgnId then owner else m.predR
+    setBitST killed m.stmt; setBitST killed predR.term
+    forEachST (zip m.body.params m.args) (\(p, a) => do insertST subst p a; setBitST killed p)
+    insertST dest m.body.rgnId predR.rgnId
+    deleteST rm m.body.rgnId
+    insertST rm owner.rgnId owner
+    insertST rm predR.rgnId ({ stmts := predR.stmts ++ m.body.stmts, term := m.body.term } predR))
+  nds' <- mapListST (\nd => do
+    h' <- lookupOrST dest nd.home nd.home
+    k <- testBitST killed nd.nodeId
+    ifST k (pure (mkUnitTombstoneNode nd.nodeId h')) (do
+      s' <- ifST hasSub (mapListST (resolveSubstST nLim subst) nd.src) (pure nd.src)
+      pure ({ home := h', src := s' } nd))) fg.nodes
+  rs <- newSTVec (length fg.regions)
+  forEachST fg.regions (\orig => do
+    Just rn <- lookupST rm orig.rgnId | Nothing => pure ()
+    parent <- case rn.parent of
+      Nothing => pure Nothing
+      Just p => map Just (lookupOrST dest p p)
+    _ <- pushSTVec rs ({ parent := parent } rn)
+    pure ())
+  rgs' <- toListSTVec rs
+  pure ({ nodes := nds', regions := rgs' } fg)
 
 -- Rule 3: Injective known-Con join threading (zero code duplication)
 
@@ -287,36 +320,37 @@ simplifyJoinsST fg0 =
                     case (tn.op, tn.arg) of
                       (OpJump, ArgJump j) => modifyST jMap j (\cur => Just (r :: fromMaybe [] cur))
                       _ => pure ())))
-              stepRef <- newSTRef (the (Maybe FnGraph) Nothing)
+              stepRef <- newSTRef Searching
+              used <- newSTBitSet rCap
               forEachST rq (\ownerR => do
-                done <- readSTRef stepRef
-                whenST (isNothing done) (do
-                  morn <- lookupST rm ownerR
-                  whenJustST morn (\rn => do
-                    siRef <- newSTRef (the Nat 0)
-                    forEachST rn.stmts (\jStmt => do
-                      doneS <- readSTRef stepRef
-                      si    <- readSTRef siRef; writeSTRef siRef (S si)
-                      whenST (isNothing doneS) (do
-                        mjnd <- lookupST nm jStmt
-                        whenJustST mjnd (\jnd =>
-                          case (jnd.op, jnd.arg) of
-                            (OpJoin, ArgRegion jr) => do
-                              jrs <- lookupOrST jMap jr []
-                              m2  <- trySinglePredJoinST rLim nm rm ownerR si jStmt jr jrs g
-                              case m2 of
-                                Just g2 => writeSTRef stepRef (Just g2)
-                                Nothing => do
-                                  m3 <- tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR si jStmt jr jrs g
-                                  case m3 of
-                                    Just g3 => writeSTRef stepRef (Just g3)
-                                    Nothing => do
-                                      m4 <- tryUnboxJoinParamST rLim nm rm reachBits jr jrs g
-                                      whenJustST m4 (\g4 => writeSTRef stepRef (Just g4))
-                            _ => pure ()))))))
-              mNext <- readSTRef stepRef
-              case mNext of
-                Just g2 => do writeSTRef gRef g2; modifySTRef cntRef S; pure True
-                Nothing => pure False)
+                step <- readSTRef stepRef
+                whenST (canContinue step) (do
+                  Just rn <- lookupST rm ownerR | Nothing => pure ()
+                  siRef <- newSTRef (the Nat 0)
+                  forEachST rn.stmts (\jStmt => do
+                    si <- readSTRef siRef; writeSTRef siRef (S si)
+                    cur <- readSTRef stepRef
+                    whenST (canContinue cur) (do
+                      Just jnd <- lookupST nm jStmt | Nothing => pure ()
+                      InstJoin jr <- pure jnd.instr | _ => pure ()
+                      jrs <- lookupOrST jMap jr []
+                      case (jrs, cur) of
+                        ([jmpR], _) => do
+                          next <- planMoveST rLim nm rm used rn si jStmt jr jmpR g.root cur
+                          writeSTRef stepRef next
+                        (_ :: _ :: _, Searching) => do
+                          m3 <- tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR si jStmt jr jrs g
+                          case m3 of
+                            Just g3 => writeSTRef stepRef (Rewritten g3)
+                            Nothing => do
+                              m4 <- tryUnboxJoinParamST rLim nm rm reachBits jr jrs g
+                              whenJustST m4 (\g4 => writeSTRef stepRef (Rewritten g4))
+                        _ => pure ()))))
+              case !(readSTRef stepRef) of
+                Searching => pure False
+                Rewritten g2 => do writeSTRef gRef g2; modifySTRef cntRef S; pure True
+                Moving first ms => do
+                  g2 <- applyMovesST rCap rm (first :: ms) g
+                  writeSTRef gRef g2; modifySTRef cntRef (+ S (length ms)); pure True)
         gOut <- readSTRef gRef; cnt <- readSTRef cntRef
         pure (gOut, cnt))
