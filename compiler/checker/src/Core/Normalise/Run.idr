@@ -2034,7 +2034,7 @@ mutual
   public export
   data ReadsBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {bound, free : Scope} ->
                    Bounds bound -> Env Term free -> NF free -> Term (bound ++ free) -> Type where
-    QBind : ScopeRuns src defs sc (MkClosure Whole defaultOpts LocalEnv.empty env (Ref fc Bound (levelName level))) scNF ->
+    QBind : ScopeRuns src defs sc (MkClosure Whole Core.Value.defaultOpts LocalEnv.empty env (Ref fc Bound (levelName level))) scNF ->
             ReadsBack src defs mode (level + 1) (Add n (levelName level) bounds) env scNF sc' ->
             BinderReadsBack src defs mode level bounds env b b' ->
             ReadsBack src defs mode level bounds env (NBind fc n b sc) (Bind fc n b' sc')
