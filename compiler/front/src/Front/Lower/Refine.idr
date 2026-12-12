@@ -212,6 +212,16 @@ hasEmptyErasedWitness lenv = do
         else walkTele (subst v sc) vs
       _ => pure False
 
+-- Two outer indices that name the same unshifted constructor binder agree.
+-- Prefer the first other runtime variable in lexical order.
+total
+equalRefinement : List (Nat, Nat, Nat) -> List (Nat, UOpId, Ty) ->
+                  (Nat, Nat, Nat) -> Maybe (Nat, UOpId, Ty)
+equalRefinement pairs ((ri, u, t) :: rs) p@(outIdx, bPos, Z) =
+  if ri /= outIdx && elem (ri, bPos, 0) pairs then Just (outIdx, u, t)
+  else equalRefinement pairs rs p
+equalRefinement _ _ _ = Nothing
+
 ||| Refine lexical environment and constructor fields for a matched GADT constructor branch.
 ||| Returns `Nothing` when the constructor's index pattern conflicts with the scrutinee type.
 public export
@@ -252,22 +262,19 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
             else (rest, b1)
           Nothing => (rest, b1)
   let (fromFields, bOut) = buildFromFields pairs bIn
-  let fromEq = mapMaybe (\(outIdx, bPos, d) =>
-        if d /= 0 then Nothing
-        else map (\(_, u, t) => (outIdx, u, t))
-               (find (\(ri, _, _) => ri /= outIdx && elem (ri, bPos, 0) pairs) rtVars)) pairs
+  let known = fromFields ++ mapMaybe (equalRefinement pairs rtVars) pairs
   let exts = collectCtorExtractions cTy normScrut ++ collectCtorExtractions cTy scrutTyTerm
   let resolveExtract : List (Nat, Nat, Nat) -> FnBuilder -> Core (List (Nat, UOpId, Ty), FnBuilder)
       resolveExtract [] b = pure ([], b)
       resolveExtract ((outIdx, bPos, d) :: ps) b = do
         (rest, b1) <- resolveExtract ps b
-        if d /= 0 || any (\(oi, _, _) => oi == outIdx) (fromFields ++ fromEq)
+        if d /= 0 || isJust (lookup outIdx known)
           then pure (rest, b1)
-          else case find (\(ri, bp, _, _, _) => bp == bPos && any (\(r, _, _) => r == ri) rtVars) exts of
+          else case find (\(ri, bp, _, _, _) => bp == bPos && isJust (lookup ri rtVars)) exts of
           Nothing => pure (rest, b1)
           Just (rtIdx, _, cn, argIdx, nCArgs) =>
-            case find (\(r, _, _) => r == rtIdx) rtVars of
-              Just (_, u, TSum sid) => do
+            case lookup rtIdx rtVars of
+              Just (u, TSum sid) => do
                 fullCn <- toFullNames cn
                 st <- get LSt
                 let Just sinfo = lookup (cast sid) st.sumInfos | Nothing => pure (rest, b1)
@@ -281,14 +288,14 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
                            in pure ((outIdx, fUid, fTy) :: rest, b2)
                          _ => pure (rest, b1)
                   Nothing => pure (rest, b1)
-              Just (_, u, TBig) => do
+              Just (u, TBig) => do
                 fullCn <- toFullNames cn
                 case knownRoot (dropAllNS fullCn) of
                   Just KS => let (pu, b2) = emitBuiltin SymBigPred [u] b1 in pure ((outIdx, pu, TBig) :: rest, b2)
                   _       => pure (rest, b1)
               _ => pure (rest, b1)
   (fromExt, bOut2) <- resolveExtract pairs bOut
-  pure (Just (refineLocalEnv (fromFields ++ fromEq ++ fromExt) lenv, fVals', bOut2))
+  pure (Just (refineLocalEnv (known ++ fromExt) lenv, fVals', bOut2))
 
 quoteClosedArg : {auto c : Ref Ctxt Defs} -> (FC, Closure []) -> Core ClosedTerm
 quoteClosedArg (_, cl) = do
