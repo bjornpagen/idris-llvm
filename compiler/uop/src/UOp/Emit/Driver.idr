@@ -23,7 +23,7 @@ import UOp.Op
 import UOp.Pass.FrameTransform
 import UOp.Pass.Layout
 import UOp.Pass.TailLoop
-import UOp.TargetProofs
+import public UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
 
@@ -42,66 +42,6 @@ Eq CpuArch where
   ArchPTX    == ArchPTX    = True
   ArchTPU    == ArchTPU    = True
   _          == _          = False
-
-public export
-data TargetId
-  = TgtHost
-  | TgtAppleM1
-  | TgtAppleM2
-  | TgtAppleM3
-  | TgtAppleM4
-  | TgtAppleM5
-  | TgtAppleM6
-  | TgtAppleIPad
-  | TgtAppleIPhone18Pro
-  | TgtArm64Linux4K
-  | TgtArm64Linux16K
-  | TgtZen3
-  | TgtZen4
-  | TgtZen5
-  | TgtMetalM1
-  | TgtMetalM2
-  | TgtMetalM3
-  | TgtMetalM4
-  | TgtMetalM5
-  | TgtMetalM6
-  | TgtPtxSm86
-  | TgtPtxSm100a
-  | TgtPtxSm120a
-  | TgtTpuV6e
-  | TgtTpuV7
-
-public export
-targetIdCode : TargetId -> Nat
-targetIdCode TgtHost             = 0
-targetIdCode TgtAppleM1          = 1
-targetIdCode TgtAppleM2          = 2
-targetIdCode TgtAppleM3          = 3
-targetIdCode TgtAppleM4          = 4
-targetIdCode TgtAppleM5          = 5
-targetIdCode TgtAppleM6          = 6
-targetIdCode TgtAppleIPad        = 7
-targetIdCode TgtAppleIPhone18Pro = 8
-targetIdCode TgtArm64Linux4K     = 9
-targetIdCode TgtArm64Linux16K    = 10
-targetIdCode TgtZen3             = 11
-targetIdCode TgtZen4             = 12
-targetIdCode TgtZen5             = 13
-targetIdCode TgtMetalM1          = 14
-targetIdCode TgtMetalM2          = 15
-targetIdCode TgtMetalM3          = 16
-targetIdCode TgtMetalM4          = 17
-targetIdCode TgtMetalM5          = 18
-targetIdCode TgtMetalM6          = 19
-targetIdCode TgtPtxSm86          = 20
-targetIdCode TgtPtxSm100a        = 21
-targetIdCode TgtPtxSm120a        = 22
-targetIdCode TgtTpuV6e           = 23
-targetIdCode TgtTpuV7            = 24
-
-public export
-Eq TargetId where
-  a == b = targetIdCode a == targetIdCode b
 
 public export
 record TargetProfile where
@@ -149,160 +89,125 @@ appleBaseFeats = "+fp-armv8,+neon,+crc,+fullfp16,+dotprod,+rcpc,+lse,+lse2"
 appleSmeFeats : String
 appleSmeFeats = appleBaseFeats ++ ",+cssc,+faminmax,+sme,+sme2"
 
-mkAppleMacProfile : TargetId -> HwTarget -> String -> TargetProfile
-mkAppleMacProfile tid hw feats = MkTargetProfile
-  tid ArchArm64 hw
-  feats darwinArm64DataLayout 128 True False arm64Mitigations
+profile : TargetId -> CpuArch -> String -> String -> Nat -> Bool -> Bool -> List String -> TargetProfile
+profile tid arch = MkTargetProfile tid arch (targetHardware tid)
 
-mkAppleIosProfile : TargetId -> String -> String -> Nat -> Nat -> String -> TargetProfile
-mkAppleIosProfile tid nm cpu vecBits mmaDim feats = MkTargetProfile
-  tid ArchArm64
-  (MkHwTarget nm BackendLLVM "arm64-apple-ios" cpu
-    16384 128 vecBits 1 0 mmaDim mmaDim mmaDim True False True True False)
-  feats darwinArm64DataLayout 128 True False arm64Mitigations
+mkAppleProfile : TargetId -> String -> TargetProfile
+mkAppleProfile tid feats = profile tid ArchArm64 feats darwinArm64DataLayout 128 True False arm64Mitigations
 
-mkMetalProfile : TargetId -> String -> String -> Nat -> TargetProfile
-mkMetalProfile tid nm mslVer shMem = MkTargetProfile
-  tid ArchMetal
-  (MkHwTarget nm BackendMetal "air64-apple-macos" mslVer
-    16384 128 1024 32 shMem 8 8 8 False False True True False)
-  "" darwinArm64DataLayout 0 True False []
+mkMetalProfile : TargetId -> TargetProfile
+mkMetalProfile tid = profile tid ArchMetal "" darwinArm64DataLayout 0 True False []
 
 public export
 profileAppleHost : TargetProfile
 profileAppleHost =
-  mkAppleMacProfile TgtHost targetAppleHost (appleBaseFeats ++ ",-ssbs")
+  mkAppleProfile TgtHost (appleBaseFeats ++ ",-ssbs")
 
 public export
 profileAppleM1 : TargetProfile
-profileAppleM1 = mkAppleMacProfile TgtAppleM1 (appleMacTarget "apple-m1" 128 0) appleBaseFeats
+profileAppleM1 = mkAppleProfile TgtAppleM1 appleBaseFeats
 
 public export
 profileAppleM2 : TargetProfile
-profileAppleM2 = mkAppleMacProfile TgtAppleM2 (appleMacTarget "apple-m2" 128 0) (appleBaseFeats ++ ",+bf16,+i8mm")
+profileAppleM2 = mkAppleProfile TgtAppleM2 (appleBaseFeats ++ ",+bf16,+i8mm")
 
 public export
 profileAppleM3 : TargetProfile
-profileAppleM3 = mkAppleMacProfile TgtAppleM3 (appleMacTarget "apple-m3" 128 0) (appleBaseFeats ++ ",+bf16,+i8mm")
+profileAppleM3 = mkAppleProfile TgtAppleM3 (appleBaseFeats ++ ",+bf16,+i8mm")
 
 public export
 profileAppleM4 : TargetProfile
-profileAppleM4 = mkAppleMacProfile TgtAppleM4 (appleMacTarget "apple-m4" 512 16) appleSmeFeats
+profileAppleM4 = mkAppleProfile TgtAppleM4 appleSmeFeats
 
 public export
 profileAppleM5 : TargetProfile
-profileAppleM5 = mkAppleMacProfile TgtAppleM5 (appleMacTarget "apple-m5" 512 16) appleSmeFeats
+profileAppleM5 = mkAppleProfile TgtAppleM5 appleSmeFeats
 
 public export
 profileAppleM6 : TargetProfile
-profileAppleM6 = mkAppleMacProfile TgtAppleM6 targetAppleM6 appleSmeFeats
+profileAppleM6 = mkAppleProfile TgtAppleM6 appleSmeFeats
 
 public export
 profileAppleIPad : TargetProfile
-profileAppleIPad = mkAppleIosProfile TgtAppleIPad "apple-ipad" "apple-m4" 512 16 appleSmeFeats
+profileAppleIPad = mkAppleProfile TgtAppleIPad appleSmeFeats
 
 public export
 profileAppleIPhone18Pro : TargetProfile
-profileAppleIPhone18Pro = mkAppleIosProfile TgtAppleIPhone18Pro "apple-iphone18-pro" "apple-a20" 512 16 appleSmeFeats
+profileAppleIPhone18Pro = mkAppleProfile TgtAppleIPhone18Pro appleSmeFeats
 
 public export
 profileZen3 : TargetProfile
-profileZen3 = MkTargetProfile
-  TgtZen3 ArchX86_64 targetZen3
+profileZen3 = profile TgtZen3 ArchX86_64
   "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx,-avx512f"
   x8664LinuxDataLayout 128 False True x86LinuxMitigations
 
 public export
 profileZen4 : TargetProfile
-profileZen4 = MkTargetProfile
-  TgtZen4 ArchX86_64
-  (MkHwTarget "zen4" BackendLLVM "x86_64-unknown-linux-gnu" "znver4"
-    4096 64 512 1 0 0 0 0 False True True False False)
+profileZen4 = profile TgtZen4 ArchX86_64
   "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx,+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512vnni,+avx512bf16"
   x8664LinuxDataLayout 128 False False x86LinuxMitigations
 
 public export
 profileZen5 : TargetProfile
-profileZen5 = MkTargetProfile
-  TgtZen5 ArchX86_64
-  (MkHwTarget "zen5" BackendLLVM "x86_64-unknown-linux-gnu" "znver5"
-    4096 64 512 1 0 0 0 0 False True True False False)
+profileZen5 = profile TgtZen5 ArchX86_64
   "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx,+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512vnni,+avx512bf16,+avx512vbmi,+avx512vbmi2"
   x8664LinuxDataLayout 128 False False x86LinuxMitigations
 
 public export
 profileMetalM1 : TargetProfile
-profileMetalM1 = mkMetalProfile TgtMetalM1 "metal-m1" "metal3.0" 32768
+profileMetalM1 = mkMetalProfile TgtMetalM1
 
 public export
 profileMetalM2 : TargetProfile
-profileMetalM2 = mkMetalProfile TgtMetalM2 "metal-m2" "metal3.1" 32768
+profileMetalM2 = mkMetalProfile TgtMetalM2
 
 public export
 profileMetalM3 : TargetProfile
-profileMetalM3 = mkMetalProfile TgtMetalM3 "metal-m3" "metal3.1" 32768
+profileMetalM3 = mkMetalProfile TgtMetalM3
 
 public export
 profileMetalM4 : TargetProfile
-profileMetalM4 = mkMetalProfile TgtMetalM4 "metal-m4" "metal3.2" 32768
+profileMetalM4 = mkMetalProfile TgtMetalM4
 
 public export
 profileMetalM5 : TargetProfile
-profileMetalM5 = mkMetalProfile TgtMetalM5 "metal-m5" "metal3.2" 32768
+profileMetalM5 = mkMetalProfile TgtMetalM5
 
 public export
 profileMetalM6 : TargetProfile
-profileMetalM6 = MkTargetProfile
-  TgtMetalM6 ArchMetal targetMetalM6 "" darwinArm64DataLayout 0 True False []
+profileMetalM6 = mkMetalProfile TgtMetalM6
 
 public export
 profilePtxSm86 : TargetProfile
-profilePtxSm86 = MkTargetProfile
-  TgtPtxSm86 ArchPTX targetPtxSm86 "+ptx80,+sm_86" nvptx64DataLayout 0 False False []
+profilePtxSm86 = profile TgtPtxSm86 ArchPTX "+ptx80,+sm_86" nvptx64DataLayout 0 False False []
 
 public export
 profilePtxSm100a : TargetProfile
-profilePtxSm100a = MkTargetProfile
-  TgtPtxSm100a ArchPTX
-  (MkHwTarget "ptx-sm100a" BackendPTX "nvptx64-nvidia-cuda" "sm_100a"
-    4096 128 1024 32 233472 16 16 32 False False True False True)
+profilePtxSm100a = profile TgtPtxSm100a ArchPTX
   "+ptx86,+sm_100a" nvptx64DataLayout 0 False False []
 
 public export
 profilePtxSm120a : TargetProfile
-profilePtxSm120a = MkTargetProfile
-  TgtPtxSm120a ArchPTX
-  (MkHwTarget "ptx-sm120a" BackendPTX "nvptx64-nvidia-cuda" "sm_120a"
-    4096 128 1024 32 102400 16 16 32 False False True False True)
+profilePtxSm120a = profile TgtPtxSm120a ArchPTX
   "+ptx87,+sm_120a" nvptx64DataLayout 0 False False []
 
 public export
 profileTpuV6e : TargetProfile
-profileTpuV6e = MkTargetProfile
-  TgtTpuV6e ArchTPU
-  (MkHwTarget "tpu-v6e" BackendLLVM "tpu-google-v6e" "tpu-v6e"
-    4096 128 8192 128 33554432 256 256 128 False False True False True)
-  "" "" 0 False False []
+profileTpuV6e = profile TgtTpuV6e ArchTPU "" "" 0 False False []
 
 public export
 profileTpuV7 : TargetProfile
-profileTpuV7 = MkTargetProfile
-  TgtTpuV7 ArchTPU
-  (MkHwTarget "tpu-v7" BackendLLVM "tpu-google-v7" "tpu-v7"
-    4096 128 8192 128 67108864 256 256 128 False False True False True)
-  "" "" 0 False False []
+profileTpuV7 = profile TgtTpuV7 ArchTPU "" "" 0 False False []
 
 public export
 profileArm64Linux16K : TargetProfile
-profileArm64Linux16K = MkTargetProfile
-  TgtArm64Linux16K ArchArm64 targetArm64Linux16K
+profileArm64Linux16K = profile TgtArm64Linux16K ArchArm64
   "+fp-armv8,+neon,+crc,+dotprod,+lse,+rcpc"
   aarch64LinuxDataLayout 0 False False arm64Mitigations
 
 public export
 profileArm64Linux4K : TargetProfile
-profileArm64Linux4K = MkTargetProfile
-  TgtArm64Linux4K ArchArm64 targetArm64Linux4K
+profileArm64Linux4K = profile TgtArm64Linux4K ArchArm64
   "+fp-armv8,+neon"
   aarch64LinuxDataLayout 0 False False arm64Mitigations
 
@@ -336,48 +241,14 @@ targetProfileFor TgtTpuV7            = profileTpuV7
 
 public export
 hostTargetProfile : TargetProfile
-hostTargetProfile = selectHostProfile profileAppleHost profileZen3
+hostTargetProfile = targetProfileFor (resolveHost TgtHost)
 
 public export
 resolveTargetProfile : TargetId -> TargetProfile
-resolveTargetProfile TgtHost = hostTargetProfile
-resolveTargetProfile tid     = targetProfileFor tid
+resolveTargetProfile = targetProfileFor . resolveHost
 
 public export
 parseTargetId : String -> Maybe TargetId
-parseTargetId "host"                 = Just TgtHost
-parseTargetId "apple-host"           = Just TgtHost
-parseTargetId "native"               = Just TgtHost
-parseTargetId "arm64-apple-darwin"   = Just TgtHost
-parseTargetId "aarch64-apple-darwin" = Just TgtHost
-parseTargetId "apple-m1"             = Just TgtAppleM1
-parseTargetId "m1"                   = Just TgtAppleM1
-parseTargetId "apple-m2"             = Just TgtAppleM2
-parseTargetId "m2"                   = Just TgtAppleM2
-parseTargetId "apple-m3"             = Just TgtAppleM3
-parseTargetId "m3"                   = Just TgtAppleM3
-parseTargetId "apple-m4"             = Just TgtAppleM4
-parseTargetId "m4"                   = Just TgtAppleM4
-parseTargetId "apple-m5"             = Just TgtAppleM5
-parseTargetId "m5"                   = Just TgtAppleM5
-parseTargetId "apple-m6"             = Just TgtAppleM6
-parseTargetId "m6"                   = Just TgtAppleM6
-parseTargetId "apple-ipad"           = Just TgtAppleIPad
-parseTargetId "ipad"                 = Just TgtAppleIPad
-parseTargetId "apple-iphone18-pro"   = Just TgtAppleIPhone18Pro
-parseTargetId "iphone18-pro"         = Just TgtAppleIPhone18Pro
-parseTargetId "aarch64-linux-4k"     = Just TgtArm64Linux4K
-parseTargetId "arm64-linux-4k"       = Just TgtArm64Linux4K
-parseTargetId "aarch64-linux-16k"    = Just TgtArm64Linux16K
-parseTargetId "arm64-linux-16k"      = Just TgtArm64Linux16K
-parseTargetId "zen3"                 = Just TgtZen3
-parseTargetId "amd-zen3"             = Just TgtZen3
-parseTargetId "x86_64-linux"         = Just TgtZen3
-parseTargetId "x86_64-linux-4k"      = Just TgtZen3
-parseTargetId "zen4"                 = Just TgtZen4
-parseTargetId "amd-zen4"             = Just TgtZen4
-parseTargetId "zen5"                 = Just TgtZen5
-parseTargetId "amd-zen5"             = Just TgtZen5
 parseTargetId "metal-m1"             = Just TgtMetalM1
 parseTargetId "metal-m2"             = Just TgtMetalM2
 parseTargetId "metal-m3"             = Just TgtMetalM3
@@ -399,15 +270,14 @@ parseTargetId "tpu-v6e"              = Just TgtTpuV6e
 parseTargetId "v6e"                  = Just TgtTpuV6e
 parseTargetId "tpu-v7"               = Just TgtTpuV7
 parseTargetId "v7"                   = Just TgtTpuV7
-parseTargetId _                      = Nothing
+parseTargetId name                   = parseCpuTargetId name
 
 public export
 cpuFlagsForTarget : TargetProfile -> String
-cpuFlagsForTarget tp =
-  if tp.targetId == TgtHost && tp.isDarwin then "-mcpu=apple-m1+nossbs"
-  else case tp.arch of
-    ArchX86_64 => "-march=" ++ tp.hw.cpuOrArch
-    _          => "-mcpu=" ++ tp.hw.cpuOrArch
+cpuFlagsForTarget tp = case (tp.targetId, tp.arch) of
+  (TgtHost, _)    => "-mcpu=apple-m1+nossbs"
+  (_, ArchX86_64) => "-march=" ++ tp.hw.cpuOrArch
+  _               => "-mcpu=" ++ tp.hw.cpuOrArch
 
 ||| Default link flags across all CPU targets: single-pass ThinLTO O3 + lld everywhere (never mold).
 public export

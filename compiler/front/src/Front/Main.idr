@@ -58,19 +58,13 @@ record CliConfig where
   noPrelude, dumpUir, verifyUir, totalDefault, traceLower, rawUir, skipRewrite : Bool
   hwTarget     : HwTarget
 
-hostHwTarget : HwTarget
-hostHwTarget = selectHostProfile targetAppleHost targetZen3
-
 defaultConfig : CliConfig
-defaultConfig = MkCliConfig Nothing Nothing Nothing Nothing Nothing [] [] False False True False False False False hostHwTarget
+defaultConfig = MkCliConfig Nothing Nothing Nothing Nothing Nothing [] [] False False True False False False False (targetHardware (resolveHost TgtHost))
 
 parseHwTarget : String -> Maybe HwTarget
-parseHwTarget "host"            = Just hostHwTarget
-parseHwTarget "arm64-linux-16k" = Just targetArm64Linux16K
-parseHwTarget "arm64-linux-4k"  = Just targetArm64Linux4K
-parseHwTarget "x86_64-linux-4k" = Just targetZen3
-parseHwTarget nm = find (\hw => hw.name == nm)
-  [targetAppleM6, targetArm64Linux16K, targetArm64Linux4K, targetZen3, targetMetalM6, targetPtxSm86]
+parseHwTarget "metal-m6" = Just targetMetalM6
+parseHwTarget "ptx-sm86" = Just targetPtxSm86
+parseHwTarget name = targetHardware . resolveHost <$> parseCpuTargetId name
 
 parseCli : List String -> Either String CliConfig
 parseCli args = go args defaultConfig

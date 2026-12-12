@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Effect-gated `STWorklist` (`VisitOnce`) reachability DCE, O(1) `STNatMap` /
 ||| `STBitSet` dense compaction, cold-branch `OpCon` sinking (`sinkConToUses`),
-||| and O(V + E) reverse-worklist interprocedural effect & write fixpoints.
+||| interprocedural effects and conservative call ordering.
 module UOp.Pass.Dce
 
 import Data.List
@@ -30,15 +30,19 @@ extSymIsBarrier sid nm =
     Just bs => let sym = builtinExtSym bs in sym.mem == MemWrite || sym.flags.writesRc
     Nothing => True
 
+-- A synchronization point orders accesses even when it writes no bytes.
+-- Calls remain ordered until the callee's termination and memory use are known.
+ordersCalls : UOpNode -> Bool
+ordersCalls nd = nd.op == OpBarrier || nd.op == OpApply || opWritesMemory nd.op
+
+-- A read-only external call can observe memory without invalidating other
+-- reads. Its effects still decide whether the call itself must execute.
 public export
 nodeIsMemoryBarrier : UOpNode -> Bool
 nodeIsMemoryBarrier nd =
-  if opWritesMemory nd.op then True
-  else case (nd.op, nd.arg) of
-    (OpApply, _)                  => True
-    (OpHole, ArgHole HoleFill)    => True
+  case (nd.op, nd.arg) of
     (OpExtCall, ArgExtSym sid nm) => extSymIsBarrier sid nm
-    _                             => False
+    _ => ordersCalls nd
 
 ||| O(1) local 5-bit effect row matching `UOp.Props.nodeLocalEffects`, resolving
 ||| `OpExtCall` via `resolveBuiltinSym` instead of linearly scanning `coreExtSyms`.
@@ -64,9 +68,6 @@ fastNodeLocalEffects tenv fnEff nd =
         _ => MkEffects True True True True True
     _           => pureEff
 
-hasAnyEff : Effects -> Bool
-hasAnyEff e = e.io || e.crash || e.diverge || e.exit || e.wait
-
 indexFns : Nat -> List FnGraph -> List (Nat, FnGraph)
 indexFns _ [] = []
 indexFns i (fg :: rest) = (i, fg) :: indexFns (S i) rest
@@ -80,7 +81,7 @@ addRevEdgeST revCallers seenCallee caller callee =
     seen <- testBitST seenCallee callee
     unlessST seen (do setBitST seenCallee callee; modifyIdTable revCallers callee (caller ::)))
 
--- O(V + E) reverse-worklist interprocedural effect & memory-write fixpoints
+-- O(V + E) reverse-worklist interprocedural effects
 
 ||| Exact interprocedural 5-bit effect fixpoint via `STWorklist Requeue` over
 ||| dense function indices, returning `SortedMap String Effects`.
@@ -99,9 +100,9 @@ computeFnEffectsMap tenv fns =
              (OpCall,     ArgCall _ nm) => whenJustST (lookup nm nameToIdx) (addRevEdgeST revCallers seenCallee i)
              (OpTailCall, ArgCall _ nm) => whenJustST (lookup nm nameToIdx) (addRevEdgeST revCallers seenCallee i)
              _ => let e = fastNodeLocalEffects tenv (\_ => pureEff) nd
-                  in whenST (hasAnyEff e) (modifySTRef locRef (\cur => joinEff cur e)))
+                  in unlessST (canEliminate e) (modifySTRef locRef (\cur => joinEff cur e)))
          loc <- readSTRef locRef
-         whenST (hasAnyEff loc) (do writeIdTable effTbl i loc; _ <- pushWorklist wl i; pure ()))
+         unlessST (canEliminate loc) (do writeIdTable effTbl i loc; _ <- pushWorklist wl i; pure ()))
        drainWorklist (6 * nFns) wl (\v => do
          ev <- readIdTableOr effTbl v pureEff; cs <- readIdTableOr revCallers v []
          forEachST cs (\u => do
@@ -112,28 +113,13 @@ computeFnEffectsMap tenv fns =
        forEachST indexed (\(i, fg) => do e <- readIdTableOr effTbl i pureEff; modifySTRef outRef (insert fg.fnName e))
        readSTRef outRef)
 
-||| Exact interprocedural caller-memory-write fixpoint via `STWorklist VisitOnce`.
+||| Callers use this summary for both deletion and motion. Every direct and
+||| tail call already orders its caller, so propagating flags up call edges
+||| adds nothing. In particular, an empty effect row on a recursive cycle
+||| does not establish termination.
 public export
 computeFnWritesMemMap : List FnGraph -> SortedMap String Bool
-computeFnWritesMemMap [] = empty
-computeFnWritesMemMap fns =
-  let indexed = indexFns 0 fns; nFns = length indexed; nameToIdx = buildNameIndex indexed
-  in runST (\s => do
-       revCallers <- newSTIdTable {s} nFns (the (List Nat) [])
-       wl <- newVisitWorklist nFns; seenCallee <- newSTBitSet nFns; wrRef <- newSTRef False
-       forEachST indexed (\(i, fg) => do
-         writeSTRef wrRef False; clearAllST seenCallee
-         forEachST fg.nodes (\nd => do
-           whenST (nodeIsMemoryBarrier nd) (writeSTRef wrRef True)
-           case (nd.op, nd.arg) of
-             (OpCall,     ArgCall _ nm) => maybe (writeSTRef wrRef True) (addRevEdgeST revCallers seenCallee i) (lookup nm nameToIdx)
-             (OpTailCall, ArgCall _ nm) => maybe (writeSTRef wrRef True) (addRevEdgeST revCallers seenCallee i) (lookup nm nameToIdx)
-             _ => pure ())
-         wr <- readSTRef wrRef; whenST wr (do _ <- pushWorklist wl i; pure ()))
-       drainVisitOnce wl (\v => do cs <- readIdTableOr revCallers v []; pushAllWorklist wl cs)
-       outRef <- newSTRef (the (SortedMap String Bool) empty)
-       forEachST indexed (\(i, fg) => do w <- isVisited wl i; modifySTRef outRef (insert fg.fnName w))
-       readSTRef outRef)
+computeFnWritesMemMap = foldl (\m, fg => insert fg.fnName (any ordersCalls fg.nodes) m) empty
 
 -- Effect-gated reachability DCE & O(N + R) dense ID compaction in `Linear.ST`
 
@@ -147,19 +133,13 @@ nodeRefRegions nd =
 
 isMustKeepStmt : TypeEnv -> (String -> Effects) -> (String -> Bool) -> UOpNode -> Bool
 isMustKeepStmt tenv fnEff fnWrites nd =
-  if hasAnyEff (fastNodeLocalEffects tenv fnEff nd) then True
+  if not (canEliminate (fastNodeLocalEffects tenv fnEff nd)) then True
   else case nd.op of
     OpStore => True; OpExchange => True; OpBarrier => True; OpMma => True; OpShuffle => True; OpAsyncCopy => True
     OpDup => True; OpDrop => True; OpReset => True; OpReuse => True; OpHole => True; OpFrameOp => True
     OpArrayBuild => True; OpRange => True; OpReduce => True; OpArrayUpdate => True
     OpCall => case nd.arg of ArgCall _ nm => fnWrites nm; _ => True
-    OpExtCall =>
-      case nd.arg of
-        ArgExtSym sid nm =>
-          case resolveBuiltinSym sid nm of
-            Just bs => let sym = builtinExtSym bs in sym.mem == MemWrite || sym.flags.writesRc || hasAnyEff sym.effects
-            Nothing => True
-        _ => True
+    OpExtCall => nodeIsMemoryBarrier nd
     _ => False
 
 mapListDceST : (a -> ST s b) -> List a -> ST s (List b)

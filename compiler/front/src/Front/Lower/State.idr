@@ -22,7 +22,6 @@ import Data.String
 import Front.Builder
 import Front.Diag
 import Front.Lower.Env
-import Front.Prims.Types
 import public Idris.Syntax
 import Libraries.Data.ANameMap
 import Libraries.Data.IntMap
@@ -180,10 +179,6 @@ public export total
 staticArgSize : StaticArg -> Nat
 staticArgSize (SARuntime _) = 0; staticArgSize (SAStatic _ tm) = termSize tm; staticArgSize (SACap tm _) = termSize tm
 
-public export total
-showStaticArgDisp : StaticArg -> String
-showStaticArgDisp (SARuntime _) = "<rt>"; showStaticArgDisp (SAStatic _ tm) = show tm; showStaticArgDisp (SACap tm _) = show tm
-
 public export
 normaliseTypeTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
 normaliseTypeTerm tm = do
@@ -289,38 +284,50 @@ tryUnfoldStaticApp fc fullN callArgs lenv = do
   let progressed = case fst (unwindApp unfolded) of Ref _ Func n' => n' /= fullN; _ => True
   pure (if progressed then Just unfolded else Nothing)
 
-||| Reject polymorphic recursion that strictly embeds and grows a static type argument.
+||| Keep the checked sizes and keys for the next specialization on this path.
 public export total
 checkPolymorphicGrowth : FC -> Name -> List StaticArg -> List (Name, List (Nat, String)) ->
-                         Either FrontErr ()
+                         Either FrontErr (List (Nat, String))
 checkPolymorphicGrowth fc nm sArgs stack =
-  checkStack 0 stack (map (\a => (staticArgSize a, staticArgSubKey a)) sArgs)
+  let current = map (\a => (staticArgSize a, staticArgSubKey a)) sArgs in
+  case checkStack [] stack current of
+    Nothing => Right current
+    Just prev => Left (refuse RefPolymorphism fc
+      ("repeated specialization growth in " ++ show nm ++ ", latest increase: "
+        ++ joinBy ", " (describe 1 sArgs prev current))
+      "keep recursive type arguments stable and pass changing state as runtime data")
   where
+    grows : (Nat, String) -> (Nat, String) -> Bool
+    grows (pSz, pKey) (cSz, cKey) = pSz > 0 && cSz > pSz && isInfixOf pKey cKey
+
     embedsGrowth : List (Nat, String) -> List (Nat, String) -> Bool
-    embedsGrowth ((pSz, pKey) :: ps) ((cSz, cKey) :: cs) =
-      (pSz > 0 && cSz > pSz && isInfixOf pKey cKey) || embedsGrowth ps cs
+    embedsGrowth (p :: ps) (c :: cs) = grows p c || embedsGrowth ps cs
     embedsGrowth _ _ = False
 
-    snocDepth : ClosedTerm -> Nat
-    snocDepth (App _ (App _ (App _ (Ref _ _ n) xs) _) _) = if classifyDataCon n == Just DCSnoc then S (snocDepth xs) else 0
-    snocDepth (App _ (App _ (Ref _ _ n) xs) _)           = if classifyDataCon n == Just DCSnoc then S (snocDepth xs) else 0
-    snocDepth _                                          = 0
+    kind : StaticArg -> String
+    kind (SAStatic _ _) = "static term"
+    kind (SACap _ tys) = "closure with " ++ show (length tys) ++ " captures"
+    kind (SARuntime _) = "runtime argument"
 
-    growthNote : List StaticArg -> String
-    growthNote []                    = ""
-    growthNote (SAStatic _ tm :: rs) = if snocDepth tm > 0 then " (growing it by 1 each round)" else growthNote rs
-    growthNote (_ :: rs)             = growthNote rs
+    describe : Nat -> List StaticArg -> List (Nat, String) -> List (Nat, String) -> List String
+    describe i (a :: args) (p :: ps) (c :: cs) =
+      let rest = describe (S i) args ps cs in
+      if grows p c
+        then ("slot " ++ show i ++ " (" ++ kind a ++ ") grew from " ++ show (fst p)
+              ++ " to " ++ show (fst c) ++ " term nodes") :: rest
+        else rest
+    describe _ _ _ _ = []
 
-    checkStack : Nat -> List (Name, List (Nat, String)) -> List (Nat, String) -> Either FrontErr ()
-    checkStack _ [] _ = Right ()
+    -- Different slots can grow at each step. The nearest match is the one
+    -- whose new sizes correspond to the actual arguments still in scope.
+    checkStack : List (List (Nat, String)) -> List (Name, List (Nat, String)) ->
+                 List (Nat, String) -> Maybe (List (Nat, String))
+    checkStack _ [] _ = Nothing
     checkStack hits ((n', prevInfo) :: rs) curInfo =
       if n' == nm && embedsGrowth prevInfo curInfo
-        then if hits >= 2
-               then Left (refuse RefPolymorphism fc
-                      ("polymorphic recursion grows type arguments in " ++ show nm ++ growthNote sArgs ++ ": "
-                        ++ joinBy ", " (map showStaticArgDisp sArgs))
-                      "rewrite recursive function without growing type arguments")
-               else checkStack (S hits) rs prevInfo
+        then case hits of
+               [_, nearest] => Just nearest
+               _ => checkStack (prevInfo :: hits) rs prevInfo
         else checkStack hits rs curInfo
 
 public export

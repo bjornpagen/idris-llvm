@@ -24,6 +24,7 @@ import Data.List
 import Data.Maybe
 import Front.Builder
 import Front.Diag
+import Front.Lower.Call
 import Front.Lower.Env
 import Front.Lower.FnSig
 import Front.Lower.Hooks
@@ -55,52 +56,6 @@ isLinearSTCon nm = case (nameNS nm, splitLeaf nm) of
 isSTCaseAlts : {auto c : Ref Ctxt Defs} -> List (CaseAlt' t vars) -> Core Bool
 isSTCaseAlts (ConCase cname _ _ _ :: _) = isLinearSTCon <$> toFullNames cname
 isSTCaseAlts _                          = pure False
-
-bindCapLocal : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> Term vars -> Term vars ->
-               FnBuilder -> LowerM (LocalVal, FnBuilder)
-bindCapLocal cb fc lenv rig val ty b0 =
-  if isErased rig then ok (VStatic (substStaticEnv lenv val), b0)
-  else let closedTy = substStaticEnv lenv ty in
-       bindL (isStaticDomain closedTy) $ \stat => do
-         hasRt <- hasRuntimeArg lenv val
-         if stat && not hasRt
-           then (\sVal => Right (VStatic sVal, b0)) <$> normaliseTypeTerm (substStaticEnv lenv val)
-           else if stat
-             then let (cTm, caps) = abstractRuntimeLocals fc lenv val in ok (VStaticCap cTm caps, b0)
-             else bindL (lowerTypeTerm fc closedTy) $ \vTy =>
-                  bindL (cb.cbLowerExpr fc lenv val vTy b0) $ \(vUid, b1) =>
-                  bindL (closMaskFor vTy closedTy) $ \vMask => ok (VRuntime vUid vTy vMask, b1)
-
-lowerCapRtArgs : LowerCallbacks -> FC -> LocalEnv vars -> List (RtArg vars) -> FnBuilder ->
-                 LowerM (List UOpId, FnBuilder)
-lowerCapRtArgs _ _ _ [] b = ok ([], b)
-lowerCapRtArgs cb fc lenv (RtVal u :: rest) b0 =
-  bindL (lowerCapRtArgs cb fc lenv rest b0) $ \(us, b1) => ok (u :: us, b1)
-lowerCapRtArgs cb fc lenv (RtExpr t ty :: rest) b0 =
-  bindL (cb.cbLowerExpr fc lenv t ty b0) $ \(u, b1) =>
-  bindL (lowerCapRtArgs cb fc lenv rest b1) $ \(us, b2) => ok (u :: us, b2)
-
-bindCapPmArgs : (args : Scope) -> List ParamClass -> List UOpId -> LocalEnv args
-bindCapPmArgs [] _ _ = LNil
-bindCapPmArgs (_ :: ns) (PStatic s :: ps) rts = LCons (VStatic s) (bindCapPmArgs ns ps rts)
-bindCapPmArgs (_ :: ns) (PStaticCap cTm cTys :: ps) rts =
-  let (taken, rest) = splitAt (length cTys) rts
-  in LCons (VStaticCap cTm (zip taken cTys)) (bindCapPmArgs ns ps rest)
-bindCapPmArgs (_ :: ns) (PErased :: ps) rts = LCons VErased (bindCapPmArgs ns ps rts)
-bindCapPmArgs (_ :: ns) (PRuntime t _ _ (Just sh) :: ps) (u :: us) = LCons (VRefined u t sh) (bindCapPmArgs ns ps us)
-bindCapPmArgs (_ :: ns) (PRuntime t _ m Nothing :: ps) (u :: us) = LCons (VRuntime u t m) (bindCapPmArgs ns ps us)
-bindCapPmArgs (_ :: ns) _ us = LCons VErased (bindCapPmArgs ns [] us)
-
-classesToLocals : List ParamClass -> List UOpId -> List LocalVal
-classesToLocals [] _ = []
-classesToLocals (PStatic s :: ps) rts = VStatic s :: classesToLocals ps rts
-classesToLocals (PStaticCap cTm cTys :: ps) rts =
-  let (taken, rest) = splitAt (length cTys) rts
-  in VStaticCap cTm (zip taken cTys) :: classesToLocals ps rest
-classesToLocals (PErased :: ps) rts = VErased :: classesToLocals ps rts
-classesToLocals (PRuntime t _ _ (Just sh) :: ps) (u :: us) = VRefined u t sh :: classesToLocals ps us
-classesToLocals (PRuntime t _ m Nothing :: ps) (u :: us) = VRuntime u t m :: classesToLocals ps us
-classesToLocals (_ :: ps) us = VErased :: classesToLocals ps us
 
 setCapScope : {auto ls : Ref LSt LowerState} -> Bool -> Maybe FC -> Core ()
 setCapScope inU uFc = do
@@ -436,25 +391,25 @@ mutual
                 TForce _ _ (TDelay _ _ _ inner) => matchCapTerm seen bEnv inner bx
                 Bind _ _ (Let _ rig val ty) sc  =>
                   if allowSTUnfold
-                    then bindL (bindCapLocal cb fc bEnv rig val ty bx) $ \(lv, b1) =>
+                    then bindL (bindLocalArg cb fc bEnv rig val ty bx) $ \(lv, b1) =>
                            matchCapTerm seen (LCons lv bEnv) sc b1
                     else fallback
                 Bind _ _ (PLet _ rig val ty) sc =>
                   if allowSTUnfold
-                    then bindL (bindCapLocal cb fc bEnv rig val ty bx) $ \(lv, b1) =>
+                    then bindL (bindLocalArg cb fc bEnv rig val ty bx) $ \(lv, b1) =>
                            matchCapTerm seen (LCons lv bEnv) sc b1
                     else fallback
                 _ =>
                   let (h, hArgs) = unwindApp bTm in
                   case h of
-                    Ref _ (DataCon dtag _) dname => do
+                    Ref _ (DataCon _ _) dname => do
                       fullD <- toFullNames dname
                       let matchAlt : List (CaseAlt' t vars) -> Core (Either FrontErr (Op, List UOpId, ArgPayload, FnBuilder))
                           matchAlt [] = ok (OpCrash, [], ArgCrash CrashNoClauseMatched (fcToLoc fc), bx)
                           matchAlt (DefaultCase sc :: _) = lowerTree cb fc trusted leaf lenv sc tgt bx
-                          matchAlt (ConCase cname ctag cargs sc :: rest) = do
+                          matchAlt (ConCase cname _ cargs sc :: rest) = do
                             fullC <- toFullNames cname
-                            if fullD == fullC || dtag == ctag
+                            if fullD == fullC
                               then let fArgs = drop (minus (length hArgs) (length cargs)) hArgs
                                        fVals = map (\fa => let (ct, cs) = abstractRuntimeLocals fc bEnv fa
                                                            in if isNil cs then VStatic ct else VStaticCap ct cs) fArgs
@@ -465,7 +420,7 @@ mutual
                     Bind _ _ (Lam _ rig _ domTy) sc =>
                       case (allowSTUnfold, hArgs) of
                         (True, a :: as) =>
-                          bindL (bindCapLocal cb fc bEnv rig a domTy bx) $ \(lv, b1) =>
+                          bindL (bindLocalArg cb fc bEnv rig a domTy bx) $ \(lv, b1) =>
                             matchCapTerm seen (LCons lv bEnv) (foldl (\acc, x => App fc acc x) sc (map weaken as)) b1
                         _ => fallback
                     Local _ _ bIdx bp =>
@@ -508,9 +463,10 @@ mutual
                                      in bindL prepExtra $ \case
                                           Nothing => fallback
                                           Just (exClasses, exRtTerms) =>
-                                            bindL (lowerCapRtArgs cb callFc bEnv rtTerms bx) $ \(rtUids, bx1) =>
-                                            bindL (lowerCapRtArgs cb callFc bEnv exRtTerms bx1) $ \(exUids, bx2) => do
-                                              let extraVals = classesToLocals exClasses exUids
+                                            bindL (lowerRtArgList cb callFc bEnv rtTerms bx) $ \(rtUids, bx1) =>
+                                            bindL (lowerRtArgList cb callFc bEnv exRtTerms bx1) $ \(exUids, bx2) =>
+                                            bindL (bindPmArgs callFc pmArgs pClasses rtUids) $ \pmEnv =>
+                                            bindL (paramLocals callFc exClasses exUids) $ \extraVals => do
                                               st0 <- get LSt
                                               let prevInUser = st0.inUserCode
                                                   prevCallFc = st0.userCallFc
@@ -527,8 +483,7 @@ mutual
                                                              } cb
                                               let bodyFc = if gdef.location == EmptyFC then callFc else gdef.location
                                               res <- walkTree pmBody (\pmLeaf, pmTree =>
-                                                lowerTree cbUnfold bodyFc (isTrustedTotal gdef) pmLeaf
-                                                          (bindCapPmArgs pmArgs pClasses rtUids) pmTree tgt bx2)
+                                                lowerTree cbUnfold bodyFc (isTrustedTotal gdef) pmLeaf pmEnv pmTree tgt bx2)
                                               setCapScope prevInUser prevCallFc
                                               pure res
                             _ => fallback

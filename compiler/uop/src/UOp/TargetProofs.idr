@@ -22,6 +22,71 @@ import UOp.Types
 -- 1. First-Class Target Microarchitecture Descriptors & Alignment Proofs
 
 public export
+data TargetId
+  = TgtHost
+  | TgtAppleM1
+  | TgtAppleM2
+  | TgtAppleM3
+  | TgtAppleM4
+  | TgtAppleM5
+  | TgtAppleM6
+  | TgtAppleIPad
+  | TgtAppleIPhone18Pro
+  | TgtArm64Linux4K
+  | TgtArm64Linux16K
+  | TgtZen3
+  | TgtZen4
+  | TgtZen5
+  | TgtMetalM1
+  | TgtMetalM2
+  | TgtMetalM3
+  | TgtMetalM4
+  | TgtMetalM5
+  | TgtMetalM6
+  | TgtPtxSm86
+  | TgtPtxSm100a
+  | TgtPtxSm120a
+  | TgtTpuV6e
+  | TgtTpuV7
+
+public export
+parseCpuTargetId : String -> Maybe TargetId
+parseCpuTargetId "host"                 = Just TgtHost
+parseCpuTargetId "apple-host"           = Just TgtHost
+parseCpuTargetId "native"               = Just TgtHost
+parseCpuTargetId "arm64-apple-darwin"   = Just TgtHost
+parseCpuTargetId "aarch64-apple-darwin" = Just TgtHost
+parseCpuTargetId "apple-m1"             = Just TgtAppleM1
+parseCpuTargetId "m1"                   = Just TgtAppleM1
+parseCpuTargetId "apple-m2"             = Just TgtAppleM2
+parseCpuTargetId "m2"                   = Just TgtAppleM2
+parseCpuTargetId "apple-m3"             = Just TgtAppleM3
+parseCpuTargetId "m3"                   = Just TgtAppleM3
+parseCpuTargetId "apple-m4"             = Just TgtAppleM4
+parseCpuTargetId "m4"                   = Just TgtAppleM4
+parseCpuTargetId "apple-m5"             = Just TgtAppleM5
+parseCpuTargetId "m5"                   = Just TgtAppleM5
+parseCpuTargetId "apple-m6"             = Just TgtAppleM6
+parseCpuTargetId "m6"                   = Just TgtAppleM6
+parseCpuTargetId "apple-ipad"           = Just TgtAppleIPad
+parseCpuTargetId "ipad"                 = Just TgtAppleIPad
+parseCpuTargetId "apple-iphone18-pro"   = Just TgtAppleIPhone18Pro
+parseCpuTargetId "iphone18-pro"         = Just TgtAppleIPhone18Pro
+parseCpuTargetId "aarch64-linux-4k"     = Just TgtArm64Linux4K
+parseCpuTargetId "arm64-linux-4k"       = Just TgtArm64Linux4K
+parseCpuTargetId "aarch64-linux-16k"    = Just TgtArm64Linux16K
+parseCpuTargetId "arm64-linux-16k"      = Just TgtArm64Linux16K
+parseCpuTargetId "zen3"                 = Just TgtZen3
+parseCpuTargetId "amd-zen3"             = Just TgtZen3
+parseCpuTargetId "x86_64-linux"         = Just TgtZen3
+parseCpuTargetId "x86_64-linux-4k"      = Just TgtZen3
+parseCpuTargetId "zen4"                 = Just TgtZen4
+parseCpuTargetId "amd-zen4"             = Just TgtZen4
+parseCpuTargetId "zen5"                 = Just TgtZen5
+parseCpuTargetId "amd-zen5"             = Just TgtZen5
+parseCpuTargetId _                      = Nothing
+
+public export
 data BackendKind = BackendLLVM | BackendMetal | BackendPTX
 
 public export
@@ -89,8 +154,9 @@ targetZen3 = MkHwTarget
 -- The stock host exposes its OS but not its page size. Both stages
 -- must use the same default, with Linux Arm profiles selected explicitly.
 public export
-selectHostProfile : (apple, zen3 : a) -> a
-selectHostProfile apple zen3 = if System.Info.os == "darwin" then apple else zen3
+resolveHost : TargetId -> TargetId
+resolveHost TgtHost = if System.Info.os == "darwin" then TgtHost else TgtZen3
+resolveHost tid = tid
 
 public export
 targetMetalM6 : HwTarget
@@ -105,6 +171,50 @@ targetPtxSm86 = MkHwTarget
   "ptx-sm86" BackendPTX "nvptx64-nvidia-cuda" "sm_86"
   4096 128 1024 32 102400 16 8 16
   False False True False True
+
+appleIosTarget : String -> String -> HwTarget
+appleIosTarget nm cpu = { name := nm, triple := "arm64-apple-ios", cpuOrArch := cpu } targetAppleM6
+
+zenTarget : String -> String -> HwTarget
+zenTarget nm cpu = { name := nm, cpuOrArch := cpu, vectorBits := 512 } targetZen3
+
+metalTarget : String -> String -> HwTarget
+metalTarget nm version = { name := nm, cpuOrArch := version, hasAsyncCopy := False } targetMetalM6
+
+ptxTarget : String -> String -> Nat -> HwTarget
+ptxTarget nm cpu shared = { name := nm, cpuOrArch := cpu, sharedMemBytes := shared, mmaN := 16, mmaK := 32 } targetPtxSm86
+
+tpuTarget : String -> String -> Nat -> HwTarget
+tpuTarget nm triple shared = MkHwTarget nm BackendLLVM triple nm
+  4096 128 8192 128 shared 256 256 128 False False True False True
+
+public export
+targetHardware : TargetId -> HwTarget
+targetHardware TgtHost             = targetAppleHost
+targetHardware TgtAppleM1          = appleMacTarget "apple-m1" 128 0
+targetHardware TgtAppleM2          = appleMacTarget "apple-m2" 128 0
+targetHardware TgtAppleM3          = appleMacTarget "apple-m3" 128 0
+targetHardware TgtAppleM4          = appleMacTarget "apple-m4" 512 16
+targetHardware TgtAppleM5          = appleMacTarget "apple-m5" 512 16
+targetHardware TgtAppleM6          = targetAppleM6
+targetHardware TgtAppleIPad        = appleIosTarget "apple-ipad" "apple-m4"
+targetHardware TgtAppleIPhone18Pro = appleIosTarget "apple-iphone18-pro" "apple-a20"
+targetHardware TgtArm64Linux4K     = targetArm64Linux4K
+targetHardware TgtArm64Linux16K    = targetArm64Linux16K
+targetHardware TgtZen3             = targetZen3
+targetHardware TgtZen4             = zenTarget "zen4" "znver4"
+targetHardware TgtZen5             = zenTarget "zen5" "znver5"
+targetHardware TgtMetalM1          = metalTarget "metal-m1" "metal3.0"
+targetHardware TgtMetalM2          = metalTarget "metal-m2" "metal3.1"
+targetHardware TgtMetalM3          = metalTarget "metal-m3" "metal3.1"
+targetHardware TgtMetalM4          = metalTarget "metal-m4" "metal3.2"
+targetHardware TgtMetalM5          = metalTarget "metal-m5" "metal3.2"
+targetHardware TgtMetalM6          = targetMetalM6
+targetHardware TgtPtxSm86          = targetPtxSm86
+targetHardware TgtPtxSm100a        = ptxTarget "ptx-sm100a" "sm_100a" 233472
+targetHardware TgtPtxSm120a        = ptxTarget "ptx-sm120a" "sm_120a" 102400
+targetHardware TgtTpuV6e           = tpuTarget "tpu-v6e" "tpu-google-v6e" 33554432
+targetHardware TgtTpuV7            = tpuTarget "tpu-v7" "tpu-google-v7" 67108864
 
 ||| Exact hardware divisibility & warp/MMA tile lane-mapping proofs:
 ||| - Apple M6: 128B cache line divides 16 KiB page (128 * 128 = 16384), 512b SME2 = 4 * 128b NEON

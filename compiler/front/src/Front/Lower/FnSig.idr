@@ -35,6 +35,38 @@ data RtArg : Scope -> Type where
   RtExpr : Term vars -> Ty -> RtArg vars
   RtVal  : UOpId -> RtArg vars
 
+-- Each source parameter consumes zero, one, or a whole environment of
+-- runtime arguments. Only an explicitly erased parameter can become VErased.
+public export
+paramLocals : FC -> List ParamClass -> List UOpId -> LowerM (List LocalVal)
+paramLocals fc ps us = case unpackArgs ps us of
+  Just vs => ok vs
+  Nothing => failE (refuse RefType fc "runtime arguments do not match the specialized parameters"
+                      "check the number and types of captured arguments")
+  where
+    unpackArgs : List ParamClass -> List UOpId -> Maybe (List LocalVal)
+    unpackArgs [] [] = Just []
+    unpackArgs (PStatic s :: rest) ids = (VStatic s ::) <$> unpackArgs rest ids
+    unpackArgs (PErased :: rest) ids = (VErased ::) <$> unpackArgs rest ids
+    unpackArgs (PRuntime t _ mask sh :: rest) (u :: ids) =
+      let v = maybe (VRuntime u t mask) (VRefined u t) sh
+      in (v ::) <$> unpackArgs rest ids
+    unpackArgs (PStaticCap tm tys :: rest) ids =
+      let (captured, more) = splitAt (length tys) ids
+      in if length captured == length tys
+           then (VStaticCap tm (zip captured tys) ::) <$> unpackArgs rest more
+           else Nothing
+    unpackArgs _ _ = Nothing
+
+public export
+bindPmArgs : FC -> (args : Scope) -> List ParamClass -> List UOpId -> LowerM (LocalEnv args)
+bindPmArgs fc args ps us =
+  if length args /= length ps
+    then failE (refuse RefType fc "pattern arguments do not match the specialized signature"
+                 "check the function's declared arity")
+    else bindL (paramLocals fc ps us) $ \vs =>
+      ok (replace {p = LocalEnv} (appendNilRightNeutral args) (prependLocals args vs LNil))
+
 ctorShellFull : {auto c : Ref Ctxt Defs} -> FC -> Term vars -> Core (Maybe ClosedTerm)
 ctorShellFull fc tm =
   case unwindApp tm of
