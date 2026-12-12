@@ -1,18 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-"""Unified Benchmarks Game runner and self-contained HTML scoreboard generator.
+"""Time native Benchmarks Game programs and produce a self-contained report.
 
-Compiles and benchmarks all 10 official Debian Computer Language Benchmarks Game
-programs plus the full extended bench/ suite (excluding bench/ml/) across:
-  1. idris-llvm  (native LLVM 24 O3 + LTO + lld compiler)
-  2. C           (pinned clang -O3 -flto, same CPU/target/linker flags)
-  3. Chez        (stock Idris 2 on Chez Scheme)
-
-All build artifacts live strictly under /tmp/bench_game_build/ (never inside
-bench/). Every benchmark verifies exact byte-for-byte stdout agreement (SHA-256
-and byte length) against C, and measures peak physical memory footprint (KiB)
-via tools/host.sh `peak_memory` (never RSS on macOS).
+idris-llvm, C and Rust run by default. Stock Idris 2 on Chez is opt-in.
+Each measurement records its own output digest, timings and host memory metric.
 """
 
 import sys
@@ -30,9 +22,12 @@ import json
 import math
 import os
 import platform
+import shlex
 import shutil
+import signal
 import statistics
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -41,7 +36,11 @@ from typing import Dict, List, Optional, Tuple
 class CompilerId(str, enum.Enum):
     IDRIS_LLVM = "idris-llvm"
     C = "c"
+    RUST = "rust"
     CHEZ = "chez"
+
+
+LABELS = {"idris-llvm": "idris-llvm", "c": "C", "rust": "Rust", "chez": "Idris 2 (Chez)"}
 
 
 class BenchCategory(str, enum.Enum):
@@ -61,21 +60,6 @@ class RunStatus(str, enum.Enum):
     SKIPPED = "skipped"
 
 
-OFFICIAL_CLBG_ORDER: List[str] = [
-    "binary-trees",
-    "fannkuch-redux",
-    "fasta",
-    "k-nucleotide",
-    "mandelbrot",
-    "n-body",
-    "pidigits",
-    "regex-redux",
-    "reverse-complement",
-    "spectral-norm",
-]
-
-OFFICIAL_SET = set(OFFICIAL_CLBG_ORDER)
-
 BENCH_META: Dict[str, Tuple[BenchCategory, str]] = {
     "binary-trees": (BenchCategory.OFFICIAL, "Allocate, walk, and free perfect binary trees (Perceus / snmalloc)"),
     "fannkuch-redux": (BenchCategory.OFFICIAL, "Indexed prefix-reversal permutation search over unboxed buffers"),
@@ -86,7 +70,7 @@ BENCH_META: Dict[str, Tuple[BenchCategory, str]] = {
     "pidigits": (BenchCategory.OFFICIAL, "Unbounded streaming spigot for 10,000 digits of pi (GMP bigints)"),
     "regex-redux": (BenchCategory.OFFICIAL, "Compiled byte-buffer DFA regex matching and replacement on 50 MB DNA"),
     "reverse-complement": (BenchCategory.OFFICIAL, "Reverse-complement 250 MB FASTA DNA stream in 60-byte lines"),
-    "spectral-norm": (BenchCategory.OFFICIAL, "Power-method eigenvalue of infinite matrix A (N=5500, NEON)"),
+    "spectral-norm": (BenchCategory.OFFICIAL, "Power-method eigenvalue of infinite matrix A (N=5500)"),
     "fannkuch-linear": (BenchCategory.VARIANT, "fannkuch-redux over quantity-1 linear vectors (Linear.Vec)"),
     "fasta-redux": (BenchCategory.VARIANT, "fasta using a precomputed 139,968-entry residue lookup table"),
     "spectral-norm-linear": (BenchCategory.VARIANT, "spectral-norm in %default total code over pure typed Array"),
@@ -118,9 +102,8 @@ BENCH_META: Dict[str, Tuple[BenchCategory, str]] = {
 class BenchSpec:
     name: str
     category: BenchCategory
-    is_official: bool
     description: str
-    input_kind: str  # "literal" or "generator"
+    input_kind: str  # literal, generator or missing
     input_spec: str
     packages: List[str]
 
@@ -156,23 +139,6 @@ class CompilerResult:
             "exact_match": self.exact_match,
         }
 
-    @classmethod
-    def from_dict(cls, d: dict) -> "CompilerResult":
-        return cls(
-            compiler=CompilerId(d["compiler"]),
-            status=RunStatus(d["status"]),
-            error=d.get("error", ""),
-            compile_ms=d.get("compile_ms"),
-            runs_ms=d.get("runs_ms", []),
-            median_ms=d.get("median_ms"),
-            min_ms=d.get("min_ms"),
-            peak_mem_kib=d.get("peak_mem_kib"),
-            binary_kib=d.get("binary_kib"),
-            stdout_sha256=d.get("stdout_sha256"),
-            stdout_bytes=d.get("stdout_bytes"),
-            exact_match=d.get("exact_match"),
-        )
-
 
 @dataclasses.dataclass
 class Toolchain:
@@ -185,43 +151,100 @@ class Toolchain:
     checkout_prefix: Path
     idris_prefix: Path
     host_packages: str
-    host_sh: Path
     cpu_flags: List[str]
     target_triple: str
     link_flags: List[str]
+    gmp_prefix: Path
+    rustc: Optional[str]
+    rust_flags: List[str]
+    build_timeout: int
+
+    @property
+    def c_flags(self):
+        # The driver supplies the target, ThinLTO mode and platform libraries.
+        return ["-O3", *self.cpu_flags, "-ffp-contract=off"]
 
 
-def detect_toolchain(root: Path, compiler_override: Optional[str]) -> Toolchain:
+def run_process(cmd, *, timeout, input=None, capture_output=False, **kwargs):
+    """Bound the entire compiler, linker or memory-measurement process group."""
+    if input is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    if capture_output:
+        kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
+    with subprocess.Popen(cmd, start_new_session=True, **kwargs) as process:
+        try:
+            stdout, stderr = process.communicate(input, timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
+        return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+
+
+def detect_toolchain(root: Path, args, compilers, specs) -> Toolchain:
     front_bin = root / "compiler/front/build/exec/idris-llvm-front"
-    if compiler_override:
-        backend_bin = Path(compiler_override).resolve()
-    else:
-        uop_bin = root / "compiler/uop/build/exec/idris-llvm"
-        dev_bin = root / "build/dev/core/idris-llvm"
-        backend_bin = uop_bin if (uop_bin.is_file() and os.access(uop_bin, os.X_OK)) else dev_bin
+    backend_bin = Path(args.compiler).resolve() if args.compiler else root / "compiler/uop/build/exec/idris-llvm"
 
-    clang_bin = root / ".toolchain/llvm/bin/clang"
-    idris2_bin = root / ".toolchain/idris2/bin/idris2"
-    chez_bin = root / ".toolchain/chez/bin/scheme"
+    toolchain = Path(os.environ.get("IDRIS_LLVM_TOOLCHAIN") or root / ".toolchain").resolve()
+    clang_bin = toolchain / "llvm/bin/clang"
+    idris2_bin = toolchain / "idris2/bin/idris2"
+    chez_bin = toolchain / "chez/bin/scheme"
+    gmp_prefix = toolchain / "sysroot/usr"
     checkout_prefix = root / "build/idris2"
-    idris_prefix = root / ".toolchain/idris2"
-    host_packages = f"{root}/build/idris2-host/idris2-0.8.0:{root}/.toolchain/idris2/idris2-0.8.0"
-    host_sh = root / "tools/host.sh"
+    idris_prefix = toolchain / "idris2"
+    host_packages = f"{root}/build/idris2-host/idris2-0.8.0:{idris_prefix}/idris2-0.8.0"
 
-    for label, path in [
-        ("idris-llvm-front", front_bin),
-        ("idris-llvm backend", backend_bin),
-        ("clang", clang_bin),
-        ("idris2", idris2_bin),
-        ("chez scheme", chez_bin),
-        ("tools/host.sh", host_sh),
-    ]:
-        if not path.exists():
+    rustc = args.rustc or os.environ.get("RUSTC")
+    linker = os.environ.get("RUST_LINKER") or os.environ.get("CC") or str(clang_bin)
+    rust_flags = ["--edition=2024", "-Copt-level=3", "-Ctarget-cpu=native",
+                  "-Clto=fat", "-Ccodegen-units=1", "-Cpanic=abort", "-Clinker=" + linker]
+    if CompilerId.RUST in compilers:
+        if not rustc:
+            # The bootstrap resolves the host and verifies the pinned commit.
+            p = run_process(["sh", "-c", 'root=$1; . "$root/tools/toolchain.sh" && project_rustc',
+                             "_", str(root)], capture_output=True, text=True, timeout=30)
+            if p.returncode or not p.stdout.strip():
+                raise RuntimeError("Pinned rustc missing or wrong revision. Bootstrap Rust or pass --rustc.")
+            rustc = p.stdout.strip()
+        found = shutil.which(rustc)
+        if not found:
+            raise RuntimeError(f"Cannot find Rust compiler {rustc}. Set RUSTC or --rustc.")
+        rustc = os.path.abspath(found)
+
+    needs_c = CompilerId.C in compilers or any(s.input_kind == "generator" for s in specs)
+    required = []
+    if needs_c or (CompilerId.RUST in compilers and linker == str(clang_bin)):
+        required.append(("clang", clang_bin))
+    if any(s.name == "pidigits" for s in specs):
+        if CompilerId.C in compilers:
+            required.append(("GMP header", gmp_prefix / "include/gmp.h"))
+        if CompilerId.C in compilers or CompilerId.RUST in compilers:
+            required.append(("static GMP archive", gmp_prefix / "lib/libgmp.a"))
+    if CompilerId.IDRIS_LLVM in compilers:
+        required.append(("idris-llvm-front", front_bin))
+    if needs_c or CompilerId.IDRIS_LLVM in compilers:
+        required.append(("idris-llvm backend", backend_bin))
+    if CompilerId.CHEZ in compilers:
+        required.extend([("idris2", idris2_bin), ("chez scheme", chez_bin)])
+    for label, path in required:
+        if not path.is_file():
             raise RuntimeError(f"Missing required tool {label}: {path}")
 
-    cpu_flags = subprocess.check_output([str(backend_bin), "--print-cpu-flags"], text=True).split()
-    target_triple = subprocess.check_output([str(backend_bin), "--print-target-triple"], text=True).strip()
-    link_flags = subprocess.check_output([str(backend_bin), "--print-link-flags"], text=True).split()
+    def query(option):
+        result = run_process([str(backend_bin), option], capture_output=True, text=True, timeout=30)
+        if result.returncode:
+            raise RuntimeError(f"{backend_bin} {option} failed: {result.stderr.strip()}")
+        return result.stdout.strip()
+
+    cpu_flags = shlex.split(query("--print-cpu-flags")) if needs_c else []
+    target_triple = query("--print-target-triple") if needs_c or CompilerId.IDRIS_LLVM in compilers else ""
+    # The driver also prints its runtime archive dependency. Only pidigits
+    # uses GMP among the C programs, and must use the matching pinned headers.
+    link_flags = [f for f in shlex.split(query("--print-link-flags"))
+                  if Path(f).name != "libgmp.a"] if needs_c else []
 
     return Toolchain(
         root=root,
@@ -233,22 +256,27 @@ def detect_toolchain(root: Path, compiler_override: Optional[str]) -> Toolchain:
         checkout_prefix=checkout_prefix,
         idris_prefix=idris_prefix,
         host_packages=host_packages,
-        host_sh=host_sh,
         cpu_flags=cpu_flags,
         target_triple=target_triple,
         link_flags=link_flags,
+        gmp_prefix=gmp_prefix,
+        rustc=rustc,
+        rust_flags=rust_flags,
+        build_timeout=args.build_timeout,
     )
 
 
 def discover_benchmarks(root: Path, suite: str, selected: List[str]) -> List[BenchSpec]:
-    bench_dir = root / "bench"
-    specs_by_name: Dict[str, BenchSpec] = {}
-    for entry in sorted(bench_dir.iterdir()):
-        # Strictly exclude bench/ml/ (disjoint ownership) and non-benchmark dirs.
-        if not entry.is_dir() or entry.name == "ml":
-            continue
-        if not (entry / "Main.idr").is_file() or not (entry / "main.c").is_file():
-            continue
+    # The manifest defines membership independently of installed sources and
+    # executables. Missing inputs must stay visible in the final report.
+    official = [name for name, (category, _) in BENCH_META.items() if category == BenchCategory.OFFICIAL]
+    unofficial = sorted(BENCH_META.keys() - set(official))
+    names = selected or {"official": official, "unofficial": unofficial, "all": official + unofficial}[suite]
+    specs = []
+    for name in names:
+        if name not in BENCH_META:
+            raise RuntimeError(f"Unknown benchmark: {name}")
+        entry = root / "bench" / name
         if (entry / "input").is_file():
             kind = "literal"
             spec_str = (entry / "input").read_text().strip()
@@ -256,34 +284,12 @@ def discover_benchmarks(root: Path, suite: str, selected: List[str]) -> List[Ben
             kind = "generator"
             spec_str = (entry / "input-from").read_text().strip()
         else:
-            continue
+            kind = "missing"
+            spec_str = ""
         pkgs = (entry / "packages").read_text().split() if (entry / "packages").is_file() else []
-        cat, desc = BENCH_META.get(entry.name, (BenchCategory.ALGORITHMS, entry.name))
-        specs_by_name[entry.name] = BenchSpec(
-            name=entry.name,
-            category=cat,
-            is_official=(entry.name in OFFICIAL_SET),
-            description=desc,
-            input_kind=kind,
-            input_spec=spec_str,
-            packages=pkgs,
-        )
-
-    if selected:
-        out = []
-        for name in selected:
-            if name not in specs_by_name:
-                raise RuntimeError(f"Unknown benchmark: {name}")
-            out.append(specs_by_name[name])
-        return out
-
-    if suite == "official":
-        return [specs_by_name[n] for n in OFFICIAL_CLBG_ORDER if n in specs_by_name]
-
-    # Order: official 10 first, then remaining alphabetically.
-    ordered = [specs_by_name[n] for n in OFFICIAL_CLBG_ORDER if n in specs_by_name]
-    rest = [specs_by_name[n] for n in sorted(specs_by_name) if n not in OFFICIAL_SET]
-    return ordered + rest
+        cat, desc = BENCH_META[name]
+        specs.append(BenchSpec(name, cat, desc, kind, spec_str, pkgs))
+    return specs
 
 
 def clean_idris_env(extra: Dict[str, str]) -> Dict[str, str]:
@@ -292,44 +298,45 @@ def clean_idris_env(extra: Dict[str, str]) -> Dict[str, str]:
     return env
 
 
-def stripped_size_kib(exe: Path, scratch: Path) -> float:
+def stripped_size_kib(tc: Toolchain, exe: Path, scratch: Path) -> float:
     stripped = scratch / (exe.name + ".stripped")
     try:
-        p = subprocess.run(["strip", "-o", str(stripped), str(exe)], capture_output=True, timeout=15)
+        strip = tc.clang_bin.with_name("llvm-strip")
+        p = run_process([str(strip), "-o", str(stripped), str(exe)], capture_output=True, timeout=15)
         if p.returncode == 0 and stripped.is_file():
             sz = stripped.stat().st_size / 1024.0
             stripped.unlink(missing_ok=True)
             return sz
-    except Exception:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     return exe.stat().st_size / 1024.0
 
 
-def build_c(tc: Toolchain, spec: BenchSpec, wdir: Path) -> Tuple[Optional[Path], CompilerResult]:
-    src = tc.root / "bench" / spec.name / "main.c"
-    c_dir = wdir / "c"
-    c_dir.mkdir(parents=True, exist_ok=True)
-    exe = c_dir / "prog"
+def build_native(tc: Toolchain, name: str, wdir: Path, cid: CompilerId) -> Tuple[Optional[Path], CompilerResult]:
+    directory = wdir / cid.value
+    directory.mkdir(parents=True, exist_ok=True)
+    exe = directory / "prog"
+    source = tc.root / "bench" / name
+    if cid == CompilerId.RUST:
+        src = source / "main.rs"
+        cmd = [tc.rustc, *tc.rust_flags, str(src), "-o", str(exe)]
+        if name == "pidigits":
+            cmd.extend(["-L", f"native={tc.gmp_prefix}/lib"])
+    else:
+        src = source / "main.c"
+        cmd = [str(tc.clang_bin), *tc.c_flags, str(src), "-o", str(exe), *tc.link_flags]
+        if name == "pidigits":
+            cmd.extend(["-I", str(tc.gmp_prefix / "include"), str(tc.gmp_prefix / "lib/libgmp.a")])
+    if not src.is_file():
+        return None, CompilerResult(cid, RunStatus.SKIPPED, f"Missing {src.name}")
     t0 = time.perf_counter()
-    cmd = [
-        str(tc.clang_bin),
-        "-O3",
-        *tc.cpu_flags,
-        "-flto",
-        "-ffp-contract=off",
-        str(src),
-        "-o",
-        str(exe),
-        *tc.link_flags,
-        "-lm",
-    ]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    p = run_process(cmd, capture_output=True, text=True, timeout=tc.build_timeout)
     ms = (time.perf_counter() - t0) * 1000.0
-    if p.returncode != 0:
-        err = (p.stderr or p.stdout).strip().splitlines()[:2]
-        return None, CompilerResult(CompilerId.C, RunStatus.BUILD_FAIL, " | ".join(err), compile_ms=ms)
-    sz = stripped_size_kib(exe, c_dir)
-    return exe, CompilerResult(CompilerId.C, RunStatus.OK, compile_ms=ms, binary_kib=sz)
+    if p.returncode != 0 or not exe.is_file():
+        err = (p.stderr or p.stdout or "Missing executable").strip().splitlines()[:6]
+        return None, CompilerResult(cid, RunStatus.BUILD_FAIL, " | ".join(err), compile_ms=ms)
+    sz = stripped_size_kib(tc, exe, directory)
+    return exe, CompilerResult(cid, RunStatus.OK, compile_ms=ms, binary_kib=sz)
 
 
 def build_idris_llvm(tc: Toolchain, spec: BenchSpec, wdir: Path) -> Tuple[Optional[Path], CompilerResult]:
@@ -343,32 +350,32 @@ def build_idris_llvm(tc: Toolchain, spec: BenchSpec, wdir: Path) -> Tuple[Option
     env = clean_idris_env({"IDRIS2_PREFIX": str(tc.checkout_prefix), "CHEZ": str(tc.chez_bin)})
 
     t0 = time.perf_counter()
-    p1 = subprocess.run(
+    p1 = run_process(
         [str(tc.front_bin), "Main.idr", *pkg_flags, "--prefix", str(tc.checkout_prefix), "-o", str(uir)],
         cwd=o_dir,
         env=env,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=tc.build_timeout,
     )
     if p1.returncode != 0:
         ms = (time.perf_counter() - t0) * 1000.0
         err = (p1.stderr or p1.stdout).strip().splitlines()[:3]
         return None, CompilerResult(CompilerId.IDRIS_LLVM, RunStatus.BUILD_FAIL, "FRONT: " + " | ".join(err), compile_ms=ms)
 
-    p2 = subprocess.run(
+    p2 = run_process(
         [str(tc.backend_bin), str(uir), "-o", str(exe)],
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=tc.build_timeout,
     )
     ms = (time.perf_counter() - t0) * 1000.0
     uir.unlink(missing_ok=True)
-    if p2.returncode != 0:
+    if p2.returncode != 0 or not exe.is_file():
         err = (p2.stderr or p2.stdout).strip().splitlines()[:3]
         return None, CompilerResult(CompilerId.IDRIS_LLVM, RunStatus.BUILD_FAIL, "BACKEND: " + " | ".join(err), compile_ms=ms)
 
-    sz = stripped_size_kib(exe, o_dir)
+    sz = stripped_size_kib(tc, exe, o_dir)
     return exe, CompilerResult(CompilerId.IDRIS_LLVM, RunStatus.OK, compile_ms=ms, binary_kib=sz)
 
 
@@ -387,13 +394,13 @@ def build_chez(tc: Toolchain, spec: BenchSpec, wdir: Path) -> Tuple[Optional[Pat
     )
 
     t0 = time.perf_counter()
-    p = subprocess.run(
-        [str(tc.idris2_bin), "--no-banner", "--no-color", "--no-prelude", *pkg_flags, "--cg", "chez", "-o", "prog", "Main.idr"],
+    p = run_process(
+        [str(tc.idris2_bin), "--no-banner", "--no-color", *pkg_flags, "--cg", "chez", "-o", "prog", "Main.idr"],
         cwd=z_dir,
         env=env,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=tc.build_timeout,
     )
     ms = (time.perf_counter() - t0) * 1000.0
     exe = z_dir / "build/exec/prog"
@@ -406,28 +413,46 @@ def build_chez(tc: Toolchain, spec: BenchSpec, wdir: Path) -> Tuple[Optional[Pat
     return exe, CompilerResult(CompilerId.CHEZ, RunStatus.OK, compile_ms=ms, binary_kib=sz)
 
 
-def prepare_input(tc: Toolchain, spec: BenchSpec, build_dir: Path, c_bins: Dict[str, Path]) -> Path:
+def prebuilt_path(base: Path, name: str, cid: CompilerId) -> Path:
+    folder = {CompilerId.IDRIS_LLVM: "ours", CompilerId.CHEZ: "chez/build/exec"}.get(cid, cid.value)
+    exe = base / name / folder / "prog"
+    if not exe.is_file() or not os.access(exe, os.X_OK):
+        raise RuntimeError(f"Missing executable {exe}")
+    return exe
+
+
+def prepare_input(root: Path, tc: Optional[Toolchain], spec: BenchSpec, build_dir: Path,
+                  c_bins: Dict[str, Path], args) -> Path:
     inputs_dir = build_dir / "_inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
+    if spec.input_kind == "missing":
+        raise RuntimeError(f"{spec.name} has no input or input-from file")
     if spec.input_kind == "literal":
-        return tc.root / "bench" / spec.name / "input"
+        return root / "bench" / spec.name / "input"
     parts = spec.input_spec.split()
-    gen_name, gen_arg = parts[0], parts[1]
+    if len(parts) != 2:
+        raise RuntimeError(f"Invalid {spec.name}/input-from, expected generator and argument")
+    gen_name, gen_arg = parts
     cached = inputs_dir / f"{gen_name}_{gen_arg}.bin"
     if cached.is_file():
         return cached
     gen_exe = c_bins.get(gen_name)
+    if gen_exe is None and args.prebuilt_dir:
+        gen_exe = prebuilt_path(args.prebuilt_dir, gen_name, CompilerId.C)
     if gen_exe is None:
+        assert tc is not None
         gen_wdir = build_dir / "_gen" / gen_name
-        gen_spec = BenchSpec(gen_name, BenchCategory.MICRO, False, "", "literal", "", [])
-        gen_exe, res = build_c(tc, gen_spec, gen_wdir)
+        gen_exe, res = build_native(tc, gen_name, gen_wdir, CompilerId.C)
         if gen_exe is None:
             raise RuntimeError(f"Generator {gen_name} failed to build: {res.error}")
-    with open(cached, "wb") as out_f:
-        p = subprocess.run([str(gen_exe)], input=(gen_arg + "\n").encode(), stdout=out_f, stderr=subprocess.PIPE, timeout=120)
-        if p.returncode != 0:
-            cached.unlink(missing_ok=True)
-            raise RuntimeError(f"Generator {gen_name} {gen_arg} failed: rc={p.returncode}")
+        c_bins[gen_name] = gen_exe
+    pending = cached.with_suffix(".partial")
+    with open(pending, "wb") as out_f:
+        p = run_process([str(gen_exe)], input=(gen_arg + "\n").encode(), stdout=out_f,
+                        stderr=subprocess.PIPE, timeout=args.timeout)
+    if p.returncode != 0 or not pending.stat().st_size:
+        raise RuntimeError(f"Generator {gen_name} {gen_arg} failed or produced no input, rc={p.returncode}")
+    pending.replace(cached)
     return cached
 
 
@@ -444,7 +469,7 @@ def hash_file_sha256(path: Path) -> Tuple[str, int]:
     return h.hexdigest(), total
 
 
-def run_verify_and_memory(tc: Toolchain, exe: Path, inp: Path, scratch: Path, timeout_s: int) -> Tuple[RunStatus, str, Optional[float], Optional[int], Optional[str], Optional[int]]:
+def run_verify_and_memory(host_sh: Path, exe: Path, inp: Path, scratch: Path, timeout_s: int) -> Tuple[RunStatus, str, Optional[float], Optional[int], Optional[str], Optional[int]]:
     mem_file = scratch / "peak_mem.txt"
     out_file = scratch / "verify_stdout.bin"
     err_file = scratch / "verify_stderr.txt"
@@ -452,20 +477,20 @@ def run_verify_and_memory(tc: Toolchain, exe: Path, inp: Path, scratch: Path, ti
     out_file.unlink(missing_ok=True)
     err_file.unlink(missing_ok=True)
 
-    # Delegate peak physical memory measurement directly to tools/host.sh peak_memory.
+    # The host reports physical footprint on macOS and maximum RSS on Linux.
     cmd = [
         "sh",
         "-c",
         '. "$1" && peak_memory "$2" "$3"',
         "_",
-        str(tc.host_sh),
+        str(host_sh),
         str(mem_file),
         str(exe),
     ]
     try:
         with open(inp, "rb") as inf, open(out_file, "wb") as outf, open(err_file, "wb") as errf:
             t0 = time.perf_counter_ns()
-            p = subprocess.run(cmd, stdin=inf, stdout=outf, stderr=errf, timeout=timeout_s)
+            p = run_process(cmd, stdin=inf, stdout=outf, stderr=errf, timeout=timeout_s)
             elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
     except subprocess.TimeoutExpired:
         out_file.unlink(missing_ok=True)
@@ -494,7 +519,7 @@ def run_timed_direct(exe: Path, inp: Path, timeout_s: int) -> Tuple[RunStatus, s
     try:
         with open(inp, "rb") as inf:
             t0 = time.perf_counter_ns()
-            p = subprocess.run([str(exe)], stdin=inf, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout_s)
+            p = run_process([str(exe)], stdin=inf, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout_s)
             elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
     except subprocess.TimeoutExpired:
         return RunStatus.TIMEOUT, f"timed out after {timeout_s}s", None
@@ -505,7 +530,7 @@ def run_timed_direct(exe: Path, inp: Path, timeout_s: int) -> Tuple[RunStatus, s
 
 
 def measure_compiler(
-    tc: Toolchain,
+    host_sh: Path,
     exe: Path,
     res: CompilerResult,
     inp: Path,
@@ -514,9 +539,10 @@ def measure_compiler(
     warmups: int,
     slow_threshold_s: float,
     timeout_s: int,
+    reference: Optional[CompilerResult],
 ) -> CompilerResult:
-    # Step 1: Verification + Peak Physical Memory run (also warms caches/pages).
-    status, err, verify_ms, peak_kib, sha, nbytes = run_verify_and_memory(tc, exe, inp, scratch, timeout_s)
+    # A single output and memory pass warms caches before direct timing.
+    status, err, verify_ms, peak_kib, sha, nbytes = run_verify_and_memory(host_sh, exe, inp, scratch, timeout_s)
     if status != RunStatus.OK:
         res.status = status
         res.error = err
@@ -525,32 +551,23 @@ def measure_compiler(
     res.peak_mem_kib = peak_kib
     res.stdout_sha256 = sha
     res.stdout_bytes = nbytes
-    assert verify_ms is not None
+    assert verify_ms is not None and sha is not None
+    if reference is not None:
+        res.exact_match = sha == reference.stdout_sha256 and nbytes == reference.stdout_bytes
+        if not res.exact_match:
+            res.status = RunStatus.MISMATCH
+            res.error = (f"stdout mismatch vs C (got {nbytes}B sha={sha} "
+                         f"vs C {reference.stdout_bytes}B sha={reference.stdout_sha256})")
+            return res
 
-    # Adaptive timing budget:
-    # - Fast runs (< slow_threshold_s): additional warmups (minus the 1 verify run)
-    #   + `runs` direct DEVNULL timed runs for pure jitter-free median.
-    # - Moderate runs (slow_threshold_s .. 25s) on native C/idris-llvm, or huge
-    #   stdout producers (>10 MB): at least 1 clean direct DEVNULL run so disk
-    #   stdout flush never skews timing.
-    # - Long runs (>= 25s, e.g. Chez on N=12 or N=16000) with tiny stdout: reuse
-    #   verification wall-clock time (1ms wrapper overhead is <0.004%).
-    large_out = (nbytes or 0) >= 10 * 1024 * 1024
+    # Only direct runs with the same stdout sink contribute to the median.
     verify_s = verify_ms / 1000.0
     if verify_s < slow_threshold_s:
         extra_warmups = max(0, warmups - 1)
         target_runs = runs
-    elif res.compiler != CompilerId.CHEZ:
+    else:
         extra_warmups = 0
         target_runs = 1 if verify_s >= 10.0 else min(runs, 2)
-    elif verify_s < 15.0 and not large_out:
-        extra_warmups = 0
-        target_runs = 1
-    else:
-        res.runs_ms = [verify_ms]
-        res.median_ms = verify_ms
-        res.min_ms = verify_ms
-        return res
 
     for _ in range(extra_warmups):
         st, er, _ = run_timed_direct(exe, inp, timeout_s)
@@ -581,7 +598,7 @@ def geomean(vals: List[float]) -> Optional[float]:
     return math.exp(sum(math.log(v) for v in pos) / len(pos))
 
 
-def collect_provenance(tc: Toolchain, args: argparse.Namespace) -> dict:
+def collect_provenance(tc: Optional[Toolchain], args: argparse.Namespace, compilers, specs) -> dict:
     def first_line(cmd: List[str]) -> str:
         try:
             out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=10)
@@ -589,14 +606,7 @@ def collect_provenance(tc: Toolchain, args: argparse.Namespace) -> dict:
         except Exception:
             return "unknown"
 
-    try:
-        commit = subprocess.check_output(["git", "-C", str(tc.root), "rev-parse", "--short", "HEAD"], text=True).strip()
-        dirty = bool(subprocess.check_output(["git", "-C", str(tc.root), "status", "--porcelain"], text=True).strip())
-        rev = f"{commit}{'-dirty' if dirty else ''}"
-    except Exception:
-        rev = "unknown"
-
-    cpu = "unknown"
+    cpu = platform.machine()
     if platform.system() == "Darwin":
         cpu = first_line(["sysctl", "-n", "machdep.cpu.brand_string"])
     elif Path("/proc/cpuinfo").is_file():
@@ -604,84 +614,121 @@ def collect_provenance(tc: Toolchain, args: argparse.Namespace) -> dict:
             if line.startswith("model name"):
                 cpu = line.split(":", 1)[1].strip()
                 break
+        else:
+            model = Path("/proc/device-tree/model")
+            if model.is_file():
+                cpu = model.read_bytes().rstrip(b"\x00").decode(errors="replace")
 
-    return {
+    prov = {
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "git_revision": rev,
+        "compilers": [c.value for c in compilers],
+        "memory_metric": "peak physical footprint" if platform.system() == "Darwin" else "peak RSS",
         "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "cpu": cpu,
         "ncpu": os.cpu_count() or 1,
-        "target_triple": tc.target_triple,
-        "cpu_flags": " ".join(tc.cpu_flags),
-        "link_flags": " ".join(tc.link_flags),
-        "backend_path": str(tc.backend_bin.relative_to(tc.root)) if tc.backend_bin.is_relative_to(tc.root) else str(tc.backend_bin),
-        "clang_version": first_line([str(tc.clang_bin), "--version"]),
-        "idris2_version": first_line([str(tc.idris2_bin), "--version"]),
-        "chez_version": first_line([str(tc.chez_bin), "--version"]),
         "runs": args.runs,
         "warmups": args.warmups,
         "slow_threshold_s": args.slow_threshold,
         "timeout_s": args.timeout,
-        "chez_timeout_s": args.chez_timeout,
     }
+    if hasattr(os, "sched_getaffinity"):
+        prov["cpu_affinity"] = sorted(os.sched_getaffinity(0))
+    if CompilerId.CHEZ in compilers:
+        prov["chez_timeout_s"] = args.chez_timeout or args.timeout
+    if tc is None:
+        prov.update(prebuilt_dir=str(args.prebuilt_dir), git_revision="prebuilt")
+        return prov
+    try:
+        git = ["git", "-C", str(tc.root)]
+        commit = subprocess.check_output([*git, "rev-parse", "--short", "HEAD"], text=True, timeout=10, stderr=subprocess.DEVNULL).strip()
+        sources = ["bench/game.py", *(f"bench/{s.name}" for s in specs)]
+        dirty = bool(subprocess.check_output([*git, "status", "--porcelain", "--", *sources], text=True, timeout=10).strip())
+        rev = f"{commit}{'-dirty' if dirty else ''}"
+    except (OSError, subprocess.SubprocessError):
+        rev = "unknown"
+    prov.update(git_revision=rev, build_timeout_s=args.build_timeout, jobs=args.jobs)
+    if tc.target_triple:
+        prov["target_triple"] = tc.target_triple
+        prov["backend_path"] = str(tc.backend_bin)
+    if CompilerId.IDRIS_LLVM in compilers:
+        prov["frontend_path"] = str(tc.front_bin)
+    if CompilerId.C in compilers or tc.cpu_flags:
+        prov["clang_version"] = first_line([str(tc.clang_bin), "--version"])
+        prov["cpu_flags"] = shlex.join(tc.cpu_flags)
+        prov["link_flags"] = shlex.join(tc.link_flags)
+        prov["c_flags"] = shlex.join([*tc.c_flags, *tc.link_flags])
+    if any(s.name == "pidigits" for s in specs):
+        prov["pidigits_lib_dir"] = str(tc.gmp_prefix / "lib")
+        prov["pidigits_include_dir"] = str(tc.gmp_prefix / "include")
+    if CompilerId.RUST in compilers:
+        prov["rustc_version"] = first_line([tc.rustc, "--version"])
+        prov["rustc_path"] = tc.rustc
+        prov["rust_flags"] = shlex.join(tc.rust_flags)
+    if CompilerId.CHEZ in compilers:
+        prov["idris2_version"] = first_line([str(tc.idris2_bin), "--version"])
+        prov["chez_version"] = first_line([str(tc.chez_bin), "--version"])
+    return prov
+
+
+def compiler_ids(rows):
+    return [cid for cid in LABELS if any(cid in row["results"] for row in rows)]
+
+
+def previous_measurements(path: Path, provenance: dict) -> Dict[str, dict]:
+    # A report has one set of host and compiler labels. A subset rerun may
+    # add generator or GMP metadata, but cannot relabel earlier measurements.
+    old = json.loads(path.read_text())
+    before = old["provenance"]
+    changing = {"timestamp_utc", "suite", "jobs", "build_timeout_s", "timeout_s", "chez_timeout_s"}
+    different = [key for key in (before.keys() & provenance.keys()) - changing
+                 if before[key] != provenance[key]]
+    if old.get("schema_version") != 2 or different or ("prebuilt_dir" in before) != ("prebuilt_dir" in provenance):
+        reason = ", ".join(sorted(different)) or "schema or build mode"
+        raise ValueError(f"Cannot merge different {reason}. Choose a separate --json output.")
+    for key in before.keys() - provenance.keys() - changing:
+        provenance[key] = before[key]
+    rows = {}
+    for row in old["benchmarks"]:
+        row.setdefault("timestamp_utc", before["timestamp_utc"])
+        rows[row["name"]] = row
+    return rows
+
+
+def metric(row, cid, key="median_ms"):
+    result = row["results"].get(cid, {})
+    return result.get(key) if result.get("status") == "ok" else None
+
+
+def relative(row, cid, key="median_ms"):
+    # Every displayed ratio uses the same numerator and only successful pairs.
+    if "c" in row["results"] and metric(row, "c") is None:
+        return None
+    ours, other = metric(row, "idris-llvm", key), metric(row, cid, key)
+    return ours / other if ours and other else None
 
 
 def compute_summary(rows: List[dict]) -> dict:
-    vs_c: List[float] = []
-    vs_chez: List[float] = []
-    mem_vs_c: List[float] = []
-    mem_vs_chez: List[float] = []
-    passed_ours = 0
-    passed_c = 0
-    passed_chez = 0
-    exact_ours = 0
-    exact_chez = 0
-    beat_c = 0
-
-    for row in rows:
-        res = row["results"]
-        ro = res.get("idris-llvm")
-        rc = res.get("c")
-        rz = res.get("chez")
-        if ro and ro["status"] == "ok":
-            passed_ours += 1
-            if ro.get("exact_match") is True:
-                exact_ours += 1
-        if rc and rc["status"] == "ok":
-            passed_c += 1
-        if rz and rz["status"] == "ok":
-            passed_chez += 1
-            if rz.get("exact_match") is True:
-                exact_chez += 1
-
-        if ro and rc and ro["status"] == "ok" and rc["status"] == "ok":
-            if ro["median_ms"] and rc["median_ms"] and rc["median_ms"] > 0:
-                r = ro["median_ms"] / rc["median_ms"]
-                vs_c.append(r)
-                if r <= 1.0:
-                    beat_c += 1
-            if ro["peak_mem_kib"] and rc["peak_mem_kib"] and rc["peak_mem_kib"] > 0:
-                mem_vs_c.append(ro["peak_mem_kib"] / rc["peak_mem_kib"])
-
-        if ro and rz and ro["status"] == "ok" and rz["status"] == "ok":
-            if ro["median_ms"] and rz["median_ms"] and ro["median_ms"] > 0:
-                vs_chez.append(rz["median_ms"] / ro["median_ms"])
-            if ro["peak_mem_kib"] and rz["peak_mem_kib"] and ro["peak_mem_kib"] > 0:
-                mem_vs_chez.append(rz["peak_mem_kib"] / ro["peak_mem_kib"])
-
-    return {
-        "total": len(rows),
-        "passed_idris_llvm": passed_ours,
-        "passed_c": passed_c,
-        "passed_chez": passed_chez,
-        "exact_idris_llvm": exact_ours,
-        "exact_chez": exact_chez,
-        "beat_or_match_c_count": beat_c,
-        "geomean_vs_c": round(geomean(vs_c), 4) if geomean(vs_c) is not None else None,
-        "geomean_speedup_vs_chez": round(geomean(vs_chez), 2) if geomean(vs_chez) is not None else None,
-        "geomean_mem_vs_c": round(geomean(mem_vs_c), 4) if geomean(mem_vs_c) is not None else None,
-        "geomean_mem_reduction_vs_chez": round(geomean(mem_vs_chez), 2) if geomean(mem_vs_chez) is not None else None,
-    }
+    result = {"total": len(rows)}
+    ids = compiler_ids(rows)
+    for cid in ids:
+        suffix = cid.replace("-", "_")
+        cells = [row["results"][cid] for row in rows if cid in row["results"]]
+        result["passed_" + suffix] = sum(cell["status"] == "ok" for cell in cells)
+        if cid != "c" and "c" in ids:
+            result["exact_" + suffix] = sum(cell.get("exact_match") is True for cell in cells)
+        if cid == "idris-llvm" or "idris-llvm" not in ids:
+            continue
+        for key, kind in (("median_ms", ""), ("peak_mem_kib", "mem_")):
+            values = [value for row in rows if (value := relative(row, cid, key))]
+            ratio = geomean(values)
+            result[f"{kind}pairs_vs_{suffix}"] = len(values)
+            result[f"geomean_{kind}vs_{suffix}"] = round(ratio, 5) if ratio else None
+            if not kind:
+                result[f"beat_or_match_{suffix}_count"] = sum(v <= 1 for v in values)
+            if cid == "chez":
+                label = "mem_reduction" if kind else "speedup"
+                result[f"geomean_{label}_vs_chez"] = round(1 / ratio, 5) if ratio else None
+    return result
 
 
 def fmt_ms(v: Optional[float]) -> str:
@@ -708,642 +755,311 @@ def fmt_mem(kib: Optional[int]) -> str:
     return f"{kib} KiB"
 
 
-def render_svg_vs_c(rows: List[dict], title: str) -> str:
-    items = []
-    for row in rows:
-        ro = row["results"].get("idris-llvm")
-        rc = row["results"].get("c")
-        if ro and rc and ro["status"] == "ok" and rc["status"] == "ok" and ro["median_ms"] and rc["median_ms"]:
-            # ratio = idris_llvm / c (< 1.0 means idris-llvm is faster!)
-            items.append((row["name"], ro["median_ms"] / rc["median_ms"]))
-    if not items:
-        return ""
-    items.sort(key=lambda x: x[1])
-    logs = [math.log10(r) for _, r in items]
-    lo = min(min(logs), -0.35)
-    hi = max(max(logs), 0.35)
-    span = max(abs(lo), abs(hi), 0.5)
-    lo, hi = -span * 1.12, span * 1.12
-
-    left, plot_w, right = 185, 520, 125
-    row_h = 26
-    top = 54
-    height = top + len(items) * row_h + 44
-    width = left + plot_w + right
-
-    def x_of(logv: float) -> float:
-        return left + (logv - lo) / (hi - lo) * plot_w
-
-    zero_x = x_of(0.0)
-    parts = [
-        f'<svg class="chart-svg" viewBox="0 0 {width} {height}" width="100%" xmlns="http://www.w3.org/2000/svg">',
-        f'<text x="{left}" y="22" class="svg-title">{html.escape(title)}</text>',
-        f'<text x="{left}" y="40" class="svg-sub">Log scale of idris-llvm / C (clang -O3 -flto). Left of 1.0× (green) = idris-llvm faster than C.</text>',
-    ]
-    for tick in [0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0]:
-        lt = math.log10(tick)
-        if lo <= lt <= hi:
-            tx = x_of(lt)
-            cls = "svg-zero" if tick == 1.0 else "svg-grid"
-            parts.append(f'<line x1="{tx:.1f}" y1="{top - 6}" x2="{tx:.1f}" y2="{top + len(items) * row_h}" class="{cls}"/>')
-            lbl = "1.0× (even)" if tick == 1.0 else f"{tick:g}×"
-            parts.append(f'<text x="{tx:.1f}" y="{top + len(items) * row_h + 18}" text-anchor="middle" class="svg-tick">{lbl}</text>')
-
-    for idx, (name, ratio) in enumerate(items):
-        y = top + idx * row_h
-        vx = x_of(math.log10(ratio))
-        faster = ratio <= 1.0
-        fill = "#10b981" if ratio <= 1.05 else ("#38bdf8" if ratio <= 2.0 else "#f43f5e")
-        bx = vx if faster else zero_x
-        bw = max(2.0, abs(vx - zero_x))
-        parts.append(f'<text x="{left - 10}" y="{y + 17}" text-anchor="end" class="svg-label">{html.escape(name)}</text>')
-        parts.append(f'<rect x="{bx:.1f}" y="{y + 5}" width="{bw:.1f}" height="15" rx="3" fill="{fill}"/>')
-        txt = f"{ratio:.2f}× ({1.0/ratio:.2f}× faster)" if ratio < 0.995 else f"{ratio:.2f}×"
-        tx = (zero_x + 8) if faster else (vx + 8)
-        parts.append(f'<text x="{tx:.1f}" y="{y + 17}" text-anchor="start" class="svg-val">{txt}</text>')
-
-    parts.append("</svg>")
-    return "\n".join(parts)
+def ratio_text(value):
+    return f"{value:.3g}×" if value else "—"
 
 
-def render_svg_vs_chez(rows: List[dict], title: str) -> str:
-    items = []
-    for row in rows:
-        ro = row["results"].get("idris-llvm")
-        rz = row["results"].get("chez")
-        if ro and rz and ro["status"] == "ok" and rz["status"] == "ok" and ro["median_ms"] and rz["median_ms"]:
-            items.append((row["name"], rz["median_ms"] / ro["median_ms"]))
-    if not items:
-        return ""
-    items.sort(key=lambda x: x[1], reverse=True)
-    max_log = max([math.log10(max(r, 1.0)) for _, r in items] + [1.0]) * 1.15
-    min_log = min([math.log10(r) for _, r in items] + [0.0])
-
-    left, plot_w, right = 185, 520, 115
-    row_h = 26
-    top = 54
-    height = top + len(items) * row_h + 44
-    width = left + plot_w + right
-
-    def x_of(logv: float) -> float:
-        return left + (logv - min_log) / max(max_log - min_log, 0.5) * plot_w
-
-    zero_x = x_of(0.0)
-    parts = [
-        f'<svg class="chart-svg" viewBox="0 0 {width} {height}" width="100%" xmlns="http://www.w3.org/2000/svg">',
-        f'<text x="{left}" y="22" class="svg-title">{html.escape(title)}</text>',
-        f'<text x="{left}" y="40" class="svg-sub">Log scale speedup (Chez / idris-llvm). Higher is faster for idris-llvm.</text>',
-    ]
-    for tick in [1, 2, 5, 10, 25, 50, 100, 250, 500]:
-        lt = math.log10(tick)
-        if min_log <= lt <= max_log:
-            tx = x_of(lt)
-            cls = "svg-zero" if tick == 1 else "svg-grid"
-            parts.append(f'<line x1="{tx:.1f}" y1="{top - 6}" x2="{tx:.1f}" y2="{top + len(items) * row_h}" class="{cls}"/>')
-            parts.append(f'<text x="{tx:.1f}" y="{top + len(items) * row_h + 18}" text-anchor="middle" class="svg-tick">{tick}×</text>')
-
-    for idx, (name, sp) in enumerate(items):
-        y = top + idx * row_h
-        vx = x_of(math.log10(sp))
-        bx = min(zero_x, vx)
-        bw = max(2.0, abs(vx - zero_x))
-        fill = "#38bdf8" if sp >= 1.0 else "#f43f5e"
-        parts.append(f'<text x="{left - 10}" y="{y + 17}" text-anchor="end" class="svg-label">{html.escape(name)}</text>')
-        parts.append(f'<rect x="{bx:.1f}" y="{y + 5}" width="{bw:.1f}" height="15" rx="3" fill="{fill}"/>')
-        lbl = f"{sp:.1f}×" if sp >= 10 else f"{sp:.2f}×"
-        parts.append(f'<text x="{max(vx, zero_x) + 8:.1f}" y="{y + 17}" text-anchor="start" class="svg-val">{lbl}</text>')
-
-    parts.append("</svg>")
-    return "\n".join(parts)
+def memory_label(prov):
+    if "memory_metric" in prov:
+        return prov["memory_metric"]
+    return "peak physical footprint" if prov["os"].startswith("Darwin") else "peak RSS"
 
 
-def render_svg_memory(rows: List[dict], title: str) -> str:
-    items = []
-    for row in rows:
-        ro = row["results"].get("idris-llvm")
-        rc = row["results"].get("c")
-        rz = row["results"].get("chez")
-        mo = ro["peak_mem_kib"] if (ro and ro["status"] == "ok") else None
-        mc = rc["peak_mem_kib"] if (rc and rc["status"] == "ok") else None
-        mz = rz["peak_mem_kib"] if (rz and rz["status"] == "ok") else None
-        if mo or mc or mz:
-            items.append((row["name"], mo, mc, mz))
-    if not items:
-        return ""
-    all_vals = [v for _, a, b, c in items for v in (a, b, c) if v and v > 0]
-    lo = math.floor(math.log10(min(all_vals)))
-    hi = math.ceil(math.log10(max(all_vals)))
-    if lo == hi:
-        hi = lo + 1
-
-    left, plot_w, right = 185, 540, 105
-    row_h = 30
-    top = 60
-    height = top + len(items) * row_h + 44
-    width = left + plot_w + right
-
-    def x_of(kib: int) -> float:
-        return left + (math.log10(max(kib, 1)) - lo) / (hi - lo) * plot_w
-
-    parts = [
-        f'<svg class="chart-svg" viewBox="0 0 {width} {height}" width="100%" xmlns="http://www.w3.org/2000/svg">',
-        f'<text x="{left}" y="22" class="svg-title">{html.escape(title)}</text>',
-        f'<rect x="{left}" y="34" width="10" height="10" rx="2" fill="#38bdf8"/><text x="{left + 15}" y="43" class="svg-sub">idris-llvm</text>',
-        f'<rect x="{left + 95}" y="34" width="10" height="10" rx="2" fill="#94a3b8"/><text x="{left + 110}" y="43" class="svg-sub">C (clang -O3)</text>',
-        f'<rect x="{left + 215}" y="34" width="10" height="10" rx="2" fill="#f59e0b"/><text x="{left + 230}" y="43" class="svg-sub">Idris 2 (Chez)</text>',
-    ]
-    for d in range(lo, hi + 1):
-        k = 10 ** d
-        tx = x_of(k)
-        parts.append(f'<line x1="{tx:.1f}" y1="{top - 6}" x2="{tx:.1f}" y2="{top + len(items) * row_h}" class="svg-grid"/>')
-        parts.append(f'<text x="{tx:.1f}" y="{top + len(items) * row_h + 18}" text-anchor="middle" class="svg-tick">{fmt_mem(k)}</text>')
-
-    for idx, (name, mo, mc, mz) in enumerate(items):
-        y = top + idx * row_h
-        parts.append(f'<text x="{left - 10}" y="{y + 19}" text-anchor="end" class="svg-label">{html.escape(name)}</text>')
-        for bi, (val, col) in enumerate([(mo, "#38bdf8"), (mc, "#94a3b8"), (mz, "#f59e0b")]):
-            if val and val > 0:
-                w = max(2.0, x_of(val) - left)
-                parts.append(f'<rect x="{left}" y="{y + 4 + bi * 7}" width="{w:.1f}" height="6" rx="2" fill="{col}"><title>{html.escape(name)}: {fmt_mem(val)}</title></rect>')
-        if mo:
-            parts.append(f'<text x="{left + plot_w + 8}" y="{y + 18}" class="svg-val">{fmt_mem(mo)}</text>')
-
-    parts.append("</svg>")
-    return "\n".join(parts)
+def report_groups(rows):
+    yield "All selected", rows
+    for label, official in (("Official", True), ("Unofficial", False)):
+        group = [r for r in rows if r["is_official"] == official]
+        if 0 < len(group) < len(rows):
+            yield label, group
 
 
-def generate_html(data: dict) -> str:
-    prov = data["provenance"]
-    rows = data["benchmarks"]
-    official_rows = [r for r in rows if r["is_official"]]
-    s_off = data["summary"]["official_10"]
-    s_all = data["summary"]["all_suite"]
+def report_notes(prov, ids):
+    yield "System", f"{prov['os']} · {prov['cpu']} · {prov['ncpu']} logical CPUs"
+    if prov.get("cpu_affinity"):
+        yield "CPU affinity", ", ".join(map(str, prov["cpu_affinity"]))
+    if prov.get("prebuilt_dir"):
+        yield "Prebuilt programs", prov["prebuilt_dir"]
+        yield "Binary size", "On-disk size of each supplied executable."
+    elif prov.get("target_triple") and ("c" in ids or "idris-llvm" in ids):
+        yield "Backend target", prov["target_triple"]
+    if not prov.get("prebuilt_dir"):
+        yield "Binary size", "Native executable after llvm-strip where available."
+        if "chez" in ids:
+            yield "Chez size", "Compiled program image where available."
+    if "idris-llvm" in ids and prov.get("backend_path"):
+        yield "Frontend", prov.get("frontend_path", "idris-llvm-front")
+        yield "Backend", prov.get("backend_path", "unknown")
+    if "c" in ids and prov.get("clang_version"):
+        yield "C", prov.get("clang_version", "unknown")
+        if prov.get("c_flags"):
+            yield "C flags", prov["c_flags"]
+        elif prov.get("link_flags"):
+            yield "Driver link flags", prov["link_flags"]
+        if prov.get("pidigits_include_dir"):
+            yield "C pidigits", f"-I {prov['pidigits_include_dir']} {prov['pidigits_lib_dir']}/libgmp.a"
+    if "rust" in ids and prov.get("rustc_version"):
+        yield "Rust", prov.get("rustc_version", "unknown")
+        yield "Rust flags", prov.get("rust_flags", "unknown")
+        if prov.get("pidigits_lib_dir"):
+            yield "Rust pidigits", "-L native=" + prov["pidigits_lib_dir"]
+    if "chez" in ids and prov.get("chez_version"):
+        yield "Stock Idris 2", prov.get("idris2_version", "unknown")
+        yield "Chez Scheme", prov.get("chez_version", "unknown")
+    yield "Memory", memory_label(prov) + " measured separately with tools/host.sh"
+    yield "Timing", (f"Median of up to {prov['runs']} direct runs per program. "
+                     f"The initial output capture warms caches. Runs at or above "
+                     f"{prov['slow_threshold_s']} s use an adaptive sample count.")
+    if "c" in ids and len(ids) > 1:
+        yield "Output", "Stdout size and SHA-256 must agree with C for inclusion in paired results."
 
-    svg_off_c = render_svg_vs_c(official_rows, "Official 10 Benchmarks Game: Runtime vs C (clang -O3 -flto)")
-    svg_off_z = render_svg_vs_chez(official_rows, "Official 10 Benchmarks Game: Speedup over Idris 2 (Chez Scheme)")
-    svg_off_m = render_svg_memory(official_rows, "Official 10 Benchmarks Game: Peak Physical Memory Footprint (log scale)")
-    svg_all_c = render_svg_vs_c(rows, f"Full Suite ({len(rows)} Benchmarks): Runtime vs C (clang -O3 -flto)")
-    svg_all_z = render_svg_vs_chez(rows, f"Full Suite ({len(rows)} Benchmarks): Speedup over Idris 2 (Chez Scheme)")
 
-    def kpi_ratio(v: Optional[float]) -> str:
-        return f"{v:.2f}×" if v is not None else "n/a"
+def status_label(cell):
+    return cell.get("status", "—").replace("_", " ")
 
-    def kpi_speedup(v: Optional[float]) -> str:
-        return f"{v:.1f}×" if v is not None else "n/a"
 
-    off_vs_c = s_off["geomean_vs_c"]
-    off_badge = "FASTER THAN C" if (off_vs_c is not None and off_vs_c < 1.0) else "PARITY WITH C"
-    off_badge_cls = "badge-good" if (off_vs_c is not None and off_vs_c <= 1.05) else "badge-info"
-
-    data_json = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
-
-    return f"""<!-- SPDX-License-Identifier: 0BSD -->
-<!-- Copyright (c) 2026 Bjorn Pagen -->
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>idris-llvm · The Computer Language Benchmarks Game</title>
-<style>
-:root {{
-  --bg: #090d16;
-  --surface: #111827;
-  --surface-2: #162033;
-  --border: #1f2b42;
-  --text: #e6edf7;
-  --muted: #8b9bb8;
-  --accent: #38bdf8;
-  --good: #10b981;
-  --warn: #f59e0b;
-  --bad: #f43f5e;
-  --c-col: #94a3b8;
-  --mono: "SF Mono", ui-monospace, "Cascadia Code", Menlo, Consolas, monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif;
-}}
-* {{ box-sizing: border-box; }}
-body {{
-  margin: 0;
-  background: radial-gradient(1200px 600px at 15% -10%, #162447 0%, transparent 60%),
-              radial-gradient(900px 500px at 85% 0%, #0f293a 0%, transparent 55%),
-              var(--bg);
-  color: var(--text);
-  font-family: var(--sans);
-  line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
-}}
-.wrap {{ max-width: 1380px; margin: 0 auto; padding: 32px 24px 64px; }}
-header {{
-  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end;
-  gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 20px; margin-bottom: 26px;
-}}
-.brand h1 {{
-  margin: 0; font-size: 28px; font-weight: 750; letter-spacing: -0.025em;
-  background: linear-gradient(90deg, #f8fafc 0%, #7dd3fc 55%, #34d399 100%);
-  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-}}
-.brand p {{ margin: 6px 0 0; color: var(--muted); font-size: 14px; }}
-.meta-pills {{ display: flex; flex-wrap: wrap; gap: 8px; }}
-.pill {{
-  font-family: var(--mono); font-size: 12px; color: #cbd5e1;
-  background: var(--surface); border: 1px solid var(--border);
-  padding: 5px 10px; border-radius: 999px;
-}}
-.pill strong {{ color: var(--accent); }}
-.kpi-grid {{
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 16px; margin-bottom: 28px;
-}}
-.kpi {{
-  background: linear-gradient(180deg, rgba(22,32,51,0.92), rgba(17,24,39,0.96));
-  border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px;
-  box-shadow: 0 10px 28px rgba(0,0,0,0.28);
-}}
-.kpi-label {{ font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; }}
-.kpi-val {{ font-size: 34px; font-weight: 800; letter-spacing: -0.03em; margin: 6px 0 4px; font-family: var(--mono); }}
-.kpi-val.good {{ color: var(--good); }}
-.kpi-val.accent {{ color: var(--accent); }}
-.kpi-sub {{ font-size: 12.5px; color: var(--muted); }}
-.badge {{
-  display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: 0.05em;
-  padding: 2px 8px; border-radius: 999px; vertical-align: middle; margin-left: 8px;
-}}
-.badge-good {{ background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.35); }}
-.badge-info {{ background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.35); }}
-.badge-warn {{ background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }}
-.badge-bad {{ background: rgba(244,63,94,0.16); color: #fb7185; border: 1px solid rgba(244,63,94,0.35); }}
-
-.controls {{
-  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-  gap: 12px; margin-bottom: 16px;
-}}
-.tabs {{ display: flex; flex-wrap: wrap; gap: 8px; }}
-.tab {{
-  background: var(--surface); border: 1px solid var(--border); color: var(--muted);
-  padding: 8px 14px; border-radius: 10px; font-size: 13px; font-weight: 600;
-  cursor: pointer; transition: all 0.15s ease;
-}}
-.tab:hover {{ border-color: #334155; color: var(--text); }}
-.tab.active {{ background: rgba(56,189,248,0.15); border-color: var(--accent); color: #e0f2fe; }}
-.search {{
-  background: var(--surface); border: 1px solid var(--border); color: var(--text);
-  padding: 8px 12px; border-radius: 10px; font-size: 13px; min-width: 220px; outline: none;
-}}
-.search:focus {{ border-color: var(--accent); }}
-
-.card {{
-  background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
-  overflow: hidden; margin-bottom: 24px; box-shadow: 0 10px 28px rgba(0,0,0,0.22);
-}}
-.table-wrap {{ overflow-x: auto; }}
-table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
-thead th {{
-  background: var(--surface-2); color: var(--muted); font-size: 11.5px;
-  text-transform: uppercase; letter-spacing: 0.06em; font-weight: 700;
-  padding: 12px 12px; text-align: right; border-bottom: 1px solid var(--border);
-  cursor: pointer; user-select: none; white-space: nowrap;
-}}
-thead th:first-child, tbody td:first-child {{ text-align: left; padding-left: 16px; }}
-thead th:hover {{ color: var(--text); }}
-thead th.sorted {{ color: var(--accent); }}
-tbody tr {{ border-bottom: 1px solid rgba(31,43,66,0.65); transition: background 0.1s; }}
-tbody tr:hover {{ background: rgba(56,189,248,0.05); }}
-tbody td {{ padding: 10px 12px; text-align: right; font-family: var(--mono); white-space: nowrap; }}
-.bname {{ font-family: var(--sans); font-weight: 650; color: var(--text); font-size: 13.5px; }}
-.bdesc {{ font-family: var(--sans); font-size: 11.5px; color: var(--muted); white-space: normal; max-width: 290px; }}
-.binput {{ font-family: var(--mono); font-size: 11px; color: #7dd3fc; opacity: 0.85; }}
-.ratio-good {{ color: #34d399; font-weight: 700; }}
-.ratio-mid {{ color: #7dd3fc; font-weight: 600; }}
-.ratio-slow {{ color: #fb7185; font-weight: 600; }}
-.chez-sp {{ color: #38bdf8; font-weight: 700; }}
-
-.mini-bars {{ display: flex; flex-direction: column; gap: 3px; min-width: 150px; }}
-.bar-row {{ display: flex; align-items: center; gap: 6px; }}
-.bar-track {{ flex: 1; height: 6px; background: rgba(148,163,184,0.12); border-radius: 4px; overflow: hidden; }}
-.bar-fill {{ height: 100%; border-radius: 4px; }}
-.bar-o {{ background: var(--accent); }}
-.bar-c {{ background: var(--c-col); }}
-.bar-z {{ background: var(--warn); }}
-
-.charts-grid {{
-  display: grid; grid-template-columns: 1fr; gap: 20px; margin-bottom: 28px;
-}}
-.chart-card {{
-  background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px;
-}}
-.chart-svg {{ display: block; max-width: 100%; height: auto; }}
-.svg-title {{ fill: var(--text); font-size: 15px; font-weight: 700; font-family: var(--sans); }}
-.svg-sub {{ fill: var(--muted); font-size: 11.5px; font-family: var(--sans); }}
-.svg-label {{ fill: #cbd5e1; font-size: 12px; font-family: var(--mono); }}
-.svg-val {{ fill: var(--text); font-size: 11.5px; font-family: var(--mono); }}
-.svg-tick {{ fill: var(--muted); font-size: 11px; font-family: var(--mono); }}
-.svg-grid {{ stroke: rgba(148,163,184,0.16); stroke-width: 1; }}
-.svg-zero {{ stroke: rgba(248,250,252,0.55); stroke-width: 1.5; stroke-dasharray: 4 3; }}
-
-footer {{
-  background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
-  padding: 18px 22px; color: var(--muted); font-size: 12.5px;
-}}
-footer h3 {{ margin: 0 0 10px; font-size: 13.5px; color: var(--text); }}
-footer code {{ font-family: var(--mono); font-size: 12px; color: #bae6fd; background: rgba(56,189,248,0.08); padding: 1px 5px; border-radius: 4px; }}
-.prov-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 8px 20px; margin-top: 10px; }}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <div class="brand">
-      <h1>idris-llvm · The Computer Language Benchmarks Game</h1>
-      <p>Apples-to-apples native LLVM 24 (O3+LTO+lld) vs pinned <code>clang -O3 -flto</code> vs Stock Idris 2 on Chez Scheme · 100% Byte-Exact Verified</p>
-    </div>
-    <div class="meta-pills">
-      <span class="pill">commit <strong>{html.escape(prov["git_revision"])}</strong></span>
-      <span class="pill"><strong>{html.escape(prov["cpu"])}</strong> ({prov["ncpu"]} CPUs)</span>
-      <span class="pill">{html.escape(prov["target_triple"])}</span>
-      <span class="pill">{html.escape(prov["timestamp_utc"])}</span>
-    </div>
-  </header>
-
-  <section class="kpi-grid">
-    <div class="kpi">
-      <div class="kpi-label">Official 10 CLBG · Geomean vs C <span class="badge {off_badge_cls}">{off_badge}</span></div>
-      <div class="kpi-val good">{kpi_ratio(s_off["geomean_vs_c"])}</div>
-      <div class="kpi-sub">idris-llvm / clang -O3 -flto · {s_off["beat_or_match_c_count"]}/{s_off["total"]} faster than or matching C (Full suite: {kpi_ratio(s_all["geomean_vs_c"])})</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Official 10 CLBG · Speedup vs Chez</div>
-      <div class="kpi-val accent">{kpi_speedup(s_off["geomean_speedup_vs_chez"])}</div>
-      <div class="kpi-sub">Geomean Chez / idris-llvm · Full suite ({s_all["total"]} benches): {kpi_speedup(s_all["geomean_speedup_vs_chez"])} faster</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Peak Physical Memory vs Chez</div>
-      <div class="kpi-val accent">{kpi_speedup(s_off["geomean_mem_reduction_vs_chez"])} less</div>
-      <div class="kpi-sub">macOS kernel physical footprint (not RSS) · vs C: {kpi_ratio(s_off["geomean_mem_vs_c"])} (Full suite: {kpi_speedup(s_all["geomean_mem_reduction_vs_chez"])} less than Chez)</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Byte-Exact SHA-256 Verification</div>
-      <div class="kpi-val good">{s_off["exact_idris_llvm"]}/{s_off["total"]} CLBG</div>
-      <div class="kpi-sub">Full suite: {s_all["exact_idris_llvm"]}/{s_all["total"]} idris-llvm · {s_all["exact_chez"]}/{s_all["total"]} Chez byte-exact vs C</div>
-    </div>
-  </section>
-
-  <div class="controls">
-    <div class="tabs" id="tabs">
-      <button class="tab active" data-filter="official">Official 10 Benchmarks Game ({len(official_rows)})</button>
-      <button class="tab" data-filter="all">Full Suite (All {len(rows)})</button>
-      <button class="tab" data-filter="algorithms">Algorithms &amp; Variants</button>
-      <button class="tab" data-filter="parsing">Parsing &amp; Micro</button>
-    </div>
-    <input class="search" id="search" type="search" placeholder="Filter benchmarks..."/>
-  </div>
-
-  <div class="card">
-    <div class="table-wrap">
-      <table id="bench-table">
-        <thead>
-          <tr>
-            <th data-col="name">Benchmark</th>
-            <th data-col="ours_ms">idris-llvm</th>
-            <th data-col="c_ms">C (clang -O3)</th>
-            <th data-col="chez_ms">Idris 2 (Chez)</th>
-            <th data-col="vs_c">vs C</th>
-            <th data-col="vs_chez">vs Chez</th>
-            <th data-col="bars">Relative Time (log)</th>
-            <th data-col="ours_mem">Mem (ours)</th>
-            <th data-col="c_mem">Mem (C)</th>
-            <th data-col="chez_mem">Mem (Chez)</th>
-            <th data-col="ours_bin">Bin (KiB)</th>
-            <th data-col="verify">Stdout</th>
-          </tr>
-        </thead>
-        <tbody id="tbody"></tbody>
-      </table>
-    </div>
-  </div>
-
-  <section class="charts-grid" id="charts-official">
-    <div class="chart-card">{svg_off_c}</div>
-    <div class="chart-card">{svg_off_z}</div>
-    <div class="chart-card">{svg_off_m}</div>
-  </section>
-
-  <section class="charts-grid" id="charts-all" style="display:none">
-    <div class="chart-card">{svg_all_c}</div>
-    <div class="chart-card">{svg_all_z}</div>
-  </section>
-
-  <footer>
-    <h3>Provenance &amp; Methodology</h3>
-    <p>Every benchmark compiles from the identical Idris 2 source (<code>Main.idr</code>, zero <code>believe_me</code>) on both <code>idris-llvm</code> and stock Idris 2 (Chez Scheme), and is verified byte-for-byte via SHA-256 against the sibling <code>main.c</code> compiled with pinned LLVM 24 <code>clang -O3 {html.escape(prov["cpu_flags"])} -flto -ffp-contract=off</code> and identical linker flags. Memory is kernel peak physical footprint via <code>tools/host.sh peak_memory</code> (never RSS). Reproduce with <code>python3 bench/game.py</code>.</p>
-    <div class="prov-grid">
-      <div><strong>Backend:</strong> <code>{html.escape(prov["backend_path"])}</code></div>
-      <div><strong>C Compiler:</strong> <code>{html.escape(prov["clang_version"])}</code></div>
-      <div><strong>Stock Idris 2:</strong> <code>{html.escape(prov["idris2_version"])}</code></div>
-      <div><strong>Chez Scheme:</strong> <code>{html.escape(prov["chez_version"])}</code></div>
-      <div><strong>Host OS:</strong> <code>{html.escape(prov["os"])}</code></div>
-      <div><strong>Timing Policy:</strong> median of {prov["runs"]} direct runs ({prov["warmups"]} warmup; slow runs &ge; {prov["slow_threshold_s"]}s adaptively capped)</div>
-    </div>
-  </footer>
-</div>
-
-<script>
-const DATA = {data_json};
-let activeFilter = "official";
-let sortCol = "name";
-let sortAsc = true;
-let query = "";
-
-function fmtMs(v) {{
-  if (v == null) return "—";
-  if (v >= 10000) return (v / 1000).toFixed(2) + " s";
-  if (v >= 1000) return v.toFixed(0) + " ms";
-  if (v >= 100) return v.toFixed(1) + " ms";
-  return v.toFixed(2) + " ms";
-}}
-function fmtMem(kib) {{
-  if (kib == null) return "—";
-  if (kib >= 1048576) return (kib / 1048576).toFixed(2) + " GiB";
-  if (kib >= 10240) return (kib / 1024).toFixed(1) + " MiB";
-  if (kib >= 1024) return (kib / 1024).toFixed(2) + " MiB";
-  return kib + " KiB";
-}}
-function rowMetrics(b) {{
-  const ro = b.results["idris-llvm"] || {{}};
-  const rc = b.results["c"] || {{}};
-  const rz = b.results["chez"] || {{}};
-  const om = ro.status === "ok" ? ro.median_ms : null;
-  const cm = rc.status === "ok" ? rc.median_ms : null;
-  const zm = rz.status === "ok" ? rz.median_ms : null;
-  return {{
-    name: b.name,
-    ours_ms: om,
-    c_ms: cm,
-    chez_ms: zm,
-    vs_c: (om != null && cm != null && cm > 0) ? om / cm : null,
-    vs_chez: (om != null && zm != null && om > 0) ? zm / om : null,
-    ours_mem: ro.status === "ok" ? ro.peak_mem_kib : null,
-    c_mem: rc.status === "ok" ? rc.peak_mem_kib : null,
-    chez_mem: rz.status === "ok" ? rz.peak_mem_kib : null,
-    ours_bin: ro.binary_kib != null ? ro.binary_kib : null,
-    ro, rc, rz, b
-  }};
-}}
-function matchesFilter(b) {{
-  if (query && !(b.name.toLowerCase().includes(query) || b.description.toLowerCase().includes(query))) return false;
-  if (activeFilter === "official") return b.is_official;
-  if (activeFilter === "all") return true;
-  if (activeFilter === "algorithms") return b.category === "algorithms" || b.category === "variant";
-  if (activeFilter === "parsing") return b.category === "parsing" || b.category === "micro";
-  return true;
-}}
-function statusBadge(r) {{
-  if (!r || !r.status) return "";
-  if (r.status === "ok") return "";
-  const map = {{ timeout: ["TO", "badge-warn"], mismatch: ["DIFF", "badge-bad"], build_fail: ["BFAIL", "badge-bad"], run_fail: ["FAIL", "badge-bad"], skipped: ["SKIP", "badge-info"] }};
-  const [lbl, cls] = map[r.status] || [r.status, "badge-bad"];
-  return `<span class="badge ${{cls}}" title="${{(r.error || "").replace(/"/g, "&quot;")}}">${{lbl}}</span>`;
-}}
-function render() {{
-  const rows = DATA.benchmarks.filter(matchesFilter).map(rowMetrics);
-  rows.sort((a, b) => {{
-    if (sortCol === "name") return sortAsc ? a.name.localeCompare(b.name) : b.name.localeCompare(a.name);
-    const av = a[sortCol], bv = b[sortCol];
-    if (av == null && bv == null) return 0;
-    if (av == null) return 1;
-    if (bv == null) return -1;
-    return sortAsc ? av - bv : bv - av;
-  }});
-
-  const tbody = document.getElementById("tbody");
-  tbody.innerHTML = rows.map(m => {{
-    const vals = [m.ours_ms, m.c_ms, m.chez_ms].filter(v => v != null && v > 0);
-    const maxLog = vals.length ? Math.log10(Math.max(...vals) + 1) : 1;
-    const pct = v => (v != null && v > 0) ? Math.max(4, Math.min(100, (Math.log10(v + 1) / Math.max(maxLog, 0.5)) * 100)).toFixed(1) : 0;
-
-    let vsCHtml = "—";
-    if (m.vs_c != null) {{
-      const cls = m.vs_c <= 1.05 ? "ratio-good" : (m.vs_c <= 2.0 ? "ratio-mid" : "ratio-slow");
-      vsCHtml = `<span class="${{cls}}">${{m.vs_c.toFixed(2)}}×</span>`;
-    }}
-    let vsZHtml = "—";
-    if (m.vs_chez != null) {{
-      vsZHtml = `<span class="chez-sp">${{m.vs_chez >= 10 ? m.vs_chez.toFixed(1) : m.vs_chez.toFixed(2)}}×</span>`;
-    }}
-
-    const exactO = m.ro.exact_match === true;
-    const exactZ = m.rz.exact_match === true;
-    let verHtml = "";
-    if (exactO && exactZ) verHtml = `<span class="badge badge-good" title="SHA-256: ${{m.ro.stdout_sha256 || ""}}">EXACT 3/3</span>`;
-    else if (exactO) verHtml = `<span class="badge badge-info" title="idris-llvm matches C byte-for-byte">EXACT O=C</span>`;
-    else verHtml = `<span class="badge badge-bad">CHECK</span>`;
-
-    return `<tr>
-      <td>
-        <div class="bname">${{m.name}} ${{m.b.is_official ? '<span class="badge badge-info">CLBG</span>' : ''}}</div>
-        <div class="bdesc">${{m.b.description}} · <span class="binput">${{m.b.input_spec}}</span></div>
-      </td>
-      <td>${{fmtMs(m.ours_ms)}}${{statusBadge(m.ro)}}</td>
-      <td>${{fmtMs(m.c_ms)}}${{statusBadge(m.rc)}}</td>
-      <td>${{fmtMs(m.chez_ms)}}${{statusBadge(m.rz)}}</td>
-      <td>${{vsCHtml}}</td>
-      <td>${{vsZHtml}}</td>
-      <td>
-        <div class="mini-bars">
-          <div class="bar-row"><div class="bar-track"><div class="bar-fill bar-o" style="width:${{pct(m.ours_ms)}}%"></div></div></div>
-          <div class="bar-row"><div class="bar-track"><div class="bar-fill bar-c" style="width:${{pct(m.c_ms)}}%"></div></div></div>
-          <div class="bar-row"><div class="bar-track"><div class="bar-fill bar-z" style="width:${{pct(m.chez_ms)}}%"></div></div></div>
-        </div>
-      </td>
-      <td>${{fmtMem(m.ours_mem)}}</td>
-      <td>${{fmtMem(m.c_mem)}}</td>
-      <td>${{fmtMem(m.chez_mem)}}</td>
-      <td>${{m.ours_bin != null ? m.ours_bin.toFixed(0) : "—"}}</td>
-      <td>${{verHtml}}</td>
-    </tr>`;
-  }}).join("");
-
-  document.getElementById("charts-official").style.display = (activeFilter === "official") ? "grid" : "none";
-  document.getElementById("charts-all").style.display = (activeFilter !== "official") ? "grid" : "none";
-}}
-
-document.getElementById("tabs").addEventListener("click", e => {{
-  const btn = e.target.closest(".tab");
-  if (!btn) return;
-  document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
-  btn.classList.add("active");
-  activeFilter = btn.dataset.filter;
-  render();
-}});
-document.getElementById("search").addEventListener("input", e => {{
-  query = e.target.value.trim().toLowerCase();
-  render();
-}});
-document.querySelectorAll("thead th[data-col]").forEach(th => {{
-  th.addEventListener("click", () => {{
-    const col = th.dataset.col;
-    if (col === "bars" || col === "verify") return;
-    if (sortCol === col) sortAsc = !sortAsc; else {{ sortCol = col; sortAsc = (col === "name" || col === "vs_c" || col.endsWith("_ms") || col.endsWith("_mem") || col.endsWith("_bin")); }}
-    document.querySelectorAll("thead th").forEach(x => x.classList.remove("sorted"));
-    th.classList.add("sorted");
-    render();
-  }});
-}});
-render();
-</script>
-</body>
-</html>
-"""
+def matching_label(row, ids):
+    if "c" not in ids or len(ids) < 2:
+        return "—"
+    cells = [row["results"].get(cid, {}) for cid in ids if cid != "c"]
+    if any(c.get("exact_match") is False for c in cells):
+        return "Mismatch"
+    if metric(row, "c") is None:
+        return "No C result"
+    return f"{sum(c.get('exact_match') is True for c in cells)}/{len(cells)}"
 
 
 def generate_markdown(data: dict) -> str:
-    prov = data["provenance"]
-    rows = data["benchmarks"]
-    s_off = data["summary"]["official_10"]
-    s_all = data["summary"]["all_suite"]
-    def fopt(v: Optional[float], suf: str = "x") -> str:
-        return f"{v:.2f}{suf}" if v is not None else "n/a"
-
-    lines = [
-        f"# idris-llvm Benchmarks Game Report ({prov['timestamp_utc']}, `{prov['git_revision']}`)",
-        "",
-        f"- Host: `{prov['os']}`, `{prov['cpu']}` ({prov['ncpu']} CPUs), target `{prov['target_triple']}`",
-        f"- C: `{prov['clang_version']}` (`-O3 {prov['cpu_flags']} -flto -ffp-contract=off`)",
-        f"- Stock Idris 2: `{prov['idris2_version']}` / Chez `{prov['chez_version']}`",
-        "",
-        f"**Official 10 CLBG Geomean vs C:** `{fopt(s_off['geomean_vs_c'])}` · **Speedup vs Chez:** `{fopt(s_off['geomean_speedup_vs_chez'])}` · **Memory vs Chez:** `{fopt(s_off['geomean_mem_reduction_vs_chez'], 'x less')}` · **Byte-exact:** `{s_off['exact_idris_llvm']}/{s_off['total']}`",
-        f"**Full Suite ({s_all['total']} benches) Geomean vs C:** `{fopt(s_all['geomean_vs_c'])}` · **Speedup vs Chez:** `{fopt(s_all['geomean_speedup_vs_chez'])}` · **Memory vs Chez:** `{fopt(s_all['geomean_mem_reduction_vs_chez'], 'x less')}` · **Byte-exact:** `{s_all['exact_idris_llvm']}/{s_all['total']}`",
-        "",
-        "| Benchmark | CLBG | C (ms) | idris-llvm (ms) | Chez (ms) | ours/C | Chez/ours | Mem C (KiB) | Mem ours (KiB) | Mem Chez (KiB) | Bin (KiB) | Exact |",
-        "| --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
-    ]
-    for b in rows:
-        ro = b["results"].get("idris-llvm", {})
-        rc = b["results"].get("c", {})
-        rz = b["results"].get("chez", {})
-        om = ro.get("median_ms") if ro.get("status") == "ok" else None
-        cm = rc.get("median_ms") if rc.get("status") == "ok" else None
-        zm = rz.get("median_ms") if rz.get("status") == "ok" else None
-        vc = f"{om / cm:.2f}x" if (om and cm) else "n/a"
-        vz = f"{zm / om:.1f}x" if (om and zm) else "n/a"
-        c_s = f"{cm:.1f}" if cm is not None else rc.get("status", "—")
-        o_s = f"{om:.1f}" if om is not None else ro.get("status", "—")
-        z_s = f"{zm:.1f}" if zm is not None else rz.get("status", "—")
-        mc = str(rc.get("peak_mem_kib")) if rc.get("peak_mem_kib") is not None else "—"
-        mo = str(ro.get("peak_mem_kib")) if ro.get("peak_mem_kib") is not None else "—"
-        mz = str(rz.get("peak_mem_kib")) if rz.get("peak_mem_kib") is not None else "—"
-        bk = f"{ro['binary_kib']:.0f}" if ro.get("binary_kib") is not None else "—"
-        ex = "YES (3/3)" if (ro.get("exact_match") and rz.get("exact_match")) else ("O=C" if ro.get("exact_match") else "FAIL")
-        tag = "★" if b["is_official"] else ""
-        lines.append(f"| {b['name']} | {tag} | {c_s} | {o_s} | {z_s} | {vc} | {vz} | {mc} | {mo} | {mz} | {bk} | {ex} |")
+    prov, rows = data["provenance"], data["benchmarks"]
+    ids = compiler_ids(rows)
+    others = [cid for cid in ids if cid != "idris-llvm" and "idris-llvm" in ids]
+    lines = [f"# Benchmarks Game · {prov['timestamp_utc']} · {prov['git_revision']}", ""]
+    for label, group in report_groups(rows):
+        summary = compute_summary(group)
+        lines.extend([f"## {label} · {len(group)} programs", ""])
+        for cid in ids:
+            suffix = cid.replace("-", "_")
+            lines.append(f"- {LABELS[cid]} completed {summary.get('passed_' + suffix, 0)}/{len(group)}.")
+        for cid in others:
+            ratio = ratio_text(summary.get("geomean_vs_" + cid))
+            memory = ratio_text(summary.get("geomean_mem_vs_" + cid))
+            count = summary.get("pairs_vs_" + cid, 0)
+            lines.append(f"- idris-llvm / {LABELS[cid]} across {count} timed pairs. "
+                         f"Geometric mean time {ratio}, {memory_label(prov)} {memory}.")
+        lines.append("")
+    columns = ["Benchmark", "Group"] + [LABELS[c] + " (ms)" for c in ids]
+    columns += ["idris-llvm / " + LABELS[c] for c in others]
+    columns += [f"{LABELS[c]} {memory_label(prov)} (KiB)" for c in ids]
+    columns += [f"{LABELS[c]} binary (KiB)" for c in ids]
+    if "c" in ids and len(ids) > 1:
+        columns.append("Matches C")
+    lines.extend(["| " + " | ".join(columns) + " |", "| --- | --- |" + " ---: |" * (len(columns) - 2)])
+    for row in rows:
+        cells = [row["name"], "Official" if row["is_official"] else row["category"]]
+        for cid in ids:
+            ms = metric(row, cid)
+            cells.append(f"{ms:.3f}" if ms is not None else status_label(row["results"].get(cid, {})))
+        cells.extend(ratio_text(relative(row, c)) for c in others)
+        for key in ("peak_mem_kib", "binary_kib"):
+            for cid in ids:
+                value = metric(row, cid, key)
+                cells.append(f"{value:g}" if value is not None else "—")
+        if "c" in ids and len(ids) > 1:
+            cells.append(matching_label(row, ids))
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.extend(["", "## Run details", ""])
+    lines.extend(f"- {label} · {value}" for label, value in report_notes(prov, ids))
     return "\n".join(lines) + "\n"
+
+
+def generate_html(data: dict) -> str:
+    prov, rows = data["provenance"], data["benchmarks"]
+    ids = compiler_ids(rows)
+    others = [cid for cid in ids if cid != "idris-llvm" and "idris-llvm" in ids]
+    esc = html.escape
+    colors = {"idris-llvm": "#61ddc4", "c": "#9cbbff", "rust": "#f6ad77", "chez": "#d7aaff"}
+    groups = list(report_groups(rows))
+    metrics = {"median_ms": "", "peak_mem_kib": " memory", "binary_kib": " KiB"}
+    if not prov.get("prebuilt_dir"):
+        metrics["compile_ms"] = " build"
+
+    def cards(group):
+        summary = compute_summary(group)
+        for cid in ids:
+            suffix = cid.replace("-", "_")
+            passed = summary.get("passed_" + suffix, 0)
+            if cid in others:
+                ratio = ratio_text(summary.get("geomean_vs_" + cid))
+                pairs = summary.get("pairs_vs_" + cid, 0)
+                detail = f"idris-llvm / {LABELS[cid]} · {pairs} pairs"
+            else:
+                ratio, detail = f"{passed}/{len(group)}", "completed programs"
+            yield (f'<article style="--series:{colors[cid]}"><b>{LABELS[cid]}</b>'
+                   f'<strong>{ratio}</strong><span>{detail}</span></article>')
+
+    def chart(group):
+        if not others:
+            return
+        yield '<h2>Relative runtime</h2><p>Log scale centered at 1×. A shorter idris-llvm runtime extends left.</p>'
+        for cid in others:
+            values = [(row["name"], v) for row in group if (v := relative(row, cid))]
+            if not values:
+                continue
+            extent = max([1.0] + [abs(math.log2(v)) for _, v in values])
+            yield f'<h3>idris-llvm / {LABELS[cid]}</h3>'
+            for name, value in sorted(values, key=lambda pair: pair[1]):
+                delta = math.log2(value) / extent * 49
+                color = colors["idris-llvm" if value <= 1 else cid]
+                yield (f'<div class="chart"><span>{esc(name)}</span><div class="axis">'
+                       f'<i style="left:{min(50, 50 + delta):.2f}%;width:{abs(delta):.2f}%;'
+                       f'background:{color}"></i></div><b>{ratio_text(value)}</b></div>')
+
+    def headings():
+        yield "Program", ""
+        for key, unit in metrics.items():
+            for cid in ids:
+                yield LABELS[cid] + unit, key
+        for cid in others:
+            yield "idris-llvm / " + LABELS[cid], "relative"
+        if "c" in ids and len(ids) > 1:
+            yield "Matches C", ""
+
+    def numeric_cell(value, text, color=None, title=""):
+        style = f' style="color:{color}"' if color else ""
+        return (f'<td data-value="{value if value is not None else ""}"{style} '
+                f'title="{esc(title)}">{esc(text)}</td>')
+
+    def body():
+        for row in rows:
+            group = "Official" if row["is_official"] else "Unofficial"
+            yield (f'<tr data-group="{group}"><td><b>{esc(row["name"])}</b>'
+                   f'<small>{esc(row["category"])} · {esc(row["input_spec"])}</small>'
+                   f'<small>{esc(row["description"])}</small></td>')
+            for key in metrics:
+                for cid in ids:
+                    result = row["results"].get(cid, {})
+                    value = metric(row, cid, key)
+                    if value is None:
+                        text = status_label(result) if key == "median_ms" and result.get("status") != "ok" else "—"
+                    elif key == "peak_mem_kib":
+                        text = fmt_mem(value)
+                    elif key == "binary_kib":
+                        text = f"{value:.1f}"
+                    else:
+                        text = fmt_ms(value)
+                    title = result.get("error") or "Runs (ms) " + str(result.get("runs_ms", []))
+                    yield numeric_cell(value, text, colors[cid] if key == "median_ms" else None, title)
+            for cid in others:
+                ratio = relative(row, cid)
+                yield numeric_cell(ratio, ratio_text(ratio))
+            if "c" in ids and len(ids) > 1:
+                yield f'<td>{matching_label(row, ids)}</td>'
+            yield "</tr>"
+
+    tabs = "".join(f'<button data-group="{label}">{label} ({len(group)})</button>' for label, group in groups)
+    groups_html = "".join(f'<section class="cards" data-panel="{label}">{"".join(cards(group))}</section>'
+                          for label, group in groups)
+    plots = "".join(f'<section data-panel="{label}">{"".join(chart(group))}</section>' for label, group in groups)
+    headers = "".join(f'<th data-metric="{key}"><button>{title}</button></th>' for title, key in headings())
+    notes = "".join(f'<dt>{label}</dt><dd>{esc(value)}</dd>' for label, value in report_notes(prov, ids))
+    memory = esc(memory_label(prov))
+    compile_option = '<option value="compile_ms">Build time</option>' if "compile_ms" in metrics else ""
+    ratio_note = ("<p>Ratios show idris-llvm time divided by the other compiler’s time. "
+                  "Geometric means include completed pairs only.</p>") if others else ""
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Benchmarks Game · {esc(prov["timestamp_utc"])}</title>
+<style>
+:root {{color-scheme:dark; --sub:#a6b6c9; --line:#28384a; --panel:#111d2b; --mint:#61ddc4}}
+* {{box-sizing:border-box}}
+body {{font:15px/1.5 system-ui,sans-serif;margin:0;color:#eff6ff;background:#0a121c}}
+main {{max-width:1420px;padding:44px 4vw;margin:auto}}
+h1 {{font-size:clamp(32px,4vw,54px);letter-spacing:-.045em;margin:0}}
+h2 {{font-size:23px;margin:36px 0 6px}} h3 {{margin:28px 0 8px}}
+p,dd,small,.cards span {{color:var(--sub)}}
+header {{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:end;border-bottom:1px solid var(--line);margin-bottom:24px}}
+header div:first-child>span {{text-transform:uppercase;letter-spacing:.16em;color:var(--mint);font-size:12px}}
+nav,.controls {{display:flex;align-items:center;gap:8px;flex-wrap:wrap}}
+button,input,select {{background:var(--panel);color:inherit;border:1px solid var(--line);font:inherit;border-radius:8px;padding:8px 14px}}
+button {{cursor:pointer}} button:hover,button[aria-pressed=true] {{color:var(--mint);border-color:currentColor}}
+.cards {{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin:20px 0}}
+article,.table {{background:var(--panel);border:1px solid var(--line);border-radius:12px}}
+article {{padding:18px 22px}} article b {{color:var(--series)}} article strong {{display:block;font:600 33px/1.5 ui-monospace,monospace}}
+.controls {{justify-content:space-between;margin:20px 0 12px}}
+.table {{overflow-x:auto}}
+table {{border-collapse:collapse;min-width:100%;font:14px/1.4 ui-monospace,monospace;text-align:right;white-space:nowrap}}
+th,td {{padding:12px 14px;border-bottom:1px solid var(--line)}}
+th,td:first-child {{font:14px/1.5 system-ui,sans-serif}}
+th button {{padding:0;border:0;font-weight:600;color:#cedbea}}
+tr:hover {{background:#17293c}}
+th:first-child,td:first-child {{text-align:left;white-space:normal;min-width:210px}}
+small {{display:block;max-width:300px}}
+.chart {{display:grid;grid-template-columns:minmax(130px,18%) 1fr 70px;align-items:center;font:13px/1.9 ui-monospace,monospace}}
+.chart b {{text-align:right}}
+.axis {{height:15px;background:linear-gradient(90deg,transparent 49.92%,var(--sub) 50%,transparent 50.08%);position:relative}}
+.axis i {{display:block;position:absolute;top:3px;height:9px;border-radius:3px;min-width:1px}}
+dl {{display:grid;grid-template-columns:140px 1fr;gap:12px;font-size:14px}}
+dt {{font-weight:600}} dd {{margin:0;overflow-wrap:anywhere}}
+[hidden] {{display:none!important}}
+@media (max-width:640px) {{main {{padding:22px 4vw}} dl {{display:block}} dd {{margin-bottom:14px}}}}
+</style></head>
+<body><main>
+<header><div><span>idris-llvm</span><h1>Benchmarks Game</h1><p>{esc(prov["cpu"])} · {esc(prov["os"])}</p></div>
+<p>{esc(prov["timestamp_utc"])} · {esc(prov["git_revision"])}</p></header>
+<nav>{tabs}</nav>{groups_html}
+{ratio_note}
+<div class="controls"><label>View <select id="metric"><option value="median_ms">Median runtime</option>
+<option value="peak_mem_kib">{memory[0].upper() + memory[1:]}</option><option value="binary_kib">Binary size</option>
+{compile_option}</select></label><input id="search" type="search" placeholder="Find a program" aria-label="Find a program"></div>
+<div class="table"><table><thead><tr>{headers}</tr></thead><tbody>{"".join(body())}</tbody></table></div>
+{plots}
+<h2>Run details</h2><dl>{notes}</dl>
+</main><script>
+const table = document.querySelector("table"), body = table.tBodies[0];
+const headers = [...table.tHead.rows[0].cells], rows = [...body.rows];
+const metric = document.querySelector("#metric"), search = document.querySelector("#search");
+let group = "All selected", sorted = -1, direction = 1;
+function display() {{
+  document.querySelectorAll("nav button").forEach(b => b.setAttribute("aria-pressed", b.dataset.group === group));
+  document.querySelectorAll("[data-panel]").forEach(p => p.hidden = p.dataset.panel !== group);
+  const query = search.value.trim().toLowerCase();
+  rows.forEach(r => r.hidden = (group !== "All selected" && r.dataset.group !== group) ||
+    !r.cells[0].textContent.toLowerCase().includes(query));
+  headers.forEach((th, i) => {{
+    const key = th.dataset.metric;
+    th.hidden = !!key && key !== metric.value && !(key === "relative" && metric.value === "median_ms");
+    rows.forEach(r => r.cells[i].hidden = th.hidden);
+  }});
+}}
+headers.forEach((th,i) => th.onclick = () => {{
+  direction = sorted === i ? -direction : 1;
+  sorted = i;
+  rows.sort((a,b) => {{
+    const x=a.cells[i], y=b.cells[i];
+    if (!th.dataset.metric) return direction*x.textContent.localeCompare(y.textContent);
+    if (!x.dataset.value || !y.dataset.value) return Number(!x.dataset.value)-Number(!y.dataset.value);
+    return direction * (Number(x.dataset.value)-Number(y.dataset.value));
+  }});
+  body.append(...rows);
+}});
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => {{ group = b.dataset.group; display(); }});
+metric.onchange = search.oninput = display;
+display();
+</script></body></html>
+"""
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="idris-llvm Benchmarks Game runner and HTML report generator")
     parser.add_argument("benchmarks", nargs="*", help="Specific benchmark names to run (default: all in --suite)")
-    parser.add_argument("--suite", choices=["official", "all"], default="all", help="Benchmark subset (default: all)")
-    parser.add_argument("--compilers", default="idris-llvm,c,chez", help="Comma-separated compilers (idris-llvm,c,chez)")
+    parser.add_argument("--suite", choices=["official", "unofficial", "all"], default="all", help="Benchmark subset (default: all)")
+    parser.add_argument("--compilers", default="idris-llvm,c,rust", help="Comma-separated compilers (idris-llvm,c,rust by default, chez optional)")
     parser.add_argument("--compiler", default=None, help="Path to idris-llvm backend binary")
+    parser.add_argument("--prebuilt-dir", type=Path, help="Run NAME/{ours,c,rust}/prog from this directory without a compiler")
+    parser.add_argument("--rustc", help="Rust compiler (default: RUSTC or the project pin). RUST_LINKER or CC overrides the pinned clang linker.")
+    parser.add_argument("--build-timeout", type=int, default=300, help="Timeout in seconds per compiler invocation")
+    parser.add_argument("--jobs", type=int, default=1, help="Parallel compiler invocations. Measurements always run sequentially.")
     parser.add_argument("--runs", type=int, default=3, help="Timed runs for fast benchmarks (default: 3)")
     parser.add_argument("--warmups", type=int, default=1, help="Warmup runs for fast benchmarks (default: 1)")
     parser.add_argument("--slow-threshold", type=float, default=5.0, help="Seconds above which warmups/runs adapt (default: 5.0)")
@@ -1353,8 +1069,8 @@ def main() -> int:
     parser.add_argument("--json", dest="json_path", default=None, help="Output JSON path (default: bench/results.json)")
     parser.add_argument("--html", dest="html_path", default=None, help="Output HTML path (default: bench/report.html)")
     parser.add_argument("--from-json", default=None, help="Regenerate HTML and Markdown from existing results.json")
-    parser.add_argument("--update-json", action="store_true", help="Merge measured benchmarks into existing --json instead of overwriting")
-    parser.add_argument("--clean", action="store_true", help="Delete build directory after run")
+    parser.add_argument("--update-json", action="store_true", help="Update selected programs in --json using the same host, compilers and timing settings")
+    parser.add_argument("--clean", action="store_true", help="Delete this run's temporary directory after reporting")
     parser.add_argument("--markdown", action="store_true", help="Print Markdown table to stdout")
     args = parser.parse_args()
 
@@ -1364,6 +1080,7 @@ def main() -> int:
 
     if args.from_json:
         data = json.loads(Path(args.from_json).read_text())
+        html_path.parent.mkdir(parents=True, exist_ok=True)
         html_path.write_text(generate_html(data))
         if args.markdown:
             print(generate_markdown(data))
@@ -1378,132 +1095,152 @@ def main() -> int:
             continue
         if tok == "clang":
             tok = "c"
-        compilers.append(CompilerId(tok))
+        try:
+            cid = CompilerId(tok)
+        except ValueError:
+            parser.error(f"Unsupported compiler: {tok}")
+        if cid not in compilers:
+            compilers.append(cid)
     if not compilers:
-        raise RuntimeError("--compilers must name at least one compiler")
+        parser.error("--compilers must name at least one compiler")
+    if min(args.jobs, args.timeout, args.build_timeout, args.runs) < 1 or args.warmups < 0 or args.chez_timeout < 0:
+        parser.error("Require positive jobs, runs and timeouts, and nonnegative warmups and Chez timeout")
+    if not math.isfinite(args.slow_threshold) or args.slow_threshold <= 0:
+        parser.error("Require a finite positive slow threshold")
 
-    tc = detect_toolchain(root, args.compiler)
-    specs = discover_benchmarks(root, args.suite, args.benchmarks)
-    build_dir = Path(args.build_dir)
-    build_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        specs = discover_benchmarks(root, args.suite, list(dict.fromkeys(args.benchmarks)))
+        if not specs:
+            parser.error("No matching benchmarks")
+        host_sh = root / "tools/host.sh"
+        if not host_sh.is_file():
+            parser.error(f"Missing memory measurement helper {host_sh}")
+        if args.prebuilt_dir:
+            args.prebuilt_dir = args.prebuilt_dir.resolve()
+            if not args.prebuilt_dir.is_dir():
+                parser.error(f"Missing prebuilt directory {args.prebuilt_dir}")
+            tc = None
+        else:
+            tc = detect_toolchain(root, args, compilers, specs)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        parser.error(str(exc))
+    provenance = collect_provenance(tc, args, compilers, specs)
+    try:
+        by_name = previous_measurements(json_path, provenance) if args.update_json and json_path.is_file() else {}
+    except (OSError, ValueError, KeyError) as exc:
+        parser.error(str(exc))
+    scratch = Path(args.build_dir).resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
+    build_dir = Path(tempfile.mkdtemp(prefix="game-", dir=scratch))
 
-    print(f"[bench/game] {len(specs)} benchmarks | compilers={[c.value for c in compilers]} | backend={tc.backend_bin}", file=sys.stderr, flush=True)
+    print(f"[bench/game] {len(specs)} benchmarks | compilers={provenance['compilers']} | build={build_dir}", file=sys.stderr, flush=True)
 
-    # Phase 1: Parallel compilation into /tmp/bench_game_build/ (never pollutes bench/).
+    # Each invocation owns a fresh directory, including generated inputs.
     built_exes: Dict[Tuple[str, CompilerId], Optional[Path]] = {}
     build_results: Dict[Tuple[str, CompilerId], CompilerResult] = {}
 
     def build_task(spec: BenchSpec, cid: CompilerId):
         wdir = build_dir / spec.name
-        if cid == CompilerId.C:
-            return spec.name, cid, *build_c(tc, spec, wdir)
-        if cid == CompilerId.IDRIS_LLVM:
-            return spec.name, cid, *build_idris_llvm(tc, spec, wdir)
-        return spec.name, cid, *build_chez(tc, spec, wdir)
+        if tc is None:
+            try:
+                exe = prebuilt_path(args.prebuilt_dir, spec.name, cid)
+                result = CompilerResult(cid, RunStatus.OK, binary_kib=exe.stat().st_size / 1024)
+                return spec.name, cid, exe, result
+            except (RuntimeError, OSError) as exc:
+                return spec.name, cid, None, CompilerResult(cid, RunStatus.SKIPPED, str(exc))
+        start = time.perf_counter()
+        try:
+            if cid in (CompilerId.C, CompilerId.RUST):
+                return spec.name, cid, *build_native(tc, spec.name, wdir, cid)
+            builder = build_idris_llvm if cid == CompilerId.IDRIS_LLVM else build_chez
+            return spec.name, cid, *builder(tc, spec, wdir)
+        except subprocess.TimeoutExpired as exc:
+            ms = (time.perf_counter() - start) * 1000
+            return spec.name, cid, None, CompilerResult(cid, RunStatus.TIMEOUT, f"build timed out after {exc.timeout}s", compile_ms=ms)
+        except OSError as exc:
+            ms = (time.perf_counter() - start) * 1000
+            return spec.name, cid, None, CompilerResult(cid, RunStatus.BUILD_FAIL, str(exc), compile_ms=ms)
 
     t_build = time.perf_counter()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 4)) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
         futs = [ex.submit(build_task, s, c) for s in specs for c in compilers]
         for fut in concurrent.futures.as_completed(futs):
             bname, cid, exe, res = fut.result()
             built_exes[(bname, cid)] = exe
             build_results[(bname, cid)] = res
             if res.status != RunStatus.OK:
-                print(f"  BUILD FAIL [{bname} / {cid.value}]: {res.error}", file=sys.stderr, flush=True)
-    print(f"[bench/game] Build phase complete in {time.perf_counter() - t_build:.1f}s", file=sys.stderr, flush=True)
+                print(f"  {res.status.value} [{bname} / {cid.value}]: {res.error}", file=sys.stderr, flush=True)
+    if tc is not None:
+        print(f"[bench/game] Build phase complete in {time.perf_counter() - t_build:.1f}s", file=sys.stderr, flush=True)
 
     c_bins = {s.name: built_exes[(s.name, CompilerId.C)] for s in specs if built_exes.get((s.name, CompilerId.C))}
 
-    # Phase 2: Sequential measurement (zero CPU contention!) + byte-exact verification.
-    existing_by_name: Dict[str, dict] = {}
-    existing_order: List[str] = []
-    if args.update_json and json_path.is_file():
-        prev_data = json.loads(json_path.read_text())
-        for prev_row in prev_data.get("benchmarks", []):
-            existing_by_name[prev_row["name"]] = prev_row
-            existing_order.append(prev_row["name"])
-
-    bench_rows: List[dict] = []
-    any_failure = False
+    # Only one benchmark process runs at a time.
     chez_timeout_s = args.chez_timeout if args.chez_timeout > 0 else args.timeout
 
     for idx, spec in enumerate(specs, 1):
-        inp = prepare_input(tc, spec, build_dir, c_bins)
+        try:
+            inp = prepare_input(root, tc, spec, build_dir, c_bins, args)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            inp = None
+            input_error = str(exc)
+            print(f"  INPUT FAIL [{spec.name}]: {exc}", file=sys.stderr, flush=True)
         row_results: Dict[str, dict] = {}
-        c_sha: Optional[str] = None
-        c_bytes: Optional[int] = None
+        reference = None
 
         # Always run C first (if enabled) so we have the reference stdout SHA-256.
-        order = [c for c in [CompilerId.C, CompilerId.IDRIS_LLVM, CompilerId.CHEZ] if c in compilers]
+        order = sorted(compilers, key=lambda c: c != CompilerId.C)
         for cid in order:
             res = build_results[(spec.name, cid)]
             exe = built_exes[(spec.name, cid)]
-            if res.status == RunStatus.OK and exe is not None:
+            if inp is None and res.status == RunStatus.OK:
+                res.status, res.error = RunStatus.SKIPPED, input_error
+            elif res.status == RunStatus.OK and exe is not None:
                 scratch = build_dir / spec.name / f"_run_{cid.value}"
                 scratch.mkdir(parents=True, exist_ok=True)
                 run_timeout = chez_timeout_s if cid == CompilerId.CHEZ else args.timeout
-                res = measure_compiler(tc, exe, res, inp, scratch, args.runs, args.warmups, args.slow_threshold, run_timeout)
+                try:
+                    res = measure_compiler(host_sh, exe, res, inp, scratch, args.runs, args.warmups,
+                                           args.slow_threshold, run_timeout, reference)
+                except OSError as exc:
+                    res.status, res.error = RunStatus.RUN_FAIL, str(exc)
                 if cid == CompilerId.C and res.status == RunStatus.OK:
-                    c_sha = res.stdout_sha256
-                    c_bytes = res.stdout_bytes
-                    res.exact_match = True
-                elif res.status == RunStatus.OK and c_sha is not None:
-                    if res.stdout_sha256 == c_sha and res.stdout_bytes == c_bytes:
-                        res.exact_match = True
-                    else:
-                        res.exact_match = False
-                        res.status = RunStatus.MISMATCH
-                        res.error = f"stdout mismatch vs C (got {res.stdout_bytes}B sha={res.stdout_sha256[:10]} vs C {c_bytes}B sha={c_sha[:10]})"
+                    reference = res
 
-            if res.status != RunStatus.OK and not (cid == CompilerId.CHEZ and res.status == RunStatus.TIMEOUT):
-                any_failure = True
+                if res.status != RunStatus.OK:
+                    print(f"  {res.status.value} [{spec.name} / {cid.value}]: {res.error}", file=sys.stderr, flush=True)
             row_results[cid.value] = res.to_dict()
 
-        ro = row_results.get("idris-llvm", {})
-        rc = row_results.get("c", {})
-        rz = row_results.get("chez", {})
-        om = ro.get("median_ms")
-        cm = rc.get("median_ms")
-        zm = rz.get("median_ms")
-        vc = f"{om / cm:.2f}x" if (om and cm) else "-"
-        vz = f"{zm / om:.1f}x" if (om and zm) else "-"
-        print(
-            f"[{idx:2d}/{len(specs)}] {spec.name:21s} "
-            f"C={fmt_ms(cm):>9s}  OURS={fmt_ms(om):>9s} ({vc:>6s})  "
-            f"CHEZ={fmt_ms(zm):>9s} ({vz:>6s})  "
-            f"mem={fmt_mem(ro.get('peak_mem_kib')):>9s}  "
-            f"eq={ro.get('exact_match')}/{rz.get('exact_match')}",
-            file=sys.stderr,
-            flush=True,
-        )
+        progress = []
+        for cid in compilers:
+            result = row_results[cid.value]
+            value = fmt_ms(result["median_ms"]) if result["status"] == "ok" else result["status"]
+            progress.append(f"{cid.value}={value}")
+        print(f"[{idx:2d}/{len(specs)}] {spec.name:21s} " + "  ".join(progress), file=sys.stderr, flush=True)
 
-        new_row = {
+        by_name[spec.name] = {
             "name": spec.name,
+            "timestamp_utc": provenance["timestamp_utc"],
             "category": spec.category.value,
-            "is_official": spec.is_official,
+            "is_official": spec.category == BenchCategory.OFFICIAL,
             "description": spec.description,
             "input_kind": spec.input_kind,
             "input_spec": spec.input_spec,
             "packages": spec.packages,
             "results": row_results,
         }
-        bench_rows.append(new_row)
-
-        if existing_by_name:
-            existing_by_name[spec.name] = new_row
-            if spec.name not in existing_order:
-                existing_order.append(spec.name)
-            merged_rows = [existing_by_name[n] for n in existing_order]
-        else:
-            merged_rows = bench_rows
+        merged_rows = list(by_name.values())
 
         # Atomic incremental checkpoint so partial progress is inspectable and durable.
         official_rows = [r for r in merged_rows if r["is_official"]]
+        provenance["suite"] = ("unofficial" if not official_rows else
+                               "official" if len(official_rows) == len(merged_rows) else "all")
         report_data = {
-            "schema_version": 1,
-            "provenance": collect_provenance(tc, args),
+            "schema_version": 2,
+            "provenance": provenance,
             "summary": {
                 "official_10": compute_summary(official_rows),
+                "unofficial": compute_summary([r for r in merged_rows if not r["is_official"]]),
                 "all_suite": compute_summary(merged_rows),
             },
             "benchmarks": merged_rows,
@@ -1525,7 +1262,7 @@ def main() -> int:
     if args.clean:
         shutil.rmtree(build_dir, ignore_errors=True)
 
-    return 1 if any_failure else 0
+    return int(any(c["status"] != "ok" for row in merged_rows for c in row["results"].values()))
 
 
 if __name__ == "__main__":

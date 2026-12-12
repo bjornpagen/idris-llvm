@@ -1,10 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# Unified Benchmarks Game runner: wraps bench/game.py without writing
-# bytecode or build artifacts into bench/.
+# Benchmarks Game runner for the official, unofficial or combined workloads.
+# --record DIR keeps this run's JSON and HTML reports in DIR.
 #
-#   bench/run.sh [--runs N] [--record DIR] [--compilers NAME,...] [--suite official|all] [name ...]
+#   bench/run.sh [--runs N] [--record DIR] [--compilers NAME,...] [--suite official|unofficial|all] [name ...]
 
 set -eu
 
@@ -17,7 +17,7 @@ while [ "$1" != "--__END__" ]; do
   case "$1" in
     --record)
       shift
-      [ "$1" != "--__END__" ] || { echo "usage: bench/run.sh [--runs N] [--record DIR] [--compilers NAME,...] [--suite official|all] [name ...]" >&2; exit 2; }
+      [ "$1" != "--__END__" ] || { echo "usage: bench/run.sh [--runs N] [--record DIR] [--compilers NAME,...] [--suite official|unofficial|all] [name ...]" >&2; exit 2; }
       record_dir=$1
       shift
       ;;

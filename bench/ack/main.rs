@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: 0BSD
+// Copyright (c) 2026 Bjorn Pagen
+
+fn ack(m: u64, n: u64) -> u64 {
+    match (m, n) {
+        (0, n) => n + 1,
+        (m, 0) => ack(m - 1, 1),
+        (m, n) => ack(m - 1, ack(m, n - 1)),
+    }
+}
+
+fn main() {
+    let input = std::io::read_to_string(std::io::stdin()).unwrap();
+    println!("{}", ack(3, input.trim().parse().unwrap()));
+}
