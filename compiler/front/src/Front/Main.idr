@@ -182,11 +182,31 @@ runPkgAction cfg cmd pkgFile = withSession (defaultOpts InfoLvl) $ do
 resolveOutputPath : String -> IO String
 resolveOutputPath p = if isAbsolute p then pure p else maybe p (</> p) <$> currentDir
 
+-- The checker enters the source or package directory after parsing the CLI.
+-- Explicit paths belong to the caller. Only compilation probes a local prefix.
+resolvePkgPaths : CliConfig -> IO CliConfig
+resolvePkgPaths cfg = do
+  paths <- traverse resolveOutputPath cfg.pkgPaths
+  pref <- case (cfg.prefixDir, cfg.action) of
+    (Just p, _) => Just <$> resolveOutputPath p
+    (Nothing, Just (ActCompile _ _)) => do
+      Just cwd <- currentDir | Nothing => pure Nothing
+      let cand = cwd </> "build" </> "idris2"
+      okDir <- exists cand
+      pure (if okDir then Just cand else Nothing)
+    _ => pure Nothing
+  pure ({ prefixDir := pref, pkgPaths := paths } cfg)
+
 usageText : String
 usageText = "usage: idris-llvm-front <input.idr> -o <output.uir> [--dump-uir] [--no-prelude] [--prefix <dir>] [--package-path <dir>] [-p <pkg>] [--total] [--no-verify]\n       idris-llvm-front --install-pkg <pkg.ipkg> --prefix <dir>"
 
 frontErrExit : FrontErr -> ExitCode
 frontErrExit (ErrDiag _) = ExitFailure 3; frontErrExit (ErrUsage _) = ExitFailure 2; frontErrExit (ErrIO _) = ExitFailure 1
+
+packageError : Error -> String
+packageError err = "fatal: package build failed: " ++ case err of
+  FileErr path cause => path ++ ": " ++ show cause
+  _ => show (getErrorLoc err)
 
 runCoreAction : Core (Either FrontErr ()) -> (Error -> String) -> ExitCode -> IO ()
 runCoreAction act fmtErr errCode =
@@ -201,22 +221,14 @@ main = do
   cliArgs <- drop 1 <$> getArgs
   case parseCli cliArgs of
     Left msg => ignore (fPutStrLn stderr ("usage error: " ++ msg ++ "\n" ++ usageText)) >> exitWith (ExitFailure 2)
-    Right cfg => case cfg.action of
-      Nothing => ignore (fPutStrLn stderr usageText) >> exitWith (ExitFailure 2)
-      Just (ActBuildPkg cmd pkgFile) =>
-        runCoreAction (runPkgAction cfg cmd pkgFile)
-          (\err => "fatal: package build failed: " ++ show (getErrorLoc err)) (ExitFailure 1)
-      Just (ActCompile inp out) => do
-        absInp <- resolveOutputPath inp
-        absOut <- resolveOutputPath out
-        absPkgPaths <- traverse resolveOutputPath cfg.pkgPaths
-        mPref <- case cfg.prefixDir of
-          Just p  => Just <$> resolveOutputPath p
-          Nothing => do
-            Just cwd <- currentDir | Nothing => pure Nothing
-            let cand = cwd </> "build" </> "idris2"
-            okDir <- exists cand
-            pure (if okDir then Just cand else Nothing)
-        let cfg0 = { prefixDir := mPref, pkgPaths := absPkgPaths } cfg
-        runCoreAction (compileFile cfg0 absInp absOut)
-          (\err => "unsupported (elaboration): checker error at " ++ show (getErrorLoc err)) (ExitFailure 3)
+    Right parsed => do
+      cfg <- resolvePkgPaths parsed
+      case cfg.action of
+        Nothing => ignore (fPutStrLn stderr usageText) >> exitWith (ExitFailure 2)
+        Just (ActBuildPkg cmd pkgFile) =>
+          runCoreAction (runPkgAction cfg cmd pkgFile) packageError (ExitFailure 1)
+        Just (ActCompile inp out) => do
+          absInp <- resolveOutputPath inp
+          absOut <- resolveOutputPath out
+          runCoreAction (compileFile cfg absInp absOut)
+            (\err => "unsupported (elaboration): checker error at " ++ show (getErrorLoc err)) (ExitFailure 3)

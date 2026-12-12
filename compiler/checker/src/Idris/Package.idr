@@ -621,7 +621,9 @@ install pkg
 
          let pkgStr = String.renderString $ layoutUnbounded $ pretty $ savePkgMetadata pkg
          log "package.depends" 25 $ "  package file:\n\{pkgStr}"
-         coreLift_ $ writeFile pkgFile pkgStr
+         Right () <- coreLift $ writeFile pkgFile pkgStr
+             | Left err => throw (FileErr pkgFile err)
+         pure ()
   where
     savePkgMetadata : PkgDesc -> PkgDesc
     savePkgMetadata pkg =

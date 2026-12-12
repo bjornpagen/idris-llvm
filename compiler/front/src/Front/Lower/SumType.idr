@@ -184,6 +184,22 @@ mutual
       lowerAll []        = ok []
       lowerAll (t :: ts) = bindL (lowerTypeTerm fc t) $ \ty => bindL (lowerAll ts) $ \rs => ok (ty :: rs)
 
+  -- A stored field needs a concrete layout even under a lazy wrapper.
+  -- Type arguments inside a known head may still be phantom.
+  storedFieldType : FC -> Name -> Nat -> ClosedTerm -> LowerM ClosedTerm
+  storedFieldType fc ctor pos raw = do
+    ty <- normaliseHead raw
+    case ty of
+      Erased _ (Dotted inner) => storedFieldType fc ctor pos inner
+      Erased _ _ =>
+        failE (refuse RefDependentField fc
+               ("the stored field at argument " ++ show (S pos) ++ " of " ++ show ctor ++
+                " has no known runtime type")
+               "bind the field type in the constructor result or use a closed sum")
+      TDelayed loc reason inner =>
+        map (TDelayed loc reason) <$> storedFieldType fc ctor pos inner
+      _ => ok ty
+
   lowerCtorFields : FC -> Name -> IntMap ClosedTerm -> Nat -> ClosedTerm -> LowerM (List Bool, List Ty)
   lowerCtorFields fc ctorName bindMap pos rawTy = do
     ty <- normaliseTypeTerm rawTy
@@ -193,8 +209,7 @@ mutual
             cont = \isE, mTy => bindL (lowerCtorFields fc ctorName bindMap (S pos) (subst substVal cod)) $ \(es, fs) =>
                                   ok (isE :: es, maybe fs (:: fs) mTy)
         in if isErased rig then cont True Nothing
-           else do
-             ndom <- normaliseTypeTerm dom
+           else bindL (storedFieldType fc ctorName pos dom) $ \ndom =>
              case ndom of
                TType _ _ =>
                  if isJust (lookup (cast pos) bindMap)

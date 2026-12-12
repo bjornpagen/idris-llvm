@@ -27,7 +27,7 @@ IDRIS_HOST_ENV = \
 IDRIS = $(IDRIS_HOST_ENV) "$(CURDIR)/$(STOCK)/bin/idris2" --quiet
 INSTALL = $(FRONT) --prefix "$(CURDIR)/build/idris2" --install-pkg
 
-.PHONY: help doctor bootstrap configure runtime emit build uop-check front test self clean
+.PHONY: help doctor bootstrap configure runtime emit build uop-check front test self-deps self clean
 
 help:
 	@echo "idris-llvm (100% pure Idris 2 compiler + freestanding C++ runtime)"
@@ -38,6 +38,7 @@ help:
 	@echo "  make build       build the compiler, libraries and runtime (PRESET=$(PRESET))"
 	@echo "  make uop-check   type-check, prove, and run the 45-op Idris UOp kernel oracle"
 	@echo "  make front       build the frontend and its local libraries"
+	@echo "  make self-deps   install the compiler packages for native self-hosting"
 	@echo "  make test        run UOp proofs and the 704-test Idris --checked contract suite"
 	@echo "  make self        run native self-hosting (stage 1 -> stage 2 == stage 3)"
 	@echo "  make clean       remove build artifacts"
@@ -130,7 +131,9 @@ test: uop-check build front
 	  --prefix build/idris2 \
 	  --checked
 
-self: build $(LOCAL)/$(CHECKER) $(LOCAL)/$(PIPELINE)
+self-deps: $(LOCAL)/$(CHECKER) $(LOCAL)/$(PIPELINE)
+
+self: build self-deps
 	@sh tools/self.sh 3
 
 clean:
