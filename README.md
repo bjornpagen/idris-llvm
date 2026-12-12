@@ -29,7 +29,7 @@ Idris 2 Source (.idr)
        Schedule/         Proof-carrying roofline tensor scheduler (CPU + GPU)
        Emit/             Pure-Idris 2 LLVM 24, Apple Metal, NVIDIA PTX, and TPU emitters
   │
-  ▼  runtime/ + lld      Freestanding snmalloc / GMP / simdutf / Ryu / fast_float
+  ▼  runtime/ + lld      Rust primitives, reference counting, frames and shard workers
 Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels (Metal, PTX)
 ```
 
@@ -57,11 +57,12 @@ Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels
   `idris-hash`), including rank-2 region-scoped `Linear.ST` (`STRef`,
   `STArray`, `STVec`, `STTable`, `STBitSet`, zero-copy `Borrow`) compiling
   identically under stock Idris 2 and `idris-llvm`.
-- **`runtime/`** — Freestanding C++ runtime backed by `snmalloc`, GMP,
-  `simdutf`, Ryu, and `fast_float`, featuring branchless BigInt and UTF-8
-  primitives, O(1)-stack intrusive reference counting, contiguous LIFO frame
-  stacks, and an instrumented leak/RC verification build
-  (`libidris_rt_checked.a`).
+- **`runtime/`** — One Rust workspace supplies the native and Wasm64 archives.
+  Native programs use one `snmalloc` heap, GMP and `simdutf`. Each Wasm64 call
+  owns a region of linear memory. Both targets share counted cells, frame
+  stacks, string builders and Rust Ryū formatting. Native executables draw
+  shard workers from `libidris_rt.a` on demand. The checked native build
+  instruments the same code in `libidris_rt_checked.a`.
 
 ## Language & Compiler Guarantees
 
@@ -107,10 +108,10 @@ Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels
 
 ### Correctness
 
-- **704 / 704** checked contract tests passing with **0** memory leaks under
-  `libidris_rt_checked.a` on the `%default total` pure-Idris middle-end.
-- **100%** of `UOp.Proof.*` theorems and **160** UOp kernel verification checks
-  passing under `make uop-check`.
+`make test` runs the proof and kernel checks before the native contract
+suite under `libidris_rt_checked.a`. The summary separates failures,
+unsupported programs and timeouts. `make self` compares the stage 2 and
+stage 3 native frontend, serialized module and compiled package files.
 
 ### CPU & Compiler Performance
 
@@ -147,13 +148,14 @@ dynamically and everything else statically.
 | Apple Silicon (`apple-host`, `apple-m6`) | `aarch64-apple-darwin` | LLVM 24 + `lld` | 16 KiB pages, PIE on `libSystem`, DMP-friendly raw pointers, NEON/SME |
 | ARM64 Linux (16K / 4K) | `aarch64-unknown-linux-gnu` | LLVM 24 + `lld` | 16 KiB & 4 KiB page profiles, PIE on `glibc`, NEON |
 | x86-64 Linux (`zen3`) | `x86_64-unknown-linux-gnu` | LLVM 24 + `lld` | 4 KiB pages, 256-bit AVX2 + FMA + BMI2, PIE on `glibc` |
+| WebAssembly | `wasm64-unknown-unknown` | LLVM 24 + `wasm-ld` | Freestanding libraries, Memory64, SIMD128 and tail calls |
 | Apple Metal (`metal-m6`) | `air64-apple-macos` | Metal 3.2 | 8×8×8 simdgroup MMA, unified memory, 32 KiB threadgroup SRAM |
 | NVIDIA PTX (`ptx-sm86`) | `nvptx64-nvidia-cuda` | PTX 8.0 (`sm_86`) | 16×8×16 tensor-core MMA, `cp.async`, 100 KiB shared SRAM |
 
 ## Quick Start
 
 The self-contained toolchain (LLVM 24 `clang`/`lld`, CMake, Ninja, Chez Scheme,
-Idris 2, GMP, `snmalloc`, `simdutf`, `fast_float`, Ryu) builds locally under
+Idris 2, pinned Rust nightly, GMP, `snmalloc`, `simdutf`, Ryū) builds locally under
 `.toolchain/` without modifying global system compilers:
 
 ```sh
@@ -172,6 +174,40 @@ on the search path. The executable goes under the source directory.
 tools/compile.sh -p idris-linear -p idris-array Main.idr app
 ./build/exec/app
 ```
+
+### Wasm64 libraries
+
+An Idris library exports concrete functions from an ordinary module.
+The frontend checks the current editor buffer using `--interface` and
+returns a binary IDRC description with source locations. `--library`
+specializes the same signatures and packages them with the compiled UOp
+graphs. The emitter checks each operation against the selected layouts,
+then embeds the release description in the Wasm module. Source locations,
+dependency paths and editor diagnostics stay out of its digest.
+
+For example, save this module as `Casting.idr` at the checkout root.
+
+```idris
+module Casting
+
+public export
+decimal : String -> Double
+decimal text = cast text
+```
+
+After `make build`, compile the module with the pinned frontend and emitter.
+
+```sh
+compiler/front/build/exec/idris-llvm-front --prefix "$PWD/build/idris2" \
+  --source-dir "$PWD" --total --library Casting.idr -o build/Casting.uir
+compiler/uop/build/exec/idris-llvm --target wasm64-unknown-unknown \
+  build/Casting.uir -o build/Casting.idr.wasm
+```
+
+Each instance runs one synchronous call at a time. The host copies the
+result before `end` reclaims the call's memory. A trap invalidates the
+instance. Use `Linear.Packed` from `idris-array` for immutable binary inputs
+with a bounded cursor.
 
 ### Running Benchmarks
 
@@ -208,7 +244,11 @@ ratios relative to C, and compile times.
 | `compiler/front/` | Total monomorphizer and `TT -> UOp` lowering |
 | `compiler/uop/` | 45-op `UOp` IR, `%default total` middle-end passes, `UOp.Proof.*`, `UOp.Schedule.*`, `UOp.Emit.*` |
 | `libs/` | Two-host standard libraries (`idris-array` + `Linear.ST`, `idris-linear`, `idris-hash`) |
-| `runtime/` | Freestanding C++ runtime (`snmalloc`, GMP, `simdutf`, Ryu, `fast_float`, checked mode) |
+| `packages/rust2idris/` | Rust signature extraction, Idris bindings and native bitcode generation |
+| `runtime/rust/` | Shared freestanding runtime, native entry point, shard pool and host job runner |
+| `runtime/rust/wasm/` | Wasm64 linear memory, integer operations and host boundary |
+| `tools/runtime-libs/` | Native C++ dependencies installed by bootstrap as `libidris_deps.a` |
+| `packages/device-hosts/` | Static Metal and PJRT host libraries |
 | `bench/` | 34 C `-O2` paired CPU benchmarks and `bench/ml/` GPU Metal benchmarks |
 | `tests/` | Contract tests, structured `unsupported` refusal suites, runtime & upstream tests |
 | `tools/` | Reproducible toolchain bootstrap (`bootstrap.sh`), license & pin verifiers, test runner |

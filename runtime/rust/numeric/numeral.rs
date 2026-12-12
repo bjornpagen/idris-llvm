@@ -41,6 +41,8 @@ fn decimal_suffix(mut tail: &[u8]) -> bool {
         }
         tail = &tail[at..];
     }
+    // The cast follows Idris literal syntax. Only lowercase e begins an
+    // exponent, even when an external data format accepts both cases.
     if let [b'e', rest @ ..] = tail {
         let (_, digits) = signed(rest);
         return !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
