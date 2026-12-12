@@ -359,11 +359,10 @@ computeLayouts mod tgt =
       reprLookup = buildReprLookup classified
       sumList    = map (\(sid, sr, cs) =>
                           let cls = buildCtorsWith reprLookup sr 0 cs
-                              cm  = nmFromList (map (\c => (c.ctorId, c)) cls)
                           in case foldMaxBytes (initMaxAligned sr) cls of
-                               MkMaxAligned maxB maxP => MkSumLayoutInfo sid sr maxB cls cm maxP)
+                               MkMaxAligned maxB maxP => mkSumLayoutInfo sid sr maxB cls maxP)
                        classified
-  in MkLayoutTable tgt sumList (nmFromList (map (\s => (s.sumId, s)) sumList))
+  in mkLayoutTable tgt sumList
 
 ||| Human-readable physical ADT layout summary for `--dump-layout`.
 public export

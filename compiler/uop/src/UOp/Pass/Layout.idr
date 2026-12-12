@@ -6,8 +6,10 @@
 ||| machine-checked alignment / non-overlap invariants.
 module UOp.Pass.Layout
 
+import Array
 import Data.List
 import Data.Nat
+import Linear.ST
 import UOp.Bits
 import UOp.TargetProofs
 import UOp.Types
@@ -15,155 +17,41 @@ import UOp.Wire
 
 %default total
 
--- Monomorphic total Red-Black maps & sets (`NatMap`, `NatSet`, `StrMap`)
--- Zero interface dictionary overhead, O(log N) lookup/insert/update.
+-- Frozen O(1) dense Nat-keyed lookup table built via Linear.ST
+
+||| Frozen O(1) dense `Nat`-keyed lookup table built via `Linear.ST`.
+||| Capacity lives once in the frozen 1D vector's `Extents`, so array length
+||| and bounds check can never disagree.
+public export
+data DenseIndex : Type -> Type where
+  MkDenseIndex : {0 cap : Nat} -> (slots : Vector cap (Maybe a)) -> DenseIndex a
+
+public export
+denseLookup : Nat -> DenseIndex a -> Maybe a
+denseLookup k (MkDenseIndex slots) =
+  case shape slots of
+    [<cap] =>
+      case checkIndex cap k of
+        Just fi => slots !! [<fi]
+        Nothing => Nothing
+
+public export
+denseFromKeyed : (a -> Nat) -> List a -> DenseIndex a
+denseFromKeyed _ [] = MkDenseIndex (fill [<0] Nothing)
+denseFromKeyed keyOf xs =
+  let cap = foldl (\m, x => max m (S (keyOf x))) 0 xs
+      arr : Vector cap (Maybe a)
+      arr = runST (\s => do
+        a <- newSTArray {s} cap (the (Maybe a) Nothing)
+        _ <- forEachST xs (\x => writeSTArrayNat a (keyOf x) (Just x))
+        freezeSTArray a)
+  in MkDenseIndex arr
+
+-- Monomorphic total Red-Black string map (`StrMap`)
+-- Zero interface dictionary overhead, O(log N) lookup/insert.
 
 public export
 data RBColor = RBRed | RBBlack
-
-public export
-data NatMap : Type -> Type where
-  NME : NatMap v
-  NMT : RBColor -> NatMap v -> Nat -> v -> NatMap v -> NatMap v
-
-public export
-nmEmpty : NatMap v
-nmEmpty = NME
-
-public export
-nmIsEmpty : NatMap v -> Bool
-nmIsEmpty NME = True
-nmIsEmpty _   = False
-
-public export
-nmLookup : Nat -> NatMap v -> Maybe v
-nmLookup _ NME = Nothing
-nmLookup k (NMT _ l nk nv r) =
-  if k < nk then nmLookup k l
-  else if k > nk then nmLookup k r
-  else Just nv
-
-nmBalance : RBColor -> NatMap v -> Nat -> v -> NatMap v -> NatMap v
-nmBalance RBBlack (NMT RBRed (NMT RBRed a x vx b) y vy c) z vz d =
-  NMT RBRed (NMT RBBlack a x vx b) y vy (NMT RBBlack c z vz d)
-nmBalance RBBlack (NMT RBRed a x vx (NMT RBRed b y vy c)) z vz d =
-  NMT RBRed (NMT RBBlack a x vx b) y vy (NMT RBBlack c z vz d)
-nmBalance RBBlack a x vx (NMT RBRed (NMT RBRed b y vy c) z vz d) =
-  NMT RBRed (NMT RBBlack a x vx b) y vy (NMT RBBlack c z vz d)
-nmBalance RBBlack a x vx (NMT RBRed b y vy (NMT RBRed c z vz d)) =
-  NMT RBRed (NMT RBBlack a x vx b) y vy (NMT RBBlack c z vz d)
-nmBalance col l k v r = NMT col l k v r
-
-nmBlacken : NatMap v -> NatMap v
-nmBlacken (NMT _ l k v r) = NMT RBBlack l k v r
-nmBlacken NME             = NME
-
-nmIns : Nat -> v -> NatMap v -> NatMap v
-nmIns k v NME = NMT RBRed NME k v NME
-nmIns k v (NMT col l nk nv r) =
-  if k < nk then nmBalance col (nmIns k v l) nk nv r
-  else if k > nk then nmBalance col l nk nv (nmIns k v r)
-  else NMT col l k v r
-
-public export
-nmInsert : Nat -> v -> NatMap v -> NatMap v
-nmInsert k v t = nmBlacken (nmIns k v t)
-
-nmAddGo : Nat -> Nat -> NatMap Nat -> NatMap Nat
-nmAddGo k d NME = NMT RBRed NME k d NME
-nmAddGo k d (NMT col l nk nv r) =
-  if k < nk then nmBalance col (nmAddGo k d l) nk nv r
-  else if k > nk then nmBalance col l nk nv (nmAddGo k d r)
-  else NMT col l k (nv + d) r
-
-public export
-nmAdd : Nat -> Nat -> NatMap Nat -> NatMap Nat
-nmAdd k d t = nmBlacken (nmAddGo k d t)
-
-nmSubGo : Nat -> Nat -> NatMap Nat -> NatMap Nat
-nmSubGo k _ NME = NME
-nmSubGo k d (NMT col l nk nv r) =
-  if k < nk then NMT col (nmSubGo k d l) nk nv r
-  else if k > nk then NMT col l nk nv (nmSubGo k d r)
-  else NMT col l k (minus nv d) r
-
-public export
-nmSub : Nat -> Nat -> NatMap Nat -> NatMap Nat
-nmSub = nmSubGo
-
-nmConsGo : Nat -> v -> NatMap (List v) -> NatMap (List v)
-nmConsGo k v NME = NMT RBRed NME k [v] NME
-nmConsGo k v (NMT col l nk nv r) =
-  if k < nk then nmBalance col (nmConsGo k v l) nk nv r
-  else if k > nk then nmBalance col l nk nv (nmConsGo k v r)
-  else NMT col l k (v :: nv) r
-
-public export
-nmCons : Nat -> v -> NatMap (List v) -> NatMap (List v)
-nmCons k v t = nmBlacken (nmConsGo k v t)
-
-public export
-nmFromList : List (Nat, v) -> NatMap v
-nmFromList xs = go xs NME
-  where
-    go : List (Nat, v) -> NatMap v -> NatMap v
-    go [] acc = acc
-    go ((k, v) :: rest) acc = go rest (nmInsert k v acc)
-
-public export
-nmFromIndexed : Nat -> List v -> NatMap v
-nmFromIndexed start xs = go start xs NME
-  where
-    go : Nat -> List v -> NatMap v -> NatMap v
-    go _ [] acc = acc
-    go idx (x :: rest) acc = go (S idx) rest (nmInsert idx x acc)
-
-public export
-nmToList : NatMap v -> List (Nat, v)
-nmToList t = go t []
-  where
-    go : NatMap v -> List (Nat, v) -> List (Nat, v)
-    go NME acc = acc
-    go (NMT _ l k v r) acc = go l ((k, v) :: go r acc)
-
-public export
-nmValues : NatMap v -> List v
-nmValues t = go t []
-  where
-    go : NatMap v -> List v -> List v
-    go NME acc = acc
-    go (NMT _ l _ v r) acc = go l (v :: go r acc)
-
-public export
-NatSet : Type
-NatSet = NatMap ()
-
-public export
-nsEmpty : NatSet
-nsEmpty = NME
-
-public export
-nsIsEmpty : NatSet -> Bool
-nsIsEmpty = nmIsEmpty
-
-public export
-nsMember : Nat -> NatSet -> Bool
-nsMember k s =
-  case nmLookup k s of
-    Just _  => True
-    Nothing => False
-
-public export
-nsInsert : Nat -> NatSet -> NatSet
-nsInsert k s = nmInsert k () s
-
-public export
-nsFromList : List Nat -> NatSet
-nsFromList xs = go xs NME
-  where
-    go : List Nat -> NatSet -> NatSet
-    go [] acc = acc
-    go (k :: rest) acc = go rest (nsInsert k acc)
 
 public export
 data StrMap : Type -> Type where
@@ -209,15 +97,7 @@ smInsert k v t =
     SMT _ l nk nv r => SMT RBBlack l nk nv r
     SME             => SME
 
-public export
-smFromList : List (String, v) -> StrMap v
-smFromList xs = go xs SME
-  where
-    go : List (String, v) -> StrMap v -> StrMap v
-    go [] acc = acc
-    go ((k, v) :: rest) acc = go rest (smInsert k v acc)
-
--- Constants matching runtime/Header & core/Mem/Layout.cpp
+-- Physical cell header, word, builder, and niche constants
 
 public export
 cellHeaderBytes : Nat
@@ -401,7 +281,7 @@ alignUpGe n A2 = ceilDiv2Ge n
 alignUpGe n A4 = ceilDiv4Ge n
 alignUpGe n A8 = ceilDiv8Ge n
 
--- Type size & alignment calculation (mirrors core/Mem/Layout.cpp)
+-- Type size & alignment calculation
 
 public export
 record SizeAlign where
@@ -558,85 +438,6 @@ sortFieldsPtrFirst xs =
         (allBoolAppend (scalarsWithAlignNotPtr A2 xs)
           (scalarsWithAlignNotPtr A1 xs))))
 
-lenAppendL : (xs, ys : List a) -> length (xs ++ ys) = length xs + length ys
-lenAppendL []        _  = Refl
-lenAppendL (_ :: xs) ys = cong S (lenAppendL xs ys)
-
-plusSuccRL : (a, b : Nat) -> a + S b = S (a + b)
-plusSuccRL Z     _ = Refl
-plusSuccRL (S a) b = cong S (plusSuccRL a b)
-
-bucketsTotalLen : (xs : List (Nat, Ty)) ->
-                  length (dmpPtrFields xs)
-                  + (length (scalarsWithAlign A8 xs)
-                     + (length (scalarsWithAlign A4 xs)
-                        + (length (scalarsWithAlign A2 xs)
-                           + length (scalarsWithAlign A1 xs)))) = length xs
-bucketsTotalLen [] = Refl
-bucketsTotalLen ((_, t) :: rest) with (isDmpPtrTy t)
-  _ | True = cong S (bucketsTotalLen rest)
-  _ | False with ((tySizeAlign t).align)
-    _ | A8 =
-      rewrite plusSuccRL (length (dmpPtrFields rest))
-                (length (scalarsWithAlign A8 rest)
-                 + (length (scalarsWithAlign A4 rest)
-                    + (length (scalarsWithAlign A2 rest)
-                       + length (scalarsWithAlign A1 rest)))) in
-      cong S (bucketsTotalLen rest)
-    _ | A4 =
-      rewrite plusSuccRL (length (scalarsWithAlign A8 rest))
-                (length (scalarsWithAlign A4 rest)
-                 + (length (scalarsWithAlign A2 rest)
-                    + length (scalarsWithAlign A1 rest))) in
-      rewrite plusSuccRL (length (dmpPtrFields rest))
-                (length (scalarsWithAlign A8 rest)
-                 + (length (scalarsWithAlign A4 rest)
-                    + (length (scalarsWithAlign A2 rest)
-                       + length (scalarsWithAlign A1 rest)))) in
-      cong S (bucketsTotalLen rest)
-    _ | A2 =
-      rewrite plusSuccRL (length (scalarsWithAlign A4 rest))
-                (length (scalarsWithAlign A2 rest)
-                 + length (scalarsWithAlign A1 rest)) in
-      rewrite plusSuccRL (length (scalarsWithAlign A8 rest))
-                (length (scalarsWithAlign A4 rest)
-                 + (length (scalarsWithAlign A2 rest)
-                    + length (scalarsWithAlign A1 rest))) in
-      rewrite plusSuccRL (length (dmpPtrFields rest))
-                (length (scalarsWithAlign A8 rest)
-                 + (length (scalarsWithAlign A4 rest)
-                    + (length (scalarsWithAlign A2 rest)
-                       + length (scalarsWithAlign A1 rest)))) in
-      cong S (bucketsTotalLen rest)
-    _ | A1 =
-      rewrite plusSuccRL (length (scalarsWithAlign A2 rest))
-                (length (scalarsWithAlign A1 rest)) in
-      rewrite plusSuccRL (length (scalarsWithAlign A4 rest))
-                (length (scalarsWithAlign A2 rest)
-                 + length (scalarsWithAlign A1 rest)) in
-      rewrite plusSuccRL (length (scalarsWithAlign A8 rest))
-                (length (scalarsWithAlign A4 rest)
-                 + (length (scalarsWithAlign A2 rest)
-                    + length (scalarsWithAlign A1 rest))) in
-      rewrite plusSuccRL (length (dmpPtrFields rest))
-                (length (scalarsWithAlign A8 rest)
-                 + (length (scalarsWithAlign A4 rest)
-                    + (length (scalarsWithAlign A2 rest)
-                       + length (scalarsWithAlign A1 rest)))) in
-      cong S (bucketsTotalLen rest)
-
-||| Universal theorem: `sortFieldsDmp` preserves exact field count (no dropped or duplicated fields).
-public export
-sortFieldsPreservesLength : (xs : List (Nat, Ty)) -> length (sortFieldsDmp xs) = length xs
-sortFieldsPreservesLength xs =
-  rewrite lenAppendL (dmpPtrFields xs) (sortScalarsDesc xs) in
-  rewrite lenAppendL (scalarsWithAlign A8 xs)
-            (scalarsWithAlign A4 xs ++ scalarsWithAlign A2 xs ++ scalarsWithAlign A1 xs) in
-  rewrite lenAppendL (scalarsWithAlign A4 xs)
-            (scalarsWithAlign A2 xs ++ scalarsWithAlign A1 xs) in
-  rewrite lenAppendL (scalarsWithAlign A2 xs) (scalarsWithAlign A1 xs) in
-  bucketsTotalLen xs
-
 -- Physical field slots & erased non-overlap / pointer-first invariants
 
 ||| Physical field layout slot inside a heap cell.
@@ -785,7 +586,7 @@ packFieldsPtrFirst cur ma ((li, t) :: rest) (PFPtrCons okPtr pfRest) with (tySiz
 
 -- Sum & constructor layout representations (illegal states unrepresentable)
 
-||| Coarse 4-way layout kind matching `core/Layout.h` `SumLayoutKind`.
+||| Coarse 4-way sum layout classification.
 public export
 data SumLayoutKind = ZeroWord | Single | Niched | Tagged
 
@@ -924,8 +725,15 @@ record SumLayoutInfo where
   repr          : SumRepr
   maxCellBytes  : Nat
   ctors         : List CtorLayout
-  ctorMap       : NatMap CtorLayout
+  ctorIdx       : DenseIndex CtorLayout
   0 maxAligned8 : Aligned8 maxCellBytes
+
+public export
+mkSumLayoutInfo : (sumId : Nat) -> (repr : SumRepr) -> (maxCellBytes : Nat) ->
+                  (ctors : List CtorLayout) -> (0 maxAligned8 : Aligned8 maxCellBytes) ->
+                  SumLayoutInfo
+mkSumLayoutInfo sid sr maxB cls maxP =
+  MkSumLayoutInfo sid sr maxB cls (denseFromKeyed (.ctorId) cls) maxP
 
 public export
 sumKind : SumLayoutInfo -> SumLayoutKind
@@ -933,18 +741,22 @@ sumKind info = sumLayoutKind info.repr
 
 public export
 findCtor : Nat -> SumLayoutInfo -> Maybe CtorLayout
-findCtor cid info = nmLookup cid info.ctorMap
+findCtor cid info = denseLookup cid info.ctorIdx
 
 public export
 record LayoutTable where
   constructor MkLayoutTable
   target : HwTarget
   sums   : List SumLayoutInfo
-  sumMap : NatMap SumLayoutInfo
+  sumIdx : DenseIndex SumLayoutInfo
+
+public export
+mkLayoutTable : HwTarget -> List SumLayoutInfo -> LayoutTable
+mkLayoutTable tgt sumList = MkLayoutTable tgt sumList (denseFromKeyed (.sumId) sumList)
 
 public export
 findSum : Nat -> LayoutTable -> Maybe SumLayoutInfo
-findSum sid tbl = nmLookup sid tbl.sumMap
+findSum sid tbl = denseLookup sid tbl.sumIdx
 
 public export
 tySize : Ty -> Nat
@@ -954,7 +766,7 @@ public export
 tyAlign : Ty -> Align
 tyAlign t = (tySizeAlign t).align
 
--- Layout computation (mirrors core/Mem/Layout.cpp)
+-- Layout computation
 
 indexList : Nat -> List a -> List (Nat, a)
 indexList _ []        = []
@@ -1050,10 +862,6 @@ initMaxForRepr SLZeroWord     = MkAlignedBytes 0 zeroAligned8
 initMaxForRepr (SLPureEnum _) = MkAlignedBytes 0 zeroAligned8
 initMaxForRepr _              = MkAlignedBytes cellHeaderBytes eightAligned8
 
-indexCtors : List CtorLayout -> NatMap CtorLayout -> NatMap CtorLayout
-indexCtors [] acc = acc
-indexCtors (c :: cs) acc = indexCtors cs (nmInsert c.ctorId c acc)
-
 public export
 computeSumLayout : Nat -> List (List Ty) -> SumLayoutInfo
 computeSumLayout sid ctorsList =
@@ -1061,17 +869,11 @@ computeSumLayout sid ctorsList =
       (payloadCtors, atomCtors, solePayload) = countCtorKinds 0 ctorsList
       srepr = classifySumRepr numCtors payloadCtors atomCtors solePayload
       ctorLayouts = buildCtorLayouts srepr 0 ctorsList
-      cMap = indexCtors ctorLayouts nmEmpty
   in case foldMaxCellBytes (initMaxForRepr srepr) ctorLayouts of
-       MkAlignedBytes maxB maxP => MkSumLayoutInfo sid srepr maxB ctorLayouts cMap maxP
-
-indexSums : List SumLayoutInfo -> NatMap SumLayoutInfo -> NatMap SumLayoutInfo
-indexSums [] acc = acc
-indexSums (s :: ss) acc = indexSums ss (nmInsert s.sumId s acc)
+       MkAlignedBytes maxB maxP => mkSumLayoutInfo sid srepr maxB ctorLayouts maxP
 
 ||| Compute target-aware proof-carrying physical layouts for every sum declared in `mod`.
 public export
 computeLayouts : UIRModule -> HwTarget -> LayoutTable
 computeLayouts mod tgt =
-  let sumList = map (\(sid, cs) => computeSumLayout sid cs) mod.sums
-  in MkLayoutTable tgt sumList (indexSums sumList nmEmpty)
+  mkLayoutTable tgt (map (\(sid, cs) => computeSumLayout sid cs) mod.sums)
