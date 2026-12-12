@@ -3,10 +3,10 @@
 # Copyright (c) 2026 Bjorn Pagen
 """Matched Apple Silicon MLX Metal GPU baseline for metal_contractions.
 
-Runs all matched contraction, GeGLU, fused GateUp+GeGLU, online Softmax, and
-1-pass Vocab (lse, entropy, max) shapes on MLX's Metal GPU device in identical
-row-major A[M, K] @ B[K, N] orientation, plus a layout sensitivity check
-comparing A @ B vs A @ B.T.
+Runs all matched contraction, GeGLU, fused GateUp+GeGLU, online Softmax,
+1-pass Vocab (lse, entropy, max), and row-wise Sum shapes on MLX's Metal GPU
+device in identical row-major A[M, K] @ B[K, N] orientation, plus a layout
+sensitivity check comparing A @ B vs A @ B.T.
 """
 
 from __future__ import annotations
@@ -14,13 +14,14 @@ from __future__ import annotations
 import argparse
 import ctypes
 import dataclasses
+from enum import Enum
 import gc
 import math
 import platform
 import resource
 import sys
 import time
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import mlx.core as mx
 
@@ -90,16 +91,39 @@ DTYPE_TABLE = {
 SQRT_2_OVER_PI = math.sqrt(2.0 / math.pi)
 
 
+class BenchKind(Enum):
+    DENSE = "dense"
+    GEGLU = "geglu"
+    GATEUP_GEGLU_FUSED = "gateup_geglu_fused"
+    SOFTMAX = "softmax"
+    VOCAB_ONLINE = "vocab_online"
+    ROW_SUM = "row_sum"
+
+
 @dataclasses.dataclass(frozen=True)
 class BenchSpec:
     name: str
-    kind: str  # dense, geglu, gateup_geglu_fused, softmax, vocab_online
+    kind: BenchKind
     in_ty: str
     out_ty: str
     M: int
     N: int
     K: int
     variant: str = "spec"  # "spec" (row-major A@B) or "bt_layout" (A@B.T)
+
+
+@dataclasses.dataclass(frozen=True)
+class PreparedOp:
+    run: Callable[[], Tuple[mx.array, ...]]
+    check: Callable[[Tuple[mx.array, ...]], Optional[str]]
+    note: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class OpKind:
+    is_contraction: bool
+    flops_and_bytes: Callable[[BenchSpec, int, int], Tuple[float, float]]
+    prepare: Callable[[BenchSpec, Any, Any], PreparedOp]
 
 
 @dataclasses.dataclass
@@ -126,35 +150,8 @@ def percentile(vals: List[float], q: float) -> float:
     return s[lo] * (1.0 - frac) + s[hi] * frac
 
 
-def compute_throughput(spec: BenchSpec, p50_ms: float) -> Tuple[float, float]:
-    if p50_ms <= 0.0:
-        return 0.0, 0.0
-    in_b = DTYPE_TABLE[spec.in_ty][1]
-    out_b = DTYPE_TABLE[spec.out_ty][1]
-    M, N, K = float(spec.M), float(spec.N), float(spec.K)
-    flops = 0.0
-    nbytes = 0.0
-    if spec.kind == "dense":
-        flops = 2.0 * M * N * K
-        nbytes = (M * K + K * N) * in_b + (M * N) * out_b
-    elif spec.kind == "gateup_geglu_fused":
-        flops = 4.0 * M * N * K
-        nbytes = (M * K + K * 2.0 * N) * in_b + (M * N) * out_b
-    elif spec.kind == "geglu":
-        nbytes = (M * 2.0 * N) * in_b + (M * N) * out_b
-    elif spec.kind == "softmax":
-        nbytes = (M * N) * (in_b + out_b)
-    elif spec.kind == "vocab_online":
-        nbytes = (M * N) * in_b + (3.0 * M) * out_b
-    return flops / (p50_ms * 1e9), nbytes / (p50_ms * 1e6)
-
-
-def is_contraction(kind: str) -> bool:
-    return kind in ("dense", "gateup_geglu_fused")
-
-
 # ---------------------------------------------------------------------------
-# 3. Matched MLX Operations
+# 3. Matched MLX Operations (Closed Table Driven by BenchKind)
 # ---------------------------------------------------------------------------
 
 @mx.compile
@@ -179,47 +176,200 @@ def _vocab_online_compiled(x: mx.array) -> Tuple[mx.array, mx.array, mx.array]:
     return lse, ent, m
 
 
+def _check_ok(_outs: Tuple[mx.array, ...]) -> Optional[str]:
+    return None
+
+
+def _check_softmax(outs: Tuple[mx.array, ...]) -> Optional[str]:
+    row_sums = mx.sum(outs[0].astype(mx.float32), axis=-1)
+    max_sum_err = float(mx.max(mx.abs(row_sums - 1.0)).item())
+    if max_sum_err > 1e-3:
+        return f"row_sum_err={max_sum_err:.3e}"
+    return None
+
+
+def _check_vocab_online(outs: Tuple[mx.array, ...]) -> Optional[str]:
+    lse, ent, row_max = outs
+    min_ent = float(mx.min(ent).item())
+    lse_ge_max = bool(mx.all(lse >= row_max - 1e-4).item())
+    if min_ent < -1e-3 or not lse_ge_max:
+        return f"invalid_vocab(min_ent={min_ent:.4g})"
+    return None
+
+
+def _prepare_dense(spec: BenchSpec, in_dt: Any, _out_dt: Any) -> PreparedOp:
+    inv_sqrt_k = 1.0 / math.sqrt(max(1, spec.K))
+    a = mx.random.uniform(-1.0, 1.0, shape=(spec.M, spec.K), dtype=in_dt)
+    if spec.variant == "bt_layout":
+        b_t = mx.random.uniform(-inv_sqrt_k, inv_sqrt_k, shape=(spec.N, spec.K), dtype=in_dt)
+        mx.eval(a, b_t)
+        return PreparedOp(lambda: (mx.matmul(a, b_t.T),), _check_ok, "layout=A@B.T")
+    b = mx.random.uniform(-inv_sqrt_k, inv_sqrt_k, shape=(spec.K, spec.N), dtype=in_dt)
+    mx.eval(a, b)
+    return PreparedOp(lambda: (mx.matmul(a, b),), _check_ok, "layout=A@B")
+
+
+def _prepare_geglu(spec: BenchSpec, in_dt: Any, _out_dt: Any) -> PreparedOp:
+    h = mx.random.uniform(-3.0, 3.0, shape=(spec.M, 2 * spec.N), dtype=in_dt)
+    mx.eval(h)
+    return PreparedOp(lambda: (_geglu_compiled(h),), _check_ok, "mx.compile")
+
+
+def _prepare_gateup_geglu_fused(spec: BenchSpec, in_dt: Any, out_dt: Any) -> PreparedOp:
+    inv_sqrt_k = 1.5 / math.sqrt(max(1, spec.K))
+    a = mx.random.uniform(-1.5, 1.5, shape=(spec.M, spec.K), dtype=in_dt)
+    w = mx.random.uniform(-inv_sqrt_k, inv_sqrt_k, shape=(spec.K, 2 * spec.N), dtype=in_dt)
+    mx.eval(a, w)
+    return PreparedOp(
+        lambda: (_geglu_compiled(mx.matmul(a, w)).astype(out_dt),),
+        _check_ok,
+        "matmul+compiled_geglu",
+    )
+
+
+def _prepare_softmax(spec: BenchSpec, in_dt: Any, _out_dt: Any) -> PreparedOp:
+    x = mx.random.uniform(-6.0, 6.0, shape=(spec.M, spec.N), dtype=in_dt)
+    mx.eval(x)
+    return PreparedOp(lambda: (mx.softmax(x, axis=-1),), _check_softmax)
+
+
+def _prepare_vocab_online(spec: BenchSpec, in_dt: Any, _out_dt: Any) -> PreparedOp:
+    x = mx.random.uniform(-6.0, 6.0, shape=(spec.M, spec.N), dtype=in_dt)
+    mx.eval(x)
+    return PreparedOp(lambda: _vocab_online_compiled(x), _check_vocab_online, "mx.compile")
+
+
+def _prepare_row_sum(spec: BenchSpec, in_dt: Any, _out_dt: Any) -> PreparedOp:
+    x = mx.random.uniform(-6.0, 6.0, shape=(spec.M, spec.N), dtype=in_dt)
+    mx.eval(x)
+    expected_shape = (spec.M,)
+
+    def _check_row_sum(outs: Tuple[mx.array, ...]) -> Optional[str]:
+        if outs[0].shape != expected_shape:
+            return f"unexpected_shape({outs[0].shape})"
+        return None
+
+    return PreparedOp(lambda: (mx.sum(x, axis=-1),), _check_row_sum)
+
+
+OP_TABLE: Dict[BenchKind, OpKind] = {
+    BenchKind.DENSE: OpKind(
+        is_contraction=True,
+        flops_and_bytes=lambda s, ib, ob: (
+            2.0 * s.M * s.N * s.K,
+            float((s.M * s.K + s.K * s.N) * ib + (s.M * s.N) * ob),
+        ),
+        prepare=_prepare_dense,
+    ),
+    BenchKind.GATEUP_GEGLU_FUSED: OpKind(
+        is_contraction=True,
+        flops_and_bytes=lambda s, ib, ob: (
+            4.0 * s.M * s.N * s.K,
+            float((s.M * s.K + s.K * 2 * s.N) * ib + (s.M * s.N) * ob),
+        ),
+        prepare=_prepare_gateup_geglu_fused,
+    ),
+    BenchKind.GEGLU: OpKind(
+        is_contraction=False,
+        flops_and_bytes=lambda s, ib, ob: (
+            0.0,
+            float((s.M * 2 * s.N) * ib + (s.M * s.N) * ob),
+        ),
+        prepare=_prepare_geglu,
+    ),
+    BenchKind.SOFTMAX: OpKind(
+        is_contraction=False,
+        flops_and_bytes=lambda s, ib, ob: (
+            0.0,
+            float((s.M * s.N) * (ib + ob)),
+        ),
+        prepare=_prepare_softmax,
+    ),
+    BenchKind.VOCAB_ONLINE: OpKind(
+        is_contraction=False,
+        flops_and_bytes=lambda s, ib, ob: (
+            0.0,
+            float((s.M * s.N) * ib + (3 * s.M) * ob),
+        ),
+        prepare=_prepare_vocab_online,
+    ),
+    BenchKind.ROW_SUM: OpKind(
+        is_contraction=False,
+        flops_and_bytes=lambda s, ib, _ob: (
+            0.0,
+            float((s.M * s.N + s.M) * ib),
+        ),
+        prepare=_prepare_row_sum,
+    ),
+}
+
+
+def compute_throughput(spec: BenchSpec, p50_ms: float) -> Tuple[float, float]:
+    if p50_ms <= 0.0:
+        return 0.0, 0.0
+    in_b = DTYPE_TABLE[spec.in_ty][1]
+    out_b = DTYPE_TABLE[spec.out_ty][1]
+    flops, nbytes = OP_TABLE[spec.kind].flops_and_bytes(spec, in_b, out_b)
+    return flops / (p50_ms * 1e9), nbytes / (p50_ms * 1e6)
+
+
 def build_benchmark_suite() -> List[BenchSpec]:
     specs: List[BenchSpec] = []
 
     # Core Gemma/Transformer dense GEMMs (row-major A[M, K] @ B[K, N])
     for dt in ("f32", "f16", "bf16"):
-        specs.append(BenchSpec(f"gemm_256x2816x2816_{dt}", "dense", dt, dt, 256, 2816, 2816))
+        specs.append(BenchSpec(f"gemm_256x2816x2816_{dt}", BenchKind.DENSE, dt, dt, 256, 2816, 2816))
 
     # Odd / non-tile-multiple shapes
     for dt in ("f32", "f16", "bf16"):
-        specs.append(BenchSpec(f"gemm_17x35x53_{dt}", "dense", dt, dt, 17, 35, 53))
-    specs.append(BenchSpec("gemm_131x705x355_f16", "dense", "f16", "f16", 131, 705, 355))
+        specs.append(BenchSpec(f"gemm_17x35x53_{dt}", BenchKind.DENSE, dt, dt, 17, 35, 53))
+    specs.append(BenchSpec("gemm_131x705x355_f16", BenchKind.DENSE, "f16", "f16", 131, 705, 355))
     for dt in ("f32", "f16", "bf16"):
-        specs.append(BenchSpec(f"gemm_255x2813x2819_{dt}", "dense", dt, dt, 255, 2813, 2819))
+        specs.append(BenchSpec(f"gemm_255x2813x2819_{dt}", BenchKind.DENSE, dt, dt, 255, 2813, 2819))
 
     # QKV projection: 256 x 8192 x 2816
     for dt in ("f32", "f16", "bf16"):
-        specs.append(BenchSpec(f"qkv_256x8192x2816_{dt}", "dense", dt, dt, 256, 8192, 2816))
+        specs.append(BenchSpec(f"qkv_256x8192x2816_{dt}", BenchKind.DENSE, dt, dt, 256, 8192, 2816))
 
     # GateUp projection: 256 x 4224 x 2816 + standalone GeGLU 256 x 2112 + end-to-end GateUp+GeGLU
     for dt in ("f32", "f16", "bf16"):
-        specs.append(BenchSpec(f"gateup_256x4224x2816_{dt}", "dense", dt, dt, 256, 4224, 2816))
-    specs.append(BenchSpec("geglu_256x2112_f32", "geglu", "f32", "f32", 256, 2112, 4224))
+        specs.append(BenchSpec(f"gateup_256x4224x2816_{dt}", BenchKind.DENSE, dt, dt, 256, 4224, 2816))
+    specs.append(BenchSpec("geglu_256x2112_f32", BenchKind.GEGLU, "f32", "f32", 256, 2112, 4224))
     for dt in ("f32", "f16", "bf16"):
-        specs.append(BenchSpec(f"gateup_geglu_256x2112x2816_{dt}", "gateup_geglu_fused", dt, dt, 256, 2112, 2816))
+        specs.append(
+            BenchSpec(f"gateup_geglu_256x2112x2816_{dt}", BenchKind.GATEUP_GEGLU_FUSED, dt, dt, 256, 2112, 2816)
+        )
 
     # Vocab lm_head: 256 x 262144 x 2816
     for dt in ("f32", "f16", "bf16"):
-        specs.append(BenchSpec(f"lmhead_256x262144x2816_{dt}", "dense", dt, dt, 256, 262144, 2816))
+        specs.append(BenchSpec(f"lmhead_256x262144x2816_{dt}", BenchKind.DENSE, dt, dt, 256, 262144, 2816))
 
-    # Softmax & Online Vocab (lse, entropy, max)
-    specs.append(BenchSpec("softmax_256x262144_f32", "softmax", "f32", "f32", 256, 262144, 0))
-    specs.append(BenchSpec("vocab_online_256x262144_f32", "vocab_online", "f32", "f32", 256, 262144, 0))
-    specs.append(BenchSpec("vocab_online_17x1027_f32", "vocab_online", "f32", "f32", 17, 1027, 0))
+    # Softmax, Online Vocab (lse, entropy, max), and Row-wise Sum
+    row_reduction_shapes = (
+        (256, 262144),
+        (1, 262144),
+        (17, 1027),
+        (255, 1027),
+        (257, 4099),
+    )
+    for m, n in row_reduction_shapes:
+        specs.append(BenchSpec(f"softmax_{m}x{n}_f32", BenchKind.SOFTMAX, "f32", "f32", m, n, 0))
+    for m, n in row_reduction_shapes:
+        specs.append(BenchSpec(f"vocab_online_{m}x{n}_f32", BenchKind.VOCAB_ONLINE, "f32", "f32", m, n, 0))
+    for m, n in ((17, 1027), (257, 4099)):
+        specs.append(BenchSpec(f"row_sum_{m}x{n}_f32", BenchKind.ROW_SUM, "f32", "f32", m, n, 0))
 
     # Transposed weight layout sensitivity checks: A[M, K] @ B_t[N, K].T
     for dt in ("f32", "f16", "bf16"):
         specs.append(
-            BenchSpec(f"gemm_256x2816x2816_{dt}__bt", "dense", dt, dt, 256, 2816, 2816, variant="bt_layout")
+            BenchSpec(
+                f"gemm_256x2816x2816_{dt}__bt", BenchKind.DENSE, dt, dt, 256, 2816, 2816, variant="bt_layout"
+            )
         )
     specs.append(
-        BenchSpec("lmhead_256x262144x2816_f16__bt", "dense", "f16", "f16", 256, 262144, 2816, variant="bt_layout")
+        BenchSpec(
+            "lmhead_256x262144x2816_f16__bt", BenchKind.DENSE, "f16", "f16", 256, 262144, 2816, variant="bt_layout"
+        )
     )
 
     return specs
@@ -233,62 +383,8 @@ def run_one(spec: BenchSpec, warmups: int, runs: int) -> BenchResult:
 
     in_dt = DTYPE_TABLE[spec.in_ty][0]
     out_dt = DTYPE_TABLE[spec.out_ty][0]
-    note_parts: List[str] = []
-
-    if spec.kind == "dense":
-        inv_sqrt_k = 1.0 / math.sqrt(max(1, spec.K))
-        a = mx.random.uniform(-1.0, 1.0, shape=(spec.M, spec.K), dtype=in_dt)
-        if spec.variant == "bt_layout":
-            b_t = mx.random.uniform(-inv_sqrt_k, inv_sqrt_k, shape=(spec.N, spec.K), dtype=in_dt)
-            mx.eval(a, b_t)
-            note_parts.append("layout=A@B.T")
-
-            def op() -> mx.array:
-                return mx.matmul(a, b_t.T)
-        else:
-            b = mx.random.uniform(-inv_sqrt_k, inv_sqrt_k, shape=(spec.K, spec.N), dtype=in_dt)
-            mx.eval(a, b)
-            note_parts.append("layout=A@B")
-
-            def op() -> mx.array:
-                return mx.matmul(a, b)
-
-    elif spec.kind == "geglu":
-        h = mx.random.uniform(-3.0, 3.0, shape=(spec.M, 2 * spec.N), dtype=in_dt)
-        mx.eval(h)
-        note_parts.append("mx.compile")
-
-        def op() -> mx.array:
-            return _geglu_compiled(h)
-
-    elif spec.kind == "gateup_geglu_fused":
-        inv_sqrt_k = 1.5 / math.sqrt(max(1, spec.K))
-        a = mx.random.uniform(-1.5, 1.5, shape=(spec.M, spec.K), dtype=in_dt)
-        w = mx.random.uniform(-inv_sqrt_k, inv_sqrt_k, shape=(spec.K, 2 * spec.N), dtype=in_dt)
-        mx.eval(a, w)
-        note_parts.append("matmul+compiled_geglu")
-
-        def op() -> mx.array:
-            h = mx.matmul(a, w)
-            return _geglu_compiled(h).astype(out_dt)
-
-    elif spec.kind == "softmax":
-        x = mx.random.uniform(-6.0, 6.0, shape=(spec.M, spec.N), dtype=in_dt)
-        mx.eval(x)
-
-        def op() -> mx.array:
-            return mx.softmax(x, axis=-1)
-
-    elif spec.kind == "vocab_online":
-        x = mx.random.uniform(-6.0, 6.0, shape=(spec.M, spec.N), dtype=in_dt)
-        mx.eval(x)
-        note_parts.append("mx.compile")
-
-        def op() -> Tuple[mx.array, mx.array, mx.array]:
-            return _vocab_online_compiled(x)
-
-    else:
-        raise ValueError(f"unsupported kind: {spec.kind}")
+    prepared = OP_TABLE[spec.kind].prepare(spec, in_dt, out_dt)
+    note_parts: List[str] = [prepared.note] if prepared.note else []
 
     # Drop temporary PRNG buffers before measuring the op's own working-set peak
     # (mx.reset_peak_memory resets peak to current active_memory = live inputs).
@@ -296,44 +392,26 @@ def run_one(spec: BenchSpec, warmups: int, runs: int) -> BenchResult:
     mx.reset_peak_memory()
 
     # Correctness / finiteness check before timing.
-    first = op()
-    if isinstance(first, tuple):
-        mx.eval(*first)
-        valid = all(bool(mx.all(mx.isfinite(t)).item()) for t in first)
-        if valid and spec.kind == "vocab_online":
-            lse, ent, row_max = first
-            min_ent = float(mx.min(ent).item())
-            lse_ge_max = bool(mx.all(lse >= row_max - 1e-4).item())
-            if min_ent < -1e-3 or not lse_ge_max:
-                valid = False
-                note_parts.append(f"invalid_vocab(min_ent={min_ent:.4g})")
-    else:
-        mx.eval(first)
-        valid = bool(mx.all(mx.isfinite(first)).item())
-        if valid and spec.kind == "softmax":
-            row_sums = mx.sum(first.astype(mx.float32), axis=-1)
-            max_sum_err = float(mx.max(mx.abs(row_sums - 1.0)).item())
-            if max_sum_err > 1e-3:
-                valid = False
-                note_parts.append(f"row_sum_err={max_sum_err:.3e}")
+    first = prepared.run()
+    mx.eval(*first)
+    valid = all(bool(mx.all(mx.isfinite(t)).item()) for t in first)
+    if valid:
+        err = prepared.check(first)
+        if err is not None:
+            valid = False
+            note_parts.append(err)
     del first
 
     for _ in range(warmups):
-        out = op()
-        if isinstance(out, tuple):
-            mx.eval(*out)
-        else:
-            mx.eval(out)
+        out = prepared.run()
+        mx.eval(*out)
         del out
 
     times_ms: List[float] = []
     for _ in range(runs):
         t0 = time.perf_counter()
-        out = op()
-        if isinstance(out, tuple):
-            mx.eval(*out)
-        else:
-            mx.eval(out)
+        out = prepared.run()
+        mx.eval(*out)
         t1 = time.perf_counter()
         times_ms.append((t1 - t0) * 1000.0)
         del out
@@ -346,7 +424,7 @@ def run_one(spec: BenchSpec, warmups: int, runs: int) -> BenchResult:
     local_phys = max(phys_cur_mib, mlx_peak_mib)
 
     # Explicitly release tensors and MLX allocator cache between benchmarks.
-    del op
+    del prepared
     gc.collect()
     mx.clear_cache()
 
@@ -372,7 +450,7 @@ def write_tsv(path: str, results: List[BenchResult]) -> None:
         for r in results:
             s = r.spec
             f.write(
-                f"mlx\t{s.name}\t{s.variant}\t{s.kind}\t{s.in_ty}\t{s.out_ty}\t"
+                f"mlx\t{s.name}\t{s.variant}\t{s.kind.value}\t{s.in_ty}\t{s.out_ty}\t"
                 f"{s.M}\t{s.N}\t{s.K}\t{r.status}\t"
                 f"{r.p50_ms:.4f}\t{r.p95_ms:.4f}\t{r.tflops:.4f}\t{r.gbps:.2f}\t"
                 f"{r.mlx_peak_mib:.1f}\t{r.phys_peak_mib:.1f}\t{r.note}\n"
@@ -398,9 +476,9 @@ def print_report(results: List[BenchResult], warmups: int, runs: int) -> None:
         by_key[(s.kind, s.in_ty, s.out_ty, s.M, s.N, s.K, s.variant)] = r
         types = f"{s.in_ty}->{s.out_ty}"
         shape = f"{s.M}x{s.N}x{s.K}"
-        perf = f"{r.tflops:.2f} TF" if is_contraction(s.kind) else f"{r.gbps:.1f} GB"
+        perf = f"{r.tflops:.2f} TF" if OP_TABLE[s.kind].is_contraction else f"{r.gbps:.1f} GB"
         print(
-            f"{s.name:<36} {s.kind:<20} {types:<12} {shape:<18} {s.variant:<10} "
+            f"{s.name:<36} {s.kind.value:<20} {types:<12} {shape:<18} {s.variant:<10} "
             f"{r.status:<7} {r.p50_ms:9.3f} {r.p95_ms:9.3f} {perf:>11} "
             f"{r.mlx_peak_mib:8.1f} {r.phys_peak_mib:8.1f}  [{r.note}]"
         )

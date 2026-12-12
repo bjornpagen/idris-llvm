@@ -4,17 +4,13 @@
 ||| 1-pass Form-B Online Vocabulary Reduction, and SIMDgroup warp-reduction emitters.
 module UOp.Emit.Metal.Reduce
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import UOp.Arena
-import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.Emit.Metal.Expr
 import UOp.Emit.Metal.Types
-import UOp.ExtSym
 import UOp.Op
-import UOp.Schedule.Search
 import UOp.Typed
 import UOp.Types
 
@@ -26,156 +22,9 @@ ulExprM ig st u =
     Just c  => if c > 0 then show c ++ "ul" else "ulong(" ++ nameOf st u ++ ")"
     Nothing => "ulong(" ++ nameOf st u ++ ")"
 
--- 1. Pure Dataflow Matcher for 1-Pass Form-B Online Vocabulary Reduction
---    Verifies by backward SSA inspection (zero name matching, zero hardcoded output slots):
---      OpRange(rows) -> [rMax: AcMax(x), rSum: AcAdd(exp(x - rMax)),
---                        rW: AcAdd(exp(x - rMax) * (rMax - x)), postS...]
-
-record OnlineVocabMatch where
-  constructor MkOnlineVocabMatch
-  workR    : RegionNode
-  rowParam : UOpId
-  rowsNode : UOpId
-  colsNode : UOpId
-  inIdx    : Nat
-  rMaxNd   : UOpNode
-  rSumNd   : UOpNode
-  rWNd     : UOpNode
-  postS    : List UOpId
-
--- The fused loop uses the original root bindings, with no view or stride.
-rootSlot : IndexedGraph -> RegionNode -> OwnershipMode -> UOpId -> Maybe Nat
-rootSlot ig root mode u = do
-  n <- findNodeM ig u
-  (InstParam slot m, []) <- pure (n.instr, n.src) | _ => Nothing
-  guard (n.home == root.rgnId && m == mode && listNth slot root.params == Just u)
-  pure slot
-
-matchExtent : IndexedGraph -> RegionNode -> UOpId -> Maybe ()
-matchExtent ig root u = do
-  n <- findNodeM ig u
-  guard (n.ty == TInt W64 Signed)
-  case constInt64M ig u of
-    Just c => guard (c > 0)
-    Nothing => map (const ()) (rootSlot ig root Borrow u)
-
-loopIndex : IndexedGraph -> RegionNode -> Maybe UOpId
-loopIndex ig body = do
-  [u] <- pure body.params | _ => Nothing
-  n <- findNodeM ig u
-  InstParam 0 Borrow <- pure n.instr | _ => Nothing
-  guard (n.ty == TInt W64 Signed && n.home == body.rgnId)
-  pure u
-
-matchRowLoad : IndexedGraph -> RegionNode -> UOpId -> UOpId -> RegionNode -> UOpId -> Maybe Nat
-matchRowLoad ig root rowP colsNd body ldId = do
-  colP <- loopIndex ig body
-  guard (body.stmts == [ldId])
-  ld <- findNodeM ig ldId
-  guard (ld.home == body.rgnId && ld.ty == TF32)
-  (InstLoad LoadBorrow, [buf, ix]) <- pure (ld.instr, ld.src) | _ => Nothing
-  addN <- findNodeM ig ix
-  (InstAlu AluAdd, [a, b]) <- pure (addN.instr, addN.src) | _ => Nothing
-  mulId <- if a == colP then Just b else if b == colP then Just a else Nothing
-  mulN <- findNodeM ig mulId
-  (InstAlu AluMul, [x, y]) <- pure (mulN.instr, mulN.src) | _ => Nothing
-  guard (addN.ty == TInt W64 Signed && mulN.ty == addN.ty)
-  guard ((x == rowP && y == colsNd) || (y == rowP && x == colsNd))
-  rootSlot ig root Borrow buf
-
-matchSub : IndexedGraph -> UOpId -> Maybe (UOpId, UOpId)
-matchSub ig u = do
-  nd <- findNodeM ig u
-  guard (nd.ty == TF32 && nd.arg == ArgAlu AluFSub)
-  [a, b] <- pure nd.src | _ => Nothing
-  pure (a, b)
-
-matchExpSub : IndexedGraph -> UOpId -> UOpId -> Maybe UOpId
-matchExpSub ig rMaxId u = do
-  nd <- findNodeM ig u
-  guard (nd.ty == TF32 && nd.arg == ArgAlu AluExp)
-  [arg] <- pure nd.src | _ => Nothing
-  (x, m) <- matchSub ig arg
-  guard (m == rMaxId)
-  pure x
-
--- Each reduction independently licenses regrouping and starts at the
--- identity hardwired into the SIMD loop.
-matchVocabReduce : IndexedGraph -> RegionId -> AcOp -> Bits64 -> UOpId ->
-                   Maybe (UOpNode, RegionNode, UOpId)
-matchVocabReduce ig work op bits u = do
-  n <- findNodeM ig u
-  (InstReduce ac rid, [cols, seed]) <- pure (n.instr, n.src) | _ => Nothing
-  guard (n.home == work && n.ty == TF32 && ac == op && (n.flags .&. nfFpContract) /= 0)
-  s <- findNodeM ig seed
-  (InstCast CastNumNarrow, [v]) <- pure (s.instr, s.src) | _ => Nothing
-  c <- findNodeM ig v
-  guard (s.ty == TF32 && c.ty == TF64 && c.arg == ArgConst (CF64 bits) && isNil c.src)
-  body <- findRgnM ig rid
-  guard (body.kind == RgnReduceBody && body.parent == Just work)
-  pure (n, body, cols)
-
-matchRowStore : GpuKernelSpec -> IndexedGraph -> RegionNode -> UOpId -> UOpId -> Maybe ()
-matchRowStore spec ig root rowP u = do
-  n <- findNodeM ig u
-  (InstStore StoreRaw, [buf, ix, val]) <- pure (n.instr, n.src) | _ => Nothing
-  slot <- rootSlot ig root Unique buf
-  out <- listNth slot spec.params
-  v <- findNodeM ig val
-  guard (ix == rowP && v.ty == TF32 && out.ty == TLArray 1 TF32 && out.access == ParamReadWrite)
-
-retValOf : IndexedGraph -> RegionNode -> Maybe UOpId
-retValOf ig rn = do
-  t <- findNodeM ig rn.term
-  guard (t.home == rn.rgnId && t.op == OpReturn)
-  [v] <- pure t.src | _ => Nothing
-  pure v
-
-matchUnitReturn : IndexedGraph -> RegionNode -> Maybe ()
-matchUnitReturn ig rn = do
-  n <- retValOf ig rn >>= findNodeM ig
-  guard (n.ty == TUnit && n.arg == ArgConst CUnit && isNil n.src)
-
-matchOnlineVocabKernel : GpuKernelSpec -> IndexedGraph -> Maybe OnlineVocabMatch
-matchOnlineVocabKernel spec ig = do
-  let fg = spec.body
-  rootR <- findRgnM ig fg.root
-  guard (fg.retTy == TUnit && rootR.kind == RgnFnBody)
-  matchUnitReturn ig rootR
-  [rngId] <- pure rootR.stmts | _ => Nothing
-  rngNd <- findNodeM ig rngId
-  (InstRange AxisGlobal workId, [rowsNd]) <- pure (rngNd.instr, rngNd.src) | _ => Nothing
-  matchExtent ig rootR rowsNd
-  workR <- findRgnM ig workId
-  guard (workR.kind == RgnRangeBody && workR.parent == Just fg.root)
-  matchUnitReturn ig workR
-  rowP <- loopIndex ig workR
-  (s0 :: s1 :: s2 :: postS) <- pure workR.stmts | _ => Nothing
-  guard (not (isNil postS))
-  _ <- traverse (matchRowStore spec ig rootR rowP) postS
-  (rMax, b0, cols0) <- matchVocabReduce ig workId AcMax f64NegInfBits s0
-  (rSum, b1, cols1) <- matchVocabReduce ig workId AcAdd f64PosZeroBits s1
-  (rW, b2, cols2) <- matchVocabReduce ig workId AcAdd f64PosZeroBits s2
-  guard (cols0 == cols1 && cols0 == cols2)
-  matchExtent ig rootR cols0
-  in0 <- retValOf ig b0 >>= matchRowLoad ig rootR rowP cols0 b0
-  in1 <- retValOf ig b1 >>= matchExpSub ig rMax.nodeId >>= matchRowLoad ig rootR rowP cols0 b1
-  guard (in0 == in1)
-  v2 <- retValOf ig b2
-  mulNd <- findNodeM ig v2
-  guard (mulNd.ty == TF32 && mulNd.arg == ArgAlu AluFMul)
-  [ma, mb] <- pure mulNd.src | _ => Nothing
-  (x2a, x2b) <- case (matchExpSub ig rMax.nodeId ma, matchSub ig mb) of
-                  (Just xa, Just (m, xb)) => if m == rMax.nodeId then Just (xa, xb) else Nothing
-                  _ => case (matchExpSub ig rMax.nodeId mb, matchSub ig ma) of
-                         (Just xa, Just (m, xb)) => if m == rMax.nodeId then Just (xa, xb) else Nothing
-                         _ => Nothing
-  guard (x2a == x2b)
-  in2 <- matchRowLoad ig rootR rowP cols0 b2 x2a
-  guard (in0 == in2)
-  pIn <- listNth in0 spec.params
-  guard ((pIn.ty == TLArray 1 TF32 || pIn.ty == TArray 1 TF32) && pIn.access == ParamReadOnly)
-  pure (MkOnlineVocabMatch workR rowP rowsNd cols0 in0 rMax rSum rW postS)
+-- 1. 1-Pass Form-B Online Vocabulary Reduction Emitter
+--    Uses `UOp.Emit.GpuCommon.matchOnlineVocabKernel` (single source of truth
+--    shared with launch planning; zero duplicated matchers).
 
 emitOnlineVocabKernel : GpuKernelSpec -> IndexedGraph -> OnlineVocabMatch ->
                         (UOpNode -> Nat -> MetalState -> Either String MetalState) ->

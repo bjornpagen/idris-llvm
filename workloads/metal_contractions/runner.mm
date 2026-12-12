@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 // Apple Metal 3.2 verification & benchmark harness for idris-llvm GPU contractions,
-// GeGLU epilogues, online softmax, and 1-pass vocab reductions.
+// GeGLU epilogues, online softmax, row reductions, and 1-pass vocab reductions.
 //
 // Compiles every emitted `.metal` shader live with MTLLanguageVersion3_2 +
 // MTLMathModeSafe, verifies outputs against an independent CPU FP64/FP32 oracle,
@@ -34,6 +34,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -50,8 +51,22 @@ enum class KernelKind : uint8_t {
   GeGlu,
   GateUpGeGluFused,
   Softmax,
+  SoftmaxStrict,
+  RowSum,
+  RowSumStrict,
   VocabOnline,
   EmitOnly,
+};
+
+enum class LaunchMode : uint8_t {
+  TiledMma,
+  GroupPerRow,
+  SingleGroup,
+  WarpPerRow,
+  GlobalReduce,
+  Element1D,
+  Element2D,
+  Scalar,
 };
 
 enum class DType : uint8_t {
@@ -69,6 +84,33 @@ enum class RunStatus : uint8_t {
   EmitOnlyFail,
 };
 
+template <class... Ts>
+struct Overloaded : Ts... { using Ts::operator()...; };
+template <class... Ts>
+Overloaded(Ts...) -> Overloaded<Ts...>;
+
+// Closed per-axis launch extent expression parsed once at the manifest boundary.
+// ParamDiv preserves `div >= 1` by construction via parseGridAxisRule.
+struct GridAxisRule {
+  struct Const { uint64_t val; };
+  struct ParamDiv { uint64_t slot; uint64_t div; };
+  struct Unresolved {};
+
+  std::variant<Const, ParamDiv, Unresolved> data = Unresolved{};
+
+  static constexpr GridAxisRule makeConst(uint64_t v) { return {Const{v}}; }
+  static constexpr GridAxisRule makeParamDiv(uint64_t slot, uint64_t div) {
+    return {ParamDiv{slot, div}};
+  }
+  static constexpr GridAxisRule makeUnresolved() { return {Unresolved{}}; }
+};
+
+struct LaunchRules {
+  GridAxisRule x = GridAxisRule::makeConst(1u);
+  GridAxisRule y = GridAxisRule::makeConst(1u);
+  GridAxisRule z = GridAxisRule::makeConst(1u);
+};
+
 struct DTypeInfo {
   const char *name;
   uint64_t elemBytes;
@@ -82,15 +124,45 @@ constexpr DTypeInfo dtypeInfo(DType dt) {
   }
 }
 
-constexpr const char *kindName(KernelKind k) {
+struct KernelKindInfo {
+  const char *name;
+  bool isContraction;
+  uint64_t expectedMaxSlot;
+};
+
+constexpr KernelKindInfo kindInfo(KernelKind k) {
   switch (k) {
-    case KernelKind::Dense:            return "dense";
-    case KernelKind::DenseExact:       return "dense_exact";
-    case KernelKind::GeGlu:            return "geglu";
-    case KernelKind::GateUpGeGluFused: return "gateup_geglu_fused";
-    case KernelKind::Softmax:          return "softmax";
-    case KernelKind::VocabOnline:      return "vocab_online";
-    case KernelKind::EmitOnly:         return "emit_only";
+    case KernelKind::Dense:            return {"dense", true, 2u};
+    case KernelKind::DenseExact:       return {"dense_exact", true, 2u};
+    case KernelKind::GeGlu:            return {"geglu", false, 1u};
+    case KernelKind::GateUpGeGluFused: return {"gateup_geglu_fused", true, 2u};
+    case KernelKind::Softmax:          return {"softmax", false, 3u};
+    case KernelKind::SoftmaxStrict:    return {"softmax_strict", false, 3u};
+    case KernelKind::RowSum:           return {"row_sum", false, 3u};
+    case KernelKind::RowSumStrict:     return {"row_sum_strict", false, 3u};
+    case KernelKind::VocabOnline:      return {"vocab_online", false, 5u};
+    case KernelKind::EmitOnly:         return {"emit_only", false, 0u};
+  }
+}
+
+constexpr const char *kindName(KernelKind k) {
+  return kindInfo(k).name;
+}
+
+constexpr bool isContractionKind(KernelKind k) {
+  return kindInfo(k).isContraction;
+}
+
+constexpr const char *launchModeName(LaunchMode m) {
+  switch (m) {
+    case LaunchMode::TiledMma:     return "tiled_mma";
+    case LaunchMode::GroupPerRow:  return "group_per_row";
+    case LaunchMode::SingleGroup:  return "single_group";
+    case LaunchMode::WarpPerRow:   return "warp_per_row";
+    case LaunchMode::GlobalReduce: return "global_reduce";
+    case LaunchMode::Element1D:    return "element_1d";
+    case LaunchMode::Element2D:    return "element_2d";
+    case LaunchMode::Scalar:       return "scalar";
   }
 }
 
@@ -105,18 +177,29 @@ constexpr const char *statusName(RunStatus st) {
   }
 }
 
-constexpr bool isContractionKind(KernelKind k) {
-  return k == KernelKind::Dense || k == KernelKind::DenseExact || k == KernelKind::GateUpGeGluFused;
-}
-
 std::optional<KernelKind> parseKernelKind(std::string_view sv) {
   if (sv == "dense")              return KernelKind::Dense;
   if (sv == "dense_exact")        return KernelKind::DenseExact;
   if (sv == "geglu")              return KernelKind::GeGlu;
   if (sv == "gateup_geglu_fused") return KernelKind::GateUpGeGluFused;
   if (sv == "softmax")            return KernelKind::Softmax;
+  if (sv == "softmax_strict")     return KernelKind::SoftmaxStrict;
+  if (sv == "row_sum")            return KernelKind::RowSum;
+  if (sv == "row_sum_strict")     return KernelKind::RowSumStrict;
   if (sv == "vocab_online")       return KernelKind::VocabOnline;
   if (sv == "emit_only")          return KernelKind::EmitOnly;
+  return std::nullopt;
+}
+
+std::optional<LaunchMode> parseLaunchMode(std::string_view sv) {
+  if (sv == "tiled_mma")     return LaunchMode::TiledMma;
+  if (sv == "group_per_row") return LaunchMode::GroupPerRow;
+  if (sv == "single_group")  return LaunchMode::SingleGroup;
+  if (sv == "warp_per_row")  return LaunchMode::WarpPerRow;
+  if (sv == "global_reduce") return LaunchMode::GlobalReduce;
+  if (sv == "element_1d")    return LaunchMode::Element1D;
+  if (sv == "element_2d")    return LaunchMode::Element2D;
+  if (sv == "scalar")        return LaunchMode::Scalar;
   return std::nullopt;
 }
 
@@ -127,6 +210,28 @@ std::optional<DType> parseDType(std::string_view sv) {
   return std::nullopt;
 }
 
+std::string formatGridAxisRule(const GridAxisRule &rule) {
+  return std::visit(
+      Overloaded{
+          [](const GridAxisRule::Const &c) {
+            return "const:" + std::to_string(c.val);
+          },
+          [](const GridAxisRule::ParamDiv &p) {
+            return "param:" + std::to_string(p.slot) + ":div:" + std::to_string(p.div);
+          },
+          [](const GridAxisRule::Unresolved &) {
+            return std::string("unresolved");
+          },
+      },
+      rule.data);
+}
+
+std::string formatLaunchRules(const LaunchRules &rules) {
+  return formatGridAxisRule(rules.x) + ";" +
+         formatGridAxisRule(rules.y) + ";" +
+         formatGridAxisRule(rules.z);
+}
+
 struct ManifestRow {
   std::string name;
   KernelKind kind = KernelKind::Dense;
@@ -135,6 +240,8 @@ struct ManifestRow {
   uint64_t M = 0;
   uint64_t N = 0;
   uint64_t K = 0;
+  LaunchMode launchMode = LaunchMode::Scalar;
+  LaunchRules launchRules;
   uint64_t gridX = 1;
   uint64_t gridY = 1;
   uint64_t gridZ = 1;
@@ -153,11 +260,12 @@ struct ManifestRow {
 struct KernelResult {
   std::string label;
   std::string name;
-  std::string variant; // "spec" or "1tg_per_row"
   KernelKind kind = KernelKind::Dense;
   DType inTy = DType::F32;
   DType outTy = DType::F32;
   uint64_t M = 0, N = 0, K = 0;
+  LaunchMode launchMode = LaunchMode::Scalar;
+  std::string launchRule;
   uint64_t gridX = 0, gridY = 0, gridZ = 0;
   uint64_t blockX = 0, blockY = 0, blockZ = 0;
   uint64_t sharedBytes = 0;
@@ -178,6 +286,191 @@ struct KernelResult {
   double deltaPhysMiB = 0.0;
   std::string note;
 };
+
+KernelResult makeBaseResult(const ManifestRow &row, const std::string &label) {
+  KernelResult res;
+  res.label = label;
+  res.name = row.name;
+  res.kind = row.kind;
+  res.inTy = row.inTy;
+  res.outTy = row.outTy;
+  res.M = row.M; res.N = row.N; res.K = row.K;
+  res.launchMode = row.launchMode;
+  res.launchRule = formatLaunchRules(row.launchRules);
+  res.gridX = row.gridX; res.gridY = row.gridY; res.gridZ = row.gridZ;
+  res.blockX = row.blockX; res.blockY = row.blockY; res.blockZ = row.blockZ;
+  res.sharedBytes = row.sharedBytes;
+  res.usesMma = row.usesMma;
+  res.usesWarp = row.usesWarp;
+  res.tileM = row.tileM; res.tileN = row.tileN; res.tileK = row.tileK;
+  return res;
+}
+
+// Runtime integer parameter bindings shared between launch-grid evaluation and
+// Metal encoder argument binding so slot assignments cannot drift.
+struct ScalarBinding {
+  uint64_t slot = 0;
+  int64_t value = 0;
+};
+
+struct ScalarBindings {
+  static constexpr size_t kMaxParams = 4u;
+  ScalarBinding entries[kMaxParams]{};
+  size_t count = 0;
+
+  void push(uint64_t slot, int64_t val) {
+    if (count < kMaxParams) {
+      entries[count++] = {slot, val};
+    }
+  }
+
+  std::optional<int64_t> find(uint64_t slot) const {
+    for (size_t i = 0; i < count; ++i) {
+      if (entries[i].slot == slot) return entries[i].value;
+    }
+    return std::nullopt;
+  }
+};
+
+ScalarBindings buildRuntimeIntParams(const ManifestRow &row) {
+  ScalarBindings sb;
+  const int64_t mVal = static_cast<int64_t>(row.M);
+  const int64_t nVal = static_cast<int64_t>(row.N);
+  switch (row.kind) {
+    case KernelKind::Softmax:
+    case KernelKind::SoftmaxStrict:
+    case KernelKind::RowSum:
+    case KernelKind::RowSumStrict:
+      sb.push(2u, mVal);
+      sb.push(3u, nVal);
+      break;
+    case KernelKind::VocabOnline:
+      sb.push(4u, mVal);
+      sb.push(5u, nVal);
+      break;
+    case KernelKind::Dense:
+    case KernelKind::DenseExact:
+    case KernelKind::GeGlu:
+    case KernelKind::GateUpGeGluFused:
+    case KernelKind::EmitOnly:
+      break;
+  }
+  return sb;
+}
+
+enum class LaunchErrorKind : uint8_t {
+  UnresolvedExtent,
+  MissingParamSlot,
+  NegativeExtent,
+  GridUint32Overflow,
+  ZeroBlockDim,
+  InvalidDivisor,
+};
+
+constexpr const char *launchErrorName(LaunchErrorKind e) {
+  switch (e) {
+    case LaunchErrorKind::UnresolvedExtent:   return "unresolved_extent";
+    case LaunchErrorKind::MissingParamSlot:   return "missing_param_slot";
+    case LaunchErrorKind::NegativeExtent:     return "negative_extent";
+    case LaunchErrorKind::GridUint32Overflow: return "grid_uint32_overflow";
+    case LaunchErrorKind::ZeroBlockDim:       return "zero_block_dim";
+    case LaunchErrorKind::InvalidDivisor:     return "invalid_divisor";
+  }
+}
+
+// Proof-carrying dispatch outcomes from evalLaunchGrid:
+// - EmptyNoOp: every axis is well-formed and at least one evaluates to 0.
+// - ValidGrid: every grid & block dimension is positive and fits in uint32_t.
+// - LaunchError: an exact boundary violation preventing GPU submission.
+struct EmptyNoOp {
+  uint64_t bX = 0, bY = 0, bZ = 0;
+};
+
+struct ValidGrid {
+  uint64_t gX = 0, gY = 0, gZ = 0;
+  uint64_t bX = 0, bY = 0, bZ = 0;
+};
+
+struct LaunchError {
+  LaunchErrorKind kind = LaunchErrorKind::UnresolvedExtent;
+  std::string detail;
+};
+
+using LaunchEval = std::variant<EmptyNoOp, ValidGrid, LaunchError>;
+
+std::variant<uint64_t, LaunchError> evalAxisRule(
+    const GridAxisRule &rule, uint64_t blockDim, const ScalarBindings &params,
+    const char *axisLabel) {
+  constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  return std::visit(
+      Overloaded{
+          [&](const GridAxisRule::Unresolved &) -> std::variant<uint64_t, LaunchError> {
+            return LaunchError{LaunchErrorKind::UnresolvedExtent, axisLabel};
+          },
+          [&](const GridAxisRule::Const &c) -> std::variant<uint64_t, LaunchError> {
+            if (c.val == 0u) return uint64_t{0u};
+            if (c.val > kMaxU32 || c.val > kMaxU32 / blockDim) {
+              return LaunchError{LaunchErrorKind::GridUint32Overflow, axisLabel};
+            }
+            return c.val;
+          },
+          [&](const GridAxisRule::ParamDiv &p) -> std::variant<uint64_t, LaunchError> {
+            if (p.div == 0u) {
+              return LaunchError{LaunchErrorKind::InvalidDivisor, axisLabel};
+            }
+            const auto found = params.find(p.slot);
+            if (!found) {
+              return LaunchError{LaunchErrorKind::MissingParamSlot,
+                                 std::string(axisLabel) + ":slot=" + std::to_string(p.slot)};
+            }
+            const int64_t raw = *found;
+            if (raw < 0) {
+              return LaunchError{LaunchErrorKind::NegativeExtent,
+                                 std::string(axisLabel) + "=" + std::to_string(raw)};
+            }
+            if (raw == 0) return uint64_t{0u};
+            const uint64_t uval = static_cast<uint64_t>(raw);
+            if (uval > kMaxU32) {
+              return LaunchError{LaunchErrorKind::GridUint32Overflow, axisLabel};
+            }
+            const uint64_t grid = 1u + (uval - 1u) / p.div;
+            if (grid > kMaxU32 || grid > kMaxU32 / blockDim) {
+              return LaunchError{LaunchErrorKind::GridUint32Overflow, axisLabel};
+            }
+            return grid;
+          },
+      },
+      rule.data);
+}
+
+LaunchEval evalLaunchGrid(const LaunchRules &rules,
+                          uint64_t bX, uint64_t bY, uint64_t bZ,
+                          const ScalarBindings &params) {
+  constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  if (bX == 0u || bY == 0u || bZ == 0u) {
+    return LaunchError{LaunchErrorKind::ZeroBlockDim, "block_dim_zero"};
+  }
+  if (bX > kMaxU32 || bY > kMaxU32 || bZ > kMaxU32) {
+    return LaunchError{LaunchErrorKind::GridUint32Overflow, "block_dim"};
+  }
+
+  // Evaluate all three axes before deciding EmptyNoOp so an error on Y or Z
+  // cannot be masked by a zero extent on X.
+  const auto rx = evalAxisRule(rules.x, bX, params, "gridX");
+  if (const auto *err = std::get_if<LaunchError>(&rx)) return *err;
+  const auto ry = evalAxisRule(rules.y, bY, params, "gridY");
+  if (const auto *err = std::get_if<LaunchError>(&ry)) return *err;
+  const auto rz = evalAxisRule(rules.z, bZ, params, "gridZ");
+  if (const auto *err = std::get_if<LaunchError>(&rz)) return *err;
+
+  const uint64_t gX = std::get<uint64_t>(rx);
+  const uint64_t gY = std::get<uint64_t>(ry);
+  const uint64_t gZ = std::get<uint64_t>(rz);
+  if (gX == 0u || gY == 0u || gZ == 0u) {
+    return EmptyNoOp{bX, bY, bZ};
+  }
+  return ValidGrid{gX, gY, gZ, bX, bY, bZ};
+}
 
 // ---------------------------------------------------------------------------
 // 2. IEEE-754 Exact Format Conversions & Output Poison / Scan Helpers
@@ -339,7 +632,7 @@ std::string sanitizeOneLine(std::string s, size_t maxLen = 180) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Manifest Parser
+// 4. Manifest Parser & Launch Boundary Self-Check
 // ---------------------------------------------------------------------------
 
 bool parseU64(std::string_view sv, uint64_t &out) {
@@ -347,10 +640,125 @@ bool parseU64(std::string_view sv, uint64_t &out) {
   uint64_t v = 0;
   for (char c : sv) {
     if (c < '0' || c > '9') return false;
-    v = v * 10u + static_cast<uint64_t>(c - '0');
+    const uint64_t d = static_cast<uint64_t>(c - '0');
+    if (v > (std::numeric_limits<uint64_t>::max() - d) / 10u) return false;
+    v = v * 10u + d;
   }
   out = v;
   return true;
+}
+
+std::optional<GridAxisRule> parseGridAxisRule(std::string_view sv) {
+  if (sv == "unresolved") return GridAxisRule::makeUnresolved();
+  constexpr std::string_view kConstPfx = "const:";
+  if (sv.starts_with(kConstPfx)) {
+    uint64_t val = 0;
+    if (!parseU64(sv.substr(kConstPfx.size()), val)) return std::nullopt;
+    return GridAxisRule::makeConst(val);
+  }
+  constexpr std::string_view kParamPfx = "param:";
+  constexpr std::string_view kDivSep = ":div:";
+  if (sv.starts_with(kParamPfx)) {
+    const std::string_view rest = sv.substr(kParamPfx.size());
+    const size_t sep = rest.find(kDivSep);
+    if (sep == std::string_view::npos) return std::nullopt;
+    uint64_t slot = 0;
+    uint64_t div = 0;
+    if (!parseU64(rest.substr(0, sep), slot)) return std::nullopt;
+    if (!parseU64(rest.substr(sep + kDivSep.size()), div) || div == 0u) return std::nullopt;
+    return GridAxisRule::makeParamDiv(slot, div);
+  }
+  return std::nullopt;
+}
+
+void verifyLaunchBoundaryContract() {
+  auto fail = [](const char *checkName, const std::string &why) {
+    std::cerr << "runner: fatal: launch boundary self-check failed ["
+              << checkName << "]: " << why << "\n";
+    std::exit(2);
+  };
+
+  const auto c1Opt = parseGridAxisRule("const:1");
+  const auto p2d1Opt = parseGridAxisRule("param:2:div:1");
+  const auto p2d8Opt = parseGridAxisRule("param:2:div:8");
+  const auto unresOpt = parseGridAxisRule("unresolved");
+  if (!c1Opt || !p2d1Opt || !p2d8Opt || !unresOpt) {
+    fail("parse_rules", "failed to parse canonical GridAxisRule literals");
+  }
+  const GridAxisRule c1 = *c1Opt;
+  const GridAxisRule p2d1 = *p2d1Opt;
+  const GridAxisRule p2d8 = *p2d8Opt;
+  const GridAxisRule unres = *unresOpt;
+
+  // 1. param:2:div:1 with arg[2] = 256 -> gridX = 256
+  {
+    ScalarBindings sb;
+    sb.push(2u, 256);
+    const LaunchEval ev = evalLaunchGrid({p2d1, c1, c1}, 256u, 1u, 1u, sb);
+    const auto *vg = std::get_if<ValidGrid>(&ev);
+    if (!vg || vg->gX != 256u || vg->gY != 1u || vg->gZ != 1u ||
+        vg->bX != 256u || vg->bY != 1u || vg->bZ != 1u) {
+      fail("param_256", "expected ValidGrid(256x1x1 / 256x1x1)");
+    }
+  }
+
+  // 2. param:2:div:1 with arg[2] = 0 -> EmptyNoOp
+  {
+    ScalarBindings sb;
+    sb.push(2u, 0);
+    const LaunchEval ev = evalLaunchGrid({p2d1, c1, c1}, 256u, 1u, 1u, sb);
+    if (!std::holds_alternative<EmptyNoOp>(ev)) {
+      fail("param_zero", "expected EmptyNoOp");
+    }
+  }
+
+  // 3. param:2:div:1 with arg[2] = -1 -> rejected negative_extent
+  {
+    ScalarBindings sb;
+    sb.push(2u, -1);
+    const LaunchEval ev = evalLaunchGrid({p2d1, c1, c1}, 256u, 1u, 1u, sb);
+    const auto *err = std::get_if<LaunchError>(&ev);
+    if (!err || err->kind != LaunchErrorKind::NegativeExtent) {
+      fail("param_neg", "expected LaunchError(negative_extent)");
+    }
+  }
+
+  // 4. param:2:div:1 with arg[2] = 16777216 (* 256 > UINT32_MAX) -> rejected grid_uint32_overflow
+  {
+    ScalarBindings sb;
+    sb.push(2u, 16777216);
+    const LaunchEval ev = evalLaunchGrid({p2d1, c1, c1}, 256u, 1u, 1u, sb);
+    const auto *err = std::get_if<LaunchError>(&ev);
+    if (!err || err->kind != LaunchErrorKind::GridUint32Overflow) {
+      fail("grid_u32_overflow", "expected LaunchError(grid_uint32_overflow)");
+    }
+  }
+
+  // 5. param:2:div:8 with arg[2] = 17 -> gridX = 3 (partial warp-per-row tile)
+  {
+    ScalarBindings sb;
+    sb.push(2u, 17);
+    const LaunchEval ev = evalLaunchGrid({p2d8, c1, c1}, 256u, 1u, 1u, sb);
+    const auto *vg = std::get_if<ValidGrid>(&ev);
+    if (!vg || vg->gX != 3u || vg->gY != 1u || vg->gZ != 1u) {
+      fail("param_div8_17", "expected ValidGrid(gridX=3)");
+    }
+  }
+
+  // 6. unresolved -> rejected unresolved_extent
+  {
+    ScalarBindings sb;
+    const LaunchEval ev = evalLaunchGrid({unres, c1, c1}, 256u, 1u, 1u, sb);
+    const auto *err = std::get_if<LaunchError>(&ev);
+    if (!err || err->kind != LaunchErrorKind::UnresolvedExtent) {
+      fail("unresolved", "expected LaunchError(unresolved_extent)");
+    }
+  }
+
+  std::cout << "[runner] launch boundary self-check: 6/6 PASSED "
+            << "(param:2:div:1@256=256, @0=empty_noop, @-1=negative_extent, "
+            << "@16777216*256=grid_uint32_overflow, param:2:div:8@17=3, "
+            << "unresolved=unresolved_extent)\n";
 }
 
 std::vector<std::string_view> splitTabs(std::string_view line) {
@@ -385,19 +793,36 @@ std::vector<ManifestRow> parseManifest(const std::filesystem::path &manifestPath
     auto fs = splitTabs(line);
     if (!headerSeen) {
       headerSeen = true;
-      if (fs.size() >= 2 && fs[0] == "name" && fs[1] == "kind") continue;
+      if (fs.size() >= 2 && fs[0] == "name" && fs[1] == "kind") {
+        if (fs.size() != 24u) {
+          std::cerr << "runner: fatal: manifest header line " << lineNo
+                    << " expected 24 columns, got " << fs.size() << "\n";
+          std::exit(2);
+        }
+        continue;
+      }
     }
-    if (fs.size() != 20u) {
-      std::cerr << "runner: fatal: manifest line " << lineNo << " expected 20 columns, got "
+    if (fs.size() != 24u) {
+      std::cerr << "runner: fatal: manifest line " << lineNo << " expected 24 columns, got "
                 << fs.size() << "\n";
       std::exit(2);
     }
     auto kOpt = parseKernelKind(fs[1]);
     auto inOpt = parseDType(fs[2]);
     auto outOpt = parseDType(fs[3]);
+    auto lmOpt = parseLaunchMode(fs[7]);
+    auto gxRuleOpt = parseGridAxisRule(fs[8]);
+    auto gyRuleOpt = parseGridAxisRule(fs[9]);
+    auto gzRuleOpt = parseGridAxisRule(fs[10]);
     if (!kOpt || !inOpt || !outOpt) {
       std::cerr << "runner: fatal: manifest line " << lineNo
                 << " invalid kind/in_ty/out_ty (" << fs[1] << "/" << fs[2] << "/" << fs[3] << ")\n";
+      std::exit(2);
+    }
+    if (!lmOpt || !gxRuleOpt || !gyRuleOpt || !gzRuleOpt) {
+      std::cerr << "runner: fatal: manifest line " << lineNo
+                << " invalid launchMode/gridRules (" << fs[7] << " | "
+                << fs[8] << ";" << fs[9] << ";" << fs[10] << ")\n";
       std::exit(2);
     }
     ManifestRow r;
@@ -405,20 +830,23 @@ std::vector<ManifestRow> parseManifest(const std::filesystem::path &manifestPath
     r.kind = *kOpt;
     r.inTy = *inOpt;
     r.outTy = *outOpt;
+    r.launchMode = *lmOpt;
+    r.launchRules = {*gxRuleOpt, *gyRuleOpt, *gzRuleOpt};
     uint64_t mmaFlag = 0, warpFlag = 0;
     const bool ok =
         parseU64(fs[4], r.M) && parseU64(fs[5], r.N) && parseU64(fs[6], r.K) &&
-        parseU64(fs[7], r.gridX) && parseU64(fs[8], r.gridY) && parseU64(fs[9], r.gridZ) &&
-        parseU64(fs[10], r.blockX) && parseU64(fs[11], r.blockY) && parseU64(fs[12], r.blockZ) &&
-        parseU64(fs[13], r.sharedBytes) && parseU64(fs[14], mmaFlag) && parseU64(fs[15], warpFlag) &&
-        parseU64(fs[16], r.tileM) && parseU64(fs[17], r.tileN) && parseU64(fs[18], r.tileK);
-    if (!ok) {
+        parseU64(fs[11], r.gridX) && parseU64(fs[12], r.gridY) && parseU64(fs[13], r.gridZ) &&
+        parseU64(fs[14], r.blockX) && parseU64(fs[15], r.blockY) && parseU64(fs[16], r.blockZ) &&
+        parseU64(fs[17], r.sharedBytes) && parseU64(fs[18], mmaFlag) && parseU64(fs[19], warpFlag) &&
+        parseU64(fs[20], r.tileM) && parseU64(fs[21], r.tileN) && parseU64(fs[22], r.tileK);
+    const uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    if (!ok || r.M > kMaxI64 || r.N > kMaxI64 || r.K > kMaxI64) {
       std::cerr << "runner: fatal: manifest line " << lineNo << " invalid integer column\n";
       std::exit(2);
     }
     r.usesMma = (mmaFlag != 0);
     r.usesWarp = (warpFlag != 0);
-    r.metalFile = std::string(fs[19]);
+    r.metalFile = std::string(fs[23]);
     rows.push_back(std::move(r));
   }
   return rows;
@@ -548,6 +976,44 @@ void populateLogitInput(void *bufX, uint64_t M, uint64_t N, DType inTy) {
   }
 }
 
+void populateRowSumInput(void *bufX, uint64_t M, uint64_t N, DType inTy, bool isStrict) {
+  std::mt19937 rng(42u);
+  fillUniformRange(bufX, inTy, M * N, 1.0f, rng);
+  if (M == 0 || N == 0) return;
+
+  // Bias slightly away from zero so row sums stay well-conditioned for relL2
+  // on small M while retaining ~47.5% negative elements.
+  for (uint64_t i = 0; i < M * N; ++i) {
+    const float v = readElemF32(bufX, inTy, i);
+    writeElemF32(bufX, inTy, i, v + 0.05f);
+  }
+
+  writeElemF32(bufX, inTy, 0, -0.0f);
+  if (N >= 2) {
+    writeElemF32(bufX, inTy, (M - 1u) * N + (N - 1u), -0.75f);
+  }
+
+  // For row_sum_strict, plant a strict left-to-right non-associativity probe
+  // in row 0: v = 3 * 2^-9 < 0.5 * ULP(2^17) while 2*v > 0.5 * ULP(2^17), so
+  // sequential FP32 produces 0.0f across cols 0..4 whereas ascending/descending
+  // warp butterflies, 2/4-way ILP unrolls, or FP64 promotion drift by >= 0.0117f.
+  if (isStrict && inTy == DType::F32) {
+    if (N >= 5) {
+      constexpr float kBig = 131072.0f;      // 2^17
+      constexpr float kSmall = 0.005859375f; // 3 * 2^-9
+      writeElemF32(bufX, inTy, 0, kBig);
+      writeElemF32(bufX, inTy, 1, kSmall);
+      writeElemF32(bufX, inTy, 2, kSmall);
+      writeElemF32(bufX, inTy, 3, kSmall);
+      writeElemF32(bufX, inTy, 4, -kBig);
+    } else if (N >= 3) {
+      writeElemF32(bufX, inTy, 0, 131072.0f);
+      writeElemF32(bufX, inTy, 1, 0.00390625f);
+      writeElemF32(bufX, inTy, 2, -131072.0f);
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 6. Independent CPU FP64 / Sequential-FP32 Oracles
 // ---------------------------------------------------------------------------
@@ -579,6 +1045,17 @@ float dotExactF32Seq(const void *bufA, const void *bufB, DType inTy,
     const float b = readElemF32(bufB, inTy, k * N + c);
     const float prod = a * b;
     acc = acc + prod;
+  }
+  return acc;
+}
+
+float rowSumExactF32Seq(const void *bufX, DType inTy, uint64_t r, uint64_t N) {
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+  float acc = 0.0f;
+  const uint64_t base = r * N;
+  for (uint64_t c = 0; c < N; ++c) {
+    acc = acc + readElemF32(bufX, inTy, base + c);
   }
   return acc;
 }
@@ -956,6 +1433,99 @@ OracleMetrics verifyVocabOnline(const ManifestRow &row, const void *bufX,
   return m;
 }
 
+OracleMetrics verifyRowSum(const ManifestRow &row, const void *bufX, const void *bufO) {
+  OracleMetrics m;
+  const OutputScan scan = scanOutputBuffer(bufO, row.outTy, row.M);
+  m.nanInfCount = scan.nanInfCount;
+  m.poisonCount = scan.poisonCount;
+
+  double sumSqDiff = 0.0, sumSqRef = 0.0;
+  for (uint64_t r = 0; r < row.M; ++r) {
+    const uint64_t base = r * row.N;
+    double ref = 0.0;
+    for (uint64_t c = 0; c < row.N; ++c) {
+      ref += static_cast<double>(readElemF32(bufX, row.inTy, base + c));
+    }
+    const double got = static_cast<double>(readElemF32(bufO, row.outTy, r));
+    const double err = std::isnan(got) ? std::numeric_limits<double>::infinity() : std::abs(got - ref);
+    if (err > m.maxAbsErr) m.maxAbsErr = err;
+    if (std::isfinite(err)) sumSqDiff += err * err;
+    sumSqRef += ref * ref;
+    ++m.verifiedElems;
+  }
+
+  m.relL2Err = std::sqrt(sumSqDiff) / std::max(std::sqrt(sumSqRef), 1e-12);
+  if (m.poisonCount > 0) {
+    m.maxAbsErr = std::max(m.maxAbsErr, static_cast<double>(std::abs(kPoisonVal)));
+    m.note = "unwritten=" + std::to_string(m.poisonCount);
+  }
+  const double maxAbsTol = 1e-4 * std::sqrt(static_cast<double>(std::max<uint64_t>(1u, row.N)));
+  constexpr double kRelTol = 1e-5;
+  m.passed = (m.nanInfCount == 0 && m.poisonCount == 0 &&
+              m.maxAbsErr <= maxAbsTol && m.relL2Err <= kRelTol);
+  if (!m.passed && m.note.empty()) {
+    if (m.nanInfCount > 0) m.note = "nan_inf=" + std::to_string(m.nanInfCount);
+    else if (m.maxAbsErr > maxAbsTol) m.note = "max_abs_exceeded";
+    else m.note = "rel_l2_exceeded";
+  }
+  return m;
+}
+
+OracleMetrics verifyRowSumStrict(const ManifestRow &row, const void *bufX, const void *bufO) {
+  OracleMetrics m;
+  const OutputScan scan = scanOutputBuffer(bufO, row.outTy, row.M);
+  m.nanInfCount = scan.nanInfCount;
+  m.poisonCount = scan.poisonCount;
+
+  double sumSqDiff = 0.0, sumSqRef = 0.0;
+  uint64_t elemViolations = 0;
+  uint32_t maxUlpDiff = 0;
+
+  for (uint64_t r = 0; r < row.M; ++r) {
+    const float refF32 = rowSumExactF32Seq(bufX, row.inTy, r, row.N);
+    const float gotF32 = readElemF32(bufO, row.outTy, r);
+    const double ref = static_cast<double>(refF32);
+    const double got = static_cast<double>(gotF32);
+    const double err = std::isnan(got) ? std::numeric_limits<double>::infinity() : std::abs(got - ref);
+    if (err > m.maxAbsErr) m.maxAbsErr = err;
+    if (std::isfinite(err)) sumSqDiff += err * err;
+    sumSqRef += ref * ref;
+    ++m.verifiedElems;
+
+    uint32_t ulp = 0;
+    if (!std::isfinite(gotF32) || !std::isfinite(refF32)) {
+      ulp = std::numeric_limits<uint32_t>::max();
+    } else if (gotF32 == 0.0f && refF32 == 0.0f) {
+      ulp = 0;
+    } else {
+      const uint32_t gBits = std::bit_cast<uint32_t>(gotF32);
+      const uint32_t rBits = std::bit_cast<uint32_t>(refF32);
+      if ((gBits >> 31u) != (rBits >> 31u)) {
+        ulp = std::numeric_limits<uint32_t>::max();
+      } else {
+        ulp = (gBits > rBits) ? (gBits - rBits) : (rBits - gBits);
+      }
+    }
+    if (ulp > maxUlpDiff) maxUlpDiff = ulp;
+    if (!std::isfinite(err) || err > 1e-6 || (row.outTy == DType::F32 && ulp > 0u)) {
+      ++elemViolations;
+    }
+  }
+
+  m.relL2Err = std::sqrt(sumSqDiff) / std::max(std::sqrt(sumSqRef), 1e-12);
+  if (m.poisonCount > 0) {
+    m.maxAbsErr = std::max(m.maxAbsErr, static_cast<double>(std::abs(kPoisonVal)));
+    m.note = "unwritten=" + std::to_string(m.poisonCount);
+  }
+  m.passed = (m.nanInfCount == 0 && m.poisonCount == 0 &&
+              elemViolations == 0 && m.maxAbsErr <= 1e-6);
+  if (!m.passed && m.note.empty()) {
+    m.note = "violations=" + std::to_string(elemViolations) +
+             ",maxUlp=" + std::to_string(maxUlpDiff);
+  }
+  return m;
+}
+
 // ---------------------------------------------------------------------------
 // 7. Throughput Formulas (Single Source of Truth)
 // ---------------------------------------------------------------------------
@@ -985,7 +1555,12 @@ void computeThroughput(KernelResult &res) {
       bytes = (M * 2.0 * N) * inB + (M * N) * outB;
       break;
     case KernelKind::Softmax:
+    case KernelKind::SoftmaxStrict:
       bytes = (M * N) * (inB + outB);
+      break;
+    case KernelKind::RowSum:
+    case KernelKind::RowSumStrict:
+      bytes = (M * N) * inB + M * outB;
       break;
     case KernelKind::VocabOnline:
       bytes = (M * N) * inB + (3.0 * M) * outB;
@@ -1003,20 +1578,7 @@ void computeThroughput(KernelResult &res) {
 
 KernelResult inspectEmitOnly(const ManifestRow &row, const std::string &label,
                              const std::filesystem::path &metalPath) {
-  KernelResult res;
-  res.label = label;
-  res.name = row.name;
-  res.variant = "spec";
-  res.kind = row.kind;
-  res.inTy = row.inTy;
-  res.outTy = row.outTy;
-  res.M = row.M; res.N = row.N; res.K = row.K;
-  res.gridX = row.gridX; res.gridY = row.gridY; res.gridZ = row.gridZ;
-  res.blockX = row.blockX; res.blockY = row.blockY; res.blockZ = row.blockZ;
-  res.sharedBytes = row.sharedBytes;
-  res.usesMma = row.usesMma;
-  res.usesWarp = row.usesWarp;
-  res.tileM = row.tileM; res.tileN = row.tileN; res.tileK = row.tileK;
+  KernelResult res = makeBaseResult(row, label);
 
   const PhysMemSample pm = samplePhysFootprint();
   res.peakPhysMiB = pm.curMiB;
@@ -1101,7 +1663,6 @@ struct KernelBuffers {
   id<MTLBuffer> b1 = nil;
   id<MTLBuffer> b2 = nil;
   id<MTLBuffer> b3 = nil;
-  uint64_t expectedMaxSlot = 0;
   std::string errMsg;
 };
 
@@ -1134,7 +1695,6 @@ KernelBuffers allocateAndPopulate(id<MTLDevice> dev, const ManifestRow &row) {
       if (!kb.b1) return kb;
       kb.b2 = allocSharedBuf(dev, row.M * row.N * outB, kb.errMsg);
       if (!kb.b2) return kb;
-      kb.expectedMaxSlot = 2;
       populateMatmulInputs([kb.b0 contents], [kb.b1 contents], row.M, row.N, row.K,
                            row.inTy, row.kind == KernelKind::DenseExact, 1.0f);
       break;
@@ -1144,7 +1704,6 @@ KernelBuffers allocateAndPopulate(id<MTLDevice> dev, const ManifestRow &row) {
       if (!kb.b0) return kb;
       kb.b1 = allocSharedBuf(dev, row.M * row.N * outB, kb.errMsg);
       if (!kb.b1) return kb;
-      kb.expectedMaxSlot = 1;
       populateGeGluInput([kb.b0 contents], row.M, row.N, row.inTy);
       break;
     }
@@ -1155,18 +1714,27 @@ KernelBuffers allocateAndPopulate(id<MTLDevice> dev, const ManifestRow &row) {
       if (!kb.b1) return kb;
       kb.b2 = allocSharedBuf(dev, row.M * row.N * outB, kb.errMsg);
       if (!kb.b2) return kb;
-      kb.expectedMaxSlot = 2;
       populateMatmulInputs([kb.b0 contents], [kb.b1 contents], row.M, 2u * row.N, row.K,
                            row.inTy, false, 1.5f);
       break;
     }
-    case KernelKind::Softmax: {
+    case KernelKind::Softmax:
+    case KernelKind::SoftmaxStrict: {
       kb.b0 = allocSharedBuf(dev, row.M * row.N * inB, kb.errMsg);
       if (!kb.b0) return kb;
       kb.b1 = allocSharedBuf(dev, row.M * row.N * outB, kb.errMsg);
       if (!kb.b1) return kb;
-      kb.expectedMaxSlot = 3;
       populateLogitInput([kb.b0 contents], row.M, row.N, row.inTy);
+      break;
+    }
+    case KernelKind::RowSum:
+    case KernelKind::RowSumStrict: {
+      kb.b0 = allocSharedBuf(dev, row.M * row.N * inB, kb.errMsg);
+      if (!kb.b0) return kb;
+      kb.b1 = allocSharedBuf(dev, row.M * outB, kb.errMsg);
+      if (!kb.b1) return kb;
+      populateRowSumInput([kb.b0 contents], row.M, row.N, row.inTy,
+                          row.kind == KernelKind::RowSumStrict);
       break;
     }
     case KernelKind::VocabOnline: {
@@ -1178,7 +1746,6 @@ KernelBuffers allocateAndPopulate(id<MTLDevice> dev, const ManifestRow &row) {
       if (!kb.b2) return kb;
       kb.b3 = allocSharedBuf(dev, row.M * outB, kb.errMsg);
       if (!kb.b3) return kb;
-      kb.expectedMaxSlot = 5;
       populateLogitInput([kb.b0 contents], row.M, row.N, row.inTy);
       break;
     }
@@ -1197,7 +1764,12 @@ void poisonOutputs(const ManifestRow &row, const KernelBuffers &kb) {
       break;
     case KernelKind::GeGlu:
     case KernelKind::Softmax:
+    case KernelKind::SoftmaxStrict:
       fillPoison([kb.b1 contents], row.outTy, row.M * row.N);
+      break;
+    case KernelKind::RowSum:
+    case KernelKind::RowSumStrict:
+      fillPoison([kb.b1 contents], row.outTy, row.M);
       break;
     case KernelKind::VocabOnline:
       fillPoison([kb.b1 contents], row.outTy, row.M);
@@ -1210,9 +1782,7 @@ void poisonOutputs(const ManifestRow &row, const KernelBuffers &kb) {
 }
 
 void bindKernelArgs(id<MTLComputeCommandEncoder> enc, const ManifestRow &row,
-                    const KernelBuffers &kb) {
-  const int64_t mVal = static_cast<int64_t>(row.M);
-  const int64_t nVal = static_cast<int64_t>(row.N);
+                    const KernelBuffers &kb, const ScalarBindings &scalars) {
   switch (row.kind) {
     case KernelKind::Dense:
     case KernelKind::DenseExact:
@@ -1222,25 +1792,26 @@ void bindKernelArgs(id<MTLComputeCommandEncoder> enc, const ManifestRow &row,
       [enc setBuffer:kb.b2 offset:0 atIndex:2];
       break;
     case KernelKind::GeGlu:
-      [enc setBuffer:kb.b0 offset:0 atIndex:0];
-      [enc setBuffer:kb.b1 offset:0 atIndex:1];
-      break;
     case KernelKind::Softmax:
+    case KernelKind::SoftmaxStrict:
+    case KernelKind::RowSum:
+    case KernelKind::RowSumStrict:
       [enc setBuffer:kb.b0 offset:0 atIndex:0];
       [enc setBuffer:kb.b1 offset:0 atIndex:1];
-      [enc setBytes:&mVal length:sizeof(int64_t) atIndex:2];
-      [enc setBytes:&nVal length:sizeof(int64_t) atIndex:3];
       break;
     case KernelKind::VocabOnline:
       [enc setBuffer:kb.b0 offset:0 atIndex:0];
       [enc setBuffer:kb.b1 offset:0 atIndex:1];
       [enc setBuffer:kb.b2 offset:0 atIndex:2];
       [enc setBuffer:kb.b3 offset:0 atIndex:3];
-      [enc setBytes:&mVal length:sizeof(int64_t) atIndex:4];
-      [enc setBytes:&nVal length:sizeof(int64_t) atIndex:5];
       break;
     case KernelKind::EmitOnly:
       break;
+  }
+  for (size_t i = 0; i < scalars.count; ++i) {
+    const int64_t val = scalars.entries[i].value;
+    [enc setBytes:&val length:sizeof(int64_t)
+          atIndex:static_cast<NSUInteger>(scalars.entries[i].slot)];
   }
 }
 
@@ -1252,8 +1823,7 @@ struct DispatchOutcome {
 
 DispatchOutcome dispatchOnce(id<MTLCommandQueue> queue, id<MTLComputePipelineState> pso,
                              const ManifestRow &row, const KernelBuffers &kb,
-                             uint64_t gX, uint64_t gY, uint64_t gZ,
-                             uint64_t bX, uint64_t bY, uint64_t bZ) {
+                             const ScalarBindings &scalars, const ValidGrid &grid) {
   DispatchOutcome out;
   @autoreleasepool {
     const auto w0 = Clock::now();
@@ -1268,9 +1838,9 @@ DispatchOutcome dispatchOnce(id<MTLCommandQueue> queue, id<MTLComputePipelineSta
       return out;
     }
     [enc setComputePipelineState:pso];
-    bindKernelArgs(enc, row, kb);
-    [enc dispatchThreadgroups:MTLSizeMake(gX, gY, gZ)
-        threadsPerThreadgroup:MTLSizeMake(bX, bY, bZ)];
+    bindKernelArgs(enc, row, kb, scalars);
+    [enc dispatchThreadgroups:MTLSizeMake(grid.gX, grid.gY, grid.gZ)
+        threadsPerThreadgroup:MTLSizeMake(grid.bX, grid.bY, grid.bZ)];
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -1308,7 +1878,12 @@ OracleMetrics runOracle(const ManifestRow &row, const KernelBuffers &kb) {
     case KernelKind::GateUpGeGluFused:
       return verifyGateUpGeGluFused(row, [kb.b0 contents], [kb.b1 contents], [kb.b2 contents]);
     case KernelKind::Softmax:
+    case KernelKind::SoftmaxStrict:
       return verifySoftmax(row, [kb.b0 contents], [kb.b1 contents]);
+    case KernelKind::RowSum:
+      return verifyRowSum(row, [kb.b0 contents], [kb.b1 contents]);
+    case KernelKind::RowSumStrict:
+      return verifyRowSumStrict(row, [kb.b0 contents], [kb.b1 contents]);
     case KernelKind::VocabOnline:
       return verifyVocabOnline(row, [kb.b0 contents], [kb.b1 contents], [kb.b2 contents], [kb.b3 contents]);
     case KernelKind::EmitOnly:
@@ -1316,35 +1891,24 @@ OracleMetrics runOracle(const ManifestRow &row, const KernelBuffers &kb) {
   }
 }
 
-KernelResult executeVariant(
-    id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePipelineState> pso,
-    const ManifestRow &row, const KernelBuffers &kb,
-    const std::string &label, const std::string &resName, const std::string &variant,
-    uint64_t gX, uint64_t gY, uint64_t gZ, uint64_t bX, uint64_t bY, uint64_t bZ,
+KernelResult executeKernel(
+    id<MTLCommandQueue> queue, id<MTLComputePipelineState> pso,
+    const ManifestRow &row, const KernelBuffers &kb, const ScalarBindings &scalars,
+    const std::string &label, const ValidGrid &grid,
     double compileMs, int warmups, int runs,
-    double beforeMiB, double &peakMiB, const std::string &extraNote) {
-  KernelResult res;
-  res.label = label;
-  res.name = resName;
-  res.variant = variant;
-  res.kind = row.kind;
-  res.inTy = row.inTy;
-  res.outTy = row.outTy;
-  res.M = row.M; res.N = row.N; res.K = row.K;
-  res.gridX = gX; res.gridY = gY; res.gridZ = gZ;
-  res.blockX = bX; res.blockY = bY; res.blockZ = bZ;
-  res.sharedBytes = row.sharedBytes;
-  res.usesMma = row.usesMma;
-  res.usesWarp = row.usesWarp;
-  res.tileM = row.tileM; res.tileN = row.tileN; res.tileK = row.tileK;
+    double beforeMiB, double &peakMiB) {
+  KernelResult res = makeBaseResult(row, label);
+  res.gridX = grid.gX; res.gridY = grid.gY; res.gridZ = grid.gZ;
+  res.blockX = grid.bX; res.blockY = grid.bY; res.blockZ = grid.bZ;
   res.compileMs = compileMs;
 
-  const uint64_t tgThreads = bX * bY * bZ;
-  if (gX == 0 || gY == 0 || gZ == 0 || bX == 0 || bY == 0 || bZ == 0 ||
-      tgThreads > static_cast<uint64_t>(pso.maxTotalThreadsPerThreadgroup)) {
+  const __uint128_t tgThreads =
+      static_cast<__uint128_t>(grid.bX) * grid.bY * grid.bZ;
+  const uint64_t maxTg = static_cast<uint64_t>(pso.maxTotalThreadsPerThreadgroup);
+  if (tgThreads > maxTg) {
     res.status = RunStatus::RuntimeFail;
-    res.note = "bad_launch(tgThreads=" + std::to_string(tgThreads) + ",max=" +
-               std::to_string(static_cast<uint64_t>(pso.maxTotalThreadsPerThreadgroup)) + ")";
+    res.note = "bad_launch(tgThreads=" + std::to_string(static_cast<uint64_t>(tgThreads)) +
+               ",max=" + std::to_string(maxTg) + ")";
     res.peakPhysMiB = peakMiB;
     res.deltaPhysMiB = std::max(0.0, peakMiB - beforeMiB);
     return res;
@@ -1352,7 +1916,7 @@ KernelResult executeVariant(
 
   // Dedicated verification dispatch on freshly poisoned outputs.
   poisonOutputs(row, kb);
-  const DispatchOutcome verifyDisp = dispatchOnce(queue, pso, row, kb, gX, gY, gZ, bX, bY, bZ);
+  const DispatchOutcome verifyDisp = dispatchOnce(queue, pso, row, kb, scalars, grid);
   peakMiB = std::max(peakMiB, samplePhysFootprint().curMiB);
   if (!verifyDisp.ok) {
     res.status = RunStatus::RuntimeFail;
@@ -1368,15 +1932,11 @@ KernelResult executeVariant(
   res.nanInfCount = om.nanInfCount;
   res.verifiedElems = om.verifiedElems;
   res.status = om.passed ? RunStatus::Pass : RunStatus::Fail;
-  res.note = extraNote;
-  if (!om.note.empty()) {
-    if (!res.note.empty()) res.note += ";";
-    res.note += om.note;
-  }
+  res.note = om.note;
 
   // Watchdog-safe warmup + timed runs (each in its own MTLCommandBuffer).
   for (int w = 0; w < warmups; ++w) {
-    const DispatchOutcome d = dispatchOnce(queue, pso, row, kb, gX, gY, gZ, bX, bY, bZ);
+    const DispatchOutcome d = dispatchOnce(queue, pso, row, kb, scalars, grid);
     if (!d.ok) {
       res.status = RunStatus::RuntimeFail;
       res.note = "warmup_" + std::to_string(w) + ":" + d.errMsg;
@@ -1389,7 +1949,7 @@ KernelResult executeVariant(
   std::vector<double> gpuTimesMs;
   gpuTimesMs.reserve(static_cast<size_t>(std::max(1, runs)));
   for (int r = 0; r < runs; ++r) {
-    const DispatchOutcome d = dispatchOnce(queue, pso, row, kb, gX, gY, gZ, bX, bY, bZ);
+    const DispatchOutcome d = dispatchOnce(queue, pso, row, kb, scalars, grid);
     if (!d.ok) {
       res.status = RunStatus::RuntimeFail;
       res.note = "run_" + std::to_string(r) + ":" + d.errMsg;
@@ -1406,7 +1966,6 @@ KernelResult executeVariant(
   computeThroughput(res);
   res.peakPhysMiB = peakMiB;
   res.deltaPhysMiB = std::max(0.0, peakMiB - beforeMiB);
-  (void)dev;
   return res;
 }
 
@@ -1432,21 +1991,12 @@ void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
     double localPeakMiB = before.curMiB;
     globalPeakMiB = std::max(globalPeakMiB, before.lifetimePeakMiB);
 
-    auto makeFail = [&](RunStatus st, double compileMs, const std::string &msg) {
-      KernelResult res;
-      res.label = label;
-      res.name = row.name;
-      res.variant = "spec";
-      res.kind = row.kind;
-      res.inTy = row.inTy;
-      res.outTy = row.outTy;
-      res.M = row.M; res.N = row.N; res.K = row.K;
-      res.gridX = row.gridX; res.gridY = row.gridY; res.gridZ = row.gridZ;
-      res.blockX = row.blockX; res.blockY = row.blockY; res.blockZ = row.blockZ;
-      res.sharedBytes = row.sharedBytes;
-      res.usesMma = row.usesMma;
-      res.usesWarp = row.usesWarp;
-      res.tileM = row.tileM; res.tileN = row.tileN; res.tileK = row.tileK;
+    auto makeFail = [&](RunStatus st, double compileMs, const std::string &msg,
+                        bool zeroSubmittedGrid = false) {
+      KernelResult res = makeBaseResult(row, label);
+      if (zeroSubmittedGrid) {
+        res.gridX = 0; res.gridY = 0; res.gridZ = 0;
+      }
       res.status = st;
       res.compileMs = compileMs;
       const PhysMemSample now = samplePhysFootprint();
@@ -1519,48 +2069,65 @@ void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
       return;
     }
 
-    KernelBuffers kb = allocateAndPopulate(dev, row);
-    localPeakMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
-    if (!kb.errMsg.empty()) {
-      allResults.push_back(makeFail(RunStatus::RuntimeFail, compileMs, kb.errMsg));
-      return;
-    }
-
     // Guard against shaders expecting buffer slots beyond the manifest contract.
+    const uint64_t expectedMaxSlot = kindInfo(row.kind).expectedMaxSlot;
     if (refl) {
       for (id<MTLBinding> b in refl.bindings) {
-        if (b.type == MTLBindingTypeBuffer && b.used && b.index > kb.expectedMaxSlot) {
+        if (b.type == MTLBindingTypeBuffer && b.used && b.index > expectedMaxSlot) {
           allResults.push_back(makeFail(
               RunStatus::RuntimeFail, compileMs,
               "unexpected_buffer_slot(" + std::to_string(static_cast<uint64_t>(b.index)) +
-              ">max_" + std::to_string(kb.expectedMaxSlot) + ")"));
+              ">max_" + std::to_string(expectedMaxSlot) + ")"));
           return;
         }
       }
     }
 
-    // 1. Always execute & verify at the exact manifest `spec` launch geometry.
-    KernelResult specRes = executeVariant(
-        dev, queue, pso, row, kb, label, row.name, "spec",
-        row.gridX, row.gridY, row.gridZ, row.blockX, row.blockY, row.blockZ,
-        compileMs, warmups, runs, before.curMiB, localPeakMiB, "");
-    globalPeakMiB = std::max({globalPeakMiB, localPeakMiB, samplePhysFootprint().lifetimePeakMiB});
-    allResults.push_back(std::move(specRes));
+    // Evaluate production launch geometry strictly from manifest launch rules
+    // and declared runtime integer parameters — zero geometry overrides.
+    const ScalarBindings scalars = buildRuntimeIntParams(row);
+    const LaunchEval launch = evalLaunchGrid(
+        row.launchRules, row.blockX, row.blockY, row.blockZ, scalars);
 
-    // 2. For warp-reduce kernels (`softmax`, `vocab_online`) whose spec gridX < M,
-    //    also run a 1-TG/row diagnostic entry so full-GPU bandwidth is measured
-    //    alongside the exact spec launch (exposing GpuCommon.idr:675).
-    if (row.usesWarp &&
-        (row.kind == KernelKind::Softmax || row.kind == KernelKind::VocabOnline) &&
-        row.gridX < row.M) {
-      KernelResult diagRes = executeVariant(
-          dev, queue, pso, row, kb, label, row.name + "__1tg_per_row", "1tg_per_row",
-          row.M, 1u, 1u, row.blockX, row.blockY, row.blockZ,
-          compileMs, warmups, runs, before.curMiB, localPeakMiB,
-          "diag:1tg_per_row(GpuCommon:675)");
-      globalPeakMiB = std::max({globalPeakMiB, localPeakMiB, samplePhysFootprint().lifetimePeakMiB});
-      allResults.push_back(std::move(diagRes));
-    }
+    std::visit(
+        Overloaded{
+            [&](const LaunchError &err) {
+              const std::string msg = err.detail.empty()
+                  ? std::string(launchErrorName(err.kind))
+                  : (std::string(launchErrorName(err.kind)) + ":" + err.detail);
+              allResults.push_back(makeFail(RunStatus::RuntimeFail, compileMs, msg, true));
+            },
+            [&](const EmptyNoOp &noop) {
+              KernelResult res = makeBaseResult(row, label);
+              res.gridX = 0; res.gridY = 0; res.gridZ = 0;
+              res.blockX = noop.bX; res.blockY = noop.bY; res.blockZ = noop.bZ;
+              res.compileMs = compileMs;
+              res.status = RunStatus::Pass;
+              res.p50Ms = 0.0;
+              res.p95Ms = 0.0;
+              res.note = "empty_noop";
+              const PhysMemSample now = samplePhysFootprint();
+              localPeakMiB = std::max(localPeakMiB, now.curMiB);
+              globalPeakMiB = std::max({globalPeakMiB, localPeakMiB, now.lifetimePeakMiB});
+              res.peakPhysMiB = localPeakMiB;
+              res.deltaPhysMiB = std::max(0.0, localPeakMiB - before.curMiB);
+              allResults.push_back(std::move(res));
+            },
+            [&](const ValidGrid &grid) {
+              KernelBuffers kb = allocateAndPopulate(dev, row);
+              localPeakMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
+              if (!kb.errMsg.empty()) {
+                allResults.push_back(makeFail(RunStatus::RuntimeFail, compileMs, kb.errMsg));
+                return;
+              }
+              KernelResult res = executeKernel(
+                  queue, pso, row, kb, scalars, label, grid,
+                  compileMs, warmups, runs, before.curMiB, localPeakMiB);
+              globalPeakMiB = std::max({globalPeakMiB, localPeakMiB, samplePhysFootprint().lifetimePeakMiB});
+              allResults.push_back(std::move(res));
+            },
+        },
+        launch);
   }
 }
 
@@ -1575,14 +2142,16 @@ void writeTsv(const std::filesystem::path &path, const std::vector<KernelResult>
     std::exit(2);
   }
   ofs << "label\tname\tvariant\tkind\tin_ty\tout_ty\tM\tN\tK\t"
+         "launch_mode\tlaunch_rule\t"
          "gridX\tgridY\tgridZ\tblockX\tblockY\tblockZ\tsharedBytes\t"
          "usesMma\tusesWarp\ttileM\ttileN\ttileK\tstatus\tcompile_ms\t"
          "p50_ms\tp95_ms\ttflops\tgbps\tmax_abs_err\trel_l2_err\tnan_inf\t"
          "verified_elems\tpeak_phys_mib\tdelta_phys_mib\tnote\n";
   for (const auto &r : results) {
-    ofs << r.label << '\t' << r.name << '\t' << r.variant << '\t'
+    ofs << r.label << '\t' << r.name << "\tspec\t"
         << kindName(r.kind) << '\t' << dtypeInfo(r.inTy).name << '\t' << dtypeInfo(r.outTy).name << '\t'
         << r.M << '\t' << r.N << '\t' << r.K << '\t'
+        << launchModeName(r.launchMode) << '\t' << r.launchRule << '\t'
         << r.gridX << '\t' << r.gridY << '\t' << r.gridZ << '\t'
         << r.blockX << '\t' << r.blockY << '\t' << r.blockZ << '\t'
         << r.sharedBytes << '\t' << (r.usesMma ? 1 : 0) << '\t' << (r.usesWarp ? 1 : 0) << '\t'
@@ -1612,6 +2181,7 @@ void printTable(const std::string &label, const std::string &gpuName,
             << std::setw(20) << "kind"
             << std::setw(12) << "types"
             << std::setw(18) << "MxNxK"
+            << std::setw(15) << "mode"
             << std::setw(15) << "grid/blk"
             << std::setw(13) << "status"
             << std::right
@@ -1623,7 +2193,7 @@ void printTable(const std::string &label, const std::string &gpuName,
             << std::setw(7)  << "nan"
             << std::setw(9)  << "peakMiB"
             << "\n";
-  std::cout << std::string(195, '-') << "\n";
+  std::cout << std::string(210, '-') << "\n";
 
   int nPass = 0, nFail = 0, nCompFail = 0, nRtFail = 0, nEmitOnly = 0;
   for (const auto &r : results) {
@@ -1655,6 +2225,7 @@ void printTable(const std::string &label, const std::string &gpuName,
               << std::setw(20) << kindName(r.kind)
               << std::setw(12) << types
               << std::setw(18) << shape
+              << std::setw(15) << launchModeName(r.launchMode)
               << std::setw(15) << geom
               << std::setw(13) << statusName(r.status)
               << std::right;
@@ -1683,7 +2254,7 @@ void printTable(const std::string &label, const std::string &gpuName,
 
   const PhysMemSample finalMem = samplePhysFootprint();
   const double peak = std::max({globalPeakMiB, finalMem.lifetimePeakMiB, finalMem.curMiB});
-  std::cout << std::string(195, '-') << "\n";
+  std::cout << std::string(210, '-') << "\n";
   std::cout << "Summary [" << label << "]: PASS=" << nPass << " FAIL=" << nFail
             << " COMPILE_FAIL=" << nCompFail << " RUNTIME_FAIL=" << nRtFail
             << " EMIT_ONLY=" << nEmitOnly
@@ -1726,6 +2297,8 @@ int main(int argc, char **argv) {
     std::cerr << "runner: invalid --warmups/--runs\n";
     return 2;
   }
+
+  verifyLaunchBoundaryContract();
 
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   if (!dev) {

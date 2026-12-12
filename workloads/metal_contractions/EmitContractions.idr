@@ -12,6 +12,7 @@ import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.String
+import Data.Vect
 import System
 import System.Directory
 import System.File
@@ -175,6 +176,15 @@ denseNeedsWiden PrecF16     = False
 
 data ContractionMode = ModeMmaContract | ModeExactOrder
 
+||| Floating-point reduction ordering contract on `OpReduce`:
+||| - `OrderReassoc`: sets `nfReduceReassoc` (authorizes cross-lane/online reordering).
+||| - `OrderStrictFmaOnly`: sets `nfFpContract` only (FMA allowed; reduction order strictly preserved).
+data ReduceOrder = OrderReassoc | OrderStrictFmaOnly
+
+reduceOrderFlags : ReduceOrder -> Bits16
+reduceOrderFlags OrderReassoc       = nfGpuKernel .|. nfReduceReassoc
+reduceOrderFlags OrderStrictFmaOnly = nfGpuKernel .|. nfFpContract
+
 data EmitProfile = EmitM2Live | EmitM6Smoke | EmitM4CoopSmoke
 
 profileTarget : EmitProfile -> HwTarget
@@ -193,7 +203,10 @@ data ManifestKind
   | KindGeGlu
   | KindGateUpGeGluFused
   | KindSoftmax
+  | KindSoftmaxStrict
   | KindVocabOnline
+  | KindRowSum
+  | KindRowSumStrict
   | KindEmitOnly
 
 manifestKindStr : ManifestKind -> String
@@ -202,15 +215,19 @@ manifestKindStr KindDenseExact       = "dense_exact"
 manifestKindStr KindGeGlu            = "geglu"
 manifestKindStr KindGateUpGeGluFused = "gateup_geglu_fused"
 manifestKindStr KindSoftmax          = "softmax"
+manifestKindStr KindSoftmaxStrict    = "softmax_strict"
 manifestKindStr KindVocabOnline      = "vocab_online"
+manifestKindStr KindRowSum           = "row_sum"
+manifestKindStr KindRowSumStrict     = "row_sum_strict"
 manifestKindStr KindEmitOnly         = "emit_only"
 
 data WorkloadBody : Type where
   WDense            : (rows : Nat) -> (cols : Nat) -> (inner : Nat) -> DensePrec -> ContractionMode -> EmitProfile -> WorkloadBody
   WGeGlu            : (rows : Nat) -> (halfCols : Nat) -> WorkloadBody
   WGateUpGeGluFused : (rows : Nat) -> (halfCols : Nat) -> (inner : Nat) -> WorkloadBody
-  WSoftmax          : (rows : Nat) -> (cols : Nat) -> WorkloadBody
+  WSoftmax          : (rows : Nat) -> (cols : Nat) -> ReduceOrder -> WorkloadBody
   WVocabOnline      : (rows : Nat) -> (cols : Nat) -> WorkloadBody
+  WRowSum           : (rows : Nat) -> (cols : Nat) -> ReduceOrder -> WorkloadBody
 
 record WorkloadSpec where
   constructor MkWorkloadSpec
@@ -223,8 +240,11 @@ workloadManifestKind (WDense _ _ _ _ ModeExactOrder  EmitM2Live) = KindDenseExac
 workloadManifestKind (WDense _ _ _ _ _               _)          = KindEmitOnly
 workloadManifestKind (WGeGlu _ _)                                = KindGeGlu
 workloadManifestKind (WGateUpGeGluFused _ _ _)                   = KindGateUpGeGluFused
-workloadManifestKind (WSoftmax _ _)                              = KindSoftmax
+workloadManifestKind (WSoftmax _ _ OrderReassoc)                 = KindSoftmax
+workloadManifestKind (WSoftmax _ _ OrderStrictFmaOnly)           = KindSoftmaxStrict
 workloadManifestKind (WVocabOnline _ _)                          = KindVocabOnline
+workloadManifestKind (WRowSum _ _ OrderReassoc)                  = KindRowSum
+workloadManifestKind (WRowSum _ _ OrderStrictFmaOnly)            = KindRowSumStrict
 
 workloadProfile : WorkloadBody -> EmitProfile
 workloadProfile (WDense _ _ _ _ _ prof) = prof
@@ -235,20 +255,49 @@ workloadDTypes (WDense _ _ _ prec _ _) = (denseInDType prec, denseOutDType prec)
 workloadDTypes _                       = (DtF32, DtF32)
 
 workloadDims : WorkloadBody -> (Nat, Nat, Nat)
-workloadDims (WDense m n k _ _ _)         = (m, n, k)
-workloadDims (WGeGlu m n)                 = (m, n, 0)
-workloadDims (WGateUpGeGluFused m n k)    = (m, n, k)
-workloadDims (WSoftmax m n)               = (m, n, 0)
-workloadDims (WVocabOnline m n)           = (m, n, 0)
+workloadDims (WDense m n k _ _ _)      = (m, n, k)
+workloadDims (WGeGlu m n)              = (m, n, 0)
+workloadDims (WGateUpGeGluFused m n k) = (m, n, k)
+workloadDims (WSoftmax m n _)          = (m, n, 0)
+workloadDims (WVocabOnline m n)        = (m, n, 0)
+workloadDims (WRowSum m n _)           = (m, n, 0)
 
-workloadExpectsMma : WorkloadBody -> Bool
-workloadExpectsMma (WDense _ _ _ _ ModeMmaContract _) = True
-workloadExpectsMma _                                  = False
+||| Closed expected launch contract coupling `usesMma`, `usesWarp`, and `launchMode`.
+||| Contradictory combinations (such as MMA with `group_per_row` or warp reduction with
+||| `element_1d`) are unrepresentable by construction.
+data ExpectedLaunch
+  = ExpectTiledMma
+  | ExpectGroupPerRow
+  | ExpectWarpPerRow
+  | ExpectElement1D
+  | ExpectElement2D
 
-workloadExpectsWarp : WorkloadBody -> Bool
-workloadExpectsWarp (WSoftmax _ _)     = True
-workloadExpectsWarp (WVocabOnline _ _) = True
-workloadExpectsWarp _                  = False
+expectedLaunchMode : ExpectedLaunch -> String
+expectedLaunchMode ExpectTiledMma    = "tiled_mma"
+expectedLaunchMode ExpectGroupPerRow = "group_per_row"
+expectedLaunchMode ExpectWarpPerRow  = "warp_per_row"
+expectedLaunchMode ExpectElement1D   = "element_1d"
+expectedLaunchMode ExpectElement2D   = "element_2d"
+
+expectedUsesMma : ExpectedLaunch -> Bool
+expectedUsesMma ExpectTiledMma = True
+expectedUsesMma _              = False
+
+expectedUsesWarp : ExpectedLaunch -> Bool
+expectedUsesWarp ExpectGroupPerRow = True
+expectedUsesWarp ExpectWarpPerRow  = True
+expectedUsesWarp _                 = False
+
+workloadExpectedLaunch : WorkloadBody -> ExpectedLaunch
+workloadExpectedLaunch (WDense _ _ _ _ ModeMmaContract _) = ExpectTiledMma
+workloadExpectedLaunch (WDense _ _ _ _ ModeExactOrder  _) = ExpectElement2D
+workloadExpectedLaunch (WGeGlu _ _)                       = ExpectElement2D
+workloadExpectedLaunch (WGateUpGeGluFused _ _ _)          = ExpectElement2D
+workloadExpectedLaunch (WSoftmax _ _ OrderReassoc)        = ExpectGroupPerRow
+workloadExpectedLaunch (WSoftmax _ _ OrderStrictFmaOnly)  = ExpectElement1D
+workloadExpectedLaunch (WVocabOnline _ _)                 = ExpectGroupPerRow
+workloadExpectedLaunch (WRowSum _ _ OrderReassoc)         = ExpectWarpPerRow
+workloadExpectedLaunch (WRowSum _ _ OrderStrictFmaOnly)   = ExpectElement1D
 
 -- 3. Closed 45-Op UOp Graph Builders
 
@@ -418,11 +467,13 @@ mkGateUpGeGluFusedFn nm rows halfCols inner =
 
 ||| Row-wise Softmax `(pX, pO, pR, pC)`.
 ||| Uses `-INFINITY` seed for `AcMax` and `AxisLoop` for the writeback range so
-||| launch depth stays 1 and `extractGpuKernelFromFn` enables warp online norm.
-mkSoftmaxFn : String -> FnGraph
-mkSoftmaxFn nm =
+||| launch depth stays 1; `OrderReassoc` enables parallel online threadgroup
+||| reduction (`group_per_row`), while `OrderStrictFmaOnly` preserves strict
+||| sequential reduction order (`element_1d`).
+mkSoftmaxFn : String -> ReduceOrder -> FnGraph
+mkSoftmaxFn nm ord =
   let fArr  = TLArray 1 TF32
-      redFl = nfGpuKernel .|. nfFpContract
+      redFl = reduceOrderFlags ord
   in buildFnGraph nm [(fArr, Borrow), (fArr, Unique), (i64T, Borrow), (i64T, Borrow)] TUnit $ do
        pX     <- emitParam 0 Borrow fArr 0
        pO     <- emitParam 1 Unique fArr 0
@@ -464,10 +515,12 @@ mkSoftmaxFn nm =
 
 ||| Row-wise online vocabulary reduction `(pX, pLse, pEnt, pMax, pR, pC)` computing
 ||| log-sum-exp, Form-B non-negative shifted Shannon entropy, and row maximum.
-mkVocabOnlineFn : String -> FnGraph
-mkVocabOnlineFn nm =
+||| `OrderReassoc` enables 1-pass cooperative threadgroup reduction (`group_per_row`);
+||| `OrderStrictFmaOnly` preserves strict sequential reduction order (`element_1d`).
+mkVocabOnlineFn : String -> ReduceOrder -> FnGraph
+mkVocabOnlineFn nm ord =
   let fArr  = TLArray 1 TF32
-      redFl = nfGpuKernel .|. nfFpContract
+      redFl = reduceOrderFlags ord
   in buildFnGraph nm
        [ (fArr, Borrow), (fArr, Unique), (fArr, Unique), (fArr, Unique)
        , (i64T, Borrow), (i64T, Borrow) ] TUnit $ do
@@ -518,13 +571,42 @@ mkVocabOnlineFn nm =
             , MkRegionNode 3 (Just 1) RgnReduceBody [c2]                           [ld2]                                 r3t
             , MkRegionNode 4 (Just 1) RgnReduceBody [c3]                           [ld3]                                 r4t ]
 
+||| Row-wise single summation `(pX, pO, pR, pC)` computing `O[row] = sum_c X[row * C + c]`.
+||| `OrderReassoc` lowers to cooperative 1-warp-per-row (`warp_per_row`);
+||| `OrderStrictFmaOnly` refuses warp reordering and stays sequential per row (`element_1d`).
+mkRowSumFn : String -> ReduceOrder -> FnGraph
+mkRowSumFn nm ord =
+  let fArr  = TLArray 1 TF32
+      redFl = reduceOrderFlags ord
+  in buildFnGraph nm [(fArr, Borrow), (fArr, Unique), (i64T, Borrow), (i64T, Borrow)] TUnit $ do
+       pX   <- emitParam 0 Borrow fArr 0
+       pO   <- emitParam 1 Unique fArr 0
+       pR   <- emitParam 2 Borrow i64T 0
+       pC   <- emitParam 3 Borrow i64T 0
+       pRow <- emitParam 0 Borrow i64T 1
+       rOff <- emitAlu AluMul i64T 1 [pRow, pC]
+       z0   <- emitZero TF32 1
+       c1   <- emitParam 0 Borrow i64T 2
+       ix1  <- emitAlu AluAdd i64T 2 [rOff, c1]
+       ld1  <- emitLoad TF32 2 pX ix1
+       r2t  <- emitReturn 2 ld1
+       rSum <- emitReduce redFl AcAdd TF32 1 pC z0 2
+       stO  <- emitStore 1 pO pRow rSum
+       r1t  <- emitUnitRet 1
+       rnR  <- emitRange nfGpuKernel AxisGlobal 0 pR 1
+       r0t  <- emitUnitRet 0
+       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pO, pR, pC] [rnR]       r0t
+            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow]           [rSum, stO] r1t
+            , MkRegionNode 2 (Just 1) RgnReduceBody [c1]             [ld1]       r2t ]
+
 buildWorkloadGraph : WorkloadSpec -> FnGraph
 buildWorkloadGraph w = case w.body of
-  WDense m n k prec mode _   => mkDenseFn w.name m n k prec mode
-  WGeGlu m halfN             => mkGeGluFn w.name m halfN
-  WGateUpGeGluFused m n k    => mkGateUpGeGluFusedFn w.name m n k
-  WSoftmax _ _               => mkSoftmaxFn w.name
-  WVocabOnline _ _           => mkVocabOnlineFn w.name
+  WDense m n k prec mode _ => mkDenseFn w.name m n k prec mode
+  WGeGlu m halfN           => mkGeGluFn w.name m halfN
+  WGateUpGeGluFused m n k  => mkGateUpGeGluFusedFn w.name m n k
+  WSoftmax _ _ ord         => mkSoftmaxFn w.name ord
+  WVocabOnline _ _         => mkVocabOnlineFn w.name OrderReassoc
+  WRowSum _ _ ord          => mkRowSumFn w.name ord
 
 -- 4. Complete Workload Catalog (Shapes Strictly in M x N x K Order)
 
@@ -559,9 +641,24 @@ allWorkloads =
   , MkWorkloadSpec "vocab_lmhead_256x262144x2816_f32"      (WDense 256 262144 2816 PrecF32     ModeMmaContract EmitM2Live)
   , MkWorkloadSpec "vocab_lmhead_256x262144x2816_f16_f32"  (WDense 256 262144 2816 PrecF16F32  ModeMmaContract EmitM2Live)
   , MkWorkloadSpec "vocab_lmhead_256x262144x2816_bf16_f32" (WDense 256 262144 2816 PrecBF16F32 ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "vocab_softmax_256x262144_f32"          (WSoftmax 256 262144)
+  , MkWorkloadSpec "vocab_softmax_256x262144_f32"          (WSoftmax 256 262144 OrderReassoc)
+  , MkWorkloadSpec "softmax_1x262144_f32"                  (WSoftmax 1   262144 OrderReassoc)
+  , MkWorkloadSpec "softmax_17x1027_f32"                   (WSoftmax 17  1027   OrderReassoc)
+  , MkWorkloadSpec "softmax_255x1027_f32"                  (WSoftmax 255 1027   OrderReassoc)
+  , MkWorkloadSpec "softmax_257x4099_f32"                  (WSoftmax 257 4099   OrderReassoc)
+  , MkWorkloadSpec "softmax_0x1027_f32"                    (WSoftmax 0   1027   OrderReassoc)
   , MkWorkloadSpec "vocab_online_lse_ent_256x262144_f32"   (WVocabOnline 256 262144)
-  , MkWorkloadSpec "vocab_online_lse_ent_odd_17x1027_f32"  (WVocabOnline 17 1027)
+  , MkWorkloadSpec "vocab_online_lse_ent_1x262144_f32"     (WVocabOnline 1   262144)
+  , MkWorkloadSpec "vocab_online_lse_ent_odd_17x1027_f32"  (WVocabOnline 17  1027)
+  , MkWorkloadSpec "vocab_online_lse_ent_255x1027_f32"     (WVocabOnline 255 1027)
+  , MkWorkloadSpec "vocab_online_lse_ent_257x4099_f32"     (WVocabOnline 257 4099)
+  , MkWorkloadSpec "vocab_online_lse_ent_0x1027_f32"       (WVocabOnline 0   1027)
+    -- Cooperative 1-warp-per-row reduction (nfReduceReassoc)
+  , MkWorkloadSpec "row_sum_warp_17x1027_f32"              (WRowSum 17  1027 OrderReassoc)
+  , MkWorkloadSpec "row_sum_warp_257x4099_f32"             (WRowSum 257 4099 OrderReassoc)
+    -- Strict reduction order preservation (nfFpContract only, without nfReduceReassoc)
+  , MkWorkloadSpec "row_sum_strict_fma_only_17x1027_f32"   (WRowSum  17 1027 OrderStrictFmaOnly)
+  , MkWorkloadSpec "softmax_strict_fma_only_17x1027_f32"   (WSoftmax 17 1027 OrderStrictFmaOnly)
     -- Target smoke-checks (emit_only)
   , MkWorkloadSpec "m6_dense_256x2816x2816_bf16_f32"       (WDense 256 2816 2816 PrecBF16F32 ModeMmaContract EmitM6Smoke)
   , MkWorkloadSpec "m4coop_dense_256x2816x2816_f16_f32"    (WDense 256 2816 2816 PrecF16F32  ModeMmaContract EmitM4CoopSmoke)
@@ -577,58 +674,118 @@ record EmittedWorkload where
   manifestRow : String
   diagNote    : Maybe String
 
+||| Boundary-checked launch summary returned by `verifyLaunchContract`.
+||| Downstream formatting and diagnostics consume these fields directly without re-parsing `spec.launch`.
+record VerifiedLaunch where
+  constructor MkVerifiedLaunch
+  vlMode       : String
+  vlGridXRule  : String
+  vlGridYRule  : String
+  vlGridZRule  : String
+  vlDescriptor : String
+
 boolBit : Bool -> String
 boolBit True  = "1"
 boolBit False = "0"
 
-contractionDiagnostic : FnGraph -> GpuKernelSpec -> Maybe String
-contractionDiagnostic fg spec =
+verifyLaunchContract : String -> ExpectedLaunch -> GpuKernelSpec -> Either String VerifiedLaunch
+verifyLaunchContract nm exp spec =
+  let expMma       = expectedUsesMma exp
+      expWarp      = expectedUsesWarp exp
+      expMode      = expectedLaunchMode exp
+      gotMode      = launchModeName spec.launch
+      (rx, ry, rz) = launchGridRules spec.launch
+      gxRule       = formatGridAxisRule rx
+      gyRule       = formatGridAxisRule ry
+      gzRule       = formatGridAxisRule rz
+      desc         = formatLaunchDescriptor spec.launch
+  in if spec.usesTensorMma /= expMma
+       then Left ("MMA mismatch for " ++ nm ++ ": expected usesMma="
+                  ++ boolBit expMma ++ ", got " ++ boolBit spec.usesTensorMma)
+     else if spec.usesWarpReduce /= expWarp
+       then Left ("warp-reduce mismatch for " ++ nm ++ ": expected usesWarp="
+                  ++ boolBit expWarp ++ ", got " ++ boolBit spec.usesWarpReduce)
+     else if gotMode /= expMode
+       then Left ("launchMode mismatch for " ++ nm ++ ": expected "
+                  ++ expMode ++ ", got " ++ gotMode ++ " (" ++ desc ++ ")")
+     else if gxRule == "unresolved" || gyRule == "unresolved" || gzRule == "unresolved"
+       then Left ("unresolved launch grid rule for " ++ nm ++ ": ("
+                  ++ gxRule ++ ", " ++ gyRule ++ ", " ++ gzRule ++ ")")
+     else Right (MkVerifiedLaunch gotMode gxRule gyRule gzRule desc)
+
+contractionDiagnostic : FnGraph -> GpuKernelSpec -> VerifiedLaunch -> Maybe String
+contractionDiagnostic fg spec vl =
   case spec.contraction of
     Just _  => Nothing
     Nothing =>
-      case extractContractionChecked fg of
-        Left rej => Just (fg.fnName ++ ": extractContractionChecked -> " ++ show rej)
-        Right d  =>
-          case checkDenseContraction fg d of
-            Left rej => Just (fg.fnName ++ ": checkDenseContraction -> " ++ show rej)
-            Right () =>
-              if d.fpMode == FpExactOrder
-                then Just (fg.fnName ++ ": contraction valid as FpExactOrder (MMA refused to preserve exact reduction order)")
-                else Just (fg.fnName ++ ": contraction schedule rejected by target")
+      let reason = case extractContractionChecked fg of
+                     Left rej => "extractContractionChecked -> " ++ show rej
+                     Right d  =>
+                       case checkDenseContraction fg d of
+                         Left rej => "checkDenseContraction -> " ++ show rej
+                         Right () =>
+                           if d.fpMode == FpExactOrder
+                             then "contraction valid as FpExactOrder (MMA refused to preserve exact reduction order)"
+                             else "contraction schedule rejected by target"
+      in Just (fg.fnName ++ " [" ++ vl.vlDescriptor ++ "]: " ++ reason)
 
-formatManifestRow : WorkloadSpec -> GpuKernelSpec -> String -> String
-formatManifestRow w spec metalFile =
+record ManifestCtx where
+  constructor MkManifestCtx
+  mcWorkload  : WorkloadSpec
+  mcSpec      : GpuKernelSpec
+  mcLaunch    : VerifiedLaunch
+  mcInDt      : ElemDType
+  mcOutDt     : ElemDType
+  mcM         : Nat
+  mcN         : Nat
+  mcK         : Nat
+  mcTileM     : Nat
+  mcTileN     : Nat
+  mcTileK     : Nat
+  mcMetalFile : String
+
+||| Single-source 24-column manifest schema: `(columnName, cellExtractor)`.
+||| Header and data rows derive from this `Vect 24`, so column count or order drift is unrepresentable.
+manifestColumns : Vect 24 (String, ManifestCtx -> String)
+manifestColumns =
+  [ ("name",        \c => c.mcWorkload.name)
+  , ("kind",        \c => manifestKindStr (workloadManifestKind c.mcWorkload.body))
+  , ("in_ty",       \c => elemDTypeName c.mcInDt)
+  , ("out_ty",      \c => elemDTypeName c.mcOutDt)
+  , ("M",           \c => show c.mcM)
+  , ("N",           \c => show c.mcN)
+  , ("K",           \c => show c.mcK)
+  , ("launchMode",  \c => c.mcLaunch.vlMode)
+  , ("gridXRule",   \c => c.mcLaunch.vlGridXRule)
+  , ("gridYRule",   \c => c.mcLaunch.vlGridYRule)
+  , ("gridZRule",   \c => c.mcLaunch.vlGridZRule)
+  , ("gridX",       \c => show c.mcSpec.gridX)
+  , ("gridY",       \c => show c.mcSpec.gridY)
+  , ("gridZ",       \c => show c.mcSpec.gridZ)
+  , ("blockX",      \c => show c.mcSpec.blockX)
+  , ("blockY",      \c => show c.mcSpec.blockY)
+  , ("blockZ",      \c => show c.mcSpec.blockZ)
+  , ("sharedBytes", \c => show c.mcSpec.sharedMemBytes)
+  , ("usesMma",     \c => boolBit c.mcSpec.usesTensorMma)
+  , ("usesWarp",    \c => boolBit c.mcSpec.usesWarpReduce)
+  , ("tileM",       \c => show c.mcTileM)
+  , ("tileN",       \c => show c.mcTileN)
+  , ("tileK",       \c => show c.mcTileK)
+  , ("metalFile",   \c => c.mcMetalFile)
+  ]
+
+manifestHeader : String
+manifestHeader = joinBy "\t" (toList (map (\(hdr, _) => hdr) manifestColumns))
+
+formatManifestRow : WorkloadSpec -> GpuKernelSpec -> VerifiedLaunch -> String -> String
+formatManifestRow w spec vl metalFile =
   let (inDt, outDt) = workloadDTypes w.body
       (m, n, k)     = workloadDims w.body
       (tm, tn, tk)  = case spec.contraction of
                         Just mm => (mm.tile.tileM, mm.tile.tileN, mm.tile.tileK)
                         Nothing => (0, 0, 0)
-  in joinBy "\t"
-       [ w.name
-       , manifestKindStr (workloadManifestKind w.body)
-       , elemDTypeName inDt
-       , elemDTypeName outDt
-       , show m
-       , show n
-       , show k
-       , show spec.gridX
-       , show spec.gridY
-       , show spec.gridZ
-       , show spec.blockX
-       , show spec.blockY
-       , show spec.blockZ
-       , show spec.sharedMemBytes
-       , boolBit spec.usesTensorMma
-       , boolBit spec.usesWarpReduce
-       , show tm
-       , show tn
-       , show tk
-       , metalFile
-       ]
-
-manifestHeader : String
-manifestHeader =
-  "name\tkind\tin_ty\tout_ty\tM\tN\tK\tgridX\tgridY\tgridZ\tblockX\tblockY\tblockZ\tsharedBytes\tusesMma\tusesWarp\ttileM\ttileN\ttileK\tmetalFile"
+      ctx           = MkManifestCtx w spec vl inDt outDt m n k tm tn tk metalFile
+  in joinBy "\t" (toList (map (\(_, cell) => cell ctx) manifestColumns))
 
 emitOneWorkload : WorkloadSpec -> Either String EmittedWorkload
 emitOneWorkload w = do
@@ -642,19 +799,10 @@ emitOneWorkload w = do
       case extractGpuKernelFromFn target fg of
         Nothing   => Left ("extractGpuKernelFromFn returned Nothing for " ++ w.name)
         Just spec => do
-          let expMma  = workloadExpectsMma w.body
-              expWarp = workloadExpectsWarp w.body
-          if spec.usesTensorMma /= expMma
-            then Left ("MMA mismatch for " ++ w.name ++ ": expected usesMma="
-                       ++ boolBit expMma ++ ", got " ++ boolBit spec.usesTensorMma)
-            else Right ()
-          if spec.usesWarpReduce /= expWarp
-            then Left ("warp-reduce mismatch for " ++ w.name ++ ": expected usesWarp="
-                       ++ boolBit expWarp ++ ", got " ++ boolBit spec.usesWarpReduce)
-            else Right ()
+          vl  <- verifyLaunchContract w.name (workloadExpectedLaunch w.body) spec
           res <- profileEmitter prof (MkUIRModule fg.fnName [] [fg]) [spec] target
-          let row  = formatManifestRow w spec file
-              diag = contractionDiagnostic fg spec
+          let row  = formatManifestRow w spec vl file
+              diag = contractionDiagnostic fg spec vl
           Right (MkEmittedWorkload w.name file res.mslSource row diag)
 
 emitAllWorkloads : List WorkloadSpec -> Either String (List EmittedWorkload)
