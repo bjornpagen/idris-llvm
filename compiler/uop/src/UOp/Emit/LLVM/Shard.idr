@@ -88,10 +88,18 @@ Show ShardRole where
 
 -- 2. Function Weight, Auto-Sharding Policy, and Root-Pinning Predicate
 
-||| Cost metric for LPT bin-packing: nodes + 4 * regions + 1.
+-- A delay owns two extra functions. The evaluator's body is already
+-- a region, but its return block and the five drop blocks are implicit.
+-- A force introduces cached, evaluation, recursive-force and join blocks.
 public export
 fnWeight : FnGraph -> Nat
-fnWeight fg = length fg.nodes + length fg.regions * 4 + 1
+fnWeight fg = foldl charge (1 + 4 * length fg.regions) fg.nodes
+  where
+    charge : Nat -> UOpNode -> Nat
+    charge w nd = case nd.instr of
+      InstMemoDelay _ _ => w + 1 + 2 + 6 * 4
+      InstMemoForce _ _ => w + 1 + 4 * 4
+      _ => S w
 
 ||| Default auto-sharding rule:
 ||| - `< 32` functions -> 1 CGU (zero sharding overhead on tiny modules)
