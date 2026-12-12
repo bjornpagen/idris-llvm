@@ -9,6 +9,7 @@ import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.Nat
+import Data.SortedMap as SM
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -158,7 +159,59 @@ public export
                        onlineRun (0, 0, 0) xs = (length xs, maxList 0 xs, sumGaps (maxList 0 xs) xs)
 onlineRescaleSound xs = onlineRunInv [] xs 0 ALNil
 
--- 2. Low-Level Flat Arena Graph Rewriting Helpers
+-- 2. Closed Axis-Tracking State, Explicit Application Errors, and Arena Helpers
+
+||| Closed tracking slot for one logical kernel axis across loop rewrites.
+||| Eliminates fragile `nthList k (listRanges fg)` re-indexing across swaps,
+||| tiles, and reduction splits by recording each axis's outer node and
+||| optional tiled/split inner node.
+public export
+data AxisSlot
+  = SlotRange  UOpId (Maybe UOpId)
+  | SlotReduce UOpId (Maybe UOpId)
+
+public export
+Eq AxisSlot where
+  SlotRange  o1 i1 == SlotRange  o2 i2 = o1 == o2 && i1 == i2
+  SlotReduce o1 i1 == SlotReduce o2 i2 = o1 == o2 && i1 == i2
+  _                == _                = False
+
+public export
+Show AxisSlot where
+  show (SlotRange  o Nothing)  = "SlotRange(" ++ show o ++ ")"
+  show (SlotRange  o (Just i)) = "SlotRange(" ++ show o ++ ", inner=" ++ show i ++ ")"
+  show (SlotReduce o Nothing)  = "SlotReduce(" ++ show o ++ ")"
+  show (SlotReduce o (Just i)) = "SlotReduce(" ++ show o ++ ", inner=" ++ show i ++ ")"
+
+public export
+AxisMap : Type
+AxisMap = SM.SortedMap Nat AxisSlot
+
+||| Explicit failure reason when a schedule step cannot act on a `FnGraph`.
+public export
+data ApplyErr
+  = ErrAxisNotFound Nat
+  | ErrDynamicExtent UOpId
+  | ErrTileFactorNoOp Nat Integer
+  | ErrNonNestedSwap Nat Nat
+  | ErrFusePairNotFound Nat
+
+public export
+Eq ApplyErr where
+  ErrAxisNotFound a1      == ErrAxisNotFound a2      = a1 == a2
+  ErrDynamicExtent u1     == ErrDynamicExtent u2     = u1 == u2
+  ErrTileFactorNoOp f1 e1 == ErrTileFactorNoOp f2 e2 = f1 == f2 && e1 == e2
+  ErrNonNestedSwap a1 b1  == ErrNonNestedSwap a2 b2  = a1 == a2 && b1 == b2
+  ErrFusePairNotFound i1  == ErrFusePairNotFound i2  = i1 == i2
+  _                       == _                       = False
+
+public export
+Show ApplyErr where
+  show (ErrAxisNotFound k)     = "axis " ++ show k ++ " not found in graph AxisMap"
+  show (ErrDynamicExtent u)    = "axis extent node %" ++ show u ++ " is dynamic (non-constant I64)"
+  show (ErrTileFactorNoOp f e) = "tile/split factor " ++ show f ++ " is a no-op for extent " ++ show e
+  show (ErrNonNestedSwap a b)  = "cannot swap non-nested axes (" ++ show a ++ ", " ++ show b ++ ")"
+  show (ErrFusePairNotFound i) = "fusible sibling pair #" ++ show i ++ " not found in graph"
 
 constI64Of : FnGraph -> UOpId -> Maybe Integer
 constI64Of fg u =
@@ -206,66 +259,129 @@ listRanges fg = filter (\n => n.op == OpRange) fg.nodes
 listReduces : FnGraph -> List UOpNode
 listReduces fg = filter (\n => n.op == OpReduce) fg.nodes
 
+topLevelRanges : FnGraph -> List UOpNode
+topLevelRanges fg =
+  case lookupRegion fg.root fg.regions of
+    Nothing => []
+    Just rootRn =>
+      mapMaybe (\u => case lookupNode u fg.nodes of
+                        Just nd => if nd.op == OpRange then Just nd else Nothing
+                        Nothing => Nothing) rootRn.stmts
+
+rangeNestIndex : FnGraph -> List UOpNode -> UOpNode -> Nat
+rangeNestIndex fg tops nd = go 0 tops
+  where
+    go : Nat -> List UOpNode -> Nat
+    go i [] = i
+    go i (t :: ts) =
+      if nd.nodeId == t.nodeId then i
+      else case t.instr of
+        InstRange _ bodyR =>
+          if isDescendantOfRgn fg nd.home bodyR then i else go (S i) ts
+        _ => go (S i) ts
+
+ltKey3 : (Nat, Nat, Nat) -> (Nat, Nat, Nat) -> Bool
+ltKey3 (a1, b1, c1) (a2, b2, c2) =
+  if a1 /= a2 then a1 < a2
+  else if b1 /= b2 then b1 < b2
+  else c1 < c2
+
+sortByKey3 : (a -> (Nat, Nat, Nat)) -> List a -> List a
+sortByKey3 key = foldr ins []
+  where
+    ins : a -> List a -> List a
+    ins x [] = [x]
+    ins x (y :: ys) =
+      if ltKey3 (key x) (key y) then x :: y :: ys else y :: ins x ys
+
+||| Initialize `AxisMap` once from `shape.axes` paired against primary-nest,
+||| depth-sorted `OpRange` nodes (`AxisSpatial`) and `OpReduce` nodes (`AxisReduction`).
+initAxisMap : KernelShape -> FnGraph -> AxisMap
+initAxisMap shape fg =
+  let tops    = topLevelRanges fg
+      keyOf   : UOpNode -> (Nat, Nat, Nat)
+      keyOf n = (rangeNestIndex fg tops n, rangeNestingDepth fg n.home, n.nodeId)
+      ranges  = sortByKey3 keyOf (listRanges fg)
+      reduces = sortByKey3 keyOf (listReduces fg)
+  in pairAxes 0 shape.axes ranges reduces SM.empty
+  where
+    pairAxes : Nat -> List AxisSpec -> List UOpNode -> List UOpNode -> AxisMap -> AxisMap
+    pairAxes _   []         _  _  am = am
+    pairAxes idx (ax :: xs) rs ks am =
+      case ax.role of
+        AxisSpatial =>
+          case rs of
+            (r :: rs') => pairAxes (S idx) xs rs' ks (SM.insert idx (SlotRange r.nodeId Nothing) am)
+            []         => pairAxes (S idx) xs []  ks am
+        AxisReduction =>
+          case ks of
+            (k :: ks') => pairAxes (S idx) xs rs ks' (SM.insert idx (SlotReduce k.nodeId Nothing) am)
+            []         => pairAxes (S idx) xs rs []  am
+
 -- 3. Individual Real UOp `FnGraph` Transformations (Zero New Opcodes!)
 
-||| Strip-mine `rngNd` (`OpRange`) by factor `f > 1` into outer + inner `OpRange`
+||| Strip-mine `rngId` (`OpRange`) by factor `f > 1` into outer + inner `OpRange`
 ||| with exact `origIdx = outer * f + inner` reconstruction (and clean `OpSwitch`
 ||| boundary predicate when `f` does not divide extent `E`).
-tileRangeNode : UOpId -> Nat -> AxisKind -> FnGraph -> FnGraph
-tileRangeNode rngId factor innerAx fg0 =
-  if factor <= 1 then fg0
-  else case lookupNode rngId fg0.nodes of
-    Nothing => fg0
+||| Returns `(innerRngId, fg')` so `AxisMap` records the new inner range directly.
+tileRangeNode : Nat -> UOpId -> Nat -> AxisKind -> FnGraph -> Either ApplyErr (UOpId, FnGraph)
+tileRangeNode axisIdx rngId factor innerAx fg0 =
+  case lookupNode rngId fg0.nodes of
+    Nothing => Left (ErrAxisNotFound axisIdx)
     Just rngNd =>
       case (rngNd.instr, rngNd.src) of
         (InstRange oldAx bodyR, [extId]) =>
-          case (constI64Of fg0 extId, lookupRegion bodyR fg0.regions) of
-            (Just eVal, Just bodyRn) =>
-              if eVal <= cast factor then fg0
-              else case bodyRn.params of
-                [pOld] =>
-                  let eNat : Nat = cast eVal
-                      outerExt = natCeilDiv eNat factor
-                      divides  = natMod eNat factor == 0
-                      homeR    = rngNd.home
-                      (outerExtId, fg1) = appendFreshNode 0 i64Ty homeR []
-                                            (InstConst (CBits W64 Signed (cast outerExt))) fg0
-                      outerR = nextRegionIdT fg1
-                      (pOuter, fg2) = appendFreshNode 0 i64Ty outerR [] (InstParam 0 Borrow) fg1
-                      (innerExtId, fg3) = appendFreshNode 0 i64Ty outerR []
-                                            (InstConst (CBits W64 Signed (cast factor))) fg2
-                      innerR = S outerR
-                      (pInner, fg4) = appendFreshNode 0 i64Ty innerR [] (InstParam 0 Borrow) fg3
-                      (fConst, fg5) = appendFreshNode 0 i64Ty innerR []
-                                        (InstConst (CBits W64 Signed (cast factor))) fg4
-                      (mulId, fg6) = appendFreshNode 0 i64Ty innerR [pOuter, fConst] (InstAlu AluMul) fg5
-                      (origIdx, fg7) = appendFreshNode 0 i64Ty innerR [mulId, pInner] (InstAlu AluAdd) fg6
-                      (innerRngId, fg8) = appendFreshNode rngNd.flags TUnit outerR [innerExtId]
-                                            (InstRange innerAx innerR) fg7
-                      (outerRet, fg9) = emitUnitReturn outerR fg8
-                      outerRn = MkRegionNode outerR (Just homeR) RgnRangeBody [pOuter] [innerRngId] outerRet
-                      rngUpdated = { src := [outerExtId], instr := InstRange oldAx outerR } rngNd
-                      fg10 = updateNodeT rngUpdated fg9
-                  in if divides
-                       then
-                         let fg11 = rehomeRegionNodes bodyR innerR [pOld] [(pOld, origIdx)] fg10
-                             innerRn = MkRegionNode innerR (Just outerR) RgnRangeBody [pInner] bodyRn.stmts bodyRn.term
-                         in { regions := fg11.regions ++ [outerRn, innerRn] } fg11
-                       else
-                         let thenR = S innerR
-                             elseR = S thenR
-                             (cmpId, fg11) = appendFreshNode 0 TBool innerR [origIdx, extId] (InstAlu AluSLt) fg10
-                             (elseRet, fg12) = emitUnitReturn elseR fg11
-                             (swId, fg13) = appendFreshNode 0 TUnit innerR [cmpId]
-                                              (InstSwitch [(1, thenR)] elseR) fg12
-                             fg14 = rehomeRegionNodes bodyR thenR [pOld] [(pOld, origIdx)] fg13
-                             innerRn = MkRegionNode innerR (Just outerR) RgnRangeBody [pInner] [] swId
-                             thenRn  = MkRegionNode thenR  (Just innerR) RgnSwitchArm [] bodyRn.stmts bodyRn.term
-                             elseRn  = MkRegionNode elseR  (Just innerR) RgnSwitchArm [] [] elseRet
-                         in { regions := fg14.regions ++ [outerRn, innerRn, thenRn, elseRn] } fg14
-                _ => fg0
-            _ => fg0
-        _ => fg0
+          case constI64Of fg0 extId of
+            Nothing => Left (ErrDynamicExtent extId)
+            Just eVal =>
+              if factor <= 1 || eVal <= cast factor
+                then Left (ErrTileFactorNoOp factor eVal)
+                else case lookupRegion bodyR fg0.regions of
+                  Nothing => Left (ErrAxisNotFound axisIdx)
+                  Just bodyRn =>
+                    case bodyRn.params of
+                      [pOld] =>
+                        let eNat : Nat = cast eVal
+                            outerExt = natCeilDiv eNat factor
+                            divides  = natMod eNat factor == 0
+                            homeR    = rngNd.home
+                            (outerExtId, fg1) = appendFreshNode 0 i64Ty homeR []
+                                                  (InstConst (CBits W64 Signed (cast outerExt))) fg0
+                            outerR = nextRegionIdT fg1
+                            (pOuter, fg2) = appendFreshNode 0 i64Ty outerR [] (InstParam 0 Borrow) fg1
+                            (innerExtId, fg3) = appendFreshNode 0 i64Ty outerR []
+                                                  (InstConst (CBits W64 Signed (cast factor))) fg2
+                            innerR = S outerR
+                            (pInner, fg4) = appendFreshNode 0 i64Ty innerR [] (InstParam 0 Borrow) fg3
+                            (fConst, fg5) = appendFreshNode 0 i64Ty innerR []
+                                              (InstConst (CBits W64 Signed (cast factor))) fg4
+                            (mulId, fg6) = appendFreshNode 0 i64Ty innerR [pOuter, fConst] (InstAlu AluMul) fg5
+                            (origIdx, fg7) = appendFreshNode 0 i64Ty innerR [mulId, pInner] (InstAlu AluAdd) fg6
+                            (innerRngId, fg8) = appendFreshNode rngNd.flags TUnit outerR [innerExtId]
+                                                  (InstRange innerAx innerR) fg7
+                            (outerRet, fg9) = emitUnitReturn outerR fg8
+                            outerRn = MkRegionNode outerR (Just homeR) RgnRangeBody [pOuter] [innerRngId] outerRet
+                            rngUpdated = { src := [outerExtId], instr := InstRange oldAx outerR } rngNd
+                            fg10 = updateNodeT rngUpdated fg9
+                        in if divides
+                             then
+                               let fg11 = rehomeRegionNodes bodyR innerR [pOld] [(pOld, origIdx)] fg10
+                                   innerRn = MkRegionNode innerR (Just outerR) RgnRangeBody [pInner] bodyRn.stmts bodyRn.term
+                               in Right (innerRngId, { regions := fg11.regions ++ [outerRn, innerRn] } fg11)
+                             else
+                               let thenR = S innerR
+                                   elseR = S thenR
+                                   (cmpId, fg11) = appendFreshNode 0 TBool innerR [origIdx, extId] (InstAlu AluSLt) fg10
+                                   (elseRet, fg12) = emitUnitReturn elseR fg11
+                                   (swId, fg13) = appendFreshNode 0 TUnit innerR [cmpId]
+                                                    (InstSwitch [(1, thenR)] elseR) fg12
+                                   fg14 = rehomeRegionNodes bodyR thenR [pOld] [(pOld, origIdx)] fg13
+                                   innerRn = MkRegionNode innerR (Just outerR) RgnRangeBody [pInner] [] swId
+                                   thenRn  = MkRegionNode thenR  (Just innerR) RgnSwitchArm [] bodyRn.stmts bodyRn.term
+                                   elseRn  = MkRegionNode elseR  (Just innerR) RgnSwitchArm [] [] elseRet
+                               in Right (innerRngId, { regions := fg14.regions ++ [outerRn, innerRn, thenRn, elseRn] } fg14)
+                      _ => Left (ErrAxisNotFound axisIdx)
+        _ => Left (ErrAxisNotFound axisIdx)
 
 emitZeroConstFor : Ty -> RegionId -> FnGraph -> (UOpId, FnGraph)
 emitZeroConstFor TF64 r fg = appendFreshNode 0 TF64 r [] (InstConst (CF64 f64PosZeroBits)) fg
@@ -293,118 +409,165 @@ emitAcIdentity _     _  origInit _ fg = (origInit, fg)
 
 ||| Real K-tiling / split-K on an `OpReduce`: splits `Reduce(K, init, body)` into
 ||| outer `Reduce(ceilDiv K f, init, \ko => Reduce(f, id, \ki => body(ko*f + ki)))`.
-splitReduceNode : UOpId -> Nat -> FnGraph -> FnGraph
-splitReduceNode redId factor fg0 =
-  if factor <= 1 then fg0
-  else case lookupNode redId fg0.nodes of
-    Nothing => fg0
+||| Returns `(innerRedId, fg')` so `AxisMap` records the new inner reduction directly.
+splitReduceNode : Nat -> UOpId -> Nat -> FnGraph -> Either ApplyErr (UOpId, FnGraph)
+splitReduceNode axisIdx redId factor fg0 =
+  case lookupNode redId fg0.nodes of
+    Nothing => Left (ErrAxisNotFound axisIdx)
     Just redNd =>
       case (redNd.instr, redNd.src) of
         (InstReduce acOp bodyR, [extId, initId]) =>
-          case (constI64Of fg0 extId, lookupRegion bodyR fg0.regions) of
-            (Just eVal, Just bodyRn) =>
-              if eVal <= cast factor then fg0
-              else case bodyRn.params of
-                [pOld] =>
-                  let eNat : Nat = cast eVal
-                      outerExt = natCeilDiv eNat factor
-                      divides  = natMod eNat factor == 0
-                      homeR    = redNd.home
-                      (outerExtId, fg1) = appendFreshNode 0 i64Ty homeR []
-                                            (InstConst (CBits W64 Signed (cast outerExt))) fg0
-                      outerR = nextRegionIdT fg1
-                      (pOuter, fg2) = appendFreshNode 0 i64Ty outerR [] (InstParam 0 Borrow) fg1
-                      (innerExtId, fg3) = appendFreshNode 0 i64Ty outerR []
-                                            (InstConst (CBits W64 Signed (cast factor))) fg2
-                      (innerInitId, fg4) = emitAcIdentity acOp redNd.ty initId outerR fg3
-                      innerR = S outerR
-                      (pInner, fg5) = appendFreshNode 0 i64Ty innerR [] (InstParam 0 Borrow) fg4
-                      (fConst, fg6) = appendFreshNode 0 i64Ty innerR []
-                                        (InstConst (CBits W64 Signed (cast factor))) fg5
-                      (mulId, fg7) = appendFreshNode 0 i64Ty innerR [pOuter, fConst] (InstAlu AluMul) fg6
-                      (origIdx, fg8) = appendFreshNode 0 i64Ty innerR [mulId, pInner] (InstAlu AluAdd) fg7
-                      (innerRedId, fg9) = appendFreshNode redNd.flags redNd.ty outerR
-                                            [innerExtId, innerInitId] (InstReduce acOp innerR) fg8
-                      (outerRet, fg10) = appendFreshNode 0 TUnit outerR [innerRedId] InstReturn fg9
-                      outerRn = MkRegionNode outerR (Just homeR) RgnReduceBody [pOuter] [innerRedId] outerRet
-                      redUpdated = { src := [outerExtId, initId], instr := InstReduce acOp outerR } redNd
-                      fg11 = updateNodeT redUpdated fg10
-                  in if divides
-                       then
-                         let fg12 = rehomeRegionNodes bodyR innerR [pOld] [(pOld, origIdx)] fg11
-                             innerRn = MkRegionNode innerR (Just outerR) RgnReduceBody [pInner] bodyRn.stmts bodyRn.term
-                         in { regions := fg12.regions ++ [outerRn, innerRn] } fg12
-                       else
-                         let thenR = S innerR
-                             elseR = S thenR
-                             (cmpId, fg12) = appendFreshNode 0 TBool innerR [origIdx, extId] (InstAlu AluSLt) fg11
-                             (elseRet, fg13) = appendFreshNode 0 TUnit elseR [innerInitId] InstReturn fg12
-                             (swId, fg14) = appendFreshNode 0 TUnit innerR [cmpId]
-                                              (InstSwitch [(1, thenR)] elseR) fg13
-                             fg15 = rehomeRegionNodes bodyR thenR [pOld] [(pOld, origIdx)] fg14
-                             innerRn = MkRegionNode innerR (Just outerR) RgnReduceBody [pInner] [] swId
-                             thenRn  = MkRegionNode thenR  (Just innerR) RgnSwitchArm [] bodyRn.stmts bodyRn.term
-                             elseRn  = MkRegionNode elseR  (Just innerR) RgnSwitchArm [] [] elseRet
-                         in { regions := fg15.regions ++ [outerRn, innerRn, thenRn, elseRn] } fg15
-                _ => fg0
-            _ => fg0
-        _ => fg0
+          case constI64Of fg0 extId of
+            Nothing => Left (ErrDynamicExtent extId)
+            Just eVal =>
+              if factor <= 1 || eVal <= cast factor
+                then Left (ErrTileFactorNoOp factor eVal)
+                else case lookupRegion bodyR fg0.regions of
+                  Nothing => Left (ErrAxisNotFound axisIdx)
+                  Just bodyRn =>
+                    case bodyRn.params of
+                      [pOld] =>
+                        let eNat : Nat = cast eVal
+                            outerExt = natCeilDiv eNat factor
+                            divides  = natMod eNat factor == 0
+                            homeR    = redNd.home
+                            (outerExtId, fg1) = appendFreshNode 0 i64Ty homeR []
+                                                  (InstConst (CBits W64 Signed (cast outerExt))) fg0
+                            outerR = nextRegionIdT fg1
+                            (pOuter, fg2) = appendFreshNode 0 i64Ty outerR [] (InstParam 0 Borrow) fg1
+                            (innerExtId, fg3) = appendFreshNode 0 i64Ty outerR []
+                                                  (InstConst (CBits W64 Signed (cast factor))) fg2
+                            (innerInitId, fg4) = emitAcIdentity acOp redNd.ty initId outerR fg3
+                            innerR = S outerR
+                            (pInner, fg5) = appendFreshNode 0 i64Ty innerR [] (InstParam 0 Borrow) fg4
+                            (fConst, fg6) = appendFreshNode 0 i64Ty innerR []
+                                              (InstConst (CBits W64 Signed (cast factor))) fg5
+                            (mulId, fg7) = appendFreshNode 0 i64Ty innerR [pOuter, fConst] (InstAlu AluMul) fg6
+                            (origIdx, fg8) = appendFreshNode 0 i64Ty innerR [mulId, pInner] (InstAlu AluAdd) fg7
+                            (innerRedId, fg9) = appendFreshNode redNd.flags redNd.ty outerR
+                                                  [innerExtId, innerInitId] (InstReduce acOp innerR) fg8
+                            (outerRet, fg10) = appendFreshNode 0 TUnit outerR [innerRedId] InstReturn fg9
+                            outerRn = MkRegionNode outerR (Just homeR) RgnReduceBody [pOuter] [innerRedId] outerRet
+                            redUpdated = { src := [outerExtId, initId], instr := InstReduce acOp outerR } redNd
+                            fg11 = updateNodeT redUpdated fg10
+                        in if divides
+                             then
+                               let fg12 = rehomeRegionNodes bodyR innerR [pOld] [(pOld, origIdx)] fg11
+                                   innerRn = MkRegionNode innerR (Just outerR) RgnReduceBody [pInner] bodyRn.stmts bodyRn.term
+                               in Right (innerRedId, { regions := fg12.regions ++ [outerRn, innerRn] } fg12)
+                             else
+                               let thenR = S innerR
+                                   elseR = S thenR
+                                   (cmpId, fg12) = appendFreshNode 0 TBool innerR [origIdx, extId] (InstAlu AluSLt) fg11
+                                   (elseRet, fg13) = appendFreshNode 0 TUnit elseR [innerInitId] InstReturn fg12
+                                   (swId, fg14) = appendFreshNode 0 TUnit innerR [cmpId]
+                                                    (InstSwitch [(1, thenR)] elseR) fg13
+                                   fg15 = rehomeRegionNodes bodyR thenR [pOld] [(pOld, origIdx)] fg14
+                                   innerRn = MkRegionNode innerR (Just outerR) RgnReduceBody [pInner] [] swId
+                                   thenRn  = MkRegionNode thenR  (Just innerR) RgnSwitchArm [] bodyRn.stmts bodyRn.term
+                                   elseRn  = MkRegionNode elseR  (Just innerR) RgnSwitchArm [] [] elseRet
+                               in Right (innerRedId, { regions := fg15.regions ++ [outerRn, innerRn, thenRn, elseRn] } fg15)
+                      _ => Left (ErrAxisNotFound axisIdx)
+        _ => Left (ErrAxisNotFound axisIdx)
 
-||| Real loop interchange of two nested `OpRange` loops `a` and `b`.
-swapRangeNodes : Nat -> Nat -> FnGraph -> FnGraph
-swapRangeNodes idxA idxB fg0 =
-  let rngs = listRanges fg0
-      lo   = min idxA idxB
-      hi   = max idxA idxB
-  in case (nthList lo rngs, nthList hi rngs) of
-    (Just rOuter, Just rInner) =>
-      case (rOuter.arg, rInner.arg) of
-        (ArgRange _ bodyOut, ArgRange _ bodyIn) =>
-          if rInner.home /= bodyOut then fg0
-          else case (lookupRegion bodyOut fg0.regions, lookupRegion bodyIn fg0.regions) of
-            (Just rnOut, Just rnIn) =>
-              -- Only interchange cleanly when outer loop directly wraps inner loop
-              if rnOut.stmts /= [rInner.nodeId] then fg0
-              else case (rnOut.params, rnIn.params, rOuter.src, rInner.src) of
-                ([pOut], [pIn], [extOut], [extIn]) =>
-                  -- Ensure inner extent dominates outer range's home (constants/params)
-                  let extInDom = case lookupNode extIn fg0.nodes of
-                        Just en => dominates fg0.regions en.home rOuter.home
-                        Nothing => False
-                  in if not extInDom then fg0
-                     else
-                       let fg1 = updateNodeT ({ src := [extIn] } rOuter) fg0
-                           fg2 = updateNodeT ({ src := [extOut] } rInner) fg1
-                           -- Swap uses of pOut <-> pIn inside bodyIn and its descendants
-                           nodesSwapped = map (\nd =>
-                             if isDescendantOfRgn fg2 nd.home bodyIn
-                               then { src := map (substId [(pOut, pIn), (pIn, pOut)]) nd.src } nd
-                               else nd) fg2.nodes
-                       in { nodes := nodesSwapped } fg2
-                _ => fg0
-            _ => fg0
-        _ => fg0
-    _ => fg0
+||| Interchange two directly nested untiled `OpRange` loops tracked in `AxisMap`
+||| and swap their logical axis entries `a <-> b` so subsequent steps target the
+||| right loop node even after interchange.
+swapAxisSlots : Nat -> Nat -> AxisMap -> FnGraph -> Either ApplyErr (FnGraph, AxisMap)
+swapAxisSlots a b am fg0 =
+  if a == b then Left (ErrNonNestedSwap a b)
+  else case (SM.lookup a am, SM.lookup b am) of
+    (Nothing, _) => Left (ErrAxisNotFound a)
+    (_, Nothing) => Left (ErrAxisNotFound b)
+    (Just slotA@(SlotRange idA Nothing), Just slotB@(SlotRange idB Nothing)) =>
+      case (lookupNode idA fg0.nodes, lookupNode idB fg0.nodes) of
+        (Nothing, _) => Left (ErrAxisNotFound a)
+        (_, Nothing) => Left (ErrAxisNotFound b)
+        (Just rA, Just rB) =>
+          case (rA.instr, rB.instr) of
+            (InstRange _ bodyA, InstRange _ bodyB) =>
+              do (rOuter, bodyOut, rInner, bodyIn) <-
+                   if rB.home == bodyA then Right (rA, bodyA, rB, bodyB)
+                   else if rA.home == bodyB then Right (rB, bodyB, rA, bodyA)
+                   else Left (ErrNonNestedSwap a b)
+                 case (lookupRegion bodyOut fg0.regions, lookupRegion bodyIn fg0.regions) of
+                   (Just rnOut, Just rnIn) =>
+                     -- Interchange is sound only when outer directly wraps inner with no
+                     -- sibling statements, sibling child regions, or outer-body uses of `pOut`.
+                     let hasSiblingRgn = any (\rn => rn.parent == Just bodyOut && rn.rgnId /= bodyIn) fg0.regions
+                     in if rnOut.stmts /= [rInner.nodeId] || hasSiblingRgn
+                          then Left (ErrNonNestedSwap a b)
+                          else case (rnOut.params, rnIn.params, rOuter.src, rInner.src) of
+                            ([pOut], [pIn], [extOut], [extIn]) =>
+                              let extInDom = case lookupNode extIn fg0.nodes of
+                                    Just en => dominates fg0.regions en.home rOuter.home
+                                    Nothing => False
+                                  pOutUsedOuter = any (\nd =>
+                                    nd.home == bodyOut && nd.nodeId /= pOut && elem pOut nd.src) fg0.nodes
+                              in if not extInDom || pOutUsedOuter
+                                   then Left (ErrNonNestedSwap a b)
+                                   else
+                                     let fg1 = updateNodeT ({ src := [extIn] } rOuter) fg0
+                                         fg2 = updateNodeT ({ src := [extOut] } rInner) fg1
+                                         nodesSwapped = map (\nd =>
+                                           if isDescendantOfRgn fg2 nd.home bodyIn
+                                             then { src := map (substId [(pOut, pIn), (pIn, pOut)]) nd.src } nd
+                                             else nd) fg2.nodes
+                                         am' = SM.insert a slotB (SM.insert b slotA am)
+                                     in Right ({ nodes := nodesSwapped } fg2, am')
+                            _ => Left (ErrNonNestedSwap a b)
+                   _ => Left (ErrNonNestedSwap a b)
+            (InstRange _ _, _) => Left (ErrAxisNotFound b)
+            _                  => Left (ErrAxisNotFound a)
+    _ => Left (ErrNonNestedSwap a b)
 
-bindRangeAxis : Nat -> AxisKind -> FnGraph -> FnGraph
-bindRangeAxis idx kind fg =
-  case nthList idx (listRanges fg) of
-    Just rngNd =>
-      case rngNd.instr of
-        InstRange _ bodyR => updateNodeT ({ instr := InstRange kind bodyR } rngNd) fg
-        _ => fg
-    Nothing =>
-      -- If binding a reduction axis (e.g. `BindAxis 2 AxisWarp`), mark the OpReduce node
-      case listReduces fg of
-        (redNd :: _) =>
-          if kind == AxisWarp
-            then updateNodeT ({ flags := redNd.flags .|. nfGpuKernel } redNd) fg
-            else fg
-        [] => fg
+||| Bind logical axis `k` in `AxisMap` to `kind`:
+||| - `AxisGlobal` and `AxisThread` bind the outer range/reduction node.
+||| - Inner tile/lane bindings (`AxisLocal`, `AxisWarp`, `AxisUpcast`, `AxisUnroll`,
+|||   `AxisTensor`, `AxisLoop`) bind `fromMaybe outer mInner` (honoring `k` for reductions too).
+bindAxisNode : HwProfile -> Nat -> AxisKind -> AxisMap -> FnGraph -> Either ApplyErr FnGraph
+bindAxisNode hw k kind am fg =
+  case SM.lookup k am of
+    Nothing => Left (ErrAxisNotFound k)
+    Just (SlotRange outer mInner) =>
+      let targetId = case kind of
+                       AxisGlobal => outer
+                       AxisThread => outer
+                       _          => fromMaybe outer mInner
+      in case lookupNode targetId fg.nodes of
+           Just rngNd =>
+             case rngNd.instr of
+               InstRange _ bodyR => Right (updateNodeT ({ instr := InstRange kind bodyR } rngNd) fg)
+               _ => Left (ErrAxisNotFound k)
+           Nothing => Left (ErrAxisNotFound k)
+    Just (SlotReduce outer mInner) =>
+      let targetId = case kind of
+                       AxisGlobal => outer
+                       AxisThread => outer
+                       _          => fromMaybe outer mInner
+      in case lookupNode targetId fg.nodes of
+           Just redNd =>
+             case redNd.instr of
+               InstReduce _ _ =>
+                 let flagBit : Bits16 =
+                       case kind of
+                         AxisWarp   => nfGpuKernel
+                         AxisLocal  => nfGpuKernel
+                         AxisGlobal => nfGpuKernel
+                         AxisTensor => nfTensorMma .|. (if hw.isGpu then nfGpuKernel else 0)
+                         _          => 0
+                 in Right (updateNodeT ({ flags := redNd.flags .|. flagBit } redNd) fg)
+               _ => Left (ErrAxisNotFound k)
+           Nothing => Left (ErrAxisNotFound k)
 
-||| Real shared-memory staging: allocates `OpAlloc AllocLocal` (`TLArray 1 elemTy`)
-||| of padded tile size `rTile * (cTile + pad)`, stages tile elements via an
-||| `OpRange AxisLocal` + `OpLoad` + `OpStore` loop, and wraps compute in `OpBarrier`s.
+||| Write-only shared-memory staging placeholder: allocates `OpAlloc AllocLocal`
+||| (`TLArray 1 elemTy`) of padded tile size `rTile * (cTile + pad)`, copies
+||| `min 4 (min rTile cTile)` elements via an `OpRange AxisLocal` loop, and wraps
+||| the region statements in `OpBarrier ScopeCta`s WITHOUT rewriting consumer
+||| `OpLoad`s to read from the local allocation (consumers keep reading global
+||| `bufId`). Direct-register Metal WMMA does NOT use `stageSharedOperand`; full
+||| shared-tile consumer load rewriting is deferred until a backend consumes
+||| `applySchedule`-staged `OpAlloc AllocLocal` IR.
 stageSharedOperand : KernelShape -> SchedState -> Nat -> Nat -> FnGraph -> FnGraph
 stageSharedOperand shape st opIdx pad fg0 =
   case nthList opIdx shape.operands of
@@ -412,9 +575,11 @@ stageSharedOperand shape st opIdx pad fg0 =
     Just opSpec =>
       -- Find target region: outermost `OpRange` body if present, else root
       let targetR : RegionId =
-            case listRanges fg0 of
-              (r0 :: _) => case r0.arg of ArgRange _ bR => bR; _ => fg0.root
-              []        => fg0.root
+            case topLevelRanges fg0 of
+              (r0 :: _) => case r0.instr of InstRange _ bR => bR; _ => fg0.root
+              []        => case listRanges fg0 of
+                             (r0 :: _) => case r0.instr of InstRange _ bR => bR; _ => fg0.root
+                             []        => fg0.root
           -- Find matching input array parameter (`TLArray 1 elemTy` at slot `opIdx`)
           srcBufId : Maybe UOpId =
             case lookupRegion fg0.root fg0.regions of
@@ -515,29 +680,23 @@ applyGpuKernelFlags hw fg =
 --    Fuses a trailing consumer `OpRange` nest that loads from `outBuf`, computes
 --    bias/ReLU/scale, and stores back into `outBuf` directly into the producer's `OpStore`!
 
-findInnermostRange : FnGraph -> UOpNode -> (UOpNode, RegionNode, List UOpId)
+findInnermostRange : FnGraph -> UOpNode -> Maybe (UOpNode, RegionNode, List UOpId)
 findInnermostRange fg startRng = go (S (length fg.regions)) startRng []
   where
-    go : Nat -> UOpNode -> List UOpId -> (UOpNode, RegionNode, List UOpId)
-    go Z cur acc =
-      case cur.arg of
-        ArgRange _ bR =>
-          case lookupRegion bR fg.regions of
-            Just rn => (cur, rn, reverse (rn.params ++ acc))
-            Nothing => (cur, MkRegionNode bR Nothing RgnRangeBody [] [] 0, reverse acc)
-        _ => (cur, MkRegionNode 0 Nothing RgnRangeBody [] [] 0, reverse acc)
+    go : Nat -> UOpNode -> List UOpId -> Maybe (UOpNode, RegionNode, List UOpId)
+    go Z _ _ = Nothing
     go (S fuel) cur acc =
-      case cur.arg of
-        ArgRange _ bR =>
+      case cur.instr of
+        InstRange _ bR =>
           case lookupRegion bR fg.regions of
-            Nothing => (cur, MkRegionNode bR Nothing RgnRangeBody [] [] 0, reverse acc)
+            Nothing => Nothing
             Just rn =>
               let acc' = rn.params ++ acc
                   nested = filter (\n => n.op == OpRange && n.home == bR) fg.nodes
               in case nested of
                    (nxt :: _) => go fuel nxt acc'
-                   []         => (cur, rn, reverse acc')
-        _ => (cur, MkRegionNode 0 Nothing RgnRangeBody [] [] 0, reverse acc)
+                   []         => Just (cur, rn, reverse acc')
+        _ => Nothing
 
 findStoreInRgn : FnGraph -> RegionNode -> Maybe UOpNode
 findStoreInRgn fg rn = go rn.stmts
@@ -562,55 +721,51 @@ findLoadFromBuf fg rn bufId = go rn.stmts
             _ => go us
         Nothing => go us
 
-||| Fuse a trailing consumer epilogue `OpRange` nest directly into the producer's `OpStore`,
-||| deleting the second loop nest completely (0 intermediate global write/read!).
-fuseEpilogueInGraph : FnGraph -> FnGraph
-fuseEpilogueInGraph fg0 =
-  case lookupRegion fg0.root fg0.regions of
-    Nothing => fg0
-    Just rootRn =>
-      let topRanges = mapMaybe (\u => case lookupNode u fg0.nodes of
-                                        Just n => if n.op == OpRange then Just n else Nothing
-                                        Nothing => Nothing) rootRn.stmts
-      in case topRanges of
-        (prodRng :: epiRng :: _) =>
-          let (_, prodInnerRn, prodParams) = findInnermostRange fg0 prodRng
-              (_, epiInnerRn,  epiParams)  = findInnermostRange fg0 epiRng
-          in if length prodParams /= length epiParams then fg0
-             else case (findStoreInRgn fg0 prodInnerRn, findStoreInRgn fg0 epiInnerRn) of
-               (Just prodSt, Just epiSt) =>
-                 case (prodSt.src, epiSt.src) of
-                   ([outBuf, prodIdx, prodVal], [epiBuf, _, epiVal]) =>
-                     if outBuf /= epiBuf then fg0
-                     else case findLoadFromBuf fg0 epiInnerRn outBuf of
-                       Nothing => fg0
-                       Just epiLoadOut =>
-                         let paramSubsts = zip epiParams prodParams
-                             allSubsts   = (epiLoadOut.nodeId, prodVal) :: paramSubsts
-                             -- Statements from epiInnerRn to move before prodSt (all except epiLoadOut and epiSt)
-                             extraStmts  = filter (\u => u /= epiLoadOut.nodeId && u /= epiSt.nodeId) epiInnerRn.stmts
-                             -- Re-home all surviving nodes of epiInnerRn (excluding params, epiLoadOut, epiSt, epiTerm)
-                             deadInEpi   = epiInnerRn.term :: epiLoadOut.nodeId :: epiSt.nodeId :: epiInnerRn.params
-                             nodesMoved  = map (\nd =>
-                               if nd.home == epiInnerRn.rgnId && not (elem nd.nodeId deadInEpi)
-                                 then { home := prodInnerRn.rgnId, src := map (substId allSubsts) nd.src } nd
-                                 else nd) fg0.nodes
-                             fusedVal    = substId allSubsts epiVal
-                             prodSt'     = { src := [outBuf, prodIdx, fusedVal] } prodSt
-                             fg1         = updateNodeT prodSt' ({ nodes := nodesMoved } fg0)
-                             -- Insert extraStmts right before prodSt in prodInnerRn
-                             stmts'      = insertBefore prodSt.nodeId extraStmts prodInnerRn.stmts
-                             fg2         = updateRegionT ({ stmts := stmts' } prodInnerRn) fg1
-                             -- Remove epiRng from rootRn.stmts and delete entire epiRng region subtree
-                             fg3         = case lookupRegion fg2.root fg2.regions of
-                                             Just rr => updateRegionT ({ stmts := filter (/= epiRng.nodeId) rr.stmts } rr) fg2
-                                             Nothing => fg2
-                             epiRootR    = case epiRng.arg of ArgRange _ r => r; _ => 0
-                             fg4         = deleteSubtreeRegion epiRootR fg3
-                         in { nodes := filter (\n => n.nodeId /= epiRng.nodeId) fg4.nodes } fg4
-                   _ => fg0
-               _ => fg0
-        _ => fg0
+||| Fuse sibling `(epiIdx, S epiIdx)` top-level `OpRange` nests in `root.stmts`,
+||| folding the consumer epilogue into the producer's `OpStore` and deleting the
+||| consumer loop nest completely (0 intermediate global write/read!).
+fuseEpilogueInGraph : Nat -> FnGraph -> Either ApplyErr FnGraph
+fuseEpilogueInGraph epiIdx fg0 =
+  let topRanges = topLevelRanges fg0
+  in case (nthList epiIdx topRanges, nthList (S epiIdx) topRanges) of
+    (Just prodRng, Just epiRng) =>
+      case (epiRng.instr, findInnermostRange fg0 prodRng, findInnermostRange fg0 epiRng) of
+        (InstRange _ epiRootR, Just (_, prodInnerRn, prodParams), Just (_, epiInnerRn, epiParams)) =>
+          if length prodParams /= length epiParams then Left (ErrFusePairNotFound epiIdx)
+          else case (findStoreInRgn fg0 prodInnerRn, findStoreInRgn fg0 epiInnerRn) of
+            (Just prodSt, Just epiSt) =>
+              case (prodSt.src, epiSt.src) of
+                ([outBuf, prodIdx, prodVal], [epiBuf, _, epiVal]) =>
+                  if outBuf /= epiBuf then Left (ErrFusePairNotFound epiIdx)
+                  else case findLoadFromBuf fg0 epiInnerRn outBuf of
+                    Nothing => Left (ErrFusePairNotFound epiIdx)
+                    Just epiLoadOut =>
+                      let paramSubsts = zip epiParams prodParams
+                          allSubsts   = (epiLoadOut.nodeId, prodVal) :: paramSubsts
+                          -- Statements from epiInnerRn to move before prodSt (all except epiLoadOut and epiSt)
+                          extraStmts  = filter (\u => u /= epiLoadOut.nodeId && u /= epiSt.nodeId) epiInnerRn.stmts
+                          -- Re-home all surviving nodes of epiInnerRn (excluding params, epiLoadOut, epiSt, epiTerm)
+                          deadInEpi   = epiInnerRn.term :: epiLoadOut.nodeId :: epiSt.nodeId :: epiInnerRn.params
+                          nodesMoved  = map (\nd =>
+                            if nd.home == epiInnerRn.rgnId && not (elem nd.nodeId deadInEpi)
+                              then { home := prodInnerRn.rgnId, src := map (substId allSubsts) nd.src } nd
+                              else nd) fg0.nodes
+                          fusedVal    = substId allSubsts epiVal
+                          prodSt'     = { src := [outBuf, prodIdx, fusedVal] } prodSt
+                          fg1         = updateNodeT prodSt' ({ nodes := nodesMoved } fg0)
+                          -- Insert extraStmts right before prodSt in prodInnerRn
+                          stmts'      = insertBefore prodSt.nodeId extraStmts prodInnerRn.stmts
+                          fg2         = updateRegionT ({ stmts := stmts' } prodInnerRn) fg1
+                          -- Remove epiRng from rootRn.stmts and delete entire epiRng region subtree
+                          fg3         = case lookupRegion fg2.root fg2.regions of
+                                          Just rr => updateRegionT ({ stmts := filter (/= epiRng.nodeId) rr.stmts } rr) fg2
+                                          Nothing => fg2
+                          fg4         = deleteSubtreeRegion epiRootR fg3
+                      in Right ({ nodes := filter (\n => n.nodeId /= epiRng.nodeId) fg4.nodes } fg4)
+                _ => Left (ErrFusePairNotFound epiIdx)
+            _ => Left (ErrFusePairNotFound epiIdx)
+        _ => Left (ErrFusePairNotFound epiIdx)
+    _ => Left (ErrFusePairNotFound epiIdx)
   where
     insertBefore : UOpId -> List UOpId -> List UOpId -> List UOpId
     insertBefore _     extra [] = extra
@@ -659,10 +814,10 @@ findFirstLoadInRgn fg rid = go fg.nodes
 
 ||| Fuse a 2-pass `(OpReduce AcMax, OpReduce AcAdd)` inside any region into ONE
 ||| single-pass `OpJoin` + `OpLoop` maintaining running `(i, m, d)` with 1 load/iter.
-fuseOnlineReduceInGraph : FnGraph -> FnGraph
+fuseOnlineReduceInGraph : FnGraph -> Either ApplyErr FnGraph
 fuseOnlineReduceInGraph fg0 =
   case findPair fg0.regions of
-    Nothing => fg0
+    Nothing => Left (ErrFusePairNotFound 0)
     Just (homeRn, maxNd, sumNd) =>
       case (maxNd.arg, sumNd.arg, maxNd.src, sumNd.src) of
         (ArgReduce AcMax maxR, ArgReduce AcAdd sumR, [extId, initMaxId], [_, initSumId]) =>
@@ -730,10 +885,10 @@ fuseOnlineReduceInGraph fg0 =
                       stepRn  = MkRegionNode stepR (Just loopR) RgnSwitchArm []             [singleLd] backJmp
                       doneRn  = MkRegionNode doneR (Just loopR) RgnSwitchArm []             []        doneJmp
                       fg22    = updateRegionT homeRn' fg21
-                  in { regions := fg22.regions ++ [joinRn, loopRn, stepRn, doneRn] } fg22
-                _ => fg0
-            _ => fg0
-        _ => fg0
+                  in Right ({ regions := fg22.regions ++ [joinRn, loopRn, stepRn, doneRn] } fg22)
+                _ => Left (ErrFusePairNotFound 0)
+            _ => Left (ErrFusePairNotFound 0)
+        _ => Left (ErrFusePairNotFound 0)
   where
     findPair : List RegionNode -> Maybe (RegionNode, UOpNode, UOpNode)
     findPair [] = Nothing
@@ -771,7 +926,7 @@ fuseOnlineReduceInGraph fg0 =
             (dx,  f4) = appendFreshNode 0 ty r [mNext, xVal] (InstAlu AluSub) f3
         in appendFreshNode 0 ty r [ds, dx] (InstAlu AluAdd) f4
 
--- 6. Top-Level Verified Schedule Application (`applySchedule`)
+-- 6. Top-Level Verified Schedule Application (`applyScheduleChecked` & `applySchedule`)
 
 fuseAndLowerArrays : Nat -> FnGraph -> FnGraph
 fuseAndLowerArrays Z fg = fg
@@ -783,83 +938,148 @@ fuseAndLowerArrays (S fuel) fg =
         Just fg2 => fuseAndLowerArrays fuel fg2
         Nothing  => fg
 
-applyOneStep : HwProfile -> KernelShape -> SchedState -> FnGraph -> SchedStep -> FnGraph
-applyOneStep _  _     _  fg (TileAxis k f) =
-  case nthList k (listRanges fg) of
-    Just rn => tileRangeNode rn.nodeId f AxisLoop fg
-    Nothing => fg
-applyOneStep _  _     _  fg (SplitReduce _ f) =
-  case listReduces fg of
-    (rn :: _) => splitReduceNode rn.nodeId f fg
-    []        => fg
-applyOneStep _  _     _  fg (SwapAxes a b) = swapRangeNodes a b fg
-applyOneStep _  _     _  fg (UpcastAxis k f) =
-  case nthList k (listRanges fg) of
-    Just rn => tileRangeNode rn.nodeId f AxisUpcast fg
-    Nothing =>
-      case listReduces fg of
-        (red :: _) => splitReduceNode red.nodeId f fg
-        []         => fg
-applyOneStep _  _     _  fg (UnrollAxis k f) =
-  case nthList k (listRanges fg) of
-    Just rn => tileRangeNode rn.nodeId f AxisUnroll fg
-    Nothing =>
-      case listReduces fg of
-        (red :: _) => splitReduceNode red.nodeId f fg
-        []         => fg
-applyOneStep _  _     _  fg (BindAxis k ax)       = bindRangeAxis k ax fg
-applyOneStep _  shape st fg (StageShared op pad)  = stageSharedOperand shape st op pad fg
-applyOneStep _  _     _  fg (DoubleBuffer stages) = applyDoubleBufferFlags stages fg
-applyOneStep hw _     _  fg (UseTensorCore _ _ _) = applyTensorCoreFlags hw fg
-applyOneStep _  _     _  fg (FuseEpilogue _)      = fuseEpilogueInGraph fg
-applyOneStep _  _     _  fg OnlineReduceFusion    = fuseOnlineReduceInGraph fg
+-- Parse `SchedStep` once into phase-typed sums so each phase evaluator is
+-- exhaustive with zero catch-all fallback branches.
+data FusionStep
+  = FSEpilogue Nat
+  | FSOnlineReduce
 
-isFusionStep : SchedStep -> Bool
-isFusionStep (FuseEpilogue _)   = True
-isFusionStep OnlineReduceFusion = True
-isFusionStep _                  = False
+data LoopStep
+  = LSTileAxis    Nat Nat
+  | LSSplitReduce Nat Nat
+  | LSSwapAxes    Nat Nat
+  | LSUpcastAxis  Nat Nat
+  | LSUnrollAxis  Nat Nat
+  | LSBindAxis    Nat AxisKind
 
-isLoopStep : SchedStep -> Bool
-isLoopStep (SwapAxes _ _)    = True
-isLoopStep (TileAxis _ _)    = True
-isLoopStep (SplitReduce _ _) = True
-isLoopStep (UpcastAxis _ _)  = True
-isLoopStep (UnrollAxis _ _)  = True
-isLoopStep (BindAxis _ _)    = True
-isLoopStep _                 = False
+data MemAccelStep
+  = MAStageShared  Nat Nat
+  | MADoubleBuffer Nat
+  | MATensorCore   Nat Nat Nat
 
-isMemAccelStep : SchedStep -> Bool
-isMemAccelStep (StageShared _ _)     = True
-isMemAccelStep (DoubleBuffer _)      = True
-isMemAccelStep (UseTensorCore _ _ _) = True
-isMemAccelStep _                     = False
+record PhasedSteps where
+  constructor MkPhasedSteps
+  fusions : List FusionStep
+  loops   : List LoopStep
+  memAcc  : List MemAccelStep
+
+partitionSteps : List SchedStep -> PhasedSteps
+partitionSteps steps = go steps [] [] []
+  where
+    go : List SchedStep -> List FusionStep -> List LoopStep -> List MemAccelStep -> PhasedSteps
+    go []        fs ls ms = MkPhasedSteps (reverse fs) (reverse ls) (reverse ms)
+    go (s :: ss) fs ls ms =
+      case s of
+        FuseEpilogue e      => go ss (FSEpilogue e :: fs)      ls ms
+        OnlineReduceFusion  => go ss (FSOnlineReduce :: fs)    ls ms
+        TileAxis k f        => go ss fs (LSTileAxis k f :: ls)    ms
+        SplitReduce k f     => go ss fs (LSSplitReduce k f :: ls) ms
+        SwapAxes a b        => go ss fs (LSSwapAxes a b :: ls)    ms
+        UpcastAxis k f      => go ss fs (LSUpcastAxis k f :: ls)  ms
+        UnrollAxis k f      => go ss fs (LSUnrollAxis k f :: ls)  ms
+        BindAxis k ax       => go ss fs (LSBindAxis k ax :: ls)   ms
+        StageShared o p     => go ss fs ls (MAStageShared o p :: ms)
+        DoubleBuffer st     => go ss fs ls (MADoubleBuffer st :: ms)
+        UseTensorCore m n k => go ss fs ls (MATensorCore m n k :: ms)
+
+applyFusionStep : FnGraph -> FusionStep -> Either ApplyErr FnGraph
+applyFusionStep fg (FSEpilogue epiIdx) = fuseEpilogueInGraph epiIdx fg
+applyFusionStep fg FSOnlineReduce      = fuseOnlineReduceInGraph fg
+
+applyLoopStep : HwProfile -> (FnGraph, AxisMap) -> LoopStep -> Either ApplyErr (FnGraph, AxisMap)
+applyLoopStep _  (fg, am) (LSTileAxis k f) =
+  case SM.lookup k am of
+    Just (SlotRange outer mInner) => do
+      (innerRngId, fg1) <- tileRangeNode k (fromMaybe outer mInner) f AxisLoop fg
+      Right (fg1, SM.insert k (SlotRange outer (Just innerRngId)) am)
+    _ => Left (ErrAxisNotFound k)
+applyLoopStep _  (fg, am) (LSSplitReduce k f) =
+  case SM.lookup k am of
+    Just (SlotReduce outer mInner) => do
+      (innerRedId, fg1) <- splitReduceNode k (fromMaybe outer mInner) f fg
+      Right (fg1, SM.insert k (SlotReduce outer (Just innerRedId)) am)
+    _ => Left (ErrAxisNotFound k)
+applyLoopStep _  (fg, am) (LSSwapAxes a b) = swapAxisSlots a b am fg
+applyLoopStep _  (fg, am) (LSUpcastAxis k f) =
+  case SM.lookup k am of
+    Just (SlotRange outer mInner) => do
+      (_, fg1) <- tileRangeNode k (fromMaybe outer mInner) f AxisUpcast fg
+      Right (fg1, am)
+    Just (SlotReduce outer mInner) => do
+      (_, fg1) <- splitReduceNode k (fromMaybe outer mInner) f fg
+      Right (fg1, am)
+    Nothing => Left (ErrAxisNotFound k)
+applyLoopStep _  (fg, am) (LSUnrollAxis k f) =
+  case SM.lookup k am of
+    Just (SlotRange outer mInner) => do
+      (_, fg1) <- tileRangeNode k (fromMaybe outer mInner) f AxisUnroll fg
+      Right (fg1, am)
+    Just (SlotReduce outer mInner) => do
+      (_, fg1) <- splitReduceNode k (fromMaybe outer mInner) f fg
+      Right (fg1, am)
+    Nothing => Left (ErrAxisNotFound k)
+applyLoopStep hw (fg, am) (LSBindAxis k ax) = do
+  fg1 <- bindAxisNode hw k ax am fg
+  Right (fg1, am)
+
+applyMemAccelStep : HwProfile -> KernelShape -> SchedState -> FnGraph -> MemAccelStep -> FnGraph
+applyMemAccelStep _  shape st fg (MAStageShared op pad)  = stageSharedOperand shape st op pad fg
+applyMemAccelStep _  _     _  fg (MADoubleBuffer stages) = applyDoubleBufferFlags stages fg
+applyMemAccelStep hw _     _  fg (MATensorCore _ _ _)    = applyTensorCoreFlags hw fg
+
+foldStrict : (s -> a -> Either e s) -> s -> List a -> Either e s
+foldStrict _ st []        = Right st
+foldStrict f st (x :: xs) = do
+  st1 <- f st x
+  foldStrict f st1 xs
+
+foldBestEffort : (s -> a -> Either e s) -> s -> List a -> s
+foldBestEffort _ st []        = st
+foldBestEffort f st (x :: xs) =
+  case f st x of
+    Right st1 => foldBestEffort f st1 xs
+    Left  _   => foldBestEffort f st  xs
 
 ||| Lower a proof-carrying `ValidSchedule` directly onto a 45-op `FnGraph`
-||| in canonical compiler phase order:
+||| in canonical compiler phase order, returning an explicit `Left ApplyErr`
+||| on any step that cannot act (zero silent no-ops):
 |||   1. Pull-array fusion & `OpArrayBuild` lowering (`ArraysFuse`)
 |||   2. Logical fusion (`FuseEpilogue`, `OnlineReduceFusion`)
 |||   3. Loop structure (`SwapAxes`, `TileAxis`, `SplitReduce`, `UpcastAxis`, `UnrollAxis`, `BindAxis`)
+|||      tracked via a single `AxisMap` initialized once after fusion
 |||   4. SRAM staging, `cp.async`, Tensor Core MMA, & GPU kernel flags
 public export
-applySchedule : {0 hw0 : HwProfile} -> {0 sh0 : KernelShape} ->
-                (hw : HwProfile) -> (shape : KernelShape) ->
-                ValidSchedule hw0 sh0 -> FnGraph -> FnGraph
+applyScheduleChecked : (hw : HwProfile) -> (shape : KernelShape) ->
+                       ValidSchedule hw shape -> FnGraph -> Either ApplyErr FnGraph
+applyScheduleChecked hw shape vs fg0 = do
+  let fgArr  = fuseAndLowerArrays (S (length fg0.nodes)) fg0
+      phased = partitionSteps vs.steps
+  fg1 <- foldStrict applyFusionStep fgArr phased.fusions
+  let am0 = initAxisMap shape fg1
+  (fg2, _) <- foldStrict (applyLoopStep hw) (fg1, am0) phased.loops
+  let fg3 = foldl (applyMemAccelStep hw shape vs.state) fg2 phased.memAcc
+  Right (applyGpuKernelFlags hw fg3)
+
+||| Best-effort schedule lowering for callers that do not handle `ApplyErr`,
+||| delegating to the exact same phase partition, `AxisMap`, and step engine as
+||| `applyScheduleChecked`.
+public export
+applySchedule : (hw : HwProfile) -> (shape : KernelShape) ->
+                ValidSchedule hw shape -> FnGraph -> FnGraph
 applySchedule hw shape vs fg0 =
-  let fgArr   = fuseAndLowerArrays (S (length fg0.nodes)) fg0
-      fusions = filter isFusionStep vs.steps
-      loops   = filter isLoopStep vs.steps
-      memAcc  = filter isMemAccelStep vs.steps
-      fg1     = foldl (applyOneStep hw shape vs.state) fgArr fusions
-      fg2     = foldl (applyOneStep hw shape vs.state) fg1   loops
-      fg3     = foldl (applyOneStep hw shape vs.state) fg2   memAcc
+  let fgArr    = fuseAndLowerArrays (S (length fg0.nodes)) fg0
+      phased   = partitionSteps vs.steps
+      fg1      = foldBestEffort applyFusionStep fgArr phased.fusions
+      am0      = initAxisMap shape fg1
+      (fg2, _) = foldBestEffort (applyLoopStep hw) (fg1, am0) phased.loops
+      fg3      = foldl (applyMemAccelStep hw shape vs.state) fg2 phased.memAcc
   in applyGpuKernelFlags hw fg3
 
 ||| Apply a `ValidSchedule` and immediately verify structural + type soundness
 ||| via `UOp.Arena.verifyFn PhPostArrays`.
 public export
-applyAndVerify : {0 hw0 : HwProfile} -> {0 sh0 : KernelShape} ->
-                 (hw : HwProfile) -> (shape : KernelShape) ->
-                 ValidSchedule hw0 sh0 -> FnGraph -> Either VerifyError VerifiedFn
+applyAndVerify : (hw : HwProfile) -> (shape : KernelShape) ->
+                 ValidSchedule hw shape -> FnGraph -> Either VerifyError VerifiedFn
 applyAndVerify hw shape vs fg0 =
   verifyFn PhPostArrays emptyTypeEnv [] (applySchedule hw shape vs fg0)
 

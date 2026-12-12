@@ -4,7 +4,7 @@
 |||
 ||| Every kernel is constructed as a pure closed-45-op `FnGraph`, checked via
 ||| `verifyFn PhPostArrays emptyTypeEnv []`, extracted strictly through
-||| `extractGpuKernelFromFn` (zero name matching, zero fabricated `MmaMatch`),
+||| `extractGpuKernelFromFn` (zero name matching, zero fabricated `CheckedContraction`),
 ||| and emitted strictly through `UOp.Emit.Metal`.
 module EmitContractions
 
@@ -48,7 +48,10 @@ f64TwoBits : Bits64
 f64TwoBits = 0x4000000000000000
 
 f64GeluCoeffBits : Bits64
-f64GeluCoeffBits = 0x3FA6E4E26D4801F7 -- 0.044715
+f64GeluCoeffBits = 0x3FA6E4E26D4801F7 -- 0.044715 (F32 0x3D372713)
+
+f64BadGeluCoeffBits : Bits64
+f64BadGeluCoeffBits = 0x3FA6E503FB374363 -- 0.044716 (F32 0x3D372820, off from 0.044715)
 
 f64Sqrt2OverPiBits : Bits64
 f64Sqrt2OverPiBits = 0x3FE9884533D43651 -- sqrt(2 / pi)
@@ -152,27 +155,48 @@ elemDTypeName DtF32  = "f32"
 elemDTypeName DtF16  = "f16"
 elemDTypeName DtBF16 = "bf16"
 
-||| Legal dense contraction `(input, accumulator/output)` precision pairs.
-||| Unsupported mixed combinations (such as `bf16 -> f16` or `f32 -> f16`) are unrepresentable.
-data DensePrec = PrecF32 | PrecF16F32 | PrecF16 | PrecBF16F32
+||| Storage orientation of the RHS weight matrix:
+||| - `RhsNormal`: row-major `B[K, N]` (`k * N + j`).
+||| - `RhsTransposed`: row-major transposed `B[N, K]` (`j * K + k`).
+data RhsLayout = RhsNormal | RhsTransposed
 
-denseInDType : DensePrec -> ElemDType
-denseInDType PrecF32     = DtF32
-denseInDType PrecF16F32  = DtF16
-denseInDType PrecF16     = DtF16
-denseInDType PrecBF16F32 = DtBF16
+||| Precision triple `(input, accumulator, output)` for a contraction workload.
+record DensePrecSpec where
+  constructor MkDensePrecSpec
+  inDt  : ElemDType
+  accDt : ElemDType
+  outDt : ElemDType
 
-denseOutDType : DensePrec -> ElemDType
-denseOutDType PrecF32     = DtF32
-denseOutDType PrecF16F32  = DtF32
-denseOutDType PrecF16     = DtF16
-denseOutDType PrecBF16F32 = DtF32
+||| Legal contraction `(input, accumulator, output)` precision triples.
+||| Unsupported mixed combinations (such as `bf16 -> f16` or `f32 -> f16`) are
+||| unrepresentable; `PrecF16` accumulates in `f16` while `PrecF16F32CastF16`
+||| widens inside the reduction to `f32` and narrows post-reduction to `f16`.
+data DensePrec
+  = PrecF32
+  | PrecF16F32
+  | PrecF16
+  | PrecBF16F32
+  | PrecF16F32CastF16
+  | PrecBF16F32CastBF16
 
-denseNeedsWiden : DensePrec -> Bool
-denseNeedsWiden PrecF16F32  = True
-denseNeedsWiden PrecBF16F32 = True
-denseNeedsWiden PrecF32     = False
-denseNeedsWiden PrecF16     = False
+densePrecSpec : DensePrec -> DensePrecSpec
+densePrecSpec PrecF32             = MkDensePrecSpec DtF32  DtF32 DtF32
+densePrecSpec PrecF16F32          = MkDensePrecSpec DtF16  DtF32 DtF32
+densePrecSpec PrecF16             = MkDensePrecSpec DtF16  DtF16 DtF16
+densePrecSpec PrecBF16F32         = MkDensePrecSpec DtBF16 DtF32 DtF32
+densePrecSpec PrecF16F32CastF16   = MkDensePrecSpec DtF16  DtF32 DtF16
+densePrecSpec PrecBF16F32CastBF16 = MkDensePrecSpec DtBF16 DtF32 DtBF16
+
+denseAccDType : DensePrec -> ElemDType
+denseAccDType prec = (densePrecSpec prec).accDt
+
+||| GELU cubic coefficient selection: canonical `0.044715` vs intentionally
+||| corrupted `0.044716` used to verify constant-value rejection soundness.
+data GeluCoeff = GeluCoeffCanonical | GeluCoeffCorrupted
+
+geluCoeffBits : GeluCoeff -> Bits64
+geluCoeffBits GeluCoeffCanonical = f64GeluCoeffBits
+geluCoeffBits GeluCoeffCorrupted = f64BadGeluCoeffBits
 
 data ContractionMode = ModeMmaContract | ModeExactOrder
 
@@ -197,11 +221,21 @@ profileEmitter EmitM2Live      = emitMetal
 profileEmitter EmitM6Smoke     = emitMetalM6
 profileEmitter EmitM4CoopSmoke = emitMetal4CoopTensor
 
+||| Legal dense contraction execution contract.
+||| Exact-order (`flags = 0`) is paired strictly with live row-major M2 verification,
+||| making un-oracled `(RhsTransposed, ModeExactOrder)` and emit-only exact cases unrepresentable.
+data DenseMode
+  = DenseMma RhsLayout EmitProfile
+  | DenseExact
+
 data ManifestKind
   = KindDense
+  | KindDenseBT
   | KindDenseExact
   | KindGeGlu
   | KindGateUpGeGluFused
+  | KindGateUpGeGluFusedBT
+  | KindGateUpBadConst
   | KindSoftmax
   | KindSoftmaxStrict
   | KindVocabOnline
@@ -210,57 +244,19 @@ data ManifestKind
   | KindEmitOnly
 
 manifestKindStr : ManifestKind -> String
-manifestKindStr KindDense            = "dense"
-manifestKindStr KindDenseExact       = "dense_exact"
-manifestKindStr KindGeGlu            = "geglu"
-manifestKindStr KindGateUpGeGluFused = "gateup_geglu_fused"
-manifestKindStr KindSoftmax          = "softmax"
-manifestKindStr KindSoftmaxStrict    = "softmax_strict"
-manifestKindStr KindVocabOnline      = "vocab_online"
-manifestKindStr KindRowSum           = "row_sum"
-manifestKindStr KindRowSumStrict     = "row_sum_strict"
-manifestKindStr KindEmitOnly         = "emit_only"
-
-data WorkloadBody : Type where
-  WDense            : (rows : Nat) -> (cols : Nat) -> (inner : Nat) -> DensePrec -> ContractionMode -> EmitProfile -> WorkloadBody
-  WGeGlu            : (rows : Nat) -> (halfCols : Nat) -> WorkloadBody
-  WGateUpGeGluFused : (rows : Nat) -> (halfCols : Nat) -> (inner : Nat) -> WorkloadBody
-  WSoftmax          : (rows : Nat) -> (cols : Nat) -> ReduceOrder -> WorkloadBody
-  WVocabOnline      : (rows : Nat) -> (cols : Nat) -> WorkloadBody
-  WRowSum           : (rows : Nat) -> (cols : Nat) -> ReduceOrder -> WorkloadBody
-
-record WorkloadSpec where
-  constructor MkWorkloadSpec
-  name : String
-  body : WorkloadBody
-
-workloadManifestKind : WorkloadBody -> ManifestKind
-workloadManifestKind (WDense _ _ _ _ ModeMmaContract EmitM2Live) = KindDense
-workloadManifestKind (WDense _ _ _ _ ModeExactOrder  EmitM2Live) = KindDenseExact
-workloadManifestKind (WDense _ _ _ _ _               _)          = KindEmitOnly
-workloadManifestKind (WGeGlu _ _)                                = KindGeGlu
-workloadManifestKind (WGateUpGeGluFused _ _ _)                   = KindGateUpGeGluFused
-workloadManifestKind (WSoftmax _ _ OrderReassoc)                 = KindSoftmax
-workloadManifestKind (WSoftmax _ _ OrderStrictFmaOnly)           = KindSoftmaxStrict
-workloadManifestKind (WVocabOnline _ _)                          = KindVocabOnline
-workloadManifestKind (WRowSum _ _ OrderReassoc)                  = KindRowSum
-workloadManifestKind (WRowSum _ _ OrderStrictFmaOnly)            = KindRowSumStrict
-
-workloadProfile : WorkloadBody -> EmitProfile
-workloadProfile (WDense _ _ _ _ _ prof) = prof
-workloadProfile _                       = EmitM2Live
-
-workloadDTypes : WorkloadBody -> (ElemDType, ElemDType)
-workloadDTypes (WDense _ _ _ prec _ _) = (denseInDType prec, denseOutDType prec)
-workloadDTypes _                       = (DtF32, DtF32)
-
-workloadDims : WorkloadBody -> (Nat, Nat, Nat)
-workloadDims (WDense m n k _ _ _)      = (m, n, k)
-workloadDims (WGeGlu m n)              = (m, n, 0)
-workloadDims (WGateUpGeGluFused m n k) = (m, n, k)
-workloadDims (WSoftmax m n _)          = (m, n, 0)
-workloadDims (WVocabOnline m n)        = (m, n, 0)
-workloadDims (WRowSum m n _)           = (m, n, 0)
+manifestKindStr KindDense              = "dense"
+manifestKindStr KindDenseBT            = "dense_bt"
+manifestKindStr KindDenseExact         = "dense_exact"
+manifestKindStr KindGeGlu              = "geglu"
+manifestKindStr KindGateUpGeGluFused   = "gateup_geglu_fused"
+manifestKindStr KindGateUpGeGluFusedBT = "gateup_geglu_fused_bt"
+manifestKindStr KindGateUpBadConst     = "gateup_bad_const"
+manifestKindStr KindSoftmax            = "softmax"
+manifestKindStr KindSoftmaxStrict      = "softmax_strict"
+manifestKindStr KindVocabOnline        = "vocab_online"
+manifestKindStr KindRowSum             = "row_sum"
+manifestKindStr KindRowSumStrict       = "row_sum_strict"
+manifestKindStr KindEmitOnly           = "emit_only"
 
 ||| Closed expected launch contract coupling `usesMma`, `usesWarp`, and `launchMode`.
 ||| Contradictory combinations (such as MMA with `group_per_row` or warp reduction with
@@ -288,29 +284,92 @@ expectedUsesWarp ExpectGroupPerRow = True
 expectedUsesWarp ExpectWarpPerRow  = True
 expectedUsesWarp _                 = False
 
-workloadExpectedLaunch : WorkloadBody -> ExpectedLaunch
-workloadExpectedLaunch (WDense _ _ _ _ ModeMmaContract _) = ExpectTiledMma
-workloadExpectedLaunch (WDense _ _ _ _ ModeExactOrder  _) = ExpectElement2D
-workloadExpectedLaunch (WGeGlu _ _)                       = ExpectElement2D
-workloadExpectedLaunch (WGateUpGeGluFused _ _ _)          = ExpectElement2D
-workloadExpectedLaunch (WSoftmax _ _ OrderReassoc)        = ExpectGroupPerRow
-workloadExpectedLaunch (WSoftmax _ _ OrderStrictFmaOnly)  = ExpectElement1D
-workloadExpectedLaunch (WVocabOnline _ _)                 = ExpectGroupPerRow
-workloadExpectedLaunch (WRowSum _ _ OrderReassoc)         = ExpectWarpPerRow
-workloadExpectedLaunch (WRowSum _ _ OrderStrictFmaOnly)   = ExpectElement1D
+data WorkloadBody : Type where
+  WDense            : (rows : Nat) -> (cols : Nat) -> (inner : Nat) ->
+                      DensePrec -> DenseMode -> WorkloadBody
+  WGeGlu            : (rows : Nat) -> (halfCols : Nat) -> WorkloadBody
+  WGateUpGeGluFused : (rows : Nat) -> (halfCols : Nat) -> (inner : Nat) ->
+                      (prec : DensePrec) -> {auto 0 accF32 : denseAccDType prec = DtF32} ->
+                      RhsLayout -> WorkloadBody
+  WGateUpBadConst   : (rows : Nat) -> (halfCols : Nat) -> (inner : Nat) -> WorkloadBody
+  WSoftmax          : (rows : Nat) -> (cols : Nat) -> ReduceOrder -> WorkloadBody
+  WVocabOnline      : (rows : Nat) -> (cols : Nat) -> WorkloadBody
+  WRowSum           : (rows : Nat) -> (cols : Nat) -> ReduceOrder -> WorkloadBody
+
+record WorkloadSpec where
+  constructor MkWorkloadSpec
+  name : String
+  body : WorkloadBody
+
+||| Single-dispatch workload metadata table derived once from `WorkloadBody` so
+||| manifest kind, target profile, element dtypes, dimensions, and expected launch
+||| can never drift across separate tag switches.
+record WorkloadMeta where
+  constructor MkWorkloadMeta
+  wmKind     : ManifestKind
+  wmProfile  : EmitProfile
+  wmInDt     : ElemDType
+  wmOutDt    : ElemDType
+  wmM        : Nat
+  wmN        : Nat
+  wmK        : Nat
+  wmExpected : ExpectedLaunch
+
+workloadMeta : WorkloadBody -> WorkloadMeta
+workloadMeta (WDense m n k prec (DenseMma layout prof)) =
+  let ps = densePrecSpec prec
+      kd = case prof of
+             EmitM2Live => case layout of
+                             RhsNormal     => KindDense
+                             RhsTransposed => KindDenseBT
+             _          => KindEmitOnly
+  in MkWorkloadMeta kd prof ps.inDt ps.outDt m n k ExpectTiledMma
+workloadMeta (WDense m n k prec DenseExact) =
+  let ps = densePrecSpec prec
+  in MkWorkloadMeta KindDenseExact EmitM2Live ps.inDt ps.outDt m n k ExpectElement2D
+workloadMeta (WGeGlu m n) =
+  MkWorkloadMeta KindGeGlu EmitM2Live DtF32 DtF32 m n 0 ExpectElement2D
+workloadMeta (WGateUpGeGluFused m n k prec layout) =
+  let ps = densePrecSpec prec
+      kd = case layout of
+             RhsNormal     => KindGateUpGeGluFused
+             RhsTransposed => KindGateUpGeGluFusedBT
+  in MkWorkloadMeta kd EmitM2Live ps.inDt ps.outDt m n k ExpectTiledMma
+workloadMeta (WGateUpBadConst m n k) =
+  MkWorkloadMeta KindGateUpBadConst EmitM2Live DtF32 DtF32 m n k ExpectElement2D
+workloadMeta (WSoftmax m n OrderReassoc) =
+  MkWorkloadMeta KindSoftmax EmitM2Live DtF32 DtF32 m n 0 ExpectGroupPerRow
+workloadMeta (WSoftmax m n OrderStrictFmaOnly) =
+  MkWorkloadMeta KindSoftmaxStrict EmitM2Live DtF32 DtF32 m n 0 ExpectElement1D
+workloadMeta (WVocabOnline m n) =
+  MkWorkloadMeta KindVocabOnline EmitM2Live DtF32 DtF32 m n 0 ExpectGroupPerRow
+workloadMeta (WRowSum m n OrderReassoc) =
+  MkWorkloadMeta KindRowSum EmitM2Live DtF32 DtF32 m n 0 ExpectWarpPerRow
+workloadMeta (WRowSum m n OrderStrictFmaOnly) =
+  MkWorkloadMeta KindRowSumStrict EmitM2Live DtF32 DtF32 m n 0 ExpectElement1D
 
 -- 3. Closed 45-Op UOp Graph Builders
 
+||| Emit linear RHS element index for `B[K, rhsCols]` (`RhsNormal`: `k * rhsCols + col`)
+||| or transposed `B[rhsCols, K]` (`RhsTransposed`: `col * kExt + k`).
+emitRhsIndex : RhsLayout -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
+emitRhsIndex RhsNormal r kIdx colIdx rhsCols _ = do
+  rowOff <- emitAlu AluMul i64T r [kIdx, rhsCols]
+  emitAlu AluAdd i64T r [rowOff, colIdx]
+emitRhsIndex RhsTransposed r kIdx colIdx _ kExt = do
+  rowOff <- emitAlu AluMul i64T r [colIdx, kExt]
+  emitAlu AluAdd i64T r [rowOff, kIdx]
+
 ||| Overflow-safe GeGLU activation in FP32:
-||| `0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3))) * u`
+||| `0.5 * g * (1 + tanh(sqrt(2/pi) * (g + c * g^3))) * u`
 ||| with `tanh(z)` evaluated via negative-exponent `exp(-2|z|)` so large `|z|` never overflows.
-emitGeGluF32 : RegionId -> UOpId -> UOpId -> BuildM UOpId
-emitGeGluF32 r g u = do
+emitGeGluF32 : GeluCoeff -> RegionId -> UOpId -> UOpId -> BuildM UOpId
+emitGeGluF32 coeff r g u = do
   cZero   <- emitFloatBits TF32 f64PosZeroBits r
   cHalf   <- emitFloatBits TF32 f64HalfBits r
   cOne    <- emitFloatBits TF32 f64OneBits r
   cTwo    <- emitFloatBits TF32 f64TwoBits r
-  cCoeff  <- emitFloatBits TF32 f64GeluCoeffBits r
+  cCoeff  <- emitFloatBits TF32 (geluCoeffBits coeff) r
   cScale  <- emitFloatBits TF32 f64Sqrt2OverPiBits r
   g2      <- emitAlu AluFMul TF32 r [g, g]
   g3      <- emitAlu AluFMul TF32 r [g2, g]
@@ -332,47 +391,51 @@ emitGeGluF32 r g u = do
   geluG   <- emitAlu AluFMul TF32 r [halfG, oneTh]
   emitAlu AluFMul TF32 r [geluG, u]
 
-||| Row-major dense contraction `C[m, n] = sum_k A[m, k] * B[k, n]` with static extents.
+||| Dense contraction `C[m, n] = sum_k A[m, k] * B(...)` with static extents.
+||| Supports row-major `B[K, N]` (`RhsNormal`) and transposed `B[N, K]` (`RhsTransposed`),
+||| inside-reduction widening (`inT /= accT`), and post-reduction narrowing (`accT /= outT`).
 ||| `ModeMmaContract` sets `nfFpContract` on `OpReduce`; `ModeExactOrder` sets `flags = 0`.
-mkDenseFn : String -> Nat -> Nat -> Nat -> DensePrec -> ContractionMode -> FnGraph
-mkDenseFn nm rows cols inner prec mode =
-  let inT   = elemTy (denseInDType prec)
-      outT  = elemTy (denseOutDType prec)
+mkDenseFn : String -> Nat -> Nat -> Nat -> DensePrec -> RhsLayout -> ContractionMode -> FnGraph
+mkDenseFn nm rows cols inner prec layout mode =
+  let ps    = densePrecSpec prec
+      inT   = elemTy ps.inDt
+      accT  = elemTy ps.accDt
+      outT  = elemTy ps.outDt
       aT    = TLArray 1 inT
       cT    = TLArray 1 outT
       redFl : Bits16 = case mode of
                          ModeMmaContract => nfGpuKernel .|. nfFpContract
                          ModeExactOrder  => 0
   in buildFnGraph nm [(aT, Borrow), (aT, Borrow), (cT, Unique)] TUnit $ do
-       pA  <- emitParam 0 Borrow aT 0
-       pB  <- emitParam 1 Borrow aT 0
-       pC  <- emitParam 2 Unique cT 0
-       cM  <- emitI64 (cast rows) 0
-       cN  <- emitI64 (cast cols) 0
-       cK  <- emitI64 (cast inner) 0
-       pI  <- emitParam 0 Borrow i64T 1
-       pJ  <- emitParam 0 Borrow i64T 2
-       z0  <- emitZero outT 2
-       pKi <- emitParam 0 Borrow i64T 3
-       iK  <- emitAlu AluMul i64T 3 [pI, cK]
-       aIx <- emitAlu AluAdd i64T 3 [iK, pKi]
-       aV  <- emitLoad inT 3 pA aIx
-       kN  <- emitAlu AluMul i64T 3 [pKi, cN]
-       bIx <- emitAlu AluAdd i64T 3 [kN, pJ]
-       bV  <- emitLoad inT 3 pB bIx
-       aW  <- if denseNeedsWiden prec then emitCast CastNumWiden outT 3 aV else pure aV
-       bW  <- if denseNeedsWiden prec then emitCast CastNumWiden outT 3 bV else pure bV
-       pr  <- emitAlu AluFMul outT 3 [aW, bW]
-       r3t <- emitReturn 3 pr
-       red <- emitReduce redFl AcAdd outT 2 cK z0 3
-       iN  <- emitAlu AluMul i64T 2 [pI, cN]
-       cIx <- emitAlu AluAdd i64T 2 [iN, pJ]
-       stC <- emitStore 2 pC cIx red
-       r2t <- emitUnitRet 2
-       rnN <- emitRange nfGpuKernel AxisGlobal 1 cN 2
-       r1t <- emitUnitRet 1
-       rnM <- emitRange nfGpuKernel AxisGlobal 0 cM 1
-       r0t <- emitUnitRet 0
+       pA   <- emitParam 0 Borrow aT 0
+       pB   <- emitParam 1 Borrow aT 0
+       pC   <- emitParam 2 Unique cT 0
+       cM   <- emitI64 (cast rows) 0
+       cN   <- emitI64 (cast cols) 0
+       cK   <- emitI64 (cast inner) 0
+       pI   <- emitParam 0 Borrow i64T 1
+       pJ   <- emitParam 0 Borrow i64T 2
+       z0   <- emitZero accT 2
+       pKi  <- emitParam 0 Borrow i64T 3
+       iK   <- emitAlu AluMul i64T 3 [pI, cK]
+       aIx  <- emitAlu AluAdd i64T 3 [iK, pKi]
+       aV   <- emitLoad inT 3 pA aIx
+       bIx  <- emitRhsIndex layout 3 pKi pJ cN cK
+       bV   <- emitLoad inT 3 pB bIx
+       aW   <- if inT /= accT then emitCast CastNumWiden accT 3 aV else pure aV
+       bW   <- if inT /= accT then emitCast CastNumWiden accT 3 bV else pure bV
+       pr   <- emitAlu AluFMul accT 3 [aW, bW]
+       r3t  <- emitReturn 3 pr
+       red  <- emitReduce redFl AcAdd accT 2 cK z0 3
+       outV <- if accT /= outT then emitCast CastNumNarrow outT 2 red else pure red
+       iN   <- emitAlu AluMul i64T 2 [pI, cN]
+       cIx  <- emitAlu AluAdd i64T 2 [iN, pJ]
+       stC  <- emitStore 2 pC cIx outV
+       r2t  <- emitUnitRet 2
+       rnN  <- emitRange nfGpuKernel AxisGlobal 1 cN 2
+       r1t  <- emitUnitRet 1
+       rnM  <- emitRange nfGpuKernel AxisGlobal 0 cM 1
+       r0t  <- emitUnitRet 0
        pure [ MkRegionNode 0 Nothing  RgnFnBody     [pA, pB, pC] [rnM]      r0t
             , MkRegionNode 1 (Just 0) RgnRangeBody  [pI]         [rnN]      r1t
             , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ]         [red, stC] r2t
@@ -397,7 +460,7 @@ mkGeGluFn nm rows halfCols =
        uIx   <- emitAlu AluAdd i64T 2 [uBase, pJ]
        gV    <- emitLoad TF32 2 pH gIx
        uV    <- emitLoad TF32 2 pH uIx
-       res   <- emitGeGluF32 2 gV uV
+       res   <- emitGeGluF32 GeluCoeffCanonical 2 gV uV
        oRow  <- emitAlu AluMul i64T 2 [pI, cN]
        oIx   <- emitAlu AluAdd i64T 2 [oRow, pJ]
        stO   <- emitStore 2 pO oIx res
@@ -411,59 +474,87 @@ mkGeGluFn nm rows halfCols =
             , MkRegionNode 2 (Just 1) RgnRangeBody [pJ]     [gV, uV, stO]  r2t ]
 
 ||| Single-kernel fused GateUp + GeGLU with two `OpReduce AcAdd`s (`nfFpContract`)
-||| over packed weights `B[K, 2*halfCols]`. Demonstrates honest scalar fallback when
-||| `checkDenseContraction` refuses multi-reduction epilogues.
-mkGateUpGeGluFusedFn : String -> Nat -> Nat -> Nat -> FnGraph
-mkGateUpGeGluFusedFn nm rows halfCols inner =
-  let fArr     = TLArray 1 TF32
+||| over packed weights `B[K, 2*halfCols]` (`RhsNormal`) or `B[2*halfCols, K]`
+||| (`RhsTransposed`). Widens narrow inputs to `TF32` inside both reductions,
+||| evaluates overflow-safe GeGLU in `TF32`, and narrows post-activation when `outT /= TF32`.
+mkGateUpGeGluFusedWithCoeff : String -> Nat -> Nat -> Nat ->
+                              (prec : DensePrec) ->
+                              {auto 0 accF32 : denseAccDType prec = DtF32} ->
+                              RhsLayout -> GeluCoeff -> FnGraph
+mkGateUpGeGluFusedWithCoeff nm rows halfCols inner prec layout coeff =
+  let ps       = densePrecSpec prec
+      inT      = elemTy ps.inDt
+      outT     = elemTy ps.outDt
+      aT       = TLArray 1 inT
+      oT       = TLArray 1 outT
       fullCols = halfCols + halfCols
       redFl    = nfGpuKernel .|. nfFpContract
-  in buildFnGraph nm [(fArr, Borrow), (fArr, Borrow), (fArr, Unique)] TUnit $ do
-       pA      <- emitParam 0 Borrow fArr 0
-       pB      <- emitParam 1 Borrow fArr 0
-       pO      <- emitParam 2 Unique fArr 0
-       cM      <- emitI64 (cast rows) 0
-       cN      <- emitI64 (cast halfCols) 0
-       cFull   <- emitI64 (cast fullCols) 0
-       cK      <- emitI64 (cast inner) 0
-       pI      <- emitParam 0 Borrow i64T 1
-       pJ      <- emitParam 0 Borrow i64T 2
-       z0      <- emitZero TF32 2
-       jUp     <- emitAlu AluAdd i64T 2 [pJ, cN]
-       pK1     <- emitParam 0 Borrow i64T 3
-       iK1     <- emitAlu AluMul i64T 3 [pI, cK]
-       aIx1    <- emitAlu AluAdd i64T 3 [iK1, pK1]
-       aV1     <- emitLoad TF32 3 pA aIx1
-       kF1     <- emitAlu AluMul i64T 3 [pK1, cFull]
-       bIx1    <- emitAlu AluAdd i64T 3 [kF1, pJ]
-       bV1     <- emitLoad TF32 3 pB bIx1
-       pr1     <- emitAlu AluFMul TF32 3 [aV1, bV1]
-       r3t     <- emitReturn 3 pr1
-       redGate <- emitReduce redFl AcAdd TF32 2 cK z0 3
-       pK2     <- emitParam 0 Borrow i64T 4
-       iK2     <- emitAlu AluMul i64T 4 [pI, cK]
-       aIx2    <- emitAlu AluAdd i64T 4 [iK2, pK2]
-       aV2     <- emitLoad TF32 4 pA aIx2
-       kF2     <- emitAlu AluMul i64T 4 [pK2, cFull]
-       bIx2    <- emitAlu AluAdd i64T 4 [kF2, jUp]
-       bV2     <- emitLoad TF32 4 pB bIx2
-       pr2     <- emitAlu AluFMul TF32 4 [aV2, bV2]
-       r4t     <- emitReturn 4 pr2
-       redUp   <- emitReduce redFl AcAdd TF32 2 cK z0 4
-       res     <- emitGeGluF32 2 redGate redUp
-       oRow    <- emitAlu AluMul i64T 2 [pI, cN]
-       oIx     <- emitAlu AluAdd i64T 2 [oRow, pJ]
-       stO     <- emitStore 2 pO oIx res
-       r2t     <- emitUnitRet 2
-       rnN     <- emitRange nfGpuKernel AxisGlobal 1 cN 2
-       r1t     <- emitUnitRet 1
-       rnM     <- emitRange nfGpuKernel AxisGlobal 0 cM 1
-       r0t     <- emitUnitRet 0
+  in buildFnGraph nm [(aT, Borrow), (aT, Borrow), (oT, Unique)] TUnit $ do
+       pA        <- emitParam 0 Borrow aT 0
+       pB        <- emitParam 1 Borrow aT 0
+       pO        <- emitParam 2 Unique oT 0
+       cM        <- emitI64 (cast rows) 0
+       cN        <- emitI64 (cast halfCols) 0
+       cK        <- emitI64 (cast inner) 0
+       rhsStride <- case layout of
+                      RhsNormal     => emitI64 (cast fullCols) 0
+                      RhsTransposed => pure cK
+       pI        <- emitParam 0 Borrow i64T 1
+       pJ        <- emitParam 0 Borrow i64T 2
+       z0        <- emitZero TF32 2
+       jUp       <- emitAlu AluAdd i64T 2 [pJ, cN]
+       pK1       <- emitParam 0 Borrow i64T 3
+       iK1       <- emitAlu AluMul i64T 3 [pI, cK]
+       aIx1      <- emitAlu AluAdd i64T 3 [iK1, pK1]
+       aV1       <- emitLoad inT 3 pA aIx1
+       bIx1      <- emitRhsIndex layout 3 pK1 pJ rhsStride cK
+       bV1       <- emitLoad inT 3 pB bIx1
+       aW1       <- if inT /= TF32 then emitCast CastNumWiden TF32 3 aV1 else pure aV1
+       bW1       <- if inT /= TF32 then emitCast CastNumWiden TF32 3 bV1 else pure bV1
+       pr1       <- emitAlu AluFMul TF32 3 [aW1, bW1]
+       r3t       <- emitReturn 3 pr1
+       redGate   <- emitReduce redFl AcAdd TF32 2 cK z0 3
+       pK2       <- emitParam 0 Borrow i64T 4
+       iK2       <- emitAlu AluMul i64T 4 [pI, cK]
+       aIx2      <- emitAlu AluAdd i64T 4 [iK2, pK2]
+       aV2       <- emitLoad inT 4 pA aIx2
+       bIx2      <- emitRhsIndex layout 4 pK2 jUp rhsStride cK
+       bV2       <- emitLoad inT 4 pB bIx2
+       aW2       <- if inT /= TF32 then emitCast CastNumWiden TF32 4 aV2 else pure aV2
+       bW2       <- if inT /= TF32 then emitCast CastNumWiden TF32 4 bV2 else pure bV2
+       pr2       <- emitAlu AluFMul TF32 4 [aW2, bW2]
+       r4t       <- emitReturn 4 pr2
+       redUp     <- emitReduce redFl AcAdd TF32 2 cK z0 4
+       resF32    <- emitGeGluF32 coeff 2 redGate redUp
+       resOut    <- if outT /= TF32 then emitCast CastNumNarrow outT 2 resF32 else pure resF32
+       oRow      <- emitAlu AluMul i64T 2 [pI, cN]
+       oIx       <- emitAlu AluAdd i64T 2 [oRow, pJ]
+       stO       <- emitStore 2 pO oIx resOut
+       r2t       <- emitUnitRet 2
+       rnN       <- emitRange nfGpuKernel AxisGlobal 1 cN 2
+       r1t       <- emitUnitRet 1
+       rnM       <- emitRange nfGpuKernel AxisGlobal 0 cM 1
+       r0t       <- emitUnitRet 0
        pure [ MkRegionNode 0 Nothing  RgnFnBody     [pA, pB, pO] [rnM]                  r0t
             , MkRegionNode 1 (Just 0) RgnRangeBody  [pI]         [rnN]                  r1t
             , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ]         [redGate, redUp, stO]  r2t
             , MkRegionNode 3 (Just 2) RgnReduceBody [pK1]        [aV1, bV1]             r3t
             , MkRegionNode 4 (Just 2) RgnReduceBody [pK2]        [aV2, bV2]             r4t ]
+
+mkGateUpGeGluFusedFn : String -> Nat -> Nat -> Nat ->
+                       (prec : DensePrec) ->
+                       {auto 0 accF32 : denseAccDType prec = DtF32} ->
+                       RhsLayout -> FnGraph
+mkGateUpGeGluFusedFn nm rows halfCols inner prec layout =
+  mkGateUpGeGluFusedWithCoeff nm rows halfCols inner prec layout GeluCoeffCanonical
+
+||| Negative soundness workload: shares the exact `FnGraph` structure of
+||| `mkGateUpGeGluFusedFn` except the GELU cubic constant is `0.044716`
+||| (`0x3FA6E503FB374363` -> F32 `0x3D372820` /= `0x3D372713`). Must be rejected
+||| by `parseContractionGraph` and fall back honestly to `element_2d` (`usesMma = 0`).
+mkGateUpBadConstFn : String -> Nat -> Nat -> Nat -> FnGraph
+mkGateUpBadConstFn nm rows halfCols inner =
+  mkGateUpGeGluFusedWithCoeff nm rows halfCols inner PrecF32 RhsNormal GeluCoeffCorrupted
 
 ||| Row-wise Softmax `(pX, pO, pR, pC)`.
 ||| Uses `-INFINITY` seed for `AcMax` and `AxisLoop` for the writeback range so
@@ -601,46 +692,64 @@ mkRowSumFn nm ord =
 
 buildWorkloadGraph : WorkloadSpec -> FnGraph
 buildWorkloadGraph w = case w.body of
-  WDense m n k prec mode _ => mkDenseFn w.name m n k prec mode
-  WGeGlu m halfN           => mkGeGluFn w.name m halfN
-  WGateUpGeGluFused m n k  => mkGateUpGeGluFusedFn w.name m n k
-  WSoftmax _ _ ord         => mkSoftmaxFn w.name ord
-  WVocabOnline _ _         => mkVocabOnlineFn w.name OrderReassoc
-  WRowSum _ _ ord          => mkRowSumFn w.name ord
+  WDense m n k prec (DenseMma layout _)      => mkDenseFn w.name m n k prec layout ModeMmaContract
+  WDense m n k prec DenseExact               => mkDenseFn w.name m n k prec RhsNormal ModeExactOrder
+  WGeGlu m halfN                             => mkGeGluFn w.name m halfN
+  WGateUpGeGluFused m n k prec {accF32} lay  => mkGateUpGeGluFusedFn w.name m n k prec {accF32} lay
+  WGateUpBadConst m n k                      => mkGateUpBadConstFn w.name m n k
+  WSoftmax _ _ ord                           => mkSoftmaxFn w.name ord
+  WVocabOnline _ _                           => mkVocabOnlineFn w.name OrderReassoc
+  WRowSum _ _ ord                            => mkRowSumFn w.name ord
 
 -- 4. Complete Workload Catalog (Shapes Strictly in M x N x K Order)
 
 allWorkloads : List WorkloadSpec
 allWorkloads =
-  [ -- Dense 256x2816x2816
-    MkWorkloadSpec "dense_256x2816x2816_f32"      (WDense 256 2816 2816 PrecF32     ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "dense_256x2816x2816_f16_f32"  (WDense 256 2816 2816 PrecF16F32  ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "dense_256x2816x2816_f16"      (WDense 256 2816 2816 PrecF16     ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "dense_256x2816x2816_bf16_f32" (WDense 256 2816 2816 PrecBF16F32 ModeMmaContract EmitM2Live)
+  [ -- Dense 256x2816x2816 (row-major B[K, N])
+    MkWorkloadSpec "dense_256x2816x2816_f32"      (WDense 256 2816 2816 PrecF32     (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "dense_256x2816x2816_f16_f32"  (WDense 256 2816 2816 PrecF16F32  (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "dense_256x2816x2816_f16"      (WDense 256 2816 2816 PrecF16     (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "dense_256x2816x2816_bf16_f32" (WDense 256 2816 2816 PrecBF16F32 (DenseMma RhsNormal EmitM2Live))
+    -- Post-reduction narrow casts (widen in reduction -> F32 acc -> narrow after reduction)
+  , MkWorkloadSpec "dense_cast_256x2816x2816_f16_to_f16"   (WDense 256 2816 2816 PrecF16F32CastF16   (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "dense_cast_256x2816x2816_bf16_to_bf16" (WDense 256 2816 2816 PrecBF16F32CastBF16 (DenseMma RhsNormal EmitM2Live))
+    -- Transposed RHS B[N, K] dense contractions
+  , MkWorkloadSpec "dense_bt_256x2816x2816_f32"            (WDense 256 2816   2816 PrecF32     (DenseMma RhsTransposed EmitM2Live))
+  , MkWorkloadSpec "dense_bt_256x2816x2816_f16_f32"        (WDense 256 2816   2816 PrecF16F32  (DenseMma RhsTransposed EmitM2Live))
+  , MkWorkloadSpec "dense_bt_256x2816x2816_bf16_f32"       (WDense 256 2816   2816 PrecBF16F32 (DenseMma RhsTransposed EmitM2Live))
+  , MkWorkloadSpec "odd_bt_17x35x53_f16_f32"               (WDense 17  35     53   PrecF16F32  (DenseMma RhsTransposed EmitM2Live))
+  , MkWorkloadSpec "vocab_lmhead_bt_256x262144x2816_f16_f32" (WDense 256 262144 2816 PrecF16F32 (DenseMma RhsTransposed EmitM2Live))
     -- Strict arithmetic (FpExactOrder, flags = 0, no nfFpContract)
-  , MkWorkloadSpec "dense_exact_64x64x64_f32"     (WDense 64 64 64 PrecF32 ModeExactOrder EmitM2Live)
+  , MkWorkloadSpec "dense_exact_64x64x64_f32"     (WDense 64 64 64 PrecF32 DenseExact)
     -- Odd tails (non-multiple-of-tile M, N, K)
-  , MkWorkloadSpec "odd_17x35x53_f32"             (WDense 17  35   53   PrecF32     ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "odd_17x35x53_f16_f32"         (WDense 17  35   53   PrecF16F32  ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "odd_17x35x53_bf16_f32"        (WDense 17  35   53   PrecBF16F32 ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "odd_131x705x355_f16_f32"      (WDense 131 705  355  PrecF16F32  ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "odd_255x2813x2819_f32"        (WDense 255 2813 2819 PrecF32     ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "odd_255x2813x2819_f16_f32"    (WDense 255 2813 2819 PrecF16F32  ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "odd_255x2813x2819_bf16_f32"   (WDense 255 2813 2819 PrecBF16F32 ModeMmaContract EmitM2Live)
+  , MkWorkloadSpec "odd_17x35x53_f32"             (WDense 17  35   53   PrecF32     (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "odd_17x35x53_f16_f32"         (WDense 17  35   53   PrecF16F32  (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "odd_17x35x53_bf16_f32"        (WDense 17  35   53   PrecBF16F32 (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "odd_131x705x355_f16_f32"      (WDense 131 705  355  PrecF16F32  (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "odd_255x2813x2819_f32"        (WDense 255 2813 2819 PrecF32     (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "odd_255x2813x2819_f16_f32"    (WDense 255 2813 2819 PrecF16F32  (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "odd_255x2813x2819_bf16_f32"   (WDense 255 2813 2819 PrecBF16F32 (DenseMma RhsNormal EmitM2Live))
     -- Packed-output QKV (256x8192x2816, N = 4096 + 2048 + 2048)
-  , MkWorkloadSpec "qkv_256x8192x2816_f32"        (WDense 256 8192 2816 PrecF32     ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "qkv_256x8192x2816_f16_f32"    (WDense 256 8192 2816 PrecF16F32  ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "qkv_256x8192x2816_bf16_f32"   (WDense 256 8192 2816 PrecBF16F32 ModeMmaContract EmitM2Live)
-    -- GateUp + GeGLU (256x4224x2816 -> 256x2112)
-  , MkWorkloadSpec "gateup_256x4224x2816_f32"          (WDense 256 4224 2816 PrecF32     ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "gateup_256x4224x2816_f16_f32"      (WDense 256 4224 2816 PrecF16F32  ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "gateup_256x4224x2816_bf16_f32"     (WDense 256 4224 2816 PrecBF16F32 ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "geglu_256x2112_f32"                (WGeGlu 256 2112)
-  , MkWorkloadSpec "gateup_geglu_fused_256x2112x2816_f32" (WGateUpGeGluFused 256 2112 2816)
+  , MkWorkloadSpec "qkv_256x8192x2816_f32"        (WDense 256 8192 2816 PrecF32     (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "qkv_256x8192x2816_f16_f32"    (WDense 256 8192 2816 PrecF16F32  (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "qkv_256x8192x2816_bf16_f32"   (WDense 256 8192 2816 PrecBF16F32 (DenseMma RhsNormal EmitM2Live))
+    -- GateUp + GeGLU (256x4224x2816 -> 256x2112) & paired-accumulator fused MMA
+  , MkWorkloadSpec "gateup_256x4224x2816_f32"               (WDense 256 4224 2816 PrecF32     (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "gateup_256x4224x2816_f16_f32"           (WDense 256 4224 2816 PrecF16F32  (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "gateup_256x4224x2816_bf16_f32"          (WDense 256 4224 2816 PrecBF16F32 (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "geglu_256x2112_f32"                     (WGeGlu 256 2112)
+  , MkWorkloadSpec "gateup_geglu_fused_256x2112x2816_f32"      (WGateUpGeGluFused 256 2112 2816 PrecF32           RhsNormal)
+  , MkWorkloadSpec "gateup_geglu_fused_256x2112x2816_f16_f32"  (WGateUpGeGluFused 256 2112 2816 PrecF16F32        RhsNormal)
+  , MkWorkloadSpec "gateup_geglu_fused_256x2112x2816_bf16_f32" (WGateUpGeGluFused 256 2112 2816 PrecBF16F32       RhsNormal)
+  , MkWorkloadSpec "gateup_geglu_fused_256x2112x2816_f16_cast" (WGateUpGeGluFused 256 2112 2816 PrecF16F32CastF16 RhsNormal)
+  , MkWorkloadSpec "gateup_geglu_fused_odd_17x35x53_f32"       (WGateUpGeGluFused 17  35   53   PrecF32           RhsNormal)
+  , MkWorkloadSpec "gateup_geglu_fused_bt_256x2112x2816_f16_f32" (WGateUpGeGluFused 256 2112 2816 PrecF16F32      RhsTransposed)
+    -- Negative soundness check: corrupted GELU constant 0.044716 must refuse MMA
+  , MkWorkloadSpec "gateup_bad_const_17x35x53_f32"             (WGateUpBadConst 17 35 53)
     -- Vocabulary 256x262144x2816 + row-wise Softmax + online LSE/Entropy/Max
-  , MkWorkloadSpec "vocab_lmhead_256x262144x2816_f32"      (WDense 256 262144 2816 PrecF32     ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "vocab_lmhead_256x262144x2816_f16_f32"  (WDense 256 262144 2816 PrecF16F32  ModeMmaContract EmitM2Live)
-  , MkWorkloadSpec "vocab_lmhead_256x262144x2816_bf16_f32" (WDense 256 262144 2816 PrecBF16F32 ModeMmaContract EmitM2Live)
+  , MkWorkloadSpec "vocab_lmhead_256x262144x2816_f32"      (WDense 256 262144 2816 PrecF32     (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "vocab_lmhead_256x262144x2816_f16_f32"  (WDense 256 262144 2816 PrecF16F32  (DenseMma RhsNormal EmitM2Live))
+  , MkWorkloadSpec "vocab_lmhead_256x262144x2816_bf16_f32" (WDense 256 262144 2816 PrecBF16F32 (DenseMma RhsNormal EmitM2Live))
   , MkWorkloadSpec "vocab_softmax_256x262144_f32"          (WSoftmax 256 262144 OrderReassoc)
   , MkWorkloadSpec "softmax_1x262144_f32"                  (WSoftmax 1   262144 OrderReassoc)
   , MkWorkloadSpec "softmax_17x1027_f32"                   (WSoftmax 17  1027   OrderReassoc)
@@ -660,8 +769,8 @@ allWorkloads =
   , MkWorkloadSpec "row_sum_strict_fma_only_17x1027_f32"   (WRowSum  17 1027 OrderStrictFmaOnly)
   , MkWorkloadSpec "softmax_strict_fma_only_17x1027_f32"   (WSoftmax 17 1027 OrderStrictFmaOnly)
     -- Target smoke-checks (emit_only)
-  , MkWorkloadSpec "m6_dense_256x2816x2816_bf16_f32"       (WDense 256 2816 2816 PrecBF16F32 ModeMmaContract EmitM6Smoke)
-  , MkWorkloadSpec "m4coop_dense_256x2816x2816_f16_f32"    (WDense 256 2816 2816 PrecF16F32  ModeMmaContract EmitM4CoopSmoke)
+  , MkWorkloadSpec "m6_dense_256x2816x2816_bf16_f32"       (WDense 256 2816 2816 PrecBF16F32 (DenseMma RhsNormal EmitM6Smoke))
+  , MkWorkloadSpec "m4coop_dense_256x2816x2816_f16_f32"    (WDense 256 2816 2816 PrecF16F32  (DenseMma RhsNormal EmitM4CoopSmoke))
   ]
 
 -- 5. Boundary Verification, Kernel Extraction, Emission & Manifest Formatting
@@ -713,32 +822,30 @@ verifyLaunchContract nm exp spec =
                   ++ gxRule ++ ", " ++ gyRule ++ ", " ++ gzRule ++ ")")
      else Right (MkVerifiedLaunch gotMode gxRule gyRule gzRule desc)
 
-contractionDiagnostic : FnGraph -> GpuKernelSpec -> VerifiedLaunch -> Maybe String
-contractionDiagnostic fg spec vl =
+contractionDiagnostic : HwTarget -> FnGraph -> GpuKernelSpec -> VerifiedLaunch -> Maybe String
+contractionDiagnostic target fg spec vl =
   case spec.contraction of
     Just _  => Nothing
     Nothing =>
-      let reason = case extractContractionChecked fg of
-                     Left rej => "extractContractionChecked -> " ++ show rej
-                     Right d  =>
-                       case checkDenseContraction fg d of
-                         Left rej => "checkDenseContraction -> " ++ show rej
-                         Right () =>
-                           if d.fpMode == FpExactOrder
-                             then "contraction valid as FpExactOrder (MMA refused to preserve exact reduction order)"
-                             else "contraction schedule rejected by target"
+      let reason = case parseContractionGraph fg of
+                     Left rej => "parseContractionGraph -> " ++ show rej
+                     Right vc =>
+                       let d     = vc.desc
+                           notes = explainContractionSelection (hwProfileForTarget target) d
+                           extra = case notes of
+                                     [] => ""
+                                     _  => " [" ++ joinBy "; " notes ++ "]"
+                       in if d.fpMode == FpExactOrder
+                            then "contraction valid as FpExactOrder (MMA refused to preserve exact reduction order)" ++ extra
+                            else "contraction schedule rejected by target" ++ extra
       in Just (fg.fnName ++ " [" ++ vl.vlDescriptor ++ "]: " ++ reason)
 
 record ManifestCtx where
   constructor MkManifestCtx
   mcWorkload  : WorkloadSpec
+  mcMeta      : WorkloadMeta
   mcSpec      : GpuKernelSpec
   mcLaunch    : VerifiedLaunch
-  mcInDt      : ElemDType
-  mcOutDt     : ElemDType
-  mcM         : Nat
-  mcN         : Nat
-  mcK         : Nat
   mcTileM     : Nat
   mcTileN     : Nat
   mcTileK     : Nat
@@ -749,12 +856,12 @@ record ManifestCtx where
 manifestColumns : Vect 24 (String, ManifestCtx -> String)
 manifestColumns =
   [ ("name",        \c => c.mcWorkload.name)
-  , ("kind",        \c => manifestKindStr (workloadManifestKind c.mcWorkload.body))
-  , ("in_ty",       \c => elemDTypeName c.mcInDt)
-  , ("out_ty",      \c => elemDTypeName c.mcOutDt)
-  , ("M",           \c => show c.mcM)
-  , ("N",           \c => show c.mcN)
-  , ("K",           \c => show c.mcK)
+  , ("kind",        \c => manifestKindStr c.mcMeta.wmKind)
+  , ("in_ty",       \c => elemDTypeName c.mcMeta.wmInDt)
+  , ("out_ty",      \c => elemDTypeName c.mcMeta.wmOutDt)
+  , ("M",           \c => show c.mcMeta.wmM)
+  , ("N",           \c => show c.mcMeta.wmN)
+  , ("K",           \c => show c.mcMeta.wmK)
   , ("launchMode",  \c => c.mcLaunch.vlMode)
   , ("gridXRule",   \c => c.mcLaunch.vlGridXRule)
   , ("gridYRule",   \c => c.mcLaunch.vlGridYRule)
@@ -777,20 +884,19 @@ manifestColumns =
 manifestHeader : String
 manifestHeader = joinBy "\t" (toList (map (\(hdr, _) => hdr) manifestColumns))
 
-formatManifestRow : WorkloadSpec -> GpuKernelSpec -> VerifiedLaunch -> String -> String
-formatManifestRow w spec vl metalFile =
-  let (inDt, outDt) = workloadDTypes w.body
-      (m, n, k)     = workloadDims w.body
-      (tm, tn, tk)  = case spec.contraction of
-                        Just mm => (mm.tile.tileM, mm.tile.tileN, mm.tile.tileK)
-                        Nothing => (0, 0, 0)
-      ctx           = MkManifestCtx w spec vl inDt outDt m n k tm tn tk metalFile
+formatManifestRow : WorkloadSpec -> WorkloadMeta -> GpuKernelSpec -> VerifiedLaunch -> String -> String
+formatManifestRow w meta spec vl metalFile =
+  let (tm, tn, tk) = case spec.contraction of
+                       Just mm => (mm.sched.tileM, mm.sched.tileN, mm.sched.tileK)
+                       Nothing => (0, 0, 0)
+      ctx          = MkManifestCtx w meta spec vl tm tn tk metalFile
   in joinBy "\t" (toList (map (\(_, cell) => cell ctx) manifestColumns))
 
 emitOneWorkload : WorkloadSpec -> Either String EmittedWorkload
 emitOneWorkload w = do
   let fg     = buildWorkloadGraph w
-      prof   = workloadProfile w.body
+      meta   = workloadMeta w.body
+      prof   = meta.wmProfile
       target = profileTarget prof
       file   = w.name ++ ".metal"
   case verifyFn PhPostArrays emptyTypeEnv [] fg of
@@ -799,10 +905,10 @@ emitOneWorkload w = do
       case extractGpuKernelFromFn target fg of
         Nothing   => Left ("extractGpuKernelFromFn returned Nothing for " ++ w.name)
         Just spec => do
-          vl  <- verifyLaunchContract w.name (workloadExpectedLaunch w.body) spec
+          vl  <- verifyLaunchContract w.name meta.wmExpected spec
           res <- profileEmitter prof (MkUIRModule fg.fnName [] [fg]) [spec] target
-          let row  = formatManifestRow w spec vl file
-              diag = contractionDiagnostic fg spec vl
+          let row  = formatManifestRow w meta spec vl file
+              diag = contractionDiagnostic target fg spec vl
           Right (MkEmittedWorkload w.name file res.mslSource row diag)
 
 emitAllWorkloads : List WorkloadSpec -> Either String (List EmittedWorkload)

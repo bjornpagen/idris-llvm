@@ -48,8 +48,11 @@ using Clock = std::chrono::steady_clock;
 enum class KernelKind : uint8_t {
   Dense,
   DenseExact,
+  DenseBT,
   GeGlu,
   GateUpGeGluFused,
+  GateUpGeGluFusedBT,
+  GateUpBadConst,
   Softmax,
   SoftmaxStrict,
   RowSum,
@@ -132,18 +135,38 @@ struct KernelKindInfo {
 
 constexpr KernelKindInfo kindInfo(KernelKind k) {
   switch (k) {
-    case KernelKind::Dense:            return {"dense", true, 2u};
-    case KernelKind::DenseExact:       return {"dense_exact", true, 2u};
-    case KernelKind::GeGlu:            return {"geglu", false, 1u};
-    case KernelKind::GateUpGeGluFused: return {"gateup_geglu_fused", true, 2u};
-    case KernelKind::Softmax:          return {"softmax", false, 3u};
-    case KernelKind::SoftmaxStrict:    return {"softmax_strict", false, 3u};
-    case KernelKind::RowSum:           return {"row_sum", false, 3u};
-    case KernelKind::RowSumStrict:     return {"row_sum_strict", false, 3u};
-    case KernelKind::VocabOnline:      return {"vocab_online", false, 5u};
-    case KernelKind::EmitOnly:         return {"emit_only", false, 0u};
+    case KernelKind::Dense:              return {"dense", true, 2u};
+    case KernelKind::DenseExact:         return {"dense_exact", true, 2u};
+    case KernelKind::DenseBT:            return {"dense_bt", true, 2u};
+    case KernelKind::GeGlu:              return {"geglu", false, 1u};
+    case KernelKind::GateUpGeGluFused:   return {"gateup_geglu_fused", true, 2u};
+    case KernelKind::GateUpGeGluFusedBT: return {"gateup_geglu_fused_bt", true, 2u};
+    case KernelKind::GateUpBadConst:     return {"gateup_bad_const", true, 2u};
+    case KernelKind::Softmax:            return {"softmax", false, 3u};
+    case KernelKind::SoftmaxStrict:      return {"softmax_strict", false, 3u};
+    case KernelKind::RowSum:             return {"row_sum", false, 3u};
+    case KernelKind::RowSumStrict:       return {"row_sum_strict", false, 3u};
+    case KernelKind::VocabOnline:        return {"vocab_online", false, 5u};
+    case KernelKind::EmitOnly:           return {"emit_only", false, 0u};
   }
 }
+
+constexpr KernelKind kAllKernelKinds[] = {
+  KernelKind::Dense,
+  KernelKind::DenseExact,
+  KernelKind::DenseBT,
+  KernelKind::GeGlu,
+  KernelKind::GateUpGeGluFused,
+  KernelKind::GateUpGeGluFusedBT,
+  KernelKind::GateUpBadConst,
+  KernelKind::Softmax,
+  KernelKind::SoftmaxStrict,
+  KernelKind::RowSum,
+  KernelKind::RowSumStrict,
+  KernelKind::VocabOnline,
+  KernelKind::EmitOnly,
+};
+static_assert(std::size(kAllKernelKinds) == static_cast<size_t>(KernelKind::EmitOnly) + 1u);
 
 constexpr const char *kindName(KernelKind k) {
   return kindInfo(k).name;
@@ -177,19 +200,16 @@ constexpr const char *statusName(RunStatus st) {
   }
 }
 
-std::optional<KernelKind> parseKernelKind(std::string_view sv) {
-  if (sv == "dense")              return KernelKind::Dense;
-  if (sv == "dense_exact")        return KernelKind::DenseExact;
-  if (sv == "geglu")              return KernelKind::GeGlu;
-  if (sv == "gateup_geglu_fused") return KernelKind::GateUpGeGluFused;
-  if (sv == "softmax")            return KernelKind::Softmax;
-  if (sv == "softmax_strict")     return KernelKind::SoftmaxStrict;
-  if (sv == "row_sum")            return KernelKind::RowSum;
-  if (sv == "row_sum_strict")     return KernelKind::RowSumStrict;
-  if (sv == "vocab_online")       return KernelKind::VocabOnline;
-  if (sv == "emit_only")          return KernelKind::EmitOnly;
+constexpr std::optional<KernelKind> parseKernelKind(std::string_view sv) {
+  for (KernelKind k : kAllKernelKinds) {
+    if (sv == kindInfo(k).name) return k;
+  }
   return std::nullopt;
 }
+static_assert(parseKernelKind("dense") == KernelKind::Dense);
+static_assert(parseKernelKind("dense_bt") == KernelKind::DenseBT);
+static_assert(parseKernelKind("gateup_geglu_fused_bt") == KernelKind::GateUpGeGluFusedBT);
+static_assert(parseKernelKind("gateup_bad_const") == KernelKind::GateUpBadConst);
 
 std::optional<LaunchMode> parseLaunchMode(std::string_view sv) {
   if (sv == "tiled_mma")     return LaunchMode::TiledMma;
@@ -350,8 +370,11 @@ ScalarBindings buildRuntimeIntParams(const ManifestRow &row) {
       break;
     case KernelKind::Dense:
     case KernelKind::DenseExact:
+    case KernelKind::DenseBT:
     case KernelKind::GeGlu:
     case KernelKind::GateUpGeGluFused:
+    case KernelKind::GateUpGeGluFusedBT:
+    case KernelKind::GateUpBadConst:
     case KernelKind::EmitOnly:
       break;
   }
@@ -1028,21 +1051,72 @@ struct OracleMetrics {
   std::string note;
 };
 
-inline double geluTanhF64(double x) {
+constexpr double kGeluCoeffStd = 0.044715;
+constexpr double kGeluCoeffBad = static_cast<double>(0.044716f);
+
+inline double geluTanhF64(double x, double coeff = kGeluCoeffStd) {
   constexpr double kSqrt2OverPi = 0.79788456080286535587989211986876;
-  constexpr double kCoeff = 0.044715;
-  const double u = kSqrt2OverPi * (x + kCoeff * x * x * x);
+  const double u = kSqrt2OverPi * (x + coeff * x * x * x);
   return 0.5 * x * (1.0 + std::tanh(u));
+}
+
+enum class RhsLayout : uint8_t {
+  RowMajorKN, // B[K, N]: elem(k, n) = k * N + n
+  TransNK,    // B[N, K]: elem(k, n) = n * K + k
+};
+
+// Coordinate transform for RHS matrix B (K*N elements) across [K, N] and [N, K]
+// layouts: elem(k, n) = k * strideK + n * strideN eliminates inner-loop branches.
+struct RhsIndexing {
+  uint64_t strideK;
+  uint64_t strideN;
+
+  constexpr uint64_t at(uint64_t k, uint64_t n) const {
+    return k * strideK + n * strideN;
+  }
+};
+
+constexpr RhsIndexing makeRhsIndexing(RhsLayout layout, uint64_t N, uint64_t K) {
+  switch (layout) {
+    case RhsLayout::RowMajorKN: return {N, 1u};
+    case RhsLayout::TransNK:    return {1u, K};
+  }
+}
+static_assert(makeRhsIndexing(RhsLayout::RowMajorKN, 8u, 5u).at(3u, 6u) == 3u * 8u + 6u);
+static_assert(makeRhsIndexing(RhsLayout::TransNK, 8u, 5u).at(3u, 6u) == 6u * 5u + 3u);
+static_assert(makeRhsIndexing(RhsLayout::TransNK, 16u, 5u).at(3u, 8u + 6u) == (6u + 8u) * 5u + 3u);
+
+enum class DenseOracleMode : uint8_t {
+  Fp64Ref,
+  ExactF32Seq,
+};
+
+// Shared output thresholds for FP32-accumulated contractions with post-reduction
+// narrow casts (F16 / BF16); F32 retains each kernel's strict threshold.
+constexpr double contractionElemTol(DType outTy, double f32ElemTol) {
+  switch (outTy) {
+    case DType::F32:  return f32ElemTol;
+    case DType::F16:  return 2e-2;
+    case DType::BF16: return 6e-2;
+  }
+}
+
+constexpr double contractionRelTol(DType outTy, double f32RelTol) {
+  switch (outTy) {
+    case DType::F32:  return f32RelTol;
+    case DType::F16:  return 2e-3;
+    case DType::BF16: return 8e-3;
+  }
 }
 
 #pragma clang fp contract(off)
 float dotExactF32Seq(const void *bufA, const void *bufB, DType inTy,
-                     uint64_t r, uint64_t c, uint64_t N, uint64_t K) {
+                     uint64_t r, uint64_t c, uint64_t K, RhsIndexing bIdx) {
   float acc = 0.0f;
   const uint64_t aBase = r * K;
   for (uint64_t k = 0; k < K; ++k) {
     const float a = readElemF32(bufA, inTy, aBase + k);
-    const float b = readElemF32(bufB, inTy, k * N + c);
+    const float b = readElemF32(bufB, inTy, bIdx.at(k, c));
     const float prod = a * b;
     acc = acc + prod;
   }
@@ -1119,7 +1193,7 @@ std::vector<std::pair<uint64_t, uint64_t>> buildSampleCoords(
 }
 
 OracleMetrics verifyDenseMatmul(const ManifestRow &row, const void *bufA, const void *bufB,
-                                const void *bufC, bool isExact) {
+                                const void *bufC, DenseOracleMode mode, RhsLayout rhsLayout) {
   OracleMetrics m;
   const uint64_t totalOut = row.M * row.N;
   const OutputScan scan = scanOutputBuffer(bufC, row.outTy, totalOut);
@@ -1128,6 +1202,8 @@ OracleMetrics verifyDenseMatmul(const ManifestRow &row, const void *bufA, const 
 
   const __uint128_t work = static_cast<__uint128_t>(row.M) * row.N * row.K;
   const bool fullCheck = (work <= 64000000ULL);
+  const RhsIndexing bIdx = makeRhsIndexing(rhsLayout, row.N, row.K);
+  const bool isExact = (mode == DenseOracleMode::ExactF32Seq);
 
   double sumSqDiff = 0.0;
   double sumSqRef = 0.0;
@@ -1138,16 +1214,20 @@ OracleMetrics verifyDenseMatmul(const ManifestRow &row, const void *bufA, const 
     const double got = static_cast<double>(gotF32);
     double ref = 0.0;
     double sumAbs = 0.0;
-    if (isExact) {
-      ref = static_cast<double>(dotExactF32Seq(bufA, bufB, row.inTy, r, c, row.N, row.K));
-    } else {
-      const uint64_t aBase = r * row.K;
-      for (uint64_t k = 0; k < row.K; ++k) {
-        const double a = static_cast<double>(readElemF32(bufA, row.inTy, aBase + k));
-        const double b = static_cast<double>(readElemF32(bufB, row.inTy, k * row.N + c));
-        const double p = a * b;
-        ref += p;
-        sumAbs += std::abs(p);
+    switch (mode) {
+      case DenseOracleMode::ExactF32Seq:
+        ref = static_cast<double>(dotExactF32Seq(bufA, bufB, row.inTy, r, c, row.K, bIdx));
+        break;
+      case DenseOracleMode::Fp64Ref: {
+        const uint64_t aBase = r * row.K;
+        for (uint64_t k = 0; k < row.K; ++k) {
+          const double a = static_cast<double>(readElemF32(bufA, row.inTy, aBase + k));
+          const double b = static_cast<double>(readElemF32(bufB, row.inTy, bIdx.at(k, c)));
+          const double p = a * b;
+          ref += p;
+          sumAbs += std::abs(p);
+        }
+        break;
       }
     }
     const double err = std::isnan(got) ? std::numeric_limits<double>::infinity() : std::abs(got - ref);
@@ -1156,25 +1236,10 @@ OracleMetrics verifyDenseMatmul(const ManifestRow &row, const void *bufA, const 
     sumSqRef += ref * ref;
     ++m.verifiedElems;
 
-    double elemTol = 1e-6;
-    if (!isExact) {
-      switch (row.outTy) {
-        case DType::F32:
-          elemTol = (row.inTy == DType::F32)
-              ? (1e-4 + 2e-5 * sumAbs)
-              : (2e-4 + 5e-5 * sumAbs);
-          break;
-        case DType::F16:
-          // Baseline MSL 3.2 f16->f16 may accumulate in half (eps ~ 9.77e-4).
-          elemTol = 1.5e-2 + 5e-3 * sumAbs + 2e-2 * std::abs(ref);
-          break;
-        case DType::BF16:
-          elemTol = 2.0e-2 + 2e-3 * sumAbs + 2.5e-2 * std::abs(ref);
-          break;
-      }
-    } else if (row.outTy != DType::F32) {
-      elemTol = (row.outTy == DType::F16) ? 1.5e-2 : 2.5e-2;
-    }
+    const double f32ElemTol = isExact
+        ? 1e-6
+        : ((row.inTy == DType::F32) ? (1e-4 + 2e-5 * sumAbs) : (2e-4 + 5e-5 * sumAbs));
+    const double elemTol = contractionElemTol(row.outTy, f32ElemTol);
     if (!std::isfinite(err) || err > elemTol) ++elemViolations;
   };
 
@@ -1196,14 +1261,13 @@ OracleMetrics verifyDenseMatmul(const ManifestRow &row, const void *bufA, const 
     m.maxAbsErr = std::max(m.maxAbsErr, static_cast<double>(std::abs(kPoisonVal)));
     m.note = "unwritten=" + std::to_string(m.poisonCount);
   }
-  double relTol = 1e-3;
-  if (isExact && row.outTy == DType::F32) relTol = 1e-6;
-  else if (row.outTy == DType::F16) relTol = 5e-2;
-  else if (row.outTy == DType::BF16) relTol = 3e-2;
+  const double relTol = contractionRelTol(row.outTy, isExact ? 1e-6 : 1e-3);
 
   m.passed = (m.nanInfCount == 0 && m.poisonCount == 0 && elemViolations == 0 && m.relL2Err <= relTol);
   if (!m.passed && m.note.empty()) {
-    m.note = "violations=" + std::to_string(elemViolations);
+    if (m.nanInfCount > 0) m.note = "nan_inf=" + std::to_string(m.nanInfCount);
+    else if (elemViolations > 0) m.note = "violations=" + std::to_string(elemViolations);
+    else m.note = "rel_l2_exceeded";
   }
   return m;
 }
@@ -1259,7 +1323,8 @@ OracleMetrics verifyGeGlu(const ManifestRow &row, const void *bufH, const void *
 }
 
 OracleMetrics verifyGateUpGeGluFused(const ManifestRow &row, const void *bufA,
-                                     const void *bufW, const void *bufO) {
+                                     const void *bufW, const void *bufO,
+                                     RhsLayout rhsLayout, double geluCoeff) {
   OracleMetrics m;
   const uint64_t totalOut = row.M * row.N;
   const uint64_t twoN = 2u * row.N;
@@ -1269,6 +1334,7 @@ OracleMetrics verifyGateUpGeGluFused(const ManifestRow &row, const void *bufA,
 
   const __uint128_t work = static_cast<__uint128_t>(row.M) * twoN * row.K;
   const bool fullCheck = (work <= 64000000ULL);
+  const RhsIndexing wIdx = makeRhsIndexing(rhsLayout, twoN, row.K);
   double sumSqDiff = 0.0, sumSqRef = 0.0;
   uint64_t elemViolations = 0;
 
@@ -1278,14 +1344,14 @@ OracleMetrics verifyGateUpGeGluFused(const ManifestRow &row, const void *bufA,
     const uint64_t aBase = r * row.K;
     for (uint64_t k = 0; k < row.K; ++k) {
       const double a  = static_cast<double>(readElemF32(bufA, row.inTy, aBase + k));
-      const double wg = static_cast<double>(readElemF32(bufW, row.inTy, k * twoN + c));
-      const double wu = static_cast<double>(readElemF32(bufW, row.inTy, k * twoN + row.N + c));
+      const double wg = static_cast<double>(readElemF32(bufW, row.inTy, wIdx.at(k, c)));
+      const double wu = static_cast<double>(readElemF32(bufW, row.inTy, wIdx.at(k, row.N + c)));
       const double pg = a * wg;
       const double pu = a * wu;
       gate += pg; up += pu;
       sumAbsG += std::abs(pg); sumAbsU += std::abs(pu);
     }
-    const double gg = geluTanhF64(gate);
+    const double gg = geluTanhF64(gate, geluCoeff);
     const double ref = gg * up;
     const double got = static_cast<double>(readElemF32(bufO, row.outTy, r * row.N + c));
     const double err = std::isnan(got) ? std::numeric_limits<double>::infinity() : std::abs(got - ref);
@@ -1295,9 +1361,7 @@ OracleMetrics verifyGateUpGeGluFused(const ManifestRow &row, const void *bufA,
     ++m.verifiedElems;
 
     const double derivScale = 1.2 * std::abs(up) * sumAbsG + std::abs(gg) * sumAbsU + 1.0;
-    double elemTol = 1e-3 + 5e-5 * derivScale;
-    if (row.outTy == DType::F16)  elemTol = 3.0e-2 + 6e-3 * derivScale + 2.5e-2 * std::abs(ref);
-    if (row.outTy == DType::BF16) elemTol = 4.0e-2 + 3e-3 * derivScale + 3.0e-2 * std::abs(ref);
+    const double elemTol = contractionElemTol(row.outTy, 1e-3 + 5e-5 * derivScale);
     if (!std::isfinite(err) || err > elemTol) ++elemViolations;
   };
 
@@ -1316,9 +1380,13 @@ OracleMetrics verifyGateUpGeGluFused(const ManifestRow &row, const void *bufA,
     m.maxAbsErr = std::max(m.maxAbsErr, static_cast<double>(std::abs(kPoisonVal)));
     m.note = "unwritten=" + std::to_string(m.poisonCount);
   }
-  const double relTol = (row.outTy == DType::F32) ? 2e-3 : 5e-2;
+  const double relTol = contractionRelTol(row.outTy, 2e-3);
   m.passed = (m.nanInfCount == 0 && m.poisonCount == 0 && elemViolations == 0 && m.relL2Err <= relTol);
-  if (!m.passed && m.note.empty()) m.note = "violations=" + std::to_string(elemViolations);
+  if (!m.passed && m.note.empty()) {
+    if (m.nanInfCount > 0) m.note = "nan_inf=" + std::to_string(m.nanInfCount);
+    else if (elemViolations > 0) m.note = "violations=" + std::to_string(elemViolations);
+    else m.note = "rel_l2_exceeded";
+  }
   return m;
 }
 
@@ -1543,13 +1611,16 @@ void computeThroughput(KernelResult &res) {
   switch (res.kind) {
     case KernelKind::Dense:
     case KernelKind::DenseExact:
+    case KernelKind::DenseBT:
       flops = 2.0 * M * N * K;
-      bytes = (M * K + K * N) * inB + (M * N) * outB;
+      bytes = (M * K + N * K) * inB + (M * N) * outB;
       break;
     case KernelKind::GateUpGeGluFused:
-      // A[M, K] @ W[K, 2*N] -> O[M, N] performs a 2*N-wide contraction.
+    case KernelKind::GateUpGeGluFusedBT:
+    case KernelKind::GateUpBadConst:
+      // A[M, K] @ W[K, 2*N] (or W[2*N, K]^T) -> O[M, N] performs a 2*N-wide contraction.
       flops = 4.0 * M * N * K;
-      bytes = (M * K + K * 2.0 * N) * inB + (M * N) * outB;
+      bytes = (M * K + 2.0 * N * K) * inB + (M * N) * outB;
       break;
     case KernelKind::GeGlu:
       bytes = (M * 2.0 * N) * inB + (M * N) * outB;
@@ -1688,7 +1759,8 @@ KernelBuffers allocateAndPopulate(id<MTLDevice> dev, const ManifestRow &row) {
 
   switch (row.kind) {
     case KernelKind::Dense:
-    case KernelKind::DenseExact: {
+    case KernelKind::DenseExact:
+    case KernelKind::DenseBT: {
       kb.b0 = allocSharedBuf(dev, row.M * row.K * inB, kb.errMsg);
       if (!kb.b0) return kb;
       kb.b1 = allocSharedBuf(dev, row.K * row.N * inB, kb.errMsg);
@@ -1707,7 +1779,9 @@ KernelBuffers allocateAndPopulate(id<MTLDevice> dev, const ManifestRow &row) {
       populateGeGluInput([kb.b0 contents], row.M, row.N, row.inTy);
       break;
     }
-    case KernelKind::GateUpGeGluFused: {
+    case KernelKind::GateUpGeGluFused:
+    case KernelKind::GateUpGeGluFusedBT:
+    case KernelKind::GateUpBadConst: {
       kb.b0 = allocSharedBuf(dev, row.M * row.K * inB, kb.errMsg);
       if (!kb.b0) return kb;
       kb.b1 = allocSharedBuf(dev, row.K * 2u * row.N * inB, kb.errMsg);
@@ -1759,7 +1833,10 @@ void poisonOutputs(const ManifestRow &row, const KernelBuffers &kb) {
   switch (row.kind) {
     case KernelKind::Dense:
     case KernelKind::DenseExact:
+    case KernelKind::DenseBT:
     case KernelKind::GateUpGeGluFused:
+    case KernelKind::GateUpGeGluFusedBT:
+    case KernelKind::GateUpBadConst:
       fillPoison([kb.b2 contents], row.outTy, row.M * row.N);
       break;
     case KernelKind::GeGlu:
@@ -1786,7 +1863,10 @@ void bindKernelArgs(id<MTLComputeCommandEncoder> enc, const ManifestRow &row,
   switch (row.kind) {
     case KernelKind::Dense:
     case KernelKind::DenseExact:
+    case KernelKind::DenseBT:
     case KernelKind::GateUpGeGluFused:
+    case KernelKind::GateUpGeGluFusedBT:
+    case KernelKind::GateUpBadConst:
       [enc setBuffer:kb.b0 offset:0 atIndex:0];
       [enc setBuffer:kb.b1 offset:0 atIndex:1];
       [enc setBuffer:kb.b2 offset:0 atIndex:2];
@@ -1870,13 +1950,25 @@ DispatchOutcome dispatchOnce(id<MTLCommandQueue> queue, id<MTLComputePipelineSta
 OracleMetrics runOracle(const ManifestRow &row, const KernelBuffers &kb) {
   switch (row.kind) {
     case KernelKind::Dense:
-      return verifyDenseMatmul(row, [kb.b0 contents], [kb.b1 contents], [kb.b2 contents], false);
+      return verifyDenseMatmul(row, [kb.b0 contents], [kb.b1 contents], [kb.b2 contents],
+                               DenseOracleMode::Fp64Ref, RhsLayout::RowMajorKN);
     case KernelKind::DenseExact:
-      return verifyDenseMatmul(row, [kb.b0 contents], [kb.b1 contents], [kb.b2 contents], true);
+      return verifyDenseMatmul(row, [kb.b0 contents], [kb.b1 contents], [kb.b2 contents],
+                               DenseOracleMode::ExactF32Seq, RhsLayout::RowMajorKN);
+    case KernelKind::DenseBT:
+      return verifyDenseMatmul(row, [kb.b0 contents], [kb.b1 contents], [kb.b2 contents],
+                               DenseOracleMode::Fp64Ref, RhsLayout::TransNK);
     case KernelKind::GeGlu:
       return verifyGeGlu(row, [kb.b0 contents], [kb.b1 contents]);
     case KernelKind::GateUpGeGluFused:
-      return verifyGateUpGeGluFused(row, [kb.b0 contents], [kb.b1 contents], [kb.b2 contents]);
+      return verifyGateUpGeGluFused(row, [kb.b0 contents], [kb.b1 contents], [kb.b2 contents],
+                                    RhsLayout::RowMajorKN, kGeluCoeffStd);
+    case KernelKind::GateUpGeGluFusedBT:
+      return verifyGateUpGeGluFused(row, [kb.b0 contents], [kb.b1 contents], [kb.b2 contents],
+                                    RhsLayout::TransNK, kGeluCoeffStd);
+    case KernelKind::GateUpBadConst:
+      return verifyGateUpGeGluFused(row, [kb.b0 contents], [kb.b1 contents], [kb.b2 contents],
+                                    RhsLayout::RowMajorKN, kGeluCoeffBad);
     case KernelKind::Softmax:
     case KernelKind::SoftmaxStrict:
       return verifySoftmax(row, [kb.b0 contents], [kb.b1 contents]);
@@ -2178,7 +2270,7 @@ void printTable(const std::string &label, const std::string &gpuName,
             << " | warmups=" << warmups << " runs=" << runs << " ===\n";
   std::cout << std::left
             << std::setw(50) << "name"
-            << std::setw(20) << "kind"
+            << std::setw(23) << "kind"
             << std::setw(12) << "types"
             << std::setw(18) << "MxNxK"
             << std::setw(15) << "mode"
@@ -2193,7 +2285,7 @@ void printTable(const std::string &label, const std::string &gpuName,
             << std::setw(7)  << "nan"
             << std::setw(9)  << "peakMiB"
             << "\n";
-  std::cout << std::string(210, '-') << "\n";
+  std::cout << std::string(213, '-') << "\n";
 
   int nPass = 0, nFail = 0, nCompFail = 0, nRtFail = 0, nEmitOnly = 0;
   for (const auto &r : results) {
@@ -2222,7 +2314,7 @@ void printTable(const std::string &label, const std::string &gpuName,
 
     std::cout << std::left
               << std::setw(50) << (r.name.size() > 49 ? r.name.substr(0, 49) : r.name)
-              << std::setw(20) << kindName(r.kind)
+              << std::setw(23) << kindName(r.kind)
               << std::setw(12) << types
               << std::setw(18) << shape
               << std::setw(15) << launchModeName(r.launchMode)
@@ -2254,7 +2346,7 @@ void printTable(const std::string &label, const std::string &gpuName,
 
   const PhysMemSample finalMem = samplePhysFootprint();
   const double peak = std::max({globalPeakMiB, finalMem.lifetimePeakMiB, finalMem.curMiB});
-  std::cout << std::string(210, '-') << "\n";
+  std::cout << std::string(213, '-') << "\n";
   std::cout << "Summary [" << label << "]: PASS=" << nPass << " FAIL=" << nFail
             << " COMPILE_FAIL=" << nCompFail << " RUNTIME_FAIL=" << nRtFail
             << " EMIT_ONLY=" << nEmitOnly
