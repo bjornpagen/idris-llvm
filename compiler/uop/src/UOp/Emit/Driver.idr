@@ -715,22 +715,19 @@ computeMaxStackBytes mod frames redZoneBytes =
            i <- readSTRef idxR
            _ <- writeSTRef idxR (S i)
            eVec <- newSTVec {s} 8
+           -- Only linked names identify positions in this module's tables.
            _ <- forEachST fg.nodes (\nd =>
-             case (nd.op, nd.arg) of
-               (OpCall, ArgCall idx nm) =>
-                 let mTgt = smLookup nm nameIdx <|> Just idx
-                 in whenJustST mTgt (\ci =>
-                      whenST (ci < nFns) $ do
-                        _ <- pushSTVec eVec (ci, False)
-                        modifySTArrayNat inDeg ci S)
-               (OpTailCall, ArgCall idx nm) =>
-                 let mTgt = smLookup nm nameIdx <|> Just idx
-                 in whenJustST mTgt (\ci =>
-                      whenST (ci < nFns) $ do
-                        mRet <- readSTArrayNat retArr ci
-                        let isMt = hasFlag nd.flags nfMustTail && mRet == Just fg.retTy
-                        _ <- pushSTVec eVec (ci, isMt)
-                        unlessST isMt (modifySTArrayNat inDeg ci S))
+             case nd.instr of
+               InstCall _ nm =>
+                 whenJustST (smLookup nm nameIdx) (\ci => do
+                   _ <- pushSTVec eVec (ci, False)
+                   modifySTArrayNat inDeg ci S)
+               InstTailCall _ nm =>
+                 whenJustST (smLookup nm nameIdx) (\ci => do
+                   mRet <- readSTArrayNat retArr ci
+                   let isMt = hasFlag nd.flags nfMustTail && mRet == Just fg.retTy
+                   _ <- pushSTVec eVec (ci, isMt)
+                   unlessST isMt (modifySTArrayNat inDeg ci S))
                _ => pure ())
            es <- toListSTVec eVec
            writeSTArrayNat edgeArr i es)
@@ -1223,10 +1220,6 @@ hashFile128 seed path = do
   hashBuf128Loop buf 0 sz a b c d
 
 covering
-runCmdCaptured : List String -> IO (String, Int)
-runCmdCaptured args = System.run (escapeCmd args ++ " 2>&1")
-
-covering
 runStepCommand : String -> String -> IO (Either String String)
 runStepCommand label cmd = do
   (out, rc) <- System.run (cmd ++ " 2>&1")
@@ -1296,12 +1289,6 @@ buildCguJob opts isMulti mPostO3Rt w =
                 (Invoke (llvmLinkArgs tc isMulti w.o3Bc rtBc w.linkedBc) Diagnostics ::
                  Invoke (postO3InlineArgs tc tp False opts.enableLto w.linkedBc dst) Diagnostics :: final)
 
-covering
-readFileOrEmpty : String -> IO String
-readFileOrEmpty p = do
-  Right txt <- readFile p | Left _ => pure ""
-  pure txt
-
 writeAllShards : List (CguWork, String) -> IO (Either String ())
 writeAllShards [] = pure (Right ())
 writeAllShards ((w, ir) :: rest) = do
@@ -1340,18 +1327,34 @@ runParallelJobs tc base jobs = do
   Right _ <- runStep "LLVM jobs" [tc.jobsBin, path] | Left err => pure (Left err)
   pure (Right ())
 
+-- A warning stream can legitimately be empty. ELF readobj prints a
+-- StackSizes section even when it contains no entries.
+objectFrames : String -> String -> Either String (StrMap Nat)
+objectFrames path txt =
+  let report = dropWhile (/= "StackSizes [") (lines txt)
+  in if any (== "]") report
+        then Right (parseReadobjStackSizes txt)
+        else Left ("missing or incomplete stack-size report for " ++ path)
+
+-- Consume exactly the captures requested by the executed commands.
 covering
-collectCguStackFrames : Bool -> List CguWork -> StrMap Nat -> IO (StrMap Nat)
-collectCguStackFrames _ [] acc = pure acc
-collectCguStackFrames isDarwin (w :: rest) acc = do
-  wTxt <- readFileOrEmpty w.warnLog
-  let acc1 = mergeFrameSizes acc (parseWarnStackSizes wTxt)
-  acc2 <- if isDarwin
-            then pure acc1
-            else do
-              roTxt <- readFileOrEmpty w.roLog
-              pure (mergeFrameSizes acc1 (parseReadobjStackSizes roTxt))
-  collectCguStackFrames isDarwin rest acc2
+collectCguStackFrames : List ParallelJob -> IO (Either String (StrMap Nat))
+collectCguStackFrames jobs = go smEmpty (concatMap (\j => j.first :: j.rest) jobs)
+  where
+    go : StrMap Nat -> List Invocation -> IO (Either String (StrMap Nat))
+    go acc [] = pure (Right acc)
+    go acc (step :: steps) = case step.capture of
+      Diagnostics => go acc steps
+      Warnings path => do
+        Right txt <- readFile path
+          | Left err => pure (Left ("cannot read " ++ path ++ ": " ++ show err))
+        go (mergeFrameSizes acc (parseWarnStackSizes txt)) steps
+      StackSizes path => do
+        Right txt <- readFile path
+          | Left err => pure (Left ("cannot read " ++ path ++ ": " ++ show err))
+        Right frames <- pure (objectFrames path txt)
+          | Left err => pure (Left err)
+        go (mergeFrameSizes acc frames) steps
 
 cacheEnvSeed : DriverOptions -> Maybe String -> Hash128
 cacheEnvSeed opts mPostO3Rt =
@@ -1495,8 +1498,13 @@ runSingleArtifactPipeline mod llvmIrText opts outPath baseTmp = do
           else do
             Right objDiag <- runStep "clang(obj)" (emitObjArgs tc tp opts.optimize dest outPath)
               | Left err => pure (Left err)
-            (roOut, _) <- runCmdCaptured (readStackSizesArgs tc outPath)
-            let frames = mergeFrameSizes (parseWarnStackSizes objDiag) (parseReadobjStackSizes roOut)
+            sizes <- if tp.isDarwin then pure (Right smEmpty) else do
+              Right txt <- runStep "llvm-readobj" (readStackSizesArgs tc outPath)
+                | Left err => pure (Left err)
+              pure (objectFrames outPath txt)
+            Right section <- pure sizes
+              | Left err => pure (Left err)
+            let frames = mergeFrameSizes (parseWarnStackSizes objDiag) section
                 report = computeMaxStackBytes mod frames tp.redZoneBytes
             pure (Right (MkDriverResult outPath report))
 
@@ -1601,9 +1609,11 @@ compileShards mod shards opts baseTmp = do
               else pure (Right "")
           pure (MkDriverResult outPath finalReport <$ relinkRes)
         else do
-          Right () <- runParallelJobs tc baseTmp (map (buildCguJob opts' isMulti mPostO3Rt) works)
+          let jobs = map (buildCguJob opts' isMulti mPostO3Rt) works
+          Right () <- runParallelJobs tc baseTmp jobs
             | Left err => pure (Left err)
-          frames <- collectCguStackFrames tp.isDarwin works smEmpty
+          Right frames <- collectCguStackFrames jobs
+            | Left err => pure (Left err)
           let report  = computeMaxStackBytes mod frames tp.redZoneBytes
               builtIr = emitProgramBuiltIR tp progName report.maxStackBytes report.maxFrameBytes
           Right () <- writeFile builtLl builtIr
