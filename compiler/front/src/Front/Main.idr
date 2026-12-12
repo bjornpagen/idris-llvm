@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Command-line driver for `idris-llvm-front`.
 |||
-||| Type-checks an Idris 2 module via `compiler/checker` (`Idris.Host`),
+||| Type-checks an Idris 2 module via `compiler/checker`,
 ||| lowers the strict monomorphic subset to `UOp.Wire.UIRModule`, and writes
 ||| exact raw `UIRM\x01` binary bytes via `Data.Buffer` + `System.File.Buffer`.
 module Front.Main
@@ -23,7 +23,6 @@ import Front.Diag
 import Front.Lower
 import Idris.CommandLine
 import Idris.Error
-import Idris.Host
 import Idris.ModTree
 import Idris.Package
 import Idris.Package.Types
@@ -135,7 +134,7 @@ configurePkgPaths cfg = do
 errorToRefusal : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                  {auto o : Ref ROpts REPLOpts} -> CliConfig -> Error -> Core FrontErr
 errorToRefusal cfg err = do
-  txt <- host.errorText err
+  txt <- Idris.Error.errorText err
   let loc = fcToLoc (fromMaybe EmptyFC (getErrorLoc err))
   pure $ ErrDiag $ case err of
     Unsupported fc _    => MkDiag RefUnsupported txt (fcToLoc fc) "remove the unsupported construct"
@@ -158,7 +157,7 @@ compileFile cfg inputPath outputPath = withSession (defaultOpts ErrorLvl) $
           Nothing   => fromMaybe (".", inputPath) (splitParent inputPath)
     setWorkingDir dir; setBuildDir (outputPath ++ ".idris-build")
     mainMod <- ctxtPathToNS fname
-    case !(host.buildMain mainMod fname) of
+    case !(Idris.ModTree.buildMain mainMod fname) of
       NotBuilt (e ::: _) => Left <$> errorToRefusal cfg e
       Reloaded _ => do
         Right mod0 <- lowerModule mainMod cfg.verifyUir cfg.traceLower | Left ferr => pure (Left ferr)
@@ -177,7 +176,7 @@ compileFile cfg inputPath outputPath = withSession (defaultOpts ErrorLvl) $
 runPkgAction : CliConfig -> PkgCommand -> String -> Core (Either FrontErr ())
 runPkgAction cfg cmd pkgFile = withSession (defaultOpts InfoLvl) $ do
   configurePkgPaths cfg; when (not cfg.noPrelude) $ addPkgIfPresent "prelude"
-  host.processPackage cmd pkgFile; pure (Right ())
+  Idris.Package.processPackage cmd pkgFile; pure (Right ())
 
 resolveOutputPath : String -> IO String
 resolveOutputPath p = if isAbsolute p then pure p else maybe p (</> p) <$> currentDir
