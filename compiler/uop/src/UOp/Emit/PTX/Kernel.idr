@@ -832,7 +832,7 @@ finalizePtxKernel spec plan st = do
   -- All paths pass the same plan and emitted-resource checks before
   -- serializing either the kernel or its host-visible launch contract.
   kBody <- wrapPtxLaunchPlan plan st
-  let bp = buildPtxBindingPlan plan spec.params (derivePtxArithContract spec.body)
+  let bp = buildPtxBindingPlan plan spec.params st.sfuUse
   Right ("// " ++ formatLaunchDescriptor spec.launch ++ "\n" ++ formatPtxBindingPlan bp ++ kBody, bp)
 
 ||| Emit one validated `sm_86` PTX kernel alongside its structured `PtxBindingPlan`

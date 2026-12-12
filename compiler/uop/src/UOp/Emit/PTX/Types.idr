@@ -366,110 +366,24 @@ public export
   )
 sm86LimitsConsistent = (Refl, Refl, Refl, Refl)
 
-||| Explicit node flag (`UOp.Schedule.Spec.nfApproxMathFlag`, orthogonal to
-||| `nfFpContractFlag`, `nfReduceReassocFlag`, `nfScaleFactorFlag`, and
-||| `nfAllowAccWidenFlag`) authorizing hardware SFU `.approx` transcendental
-||| instructions (`ex2.approx.ftz.f32`, `lg2.approx.f32`, `rsqrt.approx.f32`,
-||| `sin.approx.f32`, `cos.approx.f32`).
-public export
-nfApproxMath : Bits16
-nfApproxMath = nfApproxMathFlag
-
-||| True iff an `OpAlu` node explicitly authorizes PTX SFU `.approx` lowering.
-||| Neither `nfFpContract` nor `nfReduceReassoc` ever implies `nfApproxMath`.
+||| SFU permission belongs to the individual instruction.
 public export
 aluAllowsApprox : UOpNode -> Bool
-aluAllowsApprox nd = nd.op == OpAlu && (nd.flags .&. nfApproxMath) /= 0
+aluAllowsApprox nd = nd.op == OpAlu && (nd.flags .&. nfApproxMathFlag) /= 0
 
 public export
-data PtxRoundingMode = PtxRoundNearestEven
+data PtxSfuUse = NoApproxSfu | ExplicitApproxSfu
 
 public export
-Eq PtxRoundingMode where
-  PtxRoundNearestEven == PtxRoundNearestEven = True
+Eq PtxSfuUse where
+  NoApproxSfu       == NoApproxSfu       = True
+  ExplicitApproxSfu == ExplicitApproxSfu = True
+  _                 == _                 = False
 
 public export
-Show PtxRoundingMode where
-  show PtxRoundNearestEven = "ieee_rn"
-
-public export
-data PtxContractPolicy = PtxContractForbidden | PtxContractExplicit
-
-public export
-Eq PtxContractPolicy where
-  PtxContractForbidden == PtxContractForbidden = True
-  PtxContractExplicit  == PtxContractExplicit  = True
-  _                    == _                    = False
-
-public export
-Show PtxContractPolicy where
-  show PtxContractForbidden = "no_fma_contract"
-  show PtxContractExplicit  = "explicit_fma_contract"
-
-public export
-data PtxReassocPolicy = PtxReassocStrictOrder | PtxReassocExplicit
-
-public export
-Eq PtxReassocPolicy where
-  PtxReassocStrictOrder == PtxReassocStrictOrder = True
-  PtxReassocExplicit    == PtxReassocExplicit    = True
-  _                     == _                     = False
-
-public export
-Show PtxReassocPolicy where
-  show PtxReassocStrictOrder = "strict_reduce_order"
-  show PtxReassocExplicit    = "explicit_reduce_reassoc"
-
-public export
-data PtxTranscendentalPolicy = PtxTranscendentalStrictIeee | PtxTranscendentalApproxSfu
-
-public export
-Eq PtxTranscendentalPolicy where
-  PtxTranscendentalStrictIeee == PtxTranscendentalStrictIeee = True
-  PtxTranscendentalApproxSfu  == PtxTranscendentalApproxSfu  = True
-  _                           == _                           = False
-
-public export
-Show PtxTranscendentalPolicy where
-  show PtxTranscendentalStrictIeee = "strict_ieee_no_sfu_approx"
-  show PtxTranscendentalApproxSfu  = "explicit_sfu_approx"
-
-||| Closed floating-point arithmetic contract for an emitted PTX kernel.
-||| Separates FMA contraction (`nfFpContract`), reduction reassociation
-||| (`nfReduceReassoc`), and SFU transcendental approximation (`nfApproxMath`).
-public export
-record PtxArithContract where
-  constructor MkPtxArithContract
-  rounding       : PtxRoundingMode
-  fmaContract    : PtxContractPolicy
-  reduceReassoc  : PtxReassocPolicy
-  transcendental : PtxTranscendentalPolicy
-
-public export
-Eq PtxArithContract where
-  a == b = a.rounding == b.rounding
-        && a.fmaContract == b.fmaContract
-        && a.reduceReassoc == b.reduceReassoc
-        && a.transcendental == b.transcendental
-
-public export
-Show PtxArithContract where
-  show c = show c.rounding ++ "," ++ show c.fmaContract ++ ","
-        ++ show c.reduceReassoc ++ "," ++ show c.transcendental
-
-||| Derive the kernel's exact `PtxArithContract` once from its UOp graph nodes.
-public export
-derivePtxArithContract : FnGraph -> PtxArithContract
-derivePtxArithContract fg =
-  let hasContract = any (\n => (n.op == OpReduce || n.op == OpAlu)
-                            && (n.flags .&. nfFpContractFlag) /= 0) fg.nodes
-      hasReassoc  = any (\n => n.op == OpReduce && isFloatTy n.ty && reduceAllowsReassoc n) fg.nodes
-      hasApprox   = any aluAllowsApprox fg.nodes
-  in MkPtxArithContract
-       PtxRoundNearestEven
-       (if hasContract then PtxContractExplicit else PtxContractForbidden)
-       (if hasReassoc  then PtxReassocExplicit  else PtxReassocStrictOrder)
-       (if hasApprox   then PtxTranscendentalApproxSfu else PtxTranscendentalStrictIeee)
+Show PtxSfuUse where
+  show NoApproxSfu       = "no_sfu_approx"
+  show ExplicitApproxSfu = "explicit_sfu_approx"
 
 ||| Honest execution-rung status for a PTX artifact.
 ||| The pure-Idris PTX emitter emits `RungEmitted` ONLY; `RungAssembled`,
@@ -692,7 +606,7 @@ record PtxBindingPlan where
   vectorAlignBytes   : Nat
   remainderMode      : PtxRemainderMode
   maxRegsPerThread   : Nat
-  arithContract      : PtxArithContract
+  sfuUse             : PtxSfuUse
   execStatus         : PtxExecRung
 
 public export
@@ -710,8 +624,22 @@ Eq PtxBindingPlan where
         && a.vectorAlignBytes == b.vectorAlignBytes
         && a.remainderMode == b.remainderMode
         && a.maxRegsPerThread == b.maxRegsPerThread
-        && a.arithContract == b.arithContract
+        && a.sfuUse == b.sfuUse
         && a.execStatus == b.execStatus
+
+-- The chosen plan fixes reduction order and instruction family. Scalar
+-- multiply and add carry .rn, even for source graphs permitting contraction.
+-- Ampere consumes the exact stored halfwords and has unspecified rounding
+-- and subnormal treatment during matrix accumulation.
+formatPtxArithmetic : PtxRemainderMode -> PtxSfuUse -> String
+formatPtxArithmetic (RemMmaCpAsyncZeroFill _ _) sfu =
+  "arith=(mma_inputs_exact,f32_accum,rounding_unspecified,subnormals_unspecified,explicit_fma_contract,explicit_reduce_reassoc," ++ show sfu ++ ")"
+formatPtxArithmetic mode sfu =
+  let order = case mode of
+                RemWarpLockstepMask => "warp_tree"
+                RemCtaWarpMask _ => "cta_tree"
+                _ => "strict_reduce_order"
+  in "arith=(scalar_add_mul_rn,no_fma_contract," ++ order ++ "," ++ show sfu ++ ") ptxas_req=--fmad=false"
 
 public export
 formatPtxBindingPlan : PtxBindingPlan -> String
@@ -719,8 +647,6 @@ formatPtxBindingPlan bp =
   let (bx, by, bz) = bp.blockDim
       (mx, my, mz) = bp.maxntid
       (gx, gy, gz) = bp.gridRule
-      fmadHint = if bp.arithContract.fmaContract == PtxContractForbidden
-                   then " --fmad=false" else ""
       dirTag   = case bp.launchDirective of
                    DirReqNtid => "reqntid"
                    DirMaxNtid => "maxntid"
@@ -737,8 +663,7 @@ formatPtxBindingPlan bp =
                 ++ " vec_align=" ++ show bp.vectorAlignBytes ++ "B"
                 ++ " rem=" ++ show bp.remainderMode
                 ++ " reg_cap=" ++ show bp.maxRegsPerThread
-                ++ " arith=(" ++ show bp.arithContract ++ ")"
-                ++ (if fmadHint == "" then "" else " ptxas_req=" ++ trim fmadHint)
+                ++ " " ++ formatPtxArithmetic bp.remainderMode bp.sfuUse
       pLines = map (\p => "// @idris-ptx-param " ++ show p) bp.params
   in fastUnlines (hdrLine :: pLines)
 
@@ -761,10 +686,11 @@ record PtxState where
   views          : SM.SortedMap UOpId ArrayViewInfo
   sharedBufs     : SS.SortedSet UOpId
   pendingJoins   : List RegionId
+  sfuUse         : PtxSfuUse
 
 public export
 initPtxState : PtxState
-initPtxState = MkPtxState emptyRegBank 0 [] [] "" SM.empty SS.empty SM.empty SS.empty []
+initPtxState = MkPtxState emptyRegBank 0 [] [] "" SM.empty SS.empty SM.empty SS.empty [] NoApproxSfu
 
 public export
 insn : String -> PtxState -> PtxState
@@ -1351,10 +1277,10 @@ validatePostEmitPtxState plan st = do
         else Right ()
 
 ||| Construct the structured `PtxBindingPlan` directly from the one checked
-||| `PtxLaunchPlan`, kernel parameter access metadata, and derived `PtxArithContract`.
+||| `PtxLaunchPlan`, kernel parameter access metadata, and emitted SFU use.
 public export
-buildPtxBindingPlan : PtxLaunchPlan -> List GpuKernelParam -> PtxArithContract -> PtxBindingPlan
-buildPtxBindingPlan plan specParams arith =
+buildPtxBindingPlan : PtxLaunchPlan -> List GpuKernelParam -> PtxSfuUse -> PtxBindingPlan
+buildPtxBindingPlan plan specParams sfu =
   let hdr          = plan.header
       blockThreads = hdr.blockX * hdr.blockY * hdr.blockZ
       warpsPerBlk  = max 1 (natCeilDiv blockThreads sm86Limits.warpSize)
@@ -1381,7 +1307,7 @@ buildPtxBindingPlan plan specParams arith =
        plan.vectorAlignBytes
        plan.remainderMode
        regCap
-       arith
+       sfu
        RungEmitted
   where
     mkOne : (PtxKernelParam, GpuKernelParam) -> PtxParamBinding

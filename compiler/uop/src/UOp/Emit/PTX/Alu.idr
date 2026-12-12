@@ -157,7 +157,7 @@ emitSfuF32P nd aop ft dst body st0 =
           ++ " (requires explicit nfApproxMath flag; nfFpContract and nfReduceReassoc do not authorize SFU approximations)")
   else case ft of
     PF64 => Left ("PTX SFU transcendental '" ++ aluOpName aop ++ "' does not support f64")
-    _    => Right (canonFloatP ft dst (body dst st0))
+    _    => Right (canonFloatP ft dst (body dst ({ sfuUse := ExplicitApproxSfu } st0)))
 
 emitAluScalarP : IndexedGraph -> AluOp -> UOpNode -> PtxScalarTy -> List UOpNode -> List String ->
                  PtxState -> Either String PtxState
@@ -241,7 +241,7 @@ emitAluScalarP ig aop nd resSc srcNodes srcRegs st0 =
       map (bindP nd.nodeId dst) (emitSfuF32P nd aop ft dst (\d, s => op2 "lg2.approx.f32" d a0 s) st1)
     (AluRsqrt, PSFloat ft, [_], [a0]) =>
       if aluAllowsApprox nd && ft /= PF64 then
-        finish (canonFloatP ft dst (op2 "rsqrt.approx.f32" dst a0 st1))
+        map (bindP nd.nodeId dst) (emitSfuF32P nd aop ft dst (\d, s => op2 "rsqrt.approx.f32" d a0 s) st1)
       else
         -- Strict IEEE (or f64): compute `rcp.rn(sqrt.rn(x))` with zero `.approx`.
         let fs = if ft == PF64 then ".f64" else ".f32"
