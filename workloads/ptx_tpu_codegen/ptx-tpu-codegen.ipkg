@@ -1,0 +1,18 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package ptx-tpu-codegen
+
+version = 0.1.0
+authors = "Bjorn Pagen"
+license = "0BSD"
+
+sourcedir = "src"
+depends = base, idris-linear, idris-array, uop-emit-subset
+opts = "--total"
+main = Main
+executable = ptx-tpu-codegen
+
+modules
+  = Workloads
+  , Contracts
+  , Main

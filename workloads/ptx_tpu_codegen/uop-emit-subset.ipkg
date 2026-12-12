@@ -1,0 +1,46 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package uop-emit-subset
+
+version = 0.2.0
+authors = "Bjorn Pagen"
+license = "0BSD"
+
+sourcedir = "../../compiler/uop/src"
+depends = base, idris-linear, idris-array
+opts = "--total"
+
+modules
+  = UOp.Bits
+  , UOp.Effects
+  , UOp.Types
+  , UOp.ExtSym
+  , UOp.Module
+  , UOp.Op
+  , UOp.Typed
+  , UOp.Arena
+  , UOp.TargetProofs
+  , UOp.Wire
+  , UOp.Pass.Layout
+  , UOp.Pass.Borrow
+  , UOp.Pass.InlineUtil
+  , UOp.Pass.STTables
+  , UOp.Pass.TailLoop
+  , UOp.Pass.ArraysFuse
+  , UOp.Pass.Rangeify
+  , UOp.Proof.TensorCore
+  , UOp.Schedule.Spec
+  , UOp.Schedule.Legality
+  , UOp.Schedule.CostModel
+  , UOp.Schedule.Apply
+  , UOp.Schedule.Search
+  , UOp.Emit.GpuCommon
+  , UOp.Emit.PTX.Types
+  , UOp.Emit.PTX.Alu
+  , UOp.Emit.PTX.Mma
+  , UOp.Emit.PTX.Reduce
+  , UOp.Emit.PTX.Kernel
+  , UOp.Emit.PTX
+  , UOp.Proof.TpuV7
+  , UOp.Emit.TPU.Types
+  , UOp.Emit.TPU.StableHLO
