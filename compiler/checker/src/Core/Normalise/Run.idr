@@ -157,18 +157,16 @@ mkClosure : {vars : _} -> {0 ext : Scope} ->
             (o : Outer free ext) -> Evaluation ->
             LocalEnv free vars -> Env Term free ->
             Term (vars ++ ext) -> Closure free
-mkClosure o opts locs env tm@(Local _ _ idx prf)
-    = fromMaybe (MkClosure o opts locs env tm) (localAt idx prf locs)
+mkClosure o opts locs env tm@(Local _ _ idx _)
+    = fromMaybe (MkClosure o opts locs env tm) (localAt idx locs)
   where
-    localAt : {0 vs : Scope} ->
-              (idx : Nat) -> (0 p : IsVar nm idx (vs ++ ext)) ->
-              LocalEnv free vs -> Maybe (Closure free)
-    localAt _ _ EmptyL = Nothing
-    localAt idx _ (FrameL len _ vec) = case choose (idx < len) of
+    localAt : {0 vs : Scope} -> Nat -> LocalEnv free vs -> Maybe (Closure free)
+    localAt _ EmptyL = Nothing
+    localAt idx (FrameL len _ vec) = case choose (idx < len) of
       Left lt => Just (index1 vec (natToFinLt idx @{lt}))
       Right _ => Nothing
-    localAt Z First (ConsL x _) = Just x
-    localAt (S idx) (Later p) (ConsL _ locs) = localAt idx p locs
+    localAt Z (ConsL x _) = Just x
+    localAt (S idx) (ConsL _ locs) = localAt idx locs
 mkClosure o opts locs env tm = MkClosure o opts locs env tm
 
 ||| The De Bruijn index in `free` of a variable at `idx` in `ext`.
@@ -432,12 +430,11 @@ public export
 updateLocal : {0 ext : Scope} -> Evaluation -> Env Term free ->
               (idx : Nat) -> (0 p : IsVar nm idx (vars ++ ext)) ->
               LocalEnv free vars -> NF free -> LocalEnv free vars
-updateLocal opts env idx p locs nf = fromMaybe locs (tryUpdate idx p locs)
+updateLocal opts env idx _ locs nf = fromMaybe locs (tryUpdate idx locs)
   where
-    tryUpdate : {0 vs : Scope} -> (i : Nat) -> (0 q : IsVar nm i (vs ++ ext)) ->
-                LocalEnv free vs -> Maybe (LocalEnv free vs)
-    tryUpdate _ _ EmptyL = Nothing
-    tryUpdate i _ (FrameL len hl vec) = case choose (i < len) of
+    tryUpdate : {0 vs : Scope} -> Nat -> LocalEnv free vs -> Maybe (LocalEnv free vs)
+    tryUpdate _ EmptyL = Nothing
+    tryUpdate i (FrameL len hl vec) = case choose (i < len) of
       Left lt =>
         let j = natToFinLt i @{lt}
             old = index1 vec j in
@@ -446,11 +443,11 @@ updateLocal opts env idx p locs nf = fromMaybe locs (tryUpdate idx p locs)
            else Just (FrameL len hl (Array.Core.update vec [<j]
                         (MkReadClosure (appliedOf old) (askedEvaluation opts (slotAsked old)) env nf)))
       Right _ => Nothing
-    tryUpdate Z First (ConsL x locs) =
+    tryUpdate Z (ConsL x locs) =
       if isSettledClosure x
          then Nothing
          else Just (ConsL (MkReadClosure (appliedOf x) (askedEvaluation opts (slotAsked x)) env nf) locs)
-    tryUpdate (S i) (Later q) (ConsL x locs) = ConsL x <$> tryUpdate i q locs
+    tryUpdate (S i) (ConsL x locs) = ConsL x <$> tryUpdate i locs
 
 ||| A definition's arguments taken from a stack, as many as its tree's
 ||| scope binds, the first applied first: each with the location of its

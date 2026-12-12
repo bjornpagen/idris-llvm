@@ -76,9 +76,9 @@ mutual
   -- Erasure gives us no tag or literal to dispatch on. Only a unique
   -- surviving branch can determine a result, regardless of source order.
   lowerErasedCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
-                    Nat -> String -> Core (Term vars) -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
+                    Maybe Nat -> String -> Core (Term vars) -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
                     LowerM RegionEnd
-  lowerErasedCase cb fc leaf lenv idx origin scrutTyAct alts tgt b0 =
+  lowerErasedCase cb fc leaf lenv mIdx origin scrutTyAct alts tgt b0 =
     case filter isLiveAlt alts of
       [] => lowerTree cb fc leaf lenv Impossible tgt b0
       [ConCase cn _ cargs sc] => do
@@ -95,7 +95,7 @@ mutual
         st <- get LSt
         when st.traceLower $ do
           scrut <- scrutTyAct
-          coreLift (ignore $ fPutStrLn stderr ("[trace] ambiguous erased case " ++ origin ++ " index=" ++ show idx
+          coreLift (ignore $ fPutStrLn stderr ("[trace] ambiguous erased case " ++ origin ++ maybe "" (\i => " index=" ++ show i) mIdx
                    ++ " type=" ++ show (substStaticEnv lenv scrut) ++ " at " ++ show fc))
         failE (refuse RefUnsupported fc "case on an erased value has multiple live alternatives"
                        "keep the scrutinee at runtime or make the result independent of it")
@@ -251,26 +251,29 @@ mutual
       mDef : Maybe (CaseTree' t vars)
       mDef = findDefault alts
 
-      lowerBoolArms : List Integer -> List (CaseAlt' t vars) -> FnBuilder ->
+      boolKey : Maybe KnownDataCon -> Maybe Integer
+      boolKey (Just DCFalse) = Just 0
+      boolKey (Just DCTrue) = Just 1
+      boolKey _ = Nothing
+
+      lowerBoolArms : Maybe Integer -> List Integer -> List (CaseAlt' t vars) -> FnBuilder ->
                       Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
-      lowerBoolArms _ [] b = ok ([], b)
-      lowerBoolArms seen (ConCase cn _ cargs sc :: rs) b = do
+      lowerBoolArms _ _ [] b = ok ([], b)
+      lowerBoolArms knownKey seen (ConCase cn tag cargs sc :: rs) b = do
         fullC <- toFullNames cn
         let Just key = boolKey (classifyDataCon fullC)
           | Nothing => failE (refuse RefUnsupported fc ("unexpected Bool constructor " ++ show fullC)
                                 "match on False and True")
-        if elem key seen then lowerBoolArms seen rs b
+        if elem key seen then lowerBoolArms knownKey seen rs b
           else let (_, _, ba) = enterSubRegion RgnSwitchArm [] b
-                   innerEnv   = prependLocals cargs (replicate (length cargs) VErased) lenv in
-               bindL (lowerTree cb fc leaf innerEnv sc tgt ba) $ \term =>
+                   val = VRefined scrutUid TBool (Ref fc (DataCon tag 0) fullC)
+                   refEnv = maybe lenv (\i => setLocalVal i val lenv) mScrutIdx
+                   innerEnv = prependLocals cargs (replicate (length cargs) VErased) refEnv
+                   branch = if maybe False (/= key) knownKey then Impossible else sc in
+               bindL (lowerTree cb fc leaf innerEnv branch tgt ba) $ \term =>
                  let (armR, bc) = finishSubRegion term in
-                 bindL (lowerBoolArms (key :: seen) rs bc) $ \(rest, bd) => ok ((key, armR) :: rest, bd)
-        where
-          boolKey : Maybe KnownDataCon -> Maybe Integer
-          boolKey (Just DCFalse) = Just 0
-          boolKey (Just DCTrue) = Just 1
-          boolKey _ = Nothing
-      lowerBoolArms seen (_ :: rs) b = lowerBoolArms seen rs b
+                 bindL (lowerBoolArms knownKey (key :: seen) rs bc) $ \(rest, bd) => ok ((key, armR) :: rest, bd)
+      lowerBoolArms knownKey seen (_ :: rs) b = lowerBoolArms knownKey seen rs b
 
       shellCtorName : Core (Maybe Name)
       shellCtorName = case mShell of
@@ -346,34 +349,54 @@ mutual
                            in bindL (lowerIntArms (key :: seen) rs bc) $ \(rest, bd) => ok ((key, armR) :: rest, bd)
       lowerIntArms seen (_ :: rs) b = lowerIntArms seen rs b
 
+      -- TUnit also represents erased values. Only a real MkUnit pattern
+      -- establishes that the default is unreachable.
+      lowerUnitCase : Core (Either FrontErr RegionEnd)
+      lowerUnitCase =
+        let erased = lowerErasedCase cb fc leaf lenv mScrutIdx "TUnit" (pure scrutTyTerm) alts tgt b0 in
+        case filter (\case DefaultCase _ => False; _ => True) alts of
+          [] => maybe (emitUnmatchedCrash fc b0) (\sc => lowerTree cb fc leaf lenv sc tgt b0) mDef
+          [ConCase cn _ [] sc] => do
+            fullC <- toFullNames cn
+            if classifyDataCon fullC == Just DCMkUnit
+              then lowerTree cb fc leaf lenv sc tgt b0
+              else erased
+          _ => erased
+
       dispatchUnionMember : SumInfo -> Ty -> Core (Either FrontErr RegionEnd)
       dispatchUnionMember sinfo innerTy =
         case unionMember innerTy sinfo of
-          Just uci => let (u, b1) = emitField sinfo.sumId uci.ctorId 0 innerTy scrutUid b0
-                      in lowerRuntimeCase cb fc leaf lenv Nothing u innerTy Nothing scrutTyTerm alts tgt b1
+          Just uci => case innerTy of
+            TUnit => lowerUnitCase
+            _ => let (u, b1) = emitField sinfo.sumId uci.ctorId 0 innerTy scrutUid b0
+                 in lowerRuntimeCase cb fc leaf lenv Nothing u innerTy Nothing scrutTyTerm alts tgt b1
           Nothing  => failE (refuse RefUnsupported fc ("cannot select " ++ show innerTy ++ " in union sum#" ++ show sinfo.sumId)
                                "refine the type index before matching the value")
 
-      finishExhaustiveSwitch : UOpId -> Nat -> List (Integer, RegionId) -> FnBuilder ->
+      finishExhaustiveSwitch : UOpId -> Nat -> Maybe Integer -> List (Integer, RegionId) -> FnBuilder ->
                                Core (Either FrontErr RegionEnd)
-      finishExhaustiveSwitch scrut fullCount arms b =
+      finishExhaustiveSwitch scrut fullCount knownKey arms b =
         -- Both builders emit distinct keys drawn from the closed type.
         -- Once every key is covered, one arm can serve as the default.
-        case (mDef, length arms == fullCount, arms) of
-          (Nothing, True, (_, defR) :: arm :: rest) =>
+        case (length arms == fullCount, arms) of
+          (True, (_, defR) :: arm :: rest) =>
             ok (InstSwitch (arm :: rest) defR, [scrut], b)
           _ =>
-            bindL (buildDefaultArm cb fc leaf lenv mDef tgt b) $ \(defR, b') =>
+            -- Keep the tag check when the known constructor excludes the default.
+            let def = case knownKey of
+                        Just k => if any ((== k) . fst) arms then Just Impossible else mDef
+                        Nothing => mDef in
+            bindL (buildDefaultArm cb fc leaf lenv def tgt b) $ \(defR, b') =>
               ok (InstSwitch arms defR, [scrut], b')
 
       dispatchByTy : Core (Either FrontErr RegionEnd)
       dispatchByTy = case scrutTy of
-        TUnit => case alts of
-          (ConCase _ _ cargs sc :: _) => lowerTree cb fc leaf (prependLocals cargs (replicate (length cargs) VErased) lenv) sc tgt b0
-          _ => maybe (emitUnmatchedCrash fc b0) (\sc => lowerTree cb fc leaf lenv sc tgt b0) mDef
-        TBool =>
-          bindL (lowerBoolArms [] alts b0) $ \(arms, b1) =>
-            finishExhaustiveSwitch scrutUid 2 arms b1
+        TUnit => lowerUnitCase
+        TBool => do
+          mSh <- shellCtorName
+          let knownKey = boolKey (mSh >>= classifyDataCon)
+          bindL (lowerBoolArms knownKey [] alts b0) $ \(arms, b1) =>
+            finishExhaustiveSwitch scrutUid 2 knownKey arms b1
         TBig =>
           if hasConAlt alts
             then lowerNatCase cb fc leaf lenv scrutUid mShell scrutTyTerm alts mDef tgt b0
@@ -388,10 +411,7 @@ mutual
                   Just (ConCase cn _ _ _) => do
                     fullC <- toFullNames cn
                     case classifyDataCon fullC of
-                      Just DCMkUnit => case alts of
-                        (ConCase _ _ cargs sc :: _) =>
-                          lowerTree cb fc leaf (prependLocals cargs (replicate (length cargs) VErased) lenv) sc tgt b0
-                        _ => ok (InstCrash CrashNoClauseMatched (fcToLoc fc), [], b0)
+                      Just DCMkUnit => dispatchUnionMember sinfo TUnit
                       Just DCTrue  => dispatchUnionMember sinfo TBool
                       Just DCFalse => dispatchUnionMember sinfo TBool
                       Just DCZ     => dispatchUnionMember sinfo TBig
@@ -409,8 +429,13 @@ mutual
                   _ => do
                     mSh <- shellCtorName
                     let (tagUid, b1) = emitTag scrutUid b0
+                        knownKey : Maybe Integer
+                        knownKey = do
+                          nm <- mSh
+                          ci <- find (\c => c.ctorName == nm) sinfo.ctors
+                          pure (cast ci.ctorId)
                     bindL (lowerSumArms sid sinfo mSh [] alts b1) $ \(arms, b2) =>
-                      finishExhaustiveSwitch tagUid (length sinfo.ctors) arms b2
+                      finishExhaustiveSwitch tagUid (length sinfo.ctors) knownKey arms b2
         _ =>
           if isScrutTyBool scrutTy
             then bindL (lowerIntArms [] alts b0) $ \(arms, b1) =>
@@ -438,7 +463,7 @@ mutual
         defs <- get Ctxt
         val <- nfOpts withAll defs Env.empty sTm
         case val of
-          NErased _ _ => lowerErasedCase cb fc leaf lenv idx "VStatic/NErased" scrutTyAct alts tgt b0
+          NErased _ _ => lowerErasedCase cb fc leaf lenv (Just idx) "VStatic/NErased" scrutTyAct alts tgt b0
           _ => lowerStaticCase cb fc leaf lenv val alts tgt b0
       VStaticCap capTm capVals => do
         allowSTUnfold <- isSTCaseAlts alts
@@ -557,7 +582,7 @@ mutual
                     _ => fallback
         peelCapLams lenv (weakenClosed lenv capTm) capVals [] $ \extEnv, bodyTm, _ =>
           matchCapTerm [] extEnv bodyTm b0
-      VErased => lowerErasedCase cb fc leaf lenv idx "VErased" scrutTyAct alts tgt b0
+      VErased => lowerErasedCase cb fc leaf lenv (Just idx) "VErased" scrutTyAct alts tgt b0
       VRefined uid ty sh => scrutTyAct >>= \st => lowerRuntimeCase cb fc leaf lenv (Just idx) uid ty (Just sh) st alts tgt b0
       v => case rtValOf v of
         Just (uid, ty) => scrutTyAct >>= \st => lowerRuntimeCase cb fc leaf lenv (Just idx) uid ty Nothing st alts tgt b0
