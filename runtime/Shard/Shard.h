@@ -86,6 +86,19 @@ void idris_rt_shard_dispatch_range(IdrisRtShardRuntime *rt,
                                    IdrisRtShardRangeFn fn,
                                    void *ctx);
 
+// One exclusive plan per prepared kernel, shape and pool. The caller keeps
+// inputs immutable and lends disjoint output rows until each run returns.
+// No barrier, cross-row dependency or retained pointer is permitted.
+typedef void (*IdrisRtRowFn)(void **args, int64_t begin, int64_t end);
+typedef struct IdrisRtRowPlan {
+  uint64_t private_storage[8];
+} IdrisRtRowPlan;
+
+bool idris_rt_shard_prepare_rows(IdrisRtRowPlan *plan, int64_t rows, int64_t span,
+                                 IdrisRtRowFn entry);
+bool idris_rt_shard_run_rows(IdrisRtShardRuntime *rt, IdrisRtRowPlan *plan,
+                             void **args);
+
 // Exclusive per-shard bump scratch arena (0 locks, O(1) reset).
 void *idris_rt_shard_scratch_alloc(IdrisRtShard *self, size_t bytes, size_t align);
 void  idris_rt_shard_scratch_reset(IdrisRtShard *self);

@@ -24,6 +24,9 @@ use core::{
 };
 use libc::{pthread_attr_t, pthread_cond_t, pthread_mutex_t, pthread_t};
 
+#[path = "../../Platform/Posix/Monotonic.rs"]
+mod monotonic;
+mod rows;
 mod scope;
 pub use scope::{Chunk, Pool};
 

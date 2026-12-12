@@ -66,7 +66,8 @@ add_custom_command(
 		"${PROJECT_SOURCE_DIR}/tools/rust2idris/rust-toolchain.toml"
 		"${PROJECT_SOURCE_DIR}/tools/rust2idris/rustc-commit"
 		rust/Cargo.lock rust/Cargo.toml rust/lib.rs rust/frames.rs rust/strings.rs
-		rust/shard/Cargo.toml rust/shard/lib.rs rust/shard/scope.rs
+		rust/shard/Cargo.toml rust/shard/lib.rs rust/shard/scope.rs rust/shard/rows.rs
+		Platform/Posix/Monotonic.rs
 		rust/jobs/Cargo.toml rust/jobs/main.rs
 	VERBATIM)
 foreach(member idris_rt idris_rt_shard)
