@@ -213,9 +213,9 @@ isCallNode nd = case nd.instr of
 public export
 retargetCall : UOpNode -> Nat -> String -> List UOpId -> UOpNode
 retargetCall nd idx nm args = case nd.instr of
-  InstCall _ _ => { instr := InstCall idx nm, src := args } nd
-  InstTailCall _ _ => { instr := InstTailCall idx nm, src := args } nd
-  _ => nd
+  InstCall _ _     => (mkStmtNode nd.nodeId nd.flags nd.ty nd.home args (InstCall idx nm)).node
+  InstTailCall _ _ => (mkTermNode nd.nodeId nd.flags nd.ty nd.home args (InstTailCall idx nm)).node
+  _                => nd
 
 startsWithStr : String -> String -> Bool
 startsWithStr pref s =
@@ -291,21 +291,75 @@ argChildRegions (ArgArrayUpdate r)  = [r]
 argChildRegions _                   = []
 
 public export
-switchArmFor : UOpNode -> Integer -> RegionId
-switchArmFor sw key =
-  case sw.arg of
-    ArgSwitch arms defR => findArm arms defR
-    _                   => 0
-  where
-    findArm : List (Integer, RegionId) -> RegionId -> RegionId
-    findArm [] d = d
-    findArm ((k, r) :: rest) d = if k == key then r else findArm rest d
+lookupSwitchArm : List (Integer, RegionId) -> RegionId -> Integer -> RegionId
+lookupSwitchArm [] defR _ = defR
+lookupSwitchArm ((k, r) :: rest) defR key =
+  if k == key then r else lookupSwitchArm rest defR key
 
 public export
-addDenseNode : Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> FnGraph -> (UOpId, FnGraph)
-addDenseNode fl ty home src inst fg =
-  let nid = length fg.nodes
-  in (nid, { nodes := fg.nodes ++ [MkUOpNode nid fl ty home src inst] } fg)
+switchArmFor : UOpNode -> Integer -> RegionId
+switchArmFor sw key =
+  case sw.instr of
+    InstSwitch arms defR => lookupSwitchArm arms defR key
+    _                    => 0
+
+||| Role-checked `InstConst CUnit` tombstone replacing a dead/eliminated node
+||| while preserving dense ID stability prior to DCE compaction.
+public export
+mkUnitTombstoneNode : UOpId -> RegionId -> UOpNode
+mkUnitTombstoneNode nid home = (mkPureNode nid 0 TUnit home [] (InstConst CUnit)).node
+
+||| Role- and trust-checked node reconstruction for cloning/remapping passes.
+||| Routes every instruction through `mkParamNode`/`mkPureNode`/`mkStmtNode`/
+||| `mkTermNode`, rejecting `InstUnreachable False` and malformed `InstParam`
+||| nodes with operands.
+public export
+rebuildNodeChecked : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> Maybe UOpNode
+rebuildNodeChecked nid fl ty home srcs (InstParam slot mode) =
+  if null srcs
+    then let base = (mkParamNode nid ty home slot mode).node
+         in Just (if fl == 0 then base else { flags := fl } base)
+    else Nothing
+rebuildNodeChecked _ _ _ _ _ (InstUnreachable False) = Nothing
+rebuildNodeChecked nid fl ty home srcs (InstUnreachable True) =
+  Just (mkTermNode nid fl ty home srcs (InstUnreachable True)).node
+rebuildNodeChecked nid fl ty home srcs ins with (opRole (instructionOp ins)) proof roleEq
+  _ | RoleParam = Nothing
+  _ | RolePure  = Just (mkPureNode nid fl ty home srcs ins {ok = roleEq}).node
+  _ | RoleStmt  = Just (mkStmtNode nid fl ty home srcs ins {ok = roleEq}).node
+  _ | RoleTerm  =
+    case ins of
+      InstReturn            => Just (mkTermNode nid fl ty home srcs InstReturn).node
+      InstJump r            => Just (mkTermNode nid fl ty home srcs (InstJump r)).node
+      InstSwitch arms d     => Just (mkTermNode nid fl ty home srcs (InstSwitch arms d)).node
+      InstWait r c          => Just (mkTermNode nid fl ty home srcs (InstWait r c)).node
+      InstTailCall fid nm   => Just (mkTermNode nid fl ty home srcs (InstTailCall fid nm)).node
+      InstCrash c loc       => Just (mkTermNode nid fl ty home srcs (InstCrash c loc)).node
+      InstUnreachable True  => Just (mkTermNode nid fl ty home srcs (InstUnreachable True)).node
+      InstUnreachable False => Nothing
+      _                     => Nothing
+
+nextFreshNodeId : List UOpNode -> UOpId
+nextFreshNodeId = foldl (\m, nd => max m (S nd.nodeId)) 0
+
+public export
+addDenseStmtNode : Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+                   {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
+                   FnGraph -> (UOpId, FnGraph)
+addDenseStmtNode fl ty home src ins {ok} fg =
+  let nid = nextFreshNodeId fg.nodes
+      nd  = (mkStmtNode nid fl ty home src ins {ok}).node
+  in (nid, { nodes := fg.nodes ++ [nd] } fg)
+
+public export
+addDenseTermNode : Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+                   {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
+                   {auto 0 trOk : InstTrustedUnreachable ins} ->
+                   FnGraph -> (UOpId, FnGraph)
+addDenseTermNode fl ty home src ins {ok} {trOk} fg =
+  let nid = nextFreshNodeId fg.nodes
+      nd  = (mkTermNode nid fl ty home src ins {ok} {trOk}).node
+  in (nid, { nodes := fg.nodes ++ [nd] } fg)
 
 public export
 demoteTailCall : UOpNode -> RegionId -> FnGraph -> FnGraph
@@ -313,8 +367,8 @@ demoteTailCall tn home fg =
   case tn.instr of
     InstTailCall idx nm =>
       let cFlags = tn.flags .&. complement nfMustTailBit
-          (cid, fg1) = addDenseNode cFlags fg.retTy home tn.src (InstCall idx nm) fg
-          tn' = MkUOpNode tn.nodeId 0 TUnit home [cid] InstReturn
+          (cid, fg1) = addDenseStmtNode cFlags fg.retTy home tn.src (InstCall idx nm) fg
+          tn' = (mkTermNode tn.nodeId 0 TUnit home [cid] InstReturn).node
           rgs' = case lookupRegion home fg1.regions of
                    Nothing => fg1.regions
                    Just rn => replaceRegion ({ stmts := rn.stmts ++ [cid] } rn) fg1.regions

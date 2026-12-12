@@ -3,6 +3,7 @@
 ||| Shared lowering state, monad, registries, and cross-module callbacks.
 module Front.Lower.State
 
+import Algebra
 import Core.Context
 import Core.Core
 import Core.Env
@@ -19,7 +20,7 @@ import Data.List
 import Data.Maybe
 import Data.SortedMap
 import Data.String
-import Front.Builder
+import public Front.Builder
 import Front.Diag
 import Front.Lower.Env
 import public Idris.Syntax
@@ -62,10 +63,20 @@ record FnInfo where
   paramTys    : List (Ty, OwnershipMode)
   retTy       : Ty
 
+||| Explicit lifecycle state of a specialized or synthetic function entry.
+||| Pending entries let recursive calls bind to the registered signature without
+||| rebuilding the body; rejected entries fail fast without retrying.
+public export
+data SpecStatus
+  = SpecPending FnInfo
+  | SpecResolved FnInfo
+  | SpecRejected FrontErr
+
 public export
 data StaticArg
-  = SARuntime (Maybe ClosedTerm)
-  | SAStatic Bool ClosedTerm
+  = SAErased
+  | SARuntime (Maybe ClosedTerm)
+  | SAStatic ClosedTerm
   | SACap ClosedTerm (List Ty)
 
 public export
@@ -112,11 +123,9 @@ record LowerState where
   nextSum     : Nat
   sumIdMap    : SortedMap String Nat
   sumInfos    : IntMap SumInfo
-  nextClos    : Nat
-  closIdMap   : SortedMap String Nat
-  closSigs    : IntMap (List Ty, Ty)
+  closTable   : ClosTable
   nextFn      : Nat
-  fnMap       : SortedMap String FnInfo
+  fnMap       : SortedMap String SpecStatus
   fnGraphs    : IntMap FnGraph
   specStack   : SpecStack
   userMods    : List ModuleIdent
@@ -168,6 +177,32 @@ bindL : Core (Either FrontErr a) -> (a -> Core (Either FrontErr b)) -> Core (Eit
 bindL m k = m >>= either (pure . Left) k
 
 public export
+finishSubRegionM : RegionEnd -> LowerM (RegionId, FnBuilder)
+finishSubRegionM end = case finishSubRegion end of
+  Right r  => ok r
+  Left err => failE (ErrIO ("internal builder error: " ++ show err))
+
+public export
+finishRootM : RegionEnd -> LowerM FnGraph
+finishRootM end = case finishRoot end of
+  Right fg => ok fg
+  Left err => failE (ErrIO ("internal builder error: " ++ show err))
+
+||| Declared parameter ownership forwarded from Idris QTT multiplicity:
+||| quantity-1 (`isLinear`) on a managed type becomes `Unique`; unmanaged
+||| scalars (such as `%World`/`TUnit`) and unrestricted parameters are `Owned`.
+public export total
+paramOwnership : RigCount -> Ty -> OwnershipMode
+paramOwnership rig ty = if isLinear rig && isManagedTy ty then Unique else Owned
+
+public export
+emitApplyHandleM : FC -> ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM (UOpId, FnBuilder)
+emitApplyHandleM fc h clos args b = case emitApplyHandle h clos args b of
+  Right r  => ok r
+  Left err => failE (refuse RefType fc (show err)
+                       "ensure closure application supplies the exact parameter arity")
+
+public export
 doubleToBits64 : {auto ls : Ref LSt LowerState} -> Double -> Core Bits64
 doubleToBits64 d = get LSt >>= \st => coreLift (setDouble st.scratchBuf 0 d >> getBits64 st.scratchBuf 0)
 
@@ -177,16 +212,25 @@ mangleIdent s = pack (map (\c => if isAlphaNum c || c == '_' then c else '_') (u
 
 public export
 showStaticArgKey : StaticArg -> String
-showStaticArgKey (SARuntime Nothing) = "@RT"; showStaticArgKey (SARuntime (Just s)) = "@RTS:" ++ termKey s
-showStaticArgKey (SAStatic _ tm) = termKey tm; showStaticArgKey (SACap tm tys) = "@CAP(" ++ joinBy "," (map show tys) ++ "):" ++ termKey tm
+showStaticArgKey SAErased              = "@ER"
+showStaticArgKey (SARuntime Nothing)   = "@RT"
+showStaticArgKey (SARuntime (Just s))  = "@RTS:" ++ termKey s
+showStaticArgKey (SAStatic tm)         = termKey tm
+showStaticArgKey (SACap tm tys)        = "@CAP(" ++ joinBy "," (map show tys) ++ "):" ++ termKey tm
 
 public export
 staticArgSubKey : StaticArg -> String
-staticArgSubKey (SARuntime _) = ""; staticArgSubKey (SAStatic _ tm) = termKey tm; staticArgSubKey (SACap tm _) = termKey tm
+staticArgSubKey SAErased      = ""
+staticArgSubKey (SARuntime _) = ""
+staticArgSubKey (SAStatic tm) = termKey tm
+staticArgSubKey (SACap tm _)  = termKey tm
 
 public export total
 staticArgSize : StaticArg -> Nat
-staticArgSize (SARuntime _) = 0; staticArgSize (SAStatic _ tm) = termSize tm; staticArgSize (SACap tm _) = termSize tm
+staticArgSize SAErased      = 0
+staticArgSize (SARuntime _) = 0
+staticArgSize (SAStatic tm) = termSize tm
+staticArgSize (SACap tm _)  = termSize tm
 
 public export
 normaliseTypeTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
@@ -225,21 +269,24 @@ normaliseHead rawTy = do
     Ref _ Func _ => normaliseFullTerm ty0
     _            => pure ty0
 
+||| Mint or retrieve the verified closure family handle for `(argParams, retTy)`.
 public export
-ensureClosId : List Ty -> Ty -> LowerM Nat
-ensureClosId argTys retTy = do
+ensureClosHandle : List (Ty, OwnershipMode) -> Ty -> LowerM ClosHandle
+ensureClosHandle argParams retTy = do
   st <- get LSt
-  let key = "(" ++ joinBy "," (map show argTys) ++ ")->" ++ show retTy
-  case lookup key st.closIdMap of
-    Just cid => ok cid
-    Nothing => do
-      let cid = st.nextClos
-      put LSt ({ nextClos := S cid, closIdMap $= insert key cid, closSigs $= insert (cast cid) (argTys, retTy) } st)
-      ok cid
+  let (h, tbl') = mintClosHandle argParams retTy st.closTable
+  put LSt ({ closTable := tbl' } st)
+  ok h
 
+||| Resolve a registered closure family handle by ID, refusing unregistered IDs.
 public export
-lookupClosSig : Nat -> LowerM (Maybe (List Ty, Ty))
-lookupClosSig cid = ok . lookup (cast cid) . (.closSigs) =<< get LSt
+requireClosHandle : FC -> Nat -> LowerM ClosHandle
+requireClosHandle fc cid = do
+  st <- get LSt
+  case lookupClosHandle cid st.closTable of
+    Just h  => ok h
+    Nothing => failE (refuse RefType fc ("unregistered closure family clos#" ++ show cid)
+                        "register closure signatures before constructing or applying closures")
 
 public export
 lookupSumInfo : Nat -> LowerM (Maybe SumInfo)
@@ -330,7 +377,8 @@ enterSpecialization fc nm sArgs stack = do
         then Just p else best
 
     kind : StaticArg -> String
-    kind (SAStatic _ _) = "static term"
+    kind SAErased      = "erased argument"
+    kind (SAStatic _)  = "static term"
     kind (SACap _ tys) = "closure with " ++ show (length tys) ++ " captures"
     kind (SARuntime _) = "runtime argument"
 

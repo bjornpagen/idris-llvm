@@ -42,9 +42,15 @@ isStaticDomain rawDom = do
   case dom of
     TType _ _  => ok True
     Erased _ _ => ok True
-    Bind _ _ (Pi _ _ _ d) cod =>
-      bindL (isStaticDomain d) $ \sd =>
-        if sd then ok True else isStaticDomain (subst (Erased EmptyFC Placeholder) cod)
+    Bind _ _ (Pi _ rig _ d) cod => do
+      -- An erased binder whose domain became `Erased` (placeholder) does not
+      -- make a runtime function type into a static domain.
+      dNorm <- normaliseHead d
+      let erasedPh = isErased rig && (case dNorm of Erased _ _ => True; _ => False)
+      if erasedPh
+        then isStaticDomain (subst (Erased EmptyFC Placeholder) cod)
+        else bindL (isStaticDomain dNorm) $ \sd =>
+               if sd then ok True else isStaticDomain (subst (Erased EmptyFC Placeholder) cod)
     _ => case unwindApp dom of
       (Ref _ (TyCon _) tn, args) => do
         fullN <- toFullNames tn
@@ -68,12 +74,13 @@ mutual
              VStaticCap _ caps => not (isNil caps)
              _                 => False
   hasRuntimeArg lenv (Bind _ _ (Lam {}) sc)           = hasRuntimeArg (LCons VErased lenv) sc
-  hasRuntimeArg lenv (Bind _ _ (Let _ rig val _) sc)  = checkLet lenv rig val sc
-  hasRuntimeArg lenv (Bind _ _ (PLet _ rig val _) sc) = checkLet lenv rig val sc
+  hasRuntimeArg lenv (Bind _ _ (Let _ rig val _) sc)  = checkLet False lenv rig val sc
+  hasRuntimeArg lenv (Bind _ _ (PLet _ rig val _) sc) = checkLet True lenv rig val sc
   hasRuntimeArg lenv (As _ _ _ p)                     = hasRuntimeArg lenv p
   hasRuntimeArg lenv (TDelay _ _ _ a)                 = hasRuntimeArg lenv a
   hasRuntimeArg lenv (TForce _ _ t)                   = hasRuntimeArg lenv t
-  hasRuntimeArg lenv (TDelayed _ _ t)                 = hasRuntimeArg lenv t
+  -- `TDelayed` is a type former (`Lazy`/`Inf`), never a runtime value computation.
+  hasRuntimeArg _    (TDelayed _ _ _)                 = pure False
   hasRuntimeArg lenv tm@(App {}) =
     let (h, args) = unwindApp tm in
     case h of
@@ -108,9 +115,9 @@ mutual
         walkPiArgs gdef.type xs
   hasRuntimeArg _ _ = pure False
 
-  checkLet : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> RigCount -> Term vars -> Term (x :: vars) -> Core Bool
-  checkLet lenv rig val sc =
-    if not (elem 0 (liveFreeIndices 0 sc)) || isErased rig
+  checkLet : {auto c : Ref Ctxt Defs} -> Bool -> LocalEnv vars -> RigCount -> Term vars -> Term (x :: vars) -> Core Bool
+  checkLet isPatternLet lenv rig val sc =
+    if isErased rig || (isPatternLet && not (NatSet.elem 0 (liveFreeIndicesSet 0 sc)))
       then hasRuntimeArg (LCons VErased lenv) sc
       else do
         vRt <- hasRuntimeArg lenv val
@@ -230,7 +237,7 @@ maskIndicesDeep env (Bind fc x b@(Pi bfc rig info dom) sc) = do
 maskIndicesDeep env (Bind fc x b@(Lam bfc rig info dom) sc) =
   case sc of
     App _ f (Local _ _ 0 _) =>
-      if not (elem 0 (freeIndicesTerm 0 f))
+      if not (NatSet.elem 0 (freeIndicesSet 0 f))
         then maskIndicesDeep env (subst (Erased EmptyFC Placeholder) f)
         else do dom' <- maskIndicesDeep env dom; sc' <- maskIndicesDeep (b :: env) sc
                 pure (Bind fc x (Lam bfc rig info dom') sc')
@@ -300,10 +307,12 @@ mutual
         if isErased rig
           then if unfoldPriv
                  then maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
-                 else Bind fc x (Pi bfc rig info (Erased EmptyFC Placeholder)) <$> maskIndicesDeep (b :: Env.empty) sc
+                 else do
+                   dom' <- maskIndicesClosed unfoldPriv dom
+                   Bind fc x (Pi bfc rig info dom') <$> maskIndicesDeep (b :: Env.empty) sc
           else do
             dom' <- maskIndicesClosed unfoldPriv dom
-            sc'  <- if elem 0 (freeIndicesTerm 0 sc)
+            sc'  <- if NatSet.elem 0 (freeIndicesSet 0 sc)
                       then maskIndicesDeep (b :: Env.empty) sc
                       else weaken <$> maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
             pure (Bind fc x (Pi bfc rig info dom') sc')
@@ -311,11 +320,11 @@ mutual
         let r' = if unfoldPriv then top else rig in
         case sc of
           App _ f (Local _ _ 0 _) =>
-            if not (elem 0 (freeIndicesTerm 0 f))
+            if not (NatSet.elem 0 (freeIndicesSet 0 f))
               then maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) f)
               else Bind fc x (Lam bfc r' info (Erased EmptyFC Placeholder)) <$> maskIndicesDeep (b :: Env.empty) sc
           _ => do
-            sc' <- if elem 0 (freeIndicesTerm 0 sc)
+            sc' <- if NatSet.elem 0 (freeIndicesSet 0 sc)
                      then maskIndicesDeep (b :: Env.empty) sc
                      else weaken <$> maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
             pure (Bind fc x (Lam bfc r' info (Erased EmptyFC Placeholder)) sc')

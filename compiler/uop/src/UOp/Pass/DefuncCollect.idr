@@ -9,14 +9,11 @@ import Data.List
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
-import UOp.Bits
 import UOp.ExtSym
-import UOp.Module
 import UOp.Op
 import public UOp.Pass.DefuncTypes
 import public UOp.Pass.DefuncGraph
 import UOp.Pass.Layout
-import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
@@ -37,10 +34,10 @@ totalCaptureEdges fg = go fg.nodes 0
 
 targetCapRegion : UOpNode -> Maybe (Bool, RegionId)
 targetCapRegion nd =
-  case (nd.op, nd.arg) of
-    (OpLambda, ArgLambda _ brId)       => Just (False, brId)
-    (OpMemoDelay, ArgMemoDelay _ brId) => Just (True, brId)
-    _                                  => Nothing
+  case nd.instr of
+    InstLambda _ brId    => Just (False, brId)
+    InstMemoDelay _ brId => Just (True, brId)
+    _                    => Nothing
 
 public export
 pruneDeadCapturesFn : FnGraph -> FnGraph
@@ -97,9 +94,8 @@ pruneDeadCapturesFn fg =
                                lpRev <- readSTRef livePRef
                                let liveSrc = reverse lsRev
                                    newP    = argPs ++ reverse lpRev
-                                   instr   = if isMemo && isNil liveSrc then InstMemoDelay True brId else nd.instr
-                                   nd'     = { src := liveSrc, instr := instr } nd
-                               insertST rgnTbl brId ({ params := newP } br)
+                                   nd'     = pruneCaptureNode isMemo brId liveSrc nd
+                               insertST rgnTbl brId (withRegionParams newP br)
                                idxRef <- newSTRef (the Nat 0)
                                forEachST newP (\pid => do
                                  ix <- readSTRef idxRef
@@ -120,9 +116,7 @@ pruneDeadCapturesFn fg =
                mSlot <- lookupST renumTbl nd.nodeId
                let nd1 = case mSlot of
                            Nothing  => nd
-                           Just idx => case nd.instr of
-                                         InstParam _ m => { instr := InstParam idx m } nd
-                                         _ => nd
+                           Just idx => renumberParamSlot idx nd
                _ <- pushSTVec cleanOut nd1
                pure ()))
            finalStepNodes <- toListSTVec cleanOut
@@ -137,9 +131,9 @@ pruneDeadCapturesFn fg =
            _ <- pushSTVec outRgns (fromMaybe r0 mr)
            pure ())
          finalRgns <- toListSTVec outRgns
-         pure ({ nodes := finalNodes, regions := finalRgns } fg)))
+         pure (withGraphBody finalNodes finalRgns fg)))
 
--- Step 2: Lambda/Apply/TClosure collection & deterministic closure sum allocation
+-- Step 2: Lambda/Apply/TClosure collection & verified closure-family contracts
 
 fnHasLamOrApply : FnGraph -> Bool
 fnHasLamOrApply fg = any (\nd => nd.op == OpLambda || nd.op == OpApply) fg.nodes
@@ -157,57 +151,119 @@ mutual
   markClosIdsTyST tbl (TIOArray a)   = markClosIdsTyST tbl a
   markClosIdsTyST tbl (TMemo a)      = markClosIdsTyST tbl a
   markClosIdsTyST tbl (THolePtr a)   = markClosIdsTyST tbl a
+  markClosIdsTyST tbl (TVec _ a)     = markClosIdsTyST tbl a
   markClosIdsTyST _   _              = pure ()
 
   markClosIdsListST : STTable s () -> List Ty -> ST s ()
   markClosIdsListST _   []        = pure ()
   markClosIdsListST tbl (t :: ts) = do markClosIdsTyST tbl t; markClosIdsListST tbl ts
 
-nodeTyOrUnitST : STTable s UOpNode -> UOpId -> ST s Ty
-nodeTyOrUnitST nm u = do
+lookupNodeTysST : STTable s UOpNode -> List UOpId -> ST s (Either String (List Ty))
+lookupNodeTysST _ [] = pure (Right [])
+lookupNodeTysST nm (u :: us) = do
   mnd <- lookupST nm u
-  pure (case mnd of Just nd => nd.ty; Nothing => TUnit)
+  case mnd of
+    Nothing => pure (Left ("missing operand node v" ++ show u))
+    Just nd => do
+      rest <- lookupNodeTysST nm us
+      pure (map (nd.ty ::) rest)
 
-inferLambdaRetTyST : StrMap Ty -> Nat -> STTable s UOpNode -> STTable s RegionNode ->
-                     List RegionNode -> RegionId -> ST s (Maybe Ty)
-inferLambdaRetTyST fnRets limit nm rm rgns bodyRgn = do
-  foundRef <- newSTRef (the (Maybe Ty) Nothing)
-  fbRef    <- newSTRef (the (Maybe Ty) Nothing)
+parseRegionParamsST : STTable s UOpNode -> RegionId -> Nat -> List UOpId ->
+                      ST s (Either String (List (Ty, OwnershipMode)))
+parseRegionParamsST _ _ _ [] = pure (Right [])
+parseRegionParamsST nm bodyRgn idx (pid :: rest) = do
+  mpn <- lookupST nm pid
+  case mpn of
+    Nothing => pure (Left ("missing lambda param node v" ++ show pid ++ " in r" ++ show bodyRgn))
+    Just pn =>
+      case pn.instr of
+        InstParam sl mode =>
+          if sl == idx && pn.home == bodyRgn
+            then do
+              tailRes <- parseRegionParamsST nm bodyRgn (S idx) rest
+              pure (map ((pn.ty, mode) ::) tailRes)
+            else pure (Left ("malformed lambda param slot v" ++ show pid ++ " in r" ++ show bodyRgn))
+        _ => pure (Left ("non-param node v" ++ show pid ++ " in lambda params of r" ++ show bodyRgn))
+
+inferLambdaRetST : StrMap Ty -> Nat -> STTable s UOpNode -> STTable s RegionNode ->
+                   List RegionNode -> RegionId -> ST s LambdaRetEvidence
+inferLambdaRetST fnRets limit nm rm rgns bodyRgn = do
+  evRef <- newSTRef LamRetDiverges
   forEachST rgns (\rn => do
-    done <- readSTRef foundRef
-    whenST (isNothing done) (do
-      inBody <- inSameValueBodyST limit rm bodyRgn rn.rgnId
-      whenST inBody (do
-        mTerm <- lookupST nm rn.term
-        whenJustST mTerm (\term =>
-          case term.op of
-            OpReturn =>
+    inBody <- inSameValueBodyST limit rm bodyRgn rn.rgnId
+    whenST inBody (do
+      mTerm <- lookupST nm rn.term
+      case mTerm of
+        Nothing => writeSTRef evRef (LamRetConflict ("missing terminator v" ++ show rn.term ++ " in r" ++ show rn.rgnId))
+        Just term =>
+          case term.instr of
+            InstReturn =>
               case term.src of
+                []   => modifySTRef evRef (\ev => mergeLambdaRet ev TUnit)
                 [rv] => do
                   mrv <- lookupST nm rv
-                  writeSTRef foundRef (Just (case mrv of Just rvNd => rvNd.ty; Nothing => TUnit))
-                _ => writeSTRef foundRef (Just TUnit)
-            OpTailCall => do
-              fb <- readSTRef fbRef
-              whenST (isNothing fb) (
-                case term.arg of
-                  ArgCall _ nmS => writeSTRef fbRef (smLookup nmS fnRets)
-                  _ => pure ())
-            _ => pure ()))))
-  found <- readSTRef foundRef
-  ifST (isJust found) (pure found) (readSTRef fbRef)
+                  case mrv of
+                    Just rvNd => modifySTRef evRef (\ev => mergeLambdaRet ev rvNd.ty)
+                    Nothing   => writeSTRef evRef (LamRetConflict ("missing return operand v" ++ show rv))
+                _ => writeSTRef evRef (LamRetConflict ("return v" ++ show term.nodeId ++ " has >1 operand"))
+            InstTailCall _ nmS =>
+              case smLookup nmS fnRets of
+                Just rt => modifySTRef evRef (\ev => mergeLambdaRet ev rt)
+                Nothing => writeSTRef evRef (LamRetConflict ("lambda tail-calls unknown callee @" ++ nmS))
+            _ => pure ()))
+  readSTRef evRef
+
+recordFamConflictST : STTable s ClosFamily -> STTable s () -> Nat -> String -> ST s ()
+recordFamConflictST famTbl closIdTbl cid msg = do
+  insertST closIdTbl cid ()
+  mfam <- lookupST famTbl cid
+  let fam0 = fromMaybe (defaultFamily cid) mfam
+  insertST famTbl cid ({ contract := recordFamilyConflict fam0.contract msg } fam0)
+
+validateLambdaSiteST : StrMap Ty -> Nat -> STTable s UOpNode -> STTable s RegionNode ->
+                       List RegionNode -> UOpNode -> Nat -> RegionId ->
+                       ST s (Either String (List (Ty, OwnershipMode), List (Ty, OwnershipMode), Maybe Ty))
+validateLambdaSiteST fnRets rLim nm rm rgns nd cid bodyRgn =
+  ifST (nd.ty /= TClosure cid)
+    (pure (Left ("lambda v" ++ show nd.nodeId ++ " result type " ++ show nd.ty ++ " /= TClosure " ++ show cid))) $ do
+    Just br <- lookupST rm bodyRgn
+      | Nothing => pure (Left ("lambda v" ++ show nd.nodeId ++ " missing body region r" ++ show bodyRgn))
+    ifST (br.kind /= RgnLambda)
+      (pure (Left ("lambda v" ++ show nd.nodeId ++ " body r" ++ show bodyRgn ++ " is not RgnLambda"))) $ do
+      let nSrc = length nd.src
+          nPar = length br.params
+      ifST (nPar < nSrc)
+        (pure (Left ("lambda v" ++ show nd.nodeId ++ " has " ++ show nSrc ++ " captures > " ++ show nPar ++ " body params"))) $ do
+        eParams <- parseRegionParamsST nm bodyRgn 0 br.params
+        eCapSrc <- lookupNodeTysST nm nd.src
+        case (eParams, eCapSrc) of
+          (Left err, _) => pure (Left err)
+          (_, Left err) => pure (Left err)
+          (Right allPs, Right srcCapTys) => do
+            let nArgs = minus nPar nSrc
+                argPs = takeNat nArgs allPs
+                capPs = dropNat nArgs allPs
+            ifST (srcCapTys /= map Builtin.fst capPs)
+              (pure (Left ("lambda v" ++ show nd.nodeId ++ " capture types " ++ show srcCapTys
+                        ++ " /= body capture params " ++ show (map Builtin.fst capPs)))) $ do
+              retEv <- inferLambdaRetST fnRets (S rLim) nm rm rgns bodyRgn
+              pure $ case retEv of
+                LamRetConflict err => Left err
+                LamRetAgreed rt    => Right (argPs, capPs, Just rt)
+                LamRetDiverges     => Right (argPs, capPs, Nothing)
 
 public export
 collectPlan : UIRModule -> (DefuncPlan, List (Nat, List (List Ty)), Nat)
 collectPlan mod = runST (\s => do
   let origCnt = length mod.fns
       fnRets  = buildFnRetMap mod.fns
-  lamsVec   <- newSTVec {s} 16
-  famTbl    <- newSTTable 16
-  famCntTbl <- newSTTable 16
-  closIdTbl <- newSTTable 16
-  hasAppRef <- newSTRef False
-  fnIdxRef  <- newSTRef (the Nat 0)
+  lamsVec      <- newSTVec {s} 16
+  famTbl       <- newSTTable 16
+  famCntTbl    <- newSTTable 16
+  closIdTbl    <- newSTTable 16
+  hasAppRef    <- newSTRef False
+  extraErrsRef <- newSTRef (the (List (Nat, String)) [])
+  fnIdxRef     <- newSTRef (the Nat 0)
   forEachST mod.sums (\(_, cs) => forEachST cs (markClosIdsListST closIdTbl))
   forEachST mod.fns (\fg => do
     fnIdx <- readSTRef fnIdxRef
@@ -220,57 +276,58 @@ collectPlan mod = runST (\s => do
       rm <- loadRgnTableST fg.regions
       let rLim = length fg.regions
       forEachST fg.nodes (\nd =>
-        case (nd.op, nd.arg) of
-          (OpLambda, ArgLambda cid bodyRgn) => do
-            mbr <- lookupST rm bodyRgn
-            whenJustST mbr (\br => do
-              dep    <- regionDepthST rLim rm bodyRgn
-              let nSrc  = length nd.src
-                  nPar  = length br.params
-                  nArgs = if nPar >= nSrc then minus nPar nSrc else 0
-              argTys <- mapListST (nodeTyOrUnitST nm) (takeNat nArgs br.params)
-              capTys <- mapListST (nodeTyOrUnitST nm) nd.src
-              retInf <- inferLambdaRetTyST fnRets (S rLim) nm rm fg.regions bodyRgn
-              mc     <- lookupST famCntTbl cid
-              let curCtorId = fromMaybe 0 mc
-              let site = MkLambdaSite fnIdx cid dep curCtorId 0 nd.nodeId bodyRgn
-                           ("__idris_lam_" ++ show fnIdx ++ "_" ++ show nd.nodeId)
-                           argTys capTys retInf
-              lamIdx <- pushSTVec lamsVec site
-              insertST famCntTbl cid (S curCtorId)
-              insertST closIdTbl cid ()
-              mfam <- lookupST famTbl cid
-              let fam0 = fromMaybe (defaultFamily cid) mfam
-                  fam' = { argTys        := case fam0.argTys of Just ts => Just ts; Nothing => Just argTys
-                         , retTy         := case fam0.retTy of Just rt => Just rt; Nothing => retInf
-                         , lambdaIndices := lamIdx :: fam0.lambdaIndices
-                         } fam0
-              insertST famTbl cid fam')
-          (OpApply, _) => do
+        case nd.instr of
+          InstLambda cid bodyRgn => do
+            res <- validateLambdaSiteST fnRets rLim nm rm fg.regions nd cid bodyRgn
+            case res of
+              Left err => recordFamConflictST famTbl closIdTbl cid err
+              Right (argPs, capPs, mRet) => do
+                dep <- regionDepthST rLim rm bodyRgn
+                mc  <- lookupST famCntTbl cid
+                let curCtorId = fromMaybe 0 mc
+                    site = MkLambdaSite fnIdx cid dep curCtorId 0 nd.nodeId bodyRgn
+                             ("__idris_lam_" ++ show fnIdx ++ "_" ++ show nd.nodeId)
+                             argPs capPs
+                    capHasUniq = any (\(_, m) => m == Unique) capPs
+                lamIdx <- pushSTVec lamsVec site
+                insertST famCntTbl cid (S curCtorId)
+                insertST closIdTbl cid ()
+                mfam <- lookupST famTbl cid
+                let fam0 = fromMaybe (defaultFamily cid) mfam
+                    fam' = { contract         := observeLambdaContract fam0.contract argPs mRet
+                           , hasUniqueCapture := fam0.hasUniqueCapture || capHasUniq
+                           , lambdaIndices    := lamIdx :: fam0.lambdaIndices
+                           } fam0
+                insertST famTbl cid fam'
+          InstApply => do
             writeSTRef hasAppRef True
             case nd.src of
-              [] => pure ()
+              [] => modifySTRef extraErrsRef ((0, "apply v" ++ show nd.nodeId ++ " in @" ++ fg.fnName ++ " has no closure operand") ::)
               (closU :: argUs) => do
                 mcn <- lookupST nm closU
-                whenJustST mcn (\cn =>
-                  case cn.ty of
-                    TClosure cid => do
-                      aTys <- mapListST (nodeTyOrUnitST nm) argUs
-                      insertST closIdTbl cid ()
-                      mfam <- lookupST famTbl cid
-                      let fam0 = fromMaybe (defaultFamily cid) mfam
-                          fam' = { argTys := case fam0.argTys of Just ts => Just ts; Nothing => Just aTys
-                                 , retTy  := case fam0.retTy of Just rt => Just rt; Nothing => Just nd.ty
-                                 } fam0
-                      insertST famTbl cid fam'
-                    _ => pure ())
+                case mcn of
+                  Nothing => modifySTRef extraErrsRef ((0, "apply v" ++ show nd.nodeId ++ " references missing closure v" ++ show closU) ::)
+                  Just cn =>
+                    case cn.ty of
+                      TClosure cid => do
+                        eArgTys <- lookupNodeTysST nm argUs
+                        case eArgTys of
+                          Left err => recordFamConflictST famTbl closIdTbl cid err
+                          Right aTys => do
+                            insertST closIdTbl cid ()
+                            mfam <- lookupST famTbl cid
+                            let fam0 = fromMaybe (defaultFamily cid) mfam
+                                fam' = { contract := observeApplyContract fam0.contract aTys nd.ty } fam0
+                            insertST famTbl cid fam'
+                      other => modifySTRef extraErrsRef ((0, "apply v" ++ show nd.nodeId ++ " closure operand has non-closure type " ++ show other) ::)
           _ => pure ())))
   allLams     <- toListSTVec lamsVec
   sortedPairs <- toListST closIdTbl
+  extraErrs   <- map reverse (readSTRef extraErrsRef)
   let sortedIds = map Builtin.fst sortedPairs
   hasApp <- readSTRef hasAppRef
-  ifST (isNil allLams && not hasApp && isNil sortedIds)
-    (pure (MkDefuncPlan origCnt False [] [] [] [], [], 0))
+  ifST (isNil allLams && not hasApp && isNil sortedIds && isNil extraErrs)
+    (pure (MkDefuncPlan origCnt False [] [] [] [] [], [], 0))
     (do let nextSum0 = foldl (\acc, (sid, _) => if acc <= sid then S sid else acc) 0 mod.sums
         nextSidRef <- newSTRef nextSum0
         c2sTbl     <- newSTTable (length sortedIds)
@@ -293,10 +350,10 @@ collectPlan mod = runST (\s => do
           ctors <- mapListST (\idx => do
             ms <- readSTVec lamsVec idx
             case ms of
-              Just st => rewriteClosureTyListST c2sTbl st.capTys
+              Just st => rewriteClosureTyListST c2sTbl (map Builtin.fst st.capParams)
               Nothing => pure []) fam.lambdaIndices
           _ <- pushSTVec sumsVec (fam.sumId, ctors)
           pure ())
         newSums <- toListSTVec sumsVec
-        let plan = MkDefuncPlan origCnt hasApp allLams famsList sortedIds closToSum
+        let plan = MkDefuncPlan origCnt hasApp allLams famsList sortedIds closToSum extraErrs
         pure (plan, newSums, length newSums)))

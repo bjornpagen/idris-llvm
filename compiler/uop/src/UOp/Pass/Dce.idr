@@ -13,60 +13,43 @@ import UOp.Arena
 import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.RewritePure
 import UOp.Pass.STTables
-import UOp.Props
 import UOp.Types
 import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
 
--- Fast O(1) local effect & memory-barrier classification via closed `BuiltinSym`
-
-public export
-extSymIsBarrier : Nat -> String -> Bool
-extSymIsBarrier sid nm =
-  case resolveBuiltinSym sid nm of
-    Just bs => let sym = builtinExtSym bs in sym.mem == MemWrite || sym.flags.writesRc
-    Nothing => True
-
--- A synchronization point orders accesses even when it writes no bytes.
--- Calls remain ordered until the callee's termination and memory use are known.
-ordersCalls : UOpNode -> Bool
-ordersCalls nd = nd.op == OpBarrier || nd.op == OpApply || opWritesMemory nd.op
-
--- A read-only external call can observe memory without invalidating other
--- reads. Its effects still decide whether the call itself must execute.
-public export
-nodeIsMemoryBarrier : UOpNode -> Bool
-nodeIsMemoryBarrier nd =
-  case (nd.op, nd.arg) of
-    (OpExtCall, ArgExtSym sid nm) => extSymIsBarrier sid nm
-    _ => ordersCalls nd
+-- Fast O(1) local effect row via closed `Instruction` + `BuiltinSym`
 
 ||| O(1) local 5-bit effect row matching `UOp.Props.nodeLocalEffects`, resolving
-||| `OpExtCall` via `resolveBuiltinSym` instead of linearly scanning `coreExtSyms`.
+||| `OpExtCall` via `resolveBuiltinSym` and treating unknown `OpApply` targets
+||| conservatively as `allEffects`.
 public export
 fastNodeLocalEffects : TypeEnv -> (String -> Effects) -> UOpNode -> Effects
 fastNodeLocalEffects tenv fnEff nd =
-  case nd.op of
-    OpGuard     => effCrash
-    OpCrash     => effCrash
-    OpLoop      => effDiverge
-    OpWait      => effWait
-    OpMemoForce => joinEff effCrash effDiverge
-    OpApply     => joinEff effIO (joinEff effCrash effDiverge)
-    OpDrop      => if hasEffectfulDrop tenv nd.ty then effIO else pureEff
-    OpCall      => case nd.arg of ArgCall _ nm => fnEff nm; _ => effIO
-    OpTailCall  => case nd.arg of ArgCall _ nm => fnEff nm; _ => effIO
-    OpExtCall   =>
-      case nd.arg of
-        ArgExtSym sid nm =>
-          case resolveBuiltinSym sid nm of
-            Just bs => (builtinExtSym bs).effects
-            Nothing => MkEffects True True True True True
-        _ => MkEffects True True True True True
-    _           => pureEff
+  case nd.instr of
+    InstGuard _ _ _    => effCrash
+    InstCrash _ _      => effCrash
+    InstLoop _         => effDiverge
+    InstWait _ _       => effWait
+    InstMemoForce _ _  => joinEff effCrash effDiverge
+    InstApply          => allEffects
+    InstDrop _         => if hasEffectfulDrop tenv nd.ty then effIO else pureEff
+    InstCall _ nm      => fnEff nm
+    InstTailCall _ nm  => fnEff nm
+    InstExtCall sid nm =>
+      case resolveBuiltinSym sid nm of
+        Just bs => (builtinExtSym bs).effects
+        Nothing => allEffects
+    _                  => pureEff
+
+public export
+0 applyNeverEliminable : (tenv : TypeEnv) -> (fnEff : String -> Effects) -> (nd : UOpNode) ->
+                         nd.instr = InstApply ->
+                         canEliminate (fastNodeLocalEffects tenv fnEff nd) = False
+applyNeverEliminable _ _ (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
 
 indexFns : Nat -> List FnGraph -> List (Nat, FnGraph)
 indexFns _ [] = []
@@ -101,8 +84,9 @@ computeFnEffectsMap tenv fns =
        forEachST indexed (\(i, fg) => do
          writeSTRef locRef pureEff
          forEachST fg.nodes (\nd =>
-           case nd.arg of
-             ArgCall _ nm => whenJustST (lookup nm nameToIdx) (addRevEdgeST revCallers i)
+           case nd.instr of
+             InstCall _ nm     => whenJustST (lookup nm nameToIdx) (addRevEdgeST revCallers i)
+             InstTailCall _ nm => whenJustST (lookup nm nameToIdx) (addRevEdgeST revCallers i)
              _ => let e = fastNodeLocalEffects tenv (\_ => pureEff) nd
                   in unlessST (canEliminate e) (modifySTRef locRef (\cur => joinEff cur e)))
          loc <- readSTRef locRef
@@ -117,34 +101,67 @@ computeFnEffectsMap tenv fns =
        forEachST indexed (\(i, fg) => do e <- readIdTableOr effTbl i pureEff; modifySTRef outRef (insert fg.fnName e))
        readSTRef outRef)
 
-||| Callers use this summary for both deletion and motion. Every direct and
-||| tail call already orders its caller, so propagating flags up call edges
-||| adds nothing. In particular, an empty effect row on a recursive cycle
-||| does not establish termination.
+||| Per-function ordering summary used by callers for deletion and motion.
+||| Uses `nodeOrdersMemory` so read-only external calls do not falsely claim a
+||| write while every direct call, tail call, `OpApply`, `OpBarrier`, loop/region
+||| statement, and memory/RC write conservatively orders its caller (including
+||| recursive cycles whose local effect row stays empty).
 public export
 computeFnWritesMemMap : List FnGraph -> SortedMap String Bool
-computeFnWritesMemMap = foldl (\m, fg => insert fg.fnName (any ordersCalls fg.nodes) m) empty
+computeFnWritesMemMap = foldl (\m, fg => insert fg.fnName (any nodeOrdersMemory fg.nodes) m) empty
 
 -- Effect-gated reachability DCE & O(N + R) dense ID compaction in `Linear.ST`
 
 nodeRefRegions : UOpNode -> List RegionId
 nodeRefRegions nd =
-  case nd.arg of
-    ArgRegion r => [r]; ArgJump r => [r]; ArgSwitch arms d => d :: map Builtin.snd arms
-    ArgWait r c => [r, c]; ArgLambda _ r => [r]; ArgMemoDelay _ r => [r]
-    ArgArrayBuild _ r => [r]; ArgRange _ r => [r]; ArgReduce _ r => [r]; ArgArrayUpdate r => [r]
-    _ => []
+  case nd.instr of
+    InstJoin r          => [r]
+    InstLoop r          => [r]
+    InstJump r          => [r]
+    InstSwitch arms d   => d :: map Builtin.snd arms
+    InstWait r c        => [r, c]
+    InstLambda _ r      => [r]
+    InstMemoDelay _ r   => [r]
+    InstArrayBuild _ r  => [r]
+    InstRange _ r       => [r]
+    InstReduce _ r      => [r]
+    InstArrayUpdate r   => [r]
+    _                   => []
 
+||| Permission-to-erase axis: true iff `nd` MUST be kept live by DCE even when
+||| its SSA result has zero uses. Strictly distinct from cache flush
+||| (`nodeInvalidatesHeapReads`) and ordering (`nodeOrdersMemory`):
+||| 1. Under eager evaluation, any observable effect (`IO|CRASH|DIVERGE|EXIT|WAIT`)
+|||    keeps the statement (`not (canEliminate eff)`).
+||| 2. Even with `pureEff`, writes/RC/sync/hardware/region-body statements stay live,
+|||    while `OpCall` and `OpExtCall` refine against callee/symbol write summaries.
+public export
 isMustKeepStmt : TypeEnv -> (String -> Effects) -> (String -> Bool) -> UOpNode -> Bool
 isMustKeepStmt tenv fnEff fnWrites nd =
   if not (canEliminate (fastNodeLocalEffects tenv fnEff nd)) then True
-  else case nd.op of
-    OpStore => True; OpExchange => True; OpBarrier => True; OpMma => True; OpShuffle => True; OpAsyncCopy => True
-    OpDup => True; OpDrop => True; OpReset => True; OpReuse => True; OpHole => True; OpFrameOp => True
-    OpArrayBuild => True; OpRange => True; OpReduce => True; OpArrayUpdate => True
-    OpCall => case nd.arg of ArgCall _ nm => fnWrites nm; _ => True
-    OpExtCall => nodeIsMemoryBarrier nd
-    _ => False
+  else case nd.instr of
+    InstCall _ nm      => fnWrites nm
+    InstExtCall sid nm => extSymWritesMemory sid nm
+    InstBarrier _      => True
+    InstMma _ _        => True
+    InstShuffle _      => True
+    InstArrayBuild _ _ => True
+    InstRange _ _      => True
+    InstReduce _ _     => True
+    InstApply          => True
+    _                  => opWritesMemory nd.op
+
+public export
+0 applyAlwaysKept : (tenv : TypeEnv) -> (fnEff : String -> Effects) -> (fnWrites : String -> Bool) ->
+                    (nd : UOpNode) -> nd.instr = InstApply ->
+                    isMustKeepStmt tenv fnEff fnWrites nd = True
+applyAlwaysKept _ _ _ (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
+
+public export
+0 barrierAlwaysKept : (tenv : TypeEnv) -> (fnEff : String -> Effects) -> (fnWrites : String -> Bool) ->
+                      (nd : UOpNode) -> (sc : MemScope) -> nd.instr = InstBarrier sc ->
+                      isMustKeepStmt tenv fnEff fnWrites nd = True
+barrierAlwaysKept _ _ _ (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
 
 mapListDceST : (a -> ST s b) -> List a -> ST s (List b)
 mapListDceST _ [] = pure []
@@ -167,10 +184,10 @@ dceAndCompactFn tenv fnEff fnWrites fg =
        nodeTbl <- newSTNatMap {s} nCap; rgnTbl <- newSTNatMap rCap; rgnDefStmt <- newSTNatMap rCap
        forEachST fg.nodes (\nd => do
          insertNatMap nodeTbl nd.nodeId nd
-         case (nd.op, nd.arg) of
-           (OpJoin, ArgRegion jr) => insertNatMap rgnDefStmt jr nd.nodeId
-           (OpLoop, ArgRegion lr) => insertNatMap rgnDefStmt lr nd.nodeId
-           _                      => pure ())
+         case nd.instr of
+           InstJoin jr => insertNatMap rgnDefStmt jr nd.nodeId
+           InstLoop lr => insertNatMap rgnDefStmt lr nd.nodeId
+           _           => pure ())
        forEachST fg.regions (\rn => insertNatMap rgnTbl rn.rgnId rn)
        nodeWL <- newVisitWorklist nCap; rgnWL <- newVisitWorklist rCap
        pushIfInTbl rgnTbl rgnWL fg.root
@@ -283,17 +300,20 @@ computeLcaST rFuel r seen depth nTbl rTbl (u0 :: rest) = do
 trySinkConST : Nat -> RegionId -> STBitSet s -> STIdTable s Nat -> STNatMap s (List UOpId) ->
                STNatMap s UOpNode -> STNatMap s RegionNode -> UOpId -> ST s Bool
 trySinkConST rFuel r seen depth users nTbl rTbl cid = do
-  Just cnd@(MkUOpNode _ 0 _ _ _ (InstCon _ _ 0)) <- lookupNatMap nTbl cid | _ => pure False
-  us <- lookupNatMapOr users cid []
-  Just lca <- computeLcaST rFuel r seen depth nTbl rTbl us | Nothing => pure False
-  ifST (lca == r) (pure False) (do
-    Just path <- pathDownST rFuel rTbl r lca [] | Nothing => pure False
-    dst <- pickDestST rTbl r path
-    ifST (dst == r) (pure False) (do
-      Just drn <- lookupNatMap rTbl dst | Nothing => pure False
-      insertNatMap nTbl cid ({ home := dst } cnd)
-      insertNatMap rTbl dst ({ stmts := cid :: drn.stmts } drn)
-      pure True))
+  Just cnd <- lookupNatMap nTbl cid | Nothing => pure False
+  case (cnd.flags, cnd.instr) of
+    (0, InstCon _ _ 0) => do
+      us <- lookupNatMapOr users cid []
+      Just lca <- computeLcaST rFuel r seen depth nTbl rTbl us | Nothing => pure False
+      ifST (lca == r) (pure False) (do
+        Just path <- pathDownST rFuel rTbl r lca [] | Nothing => pure False
+        dst <- pickDestST rTbl r path
+        ifST (dst == r) (pure False) (do
+          Just drn <- lookupNatMap rTbl dst | Nothing => pure False
+          insertNatMap nTbl cid (rehomeNode dst cnd)
+          insertNatMap rTbl dst (withRegionStmts (cid :: drn.stmts) drn)
+          pure True))
+    _ => pure False
 
 ||| Sink pure `OpCon` statements down into the deepest dominating `RgnSwitchArm`
 ||| or `RgnJoin` ancestor of all their uses, avoiding allocation on cold paths.
@@ -336,6 +356,6 @@ sinkConToUses fg =
                    unlessST sunk (modifySTRef keptRef (cid ::)))
                  kept <- readSTRef keptRef
                  mrnNow <- lookupNatMap rTbl r
-                 whenJustST mrnNow (\rnNow => insertNatMap rTbl r ({ stmts := kept } rnNow)))))
+                 whenJustST mrnNow (\rnNow => insertNatMap rTbl r (withRegionStmts kept rnNow)))))
            ns' <- valuesNatMap nTbl; rs' <- valuesNatMap rTbl
-           pure ({ nodes := ns', regions := rs' } fg)))
+           pure (withGraphBody ns' rs' fg)))

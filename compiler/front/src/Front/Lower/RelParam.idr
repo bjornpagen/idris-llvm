@@ -77,7 +77,7 @@ extractHoInst fullN hoBinds args = do
           let mkLam = \b => Bind lfc lx (Lam bfc rig Explicit (Erased EmptyFC Placeholder)) b in
           case body of
             Local vfc nt 0 _ => pure ((i, mkLam (Local vfc nt 0 First)) :: rest)
-            _ => if not (elem 0 (freeIndicesTerm 0 body)) then pure ((i, mkLam (Erased EmptyFC Placeholder)) :: rest)
+            _ => if not (NatSet.elem 0 (freeIndicesSet 0 body)) then pure ((i, mkLam (Erased EmptyFC Placeholder)) :: rest)
                  else case body of
                    App _ (Ref fc nt n) (Local _ _ 0 _) => (\v => (i, v) :: rest) <$> normRef fc nt n
                    _ => pure (maybe rest (\cBody => (i, mkLam cBody) :: rest) (closeLamBody body))
@@ -113,6 +113,18 @@ data RelBatch : Type where
 
 RelEntry : Type
 RelEntry = (String, List (Nat, ClosedTerm), NatSet, List Name)
+
+-- Branch agreement signature for type-level case trees: two branches return an
+-- equivalent representation only when their `TyCon` head, arity, and every
+-- relevant/higher-order argument match identically.
+record LeafSig where
+  constructor MkLeafSig
+  leafTyCon  : Name
+  leafArity  : Nat
+  leafRelKey : List (Nat, String)
+
+Eq LeafSig where
+  a == b = a.leafTyCon == b.leafTyCon && a.leafArity == b.leafArity && a.leafRelKey == b.leafRelKey
 
 mutual
   discoverRelPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -163,21 +175,21 @@ mutual
       peelCtorRet d (Bind _ _ (Pi {}) sc) = peelCtorRet (S d) sc
       peelCtorRet d tm =
         (d, map (\a => (case a of Local _ _ dbIdx _ => Just dbIdx; _ => Nothing,
-                        nubNat (freeIndicesTerm 0 a))) (snd (unwindApp tm)))
+                        freeIndicesTerm 0 a)) (snd (unwindApp tm)))
 
       bareBinderPairs : Nat -> Nat -> List (Maybe Nat, List Nat) -> List (Nat, Nat)
       bareBinderPairs _ _ [] = []
       bareBinderPairs argIdx depth ((mDb, _) :: rs) =
         let rest = bareBinderPairs (S argIdx) depth rs in
-        maybe rest (\dbIdx => (argIdx, minus (minus depth 1) dbIdx) :: rest) mDb
+        maybe rest (\bp => (argIdx, bp) :: rest) (mDb >>= binderPos depth)
 
       idxBinderPairs : List Nat -> Nat -> Nat -> List (Maybe Nat, List Nat) -> List (Nat, Nat)
       idxBinderPairs _ _ _ [] = []
       idxBinderPairs bareB argIdx depth ((Just _, _) :: rs) = idxBinderPairs bareB (S argIdx) depth rs
       idxBinderPairs bareB argIdx depth ((Nothing, dbs) :: rs) =
         let here = mapMaybe (\dbIdx =>
-              let bp = minus (minus depth 1) dbIdx
-              in if elem bp bareB then Nothing else Just (argIdx, bp)) dbs
+              do bp <- binderPos depth dbIdx
+                 if elem bp bareB then Nothing else Just (argIdx, bp)) dbs
         in here ++ idxBinderPairs bareB (S argIdx) depth rs
 
       hoBindsAt : Nat -> List (Nat, Nat) -> List (Nat, ClosedTerm)
@@ -259,7 +271,7 @@ mutual
       subArg as sh (As _ _ _ p)             = subArg as sh p;       subArg as sh (Erased _ (Dotted t)) = subArg as sh t
       subArg _  _  (Erased efc Placeholder) = Just (Erased efc Placeholder); subArg _ _ (Erased efc Impossible) = Just (Erased efc Impossible)
       subArg as sh (Bind bfc x (Lam lfc rig _ dom) body) =
-        if not (elem 0 (freeIndicesTerm 0 body))
+        if not (NatSet.elem 0 (freeIndicesSet 0 body))
           then do d' <- subArg as sh dom; b' <- subArg as (S sh) body
                   pure (Bind bfc x (Lam lfc rig Explicit d') (weaken b'))
           else Nothing
@@ -285,49 +297,59 @@ mutual
             relPos <- discoverRelPos fullN hoInst
             checkParamArgs 0 relPos as
 
-      checkLeafTyCon : List (Term vars) -> Nat -> Nat -> Term vs -> Core (Maybe (Name, Bool))
+      checkLeafTyCon : List (Term vars) -> Nat -> Nat -> Term vs -> Core (Maybe (LeafSig, Bool))
       checkLeafTyCon callArgs pmLen depth rhsTm =
         case unwindApp rhsTm of
           (Ref _ (TyCon _) tn, rhsArgs) => do
             fullT <- toFullNames tn
             let extra = drop pmLen callArgs
             case classifyTyConName fullT of
-              Just stc => checkRelPosArgs fullT (specialTyConRelPos stc) rhsArgs extra
+              Just stc => checkRelPosArgs fullT (specialTyConRelPos stc) NatSet.empty rhsArgs extra
               Nothing => do
-                relPos <- discoverRelPos fullT []
-                checkRelPosArgs fullT relPos rhsArgs extra
+                defs <- get Ctxt
+                hoPos <- case !(lookupCtxtExact fullT defs.gamma) of
+                           Just tdef => hoParamPositions 0 tdef.type
+                           Nothing   => pure NatSet.empty
+                let subArgs = map (\a => fromMaybe (Erased EmptyFC Placeholder) (subArg callArgs depth a)) rhsArgs
+                hoInst <- extractHoInst fullT hb subArgs
+                relPos <- discoverRelPos fullT hoInst
+                checkRelPosArgs fullT relPos hoPos rhsArgs extra
           _ => pure Nothing
         where
-          checkPosList : Nat -> NatSet -> List (Term vs) -> Core (Maybe Bool)
-          checkPosList _ _ [] = pure (Just False)
-          checkPosList p ppos (a :: as) =
-            if not (NatSet.elem p ppos)
-              then checkPosList (S p) ppos as
+          checkPosList : Nat -> NatSet -> NatSet -> List (Term vs) -> Core (Maybe (List (Nat, String), Bool))
+          checkPosList _ _ _ [] = pure (Just ([], False))
+          checkPosList p relPos keyPos (a :: as) =
+            if not (NatSet.elem p keyPos)
+              then checkPosList (S p) relPos keyPos as
               else case subArg callArgs depth a of
-                     Nothing => pure (Just True)
+                     -- Depends on a case-bound variable: branches cannot be proved identical.
+                     Nothing => pure Nothing
                      Just subTm => do
-                       r <- isRelevantInTypeWith hb idx subTm
-                       if r then pure (Just True) else checkPosList (S p) ppos as
+                       fullSub <- toFullNames subTm
+                       r <- if NatSet.elem p relPos then isRelevantInTypeWith hb idx subTm else pure False
+                       Just (restKeys, restR) <- checkPosList (S p) relPos keyPos as | Nothing => pure Nothing
+                       pure (Just ((p, termKey fullSub) :: restKeys, r || restR))
 
-          checkRelPosArgs : Name -> NatSet -> List (Term vs) -> List (Term vars) -> Core (Maybe (Name, Bool))
-          checkRelPosArgs fullT relPos rhsArgs extra = do
-            Just r1 <- checkPosList 0 relPos rhsArgs | Nothing => pure Nothing
-            if r1 then pure (Just (fullT, True))
-              else do r2 <- checkAny extra; pure (Just (fullT, r2))
+          checkRelPosArgs : Name -> NatSet -> NatSet -> List (Term vs) -> List (Term vars) -> Core (Maybe (LeafSig, Bool))
+          checkRelPosArgs fullT relPos hoPos rhsArgs extra = do
+            let keyPos = NatSet.union relPos hoPos
+            Just (relKeys, r1) <- checkPosList 0 relPos keyPos rhsArgs | Nothing => pure Nothing
+            r2 <- if r1 then pure True else checkAny extra
+            pure (Just (MkLeafSig fullT (length rhsArgs) relKeys, r2))
 
       walkCaseLeaves : {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> List (Term vars) -> Nat -> Nat ->
-                       CaseTree' t vs -> Core (Maybe (Maybe Name, Bool))
+                       CaseTree' t vs -> Core (Maybe (Maybe LeafSig, Bool))
       walkCaseLeaves leaf callArgs pmLen d (STerm _ rhs) = do
         rhsTm <- leafTerm leaf rhs
-        Just (tn, r) <- checkLeafTyCon callArgs pmLen d rhsTm | Nothing => pure Nothing
-        pure (Just (Just tn, r))
+        Just (sig, r) <- checkLeafTyCon callArgs pmLen d rhsTm | Nothing => pure Nothing
+        pure (Just (Just sig, r))
       walkCaseLeaves _ _ _ _ Unmatched  = pure (Just (Nothing, False))
       walkCaseLeaves _ _ _ _ Impossible = pure (Just (Nothing, False))
       walkCaseLeaves leaf callArgs pmLen d (Case _ _ _ alts) = goAlts alts Nothing False
         where
-          goAlts : List (CaseAlt' t vs) -> Maybe Name -> Bool -> Core (Maybe (Maybe Name, Bool))
-          goAlts [] mHead anyR = pure (Just (mHead, anyR))
-          goAlts (alt :: rs) mHead anyR = do
+          goAlts : List (CaseAlt' t vs) -> Maybe LeafSig -> Bool -> Core (Maybe (Maybe LeafSig, Bool))
+          goAlts [] mSig anyR = pure (Just (mSig, anyR))
+          goAlts (alt :: rs) mSig anyR = do
             res <- case alt of
                      ConCase _ _ cargs sc => walkCaseLeaves leaf callArgs pmLen (d + length cargs) sc
                      DelayCase _ _ sc     => walkCaseLeaves leaf callArgs pmLen (S (S d)) sc
@@ -335,10 +357,10 @@ mutual
                      DefaultCase sc       => walkCaseLeaves leaf callArgs pmLen d sc
             case res of
               Nothing => pure Nothing
-              Just (Nothing, r) => goAlts rs mHead (anyR || r)
-              Just (Just tn, r) => case mHead of
-                Nothing => goAlts rs (Just tn) (anyR || r)
-                Just h0 => if h0 == tn then goAlts rs mHead (anyR || r) else pure Nothing
+              Just (Nothing, r) => goAlts rs mSig (anyR || r)
+              Just (Just sig, r) => case mSig of
+                Nothing => goAlts rs (Just sig) (anyR || r)
+                Just s0 => if s0 == sig then goAlts rs mSig (anyR || r) else pure Nothing
 
       checkFuncRel : Name -> List (Term vars) -> Core Bool
       checkFuncRel fullN callArgs = do
@@ -351,7 +373,7 @@ mutual
                 STerm _ rhs => do
                   rhsTm <- leafTerm leaf rhs
                   let fallbackUsed =
-                        let used = nubNat (freeIndicesTerm 0 rhsTm)
+                        let used = freeIndicesTerm 0 rhsTm
                         in checkAny (mapMaybe (\i => getAt i callArgs) used ++ drop (length pmArgs) callArgs)
                   case unwindApp rhsTm of
                     (Ref _ (TyCon _) tn, rhsArgs) => do

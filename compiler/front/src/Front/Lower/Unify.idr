@@ -81,55 +81,65 @@ mutual
   termSizeList : List (Term vars) -> Nat
   termSizeList [] = 0; termSizeList (t :: ts) = termSize t + termSizeList ts
 
-mutual
-  public export
-  freeIndicesTerm : Nat -> Term vars -> List Nat
-  freeIndicesTerm d (Local _ _ idx _)     = if idx >= d then [minus idx d] else []
-  freeIndicesTerm d (Meta _ _ _ xs)       = freeIndicesList d xs
-  freeIndicesTerm d (Bind _ _ b sc)       = freeIndicesB d b ++ freeIndicesTerm (S d) sc
-  freeIndicesTerm d (App _ f a)           = freeIndicesTerm d f ++ freeIndicesTerm d a
-  freeIndicesTerm d (As _ _ _ p)          = freeIndicesTerm d p
-  freeIndicesTerm d (TDelayed _ _ t)      = freeIndicesTerm d t
-  freeIndicesTerm d (TDelay _ _ ty a)     = freeIndicesTerm d ty ++ freeIndicesTerm d a
-  freeIndicesTerm d (TForce _ _ t)        = freeIndicesTerm d t
-  freeIndicesTerm d (Erased _ (Dotted t)) = freeIndicesTerm d t
-  freeIndicesTerm _ _                     = []
+data FreeVarMode = FVAll | FVLive
 
-  freeIndicesB : Nat -> Binder (Term vars) -> List Nat
-  freeIndicesB d (Let _ _ v t) = freeIndicesTerm d v ++ freeIndicesTerm d t; freeIndicesB d (PLet _ _ v t) = freeIndicesTerm d v ++ freeIndicesTerm d t
-  freeIndicesB d (Lam _ _ _ t) = freeIndicesTerm d t; freeIndicesB d (Pi _ _ _ t) = freeIndicesTerm d t
-  freeIndicesB d (PVar _ _ _ t) = freeIndicesTerm d t; freeIndicesB d (PVTy _ _ t) = freeIndicesTerm d t
-
-  freeIndicesList : Nat -> List (Term vars) -> List Nat
-  freeIndicesList _ [] = []; freeIndicesList d (t :: ts) = freeIndicesTerm d t ++ freeIndicesList d ts
+popN : Nat -> NatSet -> NatSet
+popN Z     s = s
+popN (S k) s = popN k (NatSet.popZ s)
 
 mutual
-  public export
-  liveFreeIndices : Nat -> Term vars -> List Nat
-  liveFreeIndices d (Local _ _ idx _)            = if idx >= d then [minus idx d] else []
-  liveFreeIndices d (Meta _ _ _ xs)              = liveFreeList d xs
-  liveFreeIndices d (Bind _ _ (Let _ rig v _) sc) =
-    let scF = liveFreeIndices (S d) sc in if not (isErased rig) then liveFreeIndices d v ++ scF else scF
-  liveFreeIndices d (Bind _ _ (PLet _ rig v _) sc) =
-    -- In the body's scope, zero names this binding and indices above d
-    -- name outer captures. Traversing twice here doubles work at each PLet.
-    let uses = liveFreeIndices 0 sc
-        outer = mapMaybe (\i => if i > d then Just (minus i (S d)) else Nothing) uses
-    in if not (isErased rig) && elem 0 uses then liveFreeIndices d v ++ outer else outer
-  liveFreeIndices d (Bind _ _ (Lam {}) sc)       = liveFreeIndices (S d) sc
-  liveFreeIndices d (Bind _ _ (Pi _ _ _ dom) sc) = liveFreeIndices d dom ++ liveFreeIndices (S d) sc
-  liveFreeIndices d (Bind _ _ (PVar _ _ _ t) sc) = freeIndicesTerm d t ++ liveFreeIndices (S d) sc
-  liveFreeIndices d (Bind _ _ (PVTy _ _ t) sc)   = freeIndicesTerm d t ++ liveFreeIndices (S d) sc
-  liveFreeIndices d (App _ f a)                  = liveFreeIndices d f ++ liveFreeIndices d a
-  liveFreeIndices d (As _ _ _ p)                 = liveFreeIndices d p
-  liveFreeIndices d (TDelayed _ _ t)             = liveFreeIndices d t
-  liveFreeIndices d (TDelay _ _ _ a)             = liveFreeIndices d a
-  liveFreeIndices d (TForce _ _ t)               = liveFreeIndices d t
-  liveFreeIndices d (Erased _ (Dotted t))        = liveFreeIndices d t
-  liveFreeIndices _ _                            = []
+  -- Single free-variable traversal supporting both syntactic (`FVAll`) and
+  -- runtime-live (`FVLive`) queries. Computing `scSet` once per binder avoids
+  -- exponential re-traversal of nested `PLet` bodies.
+  freeVarsSet : FreeVarMode -> Term vars -> NatSet
+  freeVarsSet _ (Local _ _ idx _)      = NatSet.insert idx NatSet.empty
+  freeVarsSet m (Meta _ _ _ xs)        = freeVarsList m xs
+  freeVarsSet m (Bind _ _ b sc)        =
+    let scSet = freeVarsSet m sc
+        bSet  = freeVarsBinder m b (NatSet.elem 0 scSet)
+    in NatSet.union bSet (NatSet.popZ scSet)
+  freeVarsSet m (App _ f a)            = NatSet.union (freeVarsSet m f) (freeVarsSet m a)
+  freeVarsSet m (As _ _ _ p)           = freeVarsSet m p
+  freeVarsSet m (TDelayed _ _ t)       = freeVarsSet m t
+  freeVarsSet FVAll  (TDelay _ _ ty a) = NatSet.union (freeVarsSet FVAll ty) (freeVarsSet FVAll a)
+  freeVarsSet FVLive (TDelay _ _ _ a)  = freeVarsSet FVLive a
+  freeVarsSet m (TForce _ _ t)         = freeVarsSet m t
+  freeVarsSet m (Erased _ (Dotted t))  = freeVarsSet m t
+  freeVarsSet _ _                      = NatSet.empty
 
-  liveFreeList : Nat -> List (Term vars) -> List Nat
-  liveFreeList _ [] = []; liveFreeList d (t :: ts) = liveFreeIndices d t ++ liveFreeList d ts
+  freeVarsBinder : FreeVarMode -> Binder (Term vars) -> Bool -> NatSet
+  freeVarsBinder FVAll  (Let _ _ v t) _       = NatSet.union (freeVarsSet FVAll v) (freeVarsSet FVAll t)
+  freeVarsBinder FVAll  (PLet _ _ v t) _      = NatSet.union (freeVarsSet FVAll v) (freeVarsSet FVAll t)
+  freeVarsBinder FVAll  (Lam _ _ _ t) _       = freeVarsSet FVAll t
+  freeVarsBinder FVAll  (Pi _ _ _ t) _        = freeVarsSet FVAll t
+  freeVarsBinder FVAll  (PVar _ _ _ t) _      = freeVarsSet FVAll t
+  freeVarsBinder FVAll  (PVTy _ _ t) _        = freeVarsSet FVAll t
+  freeVarsBinder FVLive (Let _ rig v _) _     = if isErased rig then NatSet.empty else freeVarsSet FVLive v
+  freeVarsBinder FVLive (PLet _ rig v _) used = if not (isErased rig) && used then freeVarsSet FVLive v else NatSet.empty
+  freeVarsBinder FVLive (Lam {}) _            = NatSet.empty
+  freeVarsBinder FVLive (Pi _ _ _ dom) _      = freeVarsSet FVLive dom
+  freeVarsBinder FVLive (PVar _ _ _ t) _      = freeVarsSet FVAll t
+  freeVarsBinder FVLive (PVTy _ _ t) _        = freeVarsSet FVAll t
+
+  freeVarsList : FreeVarMode -> List (Term vars) -> NatSet
+  freeVarsList _ []        = NatSet.empty
+  freeVarsList m (t :: ts) = NatSet.union (freeVarsSet m t) (freeVarsList m ts)
+
+public export
+freeIndicesSet : Nat -> Term vars -> NatSet
+freeIndicesSet d tm = popN d (freeVarsSet FVAll tm)
+
+public export
+liveFreeIndicesSet : Nat -> Term vars -> NatSet
+liveFreeIndicesSet d tm = popN d (freeVarsSet FVLive tm)
+
+public export
+freeIndicesTerm : Nat -> Term vars -> List Nat
+freeIndicesTerm d tm = NatSet.toList (freeIndicesSet d tm)
+
+public export
+liveFreeIndices : Nat -> Term vars -> List Nat
+liveFreeIndices d tm = NatSet.toList (liveFreeIndicesSet d tm)
 
 mutual
   ||| Alpha-canonical De Bruijn term key. Delayed type indices distinguish
@@ -164,25 +174,39 @@ mutual
   termKeyList [x]       = termKey x
   termKeyList (x :: xs) = termKey x ++ "," ++ termKeyList xs
 
+||| Convert a De Bruijn index under `k` Pi binders into its 0-based outer binder position.
+public export
+binderPos : Nat -> Nat -> Maybe Nat
+binderPos k dbIdx = if dbIdx < k then Just (minus (minus k 1) dbIdx) else Nothing
+
+peelPiBinders : {0 bs : Scope} -> Nat -> Term bs -> ({0 vs : Scope} -> Nat -> Term vs -> r) -> r
+peelPiBinders d (Bind _ _ (Pi {}) sc) k = peelPiBinders (S d) sc k
+peelPiBinders d tm                    k = k d tm
+
+outerIndexRef : {0 ss : Scope} -> Term ss -> Maybe Nat
+outerIndexRef (Local _ _ outIdx _)      = Just outIdx
+outerIndexRef (Ref _ Bound (MN _ outI)) = if outI >= 0 then Just (cast outI) else Nothing
+outerIndexRef (As _ _ _ p)              = outerIndexRef p
+outerIndexRef (Erased _ (Dotted p))     = outerIndexRef p
+outerIndexRef _                         = Nothing
+
 ||| Match a constructor's return type against a scrutinee type (supporting both
 ||| `Local` and `Ref Bound (MN Kx i)`) to map outer indices to `(ctorBinderPos, succDepth)`.
 public export
 collectCtorRefinements : ClosedTerm -> Term vars -> List (Nat, Nat, Nat)
-collectCtorRefinements ctorTy scrutTy = peel 0 ctorTy
+collectCtorRefinements ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => matchPat d retPat scrutTy)
   where
     peelSucc : {0 ss : Scope} -> Nat -> Term ss -> Maybe (Nat, Nat)
-    peelSucc d (Local _ _ outIdx _) = Just (outIdx, d)
-    peelSucc d (Ref _ Bound (MN _ outI)) = if outI >= 0 then Just (cast outI, d) else Nothing
     peelSucc d (App _ (Ref _ (DataCon _ _) cn) arg) = case knownRoot (dropAllNS cn) of Just KS => peelSucc (S d) arg; _ => Nothing
-    peelSucc d (As _ _ _ p) = peelSucc d p
-    peelSucc d (Erased _ (Dotted p)) = peelSucc d p
-    peelSucc _ _ = Nothing
+    peelSucc d (As _ _ _ p)                         = peelSucc d p
+    peelSucc d (Erased _ (Dotted p))                = peelSucc d p
+    peelSucc d tm                                   = (\outIdx => (outIdx, d)) <$> outerIndexRef tm
 
     matchPat : {0 bs, ss : Scope} -> Nat -> Term bs -> Term ss -> List (Nat, Nat, Nat)
     matchPat k (Local _ _ dbIdx _) t2 =
-      if dbIdx < k
-        then maybe [] (\(outIdx, d) => [(outIdx, minus (minus k 1) dbIdx, d)]) (peelSucc 0 t2)
-        else []
+      case (binderPos k dbIdx, peelSucc 0 t2) of
+        (Just bp, Just (outIdx, d)) => [(outIdx, bp, d)]
+        _                           => []
     matchPat k (App _ f1 a1) (App _ f2 a2) = matchPat k f1 f2 ++ matchPat k a1 a2
     matchPat k (As _ _ _ p1) t2            = matchPat k p1 t2
     matchPat k t1 (As _ _ _ p2)            = matchPat k t1 p2
@@ -190,50 +214,35 @@ collectCtorRefinements ctorTy scrutTy = peel 0 ctorTy
     matchPat k t1 (Erased _ (Dotted p2))   = matchPat k t1 p2
     matchPat _ _ _                         = []
 
-    peel : {0 bs : Scope} -> Nat -> Term bs -> List (Nat, Nat, Nat)
-    peel d (Bind _ _ (Pi {}) sc) = peel (S d) sc
-    peel d retPat                = matchPat d retPat scrutTy
-
 ||| Match a constructor's return type against a closed scrutinee type to recover
 ||| instantiated static type arguments for erased constructor binders.
 public export
 collectCtorStaticBinds : ClosedTerm -> ClosedTerm -> List (Nat, ClosedTerm)
-collectCtorStaticBinds ctorTy scrutTy = peel 0 ctorTy
+collectCtorStaticBinds ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => matchSt d retPat scrutTy)
   where
     matchSt : {0 bs : Scope} -> Nat -> Term bs -> ClosedTerm -> List (Nat, ClosedTerm)
-    matchSt k (As _ _ _ p1) t2            = matchSt k p1 t2
-    matchSt k t1 (As _ _ _ p2)            = matchSt k t1 p2
-    matchSt k (Erased _ (Dotted p1)) t2   = matchSt k p1 t2
-    matchSt k t1 (Erased _ (Dotted p2))   = matchSt k t1 p2
-    matchSt _ _ (Erased _ _)              = []
-    matchSt k (Local _ _ dbIdx _) t2      = if dbIdx < k then [(minus (minus k 1) dbIdx, t2)] else []
+    matchSt k (As _ _ _ p1) t2                 = matchSt k p1 t2
+    matchSt k t1 (As _ _ _ p2)                 = matchSt k t1 p2
+    matchSt k (Erased _ (Dotted p1)) t2        = matchSt k p1 t2
+    matchSt k t1 (Erased _ (Dotted p2))        = matchSt k t1 p2
+    matchSt _ _ (Erased _ _)                   = []
+    matchSt k (Local _ _ dbIdx _) t2           = maybe [] (\bp => [(bp, t2)]) (binderPos k dbIdx)
     matchSt k (TDelayed _ r a) (TDelayed _ s b) = if r == s then matchSt k a b else []
-    matchSt k (App _ f1 a1) (App _ f2 a2) = matchSt k f1 f2 ++ matchSt k a1 a2
-    matchSt _ _ _                         = []
-
-    peel : {0 bs : Scope} -> Nat -> Term bs -> List (Nat, ClosedTerm)
-    peel d (Bind _ _ (Pi {}) sc) = peel (S d) sc
-    peel d retPat                = matchSt d retPat scrutTy
+    matchSt k (App _ f1 a1) (App _ f2 a2)      = matchSt k f1 f2 ++ matchSt k a1 a2
+    matchSt _ _ _                              = []
 
 ||| Reverse constructor-extraction refinement: outer runtime variable `rtIdx`
 ||| matched constructor `ctorName` at `cTy` argument index `argIdx` containing binder `bPos`.
 public export
 collectCtorExtractions : ClosedTerm -> Term vars -> List (Nat, Nat, Name, Nat, Nat)
-collectCtorExtractions ctorTy scrutTy = peel 0 ctorTy
+collectCtorExtractions ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => matchEx d retPat scrutTy)
   where
-    outerIdx : {0 ss : Scope} -> Term ss -> Maybe Nat
-    outerIdx (Local _ _ outIdx _)      = Just outIdx
-    outerIdx (Ref _ Bound (MN _ outI)) = if outI >= 0 then Just (cast outI) else Nothing
-    outerIdx (As _ _ _ p)              = outerIdx p
-    outerIdx (Erased _ (Dotted p))     = outerIdx p
-    outerIdx _                         = Nothing
-
     scanArgs : {0 bs : Scope} -> Nat -> Nat -> Name -> Nat -> Nat -> List (Term bs) -> List (Nat, Nat, Name, Nat, Nat)
     scanArgs _ _ _ _ _ [] = []
     scanArgs k rtIdx cn totalN ai (a :: as) =
       let rest = scanArgs k rtIdx cn totalN (S ai) as in
       case a of
-        Local _ _ dbIdx _ => if dbIdx < k then (rtIdx, minus (minus k 1) dbIdx, cn, ai, totalN) :: rest else rest
+        Local _ _ dbIdx _ => maybe rest (\bp => (rtIdx, bp, cn, ai, totalN) :: rest) (binderPos k dbIdx)
         _                 => rest
 
     matchEx : {0 bs, ss : Scope} -> Nat -> Term bs -> Term ss -> List (Nat, Nat, Name, Nat, Nat)
@@ -243,14 +252,10 @@ collectCtorExtractions ctorTy scrutTy = peel 0 ctorTy
     matchEx k t1 (Erased _ (Dotted p2))   = matchEx k t1 p2
     matchEx k (App _ f1 a1) (App _ f2 a2) = matchEx k f1 f2 ++ matchEx k a1 a2
     matchEx k t1@(App {}) t2 =
-      case (unwindApp t1, outerIdx t2) of
+      case (unwindApp t1, outerIndexRef t2) of
         ((Ref _ (DataCon _ _) cn, cArgs@(_ :: _)), Just rtIdx) => scanArgs k rtIdx cn (length cArgs) 0 cArgs
         _ => []
     matchEx _ _ _ = []
-
-    peel : {0 bs : Scope} -> Nat -> Term bs -> List (Nat, Nat, Name, Nat, Nat)
-    peel d (Bind _ _ (Pi {}) sc) = peel (S d) sc
-    peel d retPat                = matchEx d retPat scrutTy
 
 ||| Match a constructor's return-type arguments at relevant positions against concrete
 ||| `tyArgs`, returning `Nothing` when the return pattern conflicts (impossible ctor).
@@ -267,7 +272,8 @@ binderParamMap relPos tyArgs = peel 0
     matchPat depth pat (Erased _ (Dotted v)) acc = matchPat depth pat v acc
     -- The same binder may occur again under a masked index.
     matchPat _ _ (Erased _ _) acc = Just acc
-    matchPat depth (Local _ _ dbIdx _) val acc = Just (insert (cast (minus (minus depth 1) dbIdx)) val acc)
+    matchPat depth (Local _ _ dbIdx _) val acc =
+      maybe (Just acc) (\bp => Just (insert (cast bp) val acc)) (binderPos depth dbIdx)
     matchPat depth (TDelayed _ r a) (TDelayed _ s b) acc =
       if r == s then matchPat depth a b acc
       else if compatible r s then Just acc else Nothing

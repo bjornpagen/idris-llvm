@@ -94,9 +94,44 @@ buildSumCtorsTblST sums = do
   forEachST sums (\(sid, cs) => insertST tbl sid cs)
   pure tbl
 
+record STMaybe (0 s : Type) (a : Type) where
+  constructor MkSTMaybe
+  runSTMaybe : ST s (Maybe a)
+
+Functor (STMaybe s) where
+  map f (MkSTMaybe m) = MkSTMaybe (map (map f) m)
+
+Applicative (STMaybe s) where
+  pure x = MkSTMaybe (pure (Just x))
+  (MkSTMaybe mf) <*> (MkSTMaybe mx) = MkSTMaybe $ do
+    f <- mf
+    case f of
+      Nothing => pure Nothing
+      Just g  => map (map g) mx
+
 public export
-remapInstructionST : STTable s RegionId -> Instruction -> ST s Instruction
-remapInstructionST rm = traverseInstrRegions (\r => lookupOrST rm r r)
+mapStrictST : (a -> ST s (Maybe b)) -> List a -> ST s (Maybe (List b))
+mapStrictST _ [] = pure (Just [])
+mapStrictST f xs = do
+  okRef <- newSTRef True
+  acc   <- newSTRef (the (List b) [])
+  forEachST xs (\x => do
+    ok <- readSTRef okRef
+    whenST ok (do
+      my <- f x
+      case my of
+        Just y  => modifySTRef acc (y ::)
+        Nothing => writeSTRef okRef False))
+  ok <- readSTRef okRef
+  ifST ok (do rev <- readSTRef acc; pure (Just (reverse rev))) (pure Nothing)
+
+||| Strict region-ID remapping over an instruction via `traverseInstrRegions`.
+||| Returns `Nothing` if any referenced `RegionId` is absent from `rm` so stale
+||| or out-of-subtree region handles can never leak into the destination graph.
+public export
+remapInstructionStrictST : STTable s RegionId -> Instruction -> ST s (Maybe Instruction)
+remapInstructionStrictST rm ins =
+  runSTMaybe (traverseInstrRegions (\r => MkSTMaybe (lookupST rm r)) ins)
 
 public export
 resolveSubstST : Nat -> STTable s UOpId -> UOpId -> ST s UOpId
@@ -210,21 +245,36 @@ normalizeDenseIds fg =
       forEachST fg.nodes (\nd => do i <- readSTRef niRef; insertST nMap nd.nodeId i; writeSTRef niRef (S i))
       riRef <- newSTRef (the Nat 0)
       forEachST fg.regions (\rn => do i <- readSTRef riRef; insertST rMap rn.rgnId i; writeSTRef riRef (S i))
-      nds' <- mapListST (\n => do
-        id' <- lookupOrST nMap n.nodeId n.nodeId
-        hm' <- lookupOrST rMap n.home n.home
-        ss' <- mapListST (\u => lookupOrST nMap u u) n.src
-        inst <- remapInstructionST rMap n.instr
-        pure (MkUOpNode id' n.flags n.ty hm' ss' inst)) fg.nodes
-      rgs' <- mapListST (\r => do
-        id' <- lookupOrST rMap r.rgnId r.rgnId
-        p'  <- case r.parent of Nothing => pure Nothing; Just p => do pm <- lookupOrST rMap p p; pure (Just pm)
-        ps' <- mapListST (\u => lookupOrST nMap u u) r.params
-        ss' <- mapListST (\u => lookupOrST nMap u u) r.stmts
-        tm' <- lookupOrST nMap r.term r.term
-        pure (MkRegionNode id' p' r.kind ps' ss' tm')) fg.regions
-      root' <- lookupOrST rMap fg.root fg.root
-      pure (MkFnGraph fg.fnName fg.params fg.retTy root' nds' rgs'))
+      mNds <- mapStrictST (\n => do
+        mId   <- lookupST nMap n.nodeId
+        mHm   <- lookupST rMap n.home
+        mSs   <- mapStrictST (lookupST nMap) n.src
+        mInst <- remapInstructionStrictST rMap n.instr
+        pure (case (mId, mHm, mSs, mInst) of
+                (Just id', Just hm', Just ss', Just inst) =>
+                  rebuildNodeChecked id' n.flags n.ty hm' ss' inst
+                _ => Nothing)) fg.nodes
+      mRgs <- mapStrictST (\r => do
+        mId <- lookupST rMap r.rgnId
+        mPs <- mapStrictST (lookupST nMap) r.params
+        mSs <- mapStrictST (lookupST nMap) r.stmts
+        mTm <- lookupST nMap r.term
+        case (mId, mPs, mSs, mTm) of
+          (Just id', Just ps', Just ss', Just tm') =>
+            case r.parent of
+              Nothing =>
+                pure (if r.kind == RgnFnBody
+                        then Just (mkRootRegion id' ps' ss' tm')
+                        else Nothing)
+              Just p  => do
+                mPm <- lookupST rMap p
+                pure (map (\pm => mkChildRegion id' pm r.kind ps' ss' tm') mPm)
+          _ => pure Nothing) fg.regions
+      mRoot <- lookupST rMap fg.root
+      pure (case (mNds, mRgs, mRoot) of
+              (Just nds', Just rgs', Just root') =>
+                MkFnGraph fg.fnName fg.params fg.retTy root' nds' rgs'
+              _ => fg))
   where
     isDense : Nat -> List UOpNode -> Bool
     isDense _ [] = True

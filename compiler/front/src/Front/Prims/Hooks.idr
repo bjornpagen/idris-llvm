@@ -8,9 +8,7 @@ import Core.Name
 import Core.Name.Ident
 import Data.List
 import Data.String
-import Front.Builder
 import Front.Diag
-import Front.Prims.Arith
 import Front.Prims.Types
 import UOp.Bits
 import UOp.ExtSym
@@ -19,28 +17,23 @@ import UOp.Types
 
 %default total
 
-i64 : Ty
-i64 = TInt W64 Signed
-
-||| Typed external runtime symbols used by buffer, handle, and IOArray hooks.
+||| Frontend argument types for any canonical `BuiltinSym`, lowering `THandle`
+||| parameters to signed 64-bit integers (`ti64`).
 public export
-rtBufCopy, rtBufSetString, rtBufGetString, rtIoReadBytes, rtIoWriteBytes, rtHandleString, rtHandleFree, rtIoArrayLen : RtSym
-rtBufCopy      = rtFromExt (builtinExtSym SymIoBufferCopy);      rtBufSetString = rtFromExt (builtinExtSym SymIoBufferSetString)
-rtBufGetString = rtFromExt (builtinExtSym SymIoBufferGetString); rtIoReadBytes  = rtFromExt (builtinExtSym SymIoReadBytes)
-rtIoWriteBytes = rtFromExt (builtinExtSym SymIoWriteBytes);      rtHandleString = rtFromExt (builtinExtSym SymHandleString)
-rtHandleFree   = rtFromExt (builtinExtSym SymIoHandleFree);      rtIoArrayLen   = rtFromExt (builtinExtSym SymIoArrayLen)
-
-||| Uniform descriptor for a direct `PrimIO` or pure external C runtime call.
-public export
-record DirectRtHook where
-  constructor MkRtHook
-  sym    : RtSym
-  argTys : List Ty
+builtinFrontArgTys : BuiltinSym -> List Ty
+builtinFrontArgTys bs = map ((\t => case t of THandle => ti64; other => other) . fst) (builtinExtSym bs).params
 
 public export
 data BufHook
   = BufSize | BufNew | BufGet BufScalarKind | BufSet BufScalarKind
-  | BufCopy | BufSetString | BufGetString | BufFileIO RtSym
+  | BufCopy | BufSetString | BufGetString | BufFileIO BuiltinSym
+
+public export
+bufHookArity : BufHook -> Nat
+bufHookArity BufSize       = 1; bufHookArity BufNew       = 1
+bufHookArity (BufGet _)    = 2; bufHookArity (BufSet _)   = 3
+bufHookArity BufCopy       = 5; bufHookArity BufSetString = 3
+bufHookArity BufGetString  = 3; bufHookArity (BufFileIO _)= 4
 
 public export
 data StrNatHook
@@ -56,6 +49,15 @@ strNatArity (NatDivMod _) = 2; strNatArity _        = 1
 public export
 data FinHook = FinId Nat Nat | FinShift | FinFromNat
 
+||| Closed selector for OSClock decomposition into seconds vs nanoseconds.
+public export
+data ClockPart = ClockSecond | ClockNanosecond
+
+public export
+clockPartAluOp : ClockPart -> AluOp
+clockPartAluOp ClockSecond     = AluEuclidDiv
+clockPartAluOp ClockNanosecond = AluEuclidMod
+
 ||| Control-flow and zero-closure IO combinators dispatched directly in tail/IO mode.
 public export
 data KnownControl
@@ -69,9 +71,9 @@ data DecEqKind = DecEqCore | DecEqStd | DecEqFin | FastArrTab1D | FastArrIdx1D
 ||| Recognized runtime external primitives vs trust-gated and refused names.
 public export
 data ExternalHook
-  = HookDirectRt DirectRtHook | HookPureRt DirectRtHook | HookConstStr String
+  = HookDirectRt BuiltinSym | HookPureRt BuiltinSym | HookConstStr String
   | HookGetChar | HookExit | HookExitWith | HookConstI64 Integer | HookConstIOI64 Integer | HookNoOpIO | HookDirEntryError
-  | HookOsClockValid | HookOsClockPart AluOp
+  | HookOsClockValid | HookOsClockPart ClockPart
   | HookNewArray | HookArrayGet | HookArraySet | HookArrayExchange | HookArraySwap
   | HookNewIORef | HookReadIORef | HookWriteIORef
   | HookBuf BufHook | HookStrNat StrNatHook | HookFin FinHook
@@ -101,8 +103,10 @@ hk : ExternalHook -> Maybe KnownFn
 hk = Just . FnHook
 ctrl : KnownControl -> Maybe KnownFn
 ctrl = Just . FnControl
-rt : Nat -> String -> List Ty -> Ty -> Maybe KnownFn
-rt sid nm as r = hk (HookDirectRt (MkRtHook (MkRtSym sid nm r) as))
+rt : BuiltinSym -> Maybe KnownFn
+rt = hk . HookDirectRt
+pureRt : BuiltinSym -> Maybe KnownFn
+pureRt = hk . HookPureRt
 
 bufScalarOf : String -> Maybe BufScalarKind
 bufScalarOf "Byte"   = Just BSByte;       bufScalarOf "Bits8"  = Just (BSBits W8)
@@ -123,26 +127,26 @@ classifyBufLeaf s =
   else Nothing
 
 classifySysFile : String -> String -> Maybe KnownFn
-classifySysFile "Handle"      s = case s of "prim__open" => rt 58 "idris_rt_io_file_open" [TStr, TStr] i64; "prim__close" => rt 59 "idris_rt_io_file_close" [i64] TUnit; _ => Nothing
-classifySysFile "Error"       s = case s of "prim__error" => rt 60 "idris_rt_io_file_error" [i64] i64; "prim__fileErrno" => rt 61 "idris_rt_io_file_errno" [] i64; _ => Nothing
-classifySysFile "Permissions" s = if s == "prim__chmod" then rt 79 "idris_rt_io_file_chmod" [TStr, i64] i64 else Nothing
+classifySysFile "Handle"      s = case s of "prim__open" => rt SymIoFileOpen; "prim__close" => rt SymIoFileClose; _ => Nothing
+classifySysFile "Error"       s = case s of "prim__error" => rt SymIoFileError; "prim__fileErrno" => rt SymIoFileErrno; _ => Nothing
+classifySysFile "Permissions" s = if s == "prim__chmod" then rt SymIoFileChmod else Nothing
 classifySysFile "Process"     s = case s of
-  "prim__flush" => rt 66 "idris_rt_io_file_flush" [i64] i64
+  "prim__flush" => rt SymIoFileFlush
   "prim__popen" => hk refuseProc; "prim__pclose" => hk refuseProc; "prim__popen2" => hk refuseProc; _ => Nothing
 classifySysFile "Virtual"     s = case s of "prim__stdin" => hk (HookConstI64 0); "prim__stdout" => hk (HookConstI64 1); "prim__stderr" => hk (HookConstI64 2); _ => Nothing
 classifySysFile "Buffer"      s = case s of
-  "prim__readBufferData" => hk (HookBuf (BufFileIO rtIoReadBytes)); "prim__writeBufferData" => hk (HookBuf (BufFileIO rtIoWriteBytes)); _ => Nothing
+  "prim__readBufferData" => hk (HookBuf (BufFileIO SymIoReadBytes)); "prim__writeBufferData" => hk (HookBuf (BufFileIO SymIoWriteBytes)); _ => Nothing
 classifySysFile "ReadWrite"   s = case s of
-  "prim__readLine" => rt 62 "idris_rt_io_file_read_line" [i64] i64;   "prim__readChars" => rt 63 "idris_rt_io_file_read_chars" [i64, i64] i64
-  "prim__readChar" => rt 64 "idris_rt_io_file_read_char" [i64] i64;   "prim__writeLine" => rt 65 "idris_rt_io_file_write_line" [i64, TStr] i64
-  "prim__eof" => rt 57 "idris_rt_io_eof" [i64] i64;                   "prim__seekLine" => rt 67 "idris_rt_io_file_seek_line" [i64] i64
-  "prim__removeFile" => rt 68 "idris_rt_io_file_remove" [TStr] i64;   _ => Nothing
+  "prim__readLine"   => rt SymIoFileReadLine;  "prim__readChars" => rt SymIoFileReadChars
+  "prim__readChar"   => rt SymIoFileReadChar;  "prim__writeLine" => rt SymIoFileWriteLine
+  "prim__eof"        => rt SymIoEof;           "prim__seekLine"  => rt SymIoFileSeekLine
+  "prim__removeFile" => rt SymIoFileRemove;    _ => Nothing
 classifySysFile "Meta"        s = case s of
-  "prim__fileSize" => rt 69 "idris_rt_io_file_size" [i64] i64;        "prim__fPoll" => rt 70 "idris_rt_io_file_poll" [i64] i64
-  "prim__fileIsTTY" => rt 71 "idris_rt_io_file_is_tty" [i64] i64;     "prim__fileTime" => rt 72 "idris_rt_io_file_time" [i64] i64
-  "prim__filetimeAccessTimeSec" => rt 73 "idris_rt_handle_file_time_atime_sec" [i64] i64;   "prim__filetimeAccessTimeNsec" => rt 74 "idris_rt_handle_file_time_atime_nsec" [i64] i64
-  "prim__filetimeModifiedTimeSec" => rt 75 "idris_rt_handle_file_time_mtime_sec" [i64] i64; "prim__filetimeModifiedTimeNsec" => rt 76 "idris_rt_handle_file_time_mtime_nsec" [i64] i64
-  "prim__filetimeStatusTimeSec" => rt 77 "idris_rt_handle_file_time_ctime_sec" [i64] i64;   "prim__filetimeStatusTimeNsec" => rt 78 "idris_rt_handle_file_time_ctime_nsec" [i64] i64
+  "prim__fileSize"  => rt SymIoFileSize;  "prim__fPoll"    => rt SymIoFilePoll
+  "prim__fileIsTTY" => rt SymIoFileIsTty; "prim__fileTime" => rt SymIoFileTime
+  "prim__filetimeAccessTimeSec"   => rt SymHandleFileTimeAtimeSec; "prim__filetimeAccessTimeNsec"   => rt SymHandleFileTimeAtimeNsec
+  "prim__filetimeModifiedTimeSec" => rt SymHandleFileTimeMtimeSec; "prim__filetimeModifiedTimeNsec" => rt SymHandleFileTimeMtimeNsec
+  "prim__filetimeStatusTimeSec"   => rt SymHandleFileTimeCtimeSec; "prim__filetimeStatusTimeNsec"   => rt SymHandleFileTimeCtimeNsec
   _ => Nothing
 classifySysFile _ _ = Nothing
 
@@ -162,12 +166,12 @@ classifyExact [a] leaf =
     "unsafeDestroyWorld" => hk (HookRefuse RefLibrary "PrimIO.unsafeDestroyWorld is forbidden in the strict subset" "" "do not discard %World tokens")
     _ => Nothing
   else if a.text == "System" then case leaf.text of
-    "prim__getArgCount" => rt 45 "idris_rt_io_arg_count" [] i64;   "prim__getArg" => rt 46 "idris_rt_io_arg" [i64] TStr
-    "prim__getEnv" => rt 87 "idris_rt_io_env_get" [TStr] i64;      "prim__getEnvPair" => rt 88 "idris_rt_io_env_pair" [i64] i64
-    "prim__setEnv" => rt 89 "idris_rt_io_env_set" [TStr, TStr, i64] i64; "prim__unsetEnv" => rt 90 "idris_rt_io_env_unset" [TStr] i64
-    "prim__sleep" => rt 91 "idris_rt_io_sleep" [i64] TUnit;        "prim__usleep" => rt 92 "idris_rt_io_usleep" [i64] TUnit
-    "prim__time" => rt 93 "idris_rt_io_time" [] i64;               "prim__getPID" => rt 94 "idris_rt_io_pid" [] i64
-    "prim__enableRawMode" => rt 95 "idris_rt_io_term_raw" [] i64;  "prim__resetRawMode" => rt 96 "idris_rt_io_term_reset" [] TUnit
+    "prim__getArgCount"   => rt SymIoArgCount; "prim__getArg"        => rt SymIoArg
+    "prim__getEnv"        => rt SymIoEnvGet;   "prim__getEnvPair"    => rt SymIoEnvPair
+    "prim__setEnv"        => rt SymIoEnvSet;   "prim__unsetEnv"      => rt SymIoEnvUnset
+    "prim__sleep"         => rt SymIoSleep;    "prim__usleep"        => rt SymIoUsleep
+    "prim__time"          => rt SymIoTime;     "prim__getPID"        => rt SymIoPid
+    "prim__enableRawMode" => rt SymIoTermRaw;  "prim__resetRawMode"  => rt SymIoTermReset
     "exitWith" => hk HookExitWith; "prim__system" => hk refuseProc; "system" => hk refuseProc; _ => Nothing
   else Nothing
 classifyExact [b, a] leaf = case a.text of
@@ -206,23 +210,23 @@ classifyExact [b, a] leaf = case a.text of
   "Decidable" => if b.text == "Equality" && leaf.text == "decEq" then Just (FnDecEq DecEqStd) else Nothing
   "System" => case b.text of
     "Directory" => case leaf.text of
-      "prim__currentDir" => rt 80 "idris_rt_io_dir_current" [] i64;  "prim__changeDir" => rt 81 "idris_rt_io_dir_change" [TStr] i64
-      "prim__createDir" => rt 82 "idris_rt_io_dir_create" [TStr] i64; "prim__removeDir" => rt 83 "idris_rt_io_dir_remove" [TStr] TUnit
-      "prim__openDir" => rt 84 "idris_rt_io_dir_open" [TStr] i64;     "prim__closeDir" => rt 85 "idris_rt_io_dir_close" [i64] TUnit
-      "prim__dirEntry" => rt 86 "idris_rt_io_dir_entry" [i64] i64;    "prim__dirEntryError" => hk HookDirEntryError; _ => Nothing
+      "prim__currentDir" => rt SymIoDirCurrent; "prim__changeDir" => rt SymIoDirChange
+      "prim__createDir"  => rt SymIoDirCreate;  "prim__removeDir" => rt SymIoDirRemove
+      "prim__openDir"    => rt SymIoDirOpen;    "prim__closeDir"  => rt SymIoDirClose
+      "prim__dirEntry"   => rt SymIoDirEntry;   "prim__dirEntryError" => hk HookDirEntryError; _ => Nothing
     "Term"  => case leaf.text of
-      "prim__getTermCols" => rt 97 "idris_rt_io_term_cols" [] i64; "prim__getTermLines" => rt 98 "idris_rt_io_term_lines" [] i64
+      "prim__getTermCols" => rt SymIoTermCols; "prim__getTermLines" => rt SymIoTermLines
       "prim__setupTerm" => hk HookNoOpIO; _ => Nothing
     "Errno" => case leaf.text of
-      "prim__getErrno" => rt 99 "idris_rt_io_errno" [] i64; "prim__strerror" => rt 51 "idris_rt_io_strerror" [i64] TStr; _ => Nothing
+      "prim__getErrno" => rt SymIoErrno; "prim__strerror" => rt SymIoStrerror; _ => Nothing
     "Clock" => case leaf.text of
-      "prim__clockTimeMonotonic" => rt 100 "idris_rt_io_clock_monotonic" [] i64; "prim__clockTimeUtc" => rt 101 "idris_rt_io_clock_utc" [] i64
-      "prim__clockTimeProcess" => rt 102 "idris_rt_io_clock_process" [] i64;     "prim__clockTimeThread" => rt 103 "idris_rt_io_clock_thread" [] i64
+      "prim__clockTimeMonotonic" => rt SymIoClockMonotonic; "prim__clockTimeUtc"    => rt SymIoClockUtc
+      "prim__clockTimeProcess"   => rt SymIoClockProcess;   "prim__clockTimeThread" => rt SymIoClockThread
       "prim__clockTimeGcCpu" => hk (HookConstIOI64 (-1)); "prim__clockTimeGcReal" => hk (HookConstIOI64 (-1))
-      "prim__osClockValid" => hk HookOsClockValid; "prim__osClockSecond" => hk (HookOsClockPart AluEuclidDiv)
-      "prim__osClockNanosecond" => hk (HookOsClockPart AluEuclidMod); _ => Nothing
+      "prim__osClockValid" => hk HookOsClockValid; "prim__osClockSecond" => hk (HookOsClockPart ClockSecond)
+      "prim__osClockNanosecond" => hk (HookOsClockPart ClockNanosecond); _ => Nothing
     "Info" => case leaf.text of
-      "prim__getNProcessors" => rt 107 "idris_rt_io_n_processors" [] i64
+      "prim__getNProcessors" => rt SymIoNProcessors
       "prim__os" => hk (HookConstStr "darwin"); "prim__codegen" => hk (HookConstStr "idris-llvm"); _ => Nothing
     "FFI" => case leaf.text of
       "prim__free" => hk HookHandleFree; "malloc" => hk refuseRaw; "prim__malloc" => hk refuseRaw
@@ -235,9 +239,9 @@ classifyExact [c, b, a] leaf = case a.text of
                    "prim__newArray" => hk HookNewArray; "prim__arrayGet" => hk HookArrayGet; "prim__arraySet" => hk HookArraySet; _ => Nothing
                  else Nothing
   "Linear"    => if b.text == "String" && c.text == "Iterator" then case leaf.text of
-                   "prim__scalarAt"  => hk (HookPureRt (MkRtHook rtStrScalarAt [TStr, i64]))
-                   "prim__dropBytes" => hk (HookPureRt (MkRtHook rtStrDropBytes [TStr, i64]))
-                   "scalarBytes"     => hk (HookPureRt (MkRtHook (rtFromExt symStrScalarBytes) [TChar]))
+                   "prim__scalarAt"  => pureRt SymStrScalarAt
+                   "prim__dropBytes" => pureRt SymStrDropBytes
+                   "scalarBytes"     => pureRt SymStrScalarBytes
                    _                 => Nothing
                  else Nothing
   "Decidable" => if b.text == "Equality" && c.text == "Core" && leaf.text == "decEq" then Just (FnDecEq DecEqCore) else Nothing
@@ -248,9 +252,8 @@ classifyBaseLeaf : String -> Maybe KnownFn
 classifyBaseLeaf s = case s of
   "prim__believe_me" => hk HookRefuseEscape; "prim__onCollectAny" => hk refuseFin; "prim__onCollect" => hk refuseFin
   "onCollectAny" => hk refuseFin; "onCollect" => hk refuseFin
-  "prim__putStr" => hk (HookDirectRt (MkRtHook (rtFromExt symIoPutStr) [TStr]))
-  "prim__putChar" => hk (HookDirectRt (MkRtHook (rtFromExt symIoPutChar) [TChar]))
-  "prim__getStr" => rt 37 "idris_rt_io_get_line" [] TStr; "prim__getChar" => hk HookGetChar
+  "prim__putStr" => rt SymIoPutStr; "prim__putChar" => rt SymIoPutChar
+  "prim__getStr" => rt SymIoGetLine; "prim__getChar" => hk HookGetChar
   "prim__exit" => hk HookExit; _ => Nothing
 
 refuseSysNs : List Ident -> Maybe KnownFn

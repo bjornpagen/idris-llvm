@@ -45,16 +45,16 @@ strengthenVectVars (v :: vs) =
   bindM (strengthenVectVars vs) (\vs' => Just (v' :: vs')))
 
 public export
-strengthenPure : PureExpr tenv (u :: ctx) t -> Maybe (PureExpr tenv ctx t)
+strengthenPure : PureExpr tenv (u :: ctx) (shiftGuards gctx) t -> Maybe (PureExpr tenv ctx gctx t)
 strengthenPure (EConst c) = Just (EConst c)
 strengthenPure (EAluUnary op v r {tyOk}) =
   bindM (strengthenVar v) (\v' => Just (EAluUnary op v' r {tyOk}))
 strengthenPure (EAluBin op v1 v2 r {tyOk}) =
   bindM (strengthenVar v1) (\v1' =>
   bindM (strengthenVar v2) (\v2' => Just (EAluBin op v1' v2' r {tyOk})))
-strengthenPure (EAluDiv op a v1 (MkWitness v2) {tyOk}) =
-  bindM (strengthenVar v1) (\v1' =>
-  bindM (strengthenVar v2) (\v2' => Just (EAluDiv op a v1' (MkWitness v2') {tyOk})))
+strengthenPure (EAluDiv op a v1 Here {tyOk}) = Nothing
+strengthenPure (EAluDiv op a v1 (There v2) {guarded} {tyOk}) =
+  bindM (strengthenVar v1) (\v1' => Just (EAluDiv op a v1' v2 {guarded = unshiftGuardElem guarded} {tyOk}))
 strengthenPure (ECast cop v r {tyOk}) =
   bindM (strengthenVar v) (\v' => Just (ECast cop v' r {tyOk}))
 strengthenPure (EWhere a vc vt vf) =
@@ -78,7 +78,7 @@ strengthenPure (EExtPure sym {ok} args) =
 
 ||| Compute the runtime `Ty` of any `PureExpr` directly from its syntax.
 public export
-pureExprTy : PureExpr tenv ctx t -> Ty
+pureExprTy : PureExpr tenv ctx gctx t -> Ty
 pureExprTy (EConst c)              = constTy c
 pureExprTy (EAluUnary _ _ r)       = r
 pureExprTy (EAluBin _ _ _ r)       = r
@@ -93,7 +93,7 @@ pureExprTy (EExtPure sym _)        = sym.ret
 
 ||| Proof that `pureExprTy e = t` (exact runtime-accessible type witness).
 public export
-pureExprTyExact : (e : PureExpr tenv ctx t) -> pureExprTy e = t
+pureExprTyExact : (e : PureExpr tenv ctx gctx t) -> pureExprTy e = t
 pureExprTyExact (EConst _)              = Refl
 pureExprTyExact (EAluUnary _ _ _)       = Refl
 pureExprTyExact (EAluBin _ _ _ _)       = Refl
@@ -138,14 +138,14 @@ rightValToConst (Left _)  = Nothing
 
 ||| Fold `EAluUnary`, `EAluBin`, `EAluDiv`, `ECast`, and `EWhere` when operands are known constants.
 public export
-constFoldExpr : KnownConst ctx -> PureExpr tenv ctx t -> Maybe ConstVal
+constFoldExpr : KnownConst ctx -> PureExpr tenv ctx gctx t -> Maybe ConstVal
 constFoldExpr _ (EConst c) = Just c
 constFoldExpr kc (EAluUnary op v _) =
   bindM (lookupKnown kc v) (\c => rightValToConst (evalAlu op [constToVal c]))
 constFoldExpr kc (EAluBin op v1 v2 _) =
   bindM (lookupKnown kc v1) (\c1 =>
   bindM (lookupKnown kc v2) (\c2 => rightValToConst (evalAlu op [constToVal c1, constToVal c2])))
-constFoldExpr kc (EAluDiv op _ v1 (MkWitness v2)) =
+constFoldExpr kc (EAluDiv op _ v1 v2) =
   bindM (lookupKnown kc v1) (\c1 =>
   bindM (lookupKnown kc v2) (\c2 => rightValToConst (evalAlu op [constToVal c1, constToVal c2])))
 constFoldExpr kc (ECast cop v resTy) =
@@ -160,7 +160,7 @@ constFoldExpr _ _ = Nothing
 ||| Rewrite a pure expression via constant folding using `decEqTy` + `pureExprTyExact`
 ||| (zero `believe_me`).
 public export
-rewritePureExpr : KnownConst ctx -> PureExpr tenv ctx t -> PureExpr tenv ctx t
+rewritePureExpr : KnownConst ctx -> PureExpr tenv ctx gctx t -> PureExpr tenv ctx gctx t
 rewritePureExpr kc e =
   case constFoldExpr kc e of
     Nothing => e
@@ -171,23 +171,23 @@ rewritePureExpr kc e =
 
 mutual
   dceArms : KnownConst ctx ->
-            List (Integer, Region tenv sigs ph joins loops ctx retT) ->
-            List (Integer, Region tenv sigs ph joins loops ctx retT)
+            List (Integer, Region tenv sigs cenv ph joins loops ctx gctx retT) ->
+            List (Integer, Region tenv sigs cenv ph joins loops ctx gctx retT)
   dceArms _ [] = []
   dceArms kc ((k, r) :: rest) = (k, dcePurePrefix kc r) :: dceArms kc rest
 
   pickAndOptArm : KnownConst ctx -> Integer ->
-                  List (Integer, Region tenv sigs ph joins loops ctx retT) ->
-                  Region tenv sigs ph joins loops ctx retT ->
-                  Region tenv sigs ph joins loops ctx retT
+                  List (Integer, Region tenv sigs cenv ph joins loops ctx gctx retT) ->
+                  Region tenv sigs cenv ph joins loops ctx gctx retT ->
+                  Region tenv sigs cenv ph joins loops ctx gctx retT
   pickAndOptArm kc _ [] defArm = dcePurePrefix kc defArm
   pickAndOptArm kc key ((k, r) :: rest) defArm =
     if key == k then dcePurePrefix kc r else pickAndOptArm kc key rest defArm
 
   ||| Constant-folding + constant-switch-folding + dead-pure-binding elimination.
   public export
-  dcePurePrefix : KnownConst ctx -> Region tenv sigs ph joins loops ctx retT ->
-                  Region tenv sigs ph joins loops ctx retT
+  dcePurePrefix : KnownConst ctx -> Region tenv sigs cenv ph joins loops ctx gctx retT ->
+                  Region tenv sigs cenv ph joins loops ctx gctx retT
   dcePurePrefix kc (SPure e k) =
     let e'  = rewritePureExpr kc e
         mc  = case e' of EConst c => Just c; _ => Nothing
@@ -206,7 +206,7 @@ mutual
 
 ||| Apply `dcePurePrefix` to a complete `TypedFn`.
 public export
-optimizeTypedFn : TypedFn tenv sigs ph -> TypedFn tenv sigs ph
+optimizeTypedFn : TypedFn tenv sigs cenv ph -> TypedFn tenv sigs cenv ph
 optimizeTypedFn fn =
   let initKC = mkUnknown (map Builtin.fst fn.params)
   in MkTypedFn fn.fnName fn.params fn.retTy (dcePurePrefix initKC fn.body)

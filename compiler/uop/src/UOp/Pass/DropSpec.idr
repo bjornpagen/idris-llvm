@@ -11,6 +11,7 @@ import Data.List
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
+import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Types
@@ -101,10 +102,36 @@ initEditST fg = do
   forEachST fg.nodes (\n => insertNatMap nMap n.nodeId n); forEachST fg.regions (\r => insertNatMap rMap r.rgnId r)
   pure (MkEditST nxtN nxtR nMap rMap)
 
-public export freshNodeST : EditST s -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> ST s UOpId
-freshNodeST st fl ty home srcs instr = do
-  nid <- readSTRef st.nextNode; writeSTRef st.nextNode (S nid)
-  insertNatMap st.nodeMap nid (MkUOpNode nid fl ty home srcs instr); pure nid
+public export freshNodeIdST : EditST s -> ST s UOpId
+freshNodeIdST st = do nid <- readSTRef st.nextNode; writeSTRef st.nextNode (S nid); pure nid
+
+public export freshParamNodeST : EditST s -> Ty -> RegionId -> Nat -> OwnershipMode -> ST s UOpId
+freshParamNodeST st ty home slot mode = do
+  nid <- freshNodeIdST st
+  insertNatMap st.nodeMap nid (mkParamNode nid ty home slot mode).node
+  pure nid
+
+public export freshPureNodeST : EditST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+                                {auto 0 ok : opRole (instructionOp ins) = RolePure} -> ST s UOpId
+freshPureNodeST st fl ty home srcs ins {ok} = do
+  nid <- freshNodeIdST st
+  insertNatMap st.nodeMap nid (mkPureNode nid fl ty home srcs ins {ok}).node
+  pure nid
+
+public export freshStmtNodeST : EditST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+                                {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> ST s UOpId
+freshStmtNodeST st fl ty home srcs ins {ok} = do
+  nid <- freshNodeIdST st
+  insertNatMap st.nodeMap nid (mkStmtNode nid fl ty home srcs ins {ok}).node
+  pure nid
+
+public export freshTermNodeST : EditST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+                                {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
+                                {auto 0 trOk : InstTrustedUnreachable ins} -> ST s UOpId
+freshTermNodeST st fl ty home srcs ins {ok} {trOk} = do
+  nid <- freshNodeIdST st
+  insertNatMap st.nodeMap nid (mkTermNode nid fl ty home srcs ins {ok} {trOk}).node
+  pure nid
 
 public export freshRgnIdST : EditST s -> ST s RegionId
 freshRgnIdST st = do rid <- readSTRef st.nextRgn; writeSTRef st.nextRgn (S rid); pure rid
@@ -256,15 +283,15 @@ emitHotUnpackPrefixST layouts xId kt absorbed existing hotR st = do
   forEachST (ctorFields kt.ctor) (\sl => whenST (isTrackedLayoutTy sl.ty layouts) (case lookupDupGroup sl.logicalIdx absorbed of
     Nothing => do
       mex <- lookupNatMap existing sl.logicalIdx
-      fId <- maybe (do nf <- freshNodeST st 0 sl.ty hotR [xId] (InstField kt.sumId kt.ctorId sl.logicalIdx); _ <- pushSTVec loads nf; pure nf) pure mex
-      drId <- freshNodeST st 0 TUnit hotR [fId] (InstDrop DropFull)
+      fId <- maybe (do nf <- freshPureNodeST st 0 sl.ty hotR [xId] (InstField kt.sumId kt.ctorId sl.logicalIdx); _ <- pushSTVec loads nf; pure nf) pure mex
+      drId <- freshStmtNodeST st 0 TUnit hotR [fId] (InstDrop DropFull)
       _ <- pushSTVec post drId; modifySTRef deadC S
     Just grp => case grp.entries of
       [] => pure ()
       (_ :: extra) => do
-        forEachST extra (\(fid, _) => do dId <- freshNodeST st 0 TUnit hotR [fid] InstDup; _ <- pushSTVec post dId; pure ())
+        forEachST extra (\(fid, _) => do dId <- freshStmtNodeST st 0 TUnit hotR [fid] InstDup; _ <- pushSTVec post dId; pure ())
         modifySTRef savedC S))
-  tokId <- freshNodeST st nfShallowReset TReuseTok hotR [xId] InstReset
+  tokId <- freshStmtNodeST st nfShallowReset TReuseTok hotR [xId] InstReset
   ls <- toListSTVec loads; ps <- toListSTVec post; dc <- readSTRef deadC; sc <- readSTRef savedC
   pure (tokId, ls ++ (tokId :: ps), dc, sc)
 
@@ -272,8 +299,8 @@ emitHotUnpackPrefixST layouts xId kt absorbed existing hotR st = do
 public export emitColdUnsharePrefixST : UOpId -> List FieldDupGroup -> RegionId -> EditST s -> ST s (List UOpId)
 emitColdUnsharePrefixST xId absorbed coldR st = do
   out <- newSTVec 8
-  forEachST absorbed (\g => forEachST g.entries (\(fid, _) => do d <- freshNodeST st 0 TUnit coldR [fid] InstDup; _ <- pushSTVec out d; pure ()))
-  unshId <- freshNodeST st 0 TUnit coldR [xId] (InstDrop DropUnshare)
+  forEachST absorbed (\g => forEachST g.entries (\(fid, _) => do d <- freshStmtNodeST st 0 TUnit coldR [fid] InstDup; _ <- pushSTVec out d; pure ()))
+  unshId <- freshStmtNodeST st 0 TUnit coldR [xId] (InstDrop DropUnshare)
   _ <- pushSTVec out unshId; toListSTVec out
 
 ||| Move `postStmts`, `oldTerm`, dependent floating pure nodes in `curR`, and owned
@@ -301,7 +328,7 @@ moveTailToJoinST curR joinR joinParams postStmts oldTerm subst st = do
     whenST (mv || (hasSub && inS)) (do
       src' <- ifST (hasSub && inS) (remapIdsST subMap nd.src) (pure nd.src)
       putNodeST st ({ home := h1, src := src' } nd)))
-  putRgnST st (MkRegionNode joinR (Just curR) RgnJoin joinParams postStmts oldTerm)
+  putRgnST st (mkChildRegion joinR curR RgnJoin joinParams postStmts oldTerm)
 
 -- 4. Pass 1: IR-Level Drop Specialization (`specializeDrops`)
 
@@ -337,16 +364,16 @@ applyDropSpecPlanST layouts rn plan st = do
   preAnc <- anchorCellFieldsST st curR plan.cellId plan.knownTag preKeep
   existingF <- anchoredFieldsOfCellST st.nodeMap plan.cellId plan.knownTag preAnc
   joinR <- freshRgnIdST st; uniqR <- freshRgnIdST st; sharedR <- freshRgnIdST st
-  joinNd <- freshNodeST st 0 TUnit curR [] (InstJoin joinR)
-  uniqNd <- freshNodeST st 0 TBool curR [plan.cellId] InstIsUnique
+  joinNd <- freshStmtNodeST st 0 TUnit curR [] (InstJoin joinR)
+  uniqNd <- freshStmtNodeST st 0 TBool curR [plan.cellId] InstIsUnique
   (tokId, hotPfx, deadCnt, savedCnt) <- emitHotUnpackPrefixST layouts plan.cellId plan.knownTag plan.absorbed existingF uniqR st
-  tokDrop <- freshNodeST st 0 TUnit uniqR [tokId] (InstDrop DropToken)
-  jmpU <- freshNodeST st 0 TUnit uniqR [] (InstJump joinR)
-  putRgnST st (MkRegionNode uniqR (Just curR) RgnSwitchArm [] (hotPfx ++ [tokDrop]) jmpU)
+  tokDrop <- freshStmtNodeST st 0 TUnit uniqR [tokId] (InstDrop DropToken)
+  jmpU <- freshTermNodeST st 0 TUnit uniqR [] (InstJump joinR)
+  putRgnST st (mkChildRegion uniqR curR RgnSwitchArm [] (hotPfx ++ [tokDrop]) jmpU)
   coldPfx <- emitColdUnsharePrefixST plan.cellId plan.absorbed sharedR st
-  jmpS <- freshNodeST st 0 TUnit sharedR [] (InstJump joinR)
-  putRgnST st (MkRegionNode sharedR (Just curR) RgnSwitchArm [] coldPfx jmpS)
-  swId <- freshNodeST st 0 TUnit curR [uniqNd] (InstSwitch [(1, uniqR)] sharedR)
+  jmpS <- freshTermNodeST st 0 TUnit sharedR [] (InstJump joinR)
+  putRgnST st (mkChildRegion sharedR curR RgnSwitchArm [] coldPfx jmpS)
+  swId <- freshTermNodeST st 0 TUnit curR [uniqNd] (InstSwitch [(1, uniqR)] sharedR)
   moveTailToJoinST curR joinR [] plan.postStmts rn.term [] st
   putRgnST st ({ stmts := preAnc ++ [joinNd, uniqNd], term := swId } rn)
   delNodesST st (plan.dropNodeId :: plan.absorbedIds)

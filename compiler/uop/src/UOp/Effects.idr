@@ -282,3 +282,28 @@ canEliminateOnlyPure (MkEffects False True  _     _     _    ) p    = absurd p
 canEliminateOnlyPure (MkEffects False False True  _     _    ) p    = absurd p
 canEliminateOnlyPure (MkEffects False False False True  _    ) p    = absurd p
 canEliminateOnlyPure (MkEffects False False False False True ) p    = absurd p
+
+||| Joining two effect rows is eliminable iff both operands are eliminable.
+public export
+canEliminateJoin : (a, b : Effects) -> canEliminate (joinEff a b) = (canEliminate a && canEliminate b)
+canEliminateJoin (MkEffects a1 a2 a3 a4 a5) (MkEffects b1 b2 b3 b4 b5) =
+  go a1 b1 a2 b2 a3 b3 a4 b4 a5 b5
+  where
+    andFalseR : (p : Bool) -> (p && False) = False
+    andFalseR False = Refl
+    andFalseR True  = Refl
+
+    go : (x1, y1, x2, y2, x3, y3, x4, y4, x5, y5 : Bool) ->
+         not ((x1 || y1) || (x2 || y2) || (x3 || y3) || (x4 || y4) || (x5 || y5)) =
+         (not (x1 || x2 || x3 || x4 || x5) && not (y1 || y2 || y3 || y4 || y5))
+    go True  _     _     _     _     _     _     _     _     _     = Refl
+    go False True  x2    _     x3    _     x4    _     x5    _     = sym (andFalseR (not (x2 || x3 || x4 || x5)))
+    go False False True  _     _     _     _     _     _     _     = Refl
+    go False False False True  x3    _     x4    _     x5    _     = sym (andFalseR (not (x3 || x4 || x5)))
+    go False False False False True  _     _     _     _     _     = Refl
+    go False False False False False True  x4    _     x5    _     = sym (andFalseR (not (x4 || x5)))
+    go False False False False False False True  _     _     _     = Refl
+    go False False False False False False False True  x5    _     = sym (andFalseR (not x5))
+    go False False False False False False False False True  _     = Refl
+    go False False False False False False False False False True  = Refl
+    go False False False False False False False False False False = Refl

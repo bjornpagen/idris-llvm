@@ -55,9 +55,11 @@ ctorFields ci args = go (minus (length ci.erasedPos) (length args)) ci.erasedPos
 
 ||| Inject into or project out of a closed type-function union sum when a
 ||| statically refined branch meets a generalized type-function boundary.
+||| Refuses non-unit, non-union type mismatches instead of silently forwarding
+||| an ill-typed SSA value.
 public export
 coerceUnionVal : FC -> UOpId -> Ty -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-coerceUnionVal _ uid actTy expTy b0 =
+coerceUnionVal fc uid actTy expTy b0 =
   if actTy == expTy then ok (uid, b0)
   else if expTy == TUnit then ok (emitConst CUnit b0)
   else case expTy of
@@ -72,6 +74,11 @@ coerceUnionVal _ uid actTy expTy b0 =
         Nothing => tryProject
     _ => tryProject
   where
+    mismatch : Core (Either FrontErr (UOpId, FnBuilder))
+    mismatch = failE (refuse RefType fc
+      ("type mismatch: value has type " ++ show actTy ++ ", expected " ++ show expTy)
+      "ensure expressions have consistent concrete types across calls and branches")
+
     tryProject : Core (Either FrontErr (UOpId, FnBuilder))
     tryProject = case actTy of
       TSum actSid =>
@@ -80,10 +87,10 @@ coerceUnionVal _ uid actTy expTy b0 =
             if as.isUnion
               then case unionMember expTy as of
                      Just ci => ok (emitField actSid ci.ctorId 0 expTy uid b0)
-                     Nothing => ok (uid, b0)
-              else ok (uid, b0)
-          Nothing => ok (uid, b0)
-      _ => ok (uid, b0)
+                     Nothing => mismatch
+              else mismatch
+          Nothing => mismatch
+      _ => mismatch
 
 public export
 lowerRtArgList : LowerCallbacks -> FC -> LocalEnv vars -> List (RtArg vars) -> FnBuilder ->
@@ -112,12 +119,12 @@ bindLocalArg cb fc lenv rig val ty b0 =
                   bindL (cb.cbLowerExpr fc lenv val vTy b0) $ \(vUid, b1) =>
                   bindL (closMaskFor vTy closedTy) $ \vMask => ok (VRuntime vUid vTy vMask, b1)
 
-closArity : Ty -> LowerM Nat
-closArity (TClosure cid) =
-  bindL (lookupClosSig cid) $ \case
-    Just ([_], resTy) => map S <$> closArity resTy
-    _                 => ok 0
-closArity _ = ok 0
+closArity : FC -> Ty -> LowerM Nat
+closArity fc (TClosure cid) =
+  bindL (requireClosHandle fc cid) $ \h => case h.argTys of
+    [_] => map S <$> closArity fc h.retTy
+    _   => ok 0
+closArity _ _ = ok 0
 
 isErasedTerm : LocalEnv vars -> Term vars -> Bool
 isErasedTerm _ (Erased _ _)          = True
@@ -128,11 +135,11 @@ isErasedTerm _ _                     = False
 applyOneClos : LowerCallbacks -> FC -> LocalEnv vars -> UOpId -> Nat -> Term vars ->
                FnBuilder -> LowerM (UOpId, Ty, FnBuilder)
 applyOneClos cb fc lenv curUid cid a b0 =
-  bindL (lookupClosSig cid) $ \case
-    Just ([argTy], resTy) =>
+  bindL (requireClosHandle fc cid) $ \h => case h.argTys of
+    [argTy] =>
       bindL (cb.cbLowerExpr fc lenv a argTy b0) $ \(aUid, b1) =>
-        let (nextUid, b2) = emitApplyStmt curUid [aUid] resTy b1
-        in ok (nextUid, resTy, b2)
+      bindL (emitApplyHandleM fc h curUid [aUid] b1) $ \(nextUid, b2) =>
+        ok (nextUid, h.retTy, b2)
     _ => failE (refuse RefUnsupported fc "closure signature arity mismatch in application"
                   "ensure higher-order applications are monomorphic")
 
@@ -164,12 +171,12 @@ partitionPolyArgs fc rawTy (a :: as) lenv = do
 
 public export
 applyClosureArgs : LowerCallbacks -> FC -> LocalEnv vars -> UOpId -> Ty -> Maybe ClosedTerm ->
-                   List (Term vars) -> FnBuilder -> LowerM (UOpId, FnBuilder)
-applyClosureArgs _ _ _ curUid _ _ [] b = ok (curUid, b)
-applyClosureArgs cb fc lenv curUid (TSum sid) _ args@(_ :: _) b0 = do
+                   List (Term vars) -> FnBuilder -> LowerM (UOpId, Ty, FnBuilder)
+applyClosureArgs _ _ _ curUid curTy _ [] b = ok (curUid, curTy, b)
+applyClosureArgs cb fc lenv curUid curTy@(TSum sid) _ args@(_ :: _) b0 = do
   st <- get LSt
   case lookup (cast sid) st.polyTys of
-    Nothing     => ok (curUid, b0)
+    Nothing     => ok (curUid, curTy, b0)
     Just polyTy =>
       bindL (partitionPolyArgs fc polyTy args lenv) $ \(argSpecs, rtExprs, remRetTy, extraArgs) =>
       bindL (lowerTypeTerm fc remRetTy) $ \retTy => do
@@ -185,7 +192,7 @@ applyClosureArgs cb fc lenv curUid (TSum sid) _ args@(_ :: _) b0 = do
             pure s
         bindL (lowerExprListH cb fc lenv rtExprs b0) $ \(rtUids, b1) =>
           let (resUid, b2) = emitCall site.paFnIdx site.paName retTy (curUid :: rtUids) b1 in
-          if isNil extraArgs then ok (resUid, b2)
+          if isNil extraArgs then ok (resUid, retTy, b2)
           else applyClosureArgs cb fc lenv resUid retTy (Just remRetTy) extraArgs b2
 applyClosureArgs cb fc lenv curUid curTy (Just rawRet) (a :: as) b0 = do
   retTy0 <- normaliseHead rawRet
@@ -203,35 +210,35 @@ applyClosureArgs cb fc lenv curUid curTy (Just rawRet) (a :: as) b0 = do
                  else step (Just (subst (Erased fc Placeholder) cod))
     _ => step Nothing
   where
-    step : Maybe ClosedTerm -> Core (Either FrontErr (UOpId, FnBuilder))
+    step : Maybe ClosedTerm -> Core (Either FrontErr (UOpId, Ty, FnBuilder))
     step nextRet = case curTy of
       TClosure cid => bindL (applyOneClos cb fc lenv curUid cid a b0) $ \(nu, rt, b1) =>
                         applyClosureArgs cb fc lenv nu rt nextRet as b1
       _            => applyClosureArgs cb fc lenv curUid curTy nextRet as b0
 applyClosureArgs cb fc lenv curUid (TClosure cid) Nothing (a :: as) b0 =
-  bindL (closArity (TClosure cid)) $ \cAr =>
-  bindL (lookupClosSig cid) $ \case
-    Just ([argTy], resTy) =>
+  bindL (closArity fc (TClosure cid)) $ \cAr =>
+  bindL (requireClosHandle fc cid) $ \h => case h.argTys of
+    [argTy] =>
       if isErasedTerm lenv a && (argTy /= TUnit || length (a :: as) > cAr)
         then applyClosureArgs cb fc lenv curUid (TClosure cid) Nothing as b0
         else bindL (cb.cbLowerExpr fc lenv a argTy b0) $ \(aUid, b1) =>
-               let (nextUid, b2) = emitApplyStmt curUid [aUid] resTy b1
-               in applyClosureArgs cb fc lenv nextUid resTy Nothing as b2
+             bindL (emitApplyHandleM fc h curUid [aUid] b1) $ \(nextUid, b2) =>
+               applyClosureArgs cb fc lenv nextUid h.retTy Nothing as b2
     _ => failE (refuse RefUnsupported fc "closure signature arity mismatch in application"
                   "ensure higher-order applications are monomorphic")
-applyClosureArgs _ _ _ curUid _ Nothing (_ :: _) b0 = ok (curUid, b0)
+applyClosureArgs _ _ _ curUid curTy Nothing (_ :: _) b0 = ok (curUid, curTy, b0)
 
 public export
 applyClosureMasked : LowerCallbacks -> FC -> LocalEnv vars -> UOpId -> Ty -> List Bool ->
-                     List (Term vars) -> FnBuilder -> LowerM (UOpId, FnBuilder)
-applyClosureMasked _ _ _ curUid _ _ [] b = ok (curUid, b)
+                     List (Term vars) -> FnBuilder -> LowerM (UOpId, Ty, FnBuilder)
+applyClosureMasked _ _ _ curUid curTy _ [] b = ok (curUid, curTy, b)
 applyClosureMasked cb fc lenv curUid curTy [] args b = applyClosureArgs cb fc lenv curUid curTy Nothing args b
 applyClosureMasked cb fc lenv curUid curTy (True :: ms) (_ :: as) b =
   applyClosureMasked cb fc lenv curUid curTy ms as b
 applyClosureMasked cb fc lenv curUid (TClosure cid) (False :: ms) (a :: as) b0 =
   bindL (applyOneClos cb fc lenv curUid cid a b0) $ \(nu, rt, b1) =>
     applyClosureMasked cb fc lenv nu rt ms as b1
-applyClosureMasked _ _ _ curUid _ (False :: _) (_ :: _) b0 = ok (curUid, b0)
+applyClosureMasked _ _ _ curUid curTy (False :: _) (_ :: _) b0 = ok (curUid, curTy, b0)
 
 public export
 lowerDataCon : LowerCallbacks -> FC -> Name -> Int -> Nat -> List (Term vars) -> LocalEnv vars ->
@@ -244,17 +251,19 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
       succOf nTm = bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(nU, b1) =>
         let (one, b2) = emitConst (CBig 1) b1; (res, b3) = emitCoreExt symBigAdd [nU, one] b2
         in coerceUnionVal fc res TBig expTy b3
+      partialCtor : Core (Either FrontErr (UOpId, FnBuilder))
+      partialCtor = lowerPartialApp cb fc (DataCon tag arity) fullN arity args lenv expTy b0
   case classifyDataCon fullN of
     Just DCMkUnit  => emitConstCoerce CUnit TUnit
     Just DCFalse   => emitConstCoerce (CBool False) TBool
     Just DCTrue    => emitConstCoerce (CBool True) TBool
     Just DCZ       => emitConstCoerce (CBig 0) TBig
     Just DCFZ      => emitConstCoerce (CBig 0) TBig
-    Just DCS       => case args of [nTm] => succOf nTm; _ => etaLower
-    Just DCFS      => case args of [_, nTm] => succOf nTm; _ => etaLower
-    Just DCMkIORes => case args of [_, valTm, _] => cb.cbLowerExpr fc lenv valTm expTy b0; _ => etaLower
-    Just DCMkIO    => case args of [_, fnTm] => cb.cbLowerExpr fc lenv fnTm expTy b0; _ => etaLower
-    _ => if length args < arity then etaLower
+    Just DCS       => case args of [nTm] => succOf nTm; _ => partialCtor
+    Just DCFS      => case args of [_, nTm] => succOf nTm; _ => partialCtor
+    Just DCMkIORes => case args of [_, valTm, _] => cb.cbLowerExpr fc lenv valTm expTy b0; _ => partialCtor
+    Just DCMkIO    => case args of [_, fnTm] => cb.cbLowerExpr fc lenv fnTm expTy b0; _ => partialCtor
+    _ => if length args < arity then partialCtor
          else case expTy of
            TSum sid =>
              bindL (lookupSumInfo sid) $ \case
@@ -282,19 +291,16 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
                          ok (emitCon sid ci.ctorId fUids b1)
                      Nothing => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " unavailable in sum#" ++ show sid)
                                          "check constructor declaration and type arguments")
-           TUnit => ok (emitConst CUnit b0)
+           TUnit => do
+             defs <- get Ctxt
+             case !(lookupCtxtExact fullN defs.gamma) of
+               Just cdef =>
+                 bindL (partitionCallArgs fc arity cdef.type args lenv) $ \(_, rtTerms, _) =>
+                 bindL (lowerRtArgList cb fc lenv rtTerms b0) $ \(_, b1) =>
+                   ok (emitConst CUnit b1)
+               Nothing => ok (emitConst CUnit b0)
            _     => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " has non-sum expected type " ++ show expTy)
                              "ensure constructor applications have concrete algebraic data types")
-  where
-    etaLower : Core (Either FrontErr (UOpId, FnBuilder))
-    etaLower = do
-      defs <- get Ctxt
-      fullC <- toFullNames dconName
-      rigs <- case !(lookupCtxtExact fullC defs.gamma) of
-                Just cdef => peelRemainingRigs (length args) (minus arity (length args)) cdef.type
-                Nothing   => pure (replicate (minus arity (length args)) top)
-      let applied = foldl (\acc, a => App fc acc a) (Ref fc (DataCon tag arity) dconName) args
-      cb.cbLowerExpr fc lenv (etaExpandRigs fc rigs applied) expTy b0
 
 lowerPrimApp : LowerCallbacks -> FC -> Name -> {arity : Nat} -> PrimFn arity -> List (Term vars) ->
                LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
@@ -307,9 +313,10 @@ lowerPrimApp cb fc fullN {arity} pfn args lenv expTy b0 = case pfn of
       else case reverse args of (v :: _) => cb.cbLowerExpr fc lenv v expTy b0; [] => ok (emitConst CUnit b0)
   Crash => failE (refuse RefUnsupported fc "prim__crash in non-tail position" "place prim__crash in tail position")
   _ => if length args < arity
-         then etaHook cb fc fullN arity args lenv expTy b0
+         then lowerPartialApp cb fc Func fullN arity args lenv expTy b0
          else bindL (lowerExprListH cb fc lenv (zip args (primArgTys pfn)) b0) $ \(aUids, b1) =>
-                pure (lowerPrimValue fc pfn aUids b1)
+                bindL (pure (lowerPrimValue fc pfn aUids b1)) $ \(u, b2) =>
+                  coerceUnionVal fc u (fromMaybe expTy (tyOfNode b2 u)) expTy b2
 
 public export
 lowerFuncApp : LowerCallbacks -> FC -> FC -> Name -> List (Term vars) -> LocalEnv vars -> Ty ->
@@ -340,10 +347,7 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
         PMDef _ pmArgs _ =>
           let ar = length pmArgs in
           if length args < ar
-            then do
-              rigs <- peelRemainingRigs (length args) (minus ar (length args)) gdef.type
-              let applied = foldl (\acc, a => App fc acc a) (Ref fc Func fullN) args
-              cb.cbLowerExpr fc lenv (etaExpandRigs fc rigs applied) expTy b0
+            then lowerPartialApp cb fc Func fullN ar args lenv expTy b0
             else
               let (callArgs, extraArgs) = splitAt ar args
                   rwTargetTy : RewriteKind -> ClosedTerm -> ClosedTerm
@@ -359,7 +363,8 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                                       Nothing  => ok (resUid, b2)
                       in bindL checked $ \(chkUid, b3) =>
                            if isNil extraArgs then coerceUnionVal fc chkUid fnInfo.retTy expTy b3
-                           else applyClosureArgs cb fc lenv chkUid fnInfo.retTy (Just retT) extraArgs b3
+                           else bindL (applyClosureArgs cb fc lenv chkUid fnInfo.retTy (Just retT) extraArgs b3) $ \(appUid, appTy, b4) =>
+                                  coerceUnionVal fc appUid appTy expTy b4
               in do
                 mUntrustedRw <- checkUntrustedPremise fullN gdef callArgs lenv
                 bindL (partitionCallArgs fc ar gdef.type callArgs lenv) $ \(sArgs, rtTerms, retT) =>

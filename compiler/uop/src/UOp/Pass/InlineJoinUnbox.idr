@@ -33,7 +33,9 @@ applyParamSlotsST slotTbl nds =
     ms <- lookupST slotTbl nd.nodeId
     pure (case ms of
             Nothing  => nd
-            Just idx => case nd.instr of InstParam _ m => { instr := InstParam idx m } nd; _ => nd)) nds
+            Just idx => case nd.instr of
+                          InstParam _ m => (mkParamNode nd.nodeId nd.ty nd.home idx m).node
+                          _ => nd)) nds
 
 public export
 applyBatchNodeEditsST : Nat -> STTable s UOpId -> Bool -> STBitSet s -> STTable s UOpNode ->
@@ -42,7 +44,7 @@ applyBatchNodeEditsST : Nat -> STTable s UOpId -> Bool -> STBitSet s -> STTable 
 applyBatchNodeEditsST nLim subst hasSub killed upds erased hasEr nds rgs = do
   nds' <- mapListST (\nd => do
     k <- testBitST killed nd.nodeId
-    ifST k (pure (MkUOpNode nd.nodeId 0 TUnit nd.home [] (InstConst CUnit))) (do
+    ifST k (pure (mkUnitTombstoneNode nd.nodeId nd.home)) (do
       mu <- lookupST upds nd.nodeId
       case mu of
         Just rep => pure rep
@@ -118,102 +120,107 @@ tryUnboxJoinParamST rLim nm rm reachBits jr jrs fg =
             unlessST did4a (do
               mpNd <- lookupST nm pId
               whenJustST mpNd (\pNd =>
-                case pNd.ty of
-                  TSum _ => do
-                    cOkRef  <- newSTRef True
-                    ctorRef <- newSTRef (the (Maybe (Nat, Nat, Nat)) Nothing)
-                    fldsVec <- newSTVec (length jrs)
-                    forEachST jrs (\jmpR => do
-                      ok <- readSTRef cOkRef
-                      whenST ok (do
-                        mr  <- lookupST rm jmpR
-                        mjn <- case mr of Just r => lookupST nm r.term; Nothing => pure Nothing
-                        case mjn >>= (\jn => nthList pk jn.src) of
-                          Nothing => writeSTRef cOkRef False
-                          Just av => do
-                            kc <- findKnownConST rLim nm rm jmpR av
-                            case kc of
-                              Nothing => writeSTRef cOkRef False
-                              Just (s, c, fs) => do
-                                let ar = length fs
-                                cur <- readSTRef ctorRef
-                                case cur of
-                                  Nothing => do writeSTRef ctorRef (Just (s, c, ar)); _ <- pushSTVec fldsVec fs; pure ()
-                                  Just (s0, c0, ar0) =>
-                                    ifST (s == s0 && c == c0 && ar == ar0)
-                                      (do _ <- pushSTVec fldsVec fs; pure ())
-                                      (writeSTRef cOkRef False)))
-                    cOk   <- readSTRef cOkRef
-                    mCtor <- readSTRef ctorRef
-                    whenST cOk (whenJustST mCtor (\(cSid, cCid, arity) =>
-                      whenST (arity > 0 && arity <= 4 && length jrn.params + arity <= 9) (do
-                        jFlds <- toListSTVec fldsVec
-                        uOkRef <- newSTRef True
-                        fNdsV  <- newSTVec 8
-                        tNdsV  <- newSTVec 4
-                        forEachST fg.nodes (\nd => do
-                          ok <- readSTRef uOkRef
-                          whenST (ok && elem pId nd.src) (do
-                            inR <- testBitST reachBits nd.home
-                            whenST inR (
-                              case (nd.op, nd.arg, nd.src) of
-                                (OpField, ArgField s c f, [_]) =>
-                                  ifST (s == cSid && c == cCid && f < arity)
-                                    (do _ <- pushSTVec fNdsV nd.nodeId; pure ())
-                                    (writeSTRef uOkRef False)
-                                (OpTag, _, [_]) => do _ <- pushSTVec tNdsV nd.nodeId; pure ()
-                                _ => writeSTRef uOkRef False)))
-                        uOk <- readSTRef uOkRef
-                        fieldNodes <- toListSTVec fNdsV
-                        tagNodes   <- toListSTVec tNdsV
-                        whenST (uOk && (not (null fieldNodes) || not (null tagNodes))) (
-                          case jFlds of
-                            (flds0 :: _) => do
-                              let baseId = length fg.nodes
-                              nextRef <- newSTRef baseId
-                              newPsV  <- newSTVec arity
-                              mintV   <- newSTVec arity
-                              forEachST flds0 (\f0 => do
-                                nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
-                                mf0 <- lookupST nm f0
-                                _ <- pushSTVec newPsV nid
-                                _ <- pushSTVec mintV (MkUOpNode nid 0 (maybe TUnit (.ty) mf0) jr [] (InstParam 0 Owned)); pure ())
-                              newPs     <- toListSTVec newPsV
-                              mintedNds <- toListSTVec mintV
-                              let nCap1 = baseId + length mintedNds
-                              subst   <- newSTTable nCap1
-                              killed  <- newSTBitSet nCap1; setBitST killed pId
-                              erased  <- newSTBitSet nCap1
-                              upds    <- newSTTable nCap1
-                              hasSubR <- newSTRef False
-                              hasErR  <- newSTRef False
-                              forEachST fieldNodes (\fid => do
-                                mfnd <- lookupST nm fid
-                                whenJustST mfnd (\fnd =>
-                                  case fnd.arg of
-                                    ArgField _ _ fi =>
-                                      whenJustST (nthList fi newPs) (\rep => do
-                                        insertST subst fid rep; setBitST killed fid; setBitST erased fid
-                                        writeSTRef hasSubR True; writeSTRef hasErR True)
-                                    _ => pure ()))
-                              forEachST tagNodes (\tid => do
-                                mtnd <- lookupST nm tid
-                                whenJustST mtnd (\tnd => do
-                                  insertST upds tid (MkUOpNode tid 0 (TInt W32 Unsigned) tnd.home []
-                                                       (InstConst (CBits W32 Unsigned (cast cCid))))
-                                  setBitST erased tid; writeSTRef hasErR True))
-                              forEachST (zip jrs jFlds) (\(jmpR, flds) => do
-                                mr <- lookupST rm jmpR
-                                whenJustST mr (\r => do
-                                  mjn <- lookupST nm r.term
-                                  whenJustST mjn (\jn => insertST upds jn.nodeId ({ src := spliceReplace pk flds jn.src } jn))))
-                              let allPs = spliceReplace pk newPs jrn.params
-                              slotTbl <- renumberParamSlotsST allPs
-                              hasSub <- readSTRef hasSubR; hasEr <- readSTRef hasErR
-                              (nds1, rgs1) <- applyBatchNodeEditsST (S nCap1) subst hasSub killed upds erased hasEr (fg.nodes ++ mintedNds) fg.regions
-                              nds2 <- applyParamSlotsST slotTbl nds1
-                              let rgs2 = map (\r => if r.rgnId == jr then { params := allPs } r else r) rgs1
-                              writeSTRef resRef (Just ({ nodes := nds2, regions := rgs2 } fg))
-                            [] => pure ()))))
+                case (pNd.ty, pNd.instr) of
+                  (TSum _, InstParam _ pMode) =>
+                    whenST (pMode /= Unique) (do
+                      cOkRef  <- newSTRef True
+                      ctorRef <- newSTRef (the (Maybe (Nat, Nat, Nat)) Nothing)
+                      fldsVec <- newSTVec (length jrs)
+                      forEachST jrs (\jmpR => do
+                        ok <- readSTRef cOkRef
+                        whenST ok (do
+                          mr  <- lookupST rm jmpR
+                          mjn <- case mr of Just r => lookupST nm r.term; Nothing => pure Nothing
+                          case mjn >>= (\jn => nthList pk jn.src) of
+                            Nothing => writeSTRef cOkRef False
+                            Just av => do
+                              kc <- findKnownConST rLim nm rm jmpR av
+                              case kc of
+                                Nothing => writeSTRef cOkRef False
+                                Just (s, c, fs) => do
+                                  let ar = length fs
+                                  cur <- readSTRef ctorRef
+                                  case cur of
+                                    Nothing => do writeSTRef ctorRef (Just (s, c, ar)); _ <- pushSTVec fldsVec fs; pure ()
+                                    Just (s0, c0, ar0) =>
+                                      ifST (s == s0 && c == c0 && ar == ar0)
+                                        (do _ <- pushSTVec fldsVec fs; pure ())
+                                        (writeSTRef cOkRef False)))
+                      cOk   <- readSTRef cOkRef
+                      mCtor <- readSTRef ctorRef
+                      whenST cOk (whenJustST mCtor (\(cSid, cCid, arity) =>
+                        whenST (arity > 0 && arity <= 4 && length jrn.params + arity <= 9) (do
+                          jFlds <- toListSTVec fldsVec
+                          uOkRef <- newSTRef True
+                          fNdsV  <- newSTVec 8
+                          tNdsV  <- newSTVec 4
+                          forEachST fg.nodes (\nd => do
+                            ok <- readSTRef uOkRef
+                            whenST (ok && elem pId nd.src) (do
+                              inR <- testBitST reachBits nd.home
+                              whenST inR (
+                                case (nd.op, nd.arg, nd.src) of
+                                  (OpField, ArgField s c f, [_]) =>
+                                    ifST (s == cSid && c == cCid && f < arity)
+                                      (do _ <- pushSTVec fNdsV nd.nodeId; pure ())
+                                      (writeSTRef uOkRef False)
+                                  (OpTag, _, [_]) => do _ <- pushSTVec tNdsV nd.nodeId; pure ()
+                                  _ => writeSTRef uOkRef False)))
+                          uOk <- readSTRef uOkRef
+                          fieldNodes <- toListSTVec fNdsV
+                          tagNodes   <- toListSTVec tNdsV
+                          whenST (uOk && (not (null fieldNodes) || not (null tagNodes))) (
+                            case jFlds of
+                              (flds0 :: _) => do
+                                mFTys <- mapStrictST (\f0 => map (map (.ty)) (lookupST nm f0)) flds0
+                                whenJustST mFTys (\fTys => do
+                                  let baseId = maxNodeCapI fg.nodes
+                                  nextRef <- newSTRef baseId
+                                  newPsV  <- newSTVec arity
+                                  mintV   <- newSTVec arity
+                                  -- Unboxed join parameters transfer ownership from each predecessor
+                                  -- jump (Owned: never fabricates Unique, and cannot be Borrow since
+                                  -- a terminator jump cannot drop arm-local field allocations after jumping).
+                                  forEachST fTys (\fTy => do
+                                    nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
+                                    _ <- pushSTVec newPsV nid
+                                    _ <- pushSTVec mintV (mkParamNode nid fTy jr 0 Owned).node; pure ())
+                                  newPs     <- toListSTVec newPsV
+                                  mintedNds <- toListSTVec mintV
+                                  let nCap1 = baseId + length mintedNds
+                                  subst   <- newSTTable nCap1
+                                  killed  <- newSTBitSet nCap1; setBitST killed pId
+                                  erased  <- newSTBitSet nCap1
+                                  upds    <- newSTTable nCap1
+                                  hasSubR <- newSTRef False
+                                  hasErR  <- newSTRef False
+                                  forEachST fieldNodes (\fid => do
+                                    mfnd <- lookupST nm fid
+                                    whenJustST mfnd (\fnd =>
+                                      case fnd.arg of
+                                        ArgField _ _ fi =>
+                                          whenJustST (nthList fi newPs) (\rep => do
+                                            insertST subst fid rep; setBitST killed fid; setBitST erased fid
+                                            writeSTRef hasSubR True; writeSTRef hasErR True)
+                                        _ => pure ()))
+                                  forEachST tagNodes (\tid => do
+                                    mtnd <- lookupST nm tid
+                                    whenJustST mtnd (\tnd => do
+                                      insertST upds tid (mkPureNode tid 0 (TInt W32 Unsigned) tnd.home []
+                                                           (InstConst (CBits W32 Unsigned (cast cCid)))).node
+                                      setBitST erased tid; writeSTRef hasErR True))
+                                  forEachST (zip jrs jFlds) (\(jmpR, flds) => do
+                                    mr <- lookupST rm jmpR
+                                    whenJustST mr (\r => do
+                                      mjn <- lookupST nm r.term
+                                      whenJustST mjn (\jn => insertST upds jn.nodeId ({ src := spliceReplace pk flds jn.src } jn))))
+                                  let allPs = spliceReplace pk newPs jrn.params
+                                  slotTbl <- renumberParamSlotsST allPs
+                                  hasSub <- readSTRef hasSubR; hasEr <- readSTRef hasErR
+                                  (nds1, rgs1) <- applyBatchNodeEditsST (S nCap1) subst hasSub killed upds erased hasEr (fg.nodes ++ mintedNds) fg.regions
+                                  nds2 <- applyParamSlotsST slotTbl nds1
+                                  let rgs2 = map (\r => if r.rgnId == jr then { params := allPs } r else r) rgs1
+                                  writeSTRef resRef (Just ({ nodes := nds2, regions := rgs2 } fg)))
+                              [] => pure ())))))
                   _ => pure ()))))
         readSTRef resRef)

@@ -89,12 +89,16 @@ verifyModulePerceus ph layouts = verifyOwnership (\t => isTrackedLayoutTy t layo
 public export
 data PipelineError
   = ErrVerifyStage String VerifyError
+  | ErrDefunc (List (Nat, String))
+  | ErrScalarWrapper String
   | ErrPerceusStage String OwnershipError
   | ErrRefusal UniquenessRefusal
 
 public export
 Show PipelineError where
   show (ErrVerifyStage stg e)  = "verify failed at " ++ stg ++ ": " ++ show e
+  show (ErrDefunc errs)        = "defunctionalization failed: " ++ show errs
+  show (ErrScalarWrapper e)    = "scalar wrapper lowering failed: " ++ e
   show (ErrPerceusStage stg e) = "Perceus ownership failed at " ++ stg ++ ": " ++ show e
   show (ErrRefusal r)          = show r
 
@@ -164,14 +168,14 @@ checkStage stage ph m = mapLeft (ErrVerifyStage stage) (verifyModule ph m)
 closeFunctions : VerifiedModule PhPreDefunc ->
                  Either PipelineError (VerifiedModule PhPostDefunc, DefuncStats)
 closeFunctions input = do
-  let (closed, stats) = defunctionalizeModuleWithStats input.mod
+  (closed, stats) <- mapLeft ErrDefunc (defunctionalizeModuleChecked input.mod)
   verified <- checkStage "defunc(PostDefunc)" PhPostDefunc closed
   Right (verified, stats)
 
 inlineFunctions : VerifiedModule PhPostDefunc ->
                   Either PipelineError (VerifiedModule PhPostDefunc, InlineStats)
 inlineFunctions closed = do
-  let scalars = unboxScalarWrappers closed.mod
+  scalars <- mapLeft ErrScalarWrapper (unboxScalarWrappers closed.mod)
   let (inlined, stats) = inlineModuleWithStats (UOp.Pass.Rewrite.moduleTypeEnv scalars) scalars
   verified <- checkStage "inline(PostDefunc)" PhPostDefunc inlined
   Right (verified, stats)

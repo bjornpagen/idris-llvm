@@ -60,7 +60,7 @@ tryCollapseUniformJumpSwitchST nm rm rq fg = do
               ok  <- readSTRef okRef
               acc <- readSTRef accRef
               whenST ok (whenJustST acc (\(tgt, args) => do
-                let jmpNd = MkUOpNode rn.term 0 TUnit r args (InstJump tgt)
+                let jmpNd = (mkTermNode rn.term 0 TUnit r args (InstJump tgt)).node
                 writeSTRef resRef (Just ({ nodes := replaceNode jmpNd fg.nodes } fg))))
             _ => pure ()))))
   readSTRef resRef
@@ -72,7 +72,7 @@ trySinglePredJoinST : Nat -> STTable s UOpNode -> STTable s RegionNode ->
                       FnGraph -> ST s (Maybe FnGraph)
 trySinglePredJoinST rLim nm rm ownerR si jStmt jr [jmpR] fg = do
   desc <- isRgnDescendantST rLim rm jmpR jr
-  ifST desc (pure Nothing) (do
+  ifST (desc || jr == fg.root) (pure Nothing) (do
     mJrn   <- lookupST rm jr
     mJmprn <- lookupST rm jmpR
     mOrn   <- lookupST rm ownerR
@@ -93,16 +93,15 @@ trySinglePredJoinST rLim nm rm ownerR si jStmt jr [jmpR] fg = do
               nds' <- mapListST (\nd => do
                 let h' = if nd.home == jr then jmpR else nd.home
                 k <- testBitST killed nd.nodeId
-                ifST k (pure (MkUOpNode nd.nodeId 0 TUnit h' [] (InstConst CUnit))) (do
+                ifST k (pure (mkUnitTombstoneNode nd.nodeId h')) (do
                   s' <- ifST hasSub (mapListST (resolveSubstST nLim subst) nd.src) (pure nd.src)
                   pure ({ home := h', src := s' } nd))) fg.nodes
-              let deadJ = MkRegionNode jr Nothing RgnJoin [] [] 0
-                  rgs'  = map (\rn =>
-                            if rn.rgnId == jr then deadJ
-                            else
-                              let rn1 = { parent := if rn.parent == Just jr then Just jmpR else rn.parent } rn
-                                  rn2 = if rn1.rgnId == ownerR then { stmts := removeAt si rn1.stmts } rn1 else rn1
-                              in if rn2.rgnId == jmpR then { stmts := rn2.stmts ++ jrn.stmts, term := jrn.term } rn2 else rn2) fg.regions
+              let rgs' = mapMaybe (\rn =>
+                           if rn.rgnId == jr then Nothing
+                           else
+                             let rn1 = { parent := if rn.parent == Just jr then Just jmpR else rn.parent } rn
+                                 rn2 = if rn1.rgnId == ownerR then { stmts := removeAt si rn1.stmts } rn1 else rn1
+                             in Just (if rn2.rgnId == jmpR then { stmts := rn2.stmts ++ jrn.stmts, term := jrn.term } rn2 else rn2)) fg.regions
               pure (Just ({ nodes := nds', regions := rgs' } fg)))
       _ => pure Nothing)
 trySinglePredJoinST _ _ _ _ _ _ _ _ _ = pure Nothing
@@ -121,7 +120,7 @@ tryThreadKnownConJoinST : Nat -> Nat -> STTable s UOpNode -> STTable s RegionNod
                           RegionId -> Nat -> UOpId -> RegionId -> List RegionId ->
                           FnGraph -> ST s (Maybe FnGraph)
 tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR si jStmt jr jrs fg =
-  ifST (length jrs < 2) (pure Nothing) (do
+  ifST (length jrs < 2 || jr == fg.root) (pure Nothing) (do
     mJrn <- lookupST rm jr
     case mJrn of
       Nothing => pure Nothing
@@ -131,8 +130,8 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR si jStmt jr jrs fg =
             mP0 <- lookupST nm p0; mSw <- lookupST nm jrn.term
             case (mP0, mSw) of
               (Just p0Nd, Just sw) =>
-                case (p0Nd.ty, sw.op, sw.arg, sw.src) of
-                  (TSum _, OpSwitch, ArgSwitch _ _, [tagId]) => do
+                case (p0Nd.ty, sw.instr, sw.src) of
+                  (TSum _, InstSwitch arms defR, [tagId]) => do
                     mTag <- lookupST nm tagId
                     case mTag of
                       Just tagNd =>
@@ -161,9 +160,9 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR si jStmt jr jrs fg =
                                                 case kc of
                                                   Nothing => writeSTRef mOkRef False
                                                   Just (sid, cid, flds) => do
-                                                    let armR = switchArmFor sw (cast cid)
+                                                    let armR = lookupSwitchArm arms defR (cast cid)
                                                     used <- testBitST usedArms armR
-                                                    ifST used (writeSTRef mOkRef False) (do
+                                                    ifST (used || armR == fg.root) (writeSTRef mOkRef False) (do
                                                       marn <- lookupST rm armR
                                                       case marn of
                                                         Just arn =>
@@ -213,6 +212,7 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR si jStmt jr jrs fg =
                                   reparentTbl <- newSTTable rCap
                                   jmpTbl      <- newSTTable rCap
                                   deadArms    <- newSTBitSet rCap
+                                  insertST reparentTbl jr ownerR
                                   forEachST matches (\m => do
                                     insertST reparentTbl m.armR m.jmpR
                                     insertST jmpTbl m.jmpR m
@@ -224,13 +224,14 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR si jStmt jr jrs fg =
                                   nds' <- mapListST (\nd => do
                                     h' <- lookupOrST reparentTbl nd.home nd.home
                                     k  <- testBitST killBits nd.nodeId
-                                    ifST k (pure (MkUOpNode nd.nodeId 0 TUnit h' [] (InstConst CUnit))) (do
+                                    ifST k (pure (mkUnitTombstoneNode nd.nodeId h')) (do
                                       s' <- ifST hasSub (mapListST (resolveSubstST nLim repTbl) nd.src) (pure nd.src)
                                       pure ({ home := h', src := s' } nd))) fg.nodes
-                                  rgs' <- mapListST (\rn =>
-                                    ifST (rn.rgnId == jr) (pure (MkRegionNode jr Nothing RgnJoin [] [] 0)) (do
+                                  rgsVec <- newSTVec (length fg.regions)
+                                  forEachST fg.regions (\rn =>
+                                    unlessST (rn.rgnId == jr) (do
                                       da <- testBitST deadArms rn.rgnId
-                                      ifST da (pure (MkRegionNode rn.rgnId Nothing RgnSwitchArm [] [] 0)) (do
+                                      unlessST da (do
                                         p' <- case rn.parent of
                                                 Nothing => pure Nothing
                                                 Just p  => do pm <- lookupOrST reparentTbl p p; pure (Just pm)
@@ -244,7 +245,8 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR si jStmt jr jrs fg =
                                                    pure (case marn of Just arn => { stmts := rn2.stmts ++ arn.stmts, term := arn.term } rn2; Nothing => rn2)
                                         st' <- ifST (not hasSub) (pure rn3.stmts)
                                                  (filterListST (\sv => do e <- testBitST eraseBits sv; pure (not e)) rn3.stmts)
-                                        pure ({ stmts := st' } rn3)))) fg.regions
+                                        _ <- pushSTVec rgsVec ({ stmts := st' } rn3); pure ())))
+                                  rgs' <- toListSTVec rgsVec
                                   pure (Just ({ nodes := nds', regions := rgs' } fg)))))
                       Nothing => pure Nothing
                   _ => pure Nothing

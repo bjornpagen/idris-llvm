@@ -9,9 +9,9 @@ module UOp.Pass.RewritePure
 import Data.Bits
 import Data.List
 import Data.SortedMap
-import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
+import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
 import UOp.Typed
@@ -19,7 +19,12 @@ import UOp.Types
 
 %default total
 
--- Heap-read & isolated-region predicates
+-- Single-source op/node classification (strictly separating pure hash-consing,
+-- heap-read cache invalidation, and memory/call ordering)
+
+public export
+allEffects : Effects
+allEffects = MkEffects True True True True True
 
 public export
 isHeapReadOp : Op -> Bool
@@ -34,6 +39,148 @@ isIsolatedRgnKind RgnUpdateBody = True
 isIsolatedRgnKind RgnLambda     = True
 isIsolatedRgnKind RgnMemo       = True
 isIsolatedRgnKind _             = False
+
+public export
+isPureExtNode : UOpNode -> Bool
+isPureExtNode nd =
+  case nd.instr of
+    InstExtCall sid nm =>
+      maybe False (extCanHashCons . builtinExtSym) (resolveBuiltinSym sid nm)
+    _ => False
+
+||| True iff a node is pure and hash-consable (`opCanHashCons` or a closed
+||| `BuiltinSym` satisfying `extCanHashCons`).
+public export
+nodeCanHashCons : UOpNode -> Bool
+nodeCanHashCons nd = opCanHashCons nd.op || isPureExtNode nd
+
+||| True iff an external runtime symbol may write memory or refcounts (or is unknown).
+public export
+extSymWritesMemory : Nat -> String -> Bool
+extSymWritesMemory sid nm =
+  case resolveBuiltinSym sid nm of
+    Just bs => let sym = builtinExtSym bs in sym.mem == MemWrite || sym.flags.writesRc
+    Nothing => True
+
+||| Cache-flush axis: true iff executing `nd` may invalidate previously cached
+||| heap/buffer reads (`OpField`, `OpTag`, `OpArrayIndex`, `OpLoad`) or active
+||| `ConInfo` records in the enclosing region's continuation.
+|||
+||| Derived from `UOp.Op.opWritesMemory` with exact instruction-level precision:
+||| - `OpExtCall`: invalidates iff unknown symbol or `MemWrite || writesRc`.
+||| - `OpHole`: ONLY `HoleFill` mutates cell memory (`HoleRoot`/`HoleField`/`HoleTake` do not).
+||| - `OpDup`: increments RC only; never mutates payloads (kept separate from ordering/DCE).
+||| - `OpApply`, `OpBarrier`: always invalidate (unknown callee / cross-thread visibility).
+||| - Structured region-executing statements (`OpLoop`, `OpArrayBuild`, `OpRange`, `OpReduce`):
+|||   always invalidate the continuation because child bodies may store, call, or drop.
+public export
+nodeInvalidatesHeapReads : UOpNode -> Bool
+nodeInvalidatesHeapReads nd =
+  case nd.instr of
+    InstExtCall sid nm => extSymWritesMemory sid nm
+    InstHole HoleFill  => True
+    InstHole _         => False
+    InstDup            => False
+    InstApply          => True
+    InstBarrier _      => True
+    InstLoop _         => True
+    InstArrayBuild _ _ => True
+    InstRange _ _      => True
+    InstReduce _ _     => True
+    _                  => opWritesMemory nd.op
+
+||| Ordering axis: true iff `nd` imposes a memory/RC/call ordering barrier
+||| (cannot be reordered past interfering accesses or hoisted/sunk out of order).
+||| Strictly includes `OpDup` and all `OpHole` ops in addition to heap-invalidating ops.
+public export
+nodeOrdersMemory : UOpNode -> Bool
+nodeOrdersMemory nd =
+  case nd.instr of
+    InstDup    => True
+    InstHole _ => True
+    _          => nodeInvalidatesHeapReads nd
+
+public export
+0 applyInvalidatesHeapReads : (nd : UOpNode) -> nd.instr = InstApply -> nodeInvalidatesHeapReads nd = True
+applyInvalidatesHeapReads (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
+
+public export
+0 barrierInvalidatesHeapReads : (nd : UOpNode) -> (sc : MemScope) ->
+                                nd.instr = InstBarrier sc -> nodeInvalidatesHeapReads nd = True
+barrierInvalidatesHeapReads (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
+
+public export
+0 applyNeverHashCons : (nd : UOpNode) -> nd.instr = InstApply -> nodeCanHashCons nd = False
+applyNeverHashCons (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
+
+public export
+0 barrierNeverHashCons : (nd : UOpNode) -> (sc : MemScope) ->
+                         nd.instr = InstBarrier sc -> nodeCanHashCons nd = False
+barrierNeverHashCons (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
+
+public export
+0 dupOrdersWithoutCacheFlush : (nd : UOpNode) -> nd.instr = InstDup ->
+                               (nodeInvalidatesHeapReads nd = False, nodeOrdersMemory nd = True)
+dupOrdersWithoutCacheFlush (MkUOpNode _ _ _ _ _ InstDup) Refl = (Refl, Refl)
+
+-- Invariant-preserving flat graph edit helpers (no identity constructor aliases)
+
+||| Construct a constant node deriving `ty = constTy cv`, `flags = 0`, `src = []`.
+public export
+mkConstNode : UOpId -> RegionId -> ConstVal -> UOpNode
+mkConstNode nid home cv = (mkPureNode nid 0 (constTy cv) home [] (InstConst cv)).node
+
+public export
+withNodeSrc : List UOpId -> UOpNode -> UOpNode
+withNodeSrc ss (MkUOpNode nid fl ty hm _ ins) = MkUOpNode nid fl ty hm ss ins
+
+public export
+withNodeTy : Ty -> UOpNode -> UOpNode
+withNodeTy ty (MkUOpNode nid fl _ hm ss ins) = MkUOpNode nid fl ty hm ss ins
+
+public export
+withNodeTyAndSrc : Ty -> List UOpId -> UOpNode -> UOpNode
+withNodeTyAndSrc ty ss (MkUOpNode nid fl _ hm _ ins) = MkUOpNode nid fl ty hm ss ins
+
+public export
+rehomeNode : RegionId -> UOpNode -> UOpNode
+rehomeNode hm (MkUOpNode nid fl ty _ ss ins) = MkUOpNode nid fl ty hm ss ins
+
+public export
+rewriteNodeInstr : Instruction -> List UOpId -> UOpNode -> UOpNode
+rewriteNodeInstr ins ss (MkUOpNode nid fl ty hm _ _) = MkUOpNode nid fl ty hm ss ins
+
+public export
+reparentRegion : Maybe RegionId -> RegionNode -> RegionNode
+reparentRegion par (MkRegionNode rid _ knd ps ss tm) = MkRegionNode rid par knd ps ss tm
+
+public export
+withRegionParams : List UOpId -> RegionNode -> RegionNode
+withRegionParams ps (MkRegionNode rid par knd _ ss tm) = MkRegionNode rid par knd ps ss tm
+
+public export
+withRegionStmts : List UOpId -> RegionNode -> RegionNode
+withRegionStmts ss (MkRegionNode rid par knd ps _ tm) = MkRegionNode rid par knd ps ss tm
+
+public export
+withRegionStmtsTerm : List UOpId -> UOpId -> RegionNode -> RegionNode
+withRegionStmtsTerm ss tm (MkRegionNode rid par knd ps _ _) = MkRegionNode rid par knd ps ss tm
+
+public export
+withGraphNodes : List UOpNode -> FnGraph -> FnGraph
+withGraphNodes ns (MkFnGraph nm ps rt r _ rs) = MkFnGraph nm ps rt r ns rs
+
+public export
+withGraphBody : List UOpNode -> List RegionNode -> FnGraph -> FnGraph
+withGraphBody ns rs (MkFnGraph nm ps rt r _ _) = MkFnGraph nm ps rt r ns rs
+
+public export
+withGraphSig : List (Ty, OwnershipMode) -> Ty -> FnGraph -> FnGraph
+withGraphSig ps rt (MkFnGraph nm _ _ r ns rs) = MkFnGraph nm ps rt r ns rs
+
+public export
+withGraphNodesAndSig : List (Ty, OwnershipMode) -> Ty -> List UOpNode -> FnGraph -> FnGraph
+withGraphNodesAndSig ps rt ns (MkFnGraph nm _ _ r _ rs) = MkFnGraph nm ps rt r ns rs
 
 -- Optional SortedMap: EmptyMap reduces definitionally in proofs while FilledMap gives O(log N)
 
@@ -150,16 +297,6 @@ insertCseLayer e l =
   in if isHeapReadOp e.op
        then { heapCse := insertBucket k e l.heapCse } l
        else { pureCse := insertBucket k e l.pureCse } l
-
-public export
-insertCseTop : UOpNode -> ScopeStack -> ScopeStack
-insertCseTop _ [] = []
-insertCseTop e (l :: ls) = insertCseLayer e l :: ls
-
-public export
-insertConTop : ConInfo -> ScopeStack -> ScopeStack
-insertConTop _ [] = []
-insertConTop ci (l :: ls) = ({ cons := insertOptMap ci.cellId ci l.cons } l) :: ls
 
 ||| Evict every heap-reading CSE entry (`FIELD`, `TAG`, `ARRAY_INDEX`) and clear
 ||| all active `ConInfo` records across every enclosing scope layer on a memory barrier.

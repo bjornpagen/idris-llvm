@@ -16,6 +16,7 @@ module UOp.Proofs
 
 import Data.List
 import Data.List.Elem
+import Data.Maybe
 import Data.Nat
 import Decidable.Equality
 import UOp.Arena
@@ -302,30 +303,97 @@ public export
 allOpsNoDup : NoDup UOp.Op.allOps
 allOpsNoDup = distinctOpsSound UOp.Op.allOps Refl
 
--- 2. Unforgeability of Linear Capabilities (Impossible by Type & Verifier)
+-- 2. Unforgeability of Linear Capabilities & Arithmetic/Cast Soundness/Completeness
 
-||| No cast operation can ever fabricate a `TReuseTok`.
+decEqRefl : {0 a : Type} -> (dec : (x, y : a) -> Dec (x = y)) -> (x : a) -> dec x x = Yes Refl
+decEqRefl dec x with (dec x x)
+  _ | Yes Refl = Refl
+  _ | No  neq  = void (neq Refl)
+
+boolTrueRestore : (b : Bool) -> (0 ok : b = True) -> b = True
+boolTrueRestore True  _    = Refl
+boolTrueRestore False Refl impossible
+
+decideArithFloatJust : {t : Ty} -> (flt : IsArithFloat t) -> decideArithFloat t = Just flt
+decideArithFloatJust AFF16  = Refl
+decideArithFloatJust AFBF16 = Refl
+decideArithFloatJust AFF32  = Refl
+decideArithFloatJust AFF64  = Refl
+
+||| Soundness of `CastTyping` with respect to the verifier predicate `castTypesOk`.
 public export
-castNeverForgesReuseTok : CastTyping cop a TReuseTok -> Void
-castNeverForgesReuseTok (CTBitcast bc) impossible
+castTypingSound : {cop : CastOp} -> {a, b : Ty} -> CastTyping cop a b -> castTypesOk cop a b = True
+castTypingSound (CTZExt {w1} {w2} {ok}) =
+  rewrite boolTrueRestore (widthBits w1 < widthBits w2) ok in Refl
+castTypingSound (CTSExt {w1} {w2} {ok}) =
+  rewrite boolTrueRestore (widthBits w1 < widthBits w2) ok in Refl
+castTypingSound (CTTrunc {w1} {w2} {ok}) =
+  rewrite boolTrueRestore (widthBits w2 < widthBits w1) ok in Refl
+castTypingSound (CTSIToFP {flt = AFF16})  = Refl
+castTypingSound (CTSIToFP {flt = AFBF16}) = Refl
+castTypingSound (CTSIToFP {flt = AFF32})  = Refl
+castTypingSound (CTSIToFP {flt = AFF64})  = Refl
+castTypingSound (CTUIToFP {flt = AFF16})  = Refl
+castTypingSound (CTUIToFP {flt = AFBF16}) = Refl
+castTypingSound (CTUIToFP {flt = AFF32})  = Refl
+castTypingSound (CTUIToFP {flt = AFF64})  = Refl
+castTypingSound (CTFPToSI {flt = AFF16})  = Refl
+castTypingSound (CTFPToSI {flt = AFBF16}) = Refl
+castTypingSound (CTFPToSI {flt = AFF32})  = Refl
+castTypingSound (CTFPToSI {flt = AFF64})  = Refl
+castTypingSound (CTFPToUI {flt = AFF16})  = Refl
+castTypingSound (CTFPToUI {flt = AFBF16}) = Refl
+castTypingSound (CTFPToUI {flt = AFF32})  = Refl
+castTypingSound (CTFPToUI {flt = AFF64})  = Refl
+castTypingSound (CTBitcast bc) = go bc
+  where
+    go : {x, y : Ty} -> (c : CanBitcast x y) -> castTypesOk CastBitcast x y = True
+    go (BitcastIntSign {w}) = rewrite decEqRefl decEqWidth w in Refl
+    go BitcastI64F64        = Refl
+    go BitcastF64I64        = Refl
+    go BitcastI32F32        = Refl
+    go BitcastF32I32        = Refl
+    go BitcastI16F16        = Refl
+    go BitcastF16I16        = Refl
+    go BitcastI16BF16       = Refl
+    go BitcastBF16I16       = Refl
+    go BitcastI8F8E4M3      = Refl
+    go BitcastF8E4M3I8      = Refl
+    go BitcastI8F8E5M2      = Refl
+    go BitcastF8E5M2I8      = Refl
+    go BitcastI8Packed4     = Refl
+    go BitcastPacked4I8     = Refl
+    go BitcastU32Char       = Refl
+    go BitcastCharU32       = Refl
+castTypingSound CTNumWiden = Refl
+castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFF16} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF16) ok in Refl
+castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFBF16} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TBF16) ok in Refl
+castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFF32} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF32) ok in Refl
+castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFF64} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF64) ok in Refl
+castTypingSound CTNumNarrow = Refl
+castTypingSound (CTNumNarrowFloat {a} {fltA} {fltB = AFF16} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF16 < floatRank a) ok in Refl
+castTypingSound (CTNumNarrowFloat {a} {fltA} {fltB = AFBF16} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TBF16 < floatRank a) ok in Refl
+castTypingSound (CTNumNarrowFloat {a} {fltA} {fltB = AFF32} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF32 < floatRank a) ok in Refl
+castTypingSound (CTNumNarrowFloat {a} {fltA} {fltB = AFF64} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF64 < floatRank a) ok in Refl
 
-||| No cast operation can ever fabricate a `THolePtr`.
+||| Completeness of `castTypesOk`: every cast accepted by the verifier yields a
+||| canonical `CastTyping` derivation.
 public export
-castNeverForgesHolePtr : CastTyping cop a (THolePtr b) -> Void
-castNeverForgesHolePtr (CTBitcast bc) impossible
+castTypesOkComplete : (cop : CastOp) -> (a, b : Ty) -> castTypesOk cop a b = True -> CastTyping cop a b
+castTypesOkComplete cop a b prf with (decideCastTyping cop a b)
+  _ | Just ct = ct
+  _ | Nothing = absurd prf
 
-||| No cast operation can ever fabricate a heap sum cell.
-public export
-castNeverForgesSum : CastTyping cop a (TSum sid) -> Void
-castNeverForgesSum (CTBitcast bc) impossible
-
-||| No cast operation can ever fabricate a linear array handle.
-public export
-castNeverForgesLArray : CastTyping cop a (TLArray r b) -> Void
-castNeverForgesLArray (CTBitcast bc) impossible
-
-||| Verifier mirror agrees: `castTypesOk` rejects `TReuseTok` and `THolePtr`
-||| for EVERY cast op and EVERY input type in a single `Refl`!
+||| Verifier mirror agrees: `castTypesOk` rejects `TReuseTok`, `THolePtr`, `TSum`,
+||| and `TLArray` for EVERY cast op and EVERY input type in a single `Refl`!
 public export
 castTypesOkRejectsReuseTok : (cop : CastOp) -> (a : Ty) -> castTypesOk cop a TReuseTok = False
 castTypesOkRejectsReuseTok _ _ = Refl
@@ -333,6 +401,411 @@ castTypesOkRejectsReuseTok _ _ = Refl
 public export
 castTypesOkRejectsHolePtr : (cop : CastOp) -> (a, b : Ty) -> castTypesOk cop a (THolePtr b) = False
 castTypesOkRejectsHolePtr _ _ _ = Refl
+
+public export
+castTypesOkRejectsSum : (cop : CastOp) -> (a : Ty) -> (sid : Nat) -> castTypesOk cop a (TSum sid) = False
+castTypesOkRejectsSum _ _ _ = Refl
+
+public export
+castTypesOkRejectsLArray : (cop : CastOp) -> (a : Ty) -> (r : Nat) -> (b : Ty) -> castTypesOk cop a (TLArray r b) = False
+castTypesOkRejectsLArray _ _ _ _ = Refl
+
+||| No cast operation can ever fabricate a `TReuseTok`.
+public export
+castNeverForgesReuseTok : {cop : CastOp} -> {a : Ty} -> CastTyping cop a TReuseTok -> Void
+castNeverForgesReuseTok {cop} {a} ct =
+  absurd (trans (sym (castTypingSound ct)) (castTypesOkRejectsReuseTok cop a))
+
+||| No cast operation can ever fabricate a `THolePtr`.
+public export
+castNeverForgesHolePtr : {cop : CastOp} -> {a, b : Ty} -> CastTyping cop a (THolePtr b) -> Void
+castNeverForgesHolePtr {cop} {a} {b} ct =
+  absurd (trans (sym (castTypingSound ct)) (castTypesOkRejectsHolePtr cop a b))
+
+||| No cast operation can ever fabricate a heap sum cell.
+public export
+castNeverForgesSum : {cop : CastOp} -> {a : Ty} -> {sid : Nat} -> CastTyping cop a (TSum sid) -> Void
+castNeverForgesSum {cop} {a} {sid} ct =
+  absurd (trans (sym (castTypingSound ct)) (castTypesOkRejectsSum cop a sid))
+
+||| No cast operation can ever fabricate a linear array handle.
+public export
+castNeverForgesLArray : {cop : CastOp} -> {a : Ty} -> {r : Nat} -> {b : Ty} -> CastTyping cop a (TLArray r b) -> Void
+castNeverForgesLArray {cop} {a} {r} {b} ct =
+  absurd (trans (sym (castTypingSound ct)) (castTypesOkRejectsLArray cop a r b))
+
+decideUnaryIntSound : (op : AluOp) -> (ctor : {w : Width} -> {s : Signedness} -> AluUnaryTyping op (TInt w s) (TInt w s)) ->
+                      (w : Width) -> (s : Signedness) ->
+                      isJust (decideUnaryInt op ctor [TInt w s] (TInt w s)) = True
+decideUnaryIntSound _ _ w s =
+  rewrite decEqRefl decEqWidth w in rewrite decEqRefl decEqSignedness s in Refl
+
+decideUnaryFloatSound : (op : AluOp) -> (ctor : {t : Ty} -> {auto flt : IsArithFloat t} -> AluUnaryTyping op t t) ->
+                        {t : Ty} -> (flt : IsArithFloat t) ->
+                        isJust (decideUnaryFloat op ctor [t] t) = True
+decideUnaryFloatSound _ _ {t} flt =
+  rewrite decideArithFloatJust flt in rewrite decEqRefl decEqTy t in Refl
+
+decideBinIntSound : (op : AluOp) -> (ctor : {w : Width} -> {s : Signedness} -> AluBinTyping op (TInt w s) (TInt w s) (TInt w s)) ->
+                    (w : Width) -> (s : Signedness) ->
+                    isJust (decideBinInt op ctor [TInt w s, TInt w s] (TInt w s)) = True
+decideBinIntSound _ _ w s =
+  rewrite decEqRefl decEqWidth w in rewrite decEqRefl decEqSignedness s in Refl
+
+decideBinSignedIntSound : (op : AluOp) -> (sgn : Signedness) ->
+                          (ctor : {w : Width} -> AluBinTyping op (TInt w sgn) (TInt w sgn) (TInt w sgn)) ->
+                          (w : Width) ->
+                          isJust (decideBinSignedInt op sgn ctor [TInt w sgn, TInt w sgn] (TInt w sgn)) = True
+decideBinSignedIntSound _ sgn _ w =
+  rewrite decEqRefl decEqWidth w in rewrite decEqRefl decEqSignedness sgn in Refl
+
+decideDivIntSound : (op : AluOp) -> (sgn : Signedness) ->
+                    (ctor : {w : Width} -> AluDivTyping op (TInt w sgn)) ->
+                    (w : Width) ->
+                    isJust (decideDivInt op sgn ctor [TInt w sgn, TInt w sgn] (TInt w sgn)) = True
+decideDivIntSound _ sgn _ w =
+  rewrite decEqRefl decEqWidth w in rewrite decEqRefl decEqSignedness sgn in Refl
+
+decideBinFloatSound : (op : AluOp) -> (ctor : {t : Ty} -> {auto flt : IsArithFloat t} -> AluBinTyping op t t t) ->
+                      {t : Ty} -> (flt : IsArithFloat t) ->
+                      isJust (decideBinFloat op ctor [t, t] t) = True
+decideBinFloatSound _ _ {t} flt =
+  rewrite decideArithFloatJust flt in rewrite decEqRefl decEqTy t in Refl
+
+decideIntCmpSound : (op : AluOp) -> (ctor : {w : Width} -> {s : Signedness} -> AluBinTyping op (TInt w s) (TInt w s) TBool) ->
+                    (w : Width) -> (s : Signedness) ->
+                    isJust (decideIntCmp op ctor [TInt w s, TInt w s] TBool) = True
+decideIntCmpSound _ _ w s =
+  rewrite decEqRefl decEqWidth w in rewrite decEqRefl decEqSignedness s in Refl
+
+decideFloatCmpSound : (op : AluOp) -> (ctor : {t : Ty} -> {auto flt : IsArithFloat t} -> AluBinTyping op t t TBool) ->
+                      {t : Ty} -> (flt : IsArithFloat t) ->
+                      isJust (decideFloatCmp op ctor [t, t] TBool) = True
+decideFloatCmpSound _ _ {t} flt =
+  rewrite decideArithFloatJust flt in rewrite decEqRefl decEqTy t in Refl
+
+decidePrimScalarJust : {t : Ty} -> (sc : IsPrimScalar t) -> decidePrimScalar t = Just sc
+decidePrimScalarJust PSInt        = Refl
+decidePrimScalarJust PSBool       = Refl
+decidePrimScalarJust (PSFloat fl) = case fl of
+  AFF16  => Refl
+  AFBF16 => Refl
+  AFF32  => Refl
+  AFF64  => Refl
+
+decideVecZipSound : (op : AluOp) -> (ctor : {n : Nat} -> {el : Ty} -> {auto sc : IsPrimScalar el} -> AluBinTyping op (TVec n el) (TVec n el) (TVec n el)) ->
+                    (n : Nat) -> {el : Ty} -> (sc : IsPrimScalar el) ->
+                    isJust (decideVecZip op ctor [TVec n el, TVec n el] (TVec n el)) = True
+decideVecZipSound _ _ n {el} sc =
+  rewrite decidePrimScalarJust sc in
+  rewrite decEqRefl decEq n in
+  rewrite decEqRefl decEqTy el in Refl
+
+||| Soundness of `AluTyping` with respect to `aluTypesOk`.
+public export
+aluTypingSound : {op : AluOp} -> {args : List Ty} -> {res : Ty} ->
+                 AluTyping op args res -> aluTypesOk op args res = True
+aluTypingSound (ATUnary (AUTNeg {w} {s}))      = decideUnaryIntSound   AluNeg    AUTNeg    w s
+aluTypingSound (ATUnary (AUTBitNot {w} {s}))   = decideUnaryIntSound   AluBitNot AUTBitNot w s
+aluTypingSound (ATUnary AUTNot)                = Refl
+aluTypingSound (ATUnary (AUTFNeg {flt}))       = decideUnaryFloatSound AluFNeg   AUTFNeg   flt
+aluTypingSound (ATUnary (AUTSqrt {flt}))       = decideUnaryFloatSound AluSqrt   AUTSqrt   flt
+aluTypingSound (ATUnary (AUTSin {flt}))        = decideUnaryFloatSound AluSin    AUTSin    flt
+aluTypingSound (ATUnary (AUTCos {flt}))        = decideUnaryFloatSound AluCos    AUTCos    flt
+aluTypingSound (ATUnary (AUTTan {flt}))        = decideUnaryFloatSound AluTan    AUTTan    flt
+aluTypingSound (ATUnary (AUTASin {flt}))       = decideUnaryFloatSound AluASin   AUTASin   flt
+aluTypingSound (ATUnary (AUTACos {flt}))       = decideUnaryFloatSound AluACos   AUTACos   flt
+aluTypingSound (ATUnary (AUTATan {flt}))       = decideUnaryFloatSound AluATan   AUTATan   flt
+aluTypingSound (ATUnary (AUTExp {flt}))        = decideUnaryFloatSound AluExp    AUTExp    flt
+aluTypingSound (ATUnary (AUTLog {flt}))        = decideUnaryFloatSound AluLog    AUTLog    flt
+aluTypingSound (ATUnary (AUTFloor {flt}))      = decideUnaryFloatSound AluFloor  AUTFloor  flt
+aluTypingSound (ATUnary (AUTCeil {flt}))       = decideUnaryFloatSound AluCeil   AUTCeil   flt
+aluTypingSound (ATUnary (AUTRecip {flt}))      = decideUnaryFloatSound AluRecip  AUTRecip  flt
+aluTypingSound (ATUnary (AUTPopcnt {w} {s}))   = decideUnaryIntSound   AluPopcnt AUTPopcnt w s
+aluTypingSound (ATUnary (AUTClz {w} {s}))      = decideUnaryIntSound   AluClz    AUTClz    w s
+aluTypingSound (ATUnary (AUTCtz {w} {s}))      = decideUnaryIntSound   AluCtz    AUTCtz    w s
+aluTypingSound (ATUnary (AUTBswap {w} {s}))    = decideUnaryIntSound   AluBswap  AUTBswap  w s
+aluTypingSound (ATUnary (AUTExp2 {flt}))       = decideUnaryFloatSound AluExp2   AUTExp2   flt
+aluTypingSound (ATUnary (AUTLog2 {flt}))       = decideUnaryFloatSound AluLog2   AUTLog2   flt
+aluTypingSound (ATUnary (AUTRsqrt {flt}))      = decideUnaryFloatSound AluRsqrt  AUTRsqrt  flt
+aluTypingSound (ATUnary (AUTSplat {n} {el} {pos} {sc})) =
+  rewrite boolTrueRestore (n > 0) pos in
+  rewrite decidePrimScalarJust sc in
+  rewrite decEqRefl decEqTy el in Refl
+aluTypingSound (ATBin (ABTAdd {w} {s}))        = decideBinIntSound       AluAdd    ABTAdd    w s
+aluTypingSound (ATBin (ABTSub {w} {s}))        = decideBinIntSound       AluSub    ABTSub    w s
+aluTypingSound (ATBin (ABTMul {w} {s}))        = decideBinIntSound       AluMul    ABTMul    w s
+aluTypingSound (ATBin (ABTAnd {w} {s}))        = decideBinIntSound       AluAnd    ABTAnd    w s
+aluTypingSound (ATBin (ABTOr {w} {s}))         = decideBinIntSound       AluOr     ABTOr     w s
+aluTypingSound (ATBin (ABTXor {w} {s}))        = decideBinIntSound       AluXor    ABTXor    w s
+aluTypingSound (ATBin (ABTShlS {w}))           = decideBinSignedIntSound AluShlS   Signed   ABTShlS w
+aluTypingSound (ATBin (ABTShlU {w}))           = decideBinSignedIntSound AluShlU   Unsigned ABTShlU w
+aluTypingSound (ATBin (ABTShrS {w}))           = decideBinSignedIntSound AluShrS   Signed   ABTShrS w
+aluTypingSound (ATBin (ABTShrU {w}))           = decideBinSignedIntSound AluShrU   Unsigned ABTShrU w
+aluTypingSound (ATBin (ABTMin {w} {s}))        = decideBinIntSound       AluMin    ABTMin    w s
+aluTypingSound (ATBin (ABTMinFloat {flt = AFF16}))  = Refl
+aluTypingSound (ATBin (ABTMinFloat {flt = AFBF16})) = Refl
+aluTypingSound (ATBin (ABTMinFloat {flt = AFF32}))  = Refl
+aluTypingSound (ATBin (ABTMinFloat {flt = AFF64}))  = Refl
+aluTypingSound (ATBin (ABTMax {w} {s}))        = decideBinIntSound       AluMax    ABTMax    w s
+aluTypingSound (ATBin (ABTMaxFloat {flt = AFF16}))  = Refl
+aluTypingSound (ATBin (ABTMaxFloat {flt = AFBF16})) = Refl
+aluTypingSound (ATBin (ABTMaxFloat {flt = AFF32}))  = Refl
+aluTypingSound (ATBin (ABTMaxFloat {flt = AFF64}))  = Refl
+aluTypingSound (ATBin (ABTRotl {w} {s}))       = decideBinIntSound       AluRotl   ABTRotl   w s
+aluTypingSound (ATBin (ABTMulHi {w} {s}))      = decideBinIntSound       AluMulHi  ABTMulHi  w s
+aluTypingSound (ATBin (ABTFAdd {flt}))         = decideBinFloatSound     AluFAdd   ABTFAdd   flt
+aluTypingSound (ATBin (ABTFSub {flt}))         = decideBinFloatSound     AluFSub   ABTFSub   flt
+aluTypingSound (ATBin (ABTFMul {flt}))         = decideBinFloatSound     AluFMul   ABTFMul   flt
+aluTypingSound (ATBin (ABTFDiv {flt}))         = decideBinFloatSound     AluFDiv   ABTFDiv   flt
+aluTypingSound (ATBin (ABTFPow {flt}))         = decideBinFloatSound     AluFPow   ABTFPow   flt
+aluTypingSound (ATBin (ABTEqInt {w} {s}))      = decideIntCmpSound       AluEq     ABTEqInt  w s
+aluTypingSound (ATBin ABTEqBool)               = Refl
+aluTypingSound (ATBin ABTEqChar)               = Refl
+aluTypingSound (ATBin (ABTNeInt {w} {s}))      = decideIntCmpSound       AluNe     ABTNeInt  w s
+aluTypingSound (ATBin ABTNeBool)               = Refl
+aluTypingSound (ATBin ABTNeChar)               = Refl
+aluTypingSound (ATBin (ABTSLt {w} {s}))        = decideIntCmpSound       AluSLt    ABTSLt    w s
+aluTypingSound (ATBin (ABTSLe {w} {s}))        = decideIntCmpSound       AluSLe    ABTSLe    w s
+aluTypingSound (ATBin (ABTULt {w} {s}))        = decideIntCmpSound       AluULt    ABTULt    w s
+aluTypingSound (ATBin (ABTULe {w} {s}))        = decideIntCmpSound       AluULe    ABTULe    w s
+aluTypingSound (ATBin (ABTFEq {flt}))          = decideFloatCmpSound     AluFEq    ABTFEq    flt
+aluTypingSound (ATBin (ABTFNe {flt}))          = decideFloatCmpSound     AluFNe    ABTFNe    flt
+aluTypingSound (ATBin (ABTFLt {flt}))          = decideFloatCmpSound     AluFLt    ABTFLt    flt
+aluTypingSound (ATBin (ABTFLe {flt}))          = decideFloatCmpSound     AluFLe    ABTFLe    flt
+aluTypingSound (ATBin (ABTLut4 {wIdx} {wTbl} {wDst} {okIdx} {okDst})) =
+  rewrite boolTrueRestore (widthBits wIdx <= widthBits wTbl) okIdx in
+  rewrite boolTrueRestore (widthBits wDst <= widthBits wTbl) okDst in Refl
+aluTypingSound (ATBin (ABTExtract {el} {sc})) =
+  rewrite decidePrimScalarJust sc in rewrite decEqRefl decEqTy el in Refl
+aluTypingSound (ATBin (ABTZipLo {n} {sc})) = decideVecZipSound AluZipLo ABTZipLo n sc
+aluTypingSound (ATBin (ABTZipHi {n} {sc})) = decideVecZipSound AluZipHi ABTZipHi n sc
+aluTypingSound (ATDiv (ADTUDiv {w}))      = decideDivIntSound AluUDiv      Unsigned ADTUDiv      w
+aluTypingSound (ATDiv (ADTURem {w}))      = decideDivIntSound AluURem      Unsigned ADTURem      w
+aluTypingSound (ATDiv (ADTEuclidDiv {w})) = decideDivIntSound AluEuclidDiv Signed   ADTEuclidDiv w
+aluTypingSound (ATDiv (ADTEuclidMod {w})) = decideDivIntSound AluEuclidMod Signed   ADTEuclidMod w
+aluTypingSound (ATTernary (ATTFma {t} {flt})) =
+  rewrite decideArithFloatJust flt in rewrite decEqRefl decEqTy t in Refl
+aluTypingSound (ATTernary (ATTLop3 {w} {s})) =
+  rewrite decEqRefl decEqWidth w in rewrite decEqRefl decEqSignedness s in Refl
+aluTypingSound (ATTernary (ATTPrmt {s})) =
+  rewrite decEqRefl decEqSignedness s in Refl
+aluTypingSound (ATTernary (ATTInsert {n} {el} {sc})) =
+  rewrite decidePrimScalarJust sc in rewrite decEqRefl decEq n in rewrite decEqRefl decEqTy el in Refl
+
+||| Completeness of `aluTypesOk`: every ALU op accepted by the verifier yields
+||| a canonical `AluTyping` derivation.
+public export
+aluTypesOkComplete : (op : AluOp) -> (args : List Ty) -> (res : Ty) ->
+                     aluTypesOk op args res = True -> AluTyping op args res
+aluTypesOkComplete op args res prf with (decideAluTyping op args res)
+  _ | Just at = at
+  _ | Nothing = absurd prf
+
+||| Universal ALU result classification: every well-typed `OpAlu` produces
+||| either a primitive numeric/bool scalar (`IsPrimScalar`) or a 1-level vector
+||| of primitive scalars — NEVER a linear capability (`TReuseTok`, `THolePtr`),
+||| heap object (`TSum`, `TLArray`), or nested `TVec`.
+public export
+aluResultIsPrimOrVec : {op : AluOp} -> {args : List Ty} -> {res : Ty} ->
+                       AluTyping op args res ->
+                       Either (IsPrimScalar res) (n : Nat ** el : Ty ** (IsPrimScalar el, res = TVec n el))
+aluResultIsPrimOrVec (ATUnary u)   = unaryRes u
+  where
+    unaryRes : {o : AluOp} -> {a, r : Ty} -> AluUnaryTyping o a r ->
+               Either (IsPrimScalar r) (n : Nat ** el : Ty ** (IsPrimScalar el, r = TVec n el))
+    unaryRes AUTNeg              = Left PSInt
+    unaryRes AUTBitNot           = Left PSInt
+    unaryRes AUTNot              = Left PSBool
+    unaryRes (AUTFNeg {flt})     = Left (PSFloat flt)
+    unaryRes (AUTSqrt {flt})     = Left (PSFloat flt)
+    unaryRes (AUTSin {flt})      = Left (PSFloat flt)
+    unaryRes (AUTCos {flt})      = Left (PSFloat flt)
+    unaryRes (AUTTan {flt})      = Left (PSFloat flt)
+    unaryRes (AUTASin {flt})     = Left (PSFloat flt)
+    unaryRes (AUTACos {flt})     = Left (PSFloat flt)
+    unaryRes (AUTATan {flt})     = Left (PSFloat flt)
+    unaryRes (AUTExp {flt})      = Left (PSFloat flt)
+    unaryRes (AUTLog {flt})      = Left (PSFloat flt)
+    unaryRes (AUTFloor {flt})    = Left (PSFloat flt)
+    unaryRes (AUTCeil {flt})     = Left (PSFloat flt)
+    unaryRes (AUTRecip {flt})    = Left (PSFloat flt)
+    unaryRes AUTPopcnt           = Left PSInt
+    unaryRes AUTClz              = Left PSInt
+    unaryRes AUTCtz              = Left PSInt
+    unaryRes AUTBswap            = Left PSInt
+    unaryRes (AUTExp2 {flt})     = Left (PSFloat flt)
+    unaryRes (AUTLog2 {flt})     = Left (PSFloat flt)
+    unaryRes (AUTRsqrt {flt})    = Left (PSFloat flt)
+    unaryRes (AUTSplat {n} {el} {sc}) = Right (n ** el ** (sc, Refl))
+aluResultIsPrimOrVec (ATBin b)     = binRes b
+  where
+    binRes : {o : AluOp} -> {a, c, r : Ty} -> AluBinTyping o a c r ->
+             Either (IsPrimScalar r) (n : Nat ** el : Ty ** (IsPrimScalar el, r = TVec n el))
+    binRes ABTAdd                  = Left PSInt
+    binRes ABTSub                  = Left PSInt
+    binRes ABTMul                  = Left PSInt
+    binRes ABTAnd                  = Left PSInt
+    binRes ABTOr                   = Left PSInt
+    binRes ABTXor                  = Left PSInt
+    binRes ABTShlS                 = Left PSInt
+    binRes ABTShlU                 = Left PSInt
+    binRes ABTShrS                 = Left PSInt
+    binRes ABTShrU                 = Left PSInt
+    binRes ABTMin                  = Left PSInt
+    binRes (ABTMinFloat {flt})     = Left (PSFloat flt)
+    binRes ABTMax                  = Left PSInt
+    binRes (ABTMaxFloat {flt})     = Left (PSFloat flt)
+    binRes ABTRotl                 = Left PSInt
+    binRes ABTMulHi                = Left PSInt
+    binRes (ABTFAdd {flt})         = Left (PSFloat flt)
+    binRes (ABTFSub {flt})         = Left (PSFloat flt)
+    binRes (ABTFMul {flt})         = Left (PSFloat flt)
+    binRes (ABTFDiv {flt})         = Left (PSFloat flt)
+    binRes (ABTFPow {flt})         = Left (PSFloat flt)
+    binRes ABTEqInt                = Left PSBool
+    binRes ABTEqBool               = Left PSBool
+    binRes ABTEqChar               = Left PSBool
+    binRes ABTNeInt                = Left PSBool
+    binRes ABTNeBool               = Left PSBool
+    binRes ABTNeChar               = Left PSBool
+    binRes ABTSLt                  = Left PSBool
+    binRes ABTSLe                  = Left PSBool
+    binRes ABTULt                  = Left PSBool
+    binRes ABTULe                  = Left PSBool
+    binRes ABTFEq                  = Left PSBool
+    binRes ABTFNe                  = Left PSBool
+    binRes ABTFLt                  = Left PSBool
+    binRes ABTFLe                  = Left PSBool
+    binRes ABTLut4                 = Left PSInt
+    binRes (ABTExtract {sc})       = Left sc
+    binRes (ABTZipLo {n} {el} {sc}) = Right (n ** el ** (sc, Refl))
+    binRes (ABTZipHi {n} {el} {sc}) = Right (n ** el ** (sc, Refl))
+aluResultIsPrimOrVec (ATDiv d)     = divRes d
+  where
+    divRes : {o : AluOp} -> {a : Ty} -> AluDivTyping o a ->
+             Either (IsPrimScalar a) (n : Nat ** el : Ty ** (IsPrimScalar el, a = TVec n el))
+    divRes ADTUDiv      = Left PSInt
+    divRes ADTURem      = Left PSInt
+    divRes ADTEuclidDiv = Left PSInt
+    divRes ADTEuclidMod = Left PSInt
+aluResultIsPrimOrVec (ATTernary t) = ternRes t
+  where
+    ternRes : {o : AluOp} -> {a, b, c, r : Ty} -> AluTernaryTyping o a b c r ->
+              Either (IsPrimScalar r) (n : Nat ** el : Ty ** (IsPrimScalar el, r = TVec n el))
+    ternRes (ATTFma {flt})           = Left (PSFloat flt)
+    ternRes ATTLop3                  = Left PSInt
+    ternRes ATTPrmt                  = Left PSInt
+    ternRes (ATTInsert {n} {el} {sc}) = Right (n ** el ** (sc, Refl))
+
+primScalarNotReuseTok : IsPrimScalar TReuseTok -> Void
+primScalarNotReuseTok (PSFloat f) = case f of {}
+
+primScalarNotHolePtr : IsPrimScalar (THolePtr b) -> Void
+primScalarNotHolePtr (PSFloat f) = case f of {}
+
+primScalarNotVec : IsPrimScalar (TVec n el) -> Void
+primScalarNotVec (PSFloat f) = case f of {}
+
+||| No ALU operation (including `AluLut4`, `AluExtract`, `AluSplat`, and float ops)
+||| can ever fabricate a linear `TReuseTok`.
+public export
+aluNeverForgesReuseTok : {op : AluOp} -> {args : List Ty} -> AluTyping op args TReuseTok -> Void
+aluNeverForgesReuseTok at = case aluResultIsPrimOrVec at of
+  Left sc                 => primScalarNotReuseTok sc
+  Right (_ ** _ ** (_, eq)) => case eq of Refl impossible
+
+||| No ALU operation can ever fabricate a linear TRMC `THolePtr`.
+public export
+aluNeverForgesHolePtr : {op : AluOp} -> {args : List Ty} -> {b : Ty} -> AluTyping op args (THolePtr b) -> Void
+aluNeverForgesHolePtr at = case aluResultIsPrimOrVec at of
+  Left sc                 => primScalarNotHolePtr sc
+  Right (_ ** _ ** (_, eq)) => case eq of Refl impossible
+
+||| No ALU operation can ever construct a vector of linear capabilities or nested vectors.
+public export
+aluNeverBuildsCapVec : {op : AluOp} -> {args : List Ty} -> {n : Nat} ->
+                       AluTyping op args (TVec n TReuseTok) -> Void
+aluNeverBuildsCapVec at = case aluResultIsPrimOrVec at of
+  Left sc => primScalarNotVec sc
+  Right (_ ** _ ** (sc, eq)) => case eq of Refl => primScalarNotReuseTok sc
+
+public export
+aluNeverBuildsNestedVec : {op : AluOp} -> {args : List Ty} -> {n, m : Nat} -> {el : Ty} ->
+                          AluTyping op args (TVec n (TVec m el)) -> Void
+aluNeverBuildsNestedVec at = case aluResultIsPrimOrVec at of
+  Left sc => primScalarNotVec sc
+  Right (_ ** _ ** (sc, eq)) => case eq of Refl => primScalarNotVec sc
+
+||| Verifier mirror: `aluTypesOk` rejects `TReuseTok` and `THolePtr` universally.
+public export
+aluTypesOkRejectsReuseTok : (op : AluOp) -> (args : List Ty) -> aluTypesOk op args TReuseTok = False
+aluTypesOkRejectsReuseTok op args with (aluTypesOk op args TReuseTok) proof eq
+  _ | False = Refl
+  _ | True  = void (aluNeverForgesReuseTok (aluTypesOkComplete op args TReuseTok eq))
+
+public export
+aluTypesOkRejectsHolePtr : (op : AluOp) -> (args : List Ty) -> (b : Ty) -> aluTypesOk op args (THolePtr b) = False
+aluTypesOkRejectsHolePtr op args b with (aluTypesOk op args (THolePtr b)) proof eq
+  _ | False = Refl
+  _ | True  = void (aluNeverForgesHolePtr (aluTypesOkComplete op args (THolePtr b) eq))
+
+public export
+lut4AndSplatSafety :
+  (aluTypesOk AluLut4  [TInt W64 Signed, TInt W64 Signed] TReuseTok = False,
+   aluTypesOk AluLut4  [TInt W64 Signed, TInt W32 Unsigned] (TInt W32 Unsigned) = False,
+   aluTypesOk AluLut4  [TInt W8 Unsigned, TInt W64 Unsigned] (TInt W8 Unsigned) = True,
+   aluTypesOk AluSplat [TReuseTok] (TVec 4 TReuseTok) = False,
+   aluTypesOk AluSplat [TVec 4 TF32] (TVec 4 (TVec 4 TF32)) = False,
+   aluTypesOk AluSplat [TF32] (TVec 4 TF32) = True)
+lut4AndSplatSafety = (Refl, Refl, Refl, Refl, Refl, Refl)
+
+||| Packed FP8 formats (`TF8E4M3`, `TF8E5M2`) are storage types, not scalar
+||| arithmetic floats: scalar float ALU and non-bitcast float casts reject them,
+||| while 8-bit `CastBitcast` and arithmetic floats (`TF16`/`TBF16`/`TF32`/`TF64`)
+||| match LLVM lowering exactly.
+public export
+fp8NotArithFloat : (isArithFloatTy TF8E4M3 = False, isArithFloatTy TF8E5M2 = False)
+fp8NotArithFloat = (Refl, Refl)
+
+public export
+fp8ArithCastRejected :
+  (castTypesOk CastNumWiden  TF8E4M3 TF32 = False,
+   castTypesOk CastNumNarrow TF32 TF8E4M3 = False,
+   castTypesOk CastSIToFP (TInt W32 Signed) TF8E4M3 = False,
+   castTypesOk CastFPToSI TF8E5M2 (TInt W32 Signed) = False)
+fp8ArithCastRejected = (Refl, Refl, Refl, Refl)
+
+public export
+fp8BitcastAllowed :
+  (castTypesOk CastBitcast (TInt W8 Unsigned) TF8E4M3 = True,
+   castTypesOk CastBitcast TF8E4M3 (TInt W8 Unsigned) = True,
+   castTypesOk CastBitcast (TInt W8 Unsigned) TF8E5M2 = True,
+   castTypesOk CastBitcast TF8E5M2 (TInt W8 Unsigned) = True)
+fp8BitcastAllowed = (Refl, Refl, Refl, Refl)
+
+public export
+fp8AluRejected :
+  (aluTypesOk AluFAdd [TF8E4M3, TF8E4M3] TF8E4M3 = False,
+   aluTypesOk AluFNeg [TF8E5M2] TF8E5M2 = False)
+fp8AluRejected = (Refl, Refl)
+
+public export
+f16Bf16ConversionRejected :
+  (castTypesOk CastNumWiden  TF16  TBF16 = False,
+   castTypesOk CastNumNarrow TF16  TBF16 = False,
+   castTypesOk CastNumWiden  TBF16 TF16  = False,
+   castTypesOk CastNumNarrow TBF16 TF16  = False)
+f16Bf16ConversionRejected = (Refl, Refl, Refl, Refl)
+
+public export
+arithFloatWidenNarrowAllowed :
+  (castTypesOk CastNumWiden  TF16  TF32  = True,
+   castTypesOk CastNumWiden  TBF16 TF32  = True,
+   castTypesOk CastNumWiden  TF32  TF64  = True,
+   castTypesOk CastNumNarrow TF64  TF16  = True,
+   castTypesOk CastNumNarrow TF64  TBF16 = True)
+arithFloatWidenNarrowAllowed = (Refl, Refl, Refl, Refl, Refl)
 
 -- 3. Scoped Hash-Consing & Pure Operational Semantics Soundness
 
@@ -412,6 +885,111 @@ public export
 storeNeverConsed : opCanHashCons OpStore = False
 storeNeverConsed = Refl
 
+||| Every `RolePure` op never invalidates cached heap reads.
+public export
+pureOpsNeverInvalidateHeapReads : (o : Op) -> opRole o = RolePure -> opInvalidatesHeapReads o = False
+pureOpsNeverInvalidateHeapReads OpConst       Refl = Refl
+pureOpsNeverInvalidateHeapReads OpAlu         Refl = Refl
+pureOpsNeverInvalidateHeapReads OpCast        Refl = Refl
+pureOpsNeverInvalidateHeapReads OpWhere       Refl = Refl
+pureOpsNeverInvalidateHeapReads OpField       Refl = Refl
+pureOpsNeverInvalidateHeapReads OpTag         Refl = Refl
+pureOpsNeverInvalidateHeapReads OpArrayIndex  Refl = Refl
+pureOpsNeverInvalidateHeapReads OpArrayView   Refl = Refl
+pureOpsNeverInvalidateHeapReads OpParam       Refl impossible
+pureOpsNeverInvalidateHeapReads OpJoin        Refl impossible
+pureOpsNeverInvalidateHeapReads OpLoop        Refl impossible
+pureOpsNeverInvalidateHeapReads OpJump        Refl impossible
+pureOpsNeverInvalidateHeapReads OpSwitch      Refl impossible
+pureOpsNeverInvalidateHeapReads OpReturn      Refl impossible
+pureOpsNeverInvalidateHeapReads OpCall        Refl impossible
+pureOpsNeverInvalidateHeapReads OpTailCall    Refl impossible
+pureOpsNeverInvalidateHeapReads OpGuard       Refl impossible
+pureOpsNeverInvalidateHeapReads OpCrash       Refl impossible
+pureOpsNeverInvalidateHeapReads OpUnreachable Refl impossible
+pureOpsNeverInvalidateHeapReads OpWait        Refl impossible
+pureOpsNeverInvalidateHeapReads OpCon         Refl impossible
+pureOpsNeverInvalidateHeapReads OpLambda      Refl impossible
+pureOpsNeverInvalidateHeapReads OpApply       Refl impossible
+pureOpsNeverInvalidateHeapReads OpMemoDelay   Refl impossible
+pureOpsNeverInvalidateHeapReads OpMemoForce   Refl impossible
+pureOpsNeverInvalidateHeapReads OpArrayBuild  Refl impossible
+pureOpsNeverInvalidateHeapReads OpRange       Refl impossible
+pureOpsNeverInvalidateHeapReads OpReduce      Refl impossible
+pureOpsNeverInvalidateHeapReads OpBarrier     Refl impossible
+pureOpsNeverInvalidateHeapReads OpAlloc       Refl impossible
+pureOpsNeverInvalidateHeapReads OpLoad        Refl impossible
+pureOpsNeverInvalidateHeapReads OpStore       Refl impossible
+pureOpsNeverInvalidateHeapReads OpExchange    Refl impossible
+pureOpsNeverInvalidateHeapReads OpMma         Refl impossible
+pureOpsNeverInvalidateHeapReads OpArrayUpdate Refl impossible
+pureOpsNeverInvalidateHeapReads OpShuffle     Refl impossible
+pureOpsNeverInvalidateHeapReads OpAsyncCopy   Refl impossible
+pureOpsNeverInvalidateHeapReads OpDup         Refl impossible
+pureOpsNeverInvalidateHeapReads OpDrop        Refl impossible
+pureOpsNeverInvalidateHeapReads OpIsUnique    Refl impossible
+pureOpsNeverInvalidateHeapReads OpReset       Refl impossible
+pureOpsNeverInvalidateHeapReads OpReuse       Refl impossible
+pureOpsNeverInvalidateHeapReads OpHole        Refl impossible
+pureOpsNeverInvalidateHeapReads OpFrameOp     Refl impossible
+pureOpsNeverInvalidateHeapReads OpExtCall     Refl impossible
+
+||| Indirect closure invocation (`OpApply`) and memory barriers (`OpBarrier`)
+||| both invalidate cached heap reads under the single invalidation law.
+public export
+applyInvalidatesHeapReads : opInvalidatesHeapReads OpApply = True
+applyInvalidatesHeapReads = Refl
+
+public export
+barrierInvalidatesHeapReads : opInvalidatesHeapReads OpBarrier = True
+barrierInvalidatesHeapReads = Refl
+
+public export
+holeInvalidationExact : (i : Nat) ->
+  (instInvalidatesHeapReads (InstHole HoleRoot)      = False,
+   instInvalidatesHeapReads (InstHole (HoleField i)) = False,
+   instInvalidatesHeapReads (InstHole HoleTake)      = False,
+   instInvalidatesHeapReads (InstHole HoleFill)      = True)
+holeInvalidationExact _ = (Refl, Refl, Refl, Refl)
+
+||| Structured region-executing statements invalidate cached heap reads identically
+||| to `UOp.Pass.RewritePure.nodeInvalidatesHeapReads`.
+public export
+structuredRegionsInvalidateHeapReads : (r : RegionId) ->
+  (instInvalidatesHeapReads (InstLoop r)           = True,
+   instInvalidatesHeapReads (InstArrayBuild 1 r)   = True,
+   instInvalidatesHeapReads (InstRange AxisLoop r) = True,
+   instInvalidatesHeapReads (InstReduce AcAdd r)   = True)
+structuredRegionsInvalidateHeapReads _ = (Refl, Refl, Refl, Refl)
+
+||| Strict builtin resolution never hijacks an unknown non-empty symbol name onto
+||| a pure builtin ID; unknown/mismatched `InstExtCall` conservatively invalidates.
+public export
+resolveBuiltinSymRejectsHijack :
+  (resolveBuiltinSym 6 "rust_mutate_heap" = Nothing,
+   instInvalidatesHeapReads (InstExtCall 6 "rust_mutate_heap") = True)
+resolveBuiltinSymRejectsHijack = (Refl, Refl)
+
+||| Entering an isolated region clears all outer hash-cons scopes, preventing
+||| pure nodes inside `RgnLambda`/`RgnMemo`/`RgnUpdateBody` from referencing
+||| outer `UOpId`s (`ErrIsolationBreach`).
+public export
+isolatedRegionClearsOuterScopes : (k : PureKey) -> (st : BuildState) ->
+                                  lookupScope k (enterIsolatedRegionState st).scopes = Nothing
+isolatedRegionClearsOuterScopes _ (MkBuildState _ _ _ _ _) = Refl
+
+||| Guard-context soundness: no non-guard binder extension (`shiftGuards`) can
+||| ever fabricate a guard on index 0 (`Here`), and isolated regions (`gctx = []`)
+||| admit zero unguarded divisions.
+public export
+shiftGuardsNeverContainsZero : (g : GuardKind) -> (gs : GuardCtx) -> Not (Elem (g, 0) (shiftGuards gs))
+shiftGuardsNeverContainsZero _ []               _         impossible
+shiftGuardsNeverContainsZero g ((_, _) :: rest) (There e) = shiftGuardsNeverContainsZero g rest e
+
+public export
+unguardedDivImpossible : (v : Var ctx a) -> Not (Elem (GuardNonZero, varIdx v) [])
+unguardedDivImpossible _ _ impossible
+
 public export
 extHashConsSound : (s : ExtSym) -> extCanHashCons s = True ->
                    (s.effects = UOp.Effects.pureEff, s.mem = MemNone, s.allocates = False,
@@ -441,6 +1019,13 @@ extHashConsSound (MkExtSym _ _ _ _ eff mem alloc (MkExtFlags isFk _ _ wRc _ _ _)
     memEqNone MemRead       p = absurd p
     memEqNone MemArgMemRead p = absurd p
     memEqNone MemWrite      p = absurd p
+
+||| Any hash-consable `ExtSym` never invalidates cached heap reads.
+public export
+extHashConsNeverInvalidates : (s : ExtSym) -> extCanHashCons s = True -> extSymInvalidatesHeapReads s = False
+extHashConsNeverInvalidates s prf =
+  let (_, pMem, _, pWRc, _) = extHashConsSound s prf
+  in rewrite pMem in rewrite pWRc in Refl
 
 public export
 paramKeyDisjointRegions : (r1, r2 : RegionId) -> (s1, s2 : Nat) ->
@@ -521,6 +1106,30 @@ evictHeapReadsKeepsMemoryFreeKey : (k : PureKey) -> isHeapReadKey k = False ->
                                    insertScope k u (pushScope (evictHeapReads st))
 evictHeapReadsKeepsMemoryFreeKey k hk u st = rewrite hk in Refl
 
+||| Any instruction satisfying `instInvalidatesHeapReads ins = True` clears every
+||| cached heap-reading key via `applyInvalidation`.
+public export
+applyInvalidationClearsHeapKeys : (ins : Instruction) -> instInvalidatesHeapReads ins = True ->
+                                  (k : PureKey) -> isHeapReadKey k = True -> (st : BuildState) ->
+                                  lookupScope k (applyInvalidation ins st).scopes = Nothing
+applyInvalidationClearsHeapKeys ins hInv k hk (MkBuildState nn nr ns rs sc) =
+  rewrite hInv in evictHeapReadsClearsHeapKeys k hk sc
+
+public export
+barrierEvictsHeapReads : (sc : MemScope) -> (k : PureKey) -> isHeapReadKey k = True -> (st : BuildState) ->
+                         lookupScope k (applyInvalidation (InstBarrier sc) st).scopes = Nothing
+barrierEvictsHeapReads sc = applyInvalidationClearsHeapKeys (InstBarrier sc) Refl
+
+public export
+applyEvictsHeapReads : (k : PureKey) -> isHeapReadKey k = True -> (st : BuildState) ->
+                       lookupScope k (applyInvalidation InstApply st).scopes = Nothing
+applyEvictsHeapReads = applyInvalidationClearsHeapKeys InstApply Refl
+
+public export
+holeFillEvictsHeapReads : (k : PureKey) -> isHeapReadKey k = True -> (st : BuildState) ->
+                          lookupScope k (applyInvalidation (InstHole HoleFill) st).scopes = Nothing
+holeFillEvictsHeapReads = applyInvalidationClearsHeapKeys (InstHole HoleFill) Refl
+
 ||| Semantic soundness of `where(true, t, f) = t` on `evalPureTyped`.
 public export
 whereTrueSound : (env : Env ctx Val) -> (h : Heap) ->
@@ -541,13 +1150,13 @@ whereFalseSound env h vc vt vf eq = rewrite eq in Refl
 ||| discarding an unused pure binding that succeeds yields the identical outcome & heap.
 public export
 dcePureReturnSound :
-  {0 tenv : TypeEnv} -> {0 sigs : List FnSig} -> {ph : Phase} ->
-  {joins, loops : List (List Ty)} -> {ctx : List Ty} -> {t, retT : Ty} ->
+  {0 tenv : TypeEnv} -> {0 sigs : List FnSig} -> {0 cenv : ClosEnv} -> {ph : Phase} ->
+  {joins, loops : List (List Ty)} -> {ctx : List Ty} -> {0 gctx : GuardCtx} -> {t, retT : Ty} ->
   (fuel : Nat) ->
-  (jEnv : JoinEnv tenv sigs ph joins retT) ->
-  (lEnv : LoopEnv tenv sigs ph loops retT) ->
+  (jEnv : JoinEnv tenv sigs cenv ph joins retT) ->
+  (lEnv : LoopEnv tenv sigs cenv ph loops retT) ->
   (vEnv : Env ctx Val) -> (h : Heap) ->
-  (e : PureExpr tenv ctx t) -> (v : Var ctx retT) -> (val : Val) ->
+  (e : PureExpr tenv ctx gctx t) -> (v : Var ctx retT) -> (val : Val) ->
   evalPureTyped e vEnv h = Right val ->
   evalRegionTyped (S (S fuel)) jEnv lEnv vEnv (SPure e (TReturn (There v))) h =
   evalRegionTyped (S fuel) jEnv lEnv vEnv (TReturn v) h
@@ -1254,10 +1863,10 @@ wireRgnKindRoundtrip RgnWaitCancel = Refl
 
 public export
 untrustedImpossibleAlwaysCrashes :
-  {0 tenv : TypeEnv} -> {0 sigs : List FnSig} -> {ph : Phase} ->
-  {joins, loops : List (List Ty)} -> {ctx : List Ty} -> {retT : Ty} ->
+  {0 tenv : TypeEnv} -> {0 sigs : List FnSig} -> {0 cenv : ClosEnv} -> {ph : Phase} ->
+  {joins, loops : List (List Ty)} -> {ctx : List Ty} -> {0 gctx : GuardCtx} -> {retT : Ty} ->
   (t : PremiseTrust) -> Not (t = TrustedTotal) -> (loc : Loc) ->
-  emitImpossible {tenv} {sigs} {ph} {joins} {loops} {ctx} {retT} t loc =
+  emitImpossible {tenv} {sigs} {cenv} {ph} {joins} {loops} {ctx} {gctx} {retT} t loc =
     TCrash CrashPremiseFalse loc Nothing
 untrustedImpossibleAlwaysCrashes TrustedTotal neq _   = void (neq Refl)
 untrustedImpossibleAlwaysCrashes Untrusted    _   loc = Refl

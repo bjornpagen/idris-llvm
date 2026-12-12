@@ -11,6 +11,7 @@ import Data.Bits
 import Data.DPair
 import Data.List
 import Data.Nat
+import Data.SortedSet as SS
 import Data.String
 import UOp.Arena
 import UOp.Bits
@@ -190,7 +191,9 @@ export
 decodeChar : List Bits8 -> Either String (Char, List Bits8)
 decodeChar bs =
   bindE (decodeNat bs) $ \(cp, rest) =>
-  Right (chr (cast cp), rest)
+  if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)
+    then Left ("invalid Unicode scalar value: " ++ show cp)
+    else Right (chr (cast cp), rest)
 
 public export
 encodeListElems : (a -> List Bits8) -> List a -> List Bits8
@@ -603,6 +606,7 @@ encodeNode nd =
   ++ encodeList encodeNat nd.src
   ++ encodeArg nd.arg
 
+public export
 decodeInstruction : Op -> ArgPayload -> Either String Instruction
 decodeInstruction OpConst (ArgConst x0) = Right (InstConst x0)
 decodeInstruction OpParam (ArgParamSlot x0 x1) = Right (InstParam x0 x1)
@@ -762,3 +766,57 @@ decodeModule (0x55 :: 0x49 :: 0x52 :: 0x4D :: 0x01 :: rest) =
     [] => Right (MkUIRModule entry sums fns)
     _  => Left "trailing bytes after UIRModule"
 decodeModule _ = Left "bad UIRM magic header"
+
+-- Validated boundary decoders: parse untrusted wire bytes and verify all
+-- structural, phase, dominance, closure-signature, and type invariants once
+-- at the boundary before graphs enter trusted middle-end/emitter clients.
+
+public export
+decodeVerifiedFn : Phase -> TypeEnv -> List FnSig -> List Bits8 -> Either String VerifiedFn
+decodeVerifiedFn ph tenv sigs bs =
+  bindE (decodeFn bs) $ \fg =>
+  case verifyFn ph tenv sigs fg of
+    Left err => Left (show err)
+    Right vf => Right vf
+
+||| Cross-function closure-family consistency check over all functions in a
+||| `UIRModule` (merges `closId` arg types, return type, and explicit-param
+||| `OwnershipMode` compatibility across `m.fns`).
+public export
+verifyModuleClosures : UIRModule -> Either VerifyError ()
+verifyModuleClosures m = verifyFnClosures m.fns
+
+public export
+decodeVerifiedModule : Phase -> List Bits8 -> Either String (UIRModule, List VerifiedFn)
+decodeVerifiedModule ph bs =
+  bindE (decodeModule bs) $ \m =>
+  bindE (checkUniqueSums SS.empty m.sums) $ \_ =>
+  bindE (checkUniqueFnNames SS.empty m.fns) $ \_ =>
+  let ix = moduleVerifyIndex m.sums m.fns
+  in bindE (verifyAll ix m.fns) $ \vfns =>
+     case verifyModuleClosures m of
+       Left err => Left (show err)
+       Right () => Right (m, vfns)
+  where
+    checkUniqueSums : SS.SortedSet Nat -> List (Nat, List (List Ty)) -> Either String ()
+    checkUniqueSums _ [] = Right ()
+    checkUniqueSums seen ((sid, _) :: rest) =
+      if SS.contains sid seen
+        then Left ("duplicate sumId #" ++ show sid ++ " in UIRModule")
+        else checkUniqueSums (SS.insert sid seen) rest
+
+    checkUniqueFnNames : SS.SortedSet String -> List FnGraph -> Either String ()
+    checkUniqueFnNames _ [] = Right ()
+    checkUniqueFnNames seen (f :: rest) =
+      if SS.contains f.fnName seen
+        then Left ("duplicate function name @" ++ f.fnName ++ " in UIRModule")
+        else checkUniqueFnNames (SS.insert f.fnName seen) rest
+
+    verifyAll : VerifyIndex -> List FnGraph -> Either String (List VerifiedFn)
+    verifyAll _  []        = Right []
+    verifyAll ix (f :: fs) =
+      case verifyFnWith ph ix f of
+        Left err => Left (show (ErrInFunction f.fnName err))
+        Right vf =>
+          bindE (verifyAll ix fs) $ \rest =>
+          Right (vf :: rest)

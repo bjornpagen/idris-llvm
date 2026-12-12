@@ -17,6 +17,11 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
+data MemoInlineMode
+  = MemoTailReturn
+  | MemoSingleVal UOpId
+  | MemoJumpTo RegionId
+
 isNonCafMemoDelay : UOpNode -> Bool
 isNonCafMemoDelay nd =
   case (nd.op, nd.arg) of
@@ -68,7 +73,7 @@ tryOneMemoST g rLim rCap nm rm useTbl mR si mId = do
                 Just fNd =>
                   case (fNd.op, fNd.src) of
                     (OpMemoForce, [fArg]) =>
-                      ifST (fArg /= mId || memoR == fNd.home || memoR == mR) (pure Nothing) (do
+                      ifST (fArg /= mId || memoR == fNd.home || memoR == mR || memoR == g.root) (pure Nothing) (do
                         mMemoRn <- lookupST rm memoR; mFRn <- lookupST rm fNd.home
                         case (mMemoRn, mFRn) of
                           (Just memoRn, Just fRn) =>
@@ -96,56 +101,77 @@ tryOneMemoST g rLim rCap nm rm useTbl mR si mId = do
                                           let fUses      = maybe 0 Builtin.fst mfUse
                                               termTakesF = (S fi == length fRn.stmts) && fUses == 1
                                                            && maybe False (\t => t.src == [fNd.nodeId]) fTermNd
-                                              isTailF    = termTakesF && maybe False (\t => t.op == OpReturn) fTermNd
-                                              isJumpF    = termTakesF && maybe False (\t => t.op == OpJump) fTermNd
-                                              isSingleR  = length subRgns == 1
-                                                           && maybe False (\t => t.op == OpReturn && length t.src == 1) mTermNd
-                                          ifST (not isTailF && not isJumpF && not isSingleR) (pure Nothing) (do
-                                            inRetBits <- newSTBitSet rCap
-                                            whenST (isJumpF && not isSingleR) (do
-                                              cMapNest <- buildChildRgnTblST True g.regions
-                                              retRgns  <- collectSubtreeRegionsST rLim rCap cMapNest memoR
-                                              forEachST retRgns (setBitST inRetBits))
-                                            let nCap = maxNodeCapI g.nodes
-                                            pSubTbl <- newSTTable nCap
-                                            forEachST (zip memoRn.params mNd.src) (\(p, a) => insertST pSubTbl p a)
-                                            let jumpTgt = case fTermNd of Just ft => (case ft.arg of ArgJump j => j; _ => 0); Nothing => 0
-                                                replacesTerm = isTailF || (isJumpF && not isSingleR)
-                                            retVal <- ifST replacesTerm (pure 0) (
-                                              case mTermNd of
-                                                Just mt => case mt.src of
-                                                             (v :: _) => lookupOrST pSubTbl v v
-                                                             []       => pure memoRn.term
-                                                Nothing => pure memoRn.term)
-                                            killBits <- newSTBitSet nCap
-                                            setBitST killBits fNd.nodeId; setBitST killBits mId
-                                            forEachST memoRn.params (setBitST killBits)
-                                            setBitST killBits (if replacesTerm then fRn.term else memoRn.term)
-                                            nds1 <- mapListST (\nd => do
-                                              k <- testBitST killBits nd.nodeId
-                                              ifST k (pure (MkUOpNode nd.nodeId 0 TUnit nd.home [] (InstConst CUnit))) (do
-                                                inSub <- testBitST subBits nd.home
-                                                nd1 <- ifST (not inSub) (pure nd) (do
-                                                  s1 <- mapListST (\sv => lookupOrST pSubTbl sv sv) nd.src
-                                                  let n1 = { src := s1 } nd
-                                                  inRet <- ifST (isJumpF && not isSingleR && n1.op == OpReturn && length n1.src == 1)
-                                                             (testBitST inRetBits nd.home) (pure False)
-                                                  let n2 = if inRet then MkUOpNode n1.nodeId 0 TUnit n1.home n1.src (InstJump jumpTgt) else n1
-                                                  isP <- containsST pSubTbl n2.nodeId
-                                                  pure (if n2.home == memoR && not isP then { home := fNd.home } n2 else n2))
-                                                pure (if not replacesTerm
-                                                        then { src := map (\sv => if sv == fNd.nodeId then retVal else sv) nd1.src } nd1
-                                                        else nd1))) g.nodes
-                                            let rgs1 = map (\rn =>
-                                                  if rn.rgnId == memoR then MkRegionNode memoR Nothing memoRn.kind [] [] 0
-                                                  else
-                                                    let rn0 = if rn.parent == Just memoR then { parent := Just fNd.home } rn else rn
-                                                        rn1 = if rn0.rgnId == fNd.home
-                                                                then { stmts := spliceReplace fi memoRn.stmts rn0.stmts
-                                                                     , term  := if replacesTerm then memoRn.term else rn0.term } rn0
-                                                                else rn0
-                                                    in if rn1.rgnId == mR then { stmts := filter (/= mId) rn1.stmts } rn1 else rn1) g.regions
-                                            pure (Just ({ nodes := nds1, regions := rgs1 } g))))))))
+                                              mSingleRet : Maybe UOpId
+                                              mSingleRet = if length subRgns == 1
+                                                             then case mTermNd of
+                                                               Just mt => case (mt.instr, mt.src) of
+                                                                            (InstReturn, [v]) => Just v
+                                                                            _                 => Nothing
+                                                               Nothing => Nothing
+                                                             else Nothing
+                                              mMode : Maybe MemoInlineMode
+                                              mMode = case (termTakesF, fTermNd) of
+                                                (True, Just ft) => case ft.instr of
+                                                  InstReturn => Just MemoTailReturn
+                                                  InstJump j => Just (maybe (MemoJumpTo j) MemoSingleVal mSingleRet)
+                                                  _          => map MemoSingleVal mSingleRet
+                                                _ => map MemoSingleVal mSingleRet
+                                          case mMode of
+                                            Nothing   => pure Nothing
+                                            Just mode => do
+                                              inRetBits <- newSTBitSet rCap
+                                              case mode of
+                                                MemoJumpTo _ => do
+                                                  cMapNest <- buildChildRgnTblST True g.regions
+                                                  retRgns  <- collectSubtreeRegionsST rLim rCap cMapNest memoR
+                                                  forEachST retRgns (setBitST inRetBits)
+                                                _ => pure ()
+                                              let nCap = maxNodeCapI g.nodes
+                                              pSubTbl <- newSTTable nCap
+                                              forEachST (zip memoRn.params mNd.src) (\(p, a) => insertST pSubTbl p a)
+                                              let replacesTerm : Bool
+                                                  replacesTerm = case mode of
+                                                    MemoSingleVal _ => False
+                                                    _               => True
+                                              mRetVal : Maybe UOpId <- case mode of
+                                                MemoSingleVal rawRet => map Just (lookupOrST pSubTbl rawRet rawRet)
+                                                _                    => pure Nothing
+                                              killBits <- newSTBitSet nCap
+                                              setBitST killBits fNd.nodeId; setBitST killBits mId
+                                              forEachST memoRn.params (setBitST killBits)
+                                              setBitST killBits (if replacesTerm then fRn.term else memoRn.term)
+                                              nds1 <- mapListST (\nd => do
+                                                k <- testBitST killBits nd.nodeId
+                                                ifST k (pure (mkUnitTombstoneNode nd.nodeId (if nd.home == memoR then fNd.home else nd.home))) (do
+                                                  inSub <- testBitST subBits nd.home
+                                                  nd1 <- ifST (not inSub) (pure nd) (do
+                                                    s1 <- mapListST (\sv => lookupOrST pSubTbl sv sv) nd.src
+                                                    let n1 = { src := s1 } nd
+                                                    n2 <- case mode of
+                                                      MemoJumpTo jumpTgt =>
+                                                        ifST (n1.op == OpReturn && length n1.src == 1) (do
+                                                          inRet <- testBitST inRetBits nd.home
+                                                          pure (if inRet
+                                                                  then (mkTermNode n1.nodeId 0 TUnit n1.home n1.src (InstJump jumpTgt)).node
+                                                                  else n1))
+                                                          (pure n1)
+                                                      _ => pure n1
+                                                    isP <- containsST pSubTbl n2.nodeId
+                                                    pure (if n2.home == memoR && not isP then { home := fNd.home } n2 else n2))
+                                                  pure (case mRetVal of
+                                                          Just retVal =>
+                                                            { src := map (\sv => if sv == fNd.nodeId then retVal else sv) nd1.src } nd1
+                                                          Nothing => nd1))) g.nodes
+                                              let rgs1 = mapMaybe (\rn =>
+                                                    if rn.rgnId == memoR then Nothing
+                                                    else
+                                                      let rn0 = if rn.parent == Just memoR then { parent := Just fNd.home } rn else rn
+                                                          rn1 = if rn0.rgnId == fNd.home
+                                                                  then { stmts := spliceReplace fi memoRn.stmts rn0.stmts
+                                                                       , term  := if replacesTerm then memoRn.term else rn0.term } rn0
+                                                                  else rn0
+                                                      in Just (if rn1.rgnId == mR then { stmts := filter (/= mId) rn1.stmts } rn1 else rn1)) g.regions
+                                              pure (Just ({ nodes := nds1, regions := rgs1 } g)))))))
                           _ => pure Nothing)
                     _ => pure Nothing
                 Nothing => pure Nothing

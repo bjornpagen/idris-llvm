@@ -688,9 +688,15 @@ evalAlu op _ = Left (FaultTypeError ("unsupported alu op/operands: " ++ show op)
 
 public export
 evalCast : CastOp -> Ty -> Val -> Either MachineFault Val
-evalCast CastZExt (TInt w2 s2) (VBits w1 _ a) = Right (VBits w2 s2 (castZExtBits w1 w2 a))
-evalCast CastSExt (TInt w2 s2) (VBits w1 _ a) = Right (VBits w2 s2 (castSExtBits w1 w2 a))
-evalCast CastTrunc (TInt w2 s2) (VBits w1 _ a) = Right (VBits w2 s2 (castTruncBits w1 w2 a))
+evalCast CastZExt (TInt w2 s2) (VBits w1 _ a) =
+  if widthBits w1 < widthBits w2 then Right (VBits w2 s2 (castZExtBits w1 w2 a))
+  else Left (FaultTypeError "zext requires strictly wider destination")
+evalCast CastSExt (TInt w2 s2) (VBits w1 _ a) =
+  if widthBits w1 < widthBits w2 then Right (VBits w2 s2 (castSExtBits w1 w2 a))
+  else Left (FaultTypeError "sext requires strictly wider destination")
+evalCast CastTrunc (TInt w2 s2) (VBits w1 _ a) =
+  if widthBits w2 < widthBits w1 then Right (VBits w2 s2 (castTruncBits w1 w2 a))
+  else Left (FaultTypeError "trunc requires strictly narrower destination")
 evalCast CastBitcast (TInt w2 s2) (VBits w1 _ a) =
   if w1 == w2 then Right (VBits w2 s2 (maskBits w2 a))
   else Left (FaultTypeError "bitcast width mismatch")
@@ -1501,11 +1507,11 @@ evalExtPureVal sid nm vs h =
 ||| Direct pure evaluation over `PureExpr`. Its type signature proves pure
 ||| expressions are strictly read-only on `Heap` (zero heap mutation possible).
 public export
-evalPureTyped : PureExpr tenv ctx t -> Env ctx Val -> Heap -> Either MachineFault Val
+evalPureTyped : PureExpr tenv ctx gctx t -> Env ctx Val -> Heap -> Either MachineFault Val
 evalPureTyped (EConst c) _ _ = Right (constToVal c)
 evalPureTyped (EAluUnary op v _) env _ = evalAlu op [lookupVar env v]
 evalPureTyped (EAluBin op v1 v2 _) env _ = evalAlu op [lookupVar env v1, lookupVar env v2]
-evalPureTyped (EAluDiv op _ v1 (MkWitness v2)) env _ = evalAlu op [lookupVar env v1, lookupVar env v2]
+evalPureTyped (EAluDiv op _ v1 v2) env _ = evalAlu op [lookupVar env v1, lookupVar env v2]
 evalPureTyped (ECast cop v resTy) env _ = evalCast cop resTy (lookupVar env v)
 evalPureTyped (EWhere _ vc vt vf) env _ =
   evalWhereVal (lookupVar env vc) (lookupVar env vt) (lookupVar env vf)
@@ -1532,28 +1538,28 @@ listToEnv _ _ = Left (FaultTypeError "argument count mismatch in evalTyped")
 
 mutual
   public export
-  data JoinEnv : (0 tenv : TypeEnv) -> (0 sigs : List FnSig) -> (ph : Phase) ->
+  data JoinEnv : (0 tenv : TypeEnv) -> (0 sigs : List FnSig) -> (0 cenv : ClosEnv) -> (ph : Phase) ->
                  (joins : List (List Ty)) -> (retT : Ty) -> Type where
-    JENil  : JoinEnv tenv sigs ph [] retT
-    JECons : {0 ps : List Ty} -> {0 oj, ol : List (List Ty)} -> {0 oc : List Ty} ->
-             JoinEnv tenv sigs ph oj retT ->
-             LoopEnv tenv sigs ph ol retT ->
+    JENil  : JoinEnv tenv sigs cenv ph [] retT
+    JECons : {0 ps : List Ty} -> {0 oj, ol : List (List Ty)} -> {0 oc : List Ty} -> {0 og : GuardCtx} ->
+             JoinEnv tenv sigs cenv ph oj retT ->
+             LoopEnv tenv sigs cenv ph ol retT ->
              Env oc Val ->
-             Region tenv sigs ph oj ol (ps ++ oc) retT ->
-             JoinEnv tenv sigs ph js retT ->
-             JoinEnv tenv sigs ph (ps :: js) retT
+             Region tenv sigs cenv ph oj ol (ps ++ oc) og retT ->
+             JoinEnv tenv sigs cenv ph js retT ->
+             JoinEnv tenv sigs cenv ph (ps :: js) retT
 
   public export
-  data LoopEnv : (0 tenv : TypeEnv) -> (0 sigs : List FnSig) -> (ph : Phase) ->
+  data LoopEnv : (0 tenv : TypeEnv) -> (0 sigs : List FnSig) -> (0 cenv : ClosEnv) -> (ph : Phase) ->
                  (loops : List (List Ty)) -> (retT : Ty) -> Type where
-    LENil  : LoopEnv tenv sigs ph [] retT
-    LECons : {0 ps : List Ty} -> {0 oj, ol : List (List Ty)} -> {0 oc : List Ty} ->
-             JoinEnv tenv sigs ph oj retT ->
-             LoopEnv tenv sigs ph ol retT ->
+    LENil  : LoopEnv tenv sigs cenv ph [] retT
+    LECons : {0 ps : List Ty} -> {0 oj, ol : List (List Ty)} -> {0 oc : List Ty} -> {0 og : GuardCtx} ->
+             JoinEnv tenv sigs cenv ph oj retT ->
+             LoopEnv tenv sigs cenv ph ol retT ->
              Env oc Val ->
-             Region tenv sigs ph oj (ps :: ol) (ps ++ oc) retT ->
-             LoopEnv tenv sigs ph ls retT ->
-             LoopEnv tenv sigs ph (ps :: ls) retT
+             Region tenv sigs cenv ph oj (ps :: ol) (ps ++ oc) og retT ->
+             LoopEnv tenv sigs cenv ph ls retT ->
+             LoopEnv tenv sigs cenv ph (ps :: ls) retT
 
 evalBufTarget : Env ctx Val -> BufTarget ctx a -> (Val, Maybe Val)
 evalBufTarget env (BufLArray b i)  = (lookupVar env b, Just (lookupVar env i))
@@ -1562,48 +1568,48 @@ evalBufTarget env (BufIORef r)     = (lookupVar env r, Nothing)
 evalBufTarget env (BufBytes b i)   = (lookupVar env b, Just (lookupVar env i))
 
 public export
-data TypedClosure : (0 tenv : TypeEnv) -> (0 sigs : List FnSig) -> (ph : Phase) -> Type where
+data TypedClosure : (0 tenv : TypeEnv) -> (0 sigs : List FnSig) -> (0 cenv : ClosEnv) -> (ph : Phase) -> Type where
   MkTypedClosure : (argTys : List Ty) -> (capTys : List Ty) -> (resTy : Ty) ->
-                   Region tenv sigs ph [] [] (argTys ++ capTys) resTy ->
-                   TypedClosure tenv sigs ph
+                   Region tenv sigs cenv ph [] [] (argTys ++ capTys) [] resTy ->
+                   TypedClosure tenv sigs cenv ph
 
 public export
-data TypedMemo : (0 tenv : TypeEnv) -> (0 sigs : List FnSig) -> (ph : Phase) -> Type where
+data TypedMemo : (0 tenv : TypeEnv) -> (0 sigs : List FnSig) -> (0 cenv : ClosEnv) -> (ph : Phase) -> Type where
   MkTypedMemo : (capTys : List Ty) -> (resTy : Ty) ->
-                Region tenv sigs ph [] [] capTys resTy ->
-                TypedMemo tenv sigs ph
+                Region tenv sigs cenv ph [] [] capTys [] resTy ->
+                TypedMemo tenv sigs cenv ph
 
 public export
-record TypedStore (0 tenv : TypeEnv) (0 sigs : List FnSig) (ph : Phase) where
+record TypedStore (0 tenv : TypeEnv) (0 sigs : List FnSig) (0 cenv : ClosEnv) (ph : Phase) where
   constructor MkTypedStore
   nextBodyId : Nat
-  closures   : List (Nat, TypedClosure tenv sigs ph)
-  memos      : List (Nat, TypedMemo tenv sigs ph)
+  closures   : List (Nat, TypedClosure tenv sigs cenv ph)
+  memos      : List (Nat, TypedMemo tenv sigs cenv ph)
 
 public export
-emptyTypedStore : TypedStore tenv sigs ph
+emptyTypedStore : TypedStore tenv sigs cenv ph
 emptyTypedStore = MkTypedStore 1 [] []
 
 mutual
-  evalJoinJump : Nat -> TypedStore tenv sigs ph ->
-                 JoinEnv tenv sigs ph js retT -> JoinVar js ps -> Env ps Val -> Heap ->
-                 (EvalOutcome, TypedStore tenv sigs ph)
+  evalJoinJump : Nat -> TypedStore tenv sigs cenv ph ->
+                 JoinEnv tenv sigs cenv ph js retT -> JoinVar js ps -> Env ps Val -> Heap ->
+                 (EvalOutcome, TypedStore tenv sigs cenv ph)
   evalJoinJump fuel st (JECons oj ol oc body _) JHere argEnv h =
     evalRegionTypedS fuel st oj ol (appendEnv argEnv oc) body h
   evalJoinJump fuel st (JECons _ _ _ _ rest) (JThere jv) argEnv h =
     evalJoinJump fuel st rest jv argEnv h
 
-  evalLoopJump : Nat -> TypedStore tenv sigs ph ->
-                 LoopEnv tenv sigs ph ls retT -> LoopVar ls ps -> Env ps Val -> Heap ->
-                 (EvalOutcome, TypedStore tenv sigs ph)
+  evalLoopJump : Nat -> TypedStore tenv sigs cenv ph ->
+                 LoopEnv tenv sigs cenv ph ls retT -> LoopVar ls ps -> Env ps Val -> Heap ->
+                 (EvalOutcome, TypedStore tenv sigs cenv ph)
   evalLoopJump fuel st (LECons oj ol oc body rest) LHere argEnv h =
     evalRegionTypedS fuel st oj (LECons oj ol oc body ol) (appendEnv argEnv oc) body h
   evalLoopJump fuel st (LECons _ _ _ _ rest) (LThere lv) argEnv h =
     evalLoopJump fuel st rest lv argEnv h
 
-  evalBuildTyped : Nat -> TypedStore tenv sigs ph -> Nat -> Nat -> Env ctx Val ->
-                   Region tenv sigs ph [] [] (TInt W64 Signed :: ctx) elemTy ->
-                   Heap -> List Val -> Either MachineFault (List Val, Heap, TypedStore tenv sigs ph)
+  evalBuildTyped : Nat -> TypedStore tenv sigs cenv ph -> Nat -> Nat -> Env ctx Val ->
+                   Region tenv sigs cenv ph [] [] (TInt W64 Signed :: ctx) bgctx elemTy ->
+                   Heap -> List Val -> Either MachineFault (List Val, Heap, TypedStore tenv sigs cenv ph)
   evalBuildTyped Z _ _ _ _ _ _ _ = Left FaultOutOfFuel
   evalBuildTyped (S fuel) st cur n env body h accRev =
     if cur >= n then Right (reverse accRev, h, st)
@@ -1613,9 +1619,9 @@ mutual
       (OutCrashed c _ _, _) => Left (FaultTypeError ("crash in array_build: " ++ show c))
       (OutExited _ _, _) => Left (FaultTypeError "exit in array_build")
 
-  evalRangeTyped : Nat -> TypedStore tenv sigs ph -> Nat -> Nat -> Env ctx Val ->
-                   Region tenv sigs ph [] [] (TInt W64 Signed :: ctx) TUnit ->
-                   Heap -> Either MachineFault (Heap, TypedStore tenv sigs ph)
+  evalRangeTyped : Nat -> TypedStore tenv sigs cenv ph -> Nat -> Nat -> Env ctx Val ->
+                   Region tenv sigs cenv ph [] [] (TInt W64 Signed :: ctx) bgctx TUnit ->
+                   Heap -> Either MachineFault (Heap, TypedStore tenv sigs cenv ph)
   evalRangeTyped Z _ _ _ _ _ _ = Left FaultOutOfFuel
   evalRangeTyped (S fuel) st cur n env body h =
     if cur >= n then Right (h, st)
@@ -1625,9 +1631,9 @@ mutual
       (OutCrashed c _ _, _) => Left (FaultTypeError ("crash in range: " ++ show c))
       (OutExited _ _, _) => Left (FaultTypeError "exit in range")
 
-  evalReduceTyped : Nat -> TypedStore tenv sigs ph -> AcOp -> Nat -> Nat -> Val -> Env ctx Val ->
-                    Region tenv sigs ph [] [] (TInt W64 Signed :: ctx) accTy ->
-                    Heap -> Either MachineFault (Val, Heap, TypedStore tenv sigs ph)
+  evalReduceTyped : Nat -> TypedStore tenv sigs cenv ph -> AcOp -> Nat -> Nat -> Val -> Env ctx Val ->
+                    Region tenv sigs cenv ph [] [] (TInt W64 Signed :: ctx) bgctx accTy ->
+                    Heap -> Either MachineFault (Val, Heap, TypedStore tenv sigs cenv ph)
   evalReduceTyped Z _ _ _ _ _ _ _ _ = Left FaultOutOfFuel
   evalReduceTyped (S fuel) st acOp cur n acc env body h =
     if cur >= n then Right (acc, h, st)
@@ -1641,22 +1647,22 @@ mutual
       (OutExited _ _, _) => Left (FaultTypeError "exit in reduce")
 
   public export
-  evalRegionTypedS : Nat -> TypedStore tenv sigs ph ->
-                     JoinEnv tenv sigs ph joins retT ->
-                     LoopEnv tenv sigs ph loops retT ->
+  evalRegionTypedS : Nat -> TypedStore tenv sigs cenv ph ->
+                     JoinEnv tenv sigs cenv ph joins retT ->
+                     LoopEnv tenv sigs cenv ph loops retT ->
                      Env ctx Val ->
-                     Region tenv sigs ph joins loops ctx retT ->
-                     Heap -> (EvalOutcome, TypedStore tenv sigs ph)
+                     Region tenv sigs cenv ph joins loops ctx gctx retT ->
+                     Heap -> (EvalOutcome, TypedStore tenv sigs cenv ph)
   evalRegionTypedS Z st _ _ _ _ h = (OutFault FaultOutOfFuel h, st)
   evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SPure e k) h =
     case evalPureTyped e vEnv h of
       Left f  => (OutFault f h, st)
       Right v => evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) k h
-  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SGuard g cause loc _ _ v extras k) h =
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SGuard g cause loc _ _ v extras body) h =
     let vs = lookupVar vEnv v :: lookupAllVars vEnv extras
     in case checkGuardVal g vs of
       Left f => (OutFault f h, st)
-      Right True => evalRegionTypedS fuel st jEnv lEnv (ECons (lookupVar vEnv v) vEnv) (k (MkWitness Here)) h
+      Right True => evalRegionTypedS fuel st jEnv lEnv (ECons (lookupVar vEnv v) vEnv) body h
       Right False =>
         let hC = { traceRev := EvCrash cause loc :: h.traceRev } h
         in (OutCrashed cause loc hC, st)
@@ -1938,17 +1944,17 @@ mutual
 ||| Direct total evaluation of intrinsically typed `Region` (independent of `Arena`).
 public export
 evalRegionTyped : Nat ->
-                  JoinEnv tenv sigs ph joins retT ->
-                  LoopEnv tenv sigs ph loops retT ->
+                  JoinEnv tenv sigs cenv ph joins retT ->
+                  LoopEnv tenv sigs cenv ph loops retT ->
                   Env ctx Val ->
-                  Region tenv sigs ph joins loops ctx retT ->
+                  Region tenv sigs cenv ph joins loops ctx gctx retT ->
                   Heap -> EvalOutcome
 evalRegionTyped fuel jEnv lEnv vEnv body h =
   Builtin.fst (evalRegionTypedS fuel emptyTypedStore jEnv lEnv vEnv body h)
 
 ||| Run an intrinsically typed function directly (independent of `Arena` lowering).
 public export
-runTypedFn : Nat -> TypedFn tenv sigs ph -> List Val -> Heap -> EvalOutcome
+runTypedFn : Nat -> TypedFn tenv sigs cenv ph -> List Val -> Heap -> EvalOutcome
 runTypedFn fuel fn args h =
   case listToEnv (map Builtin.fst fn.params) args of
     Left f => OutFault f h

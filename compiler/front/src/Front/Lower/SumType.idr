@@ -47,7 +47,7 @@ collectTyFnLeaves fc leaf lenv extra (Case _ _ _ alts) =
   where
     goAlt : CaseAlt' t vs -> Core (List ClosedTerm)
     goAlt (ConCase _ _ cargs sc) =
-      collectTyFnLeaves fc leaf (prependLocals cargs (replicate (length cargs) VErased) lenv) extra sc
+      collectTyFnLeaves fc leaf (prependErased cargs lenv) extra sc
     goAlt (DelayCase _ _ sc) =
       collectTyFnLeaves fc leaf (LCons VErased (LCons VErased lenv)) extra sc
     goAlt (ConstCase _ sc) = collectTyFnLeaves fc leaf lenv extra sc
@@ -149,8 +149,8 @@ mutual
         else do
           let (pArgs, extra) = splitAt (length pmArgs) args
           let toVal = \a => case a of Erased _ _ => VErased; _ => VStatic a
-          let initEnv : LocalEnv pmArgs =
-                replace {p = LocalEnv} (appendNilRightNeutral pmArgs) (prependLocals pmArgs (map toVal pArgs) LNil)
+          Just env0 <- pure (prependLocalsExact pmArgs (map toVal pArgs) LNil) | Nothing => failUnk
+          let initEnv : LocalEnv pmArgs = replace {p = LocalEnv} (appendNilRightNeutral pmArgs) env0
           leaves <- walkTree body (\leaf, tree => collectTyFnLeaves fc leaf initEnv extra tree)
           leavesFull <- traverse toFullNames leaves
           if isNil leavesFull || any (mentionsFnName fullN) leavesFull
@@ -353,7 +353,7 @@ mutual
                       if stat then lowerTypeTerm fc cod0
                       else bindL (lowerTypeTerm fc dom) $ \domTy =>
                            bindL (lowerTypeTerm fc cod0) $ \retTy =>
-                           map TClosure <$> ensureClosId [domTy] retTy
+                           bindL (ensureClosHandle [(domTy, paramOwnership rig domTy)] retTy) $ \h => ok (TClosure h.closId)
       _ => case unwindApp ty of
         (Ref _ (TyCon _) tn, args) => do
           fullN <- toFullNames tn
@@ -365,7 +365,7 @@ mutual
             Just STNat       => ok TBig
             Just STFin       => ok TBig
             Just STIORes     => headArg id
-            Just STIO        => bindL (headArg id) $ \rTy => map TClosure <$> ensureClosId [TUnit] rTy
+            Just STIO        => bindL (headArg id) $ \rTy => bindL (ensureClosHandle [(TUnit, Owned)] rTy) $ \h => ok (TClosure h.closId)
             Just STArrayData => headArg TIOArray
             Just STMut       => headArg TIORef
             Just STBuffer    => map TSum <$> ensureBufSumId

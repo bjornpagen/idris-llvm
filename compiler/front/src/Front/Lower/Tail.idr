@@ -97,17 +97,61 @@ varUseCount k (As _ _ _ p)                 = varUseCount k p
 varUseCount k (Erased _ (Dotted t))        = varUseCount k t
 varUseCount _ _                            = 0
 
+isLamVal : Term vars -> Bool
+isLamVal (Bind _ _ (Lam {}) _) = True
+isLamVal (As _ _ _ p)          = isLamVal p
+isLamVal (Erased _ (Dotted t)) = isLamVal t
+isLamVal _                     = False
+
+||| Syntactic values whose evaluation to an action/closure value cannot crash,
+||| diverge, or perform side effects. Non-value IO-building expressions (such as
+||| `let act = buildAction x in body`) MUST evaluate eagerly before returning
+||| the action value and are never deferred.
+isSyntacticValue : {auto c : Ref Ctxt Defs} -> Term vars -> Core Bool
+isSyntacticValue (Bind _ _ (Lam {}) _)  = pure True
+isSyntacticValue (TDelay {})            = pure True
+isSyntacticValue (Local {})             = pure True
+isSyntacticValue (PrimVal {})           = pure True
+isSyntacticValue (TType {})             = pure True
+isSyntacticValue (Erased _ Placeholder) = pure True
+isSyntacticValue (Erased _ (Dotted t))  = isSyntacticValue t
+isSyntacticValue (As _ _ _ p)           = isSyntacticValue p
+isSyntacticValue (App _ (App _ (Ref _ (DataCon _ _) dn) _) fnTm) = do
+  fullD <- toFullNames dn
+  if classifyDataCon fullD == Just DCMkIO then isSyntacticValue fnTm else pure False
+isSyntacticValue _                      = pure False
+
 deferBindLet : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> Term vars -> Term vars ->
                Term (x :: vars) -> FnBuilder -> LowerM (LocalVal, FnBuilder)
 deferBindLet cb fc lenv rig val ty sc b0 =
   if isErased rig then ok (VStatic (substStaticEnv lenv val), b0)
   else do
-    let isLam = case val of Bind _ _ (Lam {}) _ => True; _ => False
-    ioTy <- if isLam then pure True else isIOType (substStaticEnv lenv ty)
-    if ioTy && varUseCount 0 sc <= 1
-      then let (cTm, caps) = abstractRuntimeLocals fc lenv val
-           in ok (if isNil caps then VStatic cTm else VStaticCap cTm caps, b0)
-      else bindLocalArg cb fc lenv rig val ty b0
+    synVal <- isSyntacticValue val
+    if not synVal || varUseCount 0 sc > 1
+      then bindLocalArg cb fc lenv rig val ty b0
+      else do
+        ioTy <- if isLamVal val then pure True else isIOType (substStaticEnv lenv ty)
+        if ioTy
+          then let (cTm, caps) = abstractRuntimeLocals fc lenv val
+               in ok (if isNil caps then VStatic cTm else VStaticCap cTm caps, b0)
+          else bindLocalArg cb fc lenv rig val ty b0
+
+unwrapDelayedArg : Term vars -> Maybe (Term vars)
+unwrapDelayedArg (TDelay _ _ _ inner)  = Just inner
+unwrapDelayedArg (As _ _ _ p)          = unwrapDelayedArg p
+unwrapDelayedArg (Erased _ (Dotted t)) = unwrapDelayedArg t
+unwrapDelayedArg tm                    = unwrapDelayedLet tm
+
+isTrivialLazy : Term vars -> Bool
+isTrivialLazy (Local {})             = True
+isTrivialLazy (Erased _ Placeholder) = True
+isTrivialLazy (As _ _ _ p)           = isTrivialLazy p
+isTrivialLazy (Erased _ (Dotted t))  = isTrivialLazy t
+isTrivialLazy _                      = False
+
+data LazyBranch : Scope -> Type where
+  LBDelayed : Term vars -> LazyBranch vars
+  LBEager   : UOpId -> Ty -> Maybe ClosHandle -> LazyBranch vars
 
 data ExecMode = ExecVal | ExecTail
 
@@ -116,23 +160,57 @@ ExecOut ExecVal  = (UOpId, FnBuilder)
 ExecOut ExecTail = RegionEnd
 
 mutual
-  unwrapLazy : FC -> Term vars -> Term vars
-  unwrapLazy _ (TDelay _ _ _ inner)            = inner
-  unwrapLazy fc (Bind bfc x b@(Let {}) sc)     = Bind bfc x b (unwrapLazy fc sc)
-  unwrapLazy fc (Bind bfc x b@(PLet {}) sc)    = Bind bfc x b (unwrapLazy fc sc)
-  unwrapLazy fc other                          = TForce fc LLazy other
-
   finishExec : (m : ExecMode) -> (UOpId, FnBuilder) -> ExecOut m
-  finishExec ExecVal  r        = r
-  finishExec ExecTail (u, b)   = (InstReturn, [u], b)
+  finishExec ExecVal  r      = r
+  finishExec ExecTail (u, b) = (InstReturn, [u], b)
+
+  finishNamedCall : (m : ExecMode) -> FC -> FnInfo -> List UOpId -> Ty -> FnBuilder -> LowerM (ExecOut m)
+  finishNamedCall ExecTail callFc fnInfo aUids expRet b1 =
+    if fnInfo.retTy == expRet
+      then ok (InstTailCall fnInfo.fnIdx fnInfo.mangledName, aUids, b1)
+      else let (rUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1 in
+           map (finishExec ExecTail) <$> coerceUnionVal callFc rUid fnInfo.retTy expRet b2
+  finishNamedCall ExecVal callFc fnInfo aUids expRet b1 =
+    let (rUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1 in
+    coerceUnionVal callFc rUid fnInfo.retTy expRet b2
+
+  prepLazyBranch : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> LowerTarget ->
+                   FnBuilder -> LowerM (LazyBranch vars, FnBuilder)
+  prepLazyBranch cb fc lenv tm tgt b0 =
+    case unwrapDelayedArg tm of
+      Just inner => ok (LBDelayed inner, b0)
+      Nothing =>
+        if isTrivialLazy tm then ok (LBDelayed (TForce fc LLazy tm), b0)
+        else case tgt of
+          TargetIOReturn innerTy =>
+            bindL (ensureClosHandle [(TUnit, Owned)] innerTy) $ \h =>
+            bindL (cb.cbLowerExpr fc lenv tm (TMemo (TClosure h.closId)) b0) $ \(mUid, b1) =>
+              ok (LBEager mUid (TClosure h.closId) (Just h), b1)
+          _ =>
+            let elemTy = targetTy tgt in
+            bindL (cb.cbLowerExpr fc lenv tm (TMemo elemTy) b0) $ \(mUid, b1) =>
+              ok (LBEager mUid elemTy Nothing, b1)
+
+  runLazyBranch : LowerCallbacks -> FC -> LocalEnv vars -> LazyBranch vars -> LowerTarget ->
+                  FnBuilder -> LowerM RegionEnd
+  runLazyBranch cb fc lenv (LBDelayed body) tgt b0 = lowerTail cb fc lenv body tgt b0
+  runLazyBranch _ fc _ (LBEager mUid elemTy mIoH) tgt b0 = do
+    st <- get LSt
+    let (fUid, b1) = emitMemoForceStmt MemoShared (crashLoc st fc) elemTy mUid b0
+    case mIoH of
+      Just h =>
+        let (wU, b2) = emitConst CUnit b1
+        in bindL (emitApplyHandleM fc h fUid [wU] b2) $ \(resU, b3) =>
+             ok (InstReturn, [resU], b3)
+      Nothing => ok (terminateWith tgt fUid b1)
 
   lowerExecFallback : (m : ExecMode) -> LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
                       LowerM (ExecOut m)
   lowerExecFallback m cb fc lenv tm innerTy b0 =
-    bindL (ensureClosId [TUnit] innerTy) $ \cid =>
-    bindL (cb.cbLowerExpr fc lenv tm (TClosure cid) b0) $ \(actU, b1) =>
+    bindL (ensureClosHandle [(TUnit, Owned)] innerTy) $ \h =>
+    bindL (cb.cbLowerExpr fc lenv tm (TClosure h.closId) b0) $ \(actU, b1) =>
       let (wU, b2) = emitConst CUnit b1
-      in ok (finishExec m (emitApplyStmt actU [wU] innerTy b2))
+      in map (finishExec m) <$> emitApplyHandleM fc h actU [wU] b2
 
   lowerExecPure : (m : ExecMode) -> LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
                   LowerM (ExecOut m)
@@ -186,8 +264,21 @@ mutual
           (CtrlIOPure, [_, xTm])         => lowerExecPure m cb callFc lenv xTm innerTy b0
           (CtrlIOBind, [t0, t1, act, k]) => doBind callFc fullN [t0, t1] act k
           (CtrlIOSeq, [_, _, _, act, delayK]) =>
-            bindL (lowerExecMode ExecVal cb callFc lenv act TUnit b0) $ \(_, b1) =>
-              lowerExecMode m cb callFc lenv (unwrapLazy callFc delayK) innerTy b1
+            case unwrapDelayedArg delayK of
+              Just innerK =>
+                bindL (lowerExecMode ExecVal cb callFc lenv act TUnit b0) $ \(_, b1) =>
+                  lowerExecMode m cb callFc lenv innerK innerTy b1
+              Nothing =>
+                if isTrivialLazy delayK
+                  then bindL (lowerExecMode ExecVal cb callFc lenv act TUnit b0) $ \(_, b1) =>
+                         lowerExecMode m cb callFc lenv (TForce callFc LLazy delayK) innerTy b1
+                  else bindL (ensureClosHandle [(TUnit, Owned)] innerTy) $ \h =>
+                       bindL (cb.cbLowerExpr callFc lenv delayK (TMemo (TClosure h.closId)) b0) $ \(dUid, b1) =>
+                       bindL (lowerExecMode ExecVal cb callFc lenv act TUnit b1) $ \(_, b2) => do
+                         st <- get LSt
+                         let (act2U, b3) = emitMemoForceStmt MemoShared (crashLoc st callFc) (TClosure h.closId) dUid b2
+                             (wU, b4)    = emitConst CUnit b3
+                         map (finishExec m) <$> emitApplyHandleM callFc h act2U [wU] b4
           (CtrlIOMap, [t0, t1, fTm, actTm]) =>
             runActWithArg callFc fullN [t0, t1, fTm] actTm $ \xUid, aTy, aClosed, b1 =>
               bindL (closMaskFor aTy aClosed) $ \aMask =>
@@ -216,15 +307,7 @@ mutual
                        if !(isIOType retT)
                          then bindL (cb.cbEnsureFnIO callFc fullN sArgs) $ \fnInfo =>
                               bindL (lowerRtArgList cb callFc lenv rtTerms b0) $ \(aUids, b1) =>
-                                case m of
-                                  ExecTail =>
-                                    if fnInfo.retTy == innerTy
-                                      then ok (InstTailCall fnInfo.fnIdx fnInfo.mangledName, aUids, b1)
-                                      else let (rUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1 in
-                                           map (finishExec ExecTail) <$> coerceUnionVal callFc rUid fnInfo.retTy innerTy b2
-                                  ExecVal =>
-                                    let (rUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1
-                                    in coerceUnionVal callFc rUid fnInfo.retTy innerTy b2
+                                finishNamedCall m callFc fnInfo aUids innerTy b1
                          else fallback
               else if S (length args) == ar then
                 lowerExecPure m cb callFc lenv (App callFc tm (PrimVal callFc WorldVal)) innerTy b0
@@ -268,26 +351,29 @@ mutual
                           LowerTarget -> FnBuilder -> LowerM RegionEnd
   lowerShortCircuitBool cb fc isAnd lhsTm rhsTm lenv tgt b0 =
     bindL (lowerExpr cb fc lenv lhsTm TBool b0) $ \(lUid, b1) =>
-      let (_, _, b2)         = enterSubRegion RgnSwitchArm [] b1
-          (shortVal, b3)     = emitConst (CBool (not isAnd)) b2
-          (shortArm, b4)     = finishSubRegion (terminateWith tgt shortVal b3)
-          (_, _, b5)         = enterSubRegion RgnSwitchArm [] b4
-      in bindL (lowerTail cb fc lenv (unwrapLazy fc rhsTm) tgt b5) $ \rhsEnd =>
-           let (rhsArm, b7) = finishSubRegion rhsEnd
-               (tArm, fArm) = if isAnd then (rhsArm, shortArm) else (shortArm, rhsArm)
+    bindL (prepLazyBranch cb fc lenv rhsTm tgt b1) $ \(rhsBr, b1a) =>
+      let (_, _, b2)     = enterSubRegion RgnSwitchArm [] b1a
+          (shortVal, b3) = emitConst (CBool (not isAnd)) b2
+      in bindL (finishSubRegionM (terminateWith tgt shortVal b3)) $ \(shortArm, b4) =>
+         let (_, _, b5) = enterSubRegion RgnSwitchArm [] b4 in
+         bindL (runLazyBranch cb fc lenv rhsBr tgt b5) $ \rhsEnd =>
+         bindL (finishSubRegionM rhsEnd) $ \(rhsArm, b7) =>
+           let (tArm, fArm) = if isAnd then (rhsArm, shortArm) else (shortArm, rhsArm)
            in ok (InstSwitch [(1, tArm)] fArm, [lUid], b7)
 
   lowerIfThenElse : LowerCallbacks -> FC -> Term vars -> Term vars -> Term vars -> LocalEnv vars ->
                     LowerTarget -> FnBuilder -> LowerM RegionEnd
   lowerIfThenElse cb fc condTm tTm fTm lenv tgt b0 =
     bindL (lowerExpr cb fc lenv condTm TBool b0) $ \(cUid, b1) =>
-      let (_, _, b2) = enterSubRegion RgnSwitchArm [] b1 in
-      bindL (lowerTail cb fc lenv (unwrapLazy fc tTm) tgt b2) $ \trueEnd =>
-        let (tArm, b4) = finishSubRegion trueEnd
-            (_, _, b5) = enterSubRegion RgnSwitchArm [] b4
-        in bindL (lowerTail cb fc lenv (unwrapLazy fc fTm) tgt b5) $ \falseEnd =>
-             let (fArm, b7) = finishSubRegion falseEnd
-             in ok (InstSwitch [(1, tArm)] fArm, [cUid], b7)
+    bindL (prepLazyBranch cb fc lenv tTm tgt b1) $ \(tBr, b1a) =>
+    bindL (prepLazyBranch cb fc lenv fTm tgt b1a) $ \(fBr, b1b) =>
+      let (_, _, b2) = enterSubRegion RgnSwitchArm [] b1b in
+      bindL (runLazyBranch cb fc lenv tBr tgt b2) $ \trueEnd =>
+      bindL (finishSubRegionM trueEnd) $ \(tArm, b4) =>
+        let (_, _, b5) = enterSubRegion RgnSwitchArm [] b4 in
+        bindL (runLazyBranch cb fc lenv fBr tgt b5) $ \falseEnd =>
+        bindL (finishSubRegionM falseEnd) $ \(fArm, b7) =>
+          ok (InstSwitch [(1, tArm)] fArm, [cUid], b7)
 
   public export
   lowerTail : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> LowerTarget ->
@@ -375,10 +461,6 @@ mutual
                       bindL (partitionCallArgs callFc ar gdef.type args lenv) $ \(sArgs, rtTerms, _) =>
                         bindL (cb.cbEnsureFn callFc fullN sArgs) $ \fnInfo =>
                         bindL (lowerRtArgList cb callFc lenv rtTerms b0) $ \(aUids, b1) =>
-                          if fnInfo.retTy == retTy
-                            then ok (InstTailCall fnInfo.fnIdx fnInfo.mangledName, aUids, b1)
-                            else let (rUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1 in
-                                 bindL (coerceUnionVal callFc rUid fnInfo.retTy retTy b2) $ \(cUid, b3) =>
-                                   ok (terminateWith tgt cUid b3)
+                          finishNamedCall ExecTail callFc fnInfo aUids retTy b1
                 else fallbackExpr
             _ => fallbackExpr

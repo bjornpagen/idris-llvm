@@ -26,7 +26,7 @@ mkParams : Nat -> List (Ty, OwnershipMode) -> (List UOpId, List UOpNode)
 mkParams _ [] = ([], [])
 mkParams idx ((t, m) :: rest) =
   let (ids, nds) = mkParams (S idx) rest
-  in (idx :: ids, MkUOpNode idx 0 t 0 [] (InstParam idx m) :: nds)
+  in (idx :: ids, (mkParamNode idx t 0 idx m).node :: nds)
 
 public export
 buildFusedDispatchST : FnGraph -> FnGraph -> String -> ST s (Maybe FnGraph)
@@ -39,138 +39,151 @@ buildFusedDispatchST calA calB name = do
       mswA <- lookupST nmA rA.term; mswB <- lookupST nmB rB.term
       case (mswA, mswB, rA.params, rB.params) of
         (Just swA, Just swB, (pA0 :: _), (_ :: _)) =>
-          case (swA.op, swA.arg, swB.op, swB.arg) of
-            (OpSwitch, ArgSwitch armsA defA, OpSwitch, ArgSwitch _ _) => do
-              let extraBParamSpec = drop 1 calB.params
-                  outParams       = calA.params ++ extraBParamSpec
-                  (pIds, pNodes)  = mkParams 0 outParams
-                  pMapPairs       = zip rA.params (take (length rA.params) pIds)
-                  extraBIds       = drop (length rA.params) pIds
-                  tagId           = length pNodes
-                  p0Out           = fromMaybe 0 (lookupAssoc pA0 pMapPairs)
-                  tagNd           = MkUOpNode tagId 0 (TInt W32 Unsigned) 0 [p0Out] InstTag
-                  r0              = MkRegionNode 0 Nothing RgnFnBody pIds [tagId] 0
-                  g0              = MkFnGraph name outParams calB.retTy 0 (pNodes ++ [tagNd]) [r0]
-              cache <- newSTTable (maxRgnCapI calA.regions)
-              gRef  <- newSTRef g0
-              let emitOneArm : RegionId -> ST s (Maybe RegionId)
-                  emitOneArm srcArm = do
-                    mc <- lookupST cache srcArm
-                    case mc of
-                      Just dstArm => pure (Just dstArm)
-                      Nothing => do
-                        mrnA <- lookupST rmA srcArm
-                        case mrnA of
-                          Nothing  => pure Nothing
-                          Just rnA => do
-                            g <- readSTRef gRef
-                            let dstArm = length g.regions
-                                newR   = MkRegionNode dstArm (Just 0) RgnSwitchArm [] [] 0
-                                g1     = { regions := g.regions ++ [newR] } g
-                            insertST cache srcArm dstArm
-                            mtnA <- lookupST nmA rnA.term
-                            case mtnA of
-                              Nothing  => pure Nothing
-                              Just tnA =>
-                                ifST (tnA.op == OpUnreachable || tnA.op == OpCrash) (do
-                                  let (tid, g2) = addDenseNode tnA.flags tnA.ty dstArm [] tnA.instr g1
-                                      rn'       = { term := tid } newR
-                                  writeSTRef gRef ({ regions := replaceRegion rn' g2.regions } g2)
-                                  pure (Just dstArm)) (
-                                  case tnA.src of
-                                    [retValA] => do
-                                      mrv <- lookupST nmA retValA
-                                      case mrv of
-                                        Nothing => pure Nothing
-                                        Just rv => do
-                                          lMap <- newSTTable (maxNodeCapI calA.nodes)
-                                          forEachST pMapPairs (\(k, v) => insertST lMap k v)
-                                          nextRef <- newSTRef (length g1.nodes)
-                                          ndsVec  <- newSTVec (length rnA.stmts + length rv.src)
-                                          stVec   <- newSTVec (length rnA.stmts)
-                                          okRef   <- newSTRef True
-                                          forEachST rnA.stmts (\sv => do
-                                            ok <- readSTRef okRef
-                                            whenST (ok && sv /= retValA) (do
-                                              mnd <- lookupST nmA sv
-                                              case mnd of
-                                                Nothing => writeSTRef okRef False
-                                                Just nd => do
-                                                  srcOk <- newSTRef True
-                                                  srcV  <- newSTVec (length nd.src)
-                                                  forEachST nd.src (\x => do
-                                                    mx <- lookupST lMap x
-                                                    case mx of
-                                                      Just y  => do _ <- pushSTVec srcV y; pure ()
-                                                      Nothing => writeSTRef srcOk False)
-                                                  sOk <- readSTRef srcOk
-                                                  ifST (not sOk) (writeSTRef okRef False) (do
-                                                    newSrc <- toListSTVec srcV
-                                                    nid    <- readSTRef nextRef; writeSTRef nextRef (S nid)
-                                                    insertST lMap sv nid
-                                                    _ <- pushSTVec ndsVec (MkUOpNode nid nd.flags nd.ty dstArm newSrc nd.instr)
-                                                    _ <- pushSTVec stVec nid; pure ())))
-                                          ok1 <- readSTRef okRef
-                                          ifST (not ok1) (pure Nothing) (
-                                            case matchConOrAtom rv of
-                                              Nothing         => pure Nothing
-                                              Just (sid, cid) => do
-                                                fVec <- newSTVec (length rv.src)
-                                                whenST (rv.op == OpCon) (
-                                                  forEachST rv.src (\fv => do
-                                                    ok <- readSTRef okRef
-                                                    whenST ok (do
-                                                      mf <- lookupST lMap fv
-                                                      case mf of
-                                                        Just y => do _ <- pushSTVec fVec y; pure ()
-                                                        Nothing => do
-                                                          mcf <- lookupST nmA fv
-                                                          case mcf of
-                                                            Just cf =>
-                                                              ifST (cf.op == OpConst) (do
-                                                                nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
-                                                                insertST lMap fv nid
-                                                                _ <- pushSTVec ndsVec (MkUOpNode nid cf.flags cf.ty dstArm cf.src cf.instr)
-                                                                _ <- pushSTVec fVec nid; pure ())
-                                                                (writeSTRef okRef False)
-                                                            Nothing => writeSTRef okRef False)))
-                                                ok2 <- readSTRef okRef
-                                                ifST (not ok2) (pure Nothing) (do
-                                                  mappedFields <- toListSTVec fVec
-                                                  stIds        <- toListSTVec stVec
-                                                  addedNds     <- toListSTVec ndsVec
-                                                  let g4   = { nodes   := g1.nodes ++ addedNds
-                                                             , regions := replaceRegion ({ stmts := stIds } newR) g1.regions } g1
-                                                      armB = switchArmFor swB (cast cid)
-                                                  mSubst <- canPeelArmST calB armB 0 sid cid mappedFields False True
-                                                  case mSubst of
-                                                    Nothing     => pure Nothing
-                                                    Just fSubst => do
-                                                      g5 <- spliceSubgraphST g4 calB dstArm armB (0 :: extraBIds) fSubst False 0 False
-                                                      writeSTRef gRef g5
-                                                      pure (Just dstArm)))
-                                    _ => pure Nothing)
-              armsVec <- newSTVec (length armsA)
-              allOk   <- newSTRef True
-              forEachST armsA (\(k, ar) => do
-                ok <- readSTRef allOk
-                whenST ok (do
-                  mDst <- emitOneArm ar
-                  case mDst of
-                    Nothing  => writeSTRef allOk False
-                    Just dst => do _ <- pushSTVec armsVec (k, dst); pure ()))
-              okA <- readSTRef allOk
-              ifST (not okA) (pure Nothing) (do
-                mDefOut <- emitOneArm defA
-                case mDefOut of
-                  Nothing     => pure Nothing
-                  Just defOut => do
-                    armsOut <- toListSTVec armsVec
-                    g2      <- readSTRef gRef
-                    let (swId, g3) = addDenseNode 0 TUnit 0 [tagId] (InstSwitch armsOut defOut) g2
-                        r0' = case lookupRegion 0 g3.regions of Just r => { term := swId } r; Nothing => { term := swId } r0
-                    pure (Just ({ regions := replaceRegion r0' g3.regions } g3)))
-            _ => pure Nothing
+          ifST (length rA.params /= length calA.params || length rB.params /= length calB.params) (pure Nothing) (
+            case (swA.instr, swB.instr) of
+              (InstSwitch armsA defA, InstSwitch armsB defB) => do
+                let extraBParamSpec = drop 1 calB.params
+                    outParams       = calA.params ++ extraBParamSpec
+                    (pIds, pNodes)  = mkParams 0 outParams
+                    pMapPairs       = zip rA.params (take (length rA.params) pIds)
+                    extraBIds       = drop (length rA.params) pIds
+                    tagId           = length pNodes
+                case lookupAssoc pA0 pMapPairs of
+                  Nothing    => pure Nothing
+                  Just p0Out => do
+                    let tagNd = (mkPureNode tagId 0 (TInt W32 Unsigned) 0 [p0Out] InstTag).node
+                        r0    = mkRootRegion 0 pIds [tagId] 0
+                        g0    = MkFnGraph name outParams calB.retTy 0 (pNodes ++ [tagNd]) [r0]
+                    cache <- newSTTable (maxRgnCapI calA.regions)
+                    gRef  <- newSTRef g0
+                    let emitOneArm : RegionId -> ST s (Maybe RegionId)
+                        emitOneArm srcArm = do
+                          mc <- lookupST cache srcArm
+                          case mc of
+                            Just dstArm => pure (Just dstArm)
+                            Nothing => do
+                              mrnA <- lookupST rmA srcArm
+                              case mrnA of
+                                Nothing  => pure Nothing
+                                Just rnA => do
+                                  g <- readSTRef gRef
+                                  let dstArm = maxRgnCapI g.regions
+                                      newR   = mkChildRegion dstArm 0 RgnSwitchArm [] [] 0
+                                      g1     = { regions := g.regions ++ [newR] } g
+                                  insertST cache srcArm dstArm
+                                  mtnA <- lookupST nmA rnA.term
+                                  case mtnA of
+                                    Nothing  => pure Nothing
+                                    Just tnA =>
+                                      case (tnA.instr, tnA.src) of
+                                        (InstUnreachable True, _) => do
+                                          let (tid, g2) = addDenseTermNode tnA.flags tnA.ty dstArm [] (InstUnreachable True) g1
+                                              rn'       = { term := tid } newR
+                                          writeSTRef gRef ({ regions := replaceRegion rn' g2.regions } g2)
+                                          pure (Just dstArm)
+                                        (InstUnreachable False, _) => pure Nothing
+                                        (InstCrash cause loc, []) => do
+                                          let (tid, g2) = addDenseTermNode tnA.flags tnA.ty dstArm [] (InstCrash cause loc) g1
+                                              rn'       = { term := tid } newR
+                                          writeSTRef gRef ({ regions := replaceRegion rn' g2.regions } g2)
+                                          pure (Just dstArm)
+                                        (InstReturn, [retValA]) => do
+                                          mrv <- lookupST nmA retValA
+                                          case mrv of
+                                            Nothing => pure Nothing
+                                            Just rv => do
+                                              lMap <- newSTTable (maxNodeCapI calA.nodes)
+                                              forEachST pMapPairs (\(k, v) => insertST lMap k v)
+                                              nextRef <- newSTRef (maxNodeCapI g1.nodes)
+                                              ndsVec  <- newSTVec (length rnA.stmts + length rv.src)
+                                              stVec   <- newSTVec (length rnA.stmts)
+                                              okRef   <- newSTRef True
+                                              forEachST rnA.stmts (\sv => do
+                                                ok <- readSTRef okRef
+                                                whenST (ok && sv /= retValA) (do
+                                                  mnd <- lookupST nmA sv
+                                                  case mnd of
+                                                    Nothing => writeSTRef okRef False
+                                                    Just nd =>
+                                                      ifST (not (null (argChildRegions nd.arg))
+                                                            || (opRole nd.op /= RolePure && opRole nd.op /= RoleStmt))
+                                                        (writeSTRef okRef False) (do
+                                                          mNewSrc <- mapStrictST (lookupST lMap) nd.src
+                                                          case mNewSrc of
+                                                            Nothing => writeSTRef okRef False
+                                                            Just newSrc => do
+                                                              nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
+                                                              case rebuildNodeChecked nid nd.flags nd.ty dstArm newSrc nd.instr of
+                                                                Nothing => writeSTRef okRef False
+                                                                Just cNd => do
+                                                                  insertST lMap sv nid
+                                                                  _ <- pushSTVec ndsVec cNd
+                                                                  _ <- pushSTVec stVec nid; pure ())))
+                                              ok1 <- readSTRef okRef
+                                              ifST (not ok1) (pure Nothing) (
+                                                case matchConOrAtom rv of
+                                                  Nothing         => pure Nothing
+                                                  Just (sid, cid) => do
+                                                    fVec <- newSTVec (length rv.src)
+                                                    whenST (rv.op == OpCon) (
+                                                      forEachST rv.src (\fv => do
+                                                        ok <- readSTRef okRef
+                                                        whenST ok (do
+                                                          mf <- lookupST lMap fv
+                                                          case mf of
+                                                            Just y => do _ <- pushSTVec fVec y; pure ()
+                                                            Nothing => do
+                                                              mcf <- lookupST nmA fv
+                                                              case mcf of
+                                                                Just cf =>
+                                                                  case cf.instr of
+                                                                    InstConst cv => do
+                                                                      nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
+                                                                      insertST lMap fv nid
+                                                                      _ <- pushSTVec ndsVec (mkPureNode nid cf.flags cf.ty dstArm [] (InstConst cv)).node
+                                                                      _ <- pushSTVec fVec nid; pure ()
+                                                                    _ => writeSTRef okRef False
+                                                                Nothing => writeSTRef okRef False)))
+                                                    ok2 <- readSTRef okRef
+                                                    ifST (not ok2) (pure Nothing) (do
+                                                      mappedFields <- toListSTVec fVec
+                                                      stIds        <- toListSTVec stVec
+                                                      addedNds     <- toListSTVec ndsVec
+                                                      let g4   = { nodes   := g1.nodes ++ addedNds
+                                                                 , regions := replaceRegion ({ stmts := stIds } newR) g1.regions } g1
+                                                          armB = lookupSwitchArm armsB defB (cast cid)
+                                                      mSubst <- canPeelArmST calB armB 0 sid cid mappedFields False True
+                                                      case mSubst of
+                                                        Nothing     => pure Nothing
+                                                        Just fSubst => do
+                                                          mG5 <- spliceSubgraphCheckedST g4 calB dstArm armB (0 :: extraBIds) fSubst False 0 False
+                                                          case mG5 of
+                                                            Nothing => pure Nothing
+                                                            Just g5 => do
+                                                              writeSTRef gRef g5
+                                                              pure (Just dstArm)))
+                                        _ => pure Nothing
+                    armsVec <- newSTVec (length armsA)
+                    allOk   <- newSTRef True
+                    forEachST armsA (\(k, ar) => do
+                      ok <- readSTRef allOk
+                      whenST ok (do
+                        mDst <- emitOneArm ar
+                        case mDst of
+                          Nothing  => writeSTRef allOk False
+                          Just dst => do _ <- pushSTVec armsVec (k, dst); pure ()))
+                    okA <- readSTRef allOk
+                    ifST (not okA) (pure Nothing) (do
+                      mDefOut <- emitOneArm defA
+                      case mDefOut of
+                        Nothing     => pure Nothing
+                        Just defOut => do
+                          armsOut <- toListSTVec armsVec
+                          g2      <- readSTRef gRef
+                          let (swId, g3) = addDenseTermNode 0 TUnit 0 [tagId] (InstSwitch armsOut defOut) g2
+                              r0' = case lookupRegion 0 g3.regions of Just r => { term := swId } r; Nothing => { term := swId } r0
+                          pure (Just ({ regions := replaceRegion r0' g3.regions } g3)))
+              _ => pure Nothing)
         _ => pure Nothing
     _ => pure Nothing
 
@@ -260,7 +273,7 @@ fuseInCallerST env callerIdx = do
                                                       Just (fIdx, fNm) => do
                                                         let newSrc = n1.src ++ drop 1 n2.src
                                                         insertST cNM s2 (retargetCall n2 fIdx fNm newSrc)
-                                                        insertST cNM s1 (MkUOpNode s1 0 TUnit rn.rgnId [] (InstConst CUnit))
+                                                        insertST cNM s1 (mkUnitTombstoneNode s1 rn.rgnId)
                                                         decCallCountST env calAIdx; decCallCountST env calBIdx
                                                         incCallCountST env fIdx
                                                         modifySTRef env.statsRef (\st => { dispatchesFused $= S } st)

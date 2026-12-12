@@ -9,6 +9,8 @@
 module UOp.Op
 
 import Data.List
+import Data.Maybe
+import Decidable.Equality
 import UOp.Bits
 import UOp.Types
 
@@ -577,69 +579,133 @@ aluArity AluPrmt     = 3
 aluArity AluInsert   = 3
 aluArity _           = 2
 
+||| Floating-point types that support hardware scalar arithmetic and IEEE/LLVM
+||| float conversions (`half`, `bfloat`, `float`, `double`). Packed 8-bit FP8
+||| encodings (`TF8E4M3`, `TF8E5M2`) lower as `i8`/`uchar` storage bits and
+||| enter arithmetic only via `CastBitcast` or `OpMma`.
+public export
+data IsArithFloat : Ty -> Type where
+  AFF16  : IsArithFloat TF16
+  AFBF16 : IsArithFloat TBF16
+  AFF32  : IsArithFloat TF32
+  AFF64  : IsArithFloat TF64
+
+public export
+isArithFloatTy : Ty -> Bool
+isArithFloatTy TF16  = True
+isArithFloatTy TBF16 = True
+isArithFloatTy TF32  = True
+isArithFloatTy TF64  = True
+isArithFloatTy _     = False
+
+public export
+decideArithFloat : (t : Ty) -> Maybe (IsArithFloat t)
+decideArithFloat TF16  = Just AFF16
+decideArithFloat TBF16 = Just AFBF16
+decideArithFloat TF32  = Just AFF32
+decideArithFloat TF64  = Just AFF64
+decideArithFloat _     = Nothing
+
+public export
+decBoolTrue : (b : Bool) -> Maybe (b = True)
+decBoolTrue True  = Just Refl
+decBoolTrue False = Nothing
+
+||| Primitive numeric or boolean scalar elements eligible for SIMD vector ALU
+||| (`AluSplat`, `AluExtract`, `AluInsert`, `AluZipLo`, `AluZipHi`) and raw
+||| `TBuffer` byte-buffer loads/stores. Excludes linear capabilities (`TReuseTok`,
+||| `THolePtr`), nested `TVec`, `TUnit`, `THandle`, `TChar`, and heap types.
+public export
+data IsPrimScalar : Ty -> Type where
+  PSInt   : IsPrimScalar (TInt w s)
+  PSFloat : IsArithFloat t -> IsPrimScalar t
+  PSBool  : IsPrimScalar TBool
+
+public export
+isPrimScalarTy : Ty -> Bool
+isPrimScalarTy (TInt _ _) = True
+isPrimScalarTy TBool      = True
+isPrimScalarTy t          = isArithFloatTy t
+
+public export
+decidePrimScalar : (t : Ty) -> Maybe (IsPrimScalar t)
+decidePrimScalar (TInt _ _) = Just PSInt
+decidePrimScalar TBool      = Just PSBool
+decidePrimScalar t          = map PSFloat (decideArithFloat t)
+
 ||| Data-driven unary ALU typing relation (makes ill-typed scalar ops unrepresentable).
 public export
 data AluUnaryTyping : AluOp -> Ty -> Ty -> Type where
   AUTNeg    : AluUnaryTyping AluNeg    (TInt w s) (TInt w s)
   AUTBitNot : AluUnaryTyping AluBitNot (TInt w s) (TInt w s)
   AUTNot    : AluUnaryTyping AluNot    TBool      TBool
-  AUTFNeg   : AluUnaryTyping AluFNeg   TF64       TF64
-  AUTSqrt   : AluUnaryTyping AluSqrt   TF64       TF64
-  AUTSin    : AluUnaryTyping AluSin    TF64       TF64
-  AUTCos    : AluUnaryTyping AluCos    TF64       TF64
-  AUTTan    : AluUnaryTyping AluTan    TF64       TF64
-  AUTASin   : AluUnaryTyping AluASin   TF64       TF64
-  AUTACos   : AluUnaryTyping AluACos   TF64       TF64
-  AUTATan   : AluUnaryTyping AluATan   TF64       TF64
-  AUTExp    : AluUnaryTyping AluExp    TF64       TF64
-  AUTLog    : AluUnaryTyping AluLog    TF64       TF64
-  AUTFloor  : AluUnaryTyping AluFloor  TF64       TF64
-  AUTCeil   : AluUnaryTyping AluCeil   TF64       TF64
-  AUTRecip  : AluUnaryTyping AluRecip  TF64       TF64
+  AUTFNeg   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluFNeg   t t
+  AUTSqrt   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluSqrt   t t
+  AUTSin    : {auto flt : IsArithFloat t} -> AluUnaryTyping AluSin    t t
+  AUTCos    : {auto flt : IsArithFloat t} -> AluUnaryTyping AluCos    t t
+  AUTTan    : {auto flt : IsArithFloat t} -> AluUnaryTyping AluTan    t t
+  AUTASin   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluASin   t t
+  AUTACos   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluACos   t t
+  AUTATan   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluATan   t t
+  AUTExp    : {auto flt : IsArithFloat t} -> AluUnaryTyping AluExp    t t
+  AUTLog    : {auto flt : IsArithFloat t} -> AluUnaryTyping AluLog    t t
+  AUTFloor  : {auto flt : IsArithFloat t} -> AluUnaryTyping AluFloor  t t
+  AUTCeil   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluCeil   t t
+  AUTRecip  : {auto flt : IsArithFloat t} -> AluUnaryTyping AluRecip  t t
   AUTPopcnt : AluUnaryTyping AluPopcnt (TInt w s) (TInt w s)
   AUTClz    : AluUnaryTyping AluClz    (TInt w s) (TInt w s)
   AUTCtz    : AluUnaryTyping AluCtz    (TInt w s) (TInt w s)
   AUTBswap  : AluUnaryTyping AluBswap  (TInt w s) (TInt w s)
-  AUTExp2   : AluUnaryTyping AluExp2   TF64       TF64
-  AUTLog2   : AluUnaryTyping AluLog2   TF64       TF64
-  AUTRsqrt  : AluUnaryTyping AluRsqrt  TF64       TF64
+  AUTExp2   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluExp2   t t
+  AUTLog2   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluLog2   t t
+  AUTRsqrt  : {auto flt : IsArithFloat t} -> AluUnaryTyping AluRsqrt  t t
+  AUTSplat  : {auto 0 pos : n > 0 = True} -> {auto sc : IsPrimScalar el} ->
+              AluUnaryTyping AluSplat el (TVec n el)
 
 ||| Data-driven binary ALU typing relation (covers all total binary ops).
 public export
 data AluBinTyping : AluOp -> Ty -> Ty -> Ty -> Type where
-  ABTAdd    : AluBinTyping AluAdd   (TInt w s) (TInt w s) (TInt w s)
-  ABTSub    : AluBinTyping AluSub   (TInt w s) (TInt w s) (TInt w s)
-  ABTMul    : AluBinTyping AluMul   (TInt w s) (TInt w s) (TInt w s)
-  ABTAnd    : AluBinTyping AluAnd   (TInt w s) (TInt w s) (TInt w s)
-  ABTOr     : AluBinTyping AluOr    (TInt w s) (TInt w s) (TInt w s)
-  ABTXor    : AluBinTyping AluXor   (TInt w s) (TInt w s) (TInt w s)
-  ABTShlS   : AluBinTyping AluShlS  (TInt w Signed) (TInt w Signed) (TInt w Signed)
-  ABTShlU   : AluBinTyping AluShlU  (TInt w Unsigned) (TInt w Unsigned) (TInt w Unsigned)
-  ABTShrS   : AluBinTyping AluShrS  (TInt w Signed) (TInt w Signed) (TInt w Signed)
-  ABTShrU   : AluBinTyping AluShrU  (TInt w Unsigned) (TInt w Unsigned) (TInt w Unsigned)
-  ABTMin    : AluBinTyping AluMin   (TInt w s) (TInt w s) (TInt w s)
-  ABTMax    : AluBinTyping AluMax   (TInt w s) (TInt w s) (TInt w s)
-  ABTRotl   : AluBinTyping AluRotl  (TInt w s) (TInt w s) (TInt w s)
-  ABTMulHi  : AluBinTyping AluMulHi (TInt w s) (TInt w s) (TInt w s)
-  ABTFAdd   : AluBinTyping AluFAdd  TF64 TF64 TF64
-  ABTFSub   : AluBinTyping AluFSub  TF64 TF64 TF64
-  ABTFMul   : AluBinTyping AluFMul  TF64 TF64 TF64
-  ABTFDiv   : AluBinTyping AluFDiv  TF64 TF64 TF64
-  ABTFPow   : AluBinTyping AluFPow  TF64 TF64 TF64
-  ABTEqInt  : AluBinTyping AluEq    (TInt w s) (TInt w s) TBool
-  ABTEqBool : AluBinTyping AluEq    TBool TBool TBool
-  ABTEqChar : AluBinTyping AluEq    TChar TChar TBool
-  ABTNeInt  : AluBinTyping AluNe    (TInt w s) (TInt w s) TBool
-  ABTNeBool : AluBinTyping AluNe    TBool TBool TBool
-  ABTNeChar : AluBinTyping AluNe    TChar TChar TBool
-  ABTSLt    : AluBinTyping AluSLt   (TInt w s) (TInt w s) TBool
-  ABTSLe    : AluBinTyping AluSLe   (TInt w s) (TInt w s) TBool
-  ABTULt    : AluBinTyping AluULt   (TInt w s) (TInt w s) TBool
-  ABTULe    : AluBinTyping AluULe   (TInt w s) (TInt w s) TBool
-  ABTFEq    : AluBinTyping AluFEq   TF64 TF64 TBool
-  ABTFNe    : AluBinTyping AluFNe   TF64 TF64 TBool
-  ABTFLt    : AluBinTyping AluFLt   TF64 TF64 TBool
-  ABTFLe    : AluBinTyping AluFLe   TF64 TF64 TBool
+  ABTAdd      : AluBinTyping AluAdd     (TInt w s) (TInt w s) (TInt w s)
+  ABTSub      : AluBinTyping AluSub     (TInt w s) (TInt w s) (TInt w s)
+  ABTMul      : AluBinTyping AluMul     (TInt w s) (TInt w s) (TInt w s)
+  ABTAnd      : AluBinTyping AluAnd     (TInt w s) (TInt w s) (TInt w s)
+  ABTOr       : AluBinTyping AluOr      (TInt w s) (TInt w s) (TInt w s)
+  ABTXor      : AluBinTyping AluXor     (TInt w s) (TInt w s) (TInt w s)
+  ABTShlS     : AluBinTyping AluShlS    (TInt w Signed) (TInt w Signed) (TInt w Signed)
+  ABTShlU     : AluBinTyping AluShlU    (TInt w Unsigned) (TInt w Unsigned) (TInt w Unsigned)
+  ABTShrS     : AluBinTyping AluShrS    (TInt w Signed) (TInt w Signed) (TInt w Signed)
+  ABTShrU     : AluBinTyping AluShrU    (TInt w Unsigned) (TInt w Unsigned) (TInt w Unsigned)
+  ABTMin      : AluBinTyping AluMin     (TInt w s) (TInt w s) (TInt w s)
+  ABTMinFloat : {auto flt : IsArithFloat t} -> AluBinTyping AluMin t t t
+  ABTMax      : AluBinTyping AluMax     (TInt w s) (TInt w s) (TInt w s)
+  ABTMaxFloat : {auto flt : IsArithFloat t} -> AluBinTyping AluMax t t t
+  ABTRotl     : AluBinTyping AluRotl    (TInt w s) (TInt w s) (TInt w s)
+  ABTMulHi    : AluBinTyping AluMulHi   (TInt w s) (TInt w s) (TInt w s)
+  ABTFAdd     : {auto flt : IsArithFloat t} -> AluBinTyping AluFAdd t t t
+  ABTFSub     : {auto flt : IsArithFloat t} -> AluBinTyping AluFSub t t t
+  ABTFMul     : {auto flt : IsArithFloat t} -> AluBinTyping AluFMul t t t
+  ABTFDiv     : {auto flt : IsArithFloat t} -> AluBinTyping AluFDiv t t t
+  ABTFPow     : {auto flt : IsArithFloat t} -> AluBinTyping AluFPow t t t
+  ABTEqInt    : AluBinTyping AluEq      (TInt w s) (TInt w s) TBool
+  ABTEqBool   : AluBinTyping AluEq      TBool TBool TBool
+  ABTEqChar   : AluBinTyping AluEq      TChar TChar TBool
+  ABTNeInt    : AluBinTyping AluNe      (TInt w s) (TInt w s) TBool
+  ABTNeBool   : AluBinTyping AluNe      TBool TBool TBool
+  ABTNeChar   : AluBinTyping AluNe      TChar TChar TBool
+  ABTSLt      : AluBinTyping AluSLt     (TInt w s) (TInt w s) TBool
+  ABTSLe      : AluBinTyping AluSLe     (TInt w s) (TInt w s) TBool
+  ABTULt      : AluBinTyping AluULt     (TInt w s) (TInt w s) TBool
+  ABTULe      : AluBinTyping AluULe     (TInt w s) (TInt w s) TBool
+  ABTFEq      : {auto flt : IsArithFloat t} -> AluBinTyping AluFEq t t TBool
+  ABTFNe      : {auto flt : IsArithFloat t} -> AluBinTyping AluFNe t t TBool
+  ABTFLt      : {auto flt : IsArithFloat t} -> AluBinTyping AluFLt t t TBool
+  ABTFLe      : {auto flt : IsArithFloat t} -> AluBinTyping AluFLe t t TBool
+  ABTLut4     : {auto 0 okIdx : widthBits wIdx <= widthBits wTbl = True} ->
+                {auto 0 okDst : widthBits wDst <= widthBits wTbl = True} ->
+                AluBinTyping AluLut4 (TInt wIdx sIdx) (TInt wTbl sTbl) (TInt wDst sDst)
+  ABTExtract  : {auto sc : IsPrimScalar el} -> AluBinTyping AluExtract (TVec n el) (TInt w s) el
+  ABTZipLo    : {auto sc : IsPrimScalar el} -> AluBinTyping AluZipLo   (TVec n el) (TVec n el) (TVec n el)
+  ABTZipHi    : {auto sc : IsPrimScalar el} -> AluBinTyping AluZipHi   (TVec n el) (TVec n el) (TVec n el)
 
 ||| Data-driven guarded division/remainder ALU typing relation.
 public export
@@ -649,81 +715,230 @@ data AluDivTyping : AluOp -> Ty -> Type where
   ADTEuclidDiv : AluDivTyping AluEuclidDiv (TInt w Signed)
   ADTEuclidMod : AluDivTyping AluEuclidMod (TInt w Signed)
 
-||| Decidable mirror of `AluUnaryTyping` / `AluBinTyping` / `AluDivTyping` for `verifyFn`.
+||| Data-driven ternary ALU typing relation.
+public export
+data AluTernaryTyping : AluOp -> Ty -> Ty -> Ty -> Ty -> Type where
+  ATTFma    : {auto flt : IsArithFloat t} -> AluTernaryTyping AluFma t t t t
+  ATTLop3   : AluTernaryTyping (AluLop3 imm) (TInt w s) (TInt w s) (TInt w s) (TInt w s)
+  ATTPrmt   : AluTernaryTyping AluPrmt (TInt W32 s) (TInt W32 s) (TInt W32 s) (TInt W32 s)
+  ATTInsert : {auto sc : IsPrimScalar el} -> AluTernaryTyping AluInsert (TVec n el) el (TInt w s) (TVec n el)
+
+||| Single authoritative ALU typing relation unifying unary, binary, guarded-div,
+||| and ternary ALU ops; both `Typed` and `Arena.verifyFn` derive from this.
+public export
+data AluTyping : AluOp -> List Ty -> Ty -> Type where
+  ATUnary   : AluUnaryTyping op a r -> AluTyping op [a] r
+  ATBin     : AluBinTyping op a b r -> AluTyping op [a, b] r
+  ATDiv     : AluDivTyping op a -> AluTyping op [a, a] a
+  ATTernary : AluTernaryTyping op a b c r -> AluTyping op [a, b, c] r
+
+public export
+decideUnaryInt : (op : AluOp) -> ({w : Width} -> {s : Signedness} -> AluUnaryTyping op (TInt w s) (TInt w s)) ->
+                 (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideUnaryInt _ ctor [TInt w1 s1] (TInt w2 s2) =
+  case (decEqWidth w1 w2, decEqSignedness s1 s2) of
+    (Yes Refl, Yes Refl) => Just (ATUnary ctor)
+    _                    => Nothing
+decideUnaryInt _ _ _ _ = Nothing
+
+public export
+decideUnaryFloat : (op : AluOp) -> ({t : Ty} -> {auto flt : IsArithFloat t} -> AluUnaryTyping op t t) ->
+                   (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideUnaryFloat _ ctor [t] r =
+  case (decideArithFloat t, decEqTy t r) of
+    (Just flt, Yes Refl) => Just (ATUnary (ctor {flt}))
+    _                    => Nothing
+decideUnaryFloat _ _ _ _ = Nothing
+
+public export
+decideBinInt : (op : AluOp) -> ({w : Width} -> {s : Signedness} -> AluBinTyping op (TInt w s) (TInt w s) (TInt w s)) ->
+               (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideBinInt _ ctor [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
+  case (decEqWidth w1 w2, decEqWidth w1 w3) of
+    (Yes Refl, Yes Refl) =>
+      case (decEqSignedness s1 s2, decEqSignedness s1 s3) of
+        (Yes Refl, Yes Refl) => Just (ATBin ctor)
+        _ => Nothing
+    _ => Nothing
+decideBinInt _ _ _ _ = Nothing
+
+public export
+decideBinSignedInt : (op : AluOp) -> (sgn : Signedness) ->
+                     ({w : Width} -> AluBinTyping op (TInt w sgn) (TInt w sgn) (TInt w sgn)) ->
+                     (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideBinSignedInt _ sgn ctor [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
+  case (decEqWidth w1 w2, decEqWidth w1 w3) of
+    (Yes Refl, Yes Refl) =>
+      case (decEqSignedness s1 sgn, decEqSignedness s2 sgn, decEqSignedness s3 sgn) of
+        (Yes Refl, Yes Refl, Yes Refl) => Just (ATBin ctor)
+        _ => Nothing
+    _ => Nothing
+decideBinSignedInt _ _ _ _ _ = Nothing
+
+public export
+decideDivInt : (op : AluOp) -> (sgn : Signedness) ->
+               ({w : Width} -> AluDivTyping op (TInt w sgn)) ->
+               (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideDivInt _ sgn ctor [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
+  case (decEqWidth w1 w2, decEqWidth w1 w3) of
+    (Yes Refl, Yes Refl) =>
+      case (decEqSignedness s1 sgn, decEqSignedness s2 sgn, decEqSignedness s3 sgn) of
+        (Yes Refl, Yes Refl, Yes Refl) => Just (ATDiv ctor)
+        _ => Nothing
+    _ => Nothing
+decideDivInt _ _ _ _ _ = Nothing
+
+public export
+decideBinFloat : (op : AluOp) -> ({t : Ty} -> {auto flt : IsArithFloat t} -> AluBinTyping op t t t) ->
+                 (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideBinFloat _ ctor [t1, t2] r =
+  case (decideArithFloat t1, decEqTy t1 t2, decEqTy t1 r) of
+    (Just flt, Yes Refl, Yes Refl) => Just (ATBin (ctor {flt}))
+    _ => Nothing
+decideBinFloat _ _ _ _ = Nothing
+
+public export
+decideIntCmp : (op : AluOp) -> ({w : Width} -> {s : Signedness} -> AluBinTyping op (TInt w s) (TInt w s) TBool) ->
+               (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideIntCmp _ ctor [TInt w1 s1, TInt w2 s2] TBool =
+  case (decEqWidth w1 w2, decEqSignedness s1 s2) of
+    (Yes Refl, Yes Refl) => Just (ATBin ctor)
+    _ => Nothing
+decideIntCmp _ _ _ _ = Nothing
+
+public export
+decideFloatCmp : (op : AluOp) -> ({t : Ty} -> {auto flt : IsArithFloat t} -> AluBinTyping op t t TBool) ->
+                 (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideFloatCmp _ ctor [t1, t2] TBool =
+  case (decideArithFloat t1, decEqTy t1 t2) of
+    (Just flt, Yes Refl) => Just (ATBin (ctor {flt}))
+    _ => Nothing
+decideFloatCmp _ _ _ _ = Nothing
+
+public export
+decideVecZip : (op : AluOp) -> ({n : Nat} -> {el : Ty} -> {auto sc : IsPrimScalar el} -> AluBinTyping op (TVec n el) (TVec n el) (TVec n el)) ->
+               (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideVecZip _ ctor [TVec n1 e1, TVec n2 e2] (TVec n3 e3) =
+  case (decidePrimScalar e1, decEq n1 n2, decEq n1 n3) of
+    (Just sc, Yes Refl, Yes Refl) =>
+      case (decEqTy e1 e2, decEqTy e1 e3) of
+        (Yes Refl, Yes Refl) => Just (ATBin (ctor {sc}))
+        _ => Nothing
+    _ => Nothing
+decideVecZip _ _ _ _ = Nothing
+
+||| Single-source decision procedure for `AluTyping`.
+public export
+decideAluTyping : (op : AluOp) -> (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideAluTyping AluNeg        args r = decideUnaryInt   AluNeg    AUTNeg    args r
+decideAluTyping AluBitNot     args r = decideUnaryInt   AluBitNot AUTBitNot args r
+decideAluTyping AluPopcnt     args r = decideUnaryInt   AluPopcnt AUTPopcnt args r
+decideAluTyping AluClz        args r = decideUnaryInt   AluClz    AUTClz    args r
+decideAluTyping AluCtz        args r = decideUnaryInt   AluCtz    AUTCtz    args r
+decideAluTyping AluBswap      args r = decideUnaryInt   AluBswap  AUTBswap  args r
+decideAluTyping AluNot        [TBool] TBool = Just (ATUnary AUTNot)
+decideAluTyping AluFNeg       args r = decideUnaryFloat AluFNeg   AUTFNeg   args r
+decideAluTyping AluSqrt       args r = decideUnaryFloat AluSqrt   AUTSqrt   args r
+decideAluTyping AluSin        args r = decideUnaryFloat AluSin    AUTSin    args r
+decideAluTyping AluCos        args r = decideUnaryFloat AluCos    AUTCos    args r
+decideAluTyping AluTan        args r = decideUnaryFloat AluTan    AUTTan    args r
+decideAluTyping AluASin       args r = decideUnaryFloat AluASin   AUTASin   args r
+decideAluTyping AluACos       args r = decideUnaryFloat AluACos   AUTACos   args r
+decideAluTyping AluATan       args r = decideUnaryFloat AluATan   AUTATan   args r
+decideAluTyping AluExp        args r = decideUnaryFloat AluExp    AUTExp    args r
+decideAluTyping AluLog        args r = decideUnaryFloat AluLog    AUTLog    args r
+decideAluTyping AluFloor      args r = decideUnaryFloat AluFloor  AUTFloor  args r
+decideAluTyping AluCeil       args r = decideUnaryFloat AluCeil   AUTCeil   args r
+decideAluTyping AluRecip      args r = decideUnaryFloat AluRecip  AUTRecip  args r
+decideAluTyping AluExp2       args r = decideUnaryFloat AluExp2   AUTExp2   args r
+decideAluTyping AluLog2       args r = decideUnaryFloat AluLog2   AUTLog2   args r
+decideAluTyping AluRsqrt      args r = decideUnaryFloat AluRsqrt  AUTRsqrt  args r
+decideAluTyping AluSplat      [el] (TVec n el') =
+  case (decBoolTrue (n > 0), decidePrimScalar el, decEqTy el el') of
+    (Just pos, Just sc, Yes Refl) => Just (ATUnary (AUTSplat {pos} {sc}))
+    _ => Nothing
+decideAluTyping AluAdd        args r = decideBinInt       AluAdd       ABTAdd   args r
+decideAluTyping AluSub        args r = decideBinInt       AluSub       ABTSub   args r
+decideAluTyping AluMul        args r = decideBinInt       AluMul       ABTMul   args r
+decideAluTyping AluAnd        args r = decideBinInt       AluAnd       ABTAnd   args r
+decideAluTyping AluOr         args r = decideBinInt       AluOr        ABTOr    args r
+decideAluTyping AluXor        args r = decideBinInt       AluXor       ABTXor   args r
+decideAluTyping AluRotl       args r = decideBinInt       AluRotl      ABTRotl  args r
+decideAluTyping AluMulHi      args r = decideBinInt       AluMulHi     ABTMulHi args r
+decideAluTyping AluMin        [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
+  decideBinInt AluMin ABTMin [TInt w1 s1, TInt w2 s2] (TInt w3 s3)
+decideAluTyping AluMin        args r = decideBinFloat AluMin ABTMinFloat args r
+decideAluTyping AluMax        [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
+  decideBinInt AluMax ABTMax [TInt w1 s1, TInt w2 s2] (TInt w3 s3)
+decideAluTyping AluMax        args r = decideBinFloat AluMax ABTMaxFloat args r
+decideAluTyping AluShlS       args r = decideBinSignedInt AluShlS      Signed   ABTShlS      args r
+decideAluTyping AluShlU       args r = decideBinSignedInt AluShlU      Unsigned ABTShlU      args r
+decideAluTyping AluShrS       args r = decideBinSignedInt AluShrS      Signed   ABTShrS      args r
+decideAluTyping AluShrU       args r = decideBinSignedInt AluShrU      Unsigned ABTShrU      args r
+decideAluTyping AluUDiv       args r = decideDivInt       AluUDiv      Unsigned ADTUDiv      args r
+decideAluTyping AluURem       args r = decideDivInt       AluURem      Unsigned ADTURem      args r
+decideAluTyping AluEuclidDiv  args r = decideDivInt       AluEuclidDiv Signed   ADTEuclidDiv args r
+decideAluTyping AluEuclidMod  args r = decideDivInt       AluEuclidMod Signed   ADTEuclidMod args r
+decideAluTyping AluFAdd       args r = decideBinFloat     AluFAdd      ABTFAdd  args r
+decideAluTyping AluFSub       args r = decideBinFloat     AluFSub      ABTFSub  args r
+decideAluTyping AluFMul       args r = decideBinFloat     AluFMul      ABTFMul  args r
+decideAluTyping AluFDiv       args r = decideBinFloat     AluFDiv      ABTFDiv  args r
+decideAluTyping AluFPow       args r = decideBinFloat     AluFPow      ABTFPow  args r
+decideAluTyping AluFma        [t1, t2, t3] r =
+  case decideArithFloat t1 of
+    Just flt =>
+      case (decEqTy t1 t2, decEqTy t1 t3, decEqTy t1 r) of
+        (Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary (ATTFma {flt}))
+        _ => Nothing
+    Nothing => Nothing
+decideAluTyping (AluLop3 _)   [TInt w1 s1, TInt w2 s2, TInt w3 s3] (TInt w4 s4) =
+  case (decEqWidth w1 w2, decEqWidth w1 w3, decEqWidth w1 w4) of
+    (Yes Refl, Yes Refl, Yes Refl) =>
+      case (decEqSignedness s1 s2, decEqSignedness s1 s3, decEqSignedness s1 s4) of
+        (Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary ATTLop3)
+        _ => Nothing
+    _ => Nothing
+decideAluTyping AluPrmt       [TInt W32 s1, TInt W32 s2, TInt W32 s3] (TInt W32 s4) =
+  case (decEqSignedness s1 s2, decEqSignedness s1 s3, decEqSignedness s1 s4) of
+    (Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary ATTPrmt)
+    _ => Nothing
+decideAluTyping AluLut4       [TInt wIdx _, TInt wTbl _] (TInt wDst _) =
+  case (decBoolTrue (widthBits wIdx <= widthBits wTbl), decBoolTrue (widthBits wDst <= widthBits wTbl)) of
+    (Just okIdx, Just okDst) => Just (ATBin (ABTLut4 {okIdx} {okDst}))
+    _ => Nothing
+decideAluTyping AluExtract    [TVec _ el, TInt _ _] r =
+  case (decidePrimScalar el, decEqTy el r) of
+    (Just sc, Yes Refl) => Just (ATBin (ABTExtract {sc}))
+    _                   => Nothing
+decideAluTyping AluInsert     [TVec n el, el', TInt _ _] (TVec n' el'') =
+  case (decidePrimScalar el, decEq n n') of
+    (Just sc, Yes Refl) =>
+      case (decEqTy el el', decEqTy el el'') of
+        (Yes Refl, Yes Refl) => Just (ATTernary (ATTInsert {sc}))
+        _ => Nothing
+    _ => Nothing
+decideAluTyping AluZipLo      args r = decideVecZip   AluZipLo ABTZipLo args r
+decideAluTyping AluZipHi      args r = decideVecZip   AluZipHi ABTZipHi args r
+decideAluTyping AluEq         [TInt w1 s1, TInt w2 s2] TBool = decideIntCmp AluEq ABTEqInt [TInt w1 s1, TInt w2 s2] TBool
+decideAluTyping AluEq         [TBool, TBool]           TBool = Just (ATBin ABTEqBool)
+decideAluTyping AluEq         [TChar, TChar]           TBool = Just (ATBin ABTEqChar)
+decideAluTyping AluNe         [TInt w1 s1, TInt w2 s2] TBool = decideIntCmp AluNe ABTNeInt [TInt w1 s1, TInt w2 s2] TBool
+decideAluTyping AluNe         [TBool, TBool]           TBool = Just (ATBin ABTNeBool)
+decideAluTyping AluNe         [TChar, TChar]           TBool = Just (ATBin ABTNeChar)
+decideAluTyping AluSLt        args r = decideIntCmp   AluSLt   ABTSLt   args r
+decideAluTyping AluSLe        args r = decideIntCmp   AluSLe   ABTSLe   args r
+decideAluTyping AluULt        args r = decideIntCmp   AluULt   ABTULt   args r
+decideAluTyping AluULe        args r = decideIntCmp   AluULe   ABTULe   args r
+decideAluTyping AluFEq        args r = decideFloatCmp AluFEq   ABTFEq   args r
+decideAluTyping AluFNe        args r = decideFloatCmp AluFNe   ABTFNe   args r
+decideAluTyping AluFLt        args r = decideFloatCmp AluFLt   ABTFLt   args r
+decideAluTyping AluFLe        args r = decideFloatCmp AluFLe   ABTFLe   args r
+decideAluTyping _ _ _ = Nothing
+
+||| Boolean view of `AluTyping` derived directly from `decideAluTyping`.
 public export
 aluTypesOk : AluOp -> List Ty -> Ty -> Bool
-aluTypesOk AluNeg [TInt w s] r = r == TInt w s
-aluTypesOk AluBitNot [TInt w s] r = r == TInt w s
-aluTypesOk AluPopcnt [TInt w s] r = r == TInt w s
-aluTypesOk AluClz [TInt w s] r = r == TInt w s
-aluTypesOk AluCtz [TInt w s] r = r == TInt w s
-aluTypesOk AluBswap [TInt w s] r = r == TInt w s
-aluTypesOk AluNot [TBool] TBool = True
-aluTypesOk AluFNeg [t] r = isFloatTy t && r == t
-aluTypesOk AluSqrt [t] r = isFloatTy t && r == t
-aluTypesOk AluSin [t] r = isFloatTy t && r == t
-aluTypesOk AluCos [t] r = isFloatTy t && r == t
-aluTypesOk AluTan [t] r = isFloatTy t && r == t
-aluTypesOk AluASin [t] r = isFloatTy t && r == t
-aluTypesOk AluACos [t] r = isFloatTy t && r == t
-aluTypesOk AluATan [t] r = isFloatTy t && r == t
-aluTypesOk AluExp [t] r = isFloatTy t && r == t
-aluTypesOk AluLog [t] r = isFloatTy t && r == t
-aluTypesOk AluFloor [t] r = isFloatTy t && r == t
-aluTypesOk AluCeil [t] r = isFloatTy t && r == t
-aluTypesOk AluRecip [t] r = isFloatTy t && r == t
-aluTypesOk AluExp2 [t] r = isFloatTy t && r == t
-aluTypesOk AluLog2 [t] r = isFloatTy t && r == t
-aluTypesOk AluRsqrt [t] r = isFloatTy t && r == t
-aluTypesOk AluSplat [el] (TVec n el') = n > 0 && isUnboxedScalar el && el == el'
-aluTypesOk AluAdd [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
-aluTypesOk AluSub [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
-aluTypesOk AluMul [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
-aluTypesOk AluAnd [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
-aluTypesOk AluOr  [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
-aluTypesOk AluXor [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
-aluTypesOk AluRotl [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
-aluTypesOk AluMulHi [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
-aluTypesOk AluMin [t1, t2] r = (isFloatTy t1 || (case t1 of TInt _ _ => True; _ => False)) && t1 == t2 && r == t1
-aluTypesOk AluMax [t1, t2] r = (isFloatTy t1 || (case t1 of TInt _ _ => True; _ => False)) && t1 == t2 && r == t1
-aluTypesOk AluShlS [TInt w1 Signed, TInt w2 Signed] r = w1 == w2 && r == TInt w1 Signed
-aluTypesOk AluShlU [TInt w1 Unsigned, TInt w2 Unsigned] r = w1 == w2 && r == TInt w1 Unsigned
-aluTypesOk AluShrS [TInt w1 Signed, TInt w2 Signed] r = w1 == w2 && r == TInt w1 Signed
-aluTypesOk AluShrU [TInt w1 Unsigned, TInt w2 Unsigned] r = w1 == w2 && r == TInt w1 Unsigned
-aluTypesOk AluUDiv [TInt w1 Unsigned, TInt w2 Unsigned] r = w1 == w2 && r == TInt w1 Unsigned
-aluTypesOk AluURem [TInt w1 Unsigned, TInt w2 Unsigned] r = w1 == w2 && r == TInt w1 Unsigned
-aluTypesOk AluEuclidDiv [TInt w1 Signed, TInt w2 Signed] r = w1 == w2 && r == TInt w1 Signed
-aluTypesOk AluEuclidMod [TInt w1 Signed, TInt w2 Signed] r = w1 == w2 && r == TInt w1 Signed
-aluTypesOk AluFAdd [t1, t2] r = isFloatTy t1 && t1 == t2 && r == t1
-aluTypesOk AluFSub [t1, t2] r = isFloatTy t1 && t1 == t2 && r == t1
-aluTypesOk AluFMul [t1, t2] r = isFloatTy t1 && t1 == t2 && r == t1
-aluTypesOk AluFDiv [t1, t2] r = isFloatTy t1 && t1 == t2 && r == t1
-aluTypesOk AluFPow [t1, t2] r = isFloatTy t1 && t1 == t2 && r == t1
-aluTypesOk AluFma [t1, t2, t3] r = isFloatTy t1 && t1 == t2 && t1 == t3 && r == t1
-aluTypesOk (AluLop3 _) [TInt w1 s1, TInt w2 s2, TInt w3 s3] r =
-  w1 == w2 && w1 == w3 && s1 == s2 && s1 == s3 && r == TInt w1 s1
-aluTypesOk AluPrmt [TInt W32 s1, TInt W32 s2, TInt W32 s3] r =
-  s1 == s2 && s1 == s3 && r == TInt W32 s1
-aluTypesOk AluLut4 [a, b] r = isUnboxedScalar a && isUnboxedScalar b && isUnboxedScalar r
-aluTypesOk AluExtract [TVec _ el, TInt _ _] r = r == el
-aluTypesOk AluInsert [TVec n el, el', TInt _ _] r = el == el' && r == TVec n el
-aluTypesOk AluZipLo [TVec n1 el1, TVec n2 el2] r = n1 == n2 && el1 == el2 && r == TVec n1 el1
-aluTypesOk AluZipHi [TVec n1 el1, TVec n2 el2] r = n1 == n2 && el1 == el2 && r == TVec n1 el1
-aluTypesOk AluEq [TInt w1 s1, TInt w2 s2] TBool = w1 == w2 && s1 == s2
-aluTypesOk AluEq [TBool, TBool] TBool = True
-aluTypesOk AluEq [TChar, TChar] TBool = True
-aluTypesOk AluNe [TInt w1 s1, TInt w2 s2] TBool = w1 == w2 && s1 == s2
-aluTypesOk AluNe [TBool, TBool] TBool = True
-aluTypesOk AluNe [TChar, TChar] TBool = True
-aluTypesOk AluSLt [TInt w1 s1, TInt w2 s2] TBool = w1 == w2 && s1 == s2
-aluTypesOk AluSLe [TInt w1 s1, TInt w2 s2] TBool = w1 == w2 && s1 == s2
-aluTypesOk AluULt [TInt w1 s1, TInt w2 s2] TBool = w1 == w2 && s1 == s2
-aluTypesOk AluULe [TInt w1 s1, TInt w2 s2] TBool = w1 == w2 && s1 == s2
-aluTypesOk AluFEq [t1, t2] TBool = isFloatTy t1 && t1 == t2
-aluTypesOk AluFNe [t1, t2] TBool = isFloatTy t1 && t1 == t2
-aluTypesOk AluFLt [t1, t2] TBool = isFloatTy t1 && t1 == t2
-aluTypesOk AluFLe [t1, t2] TBool = isFloatTy t1 && t1 == t2
-aluTypesOk _ _ _ = False
+aluTypesOk op args res = isJust (decideAluTyping op args res)
 
 -- Cast ops with strict capability-unforgeable typing
 
@@ -781,78 +996,140 @@ public export
 Show CastOp where
   show = castOpName
 
-||| Strictly typed scalar/numeric casts.
+||| Strictly typed scalar/numeric casts (single source of truth for `Typed` and `Arena.verifyFn`).
 ||| By construction, NO `CastOp` can ever target `TReuseTok`, `THolePtr`, or any
 ||| heap-managed type (forging capabilities via cast is unrepresentable).
+||| Floating-point conversions admit `IsArithFloat` (`TF16`, `TBF16`, `TF32`, `TF64`),
+||| matching LLVM `sitofp`/`uitofp`/`fptosi`/`fptoui`/`fpext`/`fptrunc`; packed FP8
+||| storage bytes (`TF8E4M3`, `TF8E5M2`) convert only via `CastBitcast`.
 public export
 data CastTyping : CastOp -> Ty -> Ty -> Type where
-  CTZExt      : {auto 0 ok : widthBits w1 < widthBits w2 = True} ->
-                CastTyping CastZExt (TInt w1 s1) (TInt w2 s2)
-  CTSExt      : {auto 0 ok : widthBits w1 < widthBits w2 = True} ->
-                CastTyping CastSExt (TInt w1 s1) (TInt w2 s2)
-  CTTrunc     : {auto 0 ok : widthBits w2 < widthBits w1 = True} ->
-                CastTyping CastTrunc (TInt w1 s1) (TInt w2 s2)
-  CTSIToFP    : CastTyping CastSIToFP (TInt w Signed) TF64
-  CTUIToFP    : CastTyping CastUIToFP (TInt w Unsigned) TF64
-  CTFPToSI    : CastTyping CastFPToSI TF64 (TInt w Signed)
-  CTFPToUI    : CastTyping CastFPToUI TF64 (TInt w Unsigned)
-  CTBitcast   : CanBitcast a b -> CastTyping CastBitcast a b
-  CTNumWiden  : CastTyping CastNumWiden (TInt w s) TBig
-  CTNumNarrow : CastTyping CastNumNarrow TBig (TInt w s)
+  CTZExt           : {auto 0 ok : widthBits w1 < widthBits w2 = True} ->
+                     CastTyping CastZExt (TInt w1 s1) (TInt w2 s2)
+  CTSExt           : {auto 0 ok : widthBits w1 < widthBits w2 = True} ->
+                     CastTyping CastSExt (TInt w1 s1) (TInt w2 s2)
+  CTTrunc          : {auto 0 ok : widthBits w2 < widthBits w1 = True} ->
+                     CastTyping CastTrunc (TInt w1 s1) (TInt w2 s2)
+  CTSIToFP         : {auto flt : IsArithFloat b} ->
+                     CastTyping CastSIToFP (TInt w Signed) b
+  CTUIToFP         : {auto flt : IsArithFloat b} ->
+                     CastTyping CastUIToFP (TInt w Unsigned) b
+  CTFPToSI         : {auto flt : IsArithFloat a} ->
+                     CastTyping CastFPToSI a (TInt w Signed)
+  CTFPToUI         : {auto flt : IsArithFloat a} ->
+                     CastTyping CastFPToUI a (TInt w Unsigned)
+  CTBitcast        : CanBitcast a b -> CastTyping CastBitcast a b
+  CTNumWiden       : CastTyping CastNumWiden (TInt w s) TBig
+  CTNumWidenFloat  : {auto fltA : IsArithFloat a} -> {auto fltB : IsArithFloat b} ->
+                     {auto 0 ok : floatRank a < floatRank b = True} ->
+                     CastTyping CastNumWiden a b
+  CTNumNarrow      : CastTyping CastNumNarrow TBig (TInt w s)
+  CTNumNarrowFloat : {auto fltA : IsArithFloat a} -> {auto fltB : IsArithFloat b} ->
+                     {auto 0 ok : floatRank b < floatRank a = True} ->
+                     CastTyping CastNumNarrow a b
 
 public export
+decideBitcast : (a, b : Ty) -> Maybe (CanBitcast a b)
+decideBitcast (TInt w1 _) (TInt w2 _) =
+  case decEqWidth w1 w2 of
+    Yes Refl => Just BitcastIntSign
+    No  _    => Nothing
+decideBitcast (TInt W64 _) TF64 = Just BitcastI64F64
+decideBitcast TF64 (TInt W64 _) = Just BitcastF64I64
+decideBitcast (TInt W32 _) TF32 = Just BitcastI32F32
+decideBitcast TF32 (TInt W32 _) = Just BitcastF32I32
+decideBitcast (TInt W16 _) TF16 = Just BitcastI16F16
+decideBitcast TF16 (TInt W16 _) = Just BitcastF16I16
+decideBitcast (TInt W16 _) TBF16 = Just BitcastI16BF16
+decideBitcast TBF16 (TInt W16 _) = Just BitcastBF16I16
+decideBitcast (TInt W8 _) TF8E4M3 = Just BitcastI8F8E4M3
+decideBitcast TF8E4M3 (TInt W8 _) = Just BitcastF8E4M3I8
+decideBitcast (TInt W8 _) TF8E5M2 = Just BitcastI8F8E5M2
+decideBitcast TF8E5M2 (TInt W8 _) = Just BitcastF8E5M2I8
+decideBitcast (TInt W8 _) (TPacked4 _) = Just BitcastI8Packed4
+decideBitcast (TPacked4 _) (TInt W8 _) = Just BitcastPacked4I8
+decideBitcast (TInt W32 Unsigned) TChar = Just BitcastU32Char
+decideBitcast TChar (TInt W32 Unsigned) = Just BitcastCharU32
+decideBitcast _ _ = Nothing
+
+public export
+decideIntDst : (cop : CastOp) -> (a : Ty) -> (w2 : Width) -> (s2 : Signedness) -> Maybe (CastTyping cop a (TInt w2 s2))
+decideIntDst CastZExt (TInt w1 _) w2 _ =
+  case decBoolTrue (widthBits w1 < widthBits w2) of
+    Just ok => Just (CTZExt {ok})
+    Nothing => Nothing
+decideIntDst CastSExt (TInt w1 _) w2 _ =
+  case decBoolTrue (widthBits w1 < widthBits w2) of
+    Just ok => Just (CTSExt {ok})
+    Nothing => Nothing
+decideIntDst CastTrunc (TInt w1 _) w2 _ =
+  case decBoolTrue (widthBits w2 < widthBits w1) of
+    Just ok => Just (CTTrunc {ok})
+    Nothing => Nothing
+decideIntDst CastFPToSI t _ Signed =
+  case decideArithFloat t of
+    Just flt => Just (CTFPToSI {flt})
+    Nothing  => Nothing
+decideIntDst CastFPToUI t _ Unsigned =
+  case decideArithFloat t of
+    Just flt => Just (CTFPToUI {flt})
+    Nothing  => Nothing
+decideIntDst CastBitcast a w2 s2 = map CTBitcast (decideBitcast a (TInt w2 s2))
+decideIntDst CastNumNarrow TBig _ _ = Just CTNumNarrow
+decideIntDst _ _ _ _ = Nothing
+
+public export
+decideArithFloatDst : {b : Ty} -> (fltB : IsArithFloat b) -> (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a b)
+decideArithFloatDst fltB CastSIToFP (TInt _ Signed)   = Just (CTSIToFP {flt = fltB})
+decideArithFloatDst fltB CastUIToFP (TInt _ Unsigned) = Just (CTUIToFP {flt = fltB})
+decideArithFloatDst fltB CastNumWiden a =
+  case decideArithFloat a of
+    Just fltA =>
+      case decBoolTrue (floatRank a < floatRank b) of
+        Just ok => Just (CTNumWidenFloat {fltA} {fltB} {ok})
+        Nothing => Nothing
+    Nothing => Nothing
+decideArithFloatDst fltB CastNumNarrow a =
+  case decideArithFloat a of
+    Just fltA =>
+      case decBoolTrue (floatRank b < floatRank a) of
+        Just ok => Just (CTNumNarrowFloat {fltA} {fltB} {ok})
+        Nothing => Nothing
+    Nothing => Nothing
+decideArithFloatDst _ CastBitcast a = map CTBitcast (decideBitcast a b)
+decideArithFloatDst _ _ _ = Nothing
+
+public export
+decideBitcastOnly : (cop : CastOp) -> (a, b : Ty) -> Maybe (CastTyping cop a b)
+decideBitcastOnly CastBitcast a b = map CTBitcast (decideBitcast a b)
+decideBitcastOnly _           _ _ = Nothing
+
+public export
+decideBigDst : (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a TBig)
+decideBigDst CastNumWiden (TInt _ _) = Just CTNumWiden
+decideBigDst _            _          = Nothing
+
+||| Single-source decision procedure for `CastTyping`.
+||| Dispatches on the destination type first so capability types (`TReuseTok`,
+||| `THolePtr _`) reject every cast in one definitional step (`Refl`).
+public export
+decideCastTyping : (cop : CastOp) -> (a, b : Ty) -> Maybe (CastTyping cop a b)
+decideCastTyping cop a (TInt w2 s2) = decideIntDst cop a w2 s2
+decideCastTyping cop a TF64         = decideArithFloatDst AFF64  cop a
+decideCastTyping cop a TF32         = decideArithFloatDst AFF32  cop a
+decideCastTyping cop a TF16         = decideArithFloatDst AFF16  cop a
+decideCastTyping cop a TBF16        = decideArithFloatDst AFBF16 cop a
+decideCastTyping cop a TF8E4M3      = decideBitcastOnly cop a TF8E4M3
+decideCastTyping cop a TF8E5M2      = decideBitcastOnly cop a TF8E5M2
+decideCastTyping cop a (TPacked4 k) = decideBitcastOnly cop a (TPacked4 k)
+decideCastTyping cop a TChar        = decideBitcastOnly cop a TChar
+decideCastTyping cop a TBig         = decideBigDst cop a
+decideCastTyping _   _ _            = Nothing
+
+||| Boolean view of `CastTyping` derived directly from `decideCastTyping`.
+public export
 castTypesOk : CastOp -> Ty -> Ty -> Bool
-castTypesOk cop a (TInt w2 s2) =
-  case (cop, a) of
-    (CastZExt, TInt w1 _)      => widthBits w1 < widthBits w2
-    (CastSExt, TInt w1 _)      => widthBits w1 < widthBits w2
-    (CastTrunc, TInt w1 _)     => widthBits w2 < widthBits w1
-    (CastFPToSI, t)            => isFloatTy t && s2 == Signed
-    (CastFPToUI, t)            => isFloatTy t && s2 == Unsigned
-    (CastBitcast, _)           => canBitcastBool a (TInt w2 s2)
-    (CastNumNarrow, TBig)      => True
-    _                          => False
-castTypesOk cop a TF64 =
-  case (cop, a) of
-    (CastSIToFP, TInt _ Signed)   => True
-    (CastUIToFP, TInt _ Unsigned) => True
-    (CastNumWiden, t)             => isFloatTy t && floatRank t < floatRank TF64
-    (CastBitcast, _)              => canBitcastBool a TF64
-    _                             => False
-castTypesOk cop a TF32 =
-  case (cop, a) of
-    (CastSIToFP, TInt _ Signed)   => True
-    (CastUIToFP, TInt _ Unsigned) => True
-    (CastNumWiden, t)             => isFloatTy t && floatRank t < floatRank TF32
-    (CastNumNarrow, t)            => isFloatTy t && floatRank TF32 < floatRank t
-    (CastBitcast, _)              => canBitcastBool a TF32
-    _                             => False
-castTypesOk cop a TF16 =
-  case (cop, a) of
-    (CastNumWiden, t)             => isFloatTy t && floatRank t < floatRank TF16
-    (CastNumNarrow, t)            => isFloatTy t && floatRank TF16 < floatRank t
-    (CastBitcast, _)              => canBitcastBool a TF16
-    _                             => False
-castTypesOk cop a TBF16 =
-  case (cop, a) of
-    (CastNumWiden, t)             => isFloatTy t && floatRank t < floatRank TBF16
-    (CastNumNarrow, t)            => isFloatTy t && floatRank TBF16 < floatRank t
-    (CastBitcast, _)              => canBitcastBool a TBF16
-    _                             => False
-castTypesOk cop a TF8E4M3 =
-  case (cop, a) of
-    (CastNumNarrow, t)            => isFloatTy t && floatRank TF8E4M3 < floatRank t
-    (CastBitcast, _)              => canBitcastBool a TF8E4M3
-    _                             => False
-castTypesOk cop a TF8E5M2 =
-  case (cop, a) of
-    (CastNumNarrow, t)            => isFloatTy t && floatRank TF8E5M2 < floatRank t
-    (CastBitcast, _)              => canBitcastBool a TF8E5M2
-    _                             => False
-castTypesOk cop a (TPacked4 k) = case cop of CastBitcast => canBitcastBool a (TPacked4 k); _ => False
-castTypesOk cop a TChar = case cop of CastBitcast => canBitcastBool a TChar; _ => False
-castTypesOk cop a TBig  = case (cop, a) of (CastNumWiden, TInt _ _) => True; _ => False
-castTypesOk _ _ _ = False
+castTypesOk cop a b = isJust (decideCastTyping cop a b)
 
 -- Guard kinds & crash causes
 
@@ -1686,8 +1963,23 @@ opWritesMemory OpMemoForce   = True
 opWritesMemory OpFrameOp     = True
 opWritesMemory OpCall        = True
 opWritesMemory OpTailCall    = True
+opWritesMemory OpApply       = True
 opWritesMemory OpExtCall     = True
 opWritesMemory _             = False
+
+||| Single-source op-level heap-read cache invalidation law: true iff executing
+||| `o` may mutate heap memory/RC, execute a structured loop/kernel body that
+||| can mutate memory, or act as a memory synchronization barrier, requiring
+||| cached pure heap reads (`FIELD`/`TAG`/`ARRAY_INDEX`) to be evicted.
+||| Distinct from `opMayHaveEffect` / 5-bit `Effects` (DCE/motion).
+public export
+opInvalidatesHeapReads : Op -> Bool
+opInvalidatesHeapReads OpLoop       = True
+opInvalidatesHeapReads OpArrayBuild = True
+opInvalidatesHeapReads OpRange      = True
+opInvalidatesHeapReads OpReduce     = True
+opInvalidatesHeapReads OpBarrier    = True
+opInvalidatesHeapReads o            = opWritesMemory o
 
 public export
 opMayHaveEffect : Op -> Bool

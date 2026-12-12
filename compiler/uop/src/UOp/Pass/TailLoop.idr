@@ -15,6 +15,7 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Typed
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.Borrow
@@ -57,11 +58,64 @@ nextRegionIdT fg = go 0 fg.regions
     go acc [] = acc
     go acc (r :: rs) = go (max acc (S r.rgnId)) rs
 
+||| Exhaustive role-checked node constructor over the closed 45-op `Instruction`
+||| sum, routing every instruction through `mkParamNode`/`mkPureNode`/`mkStmtNode`/
+||| `mkTermNode` and soundly normalizing untrusted `InstUnreachable False` to crash.
+public export
+mkCheckedUOpNode : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> UOpNode
+mkCheckedUOpNode nid _  ty home _    (InstParam slot mode)   = (mkParamNode nid ty home slot mode).node
+mkCheckedUOpNode nid fl ty home srcs (InstConst c)           = (mkPureNode nid fl ty home srcs (InstConst c)).node
+mkCheckedUOpNode nid fl ty home srcs (InstAlu a)             = (mkPureNode nid fl ty home srcs (InstAlu a)).node
+mkCheckedUOpNode nid fl ty home srcs (InstCast c)            = (mkPureNode nid fl ty home srcs (InstCast c)).node
+mkCheckedUOpNode nid fl ty home srcs InstWhere               = (mkPureNode nid fl ty home srcs InstWhere).node
+mkCheckedUOpNode nid fl ty home srcs (InstField s c f)       = (mkPureNode nid fl ty home srcs (InstField s c f)).node
+mkCheckedUOpNode nid fl ty home srcs InstTag                 = (mkPureNode nid fl ty home srcs InstTag).node
+mkCheckedUOpNode nid fl ty home srcs InstArrayIndex          = (mkPureNode nid fl ty home srcs InstArrayIndex).node
+mkCheckedUOpNode nid fl ty home srcs (InstArrayView rk)      = (mkPureNode nid fl ty home srcs (InstArrayView rk)).node
+mkCheckedUOpNode nid fl ty home srcs (InstGuard g c l)       = (mkStmtNode nid fl ty home srcs (InstGuard g c l)).node
+mkCheckedUOpNode nid fl ty home srcs (InstJoin r)            = (mkStmtNode nid fl ty home srcs (InstJoin r)).node
+mkCheckedUOpNode nid fl ty home srcs (InstLoop r)            = (mkStmtNode nid fl ty home srcs (InstLoop r)).node
+mkCheckedUOpNode nid fl ty home srcs (InstCon s c m)         = (mkStmtNode nid fl ty home srcs (InstCon s c m)).node
+mkCheckedUOpNode nid fl ty home srcs (InstLambda c r)        = (mkStmtNode nid fl ty home srcs (InstLambda c r)).node
+mkCheckedUOpNode nid fl ty home srcs InstApply               = (mkStmtNode nid fl ty home srcs InstApply).node
+mkCheckedUOpNode nid fl ty home srcs (InstMemoDelay f r)     = (mkStmtNode nid fl ty home srcs (InstMemoDelay f r)).node
+mkCheckedUOpNode nid fl ty home srcs (InstMemoForce m l)     = (mkStmtNode nid fl ty home srcs (InstMemoForce m l)).node
+mkCheckedUOpNode nid fl ty home srcs (InstArrayBuild k r)    = (mkStmtNode nid fl ty home srcs (InstArrayBuild k r)).node
+mkCheckedUOpNode nid fl ty home srcs (InstRange a r)         = (mkStmtNode nid fl ty home srcs (InstRange a r)).node
+mkCheckedUOpNode nid fl ty home srcs (InstReduce a r)        = (mkStmtNode nid fl ty home srcs (InstReduce a r)).node
+mkCheckedUOpNode nid fl ty home srcs (InstBarrier s)         = (mkStmtNode nid fl ty home srcs (InstBarrier s)).node
+mkCheckedUOpNode nid fl ty home srcs (InstAlloc k)           = (mkStmtNode nid fl ty home srcs (InstAlloc k)).node
+mkCheckedUOpNode nid fl ty home srcs (InstLoad m)            = (mkStmtNode nid fl ty home srcs (InstLoad m)).node
+mkCheckedUOpNode nid fl ty home srcs (InstStore m)           = (mkStmtNode nid fl ty home srcs (InstStore m)).node
+mkCheckedUOpNode nid fl ty home srcs (InstExchange s h)      = (mkStmtNode nid fl ty home srcs (InstExchange s h)).node
+mkCheckedUOpNode nid fl ty home srcs (InstMma s d)           = (mkStmtNode nid fl ty home srcs (InstMma s d)).node
+mkCheckedUOpNode nid fl ty home srcs (InstArrayUpdate r)     = (mkStmtNode nid fl ty home srcs (InstArrayUpdate r)).node
+mkCheckedUOpNode nid fl ty home srcs (InstShuffle m)         = (mkStmtNode nid fl ty home srcs (InstShuffle m)).node
+mkCheckedUOpNode nid fl ty home srcs (InstAsyncCopy k)       = (mkStmtNode nid fl ty home srcs (InstAsyncCopy k)).node
+mkCheckedUOpNode nid fl ty home srcs InstDup                 = (mkStmtNode nid fl ty home srcs InstDup).node
+mkCheckedUOpNode nid fl ty home srcs (InstDrop k)            = (mkStmtNode nid fl ty home srcs (InstDrop k)).node
+mkCheckedUOpNode nid fl ty home srcs InstIsUnique            = (mkStmtNode nid fl ty home srcs InstIsUnique).node
+mkCheckedUOpNode nid fl ty home srcs InstReset               = (mkStmtNode nid fl ty home srcs InstReset).node
+mkCheckedUOpNode nid fl ty home srcs (InstReuse s c m)       = (mkStmtNode nid fl ty home srcs (InstReuse s c m)).node
+mkCheckedUOpNode nid fl ty home srcs (InstHole k)            = (mkStmtNode nid fl ty home srcs (InstHole k)).node
+mkCheckedUOpNode nid fl ty home srcs (InstFrameOp k n)       = (mkStmtNode nid fl ty home srcs (InstFrameOp k n)).node
+mkCheckedUOpNode nid fl ty home srcs (InstCall i nm)         = (mkStmtNode nid fl ty home srcs (InstCall i nm)).node
+mkCheckedUOpNode nid fl ty home srcs (InstExtCall i nm)      = (mkStmtNode nid fl ty home srcs (InstExtCall i nm)).node
+mkCheckedUOpNode nid fl ty home srcs (InstSwitch a d)        = (mkTermNode nid fl ty home srcs (InstSwitch a d)).node
+mkCheckedUOpNode nid fl ty home srcs (InstWait r c)          = (mkTermNode nid fl ty home srcs (InstWait r c)).node
+mkCheckedUOpNode nid fl ty home srcs (InstTailCall i nm)     = (mkTermNode nid fl ty home srcs (InstTailCall i nm)).node
+mkCheckedUOpNode nid fl ty home srcs InstReturn              = (mkTermNode nid fl ty home srcs InstReturn).node
+mkCheckedUOpNode nid fl ty home srcs (InstJump r)            = (mkTermNode nid fl ty home srcs (InstJump r)).node
+mkCheckedUOpNode nid fl ty home srcs (InstCrash c l)         = (mkTermNode nid fl ty home srcs (InstCrash c l)).node
+mkCheckedUOpNode nid fl ty home srcs (InstUnreachable True)  = (mkTermNode nid fl ty home srcs (InstUnreachable True)).node
+mkCheckedUOpNode nid fl ty home srcs (InstUnreachable False) =
+  (mkTermNode nid fl ty home srcs (InstCrash CrashPremiseFalse (MkLoc "" 0 0))).node
+
 public export
 appendFreshNode : Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> FnGraph -> (UOpId, FnGraph)
 appendFreshNode flags ty home srcs ins fg =
   let nid = nextNodeIdT fg
-      nd  = MkUOpNode nid flags ty home srcs ins
+      nd  = mkCheckedUOpNode nid flags ty home srcs ins
   in (nid, { nodes := fg.nodes ++ [nd] } fg)
 
 public export
@@ -129,7 +183,7 @@ newEmptyFnArenaST name rTy initNCap initRCap = do
   rOrd  <- newSTVec (max 4 initRCap)
   nxtN  <- newSTRef (the UOpId 0)
   nxtR  <- newSTRef (the RegionId 1)
-  let root0 = MkRegionNode 0 Nothing RgnFnBody [] [] 0
+  let root0 = mkRootRegion 0 [] [] 0
   insertNatMap rMap 0 root0
   _ <- pushSTVec rOrd 0
   pure (MkSTFnArena name pRef rTy rtRef nMap nOrd rMap rOrd nxtN nxtR)
@@ -158,22 +212,89 @@ loadFnArenaST fg = do
   pure (MkSTFnArena fg.fnName pRef fg.retTy rtRef nMap nOrd rMap rOrd nxtN nxtR)
 
 public export
-appendFreshNodeST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> ST s UOpId
-appendFreshNodeST arena flags ty home srcs ins = do
+allocFreshNodeIdST : STFnArena s -> ST s UOpId
+allocFreshNodeIdST arena = do
   nid <- readSTRef arena.nextNode
   writeSTRef arena.nextNode (S nid)
-  insertNatMap arena.nodeMap nid (MkUOpNode nid flags ty home srcs ins)
+  pure nid
+
+public export
+appendCheckedNodeST : STFnArena s -> CheckedNode role -> ST s UOpId
+appendCheckedNodeST arena cn = do
+  let nd = cn.node
+  insertNatMap arena.nodeMap nd.nodeId nd
+  _ <- pushSTVec arena.nodeOrder nd.nodeId
+  pure nd.nodeId
+
+public export
+appendFreshParamST : STFnArena s -> Ty -> RegionId -> Nat -> OwnershipMode -> ST s UOpId
+appendFreshParamST arena ty home slot mode = do
+  nid <- allocFreshNodeIdST arena
+  appendCheckedNodeST arena (mkParamNode nid ty home slot mode)
+
+public export
+appendFreshPureST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+                    {auto 0 ok : opRole (instructionOp ins) = RolePure} -> ST s UOpId
+appendFreshPureST arena flags ty home srcs ins {ok} = do
+  nid <- allocFreshNodeIdST arena
+  appendCheckedNodeST arena (mkPureNode nid flags ty home srcs ins {ok})
+
+public export
+appendFreshStmtST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+                    {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> ST s UOpId
+appendFreshStmtST arena flags ty home srcs ins {ok} = do
+  nid <- allocFreshNodeIdST arena
+  appendCheckedNodeST arena (mkStmtNode nid flags ty home srcs ins {ok})
+
+public export
+appendFreshTermST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+                    {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
+                    {auto 0 trOk : InstTrustedUnreachable ins} -> ST s UOpId
+appendFreshTermST arena flags ty home srcs ins {ok} {trOk} = do
+  nid <- allocFreshNodeIdST arena
+  appendCheckedNodeST arena (mkTermNode nid flags ty home srcs ins {ok} {trOk})
+
+public export
+appendFreshNodeST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> ST s UOpId
+appendFreshNodeST arena flags ty home srcs ins = do
+  nid <- allocFreshNodeIdST arena
+  insertNatMap arena.nodeMap nid (mkCheckedUOpNode nid flags ty home srcs ins)
   _ <- pushSTVec arena.nodeOrder nid
   pure nid
 
 public export
-appendFreshRegionST : STFnArena s -> Maybe RegionId -> RegionKind -> List UOpId -> List UOpId -> UOpId -> ST s RegionId
-appendFreshRegionST arena par kind params stmts term = do
+appendFreshRootRegionST : STFnArena s -> List UOpId -> List UOpId -> UOpId -> ST s RegionId
+appendFreshRootRegionST arena params stmts term = do
   rid <- readSTRef arena.nextRgn
   writeSTRef arena.nextRgn (S rid)
-  insertNatMap arena.rgnMap rid (MkRegionNode rid par kind params stmts term)
+  insertNatMap arena.rgnMap rid (mkRootRegion rid params stmts term)
   _ <- pushSTVec arena.rgnOrder rid
   pure rid
+
+public export
+appendFreshChildRegionST : STFnArena s -> RegionId -> RegionKind -> List UOpId -> List UOpId -> UOpId -> ST s RegionId
+appendFreshChildRegionST arena par kind params stmts term = do
+  rid <- readSTRef arena.nextRgn
+  writeSTRef arena.nextRgn (S rid)
+  insertNatMap arena.rgnMap rid (mkChildRegion rid par kind params stmts term)
+  _ <- pushSTVec arena.rgnOrder rid
+  pure rid
+
+public export
+appendFreshRegionST : STFnArena s -> Maybe RegionId -> RegionKind -> List UOpId -> List UOpId -> UOpId -> ST s RegionId
+appendFreshRegionST arena par kind params stmts term =
+  case par of
+    Just p  => appendFreshChildRegionST arena p kind params stmts term
+    Nothing => do
+      rid <- readSTRef arena.nextRgn
+      writeSTRef arena.nextRgn (S rid)
+      -- Reserved `FrameTransform` allocates non-root placeholders with `Nothing` before patching `parent`.
+      let rn = if kind == RgnFnBody
+                 then mkRootRegion rid params stmts term
+                 else { kind := kind } (mkRootRegion rid params stmts term)
+      insertNatMap arena.rgnMap rid rn
+      _ <- pushSTVec arena.rgnOrder rid
+      pure rid
 
 public export
 lookupNodeST : STFnArena s -> UOpId -> ST s (Maybe UOpNode)
@@ -461,16 +582,16 @@ wrapFnBodyInStateLoopST arena stateTy stateMode ins addInitStmt = do
   forEachST ps (\(ty, mode) => do
     idx <- readSTRef idxRef
     writeSTRef idxRef (S idx)
-    pid <- appendFreshNodeST arena 0 ty newRootR [] (InstParam idx mode)
+    pid <- appendFreshParamST arena ty newRootR idx mode
     _ <- pushSTVec entryParamsVec pid
     pure ())
   entryParams <- toListSTVec entryParamsVec
   let initArgs = initStateId :: entryParams
-  loopOpId <- appendFreshNodeST arena nfTrmcLoop TUnit newRootR initArgs (InstLoop loopR)
-  jumpId   <- appendFreshNodeST arena 0 TUnit newRootR initArgs (InstJump loopR)
+  loopOpId <- appendFreshStmtST arena nfTrmcLoop TUnit newRootR initArgs (InstLoop loopR)
+  jumpId   <- appendFreshTermST arena 0 TUnit newRootR initArgs (InstJump loopR)
   let entryStmts = if addInitStmt then [initStateId, loopOpId] else [loopOpId]
-  let entryRn = MkRegionNode newRootR Nothing RgnFnBody entryParams entryStmts jumpId
-  loopStateId <- appendFreshNodeST arena 0 stateTy loopR [] (InstParam 0 stateMode)
+  let entryRn = mkRootRegion newRootR entryParams entryStmts jumpId
+  loopStateId <- appendFreshParamST arena stateTy loopR 0 stateMode
   mLoopRn <- lookupRegionST arena loopR
   whenJustST mLoopRn (\loopRn => do
     sIdxRef <- newSTRef (the Nat 1)
@@ -495,8 +616,7 @@ rewriteTermToJumpST : STFnArena s -> UOpId -> UOpId -> List UOpId -> RegionId ->
 rewriteTermToJumpST arena termId stateVal args loopR = do
   mTn <- lookupNodeST arena termId
   whenJustST mTn (\tn =>
-    putNodeST arena ({ ty := TUnit, flags := 0
-                     , src := stateVal :: args, instr := InstJump loopR } tn))
+    putNodeST arena (mkTermNode termId 0 TUnit tn.home (stateVal :: args) (InstJump loopR)).node)
 
 public export
 rewriteStateLoopExitsST : STFnArena s -> STBitSet s -> StateLoopInfo ->
@@ -525,11 +645,11 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
               (OpTailCall, tcSrc, ArgCall cid nm) =>
                 ifST (nm == arena.fnName && length tcSrc == paramLen)
                   (rewriteTermToJumpST arena rn.term lp.loopStateId tcSrc lp.loopR)
-                  (do callId <- appendFreshNodeST arena 0 arena.retTy rid tcSrc (InstCall cid nm)
+                  (do callId <- appendFreshStmtST arena 0 arena.retTy rid tcSrc (InstCall cid nm)
                       mRn1 <- lookupRegionST arena rid
                       whenJustST mRn1 (\rn1 => putRegionST arena ({ stmts := rn1.stmts ++ [callId] } rn1))
                       resId <- finishVal rid callId True
-                      putNodeST arena (MkUOpNode rn.term 0 TUnit rid [resId] InstReturn))
+                      putNodeST arena (mkTermNode rn.term 0 TUnit rid [resId] InstReturn).node)
               _ => pure ()))))
 
 -- Interprocedural call-graph Iterative Tarjan SCC in Linear.ST
@@ -787,13 +907,13 @@ lowerSelfTailLoopInFn fg0 =
         forEachST fg0.params (\(ty, mode) => do
           idx <- readSTRef idxRef
           writeSTRef idxRef (S idx)
-          pid <- appendFreshNodeST arena 0 ty newRootR [] (InstParam idx mode)
+          pid <- appendFreshParamST arena ty newRootR idx mode
           _ <- pushSTVec entryParamsVec pid
           pure ())
         entryParams <- toListSTVec entryParamsVec
-        loopOpId <- appendFreshNodeST arena nfTrmcLoop TUnit newRootR entryParams (InstLoop loopR)
-        jumpId   <- appendFreshNodeST arena 0 TUnit newRootR entryParams (InstJump loopR)
-        let entryRn = MkRegionNode newRootR Nothing RgnFnBody entryParams [loopOpId] jumpId
+        loopOpId <- appendFreshStmtST arena nfTrmcLoop TUnit newRootR entryParams (InstLoop loopR)
+        jumpId   <- appendFreshTermST arena 0 TUnit newRootR entryParams (InstJump loopR)
+        let entryRn = mkRootRegion newRootR entryParams [loopOpId] jumpId
         mLoopRn <- lookupRegionST arena loopR
         whenJustST mLoopRn (\loopRn =>
           putRegionST arena ({ parent := Just newRootR, kind := RgnLoop } loopRn))
@@ -807,6 +927,6 @@ lowerSelfTailLoopInFn fg0 =
             whenJustST mRn (\rn => do
               mTn <- lookupNodeST arena rn.term
               whenJustST mTn (\tn =>
-                putNodeST arena ({ ty := TUnit, flags := 0, instr := InstJump loopR } tn)))))
+                putNodeST arena (mkTermNode tn.nodeId 0 TUnit tn.home tn.src (InstJump loopR)).node))))
         fgOut <- freezeFnArenaST arena
         pure (Just fgOut))

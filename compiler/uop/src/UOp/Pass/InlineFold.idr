@@ -115,8 +115,8 @@ foldLocalConFieldsST sumTbl fg0 =
                   (OpTag, [src0]) => do
                     kc <- findKnownConST rLim nm rm nd.home src0
                     whenJustST kc (\(_, cid, _) => do
-                      let cNd = MkUOpNode nd.nodeId 0 (TInt W32 Unsigned) nd.home []
-                                  (InstConst (CBits W32 Unsigned (cast cid)))
+                      let cNd = (mkPureNode nd.nodeId 0 (TInt W32 Unsigned) nd.home []
+                                   (InstConst (CBits W32 Unsigned (cast cid)))).node
                       insertST tConsts nd.nodeId cNd
                       setBitST erased nd.nodeId; writeSTRef hasErRef True
                       writeSTRef progRef True)
@@ -128,7 +128,7 @@ foldLocalConFieldsST sumTbl fg0 =
             hasEr  <- readSTRef hasErRef
             nds' <- mapListST (\nd => do
               k <- testBitST killed nd.nodeId
-              ifST k (pure (MkUOpNode nd.nodeId 0 TUnit nd.home [] (InstConst CUnit))) (do
+              ifST k (pure (mkUnitTombstoneNode nd.nodeId nd.home)) (do
                 mc <- lookupST tConsts nd.nodeId
                 case mc of
                   Just cNd => pure cNd
@@ -173,12 +173,12 @@ foldConstSwitchesST fg0 =
         whenST (isNothing f) (do
           mt <- lookupST nm rn.term
           whenJustST mt (\sw =>
-            case (sw.op, sw.arg, sw.src) of
-              (OpSwitch, ArgSwitch _ _, [scId]) => do
+            case (sw.instr, sw.src) of
+              (InstSwitch arms defR, [scId]) => do
                 msc <- lookupST nm scId
                 whenJustST (msc >>= constKey) (\kv => do
-                  let chosen = switchArmFor sw kv
-                  whenST (chosen /= rn.rgnId) (do
+                  let chosen = lookupSwitchArm arms defR kv
+                  whenST (chosen /= rn.rgnId && chosen /= g.root) (do
                     mcr <- lookupST rm chosen
                     whenJustST mcr (\cr => whenST (null cr.params) (writeSTRef foundRef (Just (rn, cr))))))
               _ => pure ())))
@@ -188,16 +188,15 @@ foldConstSwitchesST fg0 =
         Just (rn, cr) => do
           let chosen = cr.rgnId
               nds' = map (\nd =>
-                       if nd.nodeId == rn.term then MkUOpNode nd.nodeId 0 TUnit rn.rgnId [] (InstConst CUnit)
+                       if nd.nodeId == rn.term then mkUnitTombstoneNode nd.nodeId rn.rgnId
                        else if nd.home == chosen then { home := rn.rgnId } nd
                        else nd) g.nodes
-              rn' = { stmts := rn.stmts ++ cr.stmts, term := cr.term } rn
-              cr' = MkRegionNode chosen Nothing RgnSwitchArm [] [] 0
-              rgs' = map (\r =>
-                       if r.rgnId == rn.rgnId then rn'
-                       else if r.rgnId == chosen then cr'
-                       else if r.parent == Just chosen then { parent := Just rn.rgnId } r
-                       else r) g.regions
+              rn'  = { stmts := rn.stmts ++ cr.stmts, term := cr.term } rn
+              rgs' = mapMaybe (\r =>
+                       if r.rgnId == chosen then Nothing
+                       else if r.rgnId == rn.rgnId then Just rn'
+                       else if r.parent == Just chosen then Just ({ parent := Just rn.rgnId } r)
+                       else Just r) g.regions
           writeSTRef gRef ({ nodes := nds', regions := rgs' } g)
           writeSTRef anyCRef True
           pure True)

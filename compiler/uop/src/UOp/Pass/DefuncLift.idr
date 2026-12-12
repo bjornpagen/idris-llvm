@@ -8,7 +8,6 @@ import Data.List
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
-import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.DefuncCollect
@@ -103,13 +102,13 @@ collectLiveSubtreeST st rootR vis stk out = do
   toListSTVec out
 
 public export
-liftOneLambdaST : Nat -> STTable s (OrigST s) -> STTable s LambdaSite -> STTable s ClosFamily ->
+liftOneLambdaST : Nat -> STTable s (OrigST s) -> STTable s LambdaSite -> STTable s ResolvedFamily ->
                   STTable s RegionId -> STTable s UOpId -> STVec s RegionId -> STVec s RegionId ->
-                  STVec s UOpId -> Nat -> ST s (Maybe FnGraph)
+                  STVec s UOpId -> Nat -> ST s (Either String FnGraph)
 liftOneLambdaST nextFnIdx origTbl lamsTbl famsTbl rMap nMap stk subRVec subNVec siteIdx = do
   mSite <- lookupST lamsTbl siteIdx
   case mSite of
-    Nothing   => pure Nothing
+    Nothing   => pure (Left ("missing lambda site #" ++ show siteIdx))
     Just site => do
       mSt  <- lookupST origTbl site.fnIdx
       mFam <- lookupST famsTbl site.closId
@@ -129,67 +128,60 @@ liftOneLambdaST nextFnIdx origTbl lamsTbl famsTbl rMap nMap stk subRVec subNVec 
           forEachST subRgns (\oldR => do i <- readSTRef rIdxRef; insertST rMap oldR i; writeSTRef rIdxRef (S i))
           nIdxRef <- newSTRef (the Nat 0)
           forEachST subNodes (\oldU => do i <- readSTRef nIdxRef; insertST nMap oldU i; writeSTRef nIdxRef (S i))
-          mBr <- lookupST st.rgnTbl site.bodyRgn
-          liftedParams <- case mBr of
-            Nothing => pure []
-            Just br => mapListST (\pid => do
-              mpn <- lookupST st.nodeTbl pid
-              pure (case mpn of
-                      Nothing => (TUnit, Owned)
-                      Just pn => (pn.ty, case pn.arg of ArgParamSlot _ m => m; _ => Owned))) br.params
-          let liftedRet = fromMaybe (fromMaybe TUnit fam.retTy) site.retTy
+          errRef <- newSTRef (the (Maybe String) Nothing)
+          let reqR = requireRemapST errRef "region" rMap
+              reqN = requireRemapST errRef "node" nMap
+              -- Preserve exact declared OwnershipMode on both explicit args and captures
+              -- parsed once at DefuncCollect (zero synthesized Owned defaults).
+              liftedParams = site.argParams ++ site.capParams
+              liftedRet    = fam.sig.retTy
           hasZc <- readSTRef st.hasZeroCap
+          let skipStmt : UOpId -> ST s Bool
+              skipStmt su = ifST hasZc (testBitST st.zeroCap su) (pure False)
           liftedRgnsVec <- newSTVec (length subRgns)
           forEachST subRgns (\oldR => do
             mrn <- lookupST st.rgnTbl oldR
             whenJustST mrn (\rn => do
-              newId <- lookupIdST rMap oldR
+              newId <- reqR oldR
               par'  <- ifST (oldR == site.bodyRgn) (pure Nothing) (
                          case rn.parent of
                            Nothing => pure Nothing
-                           Just p  => do pm <- lookupIdST rMap p; pure (Just pm))
+                           Just p  => map Just (reqR p))
               let knd' = if oldR == site.bodyRgn then RgnFnBody else rn.kind
-              ps' <- mapListST (lookupIdST nMap) rn.params
-              ssAcc <- newSTRef (the (List UOpId) [])
-              forEachST rn.stmts (\su => do
-                skip <- ifST hasZc (testBitST st.zeroCap su) (pure False)
-                unlessST skip (do u' <- lookupIdST nMap su; modifySTRef ssAcc (u' ::)))
-              ssRev <- readSTRef ssAcc
-              tm'   <- lookupIdST nMap rn.term
-              _ <- pushSTVec liftedRgnsVec (MkRegionNode newId par' knd' ps' (reverse ssRev) tm'); pure ()))
+              rn' <- remapRegionCheckedST errRef nMap rMap newId par' knd' (\_ => pure False) skipStmt rn
+              _ <- pushSTVec liftedRgnsVec rn'; pure ()))
           liftedNodesVec <- newSTVec (length subNodes)
           forEachST subNodes (\oldU => do
             mnd <- lookupST st.nodeTbl oldU
             whenJustST mnd (\nd => do
-              newId <- lookupIdST nMap oldU
-              hm'   <- lookupIdST rMap nd.home
-              ss'   <- mapListST (lookupIdST nMap) nd.src
-              instr <- traverseInstrRegions (lookupIdST rMap) nd.instr
-              _ <- pushSTVec liftedNodesVec (MkUOpNode newId nd.flags nd.ty hm' ss' instr); pure ()))
-          lRgns  <- toListSTVec liftedRgnsVec
-          lNodes <- toListSTVec liftedNodesVec
-          let liftedFn  = MkFnGraph site.liftedName liftedParams liftedRet 0 lNodes lRgns
-              isZeroCap = isNil site.capTys
-          -- Keep `nd.ty = TClosure cid` until Step 6 so Step 5 recognizes every OpApply.
-          mLam <- lookupST st.nodeTbl site.lamNodeId
-          whenJustST mLam (\lamNd =>
-            let rew = if isZeroCap
-                        then { instr := InstConst (CAtom fam.sumId site.ctorId), src := [] } lamNd
-                        else { instr := InstCon fam.sumId site.ctorId 0 } lamNd
-            in insertST st.nodeTbl site.lamNodeId rew)
-          whenST isZeroCap (do setBitST st.zeroCap site.lamNodeId; writeSTRef st.hasZeroCap True)
-          forEachST subNodes (setBitST st.rmNodes)
-          forEachST subRgns  (setBitST st.rmRgns)
-          writeSTRef st.dirty True
-          insertST lamsTbl siteIdx ({ liftedFnIdx := nextFnIdx } site)
-          pure (Just liftedFn)
-        _ => pure Nothing
+              newId <- reqN oldU
+              nd' <- remapNodeCheckedST errRef nMap rMap newId nd
+              _ <- pushSTVec liftedNodesVec nd'; pure ()))
+          mErr <- readSTRef errRef
+          case mErr of
+            Just err => pure (Left ("liftLambda(" ++ site.liftedName ++ "): " ++ err))
+            Nothing  => do
+              lRgns  <- toListSTVec liftedRgnsVec
+              lNodes <- toListSTVec liftedNodesVec
+              let liftedFn  = MkFnGraph site.liftedName liftedParams liftedRet 0 lNodes lRgns
+                  isZeroCap = isNil site.capParams
+              -- Keep `nd.ty = TClosure cid` until Step 6 so Step 5 recognizes every OpApply.
+              mLam <- lookupST st.nodeTbl site.lamNodeId
+              whenJustST mLam (\lamNd =>
+                insertST st.nodeTbl site.lamNodeId (retargetLambdaToClosureCtor fam.sumId site.ctorId isZeroCap lamNd))
+              whenST isZeroCap (do setBitST st.zeroCap site.lamNodeId; writeSTRef st.hasZeroCap True)
+              forEachST subNodes (setBitST st.rmNodes)
+              forEachST subRgns  (setBitST st.rmRgns)
+              writeSTRef st.dirty True
+              insertST lamsTbl siteIdx ({ liftedFnIdx := nextFnIdx } site)
+              pure (Right liftedFn)
+        _ => pure (Left ("missing origin graph or closure family for site #" ++ show siteIdx))
 
 public export
-finalizeOrigST : OrigST s -> ST s FnGraph
+finalizeOrigST : OrigST s -> ST s (Either String FnGraph)
 finalizeOrigST st = do
   d <- readSTRef st.dirty
-  ifST (not d) (pure st.graph) (do
+  ifST (not d) (pure (Right st.graph)) (do
     nds' <- mapListST (\nd => do mv <- lookupST st.nodeTbl nd.nodeId; pure (fromMaybe nd mv)) st.graph.nodes
     hzc  <- readSTRef st.hasZeroCap
     rgs' <- ifST (not hzc) (pure st.graph.regions) (
@@ -199,72 +191,76 @@ finalizeOrigST st = do
                   zc <- testBitST st.zeroCap su
                   unlessST zc (modifySTRef acc (su ::)))
                 rev <- readSTRef acc
-                pure ({ stmts := reverse rev } rn)) st.graph.regions)
-    compactFnGraphST ({ nodes := nds', regions := rgs' } st.graph) st.rmNodes st.rmRgns)
+                pure (withRegionStmts (reverse rev) rn)) st.graph.regions)
+    compactFnGraphCheckedST (withGraphBody nds' rgs' st.graph) st.rmNodes st.rmRgns)
 
+||| Synthesize `__idris_apply_clos_<cid>` from a validated `ResolvedFamily`.
+|||
+||| Linear forwarding invariants:
+||| - Explicit parameters preserve `fam.sig.argParams` (`Borrow`, `Owned`, or
+|||   shared `Unique`) verbatim — never clobbering declared modes to `Owned`.
+||| - The closure environment parameter `closP` (slot 0) is ALWAYS `Owned`,
+|||   NEVER fabricating `Unique` even when an arm unpacks a capture forwarded
+|||   to a `Unique` capture parameter; `Perceus.checkUniquenessPromises` (RO)
+|||   enforces exclusivity dynamically across `OpField` -> `closP`.
 public export
-buildDispatcherST : ClosFamily -> STTable s LambdaSite -> ST s FnGraph
+buildDispatcherST : ResolvedFamily -> STTable s LambdaSite -> ST s FnGraph
 buildDispatcherST fam lamsTbl = do
-  let aTys   = fromMaybe [] fam.argTys
-      retT   = fromMaybe TUnit fam.retTy
-      fnPars = (TSum fam.sumId, Owned) :: map (\t => (t, Owned)) aTys
-  nextN    <- newSTRef (the Nat 0)
-  nextR    <- newSTRef (the Nat 1)
-  nodesVec <- newSTVec 16
-  rgnsVec  <- newSTVec 8
-  let addNode : Ty -> RegionId -> List UOpId -> Instruction -> ST s UOpId
-      addNode t h ss instr = do
-        nid <- readSTRef nextN; writeSTRef nextN (S nid)
-        _ <- pushSTVec nodesVec (MkUOpNode nid 0 t h ss instr); pure nid
-  closP <- addNode (TSum fam.sumId) 0 [] (InstParam 0 Owned)
-  argPsVec <- newSTVec (length aTys)
+  let argSpecs = fam.sig.argParams
+      retT     = fam.sig.retTy
+      fnPars   = (TSum fam.sumId, Owned) :: argSpecs
+  b <- newFnBuildST fam.dispatchName fnPars retT
+  closP <- emitParamST b 0 0 (TSum fam.sumId) Owned
+  argPsVec <- newSTVec (length argSpecs)
   slotRef  <- newSTRef (the Nat 1)
-  forEachST aTys (\t => do
+  forEachST argSpecs (\(t, m) => do
     sl <- readSTRef slotRef; writeSTRef slotRef (S sl)
-    p <- addNode t 0 [] (InstParam sl Owned); _ <- pushSTVec argPsVec p; pure ())
+    p <- emitParamST b 0 sl t m; _ <- pushSTVec argPsVec p; pure ())
   argPs <- toListSTVec argPsVec
   let rootPs = closP :: argPs
-      emitArm : RegionId -> LambdaSite -> ST s (List UOpId, UOpId)
+      emitArm : RegionId -> LambdaSite -> ST s (List UOpId, TermId)
       emitArm rid site = do
-        fIdsVec <- newSTVec (length site.capTys)
+        fIdsVec <- newSTVec (length site.capParams)
         fiRef   <- newSTRef (the Nat 0)
-        forEachST site.capTys (\ct => do
+        forEachST site.capParams (\(ct, _) => do
           fi <- readSTRef fiRef; writeSTRef fiRef (S fi)
-          fid <- addNode ct rid [closP] (InstField fam.sumId site.ctorId fi)
+          fid <- emitFieldST b rid fam.sumId site.ctorId fi ct closP
           _ <- pushSTVec fIdsVec fid; pure ())
         fIds <- toListSTVec fIdsVec
-        tcId <- addNode TUnit rid (argPs ++ fIds) (InstTailCall site.liftedFnIdx site.liftedName)
+        tcId <- emitTailCallTermST b rid site.liftedFnIdx site.liftedName (argPs ++ fIds)
         pure (fIds, tcId)
+      finishCrashRoot : ST s FnGraph
+      finishCrashRoot = do
+        crId <- emitCrashTermST b 0 CrashNoClauseMatched (MkLoc "" 0 0)
+        addRootRegionST b 0 rootPs [] crId
+        finishFnBuildST b 0
   case fam.lambdaIndices of
-    [] => do
-      crId <- addNode TUnit 0 [] (InstCrash CrashNoClauseMatched (MkLoc "" 0 0))
-      nds <- toListSTVec nodesVec
-      pure (MkFnGraph fam.dispatchName fnPars retT 0 nds [MkRegionNode 0 Nothing RgnFnBody rootPs [] crId])
+    [] => finishCrashRoot
     [onlyIdx] => do
       ms <- lookupST lamsTbl onlyIdx
       case ms of
-        Nothing => do
-          crId <- addNode TUnit 0 [] (InstCrash CrashNoClauseMatched (MkLoc "" 0 0))
-          nds <- toListSTVec nodesVec
-          pure (MkFnGraph fam.dispatchName fnPars retT 0 nds [MkRegionNode 0 Nothing RgnFnBody rootPs [] crId])
+        Nothing => finishCrashRoot
         Just site => do
           (stmts, termId) <- emitArm 0 site
-          nds <- toListSTVec nodesVec
-          pure (MkFnGraph fam.dispatchName fnPars retT 0 nds [MkRegionNode 0 Nothing RgnFnBody rootPs stmts termId])
+          addRootRegionST b 0 rootPs stmts termId
+          finishFnBuildST b 0
     idxs@(_ :: _ :: _) => do
-      tagId <- addNode (TInt W32 Unsigned) 0 [closP] InstTag
+      tagId <- emitTagST b 0 closP
       armsVec <- newSTVec (length idxs)
+      armRgnsVec <- newSTVec (S (length idxs))
       forEachST idxs (\idx => do
         ms <- lookupST lamsTbl idx
         whenJustST ms (\site => do
-          armId <- readSTRef nextR; writeSTRef nextR (S armId)
+          armId <- allocRegionIdST b
           (stmts, termId) <- emitArm armId site
-          _ <- pushSTVec rgnsVec (MkRegionNode armId (Just 0) RgnSwitchArm [] stmts termId)
+          _ <- pushSTVec armRgnsVec (armId, stmts, termId)
           _ <- pushSTVec armsVec (cast site.ctorId, armId); pure ()))
-      defId <- readSTRef nextR; writeSTRef nextR (S defId)
-      unrId <- addNode TUnit defId [] (InstUnreachable True)
-      _ <- pushSTVec rgnsVec (MkRegionNode defId (Just 0) RgnSwitchArm [] [] unrId)
+      defId <- allocRegionIdST b
+      unrId <- emitUnreachableTermST b defId
       arms <- toListSTVec armsVec
-      swId <- addNode TUnit 0 [tagId] (InstSwitch arms defId)
-      nds <- toListSTVec nodesVec; rgs <- toListSTVec rgnsVec
-      pure (MkFnGraph fam.dispatchName fnPars retT 0 nds (MkRegionNode 0 Nothing RgnFnBody rootPs [tagId] swId :: rgs))
+      swId <- emitSwitchTermST b 0 tagId arms defId
+      addRootRegionST b 0 rootPs [tagId] swId
+      armRgns <- toListSTVec armRgnsVec
+      forEachST armRgns (\(armId, stmts, termId) => addChildRegionST b armId 0 RgnSwitchArm [] stmts termId)
+      addChildRegionST b defId 0 RgnSwitchArm [] [] unrId
+      finishFnBuildST b 0

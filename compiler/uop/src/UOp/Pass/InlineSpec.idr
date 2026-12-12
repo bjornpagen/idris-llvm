@@ -25,64 +25,85 @@ import UOp.Wire
 %hide Prelude.(>>)
 %default total
 
+||| Build a constructor-specialized clone replacing parameter `k` (`TSum sumId`)
+||| with its unpacked field parameters.
+||| Ownership contract:
+||| - Rejects `Unique` on parameter `k` (never drops a declared `Unique` mode or
+|||   fabricates `Unique` on unpacked fields).
+||| - Unpacked field parameters are minted `Owned` (never fabricating `Unique`;
+|||   downstream `UOp.Pass.Borrow` promotes read-only unpacked fields to `Borrow`).
+||| - Every other parameter `j /= k` preserves its declared `OwnershipMode`
+|||   (`Borrow`, `Owned`, or `Unique`) verbatim in both `params` and `InstParam`.
 public export
 buildSpecializedCloneST : TypeEnv -> STTable s (List (List Ty)) -> FnGraph -> Nat -> Nat -> Nat ->
-                          List Ty -> Nat -> String -> ST s FnGraph
-buildSpecializedCloneST tenv sumTbl cal k sumId ctorId fieldTys newFnIdx newName = do
-  let origName = cal.fnName
-      rootPs   = maybe [] (.params) (fastRootRegion cal)
-      oldPk    = fromMaybe 0 (nthList k rootPs)
-      newFPs   = map (\ft => (ft, Owned)) fieldTys
-      baseId   = length cal.nodes
-  nextRef  <- newSTRef baseId
-  newPsVec <- newSTVec (length fieldTys)
-  mintVec  <- newSTVec (length fieldTys)
-  forEachST fieldTys (\ft => do
-    nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
-    _ <- pushSTVec newPsVec nid
-    _ <- pushSTVec mintVec (MkUOpNode nid 0 ft cal.root [] (InstParam 0 Owned)); pure ())
-  newPs    <- toListSTVec newPsVec
-  mintedPs <- toListSTVec mintVec
-  synId    <- readSTRef nextRef
-  let params' = spliceReplace k newFPs cal.params
-      rootPs' = spliceReplace k newPs rootPs
-      synNd   = if null newPs
-                  then MkUOpNode synId 0 (TSum sumId) cal.root [] (InstConst (CAtom sumId ctorId))
-                  else MkUOpNode synId 0 (TSum sumId) cal.root newPs (InstCon sumId ctorId 0)
-      allNds0 = cal.nodes ++ mintedPs ++ [synNd]
-  slotTbl <- newSTTable (S synId)
-  idxRef  <- newSTRef (the Nat 0)
-  forEachST rootPs' (\pid => do i <- readSTRef idxRef; insertST slotTbl pid i; writeSTRef idxRef (S i))
-  ndsRew <- mapListST (\nd => do
-    ms <- lookupST slotTbl nd.nodeId
-    let nd0 = case ms of
-                Just idx => case nd.instr of InstParam _ m => { instr := InstParam idx m } nd; _ => nd
-                Nothing  => nd
-    pure (if nd0.nodeId == oldPk then
-            MkUOpNode oldPk 0 TUnit cal.root [] (InstConst CUnit)
-          else if (case nd0.arg of ArgCall _ nm => nm == origName; _ => False) then
-            retargetCall nd0 newFnIdx newName (spliceReplace k newPs nd0.src)
-          else
-            { src := map (\sv => if sv == oldPk then synId else sv) nd0.src } nd0)) allNds0
-  let rgsRew = map (\rr =>
-        if rr.rgnId == cal.root
-          then { params := rootPs', stmts := if null newPs then rr.stmts else synId :: rr.stmts } rr
-          else rr) cal.regions
-      g5 = MkFnGraph newName params' cal.retTy cal.root ndsRew rgsRew
-  (g6, _)  <- foldLocalConFieldsST sumTbl g5
-  (g7, _)  <- foldConstSwitchesST g6
-  (g8, _)  <- simplifyJoinsST g7
-  (g9, _)  <- foldLocalConFieldsST sumTbl g8
-  (g9b, _) <- ifConvertPureSwitchesST g9
-  (g10, _) <- collapseBoolSwitchesST g9b
-  pure (conservativeDce tenv g10)
+                          List Ty -> Nat -> String -> ST s (Maybe FnGraph)
+buildSpecializedCloneST tenv sumTbl cal k sumId ctorId fieldTys newFnIdx newName =
+  case (fastRootRegion cal, nthList k cal.params) of
+    (Just cRoot, Just (_, pmode)) =>
+      ifST (pmode == Unique) (pure Nothing) (
+        case nthList k cRoot.params of
+          Nothing    => pure Nothing
+          Just oldPk => do
+            let origName = cal.fnName
+                rootPs   = cRoot.params
+                newFPs   = map (\ft => (ft, Owned)) fieldTys
+                baseId   = maxNodeCapI cal.nodes
+            nextRef  <- newSTRef baseId
+            newPsVec <- newSTVec (length fieldTys)
+            mintVec  <- newSTVec (length fieldTys)
+            forEachST fieldTys (\ft => do
+              nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
+              _ <- pushSTVec newPsVec nid
+              _ <- pushSTVec mintVec (mkParamNode nid ft cal.root 0 Owned).node; pure ())
+            newPs    <- toListSTVec newPsVec
+            mintedPs <- toListSTVec mintVec
+            synId    <- readSTRef nextRef
+            let params' = spliceReplace k newFPs cal.params
+                rootPs' = spliceReplace k newPs rootPs
+                synNd   = if null newPs
+                            then (mkPureNode synId 0 (TSum sumId) cal.root [] (InstConst (CAtom sumId ctorId))).node
+                            else (mkStmtNode synId 0 (TSum sumId) cal.root newPs (InstCon sumId ctorId 0)).node
+                allNds0 = cal.nodes ++ mintedPs ++ [synNd]
+            slotTbl <- newSTTable (S synId)
+            idxRef  <- newSTRef (the Nat 0)
+            forEachST rootPs' (\pid => do i <- readSTRef idxRef; insertST slotTbl pid i; writeSTRef idxRef (S i))
+            ndsRew <- mapListST (\nd => do
+              ms <- lookupST slotTbl nd.nodeId
+              let nd0 = case ms of
+                          Just idx => case nd.instr of
+                                        InstParam _ m => (mkParamNode nd.nodeId nd.ty nd.home idx m).node
+                                        _ => nd
+                          Nothing  => nd
+              pure (if nd0.nodeId == oldPk then
+                      mkUnitTombstoneNode oldPk cal.root
+                    else if (case nd0.arg of ArgCall _ nm => nm == origName; _ => False) then
+                      retargetCall nd0 newFnIdx newName (spliceReplace k newPs nd0.src)
+                    else
+                      { src := map (\sv => if sv == oldPk then synId else sv) nd0.src } nd0)) allNds0
+            let rgsRew = map (\rr =>
+                  if rr.rgnId == cal.root
+                    then { params := rootPs', stmts := if null newPs then rr.stmts else synId :: rr.stmts } rr
+                    else rr) cal.regions
+                g5 = MkFnGraph newName params' cal.retTy cal.root ndsRew rgsRew
+            (g6, _)  <- foldLocalConFieldsST sumTbl g5
+            (g7, _)  <- foldConstSwitchesST g6
+            (g8, _)  <- simplifyJoinsST g7
+            (g9, _)  <- foldLocalConFieldsST sumTbl g8
+            (g9b, _) <- ifConvertPureSwitchesST g9
+            (g10, _) <- collapseBoolSwitchesST g9b
+            pure (Just (conservativeDce tenv g10)))
+    _ => pure Nothing
 
 public export
 buildSpecializedClone : TypeEnv -> UIRModule -> FnGraph -> Nat -> Nat -> Nat ->
-                        List Ty -> Nat -> String -> FnGraph
+                        List Ty -> Nat -> String -> Maybe FnGraph
 buildSpecializedClone tenv mod cal k sumId ctorId fieldTys newFnIdx newName = runST (\s => do
   sumTbl <- buildSumCtorsTblST {s} mod.sums
   buildSpecializedCloneST tenv sumTbl cal k sumId ctorId fieldTys newFnIdx newName)
+
+passesToUniqueParam : UOpId -> List (Ty, OwnershipMode) -> List UOpId -> Bool
+passesToUniqueParam pk ps srcs =
+  any (\((_, mode), arg) => mode == Unique && arg == pk) (zip ps srcs)
 
 checkSpecUsefulST : STInlineEnv s -> FnGraph -> Nat -> UOpId -> Nat -> Nat -> Nat -> ST s Bool
 checkSpecUsefulST env cal k pk sid cid nFlds = do
@@ -119,28 +140,32 @@ checkSpecUsefulST env cal k pk sid cid nFlds = do
                           mtinf <- lookupST env.infoTbl ti
                           case (mtcal, mtinf) of
                             (Just tcal, Just tinf) =>
-                              case tinf.switchParamIdx of
-                                Just tsw =>
-                                  ifST (nthList tsw nd.src == Just pk) (
-                                    ifST (nFlds == 0) (writeSTRef usefulRef True) (
-                                      case fastRootRegion tcal >>= (\r => lookupNode r.term tcal.nodes) of
-                                        Nothing => writeSTRef okRef False
-                                        Just swT => do
-                                          let armR  = switchArmFor swT (cast cid)
-                                              dummy = replicate nFlds 0
-                                          curTc <- lookupOrST tgtCnt ti 0
-                                          let tcNext = S curTc
-                                          ifST (tcNext <= 8) (do
-                                            mp <- canPeelArmST tcal armR tsw sid cid dummy (nd.op == OpCall) True
-                                            case mp of
-                                              Just _  => do insertST tgtCnt ti tcNext; writeSTRef usefulRef True
-                                              Nothing => writeSTRef okRef False)
-                                            (writeSTRef okRef False)))
-                                    (unlessST (nFlds == 0) (writeSTRef okRef False))
-                                Nothing =>
-                                  ifST (not hasSelf && length tcal.nodes <= 144 && length tcal.regions <= 16 && not tinf.hasSingleUseBlock)
-                                    (writeSTRef usefulRef True)
-                                    (unlessST (nFlds == 0) (writeSTRef okRef False))
+                              ifST (passesToUniqueParam pk tcal.params nd.src) (writeSTRef okRef False) (
+                                case tinf.switchParamIdx of
+                                  Just tsw =>
+                                    ifST (nthList tsw nd.src == Just pk) (
+                                      ifST (nFlds == 0) (writeSTRef usefulRef True) (
+                                        case fastRootRegion tcal >>= (\r => lookupNode r.term tcal.nodes) of
+                                          Just swT =>
+                                            case swT.instr of
+                                              InstSwitch arms defR => do
+                                                let armR  = lookupSwitchArm arms defR (cast cid)
+                                                    dummy = replicate nFlds 0
+                                                curTc <- lookupOrST tgtCnt ti 0
+                                                let tcNext = S curTc
+                                                ifST (tcNext <= 8) (do
+                                                  mp <- canPeelArmST tcal armR tsw sid cid dummy (nd.op == OpCall) True
+                                                  case mp of
+                                                    Just _  => do insertST tgtCnt ti tcNext; writeSTRef usefulRef True
+                                                    Nothing => writeSTRef okRef False)
+                                                  (writeSTRef okRef False)
+                                              _ => writeSTRef okRef False
+                                          Nothing => writeSTRef okRef False))
+                                      (unlessST (nFlds == 0) (writeSTRef okRef False))
+                                  Nothing =>
+                                    ifST (not hasSelf && length tcal.nodes <= 144 && length tcal.regions <= 16 && not tinf.hasSingleUseBlock)
+                                      (writeSTRef usefulRef True)
+                                      (unlessST (nFlds == 0) (writeSTRef okRef False)))
                             _ => unlessST (nFlds == 0) (writeSTRef okRef False))
                   _ => unlessST (nFlds == 0) (writeSTRef okRef False))
                 (unlessST (nFlds == 0) (writeSTRef okRef False)))))))
@@ -202,13 +227,14 @@ trySiteInCallerST tenv env callerIdx rLim cNM cRM curR siteId = do
                                                         whenST useful (do
                                                           spIdx <- readSTRef env.fnCountRef
                                                           let spNm = cal.fnName ++ "__sp" ++ show totSp
-                                                          clone <- buildSpecializedCloneST tenv env.sumTbl cal k sid cid ctorTys spIdx spNm
-                                                          _     <- registerNewFnST env clone
-                                                          decCallCountST env calleeIdx; incCallCountST env spIdx
-                                                          insertSpecST env calleeIdx k sid cid (spIdx, spNm)
-                                                          writeSTRef env.totalSpecsRef (S totSp)
-                                                          modifySTRef env.statsRef (\st => { specsCreated $= S } st)
-                                                          writeSTRef resRef (Just (retargetCall sNd spIdx spNm (spliceReplace k flds sNd.src)))))))))))))
+                                                          mClone <- buildSpecializedCloneST tenv env.sumTbl cal k sid cid ctorTys spIdx spNm
+                                                          whenJustST mClone (\clone => do
+                                                            _ <- registerNewFnST env clone
+                                                            decCallCountST env calleeIdx; incCallCountST env spIdx
+                                                            insertSpecST env calleeIdx k sid cid (spIdx, spNm)
+                                                            writeSTRef env.totalSpecsRef (S totSp)
+                                                            modifySTRef env.statsRef (\st => { specsCreated $= S } st)
+                                                            writeSTRef resRef (Just (retargetCall sNd spIdx spNm (spliceReplace k flds sNd.src))))))))))))))
                                   readSTRef resRef)
                       _ => pure Nothing))
           _ => pure Nothing)

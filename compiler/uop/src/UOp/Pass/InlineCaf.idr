@@ -222,16 +222,16 @@ wrapCaf fg0 =
                   case lookupRegion r g.regions >>= (\rn => lookupNode rn.term g.nodes) of
                     Just tn => demoteTailCall tn r g
                     Nothing => g) fg1 sub
-      newRoot = length fg2.regions
-      mId     = length fg2.nodes
+      newRoot = maxRgnCapI fg2.regions
+      mId     = maxNodeCapI fg2.nodes
       fId     = S mId
       rId     = S fId
-      mNd     = MkUOpNode mId 0 (TMemo fg2.retTy) newRoot [] (InstMemoDelay True oldRoot)
-      fNd     = MkUOpNode fId 0 fg2.retTy newRoot [mId] (InstMemoForce MemoShared (MkLoc "" 0 0))
-      rNd     = MkUOpNode rId 0 TUnit newRoot [fId] InstReturn
-      rootRgn = MkRegionNode newRoot Nothing RgnFnBody [] [mId, fId] rId
+      mNd     = (mkStmtNode mId 0 (TMemo fg2.retTy) newRoot [] (InstMemoDelay True oldRoot)).node
+      fNd     = (mkStmtNode fId 0 fg2.retTy newRoot [mId] (InstMemoForce MemoShared (MkLoc "" 0 0))).node
+      rNd     = (mkTermNode rId 0 TUnit newRoot [fId] InstReturn).node
+      rootRgn = mkRootRegion newRoot [] [mId, fId] rId
       rgs'    = map (\rn => if rn.rgnId == oldRoot
-                              then { kind := RgnMemo, parent := Just newRoot } rn
+                              then mkChildRegion rn.rgnId newRoot RgnMemo rn.params rn.stmts rn.term
                               else rn) fg2.regions ++ [rootRgn]
   in { root := newRoot, nodes := fg2.nodes ++ [mNd, fNd, rNd], regions := rgs' } fg2
 

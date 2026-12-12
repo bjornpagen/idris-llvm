@@ -29,6 +29,7 @@ import Front.Prims.Arith
 import Libraries.Data.IntMap
 import UOp.Arena
 import UOp.Bits
+import UOp.ExtSym
 import UOp.Op
 import UOp.Typed
 import UOp.Types
@@ -42,18 +43,23 @@ constToSwitchKey (I32 n) = Just (cast n); constToSwitchKey (I64 n) = Just (cast 
 constToSwitchKey (B16 n) = Just (cast n); constToSwitchKey (B32 n) = Just (cast n); constToSwitchKey (B64 n) = Just (cast n)
 constToSwitchKey (Ch c) = Just (cast (ord c)); constToSwitchKey _ = Nothing
 
+||| Project all non-erased fields of a matched constructor arm, keeping
+||| constructor ID, erased positions, and field types tied to `CtorInfo`.
+||| Returns `Nothing` if `erasedPos` and `fieldTys` disagree instead of fabricating `VErased`.
 public export total
-bindConFields : Nat -> Nat -> UOpId -> List Bool -> List Ty -> Nat -> FnBuilder ->
-                (List LocalVal, FnBuilder)
-bindConFields _ _ _ [] _ _ b = ([], b)
-bindConFields sid cid scrut (True :: es) tys fidx b0 =
-  let (rest, b1) = bindConFields sid cid scrut es tys fidx b0 in (VErased :: rest, b1)
-bindConFields sid cid scrut (False :: es) (fty :: tys) fidx b0 =
-  let (fUid, b1) = emitField sid cid fidx fty scrut b0
-      (rest, b2) = bindConFields sid cid scrut es tys (S fidx) b1
-  in (vRt fUid fty :: rest, b2)
-bindConFields _ _ _ (False :: es) [] _ b0 =
-  let (rest, b1) = bindConFields 0 0 0 es [] 0 b0 in (VErased :: rest, b1)
+bindConFields : Nat -> CtorInfo -> UOpId -> FnBuilder -> Maybe (List LocalVal, FnBuilder)
+bindConFields sid ci scrut = go ci.erasedPos ci.fieldTys 0
+  where
+    go : List Bool -> List Ty -> Nat -> FnBuilder -> Maybe (List LocalVal, FnBuilder)
+    go [] [] _ b = Just ([], b)
+    go (True :: es) tys fidx b0 = do
+      (rest, b1) <- go es tys fidx b0
+      Just (VErased :: rest, b1)
+    go (False :: es) (fty :: tys) fidx b0 = do
+      let (fUid, b1) = emitField sid ci.ctorId fidx fty scrut b0
+      (rest, b2) <- go es tys (S fidx) b1
+      Just (vRt fUid fty :: rest, b2)
+    go _ _ _ _ = Nothing
 
 public export total
 findDefault : List (CaseAlt' t vars) -> Maybe (CaseTree' t vars)
@@ -77,7 +83,7 @@ hasBoundRef _                     = False
 public export total
 emitPredN : Nat -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
 emitPredN Z     u b = (u, b)
-emitPredN (S d) u b = let (p, b1) = emitRt rtBigPred [u] b in emitPredN d p b1
+emitPredN (S d) u b = let (p, b1) = emitBuiltin SymBigPred [u] b in emitPredN d p b1
 
 public export
 emitUnmatchedCrash : FC -> FnBuilder -> LowerM RegionEnd
@@ -278,7 +284,7 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
               Just (_, u, TBig) => do
                 fullCn <- toFullNames cn
                 case knownRoot (dropAllNS fullCn) of
-                  Just KS => let (pu, b2) = emitRt rtBigPred [u] b1 in pure ((outIdx, pu, TBig) :: rest, b2)
+                  Just KS => let (pu, b2) = emitBuiltin SymBigPred [u] b1 in pure ((outIdx, pu, TBig) :: rest, b2)
                   _       => pure (rest, b1)
               _ => pure (rest, b1)
   (fromExt, bOut2) <- resolveExtract pairs bOut

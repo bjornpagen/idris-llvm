@@ -92,6 +92,15 @@ extCanHashCons s =
   && not s.flags.writesRc
   && not s.flags.isFork
 
+||| Single-source heap-read invalidation predicate for external calls:
+||| true iff calling `s` may write heap memory or mutate reference counts,
+||| requiring cached heap-read hash-consing (`FIELD`/`TAG`/`ARRAY_INDEX`)
+||| to be evicted. Distinct from observable `s.effects` (DCE/motion) and
+||| `extCanHashCons s` (pure value numbering).
+public export
+extSymInvalidatesHeapReads : ExtSym -> Bool
+extSymInvalidatesHeapReads s = s.mem == MemWrite || s.flags.writesRc
+
 ||| Closed 116-symbol runtime ABI algebra matching canonical wire IDs `0..115`.
 ||| Compiler passes pattern-match `BuiltinSym` directly with zero string comparisons.
 public export
@@ -747,16 +756,13 @@ symFromName nm = go allBuiltinSyms
     go (s :: ss) = if symName s == nm then Just s else go ss
 
 ||| Resolve a wire `(symId, name)` pair to its closed `BuiltinSym`.
-||| Prefers O(1) canonical wire ID; falls back to name only for legacy unnumbered entries.
+||| Prefers O(1) canonical wire ID when `nm` is empty or matches `symName s`;
+||| never hijacks an unknown non-empty symbol name onto a builtin ID.
 public export
 resolveBuiltinSym : Nat -> String -> Maybe BuiltinSym
 resolveBuiltinSym sid nm =
   case symFromId sid of
-    Just s  =>
-      if nm == "" || symName s == nm then Just s
-      else case symFromName nm of
-             Just sByNm => Just sByNm
-             Nothing    => Just s
+    Just s  => if nm == "" || symName s == nm then Just s else Nothing
     Nothing => symFromName nm
 
 -- Named Core ABI constants (derived from the single-source `builtinExtSym` table)

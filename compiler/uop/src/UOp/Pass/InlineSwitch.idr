@@ -41,14 +41,16 @@ isPremiseCrash ot =
     (OpCrash, ArgCrash CrashPremiseFalse _) => True
     _ => False
 
+data ConvTerm = ConvReturn | ConvJump RegionId
+
 record ConvMatch where
   constructor MkConvMatch
-  rgn     : RegionNode
-  cond    : UOpId
-  rT      : RegionNode
-  rF      : RegionNode
-  tnT     : UOpNode
-  tnF     : UOpNode
+  rgn      : RegionNode
+  cond     : UOpId
+  rT       : RegionNode
+  rF       : RegionNode
+  termKind : ConvTerm
+  argSpecs : List (UOpId, UOpId, Ty)
 
 otherArmDeadST : STTable s UOpNode -> STTable s RegionNode -> RegionId -> RegionId -> RegionId -> ST s Bool
 otherArmDeadST nm rm armT armF ar =
@@ -67,47 +69,58 @@ checkConvertibleRgnST nm rm hasChild byRgn rn = do
   case mt of
     Nothing => pure Nothing
     Just sw =>
-      case (sw.op, sw.arg, sw.src) of
-        (OpSwitch, ArgSwitch arms defR, [cond]) => do
+      case (sw.instr, sw.src) of
+        (InstSwitch arms defR, [cond]) => do
           mcnd <- lookupST nm cond
           case mcnd of
             Nothing => pure Nothing
             Just cnd =>
               ifST (cnd.ty /= TBool) (pure Nothing) (do
-                let armT = switchArmFor sw 1; armF = switchArmFor sw 0
+                let armT = lookupSwitchArm arms defR 1; armF = lookupSwitchArm arms defR 0
                 hcT <- testBitST hasChild armT; hcF <- testBitST hasChild armF
                 ifST (armT == armF || armT == rn.rgnId || armF == rn.rgnId || hcT || hcF)
                   (pure Nothing)
                   (do mrT <- lookupST rm armT; mrF <- lookupST rm armF
                       case (mrT, mrF) of
                         (Just rT, Just rF) =>
-                          ifST (not (null rT.params) || not (null rF.params) || not (null rT.stmts) || not (null rF.stmts))
+                          ifST (rT.parent /= Just rn.rgnId || rF.parent /= Just rn.rgnId
+                                || not (null rT.params) || not (null rF.params)
+                                || not (null rT.stmts) || not (null rF.stmts))
                             (pure Nothing)
                             (do mtT <- lookupST nm rT.term; mtF <- lookupST nm rF.term
                                 case (mtT, mtF) of
                                   (Just tnT, Just tnF) => do
-                                    let sameTerm = case (tnT.instr, tnF.instr) of
-                                          (InstReturn, InstReturn) => length tnT.src == 1
-                                          (InstJump j1, InstJump j2) => j1 == j2
-                                          _ => False
-                                    ifST (not sameTerm || length tnT.src /= length tnF.src) (pure Nothing) (do
-                                      defOk <- allListST (otherArmDeadST nm rm armT armF) (defR :: map Builtin.snd arms)
-                                      ifST (not defOk) (pure Nothing) (do
-                                        aOk <- allListST (\(a, b) => do
-                                                 mna <- lookupST nm a; mnb <- lookupST nm b
-                                                 pure (case (mna, mnb) of
-                                                         (Just na, Just nb) => na.ty == nb.ty && (a == b || not (isManagedValueTy na.ty))
-                                                         _ => False)) (zip tnT.src tnF.src)
-                                        ifST (not aOk) (pure Nothing) (do
-                                          nsT <- lookupOrST byRgn armT []
-                                          nsF <- lookupOrST byRgn armF []
-                                          let armNodesT = filter (\nd => nd.nodeId /= rT.term) nsT
-                                              armNodesF = filter (\nd => nd.nodeId /= rF.term) nsF
-                                          pure (if length armNodesT <= 6 && length armNodesF <= 6
-                                                   && all isSpeculatablePure armNodesT
-                                                   && all isSpeculatablePure armNodesF
-                                                  then Just (MkConvMatch rn cond rT rF tnT tnF)
-                                                  else Nothing))))
+                                    let mTermKind : Maybe ConvTerm
+                                        mTermKind = case (tnT.instr, tnF.instr) of
+                                          (InstReturn, InstReturn)   => if length tnT.src == 1 then Just ConvReturn else Nothing
+                                          (InstJump j1, InstJump j2) => if j1 == j2 then Just (ConvJump j1) else Nothing
+                                          _                          => Nothing
+                                    case mTermKind of
+                                      Nothing => pure Nothing
+                                      Just termKind =>
+                                        ifST (length tnT.src /= length tnF.src) (pure Nothing) (do
+                                          defOk <- allListST (otherArmDeadST nm rm armT armF) (defR :: map Builtin.snd arms)
+                                          ifST (not defOk) (pure Nothing) (do
+                                            mArgs <- mapStrictST (\(a, b) => do
+                                                       mna <- lookupST nm a; mnb <- lookupST nm b
+                                                       pure (case (mna, mnb) of
+                                                               (Just na, Just nb) =>
+                                                                 if na.ty == nb.ty && (a == b || not (isManagedValueTy na.ty))
+                                                                   then Just (a, b, na.ty)
+                                                                   else Nothing
+                                                               _ => Nothing)) (zip tnT.src tnF.src)
+                                            case mArgs of
+                                              Nothing => pure Nothing
+                                              Just argSpecs => do
+                                                nsT <- lookupOrST byRgn armT []
+                                                nsF <- lookupOrST byRgn armF []
+                                                let armNodesT = filter (\nd => nd.nodeId /= rT.term) nsT
+                                                    armNodesF = filter (\nd => nd.nodeId /= rF.term) nsF
+                                                pure (if length armNodesT <= 6 && length armNodesF <= 6
+                                                         && all isSpeculatablePure armNodesT
+                                                         && all isSpeculatablePure armNodesF
+                                                        then Just (MkConvMatch rn cond rT rF termKind argSpecs)
+                                                        else Nothing)))
                                   _ => pure Nothing)
                         _ => pure Nothing))
         _ => pure Nothing
@@ -145,26 +158,24 @@ ifConvertPureSwitchesST fg0 =
             Nothing => pure False
             Just m => do
               let armT = m.rT.rgnId; armF = m.rF.rgnId
-              nextIdRef <- newSTRef (length g.nodes)
+              nextIdRef <- newSTRef (maxNodeCapI g.nodes)
               addedVec  <- newSTVec 4
-              merged <- mapListST (\(a, b) =>
+              merged <- mapListST (\(a, b, ty) =>
                 ifST (a == b) (pure a) (do
                   nid <- readSTRef nextIdRef; writeSTRef nextIdRef (S nid)
-                  mna <- lookupST nm a
-                  _ <- pushSTVec addedVec (MkUOpNode nid 0 (maybe TUnit (.ty) mna) m.rgn.rgnId [m.cond, a, b] InstWhere)
-                  pure nid)) (zip m.tnT.src m.tnF.src)
+                  _ <- pushSTVec addedVec (mkPureNode nid 0 ty m.rgn.rgnId [m.cond, a, b] InstWhere).node
+                  pure nid)) m.argSpecs
               added <- toListSTVec addedVec
-              let newTerm = MkUOpNode m.rgn.term 0 TUnit m.rgn.rgnId merged m.tnT.instr
+              let newTerm = case m.termKind of
+                              ConvReturn   => (mkTermNode m.rgn.term 0 TUnit m.rgn.rgnId merged InstReturn).node
+                              ConvJump tgt => (mkTermNode m.rgn.term 0 TUnit m.rgn.rgnId merged (InstJump tgt)).node
                   nds' = map (\nd =>
                            if nd.nodeId == m.rgn.term then newTerm
-                           else if nd.nodeId == m.rT.term then MkUOpNode m.rT.term 0 TUnit armT [] (InstConst CUnit)
-                           else if nd.nodeId == m.rF.term then MkUOpNode m.rF.term 0 TUnit armF [] (InstConst CUnit)
+                           else if nd.nodeId == m.rT.term then mkUnitTombstoneNode m.rT.term m.rgn.rgnId
+                           else if nd.nodeId == m.rF.term then mkUnitTombstoneNode m.rF.term m.rgn.rgnId
                            else if nd.home == armT || nd.home == armF then { home := m.rgn.rgnId } nd
                            else nd) g.nodes ++ added
-                  rgs' = map (\r =>
-                           if r.rgnId == armT then MkRegionNode armT Nothing RgnSwitchArm [] [] 0
-                           else if r.rgnId == armF then MkRegionNode armF Nothing RgnSwitchArm [] [] 0
-                           else r) g.regions
+                  rgs' = filter (\r => r.rgnId /= armT && r.rgnId /= armF) g.regions
               writeSTRef gRef ({ nodes := nds', regions := rgs' } g)
               writeSTRef anyCRef True
               pure True)
@@ -190,14 +201,15 @@ collapseBoolSwitchesST fg =
   ifST (not (any (\nd => nd.op == OpSwitch) fg.nodes)) (pure (fg, False)) (do
     nm       <- loadNodeTblST fg.nodes
     rm       <- loadRgnTblST fg.regions
-    nextRef  <- newSTRef (length fg.nodes)
+    nextRef  <- newSTRef (maxNodeCapI fg.nodes)
     addedVec <- newSTVec 8
     upds     <- newSTTable (maxNodeCapI fg.nodes)
     anyCRef  <- newSTRef False
-    let addNd : Ty -> RegionId -> List UOpId -> Instruction -> ST s UOpId
-        addNd ty r src inst = do
+    let addPureNd : Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+                    {auto 0 ok : opRole (instructionOp ins) = RolePure} -> ST s UOpId
+        addPureNd ty r src ins {ok} = do
           nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
-          let nd = MkUOpNode nid 0 ty r src inst
+          let nd = (mkPureNode nid 0 ty r src ins {ok}).node
           insertST nm nid nd; _ <- pushSTVec addedVec nd; pure nid
         pureBoolRet : RegionId -> ST s (Maybe Bool)
         pureBoolRet ar = do
@@ -215,25 +227,25 @@ collapseBoolSwitchesST fg =
         constBool : UOpId -> ST s (Maybe Bool)
         constBool u = do mnd <- lookupST nm u; pure (nodeConstBool mnd)
         mkBool : RegionId -> Bool -> ST s UOpId
-        mkBool r bv = addNd TBool r [] (InstConst (CBool bv))
+        mkBool r bv = addPureNd TBool r [] (InstConst (CBool bv))
         combineWhere : RegionId -> UOpId -> UOpId -> UOpId -> ST s UOpId
         combineWhere r cond vt vf =
           ifST (vt == vf) (pure vt) (do
             bt <- constBool vt; bf <- constBool vf
             case (bt, bf) of
               (Just t, Just f) =>
-                ifST (t == f) (mkBool r t) (ifST t (pure cond) (addNd TBool r [cond] (InstAlu AluNot)))
-              _ => addNd TBool r [cond, vt, vf] InstWhere)
-    let evalTag : Nat -> RegionId -> UOpNode -> UOpId -> ST s (Maybe UOpId)
-        evalTag Z _ _ _ = pure Nothing
-        evalTag (S d) r sw u = do
+                ifST (t == f) (mkBool r t) (ifST t (pure cond) (addPureNd TBool r [cond] (InstAlu AluNot)))
+              _ => addPureNd TBool r [cond, vt, vf] InstWhere)
+    let evalTag : Nat -> RegionId -> List (Integer, RegionId) -> RegionId -> UOpId -> ST s (Maybe UOpId)
+        evalTag Z _ _ _ _ = pure Nothing
+        evalTag (S d) r arms defR u = do
           mun <- lookupST nm u
           case mun of
             Nothing => pure Nothing
             Just un =>
               case matchConOrAtom un of
                 Just (_, cid) => do
-                  mb <- pureBoolRet (switchArmFor sw (cast cid))
+                  mb <- pureBoolRet (lookupSwitchArm arms defR (cast cid))
                   case mb of
                     Just bv => do id <- mkBool r bv; pure (Just id)
                     Nothing => pure Nothing
@@ -244,19 +256,19 @@ collapseBoolSwitchesST fg =
                       case mc of
                         Just cnd =>
                           ifST (cnd.ty /= TBool) (pure Nothing) (do
-                            ma <- evalTag d r sw x
+                            ma <- evalTag d r arms defR x
                             case ma of
                               Nothing => pure Nothing
                               Just va => do
-                                mb <- evalTag d r sw y
+                                mb <- evalTag d r arms defR y
                                 case mb of
                                   Nothing => pure Nothing
                                   Just vb => do w <- combineWhere r c va vb; pure (Just w))
                         Nothing => pure Nothing
                     _ => pure Nothing
-    let evalInt : Nat -> RegionId -> UOpNode -> UOpId -> ST s (Maybe UOpId)
-        evalInt Z _ _ _ = pure Nothing
-        evalInt (S d) r sw u = do
+    let evalInt : Nat -> RegionId -> List (Integer, RegionId) -> RegionId -> UOpId -> ST s (Maybe UOpId)
+        evalInt Z _ _ _ _ = pure Nothing
+        evalInt (S d) r arms defR u = do
           mun <- lookupST nm u
           case mun of
             Nothing => pure Nothing
@@ -264,13 +276,13 @@ collapseBoolSwitchesST fg =
               case (un.op, un.arg) of
                 (OpConst, ArgConst (CBits w s raw)) => do
                   let k = if s == Signed then toSigned w raw else raw
-                  mb <- pureBoolRet (switchArmFor sw k)
+                  mb <- pureBoolRet (lookupSwitchArm arms defR k)
                   case mb of
                     Just bv => do id <- mkBool r bv; pure (Just id)
                     Nothing => pure Nothing
                 _ =>
                   ifST (un.ty == TBool) (do
-                    mT <- pureBoolRet (switchArmFor sw 1); mF <- pureBoolRet (switchArmFor sw 0)
+                    mT <- pureBoolRet (lookupSwitchArm arms defR 1); mF <- pureBoolRet (lookupSwitchArm arms defR 0)
                     case (mT, mF) of
                       (Just bT, Just bF) => do
                         vT <- mkBool r bT; vF <- mkBool r bF; w <- combineWhere r u vT vF; pure (Just w)
@@ -281,28 +293,28 @@ collapseBoolSwitchesST fg =
                         case mc of
                           Just cnd =>
                             ifST (cnd.ty /= TBool) (pure Nothing) (do
-                              ma <- evalInt d r sw x
+                              ma <- evalInt d r arms defR x
                               case ma of
                                 Nothing => pure Nothing
                                 Just va => do
-                                  mb <- evalInt d r sw y
+                                  mb <- evalInt d r arms defR y
                                   case mb of
                                     Nothing => pure Nothing
                                     Just vb => do w <- combineWhere r c va vb; pure (Just w))
                           Nothing => pure Nothing
-                      (OpTag, [x]) => evalTag (S d) r sw x
+                      (OpTag, [x]) => evalTag (S d) r arms defR x
                       _ => pure Nothing)
     forEachST fg.regions (\rn => do
       mt <- lookupST nm rn.term
       whenJustST mt (\sw =>
-        case (sw.op, sw.arg, sw.src) of
-          (OpSwitch, ArgSwitch _ _, [sc]) => do
+        case (sw.instr, sw.src) of
+          (InstSwitch arms defR, [sc]) => do
             savedN   <- readSTRef nextRef
             savedLen <- lenSTVec addedVec
-            mRes     <- evalInt 5 rn.rgnId sw sc
+            mRes     <- evalInt 5 rn.rgnId arms defR sc
             case mRes of
               Just resId => do
-                let retNd = MkUOpNode rn.term 0 TUnit rn.rgnId [resId] InstReturn
+                let retNd = (mkTermNode rn.term 0 TUnit rn.rgnId [resId] InstReturn).node
                 insertST nm rn.term retNd; insertST upds rn.term retNd; writeSTRef anyCRef True
               Nothing => do
                 curLen <- lenSTVec addedVec

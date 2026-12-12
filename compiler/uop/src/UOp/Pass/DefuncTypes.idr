@@ -7,12 +7,9 @@ module UOp.Pass.DefuncTypes
 import Data.List
 import Data.Maybe
 import UOp.Arena
-import UOp.Bits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
-import UOp.Pass.Rewrite
-import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
@@ -192,6 +189,145 @@ isClosureFree m =
       && all (\rn => rn.kind /= RgnLambda) fg.regions
       && all (\nd => nd.op /= OpLambda && nd.op /= OpApply && not (tyHasClosure nd.ty)) fg.nodes
 
+-- Closed closure-family contracts & ownership-mode agreement
+
+||| Exhaustive return-type evidence across all `OpReturn` and `OpTailCall`
+||| terminators within a single `RgnLambda` body (zero first-observation guesses).
+public export
+data LambdaRetEvidence
+  = LamRetDiverges
+  | LamRetAgreed Ty
+  | LamRetConflict String
+
+public export
+mergeLambdaRet : LambdaRetEvidence -> Ty -> LambdaRetEvidence
+mergeLambdaRet LamRetDiverges     t = LamRetAgreed t
+mergeLambdaRet (LamRetAgreed t0)  t =
+  if t0 == t then LamRetAgreed t0
+  else LamRetConflict ("lambda body returns conflicting types " ++ show t0 ++ " vs " ++ show t)
+mergeLambdaRet (LamRetConflict e) _ = LamRetConflict e
+
+||| Merge declared explicit-parameter ownership modes across alternatives of
+||| the same closure family without clobbering declared `Borrow`/`Unique` or
+||| fabricating exclusivity (`Unique`) on non-unique alternatives:
+||| - Identical modes stay exact (`Borrow`/`Owned`/`Unique`).
+||| - `Owned` + `Borrow` widens to `Owned` (caller transfers ownership once;
+|||   Perceus drops on the borrowing arm; zero exclusivity fabricated).
+||| - Mixing `Unique` with `Owned` or `Borrow` is rejected as a contract conflict.
+public export
+mergeArgMode : OwnershipMode -> OwnershipMode -> Either String OwnershipMode
+mergeArgMode Borrow Borrow = Right Borrow
+mergeArgMode Owned  Owned  = Right Owned
+mergeArgMode Unique Unique = Right Unique
+mergeArgMode Owned  Borrow = Right Owned
+mergeArgMode Borrow Owned  = Right Owned
+mergeArgMode Unique other  = Left ("conflicting explicit parameter ownership mode: Unique vs " ++ show other)
+mergeArgMode other  Unique = Left ("conflicting explicit parameter ownership mode: " ++ show other ++ " vs Unique")
+
+public export
+0 mergeArgModeNeverFabricatesUnique :
+    (m1, m2 : OwnershipMode) -> mergeArgMode m1 m2 = Right Unique -> (m1 = Unique, m2 = Unique)
+mergeArgModeNeverFabricatesUnique Unique Unique Refl = (Refl, Refl)
+mergeArgModeNeverFabricatesUnique Borrow Borrow Refl impossible
+mergeArgModeNeverFabricatesUnique Owned  Owned  Refl impossible
+mergeArgModeNeverFabricatesUnique Owned  Borrow Refl impossible
+mergeArgModeNeverFabricatesUnique Borrow Owned  Refl impossible
+mergeArgModeNeverFabricatesUnique Unique Borrow Refl impossible
+mergeArgModeNeverFabricatesUnique Unique Owned  Refl impossible
+mergeArgModeNeverFabricatesUnique Borrow Unique Refl impossible
+mergeArgModeNeverFabricatesUnique Owned  Unique Refl impossible
+
+public export
+mergeArgParams : List (Ty, OwnershipMode) -> List (Ty, OwnershipMode) ->
+                 Either String (List (Ty, OwnershipMode))
+mergeArgParams [] [] = Right []
+mergeArgParams ((t1, m1) :: ps1) ((t2, m2) :: ps2) =
+  if t1 /= t2
+    then Left ("closure family argument type mismatch: " ++ show t1 ++ " vs " ++ show t2)
+    else do
+      m <- mergeArgMode m1 m2
+      rest <- mergeArgParams ps1 ps2
+      Right ((t1, m) :: rest)
+mergeArgParams _ _ = Left "closure family argument arity mismatch"
+
+||| Closed sum representing observed closure-family signature evidence across
+||| ALL `OpLambda` and `OpApply` sites for a `closId`. Order-independent and
+||| conflict-preserving (no silent first-observation guesses).
+public export
+data FamilyContract
+  = FamUnobserved
+  | FamFromApply (List Ty) Ty
+  | FamFromLambdaOnly (List (Ty, OwnershipMode)) (Maybe Ty)
+  | FamConflict String
+
+public export
+recordFamilyConflict : FamilyContract -> String -> FamilyContract
+recordFamilyConflict (FamConflict prev) _ = FamConflict prev
+recordFamilyConflict _ msg = FamConflict msg
+
+public export
+observeLambdaContract : FamilyContract -> List (Ty, OwnershipMode) -> Maybe Ty -> FamilyContract
+observeLambdaContract (FamConflict e) _ _ = FamConflict e
+observeLambdaContract FamUnobserved argPs mRet = FamFromLambdaOnly argPs mRet
+observeLambdaContract (FamFromApply appArgs appRet) argPs mRet =
+  if map Builtin.fst argPs /= appArgs
+    then FamConflict ("lambda args " ++ show (map Builtin.fst argPs) ++ " disagree with apply args " ++ show appArgs)
+    else case mRet of
+      Nothing => FamFromLambdaOnly argPs (Just appRet)
+      Just rt =>
+        if rt == appRet then FamFromLambdaOnly argPs (Just appRet)
+        else FamConflict ("lambda return " ++ show rt ++ " disagrees with apply return " ++ show appRet)
+observeLambdaContract (FamFromLambdaOnly prevPs prevRet) argPs mRet =
+  case mergeArgParams prevPs argPs of
+    Left err => FamConflict err
+    Right mergedPs =>
+      case (prevRet, mRet) of
+        (Nothing, r) => FamFromLambdaOnly mergedPs r
+        (r, Nothing) => FamFromLambdaOnly mergedPs r
+        (Just r0, Just r1) =>
+          if r0 == r1 then FamFromLambdaOnly mergedPs (Just r0)
+          else FamConflict ("lambda return " ++ show r1 ++ " disagrees with previous " ++ show r0)
+
+public export
+observeApplyContract : FamilyContract -> List Ty -> Ty -> FamilyContract
+observeApplyContract (FamConflict e) _ _ = FamConflict e
+observeApplyContract FamUnobserved appArgs appRet = FamFromApply appArgs appRet
+observeApplyContract (FamFromApply prevArgs prevRet) appArgs appRet =
+  if prevArgs == appArgs && prevRet == appRet
+    then FamFromApply prevArgs prevRet
+    else FamConflict ("apply signature (" ++ show appArgs ++ ") -> " ++ show appRet
+                   ++ " disagrees with previous (" ++ show prevArgs ++ ") -> " ++ show prevRet)
+observeApplyContract (FamFromLambdaOnly argPs prevRet) appArgs appRet =
+  if map Builtin.fst argPs /= appArgs
+    then FamConflict ("apply args " ++ show appArgs ++ " disagree with lambda args " ++ show (map Builtin.fst argPs))
+    else case prevRet of
+      Nothing => FamFromLambdaOnly argPs (Just appRet)
+      Just rt =>
+        if rt == appRet then FamFromLambdaOnly argPs (Just rt)
+        else FamConflict ("apply return " ++ show appRet ++ " disagrees with lambda return " ++ show rt)
+
+||| Verified, conflict-free calling signature for a closure family, minted once
+||| at the collection-to-lowering boundary so `FamConflict` is unrepresentable
+||| during lifting, dispatcher synthesis, and `OpApply` rewriting.
+public export
+record ResolvedClosSig where
+  constructor MkResolvedClosSig
+  argParams        : List (Ty, OwnershipMode)
+  retTy            : Ty
+  hasUniqueCapture : Bool
+
+public export
+resolveFamilyContract : FamilyContract -> Bool -> Either String ResolvedClosSig
+resolveFamilyContract FamUnobserved _ =
+  Right (MkResolvedClosSig [] TUnit False)
+resolveFamilyContract (FamFromApply argTys retTy) _ =
+  -- Uninhabited closure applied without any lambda definition: dispatcher takes
+  -- Owned args matching the apply site and crashes with `CrashNoClauseMatched`.
+  Right (MkResolvedClosSig (map (\t => (t, Owned)) argTys) retTy False)
+resolveFamilyContract (FamFromLambdaOnly argParams mRet) hasUniqCap =
+  Right (MkResolvedClosSig argParams (fromMaybe TUnit mRet) hasUniqCap)
+resolveFamilyContract (FamConflict msg) _ = Left msg
+
 -- Defunctionalization plan records
 
 public export
@@ -205,19 +341,27 @@ record LambdaSite where
   lamNodeId   : UOpId
   bodyRgn     : RegionId
   liftedName  : String
-  argTys      : List Ty
-  capTys      : List Ty
-  retTy       : Maybe Ty
+  argParams   : List (Ty, OwnershipMode)
+  capParams   : List (Ty, OwnershipMode)
 
 public export
 record ClosFamily where
   constructor MkClosFamily
+  closId           : Nat
+  sumId            : Nat
+  dispatchName     : String
+  contract         : FamilyContract
+  hasUniqueCapture : Bool
+  lambdaIndices    : List Nat
+
+public export
+record ResolvedFamily where
+  constructor MkResolvedFamily
   closId        : Nat
   sumId         : Nat
   dispatchFnIdx : Nat
   dispatchName  : String
-  argTys        : Maybe (List Ty)
-  retTy         : Maybe Ty
+  sig           : ResolvedClosSig
   lambdaIndices : List Nat
 
 public export
@@ -229,18 +373,25 @@ record DefuncPlan where
   families      : List ClosFamily
   sortedClosIds : List Nat
   closToSum     : List (Nat, Nat)
+  extraErrors   : List (Nat, String)
 
 public export
 defaultFamily : Nat -> ClosFamily
-defaultFamily cid = MkClosFamily cid 0 0 ("__idris_apply_clos_" ++ show cid) Nothing Nothing []
+defaultFamily cid = MkClosFamily cid 0 ("__idris_apply_clos_" ++ show cid) FamUnobserved False []
 
 public export
-lookupFamily : Nat -> List ClosFamily -> Maybe ClosFamily
-lookupFamily _ [] = Nothing
-lookupFamily cid (f :: fs) = if f.closId == cid then Just f else lookupFamily cid fs
-
-public export
-upsertFamily : Nat -> (ClosFamily -> ClosFamily) -> List ClosFamily -> List ClosFamily
-upsertFamily cid upd [] = [upd (defaultFamily cid)]
-upsertFamily cid upd (f :: fs) =
-  if f.closId == cid then upd f :: fs else f :: upsertFamily cid upd fs
+validateDefuncPlan : DefuncPlan -> Either (List (Nat, String)) (List ResolvedFamily)
+validateDefuncPlan plan =
+  let (errs, resolved) = go plan.families [] []
+      allErrs = plan.extraErrors ++ reverse errs
+  in case allErrs of
+       [] => Right (reverse resolved)
+       es => Left es
+  where
+    go : List ClosFamily -> List (Nat, String) -> List ResolvedFamily ->
+         (List (Nat, String), List ResolvedFamily)
+    go [] errs acc = (errs, acc)
+    go (fam :: rest) errs acc =
+      case resolveFamilyContract fam.contract fam.hasUniqueCapture of
+        Left msg  => go rest ((fam.closId, msg) :: errs) acc
+        Right sig => go rest errs (MkResolvedFamily fam.closId fam.sumId 0 fam.dispatchName sig fam.lambdaIndices :: acc)

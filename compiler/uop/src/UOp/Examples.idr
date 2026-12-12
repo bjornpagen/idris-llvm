@@ -8,6 +8,7 @@
 ||| IEEE-754 `-0.0`/`+0.0` float non-aliasing, and algebraic constant folding.
 module UOp.Examples
 
+import Data.List.Elem
 import Data.Vect
 import UOp.Arena
 import UOp.Bits
@@ -27,30 +28,35 @@ exampleTypeEnv = MkTypeEnv
   [ MkSumMeta 1 [[], [TInt W64 Signed, TSum 1]] False ]
   []
 
+||| Shared closure-family environment for pre-defunc examples: closure#0 : Int64 -> Int64.
+public export
+exampleClosEnv : ClosEnv
+exampleClosEnv = [(0, MkClosSig [TInt W64 Signed] (TInt W64 Signed))]
+
 loc0 : Loc
 loc0 = MkLoc "Example.idr" 1 1
 
 -- 1. Hello world + exact guarded exit
 
 public export
-fnHello : TypedFn UOp.Examples.exampleTypeEnv [] PhPostFrames
+fnHello : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
 fnHello = MkTypedFn "hello" [] TUnit $
   SPure (EConst (CStr "hello\n")) $
   SExtCall symIoPutStr (ConsV Here NilV) $
   TReturn Here
 
 public export
-fnExitGuarded : TypedFn UOp.Examples.exampleTypeEnv [] PhPostFrames
+fnExitGuarded : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
 fnExitGuarded = MkTypedFn "exit_guarded" [(TInt W64 Signed, Borrow)] TUnit $
-  SGuard GuardFitsByte CrashExitStatusOutOfRange loc0 (TInt W64 Signed) [] Here NilV $ \(MkWitness wv) =>
-    SPure (ECast CastTrunc wv (TInt W8 Unsigned)) $
+  SGuard GuardFitsByte CrashExitStatusOutOfRange loc0 (TInt W64 Signed) [] Here NilV $
+    SPure (ECast CastTrunc Here (TInt W8 Unsigned)) $
     SExtCall symExit (ConsV Here NilV) $
     TUnreachable TrustedTotal
 
 -- 2. Unforgeable Perceus FBIP `RESET` + `REUSE` (zero `CastBitcast`!)
 
 public export
-fnUpdateHeadFBIP : TypedFn UOp.Examples.exampleTypeEnv [] PhPostMemory
+fnUpdateHeadFBIP : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostMemory
 fnUpdateHeadFBIP = MkTypedFn "update_head_fbip"
   [(TSum 1, Owned), (TInt W64 Signed, Borrow)] (TSum 1) $
   -- ctx = [cell(0), newVal(1)]
@@ -66,7 +72,7 @@ fnUpdateHeadFBIP = MkTypedFn "update_head_fbip"
 --    Zero `CHole`, zero `FieldHoleAddr`, zero dummy `idx = 0`!
 
 public export
-fnKeepOddTRMC : TypedFn UOp.Examples.exampleTypeEnv [] PhPostTRMC
+fnKeepOddTRMC : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostTRMC
 fnKeepOddTRMC = MkTypedFn "keep_odd_trmc" [(TSum 1, Borrow)] (TSum 1) $
   -- ctx: [xs(0)]
   SPure (EConst (CBits W64 Signed 1)) $
@@ -92,9 +98,9 @@ fnKeepOddTRMC = MkTypedFn "keep_odd_trmc" [(TSum 1, Borrow)] (TSum 1) $
           -- [tail(0), x(1), tag(2), cur(3), dst(4), rootSlot(5), one(6), xs(7)]
           SPure (EConst (CBits W64 Signed 2)) $
           -- [two(0), tail(1), x(2), tag(3), cur(4), dst(5), rootSlot(6), one(7), xs(8)]
-          SGuard GuardNonZero CrashDivisionByZero loc0 (TInt W64 Signed) [] Here NilV $ \twoNz =>
+          SGuard GuardNonZero CrashDivisionByZero loc0 (TInt W64 Signed) [] Here NilV $
             -- [two_nz(0), two(1), tail(2), x(3), tag(4), cur(5), dst(6), rootSlot(7), one(8), xs(9)]
-            SPure (EAluDiv AluEuclidMod (TInt W64 Signed) (There (There (There Here))) twoNz) $
+            SPure (EAluDiv AluEuclidMod (TInt W64 Signed) (There (There (There Here))) Here) $
             -- [rem(0), two_nz(1), two(2), tail(3), x(4), tag(5), cur(6), dst(7), rootSlot(8), one(9), xs(10)]
             SPure (EAluBin AluEq Here (There (There (There (There (There (There (There (There (There Here))))))))) TBool) $
             -- [isOdd(0), rem(1), two_nz(2), two(3), tail(4), x(5), tag(6), cur(7), dst(8), rootSlot(9), one(10), xs(11)]
@@ -118,7 +124,7 @@ fnKeepOddTRMC = MkTypedFn "keep_odd_trmc" [(TSum 1, Borrow)] (TSum 1) $
 -- 4. Linear array swap via Load + Load + Store + Store
 
 public export
-fnSwapLArray : TypedFn UOp.Examples.exampleTypeEnv [] PhPostMemory
+fnSwapLArray : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostMemory
 fnSwapLArray = MkTypedFn "swap_larray"
   [(TLArray 1 (TInt W64 Signed), Owned), (TInt W64 Signed, Borrow), (TInt W64 Signed, Borrow)]
   (TLArray 1 (TInt W64 Signed)) $
@@ -134,7 +140,7 @@ fnSwapLArray = MkTypedFn "swap_larray"
 -- 5. Pull-array `ARRAY_BUILD` (Vect rank) + strided `ARRAY_VIEW` + `ARRAY_INDEX`
 
 public export
-fnBuildDoubled : TypedFn UOp.Examples.exampleTypeEnv [] PhPostDefunc
+fnBuildDoubled : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostDefunc
 fnBuildDoubled = MkTypedFn "build_doubled" [(TInt W64 Signed, Borrow)] (TArray 1 (TInt W64 Signed)) $
   SArrayBuild 1 (TInt W64 Signed) [Here]
     ( SPure (EAluBin AluAdd Here Here (TInt W64 Signed)) $
@@ -142,7 +148,7 @@ fnBuildDoubled = MkTypedFn "build_doubled" [(TInt W64 Signed, Borrow)] (TArray 1
   TReturn Here
 
 public export
-fnStridedViewLookup : TypedFn UOp.Examples.exampleTypeEnv [] PhPostDefunc
+fnStridedViewLookup : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostDefunc
 fnStridedViewLookup = MkTypedFn "strided_view_lookup"
   [(TArray 1 (TInt W64 Signed), Borrow), (TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   -- View starting at offset 1, extent 3, stride 2: picks indices 1, 3, 5!
@@ -158,7 +164,7 @@ fnStridedViewLookup = MkTypedFn "strided_view_lookup"
 -- 6. Consuming lazy memo force
 
 public export
-fnMemoConsume : TypedFn UOp.Examples.exampleTypeEnv [] PhPostMemory
+fnMemoConsume : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostMemory
 fnMemoConsume = MkTypedFn "memo_consume" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   SMemoDelay (TInt W64 Signed) False [TInt W64 Signed] (ConsV Here NilV)
     ( SPure (EConst (CBits W64 Signed 10)) $
@@ -170,7 +176,7 @@ fnMemoConsume = MkTypedFn "memo_consume" [(TInt W64 Signed, Borrow)] (TInt W64 S
 -- 7. Linear 4-word string builder via typed `SExtCall symStrPut*`
 
 public export
-fnBuildGreeting : TypedFn UOp.Examples.exampleTypeEnv [] PhPostMemory
+fnBuildGreeting : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostMemory
 fnBuildGreeting = MkTypedFn "build_greeting" [(TInt W64 Signed, Borrow)] TStr $
   SPure (EConst CEmptyBuilder) $
   SPure (EConst (CStr "count=")) $
@@ -187,7 +193,7 @@ fnBuildGreeting = MkTypedFn "build_greeting" [(TInt W64 Signed, Borrow)] TStr $
 -- 8. Async WAIT resume / cancel with owned resource cleanup
 
 public export
-fnWaitResource : TypedFn UOp.Examples.exampleTypeEnv [] PhPostMemory
+fnWaitResource : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostMemory
 fnWaitResource = MkTypedFn "wait_resource"
   [(THandle, Borrow), (TSum 1, Owned)] (TInt W64 Signed) $
   TWait (TInt W64 Signed) Here
@@ -200,7 +206,7 @@ fnWaitResource = MkTypedFn "wait_resource"
 -- 9. Scoped hash-consing + IEEE-754 `-0.0` vs `+0.0` distinctness + non-consed CON
 
 public export
-fnScopedConsDemo : TypedFn UOp.Examples.exampleTypeEnv [] PhPostDefunc
+fnScopedConsDemo : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostDefunc
 fnScopedConsDemo = MkTypedFn "scoped_cons_demo"
   [(TInt W64 Signed, Borrow), (TBool, Borrow)] (TInt W64 Signed) $
   -- Same-scope `x + 1` twice -> MUST cons to 1 ALU node
@@ -228,7 +234,7 @@ fnScopedConsDemo = MkTypedFn "scoped_cons_demo"
 -- 10. Atomic `ARRAY_UPDATE` using unforgeable `SReset` + `SReuse` (0 allocs!)
 
 public export
-fnArrayUpdateInPlace : TypedFn UOp.Examples.exampleTypeEnv [] PhPostMemory
+fnArrayUpdateInPlace : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostMemory
 fnArrayUpdateInPlace = MkTypedFn "array_update_inplace"
   [(TLArray 1 (TSum 1), Owned), (TInt W64 Signed, Borrow)] (TLArray 1 (TSum 1)) $
   SArrayUpdate (TSum 1) Here (There Here)
@@ -251,14 +257,14 @@ fnArrayUpdateInPlace = MkTypedFn "array_update_inplace"
 -- 11. `REDUCE(AcAdd)` + `EXCHANGE` + explicit `DROP`
 
 public export
-fnReduceSum : TypedFn UOp.Examples.exampleTypeEnv [] PhPostArrays
+fnReduceSum : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostArrays
 fnReduceSum = MkTypedFn "reduce_sum" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   SPure (EConst (CBits W64 Signed 0)) $
   SReduce AcAdd (TInt W64 Signed) (There Here) Here (TReturn Here) $
   TReturn Here
 
 public export
-fnExchangeSlot : TypedFn UOp.Examples.exampleTypeEnv [] PhPostMemory
+fnExchangeSlot : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostMemory
 fnExchangeSlot = MkTypedFn "exchange_slot"
   [(TLArray 1 (TSum 1), Owned), (TInt W64 Signed, Borrow), (TSum 1, Owned)] (TLArray 1 (TSum 1)) $
   SExchange ScopeDevice CacheDefault (TSum 1) Here (There Here) (There (There Here)) $
@@ -268,7 +274,7 @@ fnExchangeSlot = MkTypedFn "exchange_slot"
 -- 12. LIFO `FRAME_OP` push / store / load / pop (post-Frames)
 
 public export
-fnFrameRoundtrip : TypedFn UOp.Examples.exampleTypeEnv [] PhPostFrames
+fnFrameRoundtrip : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
 fnFrameRoundtrip = MkTypedFn "frame_roundtrip" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   SFrameOp FramePush 2 [] TUnit NilV $
   SFrameOp FrameFieldStore 1 [TInt W64 Signed] TUnit (ConsV (There Here) NilV) $
@@ -279,7 +285,7 @@ fnFrameRoundtrip = MkTypedFn "frame_roundtrip" [(TInt W64 Signed, Borrow)] (TInt
 -- 13. Pre-defunc `LAMBDA` + `APPLY` closure capture
 
 public export
-fnLambdaCapture : TypedFn UOp.Examples.exampleTypeEnv [] PhPreDefunc
+fnLambdaCapture : TypedFn UOp.Examples.exampleTypeEnv [] UOp.Examples.exampleClosEnv PhPreDefunc
 fnLambdaCapture = MkTypedFn "lambda_capture"
   [(TInt W64 Signed, Borrow), (TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   -- Capture x (Here), take arg y, return y + x
@@ -293,7 +299,7 @@ fnLambdaCapture = MkTypedFn "lambda_capture"
 -- 14. Constant-foldable + dead-pure-binding + constant-switch function (for `UOp.Rewrite`)
 
 public export
-fnConstFoldTarget : TypedFn UOp.Examples.exampleTypeEnv [] PhPostFrames
+fnConstFoldTarget : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
 fnConstFoldTarget = MkTypedFn "const_fold_target" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   SPure (EConst (CBits W64 Signed 20)) $
   SPure (EConst (CBits W64 Signed 22)) $
@@ -304,3 +310,54 @@ fnConstFoldTarget = MkTypedFn "const_fold_target" [(TInt W64 Signed, Borrow)] (T
   TSwitch Here
     [ (1, TReturn (There (There Here))) ]
     ( TReturn (There (There (There (There (There Here))))) )
+
+-- 15. `SBarrier` must flush cached heap reads (`FIELD` before/after stay 2 distinct nodes)
+
+public export
+fnBarrierNoStaleField : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
+fnBarrierNoStaleField = MkTypedFn "barrier_no_stale_field" [(TSum 1, Borrow)] (TInt W64 Signed) $
+  SPure (EFieldVal 1 1 0 (TInt W64 Signed) Here) $
+  SBarrier ScopeDevice $
+  SPure (EFieldVal 1 1 0 (TInt W64 Signed) (There Here)) $
+  SPure (EAluBin AluAdd (There Here) Here (TInt W64 Signed)) $
+  TReturn Here
+
+-- 16. Isolated regions (`SLambda`, `SMemoDelay`, `SArrayUpdate`) MUST NOT
+--     hash-cons pure constants to outer-region `UOpId`s (`ErrIsolationBreach`).
+
+public export
+fnIsolatedOuterConst : TypedFn UOp.Examples.exampleTypeEnv [] UOp.Examples.exampleClosEnv PhPreDefunc
+fnIsolatedOuterConst = MkTypedFn "isolated_outer_const" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
+  -- Outer scope binds `const 10` BEFORE entering isolated `SLambda` & `SMemoDelay` that also use `const 10`!
+  SPure (EConst (CBits W64 Signed 10)) $
+  SLambda 0 [] [TInt W64 Signed] (TInt W64 Signed) NilV
+    ( SPure (EConst (CBits W64 Signed 10)) $
+      SPure (EAluBin AluAdd Here (There Here) (TInt W64 Signed)) $
+      TReturn Here ) $
+  SMemoDelay (TInt W64 Signed) False [] NilV
+    ( SPure (EConst (CBits W64 Signed 10)) $
+      TReturn Here ) $
+  -- ctx = [memo(0), lam(1), ten(2), x(3)]
+  SMemoForce MemoConsume (TInt W64 Signed) Here $
+  -- ctx = [tenM(0), memo(1), lam(2), ten(3), x(4)]
+  SApply (There (There Here)) [TInt W64 Signed] (TInt W64 Signed) (ConsV (There (There (There (There Here)))) NilV) $
+  -- ctx = [xPlus10(0), tenM(1), memo(2), lam(3), ten(4), x(5)]
+  SPure (EAluBin AluAdd Here (There Here) (TInt W64 Signed)) $
+  -- ctx = [xPlus20(0), xPlus10(1), tenM(2), memo(3), lam(4), ten(5), x(6)]
+  SPure (EAluBin AluAdd Here (There (There (There (There (There Here))))) (TInt W64 Signed)) $
+  TReturn Here
+
+-- 17. Structured region ops (`SRange`, `SReduce`) MUST flush cached heap reads
+--     both on child entry and after completion (no stale `OpField` reuse).
+
+public export
+fnRangeNoStaleField : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
+fnRangeNoStaleField = MkTypedFn "range_no_stale_field" [(TSum 1, Borrow), (TInt W64 Signed, Borrow)] (TInt W64 Signed) $
+  SPure (EFieldVal 1 1 0 (TInt W64 Signed) Here) $
+  SRange AxisLoop (There (There Here))
+    ( SPure (EFieldVal 1 1 0 (TInt W64 Signed) (There (There Here))) $
+      SPure (EConst CUnit) $
+      TReturn Here ) $
+  SPure (EFieldVal 1 1 0 (TInt W64 Signed) (There Here)) $
+  SPure (EAluBin AluAdd (There Here) Here (TInt W64 Signed)) $
+  TReturn Here

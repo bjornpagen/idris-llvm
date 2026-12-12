@@ -372,23 +372,73 @@ wireArgRoundtrip _ (ArgShuffle sm) _ = rewrite wireShuffleRoundtrip sm in Refl
 wireArgRoundtrip _ (ArgAsyncCopy ak) _ = rewrite wireAsyncCopyRoundtrip ak in Refl
 
 public export
+instructionRoundtrip : (ins : Instruction) ->
+                       decodeInstruction (instructionOp ins) (instructionArg ins) = Right ins
+instructionRoundtrip (InstConst _)       = Refl
+instructionRoundtrip (InstParam _ _)     = Refl
+instructionRoundtrip (InstAlu _)         = Refl
+instructionRoundtrip (InstCast _)        = Refl
+instructionRoundtrip InstWhere           = Refl
+instructionRoundtrip (InstGuard _ _ _)   = Refl
+instructionRoundtrip (InstJoin _)        = Refl
+instructionRoundtrip (InstLoop _)        = Refl
+instructionRoundtrip (InstSwitch _ _)    = Refl
+instructionRoundtrip (InstWait _ _)      = Refl
+instructionRoundtrip (InstCon _ _ _)     = Refl
+instructionRoundtrip (InstField _ _ _)   = Refl
+instructionRoundtrip InstTag             = Refl
+instructionRoundtrip (InstLambda _ _)    = Refl
+instructionRoundtrip InstApply           = Refl
+instructionRoundtrip (InstMemoDelay _ _) = Refl
+instructionRoundtrip (InstMemoForce _ _) = Refl
+instructionRoundtrip (InstArrayBuild _ _) = Refl
+instructionRoundtrip InstArrayIndex      = Refl
+instructionRoundtrip (InstArrayView _)   = Refl
+instructionRoundtrip (InstRange _ _)     = Refl
+instructionRoundtrip (InstReduce _ _)    = Refl
+instructionRoundtrip (InstBarrier _)     = Refl
+instructionRoundtrip (InstAlloc _)       = Refl
+instructionRoundtrip (InstLoad _)        = Refl
+instructionRoundtrip (InstStore _)       = Refl
+instructionRoundtrip (InstExchange _ _)  = Refl
+instructionRoundtrip (InstMma _ _)       = Refl
+instructionRoundtrip (InstArrayUpdate _) = Refl
+instructionRoundtrip (InstShuffle _)     = Refl
+instructionRoundtrip (InstAsyncCopy _)   = Refl
+instructionRoundtrip InstDup             = Refl
+instructionRoundtrip (InstDrop _)        = Refl
+instructionRoundtrip InstIsUnique        = Refl
+instructionRoundtrip InstReset           = Refl
+instructionRoundtrip (InstReuse _ _ _)   = Refl
+instructionRoundtrip (InstHole _)        = Refl
+instructionRoundtrip (InstFrameOp _ _)   = Refl
+instructionRoundtrip (InstCall _ _)      = Refl
+instructionRoundtrip (InstTailCall _ _)  = Refl
+instructionRoundtrip (InstExtCall _ _)   = Refl
+instructionRoundtrip InstReturn          = Refl
+instructionRoundtrip (InstJump _)        = Refl
+instructionRoundtrip (InstCrash _ _)     = Refl
+instructionRoundtrip (InstUnreachable _) = Refl
+
+public export
 wireNodeRoundtrip : (laws : WirePrimLaws) -> (nd : UOpNode) -> (rest : List Bits8) ->
                     decodeNode (encodeNode nd ++ rest) = Right (nd, rest)
-wireNodeRoundtrip laws (MkUOpNode nid op fl t hm srcs a) rest =
-  rewrite sym (appendAssociative (encodeNat nid) ([opCode op] ++ encodeBits16LE fl ++ encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg a) rest) in
-  rewrite laws.natLaw nid (([opCode op] ++ encodeBits16LE fl ++ encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg a) ++ rest) in
-  rewrite opCodeRoundtrip op in
-  rewrite sym (appendAssociative (encodeBits16LE fl) (encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg a) rest) in
-  rewrite laws.b16Law fl ((encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg a) ++ rest) in
-  rewrite sym (appendAssociative (encodeTy t) (encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg a) rest) in
-  rewrite wireTyRoundtrip laws t ((encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg a) ++ rest) in
-  rewrite sym (appendAssociative (encodeNat hm) (encodeList encodeNat srcs ++ encodeArg a) rest) in
-  rewrite laws.natLaw hm ((encodeList encodeNat srcs ++ encodeArg a) ++ rest) in
-  rewrite sym (appendAssociative (encodeList encodeNat srcs) (encodeArg a) rest) in
-  rewrite sym (appendAssociative (encodeNat (length srcs)) (encodeListElems encodeNat srcs) (encodeArg a ++ rest)) in
-  rewrite laws.natLaw (length srcs) (encodeListElems encodeNat srcs ++ (encodeArg a ++ rest)) in
-  rewrite wireListElemsRoundtrip encodeNat decodeNat laws.natLaw srcs (encodeArg a ++ rest) in
-  rewrite wireArgRoundtrip laws a rest in Refl
+wireNodeRoundtrip laws (MkUOpNode nid fl t hm srcs ins) rest =
+  rewrite sym (appendAssociative (encodeNat nid) ([opCode (instructionOp ins)] ++ encodeBits16LE fl ++ encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) rest) in
+  rewrite laws.natLaw nid (([opCode (instructionOp ins)] ++ encodeBits16LE fl ++ encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) ++ rest) in
+  rewrite opCodeRoundtrip (instructionOp ins) in
+  rewrite sym (appendAssociative (encodeBits16LE fl) (encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) rest) in
+  rewrite laws.b16Law fl ((encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) ++ rest) in
+  rewrite sym (appendAssociative (encodeTy t) (encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) rest) in
+  rewrite wireTyRoundtrip laws t ((encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) ++ rest) in
+  rewrite sym (appendAssociative (encodeNat hm) (encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) rest) in
+  rewrite laws.natLaw hm ((encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) ++ rest) in
+  rewrite sym (appendAssociative (encodeList encodeNat srcs) (encodeArg (instructionArg ins)) rest) in
+  rewrite sym (appendAssociative (encodeNat (length srcs)) (encodeListElems encodeNat srcs) (encodeArg (instructionArg ins) ++ rest)) in
+  rewrite laws.natLaw (length srcs) (encodeListElems encodeNat srcs ++ (encodeArg (instructionArg ins) ++ rest)) in
+  rewrite wireListElemsRoundtrip encodeNat decodeNat laws.natLaw srcs (encodeArg (instructionArg ins) ++ rest) in
+  rewrite wireArgRoundtrip laws (instructionArg ins) rest in
+  rewrite instructionRoundtrip ins in Refl
 
 public export
 wireRegionRoundtrip : (laws : WirePrimLaws) -> (rn : RegionNode) -> (rest : List Bits8) ->
