@@ -500,7 +500,7 @@ fn core_return_rust_ty(ret: &ReturnContract) -> &'static str {
         ReturnContract::Unit => "()",
         ReturnContract::Scalar(ScalarTy::Bool) => "u8",
         ReturnContract::Scalar(ScalarTy::Usize) => "i64",
-        ReturnContract::Scalar(s) => s.c_abi_rust_type(),
+        ReturnContract::Scalar(s) => s.transport().rust_name(),
         ReturnContract::OptionScalar(_)
         | ReturnContract::OptionIndex { .. }
         | ReturnContract::OptionPrefix { .. } => "i64",
@@ -732,7 +732,7 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
         ReturnContract::Unit => "()".to_owned(),
         ReturnContract::Scalar(ScalarTy::Bool) => "u8".to_owned(),
         ReturnContract::Scalar(ScalarTy::Usize | ScalarTy::Isize) => "i64".to_owned(),
-        ReturnContract::Scalar(s) => s.c_abi_rust_type().to_owned(),
+        ReturnContract::Scalar(s) => s.transport().rust_name().to_owned(),
         ReturnContract::OptionScalar(_)
         | ReturnContract::OptionIndex { .. }
         | ReturnContract::OptionPrefix { .. } => "i64".to_owned(),
@@ -766,7 +766,7 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
         let i = p.index();
         match p {
             ParamContract::Scalar { ty, .. } => {
-                ffi_params.push(format!("a{i}: {}", ty.c_abi_rust_type()));
+                ffi_params.push(format!("a{i}: {}", ty.transport().rust_name()));
                 match ty {
                     ScalarTy::Bool => {
                         conversions.push(format!(

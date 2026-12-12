@@ -5,8 +5,9 @@
 //! and frame inspector for generated leaf functions.
 
 use r2i_contract::{
-    AbiScalar, NATIVE_BUFFER_HEADER_BYTES, NativeDescriptor, NativeOperand, NativeResult,
-    ParamContract, Refusal, RefusalReason, ReturnContract, SealedContract, VerifiedOperation,
+    AbiScalar, FrameObservation, NATIVE_BUFFER_HEADER_BYTES, NativeDescriptor, NativeOperand,
+    NativeResult, ParamContract, Refusal, RefusalReason, ReturnContract, SealedContract,
+    VerifiedOperation,
 };
 use r2i_rust::{
     contract_supports_no_std, generate_native_leaf_crate, generate_native_staticlib_crate,
@@ -160,12 +161,13 @@ pub fn build_native_artifacts(
             ]));
         }
         if file.file_name().to_string_lossy().starts_with(&leaf_prefix) {
-            stack_facts.extend(inspect_stack_and_calls(
+            inspect_frames(
                 &llvm_llc,
                 &bc_path,
                 &contract.target.llvm_target,
                 &contract.target.cpu,
-            ));
+                &mut stack_facts,
+            )?;
         }
     }
 
@@ -173,16 +175,15 @@ pub fn build_native_artifacts(
         .operations
         .iter()
         .map(|op| {
-            let (stack_bytes, has_indirect) =
-                stack_facts.get(&op.symbol_name).copied().ok_or_else(|| {
-                    Refusal::new(
-                        format!("missing machine function for {}", op.as_name),
-                        staged_archive.display().to_string(),
-                        RefusalReason::AbiMismatch,
-                        "check the leaf export and pinned LLVM target",
-                    )
-                })?;
-            build_descriptor(contract, op, stack_bytes, has_indirect)
+            let local_frame = stack_facts.get(&op.symbol_name).copied().ok_or_else(|| {
+                Refusal::new(
+                    format!("missing or incomplete machine frame for {}", op.as_name),
+                    staged_archive.display().to_string(),
+                    RefusalReason::AbiMismatch,
+                    "check the leaf export and pinned LLVM target",
+                )
+            })?;
+            build_descriptor(contract, op, local_frame)
         })
         .collect::<Result<_, Refusal>>()?;
 
@@ -199,63 +200,75 @@ pub fn build_native_artifacts(
     Ok((leaf.crate_name, descriptors))
 }
 
-fn inspect_stack_and_calls(
+// Only the top-level frameInfo mapping belongs to this machine function.
+// An opcode search cannot prove that all call targets are known.
+fn frame_observation(document: &str) -> Option<(&str, FrameObservation)> {
+    let name = document
+        .lines()
+        .next()?
+        .strip_prefix("name:")?
+        .trim()
+        .trim_matches('\'');
+    let (_, frame) = document.split_once("\nframeInfo:\n")?;
+    let fields = frame.lines().map_while(|line| line.strip_prefix("  "));
+    let field = |key: &str| {
+        fields
+            .clone()
+            .find_map(|l| l.strip_prefix(key).map(str::trim))
+    };
+    Some((
+        name,
+        FrameObservation {
+            fixed_bytes: field("stackSize:")?.parse().ok()?,
+            has_calls: field("hasCalls:")?.parse().ok()?,
+            has_tail_call: field("hasTailCall:")?.parse().ok()?,
+            has_opaque_sp_adjustment: field("hasOpaqueSPAdjustment:")?.parse().ok()?,
+        },
+    ))
+}
+
+fn inspect_frames(
     llvm_llc: &Path,
     bc_path: &Path,
     llvm_target: &str,
     cpu: &str,
-) -> BTreeMap<String, (Option<u64>, Option<bool>)> {
-    let mut facts = BTreeMap::new();
-    let Ok(out) = Command::new(llvm_llc)
+    facts: &mut BTreeMap<String, FrameObservation>,
+) -> Result<(), Refusal> {
+    let out = Command::new(llvm_llc)
         .arg("-O3")
         .arg(format!("-mtriple={llvm_target}"))
         .arg(format!("-mcpu={cpu}"))
         .arg("-stop-after=prolog-epilog")
         .arg(bc_path)
-        .arg("-o")
-        .arg("-")
+        .args(["-o", "-"])
         .output()
-    else {
-        return facts;
-    };
+        .map_err(io_fail)?;
     if !out.status.success() {
-        return facts;
+        return Err(Refusal::new(
+            "cannot inspect machine frames",
+            bc_path.display().to_string(),
+            RefusalReason::BuildFailed,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut cur_name: Option<String> = None;
-    let mut cur_stack: Option<u64> = None;
-    let mut cur_indirect = false;
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("name:") {
-            if let Some(prev) = cur_name.take() {
-                facts.insert(prev, (cur_stack, Some(cur_indirect)));
-            }
-            cur_name = Some(rest.trim().trim_matches('\'').to_owned());
-            cur_stack = None;
-            cur_indirect = false;
-        } else if let Some(rest) = trimmed.strip_prefix("stackSize:") {
-            cur_stack = rest.trim().parse::<u64>().ok();
-        } else if trimmed.contains("BLR ")
-            || trimmed.contains("BLRAA")
-            || trimmed.contains("CALL64r")
-            || trimmed.contains("TAILJMPr")
-        {
-            cur_indirect = true;
+    for (name, frame) in text.split("\n---\n").filter_map(frame_observation) {
+        if facts.insert(name.to_owned(), frame).is_some() {
+            return Err(Refusal::new(
+                format!("duplicate machine function {name}"),
+                bc_path.display().to_string(),
+                RefusalReason::AbiMismatch,
+                "emit each wrapper in exactly one codegen unit",
+            ));
         }
     }
-    if let Some(prev) = cur_name.take() {
-        facts.insert(prev, (cur_stack, Some(cur_indirect)));
-    }
-    facts
+    Ok(())
 }
 
 fn build_descriptor(
     contract: &SealedContract,
     op: &VerifiedOperation,
-    static_stack_bytes: Option<u64>,
-    has_indirect_calls: Option<bool>,
+    local_frame: FrameObservation,
 ) -> Result<NativeDescriptor, Refusal> {
     let needs_owner = || {
         Refusal::new(
@@ -270,8 +283,7 @@ fn build_descriptor(
         match param {
             ParamContract::Scalar { ty, .. } => operands.push(NativeOperand::Copy(ty.transport())),
             ParamContract::SharedByteSlice { .. } | ParamContract::SharedStr { .. } => {
-                operands.push(NativeOperand::BorrowedBuffer);
-                operands.push(NativeOperand::Copy(AbiScalar::I64));
+                operands.push(NativeOperand::BorrowedSlice);
             }
             ParamContract::OpaqueHandle { .. } | ParamContract::OwnedCopyMutSlice { .. } => {
                 return Err(needs_owner());
@@ -300,9 +312,7 @@ fn build_descriptor(
         buffer_header_bytes: NATIVE_BUFFER_HEADER_BYTES,
         target_llvm: contract.target.llvm_target.clone(),
         target_data_layout: contract.target.data_layout.clone(),
-        static_stack_bytes,
-        has_indirect_calls,
-        closed_callee_set: None,
+        local_frame,
     })
 }
 

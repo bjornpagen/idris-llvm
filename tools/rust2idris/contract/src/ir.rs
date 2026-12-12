@@ -61,50 +61,18 @@ impl ScalarTy {
     pub fn rust_name(self) -> &'static str {
         match self {
             Self::Bool => "bool",
-            Self::U8 => "u8",
-            Self::U16 => "u16",
-            Self::U32 => "u32",
-            Self::U64 => "u64",
-            Self::I8 => "i8",
-            Self::I16 => "i16",
-            Self::I32 => "i32",
-            Self::I64 => "i64",
             Self::Usize => "usize",
             Self::Isize => "isize",
             Self::F32 => "f32",
-            Self::F64 => "f64",
+            _ => self.transport().rust_name(),
         }
     }
 
     pub fn idris_public_type(self) -> &'static str {
         match self {
             Self::Bool => "Bool",
-            Self::U8 => "Bits8",
-            Self::U16 => "Bits16",
-            Self::U32 => "Bits32",
-            Self::U64 => "Bits64",
-            Self::I8 => "Int8",
-            Self::I16 => "Int16",
-            Self::I32 => "Int32",
-            Self::I64 => "Int64",
             Self::Usize => "Nat",
-            Self::Isize => "Int64",
-            Self::F32 | Self::F64 => "Double",
-        }
-    }
-
-    /// Chez `%foreign "C:..."` scalar type. Never uses plain `Int` (which Chez maps to 32-bit C `int`).
-    pub fn idris_chez_ffi_type(self) -> &'static str {
-        match self {
-            Self::Bool | Self::U8 => "Bits8",
-            Self::U16 => "Bits16",
-            Self::U32 => "Bits32",
-            Self::U64 => "Bits64",
-            Self::I8 => "Int8",
-            Self::I16 => "Int16",
-            Self::I32 => "Int32",
-            Self::I64 | Self::Usize | Self::Isize => "Int64",
-            Self::F32 | Self::F64 => "Double",
+            _ => self.transport().idris_name(),
         }
     }
 
@@ -121,9 +89,6 @@ impl ScalarTy {
             Self::I64 | Self::Usize | Self::Isize => I64,
             Self::F32 | Self::F64 => F64,
         }
-    }
-    pub fn c_abi_rust_type(self) -> &'static str {
-        self.transport().rust_name()
     }
 }
 
@@ -156,12 +121,27 @@ impl AbiScalar {
             Self::F64 => "f64",
         }
     }
+
+    pub fn idris_name(self) -> &'static str {
+        match self {
+            Self::U8 => "Bits8",
+            Self::U16 => "Bits16",
+            Self::U32 => "Bits32",
+            Self::U64 => "Bits64",
+            Self::I8 => "Int8",
+            Self::I16 => "Int16",
+            Self::I32 => "Int32",
+            Self::I64 => "Int64",
+            Self::F64 => "Double",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeOperand {
     Copy(AbiScalar),
-    BorrowedBuffer,
+    /// One borrow with a mandatory extent, passed as an object and an i64 byte count.
+    BorrowedSlice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,26 +407,39 @@ pub struct SealedContract {
 
 impl NativeDescriptor {
     pub fn agrees_with(&self, abi: &crate::ExtractedAbi) -> bool {
+        let mut args = abi.args.iter();
         abi.conv == "C"
             && !abi.can_unwind
-            && abi.fixed_count == self.operands.len()
-            && abi.args.len() == self.operands.len()
-            && abi
-                .args
-                .iter()
-                .zip(&self.operands)
-                .all(|(arg, expected)| match expected {
-                    NativeOperand::Copy(scalar) => arg.ty_display == scalar.rust_name(),
-                    NativeOperand::BorrowedBuffer => {
-                        arg.ty_display == "*const u8" && arg.size_bytes == 8
-                    }
-                })
+            && abi.fixed_count == abi.args.len()
+            && self.operands.iter().all(|operand| match operand {
+                NativeOperand::Copy(s) => {
+                    args.next().is_some_and(|a| a.ty_display == s.rust_name())
+                }
+                NativeOperand::BorrowedSlice => {
+                    args.next()
+                        .is_some_and(|a| a.ty_display == "*const u8" && a.size_bytes == 8)
+                        && args
+                            .next()
+                            .is_some_and(|a| a.ty_display == AbiScalar::I64.rust_name())
+                }
+            })
+            && args.next().is_none()
             && abi.ret.ty_display
                 == match self.result {
                     NativeResult::Unit => "()",
                     NativeResult::Scalar(scalar) => scalar.rust_name(),
                 }
     }
+}
+
+/// MachineFrameInfo for one wrapper before final linking. This cannot certify
+/// a closed call graph or a bound on transitive stack use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameObservation {
+    pub fixed_bytes: u64,
+    pub has_calls: bool,
+    pub has_tail_call: bool,
+    pub has_opaque_sp_adjustment: bool,
 }
 
 /// Finite native descriptor row emitted for `idris-llvm` consumption.
@@ -465,9 +458,7 @@ pub struct NativeDescriptor {
     pub buffer_header_bytes: u64,
     pub target_llvm: String,
     pub target_data_layout: String,
-    pub static_stack_bytes: Option<u64>,
-    pub has_indirect_calls: Option<bool>,
-    pub closed_callee_set: Option<Vec<String>>,
+    pub local_frame: FrameObservation,
 }
 
 /// Publication receipt recording exact provenance and freshness inputs.

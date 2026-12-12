@@ -211,7 +211,7 @@ fn emit_op_ffi(out: &mut String, op: &VerifiedOperation, lib: &str) {
         let i = p.index();
         match p {
             ParamContract::Scalar { ty, .. } => {
-                ffi_arg_tys.push(ty.idris_chez_ffi_type());
+                ffi_arg_tys.push(ty.transport().idris_name());
                 arg_names.push(format!("a{i}"));
             }
             ParamContract::SharedByteSlice { .. }
@@ -232,7 +232,7 @@ fn emit_op_ffi(out: &mut String, op: &VerifiedOperation, lib: &str) {
         ReturnContract::Unit => "()",
         ReturnContract::Scalar(ScalarTy::Bool) => "Bits8",
         ReturnContract::Scalar(ScalarTy::Usize | ScalarTy::Isize) => "Int64",
-        ReturnContract::Scalar(s) => s.idris_chez_ffi_type(),
+        ReturnContract::Scalar(s) => s.transport().idris_name(),
         ReturnContract::OptionScalar(_)
         | ReturnContract::OptionIndex { .. }
         | ReturnContract::OptionPrefix { .. } => "Int64",

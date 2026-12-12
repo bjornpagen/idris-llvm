@@ -37,6 +37,12 @@ An optional byte count limits the search to a prefix. The second import, [`byte_
 
 The native archive expects a borrowed buffer object and its byte count. The Chez adapter sees a data pointer. These addresses differ by the native buffer header. The generated leaf library has no panic handler. Its static-library root supplies one when the composition is freestanding. The native output includes the verified binary LLVM members, machine frame observations, wrapper ABI and native descriptors. A wrapper frame size is local to that function. It does not bound the transitive call graph.
 
+## What a native descriptor means
+
+Contract version 2 represents a borrowed slice as a single operand with a mandatory extent. The ABI check consumes its object and signed 64-bit length together. Both generators use the same scalar transport mapping. The selection file still uses syntax version 1. Regenerate packages made with the earlier contract.
+
+Each wrapper has a required `local_frame` observation from LLVM after prologue and epilogue insertion. The fields describe fixed frame bytes, ordinary and tail calls, and opaque stack adjustments. The generator refuses a wrapper without a complete observation. It cannot certify the absence of indirect calls by looking for particular instruction names. Final link-time code generation can change all of these observations.
+
 ## Scope of this cut
 
 * This is a developer tool. Use the pinned nightly, rustc-dev, stock Idris 2 on Chez and the pinned LLVM tools. There is no stable Rust build.
