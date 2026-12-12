@@ -177,6 +177,31 @@ verifyInputMod ph m =
       Left err => Left err
       Right _  => go te ss rest
 
+trimTrailingSlashes : String -> String
+trimTrailingSlashes s =
+  let cs = reverse (dropWhile (== '/') (reverse (unpack s)))
+  in case cs of
+       [] => "/"
+       _  => pack cs
+
+resolveLtoCacheDir : LtoCachePolicy -> IO (Maybe String)
+resolveLtoCacheDir LtoCacheDisabled = pure Nothing
+resolveLtoCacheDir (LtoCacheDir d)  = pure (Just (trimTrailingSlashes (trim d)))
+resolveLtoCacheDir LtoCacheDefault  = do
+  mTmp <- getEnv "TMPDIR"
+  let base = case mTmp of
+               Just t  => if trim t /= "" then trimTrailingSlashes (trim t) else "/tmp"
+               Nothing => "/tmp"
+  pure (Just (base ++ "/idris-llvm-lto-cache"))
+
+attachShardFns : List CguShard -> List (Nat, String) -> List EmittedShard
+attachShardFns [] [] = []
+attachShardFns (sh :: shs) ((sid, ir) :: irs) =
+  MkEmittedShard sid (map (\(_, fg) => fg.fnName) sh.fnEntries) ir :: attachShardFns shs irs
+attachShardFns _ ((sid, ir) :: irs) =
+  MkEmittedShard sid [] ir :: attachShardFns [] irs
+attachShardFns _ [] = []
+
 runCompile : CompileCli -> IO ()
 runCompile cli = do
   let tp = resolveTargetProfile cli.targetId
@@ -209,14 +234,16 @@ runCompile cli = do
       case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of
         (True, (_, ir0) :: _) => putStr ir0
         _ => do
-          tc <- discoverToolchain
-          let actualOut = if wantStdout
-                            then cli.inputPath ++ ".idris_stdout_tmp"
-                                 ++ (if cli.emit == EmitAsm then ".s" else ".ll")
-                            else cli.outputPath
-              drvOpts   = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
-                            cli.enableLto progName actualOut tc False
-          Right res <- runLlvmPipeline mod shards drvOpts
+          tc       <- discoverToolchain
+          cacheDir <- resolveLtoCacheDir cli.ltoCache
+          let actualOut     = if wantStdout
+                                then cli.inputPath ++ ".idris_stdout_tmp"
+                                     ++ (if cli.emit == EmitAsm then ".s" else ".ll")
+                                else cli.outputPath
+              emittedShards = attachShardFns plan.shards shards
+              drvOpts       = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
+                                cli.enableLto cacheDir progName actualOut tc False
+          Right res <- runLlvmPipeline mod emittedShards drvOpts
             | Left err => failExit err
           when cli.showStats $
             ignore (fPutStr stderr (describeTargetProfile tp
