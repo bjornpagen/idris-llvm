@@ -2526,6 +2526,11 @@ extractContraction fg =
     Right d => Just d
     Left _  => Nothing
 
+||| Each SIMD lane owns an independent output accumulated at this precision.
+public export
+cpuLanes : HwProfile -> Ty -> Nat
+cpuLanes hw ty = max 1 (natDiv hw.simdWidthBytes (tyElemBytes ty))
+
 candidateContractionSchedules : HwProfile -> ContractionDesc -> Maybe Nat -> List ContractionSchedule
 candidateContractionSchedules hw desc blockN =
   let packed         = isPackedRepr desc.lhs.repr || isPackedRepr desc.rhs.repr
@@ -2537,16 +2542,15 @@ candidateContractionSchedules hw desc blockN =
            ContractionTileKind -> Bool -> Nat -> ContractionSchedule
       mk tm tn tk sm sn tx ty sL sR pad stg swz kind fac regs =
         MkContractionSchedule tm tn tk sm sn tx ty sL sR pad stg swz kind fac 0 regs 0 0
-      -- Only consecutive columns can share a vector load. Transposed inputs
-      -- still reuse the same RHS scalar across the independent output rows.
+      -- Lanes own independent output columns in either RHS orientation.
+      -- Contiguous columns load together, transposed columns load by pitch.
       cpuCands : List ContractionSchedule
       cpuCands =
-        let lanes = if reprIsTransposed desc.rhs.repr then 1
-                    else max 1 (natDiv hw.simdWidthBytes (tyElemBytes desc.accTy))
+        let lanes = cpuLanes hw desc.accTy
             block : Nat -> ContractionSchedule
             block rows = mk rows lanes desc.kElemsPerIter 1 1 1 1 False False 0 1 False
                             TileCpuRegBlock False (2 * rows + 2)
-        in [block 2, block 1]
+        in [block 4, block 2, block 1]
       mkMetalMma : Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> ContractionSchedule
       mkMetalMma tm tn tk sm sn tx ty =
         let c0 = mk tm tn tk sm sn tx ty False False 0 1 False TileSimdgroupMma canFactorScale 0

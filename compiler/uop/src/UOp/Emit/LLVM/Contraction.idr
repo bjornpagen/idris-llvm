@@ -12,6 +12,7 @@ import UOp.ExtSym
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
 import UOp.Schedule.Physical
+import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.Types
 
@@ -168,6 +169,35 @@ writeResult op lanes part row col =
       [ "  " ++ row ++ ".result = fptrunc " ++ f32 ++ " " ++ row ++ ".acc to " ++ dst
       , store row dst (row ++ ".result") ]
 
+-- Lanes advance the free axis at a fixed reduction index. For a unit
+-- stride the lane addresses are consecutive even if the rows overlap.
+readLanes : CpuInput -> Nat -> String -> Nat -> String -> AffineBound -> String -> List String
+readLanes src lanes b slot j pitch k =
+  let read = \width, name, row => readOperand src width name slot row (bound pitch) k
+      vec = vector lanes "float"
+      partialVec : Nat -> String
+      partialVec 0 = "poison"
+      partialVec i = if i == lanes then b else b ++ ".v" ++ show i
+      lane : Nat -> List String
+      lane i =
+        let x = b ++ ".lane" ++ show i
+            r = x ++ ".row" in
+        ["  " ++ r ++ " = add i64 " ++ j ++ ", " ++ show i] ++ read 1 x r ++
+        ["  " ++ partialVec (S i) ++ " = insertelement " ++ vec ++ " " ++ partialVec i
+           ++ ", float " ++ x ++ ", i32 " ++ show i]
+  in case (pitch, lanes) of
+       (BoundNat 1, _) => read lanes b j
+       (_, 1) => read 1 b j
+       _ => concatMap lane [0..minus lanes 1]
+
+broadcast : Nat -> String -> (List String, String)
+broadcast 1 x = ([], x)
+broadcast lanes x =
+  let ty = vector lanes "float" in
+  ([ "  " ++ x ++ ".first = insertelement " ++ ty ++ " poison, float " ++ x ++ ", i32 0"
+   , "  " ++ x ++ ".vec = shufflevector " ++ ty ++ " " ++ x ++ ".first, " ++ ty
+       ++ " poison, <" ++ show lanes ++ " x i32> zeroinitializer" ], x ++ ".vec")
+
 block : RowPartition -> CpuDot hw -> String -> Nat -> String -> String -> Nat -> List String
 block part op i height tag j lanes =
   let v = "%" ++ tag
@@ -179,17 +209,13 @@ block part op i height tag j lanes =
       offsets = [0..minus height 1]
       rows = map (\r => v ++ ".r" ++ show r) offsets
       origins = zipWith (\r, off => "  " ++ r ++ " = add i64 " ++ i ++ ", " ++ show off) rows offsets
-      (br, bc) = if reprIsTransposed op.desc.rhs.repr then (j, k) else (k, j)
-      rhs = readOperand op.input lanes b op.desc.rhs.bufSlot br (bound op.rhsPitch) bc
+      rhs = if reprIsTransposed op.desc.rhs.repr
+              then readLanes op.input lanes b op.desc.rhs.bufSlot j op.rhsPitch k
+              else readOperand op.input lanes b op.desc.rhs.bufSlot k (bound op.rhsPitch) j
       term : String -> List String
       term = \r =>
         let a = r ++ ".lhs"
-            splat = case lanes of
-                      1 => []
-                      _ => [ "  " ++ a ++ ".first = insertelement " ++ ty ++ " poison, float " ++ a ++ ", i32 0"
-                           , "  " ++ a ++ ".vec = shufflevector " ++ ty ++ " " ++ a ++ ".first, " ++ ty
-                               ++ " poison, <" ++ show lanes ++ " x i32> zeroinitializer" ]
-            x = case lanes of 1 => a; _ => a ++ ".vec" in
+            (splat, x) = broadcast lanes a in
         readOperand op.input 1 a op.desc.lhs.bufSlot r (bound op.lhsPitch) k ++ splat ++
         ["  " ++ r ++ ".acc.term = fmul " ++ ty ++ " " ++ x ++ ", " ++ b]
       write = \r => writeResult op lanes part r j
@@ -209,52 +235,66 @@ literal name bits = "  " ++ name ++ " = fptrunc double bitcast (i64 " ++ show bi
 
 -- Both results use the same completed fold. No input is reread and the
 -- scale never crosses a rounding point in the reduction.
-sumOutput : SumOutput -> List String
-sumOutput result =
-  let save = \slot => address "float" "%raw" slot "%row" "1" "0" ++ [store "%raw" "float" "%sum"]
+sumOutput : String -> Nat -> SumOutput -> List String
+sumOutput row lanes result =
+  let ty = vector lanes "float"
+      acc = row ++ ".sum"
+      write = \slot, name, value => [atIndex "float" name slot row, store name ty value]
+      save = \slot => write slot (row ++ ".raw") acc
       scale = \bits, slot =>
-        [literal "%factor" bits, "  %scaled = fmul float %sum, %factor"] ++
-        address "float" "%out" slot "%row" "1" "0" ++ [store "%out" "float" "%scaled"]
+        let factor = row ++ ".factor"
+            out = row ++ ".scaled"
+            (splat, x) = broadcast lanes factor in
+        literal factor bits :: splat ++ ["  " ++ out ++ " = fmul " ++ ty ++ " " ++ acc ++ ", " ++ x]
+          ++ write slot out out
   in case result of
     SumOnly dst => save dst
     ScaledOnly bits dst => scale bits dst
     SumAndScaled raw bits dst => save raw ++ scale bits dst
 
-rowOrigin : AffineRead -> List String
-rowOrigin view =
-  [ "  %origin = mul i64 %row, " ++ show view.rowStride
-  , "  %offset = add i64 %origin, " ++ show view.offset ]
-
-readColumn : AffineRead -> String -> List String
-readColumn view name =
-  readOperand ReadF32 1 name view.inputSlot "%col" (show view.colStride) "%offset"
+-- Advance output rows together while retaining the source's left fold.
+rowFold : AffineRead -> String -> String -> Nat -> List String
+rowFold view tag row lanes =
+  let col = row ++ ".col"
+      acc = row ++ ".sum"
+      (splat, seed) = broadcast lanes "%seed"
+      term = [ "  " ++ col ++ ".base = mul i64 " ++ col ++ ", " ++ show view.colStride
+             , "  " ++ col ++ ".offset = add i64 " ++ col ++ ".base, " ++ show view.offset ] ++
+             readLanes ReadF32 lanes (acc ++ ".term") view.inputSlot row (BoundNat view.rowStride) (col ++ ".offset")
+  in splat ++ reduce (tag ++ ".col") (bound view.cols) (vector lanes "float") seed [acc] term
 
 -- Offsets delimit a contiguous slice of entries, including repeats and
 -- empty slices. Only the sample load follows the indirect index.
-rowFold : RowSource -> List String
-rowFold (ReadRows view) =
-  rowOrigin view ++ reduce "col" (bound view.cols) "float" "%seed" ["%sum"] (readColumn view "%sum.term")
-rowFold (SegmentedRows offsets indices weights samples) =
+segment : Nat -> Nat -> Nat -> Nat -> List String
+segment offsets indices weights samples =
   let fetch = \ty, name, slot, ix => [atIndex ty name slot ix, load name ty]
       term = ["  %position = add i64 %lo, %col"] ++
              fetch "i64" "%index" indices "%position" ++
              fetch "float" "%weight" weights "%position" ++
              fetch "float" "%sample" samples "%index" ++
-             ["  %sum.term = fmul float %sample, %weight"]
+             ["  %row.sum.term = fmul float %sample, %weight"]
   in fetch "i64" "%lo" offsets "%row" ++
      ["  %successor = add i64 %row, 1"] ++ fetch "i64" "%hi" offsets "%successor" ++
-     ["  %count = sub i64 %hi, %lo"] ++ reduce "col" "%count" "float" "%seed" ["%sum"] term
+     ["  %count = sub i64 %hi, %lo"] ++ reduce "col" "%count" "float" "%seed" ["%row.sum"] term
 
-arrayBody : RowPartition -> ArrayAction -> List String
-arrayBody part action =
-  let rows = \body => interval "row" "%begin" "%end" 1 $ \_, _, _ => body
+arrayBody : HwProfile -> RowPartition -> ArrayAction -> List String
+arrayBody hw part action =
+  let rows = interval "row" "%begin" "%end"
   in case action of
     ScaleMap view bits dst =>
-      literal "%factor" bits :: rows (rowOrigin view ++ tiles "col" part.cols 1 (\_, _, _ =>
-        readColumn view "%item" ++ ["  %scaled = fmul float %item, %factor"] ++
-        address "float" "%out" dst "%row" (bound part.pitch) "%col" ++ [store "%out" "float" "%scaled"]))
+      literal "%factor" bits :: rows 1 (\_, _, _ =>
+        [ "  %origin = mul i64 %row, " ++ show view.rowStride
+        , "  %offset = add i64 %origin, " ++ show view.offset ] ++
+        tiles "col" part.cols 1 (\_, _, _ =>
+          readOperand ReadF32 1 "%item" view.inputSlot "%col" (show view.colStride) "%offset" ++
+          ["  %scaled = fmul float %item, %factor"] ++
+          address "float" "%out" dst "%row" (bound part.pitch) "%col" ++ [store "%out" "float" "%scaled"]))
     SumRows source seed _ result =>
-      literal "%seed" seed :: rows (rowFold source ++ sumOutput result)
+      literal "%seed" seed :: case source of
+        ReadRows view => rows (cpuLanes hw TF32) (\tag, row, lanes =>
+          rowFold view tag row lanes ++ sumOutput row lanes result)
+        SegmentedRows offsets indices weights samples => rows 1 (\_, row, _ =>
+          segment offsets indices weights samples ++ sumOutput row 1 result)
 
 ||| The caller supplies in-range views and fresh outputs. Disjoint calls
 ||| satisfy 0 <= begin <= end <= rows and share only immutable reads.
@@ -273,7 +313,7 @@ emitCpuContraction hw verified = do
              abiParams 0 kernel.slots ++
              (case kernel.work of
                 OrderedDot op => dot kernel.partition op
-                OrderedArray op => arrayBody kernel.partition op) ++
+                OrderedArray op => arrayBody hw kernel.partition op) ++
              ["  br label %done", "done:"]
       entry = "define void " ++ name ++ "(ptr %args, i64 %begin, i64 %end) {"
   pure (unlines ([entry, "entry:"] ++ body ++ ["  ret void", "}"]))
