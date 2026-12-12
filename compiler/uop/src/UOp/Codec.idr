@@ -114,26 +114,25 @@ showOperands (InstMma sh dt) = " ." ++ mmaShapeName sh ++ "." ++ mmaDTypeName dt
 showOperands (InstShuffle sm) = " ." ++ shuffleModeName sm
 showOperands (InstAsyncCopy ak) = " ." ++ asyncCopyKindName ak
 
-showSrcs : List UOpId -> String
-showSrcs [] = ""
-showSrcs xs = "(" ++ joinBy ", " (map (\u => "v" ++ show u) xs) ++ ")"
+showIds : List UOpId -> String
+showIds xs = joinBy ", " (map (\u => "v" ++ show u) xs)
 
 showFlagBits : Bits16 -> String
 showFlagBits 0 = ""
 showFlagBits fl = " flags=0x" ++ pack (hexDigits 4 (cast fl) [])
 
-showNodeFlags : Instruction -> Bits16 -> String
-showNodeFlags (InstCon _ _ _) fl =
-  (if (fl .&. 1) /= 0 then " static" else "") ++ showFlagBits (fl .&. complement 1)
-showNodeFlags (InstTailCall _ _) fl =
-  (if (fl .&. 2) /= 0 then " musttail" else "") ++ showFlagBits (fl .&. complement 2)
-showNodeFlags _ fl = showFlagBits fl
+showInstruction : Instruction -> Bits16 -> String
+showInstruction ins fl =
+  let (attr, other) = case ins of
+        InstCon _ _ _ => (if (fl .&. 1) /= 0 then " static" else "", fl .&. complement 1)
+        InstTailCall _ _ => (if (fl .&. 2) /= 0 then " musttail" else "", fl .&. complement 2)
+        _ => ("", fl)
+  in opName (instructionOp ins) ++ attr ++ showOperands ins ++ showFlagBits other
 
 printNode : UOpNode -> String
 printNode nd =
-  "    v" ++ show nd.nodeId ++ " = " ++ opName nd.op
-  ++ showNodeFlags nd.instr nd.flags ++ showOperands nd.instr
-  ++ (if isNil nd.src then "" else " " ++ showSrcs nd.src)
+  "    v" ++ show nd.nodeId ++ " = " ++ showInstruction nd.instr nd.flags
+  ++ (if isNil nd.src then "" else " (" ++ showIds nd.src ++ ")")
   ++ " : " ++ show nd.ty
 
 -- Build buckets in input order, even for sparse IDs after rewriting.
@@ -145,16 +144,17 @@ bucketBy key xs =
 printRegion : SM.SortedMap RegionId (List UOpNode) -> RegionNode -> String
 printRegion byHome rn =
   let nodes = fromMaybe [] (SM.lookup rn.rgnId byHome)
-      params = foldl (flip SS.insert) SS.empty rn.params
-      pStr = joinBy ", " (map (\u => "v" ++ show u) rn.params)
       hdr  = "  r" ++ show rn.rgnId ++ "[" ++ rgnKindName rn.kind ++ "]"
              ++ (case rn.parent of Nothing => ""; Just p => "^r" ++ show p)
-             ++ "(" ++ pStr ++ "):"
-      bodyNodes = filter (\n => n.nodeId /= rn.term && not (SS.contains n.nodeId params)) nodes
-      termLine = case lookupNode rn.term nodes of
-                   Nothing => "    <missing term v" ++ show rn.term ++ ">"
-                   Just tn => printNode tn
-  in unlines (hdr :: map printNode bodyNodes ++ [termLine])
+             ++ "(" ++ showIds rn.params ++ "):"
+      -- Definitions include the parameter types and ownership modes. The
+      -- ordered statements determine execution order independently of IDs.
+      (terms, defs) = partition (\n => n.nodeId == rn.term) nodes
+      stmts = "    stmts [" ++ showIds rn.stmts ++ "]"
+      termLine = case terms of
+                   [] => "    <missing term v" ++ show rn.term ++ ">"
+                   tn :: _ => printNode tn
+  in unlines (hdr :: map printNode defs ++ [stmts, termLine])
 
 ||| Order regions parent-first (preorder from `rootId`, followed by any orphans)
 ||| so printed `.uir` functions define values before child regions use them.

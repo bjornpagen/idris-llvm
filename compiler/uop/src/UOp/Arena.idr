@@ -1223,7 +1223,11 @@ verifyFn ph tenv sigs fg = do
             Just allF =>
               let expectedSrc = filterInitializedTys hmask 0 allF
               in if tys == expectedSrc && nd.ty == TSum sid then Right ()
-                 else Left (ErrTypeMismatch nd.nodeId "con field types mismatch")
+                 else Left (ErrTypeMismatch nd.nodeId
+                        ("constructor " ++ show sid ++ "." ++ show cid ++
+                         " expects " ++ show expectedSrc ++ " -> " ++ show (TSum sid) ++
+                         ", got " ++ show tys ++ " -> " ++ show nd.ty ++
+                         " from " ++ show nd.src))
         InstField sid cid fidx =>
           case (tys, lookupFieldTy tenv sid cid fidx) of
             ([TSum s'], Just fty) =>

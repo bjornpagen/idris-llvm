@@ -333,5 +333,4 @@ matchStaticAlt fc (NDelay _ _ tyCl argCl) (DelayCase _ _ _) = do
   qTy <- quoteClosedArg (fc, tyCl)
   qArg <- quoteClosedArg (fc, argCl)
   pure (Just [VStatic qTy, VStatic qArg])
-matchStaticAlt _ (NErased _ _) (ConCase _ _ cargs _) = pure (Just (replicate (length cargs) VErased))
 matchStaticAlt _ _ _ = pure Nothing

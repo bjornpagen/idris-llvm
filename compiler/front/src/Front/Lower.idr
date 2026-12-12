@@ -37,6 +37,7 @@ import Libraries.Data.IntMap
 import Libraries.Data.NatSet
 import System.File
 import UOp.Arena
+import UOp.Codec
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
@@ -253,11 +254,16 @@ buildEntryWrapper mainInfo =
         in ok (finishRoot (InstReturn, [wUid], b3))
     _ => let (uUnit, b2) = emitConst CUnit b1 in ok (finishRoot (InstReturn, [uUnit], b2))
 
-verifyAllFns : TypeEnv -> List FnSig -> List FnGraph -> Either FrontErr ()
-verifyAllFns tenv sigs allFns =
-  case mapMaybe (\fg => either (\e => Just ("@" ++ fg.fnName ++ ": " ++ show e)) (const Nothing) (verifyFn PhPreDefunc tenv sigs fg)) allFns of
+verifyAllFns : Bool -> TypeEnv -> List FnSig -> List FnGraph -> Either FrontErr ()
+verifyAllFns trace tenv sigs allFns =
+  case mapMaybe failure allFns of
     []   => Right ()
     errs => Left (ErrIO ("internal verifier failed on " ++ show (length errs) ++ " fns:\n" ++ joinBy "\n" (take 10 errs)))
+  where
+    failure : FnGraph -> Maybe String
+    failure fg = case verifyFn PhPreDefunc tenv sigs fg of
+      Right _ => Nothing
+      Left e => Just ("@" ++ fg.fnName ++ ": " ++ show e ++ if trace then "\n" ++ show fg else "")
 
 ||| Reject any reference cycle crossing a mutable cell (`IORef` / `IOArray`).
 checkMutableCycles : FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
@@ -352,4 +358,4 @@ lowerModule mainMod doVerify doTrace = do
                 when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] verifying module")
                 let tenv = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) allSums) []
                     sigs = map (\fg => MkFnSig fg.fnName fg.params fg.retTy) allFns
-                case verifyAllFns tenv sigs allFns of Left err => failE err; Right () => ok mod
+                case verifyAllFns doTrace tenv sigs allFns of Left err => failE err; Right () => ok mod

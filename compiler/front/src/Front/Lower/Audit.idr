@@ -125,15 +125,31 @@ auditAfterLower mainMod mainDef = do
   Right () <- pure (checkEscapes (mainFcOf mainMod mainDef) defs.sourceSpelling) | Left err => pure (Left err)
   auditLoadedWith (\fc, _, sp => checkEscapes fc sp) defs.allImported
 
-||| True iff every definition transitively referenced by an erased proof term is
+-- Closing over a runtime local leaves a placeholder. It contributes no
+-- references, even when a total helper takes it as the proof argument.
+completeProof : {0 vs : Scope} -> Term vs -> Bool
+completeProof (Meta {}) = False
+completeProof (Erased _ (Dotted tm)) = completeProof tm
+completeProof (Erased _ _) = False
+completeProof (Bind _ _ b sc) = all completeProof b && completeProof sc
+completeProof (App _ f a) = completeProof f && completeProof a
+completeProof (As _ _ a t) = completeProof a && completeProof t
+completeProof (TDelayed _ _ t) = completeProof t
+completeProof (TDelay _ _ ty t) = completeProof ty && completeProof t
+completeProof (TForce _ _ t) = completeProof t
+completeProof (Local {}) = True
+completeProof (Ref {}) = True
+completeProof (PrimVal {}) = True
+completeProof (TType {}) = True
+
+||| Trust a complete proof only when its entire reference closure is
 ||| total, covering, strictly positive, and escape-hatch-free.
 export
 isProofTermTrusted : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ClosedTerm -> Core Bool
-isProofTermTrusted (Erased _ (Dotted tm)) = isProofTermTrusted tm
-isProofTermTrusted (Erased _ _) = pure False
 isProofTermTrusted tm =
-  let refs = getRefs (NS builtinNS (knownUN Kassert_total)) tm in
-  if any id (values refs) || not (isNil (keys (getMetas tm))) then pure False else checkAll (keys refs)
+  if not (completeProof tm) then pure False else
+    let refs = getRefs (NS builtinNS (knownUN Kassert_total)) tm in
+    if any id (values refs) then pure False else checkAll (keys refs)
   where
     markUntrusted : String -> Core Bool
     markUntrusted k = get LSt >>= \st => put LSt ({ trustedMap $= insert k False } st) >> pure False
@@ -195,27 +211,36 @@ isProofTermTrusted tm =
 public export
 data RewriteKind = RwImpl | RwReplace
 
+export
+rewriteKind : Name -> Maybe RewriteKind
+rewriteKind (NS ns (UN (Basic ident))) =
+  if ns /= builtinNS then Nothing else case ident.text of
+    "rewrite__impl" => Just RwImpl
+    "replace" => Just RwReplace
+    _ => Nothing
+rewriteKind _ = Nothing
+
 ||| An untrusted equality cast must check the result at this call site.
 export
 checkUntrustedPremise : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                         Name -> GlobalDef -> List (Term vars) -> LocalEnv vars -> Core (Maybe RewriteKind)
-checkUntrustedPremise fullN gdef callArgs lenv = case splitLeaf fullN of
-  Just (_, l) => case l.text of
-    "rewrite__impl" => checkArgs RwImpl gdef.type callArgs
-    "replace" => checkArgs RwReplace gdef.type callArgs
-    _ => pure Nothing
+checkUntrustedPremise fullN gdef callArgs lenv = case rewriteKind fullN of
+  Just rw => checkArgs rw gdef.type callArgs
   Nothing => pure Nothing
   where
-    isProofDomain : {0 vs : Scope} -> Term vs -> Bool
-    isProofDomain (TType _ _) = False; isProofDomain (Bind _ _ (Pi {}) _) = False
-    isProofDomain dom = case fst (unwindApp dom) of
-      Ref _ (TyCon _) tn => case splitLeaf tn of Just (_, i) => i.text /= "InBounds"; _ => True
-      _                  => True
+    -- The declared domain can retain either elaboration of (=), or its
+    -- unfolded Equal head. The preceding erased indices are ordinary values.
+    equalityDomain : {0 vs : Scope} -> Term vs -> Core Bool
+    equalityDomain dom = case fst (unwindApp dom) of
+      Ref _ _ tn => do
+        full <- toFullNames tn
+        pure (elem full [NS builtinNS (knownUN KEqual), NS builtinNS (knownUN KHomoEq),
+                         NS builtinNS (knownUN KHeteroEq)])
+      _ => pure False
 
     checkArgs : {0 vs : Scope} -> RewriteKind -> Term vs -> List (Term vars) -> Core (Maybe RewriteKind)
-    checkArgs rw (Bind _ _ (Pi _ rig _ dom) cod) (a :: as) =
-      if isErased rig && isProofDomain dom
-        then if !(isProofTermTrusted (substStaticEnv lenv a))
-               then checkArgs rw cod as else pure (Just rw)
+    checkArgs rw (Bind _ _ (Pi _ rig _ dom) cod) (a :: as) = do
+      if isErased rig && !(equalityDomain dom)
+        then if !(isProofTermTrusted (substStaticEnv lenv a)) then pure Nothing else pure (Just rw)
         else checkArgs rw cod as
-    checkArgs _ _ _ = pure Nothing
+    checkArgs rw _ _ = pure (Just rw)

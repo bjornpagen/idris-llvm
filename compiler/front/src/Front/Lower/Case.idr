@@ -24,6 +24,7 @@ import Data.List
 import Data.Maybe
 import Front.Builder
 import Front.Diag
+import Front.Lower.Audit
 import Front.Lower.Call
 import Front.Lower.Env
 import Front.Lower.FnSig
@@ -71,13 +72,46 @@ pushExtraArgs fc env body (v :: rest) k =
     (App fc (weaken body) (Local fc Nothing 0 First)) rest k
 
 mutual
-  lowerStaticCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
-                    ClosedTerm -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
+  -- Erasure gives us no tag or literal to dispatch on. Only a unique
+  -- surviving branch can determine a result, regardless of source order.
+  lowerErasedCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
+                    Core (Term vars) -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
                     LowerM RegionEnd
-  lowerStaticCase cb fc leaf lenv staticTm alts tgt b0 = do
+  lowerErasedCase cb fc leaf lenv scrutTyAct alts tgt b0 =
+    case filter isLiveAlt alts of
+      [] => lowerTree cb fc leaf lenv Impossible tgt b0
+      [ConCase cn _ cargs sc] => do
+        st <- scrutTyAct
+        fullC <- toFullNames cn
+        case !(refineEnvForCtor fc lenv st fullC [] b0) of
+          Nothing => lowerTree cb fc leaf lenv Impossible tgt b0
+          Just (refEnv, _, b1) =>
+            lowerTree cb fc leaf (prependLocals cargs (replicate (length cargs) VErased) refEnv) sc tgt b1
+      [DelayCase _ _ sc] => lowerTree cb fc leaf (LCons VErased (LCons VErased lenv)) sc tgt b0
+      [ConstCase _ sc] => lowerTree cb fc leaf lenv sc tgt b0
+      [DefaultCase sc] => lowerTree cb fc leaf lenv sc tgt b0
+      _ => failE (refuse RefUnsupported fc "case on an erased value has multiple live alternatives"
+                         "keep the scrutinee at runtime or make the result independent of it")
+    where
+      isLiveTree : {0 vs : Scope} -> CaseTree' t vs -> Bool
+      isLiveTree Unmatched  = False
+      isLiveTree Impossible = False
+      isLiveTree _          = True
+      isLiveAlt : CaseAlt' t vars -> Bool
+      isLiveAlt (ConCase _ _ _ sc) = isLiveTree sc
+      isLiveAlt (DelayCase _ _ sc) = isLiveTree sc
+      isLiveAlt (ConstCase _ sc)   = isLiveTree sc
+      isLiveAlt (DefaultCase sc)   = isLiveTree sc
+
+  lowerStaticCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
+                    Core (Term vars) -> ClosedTerm -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
+                    LowerM RegionEnd
+  lowerStaticCase cb fc leaf lenv scrutTyAct staticTm alts tgt b0 = do
     defs <- get Ctxt
     val <- nfOpts withAll defs Env.empty staticTm
-    go val alts
+    case val of
+      NErased _ _ => lowerErasedCase cb fc leaf lenv scrutTyAct alts tgt b0
+      _ => go val alts
     where
       go : NF [] -> List (CaseAlt' t vars) -> Core (Either FrontErr RegionEnd)
       go _ [] = ok (InstCrash CrashNoClauseMatched (fcToLoc fc), [], b0)
@@ -388,7 +422,7 @@ mutual
     let scrutTyAct : Core (Term vars)
         scrutTyAct = do st0 <- leafTerm leaf scrutTyLeaf; pure (replace {p = Term} (appendNilRightNeutral vars) st0)
     in case lookupLocal idx lenv p of
-      VStatic sTm => lowerStaticCase cb fc leaf lenv sTm alts tgt b0
+      VStatic sTm => lowerStaticCase cb fc leaf lenv scrutTyAct sTm alts tgt b0
       VStaticCap capTm capVals => do
         allowSTUnfold <- isSTCaseAlts alts
         let matchCapTerm : {0 bvars : Scope} -> List Name -> LocalEnv bvars -> Term bvars -> FnBuilder ->
@@ -453,7 +487,8 @@ mutual
                       if not allowSTUnfold || length seen >= 16 then fallback
                       else do
                         fullN <- toFullNames fn
-                        if elem fullN seen || isJust (classifyKnownFn fullN)
+                        -- Equality transports need the premise check at the call site.
+                        if elem fullN seen || isJust (classifyKnownFn fullN) || isJust (rewriteKind fullN)
                           then fallback
                           else do
                           defs <- get Ctxt
@@ -505,29 +540,7 @@ mutual
                     _ => fallback
         peelCapLams lenv (weakenClosed lenv capTm) capVals [] $ \extEnv, bodyTm, _ =>
           matchCapTerm [] extEnv bodyTm b0
-      VErased =>
-        let isLiveTree : {0 vs : Scope} -> CaseTree' t vs -> Bool
-            isLiveTree Unmatched  = False
-            isLiveTree Impossible = False
-            isLiveTree _          = True
-            isLiveAlt : CaseAlt' t vars -> Bool
-            isLiveAlt (ConCase _ _ _ sc) = isLiveTree sc
-            isLiveAlt (DelayCase _ _ sc) = isLiveTree sc
-            isLiveAlt (ConstCase _ sc)   = isLiveTree sc
-            isLiveAlt (DefaultCase sc)   = isLiveTree sc
-            liveAlts = filter isLiveAlt alts
-        in case find (\case ConCase {} => True; _ => False) liveAlts of
-             Just (ConCase cn _ cargs sc) => do
-               st <- scrutTyAct
-               fullC <- toFullNames cn
-               case !(refineEnvForCtor fc lenv st fullC [] b0) of
-                 Nothing => ok (InstCrash CrashPremiseFalse (fcToLoc fc), [], b0)
-                 Just (refEnv, _, b1) =>
-                   lowerTree cb fc leaf (prependLocals cargs (replicate (length cargs) VErased) refEnv) sc tgt b1
-             _ => case findDefault liveAlts of
-                    Just sc => lowerTree cb fc leaf lenv sc tgt b0
-                    -- A total callee cannot establish an erased caller premise.
-                    Nothing => lowerTree cb fc leaf lenv Impossible tgt b0
+      VErased => lowerErasedCase cb fc leaf lenv scrutTyAct alts tgt b0
       VRefined uid ty sh => scrutTyAct >>= \st => lowerRuntimeCase cb fc leaf lenv (Just idx) uid ty (Just sh) st alts tgt b0
       v => case rtValOf v of
         Just (uid, ty) => scrutTyAct >>= \st => lowerRuntimeCase cb fc leaf lenv (Just idx) uid ty Nothing st alts tgt b0
