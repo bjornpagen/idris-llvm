@@ -79,7 +79,7 @@ mutual
                     Maybe Nat -> String -> Core (Term vars) -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
                     LowerM RegionEnd
   lowerErasedCase cb fc leaf lenv mIdx origin scrutTyAct alts tgt b0 =
-    case filter isLiveAlt alts of
+    case candidates !(reachable alts) of
       [] => lowerTree cb fc leaf lenv Impossible tgt b0
       [ConCase cn _ cargs sc] => do
         st <- scrutTyAct
@@ -100,6 +100,20 @@ mutual
         failE (refuse RefUnsupported fc "case on an erased value has multiple live alternatives"
                        "keep the scrutinee at runtime or make the result independent of it")
     where
+      -- An overlapping catch-all can survive case compilation even when
+      -- the preceding arm covers the entire declared constructor family.
+      reachable : List (CaseAlt' t vars) -> Core (List (CaseAlt' t vars))
+      reachable both@[arm@(ConCase cn _ _ _), DefaultCase _] = do
+        ty <- normaliseHead (substStaticEnv lenv !scrutTyAct)
+        let (Ref _ (TyCon _) tn, args) = unwindApp ty | _ => pure both
+        defs <- get Ctxt
+        Just (TCon ar _ _ fl _ (Just [only]) _) <- lookupDefExact tn defs.gamma
+          | _ => pure both
+        fullC <- toFullNames cn
+        sole <- toFullNames only
+        pure (if not fl.external && ar == length args && fullC == sole then [arm] else both)
+      reachable xs = pure xs
+
       isLiveTree : {0 vs : Scope} -> CaseTree' t vs -> Bool
       isLiveTree Unmatched  = False
       isLiveTree Impossible = False
@@ -109,6 +123,11 @@ mutual
       isLiveAlt (DelayCase _ _ sc) = isLiveTree sc
       isLiveAlt (ConstCase _ sc)   = isLiveTree sc
       isLiveAlt (DefaultCase sc)   = isLiveTree sc
+
+      -- Keep the failure kind when the family already determines the arm.
+      candidates : List (CaseAlt' t vars) -> List (CaseAlt' t vars)
+      candidates [arm] = [arm]
+      candidates xs = filter isLiveAlt xs
 
   lowerStaticCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
                     NF [] -> List (CaseAlt' t vars) -> LowerTarget -> FnBuilder ->
