@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| General Apple Metal Shading Language (MSL 3.2 / 4.0) structured region &
-||| statement lowering, kernel dispatcher (`SDPA -> MMA -> WarpReduce -> General`),
+||| statement lowering, kernel dispatcher (`MMA -> OnlineNorm/Vocab/WarpReduce -> General`),
 ||| and `emitMetal` / `emitMetalM6` / `emitMetal4CoopTensor` entrypoints.
 module UOp.Emit.Metal.Kernel
 
