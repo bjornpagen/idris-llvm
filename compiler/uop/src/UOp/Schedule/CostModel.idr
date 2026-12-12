@@ -362,26 +362,81 @@ costBetter a b =
 
 -- 2. Contraction Roofline Cost Model (Actual Bytes, Decodes, Barriers, Occupancy, Small-Group Tails)
 
+data OperandSide = SideLhs | SideRhs
+
+||| Epilogue cost parameters derived once from `ContractionEpilogue`:
+||| accumulator/RHS multiplicity, per-output epilogue ALU ops, and Metal address/temp registers.
+record EpilogueCost where
+  constructor MkEpilogueCost
+  accMult        : Nat
+  epiFlopsPerOut : Nat
+  addrRegs       : Nat
+
+epilogueCost : ContractionEpilogue -> EpilogueCost
+epilogueCost CEpiGeGluHalf = MkEpilogueCost 2 24 20
+epilogueCost _             = MkEpilogueCost 1 0  16
+
+||| Number of 8x8 MMA subtiles `(tm, tn)` owned by each Metal simdgroup.
+simdgroupSubtiles : ContractionSchedule -> (Nat, Nat)
+simdgroupSubtiles sched =
+  ( max 1 (natDiv sched.tileM (max 1 (sched.sgM * 8)))
+  , max 1 (natDiv sched.tileN (max 1 (sched.sgN * 8)))
+  )
+
+||| True iff the hardware MMA tile executes native 16-bit inputs at `peakFp16Gflops`
+||| (and packs two elements per 32-bit input register on Apple Silicon).
+||| Transposed layouts still execute at native 16-bit throughput; BF16 is native
+||| on `HwMetalM6` (`simdgroup_bfloat8x8`) and widened to F32 on `HwMetalM2Max`.
+public export
+isNativeHalfMma : HwProfile -> ContractionDesc -> ContractionTileKind -> Bool
+isNativeHalfMma _  _    TileAmpereMma    = True
+isNativeHalfMma hw desc TileSimdgroupMma =
+  let lEl = reprElemTy desc.lhs.repr
+      rEl = reprElemTy desc.rhs.repr
+  in (lEl == TF16 && rEl == TF16)
+     || (lEl == TBF16 && rEl == TBF16 && hw.hwId == HwMetalM6)
+isNativeHalfMma _  _    _                = False
+
+||| Estimated 32-bit register count per thread for a contraction schedule.
+||| For `TileSimdgroupMma`, derives live FP32 accumulator registers (`2` regs per 8x8 tile),
+||| live input matrix registers (`mA[TM]` + `mB`, `1` reg/mat for native half vs `2` for F32/widened BF16),
+||| and epilogue/addressing registers; other tile kinds preserve `sched.regsPerThread`.
+public export
+estimateContractionRegs : HwProfile -> ContractionDesc -> ContractionSchedule -> Nat
+estimateContractionRegs hw desc sched =
+  case sched.tileKind of
+    TileSimdgroupMma =>
+      let (tm, tn) = simdgroupSubtiles sched
+          epi      = epilogueCost desc.epilogue
+          accRegs  = 2 * epi.accMult * tm * tn
+          inRegsPerMat : Nat = if isNativeHalfMma hw desc TileSimdgroupMma then 1 else 2
+          liveInRegs = inRegsPerMat * (tm + 1)
+      in accRegs + liveInRegs + epi.addrRegs
+    _ => sched.regsPerThread
+
 ||| Packed rows consume whole 32-bit words and a scale per K group. Round
 ||| each separately before multiplying by the number of rows and tile visits.
-contractionOperandBytes : ContractionDesc -> ContractionSchedule -> Bool -> ContractionOperand -> Nat
-contractionOperandBytes desc sched isLhs op =
+contractionOperandBytes : ContractionDesc -> ContractionSchedule -> OperandSide -> ContractionOperand -> Nat
+contractionOperandBytes desc sched side op =
   let m    = max 1 desc.mHint
       n    = max 1 desc.nHint
       k    = max 1 desc.kElemsHint
       rowB = reprRowBytes k op.repr
-      base = (if isLhs then m else n) * rowB
-      -- Number of times each element is streamed across the orthogonal dimension:
-      -- staging in shared SRAM eliminates all intra-tile refetches!
-      staged = if isLhs then sched.stageLhsSmem else sched.stageRhsSmem
-      orth   = if isLhs then n else m
-      tileO  = if isLhs then max 1 sched.tileN else max 1 sched.tileM
-      trips  = if staged then natCeilDiv orth tileO else orth
-      idxB : Nat = case op.addr of
-                     AddrDirect             => 0
-                     AddrRowIndexed _       => m * 4 * (if staged then natCeilDiv n (max 1 sched.tileN) else n)
-                     AddrGroupIndexed _ _ _ _ => m * 8
-  in base * max 1 trips + idxB
+      epi  = epilogueCost desc.epilogue
+      calc : Nat -> Nat -> Nat -> Bool -> Nat -> Nat
+      calc rows orth tileO staged opMult =
+        -- Staging in shared SRAM or direct-register Metal simdgroup tiling reuses
+        -- each tile across the CTA's orthogonal output extent.
+        let hasTileReuse = staged || sched.tileKind == TileSimdgroupMma
+            trips        = if hasTileReuse then natCeilDiv orth tileO else orth
+            idxB : Nat   = case op.addr of
+                             AddrDirect               => 0
+                             AddrRowIndexed _         => m * 4 * (if hasTileReuse then natCeilDiv n (max 1 sched.tileN) else n)
+                             AddrGroupIndexed _ _ _ _ => m * 8
+        in rows * rowB * max 1 trips * opMult + idxB
+  in case side of
+       SideLhs => calc m n (max 1 sched.tileN) sched.stageLhsSmem 1
+       SideRhs => calc n m (max 1 sched.tileM) sched.stageRhsSmem epi.accMult
 
 ||| Exact E2M1/sub-byte element decode count across the whole contraction:
 ||| - Untiled two-packed: `2 * M * N * K`
@@ -415,8 +470,10 @@ estimateContractionCost hw desc sched =
       bm      = max 1 sched.tileM
       bn      = max 1 sched.tileN
       bk      = max 1 sched.tileK
-      lhsB    = contractionOperandBytes desc sched True desc.lhs
-      rhsB    = contractionOperandBytes desc sched False desc.rhs
+      epi     = epilogueCost desc.epilogue
+      staged  = sched.stageLhsSmem || sched.stageRhsSmem
+      lhsB    = contractionOperandBytes desc sched SideLhs desc.lhs
+      rhsB    = contractionOperandBytes desc sched SideRhs desc.rhs
       outB    = m * n * tyElemBytes desc.outTy
       totB    = max 1 (lhsB + rhsB + outB)
       decOps  = contractionDecodeOps desc sched
@@ -426,9 +483,14 @@ estimateContractionCost hw desc sched =
       tilesK  = natCeilDiv k bk
       padM    = tilesM * bm
       padN    = tilesN * bn
-      -- Both staged emitters iterate over the full final K tile.
-      padK = if isMmaTileKind sched.tileKind then tilesK * bk else k
-      padFlops = 2 * padM * padN * padK
+      -- Direct-register Metal WMMA advances in 8-wide K steps plus one tail step;
+      -- staged MMA emitters iterate over full K tiles.
+      padK : Nat = case sched.tileKind of
+                     TileSimdgroupMma => if staged then tilesK * bk else natCeilDiv k 8 * 8
+                     TileAmpereMma    => tilesK * bk
+                     TileScalarExact  => k
+                     TileCpuRegBlock  => k
+      padFlops = 2 * epi.accMult * padM * padN * padK + epi.epiFlopsPerOut * padM * padN
       -- Each E2M1 nibble decode costs ~12 bitwise/float ALU ops; scale multiply adds 2 unless factored
       decAluPerElem : Nat = if sched.factorGroupScale then 10 else 13
       decFlops = decOps * decAluPerElem
@@ -438,9 +500,17 @@ estimateContractionCost hw desc sched =
                     then m * n * k * length (filter needsWiden [desc.lhs.repr, desc.rhs.repr])
                     else 0
       -- Fraction of the modeled peak available to each execution strategy.
-      mmaPeak = if mmaInputBytes desc sched.tileKind == 2 then hw.peakFp16Gflops else hw.peakFp32Gflops
+      mmaPeak = if isNativeHalfMma hw desc sched.tileKind then hw.peakFp16Gflops else hw.peakFp32Gflops
       peakG : Nat = case sched.tileKind of
-                      TileSimdgroupMma    => max 1 (natDiv (mmaPeak * 75) 100)
+                      TileSimdgroupMma =>
+                        if staged then max 1 (natDiv (mmaPeak * 75) 100)
+                        else
+                          -- Direct-register L1 load-to-MMA ratio per 8-wide K step
+                          let (tm, tn)    = simdgroupSubtiles sched
+                              mmas        = epi.accMult * tm * tn
+                              loads       = tm + epi.accMult * tn
+                              regReusePct = natDiv (100 * 2 * mmas) (max 1 (2 * mmas + loads))
+                          in max 1 (natDiv (mmaPeak * regReusePct) 100)
                       TileAmpereMma       => max 1 (natDiv (mmaPeak * 75) 100)
                       TileScalarExact     => max 1 (natDiv (hw.peakFp32Gflops * 12) 100)
                       TileCpuRegBlock     => max 1 (natDiv (hw.peakFp32Gflops * 65) 100)
@@ -461,7 +531,7 @@ estimateContractionCost hw desc sched =
               gridSat  = min 100 (natDiv (totCtas * 100) (max 1 hw.smCount))
           in max 12 (natDiv (min 100 (smOcc * 2) * gridSat) 100)
       -- Barrier synchronization cost per K-tile when staging in threadgroup SRAM (~15ns/barrier)
-      barNs : Nat = if sched.stageLhsSmem || sched.stageRhsSmem
+      barNs : Nat = if staged
                       then natCeilDiv (totCtas * tilesK * 30) (max 1 hw.smCount)
                       else 0
       compNs  = max 1 (natCeilDiv ((padFlops + decFlops + widenOps) * 100) (max 1 (peakG * occPct)))
@@ -470,5 +540,4 @@ estimateContractionCost hw desc sched =
   in (estNs, decOps, totB)
   where
     needsWiden : OperandRepr -> Bool
-    needsWiden (ReprDense ty _) = ty == TF16 || ty == TBF16
-    needsWiden _ = False
+    needsWiden r = let ty = reprElemTy r in ty == TF16 || ty == TBF16

@@ -66,9 +66,11 @@ warpColsNat WarpCols2 = 2
 warpColsNat WarpCols4 = 4
 warpColsNat WarpCols8 = 8
 
--- Validated boundary-parsed Ampere MMA plan: invalid tile geometry, launch dims,
--- element types, pipeline depth, alignment, or static shared-memory overflow are
--- rejected once here and cannot be constructed downstream.
+-- Validated boundary-parsed Ampere MMA plan: unsupported contraction variants
+-- (fused epilogues, transposed/indirect operands, non-FP32 acc/out, non-tight
+-- strides), invalid tile geometry, launch dims, element types, pipeline depth,
+-- alignment, or static shared-memory overflow are rejected once here and cannot
+-- be constructed downstream.
 record AmperePlan where
   constructor MkAmperePlan
   aId           : UOpId
@@ -103,20 +105,28 @@ require : Bool -> String -> Either String ()
 require True  _   = Right ()
 require False msg = Left msg
 
-parseAmperePlan : GpuKernelSpec -> IndexedGraph -> MmaMatch -> Either String AmperePlan
+parseAmperePlan : GpuKernelSpec -> IndexedGraph -> CheckedContraction -> Either String AmperePlan
 parseAmperePlan spec ig m = do
-  let sc = m.tile
+  require (m.kind == CkDenseSingle && m.desc.epilogue == CEpiNone) "PTX MMA does not support fused epilogues"
+  require (not m.rhsTrans && not (reprIsTransposed m.desc.lhs.repr)) "PTX MMA does not support transposed operands"
+  require (m.desc.lhs.addr == AddrDirect && m.desc.rhs.addr == AddrDirect) "PTX MMA requires direct contiguous operands"
+  require (m.desc.accTy == TF32 && m.desc.outTy == TF32) "PTX MMA requires FP32 accumulation and FP32 output"
+  require (m.lhsStride == m.inner && m.rhsStride == m.cols && m.outStride == m.cols) "PTX MMA requires tight row strides"
+  let sc   = m.sched
+      aIdx = m.desc.lhs.bufSlot
+      bIdx = m.desc.rhs.bufSlot
+      cIdx = m.desc.outBufSlot
   require (sc.tileKind == TileAmpereMma) "PTX MMA schedule is not TileAmpereMma"
   require (sc.stageLhsSmem && sc.stageRhsSmem) "PTX MMA requires staged A and B shared tiles"
   require (sc.useXorSwizzle && sc.smemPadElems == 0) "PTX MMA requires zero-padding CuTe XOR swizzle"
   require (not ig.hasImplicitOut) "PTX MMA expects an explicit read-write output buffer"
-  require (m.cIdx /= m.aIdx && m.cIdx /= m.bIdx) "PTX MMA output aliases an input buffer"
-  let Just aid = rootParamIdM ig spec.body.root m.aIdx | Nothing => Left "missing PTX MMA left input"
-  let Just bid = rootParamIdM ig spec.body.root m.bIdx | Nothing => Left "missing PTX MMA right input"
-  let Just cid = rootParamIdM ig spec.body.root m.cIdx | Nothing => Left "missing PTX MMA output"
-  let Just pA  = listNth m.aIdx spec.params | Nothing => Left "missing PTX MMA left param descriptor"
-  let Just pB  = listNth m.bIdx spec.params | Nothing => Left "missing PTX MMA right param descriptor"
-  let Just pC  = listNth m.cIdx spec.params | Nothing => Left "missing PTX MMA output param descriptor"
+  require (cIdx /= aIdx && cIdx /= bIdx) "PTX MMA output aliases an input buffer"
+  let Just aid = rootParamIdM ig spec.body.root aIdx | Nothing => Left "missing PTX MMA left input"
+  let Just bid = rootParamIdM ig spec.body.root bIdx | Nothing => Left "missing PTX MMA right input"
+  let Just cid = rootParamIdM ig spec.body.root cIdx | Nothing => Left "missing PTX MMA output"
+  let Just pA  = listNth aIdx spec.params | Nothing => Left "missing PTX MMA left param descriptor"
+  let Just pB  = listNth bIdx spec.params | Nothing => Left "missing PTX MMA right param descriptor"
+  let Just pC  = listNth cIdx spec.params | Nothing => Left "missing PTX MMA output param descriptor"
   require (isArrayTy pA.ty && isArrayTy pB.ty && isArrayTy pC.ty) "PTX MMA operands must be device arrays"
   require (pC.access == ParamReadWrite) "PTX MMA output parameter must be read_write"
   let aEl = arrayElemTy pA.ty

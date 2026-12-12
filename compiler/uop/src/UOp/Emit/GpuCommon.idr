@@ -318,23 +318,63 @@ arrayElemTy (TArray _ el)  = el
 arrayElemTy (TLArray _ el) = el
 arrayElemTy t              = t
 
-||| Statically sized, direct row-major product with one output.
+||| Closed execution kind for a scheduled GPU contraction.
 public export
-record MmaMatch where
-  constructor MkMmaMatch
-  tile  : ContractionSchedule
-  aIdx  : Nat
-  bIdx  : Nat
-  cIdx  : Nat
-  rows  : Nat
-  cols  : Nat
-  inner : Nat
+data CheckedContractionKind : Type where
+  CkDenseSingle : CheckedContractionKind
+  ||| Column offset (normal B) or row offset (transposed B) for the `up` half.
+  CkGateUpGeGlu : (rhsUpOff : Nat) -> CheckedContractionKind
 
 public export
-Eq MmaMatch where
-  a == b = a.tile == b.tile
-        && a.aIdx == b.aIdx && a.bIdx == b.bIdx && a.cIdx == b.cIdx
-        && a.rows == b.rows && a.cols == b.cols && a.inner == b.inner
+Eq CheckedContractionKind where
+  CkDenseSingle   == CkDenseSingle   = True
+  CkGateUpGeGlu a == CkGateUpGeGlu b = a == b
+  _               == _               = False
+
+public export
+Show CheckedContractionKind where
+  show CkDenseSingle         = "dense_single"
+  show (CkGateUpGeGlu upOff) = "gate_up_geglu(off=" ++ show upOff ++ ")"
+
+||| Boundary-checked GPU contraction carrying the verified `ContractionDesc`,
+||| the legality-proved `ValidContractionSchedule hw desc` (erased `0` proofs,
+||| zero runtime overhead), statically resolved positive dimensions & strides,
+||| and closed epilogue kind. Zero duplicated buffer indices or transpose flags.
+public export
+record CheckedContraction where
+  constructor MkCheckedContraction
+  0 hw      : HwProfile
+  desc      : ContractionDesc
+  valid     : ValidContractionSchedule hw desc
+  rows      : Nat
+  cols      : Nat
+  inner     : Nat
+  lhsStride : Nat
+  rhsStride : Nat
+  outStride : Nat
+  kind      : CheckedContractionKind
+
+||| Authoritative checked schedule (convenience projection over `valid.sched`).
+public export
+(.sched) : CheckedContraction -> ContractionSchedule
+(.sched) c = c.valid.sched
+
+||| True iff RHS is stored transposed `[N, K]` (derived once from `desc.rhs.repr`).
+public export
+(.rhsTrans) : CheckedContraction -> Bool
+(.rhsTrans) c = reprIsTransposed c.desc.rhs.repr
+
+public export
+Eq CheckedContraction where
+  a == b = a.desc == b.desc
+        && a.sched == b.sched
+        && a.rows == b.rows
+        && a.cols == b.cols
+        && a.inner == b.inner
+        && a.lhsStride == b.lhsStride
+        && a.rhsStride == b.rhsStride
+        && a.outStride == b.outStride
+        && a.kind == b.kind
 
 ||| Maximum 32-bit unsigned GPU grid/thread coordinate (`2^32 - 1`).
 public export
@@ -392,7 +432,7 @@ Show GridAxisRule where
 ||| legal for each kernel execution strategy.
 public export
 data LaunchMapping
-  = MapTiledMma MmaMatch
+  = MapTiledMma CheckedContraction
   | MapGroupPerRow GridExtent Nat
   | MapSingleGroup Nat
   | MapWarpPerRow GridExtent Nat Nat
@@ -431,8 +471,8 @@ ruleForExtent ExtentUnresolved _ = AxisUnresolved
 
 public export
 launchGridRules : LaunchMapping -> (GridAxisRule, GridAxisRule, GridAxisRule)
-launchGridRules (MapTiledMma mm) =
-  (AxisConst (natCeilDiv mm.cols mm.tile.tileN), AxisConst (natCeilDiv mm.rows mm.tile.tileM), AxisConst 1)
+launchGridRules (MapTiledMma plan) =
+  (AxisConst (natCeilDiv plan.cols plan.sched.tileN), AxisConst (natCeilDiv plan.rows plan.sched.tileM), AxisConst 1)
 launchGridRules (MapGroupPerRow ext _)      = (ruleForExtent ext 1, AxisConst 1, AxisConst 1)
 launchGridRules (MapSingleGroup _)          = (AxisConst 1, AxisConst 1, AxisConst 1)
 launchGridRules (MapWarpPerRow ext _ wpg)   = (ruleForExtent ext (max 1 wpg), AxisConst 1, AxisConst 1)
@@ -444,7 +484,7 @@ launchGridRules MapScalar                   = (AxisConst 1, AxisConst 1, AxisCon
 
 public export
 launchBlockDims : LaunchMapping -> (Nat, Nat, Nat)
-launchBlockDims (MapTiledMma mm)        = (mm.tile.threadsX, mm.tile.threadsY, 1)
+launchBlockDims (MapTiledMma plan)      = (plan.sched.threadsX, plan.sched.threadsY, 1)
 launchBlockDims (MapGroupPerRow _ bx)   = (bx, 1, 1)
 launchBlockDims (MapSingleGroup bx)     = (bx, 1, 1)
 launchBlockDims (MapWarpPerRow _ bx _)  = (bx, 1, 1)
@@ -576,7 +616,7 @@ record GpuKernelSpec where
   mmaK           : Nat
   params         : List GpuKernelParam
   body           : FnGraph
-  contraction    : Maybe MmaMatch
+  contraction    : Maybe CheckedContraction
   launch         : LaunchMapping
 
 public export
@@ -1139,26 +1179,58 @@ matchWarpReduceKernel spec ig = matchWarpReduceGraph spec.body ig
 -- A cooperative launch changes the mapping from threads to outputs. Only
 -- select it when the emitter implements the whole operation and the graph
 -- licenses reordering. A store alone says nothing about disjointness.
-scheduledMma : HwTarget -> FnGraph -> IndexedGraph -> Maybe MmaMatch
-scheduledMma target fg ig = do
-  d <- extractContraction fg
-  Right () <- pure (checkDenseContraction fg d) | _ => Nothing
+public export
+scheduledContraction : HwTarget -> FnGraph -> IndexedGraph -> Maybe CheckedContraction
+scheduledContraction target fg ig = do
+  Right vc <- pure (parseContractionGraph fg) | Left _ => Nothing
+  let d = vc.desc
   (_, Unique) <- nthList d.outBufSlot fg.params | _ => Nothing
   guard (d.fpMode == FpAllowFmaReassoc)
-  m <- d.mExtent >>= constInt64M ig
-  n <- d.nExtent >>= constInt64M ig
-  k <- d.kExtent >>= constInt64M ig
-  guard (m > 0 && n > 0 && k > 0)
-  Right sc <- pure (selectContractionSchedule (hwProfileForTarget target) d) | _ => Nothing
+  guard (isNothing d.rowOffSlot && d.kElemsPerIter == 1)
+  m   <- constInt64M ig vc.mExtent
+  n   <- constInt64M ig vc.nExtent
+  k   <- constInt64M ig vc.kExtent
+  ldA <- constInt64M ig vc.lhsStride
+  ldB <- constInt64M ig vc.rhsStride
+  ldC <- constInt64M ig vc.outStride
+  guard (m > 0 && n > 0 && k > 0 && ldA >= k && ldC >= n)
+  let rhsTrans = reprIsTransposed d.rhs.repr
+  kind <- case vc.form of
+    FormDenseSingle => do
+      guard (ldB >= (if rhsTrans then k else n))
+      pure CkDenseSingle
+    FormGateUpGeGlu upNode _ => do
+      upOff <- constInt64M ig upNode
+      guard (upOff >= n)
+      if rhsTrans then guard (ldB >= k) else guard (ldB >= upOff + n)
+      pure (CkGateUpGeGlu (cast upOff))
+  let hw = hwProfileForTarget target
+  Right vs <- pure (selectVerifiedContractionSchedule hw d) | Left _ => Nothing
+  let sc = vs.sched
   guard (sc.sharedBytes <= target.sharedMemBytes)
   case (target.backend, sc.tileKind) of
-    (BackendMetal, TileSimdgroupMma) => guard (d.accTy == TF32 || d.accTy == TF16)
+    (BackendMetal, TileSimdgroupMma) => do
+      let inEl = reprElemTy d.lhs.repr
+      guard (d.accTy == TF32 || d.accTy == TF16)
+      guard (d.outTy == TF32 || d.outTy == TF16 || d.outTy == TBF16)
+      guard (d.lhs.addr == AddrDirect && d.rhs.addr == AddrDirect)
+      guard (not (isPackedRepr d.lhs.repr) && not (isPackedRepr d.rhs.repr))
+      guard (not (reprIsTransposed d.lhs.repr))
+      guard (inEl == reprElemTy d.rhs.repr && (inEl == TF32 || inEl == TF16 || inEl == TBF16))
+      guard (case kind of
+               CkDenseSingle   => d.epilogue == CEpiNone
+               CkGateUpGeGlu _ => d.epilogue == CEpiGeGluHalf)
     (BackendPTX, TileAmpereMma) => do
-      -- The Ampere emitter uses 16-byte loads and an FP32 accumulator.
-      guard (d.accTy == TF32 && (d.lhs.repr == ReprDense TF16 False || d.lhs.repr == ReprDense TBF16 False))
+      -- The Ampere emitter uses 16-byte loads, tight strides, and FP32 output.
+      guard (kind == CkDenseSingle && d.epilogue == CEpiNone)
+      guard (d.accTy == TF32 && d.outTy == TF32)
+      guard (d.lhs.addr == AddrDirect && d.rhs.addr == AddrDirect)
+      guard (d.lhs.repr == ReprDense TF16 False || d.lhs.repr == ReprDense TBF16 False)
+      guard (d.rhs.repr == d.lhs.repr)
+      guard (ldA == k && ldB == n && ldC == n)
       guard (mod k 8 == 0 && mod n 8 == 0)
     _ => Nothing
-  pure (MkMmaMatch sc d.lhs.bufSlot d.rhs.bufSlot d.outBufSlot (cast m) (cast n) (cast k))
+  pure (MkCheckedContraction hw d vs (cast m) (cast n) (cast k) (cast ldA) (cast ldB) (cast ldC) kind)
 
 -- Loop and unroll axes run inside a thread. Counting them as grid axes
 -- makes multiple threads execute the same stores.
@@ -1174,7 +1246,7 @@ staticGridDim (AxisParamDiv _ _) = 0
 staticGridDim AxisUnresolved     = 0
 
 launchSharedBytes : Nat -> Maybe Ty -> LaunchMapping -> Nat
-launchSharedBytes _      _   (MapTiledMma plan)     = plan.tile.sharedBytes
+launchSharedBytes _      _   (MapTiledMma plan)     = plan.sched.sharedBytes
 launchSharedBytes localB _   (MapGroupPerRow _ _)   = max localB 384
 launchSharedBytes localB _   (MapSingleGroup _)     = max localB 384
 launchSharedBytes localB _   (MapWarpPerRow _ _ _)  = localB
@@ -1224,7 +1296,7 @@ extractGpuKernelFromFn target fg =
         hasK   = any (\n => (n.flags .&. nfGpuKernel) /= 0 || n.op == OpRange || n.op == OpReduce) fg.nodes
     in if not hasK then Nothing
        else
-         let mContr  = scheduledMma target fg igTmp
+         let mContr  = scheduledContraction target fg igTmp
              written = foldl (\s, n => case (n.op, n.src) of
                                          (OpStore, b :: _) =>
                                            case paramSlotOfM igTmp fg.root nLim b of
@@ -1245,7 +1317,7 @@ extractGpuKernelFromFn target fg =
                      (sanitizeKernelName fg.fnName) fg.fnName
                      (staticGridDim rx) (staticGridDim ry) (staticGridDim rz)
                      bx by bz shMem
-                     (target.hasAsyncCopy && plan.tile.pipelineStages >= 2) False redOp
+                     (target.hasAsyncCopy && plan.sched.pipelineStages >= 2) False redOp
                      target.mmaM target.mmaN target.mmaK ps fg mContr launch)
               Nothing =>
                 let axes     = sortBy (comparing (rangeDepthM igTmp rLim . (.home))) (filter isLaunchAxis fg.nodes)
@@ -1337,46 +1409,15 @@ hexF64Bits : Bits64 -> String
 hexF64Bits b = "0d" ++ hexPad 16 (cast {to = Integer} b)
 
 ||| Pure bit-exact IEEE-754 binary64 -> binary32 round-to-nearest-even conversion.
+||| Re-exported from `UOp.Schedule.Spec` (single source of truth).
 public export
 f64BitsToF32Bits : Bits64 -> Bits32
-f64BitsToF32Bits b =
-  let sign   : Bits64 = shiftR b 63
-      exp64  : Nat    = cast (shiftR b 52 .&. 0x7FF)
-      frac64 : Bits64 = b .&. 0x000FFFFFFFFFFFFF
-      sign32 : Bits32 = shiftL (cast sign) 31
-  in if exp64 == 2047 then
-       if frac64 == 0
-         then sign32 .|. 0x7F800000
-         else sign32 .|. 0x7FC00000 .|. cast (shiftR frac64 29)
-     else if exp64 == 0 then sign32
-     else
-       let exp32 : Integer = cast exp64 - 896 -- (exp64 - 1023) + 127
-       in if exp32 >= 255 then sign32 .|. 0x7F800000
-          else if exp32 <= 0 then
-            if exp32 >= (-23) then
-              let fullSig : Bits64 = 0x0010000000000000 .|. frac64
-                  sh      : Bits64 = cast (30 - exp32)
-                  mant    : Bits64 = prim__shr_Bits64 fullSig sh
-                  mask    : Bits64 = prim__shl_Bits64 1 sh - 1
-                  half    : Bits64 = prim__shl_Bits64 1 (sh - 1)
-                  rem     : Bits64 = fullSig .&. mask
-                  rUp     : Bool   = rem > half || (rem == half && (mant .&. 1) == 1)
-                  mant'   : Bits64 = if rUp then mant + 1 else mant
-              in sign32 .|. cast mant'
-            else sign32
-          else
-            let mant  : Bits64 = shiftR frac64 29
-                rem   : Bits64 = frac64 .&. 0x1FFFFFFF
-                half  : Bits64 = 0x10000000
-                rUp   : Bool   = rem > half || (rem == half && (mant .&. 1) == 1)
-                raw   : Bits32 = shiftL (cast exp32) 23 .|. cast mant
-                raw'  : Bits32 = if rUp then raw + 1 else raw
-            in sign32 .|. raw'
+f64BitsToF32Bits = UOp.Schedule.Spec.f64BitsToF32Bits
 
 ||| Exact IEEE-754 binary64 -> PTX `.f32` hex literal (`0fXXXXXXXX`).
 public export
 hexF32FromF64Bits : Bits64 -> String
-hexF32FromF64Bits b = "0f" ++ hexPad 8 (cast {to = Integer} (f64BitsToF32Bits b))
+hexF32FromF64Bits b = "0f" ++ hexPad 8 (cast {to = Integer} (UOp.Schedule.Spec.f64BitsToF32Bits b))
 
 ||| Exact IEEE-754 binary64 -> MSL C++17 hex-float literal (lossless, zero FFI).
 public export

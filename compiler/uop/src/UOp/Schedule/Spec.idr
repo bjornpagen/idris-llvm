@@ -7,6 +7,7 @@
 ||| epilogue op, and associative reduction pair is a closed algebraic data type.
 module UOp.Schedule.Spec
 
+import Data.Bits
 import Data.List
 import Data.Nat
 import UOp.Arena
@@ -546,6 +547,18 @@ isPackedRepr : OperandRepr -> Bool
 isPackedRepr (ReprPacked4 _ _ _ _ _) = True
 isPackedRepr (ReprDense _ _)         = False
 
+||| Element type of a dense or packed operand representation.
+public export
+reprElemTy : OperandRepr -> Ty
+reprElemTy (ReprDense ty _)          = ty
+reprElemTy (ReprPacked4 fmt _ _ _ _) = TPacked4 fmt
+
+||| True iff the operand is stored transposed (`[N, K]` row-major for RHS).
+public export
+reprIsTransposed : OperandRepr -> Bool
+reprIsTransposed (ReprDense _ tr)         = tr
+reprIsTransposed (ReprPacked4 _ _ _ _ tr) = tr
+
 ||| Packed rows round up to whole 32-bit words and whole group scales
 ||| independently, including the final partial group.
 public export
@@ -737,3 +750,44 @@ Show ContractionReject where
   show (RejectMissingOperand which)  = "could not resolve " ++ which ++ " operand from backward slice"
   show (RejectUnaccountedLoad slot)  = "reachable load from param slot p" ++ show slot ++ " is unaccounted for in contraction descriptor"
   show (RejectUnsupportedEpilogue s) = "unsupported epilogue: " ++ s
+
+-- 5. Pure IEEE-754 Binary64 -> Binary32 Conversion
+
+||| Pure bit-exact IEEE-754 binary64 -> binary32 round-to-nearest-even conversion.
+||| Shared as a single source of truth by `UOp.Schedule.Search` (constant DAG
+||| verification) and `UOp.Emit.GpuCommon` (PTX/MSL codecs).
+public export
+f64BitsToF32Bits : Bits64 -> Bits32
+f64BitsToF32Bits b =
+  let sign   : Bits64 = shiftR b 63
+      exp64  : Nat    = cast (shiftR b 52 .&. 0x7FF)
+      frac64 : Bits64 = b .&. 0x000FFFFFFFFFFFFF
+      sign32 : Bits32 = shiftL (cast sign) 31
+  in if exp64 == 2047 then
+       if frac64 == 0
+         then sign32 .|. 0x7F800000
+         else sign32 .|. 0x7FC00000 .|. cast (shiftR frac64 29)
+     else if exp64 == 0 then sign32
+     else
+       let exp32 : Integer = cast exp64 - 896 -- (exp64 - 1023) + 127
+       in if exp32 >= 255 then sign32 .|. 0x7F800000
+          else if exp32 <= 0 then
+            if exp32 >= (-23) then
+              let fullSig : Bits64 = 0x0010000000000000 .|. frac64
+                  sh      : Bits64 = cast (30 - exp32)
+                  mant    : Bits64 = prim__shr_Bits64 fullSig sh
+                  mask    : Bits64 = prim__shl_Bits64 1 sh - 1
+                  half    : Bits64 = prim__shl_Bits64 1 (sh - 1)
+                  rem     : Bits64 = fullSig .&. mask
+                  rUp     : Bool   = rem > half || (rem == half && (mant .&. 1) == 1)
+                  mant'   : Bits64 = if rUp then mant + 1 else mant
+              in sign32 .|. cast mant'
+            else sign32
+          else
+            let mant  : Bits64 = shiftR frac64 29
+                rem   : Bits64 = frac64 .&. 0x1FFFFFFF
+                half  : Bits64 = 0x10000000
+                rUp   : Bool   = rem > half || (rem == half && (mant .&. 1) == 1)
+                raw   : Bits32 = shiftL (cast exp32) 23 .|. cast mant
+                raw'  : Bits32 = if rUp then raw + 1 else raw
+            in sign32 .|. raw'

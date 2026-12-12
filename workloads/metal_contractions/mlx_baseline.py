@@ -3,10 +3,11 @@
 # Copyright (c) 2026 Bjorn Pagen
 """Matched Apple Silicon MLX Metal GPU baseline for metal_contractions.
 
-Runs all matched contraction, GeGLU, fused GateUp+GeGLU, online Softmax,
-1-pass Vocab (lse, entropy, max), and row-wise Sum shapes on MLX's Metal GPU
-device in identical row-major A[M, K] @ B[K, N] orientation, plus a layout
-sensitivity check comparing A @ B vs A @ B.T.
+Runs all matched contraction (row-major A[M, K] @ B[K, N] and transposed-B
+A[M, K] @ B_t[N, K].T), GeGLU, fused GateUp+GeGLU (row-major and transposed-B),
+online Softmax, 1-pass Vocab (lse, entropy, max), and row-wise Sum shapes on
+MLX's Metal GPU device, plus a layout sensitivity check comparing A @ B vs
+A @ B.T.
 """
 
 from __future__ import annotations
@@ -93,8 +94,10 @@ SQRT_2_OVER_PI = math.sqrt(2.0 / math.pi)
 
 class BenchKind(Enum):
     DENSE = "dense"
+    DENSE_BT = "dense_bt"
     GEGLU = "geglu"
     GATEUP_GEGLU_FUSED = "gateup_geglu_fused"
+    GATEUP_GEGLU_FUSED_BT = "gateup_geglu_fused_bt"
     SOFTMAX = "softmax"
     VOCAB_ONLINE = "vocab_online"
     ROW_SUM = "row_sum"
@@ -109,7 +112,7 @@ class BenchSpec:
     M: int
     N: int
     K: int
-    variant: str = "spec"  # "spec" (row-major A@B) or "bt_layout" (A@B.T)
+    variant: str = "spec"  # "spec" (matched baseline) or "bt_layout" (layout sensitivity check)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -124,6 +127,7 @@ class OpKind:
     is_contraction: bool
     flops_and_bytes: Callable[[BenchSpec, int, int], Tuple[float, float]]
     prepare: Callable[[BenchSpec, Any, Any], PreparedOp]
+    row_major_pair: Optional[BenchKind] = None
 
 
 @dataclasses.dataclass
@@ -200,13 +204,17 @@ def _check_vocab_online(outs: Tuple[mx.array, ...]) -> Optional[str]:
 def _prepare_dense(spec: BenchSpec, in_dt: Any, _out_dt: Any) -> PreparedOp:
     inv_sqrt_k = 1.0 / math.sqrt(max(1, spec.K))
     a = mx.random.uniform(-1.0, 1.0, shape=(spec.M, spec.K), dtype=in_dt)
-    if spec.variant == "bt_layout":
-        b_t = mx.random.uniform(-inv_sqrt_k, inv_sqrt_k, shape=(spec.N, spec.K), dtype=in_dt)
-        mx.eval(a, b_t)
-        return PreparedOp(lambda: (mx.matmul(a, b_t.T),), _check_ok, "layout=A@B.T")
     b = mx.random.uniform(-inv_sqrt_k, inv_sqrt_k, shape=(spec.K, spec.N), dtype=in_dt)
     mx.eval(a, b)
     return PreparedOp(lambda: (mx.matmul(a, b),), _check_ok, "layout=A@B")
+
+
+def _prepare_dense_bt(spec: BenchSpec, in_dt: Any, _out_dt: Any) -> PreparedOp:
+    inv_sqrt_k = 1.0 / math.sqrt(max(1, spec.K))
+    a = mx.random.uniform(-1.0, 1.0, shape=(spec.M, spec.K), dtype=in_dt)
+    b_t = mx.random.uniform(-inv_sqrt_k, inv_sqrt_k, shape=(spec.N, spec.K), dtype=in_dt)
+    mx.eval(a, b_t)
+    return PreparedOp(lambda: (mx.matmul(a, b_t.T),), _check_ok, "layout=A@B.T")
 
 
 def _prepare_geglu(spec: BenchSpec, in_dt: Any, _out_dt: Any) -> PreparedOp:
@@ -224,6 +232,18 @@ def _prepare_gateup_geglu_fused(spec: BenchSpec, in_dt: Any, out_dt: Any) -> Pre
         lambda: (_geglu_compiled(mx.matmul(a, w)).astype(out_dt),),
         _check_ok,
         "matmul+compiled_geglu",
+    )
+
+
+def _prepare_gateup_geglu_fused_bt(spec: BenchSpec, in_dt: Any, out_dt: Any) -> PreparedOp:
+    inv_sqrt_k = 1.5 / math.sqrt(max(1, spec.K))
+    a = mx.random.uniform(-1.5, 1.5, shape=(spec.M, spec.K), dtype=in_dt)
+    w_t = mx.random.uniform(-inv_sqrt_k, inv_sqrt_k, shape=(2 * spec.N, spec.K), dtype=in_dt)
+    mx.eval(a, w_t)
+    return PreparedOp(
+        lambda: (_geglu_compiled(mx.matmul(a, w_t.T)).astype(out_dt),),
+        _check_ok,
+        "matmul_bt+compiled_geglu",
     )
 
 
@@ -261,6 +281,15 @@ OP_TABLE: Dict[BenchKind, OpKind] = {
         ),
         prepare=_prepare_dense,
     ),
+    BenchKind.DENSE_BT: OpKind(
+        is_contraction=True,
+        flops_and_bytes=lambda s, ib, ob: (
+            2.0 * s.M * s.N * s.K,
+            float((s.M * s.K + s.N * s.K) * ib + (s.M * s.N) * ob),
+        ),
+        prepare=_prepare_dense_bt,
+        row_major_pair=BenchKind.DENSE,
+    ),
     BenchKind.GATEUP_GEGLU_FUSED: OpKind(
         is_contraction=True,
         flops_and_bytes=lambda s, ib, ob: (
@@ -268,6 +297,15 @@ OP_TABLE: Dict[BenchKind, OpKind] = {
             float((s.M * s.K + s.K * 2 * s.N) * ib + (s.M * s.N) * ob),
         ),
         prepare=_prepare_gateup_geglu_fused,
+    ),
+    BenchKind.GATEUP_GEGLU_FUSED_BT: OpKind(
+        is_contraction=True,
+        flops_and_bytes=lambda s, ib, ob: (
+            4.0 * s.M * s.N * s.K,
+            float((s.M * s.K + 2 * s.N * s.K) * ib + (s.M * s.N) * ob),
+        ),
+        prepare=_prepare_gateup_geglu_fused_bt,
+        row_major_pair=BenchKind.GATEUP_GEGLU_FUSED,
     ),
     BenchKind.GEGLU: OpKind(
         is_contraction=False,
@@ -339,10 +377,20 @@ def build_benchmark_suite() -> List[BenchSpec]:
         specs.append(
             BenchSpec(f"gateup_geglu_256x2112x2816_{dt}", BenchKind.GATEUP_GEGLU_FUSED, dt, dt, 256, 2112, 2816)
         )
+    specs.append(BenchSpec("gateup_geglu_17x35x53_f32", BenchKind.GATEUP_GEGLU_FUSED, "f32", "f32", 17, 35, 53))
 
     # Vocab lm_head: 256 x 262144 x 2816
     for dt in ("f32", "f16", "bf16"):
         specs.append(BenchSpec(f"lmhead_256x262144x2816_{dt}", BenchKind.DENSE, dt, dt, 256, 262144, 2816))
+
+    # Matched transposed-B (A[M, K] @ B_t[N, K].T) contractions and fused GateUp+GeGLU
+    for dt in ("f32", "f16", "bf16"):
+        specs.append(BenchSpec(f"dense_bt_256x2816x2816_{dt}", BenchKind.DENSE_BT, dt, dt, 256, 2816, 2816))
+    specs.append(BenchSpec("dense_bt_17x35x53_f16", BenchKind.DENSE_BT, "f16", "f16", 17, 35, 53))
+    specs.append(BenchSpec("lmhead_bt_256x262144x2816_f16", BenchKind.DENSE_BT, "f16", "f16", 256, 262144, 2816))
+    specs.append(
+        BenchSpec("gateup_geglu_bt_256x2112x2816_f16", BenchKind.GATEUP_GEGLU_FUSED_BT, "f16", "f16", 256, 2112, 2816)
+    )
 
     # Softmax, Online Vocab (lse, entropy, max), and Row-wise Sum
     row_reduction_shapes = (
@@ -363,12 +411,12 @@ def build_benchmark_suite() -> List[BenchSpec]:
     for dt in ("f32", "f16", "bf16"):
         specs.append(
             BenchSpec(
-                f"gemm_256x2816x2816_{dt}__bt", BenchKind.DENSE, dt, dt, 256, 2816, 2816, variant="bt_layout"
+                f"gemm_256x2816x2816_{dt}__bt", BenchKind.DENSE_BT, dt, dt, 256, 2816, 2816, variant="bt_layout"
             )
         )
     specs.append(
         BenchSpec(
-            "lmhead_256x262144x2816_f16__bt", BenchKind.DENSE, "f16", "f16", 256, 262144, 2816, variant="bt_layout"
+            "lmhead_256x262144x2816_f16__bt", BenchKind.DENSE_BT, "f16", "f16", 256, 262144, 2816, variant="bt_layout"
         )
     )
 
@@ -465,10 +513,10 @@ def print_report(results: List[BenchResult], warmups: int, runs: int) -> None:
         f"| warmups={warmups} runs={runs} ==="
     )
     print(
-        f"{'name':<36} {'kind':<20} {'types':<12} {'MxNxK':<18} {'var':<10} "
+        f"{'name':<36} {'kind':<22} {'types':<12} {'MxNxK':<18} {'var':<10} "
         f"{'status':<7} {'p50_ms':>9} {'p95_ms':>9} {'perf':>11} {'mlxMiB':>8} {'physMiB':>8}"
     )
-    print("-" * 160)
+    print("-" * 162)
 
     by_key = {}
     for r in results:
@@ -478,19 +526,22 @@ def print_report(results: List[BenchResult], warmups: int, runs: int) -> None:
         shape = f"{s.M}x{s.N}x{s.K}"
         perf = f"{r.tflops:.2f} TF" if OP_TABLE[s.kind].is_contraction else f"{r.gbps:.1f} GB"
         print(
-            f"{s.name:<36} {s.kind.value:<20} {types:<12} {shape:<18} {s.variant:<10} "
+            f"{s.name:<36} {s.kind.value:<22} {types:<12} {shape:<18} {s.variant:<10} "
             f"{r.status:<7} {r.p50_ms:9.3f} {r.p95_ms:9.3f} {perf:>11} "
             f"{r.mlx_peak_mib:8.1f} {r.phys_peak_mib:8.1f}  [{r.note}]"
         )
 
-    print("-" * 160)
+    print("-" * 162)
     # Report A@B vs A@B.T layout sensitivity explicitly.
     bt_notes: List[str] = []
     for r in results:
         if r.spec.variant != "bt_layout":
             continue
         s = r.spec
-        rm = by_key.get((s.kind, s.in_ty, s.out_ty, s.M, s.N, s.K, "spec"))
+        base_kind = OP_TABLE[s.kind].row_major_pair
+        if base_kind is None:
+            continue
+        rm = by_key.get((base_kind, s.in_ty, s.out_ty, s.M, s.N, s.K, "spec"))
         if rm and rm.p50_ms > 0.0 and r.p50_ms > 0.0:
             ratio = rm.p50_ms / r.p50_ms
             bt_notes.append(

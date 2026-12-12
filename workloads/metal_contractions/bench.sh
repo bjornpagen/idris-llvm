@@ -385,7 +385,14 @@ KIND_NORM: Dict[str, str] = {
 }
 
 ZERO_K_KINDS = frozenset({"geglu", "softmax", "vocab_online", "row_sum"})
-CONTRACTION_KINDS = frozenset({"dense", "dense_exact", "gateup_geglu_fused"})
+CONTRACTION_KINDS = frozenset({
+    "dense",
+    "dense_exact",
+    "dense_bt",
+    "gateup_geglu_fused",
+    "gateup_geglu_fused_bt",
+    "gateup_bad_const",
+})
 PASSING_OUTCOMES = frozenset({RowOutcome.PASS_TIMED, RowOutcome.PASS_EMPTY, RowOutcome.PASS_ZERO_MS})
 FAILING_OUTCOMES = frozenset({RowOutcome.FAIL_TIMED, RowOutcome.ERR})
 
