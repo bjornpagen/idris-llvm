@@ -269,53 +269,98 @@ verifyAllFns trace tenv sigs allFns =
       Right _ => Nothing
       Left e => Just ("@" ++ fg.fnName ++ ": " ++ show e ++ if trace then "\n" ++ show fg else "")
 
+-- A suspended memo owns its environment until it owns its result.
+-- Both states are possible at a store, even when the result is scalar.
+record Captures where
+  constructor MkCaptures
+  closures : IntMap (List Ty)
+  delays : List (Ty, List Ty)
+
 ||| Reject any reference cycle crossing a mutable cell (`IORef` / `IOArray`).
-checkMutableCycles : FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
-checkMutableCycles fc sumInfos fns =
-  let closCaps = foldl collectFn empty fns
-      mutRoots = nubBy (==) (concatMap (\fg => concatMap (mutParts . (.ty)) fg.nodes) fns
+checkMutableCycles : Bool -> FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
+checkMutableCycles trace fc sumInfos fns = do
+  caps <- foldlM collectFn (MkCaptures empty []) fns
+  let mutRoots = nubBy (==) (concatMap (\fg => concatMap (mutParts . (.ty)) fg.nodes) fns
                              ++ concatMap (\si => concatMap (concatMap mutParts . (.fieldTys)) si.ctors) (values sumInfos))
-  in checkRoots closCaps mutRoots
+  checkRoots caps mutRoots
   where
-    collectFn : IntMap (List Ty) -> FnGraph -> IntMap (List Ty)
-    collectFn acc fg =
-      let tyMap = foldl (\m, n => insert (cast n.nodeId) n.ty m) empty fg.nodes in
-      foldl (\m, nd => case nd.instr of
-        InstLambda cid _ =>
-          let ctys = mapMaybe (\u => lookup (cast u) tyMap) nd.src
-          in insert (cast cid) (ctys ++ fromMaybe [] (lookup (cast cid) m)) m
-        _ => m) acc fg.nodes
+    collectFn : Captures -> FnGraph -> Either FrontErr Captures
+    collectFn acc fg = case filter hasEnv fg.nodes of
+      [] => Right acc
+      envs =>
+        let tys = foldl (\m, n => insert (cast n.nodeId) n.ty m) empty fg.nodes
+        in foldlM (collect tys) acc envs
+      where
+        hasEnv : UOpNode -> Bool
+        hasEnv nd = case nd.instr of
+          InstLambda {} => True
+          InstMemoDelay {} => True
+          _ => False
+
+        collect : IntMap Ty -> Captures -> UOpNode -> Either FrontErr Captures
+        collect tys acc nd = do
+          Just fields <- pure (traverse (\u => lookup (cast u) tys) nd.src)
+            | Nothing => Left (ErrIO ("unknown capture in " ++ fg.fnName))
+          case (nd.instr, nd.ty) of
+            (InstLambda cid _, TClosure sig) =>
+              if cid /= sig then Left (ErrIO ("wrong closure signature in " ++ fg.fnName))
+              else let key = cast cid
+                       prev = fromMaybe [] (lookup key acc.closures)
+                   in Right ({ closures $= insert key (fields ++ prev) } acc)
+            (InstMemoDelay _ _, TMemo ty) =>
+              if isNil fields then Right acc else Right ({ delays $= ((ty, fields) ::) } acc)
+            _ => Left (ErrIO ("invalid environment type in " ++ fg.fnName))
+
+    parts : Ty -> List Ty
+    parts (TIORef e) = [e]
+    parts (TIOArray e) = [e]
+    parts (TArray _ e) = [e]
+    parts (TLArray _ e) = [e]
+    parts (TVec _ e) = [e]
+    parts (TMemo e) = [e]
+    parts (TProd fields) = fields
+    parts _ = []
 
     mutParts : Ty -> List Ty
-    mutParts t@(TIORef e) = t :: mutParts e; mutParts t@(TIOArray e) = t :: mutParts e
-    mutParts (TArray _ e) = mutParts e;      mutParts (TMemo e) = mutParts e; mutParts _ = []
+    mutParts t@(TIORef e) = t :: mutParts e
+    mutParts t@(TIOArray e) = t :: mutParts e
+    mutParts t = concatMap mutParts (parts t)
 
-    tyChildren : IntMap (List Ty) -> Ty -> List Ty
+    tyChildren : Captures -> Ty -> List Ty
     tyChildren _  (TSum sid)     = maybe [] (concatMap (.fieldTys) . (.ctors)) (lookup (cast sid) sumInfos)
-    tyChildren cc (TClosure cid) = fromMaybe [] (lookup (cast cid) cc)
-    tyChildren _  (TIORef e)     = [e]; tyChildren _ (TIOArray e) = [e]
-    tyChildren _  (TArray _ e)   = [e]; tyChildren _ (TMemo e)    = [e]; tyChildren _ _ = []
+    tyChildren cc (TClosure cid) = fromMaybe [] (lookup (cast cid) cc.closures)
+    tyChildren cc (TMemo e) = e :: concatMap (\(t, fields) => if e == t then fields else []) cc.delays
+    tyChildren _ t = parts t
 
-    findPath : IntMap (List Ty) -> Ty -> List Ty -> List Ty -> Either (List Ty) (List Ty)
-    findPath cc target vis curPath = go (tyChildren cc (fromMaybe target (head' curPath))) vis
+    findPath : Captures -> Ty -> List Ty -> Ty -> List Ty -> Either (List Ty) (List Ty)
+    findPath cc target vis here path = go (tyChildren cc here) vis
       where
         go : List Ty -> List Ty -> Either (List Ty) (List Ty)
         go [] seen = Left seen
         go (c :: cs) seen =
-          if c == target then Right (c :: curPath)
+          if c == target then Right (reverse (c :: here :: path))
           else if elem c seen then go cs seen
-          else either (go cs) Right (findPath cc target (c :: seen) (c :: curPath))
+          else either (go cs) Right (findPath cc target (c :: seen) c (here :: path))
 
-    checkRoots : IntMap (List Ty) -> List Ty -> Either FrontErr ()
+    describe : Ty -> String
+    describe t@(TSum sid) = case lookup (cast sid) sumInfos of
+      Just si => show si.tyName ++ " (" ++ show t ++ ")"
+      Nothing => show t
+    describe t = show t
+
+    cycle : Captures -> Ty -> Maybe String
+    cycle cc m = case findPath cc m [m] m [] of
+      Left _ => Nothing
+      Right path => Just (joinBy " -> " (map describe path))
+
+    checkRoots : Captures -> List Ty -> Either FrontErr ()
     checkRoots _ [] = Right ()
-    checkRoots cc (m :: ms) =
-      let elemTy = case m of TIORef e => e; TIOArray e => e; other => other in
-      case findPath cc m [elemTy] [elemTy] of
-        Right cycPath =>
-          let names = nubBy (==) (mapMaybe (\case TSum sid => map (show . (.tyName)) (lookup (cast sid) sumInfos); _ => Nothing) cycPath)
-          in Left (refuse RefCycle fc ("reference cycle through mutable cell involving " ++ (if isNil names then show m else joinBy ", " names))
-                     "break the mutable reference cycle so counted memory can reclaim all cells")
-        Left _ => checkRoots cc ms
+    checkRoots cc (m :: ms) = case cycle cc m of
+      Nothing => checkRoots cc ms
+      Just path =>
+        let paths = if trace then path :: mapMaybe (cycle cc) ms else [path]
+        in Left (refuse RefCycle fc ("reference cycle through mutable cell involving " ++ joinBy "\n" paths)
+                   "break the mutable reference cycle so counted memory can reclaim all cells")
 
 findMain : Defs -> List Name -> Core (Maybe (Name, GlobalDef))
 findMain _ [] = pure Nothing
@@ -352,7 +397,7 @@ lowerModule mainMod doVerify doTrace = do
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
               allFns  = values stFin.fnGraphs ++ [entryFn]
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
-          case checkMutableCycles mainDef.location stFin.sumInfos allFns of
+          case checkMutableCycles doTrace mainDef.location stFin.sumInfos allFns of
             Left err => failE err
             Right () => do
               let mod = MkUIRModule "idris_main" allSums allFns
