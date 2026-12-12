@@ -659,12 +659,14 @@ mutual
         in stepComp (stepComp s1 s2) s3
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SBarrier sc k) st inv
-      with (allocNode 0 TUnit r [] (InstBarrier sc) st) proof eqA
+      with (allocNode 0 TUnit r [] (InstBarrier sc) (barrierScopes st)) proof eqA
     _ | (u, st1) =
-      let s1 : StepPost ph st st1
+      let sb = stepBarrier st inv
+          s1 : StepPost ph (barrierScopes st) st1
           s1 = rewrite sym (pairSnd eqA) in
-               stepAllocNode 0 TUnit r [] (InstBarrier sc) st (allPhasesAllowed ph OpBarrier Refl Refl) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv vEnv (u :: stmtsRev) k st1 s1.inv1)
+               stepAllocNode 0 TUnit r [] (InstBarrier sc) (barrierScopes st)
+                 (allPhasesAllowed ph OpBarrier Refl Refl) () sb.inv1
+      in stepComp (stepComp sb s1) (stepLowerRegion r jEnv lEnv vEnv (u :: stmtsRev) k st1 s1.inv1)
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k) st inv
       with (allocNode 0 resTy r [lookupVar vEnv cnt] (InstAlloc kind) st) proof eqA

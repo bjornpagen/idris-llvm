@@ -695,7 +695,7 @@ mutual
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st2
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SBarrier sc k) st =
-    let (u, st1) = allocNode 0 TUnit r [] (InstBarrier sc) st
+    let (u, st1) = allocNode 0 TUnit r [] (InstBarrier sc) (barrierScopes st)
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k) st =
@@ -1142,17 +1142,25 @@ checkCall targets uid fid nm tys ret kind = case targets of
     check sig = if tys == map Builtin.fst sig.params && ret == sig.retTy then Right ()
                 else Left (ErrTypeMismatch uid (kind ++ " @" ++ nm ++ " signature mismatch"))
 
-||| Verified wrapper minted exclusively by the graph verifier.
+||| Only the verifier can certify this exact graph against this index.
+export
+data CheckedFn : (0 ph : Phase) -> (0 ix : VerifyIndex) -> (0 fg : FnGraph) -> Type where
+  Checked : CheckedFn ph ix fg
+
+||| Standalone clients retain the graph without retaining the whole index.
 public export
 record VerifiedFn where
   constructor MkVerifiedFn
   verifiedPhase : Phase
   graph         : FnGraph
+  0 index       : VerifyIndex
+  0 checked     : CheckedFn verifiedPhase index graph
 
 ||| Complete independent structural + type verifier for flat arena graphs.
-public export
-verifyFnWith : Phase -> VerifyIndex -> FnGraph -> Either VerifyError VerifiedFn
-verifyFnWith ph ix fg = do
+export
+checkFnAt : (ph : Phase) -> (ix : VerifyIndex) -> (fg : FnGraph) ->
+            Either VerifyError (CheckedFn ph ix fg)
+checkFnAt ph ix fg = do
   -- 1. Parse flat arenas into O(log N) maps once while checking unique IDs
   rgnMap  <- buildRgnMap fg.regions SM.empty
   -- Root region must exist with parent = Nothing and kind = RgnFnBody
@@ -1175,7 +1183,7 @@ verifyFnWith ph ix fg = do
   checkAll (checkNode nodeMap rgnMap rgnCount stmtSet) fg.nodes
   -- 6. Check every region (params, stmts causal order, terminator, jumps)
   checkAll (checkRegion nodeMap rgnMap rgnCount) fg.regions
-  Right (MkVerifiedFn ph fg)
+  Right Checked
   where
     mutual
       checkPureAcyclic : SM.SortedMap UOpId UOpNode -> Nat ->
@@ -1593,6 +1601,12 @@ verifyFnWith ph ix fg = do
                  (case pn.arg of ArgParamSlot i _ => i == idx; _ => False)
                 then checkParams (S idx) ps
                 else Left (ErrParamWrongOwner p pn.home rn.rgnId)
+
+export
+verifyFnWith : Phase -> VerifyIndex -> FnGraph -> Either VerifyError VerifiedFn
+verifyFnWith ph ix fg = do
+  ok <- checkFnAt ph ix fg
+  Right (MkVerifiedFn ph fg ix ok)
 
 public export
 verifyFn : Phase -> TypeEnv -> List FnSig -> FnGraph -> Either VerifyError VerifiedFn

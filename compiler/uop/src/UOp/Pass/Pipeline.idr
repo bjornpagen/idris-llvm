@@ -36,48 +36,37 @@ import public UOp.Pass.FrameCycles
 
 %default total
 
--- Erased phase-indexed verification witnesses
+||| Every member of the module was checked using the same linked index.
+||| Both the spine and the individual certificates erase after elaboration.
+data AllVerifiedAt : (0 ph : Phase) -> (0 ix : VerifyIndex) -> (0 fns : List FnGraph) -> Type where
+  AVNil  : AllVerifiedAt ph ix []
+  AVCons : (0 ok : CheckedFn ph ix fg) -> (0 rest : AllVerifiedAt ph ix gs) ->
+           AllVerifiedAt ph ix (fg :: gs)
 
-public export
-data AllVerifiedAt : Phase -> List VerifiedFn -> Type where
-  AVNil  : AllVerifiedAt ph []
-  AVCons : {0 v : VerifiedFn} -> {0 vs : List VerifiedFn} ->
-           (0 eq : v.verifiedPhase = ph) -> AllVerifiedAt ph vs ->
-           AllVerifiedAt ph (v :: vs)
+export
+data VerifiedModule : (0 ph : Phase) -> Type where
+  MkVerifiedModule : (m : UIRModule) ->
+                     (0 ok : AllVerifiedAt ph (moduleVerifyIndex m.sums m.fns) m.fns) ->
+                     VerifiedModule ph
 
-||| Proof-carrying verified `UIRModule` at a specific IR phase `ph`.
-||| Constructed exclusively by `verifyModule` after every function passes `verifyFn ph`.
-public export
-record VerifiedModule (ph : Phase) where
-  constructor MkVerifiedModule
-  mod         : UIRModule
-  verifiedFns : List VerifiedFn
-  0 phaseOk   : AllVerifiedAt ph verifiedFns
+export
+(.mod) : VerifiedModule ph -> UIRModule
+(.mod) (MkVerifiedModule m _) = m
 
-record VerifiedList (ph : Phase) where
-  constructor MkVerifiedList
-  vfns  : List VerifiedFn
-  0 prf : AllVerifiedAt ph vfns
-
-||| Independently verify every function in `m` against phase `ph` and mint a
-||| phase-witnessed `VerifiedModule ph`.
-public export
+export
 verifyModule : (ph : Phase) -> (m : UIRModule) -> Either VerifyError (VerifiedModule ph)
 verifyModule ph m = do
-  MkVerifiedList vfns ok <- go (moduleVerifyIndex m.sums m.fns) m.fns
-  Right (MkVerifiedModule m vfns ok)
+  ok <- go (moduleVerifyIndex m.sums m.fns) m.fns
+  Right (MkVerifiedModule m ok)
   where
-    go : VerifyIndex -> List FnGraph -> Either VerifyError (VerifiedList ph)
-    go _ [] = Right (MkVerifiedList [] AVNil)
-    go ix (fg :: rest) =
-      case verifyFnWith ph ix fg of
-        Left err => Left (ErrInFunction fg.fnName err)
-        Right (MkVerifiedFn ph' g') =>
-          if ph' == ph
-            then do
-              MkVerifiedList vs okRest <- go ix rest
-              Right (MkVerifiedList (MkVerifiedFn ph g' :: vs) (AVCons Refl okRest))
-            else Left (ErrInFunction fg.fnName (ErrPhaseViolation ph OpConst 0))
+    go : (ix : VerifyIndex) -> (fns : List FnGraph) ->
+         Either VerifyError (AllVerifiedAt ph ix fns)
+    go _ [] = Right AVNil
+    go ix (fg :: rest) = do
+      Right here <- pure (checkFnAt ph ix fg)
+        | Left err => Left (ErrInFunction fg.fnName err)
+      there <- go ix rest
+      Right (AVCons here there)
 
 verifyOwnership : (Ty -> Bool) -> Phase -> UIRModule -> Either OwnershipError ()
 verifyOwnership managed ph m =
@@ -169,47 +158,83 @@ runAegraphAndDivConst target m0 =
                   else Builtin.fst (aegraphFnWith FpStrict target tenv fg2)) m0.fns
   in { fns := fns' } m0
 
-||| Execute the complete pure Idris 2 middle-end with phase verification gates
-||| after every single stage:
-|||   Input(PreDefunc) -> Defunc(PostDefunc) -> Inline(PostDefunc)
-|||   -> Rewrite+Zone -> Aegraph+DivConst -> MemoizeCafs -> StrWriter(PostDefunc)
-|||   -> Arrays+Rangeify(PostArrays) -> Layout -> StaticPromote
-|||   -> Borrow + Perceus + FBIP Reuse(PostMemory + verifyPerceus)
-|||   -> Tail (musttail + TRMC + AccumLoop + SelfTailLoop)
-|||   -> Frames (non-tail recursive SCC LIFO frame-stack CPS)(PostFrames).
-public export
-runMiddleEndOpts : Bool -> HwTarget -> UIRModule -> Either PipelineError PipelineResult
-runMiddleEndOpts skipRewrite target mod0 = do
-  _           <- mapLeft (ErrVerifyStage "input(PreDefunc)") (verifyModule PhPreDefunc mod0)
-  let (mod1, dStats) = defunctionalizeModuleWithStats mod0
-  vDefunc     <- mapLeft (ErrVerifyStage "defunc(PostDefunc)") (verifyModule PhPostDefunc mod1)
-  let scalars = unboxScalarWrappers mod1
-  let (mod1i, iStats0) = inlineModuleWithStats (UOp.Pass.Rewrite.moduleTypeEnv scalars) scalars
-  vInline     <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (verifyModule PhPostDefunc mod1i)
-  let (mod2, rStats) = if skipRewrite then (mod1i, MkRewriteStats 0 0 0 0 0) else rewriteModuleWithStats mod1i
-  let mod2a = if skipRewrite then mod2 else runAegraphAndDivConst target mod2
-  let (mod2c, cafCnt) = memoizePureCafs (UOp.Pass.Rewrite.moduleTypeEnv mod2a) mod2a
-  let iStats = { cafsMemoized $= (+ cafCnt) } iStats0
-  let (mod2s, swStats) = lowerStringWritersWithStats mod2c
-  vRewrite    <- mapLeft (ErrVerifyStage "rewrite+aegraph+caf+strwriter(PostDefunc)") (verifyModule PhPostDefunc mod2s)
-  let (mod2u, _) = runSoAUnboxWithStats mod2s
-  let (mod3, aStats) = runArraysPassWithStats target mod2u
-  vArrays     <- mapLeft (ErrVerifyStage "arrays(PostArrays)") (verifyModule PhPostArrays mod3)
-  let layouts = computeLayouts mod3 target
-  let (mod4, stProm) = runStaticPromotion (UOp.Pass.Rewrite.moduleTypeEnv mod3) mod3
-  let (mod5, mStats) = runMemoryPassWithStats mod4 layouts
-  _           <- mapLeft ErrRefusal (checkUniquenessPromises mod5)
-  _           <- mapLeft (ErrVerifyStage "memory(PostMemory)") (verifyModule PhPostMemory mod5)
-  _           <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts mod5)
-  let (mod5s, _) = runDropSpecAndExpandReuseWithStats layouts mod5
-  vMemory     <- mapLeft (ErrVerifyStage "dropspec+expandreuse(PostMemory)") (verifyModule PhPostMemory mod5s)
-  let (mod6, tStats) = runTailPassWithStats mod5s layouts
-  let (mod7, fStats) = runFrameCyclePlanningWithStats mod6 layouts
-  vTail       <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (verifyModule PhPostFrames mod7)
-  Right (MkPipelineResult vDefunc vInline vRewrite vArrays layouts vMemory vTail
-           (MkPipelineStats dStats iStats rStats swStats aStats stProm mStats tStats fStats))
+checkStage : String -> (ph : Phase) -> UIRModule -> Either PipelineError (VerifiedModule ph)
+checkStage stage ph m = mapLeft (ErrVerifyStage stage) (verifyModule ph m)
 
-public export
+closeFunctions : VerifiedModule PhPreDefunc ->
+                 Either PipelineError (VerifiedModule PhPostDefunc, DefuncStats)
+closeFunctions input = do
+  let (closed, stats) = defunctionalizeModuleWithStats input.mod
+  verified <- checkStage "defunc(PostDefunc)" PhPostDefunc closed
+  Right (verified, stats)
+
+inlineFunctions : VerifiedModule PhPostDefunc ->
+                  Either PipelineError (VerifiedModule PhPostDefunc, InlineStats)
+inlineFunctions closed = do
+  let scalars = unboxScalarWrappers closed.mod
+  let (inlined, stats) = inlineModuleWithStats (UOp.Pass.Rewrite.moduleTypeEnv scalars) scalars
+  verified <- checkStage "inline(PostDefunc)" PhPostDefunc inlined
+  Right (verified, stats)
+
+rewriteFunctions : Bool -> HwTarget -> VerifiedModule PhPostDefunc ->
+                   Either PipelineError (VerifiedModule PhPostDefunc, RewriteStats, Nat, StrWriterStats)
+rewriteFunctions skip target input = do
+  let (m, stats) = if skip then (input.mod, MkRewriteStats 0 0 0 0 0) else rewriteModuleWithStats input.mod
+  let simplified = if skip then m else runAegraphAndDivConst target m
+  let (memoized, n) = memoizePureCafs (UOp.Pass.Rewrite.moduleTypeEnv simplified) simplified
+  let (writers, sw) = lowerStringWritersWithStats memoized
+  verified <- checkStage "rewrite+aegraph+caf+strwriter(PostDefunc)" PhPostDefunc writers
+  Right (verified, stats, n, sw)
+
+lowerArrays : HwTarget -> VerifiedModule PhPostDefunc ->
+              Either PipelineError (VerifiedModule PhPostArrays, ArraysStats)
+lowerArrays target input = do
+  let (unboxed, _) = runSoAUnboxWithStats input.mod
+  let (arrays, stats) = runArraysPassWithStats target unboxed
+  verified <- checkStage "arrays(PostArrays)" PhPostArrays arrays
+  Right (verified, stats)
+
+||| Layouts and the memory-lowered module travel together to frame planning.
+record MemoryPlan where
+  constructor MkMemoryPlan
+  program : VerifiedModule PhPostMemory
+  layouts : LayoutTable
+
+lowerMemory : HwTarget -> VerifiedModule PhPostArrays ->
+              Either PipelineError (MemoryPlan, Nat, MemoryStats)
+lowerMemory target arrays = do
+  let layouts = computeLayouts arrays.mod target
+  let (promoted, n) = runStaticPromotion (UOp.Pass.Rewrite.moduleTypeEnv arrays.mod) arrays.mod
+  let (owned, stats) = runMemoryPassWithStats promoted layouts
+  _ <- mapLeft ErrRefusal (checkUniquenessPromises owned)
+  checked <- checkStage "memory(PostMemory)" PhPostMemory owned
+  _ <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts checked.mod)
+  let (expanded, _) = runDropSpecAndExpandReuseWithStats layouts checked.mod
+  verified <- checkStage "dropspec+expandreuse(PostMemory)" PhPostMemory expanded
+  Right (MkMemoryPlan verified layouts, n, stats)
+
+lowerFrames : MemoryPlan -> Either PipelineError (VerifiedModule PhPostFrames, TailStats, FrameStats)
+lowerFrames plan = do
+  let (loops, ts) = runTailPassWithStats plan.program.mod plan.layouts
+  let (frames, fs) = runFrameCyclePlanningWithStats loops plan.layouts
+  verified <- checkStage "tail+frames(PostFrames)" PhPostFrames frames
+  Right (verified, ts, fs)
+
+export
+runMiddleEndOpts : Bool -> HwTarget -> UIRModule -> Either PipelineError PipelineResult
+runMiddleEndOpts skipRewrite target raw = do
+  input <- checkStage "input(PreDefunc)" PhPreDefunc raw
+  (closed, ds) <- closeFunctions input
+  (inlined, is0) <- inlineFunctions closed
+  (rewritten, rs, n, sw) <- rewriteFunctions skipRewrite target inlined
+  (arrays, as0) <- lowerArrays target rewritten
+  (plan, promoted, ms) <- lowerMemory target arrays
+  (frames, ts, fs) <- lowerFrames plan
+  let is1 = { cafsMemoized $= (+ n) } is0
+  Right (MkPipelineResult closed inlined rewritten arrays plan.layouts plan.program frames
+           (MkPipelineStats ds is1 rs sw as0 promoted ms ts fs))
+
+export
 runMiddleEnd : HwTarget -> UIRModule -> Either PipelineError PipelineResult
 runMiddleEnd = runMiddleEndOpts False
 
