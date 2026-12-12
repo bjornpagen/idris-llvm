@@ -134,10 +134,10 @@ mutual
       let (wU, b2) = emitConst CUnit b1
       in ok (finishExec m (emitApplyStmt actU [wU] innerTy b2))
 
-  lowerExecPure : (m : ExecMode) -> LowerCallbacks -> FC -> Bool -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
+  lowerExecPure : (m : ExecMode) -> LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
                   LowerM (ExecOut m)
-  lowerExecPure ExecVal  cb fc _       lenv tm ty b0 = cb.cbLowerExpr fc lenv tm ty b0
-  lowerExecPure ExecTail cb fc trusted lenv tm ty b0 = lowerTail cb fc trusted lenv tm (TargetReturn ty) b0
+  lowerExecPure ExecVal  cb fc lenv tm ty b0 = cb.cbLowerExpr fc lenv tm ty b0
+  lowerExecPure ExecTail cb fc lenv tm ty b0 = lowerTail cb fc lenv tm (TargetReturn ty) b0
 
   lowerCrashTail : LowerCallbacks -> FC -> LocalEnv vars -> List (Term vars) -> FnBuilder ->
                    LowerM RegionEnd
@@ -146,53 +146,53 @@ mutual
                       ok (InstCrash CrashUserMessage (fcToLoc callFc), [mUid], b1)
     []           => ok (InstCrash CrashUserMessage (fcToLoc callFc), [], b0)
 
-  lowerExecMode : (m : ExecMode) -> LowerCallbacks -> FC -> Bool -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
+  lowerExecMode : (m : ExecMode) -> LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
                   LowerM (ExecOut m)
-  lowerExecMode m cb fc trusted lenv (Bind _ _ (Let _ rig val ty) sc) innerTy b0 =
-    bindL (deferBindLet cb fc lenv rig val ty sc b0) $ \(lv, b1) => lowerExecMode m cb fc trusted (LCons lv lenv) sc innerTy b1
-  lowerExecMode m cb fc trusted lenv (Bind _ _ (PLet _ rig val ty) sc) innerTy b0 =
-    bindL (deferBindLet cb fc lenv rig val ty sc b0) $ \(lv, b1) => lowerExecMode m cb fc trusted (LCons lv lenv) sc innerTy b1
-  lowerExecMode m cb fc trusted lenv (Bind _ _ (Lam {}) sc) innerTy b0 =
-    let (wU, b1) = emitConst CUnit b0 in lowerExecPure m cb fc trusted (LCons (vRt wU TUnit) lenv) sc innerTy b1
-  lowerExecMode m cb fc trusted lenv (TForce _ _ (TDelay _ _ _ inner)) innerTy b0 =
-    lowerExecMode m cb fc trusted lenv inner innerTy b0
-  lowerExecMode m cb fc trusted lenv (As _ _ _ p) innerTy b0 = lowerExecMode m cb fc trusted lenv p innerTy b0
-  lowerExecMode m cb fc trusted lenv (Erased _ (Dotted t)) innerTy b0 = lowerExecMode m cb fc trusted lenv t innerTy b0
-  lowerExecMode ExecTail _ fc _ _ (Erased _ Impossible) _ b0 = do
+  lowerExecMode m cb fc lenv (Bind _ _ (Let _ rig val ty) sc) innerTy b0 =
+    bindL (deferBindLet cb fc lenv rig val ty sc b0) $ \(lv, b1) => lowerExecMode m cb fc (LCons lv lenv) sc innerTy b1
+  lowerExecMode m cb fc lenv (Bind _ _ (PLet _ rig val ty) sc) innerTy b0 =
+    bindL (deferBindLet cb fc lenv rig val ty sc b0) $ \(lv, b1) => lowerExecMode m cb fc (LCons lv lenv) sc innerTy b1
+  lowerExecMode m cb fc lenv (Bind _ _ (Lam {}) sc) innerTy b0 =
+    let (wU, b1) = emitConst CUnit b0 in lowerExecPure m cb fc (LCons (vRt wU TUnit) lenv) sc innerTy b1
+  lowerExecMode m cb fc lenv (TForce _ _ (TDelay _ _ _ inner)) innerTy b0 =
+    lowerExecMode m cb fc lenv inner innerTy b0
+  lowerExecMode m cb fc lenv (As _ _ _ p) innerTy b0 = lowerExecMode m cb fc lenv p innerTy b0
+  lowerExecMode m cb fc lenv (Erased _ (Dotted t)) innerTy b0 = lowerExecMode m cb fc lenv t innerTy b0
+  lowerExecMode ExecTail _ fc _ (Erased _ Impossible) _ b0 = do
     st <- get LSt; ok (InstCrash CrashPremiseFalse (crashLoc st fc), [], b0)
-  lowerExecMode m cb fc trusted lenv tm innerTy b0 = case unwindApp tm of
+  lowerExecMode m cb fc lenv tm innerTy b0 = case unwindApp tm of
     (Bind _ _ (Lam _ rig _ domTy) sc, a :: as) =>
       let restTm = foldl (\acc, x => App fc acc x) sc (map weaken as) in
-      bindL (deferBindLet cb fc lenv rig a domTy restTm b0) $ \(lv, b1) => lowerExecMode m cb fc trusted (LCons lv lenv) restTm innerTy b1
+      bindL (deferBindLet cb fc lenv rig a domTy restTm b0) $ \(lv, b1) => lowerExecMode m cb fc (LCons lv lenv) restTm innerTy b1
     (Local _ _ idx p, args) => case lookupLocal idx lenv p of
       VStatic sTm =>
         let (h, hArgs) = unwindApp sTm in
-        lowerExecMode m cb fc trusted lenv (foldl (\acc, a => App fc acc a) (weakenClosed lenv h) (map (weakenClosed lenv) hArgs ++ args)) innerTy b0
+        lowerExecMode m cb fc lenv (foldl (\acc, a => App fc acc a) (weakenClosed lenv h) (map (weakenClosed lenv) hArgs ++ args)) innerTy b0
       VStaticCap capTm capVals =>
         peelCapLams lenv (weakenClosed lenv capTm) capVals args $ \extEnv, bodyTm, wArgs =>
-          lowerExecMode m cb fc trusted extEnv (foldl (\acc, a => App fc acc a) bodyTm wArgs) innerTy b0
+          lowerExecMode m cb fc extEnv (foldl (\acc, a => App fc acc a) bodyTm wArgs) innerTy b0
       _ => lowerExecFallback m cb fc lenv tm innerTy b0
     (Ref _ (DataCon _ _) dn, [_, fnTm]) => do
       fullD <- toFullNames dn
-      if classifyDataCon fullD == Just DCMkIO then lowerExecMode m cb fc trusted lenv fnTm innerTy b0
+      if classifyDataCon fullD == Just DCMkIO then lowerExecMode m cb fc lenv fnTm innerTy b0
         else lowerExecFallback m cb fc lenv tm innerTy b0
     (Ref rfc Func fn, args) => do
       st0 <- get LSt; fullN <- toFullNames fn
       let callFc = pickCallFc st0 fc rfc
       case classifyKnownFn fullN of
         Just (FnControl ctrl) => case (ctrl, args) of
-          (CtrlPrimUnwrap, [_, fnTm])   => lowerExecMode m cb callFc trusted lenv fnTm innerTy b0
-          (CtrlIOLift, as@(_ :: _))      => case reverse as of (fnTm :: _) => lowerExecMode m cb callFc trusted lenv fnTm innerTy b0; [] => fallback
-          (CtrlIOPure, [_, xTm])         => lowerExecPure m cb callFc trusted lenv xTm innerTy b0
+          (CtrlPrimUnwrap, [_, fnTm])   => lowerExecMode m cb callFc lenv fnTm innerTy b0
+          (CtrlIOLift, as@(_ :: _))      => case reverse as of (fnTm :: _) => lowerExecMode m cb callFc lenv fnTm innerTy b0; [] => fallback
+          (CtrlIOPure, [_, xTm])         => lowerExecPure m cb callFc lenv xTm innerTy b0
           (CtrlIOBind, [t0, t1, act, k]) => doBind callFc fullN [t0, t1] act k
           (CtrlIOSeq, [_, _, _, act, delayK]) =>
-            bindL (lowerExecMode ExecVal cb callFc False lenv act TUnit b0) $ \(_, b1) =>
-              lowerExecMode m cb callFc trusted lenv (unwrapLazy callFc delayK) innerTy b1
+            bindL (lowerExecMode ExecVal cb callFc lenv act TUnit b0) $ \(_, b1) =>
+              lowerExecMode m cb callFc lenv (unwrapLazy callFc delayK) innerTy b1
           (CtrlIOMap, [t0, t1, fTm, actTm]) =>
             runActWithArg callFc fullN [t0, t1, fTm] actTm $ \xUid, aTy, aClosed, b1 =>
               bindL (closMaskFor aTy aClosed) $ \aMask =>
                 let env' = LCons {x = MN (known Kx) 0} (VRuntime xUid aTy aMask) lenv
-                in lowerExecPure m cb callFc trusted env' (App callFc (weaken fTm) (Local callFc Nothing 0 First)) innerTy b1
+                in lowerExecPure m cb callFc env' (App callFc (weaken fTm) (Local callFc Nothing 0 First)) innerTy b1
           (CtrlIOIgnore, [mT, dT, aT, actTm]) =>
             runActWithArg callFc fullN [mT, dT, aT] actTm $ \_, _, _, b1 => ok (finishExec m (emitConst CUnit b1))
           (CtrlIfThenElse, [_, c, t, f]) => execIf callFc c t f
@@ -227,13 +227,13 @@ mutual
                                     in coerceUnionVal callFc rUid fnInfo.retTy innerTy b2
                          else fallback
               else if S (length args) == ar then
-                lowerExecPure m cb callFc trusted lenv (App callFc tm (PrimVal callFc WorldVal)) innerTy b0
+                lowerExecPure m cb callFc lenv (App callFc tm (PrimVal callFc WorldVal)) innerTy b0
               else if length args > ar then
                 let (callArgs, extraArgs) = splitAt ar args in
                 bindL (partitionCallArgs callFc ar gdef.type callArgs lenv) $ \(_, rtTerms, _) =>
                   if isNil rtTerms then
                     case !(tryUnfoldStaticApp callFc fullN callArgs lenv) of
-                      Just unfolded => lowerExecMode m cb callFc trusted lenv (foldl (\acc, a => App callFc acc a) (weakenClosed lenv unfolded) extraArgs) innerTy b0
+                      Just unfolded => lowerExecMode m cb callFc lenv (foldl (\acc, a => App callFc acc a) (weakenClosed lenv unfolded) extraArgs) innerTy b0
                       Nothing       => fallback
                   else fallback
               else fallback
@@ -251,18 +251,18 @@ mutual
       runActWithArg bfc fnN preArgs actTm k = do
         Just aClosed <- bindActArgTy fnN (length preArgs) preArgs lenv | Nothing => fallback
         bindL (lowerTypeTerm bfc aClosed) $ \aTy =>
-          bindL (lowerExecMode ExecVal cb bfc False lenv actTm aTy b0) $ \(xUid, b1) => k xUid aTy aClosed b1
+          bindL (lowerExecMode ExecVal cb bfc lenv actTm aTy b0) $ \(xUid, b1) => k xUid aTy aClosed b1
 
       doBind : FC -> Name -> List (Term vars) -> Term vars -> Term vars -> Core (Either FrontErr (ExecOut m))
       doBind bfc fnN tyArgs actTm kTm =
         runActWithArg bfc fnN tyArgs actTm $ \xUid, aTy, aClosed, b1 =>
           bindL (closMaskFor aTy aClosed) $ \aMask =>
             let env' = LCons {x = MN (known Kx) 0} (VRuntime xUid aTy aMask) lenv
-            in lowerExecMode m cb bfc trusted env' (App bfc (weaken kTm) (Local bfc Nothing 0 First)) innerTy b1
+            in lowerExecMode m cb bfc env' (App bfc (weaken kTm) (Local bfc Nothing 0 First)) innerTy b1
 
   public export
   lowerExecIO : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-  lowerExecIO cb fc lenv tm innerTy b0 = lowerExecMode ExecVal cb fc False lenv tm innerTy b0
+  lowerExecIO = lowerExecMode ExecVal
 
   lowerShortCircuitBool : LowerCallbacks -> FC -> Bool -> Term vars -> Term vars -> LocalEnv vars ->
                           LowerTarget -> FnBuilder -> LowerM RegionEnd
@@ -272,7 +272,7 @@ mutual
           (shortVal, b3)     = emitConst (CBool (not isAnd)) b2
           (shortArm, b4)     = finishSubRegion (terminateWith tgt shortVal b3)
           (_, _, b5)         = enterSubRegion RgnSwitchArm [] b4
-      in bindL (lowerTail cb fc False lenv (unwrapLazy fc rhsTm) tgt b5) $ \rhsEnd =>
+      in bindL (lowerTail cb fc lenv (unwrapLazy fc rhsTm) tgt b5) $ \rhsEnd =>
            let (rhsArm, b7) = finishSubRegion rhsEnd
                (tArm, fArm) = if isAnd then (rhsArm, shortArm) else (shortArm, rhsArm)
            in ok (InstSwitch [(1, tArm)] fArm, [lUid], b7)
@@ -282,40 +282,40 @@ mutual
   lowerIfThenElse cb fc condTm tTm fTm lenv tgt b0 =
     bindL (lowerExpr cb fc lenv condTm TBool b0) $ \(cUid, b1) =>
       let (_, _, b2) = enterSubRegion RgnSwitchArm [] b1 in
-      bindL (lowerTail cb fc False lenv (unwrapLazy fc tTm) tgt b2) $ \trueEnd =>
+      bindL (lowerTail cb fc lenv (unwrapLazy fc tTm) tgt b2) $ \trueEnd =>
         let (tArm, b4) = finishSubRegion trueEnd
             (_, _, b5) = enterSubRegion RgnSwitchArm [] b4
-        in bindL (lowerTail cb fc False lenv (unwrapLazy fc fTm) tgt b5) $ \falseEnd =>
+        in bindL (lowerTail cb fc lenv (unwrapLazy fc fTm) tgt b5) $ \falseEnd =>
              let (fArm, b7) = finishSubRegion falseEnd
              in ok (InstSwitch [(1, tArm)] fArm, [cUid], b7)
 
   public export
-  lowerTail : LowerCallbacks -> FC -> Bool -> LocalEnv vars -> Term vars -> LowerTarget ->
+  lowerTail : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> LowerTarget ->
               FnBuilder -> LowerM RegionEnd
-  lowerTail cb fc trusted lenv tm (TargetIOReturn innerTy) b0 =
-    lowerExecMode ExecTail cb fc trusted lenv tm innerTy b0
-  lowerTail cb fc trusted lenv (Bind _ _ (Let _ rig val ty) sc) tgt b0 =
+  lowerTail cb fc lenv tm (TargetIOReturn innerTy) b0 =
+    lowerExecMode ExecTail cb fc lenv tm innerTy b0
+  lowerTail cb fc lenv (Bind _ _ (Let _ rig val ty) sc) tgt b0 =
     bindL (bindLocalArg cb fc lenv rig val ty b0) $ \(lv, b1) =>
-      lowerTail cb fc trusted (LCons lv lenv) sc tgt b1
-  lowerTail cb fc trusted lenv (Bind _ _ (PLet _ rig val ty) sc) tgt b0 =
+      lowerTail cb fc (LCons lv lenv) sc tgt b1
+  lowerTail cb fc lenv (Bind _ _ (PLet _ rig val ty) sc) tgt b0 =
     bindL (bindLocalArg cb fc lenv rig val ty b0) $ \(lv, b1) =>
-      lowerTail cb fc trusted (LCons lv lenv) sc tgt b1
-  lowerTail _ fc _ _ (Erased _ Impossible) _ b0 = do
+      lowerTail cb fc (LCons lv lenv) sc tgt b1
+  lowerTail _ fc _ (Erased _ Impossible) _ b0 = do
     st <- get LSt
     ok (InstCrash CrashPremiseFalse (crashLoc st fc), [], b0)
-  lowerTail cb fc trusted lenv tm tgt b0 = case unwindApp tm of
+  lowerTail cb fc lenv tm tgt b0 = case unwindApp tm of
     (Bind _ _ (Lam _ rig _ domTy) sc, a :: as) =>
       let restTm = foldl (\acc, x => App fc acc x) sc (map weaken as) in
       bindL (bindLocalArg cb fc lenv rig a domTy b0) $ \(lv, b1) =>
-        lowerTail cb fc trusted (LCons lv lenv) restTm tgt b1
+        lowerTail cb fc (LCons lv lenv) restTm tgt b1
     (Local _ _ idx p, args) => case lookupLocal idx lenv p of
       VStaticCap capTm capVals =>
         peelCapLams lenv (weakenClosed lenv capTm) capVals args $ \extEnv, bodyTm, wArgs =>
-          lowerTail cb fc trusted extEnv (foldl (\acc, a => App fc acc a) bodyTm wArgs) tgt b0
+          lowerTail cb fc extEnv (foldl (\acc, a => App fc acc a) bodyTm wArgs) tgt b0
       _ => fallbackExpr
     (Ref _ (DataCon _ _) dn, [_, valTm, _]) => do
       fullD <- toFullNames dn
-      if classifyDataCon fullD == Just DCMkIORes then lowerTail cb fc trusted lenv valTm tgt b0 else fallbackExpr
+      if classifyDataCon fullD == Just DCMkIORes then lowerTail cb fc lenv valTm tgt b0 else fallbackExpr
     (Ref rfc Func fn, args) => do
       st0 <- get LSt; fullN <- toFullNames fn
       let callFc = pickCallFc st0 fc rfc
@@ -361,7 +361,7 @@ mutual
             bindL (partitionCallArgs callFc ar gdef.type callArgs lenv) $ \(_, rtTerms, _) =>
               if isNil rtTerms
                 then case !(tryUnfoldStaticApp callFc fullN callArgs lenv) of
-                       Just unfolded => lowerTail cb callFc trusted lenv (foldl (\acc, a => App callFc acc a) (weakenClosed lenv unfolded) extraArgs) tgt b0
+                       Just unfolded => lowerTail cb callFc lenv (foldl (\acc, a => App callFc acc a) (weakenClosed lenv unfolded) extraArgs) tgt b0
                        Nothing       => fallbackExpr
                 else fallbackExpr
           else case tgt of

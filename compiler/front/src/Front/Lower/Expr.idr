@@ -93,7 +93,7 @@ mutual
           (argUid :: capParamUids) =>
             bindL (closMaskFor argTy (substStaticEnv lenv domTm)) $ \aMask =>
               let innerEnv = LCons (VRuntime argUid argTy aMask) (remapCapsEnv caps capParamUids lenv) in
-              bindL (cb.cbLowerTail fc False innerEnv sc (TargetSubReturn retTy) b1) $ \term =>
+              bindL (cb.cbLowerTail fc innerEnv sc (TargetSubReturn retTy) b1) $ \term =>
                 let (_, b3) = finishSubRegion term in ok (emitLambdaStmt cid lamR capUids b3)
           [] => failE (refuse RefUnsupported fc "internal lambda parameter allocation failed" "report this issue")
 
@@ -110,7 +110,7 @@ mutual
       let (caps, capSpecs, capUids) = prepCaptures (nubNat (freeIndicesTerm 0 argTm)) lenv
           (memoR, capParamUids, b1) = enterSubRegion RgnMemo capSpecs b0
           innerEnv = remapCapsEnv caps capParamUids lenv
-      in bindL (cb.cbLowerTail fc False innerEnv argTm (TargetSubReturn resTy) b1) $ \term =>
+      in bindL (cb.cbLowerTail fc innerEnv argTm (TargetSubReturn resTy) b1) $ \term =>
            let (_, b3) = finishSubRegion term in ok (emitMemoDelayStmt resTy (isNil caps) memoR capUids b3)
 
   lowerApp : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> List (Term vars) -> Ty ->

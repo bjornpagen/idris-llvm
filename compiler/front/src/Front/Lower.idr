@@ -153,7 +153,7 @@ mutual
                       bodyTgt = if isIOFn then TargetIOReturn retTy else TargetReturn retTy
                   res <- bindL (bindPmArgs bodyFc pmArgs pClasses paramUids) $ \env =>
                     walkTree body (\leaf, tree =>
-                      lowerTree cbs bodyFc (isTrustedTotal gdef) leaf env tree bodyTgt b0)
+                      lowerTree cbs bodyFc leaf env tree bodyTgt b0)
                   st2 <- get LSt
                   put LSt ({ specStack := drop 1 st2.specStack, inUserCode := saved.sInUser
                            , inDecEqCore := saved.sDecEqC, userCallFc := saved.sCallFc, inCovering := saved.sCov
@@ -220,7 +220,7 @@ mutual
             (capVals, ba1) = projCaps pUid m.pmCtorId 0 m.pmCapTys ba0 in
         peelCapLams LNil m.pmCapTm capVals [] $ \capEnv, bodyTm, _ =>
           feedPolyArgs m.pmFc capEnv bodyTm site.paArgSpecs rtUids [] $ \armEnv, armBody, argTms =>
-            bindL (lowerTail cbs m.pmFc False armEnv (foldl (\f, a => App m.pmFc f a) armBody argTms)
+            bindL (lowerTail cbs m.pmFc armEnv (foldl (\f, a => App m.pmFc f a) armBody argTms)
                              (TargetReturn site.paRetTy) ba1) $ \term =>
               let (armR, ba3) = finishSubRegion term in
               bindL (buildArms pUid rtUids ms ba3) $ \(rest, bFin) => ok ((cast m.pmCtorId, armR) :: rest, bFin)

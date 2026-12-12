@@ -12,8 +12,6 @@ import Core.Name.Ident
 import Core.Name.Namespace
 import Core.Termination
 import Core.TT
-import Core.TT.Primitive
-import Core.TT.Term
 import Data.List
 import Data.Maybe
 import Data.SortedMap
@@ -134,8 +132,8 @@ isProofTermTrusted : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} 
 isProofTermTrusted (Erased _ (Dotted tm)) = isProofTermTrusted tm
 isProofTermTrusted (Erased _ _) = pure False
 isProofTermTrusted tm =
-  if isNil (keys (getMetas tm)) then checkAll (keys (getRefs (NS builtinNS (knownUN Kassert_total)) tm))
-  else pure False
+  let refs = getRefs (NS builtinNS (knownUN Kassert_total)) tm in
+  if any id (values refs) || not (isNil (keys (getMetas tm))) then pure False else checkAll (keys refs)
   where
     markUntrusted : String -> Core Bool
     markUntrusted k = get LSt >>= \st => put LSt ({ trustedMap $= insert k False } st) >> pure False

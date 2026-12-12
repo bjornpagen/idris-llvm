@@ -149,7 +149,7 @@ record LowerCallbacks where
   cbEnsureFnIO  : FC -> Name -> List StaticArg -> LowerM FnInfo
   cbLowerExpr   : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
                   FnBuilder -> LowerM (UOpId, FnBuilder)
-  cbLowerTail   : {0 vars : Scope} -> FC -> Bool -> LocalEnv vars -> Term vars ->
+  cbLowerTail   : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
                   LowerTarget -> FnBuilder -> LowerM RegionEnd
   cbLowerExecIO : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
                   FnBuilder -> LowerM (UOpId, FnBuilder)
