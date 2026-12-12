@@ -1,0 +1,19 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package metal-contractions
+
+version = 0.1.0
+authors = "Bjorn Pagen"
+license = "0BSD"
+brief = "Verified 45-op UOp contraction workload emitter for Apple Metal"
+
+sourcedir = "build/src"
+builddir = "build/ttc"
+outputdir = "build/exec"
+depends = base, idris-linear, idris-array
+main = EmitContractions
+executable = EmitContractions
+opts = "--total"
+
+modules
+  = EmitContractions

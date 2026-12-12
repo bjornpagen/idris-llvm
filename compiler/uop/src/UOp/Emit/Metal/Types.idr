@@ -154,43 +154,23 @@ Eq TileRasterOrder where
   RasterSerpentineM a == RasterSerpentineM b = a == b
   _                   == _                   = False
 
-||| Closed staging strategy for MSL 3.2 `simdgroup_matrix` GEMM emission.
-||| - `StageThreadgroup`: 2-stage ping-pong threadgroup SRAM with alignment-
-|||   preserving CuTe XOR swizzle (`Swizzle<3,4,3>` / `Swizzle<2,4,3>`).
-||| - `StageDirectRegister`: zero-SRAM, zero-barrier register-first WMMA loading
-|||   `vec2` fragments directly via the machine-proved `metalFragA` 8x8 lane
-|||   bijection (`UOp.Proof.TensorCore`), unlocking 3-4 TGs/core (768-1024
-|||   threads/core) on Apple Silicon unified memory while keeping the
-|||   CuTe-swizzled threadgroup path selectable via `-DIDR_DIRECT=0`.
-public export
-data SimdgroupStaging
-  = StageThreadgroup
-  | StageDirectRegister
-
-public export
-Eq SimdgroupStaging where
-  StageThreadgroup    == StageThreadgroup    = True
-  StageDirectRegister == StageDirectRegister = True
-  _                   == _                   = False
-
 ||| Closed MMA lowering plan pairing each backend mode strictly with the
-||| parameters meaningful to it, making `(Metal4CoopTensor, SimdgroupStaging)`
-||| unrepresentable by type.
+||| parameters meaningful to it.
 public export
 data MetalMmaPlan
-  = PlanSimdgroup SimdgroupStaging TileRasterOrder
+  = PlanSimdgroup TileRasterOrder
   | PlanMetal4Coop TileRasterOrder
 
 public export
 Eq MetalMmaPlan where
-  PlanSimdgroup s1 r1 == PlanSimdgroup s2 r2 = s1 == s2 && r1 == r2
-  PlanMetal4Coop r1   == PlanMetal4Coop r2   = r1 == r2
-  _                   == _                   = False
+  PlanSimdgroup r1  == PlanSimdgroup r2  = r1 == r2
+  PlanMetal4Coop r1 == PlanMetal4Coop r2 = r1 == r2
+  _                 == _                 = False
 
 public export
 mmaModeOf : MetalMmaPlan -> MetalMmaMode
-mmaModeOf (PlanSimdgroup _ _) = ModeSimdgroupMatrix
-mmaModeOf (PlanMetal4Coop _)  = ModeMetal4CoopTensor
+mmaModeOf (PlanSimdgroup _)  = ModeSimdgroupMatrix
+mmaModeOf (PlanMetal4Coop _) = ModeMetal4CoopTensor
 
 public export
 record MetalEmitConfig where
@@ -202,12 +182,12 @@ record MetalEmitConfig where
 public export
 defaultMetalM2Config : MetalEmitConfig
 defaultMetalM2Config =
-  MkMetalEmitConfig GpuMetalM2 (PlanSimdgroup StageDirectRegister RasterLinear) False
+  MkMetalEmitConfig GpuMetalM2 (PlanSimdgroup RasterLinear) False
 
 public export
 defaultMetalM6Config : MetalEmitConfig
 defaultMetalM6Config =
-  MkMetalEmitConfig GpuMetalM6 (PlanSimdgroup StageDirectRegister (RasterSerpentineM 31)) True
+  MkMetalEmitConfig GpuMetalM6 (PlanSimdgroup (RasterSerpentineM 31)) True
 
 public export
 metal4CoopTensorConfig : MetalEmitConfig
@@ -249,9 +229,10 @@ bindVar u nm st =
   , emitted := SS.insert u st.emitted } st
 
 public export
-unmarkEmitted : List UOpId -> MetalState -> MetalState
-unmarkEmitted us st =
-  { emitted := foldl (\s, u => SS.delete u s) st.emitted us } st
+paramAt : GpuKernelSpec -> Nat -> Either String GpuKernelParam
+paramAt spec idx = case listNth idx spec.params of
+  Just param => Right param
+  Nothing    => Left ("missing parameter " ++ show idx ++ " in Metal kernel " ++ spec.name)
 
 public export
 nameOf : MetalState -> UOpId -> String
