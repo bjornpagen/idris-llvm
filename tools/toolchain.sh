@@ -105,9 +105,6 @@ checkout_prefix=$root/build/idris2
 # Where the pinned Idris installs the packages this checkout builds for it
 # (checker, uop, libs/).
 host_prefix=$root/build/idris2-host
-# Prefix stamps checked by tools/verify-pins.sh.
-installed_stamp=.installed-
-prefix_stamp=.built
 # The stage-2 LLVM: clang, lld, opt, llc, llvm-nm, FileCheck, not, count,
 # with the runtimes beside them, their configuration file and the CMake
 # toolchain file every preset reads. One prefix on every host (tools/bootstrap.sh).

@@ -26,8 +26,7 @@
 # built them builds with now: those of upstream/*/<project>.patch that
 # write what it reads (tools/patches.sh).
 #   built       the tools `make build` makes exist
-#   prefix      the frontend's prefix is built: the pinned Idris source's
-#               packages and those of libs/, each by the frontend (make build)
+#   prefix      the package manifests installed by make front
 #   test-tools  the pinned LLVM has FileCheck, not and count
 #
 #     tools/verify-pins.sh lock TOOL KEY    prints a string of the lock
@@ -197,15 +196,7 @@ check() {
       [ -x "$dev_prefix/runtime/idris-llvm-jobs" ] || fail "idris-llvm-jobs is missing or not executable; run: make runtime"
       ;;
     prefix)
-      # The pinned Idris source's packages, and each package of libs/ (a
-      # directory holding its package file), as the build graph leaves them.
-      [ -f "$checkout_prefix/$prefix_stamp" ] ||
-        fail "the frontend's prefix is not built; run: make build"
-      for package in "$root"/libs/*/*.ipkg; do
-        package=${package##*/}
-        [ -f "$checkout_prefix/$installed_stamp${package%.ipkg}" ] ||
-          fail "${package%.ipkg} is not installed into the frontend's prefix; run: make build"
-      done
+      make -s -C "$root" "STOCK=$idris_prefix" verify-prefix || exit 1
       ;;
     test-tools)
       for tool in FileCheck not count; do

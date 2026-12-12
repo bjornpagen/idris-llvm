@@ -1,0 +1,25 @@
+-- SPDX-License-Identifier: BSD-3-Clause
+-- Copyright (c) 2026 Bjorn Pagen
+package idris-json
+version = 0.1.0
+
+brief = "JSON values, bounded tokens, parsing and rendering"
+authors = "idris-llvm"
+license = "BSD-3-Clause"
+depends = base
+opts = "--total"
+
+modules = Text.Bounded,
+          Text.Token,
+          Text.Quantity,
+          Text.Lexer.Core,
+          Text.Lexer,
+          Language.JSON.Data,
+          Language.JSON.String.Tokens,
+          Language.JSON.String.Lexer,
+          Language.JSON.String.Parser,
+          Language.JSON.String,
+          Language.JSON.Tokens,
+          Language.JSON.Lexer,
+          Language.JSON.Parser,
+          Language.JSON

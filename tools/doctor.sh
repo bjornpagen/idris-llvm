@@ -68,10 +68,10 @@ if [ -f "$idris_prefix/provenance.json" ]; then
 else
   echo "Local Idris/API: not built"
 fi
-for name in cmake ninja chez llvm sysroot; do
+for name in cmake ninja chez llvm sysroot simdjson; do
   if "$pins" "$name" 2> /dev/null; then
     case $name in
-      llvm) echo "Pinned llvm: $llvm_version (clang, lld, AArch64+X86+NVPTX; ${llvm_prefix#"$root"/})" ;;
+      llvm) echo "Pinned llvm: $llvm_version (clang, lld, $llvm_targets; ${llvm_prefix#"$root"/})" ;;
       sysroot) echo "Pinned sysroot: the target's C library, the LLVM runtimes, GMP $(lock_field gmp version), snmalloc $(lock_field snmalloc version), simdutf $(lock_field simdutf version)" ;;
       *) echo "Pinned $name: $(lock_field "$name" version)" ;;
     esac
