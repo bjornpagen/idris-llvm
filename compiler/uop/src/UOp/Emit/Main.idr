@@ -177,13 +177,7 @@ runQuery QueryLinkFlags tid = do
 
 verifyInputMod : Phase -> Input -> Either VerifyError ()
 verifyInputMod ph (Single fg) = ignore $ verifyFn ph emptyTypeEnv [graphSignature fg] fg
-verifyInputMod ph (Whole m) = go (moduleVerifyIndex m.sums m.fns) m.fns
-  where
-    go : VerifyIndex -> List FnGraph -> Either VerifyError ()
-    go _ [] = Right ()
-    go ix (fg :: rest) = case verifyFnWith ph ix fg of
-      Left err => Left (ErrInFunction fg.fnName err)
-      Right _  => go ix rest
+verifyInputMod ph (Whole m) = ignore (checkLinked ph m.sums m.fns)
 
 trimTrailingSlashes : String -> String
 trimTrailingSlashes s =

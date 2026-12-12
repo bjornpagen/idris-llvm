@@ -36,18 +36,11 @@ import public UOp.Pass.FrameCycles
 
 %default total
 
-||| Every member of the module was checked using the same linked index.
-||| Both the spine and the individual certificates erase after elaboration.
-data AllVerifiedAt : (0 ph : Phase) -> (0 ix : VerifyIndex) -> (0 fns : List FnGraph) -> Type where
-  AVNil  : AllVerifiedAt ph ix []
-  AVCons : (0 ok : CheckedFn ph ix fg) -> (0 rest : AllVerifiedAt ph ix gs) ->
-           AllVerifiedAt ph ix (fg :: gs)
-
+||| The graph list, sum definitions and linked verifier index are fixed
+||| together. Only the module survives at runtime.
 export
 data VerifiedModule : (0 ph : Phase) -> Type where
-  MkVerifiedModule : (m : UIRModule) ->
-                     (0 ok : AllVerifiedAt ph (moduleVerifyIndex m.sums m.fns) m.fns) ->
-                     VerifiedModule ph
+  MkVerifiedModule : (m : UIRModule) -> (0 ok : LinkedProof ph m.sums m.fns) -> VerifiedModule ph
 
 export
 (.mod) : VerifiedModule ph -> UIRModule
@@ -56,17 +49,8 @@ export
 export
 verifyModule : (ph : Phase) -> (m : UIRModule) -> Either VerifyError (VerifiedModule ph)
 verifyModule ph m = do
-  ok <- go (moduleVerifyIndex m.sums m.fns) m.fns
+  ok <- checkLinked ph m.sums m.fns
   Right (MkVerifiedModule m ok)
-  where
-    go : (ix : VerifyIndex) -> (fns : List FnGraph) ->
-         Either VerifyError (AllVerifiedAt ph ix fns)
-    go _ [] = Right AVNil
-    go ix (fg :: rest) = do
-      Right here <- pure (checkFnAt ph ix fg)
-        | Left err => Left (ErrInFunction fg.fnName err)
-      there <- go ix rest
-      Right (AVCons here there)
 
 verifyOwnership : (Ty -> Bool) -> Phase -> UIRModule -> Either OwnershipError ()
 verifyOwnership managed ph m =

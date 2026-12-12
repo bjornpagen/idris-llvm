@@ -529,9 +529,15 @@ mkZeroConst _          = SimpNone
 ||| source has the exact result type, including signedness.
 public export
 integerRoundTrip : CastOp -> Ty -> UOpNode -> Maybe UOpId
-integerRoundTrip CastTrunc (TInt _ _) (MkUOpNode _ 0 (TInt _ _) _ [x] (InstCast op)) =
-  if op == CastSExt || op == CastZExt then Just x else Nothing
-integerRoundTrip CastNumNarrow (TInt _ _) (MkUOpNode _ 0 TBig _ [x] (InstCast CastNumWiden)) = Just x
+integerRoundTrip CastTrunc (TInt _ _) inner =
+  case (inner.flags, inner.ty, inner.instr, inner.src) of
+    (0, TInt _ _, InstCast CastSExt, [x]) => Just x
+    (0, TInt _ _, InstCast CastZExt, [x]) => Just x
+    _                                     => Nothing
+integerRoundTrip CastNumNarrow (TInt _ _) inner =
+  case (inner.flags, inner.ty, inner.instr, inner.src) of
+    (0, TBig, InstCast CastNumWiden, [x]) => Just x
+    _                                     => Nothing
 integerRoundTrip _ _ _ = Nothing
 
 ||| Pure algebraic simplification over a single already-operand-resolved node,

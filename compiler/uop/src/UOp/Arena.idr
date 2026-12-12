@@ -1071,6 +1071,8 @@ dominates rgns anc cur = go rgns cur
 public export
 data VerifyError
   = ErrInFunction String VerifyError
+  | ErrDuplicateFunction String
+  | ErrDuplicateSum Nat
   | ErrMissingRegion RegionId
   | ErrMissingNode UOpId
   | ErrDuplicateNodeId UOpId
@@ -1100,6 +1102,8 @@ data VerifyError
 public export
 Eq VerifyError where
   ErrInFunction f a == ErrInFunction g b = f == g && a == b
+  ErrDuplicateFunction f == ErrDuplicateFunction g = f == g
+  ErrDuplicateSum a == ErrDuplicateSum b = a == b
   ErrMissingRegion a == ErrMissingRegion b = a == b
   ErrMissingNode a == ErrMissingNode b = a == b
   ErrDuplicateNodeId a == ErrDuplicateNodeId b = a == b
@@ -1130,6 +1134,8 @@ Eq VerifyError where
 public export
 Show VerifyError where
   show (ErrInFunction fn err) = "@" ++ fn ++ ": " ++ show err
+  show (ErrDuplicateFunction fn) = "duplicate function name @" ++ fn ++ " in UIRModule"
+  show (ErrDuplicateSum sid) = "duplicate sumId #" ++ show sid ++ " in UIRModule"
   show (ErrMissingRegion r) = "missing region r" ++ show r
   show (ErrMissingNode u) = "missing node v" ++ show u
   show (ErrDuplicateNodeId u) = "duplicate node id v" ++ show u
@@ -1296,10 +1302,26 @@ public export
 indexSums : List (Nat, List (List Ty)) -> SM.SortedMap Nat (List (List Ty))
 indexSums = foldl (\m, (sid, cs) => SM.insert sid cs m) SM.empty . reverse
 
-public export
-moduleVerifyIndex : List (Nat, List (List Ty)) -> List FnGraph -> VerifyIndex
-moduleVerifyIndex sums fns =
-  MkVerifyIndex (Linked (indexSignatures (map graphSignature fns))) (indexSums sums)
+||| A linked signature table is unambiguous before any call can consult it.
+moduleVerifyIndex : List (Nat, List (List Ty)) -> List FnGraph -> Either VerifyError VerifyIndex
+moduleVerifyIndex sums fns = do
+  fields <- buildSums SM.empty sums
+  sigs <- buildSigs SM.empty fns
+  Right (MkVerifyIndex (Linked sigs) fields)
+  where
+    buildSums : SM.SortedMap Nat (List (List Ty)) -> List (Nat, List (List Ty)) ->
+                Either VerifyError (SM.SortedMap Nat (List (List Ty)))
+    buildSums acc [] = Right acc
+    buildSums acc ((sid, cs) :: rest) = case SM.lookup sid acc of
+      Just _  => Left (ErrDuplicateSum sid)
+      Nothing => buildSums (SM.insert sid cs acc) rest
+
+    buildSigs : SM.SortedMap String FnSig -> List FnGraph ->
+                Either VerifyError (SM.SortedMap String FnSig)
+    buildSigs acc [] = Right acc
+    buildSigs acc (fg :: rest) = case SM.lookup fg.fnName acc of
+      Just _  => Left (ErrDuplicateFunction fg.fnName)
+      Nothing => buildSigs (SM.insert fg.fnName (graphSignature fg) acc) rest
 
 ctorFieldsAt : VerifyIndex -> Nat -> Nat -> Maybe (List Ty)
 ctorFieldsAt ix sid cid = SM.lookup sid ix.sumFields >>= listNth cid
@@ -1542,10 +1564,10 @@ record VerifiedFn where
   0 checked     : CheckedFn verifiedPhase index graph
 
 ||| Complete independent structural + type verifier for flat arena graphs.
-export
 checkFnAt : (ph : Phase) -> (ix : VerifyIndex) -> (fg : FnGraph) ->
-            Either VerifyError (CheckedFn ph ix fg)
-checkFnAt ph ix fg = do
+            SM.SortedMap Nat ClosFamState ->
+            Either VerifyError (CheckedFn ph ix fg, SM.SortedMap Nat ClosFamState)
+checkFnAt ph ix fg families = do
   -- 1. Parse flat arenas into O(log N) maps once while checking unique IDs
   rgnMap  <- buildRgnMap fg.regions SM.empty
   -- Root region must exist with parent = Nothing and kind = RgnFnBody
@@ -1569,8 +1591,8 @@ checkFnAt ph ix fg = do
   -- 6. Check every region (params, stmts causal order, terminator, jumps)
   checkAll (checkRegion nodeMap rgnMap rgnCount) fg.regions
   -- 7. Check closure-family signature & mode consistency across all OpLambda & OpApply nodes
-  _ <- checkFnClosuresWith ix.callees fg nodeMap rgnMap rgnCount SM.empty
-  Right Checked
+  next <- checkFnClosuresWith ix.callees fg nodeMap rgnMap rgnCount families
+  Right (Checked, next)
   where
     mutual
       checkPureAcyclic : SM.SortedMap UOpId UOpNode -> Nat ->
@@ -1625,9 +1647,8 @@ checkFnAt ph ix fg = do
       Right (nd.ty :: rest)
 
     checkNodeTypes : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
-                     Nat -> UOpNode -> Either VerifyError ()
-    checkNodeTypes nodeMap rgnMap rgnCount nd = do
-      tys <- srcTys nodeMap nd.src
+                     Nat -> UOpNode -> List Ty -> Either VerifyError ()
+    checkNodeTypes nodeMap rgnMap rgnCount nd tys =
       case nd.instr of
         InstConst c =>
           if isNil tys && nd.ty == constTy c then Right ()
@@ -1880,17 +1901,18 @@ checkFnAt ph ix fg = do
       homeRn <- case SM.lookup nd.home rgnMap of
                   Nothing => Left (ErrMissingRegion nd.home)
                   Just rn => Right rn
-      checkAll (\s => case SM.lookup s nodeMap of
-                        Nothing => Left (ErrMissingNode s)
-                        Just sn => do
-                          if isIsolatedKind homeRn.kind && sn.home /= nd.home
-                            then Left (ErrIsolationBreach nd.home s)
-                            else Right ()
-                          if dominatesMap rgnMap rgnCount sn.home nd.home
-                            then Right ()
-                            else Left (ErrOperandNotDominating s sn.home nd.home))
-               nd.src
-      checkNodeTypes nodeMap rgnMap rgnCount nd
+      tys <- operands (isIsolatedKind homeRn.kind) nd.src
+      checkNodeTypes nodeMap rgnMap rgnCount nd tys
+      where
+        operands : Bool -> List UOpId -> Either VerifyError (List Ty)
+        operands _ [] = Right []
+        operands isolated (s :: rest) = do
+          Just sn <- pure (SM.lookup s nodeMap) | Nothing => Left (ErrMissingNode s)
+          if isolated && sn.home /= nd.home
+            then Left (ErrIsolationBreach nd.home s)
+            else if dominatesMap rgnMap rgnCount sn.home nd.home
+              then map (sn.ty ::) (operands isolated rest)
+              else Left (ErrOperandNotDominating s sn.home nd.home)
 
     checkJump : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
                 Nat -> RegionId -> List UOpId -> RegionId -> Either VerifyError ()
@@ -1942,7 +1964,7 @@ checkFnAt ph ix fg = do
     checkRegion : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
                   Nat -> RegionNode -> Either VerifyError ()
     checkRegion nodeMap rgnMap rgnCount rn = do
-      checkParams 0 rn.params
+      checkParams 0 rn.params (if rn.rgnId == fg.root then fg.params else [])
       let stmtPos = buildPosMap 0 rn.stmts SM.empty
       checkCausalStmts nodeMap rn.rgnId stmtPos 0 rn.stmts
       case SM.lookup rn.term nodeMap of
@@ -1963,21 +1985,70 @@ checkFnAt ph ix fg = do
               _ => Right ()
             else Right ()
       where
-        checkParams : Nat -> List UOpId -> Either VerifyError ()
-        checkParams _ [] = Right ()
-        checkParams idx (p :: ps) =
-          case SM.lookup p nodeMap of
-            Nothing => Left (ErrMissingNode p)
-            Just pn =>
-              if pn.op == OpParam && pn.home == rn.rgnId &&
-                 (case pn.arg of ArgParamSlot i _ => i == idx; _ => False)
-                then checkParams (S idx) ps
-                else Left (ErrParamWrongOwner p pn.home rn.rgnId)
+        -- Calls use the signature. Ownership and code generation use the
+        -- listed root parameters. Detached dead nodes are not parameters.
+        checkParams : Nat -> List UOpId -> List (Ty, OwnershipMode) -> Either VerifyError ()
+        checkParams _ [] [] = Right ()
+        checkParams idx [] (_ :: _) =
+          Left (ErrTypeMismatch rn.term ("missing root parameter #" ++ show idx))
+        checkParams idx (p :: ps) sig = do
+          Just pn <- pure (SM.lookup p nodeMap) | Nothing => Left (ErrMissingNode p)
+          let bad = ErrParamWrongOwner p pn.home rn.rgnId
+          InstParam slot mode <- pure pn.instr | _ => Left bad
+          if pn.home /= rn.rgnId || slot /= idx then Left bad else case sig of
+            [] => if rn.rgnId == fg.root
+                    then Left (ErrTypeMismatch p ("extra root parameter #" ++ show idx))
+                    else checkParams (S idx) ps []
+            (t, m) :: rest =>
+              if pn.ty == t && mode == m then checkParams (S idx) ps rest
+              else Left (ErrTypeMismatch p ("root parameter #" ++ show idx ++ " expected "
+                         ++ show (t, m) ++ ", got " ++ show (pn.ty, mode)))
+
+||| A linked check uses one table for all calls and threads one closure
+||| contract per family across the module. Node and region maps stay local.
+data AllVerifiedAt : (0 ph : Phase) -> (0 ix : VerifyIndex) -> (0 fns : List FnGraph) -> Type where
+  AVNil  : AllVerifiedAt ph ix []
+  AVCons : (0 ok : CheckedFn ph ix fg) -> (0 rest : AllVerifiedAt ph ix gs) ->
+           AllVerifiedAt ph ix (fg :: gs)
+
+export
+data LinkedProof : (0 ph : Phase) -> (0 sums : List (Nat, List (List Ty))) ->
+                   (0 fns : List FnGraph) -> Type where
+  MkLinkedProof : (0 ix : VerifyIndex) -> (0 indexed : moduleVerifyIndex sums fns = Right ix) ->
+                  (0 checks : AllVerifiedAt ph ix fns) -> LinkedProof ph sums fns
+
+checkFunctions : (ph : Phase) -> (ix : VerifyIndex) -> SM.SortedMap Nat ClosFamState ->
+                 (fns : List FnGraph) -> Either VerifyError (AllVerifiedAt ph ix fns)
+checkFunctions _ _ _ [] = Right AVNil
+checkFunctions ph ix families (fg :: rest) = do
+  Right (here, next) <- pure (checkFnAt ph ix fg families)
+    | Left err => Left (ErrInFunction fg.fnName err)
+  there <- checkFunctions ph ix next rest
+  Right (AVCons here there)
+
+export
+checkLinked : (ph : Phase) -> (sums : List (Nat, List (List Ty))) -> (fns : List FnGraph) ->
+              Either VerifyError (LinkedProof ph sums fns)
+checkLinked ph sums fns with (moduleVerifyIndex sums fns) proof eq
+  _ | Left err = Left err
+  _ | Right ix = do
+    checks <- checkFunctions ph ix SM.empty fns
+    Right (MkLinkedProof ix eq checks)
+
+||| Only wire clients requesting individual wrappers pay for the list.
+export
+verifiedGraphs : (ph : Phase) -> (fns : List FnGraph) ->
+                 (0 ok : LinkedProof ph sums fns) -> List VerifiedFn
+verifiedGraphs ph fns (MkLinkedProof ix _ checks) = collect fns checks
+  where
+    collect : (gs : List FnGraph) -> (0 proofs : AllVerifiedAt ph ix gs) -> List VerifiedFn
+    collect [] AVNil = []
+    collect (g :: gs) (AVCons cert rest) = MkVerifiedFn ph g ix cert :: collect gs rest
 
 export
 verifyFnWith : Phase -> VerifyIndex -> FnGraph -> Either VerifyError VerifiedFn
 verifyFnWith ph ix fg = do
-  ok <- checkFnAt ph ix fg
+  (ok, _) <- checkFnAt ph ix fg SM.empty
   Right (MkVerifiedFn ph fg ix ok)
 
 public export

@@ -11,7 +11,6 @@ import Data.Bits
 import Data.DPair
 import Data.List
 import Data.Nat
-import Data.SortedSet as SS
 import Data.String
 import UOp.Arena
 import UOp.Bits
@@ -788,35 +787,8 @@ verifyModuleClosures m = verifyFnClosures m.fns
 
 public export
 decodeVerifiedModule : Phase -> List Bits8 -> Either String (UIRModule, List VerifiedFn)
-decodeVerifiedModule ph bs =
-  bindE (decodeModule bs) $ \m =>
-  bindE (checkUniqueSums SS.empty m.sums) $ \_ =>
-  bindE (checkUniqueFnNames SS.empty m.fns) $ \_ =>
-  let ix = moduleVerifyIndex m.sums m.fns
-  in bindE (verifyAll ix m.fns) $ \vfns =>
-     case verifyModuleClosures m of
-       Left err => Left (show err)
-       Right () => Right (m, vfns)
-  where
-    checkUniqueSums : SS.SortedSet Nat -> List (Nat, List (List Ty)) -> Either String ()
-    checkUniqueSums _ [] = Right ()
-    checkUniqueSums seen ((sid, _) :: rest) =
-      if SS.contains sid seen
-        then Left ("duplicate sumId #" ++ show sid ++ " in UIRModule")
-        else checkUniqueSums (SS.insert sid seen) rest
-
-    checkUniqueFnNames : SS.SortedSet String -> List FnGraph -> Either String ()
-    checkUniqueFnNames _ [] = Right ()
-    checkUniqueFnNames seen (f :: rest) =
-      if SS.contains f.fnName seen
-        then Left ("duplicate function name @" ++ f.fnName ++ " in UIRModule")
-        else checkUniqueFnNames (SS.insert f.fnName seen) rest
-
-    verifyAll : VerifyIndex -> List FnGraph -> Either String (List VerifiedFn)
-    verifyAll _  []        = Right []
-    verifyAll ix (f :: fs) =
-      case verifyFnWith ph ix f of
-        Left err => Left (show (ErrInFunction f.fnName err))
-        Right vf =>
-          bindE (verifyAll ix fs) $ \rest =>
-          Right (vf :: rest)
+decodeVerifiedModule ph bs = do
+  m <- decodeModule bs
+  case checkLinked ph m.sums m.fns of
+    Left err => Left (show err)
+    Right ok => Right (m, verifiedGraphs ph m.fns ok)

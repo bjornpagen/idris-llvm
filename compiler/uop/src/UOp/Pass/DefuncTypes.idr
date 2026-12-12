@@ -47,18 +47,6 @@ public export
 moduleFnSigs : UIRModule -> List FnSig
 moduleFnSigs m = map graphSignature m.fns
 
-||| Independently verify every function in a `UIRModule` at pipeline phase `ph`.
-public export
-verifyModule : Phase -> UIRModule -> Either (String, VerifyError) ()
-verifyModule ph m = go (moduleVerifyIndex m.sums m.fns) m.fns
-  where
-    go : VerifyIndex -> List FnGraph -> Either (String, VerifyError) ()
-    go _ [] = Right ()
-    go ix (fg :: rest) =
-      case verifyFnWith ph ix fg of
-        Left err => Left (fg.fnName, err)
-        Right _  => go ix rest
-
 -- Closure type predicates, total rewriting, and machine-checked elimination proof
 
 mutual
