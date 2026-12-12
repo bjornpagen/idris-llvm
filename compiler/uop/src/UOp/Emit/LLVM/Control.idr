@@ -575,19 +575,15 @@ mutual
         let onUniq : ST s ()
             onUniq = do
               forEachST (ctorFields cl) (\slot =>
-                whenST (isManagedTy slot.ty) $ do
+                whenST (managedSlot slot) $ do
                   cnt <- lookupNatMapOr dupCnt slot.logicalIdx 0
                   ifST (cnt > 1)
                     (do mrv <- lookupNatMap repVal slot.logicalIdx
                         whenJustST mrv (\rv => repeatDup ctx (minus cnt 1) rv slot.ty))
                     (whenST (cnt == 0) $ do
-                      skipUnboxed <- case slot.ty of
-                        TSum sId => do mfsi <- lookupSum ctx.mod sId; pure (maybe False (\fsi => fsi.maxCellBytes == 0) mfsi)
-                        _        => pure False
-                      unlessST skipUnboxed $ do
-                        fv <- loadDecorated ctx (llvmTy ctx.mod.layouts slot.ty) slot.ty xVal slot.byteOffset
-                                (max (alignBytes slot.align) 1) False True
-                        emitDropOfTy ctx fv slot.ty DropFull))
+                      fv <- loadDecorated ctx (llvmTy ctx.mod.layouts slot.ty) slot.ty xVal slot.byteOffset
+                              (max (alignBytes slot.align) 1) False True
+                      emitDropOfTy ctx fv slot.ty DropFull))
               unlessST isReset (emitFreeSized ctx xVal (ctorTotalBytes cl))
             onShared : ST s ()
             onShared = do

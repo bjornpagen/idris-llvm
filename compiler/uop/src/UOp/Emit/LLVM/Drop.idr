@@ -375,13 +375,11 @@ ensureSumSccStepHelper mod sid = do
                 emitMustTailIndirectVoid ctx fp [cell, pushed]
           emitSumCtorFieldSwitch ctx curCell si "c" defBB (\cl => do
             sccRef <- newSTRef (the (List (FieldSlot, LlvmVal)) [])
-            forEachST (ctorFields cl) (\slot =>
-              whenST (isManagedTy slot.ty) $ do
-                fv <- loadDecorated ctx (llvmTy mod.layouts slot.ty) slot.ty curCell slot.byteOffset (max (alignBytes slot.align) 1) False True
-                inScc <- isSccFST slot.ty
-                ifST inScc
-                  (modifySTRef sccRef ((slot, fv) ::))
-                  (emitDropOfTy ctx fv slot.ty DropFull))
+            forEachManagedField ctx curCell cl (\slot, fv => do
+              inScc <- isSccFST slot.ty
+              ifST inScc
+                (modifySTRef sccRef ((slot, fv) ::))
+                (emitDropOfTy ctx fv slot.ty DropFull))
             sccRev <- readSTRef sccRef
             case reverse sccRev of
               [] => do
@@ -466,12 +464,10 @@ ensureSumReleaseHelper mod si = do
                 setInsertPoint ctx defBB; freeTokCall ctx curV; branchDone (map Builtin.snd mWl); setInsertPoint ctx loopBB
                 emitSumCtorFieldSwitch ctx curV info "rel.c" defBB (\cl => do
                   selfRef <- newSTRef (the (List LlvmVal) [])
-                  forEachST (ctorFields cl) (\slot =>
-                    whenST (isManagedTy slot.ty) $ do
-                      fv <- loadDecorated ctx (llvmTy ctx.mod.layouts slot.ty) slot.ty curV slot.byteOffset (max (alignBytes slot.align) 1) False True
-                      ifST (slot.ty == TSum info.sumId)
-                        (modifySTRef selfRef (fv ::))
-                        (emitDropOfTy ctx fv slot.ty DropFull))
+                  forEachManagedField ctx curV cl (\slot, fv =>
+                    ifST (slot.ty == TSum info.sumId)
+                      (modifySTRef selfRef (fv ::))
+                      (emitDropOfTy ctx fv slot.ty DropFull))
                   selfRev <- readSTRef selfRef
                   (nextCur, wlOut) <- foldSelf ctx info (reverse selfRev) nullPtr (fromMaybe nullPtr (map Builtin.snd mWl)) 0
                   emitFreeSized ctx curV (ctorTotalBytes cl)
