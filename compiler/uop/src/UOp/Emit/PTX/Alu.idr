@@ -477,6 +477,30 @@ emitAluP ig nd st0 =
           emitAluScalarP ig aop nd resSc srcNodes srcRegs st0
     _ => Left "malformed Alu payload in PTX"
 
+-- A nearest-even conversion to f32 can invent a tie at a BF16 midpoint.
+-- Truncate toward zero and set the low bit on an inexact round trip.
+-- The final BF16 conversion then sees the original side of every midpoint.
+wideToBF16 : PtxScalarTy -> String -> String -> PtxState -> PtxState
+wideToBF16 src dst value st =
+  let ty = ptxScalarArithTy src
+      back = case src of PSInt _ _ => "cvt.rzi"; _ => "cvt"
+      (wide, s1) = allocS (ptxScalarRegClass src) st
+      (inexact, s2) = rP s1
+      (sticky, s3) = r32 s2
+  in canonFloatP PBF16 dst
+   $ op3 "or.b32" dst dst sticky
+   $ insn ("selp.u32 " ++ sticky ++ ", 1, 0, " ++ inexact ++ ";")
+   $ op3 ("setp.ne" ++ ty) inexact wide value
+   $ op2 (back ++ ty ++ ".f32") wide dst
+   $ op2 ("cvt.rz.f32" ++ ty) dst value s3
+
+integerToFloat : Width -> Signedness -> PtxFloatTy -> String -> String -> PtxState -> PtxState
+integerToFloat w sign ft dst value st =
+  if ft == PBF16 && widthBits w > 24
+    then wideToBF16 (PSInt w sign) dst value st
+    else let suffix = if ft == PF64 then ".f64" else ".f32" in
+         canonFloatP ft dst (op2 ("cvt.rn" ++ suffix ++ ptxIntSuffix w sign) dst value st)
+
 emitCastScalarP : CastOp -> PtxScalarTy -> PtxScalarTy -> String -> String -> PtxState -> Either String PtxState
 emitCastScalarP CastZExt (PSInt w1 _) (PSInt w2 _) dst s st1 =
   if not (widthBits w1 < widthBits w2) then Left "invalid CastZExt widths in PTX"
@@ -507,13 +531,9 @@ emitCastScalarP CastTrunc (PSInt w1 _) (PSInt w2 s2) dst s st1 =
          (_,   W8)  => Right (op2 (if s2 == Signed then "cvt.s32.s8"  else "cvt.u32.u8")  dst s st1)
          _          => Left "invalid CastTrunc widths in PTX"
 emitCastScalarP CastSIToFP (PSInt w Signed) (PSFloat ft) dst s st1 =
-  let dSfx = if ft == PF64 then ".f64" else ".f32"
-      sSfx = ptxIntSuffix w Signed
-  in Right (canonFloatP ft dst (op2 ("cvt.rn" ++ dSfx ++ sSfx) dst s st1))
+  Right (integerToFloat w Signed ft dst s st1)
 emitCastScalarP CastUIToFP (PSInt w Unsigned) (PSFloat ft) dst s st1 =
-  let dSfx = if ft == PF64 then ".f64" else ".f32"
-      sSfx = ptxIntSuffix w Unsigned
-  in Right (canonFloatP ft dst (op2 ("cvt.rn" ++ dSfx ++ sSfx) dst s st1))
+  Right (integerToFloat w Unsigned ft dst s st1)
 emitCastScalarP CastFPToSI (PSFloat ft) (PSInt w Signed) dst s st1 =
   let sSfx = if ft == PF64 then ".f64" else ".f32"
       dSfx = ptxIntSuffix w Signed
@@ -538,11 +558,7 @@ emitCastScalarP CastNumNarrow (PSFloat sf) (PSFloat df) dst s st1 =
          (PF64, PF16) =>
            let (h, s2) = allocS RC_B16 st1
            in Right (op2 "cvt.f32.f16" dst h (op2 "cvt.rn.f16.f64" h s s2))
-         (PF64, PBF16) =>
-           -- `cvt.rn.bf16.f64` requires sm_90+; on sm_86 narrow via f32.
-           let (t, s2) = rF32 st1
-               (h, s3) = allocS RC_B16 s2
-           in Right (op2 "cvt.f32.bf16" dst h (op2 "cvt.rn.bf16.f32" h t (op2 "cvt.rn.f32.f64" t s s3)))
+         (PF64, PBF16) => Right (wideToBF16 (PSFloat PF64) dst s st1)
          (PF32, PF16) =>
            let (h, s2) = allocS RC_B16 st1
            in Right (op2 "cvt.f32.f16" dst h (op2 "cvt.rn.f16.f32" h s s2))
@@ -641,7 +657,8 @@ emitPureNodeP ig nd st0 =
                                 (h,  s3) = allocS RC_B16 s2
                             in op2 "cvt.f32.f16" dst h (op2 "cvt.rn.f16.f64" h fd (mov ".f64" fd (hexF64Bits bits) s3))
                           PBF16 =>
-                            canonFloatP PBF16 dst (mov ".f32" dst (hexF32FromF64Bits bits) st1)
+                            let (fd, s2) = allocS RC_F64 st1 in
+                            wideToBF16 (PSFloat PF64) dst fd (mov ".f64" fd (hexF64Bits bits) s2)
               in Right (bindP nd.nodeId dst st2)
             _ => Left ("OpConst CF64 has non-float type " ++ show ty ++ " at v" ++ show nd.nodeId)
         _ => Left ("unsupported OpConst in PTX kernel at v" ++ show nd.nodeId ++ " (" ++ show nd.ty ++ ")")
