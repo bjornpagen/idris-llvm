@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# The allocator, UTF-8 kernels and native Rust archive must agree on the
+# baseline used before the generated program passes its startup check.
+if(CMAKE_C_COMPILER_TARGET MATCHES "-linux-gnu$")
+	set(IDRIS_LLVM_RUNTIME_BITCODE_FLAGS -flto=full -ffat-lto-objects)
+	set(IDRIS_LLVM_RUNTIME_SECTIONS -ffunction-sections -fdata-sections)
+else()
+	set(IDRIS_LLVM_RUNTIME_BITCODE_FLAGS -fembed-bitcode=all)
+	set(IDRIS_LLVM_RUNTIME_SECTIONS "")
+endif()
+if(CMAKE_C_COMPILER_TARGET MATCHES "^x86_64-[^-]+-linux-gnu$" AND IDRIS_LLVM_PAGE_SIZE EQUAL 4096)
+	set(IDRIS_LLVM_BASELINE_CPU -march=x86-64 -mcx16)
+	set(IDRIS_LLVM_RUNTIME_SIMDUTF haswell)
+elseif(CMAKE_C_COMPILER_TARGET MATCHES "^aarch64-[^-]+-linux-gnu$" AND IDRIS_LLVM_PAGE_SIZE EQUAL 4096)
+	set(IDRIS_LLVM_BASELINE_CPU -march=armv8-a)
+	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
+elseif(CMAKE_C_COMPILER_TARGET MATCHES "^aarch64-[^-]+-linux-gnu$" AND IDRIS_LLVM_PAGE_SIZE EQUAL 16384)
+	set(IDRIS_LLVM_BASELINE_CPU -mcpu=cortex-a76)
+	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
+elseif(CMAKE_C_COMPILER_TARGET MATCHES "^arm64-apple-macosx" AND IDRIS_LLVM_PAGE_SIZE EQUAL 16384)
+	set(IDRIS_LLVM_BASELINE_CPU -mcpu=apple-m1+nossbs)
+	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
+else()
+	message(FATAL_ERROR "Unsupported runtime target ${CMAKE_C_COMPILER_TARGET} with ${IDRIS_LLVM_PAGE_SIZE}-byte pages")
+endif()
+set(IDRIS_LLVM_STACK_PROBES -fstack-clash-protection)
