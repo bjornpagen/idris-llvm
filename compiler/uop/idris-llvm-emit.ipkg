@@ -32,6 +32,11 @@ modules
   , UOp.Pass.Borrow
   , UOp.Pass.InlineUtil
   , UOp.Pass.TailLoop
+  , UOp.Pass.ArraysFuse, UOp.Pass.Rangeify
+  , UOp.Schedule.Spec, UOp.Schedule.Legality, UOp.Schedule.CostModel
+  , UOp.Schedule.Apply, UOp.Schedule.Search
+  , UOp.Schedule.Contraction, UOp.Schedule.Physical
+  , UOp.Emit.LLVM.Contraction
   , UOp.Pass.FrameTransform
   , UOp.Pass.DropSpec
   , UOp.Emit.Analysis

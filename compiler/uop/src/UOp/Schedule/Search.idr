@@ -1099,6 +1099,7 @@ meetFpContract a b = MkFpContract
 record VerifiedProdBody where
   constructor MkVerifiedProdBody
   redId      : UOpId
+  seedBits   : Bits32
   rk         : RegionNode
   kp         : UOpId
   kExt       : UOpId
@@ -1166,11 +1167,11 @@ zeroInit nm rm rLim useRgn z =
 ||| `BF16 -> F32 -> F16 -> F32` input rounding, post-reduction narrowing cast,
 ||| arbitrary positive strides, optional CPU `rowOffSlot`, fused paired
 ||| GateUp + overflow-safe FP32 GeGLU-tanh, or fused OnlineVocab Stage-1)
-||| ONCE at the boundary.
+||| once at the boundary, retaining the exact rounded F32 seed bits.
 ||| Enforces full region-tree bijection and complete side-effect spine closure.
 public export
-parseContractionGraph : FnGraph -> Either ContractionReject VerifiedContraction
-parseContractionGraph fg =
+parseSeededContraction : FnGraph -> Either ContractionReject (VerifiedContraction, Bits32)
+parseSeededContraction fg =
   let nm   = foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes
       rm   = foldl (\m, r => SM.insert r.rgnId r m) SM.empty fg.regions
       rLim = S (length fg.regions)
@@ -1288,9 +1289,13 @@ parseContractionGraph fg =
         then Left RejectNoContractionNest
         else Right ()
       let Just seed = SM.lookup initId nm | Nothing => Left RejectNoContractionNest
-      if seed.ty /= red.ty || not (zeroInit nm rm rLim rn.rgnId seed)
-        then Left (RejectUnsupportedEpilogue "reduction requires a +0 identity seed")
-        else Right ()
+      -- Single F32 reductions can initialize every lane with the same
+      -- rounded constant. Other arithmetic and compound forms require +0.
+      let bits = if red.ty == TF32 then constF32Bits nm rm rLim rn.rgnId initId
+                 else if seed.ty == red.ty && zeroInit nm rm rLim rn.rgnId seed then Just 0
+                 else Nothing
+      let Just seedBits = bits
+            | Nothing => Left (RejectUnsupportedEpilogue "reduction requires +0 or a constant F32 seed")
       let Just rk = SM.lookup kr rm | Nothing => Left RejectNoContractionNest
       let Just kp = singleInduction nm rk | Nothing => Left RejectNoContractionNest
       if rk.parent /= Just rn.rgnId || rk.kind /= RgnReduceBody
@@ -1351,7 +1356,7 @@ parseContractionGraph fg =
         then Left (RejectMissingOperand "distinct lhs/rhs buffers")
         else Right ()
       let fpc = parseFpContract red.flags
-      Right (MkVerifiedProdBody redId rk kp kExt red.ty ld1.ty rnd1 fpc lhsSlot lhsAff rhsSlot rhsStor rhsNShift)
+      Right (MkVerifiedProdBody redId seedBits rk kp kExt red.ty ld1.ty rnd1 fpc lhsSlot lhsAff rhsSlot rhsStor rhsNShift)
 
     hasDupRgn : List RegionId -> Bool
     hasDupRgn = go SS.empty
@@ -1749,6 +1754,8 @@ parseContractionGraph fg =
             (bnVal, _) <- blockedShiftFor ccVal
             pure (pChunk, pC, bnVal)
       prod <- verifyProdBody nm rm rLim root bodyRgn mp colPred chunkHint dotId
+      if prod.seedBits /= 0 then Left (RejectUnsupportedEpilogue "online reduction requires a +0 seed")
+        else Right ()
       if prod.accTy /= TF32 || isJust prod.lhsAff.rowShift || isJust prod.rhsNShift
         then Left (RejectUnsupportedEpilogue "stage-1 dot product must accumulate in TF32 with unshifted indices")
         else Right ()
@@ -2102,7 +2109,7 @@ parseContractionGraph fg =
             _         => Left RejectNoOutputStore
 
     parseBody : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode -> Nat ->
-                Either ContractionReject VerifiedContraction
+                Either ContractionReject (VerifiedContraction, Bits32)
     parseBody nm rm rLim = do
       let Just root = SM.lookup fg.root rm | Nothing => Left RejectNoContractionNest
       if root.kind /= RgnFnBody || isJust root.parent || not (unitReturn nm root)
@@ -2157,11 +2164,14 @@ parseContractionGraph fg =
                        1 lhsOp rhsOp outSlot outStrideSl outTy b.accTy fpm CEpiNone fpc
           Right (MkVerifiedContraction desc mExt nExt b.kExt
                    b.lhsAff.strideId (rhsStorageStride b.kExt b.rhsStorage) outAff.strideId
-                   FormDenseSingle b.rhsStorage b.inRounding)
+                   FormDenseSingle b.rhsStorage b.inRounding, b.seedBits)
 
         [red1Id, red2Id, storeId] => do
           b1 <- verifyProdBody nm rm rLim root rN mp (\_, u => u == np) Nothing red1Id
           b2 <- verifyProdBody nm rm rLim root rN mp (\_, u => u == np) Nothing red2Id
+          if b1.seedBits /= 0 || b2.seedBits /= 0
+            then Left (RejectUnsupportedEpilogue "paired reductions require +0 seeds")
+            else Right ()
           if b1.rk.rgnId == b2.rk.rgnId
             then Left (RejectUnsupportedEpilogue "paired reductions must use distinct regions")
             else Right ()
@@ -2235,16 +2245,24 @@ parseContractionGraph fg =
               form = FormGateUpGeGlu upOffNode (constNatOpt nm upOffNode)
           Right (MkVerifiedContraction desc mExt nExt gateB.kExt
                    gateB.lhsAff.strideId (rhsStorageStride gateB.kExt gateB.rhsStorage) outAff.strideId
-                   form gateB.rhsStorage gateB.inRounding)
+                   form gateB.rhsStorage gateB.inRounding, 0)
 
         [s0, s1, s2, s3, s4, s5, s6, s7] =>
-          parseOnlineVocabStage1 nm rm rLim root rM rN mExt nExt mp np [s0, s1, s2, s3, s4, s5, s6, s7]
+          map (\vc => (vc, 0)) $
+            parseOnlineVocabStage1 nm rm rLim root rM rN mExt nExt mp np [s0, s1, s2, s3, s4, s5, s6, s7]
 
         _ =>
           case find (\sid => maybe False (\nd => nd.op == OpLoad || nd.op == OpArrayIndex) (SM.lookup sid nm)) rN.stmts
                >>= (\sid => SM.lookup sid nm) of
             Just ld => Left (unaccountedLoadErr nm ld)
             Nothing => Left RejectNoContractionNest
+
+||| Only a +0-seeded reduction may be projected to a product without a seed.
+public export
+parseContractionGraph : FnGraph -> Either ContractionReject VerifiedContraction
+parseContractionGraph fg = do
+  (vc, bits) <- parseSeededContraction fg
+  if bits == 0 then Right vc else Left (RejectUnsupportedEpilogue "reduction requires a +0 identity seed")
 
 -- 3c. Packed4 / Row-Indexed Contraction Fallback (for `workloads/ptx_tpu_codegen` & CPU)
 
@@ -2684,22 +2702,24 @@ extractPackedContraction fg =
       let Just tr = SM.lookup ix memo | Nothing => Left invalid
       Right (MkLoadFact nd.nodeId sl nd.ty tr)
 
-||| Parse a verified `ContractionDesc` ONCE from any closed-45-op `FnGraph`.
-||| Uses `parseContractionGraph` for all dense forms (including transposed RHS,
-||| narrowing output casts, general strides, and paired GateUp+GeGLU) and falls
-||| back to `extractPackedContraction` strictly for packed4/indexed contractions.
-||| Rejects with `RejectUnaccountedLoad` if ANY reachable load is unaccounted.
+||| A dense consumer needs the checked index expressions and conversion chain.
+||| The dependency summary for a packed or indexed operand cannot supply them.
 public export
-extractContractionChecked : FnGraph -> Either ContractionReject ContractionDesc
-extractContractionChecked fg =
+data ContractionMatch
+  = DirectContraction VerifiedContraction
+  | IndexedOrPacked ContractionDesc
+
+public export
+classifyContraction : FnGraph -> Either ContractionReject ContractionMatch
+classifyContraction fg =
   case parseContractionGraph fg of
-    Right vc => Right vc.desc
+    Right vc => Right (DirectContraction vc)
     Left err =>
       case extractPackedContraction fg of
         Right d =>
           if isPackedRepr d.lhs.repr || isPackedRepr d.rhs.repr
              || d.lhs.addr /= AddrDirect || d.rhs.addr /= AddrDirect
-            then Right d
+            then Right (IndexedOrPacked d)
             else Left err
         Left (RejectUnaccountedLoad sl) => Left (RejectUnaccountedLoad sl)
         Left (RejectUnsupportedEpilogue msg) =>
@@ -2707,6 +2727,13 @@ extractContractionChecked fg =
             RejectUnsupportedEpilogue _ => Left err
             _                           => Left (RejectUnsupportedEpilogue msg)
         Left _ => Left err
+
+public export
+extractContractionChecked : FnGraph -> Either ContractionReject ContractionDesc
+extractContractionChecked fg = do
+  case !(classifyContraction fg) of
+    DirectContraction vc => Right vc.desc
+    IndexedOrPacked d => Right d
 
 -- Dependency sets alone do not distinguish row-major indexing from a
 -- permutation, a different stride, or a nonlinear function of the same axes.
@@ -2773,6 +2800,16 @@ candidateContractionSchedules hw desc =
            ContractionTileKind -> Bool -> Nat -> ContractionSchedule
       mk tm tn tk sm sn tx ty sL sR pad stg swz kind fac regs =
         MkContractionSchedule tm tn tk sm sn tx ty sL sR pad stg swz kind fac 0 regs 0 0
+      -- Only consecutive columns can share a vector load. Transposed inputs
+      -- still reuse the same RHS scalar across the independent output rows.
+      cpuCands : List ContractionSchedule
+      cpuCands =
+        let lanes = if reprIsTransposed desc.rhs.repr then 1
+                    else max 1 (natDiv hw.simdWidthBytes (tyElemBytes desc.accTy))
+            block : Nat -> ContractionSchedule
+            block rows = mk rows lanes desc.kElemsPerIter 1 1 1 1 False False 0 1 False
+                            TileCpuRegBlock False (2 * rows + 2)
+        in [block 2, block 1]
       mkMetalMma : Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> ContractionSchedule
       mkMetalMma tm tn tk sm sn tx ty =
         let c0 = mk tm tn tk sm sn tx ty False False 0 1 False TileSimdgroupMma canFactorScale 0
@@ -2822,13 +2859,8 @@ candidateContractionSchedules hw desc =
                Just AccExactF32 => halves && desc.accTy == TF32 && desc.outTy == TF32
                _                => False
          in if ptxAllowsMma then mmaCands ++ exactCands else exactCands
-       HwAppleM6 =>
-         [ mk 2 4 16 1 1 1 1 False False 0 1 False TileCpuRegBlock canFactorScale 24
-         , mk 1 4 16 1 1 1 1 False False 0 1 False TileCpuRegBlock canFactorScale 16
-         ]
-       HwAmdZen3 =>
-         [ mk 1 4 16 1 1 1 1 False False 0 1 False TileCpuRegBlock canFactorScale 14
-         ]
+       HwAppleM6 => cpuCands
+       HwAmdZen3 => cpuCands
 
 evalContractionCandidate : (hw : HwProfile) -> (desc : ContractionDesc) -> ContractionSchedule ->
                            (ContractionSchedule, Nat, Either LegalErr (ValidContractionSchedule hw desc))

@@ -1,0 +1,196 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+||| Ordered CPU kernels for the explicit array bridge. Buffer pointers
+||| address the first element of each view, with no managed array header.
+module UOp.Emit.LLVM.Contraction
+
+import Data.List
+import Data.String
+import UOp.Arena
+import UOp.Bits
+import UOp.ExtSym
+import UOp.Schedule.Contraction
+import UOp.Schedule.Legality
+import UOp.Schedule.Physical
+import UOp.Schedule.Spec
+import UOp.Types
+
+%default total
+
+arg : Nat -> String
+arg i = "%arg" ++ show i
+
+bound : AffineBound -> String
+bound (BoundArg i) = arg i
+bound (BoundNat n) = show n
+
+-- Derive both signatures and the pointer-vector unpacking from each source
+-- parameter. Runtime dimensions are passed by address in the argument table.
+record Parameter where
+  constructor Param
+  formal, actual : String
+  bindings : List String
+
+abiParams : Nat -> List (Ty, OwnershipMode) -> Either String (List Parameter)
+abiParams _ [] = Right []
+abiParams i ((ty, mode) :: rest) = do
+  let x = arg i
+      slot = [ "  " ++ x ++ ".slot = getelementptr ptr, ptr %args, i64 " ++ show i
+             , "  " ++ x ++ " = load ptr, ptr " ++ x ++ ".slot, align 1" ]
+      buffer = \attrs => Param ("ptr " ++ attrs ++ " " ++ x) ("ptr " ++ x) slot
+  p <- case (ty, mode) of
+    (TLArray 1 TF32, Borrow) => Right (buffer "readonly")
+    (TArray 1 TF32, Borrow) => Right (buffer "readonly")
+    (TLArray 1 TF32, Unique) => Right (buffer "writeonly")
+    (TInt W64 Signed, Borrow) =>
+      Right (Param ("i64 " ++ x) ("i64 " ++ x ++ ".value")
+              (slot ++ ["  " ++ x ++ ".value = load i64, ptr " ++ x ++ ", align 1"]))
+    _ => Left ("CPU kernel expects an F32 view or signed i64 bound at " ++ arg i)
+  pure (p :: !(abiParams (S i) rest))
+
+-- Each block starts at the first unprocessed index. Checking remaining
+-- length before the step avoids both overflow and a padded memory access.
+strip : String -> String -> String -> Nat -> (String -> String -> Nat -> List String) -> List String
+strip tag lo hi width body =
+  let v = "%" ++ tag
+      w = show width in
+  [ "  br label " ++ v ++ ".start"
+  , tag ++ ".start:"
+  , "  br label " ++ v ++ ".head"
+  , tag ++ ".head:"
+  , "  " ++ v ++ " = phi i64 [ " ++ lo ++ ", " ++ v ++ ".start ], [ " ++ v ++ ".next, " ++ v ++ ".step ]"
+  , "  " ++ v ++ ".left = sub i64 " ++ hi ++ ", " ++ v
+  , "  " ++ v ++ ".more = icmp sge i64 " ++ v ++ ".left, " ++ w
+  , "  br i1 " ++ v ++ ".more, label " ++ v ++ ".body, label " ++ v ++ ".done"
+  , tag ++ ".body:"
+  ] ++ body tag v width ++
+  [ "  br label " ++ v ++ ".step"
+  , tag ++ ".step:"
+  , "  " ++ v ++ ".next = add i64 " ++ v ++ ", " ++ w
+  , "  br label " ++ v ++ ".head"
+  , tag ++ ".done:" ]
+
+tiles : String -> AffineBound -> Nat -> (String -> String -> Nat -> List String) -> List String
+tiles _ (BoundNat 0) _ _ = []
+tiles tag hi 1 body = strip tag "0" (bound hi) 1 body
+-- Static domains omit unreachable full blocks and empty cleanup loops.
+-- Dynamic domains recover the cleanup origin from the terminating phi.
+tiles tag (BoundNat n) width body =
+  let rest = natMod n width
+      stop = show (minus n rest)
+      full = if n < width then [] else strip tag "0" stop width body
+  in if rest == 0 then full else full ++ strip (tag ++ ".tail") stop (show n) 1 body
+tiles tag hi width body =
+  strip tag "0" (bound hi) width body ++ strip (tag ++ ".tail") ("%" ++ tag) (bound hi) 1 body
+
+-- The latch advances K by one. Each output has its own phi and observes
+-- its seed directly when the header has no work.
+reduce : String -> AffineBound -> String -> String -> List String -> List String -> List String
+reduce tag hi ty seed sums terms =
+  let v = "%" ++ tag
+      phi = \s => "  " ++ s ++ " = phi " ++ ty ++ " [ " ++ seed ++ ", " ++ v ++ ".start ], [ "
+                    ++ s ++ ".next, " ++ v ++ ".body ]"
+      add = \s => "  " ++ s ++ ".next = fadd " ++ ty ++ " " ++ s ++ ", " ++ s ++ ".term" in
+  [ "  br label " ++ v ++ ".start"
+  , tag ++ ".start:"
+  , "  br label " ++ v ++ ".head"
+  , tag ++ ".head:"
+  , "  " ++ v ++ " = phi i64 [ 0, " ++ v ++ ".start ], [ " ++ v ++ ".next, " ++ v ++ ".body ]"
+  ] ++ map phi sums ++
+  [ "  " ++ v ++ ".more = icmp slt i64 " ++ v ++ ", " ++ bound hi
+  , "  br i1 " ++ v ++ ".more, label " ++ v ++ ".body, label " ++ v ++ ".done"
+  , tag ++ ".body:"
+  ] ++ terms ++ map add sums ++
+  [ "  " ++ v ++ ".next = add i64 " ++ v ++ ", 1"
+  , "  br label " ++ v ++ ".head"
+  , tag ++ ".done:" ]
+
+-- Offset and all strides count elements. A subview need not preserve
+-- vector alignment, so use only byte alignment at the raw buffer boundary.
+address : String -> Nat -> String -> String -> String -> List String
+address name slot row pitch col =
+  [ "  " ++ name ++ ".base = mul i64 " ++ row ++ ", " ++ pitch
+  , "  " ++ name ++ ".ix = add i64 " ++ name ++ ".base, " ++ col
+  , "  " ++ name ++ ".ptr = getelementptr float, ptr " ++ arg slot ++ ", i64 " ++ name ++ ".ix" ]
+
+load : String -> String -> String
+load name ty = "  " ++ name ++ " = load " ++ ty ++ ", ptr " ++ name ++ ".ptr, align 1"
+
+store : String -> String -> String -> String
+store name ty value = "  store " ++ ty ++ " " ++ value ++ ", ptr " ++ name ++ ".ptr, align 1"
+
+block : CpuDot hw -> String -> Nat -> String -> String -> Nat -> List String
+block op i height tag j lanes =
+  let v = "%" ++ tag
+      k = v ++ ".k"
+      b = v ++ ".rhs"
+      ty = case lanes of
+             1 => "float"
+             _ => "<" ++ show lanes ++ " x float>"
+      initial = "bitcast (i32 " ++ show op.seedBits ++ " to float)"
+      seed = case lanes of 1 => initial; _ => "splat (float " ++ initial ++ ")"
+      offsets = [0..minus height 1]
+      rows = map (\r => v ++ ".r" ++ show r) offsets
+      origins = zipWith (\r, off => "  " ++ r ++ " = add i64 " ++ i ++ ", " ++ show off) rows offsets
+      bAddr = if reprIsTransposed op.desc.rhs.repr
+                then address b op.desc.rhs.bufSlot j (bound op.rhsPitch) k
+                else address b op.desc.rhs.bufSlot k (bound op.rhsPitch) j
+      term : String -> List String
+      term = \r =>
+        let a = r ++ ".lhs"
+            splat = case lanes of
+                      1 => []
+                      _ => [ "  " ++ a ++ ".first = insertelement " ++ ty ++ " poison, float " ++ a ++ ", i32 0"
+                           , "  " ++ a ++ ".vec = shufflevector " ++ ty ++ " " ++ a ++ ".first, " ++ ty
+                               ++ " poison, <" ++ show lanes ++ " x i32> zeroinitializer" ]
+            x = case lanes of 1 => a; _ => a ++ ".vec" in
+        address a op.desc.lhs.bufSlot r (bound op.lhsPitch) k ++ [load a "float"] ++ splat ++
+        ["  " ++ r ++ ".acc.term = fmul " ++ ty ++ " " ++ x ++ ", " ++ b]
+      write = \r => address r op.partition.output r (bound op.partition.pitch) j
+                    ++ [store r ty (r ++ ".acc")]
+  in origins ++ reduce (tag ++ ".k") op.inner ty seed (map (++ ".acc") rows)
+       (bAddr ++ [load b ty] ++ concatMap term rows) ++ concatMap write rows
+
+dot : CpuDot hw -> List String
+dot op =
+  let s = op.decision.sched in
+  tiles "m" op.partition.rows s.tileM $ \tag, i, h =>
+    tiles (tag ++ ".n") op.partition.cols s.tileN (block op i h)
+
+-- The literal's exact 64-bit payload survives the same explicit narrowing
+-- on the host and in the UOp expression, including signed zero.
+literal : Bits64 -> String
+literal bits = "  %literal = fptrunc double bitcast (i64 " ++ show bits ++ " to double) to float"
+
+arrayBody : ArrayKernel -> List String
+arrayBody op =
+  let readAt = \name =>
+        [ "  %offset = add i64 %row.base, " ++ show op.offset ] ++
+        address name op.inputSlot "%col" (show op.colStride) "%offset" ++ [load name "float"]
+      rows = \body => tiles "row" op.rows 1 $ \_, _, _ =>
+               ["  %row.base = mul i64 %row, " ++ show op.rowStride] ++ body
+  in case op.action of
+    ScaleMap bits =>
+      literal bits :: rows (tiles "col" op.cols 1 $ \_, _, _ =>
+        readAt "%item" ++ ["  %scaled = fmul float %item, %literal"] ++
+        address "%out" op.outputSlot "%row" (bound op.cols) "%col" ++ [store "%out" "float" "%scaled"])
+    SumRows bits _ =>
+      literal bits :: rows (reduce "col" op.cols "float" "%literal" ["%sum"] (readAt "%sum.term") ++
+        address "%out" op.outputSlot "%row" "1" "0" ++ [store "%out" "float" "%sum"])
+
+||| The bridge verifies the graph and provides nonnegative dimensions,
+||| in-range views, a fresh output, and a validated LLVM symbol.
+export
+emitCpuContraction : HwProfile -> VerifiedKernel -> Either String String
+emitCpuContraction hw verified = do
+  let fg = verified.graph
+  kernel <- planCpuKernel hw verified
+  ps <- abiParams 0 fg.params
+  let body = case kernel of
+               OrderedDot op => dot op
+               OrderedArray op => arrayBody op
+      name = "@" ++ fg.fnName
+  pure (unlines (["define void " ++ name ++ "(" ++ joinBy ", " (map (.formal) ps) ++ ") {", "entry:"]
+                 ++ body ++ ["  ret void", "}", "", "define void " ++ name ++ "_dispatch(ptr %args) {"]
+                 ++ concatMap (.bindings) ps ++
+                 ["  call void " ++ name ++ "(" ++ joinBy ", " (map (.actual) ps) ++ ")", "  ret void", "}"]))

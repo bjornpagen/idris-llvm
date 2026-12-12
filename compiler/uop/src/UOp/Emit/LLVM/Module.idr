@@ -24,17 +24,28 @@ import UOp.Emit.LLVM.RcFast
 import UOp.Emit.LLVM.Drop
 import UOp.Emit.LLVM.MemoStr
 import UOp.Emit.LLVM.Control
+import UOp.Emit.LLVM.Contraction
 import UOp.Emit.LLVM.Shard
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.STTables
+import UOp.Schedule.Contraction
+import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
+
+||| Array clients lend raw storage and a fresh output. Managed Idris
+||| functions keep their own calling convention and ownership lowering.
+export
+emitArrayModule : HwTarget -> VerifiedKernel -> Either String String
+emitArrayModule target kernel = do
+  body <- emitCpuContraction (hwProfileForTarget target) kernel
+  pure ("target triple = \"" ++ target.triple ++ "\"\n\n" ++ body)
 
 -- 1. Runtime Entry Trampoline (`__idris_body`, `__idris_release_cells`, `@main`)
 
@@ -140,7 +151,12 @@ emitModuleFn mod hasMainEntry idx fg = do
       ga   = maybe "" (\g => " #" ++ show g) mGrp
       hdr  = "define " ++ qual ++ showCC fnCC ++ ra ++ showLlvmTy retLlvm
              ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ " {"
-  withEmittedFnBuf mod hdr (\ctx => emitFunctionBody ctx fg fnCC retLlvm)
+  -- Matrix fragments require a device-specific lane layout. Feeding them
+  -- to scalar control lowering would silently discard the product.
+  ifST (any (\n => n.op == OpMma) fg.nodes)
+    (writeSTRef mod.errRef (Just (fg.fnName ++
+      ": unsupported MMA fragment in LLVM scalar lowering; emit a checked device tile or an ordered reduction")))
+    (withEmittedFnBuf mod hdr (\ctx => emitFunctionBody ctx fg fnCC retLlvm))
   whenST (mod.opts.emitNvptxIr && isKernelFn fg) $ do
     _ <- pushSTVec mod.nvptxKernels fg.fnName
     pure ()
@@ -288,7 +304,7 @@ emitLlvmShards uir tbl opts plan = runST (\s => do
     Just err => pure (Left err)
     Nothing  => map Right (toListSTVec outVec))
 
-||| Top-level single-module pure-Idris LLVM 24 IR emitter entry point covering all 45 UOps.
+||| Top-level single-module pure-Idris LLVM 24 IR emitter.
 public export
 emitLlvmModule : UIRModule -> LayoutTable -> LlvmEmitOptions -> Either String String
 emitLlvmModule mod tbl opts =

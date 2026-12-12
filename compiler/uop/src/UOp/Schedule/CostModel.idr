@@ -428,7 +428,11 @@ contractionOperandBytes desc sched side op =
         -- Staging in shared SRAM or direct-register Metal simdgroup tiling reuses
         -- each tile across the CTA's orthogonal output extent.
         let hasTileReuse = staged || sched.tileKind == TileSimdgroupMma
-            trips        = if hasTileReuse then natCeilDiv orth tileO else orth
+            -- A CPU block loads each operand once. Cleanup is scalar, so
+            -- each remaining column makes one more visit to the LHS.
+            trips        = if sched.tileKind == TileCpuRegBlock
+                             then natDiv orth tileO + natMod orth tileO
+                             else if hasTileReuse then natCeilDiv orth tileO else orth
             idxB : Nat   = case op.addr of
                              AddrDirect               => 0
                              AddrRowIndexed _         => m * 4 * (if hasTileReuse then natCeilDiv n (max 1 sched.tileN) else n)
@@ -481,8 +485,8 @@ estimateContractionCost hw desc sched =
       tilesM  = natCeilDiv m bm
       tilesN  = natCeilDiv n bn
       tilesK  = natCeilDiv k bk
-      padM    = tilesM * bm
-      padN    = tilesN * bn
+      padM    = if sched.tileKind == TileCpuRegBlock then m else tilesM * bm
+      padN    = if sched.tileKind == TileCpuRegBlock then n else tilesN * bn
       -- Direct-register Metal WMMA advances in 8-wide K steps plus one tail step;
       -- staged MMA emitters iterate over full K tiles.
       padK : Nat = case sched.tileKind of
