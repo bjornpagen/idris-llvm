@@ -22,11 +22,14 @@ ulExprM ig st u =
     Just c  => if c > 0 then show c ++ "ul" else "ulong(" ++ nameOf st u ++ ")"
     Nothing => "ulong(" ++ nameOf st u ++ ")"
 
-emitOnlineNormKernel : GpuKernelSpec -> IndexedGraph -> OnlineNormMatch -> MetalState -> MetalState
-emitOnlineNormKernel spec ig nm st0 =
-  let pIn   = paramAt spec nm.inIdx
-      pOut  = paramAt spec nm.outIdx
-      outTy = (mslTyInfo pOut.ty).name
+emitOnlineNormKernel : GpuKernelSpec -> IndexedGraph -> OnlineNormMatch -> MetalState -> Either String MetalState
+emitOnlineNormKernel spec ig nm st0 = do
+  pIn <- paramAt spec nm.inIdx
+  pOut <- paramAt spec nm.outIdx
+  pEps <- traverse (paramAt spec) nm.epsIdx
+  gamma <- traverse (paramAt spec) nm.gammaIdx
+  beta <- traverse (paramAt spec) nm.betaIdx
+  let outTy = (mslTyInfo pOut.ty).name
       f32IO = (mslTyInfo pIn.ty).name == "float" && outTy == "float"
       st1   = emitSignature spec ig True (bindRootParams spec ig st0)
       rowLn = case (nm.hasRows, nm.rowsNode) of
@@ -64,9 +67,9 @@ emitOnlineNormKernel spec ig nm st0 =
                        , "const float inv_d = 1.0f / gd; for (ulong c = ulong(lid); c < cols; c += ulong(tg_size)) " ++ pOut.name ++ "[base + c] = " ++ outTy ++ "(exp(float(" ++ pIn.name ++ "[base + c]) - gm) * inv_d);"
                        ] stV
                 NormLayerNorm =>
-                  let eps = maybe (formatMslFloatBits nm.epsBits "float" TF32) (\sl => "float(" ++ (paramAt spec sl).name ++ ")") nm.epsIdx
-                      aff = case (nm.gammaIdx, nm.betaIdx) of
-                              (Just gi, Just bi) => "y = fma(y, ((device const float4*)(" ++ (paramAt spec gi).name ++ "))[vc], ((device const float4*)(" ++ (paramAt spec bi).name ++ "))[vc]); "
+                  let eps = maybe (formatMslFloatBits nm.epsBits "float" TF32) (\p => "float(" ++ p.name ++ ")") pEps
+                      aff = case (gamma, beta) of
+                              (Just g, Just b) => "y = fma(y, ((device const float4*)(" ++ g.name ++ "))[vc], ((device const float4*)(" ++ b.name ++ "))[vc]); "
                               _                  => ""
                       stV = if f32IO then
                               emitLines 1
@@ -92,11 +95,11 @@ emitOnlineNormKernel spec ig nm st0 =
                               , "    if (simd_lane == 0u) { _sm[0] = g2; _sd[0] = rsqrt(gv + " ++ eps ++ "); } } threadgroup_barrier(mem_flags::mem_threadgroup); gm = _sm[0]; inv_s = _sd[0]; }"
                               , "for (ulong c = ulong(lid); c < cols; c += ulong(tg_size)) { float y = (float(" ++ pIn.name ++ "[base + c]) - gm) * inv_s;"
                               ] stV
-                      stA = case (nm.gammaIdx, nm.betaIdx) of
-                              (Just gi, Just bi) => emitLine 2 ("y = fma(y, float(" ++ (paramAt spec gi).name ++ "[c]), float(" ++ (paramAt spec bi).name ++ "[c]));") stW
+                      stA = case (gamma, beta) of
+                              (Just g, Just b) => emitLine 2 ("y = fma(y, float(" ++ g.name ++ "[c]), float(" ++ b.name ++ "[c]));") stW
                               _                  => stW
                   in emitLine 2 (pOut.name ++ "[base + c] = " ++ outTy ++ "(y); }") stA
-  in emitLine 0 "}" st3
+  Right (emitLine 0 "}" st3)
 
 public export
 tryEmitWarpReduceKernel : GpuKernelSpec -> IndexedGraph ->
@@ -105,7 +108,7 @@ tryEmitWarpReduceKernel : GpuKernelSpec -> IndexedGraph ->
                           MetalState -> Maybe (Either String MetalState)
 tryEmitWarpReduceKernel spec ig emitStmtFn emitReduceStepFn st0 =
   case matchOnlineNormKernel spec ig of
-    Just nm => Just (Right (emitOnlineNormKernel spec ig nm st0))
+    Just nm => Just (emitOnlineNormKernel spec ig nm st0)
     Nothing =>
       case matchWarpReduceKernel spec ig of
         Nothing => Nothing

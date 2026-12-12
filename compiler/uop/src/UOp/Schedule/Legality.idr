@@ -14,6 +14,7 @@ import Data.Nat
 import UOp.Op
 import UOp.TargetProofs
 import UOp.Schedule.Spec
+import UOp.Types
 
 %default total
 
@@ -589,12 +590,19 @@ contractionFpLegal FpAllowFmaReassoc _ = True
 contractionFpLegal FpExactOrder sched =
   not (isMmaTileKind sched.tileKind) && not sched.factorGroupScale
 
+-- Ampere stages native halves. Metal stages half for two f16 inputs,
+-- but a Metal tier without native bf16 expands those inputs to float.
+public export
+mmaInputBytes : ContractionDesc -> ContractionTileKind -> Nat
+mmaInputBytes _ TileAmpereMma = 2
+mmaInputBytes desc TileSimdgroupMma =
+  if desc.lhs.repr == ReprDense TF16 False && desc.rhs.repr == desc.lhs.repr then 2 else 4
+mmaInputBytes _ _ = 0
+
 public export
 contractionSharedBytes : ContractionDesc -> ContractionSchedule -> Nat
 contractionSharedBytes desc sched =
-  let elemB : Nat = case sched.tileKind of
-                      TileAmpereMma => 2   -- staged in FP16/BF16 for sm_86 m16n8k16
-                      _             => 4   -- staged in FP32 for simdgroup_float8x8
+  let elemB = mmaInputBytes desc sched.tileKind
       lhsB  = if sched.stageLhsSmem then sched.tileM * (sched.tileK + sched.smemPadElems) * elemB else 0
       rhsB  = if sched.stageRhsSmem then sched.tileK * (sched.tileN + sched.smemPadElems) * elemB else 0
   in (lhsB + rhsB) * max 1 sched.pipelineStages

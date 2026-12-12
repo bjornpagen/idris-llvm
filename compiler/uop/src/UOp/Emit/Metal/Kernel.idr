@@ -7,6 +7,7 @@ module UOp.Emit.Metal.Kernel
 
 import Data.List
 import Data.Maybe
+import Data.SortedSet as SS
 import Data.String
 import UOp.Arena
 import UOp.Bits
@@ -339,8 +340,8 @@ emitMetalKernel cfg spec =
                      then emitLine 0 (formatResidencyMetadata resSpec) initMetalState
                      else initMetalState
         resSt    : Either String MetalState
-        resSt    = case tryEmitTensorMmaKernel cfg spec ig stmtFn st0 of
-                     Just r => r
+        resSt    = case spec.contraction of
+                     Just m => emitTensorMmaKernel cfg spec ig m st0
                      Nothing =>
                        case (if spec.usesWarpReduce then tryEmitWarpReduceKernel spec ig stmtFn redStep st0 else Nothing) of
                          Just r => r
@@ -371,16 +372,17 @@ metalHeader cfg target =
 public export
 emitMetalWithConfig : MetalEmitConfig -> UIRModule -> List GpuKernelSpec -> HwTarget -> Either String MetalEmitResult
 emitMetalWithConfig cfg _ kernels target = do
-  (srcsRev, namesRev, resRev) <- go kernels [] [] []
+  (srcsRev, namesRev, resRev) <- go kernels SS.empty [] [] []
   let fullSrc = metalHeader cfg target ++ fastConcat (reverse srcsRev)
   Right (MkMetalEmitResult fullSrc (reverse namesRev) (reverse resRev) cfg.tier (mmaModeOf cfg.mmaPlan))
   where
-    go : List GpuKernelSpec -> List String -> List String -> List MetalResidencySpec ->
+    go : List GpuKernelSpec -> SS.SortedSet String -> List String -> List String -> List MetalResidencySpec ->
          Either String (List String, List String, List MetalResidencySpec)
-    go [] ss ns rs = Right (ss, ns, rs)
-    go (k :: ks) ss ns rs = do
+    go [] _ ss ns rs = Right (ss, ns, rs)
+    go (k :: ks) seen ss ns rs = do
+      if SS.contains k.name seen then Left ("duplicate Metal kernel name " ++ k.name) else Right ()
       (kSrc, rSpec) <- emitMetalKernel cfg k
-      go ks ((kSrc ++ "\n") :: ss) (k.name :: ns) (rSpec :: rs)
+      go ks (SS.insert k.name seen) ((kSrc ++ "\n") :: ss) (k.name :: ns) (rSpec :: rs)
 
 ||| Standard MSL 3.2 emission targeting live Apple M2 Max execution.
 public export

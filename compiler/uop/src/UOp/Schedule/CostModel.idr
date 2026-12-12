@@ -11,6 +11,7 @@ import Data.List
 import UOp.Op
 import UOp.Schedule.Spec
 import UOp.Schedule.Legality
+import UOp.Types
 
 %default total
 
@@ -425,16 +426,22 @@ estimateContractionCost hw desc sched =
       tilesK  = natCeilDiv k bk
       padM    = tilesM * bm
       padN    = tilesN * bn
-      -- A final partial MMA still issues a full hardware K fragment.
-      padK = if isMmaTileKind sched.tileKind then natCeilDiv k hw.mmaK * hw.mmaK else k
+      -- Both staged emitters iterate over the full final K tile.
+      padK = if isMmaTileKind sched.tileKind then tilesK * bk else k
       padFlops = 2 * padM * padN * padK
       -- Each E2M1 nibble decode costs ~12 bitwise/float ALU ops; scale multiply adds 2 unless factored
       decAluPerElem : Nat = if sched.factorGroupScale then 10 else 13
       decFlops = decOps * decAluPerElem
+      -- Each scalar widening consumes an ALU operation per product.
+      -- Native half-input MMA already includes conversion in its throughput.
+      widenOps = if sched.tileKind == TileScalarExact && desc.accTy == TF32
+                    then m * n * k * length (filter needsWiden [desc.lhs.repr, desc.rhs.repr])
+                    else 0
       -- Fraction of the modeled peak available to each execution strategy.
+      mmaPeak = if mmaInputBytes desc sched.tileKind == 2 then hw.peakFp16Gflops else hw.peakFp32Gflops
       peakG : Nat = case sched.tileKind of
-                      TileSimdgroupMma    => max 1 (natDiv (hw.peakFp32Gflops * 75) 100)
-                      TileAmpereMma       => max 1 (natDiv (hw.peakFp16Gflops * 75) 100)
+                      TileSimdgroupMma    => max 1 (natDiv (mmaPeak * 75) 100)
+                      TileAmpereMma       => max 1 (natDiv (mmaPeak * 75) 100)
                       TileScalarExact     => max 1 (natDiv (hw.peakFp32Gflops * 12) 100)
                       TileCpuRegBlock     => max 1 (natDiv (hw.peakFp32Gflops * 65) 100)
       -- Occupancy / CTA saturation
@@ -457,7 +464,11 @@ estimateContractionCost hw desc sched =
       barNs : Nat = if sched.stageLhsSmem || sched.stageRhsSmem
                       then natCeilDiv (totCtas * tilesK * 30) (max 1 hw.smCount)
                       else 0
-      compNs  = max 1 (natCeilDiv ((padFlops + decFlops) * 100) (max 1 (peakG * occPct)))
+      compNs  = max 1 (natCeilDiv ((padFlops + decFlops + widenOps) * 100) (max 1 (peakG * occPct)))
       memNs   = max 1 (natCeilDiv (totB * 100) (max 1 (hw.memBandwidthGBs * max 35 (min 85 occPct))))
       estNs   = hw.launchOverheadNs + max compNs memNs + natDiv (min compNs memNs) 4 + barNs
   in (estNs, decOps, totB)
+  where
+    needsWiden : OperandRepr -> Bool
+    needsWiden (ReprDense ty _) = ty == TF16 || ty == TBF16
+    needsWiden _ = False

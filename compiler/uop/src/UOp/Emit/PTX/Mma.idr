@@ -64,16 +64,6 @@ emitCuteSwizzlePtx sw offReg tmpReg dstReg =
      . op3 "shr.u32" tmpReg tmpReg "3"
      . op3 "and.b32" tmpReg offReg maskStr
 
-emitEpiNodesP : IndexedGraph -> (UOpNode -> PtxState -> Either String PtxState) ->
-                List UOpId -> PtxState -> Either String PtxState
-emitEpiNodesP _ _ [] st = Right st
-emitEpiNodesP ig emitStmtFn (u :: us) st =
-  case findNodeM ig u of
-    Nothing => emitEpiNodesP ig emitStmtFn us st
-    Just un => do
-      st1 <- emitStmtFn un st
-      emitEpiNodesP ig emitStmtFn us st1
-
 rangeN : Nat -> List Nat
 rangeN Z     = []
 rangeN (S k) = rangeN k ++ [k]
@@ -94,23 +84,19 @@ allocTileAccs ((mi, ni) :: rest) st0 =
 
 public export
 tryEmitAmpereTensorMma : GpuKernelSpec -> IndexedGraph ->
-                         (UOpNode -> PtxState -> Either String PtxState) ->
                          PtxState -> Maybe (Either String PtxState)
-tryEmitAmpereTensorMma spec ig emitStmtFn st0 =
-  case matchMmaKernel spec of
+tryEmitAmpereTensorMma spec ig st0 =
+  case spec.contraction of
     Nothing => Nothing
     Just m  => Just (do
-      let Just rows = m.mNode >>= constInt64M ig | Nothing => Left "PTX MMA requires a static M extent"
-      let Just cols = m.nNode >>= constInt64M ig | Nothing => Left "PTX MMA requires a static N extent"
-      let Just inner = m.kNode >>= constInt64M ig | Nothing => Left "PTX MMA requires a static K extent"
       let Just a = rootParamIdM ig spec.body.root m.aIdx | Nothing => Left "missing PTX MMA left input"
       let Just b = rootParamIdM ig spec.body.root m.bIdx | Nothing => Left "missing PTX MMA right input"
       let Just c = rootParamIdM ig spec.body.root m.cIdx | Nothing => Left "missing PTX MMA output"
       let Just pA = listNth m.aIdx spec.params | Nothing => Left "missing PTX MMA input type"
-      emitMma m rows cols inner a b c (arrayElemTy pA.ty))
+      emitMma m a b c (arrayElemTy pA.ty))
   where
-    emitMma : MmaMatch -> Integer -> Integer -> Integer -> UOpId -> UOpId -> UOpId -> Ty -> Either String PtxState
-    emitMma m rows cols inner aid bid cid elemTy =
+    emitMma : MmaMatch -> UOpId -> UOpId -> UOpId -> Ty -> Either String PtxState
+    emitMma m aid bid cid elemTy =
       let mElem    = if elemTy == TBF16 then "bf16" else "f16"
           bm       = m.tile.tileM
           bn       = m.tile.tileN
@@ -134,9 +120,9 @@ tryEmitAmpereTensorMma spec ig emitStmtFn st0 =
           rdA = regOf st1 aid
           rdB = regOf st1 bid
           rdC = regOf st1 cid
-          (rdM, s2) = dimRegP rows st1
-          (rdN, s3) = dimRegP cols s2
-          (rdK, s4) = dimRegP inner s3
+          (rdM, s2) = dimRegP (cast m.rows) st1
+          (rdN, s3) = dimRegP (cast m.cols) s2
+          (rdK, s4) = dimRegP (cast m.inner) s3
           -- Thread / warp / CTA coordinates (4 warps = 128 threads, 2x2 warp grid)
           (rCx, s5) = r32 s4; (rCy, s6) = r32 s5; (rTid, s7) = r32 s6
           (rWarp, s8) = r32 s7; (rLane, s9) = r32 s8; (rWm, s10) = r32 s9; (rWn, s11) = r32 s10
@@ -144,7 +130,7 @@ tryEmitAmpereTensorMma spec ig emitStmtFn st0 =
           (rSmA0, s14) = r32 s13; (rSmB0, s15) = r32 s14
           (rStCur, s16) = r32 s15; (rStWr, s16b) = r32 s16; (rStAOff, s17) = r32 s16b; (rStBOff, s18) = r32 s17
           (rOff, s19) = r32 s18; (rSwzT, s20) = r32 s19; (rSwz, s21) = r32 s20
-          (rDstS, s22) = r32 s21; (rSz, s23) = r32 s22; (rTmp, s24) = r32 s23
+          (rDstS, s22) = r32 s21; (rTmp, s24) = r32 s22
           (rRowL, s25) = r32 s24; (rColL, s26) = r32 s25
           s27 = mov ".u32" rStWr (show (minus stages 1))
               $ mov ".u32" rStCur "0"
@@ -168,26 +154,24 @@ tryEmitAmpereTensorMma spec ig emitStmtFn st0 =
           (b0, s33) = rB32 s32; (b1, s34) = rB32 s33
           (rdKb, s37) = r64 s34; (rdPreKb, s38) = r64 s37; (rdRow, s39) = r64 s38
           (rdCol, s40) = r64 s39; (rdT1, s41) = r64 s40; (rdSrc, s42) = r64 s41
-          (pV, s43) = rP s42; (pCok, s44) = rP s43; (pHasN, s45) = rP s44; (pWrap, s46) = rP s45
+          (pIgnore, s43) = rP s42; (pPastCol, s44) = rP s43; (pHasN, s45) = rP s44; (pWrap, s46) = rP s45
           (rLan15, s47) = r32 s46; (rLanHi, s48) = r32 s47
           s49 = op3 "shl.b32" rLanHi rLanHi "4"
               $ op3 "shr.u32" rLanHi rLane "4"
               $ op3 "and.b32" rLan15 rLane "15" s48
           as = "{" ++ a0 ++ ", " ++ a1 ++ ", " ++ a2 ++ ", " ++ a3 ++ "}"
           bs = "{" ++ b0 ++ ", " ++ b1 ++ "}"
-          -- The selector requires strides divisible by eight halfwords. A lane
-          -- outside the tile copies zero bytes from the aligned buffer base,
-          -- zero-filling its entire shared vector even on the pipeline drain.
+          -- Strides are multiples of eight halfwords. Out-of-bounds lanes
+          -- use the aligned base and let cp.async zero-fill with ignore-src.
           copyVector : String -> String -> String -> PtxState -> PtxState
           copyVector base height stride s =
-            let valid = op3 "and.pred" pV pV pCok
-                      $ op3 "setp.le.u64" pCok rdT1 stride
-                      $ op3 "add.u64" rdT1 rdCol "8"
-                      $ op3 "setp.lt.u64" pV rdRow height s
-            in insn ("cp.async.cg.shared.global [" ++ rDstS ++ "], [" ++ rdSrc ++ "], 16, " ++ rSz ++ ";")
-               $ insn ("selp.u32 " ++ rSz ++ ", 16, 0, " ++ pV ++ ";")
-               $ insn ("selp.b64 " ++ rdSrc ++ ", " ++ rdSrc ++ ", " ++ base ++ ", " ++ pV ++ ";")
-               $ emitMatAddr rdT1 base rdRow stride rdCol "1" rdSrc valid
+            let bounds = op3 "or.pred" pIgnore pIgnore pPastCol
+                       $ op3 "setp.gt.u64" pPastCol rdT1 stride
+                       $ op3 "add.u64" rdT1 rdCol "8"
+                       $ op3 "setp.ge.u64" pIgnore rdRow height s
+            in insn ("cp.async.cg.shared.global [" ++ rDstS ++ "], [" ++ rdSrc ++ "], 16, " ++ pIgnore ++ ";")
+               $ insn ("selp.b64 " ++ rdSrc ++ ", " ++ base ++ ", " ++ rdSrc ++ ", " ++ pIgnore ++ ";")
+               $ emitMatAddr rdT1 base rdRow stride rdCol "1" rdSrc bounds
           emitCopyAChunk : String -> String -> Nat -> PtxState -> PtxState
           emitCopyAChunk kbR stAOff chIdx s =
             let rowAdd = show (chIdx * 32)
@@ -277,15 +261,7 @@ tryEmitAmpereTensorMma spec ig emitStmtFn st0 =
                    $ op3 "setp.lt.s64" pR dR rdM
                    $ op3 "add.u64" dC rdColB dC
                    $ op3 "add.u64" dR rdRowB dR sg
-            (outV, si) <- if isNil m.epiNodes then Right (fv, sh)
-                          else do
-                            let sj  = unmarkEmittedP m.epiNodes sh
-                                sk1 = maybe sj  (\rp => bindP rp dR sj)  m.rowParam
-                                sl1 = maybe sk1 (\cp => bindP cp dC sk1) m.colParam
-                                sm1 = maybe sl1 (\rn => bindP rn fv sl1) m.redNode
-                            sn1 <- emitEpiNodesP ig emitStmtFn m.epiNodes sm1
-                            Right (maybe fv (regOf sn1) m.storeVal, sn1)
-            Right (label sk $ emitStoreVal TF32 dDst outV False $ emitMatAddr rdT1 rdC dR rdN dC "2" dDst si)
+            Right (label sk $ emitStoreVal TF32 dDst fv False $ emitMatAddr rdT1 rdC dR rdN dC "2" dDst sh)
           storeAllTiles : String -> String -> List (Nat, Nat, (String, String, String, String)) ->
                           PtxState -> Either String PtxState
           storeAllTiles _ _ [] s = Right s

@@ -301,21 +301,28 @@ constNatHint nm uid elemsPerStep =
     Just v  => if v > 0 then cast v * elemsPerStep else 1
     Nothing => 1
 
-rootParamSlotOf : SM.SortedMap UOpId UOpNode -> RegionId -> Nat -> UOpId -> Maybe Nat
-rootParamSlotOf _  _     Z     _ = Nothing
-rootParamSlotOf nm rootR (S k) u =
-  case SM.lookup u nm of
-    Nothing => Nothing
-    Just nd =>
-      if nd.op == OpParam && nd.home == rootR then
-        case nd.arg of
-          ArgParamSlot sl _ => Just sl
-          _ => Nothing
-      else if nd.op == OpArrayView || nd.op == OpGuard || nd.op == OpCast then
-        case nd.src of
-          (s0 :: _) => rootParamSlotOf nm rootR k s0
-          []        => Nothing
-      else Nothing
+rootSlot : RegionId -> UOpNode -> Maybe Nat
+rootSlot rootR nd = case nd.instr of
+  InstParam sl _ => if nd.home == rootR then Just sl else Nothing
+  _ => Nothing
+
+-- One visit per root, then one visit per edge and one completion per
+-- expanded node. The map distinguishes a back edge from a shared operand.
+postorder : SM.SortedMap UOpId UOpNode -> Nat -> (UOpNode -> Bool) -> List UOpId -> Maybe (List UOpNode)
+postorder nm work stop roots = go (length roots + work) (map Left roots) SM.empty []
+  where
+    go : Nat -> List (Either UOpId UOpNode) -> SM.SortedMap UOpId Bool -> List UOpNode -> Maybe (List UOpNode)
+    go _ [] _ acc = Just (reverse acc)
+    go Z (_ :: _) _ _ = Nothing
+    go (S k) (Right nd :: rest) seen acc =
+      go k rest (SM.insert nd.nodeId True seen) (nd :: acc)
+    go (S k) (Left u :: rest) seen acc = case SM.lookup u seen of
+      Just False => Nothing
+      Just True => go k rest seen acc
+      Nothing => case SM.lookup u nm of
+        Nothing => Nothing
+        Just nd => if stop nd then go k rest seen acc
+                   else go k (map Left nd.src ++ (Right nd :: rest)) (SM.insert u False seen) acc
 
 rgnIsDescOf : SM.SortedMap RegionId RegionNode -> Nat -> RegionId -> RegionId -> Bool
 rgnIsDescOf _  Z     _     _   = False
@@ -351,9 +358,10 @@ record ExprTrace where
   idxBufSlot : Maybe Nat
   rowOffSlot : Maybe Nat
   strideSlot : Maybe Nat
+  paramSlot  : Maybe Nat
 
 emptyTrace : ExprTrace
-emptyTrace = MkExprTrace False False False 0 Nothing Nothing Nothing
+emptyTrace = MkExprTrace False False False 0 Nothing Nothing Nothing Nothing
 
 mergeTrace : ExprTrace -> ExprTrace -> ExprTrace
 mergeTrace a b = MkExprTrace
@@ -364,88 +372,96 @@ mergeTrace a b = MkExprTrace
   (a.idxBufSlot <|> b.idxBufSlot)
   (a.rowOffSlot <|> b.rowOffSlot)
   (a.strideSlot <|> b.strideSlot)
+  Nothing
 
-traceExpr : SM.SortedMap UOpId UOpNode -> RegionId -> UOpId -> UOpId -> UOpId ->
-            Nat -> UOpId -> ExprTrace
-traceExpr _  _     _  _  _  Z     _ = emptyTrace
-traceExpr nm rootR mP nP kP (S d) u =
-  if u == mP then { depM := True } emptyTrace
-  else if u == nP then { depN := True } emptyTrace
-  else if u == kP then { depK := True } emptyTrace
-  else case SM.lookup u nm of
-    Nothing => emptyTrace
-    Just nd =>
-      case (nd.op, nd.arg, nd.src) of
-        (OpLoad, _, b :: ix :: _) =>
-          let ixTr = traceExpr nm rootR mP nP kP d ix
-              bSl  = rootParamSlotOf nm rootR (S d) b
-          in if ixTr.depM && not ixTr.depN && not ixTr.depK then
-               { idxBufSlot := bSl } ixTr
-             else ixTr
-        (OpAlu, ArgAlu AluShrS, [a, sh]) =>
-          let aTr = traceExpr nm rootR mP nP kP d a
-              sv  : Nat = case constI64InMap nm sh of
-                            Just v  => if v >= 0 then cast v else 0
-                            Nothing => 0
-          in if aTr.depK then { kDivShift := max aTr.kDivShift sv } aTr else aTr
-        (OpAlu, ArgAlu AluShrU, [a, sh]) =>
-          let aTr = traceExpr nm rootR mP nP kP d a
-              sv  : Nat = case constI64InMap nm sh of
-                            Just v  => if v >= 0 then cast v else 0
-                            Nothing => 0
-          in if aTr.depK then { kDivShift := max aTr.kDivShift sv } aTr else aTr
-        (OpAlu, ArgAlu AluAdd, [a, b]) =>
-          let tA = traceExpr nm rootR mP nP kP d a
-              tB = traceExpr nm rootR mP nP kP d b
-              ro = if a == mP then rootParamSlotOf nm rootR (S d) b
-                   else if b == mP then rootParamSlotOf nm rootR (S d) a
-                   else Nothing
-          in { rowOffSlot := ro <|> tA.rowOffSlot <|> tB.rowOffSlot } (mergeTrace tA tB)
-        (OpAlu, ArgAlu AluMul, [a, b]) =>
-          let tA = traceExpr nm rootR mP nP kP d a
-              tB = traceExpr nm rootR mP nP kP d b
-              st = if tA.depM || tA.depN then rootParamSlotOf nm rootR (S d) b
-                   else if tB.depM || tB.depN then rootParamSlotOf nm rootR (S d) a
-                   else Nothing
-          in { strideSlot := st <|> tA.strideSlot <|> tB.strideSlot } (mergeTrace tA tB)
-        _ => foldl (\acc, s => mergeTrace acc (traceExpr nm rootR mP nP kP d s)) emptyTrace nd.src
+traceExprs : SM.SortedMap UOpId UOpNode -> RegionId -> UOpId -> UOpId -> UOpId ->
+             List UOpNode -> Maybe (SM.SortedMap UOpId ExprTrace)
+traceExprs nm rootR mp np kp = go SM.empty
+  where
+    trace : UOpNode -> List ExprTrace -> Maybe ExprTrace
+    trace nd inputs =
+      let deps = foldl mergeTrace emptyTrace inputs in
+      case (nd.instr, nd.src, inputs) of
+        (InstParam _ _, _, _) =>
+          Just ({ depM := nd.nodeId == mp, depN := nd.nodeId == np, depK := nd.nodeId == kp,
+                  paramSlot := rootSlot rootR nd } emptyTrace)
+        (InstAlu AluAdd, [a,b], [ta,tb]) =>
+          let off = if a == mp then tb.paramSlot else if b == mp then ta.paramSlot else Nothing
+          in Just ({ rowOffSlot := off <|> deps.rowOffSlot } deps)
+        (InstAlu AluMul, _, [ta,tb]) =>
+          let stride = if ta.depM || ta.depN then tb.paramSlot
+                       else if tb.depM || tb.depN then ta.paramSlot else Nothing
+          in Just ({ strideSlot := stride <|> deps.strideSlot } deps)
+        (InstAlu op, [_,sh], [ta,_]) =>
+          if ta.depK && (op == AluShrS || op == AluShrU) then do
+            v <- constI64InMap nm sh
+            guard (v >= 0)
+            Just ({ kDivShift := max ta.kDivShift (cast v) } deps)
+          else Just deps
+        (_, _, base :: rest) =>
+          if nd.op == OpLoad || nd.op == OpArrayIndex then do
+            sl <- base.paramSlot
+            [ix] <- pure rest | _ => Nothing
+            guard (ix.depM && not ix.depN && not ix.depK)
+            Just ({ idxBufSlot := Just sl } deps)
+          else if nd.op == OpArrayView || nd.op == OpGuard || nd.op == OpCast then
+            Just ({ paramSlot := base.paramSlot } deps)
+          else Just deps
+        _ => Just deps
+
+    go : SM.SortedMap UOpId ExprTrace -> List UOpNode -> Maybe (SM.SortedMap UOpId ExprTrace)
+    go memo [] = Just memo
+    go memo (nd :: rest) = do
+      inputs <- traverse (\u => SM.lookup u memo) nd.src
+      tr <- trace nd inputs
+      go (SM.insert nd.nodeId tr memo) rest
 
 record LoadFact where
   constructor MkLoadFact
-  nodeId     : UOpId
   bufSlot    : Nat
   elemTy     : Ty
   trace      : ExprTrace
-  feedsShift : Bool   -- True if consumed by bitwise nibble unpack (`AluAnd 15` / `AluShr`)
+  unpacked   : Bool
 
-isNibbleUnpackUse : SM.SortedMap UOpId UOpNode -> UOpId -> List UOpNode -> Bool
-isNibbleUnpackUse nm loadId = any check
+unpackSources : SM.SortedMap UOpId UOpNode -> SS.SortedSet UOpId -> UOpNode -> SS.SortedSet UOpId
+unpackSources nm seen nd = case (nd.instr, nd.src) of
+  (InstAlu AluAnd, [a,b]) =>
+    if constI64InMap nm b == Just 15 then mark a
+    else if constI64InMap nm a == Just 15 then mark b else seen
+  _ => seen
   where
-    check : UOpNode -> Bool
-    check nd =
-      case (nd.op, nd.arg, nd.src) of
-        (OpAlu, ArgAlu AluAnd, [a, b]) =>
-          (a == loadId && constI64InMap nm b == Just 15) ||
-          (b == loadId && constI64InMap nm a == Just 15)
-        (OpAlu, ArgAlu AluShrS, [a, _]) => a == loadId
-        (OpAlu, ArgAlu AluShrU, [a, _]) => a == loadId
-        _ => False
+    mark : UOpId -> SS.SortedSet UOpId
+    mark u = case SM.lookup u nm of
+      Just (MkUOpNode _ _ _ _ [x,_] (InstAlu AluShrS)) => SS.insert x seen
+      Just (MkUOpNode _ _ _ _ [x,_] (InstAlu AluShrU)) => SS.insert x seen
+      _ => seen
+
+packedFormat : LoadFact -> Maybe Packed4Kind
+packedFormat lf = case lf.elemTy of
+  TPacked4 fmt => Just fmt
+  TInt W32 Unsigned => if lf.unpacked then Just P4E2M1 else Nothing
+  _ => Nothing
 
 classifyOperandLoads : List LoadFact -> Bool -> Maybe ContractionOperand
 classifyOperandLoads [] _ = Nothing
 classifyOperandLoads lfs isRhs =
-  let packedL = find (\lf => lf.feedsShift || lf.elemTy == TInt W32 Unsigned || lf.elemTy == TPacked4 P4E2M1) lfs
+  let packedL = find (isJust . packedFormat) lfs
       scaleL  = find (\lf => lf.trace.kDivShift >= 1 && maybe True (\p => lf.bufSlot /= p.bufSlot) packedL) lfs
   in case (packedL, scaleL) of
-       (Just pl, Just sl) =>
-         let scEnc = case sl.elemTy of
-                       TF8E4M3 => ScaleF8E4M3 sl.bufSlot
-                       TBF16   => ScaleBF16   sl.bufSlot
-                       _       => ScaleF32    sl.bufSlot
-             gSize : Nat = if sl.trace.kDivShift == 2 then 32 else 16
-             addr  = maybe AddrDirect AddrRowIndexed pl.trace.idxBufSlot
+       (Just pl, Just sl) => do
+         fmt <- packedFormat pl
+         scEnc <- case sl.elemTy of
+                    TF8E4M3 => Just (ScaleF8E4M3 sl.bufSlot)
+                    TBF16   => Just (ScaleBF16 sl.bufSlot)
+                    TF32    => Just (ScaleF32 sl.bufSlot)
+                    _       => Nothing
+         gSize <- case sl.trace.kDivShift of
+                    1 => Just (the Nat 16)
+                    2 => Just 32
+                    _ => Nothing
+         let addr  = maybe AddrDirect AddrRowIndexed pl.trace.idxBufSlot
              dep   = MkAxisDep pl.trace.depM pl.trace.depN pl.trace.depK False sl.trace.kDivShift
-         in Just (MkContractionOperand pl.bufSlot addr (ReprPacked4 P4E2M1 scEnc gSize Nothing isRhs) dep)
+         Just (MkContractionOperand pl.bufSlot addr (ReprPacked4 fmt scEnc gSize Nothing isRhs) dep)
        _ =>
          case lfs of
            (lf :: _) =>
@@ -467,7 +483,7 @@ extractContractionChecked fg =
   let nm   = foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes
       rm   = foldl (\m, r => SM.insert r.rgnId r m) SM.empty fg.regions
       rLim = S (length fg.regions)
-      nLim = S (length fg.nodes)
+      work = foldl (\z, nd => S (z + length nd.src)) 0 fg.nodes
       (mExt, nExt, mP, nP, nBodyR, mRed) = findNest rm rLim fg.nodes Nothing Nothing Nothing Nothing Nothing Nothing
   in case (mP, nP, nBodyR, mRed) of
        (Just mp, Just np, Just nbr, Just redNd) =>
@@ -480,35 +496,41 @@ extractContractionChecked fg =
                      hasMul = any (\n => n.op == OpAlu &&
                                          (n.arg == ArgAlu AluFMul || n.arg == ArgAlu AluFma || n.arg == ArgAlu AluMul)) inRed
                  in if not hasMul then Left RejectNoReductionMul
-                    else
-                      let redLoads = mapMaybe (mkLoadFact nm fg.root nLim mp np kp inRed) inRed
-                          lhsLoads = filter (\lf => lf.trace.depM && not lf.trace.depN && lf.trace.depK) redLoads
+                    else do
+                      let Just store = find (\n => n.op == OpStore && rgnIsDescOf rm rLim n.home nbr) fg.nodes
+                            | Nothing => Left RejectNoOutputStore
+                      let [out, ix, stVal] = store.src | _ => Left RejectNoOutputStore
+                      let Just val = SM.lookup stVal nm | Nothing => Left RejectNoOutputStore
+                      let loads = filter (\n => n.op == OpLoad || n.op == OpArrayIndex) inRed
+                          roots = out :: ix :: concatMap (.src) loads
+                          unpacked = foldl (unpackSources nm) SS.empty inRed
+                      let Just order = postorder nm work (const False) roots
+                            | Nothing => Left (RejectMissingOperand "cyclic or incomplete address")
+                      let Just memo = traceExprs nm fg.root mp np kp order
+                            | Nothing => Left (RejectMissingOperand "address")
+                      let Just outSl = SM.lookup out memo >>= (.paramSlot) | Nothing => Left RejectNoOutputStore
+                      let Just outTr = SM.lookup ix memo | Nothing => Left RejectNoOutputStore
+                      redLoads <- traverse (mkLoadFact memo unpacked) loads
+                      let lhsLoads = filter (\lf => lf.trace.depM && not lf.trace.depN && lf.trace.depK) redLoads
                           rhsLoads = filter (\lf => not lf.trace.depM && lf.trace.depN && lf.trace.depK) redLoads
-                          mOut     = findOutStore nm rm rLim fg.root nLim mp np kp nbr fg.nodes
-                      in case mOut of
-                           Nothing => Left RejectNoOutputStore
-                           Just (outSl, outTy, outStride, outRowOff, stVal) =>
-                             case (classifyOperandLoads lhsLoads False, classifyOperandLoads rhsLoads True) of
-                               (Nothing, _) => Left (RejectMissingOperand "lhs")
-                               (_, Nothing) => Left (RejectMissingOperand "rhs")
-                               (Just lhsOp, Just rhsOp) =>
-                                 -- Verify EVERY reachable load buffer inside `redR` is accounted for in `lhsOp` or `rhsOp`!
-                                 let accountedSlots = operandSlots lhsOp ++ operandSlots rhsOp
-                                     unaccounted    = find (\lf => not (elem lf.bufSlot accountedSlots)) redLoads
-                                 in case unaccounted of
-                                      Just ul => Left (RejectUnaccountedLoad ul.bufSlot)
-                                      Nothing =>
-                                        let kPerIter : Nat = if isPackedRepr lhsOp.repr || isPackedRepr rhsOp.repr then 8 else 1
-                                            mH  = constNatHint nm mExt 1
-                                            nH  = constNatHint nm nExt 1
-                                            kH  = constNatHint nm (Just kExt) kPerIter
-                                            ro  = outRowOff <|> foldl (\a, lf => a <|> lf.trace.rowOffSlot) Nothing lhsLoads
-                                            fpm = if (redNd.flags .&. nfFpContract) /= 0 then FpAllowFmaReassoc else FpExactOrder
-                                            epi = if stVal == redNd.nodeId then CEpiNone
-                                                  else CEpiUOpNodes (collectEpiNodes nm fg.root redNd.nodeId mp np (nLim * 2) [(stVal, False)] SS.empty SS.empty []) (Just stVal)
-                                        in Right (MkContractionDesc
-                                             mExt nExt (Just kExt) ro (Just mp) (Just np) (Just kp) (Just redNd.nodeId)
-                                             mH nH kH kPerIter lhsOp rhsOp outSl outStride outTy redNd.ty fpm epi)
+                      let Just lhsOp = classifyOperandLoads lhsLoads False | Nothing => Left (RejectMissingOperand "lhs")
+                      let Just rhsOp = classifyOperandLoads rhsLoads True | Nothing => Left (RejectMissingOperand "rhs")
+                      let accounted = operandSlots lhsOp ++ operandSlots rhsOp
+                      let Nothing = find (\lf => not (elem lf.bufSlot accounted)) redLoads
+                            | Just ul => Left (RejectUnaccountedLoad ul.bufSlot)
+                      let kPerIter : Nat = if isPackedRepr lhsOp.repr || isPackedRepr rhsOp.repr then 8 else 1
+                          mH  = constNatHint nm mExt 1
+                          nH  = constNatHint nm nExt 1
+                          kH  = constNatHint nm (Just kExt) kPerIter
+                          ro  = outTr.rowOffSlot <|> foldl (\a, lf => a <|> lf.trace.rowOffSlot) Nothing lhsLoads
+                          fpm = if (redNd.flags .&. nfFpContract) /= 0 then FpAllowFmaReassoc else FpExactOrder
+                          stop : UOpNode -> Bool
+                          stop n = n.nodeId == redNd.nodeId || n.nodeId == mp || n.nodeId == np || isJust (rootSlot fg.root n)
+                      let Just epiNodes = postorder nm work stop [stVal]
+                            | Nothing => Left (RejectUnsupportedEpilogue "cyclic or incomplete value")
+                      let epi = if stVal == redNd.nodeId then CEpiNone else CEpiUOpNodes (map (.nodeId) epiNodes) (Just stVal)
+                      Right (MkContractionDesc mExt nExt (Just kExt) ro (Just mp) (Just np) (Just kp) (Just redNd.nodeId)
+                               mH nH kH kPerIter lhsOp rhsOp outSl outTr.strideSlot val.ty redNd.ty fpm epi)
            _ => Left RejectNoContractionNest
        _ => Left RejectNoContractionNest
   where
@@ -543,65 +565,17 @@ extractContractionChecked fg =
           else findNest rm rLim rest mE nE mP nP nR rN
         _ => findNest rm rLim rest mE nE mP nP nR rN
 
-    mkLoadFact : SM.SortedMap UOpId UOpNode -> RegionId -> Nat -> UOpId -> UOpId -> UOpId ->
-                 List UOpNode -> UOpNode -> Maybe LoadFact
-    mkLoadFact nm rootR nLim mp np kp inRed nd =
-      case (nd.op, nd.src) of
-        (OpLoad, b :: ix :: _) =>
-          case rootParamSlotOf nm rootR nLim b of
-            Nothing => Nothing
-            Just sl =>
-              let tr = traceExpr nm rootR mp np kp (min 24 nLim) ix
-              in Just (MkLoadFact nd.nodeId sl nd.ty tr (isNibbleUnpackUse nm nd.nodeId inRed))
-        (OpArrayIndex, b :: ix :: _) =>
-          case rootParamSlotOf nm rootR nLim b of
-            Nothing => Nothing
-            Just sl =>
-              let tr = traceExpr nm rootR mp np kp (min 24 nLim) ix
-              in Just (MkLoadFact nd.nodeId sl nd.ty tr (isNibbleUnpackUse nm nd.nodeId inRed))
-        _ => Nothing
-
-    findOutStore : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode -> Nat ->
-                   RegionId -> Nat -> UOpId -> UOpId -> UOpId -> RegionId -> List UOpNode ->
-                   Maybe (Nat, Ty, Maybe Nat, Maybe Nat, UOpId)
-    findOutStore _  _  _    _     _    _  _  _  _   [] = Nothing
-    findOutStore nm rm rLim rootR nLim mp np kp nbr (nd :: rest) =
-      if rgnIsDescOf rm rLim nd.home nbr then
-        case (nd.op, nd.src) of
-          (OpStore, b :: ix :: v :: _) =>
-            case rootParamSlotOf nm rootR nLim b of
-              Just sl =>
-                let tr  = traceExpr nm rootR mp np kp (min 24 nLim) ix
-                    vTy = maybe TF32 (.ty) (SM.lookup v nm)
-                in Just (sl, vTy, tr.strideSlot, tr.rowOffSlot, v)
-              Nothing => findOutStore nm rm rLim rootR nLim mp np kp nbr rest
-          _ => findOutStore nm rm rLim rootR nLim mp np kp nbr rest
-      else findOutStore nm rm rLim rootR nLim mp np kp nbr rest
-
-    collectEpiNodes : SM.SortedMap UOpId UOpNode -> RegionId -> UOpId -> UOpId -> UOpId ->
-                      Nat -> List (UOpId, Bool) -> SS.SortedSet UOpId -> SS.SortedSet UOpId ->
-                      List UOpId -> List UOpId
-    collectEpiNodes _  _     _   _  _  Z     _                 _    _    acc = reverse acc
-    collectEpiNodes _  _     _   _  _  _     []                _    _    acc = reverse acc
-    collectEpiNodes nm rootR rid mp np (S k) ((u, exp) :: stk) seen done acc =
-      if u == rid || u == mp || u == np then
-        collectEpiNodes nm rootR rid mp np k stk seen done acc
-      else case SM.lookup u nm of
-        Nothing => collectEpiNodes nm rootR rid mp np k stk seen done acc
-        Just nd =>
-          if nd.op == OpParam && nd.home == rootR then
-            collectEpiNodes nm rootR rid mp np k stk seen done acc
-          else if exp then
-            if SS.contains u done then collectEpiNodes nm rootR rid mp np k stk seen done acc
-            else collectEpiNodes nm rootR rid mp np k stk seen (SS.insert u done) (u :: acc)
-          else if SS.contains u seen then
-            collectEpiNodes nm rootR rid mp np k stk seen done acc
-          else
-            let pushed = map (\s => (s, False)) nd.src
-            in collectEpiNodes nm rootR rid mp np k (pushed ++ ((u, True) :: stk)) (SS.insert u seen) done acc
+    mkLoadFact : SM.SortedMap UOpId ExprTrace -> SS.SortedSet UOpId -> UOpNode -> Either ContractionReject LoadFact
+    mkLoadFact memo unpacked nd = do
+      let invalid = RejectMissingOperand ("load v" ++ show nd.nodeId)
+      let [b, ix] = nd.src | _ => Left invalid
+      let Just sl = SM.lookup b memo >>= (.paramSlot) | Nothing => Left invalid
+      let Just tr = SM.lookup ix memo | Nothing => Left invalid
+      Right (MkLoadFact sl nd.ty tr (SS.contains nd.nodeId unpacked))
 
 -- Dependency sets alone do not distinguish row-major indexing from a
 -- permutation, a different stride, or a nonlinear function of the same axes.
+public export
 denseIndex : SM.SortedMap UOpId UOpNode -> UOpId -> UOpId -> UOpId -> UOpId -> Bool
 denseIndex nm row width col ix = fromMaybe False $ do
   add <- SM.lookup ix nm
@@ -728,7 +702,7 @@ checkDenseContraction fg d =
       mp <- d.mParam
       np <- d.nParam
       n <- d.nExtent
-      guard (d.outStrideSlot == rootParamSlotOf nm fg.root 1 n)
+      guard (d.outStrideSlot == (SM.lookup n nm >>= rootSlot fg.root))
       guard (denseIndex nm mp k kp ia && denseIndex nm kp n np ib && denseIndex nm mp n np ic)
 
 -- 4. Roofline-Driven Contraction Schedule Selector (Backed by Proof-Carrying Legality)

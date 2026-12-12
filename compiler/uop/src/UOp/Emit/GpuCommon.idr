@@ -22,6 +22,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.Rangeify
 import UOp.Proof.TensorCore
 import UOp.Schedule.Legality
 import UOp.Schedule.Search
@@ -32,19 +33,6 @@ import UOp.Types
 import UOp.Wire
 
 %default total
-
-||| Canonical GPU kernel and Tensor Core MMA bitflags on `UOpNode.flags`.
-public export
-nfGpuKernelFlag : Bits16
-nfGpuKernelFlag = 4
-
-public export
-nfAsyncCopyFlag : Bits16
-nfAsyncCopyFlag = 64
-
-public export
-nfTensorMmaFlag : Bits16
-nfTensorMmaFlag = 128
 
 -- 1. Closed Backend Tier, Access, and Mode ADTs (Illegal States Unrepresentable)
 
@@ -229,38 +217,6 @@ cuteSwizzle243ColInjective r1 r2 c eq =
 
 -- 2. Schedule-Driven GPU Tile Geometry & Erased Hardware Proofs
 
-||| Unified GPU CTA/warp/MMA tile geometry derived from `HwProfile`,
-||| `UOp.Schedule.Legality.SchedState`, and `UOp.Proof.TensorCore`.
-public export
-record GpuTileConfig where
-  constructor MkGpuTileConfig
-  tileM          : Nat
-  tileN          : Nat
-  tileK          : Nat
-  sgM            : Nat
-  sgN            : Nat
-  mmaM           : Nat
-  mmaN           : Nat
-  mmaK           : Nat
-  padElems       : Nat
-  pipelineStages : Nat
-  unrollK        : Nat
-  useXorSwizzle  : Bool
-  swizzle        : CuteSwizzle
-  pingPong       : Bool
-  useDirectLoad  : Bool
-  warpWidth      : Nat
-
-public export
-Eq GpuTileConfig where
-  a == b = a.tileM == b.tileM && a.tileN == b.tileN && a.tileK == b.tileK
-        && a.sgM == b.sgM && a.sgN == b.sgN
-        && a.mmaM == b.mmaM && a.mmaN == b.mmaN && a.mmaK == b.mmaK
-        && a.padElems == b.padElems && a.pipelineStages == b.pipelineStages
-        && a.unrollK == b.unrollK && a.useXorSwizzle == b.useXorSwizzle
-        && a.swizzle == b.swizzle && a.pingPong == b.pingPong
-        && a.useDirectLoad == b.useDirectLoad && a.warpWidth == b.warpWidth
-
 public export
 alignUpNat : Nat -> Nat -> Nat
 alignUpNat _ Z = 0
@@ -318,91 +274,6 @@ gpuTensorCoreProofAnchor =
   , cuteSwizzle243ColInjective
   )
 
-isHalfLike : Ty -> Bool
-isHalfLike TF16  = True
-isHalfLike TBF16 = True
-isHalfLike _     = False
-
-extractPadFromState : Maybe SchedState -> Nat -> Nat
-extractPadFromState Nothing defPad = defPad
-extractPadFromState (Just st) defPad =
-  case st.staged of
-    (t :: _) => if t.padElems > 0 then max defPad t.padElems else defPad
-    []       => defPad
-
-extractTileDim : Maybe SchedState -> Nat -> Nat -> Nat
-extractTileDim Nothing _ defVal = defVal
-extractTileDim (Just st) axIdx defVal =
-  case nthList axIdx st.axes of
-    Just ax => if ax.tileFactor > 1 then ax.tileFactor else defVal
-    Nothing => defVal
-
-extractUnroll : Maybe SchedState -> Nat -> Nat
-extractUnroll Nothing defU = defU
-extractUnroll (Just st) defU =
-  let mx = foldl (\acc, ax => max acc ax.unrollFactor) 1 st.axes
-  in if mx > 1 then mx else defU
-
-||| Derive a legal Metal CTA / SIMDgroup tile configuration from `MetalTier`,
-||| element type, and an optional verified `SchedState`.
-||| Supports register-first `32x64`, `64x64`, and `64x128` tiles on `GpuMetalM6`
-||| with ping-pong threadgroup staging and alignment-preserving CuTe XOR swizzle.
-public export
-tileConfigForMetal : MetalTier -> Ty -> Maybe SchedState -> GpuTileConfig
-tileConfigForMetal tier elemTy mst =
-  let hw     = hwProfileFor HwMetalM6
-      defPad : Nat = if isHalfLike elemTy then 8 else 4
-      pad    = extractPadFromState mst defPad
-  in case tier of
-       GpuMetalM2 =>
-         let bm  = alignUpNat (extractTileDim mst 0 64) hw.mmaM
-             bn  = alignUpNat (extractTileDim mst 1 64) hw.mmaN
-             bk  = max 16 (alignUpNat (extractTileDim mst 2 16) hw.mmaK)
-             sgM : Nat = if bm >= 32 then 2 else 1
-             sgN : Nat = if bn >= 32 then 2 else 1
-             unr = extractUnroll mst 1
-             sw  = if bn * tyElemBytes elemTy >= 128 then Swizzle343 else Swizzle243
-         in MkGpuTileConfig bm bn bk sgM sgN hw.mmaM hw.mmaN hw.mmaK pad 1 unr False sw False False hw.warpWidth
-       GpuMetalM6 =>
-         -- Register-first 32x64 / 64x64 / 64x128 dynamic-caching tiles with ping-pong
-         -- threadgroup staging and alignment-preserving CuTe XOR swizzle (0 padding!).
-         -- SRAM safety by construction: 4-byte f32 caps BK=16, BN<=64 so 2-stage <= 32 KiB.
-         let reqM = extractTileDim mst 0 64
-             reqN = extractTileDim mst 1 (if isHalfLike elemTy then 128 else 64)
-             bm   : Nat = if reqM <= 32 then 32 else 64
-             bn   : Nat = if not (isHalfLike elemTy) || reqN <= 64 then 64 else 128
-             bk   : Nat = if isHalfLike elemTy
-                            then max 32 (alignUpNat (extractTileDim mst 2 32) hw.mmaK)
-                            else max 16 (alignUpNat (min 16 (extractTileDim mst 2 16)) hw.mmaK)
-             sgM  : Nat = if bm == 32 then 1 else 2
-             sgN  : Nat = if bn == 64 then 2 else 4
-             unr  = max 4 (extractUnroll mst 4)
-             sw   = if bn * tyElemBytes elemTy >= 128 then Swizzle343 else Swizzle243
-         in MkGpuTileConfig bm bn bk sgM sgN hw.mmaM hw.mmaN hw.mmaK 0 2 unr True sw True False hw.warpWidth
-
-||| Derive a legal PTX Ampere `sm_86` 4-warp CTA tile configuration (`64x64` or
-||| `128x64`, `BK=32`, 3-4 `cp.async.cg` pipeline stages, 0-padding CuTe XOR swizzle).
-public export
-tileConfigForPtx : Maybe SchedState -> GpuTileConfig
-tileConfigForPtx mst =
-  let hw     = hwProfileFor HwPtxSm86
-      reqM   = extractTileDim mst 0 64
-      bm     : Nat = if reqM >= 128 then 128 else 64
-      bn     : Nat = 64
-      bk     : Nat = 32
-      stages : Nat = case mst of
-                       Just st => max 3 (min 4 st.pipelineStages)
-                       Nothing => 3
-      unr    = max 2 (extractUnroll mst 2)
-  in MkGpuTileConfig bm bn bk 2 2 hw.mmaM hw.mmaN hw.mmaK 0 stages unr True Swizzle343 False False hw.warpWidth
-
-||| Directly extract a `GpuTileConfig` from a proof-carrying `ValidSchedule`.
-public export
-tileConfigFromValid : {0 hw : HwProfile} -> {0 sh : KernelShape} ->
-                      BackendKind -> MetalTier -> Ty -> ValidSchedule hw sh -> GpuTileConfig
-tileConfigFromValid BackendPTX _ _ vs = tileConfigForPtx (Just vs.state)
-tileConfigFromValid _ tier elemTy vs  = tileConfigForMetal tier elemTy (Just vs.state)
-
 -- 3. GPU Kernel Spec, Extraction, and `MTLResidencySet` Explicit Residency Metadata
 
 public export
@@ -428,6 +299,18 @@ arrayElemTy (TArray _ el)  = el
 arrayElemTy (TLArray _ el) = el
 arrayElemTy t              = t
 
+||| Statically sized, direct row-major product with one output.
+public export
+record MmaMatch where
+  constructor MkMmaMatch
+  tile  : ContractionSchedule
+  aIdx  : Nat
+  bIdx  : Nat
+  cIdx  : Nat
+  rows  : Nat
+  cols  : Nat
+  inner : Nat
+
 public export
 record GpuKernelSpec where
   constructor MkGpuKernelSpec
@@ -448,7 +331,7 @@ record GpuKernelSpec where
   mmaK           : Nat
   params         : List GpuKernelParam
   body           : FnGraph
-  contraction    : Maybe (ContractionDesc, ContractionSchedule)
+  contraction    : Maybe MmaMatch
 
 public export
 (.usesTensorMma) : GpuKernelSpec -> Bool
@@ -651,23 +534,6 @@ classifyParams ps = go 0 ps [] Nothing [] []
                       else go (S i) rest ro ob is fs
 
 public export
-record MmaMatch where
-  constructor MkMmaMatch
-  tile     : ContractionSchedule
-  aIdx     : Nat
-  bIdx     : Nat
-  cIdx     : Nat
-  scalars  : List Nat
-  mNode    : Maybe UOpId
-  nNode    : Maybe UOpId
-  kNode    : Maybe UOpId
-  rowParam : Maybe UOpId
-  colParam : Maybe UOpId
-  redNode  : Maybe UOpId
-  storeVal : Maybe UOpId
-  epiNodes : List UOpId
-
-public export
 record WarpReduceMatch where
   constructor MkWarpReduceMatch
   workR    : RegionNode
@@ -691,29 +557,6 @@ record OnlineNormMatch where
   colsNode : UOpId
   epsBits  : Bits64
 
-gpuIsDescendantRgn : FnGraph -> RegionId -> RegionId -> Bool
-gpuIsDescendantRgn fg child anc = go (S (length fg.regions)) child
-  where
-    go : Nat -> RegionId -> Bool
-    go Z _ = False
-    go (S fuel) cur =
-      if cur == anc then True
-      else case lookupRegion cur fg.regions of
-        Nothing => False
-        Just rn => maybe False (go fuel) rn.parent
-
-gpuRangeDepth : FnGraph -> RegionId -> Nat
-gpuRangeDepth fg startR = go (S (length fg.regions)) startR 0
-  where
-    go : Nat -> RegionId -> Nat -> Nat
-    go Z _ acc = acc
-    go (S fuel) cur acc =
-      case lookupRegion cur fg.regions of
-        Nothing => acc
-        Just rn =>
-          let acc1 = if rn.kind == RgnRangeBody then S acc else acc
-          in maybe acc1 (\p => go fuel p acc1) rn.parent
-
 public export
 isGpuFnAdmissible : FnGraph -> Bool
 isGpuFnAdmissible fg =
@@ -734,7 +577,7 @@ isGpuFnAdmissible fg =
 -- A cooperative launch changes the mapping from threads to outputs. Only
 -- select it when the emitter implements the whole operation and the graph
 -- licenses reordering. A store alone says nothing about disjointness.
-scheduledMma : HwTarget -> FnGraph -> IndexedGraph -> Maybe (ContractionDesc, ContractionSchedule)
+scheduledMma : HwTarget -> FnGraph -> IndexedGraph -> Maybe MmaMatch
 scheduledMma target fg ig = do
   d <- extractContraction fg
   Right () <- pure (checkDenseContraction fg d) | _ => Nothing
@@ -753,7 +596,7 @@ scheduledMma target fg ig = do
       guard (d.accTy == TF32 && (d.lhs.repr == ReprDense TF16 False || d.lhs.repr == ReprDense TBF16 False))
       guard (mod k 8 == 0 && mod n 8 == 0)
     _ => Nothing
-  pure (d, sc)
+  pure (MkMmaMatch sc d.lhs.bufSlot d.rhs.bufSlot d.outBufSlot (cast m) (cast n) (cast k))
 
 -- Loop and unroll axes run inside a thread. Counting them as grid axes
 -- makes multiple threads execute the same stores.
@@ -774,7 +617,7 @@ extractGpuKernelFromFn target fg =
                    SS.empty False False
         rLim   = S (length fg.regions)
         nLim   = S (length fg.nodes)
-        hasK   = any (\n => (n.flags .&. nfGpuKernelFlag) /= 0 || n.op == OpRange || n.op == OpReduce) fg.nodes
+        hasK   = any (\n => (n.flags .&. nfGpuKernel) /= 0 || n.op == OpRange || n.op == OpReduce) fg.nodes
     in if not hasK then Nothing
        else
          let mContr  = scheduledMma target fg igTmp
@@ -785,28 +628,29 @@ extractGpuKernelFromFn target fg =
                                               Nothing => s
                                           _ => s) SS.empty fg.nodes
              ps       = mkParams 0 written fg.params
-             ext0     = findDepthExt igTmp rLim 0 fg.nodes
-             ext1     = findDepthExt igTmp rLim 1 fg.nodes
              redOp    = case filter (\n => n.op == OpReduce) fg.nodes of
                           (r :: _) => case r.arg of ArgReduce ac _ => ac; _ => AcAdd
                           []       => AcAdd
          in case mContr of
-              Just (desc, sched) =>
-                let gx = natCeilDiv desc.nHint sched.tileN
-                    gy = natCeilDiv desc.mHint sched.tileM
+              Just plan =>
+                let sched = plan.tile
+                    gx = natCeilDiv plan.cols sched.tileN
+                    gy = natCeilDiv plan.rows sched.tileM
                 in Just (MkGpuKernelSpec
                      (sanitizeKernelName fg.fnName) fg.fnName
                      gx gy 1 sched.threadsX sched.threadsY 1 sched.sharedBytes
                      (target.hasAsyncCopy && sched.pipelineStages >= 2) False redOp
                      target.mmaM target.mmaN target.mmaK ps fg mContr)
               Nothing =>
-                let axes     = filter isLaunchAxis fg.nodes
+                let axes     = sortBy (comparing (rangeDepthM igTmp rLim . (.home))) (filter isLaunchAxis fg.nodes)
                     maxD     = length axes
+                    ext0     = nthList 0 axes >>= axisExtent igTmp
+                    ext1     = nthList 1 axes >>= axisExtent igTmp
                     usesWarp = maxD < 2 && any (\n => case n.instr of
                                       InstRange AxisWarp _ => True
                                       InstReduce _ _ => (n.flags .&. nfFpContract) /= 0
                                       _ => False) fg.nodes
-                    hasLoc   = any (\n => (n.flags .&. nfAsyncCopyFlag) /= 0
+                    hasLoc   = any (\n => (n.flags .&. nfAsyncCopy) /= 0
                                        || n.op == OpAsyncCopy
                                        || (n.op == OpAlloc && (n.arg == ArgAlloc AllocLocal || n.arg == ArgAlloc AllocShared))) fg.nodes
                     localB   = foldl (\acc, n =>
@@ -836,16 +680,12 @@ extractGpuKernelFromFn target fg =
                      (target.hasAsyncCopy && hasLoc)
                      usesWarp redOp 0 0 0 ps fg Nothing)
   where
-    findDepthExt : IndexedGraph -> Nat -> Nat -> List UOpNode -> Maybe Nat
-    findDepthExt _ _ _ [] = Nothing
-    findDepthExt ig rLim d (n :: ns) =
-      if isLaunchAxis n && rangeDepthM ig rLim n.home == d then
-        case n.src of
-          (e :: _) => case constInt64M ig e of
-                        Just v => if v > 0 then Just (cast v) else findDepthExt ig rLim d ns
-                        Nothing => findDepthExt ig rLim d ns
-          [] => findDepthExt ig rLim d ns
-      else findDepthExt ig rLim d ns
+    axisExtent : IndexedGraph -> UOpNode -> Maybe Nat
+    axisExtent ig n = do
+      e <- head' n.src
+      v <- constInt64M ig e
+      guard (v > 0)
+      pure (cast v)
 
     mkParams : Nat -> SS.SortedSet Nat -> List (Ty, OwnershipMode) -> List GpuKernelParam
     mkParams _ _ [] = []
@@ -856,14 +696,6 @@ extractGpuKernelFromFn target fg =
 public export
 extractGpuKernels : UIRModule -> HwTarget -> List GpuKernelSpec
 extractGpuKernels mod target = mapMaybe (extractGpuKernelFromFn target) mod.fns
-
-public export
-matchMmaKernel : GpuKernelSpec -> Maybe MmaMatch
-matchMmaKernel spec = do
-  (d, sc) <- spec.contraction
-  pure (MkMmaMatch sc d.lhs.bufSlot d.rhs.bufSlot d.outBufSlot
-         (classifyParams spec.params).iScalars d.mExtent d.nExtent d.kExtent
-         d.mParam d.nParam d.redNode d.redNode [])
 
 record WorkReds where
   constructor MkWorkReds
