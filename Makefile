@@ -34,6 +34,7 @@ help:
 	@echo "  make doctor      check host tools and pinned toolchain"
 	@echo "  make bootstrap   build pinned MLIR-free toolchain into .toolchain/"
 	@echo "  make runtime     build freestanding C++ runtime archives (PRESET=$(PRESET))"
+	@echo "  make metal-run   build the optional idris-ml-run Metal plan runner (macOS)"
 	@echo "  make emit        build pure-Idris LLVM 24 backend driver (idris-llvm)"
 	@echo "  make build       build the compiler, libraries and runtime (PRESET=$(PRESET))"
 	@echo "  make uop-check   type-check, prove, and run the 45-op Idris UOp kernel oracle"
@@ -54,6 +55,10 @@ configure:
 
 runtime: configure
 	@.toolchain/cmake/bin/cmake --build --preset $(PRESET)
+
+.PHONY: metal-run
+metal-run: configure
+	@.toolchain/cmake/bin/cmake --build --preset $(PRESET) --target idris-ml-run
 
 # Each compiler writes its own TTC format. The installed manifest is the
 # last file it writes, so a missing package is a missing prerequisite.

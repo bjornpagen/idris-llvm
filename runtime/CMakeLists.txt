@@ -424,6 +424,18 @@ target_link_libraries(idris_rt_tpu PRIVATE idris_llvm_warnings)
 set_target_properties(idris_rt_tpu PROPERTIES CXX_CLANG_TIDY ""
 	ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
+# The standalone Metal runner uses the pinned C++ driver for Objective-C++
+# too. Only this optional executable needs ARC and the Apple frameworks.
+if(APPLE)
+	add_executable(idris-ml-run EXCLUDE_FROM_ALL Ml/Main.mm Ml/MetalSession.mm Ml/Plan.cc)
+	set_source_files_properties(Ml/Main.mm Ml/MetalSession.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+	target_compile_options(idris-ml-run PRIVATE -O2 ${IDRIS_LLVM_BASELINE_CPU} -ffp-contract=off -UNDEBUG)
+	target_link_options(idris-ml-run PRIVATE -nostdlib++)
+	target_link_libraries(idris-ml-run PRIVATE idris_llvm_warnings
+		"${toolchain_toolchain}/llvm/lib/libc++.a" "${toolchain_toolchain}/llvm/lib/libc++abi.a"
+		"-framework Foundation" "-framework Metal" objc)
+endif()
+
 # Optional freestanding shared-nothing shard runtime (`idris_rt_shard_*`),
 # kept separate from `idris_rt` so single-threaded user binaries link zero
 # `pthread` symbols and `idris_rt_link_check` stays untouched.
