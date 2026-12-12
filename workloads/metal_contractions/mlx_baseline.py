@@ -5,9 +5,10 @@
 
 Runs all matched contraction (row-major A[M, K] @ B[K, N] and transposed-B
 A[M, K] @ B_t[N, K].T), GeGLU, fused GateUp+GeGLU (row-major and transposed-B),
-online Softmax, 1-pass Vocab (lse, entropy, max), and row-wise Sum shapes on
-MLX's Metal GPU device, plus a layout sensitivity check comparing A @ B vs
-A @ B.T.
+online Softmax, 1-pass Vocab (lse, entropy, max), fused Vocab LM-head + softcap
++ online (lse, entropy, max, argmax), sparse top-64 continuous embedding
+gather-reduce, and row-wise Sum shapes on MLX's Metal GPU device, plus a layout
+sensitivity check comparing A @ B vs A @ B.T.
 """
 
 from __future__ import annotations
@@ -90,6 +91,9 @@ DTYPE_TABLE = {
 }
 
 SQRT_2_OVER_PI = math.sqrt(2.0 / math.pi)
+VOCAB_SOFTCAP = 30.0
+VOCAB_INV_TEMP = 1.25  # 1 / 0.8: non-unit scale so MLX does not constant-fold the multiply away
+SC_VOCAB_SIZE = 262144
 
 
 class BenchKind(Enum):
@@ -100,6 +104,8 @@ class BenchKind(Enum):
     GATEUP_GEGLU_FUSED_BT = "gateup_geglu_fused_bt"
     SOFTMAX = "softmax"
     VOCAB_ONLINE = "vocab_online"
+    VOCAB_FUSED_ONLINE = "vocab_fused_online"
+    SC_SPARSE_TOP64 = "sc_sparse_top64"
     ROW_SUM = "row_sum"
 
 
@@ -178,6 +184,14 @@ def _vocab_online_compiled(x: mx.array) -> Tuple[mx.array, mx.array, mx.array]:
     lse = m + ld
     ent = ld - e / d
     return lse, ent, m
+
+
+@mx.compile
+def _vocab_softcap_compiled(x: mx.array) -> mx.array:
+    # Upcast to f32 before temperature scale, softcap, and online vocab reduction
+    # so f16 sum(exp(z)) over N=262144 cannot overflow float16's 65504 ceiling.
+    z = x.astype(mx.float32) * VOCAB_INV_TEMP
+    return VOCAB_SOFTCAP * mx.tanh(z / VOCAB_SOFTCAP)
 
 
 def _check_ok(_outs: Tuple[mx.array, ...]) -> Optional[str]:
@@ -259,6 +273,61 @@ def _prepare_vocab_online(spec: BenchSpec, in_dt: Any, _out_dt: Any) -> Prepared
     return PreparedOp(lambda: _vocab_online_compiled(x), _check_vocab_online, "mx.compile")
 
 
+def _prepare_vocab_fused_online(spec: BenchSpec, in_dt: Any, _out_dt: Any) -> PreparedOp:
+    inv_sqrt_k = 1.0 / math.sqrt(max(1, spec.K))
+    a = mx.random.uniform(-1.0, 1.0, shape=(spec.M, spec.K), dtype=in_dt)
+    w = mx.random.uniform(-inv_sqrt_k, inv_sqrt_k, shape=(spec.K, spec.N), dtype=in_dt)
+    mx.eval(a, w)
+    expected_shape = (spec.M,)
+
+    def _run() -> Tuple[mx.array, ...]:
+        z = _vocab_softcap_compiled(mx.matmul(a, w))
+        lse, ent, row_max = _vocab_online_compiled(z)
+        argmax = mx.argmax(z, axis=-1)
+        return lse, ent, row_max, argmax
+
+    def _check(outs: Tuple[mx.array, ...]) -> Optional[str]:
+        err = _check_vocab_online(outs[:3])
+        if err is not None:
+            return err
+        if any(t.shape != expected_shape for t in outs):
+            return f"unexpected_shape({tuple(t.shape for t in outs)})"
+        row_max, argmax = outs[2], outs[3]
+        max_abs_m = float(mx.max(mx.abs(row_max)).item())
+        if max_abs_m > VOCAB_SOFTCAP + 1e-3:
+            return f"softcap_exceeded(max_abs={max_abs_m:.4g})"
+        max_idx = int(mx.max(argmax).item())
+        if max_idx >= spec.N:
+            return f"argmax_oob({max_idx}>={spec.N})"
+        return None
+
+    return PreparedOp(_run, _check, "matmul+compiled_softcap_vocab+argmax")
+
+
+def _prepare_sc_sparse_top64(spec: BenchSpec, in_dt: Any, out_dt: Any) -> PreparedOp:
+    emb = mx.random.uniform(-1.0, 1.0, shape=(SC_VOCAB_SIZE, spec.N), dtype=in_dt)
+    idx = mx.random.randint(0, SC_VOCAB_SIZE, shape=(spec.M, spec.K), dtype=mx.uint32)
+    prob = mx.softmax(
+        mx.random.uniform(-3.0, 3.0, shape=(spec.M, spec.K), dtype=mx.float32),
+        axis=-1,
+    )
+    mx.eval(emb, idx, prob)
+    expected_shape = (spec.M, spec.N)
+
+    def _check(outs: Tuple[mx.array, ...]) -> Optional[str]:
+        if outs[0].shape != expected_shape:
+            return f"unexpected_shape({outs[0].shape})"
+        if outs[0].dtype != out_dt:
+            return f"unexpected_dtype({outs[0].dtype})"
+        return None
+
+    return PreparedOp(
+        lambda: (mx.sum(mx.take(emb, idx, axis=0).astype(mx.float32) * prob[..., None], axis=1),),
+        _check,
+        "take+weighted_sum",
+    )
+
+
 def _prepare_row_sum(spec: BenchSpec, in_dt: Any, _out_dt: Any) -> PreparedOp:
     x = mx.random.uniform(-6.0, 6.0, shape=(spec.M, spec.N), dtype=in_dt)
     mx.eval(x)
@@ -331,6 +400,22 @@ OP_TABLE: Dict[BenchKind, OpKind] = {
         ),
         prepare=_prepare_vocab_online,
     ),
+    BenchKind.VOCAB_FUSED_ONLINE: OpKind(
+        is_contraction=True,
+        flops_and_bytes=lambda s, ib, _ob: (
+            2.0 * s.M * s.N * s.K,
+            float((s.M * s.K + s.K * s.N) * ib + 4 * s.M * 4),
+        ),
+        prepare=_prepare_vocab_fused_online,
+    ),
+    BenchKind.SC_SPARSE_TOP64: OpKind(
+        is_contraction=False,
+        flops_and_bytes=lambda s, ib, ob: (
+            0.0,
+            float((s.M * s.K * s.N) * ib + (s.M * s.N) * ob),
+        ),
+        prepare=_prepare_sc_sparse_top64,
+    ),
     BenchKind.ROW_SUM: OpKind(
         is_contraction=False,
         flops_and_bytes=lambda s, ib, _ob: (
@@ -340,6 +425,8 @@ OP_TABLE: Dict[BenchKind, OpKind] = {
         prepare=_prepare_row_sum,
     ),
 }
+
+assert OP_TABLE.keys() == set(BenchKind), "OP_TABLE must cover every BenchKind"
 
 
 def compute_throughput(spec: BenchSpec, p50_ms: float) -> Tuple[float, float]:
@@ -406,6 +493,44 @@ def build_benchmark_suite() -> List[BenchSpec]:
         specs.append(BenchSpec(f"vocab_online_{m}x{n}_f32", BenchKind.VOCAB_ONLINE, "f32", "f32", m, n, 0))
     for m, n in ((17, 1027), (257, 4099)):
         specs.append(BenchSpec(f"row_sum_{m}x{n}_f32", BenchKind.ROW_SUM, "f32", "f32", m, n, 0))
+
+    # Fused Vocab LM-head + softcap + online (lse, entropy, max, argmax)
+    for dt in ("f16", "bf16"):
+        specs.append(
+            BenchSpec(
+                f"vocab_fused_online_256x262144x2816_{dt}",
+                BenchKind.VOCAB_FUSED_ONLINE,
+                dt,
+                "f32",
+                256,
+                262144,
+                2816,
+            )
+        )
+    specs.append(
+        BenchSpec(
+            "vocab_fused_online_17x4099x53_f32",
+            BenchKind.VOCAB_FUSED_ONLINE,
+            "f32",
+            "f32",
+            17,
+            4099,
+            53,
+        )
+    )
+
+    # Sparse top-64 continuous embedding gather-reduce (idx[M, 64], prob[M, 64], emb[262144, N])
+    specs.append(
+        BenchSpec(
+            "sc_sparse_top64_256x2816_f16",
+            BenchKind.SC_SPARSE_TOP64,
+            "f16",
+            "f32",
+            256,
+            2816,
+            64,
+        )
+    )
 
     # Transposed weight layout sensitivity checks: A[M, K] @ B_t[N, K].T
     for dt in ("f32", "f16", "bf16"):
@@ -512,11 +637,13 @@ def print_report(results: List[BenchResult], warmups: int, runs: int) -> None:
         f"\n=== MLX Metal GPU Baseline (mlx {mx.__version__}, {gpu_name}, {mx.default_device()}) "
         f"| warmups={warmups} runs={runs} ==="
     )
+    w_name = max(36, max((len(r.spec.name) for r in results), default=0))
+    sep = "-" * (126 + w_name)
     print(
-        f"{'name':<36} {'kind':<22} {'types':<12} {'MxNxK':<18} {'var':<10} "
+        f"{'name':<{w_name}} {'kind':<22} {'types':<12} {'MxNxK':<18} {'var':<10} "
         f"{'status':<7} {'p50_ms':>9} {'p95_ms':>9} {'perf':>11} {'mlxMiB':>8} {'physMiB':>8}"
     )
-    print("-" * 162)
+    print(sep)
 
     by_key = {}
     for r in results:
@@ -526,12 +653,12 @@ def print_report(results: List[BenchResult], warmups: int, runs: int) -> None:
         shape = f"{s.M}x{s.N}x{s.K}"
         perf = f"{r.tflops:.2f} TF" if OP_TABLE[s.kind].is_contraction else f"{r.gbps:.1f} GB"
         print(
-            f"{s.name:<36} {s.kind.value:<22} {types:<12} {shape:<18} {s.variant:<10} "
+            f"{s.name:<{w_name}} {s.kind.value:<22} {types:<12} {shape:<18} {s.variant:<10} "
             f"{r.status:<7} {r.p50_ms:9.3f} {r.p95_ms:9.3f} {perf:>11} "
             f"{r.mlx_peak_mib:8.1f} {r.phys_peak_mib:8.1f}  [{r.note}]"
         )
 
-    print("-" * 162)
+    print(sep)
     # Report A@B vs A@B.T layout sensitivity explicitly.
     bt_notes: List[str] = []
     for r in results:
