@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: 0BSD
+[package]
+name = "idris-rt-shard"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+libc = { version = "=0.2.191", default-features = false }

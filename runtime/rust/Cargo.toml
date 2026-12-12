@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: 0BSD
+[workspace]
+members = ["shard", "jobs"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "0BSD"
+version = "0.1.0"
+publish = false
+
+[package]
+name = "idris-rt"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1

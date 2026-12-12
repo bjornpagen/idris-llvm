@@ -63,7 +63,7 @@ void *runTask(void *argument) {
   rt::platform::useSignalStack(task.signalStack, task.signalSize);
   activeGuard = &task.guard;
   task.fn(task.arg);
-  rt::alloc::releaseFrames();
+  rt::alloc::idris_rt_release_frames();
   activeGuard = nullptr;
   return nullptr;
 }

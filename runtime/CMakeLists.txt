@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# The runtime:
-# C++ with no exceptions, no RTTI and no C++ library at link time, built into
-# static archives (`libidris_rt.a`, `libidris_rt_checked.a`, and optional
-# `libidris_rt_tpu.a`) linked directly by pure-Idris `idris-llvm`.
+# Rust and C++ primitives link without a language runtime or unwinder.
 # The native compiler and the programs it compiles use the same archive.
 
 set(IDRIS_LLVM_THIRD_PARTY "${PROJECT_SOURCE_DIR}/third_party")
@@ -56,18 +53,42 @@ add_subdirectory("${IDRIS_LLVM_SNMALLOC}" "${CMAKE_CURRENT_BINARY_DIR}/snmalloc"
 # for what the host decides by the target entry's operating system unit
 # (IDRIS_LLVM_RUNTIME_OS), and on the target's processor by the target
 # entry's unit (IDRIS_LLVM_RUNTIME_CPU_TEST).
+# Give both independently linked Rust modules to the same LLVM toolchain
+# that emits the other members. Workers alone require TLS.
+set(rust_out "${CMAKE_CURRENT_BINARY_DIR}/rust")
+set(rust_build "${PROJECT_SOURCE_DIR}/tools/runtime-rust.sh")
+add_custom_command(
+	OUTPUT "${rust_out}/idris_rt.bc" "${rust_out}/idris_rt_shard.bc" "${CMAKE_CURRENT_BINARY_DIR}/idris-llvm-jobs"
+	COMMAND "${CMAKE_COMMAND}" -E env ${IDRIS_LLVM_RUST_ENV} sh "${rust_build}"
+		"${rust_out}" "${CMAKE_AR}" "${CMAKE_C_COMPILER}"
+		"-Ctarget-cpu=${IDRIS_LLVM_BASELINE_CPU_NAME}" ${IDRIS_LLVM_RUST_FLAGS}
+	DEPENDS "${rust_build}" "${PROJECT_SOURCE_DIR}/tools/toolchain.sh"
+		"${PROJECT_SOURCE_DIR}/tools/rust2idris/rust-toolchain.toml"
+		"${PROJECT_SOURCE_DIR}/tools/rust2idris/rustc-commit"
+		rust/Cargo.lock rust/Cargo.toml rust/lib.rs rust/frames.rs rust/strings.rs
+		rust/shard/Cargo.toml rust/shard/lib.rs rust/shard/scope.rs
+		rust/jobs/Cargo.toml rust/jobs/main.rs
+	VERBATIM)
+foreach(member idris_rt idris_rt_shard)
+	add_custom_command(
+		OUTPUT "${rust_out}/${member}.o"
+		COMMAND "${CMAKE_C_COMPILER}" "--target=${CMAKE_C_COMPILER_TARGET}"
+			${IDRIS_LLVM_BASELINE_CPU} ${IDRIS_LLVM_RUNTIME_BITCODE_FLAGS}
+			${IDRIS_LLVM_RUNTIME_SECTIONS} ${IDRIS_LLVM_STACK_PROBES}
+			-O3 -Wno-override-module -x ir -c "${rust_out}/${member}.bc" -o "${rust_out}/${member}.o"
+		DEPENDS "${rust_out}/${member}.bc"
+		VERBATIM)
+endforeach()
 set(IDRIS_RT_SOURCES
+	"${rust_out}/idris_rt.o"
 	Alloc/Arenas.cc
 	Alloc/Arrays.cc
-	Alloc/Frames.cc
 	Alloc/Gmp.cc
 	Alloc/Peaks.cc
 	Rc/Counting.cc
 	Strings/Concat.cc
 	Strings/Making.cc
-	Strings/Order.cc
 	Strings/Replacement.cc
-	Strings/Scalars.cc
 	Strings/Show.cc
 	Strings/Simd.cc
 	Numerals/Machine.cc
@@ -397,13 +418,10 @@ if(APPLE)
 		"-framework Foundation" "-framework Metal" objc)
 endif()
 
-# Optional freestanding shared-nothing shard runtime (`idris_rt_shard_*`),
-# kept separate from `idris_rt` so single-threaded user binaries link zero
-# `pthread` symbols and `idris_rt_link_check` stays untouched.
-add_library(idris_rt_shard STATIC Shard/Shard.cc)
+# Only clients dispatching worker jobs need the thread-local state.
+add_library(idris_rt_shard STATIC "${rust_out}/idris_rt_shard.o")
+set_target_properties(idris_rt_shard PROPERTIES LINKER_LANGUAGE C)
 idris_rt_headers(idris_rt_shard PUBLIC)
-target_compile_options(idris_rt_shard PRIVATE -O3 ${IDRIS_LLVM_BASELINE_CPU} -ffp-contract=off -UNDEBUG)
-target_link_libraries(idris_rt_shard PRIVATE idris_llvm_warnings)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	target_link_libraries(idris_rt_shard INTERFACE pthread)
 endif()

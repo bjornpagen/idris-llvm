@@ -32,6 +32,7 @@
 #             compiler: it runs Idris 2 and bench/'s baseline
 #   idris     Idris 2 and its API (third_party/Idris2), on  -> .toolchain/idris2
 #             the pinned Chez Scheme
+#   rust      runtime and Rust2Idris nightly via rustup     -> .toolchain/rustup
 #   llvm      stage1, libc, runtimes and stage2
 #   all       every step, in the order above
 #
@@ -237,7 +238,7 @@ native_cmake_flags() {
 
 usage() {
   if [ $# -gt 0 ]; then printf 'bootstrap: %s\n' "$*" >&2; fi
-  echo 'usage: tools/bootstrap.sh STEP...  (cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf chez idris llvm all)' >&2
+  echo 'usage: tools/bootstrap.sh STEP...  (cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf chez idris rust llvm all)' >&2
   echo '       tools/bootstrap.sh --identity=host|stage1' >&2
   exit 2
 }
@@ -248,9 +249,9 @@ query=
 for arg in "$@"; do
   case $arg in
     --identity=host | --identity=stage1) query=${arg#--identity=}_identity ;;
-    cmake | ninja | stage1 | libc | runtimes | stage2 | gmp | snmalloc | simdutf | chez | idris) steps="$steps $arg" ;;
+    cmake | ninja | stage1 | libc | runtimes | stage2 | gmp | snmalloc | simdutf | chez | idris | rust) steps="$steps $arg" ;;
     llvm) steps="$steps stage1 libc runtimes stage2" ;;
-    all) steps="$steps cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf chez idris" ;;
+    all) steps="$steps cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf chez idris rust" ;;
     -h | --help)
       sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
       exit 0
@@ -477,6 +478,7 @@ stamp_of() {
     simdutf) echo "$simdutf_prefix/provenance.json" ;;
     chez) echo "$chez_prefix/provenance.json" ;;
     idris) echo "$idris_prefix/provenance.json" ;;
+    rust) echo "$toolchain/rustup/provenance.json" ;;
     *) die "internal error: no step $1" ;;
   esac
 }
@@ -1269,6 +1271,31 @@ recipe_idris() {
   printf '%s\n' "idris2 $recipe_idris_revision"
   patch_inputs idris
   printf '%s\n' "chez $recipe_chez_inputs" "make bootstrap install install-api"
+}
+
+recipe_rust() {
+  cat "$root/tools/rust2idris/rust-toolchain.toml" "$root/tools/rust2idris/rustc-commit" \
+      "$root/runtime/rust/Cargo.lock"
+}
+
+step_rust() {
+  need rustup
+  if ! project_rustc >/dev/null || [ ! -d "$toolchain/cargo/registry" ]; then
+    rm -f "$(stamp_of rust)"
+  fi
+  begin rust "Rust runtime and Rust2Idris" || return 0
+  # Use the same toolchain file for a fresh setup and the offline cache.
+  in_dir "$root/tools/rust2idris" env -u RUSTUP_TOOLCHAIN RUSTUP_HOME="$toolchain/rustup" \
+    RUSTUP_AUTO_INSTALL=0 rustup show active-toolchain >/dev/null 2>&1 ||
+    run "install pinned nightly and components" in_dir "$root/tools/rust2idris" \
+      env -u RUSTUP_TOOLCHAIN RUSTUP_HOME="$toolchain/rustup" rustup toolchain install --no-self-update
+  rustc=$(project_rustc) || die "installed rustc does not match the Rust2Idris commit"
+  run "cache locked native runtime crates" env CARGO_HOME="$toolchain/cargo" RUSTC="$rustc" \
+    "${rustc%/*}/cargo" fetch --locked --manifest-path "$root/runtime/rust/Cargo.toml" \
+    -Zbuild-std=core -Zbuild-std-features= --target host-tuple
+  write_stamp "$(stamp_of rust)" step rust rustc "$rustc" \
+    inputs "$step_inputs" built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  finished
 }
 
 # --- Steps --------------------------------------------------------------

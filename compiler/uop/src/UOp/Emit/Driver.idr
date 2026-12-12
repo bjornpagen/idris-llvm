@@ -866,6 +866,7 @@ record ToolchainPaths where
   clangBin              : String
   llvmReadobjBin        : String
   llvmObjdumpBin        : String
+  jobsBin               : String
   runtimeArchive        : String
   runtimeCheckedArchive : String
   runtimePostO3Bc       : Maybe String
@@ -883,6 +884,7 @@ defaultToolchainPaths root =
        (bin ++ "/clang")
        (bin ++ "/llvm-readobj")
        (bin ++ "/llvm-objdump")
+       (rt ++ "/idris-llvm-jobs")
        (rt  ++ "/libidris_rt.a")
        (rt  ++ "/libidris_rt_checked.a")
        Nothing
@@ -1247,8 +1249,6 @@ record CguWork where
   activeOut : String
   warnLog   : String
   roLog     : String
-  errLog    : String
-  rcFile    : String
 
 mkCguWork : String -> EmittedShard -> CguWork
 mkCguWork baseTmp sh =
@@ -1261,48 +1261,40 @@ mkCguWork baseTmp sh =
        (pfx ++ ".o")
        (pfx ++ ".warn.log")
        (pfx ++ ".ro.log")
-       (pfx ++ ".err.log")
-       (pfx ++ ".rc")
+
+-- Preserve argument boundaries all the way to the process launcher. Each
+-- compiler step produces at most one extra stream for stack accounting.
+data Capture = Diagnostics | Warnings String | StackSizes String
+
+record Invocation where
+  constructor Invoke
+  args    : List String
+  capture : Capture
 
 record ParallelJob where
   constructor MkParallelJob
-  jobIdx   : Nat
   jobLabel : String
-  shellCmd : String
-  warnLog  : String
   errLog   : String
-  rcFile   : String
+  first    : Invocation
+  rest     : List Invocation
 
 buildCguJob : DriverOptions -> Bool -> Maybe String -> CguWork -> ParallelJob
 buildCguJob opts isMulti mPostO3Rt w =
   let tc = opts.toolchain
       tp = opts.target
-      cmd =
-        if opts.enableLto
-          then
-            case mPostO3Rt of
-              Just rtBc =>
-                escapeCmd (optO3Args tc tp True False w.rawLl w.o3Bc)
-                ++ " && " ++ escapeCmd (llvmLinkArgs tc isMulti w.o3Bc rtBc w.linkedBc)
-                ++ " && " ++ escapeCmd (postO3InlineArgs tc tp False True w.linkedBc w.activeOut)
-              Nothing =>
-                escapeCmd (optThinBcArgs tc tp w.rawLl w.activeOut)
-          else
-            let objCmd =
-                  case mPostO3Rt of
-                    Just rtBc =>
-                      escapeCmd (optO3Args tc tp True False w.rawLl w.o3Bc)
-                      ++ " && " ++ escapeCmd (llvmLinkArgs tc isMulti w.o3Bc rtBc w.linkedBc)
-                      ++ " && " ++ escapeCmd (postO3InlineArgs tc tp False False w.linkedBc w.postBc)
-                      ++ " && " ++ escapeCmd (emitObjArgs tc tp opts.optimize w.postBc w.activeOut)
-                      ++ " 2>" ++ escapeArg w.warnLog
-                    Nothing =>
-                      escapeCmd (emitObjArgs tc tp opts.optimize w.rawLl w.activeOut)
-                      ++ " 2>" ++ escapeArg w.warnLog
-            in if tp.isDarwin
-                 then objCmd
-                 else objCmd ++ " && " ++ escapeCmd (readStackSizesArgs tc w.activeOut) ++ " >" ++ escapeArg w.roLog
-  in MkParallelJob w.shardIdx ("cgu " ++ show w.shardIdx) cmd w.warnLog w.errLog w.rcFile
+      job = MkParallelJob ("cgu " ++ show w.shardIdx) (w.rawLl ++ ".log")
+      object = \src => Invoke (emitObjArgs tc tp opts.optimize src w.activeOut) (Warnings w.warnLog)
+      sizes = if tp.isDarwin then [] else [Invoke (readStackSizesArgs tc w.activeOut) (StackSizes w.roLog)]
+  in case mPostO3Rt of
+       Nothing => if opts.enableLto
+                     then job (Invoke (optThinBcArgs tc tp w.rawLl w.activeOut) Diagnostics) []
+                     else job (object w.rawLl) sizes
+       Just rtBc =>
+         let dst = if opts.enableLto then w.activeOut else w.postBc
+             final = if opts.enableLto then [] else object w.postBc :: sizes
+         in job (Invoke (optO3Args tc tp True False w.rawLl w.o3Bc) Diagnostics)
+                (Invoke (llvmLinkArgs tc isMulti w.o3Bc rtBc w.linkedBc) Diagnostics ::
+                 Invoke (postO3InlineArgs tc tp False opts.enableLto w.linkedBc dst) Diagnostics :: final)
 
 covering
 readFileOrEmpty : String -> IO String
@@ -1317,55 +1309,36 @@ writeAllShards ((w, ir) :: rest) = do
     | Left err => pure (Left ("cannot write temporary IR " ++ w.rawLl ++ ": " ++ show err))
   writeAllShards rest
 
-covering
-collectFailedJobErrors : List ParallelJob -> IO String
-collectFailedJobErrors js = go js []
+-- Lengths count Unicode scalar values on both sides. A filename can contain
+-- whitespace, quotes or a newline without changing the argument vector.
+jobRequest : List ParallelJob -> String
+jobRequest jobs = "IJ1\n0:" ++ batch encodeJob jobs
   where
-    covering
-    go : List ParallelJob -> List String -> IO String
-    go [] acc = pure (joinBy "\n" (reverse acc))
-    go (j :: rest) acc = do
-      rcTxt <- trim <$> readFileOrEmpty j.rcFile
-      let isFail = rcTxt /= "" && rcTxt /= "0"
-      if isFail
-        then do
-          e1 <- trim <$> readFileOrEmpty j.errLog
-          e2 <- trim <$> readFileOrEmpty j.warnLog
-          let detail = if e1 /= "" && e2 /= "" then e1 ++ "\n" ++ e2
-                       else if e1 /= "" then e1 else e2
-          go rest ((j.jobLabel ++ " failed (exit " ++ rcTxt ++ "): " ++ detail) :: acc)
-        else go rest acc
+    field : String -> String
+    field s = show (length s) ++ ":" ++ s
+
+    batch : (a -> String) -> List a -> String
+    batch encode xs = show (length xs) ++ ":" ++ concatMap encode xs
+
+    encodeStep : Invocation -> String
+    encodeStep (Invoke args dest) =
+      let (out, err) = case dest of
+                         Diagnostics => ("", "")
+                         Warnings path => ("", path)
+                         StackSizes path => (path, "")
+      in field "" ++ field out ++ field err ++ batch field args
+
+    encodeJob : ParallelJob -> String
+    encodeJob j = field j.jobLabel ++ field j.errLog ++ batch encodeStep (j.first :: j.rest)
 
 covering
-runParallelJobs : List ParallelJob -> IO (Either String ())
-runParallelJobs [] = pure (Left "empty CGU job list")
-runParallelJobs [j] = do
-  (out, rc) <- System.run ("( " ++ j.shellCmd ++ " ) 2>&1")
-  if rc == 0
-    then pure (Right ())
-    else do
-      wLog <- trim <$> readFileOrEmpty j.warnLog
-      let msg = trim out
-          detail = if msg /= "" && wLog /= "" then msg ++ "\n" ++ wLog
-                   else if msg /= "" then msg else wLog
-      pure (Left (j.jobLabel ++ " failed (exit " ++ show rc ++ "): " ++ detail))
-runParallelJobs js = do
-  let spawnLines = map (\j =>
-        "( " ++ j.shellCmd ++ " ) >"
-        ++ escapeArg j.errLog ++ " 2>&1 & p" ++ show j.jobIdx ++ "=$!") js
-      waitLines = map (\j =>
-        let p = "p" ++ show j.jobIdx
-            r = "r" ++ show j.jobIdx
-        in "wait \"$" ++ p ++ "\"; " ++ r ++ "=$?; printf '%d\\n' \"$" ++ r ++ "\" >"
-           ++ escapeArg j.rcFile ++ "; [ \"$" ++ r ++ "\" -ne 0 ] && rc=1") js
-      script = joinBy "\n" (spawnLines ++ ["rc=0"] ++ waitLines ++ ["exit \"$rc\""])
-  (shOut, rc) <- System.run (script ++ " 2>&1")
-  if rc == 0
-    then pure (Right ())
-    else do
-      details <- collectFailedJobErrors js
-      let fallback = trim shOut
-      pure (Left (if details /= "" then details else "parallel CGU compile failed (exit " ++ show rc ++ "): " ++ fallback))
+runParallelJobs : ToolchainPaths -> String -> List ParallelJob -> IO (Either String ())
+runParallelJobs tc base jobs = do
+  let path = base ++ ".jobs"
+  Right () <- writeFile path (jobRequest jobs)
+    | Left err => pure (Left ("cannot write compiler jobs " ++ path ++ ": " ++ show err))
+  Right _ <- runStep "LLVM jobs" [tc.jobsBin, path] | Left err => pure (Left err)
+  pure (Right ())
 
 covering
 collectCguStackFrames : Bool -> List CguWork -> StrMap Nat -> IO (StrMap Nat)
@@ -1548,7 +1521,6 @@ compileShards mod shards opts baseTmp = do
           builtLl     = baseTmp ++ ".built.ll"
           builtObj    = baseTmp ++ ".built.o"
           builtErr    = baseTmp ++ ".built.err.log"
-          builtRc     = baseTmp ++ ".built.rc"
       Right () <- writeAllShards workPairs
         | Left err => pure (Left err)
       mPostO3Rt <- postO3Runtime opts
@@ -1563,10 +1535,10 @@ compileShards mod shards opts baseTmp = do
               initBuiltIr  = emitProgramBuiltIR tp progName staticReport.maxStackBytes staticReport.maxFrameBytes
           Right () <- writeFile builtLl initBuiltIr
             | Left err => pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
-          let builtJob = MkParallelJob (length works) "built.o"
-                           (escapeCmd (optThinBcArgs tc tp builtLl builtObj)) "" builtErr builtRc
+          let builtJob = MkParallelJob "built.o" builtErr
+                           (Invoke (optThinBcArgs tc tp builtLl builtObj) Diagnostics) []
               jobs     = map (buildCguJob opts' isMulti mPostO3Rt) works ++ [builtJob]
-          Right () <- runParallelJobs jobs
+          Right () <- runParallelJobs tc baseTmp jobs
             | Left err => pure (Left err)
           -- Optional bounded incremental ThinLTO cache + stack-report sidecar.
           mCacheCtx <- case opts'.ltoCacheDir of
@@ -1629,7 +1601,7 @@ compileShards mod shards opts baseTmp = do
               else pure (Right "")
           pure (MkDriverResult outPath finalReport <$ relinkRes)
         else do
-          Right () <- runParallelJobs (map (buildCguJob opts' isMulti mPostO3Rt) works)
+          Right () <- runParallelJobs tc baseTmp (map (buildCguJob opts' isMulti mPostO3Rt) works)
             | Left err => pure (Left err)
           frames <- collectCguStackFrames tp.isDarwin works smEmpty
           let report  = computeMaxStackBytes mod frames tp.redZoneBytes

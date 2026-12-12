@@ -11,8 +11,7 @@
 extern "C" char *idris_rt_arena_open(int64_t size_hint) {
   if (size_hint <= 0)
     return nullptr;
-  return static_cast<char *>(
-      rt::alloc::allocate(rt::alloc::chunkBytes(0, static_cast<size_t>(size_hint), 0)));
+  return rt::alloc::idris_rt_alloc_chunk(0, static_cast<size_t>(size_hint), 0).base;
 }
 
 // Releases a chunk returned by idris_rt_arena_open; null does nothing.

@@ -44,7 +44,7 @@ inline constexpr unsigned heapAddressBits = 48;
 bool initialise(size_t limit) noexcept;
 
 // Return all frame chunks after the program finishes.
-void releaseFrames() noexcept;
+extern "C" void idris_rt_release_frames() noexcept;
 
 // `size` bytes of address space, whole pages, from the span's start, before
 // any chunk: the runner's stacks, which so lie in the heap's first region.
@@ -62,14 +62,14 @@ void *reallocate(void *block, size_t size);
 // from any byte of it.
 size_t classSize(size_t size);
 
-// The bytes of a new chunk of a chain that grows by doubling (a lifetime's,
-// the frame stack's): `older` the bytes of the chunk it goes after, 0 for
-// the first, and room for `bytes` past the chunk's own `overhead`; at least
-// twice the older chunk, so a chain of any size takes a number of chunks
-// logarithmic in it, and at least a page, the host's unit of memory; then
-// rounded to its size class, whose bytes are all the chunk's. Bytes no size
-// holds are the out-of-memory ending.
-size_t chunkBytes(size_t older, size_t bytes, size_t overhead);
+// Raw chunks share the host page minimum and the allocator's size classes.
+// The entire rounded capacity is available to the caller.
+struct ChunkAllocation {
+  char *base;
+  size_t bytes;
+};
+
+extern "C" ChunkAllocation idris_rt_alloc_chunk(size_t older, size_t bytes, size_t overhead);
 
 // The bytes from `inside`, a byte of a block, to the block's end: what a
 // chunk's trailer is found by, whatever its bytes hold.

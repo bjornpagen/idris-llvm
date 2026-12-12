@@ -16,7 +16,7 @@ pub mod refusal;
 pub const CONTRACT_SCHEMA_VERSION: u32 = 3;
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const PINNED_RUSTC_CHANNEL: &str = "nightly-2026-10-09";
-pub const PINNED_RUSTC_COMMIT: &str = "a30aa9064df6a504b6a323c6884a2f4cfbfff666";
+pub const PINNED_RUSTC_COMMIT: &str = include_str!("../../rustc-commit").trim_ascii();
 pub const NATIVE_BUFFER_HEADER_BYTES: u64 = 8;
 
 pub use extract_wire::{

@@ -353,22 +353,20 @@ static_assert(snmalloc::sizeclass_to_size(snmalloc::smallsizeclass_t{0}) >= size
 
 namespace rt::alloc {
 
-// Bounded per-sizeclass LIFO cache for single-threaded shipped builds:
-// snmalloc::dealloc pushes onto each slab's FIFO tail via the pagemap, so
-// short-lived RC churn misses pagemap, slab metadata, and old tail lines.
-// Indexing by `(size - 1) >> 3` (8-byte steps, 1..128 bytes) keeps every
-// inlined alloc/free to ~7 scalar instructions and ~384 KiB worst-case
-// retention, draining back to snmalloc on cap overflow or OOM retry.
+// A LIFO cache keeps short-lived cells out of the slab's FIFO. Bins use
+// requested size, so two bins can share a physical size class. The pinned
+// classes hold at most 4.375 MiB of blocks here, drained on an OOM retry.
 inline constexpr size_t smallBinCount = 16;
 inline constexpr uint32_t smallBinCap = 4096;
 inline constexpr uint32_t smallBinFlush = 2048;
 inline constexpr size_t smallBinMaxBytes = smallBinCount * 8;
 
-static_assert(snmalloc::size_to_sizeclass_const(8) == snmalloc::size_to_sizeclass_const(1), "8-byte bin 0 uniform");
-static_assert(snmalloc::size_to_sizeclass_const(16) == snmalloc::size_to_sizeclass_const(9), "8-byte bin 1 uniform");
-static_assert(snmalloc::size_to_sizeclass_const(24) == snmalloc::size_to_sizeclass_const(17), "8-byte bin 2 uniform");
-static_assert(snmalloc::size_to_sizeclass_const(32) == snmalloc::size_to_sizeclass_const(25), "8-byte bin 3 uniform");
-static_assert(snmalloc::size_to_sizeclass_const(128) == snmalloc::size_to_sizeclass_const(121), "8-byte bin 15 uniform");
+static_assert([] {
+  for (size_t n = 1; n <= smallBinMaxBytes; ++n)
+    if (snmalloc::size_to_sizeclass_const(n) != snmalloc::size_to_sizeclass_const((n + 7) & ~size_t{7}))
+      return false;
+  return true;
+}(), "every cached request in a bin must have the same physical size class");
 
 struct SmallBin {
   void *head = nullptr;
@@ -430,7 +428,7 @@ char *reserveFirst(size_t size) noexcept {
 
 size_t classSize(size_t size) { return snmalloc::round_size(size); }
 
-size_t chunkBytes(size_t older, size_t bytes, size_t overhead) {
+extern "C" ChunkAllocation idris_rt_alloc_chunk(size_t older, size_t bytes, size_t overhead) {
   size_t size;
   if (__builtin_add_overflow(bytes, overhead, &size))
     rt::end::end(rt::end::OutOfMemory{});
@@ -438,7 +436,8 @@ size_t chunkBytes(size_t older, size_t bytes, size_t overhead) {
     size = older * 2;
   if (size < rt::platform::pageSize())
     size = rt::platform::pageSize();
-  return classSize(size);
+  size = classSize(size);
+  return {static_cast<char *>(allocate(size)), size};
 }
 
 size_t bytesToEnd(const void *inside) { return snmalloc::remaining_bytes(inside); }

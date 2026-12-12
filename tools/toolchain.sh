@@ -15,6 +15,20 @@
 # that built it did. One not built yet is named as given.
 toolchain=${IDRIS_LLVM_TOOLCHAIN:-$root/.toolchain}
 if [ -d "$toolchain" ]; then toolchain=$(cd "$toolchain" && pwd -P); fi
+
+# Bootstrap and Rust2Idris must agree on one compiler. Discovery never
+# installs a toolchain or reads a user's default toolchain.
+rust_channel() {
+  sed -n 's/^channel = "\([^"]*\)"$/\1/p' "$root/tools/rust2idris/rust-toolchain.toml"
+}
+
+project_rustc() (
+  export RUSTUP_HOME="$toolchain/rustup" RUSTUP_AUTO_INSTALL=0
+  rustc=$(rustup which --toolchain "$(rust_channel)" rustc 2>/dev/null) || exit 1
+  revision=$("$rustc" -vV | sed -n 's/^commit-hash: //p')
+  [ -n "$revision" ] && [ "$revision" = "$(cat "$root/tools/rust2idris/rustc-commit")" ] || exit 1
+  printf '%s\n' "$rustc"
+)
 # The runtime's snmalloc and simdutf, each exported with its patches
 # (tools/bootstrap.sh snmalloc, simdutf): the source the runtime's build
 # compiles, and its stamp.

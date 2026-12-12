@@ -186,6 +186,7 @@ if(CMAKE_CXX_COMPILER_TARGET MATCHES "^x86_64-[^-]+-linux-gnu$" AND IDRIS_LLVM_P
 	# snmalloc needs CMPXCHG16B, which the baseline lacks.
 	set(IDRIS_LLVM_PROGRAM_CPU -march=x86-64-v3)
 	set(IDRIS_LLVM_BASELINE_CPU -march=x86-64 -mcx16)
+	set(IDRIS_LLVM_RUST_FLAGS -Ctarget-feature=+cmpxchg16b)
 	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/X86_64/Cpu.cc)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_x86_64.h)
 	# Haswell's kernels use AVX2 and BMI2, which x86-64-v3 has.
@@ -195,6 +196,7 @@ elseif(CMAKE_CXX_COMPILER_TARGET MATCHES "^aarch64-[^-]+-linux-gnu$" AND IDRIS_L
 	# arm64 Linux on the kernel's default 4 KiB pages.
 	set(IDRIS_LLVM_PROGRAM_CPU -mcpu=generic)
 	set(IDRIS_LLVM_BASELINE_CPU -march=armv8-a)
+	set(IDRIS_LLVM_RUST_FLAGS -Ctarget-feature=-outline-atomics)
 	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Linux.cc)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_aarch64.h)
 	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
@@ -203,6 +205,7 @@ elseif(CMAKE_CXX_COMPILER_TARGET MATCHES "^aarch64-[^-]+-linux-gnu$" AND IDRIS_L
 	# arm64 Linux on 16 KiB pages (Pi 5 / Apple Silicon under Linux).
 	set(IDRIS_LLVM_PROGRAM_CPU -mcpu=cortex-a76)
 	set(IDRIS_LLVM_BASELINE_CPU -mcpu=cortex-a76)
+	set(IDRIS_LLVM_RUST_FLAGS -Ctarget-feature=-outline-atomics)
 	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Linux.cc)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_aarch64.h)
 	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
@@ -211,6 +214,10 @@ elseif(CMAKE_CXX_COMPILER_TARGET MATCHES "^arm64-apple-macosx" AND IDRIS_LLVM_PA
 	# Apple Silicon: apple-m1 less SSBS (for macOS virtualization guests).
 	set(IDRIS_LLVM_PROGRAM_CPU -mcpu=apple-m1+nossbs)
 	set(IDRIS_LLVM_BASELINE_CPU -mcpu=apple-m1+nossbs)
+	set(IDRIS_LLVM_RUST_FLAGS -Ctarget-feature=-ssbs -Zbranch-protection=bti,pac-ret)
+	string(REGEX REPLACE "^arm64-apple-macosx" "" macos_version "${CMAKE_C_COMPILER_TARGET}")
+	set(IDRIS_LLVM_RUST_ENV "MACOSX_DEPLOYMENT_TARGET=${macos_version}"
+		"IDRIS_LLVM_JOB_LINK=-Clink-arg=-Wl,-dead_strip_dylibs")
 	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Darwin.cc)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_aarch64.h)
 	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)

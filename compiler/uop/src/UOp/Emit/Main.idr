@@ -144,6 +144,7 @@ discoverToolchain = do
       gmpDef = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
   hasGmp <- exists gmpDef
   pure ({ runtimeArchive := rtDir ++ "/libidris_rt.a"
+        , jobsBin := rtDir ++ "/idris-llvm-jobs"
         , runtimeCheckedArchive := rtDir ++ "/libidris_rt_checked.a"
         , gmpArchive := if hasGmp then Just gmpDef else Nothing
         } tc0)
