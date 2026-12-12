@@ -266,6 +266,7 @@ struct Slot {
     handle: UnsafeCell<Shard>,
     thread: UnsafeCell<pthread_t>,
     counters: Counters,
+    next_job: AtomicU64,
     inbox: Inbox,
 }
 
@@ -275,6 +276,7 @@ enum Work {
     Idle,
     Whole(Job, *mut c_void),
     Range(RangeJob, u64, *mut c_void),
+    Jobs(RangeJob, u64, *mut c_void),
 }
 
 impl Work {
@@ -294,6 +296,27 @@ impl Work {
                     let rem = total % count;
                     let begin = id * q + id.min(rem);
                     job(handle, begin, begin + q + u64::from(id < rem), ctx);
+                }
+                Self::Jobs(job, total, ctx) => {
+                    let rt = &*(*handle).rt;
+                    let mut victim = (*handle).id;
+                    let stride = u64::from(rt.count);
+                    // Each lane owns one residue class. Exhaust our own
+                    // work, then steal unclaimed indices from other lanes.
+                    // Only the claim must be atomic. Dispatch publishes
+                    // inputs and the join publishes completed outputs.
+                    for _ in 0..rt.count {
+                        let lane = rt.slot(victim);
+                        while let Ok(index) = lane.next_job.try_update(Relaxed, Relaxed, |n| {
+                            (n < total).then(|| n.saturating_add(stride))
+                        }) {
+                            job(handle, index, index + 1, ctx);
+                        }
+                        victim += 1;
+                        if victim == rt.count {
+                            victim = 0;
+                        }
+                    }
                 }
             }
         }

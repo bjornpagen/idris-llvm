@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 
-use super::{Runtime, Shard, Work, dispatch, idris_rt_shard_open, idris_rt_shard_shutdown};
+use super::{
+    Relaxed, Runtime, Shard, Work, dispatch, idris_rt_shard_open, idris_rt_shard_shutdown,
+};
 use core::{
     ffi::c_void,
     mem::MaybeUninit,
@@ -11,6 +13,11 @@ use core::{
 
 /// A single dispatcher. Neither handles nor pending jobs escape this owner.
 pub struct Pool(NonNull<Runtime>);
+
+enum Partition {
+    Contiguous,
+    Independent,
+}
 
 /// A contiguous interval borrowed until this callback returns. The worker
 /// owns its scratch storage and may reuse it at the next dispatch.
@@ -43,6 +50,30 @@ impl Pool {
     where
         F: for<'a> Fn(Chunk<'a, T>) + Sync,
     {
+        self.schedule(output, operation, Partition::Contiguous);
+    }
+
+    /// Independent, uneven work. A free worker can claim another worker's
+    /// pending job. Completion order never changes the result's index.
+    pub fn for_each_job<T: Send, F>(&mut self, output: &mut [T], operation: F)
+    where
+        F: Fn(usize, &mut T) + Sync,
+    {
+        self.schedule(
+            output,
+            |chunk| {
+                for (offset, item) in chunk.items.iter_mut().enumerate() {
+                    operation(chunk.start + offset, item);
+                }
+            },
+            Partition::Independent,
+        );
+    }
+
+    fn schedule<T: Send, F>(&mut self, output: &mut [T], operation: F, partition: Partition)
+    where
+        F: for<'a> Fn(Chunk<'a, T>) + Sync,
+    {
         if output.is_empty() {
             return;
         }
@@ -54,7 +85,19 @@ impl Pool {
         // The pool mutex publishes the immutable task and joins every
         // pending worker before returning. The raw pointer cannot outlive it.
         let context = ptr::from_ref(&task).cast_mut().cast();
-        dispatch(self.0.as_ptr(), Work::Range(invoke::<T, F>, count, context));
+        let rt = unsafe { self.0.as_ref() };
+        let work = match partition {
+            Partition::Independent if rt.count > 1 && count > u64::from(rt.count) => {
+                // Exclusive pool access prevents a new batch from resetting
+                // a cursor while the previous dispatch is still borrowing it.
+                for i in 0..rt.count {
+                    rt.slot(i).next_job.store(u64::from(i), Relaxed);
+                }
+                Work::Jobs(invoke::<T, F>, count, context)
+            }
+            _ => Work::Range(invoke::<T, F>, count, context),
+        };
+        dispatch(self.0.as_ptr(), work);
     }
 }
 
@@ -80,8 +123,8 @@ unsafe extern "C" fn invoke<T: Send, F>(
     if begin == end {
         return;
     }
-    // Work::Range partitions by quotient and remainder. Only materialize our
-    // slice, so another worker can simultaneously borrow its own interval.
+    // Ranges partition by quotient and remainder. Independent jobs claim
+    // unique singletons. Only materialize the interval this worker owns.
     unsafe {
         let task = &*context.cast::<Task<'_, T, F>>();
         let start = begin as usize;
