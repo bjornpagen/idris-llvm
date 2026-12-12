@@ -6,3 +6,8 @@ package = "rust-search"
 path = "memchr::memchr"
 as = "findByte"
 result = "index-of:#2"
+
+[[import]]
+path = "byte_windows::prefix"
+as = "takePrefix"
+result = "prefix-of:#1:#2"

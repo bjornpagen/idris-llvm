@@ -24,6 +24,7 @@ cp examples/search/Main.idr "$work/"
 cd "$work"
 sh package/upstream/with-package.sh "$stock" --cg chez --total -Werror -p rust-search -o first-zero Main.idr
 sh package/upstream/with-package.sh build/exec/first-zero package/native/bitcode/memchr-*.bc
+sh package/upstream/with-package.sh build/exec/first-zero package/native/bitcode/memchr-*.bc 5
 ```
 
 `with-package.sh` runs the command with the generated package and library directories on the search path. It works from outside the build directory. Keep the generated package intact. Only use a dedicated output directory, since regeneration replaces it. Each generation repeats selection. A dependency's source can change without changing a lockfile. The receipt covers the published files and can be checked without compiling again.
@@ -31,6 +32,8 @@ sh package/upstream/with-package.sh build/exec/first-zero package/native/bitcode
 ## What the example establishes
 
 The selection names `memchr::memchr` and requests an index in its second argument. The generated core checks a Rust `for<'a> fn(u8, &'a [u8]) -> Option<usize>`. At the Idris boundary, `measure` packages the observed length with the buffer. `findByte` returns `IO (Either BoundaryError (Maybe (Fin n)))`. Absence and invalid results have different representations. `before` constructs a bounded view without copying the prefix. The bound describes an index in the measured buffer. It says nothing about subsequent writes through other aliases.
+
+An optional byte count limits the search to a prefix. The second import, [`byte_windows::prefix`](examples/search/project/slices/src/lib.rs), returns `Option<&[u8]>`. The extractor checks which input supplies the lifetime. That alone cannot prove the slice starts at byte zero. The core checks the range for a nonempty prefix and returns only its length. An empty prefix retains the owner and exposes no bytes. The Idris result is `IO (Either BoundaryError (Maybe (Window n k)))`. An oversized request returns `Right Nothing` when the count fits the transport. The erased bound lets `windowBytes` expose a `SizedBuffer k` to `findByte` using the existing buffer. No Rust reference survives the call.
 
 The native archive expects a borrowed buffer object and its byte count. The Chez adapter sees a data pointer. These addresses differ by the native buffer header. The generated leaf library has no panic handler. Its static-library root supplies one when the composition is freestanding. The native output includes the verified binary LLVM members, machine frame observations, wrapper ABI and native descriptors. A wrapper frame size is local to that function. It does not bound the transitive call graph.
 

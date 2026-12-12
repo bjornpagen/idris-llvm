@@ -350,8 +350,12 @@ width : {k : Nat} -> Window n k -> Nat
 width {k} _ = k
 
 export
+windowBytes : Window n k -> SizedBuffer k
+windowBytes (MkWindow (MkSized buf) _) = MkSized buf
+
+export
 at : Window n k -> Fin k -> IO Bits8
-at (MkWindow (MkSized buf) _) i = getBits8 buf (cast (finToNat i))
+at window = readAt (windowBytes window)
 
 0 withinOwner : (i : Fin n) -> LTE (S (finToNat i)) n
 withinOwner FZ     = LTESucc LTEZero

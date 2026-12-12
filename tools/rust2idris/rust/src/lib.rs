@@ -792,49 +792,30 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
                 }
                 core_args.push(format!("v{i}"));
             }
-            ParamContract::SharedByteSlice { .. } | ParamContract::OwnedCopyMutSlice { .. } => {
+            ParamContract::SharedByteSlice { .. }
+            | ParamContract::OwnedCopyMutSlice { .. }
+            | ParamContract::SharedStr { .. } => {
                 needs_unsafe = true;
                 ffi_params.push(format!("p{i}_ptr: *const u8"));
                 ffi_params.push(format!("p{i}_len: i64"));
-                if is_native {
-                    conversions.push(format!(
-                        "    if p{i}_len < 0 || p{i}_len > isize::MAX as i64 || p{i}_ptr.is_null() {{ return {err_ret}; }}"
-                    ));
-                    conversions.push(format!(
-                        "    let v{i}: &[u8] = if p{i}_len == 0 {{ &[] }} else {{ unsafe {{ core::slice::from_raw_parts(p{i}_ptr.add(R2I_BUFFER_HEADER_BYTES), p{i}_len as usize) }} }};"
-                    ));
+                // Native callers pass an object, Chez passes its payload and
+                // may supply a null address for an empty bytevector.
+                let (null, payload) = if is_native {
+                    (format!("p{i}_ptr.is_null()"), format!("p{i}_ptr.add(R2I_BUFFER_HEADER_BYTES)"))
                 } else {
-                    conversions.push(format!(
-                        "    if p{i}_len < 0 || p{i}_len > isize::MAX as i64 {{ return {err_ret}; }}"
-                    ));
-                    conversions.push(format!(
-                        "    let v{i}: &[u8] = if p{i}_len == 0 {{ &[] }} else if p{i}_ptr.is_null() {{ return {err_ret}; }} else {{ unsafe {{ core::slice::from_raw_parts(p{i}_ptr, p{i}_len as usize) }} }};"
-                    ));
-                }
-                core_args.push(format!("v{i}"));
-            }
-            ParamContract::SharedStr { .. } => {
-                needs_unsafe = true;
-                ffi_params.push(format!("p{i}_ptr: *const u8"));
-                ffi_params.push(format!("p{i}_len: i64"));
-                if is_native {
-                    conversions.push(format!(
-                        "    if p{i}_len < 0 || p{i}_len > isize::MAX as i64 || p{i}_ptr.is_null() {{ return {err_ret}; }}"
-                    ));
-                    conversions.push(format!(
-                        "    let v{i}_bytes: &[u8] = if p{i}_len == 0 {{ &[] }} else {{ unsafe {{ core::slice::from_raw_parts(p{i}_ptr.add(R2I_BUFFER_HEADER_BYTES), p{i}_len as usize) }} }};"
-                    ));
-                } else {
-                    conversions.push(format!(
-                        "    if p{i}_len < 0 || p{i}_len > isize::MAX as i64 {{ return {err_ret}; }}"
-                    ));
-                    conversions.push(format!(
-                        "    let v{i}_bytes: &[u8] = if p{i}_len == 0 {{ &[] }} else if p{i}_ptr.is_null() {{ return {err_ret}; }} else {{ unsafe {{ core::slice::from_raw_parts(p{i}_ptr, p{i}_len as usize) }} }};"
-                    ));
-                }
+                    (format!("(p{i}_len != 0 && p{i}_ptr.is_null())"), format!("p{i}_ptr"))
+                };
                 conversions.push(format!(
-                    "    let Ok(v{i}) = core::str::from_utf8(v{i}_bytes) else {{ return {err_ret}; }};"
+                    "    if p{i}_len < 0 || p{i}_len > isize::MAX as i64 || {null} {{ return {err_ret}; }}"
                 ));
+                conversions.push(format!(
+                    "    let v{i}: &[u8] = if p{i}_len == 0 {{ &[] }} else {{ unsafe {{ core::slice::from_raw_parts({payload}, p{i}_len as usize) }} }};"
+                ));
+                if matches!(p, ParamContract::SharedStr { .. }) {
+                    conversions.push(format!(
+                        "    let Ok(v{i}) = core::str::from_utf8(v{i}) else {{ return {err_ret}; }};"
+                    ));
+                }
                 core_args.push(format!("v{i}"));
             }
             ParamContract::OpaqueHandle { access, .. } => {

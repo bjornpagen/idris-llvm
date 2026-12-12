@@ -6,8 +6,13 @@ version = 4
 name = "byte-search"
 version = "0.1.0"
 dependencies = [
+ "byte-windows",
  "memchr",
 ]
+
+[[package]]
+name = "byte-windows"
+version = "0.1.0"
 
 [[package]]
 name = "memchr"
