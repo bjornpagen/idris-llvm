@@ -132,8 +132,10 @@ deferBindLet cb fc lenv rig val ty sc b0 =
       else do
         ioTy <- if isLamVal val then pure True else isIOType (substStaticEnv lenv ty)
         if ioTy
-          then let (cTm, caps) = abstractRuntimeLocals fc lenv val
-               in ok (if isNil caps then VStatic cTm else VStaticCap cTm caps, b0)
+          then do
+            prepVal <- prepareStatic lenv val
+            let (cTm, caps) = abstractRuntimeLocals fc lenv prepVal
+            ok (if isNil caps then VStatic cTm else VStaticCap cTm caps, b0)
           else bindLocalArg cb fc lenv rig val ty b0
 
 unwrapDelayedArg : Term vars -> Maybe (Term vars)

@@ -539,11 +539,14 @@ mutual
                           matchAlt (ConCase cname _ cargs sc :: rest) = do
                             fullC <- toFullNames cname
                             if fullD == fullC
-                              then let fArgs = drop (minus (length hArgs) (length cargs)) hArgs
-                                       fVals = map (\fa => let (ct, cs) = abstractRuntimeLocals fc bEnv fa
-                                                           in if isNil cs then VStatic ct else VStaticCap ct cs) fArgs
-                                   in bindL (bindCaseVars fc (show fullC) cargs fVals lenv) $ \env' =>
-                                        lowerTree cb fc leaf env' sc tgt bx
+                              then do
+                                let fArgs = drop (minus (length hArgs) (length cargs)) hArgs
+                                fVals <- traverse (\fa => do
+                                  pfa <- prepareStatic bEnv fa
+                                  let (ct, cs) = abstractRuntimeLocals fc bEnv pfa
+                                  pure (if isNil cs then VStatic ct else VStaticCap ct cs)) fArgs
+                                bindL (bindCaseVars fc (show fullC) cargs fVals lenv) $ \env' =>
+                                  lowerTree cb fc leaf env' sc tgt bx
                               else matchAlt rest
                           matchAlt (_ :: rest) = matchAlt rest
                       matchAlt alts

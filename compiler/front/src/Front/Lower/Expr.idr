@@ -111,7 +111,8 @@ inferAppHeadTy _ _ _ = ok Nothing
 mutual
   packPolyFn : FC -> Nat -> LocalEnv vars -> Term vars -> FnBuilder -> LowerM (UOpId, FnBuilder)
   packPolyFn fc sid lenv lamTm b0 = do
-    let (capTm0, capVals) = abstractRuntimeLocals fc lenv lamTm
+    prepLam <- prepareStatic lenv lamTm
+    let (capTm0, capVals) = abstractRuntimeLocals fc lenv prepLam
     capTm <- toFullNames capTm0
     let capTys = map snd capVals
         capKey = termKey capTm ++ "|" ++ show capTys

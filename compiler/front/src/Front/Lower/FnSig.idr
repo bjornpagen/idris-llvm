@@ -245,74 +245,112 @@ mentionsArrayCore (Bind _ _ (Pi _ _ _ d) sc) = mentionsArrayCore d || mentionsAr
 mentionsArrayCore (TDelayed _ _ t)           = mentionsArrayCore t
 mentionsArrayCore _                          = False
 
-InertVars : Scope -> Type
-InertVars vars = {0 nm : Name} -> (idx : Nat) -> (0 p : IsVar nm idx vars) -> Bool
+ctorErasedArgFlags : {auto c : Ref Ctxt Defs} -> Name -> Nat -> Core (Maybe (List Bool))
+ctorErasedArgFlags cn ar = do
+  defs <- get Ctxt
+  mDef <- lookupCtxtExact cn defs.gamma
+  mDef' <- case mDef of
+             Just d  => pure (Just d)
+             Nothing => toFullNames cn >>= \fullC => lookupCtxtExact fullC defs.gamma
+  pure (map (\d => peel ar d.type) mDef')
+  where
+    peel : {0 vs : Scope} -> Nat -> Term vs -> List Bool
+    peel Z _ = []
+    peel (S k) (Bind _ _ (Pi _ rig _ _) sc) = isErased rig :: peel k sc
+    peel (S k) _ = replicate (S k) False
 
--- A constructor field may itself be a complete constructor tree. Count
--- arguments along each spine independently. Calls and opaque captures keep
--- the original let, even when hidden inside static syntax.
-total
-inertField : InertVars vars -> Nat -> Term vars -> Bool
-inertField localVal n (App _ f a)             = inertField localVal (S n) f && inertField localVal 0 a
-inertField _        n (Ref _ (DataCon _ ar) _) = n == ar
-inertField _        _ (Ref _ (TyCon _) _)     = True
-inertField localVal n (Erased _ (Dotted t))   = inertField localVal n t
-inertField localVal n (As _ _ _ p)            = inertField localVal n p
-inertField localVal Z (Local _ _ i p)         = localVal i p
-inertField _        Z (Erased _ Placeholder)  = True
-inertField _        Z (PrimVal _ _)           = True
-inertField _        Z (TType _ _)             = True
-inertField localVal Z (TDelayed _ _ t)        = inertField localVal 0 t
-inertField _        _ _                       = False
+-- A constructor field may itself be a complete constructor tree. Erased (0-quantity)
+-- constructor arguments never execute at runtime and are skipped, so private type
+-- synonyms or type expressions in erased slots cannot keep a dead reconstruction alive.
+-- Non-erased calls and opaque captures keep the original let.
+mutual
+  inertCtorArgs : {auto c : Ref Ctxt Defs} -> {0 outer, vars : Scope} -> Nat -> LocalEnv outer ->
+                  Name -> Nat -> List (Term vars) -> Core Bool
+  inertCtorArgs depth outerEnv cn ar args = do
+    Just flags <- ctorErasedArgFlags cn ar | Nothing => pure False
+    checkArgs flags args
+    where
+      checkArgs : List Bool -> List (Term vars) -> Core Bool
+      checkArgs [] [] = pure True
+      checkArgs (True :: fs) (_ :: as) = checkArgs fs as
+      checkArgs (False :: fs) (a :: as) = do
+        okA <- inertField depth outerEnv a
+        if okA then checkArgs fs as else pure False
+      checkArgs _ _ = pure False
 
-total
-inertLocal : LocalEnv vars -> InertVars vars
-inertLocal env i p = case lookupLocal i env p of
-  VRuntime {}   => True
-  VRefined {}   => True
-  VErased       => True
-  VStatic tm    => inertField (\_, _ => False) 0 tm
-  VStaticCap {} => False
+  lookupInertAt : {auto c : Ref Ctxt Defs} -> {0 outer : Scope} -> Nat -> LocalEnv outer -> Core Bool
+  lookupInertAt _ LNil = pure False
+  lookupInertAt Z (LCons v _) = case v of
+    VRuntime {}   => pure True
+    VRefined {}   => pure True
+    VErased       => pure True
+    VStatic tm    => inertField 0 LNil tm
+    VStaticCap {} => pure False
+  lookupInertAt (S k) (LCons _ rest) = lookupInertAt k rest
 
-total
-reconstruction : InertVars vars -> Nat -> Term vars -> Bool
-reconstruction localVal n (App _ f a) = reconstruction localVal (S n) f && inertField localVal 0 a
-reconstruction _ n (Ref _ (DataCon _ ar) _) = n == ar
-reconstruction _ _ _ = False
+  inertField : {auto c : Ref Ctxt Defs} -> {0 outer, vars : Scope} -> Nat -> LocalEnv outer ->
+               Term vars -> Core Bool
+  inertField depth outerEnv tm = case unwindApp tm of
+    (Ref _ (DataCon _ ar) cn, args) =>
+      if length args == ar then inertCtorArgs depth outerEnv cn ar args else pure False
+    (Ref _ (TyCon _) _, _)     => pure True
+    (Erased _ (Dotted t), [])  => inertField depth outerEnv t
+    (As _ _ _ p, [])           => inertField depth outerEnv p
+    (Local _ _ i _, [])        => if i < depth then pure True else lookupInertAt (minus i depth) outerEnv
+    (Erased _ Placeholder, []) => pure True
+    (PrimVal _ _, [])          => pure True
+    (TType _ _, [])            => pure True
+    (TDelayed _ _ _, [])       => pure True
+    (TDelay _ _ _ _, [])       => pure True
+    (Bind _ _ (Lam {}) _, [])  => pure True
+    _                          => pure False
 
-total
-underBinder : InertVars vars -> InertVars (x :: vars)
-underBinder _ Z First = True
-underBinder localVal (S i) (Later p) = localVal i p
+reconstruction : {auto c : Ref Ctxt Defs} -> {0 outer, vars : Scope} -> Nat -> LocalEnv outer ->
+                 Term vars -> Core Bool
+reconstruction depth outerEnv tm = case unwindApp tm of
+  (Ref _ (DataCon _ ar) cn, args) =>
+    if length args == ar then inertCtorArgs depth outerEnv cn ar args else pure False
+  _ => pure False
 
--- Drop an unused reconstruction before closing replaces its fields with
--- placeholders. Shrinking checks uses in types as well as in values.
-total
-prepareStaticGo : InertVars vars -> Term vars -> Term vars
-prepareStaticGo env (Bind fc x (Let lfc r v ty) sc) =
-  let v'   = prepareStaticGo env v
-      body = prepareStaticGo (underBinder env) sc
-      keep = Bind fc x (Let lfc r v' ty) body
-  in if not (isErased r) && reconstruction env 0 v'
-       then fromMaybe keep (shrink body (Drop Refl)) else keep
-prepareStaticGo env (Bind fc x (PLet lfc r v ty) sc) =
-  let v'   = prepareStaticGo env v
-      body = prepareStaticGo (underBinder env) sc
-      keep = Bind fc x (PLet lfc r v' ty) body
-  in if not (isErased r) && reconstruction env 0 v'
-       then fromMaybe keep (shrink body (Drop Refl)) else keep
-prepareStaticGo env (Bind fc x b sc) =
-  Bind fc x b (prepareStaticGo (underBinder env) sc)
-prepareStaticGo env (App fc f a) = App fc (prepareStaticGo env f) (prepareStaticGo env a)
-prepareStaticGo env (TDelay fc r t a) = TDelay fc r t (prepareStaticGo env a)
-prepareStaticGo env (TForce fc r a) = TForce fc r (prepareStaticGo env a)
-prepareStaticGo env (As fc u a p) = As fc u a (prepareStaticGo env p)
-prepareStaticGo env (Erased fc (Dotted t)) = Erased fc (Dotted (prepareStaticGo env t))
-prepareStaticGo _ tm = tm
+-- Drop an unused reconstruction (or unused erased binding) before closing replaces
+-- its fields with placeholders. Shrinking checks uses in types as well as in values.
+prepareStaticGo : {auto c : Ref Ctxt Defs} -> {0 outer, vars : Scope} -> Nat -> LocalEnv outer ->
+                  Term vars -> Core (Term vars)
+prepareStaticGo depth outerEnv (Bind fc x (Let lfc r v ty) sc) = do
+  v'   <- prepareStaticGo depth outerEnv v
+  body <- prepareStaticGo (S depth) outerEnv sc
+  let keep = Bind fc x (Let lfc r v' ty) body
+  case shrink body (Drop Refl) of
+    Nothing    => pure keep
+    Just body' =>
+      if isErased r then pure body'
+      else do
+        isRec <- reconstruction depth outerEnv v'
+        pure (if isRec then body' else keep)
+prepareStaticGo depth outerEnv (Bind fc x (PLet lfc r v ty) sc) = do
+  v'   <- prepareStaticGo depth outerEnv v
+  body <- prepareStaticGo (S depth) outerEnv sc
+  let keep = Bind fc x (PLet lfc r v' ty) body
+  case shrink body (Drop Refl) of
+    Nothing    => pure keep
+    Just body' =>
+      if isErased r then pure body'
+      else do
+        isRec <- reconstruction depth outerEnv v'
+        pure (if isRec then body' else keep)
+prepareStaticGo depth outerEnv (Bind fc x b sc) =
+  Bind fc x b <$> prepareStaticGo (S depth) outerEnv sc
+prepareStaticGo depth outerEnv (App fc f a) =
+  [| App (pure fc) (prepareStaticGo depth outerEnv f) (prepareStaticGo depth outerEnv a) |]
+prepareStaticGo depth outerEnv (TDelay fc r t a) = TDelay fc r t <$> prepareStaticGo depth outerEnv a
+prepareStaticGo depth outerEnv (TForce fc r a) = TForce fc r <$> prepareStaticGo depth outerEnv a
+prepareStaticGo depth outerEnv (As fc u a p) = As fc u a <$> prepareStaticGo depth outerEnv p
+prepareStaticGo depth outerEnv (Erased fc (Dotted t)) = Erased fc . Dotted <$> prepareStaticGo depth outerEnv t
+prepareStaticGo _ _ tm = pure tm
 
-public export total
-prepareStatic : LocalEnv vars -> Term vars -> Term vars
-prepareStatic env = prepareStaticGo (inertLocal env)
+public export
+prepareStatic : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> LocalEnv vars -> Term vars -> Core (Term vars)
+prepareStatic env = prepareStaticGo 0 env
 
 ||| Peel static vs runtime arguments of a function type at a call site using the
 ||| same `classifyPiSlot` telescope rule as `classifyFnParams`.
@@ -352,7 +390,7 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
                  else bindL (partitionCallArgs fc k (subst ph cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
                         ok (SAErased :: sArgs, rArgs, retT)
            SlotStaticOnly => do
-             let prepArg = prepareStatic lenv arg
+             prepArg <- prepareStatic lenv arg
              hasRt <- hasRuntimeArg lenv prepArg
              if not hasRt
                then do
@@ -361,12 +399,23 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
                    ok (sa :: sArgs, rArgs, retT)
                else do
                  let (capTm0, caps) = abstractRuntimeLocals fc lenv prepArg
-                 capTm <- toFullNames capTm0
-                 let sa = SACap capTm (map snd caps)
-                 bindL (partitionCallArgs fc k (subst ph cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
-                   ok (sa :: sArgs, map (RtVal . fst) caps ++ rArgs, retT)
+                 if isNil caps
+                   then do
+                     domHead <- normaliseHead dom
+                     normArg0 <- normaliseTypeTerm capTm0
+                     normArg <- case domHead of
+                                  TType _ _ => pure normArg0
+                                  _         => maskIndicesClosed False normArg0
+                     let sa = SAStatic normArg
+                     bindL (partitionCallArgs fc k (subst (staticArgCodSubst fc sa) cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+                       ok (sa :: sArgs, rArgs, retT)
+                   else do
+                     capTm <- toFullNames capTm0
+                     let sa = SACap capTm (map snd caps)
+                     bindL (partitionCallArgs fc k (subst ph cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+                       ok (sa :: sArgs, map (RtVal . fst) caps ++ rArgs, retT)
            SlotDependent => do
-             let prepArg = prepareStatic lenv arg
+             prepArg <- prepareStatic lenv arg
              hasRt <- hasRuntimeArg lenv prepArg
              if not hasRt
                then do

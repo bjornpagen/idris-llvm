@@ -205,6 +205,33 @@ refineLocalEnv refs lenv = go 0 lenv
                  _                          => v
       in LCons v' (go (S i) rest)
 
+data CapSlots : Scope -> Type where
+  CSNil  : CapSlots []
+  CSCons : (nm : Name) -> (envI : Nat) -> (subI : Nat) -> (uid : UOpId) -> (ty : Ty) ->
+           CapSlots sc -> CapSlots (nm :: sc)
+
+mkCapSlots : Nat -> List (Nat, Nat, UOpId, Ty) -> (sc : Scope ** (SizeOf sc, CapSlots sc))
+mkCapSlots _ [] = ([] ** (zero, CSNil))
+mkCapSlots n ((envI, subI, uid, ty) :: rs) =
+  let nm = MN (known Kx) (cast n) in
+  case mkCapSlots (S n) rs of
+    (sc ** (sz, cs)) => (nm :: sc ** (suc sz, CSCons nm envI subI uid ty cs))
+
+findCapSlot : FC -> CapSlots sc -> Nat -> Nat -> Maybe (Term sc)
+findCapSlot _ CSNil _ _ = Nothing
+findCapSlot fc (CSCons _ k s _ _ rest) envI subI =
+  if k == envI && s == subI then Just (Local fc Nothing 0 First)
+  else map weaken (findCapSlot fc rest envI subI)
+
+||| Wrap only the capture slots that remain free in `t`, dropping dead captures
+||| structurally via `shrink` so no `SACap` can carry unused capture lambdas.
+pruneWrapCaps : FC -> CapSlots sc -> Term sc -> List (UOpId, Ty) -> (ClosedTerm, List (UOpId, Ty))
+pruneWrapCaps _ CSNil t acc = (t, acc)
+pruneWrapCaps fc (CSCons nm _ _ u ty rest) t acc =
+  case shrink t (Drop Refl) of
+    Just t' => pruneWrapCaps fc rest t' acc
+    Nothing => pruneWrapCaps fc rest (Bind fc nm (Lam fc top Explicit (Erased fc Placeholder)) t) ((u, ty) :: acc)
+
 ||| Abstract live runtime locals of `tm` in `lenv` into leading `Lam` binders,
 ||| returning a closed template and the runtime capture list in outer-to-inner order.
 public export
@@ -216,54 +243,43 @@ abstractRuntimeLocals fc lenv (Local _ _ idx p) =
     VStaticCap cTm cCaps => (cTm, cCaps); VStatic sTm => (sTm, []); VErased => (Erased fc Placeholder, [])
     VRuntime u t _ => (idLam, [(u, t)]);  VRefined u t _ => (idLam, [(u, t)])
 abstractRuntimeLocals fc lenv tm =
-  let slots = collectCaptureSlotsSet (liveFreeIndicesSet 0 tm) lenv
-      mkScope : Nat -> List (Nat, Nat, UOpId, Ty) -> (sc : Scope ** SizeOf sc)
-      mkScope _ []        = ([] ** zero)
-      mkScope n (_ :: rs) = case mkScope (S n) rs of (sc ** sz) => (MN (known Kx) (cast n) :: sc ** suc sz)
-  in case mkScope 0 slots of
-       (capSc ** capSz) =>
-         let findCapVar : (sc : Scope) -> Nat -> Nat -> List (Nat, Nat, UOpId, Ty) -> Maybe (Term sc)
-             findCapVar (_ :: scRest) envI subI ((k, s, _, _) :: rs) =
-               if k == envI && s == subI then Just (Local fc Nothing 0 First)
-               else map weaken (findCapVar scRest envI subI rs)
-             findCapVar _ _ _ _ = Nothing
-             wClosed : ClosedTerm -> Term capSc
-             wClosed ct = replace {p = Term} (appendNilRightNeutral capSc) (weakenNs capSz ct)
-             betaApply : Term capSc -> List (Term capSc) -> Term capSc
-             betaApply (Bind _ _ (Lam {}) sc) (a :: as) = betaApply (subst a sc) as
-             betaApply fn args = foldl (\acc, a => App fc acc a) fn args
+  let slots = collectCaptureSlotsSet (liveFreeIndicesSet 0 tm) lenv in
+  case mkCapSlots 0 slots of
+    (capSc ** (capSz, capSlots)) =>
+      let wClosed : ClosedTerm -> Term capSc
+          wClosed ct = replace {p = Term} (appendNilRightNeutral capSc) (weakenNs capSz ct)
+          betaApply : Term capSc -> List (Term capSc) -> Term capSc
+          betaApply (Bind _ _ (Lam {}) sc) (a :: as) = betaApply (subst a sc) as
+          betaApply fn args = foldl (\acc, a => App fc acc a) fn args
 
-             buildSlot : Nat -> LocalVal -> Term capSc
-             buildSlot i (VRuntime {}) =
-               fromMaybe (Erased fc Placeholder) (findCapVar capSc i 0 slots)
-             buildSlot i (VRefined _ _ stm) =
-               fromMaybe (wClosed stm) (findCapVar capSc i 0 slots)
-             buildSlot _ (VStatic stm) = wClosed stm
-             buildSlot i (VStaticCap cTm cCaps) =
-               let collectSub : Nat -> List (UOpId, Ty) -> List (Term capSc)
-                   collectSub _ []        = []
-                   collectSub j (_ :: rs) = fromMaybe (Erased fc Placeholder) (findCapVar capSc i j slots) :: collectSub (S j) rs
-               in betaApply (wClosed cTm) (collectSub 0 cCaps)
-             buildSlot _ VErased = Erased fc Placeholder
+          buildSlot : Nat -> LocalVal -> Term capSc
+          buildSlot i (VRuntime {}) =
+            fromMaybe (Erased fc Placeholder) (findCapSlot fc capSlots i 0)
+          buildSlot i (VRefined _ _ stm) =
+            fromMaybe (wClosed stm) (findCapSlot fc capSlots i 0)
+          buildSlot _ (VStatic stm) = wClosed stm
+          buildSlot i (VStaticCap cTm cCaps) =
+            let collectSub : Nat -> List (UOpId, Ty) -> List (Term capSc)
+                collectSub _ []        = []
+                collectSub j (_ :: rs) = fromMaybe (Erased fc Placeholder) (findCapSlot fc capSlots i j) :: collectSub (S j) rs
+            in betaApply (wClosed cTm) (collectSub 0 cCaps)
+          buildSlot _ VErased = Erased fc Placeholder
 
-             stripDeadPLets : {0 vs : Scope} -> Term vs -> Term vs
-             stripDeadPLets (Bind bfc x (PLet lfc rig v t) sc) =
-               let v'  = stripDeadPLets v
-                   sc' = stripDeadPLets sc
-               in if isErased rig || not (NatSet.elem 0 (liveFreeIndicesSet 0 sc))
-                    then subst v' sc'
-                    else Bind bfc x (PLet lfc rig v' t) sc'
-             stripDeadPLets (Bind bfc x (Let lfc rig v t) sc) = Bind bfc x (Let lfc rig (stripDeadPLets v) t) (stripDeadPLets sc)
-             stripDeadPLets (Bind bfc x (Lam lfc rig info dom) sc) = Bind bfc x (Lam lfc rig info dom) (stripDeadPLets sc)
-             stripDeadPLets (App afc f a)        = App afc (stripDeadPLets f) (stripDeadPLets a)
-             stripDeadPLets (TDelay dfc r t a)   = TDelay dfc r t (stripDeadPLets a)
-             stripDeadPLets (TForce ffc r a)     = TForce ffc r (stripDeadPLets a)
-             stripDeadPLets (As afc u a p)       = As afc u (stripDeadPLets a) (stripDeadPLets p)
-             stripDeadPLets other                = other
+          stripDeadPLets : {0 vs : Scope} -> Term vs -> Term vs
+          stripDeadPLets (Bind bfc x (PLet lfc rig v t) sc) =
+            let v'  = stripDeadPLets v
+                sc' = stripDeadPLets sc
+            in if isErased rig || not (NatSet.elem 0 (liveFreeIndicesSet 0 sc))
+                 then subst v' sc'
+                 else Bind bfc x (PLet lfc rig v' t) sc'
+          stripDeadPLets (Bind bfc x (Let lfc rig v t) sc) = Bind bfc x (Let lfc rig (stripDeadPLets v) t) (stripDeadPLets sc)
+          stripDeadPLets (Bind bfc x (Lam lfc rig info dom) sc) = Bind bfc x (Lam lfc rig info dom) (stripDeadPLets sc)
+          stripDeadPLets (App afc f a)        = App afc (stripDeadPLets f) (stripDeadPLets a)
+          stripDeadPLets (TDelay dfc r t a)   = TDelay dfc r t (stripDeadPLets a)
+          stripDeadPLets (TForce ffc r a)     = TForce ffc r (stripDeadPLets a)
+          stripDeadPLets (As afc u a p)       = As afc u (stripDeadPLets a) (stripDeadPLets p)
+          stripDeadPLets other                = other
 
-             body : Term capSc
-             body = stripDeadPLets (closeUnderEnv buildSlot lenv tm)
-             wrapLams : (sc : Scope) -> Term sc -> ClosedTerm
-             wrapLams [] t         = t
-             wrapLams (nm :: rs) t = wrapLams rs (Bind fc nm (Lam fc top Explicit (Erased fc Placeholder)) t)
-         in (wrapLams capSc body, reverse (map (\(_, _, u, t) => (u, t)) slots))
+          body : Term capSc
+          body = stripDeadPLets (closeUnderEnv buildSlot lenv tm)
+      in pruneWrapCaps fc capSlots body []
