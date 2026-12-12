@@ -10,6 +10,11 @@ depends = base, idris-linear
 
 modules = Array,
           Array.Core,
+          Array.ML.Contract,
+          Array.ML.View,
+          Array.ML.Ops,
+          Array.ML.Session,
+          Array.ML,
           Array.World,
           Linear.Bytes,
           Linear.Parser,
