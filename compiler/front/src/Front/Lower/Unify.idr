@@ -128,7 +128,8 @@ mutual
   liveFreeList _ [] = []; liveFreeList d (t :: ts) = liveFreeIndices d t ++ liveFreeList d ts
 
 mutual
-  ||| Alpha-canonical De Bruijn term key (ignores binder names, LazyReason, As, Dotted).
+  ||| Alpha-canonical De Bruijn term key. Delayed type indices distinguish
+  ||| constructors even when their payloads share a runtime layout.
   public export
   termKey : Term vars -> String
   termKey (Local _ _ idx _)            = "L" ++ show idx
@@ -142,7 +143,7 @@ mutual
   termKey (Bind _ _ (PVTy _ r t) sc)   = "PT(" ++ rigTag r ++ "," ++ termKey t ++ "," ++ termKey sc ++ ")"
   termKey (App _ f a)                  = "(" ++ termKey f ++ " " ++ termKey a ++ ")"
   termKey (As _ _ _ p)                 = termKey p
-  termKey (TDelayed _ _ t)             = "D(" ++ termKey t ++ ")"
+  termKey (TDelayed _ r t)             = "D(" ++ show r ++ "," ++ termKey t ++ ")"
   termKey (TDelay _ _ ty a)            = "d(" ++ termKey ty ++ "," ++ termKey a ++ ")"
   termKey (TForce _ _ t)               = "f(" ++ termKey t ++ ")"
   -- Numeric constants of different widths can have identical display text.
@@ -202,6 +203,7 @@ collectCtorStaticBinds ctorTy scrutTy = peel 0 ctorTy
     matchSt k t1 (Erased _ (Dotted p2))   = matchSt k t1 p2
     matchSt _ _ (Erased _ _)              = []
     matchSt k (Local _ _ dbIdx _) t2      = if dbIdx < k then [(minus (minus k 1) dbIdx, t2)] else []
+    matchSt k (TDelayed _ r a) (TDelayed _ s b) = if r == s then matchSt k a b else []
     matchSt k (App _ f1 a1) (App _ f2 a2) = matchSt k f1 f2 ++ matchSt k a1 a2
     matchSt _ _ _                         = []
 
@@ -255,7 +257,16 @@ binderParamMap relPos tyArgs = peel 0
     matchPat : {0 vs : Scope} -> Nat -> Term vs -> ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
     matchList : {0 vs : Scope} -> Nat -> List (Term vs) -> List ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
 
+    matchPat depth (As _ _ _ p) val acc = matchPat depth p val acc
+    matchPat depth pat (As _ _ _ v) acc = matchPat depth pat v acc
+    matchPat depth (Erased _ (Dotted p)) val acc = matchPat depth p val acc
+    matchPat depth pat (Erased _ (Dotted v)) acc = matchPat depth pat v acc
+    -- The same binder may occur again under a masked index.
+    matchPat _ _ (Erased _ _) acc = Just acc
     matchPat depth (Local _ _ dbIdx _) val acc = Just (insert (cast (minus (minus depth 1) dbIdx)) val acc)
+    matchPat depth (TDelayed _ r a) (TDelayed _ s b) acc =
+      if r == s then matchPat depth a b acc
+      else if compatible r s then Just acc else Nothing
     matchPat depth pat val acc =
       let (ph, pArgs) = unwindApp pat
           (vh, vArgs) = unwindApp val
@@ -277,11 +288,12 @@ binderParamMap relPos tyArgs = peel 0
     go argIdx depth (rArg :: rest) acc =
       if NatSet.elem argIdx relPos
         then case getAt argIdx tyArgs of
-               Just (Erased _ Placeholder) => go (S argIdx) depth rest acc
                Just val => matchPat depth rArg val acc >>= go (S argIdx) depth rest
                Nothing  => go (S argIdx) depth rest acc
         else go (S argIdx) depth rest acc
 
     peel : {0 vs : Scope} -> Nat -> Term vs -> Maybe (IntMap ClosedTerm)
     peel d (Bind _ _ (Pi {}) sc) = peel (S d) sc
+    peel d (As _ _ _ p)          = peel d p
+    peel d (Erased _ (Dotted p)) = peel d p
     peel d tm                    = go 0 d (snd (unwindApp tm)) empty

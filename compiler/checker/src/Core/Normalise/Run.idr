@@ -386,8 +386,8 @@ rebase _ b = b
 ||| (`slotAsked`).
 public export
 localAsked : (idx : Nat) -> (0 _ : IsVar nm idx vars) -> LocalEnv free vars -> AskedOf
-localAsked Z First (ConsL x _) = slotAsked x
-localAsked (S idx) (Later p) (ConsL _ locs) = localAsked idx p locs
+localAsked Z _ (ConsL x _) = slotAsked x
+localAsked (S idx) p (ConsL _ locs) = localAsked idx (dropLater p) locs
 localAsked idx p (FrameL len hl vec) = slotAsked (index1 vec (natToFinLT idx {prf = isVarLT hl p}))
 localAsked _ First EmptyL impossible
 localAsked _ (Later _) EmptyL impossible
@@ -1526,9 +1526,9 @@ inertBlocker (Builtin {}) Refl _ impossible
 public export
 localBlocker : Maybe Bool -> {idx : Nat} -> (0 _ : IsVar nm idx free) -> Env Term free -> Blocker
 localBlocker (Just False) _ _ = Rigid
-localBlocker _ {idx = Z} First (Let {} :: _) = Waiting OfTheRun OnLocalLet
-localBlocker _ {idx = Z} First (_ :: _) = Rigid
-localBlocker mrig {idx = S k} (Later p) (_ :: env) = localBlocker mrig p env
+localBlocker _ {idx = Z} _ (Let {} :: _) = Waiting OfTheRun OnLocalLet
+localBlocker _ {idx = Z} _ (_ :: _) = Rigid
+localBlocker mrig {idx = S k} p (_ :: env) = localBlocker mrig (dropLater p) env
 
 ||| What a value a walk scrutinised and could not take apart stops on, as
 ||| the question its own reader asks: the blocker a name's run stopped on
