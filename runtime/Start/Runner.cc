@@ -37,17 +37,15 @@ constexpr size_t outsideBytes = IDRIS_RT_OUTSIDE_STACK_BYTES;
 // is the target's, so no tool restates it.
 constexpr uint64_t toolCpuFeatures = rt::platform::featureBitsOf(IDRIS_RT_PROGRAM_CPU_FEATURES);
 
-// What the runner keeps for the threads that run the runtime's code: a
-// name of its own, since inside rt::start `PerThread` is the template.
-using Kept = rt::start::PerThread<rt::alloc::threads>;
+// Only the program runs while the runner waits for it to finish.
+const rt::platform::Guard *activeGuard = nullptr;
 
 // A fault on its thread's stack guard: the compiler sized the stack from
 // every frame the code on it can stack, so reaching the guard is its bug,
 // or the runtime's. Any other fault is not the runner's, and returning gives
 // it the action it had before.
 void onFault(uintptr_t address) {
-  if (const rt::platform::Guard *guard = Kept::keptGuard();
-      guard != nullptr && guard->holds(address))
+  if (activeGuard != nullptr && activeGuard->holds(address))
     rt::end::end(rt::end::StackExhausted{});
 }
 
@@ -59,17 +57,14 @@ struct Task {
   rt::platform::Guard guard;
 };
 
-// The thread adopts the heap before fn runs, as a tool's worker does as it
-// starts. The task's guard lies in the runner's region, which run gives
-// back, so the thread keeps it only while fn runs.
+// The guard belongs to the task and is valid until the runner joins it.
 void *runTask(void *argument) {
   auto &task = *static_cast<Task *>(argument);
   rt::platform::useSignalStack(task.signalStack, task.signalSize);
-  Kept::keepGuard(&task.guard);
-  rt::alloc::adoptThread();
+  activeGuard = &task.guard;
   task.fn(task.arg);
-  rt::alloc::releaseThreadFrames();
-  Kept::keepGuard(nullptr);
+  rt::alloc::releaseFrames();
+  activeGuard = nullptr;
   return nullptr;
 }
 
@@ -101,7 +96,7 @@ idris_rt_ran rt::start::run(void (*fn)(void *), void *arg, const idris_rt_stack_
       __builtin_add_overflow(plan.signal_bytes, outsideBytes, &need) ||
       __builtin_add_overflow(need, rt::platform::signalStackMinimum(), &need) ||
       !pages(need, 0, signal) || __builtin_add_overflow(guard * 2, stack, &region) ||
-      __builtin_add_overflow(region, signal, &region) || !Kept::prepare())
+      __builtin_add_overflow(region, signal, &region))
     return IDRIS_RT_REFUSED;
   char *base = rt::alloc::reserveFirst(region);
   if (base == nullptr)
@@ -112,12 +107,10 @@ idris_rt_ran rt::start::run(void (*fn)(void *), void *arg, const idris_rt_stack_
     rt::platform::release(base, region);
     return IDRIS_RT_REFUSED;
   }
-  Kept::keep({guard, stack, need});
   rt::platform::catchFaults(onFault);
   auto low = reinterpret_cast<uintptr_t>(base);
   Task task{fn, arg, signalLow, signal, {low, low + guard}};
   bool ran = rt::platform::runThread(runTask, &task, stackLow, stack);
-  Kept::keep({});
   rt::platform::release(base, region);
   return ran ? IDRIS_RT_RAN : IDRIS_RT_REFUSED;
 }

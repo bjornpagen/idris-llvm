@@ -19,8 +19,7 @@
 // committed, a commit that a strict host refuses being then a refusal,
 // never memory handed out unusable. Its configuration is HeapConfig below,
 // composed from snmalloc's parts as its own configurations are, whose
-// source of chunks is the span and whose allocators are as many as the
-// archive's threads (Threads, Alloc.h).
+// source of chunks is the span. The runner serializes access to one allocator.
 #include "Alloc/Alloc.h"
 #include "End/End.h"
 #include "Platform/Platform.h"
@@ -147,41 +146,15 @@ struct LimitRange {
   };
 };
 
-class HeapConfig;
-
-// Who makes the heap's allocators, the part of snmalloc's configuration the
-// archive's threads decide. Under One the runtime makes the one allocator
-// itself, in the image, as the heap is set up (OneAllocator, below), so no
-// pool holds allocators, and since it is the one, every free is its own and
-// no message can reach it. Under Many snmalloc's pool makes each thread's as
-// the thread adopts the heap, and gives it to a later thread once its own
-// ends.
-template <Threads> struct Allocators;
-
-template <> struct Allocators<Threads::One> {
-  static constexpr snmalloc::Flags Options{.AllocIsPoolAllocated = false,
-                                           .SingleAllocator = true};
-  static void make() noexcept;
-};
-
-template <> struct Allocators<Threads::Many> {
-  static constexpr snmalloc::Flags Options{};
-  using GlobalPoolState = snmalloc::PoolState<snmalloc::Allocator<HeapConfig>>;
-  static GlobalPoolState &pool() { return allocators; }
-  // Each thread's allocator is made as the thread adopts the heap.
-  static void make() noexcept {}
-
-private:
-  SNMALLOC_REQUIRE_CONSTINIT inline static GlobalPoolState allocators;
-};
-
 // snmalloc's configuration over the span: its fixed-range shape (a bounded
 // page map over the one span, initialised explicitly), its standard ranges
 // with the limit after the count of committed memory, no client metadata or
 // domestication, since every pointer the runtime frees is a cell of its own
-// heap, and the archive's allocators.
-class HeapConfig final : public snmalloc::CommonConfig, public Allocators<threads> {
+// heap. Every free returns to the same allocator, with no allocator pool.
+class HeapConfig final : public snmalloc::CommonConfig {
 public:
+  static constexpr snmalloc::Flags Options{.AllocIsPoolAllocated = false,
+                                           .SingleAllocator = true};
   using Pal = rt::alloc::Pal;
   using ClientMeta = snmalloc::NoClientMetaDataProvider;
   using PagemapEntry = snmalloc::DefaultPagemapEntry<ClientMeta>;
@@ -300,9 +273,8 @@ private:
                 "a map of whole granules is a reservation of whole pages");
 };
 
-// The one allocator, under One: zeroed data of the image, so it is no byte
-// of the file and its pages are committed as making it first touches them,
-// and made by initialise once the span it takes its chunks from is set.
+// The allocator lives in zeroed data of the image. Its pages are committed
+// as initialise constructs it after reserving the heap span.
 // Its address is a constant of the link, which every allocation and free
 // in a program reads as its allocator.
 class OneAllocator {
@@ -326,8 +298,6 @@ private:
 // class it is not yet, so the slot could not be constant-initialized there.
 SNMALLOC_REQUIRE_CONSTINIT OneAllocator::Slot OneAllocator::slot;
 
-inline void Allocators<Threads::One>::make() noexcept { OneAllocator::make(); }
-
 // The continuation every allocation takes: a block, never a null. What no
 // allocation can meet ends the process as out of memory, its output
 // written first and nothing allocated on the way down; the language
@@ -342,7 +312,7 @@ void *flushAllAndRetry(size_t size) noexcept;
 struct Ends {
   static void *success(void *p, size_t, bool = false) { return p; }
   static void *failure(size_t size) noexcept {
-    if constexpr (threads == Threads::One && !checked)
+    if constexpr (!checked)
       return flushAllAndRetry(size);
     rt::end::end(rt::end::OutOfMemory{});
   }
@@ -354,24 +324,7 @@ namespace snmalloc {
 using Config = rt::alloc::HeapConfig;
 } // namespace snmalloc
 
-// How snmalloc finds a thread's allocator, which it takes from the
-// preprocessor, so the archive's threads are read here as a token too:
-// IDRIS_RT_THREADS names a case of Threads (Alloc.h, where a name that is
-// none fails to compile), and these name which.
-// - One: the one allocator, which snmalloc reaches through its hook for an
-//   allocator it does not make (ThreadAllocExternal): nothing is per
-//   thread, and no allocation tests for an allocator or makes one.
-// - Many: each thread's, in a thread-local slot, made from the pool as the
-//   thread adopts the heap. Its teardown is _malloc_thread_cleanup, none of
-//   snmalloc's others, which need a static destructor (pthread keys
-//   register one with [[gnu::destructor]]) or the C++ runtime; neither
-//   glibc nor libSystem calls it, so a tool's thread that ends keeps its
-//   cache, a cost bounded by the threads a compilation starts.
-#define IDRIS_RT_THREADS_One 1
-#define IDRIS_RT_THREADS_Many 0
-#define IDRIS_RT_ONE_THREAD(threads) IDRIS_RT_ONE_THREAD_OF(threads)
-#define IDRIS_RT_ONE_THREAD_OF(threads) IDRIS_RT_THREADS_##threads
-#if IDRIS_RT_ONE_THREAD(IDRIS_RT_THREADS)
+// snmalloc reaches the allocator directly through its external allocator hook.
 #define SNMALLOC_EXTERNAL_THREAD_ALLOC
 class ThreadAllocExternal {
 public:
@@ -379,9 +332,6 @@ public:
     return rt::alloc::OneAllocator::get();
   }
 };
-#else
-#define SNMALLOC_USE_THREAD_CLEANUP
-#endif
 
 #define SNMALLOC_PROVIDE_OWN_CONFIG
 #include <snmalloc/snmalloc.h>
@@ -447,7 +397,7 @@ SNMALLOC_REQUIRE_CONSTINIT SmallBin smallBins[smallBinCount]{};
 }
 
 [[gnu::noinline]] void *flushAllAndRetry(size_t size) noexcept {
-  if constexpr (threads == Threads::One && !checked) {
+  if constexpr (!checked) {
     bool any = false;
     for (SmallBin &b : smallBins) {
       while (void *cur = b.head) {
@@ -468,17 +418,8 @@ bool initialise(size_t limit) noexcept {
   if (!HeapConfig::init(rt::platform::heapSpan(size_t{1} << regionBits),
                         rt::platform::addressSpaceLimit(), limit))
     return false;
-  Allocators<threads>::make();
+  OneAllocator::make();
   return true;
-}
-
-// snmalloc's own test of a thread's allocator, which makes it where there
-// is none: under Many the thread's, from the pool, whose memory the host
-// refusing is the process out of memory, as an allocation's is; under One
-// the test is snmalloc's no-op, the one allocator being made.
-void adoptThread() noexcept {
-  snmalloc::ThreadAlloc::CheckInit::check_init([] {}, [](snmalloc::Alloc *) {},
-                                               [] { rt::end::end(rt::end::OutOfMemory{}); });
 }
 
 char *reserveFirst(size_t size) noexcept {
@@ -519,7 +460,7 @@ void release(void *block) { snmalloc::dealloc(block); }
 // A block of `size` bytes for a counted cell, as the allocator gave it,
 // which the checked runtime counts as the cell its maker heads.
 [[gnu::always_inline]] void *newBlock(size_t size) {
-  if constexpr (threads == Threads::One && !checked) {
+  if constexpr (!checked) {
     if (size > 0 && size <= smallBinMaxBytes) {
       SmallBin &b = smallBins[(size - 1) >> 3];
       if (void *p = b.head) [[likely]] {
@@ -560,19 +501,17 @@ void release(void *block) { snmalloc::dealloc(block); }
     freeCell(cell);
     return;
   }
-  if constexpr (threads == Threads::One) {
-    if (size > 0 && size <= smallBinMaxBytes) {
-      const size_t sc = (size - 1) >> 3;
-      SmallBin &b = smallBins[sc];
-      if (b.count < smallBinCap) [[likely]] {
-        *static_cast<void **>(cell) = b.head;
-        b.head = cell;
-        ++b.count;
-        return;
-      }
-      flushSmallBin(sc, cell);
+  if (size > 0 && size <= smallBinMaxBytes) {
+    const size_t sc = (size - 1) >> 3;
+    SmallBin &b = smallBins[sc];
+    if (b.count < smallBinCap) [[likely]] {
+      *static_cast<void **>(cell) = b.head;
+      b.head = cell;
+      ++b.count;
       return;
     }
+    flushSmallBin(sc, cell);
+    return;
   }
   freeCellSlow(cell);
 }

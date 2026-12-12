@@ -4,8 +4,7 @@
 # C++ with no exceptions, no RTTI and no C++ library at link time, built into
 # static archives (`libidris_rt.a`, `libidris_rt_checked.a`, and optional
 # `libidris_rt_tpu.a`) linked directly by pure-Idris `idris-llvm`.
-# Every program links the runtime with no C++ library, so it has its own
-# profile, not the tools'.
+# The native compiler and the programs it compiles use the same archive.
 
 set(IDRIS_LLVM_THIRD_PARTY "${PROJECT_SOURCE_DIR}/third_party")
 foreach(file
@@ -30,10 +29,8 @@ endif()
 # carries what it finds of the system, and what is ours: the step of its
 # size classes (a cell of a header and two fields, 24 bytes, is a size
 # class of its own), the target entry's page, and its own small STL, since
-# the runtime links no C++ library. How it finds a thread's allocator and
-# ends a thread, which a header-only build leaves to its user, is
-# Alloc/Cells.cc's, by the archive's threads; its one mitigation is
-# idris_rt_allocator's, which alone compiles it.
+# the runtime links no C++ library. Alloc/Cells.cc owns the heap and is
+# the only unit that compiles the allocator.
 set(SNMALLOC_HEADER_ONLY_LIBRARY ON CACHE BOOL "" FORCE)
 set(SNMALLOC_BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(SNMALLOC_MIN_ALLOC_STEP_SIZE 8 CACHE STRING "" FORCE)
@@ -126,9 +123,7 @@ set(IDRIS_RT_SOURCES
 # beside the sources; the runtime's numeric meanings shared with the compiler
 # (Numeric/), each freestanding; and the target entry's list of the
 # processor features programs may be compiled to use, which cpu_features.h
-# includes and idris-llvm reads too. TARGET, a runtime archive,
-# carries them with SCOPE: idris_rt to the link check, and the tools'
-# runtime, idris_rt_threads, to every library that links it.
+# includes and idris-llvm reads too. The archive exports its public headers.
 set(IDRIS_RT_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Tables")
 set(IDRIS_RT_HEADER_DEFINITIONS
@@ -231,13 +226,8 @@ set(IDRIS_RT_UNIT_DEFINITIONS
 	${IDRIS_LLVM_SIMDUTF_DEFINITIONS}
 )
 
-# How TARGET compiles the runtime's units: the profile, the warnings, the
-# vendored libraries' headers and what they are told; CHECKED is 1 for the
-# checked runtime (rt::alloc::checked, Alloc/Alloc.h), 0 for the one every
-# program links and the tools'; THREADS names how many threads use its heap
-# (rt::alloc::threads): One for a program's runtime, Many for the tools'.
-# Each is its archive's fact.
-function(idris_rt_compile target checked threads)
+# Each consumer of the counted heap must agree on its cell bookkeeping.
+function(idris_rt_compile target checked)
 	target_include_directories(${target} SYSTEM PRIVATE
 		${IDRIS_LLVM_SIMDUTF_INCLUDE_DIRECTORIES}
 		"${IDRIS_LLVM_THIRD_PARTY}/fast_float/include"
@@ -249,20 +239,19 @@ function(idris_rt_compile target checked threads)
 		# with the system's first. The target entry's one number.
 		IDRIS_RT_PAGE_SIZE=${IDRIS_LLVM_PAGE_SIZE}
 		IDRIS_RT_CHECKED=${checked}
-		IDRIS_RT_THREADS=${threads}
 	)
 	target_link_libraries(${target} PRIVATE idris_llvm_runtime_profile idris_llvm_warnings)
 endfunction()
 
 # The allocator, Alloc/Cells.cc: an object of ARCHIVE's own, compiled as
-# the archive's units are (CHECKED and THREADS its facts) and linted as
+# the archive's units are and linted as
 # they are, and the one unit that sees snmalloc's headers and is told its
 # one mitigation, so the allocator is compiled once, where its fast paths
 # inline into newCell, newBlock and freeCell.
-function(idris_rt_allocator archive checked threads)
+function(idris_rt_allocator archive checked)
 	add_library(${archive}_allocator OBJECT Alloc/Cells.cc)
 	idris_rt_headers(${archive}_allocator PRIVATE)
-	idris_rt_compile(${archive}_allocator ${checked} ${threads})
+	idris_rt_compile(${archive}_allocator ${checked})
 	# snmalloc's one mitigation: a reservation stays inaccessible until
 	# snmalloc commits it, so a reservation is address space alone and a
 	# commit a strict host refuses is snmalloc's refusal, out of memory
@@ -282,9 +271,7 @@ endfunction()
 # the runtime's include directories, the generated one among them, from the
 # one list above (the runtime's tests compile against the ABI), and the
 # vendored headers a unit of the runtime includes; what its headers and
-# every unit of it are told, from the lists above; and the archive's own
-# facts, CHECKED and THREADS, by which idris_rt.h names the record of the
-# program and the start of the runtime a unit is compiled for. The page is
+# every unit of it are told, and the archive's accounting policy. The page is
 # the one thing a test gives itself, since a test builds parts of the
 # runtime for another page size.
 list(TRANSFORM IDRIS_RT_INCLUDE_DIRECTORIES PREPEND "-I" OUTPUT_VARIABLE IDRIS_RT_C_FLAGS)
@@ -296,21 +283,18 @@ list(APPEND IDRIS_RT_C_FLAGS "-isystem${IDRIS_LLVM_THIRD_PARTY}/fast_float/inclu
 foreach(definition IN LISTS IDRIS_RT_HEADER_DEFINITIONS IDRIS_RT_UNIT_DEFINITIONS)
 	list(APPEND IDRIS_RT_C_FLAGS "-D${definition}")
 endforeach()
-function(idris_rt_c_flags archive checked threads)
-	set(flags ${IDRIS_RT_C_FLAGS} "-DIDRIS_RT_CHECKED=${checked}" "-DIDRIS_RT_THREADS=${threads}")
+function(idris_rt_c_flags archive checked)
+	set(flags ${IDRIS_RT_C_FLAGS} "-DIDRIS_RT_CHECKED=${checked}")
 	list(JOIN flags "\n" text)
 	file(GENERATE
 		OUTPUT "$<TARGET_FILE_DIR:${archive}>/$<TARGET_FILE_PREFIX:${archive}>$<TARGET_FILE_BASE_NAME:${archive}>.c-flags"
 		CONTENT "${text}\n")
 endfunction()
 
-# A runtime archive's facts, CHECKED and THREADS, given once: its units
-# compiled with them, its allocator, and the flags a C unit compiled for it
-# takes.
-function(idris_rt_archive archive checked threads)
-	idris_rt_compile(${archive} ${checked} ${threads})
-	idris_rt_allocator(${archive} ${checked} ${threads})
-	idris_rt_c_flags(${archive} ${checked} ${threads})
+function(idris_rt_archive archive checked)
+	idris_rt_compile(${archive} ${checked})
+	idris_rt_allocator(${archive} ${checked})
+	idris_rt_c_flags(${archive} ${checked})
 endfunction()
 
 # ARCHIVE is a runtime, and a binary links one: CMake refuses a target
@@ -340,7 +324,7 @@ add_library(idris_rt STATIC
 	$<TARGET_OBJECTS:idris_rt_ryu>
 )
 idris_rt_headers(idris_rt PUBLIC)
-idris_rt_archive(idris_rt 0 One)
+idris_rt_archive(idris_rt 0)
 idris_rt_one_per_binary(idris_rt)
 
 # The checked runtime: the same units, in which a cell that dies keeps its
@@ -356,32 +340,9 @@ add_library(idris_rt_checked STATIC
 	$<TARGET_OBJECTS:idris_rt_ryu>
 )
 idris_rt_headers(idris_rt_checked PRIVATE)
-idris_rt_archive(idris_rt_checked 1 One)
+idris_rt_archive(idris_rt_checked 1)
 idris_rt_one_per_binary(idris_rt_checked)
 set_target_properties(idris_rt_checked PROPERTIES CXX_CLANG_TIDY ""
-	ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
-
-# The tools' runtime: the same units built for many threads, each thread
-# with its own allocator, and one unit more, the entry points that start a
-# tool's other threads (Start/Threads.cc), which no program's runtime has
-# and which the lint graph reads as it reads the units idris_rt compiles.
-# idris-llvm, its sibling tools and the unit tests link its native code,
-# where the folders call it on MLIR's worker threads; no program links it.
-add_library(idris_rt_thread_starts OBJECT Start/Threads.cc)
-idris_rt_headers(idris_rt_thread_starts PRIVATE)
-idris_rt_compile(idris_rt_thread_starts 0 Many)
-add_library(idris_rt_threads STATIC
-	${IDRIS_RT_SOURCES}
-	$<TARGET_OBJECTS:idris_rt_thread_starts>
-	$<TARGET_OBJECTS:idris_rt_simdutf>
-	$<TARGET_OBJECTS:idris_rt_ryu>
-)
-idris_rt_headers(idris_rt_threads PUBLIC)
-idris_rt_archive(idris_rt_threads 0 Many)
-idris_rt_one_per_binary(idris_rt_threads)
-# Its bigs call GMP, so whatever links it links GMP.
-target_link_libraries(idris_rt_threads INTERFACE ${IDRIS_LLVM_GMP})
-set_target_properties(idris_rt_threads PROPERTIES CXX_CLANG_TIDY ""
 	ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
 # The same number for the tests, which build parts of the runtime for

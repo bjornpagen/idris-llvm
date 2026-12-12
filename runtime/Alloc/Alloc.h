@@ -24,20 +24,6 @@ namespace rt::alloc {
 // this constant differs, and the shipped one holds no count.
 inline constexpr bool checked = IDRIS_RT_CHECKED != 0;
 
-// How many threads use the heap, a constant of each archive as `checked` is
-// (IDRIS_RT_THREADS names the case, runtime/CMakeLists.txt). One in the
-// runtimes programs link: every program the frontend accepts runs on one
-// thread, since the registry refuses every thread primitive and the
-// runner's first thread waits for the program's while it runs, so at most
-// one thread uses the heap at a time, the thread create and the join
-// ordering them. There the heap is one allocator at an address the link
-// fixes, and nothing of the runtime is per thread. Many in the tools'
-// archive, libidris_rt_threads.a, whose shard workers share the heap: each
-// thread has its allocator, made as it adopts the heap. The same sources build
-// both; only this constant differs.
-enum class Threads { One, Many };
-inline constexpr Threads threads = Threads::IDRIS_RT_THREADS;
-
 // The info of a heap cell that died in the checked runtime: its upper half
 // set, which no live cell's info has, a live cell's being its tag alone.
 inline constexpr uint32_t freedInfo = ~(IDRIS_RT_TAG_LIMIT - 1u);
@@ -50,40 +36,15 @@ inline constexpr unsigned heapAddressBits = 48;
 // Sets the heap up, once, before anything allocates: the span its chunks
 // are reserved from, from an address aligned to the region Apple's
 // prefetcher reads; the page map over that span, reserved and committed a
-// page at a time as chunks come; snmalloc's state, and under One its one
+// page at a time as chunks come; snmalloc's state and its one
 // allocator; and the host's limit on committed memory (`limit`, SIZE_MAX
 // for none), which an allocation past it meets as out of memory. False when
 // the system refuses the page map's address space, which is the process
 // running out of memory.
 bool initialise(size_t limit) noexcept;
 
-// The calling thread takes up the heap, before it allocates or frees
-// anything: under Many its allocator is made now, at the thread's start,
-// rather than at its first allocation, mid-work, and a host that refuses its
-// memory ends the process as out of memory; under One nothing is made, the
-// one allocator being initialise's.
-void adoptThread() noexcept;
-
-// Headerless LIFO frame-stack state (5 pointers, zero constructors). Under
-// `Threads::Many` each shard worker embeds its own `FrameStack` inside its
-// `Worker` record (outliving macOS `dyld` TLV teardown) so `endWorker` frees
-// every chunk reliably without relying on TLS destruction order.
-struct FrameStack {
-  char *first;
-  char *top;
-  char *limit;
-  void *newest;
-  void *spare;
-};
-
-// Bind the calling thread's frame stack to caller-owned storage (`Threads::Many`).
-void bindThreadFrames(FrameStack *fs) noexcept;
-
-// Release every heap chunk held by `fs` and zero its pointers.
-void releaseFrameStack(FrameStack &fs) noexcept;
-
-// Release any heap chunks kept on the calling thread's current LIFO frame stack.
-void releaseThreadFrames() noexcept;
+// Return all frame chunks after the program finishes.
+void releaseFrames() noexcept;
 
 // `size` bytes of address space, whole pages, from the span's start, before
 // any chunk: the runner's stacks, which so lie in the heap's first region.

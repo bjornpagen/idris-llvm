@@ -58,46 +58,8 @@ const idris_rt_str *argument(int64_t i);
 idris_rt_ran run(void (*fn)(void *), void *arg, const idris_rt_stack_plan &plan,
                  size_t limit) noexcept;
 
-// What the runner gave fn's thread: the guard, the stack, and the signal
-// stack's need (the plan's with the host's own part) before it is rounded
-// to pages.
-struct Given {
-  size_t guard, stack, signal;
-};
-
-// What the runner keeps for the threads that run the runtime's code, by the
-// archive's threads: each thread's stack guard, which the fault handler
-// reads on the thread a fault is met on (keepGuard, keptGuard, null where
-// none is kept), once the runner has prepared for them; and what it gave
-// fn's thread while fn runs (keep), which a tool's other threads take too.
-template <rt::alloc::Threads> struct PerThread;
-
-// One: fn's thread is the one thread that keeps a guard, and only while fn
-// runs, when the process's first thread waits for it and meets no fault, so
-// the guard is one plain datum; no other thread takes the sizes.
-template <> struct PerThread<rt::alloc::Threads::One> {
-  static bool prepare() noexcept { return true; }
-  static void keep(const Given &) noexcept {}
-  static void keepGuard(rt::platform::Guard *guard) noexcept { kept = guard; }
-  static rt::platform::Guard *keptGuard() noexcept { return kept; }
-
-private:
-  inline static rt::platform::Guard *kept = nullptr;
-};
-
-// Many: each thread's guard in the platform's slot of the thread, prepared
-// with what gives back a tool's worker's record of its guard as the worker
-// ends; and the sizes, which each worker takes (Threads.cc, in the tools'
-// runtime alone).
-template <> struct PerThread<rt::alloc::Threads::Many> {
-  static bool prepare() noexcept;
-  static void keep(const Given &given) noexcept;
-  static void keepGuard(rt::platform::Guard *guard) noexcept { rt::platform::keepGuard(guard); }
-  static rt::platform::Guard *keptGuard() noexcept { return rt::platform::keptGuard(); }
-};
-
 // GMP's memory functions, over the runtime's allocator (Alloc/Gmp.cc),
-// which the runner sets once, before any thread that may use GMP starts.
+// which the runner sets once before the program starts.
 void pointGmp() noexcept;
 
 } // namespace rt::start

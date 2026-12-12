@@ -12,10 +12,7 @@
  * followed by a letter, so none of them is a runtime function's.
  *
  * A program inlines the runtime's bitcode where that pays and links the rest
- * natively, so what a program does not call is not in its executable.
- * idris-llvm links the same code natively, built for its many threads: the
- * folders of the string and big ops call it, so a primitive has one
- * implementation at compile time and at runtime. */
+ * natively. Only code the program calls remains in its executable. */
 #ifndef IDRIS_RT_H
 #define IDRIS_RT_H
 
@@ -264,17 +261,6 @@ typedef enum idris_rt_ran { IDRIS_RT_RAN, IDRIS_RT_REFUSED } idris_rt_ran;
  * does. */
 idris_rt_ran idris_rt_run_on_stack(void (*fn)(void *), void *arg, const idris_rt_stack_plan *plan,
                                    const char *name, size_t name_bytes);
-/* The bytes of the stack the runner gave fn's thread, the plan's with the
- * host's own part, in pages: a tool gives each of its threads as many.
- * This and idris_rt_start_thread are the tools' runtime's alone
- * (libidris_rt_threads.a, whose heap serves many threads): a program runs
- * on one thread, and the runtime it links defines neither. */
-uint64_t idris_rt_thread_stack_bytes(void);
-/* Run first on each other thread a tool starts, on it: a signal stack as
- * fn's thread has, given back as the thread ends; its stack's guard known
- * to the fault handler, so reaching it is the tool's internal error; and
- * the heap adopted, the thread's allocator made before it runs anything. */
-void idris_rt_start_thread(void);
 /* What a process may still commit before its host kills it, as a Linux
  * host's cgroup files under root state it: "" for this host's own, or a
  * directory where a test planted a host's proc/self/cgroup,

@@ -28,25 +28,16 @@ struct Chunk {
   char *end;
 };
 
-// Under `Threads::One` (single-threaded user programs) the stack lives in plain
-// static globals with zero TLS; under `Threads::Many` (sharded runtime) each
-// worker binds `g_bound_stack` to the `FrameStack` embedded in its `Worker`
-// record (`Start/Threads.cc`) so chunks are freed in `endWorker` even after
-// macOS `dyld` tears down `thread_local` storage.
-#define IDRIS_RT_FRAMES_THREADS_One 1
-#define IDRIS_RT_FRAMES_THREADS_Many 0
-#define IDRIS_RT_FRAMES_ONE_OF(t) IDRIS_RT_FRAMES_THREADS_##t
-#define IDRIS_RT_FRAMES_ONE(t) IDRIS_RT_FRAMES_ONE_OF(t)
-#if IDRIS_RT_FRAMES_ONE(IDRIS_RT_THREADS)
-rt::alloc::FrameStack g_stack{};
-inline rt::alloc::FrameStack &curStack() noexcept { return g_stack; }
-#else
-thread_local rt::alloc::FrameStack g_default_stack{};
-thread_local rt::alloc::FrameStack *g_bound_stack = nullptr;
-inline rt::alloc::FrameStack &curStack() noexcept {
-  return g_bound_stack != nullptr ? *g_bound_stack : g_default_stack;
-}
-#endif
+// The runner waits for the program to finish before it resumes.
+struct FrameStack {
+  char *first;
+  char *top;
+  char *limit;
+  Chunk *newest;
+  Chunk *spare;
+};
+
+FrameStack frames{};
 
 char *framesOf(Chunk *chunk) { return reinterpret_cast<char *>(chunk + 1); }
 
@@ -55,27 +46,26 @@ size_t bytesOf(const Chunk *chunk) {
 }
 
 // A chunk given back: the larger of it and the spare is kept.
-void giveBack(rt::alloc::FrameStack &fs, Chunk *chunk) {
-  auto *spare = static_cast<Chunk *>(fs.spare);
+void giveBack(Chunk *chunk) {
+  auto *spare = frames.spare;
   if (spare != nullptr && bytesOf(spare) >= bytesOf(chunk)) {
     rt::alloc::release(chunk);
     return;
   }
   if (spare != nullptr)
     rt::alloc::release(spare);
-  fs.spare = chunk;
+  frames.spare = chunk;
 }
 
 // A push the newest chunk has no room for: the spare when it holds the
 // frame, else a new chunk, sized as every chunk of a chain is
 // (rt::alloc::chunkBytes), after the newest.
 [[gnu::noinline]] char *pushPast(int64_t bytes) {
-  rt::alloc::FrameStack &fs = curStack();
   size_t frame = static_cast<size_t>(bytes);
-  auto *chunk = static_cast<Chunk *>(fs.spare);
-  auto *newest = static_cast<Chunk *>(fs.newest);
+  auto *chunk = frames.spare;
+  auto *newest = frames.newest;
   if (chunk != nullptr && bytesOf(chunk) - sizeof(Chunk) >= frame) {
-    fs.spare = nullptr;
+    frames.spare = nullptr;
   } else {
     size_t size = rt::alloc::chunkBytes(
         newest == nullptr ? 0 : bytesOf(newest), frame, sizeof(Chunk));
@@ -83,12 +73,12 @@ void giveBack(rt::alloc::FrameStack &fs, Chunk *chunk) {
     chunk->end = reinterpret_cast<char *>(chunk) + size;
   }
   chunk->older = newest;
-  chunk->olderTop = fs.top;
-  fs.newest = chunk;
-  fs.first = framesOf(chunk);
-  fs.limit = chunk->end;
-  fs.top = fs.first + frame;
-  return fs.first;
+  chunk->olderTop = frames.top;
+  frames.newest = chunk;
+  frames.first = framesOf(chunk);
+  frames.limit = chunk->end;
+  frames.top = frames.first + frame;
+  return frames.first;
 }
 
 // A pop that emptied the newest chunk: the chunk below it, where there is
@@ -96,58 +86,40 @@ void giveBack(rt::alloc::FrameStack &fs, Chunk *chunk) {
 // is kept as the spare or given back. The oldest chunk stays the newest
 // when it empties, so a push after it takes no chunk.
 [[gnu::noinline]] void popPast() {
-  rt::alloc::FrameStack &fs = curStack();
-  auto *chunk = static_cast<Chunk *>(fs.newest);
+  auto *chunk = frames.newest;
   if (chunk->older == nullptr)
     return;
-  fs.newest = chunk->older;
-  auto *next = static_cast<Chunk *>(fs.newest);
-  fs.first = framesOf(next);
-  fs.limit = next->end;
-  fs.top = chunk->olderTop;
-  giveBack(fs, chunk);
+  frames.newest = chunk->older;
+  auto *next = frames.newest;
+  frames.first = framesOf(next);
+  frames.limit = next->end;
+  frames.top = chunk->olderTop;
+  giveBack(chunk);
 }
 
 } // namespace
 
 namespace rt::alloc {
 
-void bindThreadFrames(FrameStack *fs) noexcept {
-#if !IDRIS_RT_FRAMES_ONE(IDRIS_RT_THREADS)
-  g_bound_stack = fs;
-#else
-  (void)fs;
-#endif
-}
-
-void releaseFrameStack(FrameStack &fs) noexcept {
-  if (fs.spare != nullptr) {
-    release(fs.spare);
-    fs.spare = nullptr;
-  }
-  auto *chunk = static_cast<Chunk *>(fs.newest);
-  while (chunk != nullptr) {
+void releaseFrames() noexcept {
+  if (frames.spare != nullptr)
+    release(frames.spare);
+  for (auto *chunk = frames.newest; chunk != nullptr;) {
     Chunk *older = chunk->older;
     release(chunk);
     chunk = older;
   }
-  fs.first = nullptr;
-  fs.top = nullptr;
-  fs.limit = nullptr;
-  fs.newest = nullptr;
+  frames = {};
 }
-
-void releaseThreadFrames() noexcept { releaseFrameStack(curStack()); }
 
 } // namespace rt::alloc
 
 // The next frame's `bytes` on the stack, contiguous: a bump of the top
 // when the newest chunk holds them. The frame's first byte.
 extern "C" [[gnu::always_inline]] char *idris_rt_frame_push(int64_t bytes) {
-  rt::alloc::FrameStack &fs = curStack();
-  if (bytes <= fs.limit - fs.top) [[likely]] {
-    char *frame = fs.top;
-    fs.top += bytes;
+  if (bytes <= frames.limit - frames.top) [[likely]] {
+    char *frame = frames.top;
+    frames.top += bytes;
     return frame;
   }
   return pushPast(bytes);
@@ -155,13 +127,12 @@ extern "C" [[gnu::always_inline]] char *idris_rt_frame_push(int64_t bytes) {
 
 // Where the top frame ends: its fields lie below, at the offsets of its
 // kind's size, and its tag just below.
-extern "C" [[gnu::always_inline]] char *idris_rt_frame_top(void) { return curStack().top; }
+extern "C" [[gnu::always_inline]] char *idris_rt_frame_top(void) { return frames.top; }
 
 // The top frame's `bytes` given back: the top put back by them, one
 // compare telling whether that emptied the newest chunk.
 extern "C" [[gnu::always_inline]] void idris_rt_frame_pop(int64_t bytes) {
-  rt::alloc::FrameStack &fs = curStack();
-  fs.top -= bytes;
-  if (fs.top == fs.first) [[unlikely]]
+  frames.top -= bytes;
+  if (frames.top == frames.first) [[unlikely]]
     popPast();
 }

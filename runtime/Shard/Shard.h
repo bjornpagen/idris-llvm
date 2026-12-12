@@ -2,15 +2,11 @@
 // Copyright (c) 2026 Bjorn Pagen
 // Freestanding persistent shared-nothing shard runtime (`libidris_rt_shard.a`).
 //
-// Each shard owns an isolated execution domain (`id in [0, count)`): a
-// persistent worker thread bootstrapped once with `hooks->start_thread()`
-// (adopting `snmalloc` `Threads::Many`, verified stack/signal guard, and an
-// isolated LIFO frame stack in `runtime/Alloc/Frames.cc`), an exclusive
-// cache-line-isolated bump scratch arena, and a bounded lock-free MPSC inbox
-// for ownership-transferring `is_send` messages.
+// Each worker has a private scratch arena and a bounded MPSC inbox.
+// A startup hook may initialize its own thread state. Workers cannot
+// concurrently mutate the program's counted heap or continuation stack.
 //
-// Kept as an optional archive separate from `libidris_rt.a` so single-threaded
-// user binaries link zero `pthread` and zero TLS symbols.
+// The worker object carries TLS and is linked only by clients of this API.
 #ifndef IDRIS_RT_SHARD_SHARD_H
 #define IDRIS_RT_SHARD_SHARD_H
 
