@@ -1,0 +1,740 @@
+// SPDX-License-Identifier: 0BSD
+// Copyright (c) 2026 Bjorn Pagen
+
+//! Cargo unit resolution, pinned toolchain discovery, standalone `rustc_private`
+//! extractor orchestration, and wrapper ABI verification.
+
+use r2i_contract::extract_wire::{
+    ExtractMode, ProbeItemRequest, ProbeReport, ProbeRequest, WrapperVerifyReport,
+};
+use r2i_contract::{
+    GenericArgSpec, ImportSpec, Manifest, PINNED_RUSTC_CHANNEL, PINNED_RUSTC_COMMIT, Refusal,
+    RefusalReason, SealedContract, sha256_bytes, sha256_str,
+};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Discovered local pinned tool paths (never hardcoded to machine-local lab paths).
+#[derive(Debug, Clone)]
+pub struct ToolchainPaths {
+    pub rustc: PathBuf,
+    pub cargo: PathBuf,
+    pub rust_sysroot: PathBuf,
+    pub rustc_host: String,
+    pub rustc_version: String,
+    pub llvm_bin: PathBuf,
+    pub idris2: PathBuf,
+    pub chez: PathBuf,
+}
+
+/// Resolved consumer Cargo workspace/package metadata.
+#[derive(Debug, Clone)]
+pub struct ConsumerCargoInfo {
+    pub cargo_toml: PathBuf,
+    pub cargo_lock: PathBuf,
+    pub cargo_lock_sha256: String,
+    pub dependencies_toml: String,
+    pub target_triple: String,
+    pub cpu: String,
+    pub page_size_bytes: u64,
+}
+
+/// Discover the pinned nightly Rust toolchain, LLVM 24 binaries, stock Idris 2, and Chez.
+pub fn discover_toolchain(repo_root: &Path) -> Result<ToolchainPaths, Refusal> {
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let candidate = repo_root.join(".toolchain").join("rustup");
+            candidate.exists().then_some(candidate)
+        });
+
+    let (rustc, cargo, rust_sysroot, rustc_version, rustc_host) =
+        discover_pinned_rust(rustup_home.as_deref())?;
+
+    let llvm_bin = std::env::var_os("LLVM_BIN")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LLVM").map(PathBuf::from))
+        .unwrap_or_else(|| repo_root.join(".toolchain").join("llvm").join("bin"));
+    if !llvm_bin.join("opt").exists() {
+        return Err(Refusal::new(
+            format!("LLVM 24 `opt` not found under {}", llvm_bin.display()),
+            "toolchain discovery (LLVM_BIN)",
+            RefusalReason::ToolchainMismatch,
+            "run `make bootstrap` or set LLVM_BIN to the pinned LLVM 24 bin directory",
+        ));
+    }
+
+    let idris2 = std::env::var_os("IDRIS2_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            repo_root
+                .join(".toolchain")
+                .join("idris2")
+                .join("bin")
+                .join("idris2")
+        });
+    if !idris2.exists() {
+        return Err(Refusal::new(
+            format!("stock Idris 2 binary not found at {}", idris2.display()),
+            "toolchain discovery (IDRIS2_BIN)",
+            RefusalReason::ToolchainMismatch,
+            "run `make bootstrap` or set IDRIS2_BIN to the pinned stock idris2 binary",
+        ));
+    }
+
+    let chez = std::env::var_os("CHEZ")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            repo_root
+                .join(".toolchain")
+                .join("chez")
+                .join("bin")
+                .join("scheme")
+        });
+    if !chez.exists() {
+        return Err(Refusal::new(
+            format!("Chez Scheme binary not found at {}", chez.display()),
+            "toolchain discovery (CHEZ)",
+            RefusalReason::ToolchainMismatch,
+            "run `make bootstrap` or set CHEZ to the pinned Chez Scheme binary",
+        ));
+    }
+
+    Ok(ToolchainPaths {
+        rustc,
+        cargo,
+        rust_sysroot,
+        rustc_host,
+        rustc_version,
+        llvm_bin,
+        idris2,
+        chez,
+    })
+}
+
+fn discover_pinned_rust(
+    rustup_home: Option<&Path>,
+) -> Result<(PathBuf, PathBuf, PathBuf, String, String), Refusal> {
+    let mut sysroot_cmd = Command::new("rustc");
+    sysroot_cmd
+        .arg(format!("+{PINNED_RUSTC_CHANNEL}"))
+        .arg("--print")
+        .arg("sysroot");
+    if let Some(rh) = rustup_home {
+        sysroot_cmd.env("RUSTUP_HOME", rh);
+    }
+    let sysroot_out = sysroot_cmd.output().map_err(|e| {
+        Refusal::new(
+            format!("failed to invoke `rustc +{PINNED_RUSTC_CHANNEL}`: {e}"),
+            "toolchain discovery (rustc)",
+            RefusalReason::ToolchainMismatch,
+            "ensure pinned nightly-2026-10-09 is installed under RUSTUP_HOME",
+        )
+    })?;
+    if !sysroot_out.status.success() {
+        return Err(Refusal::new(
+            format!(
+                "`rustc +{PINNED_RUSTC_CHANNEL} --print sysroot` failed: {}",
+                String::from_utf8_lossy(&sysroot_out.stderr).trim()
+            ),
+            "toolchain discovery (rustc)",
+            RefusalReason::ToolchainMismatch,
+            "install nightly-2026-10-09 with components rust-src, llvm-tools, rustc-dev",
+        ));
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot_out.stdout).trim());
+    let rustc = sysroot.join("bin").join("rustc");
+    let cargo = sysroot.join("bin").join("cargo");
+
+    let vv_out = Command::new(&rustc).arg("-vV").output().map_err(|e| {
+        Refusal::new(
+            format!("failed to execute {}: {e}", rustc.display()),
+            "toolchain discovery (rustc -vV)",
+            RefusalReason::ToolchainMismatch,
+            "verify the pinned toolchain binaries are executable",
+        )
+    })?;
+    let vv = String::from_utf8_lossy(&vv_out.stdout).into_owned();
+    let release_line = vv.lines().next().unwrap_or("").trim().to_owned();
+    let commit_line = vv
+        .lines()
+        .find_map(|l| l.strip_prefix("commit-hash:"))
+        .map(str::trim)
+        .unwrap_or("");
+    let host = vv
+        .lines()
+        .find_map(|l| l.strip_prefix("host:"))
+        .map(str::trim)
+        .unwrap_or("aarch64-apple-darwin")
+        .to_owned();
+
+    if commit_line != PINNED_RUSTC_COMMIT {
+        return Err(Refusal::new(
+            format!(
+                "rustc commit `{commit_line}` does not match pinned `{PINNED_RUSTC_COMMIT}` ({release_line})"
+            ),
+            "toolchain discovery (rustc pin)",
+            RefusalReason::ToolchainMismatch,
+            format!("pin toolchain channel `{PINNED_RUSTC_CHANNEL}` ({PINNED_RUSTC_COMMIT})"),
+        ));
+    }
+
+    Ok((
+        rustc,
+        cargo,
+        sysroot,
+        format!("{release_line} ({commit_line})"),
+        host,
+    ))
+}
+
+/// Build and cache the standalone `rustc_private` extractor host binary once per
+/// `(rustc_version, extract/src/main.rs)` digest.
+pub fn ensure_extractor(
+    tc: &ToolchainPaths,
+    tools_r2i_root: &Path,
+    cache_dir: &Path,
+) -> Result<PathBuf, Refusal> {
+    let src = tools_r2i_root.join("extract").join("src").join("main.rs");
+    let src_bytes = std::fs::read(&src).map_err(|e| {
+        Refusal::new(
+            format!("cannot read extractor source {}: {e}", src.display()),
+            src.display().to_string(),
+            RefusalReason::BuildFailed,
+            "ensure tools/rust2idris/extract/src/main.rs exists",
+        )
+    })?;
+    let key = sha256_str(&format!(
+        "{}|{}",
+        tc.rustc_version,
+        sha256_bytes(&src_bytes)
+    ));
+    std::fs::create_dir_all(cache_dir).map_err(|e| {
+        Refusal::new(
+            format!(
+                "cannot create extractor cache dir {}: {e}",
+                cache_dir.display()
+            ),
+            cache_dir.display().to_string(),
+            RefusalReason::BuildFailed,
+            "ensure the cache directory is writable",
+        )
+    })?;
+    let bin = cache_dir.join(format!("r2i-extract-{}", &key[..12]));
+    if bin.exists() {
+        return Ok(bin);
+    }
+
+    let tmp_bin = cache_dir.join(format!(
+        "r2i-extract-{}.tmp.{}",
+        &key[..12],
+        std::process::id()
+    ));
+    let lib_dir = tc.rust_sysroot.join("lib");
+    let target_lib_dir = tc
+        .rust_sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(&tc.rustc_host)
+        .join("lib");
+
+    let out = Command::new(&tc.rustc)
+        .arg("--edition=2024")
+        .arg("-Dwarnings")
+        .arg(&src)
+        .arg("-L")
+        .arg(format!("native={}", lib_dir.display()))
+        .arg("-C")
+        .arg(format!("link-arg=-Wl,-rpath,{}", lib_dir.display()))
+        .arg("-C")
+        .arg(format!("link-arg=-Wl,-rpath,{}", target_lib_dir.display()))
+        .arg("-o")
+        .arg(&tmp_bin)
+        .output()
+        .map_err(|e| {
+            Refusal::new(
+                format!("failed to compile rustc_private extractor: {e}"),
+                src.display().to_string(),
+                RefusalReason::BuildFailed,
+                "verify rustc-dev component is installed in the pinned nightly toolchain",
+            )
+        })?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp_bin);
+        return Err(Refusal::new(
+            "failed to build pinned rustc_private extractor",
+            src.display().to_string(),
+            RefusalReason::BuildFailed,
+            "inspect rustc stderr notes and verify pinned rustc-dev matches nightly-2026-10-09",
+        )
+        .with_notes(vec![String::from_utf8_lossy(&out.stderr).trim().to_owned()]));
+    }
+    std::fs::rename(&tmp_bin, &bin).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_bin);
+        Refusal::new(
+            format!("failed to atomically publish extractor binary: {e}"),
+            bin.display().to_string(),
+            RefusalReason::BuildFailed,
+            "check filesystem permissions on cache directory",
+        )
+    })?;
+    Ok(bin)
+}
+
+/// Read the consumer crate's `Cargo.toml` and `Cargo.lock`, resolving relative path
+/// dependencies cleanly while preserving dependency aliases.
+pub fn resolve_consumer_cargo(
+    consumer_dir: &Path,
+    tc: &ToolchainPaths,
+) -> Result<ConsumerCargoInfo, Refusal> {
+    let cargo_toml = consumer_dir.join("Cargo.toml");
+    let cargo_lock = consumer_dir.join("Cargo.lock");
+    let toml_text = std::fs::read_to_string(&cargo_toml).map_err(|e| {
+        Refusal::new(
+            format!("cannot read consumer Cargo.toml: {e}"),
+            cargo_toml.display().to_string(),
+            RefusalReason::InvalidManifest,
+            "place RustImports.toml beside a Cargo.toml with locked dependencies",
+        )
+    })?;
+    let lock_bytes = std::fs::read(&cargo_lock).map_err(|e| {
+        Refusal::new(
+            format!("missing or unreadable Cargo.lock: {e}"),
+            cargo_lock.display().to_string(),
+            RefusalReason::InvalidManifest,
+            "generate a committed Cargo.lock for offline reproducible builds before running rust2idris",
+        )
+    })?;
+    let cargo_lock_sha256 = sha256_bytes(&lock_bytes);
+
+    let parsed: toml::Value = toml::from_str(&toml_text).map_err(|e| {
+        Refusal::new(
+            format!("invalid consumer Cargo.toml: {e}"),
+            cargo_toml.display().to_string(),
+            RefusalReason::InvalidManifest,
+            "fix Cargo.toml syntax errors before invoking rust2idris",
+        )
+    })?;
+
+    let mut dep_entries = toml::Table::new();
+    if let Some(deps) = parsed.get("dependencies").and_then(|v| v.as_table()) {
+        for (alias, val) in deps {
+            let rewritten = rewrite_dep_paths(val, consumer_dir)?;
+            dep_entries.insert(alias.clone(), rewritten);
+        }
+    }
+
+    // Serialize the parent as well. A dependency with options is a nested
+    // table and must remain under dependencies in every generated crate.
+    let mut section = toml::Table::new();
+    section.insert("dependencies".into(), toml::Value::Table(dep_entries));
+    let dependencies_toml = toml::to_string(&section).map_err(|e| {
+        Refusal::new(
+            format!("cannot render Cargo dependencies: {e}"),
+            cargo_toml.display().to_string(),
+            RefusalReason::InvalidManifest,
+            "check the dependency table in Cargo.toml",
+        )
+    })?;
+    let target_triple = tc.rustc_host.clone();
+    let (cpu, page_size_bytes) = target_defaults(&target_triple);
+
+    Ok(ConsumerCargoInfo {
+        cargo_toml,
+        cargo_lock,
+        cargo_lock_sha256,
+        dependencies_toml,
+        target_triple,
+        cpu,
+        page_size_bytes,
+    })
+}
+
+fn target_defaults(triple: &str) -> (String, u64) {
+    if triple.contains("apple-darwin") && triple.starts_with("aarch64") {
+        ("apple-m1".to_owned(), 16384)
+    } else if triple.starts_with("aarch64") {
+        ("generic".to_owned(), 4096)
+    } else if triple.starts_with("x86_64") {
+        ("znver3".to_owned(), 4096)
+    } else {
+        ("generic".to_owned(), 4096)
+    }
+}
+
+fn rewrite_dep_paths(val: &toml::Value, base_dir: &Path) -> Result<toml::Value, Refusal> {
+    let mut cloned = val.clone();
+    if let Some(tbl) = cloned.as_table_mut()
+        && let Some(rel) = tbl.get("path").and_then(|v| v.as_str()).map(str::to_owned)
+    {
+        let joined = base_dir.join(&rel);
+        let canon = std::fs::canonicalize(&joined).map_err(|e| {
+            Refusal::new(
+                format!("cannot resolve dependency path `{rel}`: {e}"),
+                joined.display().to_string(),
+                RefusalReason::InvalidManifest,
+                "verify every relative path dependency in Cargo.toml exists on disk",
+            )
+        })?;
+        tbl.insert(
+            "path".to_owned(),
+            toml::Value::String(canon.to_string_lossy().into_owned()),
+        );
+    }
+    Ok(cloned)
+}
+
+/// Generate a checked downstream probe expression for one `ImportSpec`.
+pub fn format_rust_call_path(spec: &ImportSpec) -> String {
+    let generic_suffix = if spec.args.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = spec
+            .args
+            .iter()
+            .map(|a| match a {
+                GenericArgSpec::Type(t) => t.clone(),
+                GenericArgSpec::Const(n) => n.to_string(),
+            })
+            .collect();
+        format!("::<{}>", items.join(", "))
+    };
+
+    if let Some(ref self_ty) = spec.self_type
+        && let Some((trait_path, method)) = spec.path.rsplit_once("::")
+    {
+        return format!("<{self_ty} as {trait_path}>::{method}{generic_suffix}");
+    }
+    format!("{}{generic_suffix}", spec.path)
+}
+
+/// Compile a checked downstream probe crate under the pinned `rustc_private` extractor,
+/// validate every requested import, and return a [`SealedContract`].
+pub fn extract_and_seal(
+    manifest: &Manifest,
+    manifest_sha256: String,
+    consumer: &ConsumerCargoInfo,
+    tc: &ToolchainPaths,
+    extractor_bin: &Path,
+    work_dir: &Path,
+) -> Result<SealedContract, Refusal> {
+    let probe_dir = work_dir.join("probe");
+    let src_dir = probe_dir.join("src");
+    std::fs::create_dir_all(&src_dir).map_err(|e| {
+        Refusal::new(
+            format!("cannot create probe workspace: {e}"),
+            probe_dir.display().to_string(),
+            RefusalReason::BuildFailed,
+            "ensure staging work directory is writable",
+        )
+    })?;
+
+    let probe_crate = "r2i_probe_consumer";
+    let deps_toml = &consumer.dependencies_toml;
+    let probe_cargo_toml = format!(
+        "[workspace]\n\n[package]\nname = \"{probe_crate}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"rlib\"]\n\n{deps_toml}\n[profile.release]\npanic = \"abort\"\ncodegen-units = 1\n"
+    );
+    std::fs::write(probe_dir.join("Cargo.toml"), probe_cargo_toml).map_err(|e| {
+        Refusal::new(
+            format!("cannot write probe Cargo.toml: {e}"),
+            probe_dir.display().to_string(),
+            RefusalReason::BuildFailed,
+            "check permissions on staging directory",
+        )
+    })?;
+    std::fs::copy(&consumer.cargo_lock, probe_dir.join("Cargo.lock")).map_err(|e| {
+        Refusal::new(
+            format!("cannot copy Cargo.lock into probe workspace: {e}"),
+            consumer.cargo_lock.display().to_string(),
+            RefusalReason::BuildFailed,
+            "ensure consumer Cargo.lock is readable",
+        )
+    })?;
+
+    let mut lib_rs = String::new();
+    let mut req_items = Vec::with_capacity(manifest.imports.len());
+    for (idx, spec) in manifest.imports.iter().enumerate() {
+        let probe_fn = format!("__r2i_probe_{idx}");
+        let expr = format_rust_call_path(spec);
+        lib_rs.push_str(&format!(
+            "pub fn {probe_fn}() {{\n    let _r2i_item = {expr};\n}}\n"
+        ));
+        req_items.push(ProbeItemRequest {
+            probe_fn,
+            as_name: spec.as_name.clone(),
+            public_path: spec.path.clone(),
+        });
+    }
+    std::fs::write(src_dir.join("lib.rs"), &lib_rs).map_err(|e| {
+        Refusal::new(
+            format!("cannot write probe src/lib.rs: {e}"),
+            src_dir.display().to_string(),
+            RefusalReason::BuildFailed,
+            "check permissions on staging directory",
+        )
+    })?;
+
+    let req = ProbeRequest {
+        probe_crate: probe_crate.to_owned(),
+        mode: ExtractMode::ProbeCalls,
+        items: req_items,
+    };
+    let req_path = work_dir.join("extract-request.json");
+    let out_path = work_dir.join("extract-report.json");
+    std::fs::write(&req_path, request_json(&req)?).map_err(|e| {
+        Refusal::new(
+            format!("cannot write extract request: {e}"),
+            req_path.display().to_string(),
+            RefusalReason::BuildFailed,
+            "check permissions on staging directory",
+        )
+    })?;
+
+    let target_dir = work_dir.join("probe-target");
+    let output = Command::new(&tc.cargo)
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(probe_dir.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .arg("--offline")
+        .arg("--release")
+        .arg("--message-format=json")
+        .env("RUSTC", &tc.rustc)
+        .env("RUSTC_WORKSPACE_WRAPPER", extractor_bin)
+        .env("RUST_SYSROOT", &tc.rust_sysroot)
+        .env("R2I_EXTRACT_REQUEST", &req_path)
+        .env("R2I_EXTRACT_OUTPUT", &out_path)
+        .env("R2I_RUSTC_VERSION", &tc.rustc_version)
+        .output()
+        .map_err(|e| {
+            Refusal::new(
+                format!("failed to run cargo probe build: {e}"),
+                probe_dir.display().to_string(),
+                RefusalReason::BuildFailed,
+                "ensure pinned cargo and extractor binaries are runnable",
+            )
+        })?;
+
+    if !output.status.success() {
+        return Err(parse_rustc_failure_to_refusal(
+            &output.stdout,
+            &output.stderr,
+            manifest,
+        ));
+    }
+
+    let report_text = std::fs::read_to_string(&out_path).map_err(|e| {
+        Refusal::new(
+            format!(
+                "extractor succeeded but did not produce {}: {e}",
+                out_path.display()
+            ),
+            out_path.display().to_string(),
+            RefusalReason::BuildFailed,
+            "verify RUSTC_WORKSPACE_WRAPPER executed for the probe crate",
+        )
+    })?;
+    let report: ProbeReport = serde_json::from_str(&report_text).map_err(|e| {
+        Refusal::new(
+            format!("failed to parse extractor report JSON: {e}"),
+            out_path.display().to_string(),
+            RefusalReason::BuildFailed,
+            "inspect extractor output format compatibility with r2i-contract",
+        )
+    })?;
+
+    SealedContract::seal(
+        manifest,
+        &report,
+        &consumer.target_triple,
+        &consumer.cpu,
+        consumer.page_size_bytes,
+        consumer.cargo_lock_sha256.clone(),
+        manifest_sha256,
+    )
+}
+
+/// Compile a generated Rust wrapper crate under `VerifyWrappers` mode to record and check
+/// the actual `extern "C"` ABI of every emitted `r2i_*` symbol.
+pub fn verify_wrapper_crate(
+    wrapper_dir: &Path,
+    crate_name: &str,
+    tc: &ToolchainPaths,
+    extractor_bin: &Path,
+    target_dir: &Path,
+) -> Result<WrapperVerifyReport, Refusal> {
+    let req = ProbeRequest {
+        probe_crate: crate_name.to_owned(),
+        mode: ExtractMode::VerifyWrappers,
+        items: Vec::new(),
+    };
+    std::fs::create_dir_all(target_dir).map_err(|e| {
+        Refusal::new(
+            e.to_string(),
+            target_dir.display().to_string(),
+            RefusalReason::BuildFailed,
+            "check wrapper build directory",
+        )
+    })?;
+    let req_path = target_dir.join("verify-request.json");
+    let out_path = target_dir.join("verify-report.json");
+    std::fs::write(&req_path, request_json(&req)?).map_err(|e| {
+        Refusal::new(
+            format!("cannot write wrapper verify request: {e}"),
+            req_path.display().to_string(),
+            RefusalReason::BuildFailed,
+            "check staging directory permissions",
+        )
+    })?;
+
+    let output = Command::new(&tc.cargo)
+        .arg("check")
+        .arg("--manifest-path")
+        .arg(wrapper_dir.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(target_dir)
+        .arg("--offline")
+        .arg("--release")
+        .arg("--message-format=json")
+        .env("RUSTC", &tc.rustc)
+        .env("RUSTC_WORKSPACE_WRAPPER", extractor_bin)
+        .env("RUST_SYSROOT", &tc.rust_sysroot)
+        .env("R2I_EXTRACT_REQUEST", &req_path)
+        .env("R2I_EXTRACT_OUTPUT", &out_path)
+        .env("R2I_RUSTC_VERSION", &tc.rustc_version)
+        .env("RUSTFLAGS", "-Dwarnings")
+        .output()
+        .map_err(|e| {
+            Refusal::new(
+                format!("failed to run wrapper ABI check: {e}"),
+                wrapper_dir.display().to_string(),
+                RefusalReason::BuildFailed,
+                "verify generated wrapper crate compiles under pinned rustc",
+            )
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        return Err(Refusal::new(
+            format!("generated wrapper crate `{crate_name}` failed compiler/ABI check"),
+            wrapper_dir.display().to_string(),
+            RefusalReason::AbiMismatch,
+            "inspect the rustc diagnostics in notes",
+        )
+        .with_notes(vec![stderr, stdout]));
+    }
+
+    let report_text = std::fs::read_to_string(&out_path).map_err(|e| {
+        Refusal::new(
+            format!("wrapper ABI verification produced no report: {e}"),
+            out_path.display().to_string(),
+            RefusalReason::AbiMismatch,
+            "force a fresh wrapper check without stale target artifacts",
+        )
+    })?;
+    serde_json::from_str(&report_text).map_err(|e| {
+        Refusal::new(
+            format!("invalid wrapper ABI verification JSON: {e}"),
+            out_path.display().to_string(),
+            RefusalReason::AbiMismatch,
+            "inspect verify-report.json",
+        )
+    })
+}
+
+fn request_json(req: &ProbeRequest) -> Result<Vec<u8>, Refusal> {
+    serde_json::to_vec(req).map_err(|err| {
+        Refusal::new(
+            format!("cannot encode extractor request: {err}"),
+            "extractor request",
+            RefusalReason::BuildFailed,
+            "check extractor request fields",
+        )
+    })
+}
+
+fn parse_rustc_failure_to_refusal(stdout: &[u8], stderr: &[u8], manifest: &Manifest) -> Refusal {
+    let mut first_code: Option<String> = None;
+    let mut first_msg: Option<String> = None;
+    let mut notes = Vec::new();
+    let mut matched_import: Option<String> = None;
+
+    for line in String::from_utf8_lossy(stdout).lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("reason").and_then(|r| r.as_str()) != Some("compiler-message") {
+            continue;
+        }
+        let Some(msg) = v.get("message") else {
+            continue;
+        };
+        if msg.get("level").and_then(|l| l.as_str()) != Some("error") {
+            continue;
+        }
+        let code = msg
+            .get("code")
+            .and_then(|c| c.get("code"))
+            .and_then(|c| c.as_str())
+            .map(str::to_owned);
+        let text = msg
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("rustc rejected downstream probe call")
+            .to_owned();
+        let rendered = msg
+            .get("rendered")
+            .and_then(|r| r.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+
+        if first_msg.is_none() {
+            first_code = code;
+            first_msg = Some(text);
+        }
+        if matched_import.is_none() {
+            for (idx, spec) in manifest.imports.iter().enumerate() {
+                if rendered.contains(&format!("__r2i_probe_{idx}")) || rendered.contains(&spec.path)
+                {
+                    matched_import = Some(format!(
+                        "RustImports.toml, import {} ({})",
+                        spec.as_name, spec.path
+                    ));
+                    break;
+                }
+            }
+        }
+        if !rendered.is_empty() && notes.len() < 4 {
+            notes.push(rendered);
+        }
+    }
+
+    let stderr_str = String::from_utf8_lossy(stderr).trim().to_owned();
+    if notes.is_empty() && !stderr_str.is_empty() {
+        notes.push(stderr_str);
+    }
+
+    let guidance = match first_code.as_deref() {
+        Some("E0277") => {
+            "select concrete type arguments that satisfy all required Rust trait bounds"
+        }
+        Some("E0603") => {
+            "select a publicly exported Rust path; private modules and items are unnameable"
+        }
+        Some("E0425") | Some("E0433") => {
+            "verify the public Rust path and active Cargo features/target cfg"
+        }
+        _ => "fix the Rust selection, generic arguments, or dependency features reported by rustc",
+    };
+
+    Refusal::new(
+        first_msg.unwrap_or_else(|| "downstream Rust consumer compilation failed".to_owned()),
+        matched_import.unwrap_or_else(|| "RustImports.toml".to_owned()),
+        RefusalReason::RustcRejected { code: first_code },
+        guidance,
+    )
+    .with_notes(notes)
+}

@@ -1,0 +1,14 @@
+target/
+**/target/
+build/
+**/build/
+.r2i-cache/
+out/
+**/out/
+*.dylib
+*.a
+*.bc
+*.o
+*.s
+*.ll
+*.so

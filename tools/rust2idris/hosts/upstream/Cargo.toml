@@ -1,0 +1,12 @@
+[package]
+name = "r2i-host-upstream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+r2i-contract.workspace = true
+r2i-rust.workspace = true
+r2i-idris.workspace = true
+serde.workspace = true
+serde_json.workspace = true

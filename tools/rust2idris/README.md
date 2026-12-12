@@ -1,0 +1,42 @@
+# Rust2Idris
+
+Generate a stock Idris 2 package for Chez and a native Rust static library with typed import descriptors. The native compiler still needs to consume those descriptors before a native Idris program can import the generated module directly.
+
+The importer asks the pinned rustc to type check the selected public paths in a downstream crate. It extracts the resolved functions, parameter and result types, lifetime information and ABI. A common contract drives the Idris API and the two Rust adapters. The build also compiles the generated wrappers and records their ABI. The native target checks each generated entry point against the descriptor that the compiler would consume.
+
+## Run the search client
+
+Use a project-local rustup home with the components in [rust-toolchain.toml](rust-toolchain.toml), a populated offline Cargo cache, and the repository toolchain from `make bootstrap`. Run these commands from `tools/rust2idris`. The example takes a file and prints the position of its first zero byte.
+
+```sh
+export PATH="$PWD/../../.toolchain/chez/bin:$PATH"
+export RUSTUP_HOME="${RUSTUP_HOME:-$PWD/../../.toolchain/rustup}"
+export CARGO_NET_OFFLINE=true
+cargo build --locked --offline
+work=$(mktemp -d)
+cli="$PWD/target/debug/rust2idris"
+stock="$PWD/../../.toolchain/idris2/bin/idris2"
+selection="$PWD/examples/search/project/RustImports.toml"
+"$cli" inspect --manifest "$selection"
+"$cli" generate --manifest "$selection" --out "$work/package" --host both
+"$cli" verify --out "$work/package"
+cp examples/search/Main.idr "$work/"
+cd "$work"
+sh package/upstream/with-package.sh "$stock" --cg chez --total -Werror -p rust-search -o first-zero Main.idr
+sh package/upstream/with-package.sh build/exec/first-zero package/native/bitcode/memchr-*.bc
+```
+
+`with-package.sh` runs the command with the generated package and library directories on the search path. It works from outside the build directory. Keep the generated package intact. Only use a dedicated output directory, since regeneration replaces it. Each generation repeats selection. A dependency's source can change without changing a lockfile. The receipt covers the published files and can be checked without compiling again.
+
+## What the example establishes
+
+The selection names `memchr::memchr` and requests an index in its second argument. The generated core checks a Rust `for<'a> fn(u8, &'a [u8]) -> Option<usize>`. At the Idris boundary, `measure` packages the observed length with the buffer. `findByte` returns `IO (Either BoundaryError (Maybe (Fin n)))`. Absence and invalid results have different representations. `before` constructs a bounded view without copying the prefix. The bound describes an index in the measured buffer. It says nothing about subsequent writes through other aliases.
+
+The native archive expects a borrowed buffer object and its byte count. The Chez adapter sees a data pointer. These addresses differ by the native buffer header. The generated leaf library has no panic handler. Its static-library root supplies one when the composition is freestanding. The native output includes the verified binary LLVM members, machine frame observations, wrapper ABI and native descriptors. A wrapper frame size is local to that function. It does not bound the transitive call graph.
+
+## Scope of this cut
+
+* This is a developer tool. Use the pinned nightly, rustc-dev, stock Idris 2 on Chez and the pinned LLVM tools. There is no stable Rust build.
+* The exercised path is synchronous byte search on arm64 macOS. The Cargo consumer has direct dependencies, a local `Cargo.toml`, a `Cargo.lock` and an explicit selection. Full workspace feature unification and cross compilation remain work.
+* The broader import vocabulary is experimental. Native owner handles require a registered owner and release operation. The native emitter refuses them. The procedure for safe retained borrows, cancellation and closed transitive stack accounting is outside this release.
+* The compiler does not infer purity, unique access, or the right to retain an Idris buffer from a Rust signature. A downstream integration must preserve the conservative effect and alias contract and continue to reject arbitrary foreign declarations.

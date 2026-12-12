@@ -1,0 +1,8 @@
+[package]
+name = "r2i-idris"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+r2i-contract.workspace = true

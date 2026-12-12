@@ -1,0 +1,9 @@
+[package]
+name = "byte-search"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "0BSD"
+
+[dependencies]
+memchr = { version = "=2.8.4", default-features = false }

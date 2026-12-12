@@ -1,0 +1,8 @@
+version = 1
+module = "Rust.Search"
+package = "rust-search"
+
+[[import]]
+path = "memchr::memchr"
+as = "findByte"
+result = "index-of:#2"
