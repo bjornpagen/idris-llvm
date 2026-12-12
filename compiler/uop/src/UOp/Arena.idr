@@ -896,7 +896,8 @@ dominates rgns anc cur = go rgns cur
 
 public export
 data VerifyError
-  = ErrMissingRegion RegionId
+  = ErrInFunction String VerifyError
+  | ErrMissingRegion RegionId
   | ErrMissingNode UOpId
   | ErrDuplicateNodeId UOpId
   | ErrDuplicateRegionId RegionId
@@ -923,6 +924,7 @@ data VerifyError
 
 public export
 Eq VerifyError where
+  ErrInFunction f a == ErrInFunction g b = f == g && a == b
   ErrMissingRegion a == ErrMissingRegion b = a == b
   ErrMissingNode a == ErrMissingNode b = a == b
   ErrDuplicateNodeId a == ErrDuplicateNodeId b = a == b
@@ -951,6 +953,7 @@ Eq VerifyError where
 
 public export
 Show VerifyError where
+  show (ErrInFunction fn err) = "@" ++ fn ++ ": " ++ show err
   show (ErrMissingRegion r) = "missing region r" ++ show r
   show (ErrMissingNode u) = "missing node v" ++ show u
   show (ErrDuplicateNodeId u) = "duplicate node id v" ++ show u
@@ -1088,7 +1091,58 @@ isIsolatedKind RgnLambda     = True
 isIsolatedKind RgnMemo       = True
 isIsolatedKind _             = False
 
-||| Verified wrapper minted exclusively by `verifyFn`.
+-- Specialization assigns both a slot and a name. Graph transforms preserve
+-- names, but may reorder functions or synthesize calls without a slot.
+-- Only a standalone graph may have callees outside its signature table.
+public export
+data Callees
+  = Specialized (Nat -> Maybe FnSig)
+  | Linked (SM.SortedMap String FnSig)
+  | Standalone (SM.SortedMap String FnSig)
+
+public export
+record VerifyIndex where
+  constructor MkVerifyIndex
+  callees : Callees
+  sumFields : SM.SortedMap Nat (List (List Ty))
+
+public export
+graphSignature : FnGraph -> FnSig
+graphSignature fg = MkFnSig fg.fnName fg.params fg.retTy
+
+-- Reverse insertion preserves the first match of the ordered declarations.
+public export
+indexSignatures : List FnSig -> SM.SortedMap String FnSig
+indexSignatures = foldl (\m, sig => SM.insert sig.fnName sig m) SM.empty . reverse
+
+public export
+indexSums : List (Nat, List (List Ty)) -> SM.SortedMap Nat (List (List Ty))
+indexSums = foldl (\m, (sid, cs) => SM.insert sid cs m) SM.empty . reverse
+
+public export
+moduleVerifyIndex : List (Nat, List (List Ty)) -> List FnGraph -> VerifyIndex
+moduleVerifyIndex sums fns =
+  MkVerifyIndex (Linked (indexSignatures (map graphSignature fns))) (indexSums sums)
+
+ctorFieldsAt : VerifyIndex -> Nat -> Nat -> Maybe (List Ty)
+ctorFieldsAt ix sid cid = SM.lookup sid ix.sumFields >>= listNth cid
+
+checkCall : Callees -> UOpId -> Nat -> String -> List Ty -> Ty -> String -> Either VerifyError ()
+checkCall targets uid fid nm tys ret kind = case targets of
+  Specialized byId => case byId fid of
+    Just sig => if sig.fnName == nm then check sig
+                else Left (ErrTypeMismatch uid ("callee #" ++ show fid ++ " does not match @" ++ nm))
+    Nothing => Left (ErrTypeMismatch uid ("unknown callee #" ++ show fid ++ " @" ++ nm))
+  Linked table => case SM.lookup nm table of
+    Just sig => check sig
+    Nothing => Left (ErrTypeMismatch uid ("unknown callee @" ++ nm))
+  Standalone table => maybe (Right ()) check (SM.lookup nm table)
+  where
+    check : FnSig -> Either VerifyError ()
+    check sig = if tys == map Builtin.fst sig.params && ret == sig.retTy then Right ()
+                else Left (ErrTypeMismatch uid (kind ++ " @" ++ nm ++ " signature mismatch"))
+
+||| Verified wrapper minted exclusively by the graph verifier.
 public export
 record VerifiedFn where
   constructor MkVerifiedFn
@@ -1097,8 +1151,8 @@ record VerifiedFn where
 
 ||| Complete independent structural + type verifier for flat arena graphs.
 public export
-verifyFn : Phase -> TypeEnv -> List FnSig -> FnGraph -> Either VerifyError VerifiedFn
-verifyFn ph tenv sigs fg = do
+verifyFnWith : Phase -> VerifyIndex -> FnGraph -> Either VerifyError VerifiedFn
+verifyFnWith ph ix fg = do
   -- 1. Parse flat arenas into O(log N) maps once while checking unique IDs
   rgnMap  <- buildRgnMap fg.regions SM.empty
   -- Root region must exist with parent = Nothing and kind = RgnFnBody
@@ -1218,7 +1272,7 @@ verifyFn ph tenv sigs fg = do
           checkChild rgnMap nd.home RgnWaitResume resR
           checkChild rgnMap nd.home RgnWaitCancel canR
         InstCon sid cid hmask =>
-          case lookupCtorFields tenv sid cid of
+          case ctorFieldsAt ix sid cid of
             Nothing => Left (ErrTypeMismatch nd.nodeId "unknown sum/ctor in con")
             Just allF =>
               let expectedSrc = filterInitializedTys hmask 0 allF
@@ -1229,7 +1283,7 @@ verifyFn ph tenv sigs fg = do
                          ", got " ++ show tys ++ " -> " ++ show nd.ty ++
                          " from " ++ show nd.src))
         InstField sid cid fidx =>
-          case (tys, lookupFieldTy tenv sid cid fidx) of
+          case (tys, ctorFieldsAt ix sid cid >>= listNth fidx) of
             ([TSum s'], Just fty) =>
               if s' == sid && nd.ty == fty then Right ()
               else Left (ErrTypeMismatch nd.nodeId "field projection type mismatch")
@@ -1347,7 +1401,7 @@ verifyFn ph tenv sigs fg = do
                         else Left (ErrTypeMismatch nd.nodeId "reset must return reuse_tok")
             _ => Left (ErrTypeMismatch nd.nodeId "reset expects sum cell")
         InstReuse sid cid _ =>
-          case (tys, lookupCtorFields tenv sid cid) of
+          case (tys, ctorFieldsAt ix sid cid) of
             (TReuseTok :: fTys, Just expF) =>
               if fTys == expF && nd.ty == TSum sid then Right ()
               else Left (ErrTypeMismatch nd.nodeId "reuse field types mismatch")
@@ -1371,18 +1425,8 @@ verifyFn ph tenv sigs fg = do
                             else Left (ErrTypeMismatch nd.nodeId "hole.take type mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "hole.take expects THolePtr a")
         InstFrameOp _ _ => Right ()
-        InstCall _ nm =>
-          case lookupFnSigByName nm sigs of
-            Nothing => Right () -- allow standalone functions when sigs is empty
-            Just sig =>
-              if tys == map Builtin.fst sig.params && nd.ty == sig.retTy then Right ()
-              else Left (ErrTypeMismatch nd.nodeId ("call @" ++ nm ++ " signature mismatch"))
-        InstTailCall _ nm =>
-          case lookupFnSigByName nm sigs of
-            Nothing => Right ()
-            Just sig =>
-              if tys == map Builtin.fst sig.params && sig.retTy == fg.retTy then Right ()
-              else Left (ErrTypeMismatch nd.nodeId ("tail_call @" ++ nm ++ " signature mismatch"))
+        InstCall fid nm => checkCall ix.callees nd.nodeId fid nm tys nd.ty "call"
+        InstTailCall fid nm => checkCall ix.callees nd.nodeId fid nm tys fg.retTy "tail_call"
         InstExtCall sid nm =>
           let matchTy : Ty -> Ty -> Bool
               matchTy a e =
@@ -1550,11 +1594,18 @@ verifyFn ph tenv sigs fg = do
                 then checkParams (S idx) ps
                 else Left (ErrParamWrongOwner p pn.home rn.rgnId)
 
+public export
+verifyFn : Phase -> TypeEnv -> List FnSig -> FnGraph -> Either VerifyError VerifiedFn
+verifyFn ph tenv sigs =
+  verifyFnWith ph (MkVerifyIndex (Standalone (indexSignatures sigs))
+                      (indexSums (map (\sm => (sm.sumId, sm.ctors)) tenv.sums)))
+
 -- Post-Memory Perceus Linear Ownership & Capability Checker
 
 public export
 data OwnershipError
-  = ErrUseAfterConsume UOpId
+  = ErrOwnershipInFunction String OwnershipError
+  | ErrUseAfterConsume UOpId
   | ErrConsumeBorrowed UOpId
   | ErrDupLinearCapability UOpId
   | ErrLeakAtTerminator (List UOpId) RegionId
@@ -1564,6 +1615,7 @@ data OwnershipError
 
 public export
 Eq OwnershipError where
+  ErrOwnershipInFunction f a == ErrOwnershipInFunction g b = f == g && a == b
   ErrUseAfterConsume a == ErrUseAfterConsume b = a == b
   ErrConsumeBorrowed a == ErrConsumeBorrowed b = a == b
   ErrDupLinearCapability a == ErrDupLinearCapability b = a == b
@@ -1575,6 +1627,7 @@ Eq OwnershipError where
 
 public export
 Show OwnershipError where
+  show (ErrOwnershipInFunction fn err) = "@" ++ fn ++ ": " ++ show err
   show (ErrUseAfterConsume u) = "use of already-consumed owned/linear v" ++ show u
   show (ErrConsumeBorrowed u) = "cannot consume borrowed v" ++ show u
   show (ErrDupLinearCapability u) = "cannot DUP strictly linear capability v" ++ show u
@@ -1618,8 +1671,8 @@ liveOwnedIds st = SM.keys st.owned
 ||| Checks that every `Owned` value, `TReuseTok`, `THolePtr`, and `TBuilder` is
 ||| consumed/dropped exactly once along every path with zero leaks and zero double-use.
 public export
-verifyPerceus : (Ty -> Bool) -> Phase -> List FnSig -> FnGraph -> Either OwnershipError ()
-verifyPerceus managed ph sigs fg =
+verifyPerceusWith : (Ty -> Bool) -> Phase -> SM.SortedMap String FnSig -> FnGraph -> Either OwnershipError ()
+verifyPerceusWith managed ph sigs fg =
   if phaseOrd ph < phaseOrd PhPostMemory then Right ()
   else do
     let nodeMap : SM.SortedMap UOpId UOpNode
@@ -1768,7 +1821,7 @@ verifyPerceus managed ph sigs fg =
               OpCall =>
                 case nd.arg of
                   ArgCall _ nm =>
-                    case lookupFnSigByName nm sigs of
+                    case SM.lookup nm sigs of
                       Just sig => do
                         st1 <- consumeByModes nodeMap (zip nd.src (map Builtin.snd sig.params)) st
                         Right (if managed nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
@@ -1823,7 +1876,7 @@ verifyPerceus managed ph sigs fg =
               OpTailCall =>
                 case tn.arg of
                   ArgCall _ nm => do
-                    stEnd <- case lookupFnSigByName nm sigs of
+                    stEnd <- case SM.lookup nm sigs of
                       Just sig => consumeByModes nodeMap (zip tn.src (map Builtin.snd sig.params)) st
                       Nothing  => consumeAllOwnMap nodeMap tn.src st
                     case liveOwnedIds stEnd of
@@ -1867,3 +1920,7 @@ verifyPerceus managed ph sigs fg =
                       Nothing => Right memo
                   _ => Right memo
               _ => Right memo
+
+public export
+verifyPerceus : (Ty -> Bool) -> Phase -> List FnSig -> FnGraph -> Either OwnershipError ()
+verifyPerceus managed ph sigs = verifyPerceusWith managed ph (indexSignatures sigs)

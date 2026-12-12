@@ -258,52 +258,19 @@ buildEntryWrapper mainInfo =
         in ok (finishRoot (InstReturn, [wUid], b3))
     _ => let (uUnit, b2) = emitConst CUnit b1 in ok (finishRoot (InstReturn, [uUnit], b2))
 
--- Frontend calls still carry the index assigned during specialization.
--- Resolve that index and its name together before the independent verifier
--- checks the graph against the signatures and sums its instructions use.
-verifyAllFns : Bool -> IntMap SumInfo -> IntMap FnGraph -> List FnGraph -> Either FrontErr ()
-verifyAllFns trace sumInfos fnGraphs allFns =
-  case foldl check (0, []) allFns of
+verifyAllFns : Bool -> IntMap FnGraph -> UIRModule -> Either FrontErr ()
+verifyAllFns trace fnGraphs mod =
+  case foldl (check (MkVerifyIndex (Specialized byId) (indexSums mod.sums))) (0, []) mod.fns of
     (Z, _) => Right ()
     (n, errs) => Left (ErrIO ("internal verifier failed on " ++ show n ++ " fns:\n" ++ joinBy "\n" (reverse errs)))
   where
-    verify : FnGraph -> Either VerifyError VerifiedFn
-    verify fg = gather fg.nodes empty empty
-      where
-        gather : List UOpNode -> IntMap FnSig -> IntMap SumMeta -> Either VerifyError VerifiedFn
-        gather [] calls sums = verifyFn PhPreDefunc (MkTypeEnv (values sums) []) (values calls) fg
-        gather (nd :: rest) calls sums = case nd.instr of
-          InstCall fid nm => callee fid nm
-          InstTailCall fid nm => callee fid nm
-          InstCon sid _ _ => ctor sid
-          InstField sid _ _ => ctor sid
-          InstReuse sid _ _ => ctor sid
-          _ => gather rest calls sums
-          where
-            callee : Nat -> String -> Either VerifyError VerifiedFn
-            callee fid nm =
-              let key = cast {to = Int} fid in
-              case lookup key fnGraphs of
-                Just g => if cast key == fid && g.fnName == nm
-                  then gather rest (insert key (MkFnSig nm g.params g.retTy) calls) sums
-                  else Left (ErrTypeMismatch nd.nodeId ("callee #" ++ show fid ++ " does not match @" ++ nm))
-                Nothing => Left (ErrTypeMismatch nd.nodeId ("unknown callee #" ++ show fid ++ " @" ++ nm))
+    byId : Nat -> Maybe FnSig
+    byId fid =
+      let key = cast {to = Int} fid
+      in if cast key == fid then graphSignature <$> lookup key fnGraphs else Nothing
 
-            ctor : Nat -> Either VerifyError VerifiedFn
-            ctor sid =
-              let key = cast {to = Int} sid in
-              case lookup key sums of
-                Just sm => if sm.sumId == sid then gather rest calls sums
-                           else Left (ErrTypeMismatch nd.nodeId ("invalid sum #" ++ show sid))
-                Nothing => case lookup key sumInfos of
-                  Just si => if si.sumId == sid
-                    then let sm = MkSumMeta sid (map (.fieldTys) si.ctors) False
-                         in gather rest calls (insert key sm sums)
-                    else Left (ErrTypeMismatch nd.nodeId ("invalid sum #" ++ show sid))
-                  Nothing => Left (ErrTypeMismatch nd.nodeId ("unknown sum #" ++ show sid))
-
-    check : (Nat, List String) -> FnGraph -> (Nat, List String)
-    check acc@(n, errs) fg = case verify fg of
+    check : VerifyIndex -> (Nat, List String) -> FnGraph -> (Nat, List String)
+    check ix acc@(n, errs) fg = case verifyFnWith PhPreDefunc ix fg of
       Right _ => acc
       Left e => if n < 10
         then (S n, ("@" ++ fg.fnName ++ ": " ++ show e ++ if trace then "\n" ++ show fg else "") :: errs)
@@ -445,6 +412,6 @@ lowerModule mainMod doVerify doTrace = do
                 then ok mod
                 else do
                 when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] verifying module")
-                case verifyAllFns doTrace stFin.sumInfos stFin.fnGraphs allFns of
+                case verifyAllFns doTrace stFin.fnGraphs mod of
                   Left err => failE err
                   Right () => ok mod

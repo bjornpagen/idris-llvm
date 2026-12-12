@@ -9,6 +9,7 @@
 module UOp.Pass.Pipeline
 
 import Data.List
+import Data.SortedMap
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Module
@@ -63,27 +64,27 @@ record VerifiedList (ph : Phase) where
 public export
 verifyModule : (ph : Phase) -> (m : UIRModule) -> Either VerifyError (VerifiedModule ph)
 verifyModule ph m = do
-  let tenv = UOp.Pass.Rewrite.moduleTypeEnv m
-      sigs = moduleFnSigs m
-  MkVerifiedList vfns ok <- go tenv sigs m.fns
+  MkVerifiedList vfns ok <- go (moduleVerifyIndex m.sums m.fns) m.fns
   Right (MkVerifiedModule m vfns ok)
   where
-    go : TypeEnv -> List FnSig -> List FnGraph -> Either VerifyError (VerifiedList ph)
-    go _ _ [] = Right (MkVerifiedList [] AVNil)
-    go tenv sigs (fg :: rest) =
-      case verifyFn ph tenv sigs fg of
-        Left err => Left err
+    go : VerifyIndex -> List FnGraph -> Either VerifyError (VerifiedList ph)
+    go _ [] = Right (MkVerifiedList [] AVNil)
+    go ix (fg :: rest) =
+      case verifyFnWith ph ix fg of
+        Left err => Left (ErrInFunction fg.fnName err)
         Right (MkVerifiedFn ph' g') =>
           if ph' == ph
             then do
-              MkVerifiedList vs okRest <- go tenv sigs rest
+              MkVerifiedList vs okRest <- go ix rest
               Right (MkVerifiedList (MkVerifiedFn ph g' :: vs) (AVCons Refl okRest))
-            else Left (ErrPhaseViolation ph OpConst 0)
+            else Left (ErrInFunction fg.fnName (ErrPhaseViolation ph OpConst 0))
 
 verifyOwnership : (Ty -> Bool) -> Phase -> UIRModule -> Either OwnershipError ()
 verifyOwnership managed ph m =
-  let sigs = moduleFnSigs m
-  in traverse_ (verifyPerceus managed ph sigs) m.fns
+  let sigs = indexSignatures (moduleFnSigs m)
+  in traverse_ (\fg => case verifyPerceusWith managed ph sigs fg of
+                   Left err => Left (ErrOwnershipInFunction fg.fnName err)
+                   Right () => Right ()) m.fns
 
 public export
 verifyModulePerceusStrict : Phase -> UIRModule -> Either OwnershipError ()

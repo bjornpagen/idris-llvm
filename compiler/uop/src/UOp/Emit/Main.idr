@@ -52,10 +52,12 @@ readBinaryFile path = do
   bs <- readBufBytes buf (sz - 1) []
   pure (Right bs)
 
-decodeAnyUIR : List Bits8 -> Either String UIRModule
-decodeAnyUIR bs@(0x55 :: 0x49 :: 0x52 :: 0x4D :: 0x01 :: _) = decodeModule bs
-decodeAnyUIR bs@(0x55 :: 0x49 :: 0x52 :: 0x01 :: _) =
-  map (\fg => MkUIRModule fg.fnName [] [fg]) (decodeFn bs)
+-- A single graph may refer to callees outside its input. A module is closed.
+data Input = Single FnGraph | Whole UIRModule
+
+decodeAnyUIR : List Bits8 -> Either String Input
+decodeAnyUIR bs@(0x55 :: 0x49 :: 0x52 :: 0x4D :: 0x01 :: _) = Whole <$> decodeModule bs
+decodeAnyUIR bs@(0x55 :: 0x49 :: 0x52 :: 0x01 :: _) = Single <$> decodeFn bs
 decodeAnyUIR _ = Left "bad UIR/UIRM magic header (expected binary UIRM\\x01 or UIR\\x01)"
 
 printModuleAscii : UIRModule -> String
@@ -173,17 +175,15 @@ runQuery QueryLinkFlags tid = do
       gmpSuf = maybe "" (\g => " " ++ g) tc.gmpArchive
   putStrLn (linkFlagsForTarget tp ++ gmpSuf)
 
-verifyInputMod : Phase -> UIRModule -> Either VerifyError ()
-verifyInputMod ph m =
-  let tenv = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums) []
-      sigs = map (\fg => MkFnSig fg.fnName fg.params fg.retTy) m.fns
-  in go tenv sigs m.fns
+verifyInputMod : Phase -> Input -> Either VerifyError ()
+verifyInputMod ph (Single fg) = ignore $ verifyFn ph emptyTypeEnv [graphSignature fg] fg
+verifyInputMod ph (Whole m) = go (moduleVerifyIndex m.sums m.fns) m.fns
   where
-    go : TypeEnv -> List FnSig -> List FnGraph -> Either VerifyError ()
-    go _ _ [] = Right ()
-    go te ss (fg :: rest) = case verifyFn ph te ss fg of
-      Left err => Left err
-      Right _  => go te ss rest
+    go : VerifyIndex -> List FnGraph -> Either VerifyError ()
+    go _ [] = Right ()
+    go ix (fg :: rest) = case verifyFnWith ph ix fg of
+      Left err => Left (ErrInFunction fg.fnName err)
+      Right _  => go ix rest
 
 trimTrailingSlashes : String -> String
 trimTrailingSlashes s =
@@ -215,14 +215,17 @@ runCompile cli = do
   let tp = resolveTargetProfile cli.targetId
   Right rawBytes <- readBinaryFile cli.inputPath
     | Left err => failExit err
-  Right mod <- pure (decodeAnyUIR rawBytes)
+  Right input <- pure (decodeAnyUIR rawBytes)
     | Left err => failExit ("decode failed: " ++ err)
   when cli.verifyInput $ do
     let ph = if cli.emit == EmitMetal || cli.emit == EmitPtx then PhPreDefunc else PhPostFrames
-    case verifyInputMod ph mod of
+    case verifyInputMod ph input of
       Left verr => failExit ("verify failed: " ++ show verr)
       Right _   => pure ()
-  let layouts = UOp.Emit.Analysis.computeLayouts mod tp.hw
+  let mod = case input of
+              Single fg => MkUIRModule fg.fnName [] [fg]
+              Whole m => m
+      layouts = UOp.Emit.Analysis.computeLayouts mod tp.hw
   when cli.dumpLayout $
     ignore (fPutStr stderr (dumpLayoutTable layouts))
   case cli.emit of
