@@ -10,6 +10,7 @@ import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.String
+import Data.SortedMap
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -18,6 +19,8 @@ import UOp.Op
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.Layout
+import UOp.Pass.InlineUtil
+import UOp.Pass.Rewrite
 import public UOp.Pass.Borrow
 import public UOp.Pass.PerceusLive
 
@@ -627,7 +630,13 @@ updateRegionInList rn (x :: xs) = if x.rgnId == rn.rgnId then rn :: xs else x ::
 public export
 eliminateDeadParams : UIRModule -> UIRModule
 eliminateDeadParams mod =
-  if isNil mod.fns then mod
+  let tenv = moduleTypeEnv mod
+      drops = computeDropMap tenv
+      -- A closure or memo can own a resource absent from its result type.
+      hiddenDrop : FnGraph -> Bool
+      hiddenDrop fg = any (\nd => nd.home /= fg.root && nd.op == OpParam &&
+                              hasEffectfulDropWithMap tenv drops nd.ty) fg.nodes
+  in if isNil mod.fns || any hiddenDrop mod.fns then mod
   else runST (\s => do
     let calledFns = foldl (\acc, fg => foldl addCall acc fg.nodes) smEmpty mod.fns
     fnsRef <- newSTRef {s} mod.fns
@@ -635,8 +644,11 @@ eliminateDeadParams mod =
       curFns <- readSTRef fnsRef
       strippedRef <- newSTRef (the (StrMap (Nat, List Bool)) smEmpty)
       changedRef <- newSTRef False; outFns <- newSTVec (length curFns)
+      -- Keep declared borrowing and uniqueness contracts intact at every call.
       forEachST curFns (\fg =>
-        ifST (fg.fnName == "idris_main" || fg.fnName == mod.entryName || isNil fg.params || isNothing (smLookup fg.fnName calledFns))
+        ifST (fg.fnName == "idris_main" || fg.fnName == mod.entryName || isNil fg.params || isNothing (smLookup fg.fnName calledFns)
+              || any (\pair => snd pair /= Owned) fg.params
+              || any (\nd => nd.flags .&. nfGpuKernelBit /= 0) fg.nodes)
           (do _ <- pushSTVec outFns fg; pure ())
           (case lookupRegion fg.root fg.regions of
              Nothing => do _ <- pushSTVec outFns fg; pure ()
@@ -646,8 +658,11 @@ eliminateDeadParams mod =
                  usedBs <- newSTBitSet nCap
                  forEachST fg.nodes (\nd => forEachST nd.src (setBitST usedBs))
                  kVec <- newSTVec (length root.params); allK <- newSTRef True
-                 forEachST root.params (\pid => do
-                   u <- testBitST usedBs pid; unlessST u (writeSTRef allK False); _ <- pushSTVec kVec u; pure ())
+                 forEachST (zip root.params fg.params) (\(pid, ty, _) => do
+                   used <- testBitST usedBs pid
+                   let keep = used || hasEffectfulDropWithMap tenv drops ty
+                   unlessST keep (writeSTRef allK False)
+                   _ <- pushSTVec kVec keep; pure ())
                  ak <- readSTRef allK
                  ifST ak (do _ <- pushSTVec outFns fg; pure ()) $ do
                    keep <- toListSTVec kVec
@@ -655,11 +670,12 @@ eliminateDeadParams mod =
                    slotTbl <- newSTTable nCap; idxRef <- newSTRef (the Nat 0)
                    forEachST newRootPs (\p => do i <- readSTRef idxRef; writeSTRef idxRef (S i); insertST slotTbl p i)
                    nVec <- newSTVec (length fg.nodes)
-                   forEachST fg.nodes (\nd => do
-                     nd' <- case nd.instr of
-                       InstParam _ m => map (maybe nd (\ni => { instr := InstParam ni m } nd)) (lookupST slotTbl nd.nodeId)
-                       _ => pure nd
-                     _ <- pushSTVec nVec nd'; pure ())
+                   forEachST fg.nodes (\nd => case nd.instr of
+                     InstParam _ m => ifST (nd.home == fg.root)
+                       (do slot <- lookupST slotTbl nd.nodeId
+                           whenJustST slot (\i => do _ <- pushSTVec nVec ({ instr := InstParam i m } nd); pure ()))
+                       (do _ <- pushSTVec nVec nd; pure ())
+                     _ => do _ <- pushSTVec nVec nd; pure ())
                    nodes' <- toListSTVec nVec
                    let fg' = { params := newParams, nodes := nodes'
                              , regions := updateRegionInList ({ params := newRootPs } root) fg.regions } fg

@@ -149,7 +149,8 @@ checkStage stage ph m = mapLeft (ErrVerifyStage stage) (verifyModule ph m)
 closeFunctions : VerifiedModule PhPreDefunc ->
                  Either PipelineError (VerifiedModule PhPostDefunc, DefuncStats)
 closeFunctions input = do
-  (closed, stats) <- mapLeft ErrDefunc (defunctionalizeModuleChecked input.mod)
+  -- Strip unused direct-call operands before turning captures into fields.
+  (closed, stats) <- mapLeft ErrDefunc (defunctionalizeModuleChecked (eliminateDeadParams input.mod))
   verified <- checkStage "defunc(PostDefunc)" PhPostDefunc closed
   Right (verified, stats)
 
