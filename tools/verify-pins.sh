@@ -13,6 +13,7 @@
 #   idris       the local Idris 2 was built from that checkout, on the pinned
 #               Chez Scheme
 #   llvm        the stage-2 LLVM and clang were built at the lock's revision
+#   simdjson    the pinned native JSON parser and its public header
 #   sysroot     the target's C library, the LLVM runtimes, GMP and the
 #               runtime dependency archive are the ones the toolchain
 #               was built with: the lock's revisions, and the SDK the host
@@ -172,6 +173,12 @@ check() {
       recipe=$(recipe_deps) || fail "Cannot read native runtime dependencies"
       [ "$(stamp_field "$deps_prefix" inputs)" = "$(printf '%s\n' "$recipe" | digest)" ] &&
         deps_ready || fail "Native runtime dependencies missing or stale; rerun tools/bootstrap.sh deps"
+      ;;
+    simdjson)
+      simdjson_revision=$(lock_field simdjson revision)
+      recipe=$(recipe_simdjson) || fail "Cannot read the simdjson toolchain"
+      [ "$(stamp_field "$simdjson_prefix" inputs)" = "$(printf '%s\n' "$recipe" | digest)" ] &&
+        simdjson_ready || fail "Native JSON parser missing or stale; rerun tools/bootstrap.sh simdjson"
       ;;
     cmake | ninja | chez)
       want=$(lock_field "$1" revision)

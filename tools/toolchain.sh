@@ -60,6 +60,33 @@ deps_ready() {
     [ "$(stamp_field "$deps_prefix" archive)" = "$(digest < "$deps_archive")" ]
 }
 
+# Native JSON consumers link this archive separately from the runtime.
+simdjson_prefix=$toolchain/simdjson
+simdjson_archive=$simdjson_prefix/lib/libsimdjson.a
+simdjson_header=$simdjson_prefix/include/simdjson.h
+
+simdjson_flags() {
+  printf '%s\n' -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=23 -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    '-DCMAKE_CXX_FLAGS_RELEASE=-O3 -UNDEBUG -fno-exceptions -fstack-clash-protection' \
+    -DSIMDJSON_EXCEPTIONS=OFF -DSIMDJSON_DEVELOPMENT_CHECKS=ON \
+    -DSIMDJSON_DEVELOPER_MODE=OFF -DSIMDJSON_ENABLE_THREADS=OFF
+}
+
+recipe_simdjson() {
+  simdjson_compiler=$(stamp_field "$llvm_prefix" inputs)
+  [ -n "$simdjson_compiler" ] || return 1
+  printf '%s\n' "simdjson $simdjson_revision" "stage2 $simdjson_compiler"
+  simdjson_flags
+}
+
+simdjson_ready() {
+  [ "$(stamp_field "$simdjson_prefix" revision)" = "$simdjson_revision" ] &&
+    [ -s "$simdjson_archive" ] && [ -s "$simdjson_header" ] &&
+    [ "$(stamp_field "$simdjson_prefix" archive)" = "$(digest < "$simdjson_archive")" ] &&
+    [ "$(stamp_field "$simdjson_prefix" header)" = "$(digest < "$simdjson_header")" ]
+}
+
 # The pinned Chez Scheme: Idris 2 runs on it, and so does bench/'s baseline.
 chez_prefix=$toolchain/chez
 # Idris 2 and its libraries, built from third_party/Idris2 on that Chez.

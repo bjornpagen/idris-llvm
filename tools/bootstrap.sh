@@ -28,6 +28,7 @@
 #             simdutf) at the lock's revision, with its
 #             patches
 #   deps      static snmalloc and simdutf bindings          -> .toolchain/runtime-libs
+#   simdjson  static C++ JSON parser and public header     -> .toolchain/simdjson
 #   chez      Chez Scheme, threaded, with the host's C      -> .toolchain/chez
 #             compiler: it runs Idris 2 and bench/'s baseline
 #   idris     Idris 2 and its API (third_party/Idris2), on  -> .toolchain/idris2
@@ -237,7 +238,7 @@ native_cmake_flags() {
 
 usage() {
   if [ $# -gt 0 ]; then printf 'bootstrap: %s\n' "$*" >&2; fi
-  echo 'usage: tools/bootstrap.sh STEP...  (cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf deps chez idris rust llvm all)' >&2
+  echo 'usage: tools/bootstrap.sh STEP...  (cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf deps simdjson chez idris rust llvm all)' >&2
   echo '       tools/bootstrap.sh --identity=host|stage1' >&2
   exit 2
 }
@@ -248,9 +249,9 @@ query=
 for arg in "$@"; do
   case $arg in
     --identity=host | --identity=stage1) query=${arg#--identity=}_identity ;;
-    cmake | ninja | stage1 | libc | runtimes | stage2 | gmp | snmalloc | simdutf | deps | chez | idris | rust) steps="$steps $arg" ;;
+    cmake | ninja | stage1 | libc | runtimes | stage2 | gmp | snmalloc | simdutf | deps | simdjson | chez | idris | rust) steps="$steps $arg" ;;
     llvm) steps="$steps stage1 libc runtimes stage2" ;;
-    all) steps="$steps cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf deps chez idris rust" ;;
+    all) steps="$steps cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf deps simdjson chez idris rust" ;;
     -h | --help)
       sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
       exit 0
@@ -430,6 +431,8 @@ gmp_version=$(lock_value gmp version) || exit 1
 snmalloc_revision=$(lock_value snmalloc revision) || exit 1
 snmalloc_tag=$(lock_value snmalloc tag) || exit 1
 simdutf_tag=$(lock_value simdutf tag) || exit 1
+simdjson_revision=$(lock_value simdjson revision) || exit 1
+simdjson_tag=$(lock_value simdjson tag) || exit 1
 chez_revision=$(lock_value chez revision) || exit 1
 chez_tag=$(lock_value chez tag) || exit 1
 chez_version=$(lock_value chez version) || exit 1
@@ -472,6 +475,7 @@ stamp_of() {
     snmalloc) echo "$snmalloc_prefix/provenance.json" ;;
     simdutf) echo "$simdutf_prefix/provenance.json" ;;
     deps) echo "$deps_prefix/provenance.json" ;;
+    simdjson) echo "$simdjson_prefix/provenance.json" ;;
     chez) echo "$chez_prefix/provenance.json" ;;
     idris) echo "$idris_prefix/provenance.json" ;;
     rust) echo "$toolchain/rustup/provenance.json" ;;
@@ -494,6 +498,7 @@ current() {
   case $1 in
     stage2) llvm_stage2_current ;;
     deps) deps_ready ;;
+    simdjson) simdjson_ready ;;
   esac
 }
 
@@ -1593,6 +1598,41 @@ step_deps() {
   [ "$step_inputs" = "$(inputs deps)" ] || die "runtime dependency inputs changed during build"
   write_stamp "$(stamp_of deps)" step deps inputs "$step_inputs" \
     archive "$(digest < "$deps_archive")" built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  finish
+}
+
+step_simdjson() {
+  require cmake ninja stage2
+  submodule third_party/simdjson simdjson > /dev/null
+  begin simdjson "simdjson $simdjson_tag with the pinned libc++" || return 0
+  build_dir
+  export_source "$root/third_party/simdjson" "$build/src"
+  eval "set -- $({ simdjson_flags; native_cmake_flags; ccache_flags stage2; } | quote_lines)"
+  run configure "$cmake" -S "$build/src" -B "$build/out" -G Ninja \
+    "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_TOOLCHAIN_FILE=$llvm_prefix/toolchain.cmake" \
+    "-DCMAKE_INSTALL_PREFIX=$simdjson_prefix" "$@"
+  run build "$ninja" -C "$build/out" -j "$jobs" install
+  check_native "$llvm_prefix" "$simdjson_archive"
+  cat > "$build/read.cc" <<'CPP'
+#include <simdjson.h>
+#if defined(NDEBUG) || SIMDJSON_EXCEPTIONS || !SIMDJSON_DEVELOPMENT_CHECKS
+#error simdjson requires assertions and the error-code API
+#endif
+int main(int argc, char **argv) {
+  simdjson::dom::parser parser;
+  std::string_view revision;
+  return argc != 3 || parser.load(argv[1])["simdjson"]["revision"].get(revision)
+                   || revision != argv[2];
+}
+CPP
+  run "compile the lockfile reader" "$llvm_bin/clang++" "--target=$triple" -std=c++23 \
+    -O3 -UNDEBUG -fno-exceptions -DSIMDJSON_EXCEPTIONS=0 -DSIMDJSON_DEVELOPMENT_CHECKS=1 \
+    "-I$simdjson_prefix/include" "$build/read.cc" "$simdjson_archive" -o "$build/read"
+  check_executable "$llvm_prefix" "$build/read"
+  run "read toolchain.lock.json" "$build/read" "$lock" "$simdjson_revision"
+  write_stamp "$(stamp_of simdjson)" step simdjson revision "$simdjson_revision" tag "$simdjson_tag" \
+    inputs "$step_inputs" archive "$(digest < "$simdjson_archive")" header "$(digest < "$simdjson_header")" \
+    built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   finish
 }
 

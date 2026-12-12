@@ -28,6 +28,13 @@
     "release": "https://gmplib.org/download/gmp/gmp-6.3.0.tar.xz",
     "release_sha256": "a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898"
   },
+  "simdjson": {
+    "path": "third_party/simdjson",
+    "repository": "https://github.com/simdjson/simdjson.git",
+    "revision": "e1aec421bdbb6c0c177ba2c7c8ebb353faa11f5b",
+    "tag": "v5.4.1",
+    "version": "5.4.1"
+  },
   "simdutf": {
     "path": "third_party/simdutf",
     "repository": "https://github.com/simdutf/simdutf.git",
