@@ -17,6 +17,7 @@ import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
+import UOp.Pass.InlineGraph
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -198,3 +199,102 @@ defunctionalizeModuleWithStats mod0 =
          lamCnt <- readSTRef lamCntRef; appCnt <- readSTRef appCntRef; dispCnt <- readSTRef dispCntRef
          pure (MkUIRModule mod1.entryName sumsTyped fnsPromoted,
                MkDefuncStats lamCnt appCnt sumsCreated dispCnt))
+
+-- A wrapper can disappear only when its entire use chain has a scalar
+-- representation. A single stored or externally visible occurrence rules it out.
+scalarWrapper : (Nat, List (List Ty)) -> Maybe (Nat, Ty)
+scalarWrapper (sid, [[t]]) = case t of
+  TBool    => Just (sid, t)
+  TChar    => Just (sid, t)
+  TInt _ _ => Just (sid, t)
+  TF64     => Just (sid, t)
+  _        => Nothing
+scalarWrapper _ = Nothing
+
+mutual
+  checkWrapperTyST : STTable s Ty -> Bool -> Ty -> ST s ()
+  checkWrapperTyST tbl direct (TSum sid) = unlessST direct (deleteST tbl sid)
+  checkWrapperTyST tbl _ (TProd ts) = excludeStoredST tbl ts
+  checkWrapperTyST tbl _ (TArray _ t) = checkWrapperTyST tbl False t
+  checkWrapperTyST tbl _ (TLArray _ t) = checkWrapperTyST tbl False t
+  checkWrapperTyST tbl _ (TIORef t) = checkWrapperTyST tbl False t
+  checkWrapperTyST tbl _ (TIOArray t) = checkWrapperTyST tbl False t
+  checkWrapperTyST tbl _ (TMemo t) = checkWrapperTyST tbl False t
+  checkWrapperTyST tbl _ (THolePtr t) = checkWrapperTyST tbl False t
+  checkWrapperTyST tbl _ (TVec _ t) = checkWrapperTyST tbl False t
+  checkWrapperTyST _ _ _ = pure ()
+
+  excludeStoredST : STTable s Ty -> List Ty -> ST s ()
+  excludeStoredST _ [] = pure ()
+  excludeStoredST tbl (t :: ts) = checkWrapperTyST tbl False t >> excludeStoredST tbl ts
+
+-- Calls transport a wrapper in either direction. Only construction and the
+-- matching projection introduce or inspect it. Other operations retain the box.
+checkWrapperUsesST : STTable s Ty -> String -> FnGraph -> ST s ()
+checkWrapperUsesST tbl entry fg = do
+  let internal = fg.fnName /= entry && fg.fnName /= "idris_main"
+  checkWrapperTyST tbl internal fg.retTy
+  forEachST fg.params (\(t, m) => checkWrapperTyST tbl (internal && m == Owned) t)
+  nodes <- loadNodeTableST fg.nodes
+  forEachST fg.nodes (\nd => do
+    let (produces, consumes) = case (nd.flags, nd.instr, nd.src) of
+          (0, InstParam _ Owned, []) => (nd.home == fg.root, False)
+          (0, InstCall _ _, _)       => (True, True)
+          (0, InstTailCall _ _, _)   => (False, True)
+          (0, InstReturn, [_])       => (False, True)
+          (0, InstCon _ 0 0, [_])    => (True, False)
+          (0, InstField _ 0 0, [_])  => (False, True)
+          _                          => (False, False)
+    checkWrapperTyST tbl produces nd.ty
+    unlessST consumes (forEachST nd.src (\u => do
+      Just src <- lookupST nodes u | Nothing => pure ()
+      case src.ty of TSum sid => deleteST tbl sid; _ => pure ())))
+
+scalarTyST : STTable s Ty -> Ty -> ST s Ty
+scalarTyST tbl t@(TSum sid) = map (fromMaybe t) (lookupST tbl sid)
+scalarTyST _ t = pure t
+
+unboxFnST : STTable s Ty -> FnGraph -> ST s FnGraph
+unboxFnST tbl fg = do
+  ret <- scalarTyST tbl fg.retTy
+  ps <- mapListST (\(t, m) => do t' <- scalarTyST tbl t; pure (t', m)) fg.params
+  let typed = { retTy := ret, params := ps } fg
+  uses <- anyListST (\nd => case nd.ty of TSum sid => containsST tbl sid; _ => pure False) fg.nodes
+  ifST (not uses) (pure typed) (do
+    let cap = maxNodeCap fg.nodes
+    subst <- newSTTable cap
+    removed <- newSTBitSet cap
+    let alias : Nat -> UOpId -> UOpId -> ST s ()
+        alias sid u x = do
+          selected <- containsST tbl sid
+          whenST selected (insertST subst u x >> setBitST removed u)
+    forEachST fg.nodes (\nd => case (nd.instr, nd.src) of
+      (InstCon sid 0 0, [x])   => alias sid nd.nodeId x
+      (InstField sid 0 0, [x]) => alias sid nd.nodeId x
+      _ => pure ())
+    empty <- isEmptyST removed
+    nds <- mapListST (\nd => do
+      ty <- scalarTyST tbl nd.ty
+      ss <- ifST empty (pure nd.src) (mapListST (resolveSubstST cap subst) nd.src)
+      pure ({ ty := ty, src := ss } nd)) fg.nodes
+    let out = { nodes := nds } typed
+    ifST empty (pure out) (do
+      keepRegions <- newSTBitSet (maxRgnCap fg.regions)
+      compactFnGraphST out removed keepRegions))
+
+||| Replace private single-scalar wrappers across all callees and their callers.
+||| Only the constructor and projection vanish. The scalar producer stays in
+||| its original statement order, including when it can crash or diverge.
+public export
+unboxScalarWrappers : UIRModule -> UIRModule
+unboxScalarWrappers mod = case mapMaybe scalarWrapper mod.sums of
+  [] => mod
+  candidates => runST (\s => do
+    tbl <- newSTTable {s} (length candidates)
+    forEachST candidates (\(sid, t) => insertST tbl sid t)
+    forEachST mod.sums (\(_, cs) => forEachST cs (excludeStoredST tbl))
+    forEachST mod.fns (checkWrapperUsesST tbl mod.entryName)
+    active <- anyListST (\(sid, _) => containsST tbl sid) candidates
+    ifST (not active) (pure mod) (do
+      fns <- mapListST (unboxFnST tbl) mod.fns
+      pure ({ fns := fns } mod)))

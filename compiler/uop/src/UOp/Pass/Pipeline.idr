@@ -182,7 +182,8 @@ runMiddleEndOpts skipRewrite target mod0 = do
   _           <- mapLeft (ErrVerifyStage "input(PreDefunc)") (verifyModule PhPreDefunc mod0)
   let (mod1, dStats) = defunctionalizeModuleWithStats mod0
   vDefunc     <- mapLeft (ErrVerifyStage "defunc(PostDefunc)") (verifyModule PhPostDefunc mod1)
-  let (mod1i, iStats0) = inlineModuleWithStats (UOp.Pass.Rewrite.moduleTypeEnv mod1) mod1
+  let scalars = unboxScalarWrappers mod1
+  let (mod1i, iStats0) = inlineModuleWithStats (UOp.Pass.Rewrite.moduleTypeEnv scalars) scalars
   vInline     <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (verifyModule PhPostDefunc mod1i)
   let (mod2, rStats) = if skipRewrite then (mod1i, MkRewriteStats 0 0 0 0 0) else rewriteModuleWithStats mod1i
   let mod2a = if skipRewrite then mod2 else runAegraphAndDivConst target mod2
