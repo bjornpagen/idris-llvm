@@ -179,9 +179,39 @@ pshowNoNorm : {vars : _} ->
               {auto s : Ref Syn SyntaxInfo} ->
               Env Term vars -> Term vars -> Core (Doc IdrisAnn)
 pshowNoNorm env tm
-    = do defs <- get Ctxt
-         itm <- resugar env tm
+    = do itm <- resugar env tm
          pure (pShowMN tm env $ prettyBy Syntax itm)
+
+-- Run a formatting action temporarily viewing an error's captured `Context`,
+-- always restoring the caller's `Defs` even if formatting throws.
+withCtxt : {auto c : Ref Ctxt Defs} -> Context -> Core a -> Core a
+withCtxt gam act
+    = do defs <- get Ctxt
+         setCtxt gam
+         catch (do res <- act
+                   put Ctxt defs
+                   pure res)
+               (\err => do put Ctxt defs
+                           throw err)
+
+-- Strip leading `Pi`/`Let` binders from a closed goal term so implementation
+-- search diagnostics display the target constraint rather than its telescope.
+dropEnv : {vars : _} ->
+          Env Term vars -> Term vars ->
+          (ns ** (Env Term ns, Term ns))
+dropEnv env (Bind _ _ b@(Pi {}) sc) = dropEnv (b :: env) sc
+dropEnv env (Bind _ _ b@(Let {}) sc) = dropEnv (b :: env) sc
+dropEnv env tm = (_ ** (env, tm))
+
+extractRange : Nat -> Nat -> List String -> List String
+extractRange s e xs = if e < s then [] else take ((e `minus` s) + 1) (drop s xs)
+
+padLineNo : Nat -> String -> String
+padLineNo size s = replicate (size `minus` length s) '0' ++ s
+
+addLineNumbers : Nat -> Nat -> List (Doc IdrisAnn) -> List (Doc IdrisAnn)
+addLineNumbers size st xs =
+  snd $ foldl (\(i, s), l => (S i, snoc s (space <+> annotate FileCtxt (pretty0 (padLineNo size $ show $ i + 1) <++> pipe) <++> l))) (st, []) xs
 
 ploc : {auto o : Ref ROpts REPLOpts} ->
        FC -> Core (Doc IdrisAnn)
@@ -199,14 +229,52 @@ ploc fc = do
          let firstr = er `minus` 4
          pure $ vsep ([emptyDoc, head] ++ (addLineNumbers nsize firstr (pretty0 <$> extractRange firstr er source)) ++ [emph]) <+> line
        else pure $ vsep (emptyDoc :: head :: addLineNumbers nsize sr (pretty0 <$> extractRange sr (Prelude.min er (sr + 5)) source)) <+> line
-  where
-    extractRange : Nat -> Nat -> List String -> List String
-    extractRange s e xs = take ((e `minus` s) + 1) (drop s xs)
-    pad : Nat -> String -> String
-    pad size s = replicate (size `minus` length s) '0' ++ s
-    addLineNumbers : Nat -> Nat -> List (Doc IdrisAnn) -> List (Doc IdrisAnn)
-    addLineNumbers size st xs =
-      snd $ foldl (\(i, s), l => (S i, snoc s (space <+> annotate FileCtxt (pretty0 (pad size $ show $ i + 1) <++> pipe) <++> l))) (st, []) xs
+
+hasFC : FC -> Bool
+hasFC = isJust . isNonEmptyFC
+
+allUndefined : List (Maybe Name, Error) -> Maybe Error
+allUndefined [] = Nothing
+allUndefined [(_, err@(UndefinedName {}))] = Just err
+allUndefined ((_, err@(UndefinedName {})) :: es) = allUndefined es
+allUndefined _ = Nothing
+
+-- Whether `perrorRaw` renders at least one non-empty source excerpt for `err`.
+-- Mirrors `perrorRaw` across wrappers and compound errors so `fallbackLoc`
+-- never emits duplicate excerpts on nested wrappers (e.g. `InType`/`InLHS`/
+-- `WhenUnifying`).
+hasRenderedLoc : Error -> Bool
+hasRenderedLoc (Fatal err) = hasRenderedLoc err
+hasRenderedLoc (PatternVariableUnifies fc fct _ _ _) = hasFC fc || hasFC fct
+hasRenderedLoc (WhenUnifying fc _ _ _ _ err) = hasFC fc || hasRenderedLoc err
+hasRenderedLoc (ValidCase fc _ (Left _)) = hasFC fc
+hasRenderedLoc (ValidCase fc _ (Right err)) = hasFC fc || hasRenderedLoc err
+hasRenderedLoc (NotCovering _ _ IsCovering) = False
+hasRenderedLoc (AllFailed ts)
+    = case allUndefined ts of
+           Just e => hasRenderedLoc e
+           Nothing => any (hasRenderedLoc . snd) ts
+hasRenderedLoc (CantSolveGoal fc _ _ _ reason)
+    = hasFC fc || maybe False hasRenderedLoc reason
+hasRenderedLoc (UnsolvedHoles hs) = any (hasFC . fst) hs
+hasRenderedLoc (ParseFail ((fc, _) ::: Nil)) = hasFC fc
+hasRenderedLoc (ParseFail errs)
+    = case nub (reverse (forget errs)) of
+           (fc, _) :: _ => hasFC fc
+           [] => False
+hasRenderedLoc (FailingWrongError fc _ errs)
+    = hasFC fc || any hasRenderedLoc (forget errs)
+hasRenderedLoc (InType fc _ err) = hasFC fc || hasRenderedLoc err
+hasRenderedLoc (InCon n err) = hasFC n.fc || hasRenderedLoc err
+hasRenderedLoc (InLHS fc _ err) = hasFC fc || hasRenderedLoc err
+hasRenderedLoc (InRHS fc _ err) = hasFC fc || hasRenderedLoc err
+hasRenderedLoc err = maybe False hasFC (getErrorLoc err)
+
+-- Emit the enclosing `fc` only when `perrorRaw err` does not already render a
+-- non-empty source location, so provenance is preserved without duplicating
+-- excerpts on nested wrappers.
+fallbackLoc : {auto o : Ref ROpts REPLOpts} -> FC -> Error -> Core (Doc IdrisAnn)
+fallbackLoc fc err = if hasRenderedLoc err then pure emptyDoc else ploc fc
 
 -- Assumes the two FCs are sorted
 ploc2 : {auto o : Ref ROpts REPLOpts} ->
@@ -220,7 +288,7 @@ ploc2 fc1 fc2 =
        let (sr2, sc2) = mapHom (fromInteger . cast) s2
        let (er1, ec1) = mapHom (fromInteger . cast) e1
        let (er2, ec2) = mapHom (fromInteger . cast) e2
-       if (er2 > the Nat (er1 + 5))
+       if fn1 /= fn2 || (er2 > the Nat (er1 + 5))
           then pure $ !(ploc (MkFC fn1 s1 e1)) <+> line <+> !(ploc (MkFC fn2 s2 e2))
           else do let nsize = length $ show (er2 + 1)
                   let head = annotate FileCtxt (pretty0 $ MkFC fn1 s1 e2)
@@ -237,9 +305,9 @@ ploc2 fc1 fc2 =
                          let emph1 = fileCtxt pipe <++> spaces (cast sc1) <+> error (pretty0 (replicate (ec1 `minus` sc1) '^'))
                          let line2 = fileCtxt pipe <++> maybe emptyDoc pretty0 (elemAt source sr2)
                          let emph2 = fileCtxt pipe <++> spaces (cast sc2) <+> error (pretty0 (replicate (ec2 `minus` sc2) '^'))
-                         let numbered = if (sr2 `minus` er1) == 1
+                         let numbered = if (sr2 `minus` er1) <= 1
                                            then []
-                                           else addLineNumbers nsize (sr1 + 1) (pretty0 <$> extractRange (sr1 + 1) er1 source)
+                                           else addLineNumbers nsize (sr1 + 1) (pretty0 <$> extractRange (sr1 + 1) (sr2 `minus` 1) source)
                          pure $ vsep $ [emptyDoc, head, firstRow, fileCtxt (space <+> byShow (sr1 + 1)) <++> align (vsep [line1, emph1])]
                             ++ numbered
                             ++ [fileCtxt (space <+> byShow (sr2 + 1)) <++> align (vsep [line2, emph2]), emptyDoc]
@@ -256,19 +324,11 @@ ploc2 fc1 fc2 =
                             ++ addLineNumbers nsize (sr1 + 1) (pretty0 <$> extractRange (sr1 + 1) (Prelude.max er1 er2) source)
                             ++ [emptyDoc]
                        (False, True, False) => do
-                         let top = addLineNumbers nsize (sr1 + 1) (pretty0 <$> extractRange (sr1 + 1) er1 source)
-                         let line = fileCtxt pipe <++> maybe emptyDoc pretty0 (elemAt source sr1)
+                         let top = addLineNumbers nsize sr1 (pretty0 <$> extractRange sr1 (sr2 `minus` 1) source)
+                         let line = fileCtxt pipe <++> maybe emptyDoc pretty0 (elemAt source sr2)
                          let emph = fileCtxt pipe <++> spaces (cast sc2) <+> error (pretty0 (replicate (ec2 `minus` sc2) '^'))
                          pure $ vsep $ [emptyDoc, head, firstRow] ++ top ++ [fileCtxt (space <+> byShow (sr2 + 1)) <++> align (vsep [line, emph]), emptyDoc]
                        (_, _, _) => pure $ vsep (emptyDoc :: head :: addLineNumbers nsize sr1 (pretty0 <$> extractRange sr1 er2 source)) <+> line
-  where
-    extractRange : Nat -> Nat -> List String -> List String
-    extractRange s e xs = take ((e `minus` s) + 1) (drop s xs)
-    pad : Nat -> String -> String
-    pad size s = replicate (size `minus` length s) '0' ++ s
-    addLineNumbers : Nat -> Nat -> List (Doc IdrisAnn) -> List (Doc IdrisAnn)
-    addLineNumbers size st xs =
-      snd $ foldl (\(i, s), l => (S i, snoc s (space <+> annotate FileCtxt (pretty0 (pad size $ show $ i + 1) <++> pipe) <++> l))) (st, []) xs
 
 pwarningRaw : {auto c : Ref Ctxt Defs} ->
               {auto s : Ref Syn SyntaxInfo} ->
@@ -308,7 +368,7 @@ pwarningRaw (ShadowingLocalBindings fc ns)
     ]
 
 pwarningRaw (Deprecated fc s fcAndName)
-    = pure $ "Deprecation warning:" <++> pretty0 s
+    = pure $ "Deprecation warning:" <++> pretty0 s <+> line <+> !(ploc fc)
 pwarningRaw (GenericWarn fc s)
     = pure $ vcat [pretty0 s, !(ploc fc)]
 
@@ -335,25 +395,19 @@ perrorRaw : {auto c : Ref Ctxt Defs} ->
             Error -> Core (Doc IdrisAnn)
 perrorRaw (Fatal err) = perrorRaw err
 perrorRaw (CantConvert fc gam env l r)
-    = do defs <- get Ctxt
-         setCtxt gam
-         let res = errorDesc (hsep [ reflow "Mismatch between" <+> colon
-                  , code !(pshow env l)
-                  , "and"
-                  , code !(pshow env r) <+> dot
-                  ]) <+> line <+> !(ploc fc)
-         put Ctxt defs
-         pure res
+    = withCtxt gam $
+        pure $ errorDesc (hsep [ reflow "Mismatch between" <+> colon
+                 , code !(pshow env l)
+                 , "and"
+                 , code !(pshow env r) <+> dot
+                 ]) <+> line <+> !(ploc fc)
 perrorRaw (CantSolveEq fc gam env l r)
-    = do defs <- get Ctxt
-         setCtxt gam
-         let res = errorDesc (hsep [ reflow "Can't solve constraint between" <+> colon
-                      , code !(pshow env l)
-                      , "and"
-                      , code !(pshow env r) <+> dot
-                      ]) <+> line <+> !(ploc fc)
-         put Ctxt defs
-         pure res
+    = withCtxt gam $
+        pure $ errorDesc (hsep [ reflow "Can't solve constraint between" <+> colon
+                     , code !(pshow env l)
+                     , "and"
+                     , code !(pshow env r) <+> dot
+                     ]) <+> line <+> !(ploc fc)
 perrorRaw (PatternVariableUnifies fc fct env n tm)
     = do let (min, max) = order fc fct
          pure $ errorDesc (hsep [ reflow "Pattern variable"
@@ -377,19 +431,18 @@ perrorRaw (CyclicMeta fc env n tm)
     = pure $ errorDesc (reflow "Cycle detected in solution of metavariable"
         <++> meta (pretty0 !(prettyName n)) <++> equals
         <++> code !(pshow env tm)) <+> line <+> !(ploc fc)
-perrorRaw (WhenUnifying _ gam env x y err)
-    = do defs <- get Ctxt
-         setCtxt gam
-         let res = errorDesc (reflow "When unifying:" <+> line
-                   <+> "    " <+> code !(pshow env x) <+> line <+> "and:" <+> line
-                   <+> "    " <+> code !(pshow env y)) <+> line <+> !(perrorRaw err)
-         put Ctxt defs
-         pure res
+perrorRaw (WhenUnifying fc gam env x y err)
+    = withCtxt gam $
+        pure $ errorDesc (reflow "When unifying:" <+> line
+                  <+> "    " <+> code !(pshow env x) <+> line <+> "and:" <+> line
+                  <+> "    " <+> code !(pshow env y)) <+> line <+> !(perrorRaw err)
+                  <+> !(fallbackLoc fc err)
 perrorRaw (ValidCase fc env (Left tm))
     = pure $ errorDesc (code !(pshow env tm) <++> reflow "is not a valid impossible case.")
         <+> line <+> !(ploc fc)
-perrorRaw (ValidCase _ env (Right err))
-    = pure $ errorDesc (reflow "Impossible pattern gives an error" <+> colon) <+> line <+> !(perrorRaw err)
+perrorRaw (ValidCase fc env (Right err))
+    = pure $ errorDesc (reflow "Impossible pattern gives an error" <+> colon)
+        <+> line <+> !(perrorRaw err) <+> !(fallbackLoc fc err)
 perrorRaw (UndefinedName fc x)
     = pure $ errorDesc (reflow "Undefined name" <++> code (pretty0 x) <+> dot) <++> line <+> !(ploc fc)
         <+> !(didYouMean x)
@@ -463,17 +516,14 @@ perrorRaw (AmbiguousName fc ns)
 perrorRaw (AmbiguousElab fc env ts_in)
     = do pp <- getPPrint
          setPPrint ({ fullNamespace := True } pp)
-         ts_show <- traverse (\ (gam, t) =>
-                                  do defs <- get Ctxt
-                                     setCtxt gam
-                                     res <- pshow env t
-                                     put Ctxt defs
-                                     pure res) ts_in
-         let res = vsep [ errorDesc (reflow "Ambiguous elaboration. Possible results" <+> colon)
-                        , indent 4 (vsep ts_show)
-                        ] <+> line <+> !(ploc fc)
-         setPPrint pp
-         pure res
+         catch (do ts_show <- traverse (\(gam, t) => withCtxt gam (pshow env t)) ts_in
+                   let res = vsep [ errorDesc (reflow "Ambiguous elaboration. Possible results" <+> colon)
+                                  , indent 4 (vsep ts_show)
+                                  ] <+> line <+> !(ploc fc)
+                   setPPrint pp
+                   pure res)
+               (\err => do setPPrint pp
+                           throw err)
 perrorRaw (AmbiguousSearch fc env tgt ts)
     = pure $ vsep [ errorDesc (reflow "Multiple solutions found in search of" <+> colon)
                   , indent 4 !(pshowNoNorm env tgt)
@@ -492,12 +542,6 @@ perrorRaw (AllFailed ts)
        = pure $ "If" <++> code (pretty0 !(aliasName !(getFullName n))) <+> colon <++> !(perrorRaw err)
     pAlterror (Nothing, err)
        = pure $ reflow "Possible error" <+> colon <+> line <+> indent 4 !(perrorRaw err)
-
-    allUndefined : List (Maybe Name, Error) -> Maybe Error
-    allUndefined [] = Nothing
-    allUndefined [(_, err@(UndefinedName {}))] = Just err
-    allUndefined ((_, err@(UndefinedName {})) :: es) = allUndefined es
-    allUndefined _ = Nothing
 perrorRaw (RecordTypeNeeded fc _)
     = pure $ errorDesc (reflow "Can't infer type for this record update.") <+> line <+> !(ploc fc)
 perrorRaw (DuplicatedRecordUpdatePath fc ps)
@@ -535,45 +579,27 @@ perrorRaw (BadUnboundImplicit fc env n ty)
         <++> reflow "with type" <++> code !(pshow env ty)
         <+> colon) <+> line <+> !(ploc fc) <+> line <+> reflow "Suggestion: try an explicit bind."
 perrorRaw (CantSolveGoal fc gam env g reason)
-    = do defs <- get Ctxt
-         setCtxt gam
-         let (_ ** (env', g')) = dropEnv env g
-         let res = errorDesc (reflow "Can't find an implementation for" <++> code !(pshow env' g')
-                     <+> dot) <+> line <+> !(ploc fc)
-         put Ctxt defs
+    = do res <- withCtxt gam $ do
+           let (_ ** (env', g')) = dropEnv env g
+           pure $ errorDesc (reflow "Can't find an implementation for" <++> code !(pshow env' g')
+                    <+> dot) <+> line <+> !(ploc fc)
          case reason of
               Nothing => pure res
               Just r => do rdesc <- perrorRaw r
                            pure (res <+> line <+>
                                  (reflow "Possible cause:" <++> rdesc))
-  where
-    -- For display, we don't want to see the full top level type; just the
-    -- return type
-    dropEnv : {vars : _} ->
-              Env Term vars -> Term vars ->
-              (ns ** (Env Term ns, Term ns))
-    dropEnv env (Bind _ n b@(Pi {}) sc) = dropEnv (b :: env) sc
-    dropEnv env (Bind _ n b@(Let {}) sc) = dropEnv (b :: env) sc
-    dropEnv env tm = (_ ** (env, tm))
 
 perrorRaw (GrowingSearch fc gam earlier later hints)
-    = do defs <- get Ctxt
-         setCtxt gam
-         let (_ ** (eenv, egoal)) = dropEnv Env.empty earlier
-         let (_ ** (lenv, lgoal)) = dropEnv Env.empty later
-         res <- pure $ errorDesc (reflow "Can't find an implementation: the search grows from"
-                     <++> code !(pshow eenv egoal) <++> reflow "to" <++> code !(pshow lenv lgoal)
-                     <+> dot) <+> line <+> !(ploc fc)
-                     <+> line <+> reflow "through" <++> concatWith (surround " --> ") (pretty0 <$> hints)
-         put Ctxt defs
-         pure res
-  where
-    dropEnv : {vars : _} ->
-              Env Term vars -> Term vars ->
-              (ns ** (Env Term ns, Term ns))
-    dropEnv env (Bind _ n b@(Pi {}) sc) = dropEnv (b :: env) sc
-    dropEnv env (Bind _ n b@(Let {}) sc) = dropEnv (b :: env) sc
-    dropEnv env tm = (_ ** (env, tm))
+    = withCtxt gam $ do
+        let (_ ** (eenv, egoal)) = dropEnv Env.empty earlier
+        let (_ ** (lenv, lgoal)) = dropEnv Env.empty later
+        let chain = case hints of
+                         [] => emptyDoc
+                         _ => line <+> reflow "through" <++> concatWith (surround " --> ") (pretty0 <$> hints)
+        pure $ errorDesc (reflow "Can't find an implementation: the search grows from"
+                    <++> code !(pshow eenv egoal) <++> reflow "to" <++> code !(pshow lenv lgoal)
+                    <+> dot) <+> line <+> !(ploc fc) <+> chain
+                    <+> line <+> reflow "Suggestion: break the recursive hint cycle or supply an explicit implementation."
 
 perrorRaw (DeterminingArg fc n i env g)
     = pure $ errorDesc (reflow "Can't find an implementation for" <++> code !(pshow env g) <+> line
@@ -667,7 +693,7 @@ perrorRaw (OperatorBindingMismatch fc expected actual opName rhs candidates)
        <+> line <+> line
        <+> "Possible solutions:" <+> line
        <+> indent 1 (vsep (map ("-" <++>)
-           (expressionDiagnositc ++ [fixityDiagnostic, moduleDiagnostic] ++ spellingCandidates)))
+           (expressionDiagnostic ++ [fixityDiagnostic, moduleDiagnostic] ++ spellingCandidates)))
     where
       spellingCandidates : List (Doc IdrisAnn)
       spellingCandidates = case candidates of
@@ -697,8 +723,8 @@ perrorRaw (OperatorBindingMismatch fc expected actual opName rhs candidates)
       printE : Doc () -> Doc IdrisAnn
       printE x = reAnnotate (const Code) x
 
-      expressionDiagnositc : List (Doc IdrisAnn)
-      expressionDiagnositc = case expected of
+      expressionDiagnostic : List (Doc IdrisAnn)
+      expressionDiagnostic = case expected of
           UndeclaredFixity => []
           DeclaredFixity e => let sentence = "Write the expression using" <++> byShow e.bindingInfo <++> "syntax:"
             in pure $ sentence <++> enclose "'" "'" (case e.bindingInfo of
@@ -778,6 +804,7 @@ perrorRaw (InternalError str) = pure $ errorDesc (reflow "INTERNAL ERROR" <+> co
 perrorRaw ProgramRefused = pure $ errorDesc (reflow "The program is refused")
 perrorRaw (Unsupported fc r)
     = pure $ errorDesc (pretty0 ("unsupported: " ++ refusal r) <+> dot) <+> line <+> !(ploc fc)
+        <+> line <+> reflow ("Suggestion: " ++ guidance r)
   where
     -- Why the pragma is refused: what it would have the checker do.
     reason : Refused p -> String
@@ -793,6 +820,15 @@ perrorRaw (Unsupported fc r)
         = "the package field `executable` (\{exec}) asks for a code generator, which this compiler does not run for a package"
     refusal (Script p _)
         = "the package field `\{propertySpelling p}` runs a shell script, which this compiler does not run"
+
+    guidance : CheckerRefusal -> String
+    guidance (RefusedPragma _ RunsScript) = "write the generated definitions directly instead of running elaborator reflection."
+    guidance (RefusedPragma _ MakesScript) = "write the definition directly instead of using an elaborator macro."
+    guidance (RefusedPragma _ Exports) = "remove the foreign export pragma; foreign code cannot call into Idris in this compiler."
+    guidance (RefusedPragma _ ExportsByOldName) = "remove the foreign export pragma; foreign code cannot call into Idris in this compiler."
+    guidance (RefusedPragma _ Starts) = "define `main : IO ()` instead of a `%start` REPL entry point."
+    guidance (Executable _) = "compile the program directly rather than declaring an `executable` field in the package file."
+    guidance (Script _ _) = "remove the package build hook and run build steps outside the `.ipkg` file."
 perrorRaw (UserError str) = pure . errorDesc $ pretty0 str
 perrorRaw (BadMultiline fc str)
   = pure $ errorDesc (reflow "While processing multi-line string" <+> dot <++> pretty0 str <+> dot)
@@ -803,6 +839,7 @@ perrorRaw (FailingDidNotFail fc)
     <+> line <+> !(ploc fc)
 perrorRaw (FailingWrongError fc msg err)
   = pure $ vcat [ errorDesc (reflow "Failing block failed with the wrong error" <+> dot)
+                , !(ploc fc)
                 , "Expected" <++> dquote <+> pretty0 msg <+> dquote <++> "but got:"
                 , vsep !(traverse perrorRaw (forget err))
                 ]
@@ -810,19 +847,19 @@ perrorRaw (FailingWrongError fc msg err)
 perrorRaw (InType fc n err)
     = pure $ hsep [ errorDesc (reflow "While processing type of" <++> code (pretty0 !(prettyName n))) <+> dot
                   , !(perrorRaw err)
-                  ]
+                  ] <+> !(fallbackLoc fc err)
 perrorRaw (InCon n err)
     = pure $ hsep [ errorDesc (reflow "While processing constructor" <++> code (pretty0 !(prettyName n.val))) <+> dot
                   , !(perrorRaw err)
-                  ]
+                  ] <+> !(fallbackLoc n.fc err)
 perrorRaw (InLHS fc n err)
     = pure $ hsep [ errorDesc (reflow "While processing left hand side of" <++> code (pretty0 !(prettyName n))) <+> dot
                   , !(perrorRaw err)
-                  ]
+                  ] <+> !(fallbackLoc fc err)
 perrorRaw (InRHS fc n err)
     = pure $ hsep [ errorDesc (reflow "While processing right hand side of" <++> code (pretty0 !(prettyName n))) <+> dot
                   , !(perrorRaw err)
-                  ]
+                  ] <+> !(fallbackLoc fc err)
 
 perrorRaw (WarningAsError warn) = pwarningRaw warn
 

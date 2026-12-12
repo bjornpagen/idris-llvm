@@ -4,8 +4,6 @@ module Core.Name.Scoped
 
 import public Core.Name
 
-import Data.List
-
 import Libraries.Data.List.SizeOf
 
 import public Libraries.Data.List.Thin
@@ -114,10 +112,6 @@ interface Strengthen (0 tm : Scoped) where
   constructor MkStrengthen
   -- methods
   strengthenNs : Strengthenable tm
-
-export
-strengthen : Strengthen tm => tm (nm :: vars) -> Maybe (tm vars)
-strengthen = strengthenNs (suc zero)
 
 -- Embedding is free for nameless representations: the outer variables come
 -- after every index already in use, so an implementation rebuilds each node

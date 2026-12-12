@@ -156,13 +156,13 @@ mkClosure : {vars : _} -> {0 ext : Scope} ->
             (o : Outer free ext) -> Evaluation ->
             LocalEnv free vars -> Env Term free ->
             Term (vars ++ ext) -> Closure free
-mkClosure o opts locs env tm@(Local _ _ idx _)
-    = fromMaybe (MkClosure o opts locs env tm) (localAt idx locs)
+mkClosure o opts EmptyL env tm = MkClosure o opts EmptyL env tm
+mkClosure o opts locs env tm@(Local _ _ idx _) = lookupOrClose idx locs
   where
-    localAt : {0 vs : Scope} -> Nat -> LocalEnv free vs -> Maybe (Closure free)
-    localAt _ EmptyL = Nothing
-    localAt Z (ConsL x _) = Just x
-    localAt (S idx) (ConsL _ locs) = localAt idx locs
+    lookupOrClose : {0 vs : Scope} -> Nat -> LocalEnv free vs -> Closure free
+    lookupOrClose _ EmptyL = MkClosure o opts locs env tm
+    lookupOrClose Z (ConsL x _) = x
+    lookupOrClose (S i) (ConsL _ rest) = lookupOrClose i rest
 mkClosure o opts locs env tm = MkClosure o opts locs env tm
 
 ||| The De Bruijn index in `free` of a variable at `idx` in `ext`.
@@ -556,7 +556,10 @@ public export
 metaArgs : {vars : _} -> {0 ext : Scope} -> (o : Outer free ext) -> Evaluation ->
            LocalEnv free vars -> Env Term free -> List (Term (Scope.addInner ext vars)) -> List (Closure free)
 metaArgs o opts EmptyL env args = map (MkClosure o opts EmptyL env) args
-metaArgs o opts locs env args = let near = nearest (reach Z args) locs in closeArgs (length near) (fromList near) args
+metaArgs o opts locs env [] = []
+metaArgs o opts locs env args = case reach Z args of
+  Z => map (MkClosure o opts locs env) args
+  depth => let near = nearest depth locs in closeArgs (length near) (fromList near) args
   where
     reach : Nat -> List (Term (Scope.addInner ext vars)) -> Nat
     reach deepest [] = deepest
@@ -793,6 +796,29 @@ data Floating : Binder a -> Stack free -> Type where
   FloatingPVar : Floating (PVar fc c p ty) stk
   FloatingPLet : Floating (PLet fc c val ty) stk
   FloatingPVTy : Floating (PVTy fc c ty) stk
+
+||| A binder meeting a stack, classified once for both `eval` and
+||| `applyToStack`: a lambda taking its argument, a `let`, or any other
+||| binder whose stack floats into its scope (with `Floating` erased).
+public export
+data BindView : Binder a -> Stack free -> Type where
+  ApplyLam : (lfc : FC) -> (r : RigCount) -> (p : PiInfo a) -> (ty : a) ->
+             (arg : (FC, Closure free)) -> (rest : Stack free) ->
+             BindView (Lam lfc r p ty) (arg :: rest)
+  HandleLet : (lfc : FC) -> (r : RigCount) -> (val : a) -> (ty : a) ->
+              BindView (Let lfc r val ty) stk
+  FloatBinder : (0 _ : Floating b stk) -> BindView b stk
+
+||| Classify a binder meeting a stack (`BindView`).
+public export
+bindView : (b : Binder a) -> (stk : Stack free) -> BindView b stk
+bindView (Lam lfc r p ty) (arg :: rest) = ApplyLam lfc r p ty arg rest
+bindView (Lam lfc r p ty) [] = FloatBinder FloatingLam
+bindView (Let lfc r val ty) _ = HandleLet lfc r val ty
+bindView (Pi {}) _ = FloatBinder FloatingPi
+bindView (PVar {}) _ = FloatBinder FloatingPVar
+bindView (PLet {}) _ = FloatBinder FloatingPLet
+bindView (PVTy {}) _ = FloatBinder FloatingPVTy
 
 ||| What unfolding an outer local in `env` yields: the `Let`'s unweakened
 ||| value in its defining tail scope (`IsOuterLet` with `Outer.Tail`), or
@@ -1651,7 +1677,7 @@ mutual
     EDelay : Evaluates src defs ev o env locs (TDelay fc r ty t) stk
                (NDelay fc r (mkClosure o ev locs env ty) (mkClosure o ev locs env t))
     EForced : Evaluates src defs ev o env locs t [] t0 -> OpenedRuns src defs ev t0 (NDelay dfc dr dty arg) ->
-              Evaluates src defs ev o env (ConsL arg locs) (Local {name = knownUN Kfvar} fc Nothing Z First) stk v ->
+              LocClosureRuns src defs ev stk arg v ->
               Evaluates src defs ev o env locs (TForce fc r t) stk v
     EForceStuck : Evaluates src defs ev o env locs t [] t0 -> OpenedRuns src defs ev t0 t' -> (0 _ : isDelay t' = False) ->
                   Evaluates src defs ev o env locs (TForce fc r t) stk (NForce fc r t' stk)
@@ -1697,7 +1723,7 @@ mutual
     ADelayed : Applies src defs ev env tm stk tm' -> Applies src defs ev env (NDelayed fc r tm) stk (NDelayed fc r tm')
     ADelay : Applies src defs ev env (NDelay fc r ty tm) stk (NDelay fc r ty tm)
     AForced : Applies src defs ev env tm [] tm0 -> OpenedRuns src defs ev tm0 (NDelay dfc dr dty arg) ->
-              Evaluates src defs ev Whole env (ConsL arg EmptyL) (Local {name = knownUN Kfvar} fc Nothing Z First) stk v ->
+              LocClosureRuns src defs ev (args ++ stk) arg v ->
               Applies src defs ev env (NForce fc r tm args) stk v
     AForceStuck : Applies src defs ev env tm [] tm0 -> OpenedRuns src defs ev tm0 tm' -> (0 _ : isDelay tm' = False) ->
                   Applies src defs ev env (NForce fc r tm args) stk (NForce fc r tm' (args ++ stk))

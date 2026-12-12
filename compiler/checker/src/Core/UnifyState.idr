@@ -29,8 +29,6 @@ data Constraint : Type where
                     (env : Env Term vars) ->
                     (x : NF vars) -> (y : NF vars) ->
                     Constraint
-     -- A resolved constraint
-     Resolved : Constraint
 
 ||| The constraints a unification postponed, at least one, in the order they
 ||| were postponed. Each is made fresh where it is postponed and reaches
@@ -52,14 +50,11 @@ export
 Show Postponed where
   show = show . postponedIds
 
-||| The constraints the store does not hold resolved, none or some: a
-||| constraint not in the store is a new one, so open.
+||| The constraints still present in the store (resolved constraints are
+||| deleted by `deleteConstraint`).
 export
 stillOpen : IntMap Constraint -> Postponed -> Maybe Postponed
-stillOpen store (One c)
-    = case lookup c store of
-           Just Resolved => Nothing
-           _ => Just (One c)
+stillOpen store (One c) = const (One c) <$> lookup c store
 stillOpen store (Both xs ys)
     = case (stillOpen store xs, stillOpen store ys) of
            (Just xs', Just ys') => Just (Both xs' ys')
@@ -115,33 +110,33 @@ Ord DelayReason where
       tag RecordUpdate = 4
       tag Rewrite = 5
 
+||| The one home a pending guess occupies inside `Guesses`:
+||| - `InReady`: retried in the current solver round.
+||| - `InWaiting`: failed without progress; woken when any dependent unknown
+|||   changes (`UnknownSolved`, `UnknownAliased`, `UnknownChanged`), or at
+|||   the start of the next solver call (`retryAll`).
+||| - `InDetermined`: failed on a determining argument; stays across solver
+|||   calls (except `Defaults` rounds) until its determining class is solved
+|||   (non-alias) or another dependent unknown changes.
+data GuessHome = InReady | InWaiting | InDetermined
+
 ||| The guesses, names which will be defined when constraints are solved
-||| (auto implicit searches among them), by their names' ids and by what a
-||| round of the solver does with each, every guess in one of the three: a
-||| `ready` one it retries; one `waiting`, a search that failed and changed
-||| nothing, it passes until an unknown of its goal is solved or made
-||| invertible, or the next solver call begins; one `determined`, a search
-||| that failed on a determining argument, it passes across solver calls,
-||| since only a changed unknown changes its outcome, but in a round that
-||| tries default hints, which reads no determining positions. So a round
-||| walks the guesses it retries, never the ones that wait.
-public export
+||| (auto implicit searches among them), partitioned across three disjoint
+||| maps by their `GuessHome`. Encapsulated so every insertion, move, wakeup,
+||| and removal preserves one home per guess and an exact `guessesHeld` count.
+export
 record Guesses where
   constructor MkGuesses
   ready : IntMap (FC, Name)
   waiting : IntMap (FC, Name)
   determined : IntMap (FC, Name)
-  ||| How many guesses the three hold together, each in one: kept as a
-  ||| guess is made and as one goes, a move between them changing nothing,
-  ||| so how many there are is one number, read where an elaboration's
-  ||| alternatives are compared by it.
   guessesHeld : Nat
 
 export
 noGuesses : Guesses
 noGuesses = MkGuesses empty empty empty 0
 
-||| Whether `i` is a guess, in whichever state.
+||| Whether `i` is a guess, in whichever home.
 export
 isGuess : Int -> Guesses -> Bool
 isGuess i gs = isJust (lookup i gs.ready) || isJust (lookup i gs.waiting)
@@ -157,13 +152,32 @@ export
 guessCount : Guesses -> Nat
 guessCount gs = gs.guessesHeld
 
+nextIn : Maybe Int -> IntMap a -> Maybe (Int, a)
+nextIn Nothing m = leastEntry m
+nextIn (Just k) m = lookupAbove k m
+
+earlierEntry : Maybe (Int, a) -> Maybe (Int, a) -> Maybe (Int, a)
+earlierEntry Nothing later = later
+earlierEntry first Nothing = first
+earlierEntry (Just (i, x)) (Just (j, y)) = if i <= j then Just (i, x) else Just (j, y)
+
+||| Next ready guess strictly past `after`.
+export
+nextReady : Maybe Int -> Guesses -> Maybe (Int, (FC, Name))
+nextReady after gs = nextIn after gs.ready
+
+||| Next guess eligible in a `Defaults` round (either `ready` or `determined`)
+||| strictly past `after`.
+export
+nextForDefaults : Maybe Int -> Guesses -> Maybe (Int, (FC, Name))
+nextForDefaults after gs = earlierEntry (nextIn after gs.ready) (nextIn after gs.determined)
+
 -- One guess fewer than `n` guesses, which hold the one taken.
 oneTaken : Nat -> Nat
 oneTaken (S n) = n
 oneTaken Z = Z
 
--- `i` out of whichever state holds it, with where it was made: one guess
--- fewer.
+-- `i` out of whichever home holds it, with where it was made: one guess fewer.
 takeGuess : Int -> Guesses -> Maybe ((FC, Name), Guesses)
 takeGuess i gs
     = case lookup i gs.ready of
@@ -174,7 +188,28 @@ takeGuess i gs
                Just at => Just (at, { determined $= delete i, guessesHeld $= oneTaken } gs)
                Nothing => Nothing
 
--- A guess whose wait ends: one in `waiting` or `determined` is ready.
+-- Place `i` into a single home, removing any previous home so `ready`,
+-- `waiting`, and `determined` remain pairwise disjoint and `guessesHeld` exact.
+placeGuess : GuessHome -> Int -> (FC, Name) -> Guesses -> Guesses
+placeGuess home i at gs
+    = let base = maybe gs snd (takeGuess i gs) in
+          case home of
+               InReady => { ready $= insert i at, guessesHeld $= S } base
+               InWaiting => { waiting $= insert i at, guessesHeld $= S } base
+               InDetermined => { determined $= insert i at, guessesHeld $= S } base
+
+-- Move an existing guess `i` to `home`; no-op if `i` is no longer a guess.
+moveGuess : GuessHome -> Int -> Guesses -> Guesses
+moveGuess home i gs
+    = case takeGuess i gs of
+           Just (at, rest) =>
+             case home of
+                  InReady => { ready $= insert i at, guessesHeld $= S } rest
+                  InWaiting => { waiting $= insert i at, guessesHeld $= S } rest
+                  InDetermined => { determined $= insert i at, guessesHeld $= S } rest
+           Nothing => gs
+
+-- A guess whose wait ends: one in `waiting` or `determined` becomes `ready`.
 readyAgain : Int -> Guesses -> Guesses
 readyAgain i gs
     = case lookup i gs.waiting of
@@ -280,7 +315,6 @@ record UState where
   -- or made invertible, allowing O(1) progress checks across solver passes and
   -- delayed elaboration retries.
   solvedCount : Int
-  logging : Bool
 
 export
 initUState : UState
@@ -298,7 +332,6 @@ initUState = MkUState
   , nextConstraint = 0
   , waits = UnionFind.empty
   , solvedCount = 0
-  , logging = False
   }
 
 export
@@ -403,34 +436,42 @@ addHoleName fc n i = update UST { holes $= insert i (fc, n),
 addGuessName : {auto u : Ref UST UState} ->
                FC -> Name -> Int -> Core ()
 addGuessName fc n i
-    = update UST { guesses $= { ready $= insert i (fc, n), guessesHeld $= S } }
+    = update UST { guesses $= placeGuess InReady i (fc, n) }
 
 -- The searches of a set are ready again: an unknown they wait on changed,
 -- so their next retry may not fail as the last did.
 release : Held -> Guesses -> Guesses
 release h gs = foldl (flip readyAgain) gs (keys h.searches)
 
--- An unknown solved other than as an alias: every search its class holds
--- back is retried.
-settle : {auto u : Ref UST UState} -> Int -> Core ()
-settle n
-    = update UST $ \ust =>
-        let (held, rest) = takeWith (\w => (w, neutral)) n ust.waits in
-            { waits := rest,
-              guesses $= release held.woken . release held.carried } ust
-
 -- The woken of an unknown's class, taken out of it.
 takeWoken : Int -> UnionFind Waits -> (Held, UnionFind Waits)
 takeWoken = takeWith (\w => (w.woken, { woken := neutral } w))
 
--- An unknown solved as an alias of the unsolved unknown `v`: the searches
--- its class carries go on waiting, on the class the two make one; the
--- woken are retried.
-aliased : {auto u : Ref UST UState} -> Int -> (v : Int) -> Core ()
-aliased n v
-    = update UST $ \ust =>
-        let (woken, rest) = takeWoken n ust.waits in
-            { waits := merge n v rest, guesses $= release woken } ust
+-- The three state transitions on an unknown that can wake waiting guesses:
+-- - `UnknownSolved`: wakes every search in the class (`woken` and `carried`).
+-- - `UnknownAliased v`: merges `carried` onto `v`'s class and wakes `woken`.
+-- - `UnknownChanged`: wakes `woken` alone (`carried` stays on the class), used
+--   when an unknown becomes invertible or leaves `noSolve`.
+-- Every wakeup transition increments `solvedCount`, giving `retryRound` and
+-- `retryDelayed` one single O(1) progress signal.
+data WakeEvent = UnknownSolved | UnknownAliased Int | UnknownChanged
+
+wake : Int -> WakeEvent -> UState -> UState
+wake n UnknownSolved ust
+    = let (held, rest) = takeWith (\w => (w, neutral)) n ust.waits in
+          { waits := rest,
+            guesses $= release held.woken . release held.carried,
+            solvedCount $= (+ 1) } ust
+wake n (UnknownAliased v) ust
+    = let (woken, rest) = takeWoken n ust.waits in
+          { waits := merge n v rest,
+            guesses $= release woken,
+            solvedCount $= (+ 1) } ust
+wake n UnknownChanged ust
+    = let (woken, rest) = takeWoken n ust.waits in
+          { waits := rest,
+            guesses $= release woken,
+            solvedCount $= (+ 1) } ust
 
 ||| An unknown made invertible unifies differently: the searches whose
 ||| retry unifies with it are retried. Those it carries fail on it as they
@@ -438,86 +479,67 @@ aliased n v
 ||| go on waiting.
 export
 madeInvertible : {auto u : Ref UST UState} -> Int -> Core ()
-madeInvertible n
-    = update UST $ \ust =>
-        let (woken, rest) = takeWoken n ust.waits in
-            { waits := rest,
-              guesses $= release woken,
-              solvedCount $= (+ 1) } ust
+madeInvertible n = update UST (wake n UnknownChanged)
 
 -- A search woken by a change to any of the unknowns.
 wokenBy : (search : Int) -> (unknowns : List Int) ->
           UnionFind Waits -> UnionFind Waits
 wokenBy g ns cls = foldl (\c, n => addTo n (MkWaits neutral (heldOne g)) c) cls ns
 
-||| A search that failed and changed nothing waits on the unknowns its goal
-||| reaches. Only a ready search is retried where it may
-||| wait so, so it goes from `ready` to `waiting`.
+||| A search or constraint guess that failed and changed nothing waits in
+||| `InWaiting` on the unknowns it reaches.
 export
 waitOn : {auto u : Ref UST UState} ->
          (search : Int) -> (unknowns : List Int) -> Core ()
 waitOn g ns
     = update UST { waits $= wokenBy g ns,
-                   guesses $= toWaiting }
-  where
-    toWaiting : Guesses -> Guesses
-    toWaiting gs = case lookup g gs.ready of
-                        Just at => { ready $= delete g, waiting $= insert g at } gs
-                        Nothing => gs
+                   guesses $= moveGuess InWaiting g }
 
 ||| A search that failed on a determining argument the unknown `i` heads
-||| waits in `determined`: a new solver call does not end its wait, since
+||| waits in `InDetermined`: a new solver call does not end its wait, since
 ||| nothing but a changed unknown changes its outcome. `i`'s class carries
-||| it (`Waits`), and the other unknowns its goal reaches wake it, since a
-||| stuck application in an earlier determining position may reduce when
-||| one of them is solved.
+||| it (`Waits`), and the other unknowns its goal reaches wake it.
 export
 waitDetermined : {auto u : Ref UST UState} ->
                  (search : Int) -> (i : Int) -> (unknowns : List Int) -> Core ()
 waitDetermined g i ns
     = update UST { waits $= wokenBy g (filter (/= i) ns)
                               . addTo i (MkWaits (heldOne g) neutral),
-                   guesses $= waitsAcross }
-  where
-    waitsAcross : Guesses -> Guesses
-    waitsAcross gs = case takeGuess g gs of
-                          Just (at, rest) => { determined $= insert g at, guessesHeld $= S } rest
-                          Nothing => gs
+                   guesses $= moveGuess InDetermined g }
 
-||| A new call of the solver retries every search once: what changed between
-||| two calls is not only unknowns. What the unknowns still hold of searches
-||| that no longer wait only wakes what does not wait, or a search a retry
-||| fails the same way again. The `determined` waits stay: their outcome
-||| cannot have changed between calls.
+||| A new call of the solver retries every `InWaiting` guess once: what changed
+||| between two calls is not only unknowns. `InDetermined` waits stay: their
+||| outcome cannot have changed without a dependent unknown changing.
 export
 retryAll : {auto u : Ref UST UState} -> Core ()
 retryAll = update UST { guesses $= \gs => { ready := mergeLeft gs.ready gs.waiting,
                                               waiting := empty } gs }
 
--- An unknown no longer a hole of the session.
-dropHole : {auto u : Ref UST UState} -> Int -> Core ()
-dropHole n
-    = update UST { holes $= delete n,
-                   currentHoles $= delete n,
-                   delayedHoles $= delete n,
-                   solvedCount $= (+ 1) }
+||| Abandon all pending guesses and their wait entries (used when giving up
+||| on remaining constraints after an elaboration error).
+export
+clearGuesses : {auto u : Ref UST UState} -> Core ()
+clearGuesses = update UST { guesses := noGuesses, waits := UnionFind.empty }
+
+-- Delete an unknown from all hole tables in `UState`.
+dropHoleTables : Int -> UState -> UState
+dropHoleTables n
+    = { holes $= delete n,
+        currentHoles $= delete n,
+        delayedHoles $= delete n }
 
 ||| A hole solved: every search its class holds back is retried.
 export
 removeHole : {auto u : Ref UST UState} ->
              Int -> Core ()
-removeHole n
-    = do dropHole n
-         settle n
+removeHole n = update UST (wake n UnknownSolved . dropHoleTables n)
 
 ||| A hole solved as an alias of the unsolved unknown `v` (`Waits`): the
 ||| searches its class carries go on waiting, on `v`'s.
 export
 aliasHole : {auto u : Ref UST UState} ->
             Int -> (v : Int) -> Core ()
-aliasHole n v
-    = do dropHole n
-         aliased n v
+aliasHole n v = update UST (wake n (UnknownAliased v) . dropHoleTables n)
 
 export
 removeHoleName : {auto c : Ref Ctxt Defs} ->
@@ -535,7 +557,11 @@ addNoSolve i = update UST { noSolve $= insert i () }
 export
 removeNoSolve : {auto u : Ref UST UState} ->
                 Int -> Core ()
-removeNoSolve i = update UST { noSolve $= delete i }
+removeNoSolve i
+    = update UST $ \ust =>
+        case lookup i ust.noSolve of
+             Nothing => ust
+             Just _ => wake i UnknownChanged ({ noSolve $= delete i } ust)
 
 export
 saveHoles : {auto u : Ref UST UState} ->
@@ -554,11 +580,11 @@ export
 removeGuess : {auto u : Ref UST UState} ->
               Int -> Core ()
 removeGuess n
-    = do update UST (\ust =>
-           case takeGuess n ust.guesses of
-                Just (_, gs') => { guesses := gs', solvedCount $= (+ 1) } ust
-                Nothing => ust)
-         settle n
+    = update UST $ \ust =>
+        let ust' = case takeGuess n ust.guesses of
+                        Just (_, gs') => { guesses := gs' } ust
+                        Nothing => ust in
+            wake n UnknownSolved ust'
 
 -- Get all of the hole data
 export
@@ -770,11 +796,21 @@ newDelayed {vars} fc rig env n ty
     envArgs = let args = reverse (mkConstantAppArgs {done = Scope.empty} False fc env [<]) in
                   rewrite sym (appendNilRightNeutral vars) in args
 
-||| The references beside the unification state and the context that a
-||| trial may change, each site naming its own (the elaborator's delayed
-||| elaborations and state, a declaration's syntax): they are read where
-||| the trial starts and where it ends, and written back where it is taken
-||| back.
+||| The additional mutable references beside `UST` (`UState`) and `Ctxt`
+||| (`Defs`) that a speculative trial may mutate.
+|||
+||| Rollback coverage guarantee:
+||| - `UST` (`UState`: holes, guesses, constraints, waits `UnionFind`,
+|||   `noSolve`, `polyConstraints`, `dotConstraints`, `solvedCount`, counters)
+|||   is 100% persistent and always restored by `speculate` / `attempt` /
+|||   `recover`.
+||| - `Ctxt` (`Defs`: `gamma` staged overlay + `branchDepth`, `frontiers`,
+|||   hints, warnings, namespaces, options) is branched before the trial so
+|||   context writes stay in persistent `staging`/`overlayResolved` and cannot
+|||   leak into the base array on rollback.
+||| - Every extra `Ref` mutated inside the trial (`DLY`, `EST`, `Syn`, etc.)
+|||   MUST be listed in the `Ledger` passed to `speculate`/`attempt`/`recover`
+|||   so it is snapshotted before and written back on rollback.
 public export
 data Ledger : List Type -> Type where
   Nil : Ledger []
@@ -868,16 +904,20 @@ adopt ledger end
          commit
 
 ||| A trial kept where it gives a result and taken back where it throws.
+||| Commits directly on success without the extra hold/putBack round-trip
+||| that `speculate` + `adopt` needs for deferred multi-branch choice.
 export
 attempt : {auto c : Ref Ctxt Defs} ->
           {auto u : Ref UST UState} ->
           Ledger ts -> Core a -> Core (Either Error a)
 attempt ledger trial
-    = case !(speculate ledger trial) of
-           Threw err => pure (Left err)
-           Gave res end =>
-             do adopt ledger end
-                pure (Right res)
+    = do start <- hold ledger
+         ignore branch
+         catch (do res <- trial
+                   commit
+                   pure (Right res))
+               (\err => do putBack ledger start
+                           pure (Left err))
 
 ||| A trial kept where it gives a result; where it throws, taken back and
 ||| its error handled.
@@ -926,16 +966,13 @@ checkValidHole base (idx, (fc, n))
                      throw (CantSolveGoal fc (gamma defs) Env.empty ty Nothing)
               Guess tm envb (con :: _) =>
                   do ust <- get UST
-                     let Just c = lookup con (constraints ust)
+                     let Just (MkConstraint fc l env x y) = lookup con (constraints ust)
                           | Nothing => pure ()
-                     case c of
-                          MkConstraint fc l env x y =>
-                             do put UST ({ guesses := noGuesses } ust)
-                                let empty = clearDefs defs
-                                xnf <- quote empty env x
-                                ynf <- quote empty env y
-                                throw (CantSolveEq fc (gamma defs) env xnf ynf)
-                          _ => pure ()
+                     put UST ({ guesses := noGuesses, waits := UnionFind.empty } ust)
+                     let empty = clearDefs defs
+                     xnf <- quote empty env x
+                     ynf <- quote empty env y
+                     throw (CantSolveEq fc (gamma defs) env xnf ynf)
               _ => do let ty = gdef.type
                       traverse_ checkRef !(traverse getFullName
                                              (keys (getRefs (Resolved (-1)) ty)))
@@ -1023,7 +1060,6 @@ dumpHole s n hole
              defs <- get Ctxt
              case lookup cid (constraints ust) of
                   Nothing => pure ()
-                  Just Resolved => logString s.topic n "\tResolved"
                   Just (MkConstraint _ lazy env x y) =>
                     do logString s.topic n $
                          "\t  " ++ show !(toFullNames !(quote defs env x))

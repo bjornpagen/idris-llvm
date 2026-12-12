@@ -13,14 +13,11 @@ import Core.TTC
 import Core.UnifyState
 import Idris.Syntax.Pragmas
 
-import Data.Buffer
-import Data.String
-
 import System.File
+import System.File.Buffer
 
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
-import Libraries.Data.NatSet
 
 import public Libraries.Utils.Binary
 
@@ -64,12 +61,29 @@ record TTCFile ctx extra where
   primnames : PrimNames
   extraData : extra
 
+||| Half-open byte range `[start, end)` inside a scratch cursor before it is
+||| frozen. Length is derived as `end - start`, never stored alongside it.
+record ByteRange where
+  constructor MkRange
+  start : Int
+  end   : Int
+
+rangeLen : ByteRange -> Int
+rangeLen r = r.end - r.start
+
+||| Run `act` against `cursor` and return the half-open byte range it wrote.
+captureRange : (cursor : BinCursor) -> Core () -> Core ByteRange
+captureRange cursor act
+    = do start <- getLoc {b = cursor}
+         act
+         end <- getLoc {b = cursor}
+         pure (MkRange start end)
+
 ||| A definition's serialized payload inside the shared contiguous scratch buffer.
 record SavedDef where
   constructor MkSavedDef
   defName : Name
-  defStart : Int
-  defLen : Int
+  payload : ByteRange
 
 ||| Dedicated wrapper for the shared scratch cursor so it cannot be confused
 ||| with the target TTC output cursor during auto-implicit resolution.
@@ -217,8 +231,16 @@ readTTCHead file
          checkTTCVersion file ver ttcVersion
          fromBuf {ids = noFileTables}
 
+||| Emit a length-prefixed slice from a frozen scratch buffer using `ByteRange`
+||| as the single offset/length authority.
+appendScratchRange : {auto b : BinCursor} -> Binary -> ByteRange -> Core ()
+appendScratchRange src range
+    = do let len = rangeLen range
+         putCompactInt len
+         appendSlice src.buf range.start len
+
 writeSavedDefs : {auto b : BinCursor} -> {auto sp : Spelling} ->
-                 Buffer -> List SavedDef -> Core ()
+                 Binary -> List SavedDef -> Core ()
 writeSavedDefs src defs
     = do toBuf (tailRecLength defs 0)
          writeEach defs
@@ -229,10 +251,9 @@ writeSavedDefs src defs
 
     writeEach : List SavedDef -> Core ()
     writeEach [] = pure ()
-    writeEach (MkSavedDef nm start len :: xs)
+    writeEach (MkSavedDef nm payload :: xs)
         = do toBuf nm
-             toBuf len
-             appendSlice src start len
+             appendScratchRange src payload
              writeEach xs
 
 -- NOTE: TTC files are only compatible if the version number is the same,
@@ -251,14 +272,10 @@ writeTTCFile b (MkScratch scratch) file_in
            -- does not know its type passes over it (`readDefinitions`).
            -- Appended into the shared scratch buffer so no extra blob buffer
            -- is allocated.
-           exStart <- getLoc {b = scratch}
-           toBuf {b = scratch} (extraData file)
-           exEnd <- getLoc {b = scratch}
+           exRange <- captureRange scratch (toBuf {b = scratch} (extraData file))
            scratchBin <- freezeBinary scratch
-           let exLen = exEnd - exStart
-           toBuf {b} exLen
-           appendSlice {b} scratchBin.buf exStart exLen
-           writeSavedDefs {b} scratchBin.buf (context file)
+           appendScratchRange {b} scratchBin exRange
+           writeSavedDefs {b} scratchBin (context file)
            toBuf {b} (autoHints file)
            toBuf {b} (typeHints file)
            toBuf {b} (nextVar file)
@@ -405,7 +422,7 @@ readKeptSource m fname
 
 -- Pull out the list of GlobalDefs that we want to save, each written by
 -- its full name (`writeGlobal`) sequentially into one shared growable
--- buffer, recording its slice `(name, start, len)`.
+-- buffer, recording its half-open byte range `[start, end)`.
 getSaveDefs : {auto sp : Spelling} ->
               (scratch : BinCursor) ->
               List Name -> List SavedDef -> Defs ->
@@ -417,10 +434,8 @@ getSaveDefs scratch (n :: ns) acc defs
          -- No need to save builtins
          case definition gdef of
               Builtin _ => getSaveDefs scratch ns acc defs
-              _ => do start <- getLoc {b = scratch}
-                      writeGlobal {b = scratch} (gamma defs) gdef
-                      end <- getLoc {b = scratch}
-                      getSaveDefs scratch ns (MkSavedDef (fullname gdef) start (end - start) :: acc) defs
+              _ => do range <- captureRange scratch (writeGlobal {b = scratch} (gamma defs) gdef)
+                      getSaveDefs scratch ns (MkSavedDef (fullname gdef) range :: acc) defs
 
 -- Mark for saving every metavariable a definition marked for saving refers
 -- to, in its type or its case trees, and those their solutions refer to.
@@ -451,6 +466,26 @@ saveMetas = go . keys . toSave =<< get Ctxt
              traverse_ addToSave new
              go (new ++ ns)
 
+-- Stream finalized binary segments directly to `fname` in order using each
+-- `Binary`'s `used` extent as the sole authority — no intermediate assembly
+-- buffer and no final copy of `tables` or `body`.
+writeSegmentsToFile : (fname : String) -> List Binary -> IO (Either FileError ())
+writeSegmentsToFile fname segs
+    = do Right f <- openFile fname WriteTruncate
+               | Left err => pure (Left err)
+         res <- writeAll f segs
+         closeFile f
+         pure res
+  where
+    writeAll : File -> List Binary -> IO (Either FileError ())
+    writeAll _ [] = pure (Right ())
+    writeAll f (seg :: rest)
+        = if seg.used <= 0
+             then writeAll f rest
+             else do Right () <- writeBufferData f seg.buf 0 seg.used
+                           | Left (err, _) => pure (Left err)
+                     writeAll f rest
+
 -- Write out the things in the context which have been defined in the
 -- current source file
 export
@@ -472,8 +507,12 @@ writeToTTC extradata sourceFileName m ttcFileName
          gdefs <- getSaveDefs scratch (savedNames defs) [] defs
          totalReq <- getDefaultTotalityOption
          log "ttc.write" 5 $ "Writing " ++ ttcFileName
-         scratchUsed <- getLoc {b = scratch}
-         body <- initBinaryS (scratchUsed + 32768)
+         -- `getSaveDefs` appends contiguously into `scratch` and prepends onto
+         -- `gdefs`, so the head's `end` is the exact scratch extent written so far.
+         let scratchExtent = case gdefs of
+                               []     => 0
+                               d :: _ => d.payload.end
+         body <- initBinaryS (scratchExtent + 32768)
          writeTTCFile body (MkScratch scratch)
                    (MkTTCFile ttcVersion totalReq
                               gdefs
@@ -496,21 +535,15 @@ writeToTTC extradata sourceFileName m ttcFileName
          tables <- initBinaryS 16384
          putTables {b = tables} sp
          tablesBin <- freezeBinary tables
-         ttc <- assembled totalReq sp tablesBin written
-         Right ok <- coreLift $ writeToFile ttcFileName ttc
+         head <- initBinaryS 16384
+         writeTTCHead {b = head} totalReq
+         putSpellings {b = head} sp
+         headBin <- freezeBinary head
+         Right ok <- coreLift $ writeSegmentsToFile ttcFileName [headBin, tablesBin, written]
                | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
          -- The module's file is new: what the session found of the one it replaces goes.
          update Files @{defs.files} { found $= delete m.number, identified $= delete m.number,
                                       reached $= delete m.number }
-  where
-    assembled : TotalReq -> Spelling -> (tables, written : Binary) -> Core Binary
-    assembled req spelt tables written
-        = do b <- initBinaryS (used tables + used written + 65536)
-             writeTTCHead req
-             putSpellings spelt
-             appendRaw tables
-             appendRaw written
-             freezeBinary b
 
 addGlobalDef : {auto c : Ref Ctxt Defs} ->
                (modns : ModuleIdent) -> ModuleNumber -> FileTables ->

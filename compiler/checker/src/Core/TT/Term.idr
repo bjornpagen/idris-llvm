@@ -13,6 +13,7 @@ import Core.TT.Var
 
 import Data.DPair
 import Data.List
+import Data.List.HasLength
 import Data.Nat
 
 import Libraries.Data.List.SizeOf
@@ -165,244 +166,167 @@ localOf : FC -> Maybe Bool -> Var vars -> Term vars
 localOf fc r (MkVar p) = Local fc r _ p
 
 ------------------------------------------------------------------------
--- Weakening
+-- Scope renamings and traversals
+
+-- Every total scope-preserving traversal of a term (general weakening,
+-- embedding into an outer scope, compatible-scope renaming, and thinning)
+-- differs only in how it maps a local variable and how it lifts across a
+-- binder. Reifying those four renamings as data lets all four share one
+-- structural traversal with zero `believe_me` and erased renaming proofs.
+public export
+data ScopeRen : Scope -> Scope -> Type where
+  RenInsert : SizeOf local -> SizeOf ns -> ScopeRen (local ++ outer) (local ++ (ns ++ outer))
+  RenEmbed  : ScopeRen vars (vars ++ outer)
+  RenCompat : (0 _ : CompatibleVars xs ys) -> ScopeRen xs ys
+  RenThin   : Thin xs ys -> ScopeRen xs ys
+
+public export
+liftRen : ScopeRen xs ys -> ScopeRen (x :: xs) (x :: ys)
+liftRen (RenInsert out ns) = RenInsert (suc out) ns
+liftRen RenEmbed = RenEmbed
+liftRen (RenCompat prf) = RenCompat (Ext prf)
+liftRen (RenThin th) = RenThin (Keep th)
+
+public export
+renameLocal : ScopeRen xs ys -> FC -> Maybe Bool ->
+              (idx : Nat) -> (0 _ : IsVar nm idx xs) -> Term ys
+renameLocal (RenInsert out ns) fc r idx prf
+    = localAt fc r (insertNVarNames out ns (MkNVar prf))
+renameLocal RenEmbed fc r idx prf
+    = Local fc r idx (embedIsVar prf)
+renameLocal (RenCompat prf) fc r idx p
+    = Local fc r idx (renamedIsVar prf p).snd
+renameLocal (RenThin th) fc r idx p
+    = localOf fc r (thinIsVar p th)
 
 -- Each kind of node a term holds terms in is traversed by a function of
 -- its own, so that every recursive call is on a part of its argument; each
--- public, so that a proof over a weakened term reads off what weakening
--- makes of every node.
+-- public, so that a proof over a weakened or embedded term reads off what
+-- the traversal makes of every node.
 mutual
   public export
-  insertNamesPi : {0 outer, ns, local : Scope} ->
-                  SizeOf local -> SizeOf ns ->
-                  PiInfo (Term (local ++ outer)) -> PiInfo (Term (local ++ (ns ++ outer)))
-  insertNamesPi out ns Implicit = Implicit
-  insertNamesPi out ns Explicit = Explicit
-  insertNamesPi out ns AutoImplicit = AutoImplicit
-  insertNamesPi out ns (DefImplicit t) = DefImplicit (insertNames out ns t)
+  renamePi : ScopeRen xs ys -> PiInfo (Term xs) -> PiInfo (Term ys)
+  renamePi ren Implicit = Implicit
+  renamePi ren Explicit = Explicit
+  renamePi ren AutoImplicit = AutoImplicit
+  renamePi ren (DefImplicit t) = DefImplicit (renameTerm ren t)
 
   public export
-  insertNamesBinder : {0 outer, ns, local : Scope} ->
-                      SizeOf local -> SizeOf ns ->
-                      Binder (Term (local ++ outer)) -> Binder (Term (local ++ (ns ++ outer)))
-  insertNamesBinder out ns (Lam fc c p ty)
-      = Lam fc c (insertNamesPi out ns p) (insertNames out ns ty)
-  insertNamesBinder out ns (Let fc c val ty)
-      = Let fc c (insertNames out ns val) (insertNames out ns ty)
-  insertNamesBinder out ns (Pi fc c p ty)
-      = Pi fc c (insertNamesPi out ns p) (insertNames out ns ty)
-  insertNamesBinder out ns (PVar fc c p ty)
-      = PVar fc c (insertNamesPi out ns p) (insertNames out ns ty)
-  insertNamesBinder out ns (PLet fc c val ty)
-      = PLet fc c (insertNames out ns val) (insertNames out ns ty)
-  insertNamesBinder out ns (PVTy fc c ty) = PVTy fc c (insertNames out ns ty)
+  renameBinder : ScopeRen xs ys -> Binder (Term xs) -> Binder (Term ys)
+  renameBinder ren (Lam fc c p ty) = Lam fc c (renamePi ren p) (renameTerm ren ty)
+  renameBinder ren (Let fc c val ty) = Let fc c (renameTerm ren val) (renameTerm ren ty)
+  renameBinder ren (Pi fc c p ty) = Pi fc c (renamePi ren p) (renameTerm ren ty)
+  renameBinder ren (PVar fc c p ty) = PVar fc c (renamePi ren p) (renameTerm ren ty)
+  renameBinder ren (PLet fc c val ty) = PLet fc c (renameTerm ren val) (renameTerm ren ty)
+  renameBinder ren (PVTy fc c ty) = PVTy fc c (renameTerm ren ty)
 
   public export
-  insertNamesTerms : {0 outer, ns, local : Scope} ->
-                     SizeOf local -> SizeOf ns ->
-                     List (Term (local ++ outer)) -> List (Term (local ++ (ns ++ outer)))
-  insertNamesTerms out ns [] = []
-  insertNamesTerms out ns (t :: ts) = insertNames out ns t :: insertNamesTerms out ns ts
+  renameTerms : ScopeRen xs ys -> List (Term xs) -> List (Term ys)
+  renameTerms ren [] = []
+  renameTerms ren (t :: ts) = renameTerm ren t :: renameTerms ren ts
 
   public export
-  insertNames : GenWeakenable Term
-  insertNames out ns (Local fc r idx prf)
-     = localAt fc r (insertNVarNames out ns (MkNVar prf))
-  insertNames out ns (Ref fc nt name) = Ref fc nt name
-  insertNames out ns (Meta fc name idx args)
-      = Meta fc name idx (insertNamesTerms out ns args)
-  insertNames out ns (Bind fc x b scope)
-      = Bind fc x (insertNamesBinder out ns b)
-             (insertNames (suc out) ns scope)
-  insertNames out ns (App fc fn arg)
-      = App fc (insertNames out ns fn) (insertNames out ns arg)
-  insertNames out ns (As fc s as tm)
-      = As fc s (insertNames out ns as) (insertNames out ns tm)
-  insertNames out ns (TDelayed fc r ty) = TDelayed fc r (insertNames out ns ty)
-  insertNames out ns (TDelay fc r ty tm)
-      = TDelay fc r (insertNames out ns ty) (insertNames out ns tm)
-  insertNames out ns (TForce fc r tm) = TForce fc r (insertNames out ns tm)
-  insertNames out ns (PrimVal fc c) = PrimVal fc c
-  insertNames out ns (Erased fc Impossible) = Erased fc Impossible
-  insertNames out ns (Erased fc Placeholder) = Erased fc Placeholder
-  insertNames out ns (Erased fc (Dotted t)) = Erased fc (Dotted (insertNames out ns t))
-  insertNames out ns (TType fc u) = TType fc u
+  renameTerm : ScopeRen xs ys -> Term xs -> Term ys
+  renameTerm ren (Local fc r idx prf) = renameLocal ren fc r idx prf
+  renameTerm ren (Ref fc nt name) = Ref fc nt name
+  renameTerm ren (Meta fc name idx args) = Meta fc name idx (renameTerms ren args)
+  renameTerm ren (Bind fc x b scope)
+      = Bind fc x (renameBinder ren b) (renameTerm (liftRen ren) scope)
+  renameTerm ren (App fc fn arg) = App fc (renameTerm ren fn) (renameTerm ren arg)
+  renameTerm ren (As fc s as tm) = As fc s (renameTerm ren as) (renameTerm ren tm)
+  renameTerm ren (TDelayed fc r ty) = TDelayed fc r (renameTerm ren ty)
+  renameTerm ren (TDelay fc r ty tm) = TDelay fc r (renameTerm ren ty) (renameTerm ren tm)
+  renameTerm ren (TForce fc r tm) = TForce fc r (renameTerm ren tm)
+  renameTerm ren (PrimVal fc c) = PrimVal fc c
+  renameTerm ren (Erased fc Impossible) = Erased fc Impossible
+  renameTerm ren (Erased fc Placeholder) = Erased fc Placeholder
+  renameTerm ren (Erased fc (Dotted t)) = Erased fc (Dotted (renameTerm ren t))
+  renameTerm ren (TType fc u) = TType fc u
+
+-- Inserting zero names leaves the scope unchanged, so short-circuit in O(1)
+-- without traversing or rebuilding the term.
+public export
+insertNames : GenWeakenable Term
+insertNames out (MkSizeOf Z HasLength.Z) tm = tm
+insertNames {ns = _ :: _} out (MkSizeOf (S k) (HasLength.S hl)) tm
+    = renameTerm (RenInsert out (MkSizeOf (S k) (HasLength.S hl))) tm
 
 -- Embedding a term in a larger scope adds the new variables at the far
--- end, where no de Bruijn index reaches, so every node is rebuilt from the
--- same fields: once the scope proofs are erased, an identity. Public, so
--- that a proof over an embedded term reads off that it is rebuilt.
-mutual
-  public export
-  embedPi : PiInfo (Term vars) -> PiInfo (Term (vars ++ outer))
-  embedPi Implicit = Implicit
-  embedPi Explicit = Explicit
-  embedPi AutoImplicit = AutoImplicit
-  embedPi (DefImplicit t) = DefImplicit (embedTerm t)
+-- end, where no de Bruijn index reaches; structural rebuilding checks the
+-- scope change with zero `believe_me`.
+public export
+embedTerm : Term vars -> Term (vars ++ outer)
+embedTerm = renameTerm RenEmbed
 
-  public export
-  embedBinder : Binder (Term vars) -> Binder (Term (vars ++ outer))
-  embedBinder (Lam fc c p ty) = Lam fc c (embedPi p) (embedTerm ty)
-  embedBinder (Let fc c val ty) = Let fc c (embedTerm val) (embedTerm ty)
-  embedBinder (Pi fc c p ty) = Pi fc c (embedPi p) (embedTerm ty)
-  embedBinder (PVar fc c p ty) = PVar fc c (embedPi p) (embedTerm ty)
-  embedBinder (PLet fc c val ty) = PLet fc c (embedTerm val) (embedTerm ty)
-  embedBinder (PVTy fc c ty) = PVTy fc c (embedTerm ty)
+-- Renaming the variables of a scope keeps every de Bruijn index; the
+-- compatibility proof only retypes the variables and is erased.
+export
+compatTerm : (0 _ : CompatibleVars xs ys) -> Term xs -> Term ys
+compatTerm prf = renameTerm (RenCompat prf)
 
-  public export
-  embedTerms : List (Term vars) -> List (Term (vars ++ outer))
-  embedTerms [] = []
-  embedTerms (t :: ts) = embedTerm t :: embedTerms ts
-
-  public export
-  embedTerm : Term vars -> Term (vars ++ outer)
-  embedTerm (Local fc r idx p) = Local fc r idx (embedIsVar p)
-  embedTerm (Ref fc nt name) = Ref fc nt name
-  embedTerm (Meta fc name i args) = Meta fc name i (embedTerms args)
-  embedTerm (Bind fc x b scope) = Bind fc x (embedBinder b) (embedTerm scope)
-  embedTerm (App fc fn arg) = App fc (embedTerm fn) (embedTerm arg)
-  embedTerm (As fc s as pat) = As fc s (embedTerm as) (embedTerm pat)
-  embedTerm (TDelayed fc r ty) = TDelayed fc r (embedTerm ty)
-  embedTerm (TDelay fc r ty arg) = TDelay fc r (embedTerm ty) (embedTerm arg)
-  embedTerm (TForce fc r tm) = TForce fc r (embedTerm tm)
-  embedTerm (PrimVal fc c) = PrimVal fc c
-  embedTerm (Erased fc Placeholder) = Erased fc Placeholder
-  embedTerm (Erased fc Impossible) = Erased fc Impossible
-  embedTerm (Erased fc (Dotted t)) = Erased fc (Dotted (embedTerm t))
-  embedTerm (TType fc u) = TType fc u
-
--- Renaming the variables of a scope keeps every de Bruijn index, so, as
--- embedding does, it rebuilds every node from the same fields; the
--- compatibility proof only retypes the variables, and is erased.
-mutual
-  compatPi : (0 _ : CompatibleVars xs ys) -> PiInfo (Term xs) -> PiInfo (Term ys)
-  compatPi prf Implicit = Implicit
-  compatPi prf Explicit = Explicit
-  compatPi prf AutoImplicit = AutoImplicit
-  compatPi prf (DefImplicit t) = DefImplicit (compatTerm prf t)
-
-  compatBinder : (0 _ : CompatibleVars xs ys) -> Binder (Term xs) -> Binder (Term ys)
-  compatBinder prf (Lam fc c p ty) = Lam fc c (compatPi prf p) (compatTerm prf ty)
-  compatBinder prf (Let fc c val ty) = Let fc c (compatTerm prf val) (compatTerm prf ty)
-  compatBinder prf (Pi fc c p ty) = Pi fc c (compatPi prf p) (compatTerm prf ty)
-  compatBinder prf (PVar fc c p ty) = PVar fc c (compatPi prf p) (compatTerm prf ty)
-  compatBinder prf (PLet fc c val ty) = PLet fc c (compatTerm prf val) (compatTerm prf ty)
-  compatBinder prf (PVTy fc c ty) = PVTy fc c (compatTerm prf ty)
-
-  compatTerms : (0 _ : CompatibleVars xs ys) -> List (Term xs) -> List (Term ys)
-  compatTerms prf [] = []
-  compatTerms prf (t :: ts) = compatTerm prf t :: compatTerms prf ts
-
-  export
-  compatTerm : (0 _ : CompatibleVars xs ys) -> Term xs -> Term ys
-  compatTerm prf (Local fc r idx p) = Local fc r idx (renamedIsVar prf p).snd
-  compatTerm prf (Ref fc nt name) = Ref fc nt name
-  compatTerm prf (Meta fc name i args) = Meta fc name i (compatTerms prf args)
-  compatTerm prf (Bind fc x b scope)
-      = Bind fc x (compatBinder prf b) (compatTerm (Ext prf) scope)
-  compatTerm prf (App fc fn arg) = App fc (compatTerm prf fn) (compatTerm prf arg)
-  compatTerm prf (As fc s as pat) = As fc s (compatTerm prf as) (compatTerm prf pat)
-  compatTerm prf (TDelayed fc r ty) = TDelayed fc r (compatTerm prf ty)
-  compatTerm prf (TDelay fc r ty arg)
-      = TDelay fc r (compatTerm prf ty) (compatTerm prf arg)
-  compatTerm prf (TForce fc r tm) = TForce fc r (compatTerm prf tm)
-  compatTerm prf (PrimVal fc c) = PrimVal fc c
-  compatTerm prf (Erased fc Placeholder) = Erased fc Placeholder
-  compatTerm prf (Erased fc Impossible) = Erased fc Impossible
-  compatTerm prf (Erased fc (Dotted t)) = Erased fc (Dotted (compatTerm prf t))
-  compatTerm prf (TType fc u) = TType fc u
+-- An identity thinning (`Refl`) leaves the scope unchanged, so short-circuit
+-- in O(1) without traversing or rebuilding the term.
+thinTerm : Thinnable Term
+thinTerm tm Refl = tm
+thinTerm tm th = renameTerm (RenThin th) tm
 
 mutual
-  export
-  shrinkPi : Shrinkable (PiInfo . Term)
-  shrinkPi Implicit th = Just Implicit
-  shrinkPi Explicit th = Just Explicit
-  shrinkPi AutoImplicit th = Just AutoImplicit
-  shrinkPi (DefImplicit t) th = DefImplicit <$> shrinkTerm t th
+  shrinkPiGo : Shrinkable (PiInfo . Term)
+  shrinkPiGo Implicit th = Just Implicit
+  shrinkPiGo Explicit th = Just Explicit
+  shrinkPiGo AutoImplicit th = Just AutoImplicit
+  shrinkPiGo (DefImplicit t) th = DefImplicit <$> shrinkTermGo t th
 
-  shrinkBinder : Shrinkable (Binder . Term)
-  shrinkBinder (Lam fc c p ty) th
-      = Just (Lam fc c !(shrinkPi p th) !(shrinkTerm ty th))
-  shrinkBinder (Let fc c val ty) th
-      = Just (Let fc c !(shrinkTerm val th) !(shrinkTerm ty th))
-  shrinkBinder (Pi fc c p ty) th
-      = Just (Pi fc c !(shrinkPi p th) !(shrinkTerm ty th))
-  shrinkBinder (PVar fc c p ty) th
-      = Just (PVar fc c !(shrinkPi p th) !(shrinkTerm ty th))
-  shrinkBinder (PLet fc c val ty) th
-      = Just (PLet fc c !(shrinkTerm val th) !(shrinkTerm ty th))
-  shrinkBinder (PVTy fc c ty) th = PVTy fc c <$> shrinkTerm ty th
+  shrinkBinderGo : Shrinkable (Binder . Term)
+  shrinkBinderGo (Lam fc c p ty) th
+      = Just (Lam fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
+  shrinkBinderGo (Let fc c val ty) th
+      = Just (Let fc c !(shrinkTermGo val th) !(shrinkTermGo ty th))
+  shrinkBinderGo (Pi fc c p ty) th
+      = Just (Pi fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
+  shrinkBinderGo (PVar fc c p ty) th
+      = Just (PVar fc c !(shrinkPiGo p th) !(shrinkTermGo ty th))
+  shrinkBinderGo (PLet fc c val ty) th
+      = Just (PLet fc c !(shrinkTermGo val th) !(shrinkTermGo ty th))
+  shrinkBinderGo (PVTy fc c ty) th = PVTy fc c <$> shrinkTermGo ty th
 
-  shrinkTerms : Shrinkable (List . Term)
-  shrinkTerms [] th = Just []
-  shrinkTerms (t :: ts) th = Just (!(shrinkTerm t th) :: !(shrinkTerms ts th))
+  shrinkTermsGo : Shrinkable (List . Term)
+  shrinkTermsGo [] th = Just []
+  shrinkTermsGo (t :: ts) th = Just (!(shrinkTermGo t th) :: !(shrinkTermsGo ts th))
 
-  shrinkTerm : Shrinkable Term
-  shrinkTerm (Local fc r idx loc) prf
+  shrinkTermGo : Shrinkable Term
+  shrinkTermGo (Local fc r idx loc) prf
     = do MkVar loc' <- shrinkIsVar loc prf
          pure (Local fc r _ loc')
-  shrinkTerm (Ref fc x name) prf = Just (Ref fc x name)
-  shrinkTerm (Meta fc x y xs) prf
-     = do Just (Meta fc x y !(shrinkTerms xs prf))
-  shrinkTerm (Bind fc x b scope) prf
-     = Just (Bind fc x !(shrinkBinder b prf) !(shrinkTerm scope (Keep prf)))
-  shrinkTerm (App fc fn arg) prf
-     = Just (App fc !(shrinkTerm fn prf) !(shrinkTerm arg prf))
-  shrinkTerm (As fc s as tm) prf
-     = Just (As fc s !(shrinkTerm as prf) !(shrinkTerm tm prf))
-  shrinkTerm (TDelayed fc x y) prf
-     = Just (TDelayed fc x !(shrinkTerm y prf))
-  shrinkTerm (TDelay fc x t y) prf
-     = Just (TDelay fc x !(shrinkTerm t prf) !(shrinkTerm y prf))
-  shrinkTerm (TForce fc r x) prf
-     = Just (TForce fc r !(shrinkTerm x prf))
-  shrinkTerm (PrimVal fc c) prf = Just (PrimVal fc c)
-  shrinkTerm (Erased fc Placeholder) prf = Just (Erased fc Placeholder)
-  shrinkTerm (Erased fc Impossible) prf = Just (Erased fc Impossible)
-  shrinkTerm (Erased fc (Dotted t)) prf = Erased fc . Dotted <$> shrinkTerm t prf
-  shrinkTerm (TType fc u) prf = Just (TType fc u)
+  shrinkTermGo (Ref fc x name) prf = Just (Ref fc x name)
+  shrinkTermGo (Meta fc x y xs) prf
+     = Just (Meta fc x y !(shrinkTermsGo xs prf))
+  shrinkTermGo (Bind fc x b scope) prf
+     = Just (Bind fc x !(shrinkBinderGo b prf) !(shrinkTermGo scope (Keep prf)))
+  shrinkTermGo (App fc fn arg) prf
+     = Just (App fc !(shrinkTermGo fn prf) !(shrinkTermGo arg prf))
+  shrinkTermGo (As fc s as tm) prf
+     = Just (As fc s !(shrinkTermGo as prf) !(shrinkTermGo tm prf))
+  shrinkTermGo (TDelayed fc x y) prf
+     = Just (TDelayed fc x !(shrinkTermGo y prf))
+  shrinkTermGo (TDelay fc x t y) prf
+     = Just (TDelay fc x !(shrinkTermGo t prf) !(shrinkTermGo y prf))
+  shrinkTermGo (TForce fc r x) prf
+     = Just (TForce fc r !(shrinkTermGo x prf))
+  shrinkTermGo (PrimVal fc c) prf = Just (PrimVal fc c)
+  shrinkTermGo (Erased fc Placeholder) prf = Just (Erased fc Placeholder)
+  shrinkTermGo (Erased fc Impossible) prf = Just (Erased fc Impossible)
+  shrinkTermGo (Erased fc (Dotted t)) prf = Erased fc . Dotted <$> shrinkTermGo t prf
+  shrinkTermGo (TType fc u) prf = Just (TType fc u)
 
+export
+shrinkPi : Shrinkable (PiInfo . Term)
+shrinkPi p Refl = Just p
+shrinkPi p th = shrinkPiGo p th
 
-mutual
-  thinPi : Thinnable (PiInfo . Term)
-  thinPi Implicit th = Implicit
-  thinPi Explicit th = Explicit
-  thinPi AutoImplicit th = AutoImplicit
-  thinPi (DefImplicit t) th = DefImplicit (thinTerm t th)
-
-  thinBinder : Thinnable (Binder . Term)
-  thinBinder (Lam fc c p ty) th = Lam fc c (thinPi p th) (thinTerm ty th)
-  thinBinder (Let fc c val ty) th = Let fc c (thinTerm val th) (thinTerm ty th)
-  thinBinder (Pi fc c p ty) th = Pi fc c (thinPi p th) (thinTerm ty th)
-  thinBinder (PVar fc c p ty) th = PVar fc c (thinPi p th) (thinTerm ty th)
-  thinBinder (PLet fc c val ty) th = PLet fc c (thinTerm val th) (thinTerm ty th)
-  thinBinder (PVTy fc c ty) th = PVTy fc c (thinTerm ty th)
-
-  thinTerms : Thinnable (List . Term)
-  thinTerms [] th = []
-  thinTerms (t :: ts) th = thinTerm t th :: thinTerms ts th
-
-  thinTerm : Thinnable Term
-  thinTerm (Local fc x idx y) th
-      = let MkVar y' = thinIsVar y th in Local fc x _ y'
-  thinTerm (Ref fc x name) th = Ref fc x name
-  thinTerm (Meta fc x y xs) th
-      = Meta fc x y (thinTerms xs th)
-  thinTerm (Bind fc x b scope) th
-      = Bind fc x (thinBinder b th) (thinTerm scope (Keep th))
-  thinTerm (App fc fn arg) th
-      = App fc (thinTerm fn th) (thinTerm arg th)
-  thinTerm (As fc s nm pat) th
-      = As fc s (thinTerm nm th) (thinTerm pat th)
-  thinTerm (TDelayed fc x y) th = TDelayed fc x (thinTerm y th)
-  thinTerm (TDelay fc x t y) th
-      = TDelay fc x (thinTerm t th) (thinTerm y th)
-  thinTerm (TForce fc r x) th = TForce fc r (thinTerm x th)
-  thinTerm (PrimVal fc c) th = PrimVal fc c
-  thinTerm (Erased fc Impossible) th = Erased fc Impossible
-  thinTerm (Erased fc Placeholder) th = Erased fc Placeholder
-  thinTerm (Erased fc (Dotted t)) th = Erased fc (Dotted (thinTerm t th))
-  thinTerm (TType fc u) th = TType fc u
+shrinkTerm : Shrinkable Term
+shrinkTerm tm Refl = Just tm
+shrinkTerm tm th = shrinkTermGo tm th
 
 -- Public, as the traversal is, so that a proof reads off a weakening of a
 -- term what `insertNames` makes of it.
@@ -462,11 +386,13 @@ localOfIdx (MkVar p) = IsLocalAt
 export
 0 weakenLocalAt : (s : SizeOf ns) -> (0 p : IsVar nm idx vars) ->
                   LocalAt fc r (size s + idx) (weakenNs s (Local fc r idx p))
-weakenLocalAt s p = case insertNVarNamesIdx {outer = vars} zero s (MkNVar p) of
-  Left (lt, _) => absurd lt
-  Right (_, same) =>
-    replace {p = \k => LocalAt fc r k (weakenNs s (Local fc r idx p))} same
-            (localAtIdx (insertNVarNames {outer = vars} zero s (MkNVar p)))
+weakenLocalAt (MkSizeOf Z HasLength.Z) p = IsLocalAt
+weakenLocalAt {ns = x :: xs} (MkSizeOf (S k) (HasLength.S hl)) p
+    = case insertNVarNamesIdx {outer = vars} zero (MkSizeOf (S k) (HasLength.S {x} {xs} hl)) (MkNVar p) of
+        Left (lt, _) => absurd lt
+        Right (_, same) =>
+          replace {p = \j => LocalAt fc r j (weakenNs (MkSizeOf (S k) (HasLength.S {x} {xs} hl)) (Local fc r idx p))} same
+                  (localAtIdx (insertNVarNames {outer = vars} zero (MkSizeOf (S k) (HasLength.S {x} {xs} hl)) (MkNVar p)))
 
 ------------------------------------------------------------------------
 -- Smart constructors
@@ -673,10 +599,12 @@ mutual
   resolveUnder s vars tm = tm
 
 ||| A term with each bound reference to a name of its scope replaced by
-||| that name's local.
+||| that name's local. Closed terms have no scope names to resolve, so
+||| short-circuit in O(1).
 export
 resolveNames : (vars : Scope) -> Term vars -> Term vars
-resolveNames vars = resolveUnder zero vars
+resolveNames [] tm = tm
+resolveNames vars tm = resolveUnder zero vars tm
 
 ------------------------------------------------------------------------
 -- Showing
