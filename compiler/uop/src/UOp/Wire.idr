@@ -747,13 +747,20 @@ public export
 decodeSumDecl : List Bits8 -> Either String ((Nat, List (List Ty)), List Bits8)
 decodeSumDecl = decodePair decodeNat (decodeList (decodeList decodeTy))
 
+||| Frame the module's function bodies. A buffered writer can emit the
+||| header with an empty tail, then encode one function at a time.
 public export
-encodeModule : UIRModule -> List Bits8
-encodeModule m =
+encodeModuleHeader : UIRModule -> List Bits8 -> List Bits8
+encodeModuleHeader m bodies =
      uirModMagic
   ++ encodeString m.entryName
   ++ encodeList encodeSumDecl m.sums
-  ++ encodeList encodeFnBody m.fns
+  ++ encodeNat (length m.fns)
+  ++ bodies
+
+public export
+encodeModule : UIRModule -> List Bits8
+encodeModule m = encodeModuleHeader m (encodeListElems encodeFnBody m.fns)
 
 public export
 decodeModule : List Bits8 -> Either String UIRModule

@@ -97,19 +97,37 @@ parseCli args = go args defaultConfig
       else if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
       else case c.inputFile of Nothing => go r ({ inputFile := Just arg } c); Just _ => Left ("multiple input files given: " ++ arg)
 
-writeBytesRaw : String -> List Bits8 -> IO (Either String ())
-writeBytesRaw path bytes = do
-  let len = cast {to = Int} (length bytes)
-  Just buf <- newBuffer len
-    | Nothing => pure (Left ("failed to allocate " ++ show len ++ "-byte output buffer"))
-  fillBuf buf 0 bytes
-  Right () <- writeBufferToFile path buf len
-    | Left (ferr, _) => pure (Left ("failed writing " ++ path ++ ": " ++ show ferr))
-  pure (Right ())
+-- Keep only the current wire record as a list. Grow one packed buffer
+-- before opening the file so allocation errors leave the destination alone.
+writeModule : String -> UIRModule -> IO (Either String ())
+writeModule path mod = do
+  let header = encodeModuleHeader mod []
+  let size = cast {to = Int} (length header)
+  Just buf <- newBuffer size | Nothing => failed size
+  fillBuf buf 0 header
+  writeFns buf size size mod.fns
   where
+    failed : Int -> IO (Either String ())
+    failed n = pure (Left ("failed to allocate " ++ show n ++ "-byte output buffer"))
+
     fillBuf : Buffer -> Int -> List Bits8 -> IO ()
     fillBuf _ _ []            = pure ()
     fillBuf buf idx (b :: bs) = setBits8 buf idx b >> fillBuf buf (idx + 1) bs
+
+    writeFns : Buffer -> Int -> Int -> List FnGraph -> IO (Either String ())
+    writeFns buf _ used [] = do
+      Right () <- writeBufferToFile path buf used
+        | Left (ferr, _) => pure (Left ("failed writing " ++ path ++ ": " ++ show ferr))
+      pure (Right ())
+    writeFns buf cap used (fg :: rest) = do
+      let body = encodeFnBody fg
+      let end = used + cast (length body)
+      if end < used then failed end else do
+        let size = if end > cap then max end (cap + cap) else cap
+        Just dst <- the (IO (Maybe Buffer)) (if size == cap then pure (Just buf) else resizeBuffer buf size)
+          | Nothing => failed size
+        fillBuf dst used body
+        writeFns dst size end rest
 
 dumpModuleAscii : UIRModule -> String
 dumpModuleAscii m =
@@ -169,7 +187,7 @@ compileFile cfg inputPath outputPath = withSession (defaultOpts ErrorLvl) $
                 Left perr               => Left (ErrIO ("middle-end failed: " ++ show perr))
         Right mod <- pure optRes | Left ferr => pure (Left ferr)
         when cfg.dumpUir $ coreLift (putStr (dumpModuleAscii mod))
-        Right () <- coreLift (writeBytesRaw outputPath (encodeModule mod)) | Left ioMsg => pure (Left (ErrIO ioMsg))
+        Right () <- coreLift (writeModule outputPath mod) | Left ioMsg => pure (Left (ErrIO ioMsg))
         pure (Right ()))
     (\err => Left <$> errorToRefusal cfg err)
 
