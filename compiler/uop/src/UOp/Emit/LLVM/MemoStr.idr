@@ -361,7 +361,7 @@ emitStrPut ctx partTy bVal partVal = do
   v2 <- emitInsertValue ctx v1 s1 2
   emitInsertValue ctx v2 r1 3
 
--- 4. Runtime / Foreign / Shard-Fork External Call Lowering (`OpExtCall`)
+-- 4. External Call Lowering (`OpExtCall`)
 
 extRetAttrs : LayoutTable -> LlvmTy -> Ty -> Bool -> String
 extRetAttrs _    LVoid _  _       = ""
@@ -407,6 +407,8 @@ emitExtCall ctx nd srcs =
   in if symName == ""
        then failEmitVal ctx "OpExtCall missing symbol name"
        else case (mBsym, srcs) of
+         (Just SymShardFork, _) => failEmitVal ctx
+           "Cannot emit SymShardFork because the runtime has no task launch ABI"
          (Just SymIoArrayLen, [arr]) =>
            loadWithRange ctx lI64 arr 8 8 True 64 0 9223372036854775808
          (Just SymStrLength, [s]) => do

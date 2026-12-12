@@ -450,27 +450,8 @@ mutual
                   emitCrashCall fc cc loc srcs
                   emitUnreachable ctx
                 OpUnreachable => emitUnreachable ctx
-                OpWait => do
-                  let (resRgn, canRgn) = case nd.arg of ArgWait r c => (r, c); _ => (0, 0)
-                  mRes <- lookupNatMap fc.rgnEntryBB resRgn
-                  mCan <- lookupNatMap fc.rgnEntryBB canRgn
-                  case (mRes, mCan, srcs) of
-                    (Nothing, _, _) => recordError ctx.mod "OpWait missing resume region"
-                    (_, Nothing, _) => recordError ctx.mod "OpWait missing cancel region"
-                    (_, _, [])      => recordError ctx.mod "OpWait missing handle"
-                    (Just resBB, Just canBB, s0 :: _) => do
-                      awSym  <- declRt ctx.mod "idris_rt_shard_await" lPtr [lI64] EffDefault False False False
-                      resPtr <- emitCall ctx CCC lPtr awSym [s0]
-                      mPhis  <- lookupNatMap fc.rgnPhis resRgn
-                      case mPhis of
-                        Just (phiId :: _) => do
-                          pt  <- getPhiTy ctx phiId
-                          inV <- ifST (pt == lPtr) (pure resPtr) (loadAt ctx pt resPtr 0 0)
-                          cur <- getInsertBlock ctx
-                          addPhiIncoming ctx phiId inV cur
-                        _ => pure ()
-                      ne <- emitICmp ctx "ne" resPtr nullPtr
-                      emitCondBr ctx ne resBB canBB
+                OpWait => recordError ctx.mod (fc.fg.fnName ++
+                  " cannot emit OpWait because the runtime has no task completion ABI")
                 OpCon => do
                   v <- emitCon ctx nd srcs
                   bindVal fc uid v

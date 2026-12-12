@@ -949,14 +949,6 @@ createPhi ctx ty tag = do
   createPhiIn ctx cur ty tag
 
 public export
-getPhiTy : EmitCtx s -> PhiId -> ST s LlvmTy
-getPhiTy ctx pid = do
-  mpn <- readSTVec ctx.fb.phis pid
-  case mpn of
-    Just pn => pure pn.ty
-    Nothing => do recordError ctx.mod ("unknown phi " ++ show pid); pure lPtr
-
-public export
 addPhiIncoming : EmitCtx s -> PhiId -> LlvmVal -> BlockId -> ST s ()
 addPhiIncoming ctx pid val predBB = do
   mpn <- readSTVec ctx.fb.phis pid
