@@ -9,6 +9,7 @@ module UOp.Schedule.Spec
 
 import Data.List
 import Data.Nat
+import UOp.Arena
 import UOp.Bits
 import UOp.Op
 import public UOp.Pass.InlineUtil
@@ -19,37 +20,38 @@ import UOp.Types
 
 -- 1. Closed Hardware Target Identifier & Microarchitectural Roofline Profile
 
+||| Cost models shared by targets in the same family.
 public export
-data HwId = HwAppleM6 | HwAmdZen3 | HwMetalM6 | HwPtxSm86
+data HwId = HwAppleM6 | HwAmdZen3 | HwMetalM6 | HwPtxSm86 | HwMetalM2Max
 
 public export
 allHwIds : List HwId
-allHwIds = [HwMetalM6, HwPtxSm86, HwAppleM6, HwAmdZen3]
-
-public export
-hwIdCode : HwId -> Nat
-hwIdCode HwAppleM6 = 0
-hwIdCode HwAmdZen3 = 1
-hwIdCode HwMetalM6 = 2
-hwIdCode HwPtxSm86 = 3
+allHwIds = [HwMetalM6, HwPtxSm86, HwAppleM6, HwAmdZen3, HwMetalM2Max]
 
 public export
 Eq HwId where
-  a == b = hwIdCode a == hwIdCode b
+  HwAppleM6    == HwAppleM6    = True
+  HwAmdZen3    == HwAmdZen3    = True
+  HwMetalM6    == HwMetalM6    = True
+  HwPtxSm86    == HwPtxSm86    = True
+  HwMetalM2Max == HwMetalM2Max = True
+  _            == _            = False
 
 public export
 Show HwId where
-  show HwAppleM6 = "apple-m6"
-  show HwAmdZen3 = "amd-zen3"
-  show HwMetalM6 = "metal-m6"
-  show HwPtxSm86 = "ptx-sm86"
+  show HwAppleM6    = "apple-m6"
+  show HwAmdZen3    = "amd-zen3"
+  show HwMetalM6    = "metal-m6"
+  show HwPtxSm86    = "ptx-sm86"
+  show HwMetalM2Max = "metal-m2-max"
 
 public export
 hwTargetOf : HwId -> HwTarget
-hwTargetOf HwAppleM6 = targetAppleM6
-hwTargetOf HwAmdZen3 = targetZen3
-hwTargetOf HwMetalM6 = targetMetalM6
-hwTargetOf HwPtxSm86 = targetPtxSm86
+hwTargetOf HwAppleM6    = targetAppleM6
+hwTargetOf HwAmdZen3    = targetZen3
+hwTargetOf HwMetalM6    = targetMetalM6
+hwTargetOf HwPtxSm86    = targetPtxSm86
+hwTargetOf HwMetalM2Max = targetHardware TgtMetalM2
 
 public export
 isGpuBackend : BackendKind -> Bool
@@ -57,9 +59,8 @@ isGpuBackend BackendMetal = True
 isGpuBackend BackendPTX   = True
 isGpuBackend BackendLLVM  = False
 
-||| Exact microarchitectural limits and roofline constants derived from a `HwTarget`.
-||| Keeps `target` as single source of truth for shared SRAM, warp width, MMA geometry,
-||| vector width, and async-copy capability.
+||| The concrete target determines shared memory, warp width, MMA geometry,
+||| vector width and async-copy capability. The model supplies cost estimates.
 public export
 record HwProfile where
   constructor MkHwProfile
@@ -88,11 +89,11 @@ record HwProfile where
 
 public export
 Eq HwProfile where
-  a == b = a.hwId == b.hwId
+  a == b = a.hwId == b.hwId && a.target.name == b.target.name
 
 public export
 Show HwProfile where
-  show p = show p.hwId
+  show p = p.target.name
 
 -- Fast O(1) total integer-backed Nat division/modulo (avoids unary O(n) subtraction)
 
@@ -112,10 +113,9 @@ natCeilDiv _ Z = 0
 natCeilDiv a b = natDiv (a + minus b 1) b
 
 public export
-mkProfile : HwId -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> HwProfile
-mkProfile hid fp32 fp16 bw maxTh maxRegs banks sms warpsSm l2Bytes launchNs =
-  let t = hwTargetOf hid
-      hasTc = t.mmaM > 0 && t.mmaN > 0 && t.mmaK > 0
+mkProfile : HwTarget -> HwId -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> HwProfile
+mkProfile t hid fp32 fp16 bw maxTh maxRegs banks sms warpsSm l2Bytes launchNs =
+  let hasTc = t.mmaM > 0 && t.mmaN > 0 && t.mmaK > 0
       simdB = natDiv t.vectorBits 8
   in MkHwProfile
        hid t fp32 fp16 bw
@@ -124,13 +124,26 @@ mkProfile hid fp32 fp16 bw maxTh maxRegs banks sms warpsSm l2Bytes launchNs =
        t.hasAsyncCopy hasTc simdB
        t.mmaM t.mmaN t.mmaK (isGpuBackend t.backend)
 
-||| Authoritative roofline & microarchitectural profile for each first-class target.
+public export
+profileFor : HwTarget -> HwId -> HwProfile
+profileFor t HwAppleM6    = mkProfile t HwAppleM6    2400  9600  400 1    32  1  12 1  25165824 200
+profileFor t HwAmdZen3    = mkProfile t HwAmdZen3    640   640   64  1    16  1  8  1  33554432 250
+profileFor t HwMetalM6    = mkProfile t HwMetalM6    16000 32000 400 1024 128 32 40 32 25165824 3500
+profileFor t HwPtxSm86    = mkProfile t HwPtxSm86    35580 71000 936 1024 255 32 82 48 6291456  6000
+profileFor t HwMetalM2Max = mkProfile t HwMetalM2Max 13600 13600 400 1024 128 32 38 32 25165824 3500
+
 public export
 hwProfileFor : HwId -> HwProfile
-hwProfileFor HwAppleM6 = mkProfile HwAppleM6 2400  9600  400 1    32  1  12 1  25165824 200
-hwProfileFor HwAmdZen3 = mkProfile HwAmdZen3 640   640   64  1    16  1  8  1  33554432 250
-hwProfileFor HwMetalM6 = mkProfile HwMetalM6 16000 32000 400 1024 128 32 40 32 25165824 3500
-hwProfileFor HwPtxSm86 = mkProfile HwPtxSm86 35580 71000 936 1024 255 32 82 48 6291456  6000
+hwProfileFor hid = profileFor (hwTargetOf hid) hid
+
+||| Targets without a dedicated cost model share the backend's estimates.
+public export
+hwProfileForTarget : HwTarget -> HwProfile
+hwProfileForTarget t =
+  profileFor t $ case t.backend of
+    BackendMetal => if t.name == (hwTargetOf HwMetalM2Max).name then HwMetalM2Max else HwMetalM6
+    BackendPTX   => HwPtxSm86
+    BackendLLVM  => if t.hasFastBmi2 then HwAmdZen3 else HwAppleM6
 
 -- 2. Closed Scheduling Language ADT (Zero Strings, Zero New UOp Opcodes)
 
@@ -207,15 +220,17 @@ Eq AxisRole where
 public export
 data ReduceMonoidPair
   = PairNone
-  | PairMaxSumExp   -- (max, sum(exp(x - m))) for Online Softmax & FlashAttention
-  | PairMeanM2      -- Welford (count, mean, M2) for 1-pass LayerNorm / RMSNorm
+  | PairMaxSumExp        -- (max, sum(exp(x - m))) for Online Softmax & FlashAttention
+  | PairMeanM2           -- Welford (count, mean, M2) for 1-pass LayerNorm / RMSNorm
+  | PairMaxSumExpEntropy -- (max, sum(exp), sum(exp*(z-m))) + online weighted matmul (1-pass vocab)
 
 public export
 Eq ReduceMonoidPair where
-  PairNone      == PairNone      = True
-  PairMaxSumExp == PairMaxSumExp = True
-  PairMeanM2    == PairMeanM2    = True
-  _             == _             = False
+  PairNone             == PairNone             = True
+  PairMaxSumExp        == PairMaxSumExp        = True
+  PairMeanM2           == PairMeanM2           = True
+  PairMaxSumExpEntropy == PairMaxSumExpEntropy = True
+  _                    == _                    = False
 
 public export
 data EpilogueOp
@@ -439,3 +454,286 @@ replaceAt : Nat -> a -> List a -> List a
 replaceAt _     _ []        = []
 replaceAt Z     v (_ :: xs) = v :: xs
 replaceAt (S k) v (x :: xs) = x :: replaceAt k v xs
+
+-- 4. Unified Representation-First Contraction IR & Schedule Facts (Zero New UOp Opcodes)
+--    Captures dense GEMM, left-indexed gather-proj, right-indexed grouped MoE, and
+--    dual-orientation tied vocabulary in one closed algebraic representation so
+--    CPU (LLVM+Shard), Metal, PTX, and TPU StableHLO share one source of truth.
+
+||| Explicit floating-point contraction & reduction ordering contract.
+||| - `FpExactOrder`: preserves IEEE-754 signed zeros (`-0.0`), exact K reduction
+|||   order, and unfactored per-element scaling (forbids hardware MMA/reassociation).
+||| - `FpAllowFmaReassoc`: explicitly licenses hardware MMA (`simdgroup_float8x8` /
+|||   `mma.sync.aligned`), FMA contraction, and group-scale factoring (`ws * ps`).
+public export
+data FpContractMode = FpExactOrder | FpAllowFmaReassoc
+
+public export
+Eq FpContractMode where
+  FpExactOrder      == FpExactOrder      = True
+  FpAllowFmaReassoc == FpAllowFmaReassoc = True
+  _                 == _                 = False
+
+public export
+Show FpContractMode where
+  show FpExactOrder      = "fp-exact"
+  show FpAllowFmaReassoc = "fp-contract"
+
+||| Independent scale storage representation for block-quantized operands.
+||| Explicitly prices byte scales (`ScaleF8E4M3` = 0.5625 B/wt for g=16) vs
+||| FP32 scales (`ScaleF32` = 0.75 B/wt for g=16).
+public export
+data ScaleEncoding
+  = ScaleNone
+  | ScaleF32     Nat        -- param slot of FP32 group scale array
+  | ScaleF8E4M3  Nat        -- param slot of packed E4M3FN byte scale array (1B/16 wts)
+  | ScaleBF16    Nat        -- param slot of BF16 group scale array
+
+public export
+Eq ScaleEncoding where
+  ScaleNone     == ScaleNone     = True
+  ScaleF32 a    == ScaleF32 b    = a == b
+  ScaleF8E4M3 a == ScaleF8E4M3 b = a == b
+  ScaleBF16 a   == ScaleBF16 b   = a == b
+  _             == _             = False
+
+public export
+scaleBufSlotOf : ScaleEncoding -> Maybe Nat
+scaleBufSlotOf ScaleNone       = Nothing
+scaleBufSlotOf (ScaleF32 s)    = Just s
+scaleBufSlotOf (ScaleF8E4M3 s) = Just s
+scaleBufSlotOf (ScaleBF16 s)   = Just s
+
+public export
+scaleElemBytes : ScaleEncoding -> Nat
+scaleElemBytes ScaleNone       = 0
+scaleElemBytes (ScaleF32 _)    = 4
+scaleElemBytes (ScaleF8E4M3 _) = 1
+scaleElemBytes (ScaleBF16 _)   = 2
+
+||| Independent addressing description for one contraction operand.
+||| Contiguous axes (`AddrDirect`) carry zero indirection fields or overhead.
+public export
+data AddrMode
+  = AddrDirect
+  | AddrRowIndexed   Nat              -- idxBufSlot: row = idx[m] (left-indexed gather)
+  | AddrGroupIndexed Nat Nat Nat (Maybe Nat)
+    -- (tileDescBufSlot, tokOrderBufSlot, expertStrideSlot, slotWeightBufSlot)
+    -- Active-expert tile table skips empty segments in one launch & reuses permutation.
+
+public export
+Eq AddrMode where
+  AddrDirect                 == AddrDirect                 = True
+  AddrRowIndexed a           == AddrRowIndexed b           = a == b
+  AddrGroupIndexed a b c d   == AddrGroupIndexed e f g h   = a == e && b == f && c == g && d == h
+  _                          == _                          = False
+
+||| Independent storage/decoding layout for one contraction operand.
+public export
+data OperandRepr
+  = ReprDense   Ty Bool                                          -- elemTy, transposed (row-major [N,K] if True)
+  | ReprPacked4 Packed4Kind ScaleEncoding Nat (Maybe Nat) Bool   -- fmt, scale, groupSize, globalScaleSlot, transposed
+
+public export
+Eq OperandRepr where
+  ReprDense t1 tr1                == ReprDense t2 tr2                = t1 == t2 && tr1 == tr2
+  ReprPacked4 f1 s1 g1 gs1 tr1    == ReprPacked4 f2 s2 g2 gs2 tr2    =
+    f1 == f2 && s1 == s2 && g1 == g2 && gs1 == gs2 && tr1 == tr2
+  _                               == _                               = False
+
+public export
+isPackedRepr : OperandRepr -> Bool
+isPackedRepr (ReprPacked4 _ _ _ _ _) = True
+isPackedRepr (ReprDense _ _)         = False
+
+||| Packed rows round up to whole 32-bit words and whole group scales
+||| independently, including the final partial group.
+public export
+reprRowBytes : Nat -> OperandRepr -> Nat
+reprRowBytes k (ReprDense ty _) = k * tyElemBytes ty
+reprRowBytes k (ReprPacked4 _ sc g _ _) =
+  4 * natCeilDiv k 8 + scaleElemBytes sc * natCeilDiv k (max 1 g)
+
+||| SSA axis-dependency summary for an operand's address expression.
+||| Determines legality of hoisting & tile-level reuse across M, N, K, and scale group.
+public export
+record AxisDep where
+  constructor MkAxisDep
+  depM      : Bool
+  depN      : Bool
+  depK      : Bool
+  depGroup  : Bool
+  kDivShift : Nat  -- 0 for dense/packed word, 1 for 16-elem group scale (kw >> 1)
+
+public export
+Eq AxisDep where
+  a == b = a.depM == b.depM && a.depN == b.depN && a.depK == b.depK
+        && a.depGroup == b.depGroup && a.kDivShift == b.kDivShift
+
+public export
+record ContractionOperand where
+  constructor MkContractionOperand
+  bufSlot : Nat
+  addr    : AddrMode
+  repr    : OperandRepr
+  dep     : AxisDep
+
+public export
+Eq ContractionOperand where
+  a == b = a.bufSlot == b.bufSlot && a.addr == b.addr && a.repr == b.repr && a.dep == b.dep
+
+||| Closed epilogue descriptor attached to a contraction.
+public export
+data ContractionEpilogue
+  = CEpiNone
+  | CEpiGeGluHalf                                                -- gate = out[:, :N/2], up = out[:, N/2:], gelu_tanh(gate) * up
+  | CEpiSoftcapOnlineVocab Nat Nat Nat Nat (Maybe Nat)           -- softcapSlot, tempSlot, outEntSlot, outArgmaxSlot, outSoftEmbSlot
+  | CEpiUOpNodes (List UOpId) (Maybe UOpId)                      -- verified pure UOp epilogue nodes + stored root
+
+public export
+Eq ContractionEpilogue where
+  CEpiNone                        == CEpiNone                        = True
+  CEpiGeGluHalf                   == CEpiGeGluHalf                   = True
+  CEpiSoftcapOnlineVocab a b c d e == CEpiSoftcapOnlineVocab f g h i j = a == f && b == g && c == h && d == i && e == j
+  CEpiUOpNodes ns1 s1             == CEpiUOpNodes ns2 s2             = ns1 == ns2 && s1 == s2
+  _                               == _                               = False
+
+||| Extent IDs supply loop bounds. The three hints are cost estimates only.
+public export
+record ContractionDesc where
+  constructor MkContractionDesc
+  mExtent       : Maybe UOpId
+  nExtent       : Maybe UOpId
+  kExtent       : Maybe UOpId       -- loop trip count (words if packed, elems if dense)
+  rowOffSlot    : Maybe Nat         -- optional starting row offset param (for CPU shard slices)
+  mParam        : Maybe UOpId
+  nParam        : Maybe UOpId
+  kParam        : Maybe UOpId
+  redNode       : Maybe UOpId
+  mHint         : Nat
+  nHint         : Nat
+  kElemsHint    : Nat               -- logical K elements (e.g. nWords * 8 for packed4)
+  kElemsPerIter : Nat               -- 1 for dense, 8 for Bits32-packed 4-bit
+  lhs           : ContractionOperand
+  rhs           : ContractionOperand
+  outBufSlot    : Nat
+  outStrideSlot : Maybe Nat         -- optional leading dimension N stride slot (if distinct from nExtent)
+  outTy         : Ty
+  accTy         : Ty
+  fpMode        : FpContractMode
+  epilogue      : ContractionEpilogue
+
+public export
+Eq ContractionDesc where
+  a == b = a.mExtent == b.mExtent && a.nExtent == b.nExtent && a.kExtent == b.kExtent
+        && a.rowOffSlot == b.rowOffSlot && a.mParam == b.mParam && a.nParam == b.nParam
+        && a.kParam == b.kParam && a.redNode == b.redNode
+        && a.mHint == b.mHint && a.nHint == b.nHint && a.kElemsHint == b.kElemsHint
+        && a.kElemsPerIter == b.kElemsPerIter
+        && a.lhs == b.lhs && a.rhs == b.rhs
+        && a.outBufSlot == b.outBufSlot && a.outStrideSlot == b.outStrideSlot
+        && a.outTy == b.outTy && a.accTy == b.accTy
+        && a.fpMode == b.fpMode && a.epilogue == b.epilogue
+
+||| Closed backend execution tile strategy chosen by the scheduler for a `ContractionDesc`.
+public export
+data ContractionTileKind
+  = TileScalarExact       -- 1 thread/output fallback (no SRAM staging)
+  | TileSimdgroupMma      -- Apple Silicon `simdgroup_float8x8` / `simdgroup_half8x8` cooperative MMA
+  | TileAmpereMma         -- NVIDIA `sm_86` `mma.sync.aligned.m16n8k16` cooperative MMA
+  | TileCpuRegBlock       -- CPU NEON/AVX2 register-tiled MR x NR loop with scale-group coalescing
+
+public export
+Eq ContractionTileKind where
+  TileScalarExact     == TileScalarExact     = True
+  TileSimdgroupMma    == TileSimdgroupMma    = True
+  TileAmpereMma       == TileAmpereMma       = True
+  TileCpuRegBlock     == TileCpuRegBlock     = True
+  _                   == _                   = False
+
+public export
+Show ContractionTileKind where
+  show TileScalarExact     = "ScalarExact"
+  show TileSimdgroupMma    = "SimdgroupMma"
+  show TileAmpereMma       = "AmpereMma"
+  show TileCpuRegBlock     = "CpuRegBlock"
+
+public export
+isMmaTileKind : ContractionTileKind -> Bool
+isMmaTileKind TileSimdgroupMma = True
+isMmaTileKind TileAmpereMma    = True
+isMmaTileKind _                = False
+
+||| Single source of truth for tile geometry, threadgroup launch shape, SRAM layout,
+||| and precision-legal optimizations emitted by CPU, Metal, PTX, and TPU backends.
+public export
+record ContractionSchedule where
+  constructor MkContractionSchedule
+  tileM            : Nat
+  tileN            : Nat
+  tileK            : Nat    -- logical K elements per tile step (multiple of 8/16/32)
+  sgM              : Nat    -- simdgroup / warp grid rows
+  sgN              : Nat    -- simdgroup / warp grid cols
+  threadsX         : Nat    -- authoritative launch block dim X (fixes PTX .maxntid drift)
+  threadsY         : Nat    -- authoritative launch block dim Y
+  stageLhsSmem     : Bool
+  stageRhsSmem     : Bool
+  smemPadElems     : Nat    -- bank-conflict-free row padding (e.g. +4 floats)
+  pipelineStages   : Nat    -- 1 (Metal/exact) or 2..4 (PTX cp.async)
+  useXorSwizzle    : Bool
+  tileKind         : ContractionTileKind
+  factorGroupScale : Bool   -- True ONLY under `FpAllowFmaReassoc`
+  sharedBytes      : Nat
+  regsPerThread    : Nat
+  estDecodeOps     : Nat
+  estBytesMoved    : Nat
+
+public export
+Eq ContractionSchedule where
+  a == b = a.tileM == b.tileM && a.tileN == b.tileN && a.tileK == b.tileK
+        && a.sgM == b.sgM && a.sgN == b.sgN
+        && a.threadsX == b.threadsX && a.threadsY == b.threadsY
+        && a.stageLhsSmem == b.stageLhsSmem && a.stageRhsSmem == b.stageRhsSmem
+        && a.smemPadElems == b.smemPadElems && a.pipelineStages == b.pipelineStages
+        && a.useXorSwizzle == b.useXorSwizzle && a.tileKind == b.tileKind
+        && a.factorGroupScale == b.factorGroupScale
+        && a.sharedBytes == b.sharedBytes && a.regsPerThread == b.regsPerThread
+
+public export
+Show ContractionSchedule where
+  show s = show s.tileKind ++ "(" ++ show s.tileM ++ "x" ++ show s.tileN ++ "x" ++ show s.tileK
+        ++ ", th=" ++ show s.threadsX ++ "x" ++ show s.threadsY
+        ++ ", sg=" ++ show s.sgM ++ "x" ++ show s.sgN
+        ++ ", smem=" ++ show s.sharedBytes ++ "B"
+        ++ ", regs=" ++ show s.regsPerThread
+        ++ (if s.factorGroupScale then ", factorScale" else "") ++ ")"
+
+||| Explicit rejection reason when a `FnGraph` cannot be parsed as a sound contraction.
+||| Prevents silent dropping of reachable indices, scales, masks, or side outputs.
+public export
+data ContractionReject
+  = RejectNoOutputStore
+  | RejectNoContractionNest
+  | RejectNoReductionMul
+  | RejectMissingOperand String
+  | RejectUnaccountedLoad Nat
+  | RejectUnsupportedEpilogue String
+
+public export
+Eq ContractionReject where
+  RejectNoOutputStore          == RejectNoOutputStore          = True
+  RejectNoContractionNest      == RejectNoContractionNest      = True
+  RejectNoReductionMul         == RejectNoReductionMul         = True
+  RejectMissingOperand a       == RejectMissingOperand b       = a == b
+  RejectUnaccountedLoad a      == RejectUnaccountedLoad b      = a == b
+  RejectUnsupportedEpilogue a  == RejectUnsupportedEpilogue b  = a == b
+  _                            == _                            = False
+
+public export
+Show ContractionReject where
+  show RejectNoOutputStore           = "no output OpStore found in inner range"
+  show RejectNoContractionNest       = "no nested OpRange(M) -> OpRange(N) -> OpReduce(AcAdd) nest"
+  show RejectNoReductionMul          = "reduction body contains no multiply/FMA"
+  show (RejectMissingOperand which)  = "could not resolve " ++ which ++ " operand from backward slice"
+  show (RejectUnaccountedLoad slot)  = "reachable load from param slot p" ++ show slot ++ " is unaccounted for in contraction descriptor"
+  show (RejectUnsupportedEpilogue s) = "unsupported epilogue: " ++ s

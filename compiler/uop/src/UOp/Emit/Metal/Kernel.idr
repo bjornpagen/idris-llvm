@@ -339,15 +339,12 @@ emitMetalKernel cfg spec =
                      then emitLine 0 (formatResidencyMetadata resSpec) initMetalState
                      else initMetalState
         resSt    : Either String MetalState
-        resSt    = case tryEmitSdpaKernel cfg spec ig st0 of
-                     Just r  => r
+        resSt    = case tryEmitTensorMmaKernel cfg spec ig stmtFn st0 of
+                     Just r => r
                      Nothing =>
-                       case (if spec.usesTensorMma then tryEmitTensorMmaKernel cfg spec ig stmtFn st0 else Nothing) of
-                         Just r  => r
-                         Nothing =>
-                           case (if spec.usesWarpReduce then tryEmitWarpReduceKernel spec ig stmtFn redStep st0 else Nothing) of
-                             Just r  => r
-                             Nothing => emitGeneralMetalKernel spec ig st0
+                       case (if spec.usesWarpReduce then tryEmitWarpReduceKernel spec ig stmtFn redStep st0 else Nothing) of
+                         Just r => r
+                         Nothing => emitGeneralMetalKernel spec ig st0
     in map (\st => (finishMetalLines st, resSpec)) resSt
 
 metalHeader : MetalEmitConfig -> HwTarget -> String

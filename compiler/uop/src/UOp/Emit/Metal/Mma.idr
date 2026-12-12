@@ -18,6 +18,7 @@ import UOp.Emit.Metal.Expr
 import UOp.Emit.Metal.Types
 import UOp.Op
 import UOp.Schedule.Legality
+import UOp.Schedule.Spec
 import UOp.Types
 
 %default total
@@ -39,12 +40,6 @@ dimExprM ig spec st mNode scalars scIdx fb =
       case listNth scIdx scalars of
         Just sl => "uint(" ++ (paramAt spec sl).name ++ ")"
         Nothing => fb
-
-resolveTileCfg : MetalEmitConfig -> GpuKernelSpec -> Ty -> GpuTileConfig
-resolveTileCfg cfg spec elemTy =
-  case cfg.tileOverride of
-    Just tc => tc
-    Nothing => fromMaybe (tileConfigForMetal cfg.tier elemTy Nothing) spec.tileCfg
 
 public export
 record MmaTypeSpec where
@@ -149,7 +144,7 @@ emitMetal4CoopTensorMma cfg raster spec ig m emitStmtFn st0 =
       pB    = paramAt spec m.bIdx
       pC    = paramAt spec m.cIdx
       ts    = mmaTypeSpecFor cfg.tier pA.ty pB.ty pC.ty
-      tc    = resolveTileCfg cfg spec (arrayElemTy pA.ty)
+      tc    = m.tile
       nsg   = max 1 (tc.sgM * tc.sgN)
       redTy = maybe "float" (\nd => (mslTyInfo nd.ty).name) (m.redNode >>= findNodeM ig)
       st1   = bindRootParams spec ig st0
@@ -397,10 +392,10 @@ emitSimdgroupMma cfg staging raster spec ig m emitStmtFn st0 =
       pB        = paramAt spec m.bIdx
       pC        = paramAt spec m.cIdx
       ts        = mmaTypeSpecFor cfg.tier pA.ty pB.ty pC.ty
-      tc        = resolveTileCfg cfg spec (arrayElemTy pA.ty)
+      tc        = m.tile
       redTy     = maybe "float" (\nd => (mslTyInfo nd.ty).name) (m.redNode >>= findNodeM ig)
       directOut = isNil m.epiNodes && ts.outTy == ts.accTy
-      useDirect = staging == StageDirectRegister || tc.useDirectLoad
+      useDirect = staging == StageDirectRegister
       st1       = emitWmma888Helper spec.name ts (emitCuteSwizzleHelpers (bindRootParams spec ig st0))
       eM        = dimExprM ig spec st1 m.mNode m.scalars 0 "8u"
       eN        = dimExprM ig spec st1 m.nNode m.scalars 1 eM
@@ -412,13 +407,13 @@ emitSimdgroupMma cfg staging raster spec ig m emitStmtFn st0 =
         , ("IDR_SG_M",     show tc.sgM ++ "u")
         , ("IDR_SG_N",     show tc.sgN ++ "u")
         , ("IDR_SWIZZLE",  if tc.useXorSwizzle then "1u" else "0u")
-        , ("IDR_PINGPONG", if tc.pingPong then "1u" else "0u")
+        , ("IDR_PINGPONG", if tc.pipelineStages > 1 then "1u" else "0u")
         , ("IDR_SCALAR",   "0u")
-        , ("IDR_UNROLL",   show tc.unrollK ++ "u")
+        , ("IDR_UNROLL",   "1u")
         , ("IDR_DIRECT",   if useDirect then "1u" else "0u")
-        , ("IDR_PAD",      show tc.padElems ++ "u")
+        , ("IDR_PAD",      show tc.smemPadElems ++ "u")
         ]
-      st2  = foldl (\s, (nm, dv) => emitLines 0 ["#ifndef " ++ nm, "#define " ++ nm ++ " " ++ dv, "#endif"] s) st1 macros
+      st2  = foldl (\s, (nm, dv) => emitLines 0 ["#undef " ++ nm, "#define " ++ nm ++ " " ++ dv] s) st1 macros
       st3  = emitSignature spec ig False st2
       st3b = emitLines 1
                [ "constexpr uint BM = IDR_BM, BN = IDR_BN, BK = IDR_BK, SGM = IDR_SG_M, SGN = IDR_SG_N, ntid = SGM * SGN * 32u;"
@@ -553,7 +548,7 @@ tryEmitTensorMmaKernel : MetalEmitConfig -> GpuKernelSpec -> IndexedGraph ->
                          (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
                          MetalState -> Maybe (Either String MetalState)
 tryEmitTensorMmaKernel cfg spec ig emitStmtFn st0 =
-  case matchMmaKernel spec ig of
+  case matchMmaKernel spec of
     Nothing => Nothing
     Just m  =>
       Just $ case cfg.mmaPlan of

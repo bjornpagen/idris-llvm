@@ -198,22 +198,21 @@ record MetalEmitConfig where
   tier          : MetalTier
   mmaPlan       : MetalMmaPlan
   emitResidency : Bool
-  tileOverride  : Maybe GpuTileConfig
 
 public export
 defaultMetalM2Config : MetalEmitConfig
 defaultMetalM2Config =
-  MkMetalEmitConfig GpuMetalM2 (PlanSimdgroup StageDirectRegister RasterLinear) False Nothing
+  MkMetalEmitConfig GpuMetalM2 (PlanSimdgroup StageDirectRegister RasterLinear) False
 
 public export
 defaultMetalM6Config : MetalEmitConfig
 defaultMetalM6Config =
-  MkMetalEmitConfig GpuMetalM6 (PlanSimdgroup StageDirectRegister (RasterSerpentineM 31)) True Nothing
+  MkMetalEmitConfig GpuMetalM6 (PlanSimdgroup StageDirectRegister (RasterSerpentineM 31)) True
 
 public export
 metal4CoopTensorConfig : MetalEmitConfig
 metal4CoopTensorConfig =
-  MkMetalEmitConfig GpuMetalM6 (PlanMetal4Coop RasterLinear) True Nothing
+  MkMetalEmitConfig GpuMetalM6 (PlanMetal4Coop RasterLinear) True
 
 public export
 record MetalState where

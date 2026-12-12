@@ -20,6 +20,8 @@ import UOp.Emit.TPU.Types
 import UOp.ExtSym
 import UOp.Op
 import UOp.Proof.TpuV7
+import UOp.Schedule.Search
+import UOp.Schedule.Spec
 import UOp.Typed
 import UOp.Types
 
@@ -386,42 +388,20 @@ constNatFromNode : List UOpNode -> UOpId -> Maybe Nat
 constNatFromNode ns uid =
   case lookupNode uid ns of
     Just nd =>
-      case nd.arg of
-        ArgConst (CBits w Signed raw) =>
-          let v = interpBits w Signed raw
-          in if v > 0 then Just (cast v) else Nothing
-        ArgConst (CBits w Unsigned raw) =>
-          let v = interpBits w Unsigned raw
+      case nd.instr of
+        InstConst (CBits w s raw) =>
+          let v = interpBits w s raw
           in if v > 0 then Just (cast v) else Nothing
         _ => Nothing
     Nothing => Nothing
 
-collectRangeExtents : List UOpNode -> List Nat
-collectRangeExtents ns = go ns
-  where
-    go : List UOpNode -> List Nat
-    go [] = []
-    go (nd :: rest) =
-      case (nd.op, nd.src) of
-        (OpRange, extId :: _) =>
-          case constNatFromNode ns extId of
-            Just e  => e :: go rest
-            Nothing => go rest
-        _ => go rest
-
-findFirstReduce : List UOpNode -> Maybe (AcOp, Maybe Nat, Ty)
-findFirstReduce ns = go ns
-  where
-    go : List UOpNode -> Maybe (AcOp, Maybe Nat, Ty)
-    go [] = Nothing
-    go (nd :: rest) =
-      case (nd.op, nd.arg, nd.src) of
-        (OpReduce, ArgReduce ac _, extId :: _) =>
-          Just (ac, constNatFromNode ns extId, nd.ty)
-        _ => go rest
+staticExtent : FnGraph -> Maybe UOpId -> Either TpuEmitErr Nat
+staticExtent fg uid = case uid >>= constNatFromNode fg.nodes of
+  Just n => Right n
+  Nothing => Left (ErrMalformedGraph ("expected a positive static extent in " ++ fg.fnName))
 
 hasAluOpInGraph : AluOp -> List UOpNode -> Bool
-hasAluOpInGraph target = any (\nd => nd.op == OpAlu && nd.arg == ArgAlu target)
+hasAluOpInGraph target = any (\nd => nd.instr == InstAlu target)
 
 extractParamArrayDTypes : List (Ty, a) -> List TpuDType
 extractParamArrayDTypes [] = []
@@ -429,46 +409,59 @@ extractParamArrayDTypes ((TArray _ el, _) :: rest)  = tpuDTypeFromUOpTy el :: ex
 extractParamArrayDTypes ((TLArray _ el, _) :: rest) = tpuDTypeFromUOpTy el :: extractParamArrayDTypes rest
 extractParamArrayDTypes (_ :: rest)                 = extractParamArrayDTypes rest
 
-detectEpilogueFromGraph : List UOpNode -> TpuEpilogue
-detectEpilogueFromGraph ns =
-  if hasAluOpInGraph AluSqrt ns then TpuEpiRmsNorm "1.000000e-05"
-  else if hasAluOpInGraph AluExp ns && hasAluOpInGraph AluFDiv ns then TpuEpiSilu
-  else if hasAluOpInGraph AluMax ns then TpuEpiRelu
-  else TpuEpiNone
+-- Only admit exact representations. In particular, f16 and bf16 have
+-- different bit layouts, and dot_general may reassociate a floating sum.
+dotDType : ContractionDesc -> Either TpuEmitErr TpuDType
+dotDType d = case d.accTy of
+  TInt W32 Signed => Right TpuS32
+  ty => if d.fpMode == FpAllowFmaReassoc && elem ty [TF32, TBF16, TF8E4M3, TF8E5M2]
+           then Right (tpuDTypeFromUOpTy ty)
+           else Left (ErrUnsupportedUOp OpReduce)
 
-||| Lower a closed-45-op `UOp.Arena.FnGraph` directly into a PJRT StableHLO MLIR module:
-||| - Detects 2D matmul kernels (`>= 2` spatial `OpRange`s + `OpReduce AcAdd` + `AluFMul`/`AluFma`)
-|||   and lowers to FP8/BF16 `stablehlo.dot_general` + detected epilogue + ICI collectives.
-||| - Detects row/vector reduction kernels (`OpReduce`) and lowers to `stablehlo.reduce`.
-||| - Detects pure elementwise tensor kernels (`OpRange` + `OpAlu`) and lowers to StableHLO ALU ops.
+lowerDenseDot : FnGraph -> List IciCollective -> Either TpuEmitErr String
+lowerDenseDot fg colls = do
+  d <- case extractContractionChecked fg of
+         Left reason => Left (ErrMalformedGraph (show reason))
+         Right desc => Right desc
+  case checkDenseContraction fg d of
+    Left reason => Left (ErrMalformedGraph (show reason))
+    Right () => pure ()
+  if d.lhs.repr /= ReprDense d.accTy False || d.rhs.repr /= ReprDense d.accTy False
+    then Left (ErrUnsupportedUOp OpCast)
+    else pure ()
+  if length fg.params /= 3 || d.lhs.bufSlot /= 0 || d.rhs.bufSlot /= 1 || d.outBufSlot /= 2
+    then Left (ErrUnsupportedUOp OpParam)
+    else pure ()
+  m <- staticExtent fg d.mExtent
+  n <- staticExtent fg d.nExtent
+  k <- staticExtent fg d.kExtent
+  dt <- dotDType d
+  let lhsTy = MkShloTensorTy [m, k] dt
+      rhsTy = MkShloTensorTy [k, n] dt
+      outTy = MkShloTensorTy [m, n] dt
+      dot = ShloDotGeneral "%dot0" "%arg0" lhsTy "%arg1" rhsTy outTy 1 0 []
+      (fVar, cOps) = emitCollectivesChain "%dot0" outTy 0 colls
+      fn = MkShloFunc fg.fnName [("%arg0", lhsTy), ("%arg1", rhsTy)] outTy (dot :: cOps) fVar True
+  Right (emitShloModule (MkShloModule fg.fnName (max 1 (length colls * 4)) 1 [fn]))
+
+||| Classify by the loop nest before resolving sizes so a rejected dot
+||| cannot be reinterpreted as a row reduction when one extent is dynamic.
 public export
 lowerUOpToStableHlo : FnGraph -> List IciCollective -> Either TpuEmitErr String
 lowerUOpToStableHlo fg colls =
-  let dtypes   = extractParamArrayDTypes fg.params
-      inDt     = fromMaybe TpuF8E4M3FN (head' dtypes)
-      outDt    = fromMaybe TpuF32 (last' dtypes)
-      extents  = collectRangeExtents fg.nodes
-      mRed     = findFirstReduce fg.nodes
-      hasMul   = hasAluOpInGraph AluFMul fg.nodes || hasAluOpInGraph AluFma fg.nodes
-      epi      = detectEpilogueFromGraph fg.nodes
-  in case (extents, mRed, hasMul) of
-       (m :: n :: _, Just (AcAdd, mK, _), True) =>
-         let kDim  = fromMaybe 128 mK
-             lhsTy = MkShloTensorTy [m, kDim] inDt
-             rhsTy = MkShloTensorTy [kDim, n] inDt
-             accTy = MkShloTensorTy [m, n] TpuF32
-             outTy = MkShloTensorTy [m, n] outDt
-             dotOp = ShloDotGeneral "%dot0" "%arg0" lhsTy "%arg1" rhsTy accTy 1 0 []
-             (eVar, eOps) = emitEpilogueInsts epi "%dot0" accTy
-             (cVar, cOps) = emitCollectivesChain eVar accTy 0 colls
-             (fVar, cvt) = if outDt == TpuF32 then (cVar, the (List ShloInst) [])
-                           else ("%out0", [ShloConvert "%out0" cVar accTy outTy])
-             fn = MkShloFunc fg.fnName [("%arg0", lhsTy), ("%arg1", rhsTy)] outTy
-                    ([dotOp] ++ eOps ++ cOps ++ cvt) fVar True
-         in Right (emitShloModule (MkShloModule fg.fnName (max 1 (length colls * 4)) 1 [fn]))
-       (rows :: _, Just (ac, mCols, rTy), _) =>
-         let cols  = fromMaybe 128 mCols
-             elDt  = tpuDTypeFromUOpTy rTy
+  let ranges = filter (\n => n.op == OpRange) fg.nodes
+      reds = filter (\n => n.op == OpReduce) fg.nodes
+  in case (ranges, reds) of
+       (_ :: _ :: _, _ :: _) => lowerDenseDot fg colls
+       ([r], [red]) => do
+         InstReduce ac _ <- pure red.instr | _ => Left (ErrUnsupportedUOp OpReduce)
+         if hasAluOpInGraph AluFMul fg.nodes || hasAluOpInGraph AluFma fg.nodes ||
+            length (filter (\n => n.op == OpLoad || n.op == OpArrayIndex) fg.nodes) > 1
+           then Left (ErrUnsupportedUOp OpReduce)
+           else pure ()
+         rows <- staticExtent fg (head' r.src)
+         cols <- staticExtent fg (head' red.src)
+         let elDt  = tpuDTypeFromUOpTy red.ty
              inTy  = MkShloTensorTy [rows, cols] elDt
              scTy  = MkShloTensorTy [] elDt
              outTy = MkShloTensorTy [rows] elDt
@@ -477,8 +470,10 @@ lowerUOpToStableHlo fg colls =
              rOp   = ShloReduce "%red0" rKind "%arg0" inTy "%init0" scTy [1] outTy
              (fVar, cOps) = emitCollectivesChain "%red0" outTy 0 colls
              fn = MkShloFunc fg.fnName [("%arg0", inTy)] outTy ([cOp, rOp] ++ cOps) fVar True
-         in Right (emitShloModule (MkShloModule fg.fnName 1 1 [fn]))
-       (n :: _, Nothing, _) =>
+         Right (emitShloModule (MkShloModule fg.fnName 1 1 [fn]))
+       ([r], []) => do
+         n <- staticExtent fg (head' r.src)
+         Just inDt <- pure (head' (extractParamArrayDTypes fg.params)) | Nothing => Left (ErrUnsupportedUOp OpParam)
          let inTy = MkShloTensorTy [n] inDt
              op   = if hasAluOpInGraph AluFMul fg.nodes then ShloMul
                     else if hasAluOpInGraph AluMax fg.nodes then ShloMax
@@ -486,5 +481,5 @@ lowerUOpToStableHlo fg colls =
              bOp  = ShloBinary "%elem0" op "%arg0" "%arg1" inTy
              (fVar, cOps) = emitCollectivesChain "%elem0" inTy 0 colls
              fn = MkShloFunc fg.fnName [("%arg0", inTy), ("%arg1", inTy)] inTy (bOp :: cOps) fVar True
-         in Right (emitShloModule (MkShloModule fg.fnName 1 1 [fn]))
+         Right (emitShloModule (MkShloModule fg.fnName 1 1 [fn]))
        _ => Left (ErrMalformedGraph ("cannot infer tensor shape extents for " ++ fg.fnName))

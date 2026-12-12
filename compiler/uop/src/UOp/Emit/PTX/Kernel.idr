@@ -365,7 +365,7 @@ emitPtxKernel spec =
         spanFn  = \rid, ss, s => emitSpanP spec.body ig depth rid ss s
         redStep = \br, acc, ac, ty, s => emitReduceStepP spec.body ig depth br acc ac ty s
         resSt   : Either String PtxState
-        resSt   = case (if spec.usesTensorMma then tryEmitAmpereTensorMma spec ig stmtFn initPtxState else Nothing) of
+        resSt   = case tryEmitAmpereTensorMma spec ig stmtFn initPtxState of
                     Just r  => r
                     Nothing =>
                       case (if spec.usesWarpReduce then tryEmitWarpButterflyReduce spec ig spanFn redStep initPtxState else Nothing) of

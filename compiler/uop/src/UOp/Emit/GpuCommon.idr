@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Shared GPU kernel extraction, schedule-driven tile configuration,
-||| `MTLResidencySet` metadata, IEEE-754 literal codecs, and MMA / SDPA /
+||| `MTLResidencySet` metadata, IEEE-754 literal codecs, and MMA /
 ||| online-norm / warp-reduction matchers shared by `UOp.Emit.Metal` and
 ||| `UOp.Emit.PTX`.
 |||
@@ -24,6 +24,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Proof.TensorCore
 import UOp.Schedule.Legality
+import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Typed
@@ -439,7 +440,6 @@ record GpuKernelSpec where
   blockY         : Nat
   blockZ         : Nat
   sharedMemBytes : Nat
-  usesTensorMma  : Bool
   usesAsyncCopy  : Bool
   usesWarpReduce : Bool
   reduceOp       : AcOp
@@ -448,7 +448,11 @@ record GpuKernelSpec where
   mmaK           : Nat
   params         : List GpuKernelParam
   body           : FnGraph
-  tileCfg        : Maybe GpuTileConfig
+  contraction    : Maybe (ContractionDesc, ContractionSchedule)
+
+public export
+(.usesTensorMma) : GpuKernelSpec -> Bool
+(.usesTensorMma) spec = isJust spec.contraction
 
 ||| Explicit `MTLResidencySet` resource entry emitted for Apple Metal 3.2 / 4.0
 ||| zero-overhead resident buffer binding (`MTLResourceHazardTrackingModeUntracked`).
@@ -566,9 +570,7 @@ indexKernel spec =
       hasOut = any isOutputParam spec.params
       impOut = fg.retTy /= TUnit && not hasOut
       ig0    = MkIndexedGraph nMap rMap anch impOut False
-      rLim   = S (length fg.regions)
-      maxD   = foldl (\mx, n => if n.op == OpRange then max mx (S (rangeDepthM ig0 rLim n.home)) else mx) 0 fg.nodes
-      u2d    = spec.usesTensorMma || (maxD >= 2 && not spec.usesWarpReduce)
+      u2d    = spec.usesTensorMma || spec.blockY > 1
   in { use2D := u2d } ig0
 
 public export
@@ -651,6 +653,7 @@ classifyParams ps = go 0 ps [] Nothing [] []
 public export
 record MmaMatch where
   constructor MkMmaMatch
+  tile     : ContractionSchedule
   aIdx     : Nat
   bIdx     : Nat
   cIdx     : Nat
@@ -687,19 +690,6 @@ record OnlineNormMatch where
   rowsNode : Maybe UOpId
   colsNode : UOpId
   epsBits  : Bits64
-
-public export
-record SdpaMatch where
-  constructor MkSdpaMatch
-  qIdx      : Nat
-  kIdx      : Nat
-  vIdx      : Nat
-  oIdx      : Nat
-  seqScalar : Maybe Nat
-  scaleIdx  : Maybe Nat
-  headDim   : Nat
-
--- 5. Kernel Pattern Matchers (Full Port of `GpuCommon.h` + SDPA Matcher)
 
 gpuIsDescendantRgn : FnGraph -> RegionId -> RegionId -> Bool
 gpuIsDescendantRgn fg child anc = go (S (length fg.regions)) child
@@ -741,24 +731,41 @@ isGpuFnAdmissible fg =
             (OpAlloc, _)                    => False
             _                              => True)
 
-isGemmReduce : FnGraph -> UOpNode -> Bool
-isGemmReduce fg redNd =
-  case (redNd.op, redNd.arg) of
-    (OpReduce, ArgReduce AcAdd bodyR) =>
-      if (redNd.flags .&. nfTensorMmaFlag) /= 0 then True
-      else if gpuRangeDepth fg redNd.home < 2 then False
-      else
-        let inBody = filter (\n => gpuIsDescendantRgn fg n.home bodyR) fg.nodes
-            hasMul = any (\n => n.op == OpAlu &&
-                                (n.arg == ArgAlu AluFMul || n.arg == ArgAlu AluFma || n.arg == ArgAlu AluMul)) inBody
-            loads  = length (filter (\n => n.op == OpLoad || n.op == OpArrayIndex) inBody)
-        in hasMul && loads >= 2
-    _ => False
+-- A cooperative launch changes the mapping from threads to outputs. Only
+-- select it when the emitter implements the whole operation and the graph
+-- licenses reordering. A store alone says nothing about disjointness.
+scheduledMma : HwTarget -> FnGraph -> IndexedGraph -> Maybe (ContractionDesc, ContractionSchedule)
+scheduledMma target fg ig = do
+  d <- extractContraction fg
+  Right () <- pure (checkDenseContraction fg d) | _ => Nothing
+  (_, Unique) <- nthList d.outBufSlot fg.params | _ => Nothing
+  guard (d.fpMode == FpAllowFmaReassoc)
+  m <- d.mExtent >>= constInt64M ig
+  n <- d.nExtent >>= constInt64M ig
+  k <- d.kExtent >>= constInt64M ig
+  guard (m > 0 && n > 0 && k > 0)
+  Right sc <- pure (selectContractionSchedule (hwProfileForTarget target) d) | _ => Nothing
+  guard (sc.sharedBytes <= target.sharedMemBytes)
+  case (target.backend, sc.tileKind) of
+    (BackendMetal, TileSimdgroupMma) => guard (d.accTy == TF32 || d.accTy == TF16)
+    (BackendPTX, TileAmpereMma) => do
+      -- The Ampere emitter uses 16-byte loads and an FP32 accumulator.
+      guard (d.accTy == TF32 && (d.lhs.repr == ReprDense TF16 False || d.lhs.repr == ReprDense TBF16 False))
+      guard (mod k 8 == 0 && mod n 8 == 0)
+    _ => Nothing
+  pure (d, sc)
 
-||| Extract all GPU-admissible `GpuKernelSpec`s from a `UIRModule` for `target`.
+-- Loop and unroll axes run inside a thread. Counting them as grid axes
+-- makes multiple threads execute the same stores.
+isLaunchAxis : UOpNode -> Bool
+isLaunchAxis n = case n.instr of
+  InstRange AxisGlobal _ => True
+  InstRange AxisLocal _ => True
+  _ => False
+
 public export
-extractGpuKernelFromFn : HwTarget -> Maybe GpuTileConfig -> FnGraph -> Maybe GpuKernelSpec
-extractGpuKernelFromFn target mTile fg =
+extractGpuKernelFromFn : HwTarget -> FnGraph -> Maybe GpuKernelSpec
+extractGpuKernelFromFn target fg =
   if not (isGpuFnAdmissible fg) then Nothing
   else
     let igTmp  = MkIndexedGraph
@@ -770,66 +777,69 @@ extractGpuKernelFromFn target mTile fg =
         hasK   = any (\n => (n.flags .&. nfGpuKernelFlag) /= 0 || n.op == OpRange || n.op == OpReduce) fg.nodes
     in if not hasK then Nothing
        else
-         let usesMma  = any (\n => (n.flags .&. nfTensorMmaFlag) /= 0
-                                || (case (n.op, n.arg) of (OpRange, ArgRange AxisTensor _) => True; _ => False)
-                                || isGemmReduce fg n) fg.nodes
-             usesWarp = any (\n => n.op == OpReduce
-                                || (case (n.op, n.arg) of (OpRange, ArgRange AxisWarp _) => True; _ => False)) fg.nodes
-             hasLoc   = any (\n => (n.flags .&. nfAsyncCopyFlag) /= 0
-                                || n.op == OpAsyncCopy
-                                || (n.op == OpAlloc && (n.arg == ArgAlloc AllocLocal || n.arg == ArgAlloc AllocShared))) fg.nodes
-             redOp    = case filter (\n => n.op == OpReduce) fg.nodes of
-                          (r :: _) => case r.arg of ArgReduce ac _ => ac; _ => AcAdd
-                          []       => AcAdd
-             maxD     = foldl (\mx, n => if n.op == OpRange then max mx (S (rangeDepthM igTmp rLim n.home)) else mx) 0 fg.nodes
-             ext0     = findDepthExt igTmp rLim 0 fg.nodes
-             ext1     = findDepthExt igTmp rLim 1 fg.nodes
+         let mContr  = scheduledMma target fg igTmp
              written  = foldl (\s, n => case (n.op, n.src) of
                                           (OpStore, b :: _) =>
                                             case paramSlotOfM igTmp fg.root nLim b of
                                               Just sl => SS.insert sl s
                                               Nothing => s
                                           _ => s) SS.empty fg.nodes
-             localB   = foldl (\acc, n =>
-                                case (n.op, n.arg) of
-                                  (OpAlloc, ArgAlloc ak) =>
-                                    if ak /= AllocLocal && ak /= AllocShared then acc
-                                    else
-                                    let cnt : Nat = case n.src of
-                                          (e :: _) => case constInt64M igTmp e of
-                                                        Just v => if v > 0 then cast v else 256
-                                                        Nothing => 256
-                                          [] => 256
-                                    in acc + min 65536 (cnt * tyElemBytes (arrayElemTy n.ty))
-                                  _ => acc) 0 fg.nodes
-             mmaM     = if usesMma then (if target.mmaM > 0 then target.mmaM else if target.backend == BackendPTX then 16 else 8) else 0
-             mmaN     = if usesMma then (if target.mmaN > 0 then target.mmaN else 8) else 0
-             mmaK     = if usesMma then (if target.mmaK > 0 then target.mmaK else if target.backend == BackendPTX then 16 else 8) else 0
-             shRaw    = if localB > 0 then localB else if usesMma || usesWarp then 4096 else 0
-             shMem    = if target.sharedMemBytes > 0 then min shRaw target.sharedMemBytes else shRaw
-             warp     = max 32 target.warpWidth
-             (bx, by) = the (Nat, Nat) $
-                          if usesMma then
-                            case mTile of
-                              Just tc => (max warp (tc.sgM * tc.sgN * warp), 1)
-                              Nothing => (if target.backend == BackendPTX then warp * 4 else warp, 1)
-                          else if maxD >= 2 && not usesWarp then (16, 16)
-                          else (warp * 8, 1)
-             gx       = if usesMma then maybe 1 (\e => natCeilDiv e (max 1 mmaN)) ext1
-                        else maybe 1 (\e => natCeilDiv e bx) ext0
-             gy       = if usesMma then maybe 1 (\e => natCeilDiv e (max 1 mmaM)) ext0
-                        else maybe 1 (\e => natCeilDiv e by) ext1
              ps       = mkParams 0 written fg.params
-         in Just (MkGpuKernelSpec
-              (sanitizeKernelName fg.fnName) fg.fnName
-              gx gy 1 bx by 1 shMem usesMma
-              (target.hasAsyncCopy && (hasLoc || usesMma))
-              usesWarp redOp mmaM mmaN mmaK ps fg mTile)
+             ext0     = findDepthExt igTmp rLim 0 fg.nodes
+             ext1     = findDepthExt igTmp rLim 1 fg.nodes
+             redOp    = case filter (\n => n.op == OpReduce) fg.nodes of
+                          (r :: _) => case r.arg of ArgReduce ac _ => ac; _ => AcAdd
+                          []       => AcAdd
+         in case mContr of
+              Just (desc, sched) =>
+                let gx = natCeilDiv desc.nHint sched.tileN
+                    gy = natCeilDiv desc.mHint sched.tileM
+                in Just (MkGpuKernelSpec
+                     (sanitizeKernelName fg.fnName) fg.fnName
+                     gx gy 1 sched.threadsX sched.threadsY 1 sched.sharedBytes
+                     (target.hasAsyncCopy && sched.pipelineStages >= 2) False redOp
+                     target.mmaM target.mmaN target.mmaK ps fg mContr)
+              Nothing =>
+                let axes     = filter isLaunchAxis fg.nodes
+                    maxD     = length axes
+                    usesWarp = maxD < 2 && any (\n => case n.instr of
+                                      InstRange AxisWarp _ => True
+                                      InstReduce _ _ => (n.flags .&. nfFpContract) /= 0
+                                      _ => False) fg.nodes
+                    hasLoc   = any (\n => (n.flags .&. nfAsyncCopyFlag) /= 0
+                                       || n.op == OpAsyncCopy
+                                       || (n.op == OpAlloc && (n.arg == ArgAlloc AllocLocal || n.arg == ArgAlloc AllocShared))) fg.nodes
+                    localB   = foldl (\acc, n =>
+                                       case (n.op, n.arg) of
+                                         (OpAlloc, ArgAlloc ak) =>
+                                           if ak /= AllocLocal && ak /= AllocShared then acc
+                                           else
+                                           let cnt : Nat = case n.src of
+                                                 (e :: _) => case constInt64M igTmp e of
+                                                               Just v => if v > 0 then cast v else 256
+                                                               Nothing => 256
+                                                 [] => 256
+                                           in acc + cnt * tyElemBytes (arrayElemTy n.ty)
+                                         _ => acc) 0 fg.nodes
+                    shMem    = if localB > 0 then localB else if usesWarp then 4096 else 0
+                    warp     = max 32 target.warpWidth
+                    (bx, by) = the (Nat, Nat) $ case (maxD, usesWarp) of
+                                 (0, False) => (1, 1)
+                                 (1, _) => (warp * 8, 1)
+                                 (_, True) => (warp * 8, 1)
+                                 _ => (16, 16)
+                    gx       = maybe 1 (\e => natCeilDiv e bx) (if maxD >= 2 then ext1 else ext0)
+                    gy       = if maxD >= 2 then maybe 1 (\e => natCeilDiv e by) ext0 else 1
+                in Just (MkGpuKernelSpec
+                     (sanitizeKernelName fg.fnName) fg.fnName
+                     (max 1 gx) (max 1 gy) 1 bx by 1 shMem
+                     (target.hasAsyncCopy && hasLoc)
+                     usesWarp redOp 0 0 0 ps fg Nothing)
   where
     findDepthExt : IndexedGraph -> Nat -> Nat -> List UOpNode -> Maybe Nat
     findDepthExt _ _ _ [] = Nothing
     findDepthExt ig rLim d (n :: ns) =
-      if n.op == OpRange && rangeDepthM ig rLim n.home == d then
+      if isLaunchAxis n && rangeDepthM ig rLim n.home == d then
         case n.src of
           (e :: _) => case constInt64M ig e of
                         Just v => if v > 0 then Just (cast v) else findDepthExt ig rLim d ns
@@ -845,119 +855,15 @@ extractGpuKernelFromFn target mTile fg =
 
 public export
 extractGpuKernels : UIRModule -> HwTarget -> List GpuKernelSpec
-extractGpuKernels mod target = mapMaybe (extractGpuKernelFromFn target Nothing) mod.fns
+extractGpuKernels mod target = mapMaybe (extractGpuKernelFromFn target) mod.fns
 
-||| Match a FlashAttention / SDPA kernel (`Q, K, V -> O` with `AluExp` attention weights).
 public export
-matchSdpaKernel : GpuKernelSpec -> IndexedGraph -> Maybe SdpaMatch
-matchSdpaKernel spec _ =
-  let pg = classifyParams spec.params
-  in case (pg.roBufs, pg.outBuf) of
-       (q :: k :: v :: _, Just o) =>
-         let hasExp = hasAluAnywhere spec.body.nodes AluExp
-             hasRed = any (\n => n.op == OpReduce) spec.body.nodes
-         in if hasExp && hasRed
-              then Just (MkSdpaMatch q k v o (head' pg.iScalars) (head' pg.fScalars) 64)
-              else Nothing
-       _ => Nothing
-
-||| Match a 2D GEMM + optional fused epilogue kernel (`C = epilogue(A * B)`).
-public export
-matchMmaKernel : GpuKernelSpec -> IndexedGraph -> Maybe MmaMatch
-matchMmaKernel spec ig =
-  let pg = classifyParams spec.params
-      fg = spec.body
-      rLim = S (length fg.regions)
-      nLim = S (length fg.nodes)
-  in case (pg.roBufs, pg.outBuf) of
-       (r0 :: r1 :: _, Just outI) =>
-         let (mNd, nNd, kNd, rowP, colP, colR, mRed) = scanNodes ig rLim fg.nodes Nothing Nothing Nothing Nothing Nothing Nothing Nothing
-             (aI, bI) = case mRed of
-                          Nothing => (r0, r1)
-                          Just redNd =>
-                            let redBody = case redNd.arg of ArgReduce _ b => b; _ => 0
-                                seen = collectRedBufs ig fg.root nLim redBody outI fg.nodes []
-                            in case seen of
-                                 (s0 :: s1 :: _) => (s0, s1)
-                                 _               => (r0, r1)
-             stVal = case colR >>= findRgnM ig of
-                       Nothing => Nothing
-                       Just cr => findOutStore ig fg.root nLim outI cr.stmts
-             redId = map (.nodeId) mRed
-             epi   = case (redId, stVal) of
-                       (Just rid, Just sv) =>
-                         if sv == rid then []
-                         else collectEpi ig fg.root rid rowP colP (S (length fg.nodes) * 2) [(sv, False)] SS.empty SS.empty []
-                       _ => []
-         in Just (MkMmaMatch aI bI outI pg.iScalars mNd nNd kNd rowP colP redId stVal epi)
-       _ => Nothing
-  where
-    scanNodes : IndexedGraph -> Nat -> List UOpNode ->
-                Maybe UOpId -> Maybe UOpId -> Maybe UOpId -> Maybe UOpId -> Maybe UOpId ->
-                Maybe RegionId -> Maybe UOpNode ->
-                (Maybe UOpId, Maybe UOpId, Maybe UOpId, Maybe UOpId, Maybe UOpId, Maybe RegionId, Maybe UOpNode)
-    scanNodes _ _ [] mN nN kN rP cP cR rNd = (mN, nN, kN, rP, cP, cR, rNd)
-    scanNodes ig rLim (nd :: rest) mN nN kN rP cP cR rNd =
-      case (nd.op, nd.arg, nd.src) of
-        (OpRange, ArgRange _ rbId, e :: _) =>
-          let d = rangeDepthM ig rLim nd.home
-              p0 = findRgnM ig rbId >>= (\rb => head' rb.params)
-          in if d == 0 && isNothing mN
-               then scanNodes ig rLim rest (Just e) nN kN p0 cP cR rNd
-               else if d == 1 && isNothing nN
-                 then scanNodes ig rLim rest mN (Just e) kN rP p0 (Just rbId) rNd
-                 else scanNodes ig rLim rest mN nN kN rP cP cR rNd
-        (OpReduce, _, e :: _) =>
-          if isNothing rNd
-            then scanNodes ig rLim rest mN nN (Just e) rP cP cR (Just nd)
-            else scanNodes ig rLim rest mN nN kN rP cP cR rNd
-        _ => scanNodes ig rLim rest mN nN kN rP cP cR rNd
-
-    collectRedBufs : IndexedGraph -> RegionId -> Nat -> RegionId -> Nat -> List UOpNode -> List Nat -> List Nat
-    collectRedBufs _ _ _ _ _ [] acc = reverse acc
-    collectRedBufs ig rootR nLim redB outI (nd :: rest) acc =
-      if nd.home == redB && (nd.op == OpLoad || nd.op == OpArrayIndex) then
-        case nd.src of
-          (b :: _) => case paramSlotOfM ig rootR nLim b of
-                        Just sl => if sl /= outI && not (elem sl acc)
-                                     then collectRedBufs ig rootR nLim redB outI rest (sl :: acc)
-                                     else collectRedBufs ig rootR nLim redB outI rest acc
-                        Nothing => collectRedBufs ig rootR nLim redB outI rest acc
-          [] => collectRedBufs ig rootR nLim redB outI rest acc
-      else collectRedBufs ig rootR nLim redB outI rest acc
-
-    findOutStore : IndexedGraph -> RegionId -> Nat -> Nat -> List UOpId -> Maybe UOpId
-    findOutStore _ _ _ _ [] = Nothing
-    findOutStore ig rootR nLim outI (sid :: rest) =
-      case findNodeM ig sid of
-        Just st => case (st.op, st.src) of
-          (OpStore, b :: _ :: v :: _) =>
-            if paramSlotOfM ig rootR nLim b == Just outI then Just v
-            else findOutStore ig rootR nLim outI rest
-          _ => findOutStore ig rootR nLim outI rest
-        Nothing => findOutStore ig rootR nLim outI rest
-
-    collectEpi : IndexedGraph -> RegionId -> UOpId -> Maybe UOpId -> Maybe UOpId ->
-                 Nat -> List (UOpId, Bool) -> SS.SortedSet UOpId -> SS.SortedSet UOpId -> List UOpId -> List UOpId
-    collectEpi _ _ _ _ _ Z _ _ _ acc = reverse acc
-    collectEpi _ _ _ _ _ _ [] _ _ acc = reverse acc
-    collectEpi ig rootR rid rP cP (S k) ((u, exp) :: stk) seen done acc =
-      if u == rid || Just u == rP || Just u == cP
-        then collectEpi ig rootR rid rP cP k stk seen done acc
-        else case findNodeM ig u of
-          Nothing => collectEpi ig rootR rid rP cP k stk seen done acc
-          Just nd =>
-            if nd.op == OpParam && nd.home == rootR
-              then collectEpi ig rootR rid rP cP k stk seen done acc
-              else if exp then
-                if SS.contains u done
-                  then collectEpi ig rootR rid rP cP k stk seen done acc
-                  else collectEpi ig rootR rid rP cP k stk seen (SS.insert u done) (u :: acc)
-              else if SS.contains u seen then
-                collectEpi ig rootR rid rP cP k stk seen done acc
-              else
-                let pushed = map (\s => (s, False)) nd.src
-                in collectEpi ig rootR rid rP cP k (pushed ++ ((u, True) :: stk)) (SS.insert u seen) done acc
+matchMmaKernel : GpuKernelSpec -> Maybe MmaMatch
+matchMmaKernel spec = do
+  (d, sc) <- spec.contraction
+  pure (MkMmaMatch sc d.lhs.bufSlot d.rhs.bufSlot d.outBufSlot
+         (classifyParams spec.params).iScalars d.mExtent d.nExtent d.kExtent
+         d.mParam d.nParam d.redNode d.redNode [])
 
 record WorkReds where
   constructor MkWorkReds

@@ -18,8 +18,8 @@
 |||   - `gemma_gather_kernels.uirm` (for `idris-llvm --emit=obj` -> CPU 1/2/4/8 shards)
 |||   - `gemma_gather_metal.metal`  (via `UOp.Emit.Metal.emitMetal` -> live M2 Max GPU)
 |||   - `gemma_gather_ptx.ptx`      (via `UOp.Emit.PTX.emitPTX` -> compile-only sm_86)
-|||   - `gemma_gather_tpu_shlo.mlir`(via `UOp.Emit.TPU.StableHLO` -> compile-only TPU)
-||| and verifies both `UOp.Eval.runFn` and `EvalF32.runFnF32` on the exact graphs.
+||| TPU StableHLO is emitted only if the backend accepts the packed projection.
+||| The CPU and GPU outputs remain available when TPU lowering rejects it.
 module LowerUirm
 
 import Data.Bits
@@ -456,9 +456,9 @@ specializeScalarParams specs fg =
 
 mkGeneralGpuSpec : HwTarget -> FnGraph -> Either String GpuKernelSpec
 mkGeneralGpuSpec target fg =
-  case extractGpuKernelFromFn target Nothing fg of
+  case extractGpuKernelFromFn target fg of
     Nothing => Left ("kernel '" ++ fg.fnName ++ "' failed GPU admissibility gate")
-    Just sp => Right ({ usesTensorMma := False, usesWarpReduce := False } sp)
+    Just sp => Right sp
 
 -- 6. Binary File I/O Helpers
 
@@ -565,7 +565,7 @@ runF32EvalChecks fusedFn dequantFn projFn = do
 
 -- 8. End-to-End Driver Reading ONE `.uirm` -> All Targets
 
-lowerAllFromUirm : UIRModule -> Either String (UIRModule, String, String, String, FnGraph, FnGraph, FnGraph, FnGraph)
+lowerAllFromUirm : UIRModule -> Either String (UIRModule, String, String, Either TpuEmitErr String, FnGraph, FnGraph, FnGraph, FnGraph)
 lowerAllFromUirm mod = do
   rawScan   <- findFnByPrefix "idr_ValidatedIndices_scanMaxPrim" mod.fns
   rawDotF   <- findFnByPrefix "idr_GemmaGather_dotRowWordsFusedPrim" mod.fns
@@ -636,14 +636,12 @@ lowerAllFromUirm mod = do
   pSpecs <- traverse (mkGeneralGpuSpec targetPtxSm86) [fusedGpu, deqGpu, projGpu]
   pRes   <- emitPTX gpuMod pSpecs targetPtxSm86
 
-  -- Emit compile-only TPU StableHLO specialized to diffusiongemma-26B-A4B-it [256, 704, 352]
+  -- Static extents alone cannot turn the packed gather into a dense dot.
   let tpuFn = { fnName := "gemma_gather_proj_diffusiongemma_256x704x2816" }
                 (specializeScalarParams [(7, 256), (9, 704), (11, 352)] fusedGpu)
-  tpuMlir <- case lowerUOpToStableHlo tpuFn [] of
-               Left err => Left ("TPU StableHLO emit failed: " ++ show err)
-               Right s  => Right s
+      tpuResult = lowerUOpToStableHlo tpuFn []
 
-  Right (cpuMod, mRes.mslSource, pRes.ptxSource, tpuMlir, fusedCpu, deqCpu, projCpu, nScan)
+  Right (cpuMod, mRes.mslSource, pRes.ptxSource, tpuResult, fusedCpu, deqCpu, projCpu, nScan)
 
 covering
 main : IO ()
@@ -659,7 +657,7 @@ main = do
   putStrLn ("loaded_uirm path=" ++ inPath ++ " bytes=" ++ show (length raw) ++ " fns=" ++ show (length mod.fns))
   case lowerAllFromUirm mod of
     Left err => die ("lowerAllFromUirm failed: " ++ err)
-    Right (cpuMod, metalSrc, ptxSrc, tpuMlir, fusedFn, deqFn, projFn, scanFn) => do
+    Right (cpuMod, metalSrc, ptxSrc, tpuResult, fusedFn, deqFn, projFn, scanFn) => do
       -- Verify UOp.Eval + EvalF32 on the exact graphs decoded from gemma_gather.uirm
       case runScanMaxEvalChecks scanFn of
         Left err => die err
@@ -677,12 +675,20 @@ main = do
         | Left err => die ("writeFile metal failed: " ++ show err)
       Right () <- writeFile ptxPath ptxSrc
         | Left err => die ("writeFile ptx failed: " ++ show err)
-      Right () <- writeFile tpuPath tpuMlir
-        | Left err => die ("writeFile tpu failed: " ++ show err)
       putStrLn ("emitted_cpu_uirm=" ++ cpuUirmPath ++ " fns=" ++ show (length cpuMod.fns))
       putStrLn ("emitted_metal=" ++ metalPath ++ " bytes=" ++ show (length metalSrc))
       putStrLn ("emitted_ptx=" ++ ptxPath ++ " bytes=" ++ show (length ptxSrc))
-      putStrLn ("emitted_tpu_shlo=" ++ tpuPath ++ " bytes=" ++ show (length tpuMlir))
+      case tpuResult of
+        Left reason => do
+          case !(removeFile tpuPath) of
+            Right () => pure ()
+            Left FileNotFound => pure ()
+            Left err => die ("cannot remove stale " ++ tpuPath ++ ": " ++ show err)
+          putStrLn ("tpu_shlo=unsupported reason=" ++ show reason)
+        Right tpuMlir => do
+          Right () <- writeFile tpuPath tpuMlir
+            | Left err => die ("writeFile tpu failed: " ++ show err)
+          putStrLn ("emitted_tpu_shlo=" ++ tpuPath ++ " bytes=" ++ show (length tpuMlir))
   where
     die : String -> IO ()
     die msg = do

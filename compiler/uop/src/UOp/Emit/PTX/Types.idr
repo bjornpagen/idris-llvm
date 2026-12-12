@@ -299,8 +299,8 @@ loadRootParamsP spec ig st0 =
     step : PtxState -> UOpId -> PtxState
     step st pid =
       case findNodeM ig pid of
-        Just pn => case pn.arg of
-          ArgParamSlot sl _ =>
+        Just pn => case pn.instr of
+          InstParam sl _ =>
             case listNth sl spec.params of
               Just p => let (r, st1) = emitLoadVal p.ty p.name ".param" st in bindP pid r st1
               Nothing => st
@@ -387,8 +387,11 @@ wrapPtxKernel spec ig st =
   let ps0 = map (\p => "  .param " ++ (ptxTyInfo p.ty).memTy ++ " " ++ p.name) spec.params
       ps  = if ig.hasImplicitOut then ps0 ++ ["  .param .u64 out_result"] else ps0
       pStr = fmtParams ps
+      -- Tensor fragments and full-mask warp reductions need the scheduled
+      -- block dimensions, including at the final partial output tile.
+      launch = if spec.usesTensorMma || spec.usesWarpReduce then ".reqntid " else ".maxntid "
   in ".visible .entry " ++ spec.name ++ "(\n" ++ pStr ++ ")\n"
-     ++ ".maxntid " ++ show spec.blockX ++ ", " ++ show spec.blockY ++ ", " ++ show spec.blockZ ++ "\n"
+     ++ launch ++ show spec.blockX ++ ", " ++ show spec.blockY ++ ", " ++ show spec.blockZ ++ "\n"
      ++ "{\n"
      ++ regBankDecls st.regs
      ++ fastConcat (reverse st.sharedDeclsRev)

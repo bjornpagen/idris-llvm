@@ -283,10 +283,10 @@ computeMemEffPct hw shape st =
        in min 92 (base + vecBon + tBon)
 
 ||| Evaluate the analytical roofline + latency model on a proof-carrying `ValidSchedule`.
+||| Bound strictly to the exact `(hw, shape)` checked by `checkSchedule`.
 public export
-estimateCost : {0 hw0 : HwProfile} -> {0 sh0 : KernelShape} ->
-               (hw : HwProfile) -> (shape : KernelShape) ->
-               ValidSchedule hw0 sh0 -> CostEstimate
+estimateCost : (hw : HwProfile) -> (shape : KernelShape) ->
+               ValidSchedule hw shape -> CostEstimate
 estimateCost hw shape vs =
   let st          = vs.state
       elemB       = tyElemBytes shape.elemTy
@@ -358,3 +358,106 @@ costBetter a b =
   if a.estimatedNs /= b.estimatedNs then a.estimatedNs < b.estimatedNs
   else if a.achievedGflops /= b.achievedGflops then a.achievedGflops > b.achievedGflops
   else a.globalBytes < b.globalBytes
+
+-- 2. Contraction Roofline Cost Model (Actual Bytes, Decodes, Barriers, Occupancy, Small-Group Tails)
+
+||| Packed rows consume whole 32-bit words and a scale per K group. Round
+||| each separately before multiplying by the number of rows and tile visits.
+contractionOperandBytes : ContractionDesc -> ContractionSchedule -> Bool -> ContractionOperand -> Nat
+contractionOperandBytes desc sched isLhs op =
+  let m    = max 1 desc.mHint
+      n    = max 1 desc.nHint
+      k    = max 1 desc.kElemsHint
+      rowB = reprRowBytes k op.repr
+      base = (if isLhs then m else n) * rowB
+      -- Number of times each element is streamed across the orthogonal dimension:
+      -- staging in shared SRAM eliminates all intra-tile refetches!
+      staged = if isLhs then sched.stageLhsSmem else sched.stageRhsSmem
+      orth   = if isLhs then n else m
+      tileO  = if isLhs then max 1 sched.tileN else max 1 sched.tileM
+      trips  = if staged then natCeilDiv orth tileO else orth
+      idxB : Nat = case op.addr of
+                     AddrDirect             => 0
+                     AddrRowIndexed _       => m * 4 * (if staged then natCeilDiv n (max 1 sched.tileN) else n)
+                     AddrGroupIndexed _ _ _ _ => m * 8
+  in base * max 1 trips + idxB
+
+||| Exact E2M1/sub-byte element decode count across the whole contraction:
+||| - Untiled two-packed: `2 * M * N * K`
+||| - Tiled cooperative two-packed: `(ceil(N/BN)*M + ceil(M/BM)*N) * K` (per tile: `(BM+BN)*K`)
+||| - Tiled cooperative right-packed: `ceil(M/BM) * N * K` (per tile: `BN*K`)
+public export
+contractionDecodeOps : ContractionDesc -> ContractionSchedule -> Nat
+contractionDecodeOps desc sched =
+  let m    = max 1 desc.mHint
+      n    = max 1 desc.nHint
+      k    = max 1 desc.kElemsHint
+      bm   = max 1 sched.tileM
+      bn   = max 1 sched.tileN
+      lhsD = if isPackedRepr desc.lhs.repr
+               then (if sched.stageLhsSmem then natCeilDiv n bn * m * k else m * n * k)
+               else 0
+      rhsD = if isPackedRepr desc.rhs.repr
+               then (if sched.stageRhsSmem then natCeilDiv m bm * n * k else m * n * k)
+               else 0
+  in lhsD + rhsD
+
+||| Evaluate a verified `ContractionSchedule` on `(hw, desc)`, returning
+||| `(estimatedNs, estDecodeOps, estBytesMoved)` using actual packed/scale traffic,
+||| decode ALU cost, small-tile masking waste, barrier cost, and occupancy.
+public export
+estimateContractionCost : HwProfile -> ContractionDesc -> ContractionSchedule -> (Nat, Nat, Nat)
+estimateContractionCost hw desc sched =
+  let m       = max 1 desc.mHint
+      n       = max 1 desc.nHint
+      k       = max 1 desc.kElemsHint
+      bm      = max 1 sched.tileM
+      bn      = max 1 sched.tileN
+      bk      = max 1 sched.tileK
+      lhsB    = contractionOperandBytes desc sched True desc.lhs
+      rhsB    = contractionOperandBytes desc sched False desc.rhs
+      outB    = m * n * tyElemBytes desc.outTy
+      totB    = max 1 (lhsB + rhsB + outB)
+      decOps  = contractionDecodeOps desc sched
+      -- Padded tile work accounts for wasted lanes on small/irregular M groups!
+      tilesM  = natCeilDiv m bm
+      tilesN  = natCeilDiv n bn
+      tilesK  = natCeilDiv k bk
+      padM    = tilesM * bm
+      padN    = tilesN * bn
+      -- A final partial MMA still issues a full hardware K fragment.
+      padK = if isMmaTileKind sched.tileKind then natCeilDiv k hw.mmaK * hw.mmaK else k
+      padFlops = 2 * padM * padN * padK
+      -- Each E2M1 nibble decode costs ~12 bitwise/float ALU ops; scale multiply adds 2 unless factored
+      decAluPerElem : Nat = if sched.factorGroupScale then 10 else 13
+      decFlops = decOps * decAluPerElem
+      -- Fraction of the modeled peak available to each execution strategy.
+      peakG : Nat = case sched.tileKind of
+                      TileSimdgroupMma    => max 1 (natDiv (hw.peakFp32Gflops * 75) 100)
+                      TileAmpereMma       => max 1 (natDiv (hw.peakFp16Gflops * 75) 100)
+                      TileScalarExact     => max 1 (natDiv (hw.peakFp32Gflops * 12) 100)
+                      TileCpuRegBlock     => max 1 (natDiv (hw.peakFp32Gflops * 65) 100)
+      -- Occupancy / CTA saturation
+      nThrds  = max 1 (sched.threadsX * sched.threadsY)
+      totCtas = tilesM * tilesN
+      occPct : Nat =
+        if not hw.isGpu then 100
+        else
+          let warpsCta = max 1 (natCeilDiv nThrds (max 1 hw.warpWidth))
+              limW     = max 1 (natDiv hw.maxWarpsPerSm warpsCta)
+              limS     = if sched.sharedBytes == 0 then limW
+                         else max 1 (natDiv hw.maxSharedBytes sched.sharedBytes)
+              smRegs : Nat = if hw.hwId == HwPtxSm86 then 65536 else 32768
+              limR     = max 1 (natDiv smRegs (max 1 (nThrds * max 1 sched.regsPerThread)))
+              ctasSm   = min limW (min limS limR)
+              smOcc    = min 100 (natDiv (ctasSm * warpsCta * 100) (max 1 hw.maxWarpsPerSm))
+              gridSat  = min 100 (natDiv (totCtas * 100) (max 1 hw.smCount))
+          in max 12 (natDiv (min 100 (smOcc * 2) * gridSat) 100)
+      -- Barrier synchronization cost per K-tile when staging in threadgroup SRAM (~15ns/barrier)
+      barNs : Nat = if sched.stageLhsSmem || sched.stageRhsSmem
+                      then natCeilDiv (totCtas * tilesK * 30) (max 1 hw.smCount)
+                      else 0
+      compNs  = max 1 (natCeilDiv ((padFlops + decFlops) * 100) (max 1 (peakG * occPct)))
+      memNs   = max 1 (natCeilDiv (totB * 100) (max 1 (hw.memBandwidthGBs * max 35 (min 85 occPct))))
+      estNs   = hw.launchOverheadNs + max compNs memNs + natDiv (min compNs memNs) 4 + barNs
+  in (estNs, decOps, totB)
