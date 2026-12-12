@@ -513,9 +513,8 @@ mutual
                 OpExchange => do
                   v <- emitExchange fc nd srcs
                   bindVal fc uid v
-                OpMma => case srcs of
-                  (_ :: _ :: acc :: _) => bindVal fc uid acc
-                  _                    => recordError ctx.mod "OpMma expects [a, b, acc, ...]"
+                OpMma => recordError ctx.mod (fc.fg.fnName ++
+                  ": unsupported MMA fragment in LLVM scalar lowering; emit a checked device tile or an ordered reduction")
                 OpArrayUpdate => do
                   emitArrayUpdate lowerSub fc nd srcs
                   bindVal fc uid unitVal
