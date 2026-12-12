@@ -101,7 +101,12 @@ rejectSpec key err = do
 
 mutual
   cbs : LowerCallbacks
-  cbs = MkCallbacks (ensureFnMode False) (ensureFnMode True) (lowerExpr cbs) (lowerTail cbs) (lowerExecIO cbs)
+  -- Partial applications evaluate their supplied arguments eagerly. Request
+  -- the recursive callbacks only when a lowering operation actually runs.
+  cbs = MkCallbacks (ensureFnMode False) (ensureFnMode True)
+          (\fc, env, tm, ty, b => lowerExpr cbs fc env tm ty b)
+          (\fc, env, tm, tgt, b => lowerTail cbs fc env tm tgt b)
+          (\fc, env, tm, ty, b => lowerExecIO cbs fc env tm ty b)
 
   ensureFnMode : Bool -> FC -> Name -> List StaticArg -> LowerM FnInfo
   ensureFnMode execIO fc fullN staticArgs = do
