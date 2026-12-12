@@ -112,30 +112,8 @@ emitCrossCguFnDecl mod fnsVec idx = do
       pure ()
     _ => pure ()
 
-emitSharedSumReleaseHelpersRoot : ModCtx s -> ST s ()
-emitSharedSumReleaseHelpersRoot mod =
-  unlessST mod.opts.emitNvptxIr $ do
-    computeSumSccs mod
-    writeSTRef mod.helperVisRef VisHidden
-    forEachST mod.layouts.sums (\si =>
-      whenST (sumNeedsReleaseHelper si) (do _ <- ensureSumReleaseHelper mod si; pure ()))
-    writeSTRef mod.helperVisRef VisInternal
-    forEachST mod.layouts.sums (\si => do
-      mg <- lookupNatMap mod.sumSccGroup si.sumId
-      whenJustST mg (\_ => do _ <- ensureSumSccStepHelper mod si.sumId; pure ()))
-
-emitSharedSumReleaseDeclsLeaf : ModCtx s -> ST s ()
-emitSharedSumReleaseDeclsLeaf mod =
-  unlessST mod.opts.emitNvptxIr $
-    forEachST mod.layouts.sums (\si =>
-      whenST (sumNeedsReleaseHelper si) $ do
-        _ <- declareHiddenExtern mod
-               (MkExternDecl (sumReleaseName si.sumId) "" "nounwind cold" lVoid
-                  [(lPtr, cellArgAttrs 8)] True CCC)
-        pure ())
-
-emitModuleFn : ModCtx s -> ShardRole -> Bool -> Nat -> FnGraph -> ST s ()
-emitModuleFn mod role hasMainEntry idx fg = do
+emitModuleFn : ModCtx s -> Bool -> Nat -> FnGraph -> ST s ()
+emitModuleFn mod hasMainEntry idx fg = do
   mSig <- readSTVec mod.fnSigsByIdx idx
   let fnCC           = maybe CCC (.cc) mSig
       fnGlobalRef    = maybe (llvmGlobalRef fg.fnName) (.globalRef) mSig
@@ -151,7 +129,7 @@ emitModuleFn mod role hasMainEntry idx fg = do
                          , if mustProg then Just "mustprogress" else Nothing
                          ]
   mGrp <- internAttrGroup mod fullAttrs
-  let qual = case role of
+  let qual = case mod.shardRole of
                ShardSingle =>
                  (if hasMainEntry then "internal " else "")
                  ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")
@@ -168,28 +146,23 @@ emitModuleFn mod role hasMainEntry idx fg = do
     pure ()
 
 emitShardST : ModCtx s -> STVec s FnGraph -> CguShard -> ST s ()
-emitShardST mod fnsVec shard = do
-  let mEntry  = if mod.opts.emitNvptxIr then Nothing else findEntryFn mod.uir.entryName mod.uir.fns
+emitShardST base fnsVec shard = do
+  let mod = { shardRole := shard.role } base
+      mEntry  = if mod.opts.emitNvptxIr || mod.shardRole == ShardMultiLeaf then Nothing
+                else findEntryFn mod.uir.entryName mod.uir.fns
       hasMain = case mEntry of
                   Just ef => isNil ef.params
                   Nothing => False
-  case shard.role of
-    ShardSingle    => emitAllSumReleaseHelpers mod
-    ShardMultiRoot => emitSharedSumReleaseHelpersRoot mod
-    ShardMultiLeaf => emitSharedSumReleaseDeclsLeaf mod
+  emitAllSumReleaseHelpers mod
   forEachST shard.externCallees (emitCrossCguFnDecl mod fnsVec)
   forEachST shard.fnEntries (\(idx, fg) => do
     err <- hasError mod
-    unlessST err (emitModuleFn mod shard.role hasMain idx fg))
+    unlessST err (emitModuleFn mod hasMain idx fg))
   err <- hasError mod
-  unlessST err $
-    case shard.role of
-      ShardMultiLeaf => pure ()
-      _ =>
-        whenJustST mEntry (\ef =>
-          whenST hasMain $ do
-            let entryCC = maybe CCC (.cc) (smLookup ef.fnName mod.fnSigByName)
-            emitRuntimeEntry mod ef.fnName entryCC ef.retTy)
+  unlessST err $ whenJustST mEntry (\ef =>
+    whenST hasMain $ do
+      let entryCC = maybe CCC (.cc) (smLookup ef.fnName mod.fnSigByName)
+      emitRuntimeEntry mod ef.fnName entryCC ef.retTy)
 
 public export
 emitAllST : ModCtx s -> ST s ()

@@ -16,6 +16,7 @@ import UOp.Pass.STTables
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
+import UOp.Emit.LLVM.Shard
 
 %hide Prelude.(>>)
 %default total
@@ -26,6 +27,20 @@ public export sumReleaseName, sumReleaseChildName, sumSccStepName : Nat -> Strin
 sumReleaseName      sid = "__idris_release_sum_" ++ show sid
 sumReleaseChildName sid = "__idris_release_children_sum_" ++ show sid
 sumSccStepName      sid = "__idris_release_step_" ++ show sid
+
+-- A leaf imports only the release symbols it calls, including calls inside
+-- generated helpers. The owner can refer directly to forward definitions.
+callSumRelease : EmitCtx s -> Nat -> LlvmVal -> ST s ()
+callSumRelease ctx sid val = do
+  let nm = sumReleaseName sid
+  whenST (ctx.mod.shardRole == ShardMultiLeaf && not ctx.mod.opts.emitNvptxIr) $ do
+    done <- testBitST ctx.mod.sumReleaseDone sid
+    unlessST done $ do
+      setBitST ctx.mod.sumReleaseDone sid
+      _ <- declareHiddenExtern ctx.mod (MkExternDecl nm "" "nounwind cold" lVoid [(lPtr, cellArgAttrs 8)] True CCC)
+      pure ()
+  _ <- emitCall ctx CCC lVoid nm [val]
+  pure ()
 
 extractSumRef : Ty -> Maybe (Nat, Bool)
 extractSumRef (TSum sid)         = Just (sid, False)
@@ -220,7 +235,7 @@ mutual
                   isL <- emitLastCellFast ctx val
                   emitIfTrue ctx isL "drop.sum" $
                     ifST (sumNeedsReleaseHelper si)
-                      (do _ <- emitCall ctx CCC lVoid (sumReleaseName sid) [val]; pure ())
+                      (callSumRelease ctx sid val)
                       (case uniformNonAtomBytes si.ctors 0 of
                          Just sz => emitFreeSized ctx val sz
                          Nothing => freeTokCall ctx val))
@@ -484,10 +499,13 @@ ensureSumReleaseHelper mod si = do
 
 public export emitAllSumReleaseHelpers : ModCtx s -> ST s ()
 emitAllSumReleaseHelpers mod =
-  unlessST mod.opts.emitNvptxIr $ do
+  unlessST (mod.opts.emitNvptxIr || mod.shardRole == ShardMultiLeaf) $ do
     computeSumSccs mod
+    let defs = case mod.shardRole of
+                 ShardMultiRoot => { helperVis := VisHidden } mod
+                 _ => mod
     forEachST mod.layouts.sums (\si =>
-      whenST (sumNeedsReleaseHelper si) (do _ <- ensureSumReleaseHelper mod si; pure ()))
+      whenST (sumNeedsReleaseHelper si) (do _ <- ensureSumReleaseHelper defs si; pure ()))
     forEachST mod.layouts.sums (\si => do
       mg <- lookupNatMap mod.sumSccGroup si.sumId
       whenJustST mg (\_ => do _ <- ensureSumSccStepHelper mod si.sumId; pure ()))

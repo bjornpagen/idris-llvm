@@ -13,6 +13,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Driver
+import UOp.Emit.LLVM.Shard
 import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
@@ -553,7 +554,8 @@ record ModCtx (0 s : Type) where
   attrGroupMapRef     : STRef s (StrMap Nat)
   attrGroupList       : STVec s String
   uniqueCounterRef    : STRef s Nat
-  helperVisRef        : STRef s HelperVis
+  shardRole           : ShardRole
+  helperVis           : HelperVis
   errRef              : STRef s (Maybe String)
   scratch             : FnScratch s
 
@@ -681,7 +683,6 @@ newModCtxFromShared uir lays opts shared fnHint = do
   attrGroupMapRef <- newSTRef (the (StrMap Nat) smEmpty)
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
-  helperVisRef <- newSTRef VisInternal
   errRef <- newSTRef (the (Maybe String) Nothing)
   pure (MkModCtx uir lays opts shared.sumTbl shared.sumCap shared.fnSigsByIdx shared.fnSigByName
           externSeenRef externDecls globals helperFns emittedFns nvptxKernels
@@ -689,7 +690,7 @@ newModCtxFromShared uir lays opts shared fnHint = do
           sumReleaseDone sumReleaseChildDone sumSccStepDone sumSccGroup
           sccPopDoneRef memoTrackDoneRef memoUntrackDoneRef liveMemoHeadRef
           cafGlobals mdPoolRef mdList attrGroupMapRef attrGroupList
-          uniqueCounterRef helperVisRef errRef shared.scratch)
+          uniqueCounterRef ShardSingle VisInternal errRef shared.scratch)
 
 public export
 newModCtx : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (ModCtx s)
@@ -839,8 +840,7 @@ promoteInternalToHidden hdr =
 public export
 withHelperFnBuf : ModCtx s -> String -> (EmitCtx s -> ST s ()) -> ST s ()
 withHelperFnBuf mod hdr body = do
-  vis <- readSTRef mod.helperVisRef
-  let effHdr = case vis of
+  let effHdr = case mod.helperVis of
                  VisInternal => hdr
                  VisHidden   => promoteInternalToHidden hdr
   fb <- newSTFnBuf effHdr
