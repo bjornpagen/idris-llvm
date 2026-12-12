@@ -39,20 +39,17 @@ dispatchName name =
 
 -- Every partition sees the original argument table. A dynamic extent
 -- can also be a stride or a reduction bound, so it keeps its full value.
-abiParams : Nat -> List (Ty, OwnershipMode) -> Either String (List String)
-abiParams _ [] = Right []
-abiParams i ((ty, mode) :: rest) = do
+abiParams : Nat -> List CpuBinding -> List String
+abiParams _ [] = []
+abiParams i (role :: rest) =
   let x = arg i
       slot = "  " ++ x ++ ".slot = getelementptr ptr, ptr %args, i64 " ++ show i
       pointer = \name => "  " ++ name ++ " = load ptr, ptr " ++ x ++ ".slot, align 1"
-  p <- case (ty, mode) of
-    (TLArray 1 _, Borrow) => Right [pointer x]
-    (TArray 1 _, Borrow) => Right [pointer x]
-    (TLArray 1 _, Unique) => Right [pointer x]
-    (TInt W64 Signed, Borrow) =>
-      Right [pointer (x ++ ".ref"), "  " ++ x ++ " = load i64, ptr " ++ x ++ ".ref, align 1"]
-    _ => Left ("CPU kernel expects a flat view or signed i64 bound at " ++ arg i)
-  pure (slot :: (p ++ !(abiParams (S i) rest)))
+      loadSlot = case role of
+        SharedExtent => [pointer (x ++ ".ref"), "  " ++ x ++ " = load i64, ptr " ++ x ++ ".ref, align 1"]
+        SharedInput _ => [pointer x]
+        ExclusiveRows _ => [pointer x]
+  in slot :: (loadSlot ++ abiParams (S i) rest)
 
 -- Each block starts at the first unprocessed index. Checking remaining
 -- length before the step avoids both overflow and a padded memory access.
@@ -82,10 +79,6 @@ interval : String -> String -> String -> Nat -> (String -> String -> Nat -> List
 interval tag lo hi 1 body = strip tag lo hi 1 body
 interval tag lo hi width body =
   strip tag lo hi width body ++ strip (tag ++ ".tail") ("%" ++ tag) hi 1 body
-
-rowTiles : String -> AffineBound -> Nat -> (String -> String -> Nat -> List String) -> List String
-rowTiles _ (BoundNat 0) _ _ = []
-rowTiles tag _ width body = interval tag "%begin" "%end" width body
 
 -- Static column domains omit unreachable blocks and empty cleanup loops.
 tiles : String -> AffineBound -> Nat -> (String -> String -> Nat -> List String) -> List String
@@ -162,11 +155,11 @@ readOperand src lanes name slot row pitch col =
       [ "  " ++ name ++ ".rounded = fptrunc " ++ f32 ++ " " ++ name ++ ".wide to " ++ half
       , "  " ++ name ++ " = fpext " ++ half ++ " " ++ name ++ ".rounded to " ++ f32 ]
 
-writeResult : CpuResult -> Nat -> RowPartition -> String -> String -> List String
-writeResult result lanes part row col =
+writeResult : CpuDot hw -> Nat -> RowPartition -> String -> String -> List String
+writeResult op lanes part row col =
   let f32 = vector lanes "float"
-      addr = \ty => address ty row part.output row (bound part.pitch) col
-  in case result of
+      addr = \ty => address ty row op.desc.outBufSlot row (bound part.pitch) col
+  in case op.result of
     WriteF32 => addr "float" ++ [store row f32 (row ++ ".acc")]
     Narrow fmt =>
       let ty = shortTy fmt
@@ -175,8 +168,8 @@ writeResult result lanes part row col =
       [ "  " ++ row ++ ".result = fptrunc " ++ f32 ++ " " ++ row ++ ".acc to " ++ dst
       , store row dst (row ++ ".result") ]
 
-block : CpuDot hw -> String -> Nat -> String -> String -> Nat -> List String
-block op i height tag j lanes =
+block : RowPartition -> CpuDot hw -> String -> Nat -> String -> String -> Nat -> List String
+block part op i height tag j lanes =
   let v = "%" ++ tag
       k = v ++ ".k"
       b = v ++ ".rhs"
@@ -199,15 +192,15 @@ block op i height tag j lanes =
             x = case lanes of 1 => a; _ => a ++ ".vec" in
         readOperand op.input 1 a op.desc.lhs.bufSlot r (bound op.lhsPitch) k ++ splat ++
         ["  " ++ r ++ ".acc.term = fmul " ++ ty ++ " " ++ x ++ ", " ++ b]
-      write = \r => writeResult op.result lanes op.partition r j
+      write = \r => writeResult op lanes part r j
   in origins ++ reduce (tag ++ ".k") (bound op.inner) ty seed (map (++ ".acc") rows)
        (rhs ++ concatMap term rows) ++ concatMap write rows
 
-dot : CpuDot hw -> List String
-dot op =
+dot : RowPartition -> CpuDot hw -> List String
+dot part op =
   let s = op.decision.sched in
-  rowTiles "m" op.partition.rows s.tileM $ \tag, i, h =>
-    tiles (tag ++ ".n") op.partition.cols s.tileN (block op i h)
+  interval "m" "%begin" "%end" s.tileM $ \tag, i, h =>
+    tiles (tag ++ ".n") part.cols s.tileN (block part op i h)
 
 -- The literal's exact 64-bit payload survives the same explicit narrowing
 -- on the host and in the UOp expression, including signed zero.
@@ -252,14 +245,14 @@ rowFold (SegmentedRows offsets indices weights samples) =
      ["  %successor = add i64 %row, 1"] ++ fetch "i64" "%hi" offsets "%successor" ++
      ["  %count = sub i64 %hi, %lo"] ++ reduce "col" "%count" "float" "%seed" ["%sum"] term
 
-arrayBody : ArrayKernel -> List String
-arrayBody op =
-  let rows = \body => rowTiles "row" op.rows 1 $ \_, _, _ => body
-  in case op.action of
+arrayBody : RowPartition -> ArrayAction -> List String
+arrayBody part action =
+  let rows = \body => interval "row" "%begin" "%end" 1 $ \_, _, _ => body
+  in case action of
     ScaleMap view bits dst =>
-      literal "%factor" bits :: rows (rowOrigin view ++ tiles "col" view.cols 1 (\_, _, _ =>
+      literal "%factor" bits :: rows (rowOrigin view ++ tiles "col" part.cols 1 (\_, _, _ =>
         readColumn view "%item" ++ ["  %scaled = fmul float %item, %factor"] ++
-        address "float" "%out" dst "%row" (bound view.cols) "%col" ++ [store "%out" "float" "%scaled"]))
+        address "float" "%out" dst "%row" (bound part.pitch) "%col" ++ [store "%out" "float" "%scaled"]))
     SumRows source seed _ result =>
       literal "%seed" seed :: rows (rowFold source ++ sumOutput result)
 
@@ -271,9 +264,16 @@ emitCpuContraction hw verified = do
   let fg = verified.graph
   kernel <- planCpuKernel hw verified
   name <- dispatchName fg.fnName
-  ps <- abiParams 0 fg.params
-  let body = case kernel of
-               OrderedDot op => dot op
-               OrderedArray op => arrayBody op
+  -- A worker with no output rows has no views to borrow.
+  let body = case (kernel.partition.rows, kernel.partition.cols) of
+        (BoundNat 0, _) => []
+        (_, BoundNat 0) => []
+        _ => ["  %empty = icmp eq i64 %begin, %end",
+              "  br i1 %empty, label %done, label %work", "work:"] ++
+             abiParams 0 kernel.slots ++
+             (case kernel.work of
+                OrderedDot op => dot kernel.partition op
+                OrderedArray op => arrayBody kernel.partition op) ++
+             ["  br label %done", "done:"]
       entry = "define void " ++ name ++ "(ptr %args, i64 %begin, i64 %end) {"
-  pure (unlines ([entry, "entry:"] ++ ps ++ body ++ ["  ret void", "}"]))
+  pure (unlines ([entry, "entry:"] ++ body ++ ["  ret void", "}"]))

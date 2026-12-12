@@ -18,13 +18,41 @@ import UOp.Types
 
 %default total
 
-||| Row i owns [i * pitch, i * pitch + cols) of this unique output.
-||| A runtime can partition rows without splitting a reduction.
+||| Argument slots are shared across the whole scope. Only the row slices
+||| of output buffers are exclusive to an invocation.
+public export
+data CpuBinding = SharedInput Ty | SharedExtent | ExclusiveRows Ty
+
+bindings : Nat -> List (Ty, OwnershipMode) -> Either String (List CpuBinding)
+bindings _ [] = Right []
+bindings i (p :: ps) = do
+  role <- case p of
+    (TLArray 1 ty, Borrow) => Right (SharedInput ty)
+    (TArray 1 ty, Borrow) => Right (SharedInput ty)
+    (TLArray 1 ty, Unique) => Right (ExclusiveRows ty)
+    (TInt W64 Signed, Borrow) => Right SharedExtent
+    _ => Left ("CPU kernel expects a flat view or signed i64 bound at %arg" ++ show i)
+  pure (role :: !(bindings (S i) ps))
+
+-- Two unrelated symbolic bounds carry no ordering evidence.
+public export
+separateRows : AffineBound -> AffineBound -> Bool
+separateRows (BoundNat width) (BoundNat pitch) = width <= pitch
+separateRows (BoundArg width) (BoundArg pitch) = width == pitch
+separateRows _ _ = False
+
+||| Row i owns [i * pitch, i * pitch + cols) in every exclusive output.
+||| This also covers the two independent destinations of a shared fold.
 public export
 record RowPartition where
   constructor PartitionRows
-  output : Nat
   rows, cols, pitch : AffineBound
+  0 disjoint : separateRows cols pitch = True
+
+rowPartition : AffineBound -> AffineBound -> AffineBound -> Either String RowPartition
+rowPartition m n pitch = case decideBool (separateRows n pitch) of
+  IsTrue prf => Right (PartitionRows m n pitch prf)
+  IsFalse _ => Left "CPU output pitch must provably span a complete row"
 
 ||| Operand and result conversions bracket a strict F32 product and sum.
 ||| Narrowing a BF16 value through half has observable overflow and rounding.
@@ -45,23 +73,33 @@ record CpuDot (0 hw : HwProfile) where
   input : CpuInput
   result : CpuResult
   seedBits : Bits32
-  partition : RowPartition
   inner, lhsPitch, rhsPitch : AffineBound
 
 public export
-data CpuKernel : (0 hw : HwProfile) -> Type where
-  OrderedDot : CpuDot hw -> CpuKernel hw
-  OrderedArray : ArrayKernel -> CpuKernel hw
+data RowWork : (0 hw : HwProfile) -> Type where
+  OrderedDot : CpuDot hw -> RowWork hw
+  OrderedArray : ArrayAction -> RowWork hw
+
+||| Bindings name caller-owned storage. The caller must keep borrowed inputs
+||| and extents immutable until join, prove all actual byte spans, and supply
+||| mutually disjoint outputs separate from every input and the argument table.
+||| Only the outer row range is split. Each worker owns complete reductions.
+public export
+record CpuKernel (0 hw : HwProfile) where
+  constructor ScopedRows
+  slots : List CpuBinding
+  partition : RowPartition
+  work : RowWork hw
 
 -- The caller's unique buffer is the physical disjointness guarantee.
 -- No non-aliasing promise is needed between the borrowed arguments.
-checkViews : FnGraph -> ContractionDesc -> Either String ()
-checkViews fg d = do
-  let Just (TLArray 1 _, Unique) = nthList d.outBufSlot fg.params
+checkViews : List CpuBinding -> ContractionDesc -> Either String ()
+checkViews slots d = do
+  let Just (ExclusiveRows _) = nthList d.outBufSlot slots
         | _ => Left "CPU output requires a unique buffer disjoint from borrowed inputs"
-  let mode = \op => map snd (nthList op.bufSlot fg.params)
+  let mode = \op => nthList op.bufSlot slots
   case (mode d.lhs, mode d.rhs) of
-    (Just Borrow, Just Borrow) => Right ()
+    (Just (SharedInput _), Just (SharedInput _)) => Right ()
     _ => Left "CPU input views require borrowed storage"
 
 -- LLVM addresses these views with signed i64 byte offsets. Compute the
@@ -74,15 +112,13 @@ checkSpan name ty (BoundNat (S i)) (BoundNat (S j)) (BoundNat pitch) step offset
   else Left ("CPU " ++ name ++ " byte span exceeds signed i64 addressing")
 checkSpan _ _ _ _ _ _ _ = Right ()
 
-checkArray : ArrayKernel -> Either String ()
-checkArray op =
+arrayPartition : ArrayKernel -> Either String RowPartition
+arrayPartition op =
   let read = \v => checkSpan "input" TF32 op.rows v.cols (BoundNat v.rowStride) v.colStride v.offset
-      write = \n => checkSpan "output" TF32 op.rows n n 1 0
+      write = \n => checkSpan "output" TF32 op.rows n n 1 0 *> rowPartition op.rows n n
   in case op.action of
     ScaleMap v _ _ => read v *> write v.cols
     SumRows src _ _ _ => do
-      -- Every result includes the seed, even if the source has no entries.
-      write (BoundNat 1)
       case src of
         ReadRows v => read v
         -- Row i reads offsets[i] and offsets[i+1]. The entry and sample
@@ -90,16 +126,8 @@ checkArray op =
         SegmentedRows {} =>
           checkSpan "segment offsets" (TInt W64 Signed) op.rows (BoundNat 2) (BoundNat 1) 1 0
 
--- A symbolic pitch must be the same value as the row width. Two unrelated
--- parameters carry no ordering evidence even if their cost hints agree.
-rowPartition : Nat -> AffineBound -> AffineBound -> AffineBound -> Either String RowPartition
-rowPartition out m n stride =
-  let separate = case (n, stride) of
-                   (BoundNat width, BoundNat pitch) => width <= pitch
-                   (BoundArg width, BoundArg pitch) => width == pitch
-                   _ => False
-  in if separate then Right (PartitionRows out m n stride)
-     else Left "CPU output pitch must provably span a complete row"
+      -- Every result includes the seed, even if the source has no entries.
+      write (BoundNat 1)
 
 resolve : FnGraph -> UOpId -> Either String AffineBound
 resolve fg id = case affineBound fg id of
@@ -125,8 +153,8 @@ conversions vc = do
     _ => Left "CPU register tiles require an F32 result or a final narrowing to F16 or BF16"
   Right (src, dst)
 
-planDot : (hw : HwProfile) -> FnGraph -> VerifiedContraction -> Bits32 -> Either String (CpuKernel hw)
-planDot hw fg vc seed = do
+planDot : (hw : HwProfile) -> FnGraph -> List CpuBinding -> VerifiedContraction -> Bits32 -> Either String (CpuKernel hw)
+planDot hw fg slots vc seed = do
   let d = vc.desc
   let FormDenseSingle = vc.form
         | _ => Left "CPU register tiles require a single ordered product with no epilogue"
@@ -135,14 +163,14 @@ planDot hw fg vc seed = do
   let Nothing = d.rowOffSlot
         | _ => Left "CPU row partitions take subviews with a common origin"
   (src, dst) <- conversions vc
-  checkViews fg d
+  checkViews slots d
   m <- resolve fg vc.mExtent
   n <- resolve fg vc.nExtent
   k <- resolve fg vc.kExtent
   a <- resolve fg vc.lhsStride
   b <- resolve fg stride
   c <- resolve fg vc.outStride
-  part <- rowPartition d.outBufSlot m n c
+  part <- rowPartition m n c
   checkSpan "output" d.outTy m n c 1 0
   -- A zero free axis suppresses both inputs. A zero K only suppresses
   -- the reads, so the output span above still covers every seed store.
@@ -154,7 +182,7 @@ planDot hw fg vc seed = do
     _ => Right ()
   let Right win = selectVerifiedContractionSchedule hw d
         | Left err => Left (show err)
-  Right (OrderedDot (MkCpuDot d win src dst seed part k a b))
+  Right (ScopedRows slots part (OrderedDot (MkCpuDot d win src dst seed k a b)))
 
 ||| An affine read and a dense contraction have different region trees.
 ||| Each parser checks the entire tree, including the exact statement spines.
@@ -165,11 +193,12 @@ planCpuKernel hw kernel = do
   if hw.target.backend /= BackendLLVM
     then Left "CPU kernel generation requires an LLVM CPU profile"
     else Right ()
+  slots <- bindings 0 fg.params
   case fg.regions of
     [_, _, _] => do
       let Right op = parseArrayKernel kernel | Left err => Left (show err)
-      checkArray op
-      Right (OrderedArray op)
+      part <- arrayPartition op
+      Right (ScopedRows slots part (OrderedArray op.action))
     _ => do
       let Right (vc, seed) = parseSeededContraction fg | Left err => Left (show err)
-      planDot hw fg vc seed
+      planDot hw fg slots vc seed
