@@ -1,13 +1,17 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Pure-Idris `%default total` plain-text StableHLO MLIR emitter targeting
-||| Google TPU v7 (Ironwood+) via `libtpu.so` / PJRT with zero MLIR C++
-||| dependencies.
+||| Google TPU via `libtpu.so` / PJRT with zero MLIR C++ dependencies.
 |||
-||| Emits `module @...`, `func.func`, `stablehlo.dot_general`, `stablehlo.reduce`,
-||| 3D-torus ICI collectives (`stablehlo.all_reduce`, `stablehlo.all_to_all`,
-||| `stablehlo.collective_permute`), and Mosaic kernel dispatch via
-||| `stablehlo.custom_call @tpu_custom_call`.
+||| Emits whole-program `module @...` containing one or more `func.func`
+||| definitions, `stablehlo.dot_general` (with batching dims, zero-copy
+||| transposed RHS contracting dims, and type-safe precision/algorithm policy),
+||| `stablehlo.gather`, `stablehlo.broadcast_in_dim`, `stablehlo.convert`,
+||| `stablehlo.reshape`, `stablehlo.transpose`, `stablehlo.slice`,
+||| `stablehlo.reduce`, 3D-torus ICI collectives (`stablehlo.all_reduce`,
+||| `stablehlo.all_to_all`, `stablehlo.collective_permute`), Mosaic dispatch
+||| (`stablehlo.custom_call @tpu_custom_call`), and an explicit `TpuBindingPlan`
+||| carrying format `"stablehlo-text-v1"` (`"mlir"`) and rung `"emitted"`.
 module UOp.Emit.TPU.StableHLO
 
 import Data.Bits
@@ -18,7 +22,7 @@ import Data.SortedMap as SM
 import Data.String
 import UOp.Arena
 import UOp.Bits
-import UOp.Emit.TPU.Types
+import public UOp.Emit.TPU.Types
 import UOp.ExtSym
 import UOp.Op
 import UOp.Proof.TpuV7
@@ -55,16 +59,32 @@ shloUnaryOpName ShloRsqrt = "stablehlo.rsqrt"
 shloUnaryOpName ShloNeg   = "stablehlo.negate"
 
 public export
-data ShloBinOp = ShloAdd | ShloSub | ShloMul | ShloDiv | ShloMax | ShloMin
+data ShloBinOp
+  = ShloAdd
+  | ShloSub
+  | ShloMul
+  | ShloDiv
+  | ShloMax
+  | ShloMin
+  | ShloAnd
+  | ShloOr
+  | ShloXor
+  | ShloShiftRightLogical
+  | ShloShiftLeft
 
 public export
 shloBinOpName : ShloBinOp -> String
-shloBinOpName ShloAdd = "stablehlo.add"
-shloBinOpName ShloSub = "stablehlo.subtract"
-shloBinOpName ShloMul = "stablehlo.multiply"
-shloBinOpName ShloDiv = "stablehlo.divide"
-shloBinOpName ShloMax = "stablehlo.maximum"
-shloBinOpName ShloMin = "stablehlo.minimum"
+shloBinOpName ShloAdd               = "stablehlo.add"
+shloBinOpName ShloSub               = "stablehlo.subtract"
+shloBinOpName ShloMul               = "stablehlo.multiply"
+shloBinOpName ShloDiv               = "stablehlo.divide"
+shloBinOpName ShloMax               = "stablehlo.maximum"
+shloBinOpName ShloMin               = "stablehlo.minimum"
+shloBinOpName ShloAnd               = "stablehlo.and"
+shloBinOpName ShloOr                = "stablehlo.or"
+shloBinOpName ShloXor               = "stablehlo.xor"
+shloBinOpName ShloShiftRightLogical = "stablehlo.shift_right_logical"
+shloBinOpName ShloShiftLeft         = "stablehlo.shift_left"
 
 public export
 data ShloReduceKind = ShloRedAdd | ShloRedMax | ShloRedMin | ShloRedMul
@@ -75,6 +95,59 @@ shloReduceOpName ShloRedAdd = "stablehlo.add"
 shloReduceOpName ShloRedMax = "stablehlo.maximum"
 shloReduceOpName ShloRedMin = "stablehlo.minimum"
 shloReduceOpName ShloRedMul = "stablehlo.multiply"
+
+||| Closed StableHLO `dot_general` precision / algorithm policy.
+||| Makes the illegal StableHLO C26 combination (explicit `dot_algorithm` paired
+||| with non-`DEFAULT` `precision_config`) unrepresentable by type.
+public export
+data ShloDotPrecision
+  = DotPrecDefault
+  | DotPrecHigh
+  | DotPrecHighest
+  | DotPrecAlgorithm TpuDType TpuDType TpuDType Bool
+
+public export
+Eq ShloDotPrecision where
+  DotPrecDefault                  == DotPrecDefault                  = True
+  DotPrecHigh                     == DotPrecHigh                     = True
+  DotPrecHighest                  == DotPrecHighest                  = True
+  DotPrecAlgorithm l1 r1 a1 imp1  == DotPrecAlgorithm l2 r2 a2 imp2  =
+    l1 == l2 && r1 == r2 && a1 == a2 && imp1 == imp2
+  _                               == _                               = False
+
+||| Select the StableHLO precision policy matching the declared arithmetic
+||| contract and operand/accumulator dtypes:
+||| - `f32 x f32 -> f32` uses `[HIGHEST, HIGHEST]` so TPU MXU never silently
+|||   downcasts IEEE-754 f32 inputs to bf16.
+||| - `bf16 x bf16 -> f32` pins exact `bf16 -> f32` accumulation with
+|||   `allow_imprecise_accumulation = false` and `[DEFAULT, DEFAULT]`.
+||| - Native `bf16 -> bf16`, `f8 -> f32`, and exact `i32` use `[DEFAULT, DEFAULT]`.
+public export
+defaultDotPrecision : TpuArithContract -> TpuDType -> TpuDType -> TpuDType -> ShloDotPrecision
+defaultDotPrecision ArithExactInt _       _       _      = DotPrecDefault
+defaultDotPrecision _             TpuF32  TpuF32  TpuF32 = DotPrecHighest
+defaultDotPrecision _             TpuBF16 TpuBF16 TpuF32 = DotPrecAlgorithm TpuBF16 TpuBF16 TpuF32 False
+defaultDotPrecision _             _       _       _      = DotPrecDefault
+
+||| Structured `stablehlo.gather` dimension numbers and slice sizes.
+public export
+record ShloGatherDims where
+  constructor MkShloGatherDims
+  offsetDims         : List Nat
+  collapsedSliceDims : List Nat
+  startIndexMap      : List Nat
+  indexVectorDim     : Nat
+  sliceSizes         : List Nat
+  indicesAreSorted   : Bool
+
+public export
+Eq ShloGatherDims where
+  a == b = a.offsetDims == b.offsetDims
+        && a.collapsedSliceDims == b.collapsedSliceDims
+        && a.startIndexMap == b.startIndexMap
+        && a.indexVectorDim == b.indexVectorDim
+        && a.sliceSizes == b.sliceSizes
+        && a.indicesAreSorted == b.indicesAreSorted
 
 -- Single source of truth for float identity bit patterns and exact MLIR dense
 -- constant literals (respecting target bit widths and finite-only f8E4M3FN).
@@ -101,12 +174,16 @@ shloReduceInitLit : ShloReduceKind -> TpuDType -> String
 shloReduceInitLit ShloRedAdd dt          = tpuDTypeZeroLit dt
 shloReduceInitLit ShloRedMul dt          = if tpuDTypeIsFloat dt then "1.000000e+00" else "1"
 shloReduceInitLit ShloRedMax TpuS32      = "-2147483648"
+shloReduceInitLit ShloRedMax TpuS64      = "-9223372036854775808"
+shloReduceInitLit ShloRedMax TpuU32      = "0"
 shloReduceInitLit ShloRedMax TpuI4Packed = "-8"
 shloReduceInitLit ShloRedMax TpuF32      = "0xFF800000"
 shloReduceInitLit ShloRedMax TpuBF16     = "0xFF80"
 shloReduceInitLit ShloRedMax TpuF8E5M2   = "0xFC"
 shloReduceInitLit ShloRedMax TpuF8E4M3FN = "-4.480000e+02"
 shloReduceInitLit ShloRedMin TpuS32      = "2147483647"
+shloReduceInitLit ShloRedMin TpuS64      = "9223372036854775807"
+shloReduceInitLit ShloRedMin TpuU32      = "4294967295"
 shloReduceInitLit ShloRedMin TpuI4Packed = "7"
 shloReduceInitLit ShloRedMin TpuF32      = "0x7F800000"
 shloReduceInitLit ShloRedMin TpuBF16     = "0x7F80"
@@ -118,8 +195,9 @@ data ShloInst : Type where
   ShloConst             : (res : String) -> (ty : ShloTensorTy) -> (lit : String) -> ShloInst
   ShloDotGeneral        : (res : String) -> (lhs : String) -> (lhsTy : ShloTensorTy) ->
                           (rhs : String) -> (rhsTy : ShloTensorTy) -> (outTy : ShloTensorTy) ->
-                          (lhsContract : Nat) -> (rhsContract : Nat) ->
-                          (batchDims : List Nat) -> ShloInst
+                          (lhsContract : List Nat) -> (rhsContract : List Nat) ->
+                          (lhsBatch : List Nat) -> (rhsBatch : List Nat) ->
+                          (prec : ShloDotPrecision) -> ShloInst
   ShloUnary             : (res : String) -> (op : ShloUnaryOp) -> (src : String) ->
                           (ty : ShloTensorTy) -> ShloInst
   ShloBinary            : (res : String) -> (op : ShloBinOp) -> (lhs : String) ->
@@ -128,9 +206,22 @@ data ShloInst : Type where
                           (dstTy : ShloTensorTy) -> ShloInst
   ShloBroadcastInDim    : (res : String) -> (src : String) -> (srcTy : ShloTensorTy) ->
                           (dstTy : ShloTensorTy) -> (dims : List Nat) -> ShloInst
+  ShloReshape           : (res : String) -> (src : String) -> (srcTy : ShloTensorTy) ->
+                          (dstTy : ShloTensorTy) -> ShloInst
+  ShloTranspose         : (res : String) -> (src : String) -> (srcTy : ShloTensorTy) ->
+                          (dstTy : ShloTensorTy) -> (perm : List Nat) -> ShloInst
+  ShloSlice             : (res : String) -> (src : String) -> (srcTy : ShloTensorTy) ->
+                          (dstTy : ShloTensorTy) -> (starts : List Nat) ->
+                          (limits : List Nat) -> (strides : List Nat) -> ShloInst
+  ShloGather            : (res : String) -> (operand : String) -> (operandTy : ShloTensorTy) ->
+                          (indices : String) -> (indicesTy : ShloTensorTy) ->
+                          (outTy : ShloTensorTy) -> (dims : ShloGatherDims) -> ShloInst
   ShloReduce            : (res : String) -> (kind : ShloReduceKind) -> (src : String) ->
                           (srcTy : ShloTensorTy) -> (initVal : String) -> (initTy : ShloTensorTy) ->
                           (dims : List Nat) -> (outTy : ShloTensorTy) -> ShloInst
+  ShloCall              : (res : List String) -> (callee : String) ->
+                          (args : List (String, ShloTensorTy)) ->
+                          (retTys : List ShloTensorTy) -> ShloInst
   ShloAllReduce         : (res : String) -> (op : IciReduceOp) -> (src : String) ->
                           (ty : ShloTensorTy) -> (replicaGroups : List (List Nat)) ->
                           (channelId : Nat) -> ShloInst
@@ -144,15 +235,31 @@ data ShloInst : Type where
                           (args : List (String, ShloTensorTy)) -> (outTy : ShloTensorTy) ->
                           (backendConfig : String) -> ShloInst
 
+||| Function inside a StableHLO module, supporting single- or multi-result returns
+||| (e.g. caller outputs paired with updated mutable state).
 public export
 record ShloFunc where
   constructor MkShloFunc
   funcName : String
   params   : List (String, ShloTensorTy)
-  retTy    : ShloTensorTy
+  results  : List (String, ShloTensorTy)
   body     : List ShloInst
-  retVal   : String
   isPublic : Bool
+
+||| Convenience constructor for single-result `ShloFunc`.
+public export
+mkSingleResultFunc : String -> List (String, ShloTensorTy) -> ShloTensorTy ->
+                     List ShloInst -> String -> Bool -> ShloFunc
+mkSingleResultFunc nm ps rTy bd rVal pub =
+  MkShloFunc nm ps [(rVal, rTy)] bd pub
+
+||| Optional target-generation metadata attached to a StableHLO module.
+||| Portable modules (`TargetGenericTpu`) never bake one generation's MXU size
+||| into module attributes; `TpuKernel`-derived modules retain `TargetIronwoodV7`.
+public export
+data ShloModuleTarget
+  = TargetGenericTpu
+  | TargetIronwoodV7 TpuV7Profile
 
 public export
 record ShloModule where
@@ -160,12 +267,17 @@ record ShloModule where
   modName       : String
   numPartitions : Nat
   numReplicas   : Nat
+  target        : ShloModuleTarget
   funcs         : List ShloFunc
 
 -- 2. Plain-Text StableHLO MLIR Serializer
 
 formatNatList : List Nat -> String
 formatNatList xs = "[" ++ joinWith ", " (map show xs) ++ "]"
+
+formatI64Array : List Nat -> String
+formatI64Array [] = "array<i64>"
+formatI64Array xs = "array<i64: " ++ joinWith ", " (map show xs) ++ ">"
 
 escapeMlirString : String -> String
 escapeMlirString s = pack (concatMap esc (unpack s))
@@ -185,36 +297,41 @@ formatMlirSymbol s =
              []        => False
   in if ok then "@" ++ s else "@\"" ++ escapeMlirString s ++ "\""
 
--- An explicit dot_algorithm requires DEFAULT precision_config and pins exact
--- operand/accumulator precision so TPU MXU does not silently downcast f32.
-dotAlgorithmAttr : TpuDType -> TpuDType -> TpuDType -> String
-dotAlgorithmAttr TpuF32 TpuF32 TpuF32 =
-  ", algorithm = #stablehlo.dot_algorithm<lhs_precision_type = f32, rhs_precision_type = f32, "
-  ++ "accumulation_type = f32, lhs_component_count = 1, rhs_component_count = 1, "
-  ++ "num_primitive_operations = 1, allow_imprecise_accumulation = false>"
-dotAlgorithmAttr TpuBF16 TpuBF16 TpuF32 =
-  ", algorithm = #stablehlo.dot_algorithm<lhs_precision_type = bf16, rhs_precision_type = bf16, "
-  ++ "accumulation_type = f32, lhs_component_count = 1, rhs_component_count = 1, "
-  ++ "num_primitive_operations = 1, allow_imprecise_accumulation = false>"
-dotAlgorithmAttr _ _ _ = ""
+formatDotPrecisionAttrs : ShloDotPrecision -> String
+formatDotPrecisionAttrs DotPrecDefault =
+  ", precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]"
+formatDotPrecisionAttrs DotPrecHigh =
+  ", precision_config = [#stablehlo<precision HIGH>, #stablehlo<precision HIGH>]"
+formatDotPrecisionAttrs DotPrecHighest =
+  ", precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]"
+formatDotPrecisionAttrs (DotPrecAlgorithm lP rP aP allowImp) =
+  ", precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]"
+  ++ ", algorithm = #stablehlo.dot_algorithm<lhs_precision_type = " ++ tpuDTypeName lP
+  ++ ", rhs_precision_type = " ++ tpuDTypeName rP
+  ++ ", accumulation_type = " ++ tpuDTypeName aP
+  ++ ", lhs_component_count = 1, rhs_component_count = 1, num_primitive_operations = 1"
+  ++ ", allow_imprecise_accumulation = " ++ (if allowImp then "true" else "false") ++ ">"
 
 channelHandleAttr : Nat -> String
 channelHandleAttr Z  = ""
 channelHandleAttr ch = ", channel_handle = #stablehlo.channel_handle<handle = " ++ show ch ++ ", type = 1>"
 
+formatResultSig : List ShloTensorTy -> String
+formatResultSig []  = "()"
+formatResultSig [t] = formatShloTy t
+formatResultSig ts  = "(" ++ joinWith ", " (map formatShloTy ts) ++ ")"
+
 emitShloInst : Nat -> ShloInst -> MlirBuilder -> MlirBuilder
 emitShloInst ind (ShloConst res ty lit) b =
   emitMlirLine ind (res ++ " = stablehlo.constant dense<" ++ lit ++ "> : " ++ formatShloTy ty) b
-emitShloInst ind (ShloDotGeneral res lhs lhsTy rhs rhsTy outTy lCon rCon bDims) b =
-  let batch = formatNatList bDims
-      line  = res ++ " = \"stablehlo.dot_general\"(" ++ lhs ++ ", " ++ rhs ++ ") {"
-           ++ "dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = " ++ batch
-           ++ ", rhs_batching_dimensions = " ++ batch
-           ++ ", lhs_contracting_dimensions = [" ++ show lCon ++ "]"
-           ++ ", rhs_contracting_dimensions = [" ++ show rCon ++ "]>"
-           ++ ", precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]"
-           ++ dotAlgorithmAttr lhsTy.dtype rhsTy.dtype outTy.dtype
-           ++ "} : (" ++ formatShloTy lhsTy ++ ", " ++ formatShloTy rhsTy ++ ") -> " ++ formatShloTy outTy
+emitShloInst ind (ShloDotGeneral res lhs lhsTy rhs rhsTy outTy lCon rCon lBatch rBatch prec) b =
+  let line = res ++ " = \"stablehlo.dot_general\"(" ++ lhs ++ ", " ++ rhs ++ ") {"
+          ++ "dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = " ++ formatNatList lBatch
+          ++ ", rhs_batching_dimensions = " ++ formatNatList rBatch
+          ++ ", lhs_contracting_dimensions = " ++ formatNatList lCon
+          ++ ", rhs_contracting_dimensions = " ++ formatNatList rCon ++ ">"
+          ++ formatDotPrecisionAttrs prec
+          ++ "} : (" ++ formatShloTy lhsTy ++ ", " ++ formatShloTy rhsTy ++ ") -> " ++ formatShloTy outTy
   in emitMlirLine ind line b
 emitShloInst ind (ShloUnary res op src ty) b =
   emitMlirLine ind (res ++ " = " ++ shloUnaryOpName op ++ " " ++ src ++ " : " ++ formatShloTy ty) b
@@ -225,6 +342,27 @@ emitShloInst ind (ShloConvert res src srcTy dstTy) b =
 emitShloInst ind (ShloBroadcastInDim res src srcTy dstTy dims) b =
   emitMlirLine ind (res ++ " = stablehlo.broadcast_in_dim " ++ src ++ ", dims = " ++ formatNatList dims
                     ++ " : (" ++ formatShloTy srcTy ++ ") -> " ++ formatShloTy dstTy) b
+emitShloInst ind (ShloReshape res src srcTy dstTy) b =
+  emitMlirLine ind (res ++ " = stablehlo.reshape " ++ src ++ " : (" ++ formatShloTy srcTy ++ ") -> " ++ formatShloTy dstTy) b
+emitShloInst ind (ShloTranspose res src srcTy dstTy perm) b =
+  emitMlirLine ind (res ++ " = stablehlo.transpose " ++ src ++ ", dims = " ++ formatNatList perm
+                    ++ " : (" ++ formatShloTy srcTy ++ ") -> " ++ formatShloTy dstTy) b
+emitShloInst ind (ShloSlice res src srcTy dstTy starts limits strides) b =
+  emitMlirLine ind (res ++ " = \"stablehlo.slice\"(" ++ src ++ ") {"
+                    ++ "start_indices = " ++ formatI64Array starts
+                    ++ ", limit_indices = " ++ formatI64Array limits
+                    ++ ", strides = " ++ formatI64Array strides
+                    ++ "} : (" ++ formatShloTy srcTy ++ ") -> " ++ formatShloTy dstTy) b
+emitShloInst ind (ShloGather res opnd opndTy idx idxTy outTy d) b =
+  emitMlirLine ind (res ++ " = \"stablehlo.gather\"(" ++ opnd ++ ", " ++ idx ++ ") {"
+                    ++ "dimension_numbers = #stablehlo.gather<"
+                    ++ "offset_dims = " ++ formatNatList d.offsetDims
+                    ++ ", collapsed_slice_dims = " ++ formatNatList d.collapsedSliceDims
+                    ++ ", start_index_map = " ++ formatNatList d.startIndexMap
+                    ++ ", index_vector_dim = " ++ show d.indexVectorDim ++ ">"
+                    ++ ", indices_are_sorted = " ++ (if d.indicesAreSorted then "true" else "false")
+                    ++ ", slice_sizes = " ++ formatI64Array d.sliceSizes
+                    ++ "} : (" ++ formatShloTy opndTy ++ ", " ++ formatShloTy idxTy ++ ") -> " ++ formatShloTy outTy) b
 emitShloInst ind (ShloReduce res kind src srcTy initVal initTy dims outTy) b =
   let scalarTy = formatShloTy initTy
       b1 = emitMlirLine ind (res ++ " = stablehlo.reduce(" ++ src ++ " init: " ++ initVal ++ ") across dimensions = "
@@ -233,6 +371,14 @@ emitShloInst ind (ShloReduce res kind src srcTy initVal initTy dims outTy) b =
       b3 = emitMlirLine (S ind) ("%acc = " ++ shloReduceOpName kind ++ " %lhs, %rhs : " ++ scalarTy) b2
       b4 = emitMlirLine (S ind) ("stablehlo.return %acc : " ++ scalarTy) b3
   in emitMlirLine ind "}" b4
+emitShloInst ind (ShloCall res callee args retTys) b =
+  let argNames = joinWith ", " (map Builtin.fst args)
+      argTys   = joinWith ", " (map (\(_, t) => formatShloTy t) args)
+      lhsPfx   = case res of
+                   [] => ""
+                   rs => joinWith ", " rs ++ " = "
+  in emitMlirLine ind (lhsPfx ++ "func.call " ++ formatMlirSymbol callee ++ "(" ++ argNames ++ ") : ("
+                       ++ argTys ++ ") -> " ++ formatResultSig retTys) b
 emitShloInst ind (ShloAllReduce res op src ty groups chId) b =
   -- StableHLO C4/C5 requires channel_id > 0 whenever use_global_device_ids is set.
   let scalarTy = formatTensorTy [] ty.dtype
@@ -268,31 +414,44 @@ emitShloInst ind (ShloTpuCustomCall res kName args outTy bcfg) b =
 
 emitShloFunc : Nat -> ShloFunc -> MlirBuilder -> MlirBuilder
 emitShloFunc ind fn b =
-  let vis  = if fn.isPublic then "public " else "private "
-      pStr = joinWith ", " (map (\(nm, t) => nm ++ ": " ++ formatShloTy t) fn.params)
-      b1   = emitMlirLine ind ("func.func " ++ vis ++ formatMlirSymbol fn.funcName ++ "(" ++ pStr ++ ") -> " ++ formatShloTy fn.retTy ++ " {") b
-      b2   = foldl (\acc, inst => emitShloInst (S ind) inst acc) b1 fn.body
-      b3   = emitMlirLine (S ind) ("return " ++ fn.retVal ++ " : " ++ formatShloTy fn.retTy) b2
+  let vis     = if fn.isPublic then "public " else "private "
+      pStr    = joinWith ", " (map (\(nm, t) => nm ++ ": " ++ formatShloTy t) fn.params)
+      retSig  = case fn.results of
+                  []         => ""
+                  [(_, t)]   => " -> " ++ formatShloTy t
+                  rs         => " -> (" ++ joinWith ", " (map (\(_, t) => formatShloTy t) rs) ++ ")"
+      retLine = case fn.results of
+                  []         => "return"
+                  [(v, t)]   => "return " ++ v ++ " : " ++ formatShloTy t
+                  rs         => "return " ++ joinWith ", " (map Builtin.fst rs)
+                                ++ " : " ++ joinWith ", " (map (\(_, t) => formatShloTy t) rs)
+      b1      = emitMlirLine ind ("func.func " ++ vis ++ formatMlirSymbol fn.funcName ++ "(" ++ pStr ++ ")" ++ retSig ++ " {") b
+      b2      = foldl (\acc, inst => emitShloInst (S ind) inst acc) b1 fn.body
+      b3      = emitMlirLine (S ind) retLine b2
   in emitMlirLine ind "}" b3
 
-||| Emit a complete PJRT-compatible StableHLO MLIR module string.
+||| Emit a complete PJRT-compatible plain-text StableHLO MLIR module string.
 public export
 emitShloModule : ShloModule -> String
 emitShloModule m =
-  let hdr = "module " ++ formatMlirSymbol m.modName
+  let extraAttrs = case m.target of
+        TargetGenericTpu => ""
+        TargetIronwoodV7 prof =>
+          ", tpu.target = \"" ++ prof.archName ++ "\""
+          ++ ", tpu.tensor_cores = " ++ show prof.tensorCores ++ " : i32"
+          ++ ", tpu.sparse_cores = " ++ show prof.sparseCores ++ " : i32"
+          ++ ", tpu.mxu_dim = " ++ show prof.mxuDim ++ " : i32"
+          ++ ", tpu.mxu_subtile_dim = " ++ show prof.subTileDim ++ " : i32"
+          ++ ", tpu.vreg_shape = [" ++ show prof.sublanes ++ ", " ++ show prof.lanes ++ "]"
+          ++ ", tpu.vmem_per_core_bytes = " ++ show prof.vmemPerCoreBytes ++ " : i64"
+          ++ ", tpu.ici_bw_gbs = " ++ show prof.iciBwGBs ++ " : i32"
+      hdr = "module " ++ formatMlirSymbol m.modName
          ++ " attributes {mhlo.num_partitions = " ++ show m.numPartitions ++ " : i32"
          ++ ", mhlo.num_replicas = " ++ show m.numReplicas ++ " : i32"
-         ++ ", tpu.target = \"" ++ tpuV7Ironwood.archName ++ "\""
-         ++ ", tpu.tensor_cores = " ++ show v7TensorCoresPerChip ++ " : i32"
-         ++ ", tpu.sparse_cores = " ++ show v7SparseCoresPerChip ++ " : i32"
-         ++ ", tpu.mxu_dim = " ++ show v7MxuDim ++ " : i32"
-         ++ ", tpu.mxu_subtile_dim = " ++ show v7SubTileDim ++ " : i32"
-         ++ ", tpu.vreg_shape = [" ++ show v7Sublanes ++ ", " ++ show v7Lanes ++ "]"
-         ++ ", tpu.vmem_per_core_bytes = " ++ show v7VmemPerCoreBytes ++ " : i64"
-         ++ ", tpu.ici_bw_gbs = " ++ show v7IciBwGBs ++ " : i32} {"
+         ++ extraAttrs ++ "} {"
   in finishMlir (emitMlirLine 0 "}" (foldl (\acc, f => emitShloFunc 1 f acc) (emitMlirLine 0 hdr initMlirBuilder) m.funcs))
 
--- 3. Collectives, Epilogues, and `TpuKernel` -> PJRT StableHLO
+-- 3. Collectives, Epilogues, and `TpuKernel` -> PJRT StableHLO + Binding Plan
 
 allToAllShape : List Nat -> Nat -> Nat -> Nat -> Maybe (List Nat)
 allToAllShape shape sDim cDim sCnt = do
@@ -399,37 +558,76 @@ emitEpilogueInsts (TpuEpiRmsNorm epsLit) cur ty =
 public export
 buildTpuKernelShloModule : TpuKernel -> ShloModule
 buildTpuKernelShloModule k =
-  let lhsTy  = MkShloTensorTy [k.mDim, k.kDim] k.inDType
-      rhsTy  = MkShloTensorTy [k.kDim, k.nDim] k.inDType
-      accTy  = MkShloTensorTy [k.mDim, k.nDim] k.accDType
+  let lhsTy    = MkShloTensorTy [k.mDim, k.kDim] k.inDType
+      rhsTy    = MkShloTensorTy [k.kDim, k.nDim] k.inDType
+      accTy    = MkShloTensorTy [k.mDim, k.nDim] k.accDType
       fnParams = [("%arg0", lhsTy), ("%arg1", rhsTy)] ++
                  (case k.epilogue of TpuEpiBiasAdd nm => [(biasArgName nm, accTy)]; _ => [])
-      dotOp  = ShloDotGeneral "%dot_acc" "%arg0" lhsTy "%arg1" rhsTy accTy 1 0 []
+      arith    = if tpuDTypeIsFloat k.inDType || tpuDTypeIsFloat k.accDType
+                   then ArithFpContractReassoc else ArithExactInt
+      dotPrec  = defaultDotPrecision arith k.inDType k.inDType k.accDType
+      dotOp    = ShloDotGeneral "%dot_acc" "%arg0" lhsTy "%arg1" rhsTy accTy [1] [0] [] [] dotPrec
       (epiVar, epiOps) = emitEpilogueInsts k.epilogue "%dot_acc" accTy
       (iciVar, postTy, iciOps) = emitCollectivesTotal epiVar accTy 0 k.iciCollectives
-      outTy  = MkShloTensorTy postTy.shape k.outDType
+      outTy    = MkShloTensorTy postTy.shape k.outDType
       (finVar, cvtOps) =
         if postTy.dtype == k.outDType
           then (iciVar, the (List ShloInst) [])
           else ("%out_cast", [ShloConvert "%out_cast" iciVar postTy outTy])
-      mainFn = MkShloFunc "main" fnParams outTy ([dotOp] ++ epiOps ++ iciOps ++ cvtOps) finVar True
-      bcfg   = "{\"kernel\":\"" ++ escapeMlirString k.kernelName
-            ++ "\",\"arch\":\"tpu7x\",\"layers\":" ++ show (layerCount k.layers)
-            ++ ",\"mxu_dim\":" ++ show v7MxuDim
-            ++ ",\"tile_m\":" ++ show k.tileM ++ ",\"tile_n\":" ++ show k.tileN ++ ",\"tile_k\":" ++ show k.tileK
-            ++ ",\"vmem_peak_bytes\":" ++ show (peakVmemBytes k.vmemPlan.plan) ++ "}"
-      callOp = ShloTpuCustomCall "%mosaic_out" k.kernelName fnParams outTy bcfg
-      dispFn = MkShloFunc (k.kernelName ++ "_mosaic_dispatch") fnParams outTy [callOp] "%mosaic_out" True
-  in MkShloModule k.kernelName (numPartitionsFor k.iciCollectives) 1 [mainFn, dispFn]
+      mainFn   = mkSingleResultFunc "main" fnParams outTy ([dotOp] ++ epiOps ++ iciOps ++ cvtOps) finVar True
+      bcfg     = "{\"kernel\":\"" ++ escapeMlirString k.kernelName
+              ++ "\",\"arch\":\"tpu7x\",\"layers\":" ++ show (layerCount k.layers)
+              ++ ",\"mxu_dim\":" ++ show v7MxuDim
+              ++ ",\"tile_m\":" ++ show k.tileM ++ ",\"tile_n\":" ++ show k.tileN ++ ",\"tile_k\":" ++ show k.tileK
+              ++ ",\"vmem_peak_bytes\":" ++ show (peakVmemBytes k.vmemPlan.plan) ++ "}"
+      callOp   = ShloTpuCustomCall "%mosaic_out" k.kernelName fnParams outTy bcfg
+      dispFn   = mkSingleResultFunc (k.kernelName ++ "_mosaic_dispatch") fnParams outTy [callOp] "%mosaic_out" True
+  in MkShloModule k.kernelName (numPartitionsFor k.iciCollectives) 1 (TargetIronwoodV7 k.profile) [mainFn, dispFn]
 
 public export
 emitTpuKernelStableHlo : TpuKernel -> String
 emitTpuKernelStableHlo = emitShloModule . buildTpuKernelShloModule
 
+mkArgBinding : Nat -> String -> TpuArgRole -> ShloTensorTy -> Maybe Nat -> TpuArgBinding
+mkArgBinding idx nm role ty aliasOf =
+  MkTpuArgBinding idx nm role ty.dtype ty.dtype ty.shape ty.shape aliasOf 128 (mkTpuMxuPaddingNote ty.shape)
+
+||| Build the explicit `TpuBindingPlan` (`RungEmitted`, `"stablehlo-text-v1"` / `"mlir"`)
+||| for a verified `TpuKernel`.
+public export
+buildTpuKernelBindingPlan : TpuKernel -> TpuBindingPlan
+buildTpuKernelBindingPlan k =
+  let m       = buildTpuKernelShloModule k
+      lhsTy   = MkShloTensorTy [k.mDim, k.kDim] k.inDType
+      rhsTy   = MkShloTensorTy [k.kDim, k.nDim] k.inDType
+      accTy   = MkShloTensorTy [k.mDim, k.nDim] k.accDType
+      outTy   = case head' m.funcs >>= (\f => head' f.results) of
+                  Just (_, t) => t
+                  Nothing     => MkShloTensorTy [k.mDim, k.nDim] k.outDType
+      biasB   = case k.epilogue of
+                  TpuEpiBiasAdd nm => [mkArgBinding 2 (biasArgName nm) ReadOnlyWeight accTy Nothing]
+                  _                => []
+      argsB   = [ mkArgBinding 0 "%arg0" CallerInput lhsTy Nothing
+                , mkArgBinding 1 "%arg1" ReadOnlyWeight rhsTy Nothing
+                ] ++ biasB
+      outB    = [mkArgBinding 0 "%out0" CallerOutput outTy Nothing]
+      arith   = if tpuDTypeIsFloat k.inDType || tpuDTypeIsFloat k.accDType
+                  then ArithFpContractReassoc else ArithExactInt
+  in MkTpuBindingPlan
+       k.kernelName "main" FormatStableHloTextV1 (tpuPjrtFormatName FormatStableHloTextV1)
+       RungEmitted arith m.numPartitions m.numReplicas argsB outB defaultTpuMxuPolicyNote
+
+public export
+emitTpuKernelArtifact : TpuKernel -> TpuEmitArtifact
+emitTpuKernelArtifact k = MkTpuEmitArtifact (emitTpuKernelStableHlo k) (buildTpuKernelBindingPlan k)
+
 -- 4. Direct `UOp.Arena.FnGraph` -> StableHLO Lowering (Parse Once at Boundary)
 
--- Exact element-type mapping only: never coerce TF16 -> TpuBF16, TF64 -> TpuF32,
--- or mismatched integer widths/signedness.
+refuse : String -> TpuRefusalRule -> String -> String -> Either TpuEmitErr a
+refuse site rule what guid = Left (ErrUnsupported (MkTpuRefusal what site rule guid))
+
+-- Exact compute element-type mapping only: never coerce TF16 -> TpuBF16,
+-- TF64 -> TpuF32, TPacked4 -> dense words, or mismatched integer widths/signedness.
 tensorDType : Ty -> Maybe TpuDType
 tensorDType (TInt W32 Signed) = Just TpuS32
 tensorDType TF32              = Just TpuF32
@@ -438,64 +636,198 @@ tensorDType TF8E4M3           = Just TpuF8E4M3FN
 tensorDType TF8E5M2           = Just TpuF8E5M2
 tensorDType _                 = Nothing
 
-staticExtent : SM.SortedMap UOpId UOpNode -> String -> Maybe UOpId -> Either TpuEmitErr Nat
-staticExtent nm fnName mUid =
+staticExtentAllowZero : SM.SortedMap UOpId UOpNode -> String -> Maybe UOpId -> Either TpuEmitErr Nat
+staticExtentAllowZero nm fnName mUid =
   case mUid >>= (\u => SM.lookup u nm) of
     Just (MkUOpNode _ _ ty _ [] (InstConst (CBits w s raw))) =>
       let v = interpBits w s raw
-      in if ty == TInt w s && v > 0
+      in if ty == TInt w s && v >= 0
            then Right (cast v)
-           else Left (ErrMalformedGraph ("expected a positive static extent in " ++ fnName))
-    _ => Left (ErrMalformedGraph ("expected a positive static extent in " ++ fnName))
+           else refuse fnName RuleNonStaticShape
+                  "negative or ill-typed static tensor extent"
+                  "supply a non-negative static 64-bit integer extent"
+    _ => refuse fnName RuleNonStaticShape
+           "dynamic or unresolved tensor extent in StableHLO lowering"
+           "specialize extents to static non-negative integer constants before TPU emission"
+
+||| Enforce strict separation between `nfFpContract` (512, FMA contraction only)
+||| and `nfReduceReassoc` (4096, K-reduction reordering) for `stablehlo.dot_general`.
+||| Float `dot_general` on TPU MXU contracts mul+add AND reorders the K reduction,
+||| so BOTH flags are required; exact integer `i32` contractions are associative
+||| by algebra and need neither flag.
+requireDotArith : String -> Bool -> TpuArithContract -> FpContractMode -> Either TpuEmitErr TpuArithContract
+requireDotArith _    False _                      _ = Right ArithExactInt
+requireDotArith site True  ArithExactInt          _ =
+  refuse site RuleStrictFpOrder
+    "integer-only arithmetic contract cannot license floating-point stablehlo.dot_general"
+    "supply ArithFpContractReassoc (both nfFpContract 512 and nfReduceReassoc 4096) for float dot_general"
+requireDotArith site True  ArithFpExactOrder      _ =
+  refuse site RuleStrictFpOrder
+    "strict exact-order floating-point contraction cannot lower to unordered stablehlo.dot_general"
+    "set both nfFpContract (512) and nfReduceReassoc (4096) on OpReduce to authorize MXU FMA contraction and K-reduction reordering"
+requireDotArith site True  ArithFpContractOnly    _ =
+  refuse site RuleContractWithoutReassoc
+    "nfFpContract (512) authorizes FMA contraction only, not K-reduction reordering in stablehlo.dot_general"
+    "also set nfReduceReassoc (4096) on OpReduce to authorize MXU dot_general K-reduction reordering"
+requireDotArith site True  ArithFpReassocOnly     _ =
+  refuse site RuleReassocWithoutContract
+    "nfReduceReassoc (4096) alone forbids multiply-add contraction performed by TPU MXU stablehlo.dot_general"
+    "also set nfFpContract (512) alongside nfReduceReassoc (4096) on OpReduce to authorize MXU dot_general"
+requireDotArith site True  ArithFpContractReassoc fpMode =
+  if fpMode == FpAllowFmaReassoc
+    then Right ArithFpContractReassoc
+    else refuse site RuleStrictFpOrder
+           "contraction fpMode forbids lowering floating-point reduction to unordered stablehlo.dot_general"
+           "ensure OpReduce carries both nfFpContract (512) and nfReduceReassoc (4096)"
+
+||| Enforce strict separation between `nfFpContract` (512) and `nfReduceReassoc`
+||| (4096) for tree-reordered `stablehlo.reduce`. Parallel `stablehlo.reduce` has
+||| no multiply-add contraction and requires `nfReduceReassoc` (4096) on floats;
+||| `nfFpContract` (512) alone NEVER authorizes reduction tree reordering.
+requireReduceArith : String -> Bool -> TpuArithContract -> Either TpuEmitErr TpuArithContract
+requireReduceArith _    False _                      = Right ArithExactInt
+requireReduceArith site True  ArithExactInt          =
+  refuse site RuleStrictFpOrder
+    "integer-only arithmetic contract cannot license floating-point stablehlo.reduce"
+    "supply ArithFpReassocOnly or ArithFpContractReassoc (nfReduceReassoc 4096) for float reduce"
+requireReduceArith _    True  ArithFpReassocOnly     = Right ArithFpReassocOnly
+requireReduceArith _    True  ArithFpContractReassoc = Right ArithFpContractReassoc
+requireReduceArith site True  ArithFpExactOrder      =
+  refuse site RuleStrictFpOrder
+    "strict exact-order floating-point reduction forbids tree-reordered stablehlo.reduce"
+    "set nfReduceReassoc (4096) on OpReduce to authorize associative parallel reduction"
+requireReduceArith site True  ArithFpContractOnly    =
+  refuse site RuleContractWithoutReassoc
+    "nfFpContract (512) authorizes FMA contraction only, not tree-reordered stablehlo.reduce"
+    "set nfReduceReassoc (4096) on OpReduce (nfFpContract alone does not authorize reduction reordering)"
 
 record KernelCore where
   constructor MkKernelCore
-  params : List (String, ShloTensorTy)
-  outTy  : ShloTensorTy
-  outVar : String
-  insts  : List ShloInst
+  params     : List (String, ShloTensorTy)
+  paramRoles : List TpuArgRole
+  outTy      : ShloTensorTy
+  outVar     : String
+  insts      : List ShloInst
+  arith      : TpuArithContract
+
+eqStaticOrId : SM.SortedMap UOpId UOpNode -> UOpId -> UOpId -> Bool
+eqStaticOrId nm a b =
+  a == b || (staticVal a == staticVal b && isJust (staticVal a))
+  where
+    staticVal : UOpId -> Maybe Integer
+    staticVal u = case SM.lookup u nm of
+      Just (MkUOpNode _ _ _ _ [] (InstConst (CBits w Signed raw)))   => Just (interpBits w Signed raw)
+      Just (MkUOpNode _ _ _ _ [] (InstConst (CBits w Unsigned raw))) => Just (interpBits w Unsigned raw)
+      _ => Nothing
 
 lowerDenseDot : FnGraph -> SM.SortedMap UOpId UOpNode -> Either TpuEmitErr KernelCore
 lowerDenseDot fg nm = do
   d <- case extractContractionChecked fg of
-         Left reason => Left (ErrMalformedGraph (show reason))
+         Left reason => refuse fg.fnName RuleMalformedIr (show reason) "provide a well-formed nested contraction graph"
          Right desc  => Right desc
   if d.lhs.addr /= AddrDirect || d.rhs.addr /= AddrDirect
-    then Left (ErrMalformedGraph "indexed contraction operands cannot lower to dense dot_general")
+    then refuse fg.fnName RuleIndexedOperand
+           "indexed contraction operands cannot lower directly to dense stablehlo.dot_general"
+           "emit explicit stablehlo.gather before dot_general or use buildTpuSubgraphArtifact"
     else pure ()
   if isPackedRepr d.lhs.repr || isPackedRepr d.rhs.repr
-    then Left (ErrMalformedGraph "packed or quantized contraction operands cannot lower to dense dot_general")
+    then refuse fg.fnName RulePackedQuantizedInput
+           "packed or quantized contraction operands cannot lower directly to dense stablehlo.dot_general over raw storage words"
+           "emit explicit gather + bit extraction + codebook conversion + group scaling before dot_general"
     else pure ()
   if d.epilogue /= CEpiNone
-    then Left (ErrMalformedGraph "contraction epilogue is not supported in dense dot_general")
+    then refuse fg.fnName RuleUnsupportedEpilogue
+           "contraction epilogue is not supported in direct single-function dot_general lowering"
+           "lower epilogue as explicit post-dot StableHLO ops via buildTpuSubgraphArtifact"
     else pure ()
-  case checkDenseContraction fg d of
-    Left reason => Left (ErrMalformedGraph (show reason))
-    Right ()    => pure ()
+  vc <- case parseContractionGraph fg of
+          Left reason => refuse fg.fnName RuleMalformedIr (show reason) "ensure contraction satisfies region/spine closure"
+          Right ok    => Right ok
+  if vc.desc /= d || vc.form /= FormDenseSingle || isJust d.rowOffSlot
+    then refuse fg.fnName RuleUnsupportedEpilogue
+           "contraction form (GateUp or row-offset shard) is outside single contiguous dot_general"
+           "lower multi-op or sliced contractions via buildTpuSubgraphArtifact"
+    else pure ()
+  case vc.inputRounding of
+    InputExact  => pure ()
+    InputViaF16 =>
+      refuse fg.fnName RuleUnsupportedDType
+        "explicit InputViaF16 operand rounding cannot be silently dropped by exact-input stablehlo.dot_general"
+        "emit explicit f16 conversion ops via buildTpuSubgraphArtifact or use InputExact BF16/F32 inputs"
+  (rhsTrans, rhsLd) <- case vc.rhsStorage of
+    RhsStrided isTrans ld => Right (isTrans, ld)
+    RhsBlockedN bn =>
+      refuse fg.fnName RulePackedQuantizedInput
+        ("tile-blocked RHS storage [N/" ++ show bn ++ ", K, " ++ show bn
+         ++ "] cannot be emitted as flat 2D stablehlo.dot_general")
+        "provide contiguous 2D row-major [K, N] or transposed [N, K] RHS storage, or unpack blocked tiles via buildTpuSubgraphArtifact"
   Just root <- pure (lookupRegion fg.root fg.regions)
-    | Nothing => Left (ErrMalformedGraph ("missing root region in " ++ fg.fnName))
+    | Nothing => refuse fg.fnName RuleMalformedIr ("missing root region in " ++ fg.fnName) "supply valid root region"
   -- Refuse extra unaccounted params while preserving arbitrary slot order of (lhs, rhs, out).
   if length fg.params /= 3 || length root.params /= 3
-    then Left (ErrUnsupportedUOp OpParam)
+    then refuse fg.fnName RuleMalformedIr
+           "dense contraction lowering expects exactly 3 buffer parameters (lhs, rhs, out)"
+           "remove unaccounted extra parameters or compose via buildTpuSubgraphArtifact"
     else pure ()
-  ReprDense inEl False <- pure d.lhs.repr | _ => Left (ErrUnsupportedUOp OpCast)
-  if d.rhs.repr /= ReprDense inEl False then Left (ErrUnsupportedUOp OpCast) else pure ()
-  Just inDt  <- pure (tensorDType inEl)    | Nothing => Left (ErrUnsupportedUOp OpCast)
-  Just accDt <- pure (tensorDType d.accTy) | Nothing => Left (ErrUnsupportedUOp OpReduce)
-  if (tpuDTypeIsFloat inDt || tpuDTypeIsFloat accDt) && d.fpMode /= FpAllowFmaReassoc
-    then Left (ErrUnsupportedUOp OpReduce)
+  ReprDense inEl False <- pure d.lhs.repr
+    | _ => refuse fg.fnName RulePackedQuantizedInput
+             "LHS operand must be dense non-transposed [M, K] for direct dot_general"
+             "provide dense row-major LHS or lower unpacked/transposed view via buildTpuSubgraphArtifact"
+  ReprDense rhsEl _ <- pure d.rhs.repr
+    | _ => refuse fg.fnName RulePackedQuantizedInput
+             "RHS operand must be dense [K, N] or transposed [N, K] for direct dot_general"
+             "unpack quantized RHS before dot_general"
+  if rhsEl /= inEl
+    then refuse fg.fnName RuleUnsupportedDType
+           "heterogeneous LHS/RHS operand element types in direct dot_general"
+           "convert operands to matching TPU element types explicitly"
     else pure ()
-  m <- staticExtent nm fg.fnName d.mExtent
-  n <- staticExtent nm fg.fnName d.nExtent
-  k <- staticExtent nm fg.fnName d.kExtent
-  let lhsTy = MkShloTensorTy [m, k] inDt
-      rhsTy = MkShloTensorTy [k, n] inDt
-      outTy = MkShloTensorTy [m, n] accDt
-      (ps, lhsArg, rhsArg) =
+  let rhsStrideExpected = if rhsTrans then vc.kExtent else vc.nExtent
+  if not (eqStaticOrId nm vc.lhsStride vc.kExtent
+          && eqStaticOrId nm rhsLd rhsStrideExpected
+          && eqStaticOrId nm vc.outStride vc.nExtent)
+    then refuse fg.fnName RuleNonStaticShape
+           "non-tight row strides cannot lower directly to contiguous stablehlo.dot_general"
+           "use contiguous row strides matching extent (or explicit stablehlo.slice in subgraph)"
+    else pure ()
+  Just inDt  <- pure (tensorDType inEl)
+    | Nothing => refuse fg.fnName RuleUnsupportedDType
+                   ("unsupported TPU compute input dtype " ++ show inEl)
+                   "use exact TPU compute types (f32, bf16, f8E4M3FN, f8E5M2, or signed i32); never coerce f16/f64/packed words"
+  Just accDt <- pure (tensorDType d.accTy)
+    | Nothing => refuse fg.fnName RuleUnsupportedDType
+                   ("unsupported TPU accumulator dtype " ++ show d.accTy)
+                   "use exact TPU accumulator types (f32, bf16, f8E4M3FN, f8E5M2, or signed i32)"
+  Just outDt <- pure (tensorDType d.outTy)
+    | Nothing => refuse fg.fnName RuleUnsupportedDType
+                   ("unsupported TPU output dtype " ++ show d.outTy)
+                   "use exact TPU output types (f32, bf16, f8E4M3FN, f8E5M2, or signed i32)"
+  Just redNd <- pure (d.redNode >>= (\u => SM.lookup u nm))
+    | Nothing => refuse fg.fnName RuleMalformedIr
+                   "contraction descriptor missing OpReduce node reference"
+                   "ensure contraction graph contains a verified OpReduce node"
+  let isFp  = tpuDTypeIsFloat inDt || tpuDTypeIsFloat accDt || tpuDTypeIsFloat outDt
+      arith = parseTpuArithContract isFp redNd.flags
+  _ <- requireDotArith fg.fnName isFp arith d.fpMode
+  m <- staticExtentAllowZero nm fg.fnName d.mExtent
+  n <- staticExtentAllowZero nm fg.fnName d.nExtent
+  k <- staticExtentAllowZero nm fg.fnName d.kExtent
+  let lhsTy   = MkShloTensorTy [m, k] inDt
+      rhsTy   = if rhsTrans then MkShloTensorTy [n, k] inDt else MkShloTensorTy [k, n] inDt
+      rhsCon  : List Nat = if rhsTrans then [1] else [0]
+      accTy   = MkShloTensorTy [m, n] accDt
+      outTy   = MkShloTensorTy [m, n] outDt
+      prec    = defaultDotPrecision arith inDt inDt accDt
+      (ps, roles, lhsArg, rhsArg) =
         if d.lhs.bufSlot < d.rhs.bufSlot
-          then ([("%arg0", lhsTy), ("%arg1", rhsTy)], "%arg0", "%arg1")
-          else ([("%arg0", rhsTy), ("%arg1", lhsTy)], "%arg1", "%arg0")
-  Right (MkKernelCore ps outTy "%dot0" [ShloDotGeneral "%dot0" lhsArg lhsTy rhsArg rhsTy outTy 1 0 []])
+          then ([("%arg0", lhsTy), ("%arg1", rhsTy)], [CallerInput, CallerInput], "%arg0", "%arg1")
+          else ([("%arg0", rhsTy), ("%arg1", lhsTy)], [CallerInput, CallerInput], "%arg1", "%arg0")
+      dotInst = ShloDotGeneral "%dot0" lhsArg lhsTy rhsArg rhsTy accTy [1] rhsCon [] [] prec
+      (outVar, insts) =
+        if accDt == outDt
+          then ("%dot0", [dotInst])
+          else ("%dot_cast", [dotInst, ShloConvert "%dot_cast" "%dot0" accTy outTy])
+  Right (MkKernelCore ps roles outTy outVar insts arith)
 
 -- StableHLO reduce evaluates across an implementation-defined tree schedule
 -- where init_values may be applied multiple times; only true identities preserve semantics.
@@ -601,49 +933,81 @@ parseTensorLoop fg nm r = do
 -- and the outer store must write that reduction result.
 lowerRowReduce : FnGraph -> SM.SortedMap UOpId UOpNode -> UOpNode -> UOpNode -> Either TpuEmitErr KernelCore
 lowerRowReduce fg nm r red = do
-  Just (colsId, elDt, rKind, initLit) <- pure matchRowRed
-    | Nothing => Left (ErrUnsupportedUOp OpReduce)
-  rows <- staticExtent nm fg.fnName (head' r.src)
-  cols <- staticExtent nm fg.fnName (Just colsId)
-  let inTy  = MkShloTensorTy [rows, cols] elDt
-      scTy  = MkShloTensorTy [] elDt
-      outTy = MkShloTensorTy [rows] elDt
-  Right (MkKernelCore [("%arg0", inTy)] outTy "%red0"
+  Just loop <- pure (parseTensorLoop fg nm r)
+    | Nothing => refuse fg.fnName RuleUnsupportedDType
+                   "row reduction has unsupported element dtype or non-canonical loop structure"
+                   "use exact TPU compute types (f32, bf16, f8E4M3FN, f8E5M2, signed i32) and a canonical single-range row reduction"
+  [input] <- pure loop.inputs
+    | _ => refuse fg.fnName RuleMalformedIr
+             "row reduction must take exactly 1 input buffer and 1 output buffer"
+             "supply (input, output) array parameters"
+  if length fg.regions /= 3 || loop.value /= red.nodeId
+     || red.home /= loop.body.rgnId || loop.body.stmts /= [red.nodeId, loop.store.nodeId]
+    then refuse fg.fnName RuleMalformedIr
+           "row reduction body must contain only the OpReduce and output OpStore"
+           "keep row reduction region free of extra statements"
+    else pure ()
+  let isFp  = tpuDTypeIsFloat loop.dtype
+      arith = parseTpuArithContract isFp red.flags
+  _ <- requireReduceArith fg.fnName isFp arith
+  InstReduce ac colR <- pure red.instr
+    | _ => refuse fg.fnName RuleMalformedIr "expected InstReduce in row reduction" "use OpReduce"
+  [colsId, initId] <- pure red.src
+    | _ => refuse fg.fnName RuleMalformedIr "OpReduce must carry [cols, init] operands" "supply static extent and identity seed"
+  Just seed <- pure (SM.lookup initId nm)
+    | Nothing => refuse fg.fnName RuleMalformedIr "missing OpReduce seed node" "supply valid seed node"
+  if seed.ty /= red.ty
+    then refuse fg.fnName RuleUnsupportedDType "OpReduce seed type mismatches reduction result type" "match seed and reduction dtypes"
+    else pure ()
+  Just (rKind, initLit) <- pure (parseReduceIdentity nm ac loop.dtype seed)
+    | Nothing => refuse fg.fnName RuleUnsupportedEpilogue
+                   ("reduction seed is not a valid identity for " ++ show loop.dtype)
+                   "seed stablehlo.reduce with the exact algebraic identity for the target dtype (finite min/max for f8E4M3FN)"
+  Just col <- pure (lookupRegion colR fg.regions)
+    | Nothing => refuse fg.fnName RuleMalformedIr "missing reduction body region" "supply valid RgnReduceBody"
+  Just j <- pure (induction nm col loop.body.rgnId RgnReduceBody)
+    | Nothing => refuse fg.fnName RuleMalformedIr "invalid reduction induction variable" "use 64-bit signed induction parameter"
+  Just ret <- pure (SM.lookup col.term nm)
+    | Nothing => refuse fg.fnName RuleMalformedIr "missing reduction return terminator" "terminate reduction body with OpReturn"
+  [u] <- pure ret.src
+    | _ => refuse fg.fnName RuleMalformedIr "reduction return must carry single value" "return loaded element"
+  if ret.home /= colR || ret.instr /= InstReturn
+    then refuse fg.fnName RuleMalformedIr "invalid reduction terminator" "terminate reduction body with InstReturn"
+    else pure ()
+  Just ld <- pure (SM.lookup u nm)
+    | Nothing => refuse fg.fnName RuleMalformedIr "missing reduction body load" "load input[row * cols + col]"
+  [buf, ix] <- pure ld.src
+    | _ => refuse fg.fnName RuleMalformedIr "reduction load must carry [buf, idx]" "index 2D input buffer"
+  let readOk = buf == input && ld.ty == red.ty && ld.home == colR
+               && denseIndex nm loop.index colsId j ix
+               && ((ld.instr == InstLoad LoadBorrow && col.stmts == [u])
+                   || (ld.instr == InstArrayIndex && (null col.stmts || col.stmts == [u])))
+  if not readOk
+    then refuse fg.fnName RuleMalformedIr
+           "row reduction body must directly load input[row * cols + col]"
+           "avoid extra ops or non-dense indexing inside row reduction body"
+    else pure ()
+  rows <- staticExtentAllowZero nm fg.fnName (head' r.src)
+  cols <- staticExtentAllowZero nm fg.fnName (Just colsId)
+  let inTy  = MkShloTensorTy [rows, cols] loop.dtype
+      scTy  = MkShloTensorTy [] loop.dtype
+      outTy = MkShloTensorTy [rows] loop.dtype
+  Right (MkKernelCore [("%arg0", inTy)] [CallerInput] outTy "%red0"
            [ ShloConst "%init0" scTy initLit
-           , ShloReduce "%red0" rKind "%arg0" inTy "%init0" scTy [1] outTy ])
-  where
-    matchRowRed : Maybe (UOpId, TpuDType, ShloReduceKind, String)
-    matchRowRed = do
-      loop <- parseTensorLoop fg nm r
-      [input] <- pure loop.inputs | _ => Nothing
-      guard (length fg.regions == 3 && loop.value == red.nodeId &&
-             red.home == loop.body.rgnId && loop.body.stmts == [red.nodeId, loop.store.nodeId])
-      guard (not (tpuDTypeIsFloat loop.dtype) || (red.flags .&. nfFpContract) /= 0)
-      InstReduce ac colR <- pure red.instr | _ => Nothing
-      [colsId, initId] <- pure red.src | _ => Nothing
-      seed <- SM.lookup initId nm
-      guard (seed.ty == red.ty)
-      (kind, initLit) <- parseReduceIdentity nm ac loop.dtype seed
-      col <- lookupRegion colR fg.regions
-      j <- induction nm col loop.body.rgnId RgnReduceBody
-      ret <- SM.lookup col.term nm
-      [u] <- pure ret.src | _ => Nothing
-      guard (ret.home == colR && ret.instr == InstReturn)
-      ld <- SM.lookup u nm
-      [buf, ix] <- pure ld.src | _ => Nothing
-      guard (buf == input && ld.ty == red.ty && ld.home == colR && denseIndex nm loop.index colsId j ix)
-      guard ((ld.instr == InstLoad LoadBorrow && col.stmts == [u]) ||
-             (ld.instr == InstArrayIndex && (null col.stmts || col.stmts == [u])))
-      pure (colsId, loop.dtype, kind, initLit)
+           , ShloReduce "%red0" rKind "%arg0" inTy "%init0" scTy [1] outTy ]
+           arith)
 
 lowerBinaryMap : FnGraph -> SM.SortedMap UOpId UOpNode -> UOpNode -> Either TpuEmitErr KernelCore
 lowerBinaryMap fg nm r = do
-  n <- staticExtent nm fg.fnName (head' r.src)
+  n <- staticExtentAllowZero nm fg.fnName (head' r.src)
   Just (op, dt, lhsArg, rhsArg) <- pure matchBinMap
-    | Nothing => Left (ErrUnsupportedUOp OpAlu)
-  let inTy = MkShloTensorTy [n] dt
-  Right (MkKernelCore [("%arg0", inTy), ("%arg1", inTy)] inTy "%elem0"
-           [ShloBinary "%elem0" op lhsArg rhsArg inTy])
+    | Nothing => refuse fg.fnName RuleUnsupportedEpilogue
+                   "elementwise kernel is outside the direct StableHLO binaryMap subset"
+                   "compose general elementwise graphs via buildTpuSubgraphArtifact"
+  let inTy  = MkShloTensorTy [n] dt
+      arith = if tpuDTypeIsFloat dt then ArithFpExactOrder else ArithExactInt
+  Right (MkKernelCore [("%arg0", inTy), ("%arg1", inTy)] [CallerInput, CallerInput] inTy "%elem0"
+           [ShloBinary "%elem0" op lhsArg rhsArg inTy] arith)
   where
     isBodyRead : RegionId -> Ty -> UOpNode -> Bool
     isBodyRead rgn el nd =
@@ -689,11 +1053,13 @@ lowerBinaryMap fg nm r = do
               _                => Nothing
       pure (op, loop.dtype, lhsArg, rhsArg)
 
-||| Classify by the loop nest before resolving sizes so a rejected dot
-||| cannot be reinterpreted as a row reduction when one extent is dynamic.
-public export
-lowerUOpToStableHlo : FnGraph -> List IciCollective -> Either TpuEmitErr String
-lowerUOpToStableHlo fg colls = do
+buildZipBindings : Nat -> List (String, ShloTensorTy) -> List TpuArgRole -> List TpuArgBinding
+buildZipBindings _   []               _         = []
+buildZipBindings idx ((nm, ty) :: ps) (r :: rs) = mkArgBinding idx nm r ty Nothing :: buildZipBindings (S idx) ps rs
+buildZipBindings idx ((nm, ty) :: ps) []        = mkArgBinding idx nm CallerInput ty Nothing :: buildZipBindings (S idx) ps []
+
+lowerOneFnGraph : FnGraph -> List IciCollective -> Either TpuEmitErr (ShloFunc, TpuBindingPlan)
+lowerOneFnGraph fg colls = do
   let nm     = foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes
       ranges = filter (\n => n.op == OpRange) fg.nodes
       reds   = filter (\n => n.op == OpReduce) fg.nodes
@@ -701,7 +1067,211 @@ lowerUOpToStableHlo fg colls = do
             (_ :: _ :: _, _ :: _) => lowerDenseDot fg nm
             ([r], [red])          => lowerRowReduce fg nm r red
             ([r], [])             => lowerBinaryMap fg nm r
-            _                     => Left (ErrMalformedGraph ("cannot infer tensor shape extents for " ++ fg.fnName))
+            _                     => refuse fg.fnName RuleMalformedIr
+                                       ("cannot classify tensor loop nest for " ++ fg.fnName)
+                                       "supply a dense contraction, row reduction, or binary elementwise map"
   (fVar, outTy, cOps) <- lowerCollectivesChecked core.outVar core.outTy 0 colls
-  let fn = MkShloFunc fg.fnName core.params outTy (core.insts ++ cOps) fVar True
-  Right (emitShloModule (MkShloModule fg.fnName (numPartitionsFor colls) 1 [fn]))
+  let fn    = mkSingleResultFunc fg.fnName core.params outTy (core.insts ++ cOps) fVar True
+      nPart = numPartitionsFor colls
+      argsB = buildZipBindings 0 core.params core.paramRoles
+      outsB = [mkArgBinding 0 fVar CallerOutput outTy Nothing]
+      plan  = MkTpuBindingPlan
+                fg.fnName fg.fnName FormatStableHloTextV1 (tpuPjrtFormatName FormatStableHloTextV1)
+                RungEmitted core.arith nPart 1 argsB outsB defaultTpuMxuPolicyNote
+  Right (fn, plan)
+
+||| Lower a single `FnGraph` into both StableHLO MLIR text (`"stablehlo-text-v1"`)
+||| and its explicit `TpuBindingPlan` (always `RungEmitted`).
+public export
+lowerUOpWithBindingPlan : FnGraph -> List IciCollective -> Either TpuEmitErr TpuEmitArtifact
+lowerUOpWithBindingPlan fg colls = do
+  (fn, plan) <- lowerOneFnGraph fg colls
+  let modTxt = emitShloModule (MkShloModule fg.fnName plan.numPartitions plan.numReplicas TargetGenericTpu [fn])
+  Right (MkTpuEmitArtifact modTxt plan)
+
+||| Classify by the loop nest before resolving sizes so a rejected dot
+||| cannot be reinterpreted as a row reduction when one extent is dynamic.
+public export
+lowerUOpToStableHlo : FnGraph -> List IciCollective -> Either TpuEmitErr String
+lowerUOpToStableHlo fg colls = map (.stableHloText) (lowerUOpWithBindingPlan fg colls)
+
+-- 5. Whole-Program StableHLO Module & Composed Subgraph Emission (Wave 2)
+
+hasDuplicateNames : List String -> Bool
+hasDuplicateNames []        = False
+hasDuplicateNames (x :: xs) = elem x xs || hasDuplicateNames xs
+
+joinArithContract : TpuArithContract -> TpuArithContract -> TpuArithContract
+joinArithContract ArithExactInt          b                      = b
+joinArithContract a                      ArithExactInt          = a
+joinArithContract ArithFpContractReassoc _                      = ArithFpContractReassoc
+joinArithContract _                      ArithFpContractReassoc = ArithFpContractReassoc
+joinArithContract ArithFpContractOnly    ArithFpReassocOnly     = ArithFpContractReassoc
+joinArithContract ArithFpReassocOnly     ArithFpContractOnly    = ArithFpContractReassoc
+joinArithContract ArithFpReassocOnly     _                      = ArithFpReassocOnly
+joinArithContract _                      ArithFpReassocOnly     = ArithFpReassocOnly
+joinArithContract ArithFpContractOnly    _                      = ArithFpContractOnly
+joinArithContract _                      ArithFpContractOnly    = ArithFpContractOnly
+joinArithContract ArithFpExactOrder      ArithFpExactOrder      = ArithFpExactOrder
+
+||| Lower multiple `FnGraph`s into a single whole-program StableHLO `module @modName`
+||| alongside its `TpuBindingPlan` (`FormatStableHloTextV1`, `RungEmitted`).
+||| The last function in `fns` is treated as the module's primary entry binding
+||| (or the only function when `fns` is a singleton).
+public export
+lowerModuleToStableHlo : String -> List FnGraph -> List IciCollective -> Either TpuEmitErr TpuEmitArtifact
+lowerModuleToStableHlo modName [] _ =
+  refuse modName RuleMalformedIr "cannot emit empty StableHLO module" "supply at least one FnGraph"
+lowerModuleToStableHlo modName fns colls = do
+  if hasDuplicateNames (map (.fnName) fns)
+    then refuse modName RuleMalformedIr
+           "duplicate function names inside whole-program StableHLO module"
+           "assign distinct fnName values to each FnGraph in the module"
+    else pure ()
+  lowered <- lowerAll fns
+  let shloFns  = map Builtin.fst lowered
+      plans    = map Builtin.snd lowered
+      combAr   = foldl (\acc, p => joinArithContract acc p.arithContract) ArithExactInt plans
+      nPart    = numPartitionsFor colls
+      entryPl  = fromMaybe (MkTpuBindingPlan modName "main" FormatStableHloTextV1
+                              (tpuPjrtFormatName FormatStableHloTextV1) RungEmitted combAr nPart 1 [] [] defaultTpuMxuPolicyNote)
+                           (last' plans)
+      modPlan  = { moduleName := modName, arithContract := combAr, numPartitions := nPart } entryPl
+      modTxt   = emitShloModule (MkShloModule modName nPart 1 TargetGenericTpu shloFns)
+  Right (MkTpuEmitArtifact modTxt modPlan)
+  where
+    lowerAll : List FnGraph -> Either TpuEmitErr (List (ShloFunc, TpuBindingPlan))
+    lowerAll []        = Right []
+    lowerAll [g]       = do x <- lowerOneFnGraph g colls; Right [x]
+    lowerAll (g :: gs) = do x <- lowerOneFnGraph g []; xs <- lowerAll gs; Right (x :: xs)
+
+||| Explicit parameter/output binding descriptor for whole-program composed subgraphs
+||| (supports tied-weight `aliasOf`, `ReadOnlyWeight`, `MutableState`, `CallerInput`,
+||| `CallerOutput`, and distinct logical vs physical dtype/shape metadata).
+public export
+record TpuSubgraphParam where
+  constructor MkTpuSubgraphParam
+  name          : String
+  role          : TpuArgRole
+  logicalDType  : TpuDType
+  physicalDType : TpuDType
+  logicalShape  : List Nat
+  physicalShape : List Nat
+  aliasOf       : Maybe Nat
+  alignBytes    : Nat
+
+||| Complete whole-program StableHLO subgraph specification (multiple composed
+||| functions inside one `module @...`) verified once at the emitter boundary.
+public export
+record TpuSubgraphSpec where
+  constructor MkTpuSubgraphSpec
+  moduleName    : String
+  entryFunc     : ShloFunc
+  helperFuncs   : List ShloFunc
+  arithContract : TpuArithContract
+  numPartitions : Nat
+  numReplicas   : Nat
+  inputParams   : List TpuSubgraphParam
+  outputParams  : List TpuSubgraphParam
+
+isRawPackedDType : TpuDType -> Bool
+isRawPackedDType TpuI4Packed = True
+isRawPackedDType TpuU32      = True
+isRawPackedDType _           = False
+
+validateSubgraphInst : String -> TpuArithContract -> ShloInst -> Either TpuEmitErr ()
+validateSubgraphInst site arith (ShloDotGeneral _ _ lhsTy _ rhsTy outTy _ _ _ _ _) = do
+  if isRawPackedDType lhsTy.dtype || isRawPackedDType rhsTy.dtype || isRawPackedDType outTy.dtype
+    then refuse site RulePackedQuantizedInput
+           "stablehlo.dot_general cannot operate directly on packed integer storage words (i4/ui32)"
+           "emit explicit gather + bit extraction + codebook conversion + scaling before dot_general"
+    else pure ()
+  let isFp = tpuDTypeIsFloat lhsTy.dtype || tpuDTypeIsFloat rhsTy.dtype || tpuDTypeIsFloat outTy.dtype
+  _ <- requireDotArith site isFp arith FpAllowFmaReassoc
+  pure ()
+validateSubgraphInst site arith (ShloReduce _ _ _ srcTy _ _ _ outTy) = do
+  let isFp = tpuDTypeIsFloat srcTy.dtype || tpuDTypeIsFloat outTy.dtype
+  _ <- requireReduceArith site isFp arith
+  pure ()
+validateSubgraphInst _ _ _ = pure ()
+
+validateSubgraphFunc : TpuArithContract -> ShloFunc -> Either TpuEmitErr ()
+validateSubgraphFunc arith fn = go fn.body
+  where
+    go : List ShloInst -> Either TpuEmitErr ()
+    go []        = Right ()
+    go (i :: is) = do validateSubgraphInst fn.funcName arith i; go is
+
+validateAliases : String -> Bool -> Nat -> List TpuSubgraphParam -> Either TpuEmitErr ()
+validateAliases site allowSelf totalInputs = go 0
+  where
+    go : Nat -> List TpuSubgraphParam -> Either TpuEmitErr ()
+    go _ [] = Right ()
+    go idx (p :: ps) =
+      case p.aliasOf of
+        Nothing => go (S idx) ps
+        Just target =>
+          if target < totalInputs && (allowSelf || target /= idx)
+            then go (S idx) ps
+            else refuse site RuleMalformedIr
+                   ("invalid aliasOf target " ++ show target ++ " for parameter " ++ p.name)
+                   "aliasOf must reference a valid existing input parameter index (and a distinct index for input-to-input aliasing)"
+
+validateParamShapeList : String -> List (String, ShloTensorTy) -> List TpuSubgraphParam -> Either TpuEmitErr ()
+validateParamShapeList _ [] [] = Right ()
+validateParamShapeList site ((fnArg, ty) :: fs) (p :: ps) =
+  if ty.dtype == p.logicalDType && ty.shape == p.logicalShape
+    then validateParamShapeList site fs ps
+    else refuse site RuleMalformedIr
+           ("binding plan mismatch on " ++ fnArg ++ " vs " ++ p.name)
+           "ensure TpuSubgraphParam logical dtype and shape match the entry ShloFunc signature"
+validateParamShapeList site _ _ =
+  refuse site RuleMalformedIr
+    "entry ShloFunc arity does not match TpuSubgraphSpec bindings"
+    "provide one TpuSubgraphParam per entry function parameter/result"
+
+toArgBindings : Nat -> List TpuSubgraphParam -> List TpuArgBinding
+toArgBindings _   []        = []
+toArgBindings idx (p :: ps) =
+  MkTpuArgBinding idx p.name p.role p.logicalDType p.physicalDType
+    p.logicalShape p.physicalShape p.aliasOf (max 1 p.alignBytes)
+    (mkTpuMxuPaddingNote p.logicalShape)
+  :: toArgBindings (S idx) ps
+
+||| Verify and emit a whole-program composed StableHLO module (`helperFuncs ++ [entryFunc]`)
+||| together with its explicit `TpuBindingPlan` (`"stablehlo-text-v1"`, `"mlir"`, `"emitted"`).
+||| Enforces:
+||| - Zero duplicate function names
+||| - Exact entry signature / binding-plan agreement and valid `aliasOf` targets
+||| - Strict `TpuArithContract` permission gate on every `dot_general` and `reduce`
+||| - Prohibition of dense `dot_general` over raw packed integer storage words.
+public export
+buildTpuSubgraphArtifact : TpuSubgraphSpec -> Either TpuEmitErr TpuEmitArtifact
+buildTpuSubgraphArtifact sp = do
+  let allFuncs = sp.helperFuncs ++ [sp.entryFunc]
+  if hasDuplicateNames (map (.funcName) allFuncs)
+    then refuse sp.moduleName RuleMalformedIr
+           "duplicate function names inside composed StableHLO subgraph"
+           "give every helper function and the entry function unique names"
+    else pure ()
+  validateParamShapeList sp.entryFunc.funcName sp.entryFunc.params sp.inputParams
+  validateParamShapeList sp.entryFunc.funcName sp.entryFunc.results sp.outputParams
+  validateAliases sp.entryFunc.funcName False (length sp.inputParams) sp.inputParams
+  validateAliases sp.entryFunc.funcName True  (length sp.inputParams) sp.outputParams
+  validateAllFuncs allFuncs
+  let nPart  = max 1 sp.numPartitions
+      nRepl  = max 1 sp.numReplicas
+      shloM  = MkShloModule sp.moduleName nPart nRepl TargetGenericTpu allFuncs
+      modTxt = emitShloModule shloM
+      plan   = MkTpuBindingPlan
+                 sp.moduleName sp.entryFunc.funcName
+                 FormatStableHloTextV1 (tpuPjrtFormatName FormatStableHloTextV1)
+                 RungEmitted sp.arithContract nPart nRepl
+                 (toArgBindings 0 sp.inputParams)
+                 (toArgBindings 0 sp.outputParams)
+                 defaultTpuMxuPolicyNote
+  Right (MkTpuEmitArtifact modTxt plan)
+  where
+    validateAllFuncs : List ShloFunc -> Either TpuEmitErr ()
+    validateAllFuncs []        = Right ()
+    validateAllFuncs (f :: fs) = do validateSubgraphFunc sp.arithContract f; validateAllFuncs fs

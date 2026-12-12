@@ -4,21 +4,22 @@
 ||| emitter (zero `.local` spills).
 |||
 ||| Floating-point reductions only take this parallel reassociating path when
-||| explicitly licensed by `nfFpContract`; all unverified multi-reduction or
-||| non-reassociable graphs return `Nothing` and lower faithfully through
-||| `emitGeneralPtxKernel`.
+||| explicitly licensed by `nfReduceReassoc` via `reduceAllowsReassoc` (NEVER
+||| implied by `nfFpContract` alone). Every supported element type (`F32`, `F16`,
+||| `BF16`, `F64`, `I64`, `U64`, `I32`, `U32`) combines ALL 32 warp lanes (and
+||| all CTA warps in single-CTA mode); unsupported type/op combinations or
+||| out-of-budget shared memory fail explicitly with `Left` instead of emitting
+||| a partial lane-0 result.
 module UOp.Emit.PTX.Reduce
 
-import Data.Bits
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.GpuCommon
-import UOp.Emit.PTX.Mma
 import UOp.Emit.PTX.Types
 import UOp.Op
-import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.Types
 
@@ -123,89 +124,194 @@ noDirectJoinOrLoop ig = all ok
              Just n  => n.op /= OpJoin && n.op /= OpLoop
              Nothing => False
 
-parseWarpReducePlan : GpuKernelSpec -> IndexedGraph -> Maybe WarpReducePlan
-parseWarpReducePlan spec ig = do
-  wm <- matchWarpReduceKernel spec ig
-  ArgReduce ac bodyId <- pure wm.redNd.arg | _ => Nothing
-  guard (bodyId == wm.bodyR.rgnId)
-  rty <- parseWarpRedTy wm.redNd.ty
-  guard (acLegalForWarpTy ac rty)
-  guard (not (warpRedIsFloat rty) || (wm.redNd.flags .&. nfFpContract) /= 0)
-  [extId, iniId] <- pure wm.redNd.src | _ => Nothing
-  extNd <- findNodeM ig extId
-  iniNd <- findNodeM ig iniId
-  guard (isSignedInt64Ty extNd.ty && iniNd.ty == wm.redNd.ty)
-  [ivId] <- pure wm.bodyR.params | _ => Nothing
-  ivNd <- findNodeM ig ivId
-  guard (isSignedInt64Ty ivNd.ty)
-  bodyTerm <- findNodeM ig wm.bodyR.term
-  guard (bodyTerm.op == OpReturn)
-  [bodyRetId] <- pure bodyTerm.src | _ => Nothing
-  bodyRetNd <- findNodeM ig bodyRetId
-  guard (bodyRetNd.ty == wm.redNd.ty)
-  workTerm <- findNodeM ig wm.workR.term
-  guard (workTerm.op == OpReturn)
-  -- `shfl.sync.bfly.b32 ... 0xffffffff` requires full 32-lane warps and 1D CTAs <= 1024 threads.
-  guard (spec.blockY == 1 && spec.blockZ == 1)
-  guard (spec.blockX >= 32 && spec.blockX <= 1024 && natMod spec.blockX 32 == 0)
-  guard (spec.gridX >= 1 && spec.gridY == 1 && spec.gridZ == 1)
-  guard (nthList wm.redPos wm.workR.stmts == Just wm.redNd.nodeId)
-  let fg       = spec.body
-      rLim     = S (length fg.regions)
-      numWarps = natDiv spec.blockX 32
-      preS     = take wm.redPos wm.workR.stmts
-      postS    = drop (S wm.redPos) wm.workR.stmts
-  guard (not (any (\n => isForbiddenWarpOp n.op) fg.nodes))
-  guard (noDirectJoinOrLoop ig wm.workR.stmts && noDirectJoinOrLoop ig wm.bodyR.stmts)
-  -- Reduction body and pre-reduction statements run across all lanes/threads, so they must be store-free.
-  let preChildRgns = mapMaybe (\u => findNodeM ig u >>= stmtChildRgn) preS
-      storeUnsafe : UOpNode -> Bool
-      storeUnsafe n =
-        n.op == OpStore &&
-        (isDescOfRgn ig rLim n.home wm.bodyR.rgnId
-         || elem n.nodeId preS
-         || any (\pr => isDescOfRgn ig rLim n.home pr) preChildRgns)
-  guard (not (any storeUnsafe fg.nodes))
-  mode <- if wm.workR.rgnId == fg.root then do
-            guard (isNothing wm.rowParam && isNothing wm.rowsNode)
-            -- Single CTA prevents multi-CTA write races on user stores and invalid partial post-ops.
-            guard (spec.gridX == 1)
-            guard (not (any (\n => case n.arg of ArgRange ax _ => isGpuParallelAxis ax; _ => False) fg.nodes))
-            ctaShape <- if numWarps == 1 then Just CtaSingleWarp
-                        else do
-                          let smBytes = alignUpNat (numWarps * ptxScalarBytes (warpRedScalarTy rty)) 16
-                          guard (smBytes <= spec.sharedMemBytes && smBytes <= sm86StaticSharedMaxBytes)
-                          Just (CtaMultiWarp numWarps smBytes)
-            impOut <- if ig.hasImplicitOut then
-                        case workTerm.src of
-                          [rv] => Just (Just rv)
-                          _    => Nothing
-                      else Just Nothing
-            Just (ModeSingleCta ctaShape impOut)
-          else do
-            rp <- wm.rowParam
-            rNd <- wm.rowsNode
-            rootR <- findRgnM ig fg.root
-            [outerRngId] <- pure rootR.stmts | _ => Nothing
-            outerRng <- findNodeM ig outerRngId
-            guard (outerRng.op == OpRange
-                   && outerRng.arg == ArgRange AxisGlobal wm.workR.rgnId
-                   && outerRng.src == [rNd])
-            rootTerm <- findNodeM ig rootR.term
-            guard (rootTerm.op == OpReturn && not ig.hasImplicitOut)
-            guard (wm.workR.parent == Just fg.root && wm.workR.params == [rp])
-            rpNd <- findNodeM ig rp
-            rNdNode <- findNodeM ig rNd
-            guard (isSignedInt64Ty rpNd.ty && isSignedInt64Ty rNdNode.ty)
-            let extraParallel : UOpNode -> Bool
-                extraParallel n =
-                  n.nodeId /= outerRngId &&
-                  case n.arg of
-                    ArgRange ax _ => isGpuParallelAxis ax
-                    _             => False
-            guard (not (any extraParallel fg.nodes))
-            Just (ModeRowPerWarp outerRngId rp rNd)
-  Just (MkWarpReducePlan wm.workR wm.bodyR wm.redNd.nodeId ac rty ivId extId iniId preS postS mode)
+emitReduceCountedLoopP : String -> String -> String -> String ->
+                         (PtxState -> Either String PtxState) ->
+                         PtxState -> Either String PtxState
+emitReduceCountedLoopP pfx iv limit step emitBody st0 = do
+  let (hdr, s1) = freshLbl (pfx ++ "_hdr") st0
+      (end, s2) = freshLbl (pfx ++ "_end") s1
+      s3        = brUnless "lt.s64" iv limit end (label hdr s2)
+  s4 <- emitBody s3
+  Right (label end (insn ("bra " ++ hdr ++ ";") (op3 "add.s64" iv iv step s4)))
+
+data WarpReduceOutcome
+  = WarpNotApplicable
+  | WarpReject String
+  | WarpReady WarpReducePlan
+
+isUnitReturn : IndexedGraph -> UOpNode -> Bool
+isUnitReturn ig term =
+  term.op == OpReturn &&
+  case term.src of
+    []  => True
+    [v] => case findNodeM ig v of
+             Just vn => vn.ty == TUnit
+             Nothing => False
+    _   => False
+
+parseWarpReduceOutcome : GpuKernelSpec -> IndexedGraph -> WarpReduceOutcome
+parseWarpReduceOutcome spec ig =
+  case matchWarpReduceKernel spec ig of
+    Nothing => WarpNotApplicable
+    Just wm =>
+      -- Explicit `nfReduceReassoc` check (NEVER `nfFpContract` alone).
+      if not (reduceAllowsReassoc wm.redNd) then WarpNotApplicable
+      else case wm.redNd.arg of
+        ArgReduce ac bodyId =>
+          if bodyId /= wm.bodyR.rgnId then WarpNotApplicable
+          else case parseWarpRedTy wm.redNd.ty of
+            Nothing =>
+              if wm.workR.rgnId == spec.body.root then
+                WarpReject ("PTX warp-butterfly reduction unsupported for element type " ++ show wm.redNd.ty)
+              else WarpNotApplicable
+            Just rty =>
+              if not (acLegalForWarpTy ac rty) then
+                WarpReject ("PTX warp-butterfly reduction op '" ++ acOpName ac
+                            ++ "' is illegal for element type " ++ show wm.redNd.ty)
+              else checkStructure wm ac rty
+        _ => WarpNotApplicable
+  where
+    checkStructure : WarpReduceMatch -> AcOp -> WarpRedTy -> WarpReduceOutcome
+    checkStructure wm ac rty =
+      case checkCommon wm ac rty of
+        Nothing => WarpNotApplicable
+        Just (extId, iniId, ivId, preS, postS, workTerm, numWarps) =>
+          let fg = spec.body
+              (gxRule, _, _) = launchGridRules spec.launch
+          in if wm.workR.rgnId == fg.root then
+               checkSingleCta wm ac rty extId iniId ivId preS postS workTerm numWarps gxRule
+             else
+               checkRowPerWarp wm ac rty extId iniId ivId preS postS workTerm
+      where
+        checkCommon : WarpReduceMatch -> AcOp -> WarpRedTy ->
+                      Maybe (UOpId, UOpId, UOpId, List UOpId, List UOpId, UOpNode, Nat)
+        checkCommon wm' _ _ = do
+          let fg = spec.body
+              (gxRule, gyRule, gzRule) = launchGridRules spec.launch
+              gridXOk = case gxRule of
+                          AxisConst n      => n >= 1 && spec.gridX == n
+                          AxisParamDiv _ d => d >= 1 && spec.gridX <= sm86Limits.maxGridX
+                          AxisUnresolved   => spec.gridX >= 1
+          [extId, iniId] <- pure wm'.redNd.src | _ => Nothing
+          [ivId] <- pure wm'.bodyR.params | _ => Nothing
+          extNd <- findNodeM ig extId
+          iniNd <- findNodeM ig iniId
+          ivNd <- findNodeM ig ivId
+          bodyTerm <- findNodeM ig wm'.bodyR.term
+          workTerm <- findNodeM ig wm'.workR.term
+          [bodyRetId] <- pure bodyTerm.src | _ => Nothing
+          bodyRetNd <- findNodeM ig bodyRetId
+          guard (isSignedInt64Ty extNd.ty && iniNd.ty == wm'.redNd.ty && isSignedInt64Ty ivNd.ty)
+          guard (bodyTerm.op == OpReturn && bodyRetNd.ty == wm'.redNd.ty && workTerm.op == OpReturn)
+          guard (spec.blockY == 1 && spec.blockZ == 1)
+          guard (spec.blockX >= sm86Limits.warpSize && spec.blockX <= sm86Limits.maxThreadsPerBlock
+                 && natMod spec.blockX sm86Limits.warpSize == 0)
+          guard (gridXOk && spec.gridY == 1 && spec.gridZ == 1
+                 && gyRule == AxisConst 1 && gzRule == AxisConst 1)
+          guard (nthList wm'.redPos wm'.workR.stmts == Just wm'.redNd.nodeId)
+          guard (not (any (\n => isForbiddenWarpOp n.op) fg.nodes))
+          guard (noDirectJoinOrLoop ig wm'.workR.stmts && noDirectJoinOrLoop ig wm'.bodyR.stmts)
+          let rLim         = S (length fg.regions)
+              numWarps     = natDiv spec.blockX sm86Limits.warpSize
+              preS         = take wm'.redPos wm'.workR.stmts
+              postS        = drop (S wm'.redPos) wm'.workR.stmts
+              preChildRgns = mapMaybe (\u => findNodeM ig u >>= stmtChildRgn) preS
+              storeUnsafe : UOpNode -> Bool
+              storeUnsafe n =
+                n.op == OpStore &&
+                (isDescOfRgn ig rLim n.home wm'.bodyR.rgnId
+                 || elem n.nodeId preS
+                 || any (\pr => isDescOfRgn ig rLim n.home pr) preChildRgns)
+          guard (not (any storeUnsafe fg.nodes))
+          pure (extId, iniId, ivId, preS, postS, workTerm, numWarps)
+
+        checkSingleCta : WarpReduceMatch -> AcOp -> WarpRedTy -> UOpId -> UOpId -> UOpId ->
+                         List UOpId -> List UOpId -> UOpNode -> Nat -> GridAxisRule -> WarpReduceOutcome
+        checkSingleCta wm' ac' rty' extId iniId ivId preS postS workTerm numWarps gxRule =
+          let fg = spec.body
+              hasPar = any (\n => case n.arg of ArgRange ax _ => isGpuParallelAxis ax; _ => False) fg.nodes
+          in if not (isNothing wm'.rowParam && isNothing wm'.rowsNode
+                     && spec.gridX == 1 && gxRule == AxisConst 1 && not hasPar)
+               then WarpNotApplicable
+             else
+               let ctaE : Either String CtaReduceShape
+                   ctaE = if numWarps == 1 then Right CtaSingleWarp
+                          else
+                            let smBytes = alignUpNat (numWarps * ptxScalarBytes (warpRedScalarTy rty')) sm86Limits.sharedAlignBytes
+                            in if smBytes > sm86Limits.maxStaticSharedBytes then
+                                 Left ("PTX CTA warp reduction requires " ++ show smBytes
+                                       ++ " B static .shared, exceeding sm_86 48 KiB limit")
+                               else if smBytes > spec.sharedMemBytes then
+                                 Left ("PTX CTA warp reduction requires " ++ show smBytes
+                                       ++ " B static .shared, exceeding kernel spec sharedMemBytes="
+                                       ++ show spec.sharedMemBytes)
+                               else Right (CtaMultiWarp numWarps smBytes)
+               in case ctaE of
+                    Left err => WarpReject err
+                    Right ctaShape =>
+                      let impOutM : Maybe (Maybe UOpId)
+                          impOutM = if ig.hasImplicitOut then
+                                      case workTerm.src of
+                                        [rv] => Just (Just rv)
+                                        _    => Nothing
+                                    else Just Nothing
+                      in case impOutM of
+                           Nothing => WarpNotApplicable
+                           Just impOut =>
+                             WarpReady (MkWarpReducePlan wm'.workR wm'.bodyR wm'.redNd.nodeId ac' rty'
+                                                         ivId extId iniId preS postS (ModeSingleCta ctaShape impOut))
+
+        checkRowPerWarp : WarpReduceMatch -> AcOp -> WarpRedTy -> UOpId -> UOpId -> UOpId ->
+                          List UOpId -> List UOpId -> UOpNode -> WarpReduceOutcome
+        checkRowPerWarp wm' ac' rty' extId iniId ivId preS postS workTerm =
+          case rowPlan of
+            Nothing => WarpNotApplicable
+            Just p  => WarpReady p
+          where
+            rowPlan : Maybe WarpReducePlan
+            rowPlan = do
+              let fg = spec.body
+              rp <- wm'.rowParam
+              rNd <- wm'.rowsNode
+              rootR <- findRgnM ig fg.root
+              [outerRngId] <- pure rootR.stmts | _ => Nothing
+              outerRng <- findNodeM ig outerRngId
+              rootTerm <- findNodeM ig rootR.term
+              rpNd <- findNodeM ig rp
+              rNdNode <- findNodeM ig rNd
+              guard (outerRng.op == OpRange
+                     && outerRng.arg == ArgRange AxisGlobal wm'.workR.rgnId
+                     && outerRng.src == [rNd])
+              guard (isUnitReturn ig rootTerm && isUnitReturn ig workTerm && not ig.hasImplicitOut)
+              guard (wm'.workR.parent == Just fg.root && wm'.workR.params == [rp])
+              guard (isSignedInt64Ty rpNd.ty && isSignedInt64Ty rNdNode.ty)
+              let extraParallel : UOpNode -> Bool
+                  extraParallel n =
+                    n.nodeId /= outerRngId &&
+                    case n.arg of
+                      ArgRange ax _ => isGpuParallelAxis ax
+                      _             => False
+              guard (not (any extraParallel fg.nodes))
+              pure (MkWarpReducePlan wm'.workR wm'.bodyR wm'.redNd.nodeId ac' rty'
+                                     ivId extId iniId preS postS (ModeRowPerWarp outerRngId rp rNd))
+
+warpReduceLaunchPlan : PtxKernelHeader -> GpuKernelSpec -> WarpReducePlan -> PtxLaunchPlan
+warpReduceLaunchPlan hdr spec p =
+  let scTy = warpRedScalarTy p.redTy
+      (shBytes, remMode) = case p.mode of
+        ModeSingleCta (CtaMultiWarp nw smB) _ => (smB, RemCtaWarpMask nw)
+        _                                     => (0,   RemWarpLockstepMask)
+  in MkPtxLaunchPlan
+       hdr
+       DirReqNtid
+       []
+       shBytes
+       0
+       (ptxScalarBytes scTy)
+       remMode
+       (launchGridRules spec.launch)
+       0
+       SM.empty
 
 lookupRedReg : PtxState -> UOpId -> String -> Either String String
 lookupRedReg st u what =
@@ -230,7 +336,7 @@ emitCtaReduce rLane rWarp numWarps ac scTy val rdSm st0 = do
       (stAddr, s7) = emitOffAddr32 rdSm rWarp sh s6
       s8 = insn "bar.sync 0;" (label skS (emitStoreScalarP scTy stAddr tmp True s7))
       s9 = brUnless "lt.u32" rLane (show numWarps) skL
-             (mov mvTy tmp (ptxIdentityLit ac scTy) (brUnless "eq.u32" rWarp "0" skW s8))
+             (emitInitIdentityP ac scTy tmp (brUnless "eq.u32" rWarp "0" skW s8))
       (ldAddr, s10) = emitOffAddr32 rdSm rLane sh s9
       s11 = label skL (emitLoadIntoScalarP scTy tmp ldAddr ".shared" s10)
   s12 <- emitWarpButterflyP ac scTy tmp s11
@@ -241,9 +347,7 @@ emitWarpReducePlan : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph -> WarpRed
                      (RegionId -> String -> AcOp -> PtxScalarTy -> PtxState -> Either String PtxState) ->
                      PtxState -> Either String PtxState
 emitWarpReducePlan hdr spec ig p emitSpanFn emitRedStepFn st0 = do
-  let scTy  = warpRedScalarTy p.redTy
-      mvTy  = ptxScalarMoveTy scTy
-      ident = ptxIdentityLit p.ac scTy
+  let scTy = warpRedScalarTy p.redTy
   s1 <- loadValidatedParamsP hdr ig spec.body.root st0
   case p.mode of
        ModeRowPerWarp _ rp rowsId => do
@@ -269,14 +373,14 @@ emitWarpReducePlan hdr spec ig p emitSpanFn emitRedStepFn st0 = do
                  $ mov ".u32" rCta "%ctaid.x" s14
          -- Grid-stride loop over rows: every warp handles `row, row + gridWarps, ...`
          -- in warp-uniform lockstep so all 32 lanes always enter `shfl.sync` together.
-         s16 <- emitCountedLoopP "wrow" rdRow rdRows rdRowStep (\sl => do
+         s16 <- emitReduceCountedLoopP "wrow" rdRow rdRows rdRowStep (\sl => do
                   sa <- emitSpanFn p.workR.rgnId p.preS sl
                   extReg <- lookupRedReg sa p.extId "reduction extent"
                   iniReg <- lookupRedReg sa p.iniId "reduction init"
                   let sb = bindP p.ivId rdIv
                          $ op2 "cvt.u64.u32" rdIv rLane
-                         $ mov mvTy acc ident sa
-                  sc <- emitCountedLoopP "rred" rdIv extReg "32"
+                         $ emitInitIdentityP p.ac scTy acc sa
+                  sc <- emitReduceCountedLoopP "rred" rdIv extReg "32"
                           (\lp => emitRedStepFn p.bodyR.rgnId acc p.ac scTy lp) sb
                   sd0 <- emitWarpButterflyP p.ac scTy acc sc
                   let (rowContL, sd) = freshLbl "row_cont" sd0
@@ -297,12 +401,12 @@ emitWarpReducePlan hdr spec ig p emitSpanFn emitRedStepFn st0 = do
              (acc, s8) = allocS (ptxScalarRegClass scTy) s7
              (doneL, s9) = freshLbl "red_done" s8
              s10 = bindP p.ivId rdIdx
-                 $ mov mvTy acc ident
+                 $ emitInitIdentityP p.ac scTy acc
                  $ op2 "cvt.u64.u32" rdStr rNt
                  $ op2 "cvt.u64.u32" rdIdx rTid
                  $ mov ".u32" rTid "%tid.x"
                  $ mov ".u32" rNt "%ntid.x" s9
-         s11 <- emitCountedLoopP "red" rdIdx extReg rdStr
+         s11 <- emitReduceCountedLoopP "red" rdIdx extReg rdStr
                   (\lp => emitRedStepFn p.bodyR.rgnId acc p.ac scTy lp) s10
          (resAcc, s12) <- case ctaShape of
                CtaSingleWarp => map (\s => (acc, s)) (emitWarpButterflyP p.ac scTy acc s11)
@@ -323,10 +427,23 @@ emitWarpReducePlan hdr spec ig p emitSpanFn emitRedStepFn st0 = do
          Right (insn "ret;" (label doneL s15))
 
 public export
+tryEmitWarpButterflyReducePlan : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph ->
+                                 (RegionId -> List UOpId -> PtxState -> Either String PtxState) ->
+                                 (RegionId -> String -> AcOp -> PtxScalarTy -> PtxState -> Either String PtxState) ->
+                                 PtxState -> Maybe (Either String (PtxLaunchPlan, PtxState))
+tryEmitWarpButterflyReducePlan hdr spec ig emitSpanFn emitRedStepFn st0 =
+  case parseWarpReduceOutcome spec ig of
+    WarpNotApplicable => Nothing
+    WarpReject err    => Just (Left err)
+    WarpReady plan    => Just $ do
+      lPlan <- validatePtxLaunchPlan (warpReduceLaunchPlan hdr spec plan)
+      st1   <- emitWarpReducePlan hdr spec ig plan emitSpanFn emitRedStepFn st0
+      Right (lPlan, st1)
+
+public export
 tryEmitWarpButterflyReduce : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph ->
                              (RegionId -> List UOpId -> PtxState -> Either String PtxState) ->
                              (RegionId -> String -> AcOp -> PtxScalarTy -> PtxState -> Either String PtxState) ->
                              PtxState -> Maybe (Either String PtxState)
 tryEmitWarpButterflyReduce hdr spec ig emitSpanFn emitRedStepFn st0 =
-  map (\plan => emitWarpReducePlan hdr spec ig plan emitSpanFn emitRedStepFn st0)
-      (parseWarpReducePlan spec ig)
+  map (map Builtin.snd) (tryEmitWarpButterflyReducePlan hdr spec ig emitSpanFn emitRedStepFn st0)

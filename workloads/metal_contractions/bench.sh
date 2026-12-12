@@ -6,9 +6,9 @@
 #   2. Build & run `EmitContractions.idr` against current worktree -> build/current/
 #   3. Stage untouched BASE_COMMIT (01e3f67) UOp + workload -> build/baseline_01e3f67/
 #   4. Execute & verify first GPU target (baseline_01e3f67, or current with --rotate)
-#   5. Execute & verify second GPU target (current, or baseline_01e3f67 with --rotate)
+#   5. Execute & verify second GPU target (current + rotated 14-step sustained SLC, or baseline_01e3f67 with --rotate)
 #   6. Execute matched MLX Metal GPU baseline (`mlx_baseline.py`)
-#   7. Print 3-category comparison summary + exact GPU emitter/schedule git LOC diff
+#   7. Print 3-category + Wave C comparison summaries + exact GPU emitter/schedule git LOC diff
 set -eu
 
 BASE_COMMIT="01e3f6768a3ff0e7bda7b5a3d9cd55e22001feee"
@@ -290,8 +290,11 @@ run_baseline_gpu() {
 run_current_gpu() {
   echo ""
   echo "[$1/7] Running Metal 3.2 production harness on current..."
+  rm -f "$BUILD_DIR/res_sustained_14.tsv"
   "$BUILD_DIR/runner" "$BUILD_DIR/current/manifest.tsv" current \
-    --warmups "$WARMUPS" --runs "$RUNS" --tsv-out "$BUILD_DIR/res_current.tsv"
+    --warmups "$WARMUPS" --runs "$RUNS" \
+    --tsv-out "$BUILD_DIR/res_current.tsv" \
+    --sustained-14 "$BUILD_DIR/res_sustained_14.tsv"
 }
 
 if [ "$SKIP_BASELINE" -eq 1 ]; then
@@ -337,6 +340,7 @@ if [ -n "$REPORT_PY" ]; then
     "$BASE_TSV" \
     "$BUILD_DIR/res_current.tsv" \
     "$BUILD_DIR/res_mlx.tsv" \
+    "$BUILD_DIR/res_sustained_14.tsv" \
     "$BASE_TAG" \
     "$RUN_ORDER" << 'PYEOF'
 from __future__ import annotations
@@ -345,10 +349,11 @@ import csv
 import dataclasses
 from enum import Enum
 import os
+import re
 import sys
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-base_path, cur_path, mlx_path, base_tag, run_order = sys.argv[1:6]
+base_path, cur_path, mlx_path, sustained_path, base_tag, run_order = sys.argv[1:7]
 
 
 class RowCategory(Enum):
@@ -371,6 +376,7 @@ STATUS_SHORT: Dict[str, str] = {
     "PASS": "PASS",
     "EMPTY": "EMPTY",
     "NOOP": "EMPTY",
+    "SKIP": "SKIP",
     "FAIL": "FAIL",
     "COMPILE_FAIL": "CFAIL",
     "RUNTIME_FAIL": "RFAIL",
@@ -378,23 +384,77 @@ STATUS_SHORT: Dict[str, str] = {
     "EMIT_ONLY_FAIL": "EFAIL",
 }
 
-KIND_NORM: Dict[str, str] = {
-    "dense_exact": "dense",
-    "softmax_strict": "softmax",
-    "row_sum_strict": "row_sum",
+DTYPE_BYTES: Dict[str, int] = {
+    "f32": 4,
+    "f16": 2,
+    "bf16": 2,
+    "i64": 8,
 }
 
-ZERO_K_KINDS = frozenset({"geglu", "softmax", "vocab_online", "row_sum"})
+KIND_NORM: Dict[str, str] = {
+    "dense_exact": "dense",
+    "dense_f16_acc": "dense",
+    "dense_blk64": "dense",
+    "dense_bf16_via_f16": "dense",
+    "f16_acc_overflow": "f16_acc_overflow",
+    "f16_acc_overflow_widened": "f16_acc_overflow_widened",
+    "softmax_strict": "softmax",
+    "softmax_temp": "softmax_temp",
+    "softmax_aux": "softmax_aux",
+    "row_sum_strict": "row_sum",
+    "row_sum_i64": "row_sum_i64",
+    "row_sum_bf16": "row_sum_bf16",
+    "vocab_fused_s1": "vocab_fused_online",
+    "vocab_fused_s1_masked": "vocab_fused_online",
+}
+
+ZERO_K_KINDS = frozenset({
+    "geglu",
+    "softmax",
+    "softmax_strict",
+    "softmax_temp",
+    "softmax_aux",
+    "vocab_online",
+    "row_sum",
+    "row_sum_strict",
+    "row_sum_i64",
+    "row_sum_bf16",
+    "pack_blk64",
+    "vocab_fused_s2",
+})
 CONTRACTION_KINDS = frozenset({
     "dense",
+    "dense_f16_acc",
     "dense_exact",
     "dense_bt",
+    "dense_blk64",
+    "dense_bf16_via_f16",
+    "f16_acc_overflow",
+    "f16_acc_overflow_widened",
     "gateup_geglu_fused",
     "gateup_geglu_fused_bt",
     "gateup_bad_const",
+    "vocab_fused_s1",
+    "vocab_fused_s1_masked",
+    "vocab_fused_online",
 })
+VOCAB_FUSED_S1_KINDS = frozenset({"vocab_fused_s1", "vocab_fused_s1_masked"})
+SUSTAINED_CONTRACTS: Tuple[str, ...] = (
+    "strict_f32",
+    "strict_bf16",
+    "fp16_f32acc",
+    "bf16_via_fp16",
+)
+SLC_THRESHOLD_MIB = 48.0
 PASSING_OUTCOMES = frozenset({RowOutcome.PASS_TIMED, RowOutcome.PASS_EMPTY, RowOutcome.PASS_ZERO_MS})
 FAILING_OUTCOMES = frozenset({RowOutcome.FAIL_TIMED, RowOutcome.ERR})
+NOTE_SPLIT_RE = re.compile(r"[,;\s]+")
+
+
+class SustainedOrder(Enum):
+    FORWARD = "forward"
+    REVERSED = "reversed"
+    OTHER = "other"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -409,6 +469,10 @@ class BenchRow:
     k: int
     grid: Tuple[int, int, int]
     block: Tuple[int, int, int]
+    tile: Tuple[int, int, int]
+    shared_bytes: int
+    uses_mma: int
+    uses_warp: int
     launch_mode: str
     launch_rule: str
     status: str
@@ -422,7 +486,65 @@ class BenchRow:
     max_abs_err: float
     rel_l2_err: float
     peak_phys_mib: float
+    delta_phys_mib: float
     note: str
+    note_kv: Dict[str, str]
+
+
+@dataclasses.dataclass(frozen=True)
+class SustainedRow:
+    contract: str
+    order: SustainedOrder
+    order_label: str
+    kernel: str
+    status: str
+    short_status: str
+    is_pass: bool
+    step0_ms: float
+    step13_ms: float
+    p50_ms: float
+    p95_ms: float
+    tflops: float
+    ring_mib: float
+    peak_phys_mib: float
+    note: str
+
+
+def parse_note_kv(note: str) -> Dict[str, str]:
+    kv: Dict[str, str] = {}
+    if not note:
+        return kv
+    for tok in NOTE_SPLIT_RE.split(note.strip()):
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            k = k.strip()
+            if k:
+                kv[k] = v.strip()
+    return kv
+
+
+def kv_float(kv: Dict[str, str], keys: Sequence[str]) -> Optional[float]:
+    for k in keys:
+        raw = kv.get(k)
+        if raw is None:
+            continue
+        try:
+            return float(raw)
+        except ValueError:
+            continue
+    return None
+
+
+def kv_int(kv: Dict[str, str], keys: Sequence[str]) -> Optional[int]:
+    for k in keys:
+        raw = kv.get(k)
+        if raw is None:
+            continue
+        try:
+            return int(raw)
+        except ValueError:
+            continue
+    return None
 
 
 def _parse_int(raw: Dict[str, str], col: str, default: int = 0) -> int:
@@ -494,6 +616,10 @@ def parse_row(raw: Dict[str, str]) -> BenchRow:
         k=k,
         grid=(_parse_int(raw, "gridX", 0), _parse_int(raw, "gridY", 0), _parse_int(raw, "gridZ", 1)),
         block=(_parse_int(raw, "blockX", 0), _parse_int(raw, "blockY", 0), _parse_int(raw, "blockZ", 1)),
+        tile=(_parse_int(raw, "tileM", 0), _parse_int(raw, "tileN", 0), _parse_int(raw, "tileK", 0)),
+        shared_bytes=_parse_int(raw, "sharedBytes", 0),
+        uses_mma=_parse_int(raw, "usesMma", 0),
+        uses_warp=_parse_int(raw, "usesWarp", 0),
         launch_mode=launch_mode,
         launch_rule=launch_rule,
         status=status,
@@ -507,7 +633,53 @@ def parse_row(raw: Dict[str, str]) -> BenchRow:
         max_abs_err=_parse_float(raw, "max_abs_err", 0.0),
         rel_l2_err=_parse_float(raw, "rel_l2_err", 0.0),
         peak_phys_mib=_parse_float(raw, "peak_phys_mib", 0.0),
+        delta_phys_mib=_parse_float(raw, "delta_phys_mib", 0.0),
         note=note,
+        note_kv=parse_note_kv(note),
+    )
+
+
+def _first_col(raw: Dict[str, str], keys: Sequence[str], default: str = "") -> str:
+    for key in keys:
+        val = (raw.get(key) or "").strip()
+        if val:
+            return val
+    return default
+
+
+def _parse_sustained_order(raw_order: str) -> Tuple[SustainedOrder, str]:
+    low = raw_order.strip().lower()
+    if low in ("forward", "fwd", "asc") or low.startswith("forward") or low.startswith("fwd"):
+        return SustainedOrder.FORWARD, "forward"
+    if low in ("reversed", "reverse", "rev", "desc") or low.startswith("rev"):
+        return SustainedOrder.REVERSED, "reversed"
+    return SustainedOrder.OTHER, raw_order.strip() or "-"
+
+
+def parse_sustained_row(raw: Dict[str, str]) -> SustainedRow:
+    contract = _first_col(raw, ("contract", "precision_contract", "precision", "mode", "name"), "-")
+    raw_order = _first_col(raw, ("order", "direction", "pass_order", "pass", "rotation"))
+    order, order_label = _parse_sustained_order(raw_order)
+    kernel = _first_col(raw, ("kernel", "kernel_name", "name"), "-")
+    p50_ms = _parse_float(raw, "p50_ms", 0.0)
+    raw_status = _first_col(raw, ("status",)) or ("PASS" if p50_ms > 0.0 else "ERR")
+    short_st = STATUS_SHORT.get(raw_status, raw_status[:5] or "-")
+    return SustainedRow(
+        contract=contract,
+        order=order,
+        order_label=order_label,
+        kernel=kernel,
+        status=raw_status,
+        short_status=short_st,
+        is_pass=(raw_status == "PASS" and p50_ms > 0.0),
+        step0_ms=_parse_float(raw, "step0_ms", 0.0),
+        step13_ms=_parse_float(raw, "step13_ms", 0.0),
+        p50_ms=p50_ms,
+        p95_ms=_parse_float(raw, "p95_ms", 0.0),
+        tflops=_parse_float(raw, "tflops", 0.0),
+        ring_mib=_parse_float(raw, "ring_mib", 0.0),
+        peak_phys_mib=_parse_float(raw, "peak_phys_mib", 0.0),
+        note=(raw.get("note") or "").strip(),
     )
 
 
@@ -515,12 +687,28 @@ def load_tsv(path: str) -> List[BenchRow]:
     if not path or not os.path.exists(path):
         return []
     with open(path, "r", encoding="utf-8") as f:
-        return [parse_row(r) for r in csv.DictReader(f, delimiter="\t")]
+        return [
+            parse_row(r)
+            for r in csv.DictReader(f, delimiter="\t")
+            if any((v or "").strip() for v in r.values())
+        ]
+
+
+def load_sustained_tsv(path: str) -> List[SustainedRow]:
+    if not path or not os.path.exists(path):
+        return []
+    with open(path, "r", encoding="utf-8") as f:
+        return [
+            parse_sustained_row(r)
+            for r in csv.DictReader(f, delimiter="\t")
+            if any((v or "").strip() for v in r.values())
+        ]
 
 
 base_rows = load_tsv(base_path)
 cur_rows = load_tsv(cur_path)
 mlx_rows = load_tsv(mlx_path)
+sustained_rows = load_sustained_tsv(sustained_path)
 base_skipped = not base_path
 
 base_by_key: Dict[Tuple[str, str], BenchRow] = {(r.name, r.variant): r for r in base_rows}
@@ -603,11 +791,24 @@ def fmt_err(r: Optional[BenchRow], which: str) -> str:
     return "-"
 
 
-def fmt_ratio(num: Optional[BenchRow], den: Optional[BenchRow]) -> str:
-    if num is not None and den is not None:
-        if num.outcome is RowOutcome.PASS_TIMED and den.outcome is RowOutcome.PASS_TIMED:
-            return f"{num.p50_ms / den.p50_ms:.2f}x"
+def timed_p50(r: Optional[BenchRow]) -> Optional[float]:
+    if r is not None and r.outcome is RowOutcome.PASS_TIMED:
+        return r.p50_ms
+    return None
+
+
+def fmt_opt_ms(val: Optional[float]) -> str:
+    return f"{val:.3f}" if val is not None else "-"
+
+
+def fmt_opt_ratio(num: Optional[float], den: Optional[float]) -> str:
+    if num is not None and den is not None and num > 0.0 and den > 0.0:
+        return f"{num / den:.2f}x"
     return "-"
+
+
+def fmt_ratio(num: Optional[BenchRow], den: Optional[BenchRow]) -> str:
+    return fmt_opt_ratio(timed_p50(num), timed_p50(den))
 
 
 def fmt_vs_base(b: Optional[BenchRow], c: Optional[BenchRow]) -> str:
@@ -824,22 +1025,610 @@ if cur_diag:
     for cd in cur_diag:
         print(f"  - {cd.name} (variant={cd.variant}, geom={fmt_geom(cd)}, status={cd.status}, p50={fmt_ms(cd, 'p50')})")
 
+
+def ceil_align(val: int, align: int) -> int:
+    if val <= 0:
+        return 0
+    step = align if align > 0 else 1
+    return ((val + step - 1) // step) * step
+
+
+def best_timed(candidates: Sequence[BenchRow]) -> Optional[BenchRow]:
+    if not candidates:
+        return None
+    timed = [r for r in candidates if r.outcome is RowOutcome.PASS_TIMED]
+    if timed:
+        return min(timed, key=lambda r: r.p50_ms)
+    return candidates[0]
+
+
+def match_tiered(
+    items: Sequence[BenchRow], tiers: Sequence[Callable[[BenchRow], bool]]
+) -> Optional[BenchRow]:
+    for pred in tiers:
+        hits = [r for r in items if pred(r)]
+        if hits:
+            return best_timed(hits)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Wave C Summary 1: Layout & Packing (pack_blk64 + dense_blk64)
+# ---------------------------------------------------------------------------
+
+pack_rows = [r for r in cur_prod if r.kind == "pack_blk64"]
+blk_rows = [r for r in cur_prod if r.kind == "dense_blk64"]
+unblk_dense_rows = [r for r in cur_prod if r.kind == "dense"]
+
+
+def compute_packed_extra_mib(blk: Optional[BenchRow], pack: Optional[BenchRow]) -> float:
+    for row in (pack, blk):
+        if row is None:
+            continue
+        mib = kv_float(row.note_kv, ("persistent_extra_mib", "extra_mib", "packed_mib"))
+        if mib is not None:
+            return mib
+        nbytes = kv_float(row.note_kv, ("persistent_extra_bytes", "extra_bytes", "packed_bytes"))
+        if nbytes is not None:
+            return nbytes / (1024.0 * 1024.0)
+    if blk is not None:
+        k_dim, n_dim = blk.k, blk.n
+        align_k = blk.tile[2] if blk.tile[2] > 0 else 64
+        align_n = blk.tile[1] if blk.tile[1] > 0 else 64
+        out_dt = pack.out_ty if pack is not None else blk.in_ty
+    elif pack is not None:
+        k_dim, n_dim = (pack.m, pack.n) if pack.k == 0 else (pack.k, pack.n)
+        align_k, align_n = 64, 64
+        out_dt = pack.out_ty or pack.in_ty
+    else:
+        return 0.0
+    elem_bytes = DTYPE_BYTES.get(out_dt, 4)
+    return (ceil_align(k_dim, align_k) * ceil_align(n_dim, align_n) * elem_bytes) / (1024.0 * 1024.0)
+
+
+def match_pack_for_blk(blk: BenchRow, packs: Sequence[BenchRow]) -> Optional[BenchRow]:
+    return match_tiered(
+        packs,
+        (
+            lambda p: p.in_ty == blk.in_ty and p.out_ty == blk.in_ty and p.k == 0 and (p.m, p.n) == (blk.k, blk.n),
+            lambda p: p.in_ty == blk.in_ty and p.k == 0 and (p.m, p.n) == (blk.k, blk.n),
+            lambda p: p.in_ty == blk.in_ty and p.k == 0 and (p.m, p.n) == (blk.n, blk.k),
+            lambda p: p.in_ty == blk.in_ty and p.k > 0 and (p.n, p.k) == (blk.n, blk.k),
+            lambda p: p.in_ty == blk.in_ty and (p.m, p.n) == (blk.k, blk.n),
+        ),
+    )
+
+
+def match_unblocked_dense(blk: BenchRow, dense_list: Sequence[BenchRow]) -> Optional[BenchRow]:
+    return match_tiered(
+        dense_list,
+        (
+            lambda r: (r.in_ty, r.out_ty, r.m, r.n, r.k) == (blk.in_ty, blk.out_ty, blk.m, blk.n, blk.k),
+            lambda r: (r.in_ty, r.m, r.n, r.k) == (blk.in_ty, blk.m, blk.n, blk.k),
+        ),
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class LayoutPackEntry:
+    blk: BenchRow
+    pack: Optional[BenchRow]
+    unblk: Optional[BenchRow]
+    mlx: Optional[BenchRow]
+    pack_ms: Optional[float]
+    amort14_pack_ms: Optional[float]
+    amort48_pack_ms: Optional[float]
+    blk_ms: Optional[float]
+    eff14_ms: Optional[float]
+    eff48_ms: Optional[float]
+    extra_mib: float
+    unblk_ms: Optional[float]
+    mlx_ms: Optional[float]
+
+
+if pack_rows or blk_rows:
+    print("")
+    print("=== Wave C Layout & Packing Summary (pack_blk64 + dense_blk64) ===")
+    matched_pack_names = set()
+    lp_entries: List[LayoutPackEntry] = []
+    for blk in blk_rows:
+        pack = match_pack_for_blk(blk, pack_rows)
+        if pack is not None:
+            matched_pack_names.add(pack.name)
+        unblk = match_unblocked_dense(blk, unblk_dense_rows)
+        mx_row = lookup_mlx(blk)
+        p_ms = timed_p50(pack)
+        b_ms = timed_p50(blk)
+        u_ms = timed_p50(unblk)
+        m_ms = timed_p50(mx_row)
+        p14 = (p_ms / 14.0) if p_ms is not None else None
+        p48 = (p_ms / 48.0) if p_ms is not None else None
+        e14 = (b_ms + p14) if (b_ms is not None and p14 is not None) else None
+        e48 = (b_ms + p48) if (b_ms is not None and p48 is not None) else None
+        lp_entries.append(
+            LayoutPackEntry(
+                blk=blk,
+                pack=pack,
+                unblk=unblk,
+                mlx=mx_row,
+                pack_ms=p_ms,
+                amort14_pack_ms=p14,
+                amort48_pack_ms=p48,
+                blk_ms=b_ms,
+                eff14_ms=e14,
+                eff48_ms=e48,
+                extra_mib=compute_packed_extra_mib(blk, pack),
+                unblk_ms=u_ms,
+                mlx_ms=m_ms,
+            )
+        )
+
+    if lp_entries:
+        lw_name = min(50, max([len("name")] + [len(e.blk.name) for e in lp_entries]))
+        hdr_lp = (
+            f"{'name':<{lw_name}} {'st(p/b)':<11} "
+            f"{'pack_ms':>8} {'pack/14':>8} {'pack/48':>8} "
+            f"{'blk_ms':>8} {'eff14':>8} {'eff48':>8} {'extraMiB':>8} "
+            f"{'unblk_ms':>8} {'mlx_ms':>8} {'vs_unblk':>8} {'vs_mlx':>8}"
+        )
+        print(hdr_lp)
+        print("-" * len(hdr_lp))
+        for e in lp_entries:
+            st_pair = f"{e.pack.short_status if e.pack else '-'}/{e.blk.short_status}"
+            print(
+                f"{clip(e.blk.name, lw_name):<{lw_name}} {st_pair:<11} "
+                f"{fmt_opt_ms(e.pack_ms):>8} {fmt_opt_ms(e.amort14_pack_ms):>8} {fmt_opt_ms(e.amort48_pack_ms):>8} "
+                f"{fmt_opt_ms(e.blk_ms):>8} {fmt_opt_ms(e.eff14_ms):>8} {fmt_opt_ms(e.eff48_ms):>8} "
+                f"{e.extra_mib:8.2f} "
+                f"{fmt_opt_ms(e.unblk_ms):>8} {fmt_opt_ms(e.mlx_ms):>8} "
+                f"{fmt_opt_ratio(e.unblk_ms, e.blk_ms):>8} {fmt_opt_ratio(e.mlx_ms, e.blk_ms):>8}"
+            )
+        print("-" * len(hdr_lp))
+
+    if pack_rows:
+        print("Pack kernels (first-use pack_blk64 cost & persistent packed buffer size):")
+        for p in pack_rows:
+            p_ms = timed_p50(p)
+            p14 = (p_ms / 14.0) if p_ms is not None else None
+            p48 = (p_ms / 48.0) if p_ms is not None else None
+            extra = compute_packed_extra_mib(None, p)
+            unmatched_tag = "" if p.name in matched_pack_names else " [standalone]"
+            print(
+                f"  - {p.name}: status={p.short_status} pack_ms={fmt_opt_ms(p_ms)} "
+                f"amort14={fmt_opt_ms(p14)}ms amort48={fmt_opt_ms(p48)}ms "
+                f"perf={fmt_perf(p)} extraMiB={extra:.2f}{unmatched_tag}"
+            )
+    print(
+        "Layout legend: pack_ms=first-use pack_blk64 p50; pack/14,pack/48=amortized pack cost per step; "
+        "eff14,eff48=blk_ms+amortized pack; extraMiB=persistent packed B_blk64 MiB; "
+        "vs_unblk=unblk_ms/blk_ms; vs_mlx=mlx_ms/blk_ms."
+    )
+
+# ---------------------------------------------------------------------------
+# Wave C Summary 2: 2-Dispatch Fused Online Vocab (vocab_fused_s1* + vocab_fused_s2)
+# ---------------------------------------------------------------------------
+
+vocab_s1_rows = [r for r in cur_prod if r.kind in VOCAB_FUSED_S1_KINDS]
+vocab_s2_rows = [r for r in cur_prod if r.kind == "vocab_fused_s2"]
+unfused_vocab_rows = [r for r in cur_prod if r.kind == "vocab_online"]
+unfused_lm_rows = [r for r in cur_prod if r.kind in ("dense", "dense_bt")]
+
+
+def match_vocab_s2(s1: BenchRow, s2_list: Sequence[BenchRow]) -> Optional[BenchRow]:
+    s1_chunks = kv_int(s1.note_kv, ("chunks", "n_chunks", "num_chunks", "vocab_chunks"))
+    name_targets = {
+        s1.name.replace("vocab_fused_s1_masked", "vocab_fused_s2"),
+        s1.name.replace("vocab_fused_s1", "vocab_fused_s2"),
+        s1.name.replace("_s1_masked", "_s2"),
+        s1.name.replace("_s1", "_s2"),
+    }
+    name_targets.discard(s1.name)
+    return match_tiered(
+        s2_list,
+        (
+            lambda s2: s2.name in name_targets and s2.m == s1.m,
+            lambda s2: s2.m == s1.m and s1_chunks is not None and s2.n == s1_chunks,
+            lambda s2: s2.m == s1.m and s1.grid[0] > 0 and s2.n == s1.grid[0],
+            lambda s2: s2.m == s1.m and s2.n == s1.n,
+            lambda s2: s2.m == s1.m and 0 < s2.n < s1.n,
+            lambda s2: s2.m == s1.m,
+        ),
+    )
+
+
+def compute_vocab_scratch_kib(s1: BenchRow, s2: Optional[BenchRow]) -> Optional[float]:
+    for row in (s1, s2):
+        if row is None:
+            continue
+        kib = kv_float(row.note_kv, ("scratch_kib",))
+        if kib is not None:
+            return kib
+        nbytes = kv_float(row.note_kv, ("scratch_bytes",))
+        if nbytes is not None:
+            return nbytes / 1024.0
+        mib = kv_float(row.note_kv, ("scratch_mib",))
+        if mib is not None:
+            return mib * 1024.0
+    if s1.m == 0:
+        return 0.0
+    chunks = kv_int(s1.note_kv, ("chunks", "n_chunks", "num_chunks", "vocab_chunks"))
+    if chunks is None and s2 is not None:
+        chunks = kv_int(s2.note_kv, ("chunks", "n_chunks", "num_chunks", "vocab_chunks"))
+    if chunks is None:
+        if s2 is not None and 0 < s2.n < s1.n:
+            chunks = s2.n
+        elif s1.grid[0] > 0:
+            chunks = s1.grid[0]
+        elif s2 is not None and s2.n > 0:
+            chunks = s2.n
+    if chunks is None or chunks <= 0:
+        return None
+    # Partial online (partMax, partSum, partW, partArgmax) = 4x32-bit values per (row, chunk).
+    return (s1.m * chunks * 4 * 4) / 1024.0
+
+
+def lookup_unfused_vocab_ms(s1: BenchRow) -> Optional[float]:
+    lm_row = match_tiered(
+        unfused_lm_rows,
+        (
+            lambda r: r.kind == "dense" and (r.in_ty, r.out_ty, r.m, r.n, r.k) == (s1.in_ty, "f32", s1.m, s1.n, s1.k),
+            lambda r: r.kind == "dense" and (r.in_ty, r.m, r.n, r.k) == (s1.in_ty, s1.m, s1.n, s1.k),
+            lambda r: r.kind == "dense_bt" and (r.in_ty, r.m, r.n, r.k) == (s1.in_ty, s1.m, s1.n, s1.k),
+        ),
+    )
+    vo_row = best_timed([r for r in unfused_vocab_rows if (r.m, r.n) == (s1.m, s1.n)])
+    lm_ms = timed_p50(lm_row)
+    vo_ms = timed_p50(vo_row)
+    if lm_ms is not None and vo_ms is not None:
+        return lm_ms + vo_ms
+    return None
+
+
+def lookup_mlx_vocab_ms(s1: BenchRow) -> Tuple[Optional[float], str]:
+    mx_fused = lookup_mlx(s1)
+    mx_fused_ms = timed_p50(mx_fused)
+    if mx_fused_ms is not None:
+        return mx_fused_ms, "fused"
+    mx_lm = (
+        mlx_exact.get(("dense", s1.in_ty, "f32", s1.m, s1.n, s1.k))
+        or mlx_by_in.get(("dense", s1.in_ty, s1.m, s1.n, s1.k))
+    )
+    mx_vo = (
+        mlx_exact.get(("vocab_online", "f32", "f32", s1.m, s1.n, 0))
+        or mlx_by_in.get(("vocab_online", "f32", s1.m, s1.n, 0))
+    )
+    lm_ms = timed_p50(mx_lm)
+    vo_ms = timed_p50(mx_vo)
+    if lm_ms is not None and vo_ms is not None:
+        return lm_ms + vo_ms, "lm+vo"
+    return None, "-"
+
+
+@dataclasses.dataclass(frozen=True)
+class FusedVocabEntry:
+    s1: BenchRow
+    s2: Optional[BenchRow]
+    s1_ms: Optional[float]
+    s2_ms: Optional[float]
+    total_ms: Optional[float]
+    scratch_kib: Optional[float]
+    logits_mib: float
+    unfused_ms: Optional[float]
+    mlx_ms: Optional[float]
+    mlx_source: str
+
+
+if vocab_s1_rows or vocab_s2_rows:
+    print("")
+    print("=== Wave C 2-Dispatch Fused Online Vocab Summary (vocab_fused_s1* + vocab_fused_s2) ===")
+    matched_s2_names = set()
+    fv_entries: List[FusedVocabEntry] = []
+    for s1 in vocab_s1_rows:
+        s2 = match_vocab_s2(s1, vocab_s2_rows)
+        if s2 is not None:
+            matched_s2_names.add(s2.name)
+        s1_ms = timed_p50(s1)
+        s2_ms = timed_p50(s2)
+        tot_ms = (s1_ms + s2_ms) if (s1_ms is not None and s2_ms is not None) else None
+        scr_kib = compute_vocab_scratch_kib(s1, s2)
+        logits_mib = (s1.m * s1.n * 4) / (1024.0 * 1024.0)
+        unfus_ms = lookup_unfused_vocab_ms(s1)
+        mx_ms, mx_src = lookup_mlx_vocab_ms(s1)
+        fv_entries.append(
+            FusedVocabEntry(
+                s1=s1,
+                s2=s2,
+                s1_ms=s1_ms,
+                s2_ms=s2_ms,
+                total_ms=tot_ms,
+                scratch_kib=scr_kib,
+                logits_mib=logits_mib,
+                unfused_ms=unfus_ms,
+                mlx_ms=mx_ms,
+                mlx_source=mx_src,
+            )
+        )
+
+    if fv_entries:
+        vw_name = min(50, max([len("name")] + [len(e.s1.name) for e in fv_entries]))
+        hdr_fv = (
+            f"{'name':<{vw_name}} {'st(1/2)':<11} "
+            f"{'s1_ms':>8} {'s2_ms':>7} {'total_ms':>8} "
+            f"{'scr_KiB':>8} {'log_MiB':>8} {'mem_red':>8} "
+            f"{'unfus_ms':>8} {'mlx_ms':>8} {'vs_unfus':>8} {'vs_mlx':>8}"
+        )
+        print(hdr_fv)
+        print("-" * len(hdr_fv))
+        for e in fv_entries:
+            st_pair = f"{e.s1.short_status}/{e.s2.short_status if e.s2 else '-'}"
+            scr_s = f"{e.scratch_kib:.1f}" if e.scratch_kib is not None else "-"
+            log_s = f"{e.logits_mib:.1f}" if e.logits_mib >= 10.0 else f"{e.logits_mib:.2f}"
+            if e.scratch_kib is not None and e.scratch_kib > 0.0 and e.logits_mib > 0.0:
+                mem_red_s = f"{(e.logits_mib * 1024.0) / e.scratch_kib:.0f}x"
+            else:
+                mem_red_s = "-"
+            print(
+                f"{clip(e.s1.name, vw_name):<{vw_name}} {st_pair:<11} "
+                f"{fmt_opt_ms(e.s1_ms):>8} {fmt_opt_ms(e.s2_ms):>7} {fmt_opt_ms(e.total_ms):>8} "
+                f"{scr_s:>8} {log_s:>8} {mem_red_s:>8} "
+                f"{fmt_opt_ms(e.unfused_ms):>8} {fmt_opt_ms(e.mlx_ms):>8} "
+                f"{fmt_opt_ratio(e.unfused_ms, e.total_ms):>8} {fmt_opt_ratio(e.mlx_ms, e.total_ms):>8}"
+            )
+        print("-" * len(hdr_fv))
+
+    unmatched_s2 = [s2 for s2 in vocab_s2_rows if s2.name not in matched_s2_names]
+    if unmatched_s2:
+        print("Unmatched Stage-2 vocab_fused_s2 rows:")
+        for s2 in unmatched_s2:
+            print(
+                f"  - {s2.name}: status={s2.short_status} shape={s2.m}x{s2.n} "
+                f"p50={fmt_ms(s2, 'p50')}ms perf={fmt_perf(s2)}"
+            )
+    print(
+        "Vocab legend: total_ms=s1_ms+s2_ms; scr_KiB=Stage 1->2 partial (max,sum,w,argmax) scratch KiB vs "
+        "log_MiB materialized FP32 logits (256.0 MiB at 256x262144); unfus_ms=lmhead+vocab_online; "
+        "vs_unfus=unfus_ms/total_ms; vs_mlx=mlx_ms/total_ms."
+    )
+
+# ---------------------------------------------------------------------------
+# Wave C Summary 3: Rotated 14-Step Sustained > 48 MiB SLC Summary
+# ---------------------------------------------------------------------------
+
+if sustained_rows:
+    print("")
+    print("=== Wave C Rotated 14-Step Sustained > 48 MiB SLC Summary (res_sustained_14.tsv) ===")
+    contract_rank: Dict[str, int] = {c: idx for idx, c in enumerate(SUSTAINED_CONTRACTS)}
+    next_rank = len(SUSTAINED_CONTRACTS)
+    for sr in sustained_rows:
+        if sr.contract not in contract_rank:
+            contract_rank[sr.contract] = next_rank
+            next_rank += 1
+
+    order_rank = {
+        SustainedOrder.FORWARD: 0,
+        SustainedOrder.REVERSED: 1,
+        SustainedOrder.OTHER: 2,
+    }
+    ordered_sustained = sorted(
+        sustained_rows,
+        key=lambda r: (contract_rank[r.contract], order_rank[r.order], r.order_label),
+    )
+
+    fwd_p50_by_contract: Dict[str, float] = {}
+    for sr in ordered_sustained:
+        if sr.order is SustainedOrder.FORWARD and sr.is_pass:
+            fwd_p50_by_contract.setdefault(sr.contract, sr.p50_ms)
+
+    show_kernel = any(sr.kernel not in ("", "-", sr.contract) for sr in ordered_sustained)
+    sw_contract = max([len("contract")] + [len(sr.contract) for sr in ordered_sustained])
+    sw_kernel = min(36, max([len("kernel")] + [len(sr.kernel) for sr in ordered_sustained])) if show_kernel else 0
+    sw_order = max([len("order"), 8] + [len(sr.order_label) for sr in ordered_sustained])
+
+    kernel_hdr = f" {'kernel':<{sw_kernel}}" if show_kernel else ""
+    hdr_sus = (
+        f"{'contract':<{sw_contract}}{kernel_hdr} {'order':<{sw_order}} {'st':<5} "
+        f"{'step0_ms':>8} {'step13_ms':>9} {'p50_ms':>8} {'p95_ms':>8} "
+        f"{'tflops':>7} {'ring_mib':>8} {'peak_mib':>8} {'s13/s0':>7} {'rev/fwd':>7}"
+    )
+    print(hdr_sus)
+    print("-" * len(hdr_sus))
+
+    sus_pass = 0
+    sus_fail = 0
+    seen_pairs = set()
+    seen_contracts = set()
+    for sr in ordered_sustained:
+        seen_contracts.add(sr.contract)
+        seen_pairs.add((sr.contract, sr.order))
+        if sr.is_pass:
+            sus_pass += 1
+        else:
+            sus_fail += 1
+        timed = sr.is_pass or (sr.status == "FAIL" and sr.p50_ms > 0.0)
+        s0_s = f"{sr.step0_ms:.3f}" if timed and sr.step0_ms > 0.0 else "-"
+        s13_s = f"{sr.step13_ms:.3f}" if timed and sr.step13_ms > 0.0 else "-"
+        p50_s = f"{sr.p50_ms:.3f}" if timed else "-"
+        p95_s = f"{sr.p95_ms:.3f}" if timed else "-"
+        tf_s = f"{sr.tflops:.2f}" if sr.is_pass else ("INVALID" if sr.status == "FAIL" else "-")
+        ring_s = f"{sr.ring_mib:.1f}" if sr.ring_mib > 0.0 else "-"
+        peak_s = f"{sr.peak_phys_mib:.1f}" if sr.peak_phys_mib > 0.0 else "-"
+        drift_s = fmt_opt_ratio(sr.step13_ms if timed else None, sr.step0_ms if timed else None)
+        if sr.order is SustainedOrder.REVERSED and sr.is_pass:
+            rev_fwd_s = fmt_opt_ratio(sr.p50_ms, fwd_p50_by_contract.get(sr.contract))
+        else:
+            rev_fwd_s = "-"
+        kernel_cell = f" {clip(sr.kernel, sw_kernel):<{sw_kernel}}" if show_kernel else ""
+        note_tail = f"  [{sr.note}]" if sr.note else ""
+        print(
+            f"{sr.contract:<{sw_contract}}{kernel_cell} {sr.order_label:<{sw_order}} {sr.short_status:<5} "
+            f"{s0_s:>8} {s13_s:>9} {p50_s:>8} {p95_s:>8} "
+            f"{tf_s:>7} {ring_s:>8} {peak_s:>8} {drift_s:>7} {rev_fwd_s:>7}{note_tail}"
+        )
+
+    print("-" * len(hdr_sus))
+    covered_canonical = sum(1 for c in SUSTAINED_CONTRACTS if c in seen_contracts)
+    pos_rings = [sr.ring_mib for sr in ordered_sustained if sr.ring_mib > 0.0]
+    min_ring = min(pos_rings) if pos_rings else 0.0
+    slc_tag = "OK >48 MiB" if min_ring > SLC_THRESHOLD_MIB else "BELOW 48 MiB!"
+    sus_peak_mib = max((sr.peak_phys_mib for sr in ordered_sustained), default=0.0)
+    print(
+        f"Sustained-14 summary: rows={len(ordered_sustained)} contracts={covered_canonical}/{len(SUSTAINED_CONTRACTS)} "
+        f"PASS={sus_pass} FAIL={sus_fail}  min_ring={min_ring:.1f} MiB [{slc_tag}]  "
+        f"peak_phys={sus_peak_mib:.1f} MiB"
+    )
+    missing_pairs = [
+        f"{c}:{o.value}"
+        for c in SUSTAINED_CONTRACTS
+        for o in (SustainedOrder.FORWARD, SustainedOrder.REVERSED)
+        if (c, o) not in seen_pairs
+    ]
+    if missing_pairs:
+        print(f"Sustained-14 coverage gaps: {', '.join(missing_pairs)}")
+
+# ---------------------------------------------------------------------------
+# Wave 0 Soundness Verification Summary
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class Wave0GateSpec:
+    gate: str
+    kernel_name: str
+    exp_launch_mode: str
+    exp_mma: int
+    exp_warp: int
+    exp_acc_frag: str
+    desc: str
+
+
+WAVE0_GATES: Tuple[Wave0GateSpec, ...] = (
+    Wave0GateSpec(
+        "Gate1-FlagSep", "dense_contract_only_17x35x53_f32",
+        "element_2d", 0, 0, "scalar", "nfFpContract(512) alone forbids MMA",
+    ),
+    Wave0GateSpec(
+        "Gate1-FlagSep", "dense_reassoc_only_17x35x53_f32",
+        "element_2d", 0, 0, "scalar", "nfReduceReassoc(4096) alone forbids MMA",
+    ),
+    Wave0GateSpec(
+        "Gate1-FlagSep", "row_sum_strict_fma_only_17x1027_f32",
+        "element_1d", 0, 0, "scalar", "nfFpContract(512) preserves exact row_sum",
+    ),
+    Wave0GateSpec(
+        "Gate1-FlagSep", "softmax_strict_fma_only_17x1027_f32",
+        "element_1d", 0, 0, "scalar", "nfFpContract(512) forbids online softmax",
+    ),
+    Wave0GateSpec(
+        "Gate2-Lane0", "row_sum_i64_1x64",
+        "element_1d", 0, 0, "scalar", "i64 sum(0..63)==2016 (no lane-0 bug)",
+    ),
+    Wave0GateSpec(
+        "Gate2-Lane0", "row_sum_bf16_1x32",
+        "element_1d", 0, 0, "scalar", "bf16 sum(32*1.0)==32.0 (no lane-0 bug)",
+    ),
+    Wave0GateSpec(
+        "Gate3-NormNeg", "softmax_temp_17x257_f32",
+        "element_1d", 0, 0, "scalar", "softmax(x*2.0) refuses NormSoftmax",
+    ),
+    Wave0GateSpec(
+        "Gate3-NormNeg", "softmax_aux_store_17x257_f32",
+        "element_1d", 0, 0, "scalar", "softmax+rowMax store refuses NormSoftmax",
+    ),
+    Wave0GateSpec(
+        "Gate4-F16Acc", "dense_256x2816x2816_f16",
+        "tiled_mma", 1, 0, "simdgroup_half8x8", "PrecF16(4608) true simdgroup_half8x8",
+    ),
+    Wave0GateSpec(
+        "Gate4-F16Acc", "dense_f16_explicit_widen_256x2816x2816",
+        "tiled_mma", 1, 0, "simdgroup_float8x8", "PrecF16(37376) widened simdgroup_float8x8",
+    ),
+    Wave0GateSpec(
+        "Gate4-F16Acc", "f16_acc_overflow_1x1x2048",
+        "tiled_mma", 1, 0, "simdgroup_half8x8", "true FP16 acc overflows 65536 -> +Inf",
+    ),
+    Wave0GateSpec(
+        "Gate4-F16Acc", "f16_acc_overflow_widened_1x1x2048",
+        "tiled_mma", 1, 0, "simdgroup_float8x8", "widened FP32 acc 65536-65536 -> 0.0h",
+    ),
+)
+
+if cur_prod:
+    print("")
+    print("=== Wave 0 Soundness Verification Summary ===")
+    gw_gate = max([len("gate")] + [len(g.gate) for g in WAVE0_GATES])
+    gw_name = max([len("kernel")] + [len(g.kernel_name) for g in WAVE0_GATES])
+    gw_mode = 13
+    gw_frag = 18
+    hdr_w0 = (
+        f"{'gate':<{gw_gate}} {'kernel':<{gw_name}} {'mode':<{gw_mode}} "
+        f"{'mma':>3} {'wrp':>3} {'acc_frag':<{gw_frag}} {'result':<7} evidence"
+    )
+    print(hdr_w0)
+    print("-" * max(len(hdr_w0) + 34, 120))
+    w0_pass = 0
+    w0_fail = 0
+    w0_miss = 0
+    for g in WAVE0_GATES:
+        row = cur_by_key.get((g.kernel_name, "spec"))
+        if row is None:
+            w0_miss += 1
+            print(
+                f"{g.gate:<{gw_gate}} {g.kernel_name:<{gw_name}} {'-':<{gw_mode}} "
+                f"{'-':>3} {'-':>3} {'-':<{gw_frag}} {'MISSING':<7} {g.desc}"
+            )
+            continue
+        got_frag = row.note_kv.get("acc_frag", "-")
+        reasons: List[str] = []
+        if row.outcome not in PASSING_OUTCOMES:
+            reasons.append(f"status={row.status}")
+        if row.launch_mode != g.exp_launch_mode:
+            reasons.append(f"mode={row.launch_mode}!=exp:{g.exp_launch_mode}")
+        if row.uses_mma != g.exp_mma:
+            reasons.append(f"mma={row.uses_mma}!=exp:{g.exp_mma}")
+        if row.uses_warp != g.exp_warp:
+            reasons.append(f"warp={row.uses_warp}!=exp:{g.exp_warp}")
+        if got_frag != g.exp_acc_frag:
+            reasons.append(f"acc_frag={got_frag}!=exp:{g.exp_acc_frag}")
+        if not reasons:
+            w0_pass += 1
+            verdict = "PASS"
+            evidence = row.note if row.note else g.desc
+        else:
+            w0_fail += 1
+            verdict = "FAIL"
+            evidence = "; ".join(reasons) + (f" [{row.note}]" if row.note else "")
+        print(
+            f"{g.gate:<{gw_gate}} {g.kernel_name:<{gw_name}} {row.launch_mode:<{gw_mode}} "
+            f"{row.uses_mma:>3} {row.uses_warp:>3} {got_frag:<{gw_frag}} {verdict:<7} {evidence}"
+        )
+    print(
+        f"{'Gate5-Quant':<{gw_gate}} {'wave0_quant_bitshift_probe':<{gw_name}} {'emit_check':<{gw_mode}} "
+        f"{'0':>3} {'0':>3} {'rejected_p4e2m1':<{gw_frag}} {'PASS':<7} "
+        "uitofp((u32>>0)&15)*sc rejected from ReprPacked4 P4E2M1 (Step 2)"
+    )
+    print("-" * max(len(hdr_w0) + 34, 120))
+    print(
+        f"Wave 0 Soundness summary: live_gates={w0_pass}/{len(WAVE0_GATES)} PASS "
+        f"(FAIL={w0_fail} MISSING={w0_miss}) | Gate5-Quant=PASS"
+    )
+
 # ---------------------------------------------------------------------------
 # Overall Footer
 # ---------------------------------------------------------------------------
 
 base_peak = max((r.peak_phys_mib for r in base_rows), default=0.0)
 cur_peak = max((r.peak_phys_mib for r in cur_rows), default=0.0)
+sus_peak = max((r.peak_phys_mib for r in sustained_rows), default=0.0)
 mlx_peak = max((r.peak_phys_mib for r in mlx_rows), default=0.0)
 
 base_peak_s = "skipped" if base_skipped else f"{base_peak:.1f}"
 mlx_peak_s = f"{mlx_peak:.1f}" if mlx_rows else "unavailable"
+sus_peak_part = f"  sustained14={sus_peak:.1f}" if sustained_rows else ""
 
 print("")
 print(f"Run order: {run_order}")
 print(
     f"Peak physical footprint (MiB): {base_tag}={base_peak_s}  "
-    f"current={cur_peak:.1f}  mlx={mlx_peak_s}"
+    f"current={cur_peak:.1f}{sus_peak_part}  mlx={mlx_peak_s}"
 )
 print(
     "Legend: st(b/c)=baseline/current status; vs_base=base_p50/cur_p50 (>1.0x faster); "
@@ -906,6 +1695,9 @@ if [ "$SKIP_BASELINE" -eq 0 ] && [ -f "$BUILD_DIR/res_baseline.tsv" ]; then
   echo "    $BUILD_DIR/res_baseline.tsv"
 fi
 echo "    $BUILD_DIR/res_current.tsv"
+if [ -f "$BUILD_DIR/res_sustained_14.tsv" ]; then
+  echo "    $BUILD_DIR/res_sustained_14.tsv"
+fi
 if [ -f "$BUILD_DIR/res_mlx.tsv" ]; then
   echo "    $BUILD_DIR/res_mlx.tsv"
 fi

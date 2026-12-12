@@ -12,6 +12,7 @@
 ||| `SemScPushWrite`, `SemScPull`).
 module UOp.Emit.TPU.Types
 
+import Data.Bits
 import Data.List
 import Data.Nat
 import Data.String
@@ -25,7 +26,7 @@ import UOp.Types
 
 -- 1. Ironwood+ Data Types & Explicit Memory Hierarchy
 
-||| Closed Google TPU v7 Ironwood+ element data types.
+||| Closed Google TPU element data types (Ironwood+ compute + index/packed descriptors).
 public export
 data TpuDType
   = TpuF8E4M3FN
@@ -34,6 +35,8 @@ data TpuDType
   | TpuF32
   | TpuS32
   | TpuI4Packed
+  | TpuS64
+  | TpuU32
 
 public export
 tpuDTypeCode : TpuDType -> Nat
@@ -43,6 +46,8 @@ tpuDTypeCode TpuBF16     = 2
 tpuDTypeCode TpuF32      = 3
 tpuDTypeCode TpuS32      = 4
 tpuDTypeCode TpuI4Packed = 5
+tpuDTypeCode TpuS64      = 6
+tpuDTypeCode TpuU32      = 7
 
 public export
 Eq TpuDType where
@@ -56,6 +61,8 @@ tpuDTypeName TpuBF16     = "bf16"
 tpuDTypeName TpuF32      = "f32"
 tpuDTypeName TpuS32      = "i32"
 tpuDTypeName TpuI4Packed = "i4"
+tpuDTypeName TpuS64      = "i64"
+tpuDTypeName TpuU32      = "ui32"
 
 public export
 Show TpuDType where
@@ -69,6 +76,8 @@ tpuDTypeBits TpuBF16     = 16
 tpuDTypeBits TpuF32      = 32
 tpuDTypeBits TpuS32      = 32
 tpuDTypeBits TpuI4Packed = 4
+tpuDTypeBits TpuS64      = 64
+tpuDTypeBits TpuU32      = 32
 
 public export
 tpuDTypeZeroLit : TpuDType -> String
@@ -78,6 +87,8 @@ tpuDTypeZeroLit TpuBF16     = "0.000000e+00"
 tpuDTypeZeroLit TpuF32      = "0.000000e+00"
 tpuDTypeZeroLit TpuS32      = "0"
 tpuDTypeZeroLit TpuI4Packed = "0"
+tpuDTypeZeroLit TpuS64      = "0"
+tpuDTypeZeroLit TpuU32      = "0"
 
 public export
 tpuDTypeIsFloat : TpuDType -> Bool
@@ -87,6 +98,8 @@ tpuDTypeIsFloat TpuBF16     = True
 tpuDTypeIsFloat TpuF32      = True
 tpuDTypeIsFloat TpuS32      = False
 tpuDTypeIsFloat TpuI4Packed = False
+tpuDTypeIsFloat TpuS64      = False
+tpuDTypeIsFloat TpuU32      = False
 
 public export
 tpuDTypeIsMxuInput : TpuDType -> Bool
@@ -139,7 +152,71 @@ public export
 Show TpuMemSpace where
   show = memSpaceAttr
 
--- 2. Closed Error ADT (Zero Stringly-Typed Failure Paths)
+-- 2. Closed Error ADT & Structured 4-Field Unsupported Refusal
+
+||| Closed rule enum classifying why a UOp graph is refused by the TPU emitter.
+public export
+data TpuRefusalRule
+  = RuleStrictFpOrder
+  | RuleContractWithoutReassoc
+  | RuleReassocWithoutContract
+  | RulePackedQuantizedInput
+  | RuleIndexedOperand
+  | RuleUnsupportedDType
+  | RuleUnsupportedEpilogue
+  | RuleNonStaticShape
+  | RuleMalformedIr
+
+public export
+tpuRefusalRuleCode : TpuRefusalRule -> Nat
+tpuRefusalRuleCode RuleStrictFpOrder          = 0
+tpuRefusalRuleCode RuleContractWithoutReassoc = 1
+tpuRefusalRuleCode RuleReassocWithoutContract = 2
+tpuRefusalRuleCode RulePackedQuantizedInput   = 3
+tpuRefusalRuleCode RuleIndexedOperand         = 4
+tpuRefusalRuleCode RuleUnsupportedDType       = 5
+tpuRefusalRuleCode RuleUnsupportedEpilogue    = 6
+tpuRefusalRuleCode RuleNonStaticShape         = 7
+tpuRefusalRuleCode RuleMalformedIr            = 8
+
+public export
+Eq TpuRefusalRule where
+  a == b = tpuRefusalRuleCode a == tpuRefusalRuleCode b
+
+public export
+tpuRefusalRuleName : TpuRefusalRule -> String
+tpuRefusalRuleName RuleStrictFpOrder          = "strict-fp-order"
+tpuRefusalRuleName RuleContractWithoutReassoc = "fp-contract-without-reduce-reassoc"
+tpuRefusalRuleName RuleReassocWithoutContract = "reduce-reassoc-without-fp-contract"
+tpuRefusalRuleName RulePackedQuantizedInput   = "packed-quantized-input"
+tpuRefusalRuleName RuleIndexedOperand         = "indexed-operand"
+tpuRefusalRuleName RuleUnsupportedDType       = "unsupported-dtype"
+tpuRefusalRuleName RuleUnsupportedEpilogue    = "unsupported-epilogue"
+tpuRefusalRuleName RuleNonStaticShape         = "non-static-shape"
+tpuRefusalRuleName RuleMalformedIr            = "malformed-ir"
+
+public export
+Show TpuRefusalRule where
+  show = tpuRefusalRuleName
+
+||| Structured 4-field `unsupported` refusal (`what`, `where`, `why`, `guidance`).
+public export
+record TpuRefusal where
+  constructor MkTpuRefusal
+  what      : String
+  whereSite : String
+  why       : TpuRefusalRule
+  guidance  : String
+
+public export
+Eq TpuRefusal where
+  a == b = a.what == b.what && a.whereSite == b.whereSite
+        && a.why == b.why && a.guidance == b.guidance
+
+public export
+Show TpuRefusal where
+  show r = "unsupported[" ++ show r.why ++ "] at " ++ r.whereSite
+        ++ ": " ++ r.what ++ " (guidance: " ++ r.guidance ++ ")"
 
 public export
 data TpuEmitErr
@@ -150,6 +227,7 @@ data TpuEmitErr
   | ErrZeroDim
   | ErrUnsupportedUOp Op
   | ErrMalformedGraph String
+  | ErrUnsupported TpuRefusal
 
 public export
 Eq TpuEmitErr where
@@ -160,6 +238,7 @@ Eq TpuEmitErr where
   ErrZeroDim                  == ErrZeroDim                  = True
   ErrUnsupportedUOp o1        == ErrUnsupportedUOp o2        = o1 == o2
   ErrMalformedGraph m1        == ErrMalformedGraph m2        = m1 == m2
+  ErrUnsupported r1           == ErrUnsupported r2           = r1 == r2
   _                           == _                           = False
 
 public export
@@ -178,6 +257,7 @@ Show TpuEmitErr where
     "unsupported UOp in TPU v7 lowering: " ++ opName o
   show (ErrMalformedGraph msg) =
     "malformed UOp graph for TPU v7 lowering: " ++ msg
+  show (ErrUnsupported r) = show r
 
 -- 3. Typed Hardware Semaphores, HBM & Proof-Carrying VMEM References
 
@@ -618,7 +698,7 @@ formatReplicaGroups : List (List Nat) -> String
 formatReplicaGroups gs =
   let rows  = map (\g => "[" ++ joinWith ", " (map show g) ++ "]") gs
       nRows = length gs
-      nCols = case gs of [] => 0; (g :: _) => length g
+      nCols : Nat = case gs of [] => Z; (g :: _) => length g
   in "dense<[" ++ joinWith ", " rows ++ "]> : tensor<" ++ show nRows ++ "x" ++ show nCols ++ "xi64>"
 
 public export
@@ -657,3 +737,300 @@ freshSsa pfx b = ("%" ++ pfx ++ "_" ++ show b.nextSsa, { nextSsa := S b.nextSsa 
 public export
 finishMlir : MlirBuilder -> String
 finishMlir b = joinWith "\n" (reverse b.linesRev) ++ "\n"
+
+-- 7. Arithmetic Permission Contract, Execution-Rung Tag & Device Binding Plan
+
+||| UOp node flag authorizing FMA contraction ONLY (single source of truth in `UOp.Schedule.Spec`).
+public export
+tpuNfFpContract : Bits16
+tpuNfFpContract = nfFpContractFlag
+
+||| UOp node flag authorizing reduction reassociation / parallel tree combine
+||| (single source of truth in `UOp.Schedule.Spec`).
+public export
+tpuNfReduceReassoc : Bits16
+tpuNfReduceReassoc = nfReduceReassocFlag
+
+||| Combined UOp node flag authorizing both FMA contraction and reduction
+||| reassociation for MXU `stablehlo.dot_general` (single source of truth in `UOp.Schedule.Spec`).
+public export
+tpuNfRelaxedMma : Bits16
+tpuNfRelaxedMma = nfRelaxedMmaFlag
+
+||| Closed arithmetic permission contract parsed ONCE from element dtypes and
+||| `OpReduce` flags so `nfFpContractFlag` and `nfReduceReassocFlag` can
+||| never be conflated downstream.
+public export
+data TpuArithContract
+  = ArithExactInt
+  | ArithFpExactOrder
+  | ArithFpContractOnly
+  | ArithFpReassocOnly
+  | ArithFpContractReassoc
+
+public export
+tpuArithContractCode : TpuArithContract -> Nat
+tpuArithContractCode ArithExactInt          = 0
+tpuArithContractCode ArithFpExactOrder      = 1
+tpuArithContractCode ArithFpContractOnly    = 2
+tpuArithContractCode ArithFpReassocOnly     = 3
+tpuArithContractCode ArithFpContractReassoc = 4
+
+public export
+Eq TpuArithContract where
+  a == b = tpuArithContractCode a == tpuArithContractCode b
+
+public export
+tpuArithContractName : TpuArithContract -> String
+tpuArithContractName ArithExactInt          = "exact-int"
+tpuArithContractName ArithFpExactOrder      = "fp-exact-order"
+tpuArithContractName ArithFpContractOnly    = "fp-contract-only"
+tpuArithContractName ArithFpReassocOnly     = "fp-reduce-reassoc-only"
+tpuArithContractName ArithFpContractReassoc = "fp-contract-and-reduce-reassoc"
+
+public export
+Show TpuArithContract where
+  show = tpuArithContractName
+
+||| Parse the arithmetic permission contract once at the lowering boundary.
+public export
+parseTpuArithContract : (isFloat : Bool) -> (flags : Bits16) -> TpuArithContract
+parseTpuArithContract False _  = ArithExactInt
+parseTpuArithContract True  fl =
+  let hasContract = (fl .&. tpuNfFpContract) /= 0
+      hasReassoc  = (fl .&. tpuNfReduceReassoc) /= 0
+  in case (hasContract, hasReassoc) of
+       (False, False) => ArithFpExactOrder
+       (True,  False) => ArithFpContractOnly
+       (False, True)  => ArithFpReassocOnly
+       (True,  True)  => ArithFpContractReassoc
+
+||| Explicit serialized program format emitted by the pure Idris StableHLO backend.
+||| Portable VHLO bytecode is intentionally omitted until a true VHLO serializer exists,
+||| making mislabeling plain MLIR text as VHLO unrepresentable.
+public export
+data TpuProgramFormat = FormatStableHloTextV1
+
+public export
+Eq TpuProgramFormat where
+  FormatStableHloTextV1 == FormatStableHloTextV1 = True
+
+public export
+tpuProgramFormatId : TpuProgramFormat -> String
+tpuProgramFormatId FormatStableHloTextV1 = "stablehlo-text-v1"
+
+public export
+tpuPjrtFormatName : TpuProgramFormat -> String
+tpuPjrtFormatName FormatStableHloTextV1 = "mlir"
+
+public export
+Show TpuProgramFormat where
+  show = tpuProgramFormatId
+
+||| Closed execution-rung evidence status. Pure emitters ONLY produce `RungEmitted`;
+||| higher rungs require live PJRT plugin/device evidence from `runtime/Tpu/Pjrt.cc`.
+public export
+data TpuExecRung
+  = RungEmitted
+  | RungPjrtAccepted
+  | RungPjrtLaunched
+  | RungPjrtCompleted
+  | RungPjrtTimed
+
+public export
+tpuExecRungCode : TpuExecRung -> Nat
+tpuExecRungCode RungEmitted       = 0
+tpuExecRungCode RungPjrtAccepted  = 1
+tpuExecRungCode RungPjrtLaunched  = 2
+tpuExecRungCode RungPjrtCompleted = 3
+tpuExecRungCode RungPjrtTimed     = 4
+
+public export
+Eq TpuExecRung where
+  a == b = tpuExecRungCode a == tpuExecRungCode b
+
+public export
+tpuExecRungName : TpuExecRung -> String
+tpuExecRungName RungEmitted       = "emitted"
+tpuExecRungName RungPjrtAccepted  = "accepted"
+tpuExecRungName RungPjrtLaunched  = "launched"
+tpuExecRungName RungPjrtCompleted = "completed"
+tpuExecRungName RungPjrtTimed     = "timed"
+
+public export
+Show TpuExecRung where
+  show = tpuExecRungName
+
+||| Closed argument/buffer ownership role in a TPU device binding plan.
+public export
+data TpuArgRole
+  = ReadOnlyWeight
+  | MutableState
+  | CallerInput
+  | CallerOutput
+
+public export
+tpuArgRoleCode : TpuArgRole -> Nat
+tpuArgRoleCode ReadOnlyWeight = 0
+tpuArgRoleCode MutableState   = 1
+tpuArgRoleCode CallerInput    = 2
+tpuArgRoleCode CallerOutput   = 3
+
+public export
+Eq TpuArgRole where
+  a == b = tpuArgRoleCode a == tpuArgRoleCode b
+
+public export
+tpuArgRoleName : TpuArgRole -> String
+tpuArgRoleName ReadOnlyWeight = "ReadOnlyWeight"
+tpuArgRoleName MutableState   = "MutableState"
+tpuArgRoleName CallerInput    = "CallerInput"
+tpuArgRoleName CallerOutput   = "CallerOutput"
+
+public export
+Show TpuArgRole where
+  show = tpuArgRoleName
+
+||| Explicit generation-agnostic MXU padding & masking note attached to each binding.
+||| TPU MXU geometry varies by generation (e.g. 128x128 on v4/v5e/v5p, 256x256 via
+||| 2x2 128x128 sub-tiles on v6e/v7); logical ABI shapes stay unpadded and XLA
+||| inserts generation-specific MXU padding/masking internally.
+public export
+record TpuMxuPaddingNote where
+  constructor MkTpuMxuPaddingNote
+  logicalDims    : List Nat
+  vregSublanes   : Nat
+  vregLanes      : Nat
+  zeroExtentSafe : Bool
+  mxuNote        : String
+
+public export
+Eq TpuMxuPaddingNote where
+  a == b = a.logicalDims == b.logicalDims
+        && a.vregSublanes == b.vregSublanes
+        && a.vregLanes == b.vregLanes
+        && a.zeroExtentSafe == b.zeroExtentSafe
+        && a.mxuNote == b.mxuNote
+
+||| Construct a generation-agnostic MXU padding/masking note for a logical shape.
+public export
+mkTpuMxuPaddingNote : List Nat -> TpuMxuPaddingNote
+mkTpuMxuPaddingNote dims =
+  let hasZero = any (== 0) dims
+      note =
+        if hasZero
+          then "zero-extent logical shape; no MXU tile execution or HBM payload transfer required"
+          else "logical shape preserved unpadded at StableHLO boundary; MXU tile geometry varies by TPU generation (e.g. 128x128 or 256x256) and XLA applies target-specific padding/masking internally"
+  in MkTpuMxuPaddingNote dims v7Sublanes v7Lanes True note
+
+||| Single input or output argument binding inside a `TpuBindingPlan`.
+public export
+record TpuArgBinding where
+  constructor MkTpuArgBinding
+  argIndex      : Nat
+  argName       : String
+  role          : TpuArgRole
+  logicalDType  : TpuDType
+  physicalDType : TpuDType
+  logicalShape  : List Nat
+  physicalShape : List Nat
+  aliasOf       : Maybe Nat
+  alignBytes    : Nat
+  paddingNote   : TpuMxuPaddingNote
+
+public export
+Eq TpuArgBinding where
+  a == b = a.argIndex == b.argIndex
+        && a.argName == b.argName
+        && a.role == b.role
+        && a.logicalDType == b.logicalDType
+        && a.physicalDType == b.physicalDType
+        && a.logicalShape == b.logicalShape
+        && a.physicalShape == b.physicalShape
+        && a.aliasOf == b.aliasOf
+        && a.alignBytes == b.alignBytes
+        && a.paddingNote == b.paddingNote
+
+||| Explicit device binding plan emitted alongside every StableHLO text artifact.
+public export
+record TpuBindingPlan where
+  constructor MkTpuBindingPlan
+  moduleName    : String
+  entryFunction : String
+  programFormat : TpuProgramFormat
+  pjrtFormat    : String
+  execRung      : TpuExecRung
+  arithContract : TpuArithContract
+  numPartitions : Nat
+  numReplicas   : Nat
+  argBindings   : List TpuArgBinding
+  outBindings   : List TpuArgBinding
+  mxuPolicyNote : String
+
+public export
+Eq TpuBindingPlan where
+  a == b = a.moduleName == b.moduleName
+        && a.entryFunction == b.entryFunction
+        && a.programFormat == b.programFormat
+        && a.pjrtFormat == b.pjrtFormat
+        && a.execRung == b.execRung
+        && a.arithContract == b.arithContract
+        && a.numPartitions == b.numPartitions
+        && a.numReplicas == b.numReplicas
+        && a.argBindings == b.argBindings
+        && a.outBindings == b.outBindings
+        && a.mxuPolicyNote == b.mxuPolicyNote
+
+||| Default generation-agnostic MXU policy description for `TpuBindingPlan`.
+public export
+defaultTpuMxuPolicyNote : String
+defaultTpuMxuPolicyNote =
+  "MXU geometry varies across TPU generations (128x128 on v4/v5, 256x256 2x2 sub-tiles on v6e/v7); StableHLO preserves exact logical extents without hardcoded padding and relies on XLA target lowering for MXU padding/masking."
+
+||| Combined StableHLO text artifact and device binding plan (`execRung = RungEmitted`).
+public export
+record TpuEmitArtifact where
+  constructor MkTpuEmitArtifact
+  stableHloText : String
+  bindingPlan   : TpuBindingPlan
+
+public export
+Eq TpuEmitArtifact where
+  a == b = a.stableHloText == b.stableHloText && a.bindingPlan == b.bindingPlan
+
+formatShapeBracket : List Nat -> String
+formatShapeBracket ds = "[" ++ joinWith ", " (map show ds) ++ "]"
+
+formatBindingLine : String -> TpuArgBinding -> String
+formatBindingLine tag b =
+  tag ++ "[" ++ show b.argIndex ++ "] "
+    ++ "name=" ++ b.argName
+    ++ " role=" ++ show b.role
+    ++ " logical_dtype=" ++ show b.logicalDType
+    ++ " physical_dtype=" ++ show b.physicalDType
+    ++ " logical_shape=" ++ formatShapeBracket b.logicalShape
+    ++ " physical_shape=" ++ formatShapeBracket b.physicalShape
+    ++ " alias_of=" ++ maybe "none" show b.aliasOf
+    ++ " align_bytes=" ++ show b.alignBytes
+    ++ " zero_extent_safe=" ++ (if b.paddingNote.zeroExtentSafe then "true" else "false")
+    ++ " mxu_note=\"" ++ b.paddingNote.mxuNote ++ "\""
+
+||| Deterministic human-readable serializer for `TpuBindingPlan`.
+public export
+emitTpuBindingPlan : TpuBindingPlan -> String
+emitTpuBindingPlan p =
+  let hdr =
+        [ "tpu_binding_plan_v1"
+        , "module=" ++ p.moduleName
+        , "entry=" ++ p.entryFunction
+        , "program_format=" ++ tpuProgramFormatId p.programFormat
+        , "pjrt_format=" ++ p.pjrtFormat
+        , "execution_rung=" ++ show p.execRung
+        , "arith_contract=" ++ show p.arithContract
+        , "num_partitions=" ++ show p.numPartitions
+        , "num_replicas=" ++ show p.numReplicas
+        , "mxu_policy=\"" ++ p.mxuPolicyNote ++ "\""
+        ]
+      ins  = map (formatBindingLine "arg") p.argBindings
+      outs = map (formatBindingLine "out") p.outBindings
+  in joinWith "\n" (hdr ++ ins ++ outs) ++ "\n"

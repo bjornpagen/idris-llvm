@@ -461,11 +461,12 @@ replaceAt (S k) v (x :: xs) = x :: replaceAt k v xs
 --    dual-orientation tied vocabulary in one closed algebraic representation so
 --    CPU (LLVM+Shard), Metal, PTX, and TPU StableHLO share one source of truth.
 
-||| Explicit floating-point contraction & reduction ordering contract.
+||| Coarse legality projection of `FpContract` for schedule checking.
 ||| - `FpExactOrder`: preserves IEEE-754 signed zeros (`-0.0`), exact K reduction
-|||   order, and unfactored per-element scaling (forbids hardware MMA/reassociation).
-||| - `FpAllowFmaReassoc`: explicitly licenses hardware MMA (`simdgroup_float8x8` /
-|||   `mma.sync.aligned`), FMA contraction, and group-scale factoring (`ws * ps`).
+|||   order, and unfactored per-element scaling (forbids hardware MMA).
+||| - `FpAllowFmaReassoc`: licenses hardware MMA (`simdgroup_float8x8` /
+|||   `mma.sync.aligned`) when both FMA contraction and reduction reassociation
+|||   are explicitly granted in `FpContract`.
 public export
 data FpContractMode = FpExactOrder | FpAllowFmaReassoc
 
@@ -479,6 +480,143 @@ public export
 Show FpContractMode where
   show FpExactOrder      = "fp-exact"
   show FpAllowFmaReassoc = "fp-contract"
+
+-- Canonical zero-collision Bits16 NodeFlags arithmetic permission constants.
+-- Each bit grants one orthogonal relaxation; none implies another.
+
+||| Node flag bit 9 (`512`): FMA contraction ONLY.
+||| Does NOT authorize reduction reassociation, hardware MMA, group-scale
+||| factoring, approximate math, or accumulator widening.
+public export
+nfFpContractFlag : Bits16
+nfFpContractFlag = 512
+
+||| Node flag bit 12 (`4096`): associative reduction reordering ONLY.
+||| Does NOT authorize FMA contraction, hardware MMA, group-scale factoring,
+||| approximate math, or accumulator widening.
+public export
+nfReduceReassocFlag : Bits16
+nfReduceReassocFlag = 4096
+
+||| Combined node flag (`512 .|. 4096 = 4608`): explicit FMA contraction and
+||| associative reduction reordering authorizing hardware MMA matching the
+||| exact declared `accTy`.
+public export
+nfRelaxedMmaFlag : Bits16
+nfRelaxedMmaFlag = nfFpContractFlag .|. nfReduceReassocFlag
+
+||| Node flag bit 13 (`8192`): explicit group-scale factoring permission.
+public export
+nfScaleFactorFlag : Bits16
+nfScaleFactorFlag = 8192
+
+||| Node flag bit 14 (`16384`): explicit approximate transcendentals and
+||| online rescaling permission.
+public export
+nfApproxMathFlag : Bits16
+nfApproxMathFlag = 16384
+
+||| Node flag bit 15 (`32768`): explicit `TF16 -> TF32` accumulator widening
+||| permission.
+public export
+nfAllowAccWidenFlag : Bits16
+nfAllowAccWidenFlag = 32768
+
+||| Normalized floating-point arithmetic permission contract parsed once from
+||| `UOpNode.flags` (`Bits16`) at the graph boundary. Every permission bit is
+||| independent; hardware MMA requires both `allowFma` and `allowReassoc`.
+public export
+record FpContract where
+  constructor MkFpContract
+  allowFma         : Bool
+  allowReassoc     : Bool
+  allowScaleFactor : Bool
+  allowApproxMath  : Bool
+  allowAccWiden    : Bool
+
+public export
+Eq FpContract where
+  a == b = a.allowFma == b.allowFma
+        && a.allowReassoc == b.allowReassoc
+        && a.allowScaleFactor == b.allowScaleFactor
+        && a.allowApproxMath == b.allowApproxMath
+        && a.allowAccWiden == b.allowAccWiden
+
+public export
+fpContractStrict : FpContract
+fpContractStrict = MkFpContract False False False False False
+
+public export
+parseFpContract : Bits16 -> FpContract
+parseFpContract flags =
+  MkFpContract
+    ((flags .&. nfFpContractFlag) /= 0)
+    ((flags .&. nfReduceReassocFlag) /= 0)
+    ((flags .&. nfScaleFactorFlag) /= 0)
+    ((flags .&. nfApproxMathFlag) /= 0)
+    ((flags .&. nfAllowAccWidenFlag) /= 0)
+
+public export
+fpContractAllowsMma : FpContract -> Bool
+fpContractAllowsMma c = c.allowFma && c.allowReassoc
+
+public export
+fpContractToLegalityMode : FpContract -> FpContractMode
+fpContractToLegalityMode c =
+  if fpContractAllowsMma c then FpAllowFmaReassoc else FpExactOrder
+
+public export
+fpContractName : FpContract -> String
+fpContractName (MkFpContract False False False False False) = "strict_order"
+fpContractName (MkFpContract True  False False False False) = "contract_only"
+fpContractName (MkFpContract False True  False False False) = "reassoc_only"
+fpContractName (MkFpContract False True  False True  False) = "reassoc+approx"
+fpContractName (MkFpContract True  True  scale approx widen) =
+  "relaxed_mma"
+    ++ (if scale  then "+scale"     else "")
+    ++ (if approx then "+approx"    else "")
+    ++ (if widen  then "+acc_widen" else "")
+fpContractName (MkFpContract fma reassoc scale approx widen) =
+  let tags = (if fma     then ["fma"]       else [])
+          ++ (if reassoc then ["reassoc"]   else [])
+          ++ (if scale   then ["scale"]     else [])
+          ++ (if approx  then ["approx"]    else [])
+          ++ (if widen   then ["acc_widen"] else [])
+  in joinPlus tags
+  where
+    joinPlus : List String -> String
+    joinPlus []        = ""
+    joinPlus [x]       = x
+    joinPlus (x :: xs) = x ++ "+" ++ joinPlus xs
+
+public export
+Show FpContract where
+  show = fpContractName
+
+||| Truthful hardware MMA accumulator precision policy derived from declared
+||| `accTy` and `FpContract`. Hardware MMA never widens `TF16` accumulation to
+||| `TF32` unless `allowAccWiden` is explicitly granted.
+public export
+data MmaAccumPolicy = AccExactF32 | AccExactF16 | AccWidenedF16ToF32
+
+public export
+Eq MmaAccumPolicy where
+  AccExactF32        == AccExactF32        = True
+  AccExactF16        == AccExactF16        = True
+  AccWidenedF16ToF32 == AccWidenedF16ToF32 = True
+  _                  == _                  = False
+
+public export
+Show MmaAccumPolicy where
+  show AccExactF32        = "AccExactF32"
+  show AccExactF16        = "AccExactF16"
+  show AccWidenedF16ToF32 = "AccWidenedF16ToF32"
+
+public export
+resolveMmaAccumPolicy : Ty -> FpContract -> Maybe MmaAccumPolicy
+resolveMmaAccumPolicy TF32 _ = Just AccExactF32
+resolveMmaAccumPolicy TF16 c = Just (if c.allowAccWiden then AccWidenedF16ToF32 else AccExactF16)
+resolveMmaAccumPolicy _    _ = Nothing
 
 ||| Independent scale storage representation for block-quantized operands.
 ||| Explicitly prices byte scales (`ScaleF8E4M3` = 0.5625 B/wt for g=16) vs
@@ -635,6 +773,7 @@ record ContractionDesc where
   accTy         : Ty
   fpMode        : FpContractMode
   epilogue      : ContractionEpilogue
+  fpContract    : FpContract
 
 public export
 Eq ContractionDesc where
@@ -647,6 +786,7 @@ Eq ContractionDesc where
         && a.outBufSlot == b.outBufSlot && a.outStrideSlot == b.outStrideSlot
         && a.outTy == b.outTy && a.accTy == b.accTy
         && a.fpMode == b.fpMode && a.epilogue == b.epilogue
+        && a.fpContract == b.fpContract
 
 ||| Closed backend execution tile strategy chosen by the scheduler for a `ContractionDesc`.
 public export
@@ -750,6 +890,108 @@ Show ContractionReject where
   show (RejectMissingOperand which)  = "could not resolve " ++ which ++ " operand from backward slice"
   show (RejectUnaccountedLoad slot)  = "reachable load from param slot p" ++ show slot ++ " is unaccounted for in contraction descriptor"
   show (RejectUnsupportedEpilogue s) = "unsupported epilogue: " ++ s
+
+||| Explicit MMA input rounding contract for hardware matrix tiles.
+||| - `InputExact`: preserves exact input precision (`F32`, `F16`, or exact
+|||   `BF16 -> F32` widen).
+||| - `InputViaF16`: selected ONLY when the UOp graph explicitly casts
+|||   `TBF16 -> TF32 -> TF16 -> TF32` inside the reduction (never silently
+|||   aliases BF16 to FP16).
+public export
+data MmaInputRounding
+  = InputExact
+  | InputViaF16
+
+public export
+Eq MmaInputRounding where
+  InputExact  == InputExact  = True
+  InputViaF16 == InputViaF16 = True
+  _           == _           = False
+
+public export
+Show MmaInputRounding where
+  show InputExact  = "InputExact"
+  show InputViaF16 = "InputViaF16"
+
+||| Closed storage layout for contraction weight matrices.
+||| - `WLayoutRowMajor`: standard `[K, N]` row-major layout.
+||| - `WLayoutTransposed`: `[N, K]` row-major layout with contiguous `K`.
+||| - `WLayoutBlockedN bn`: N-blocked packed layout with block width `bn`.
+public export
+data WeightStorageLayout
+  = WLayoutRowMajor
+  | WLayoutTransposed
+  | WLayoutBlockedN Nat
+
+public export
+Eq WeightStorageLayout where
+  WLayoutRowMajor   == WLayoutRowMajor   = True
+  WLayoutTransposed == WLayoutTransposed = True
+  WLayoutBlockedN a == WLayoutBlockedN b = a == b
+  _                 == _                 = False
+
+public export
+Show WeightStorageLayout where
+  show WLayoutRowMajor      = "RowMajor"
+  show WLayoutTransposed    = "Transposed"
+  show (WLayoutBlockedN bn) = "BlockedN(" ++ show bn ++ ")"
+
+||| Weight-buffer lifetime metadata governing whether layout repacking amortizes
+||| and whether persistent extra memory must be retained.
+public export
+record LayoutLifetime where
+  constructor MkLayoutLifetime
+  reuseCount      : Nat
+  isTiedEmbedding : Bool
+  canDropOriginal : Bool
+
+public export
+Eq LayoutLifetime where
+  a == b = a.reuseCount == b.reuseCount
+        && a.isTiedEmbedding == b.isTiedEmbedding
+        && a.canDropOriginal == b.canDropOriginal
+
+public export
+Show LayoutLifetime where
+  show l = "LayoutLifetime(reuse=" ++ show l.reuseCount
+        ++ ", tied=" ++ show l.isTiedEmbedding
+        ++ ", dropOrig=" ++ show l.canDropOriginal ++ ")"
+
+||| Selected weight storage layout paired with its packing footprint, persistent
+||| extra bytes, and amortized pack + GEMM time estimate.
+public export
+record WeightLayoutChoice where
+  constructor MkWeightLayoutChoice
+  layout               : WeightStorageLayout
+  packBytes            : Nat
+  persistentExtraBytes : Nat
+  packEstNs            : Nat
+  amortizedPackNs      : Nat
+  gemmEstNs            : Nat
+  totalAmortizedNs     : Nat
+  reuseCount           : Nat
+
+public export
+Eq WeightLayoutChoice where
+  a == b = a.layout == b.layout
+        && a.packBytes == b.packBytes
+        && a.persistentExtraBytes == b.persistentExtraBytes
+        && a.packEstNs == b.packEstNs
+        && a.amortizedPackNs == b.amortizedPackNs
+        && a.gemmEstNs == b.gemmEstNs
+        && a.totalAmortizedNs == b.totalAmortizedNs
+        && a.reuseCount == b.reuseCount
+
+public export
+Show WeightLayoutChoice where
+  show c = show c.layout
+        ++ "(pack=" ++ show c.packBytes ++ "B"
+        ++ ", extra=" ++ show c.persistentExtraBytes ++ "B"
+        ++ ", packNs=" ++ show c.packEstNs
+        ++ ", amortPackNs=" ++ show c.amortizedPackNs
+        ++ ", gemmNs=" ++ show c.gemmEstNs
+        ++ ", totalNs=" ++ show c.totalAmortizedNs
+        ++ ", reuse=" ++ show c.reuseCount ++ ")"
 
 -- 5. Pure IEEE-754 Binary64 -> Binary32 Conversion
 
