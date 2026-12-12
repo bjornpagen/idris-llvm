@@ -269,7 +269,7 @@ writeTTCFile b (MkScratch scratch) file_in
            toBuf {b} (pragmaUses file)
            toBuf {b} (sourceSpelling file)
            -- The extra data is a blob of its own, so that a reader that
-           -- does not know its type passes over it (`readDefinitions`).
+           -- does not know its type passes over it (`readDefinitionsWith`).
            -- Appended into the shared scratch buffer so no extra blob buffer
            -- is allocated.
            exRange <- captureRange scratch (toBuf {b = scratch} (extraData file))
@@ -303,67 +303,41 @@ tablesOfWith files idents m
          update Files @{files} { identified $= insert m.number (MkIdentifiedFile tables (cast at)) }
          pure tables
 
-tablesOf : {auto c : Ref Ctxt Defs} -> {auto b : BinCursor} ->
-           ModuleNumber -> Core FileTables
-tablesOf m
-    = do defs <- get Ctxt
-         tablesOfWith defs.files defs.gamma.idents m
+||| A change of visibility needs syntax and source facts, but the context
+||| already holds the definitions. The cursor points just past this prefix.
+record TTCPrefix where
+  constructor MkTTCPrefix
+  requirement : TotalReq
+  ids : FileTables
+  dependencies : List Import
+  uses : List PragmaUse
+  spelling : SourceSpelling
+  blob : Binary
 
-readTTCFileWithIds : Ref Files ModuleFiles -> Ref Interned Idents ->
-                     (readExtra : FileTables -> Binary -> Core extra) ->
-                     Bool -> ModuleNumber -> String -> Maybe (Namespace) ->
-                     BinCursor -> Core (FileTables, TTCFile (List (Name, Binary)) extra)
-readTTCFileWithIds files idents readExtra readall m file as b
-      = do totalReq <- readTTCHead file
-           tables <- tablesOfWith files idents m
-           (tables,) <$> readBody tables totalReq
-  where
-    readBody : (ids : FileTables) -> TotalReq -> Core (TTCFile (List (Name, Binary)) extra)
-    readBody ids totalReq = do
-           imp <- fromBuf
-           uses <- fromBuf
-           spelling <- fromBuf
-           ex <- readExtra ids !fromBuf
-           if not readall
-              then pure (MkTTCFile ttcVersion totalReq
-                                   [] [] [] [] [] spelling
-                                   0 emptyNS [] Nothing
-                                   Nothing
-                                   (MkPrimNs Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
-                                   ex)
-              else do
-                 defs <- fromBuf
-                 autohs <- fromBuf
-                 typehs <- fromBuf
-                 nextv <- fromBuf
-                 cns <- fromBuf
-                 nns <- fromBuf
-                 pns <- fromBuf
-                 rws <- fromBuf
-                 prims <- fromBuf
-                 pure (MkTTCFile ttcVersion totalReq
-                                 defs
-                                 autohs typehs imp uses spelling nextv cns nns
-                                 pns rws prims ex)
+readPrefix : Ref Files ModuleFiles -> Ref Interned Idents ->
+             CheckedFile -> BinCursor -> Core TTCPrefix
+readPrefix files idents checked b
+    = do req <- readTTCHead (sourcePath checked.file)
+         ids <- tablesOfWith files idents checked.numbered
+         deps <- fromBuf
+         uses <- fromBuf
+         spelling <- fromBuf
+         blob <- fromBuf
+         pure (MkTTCPrefix req ids deps uses spelling blob)
 
-||| The fields of a TTC file, in order, the extra data read by
-||| `readExtra` from its blob, with the file's tables, which its
-||| definitions' blobs are read with. Without `readall`, only up to the
-||| extra data.
-readTTCFileWith : {auto c : Ref Ctxt Defs} ->
-                  (readExtra : FileTables -> Binary -> Core extra) ->
-                  Bool -> ModuleNumber -> String -> Maybe (Namespace) ->
-                  BinCursor -> Core (FileTables, TTCFile (List (Name, Binary)) extra)
-readTTCFileWith readExtra readall m file as b
-      = do defs <- get Ctxt
-           readTTCFileWithIds defs.files defs.gamma.idents readExtra readall m file as b
-
-
-readTTCFile : TTC extra =>
-              {auto c : Ref Ctxt Defs} ->
-              Bool -> ModuleNumber -> String -> Maybe (Namespace) ->
-              BinCursor -> Core (FileTables, TTCFile (List (Name, Binary)) extra)
-readTTCFile = readTTCFileWith decodeBlob
+readBody : BinCursor -> TTCPrefix -> extra -> Core (TTCFile (List (Name, Binary)) extra)
+readBody b (MkTTCPrefix req ids imp uses spelling _) ex
+    = do defs <- fromBuf
+         autohs <- fromBuf
+         typehs <- fromBuf
+         nextv <- fromBuf
+         cns <- fromBuf
+         nns <- fromBuf
+         pns <- fromBuf
+         rws <- fromBuf
+         prims <- fromBuf
+         pure (MkTTCFile ttcVersion req defs autohs typehs imp uses spelling
+                         nextv cns nns pns rws prims ex)
 
 %prefix_record_projections off
 
@@ -381,44 +355,24 @@ record ModuleFile where
 
 %prefix_record_projections on
 
+||| Open a fresh cursor for each read, including lazy transitive imports.
+openInterface : TTCSource -> Core BinCursor
+openInterface (InSession _ image) = openBinary image
+openInterface (OnDisk fname)
+    = do Right buffer <- coreLift $ readFromFile fname
+               | Left err => throw (InternalError (fname ++ ": " ++ show err))
+         openBinary buffer
+
 ||| A module's TTC file, as a reader that does not import the module sees it,
 ||| using only the session's file and identifier tables.
 export
 readDefinitionsWith : Ref Files ModuleFiles -> Ref Interned Idents ->
                       CheckedFile -> Core ModuleFile
 readDefinitionsWith files idents checked
-    = do let fname = checked.path
-         Right buffer <- coreLift $ readFromFile fname
-               | Left err => throw (InternalError (fname ++ ": " ++ show err))
-         bin <- openBinary buffer
-         (tables, ttc) <- readTTCFileWithIds files idents (\_, _ => pure ()) True checked.numbered fname Nothing bin
-         pure (MkModuleFile tables (imported ttc) (pragmaUses ttc) (context ttc))
-
-||| A module's TTC file, as a reader that does not import the module sees it.
-export
-readDefinitions : {auto c : Ref Ctxt Defs} ->
-                  CheckedFile -> Core ModuleFile
-readDefinitions checked
-    = do defs <- get Ctxt
-         readDefinitionsWith defs.files defs.gamma.idents checked
-
-||| What a module's TTC file keeps of its source: the pragmas it writes,
-||| each where it is written, and what its tokens spell. Read as
-||| `readTTCFileWith` reads them, past its imports, and nothing after them,
-||| so none of the definitions that follow is decoded.
-export
-readKeptSource : {auto c : Ref Ctxt Defs} -> ModuleIdent -> (fname : String) ->
-                 Core (List PragmaUse, SourceSpelling)
-readKeptSource m fname
-    = do Right buffer <- coreLift $ readFromFile fname
-               | Left err => throw (InternalError (fname ++ ": " ++ show err))
-         bin <- openBinary buffer
-         ignore $ readTTCHead fname
-         ids <- tablesOf !(moduleNumber (!(get Ctxt)).files m)
-         ignore $ the (Core (List Import)) fromBuf
-         uses <- fromBuf
-         spelling <- fromBuf
-         pure (uses, spelling)
+    = do bin <- openInterface checked.file
+         hdr <- readPrefix files idents checked bin
+         ttc <- readBody bin hdr ()
+         pure (MkModuleFile hdr.ids hdr.dependencies hdr.uses (context ttc))
 
 -- Pull out the list of GlobalDefs that we want to save, each written by
 -- its full name (`writeGlobal`) sequentially into one shared growable
@@ -486,15 +440,11 @@ writeSegmentsToFile fname segs
                            | Left (err, _) => pure (Left err)
                      writeAll f rest
 
--- Write out the things in the context which have been defined in the
--- current source file
-export
-writeToTTC : (HasNames extra, TTC extra) =>
+encodeTTC : (HasNames extra, TTC extra) =>
              {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
-             extra -> (sourceFileName : String) ->
-             ModuleNumber -> (ttcFileName : String) -> Core ()
-writeToTTC extradata sourceFileName m ttcFileName
+             extra -> Core (List Binary)
+encodeTTC extradata
     = do saveMetas
          defs <- get Ctxt
          ust <- get UST
@@ -506,7 +456,6 @@ writeToTTC extradata sourceFileName m ttcFileName
          scratch <- initBinaryS 65536
          gdefs <- getSaveDefs scratch (savedNames defs) [] defs
          totalReq <- getDefaultTotalityOption
-         log "ttc.write" 5 $ "Writing " ++ ttcFileName
          -- `getSaveDefs` appends contiguously into `scratch` and prepends onto
          -- `gdefs`, so the head's `end` is the exact scratch extent written so far.
          let scratchExtent = case gdefs of
@@ -539,11 +488,45 @@ writeToTTC extradata sourceFileName m ttcFileName
          writeTTCHead {b = head} totalReq
          putSpellings {b = head} sp
          headBin <- freezeBinary head
-         Right ok <- coreLift $ writeSegmentsToFile ttcFileName [headBin, tablesBin, written]
+         pure [headBin, tablesBin, written]
+
+||| Tables, byte offsets and lazy definitions belong to one image. Replacing
+||| that image invalidates them even when the module number stays the same.
+replaceImage : ModuleNumber -> Maybe CheckedFile -> ModuleFiles -> ModuleFiles
+replaceImage m image =
+    { found $= maybe (delete m.number) (insert m.number) image
+    , identified $= delete m.number
+    , reached $= delete m.number }
+
+||| Publish a checked dependency inside its project snapshot. Every reader
+||| uses the same tables and definition codec as an installed module.
+export
+keepTTC : (HasNames extra, TTC extra) =>
+          {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+          extra -> String -> ModuleIdent -> Core ()
+keepTTC extra path name
+    = do parts <- encodeTTC extra
+         buffer <- initBinaryS (sum (map (.used) parts))
+         traverse_ (appendRaw {b = buffer}) parts
+         image <- freezeBinary buffer
+         defs <- get Ctxt
+         m <- moduleNumber defs.files name
+         let checked = MkCheckedFile (InSession path ({loc := 0} image)) InBuild m
+         update Files @{defs.files} (replaceImage m (Just checked))
+
+export
+writeToTTC : (HasNames extra, TTC extra) =>
+             {auto c : Ref Ctxt Defs} ->
+             {auto u : Ref UST UState} ->
+             extra -> (sourceFileName : String) ->
+             ModuleNumber -> (ttcFileName : String) -> Core ()
+writeToTTC extradata sourceFileName m ttcFileName
+    = do log "ttc.write" 5 $ "Writing " ++ ttcFileName
+         parts <- encodeTTC extradata
+         defs <- get Ctxt
+         Right ok <- coreLift $ writeSegmentsToFile ttcFileName parts
                | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
-         -- The module's file is new: what the session found of the one it replaces goes.
-         update Files @{defs.files} { found $= delete m.number, identified $= delete m.number,
-                                      reached $= delete m.number }
+         update Files @{defs.files} (replaceImage m Nothing)
 
 addGlobalDef : {auto c : Ref Ctxt Defs} ->
                (modns : ModuleIdent) -> ModuleNumber -> FileTables ->
@@ -605,101 +588,73 @@ updatePrimNames p
 updatePrims : {auto c : Ref Ctxt Defs} -> PrimNames -> Core ()
 updatePrims p = update Ctxt { options->primnames $= updatePrimNames p }
 
--- Add definitions from a binary file to the current context
--- Returns the "extra" section of the file (user defined data) and the list
--- of additional TTCs that need importing
--- (we need to return these, rather than do it here, because after loading
--- the data that's when we process the extra data...)
--- The module is given as the session records it once read (`Loaded`): its
--- file and where the search found it, the module, whether it is imported
--- as public and the namespace it is imported as. The caller made that
--- record from what it resolved, and holds the one recorded. The session
--- has not read the module as it is read here: `readFromTTC` decides that,
--- and a reader of a context it has just cleared knows it.
+||| A new alias needs the definitions again, but only the first import
+||| installs the module's hints. Every alias also installs the real names.
+data ImportStep = FirstImport | NewAlias | VisibilityOnly
+
+importStep : ModuleIdent -> Maybe Namespace -> List Loaded -> ImportStep
+importStep name alias = scan FirstImport
+  where
+    scan : ImportStep -> List Loaded -> ImportStep
+    scan step [] = step
+    scan step (l :: ls) =
+      if l.ident /= name then scan step ls
+      else case alias of
+        Nothing => VisibilityOnly
+        Just ns => if l.readAs == ns then VisibilityOnly else scan NewAlias ls
+
+||| The loader has already excluded exact repeats. Retain the local source
+||| facts from the same image as the definitions, in import order.
 export
 readTTCAs : TTC extra =>
             {auto c : Ref Ctxt Defs} ->
             {auto u : Ref UST UState} ->
             Bool -> -- set nested namespaces (for records, to use at the REPL)
             FC ->
-            Loaded ->
-            Core (extra, List Import)
-readTTCAs nestedns loc loading@(MkLoaded fname _ modNS modNo reexp importAs)
+            ModuleIdent -> Bool -> Namespace -> CheckedFile ->
+            Core (Loaded, extra, List Import)
+readTTCAs nestedns loc modNS reexp importAs checked
     = do defs <- get Ctxt
+         bin <- openInterface checked.file
+         hdr <- readPrefix defs.files defs.gamma.idents checked bin
+         ex <- decodeBlob hdr.ids hdr.blob
+         let localSource = case checked.foundIn of
+                             InBuild => Just (hdr.uses, hdr.spelling)
+                             _ => Nothing
+             loading = MkLoaded modNS reexp importAs localSource
          put Ctxt ({ allImported $= (loading ::) } defs)
          -- If a module the context imports reached it, it is imported now.
          coreLift (modifyIORef defs.gamma.unimported (importedHere (miAsNamespace modNS)))
 
-         Right buffer <- coreLift $ readFromFile fname
-               | Left err => throw (InternalError (fname ++ ": " ++ show err))
-         bin <- openBinary buffer -- for reading the file into
          let as = if importAs == miAsNamespace modNS
                      then Nothing
                      else Just importAs
-
-         -- If it's already imported, but without reexporting, then all we're
-         -- interested in is returning which other modules to load.
-         -- Otherwise, add the data
-         if alreadyDone modNS importAs (allImported defs)
-            then do (_, ttc) <- readTTCFile False modNo fname as bin
-                    let ex = extraData ttc
-                    pure (ex, imported ttc)
-            else do
-               (tables, ttc) <- readTTCFile True modNo fname as bin
-               let ex = extraData ttc
-               traverse_ (addGlobalDef modNS modNo tables as) (context ttc)
+         case importStep modNS as (allImported defs) of
+            VisibilityOnly => pure (loading, ex, [])
+            step => do
+               ttc <- readBody bin hdr ex
+               traverse_ (addGlobalDef modNS checked.numbered hdr.ids as) (context ttc)
                setNS (currentNS ttc)
                when nestedns $ setNestedNS (nestedNS ttc)
-               -- Only do the next batch if the module hasn't been loaded
-               -- in any form
-               unless (modNS `elem` map (.ident) (allImported defs)) $
-               -- Set up typeHints and autoHints based on the loaded data
-                 do traverse_ (addTypeHint loc) (typeHints ttc)
+               case step of
+                 FirstImport => do
+                    case (localSource, hdr.spelling.holes) of
+                      (Just _, _) => pure ()
+                      (_, []) => pure ()
+                      (_, sites) => update Ctxt { externalHoleSites $= (sites ++) }
+                    traverse_ (addTypeHint loc) (typeHints ttc)
                     traverse_ addAutoHint (autoHints ttc)
                     -- Set up pair/rewrite etc names
                     updatePair (pairnames ttc)
                     updateRewrite (rewritenames ttc)
                     updatePrims (primnames ttc)
+                 _ => pure ()
 
                when (not reexp) clearSavedHints
                resetFirstEntry
 
-               -- Finally, update the unification state with the holes from the
-               -- ttc
                update UST { nextName := nextVar ttc }
-               pure (ex, imported ttc)
-  where
-    alreadyDone : ModuleIdent -> Namespace -> List Loaded -> Bool
-    alreadyDone modns importAs [] = False
-      -- If we've already imported 'modns' as 'importAs', or we're importing
-      -- 'modns' as itself and it's already imported as anything, then no
-      -- need to load again.
-    alreadyDone modns importAs (l :: rest)
-        = (modns == l.ident && importAs == l.readAs)
-          || (modns == l.ident && miAsNamespace modns == importAs)
-          || alreadyDone modns importAs rest
-
--- A module's TTC read as `readTTCAs` reads it, unless the session has
--- already read it as it is read here.
-export
-readFromTTC : TTC extra =>
-              {auto c : Ref Ctxt Defs} ->
-              {auto u : Ref UST UState} ->
-              Bool -> -- set nested namespaces (for records, to use at the REPL)
-              FC ->
-              Loaded ->
-              Core (Maybe (extra, List Import))
-readFromTTC nestedns loc loading@(MkLoaded fname _ modNS _ reexp importAs)
-    = do defs <- get Ctxt
-         -- If it's already in the context, with the same visibility flag,
-         -- don't load it again (we do need to load it again if it's visible
-         -- this time, because we need to reexport the dependencies.)
-         let False = any (sameRead modNS reexp importAs) (allImported defs)
-              | True => pure Nothing
-         Just <$> readTTCAs nestedns loc loading
-  where
-    sameRead : ModuleIdent -> Bool -> Namespace -> Loaded -> Bool
-    sameRead m r a l = l.ident == m && l.reexported == r && l.readAs == a
+               pure (loading, ex, hdr.dependencies)
 
 export
 readTotalReq : {auto c : Ref Ctxt Defs} ->

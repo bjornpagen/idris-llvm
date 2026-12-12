@@ -14,6 +14,7 @@ executable = idris-llvm-front
 
 modules
   = Front.Diag
+  , Front.Holes
   , Front.Builder
   , Front.Prims.Types
   , Front.Prims.Arith
@@ -36,4 +37,5 @@ modules
   , Front.Lower.Expr
   , Front.Lower.Tail
   , Front.Lower
+  , Front.Contract
   , Front.Main

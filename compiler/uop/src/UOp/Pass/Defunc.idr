@@ -12,6 +12,7 @@ import Data.List
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
+import UOp.Contract
 import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.DefuncCollect
@@ -261,7 +262,7 @@ mutual
 -- matching projection introduce or inspect it. Other operations retain the box.
 checkWrapperUsesST : STTable s Ty -> String -> FnGraph -> ST s ()
 checkWrapperUsesST tbl entry fg = do
-  let internal = fg.fnName /= entry && fg.fnName /= "idris_main"
+  let internal = fg.fnName /= entry && fg.fnName /= "idris_main" && not (isLibraryRoot fg.fnName)
   checkWrapperTyST tbl internal fg.retTy
   forEachST fg.params (\(t, m) => checkWrapperTyST tbl (internal && m == Owned) t)
   nodes <- loadNodeTableST fg.nodes

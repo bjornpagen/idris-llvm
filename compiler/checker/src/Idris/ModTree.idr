@@ -11,11 +11,14 @@ import Idris.Parser
 import Idris.ProcessIdr
 import Idris.REPL.Common
 import Idris.Syntax
+import Idris.Syntax.TTC
 import Idris.Pretty
 
 import Data.Either
 import Data.List1
 import Data.String
+import Linear.Bytes
+import Libraries.Data.IntMap
 
 import System.Directory
 
@@ -198,7 +201,7 @@ buildMod main loc num len mod
         -- since the imports have been built! But we still have to check.
         depFilesE <- traverse (nsToPath loc) (imports mod)
         let (ferrs, depChecked) = partitionEithers depFilesE
-        let depFiles = map (.path) depChecked
+        let depFiles = map (sourcePath . (.file)) depChecked
 
         log "import" 20 $ unwords $
           [ "Checking whether to rebuild "
@@ -237,6 +240,82 @@ buildMods main fc num len (m :: ms)
            [] => buildMods main fc (1 + num) len ms
            errs => pure errs
 
+public export
+record CheckedSource where
+  constructor MkCheckedSource
+  dependencies : List String
+  declarations : List (Name, FC)
+  reload : Core ()
+
+-- Keep identifier locations from parsing. A definition's location also
+-- includes its modifiers and documentation, which are not rename targets.
+declarationNames : PDecl -> List (Name, FC)
+declarationNames (MkFCVal _ (PClaim claim)) =
+  map (\(_, MkFCVal fc name) => (name, fc)) (forget claim.type.val.names)
+declarationNames (MkFCVal _ (PMutual ds)) = concatMap declarationNames ds
+declarationNames _ = []
+
+||| Report each open user goal while its module's elaboration environment
+||| is still available. Resolved names are local to this session.
+public export
+GoalReporter : Type
+GoalReporter = FC -> Name -> Nat -> ClosedTerm -> Core ()
+
+reportGoals : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+              GoalReporter -> Core ()
+reportGoals report = do
+  defs <- get Ctxt
+  for_ (IntMap.toList !getHoles) $ \(i, (fc, name)) =>
+    when (isUserName name) $ do
+      Just gd <- lookupCtxtExact (Resolved i) defs.gamma | Nothing => pure ()
+      case gd.definition of
+        Hole n flags => unless flags.implbind $ report fc name n gd.type
+        _ => pure ()
+
+||| Check an editor buffer without publishing a TTC or reloading the root.
+||| Local imports have private interface images in dependency order. The
+||| root keeps its elaborated declarations and source locations for clients.
+export
+checkSource : {auto c : Ref Ctxt Defs} ->
+              {auto s : Ref Syn SyntaxInfo} ->
+              {auto o : Ref ROpts REPLOpts} ->
+              Maybe GoalReporter -> ModuleIdent -> String -> SourceBytes -> Core CheckedSource
+checkSource reporter name file bytes
+    = do ust <- newRef UST initUState
+         delayed <- newRef DLY (the DelayedElabs [])
+         resetContext
+         header <- headerFrom file name bytes
+         sources <- traverse (\i => do src <- projectSource i.path
+                                       pure (map (i.path,) src)) header.imports
+         deps <- buildOrder (catMaybes sources)
+         when (any (\d => d.buildNS == name) deps) $ throw (CyclicImports [name, name])
+         for_ deps $ \dep => do
+           Right sb <- coreLift (fileBytes dep.buildFile)
+             | Left err => throw (FileErr dep.buildFile err)
+           (store, _) <- checkOne dep.buildNS dep.buildFile sb
+           store
+         (store, decls) <- checkOne name file bytes
+         let reload = do
+               store
+               Right root <- nsToPath EmptyFC name | Left err => throw err
+               ignore $ readAsMain name root.file
+         pure (MkCheckedSource (map (.buildFile) deps) (concatMap declarationNames decls) reload)
+  where
+    checkOne : ModuleIdent -> String -> SourceBytes -> Core (Core (), List PDecl)
+    checkOne ident path sb
+        = do clearCtxt
+             addPrimitives
+             lazyActive True
+             setUnboundImplicits True
+             u <- newRef UST initUState
+             dl <- newRef DLY (the DelayedElabs [])
+             put Syn initSyntax
+             ([], decls) <- processMod path (pretty0 ident) sb ident
+               | (err :: _, _) => throw err
+             whenJust reporter reportGoals
+             syn <- get Syn
+             pure (keepTTC syn path ident, decls)
+
 ||| A main file built: the errors Idris reported, at least one, or the main
 ||| module as the session reloaded it once every module was built, its
 ||| checked file read under the module its path names, which the locations
@@ -258,7 +337,7 @@ buildDeps mainModule fname
               [] => do -- On success, reload the main ttc in a clean context
                        mainttc <- moduleFileName mainModule "ttc"
                        log "import" 10 $ "Reloading " ++ show mainttc ++ " from " ++ fname
-                       Reloaded <$> readAsMain mainModule mainttc
+                       Reloaded <$> readAsMain mainModule (OnDisk mainttc)
               (e :: es) => pure (NotBuilt (e ::: es)) -- Error happened, give up
 
 ||| The main file and every module it imports, built in a session of their

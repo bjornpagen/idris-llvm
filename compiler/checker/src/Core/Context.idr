@@ -1244,27 +1244,32 @@ HasNames a => HasNames (Maybe a) where
 
 %prefix_record_projections off
 
-||| A TTC the session read: its file and where the search found it, the
-||| module it holds, named as the locations of its terms name it (the main
-||| module too, under the module its path names), and as the session
-||| numbers it, whether it was read re-exported, and the namespace it was
-||| read as.
+||| Live dependencies keep their source path for diagnostics and a private
+||| interface image. Checked definitions never escape into a disk build.
+public export
+data TTCSource = OnDisk String | InSession String Binary
+
+export
+sourcePath : TTCSource -> String
+sourcePath (OnDisk path) = path
+sourcePath (InSession path _) = path
+
+||| The module, visibility and namespace of an import. Only modules in
+||| this build keep the source facts needed by the frontend audit.
 public export
 record Loaded where
   constructor MkLoaded
-  file : String
-  foundIn : Found
   ident : ModuleIdent
-  numbered : ModuleNumber
   reexported : Bool
   readAs : Namespace
+  localSource : Maybe (List PragmaUse, SourceSpelling)
 
 ||| A module's TTC as the search found it: its path, where it was, and the
 ||| module as the session numbers it.
 public export
 record CheckedFile where
   constructor MkCheckedFile
-  path : String
+  file : TTCSource
   foundIn : Found
   numbered : ModuleNumber
 
@@ -1319,21 +1324,6 @@ record Import where
   path : ModuleIdent
   nameAs : Namespace
 
-%prefix_record_projections off
-
-||| An import the session read: the module whose TTC writes it, the import
-||| as written there, and the module read for it. The loader makes one
-||| where it resolves the import, so a reader of what a module imports
-||| reads which module each import is, never resolving its name again.
-public export
-record ImportRead where
-  constructor MkImportRead
-  importer : Loaded
-  written : Import
-  importee : Loaded
-
-%prefix_record_projections on
-
 public export
 record Defs where
   constructor MkDefs
@@ -1369,12 +1359,10 @@ record Defs where
      -- ^ the pragmas this module writes, each where it is written
   sourceSpelling : SourceSpelling
      -- ^ what this module's source spells
+  externalHoleSites : List (Ident, FC)
+     -- ^ explicit holes written in imported packages and extra directories
   allImported : List Loaded
-     -- ^ every TTC the session read, so that none is read twice (a record
-     -- of all the things we've called 'readFromTTC' with, in practice)
-  importsRead : List ImportRead
-     -- ^ every import of a TTC the session read that it read in turn, the
-     -- last first, each with the module it was read as
+     -- ^ imports already loaded in this context, most recent first
   warnings : List Warning
      -- ^ as yet unreported warnings
   files : Ref Files ModuleFiles
@@ -1416,8 +1404,8 @@ initDefsWith ids files work
            , imported = []
            , pragmaUses = []
            , sourceSpelling = MkSourceSpelling [] []
+           , externalHoleSites = []
            , allImported = []
-           , importsRead = []
            , warnings = []
            , files = files
            , frontiers = empty
@@ -2184,13 +2172,6 @@ addImported : {auto c : Ref Ctxt Defs} ->
               Import -> Core ()
 addImported imp = update Ctxt { imported $= (imp ::) }
 
-||| An import of a TTC the session read, with the module read for it,
-||| recorded where the loader resolves it.
-export
-addImportRead : {auto c : Ref Ctxt Defs} ->
-                ImportRead -> Core ()
-addImportRead r = update Ctxt { importsRead $= (r ::) }
-
 ||| The pragmas this module writes, as its parse kept them.
 export
 setPragmaUses : {auto c : Ref Ctxt Defs} ->
@@ -2202,6 +2183,23 @@ export
 setSourceSpelling : {auto c : Ref Ctxt Defs} ->
                     SourceSpelling -> Core ()
 setSourceSpelling s = update Ctxt { sourceSpelling := s }
+
+-- Resolve after loading all definitions. A later import can fill a hole,
+-- and an unrelated namespace can use the same spelling.
+export
+externalHole : Defs -> Core (Maybe (Ident, FC))
+externalHole defs = firstOpen defs.externalHoleSites
+  where
+    openAt : FC -> (Name, Int, GlobalDef) -> Bool
+    openAt fc (_, _, gd) = case gd.definition of
+      Hole {} => gd.location == fc
+      _ => False
+
+    firstOpen : List (Ident, FC) -> Core (Maybe (Ident, FC))
+    firstOpen [] = pure Nothing
+    firstOpen (site@(h, fc) :: rest) = do
+      entries <- lookupHiddenCtxtName (UN (Basic h)) defs.gamma
+      if any (openAt fc) entries then pure (Just site) else firstOpen rest
 
 -- Add a new nested namespace to the current namespace for new definitions
 -- e.g. extendNS ["Data"] when namespace is "Prelude.List" leads to

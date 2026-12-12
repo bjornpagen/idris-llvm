@@ -10,6 +10,7 @@ import Core.Binary
 import Core.Directory
 import Core.Env
 import Core.InitPrimitives
+import Core.Options
 import Core.Unify
 
 import Parser.Unlit
@@ -143,11 +144,8 @@ reachImport loc here imp
                        (reachUnimported (miAsNamespace imp)
                           (walkUnimported defs.files defs.gamma.idents dirs imported loc imp)))
 
--- Reads a module and what it imports, and gives the module as the session
--- read it, now or before, in the same way: an import of it is resolved
--- here, once, and its reader is handed the module rather than its name.
--- Each import of the module read in turn is recorded with the module it
--- was read as (`addImportRead`).
+-- Load once per module, visibility and alias. A repeated public import
+-- still makes the module visible in the current namespace.
 readModule : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto s : Ref Syn SyntaxInfo} ->
@@ -156,19 +154,15 @@ readModule : {auto c : Ref Ctxt Defs} ->
              (visible : Bool) -> -- Is import visible to top level module?
              (imp : ModuleIdent) -> -- Module name to import
              (as : Namespace) -> -- Namespace to import into
-             Core Loaded
+             Core ()
 readModule full loc vis imp as
     = do defs <- get Ctxt
-         let Nothing = find (\l => l.ident == imp && l.reexported == vis && l.readAs == as)
-                            (allImported defs)
-             | Just before => do when vis (setVisible (miAsNamespace imp))
-                                 pure before
+         let False = any (\l => l.ident == imp && l.reexported == vis && l.readAs == as)
+                         (allImported defs)
+             | True => when vis (setVisible (miAsNamespace imp))
          Right checked <- nsToPath loc imp
                | Left err => throw err
-         let loading = MkLoaded checked.path checked.foundIn imp checked.numbered vis as
-         Just (syn, more) <- readFromTTC False {extra = SyntaxInfo} loc loading
-              | Nothing => do when vis (setVisible (miAsNamespace imp)) -- already loaded, just set visibility
-                              pure loading
+         (_, syn, more) <- readTTCAs False {extra = SyntaxInfo} loc imp vis as checked
          extendSyn syn
 
          defs <- get Ctxt
@@ -176,18 +170,16 @@ readModule full loc vis imp as
          when vis $ setVisible (miAsNamespace imp)
          traverse_ (\ mimp =>
                        if reexport mimp || full
-                          then do importee <- readModule full loc (reexport mimp) (path mimp) (nameAs mimp)
-                                  addImportRead (MkImportRead loading mimp importee)
+                          then readModule full loc (reexport mimp) (path mimp) (nameAs mimp)
                           else reachImport loc defs.gamma.unimported (path mimp)) more
          setNS modNS
-         pure loading
 
 readImport : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto s : Ref Syn SyntaxInfo} ->
              Bool -> Import -> Core ()
 readImport full imp
-    = do ignore $ readModule full (loc imp) True (path imp) (nameAs imp)
+    = do readModule full (loc imp) True (path imp) (nameAs imp)
          addImported imp
 
 prelude : Import
@@ -206,12 +198,13 @@ export
 readAsMain : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto s : Ref Syn SyntaxInfo} ->
-             (mainIdent : ModuleIdent) -> (fname : String) -> Core Loaded
-readAsMain mainIdent fname
+             (mainIdent : ModuleIdent) -> TTCSource -> Core Loaded
+readAsMain mainIdent source
     = do clearCtxt; addPrimitives
          number <- moduleNumber (!(get Ctxt)).files mainIdent
-         let loading = MkLoaded fname InBuild mainIdent number True (miAsNamespace mainIdent)
-         (syn, more) <- readTTCAs {extra = SyntaxInfo} True EmptyFC loading
+         (loading, syn, more) <- readTTCAs {extra = SyntaxInfo} True EmptyFC
+                                  mainIdent True (miAsNamespace mainIdent)
+                                  (MkCheckedFile source InBuild number)
 
          replNS <- getNS
          replNestedNS <- getNestedNS
@@ -221,8 +214,7 @@ readAsMain mainIdent fname
          -- to their names (and any of their public imports)
          ustm <- get UST
          traverse_ (\ mimp =>
-                       do importee <- readModule True emptyFC True (path mimp) (nameAs mimp)
-                          addImportRead (MkImportRead loading mimp importee)
+                       do readModule True emptyFC True (path mimp) (nameAs mimp)
                           addImported ({ reexport := True } mimp)) more
 
          -- also load the prelude, if required, so that we have access to it
@@ -230,7 +222,7 @@ readAsMain mainIdent fname
          -- import of the prelude the main module's TTC holds is among those
          -- above.
          when (not (noprelude !getSession)) $
-              ignore $ readModule True emptyFC True (nsAsModuleIdent preludeNS) preludeNS
+              readModule True emptyFC True (nsAsModuleIdent preludeNS) preludeNS
 
          -- We're in the namespace from the first TTC, so use the next name
          -- from that for the fresh metavariable name generation
@@ -240,19 +232,21 @@ readAsMain mainIdent fname
          setNestedNS replNestedNS
          pure loading
 
-addPrelude : List Import -> List Import
-addPrelude imps
-  = if not (nsAsModuleIdent preludeNS `elem` map path imps)
-       then prelude :: imps
-       else imps
+-- Build ordering and TTC freshness depend on the imports elaboration reads.
+effectiveImports : Session -> Module -> List Import
+effectiveImports opts mod
+  = let imps = imports mod
+        p = path prelude in
+    if opts.noprelude || moduleNS mod == p || any (\i => i.path == p) imps
+       then imps
+       else prelude :: imps
 
 export
-readHeader : {auto c : Ref Ctxt Defs} ->
+headerFrom : {auto c : Ref Ctxt Defs} ->
              {auto o : Ref ROpts REPLOpts} ->
-             (path : String) -> (origin : ModuleIdent) -> Core Module
-readHeader path origin
-    = do Right sb <- coreLift (fileBytes path)
-            | Left err => throw (FileErr path err)
+             String -> ModuleIdent -> SourceBytes -> Core Module
+headerFrom path origin sb
+    = do
          -- Stop at the first :, that's definitely not part of the header, to
          -- save lexing the whole file unnecessarily.
          Right (ws, _, _, mod) <-
@@ -261,7 +255,17 @@ readHeader path origin
             | Left err => do setCurrentElabSource (sliceUtf8 sb 0 (cast sb.len))
                              throw err
          traverse_ recordWarning ws
-         pure mod
+         opts <- getSession
+         pure ({ imports := effectiveImports opts mod } mod)
+
+export
+readHeader : {auto c : Ref Ctxt Defs} ->
+             {auto o : Ref ROpts REPLOpts} ->
+             String -> ModuleIdent -> Core Module
+readHeader path origin
+    = do Right sb <- coreLift (fileBytes path)
+            | Left err => throw (FileErr path err)
+         headerFrom path origin sb
 
 ||| Determine if the TTC is outdated based on any of the given
 ||| source or dependency source file names.
@@ -281,18 +285,18 @@ isTTCOutdated ttcFile sourceFiles
 
 ||| Process everything in the module, which the build decided to rebuild
 ||| (`needsBuilding`), and give the errors found.
+export
 processMod : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto dl : Ref DLY DelayedElabs} ->
              {auto s : Ref Syn SyntaxInfo} ->
              {auto o : Ref ROpts REPLOpts} ->
              (sourceFileName : String) ->
-             (ttcFileName : String) ->
              (msg : Doc IdrisAnn) ->
              (sourcebytes : SourceBytes) ->
              (origin : ModuleIdent) ->
-             Core (List Error)
-processMod sourceFileName ttcFileName msg sourcebytes origin
+             Core (List Error, List PDecl)
+processMod sourceFileName msg sourcebytes origin
     = catch (do
         setCurrentElabSource (sliceUtf8 sourcebytes 0 (cast sourcebytes.len))
         session <- getSession
@@ -305,14 +309,11 @@ processMod sourceFileName ttcFileName msg sourcebytes origin
                              False
                              sourcebytes
                              prog
-          | Left err => pure [err]
+          | Left err => pure ([err], [])
         traverse_ recordWarning ws
 
         let ns = moduleNS mod
-        let allImports =
-          if (session.noprelude || ns == nsAsModuleIdent preludeNS)
-             then imports mod
-             else addPrelude $ imports mod
+        let allImports = effectiveImports session mod
 
         setPragmaUses uses
         setSourceSpelling spelling
@@ -335,8 +336,8 @@ processMod sourceFileName ttcFileName msg sourcebytes origin
                     processDecls (decls mod)
         totErrs <- logTime 3 ("Totality check overall")
                     getTotalityErrors
-        pure (errs ++ totErrs))
-          (\err => pure [err])
+        pure (errs ++ totErrs, decls mod))
+          (\err => pure ([err], []))
 
 -- Process a file. Returns any errors, rather than throwing them, because there
 -- might be lots of errors collected across a whole file. The file's module
@@ -357,8 +358,8 @@ process : {auto c : Ref Ctxt Defs} ->
 process msgPrefix buildMsg sourceFileName ident ttcFileName
     = do Right sb <- coreLift (fileBytes sourceFileName)
                | Left err => pure [FileErr sourceFileName err]
-         catch (do errs <- logTime 1 ("Elaborating " ++ sourceFileName) $
-                              processMod sourceFileName ttcFileName
+         catch (do (errs, _) <- logTime 1 ("Elaborating " ++ sourceFileName) $
+                              processMod sourceFileName
                                          (msgPrefix <++> "Building" <++> buildMsg)
                                          sb ident
                    if isNil errs

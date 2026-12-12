@@ -3,7 +3,6 @@
 ||| Pre/post-lowering user-module audit and transitive proof-totality check.
 module Front.Lower.Audit
 
-import Core.Binary
 import Core.Context
 import Core.Core
 import Core.FC
@@ -48,10 +47,13 @@ checkPragmaList (MkPragmaUse k loc :: rest) =
                  "remove backend or unsafe pragmas from user modules")
     else checkPragmaList rest
 
+unsolvedHole : Ident -> FC -> Either FrontErr ()
+unsolvedHole hId hLoc =
+  Left (refuse RefEscapeHatch hLoc ("unsolved hole ?" ++ show hId) "fill all program holes before compilation")
+
 checkHolesAndFin : FC -> SourceSpelling -> Either FrontErr ()
 checkHolesAndFin fallbackFc sp = case sp.holes of
-  ((hId, hLoc) :: _) =>
-    Left (refuse RefEscapeHatch hLoc ("unsolved hole ?" ++ show hId) "fill all program holes before compilation")
+  ((hId, hLoc) :: _) => unsolvedHole hId hLoc
   [] => go sp.identifiers
   where
     go : List Ident -> Either FrontErr ()
@@ -79,28 +81,42 @@ checkEscapes fallbackFc sp = go sp.identifiers
                            "remove unchecked casts, crashes, and totality assertions")
       Nothing   => go rest
 
-auditLoadedWith : {auto c : Ref Ctxt Defs} -> (FC -> List PragmaUse -> SourceSpelling -> Either FrontErr ()) ->
-                  List Loaded -> Core (Either FrontErr ())
-auditLoadedWith _ [] = pure (Right ())
-auditLoadedWith f (l :: ls) = case l.foundIn of
-  InBuild => do
-    (ps, sp) <- readKeptSource l.ident l.file
-    case f (MkFC (PhysicalIdrSrc l.ident) (0, 0) (0, 0)) ps sp of
-      Left err => pure (Left err); Right () => auditLoadedWith f ls
-  _ => auditLoadedWith f ls
+-- A freshly parsed root has its own spelling. A reloaded root is among
+-- the local imports, in the order the context records them.
+auditLoadedWith : (FC -> List PragmaUse -> SourceSpelling -> Either FrontErr ()) ->
+                  FC -> Defs -> Either FrontErr ()
+auditLoadedWith f fc defs = do
+  f fc defs.pragmaUses defs.sourceSpelling
+  go defs.allImported
+  where
+    go : List Loaded -> Either FrontErr ()
+    go [] = Right ()
+    go (l :: ls) = case l.localSource of
+      Nothing => go ls
+      Just (ps, sp) => do
+        f (MkFC (PhysicalIdrSrc l.ident) (0, 0) (0, 0)) ps sp
+        go ls
 
 mainFcOf : ModuleIdent -> GlobalDef -> FC
 mainFcOf mainMod mainDef = if mainDef.location == EmptyFC then MkFC (PhysicalIdrSrc mainMod) (0, 0) (0, 0) else mainDef.location
 
-||| Pre-lowering audit: forbidden pragmas, holes, finalizers, and `main` checks.
+||| Every entry, including a library, runs the same source audit.
 export
-auditBeforeLower : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Name -> GlobalDef -> Core (Either FrontErr ())
-auditBeforeLower mainMod mainName mainDef = do
+auditSource : {auto c : Ref Ctxt Defs} -> ModuleIdent -> GlobalDef -> Core (Either FrontErr ())
+auditSource mainMod mainDef = do
   defs <- get Ctxt
   let mainFc = mainFcOf mainMod mainDef
       preCheck = \fc, ps, sp => checkPragmaList ps >> checkHolesAndFin fc sp
-  Right () <- pure (preCheck mainFc defs.pragmaUses defs.sourceSpelling) | Left err => pure (Left err)
-  Right () <- auditLoadedWith preCheck defs.allImported | Left err => pure (Left err)
+  Right () <- pure (auditLoadedWith preCheck mainFc defs) | Left err => pure (Left err)
+  case !(externalHole defs) of
+    Just (h, fc) => pure (unsolvedHole h fc)
+    Nothing => pure (Right ())
+
+export
+auditMain : {auto c : Ref Ctxt Defs} -> ModuleIdent -> Name -> GlobalDef -> Core (Either FrontErr ())
+auditMain mainMod mainName mainDef = do
+  defs <- get Ctxt
+  let mainFc = mainFcOf mainMod mainDef
   mainIdent <- intern "main"
   visMains <- lookupCtxtName (UN (Basic mainIdent)) defs.gamma
   fullMains <- traverse (\(n, _, gd) => (\fn => (fn, gd.visibility)) <$> toFullNames n) visMains
@@ -122,8 +138,7 @@ export
 auditAfterLower : {auto c : Ref Ctxt Defs} -> ModuleIdent -> GlobalDef -> Core (Either FrontErr ())
 auditAfterLower mainMod mainDef = do
   defs <- get Ctxt
-  Right () <- pure (checkEscapes (mainFcOf mainMod mainDef) defs.sourceSpelling) | Left err => pure (Left err)
-  auditLoadedWith (\fc, _, sp => checkEscapes fc sp) defs.allImported
+  pure (auditLoadedWith (\fc, _, sp => checkEscapes fc sp) (mainFcOf mainMod mainDef) defs)
 
 -- Closing over a runtime local leaves a placeholder. It contributes no
 -- references, even when a total helper takes it as the proof argument.

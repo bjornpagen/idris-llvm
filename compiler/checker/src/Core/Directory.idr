@@ -130,7 +130,7 @@ nsToPathWith files dirs loc ns
         = do Right ok <- coreLift $ openFile f Read
                | Left _ => firstFound m fs
              coreLift $ closeFile ok
-             pure (Just (MkCheckedFile f w m))
+             pure (Just (MkCheckedFile (OnDisk f) w m))
 
 -- Given a namespace, return the checked module, looking first in the build
 -- directory then in the extra directories and the packages: searched the

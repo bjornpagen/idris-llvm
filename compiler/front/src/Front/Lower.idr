@@ -41,6 +41,7 @@ import Libraries.Data.NatSet
 import System.File
 import UOp.Arena
 import UOp.Codec
+import UOp.Contract
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
@@ -415,40 +416,91 @@ findMain _ [] = pure Nothing
 findMain defs (cand :: rest) =
   maybe (findMain defs rest) (\gd => pure (Just (cand, gd))) !(lookupCtxtExact cand defs.gamma)
 
-||| Lower a type-checked `Main.main` (or `<mod>.main`) in `Defs` into a
-||| verified canonical `UOp.Wire.UIRModule`.
+||| Only executable programs acquire the zero-argument IO wrapper. A library
+||| keeps the concrete parameters and return of its checked operation.
+public export
+data Entry = Program | Library Name (List Name)
+
+-- A definition may bind fewer arguments on its left side than its
+-- signature declares. Apply the remaining argument groups inside the
+-- wrapper so no closure ever crosses the wire.
+resultGroups : FC -> Ty -> LowerM (List ClosHandle, Ty)
+resultGroups fc (TClosure cid) =
+  bindL (requireClosHandle fc cid) $ \h =>
+  bindL (resultGroups fc h.retTy) $ \(rest, ret) => ok (h :: rest, ret)
+resultGroups _ ty = ok ([], ty)
+
+finishExport : FC -> List ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM FnGraph
+finishExport _ [] value [] b = finishRootM (InstReturn, [value], b)
+finishExport _ [] _ _ _ = failE (ErrIO "unused library parameters")
+finishExport fc (h :: rest) value args b =
+  let (xs, more) = splitAt (length h.argParams) args in
+  bindL (emitApplyHandleM fc h value xs b) $ \(next, b1) =>
+  finishExport fc rest next more b1
+
+exportWrapper : FC -> Nat -> FnInfo -> LowerM FnGraph
+exportWrapper fc i info =
+  bindL (resultGroups fc info.retTy) $ \(groups, ret) =>
+    let params = map (\(t, _) => (t, Owned)) (info.paramTys ++ concatMap (.argParams) groups)
+        (args, b0) = initFnBuilder (libraryRoot i) params ret
+        (direct, trailing) = splitAt (length info.paramTys) args
+        (value, b1) = emitCall info.fnIdx info.mangledName info.retTy direct b0
+    in finishExport fc groups value trailing b1
+
+otherExports : FC -> Nat -> List Name -> List FnGraph -> LowerM (List FnGraph)
+otherExports _ _ [] acc = ok (reverse acc)
+otherExports fc i (name :: names) acc =
+  bindL (ensureFnMode False fc name []) $ \callee =>
+  bindL (exportWrapper fc i callee) $ \wrapper =>
+  otherExports fc (S i) names (wrapper :: acc)
+
+entryFunction : Entry -> FC -> FnInfo -> LowerM (String, List FnGraph)
+entryFunction Program fc info =
+  bindL (buildEntryWrapper fc info) $ \wrapper => ok (wrapper.fnName, [wrapper])
+entryFunction (Library _ rest) fc info =
+  bindL (exportWrapper fc 0 info) $ \first =>
+  bindL (otherExports fc 1 rest [first]) $ \wrappers => ok (first.fnName, wrappers)
+
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              ModuleIdent -> Bool -> Bool -> Core (Either FrontErr UIRModule)
-lowerModule mainMod doVerify doTrace = do
+              Entry -> ModuleIdent -> Bool -> Bool -> Core (Either FrontErr UIRModule)
+lowerModule entry mainMod doVerify doTrace = do
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
     | Nothing => failE (ErrIO "failed to allocate 8-byte float conversion buffer")
-  mainIdent <- intern "main"
-  foundMain <- findMain defs [NS (miAsNamespace mainMod) (UN (Basic mainIdent)), NS mainNS (UN (Basic mainIdent))]
+  foundMain <- case entry of
+    Library name _ => findMain defs [name]
+    Program => do
+      mainIdent <- intern "main"
+      findMain defs [NS (miAsNamespace mainMod) (UN (Basic mainIdent)), NS mainNS (UN (Basic mainIdent))]
   case foundMain of
     Nothing => failE (refuse RefUnsupported EmptyFC ("no entry point `main` found in module " ++ show mainMod)
                         "define `main : IO ()` in the main module")
     Just (mainName, mainDef) => do
-      Right () <- auditBeforeLower mainMod mainName mainDef | Left err => failE err
-      let buildMods = mapMaybe (\l => case l.foundIn of InBuild => Just l.ident; _ => Nothing) defs.allImported
+      Right () <- auditSource mainMod mainDef | Left err => failE err
+      Right execIO <- (case entry of
+        Library {} => pure (Right False)
+        Program => map (map (const True)) (auditMain mainMod mainName mainDef))
+          | Left err => failE err
+      let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
           st0 = MkLowerState buf 0 empty empty emptyClosTable 0 empty empty NameMap.empty (mainMod :: buildMods) True False Nothing empty empty Nothing False doTrace Nothing 0 empty empty empty
       ls <- newRef LSt st0
-      bindL (ensureFnMode True mainDef.location mainName []) $ \mainInfo =>
+      bindL (ensureFnMode execIO mainDef.location mainName []) $ \mainInfo =>
+        bindL (entryFunction entry mainDef.location mainInfo) $ \(root, wrappers) =>
         bindL lowerPendingPolySites $ \() => do
         when doTrace $ do
           stD <- get LSt
           coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stD.nextFn ++ " fns, " ++ show stD.nextSum ++ " sums"))
         Right () <- auditAfterLower mainMod mainDef | Left err => failE err
-        bindL (buildEntryWrapper mainDef.location mainInfo) $ \entryFn => do
+        do
           stFin <- get LSt
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
-              allFns  = values stFin.fnGraphs ++ [entryFn]
+              allFns  = values stFin.fnGraphs ++ wrappers
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles doTrace mainDef.location stFin.sumInfos allFns of
             Left err => failE err
             Right () => do
-              let mod = MkUIRModule "idris_main" allSums allFns
+              let mod = MkUIRModule root allSums allFns
               if not doVerify
                 then ok mod
                 else do
