@@ -103,6 +103,21 @@ isLamVal (As _ _ _ p)          = isLamVal p
 isLamVal (Erased _ (Dotted t)) = isLamVal t
 isLamVal _                     = False
 
+-- A selected dictionary method can be an eta expansion of bind. Under a
+-- saturated application with a lambda continuation the action is the first
+-- and only strict operand. Keep it in execution position. Shrinking the head
+-- proves it captures neither argument of the forwarding lambda.
+directIOHead : {auto c : Ref Ctxt Defs} -> ClosedTerm -> List (Term vars) -> Core ClosedTerm
+directIOHead tm@(Bind _ _ (Lam {}) (Bind _ _ (Lam {})
+                (App _ (App _ f (Local _ _ 1 _)) (Local _ _ 0 _)))) [_, k] = do
+  if not (isLamVal k) then pure tm else do
+    let Just head = shrink f (Drop (Drop Refl)) | Nothing => pure tm
+    let (Ref _ Func n, [_, _]) = unwindApp head | _ => pure tm
+    pure $ case classifyKnownFn !(toFullNames n) of
+      Just (FnControl CtrlIOBind) => head
+      _ => tm
+directIOHead tm _ = pure tm
+
 ||| Syntactic values whose evaluation to an action/closure value cannot crash,
 ||| diverge, or perform side effects. Non-value IO-building expressions (such as
 ||| `let act = buildAction x in body`) MUST evaluate eagerly before returning
@@ -318,7 +333,9 @@ mutual
                 bindL (partitionCallArgs callFc ar gdef.type callArgs lenv) $ \(_, rtTerms, _) =>
                   if isNil rtTerms then
                     case !(tryUnfoldStaticApp callFc fullN callArgs lenv) of
-                      Just unfolded => lowerExecMode m cb callFc lenv (foldl (\acc, a => App callFc acc a) (weakenClosed lenv unfolded) extraArgs) innerTy b0
+                      Just unfolded => do
+                        head <- directIOHead unfolded extraArgs
+                        lowerExecMode m cb callFc lenv (foldl (\acc, a => App callFc acc a) (weakenClosed lenv head) extraArgs) innerTy b0
                       Nothing       => fallback
                   else fallback
               else fallback
