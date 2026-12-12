@@ -1,0 +1,24 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package fuzz-checker
+version = 0.1.0
+
+brief = "Swarm-driven generative fuzzer for Core.FastKernel and Core.ParallelCheck"
+authors = "idris-llvm"
+license = "0BSD"
+
+depends = base, contrib, test, idris-test, idris-llvm-checker, idris-linear, idris-array
+
+prebuild = "../../.toolchain/idris2/bin/idris2 --source-dir ../../compiler/checker/src --build-dir build -p idris-linear -p idris-array -c ../../compiler/checker/src/Core/FastKernel/LevelNbE.idr && ../../.toolchain/idris2/bin/idris2 --source-dir ../../compiler/checker/src --build-dir build -p idris-linear -p idris-array -c ../../compiler/checker/src/Core/FastKernel/BytecodeEval.idr && ../../.toolchain/idris2/bin/idris2 --source-dir ../../compiler/checker/src --build-dir build -p idris-linear -p idris-array -c ../../compiler/checker/src/Core/ParallelCheck.idr"
+
+modules
+  = FuzzChecker.AST
+  , FuzzChecker.RefEval
+  , FuzzChecker.Gen
+  , FuzzChecker.ArenaProp
+  , FuzzChecker.KernelProp
+  , FuzzChecker.ParallelProp
+  , Main
+
+main = Main
+executable = fuzz-checker

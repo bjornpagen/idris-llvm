@@ -1,0 +1,22 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package fuzz-whole
+version = 0.1.0
+
+brief = "Whole-program Idris 2 model-oracle and primitive semantics fuzzer (zero Chez oracle)"
+authors = "idris-llvm"
+license = "0BSD"
+
+depends = base, contrib, test, idris-test, idris-linear, idris-array
+
+modules
+  = FuzzWhole.IR
+  , FuzzWhole.Model
+  , FuzzWhole.Emit
+  , FuzzWhole.Gen
+  , FuzzWhole.Runner
+  , FuzzWhole.Props
+  , Main
+
+main = Main
+executable = fuzz-whole
