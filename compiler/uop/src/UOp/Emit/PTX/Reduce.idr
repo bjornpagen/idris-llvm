@@ -87,13 +87,16 @@ emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
       (acc, s10) = allocS (ptxScalarRegClass sc) s9
       (loopStart, s11) = freshLbl "red" s10
       (loopEnd, s12) = freshLbl "red_end" s11
+      -- An unsigned cursor can cross INT64_MAX on its final step.
+      -- Reject nonpositive extents before entering the unsigned loop.
       s13 = bindP p.ivId iv
-          $ brUnless "lt.s64" iv limit loopEnd
+          $ brUnless "lt.u64" iv limit loopEnd
           $ label loopStart
+          $ brUnless "gt.s64" limit "0" loopEnd
           $ op2 "cvt.u64.u32" iv first
           $ emitInitIdentityP p.ac sc acc s12
   s14 <- step p.bodyR.rgnId acc p.ac sc s13
-  let s15 = label loopEnd (insn ("bra " ++ loopStart ++ ";") (op3 "add.s64" iv iv (show stride) s14))
+  let s15 = label loopEnd (insn ("bra " ++ loopStart ++ ";") (op3 "add.u64" iv iv (show stride) s14))
   s16 <- emitWarpButterflyP p.ac sc acc s15
   s17 <- case mode of
     RowPerWarp _ _ => Right s16

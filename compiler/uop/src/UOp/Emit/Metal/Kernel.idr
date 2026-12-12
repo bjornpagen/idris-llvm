@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| General Apple Metal Shading Language (MSL 3.2 / 4.0) structured region &
-||| statement lowering, kernel dispatcher (`MMA -> OnlineNorm/Vocab/WarpReduce -> General`),
+||| statement lowering, kernel dispatcher (`MMA -> cooperative reductions -> General`),
 ||| and `emitMetal` / `emitMetalM6` / `emitMetal4CoopTensor` entrypoints.
 module UOp.Emit.Metal.Kernel
 
@@ -319,8 +319,8 @@ emitMetalKernel cfg spec =
         resSt    : Either String MetalState
         resSt    = case spec.launch of
                      MapTiledMma m => emitTensorMmaKernel cfg spec ig m st0
-                     MapSingleGroup _ nm => emitMetalGroup spec ig (Normalize nm) stmtFn redStep st0
-                     MapGroupPerRow _ _ plan => emitMetalGroup spec ig plan stmtFn redStep st0
+                     MapSingleGroup _ plan => emitMetalGroup spec ig plan Nothing stmtFn redStep st0
+                     MapGroupPerRow _ _ rp rows plan => emitMetalGroup spec ig plan (Just (rp, rows)) stmtFn redStep st0
                      MapWarpPerRow _ _ rp rows wm => emitMetalWarp spec ig wm (Right (rp, rows)) stmtFn redStep st0
                      MapGlobalReduce _ out wm => emitMetalWarp spec ig wm (Left out) stmtFn redStep st0
                      _ => emitGeneralMetalKernel spec ig st0

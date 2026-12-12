@@ -386,7 +386,7 @@ workloadMeta (WSoftmax m n SoftmaxOnlineReassocApprox) =
 workloadMeta (WSoftmax m n SoftmaxStrictFmaOnly) =
   MkWorkloadMeta KindSoftmaxStrict EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n 0 ExpectElement1D AccFragScalar
 workloadMeta (WSoftmax m n SoftmaxTempReassocApprox) =
-  MkWorkloadMeta KindSoftmaxTemp EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n 0 ExpectElement1D AccFragScalar
+  MkWorkloadMeta KindSoftmaxTemp EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n 0 ExpectGroupPerRow AccFragScalar
 workloadMeta (WSoftmax m n SoftmaxAuxStoreReassocApprox) =
   MkWorkloadMeta KindSoftmaxAux EmitM2Live (BufFloat DtF32) (BufFloat DtF32) m n 0 ExpectElement1D AccFragScalar
 workloadMeta (WVocabOnline m n) =
@@ -575,10 +575,8 @@ mkGateUpBadConstFn nm rows halfCols inner =
   mkGateUpGeGluFusedWithCoeff nm rows halfCols inner PrecF32 RhsNormal GeluCoeffCorrupted
 
 ||| Row-wise Softmax `(pX, pO, pR, pC)`.
-||| Uses `-INFINITY` seed for `AcMax` and `AxisLoop` for the writeback range so
-||| launch depth stays 1; `OrderReassocApprox` (`20480`) enables parallel online
-||| threadgroup reduction (`group_per_row`), while `OrderStrictFmaOnly` (`512`)
-||| preserves strict sequential reduction order (`element_1d`).
+||| Reassociation permits a group to share the row and its writeback.
+||| An FMA permission alone preserves the original serial order.
 mkSoftmaxFn : String -> ReduceOrder -> FnGraph
 mkSoftmaxFn nm ord =
   let fArr  = TLArray 1 TF32
@@ -622,10 +620,7 @@ mkSoftmaxFn nm ord =
             , MkRegionNode 3 (Just 1) RgnReduceBody [c2]             [ld2]             r3t
             , MkRegionNode 4 (Just 1) RgnRangeBody  [c3]             [ld3, st3]        r4t ]
 
-||| Wave 0 Gate 3 negative `matchOnlineNormGraph` test: temperature-scaled
-||| `softmax(x * invTemp)` with `flags = 20480` (`nfReduceReassoc | nfApproxMath`).
-||| Must NOT match `NormSoftmax` (which would silently drop `invTemp`); lowers to
-||| the exact general `element_1d` kernel (`usesWarp = 0`).
+||| Both folds and the final column loop use the temperature parameter.
 mkSoftmaxTempFn : String -> FnGraph
 mkSoftmaxTempFn nm =
   let fArr  = TLArray 1 TF32
@@ -673,10 +668,7 @@ mkSoftmaxTempFn nm =
             , MkRegionNode 3 (Just 1) RgnReduceBody [c2]                       [ld2]             r3t
             , MkRegionNode 4 (Just 1) RgnRangeBody  [c3]                       [ld3, st3]        r4t ]
 
-||| Wave 0 Gate 3 negative `matchOnlineNormGraph` test: softmax that ALSO stores
-||| `rowMax[row]` to a second output buffer `pRowMax`, with `flags = 20480`.
-||| Must NOT match `NormSoftmax` (which would drop the auxiliary `pRowMax` store);
-||| lowers to the exact general `element_1d` kernel (`usesWarp = 0`).
+||| The intervening store must execute before the second reduction.
 mkSoftmaxAuxStoreFn : String -> FnGraph
 mkSoftmaxAuxStoreFn nm =
   let fArr  = TLArray 1 TF32
@@ -724,8 +716,7 @@ mkSoftmaxAuxStoreFn nm =
 
 ||| Row-wise online vocabulary reduction `(pX, pLse, pEnt, pMax, pR, pC)` computing
 ||| log-sum-exp, Form-B non-negative shifted Shannon entropy, and row maximum.
-||| `OrderReassocApprox` (`20480`) enables 1-pass cooperative threadgroup reduction (`group_per_row`);
-||| `OrderStrictFmaOnly` (`512`) preserves strict sequential reduction order (`element_1d`).
+||| All three reductions contribute to the final row stores.
 mkVocabOnlineFn : String -> ReduceOrder -> FnGraph
 mkVocabOnlineFn nm ord =
   let fArr  = TLArray 1 TF32
@@ -982,7 +973,7 @@ mkVocabFusedStage1Fn nm rows cols inner numChunks prec layout hasMask =
 
 ||| Stage-2 Deterministic Cross-Chunk Online Vocabulary Merge
 ||| `(partMax, partSum, partW, partArgmax, outLse, outEnt, outMax, outArgmax, pRows, pNumChunks)`.
-||| Lowers to 1-pass cooperative threadgroup merge (`group_per_row`) with empty-row safety.
+||| The empty-row guard is part of the scalar writeback.
 mkVocabOnlineMergeStage2Fn : String -> FnGraph
 mkVocabOnlineMergeStage2Fn nm =
   let fArr   = TLArray 1 TF32
@@ -1284,7 +1275,7 @@ allWorkloads =
     -- Wave 0 Gate 2: Lane-0 partial-result elimination (i64 and bf16 lack Metal simd_sum)
   , MkWorkloadSpec "row_sum_i64_1x64"                      (WRowSum 1 64 RowSumI64Reassoc)
   , MkWorkloadSpec "row_sum_bf16_1x32"                     (WRowSum 1 32 RowSumBF16Reassoc)
-    -- Wave 0 Gate 3: Negative matchOnlineNormGraph whole-graph guessing gates
+    -- Scaled inputs and an intervening write exercise distinct row schedules.
   , MkWorkloadSpec "softmax_temp_17x257_f32"               (WSoftmax 17 257 SoftmaxTempReassocApprox)
   , MkWorkloadSpec "softmax_aux_store_17x257_f32"          (WSoftmax 17 257 SoftmaxAuxStoreReassocApprox)
     -- Wave 0 Gate 4: Live silicon PrecF16 (simdgroup_half8x8 -> +Inf) vs widened (simdgroup_float8x8 -> 0.0h)
