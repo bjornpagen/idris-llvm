@@ -774,8 +774,8 @@ mutual
   covering
   localWritten : {i : Nat} -> (value : Closure free -> Core (Term free)) -> SizeOf around -> (0 _ : IsVar n i vs) ->
                  LocalEnv free vs -> Core (Term (around ++ free))
-  localWritten {i = Z} value sh First (ConsL cl _) = closureUnder value sh cl
-  localWritten {i = S k} value sh (Later q) (ConsL _ cls) = localWritten value sh q cls
+  localWritten {i = Z} value sh _ (ConsL cl _) = closureUnder value sh cl
+  localWritten {i = S k} value sh p (ConsL _ cls) = localWritten value sh (dropLater p) cls
   localWritten {i} value sh p (FrameL len hl vec) = closureUnder value sh (index1 vec (natToFinLT i {prf = isVarLT hl p}))
   localWritten value sh First EmptyL impossible
   localWritten value sh (Later _) EmptyL impossible
