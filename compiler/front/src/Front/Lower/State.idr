@@ -25,6 +25,7 @@ import Front.Lower.Env
 import public Idris.Syntax
 import Libraries.Data.ANameMap
 import Libraries.Data.IntMap
+import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import UOp.Arena
 import UOp.Bits
@@ -102,7 +103,7 @@ record ArgGrowth where
 
 public export
 SpecStack : Type
-SpecStack = List (Name, List ArgGrowth)
+SpecStack = NameMap (List (List ArgGrowth))
 
 public export
 record LowerState where
@@ -292,12 +293,32 @@ tryUnfoldStaticApp fc fullN callArgs lenv = do
   let progressed = case fst (unwindApp unfolded) of Ref _ Func n' => n' /= fullN; _ => True
   pure (if progressed then Just unfolded else Nothing)
 
-||| Each slot remembers the longest chain ending at this specialization.
-||| A nearer embedding can belong to a shorter chain than an older one.
+-- Equal canonical keys are transparent wrappers. Compare only positions
+-- with enough remaining characters, without materialising a list of tails.
+total
+properInfix : String -> String -> Bool
+properInfix small large =
+  case minus (length large) (length small) of
+    Z => False
+    S n => seek (S n) (unpack small) (unpack large)
+  where
+    seek : Nat -> List Char -> List Char -> Bool
+    seek _ [] _ = True
+    seek _ _ [] = False
+    seek room needle@(x :: xs) (y :: ys) =
+      if x == y && isPrefixOf xs ys then True
+      else case room of
+        Z => False
+        S k => seek k needle ys
+
+||| Index the active path by exact name. Within a name each slot keeps
+||| the longest chain, even when a nearer embedding has a shorter one.
 public export total
-checkPolymorphicGrowth : FC -> Name -> List StaticArg -> SpecStack -> Either FrontErr (List ArgGrowth)
-checkPolymorphicGrowth fc nm sArgs stack =
-  slots 1 sArgs (mapMaybe (\(n, args) => if nm == n then Just args else Nothing) stack)
+enterSpecialization : FC -> Name -> List StaticArg -> SpecStack -> Either FrontErr SpecStack
+enterSpecialization fc nm sArgs stack = do
+  let active = fromMaybe [] (NameMap.lookup nm stack)
+  row <- slots 1 sArgs active
+  Right (NameMap.insert nm (row :: active) stack)
   where
     -- Rows are newest first. Keep the nearest parent on ties and ignore
     -- transparent wrappers whose canonical key did not change.
@@ -305,7 +326,7 @@ checkPolymorphicGrowth fc nm sArgs stack =
     choose size key best [] = best
     choose size key best (p :: _) =
       if p.termNodes > 0 && p.termNodes < size && maybe True (\b => p.chainDepth > b.chainDepth) best
-         && p.subKey /= key && isInfixOf p.subKey key
+         && properInfix p.subKey key
         then Just p else best
 
     kind : StaticArg -> String

@@ -111,7 +111,11 @@ mutual
   liveFreeIndices d (Bind _ _ (Let _ rig v _) sc) =
     let scF = liveFreeIndices (S d) sc in if not (isErased rig) then liveFreeIndices d v ++ scF else scF
   liveFreeIndices d (Bind _ _ (PLet _ rig v _) sc) =
-    let scF = liveFreeIndices (S d) sc in if elem 0 (liveFreeIndices 0 sc) && not (isErased rig) then liveFreeIndices d v ++ scF else scF
+    -- In the body's scope, zero names this binding and indices above d
+    -- name outer captures. Traversing twice here doubles work at each PLet.
+    let uses = liveFreeIndices 0 sc
+        outer = mapMaybe (\i => if i > d then Just (minus i (S d)) else Nothing) uses
+    in if not (isErased rig) && elem 0 uses then liveFreeIndices d v ++ outer else outer
   liveFreeIndices d (Bind _ _ (Lam {}) sc)       = liveFreeIndices (S d) sc
   liveFreeIndices d (Bind _ _ (Pi _ _ _ dom) sc) = liveFreeIndices d dom ++ liveFreeIndices (S d) sc
   liveFreeIndices d (Bind _ _ (PVar _ _ _ t) sc) = freeIndicesTerm d t ++ liveFreeIndices (S d) sc

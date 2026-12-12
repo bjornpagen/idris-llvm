@@ -34,6 +34,7 @@ import Front.Lower.Types
 import Front.Prims.Types
 import Idris.Syntax
 import Libraries.Data.IntMap
+import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import System.File
 import UOp.Arena
@@ -112,9 +113,9 @@ mutual
       pure (MkFnLookupRes inU uFc k (SortedMap.lookup k st.fnMap) st.specStack)
     case mHit of
       Just info => ok info
-      Nothing => case checkPolymorphicGrowth (fromMaybe fc effUserFc) fullN normStatics curStack of
+      Nothing => case enterSpecialization (fromMaybe fc effUserFc) fullN normStatics curStack of
         Left err => failE err
-        Right curInfo => case gdef.definition of
+        Right active => case gdef.definition of
           PMDef _ pmArgs body =>
             bindL (classifyFnParams fc (length pmArgs) gdef.type normStatics) $ \(pClasses, retTyTerm) =>
               bindL (lowerTypeTerm fc retTyTerm) $ \rawRetTy =>
@@ -144,7 +145,7 @@ mutual
                     when (st1.traceLower && mod (cast {to = Int} fnIdx) 1000 == 0) $
                       coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show fnIdx ++ " sums=" ++ show st1.nextSum ++ " " ++ show fullN))
                     put LSt ({ nextFn := S fnIdx, fnMap $= insert key fnInfo
-                             , specStack $= ((fullN, curInfo) ::), inUserCode := fnInUser
+                             , specStack := active, inUserCode := fnInUser
                              , inDecEqCore := isDecEqCoreNS fullN, userCallFc := effUserFc, inCovering := isCov
                              , curFnTy := Just gdef.type, curFnArity := length pmArgs
                              } st1)
@@ -156,7 +157,7 @@ mutual
                     walkTree body (\leaf, tree =>
                       lowerTree cbs bodyFc leaf env tree bodyTgt b0)
                   st2 <- get LSt
-                  put LSt ({ specStack := drop 1 st2.specStack, inUserCode := saved.sInUser
+                  put LSt ({ specStack := curStack, inUserCode := saved.sInUser
                            , inDecEqCore := saved.sDecEqC, userCallFc := saved.sCallFc, inCovering := saved.sCov
                            , curFnTy := saved.sFnTy, curFnArity := saved.sFnAr
                            } st2)
@@ -260,21 +261,24 @@ buildEntryWrapper mainInfo =
 
 verifyAllFns : Bool -> IntMap FnGraph -> UIRModule -> Either FrontErr ()
 verifyAllFns trace fnGraphs mod =
-  case foldl (check (MkVerifyIndex (Specialized byId) (indexSums mod.sums))) (0, []) mod.fns of
-    (Z, _) => Right ()
-    (n, errs) => Left (ErrIO ("internal verifier failed on " ++ show n ++ " fns:\n" ++ joinBy "\n" (reverse errs)))
+  go (MkVerifyIndex (Specialized byId) (indexSums mod.sums)) 0 [] mod.fns
   where
     byId : Nat -> Maybe FnSig
     byId fid =
       let key = cast {to = Int} fid
       in if cast key == fid then graphSignature <$> lookup key fnGraphs else Nothing
 
-    check : VerifyIndex -> (Nat, List String) -> FnGraph -> (Nat, List String)
-    check ix acc@(n, errs) fg = case verifyFnWith PhPreDefunc ix fg of
-      Right _ => acc
-      Left e => if n < 10
-        then (S n, ("@" ++ fg.fnName ++ ": " ++ show e ++ if trace then "\n" ++ show fg else "") :: errs)
-        else (S n, errs)
+    -- Pass the compiled index as a value. Specializing a partially applied
+    -- callback over its construction can rebuild every sum for each function.
+    go : VerifyIndex -> Nat -> List String -> List FnGraph -> Either FrontErr ()
+    go _ Z _ [] = Right ()
+    go _ n errs [] = Left (ErrIO ("internal verifier failed on " ++ show n ++ " fns:\n" ++ joinBy "\n" (reverse errs)))
+    go ix n errs (fg :: rest) = case verifyFnWith PhPreDefunc ix fg of
+      Right _ => go ix n errs rest
+      Left e => let details = if n < 10
+                      then ("@" ++ fg.fnName ++ ": " ++ show e ++ if trace then "\n" ++ show fg else "") :: errs
+                      else errs
+                in go ix (S n) details rest
 
 -- A suspended memo owns its environment until it owns its result.
 -- Both states are possible at a store, even when the result is scalar.
@@ -391,7 +395,7 @@ lowerModule mainMod doVerify doTrace = do
     Just (mainName, mainDef) => do
       Right () <- auditBeforeLower mainMod mainName mainDef | Left err => failE err
       let buildMods = mapMaybe (\l => case l.foundIn of InBuild => Just l.ident; _ => Nothing) defs.allImported
-          st0 = MkLowerState buf 0 empty empty 0 empty empty 0 empty empty [] (mainMod :: buildMods) True False Nothing empty empty Nothing False doTrace Nothing 0 empty empty empty
+          st0 = MkLowerState buf 0 empty empty 0 empty empty 0 empty empty NameMap.empty (mainMod :: buildMods) True False Nothing empty empty Nothing False doTrace Nothing 0 empty empty empty
       ls <- newRef LSt st0
       bindL (ensureFnMode True mainDef.location mainName []) $ \mainInfo =>
         bindL lowerPendingPolySites $ \() => do
