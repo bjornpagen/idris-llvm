@@ -6,7 +6,7 @@
 module Idris.Parser.Common
 
 import public Idris.Syntax
-import public Idris.Syntax.Tree
+import public Idris.Syntax.Traversals
 import public Parser.Source
 import public TTImp.TTImp
 
@@ -64,16 +64,16 @@ plhs = MkParseOpts False False
 
 public export
 data ArgType
-  = UnnamedExpArg (Id FTerm)
-  | UnnamedAutoArg (Id FTerm)
-  | NamedArg Name (Id FTerm)
-  | WithArg (Id FTerm)
+  = UnnamedExpArg PTerm
+  | UnnamedAutoArg PTerm
+  | NamedArg Name PTerm
+  | WithArg PTerm
 
 public export
 data VisOptItem
   = VisItem Visibility
-  | TotItem TotalReq (Id FOpt)
-  | OptItem (Id FOpt)
+  | TotItem TotalReq
+  | OptItem PFnOpt
 
 ||| The closed set of recursive grammar non-terminals. Every grammar production
 ||| in `ExprAtom`, `Expr`, and `Decl` is non-recursive and crosses recursive
@@ -81,13 +81,13 @@ data VisOptItem
 ||| collapsing the entire parser's termination SCC to one 10-line function.
 public export
 data NT : Type -> Type where
-  NTType   : ParseOpts -> IndentInfo -> NT (Id FTerm)
-  NTExpr   : ParseOpts -> IndentInfo -> NT (Id FTerm)
-  NTOp     : ParseOpts -> IndentInfo -> NT (Id FTerm)
-  NTOpBase : ParseOpts -> IndentInfo -> NT (Id FTerm)
-  NTSimple : IndentInfo -> NT (Id FTerm)
-  NTDecl   : IndentInfo -> NT (Id FDecl)
-  NTClause : (w : Nat) -> IMaybe (isSucc w) (Id FTerm, List (FC, Id FTerm)) -> IndentInfo -> NT (Id FClause)
+  NTType   : ParseOpts -> IndentInfo -> NT PTerm
+  NTExpr   : ParseOpts -> IndentInfo -> NT PTerm
+  NTOp     : ParseOpts -> IndentInfo -> NT PTerm
+  NTOpBase : ParseOpts -> IndentInfo -> NT PTerm
+  NTSimple : IndentInfo -> NT PTerm
+  NTDecl   : IndentInfo -> NT PDecl
+  NTClause : (w : Nat) -> IMaybe (isSucc w) (PTerm, List (FC, PTerm)) -> IndentInfo -> NT PClause
 
 public export
 record Rec (n : Nat) (0 bound : Nat) where
@@ -97,38 +97,38 @@ record Rec (n : Nat) (0 bound : Nat) where
 
 export %inline
 callType : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
-           ParseOpts -> IndentInfo -> (1 _ : PState n r) -> PRes n True r (Id FTerm)
+           ParseOpts -> IndentInfo -> (1 _ : PState n r) -> PRes n True r PTerm
 callType rec env lt q ind s = rec.call env lt (NTType q ind) s
 
 export %inline
 callExpr : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
-           ParseOpts -> IndentInfo -> (1 _ : PState n r) -> PRes n True r (Id FTerm)
+           ParseOpts -> IndentInfo -> (1 _ : PState n r) -> PRes n True r PTerm
 callExpr rec env lt q ind s = rec.call env lt (NTExpr q ind) s
 
 export %inline
 callOp : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
-         ParseOpts -> IndentInfo -> (1 _ : PState n r) -> PRes n True r (Id FTerm)
+         ParseOpts -> IndentInfo -> (1 _ : PState n r) -> PRes n True r PTerm
 callOp rec env lt q ind s = rec.call env lt (NTOp q ind) s
 
 export %inline
 callOpBase : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
-             ParseOpts -> IndentInfo -> (1 _ : PState n r) -> PRes n True r (Id FTerm)
+             ParseOpts -> IndentInfo -> (1 _ : PState n r) -> PRes n True r PTerm
 callOpBase rec env lt q ind s = rec.call env lt (NTOpBase q ind) s
 
 export %inline
 callSimple : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
-             IndentInfo -> (1 _ : PState n r) -> PRes n True r (Id FTerm)
+             IndentInfo -> (1 _ : PState n r) -> PRes n True r PTerm
 callSimple rec env lt ind s = rec.call env lt (NTSimple ind) s
 
 export %inline
 callDecl : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
-           IndentInfo -> (1 _ : PState n r) -> PRes n True r (Id FDecl)
+           IndentInfo -> (1 _ : PState n r) -> PRes n True r PDecl
 callDecl rec env lt ind s = rec.call env lt (NTDecl ind) s
 
 export %inline
 callClause : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
-             (w : Nat) -> IMaybe (isSucc w) (Id FTerm, List (FC, Id FTerm)) -> IndentInfo ->
-             (1 _ : PState n r) -> PRes n True r (Id FClause)
+             (w : Nat) -> IMaybe (isSucc w) (PTerm, List (FC, PTerm)) -> IndentInfo ->
+             (1 _ : PState n r) -> PRes n True r PClause
 callClause rec env lt w mlhs ind s = rec.call env lt (NTClause w mlhs ind) s
 
 -- Wrap `p` in `(` ... `)`
@@ -223,46 +223,48 @@ parseIOperator env st =
                         st3 (Backticked nm)
       else failExp ExpOp env st0
 
--- Build left-associated application nodes directly in linear PState
+-- Build left-associated application nodes directly as typed `PTerm`
 export
-pushApplied : FC -> Id FTerm -> List ArgType -> (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-pushApplied _ f [] st = f # st
-pushApplied fc f (arg :: args) st =
+applyArgs : FC -> PTerm -> List ArgType -> PTerm
+applyArgs _ f [] = f
+applyArgs fc f (arg :: args) =
   case arg of
-    UnnamedExpArg e  => case pushAstApp fc f e st of { g # st1 => pushApplied fc g args st1 }
-    UnnamedAutoArg i => case pushAst (TmAutoApp fc f i) st of { g # st1 => pushApplied fc g args st1 }
-    NamedArg nm i    => case pushAst (TmNamedApp fc f nm i) st of { g # st1 => pushApplied fc g args st1 }
-    WithArg e        => case pushAst (TmWithApp fc f e) st of { g # st1 => pushApplied fc g args st1 }
+    UnnamedExpArg e  => applyArgs fc (PApp fc f e) args
+    UnnamedAutoArg i => applyArgs fc (PAutoApp fc f i) args
+    NamedArg nm i    => applyArgs fc (PNamedApp fc f nm i) args
+    WithArg e        => applyArgs fc (PWithApp fc f e) args
 
 export
-pushWithApplied : (Id FTerm, List (FC, Id FTerm)) -> (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-pushWithApplied (f, args) st = go f args st
+applyWithArgs : (PTerm, List (FC, PTerm)) -> PTerm
+applyWithArgs (f, args) = foldl (\g, (fc, a) => PWithApp fc g a) f args
+
+export
+relocateLHS : FC -> (PTerm, List (FC, PTerm)) -> (PTerm, List (FC, PTerm))
+relocateLHS vfc (f, args) = (substFC vfc f, map (\(fc, a) => (fc, substFC vfc a)) args)
+
+||| Merge adjacent single-clause `PDef` declarations within a block.
+||| Every nested block (`PNamespace`, `PMutual`, `PWhere`, ...) calls `collectDefs`
+||| on construction, so a single tail-recursive flat pass normalizes each block
+||| in O(len) time and O(1) stack.
+export
+collectDefs : List PDecl -> List PDecl
+collectDefs ds = go [<] ds
   where
-    go : Id FTerm -> List (FC, Id FTerm) -> (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-    go g [] s = g # s
-    go g ((fc, a) :: rest) s =
-      case pushAst (TmWithApp fc g a) s of
-        g' # s1 => go g' rest s1
+    mutual
+      flushDef : SnocList PDecl -> FC -> SnocList PClause -> List PDecl -> List PDecl
+      flushDef acc fc cls [] = (acc :< MkFCVal fc (PDef (cls <>> []))) <>> []
+      flushDef acc fc cls (MkFCVal fc' (PDef cs') :: rest) =
+        flushDef acc (fromMaybe EmptyFC (mergeFC fc' fc)) (cls <>< cs') rest
+      flushDef acc fc cls (d :: rest) =
+        go (acc :< MkFCVal fc (PDef (cls <>> [])) :< d) rest
+
+      go : SnocList PDecl -> List PDecl -> List PDecl
+      go acc [] = acc <>> []
+      go acc (MkFCVal fc (PDef cs) :: rest) = flushDef acc fc ([<] <>< cs) rest
+      go acc (d :: rest) = go (acc :< d) rest
 
 export
-pushRelocated : FC -> (Id FTerm, List (FC, Id FTerm)) ->
-                (1 _ : PState n rem) -> Res (Id FTerm, List (FC, Id FTerm)) (const (PState n rem))
-pushRelocated vfc (f, args) st =
-  case pushAst (TmRelocated vfc f) st of
-    f' # st1 =>
-      case go args st1 of
-        args' # st2 => (f', args') # st2
-  where
-    go : List (FC, Id FTerm) -> (1 _ : PState n rem) -> Res (List (FC, Id FTerm)) (const (PState n rem))
-    go [] s = [] # s
-    go ((fc, a) :: rest) s =
-      case pushAst (TmRelocated vfc a) s of
-        a' # s1 =>
-          case go rest s1 of
-            rs # s2 => ((fc, a') :: rs) # s2
-
-export
-parseDebugString : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+parseDebugString : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parseDebugString env st =
   case parseDebugInfo env st of
     PErr st1 sev es => PErr st1 sev es
@@ -282,8 +284,7 @@ parseDebugString env st =
                   DebugLine => "\{show (startLine bnds)}"
                   DebugCol  => "\{show (startCol bnds)}"
           fc = boundToFC' env.origin bnds
-      in case pushAst (TmPrimVal fc (Str str)) st1 of
-           nid # st2 => POk lt st2 nid
+      in POk lt st1 (PPrimVal fc (Str str))
 
 export
 parseTotalityOpt : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem TotalReq
@@ -317,7 +318,7 @@ parseMultiplicity env st =
             else failMsg "Invalid multiplicity (must be 0 or 1)" env st1
 
 export
-parseBindSymbol : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem (PiInfo (Id FTerm))
+parseBindSymbol : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem (PiInfo PTerm)
 parseBindSymbol env st =
   case getPos st of
     pos # st0 =>
@@ -399,33 +400,21 @@ parseWithFlags env acc@(Access rec) le st =
       PErr s1 sev es => PErr s1 sev es)
 
 export
-pushTyConType : OriginDesc -> FC -> List (WithBounds Name) -> (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-pushTyConType fname fc params st =
-  case pushAstType (virtualiseFC fc) st of
-    ty # st1 => go ty ty (reverse params) st1
-  where
-    go : Id FTerm -> Id FTerm -> List (WithBounds Name) -> (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-    go _ acc [] s = acc # s
-    go ty acc (x :: xs) s =
-      case pushAst (TmPi (boundToFC fname x) top Explicit Nothing ty acc) s of
-        acc' # s1 => go ty acc' xs s1
+mkTyConType : OriginDesc -> FC -> List (WithBounds Name) -> PTerm
+mkTyConType fname fc params =
+  let ty = PType (virtualiseFC fc) in
+  foldr (\x, acc => PPi (boundToFC fname x) top Explicit Nothing ty acc) ty params
 
 export
-conArg : WithFC ArgType -> Maybe (FC, PiInfo (Id FTerm), Id FTerm)
+conArg : WithFC ArgType -> Maybe (FC, PiInfo PTerm, PTerm)
 conArg (MkFCVal fc (UnnamedExpArg x))  = Just (fc, Explicit, x)
 conArg (MkFCVal fc (UnnamedAutoArg x)) = Just (fc, AutoImplicit, x)
 conArg _                               = Nothing
 
 export
-pushDataConType : Id FTerm -> List (FC, PiInfo (Id FTerm), Id FTerm) ->
-                  (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-pushDataConType ret args st = go ret (reverse args) st
-  where
-    go : Id FTerm -> List (FC, PiInfo (Id FTerm), Id FTerm) -> (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-    go acc [] s = acc # s
-    go acc ((fc, info, x) :: xs) s =
-      case pushAst (TmPi fc top info Nothing x acc) s of
-        acc' # s1 => go acc' xs s1
+mkDataConType : PTerm -> List (FC, PiInfo PTerm, PTerm) -> PTerm
+mkDataConType ret args =
+  foldr (\(fc, info, x), acc => PPi fc top info Nothing x acc) ret args
 
 export
 parseDataOpt : {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem DataOpt
@@ -575,7 +564,7 @@ parseRecordConstructor env acc@(Access rec) le st =
 export
 parseFixDeclBody : WithDefault Visibility Export -> BindingModifier ->
                    {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-                   (1 _ : PState n rem) -> PRes n True rem (Id FDecl)
+                   (1 _ : PState n rem) -> PRes n True rem PDecl
 parseFixDeclBody vis binding env acc@(Access rec) le st =
   case withFC env st (\s =>
          case parseFix env s of
@@ -593,9 +582,7 @@ parseFixDeclBody vis binding env acc@(Access rec) le st =
                      POk (stepAdd lt12 lt3) s3
                          (MkPFixityData vis binding fx (fromInteger prec) ops)) of
     PErr st1 sev es => PErr st1 sev es
-    POk lt st1 b =>
-      case pushAst (Declared b.fc (DcFixity b.val)) st1 of
-        nid # st2 => POk lt st2 nid
+    POk lt st1 b => POk lt st1 (MkFCVal b.fc (PFixity b.val))
 
 export
 parseImport : IndentInfo -> {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Import
@@ -659,7 +646,7 @@ parseModuleHead env acc@(Access rec) le st =
       POk le st1 (MkModule (boundToFC env.origin b) nspace imps doc [])
 
 export
-parseAtom : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+parseAtom : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parseAtom env st =
   case getPos st of
     pos # st0 =>
@@ -669,83 +656,59 @@ parseAtom env st =
         if i == known KType then
           case stepToken env st0 of
             PErr st1 sev es => PErr st1 sev es
-            POk lt st1 _ =>
-              case pushAstType (tokFC env pos) st1 of
-                nid # st2 => POk lt st2 nid
+            POk lt st1 _ => POk lt st1 (PType (tokFC env pos))
         else if tapeTag env.tape (S pos) == TOK_SYM_DOT_PAREN then
           -- Qualified operator `Foo.(+)`
           case withBounds env st0 (parseName env) of
-            POk lt s1 wb =>
-              case pushAst (TmRef (boundToFC env.origin wb) wb.val) s1 of
-                nid # s2 => POk lt s2 nid
+            POk lt s1 wb => POk lt s1 (PRef (boundToFC env.origin wb) wb.val)
             PErr s1 sev es => PErr s1 sev es
         else if not (isReservedName i) then
           -- Fast path (98% of all atoms!): plain non-reserved identifier, zero `alt`/`saveMark`!
           case stepToken env st0 of
             PErr st1 sev es => PErr st1 sev es
-            POk lt st1 _ =>
-              case pushAst (TmRef (tokFC env pos) (UN (Basic i))) st1 of
-                nid # st2 => POk lt st2 nid
+            POk lt st1 _ => POk lt st1 (PRef (tokFC env pos) (UN (Basic i)))
         else
           -- Reserved identifier: primitive type (`Int`, `String`, ...) or `Lazy`/`Inf`/`Force`/`Delay`
           case withBounds env st0 (parseConstant env) of
-            POk lt s1 wb =>
-              case pushAst (TmPrimVal (boundToFC env.origin wb) wb.val) s1 of
-                nid # s2 => POk lt s2 nid
+            POk lt s1 wb => POk lt s1 (PPrimVal (boundToFC env.origin wb) wb.val)
             PErr s1 sev es =>
               -- Match old error list when a non-constant reserved ident (`Lazy`, etc.) fails `atom`
               PErr s1 sev (MkPError (ExpCantUseReservedName i) (tapeBounds env.tape pos) ::: forget es)
       else if t == TOK_DOT_SEP || t == TOK_SYM_PAREN then
         case withBounds env st0 (parseName env) of
           PErr st1 sev es => PErr st1 sev es
-          POk lt st1 wb =>
-            case pushAst (TmRef (boundToFC env.origin wb) wb.val) st1 of
-              nid # st2 => POk lt st2 nid
+          POk lt st1 wb => POk lt st1 (PRef (boundToFC env.origin wb) wb.val)
       else if t == TOK_SMALL_INT || t == TOK_BIG_INT || t == TOK_DOUBLE || t == TOK_CHAR then
         case withBounds env st0 (parseConstant env) of
           PErr st1 sev es => PErr st1 sev es
-          POk lt st1 wb =>
-            case pushAst (TmPrimVal (boundToFC env.origin wb) wb.val) st1 of
-              nid # st2 => POk lt st2 nid
+          POk lt st1 wb => POk lt st1 (PPrimVal (boundToFC env.origin wb) wb.val)
       else if t == TOK_SYM_UNDERSCORE then
         case stepToken env st0 of
           PErr st1 sev es => PErr st1 sev es
-          POk lt st1 _ =>
-            case pushAstImplicit (tokFC env pos) st1 of
-              nid # st2 => POk lt st2 nid
+          POk lt st1 _ => POk lt st1 (PImplicit (tokFC env pos))
       else if t == TOK_SYM_QUESTION then
         case stepToken env st0 of
           PErr st1 sev es => PErr st1 sev es
-          POk lt st1 _ =>
-            case pushAstInfer (tokFC env pos) st1 of
-              nid # st2 => POk lt st2 nid
+          POk lt st1 _ => POk lt st1 (PInfer (tokFC env pos))
       else if t == TOK_HOLE then
         let h = tapeIdent env.tape (tapeAux env.tape pos) in
         case stepToken env st0 of
           PErr st1 sev es => PErr st1 sev es
-          POk lt st1 _ =>
-            case pushAst (TmHole (tokFC env pos) h) st1 of
-              nid # st2 => POk lt st2 nid
+          POk lt st1 _ => POk lt st1 (PHole (tokFC env pos) h)
       else if t == TOK_PRAGMA then
         let ax = cast {to = Int} (tapeAux env.tape pos) in
         if ax == pragmaTag KwMkWorld then
           case parsePragma KwMkWorld env st0 of
             PErr st1 sev es => PErr st1 sev es
-            POk lt st1 () =>
-              case pushAst (TmPrimVal (tokFC env pos) WorldVal) st1 of
-                nid # st2 => POk lt st2 nid
+            POk lt st1 () => POk lt st1 (PPrimVal (tokFC env pos) WorldVal)
         else if ax == pragmaTag KwWorld then
           case parsePragma KwWorld env st0 of
             PErr st1 sev es => PErr st1 sev es
-            POk lt st1 () =>
-              case pushAst (TmPrimVal (tokFC env pos) (PrT WorldType)) st1 of
-                nid # st2 => POk lt st2 nid
+            POk lt st1 () => POk lt st1 (PPrimVal (tokFC env pos) (PrT WorldType))
         else if ax == pragmaTag KwSearch then
           case parsePragma KwSearch env st0 of
             PErr st1 sev es => PErr st1 sev es
-            POk lt st1 () =>
-              case pushAst (TmSearch (tokFC env pos)) st1 of
-                nid # st2 => POk lt st2 nid
+            POk lt st1 () => POk lt st1 (PSearch (tokFC env pos))
         else failExp ExpConstant env st0
       else failExp ExpConstant env st0
 
@@ -786,10 +749,10 @@ getVisibilityFrom (Just _) (VisItem _ :: _)  = Left "Multiple visibility modifie
 getVisibilityFrom mv       (_ :: xs)         = getVisibilityFrom mv xs
 
 export
-extractOpts : List VisOptItem -> List (Id FOpt)
+extractOpts : List VisOptItem -> List PFnOpt
 extractOpts [] = []
 extractOpts (VisItem _ :: xs) = extractOpts xs
-extractOpts (TotItem _ o :: xs) = o :: extractOpts xs
+extractOpts (TotItem t :: xs) = IFnOpt (Totality t) :: extractOpts xs
 extractOpts (OptItem o :: xs) = o :: extractOpts xs
 
 -- Extract `(WithDefault Visibility Private, Maybe TotalReq)` if `visOpts` matches `dataVisOpt`.
@@ -797,47 +760,21 @@ export
 extractDataVisOpt : List VisOptItem -> Maybe (WithDefault Visibility Private, Maybe TotalReq)
 extractDataVisOpt [] = Just (defaulted, Nothing)
 extractDataVisOpt [VisItem v] = Just (specified v, Nothing)
-extractDataVisOpt [TotItem t _] = Just (defaulted, Just t)
-extractDataVisOpt [VisItem v, TotItem t _] = Just (specified v, Just t)
-extractDataVisOpt [TotItem t _, VisItem v] = Just (specified v, Just t)
+extractDataVisOpt [TotItem t] = Just (defaulted, Just t)
+extractDataVisOpt [VisItem v, TotItem t] = Just (specified v, Just t)
+extractDataVisOpt [TotItem t, VisItem v] = Just (specified v, Just t)
 extractDataVisOpt _ = Nothing
-
--- Quick 2-token check: can `(` at `pos` possibly start `pibindListName`?
-export
-canStartPiBind : {n : Nat} -> PRead n -> Nat -> Bool
-canStartPiBind env pos =
-  let t1 = tapeTag env.tape (S pos) in
-  t1 == TOK_SMALL_INT || t1 == TOK_BIG_INT || t1 == TOK_IDENT || t1 == TOK_SYM_UNDERSCORE
 
 -- Helper for `getInitRange`
 export
-getInitRange : List (WithBounds (Id FTerm)) -> Either String (Id FTerm, Maybe (Id FTerm))
+getInitRange : List (WithBounds PTerm) -> Either String (PTerm, Maybe PTerm)
 getInitRange [x]    = Right (x.val, Nothing)
 getInitRange [x, y] = Right (x.val, Just y.val)
 getInitRange _      = Left "Invalid list range syntax"
 
--- Push list of `NodeOf Id` directly into linear `PState`
-export
-pushNodes : List (NodeOf Id) -> (1 _ : PState n rem) -> Res (List (Id x)) (const (PState n rem))
-pushNodes [] st = [] # st
-pushNodes (nd :: nds) st =
-  case pushAst nd st of
-    i # st1 =>
-      case pushNodes nds st1 of
-        is # st2 => (i :: is) # st2
-
-export
-pushNodeLines : List (List (NodeOf Id)) -> (1 _ : PState n rem) -> Res (List (List (Id x))) (const (PState n rem))
-pushNodeLines [] st = [] # st
-pushNodeLines (l :: ls) st =
-  case pushNodes l st of
-    is # st1 =>
-      case pushNodeLines ls st1 of
-        iss # st2 => (is :: iss) # st2
-
 export
 parseFnDirectOpt : {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                   (1 _ : PState n rem) -> PRes n True rem (Id FOpt)
+                   (1 _ : PState n rem) -> PRes n True rem PFnOpt
 parseFnDirectOpt env rec le st =
   case getPos st of
     pos # st0 =>
@@ -859,27 +796,22 @@ parseFnDirectOpt env rec le st =
             POk lt1 st1 () =>
               case parseSepBy rec.acc (transitive (stepLte lt1) le) st1 (expectSym SymComma env) (\_, s => parseName env s) of
                 PErr st2 sev es => PErr st2 sev es
-                POk le2 st2 ns =>
-                  case pushAst (OpFn (SpecArgs ns)) st2 of
-                    nid # st3 => POk (stepAdd lt1 le2) st3 nid
+                POk le2 st2 ns => POk (stepAdd lt1 le2) st2 (IFnOpt (SpecArgs ns))
         else if pt == pragmaTag KwForeign then
           case parsePragma KwForeign env st0 of
             PErr st1 sev es => PErr st1 sev es
             POk lt1 st1 () =>
               case parseBlock env rec.acc (transitive (stepLte lt1) le) st1 (\ind, leStep, s => callExpr rec env (ltLe leStep (transitive (stepLt lt1) le)) pdef ind s) of
                 PErr st2 sev es => PErr st2 sev es
-                POk le2 st2 cs =>
-                  case pushAst (OpForeign cs) st2 of
-                    nid # st3 => POk (stepAdd lt1 le2) st3 nid
+                POk le2 st2 cs => POk (stepAdd lt1 le2) st2 (PForeign cs)
         else failExp (ExpPragma KwHint) env st0
   where
-    emitOpt : KwPragma -> Bool -> FnOpt' Name -> (1 _ : PState n rem) -> PRes n True rem (Id FOpt)
+    emitOpt : KwPragma -> Bool -> FnOpt' Name -> (1 _ : PState n rem) -> PRes n True rem PFnOpt
     emitOpt kw doCommit opt s =
       case parsePragma kw env s of
         PErr s1 sev es => PErr s1 sev es
         POk lt s1 () =>
-          case pushAst (OpFn opt) s1 of
-            nid # s2 => POk lt (case doCommit of { True => commitSt s2; False => s2 }) nid
+          POk lt (case doCommit of { True => commitSt s1; False => s1 }) (IFnOpt opt)
 
 export
 parseVisOpt : {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
@@ -895,17 +827,15 @@ parseVisOpt env rec le st =
       else if t == TOK_KW_PARTIAL || t == TOK_KW_TOTAL || t == TOK_KW_COVERING then
         case parseTotalityOpt env st0 of
           PErr st1 sev es => PErr st1 sev es
-          POk lt st1 tot =>
-            case pushAst (OpFn (Totality tot)) st1 of
-              nid # st2 => POk lt st2 (TotItem tot nid)
+          POk lt st1 tot => POk lt st1 (TotItem tot)
       else
         case parseFnDirectOpt env rec le st0 of
-          POk lt st1 oid => POk lt st1 (OptItem oid)
+          POk lt st1 opt => POk lt st1 (OptItem opt)
           PErr st1 sev es => PErr st1 sev es
 
 
 export
-parseBuiltinDecl : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem (DeclOf Id)
+parseBuiltinDecl : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem PDeclNoFC
 parseBuiltinDecl env st =
   case parsePragma KwBuiltin env st of
     PErr st1 sev es => PErr st1 sev es
@@ -914,16 +844,14 @@ parseBuiltinDecl env st =
         PErr st2 sev es => PErr st2 sev es
         POk lt2 st2 bt =>
           case parseName env st2 of
-            POk lt3 st3 nm => POk (stepAdd (stepAdd lt1 lt2) lt3) st3 (DcBuiltin bt nm)
+            POk lt3 st3 nm => POk (stepAdd (stepAdd lt1 lt2) lt3) st3 (PBuiltin bt nm)
             PErr st3 sev es => PErr st3 sev es
 
 
-export
-wrapDeclared : Nat -> {n : Nat} -> PRead n -> (1 _ : PRes n True rem (DeclOf Id)) -> PRes n True rem (Id FDecl)
+export %inline
+wrapDeclared : Nat -> {n : Nat} -> PRead n -> (1 _ : PRes n True rem PDeclNoFC) -> PRes n True rem PDecl
 wrapDeclared sPos env (PErr st sev es) = PErr st sev es
 wrapDeclared sPos env (POk lt st d) =
   case getPos st of
-    ePos # st1 =>
-      case pushAst (Declared (spanFC env sPos ePos) d) st1 of
-        nid # st2 => POk lt st2 nid
+    ePos # st1 => POk lt st1 (MkFCVal (spanFC env sPos ePos) d)
 

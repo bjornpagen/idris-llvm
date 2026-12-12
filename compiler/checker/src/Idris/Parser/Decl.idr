@@ -19,19 +19,19 @@ import Idris.Parser.Expr
 
 export
 parseWhereBlock : Int -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                  (1 _ : PState n rem) -> PRes n True rem (List (Id FDecl))
+                  (1 _ : PState n rem) -> PRes n True rem (List PDecl)
 parseWhereBlock col env rec le st =
   case expectKw KwWhere env st of
     PErr st1 sev es => PErr st1 sev es
     POk lt1 st1 () =>
       case parseBlockAfter col env rec.acc (transitive (stepLte lt1) le) st1 (\ind, leStep, s => callDecl rec env ((ltLe leStep (transitive (stepLt lt1) le))) ind s) of
-        POk le2 st2 ds => POk (stepAdd lt1 le2) st2 ds
+        POk le2 st2 ds => POk (stepAdd lt1 le2) st2 (collectDefs ds)
         PErr st2 sev es => PErr st2 sev es
 
 
 export
 parsePlainBinder : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                   (1 _ : PState n rem) -> PRes n True rem (Id FPlain)
+                   (1 _ : PState n rem) -> PRes n True rem PlainBinder
 parsePlainBinder indents env rec le st =
   case withFC env st (parseUserName env) of
     PErr st1 sev es => PErr st1 sev es
@@ -42,14 +42,12 @@ parsePlainBinder indents env rec le st =
           let 0 lt12 = stepAdd lt1 lt2 in
           case parseTypeExpr pdef indents env rec (lteSuccLeft ((transitive (stepLt lt12) le))) st2 of
             PErr st3 sev es => PErr st3 sev es
-            POk lt3 st3 ty =>
-              case pushAst (BnPlain nm ty) st3 of
-                nid # st4 => POk (stepAdd lt12 lt3) st4 nid
+            POk lt3 st3 ty => POk (stepAdd lt12 lt3) st3 (MkWithName nm ty)
 
 
 export
 parseBasicMultiBinder : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                        (1 _ : PState n rem) -> PRes n True rem (Id FNames)
+                        (1 _ : PState n rem) -> PRes n True rem BasicMultiBinder
 parseBasicMultiBinder indents env rec le st =
   case parseMultiplicity env st of
     PErr st1 sev es => PErr st1 sev es
@@ -64,15 +62,13 @@ parseBasicMultiBinder indents env rec le st =
               let 0 lt123 = stepAdd (stepAdd le1 lt2) lt3 in
               case parseTypeExpr pdef indents env rec (lteSuccLeft ((transitive (stepLt lt123) le))) st3 of
                 PErr st4 sev es => PErr st4 sev es
-                POk lt4 st4 ty =>
-                  case pushAst (BnNames rig nms ty) st4 of
-                    nid # st5 => POk (stepAdd lt123 lt4) st5 nid
+                POk lt4 st4 ty => POk (stepAdd lt123 lt4) st4 (MkBasicMultiBinder rig nms ty)
 
 
 export
 parseTyDecls : {n : Nat} -> ({0 r : Nat} -> (1 _ : PState n r) -> PRes n True r Name) ->
                String -> IndentInfo -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-               (1 _ : PState n rem) -> PRes n True rem (Id FTyDecl)
+               (1 _ : PState n rem) -> PRes n True rem PTypeDecl
 parseTyDecls declName predoc indents env rec le st =
   case withBounds env st (\s =>
          case parseSepBy1 rec.acc le s (expectSym SymComma env) (\leStep, s' =>
@@ -98,13 +94,12 @@ parseTyDecls declName predoc indents env rec le st =
         CErr st2 sev es => PErr st2 sev es
         COk st2 =>
           let (docns, ty) = bs.val in
-          case pushAst (TyClaim (boundToFC env.origin bs) docns predoc ty) st2 of
-            nid # st3 => POk lt st3 nid
+          POk lt st2 (MkFCVal (boundToFC env.origin bs) (MkPTy docns predoc ty))
 
 
 export
 parseWithProblem : Int -> IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                   (1 _ : PState n rem) -> PRes n True rem (Id FWith)
+                   (1 _ : PState n rem) -> PRes n True rem PWithProblem
 parseWithProblem col indents env rec le st =
   case parseMultiplicity env st of
     PErr st1 sev es => PErr st1 sev es
@@ -128,15 +123,13 @@ parseWithProblem col indents env rec le st =
                                POk ltU s3 pnm => POk (stepAdd (stepAdd ltP leR) ltU) s3 (prig, pnm)
                                PErr s3 sev es => PErr s3 sev es) of
                 PErr st4 sev es => PErr st4 sev es
-                POk le4 st4 prf =>
-                  case pushAst (WpValue rig wval prf) st4 of
-                    nid # st5 => POk (stepAdd lt123 le4) st5 nid
+                POk le4 st4 prf => POk (stepAdd lt123 le4) st4 (MkPWithProblem rig wval prf)
 
 
 export
 parseRHS : (withArgs : Nat) -> WithBounds t -> Int -> IndentInfo ->
-           (Id FTerm, List (FC, Id FTerm)) -> {n : Nat} -> PRead n ->
-           {0 bound, rem : Nat} -> Rec n bound -> (0 lt : LT rem bound) -> (1 _ : PState n rem) -> PRes n True rem (Id FClause)
+           (PTerm, List (FC, PTerm)) -> {n : Nat} -> PRead n ->
+           {0 bound, rem : Nat} -> Rec n bound -> (0 lt : LT rem bound) -> (1 _ : PState n rem) -> PRes n True rem PClause
 parseRHS withArgs start col indents lhs env rec lt st =
   case getPos st of
     pos # st0 =>
@@ -165,16 +158,13 @@ parseRHS withArgs start col indents lhs env rec lt st =
                   COk st2 =>
                     let (rhs, ws) = b.val
                         fc = boundToFC env.origin (mergeBounds start b)
-                    in case pushWithApplied lhs st2 of
-                         l # st3 => case pushAst (ClPattern fc l rhs ws) st3 of
-                           nid # st4 => POk lt st4 nid
+                    in POk lt st2 (MkPatClause fc (applyWithArgs lhs) rhs ws)
       else if t == TOK_KW_WITH then
         case withBounds env st0 (\s =>
                case stepToken env s of
                  PErr s1 sev es => PErr s1 sev es
                  POk lt1 s1 _ =>
-                   let s1c = s1 in
-                   case parseWithFlags env rec.acc (lteSuccLeft ((transitive (stepLt lt1) (lteSuccLeft lt)))) s1c of
+                   case parseWithFlags env rec.acc (lteSuccLeft ((transitive (stepLt lt1) (lteSuccLeft lt)))) s1 of
                      PErr s2 sev es => PErr s2 sev es
                      POk le2 s2 flags =>
                        let 0 lt12 = stepAdd lt1 le2 in
@@ -192,9 +182,7 @@ parseRHS withArgs start col indents lhs env rec lt st =
           POk lt st1 b =>
             let (flags, wps, ws) = b.val
                 fc = boundToFC env.origin (mergeBounds start b)
-            in case pushWithApplied lhs st1 of
-                 l # st2 => case pushAst (ClWith fc l wps flags ws) st2 of
-                   nid # st3 => POk lt st3 nid
+            in POk lt st1 (MkWithClause fc (applyWithArgs lhs) wps flags ws)
       else if t == TOK_KW_IMPOSSIBLE then
         case withBounds env st0 (stepToken env) of
           PErr st1 sev es => PErr st1 sev es
@@ -202,16 +190,14 @@ parseRHS withArgs start col indents lhs env rec lt st =
             case checkAtEnd indents env st1 of
               CErr st2 sev es => PErr st2 sev es
               COk st2 =>
-                case pushWithApplied lhs st2 of
-                  l # st3 => case pushAst (ClImpossible (boundToFC env.origin (mergeBounds start end)) l) st3 of
-                    nid # st4 => POk lt st4 nid
+                POk lt st2 (MkImpossible (boundToFC env.origin (mergeBounds start end)) (applyWithArgs lhs))
       else failExp (ExpSym SymEquals) env st0
 
 
 export
-parseClause : (withArgs : Nat) -> IMaybe (isSucc withArgs) (Id FTerm, List (FC, Id FTerm)) ->
+parseClause : (withArgs : Nat) -> IMaybe (isSucc withArgs) (PTerm, List (FC, PTerm)) ->
               IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-              (1 _ : PState n rem) -> PRes n True rem (Id FClause)
+              (1 _ : PState n rem) -> PRes n True rem PClause
 parseClause withArgs mlhs indents env rec le st =
   case withBounds env st (\s =>
          case getPos s of
@@ -242,8 +228,8 @@ parseClause withArgs mlhs indents env rec le st =
              POk lt2 st2 c => POk (stepAdd lt1 lt2) st2 c
              PErr st2 sev es => PErr st2 sev es
   where
-    parseClauseLHS : (w : Nat) -> IMaybe (isSucc w) (Id FTerm, List (FC, Id FTerm)) ->
-                     (1 _ : PState n rem) -> PRes n True rem (Id FTerm, List (FC, Id FTerm))
+    parseClauseLHS : (w : Nat) -> IMaybe (isSucc w) (PTerm, List (FC, PTerm)) ->
+                     (1 _ : PState n rem) -> PRes n True rem (PTerm, List (FC, PTerm))
     parseClauseLHS Z Nothing s =
       case parseOpExpr plhs indents env rec le s of
         POk lt s1 e => POk lt s1 (e, [])
@@ -251,12 +237,8 @@ parseClause withArgs mlhs indents env rec le st =
     parseClauseLHS (S _) (Just lhsParent) s =
       case parseOpExpr plhs indents env rec le s of
         PErr s1 sev es => PErr s1 sev es
-        POk lt s1 e =>
-          case checkImplicitAst env.origin e s1 of
-            Nothing # s2 => POk lt s2 (e, [])
-            Just fc # s2 =>
-              case pushRelocated (virtualiseFC fc) lhsParent s2 of
-                rel # s3 => POk lt s3 rel
+        POk lt s1 (PImplicit fc) => POk lt s1 (relocateLHS (virtualiseFC fc) lhsParent)
+        POk lt s1 e              => POk lt s1 (e, [])
 
 -- --------------------------------------------------------------------------
 -- Data, record, interface, implementation, parameter, directive declarations
@@ -264,8 +246,8 @@ parseClause withArgs mlhs indents env rec le st =
 
 
 export
-parseSimpleCon : Id FTerm -> IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                 (1 _ : PState n rem) -> PRes n True rem (Id FTyDecl)
+parseSimpleCon : PTerm -> IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
+                 (1 _ : PState n rem) -> PRes n True rem PTypeDecl
 parseSimpleCon ret indents env rec le st =
   case withBounds env st (\s =>
          case parseOptDocumentation env rec.acc le s of
@@ -281,21 +263,19 @@ parseSimpleCon ret indents env rec le st =
                      case traverse conArg (concat (map distribData params)) of
                        Nothing => fatalMsg "Named arguments not allowed in ADT constructors" env s3
                        Just args =>
-                         case pushDataConType ret args s3 of
-                           conType # s4 => POk (stepAdd lt12 le3) s4 (cdoc, cname, conType)) of
+                         POk (stepAdd lt12 le3) s3 (cdoc, cname, mkDataConType ret args)) of
     PErr st1 sev es => PErr st1 sev es
     POk lt st1 b =>
       case checkAtEnd indents env st1 of
         CErr st2 sev es => PErr st2 sev es
         COk st2 =>
           let (cdoc, cname, conType) = b.val in
-          case pushAst (TyClaim (boundToFC env.origin b) (singleton ("", cname)) cdoc conType) st2 of
-            nid # st3 => POk lt st3 nid
+          POk lt st2 (MkFCVal (boundToFC env.origin b) (MkPTy (singleton ("", cname)) cdoc conType))
 
 
 export
 parseDataDeclBody : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                    (1 _ : PState n rem) -> PRes n True rem (Id FData)
+                    (1 _ : PState n rem) -> PRes n True rem PDataDecl
 parseDataDeclBody indents env rec le st =
   case withBounds env st (\s =>
          case getPos s of
@@ -316,21 +296,8 @@ parseDataDeclBody indents env rec le st =
         POk le2 st2 dat => POk (stepAdd lt1 le2) st2 dat
         PErr st2 sev es => PErr st2 sev es
   where
-    pushParamRefs : List (WithBounds Name) -> (1 _ : PState n r) -> Res (List (Id FTerm)) (const (PState n r))
-    pushParamRefs [] s = [] # s
-    pushParamRefs (x :: xs) s =
-      case pushAst (TmRef (boundToFC env.origin x) x.val) s of
-        a # s1 => case pushParamRefs xs s1 of
-          as # s2 => (a :: as) # s2
-
-    pushApps : FC -> Id FTerm -> List (Id FTerm) -> (1 _ : PState n r) -> Res (Id FTerm) (const (PState n r))
-    pushApps _ f [] s = f # s
-    pushApps fc f (a :: as) s =
-      case pushAstApp fc f a s of
-        f' # s1 => pushApps fc f' as s1
-
     parseSimpleData : WithBounds t -> WithBounds Name -> {0 r : Nat} ->
-                      {0 b : Nat} -> Rec n b -> (0 _ : LTE r b) -> (1 _ : PState n r) -> PRes n True r (Id FData)
+                      {0 b : Nat} -> Rec n b -> (0 _ : LTE r b) -> (1 _ : PState n r) -> PRes n True r PDataDecl
     parseSimpleData start tyName rec' le' s =
       case withBounds env s (\s0 =>
              case parseMany rec'.acc le' s0 (\_, s' => withBounds env s' (parseName env)) of
@@ -341,25 +308,22 @@ parseDataDeclBody indents env rec le st =
                    POk lt2 s2 tyend =>
                      let 0 lt12 = stepAdd le1 lt2
                          tyfc = boundToFC env.origin (mergeBounds start tyend)
-                     in case pushAst (TmRef (boundToFC env.origin tyName) tyName.val) s2 of
-                          tyCon # s3 => case pushParamRefs params s3 of
-                            args # s4 => case pushApps tyfc tyCon args s4 of
-                              conRetTy # s5 =>
-                                case mustWorkRes (
-                                       parseSepBy1 rec'.acc (transitive (stepLte lt12) le') s5 (expectSym SymBar env)
-                                         (\leStep, s' => parseSimpleCon conRetTy indents env rec' (lteSuccLeft ((ltLe leStep (transitive (stepLt lt12) le')))) s')) of
-                                  POk lt3 s6 cons => POk (stepAdd lt12 lt3) s6 (params, tyfc, forget cons)
-                                  PErr s6 sev es => PErr s6 sev es) of
+                         tyCon = PRef (boundToFC env.origin tyName) tyName.val
+                         args = map (\x => PRef (boundToFC env.origin x) x.val) params
+                         conRetTy = papply tyfc tyCon args
+                     in case mustWorkRes (
+                               parseSepBy1 rec'.acc (transitive (stepLte lt12) le') s2 (expectSym SymBar env)
+                                 (\leStep, s' => parseSimpleCon conRetTy indents env rec' (lteSuccLeft ((ltLe leStep (transitive (stepLt lt12) le')))) s')) of
+                          POk lt3 s3 cons => POk (stepAdd lt12 lt3) s3 (params, tyfc, forget cons)
+                          PErr s3 sev es => PErr s3 sev es) of
         PErr s1 sev es => PErr s1 sev es
         POk lt s1 b =>
-          let (params, tyfc, cons) = b.val in
-          case pushTyConType env.origin tyfc params s1 of
-            tyConTy # s2 =>
-              case pushAst (DtBody (boundToFC env.origin (mergeBounds start b)) tyName.val (Just tyConTy) [] cons) s2 of
-                nid # s3 => POk lt s3 nid
+          let (params, tyfc, cons) = b.val
+              tyConTy = mkTyConType env.origin tyfc params
+          in POk lt s1 (MkPData (boundToFC env.origin (mergeBounds start b)) tyName.val (Just tyConTy) [] cons)
 
-    parseDataBody : Int -> WithBounds t -> Name -> Maybe (Id FTerm) -> {0 r : Nat} ->
-                    {0 b : Nat} -> Rec n b -> (0 _ : LTE r b) -> (1 _ : PState n r) -> PRes n False r (Id FData)
+    parseDataBody : Int -> WithBounds t -> Name -> Maybe PTerm -> {0 r : Nat} ->
+                    {0 b : Nat} -> Rec n b -> (0 _ : LTE r b) -> (1 _ : PState n r) -> PRes n False r PDataDecl
     parseDataBody mincol start tyname mty rec' le' s =
       alt0 {c1 = False} {c2 = True} s
         (\s0 =>
@@ -368,9 +332,7 @@ parseDataDeclBody indents env rec le st =
             Just ty =>
               case checkAtEndIndent indents env s0 of
                 CErr s1 sev es => PErr s1 sev es
-                COk s1 =>
-                  case pushAst (DtLater (boundToFC env.origin start) tyname ty) s1 of
-                    nid # s2 => POk StepSame s2 nid)
+                COk s1 => POk StepSame s1 (MkPLater (boundToFC env.origin start) tyname ty))
         (\s0 =>
           case withBounds env s0 (\s1 =>
                  case mustWorkRes (expectKw KwWhere env s1) of
@@ -387,18 +349,16 @@ parseDataDeclBody indents env rec le st =
             PErr s1 sev es => PErr s1 sev es
             POk lt s1 b =>
               let (opts, cs) = b.val in
-              case pushAst (DtBody (boundToFC env.origin (mergeBounds start b)) tyname mty opts cs) s1 of
-                nid # s2 => POk lt s2 nid)
+              POk lt s1 (MkPData (boundToFC env.origin (mergeBounds start b)) tyname mty opts cs))
 
     parseGadtData : Int -> WithBounds t -> WithBounds Name -> {0 r : Nat} ->
-                    {0 b : Nat} -> Rec n b -> (0 _ : LTE r b) -> (1 _ : PState n r) -> PRes n False r (Id FData)
+                    {0 b : Nat} -> Rec n b -> (0 _ : LTE r b) -> (1 _ : PState n r) -> PRes n False r PDataDecl
     parseGadtData mincol start tyName rec' le' s =
       case optMaybe s (\s0 =>
              case expectSym SymColon env s0 of
                PErr s1 sev es => PErr s1 sev es
                POk lt1 s1 () =>
-                 let s1c = s1 in
-                 case parseTypeExpr pdef indents env rec' (lteSuccLeft ((transitive (stepLt lt1) le'))) s1c of
+                 case parseTypeExpr pdef indents env rec' (lteSuccLeft ((transitive (stepLt lt1) le'))) (commitSt s1) of
                    POk lt2 s2 ty => POk (stepAdd lt1 lt2) s2 ty
                    PErr s2 sev es => PErr s2 sev es) of
         PErr s1 sev es => PErr s1 sev es
@@ -503,20 +463,19 @@ parseDirective indents env rec le st =
 
 export
 parseDefImplicitField : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                        (1 _ : PState n rem) -> PRes n True rem (PiInfo (Id FTerm))
+                        (1 _ : PState n rem) -> PRes n True rem (PiInfo PTerm)
 parseDefImplicitField indents env rec le st =
   case expectKw KwDefault env st of
     PErr st1 sev es => PErr st1 sev es
     POk lt1 st1 () =>
-      let st1c = st1 in
-      case parseSimpleExpr indents env rec (lteSuccLeft ((transitive (stepLt lt1) le))) st1c of
+      case parseSimpleExpr indents env rec (lteSuccLeft ((transitive (stepLt lt1) le))) (commitSt st1) of
         POk lt2 st2 tm => POk (stepAdd lt1 lt2) st2 (DefImplicit tm)
         PErr st2 sev es => PErr st2 sev es
 
 
 export
 parseConstraints : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                   (1 _ : PState n rem) -> PRes n False rem (List (Maybe Name, Id FTerm))
+                   (1 _ : PState n rem) -> PRes n False rem (List (Maybe Name, PTerm))
 parseConstraints indents env rec le st =
   parseMany rec.acc le st (\leStep, s =>
     alt s
@@ -554,7 +513,7 @@ parseConstraints indents env rec le st =
 
 export
 parseImplBinds : IndentInfo -> (namedImpl : Bool) -> {n : Nat} -> PRead n ->
-                 {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n False rem (List (Id FImplicit))
+                 {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n False rem (List (WithFCRigName (PiBindData PTerm)))
 parseImplBinds indents namedImpl env rec le st =
   case parseMany rec.acc le st (\leStep, sCb => parseBinds rec (transitive leStep le) sCb) of
     POk le st1 bss => POk le st1 (concat bss)
@@ -564,15 +523,7 @@ parseImplBinds indents namedImpl env rec le st =
     isDefImp (DefImplicit _) = True
     isDefImp _               = False
 
-    pushImps : RigCount -> PiInfo (Id FTerm) -> Id FTerm -> List (WithFC Name) ->
-               (1 _ : PState n r) -> Res (List (Id FImplicit)) (const (PState n r))
-    pushImps _ _ _ [] s = [] # s
-    pushImps rig pi ty (nm :: nms) s =
-      case pushAst (BnImplicit (virtualiseFC nm.fc) rig nm pi ty) s of
-        i # s1 => case pushImps rig pi ty nms s1 of
-          is # s2 => (i :: is) # s2
-
-    parseBinds : {0 r : Nat} -> {0 b : Nat} -> Rec n b -> (0 _ : LTE r b) -> (1 _ : PState n r) -> PRes n True r (List (Id FImplicit))
+    parseBinds : {0 r : Nat} -> {0 b : Nat} -> Rec n b -> (0 _ : LTE r b) -> (1 _ : PState n r) -> PRes n True r (List (WithFCRigName (PiBindData PTerm)))
     parseBinds rec' le' s =
       case expectSym SymBrace env s of
         PErr s1 sev es => PErr s1 sev es
@@ -588,22 +539,21 @@ parseImplBinds indents namedImpl env rec le st =
                 case parsePiBindListName indents env rec' ((transitive (stepLt lt12) le')) s2 of
                   PErr s3 sev es => PErr s3 sev es
                   POk lt3 s3 (rig, nms, ty) =>
-                    case pushImps rig piInfo.val ty (forget nms) s3 of
-                      ns # s4 =>
-                        case commitSymbol SymBraceClose env s4 of
+                    let ns = map (\nm => MkWithFCRigName (virtualiseFC nm.fc) rig nm (MkPiBindData piInfo.val ty)) (forget nms) in
+                    case commitSymbol SymBraceClose env s3 of
+                      PErr s4 sev es => PErr s4 sev es
+                      POk lt4 s4 () =>
+                        case commitSymbol SymArrow env s4 of
                           PErr s5 sev es => PErr s5 sev es
-                          POk lt4 s5 () =>
-                            case commitSymbol SymArrow env s5 of
-                              PErr s6 sev es => PErr s6 sev es
-                              POk lt5 s6 () =>
-                                let 0 ltAll = stepAdd
-                                                (stepAdd (stepAdd lt12 lt3) lt4) lt5 in
-                                POk ltAll s6 ns
+                          POk lt5 s5 () =>
+                            let 0 ltAll = stepAdd
+                                            (stepAdd (stepAdd lt12 lt3) lt4) lt5 in
+                            POk ltAll s5 ns
 
 
 export
 parseFieldDecl : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                 (1 _ : PState n rem) -> PRes n True rem (Id FField)
+                 (1 _ : PState n rem) -> PRes n True rem PField
 parseFieldDecl indents env rec le st =
   case parseOptDocumentation env rec.acc le st of
     PErr st1 sev es => PErr st1 sev es
@@ -645,8 +595,8 @@ parseFieldDecl indents env rec le st =
                   CErr st4 sev es => PErr st4 sev es
                   COk st4 => POk (stepAdd le1 ltF) st4 fs
   where
-    parseFieldBody : String -> PiInfo (Id FTerm) -> {0 r : Nat} -> {0 b : Nat} -> Rec n b -> (0 _ : LTE r b) ->
-                     (1 _ : PState n r) -> PRes n True r (Id FField)
+    parseFieldBody : String -> PiInfo PTerm -> {0 r : Nat} -> {0 b : Nat} -> Rec n b -> (0 _ : LTE r b) ->
+                     (1 _ : PState n r) -> PRes n True r PField
     parseFieldBody doc pi rec' le' s =
       case withBounds env s (\s0 =>
              case parseMultiplicity env s0 of
@@ -671,13 +621,12 @@ parseFieldDecl indents env rec le st =
         PErr s1 sev es => PErr s1 sev es
         POk lt s1 b =>
           let (rig, nms, ty) = b.val in
-          case pushAst (FdField (boundToFC env.origin b) doc rig nms pi ty) s1 of
-            nid # s2 => POk lt s2 nid
+          POk lt s1 (MkWithFCDocRigNames (boundToFC env.origin b) doc rig nms (MkPiBindData pi ty))
 
 
 export
 parseTypedArg : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                (1 _ : PState n rem) -> PRes n True rem (Id FBinder)
+                (1 _ : PState n rem) -> PRes n True rem PBinder
 parseTypedArg indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -685,10 +634,7 @@ parseTypedArg indents env rec le st =
       if t == TOK_SYM_PAREN then
         case parens env st0 (\ltP, sP => parsePiBindListName indents env rec ((transitive ltP le)) sP) of
           PErr st1 sev es => PErr st1 sev es
-          POk lt st1 (rig, nms, ty) =>
-            case pushAst (BnNames rig nms ty) st1 of
-              ns # st2 => case pushAst (BnPi Explicit ns) st2 of
-                nid # st3 => POk lt st3 nid
+          POk lt st1 (rig, nms, ty) => POk lt st1 (MkPBinder Explicit (MkBasicMultiBinder rig nms ty))
       else if t == TOK_SYM_BRACE then
         case stepToken env st0 of
           PErr st1 sev es => PErr st1 sev es
@@ -711,15 +657,14 @@ parseTypedArg indents env rec le st =
                     case expectSym SymBraceClose env st3 of
                       PErr st4 sev es => PErr st4 sev es
                       POk lt4 st4 () =>
-                        case pushAst (BnNames rig nms ty) st4 of
-                          ns # st5 => case pushAst (BnPi info ns) st5 of
-                            nid # st6 => POk (stepAdd (stepAdd lt12 lt3) lt4) st6 nid
+                        POk (stepAdd (stepAdd lt12 lt3) lt4) st4
+                            (MkPBinder info (MkBasicMultiBinder rig nms ty))
       else failExp (ExpSym SymParen) env st0
 
 
 export
 parseRecordParam : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                   (1 _ : PState n rem) -> PRes n True rem (Id FBinder)
+                   (1 _ : PState n rem) -> PRes n True rem PBinder
 parseRecordParam indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -729,16 +674,12 @@ parseRecordParam indents env rec le st =
       else
         case withFC env st0 (parseUserName env) of
           PErr st1 sev es => PErr st1 sev es
-          POk lt st1 nm =>
-            case pushAstInfer nm.fc st1 of
-              ty # st2 => case pushAst (BnNames top (singleton nm) ty) st2 of
-                ns # st3 => case pushAst (BnPi Explicit ns) st3 of
-                  nid # st4 => POk lt st4 nid
+          POk lt st1 nm => POk lt st1 (MkFullBinder Explicit top nm (PInfer nm.fc))
 
 
 export
 parseIfaceDeclBody : String -> WithDefault Visibility Private -> IndentInfo -> {n : Nat} -> PRead n ->
-                     {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (DeclOf Id)
+                     {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PDeclNoFC
 parseIfaceDeclBody doc vis indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -746,8 +687,7 @@ parseIfaceDeclBody doc vis indents env rec le st =
       case expectKw KwInterface env st0 of
         PErr st1 sev es => PErr st1 sev es
         POk lt1 st1 () =>
-          let st1c = st1 in
-          case parseConstraints indents env rec (lteSuccLeft ((transitive (stepLt lt1) le))) st1c of
+          case parseConstraints indents env rec (lteSuccLeft ((transitive (stepLt lt1) le))) st1 of
             PErr st2 sev es => PErr st2 sev es
             POk le2 st2 cons =>
               case parseName env st2 of
@@ -780,25 +720,22 @@ parseIfaceDeclBody doc vis indents env rec le st =
                                   case parseBlockAfter col env rec.acc (transitive (stepLte lt1234567) le) st7 (\ind, leStep, s => callDecl rec env ((ltLe leStep (transitive (stepLt lt1234567) le))) ind s) of
                                     POk le8 st8 body =>
                                       POk (stepAdd lt1234567 le8) st8
-                                          (DcInterface vis cons nm doc params det dc body)
+                                          (PInterface vis cons nm doc params det dc (collectDefs body))
                                     PErr st8 sev es => PErr st8 sev es
   where
-    parseIfaceParam : {0 r : Nat} -> {0 b : Nat} -> Rec n b -> (0 _ : LTE r b) -> (1 _ : PState n r) -> PRes n True r (Id FNames)
+    parseIfaceParam : {0 r : Nat} -> {0 b : Nat} -> Rec n b -> (0 _ : LTE r b) -> (1 _ : PState n r) -> PRes n True r BasicMultiBinder
     parseIfaceParam rec' le' s =
       alt s
         (\s0 => parens env s0 (\ltP, sP => parseBasicMultiBinder indents env rec' (lteSuccLeft ((transitive ltP le'))) sP))
         (\s0 =>
           case withFC env s0 (parseName env) of
             PErr s1 sev es => PErr s1 sev es
-            POk lt s1 nm =>
-              case pushAstInfer nm.fc s1 of
-                ty # s2 => case pushAst (BnNames erased (singleton nm) ty) s2 of
-                  nid # s3 => POk lt s3 nid)
+            POk lt s1 nm => POk lt s1 (MkBasicMultiBinder erased (singleton nm) (PInfer nm.fc)))
 
 
 export
-parseImplDeclBody : Visibility -> List (Id FOpt) -> IndentInfo -> {n : Nat} -> PRead n ->
-                    {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (DeclOf Id)
+parseImplDeclBody : Visibility -> List PFnOpt -> IndentInfo -> {n : Nat} -> PRead n ->
+                    {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PDeclNoFC
 parseImplDeclBody vis opts indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -854,7 +791,7 @@ parseImplDeclBody vis opts indents env rec le st =
                                            POk ltW s1 () =>
                                              let 0 ltAll = stepAdd lt17 ltW in
                                              case parseBlockAfter col env rec.acc (transitive (stepLte ltAll) le) s1 (\ind, leStep, s' => callDecl rec env ((ltLe leStep (transitive (stepLt ltAll) le))) ind s') of
-                                               POk leB s2 ds => POk (stepAdd ltW leB) s2 ds
+                                               POk leB s2 ds => POk (stepAdd ltW leB) s2 (collectDefs ds)
                                                PErr s2 sev es => PErr s2 sev es) of
                                     PErr st8 sev es => PErr st8 sev es
                                     POk le8 st8 body =>
@@ -862,13 +799,13 @@ parseImplDeclBody vis opts indents env rec le st =
                                         CErr st9 sev es => PErr st9 sev es
                                         COk st9 =>
                                           POk (stepAdd lt17 le8) st9
-                                              (DcImplementation vis opts Single impls cons nm params iname nusing body)
+                                              (PImplementation vis opts Single impls cons nm params iname nusing body)
 
 
 export
 parseRecordDeclBody : String -> WithDefault Visibility Private -> Maybe TotalReq -> IndentInfo ->
                       {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                      (1 _ : PState n rem) -> PRes n True rem (DeclOf Id)
+                      (1 _ : PState n rem) -> PRes n True rem PDeclNoFC
 parseRecordDeclBody doc vis mbtot indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -891,9 +828,7 @@ parseRecordDeclBody doc vis mbtot indents env rec le st =
                          (\s =>
                            case checkAtEndIndent indents env s of
                              CErr s1 sev es => PErr s1 sev es
-                             COk s1 =>
-                               case pushAst (RcLater nm params) s1 of
-                                 rc # s2 => POk StepSame s2 (DcRecord doc vis mbtot rc))
+                             COk s1 => POk StepSame s1 (PRecord doc vis mbtot (MkPRecordLater nm params)))
                          (\s =>
                            case mustWorkRes (expectKw KwWhere env s) of
                              PErr s1 sev es => PErr s1 sev es
@@ -914,17 +849,15 @@ parseRecordDeclBody doc vis mbtot indents env rec le st =
                                           (\idt, leStep, s' => parseFieldDecl idt env rec (lteSuccLeft ((ltLe leStep (transitive (stepLt ltAllO) le)))) s') of
                                      PErr s3 sev es => PErr s3 sev es
                                      POk leF s3 (dc, flds) =>
-                                       case pushAst (RcBody nm params opts dc flds) s3 of
-                                         rc # s4 =>
-                                           POk (stepAdd (stepAdd ltW leO) leF)
-                                               s4 (DcRecord doc vis mbtot rc)) of
+                                       POk (stepAdd (stepAdd ltW leO) leF)
+                                           s3 (PRecord doc vis mbtot (MkPRecord nm params opts dc flds))) of
                     POk le4 st4 decl => POk (stepAdd lt123 le4) st4 decl
                     PErr st4 sev es => PErr st4 sev es
 
 
 export
 parseNamespaceDeclBody : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                         (1 _ : PState n rem) -> PRes n True rem (DeclOf Id)
+                         (1 _ : PState n rem) -> PRes n True rem PDeclNoFC
 parseNamespaceDeclBody indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -937,13 +870,13 @@ parseNamespaceDeclBody indents env rec le st =
             POk lt2 st2 ns =>
               let 0 lt12 = stepAdd lt1 lt2 in
               case parseBlockAfter col env rec.acc (transitive (stepLte lt12) le) st2 (\ind, leStep, s => callDecl rec env ((ltLe leStep (transitive (stepLt lt12) le))) ind s) of
-                POk le3 st3 ds => POk (stepAdd lt12 le3) st3 (DcNamespace ns ds)
+                POk le3 st3 ds => POk (stepAdd lt12 le3) st3 (PNamespace ns (collectDefs ds))
                 PErr st3 sev es => PErr st3 sev es
 
 
 export
 parseFailDecls : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                 (1 _ : PState n rem) -> PRes n True rem (DeclOf Id)
+                 (1 _ : PState n rem) -> PRes n True rem PDeclNoFC
 parseFailDecls indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -951,19 +884,18 @@ parseFailDecls indents env rec le st =
       case expectKw KwFailing env st0 of
         PErr st1 sev es => PErr st1 sev es
         POk lt1 st1 () =>
-          let st1c = st1 in
-          case optMaybe st1c (\s => alt s (parseSimpleMultiStr env) (parseSimpleStr env)) of
+          case optMaybe st1 (\s => alt s (parseSimpleMultiStr env) (parseSimpleStr env)) of
             PErr st2 sev es => PErr st2 sev es
             POk le2 st2 msg =>
               let 0 lt12 = stepAdd lt1 le2 in
               case parseNonEmptyBlockAfter col env rec.acc (transitive (stepLte lt12) le) st2 (\ind, leStep, s => callDecl rec env ((ltLe leStep (transitive (stepLt lt12) le))) ind s) of
-                POk lt3 st3 ds => POk (stepAdd lt12 lt3) st3 (DcFail msg (forget ds))
+                POk lt3 st3 ds => POk (stepAdd lt12 lt3) st3 (PFail msg (collectDefs (forget ds)))
                 PErr st3 sev es => PErr st3 sev es
 
 
 export
 parseMutualDecls : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                   (1 _ : PState n rem) -> PRes n True rem (DeclOf Id)
+                   (1 _ : PState n rem) -> PRes n True rem PDeclNoFC
 parseMutualDecls indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -971,15 +903,14 @@ parseMutualDecls indents env rec le st =
       case expectKw KwMutual env st0 of
         PErr st1 sev es => PErr st1 sev es
         POk lt1 st1 () =>
-          let st1c = st1 in
-          case parseNonEmptyBlockAfter col env rec.acc (transitive (stepLte lt1) le) st1c (\ind, leStep, s => callDecl rec env ((ltLe leStep (transitive (stepLt lt1) le))) ind s) of
-            POk lt2 st2 ds => POk (stepAdd lt1 lt2) st2 (DcMutual (forget ds))
+          case parseNonEmptyBlockAfter col env rec.acc (transitive (stepLte lt1) le) st1 (\ind, leStep, s => callDecl rec env ((ltLe leStep (transitive (stepLt lt1) le))) ind s) of
+            POk lt2 st2 ds => POk (stepAdd lt1 lt2) st2 (PMutual (collectDefs (forget ds)))
             PErr st2 sev es => PErr st2 sev es
 
 
 export
 parseUsingDecls : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                  (1 _ : PState n rem) -> PRes n True rem (DeclOf Id)
+                  (1 _ : PState n rem) -> PRes n True rem PDeclNoFC
 parseUsingDecls indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -987,8 +918,7 @@ parseUsingDecls indents env rec le st =
       case expectKw KwUsing env st0 of
         PErr st1 sev es => PErr st1 sev es
         POk lt1 st1 () =>
-          let st1c = st1 in
-          case expectSym SymParen env st1c of
+          case expectSym SymParen env st1 of
             PErr st2 sev es => PErr st2 sev es
             POk lt2 st2 () =>
               let 0 lt12 = stepAdd lt1 lt2 in
@@ -1012,13 +942,13 @@ parseUsingDecls indents env rec le st =
                     POk lt4 st4 () =>
                       let 0 lt1234 = stepAdd (stepAdd lt12 le3) lt4 in
                       case parseNonEmptyBlockAfter col env rec.acc (transitive (stepLte lt1234) le) st4 (\ind, leStep, s => callDecl rec env ((ltLe leStep (transitive (stepLt lt1234) le))) ind s) of
-                        POk lt5 st5 ds => POk (stepAdd lt1234 lt5) st5 (DcUsing us (forget ds))
+                        POk lt5 st5 ds => POk (stepAdd lt1234 lt5) st5 (PUsing us (collectDefs (forget ds)))
                         PErr st5 sev es => PErr st5 sev es
 
 
 export
 parseParamDecls : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                  (1 _ : PState n rem) -> PRes n True rem (DeclOf Id)
+                  (1 _ : PState n rem) -> PRes n True rem PDeclNoFC
 parseParamDecls indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -1026,8 +956,7 @@ parseParamDecls indents env rec le st =
       case expectKw KwParameters env st0 of
         PErr st1 sev es => PErr st1 sev es
         POk lt1 st1 () =>
-          let st1c = st1 in
-          case alt st1c
+          case alt st1
                  (\s => case parseSome rec.acc (transitive (stepLte lt1) le) s (\leStep, s' => parseTypedArg indents env rec (lteSuccLeft ((ltLe leStep (transitive (stepLt lt1) le)))) s') of
                           POk lt s1 ps => POk lt s1 (Right ps)
                           PErr s1 sev es => PErr s1 sev es)
@@ -1038,16 +967,15 @@ parseParamDecls indents env rec le st =
                             PErr s1 sev es => PErr s1 sev es)) of
             PErr st2 sev es => PErr st2 sev es
             POk lt2 st2 args =>
-              let st2c = st2
-                  0 lt12 = stepAdd lt1 lt2
-              in case parseNonEmptyBlockAfter startCol env rec.acc (transitive (stepLte lt12) le) st2c (\ind, leStep, s => callDecl rec env ((ltLe leStep (transitive (stepLt lt12) le))) ind s) of
-                   POk lt3 st3 ds => POk (stepAdd lt12 lt3) st3 (DcParameters args (forget ds))
-                   PErr st3 sev es => PErr st3 sev es
+              let 0 lt12 = stepAdd lt1 lt2 in
+              case parseNonEmptyBlockAfter startCol env rec.acc (transitive (stepLte lt12) le) st2 (\ind, leStep, s => callDecl rec env ((ltLe leStep (transitive (stepLt lt12) le))) ind s) of
+                POk lt3 st3 ds => POk (stepAdd lt12 lt3) st3 (PParameters args (collectDefs (forget ds)))
+                PErr st3 sev es => PErr st3 sev es
 
 
 export
 parseTransformDecl : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                     (1 _ : PState n rem) -> PRes n True rem (DeclOf Id)
+                     (1 _ : PState n rem) -> PRes n True rem PDeclNoFC
 parseTransformDecl indents env rec le st =
   case parsePragma KwTransform env st of
     PErr st1 sev es => PErr st1 sev es
@@ -1064,20 +992,20 @@ parseTransformDecl indents env rec le st =
                 POk lt4 st4 () =>
                   let 0 lt1234 = stepAdd (stepAdd lt12 lt3) lt4 in
                   case parseExpr pnowith indents env rec (lteSuccLeft ((transitive (stepLt lt1234) le))) st4 of
-                    POk lt5 st5 rhs => POk (stepAdd lt1234 lt5) st5 (DcTransform nm lhs rhs)
+                    POk lt5 st5 rhs => POk (stepAdd lt1234 lt5) st5 (PTransform nm lhs rhs)
                     PErr st5 sev es => PErr st5 sev es
 
 
 export
-parseLocalClaimBody : String -> Visibility -> List (Id FOpt) -> IndentInfo ->
+parseLocalClaimBody : String -> Visibility -> List PFnOpt -> IndentInfo ->
                       {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                      (1 _ : PState n rem) -> PRes n True rem (DeclOf Id)
+                      (1 _ : PState n rem) -> PRes n True rem PDeclNoFC
 parseLocalClaimBody doc vis opts indents env rec le st =
   case parseMultiplicity env st of
     PErr st1 sev es => PErr st1 sev es
     POk le1 st1 rig =>
       case parseTyDecls (parseName env) doc indents env rec (transitive (stepLte le1) le) st1 of
-        POk lt2 st2 cls => POk (stepAdd le1 lt2) st2 (DcClaim rig vis opts cls)
+        POk lt2 st2 cls => POk (stepAdd le1 lt2) st2 (PClaim (MkPClaim rig vis opts cls))
         PErr st2 sev es => PErr st2 sev es
 
 -- --------------------------------------------------------------------------
@@ -1087,7 +1015,7 @@ parseLocalClaimBody doc vis opts indents env rec le st =
 
 export
 parsePrefixedDecl : Nat -> IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                    (1 _ : PState n rem) -> PRes n True rem (Id FDecl)
+                    (1 _ : PState n rem) -> PRes n True rem PDecl
 parsePrefixedDecl sPos indents env rec le st =
   case parseOptDocumentation env rec.acc le st of
     PErr st1 sev es => PErr st1 sev es
@@ -1111,7 +1039,7 @@ parsePrefixedDecl sPos indents env rec le st =
                         Just (vis, mbTot) =>
                           case parseDataDeclBody indents env rec (transitive (stepLte lePre) le) st2' of
                             POk ltD st3 dat =>
-                              wrapDeclared sPos env (POk (stepAdd lePre ltD) st3 (DcData doc vis mbTot dat))
+                              wrapDeclared sPos env (POk (stepAdd lePre ltD) st3 (PData doc vis mbTot dat))
                             PErr st3 sev es => PErr st3 sev es
                         Nothing => fatalMsg "Couldn't parse declaration" env st2'
                     else if tBody == TOK_KW_RECORD then
@@ -1183,6 +1111,14 @@ parsePrefixedDecl sPos indents env rec le st =
 hasClauseMarkerBeforeWhere : IndentInfo -> {n : Nat} -> PRead n -> Nat -> Bool
 hasClauseMarkerBeforeWhere {n} indents env pos = go (S pos) 0 (minus n (S pos))
   where
+    -- Contiguous open range covers `.(` `.[|` `@{` `[|` `(` `{` `[<` `[>` `[` `` `(` `` `` `{` `` `` `[` ``
+    isGroupOpen : TokTag -> Bool
+    isGroupOpen t = (t >= TOK_SYM_DOT_PAREN && t <= TOK_SYM_QUOTE_BRACKET) || t == TOK_INTERP_BEGIN
+
+    -- Contiguous close range covers `)` `|]` `}` `]`
+    isGroupClose : TokTag -> Bool
+    isGroupClose t = (t >= TOK_SYM_PAREN_CLOSE && t <= TOK_SYM_BRACKET_CLOSE) || t == TOK_INTERP_END
+
     go : Nat -> Nat -> Nat -> Bool
     go _ _ Z = False
     go i depth (S fuel) =
@@ -1191,25 +1127,16 @@ hasClauseMarkerBeforeWhere {n} indents env pos = go (S pos) 0 (minus n (S pos))
       else if depth == 0 then
         if isAtEnd indents env i || t == TOK_KW_WHERE then False
         else if t == TOK_SYM_EQUALS || t == TOK_KW_WITH || t == TOK_KW_IMPOSSIBLE then True
-        else if t == TOK_SYM_PAREN || t == TOK_SYM_DOT_PAREN || t == TOK_SYM_QUOTE_PAREN
-             || t == TOK_SYM_BRACKET || t == TOK_SYM_LIST_BRACKET || t == TOK_SYM_SNOC_BRACKET
-             || t == TOK_SYM_QUOTE_BRACKET || t == TOK_SYM_BRACE || t == TOK_SYM_AT_BRACE
-             || t == TOK_SYM_QUOTE_BRACE then
-          go (S i) 1 fuel
+        else if isGroupOpen t then go (S i) 1 fuel
         else go (S i) 0 fuel
       else
-        if t == TOK_SYM_PAREN || t == TOK_SYM_DOT_PAREN || t == TOK_SYM_QUOTE_PAREN
-        || t == TOK_SYM_BRACKET || t == TOK_SYM_LIST_BRACKET || t == TOK_SYM_SNOC_BRACKET
-        || t == TOK_SYM_QUOTE_BRACKET || t == TOK_SYM_BRACE || t == TOK_SYM_AT_BRACE
-        || t == TOK_SYM_QUOTE_BRACE then
-          go (S i) (S depth) fuel
-        else if t == TOK_SYM_PAREN_CLOSE || t == TOK_SYM_BRACKET_CLOSE || t == TOK_SYM_BRACE_CLOSE then
-          go (S i) (minus depth 1) fuel
+        if isGroupOpen t then go (S i) (S depth) fuel
+        else if isGroupClose t then go (S i) (minus depth 1) fuel
         else go (S i) depth fuel
 
 export
 parseTopDecl : IndentInfo -> {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-               (1 _ : PState n rem) -> PRes n True rem (Id FDecl)
+               (1 _ : PState n rem) -> PRes n True rem PDecl
 parseTopDecl indents env rec le st =
   case getPos st of
     sPos # st0 =>
@@ -1221,7 +1148,7 @@ parseTopDecl indents env rec le st =
       else if t == TOK_KW_DATA then
         wrapDeclared sPos env (
           case parseDataDeclBody indents env rec le st0 of
-            POk lt s1 dat => POk lt s1 (DcData "" defaulted Nothing dat)
+            POk lt s1 dat => POk lt s1 (PData "" defaulted Nothing dat)
             PErr s1 sev es => PErr s1 sev es)
       else if t == TOK_KW_RECORD then
         wrapDeclared sPos env (parseRecordDeclBody "" defaulted Nothing indents env rec le st0)
@@ -1251,7 +1178,7 @@ parseTopDecl indents env rec le st =
       else if t == TOK_CG_DIRECTIVE then
         wrapDeclared sPos env (
           case parseCGDirective env st0 of
-            POk lt s1 () => POk lt s1 (DcDirective CGAction)
+            POk lt s1 () => POk lt s1 (PDirective CGAction)
             PErr s1 sev es => PErr s1 sev es)
       else if t == TOK_KW_IMPORT then
         fatalLocMsg (tapeBounds env.tape sPos) "Imports must go before any declarations or directives" env st0
@@ -1266,7 +1193,7 @@ parseTopDecl indents env rec le st =
         else
           wrapDeclared sPos env (
             case parseDirective indents env rec le st0 of
-              POk lt s1 dir => POk lt s1 (DcDirective dir)
+              POk lt s1 dir => POk lt s1 (PDirective dir)
               PErr s1 sev es => PErr s1 sev es)
       -- 3. Prefixed declarations (`doc` and/or visibility/totality/fnDirectOpt)
       else if t == TOK_DOC_COMMENT || isVisOptStart env sPos then
@@ -1281,15 +1208,15 @@ parseTopDecl indents env rec le st =
       else
         let t1 = tapeTag env.tape (S sPos)
             skipClaim = t == TOK_IDENT && t1 /= TOK_SYM_COLON && t1 /= TOK_SYM_COMMA && t1 /= TOK_SYM_DOT_PAREN
-            parseDefOrFail : (1 _ : PState n rem) -> PRes n True rem (Id FDecl)
+            parseDefOrFail : (1 _ : PState n rem) -> PRes n True rem PDecl
             parseDefOrFail s1 =
               alt s1
                 (\s2 => wrapDeclared sPos env (
                           case parseClause 0 Nothing indents env rec le s2 of
-                            POk lt s3 cl => POk lt s3 (DcDef (singleton cl))
+                            POk lt s3 cl => POk lt s3 (PDef (singleton cl))
                             PErr s3 sev es => PErr s3 sev es))
                 (fatalMsg "Couldn't parse declaration" env)
-            parseImplOrDef : (1 _ : PState n rem) -> PRes n True rem (Id FDecl)
+            parseImplOrDef : (1 _ : PState n rem) -> PRes n True rem PDecl
             parseImplOrDef s =
               if skipClaim && hasClauseMarkerBeforeWhere indents env sPos then
                 parseDefOrFail s

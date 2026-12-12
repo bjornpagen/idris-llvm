@@ -17,7 +17,7 @@ export
 runParser : (fname : String) -> (str : String) -> Rule ty -> Either Error ty
 runParser fname str p =
   case lex str of
-    Left err => Left (fromLexError4 (PhysicalPkgSrc fname) err)
+    Left err => Left (fromLexError (PhysicalPkgSrc fname) err)
     Right toks =>
       case p toks of
         PkgOk _ val     => Right val

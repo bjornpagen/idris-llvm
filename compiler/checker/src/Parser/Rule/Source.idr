@@ -23,7 +23,6 @@ import Data.List1
 import Data.Nat
 import Data.String
 import Idris.Syntax
-import Idris.Syntax.Tree
 import Libraries.Text.Bounded
 import Linear.Bytes
 import Linear.Notation
@@ -286,21 +285,6 @@ parseExactSymbol req env st =
           PErr st1 sev es => PErr st1 sev es
       else failExp (ExpKnownSym req) env st0
 
-export
-parseAnyKeyword : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Keyword
-parseAnyKeyword env st =
-  case getPos st of
-    pos # st0 =>
-      let t = tapeTag env.tape pos in
-      if isKeywordTag t then
-        case keywordAt (t - tokKwBase) of
-          Just k =>
-            case stepToken env st0 of
-              POk lt st1 _ => POk lt st1 k
-              PErr st1 sev es => PErr st1 sev es
-          Nothing => failExp ExpAnyKw env st0
-      else failExp ExpAnyKw env st0
-
 export %inline
 parseExactIdent : Known -> {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem ()
 parseExactIdent req env st =
@@ -465,16 +449,6 @@ isReservedName i = case knownOf i of
   Just KForce   => True
   Just KDelay   => True
   _             => False
-
-export
-parseAnyReservedIdent : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem (WithBounds Ident)
-parseAnyReservedIdent env st =
-  case withBounds env st (parseIdentPart env) of
-    PErr st1 sev es => PErr st1 sev es
-    POk lt st1 wb =>
-      if isReservedName wb.val
-        then POk lt st1 wb
-        else failAt wb.bounds ExpReservedIdent st1
 
 export
 parseOpNonNS : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Name

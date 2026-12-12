@@ -109,7 +109,7 @@ ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
       case !(lookupCtxtExact fullN defs.gamma) of
         Just gd => case gd.definition of
           PMDef _ [] body => walkTree body (\leaf, tree => case tree of
-            STerm _ rhs => Core.Name.Scoped.embed <$> (leafTerm leaf rhs >>= toFullNames)
+            STerm _ rhs => Core.Name.Scoped.embed <$> (leafTerm leaf rhs >>= toFullNames >>= normClosed)
             _ => pure tm)
           PMDef _ [p0] body => walkTree body (\leaf, tree => case tree of
             STerm _ rhs => do
