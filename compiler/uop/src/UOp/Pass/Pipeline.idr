@@ -133,15 +133,11 @@ mapLeft : (e -> e') -> Either e a -> Either e' a
 mapLeft f (Left e)  = Left (f e)
 mapLeft _ (Right x) = Right x
 
-runAegraphAndDivConst : HwTarget -> UIRModule -> UIRModule
-runAegraphAndDivConst target m0 =
-  let tenv = UOp.Pass.Rewrite.moduleTypeEnv m0
-      fns' = map (\fg0 =>
-               let fg1 = Builtin.fst (aegraphFnWith FpStrict target tenv fg0)
-                   fg2 = rewriteDivConstFn fg1
-               in if fg2 == fg1 then fg1
-                  else Builtin.fst (aegraphFnWith FpStrict target tenv fg2)) m0.fns
-  in { fns := fns' } m0
+simplifyFn : HwTarget -> TypeEnv -> FnGraph -> FnGraph
+simplifyFn target tenv fg =
+  let strict = \g => Builtin.fst (aegraphFnWith FpStrict target tenv g)
+      first = strict fg
+  in maybe first strict (rewriteDivConstChanged first)
 
 checkStage : String -> (ph : Phase) -> UIRModule -> Either PipelineError (VerifiedModule ph)
 checkStage stage ph m = mapLeft (ErrVerifyStage stage) (verifyModule ph m)
@@ -165,8 +161,8 @@ inlineFunctions closed = do
 rewriteFunctions : Bool -> HwTarget -> VerifiedModule PhPostDefunc ->
                    Either PipelineError (VerifiedModule PhPostDefunc, RewriteStats, Nat, StrWriterStats)
 rewriteFunctions skip target input = do
-  let (m, stats) = if skip then (input.mod, MkRewriteStats 0 0 0 0 0) else rewriteModuleWithStats input.mod
-  let simplified = if skip then m else runAegraphAndDivConst target m
+  let (simplified, stats) = if skip then (input.mod, zeroRewriteStats)
+                           else rewriteModuleThen (simplifyFn target) input.mod
   let (memoized, n) = memoizePureCafs (UOp.Pass.Rewrite.moduleTypeEnv simplified) simplified
   let (writers, sw) = lowerStringWritersWithStats memoized
   verified <- checkStage "rewrite+aegraph+caf+strwriter(PostDefunc)" PhPostDefunc writers

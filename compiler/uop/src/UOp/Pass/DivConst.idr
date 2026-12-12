@@ -368,9 +368,11 @@ mutual
   emitPeepListST _  _ [] = pure []
   emitPeepListST rw r (e :: es) = do u <- emitPeepST rw r e; map (u ::) (emitPeepListST rw r es)
 
-||| Apply `DivConst` + branchless peepholes across a `FnGraph` in a single total O(N) `Linear.ST` pass.
-public export rewriteDivConstFn : FnGraph -> FnGraph
-rewriteDivConstFn fg = runST (\s => do
+||| Each substitution removes an input node and only allocates fresh IDs.
+||| Return a replacement exactly when there is new work for simplification.
+export
+rewriteDivConstChanged : FnGraph -> Maybe FnGraph
+rewriteDivConstChanged fg = runST (\s => do
   let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes
       rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
   nxt <- newSTRef {s} nCap; out <- newSTVec {s} (length fg.nodes); chg <- newSTRef {s} False
@@ -395,7 +397,7 @@ rewriteDivConstFn fg = runST (\s => do
       Nothing => do _ <- pushSTVec out nd1; insertNatMap accM nd1.nodeId nd1; consNatMap rgnM nd1.home nd1
       Just pe => do resId <- emitPeepST rw nd1.home pe; insertNatMap subs nd1.nodeId resId; writeSTRef chg True)
   didChg <- readSTRef chg
-  ifST (not didChg) (pure fg) (do
+  ifST (not didChg) (pure Nothing) (do
     ndsRaw <- toListSTVec out
     ndsOut <- newSTVec {s} (length ndsRaw)
     forEachST ndsRaw (\nd => do
@@ -406,7 +408,10 @@ rewriteDivConstFn fg = runST (\s => do
       ss' <- remapSrcST subs rn.stmts; tm' <- lookupNatMapOr subs rn.term rn.term
       _ <- pushSTVec rgnsOut ({ stmts := ss', term := tm' } rn); pure ())
     nds' <- toListSTVec ndsOut; rgs' <- toListSTVec rgnsOut
-    pure ({ nodes := nds', regions := rgs' } fg)))
+    pure (Just ({ nodes := nds', regions := rgs' } fg))))
+
+public export rewriteDivConstFn : FnGraph -> FnGraph
+rewriteDivConstFn fg = fromMaybe fg (rewriteDivConstChanged fg)
 
 ||| Apply `DivConst` + branchless peepholes across every function in a `UIRModule`.
 public export rewriteDivConstModule : UIRModule -> UIRModule

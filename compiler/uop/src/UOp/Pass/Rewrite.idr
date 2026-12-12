@@ -435,10 +435,18 @@ public export
 moduleTypeEnv : UIRModule -> TypeEnv
 moduleTypeEnv m = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums) []
 
-public export
-rewriteModuleWithStats : UIRModule -> (UIRModule, RewriteStats)
-rewriteModuleWithStats m =
+||| Freeze callee summaries before touching any function. The local finish
+||| step can then consume the compacted graph before the next function starts.
+export
+rewriteModuleThen : (TypeEnv -> FnGraph -> FnGraph) -> UIRModule -> (UIRModule, RewriteStats)
+rewriteModuleThen finish m =
   let tenv = moduleTypeEnv m; effMap = computeFnEffectsMap tenv m.fns; wrMap = computeFnWritesMemMap m.fns
       fnEff = \nm => fromMaybe allEffects (lookup nm effMap); fnWr = \nm => fromMaybe True (lookup nm wrMap)
-      (fnsRev, st) = foldl (\(acc, s), fg => let (f1, s1) = rewriteFnWithEffects tenv fnEff fnWr fg in (f1 :: acc, addRewriteStats s s1)) ([], zeroRewriteStats) m.fns
+      (fnsRev, st) = foldl (\(acc, s), fg =>
+        let (f1, s1) = rewriteFnWithEffects tenv fnEff fnWr fg
+        in (finish tenv f1 :: acc, addRewriteStats s s1)) ([], zeroRewriteStats) m.fns
   in ({ fns := reverse fnsRev } m, st)
+
+public export
+rewriteModuleWithStats : UIRModule -> (UIRModule, RewriteStats)
+rewriteModuleWithStats = rewriteModuleThen (\_ => id)
