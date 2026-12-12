@@ -29,30 +29,9 @@ import UOp.Wire
 public export
 record PtxEmitResult where
   constructor MkPtxEmitResult
-  ptxSource   : String
-  kernelNames : List String
-
--- Hardware ceilings for NVIDIA Ampere `sm_86` (Compute Capability 8.6)
-sm86MaxGridX : Nat
-sm86MaxGridX = 2147483647
-
-sm86MaxGridYZ : Nat
-sm86MaxGridYZ = 65535
-
-sm86MaxBlockXY : Nat
-sm86MaxBlockXY = 1024
-
-sm86MaxBlockZ : Nat
-sm86MaxBlockZ = 64
-
-sm86MaxBlockThreads : Nat
-sm86MaxBlockThreads = 1024
-
-sm86MaxStaticSharedBytes : Nat
-sm86MaxStaticSharedBytes = 49152  -- 48 KiB static `.shared` limit on sm_86
-
-sm86MaxCtaSharedBytes : Nat
-sm86MaxCtaSharedBytes = 101376    -- 99 KiB max per-block shared memory on sm_86
+  ptxSource    : String
+  kernelNames  : List String
+  bindingPlans : List PtxBindingPlan
 
 -- 1. Boundary Target, Header, and Launch-Geometry Parsing
 
@@ -70,14 +49,16 @@ ensure False msg = Left msg
 validatePtxTarget : HwTarget -> Either String ()
 validatePtxTarget target = do
   ensure (target.backend == BackendPTX) ("emitPTX requires BackendPTX target, got " ++ target.name)
-  ensure (target.cpuOrArch == "sm_86")
-    ("emitPTX targets PTX ISA 8.0 / sm_86 only, got " ++ target.name ++ " (" ++ target.cpuOrArch ++ ")")
-  ensure (target.warpWidth == 32)
-    ("emitPTX requires 32-lane warp target, got warpWidth=" ++ show target.warpWidth)
+  ensure (target.cpuOrArch == sm86Limits.archName)
+    ("emitPTX targets PTX ISA " ++ sm86Limits.ptxVersion ++ " / " ++ sm86Limits.archName
+     ++ " only, got " ++ target.name ++ " (" ++ target.cpuOrArch ++ ")")
+  ensure (target.warpWidth == sm86Limits.warpSize)
+    ("emitPTX requires " ++ show sm86Limits.warpSize ++ "-lane warp target, got warpWidth="
+     ++ show target.warpWidth)
 
 validBlock : Nat -> Nat -> Nat -> Bool
-validBlock x y z = x >= 1 && x <= sm86MaxBlockXY && y >= 1 && y <= sm86MaxBlockXY
-                   && z >= 1 && z <= sm86MaxBlockZ && x * y * z <= sm86MaxBlockThreads
+validBlock x y z = x >= 1 && x <= sm86Limits.maxBlockXY && y >= 1 && y <= sm86Limits.maxBlockXY
+                   && z >= 1 && z <= sm86Limits.maxBlockZ && x * y * z <= sm86Limits.maxThreadsPerBlock
 
 ||| Resolve actual argument values before dispatch. The shared thread bounds
 ||| alone do not enforce Ampere's smaller grid limits on y and z.
@@ -88,7 +69,7 @@ evalPtxLaunchGrid launch args = do
   case grid of
     DispatchEmpty => Right DispatchEmpty
     DispatchRun x y z bx by bz => do
-      ensure (validBlock bx by bz && x <= sm86MaxGridX && y <= sm86MaxGridYZ && z <= sm86MaxGridYZ)
+      ensure (validBlock bx by bz && x <= sm86Limits.maxGridX && y <= sm86Limits.maxGridYZ && z <= sm86Limits.maxGridYZ)
         ("invalid PTX sm_86 launch: " ++ show grid)
       Right grid
 
@@ -107,17 +88,17 @@ validatePtxKernelHeader spec ig = do
   ensure (isGpuFnAdmissible spec.body) ("kernel '" ++ spec.name ++ "' failed GPU admissibility gate")
   ensure (isValidPtxIdent spec.name) ("invalid PTX kernel identifier: '" ++ spec.name ++ "'")
   let (gx, gy, gz) = launchGridRules spec.launch
-  ensure (validAxis gx spec.gridX sm86MaxGridX && validAxis gy spec.gridY sm86MaxGridYZ
-          && validAxis gz spec.gridZ sm86MaxGridYZ)
+  ensure (validAxis gx spec.gridX sm86Limits.maxGridX && validAxis gy spec.gridY sm86Limits.maxGridYZ
+          && validAxis gz spec.gridZ sm86Limits.maxGridYZ)
     ("invalid PTX sm_86 grid dimensions for kernel '" ++ spec.name ++ "': " ++ show spec.launch)
   ensure (launchBlockDims spec.launch == (spec.blockX, spec.blockY, spec.blockZ)
           && validBlock spec.blockX spec.blockY spec.blockZ)
     ("invalid PTX sm_86 block dimensions ("
      ++ show spec.blockX ++ ", " ++ show spec.blockY ++ ", " ++ show spec.blockZ
      ++ ") for kernel '" ++ spec.name ++ "'")
-  ensure (spec.sharedMemBytes <= sm86MaxCtaSharedBytes)
+  ensure (spec.sharedMemBytes <= sm86Limits.maxDynamicSharedBytes)
     ("kernel '" ++ spec.name ++ "' shared memory " ++ show spec.sharedMemBytes
-     ++ " B exceeds sm_86 CTA limit (" ++ show sm86MaxCtaSharedBytes ++ " B)")
+     ++ " B exceeds sm_86 CTA limit (" ++ show sm86Limits.maxDynamicSharedBytes ++ " B)")
   ensure (length spec.params == length spec.body.params)
     ("kernel '" ++ spec.name ++ "' param count mismatch: spec has "
      ++ show (length spec.params) ++ ", body has " ++ show (length spec.body.params))
@@ -185,13 +166,22 @@ isParallelAxis AxisLocal  = True
 isParallelAxis AxisWarp   = True
 isParallelAxis _          = False
 
+maxParamAlignBytes : List PtxKernelParam -> Nat
+maxParamAlignBytes = foldl step 1
+  where
+    step : Nat -> PtxKernelParam -> Nat
+    step acc p =
+      case p.ty of
+        PParamPtr elSc => max acc (ptxScalarBytes elSc)
+        PParamScalar _ => acc
+
 planGeneralPtxLaunch : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph -> Either String PtxLaunchPlan
 planGeneralPtxLaunch hdr spec ig = do
-  let fg = spec.body
+  let fg    = spec.body
   (allocsRev, usedSmem) <- collectSharedAllocs fg.nodes [] 0
-  ensure (usedSmem <= sm86MaxStaticSharedBytes)
+  ensure (usedSmem <= sm86Limits.maxStaticSharedBytes)
     ("kernel '" ++ hdr.kernelName ++ "' static shared memory (" ++ show usedSmem
-     ++ " B) exceeds sm_86 48 KiB (" ++ show sm86MaxStaticSharedBytes ++ " B) limit")
+     ++ " B) exceeds sm_86 48 KiB (" ++ show sm86Limits.maxStaticSharedBytes ++ " B) limit")
   owners <- collectRangeOwners fg.nodes SM.empty
   (seqMap, parRanges) <- classifyRanges owners fg.nodes SM.empty []
   let maxParDepth : Nat = foldl (\mx, (_, _, d) => max mx (S d)) 0 parRanges
@@ -201,14 +191,17 @@ planGeneralPtxLaunch hdr spec ig = do
   let hasWarpOp = any (\n => n.op == OpShuffle
                           || (n.op == OpBarrier && n.arg == ArgBarrier ScopeWarp)) fg.nodes
       totalBlock = hdr.blockX * hdr.blockY * hdr.blockZ
-  ensure (not hasWarpOp || natMod totalBlock 32 == 0)
+  ensure (not hasWarpOp || natMod totalBlock sm86Limits.warpSize == 0)
     ("kernel '" ++ hdr.kernelName ++ "' uses full-mask warp ops with non-warp-aligned block size "
      ++ show totalBlock)
   let needsReq = hasWarpOp || any isDynamic [hdr.gridX, hdr.gridY, hdr.gridZ]
                  || any (\(_, ax, _) => ax == AxisLocal || ax == AxisWarp) parRanges
                  || any (\n => n.op == OpBarrier && n.arg == ArgBarrier ScopeCta) fg.nodes
-      dir = if needsReq then DirReqNtid else DirMaxNtid
-  Right (MkPtxLaunchPlan hdr dir (reverse allocsRev) fullRangeMap)
+      dir      = if needsReq then DirReqNtid else DirMaxNtid
+      remMode  = if isNil parRanges then RemNone else RemExtentBounds
+      vecAlign = maxParamAlignBytes hdr.params
+  validatePtxLaunchPlan
+    (MkPtxLaunchPlan hdr dir (reverse allocsRev) usedSmem 0 vecAlign remMode 0 fullRangeMap)
   where
     collectSharedAllocs : List UOpNode -> List PtxSharedAlloc -> Nat -> Either String (List PtxSharedAlloc, Nat)
     collectSharedAllocs [] acc used = Right (acc, used)
@@ -233,7 +226,7 @@ planGeneralPtxLaunch hdr spec ig = do
                   else do
                     elSc <- parsePtxScalarTy (arrayElemTy n.ty)
                     let bytes = cast v * ptxScalarBytes elSc
-                        nextU = u + alignUpNat bytes 16
+                        nextU = u + alignUpNat bytes sm86Limits.sharedAlignBytes
                     collectSharedAllocs rs (MkPtxSharedAlloc n.nodeId ("smem_n" ++ show n.nodeId) bytes :: a) nextU
                 Nothing =>
                   Left ("PTX static shared OpAlloc v" ++ show n.nodeId ++ " requires compile-time constant count")
@@ -345,7 +338,7 @@ planGeneralPtxLaunch hdr spec ig = do
             Left ("AxisWarp must bind innermost DimX, not " ++ dimSuffix dim)
           else if hdr.gridX /= AxisConst 1 then
             Left ("AxisWarp cannot launch with grid.x=" ++ show hdr.gridX ++ " > 1")
-          else if not ((hdr.blockY == 1 && hdr.blockZ == 1 && hdr.blockX <= 32) || hdr.blockX == 32) then
+          else if not ((hdr.blockY == 1 && hdr.blockZ == 1 && hdr.blockX <= sm86Limits.warpSize) || hdr.blockX == sm86Limits.warpSize) then
             Left ("AxisWarp requires single warp (block.x <= 32, block.y = block.z = 1) or block.x = 32, got ("
                   ++ show hdr.blockX ++ ", " ++ show hdr.blockY ++ ", " ++ show hdr.blockZ ++ ")")
           else do
@@ -363,7 +356,7 @@ seqOnlyRangeMap fg =
 -- 2. Structured Statement & Region Lowering (100% Structurally Total)
 
 data PtxReturnTarget
-  = RetKernel PtxKernelHeader
+  = RetKernel PtxLaunchPlan
   | RetRangeExit String
   | RetReduceVal String AcOp PtxScalarTy String
 
@@ -391,9 +384,10 @@ bindIdxFrom64P ig p0 idx64 st0 = do
       in Right (bindP p0 r s2)
     _ => Left ("PTX range/reduce index param v" ++ show p0 ++ " must be an integer, got " ++ show pn.ty)
 
-emitThread0GuardP : PtxKernelHeader -> String -> PtxState -> PtxState
-emitThread0GuardP hdr skipL st0 =
-  let axes : List String
+emitThread0GuardP : PtxLaunchPlan -> String -> PtxState -> PtxState
+emitThread0GuardP plan skipL st0 =
+  let hdr   = plan.header
+      axes : List String
       axes = (if hdr.gridX /= AxisConst 1 then ["%ctaid.x"] else [])
           ++ (if hdr.gridY /= AxisConst 1 then ["%ctaid.y"] else [])
           ++ (if hdr.gridZ /= AxisConst 1 then ["%ctaid.z"] else [])
@@ -516,6 +510,16 @@ emitShuffleP ig nd st0 =
           shfl1 d a = insn ("shfl.sync." ++ modeS ++ ".b32 " ++ d ++ ", " ++ a ++ ", "
                             ++ lane32 ++ ", " ++ clamp ++ ", 0xffffffff;")
       let (dst, s2) = allocS (ptxScalarRegClass valSc) s1
+          shflFloat32 : PtxState -> PtxState
+          shflFloat32 s =
+            let (b0, sa) = rB32 s; (b1, sb) = rB32 sa
+            in mov ".b32" dst b1 (shfl1 b1 b0 (mov ".b32" b0 valR sb))
+          shfl64 : PtxState -> PtxState
+          shfl64 s =
+            let (l0, s3) = rB32 s; (h0, s4) = rB32 s3; (l1, s5) = rB32 s4; (h1, s6) = rB32 s5
+            in op2 "mov.b64" dst ("{" ++ l1 ++ ", " ++ h1 ++ "}")
+               $ shfl1 h1 h0 $ shfl1 l1 l0
+               $ op2 "mov.b64" ("{" ++ l0 ++ ", " ++ h0 ++ "}") valR s6
       case valSc of
         PSBool =>
           let (b0, s3) = rB32 s2; (b1, s4) = rB32 s3
@@ -523,20 +527,14 @@ emitShuffleP ig nd st0 =
                  $ shfl1 b1 b0
                  $ insn ("selp.u32 " ++ b0 ++ ", 1, 0, " ++ valR ++ ";") s4
           in Right (bindP nd.nodeId dst s5)
-        PSInt W64 _ =>
-          let (l0, s3) = rB32 s2; (h0, s4) = rB32 s3; (l1, s5) = rB32 s4; (h1, s6) = rB32 s5
-              s7 = op2 "mov.b64" dst ("{" ++ l1 ++ ", " ++ h1 ++ "}")
-                 $ shfl1 h1 h0 $ shfl1 l1 l0
-                 $ op2 "mov.b64" ("{" ++ l0 ++ ", " ++ h0 ++ "}") valR s6
-          in Right (bindP nd.nodeId dst s7)
-        PSFloat PF64 =>
-          let (l0, s3) = rB32 s2; (h0, s4) = rB32 s3; (l1, s5) = rB32 s4; (h1, s6) = rB32 s5
-              s7 = op2 "mov.b64" dst ("{" ++ l1 ++ ", " ++ h1 ++ "}")
-                 $ shfl1 h1 h0 $ shfl1 l1 l0
-                 $ op2 "mov.b64" ("{" ++ l0 ++ ", " ++ h0 ++ "}") valR s6
-          in Right (bindP nd.nodeId dst s7)
-        _ =>
-          Right (bindP nd.nodeId dst (shfl1 dst valR s2))
+        PSInt W64 _   => Right (bindP nd.nodeId dst (shfl64 s2))
+        PSFloat PF64  => Right (bindP nd.nodeId dst (shfl64 s2))
+        PSInt W32 _   => Right (bindP nd.nodeId dst (shfl1 dst valR s2))
+        PSInt W16 _   => Right (bindP nd.nodeId dst (shfl1 dst valR s2))
+        PSInt W8  _   => Right (bindP nd.nodeId dst (shfl1 dst valR s2))
+        PSFloat PF32  => Right (bindP nd.nodeId dst (shflFloat32 s2))
+        PSFloat PF16  => Right (bindP nd.nodeId dst (shflFloat32 s2))
+        PSFloat PBF16 => Right (bindP nd.nodeId dst (shflFloat32 s2))
     _ => Left "shuffle expects ArgShuffle + [val, laneOrMask] in PTX"
   where
     laneTo32 : PtxScalarTy -> Ty -> String -> PtxState -> Either String (String, PtxState)
@@ -777,8 +775,9 @@ mutual
     case term.op of
       OpReturn =>
         case retTgt of
-          RetKernel hdr =>
-            case hdr.implicitOut of
+          RetKernel plan =>
+            let hdr = plan.header
+            in case hdr.implicitOut of
               Nothing => Right (insn "ret;" st)
               Just imp =>
                 case term.src of
@@ -791,7 +790,7 @@ mutual
                     case imp.needsThread0Guard of
                       True =>
                         let (skipL, s1) = freshLbl "imp_skip" st
-                            s2 = emitThread0GuardP hdr skipL s1
+                            s2 = emitThread0GuardP plan skipL s1
                             s3 = emitStoreScalarP imp.retTy s2.outBufReg rvR False s2
                         in Right (insn "ret;" (label skipL s3))
                       False =>
@@ -876,19 +875,27 @@ mutual
 
 -- 3. Single-Kernel & Module Entrypoints
 
-emitGeneralPtxKernel : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph -> Either String (PtxLaunchDirective, PtxState)
+emitGeneralPtxKernel : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph -> Either String (PtxLaunchPlan, PtxState)
 emitGeneralPtxKernel hdr spec ig = do
   plan <- planGeneralPtxLaunch hdr spec ig
   let fg    = spec.body
       depth = S (S (length fg.regions) * 3)
   st1 <- loadValidatedParamsP hdr ig fg.root initPtxState
   let st2 = declareValidatedSharedAllocsP plan.sharedAllocs st1
-  st3 <- emitRegionP fg ig plan.rangeMap depth fg.root (RetKernel hdr) [] st2
-  Right (plan.directive, st3)
+  st3 <- emitRegionP fg ig plan.rangeMap depth fg.root (RetKernel plan) [] st2
+  Right (plan, st3)
 
+finalizePtxKernel : GpuKernelSpec -> PtxLaunchPlan -> PtxState -> Either String (String, PtxBindingPlan)
+finalizePtxKernel spec plan st = do
+  kBody <- wrapPtxLaunchPlan plan st
+  let bp = buildPtxBindingPlan plan spec.params (derivePtxArithContract spec.body)
+  Right ("// " ++ formatLaunchDescriptor spec.launch ++ "\n" ++ formatPtxBindingPlan bp ++ kBody, bp)
+
+||| Emit one validated `sm_86` PTX kernel alongside its structured `PtxBindingPlan`
+||| (always `execStatus = RungEmitted`).
 public export
-emitPtxKernel : GpuKernelSpec -> Either String String
-emitPtxKernel spec = do
+emitPtxKernelWithPlan : GpuKernelSpec -> Either String (String, PtxBindingPlan)
+emitPtxKernelWithPlan spec = do
   let ig = indexKernel spec
   hdr <- validatePtxKernelHeader spec ig
   let depth   = S (S (length spec.body.regions) * 3)
@@ -896,30 +903,45 @@ emitPtxKernel spec = do
       spanFn  = \rid, ss, s => emitSpanP spec.body ig sMap depth rid ss s
       redStep = \br, acc, ac, ty, s => emitReduceStepP spec.body ig sMap depth br acc ac ty s
   case tryEmitAmpereTensorMma hdr spec ig initPtxState of
-    Just r  => map (wrapValidatedPtxKernel hdr DirReqNtid) r
+    Just r => do
+      st <- r
+      m  <- maybe (Left "PTX MMA missing CheckedContraction") Right spec.contraction
+      let mmaPlan = MkPtxLaunchPlan
+            hdr DirReqNtid [] m.sched.sharedBytes 0 16
+            (RemMmaCpAsyncZeroFill m.sched.tileN m.sched.tileK)
+            m.sched.regsPerThread SM.empty
+      finalizePtxKernel spec mmaPlan st
     Nothing =>
-      case (if spec.usesWarpReduce then tryEmitWarpButterflyReduce hdr spec ig spanFn redStep initPtxState else Nothing) of
-        Just r  => map (wrapValidatedPtxKernel hdr DirReqNtid) r
+      case (if spec.usesWarpReduce then tryEmitWarpButterflyReducePlan hdr spec ig spanFn redStep initPtxState else Nothing) of
+        Just r => do
+          (wPlan, st) <- r
+          finalizePtxKernel spec wPlan st
         Nothing => do
-          (dir, st) <- emitGeneralPtxKernel hdr spec ig
-          Right ("// " ++ formatLaunchDescriptor spec.launch ++ "\n" ++ wrapValidatedPtxKernel hdr dir st)
+          (gPlan, st) <- emitGeneralPtxKernel hdr spec ig
+          finalizePtxKernel spec gPlan st
+
+public export
+emitPtxKernel : GpuKernelSpec -> Either String String
+emitPtxKernel spec = map Builtin.fst (emitPtxKernelWithPlan spec)
 
 public export
 emitPTX : UIRModule -> List GpuKernelSpec -> HwTarget -> Either String PtxEmitResult
 emitPTX _ kernels target = do
   validatePtxTarget target
-  (srcsRev, namesRev) <- go kernels SS.empty [] []
+  (srcsRev, namesRev, plansRev) <- go kernels SS.empty [] [] []
   let hdr = "// Generated by idris-llvm PTX backend (" ++ target.name
-            ++ ", warp=" ++ show target.warpWidth ++ ")\n"
-            ++ ".version 8.0\n.target sm_86\n.address_size 64\n\n"
-  Right (MkPtxEmitResult (hdr ++ fastConcat (reverse srcsRev)) (reverse namesRev))
+            ++ ", warp=" ++ show target.warpWidth ++ ", status=emitted)\n"
+            ++ ".version " ++ sm86Limits.ptxVersion ++ "\n"
+            ++ ".target " ++ sm86Limits.archName ++ "\n"
+            ++ ".address_size 64\n\n"
+  Right (MkPtxEmitResult (hdr ++ fastConcat (reverse srcsRev)) (reverse namesRev) (reverse plansRev))
   where
-    go : List GpuKernelSpec -> SS.SortedSet String -> List String -> List String ->
-         Either String (List String, List String)
-    go [] _ ss ns = Right (ss, ns)
-    go (k :: ks) seen ss ns =
+    go : List GpuKernelSpec -> SS.SortedSet String -> List String -> List String -> List PtxBindingPlan ->
+         Either String (List String, List String, List PtxBindingPlan)
+    go [] _ ss ns ps = Right (ss, ns, ps)
+    go (k :: ks) seen ss ns ps =
       if SS.contains k.name seen then
         Left ("duplicate PTX kernel name '" ++ k.name ++ "'")
       else do
-        kSrc <- emitPtxKernel k
-        go ks (SS.insert k.name seen) ((kSrc ++ "\n") :: ss) (k.name :: ns)
+        (kSrc, bp) <- emitPtxKernelWithPlan k
+        go ks (SS.insert k.name seen) ((kSrc ++ "\n") :: ss) (k.name :: ns) (bp :: ps)

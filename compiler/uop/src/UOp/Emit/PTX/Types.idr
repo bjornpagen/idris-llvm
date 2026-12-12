@@ -5,8 +5,10 @@
 ||| invariants, checked memory addressing, and 32-lane warp butterfly helpers.
 module UOp.Emit.PTX.Types
 
+import Data.Bits
 import Data.List
 import Data.Maybe
+import Data.Nat
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Data.String
@@ -14,6 +16,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.Op
+import UOp.Schedule.Spec
 import UOp.Types
 
 %default total
@@ -55,6 +58,13 @@ ptxFloatRank PBF16 = 1
 ptxFloatRank PF32  = 2
 ptxFloatRank PF64  = 3
 
+public export
+Show PtxFloatTy where
+  show PF16  = "f16"
+  show PBF16 = "bf16"
+  show PF32  = "f32"
+  show PF64  = "f64"
+
 ||| Closed set of scalar value types representable in scalar PTX registers.
 ||| Sub-32-bit integers (`W8`, `W16`) live in 32-bit `.b32` registers canonically
 ||| sign-extended (`Signed`) or zero-extended (`Unsigned`).
@@ -70,6 +80,23 @@ Eq PtxScalarTy where
   PSInt w1 s1 == PSInt w2 s2 = w1 == w2 && s1 == s2
   PSFloat f1  == PSFloat f2  = f1 == f2
   _           == _           = False
+
+public export
+ptxScalarDtypeName : PtxScalarTy -> String
+ptxScalarDtypeName PSBool                = "bool"
+ptxScalarDtypeName (PSInt W8  Signed)    = "i8"
+ptxScalarDtypeName (PSInt W8  Unsigned)  = "u8"
+ptxScalarDtypeName (PSInt W16 Signed)    = "i16"
+ptxScalarDtypeName (PSInt W16 Unsigned)  = "u16"
+ptxScalarDtypeName (PSInt W32 Signed)    = "i32"
+ptxScalarDtypeName (PSInt W32 Unsigned)  = "u32"
+ptxScalarDtypeName (PSInt W64 Signed)    = "i64"
+ptxScalarDtypeName (PSInt W64 Unsigned)  = "u64"
+ptxScalarDtypeName (PSFloat ft)          = show ft
+
+public export
+Show PtxScalarTy where
+  show = ptxScalarDtypeName
 
 ||| Closed set of kernel entry parameter types (scalar or 64-bit device pointer).
 public export
@@ -201,6 +228,12 @@ ptxIntEqOpc W64 Signed raw =
   if interpBits W64 Signed raw == (-9223372036854775808) then "setp.eq.b64" else "setp.eq.s64"
 ptxIntEqOpc w s _ = "setp.eq" ++ ptxIntSuffix w s
 
+||| Algebraic reduction identity literal for `ac` and `sc`.
+||| For floating-point `AcAdd`, `-0.0` is the true IEEE-754 RN identity
+||| (`(-0.0) + (-0.0) = -0.0` and `(+0.0) + (-0.0) = +0.0`), so empty or
+||| identity-padded lanes never corrupt signed zero.
+||| For 32/64-bit integer bit-typed moves (`.b32`/`.b64`), hex encodings avoid
+||| `ptxas` signed-decimal boundary ambiguities.
 public export
 ptxIdentityLit : AcOp -> PtxScalarTy -> String
 ptxIdentityLit ac (PSFloat ft) =
@@ -208,20 +241,26 @@ ptxIdentityLit ac (PSFloat ft) =
                         AcMul => 0x3FF0000000000000
                         AcMin => f64PosInfBits
                         AcMax => f64NegInfBits
-                        _     => f64PosZeroBits
+                        _     => f64NegZeroBits
   in if ft == PF64 then hexF64Bits bits else hexF32FromF64Bits bits
 ptxIdentityLit ac (PSInt w s) =
   case ac of
     AcMul => "1"
-    AcAnd => case s of
-               Signed   => "-1"
-               Unsigned => show (widthMod w - 1)
-    AcMin => case s of
-               Signed   => show (widthSignBit w - 1)
-               Unsigned => show (widthMod w - 1)
-    AcMax => case s of
-               Signed   => ptxIntLit w Signed (negate (widthSignBit w))
-               Unsigned => "0"
+    AcAnd => case (w, s) of
+               (W64, _)        => "0xffffffffffffffff"
+               (W32, _)        => "0xffffffff"
+               (_,   Signed)   => "0xffffffff"
+               (_,   Unsigned) => show (widthMod w - 1)
+    AcMin => case (w, s) of
+               (W64, Unsigned) => "0xffffffffffffffff"
+               (W32, Unsigned) => "0xffffffff"
+               (_,   Signed)   => show (widthSignBit w - 1)
+               (_,   Unsigned) => show (widthMod w - 1)
+    AcMax => case (w, s) of
+               (W64, Signed)   => "0x8000000000000000"
+               (W32, Signed)   => "0x80000000"
+               (_,   Signed)   => ptxIntLit w Signed (negate (widthSignBit w))
+               (_,   Unsigned) => "0"
     _     => "0"
 ptxIdentityLit AcAnd PSBool = "1"
 ptxIdentityLit _     PSBool = "0"
@@ -273,7 +312,196 @@ regBankDecls b =
     fmt (Z, _)   = Nothing
     fmt (n, pfx) = Just (pfx ++ show n ++ ">;\n")
 
--- 3. Closed Launch Geometry & Validated Kernel Header Types
+-- 3. Authoritative `sm_86` Ampere Hardware Limits, FP Contracts, & Checked Launch/Binding Types
+
+||| Explicit hardware resource ceilings for NVIDIA Ampere `sm_86`
+||| (Compute Capability 8.6 / RTX 3090, per NVIDIA Ampere Tuning Guide).
+public export
+record Sm86Limits where
+  constructor MkSm86Limits
+  archName              : String
+  ptxVersion            : String
+  warpSize              : Nat
+  maxGridX              : Nat
+  maxGridYZ             : Nat
+  maxBlockXY            : Nat
+  maxBlockZ             : Nat
+  maxThreadsPerBlock    : Nat
+  maxThreadsPerSm       : Nat
+  maxWarpsPerSm         : Nat
+  regsPerSm             : Nat
+  maxRegsPerThread      : Nat
+  maxStaticSharedBytes  : Nat
+  maxDynamicSharedBytes : Nat
+  sharedAlignBytes      : Nat
+
+public export
+sm86Limits : Sm86Limits
+sm86Limits = MkSm86Limits
+  "sm_86"
+  "8.0"
+  32          -- warp size
+  2147483647  -- max grid.x (2^31 - 1)
+  65535       -- max grid.y / grid.z
+  1024        -- max block.x / block.y
+  64          -- max block.z
+  1024        -- max threads per block
+  1536        -- max resident threads per SM on GA102 sm_86
+  48          -- max resident warps per SM (48 * 32 = 1536)
+  65536       -- 32-bit registers per SM
+  255         -- max 32-bit registers per thread
+  49152       -- 48 KiB static `.shared` limit without dynamic opt-in
+  101376      -- 99 KiB max per-block shared memory with dynamic opt-in
+  16          -- 16-byte shared-memory alignment (vec4 / cp.async.cg)
+
+||| Erased compile-time consistency proof over `sm86Limits` (zero runtime cost).
+public export
+0 sm86LimitsConsistent :
+  ( UOp.Emit.PTX.Types.sm86Limits.maxWarpsPerSm * UOp.Emit.PTX.Types.sm86Limits.warpSize
+      = UOp.Emit.PTX.Types.sm86Limits.maxThreadsPerSm
+  , (UOp.Emit.PTX.Types.sm86Limits.maxThreadsPerBlock <= UOp.Emit.PTX.Types.sm86Limits.maxThreadsPerSm) = True
+  , (UOp.Emit.PTX.Types.sm86Limits.maxStaticSharedBytes <= UOp.Emit.PTX.Types.sm86Limits.maxDynamicSharedBytes) = True
+  , (UOp.Emit.PTX.Types.sm86Limits.maxRegsPerThread * UOp.Emit.PTX.Types.sm86Limits.warpSize
+      <= UOp.Emit.PTX.Types.sm86Limits.regsPerSm) = True
+  )
+sm86LimitsConsistent = (Refl, Refl, Refl, Refl)
+
+||| Explicit node flag (bit 14 = 16384, orthogonal to `nfFpContract = 512`,
+||| `nfReduceReassoc = 4096`, `nfScaleFactor = 8192`, and `nfAllowAccWiden = 32768`)
+||| authorizing hardware SFU `.approx` transcendental instructions
+||| (`ex2.approx.ftz.f32`, `lg2.approx.f32`, `rsqrt.approx.f32`,
+||| `sin.approx.f32`, `cos.approx.f32`).
+public export
+nfApproxMath : Bits16
+nfApproxMath = 16384
+
+||| True iff an `OpAlu` node explicitly authorizes PTX SFU `.approx` lowering.
+||| Neither `nfFpContract` nor `nfReduceReassoc` ever implies `nfApproxMath`.
+public export
+aluAllowsApprox : UOpNode -> Bool
+aluAllowsApprox nd = nd.op == OpAlu && (nd.flags .&. nfApproxMath) /= 0
+
+public export
+data PtxRoundingMode = PtxRoundNearestEven
+
+public export
+Eq PtxRoundingMode where
+  PtxRoundNearestEven == PtxRoundNearestEven = True
+
+public export
+Show PtxRoundingMode where
+  show PtxRoundNearestEven = "ieee_rn"
+
+public export
+data PtxContractPolicy = PtxContractForbidden | PtxContractExplicit
+
+public export
+Eq PtxContractPolicy where
+  PtxContractForbidden == PtxContractForbidden = True
+  PtxContractExplicit  == PtxContractExplicit  = True
+  _                    == _                    = False
+
+public export
+Show PtxContractPolicy where
+  show PtxContractForbidden = "no_fma_contract"
+  show PtxContractExplicit  = "explicit_fma_contract"
+
+public export
+data PtxReassocPolicy = PtxReassocStrictOrder | PtxReassocExplicit
+
+public export
+Eq PtxReassocPolicy where
+  PtxReassocStrictOrder == PtxReassocStrictOrder = True
+  PtxReassocExplicit    == PtxReassocExplicit    = True
+  _                     == _                     = False
+
+public export
+Show PtxReassocPolicy where
+  show PtxReassocStrictOrder = "strict_reduce_order"
+  show PtxReassocExplicit    = "explicit_reduce_reassoc"
+
+public export
+data PtxTranscendentalPolicy = PtxTranscendentalStrictIeee | PtxTranscendentalApproxSfu
+
+public export
+Eq PtxTranscendentalPolicy where
+  PtxTranscendentalStrictIeee == PtxTranscendentalStrictIeee = True
+  PtxTranscendentalApproxSfu  == PtxTranscendentalApproxSfu  = True
+  _                           == _                           = False
+
+public export
+Show PtxTranscendentalPolicy where
+  show PtxTranscendentalStrictIeee = "strict_ieee_no_sfu_approx"
+  show PtxTranscendentalApproxSfu  = "explicit_sfu_approx"
+
+||| Closed floating-point arithmetic contract for an emitted PTX kernel.
+||| Separates FMA contraction (`nfFpContract`), reduction reassociation
+||| (`nfReduceReassoc`), and SFU transcendental approximation (`nfApproxMath`).
+public export
+record PtxArithContract where
+  constructor MkPtxArithContract
+  rounding       : PtxRoundingMode
+  fmaContract    : PtxContractPolicy
+  reduceReassoc  : PtxReassocPolicy
+  transcendental : PtxTranscendentalPolicy
+
+public export
+Eq PtxArithContract where
+  a == b = a.rounding == b.rounding
+        && a.fmaContract == b.fmaContract
+        && a.reduceReassoc == b.reduceReassoc
+        && a.transcendental == b.transcendental
+
+public export
+Show PtxArithContract where
+  show c = show c.rounding ++ "," ++ show c.fmaContract ++ ","
+        ++ show c.reduceReassoc ++ "," ++ show c.transcendental
+
+ptxFpContractFlagBit : Bits16
+ptxFpContractFlagBit = 512
+
+||| Derive the kernel's exact `PtxArithContract` once from its UOp graph nodes.
+public export
+derivePtxArithContract : FnGraph -> PtxArithContract
+derivePtxArithContract fg =
+  let hasContract = any (\n => (n.op == OpReduce || n.op == OpAlu)
+                            && (n.flags .&. ptxFpContractFlagBit) /= 0) fg.nodes
+      hasReassoc  = any (\n => n.op == OpReduce && isFloatTy n.ty && reduceAllowsReassoc n) fg.nodes
+      hasApprox   = any aluAllowsApprox fg.nodes
+  in MkPtxArithContract
+       PtxRoundNearestEven
+       (if hasContract then PtxContractExplicit else PtxContractForbidden)
+       (if hasReassoc  then PtxReassocExplicit  else PtxReassocStrictOrder)
+       (if hasApprox   then PtxTranscendentalApproxSfu else PtxTranscendentalStrictIeee)
+
+||| Honest execution-rung status for a PTX artifact.
+||| The pure-Idris PTX emitter emits `RungEmitted` ONLY; `RungAssembled`,
+||| `RungLaunched`, `RungCompleted`, and `RungTimed` require external `ptxas`
+||| and real RTX 3090 hardware runs.
+public export
+data PtxExecRung
+  = RungEmitted
+  | RungAssembled
+  | RungLaunched
+  | RungCompleted
+  | RungTimed
+
+public export
+Eq PtxExecRung where
+  RungEmitted   == RungEmitted   = True
+  RungAssembled == RungAssembled = True
+  RungLaunched  == RungLaunched  = True
+  RungCompleted == RungCompleted = True
+  RungTimed     == RungTimed     = True
+  _             == _             = False
+
+public export
+Show PtxExecRung where
+  show RungEmitted   = "emitted"
+  show RungAssembled = "assembled"
+  show RungLaunched  = "launched"
+  show RungCompleted = "completed"
+  show RungTimed     = "timed"
 
 public export
 data PtxDim = DimX | DimY | DimZ
@@ -300,6 +528,94 @@ data PtxRangeBinding
 
 public export
 data PtxLaunchDirective = DirReqNtid | DirMaxNtid
+
+public export
+Eq PtxLaunchDirective where
+  DirReqNtid == DirReqNtid = True
+  DirMaxNtid == DirMaxNtid = True
+  _          == _          = False
+
+public export
+Show PtxLaunchDirective where
+  show DirReqNtid = ".reqntid"
+  show DirMaxNtid = ".maxntid"
+
+public export
+data PtxRemainderMode
+  = RemNone
+  | RemExtentBounds
+  | RemWarpLockstepMask
+  | RemCtaWarpMask Nat
+  | RemMmaCpAsyncZeroFill Nat Nat
+
+public export
+Eq PtxRemainderMode where
+  RemNone                     == RemNone                     = True
+  RemExtentBounds             == RemExtentBounds             = True
+  RemWarpLockstepMask         == RemWarpLockstepMask         = True
+  RemCtaWarpMask a            == RemCtaWarpMask b            = a == b
+  RemMmaCpAsyncZeroFill n1 k1 == RemMmaCpAsyncZeroFill n2 k2 = n1 == n2 && k1 == k2
+  _                           == _                           = False
+
+public export
+Show PtxRemainderMode where
+  show RemNone                        = "none"
+  show RemExtentBounds                = "extent_bounds"
+  show RemWarpLockstepMask            = "warp_lockstep_0xffffffff"
+  show (RemCtaWarpMask nw)            = "cta_warp_mask(warps=" ++ show nw ++ ")"
+  show (RemMmaCpAsyncZeroFill tn tk)  = "mma_cp_async_zero_fill(tileN=" ++ show tn ++ ",tileK=" ++ show tk ++ ")"
+
+public export
+data PtxParamRole
+  = RoleInputBuffer
+  | RoleOutputBuffer
+  | RoleImplicitOut
+  | RoleScalarArg
+
+public export
+Eq PtxParamRole where
+  RoleInputBuffer  == RoleInputBuffer  = True
+  RoleOutputBuffer == RoleOutputBuffer = True
+  RoleImplicitOut  == RoleImplicitOut  = True
+  RoleScalarArg    == RoleScalarArg    = True
+  _                == _                = False
+
+public export
+Show PtxParamRole where
+  show RoleInputBuffer  = "input_buffer"
+  show RoleOutputBuffer = "output_buffer"
+  show RoleImplicitOut  = "implicit_output_buffer"
+  show RoleScalarArg    = "scalar_arg"
+
+public export
+record PtxParamBinding where
+  constructor MkPtxParamBinding
+  slot        : Nat
+  name        : String
+  role        : PtxParamRole
+  ptxParamTy  : String
+  elemDtype   : PtxScalarTy
+  scalarBytes : Nat
+  alignBytes  : Nat
+
+public export
+Eq PtxParamBinding where
+  a == b = a.slot == b.slot
+        && a.name == b.name
+        && a.role == b.role
+        && a.ptxParamTy == b.ptxParamTy
+        && a.elemDtype == b.elemDtype
+        && a.scalarBytes == b.scalarBytes
+        && a.alignBytes == b.alignBytes
+
+public export
+Show PtxParamBinding where
+  show b = "param[" ++ show b.slot ++ "] " ++ b.name
+        ++ " role=" ++ show b.role
+        ++ " ptx=" ++ b.ptxParamTy
+        ++ " dtype=" ++ show b.elemDtype
+        ++ " width=" ++ show b.scalarBytes ++ "B"
+        ++ " align=" ++ show b.alignBytes ++ "B"
 
 public export
 record PtxKernelParam where
@@ -334,13 +650,92 @@ record PtxKernelHeader where
   params      : List PtxKernelParam
   implicitOut : Maybe PtxImplicitOut
 
+||| Single checked launch plan from which `.reqntid`/`.maxntid`, shared memory
+||| declarations, remainder masking, vector alignment, and `PtxBindingPlan` all derive.
 public export
 record PtxLaunchPlan where
   constructor MkPtxLaunchPlan
-  header       : PtxKernelHeader
-  directive    : PtxLaunchDirective
-  sharedAllocs : List PtxSharedAlloc
-  rangeMap     : SM.SortedMap UOpId PtxRangeBinding
+  header             : PtxKernelHeader
+  directive          : PtxLaunchDirective
+  sharedAllocs       : List PtxSharedAlloc
+  staticSharedBytes  : Nat
+  dynamicSharedBytes : Nat
+  vectorAlignBytes   : Nat
+  remainderMode      : PtxRemainderMode
+  estRegsPerThread   : Nat
+  rangeMap           : SM.SortedMap UOpId PtxRangeBinding
+
+||| Inspectable structured binding plan emitted alongside PTX text.
+||| Always reports `execStatus = RungEmitted` from the compiler emitter.
+public export
+record PtxBindingPlan where
+  constructor MkPtxBindingPlan
+  entryName          : String
+  arch               : String
+  ptxVersion         : String
+  params             : List PtxParamBinding
+  blockDim           : (Nat, Nat, Nat)
+  gridRule           : (GridAxisRule, GridAxisRule, GridAxisRule)
+  launchDirective    : PtxLaunchDirective
+  maxntid            : (Nat, Nat, Nat)
+  staticSharedBytes  : Nat
+  dynamicSharedBytes : Nat
+  vectorAlignBytes   : Nat
+  remainderMode      : PtxRemainderMode
+  maxRegsPerThread   : Nat
+  arithContract      : PtxArithContract
+  execStatus         : PtxExecRung
+
+public export
+Eq PtxBindingPlan where
+  a == b = a.entryName == b.entryName
+        && a.arch == b.arch
+        && a.ptxVersion == b.ptxVersion
+        && a.params == b.params
+        && a.blockDim == b.blockDim
+        && a.gridRule == b.gridRule
+        && a.launchDirective == b.launchDirective
+        && a.maxntid == b.maxntid
+        && a.staticSharedBytes == b.staticSharedBytes
+        && a.dynamicSharedBytes == b.dynamicSharedBytes
+        && a.vectorAlignBytes == b.vectorAlignBytes
+        && a.remainderMode == b.remainderMode
+        && a.maxRegsPerThread == b.maxRegsPerThread
+        && a.arithContract == b.arithContract
+        && a.execStatus == b.execStatus
+
+public export
+formatPtxBindingPlan : PtxBindingPlan -> String
+formatPtxBindingPlan bp =
+  let (bx, by, bz) = bp.blockDim
+      (mx, my, mz) = bp.maxntid
+      (gx, gy, gz) = bp.gridRule
+      fmadHint = if bp.arithContract.fmaContract == PtxContractForbidden
+                   then " --fmad=false" else ""
+      dirTag   = case bp.launchDirective of
+                   DirReqNtid => "reqntid"
+                   DirMaxNtid => "maxntid"
+      hdrLine = "// @idris-ptx-binding entry=" ++ bp.entryName
+                ++ " arch=" ++ bp.arch
+                ++ " ptx=" ++ bp.ptxVersion
+                ++ " status=" ++ show bp.execStatus
+                ++ " dir=" ++ dirTag
+                ++ " block=" ++ show bx ++ "x" ++ show by ++ "x" ++ show bz
+                ++ " maxntid=" ++ show mx ++ "x" ++ show my ++ "x" ++ show mz
+                ++ " grid=(" ++ show gx ++ "," ++ show gy ++ "," ++ show gz ++ ")"
+                ++ " smem_static=" ++ show bp.staticSharedBytes ++ "B"
+                ++ " smem_dynamic=" ++ show bp.dynamicSharedBytes ++ "B"
+                ++ " vec_align=" ++ show bp.vectorAlignBytes ++ "B"
+                ++ " rem=" ++ show bp.remainderMode
+                ++ " reg_cap=" ++ show bp.maxRegsPerThread
+                ++ " arith=(" ++ show bp.arithContract ++ ")"
+                ++ (if fmadHint == "" then "" else " ptxas_req=" ++ trim fmadHint)
+      pLines = map (\p => "// @idris-ptx-param " ++ show p) bp.params
+  in fastUnlines (hdrLine :: pLines)
+
+public export
+Show PtxBindingPlan where
+  show = formatPtxBindingPlan
 
 -- 4. Pure PTX Kernel Emitter State & Instruction Combinators
 
@@ -667,6 +1062,29 @@ declareValidatedSharedAllocsP allocs st0 = foldl step st0 allocs
           st3 = mov ".u64" ptr a.sym st2
       in bindP a.nodeId ptr ({ sharedBufs := SS.insert a.nodeId st3.sharedBufs } st3)
 
+||| Initialize register `dst` to the exact reduction identity for `(ac, sc)`.
+||| Uses `setp.ne.u32` for `PSBool` so illegal `mov.pred dst, imm` is unrepresentable.
+public export
+emitInitIdentityP : AcOp -> PtxScalarTy -> String -> PtxState -> PtxState
+emitInitIdentityP ac PSBool dst st =
+  let imm = ptxIdentityLit ac PSBool
+  in op3 "setp.ne.u32" dst imm "0" st
+emitInitIdentityP ac sc dst st =
+  mov (ptxScalarMoveTy sc) dst (ptxIdentityLit ac sc) st
+
+public export
+ptxCombineSupported : AcOp -> PtxScalarTy -> Bool
+ptxCombineSupported AcAnd PSBool      = True
+ptxCombineSupported AcOr  PSBool      = True
+ptxCombineSupported AcXor PSBool      = True
+ptxCombineSupported _     PSBool      = False
+ptxCombineSupported AcAdd (PSFloat _) = True
+ptxCombineSupported AcMul (PSFloat _) = True
+ptxCombineSupported AcMin (PSFloat _) = True
+ptxCombineSupported AcMax (PSFloat _) = True
+ptxCombineSupported _     (PSFloat _) = False
+ptxCombineSupported _     (PSInt _ _) = True
+
 public export
 emitCombineScalarP : AcOp -> PtxScalarTy -> String -> String -> String -> PtxState -> Either String PtxState
 emitCombineScalarP ac PSBool dst a b st =
@@ -695,12 +1113,34 @@ emitCombineScalarP ac (PSInt w s) dst a b st =
        AcOr  => Right (op3 ("or"  ++ bsfx) dst a b st)
        AcXor => Right (op3 ("xor" ++ bsfx) dst a b st)
 
+||| Complete 32-lane warp butterfly reduction (`offsets = 16, 8, 4, 2, 1`) over
+||| every closed `PtxScalarTy` without wildcards:
+||| - `PSInt W64 _`, `PSFloat PF64`: `mov.b64` split + dual `shfl.sync.bfly.b32` + `mov.b64` reassembly.
+||| - `PSFloat PF16`, `PSFloat PBF16`: canonical `.f32` shuffle + `canonFloatP` rounding combine.
+||| - `PSFloat PF32`, `PSInt W32/W16/W8 _`: `.b32` shuffle + typed combine.
+||| - `PSBool`: `selp.u32` + `shfl.sync.bfly.b32` + `setp.ne.u32`.
+||| Refuses unsupported `(ac, sc)` pairs with `Left` before emitting any instruction.
 public export
 emitWarpButterflyP : AcOp -> PtxScalarTy -> String -> PtxState -> Either String PtxState
-emitWarpButterflyP ac sc acc st0 = go [16, 8, 4, 2, 1] st0
+emitWarpButterflyP ac sc acc st0 =
+  if not (ptxCombineSupported ac sc) then
+    Left ("unsupported PTX warp-butterfly combine '" ++ acOpName ac ++ "' for type " ++ show sc)
+  else go [16, 8, 4, 2, 1] st0
   where
     shfl : String -> String -> String -> PtxState -> PtxState
     shfl d s os = insn ("shfl.sync.bfly.b32 " ++ d ++ ", " ++ s ++ ", " ++ os ++ ", 0x1f, 0xffffffff;")
+
+    shfl32 : String -> String -> PtxState -> PtxState
+    shfl32 peer os st1 =
+      let (bs, s2) = rB32 st1; (bp, s3) = rB32 s2
+      in mov ".b32" peer bp (shfl bp bs os (mov ".b32" bs acc s3))
+
+    shfl64 : String -> String -> PtxState -> PtxState
+    shfl64 peer os st1 =
+      let (l0, s2) = rB32 st1; (h0, s3) = rB32 s2; (l1, s4) = rB32 s3; (h1, s5) = rB32 s4
+          s6 = op2 "mov.b64" ("{" ++ l0 ++ ", " ++ h0 ++ "}") acc s5
+          s7 = shfl h1 h0 os (shfl l1 l0 os s6)
+      in op2 "mov.b64" peer ("{" ++ l1 ++ ", " ++ h1 ++ "}") s7
 
     step : Nat -> PtxState -> Either String PtxState
     step off st =
@@ -711,24 +1151,235 @@ emitWarpButterflyP ac sc acc st0 = go [16, 8, 4, 2, 1] st0
                       let (bs, s2) = rB32 st1; (bp, s3) = rB32 s2
                           s4 = insn ("selp.u32 " ++ bs ++ ", 1, 0, " ++ acc ++ ";") s3
                       in op3 "setp.ne.u32" peer bp "0" (shfl bp bs os s4)
-                    PSInt W64 _ =>
-                      let (l0, s2) = rB32 st1; (h0, s3) = rB32 s2; (l1, s4) = rB32 s3; (h1, s5) = rB32 s4
-                          s6 = op2 "mov.b64" ("{" ++ l0 ++ ", " ++ h0 ++ "}") acc s5
-                          s7 = shfl h1 h0 os (shfl l1 l0 os s6)
-                      in op2 "mov.b64" peer ("{" ++ l1 ++ ", " ++ h1 ++ "}") s7
-                    PSFloat PF64 =>
-                      let (l0, s2) = rB32 st1; (h0, s3) = rB32 s2; (l1, s4) = rB32 s3; (h1, s5) = rB32 s4
-                          s6 = op2 "mov.b64" ("{" ++ l0 ++ ", " ++ h0 ++ "}") acc s5
-                          s7 = shfl h1 h0 os (shfl l1 l0 os s6)
-                      in op2 "mov.b64" peer ("{" ++ l1 ++ ", " ++ h1 ++ "}") s7
-                    _ =>
-                      let (bs, s2) = rB32 st1; (bp, s3) = rB32 s2
-                      in mov ".b32" peer bp (shfl bp bs os (mov ".b32" bs acc s3))
+                    PSInt W64 _      => shfl64 peer os st1
+                    PSFloat PF64     => shfl64 peer os st1
+                    PSInt W32 _      => shfl32 peer os st1
+                    PSInt W16 _      => shfl32 peer os st1
+                    PSInt W8  _      => shfl32 peer os st1
+                    PSFloat PF32     => shfl32 peer os st1
+                    PSFloat PF16     => shfl32 peer os st1
+                    PSFloat PBF16    => shfl32 peer os st1
       in emitCombineScalarP ac sc acc acc peer sPeer
 
     go : List Nat -> PtxState -> Either String PtxState
     go []          st = Right st
     go (o :: rest) st = step o st >>= go rest
+
+-- 7. Checked `sm_86` Launch Plan Validation, Post-Emit Audit, & Binding Plan Construction
+
+parseNatAscii : List Char -> Maybe Nat
+parseNatAscii [] = Nothing
+parseNatAscii cs = go cs 0
+  where
+    go : List Char -> Nat -> Maybe Nat
+    go [] acc = Just acc
+    go (c :: rs) acc =
+      if isDigit c then go rs (acc * 10 + cast (ord c - ord '0')) else Nothing
+
+isPowerOfTwoAlign : Nat -> Bool
+isPowerOfTwoAlign 1  = True
+isPowerOfTwoAlign 2  = True
+isPowerOfTwoAlign 4  = True
+isPowerOfTwoAlign 8  = True
+isPowerOfTwoAlign 16 = True
+isPowerOfTwoAlign _  = False
+
+||| Parse one emitted `.shared` declaration line (ignoring comment/blank lines)
+||| and return its 16-byte-aligned static shared byte footprint.
+parseEmittedSharedLine : String -> Either String Nat
+parseEmittedSharedLine raw =
+  let t = trim raw
+  in if t == "" || isPrefixOf "//" t then Right 0
+     else
+       let clean = case reverse (unpack t) of
+                     (';' :: rs) => trim (pack (reverse rs))
+                     _           => t
+           ws = words clean
+       in case ws of
+            (".shared" :: ".align" :: alTok :: rest) =>
+              case parseNatAscii (unpack alTok) of
+                Just al =>
+                  if al < sm86Limits.sharedAlignBytes || natMod al sm86Limits.sharedAlignBytes /= 0 then
+                    Left ("PTX .shared declaration alignment " ++ show al
+                          ++ "B violates sm_86 16B alignment: " ++ t)
+                  else case last' rest of
+                    Nothing => Left ("malformed PTX .shared declaration: " ++ t)
+                    Just arrTok =>
+                      case span (\c => c /= '[') (unpack arrTok) of
+                        (_, '[' :: r1) =>
+                          let (nCs, r2) = span isDigit r1
+                          in case (r2, parseNatAscii nCs) of
+                               (']' :: _, Just cnt) =>
+                                 let elemB : Nat =
+                                       if elem ".b8" rest || elem ".u8" rest || elem ".s8" rest then 1
+                                       else if elem ".b16" rest || elem ".u16" rest || elem ".s16" rest then 2
+                                       else if elem ".b64" rest || elem ".u64" rest || elem ".s64" rest || elem ".f64" rest then 8
+                                       else 4
+                                 in Right (alignUpNat (cnt * elemB) sm86Limits.sharedAlignBytes)
+                               _ => Left ("malformed PTX .shared array bound: " ++ t)
+                        _ => Left ("malformed PTX .shared array declaration: " ++ t)
+                Nothing => Left ("malformed PTX .shared .align value: " ++ t)
+            _ => Left ("PTX .shared declaration missing required .align 16: " ++ t)
+
+sumEmittedSharedBytes : List String -> Either String Nat
+sumEmittedSharedBytes [] = Right 0
+sumEmittedSharedBytes (l :: ls) = do
+  b  <- parseEmittedSharedLine l
+  bs <- sumEmittedSharedBytes ls
+  Right (b + bs)
+
+||| Validate a `PtxLaunchPlan` against every NVIDIA Ampere `sm_86` hardware
+||| ceiling and internal consistency invariant before kernel emission succeeds.
+public export
+validatePtxLaunchPlan : PtxLaunchPlan -> Either String PtxLaunchPlan
+validatePtxLaunchPlan plan = do
+  let hdr = plan.header
+  checkGridAxis "x" hdr.gridX sm86Limits.maxGridX
+  checkGridAxis "y" hdr.gridY sm86Limits.maxGridYZ
+  checkGridAxis "z" hdr.gridZ sm86Limits.maxGridYZ
+  let blockThreads = hdr.blockX * hdr.blockY * hdr.blockZ
+      warpsPerBlk  = natCeilDiv blockThreads sm86Limits.warpSize
+  req (hdr.blockX >= 1 && hdr.blockX <= sm86Limits.maxBlockXY
+       && hdr.blockY >= 1 && hdr.blockY <= sm86Limits.maxBlockXY
+       && hdr.blockZ >= 1 && hdr.blockZ <= sm86Limits.maxBlockZ
+       && blockThreads >= 1 && blockThreads <= sm86Limits.maxThreadsPerBlock
+       && blockThreads <= sm86Limits.maxThreadsPerSm
+       && warpsPerBlk <= sm86Limits.maxWarpsPerSm)
+      ("PTX sm_86 block dims (" ++ show hdr.blockX ++ ", " ++ show hdr.blockY ++ ", " ++ show hdr.blockZ
+       ++ ") exceed Ampere limits (maxThreadsPerBlock=" ++ show sm86Limits.maxThreadsPerBlock
+       ++ ", maxWarpsPerSm=" ++ show sm86Limits.maxWarpsPerSm ++ ")")
+  req (isPowerOfTwoAlign plan.vectorAlignBytes)
+      ("PTX invalid vector alignment " ++ show plan.vectorAlignBytes ++ "B for kernel '" ++ hdr.kernelName ++ "'")
+  req (plan.staticSharedBytes <= sm86Limits.maxStaticSharedBytes)
+      ("PTX kernel '" ++ hdr.kernelName ++ "' static .shared (" ++ show plan.staticSharedBytes
+       ++ " B) exceeds sm_86 48 KiB (" ++ show sm86Limits.maxStaticSharedBytes ++ " B) limit")
+  req (plan.staticSharedBytes + plan.dynamicSharedBytes <= sm86Limits.maxDynamicSharedBytes)
+      ("PTX kernel '" ++ hdr.kernelName ++ "' total shared memory ("
+       ++ show (plan.staticSharedBytes + plan.dynamicSharedBytes)
+       ++ " B) exceeds sm_86 99 KiB (" ++ show sm86Limits.maxDynamicSharedBytes ++ " B) opt-in limit")
+  let allocSum = foldl (\acc, a => acc + alignUpNat a.bytes sm86Limits.sharedAlignBytes) 0 plan.sharedAllocs
+  req (allocSum <= plan.staticSharedBytes)
+      ("PTX kernel '" ++ hdr.kernelName ++ "' sharedAllocs (" ++ show allocSum
+       ++ " B) exceed planned staticSharedBytes (" ++ show plan.staticSharedBytes ++ " B)")
+  when (plan.estRegsPerThread > 0) $ do
+    req (plan.estRegsPerThread <= sm86Limits.maxRegsPerThread)
+        ("PTX kernel '" ++ hdr.kernelName ++ "' register estimate (" ++ show plan.estRegsPerThread
+         ++ ") exceeds sm_86 maxRegsPerThread (" ++ show sm86Limits.maxRegsPerThread ++ ")")
+    req (plan.estRegsPerThread * warpsPerBlk * sm86Limits.warpSize <= sm86Limits.regsPerSm)
+        ("PTX kernel '" ++ hdr.kernelName ++ "' CTA register footprint ("
+         ++ show (plan.estRegsPerThread * warpsPerBlk * sm86Limits.warpSize)
+         ++ ") exceeds sm_86 regsPerSm (" ++ show sm86Limits.regsPerSm ++ ")")
+  checkRemainder blockThreads
+  Right plan
+  where
+    req : Bool -> String -> Either String ()
+    req True  _   = Right ()
+    req False msg = Left msg
+
+    checkGridAxis : String -> GridAxisRule -> Nat -> Either String ()
+    checkGridAxis ax (AxisConst n) maxD =
+      req (n >= 1 && n <= maxD)
+          ("PTX sm_86 static grid." ++ ax ++ " out of bounds: " ++ show n)
+    checkGridAxis ax (AxisParamDiv sl d) _ = do
+      req (d >= 1 && plan.directive == DirReqNtid && plan.remainderMode == RemExtentBounds)
+          ("PTX sm_86 parametric grid." ++ ax ++ " requires fixed block and extent masking")
+      case listNth sl plan.header.params of
+        Just p => case p.ty of
+          PParamScalar (PSInt _ _) => Right ()
+          _ => Left ("PTX grid." ++ ax ++ " param slot " ++ show sl ++ " is not an integer scalar")
+        Nothing => Left ("PTX grid." ++ ax ++ " param slot " ++ show sl ++ " out of bounds")
+    checkGridAxis ax AxisUnresolved _ = Left ("unresolved PTX sm_86 grid." ++ ax)
+
+    checkRemainder : Nat -> Either String ()
+    checkRemainder bt =
+      case plan.remainderMode of
+        RemNone =>
+          req (bt == 1)
+              ("PTX RemNone requires 1x1x1 block, got " ++ show bt ++ " threads")
+        RemExtentBounds => Right ()
+        RemWarpLockstepMask =>
+          req (plan.directive == DirReqNtid
+               && plan.header.blockY == 1 && plan.header.blockZ == 1
+               && natMod bt sm86Limits.warpSize == 0)
+              ("PTX RemWarpLockstepMask requires 1D warp-aligned .reqntid block, got " ++ show bt)
+        RemCtaWarpMask nw =>
+          req (plan.directive == DirReqNtid
+               && plan.header.blockY == 1 && plan.header.blockZ == 1
+               && nw >= 2 && nw <= 32
+               && nw * sm86Limits.warpSize == bt
+               && plan.header.gridX == AxisConst 1)
+              ("PTX RemCtaWarpMask(" ++ show nw ++ ") inconsistent with block/grid launch")
+        RemMmaCpAsyncZeroFill tn tk =>
+          req (plan.directive == DirReqNtid
+               && natMod bt sm86Limits.warpSize == 0
+               && plan.vectorAlignBytes == 16
+               && tn > 0 && tk > 0
+               && natMod tn 8 == 0 && natMod tk 8 == 0)
+              ("PTX RemMmaCpAsyncZeroFill inconsistent with .reqntid / 16B alignment / tile dims")
+
+||| Post-emit soundness check verifying that the actual emitted `PtxState` obeys
+||| `plan` (`sm_86` static `.shared` exact match, `.align 16`, zero `.local`).
+public export
+validatePostEmitPtxState : PtxLaunchPlan -> PtxState -> Either String ()
+validatePostEmitPtxState plan st = do
+  actualSh <- sumEmittedSharedBytes (reverse st.sharedDeclsRev)
+  if actualSh /= plan.staticSharedBytes
+    then Left ("PTX emitted static .shared (" ++ show actualSh
+               ++ " B) disagrees with checked PtxLaunchPlan (" ++ show plan.staticSharedBytes
+               ++ " B) in kernel '" ++ plan.header.kernelName ++ "'")
+    else if actualSh > sm86Limits.maxStaticSharedBytes
+      then Left ("PTX emitted static .shared (" ++ show actualSh
+                 ++ " B) exceeds sm_86 48 KiB limit in kernel '" ++ plan.header.kernelName ++ "'")
+      else if any (isInfixOf ".local") st.sharedDeclsRev || any (isInfixOf ".local") st.bodyRev
+        then Left ("PTX kernel '" ++ plan.header.kernelName ++ "' emitted forbidden .local spill declaration")
+        else Right ()
+
+||| Construct the structured `PtxBindingPlan` directly from the one checked
+||| `PtxLaunchPlan`, kernel parameter access metadata, and derived `PtxArithContract`.
+public export
+buildPtxBindingPlan : PtxLaunchPlan -> List GpuKernelParam -> PtxArithContract -> PtxBindingPlan
+buildPtxBindingPlan plan specParams arith =
+  let hdr          = plan.header
+      blockThreads = hdr.blockX * hdr.blockY * hdr.blockZ
+      warpsPerBlk  = max 1 (natCeilDiv blockThreads sm86Limits.warpSize)
+      regCap       = min sm86Limits.maxRegsPerThread
+                         (natDiv sm86Limits.regsPerSm (warpsPerBlk * sm86Limits.warpSize))
+      baseBindings = map mkOne (zip hdr.params specParams)
+      allBindings  = case hdr.implicitOut of
+                       Nothing => baseBindings
+                       Just imp =>
+                         baseBindings ++
+                           [ MkPtxParamBinding (length baseBindings) "out_result" RoleImplicitOut
+                               ".u64" imp.retTy (ptxScalarBytes imp.retTy) (ptxScalarBytes imp.retTy) ]
+  in MkPtxBindingPlan
+       hdr.kernelName
+       sm86Limits.archName
+       sm86Limits.ptxVersion
+       allBindings
+       (hdr.blockX, hdr.blockY, hdr.blockZ)
+       (hdr.gridX, hdr.gridY, hdr.gridZ)
+       plan.directive
+       (hdr.blockX, hdr.blockY, hdr.blockZ)
+       plan.staticSharedBytes
+       plan.dynamicSharedBytes
+       plan.vectorAlignBytes
+       plan.remainderMode
+       regCap
+       arith
+       RungEmitted
+  where
+    mkOne : (PtxKernelParam, GpuKernelParam) -> PtxParamBinding
+    mkOne (kp, gp) =
+      case kp.ty of
+        PParamScalar sc =>
+          MkPtxParamBinding kp.slot kp.name RoleScalarArg (ptxScalarMemTy sc)
+            sc (ptxScalarBytes sc) (ptxScalarBytes sc)
+        PParamPtr elSc =>
+          let role  = if gp.access == ParamReadWrite then RoleOutputBuffer else RoleInputBuffer
+              align = case (plan.remainderMode, role) of
+                        (RemMmaCpAsyncZeroFill _ _, RoleInputBuffer) => max plan.vectorAlignBytes (ptxScalarBytes elSc)
+                        _ => ptxScalarBytes elSc
+          in MkPtxParamBinding kp.slot kp.name role ".u64" elSc (ptxScalarBytes elSc) align
 
 public export
 wrapValidatedPtxKernel : PtxKernelHeader -> PtxLaunchDirective -> PtxState -> String
@@ -753,3 +1404,12 @@ wrapValidatedPtxKernel hdr dir st =
     fmtParams []        = ""
     fmtParams [p]       = p ++ "\n"
     fmtParams (p :: ps) = p ++ ",\n" ++ fmtParams ps
+
+||| Validate `plan` against `sm_86` limits and `st` post-emit invariants, then
+||| wrap the kernel using `plan`'s single-source launch directive and header.
+public export
+wrapPtxLaunchPlan : PtxLaunchPlan -> PtxState -> Either String String
+wrapPtxLaunchPlan plan st = do
+  checked <- validatePtxLaunchPlan plan
+  validatePostEmitPtxState checked st
+  Right (wrapValidatedPtxKernel checked.header checked.directive st)

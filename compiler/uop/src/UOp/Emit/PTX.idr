@@ -2,8 +2,10 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Public facade for the pure-Idris NVIDIA Ampere `sm_86` (RTX 3090) PTX ISA 8.0
 ||| backend (`cp.async.cg.shared.global`, `ldmatrix.sync.aligned`,
-||| `mma.sync.aligned.m16n8k16`, 48B bank-free shared memory, `shfl.sync.bfly.b32`,
-||| `ex2.approx.ftz.f32`, fused epilogues, 1-pass Softmax/LayerNorm, zero `.local` spills).
+||| `mma.sync.aligned.m16n8k16`, zero-pad CuTe XOR swizzled shared memory,
+||| `nfReduceReassoc`-gated 32-lane `shfl.sync.bfly.b32` reductions,
+||| strict IEEE `.rn` ALU with explicit `nfApproxMath`-gated SFU approximations,
+||| checked `sm_86` `PtxLaunchPlan` / `PtxBindingPlan`, and zero `.local` spills).
 module UOp.Emit.PTX
 
 import public UOp.Emit.GpuCommon

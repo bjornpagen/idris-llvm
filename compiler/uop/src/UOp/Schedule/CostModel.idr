@@ -541,3 +541,78 @@ estimateContractionCost hw desc sched =
   where
     needsWiden : OperandRepr -> Bool
     needsWiden r = let ty = reprElemTy r in ty == TF16 || ty == TBF16
+
+-- 3. Weight Storage Layout & Amortization Cost Model
+
+||| Price a candidate `WeightStorageLayout` for a contraction schedule and weight
+||| lifetime. Models row-major DRAM/TLB row-stride stalls, transposed page-crossing
+||| across large vocabulary or wide-K rows, and one-time blocked-N `[padN/bn, K, bn]`
+||| packing amortized across `life.reuseCount` plus persistent extra memory when
+||| original weights must be retained (e.g., tied input/output embeddings).
+public export
+priceWeightLayout : HwProfile -> ContractionDesc -> ContractionSchedule ->
+                    LayoutLifetime -> WeightStorageLayout -> WeightLayoutChoice
+priceWeightLayout hw desc sched life layout =
+  let k         = max 1 desc.kElemsHint
+      n         = max 1 desc.nHint
+      elemB     = tyElemBytes (reprElemTy desc.rhs.repr)
+      reuse     = max 1 life.reuseCount
+      (baseGemmNs, _, _) = estimateContractionCost hw desc sched
+      mkUnpacked : Nat -> WeightLayoutChoice
+      mkUnpacked stridePenPct =
+        let gemmNs = natDiv (baseGemmNs * stridePenPct) 100
+        in MkWeightLayoutChoice layout 0 0 0 0 gemmNs gemmNs reuse
+  in case layout of
+       WLayoutRowMajor =>
+         -- Row-major B[K, N] strides `n * elemB` bytes between consecutive K steps;
+         -- wide strides (>32 KiB / >128 KiB) thrash L1/TLB across K tiles.
+         let rowBytes = n * elemB
+             penPct : Nat =
+               if rowBytes <= 32768 then 100
+               else if rowBytes <= 131072 then 135
+               else 180
+         in mkUnpacked penPct
+       WLayoutTransposed =>
+         -- Transposed B[N, K] is coalesced along K when `k * elemB <= 16384`,
+         -- but crosses pages across N rows when `n >= 65536` (huge vocab) or
+         -- per-row K bytes exceed a 16 KiB page.
+         let penPct : Nat = if n >= 65536 || k * elemB > 16384 then 125 else 100
+         in mkUnpacked penPct
+       WLayoutBlockedN bn =>
+         let effBn      = max 1 bn
+             padN       = natCeilDiv n effBn * effBn
+             wBytes     = k * padN * elemB
+             packBytes  = 2 * wBytes
+             -- Bytes divided by GB/s equals nanoseconds directly.
+             packEstNs  = natDiv packBytes (max 1 hw.memBandwidthGBs) + hw.launchOverheadNs
+             amortNs    = natDiv packEstNs reuse
+             extraBytes = if life.isTiedEmbedding || not life.canDropOriginal then wBytes else 0
+             gemmNs     = baseGemmNs
+             totNs      = gemmNs + amortNs
+         in MkWeightLayoutChoice (WLayoutBlockedN effBn) packBytes extraBytes
+              packEstNs amortNs gemmNs totNs reuse
+
+||| Strict preference order over priced weight layouts:
+||| minimum `totalAmortizedNs`, breaking ties by smaller `persistentExtraBytes`,
+||| then smaller `packBytes`.
+public export
+layoutChoiceBetter : WeightLayoutChoice -> WeightLayoutChoice -> Bool
+layoutChoiceBetter a b =
+  if a.totalAmortizedNs /= b.totalAmortizedNs then a.totalAmortizedNs < b.totalAmortizedNs
+  else if a.persistentExtraBytes /= b.persistentExtraBytes then a.persistentExtraBytes < b.persistentExtraBytes
+  else a.packBytes < b.packBytes
+
+||| Select the minimum amortized-cost `WeightLayoutChoice` among row-major,
+||| transposed, and N-blocked (`max 64 sched.tileN`) storage layouts.
+||| Because ties prefer smaller `persistentExtraBytes` then `packBytes`, packing
+||| is never chosen unless its amortized GEMM savings strictly beat packing cost.
+public export
+selectWeightLayout : HwProfile -> ContractionDesc -> ContractionSchedule ->
+                     LayoutLifetime -> WeightLayoutChoice
+selectWeightLayout hw desc sched life =
+  let cRow   = priceWeightLayout hw desc sched life WLayoutRowMajor
+      cTrans = priceWeightLayout hw desc sched life WLayoutTransposed
+      cBlk   = priceWeightLayout hw desc sched life (WLayoutBlockedN (max 64 sched.tileN))
+      pick : WeightLayoutChoice -> WeightLayoutChoice -> WeightLayoutChoice
+      pick best cand = if layoutChoiceBetter cand best then cand else best
+  in pick (pick cRow cTrans) cBlk
