@@ -272,14 +272,14 @@ substInPats fc n tm (p :: ps)
 
 getPat : {idx : Nat} ->
          (0 el : IsVar nm idx ps) -> NamedPats ps ns -> PatInfo nm ns
-getPat First (x :: xs) = x
-getPat (Later p) (x :: xs) = getPat p xs
+getPat {idx = Z} First (x :: xs) = x
+getPat {idx = S k} (Later p) (x :: xs) = getPat p xs
 
 dropPat : {idx : Nat} ->
           (0 el : IsVar nm idx ps) ->
           NamedPats ps ns -> NamedPats (dropIsVar ps el) ns
-dropPat First (x :: xs) = xs
-dropPat (Later p) (x :: xs) = x :: dropPat p xs
+dropPat {idx = Z} First (x :: xs) = xs
+dropPat {idx = S k} (Later p) (x :: xs) = x :: dropPat p xs
 
 HasNames (NamedPats todo vars) where
   full gam [] = pure []
@@ -346,13 +346,13 @@ moveColumn : {idx : Nat} -> (0 el : IsVar nm idx ps) -> ColumnTypes ps vars ->
 moveColumn el cols = typeAt el cols :: dropType el cols
   where
     typeAt : {idx' : Nat} -> (0 el' : IsVar nm idx' ps') -> ColumnTypes ps' vars -> ArgType vars
-    typeAt First (x :: xs) = x
-    typeAt (Later p) (x :: xs) = typeAt p xs
+    typeAt {idx' = Z} First (x :: xs) = x
+    typeAt {idx' = S k} (Later p) (x :: xs) = typeAt p xs
 
     dropType : {idx' : Nat} -> (0 el' : IsVar nm idx' ps') -> ColumnTypes ps' vars ->
                ColumnTypes (dropIsVar ps' el') vars
-    dropType First (x :: xs) = xs
-    dropType (Later p) (x :: xs) = x :: dropType p xs
+    dropType {idx' = Z} First (x :: xs) = xs
+    dropType {idx' = S k} (Later p) (x :: xs) = x :: dropType p xs
 
 data PatClause : (todo : List Name) -> Scoped where
      MkPatClause : List Name -> -- names matched so far (from original lhs)
@@ -1036,8 +1036,8 @@ moveFirst el nps = getPat el nps :: dropPat el nps
 
 shuffleVars : {idx : Nat} -> (0 el : IsVar nm idx todo) -> PatClause todo vars ->
               PatClause (nm :: dropIsVar todo el) vars
-shuffleVars First orig@(MkPatClause pvars lhs pid rhs) = orig -- no-op
-shuffleVars el (MkPatClause pvars lhs pid rhs)
+shuffleVars {idx = Z} First orig = orig
+shuffleVars {idx = S k} el (MkPatClause pvars lhs pid rhs)
     = MkPatClause pvars (moveFirst el lhs) pid rhs
 
 -- The columns `todo` taken apart, each part in order, into those the tree
