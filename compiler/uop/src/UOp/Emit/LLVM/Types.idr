@@ -620,17 +620,14 @@ buildFnSigsST uir lays opts = do
           callerIdx <- readSTRef idxRef
           writeSTRef idxRef (S callerIdx)
           let callerRet = fg.retTy
-          forEachST fg.nodes (\nd =>
-            whenST (nd.op == OpTailCall && hasNodeFlag nd.flags nfMustTail) $
-              case nd.arg of
-                ArgCall idx nm =>
-                  let mCallee = if nm /= "" then smLookup nm nameIdx else Just idx
-                  in whenJustST mCallee (\ci => do
-                       mCret <- readSTVec retByIdx ci
-                       whenST (mCret == Just callerRet) $ do
-                         setBitST tailBits callerIdx
-                         setBitST tailBits ci)
-                _ => pure ()))
+          forEachST fg.nodes (\nd => case nd.instr of
+            InstTailCall _ nm => whenST (hasNodeFlag nd.flags nfMustTail) $
+              whenJustST (smLookup nm nameIdx) (\ci => do
+                mCret <- readSTVec retByIdx ci
+                whenST (mCret == Just callerRet) $ do
+                  setBitST tailBits callerIdx
+                  setBitST tailBits ci)
+            _ => pure ()))
         sigMapRef <- newSTRef (the (StrMap FnEmitSig) smEmpty)
         writeSTRef idxRef 0
         forEachST uir.fns (\fg => do

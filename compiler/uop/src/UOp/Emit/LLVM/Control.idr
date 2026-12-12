@@ -354,16 +354,11 @@ wirePhiArgs ctx (pid :: ps) (v :: vs) predBB = do
 wirePhiArgs ctx _ _ _ = recordError ctx.mod "OpJump arg count mismatch"
 
 resolveCallee : ModCtx s -> ArgPayload -> ST s (Maybe FnEmitSig)
-resolveCallee mod (ArgCall idx nm) =
-  if nm /= ""
-    then case smLookup nm mod.fnSigByName of
-      Just sig => pure (Just sig)
-      Nothing  => do recordError mod ("call unknown callee '" ++ nm ++ "'"); pure Nothing
-    else do
-      mSig <- readSTVec mod.fnSigsByIdx idx
-      case mSig of
-        Just sig => pure (Just sig)
-        Nothing  => do recordError mod ("call unknown callee idx " ++ show idx); pure Nothing
+-- Linked calls use the verified name. A specialization ID need not equal
+-- the function's position after compaction and partitioning.
+resolveCallee mod (ArgCall _ nm) = case smLookup nm mod.fnSigByName of
+  Just sig => pure (Just sig)
+  Nothing  => do recordError mod ("call unknown callee '" ++ nm ++ "'"); pure Nothing
 resolveCallee mod _ = do recordError mod "call node missing ArgCall payload"; pure Nothing
 
 -- The shallow reset must immediately follow a successful uniqueness check.

@@ -183,15 +183,11 @@ collectExternalCallees : STArray s nFns Nat -> StrMap Nat -> STBitSet s -> Nat -
 collectExternalCallees fnOwner nameToIdx seen myShard entries = do
   clearAllST seen
   forEachST entries (\(_, fg) =>
-    forEachST fg.nodes (\nd =>
-      whenST (nd.op == OpCall || nd.op == OpTailCall) $
-        case nd.arg of
-          ArgCall cIdx cNm =>
-            let mTarget = if cNm /= "" then smLookup cNm nameToIdx else Just cIdx
-            in whenJustST mTarget (\tIdx => do
-                 mOwn <- readSTArrayNat fnOwner tIdx
-                 whenST (mOwn /= Just myShard) (setBitST seen tIdx))
-          _ => pure ()))
+    forEachST fg.nodes (\nd => case nd.arg of
+      ArgCall _ nm => whenJustST (smLookup nm nameToIdx) (\idx => do
+        owner <- readSTArrayNat fnOwner idx
+        whenST (owner /= Just myShard) (setBitST seen idx))
+      _ => pure ()))
   out <- newSTVec 16
   forEachBitST seen (\idx => do _ <- pushSTVec out idx; pure ())
   toListSTVec out
