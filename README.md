@@ -27,9 +27,7 @@ Idris 2 Source (.idr)
                          TRMC destination loops, headerless LIFO frame stacks
        Proof/            Mechanized soundness proofs (Memory, Layout, TensorCore, Algebra)
        Schedule/         Proof-carrying roofline tensor scheduler (CPU + GPU)
-  │
-  ▼  core/               Thin LLVM 24 / Metal / PTX emitter shell (~7.7k LOC C++23/26,
-                         migrating into pure Idris 2 UOp.Emit.* + LLVM O3/LTO + lld)
+       Emit/             Pure-Idris 2 LLVM 24, Apple Metal, NVIDIA PTX, and TPU emitters
   │
   ▼  runtime/ + lld      Freestanding snmalloc / GMP / simdutf / Ryu / fast_float
 Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels (Metal, PTX)
@@ -51,12 +49,10 @@ Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels
   pure-Idris middle-end (Perceus reference counting, FBIP in-place cell reuse,
   borrow inference, static promotion, TRMC destination loops, headerless LIFO
   frame stacks, flow-sensitive Miné DBM zones, and array fusion / Rangeify),
-  mechanized compiler proofs (`UOp.Proof.*`), and a proof-carrying roofline
-  tensor scheduler (`UOp.Schedule.*`).
-- **`core/`** — Thin C++23/26 emitter and driver shell (~7.7k LOC) lowering
-  verified `UOp` modules to LLVM 24 IR (`clang` O3 + LTO + `lld`), Apple Metal
-  3.2, and NVIDIA PTX (`sm_86`), currently migrating into pure Idris 2
-  `UOp.Emit.*`.
+  mechanized compiler proofs (`UOp.Proof.*`), a proof-carrying roofline
+  tensor scheduler (`UOp.Schedule.*`), and 100% pure-Idris 2 emitters
+  (`UOp.Emit.*`) targeting LLVM 24 (`clang` O3 + LTO + `lld`), Apple Metal,
+  NVIDIA PTX (`sm_86`), and TPU.
 - **`libs/`** — Two-host standard libraries (`idris-array`, `idris-linear`,
   `idris-hash`), including rank-2 region-scoped `Linear.ST` (`STRef`,
   `STArray`, `STVec`, `STTable`, `STBitSet`, zero-copy `Borrow`) compiling
@@ -142,9 +138,9 @@ Metal scheduler (`UOp.Schedule.*`):
 
 ## Targets
 
-All target microarchitecture profiles live once in `UOp.TargetProofs` and
-`core/Target/HwTarget.cpp`. Native binaries link only the OS C library
-(`libSystem` or `glibc`) dynamically and everything else statically.
+All target microarchitecture profiles live once in `UOp.TargetProofs`.
+Native binaries link only the OS C library (`libSystem` or `glibc`)
+dynamically and everything else statically.
 
 | Target | Triple | Backend | Highlights |
 | --- | --- | --- | --- |
@@ -163,10 +159,10 @@ Idris 2, GMP, `snmalloc`, `simdutf`, `fast_float`, Ryu) builds locally under
 ```sh
 make doctor      # Check host prerequisites and pinned toolchain state
 make bootstrap   # Build the pinned toolchain into .toolchain/
-make build       # Configure and build runtime/ and core/
-make uop-check   # Type-check, prove (UOp.Proof.*), and run the 160 UOp kernel checks
+make build       # Configure and build runtime/ and the pure-Idris LLVM 24 backend
+make uop-check   # Type-check, prove (UOp.Proof.*), and run the UOp kernel checks
 make front       # Build the Idris 2 -> UIR frontend executable
-make test        # Run UOp proofs, C++ core/GPU tests, and all checked Idris contract tests
+make test        # Run UOp proofs and all checked Idris contract tests
 ```
 
 ### Running Benchmarks
@@ -202,8 +198,7 @@ ratios relative to C, and compile times.
 | --- | --- |
 | `compiler/checker/` | QTT dependent type checker (linear-array parser, flat TTC, size-change termination) |
 | `compiler/front/` | Total monomorphizer and `TT -> UOp` lowering |
-| `compiler/uop/` | 45-op `UOp` IR, `%default total` middle-end passes, `UOp.Proof.*`, `UOp.Schedule.*` |
-| `core/` | Thin LLVM 24 / Metal / PTX emitter shell, verifier, target descriptors, CLI driver |
+| `compiler/uop/` | 45-op `UOp` IR, `%default total` middle-end passes, `UOp.Proof.*`, `UOp.Schedule.*`, `UOp.Emit.*` |
 | `libs/` | Two-host standard libraries (`idris-array` + `Linear.ST`, `idris-linear`, `idris-hash`) |
 | `runtime/` | Freestanding C++ runtime (`snmalloc`, GMP, `simdutf`, Ryu, `fast_float`, checked mode) |
 | `bench/` | 34 C `-O2` paired CPU benchmarks and `bench/ml/` GPU Metal benchmarks |

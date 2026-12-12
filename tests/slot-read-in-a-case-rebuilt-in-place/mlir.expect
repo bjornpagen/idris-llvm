@@ -1,6 +1,0 @@
-# The word read out of the last slot is the value the write puts back,
-# rebuilt with "!" after it. The read stands in a case whose other case
-# cannot happen and the write in the region that case jumps to; once that
-# region runs at the jump the two stand in one block, so the word moves
-# out of its slot into the rebuilding with the reference the slot held.
-graded: moves-out

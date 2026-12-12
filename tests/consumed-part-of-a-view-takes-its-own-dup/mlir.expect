@@ -1,4 +1,0 @@
-# insert rebuilds a path of a tree its box is read after: it keeps the
-# subtrees it does not walk into by copying each, so every call of it is
-# given the box's tree as a view.
-owned: parts-lent=@Main.grown

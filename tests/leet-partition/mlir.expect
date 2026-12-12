@@ -1,3 +1,0 @@
-# Partitioning a list (LeetCode 86): every cell goes to one of the two
-# parts, in place.
-owned: tests-nothing=@Main.part counts-nothing=@Main.part reuses-in-place=@Main.part

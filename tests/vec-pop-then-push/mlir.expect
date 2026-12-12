@@ -1,6 +1,0 @@
-# A pop reads the last slot and writes the fill over it. The read stands
-# in a case whose other case cannot happen, and the write in the region
-# that case jumps to; once that region runs at the jump the two stand in
-# one block, and the write gives back what the slot held: the element
-# popped, moved out of its slot with the reference the vector held.
-graded: moves-out

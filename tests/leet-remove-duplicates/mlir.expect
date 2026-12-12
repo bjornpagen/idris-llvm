@@ -1,3 +1,0 @@
-# Removing duplicates from a sorted list (LeetCode 83): kept cells are
-# reused, dropped ones freed, and no take tests a count.
-owned: tests-nothing=@Main.dedup reuses-in-place=@Main.dedup

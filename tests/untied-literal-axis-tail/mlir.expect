@@ -1,6 +1,0 @@
-# small and later stay functions, each on the other's cycle, and each ends
-# in a call of wide at the literal 3, whose result's second axis no
-# argument of the call states: the tie after the call names the first axis
-# alone, so no read of the result follows the call, and each call is a
-# tail call between functions.
-owned: tail-calls=@Main.small:@Main.wide tail-calls=@Main.later:@Main.wide

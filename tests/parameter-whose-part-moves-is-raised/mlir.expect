@@ -1,3 +1,0 @@
-# Every version of rounds counts nothing: the box's claim is raised, so
-# the items that die with it are freed by that claim, with no count read.
-owned: counts-nothing=@Main.rounds

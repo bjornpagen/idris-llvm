@@ -1,5 +1,0 @@
-# traverse_ folds the boxes into one IO action, each step a cell around
-# the action of the rest, the fold's self call modulo that context. The
-# rule admits it only on the rows the static phase leaves, so it is decided
-# there, before a cell is its allocation and its writes.
-first: contexts-decided

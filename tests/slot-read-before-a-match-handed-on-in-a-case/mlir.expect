@@ -1,8 +1,0 @@
-# The word read out of the first slot stands before the match on whether
-# the line is empty, and the write over its slot in one of the match's
-# cases. On that path what the write gives back is the word, which the
-# second slot is given, so it moves out of its slot with the reference the
-# slot held, and the read only borrows it until then. The two arrays of one
-# element type are the program's output's to tell apart: a write of one at
-# an index is no write of the other's slot there.
-graded: moves-out

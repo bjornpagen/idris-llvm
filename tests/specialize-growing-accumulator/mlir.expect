@@ -1,2 +1,0 @@
-# The accumulator is generalized: the copy of count calls only itself.
-owned: specialized-once=@Main.count

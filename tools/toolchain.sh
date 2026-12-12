@@ -22,74 +22,43 @@ snmalloc_prefix=$toolchain/snmalloc
 # The exported repository's root, which the runtime's IDRIS_LLVM_SNMALLOC names.
 snmalloc_source=$snmalloc_prefix/src
 simdutf_prefix=$toolchain/simdutf
-# The pinned Chez Scheme: Idris 2 runs on it, and so do the programs of
-# Idris's Chez backend, the tests' runner and bench/'s baseline.
+# The pinned Chez Scheme: Idris 2 runs on it, and so does bench/'s baseline.
 chez_prefix=$toolchain/chez
-chez_scheme=$chez_prefix/bin/scheme
 # Idris 2 and its libraries, built from third_party/Idris2 on that Chez.
 idris_prefix=$toolchain/idris2
 idris2=$idris_prefix/bin/idris2
 # That source with the Idris patches the toolchain carries applied
 # (upstream/*/idris.patch), as the bootstrap's idris step exported and
 # built it, kept beside what it built: the packages the frontend's prefix
-# is made from (compiler/CMakeLists.txt), so the prelude and base our
-# programs compile against are the ones the stock host runs.
+# is made from, so the prelude and base our programs compile against are
+# the ones the stock host runs.
 idris_export=$idris_prefix/src
-# The prefix the frontend runs with (`make prefix`, `make libs`): this
-# checkout's own, holding only what its frontend built, in the TTC format of
-# the type checker it links (compiler/checker): the packages the pinned
-# Idris source ships (prelude, base and the others) and those of libs/. No
-# checkout (a worktree too) compiles against another's.
+# The prefix the frontend runs with: this checkout's own, holding only
+# what its frontend built, in the TTC format of compiler/checker:
+# prelude, base, libs/, checker, and uop.
 checkout_prefix=$root/build/idris2
 # Where the pinned Idris installs the packages this checkout builds for it
-# (`make checker`): the checker, which it builds the frontend against. Its
-# format is the pinned Idris's, so it is never part of checkout_prefix, and
-# the pinned prefix is shared by every checkout.
+# (checker, uop, libs/).
 host_prefix=$root/build/idris2-host
-# The files the Idris side's build graph (compiler/CMakeLists.txt) leaves
-# in a prefix once a step is done, which it reads as that step's output and
-# tools/verify-pins.sh and tools/doctor.sh read as what is built: each
-# package installed into a prefix leaves <prefix>/<installed_stamp><package>
-# (the checker in host_prefix, the packages of libs/ in both); the pinned
-# Idris source's packages, which checkout_prefix is made from nothing with,
-# leave <checkout_prefix>/<prefix_stamp>.
+# Prefix stamps checked by tools/verify-pins.sh.
 installed_stamp=.installed-
 prefix_stamp=.built
-# The Idris side's build directory (CMakePresets.json's preset idris), and
-# what it builds outside it at fixed paths: the frontend Idris builds,
-# which `make build` links beside idris-llvm (idris_llvm_front);
-# knowngen, which `make check` runs; and specgen, which writes the
-# specification's outputs and which `make build` runs to compare them.
-idris_build=$root/build/idris
-idris_llvm_front_built=$root/compiler/front/build/exec/idris-llvm-front
 # The stage-2 LLVM: clang, lld, opt, llc, llvm-nm, FileCheck, not, count,
 # with the runtimes beside them, their configuration file and the CMake
 # toolchain file every preset reads. One prefix on every host (tools/bootstrap.sh).
 llvm_prefix=$toolchain/llvm
 llvm_bin=$llvm_prefix/bin
-# The configure preset `make build` uses (CMakePresets.json) and the
-# directory it builds into, build/<preset>.
+# The configure preset `make runtime` uses (CMakePresets.json) and its build dir.
 dev_preset=dev
 dev_prefix=$root/build/$dev_preset
-# The preset `make self` builds and runs the pipeline of (tools/self.sh):
-# the self compile is a production compile of the largest program the
-# compiler has, so its pipeline is the optimized build, while the tests run
-# the dev build, which is not optimized.
-self_preset=release
-self_prefix=$root/build/$self_preset
-# The C compiler that links programs (idris-llvm, whose build records it, the
-# benchmarks' C, the tests that link by hand): the stage-2 clang, whose
-# configuration file, read for the target its callers name, gives the
-# target's C library, the runtimes, lld and the kind of executable.
-pinned_cc=$llvm_bin/clang
 # The sysroot programs link against: GMP, beside the system's C library.
 sysroot=$toolchain/sysroot
 cmake=$toolchain/cmake/bin/cmake
 # Pure-Idris compiler executables: idris-llvm (LLVM 24 backend) and idris-llvm-front (frontend).
 idris_llvm=$root/compiler/uop/build/exec/idris-llvm
-idris_llvm_front=$idris_llvm_front_built
-self_idris_llvm=$root/compiler/uop/build/exec/idris-llvm
-self_idris_llvm_front=$idris_llvm_front_built
+idris_llvm_front=$root/compiler/front/build/exec/idris-llvm-front
+self_idris_llvm=$idris_llvm
+self_idris_llvm_front=$idris_llvm_front
 
 # stamp_field PREFIX KEY: a string of PREFIX/provenance.json, the stamp a
 # bootstrap writes once every step of it succeeded.

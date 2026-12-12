@@ -1,6 +1,0 @@
-# up takes a position below 100 and gives one: the function the lowering
-# made of it is told, of that parameter and of its result, the range the
-# type states, and of its count, a Nat whose type bounds nothing, no range.
-lowered: told-value=@Main.up:arg0:range=0..100
-lowered: told-value=@Main.up:result:range=0..100
-lowered: told-value=@Main.up:arg1:-range

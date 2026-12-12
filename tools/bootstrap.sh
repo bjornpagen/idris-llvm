@@ -17,7 +17,7 @@
 #   runtimes  compiler-rt's builtins and the C++ runtimes   -> .toolchain/runtimes,
 #             (libc++ and libc++abi; libunwind on Linux),      and beside stage 1
 #             built with stage 1 for the target
-#   stage2    LLVM, MLIR, clang, lld, clang-tidy and the    -> .toolchain/llvm
+#   stage2    LLVM, clang, lld, and the test tools,         -> .toolchain/llvm
 #             test tools, built with stage 1 against the
 #             runtimes, which it installs beside itself
 #   gmp       GMP (third_party/gmp), static, built with the -> .toolchain/sysroot
@@ -61,8 +61,8 @@
 # naming the patch that does not apply. A step's inputs are the patches to
 # the sources it reads (tools/patches.sh, step_source), which its stamp
 # records, so a changed or added patch rebuilds the steps that read what it
-# changes and everything built with them, a patch to MLIR alone stage 2
-# alone, and tools/verify-pins.sh refuses a tool built without one of its
+# changes and everything built with them,
+# and tools/verify-pins.sh refuses a tool built without one of its
 # own. Stage 1 builds from the patched tree too: it compiles stage 2's
 # LLVM, and what that code is compiled with is the patched driver's (stack
 # clash protection on Darwin among it).
@@ -74,8 +74,8 @@
 # (tools/host.sh: IDRIS_LLVM_NCPU, which the caller sets, else every
 # core), and one link at a time, as LLVM's build advises for its links. ccache, on PATH or MacPorts',
 # is the compiler launcher of every C and C++ compile, with
-# its cache in .toolchain/ccache, capped at 1T: room for many pins and
-# patch sets of LLVM, MLIR and clang.
+# its cache in .toolchain/ccache, capped at 1T: room for many revisions and
+# patch sets of LLVM and clang.
 #
 # The host provides: a C and C++ compiler (cc and c++), make, git, python3
 # (LLVM's configure), m4 (GMP), tar, coreutils (sha256sum, timeout, date),
@@ -991,7 +991,7 @@ llvm_without_host_libraries() {
 }
 
 # What llvm-config.h says to every includer, given to every LLVM this
-# script builds. Assertions on: LLVM and MLIR stop a misuse of their API at the call
+# script builds. Assertions on: LLVM stops a misuse of its API at the call
 # that makes it, in the one toolchain the tests run and the compiler ships
 # with, and stage 1's clang checks itself while it compiles the runtimes
 # and the LLVM our tools link. Statistics forced on, so that a statistic's

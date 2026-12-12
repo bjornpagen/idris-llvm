@@ -1,3 +1,0 @@
-# psay is called at a pack of 0 and one of 6 elements: one function,
-# the extent of its pack's array no key.
-higher: one-clone=@Main.psay

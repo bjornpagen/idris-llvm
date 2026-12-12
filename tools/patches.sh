@@ -13,7 +13,7 @@
 # upstream/<bug>/<project>.patch, where <project> names the pinned source it
 # applies to:
 #
-#   llvm    the llvm-project of toolchain.lock.json: LLVM, MLIR, clang, lld
+#   llvm    the llvm-project of toolchain.lock.json: LLVM, clang, lld
 #           and the runtimes (steps stage1, runtimes and stage2)
 #   chez    Chez Scheme at the lock's revision (step chez)
 #   idris   Idris 2 at third_party/Idris2's gitlink (step idris)
@@ -31,8 +31,8 @@
 #
 # Every patch of a project is applied to the one copy of its source the
 # steps build from, but a step's inputs are the patches to the sources it
-# reads: a patch to MLIR alone is stage 2's, never stage 1's, whose rebuild
-# would give every compile of stage 2 a new compiler.
+# reads (stage 1, runtimes, and stage 2 ignore unbuilt projects including
+# mlir/).
 
 : "${patch_dir:?tools/patches.sh is sourced with patch_dir set to the directory of the patches}"
 
@@ -52,7 +52,7 @@ llvm_unbuilt='bolt cross-project-tests flang flang-rt libclc libsycl lldb llvm-l
 # LLVM they link (llvm/, the top's cmake/, third-party/, libc/, libunwind's
 # headers for lld's Mach-O writer); the runtimes build compiler-rt's
 # builtins and the C++ runtimes with LLVM's CMake modules; stage 2 builds
-# LLVM, MLIR, clang, lld and clang-tools-extra. The runtimes and stage 2
+# LLVM, clang, and lld. The runtimes and stage 2
 # record the steps they build with too, so a patch to stage 1's sources
 # makes them stale through it.
 step_source() {

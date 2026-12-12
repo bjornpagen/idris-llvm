@@ -1,4 +1,0 @@
-# reverse rebuilds every cell it takes apart, and tests no count: the
-# in-place promise, read off the grades it is written as, holds wherever
-# reverse's code went once contified.
-owned: promise-kept

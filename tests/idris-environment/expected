@@ -1,3 +1,0 @@
-make env: exit 0
-IDRIS2_PREFIX=<root>/build/idris2
-IDRIS_LLVM_ROOT=<root>

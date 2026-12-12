@@ -1,2 +1,0 @@
-# bump rebuilds every cell the wrappers hand it in place, and tests no count.
-owned: tests-nothing=@Main.bump reuses-in-place=@Main.bump

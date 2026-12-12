@@ -1,5 +1,0 @@
-# Each access of a slot is related once to the access before it of the
-# same slot, where memory becomes explicit: no read stands right after a
-# write of its slot, no write right after an unread write, no read is used
-# after the write right after it, and the string is rebuilt in its place.
-graded: slots-forwarded moves-out

@@ -1,3 +1,0 @@
-# readArray's test of each index against the size proves the access
-# within the array, so no guard of its own is left.
-owned: no-guards=@Main.ends

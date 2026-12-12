@@ -1,3 +1,0 @@
-# The hot loop's lists live in its own lifetime: nothing in `loop` or
-# `walk` allocates on the heap once every lifetime is decided.
-owned: no-heap-allocation=@Main.loop

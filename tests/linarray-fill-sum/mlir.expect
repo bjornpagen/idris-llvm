@@ -1,8 +1,0 @@
-# The program works on the one array: once it is a buffer nothing copies
-# it, the vector moved along its thread through the fill and the sum, and
-# then frozen: the elements its size covers are a view of the same buffer,
-# and the frozen array is read where `!?` is applied, through no closure
-# that holds it. The positions are naturals compared with the size, a
-# natural the run gives, so they are bigs, counted and allocated as
-# naturals are.
-owned: in-place

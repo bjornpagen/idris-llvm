@@ -43,20 +43,11 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_CXX_CLANG_TIDY": "${sourceDir}/.toolchain/llvm/bin/clang-tidy;--warnings-as-errors=*"
       }
-    },
-    {
-      "name": "idris",
-      "displayName": "The Idris side: the prefixes, the frontend, the runner (compiler/CMakeLists.txt)",
-      "inherits": "ninja",
-      "cacheVariables": {
-        "IDRIS_LLVM_GRAPH": "idris"
-      }
     }
   ],
   "buildPresets": [
     { "name": "dev", "configurePreset": "dev" },
     { "name": "release", "configurePreset": "release" },
-    { "name": "lint", "configurePreset": "lint" },
-    { "name": "idris", "configurePreset": "idris" }
+    { "name": "lint", "configurePreset": "lint" }
   ]
 }

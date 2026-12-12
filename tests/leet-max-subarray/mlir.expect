@@ -1,3 +1,0 @@
-# The largest sum of a contiguous part (LeetCode 53): one pass that frees
-# each cell as it goes, with no count test.
-owned: tests-nothing=@Main.kadane

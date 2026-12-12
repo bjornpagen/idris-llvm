@@ -1,5 +1,0 @@
-# Every loop here carries the string it extends as a builder, started where
-# the line's own text is built when the loop's string is a piece of it, and
-# nothing is left that idr-writers' rule would write, before references are
-# counted.
-graded: text-written

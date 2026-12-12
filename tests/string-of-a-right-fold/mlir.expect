@@ -1,5 +1,0 @@
-# shownAll's text is written where it goes: its self call's string, the
-# last piece of each level's concatenation, is written by its writer into
-# the level's builder, so no sink of its code takes a call's string a
-# writer writes, before references are counted.
-graded: text-written=@Main.shownAll

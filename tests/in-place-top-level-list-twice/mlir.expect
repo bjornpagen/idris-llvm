@@ -1,2 +1,0 @@
-# Each reference to base is a fresh list, rebuilt in its own cells.
-owned: tests-nothing=@Main.bump

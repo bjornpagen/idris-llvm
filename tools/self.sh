@@ -8,7 +8,7 @@
 #     tools/self.sh [STAGE]
 #
 # A stage is two programs, run one after the other, each alone: the
-# frontend, which compiles compiler/src to a module, and then idris-llvm,
+# frontend, which compiles compiler/front/src to a module, and then idris-llvm,
 # which compiles that module to an executable, idris-llvm-front.
 # Each half has its own time, its own peak memory and its own limit, and
 # the module stays when the pipeline fails: idris-llvm never writes or
@@ -66,8 +66,7 @@ mkdir -p "$self"
 
 # half NAME LIMIT CMD...: CMD, half NAME of stage $n, under its own
 # timeout and peak_memory: stopped after LIMIT seconds and killed 10 s
-# later if it has not ended (the grace harness/testutils.sh gives every test
-# run). peak_memory runs inside the timeout, so that CMD itself is the
+# later if it has not ended. peak_memory runs inside the timeout, so that CMD itself is the
 # process it measures. Its output is $out/NAME-stdout and $out/NAME-stderr,
 # its peak memory $out/NAME-kib. It prints how it ended; one that failed
 # ends the run, with the last 30 lines of its stderr.
@@ -106,7 +105,7 @@ half() {
   fi
 }
 
-# stage N: the frontend on a fresh copy of compiler/src, its TTCs kept,
+# stage N: the frontend on a fresh copy of compiler/front/src, its TTCs kept,
 # then the pipeline on the module it wrote.
 stage() {
   n=$1

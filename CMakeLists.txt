@@ -23,15 +23,8 @@ endfunction()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 	"${CMAKE_SOURCE_DIR}/tools/toolchain.sh" "${CMAKE_SOURCE_DIR}/tools/host.sh")
 
-# The pins (tools/verify-pins.sh) are facts of a configure: each graph
-# checks the ones it is built with before it reads anything they made, and
-# fails configuring with the check's error. What a check reads is what
-# configures again: the lock, the stamps every bootstrap step writes, and
-# the patches each records (so a re-bootstrap, a bumped lock or a patch
-# added or changed checks again, and a build waits on its configure). The
-# Idris side checks the pinned Idris at its configure too, and again in
-# each step that runs it, as it runs, since what the Idris source's pin
-# reads is git's (compiler/CMakeLists.txt).
+# The toolchain checks (tools/verify-pins.sh) run at configure before
+# reading anything the toolchain built.
 function(idris_llvm_pins)
 	execute_process(COMMAND sh "${CMAKE_SOURCE_DIR}/tools/verify-pins.sh" ${ARGN}
 		RESULT_VARIABLE status ERROR_VARIABLE error)
@@ -48,36 +41,15 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 	"${CMAKE_SOURCE_DIR}/toolchain.lock.json" "${CMAKE_SOURCE_DIR}/tools/verify-pins.sh"
 	"${CMAKE_SOURCE_DIR}/tools/patches.sh" ${IDRIS_LLVM_PIN_INPUTS})
 
-# Two graphs build this repository, one for each set of outputs, so that
-# each output has the one graph that writes it. The Idris side's outputs
-# (the prefixes, the frontend, the runner: compiler/CMakeLists.txt) are the
-# same for every C++ build, so they are one graph of their own, the preset
-# idris (build/idris), which sets IDRIS_LLVM_GRAPH to idris; the C++ build
-# is one graph per preset (build/<preset>), from here on. Two graphs over
-# one output would each build it again, as neither has the other's record
-# of it.
-if(IDRIS_LLVM_GRAPH STREQUAL "idris")
-	project(idris_llvm_idris LANGUAGES NONE)
-	add_subdirectory(compiler)
-	return()
-endif()
 idris_llvm_pins(cmake ninja llvm sysroot)
 
 # ccache (on PATH, or MacPorts') launches every C and C++ compile, on the
 # cache tools/bootstrap.sh configures (.toolchain/ccache): a rebuild
 # recompiles only what changed, in every preset and every checkout, as in
-# the toolchain's builds. Each checkout
-# names its own root as ccache's base directory, so every path under it is
-# hashed relative to it and one checkout's compile is another's hit; the
-# cache's settings (tools/bootstrap.sh) hash no build directory, which is
-# right because no object holds it (-ffile-prefix-map, below), and
-# tests/ccache-shared checks the hit. CMake copies the launcher onto
-# each target created after it. The one precompiled header (the dialect's,
-# core/lib/IR) is cached as any compile is: the cache's settings
-# take a header's defines and time macros as they are, and the header holds
-# no timestamp (-fno-pch-timestamp, below), so the compile that makes it and
-# every compile that reads it hit. The launcher changes nothing a compile
-# produces.
+# the toolchain's builds. Each checkout names its own root as ccache's base
+# directory, so every path under it is hashed relative to it and one
+# checkout's compile is another's hit (tests/ccache-shared). The launcher
+# changes nothing a compile produces.
 find_program(IDRIS_LLVM_CCACHE ccache HINTS /opt/local/bin REQUIRED)
 set(IDRIS_LLVM_CCACHE_LAUNCHER "${CMAKE_COMMAND}" -E env
 	"CCACHE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/.toolchain/ccache"
@@ -148,8 +120,6 @@ endforeach()
 #                                       -fembed-bitcode)
 #   IDRIS_LLVM_EXECUTABLE_FLAGS         the link flags that make a program an
 #                                       executable of the target
-#   IDRIS_LLVM_PROGRAM_LINK_FLAGS       the link flags that drop and fold
-#                                       what no program needs twice
 #   IDRIS_LLVM_NO_UNWINDER              the link flags that leave out the
 #                                       unwinder, so that the runtime's link
 #                                       check fails on a reference to it
@@ -166,28 +136,9 @@ endforeach()
 #                                       for the target calls, the only calls
 #                                       a program's object may make that its
 #                                       source does not
-#   IDRIS_LLVM_RED_ZONE_BYTES           the bytes below the stack pointer a
-#                                       leaf may use without moving it,
-#                                       which code generation leaves out of
-#                                       the frame it reports
-#   IDRIS_LLVM_VECTOR_BITS              the width in bits of the program
-#                                       CPU's fixed vector registers, which
-#                                       a loop over an array's lanes fill
-#                                       (the schedule library's)
-#   IDRIS_LLVM_SYSTEM_OS                the operating system's name as
-#                                       Idris's base reads it
-#                                       (System.Info.os), which
-#                                       idr.platform.os folds to
-#   IDRIS_LLVM_TOOL_STACK_BYTES,        the tools' stack, signal stack and
-#   IDRIS_LLVM_TOOL_SIGNAL_BYTES,       the outside code's margin, each
-#   IDRIS_LLVM_OUTSIDE_STACK_BYTES      measured on the target (below)
-#   IDRIS_LLVM_TOOL_COMPILE_FLAGS       the hardening our tools are compiled
-#                                       with beyond the language profile's,
-#                                       that the target has live
-#   IDRIS_LLVM_TOOL_LINK_FLAGS          the link flags that make a tool an
-#                                       executable of the target, hardened
-#   IDRIS_LLVM_TOOL_RELEASE_LINK_FLAGS  the Release link's own flags, such
-#                                       as dropping unused sections
+#   IDRIS_LLVM_TOOL_STACK_BYTES,        stack margin cache variables passed by
+#   IDRIS_LLVM_TOOL_SIGNAL_BYTES,       Makefile; IDRIS_LLVM_OUTSIDE_STACK_BYTES
+#   IDRIS_LLVM_OUTSIDE_STACK_BYTES      is compiled into runtime/Start/Runner.cpp
 #
 # The page size, which the toolchain file names and no entry sets, is the
 # one number the runtime's startup check compares with the system's: 16384
@@ -203,49 +154,12 @@ endforeach()
 get_filename_component(IDRIS_LLVM_CLANG_BIN "${CMAKE_C_COMPILER}" DIRECTORY)
 get_filename_component(IDRIS_LLVM_TOOLCHAIN_ROOT "${IDRIS_LLVM_CLANG_BIN}/../.." ABSOLUTE)
 set(IDRIS_LLVM_GMP "${IDRIS_LLVM_TOOLCHAIN_ROOT}/sysroot/usr/lib/libgmp.a")
-# The tools' stacks are measured on each target, never chosen. A tool's
-# threads run on IDRIS_LLVM_TOOL_STACK_BYTES plus
-# IDRIS_LLVM_OUTSIDE_STACK_BYTES, and their signal stacks on
-# IDRIS_LLVM_TOOL_SIGNAL_BYTES plus the same margin: the runner adds the
-# margin to a tool's plan as it does to a program's, whose own stack the
-# compiler computes (runtime/Start/Runner.cpp). No target has measured them
-# yet, so each entry declares them with this: each a cache variable with no
-# default, and configuring refuses until all three are given. Once a
-# target's are measured, its entry sets each to its number in place of the
-# call, beside the build and the input it was measured on. What is
-# measured, on the target's own machine, with the release preset's tools:
-#   IDRIS_LLVM_TOOL_STACK_BYTES     the deepest byte written on any thread of
-#                                   idris-llvm, idris-llvm-opt and
-#                                   idris-llvm-reduce (the main thread and
-#                                   every pool worker), each stack painted
-#                                   before it runs, on the stage-1 module
-#                                   (tools/self.sh 1) and on
-#                                   tests/scale-nesting and
-#                                   tests/scale-nesting-source at their full
-#                                   depth; at most half of UINT_MAX, as LLVM
-#                                   sizes a thread's stack in an unsigned
-#   IDRIS_LLVM_TOOL_SIGNAL_BYTES    the deepest byte written on a painted
-#                                   signal stack, the main thread's and a
-#                                   worker's, while the runtime's fault
-#                                   handler and LLVM's crash report run on
-#                                   it: the same tools, each made to reach
-#                                   its stack's guard
-#   IDRIS_LLVM_OUTSIDE_STACK_BYTES  the deepest stack an entry of the C
-#                                   library, GMP or compiler-rt takes from
-#                                   its call, painted, over every such entry
-#                                   the runtime and the tools call, on the
-#                                   same runs and on the program suite
-#                                   (make test); the margin programs take
-#                                   too
-# The build that measures is configured with sizes it knows cover its runs;
-# those are the instrument's, and are never recorded. Until an entry holds
-# its numbers, every configure on the target is given provisional sizes; the
-# Makefile's opening comment says how each command takes them.
+# Stack margins are passed via Makefile's STACK_ARGS until measured per target.
 function(idris_llvm_unmeasured_stacks)
 	foreach(size IDRIS_LLVM_TOOL_STACK_BYTES IDRIS_LLVM_TOOL_SIGNAL_BYTES IDRIS_LLVM_OUTSIDE_STACK_BYTES)
-		set(${size} "" CACHE STRING "Bytes, measured on the target as CMakeLists.txt says above its target entries")
+		set(${size} "" CACHE STRING "Bytes, measured per target or passed via Makefile")
 		if(NOT "${${size}}" MATCHES "^[1-9][0-9]*$")
-			message(FATAL_ERROR "${size} is not measured for ${CMAKE_CXX_COMPILER_TARGET} with ${IDRIS_LLVM_PAGE_SIZE}-byte pages: measure it as CMakeLists.txt says above its target entries and record it in the entry, or give it provisionally as the Makefile's opening comment says (make help)")
+			message(FATAL_ERROR "${size} is not set for ${CMAKE_CXX_COMPILER_TARGET} with ${IDRIS_LLVM_PAGE_SIZE}-byte pages")
 		endif()
 	endforeach()
 endfunction()
@@ -260,21 +174,11 @@ if(CMAKE_CXX_COMPILER_TARGET MATCHES "-linux-gnu$")
 	set(IDRIS_LLVM_RUNTIME_SECTIONS -ffunction-sections -fdata-sections)
 	# A PIE against glibc, the driver's default.
 	set(IDRIS_LLVM_EXECUTABLE_FLAGS -fuse-ld=lld)
-	set(IDRIS_LLVM_PROGRAM_LINK_FLAGS -Wl,--gc-sections -Wl,--icf=all)
 	set(IDRIS_LLVM_NO_UNWINDER --unwindlib=none)
 	set(IDRIS_LLVM_SYMBOL_PREFIX "")
 	set(IDRIS_LLVM_CONSTRUCTOR_SECTIONS .init_array .fini_array .ctors .dtors .preinit_array)
 	set(IDRIS_LLVM_THREAD_LOCAL_SECTIONS .tdata .tbss)
 	set(IDRIS_LLVM_CODEGEN_LIBRARY_CALLS "")
-	# Linux is "unix" to base, as to Idris's Scheme backends.
-	set(IDRIS_LLVM_SYSTEM_OS unix)
-	# Our tools: glibc's fortified functions where they are compiled with
-	# the optimization those need (Release); bound at load, read-only after
-	# relocation, no executable stack. The Release link drops unused
-	# sections (lld's ELF spelling).
-	set(IDRIS_LLVM_TOOL_FORTIFY "$<$<CONFIG:Release>:-D_FORTIFY_SOURCE=3>")
-	set(IDRIS_LLVM_TOOL_LINK_FLAGS LINKER:-z,relro LINKER:-z,now LINKER:-z,noexecstack LINKER:-z,nodlopen)
-	set(IDRIS_LLVM_TOOL_RELEASE_LINK_FLAGS LINKER:--gc-sections)
 endif()
 if(CMAKE_CXX_COMPILER_TARGET MATCHES "^x86_64-[^-]+-linux-gnu$" AND IDRIS_LLVM_PAGE_SIZE EQUAL 4096)
 	# x86-64-v3 (AVX2, BMI2, FMA) runs on every x86-64 CPU since Haswell
@@ -286,110 +190,49 @@ if(CMAKE_CXX_COMPILER_TARGET MATCHES "^x86_64-[^-]+-linux-gnu$" AND IDRIS_LLVM_P
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_x86_64.h)
 	# Haswell's kernels use AVX2 and BMI2, which x86-64-v3 has.
 	set(IDRIS_LLVM_RUNTIME_SIMDUTF haswell)
-	# The System V ABI keeps the 128 bytes below the stack pointer for a
-	# leaf, and LLVM's code uses them.
-	set(IDRIS_LLVM_RED_ZONE_BYTES 128)
-	# x86-64-v3's AVX2 registers.
-	set(IDRIS_LLVM_VECTOR_BITS 256)
 	idris_llvm_unmeasured_stacks()
-	# Our tools: PIE code with CET.
-	set(IDRIS_LLVM_TOOL_COMPILE_FLAGS -fPIE -fcf-protection=full ${IDRIS_LLVM_TOOL_FORTIFY})
 elseif(CMAKE_CXX_COMPILER_TARGET MATCHES "^aarch64-[^-]+-linux-gnu$" AND IDRIS_LLVM_PAGE_SIZE EQUAL 4096)
-	# arm64 Linux on the kernel's default 4 KiB pages: every 64-bit
-	# Raspberry Pi before the 5 (Zero 2 W, 3, 4), Graviton, Ampere,
-	# Snapdragon X, Linux in a VM on a Mac. generic is armv8-a, which the
-	# Pis' Cortex-A53 and A72 are, and a program compiled for a later CPU
-	# names what an older one lacks.
+	# arm64 Linux on the kernel's default 4 KiB pages.
 	set(IDRIS_LLVM_PROGRAM_CPU -mcpu=generic)
 	set(IDRIS_LLVM_BASELINE_CPU -march=armv8-a)
 	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Linux.cpp)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_aarch64.h)
 	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
-	# The procedure call standard keeps nothing below the stack pointer, and
-	# LLVM's code uses nothing there.
-	set(IDRIS_LLVM_RED_ZONE_BYTES 0)
-	# NEON's registers, which armv8-a has.
-	set(IDRIS_LLVM_VECTOR_BITS 128)
 	idris_llvm_unmeasured_stacks()
-	# Our tools: PIE code with branch protection (PAC and BTI, live on Linux
-	# where the CPU has them and NOPs where it does not).
-	set(IDRIS_LLVM_TOOL_COMPILE_FLAGS -fPIE -mbranch-protection=standard ${IDRIS_LLVM_TOOL_FORTIFY})
 elseif(CMAKE_CXX_COMPILER_TARGET MATCHES "^aarch64-[^-]+-linux-gnu$" AND IDRIS_LLVM_PAGE_SIZE EQUAL 16384)
-	# arm64 Linux on 16 KiB pages: the Raspberry Pi 5 family under Raspberry
-	# Pi OS, and Apple Silicon under Linux. cortex-a76 is the Pi 5's core
-	# (ARMv8.2-A with crypto, dot product, RCpc, fp16 and SSBS), whose
-	# features every Apple CPU has, so it is the baseline too, as apple-m1
-	# is on Darwin.
+	# arm64 Linux on 16 KiB pages (Pi 5 / Apple Silicon under Linux).
 	set(IDRIS_LLVM_PROGRAM_CPU -mcpu=cortex-a76)
 	set(IDRIS_LLVM_BASELINE_CPU -mcpu=cortex-a76)
 	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Linux.cpp)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_aarch64.h)
 	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
-	# The procedure call standard keeps nothing below the stack pointer, and
-	# LLVM's code uses nothing there.
-	set(IDRIS_LLVM_RED_ZONE_BYTES 0)
-	# NEON's registers, which armv8-a has.
-	set(IDRIS_LLVM_VECTOR_BITS 128)
 	idris_llvm_unmeasured_stacks()
-	set(IDRIS_LLVM_TOOL_COMPILE_FLAGS -fPIE -mbranch-protection=standard ${IDRIS_LLVM_TOOL_FORTIFY})
 elseif(CMAKE_CXX_COMPILER_TARGET MATCHES "^arm64-apple-macosx" AND IDRIS_LLVM_PAGE_SIZE EQUAL 16384)
-	# Apple Silicon: apple-m1 is the baseline every Apple CPU since the M1
-	# has, less SSBS: a macOS guest of Apple's virtualization (an M2 Max
-	# reports hw.optional.arm.FEAT_SSBS 0 to its guest) is a machine of this
-	# target without it, and nothing our code or LLVM's code generation does
-	# needs it. A program compiled for a later CPU names what an older lacks.
-	# Function multiversioning tests the features at a program's entry, and
-	# compiler-rt reads them from sysctl only when the test asks.
+	# Apple Silicon: apple-m1 less SSBS (for macOS virtualization guests).
 	set(IDRIS_LLVM_PROGRAM_CPU -mcpu=apple-m1+nossbs)
 	set(IDRIS_LLVM_BASELINE_CPU -mcpu=apple-m1+nossbs)
 	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Darwin.cpp)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_aarch64.h)
 	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
-	# snmalloc chooses its Apple platform itself (mach_vm, arc4random); the
-	# Linux headers its defines name do not exist here.
+	# snmalloc chooses its Apple platform itself (mach_vm, arc4random).
 	set(IDRIS_LLVM_RUNTIME_OS Platform/Darwin/Host.cpp)
-	# Mach-O: each member carries its bitcode embedded (IRObjectFile reads
-	# it). -fembed-bitcode rejects -ffunction-sections/-fdata-sections, and
-	# Apple's default subsections_via_symbols already gives -dead_strip its
-	# granularity, so the runtime's sections are left to the object format.
+	# Mach-O: embedded bitcode; subsections_via_symbols handles -dead_strip.
 	set(IDRIS_LLVM_RUNTIME_BITCODE_FLAGS -fembed-bitcode=all)
 	set(IDRIS_LLVM_RUNTIME_SECTIONS "")
 	# A dynamic PIE against libSystem, linked by the pinned ld64.lld.
 	set(IDRIS_LLVM_EXECUTABLE_FLAGS -fuse-ld=lld)
-	set(IDRIS_LLVM_PROGRAM_LINK_FLAGS -Wl,-dead_strip -Wl,--icf=all)
 	# libSystem is the unwinder; there is no separate one to leave out.
 	set(IDRIS_LLVM_NO_UNWINDER "")
 	set(IDRIS_LLVM_SYMBOL_PREFIX "_")
 	set(IDRIS_LLVM_CONSTRUCTOR_SECTIONS __mod_init_func __mod_term_func __init_offsets)
 	set(IDRIS_LLVM_THREAD_LOCAL_SECTIONS __thread_vars __thread_data __thread_bss)
 	set(IDRIS_LLVM_CODEGEN_LIBRARY_CALLS bzero memset_pattern16 __sincos_stret __sincosf_stret __exp10 __exp10f)
-	# Apple's ABI keeps the 128 bytes below the stack pointer for a leaf,
-	# though LLVM's code for arm64 uses none of them: the bound takes what
-	# the ABI allows.
-	set(IDRIS_LLVM_RED_ZONE_BYTES 128)
-	# NEON's registers, which armv8-a has.
-	set(IDRIS_LLVM_VECTOR_BITS 128)
-	# macOS is "darwin" to base, as to Idris's Scheme backends.
-	set(IDRIS_LLVM_SYSTEM_OS darwin)
 	idris_llvm_unmeasured_stacks()
-	# Our tools: Darwin's PIE executables need nothing beyond the profile.
-	# Branch protection executes as NOP in a plain arm64 Darwin process.
-	set(IDRIS_LLVM_TOOL_COMPILE_FLAGS "")
-	set(IDRIS_LLVM_TOOL_LINK_FLAGS "")
-	set(IDRIS_LLVM_TOOL_RELEASE_LINK_FLAGS "")
 else()
 	message(FATAL_ERROR "no target entry for ${CMAKE_CXX_COMPILER_TARGET} with ${IDRIS_LLVM_PAGE_SIZE}-byte pages: give it each fact the comment above the entries lists, in CMakeLists.txt")
 endif()
 # Each CPU as the code generator reads it, an LLVM CPU name and features,
-# derived once, here, from the entry's flags by the C compiler that compiles
-# the runtime with them: what it writes on a function it compiles with
-# them, with nothing of its own, is what every runtime function it compiles
-# has (idris-llvm parses that of each). This is the target's one
-# description of a CPU: idris-llvm compiles programs for the program's,
-# whose features are its flags' and then the baseline's (which every
-# machine has, and the runtime's code may use), so that no program CPU
-# lacks what the runtime was compiled to use; and the runtime's functions
-# take the program's (core/lib/Driver/ReadRuntime.cpp).
+# derived once from the entry's flags by the pinned C++ compiler.
 file(WRITE "${CMAKE_BINARY_DIR}/cpu-probe.cpp" "void idris_llvm_cpu_probe() {}\n")
 function(idris_llvm_cpu out)
 	execute_process(
@@ -457,48 +300,10 @@ target_compile_options(idris_llvm_warnings INTERFACE
 	-Wimplicit-fallthrough
 )
 
-# Stack probes, for the tools' profile below and the runtime's
-# (runtime/CMakeLists.txt): every frame is probed a page at a time on every
-# target, so no frame steps over the one-page guard below its stack
-# (idr/Driver/Tool.h); the pinned clang probes on Darwin as on Linux.
+# Stack probes for the runtime (runtime/CMakeLists.txt): every frame is
+# probed a page at a time so no frame steps over the one-page guard below
+# its stack; the pinned clang probes on Darwin as on Linux.
 set(IDRIS_LLVM_STACK_PROBES -fstack-clash-protection)
-
-# The language profile of our tools. No FP contraction anywhere, and stack
-# probes (above). LTO of our code is one knob, IDRIS_LLVM_LTO (OFF, Thin
-# or Full), in every configuration, and OFF by default. Our code links
-# statically with LLVM's libraries as stage 2 built them.
-set(IDRIS_LLVM_LTO OFF CACHE STRING "LTO of our code: OFF, Thin or Full")
-set_property(CACHE IDRIS_LLVM_LTO PROPERTY STRINGS OFF Thin Full)
-if(IDRIS_LLVM_LTO STREQUAL "Thin")
-	set(IDRIS_LLVM_LTO_FLAGS -flto=thin)
-elseif(IDRIS_LLVM_LTO STREQUAL "Full")
-	set(IDRIS_LLVM_LTO_FLAGS -flto=full)
-elseif(IDRIS_LLVM_LTO STREQUAL "OFF")
-	set(IDRIS_LLVM_LTO_FLAGS)
-else()
-	message(FATAL_ERROR "IDRIS_LLVM_LTO is ${IDRIS_LLVM_LTO}; it is OFF, Thin or Full")
-endif()
-
-add_library(idris_llvm_language_profile INTERFACE)
-target_link_libraries(idris_llvm_language_profile INTERFACE idris_llvm_warnings)
-
-target_compile_options(idris_llvm_language_profile INTERFACE
-	-UNDEBUG
-	-ffp-contract=off
-	${IDRIS_LLVM_STACK_PROBES}
-	"$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>"
-	"$<$<CONFIG:Release>:-ffunction-sections;-fdata-sections>"
-	${IDRIS_LLVM_LTO_FLAGS}
-)
-target_link_options(idris_llvm_language_profile INTERFACE ${IDRIS_LLVM_LTO_FLAGS})
-
-# The target's own flags for our tools, from its entry above. FORTIFY is
-# the Linux entries': it is inert in Apple's SDK for C++.
-target_compile_options(idris_llvm_language_profile INTERFACE ${IDRIS_LLVM_TOOL_COMPILE_FLAGS})
-target_link_options(idris_llvm_language_profile INTERFACE
-	${IDRIS_LLVM_TOOL_LINK_FLAGS}
-	"$<$<CONFIG:Release>:${IDRIS_LLVM_TOOL_RELEASE_LINK_FLAGS}>"
-)
 
 # The freestanding runtime (the only C++ in the repository; the compiler
 # frontend, middle-end, and LLVM/Metal/PTX/TPU emitters are 100% pure Idris 2).

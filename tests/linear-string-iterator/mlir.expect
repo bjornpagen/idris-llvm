@@ -1,3 +1,0 @@
-# A loop over uncons keeps the iterator, a byte offset, and each step's
-# result off the heap.
-owned: no-heap-allocation=@Main.codeSum
