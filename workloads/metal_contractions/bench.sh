@@ -291,7 +291,7 @@ run_current_gpu() {
   echo ""
   echo "[$1/7] Running Metal 3.2 production harness on current..."
   rm -f "$BUILD_DIR/res_sustained_14.tsv"
-  "$BUILD_DIR/runner" "$BUILD_DIR/current/manifest.tsv" current \
+  "$BUILD_DIR/runner" "$BUILD_DIR/current/manifest.tsv" current --strict \
     --warmups "$WARMUPS" --runs "$RUNS" \
     --tsv-out "$BUILD_DIR/res_current.tsv" \
     --sustained-14 "$BUILD_DIR/res_sustained_14.tsv"
