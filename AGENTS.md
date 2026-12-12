@@ -47,13 +47,15 @@ code is the way it is; they cite no documents and no rule numbers.
 
 ## Targets, toolchain and linking
 
-- **Four first-class CPU targets + two GPU targets:** arm64 macOS
-  (`aarch64-apple-darwin`, 16 KiB pages, PIE on `libSystem`), arm64 Linux with
-  16 KiB pages, arm64 Linux with 4 KiB pages, and x86_64 Linux with 4 KiB pages
-  (`zen3` AVX2, each PIE on `glibc`), plus Apple Metal (`metal-m6`) and NVIDIA
-  PTX (`sm_86`). Target profiles live once in `UOp.TargetProofs` and
-  `core/Target/HwTarget.cpp`; `tools/bootstrap.sh` builds the toolchain on any
-  host target.
+- **All CPU targets use 64-bit pointers and machine words.** WebAssembly is
+  a first-class CPU target with one profile, `wasm64-unknown-unknown` with
+  Memory64 and mandatory `simd128`. Preserve the declared widths of scalar
+  values, tags and wire fields independently of the machine word.
+- Native CPU profiles include arm64 macOS (16 KiB pages, PIE on `libSystem`),
+  arm64 Linux (16 KiB or 4 KiB pages) and x86_64 Linux (4 KiB pages, AVX2).
+  Linux programs use PIE on `glibc`. Keep the platform facts in
+  `UOp.TargetProofs`. The GPU backends target Apple Metal and NVIDIA PTX.
+  `tools/bootstrap.sh` builds the toolchain on supported native hosts.
 - Nothing assumes x86, arm64, Linux, ELF, glibc or a page size outside the
   target's entry in `CMakeLists.txt`, `HwTarget`, and `tools/bootstrap.sh`.
   Intrinsics go through LLVM; no inline asm, no cpuid outside the target's

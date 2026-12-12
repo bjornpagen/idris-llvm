@@ -33,7 +33,7 @@ pub use scope::{Chunk, Pool};
 const LIMIT: u32 = 64;
 const CAP: usize = 256;
 const DEFAULT_SCRATCH: usize = 64 * 1024;
-const _: () = assert!(CAP.is_power_of_two() && size_of::<Message>() == 32);
+const _: () = assert!(usize::BITS == 64 && CAP.is_power_of_two() && size_of::<Message>() == 32);
 
 #[repr(align(128))]
 struct Line<T>(T);
@@ -678,10 +678,9 @@ impl Runtime {
         }
         // Reject an unsatisfied explicit stack contract before releasing any worker.
         if let Some(stack_bytes) = self.hooks.stack_bytes {
-            let requested = unsafe { stack_bytes() };
+            let requested = unsafe { stack_bytes() } as usize;
             if requested != 0 {
-                let min = libc::PTHREAD_STACK_MIN;
-                let size = usize::try_from(requested).ok().and_then(|n| align_up(n.max(min), page));
+                let size = align_up(requested.max(libc::PTHREAD_STACK_MIN), page);
                 if !size.is_some_and(|n| unsafe { libc::pthread_attr_setstacksize(attr, n) == 0 }) {
                     unsafe {
                         libc::pthread_attr_destroy(attr);
