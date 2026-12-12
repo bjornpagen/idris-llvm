@@ -39,7 +39,10 @@ struct WorkerSlot {
 
 struct Pool {
   pthread_mutex_t mu;
-  pthread_cond_t work_cv, done_cv;
+  // Separate condition variables per wait predicate (`remaining_helpers == 0` vs
+  // `state == PoolState::Idle`) so `par_for` and `shutdown` can never steal each
+  // other's wakeups.
+  pthread_cond_t work_cv, job_done_cv, idle_cv;
   uint64_t generation;
   Job *current_job;
   uint32_t spawned, active_extra, remaining_helpers;
@@ -49,7 +52,8 @@ struct Pool {
 
 // Constant-initialized static storage (no __mod_init_func / .init_array entry).
 Pool g_pool = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER,
-               PTHREAD_COND_INITIALIZER,  0, nullptr, 0, 0, 0,
+               PTHREAD_COND_INITIALIZER,  PTHREAD_COND_INITIALIZER,
+               0, nullptr, 0, 0, 0,
                PoolState::Idle,           {}};
 
 uint32_t clampThreads(uint64_t raw) noexcept {
@@ -89,7 +93,7 @@ void *workerMain(void *arg) noexcept {
       drain(*job);
       pthread_mutex_lock(&g_pool.mu);
       assert(g_pool.remaining_helpers > 0);
-      if (--g_pool.remaining_helpers == 0) pthread_cond_signal(&g_pool.done_cv);
+      if (--g_pool.remaining_helpers == 0) pthread_cond_signal(&g_pool.job_done_cv);
     } else {
       pthread_mutex_lock(&g_pool.mu);
     }
@@ -151,18 +155,18 @@ void idris_rt_par_for(uint64_t count, uint32_t max_threads,
   drain(job);
 
   pthread_mutex_lock(&g_pool.mu);
-  while (g_pool.remaining_helpers > 0) pthread_cond_wait(&g_pool.done_cv, &g_pool.mu);
+  while (g_pool.remaining_helpers > 0) pthread_cond_wait(&g_pool.job_done_cv, &g_pool.mu);
   g_pool.current_job = nullptr;
   g_pool.active_extra = 0;
   g_pool.state = PoolState::Idle;
-  pthread_cond_broadcast(&g_pool.done_cv);
+  pthread_cond_broadcast(&g_pool.idle_cv);
   pthread_mutex_unlock(&g_pool.mu);
 }
 
 void idris_rt_par_shutdown(void) {
   pthread_t to_join[kMaxHelpers];
   pthread_mutex_lock(&g_pool.mu);
-  while (g_pool.state != PoolState::Idle) pthread_cond_wait(&g_pool.done_cv, &g_pool.mu);
+  while (g_pool.state != PoolState::Idle) pthread_cond_wait(&g_pool.idle_cv, &g_pool.mu);
   const uint32_t count = g_pool.spawned;
   if (count == 0) { pthread_mutex_unlock(&g_pool.mu); return; }
   for (uint32_t i = 0; i < count; ++i) to_join[i] = g_pool.slots[i].thread;
@@ -176,7 +180,7 @@ void idris_rt_par_shutdown(void) {
 
   pthread_mutex_lock(&g_pool.mu);
   g_pool.state = PoolState::Idle;
-  pthread_cond_broadcast(&g_pool.done_cv);
+  pthread_cond_broadcast(&g_pool.idle_cv);
   pthread_mutex_unlock(&g_pool.mu);
 }
 

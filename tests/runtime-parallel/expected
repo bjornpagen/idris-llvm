@@ -1,0 +1,18 @@
+parallel-gmp-stress: ok
+nested-par-for: ok
+concurrent-callers: ok
+shutdown-respawn-cycles: ok
+concurrent-par-for-shutdown: ok
+parallel-pinned: exit 0
+parallel-gmp-stress: ok
+nested-par-for: ok
+concurrent-callers: ok
+shutdown-respawn-cycles: ok
+concurrent-par-for-shutdown: ok
+parallel-asan-ubsan: exit 0
+parallel-gmp-stress: ok
+nested-par-for: ok
+concurrent-callers: ok
+shutdown-respawn-cycles: ok
+concurrent-par-for-shutdown: ok
+parallel-tsan: exit 0
