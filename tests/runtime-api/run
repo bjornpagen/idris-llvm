@@ -15,6 +15,7 @@
 # (null, the standard streams, a file open and closed, a directory), its
 # result and the errno it leaves (handles.c).
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+. "$root/tools/prop/prop.sh"
 # Each program, of the checked runtime (checked.h), is linked with the
 # count of the cells it holds (tools/prop/held.cpp).
 build_program "$here/rc.c" "$work/rc" "$root/tools/prop/held.cpp" || exit 0

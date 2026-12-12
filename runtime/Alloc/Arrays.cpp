@@ -45,15 +45,18 @@ struct Walk {
 void copyRow(const Walk &walk, char *to, const char *from) {
   size_t last = walk.rank - 1;
   int64_t size = walk.sizes[last];
+  if (size <= 0)
+    return;
   ptrdiff_t bytes = walk.bytes;
   ptrdiff_t fromStep = static_cast<ptrdiff_t>(walk.fromStrides[last]) * bytes;
   ptrdiff_t toStep = static_cast<ptrdiff_t>(walk.toStrides[last]) * bytes;
   if (fromStep == bytes && toStep == bytes) {
-    memmove(to, from, static_cast<size_t>(size * bytes));
+    memmove(to, from, static_cast<size_t>(size) * static_cast<size_t>(bytes));
     return;
   }
-  for (int64_t i = 0; i < size; ++i, to += toStep, from += fromStep)
-    memmove(to, from, static_cast<size_t>(bytes));
+  for (int64_t i = 0; i < size; ++i)
+    memmove(to + static_cast<ptrdiff_t>(i) * toStep,
+            from + static_cast<ptrdiff_t>(i) * fromStep, static_cast<size_t>(bytes));
 }
 
 // Copies every row, in row-major order: row r's place in each outer

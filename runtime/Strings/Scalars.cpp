@@ -74,6 +74,8 @@ uint64_t boundary(const idris_rt_str *s, int64_t offset) {
 // The scalars [from, to) of s, as a new string, or the empty one. The walk
 // to its end starts where the walk to its start stopped.
 const idris_rt_str *slice(const idris_rt_str *s, uint64_t from, uint64_t to) {
+  if (from == to)
+    return &rt::strings::emptyString;
   uint64_t begin = advance(s, 0, from);
   uint64_t end = to == s->scalars ? s->bytes : advance(s, begin, to - from);
   idris_rt_str *result = rt::strings::newString(end - begin, to - from);
@@ -204,6 +206,8 @@ extern "C" [[gnu::always_inline]] int64_t idris_rt_str_scalar_bytes(int32_t c) {
 extern "C" const idris_rt_str *idris_rt_str_drop_bytes(const idris_rt_str *s, int64_t offset) {
   uint64_t at = boundary(s, offset);
   uint64_t n = s->bytes - at;
+  if (n == 0)
+    return &rt::strings::emptyString;
   const char *bytes = idris_rt_str_bytes(s);
   idris_rt_str *result = rt::strings::newString(
       n, rt::strings::isAscii(s) ? n : s->scalars - idris_rt_utf8_count(bytes, at));

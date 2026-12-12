@@ -12,8 +12,9 @@
 # idris_rt.h defines it ends as a program that returned. Each mode of
 # checked.c makes one misuse, or none (held).
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+. "$root/tools/prop/prop.sh"
 build_program "$here/checked.c" "$work/checked" || exit 0
-for mode in held twice holder leak claimed claimed-token single static; do
+for mode in held twice holder leak claimed claimed-token claimed-maybe single static static-token; do
   bounded "$work/checked" "$mode" > "$work/mode.out" 2> "$work/mode.err"
   say "checked $mode: exit $?"
   sed 's/^/  stdout | /' "$work/mode.out"

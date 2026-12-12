@@ -75,6 +75,8 @@ size_t maximalSubpart(const char *p, size_t n) {
 // than its string, which freeing never reads. Well-formed input, nearly
 // every input, is the first run whole and fills its cell exactly.
 extern "C" const idris_rt_str *idris_rt_str_from_bytes(const char *p, size_t n) {
+  if (n == 0)
+    return &rt::strings::emptyString;
   using rt::strings::utf8;
   simdutf::utf8_result first = utf8.validate_utf8_with_counts(p, n);
   if (first.error == simdutf::SUCCESS) {

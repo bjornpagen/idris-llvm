@@ -32,21 +32,10 @@ namespace rt::rc {
     rt::end::end(rt::end::CountOfDeadCell{});
 }
 
-// A cell freed by a claim: the compiler emitted its free where its type
-// promised the only reference, a count of 1, so any other count means a
-// reference to the cell outlives it. Static data (0) is never freed, and is
-// not in question. The checked runtime ends the program at the violating
-// release, which the cells' memory, kept and marked, cannot show by a later
-// count operation alone: a load or a store through the second reference
-// counts nothing.
-[[gnu::noinline]] void checkClaimed(const idris_rt_header *cell) {
-  if (cell->count != 1 && cell->count != 0) [[unlikely]]
-    rt::end::end(rt::end::ClaimedCellReferenced{});
-}
-
-// A dying cell's count is the 1 its death left, by its last reference or
-// by a claim; static data, which no count frees and which may be
-// read-only, is reported here before a link is written into it.
+// A cell freed by a claim or pushed onto a dying list: the compiler emitted
+// its release where its type promised the only reference (count 1), so any
+// other count — shared (> 1) or static (0, which may be read-only and is
+// never heap-freed) — is an internal error caught before any write or free.
 [[gnu::noinline]] void checkDying(const idris_rt_header *cell) {
   if (cell->count != 1) [[unlikely]]
     rt::end::end(rt::end::ClaimedCellReferenced{});
@@ -56,7 +45,7 @@ namespace rt::rc {
 // it is built for programs, the test in the checked one.
 inline void claimed(const idris_rt_header *cell) {
   if constexpr (rt::alloc::checked)
-    checkClaimed(cell);
+    checkDying(cell);
 }
 
 } // namespace rt::rc
@@ -133,6 +122,7 @@ extern "C" [[gnu::noinline]] void idris_rt_free_maybe_token(idris_rt_header *cel
   if (cell == nullptr)
     return;
   rt::rc::touch(cell);
+  rt::rc::claimed(cell);
   rt::alloc::freeCell(cell);
 }
 

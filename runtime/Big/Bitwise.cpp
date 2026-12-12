@@ -92,6 +92,7 @@ idris_rt_big down(idris_rt_big a, uint64_t k) {
   const mp_limb_t *xp = x.limbs();
   mp_size_t w = static_cast<mp_size_t>(whole);
   mp_size_t rn = un - w;
+  reach(static_cast<size_t>(rn) + 1);
   if (rn == 1) {
     mp_limb_t val = bits == 0 ? xp[w] : (xp[w] >> bits);
     mp_limb_t out = bits == 0 ? 0 : (xp[w] & ((mp_limb_t{1} << bits) - 1));

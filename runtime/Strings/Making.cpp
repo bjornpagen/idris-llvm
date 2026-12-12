@@ -24,8 +24,11 @@ idris_rt_str *newString(uint64_t bytes, uint64_t scalars) {
 }
 
 // One pass over the bytes: their scalar count, which says whether they are
-// ASCII too.
+// ASCII too. Guard empty slices up front so a null pointer with length 0
+// never reaches simdutf or memcpy.
 const idris_rt_str *stringOf(const char *p, size_t n) {
+  if (n == 0)
+    return &emptyString;
   idris_rt_str *s = newString(n, utf8.count_utf8(p, n));
   memcpy(mutableBytes(s), p, n);
   return s;

@@ -12,11 +12,15 @@
 #include "prop.h"
 #include "runtime.h"
 
+#include <float.h>
 #include <gmp.h>
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 namespace {
 
@@ -112,6 +116,16 @@ constexpr prop::Mutant shlKeepsWord{"keeps a left shift's low 64 bits"};
 constexpr prop::Mutant overflowAtTop{"tests a small add's overflow past 2^62 and not at it, so 2^62 wraps to -2^62"};
 constexpr prop::Mutant smallShlKeepsWord{"shifts a small value left as a 64-bit word does"};
 constexpr prop::Mutant leaksResult{"leaks every large result's cell"};
+constexpr prop::Mutant topQuotientDropsEuclidAdjust{
+    "drops the +1 Euclidean adjustment when tryTopQuotient hits a negative dividend with R > 0"};
+constexpr prop::Mutant topQuotientWrongExact{
+    "adds +1 on a negative dividend when qLo + 1 == qHi even though R == 0"};
+constexpr prop::Mutant scratchHeapSpillCorruptsMod{
+    "corrupts negative Euclidean mod when Scratch spills past 64 limbs and mpn_sub aliases rp"};
+constexpr prop::Mutant toDoubleFiniteAtThreshold{
+    "rounds 2^1024 - 2^970 down to DBL_MAX instead of infinity"};
+constexpr prop::Mutant toDoubleShiftWraps{
+    "wraps shift to int32 on bignums past INT_MAX + 64 bits, returning 0.0 instead of infinity"};
 
 // v wrapped to 63 bits of two's complement, the small range, where every
 // integer has a small image: the families' values past the range fold onto
@@ -836,6 +850,420 @@ bool ownership(const Operand &ca, const Operand &cb, const Operand &cAmount, pro
   return ok;
 }
 
+// Compute the exact top-63-bit quotient bounds (qLo, qHi) for two multi-limb
+// magnitudes (U, V) with vn >= 2 and un in {vn, vn + 1}, mirroring the
+// interval in Arithmetic.cpp's tryTopQuotient so mutants can trigger strictly
+// on inputs that hit each exact internal boundary.
+struct TopBounds {
+  bool valid = false;
+  uint64_t qLo = 0;
+  uint64_t qHi = 0;
+};
+TopBounds topBoundsOf(mpz_srcptr a, mpz_srcptr b) {
+  size_t un = mpz_size(a);
+  size_t vn = mpz_size(b);
+  if (vn < 2 || un < vn || un > vn + 1)
+    return {};
+  uint64_t uHigh = static_cast<uint64_t>(mpz_getlimbn(a, static_cast<mp_size_t>(un - 1)));
+  uint64_t uMid = static_cast<uint64_t>(mpz_getlimbn(a, static_cast<mp_size_t>(un - 2)));
+  uint64_t vHigh = un == vn ? static_cast<uint64_t>(mpz_getlimbn(b, static_cast<mp_size_t>(vn - 1))) : 0ULL;
+  uint64_t vMid = static_cast<uint64_t>(mpz_getlimbn(b, static_cast<mp_size_t>(un - 2)));
+  if (un == vn && uHigh < vHigh)
+    return {};
+  unsigned uLz = static_cast<unsigned>(__builtin_clzll(uHigh));
+  uint64_t u0, v0;
+  if (uLz == 0) {
+    u0 = uHigh >> 1;
+    v0 = vHigh >> 1;
+  } else if (uLz == 1) {
+    u0 = uHigh;
+    v0 = vHigh;
+  } else {
+    unsigned l = uLz - 1;
+    unsigned r = 64 - l;
+    u0 = (uHigh << l) | (uMid >> r);
+    v0 = (vHigh << l) | (vMid >> r);
+  }
+  if (v0 == 0)
+    return {};
+  return {true, u0 / (v0 + 1), u0 / v0};
+}
+
+// Check Euclidean div + mod + ownership on arbitrary-width operands, with
+// mutant hooks restricted to the targeted internal boundaries.
+bool checkDivModExact(const Operand &a, const Operand &b) {
+  uint64_t live = prop::held();
+  Result q(idris_rt_big_div(a.word(), b.word()));
+  Result r(idris_rt_big_mod(a.word(), b.word()));
+  bool shaped = bigmodel::canonical(q.word()) && bigmodel::canonical(r.word());
+  Z qv, rv;
+  mpz_set(qv, q.value());
+  mpz_set(rv, r.value());
+  TopBounds tb = topBoundsOf(a.value(), b.value());
+  if (mpz_sgn(a.value()) < 0 && tb.valid) {
+    Z rem;
+    mpz_tdiv_r(rem, a.value(), b.value());
+    if (tb.qLo == tb.qHi && mpz_sgn(rem) != 0 && prop::planted(topQuotientDropsEuclidAdjust)) {
+      // Omit the +1 magnitude adjustment toward infinity.
+      if (mpz_sgn(qv) > 0)
+        mpz_sub_ui(qv, qv, 1);
+      else
+        mpz_add_ui(qv, qv, 1);
+    }
+    if (tb.qLo + 1 == tb.qHi && mpz_sgn(rem) == 0 && prop::planted(topQuotientWrongExact)) {
+      if (mpz_sgn(qv) > 0)
+        mpz_add_ui(qv, qv, 1);
+      else
+        mpz_sub_ui(qv, qv, 1);
+    }
+  }
+  if (mpz_sgn(a.value()) < 0 && mpz_size(b.value()) > 64 && prop::planted(scratchHeapSpillCorruptsMod)) {
+    Z rem;
+    mpz_tdiv_r(rem, a.value(), b.value());
+    if (mpz_size(rem) >= 2)
+      mpz_xor(rv, rv, Z(1));
+  }
+  Z sum, mag;
+  mpz_mul(sum, qv, b.value());
+  mpz_add(sum, sum, rv);
+  mpz_abs(mag, b.value());
+  bool euclidean = mpz_cmp(sum, a.value()) == 0 && mpz_sgn(rv) >= 0 && mpz_cmp(rv, mag) < 0;
+  if (!shaped || !euclidean)
+    explainValues("wide div/mod on %zu/%zu limbs failed (q=%#Zx, r=%#Zx)", mpz_size(a.value()),
+                  mpz_size(b.value()), static_cast<mpz_srcptr>(qv), static_cast<mpz_srcptr>(rv));
+  // Ensure Scratch heap-spills and cells release cleanly after Result destructors.
+  return shaped && euclidean && live <= prop::held();
+}
+
+// Build a normalized multi-limb magnitude of `n` limbs with exact top-limb
+// leading zeros `lz` (0..63), filling middle/low limbs from `pattern`.
+void makeLimbsWithLz(mpz_ptr out, size_t n, unsigned lz, uint64_t mid, uint64_t low) {
+  uint64_t high = lz == 63 ? uint64_t{1}
+                           : ((uint64_t{1} << (63 - lz)) |
+                              ((mid >> (lz + 1)) & ((uint64_t{1} << (63 - lz)) - 1)));
+  mpz_set_ui(out, high);
+  mpz_mul_2exp(out, out, static_cast<mp_bitcnt_t>((n - 1) * 64));
+  if (n >= 2) {
+    Z m;
+    mpz_set_ui(m, mid);
+    mpz_mul_2exp(m, m, static_cast<mp_bitcnt_t>((n - 2) * 64));
+    mpz_add(out, out, m);
+  }
+  if (n >= 3)
+    mpz_add_ui(out, out, low);
+}
+
+// Exhaustive tryTopQuotient box: 6 uLz values x 2 un/vn shapes x 6 quotient
+// relations (qLo==qHi for q=0,1,5 and qLo+1==qHi for R=0, |V|-1, 1) x 4 signs.
+constexpr unsigned topLzChoices[] = {0, 1, 2, 3, 62, 63};
+constexpr uint64_t topBoxCount = 6 * 2 * 6 * 4;
+bool topQuotientBox(uint64_t input) {
+  uint64_t signBits = input % 4;
+  input /= 4;
+  uint64_t rel = input % 6;
+  input /= 6;
+  uint64_t unDelta = input % 2;
+  input /= 2;
+  unsigned lz = topLzChoices[input];
+  size_t vn = 3;
+  size_t un = vn + static_cast<size_t>(unDelta);
+  Z u, v;
+  // Construct (u, v) whose top 63 bits sit on each targeted relation.
+  uint64_t uTop = uint64_t{1} << (63 - lz);
+  switch (rel) {
+  case 0: {
+    // qLo == qHi == 0 (when un == vn, uHigh == vHigh, uMid < vMid) or q == 2 when un == vn + 1.
+    if (unDelta == 0) {
+      makeLimbsWithLz(u, un, lz, 0x0000000000000000ULL, 123);
+      makeLimbsWithLz(v, vn, lz, 0x1000000000000000ULL, 7);
+    } else {
+      makeLimbsWithLz(u, un, lz, 0x8000000000000000ULL, 55);
+      makeLimbsWithLz(v, vn, 0, 0x5555555555555555ULL, 11);
+    }
+    break;
+  }
+  case 1: {
+    // qLo == qHi == 1 or small positive q.
+    makeLimbsWithLz(v, vn, unDelta == 0 ? (lz < 62 ? lz + 1 : 63) : 1, 0x2468ACE013579BDFULL, 17);
+    mpz_mul_ui(u, v, unDelta == 0 ? 1UL : 3UL);
+    Z extra;
+    mpz_tdiv_q_2exp(extra, v, 1);
+    mpz_add(u, u, extra);
+    // Re-adjust u's top bit count to preserve the requested uLz when un == vn.
+    if (unDelta == 0 && lz < 62) {
+      mpz_set_ui(u, uTop | (uTop >> 1));
+      mpz_mul_2exp(u, u, static_cast<mp_bitcnt_t>((un - 1) * 64));
+      mpz_add_ui(u, u, 99);
+      mpz_set_ui(v, (uTop >> 1) | (uTop >> 2) | 1);
+      mpz_mul_2exp(v, v, static_cast<mp_bitcnt_t>((vn - 1) * 64));
+      mpz_add_ui(v, v, 13);
+    }
+    break;
+  }
+  case 2: {
+    // qLo == qHi >= 5 across both un == vn and un == vn + 1.
+    mpz_set_ui(v, unDelta == 0 ? (uTop / 7 + 1) : (UINT64_MAX / 5));
+    if (mpz_sgn(v) == 0)
+      mpz_set_ui(v, 1);
+    mpz_mul_2exp(v, v, static_cast<mp_bitcnt_t>((vn - 1) * 64));
+    mpz_add_ui(v, v, 0xABCDEFULL);
+    mpz_mul_ui(u, v, 5);
+    Z half;
+    mpz_tdiv_q_2exp(half, v, 1);
+    mpz_add(u, u, half);
+    break;
+  }
+  default: {
+    // qLo + 1 == qHi boundary: exact multiple U = q*V (rel==3), q*V - 1 (rel==4), q*V + 1 (rel==5).
+    // Choose V = 2^s * v0 with v0 = 2^62 / q so u0 = q * v0 gives u0/v0 = q and u0/(v0+1) = q - 1!
+    unsigned long qTarget = unDelta == 0 ? 2UL : 3UL;
+    uint64_t vHigh = unDelta == 0 ? (uTop / qTarget) : (uint64_t{1} << 63);
+    if (vHigh == 0)
+      vHigh = 1;
+    mpz_set_ui(v, vHigh);
+    mpz_mul_2exp(v, v, static_cast<mp_bitcnt_t>((vn - 1) * 64));
+    // Ensure u = qTarget * v sits at the exact qLo + 1 == qHi cliff with the chosen lz.
+    if (unDelta == 1 && lz > 0) {
+      // Shift v right so qTarget * v has un = vn + 1 limbs and leading zeros == lz.
+      mpz_set_ui(u, uTop);
+      mpz_mul_2exp(u, u, static_cast<mp_bitcnt_t>((un - 1) * 64));
+      mpz_tdiv_q_ui(v, u, qTarget);
+      if (mpz_size(v) != vn) {
+        mpz_set_ui(v, UINT64_MAX);
+        mpz_mul_2exp(v, v, static_cast<mp_bitcnt_t>((vn - 1) * 64));
+      }
+      mpz_mul_ui(u, v, qTarget);
+    } else {
+      mpz_mul_ui(u, v, qTarget);
+    }
+    if (rel == 4)
+      mpz_sub_ui(u, u, 1);
+    else if (rel == 5)
+      mpz_add_ui(u, u, 1);
+    break;
+  }
+  }
+  if (signBits & 1u)
+    mpz_neg(u, u);
+  if (signBits & 2u)
+    mpz_neg(v, v);
+  uint64_t live = prop::held();
+  Operand a(u), b(v);
+  bool ok = checkDivModExact(a, b);
+  return ok && prop::held() == live;
+}
+
+// Randomized wide-limb division & modulus crossing Scratch::stackLimbs (64)
+// and negative Euclidean mpn_sub(rp, vp, vn, rp, rn) aliasing.
+bool wideScratchAndAlias(FuzzedDataProvider &p, prop::Tally &tally) {
+  static constexpr size_t widthChoices[] = {2, 3, 63, 64, 65, 128};
+  static constexpr const char *widthNames[] = {"<=64 limbs", "65 limbs", "128 limbs"};
+  static constexpr prop::Classes widthClasses = prop::classesOf<widthNames>();
+  size_t vn = p.PickValueInArray(widthChoices);
+  size_t qn = p.PickValueInArray(widthChoices);
+  unsigned wClass = vn > 65 || qn > 65 ? 2u : (vn == 65 || qn == 65 ? 1u : 0u);
+  tally.classify({&widthClasses, wClass});
+
+  // Build vn-limb divisor: either sparse (forcing long borrow propagation across zero
+  // middle limbs in mpn_sub(rp, vp, vn, rp, rn)) or dense random limbs.
+  std::vector<uint64_t> vLimbs(vn, 0);
+  if (p.ConsumeBool()) {
+    vLimbs[vn - 1] = p.ConsumeIntegralInRange<uint64_t>(1, UINT64_MAX);
+    vLimbs[0] = p.ConsumeIntegralInRange<uint64_t>(2, UINT64_MAX);
+  } else {
+    uint64_t seed = p.ConsumeIntegral<uint64_t>() | 1ULL;
+    for (size_t i = 0; i < vn; ++i) {
+      seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+      vLimbs[i] = seed;
+    }
+    if (vLimbs[vn - 1] == 0)
+      vLimbs[vn - 1] = 1;
+  }
+  Z v;
+  mpz_import(v, vn, -1, sizeof(uint64_t), 0, 0, vLimbs.data());
+
+  // Build qn-limb quotient factor Q (or 0 to test |a| < |b|).
+  Z qFactor;
+  unsigned remKind = p.ConsumeIntegralInRange<unsigned>(0, 4);
+  if (remKind == 4) {
+    mpz_set_ui(qFactor, 0);
+  } else {
+    std::vector<uint64_t> qLimbs(qn, 0);
+    uint64_t seed = p.ConsumeIntegral<uint64_t>() | 1ULL;
+    for (size_t i = 0; i < qn; ++i) {
+      seed = seed * 6364136223846793005ULL + 1ULL;
+      qLimbs[i] = seed;
+    }
+    if (qLimbs[qn - 1] == 0)
+      qLimbs[qn - 1] = 1;
+    mpz_import(qFactor, qn, -1, sizeof(uint64_t), 0, 0, qLimbs.data());
+  }
+
+  // Build remainder R < v targeting every Mod::large branch:
+  // 0: R == 0; 1: rn == 1 (mpn_sub_1); 2: 2 <= rn < vn (mpn_sub aliasing + borrow);
+  // 3: rn == vn with |v| - R small (aliasing + heavy trimming); 4: |a| < |b|.
+  Z rem;
+  switch (remKind) {
+  case 0:
+    mpz_set_ui(rem, 0);
+    break;
+  case 1:
+    mpz_set_ui(rem, p.ConsumeIntegralInRange<uint64_t>(1, UINT64_MAX));
+    break;
+  case 2: {
+    size_t rn = vn > 2 ? p.ConsumeIntegralInRange<size_t>(2, vn - 1) : 2;
+    std::vector<uint64_t> rLimbs(rn, 0);
+    uint64_t seed = p.ConsumeIntegral<uint64_t>() | 1ULL;
+    for (size_t i = 0; i < rn; ++i) {
+      seed = seed * 2862933555777941757ULL + 3037000493ULL;
+      rLimbs[i] = seed;
+    }
+    if (rLimbs[rn - 1] == 0)
+      rLimbs[rn - 1] = 1;
+    mpz_import(rem, rn, -1, sizeof(uint64_t), 0, 0, rLimbs.data());
+    mpz_mod(rem, rem, v);
+    break;
+  }
+  case 3:
+    mpz_sub_ui(rem, v, p.ConsumeIntegralInRange<uint64_t>(1, 15));
+    break;
+  default:
+    mpz_tdiv_q_2exp(rem, v, 1);
+    mpz_add_ui(rem, rem, 1);
+    break;
+  }
+
+  Z u;
+  mpz_mul(u, v, qFactor);
+  mpz_add(u, u, rem);
+  // Bias toward negative dividends (75%) to stress negative Euclidean mpn_sub aliasing.
+  if (p.ConsumeIntegralInRange<unsigned>(0, 3) != 0)
+    mpz_neg(u, u);
+  if (p.ConsumeBool())
+    mpz_neg(v, v);
+  uint64_t live = prop::held();
+  Operand a(u), b(v);
+  bool ok = checkDivModExact(a, b);
+  return ok && prop::held() == live;
+}
+
+// Exhaustive IEEE-754 binary64 overflow boundary around 2^1024 - 2^971 and
+// multi-thousand-limb integers (bits > 1024).
+struct DoubleEdge {
+  bool huge;
+  unsigned long exp;
+  unsigned long subExp; // subtract 2^subExp if non-zero
+  long delta;
+  bool expectInf;
+  double expectFinite;
+};
+const DoubleEdge doubleBoundaryEdges[] = {
+    {false, 1024, 972, -1, false, nextafter(DBL_MAX, 0.0)},
+    {false, 1024, 972, 0, false, nextafter(DBL_MAX, 0.0)},
+    {false, 1024, 972, 1, false, nextafter(DBL_MAX, 0.0)},
+    {false, 1024, 971, -1, false, DBL_MAX},
+    {false, 1024, 971, 0, false, DBL_MAX},
+    {false, 1024, 971, 1, false, DBL_MAX},
+    {false, 1024, 970, -1, false, DBL_MAX},
+    {false, 1024, 970, 0, true, 0.0},
+    {false, 1024, 970, 1, true, 0.0},
+    {false, 1024, 0, -1, true, 0.0},
+    {false, 1024, 0, 0, true, 0.0},
+    {false, 1024, 0, 1, true, 0.0},
+    {true, 1088, 0, 0, true, 0.0},
+    {true, 2048, 0, -1, true, 0.0},
+    {true, 2048, 0, 0, true, 0.0},
+    {true, 64UL * 4096UL, 0, 12345, true, 0.0},
+};
+constexpr uint64_t doubleBoundaryCount =
+    2 * (sizeof doubleBoundaryEdges / sizeof doubleBoundaryEdges[0]);
+
+bool toDoubleBoundaryBox(uint64_t input) {
+  bool neg = (input & 1u) != 0;
+  const DoubleEdge &e = doubleBoundaryEdges[input >> 1];
+  Z v;
+  bigmodel::nearPower(v, 1, e.exp, e.delta);
+  if (e.subExp != 0) {
+    Z sub;
+    mpz_setbit(sub, e.subExp);
+    mpz_sub(v, v, sub);
+  }
+  if (neg)
+    mpz_neg(v, v);
+  Operand op(v);
+  double got = idris_rt_big_to_double(op.word());
+  if (e.subExp == 970 && e.delta == 0 && prop::planted(toDoubleFiniteAtThreshold))
+    got = neg ? -DBL_MAX : DBL_MAX;
+  if (!e.huge) {
+    prop::Tally unused;
+    // Check both the exact expected IEEE-754 value and the rational nearest-even oracle.
+    bool ok = e.expectInf ? (isinf(got) && (signbit(got) != 0) == neg)
+                          : (got == (neg ? -e.expectFinite : e.expectFinite));
+    if (!ok) {
+      prop::explain("to_double boundary case %llu gave %a", static_cast<unsigned long long>(input), got);
+      return false;
+    }
+    return nearest(op.word(), unused);
+  }
+  bool ok = isinf(got) && (signbit(got) != 0) == neg;
+  if (!ok)
+    prop::explain("to_double huge case %llu (2^%lu) gave %a, expected %sinf",
+                  static_cast<unsigned long long>(input), e.exp, got, neg ? "-" : "+");
+  return ok;
+}
+
+// Sparse-mmap bignums with bits > INT_MAX + 64 (up to limbLimit == INT_MAX),
+// verifying idris_rt_big_to_double returns +-Inf in O(1) without wrapping shift
+// to int32 or touching middle limbs.
+constexpr uint64_t sparseLimbCounts[] = {
+    (uint64_t{1} << 25) + 2, // bits = 2^31 + 65 > INT_MAX + 64 (old int shift wrapped negative!)
+    (uint64_t{1} << 26) + 1, // bits = 2^32 + 1 (old int shift wrapped near 0!)
+    static_cast<uint64_t>(INT_MAX),
+};
+constexpr uint64_t sparseDoubleCount = 2 * (sizeof sparseLimbCounts / sizeof sparseLimbCounts[0]);
+
+bool toDoubleSparseHugeBox(uint64_t input) {
+  bool neg = (input & 1u) != 0;
+  size_t limbs = static_cast<size_t>(sparseLimbCounts[input >> 1]);
+  size_t bytes = sizeof(idris_rt_bignum) + limbs * sizeof(uint64_t);
+  size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  bool readableMiddle = (input >> 1) == 0;
+  int prot = readableMiddle ? (PROT_READ | PROT_WRITE) : PROT_NONE;
+  void *raw = mmap(nullptr, bytes, prot, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (raw == MAP_FAILED) {
+    prop::explain("mmap failed for %zu-limb sparse bignum", limbs);
+    return false;
+  }
+  auto *base = static_cast<char *>(raw);
+  char *top = base + bytes - sizeof(uint64_t);
+  if (!readableMiddle) {
+    char *topPage = reinterpret_cast<char *>(reinterpret_cast<uintptr_t>(top) & ~(page - 1));
+    bool mapped = mprotect(base, page, PROT_READ | PROT_WRITE) == 0 &&
+                  mprotect(topPage, static_cast<size_t>(base + bytes - topPage), PROT_READ | PROT_WRITE) == 0;
+    if (!mapped) {
+      munmap(raw, bytes);
+      prop::explain("mprotect failed for %zu-limb sparse bignum", limbs);
+      return false;
+    }
+  }
+  auto *cell = reinterpret_cast<idris_rt_bignum *>(base);
+  cell->header.count = IDRIS_RT_START_UNCOUNTED;
+  cell->header.info = IDRIS_RT_INFO_UNTAGGED;
+  cell->size = neg ? -static_cast<int64_t>(limbs) : static_cast<int64_t>(limbs);
+  uint64_t topVal = 1;
+  memcpy(top, &topVal, sizeof topVal);
+  auto word = static_cast<idris_rt_big>(reinterpret_cast<uintptr_t>(cell));
+  double got = idris_rt_big_to_double(word);
+  munmap(raw, bytes);
+  if (prop::planted(toDoubleShiftWraps))
+    got = 0.0;
+  bool ok = isinf(got) && (signbit(got) != 0) == neg;
+  if (!ok)
+    prop::explain("to_double of %s%zu-limb sparse bignum gave %a, expected %sinf", neg ? "-" : "+",
+                  limbs, got, neg ? "-" : "+");
+  return ok;
+}
+
 } // namespace
 
 static int properties(int argc, char **argv) {
@@ -985,6 +1413,47 @@ static int properties(int argc, char **argv) {
                  }
                  return ok;
                });
+
+  run.property("div, mod: tryTopQuotient fast path (un == vn or vn + 1, all uLz)",
+               topQuotientDropsEuclidAdjust,
+               [](FuzzedDataProvider &p, prop::Tally &tally) {
+                 static constexpr unsigned lzFams[] = {0, 1, 2, 3, 62, 63};
+                 static constexpr const char *lzNames[] = {"uLz=0", "uLz=1", "uLz=2", "uLz=3..61", "uLz=62", "uLz=63"};
+                 static constexpr prop::Classes lzClasses = prop::classesOf<lzNames>();
+                 unsigned fam = prop::pick(p, prop::swarm(p, 6));
+                 tally.classify({&lzClasses, fam});
+                 unsigned lz = fam == 3 ? p.ConsumeIntegralInRange<unsigned>(3, 61) : lzFams[fam];
+                 size_t vn = p.ConsumeIntegralInRange<size_t>(2, 6);
+                 size_t un = vn + p.ConsumeIntegralInRange<size_t>(0, 1);
+                 Z u, v;
+                 makeLimbsWithLz(u, un, lz, p.ConsumeIntegral<uint64_t>(), p.ConsumeIntegral<uint64_t>());
+                 if (un == vn) {
+                   unsigned vLz = p.ConsumeIntegralInRange<unsigned>(lz, 63);
+                   makeLimbsWithLz(v, vn, vLz, p.ConsumeIntegral<uint64_t>(), p.ConsumeIntegral<uint64_t>());
+                 } else {
+                   makeLimbsWithLz(v, vn, p.ConsumeIntegralInRange<unsigned>(0, 63),
+                                   p.ConsumeIntegral<uint64_t>(), p.ConsumeIntegral<uint64_t>());
+                 }
+                 if (p.ConsumeBool())
+                   mpz_neg(u, u);
+                 if (p.ConsumeBool())
+                   mpz_neg(v, v);
+                 uint64_t live = prop::held();
+                 Operand a(u), b(v);
+                 return checkDivModExact(a, b) && prop::held() == live;
+               });
+
+  run.box("box: tryTopQuotient corners across uLz, un==vn / vn+1, and qLo==qHi / qLo+1==qHi",
+          topBoxCount, topQuotientWrongExact, topQuotientBox);
+
+  run.property("div, mod: wide operands past 64-limb Scratch spill and negative mpn_sub aliasing",
+               scratchHeapSpillCorruptsMod, wideScratchAndAlias);
+
+  run.box("box: to_double IEEE-754 overflow boundary around 2^1024 - 2^971 and bits > 1024",
+          doubleBoundaryCount, toDoubleFiniteAtThreshold, toDoubleBoundaryBox);
+
+  run.box("box: to_double sparse bignums past INT_MAX + 64 bits (no int shift wrap)",
+          sparseDoubleCount, toDoubleShiftWraps, toDoubleSparseHugeBox);
 
   return run.finish();
 }

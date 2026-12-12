@@ -457,7 +457,14 @@ static int properties(int argc, char **argv) {
                         }) &&
                         oneOwnedResult("from_utf8", [&] {
                           return idris_rt_str_from_utf8(reinterpret_cast<const char *>(wellFormed), m);
-                        });
+                        }) &&
+                        oneOwnedResult("from_bytes(null, 0)", [&] {
+                          return idris_rt_str_from_bytes(nullptr, 0);
+                        }) &&
+                        oneOwnedResult("from_utf8(null, 0)", [&] {
+                          return idris_rt_str_from_utf8(nullptr, 0);
+                        }) &&
+                        idris_rt_utf8_count(nullptr, 0) == 0;
                });
 
   return run.finish();

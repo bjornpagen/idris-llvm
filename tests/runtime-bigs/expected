@@ -11,6 +11,11 @@ laws: shifts compose and undo: ok
 box: every pair of edge values, every operation: ok
 box: every edge value shifted by every amount of the box: ok
 every operation borrows its operands and returns one owned result: ok
+div, mod: tryTopQuotient fast path (un == vn or vn + 1, all uLz): ok
+box: tryTopQuotient corners across uLz, un==vn / vn+1, and qLo==qHi / qLo+1==qHi: ok
+div, mod: wide operands past 64-limb Scratch spill and negative mpn_sub aliasing: ok
+box: to_double IEEE-754 overflow boundary around 2^1024 - 2^971 and bits > 1024: ok
+box: to_double sparse bignums past INT_MAX + 64 bits (no int shift wrap): ok
 bigs: exit 0
 mutants: each caught
 bigs --mutants: exit 0

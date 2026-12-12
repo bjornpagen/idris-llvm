@@ -9,6 +9,10 @@ checked claimed: exit 134
   stderr | checked: fatal: internal error: a cell freed by a claim of exclusivity is referenced elsewhere
 checked claimed-token: exit 134
   stderr | checked: fatal: internal error: a cell freed by a claim of exclusivity is referenced elsewhere
+checked claimed-maybe: exit 134
+  stderr | checked: fatal: internal error: a cell freed by a claim of exclusivity is referenced elsewhere
 checked single: exit 0
 checked static: exit 134
+  stderr | checked: fatal: internal error: a cell freed by a claim of exclusivity is referenced elsewhere
+checked static-token: exit 134
   stderr | checked: fatal: internal error: a cell freed by a claim of exclusivity is referenced elsewhere

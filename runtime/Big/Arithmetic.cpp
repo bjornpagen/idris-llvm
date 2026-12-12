@@ -153,6 +153,7 @@ idris_rt_big sum(idris_rt_big a, idris_rt_big b) {
   }
   if (vn == 0)
     return copyFresh(up, un, us < 0);
+  reach(static_cast<size_t>(un) + 1);
   if ((us ^ vs) >= 0) {
     if (un == 1) {
       mp_limb_t lo;
@@ -305,6 +306,7 @@ struct Div {
     bool qNeg = (us ^ vs) < 0;
     if (un < vn)
       return us < 0 ? smallWord(qNeg ? -1 : 1) : smallWord(0);
+    reach(static_cast<size_t>(un - vn) + 2);
     if (vn == 1) {
       mp_limb_t v = vp[0];
       if (un == 1) {
@@ -367,6 +369,7 @@ struct Mod {
     mp_size_t vn = vs < 0 ? -vs : vs;
     if (un == 0)
       return smallWord(0);
+    reach(static_cast<size_t>(vn) + 1);
     if (vn == 1) {
       mp_limb_t v = vp[0];
       mp_limb_t rem = un == 1 ? up[0] % v : mpn_mod_1(up, un, v);

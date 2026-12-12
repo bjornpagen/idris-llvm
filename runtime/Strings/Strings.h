@@ -40,7 +40,8 @@ struct WriteAt {
   idris_rt_str *s;
   int64_t at;
   int64_t operator()(const char *text, size_t n) const {
-    memcpy(mutableBytes(s) + at, text, n);
+    if (n != 0)
+      memcpy(mutableBytes(s) + at, text, n);
     return at + static_cast<int64_t>(n);
   }
 };

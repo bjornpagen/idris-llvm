@@ -45,7 +45,7 @@ void publish(size_t length) {
 // not fit.
 size_t roomFor(size_t n) {
   size_t at = outputLength.load(std::memory_order_relaxed);
-  if (at + n <= bufferSize)
+  if (n <= bufferSize - at)
     return at;
   rt::io::flushOutput();
   return 0;

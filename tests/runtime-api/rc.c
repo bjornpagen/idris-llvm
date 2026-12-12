@@ -71,7 +71,7 @@ static idris_rt_header persistentNil = {0, 0};
 
 /* Each kind of counted word's entry on the words its kind admits besides a
  * counted cell, which it leaves alone: static data for every kind, NULL for
- * a cell or NULL and for any word, a small big for a big and for any word. */
+ * a cell or NULL, a small big for a big. */
 static void noOps(void) {
   void *statics[] = {&persistentCons, &persistentNil};
   uint64_t before = live();
@@ -84,19 +84,13 @@ static void noOps(void) {
     never = never && !idris_rt_last_maybe_cell(o);
     idris_rt_inc_big((idris_rt_big)(uintptr_t)o);
     never = never && !idris_rt_last_big((idris_rt_big)(uintptr_t)o);
-    idris_rt_inc_any(o);
-    never = never && !idris_rt_last_any(o) && !idris_rt_last_any(o);
   }
   idris_rt_inc_maybe_cell(NULL);
   never = never && !idris_rt_last_maybe_cell(NULL);
-  idris_rt_inc_any(NULL);
-  never = never && !idris_rt_last_any(NULL);
   void *smalls[] = {word(21), word(-4)};
   for (size_t i = 0; i < sizeof smalls / sizeof smalls[0]; ++i) {
     idris_rt_inc_big((idris_rt_big)(uintptr_t)smalls[i]);
     never = never && !idris_rt_last_big((idris_rt_big)(uintptr_t)smalls[i]);
-    idris_rt_inc_any(smalls[i]);
-    never = never && !idris_rt_last_any(smalls[i]);
   }
   check(never, "no kind's last is true of NULL, a small big or static data");
   check(!idris_rt_is_unique(&persistentCons.header) && !idris_rt_is_unique(&persistentNil),
