@@ -205,6 +205,32 @@ mentionsArrayCore (Bind _ _ (Pi _ _ _ d) sc) = mentionsArrayCore d || mentionsAr
 mentionsArrayCore (TDelayed _ _ t)           = mentionsArrayCore t
 mentionsArrayCore _                          = False
 
+-- Search solutions can rebind the enclosing pattern. Only a saturated
+-- constructor applied to already evaluated runtime fields qualifies.
+total
+reconstruction : LocalEnv vars -> Nat -> Term vars -> Bool
+reconstruction env n (App _ f (Local _ _ i p)) =
+  isJust (rtValOf (lookupLocal i env p)) && reconstruction env (S n) f
+reconstruction _ (S n) (Ref _ (DataCon _ ar) _) = S n == ar
+reconstruction _ _ _ = False
+
+-- Drop an unused reconstruction before closing replaces its fields with
+-- placeholders. Shrinking checks uses in types as well as in values.
+total
+prepareStatic : LocalEnv vars -> Term vars -> Term vars
+prepareStatic env (Bind fc x b@(Let _ r v _) sc) =
+  let body = prepareStatic (LCons VErased env) sc
+      keep = Bind fc x b body
+  in if not (isErased r) && reconstruction env 0 v
+       then fromMaybe keep (shrink body (Drop Refl)) else keep
+prepareStatic env (Bind fc x b sc) = Bind fc x b (prepareStatic (LCons VErased env) sc)
+prepareStatic env (App fc f a) = App fc (prepareStatic env f) (prepareStatic env a)
+prepareStatic env (TDelay fc r t a) = TDelay fc r t (prepareStatic env a)
+prepareStatic env (TForce fc r a) = TForce fc r (prepareStatic env a)
+prepareStatic env (As fc u a p) = As fc u a (prepareStatic env p)
+prepareStatic env (Erased fc (Dotted t)) = Erased fc (Dotted (prepareStatic env t))
+prepareStatic _ tm = tm
+
 ||| Peel static vs runtime arguments of a function type at a call site.
 public export
 partitionCallArgs : FC -> Nat -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
@@ -237,7 +263,7 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
                      then do
                        domHead <- normaliseHead dom
                        let shouldMask = case domHead of TType _ _ => False; _ => True
-                       normArg <- normaliseTypeTerm (substStaticEnv lenv arg)
+                       normArg <- normaliseTypeTerm (substStaticEnv lenv (prepareStatic lenv arg))
                        bindL (partitionCallArgs fc k (subst normArg cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
                          ok (SAStatic shouldMask normArg :: sArgs, rArgs, retT)
                      else if statDom

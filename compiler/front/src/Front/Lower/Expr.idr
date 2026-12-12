@@ -195,7 +195,10 @@ mutual
       ok (emitMemoForceStmt MemoShared (crashLoc st useFc) resTy tUid b1)
   lowerExpr cb fc lenv (As _ _ _ pat) expTy b0             = lowerExpr cb fc lenv pat expTy b0
   lowerExpr cb fc lenv (Erased _ (Dotted t)) expTy b0      = lowerExpr cb fc lenv t expTy b0
-  lowerExpr _ _ _ (Erased _ Placeholder) _ b0              = ok (emitConst CUnit b0)
+  lowerExpr _ _ _ (Erased _ Placeholder) TUnit b0          = ok (emitConst CUnit b0)
+  lowerExpr _ fc _ (Erased _ Placeholder) ty _ =
+    failE (refuse RefUnsupported fc ("missing runtime value for " ++ show ty)
+             "retain the binding that supplies this value during specialization")
   lowerExpr _ fc _ (Erased _ Impossible) _ _               =
     failE (refuse RefUnsupported fc "impossible term in value position" "impossible branches must appear in tail position")
   lowerExpr _ _ _ (TType {}) _ b0                          = ok (emitConst CUnit b0)
