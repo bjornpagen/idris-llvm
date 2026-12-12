@@ -4,12 +4,11 @@ module Libraries.Data.NameMap
 
 -- Steindorfer & Vinju CHAMP 32-way bitmap-compressed hash trie over Name.
 
-import Array
 import Core.Name
 import Data.Bits
-import Data.Nat
+import Data.Fin
 import Data.So
-import Linear.Notation
+import Data.Vect
 
 %default total
 
@@ -82,82 +81,18 @@ bit32 c = prim__shl_Bits32 1 c
 hashChunk : Bits64 -> Bits8 -> Bits32
 hashChunk h shift = prim__and_Bits32 (cast (prim__shr_Bits64 h (cast shift))) 31
 
--- Erased arithmetic helpers: zero run-time cost.
-0 notLtToLte : (a, b : Nat) -> So (not (a < b)) -> LTE b a
-notLtToLte _     Z     _   = LTEZero
-notLtToLte Z     (S _) prf = absurd prf
-notLtToLte (S a) (S b) prf = LTESucc (notLtToLte a b prf)
-
-0 posPlusRest : (pos, n : Nat) -> LTE pos n -> pos + minus n pos = n
-posPlusRest pos n fits = trans (plusCommutative pos (minus n pos)) (plusMinusLte pos n fits)
-
--- Flat 1D vector helpers over `LArray`.
-emptyVec : Vector 0 a
-emptyVec = Array.fromList []
-
-vecSingle : a -> Vector 1 a
-vecSingle x = unrestricted $ LArray.withArray [<1] x LArray.freeze
-
-vecPair : a -> a -> Vector 2 a
-vecPair x y = unrestricted $ LArray.withArray [<2] x $ \arr =>
-  LArray.freeze (LArray.write1 arr (FS FZ) y)
-
-copyRange : Vector m a -> (si : Nat) -> (1 _ : LArray [<n] a) -> (di, left : Nat) ->
-            (0 _ : LTE (si + left) m) -> (0 _ : LTE (di + left) n) -> LArray [<n] a
-copyRange _ _ dst _ Z _ _ = dst
-copyRange src si dst di (S left) fm fn =
-  let 0 nextM = replace {p = \x => LTE x m} (sym (plusSuccRightSucc si left)) fm
-      0 nextN = replace {p = \x => LTE x n} (sym (plusSuccRightSucc di left)) fn
-      0 ltM   = transitive (lteAddRight (S si)) nextM
-      0 ltN   = transitive (lteAddRight (S di)) nextN
-      x       = index1 src (natToFinLT si {prf = ltM})
-  in copyRange src (S si) (LArray.write1 dst (natToFinLT di {prf = ltN}) x) (S di) left nextM nextN
-
-vecReplace : (n : Nat) -> Vector n a -> Fin n -> a -> Vector n a
-vecReplace n v idx val = unrestricted $ LArray.withArray [<n] val $ \arr =>
-  LArray.freeze (LArray.write1 (copyRange v 0 arr 0 n reflexive reflexive) idx val)
-
-vecInsert : (n : Nat) -> Vector n a -> (pos : Nat) -> (0 _ : LTE pos n) -> a -> Vector (S n) a
-vecInsert n v pos fits val =
-  let 0 eqRest  : (pos + minus n pos = n) = posPlusRest pos n fits
-      0 fitsSrc : LTE (pos + minus n pos) n
-                = replace {p = \x => LTE x n} (sym eqRest) reflexive
-      0 fitsDst : LTE (S pos + minus n pos) (S n)
-                = LTESucc fitsSrc
-  in unrestricted $ LArray.withArray [<S n] val $ \arr =>
-       let arr1 = copyRange v 0 arr 0 pos fits (lteSuccRight fits)
-           arr2 = copyRange v pos arr1 (S pos) (minus n pos) fitsSrc fitsDst
-       in LArray.freeze arr2
-
-vecRemove : (n : Nat) -> Vector (S n) a -> (pos : Nat) -> (0 _ : LT pos (S n)) -> Vector n a
-vecRemove Z _ _ _ = emptyVec
-vecRemove (S m) v pos ltPos =
-  let 0 lePos   : LTE pos (S m) = fromLteSucc ltPos
-      0 eqRest  : (pos + minus (S m) pos = S m) = posPlusRest pos (S m) lePos
-      0 fitsDst : LTE (pos + minus (S m) pos) (S m)
-                = replace {p = \x => LTE x (S m)} (sym eqRest) reflexive
-      0 fitsSrc : LTE (S pos + minus (S m) pos) (S (S m))
-                = LTESucc fitsDst
-  in unrestricted $ LArray.withArray [<S m] (index1 v FZ) $ \arr =>
-       let arr1 = copyRange v 0 arr 0 pos (lteSuccRight lePos) lePos
-           arr2 = copyRange v (S pos) arr1 pos (minus (S m) pos) fitsSrc fitsDst
-       in LArray.freeze arr2
-
-vecMap : (a -> b) -> (n : Nat) -> Vector n a -> Vector n b
-vecMap _ Z _ = emptyVec
-vecMap f (S m) v = unrestricted $ LArray.withArray [<S m] (f (index1 v FZ)) $ \arr =>
-    LArray.freeze (go arr 1 m Refl)
-  where
-    go : (1 _ : LArray [<S m] b) -> (done, left : Nat) -> (0 _ : done + left = S m) -> LArray [<S m] b
-    go arr _ Z _ = arr
-    go arr done (S left) eq =
-      let 0 next = trans (plusSuccRightSucc done left) eq
-          0 lt   = replace {p = LTE (S done)} next (lteAddRight (S done))
-          idx    = natToFinLT done {prf = lt}
-      in go (LArray.write1 arr idx (f (index1 v idx))) (S done) left next
+-- A bitmap rank selects one of n slots, or one of S n gaps on insertion.
+%inline
+rank : (n : Nat) -> Bits32 -> Bits32 -> Maybe (Fin n)
+rank n bitmap bit =
+  let i = popCount32 (bitmap .&. (bit - 1)) in
+  case choose (i < n) of
+    Left below => Just (natToFinLt i @{below})
+    Right _ => Nothing
 
 -- CHAMP node: `dataMap` and `nodeMap` are disjoint bitmaps with
 -- `nd == popCount32 dataMap` and `nn == popCount32 nodeMap`.
+-- Each spine has at most 32 slots. Updates share the tail past the edit.
 -- Every non-root `Champ` carries at least 2 entries in total (never `nd == 1, nn == 0`);
 -- `Collide` holds >= 2 distinct keys sharing an identical 64-bit hash at `fuel = Z`.
 private
@@ -165,7 +100,7 @@ data CNode : Type -> Type where
   EmptyN  : CNode v
   Champ   : (dataMap : Bits32) -> (nodeMap : Bits32) ->
             (nd : Nat) -> (nn : Nat) ->
-            Vector nd (Name, v) -> Vector nn (CNode v) -> CNode v
+            Vect nd (Name, v) -> Vect nn (CNode v) -> CNode v
   Collide : Bits64 -> List (Name, v) -> CNode v
 
 -- Collision bucket list helpers.
@@ -198,9 +133,8 @@ mergeTwo (S fuel') shift h1 e1 h2 e2 =
       b1 = bit32 c1
       b2 = bit32 c2
   in if c1 == c2
-       then Champ 0 b1 0 1 emptyVec (vecSingle (mergeTwo fuel' (shift + 5) h1 e1 h2 e2))
-       else let pair = if c1 < c2 then vecPair e1 e2 else vecPair e2 e1
-            in Champ (b1 .|. b2) 0 2 0 pair emptyVec
+       then Champ 0 b1 0 1 [] [mergeTwo fuel' (shift + 5) h1 e1 h2 e2]
+       else Champ (b1 .|. b2) 0 2 0 (if c1 < c2 then [e1, e2] else [e2, e1]) []
 
 cLookup : Nat -> Bits8 -> Bits64 -> Name -> CNode v -> Maybe v
 cLookup _ _ _ _ EmptyN = Nothing
@@ -209,61 +143,52 @@ cLookup Z _ _ _ (Champ {}) = Nothing
 cLookup (S fuel') shift h k (Champ dMap nMap nd nn entries nodes) =
   let b = bit32 (hashChunk h shift) in
   if (dMap .&. b) /= 0
-    then case checkIndex nd (popCount32 (dMap .&. (b - 1))) of
+    then case rank nd dMap b of
            Nothing => Nothing
            Just fin =>
-             let (k', v') = index1 entries fin in
+             let (k', v') = index fin entries in
              if k == k' then Just v' else Nothing
     else if (nMap .&. b) /= 0
-           then case checkIndex nn (popCount32 (nMap .&. (b - 1))) of
+           then case rank nn nMap b of
                   Nothing  => Nothing
-                  Just fin => cLookup fuel' (shift + 5) h k (index1 nodes fin)
+                  Just fin => cLookup fuel' (shift + 5) h k (index fin nodes)
            else Nothing
 
 cInsertWith : Nat -> Bits8 -> (v -> v -> v) -> Bits64 -> Name -> v -> CNode v -> CNode v
 cInsertWith _ shift _ h k val EmptyN =
-  Champ (bit32 (hashChunk h shift)) 0 1 0 (vecSingle (k, val)) emptyVec
+  Champ (bit32 (hashChunk h shift)) 0 1 0 [(k, val)] []
 cInsertWith _ _ f h k val node@(Collide ch kvs) =
   if h == ch then Collide ch (listInsertWith f k val kvs) else node
 cInsertWith Z _ _ _ _ _ node@(Champ {}) = node
 cInsertWith (S fuel') shift f h k val node@(Champ dMap nMap nd nn entries nodes) =
   let b = bit32 (hashChunk h shift) in
   if (dMap .&. b) /= 0
-    then let idx = popCount32 (dMap .&. (b - 1)) in
-         case choose (idx < nd) of
-           Right _ => node
-           Left below =>
-             let fin      = natToFinLt idx @{below}
-                 (k', v') = index1 entries fin
+    then case rank nd dMap b of
+           Nothing => node
+           Just fin =>
+             let (k', v') = index fin entries
              in if k == k'
-                  then Champ dMap nMap nd nn (vecReplace nd entries fin (k, f val v')) nodes
-                  else promote nd entries idx (ltOpReflectsLT idx nd below) (k', v')
+                  then Champ dMap nMap nd nn (replaceAt fin (k, f val v') entries) nodes
+                  else promote nd entries fin (k', v')
     else if (nMap .&. b) /= 0
-           then let nIdx = popCount32 (nMap .&. (b - 1)) in
-                case choose (nIdx < nn) of
-                  Right _ => node
-                  Left below =>
-                    let fin    = natToFinLt nIdx @{below}
-                        child' = cInsertWith fuel' (shift + 5) f h k val (index1 nodes fin)
-                    in Champ dMap nMap nd nn entries (vecReplace nn nodes fin child')
-           else let dIdx = popCount32 (dMap .&. (b - 1)) in
-                case choose (nd < dIdx) of
-                  Left _ => node
-                  Right notGt =>
-                    let entries' = vecInsert nd entries dIdx (notLtToLte nd dIdx notGt) (k, val) in
-                    Champ (dMap .|. b) nMap (S nd) nn entries' nodes
+           then case rank nn nMap b of
+                  Nothing => node
+                  Just fin =>
+                    let child' = cInsertWith fuel' (shift + 5) f h k val (index fin nodes)
+                    in Champ dMap nMap nd nn entries (replaceAt fin child' nodes)
+           else case rank (S nd) dMap b of
+                  Nothing => node
+                  Just pos => Champ (dMap .|. b) nMap (S nd) nn (insertAt pos (k, val) entries) nodes
   where
-    promote : (m : Nat) -> Vector m (Name, v) -> (pos : Nat) -> (0 _ : LT pos m) -> (Name, v) -> CNode v
-    promote (S m') es pos lt oldEntry =
-      let b    = bit32 (hashChunk h shift)
-          nIdx = popCount32 (nMap .&. (b - 1))
-      in case choose (nn < nIdx) of
-           Left _ => node
-           Right notGt =>
-             let sub      = mergeTwo fuel' (shift + 5) (hashName (fst oldEntry)) oldEntry h (k, val)
-                 entries' = vecRemove m' es pos lt
-                 nodes'   = vecInsert nn nodes nIdx (notLtToLte nn nIdx notGt) sub
-             in Champ (prim__xor_Bits32 dMap b) (nMap .|. b) m' (S nn) entries' nodes'
+    promote : (m : Nat) -> Vect m (Name, v) -> Fin m -> (Name, v) -> CNode v
+    promote (S m') es pos oldEntry =
+      let b = bit32 (hashChunk h shift) in
+      case rank (S nn) nMap b of
+        Nothing => node
+        Just slot =>
+          let sub = mergeTwo fuel' (shift + 5) (hashName (fst oldEntry)) oldEntry h (k, val)
+          in Champ (prim__xor_Bits32 dMap b) (nMap .|. b) m' (S nn)
+                   (deleteAt pos es) (insertAt slot sub nodes)
 
 private
 data DelRes : Type -> Type where
@@ -286,103 +211,81 @@ cDelete Z _ _ _ (Champ {}) = DelUnchanged
 cDelete (S fuel') shift h k (Champ dMap nMap nd nn entries nodes) =
   let b = bit32 (hashChunk h shift) in
   if (dMap .&. b) /= 0
-    then let idx = popCount32 (dMap .&. (b - 1)) in
-         case choose (idx < nd) of
-           Right _ => DelUnchanged
-           Left below =>
-             let fin      = natToFinLt idx @{below}
-                 (k', _)  = index1 entries fin
+    then case rank nd dMap b of
+           Nothing => DelUnchanged
+           Just fin =>
+             let (k', _) = index fin entries
              in if k /= k'
                   then DelUnchanged
-                  else removeData b nd nn entries nodes idx (ltOpReflectsLT idx nd below)
+                  else removeData b nd nn entries nodes fin
     else if (nMap .&. b) /= 0
-           then let nIdx = popCount32 (nMap .&. (b - 1)) in
-                case choose (nIdx < nn) of
-                  Right _ => DelUnchanged
-                  Left below =>
-                    let fin = natToFinLt nIdx @{below} in
-                    case cDelete fuel' (shift + 5) h k (index1 nodes fin) of
+           then case rank nn nMap b of
+                  Nothing => DelUnchanged
+                  Just fin =>
+                    case cDelete fuel' (shift + 5) h k (index fin nodes) of
                       DelUnchanged   => DelUnchanged
-                      DelNode child' => DelNode (Champ dMap nMap nd nn entries (vecReplace nn nodes fin child'))
-                      DelEmpty       => removeEmptyNode b nd nn entries nodes nIdx (ltOpReflectsLT nIdx nn below)
-                      DelInline e    => inlineChild b nd nn entries nodes nIdx (ltOpReflectsLT nIdx nn below) e
+                      DelNode child' => DelNode (Champ dMap nMap nd nn entries (replaceAt fin child' nodes))
+                      DelEmpty       => removeEmptyNode b nd nn entries nodes fin
+                      DelInline e    => inlineChild b nd nn entries nodes fin e
            else DelUnchanged
   where
-    removeData : Bits32 -> (md, mn : Nat) -> Vector md (Name, v) -> Vector mn (CNode v) ->
-                 (pos : Nat) -> (0 _ : LT pos md) -> DelRes v
-    removeData _ (S Z) Z _ _ _ _ = DelEmpty
-    removeData _ (S (S Z)) Z es _ pos _ =
-      if pos == 0 then DelInline (index1 es (FS FZ)) else DelInline (index1 es FZ)
-    removeData b (S md') mn es ns pos lt =
-      DelNode (Champ (prim__xor_Bits32 dMap b) nMap md' mn (vecRemove md' es pos lt) ns)
+    removeData : Bits32 -> (md, mn : Nat) -> Vect md (Name, v) -> Vect mn (CNode v) ->
+                 Fin md -> DelRes v
+    removeData _ (S Z) Z _ _ _ = DelEmpty
+    removeData _ (S (S Z)) Z [x, y] _ FZ = DelInline y
+    removeData _ (S (S Z)) Z [x, y] _ (FS _) = DelInline x
+    removeData b (S md') mn es ns pos =
+      DelNode (Champ (prim__xor_Bits32 dMap b) nMap md' mn (deleteAt pos es) ns)
 
-    removeEmptyNode : Bits32 -> (md, mn : Nat) -> Vector md (Name, v) -> Vector mn (CNode v) ->
-                      (pos : Nat) -> (0 _ : LT pos mn) -> DelRes v
-    removeEmptyNode _ Z (S Z) _ _ _ _ = DelEmpty
-    removeEmptyNode _ (S Z) (S Z) es _ _ _ = DelInline (index1 es FZ)
-    removeEmptyNode b md (S mn') es ns pos lt =
-      DelNode (Champ dMap (prim__xor_Bits32 nMap b) md mn' es (vecRemove mn' ns pos lt))
+    removeEmptyNode : Bits32 -> (md, mn : Nat) -> Vect md (Name, v) -> Vect mn (CNode v) ->
+                      Fin mn -> DelRes v
+    removeEmptyNode _ Z (S Z) _ _ _ = DelEmpty
+    removeEmptyNode _ (S Z) (S Z) [entry] _ _ = DelInline entry
+    removeEmptyNode b md (S mn') es ns pos =
+      DelNode (Champ dMap (prim__xor_Bits32 nMap b) md mn' es (deleteAt pos ns))
 
-    inlineChild : Bits32 -> (md, mn : Nat) -> Vector md (Name, v) -> Vector mn (CNode v) ->
-                  (pos : Nat) -> (0 _ : LT pos mn) -> (Name, v) -> DelRes v
-    inlineChild _ Z (S Z) _ _ _ _ entry = DelInline entry
-    inlineChild b md (S mn') es ns pos lt entry =
-      let dIdx = popCount32 (dMap .&. (b - 1)) in
-      case choose (md < dIdx) of
-        Left _ => DelUnchanged
-        Right notGt =>
-          let es' = vecInsert md es dIdx (notLtToLte md dIdx notGt) entry
-              ns' = vecRemove mn' ns pos lt
-          in DelNode (Champ (dMap .|. b) (prim__xor_Bits32 nMap b) (S md) mn' es' ns')
+    inlineChild : Bits32 -> (md, mn : Nat) -> Vect md (Name, v) -> Vect mn (CNode v) ->
+                  Fin mn -> (Name, v) -> DelRes v
+    inlineChild _ Z (S Z) _ _ _ entry = DelInline entry
+    inlineChild b md (S mn') es ns pos entry =
+      case rank (S md) dMap b of
+        Nothing => DelUnchanged
+        Just slot =>
+          DelNode (Champ (dMap .|. b) (prim__xor_Bits32 nMap b) (S md) mn'
+                         (insertAt slot entry es) (deleteAt pos ns))
 
-cFoldl : Nat -> (acc -> Name -> v -> acc) -> acc -> CNode v -> acc
-cFoldl _ _ z EmptyN = z
-cFoldl _ f z (Collide _ kvs) = foldl (\st, (k, v) => f st k v) z kvs
-cFoldl Z _ z (Champ {}) = z
-cFoldl (S fuel') f z (Champ _ _ nd nn entries nodes) =
-  let z1 = foldEntries entries 0 nd reflexive z in
-  foldNodes nodes 0 nn reflexive z1
+cFoldl : (acc -> Name -> v -> acc) -> acc -> CNode v -> acc
+cFoldl _ z EmptyN = z
+cFoldl f z (Collide _ kvs) = foldl (\st, (k, v) => f st k v) z kvs
+cFoldl f z (Champ _ _ _ _ entries nodes) =
+  foldNodes nodes (foldl (\st, (k, v) => f st k v) z entries)
   where
-    foldEntries : Vector nd (Name, v) -> (done, left : Nat) -> (0 _ : LTE (done + left) nd) -> acc -> acc
-    foldEntries _ _ Z _ st = st
-    foldEntries es done (S left) fits st =
-      let 0 next   = replace {p = \x => LTE x nd} (sym (plusSuccRightSucc done left)) fits
-          0 lt     = transitive (lteAddRight (S done)) next
-          (k, val) = index1 es (natToFinLT done {prf = lt})
-      in foldEntries es (S done) left next (f st k val)
+    foldNodes : Vect n (CNode v) -> acc -> acc
+    foldNodes [] st = st
+    foldNodes (x :: xs) st = foldNodes xs (cFoldl f st x)
 
-    foldNodes : Vector nn (CNode v) -> (done, left : Nat) -> (0 _ : LTE (done + left) nn) -> acc -> acc
-    foldNodes _ _ Z _ st = st
-    foldNodes ns done (S left) fits st =
-      let 0 next = replace {p = \x => LTE x nn} (sym (plusSuccRightSucc done left)) fits
-          0 lt   = transitive (lteAddRight (S done)) next
-          st'    = cFoldl fuel' f st (index1 ns (natToFinLT done {prf = lt}))
-      in foldNodes ns (S done) left next st'
-
-cToList : Nat -> CNode v -> List (Name, v) -> List (Name, v)
-cToList _ EmptyN acc = acc
-cToList _ (Collide _ kvs) acc = kvs ++ acc
-cToList Z (Champ {}) acc = acc
-cToList (S fuel') (Champ _ _ nd nn entries nodes) acc =
-  let acc1 = nodesDown nodes nn reflexive acc in
-  entriesDown entries nd reflexive acc1
+cToList : CNode v -> List (Name, v) -> List (Name, v)
+cToList EmptyN acc = acc
+cToList (Collide _ kvs) acc = kvs ++ acc
+cToList (Champ _ _ _ _ entries nodes) acc = prepend entries (children nodes)
   where
-    nodesDown : Vector nn (CNode v) -> (k : Nat) -> (0 _ : LTE k nn) -> List (Name, v) -> List (Name, v)
-    nodesDown _ Z _ rest = rest
-    nodesDown ns (S j) fits rest =
-      nodesDown ns j (lteSuccLeft fits) (cToList fuel' (index1 ns (natToFinLT j {prf = fits})) rest)
+    children : Vect n (CNode v) -> List (Name, v)
+    children [] = acc
+    children (x :: xs) = cToList x (children xs)
 
-    entriesDown : Vector nd (Name, v) -> (k : Nat) -> (0 _ : LTE k nd) -> List (Name, v) -> List (Name, v)
-    entriesDown _ Z _ rest = rest
-    entriesDown es (S j) fits rest =
-      entriesDown es j (lteSuccLeft fits) (index1 es (natToFinLT j {prf = fits}) :: rest)
+    prepend : Vect n (Name, v) -> List (Name, v) -> List (Name, v)
+    prepend [] rest = rest
+    prepend (x :: xs) rest = x :: prepend xs rest
 
-cMap : Nat -> (a -> b) -> CNode a -> CNode b
-cMap _ _ EmptyN = EmptyN
-cMap _ f (Collide h kvs) = Collide h (map (\(k, v) => (k, f v)) kvs)
-cMap Z _ (Champ {}) = EmptyN
-cMap (S fuel') f (Champ dMap nMap nd nn entries nodes) =
-  Champ dMap nMap nd nn (vecMap (\(k, v) => (k, f v)) nd entries) (vecMap (cMap fuel' f) nn nodes)
+cMap : (a -> b) -> CNode a -> CNode b
+cMap _ EmptyN = EmptyN
+cMap f (Collide h kvs) = Collide h (map (\(k, v) => (k, f v)) kvs)
+cMap f (Champ dMap nMap nd nn entries nodes) =
+  Champ dMap nMap nd nn (map (\(k, v) => (k, f v)) entries) (children nodes)
+  where
+    children : Vect n (CNode a) -> Vect n (CNode b)
+    children [] = []
+    children (x :: xs) = cMap f x :: children xs
 
 export
 data NameMap : Type -> Type where
@@ -396,7 +299,7 @@ export
 singleton : Name -> v -> NameMap v
 singleton k v =
   let h = hashName k in
-  MkNM (Champ (bit32 (hashChunk h 0)) 0 1 0 (vecSingle (k, v)) emptyVec)
+  MkNM (Champ (bit32 (hashChunk h 0)) 0 1 0 [(k, v)] [])
 
 export
 null : NameMap v -> Bool
@@ -434,7 +337,7 @@ fromList l = foldl (flip (uncurry insert)) empty l
 
 export
 toList : NameMap v -> List (Name, v)
-toList (MkNM root) = cToList maxLevels root []
+toList (MkNM root) = cToList root []
 
 export
 Show v => Show (NameMap v) where
@@ -454,12 +357,12 @@ values = map snd . toList
 export
 implementation Functor NameMap where
   map _ (MkNM EmptyN) = MkNM EmptyN
-  map f (MkNM root)   = MkNM (cMap maxLevels f root)
+  map f (MkNM root)   = MkNM (cMap f root)
 
 ||| Left fold over all entries in the map.
 export
 foldlWithKey : (acc -> Name -> v -> acc) -> acc -> NameMap v -> acc
-foldlWithKey f z (MkNM root) = cFoldl maxLevels f z root
+foldlWithKey f z (MkNM root) = cFoldl f z root
 
 export
 foldlNames : (acc -> Name -> v -> acc) -> acc -> NameMap v -> acc
@@ -492,39 +395,31 @@ export
 filterBy : (Name -> Bool) -> NameMap v -> NameMap v
 filterBy test = foldlWithKey (\acc, k, v => if test k then insert k v acc else acc) empty
 
-cMapMaybeM : Monad m => Nat -> (Name -> m (Maybe a)) -> NameMap a -> CNode v -> m (NameMap a)
-cMapMaybeM _ _ acc EmptyN = pure acc
-cMapMaybeM _ test acc (Collide _ kvs) = loopList acc kvs
+cMapMaybeM : Monad m => (Name -> m (Maybe a)) -> NameMap a -> CNode v -> m (NameMap a)
+cMapMaybeM _ acc EmptyN = pure acc
+cMapMaybeM test acc (Collide _ kvs) = loopList acc kvs
   where
     loopList : NameMap a -> List (Name, v) -> m (NameMap a)
     loopList st [] = pure st
     loopList st ((k, _) :: rest) = do
       Just a <- test k | Nothing => loopList st rest
       loopList (insert k a st) rest
-cMapMaybeM Z _ acc (Champ {}) = pure acc
-cMapMaybeM (S fuel') test acc (Champ _ _ nd nn entries nodes) = do
-  acc1 <- loopEntries entries 0 nd reflexive acc
-  loopNodes nodes 0 nn reflexive acc1
+cMapMaybeM test acc (Champ _ _ _ _ entries nodes) = do
+  acc1 <- loopEntries entries acc
+  loopNodes nodes acc1
   where
-    loopEntries : Vector nd (Name, v) -> (done, left : Nat) -> (0 _ : LTE (done + left) nd) ->
-                  NameMap a -> m (NameMap a)
-    loopEntries _ _ Z _ st = pure st
-    loopEntries es done (S left) fits st = do
-      let 0 next = replace {p = \x => LTE x nd} (sym (plusSuccRightSucc done left)) fits
-          0 lt   = transitive (lteAddRight (S done)) next
-          (k, _) = index1 es (natToFinLT done {prf = lt})
-      Just a <- test k | Nothing => loopEntries es (S done) left next st
-      loopEntries es (S done) left next (insert k a st)
+    loopEntries : Vect n (Name, v) -> NameMap a -> m (NameMap a)
+    loopEntries [] st = pure st
+    loopEntries ((k, _) :: es) st = do
+      Just a <- test k | Nothing => loopEntries es st
+      loopEntries es (insert k a st)
 
-    loopNodes : Vector nn (CNode v) -> (done, left : Nat) -> (0 _ : LTE (done + left) nn) ->
-                NameMap a -> m (NameMap a)
-    loopNodes _ _ Z _ st = pure st
-    loopNodes ns done (S left) fits st = do
-      let 0 next = replace {p = \x => LTE x nn} (sym (plusSuccRightSucc done left)) fits
-          0 lt   = transitive (lteAddRight (S done)) next
-      st' <- cMapMaybeM fuel' test st (index1 ns (natToFinLT done {prf = lt}))
-      loopNodes ns (S done) left next st'
+    loopNodes : Vect n (CNode v) -> NameMap a -> m (NameMap a)
+    loopNodes [] st = pure st
+    loopNodes (x :: xs) st = do
+      st' <- cMapMaybeM test st x
+      loopNodes xs st'
 
 export
 mapMaybeM : Monad m => (Name -> m (Maybe a)) -> NameMap v -> m (NameMap a)
-mapMaybeM test (MkNM root) = cMapMaybeM maxLevels test empty root
+mapMaybeM test (MkNM root) = cMapMaybeM test empty root
