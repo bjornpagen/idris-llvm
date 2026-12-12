@@ -78,17 +78,19 @@ void idris_rt_shard_shutdown_with_stats(IdrisRtShardRuntime *rt,
                                         IdrisRtShardStats *final_stats);
 void idris_rt_shard_stats(const IdrisRtShardRuntime *rt, IdrisRtShardStats *out);
 
-// One executor runs BOTH pinned shard work AND exact range-partitioned parallel loops!
-// Single-thread fast path (`count == 1`) & nested dispatch run inline with 0 locks/wakeups.
+// A range dispatch assigns one contiguous interval to each participant.
+// The caller participates and all callbacks finish before dispatch returns.
 void idris_rt_shard_dispatch(IdrisRtShardRuntime *rt, IdrisRtShardFn fn, void *ctx);
 void idris_rt_shard_dispatch_range(IdrisRtShardRuntime *rt,
                                    uint64_t total_items,
                                    IdrisRtShardRangeFn fn,
                                    void *ctx);
 
-// One exclusive plan per prepared kernel, shape and pool. The caller keeps
-// inputs immutable and lends disjoint output rows until each run returns.
+// Prepare successfully before use. Use one exclusive plan per kernel, shape
+// and pool. Keep args and inputs immutable and lend disjoint output rows
+// until return. Results must be independent of span boundaries and order.
 // No barrier, cross-row dependency or retained pointer is permitted.
+// Finish every run before shutdown. Serial runs bypass pool admission.
 typedef void (*IdrisRtRowFn)(void **args, int64_t begin, int64_t end);
 typedef struct IdrisRtRowPlan {
   uint64_t private_storage[8];
