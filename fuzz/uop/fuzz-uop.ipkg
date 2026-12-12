@@ -1,0 +1,21 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package fuzz-uop
+version = 0.1.0
+
+brief = "Swarm-driven generative 45-op UOp IR fuzzer and 4-way differential oracle"
+authors = "Bjorn Pagen"
+license = "0BSD"
+
+depends = base, contrib, test, idris-test, idris-llvm-uop, idris-linear, idris-array
+
+main = HostMain
+executable = fuzz-uop
+
+modules = FuzzUOp.Model
+        , FuzzUOp.Gen
+        , FuzzUOp.WireGen
+        , FuzzUOp.Oracle
+        , FuzzUOp.Props
+        , FuzzUOp.Native
+        , HostMain

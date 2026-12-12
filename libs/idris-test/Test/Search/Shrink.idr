@@ -90,6 +90,15 @@ public export
 0 shortlexKeyWF : (k : (n : Nat ** Vect n Nat)) -> Accessible ShortlexKeyLT k
 shortlexKeyWF (n ** as) = keyAccStep n (wellFounded n) as (lexVectWF as)
 
+0 notLtOpGte : (x, y : Nat) -> So (not (x < y)) -> LTE y x
+notLtOpGte _ Z _ = LTEZero
+notLtOpGte Z (S _) p = absurd p
+notLtOpGte (S x) (S y) p = LTESucc (notLtOpGte x y p)
+
+0 lteAntisym : {0 x, y : Nat} -> LTE x y -> LTE y x -> x = y
+lteAntisym LTEZero LTEZero = Refl
+lteAntisym (LTESucc p) (LTESucc q) = cong S (lteAntisym p q)
+
 checkLexSuffix : (n : Nat) -> (a, b : Array [<n] Decision) -> (k, start : Nat)
               -> (0 fits : start + k = n)
               -> Maybe (Erased (LexVectLT (decsSuffix k start fits a) (decsSuffix k start fits b)))
@@ -104,11 +113,13 @@ checkLexSuffix n a b (S r) start fits =
       nextFits = trans (plusSuccRightSucc start r) fits
   in case choose (va < vb) of
        Left lt => Just (MkErased (LexHead (ltOpReflectsLT va vb lt)))
-       Right _ => case decEq va vb of
-         Yes eq => case checkLexSuffix n a b r (S start) nextFits of
-           Just (MkErased tailLt) => Just (MkErased (rewrite eq in LexTail tailLt))
-           Nothing                => Nothing
-         No _ => Nothing
+       Right notLt1 => case choose (vb < va) of
+         Left _ => Nothing
+         Right notLt2 =>
+           let 0 eq = lteAntisym (notLtOpGte vb va notLt2) (notLtOpGte va vb notLt1)
+           in case checkLexSuffix n a b r (S start) nextFits of
+             Just (MkErased tailLt) => Just (MkErased (rewrite eq in LexTail tailLt))
+             Nothing                => Nothing
 
 ||| Runtime O(len) comparison producing an erased `ShortlexKeyLT` witness.
 public export
