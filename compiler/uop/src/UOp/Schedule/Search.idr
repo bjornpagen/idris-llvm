@@ -61,7 +61,7 @@ public export
 data ContractionForm : Type where
   FormDenseSingle : ContractionForm
   FormGateUpGeGlu : (rhsUpOffNode : UOpId) -> (rhsUpOffHint : Maybe Nat) -> ContractionForm
-  FormOnlineVocabStage1 : (numChunksNode : UOpId) -> (invTempSlot : Nat) -> (softcapSlot : Nat) ->
+  FormOnlineVocabStage1 : (numChunksNode, chunkColsNode : UOpId) -> (invTempSlot : Nat) -> (softcapSlot : Nat) ->
                           (maskSlot : Maybe Nat) -> (partSumSlot : Nat) -> (partWSlot : Nat) ->
                           (partArgmaxSlot : Nat) -> (chunkAllowFma : Bool) -> ContractionForm
 
@@ -69,8 +69,8 @@ public export
 Eq ContractionForm where
   FormDenseSingle       == FormDenseSingle       = True
   FormGateUpGeGlu n1 h1 == FormGateUpGeGlu n2 h2 = n1 == n2 && h1 == h2
-  FormOnlineVocabStage1 c1 t1 s1 m1 ps1 pw1 pa1 f1 == FormOnlineVocabStage1 c2 t2 s2 m2 ps2 pw2 pa2 f2 =
-    c1 == c2 && t1 == t2 && s1 == s2 && m1 == m2 && ps1 == ps2 && pw1 == pw2 && pa1 == pa2 && f1 == f2
+  FormOnlineVocabStage1 c1 w1 t1 s1 m1 ps1 pw1 pa1 f1 == FormOnlineVocabStage1 c2 w2 t2 s2 m2 ps2 pw2 pa2 f2 =
+    c1 == c2 && w1 == w2 && t1 == t2 && s1 == s2 && m1 == m2 && ps1 == ps2 && pw1 == pw2 && pa1 == pa2 && f1 == f2
   _                     == _                     = False
 
 public export
@@ -78,8 +78,8 @@ Show ContractionForm where
   show FormDenseSingle        = "dense-single"
   show (FormGateUpGeGlu n mh) =
     "gateup-geglu(upOff=v" ++ show n ++ maybe "" (\h => "=" ++ show h) mh ++ ")"
-  show (FormOnlineVocabStage1 nc invT sc msk pSum pW pArg chunkFma) =
-    "online-vocab-stage1(chunks=v" ++ show nc
+  show (FormOnlineVocabStage1 nc cc invT sc msk pSum pW pArg chunkFma) =
+    "online-vocab-stage1(chunks=v" ++ show nc ++ ",chunkCols=v" ++ show cc
     ++ ",invT=p" ++ show invT
     ++ ",softcap=p" ++ show sc
     ++ maybe "" (\m => ",mask=p" ++ show m) msk
@@ -1712,7 +1712,8 @@ parseSeededContraction fg =
     chunkCoverageOk : SM.SortedMap UOpId UOpNode -> UOpId -> UOpId -> UOpId -> Bool
     chunkCoverageOk nm chunkColsId numChunksId vId =
       case (constI64InMap nm chunkColsId, constI64InMap nm numChunksId, constI64InMap nm vId) of
-        (Just cc, Just nc, Just vv) => cc > 0 && nc > 0 && vv > 0 && cc * nc >= vv
+        (Just cc, Just nc, Just vv) =>
+          cc > 0 && nc > 0 && vv > 0 && cc * nc >= vv && cc * nc <= 9223372036854775808
         _                           => True
 
     parseOnlineVocabStage1 : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode -> Nat ->
@@ -1757,7 +1758,7 @@ parseSeededContraction fg =
         then Left (RejectUnsupportedEpilogue "stage-1 chunk reductions must share identical logit and dot-product specification")
         else Right ()
       if not (chunkCoverageOk nm cChunkCols cNumChunks pMax.vExt)
-        then Left (RejectUnsupportedEpilogue "stage-1 cChunkCols * cNumChunks must cover cV")
+        then Left (RejectUnsupportedEpilogue "stage-1 chunks must cover the columns without overflowing signed i64 indices")
         else Right ()
       let rhsStrideOk = case pMax.prod.rhsStorage of
                           RhsStrided False ldB => checkStaticGe nm ldB pMax.vExt
@@ -1806,7 +1807,7 @@ parseSeededContraction fg =
                    (constNatHint nm (Just pMax.vExt) 1)
                    (constNatHint nm (Just pMax.prod.kExt) 1)
                    1 lhsOp rhsOp partMaxSlot outStrideSl TF32 TF32 epi fpc
-          form = FormOnlineVocabStage1 cNumChunks pMax.invTempSlot pMax.softcapSlot pMax.maskSlot
+          form = FormOnlineVocabStage1 cNumChunks cChunkCols pMax.invTempSlot pMax.softcapSlot pMax.maskSlot
                    partSumSlot partWSlot partArgmaxSlot chkFpc.allowFma
       Right (MkVerifiedContraction desc mExt pMax.vExt pMax.prod.kExt
                pMax.prod.lhsAff.strideId (rhsStorageStride pMax.prod.kExt pMax.prod.rhsStorage)
@@ -2525,8 +2526,8 @@ extractContraction fg =
     Right d => Just d
     Left _  => Nothing
 
-candidateContractionSchedules : HwProfile -> ContractionDesc -> List ContractionSchedule
-candidateContractionSchedules hw desc =
+candidateContractionSchedules : HwProfile -> ContractionDesc -> Maybe Nat -> List ContractionSchedule
+candidateContractionSchedules hw desc blockN =
   let packed         = isPackedRepr desc.lhs.repr || isPackedRepr desc.rhs.repr
       canFactorScale = packed && fpContractAllowsMma desc.fpContract && desc.fpContract.allowScaleFactor
       mmaPolicy      = if fpContractAllowsMma desc.fpContract
@@ -2566,9 +2567,7 @@ candidateContractionSchedules hw desc =
       metalCands isM6 =
         let exactCands = [mk 16 16 8 1 1 16 16 False False 0 1 False TileScalarExact False 48]
             mmaCands = case desc.epilogue of
-              -- Stage-1 online vocab reduction lowers onto a fixed 64x64 2x2-simdgroup
-              -- tile across both large and odd-tail M so cross-simdgroup online merge
-              -- scratch stays 4 * 64 * 16B = 4 KiB.
+              -- The cooperative merge consumes two independent column groups.
               CEpiSoftcapOnlineVocab _ _ _ _ _ =>
                 [ mkMetalMma 64 64 32 2 2 128 1 ]
               _ =>
@@ -2579,8 +2578,13 @@ candidateContractionSchedules hw desc =
                       , mkMetalMma 32 32 32 2 2 128 1
                       , mkMetalMma 16 64 32 1 4 128 1
                       ]
-                in if isM6 then baseMma ++ [mkMetalMma 64 128 32 2 4 256 1] else baseMma
-        in if metalAllowsMma then mmaCands ++ exactCands else exactCands
+                in if isM6 || blockN == Just 128
+                     then baseMma ++ [mkMetalMma 64 128 32 2 4 256 1] else baseMma
+        in if not metalAllowsMma then exactCands else
+             case (blockN, desc.epilogue) of
+               (Just width, _) => filter (\s => s.tileN == width) mmaCands
+               (_, CEpiSoftcapOnlineVocab {}) => mmaCands
+               _ => mmaCands ++ exactCands
   in case hw.hwId of
        HwMetalM2Max => metalCands False
        HwMetalM6    => metalCands True
@@ -2606,15 +2610,14 @@ evalContractionCandidate hw desc s0 =
       s2 = { estDecodeOps := decs, estBytesMoved := bytes } s1
   in (s2, ns, checkContractionSchedule hw desc s2)
 
-||| Proof-carrying contraction schedule selector: every returned schedule carries
-||| a `ValidContractionSchedule hw desc` bound to the exact `(hw, desc)` checked
-||| with `estDecodeOps` and `estBytesMoved` populated before proof construction.
-||| Returns `Left` if no legal schedule exists (never invents an unchecked fallback).
+-- A blocked RHS fixes the width of every cooperative tile before ranking.
+-- The emitter consumes the same resource and cost decisions as other callers.
 public export
-selectVerifiedContractionSchedule : (hw : HwProfile) -> (cd : ContractionDesc) ->
+selectVerifiedContractionSchedule : {default Nothing blockN : Maybe Nat} ->
+                                    (hw : HwProfile) -> (cd : ContractionDesc) ->
                                     Either LegalErr (ValidContractionSchedule hw cd)
-selectVerifiedContractionSchedule hw cd =
-  let cands  = candidateContractionSchedules hw cd
+selectVerifiedContractionSchedule {blockN} hw cd =
+  let cands  = candidateContractionSchedules hw cd blockN
       scored = mapMaybe evalOne cands
   in case scored of
        []              => Left ErrKernelNotMmaCompatible
@@ -2642,7 +2645,7 @@ selectContractionSchedule hw desc = map (.sched) (selectVerifiedContractionSched
 public export
 explainContractionSelection : HwProfile -> ContractionDesc -> List String
 explainContractionSelection hw desc =
-  map describe (candidateContractionSchedules hw desc)
+  map describe (candidateContractionSchedules hw desc Nothing)
   where
     describe : ContractionSchedule -> String
     describe s0 =

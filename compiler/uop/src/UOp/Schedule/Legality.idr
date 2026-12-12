@@ -5,6 +5,7 @@ module UOp.Schedule.Legality
 
 import Data.List
 import Data.Nat
+import UOp.Bits
 import UOp.Op
 import UOp.TargetProofs
 import UOp.Schedule.Spec
@@ -188,7 +189,13 @@ contractionSharedBytes desc sched =
   let elemB = mmaInputBytes desc sched.tileKind
       lhsB  = if sched.stageLhsSmem then sched.tileM * (sched.tileK + sched.smemPadElems) * elemB else 0
       rhsB  = if sched.stageRhsSmem then sched.tileK * (sched.tileN + sched.smemPadElems) * elemB else 0
-  in (lhsB + rhsB) * max 1 sched.pipelineStages
+      -- Each column simdgroup contributes three floats and one index per
+      -- row. Row simdgroups divide those rows between them.
+      mergeB = case (sched.tileKind, desc.epilogue) of
+        (TileSimdgroupMma, CEpiSoftcapOnlineVocab {}) =>
+          sched.tileM * sched.sgN * (3 * tyElemBytes TF32 + tyElemBytes (TInt W32 Signed))
+        _ => 0
+  in (lhsB + rhsB) * max 1 sched.pipelineStages + mergeB
 
 -- MMA assigns whole warps to subtiles. Scalar kernels use a thread per output.
 contractionGeometry : HwProfile -> ContractionSchedule -> Bool

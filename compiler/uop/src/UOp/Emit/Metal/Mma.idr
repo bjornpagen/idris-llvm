@@ -171,6 +171,7 @@ formBGuardMacro FormBFmaForbidden = "IDRIS_FORMB_ONLINE_PLAIN_DEFINED"
 record OnlineVocabStage1Plan where
   constructor MkOnlineVocabStage1Plan
   numChunks  : Nat
+  chunkCols  : Nat
   fmaMode    : FormBFmaMode
   pInvTemp   : GpuKernelParam
   pSoftcap   : GpuKernelParam
@@ -272,8 +273,7 @@ parseDenseStoreMode AccF16 outFmt  _       =
 epilogueMatchesKind : CheckedContractionKind -> ContractionEpilogue -> Bool
 epilogueMatchesKind CkDenseSingle                         CEpiNone                           = True
 epilogueMatchesKind (CkGateUpGeGlu _)                     CEpiGeGluHalf                      = True
-epilogueMatchesKind (CkOnlineVocabStage1 _ _ _ _ _ _ _ _) (CEpiSoftcapOnlineVocab _ _ _ _ _) = True
-epilogueMatchesKind (CkOnlineVocabStage1 _ _ _ _ _ _ _ _) CEpiNone                           = True
+epilogueMatchesKind (CkOnlineVocabStage1 _ _ _ _ _ _ _ _ _) (CEpiSoftcapOnlineVocab _ _ _ _ _) = True
 epilogueMatchesKind _                                     _                                  = False
 
 rhsRequiredStride : Bool -> CheckedContraction -> Nat
@@ -282,7 +282,7 @@ rhsRequiredStride False m =
   case m.kind of
     CkDenseSingle                       => m.cols
     CkGateUpGeGlu upOf                  => upOf + m.cols
-    CkOnlineVocabStage1 _ _ _ _ _ _ _ _ => m.cols
+    CkOnlineVocabStage1 _ _ _ _ _ _ _ _ _ => m.cols
 
 parseRhsLayout : ContractionSchedule -> CheckedContraction -> Either String ParsedRhs
 parseRhsLayout tc m =
@@ -354,10 +354,11 @@ parseKindPlan spec tc m pC cEl accFmt =
          require (m.outStride >= m.cols) "Metal MMA output stride must cover matrix columns"
          outFmt <- parseOutFmt cEl
          Right (KindGateUpGeGlu upOff outFmt (natMod m.outStride 2 == 0))
-       CkOnlineVocabStage1 numChunks invTempSlot softcapSlot maskSlot partSumSlot partWSlot partArgmaxSlot chunkAllowFma => do
+       CkOnlineVocabStage1 numChunks chunkCols invTempSlot softcapSlot maskSlot partSumSlot partWSlot partArgmaxSlot chunkAllowFma => do
          require (accFmt == AccF32)
            "Metal MMA AccExactF16 is only supported for dense single contractions (online vocab stage-1 requires FP32 accumulation)"
-         require (numChunks > 0) "Metal online vocab stage-1 requires positive numChunks"
+         require (numChunks > 0 && chunkCols > 0 && m.outStride == numChunks)
+           "Metal online vocab stage-1 requires positive chunks and one output per chunk"
          require (m.cols <= 2147483647) "Metal online vocab stage-1 requires dim_n <= INT32_MAX"
          require (tc.tileM == 64 && tc.tileN == 64 && tc.sgM == 2 && tc.sgN == 2)
            "Metal online vocab stage-1 requires 64x64 tile with 2x2 simdgroups"
@@ -375,7 +376,7 @@ parseKindPlan spec tc m pC cEl accFmt =
              outSlots = [cIdx, partSumSlot, partWSlot, partArgmaxSlot]
          require (all (\o => not (elem o inSlots)) outSlots)
            "Metal online vocab stage-1 output buffers cannot alias input buffers"
-         Right (KindOnlineVocabStage1 (MkOnlineVocabStage1Plan numChunks (formBFmaModeOf chunkAllowFma) pInvT pScap pMask pC pSum pW pArgmx))
+         Right (KindOnlineVocabStage1 (MkOnlineVocabStage1Plan numChunks chunkCols (formBFmaModeOf chunkAllowFma) pInvT pScap pMask pC pSum pW pArgmx))
 
 parseMetalMmaPlan : MetalEmitConfig -> GpuKernelSpec -> IndexedGraph -> CheckedContraction ->
                     Either String MetalMmaPlanInfo
@@ -399,6 +400,10 @@ parseMetalMmaPlan cfg spec ig m = do
            && natMod tc.tileK 8 == 0)
     "Metal MMA tile dimensions must be positive multiples of 8x8 simdgroup tiles"
   require (m.rows > 0 && m.cols > 0 && m.inner > 0) "Metal MMA requires positive matrix extents"
+  -- Every lane computes its tile coordinates before the boundary predicate.
+  require (alignUpNat m.rows tc.tileM <= maxGpuUint32 &&
+           alignUpNat m.cols tc.tileN <= maxGpuUint32)
+    "Metal MMA padded row and column coordinates must fit uint"
   require (m.lhsStride >= m.inner) "Metal MMA LHS stride must cover inner dimension"
   require (not ig.hasImplicitOut) "Metal MMA expects an explicit read-write output buffer"
   require (cIdx /= aIdx && cIdx /= bIdx) "Metal MMA output buffer cannot alias input buffer"
@@ -456,10 +461,10 @@ matrixDims plan =
   let m = plan.contr
   in "constexpr uint dim_m = " ++ show m.rows
      ++ "u, dim_n = " ++ show m.cols
-     ++ "u, dim_k = " ++ show m.inner
-     ++ "u, ld_a = " ++ show m.lhsStride
-     ++ "u, ld_b = " ++ show plan.rhsStride
-     ++ "u, ld_c = " ++ show m.outStride ++ "u;"
+     ++ "u; constexpr ulong dim_k = " ++ show m.inner
+     ++ "ul, ld_a = " ++ show m.lhsStride
+     ++ "ul, ld_b = " ++ show plan.rhsStride
+     ++ "ul, ld_c = " ++ show m.outStride ++ "ul;"
 
 f64GeluCoeffBits : Bits64
 f64GeluCoeffBits = 0x3FA6E4E26D4801F7 -- 0.044715
@@ -487,9 +492,13 @@ emitGeGluHelper =
        , "#endif"
        ]
 
-||| Overflow-safe FP32 softcap and Form-B online statistics push/merge helpers
-||| (`0.0f * inf = NaN`-free, deterministic smallest-index tie-breaking, exact
-||| `-INFINITY` / empty-identity handling), parameterized by `FormBFmaMode`
+argmaxIdentity : String
+argmaxIdentity = mslIdentity AcMin (TInt W32 Signed)
+
+||| An empty part has zero mass and the signed minimum reduction's identity.
+||| A valid negative infinity participates in argmax and gives NaN weight.
+||| Finalize infinite winners only after all parts have merged, since a finite
+||| winner can still replace a negative infinity. Parameterized by `FormBFmaMode`
 ||| so `FormBFmaForbidden` emits plain `((a) * (b) + (c))` with zero `fma(`
 ||| and separate include guards prevent collisions when FMA and non-FMA Stage-1
 ||| kernels appear in the same Metal module.
@@ -514,14 +523,14 @@ emitFormBOnlineHelpers fma =
        , "#ifndef " ++ guard
        , "#define " ++ guard
        , "static inline void " ++ pushFn ++ "(thread float& m, thread float& d, thread float& w, thread int& idx, float z, int c) {"
-       , "  if (z == -INFINITY) { return; }"
+       , "  if (z == -INFINITY) { w = NAN; }"
        , "  if (d <= 0.0f) {"
-       , "    if (isnan(z)) { m = NAN; d = NAN; w = NAN; idx = -1; return; }"
-       , "    m = z; d = 1.0f; w = 0.0f; idx = c;"
+       , "    if (isnan(z)) { m = NAN; d = NAN; w = NAN; idx = " ++ argmaxIdentity ++ "; return; }"
+       , "    m = z; d = 1.0f; idx = c;"
        , "  } else if (z > m) {"
        , "    const float dm = z - m;"
        , "    const float sc = exp(-dm);"
-       , "    w = (sc > 0.0f) ? (" ++ formBMulAdd fma "d" "dm" "w" ++ " * sc) : 0.0f;"
+       , "    if (!isnan(w)) w = (sc > 0.0f) ? (" ++ formBMulAdd fma "d" "dm" "w" ++ " * sc) : 0.0f;"
        , "    d = (sc > 0.0f) ? " ++ formBMulAdd fma "d" "sc" "1.0f" ++ " : 1.0f;"
        , "    m = z;"
        , "    idx = c;"
@@ -536,7 +545,7 @@ emitFormBOnlineHelpers fma =
        , "      d += ex;"
        , "    }"
        , "  } else {"
-       , "    m = NAN; d = NAN; w = NAN; idx = -1;"
+       , "    m = NAN; d = NAN; w = NAN; idx = " ++ argmaxIdentity ++ ";"
        , "  }"
        , "}"
        , "static inline void " ++ mergeFn ++ "("
@@ -544,7 +553,7 @@ emitFormBOnlineHelpers fma =
        , "    float mb, float db, float wb, int ib,"
        , "    thread float& out_m, thread float& out_d, thread float& out_w, thread int& out_i) {"
        , "  if (isnan(da) || isnan(db) || isnan(ma) || isnan(mb)) {"
-       , "    out_m = NAN; out_d = NAN; out_w = NAN; out_i = -1; return;"
+       , "    out_m = NAN; out_d = NAN; out_w = NAN; out_i = " ++ argmaxIdentity ++ "; return;"
        , "  }"
        , "  if (da <= 0.0f) { out_m = mb; out_d = db; out_w = wb; out_i = ib; return; }"
        , "  if (db <= 0.0f) { out_m = ma; out_d = da; out_w = wa; out_i = ia; return; }"
@@ -568,6 +577,7 @@ emitFormBOnlineHelpers fma =
        , "    out_w = wa + wb;"
        , "    out_i = min(ia, ib);"
        , "  }"
+       , "  if (isnan(wa) || isnan(wb)) out_w = NAN;"
        , "}"
        , "#endif"
        ]
@@ -578,12 +588,12 @@ emitTileCoords ind RasterLinear bmE bnE =
 emitTileCoords ind (RasterSerpentineM bandM1) bmE bnE =
   let gS = show (S bandM1) ++ "u"
   in emitLines ind
-       [ "const uint num_m = (dim_m + " ++ bmE ++ " - 1u) / " ++ bmE ++ ", num_n = (dim_n + " ++ bnE ++ " - 1u) / " ++ bnE ++ ";"
+       [ "const uint num_m = 1u + (dim_m - 1u) / " ++ bmE ++ ", num_n = 1u + (dim_n - 1u) / " ++ bnE ++ ";"
        , "uint tile_m = tgid2.y, tile_n = tgid2.x;"
        , "if (num_m > 1u && num_n > 1u) {"
-       , "  const uint lin = tgid2.y * num_n + tgid2.x, grp = lin / (" ++ gS ++ " * num_n);"
-       , "  const uint fm = grp * " ++ gS ++ ", gm = min(num_m - fm, " ++ gS ++ "), ig = lin - fm * num_n;"
-       , "  tile_m = fm + (ig % gm); tile_n = ig / gm;"
+       , "  const uint grp = tgid2.y / " ++ gS ++ ", fm = grp * " ++ gS ++ ", gm = min(num_m - fm, " ++ gS ++ ");"
+       , "  const ulong ig = ulong(tgid2.y - fm) * num_n + tgid2.x;"
+       , "  tile_m = fm + uint(ig % gm); tile_n = uint(ig / gm);"
        , "  if (grp & 1u) tile_n = (num_n - 1u) - tile_n;"
        , "}"
        , "const uint row_base = tile_m * " ++ bmE ++ ", col_base = tile_n * " ++ bnE ++ ";"
@@ -607,6 +617,8 @@ emitMetal4CoopTensorMma raster plan st2 = do
               KindDenseSingle sm => Right (denseStoreOutFmt sm)
               _ => Left "Metal 4 cooperative tensor matmul2d only supports dense single contractions"
   (expLdB, tBExt, sBSlice, trRight) <- metal4RhsSpec plan.rhsLay m
+  require (max m.rows (max m.cols m.inner) <= 2147483647)
+    "Metal 4 cooperative tensor extents must fit int32_t"
   require (m.lhsStride == m.inner && plan.rhsStride == expLdB && m.outStride == m.cols)
     "Metal 4 cooperative tensor matmul2d requires tight row strides"
   require (isDirectHwFmt plan.inFmt)
@@ -750,10 +762,10 @@ emitInteriorKLoop ind plan hasKRem st0 =
                ++ interiorRhsPtrLines plan bBufTy
                ++ [ "for (; kb + BK <= dim_k; kb += BK) {"
                   , "  #pragma clang loop unroll(full)"
-                  , "  for (uint kk = 0u; kk < BK; kk += 8u) { const ulong k = ulong(kb + kk);" ]) st0
+                  , "  for (uint kk = 0u; kk < BK; kk += 8u) { const ulong k = kb + kk;" ]) st0
       st2 = emitLines ind ["  }", "}"] (emitStreamWmmaStep (ind + 2) plan st1)
   in if hasKRem
-       then emitLine ind "}" (emitStreamWmmaStep (S ind) plan (emitLine ind "for (; kb + 8u <= dim_k; kb += 8u) { const ulong k = ulong(kb);" st2))
+       then emitLine ind "}" (emitStreamWmmaStep (S ind) plan (emitLine ind "for (; kb + 8u <= dim_k; kb += 8u) { const ulong k = kb;" st2))
        else st2
 
 boundaryRhsExprs : MetalMmaPlanInfo -> RhsSlice -> (String, String)
@@ -806,7 +818,7 @@ emitBoundaryKLoop ind plan st0 =
                , "for (uint ni = 0u; ni < TN; ++ni) { const uint gc0 = col_base + sg_c + ni * 8u + l_col; okN0[ni] = (gc0 < dim_n); okN1[ni] = (gc0 + 1u < dim_n); cB0[ni] = min(gc0, dim_n - 1u); cB1[ni] = min(gc0 + 1u, dim_n - 1u); }"
                ] ++ bBaseLines ++
                [ "for (; kb + 8u <= dim_k; kb += 8u) {"
-               , "  const ulong k = ulong(kb); " ++ matIn ++ " mA[TM];"
+               , "  const ulong k = kb; " ++ matIn ++ " mA[TM];"
                , "  #pragma clang loop unroll(full)"
                , "  for (uint mi = 0u; mi < TM; ++mi) { if (okM[mi]) {" ]) st0
       st2 = emitLines (ind + 2) (loadPairAssign plan.inFmt plan.alignedA "mA[mi]" (plan.pA.name ++ " + offA[mi] + k")) st1
@@ -854,7 +866,7 @@ emitKTailStep ind plan st0 =
       inTy  = fmtFragTy plan.inFmt
       zIn   = fmtZeroLit plan.inFmt
       st1   = emitLines ind
-                [ "{ " ++ matIn ++ " mA[TM]; const uint k0 = kb + l_col, kr = kb + l_row;"
+                [ "{ " ++ matIn ++ " mA[TM]; const ulong k0 = kb + l_col, kr = kb + l_row;"
                 , "  #pragma clang loop unroll(full)"
                 , "  for (uint mi = 0u; mi < TM; ++mi) {"
                 , "    const uint gr = row_base + sg_r + mi * 8u + l_row; " ++ inTy ++ " a0 = " ++ zIn ++ ", a1 = " ++ zIn ++ ";"
@@ -970,13 +982,29 @@ data SimdgroupEpilogue
   = DenseEpi DenseStoreMode
   | GeGluEpi MmaOutFmt Bool
 
+-- Interior and boundary pointer bases require a complete eight-lane K tile.
+-- A shorter reduction can only use the predicated scalar tail.
+emitKTraversal : Nat -> MetalMmaPlanInfo -> Bool -> MetalState -> MetalState
+emitKTraversal ind plan fullGrid st0 =
+  let m = plan.contr
+      hasKRem = natMod m.inner m.sched.tileK >= 8
+      init = emitLine ind "ulong kb = 0ul;" (emitAccInit ind plan.accFmt (rhsSlicesOf plan.kindPlan) st0)
+      -- Stores need the same coverage decision even for a tail-only product.
+      st = if fullGrid then init else
+             emitLine ind "const bool interiorSG = row_base + sg_r + TM * 8u <= dim_m && col_base + sg_c + TN * 8u <= dim_n;" init
+      tiles = if m.inner < 8 then st
+              else if fullGrid then emitInteriorKLoop ind plan hasKRem st
+              else
+                let sA = emitLine ind "if (interiorSG) {" st
+                    sB = emitInteriorKLoop (S ind) plan hasKRem sA
+                in emitLine ind "}" (emitBoundaryKLoop (S ind) plan (emitLine ind "} else {" sB))
+  in if natMod m.inner 8 == 0 then tiles else emitKTailStep ind plan tiles
+
 emitSimdgroupMma : TileRasterOrder -> MetalMmaPlanInfo -> SimdgroupEpilogue -> MetalState -> MetalState
 emitSimdgroupMma raster plan epi st1 =
   let m        = plan.contr
       tc       = m.sched
       fullGrid = natMod m.rows tc.tileM == 0 && natMod m.cols tc.tileN == 0
-      hasKRem  = natMod m.inner tc.tileK >= 8
-      hasKTail = natMod m.inner 8 /= 0
       st2 = emitLines 1
               [ "constexpr uint BM = " ++ show tc.tileM ++ "u, BN = " ++ show tc.tileN ++ "u, BK = " ++ show tc.tileK ++ "u;"
               , "constexpr uint SGM = " ++ show tc.sgM ++ "u, SGN = " ++ show tc.sgN ++ "u;"
@@ -987,39 +1015,26 @@ emitSimdgroupMma raster plan epi st1 =
                , "const uint sg_r = (simd_id / SGN) * (TM * 8u), sg_c = (simd_id % SGN) * (TN * 8u);"
                , "const uint l_row = ((simd_lane >> 1u) & 3u) + ((simd_lane >> 4u) << 2u), l_col = ((simd_lane & 1u) << 1u) + (((simd_lane >> 3u) & 1u) << 2u);"
                ] (emitTileCoords 1 raster "BM" "BN" st2)
-      st3 = emitLine 1 "uint kb = 0u;" (emitAccInit 1 plan.accFmt (rhsSlicesOf plan.kindPlan) st3a)
-      stK = if fullGrid then
-              emitInteriorKLoop 1 plan hasKRem st3
-            else
-              let sA = emitLines 1 ["const bool interiorSG = (row_base + sg_r + TM * 8u <= dim_m) && (col_base + sg_c + TN * 8u <= dim_n);", "if (interiorSG) {"] st3
-                  sB = emitInteriorKLoop 2 plan hasKRem sA
-              in emitLine 1 "}" (emitBoundaryKLoop 2 plan (emitLine 1 "} else {" sB))
-      stT = if hasKTail then emitKTailStep 1 plan stK else stK
+      stT = emitKTraversal 1 plan fullGrid st3a
       stE = case epi of
               DenseEpi storeMode      => emitDirectStore 1 fullGrid storeMode plan.pC.name stT
               GeGluEpi outFmt evenOut => emitGeGluStore  1 fullGrid evenOut outFmt plan.pC.name stT
   in emitLine 0 "}" stE
 
 -- 5. Fused Stage-1 Tiled Online Vocabulary Projection Emitter
---    Streams disjoint N-tile chunks in registers with zero logits buffer,
---    2-step `simd_shuffle_xor` row combine (`^1u`, `^8u`), and one final
---    2 KiB threadgroup scratch merge per chunk.
+--    Adjacent chunks can share a physical tile. Only columns in the source
+--    chunk contribute to its four partial outputs.
 
-emitVocabPushElem : Nat -> FormBFmaMode -> Maybe GpuKernelParam -> Bool -> String -> String -> MetalState -> MetalState
-emitVocabPushElem ind fma pMask fullGrid gcVar elemIdx st0 =
+emitVocabPushElem : Nat -> FormBFmaMode -> Maybe GpuKernelParam -> String -> String -> MetalState -> MetalState
+emitVocabPushElem ind fma pMask gcVar elemIdx st0 =
   let pushFn = "idris_formb_push_" ++ formBTag fma
       body =
         [ "float _z = acc[mi][ni].thread_elements()[" ++ elemIdx ++ "] * _inv_temp;"
         , "if (_has_softcap) { _z = idris_softcap_f32(_z, _softcap); }"
         , pushFn ++ "(rm[mi], rd[mi], rw[mi], ri[mi], _z, int(" ++ gcVar ++ "));" ]
-      cond = case (fullGrid, pMask) of
-               (True,  Nothing) => Nothing
-               (True,  Just pm) => Just (pm.name ++ "[" ++ gcVar ++ "] != 0")
-               (False, Nothing) => Just (gcVar ++ " < dim_n")
-               (False, Just pm) => Just (gcVar ++ " < dim_n && " ++ pm.name ++ "[" ++ gcVar ++ "] != 0")
-  in case cond of
-       Nothing => emitLine ind "}" (emitLines (S ind) body (emitLine ind "{" st0))
-       Just c  => emitLine ind "}" (emitLines (S ind) body (emitLine ind ("if (" ++ c ++ ") {") st0))
+      cond = gcVar ++ " >= chunk_lo && " ++ gcVar ++ " < chunk_hi" ++
+             maybe "" (\pm => " && " ++ pm.name ++ "[" ++ gcVar ++ "] != 0") pMask
+  in emitLine ind "}" (emitLines (S ind) body (emitLine ind ("if (" ++ cond ++ ") {") st0))
 
 emitVocabAccPush : Nat -> FormBFmaMode -> Bool -> Maybe GpuKernelParam -> MetalState -> MetalState
 emitVocabAccPush ind fma fullGrid pMask st0 =
@@ -1030,8 +1045,8 @@ emitVocabAccPush ind fma fullGrid pMask st0 =
                    , "for (uint ni = 0u; ni < TN; ++ni) {"
                    , "  const uint gc0 = col_base + sg_c + ni * 8u + l_col;"
                    , "  const uint gc1 = gc0 + 1u;" ] s0
-            s2 = emitVocabPushElem (S i) fma pMask fullGrid "gc0" "0" s1
-            s3 = emitVocabPushElem (S i) fma pMask fullGrid "gc1" "1" s2
+            s2 = emitVocabPushElem (S i) fma pMask "gc0" "0" s1
+            s3 = emitVocabPushElem (S i) fma pMask "gc1" "1" s2
         in emitLine i "}" s3
   in if fullGrid then
        let s1 = emitLines ind
@@ -1052,8 +1067,6 @@ emitOnlineVocabStage1Mma plan vp st1 =
       tc       = m.sched
       mergeFn  = "idris_formb_merge_" ++ formBTag vp.fmaMode
       fullGrid = natMod m.rows tc.tileM == 0 && natMod m.cols tc.tileN == 0
-      hasKRem  = natMod m.inner tc.tileK >= 8
-      hasKTail = natMod m.inner 8 /= 0
       st2 = emitLines 1
               [ "constexpr uint BM = " ++ show tc.tileM ++ "u, BN = " ++ show tc.tileN ++ "u, BK = " ++ show tc.tileK ++ "u;"
               , "constexpr uint SGM = " ++ show tc.sgM ++ "u, SGN = " ++ show tc.sgN ++ "u, NUM_CHUNKS = " ++ show vp.numChunks ++ "u;"
@@ -1070,24 +1083,16 @@ emitOnlineVocabStage1Mma plan vp st1 =
               , "const float _inv_temp = " ++ vp.pInvTemp.name ++ ";"
               , "const float _softcap = " ++ vp.pSoftcap.name ++ ";"
               , "const bool _has_softcap = (_softcap > 0.0f);"
-              , "const uint total_n_tiles = (dim_n + BN - 1u) / BN;"
-              , "const uint tiles_per_chunk = (total_n_tiles + NUM_CHUNKS - 1u) / NUM_CHUNKS;"
-              , "const uint nt_start = chunk * tiles_per_chunk;"
-              , "const uint nt_end = min(total_n_tiles, nt_start + tiles_per_chunk);"
+              , "constexpr ulong CHUNK_COLS = " ++ show vp.chunkCols ++ "ul;"
+              , "const ulong chunk_lo = ulong(chunk) * CHUNK_COLS;"
+              , "const ulong chunk_hi = min(ulong(dim_n), chunk_lo + CHUNK_COLS);"
               , "float rm[TM], rd[TM], rw[TM];"
               , "int ri[TM];"
               , "#pragma clang loop unroll(full)"
-              , "for (uint mi = 0u; mi < TM; ++mi) { rm[mi] = -INFINITY; rd[mi] = 0.0f; rw[mi] = 0.0f; ri[mi] = -1; }"
-              , "for (uint nt = nt_start; nt < nt_end; ++nt) {"
-              , "  const uint col_base = nt * BN;" ] st1
-      st3 = emitLine 2 "uint kb = 0u;" (emitAccInit 2 plan.accFmt (rhsSlicesOf plan.kindPlan) st2)
-      stK = if fullGrid then
-              emitInteriorKLoop 2 plan hasKRem st3
-            else
-              let sA = emitLines 2 ["const bool interiorSG = (row_base + sg_r + TM * 8u <= dim_m) && (col_base + sg_c + TN * 8u <= dim_n);", "if (interiorSG) {"] st3
-                  sB = emitInteriorKLoop 3 plan hasKRem sA
-              in emitLine 2 "}" (emitBoundaryKLoop 3 plan (emitLine 2 "} else {" sB))
-      stT = if hasKTail then emitKTailStep 2 plan stK else stK
+              , "for (uint mi = 0u; mi < TM; ++mi) { rm[mi] = -INFINITY; rd[mi] = 0.0f; rw[mi] = 0.0f; ri[mi] = " ++ argmaxIdentity ++ "; }"
+              , "for (ulong col = (chunk_lo / BN) * BN; chunk_lo < chunk_hi && col < chunk_hi; col += BN) {"
+              , "  const uint col_base = uint(col);" ] st1
+      stT = emitKTraversal 2 plan fullGrid st2
       stP = emitLine 1 "}" (emitVocabAccPush 2 vp.fmaMode fullGrid vp.pMask stT)
       stR = emitLines 1
               [ "#pragma clang loop unroll(full)"
@@ -1129,11 +1134,12 @@ emitOnlineVocabStage1Mma plan vp st1 =
               , "        _sm[lr][0], _sd[lr][0], _sw[lr][0], _si[lr][0],"
               , "        _sm[lr][1], _sd[lr][1], _sw[lr][1], _si[lr][1],"
               , "        fm, fd, fw, fi);"
+              , "      if (fd > 0.0f && isinf(fm)) { fd = NAN; fw = NAN; }"
               , "      const ulong out_ix = ulong(gr) * ulong(NUM_CHUNKS) + ulong(chunk);"
               , "      " ++ vp.pPartMax.name ++ "[out_ix] = fm;"
               , "      " ++ vp.pPartSum.name ++ "[out_ix] = fd;"
               , "      " ++ vp.pPartW.name ++ "[out_ix] = fw;"
-              , "      " ++ vp.pPartArgmx.name ++ "[out_ix] = (fd > 0.0f) ? fi : -1;"
+              , "      " ++ vp.pPartArgmx.name ++ "[out_ix] = fi;"
               , "    }"
               , "  }"
               , "}" ] stP

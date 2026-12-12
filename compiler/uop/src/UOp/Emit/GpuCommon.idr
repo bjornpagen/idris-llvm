@@ -25,7 +25,6 @@ import UOp.Op
 import UOp.Pass.Rangeify
 import UOp.Proof.TensorCore
 import UOp.Schedule.Contraction
-import UOp.Schedule.CostModel
 import UOp.Schedule.Legality
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
@@ -367,7 +366,7 @@ data CheckedContractionKind : Type where
   ||| Fused Stage-1 online vocabulary contraction over `numChunks` N-chunks writing
   ||| per-chunk partial `(max, sum, w, argmax)` outputs (`outBufSlot` holds `partMax`),
   ||| carrying `chunkAllowFma` from the chunk reductions' `nfFpContract` permission.
-  CkOnlineVocabStage1 : (numChunks : Nat) -> (invTempSlot : Nat) -> (softcapSlot : Nat) ->
+  CkOnlineVocabStage1 : (numChunks, chunkCols : Nat) -> (invTempSlot : Nat) -> (softcapSlot : Nat) ->
                         (maskSlot : Maybe Nat) -> (partSumSlot : Nat) -> (partWSlot : Nat) ->
                         (partArgmaxSlot : Nat) -> (chunkAllowFma : Bool) -> CheckedContractionKind
 
@@ -375,16 +374,16 @@ public export
 Eq CheckedContractionKind where
   CkDenseSingle   == CkDenseSingle   = True
   CkGateUpGeGlu a == CkGateUpGeGlu b = a == b
-  CkOnlineVocabStage1 nc1 it1 sc1 m1 ps1 pw1 pa1 f1 == CkOnlineVocabStage1 nc2 it2 sc2 m2 ps2 pw2 pa2 f2 =
-    nc1 == nc2 && it1 == it2 && sc1 == sc2 && m1 == m2 && ps1 == ps2 && pw1 == pw2 && pa1 == pa2 && f1 == f2
+  CkOnlineVocabStage1 nc1 w1 it1 sc1 m1 ps1 pw1 pa1 f1 == CkOnlineVocabStage1 nc2 w2 it2 sc2 m2 ps2 pw2 pa2 f2 =
+    nc1 == nc2 && w1 == w2 && it1 == it2 && sc1 == sc2 && m1 == m2 && ps1 == ps2 && pw1 == pw2 && pa1 == pa2 && f1 == f2
   _               == _               = False
 
 public export
 Show CheckedContractionKind where
   show CkDenseSingle         = "dense_single"
   show (CkGateUpGeGlu upOff) = "gate_up_geglu(off=" ++ show upOff ++ ")"
-  show (CkOnlineVocabStage1 nc it sc m ps pw pa fma) =
-    "online_vocab_stage1(chunks=" ++ show nc
+  show (CkOnlineVocabStage1 nc cc it sc m ps pw pa fma) =
+    "online_vocab_stage1(chunks=" ++ show nc ++ ",chunkCols=" ++ show cc
     ++ ",invTemp=p" ++ show it
     ++ ",softcap=p" ++ show sc
     ++ maybe "" (\ms => ",mask=p" ++ show ms) m
@@ -593,7 +592,7 @@ public export
 launchGridRules : LaunchMapping -> (GridAxisRule, GridAxisRule, GridAxisRule)
 launchGridRules (MapTiledMma plan) =
   let gx = case plan.kind of
-             CkOnlineVocabStage1 numChunks _ _ _ _ _ _ _ => numChunks
+             CkOnlineVocabStage1 numChunks _ _ _ _ _ _ _ _ => numChunks
              _                                           => natCeilDiv plan.cols plan.sched.tileN
   in (AxisConst gx, AxisConst (natCeilDiv plan.rows plan.sched.tileM), AxisConst 1)
 launchGridRules (MapGroupPerRow ext _ _)    = (ruleForExtent ext 1, AxisConst 1, AxisConst 1)
@@ -2271,9 +2270,10 @@ scheduledContraction target fg ig = do
         CheckedRhsBlockedN bn =>
           guard (natMod (cast upOff) bn == 0)
       pure (CkGateUpGeGlu (cast upOff))
-    FormOnlineVocabStage1 numChunksNd invT scSl mSl pSumSl pWSl pArgSl chkFma => do
+    FormOnlineVocabStage1 numChunksNd chunkColsNd invT scSl mSl pSumSl pWSl pArgSl chkFma => do
       nc <- constInt64M ig numChunksNd
-      guard (nc > 0 && ldC >= nc)
+      cc <- constInt64M ig chunkColsNd
+      guard (nc <= cast maxGpuUint32 && ldC == nc)
       case rhsStor of
         CheckedRhsStrided tr ldB => guard (ldB >= (if tr then cast k else cast n))
         CheckedRhsBlockedN _     => pure ()
@@ -2297,11 +2297,11 @@ scheduledContraction target fg ig = do
           inSlots  : List Nat
           inSlots  = d.lhs.bufSlot :: d.rhs.bufSlot :: maybe [] (\ms => [ms]) mSl
       guard (allDistinctNat outSlots && all (\o => not (elem o inSlots)) outSlots)
-      pure (CkOnlineVocabStage1 (cast nc) invT scSl mSl pSumSl pWSl pArgSl chkFma)
+      pure (CkOnlineVocabStage1 (cast nc) (cast cc) invT scSl mSl pSumSl pWSl pArgSl chkFma)
   let hw = hwProfileForTarget target
-  vs <- selectScheduleFor hw target.backend d kind rhsStor
+      blockN = case rhsStor of CheckedRhsBlockedN width => Just width; _ => Nothing
+  Right vs <- pure (selectVerifiedContractionSchedule {blockN} hw d) | Left _ => Nothing
   let sc = vs.sched
-  guard (sc.sharedBytes <= target.sharedMemBytes)
   case (target.backend, sc.tileKind) of
     (BackendMetal, TileSimdgroupMma) => do
       let aEl = reprElemTy d.lhs.repr
@@ -2318,25 +2318,20 @@ scheduledContraction target fg ig = do
       guard (not (isPackedRepr d.lhs.repr) && not (isPackedRepr d.rhs.repr))
       guard (not (reprIsTransposed d.lhs.repr))
       guard (aEl == bEl && (aEl == TF32 || aEl == TF16 || aEl == TBF16))
-      guard (case rhsStor of
-               CheckedRhsStrided _ _ => True
-               CheckedRhsBlockedN bn => bn > 0 && bn == sc.tileN)
       guard (case vc.inputRounding of
                InputExact  => True
                InputViaF16 => aEl == TBF16 && d.accTy == TF32)
       guard (case kind of
                CkDenseSingle                       => d.epilogue == CEpiNone
                CkGateUpGeGlu _                     => d.epilogue == CEpiGeGluHalf
-               CkOnlineVocabStage1 _ _ _ _ _ _ _ _ =>
+               CkOnlineVocabStage1 {} =>
                  accPolicy == AccExactF32 && d.accTy == TF32 && d.outTy == TF32
                  && n <= int32MaxVal
                  && sc.tileM == 64 && sc.tileN == 64
                  && sc.sgM == 2 && sc.sgN == 2
                  && sc.threadsX == 128 && sc.threadsY == 1
-                 && sc.tileM * 4 * 16 <= target.sharedMemBytes
                  && (case d.epilogue of
                        CEpiSoftcapOnlineVocab _ _ _ _ _ => True
-                       CEpiNone                         => True
                        _                                => False))
     (BackendPTX, TileAmpereMma) => do
       -- The Ampere emitter uses 16-byte loads, tight strides, exact inputs, and FP32 output.
@@ -2351,37 +2346,6 @@ scheduledContraction target fg ig = do
       guard (mod k 8 == 0 && mod n 8 == 0)
     _ => Nothing
   pure (MkCheckedContraction hw d vs (cast m) (cast n) (cast k) (cast ldA) ldBNat (cast ldC) kind rhsStor vc.inputRounding)
-  where
-    verifyMetalTile : (hw : HwProfile) -> (d : ContractionDesc) -> Nat -> Nat -> Nat -> Nat -> Nat ->
-                      Maybe (ValidContractionSchedule hw d)
-    verifyMetalTile hw d tm tn sm sn tx =
-      let s0 = MkContractionSchedule tm tn 32 sm sn tx 1 False False 0 1 False TileSimdgroupMma False 0 0 0 0
-          s1 = { regsPerThread := estimateContractionRegs hw d s0 } s0
-          (_, decs, bytes) = estimateContractionCost hw d s1
-          s2 = { estDecodeOps := decs, estBytesMoved := bytes } s1
-      in case checkContractionSchedule hw d s2 of
-           Right vs => Just vs
-           Left _   => Nothing
-
-    selectScheduleFor : (hw : HwProfile) -> BackendKind -> (d : ContractionDesc) ->
-                        CheckedContractionKind -> CheckedRhsStorage ->
-                        Maybe (ValidContractionSchedule hw d)
-    selectScheduleFor hw BackendMetal d (CkOnlineVocabStage1 _ _ _ _ _ _ _ _) _ =
-      -- Stage-1 online vocab partitions N in 64-col tiles across 2x2 simdgroups (128x1).
-      verifyMetalTile hw d 64 64 2 2 128
-    selectScheduleFor hw BackendMetal d _ (CheckedRhsBlockedN bn) =
-      case selectVerifiedContractionSchedule hw d of
-        Right vs =>
-          if vs.sched.tileN == bn then Just vs
-          else if bn == 64 then verifyMetalTile hw d 64 64 2 2 128
-          else if bn == 32 then verifyMetalTile hw d 64 32 2 2 128
-          else if bn == 128 then verifyMetalTile hw d 64 128 2 4 256
-          else Nothing
-        Left _ => Nothing
-    selectScheduleFor hw _ d _ _ =
-      case selectVerifiedContractionSchedule hw d of
-        Right vs => Just vs
-        Left _   => Nothing
 
 -- Loop and unroll axes run inside a thread. Counting them as grid axes
 -- makes multiple threads execute the same stores.
@@ -2393,11 +2357,7 @@ isLaunchAxis n = case n.instr of
   _ => False
 
 launchSharedBytes : HwTarget -> LaunchMapping -> Nat
-launchSharedBytes _ (MapTiledMma plan) =
-  case plan.kind of
-    -- 4 simdgroups x tileM rows x 16B `(m, d, w, idx)` online reduction scratch.
-    CkOnlineVocabStage1 _ _ _ _ _ _ _ _ => plan.sched.tileM * 4 * 16
-    _                                   => plan.sched.sharedBytes
+launchSharedBytes _ (MapTiledMma plan) = plan.sched.sharedBytes
 launchSharedBytes _ (MapGroupPerRow _ _ (MergeVocab _)) = 4 * 32 * 4
 launchSharedBytes _ (MapGroupPerRow {}) = 3 * 32 * 4
 launchSharedBytes _ (MapSingleGroup {}) = 3 * 32 * 4
