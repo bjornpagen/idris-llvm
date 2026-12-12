@@ -184,39 +184,90 @@ emitUnitRetST st r = do
 
 -- 1. Single-use producer-consumer pull-array fusion (`ArrayBuild` -> `ArrayIndex`)
 
-findFusiblePairST : ArrST s -> STIdTable s Nat -> List UOpNode -> ST s (Maybe (UOpNode, UOpNode, RegionNode, UOpId))
-findFusiblePairST _ _ [] = pure Nothing
-findFusiblePairST st uses (n :: ns) =
-  case (n.op, n.src) of
-    (OpArrayIndex, prodId :: idxArgs) => do
-      Just prod <- lookupNatMap st.nodes prodId | Nothing => findFusiblePairST st uses ns
-      let InstArrayBuild rk bodyR = prod.instr | _ => findFusiblePairST st uses ns
-      uCnt <- readIdTableOr uses prod.nodeId 0
-      ifST (uCnt /= 1 || length idxArgs /= rk) (findFusiblePairST st uses ns) (do
-        Just body <- lookupNatMap st.rgns bodyR | Nothing => findFusiblePairST st uses ns
-        ifST (length body.params /= rk) (findFusiblePairST st uses ns) (do
-          Just termNd <- lookupNatMap st.nodes body.term | Nothing => findFusiblePairST st uses ns
-          case (termNd.instr, termNd.src) of
-            (InstReturn, [retVal]) => pure (Just (n, prod, body, retVal))
-            _                      => findFusiblePairST st uses ns))
-    _ => findFusiblePairST st uses ns
+-- An induction parameter denotes [0, extent) only inside its own
+-- counted body. A recursive argument has no such evidence here.
+indexDomainST : ArrST s -> STNatMap s UOpId -> UOpNode -> ST s ()
+indexDomainST st bounds n = case (n.instr, n.src) of
+  (InstRange _ body, [ext]) => bind body [ext]
+  (InstReduce _ body, [ext, _]) => bind body [ext]
+  (InstArrayBuild _ body, exts) => bind body exts
+  _ => pure ()
+  where
+    bind : RegionId -> List UOpId -> ST s ()
+    bind rid exts = do
+      Just body <- lookupNatMap st.rgns rid | Nothing => pure ()
+      forEachST (zip body.params exts) (\(iv, ext) => insertNatMap bounds iv ext)
+
+record Pull where
+  constructor MkPull
+  access, producer : UOpId
+  home : RegionId
+  body : RegionNode
+  bindings : List (UOpId, UOpId)
+  value : UOpId
+
+-- A single syntactic use may execute zero or many times. Only a body
+-- with no anchored reads or statements can be skipped or duplicated.
+-- Resolve every index before erasing the original indexing operation.
+pullST : ArrST s -> STIdTable s Nat -> STNatMap s UOpId -> UOpNode -> ST s (Maybe Pull)
+pullST st uses bounds n = do
+  let (OpArrayIndex, prodId :: args) = (n.op, n.src) | _ => pure Nothing
+  Just prod <- lookupNatMap st.nodes prodId | Nothing => pure Nothing
+  let InstArrayBuild rank rid = prod.instr | _ => pure Nothing
+  1 <- readIdTableOr uses prodId 0 | _ => pure Nothing
+  Just body <- lookupNatMap st.rgns rid | Nothing => pure Nothing
+  let [] = body.stmts | _ => pure Nothing
+  Just term <- lookupNatMap st.nodes body.term | Nothing => pure Nothing
+  let (InstReturn, [v]) = (term.instr, term.src) | _ => pure Nothing
+  Just bindings <- bindAxes rank body.params args prod.src | Nothing => pure Nothing
+  pure (Just (MkPull n.nodeId prodId n.home body bindings v))
+  where
+    literal : UOpId -> ST s (Maybe Integer)
+    literal u = do
+      Just nd <- lookupNatMap st.nodes u | Nothing => pure Nothing
+      let InstConst (CBits W64 Signed raw) = nd.instr | _ => pure Nothing
+      pure (Just (interpBits W64 Signed raw))
+
+    binding : UOpId -> UOpId -> UOpId -> ST s (Maybe (UOpId, UOpId))
+    binding p i e = do
+      bound <- lookupNatMap bounds i
+      if bound == Just e
+        then pure (Just (p, i))
+        else do
+          Just v <- literal i | Nothing => pure Nothing
+          Just k <- literal e | Nothing => pure Nothing
+          pure (if 0 <= v && v < k then Just (p, i) else Nothing)
+
+    -- Construct the substitution as we consume the rank. A partial
+    -- zip cannot strand a parameter when the old body is deleted.
+    bindAxes : Nat -> List UOpId -> List UOpId -> List UOpId ->
+               ST s (Maybe (List (UOpId, UOpId)))
+    bindAxes Z [] [] [] = pure (Just [])
+    bindAxes (S rk) (p :: ps) (i :: is) (e :: es) = do
+      Just pair <- binding p i e | Nothing => pure Nothing
+      map (map (pair ::)) (bindAxes rk ps is es)
+    bindAxes _ _ _ _ = pure Nothing
+
+findPullST : ArrST s -> STIdTable s Nat -> STNatMap s UOpId -> List UOpNode -> ST s (Maybe Pull)
+findPullST _ _ _ [] = pure Nothing
+findPullST st uses bounds (n :: ns) = do
+  Just p <- pullST st uses bounds n | Nothing => findPullST st uses bounds ns
+  pure (Just p)
 
 public export
 fuseOnePullArray : FnGraph -> Maybe FnGraph
-fuseOnePullArray fg0 =
-  if isNil fg0.nodes then Nothing
-  else runST (\s => do
+fuseOnePullArray fg0 = runST (\s => do
     st <- loadArrST {s} fg0; nCap <- readSTRef st.nextNId
     uses <- newSTIdTable nCap (the Nat 0)
-    forEachST fg0.nodes (\nd => forEachST nd.src (\u => modifyIdTable uses u S))
-    Just (idxNd, bldNd, bodyRn, retVal0) <- findFusiblePairST st uses fg0.nodes | Nothing => pure Nothing
-    let idxArgs = case idxNd.src of (_ :: rs) => rs; [] => []
-    substMap <- fromListNatMap nCap (zip bodyRn.params idxArgs)
-    retVal <- lookupNatMapOr substMap retVal0 retVal0
-    mhr <- lookupNatMap st.rgns idxNd.home
-    whenJustST mhr (\hr => do hr' <- insertStmtsBeforeUseST st hr idxNd.nodeId bodyRn.stmts; insertNatMap st.rgns hr'.rgnId hr')
-    insertNatMap substMap idxNd.nodeId retVal
-    rehomeBodyAndPruneST st bodyRn idxNd.home substMap [idxNd.nodeId, bldNd.nodeId]
+    bounds <- newSTNatMap nCap
+    forEachST fg0.nodes (\nd => do
+      forEachST nd.src (\u => modifyIdTable uses u S)
+      indexDomainST st bounds nd)
+    Just p <- findPullST st uses bounds fg0.nodes | Nothing => pure Nothing
+    substMap <- fromListNatMap nCap p.bindings
+    retVal <- lookupNatMapOr substMap p.value p.value
+    insertNatMap substMap p.access retVal
+    rehomeBodyAndPruneST st p.body p.home substMap [p.access, p.producer]
     ns <- valuesNatMap st.nodes; rs <- valuesNatMap st.rgns
     pure (Just ({ nodes := ns, regions := rs } fg0)))
 
