@@ -12,7 +12,7 @@
 ||| - Auxiliary SparseCore concurrent MoE routing / gather / scatter / paged-KV hooks
 |||   enforcing asymmetric Push (`wait_src` + mandatory receiver `WaitWrite`) vs Pull
 |||   (`wait_pull` -> destination visible) completion typestates
-||| - Persistent multi-layer megakernel lowering from closed-45-op `UOp.Arena.FnGraph`.
+||| - Verified products and explicitly specified persistent kernels.
 module UOp.Emit.TPU.Mosaic
 
 import Data.List
@@ -20,11 +20,11 @@ import Data.Maybe
 import Data.Nat
 import Data.String
 import UOp.Arena
-import UOp.Bits
 import UOp.Emit.TPU.Types
 import UOp.ExtSym
-import UOp.Op
 import UOp.Proof.TpuV7
+import UOp.Schedule.Contraction
+import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.Typed
 import UOp.Types
@@ -48,30 +48,35 @@ vmemMemRefTy v = formatMemRefTy [v.rows, v.cols] v.dtype SpaceVmem
 hbmSliceTy : HbmRef -> VmemRef -> String
 hbmSliceTy h v = formatMemRefTy [v.rows, v.cols] h.dtype SpaceHbm
 
-||| Emit `tpu.memref_slice` + `tpu.enqueue_dma` (HBM -> VMEM), linearly transitioning
-||| the VMEM stage handle from `DmaIdle` to `DmaInFlight`.
+-- The wait consumes the exact HBM slice enqueued on this stage.
+data PendingSlice : Nat -> Nat -> Type where
+  MkPendingSlice : String -> (1 _ : DmaHandle b s DmaInFlight) -> PendingSlice b s
+
+data PendingStage : Type where
+  MkPendingStage : (a, b : VmemRef) -> (sem : SemId) ->
+    (1 _ : PendingSlice a.refId sem.slot) -> (1 _ : PendingSlice b.refId sem.slot) ->
+    PendingStage
+
 emitHbmToVmemDma :
-  Nat -> HbmRef -> String -> String -> VmemRef -> SemId ->
-  (1 _ : DmaHandle b s DmaIdle) -> MlirBuilder ->
-  LinEmit (DmaHandle b s DmaInFlight)
-emitHbmToVmemDma ind src rowIdx colIdx dst sem h b0 =
+  Nat -> HbmRef -> String -> String -> (dst : VmemRef) -> (sem : SemId) ->
+  MlirBuilder -> LinEmit (PendingSlice dst.refId sem.slot)
+emitHbmToVmemDma ind src rowIdx colIdx dst sem b0 =
   let (slVar, b1) = freshSsa ("slice_" ++ dst.name) b0
       slLine = slVar ++ " = tpu.memref_slice %" ++ src.name ++ "[" ++ rowIdx ++ ", " ++ colIdx ++ "]"
             ++ " : " ++ hbmMemRefTy src ++ " to " ++ hbmSliceTy src dst
       dmaLine = "tpu.enqueue_dma " ++ slVar ++ " to %" ++ dst.name ++ " (%" ++ sem.name ++ ")"
              ++ " : " ++ hbmSliceTy src dst ++ ", " ++ vmemMemRefTy dst
              ++ ", " ++ semMlirType sem.kind
-      b2 = emitMlirLine ind dmaLine (emitMlirLine ind slLine b1)
-  in MkLinEmit (enqueueDmaH DirHbmToVmem h) b2
+      h = enqueueDmaH DirHbmToVmem (mkIdleDma dst.refId sem.slot)
+  in MkLinEmit (MkPendingSlice slVar h) (emitMlirLines ind [slLine, dmaLine] b1)
 
-||| Emit `tpu.wait_dma`, linearly transitioning `DmaInFlight` to `DmaReady`.
 emitWaitHbmDma :
-  Nat -> HbmRef -> VmemRef -> SemId ->
-  (1 _ : DmaHandle b s DmaInFlight) -> MlirBuilder ->
-  LinEmit (DmaHandle b s DmaReady)
-emitWaitHbmDma ind src dst sem h b0 =
-  let line = "tpu.wait_dma %" ++ sem.name ++ " (%" ++ src.name ++ ", %" ++ dst.name ++ ")"
-          ++ " : " ++ semMlirType sem.kind ++ ", " ++ hbmMemRefTy src ++ ", " ++ vmemMemRefTy dst
+  Nat -> HbmRef -> (dst : VmemRef) -> (sem : SemId) ->
+  (1 _ : PendingSlice dst.refId sem.slot) -> MlirBuilder ->
+  LinEmit (DmaHandle dst.refId sem.slot DmaReady)
+emitWaitHbmDma ind src dst sem (MkPendingSlice slice h) b0 =
+  let line = "tpu.wait_dma %" ++ sem.name ++ " (" ++ slice ++ ", %" ++ dst.name ++ ")"
+          ++ " : " ++ semMlirType sem.kind ++ ", " ++ hbmSliceTy src dst ++ ", " ++ vmemMemRefTy dst
   in MkLinEmit (waitDmaH h) (emitMlirLine ind line b0)
 
 ||| Emit VMEM -> HBM async writeback (`tpu.memref_slice` + `tpu.enqueue_dma` + `tpu.wait_dma`)
@@ -95,7 +100,7 @@ emitVmemToHbmWriteback ind src dst rowIdx colIdx sem h0 b0 =
       b2 = emitMlirLines ind [slLine, enqLine, wLine] b1
   in MkLinEmit h3 b2
 
-||| Emit `(8, 128)` VREG-aligned `vector.load` + Ironwood FP8/BF16 MXU `vector.contract`
+||| Emit full-subtile loads and an Ironwood MXU `vector.contract`
 ||| accumulating into FP32. Requires BOTH operand handles in state `DmaReady`,
 ||| making read-before-wait unrepresentable in the emitter itself!
 |||
@@ -111,36 +116,14 @@ emitMxuContractOnReady :
 emitMxuContractOnReady ind vA vB vAcc is256 hA hB b0 =
   let hA' = readVmemH hA
       hB' = readVmemH hB
-      vregInTy  = formatVectorTy [v7Sublanes, v7Lanes] vA.dtype
-      vregAccTy = formatVectorTy [v7Sublanes, v7Lanes] TpuF32
       subDim    = v7SubTileDim
       aSubTy    = formatVectorTy [subDim, subDim] vA.dtype
       bSubTy    = formatVectorTy [subDim, subDim] vB.dtype
       cSubTy    = formatVectorTy [subDim, subDim] TpuF32
-      b1 = emitMlirLine ind
-             ("// (8, 128) VREG-aligned tile loads ("
-              ++ (if is256 then "256x256 Ironwood MXU = 2x2 128x128 sub-tiles"
-                  else "128x128 MXU sub-tile")
-              ++ ")") b0
-      (vregA, b2) = freshSsa "vreg_a_probe" b1
-      (vregB, b3) = freshSsa "vreg_b_probe" b2
-      b4 = emitMlirLines ind
-             [ vregA ++ " = vector.load %" ++ vA.name ++ "[%c0, %c0] : "
-                 ++ vmemMemRefTy vA ++ ", " ++ vregInTy
-             , vregB ++ " = vector.load %" ++ vB.name ++ "[%c0, %c0] : "
-                 ++ vmemMemRefTy vB ++ ", " ++ vregInTy
-             ] b3
-      b5 = if is256
-             then emit2x2Quadrants ind vA vB vAcc aSubTy bSubTy cSubTy b4
-             else emitOneSubTile ind vA vB vAcc "%c0" "%c0" "%c0" aSubTy bSubTy cSubTy b4
-      (vregC, b6) = freshSsa "vreg_acc_head" b5
-      b7 = emitMlirLines ind
-             [ vregC ++ " = vector.load %" ++ vAcc.name ++ "[%c0, %c0] : "
-                 ++ vmemMemRefTy vAcc ++ ", " ++ vregAccTy
-             , "vector.store " ++ vregC ++ ", %" ++ vAcc.name ++ "[%c0, %c0] : "
-                 ++ vmemMemRefTy vAcc ++ ", " ++ vregAccTy
-             ] b6
-  in MkLinEmit (MkLinPair hA' hB') b7
+      b1 = if is256
+             then emit2x2Quadrants ind vA vB vAcc aSubTy bSubTy cSubTy b0
+             else emitOneSubTile ind vA vB vAcc "%c0" "%c0" "%c0" aSubTy bSubTy cSubTy b0
+  in MkLinEmit (MkLinPair hA' hB') b1
   where
     emitOneSubTile : Nat -> VmemRef -> VmemRef -> VmemRef ->
                      String -> String -> String -> String -> String -> String ->
@@ -532,7 +515,8 @@ emitMosaicMegakernel : TpuKernel -> String
 emitMosaicMegakernel k =
   let peakB  = peakVmemBytes k.vmemPlan.plan
       nLay   = layerCount k.layers
-      kTiles = max 1 (natCeilDiv k.kDim k.tileK)
+      pairStep = 2 * k.tileK
+      pairEnd = natDiv k.kDim pairStep * pairStep
       is256  = mxuModeIs256 k.mxuMode
       hbmA   = fromMaybe (MkHbmRef 0 "hbm_lhs" k.mDim k.kDim k.inDType) (listNth 0 k.hbmInputs)
       hbmB   = fromMaybe (MkHbmRef 1 "hbm_rhs" k.kDim k.nDim k.inDType) (listNth 1 k.hbmInputs)
@@ -566,73 +550,92 @@ emitMosaicMegakernel k =
              , "    %c0_i32 = arith.constant 0 : i32"
              , "    %c2_i32 = arith.constant 2 : i32"
              , "    %c3_i32 = arith.constant 3 : i32"
-             , "    %c_tile_k = arith.constant " ++ show k.tileK ++ " : index"
              , "    %c_layers = arith.constant " ++ show nLay ++ " : index"
-             , "    %c_k_tiles_m1 = arith.constant " ++ show (max 1 (minus kTiles 1)) ++ " : index"
+             , "    %m_end = arith.constant " ++ show k.mDim ++ " : index"
+             , "    %n_end = arith.constant " ++ show k.nDim ++ " : index"
+             , "    %c_tile_m = arith.constant " ++ show k.tileM ++ " : index"
+             , "    %c_tile_n = arith.constant " ++ show k.tileN ++ " : index"
+             , "    %c_tile_k = arith.constant " ++ show k.tileK ++ " : index"
+             , "    %pair_step = arith.constant " ++ show pairStep ++ " : index"
+             , "    %pair_end = arith.constant " ++ show pairEnd ++ " : index"
+             , "    %vreg_rows = arith.constant " ++ show v7Sublanes ++ " : index"
              ] initMlirBuilder
       b1 = emitVmemOverlayDecls 2 peakB k.vmemBuffers b0
       b2 = emitExtraScVmemDecls 2 peakB k.sparseCoreOps b1
       -- Open persistent multi-layer megakernel loop (single dispatch across all transformer layers)
-      b3 = emitMlirLine 2 "scf.for %layer = %c0 to %c_layers step %c1 {" b2
+      b3 = emitMlirLines 2
+             [ "scf.for %layer = %c0 to %c_layers step %c1 {"
+             , "  scf.for %row = %c0 to %m_end step %c_tile_m {"
+             , "    scf.for %col = %c0 to %n_end step %c_tile_n {"
+             ] b2
       b4 = case (lookupVmemByName "vmem_a_s0" k.vmemBuffers,
                  lookupVmemByName "vmem_b_s0" k.vmemBuffers,
                  lookupVmemByName "vmem_a_s1" k.vmemBuffers,
                  lookupVmemByName "vmem_b_s1" k.vmemBuffers,
                  lookupVmemByName "vmem_acc"  k.vmemBuffers) of
              (Just vA0, Just vB0, Just vA1, Just vB1, Just vAcc) =>
-               emitCorePipeline 3 hbmA hbmB hbmOut vA0 vB0 vA1 vB1 vAcc
+               emitCorePipeline 5 pairEnd hbmA hbmB hbmOut vA0 vB0 vA1 vB1 vAcc
                  semD0 semD1 semOut semBar semIS semIR is256 k b3
              _ => b3
       b5 = emitMlirLines 0
-             [ "    }"
+             [ "        }"
+             , "      }"
+             , "    }"
              , "    return"
              , "  }"
              , "}"
              ] b4
   in finishMlir b5
   where
+    startStage : Nat -> HbmRef -> HbmRef -> VmemRef -> VmemRef -> SemId -> String ->
+                 MlirBuilder -> LinEmit PendingStage
+    startStage ind hA hB a b sem off builder =
+      let MkLinEmit lhs s1 = emitHbmToVmemDma ind hA "%row" off a sem builder
+          MkLinEmit rhs s2 = emitHbmToVmemDma ind hB off "%col" b sem s1
+      in MkLinEmit (MkPendingStage a b sem lhs rhs) s2
+
+    finishStage : Nat -> HbmRef -> HbmRef -> VmemRef -> Bool -> (1 _ : PendingStage) ->
+                  MlirBuilder -> MlirBuilder
+    finishStage ind hA hB acc wide (MkPendingStage a b sem lhs rhs) builder =
+      let MkLinEmit x s1 = emitWaitHbmDma ind hA a sem lhs builder
+          MkLinEmit y s2 = emitWaitHbmDma ind hB b sem rhs s1
+          MkLinEmit (MkLinPair u v) s3 = emitMxuContractOnReady ind a b acc wide x y s2
+          () = closeDma (releaseDmaH u)
+          () = closeDma (releaseDmaH v)
+      in s3
+
     emitCorePipeline :
-      Nat -> HbmRef -> HbmRef -> HbmRef ->
+      Nat -> Nat -> HbmRef -> HbmRef -> HbmRef ->
       VmemRef -> VmemRef -> VmemRef -> VmemRef -> VmemRef ->
       SemId -> SemId -> SemId -> SemId -> SemId -> SemId ->
       Bool -> TpuKernel -> MlirBuilder -> MlirBuilder
-    emitCorePipeline ind hA hB hOut vA0 vB0 vA1 vB1 vAcc sD0 sD1 sOut sBar sIS sIR is256 kern b0 =
-      -- Linear DMA handles enforcing `Idle -> InFlight -> Ready -> Idle` throughout
-      let hA0_idle = mkIdleDma vA0.refId sD0.slot
-          hB0_idle = mkIdleDma vB0.refId sD0.slot
-          hA1_idle = mkIdleDma vA1.refId sD1.slot
-          hB1_idle = mkIdleDma vB1.refId sD1.slot
-          -- Prologue: async HBM -> VMEM prefetch of k = 0 into Stage 0
-          bP0 = emitMlirLine ind "// Prologue: async HBM -> VMEM prefetch of K-tile 0 into Stage 0" b0
-          MkLinEmit hA0_inf bP1 = emitHbmToVmemDma ind hA "%c0" "%c0" vA0 sD0 hA0_idle bP0
-          MkLinEmit hB0_inf bP2 = emitHbmToVmemDma ind hB "%c0" "%c0" vB0 sD0 hB0_idle bP1
-          -- Steady-state double-buffered K-loop: overlap Stage 1 prefetch with Stage 0 MXU compute
-          bL0 = emitMlirLines ind
-                  [ "// Steady-state double-buffered ping-pong K-loop (overlap DMA Stage 1 with MXU Stage 0)"
-                  , "scf.for %k_idx = %c0 to %c_k_tiles_m1 step %c1 {"
-                  , "  %k_next = arith.addi %k_idx, %c1 : index"
-                  , "  %k_next_off = arith.muli %k_next, %c_tile_k : index"
-                  ] bP2
-          MkLinEmit hA1_inf bL1 = emitHbmToVmemDma (S ind) hA "%c0" "%k_next_off" vA1 sD1 hA1_idle bL0
-          MkLinEmit hB1_inf bL2 = emitHbmToVmemDma (S ind) hB "%k_next_off" "%c0" vB1 sD1 hB1_idle bL1
-          MkLinEmit hA0_rdy bL3 = emitWaitHbmDma (S ind) hA vA0 sD0 hA0_inf bL2
-          MkLinEmit hB0_rdy bL4 = emitWaitHbmDma (S ind) hB vB0 sD0 hB0_inf bL3
-          MkLinEmit (MkLinPair hA0_r2 hB0_r2) bL5 =
-            emitMxuContractOnReady (S ind) vA0 vB0 vAcc is256 hA0_rdy hB0_rdy bL4
-          -- Release Stage 0 handles cleanly before loop backedge
-          () = closeDma (releaseDmaH hA0_r2)
-          () = closeDma (releaseDmaH hB0_r2)
-          bL6 = emitMlirLine ind "}" bL5
-          -- Epilogue: drain prefetched Stage 1, run final MXU tile + VPU epilogue
-          bE0 = emitMlirLine ind "// Epilogue: drain prefetched Stage 1 and finalize MXU tile" bL6
-          MkLinEmit hA1_rdy bE1 = emitWaitHbmDma ind hA vA1 sD1 hA1_inf bE0
-          MkLinEmit hB1_rdy bE2 = emitWaitHbmDma ind hB vB1 sD1 hB1_inf bE1
-          MkLinEmit (MkLinPair hA1_r2 hB1_r2) bE3 =
-            emitMxuContractOnReady ind vA1 vB1 vAcc is256 hA1_rdy hB1_rdy bE2
-          () = closeDma (releaseDmaH hA1_r2)
-          () = closeDma (releaseDmaH hB1_r2)
+    emitCorePipeline ind pairEnd hA hB hOut vA0 vB0 vA1 vB1 vAcc sD0 sD1 sOut sBar sIS sIR is256 kern b0 =
+      let vecTy = formatVectorTy [v7Sublanes, v7Lanes] TpuF32
+          cleared = emitMlirLines ind
+            [ "%zero = arith.constant dense<0.000000e+00> : " ++ vecTy
+            , "scf.for %i = %c0 to %c_tile_m step %vreg_rows {"
+            , "  scf.for %j = %c0 to %c_tile_n step %c128 {"
+            , "    vector.store %zero, %" ++ vAcc.name ++ "[%i, %j] : "
+                ++ vmemMemRefTy vAcc ++ ", " ++ vecTy
+            , "  }"
+            , "}"
+            ] b0
+          -- Each iteration owns two stages. Both are drained before the backedge.
+          paired = if pairEnd == 0 then cleared else
+            let s0 = emitMlirLines ind
+                       [ "scf.for %k = %c0 to %pair_end step %pair_step {"
+                       , "  %k_next = arith.addi %k, %c_tile_k : index"
+                       ] cleared
+                MkLinEmit p s1 = startStage (S ind) hA hB vA0 vB0 sD0 "%k" s0
+                MkLinEmit q s2 = startStage (S ind) hA hB vA1 vB1 sD1 "%k_next" s1
+                s3 = finishStage (S ind) hA hB vAcc is256 p s2
+                s4 = finishStage (S ind) hA hB vAcc is256 q s3
+            in emitMlirLine ind "}" s4
+          reduced = if pairEnd == kern.kDim then paired else
+            let MkLinEmit p s1 = startStage ind hA hB vA0 vB0 sD0 "%pair_end" paired
+            in finishStage ind hA hB vAcc is256 p s1
           -- VPU fused epilogue
-          bE4 = emitVpuEpilogue ind kern.epilogue vAcc bE3
+          bE4 = emitVpuEpilogue ind kern.epilogue vAcc reduced
           -- Phase-overlay barriers before switching to Phase 1 (SparseCore) / Phase 2 (ICI)
           bPh = emitPhaseBarriers ind sBar kern.vmemBuffers bE4
           -- Auxiliary SparseCore concurrent ops (asymmetric Push WaitWrite + Pull)
@@ -641,118 +644,46 @@ emitMosaicMegakernel k =
           bIci = emitIciCollectivesMosaic ind vAcc vAcc sIS sIR kern.iciCollectives bSc
           -- Final async VMEM -> HBM writeback
           hOut0 = mkIdleDma vAcc.refId sOut.slot
-          MkLinEmit hOut1 bFin = emitVmemToHbmWriteback ind vAcc hOut "%c0" "%c0" sOut hOut0 bIci
+          MkLinEmit hOut1 bFin = emitVmemToHbmWriteback ind vAcc hOut "%row" "%col" sOut hOut0 bIci
           () = closeDma hOut1
       in bFin
 
--- 4. Direct `UOp.Arena.FnGraph` -> Persistent Multi-Layer Mosaic Megakernel Lowering
+-- DMA slices have no tail mask. The two MXU modes each cover a whole cube.
+chooseMxuTile : Nat -> Nat -> Nat -> Either TpuEmitErr Nat
+chooseMxuTile m n k =
+  let dims = [m, n, k] in
+  case find (\d => natMod d v7SubTileDim /= 0) dims of
+    Just bad => Left (ErrMxuDimNotMultiple128 bad)
+    Nothing => Right (if all (\d => natMod d v7MxuDim == 0) dims then v7MxuDim else v7SubTileDim)
 
+||| One product binds exactly two inputs and one output. Additional layers,
+||| collectives and auxiliary buffers require an explicit TpuKernelSpec.
 public export
-record MosaicEmitResult where
-  constructor MkMosaicEmitResult
-  kernel       : TpuKernel
-  mosaicMlir   : String
-  peakVmemB    : Nat
-  vmemCapB     : Nat
-  usesMxu256   : Bool
-  numLayers    : Nat
-
-constNatUOp : List UOpNode -> UOpId -> Maybe Nat
-constNatUOp ns uid =
-  case lookupNode uid ns of
-    Just nd =>
-      case nd.arg of
-        ArgConst (CBits w Signed raw) =>
-          let v = interpBits w Signed raw
-          in if v > 0 then Just (cast v) else Nothing
-        ArgConst (CBits w Unsigned raw) =>
-          let v = interpBits w Unsigned raw
-          in if v > 0 then Just (cast v) else Nothing
-        _ => Nothing
-    Nothing => Nothing
-
-rangeExtentsUOp : List UOpNode -> List Nat
-rangeExtentsUOp ns = go ns
+lowerUOpToMosaic : VerifiedKernel -> Either TpuEmitErr TpuKernel
+lowerUOpToMosaic checked = do
+  let fg = checked.graph
+      ProductForm vc 0 (Right shape) = kernelForm checked
+        | _ => unsupported RuleUnsupportedEpilogue "expected a direct product with a +0 seed"
+      d = vc.desc
+      (BoundNat mD, BoundNat nD, BoundNat kD) = (shape.rows, shape.cols, shape.inner)
+        | _ => unsupported RuleNonStaticShape "Mosaic requires static tile extents"
+      RhsStrided False _ = vc.rhsStorage
+        | _ => unsupported RuleIndexedOperand "Mosaic expects a row-major RHS"
+  -- The DMA descriptor fixes the buffer order, pitches and output type.
+  if (d.lhs.bufSlot, d.rhs.bufSlot, d.outBufSlot) /= (0, 1, 2)
+     || map snd fg.params /= [Borrow, Borrow, Unique]
+     || (shape.lhsPitch, shape.rhsPitch, shape.outPitch) /= (shape.inner, shape.cols, shape.cols)
+    then unsupported RuleIndexedOperand "expected tight LHS, RHS and unique output in that order"
+    else pure ()
+  inDt <- case (reprElemTy d.lhs.repr, vc.inputRounding, d.accTy, d.outTy) of
+    (TF32, InputExact, TF32, TF32) => Right TpuF32
+    (TBF16, InputExact, TF32, TF32) => Right TpuBF16
+    _ => unsupported RuleUnsupportedDType "expected exact F32 or BF16 inputs and F32 accumulation and output"
+  _ <- requireDotArith fg.fnName True (tpuFpArithmetic d.fpContract)
+  tile <- chooseMxuTile mD nD kD
+  buildTpuKernel (MkTpuKernelSpec fg.fnName 1 DoubleBuffered
+    mD nD kD tile tile tile inDt TpuF32 v7VmemPerCoreBytes [] [] False 0 0 TpuEpiNone)
   where
-    go : List UOpNode -> List Nat
-    go [] = []
-    go (nd :: rest) =
-      case (nd.op, nd.src) of
-        (OpRange, extId :: _) =>
-          case constNatUOp ns extId of
-            Just e  => e :: go rest
-            Nothing => go rest
-        _ => go rest
-
-reduceExtentUOp : List UOpNode -> Maybe Nat
-reduceExtentUOp ns = go ns
-  where
-    go : List UOpNode -> Maybe Nat
-    go [] = Nothing
-    go (nd :: rest) =
-      case (nd.op, nd.src) of
-        (OpReduce, extId :: _) => constNatUOp ns extId
-        _ => go rest
-
-hasUOpAlu : AluOp -> List UOpNode -> Bool
-hasUOpAlu target = any (\nd => nd.op == OpAlu && nd.arg == ArgAlu target)
-
-inferUOpEpilogue : List UOpNode -> TpuEpilogue
-inferUOpEpilogue ns =
-  if hasUOpAlu AluSqrt ns then TpuEpiRmsNorm "1.000000e-05"
-  else if hasUOpAlu AluExp ns && hasUOpAlu AluFDiv ns then TpuEpiSilu
-  else if hasUOpAlu AluMax ns then TpuEpiRelu
-  else TpuEpiNone
-
-inferParamDTypes : List (Ty, a) -> (TpuDType, TpuDType)
-inferParamDTypes ps =
-  let arrs = mapMaybe extract ps
-  in (fromMaybe TpuF8E4M3FN (head' arrs), fromMaybe TpuF32 (last' arrs))
-  where
-    extract : (Ty, a) -> Maybe TpuDType
-    extract (TArray _ el, _)  = Just (tpuDTypeFromUOpTy el)
-    extract (TLArray _ el, _) = Just (tpuDTypeFromUOpTy el)
-    extract _                 = Nothing
-
-chooseMxuTile : Nat -> Nat
-chooseMxuTile ext = if ext >= 256 && natMod ext 256 == 0 then 256 else 128
-
-||| Lower a closed-45-op `UOp.Arena.FnGraph` directly into a verified persistent
-||| multi-layer Ironwood+ Mosaic TPU megakernel (`64 MiB/core` VMEM, widened
-||| `256x256` MXU with `2x2` `128x128` sub-tiles, double-buffered DMA, phase overlays,
-||| ICI RDMA, and optional SparseCore MoE routing/gather).
-public export
-lowerUOpToMosaic :
-  (numLayers : Nat) ->
-  FnGraph ->
-  List IciCollective ->
-  (enableSparseMoE : Bool) ->
-  Either TpuEmitErr MosaicEmitResult
-lowerUOpToMosaic numLayers fg colls enableMoE = do
-  let exts = rangeExtentsUOp fg.nodes
-  (mD, nD, kD) <- case (exts, reduceExtentUOp fg.nodes) of
-                    (m :: n :: _, Just k)  => Right (m, n, k)
-                    (m :: n :: _, Nothing) => Right (m, n, 256)
-                    (m :: _,      Just k)  => Right (m, 256, k)
-                    _ => Left (ErrMalformedGraph ("missing UOp OpRange extents in " ++ fg.fnName))
-  let (inDt, outDt) = inferParamDTypes fg.params
-      tM = chooseMxuTile mD
-      tN = chooseMxuTile nD
-      tK = chooseMxuTile kD
-      scratches =
-        [ ("vmem_phase0_attn_scratch", tM, tN, TpuF32)
-        , ("vmem_phase1_moe_scratch",  tM, tN, inDt)
-        , ("vmem_phase2_ici_scratch",  tM, tN, TpuF32)
-        ]
-      spec = MkTpuKernelSpec
-               fg.fnName numLayers DoubleBuffered
-               mD nD kD tM tN tK
-               inDt outDt
-               v7VmemPerCoreBytes
-               scratches colls enableMoE 64 2
-               (inferUOpEpilogue fg.nodes)
-  kern <- buildTpuKernel spec
-  let mlir = emitMosaicMegakernel kern
-  Right (MkMosaicEmitResult
-    kern mlir (peakVmemBytes kern.vmemPlan.plan) kern.vmemPlan.plan.vmemCap
-    (mxuModeIs256 kern.mxuMode) (layerCount kern.layers))
+    unsupported : TpuRefusalRule -> String -> Either TpuEmitErr a
+    unsupported rule why = Left (ErrUnsupported (MkTpuRefusal why checked.graph.fnName rule
+      "use a supported contiguous product or an explicit TPU kernel specification"))

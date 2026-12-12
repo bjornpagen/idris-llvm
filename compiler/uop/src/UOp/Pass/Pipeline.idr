@@ -202,18 +202,38 @@ lowerFrames target plan = do
   verified <- checkStage "tail+frames(PostFrames)" PhPostFrames frames
   Right (verified, ts, fs)
 
+||| The last portable program, before introducing native stack addresses.
+||| Keep layouts and the target together until the frame planner consumes them.
 export
-runMiddleEndOpts : Bool -> HwTarget -> UIRModule -> Either PipelineError PipelineResult
-runMiddleEndOpts skipRewrite target raw = do
+data PreparedProgram : Type where
+  Prepared : HwTarget -> MemoryPlan -> DefuncStats -> InlineStats -> RewriteStats ->
+             StrWriterStats -> ArraysStats -> Nat -> MemoryStats -> PreparedProgram
+
+export
+memoryProgram : PreparedProgram -> VerifiedModule PhPostMemory
+memoryProgram (Prepared _ plan _ _ _ _ _ _ _) = plan.program
+
+export
+prepareMiddleEnd : Bool -> HwTarget -> UIRModule -> Either PipelineError PreparedProgram
+prepareMiddleEnd skipRewrite target raw = do
   input <- checkStage "input(PreDefunc)" PhPreDefunc raw
   (closed, ds) <- closeFunctions input
   (inlined, is0) <- inlineFunctions closed
   (rewritten, rs, n, sw) <- rewriteFunctions skipRewrite target inlined
   (arrays, as0) <- lowerArrays target rewritten
   (plan, promoted, ms) <- lowerMemory target arrays
-  (frames, ts, fs) <- lowerFrames target plan
   let is1 = { cafsMemoized $= (+ n) } is0
+  Right (Prepared target plan ds is1 rs sw as0 promoted ms)
+
+export
+finishMiddleEnd : PreparedProgram -> Either PipelineError PipelineResult
+finishMiddleEnd (Prepared target plan ds is1 rs sw as0 promoted ms) = do
+  (frames, ts, fs) <- lowerFrames target plan
   Right (MkPipelineResult frames (MkPipelineStats ds is1 rs sw as0 promoted ms ts fs))
+
+export
+runMiddleEndOpts : Bool -> HwTarget -> UIRModule -> Either PipelineError PipelineResult
+runMiddleEndOpts skipRewrite target raw = prepareMiddleEnd skipRewrite target raw >>= finishMiddleEnd
 
 export
 runMiddleEnd : HwTarget -> UIRModule -> Either PipelineError PipelineResult

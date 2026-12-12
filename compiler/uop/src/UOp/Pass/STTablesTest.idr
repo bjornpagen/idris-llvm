@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Contract & oracle-based differential test suite for `STTables` and `STDbm`.
 ||| Tests growth/clear, worklist dedup/requeue/visit-once, union-find path
-||| halving, bit-matrix Warshall closure, and DBM closure/contradiction/rollback
+||| halving, and DBM closure/contradiction/rollback
 ||| against independent pure reference models (100% total, tail-recursive).
 module UOp.Pass.STTablesTest
 
@@ -44,10 +44,6 @@ natMem : Nat -> List Nat -> Bool
 natMem _ [] = False; natMem k (x :: xs) = if k == x then True else natMem k xs
 
 natAdd : Nat -> List Nat -> List Nat; natAdd k xs = if natMem k xs then xs else k :: xs
-
-natDelGo : Nat -> List Nat -> List Nat -> List Nat
-natDelGo _ [] acc = revGo acc []
-natDelGo k (x :: xs) acc = if k == x then natDelGo k xs acc else natDelGo k xs (x :: acc)
 
 eqListNat : List Nat -> List Nat -> Bool
 eqListNat [] [] = True; eqListNat (x :: xs) (y :: ys) = if x == y then eqListNat xs ys else False; eqListNat _ _ = False
@@ -96,7 +92,8 @@ testNatMapAndIdTable = runST (\s => do
   a0 <- readIdTableOr t 0 0; a1 <- readIdTableOr t 1 0
   a15 <- readIdTableOr t 15 0; a16 <- readIdTable t 16
   tot <- foldIdTable (\acc, _, x => acc + x) 0 t
-  fillIdTable t 3; tot2 <- foldIdTable (\acc, _, x => acc + x) 0 t
+  forRangeST 0 (idTableCap t) (\i => writeIdTable t i 3)
+  tot2 <- foldIdTable (\acc, _, x => acc + x) 0 t
   ok <- readSTRef okRef
   pure (if ok && allMatch && eqListNat c70 [3, 2, 1] && isNothing r0 && a0 == 1 && a1 == 10 && a15 == 7
            && isNothing a16 && tot == 148 && tot2 == 48
@@ -186,55 +183,7 @@ testUnionFind = runST (\s => do
            && szReset == 1 && ok
           then Right "PASS: STUnionFind (64-chain path halving + 240-op partition oracle)" else Left "FAIL: STUnionFind"))
 
--- 4. STBitMatrix row-op differential oracle + 70-node Warshall transitive closure
-
-testBitMatrix : Either String String
-testBitMatrix = runST (\s => do
-  m0 <- newSTBitMatrix {s} 0 70; setMatrixBit m0 0 0; t0 <- testMatrixBit m0 0 0
-  bm <- newSTBitMatrix 12 130; ref <- newSTIdTable 12 (the (List Nat) [])
-  seedRef <- newSTRef (the Bits64 0x9e3779b97f4a7c15); okRef <- newSTRef True
-  forRangeST 0 180 (\_ => do
-    sd <- readSTRef seedRef
-    let (op, sd1) = drawMod sd 7; (r1, sd2) = drawMod sd1 12
-        (r2, sd3) = drawMod sd2 12; (c, sd4) = drawMod sd3 130
-    writeSTRef seedRef sd4; l1 <- readIdTableOr ref r1 []; l2 <- readIdTableOr ref r2 []
-    ifST (op == 0 || op == 1) (do setMatrixBit bm r1 c; writeIdTable ref r1 (natAdd c l1))
-      (ifST (op == 2) (do clearMatrixBit bm r1 c; writeIdTable ref r1 (natDelGo c l1 []))
-        (ifST (op == 3)
-          (do chg <- orMatrixRow bm r1 r2
-              let merged = foldl (\acc, x => natAdd x acc) l1 l2
-                  wantChg = r1 /= r2 && length merged /= length l1
-              writeIdTable ref r1 (if r1 == r2 then l1 else merged)
-              whenST (chg /= wantChg) (writeSTRef okRef False))
-          (ifST (op == 4) (do diffMatrixRow bm r1 r2; writeIdTable ref r1 (foldl (\acc, x => natDelGo x acc []) l1 l2))
-            (ifST (op == 5)
-              (do andMatrixRow bm r1 r2
-                  whenST (r1 /= r2) (writeIdTable ref r1 (foldl (\acc, x => if natMem x l2 then x :: acc else acc) [] l1)))
-              (do copyMatrixRow bm r1 r2; whenST (r1 /= r2) (writeIdTable ref r1 l2)))))))
-  forRangeST 0 12 (\r => do
-    want <- readIdTableOr ref r []; cnt <- rowCountMatrix bm r; emp <- rowIsEmptyMatrix bm r
-    whenST (cnt /= length want || emp /= null want) (writeSTRef okRef False)
-    seenRef <- newSTRef (the (List Nat) [])
-    forEachRowBit bm r (\c => modifySTRef seenRef (c ::))
-    got <- map (\xs => revGo xs []) (readSTRef seenRef)
-    whenST (length got /= length want || not (allList (\c => natMem c want) got)) (writeSTRef okRef False))
-  -- 70-node Warshall closure (crossing word boundary) vs independent VisitOnce BFS
-  g <- newSTBitMatrix 70 70; adj <- newSTIdTable 70 (the (List Nat) []); sdG <- newSTRef (the Bits64 0x0123456789abcdef)
-  forRangeST 0 110 (\_ => do
-    sd <- readSTRef sdG; let (u, sd1) = drawMod sd 70; (v, sd2) = drawMod sd1 70
-    writeSTRef sdG sd2; setMatrixBit g u v; modifyIdTable adj u (natAdd v))
-  setMatrixBit g 0 33; modifyIdTable adj 0 (natAdd 33); setMatrixBit g 33 69; modifyIdTable adj 33 (natAdd 69)
-  setMatrixBit g 69 0; modifyIdTable adj 69 (natAdd 0); transitiveClosureMatrix g; bfs <- newVisitWorklist 70
-  forRangeST 0 70 (\src => do
-    clearWorklist bfs; ns0 <- readIdTableOr adj src []; pushAllWorklist bfs ns0
-    drainVisitOnce bfs (\u => do ns <- readIdTableOr adj u []; pushAllWorklist bfs ns)
-    forRangeST 0 70 (\dst => do
-      got <- testMatrixBit g src dst; want <- isVisited bfs dst; whenST (got /= want) (writeSTRef okRef False)))
-  ok <- readSTRef okRef
-  pure (if not t0 && ok
-          then Right "PASS: STBitMatrix (180-op 12x130 row oracle + 70-node Warshall closure)" else Left "FAIL: STBitMatrix"))
-
--- 5. STDbm: pure mathematical Floyd-Warshall oracle + targeted edge/soundness tests
+-- 4. STDbm: pure mathematical Floyd-Warshall oracle + targeted edge/soundness tests
 
 minOpt : Maybe Integer -> Maybe Integer -> Maybe Integer
 minOpt Nothing b = b; minOpt a Nothing = a; minOpt (Just a) (Just b) = Just (if a <= b then a else b)
@@ -344,5 +293,5 @@ report (Right msg :: rest) ok = do _ <- putStrLn msg; report rest ok
 report (Left  msg :: rest) _  = do _ <- putStrLn msg; report rest False
 export main : IO ()
 main = do
-  ok <- report [testNatMapAndIdTable, testWorklist, testUnionFind, testBitMatrix, testDbmContractsAndOracle] True
+  ok <- report [testNatMapAndIdTable, testWorklist, testUnionFind, testDbmContractsAndOracle] True
   if ok then putStrLn "ALL STTables + STDbm TESTS PASSED" else exitFailure

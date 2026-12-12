@@ -30,21 +30,21 @@ f64Ty : Ty; f64Ty = TF64
 emptyTEnv : TypeEnv; emptyTEnv = MkTypeEnv [] []
 noFmaTarget : HwTarget; noFmaTarget = { hasFma := False } targetZen3
 
-nPar : UOpId -> Nat -> Ty -> UOpNode; nPar i s t = MkUOpNode i OpParam 0 t 0 [] (ArgParamSlot s Borrow)
-nI64 : UOpId -> Integer -> UOpNode; nI64 i v = MkUOpNode i OpConst 0 i64Ty 0 [] (ArgConst (CBits W64 Signed (maskBits W64 v)))
-nU64 : UOpId -> Integer -> UOpNode; nU64 i v = MkUOpNode i OpConst 0 u64Ty 0 [] (ArgConst (CBits W64 Unsigned (maskBits W64 v)))
-nU8  : UOpId -> Integer -> UOpNode; nU8  i v = MkUOpNode i OpConst 0 u8Ty  0 [] (ArgConst (CBits W8 Unsigned (maskBits W8 v)))
-nAlu : UOpId -> Ty -> AluOp -> List UOpId -> UOpNode; nAlu i t a ss = MkUOpNode i OpAlu 0 t 0 ss (ArgAlu a)
-nWhr : UOpId -> Ty -> UOpId -> UOpId -> UOpId -> UOpNode; nWhr i ty c t f = MkUOpNode i OpWhere 0 ty 0 [c, t, f] ArgNone
-nRet : UOpId -> Ty -> UOpId -> UOpNode; nRet i ty v = MkUOpNode i OpReturn 0 ty 0 [v] ArgNone
+nPar : UOpId -> Nat -> Ty -> UOpNode; nPar i s t = MkUOpNode i 0 t 0 [] (InstParam s Borrow)
+nI64 : UOpId -> Integer -> UOpNode; nI64 i v = MkUOpNode i 0 i64Ty 0 [] (InstConst (CBits W64 Signed (maskBits W64 v)))
+nU64 : UOpId -> Integer -> UOpNode; nU64 i v = MkUOpNode i 0 u64Ty 0 [] (InstConst (CBits W64 Unsigned (maskBits W64 v)))
+nU8  : UOpId -> Integer -> UOpNode; nU8  i v = MkUOpNode i 0 u8Ty 0 [] (InstConst (CBits W8 Unsigned (maskBits W8 v)))
+nAlu : UOpId -> Ty -> AluOp -> List UOpId -> UOpNode; nAlu i t a ss = MkUOpNode i 0 t 0 ss (InstAlu a)
+nWhr : UOpId -> Ty -> UOpId -> UOpId -> UOpId -> UOpNode; nWhr i ty c t f = MkUOpNode i 0 ty 0 [c, t, f] InstWhere
+nRet : UOpId -> Ty -> UOpId -> UOpNode; nRet i ty v = MkUOpNode i 0 ty 0 [v] InstReturn
 
 mkFn : String -> List (UOpId, Ty) -> Ty -> List UOpId -> UOpId -> List UOpNode -> FnGraph
 mkFn nm ps rt stmts term ns =
   MkFnGraph nm (map (\(_, t) => (t, Borrow)) ps) rt 0 ns [MkRegionNode 0 Nothing RgnFnBody (map fst ps) stmts term]
 
 countOp : Op -> FnGraph -> Nat; countOp o fg = length (filter (\n => n.op == o) fg.nodes)
-countAlu : AluOp -> FnGraph -> Nat; countAlu a fg = length (filter (\n => n.op == OpAlu && n.arg == ArgAlu a) fg.nodes)
-countCast : CastOp -> FnGraph -> Nat; countCast c fg = length (filter (\n => n.op == OpCast && n.arg == ArgCast c) fg.nodes)
+countAlu : AluOp -> FnGraph -> Nat; countAlu a fg = length (filter (\n => n.instr == InstAlu a) fg.nodes)
+countCast : CastOp -> FnGraph -> Nat; countCast c fg = length (filter (\n => n.instr == InstCast c) fg.nodes)
 
 assertTrue : String -> Bool -> Either String ()
 assertTrue _ True = Right ()
@@ -239,13 +239,13 @@ testBarrierEviction = do
   let arrTy = TIOArray i64Ty
       fMem = mkFn "barrier_evict" [(0, i64Ty), (1, i64Ty)] i64Ty [5, 6, 7, 8, 10, 11] 17
         [ nPar 0 0 i64Ty, nPar 1 1 i64Ty, nI64 2 2, nI64 3 0, nI64 4 7
-        , MkUOpNode 5  OpAlloc 0 arrTy 0 [2]       (ArgAlloc AllocIOArray)
-        , MkUOpNode 6  OpStore 0 TUnit 0 [5, 3, 0] (ArgStore StoreRaw)       -- arr[0] := x
-        , MkUOpNode 7  OpLoad  0 i64Ty 0 [5, 3]    (ArgLoad LoadBorrow)      -- l1 = x
-        , MkUOpNode 8  OpLoad  0 i64Ty 0 [5, 3]    (ArgLoad LoadBorrow)      -- l2 = x (MUST CSE -> l1!)
+        , MkUOpNode 5 0 arrTy 0 [2] (InstAlloc AllocIOArray)
+        , MkUOpNode 6 0 TUnit 0 [5, 3, 0] (InstStore StoreRaw)       -- arr[0] := x
+        , MkUOpNode 7 0 i64Ty 0 [5, 3] (InstLoad LoadBorrow)      -- l1 = x
+        , MkUOpNode 8 0 i64Ty 0 [5, 3] (InstLoad LoadBorrow)      -- l2 = x (MUST CSE -> l1!)
         , nAlu 9 i64Ty AluAdd [0, 4]                                         -- p1 = x + 7
-        , MkUOpNode 10 OpStore 0 TUnit 0 [5, 3, 1] (ArgStore StoreRaw)       -- BARRIER: arr[0] := y
-        , MkUOpNode 11 OpLoad  0 i64Ty 0 [5, 3]    (ArgLoad LoadBorrow)      -- l3 = y (MUST NOT CSE!)
+        , MkUOpNode 10 0 TUnit 0 [5, 3, 1] (InstStore StoreRaw)       -- BARRIER: arr[0] := y
+        , MkUOpNode 11 0 i64Ty 0 [5, 3] (InstLoad LoadBorrow)      -- l3 = y (MUST NOT CSE!)
         , nAlu 12 i64Ty AluAdd [0, 4]                                        -- p2 = x + 7 (MUST STILL CSE -> p1!)
         , nAlu 13 i64Ty AluAdd [7, 8], nAlu 14 i64Ty AluAdd [13, 11]         -- l1 + l2 + l3 = 2x + y
         , nAlu 15 i64Ty AluAdd [9, 12], nAlu 16 i64Ty AluAdd [14, 15], nRet 17 i64Ty 16 ]

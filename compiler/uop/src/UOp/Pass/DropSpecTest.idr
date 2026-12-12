@@ -33,9 +33,6 @@ import UOp.Pass.ExpandReuse
 -- 1. Verifier, Evaluator, Builder & Heap Oracle Helpers
 ------------------------------------------------------------------------------
 
-nd : UOpId -> Op -> Ty -> RegionId -> List UOpId -> ArgPayload -> UOpNode
-nd i o t r s a = MkUOpNode i o 0 t r s a
-
 rn : RegionId -> Maybe RegionId -> RegionKind -> List UOpId -> List UOpId -> UOpId -> RegionNode
 rn = MkRegionNode
 
@@ -140,22 +137,22 @@ mkRBTreeMod : UIRModule
 mkRBTreeMod =
   let sums : List (Nat, List (List Ty)) = [(1, [[], [TBool, treeTy, boxTy, boxTy, treeTy]]), (2, [[i64Ty]])]
       fg = MkFnGraph "rbtree_insert" [(treeTy, Owned), (boxTy, Owned), (boxTy, Owned)] treeTy 0
-        [ nd 0 OpParam treeTy 0 [] (ArgParamSlot 0 Owned), nd 1 OpParam boxTy 0 [] (ArgParamSlot 1 Owned)
-        , nd 2 OpParam boxTy 0 [] (ArgParamSlot 2 Owned), nd 3 OpTag u32Ty 0 [0] ArgNone
-        , nd 4 OpSwitch TUnit 0 [3] (ArgSwitch [(0, 1)] 2)
-        , nd 5 OpConst TBool 1 [] (ArgConst (CBool True)), nd 6 OpConst treeTy 1 [] (ArgConst (CAtom 1 0))
-        , nd 7 OpCon treeTy 1 [5, 6, 1, 2, 6] (ArgCon 1 1 0), nd 8 OpReturn TUnit 1 [7] ArgNone
-        , nd 9 OpField TBool 2 [0] (ArgField 1 1 0), nd 10 OpField treeTy 2 [0] (ArgField 1 1 1)
-        , nd 11 OpField boxTy 2 [0] (ArgField 1 1 2), nd 12 OpField boxTy 2 [0] (ArgField 1 1 3)
-        , nd 13 OpField treeTy 2 [0] (ArgField 1 1 4), nd 14 OpField i64Ty 2 [11] (ArgField 2 0 0)
-        , nd 15 OpField i64Ty 2 [1] (ArgField 2 0 0), nd 16 OpAlu TBool 2 [15, 14] (ArgAlu AluSLt)
-        , nd 17 OpSwitch TUnit 2 [16] (ArgSwitch [(1, 3)] 4)
-        , nd 18 OpCall treeTy 3 [10, 1, 2] (ArgCall 0 "rbtree_insert")
-        , nd 19 OpCon treeTy 3 [9, 18, 11, 12, 13] (ArgCon 1 1 0), nd 20 OpReturn TUnit 3 [19] ArgNone
-        , nd 21 OpAlu TBool 4 [14, 15] (ArgAlu AluSLt), nd 22 OpSwitch TUnit 4 [21] (ArgSwitch [(1, 5)] 6)
-        , nd 23 OpCall treeTy 5 [13, 1, 2] (ArgCall 0 "rbtree_insert")
-        , nd 24 OpCon treeTy 5 [9, 10, 11, 12, 23] (ArgCon 1 1 0), nd 25 OpReturn TUnit 5 [24] ArgNone
-        , nd 26 OpCon treeTy 6 [9, 10, 11, 2, 13] (ArgCon 1 1 0), nd 27 OpReturn TUnit 6 [26] ArgNone ]
+        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 boxTy 0 [] (InstParam 1 Owned)
+        , MkUOpNode 2 0 boxTy 0 [] (InstParam 2 Owned), MkUOpNode 3 0 u32Ty 0 [0] InstTag
+        , MkUOpNode 4 0 TUnit 0 [3] (InstSwitch [(0, 1)] 2)
+        , MkUOpNode 5 0 TBool 1 [] (InstConst (CBool True)), MkUOpNode 6 0 treeTy 1 [] (InstConst (CAtom 1 0))
+        , MkUOpNode 7 0 treeTy 1 [5, 6, 1, 2, 6] (InstCon 1 1 0), MkUOpNode 8 0 TUnit 1 [7] InstReturn
+        , MkUOpNode 9 0 TBool 2 [0] (InstField 1 1 0), MkUOpNode 10 0 treeTy 2 [0] (InstField 1 1 1)
+        , MkUOpNode 11 0 boxTy 2 [0] (InstField 1 1 2), MkUOpNode 12 0 boxTy 2 [0] (InstField 1 1 3)
+        , MkUOpNode 13 0 treeTy 2 [0] (InstField 1 1 4), MkUOpNode 14 0 i64Ty 2 [11] (InstField 2 0 0)
+        , MkUOpNode 15 0 i64Ty 2 [1] (InstField 2 0 0), MkUOpNode 16 0 TBool 2 [15, 14] (InstAlu AluSLt)
+        , MkUOpNode 17 0 TUnit 2 [16] (InstSwitch [(1, 3)] 4)
+        , MkUOpNode 18 0 treeTy 3 [10, 1, 2] (InstCall 0 "rbtree_insert")
+        , MkUOpNode 19 0 treeTy 3 [9, 18, 11, 12, 13] (InstCon 1 1 0), MkUOpNode 20 0 TUnit 3 [19] InstReturn
+        , MkUOpNode 21 0 TBool 4 [14, 15] (InstAlu AluSLt), MkUOpNode 22 0 TUnit 4 [21] (InstSwitch [(1, 5)] 6)
+        , MkUOpNode 23 0 treeTy 5 [13, 1, 2] (InstCall 0 "rbtree_insert")
+        , MkUOpNode 24 0 treeTy 5 [9, 10, 11, 12, 23] (InstCon 1 1 0), MkUOpNode 25 0 TUnit 5 [24] InstReturn
+        , MkUOpNode 26 0 treeTy 6 [9, 10, 11, 2, 13] (InstCon 1 1 0), MkUOpNode 27 0 TUnit 6 [26] InstReturn ]
         [ rn 0 Nothing RgnFnBody [0, 1, 2] [3] 4, rn 1 (Just 0) RgnSwitchArm [] [7] 8
         , rn 2 (Just 0) RgnSwitchArm [] [9, 10, 11, 12, 13, 14, 15] 17, rn 3 (Just 2) RgnSwitchArm [] [18, 19] 20
         , rn 4 (Just 2) RgnSwitchArm [] [] 22, rn 5 (Just 4) RgnSwitchArm [] [23, 24] 25, rn 6 (Just 4) RgnSwitchArm [] [26] 27 ]
@@ -165,19 +162,19 @@ mkListMapMod : UIRModule
 mkListMapMod =
   let sums : List (Nat, List (List Ty)) = [(1, [[], [i64Ty, listTy]])]
       mapFg = MkFnGraph "list_map_inc" [(listTy, Owned), (i64Ty, Borrow)] listTy 0
-        [ nd 0 OpParam listTy 0 [] (ArgParamSlot 0 Owned), nd 1 OpParam i64Ty 0 [] (ArgParamSlot 1 Borrow)
-        , nd 2 OpTag u32Ty 0 [0] ArgNone, nd 3 OpSwitch TUnit 0 [2] (ArgSwitch [(0, 1)] 2)
-        , nd 4 OpConst listTy 1 [] (ArgConst (CAtom 1 0)), nd 5 OpReturn TUnit 1 [4] ArgNone
-        , nd 6 OpField i64Ty 2 [0] (ArgField 1 1 0), nd 7 OpField listTy 2 [0] (ArgField 1 1 1)
-        , nd 8 OpAlu i64Ty 2 [6, 1] (ArgAlu AluAdd), nd 9 OpCall listTy 2 [7, 1] (ArgCall 0 "list_map_inc")
-        , nd 10 OpCon listTy 2 [8, 9] (ArgCon 1 1 0), nd 11 OpReturn TUnit 2 [10] ArgNone ]
+        [ MkUOpNode 0 0 listTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 i64Ty 0 [] (InstParam 1 Borrow)
+        , MkUOpNode 2 0 u32Ty 0 [0] InstTag, MkUOpNode 3 0 TUnit 0 [2] (InstSwitch [(0, 1)] 2)
+        , MkUOpNode 4 0 listTy 1 [] (InstConst (CAtom 1 0)), MkUOpNode 5 0 TUnit 1 [4] InstReturn
+        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 0), MkUOpNode 7 0 listTy 2 [0] (InstField 1 1 1)
+        , MkUOpNode 8 0 i64Ty 2 [6, 1] (InstAlu AluAdd), MkUOpNode 9 0 listTy 2 [7, 1] (InstCall 0 "list_map_inc")
+        , MkUOpNode 10 0 listTy 2 [8, 9] (InstCon 1 1 0), MkUOpNode 11 0 TUnit 2 [10] InstReturn ]
         [ rn 0 Nothing RgnFnBody [0, 1] [2] 3, rn 1 (Just 0) RgnSwitchArm [] [] 5, rn 2 (Just 0) RgnSwitchArm [] [6, 7, 9, 10] 11 ]
       incHdFg = MkFnGraph "inc_hd" [(listTy, Owned)] listTy 0
-        [ nd 0 OpParam listTy 0 [] (ArgParamSlot 0 Owned), nd 1 OpTag u32Ty 0 [0] ArgNone
-        , nd 2 OpSwitch TUnit 0 [1] (ArgSwitch [(0, 1)] 2), nd 3 OpConst listTy 1 [] (ArgConst (CAtom 1 0))
-        , nd 4 OpReturn TUnit 1 [3] ArgNone, nd 5 OpField i64Ty 2 [0] (ArgField 1 1 0)
-        , nd 6 OpField listTy 2 [0] (ArgField 1 1 1), nd 7 OpConst i64Ty 2 [] (ArgConst (CBits W64 Signed 1))
-        , nd 8 OpAlu i64Ty 2 [5, 7] (ArgAlu AluAdd), nd 9 OpCon listTy 2 [8, 6] (ArgCon 1 1 0), nd 10 OpReturn TUnit 2 [9] ArgNone ]
+        [ MkUOpNode 0 0 listTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 u32Ty 0 [0] InstTag
+        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2), MkUOpNode 3 0 listTy 1 [] (InstConst (CAtom 1 0))
+        , MkUOpNode 4 0 TUnit 1 [3] InstReturn, MkUOpNode 5 0 i64Ty 2 [0] (InstField 1 1 0)
+        , MkUOpNode 6 0 listTy 2 [0] (InstField 1 1 1), MkUOpNode 7 0 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
+        , MkUOpNode 8 0 i64Ty 2 [5, 7] (InstAlu AluAdd), MkUOpNode 9 0 listTy 2 [8, 6] (InstCon 1 1 0), MkUOpNode 10 0 TUnit 2 [9] InstReturn ]
         [ rn 0 Nothing RgnFnBody [0] [1] 2, rn 1 (Just 0) RgnSwitchArm [] [] 4, rn 2 (Just 0) RgnSwitchArm [] [5, 6, 9] 10 ]
   in MkUIRModule "list_map_inc" sums [mapFg, incHdFg]
 
@@ -186,23 +183,23 @@ mkAstMapMod =
   -- Expr(sum 1): 0=Lit[i64], 1=Add[Expr,Expr], 2=Let[Box,Expr,Expr], 3=Ann[Box,Expr], 4=Dup[Expr]
   let sums : List (Nat, List (List Ty)) = [(1, [[i64Ty], [exprTy, exprTy], [boxTy, exprTy, exprTy], [boxTy, exprTy], [exprTy]]), (2, [[i64Ty]])]
       fg = MkFnGraph "ast_map_expr" [(exprTy, Owned), (i64Ty, Borrow)] exprTy 0
-        [ nd 0 OpParam exprTy 0 [] (ArgParamSlot 0 Owned), nd 1 OpParam i64Ty 0 [] (ArgParamSlot 1 Borrow)
-        , nd 2 OpTag u32Ty 0 [0] ArgNone, nd 3 OpSwitch TUnit 0 [2] (ArgSwitch [(0, 1), (1, 2), (2, 3), (3, 4)] 5)
-        , nd 4 OpField i64Ty 1 [0] (ArgField 1 0 0), nd 5 OpAlu i64Ty 1 [4, 1] (ArgAlu AluAdd)
-        , nd 6 OpCon exprTy 1 [5] (ArgCon 1 0 0), nd 7 OpReturn TUnit 1 [6] ArgNone
-        , nd 8 OpField exprTy 2 [0] (ArgField 1 1 0), nd 9 OpField exprTy 2 [0] (ArgField 1 1 1)
-        , nd 10 OpCall exprTy 2 [8, 1] (ArgCall 0 "ast_map_expr"), nd 11 OpCall exprTy 2 [9, 1] (ArgCall 0 "ast_map_expr")
-        , nd 12 OpCon exprTy 2 [10, 11] (ArgCon 1 1 0), nd 13 OpReturn TUnit 2 [12] ArgNone
-        , nd 14 OpField boxTy 3 [0] (ArgField 1 2 0), nd 15 OpField exprTy 3 [0] (ArgField 1 2 1)
-        , nd 16 OpField exprTy 3 [0] (ArgField 1 2 2), nd 17 OpCall exprTy 3 [15, 1] (ArgCall 0 "ast_map_expr")
-        , nd 18 OpCall exprTy 3 [16, 1] (ArgCall 0 "ast_map_expr"), nd 19 OpCon exprTy 3 [14, 17, 18] (ArgCon 1 2 0)
-        , nd 20 OpReturn TUnit 3 [19] ArgNone
-        , nd 21 OpField boxTy 4 [0] (ArgField 1 3 0), nd 22 OpField exprTy 4 [0] (ArgField 1 3 1)
-        , nd 23 OpField i64Ty 4 [21] (ArgField 2 0 0), nd 24 OpAlu i64Ty 4 [1, 23] (ArgAlu AluAdd)
-        , nd 25 OpTailCall TUnit 4 [22, 24] (ArgCall 0 "ast_map_expr")
-        , nd 26 OpField exprTy 5 [0] (ArgField 1 4 0), nd 27 OpCall exprTy 5 [26, 1] (ArgCall 0 "ast_map_expr")
-        , nd 28 OpCall exprTy 5 [26, 1] (ArgCall 0 "ast_map_expr"), nd 29 OpCon exprTy 5 [27, 28] (ArgCon 1 1 0)
-        , nd 30 OpReturn TUnit 5 [29] ArgNone ]
+        [ MkUOpNode 0 0 exprTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 i64Ty 0 [] (InstParam 1 Borrow)
+        , MkUOpNode 2 0 u32Ty 0 [0] InstTag, MkUOpNode 3 0 TUnit 0 [2] (InstSwitch [(0, 1), (1, 2), (2, 3), (3, 4)] 5)
+        , MkUOpNode 4 0 i64Ty 1 [0] (InstField 1 0 0), MkUOpNode 5 0 i64Ty 1 [4, 1] (InstAlu AluAdd)
+        , MkUOpNode 6 0 exprTy 1 [5] (InstCon 1 0 0), MkUOpNode 7 0 TUnit 1 [6] InstReturn
+        , MkUOpNode 8 0 exprTy 2 [0] (InstField 1 1 0), MkUOpNode 9 0 exprTy 2 [0] (InstField 1 1 1)
+        , MkUOpNode 10 0 exprTy 2 [8, 1] (InstCall 0 "ast_map_expr"), MkUOpNode 11 0 exprTy 2 [9, 1] (InstCall 0 "ast_map_expr")
+        , MkUOpNode 12 0 exprTy 2 [10, 11] (InstCon 1 1 0), MkUOpNode 13 0 TUnit 2 [12] InstReturn
+        , MkUOpNode 14 0 boxTy 3 [0] (InstField 1 2 0), MkUOpNode 15 0 exprTy 3 [0] (InstField 1 2 1)
+        , MkUOpNode 16 0 exprTy 3 [0] (InstField 1 2 2), MkUOpNode 17 0 exprTy 3 [15, 1] (InstCall 0 "ast_map_expr")
+        , MkUOpNode 18 0 exprTy 3 [16, 1] (InstCall 0 "ast_map_expr"), MkUOpNode 19 0 exprTy 3 [14, 17, 18] (InstCon 1 2 0)
+        , MkUOpNode 20 0 TUnit 3 [19] InstReturn
+        , MkUOpNode 21 0 boxTy 4 [0] (InstField 1 3 0), MkUOpNode 22 0 exprTy 4 [0] (InstField 1 3 1)
+        , MkUOpNode 23 0 i64Ty 4 [21] (InstField 2 0 0), MkUOpNode 24 0 i64Ty 4 [1, 23] (InstAlu AluAdd)
+        , MkUOpNode 25 0 TUnit 4 [22, 24] (InstTailCall 0 "ast_map_expr")
+        , MkUOpNode 26 0 exprTy 5 [0] (InstField 1 4 0), MkUOpNode 27 0 exprTy 5 [26, 1] (InstCall 0 "ast_map_expr")
+        , MkUOpNode 28 0 exprTy 5 [26, 1] (InstCall 0 "ast_map_expr"), MkUOpNode 29 0 exprTy 5 [27, 28] (InstCon 1 1 0)
+        , MkUOpNode 30 0 TUnit 5 [29] InstReturn ]
         [ rn 0 Nothing RgnFnBody [0, 1] [2] 3, rn 1 (Just 0) RgnSwitchArm [] [4, 6] 7
         , rn 2 (Just 0) RgnSwitchArm [] [8, 9, 10, 11, 12] 13, rn 3 (Just 0) RgnSwitchArm [] [14, 15, 16, 17, 18, 19] 20
         , rn 4 (Just 0) RgnSwitchArm [] [21, 22, 23] 25, rn 5 (Just 0) RgnSwitchArm [] [26, 27, 28, 29] 30 ]
@@ -212,21 +209,21 @@ mkSafetyNegMod : UIRModule
 mkSafetyNegMod =
   let sums : List (Nat, List (List Ty)) = [(1, [[], [i64Ty, listTy]])]
       dropAll = MkFnGraph "drop_list_arm" [(listTy, Owned)] i64Ty 0
-        [ nd 0 OpParam listTy 0 [] (ArgParamSlot 0 Owned), nd 1 OpTag u32Ty 0 [0] ArgNone
-        , nd 2 OpSwitch TUnit 0 [1] (ArgSwitch [(0, 1)] 2), nd 3 OpDrop TUnit 1 [0] (ArgDrop DropFull)
-        , nd 4 OpConst i64Ty 1 [] (ArgConst (CBits W64 Signed 0)), nd 5 OpReturn TUnit 1 [4] ArgNone
-        , nd 6 OpField i64Ty 2 [0] (ArgField 1 1 0), nd 7 OpDrop TUnit 2 [0] (ArgDrop DropFull), nd 8 OpReturn TUnit 2 [6] ArgNone ]
+        [ MkUOpNode 0 0 listTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 u32Ty 0 [0] InstTag
+        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2), MkUOpNode 3 0 TUnit 1 [0] (InstDrop DropFull)
+        , MkUOpNode 4 0 i64Ty 1 [] (InstConst (CBits W64 Signed 0)), MkUOpNode 5 0 TUnit 1 [4] InstReturn
+        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 0), MkUOpNode 7 0 TUnit 2 [0] (InstDrop DropFull), MkUOpNode 8 0 TUnit 2 [6] InstReturn ]
         [ rn 0 Nothing RgnFnBody [0] [1] 2, rn 1 (Just 0) RgnSwitchArm [] [3] 5, rn 2 (Just 0) RgnSwitchArm [] [6, 7] 8 ]
       consumeL = MkFnGraph "consume_list" [(listTy, Owned)] i64Ty 0
-        [ nd 0 OpParam listTy 0 [] (ArgParamSlot 0 Owned), nd 1 OpDrop TUnit 0 [0] (ArgDrop DropFull)
-        , nd 2 OpConst i64Ty 0 [] (ArgConst (CBits W64 Signed 7)), nd 3 OpReturn TUnit 0 [2] ArgNone ]
+        [ MkUOpNode 0 0 listTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 TUnit 0 [0] (InstDrop DropFull)
+        , MkUOpNode 2 0 i64Ty 0 [] (InstConst (CBits W64 Signed 7)), MkUOpNode 3 0 TUnit 0 [2] InstReturn ]
         [ rn 0 Nothing RgnFnBody [0] [1] 3 ]
       barFn = MkFnGraph "barrier_test" [(listTy, Owned)] i64Ty 0
-        [ nd 0 OpParam listTy 0 [] (ArgParamSlot 0 Owned), nd 1 OpTag u32Ty 0 [0] ArgNone
-        , nd 2 OpSwitch TUnit 0 [1] (ArgSwitch [(0, 1)] 2), nd 3 OpDrop TUnit 1 [0] (ArgDrop DropFull)
-        , nd 4 OpConst i64Ty 1 [] (ArgConst (CBits W64 Signed 0)), nd 5 OpReturn TUnit 1 [4] ArgNone
-        , nd 6 OpField listTy 2 [0] (ArgField 1 1 1), nd 7 OpDup TUnit 2 [6] ArgNone
-        , nd 8 OpCall i64Ty 2 [6] (ArgCall 1 "consume_list"), nd 9 OpDrop TUnit 2 [0] (ArgDrop DropFull), nd 10 OpReturn TUnit 2 [8] ArgNone ]
+        [ MkUOpNode 0 0 listTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 u32Ty 0 [0] InstTag
+        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2), MkUOpNode 3 0 TUnit 1 [0] (InstDrop DropFull)
+        , MkUOpNode 4 0 i64Ty 1 [] (InstConst (CBits W64 Signed 0)), MkUOpNode 5 0 TUnit 1 [4] InstReturn
+        , MkUOpNode 6 0 listTy 2 [0] (InstField 1 1 1), MkUOpNode 7 0 TUnit 2 [6] InstDup
+        , MkUOpNode 8 0 i64Ty 2 [6] (InstCall 1 "consume_list"), MkUOpNode 9 0 TUnit 2 [0] (InstDrop DropFull), MkUOpNode 10 0 TUnit 2 [8] InstReturn ]
         [ rn 0 Nothing RgnFnBody [0] [1] 2, rn 1 (Just 0) RgnSwitchArm [] [3] 5, rn 2 (Just 0) RgnSwitchArm [] [6, 7, 8, 9] 10 ]
   in MkUIRModule "barrier_test" sums [dropAll, consumeL, barFn]
 

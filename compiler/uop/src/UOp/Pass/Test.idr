@@ -28,7 +28,6 @@ import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
-%hide Pipe.verifyModule
 %default total
 
 assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
@@ -45,17 +44,17 @@ assertOk label (Left err) = Left ("FAIL: " ++ label ++ ": " ++ show err)
 --     let f = \a => a + x in f(y)
 modSingleLambda : UIRModule
 modSingleLambda =
-  let pX   = MkUOpNode 0 OpParam 0 (TInt W64 Signed) 0 [] (ArgParamSlot 0 Borrow)
-      pY   = MkUOpNode 1 OpParam 0 (TInt W64 Signed) 0 [] (ArgParamSlot 1 Borrow)
+  let pX   = MkUOpNode 0 0 (TInt W64 Signed) 0 [] (InstParam 0 Borrow)
+      pY   = MkUOpNode 1 0 (TInt W64 Signed) 0 [] (InstParam 1 Borrow)
       -- Lambda body region r1: params [a(2), capX(3)] -> return (a + capX)
-      pA   = MkUOpNode 2 OpParam 0 (TInt W64 Signed) 1 [] (ArgParamSlot 0 Owned)
-      pCap = MkUOpNode 3 OpParam 0 (TInt W64 Signed) 1 [] (ArgParamSlot 1 Owned)
-      addN = MkUOpNode 4 OpAlu   0 (TInt W64 Signed) 1 [2, 3] (ArgAlu AluAdd)
-      ret1 = MkUOpNode 5 OpReturn 0 TUnit 1 [4] ArgNone
+      pA   = MkUOpNode 2 0 (TInt W64 Signed) 1 [] (InstParam 0 Owned)
+      pCap = MkUOpNode 3 0 (TInt W64 Signed) 1 [] (InstParam 1 Owned)
+      addN = MkUOpNode 4 0 (TInt W64 Signed) 1 [2, 3] (InstAlu AluAdd)
+      ret1 = MkUOpNode 5 0 TUnit 1 [4] InstReturn
       -- Root region r0: clos = lambda(0, r1)[x]; res = apply(clos, y); return res
-      lam  = MkUOpNode 6 OpLambda 0 (TClosure 0) 0 [0] (ArgLambda 0 1)
-      app  = MkUOpNode 7 OpApply  0 (TInt W64 Signed) 0 [6, 1] ArgNone
-      ret0 = MkUOpNode 8 OpReturn 0 TUnit 0 [7] ArgNone
+      lam  = MkUOpNode 6 0 (TClosure 0) 0 [0] (InstLambda 0 1)
+      app  = MkUOpNode 7 0 (TInt W64 Signed) 0 [6, 1] InstApply
+      ret0 = MkUOpNode 8 0 TUnit 0 [7] InstReturn
       r0   = MkRegionNode 0 Nothing  RgnFnBody [0, 1] [6, 7] 8
       r1   = MkRegionNode 1 (Just 0) RgnLambda [2, 3] []     5
       fg   = MkFnGraph "lambda_capture"
@@ -72,34 +71,34 @@ modSingleLambda =
 --     in f(x) + 10
 modMultiLambda : UIRModule
 modMultiLambda =
-  let pFlag  = MkUOpNode 0  OpParam 0 TBool             0 [] (ArgParamSlot 0 Borrow)
-      pBase  = MkUOpNode 1  OpParam 0 (TInt W64 Signed) 0 [] (ArgParamSlot 1 Borrow)
-      pScale = MkUOpNode 2  OpParam 0 (TInt W64 Signed) 0 [] (ArgParamSlot 2 Borrow)
-      pX     = MkUOpNode 3  OpParam 0 (TInt W64 Signed) 0 [] (ArgParamSlot 3 Borrow)
+  let pFlag  = MkUOpNode 0 0 TBool             0 [] (InstParam 0 Borrow)
+      pBase  = MkUOpNode 1 0 (TInt W64 Signed) 0 [] (InstParam 1 Borrow)
+      pScale = MkUOpNode 2 0 (TInt W64 Signed) 0 [] (InstParam 2 Borrow)
+      pX     = MkUOpNode 3 0 (TInt W64 Signed) 0 [] (InstParam 3 Borrow)
       -- Join region r1(clos : TClosure 0): res = apply(clos, x); return res + 10
-      pClos  = MkUOpNode 4  OpParam 0 (TClosure 0)      1 [] (ArgParamSlot 0 Owned)
-      appN   = MkUOpNode 5  OpApply 0 (TInt W64 Signed) 1 [4, 3] ArgNone
-      c10    = MkUOpNode 6  OpConst 0 (TInt W64 Signed) 1 [] (ArgConst (CBits W64 Signed 10))
-      outAdd = MkUOpNode 7  OpAlu   0 (TInt W64 Signed) 1 [5, 6] (ArgAlu AluAdd)
-      retJ   = MkUOpNode 8  OpReturn 0 TUnit            1 [7] ArgNone
-      joinN  = MkUOpNode 9  OpJoin  0 TUnit             0 [] (ArgRegion 1)
+      pClos  = MkUOpNode 4 0 (TClosure 0)      1 [] (InstParam 0 Owned)
+      appN   = MkUOpNode 5 0 (TInt W64 Signed) 1 [4, 3] InstApply
+      c10    = MkUOpNode 6 0 (TInt W64 Signed) 1 [] (InstConst (CBits W64 Signed 10))
+      outAdd = MkUOpNode 7 0 (TInt W64 Signed) 1 [5, 6] (InstAlu AluAdd)
+      retJ   = MkUOpNode 8 0 TUnit            1 [7] InstReturn
+      joinN  = MkUOpNode 9 0 TUnit             0 [] (InstJoin 1)
       -- Arm True (r2): 0-capture lambda r3: \a => a + 1
-      pA1    = MkUOpNode 10 OpParam 0 (TInt W64 Signed) 3 [] (ArgParamSlot 0 Owned)
-      c1     = MkUOpNode 11 OpConst 0 (TInt W64 Signed) 3 [] (ArgConst (CBits W64 Signed 1))
-      incN   = MkUOpNode 12 OpAlu   0 (TInt W64 Signed) 3 [10, 11] (ArgAlu AluAdd)
-      retL1  = MkUOpNode 13 OpReturn 0 TUnit            3 [12] ArgNone
-      lam1   = MkUOpNode 14 OpLambda 0 (TClosure 0)     2 [] (ArgLambda 0 3)
-      jmp1   = MkUOpNode 15 OpJump  0 TUnit             2 [14] (ArgJump 1)
+      pA1    = MkUOpNode 10 0 (TInt W64 Signed) 3 [] (InstParam 0 Owned)
+      c1     = MkUOpNode 11 0 (TInt W64 Signed) 3 [] (InstConst (CBits W64 Signed 1))
+      incN   = MkUOpNode 12 0 (TInt W64 Signed) 3 [10, 11] (InstAlu AluAdd)
+      retL1  = MkUOpNode 13 0 TUnit            3 [12] InstReturn
+      lam1   = MkUOpNode 14 0 (TClosure 0)     2 [] (InstLambda 0 3)
+      jmp1   = MkUOpNode 15 0 TUnit             2 [14] (InstJump 1)
       -- Arm False (r4): 2-capture lambda r5: \a => a * scale + base
-      pA2    = MkUOpNode 16 OpParam 0 (TInt W64 Signed) 5 [] (ArgParamSlot 0 Owned)
-      pCapB  = MkUOpNode 17 OpParam 0 (TInt W64 Signed) 5 [] (ArgParamSlot 1 Owned)
-      pCapS  = MkUOpNode 18 OpParam 0 (TInt W64 Signed) 5 [] (ArgParamSlot 2 Owned)
-      mulN   = MkUOpNode 19 OpAlu   0 (TInt W64 Signed) 5 [16, 18] (ArgAlu AluMul)
-      addB   = MkUOpNode 20 OpAlu   0 (TInt W64 Signed) 5 [19, 17] (ArgAlu AluAdd)
-      retL2  = MkUOpNode 21 OpReturn 0 TUnit            5 [20] ArgNone
-      lam2   = MkUOpNode 22 OpLambda 0 (TClosure 0)     4 [1, 2] (ArgLambda 0 5)
-      jmp2   = MkUOpNode 23 OpJump  0 TUnit             4 [22] (ArgJump 1)
-      swN    = MkUOpNode 24 OpSwitch 0 TUnit            0 [0] (ArgSwitch [(1, 2)] 4)
+      pA2    = MkUOpNode 16 0 (TInt W64 Signed) 5 [] (InstParam 0 Owned)
+      pCapB  = MkUOpNode 17 0 (TInt W64 Signed) 5 [] (InstParam 1 Owned)
+      pCapS  = MkUOpNode 18 0 (TInt W64 Signed) 5 [] (InstParam 2 Owned)
+      mulN   = MkUOpNode 19 0 (TInt W64 Signed) 5 [16, 18] (InstAlu AluMul)
+      addB   = MkUOpNode 20 0 (TInt W64 Signed) 5 [19, 17] (InstAlu AluAdd)
+      retL2  = MkUOpNode 21 0 TUnit            5 [20] InstReturn
+      lam2   = MkUOpNode 22 0 (TClosure 0)     4 [1, 2] (InstLambda 0 5)
+      jmp2   = MkUOpNode 23 0 TUnit             4 [22] (InstJump 1)
+      swN    = MkUOpNode 24 0 TUnit            0 [0] (InstSwitch [(1, 2)] 4)
       r0     = MkRegionNode 0 Nothing  RgnFnBody    [0, 1, 2, 3] [9]  24
       r1     = MkRegionNode 1 (Just 0) RgnJoin      [4]          [5]  8
       r2     = MkRegionNode 2 (Just 0) RgnSwitchArm []           [14] 15
@@ -121,22 +120,22 @@ modMultiLambda =
 --     let mk = \a => (\b => a + b) in (mk x) y
 modNestedLambda : UIRModule
 modNestedLambda =
-  let pX     = MkUOpNode 0  OpParam 0 (TInt W64 Signed) 0 [] (ArgParamSlot 0 Borrow)
-      pY     = MkUOpNode 1  OpParam 0 (TInt W64 Signed) 0 [] (ArgParamSlot 1 Borrow)
+  let pX     = MkUOpNode 0 0 (TInt W64 Signed) 0 [] (InstParam 0 Borrow)
+      pY     = MkUOpNode 1 0 (TInt W64 Signed) 0 [] (InstParam 1 Borrow)
       -- Outer lambda r1 (closId 0, 0 captures, takes a : i64, returns TClosure 1)
-      pA     = MkUOpNode 2  OpParam 0 (TInt W64 Signed) 1 [] (ArgParamSlot 0 Owned)
+      pA     = MkUOpNode 2 0 (TInt W64 Signed) 1 [] (InstParam 0 Owned)
       -- Inner lambda r2 (closId 1, captures a, takes b : i64, returns b + a)
-      pB     = MkUOpNode 3  OpParam 0 (TInt W64 Signed) 2 [] (ArgParamSlot 0 Owned)
-      pCapA  = MkUOpNode 4  OpParam 0 (TInt W64 Signed) 2 [] (ArgParamSlot 1 Owned)
-      addAB  = MkUOpNode 5  OpAlu   0 (TInt W64 Signed) 2 [3, 4] (ArgAlu AluAdd)
-      retIn  = MkUOpNode 6  OpReturn 0 TUnit            2 [5] ArgNone
-      lamIn  = MkUOpNode 7  OpLambda 0 (TClosure 1)     1 [2] (ArgLambda 1 2)
-      retOut = MkUOpNode 8  OpReturn 0 TUnit            1 [7] ArgNone
+      pB     = MkUOpNode 3 0 (TInt W64 Signed) 2 [] (InstParam 0 Owned)
+      pCapA  = MkUOpNode 4 0 (TInt W64 Signed) 2 [] (InstParam 1 Owned)
+      addAB  = MkUOpNode 5 0 (TInt W64 Signed) 2 [3, 4] (InstAlu AluAdd)
+      retIn  = MkUOpNode 6 0 TUnit            2 [5] InstReturn
+      lamIn  = MkUOpNode 7 0 (TClosure 1)     1 [2] (InstLambda 1 2)
+      retOut = MkUOpNode 8 0 TUnit            1 [7] InstReturn
       -- Root r0: mk = lambda(0, r1)[]; f1 = apply(mk, x); r = apply(f1, y); return r
-      lamOut = MkUOpNode 9  OpLambda 0 (TClosure 0)     0 [] (ArgLambda 0 1)
-      app1   = MkUOpNode 10 OpApply  0 (TClosure 1)     0 [9, 0] ArgNone
-      app2   = MkUOpNode 11 OpApply  0 (TInt W64 Signed) 0 [10, 1] ArgNone
-      ret0   = MkUOpNode 12 OpReturn 0 TUnit            0 [11] ArgNone
+      lamOut = MkUOpNode 9 0 (TClosure 0)     0 [] (InstLambda 0 1)
+      app1   = MkUOpNode 10 0 (TClosure 1)     0 [9, 0] InstApply
+      app2   = MkUOpNode 11 0 (TInt W64 Signed) 0 [10, 1] InstApply
+      ret0   = MkUOpNode 12 0 TUnit            0 [11] InstReturn
       r0     = MkRegionNode 0 Nothing  RgnFnBody [0, 1] [9, 10, 11] 12
       r1     = MkRegionNode 1 (Just 0) RgnLambda [2]    [7]         8
       r2     = MkRegionNode 2 (Just 1) RgnLambda [3, 4] []          6
@@ -152,17 +151,17 @@ modNestedLambda =
 --     let f = \[live, dead] a => a + live in f(y)
 modDeadCapture : UIRModule
 modDeadCapture =
-  let pLive  = MkUOpNode 0 OpParam 0 (TInt W64 Signed) 0 [] (ArgParamSlot 0 Borrow)
-      pDead  = MkUOpNode 1 OpParam 0 (TInt W64 Signed) 0 [] (ArgParamSlot 1 Borrow)
-      pY     = MkUOpNode 2 OpParam 0 (TInt W64 Signed) 0 [] (ArgParamSlot 2 Borrow)
-      pA     = MkUOpNode 3 OpParam 0 (TInt W64 Signed) 1 [] (ArgParamSlot 0 Owned)
-      pCapL  = MkUOpNode 4 OpParam 0 (TInt W64 Signed) 1 [] (ArgParamSlot 1 Owned)
-      pCapD  = MkUOpNode 5 OpParam 0 (TInt W64 Signed) 1 [] (ArgParamSlot 2 Owned)
-      addN   = MkUOpNode 6 OpAlu   0 (TInt W64 Signed) 1 [3, 4] (ArgAlu AluAdd)
-      ret1   = MkUOpNode 7 OpReturn 0 TUnit            1 [6] ArgNone
-      lam    = MkUOpNode 8 OpLambda 0 (TClosure 0)     0 [0, 1] (ArgLambda 0 1)
-      app    = MkUOpNode 9 OpApply  0 (TInt W64 Signed) 0 [8, 2] ArgNone
-      ret0   = MkUOpNode 10 OpReturn 0 TUnit           0 [9] ArgNone
+  let pLive  = MkUOpNode 0 0 (TInt W64 Signed) 0 [] (InstParam 0 Borrow)
+      pDead  = MkUOpNode 1 0 (TInt W64 Signed) 0 [] (InstParam 1 Borrow)
+      pY     = MkUOpNode 2 0 (TInt W64 Signed) 0 [] (InstParam 2 Borrow)
+      pA     = MkUOpNode 3 0 (TInt W64 Signed) 1 [] (InstParam 0 Owned)
+      pCapL  = MkUOpNode 4 0 (TInt W64 Signed) 1 [] (InstParam 1 Owned)
+      pCapD  = MkUOpNode 5 0 (TInt W64 Signed) 1 [] (InstParam 2 Owned)
+      addN   = MkUOpNode 6 0 (TInt W64 Signed) 1 [3, 4] (InstAlu AluAdd)
+      ret1   = MkUOpNode 7 0 TUnit            1 [6] InstReturn
+      lam    = MkUOpNode 8 0 (TClosure 0)     0 [0, 1] (InstLambda 0 1)
+      app    = MkUOpNode 9 0 (TInt W64 Signed) 0 [8, 2] InstApply
+      ret0   = MkUOpNode 10 0 TUnit           0 [9] InstReturn
       r0     = MkRegionNode 0 Nothing  RgnFnBody [0, 1, 2] [8, 9] 10
       r1     = MkRegionNode 1 (Just 0) RgnLambda [3, 4, 5] []     7
       fg     = MkFnGraph "dead_cap"
@@ -175,9 +174,9 @@ modDeadCapture =
 -- Fixture 5: Uninhabited TClosure 9 appearing only in fn signature & sum field
 modUninhabitedClosure : UIRModule
 modUninhabitedClosure =
-  let p0   = MkUOpNode 0 OpParam 0 (TClosure 9) 0 [] (ArgParamSlot 0 Borrow)
-      cU   = MkUOpNode 1 OpConst 0 TUnit        0 [] (ArgConst CUnit)
-      ret0 = MkUOpNode 2 OpReturn 0 TUnit       0 [1] ArgNone
+  let p0   = MkUOpNode 0 0 (TClosure 9) 0 [] (InstParam 0 Borrow)
+      cU   = MkUOpNode 1 0 TUnit        0 [] (InstConst CUnit)
+      ret0 = MkUOpNode 2 0 TUnit       0 [1] InstReturn
       r0   = MkRegionNode 0 Nothing RgnFnBody [0] [] 2
       fg   = MkFnGraph "ignore_clos" [(TClosure 9, Borrow)] TUnit 0 [p0, cU, ret0] [r0]
   in MkUIRModule "ignore_clos" [(0, [[TClosure 9]])] [fg]
@@ -267,7 +266,7 @@ runPassSuite : Either String (List String)
 runPassSuite = do
   -- 1. Defunc: Single capturing lambda + tail-call promotion + differential eval
   _ <- assertOk "pre-defunc single lambda verify" (verifyModule PhPreDefunc modSingleLambda)
-  let (out1, st1) = defunctionalizeModuleWithStats modSingleLambda
+  (out1, st1) <- assertOk "defunctionalize modSingleLambda" (defunctionalizeModuleChecked modSingleLambda)
   r1 <- assertEq "defunc single lambda stats" (MkDefuncStats 1 1 1 1) st1
   _ <- assertOk "post-defunc single lambda verify" (verifyModule PhPostDefunc out1)
   r2 <- assertEq "post-defunc single lambda closure-free" True (isClosureFree out1)
@@ -280,7 +279,7 @@ runPassSuite = do
 
   -- 2. Defunc: Multi-lambda (0-capture CAtom + 2-capture OpCon) + Tag/Switch dispatcher + Layout composition
   _ <- assertOk "pre-defunc multi lambda verify" (verifyModule PhPreDefunc modMultiLambda)
-  let (out2, st2) = defunctionalizeModuleWithStats modMultiLambda
+  (out2, st2) <- assertOk "defunctionalize modMultiLambda" (defunctionalizeModuleChecked modMultiLambda)
   r5 <- assertEq "defunc multi lambda stats" (MkDefuncStats 2 1 1 1) st2
   _ <- assertOk "post-defunc multi lambda verify" (verifyModule PhPostDefunc out2)
   r6 <- assertEq "post-defunc multi lambda closure-free" True (isClosureFree out2)
@@ -311,7 +310,7 @@ runPassSuite = do
 
   -- 3. Defunc: Nested curried lambdas (deepest-first lifting + TClosure in retTy)
   _ <- assertOk "pre-defunc nested lambda verify" (verifyModule PhPreDefunc modNestedLambda)
-  let (out3, st3) = defunctionalizeModuleWithStats modNestedLambda
+  (out3, st3) <- assertOk "defunctionalize modNestedLambda" (defunctionalizeModuleChecked modNestedLambda)
   r12 <- assertEq "defunc nested lambda stats" (MkDefuncStats 2 2 2 2) st3
   _ <- assertOk "post-defunc nested lambda verify" (verifyModule PhPostDefunc out3)
   r13 <- assertEq "post-defunc nested lambda closure-free" True (isClosureFree out3)
@@ -321,7 +320,7 @@ runPassSuite = do
 
   -- 4. Defunc: Dead capture pruning shrinks closure env from 2 fields to 1 field
   _ <- assertOk "pre-defunc dead capture verify" (verifyModule PhPreDefunc modDeadCapture)
-  let (out4, _) = defunctionalizeModuleWithStats modDeadCapture
+  (out4, _) <- assertOk "defunctionalize modDeadCapture" (defunctionalizeModuleChecked modDeadCapture)
   _ <- assertOk "post-defunc dead capture verify" (verifyModule PhPostDefunc out4)
   r15 <- assertEq "dead capture pruned to 1-field closure sum" [(0, [[TInt W64 Signed]])] out4.sums
   v4Pre  <- evalEntryI64 modDeadCapture [VBits W64 Signed 30, VBits W64 Signed 999, VBits W64 Signed 12]
@@ -329,7 +328,7 @@ runPassSuite = do
   r16 <- assertEq "defunc dead capture differential == 42" (42, 42) (v4Pre, v4Post)
 
   -- 5. Defunc: Uninhabited TClosure in signatures/sums eliminated cleanly
-  let (out5, st5) = defunctionalizeModuleWithStats modUninhabitedClosure
+  (out5, st5) <- assertOk "defunctionalize modUninhabitedClosure" (defunctionalizeModuleChecked modUninhabitedClosure)
   _ <- assertOk "post-defunc uninhabited closure verify" (verifyModule PhPostDefunc out5)
   r17 <- assertEq "uninhabited TClosure eliminated & empty sum created" (True, 1) (isClosureFree out5, st5.sumsCreated)
 

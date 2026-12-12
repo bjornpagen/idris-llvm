@@ -118,22 +118,6 @@ public export
 tpuTensorBytes : (elems : Nat) -> TpuDType -> Nat
 tpuTensorBytes elems dt = natCeilDiv (elems * tpuDTypeBits dt) 8
 
-public export
-tpuDTypeFromUOpTy : Ty -> TpuDType
-tpuDTypeFromUOpTy TF8E4M3       = TpuF8E4M3FN
-tpuDTypeFromUOpTy TF8E5M2       = TpuF8E5M2
-tpuDTypeFromUOpTy (TPacked4 _)  = TpuI4Packed
-tpuDTypeFromUOpTy (TVec _ e)    = tpuDTypeFromUOpTy e
-tpuDTypeFromUOpTy (TInt W8 _)   = TpuF8E4M3FN
-tpuDTypeFromUOpTy TBF16         = TpuBF16
-tpuDTypeFromUOpTy TF16          = TpuF16
-tpuDTypeFromUOpTy TF32          = TpuF32
-tpuDTypeFromUOpTy TF64          = TpuF32
-tpuDTypeFromUOpTy (TInt _ _)    = TpuS32
-tpuDTypeFromUOpTy (TArray _ e)  = tpuDTypeFromUOpTy e
-tpuDTypeFromUOpTy (TLArray _ e) = tpuDTypeFromUOpTy e
-tpuDTypeFromUOpTy _             = TpuF32
-
 ||| Explicit TPU v7 memory spaces (64 MiB/core VMEM, zero hardware cache fallback).
 public export
 data TpuMemSpace = SpaceHbm | SpaceVmem | SpaceSmem | SpaceSem
@@ -791,6 +775,30 @@ tpuFpArithmetic fp =
        (True,  False) => ArithFpContractOnly
        (False, True)  => ArithFpReassocOnly
        (True,  True)  => ArithFpContractReassoc
+
+||| Floating-point TPU dots can fuse multiply-adds and reorder the reduction.
+||| Each transformation needs its own permission.
+export
+requireDotArith : String -> Bool -> TpuArithContract -> Either TpuEmitErr TpuArithContract
+requireDotArith _ False _ = Right ArithExactInt
+requireDotArith site True arith =
+  case arith of
+    ArithExactInt => reject RuleStrictFpOrder
+      "a floating-point dot requires a floating-point contract"
+      "supply ArithFpContractReassoc"
+    ArithFpExactOrder => reject RuleStrictFpOrder
+      "an ordered dot forbids contraction and reassociation"
+      "enable both nfFpContract and nfReduceReassoc on the reduction"
+    ArithFpContractOnly => reject RuleContractWithoutReassoc
+      "the dot requires reduction reassociation"
+      "also enable nfReduceReassoc on the reduction"
+    ArithFpReassocOnly => reject RuleReassocWithoutContract
+      "the dot requires multiply-add contraction"
+      "also enable nfFpContract on the reduction"
+    ArithFpContractReassoc => Right ArithFpContractReassoc
+  where
+    reject : TpuRefusalRule -> String -> String -> Either TpuEmitErr TpuArithContract
+    reject rule what guidance = Left (ErrUnsupported (MkTpuRefusal what site rule guidance))
 
 ||| Explicit serialized program format emitted by the pure Idris StableHLO backend.
 ||| Portable VHLO bytecode is intentionally omitted until a true VHLO serializer exists,

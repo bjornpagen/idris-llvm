@@ -80,18 +80,18 @@ evalFn m nm args h0 = do
 mkGuardLeafMod : UIRModule
 mkGuardLeafMod =
   let safeDiv = MkFnGraph "safe_div" [(i64Ty, Borrow), (i64Ty, Borrow)] i64Ty 0
-        [ MkUOpNode 0 OpParam  0 i64Ty 0 []     (ArgParamSlot 0 Borrow)
-        , MkUOpNode 1 OpParam  0 i64Ty 0 []     (ArgParamSlot 1 Borrow)
-        , MkUOpNode 2 OpGuard  0 i64Ty 0 [1]    (ArgGuard GuardNonZero CrashDivisionByZero (MkLoc "" 0 0))
-        , MkUOpNode 3 OpAlu    0 i64Ty 0 [0, 2] (ArgAlu AluEuclidDiv)
-        , MkUOpNode 4 OpReturn 0 TUnit 0 [3]    ArgNone
+        [ MkUOpNode 0 0 i64Ty 0 []     (InstParam 0 Borrow)
+        , MkUOpNode 1 0 i64Ty 0 []     (InstParam 1 Borrow)
+        , MkUOpNode 2 0 i64Ty 0 [1]    (InstGuard GuardNonZero CrashDivisionByZero (MkLoc "" 0 0))
+        , MkUOpNode 3 0 i64Ty 0 [0, 2] (InstAlu AluEuclidDiv)
+        , MkUOpNode 4 0 TUnit 0 [3]    InstReturn
         ]
         [ MkRegionNode 0 Nothing RgnFnBody [0, 1] [2] 4 ]
       caller = MkFnGraph "main_div" [(i64Ty, Borrow), (i64Ty, Borrow)] i64Ty 0
-        [ MkUOpNode 0 OpParam  0 i64Ty 0 []     (ArgParamSlot 0 Borrow)
-        , MkUOpNode 1 OpParam  0 i64Ty 0 []     (ArgParamSlot 1 Borrow)
-        , MkUOpNode 2 OpCall   0 i64Ty 0 [0, 1] (ArgCall 0 "safe_div")
-        , MkUOpNode 3 OpReturn 0 TUnit 0 [2]    ArgNone
+        [ MkUOpNode 0 0 i64Ty 0 []     (InstParam 0 Borrow)
+        , MkUOpNode 1 0 i64Ty 0 []     (InstParam 1 Borrow)
+        , MkUOpNode 2 0 i64Ty 0 [0, 1] (InstCall 0 "safe_div")
+        , MkUOpNode 3 0 TUnit 0 [2]    InstReturn
         ]
         [ MkRegionNode 0 Nothing RgnFnBody [0, 1] [2] 3 ]
   in MkUIRModule "main_div" testSums [safeDiv, caller]
@@ -100,11 +100,11 @@ mkGuardLeafMod =
 mkConEtaMod : UIRModule
 mkConEtaMod =
   let idPair = MkFnGraph "id_pair" [(pairTy, Owned)] pairTy 0
-        [ MkUOpNode 0 OpParam  0 pairTy 0 []     (ArgParamSlot 0 Owned)
-        , MkUOpNode 1 OpField  0 i64Ty  0 [0]    (ArgField 0 0 0)
-        , MkUOpNode 2 OpField  0 i64Ty  0 [0]    (ArgField 0 0 1)
-        , MkUOpNode 3 OpCon    0 pairTy 0 [1, 2] (ArgCon 0 0 0)
-        , MkUOpNode 4 OpReturn 0 TUnit  0 [3]    ArgNone
+        [ MkUOpNode 0 0 pairTy 0 []     (InstParam 0 Owned)
+        , MkUOpNode 1 0 i64Ty  0 [0]    (InstField 0 0 0)
+        , MkUOpNode 2 0 i64Ty  0 [0]    (InstField 0 0 1)
+        , MkUOpNode 3 0 pairTy 0 [1, 2] (InstCon 0 0 0)
+        , MkUOpNode 4 0 TUnit  0 [3]    InstReturn
         ]
         [ MkRegionNode 0 Nothing RgnFnBody [0] [1, 2, 3] 4 ]
   in MkUIRModule "id_pair" testSums [idPair]
@@ -113,23 +113,23 @@ mkConEtaMod =
 mkProductJoinMod : UIRModule
 mkProductJoinMod =
   let fg = MkFnGraph "pick_pair" [(TBool, Borrow), (i64Ty, Borrow), (i64Ty, Borrow)] i64Ty 0
-        [ MkUOpNode 0  OpParam  0 TBool  0 []     (ArgParamSlot 0 Borrow)
-        , MkUOpNode 1  OpParam  0 i64Ty  0 []     (ArgParamSlot 1 Borrow)
-        , MkUOpNode 2  OpParam  0 i64Ty  0 []     (ArgParamSlot 2 Borrow)
-        , MkUOpNode 3  OpJoin   0 TUnit  0 []     (ArgRegion 1)
-        , MkUOpNode 4  OpSwitch 0 TUnit  0 [0]    (ArgSwitch [(1, 2)] 3)
+        [ MkUOpNode 0 0 TBool  0 []     (InstParam 0 Borrow)
+        , MkUOpNode 1 0 i64Ty  0 []     (InstParam 1 Borrow)
+        , MkUOpNode 2 0 i64Ty  0 []     (InstParam 2 Borrow)
+        , MkUOpNode 3 0 TUnit  0 []     (InstJoin 1)
+        , MkUOpNode 4 0 TUnit  0 [0]    (InstSwitch [(1, 2)] 3)
         -- Join r1(p : Pair): return Field 0 p + Field 1 p
-        , MkUOpNode 5  OpParam  0 pairTy 1 []     (ArgParamSlot 0 Owned)
-        , MkUOpNode 6  OpField  0 i64Ty  1 [5]    (ArgField 0 0 0)
-        , MkUOpNode 7  OpField  0 i64Ty  1 [5]    (ArgField 0 0 1)
-        , MkUOpNode 8  OpAlu    0 i64Ty  1 [6, 7] (ArgAlu AluAdd)
-        , MkUOpNode 9  OpReturn 0 TUnit  1 [8]    ArgNone
+        , MkUOpNode 5 0 pairTy 1 []     (InstParam 0 Owned)
+        , MkUOpNode 6 0 i64Ty  1 [5]    (InstField 0 0 0)
+        , MkUOpNode 7 0 i64Ty  1 [5]    (InstField 0 0 1)
+        , MkUOpNode 8 0 i64Ty  1 [6, 7] (InstAlu AluAdd)
+        , MkUOpNode 9 0 TUnit  1 [8]    InstReturn
         -- Arm r2 (True): Pair(x, y) -> jump r1
-        , MkUOpNode 10 OpCon    0 pairTy 2 [1, 2] (ArgCon 0 0 0)
-        , MkUOpNode 11 OpJump   0 TUnit  2 [10]   (ArgJump 1)
+        , MkUOpNode 10 0 pairTy 2 [1, 2] (InstCon 0 0 0)
+        , MkUOpNode 11 0 TUnit  2 [10]   (InstJump 1)
         -- Arm r3 (False): Pair(y, x) -> jump r1
-        , MkUOpNode 12 OpCon    0 pairTy 3 [2, 1] (ArgCon 0 0 0)
-        , MkUOpNode 13 OpJump   0 TUnit  3 [12]   (ArgJump 1)
+        , MkUOpNode 12 0 pairTy 3 [2, 1] (InstCon 0 0 0)
+        , MkUOpNode 13 0 TUnit  3 [12]   (InstJump 1)
         ]
         [ MkRegionNode 0 Nothing  RgnFnBody    [0, 1, 2] [3]    4
         , MkRegionNode 1 (Just 0) RgnJoin      [5]       [6, 7] 9
@@ -142,19 +142,19 @@ mkProductJoinMod =
 mkTagWhereMod : UIRModule
 mkTagWhereMod =
   let fg = MkFnGraph "is_just_cond" [(TBool, Borrow), (i64Ty, Borrow)] TBool 0
-        [ MkUOpNode 0  OpParam  0 TBool   0 []        (ArgParamSlot 0 Borrow)
-        , MkUOpNode 1  OpParam  0 i64Ty   0 []        (ArgParamSlot 1 Borrow)
-        , MkUOpNode 2  OpCon    0 maybeTy 0 [1]       (ArgCon 1 1 0)
-        , MkUOpNode 3  OpConst  0 maybeTy 0 []        (ArgConst (CAtom 1 0))
-        , MkUOpNode 4  OpWhere  0 maybeTy 0 [0, 2, 3] ArgNone
-        , MkUOpNode 5  OpTag    0 u32Ty   0 [4]       ArgNone
-        , MkUOpNode 6  OpSwitch 0 TUnit   0 [5]       (ArgSwitch [(1, 1)] 2)
+        [ MkUOpNode 0 0 TBool   0 []        (InstParam 0 Borrow)
+        , MkUOpNode 1 0 i64Ty   0 []        (InstParam 1 Borrow)
+        , MkUOpNode 2 0 maybeTy 0 [1]       (InstCon 1 1 0)
+        , MkUOpNode 3 0 maybeTy 0 []        (InstConst (CAtom 1 0))
+        , MkUOpNode 4 0 maybeTy 0 [0, 2, 3] InstWhere
+        , MkUOpNode 5 0 u32Ty   0 [4]       InstTag
+        , MkUOpNode 6 0 TUnit   0 [5]       (InstSwitch [(1, 1)] 2)
         -- r1: return True
-        , MkUOpNode 7  OpConst  0 TBool   1 []        (ArgConst (CBool True))
-        , MkUOpNode 8  OpReturn 0 TUnit   1 [7]       ArgNone
+        , MkUOpNode 7 0 TBool   1 []        (InstConst (CBool True))
+        , MkUOpNode 8 0 TUnit   1 [7]       InstReturn
         -- r2: return False
-        , MkUOpNode 9  OpConst  0 TBool   2 []        (ArgConst (CBool False))
-        , MkUOpNode 10 OpReturn 0 TUnit   2 [9]       ArgNone
+        , MkUOpNode 9 0 TBool   2 []        (InstConst (CBool False))
+        , MkUOpNode 10 0 TUnit   2 [9]       InstReturn
         ]
         [ MkRegionNode 0 Nothing  RgnFnBody    [0, 1] [2, 5] 6
         , MkRegionNode 1 (Just 0) RgnSwitchArm []     []     8
@@ -166,28 +166,28 @@ mkTagWhereMod =
 mkThreadJoinMod : UIRModule
 mkThreadJoinMod =
   let fg = MkFnGraph "thread_maybe" [(TBool, Borrow), (i64Ty, Borrow)] i64Ty 0
-        [ MkUOpNode 0  OpParam  0 TBool   0 []      (ArgParamSlot 0 Borrow)
-        , MkUOpNode 1  OpParam  0 i64Ty   0 []      (ArgParamSlot 1 Borrow)
-        , MkUOpNode 2  OpJoin   0 TUnit   0 []      (ArgRegion 1)
-        , MkUOpNode 3  OpSwitch 0 TUnit   0 [0]     (ArgSwitch [(1, 4)] 5)
+        [ MkUOpNode 0 0 TBool   0 []      (InstParam 0 Borrow)
+        , MkUOpNode 1 0 i64Ty   0 []      (InstParam 1 Borrow)
+        , MkUOpNode 2 0 TUnit   0 []      (InstJoin 1)
+        , MkUOpNode 3 0 TUnit   0 [0]     (InstSwitch [(1, 4)] 5)
         -- Join r1(m : Maybe): switch Tag m { 1 => Field 0 m + 10 | _ => 0 }
-        , MkUOpNode 4  OpParam  0 maybeTy 1 []      (ArgParamSlot 0 Owned)
-        , MkUOpNode 5  OpTag    0 u32Ty   1 [4]     ArgNone
-        , MkUOpNode 6  OpSwitch 0 TUnit   1 [5]     (ArgSwitch [(1, 2)] 3)
+        , MkUOpNode 4 0 maybeTy 1 []      (InstParam 0 Owned)
+        , MkUOpNode 5 0 u32Ty   1 [4]     InstTag
+        , MkUOpNode 6 0 TUnit   1 [5]     (InstSwitch [(1, 2)] 3)
         -- Arm r2 (Just): Field 0 m + 10
-        , MkUOpNode 7  OpField  0 i64Ty   2 [4]     (ArgField 1 1 0)
-        , MkUOpNode 8  OpConst  0 i64Ty   2 []      (ArgConst (CBits W64 Signed 10))
-        , MkUOpNode 9  OpAlu    0 i64Ty   2 [7, 8]  (ArgAlu AluAdd)
-        , MkUOpNode 10 OpReturn 0 TUnit   2 [9]     ArgNone
+        , MkUOpNode 7 0 i64Ty   2 [4]     (InstField 1 1 0)
+        , MkUOpNode 8 0 i64Ty   2 []      (InstConst (CBits W64 Signed 10))
+        , MkUOpNode 9 0 i64Ty   2 [7, 8]  (InstAlu AluAdd)
+        , MkUOpNode 10 0 TUnit   2 [9]     InstReturn
         -- Arm r3 (Nothing): 0
-        , MkUOpNode 11 OpConst  0 i64Ty   3 []      (ArgConst (CBits W64 Signed 0))
-        , MkUOpNode 12 OpReturn 0 TUnit   3 [11]    ArgNone
+        , MkUOpNode 11 0 i64Ty   3 []      (InstConst (CBits W64 Signed 0))
+        , MkUOpNode 12 0 TUnit   3 [11]    InstReturn
         -- Arm r4 (True): Just x -> jump r1
-        , MkUOpNode 13 OpCon    0 maybeTy 4 [1]     (ArgCon 1 1 0)
-        , MkUOpNode 14 OpJump   0 TUnit   4 [13]    (ArgJump 1)
+        , MkUOpNode 13 0 maybeTy 4 [1]     (InstCon 1 1 0)
+        , MkUOpNode 14 0 TUnit   4 [13]    (InstJump 1)
         -- Arm r5 (False): Nothing -> jump r1
-        , MkUOpNode 15 OpConst  0 maybeTy 5 []      (ArgConst (CAtom 1 0))
-        , MkUOpNode 16 OpJump   0 TUnit   5 [15]    (ArgJump 1)
+        , MkUOpNode 15 0 maybeTy 5 []      (InstConst (CAtom 1 0))
+        , MkUOpNode 16 0 TUnit   5 [15]    (InstJump 1)
         ]
         [ MkRegionNode 0 Nothing  RgnFnBody    [0, 1] [2]  3
         , MkRegionNode 1 (Just 0) RgnJoin      [4]    [5]  6
@@ -202,14 +202,14 @@ mkThreadJoinMod =
 mkSpecClosMod : UIRModule
 mkSpecClosMod =
   let applyClos = MkFnGraph "apply_clos" [(closTy, Borrow), (i64Ty, Borrow)] i64Ty 0
-        [ MkUOpNode 0 OpParam  0 closTy 0 []     (ArgParamSlot 0 Borrow)
-        , MkUOpNode 1 OpParam  0 i64Ty  0 []     (ArgParamSlot 1 Borrow)
-        , MkUOpNode 2 OpTag    0 u32Ty  0 [0]    ArgNone
-        , MkUOpNode 3 OpSwitch 0 TUnit  0 [2]    (ArgSwitch [(0, 1)] 2)
-        , MkUOpNode 4 OpField  0 i64Ty  1 [0]    (ArgField 2 0 0)
-        , MkUOpNode 5 OpAlu    0 i64Ty  1 [1, 4] (ArgAlu AluAdd)
-        , MkUOpNode 6 OpReturn 0 TUnit  1 [5]    ArgNone
-        , MkUOpNode 7 OpUnreachable 0 TUnit 2 [] (ArgUnreachable True)
+        [ MkUOpNode 0 0 closTy 0 []     (InstParam 0 Borrow)
+        , MkUOpNode 1 0 i64Ty  0 []     (InstParam 1 Borrow)
+        , MkUOpNode 2 0 u32Ty  0 [0]    InstTag
+        , MkUOpNode 3 0 TUnit  0 [2]    (InstSwitch [(0, 1)] 2)
+        , MkUOpNode 4 0 i64Ty  1 [0]    (InstField 2 0 0)
+        , MkUOpNode 5 0 i64Ty  1 [1, 4] (InstAlu AluAdd)
+        , MkUOpNode 6 0 TUnit  1 [5]    InstReturn
+        , MkUOpNode 7 0 TUnit 2 [] (InstUnreachable True)
         ]
         [ MkRegionNode 0 Nothing  RgnFnBody    [0, 1] [2] 3
         , MkRegionNode 1 (Just 0) RgnSwitchArm []     [4] 6
@@ -217,32 +217,32 @@ mkSpecClosMod =
         ]
       -- Recursive loop: sum_with(f, n, acc) = if n == 0 then acc else sum_with(f, n-1, acc + apply_clos(f, n))
       sumWith = MkFnGraph "sum_with" [(closTy, Borrow), (i64Ty, Borrow), (i64Ty, Borrow)] i64Ty 0
-        [ MkUOpNode 0  OpParam    0 closTy 0 []        (ArgParamSlot 0 Borrow)
-        , MkUOpNode 1  OpParam    0 i64Ty  0 []        (ArgParamSlot 1 Borrow)
-        , MkUOpNode 2  OpParam    0 i64Ty  0 []        (ArgParamSlot 2 Borrow)
-        , MkUOpNode 3  OpConst    0 i64Ty  0 []        (ArgConst (CBits W64 Signed 0))
-        , MkUOpNode 4  OpAlu      0 TBool  0 [1, 3]    (ArgAlu AluEq)
-        , MkUOpNode 5  OpSwitch   0 TUnit  0 [4]       (ArgSwitch [(1, 1)] 2)
+        [ MkUOpNode 0 0 closTy 0 []        (InstParam 0 Borrow)
+        , MkUOpNode 1 0 i64Ty  0 []        (InstParam 1 Borrow)
+        , MkUOpNode 2 0 i64Ty  0 []        (InstParam 2 Borrow)
+        , MkUOpNode 3 0 i64Ty  0 []        (InstConst (CBits W64 Signed 0))
+        , MkUOpNode 4 0 TBool  0 [1, 3]    (InstAlu AluEq)
+        , MkUOpNode 5 0 TUnit  0 [4]       (InstSwitch [(1, 1)] 2)
         -- r1: return acc
-        , MkUOpNode 6  OpReturn   0 TUnit  1 [2]       ArgNone
+        , MkUOpNode 6 0 TUnit  1 [2]       InstReturn
         -- r2: step = apply_clos(f, n); tailcall sum_with(f, n-1, acc + step)
-        , MkUOpNode 7  OpCall     0 i64Ty  2 [0, 1]    (ArgCall 0 "apply_clos")
-        , MkUOpNode 8  OpConst    0 i64Ty  2 []        (ArgConst (CBits W64 Signed 1))
-        , MkUOpNode 9  OpAlu      0 i64Ty  2 [1, 8]    (ArgAlu AluSub)
-        , MkUOpNode 10 OpAlu      0 i64Ty  2 [2, 7]    (ArgAlu AluAdd)
-        , MkUOpNode 11 OpTailCall 0 TUnit  2 [0, 9, 10] (ArgCall 1 "sum_with")
+        , MkUOpNode 7 0 i64Ty  2 [0, 1]    (InstCall 0 "apply_clos")
+        , MkUOpNode 8 0 i64Ty  2 []        (InstConst (CBits W64 Signed 1))
+        , MkUOpNode 9 0 i64Ty  2 [1, 8]    (InstAlu AluSub)
+        , MkUOpNode 10 0 i64Ty  2 [2, 7]    (InstAlu AluAdd)
+        , MkUOpNode 11 0 TUnit  2 [0, 9, 10] (InstTailCall 1 "sum_with")
         ]
         [ MkRegionNode 0 Nothing  RgnFnBody    [0, 1, 2] []  5
         , MkRegionNode 1 (Just 0) RgnSwitchArm []        []  6
         , MkRegionNode 2 (Just 0) RgnSwitchArm []        [7] 11
         ]
       entry = MkFnGraph "spec_entry" [(i64Ty, Borrow), (i64Ty, Borrow)] i64Ty 0
-        [ MkUOpNode 0 OpParam  0 i64Ty  0 []        (ArgParamSlot 0 Borrow)
-        , MkUOpNode 1 OpParam  0 i64Ty  0 []        (ArgParamSlot 1 Borrow)
-        , MkUOpNode 2 OpCon    0 closTy 0 [0]       (ArgCon 2 0 0)
-        , MkUOpNode 3 OpConst  0 i64Ty  0 []        (ArgConst (CBits W64 Signed 0))
-        , MkUOpNode 4 OpCall   0 i64Ty  0 [2, 1, 3] (ArgCall 1 "sum_with")
-        , MkUOpNode 5 OpReturn 0 TUnit  0 [4]       ArgNone
+        [ MkUOpNode 0 0 i64Ty  0 []        (InstParam 0 Borrow)
+        , MkUOpNode 1 0 i64Ty  0 []        (InstParam 1 Borrow)
+        , MkUOpNode 2 0 closTy 0 [0]       (InstCon 2 0 0)
+        , MkUOpNode 3 0 i64Ty  0 []        (InstConst (CBits W64 Signed 0))
+        , MkUOpNode 4 0 i64Ty  0 [2, 1, 3] (InstCall 1 "sum_with")
+        , MkUOpNode 5 0 TUnit  0 [4]       InstReturn
         ]
         [ MkRegionNode 0 Nothing RgnFnBody [0, 1] [2, 4] 5 ]
   in MkUIRModule "spec_entry" testSums [applyClos, sumWith, entry]
@@ -251,17 +251,17 @@ mkSpecClosMod =
 mkNonEscapingMemoMod : UIRModule
 mkNonEscapingMemoMod =
   let fg = MkFnGraph "force_local" [(i64Ty, Borrow)] i64Ty 0
-        [ MkUOpNode 0 OpParam     0 i64Ty        0 []     (ArgParamSlot 0 Borrow)
-        , MkUOpNode 1 OpMemoDelay 0 (TMemo i64Ty) 0 [0]   (ArgMemoDelay False 1)
-        , MkUOpNode 2 OpMemoForce 0 i64Ty        0 [1]    (ArgMemoForce MemoShared (MkLoc "" 0 0))
-        , MkUOpNode 3 OpReturn    0 TUnit        0 [2]    ArgNone
+        [ MkUOpNode 0 0 i64Ty        0 []     (InstParam 0 Borrow)
+        , MkUOpNode 1 0 (TMemo i64Ty) 0 [0]   (InstMemoDelay False 1)
+        , MkUOpNode 2 0 i64Ty        0 [1]    (InstMemoForce MemoShared (MkLoc "" 0 0))
+        , MkUOpNode 3 0 TUnit        0 [2]    InstReturn
         -- r1: memo body(cap) = cap * 3 + 1
-        , MkUOpNode 4 OpParam     0 i64Ty        1 []     (ArgParamSlot 0 Owned)
-        , MkUOpNode 5 OpConst     0 i64Ty        1 []     (ArgConst (CBits W64 Signed 3))
-        , MkUOpNode 6 OpAlu       0 i64Ty        1 [4, 5] (ArgAlu AluMul)
-        , MkUOpNode 7 OpConst     0 i64Ty        1 []     (ArgConst (CBits W64 Signed 1))
-        , MkUOpNode 8 OpAlu       0 i64Ty        1 [6, 7] (ArgAlu AluAdd)
-        , MkUOpNode 9 OpReturn    0 TUnit        1 [8]    ArgNone
+        , MkUOpNode 4 0 i64Ty        1 []     (InstParam 0 Owned)
+        , MkUOpNode 5 0 i64Ty        1 []     (InstConst (CBits W64 Signed 3))
+        , MkUOpNode 6 0 i64Ty        1 [4, 5] (InstAlu AluMul)
+        , MkUOpNode 7 0 i64Ty        1 []     (InstConst (CBits W64 Signed 1))
+        , MkUOpNode 8 0 i64Ty        1 [6, 7] (InstAlu AluAdd)
+        , MkUOpNode 9 0 TUnit        1 [8]    InstReturn
         ]
         [ MkRegionNode 0 Nothing  RgnFnBody [0] [1, 2] 3
         , MkRegionNode 1 (Just 0) RgnMemo   [4] []     9
@@ -272,23 +272,23 @@ mkNonEscapingMemoMod =
 mkPureCafMod : UIRModule
 mkPureCafMod =
   let work = MkFnGraph "work_fn" [(i64Ty, Borrow)] i64Ty 0
-        [ MkUOpNode 0 OpParam  0 i64Ty 0 []     (ArgParamSlot 0 Borrow)
-        , MkUOpNode 1 OpConst  0 i64Ty 0 []     (ArgConst (CBits W64 Signed 2))
-        , MkUOpNode 2 OpAlu    0 i64Ty 0 [0, 1] (ArgAlu AluMul)
-        , MkUOpNode 3 OpReturn 0 TUnit 0 [2]    ArgNone
+        [ MkUOpNode 0 0 i64Ty 0 []     (InstParam 0 Borrow)
+        , MkUOpNode 1 0 i64Ty 0 []     (InstConst (CBits W64 Signed 2))
+        , MkUOpNode 2 0 i64Ty 0 [0, 1] (InstAlu AluMul)
+        , MkUOpNode 3 0 TUnit 0 [2]    InstReturn
         ]
         [ MkRegionNode 0 Nothing RgnFnBody [0] [] 3 ]
       caf = MkFnGraph "big_const" [] i64Ty 0
-        [ MkUOpNode 0 OpConst  0 i64Ty 0 []  (ArgConst (CBits W64 Signed 21))
-        , MkUOpNode 1 OpCall   0 i64Ty 0 [0] (ArgCall 0 "work_fn")
-        , MkUOpNode 2 OpReturn 0 TUnit 0 [1] ArgNone
+        [ MkUOpNode 0 0 i64Ty 0 []  (InstConst (CBits W64 Signed 21))
+        , MkUOpNode 1 0 i64Ty 0 [0] (InstCall 0 "work_fn")
+        , MkUOpNode 2 0 TUnit 0 [1] InstReturn
         ]
         [ MkRegionNode 0 Nothing RgnFnBody [] [1] 2 ]
       entry = MkFnGraph "caf_entry" [] i64Ty 0
-        [ MkUOpNode 0 OpCall   0 i64Ty 0 []     (ArgCall 1 "big_const")
-        , MkUOpNode 1 OpCall   0 i64Ty 0 []     (ArgCall 1 "big_const")
-        , MkUOpNode 2 OpAlu    0 i64Ty 0 [0, 1] (ArgAlu AluAdd)
-        , MkUOpNode 3 OpReturn 0 TUnit 0 [2]    ArgNone
+        [ MkUOpNode 0 0 i64Ty 0 []     (InstCall 1 "big_const")
+        , MkUOpNode 1 0 i64Ty 0 []     (InstCall 1 "big_const")
+        , MkUOpNode 2 0 i64Ty 0 [0, 1] (InstAlu AluAdd)
+        , MkUOpNode 3 0 TUnit 0 [2]    InstReturn
         ]
         [ MkRegionNode 0 Nothing RgnFnBody [] [0, 1] 3 ]
   in MkUIRModule "caf_entry" testSums [work, caf, entry]
@@ -297,19 +297,19 @@ mkPureCafMod =
 mkTailAccStrMod : UIRModule
 mkTailAccStrMod =
   let rep = MkFnGraph "rep_tail" [(i64Ty, Borrow), (TStr, Borrow), (TStr, Owned)] TStr 0
-        [ MkUOpNode 0  OpParam     0 i64Ty 0 []        (ArgParamSlot 0 Borrow)
-        , MkUOpNode 1  OpParam     0 TStr  0 []        (ArgParamSlot 1 Borrow)
-        , MkUOpNode 2  OpParam     0 TStr  0 []        (ArgParamSlot 2 Owned)
-        , MkUOpNode 3  OpConst     0 i64Ty 0 []        (ArgConst (CBits W64 Signed 0))
-        , MkUOpNode 4  OpAlu       0 TBool 0 [0, 3]    (ArgAlu AluEq)
-        , MkUOpNode 5  OpSwitch    0 TUnit 0 [4]       (ArgSwitch [(1, 1)] 2)
+        [ MkUOpNode 0 0 i64Ty 0 []        (InstParam 0 Borrow)
+        , MkUOpNode 1 0 TStr  0 []        (InstParam 1 Borrow)
+        , MkUOpNode 2 0 TStr  0 []        (InstParam 2 Owned)
+        , MkUOpNode 3 0 i64Ty 0 []        (InstConst (CBits W64 Signed 0))
+        , MkUOpNode 4 0 TBool 0 [0, 3]    (InstAlu AluEq)
+        , MkUOpNode 5 0 TUnit 0 [4]       (InstSwitch [(1, 1)] 2)
         -- r1: return acc
-        , MkUOpNode 6  OpReturn    0 TUnit 1 [2]       ArgNone
+        , MkUOpNode 6 0 TUnit 1 [2]       InstReturn
         -- r2: acc1 = SymStrConcat [acc, s]; tailcall rep_tail(n-1, s, acc1)
-        , MkUOpNode 7  OpExtCall   0 TStr  2 [2, 1]    (ArgExtSym (symId SymStrConcat) symStrConcat.name)
-        , MkUOpNode 8  OpConst     0 i64Ty 2 []        (ArgConst (CBits W64 Signed 1))
-        , MkUOpNode 9  OpAlu       0 i64Ty 2 [0, 8]    (ArgAlu AluSub)
-        , MkUOpNode 10 OpTailCall  0 TUnit 2 [9, 1, 7] (ArgCall 0 "rep_tail")
+        , MkUOpNode 7 0 TStr  2 [2, 1]    (InstExtCall (symId SymStrConcat) symStrConcat.name)
+        , MkUOpNode 8 0 i64Ty 2 []        (InstConst (CBits W64 Signed 1))
+        , MkUOpNode 9 0 i64Ty 2 [0, 8]    (InstAlu AluSub)
+        , MkUOpNode 10 0 TUnit 2 [9, 1, 7] (InstTailCall 0 "rep_tail")
         ]
         [ MkRegionNode 0 Nothing  RgnFnBody    [0, 1, 2] []  5
         , MkRegionNode 1 (Just 0) RgnSwitchArm []        []  6
@@ -321,21 +321,21 @@ mkTailAccStrMod =
 mkSelfRecStrMod : UIRModule
 mkSelfRecStrMod =
   let wrap = MkFnGraph "wrap_rec" [(i64Ty, Borrow)] TStr 0
-        [ MkUOpNode 0  OpParam     0 i64Ty 0 []        (ArgParamSlot 0 Borrow)
-        , MkUOpNode 1  OpConst     0 i64Ty 0 []        (ArgConst (CBits W64 Signed 0))
-        , MkUOpNode 2  OpAlu       0 TBool 0 [0, 1]    (ArgAlu AluEq)
-        , MkUOpNode 3  OpSwitch    0 TUnit 0 [2]       (ArgSwitch [(1, 1)] 2)
+        [ MkUOpNode 0 0 i64Ty 0 []        (InstParam 0 Borrow)
+        , MkUOpNode 1 0 i64Ty 0 []        (InstConst (CBits W64 Signed 0))
+        , MkUOpNode 2 0 TBool 0 [0, 1]    (InstAlu AluEq)
+        , MkUOpNode 3 0 TUnit 0 [2]       (InstSwitch [(1, 1)] 2)
         -- r1: return "*"
-        , MkUOpNode 4  OpConst     0 TStr  1 []        (ArgConst (CStr "*"))
-        , MkUOpNode 5  OpReturn    0 TUnit 1 [4]       ArgNone
+        , MkUOpNode 4 0 TStr  1 []        (InstConst (CStr "*"))
+        , MkUOpNode 5 0 TUnit 1 [4]       InstReturn
         -- r2: sub = wrap_rec(n-1); r = "(" ++ sub ++ ")"; return r
-        , MkUOpNode 6  OpConst     0 i64Ty 2 []        (ArgConst (CBits W64 Signed 1))
-        , MkUOpNode 7  OpAlu       0 i64Ty 2 [0, 6]    (ArgAlu AluSub)
-        , MkUOpNode 8  OpCall      0 TStr  2 [7]       (ArgCall 0 "wrap_rec")
-        , MkUOpNode 9  OpConst     0 TStr  2 []        (ArgConst (CStr "("))
-        , MkUOpNode 10 OpConst     0 TStr  2 []        (ArgConst (CStr ")"))
-        , MkUOpNode 11 OpExtCall   0 TStr  2 [9, 8, 10] (ArgExtSym (symId SymStrConcat) symStrConcat.name)
-        , MkUOpNode 12 OpReturn    0 TUnit 2 [11]      ArgNone
+        , MkUOpNode 6 0 i64Ty 2 []        (InstConst (CBits W64 Signed 1))
+        , MkUOpNode 7 0 i64Ty 2 [0, 6]    (InstAlu AluSub)
+        , MkUOpNode 8 0 TStr  2 [7]       (InstCall 0 "wrap_rec")
+        , MkUOpNode 9 0 TStr  2 []        (InstConst (CStr "("))
+        , MkUOpNode 10 0 TStr  2 []        (InstConst (CStr ")"))
+        , MkUOpNode 11 0 TStr  2 [9, 8, 10] (InstExtCall (symId SymStrConcat) symStrConcat.name)
+        , MkUOpNode 12 0 TUnit 2 [11]      InstReturn
         ]
         [ MkRegionNode 0 Nothing  RgnFnBody    [0] []      3
         , MkRegionNode 1 (Just 0) RgnSwitchArm []  []      5
@@ -353,12 +353,12 @@ verMod = UOp.Pass.Pipeline.verifyModule
 mkIfConvMinMod : UIRModule
 mkIfConvMinMod =
   let fg = MkFnGraph "min_i64" [(i64Ty, Borrow), (i64Ty, Borrow)] i64Ty 0
-        [ MkUOpNode 0 OpParam  0 i64Ty 0 []     (ArgParamSlot 0 Borrow)
-        , MkUOpNode 1 OpParam  0 i64Ty 0 []     (ArgParamSlot 1 Borrow)
-        , MkUOpNode 2 OpAlu    0 TBool 0 [0, 1] (ArgAlu AluSLt)
-        , MkUOpNode 3 OpSwitch 0 TUnit 0 [2]    (ArgSwitch [(1, 1)] 2)
-        , MkUOpNode 4 OpReturn 0 TUnit 1 [0]    ArgNone
-        , MkUOpNode 5 OpReturn 0 TUnit 2 [1]    ArgNone
+        [ MkUOpNode 0 0 i64Ty 0 []     (InstParam 0 Borrow)
+        , MkUOpNode 1 0 i64Ty 0 []     (InstParam 1 Borrow)
+        , MkUOpNode 2 0 TBool 0 [0, 1] (InstAlu AluSLt)
+        , MkUOpNode 3 0 TUnit 0 [2]    (InstSwitch [(1, 1)] 2)
+        , MkUOpNode 4 0 TUnit 1 [0]    InstReturn
+        , MkUOpNode 5 0 TUnit 2 [1]    InstReturn
         ]
         [ MkRegionNode 0 Nothing  RgnFnBody    [0, 1] [] 3
         , MkRegionNode 1 (Just 0) RgnSwitchArm []     [] 4

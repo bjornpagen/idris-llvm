@@ -34,6 +34,8 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Proof.TensorCore
 import UOp.Proof.TpuV7
+import UOp.Schedule.Apply
+import UOp.Schedule.Contraction
 import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Typed
@@ -232,7 +234,7 @@ testExhaustiveVregBijection =
       pairs    = concatMap (\s => map (\l => (s, l)) lanes) sublanes
       roundOk  = all (\(s, l) => vregDecode (vregEncode s l) == (s, l)) pairs
       encoded  = foldl (\acc, (s, l) => SS.insert (finToNat (vregEncode s l)) acc) SS.empty pairs
-      uniqCnt  = length (SS.toList encoded)
+      uniqCnt  = length (Prelude.toList encoded)
   in assertTrue ("exhaustive (8, 128) VREG bijection roundtrip + 1024/1024 distinct slots")
                 (roundOk && uniqCnt == 1024)
 
@@ -244,7 +246,7 @@ testMxu2x2SubTileSpotCheck =
       pts  = [(FZ, FZ), (FZ, last), (last, FZ), (last, last)]
       allC = concatMap (\q => map (\p => (q, p)) pts) qs
       ok   = all (\(q, p) => mxu2x2Decode (mxu2x2Encode q p) == (q, p)) allC
-      uniq = length (SS.toList (foldl (\acc, (q, p) =>
+      uniq = length (Prelude.toList (foldl (\acc, (q, p) =>
                let (r, c) = mxu2x2Encode q p
                in SS.insert (finToNat r * 256 + finToNat c) acc) SS.empty allC))
   in assertTrue "2x2 128x128 -> 256x256 Ironwood MXU sub-tile composition bijection"
@@ -414,77 +416,121 @@ testMosaicMegakernelEmission = do
         && hasSubstr "sc_barrier = \"pull_visible\"" mlir)
     ]
 
--- 7. Closed-45-Op `UOp.Arena.FnGraph` -> StableHLO & Mosaic Persistent Megakernel Lowering
+-- 7. Verified kernels keep their shape, bindings and arithmetic on both TPU paths.
 
-mkSyntheticUOpGemmGraph : String -> Nat -> Nat -> Nat -> FnGraph
-mkSyntheticUOpGemmGraph name mDim nDim kDim =
-  let cM  = MkUOpNode 0 OpConst 0 (TInt W64 Signed) 0 [] (ArgConst (CBits W64 Signed (cast mDim)))
-      cN  = MkUOpNode 1 OpConst 0 (TInt W64 Signed) 0 [] (ArgConst (CBits W64 Signed (cast nDim)))
-      cK  = MkUOpNode 2 OpConst 0 (TInt W64 Signed) 0 [] (ArgConst (CBits W64 Signed (cast kDim)))
-      c0  = MkUOpNode 3 OpConst 0 TF32 0 [] (ArgConst (CF64 0))
-      pA  = MkUOpNode 4 OpParam 0 (TArray 2 (TInt W8 Unsigned)) 0 [] (ArgParamSlot 0 Borrow)
-      pB  = MkUOpNode 5 OpParam 0 (TArray 2 (TInt W8 Unsigned)) 0 [] (ArgParamSlot 1 Borrow)
-      pC  = MkUOpNode 6 OpParam 0 (TLArray 2 TF32) 0 [] (ArgParamSlot 2 Owned)
-      mul = MkUOpNode 7 OpAlu   0 TF32 3 [4, 5] (ArgAlu AluFMul)
-      red = MkUOpNode 8 OpReduce 0 TF32 2 [2, 3] (ArgReduce AcAdd 3)
-      rel = MkUOpNode 9 OpAlu   0 TF32 2 [8, 3] (ArgAlu AluMax)
-      rN  = MkUOpNode 10 OpRange 0 TUnit 1 [1] (ArgRange AxisGlobal 2)
-      rM  = MkUOpNode 11 OpRange 0 TUnit 0 [0] (ArgRange AxisGlobal 1)
-      ret = MkUOpNode 12 OpReturn 0 TUnit 0 [6] ArgNone
-      rg0 = MkRegionNode 0 Nothing  RgnFnBody     [4, 5, 6] [11] 12
-      rg1 = MkRegionNode 1 (Just 0) RgnRangeBody  []        [10] 12
-      rg2 = MkRegionNode 2 (Just 1) RgnRangeBody  []        [8, 9] 12
-      rg3 = MkRegionNode 3 (Just 2) RgnReduceBody []        [7] 12
-  in MkFnGraph name
-       [(TArray 2 (TInt W8 Unsigned), Borrow), (TArray 2 (TInt W8 Unsigned), Borrow), (TLArray 2 TF32, Owned)]
-       TUnit 0
-       [cM, cN, cK, c0, pA, pB, pC, mul, red, rel, rN, rM, ret]
-       [rg0, rg1, rg2, rg3]
+-- The scheduler's reference product borrows all three buffers. A device
+-- call owns the result and states its arithmetic permissions on the fold.
+checkedProduct : Nat -> Bits16 -> Either String VerifiedKernel
+checkedProduct inner permissions =
+  let fg = mkGemmGraph "uop_product" TF32 1024 2048 inner
+      buf = TLArray 1 TF32
+  in verifyKernel ({ params := [(buf, Borrow), (buf, Borrow), (buf, Unique)]
+                   , nodes $= map bind } fg)
+  where
+    bind : UOpNode -> UOpNode
+    bind n = case n.instr of
+      InstParam 2 _ => { instr := InstParam 2 Unique } n
+      InstReduce AcAdd _ => { flags := permissions } n
+      _ => n
 
-mkSyntheticUOpReduceGraph : String -> Nat -> Nat -> FnGraph
-mkSyntheticUOpReduceGraph name rows cols =
-  let cR  = MkUOpNode 0 OpConst 0 (TInt W64 Signed) 0 [] (ArgConst (CBits W64 Signed (cast rows)))
-      cC  = MkUOpNode 1 OpConst 0 (TInt W64 Signed) 0 [] (ArgConst (CBits W64 Signed (cast cols)))
-      c0  = MkUOpNode 2 OpConst 0 TF32 0 [] (ArgConst (CF64 0))
-      pX  = MkUOpNode 3 OpParam 0 (TArray 2 TF32) 0 [] (ArgParamSlot 0 Borrow)
-      red = MkUOpNode 4 OpReduce 0 TF32 1 [1, 2] (ArgReduce AcMax 2)
-      rng = MkUOpNode 5 OpRange  0 TUnit 0 [0] (ArgRange AxisGlobal 1)
-      ret = MkUOpNode 6 OpReturn 0 TUnit 0 [3] ArgNone
-      rg0 = MkRegionNode 0 Nothing  RgnFnBody     [3] [5] 6
-      rg1 = MkRegionNode 1 (Just 0) RgnRangeBody  []  [4] 6
-      rg2 = MkRegionNode 2 (Just 1) RgnReduceBody []  []  6
-  in MkFnGraph name [(TArray 2 TF32, Borrow)] TUnit 0
-       [cR, cC, c0, pX, red, rng, ret] [rg0, rg1, rg2]
+-- max over an all-negative row needs the true identity, including when
+-- the reduction tree introduces extra copies of its initial value.
+rowMaximum : FnGraph
+rowMaximum =
+  let buf = TLArray 1 TF32
+      idx = TInt W64 Signed
+  in MkFnGraph "uop_row_max" [(buf, Borrow), (buf, Unique)] TUnit 0
+    [ MkUOpNode 0 0 buf 0 [] (InstParam 0 Borrow)
+    , MkUOpNode 1 0 buf 0 [] (InstParam 1 Unique)
+    , MkUOpNode 2 0 idx 0 [] (InstConst (CBits W64 Signed 512))
+    , MkUOpNode 3 0 idx 0 [] (InstConst (CBits W64 Signed 4096))
+    , MkUOpNode 4 0 TF64 0 [] (InstConst (CF64 f64NegInfBits))
+    , MkUOpNode 5 0 TF32 0 [4] (InstCast CastNumNarrow)
+    , MkUOpNode 6 0 idx 1 [] (InstParam 0 Borrow)
+    , MkUOpNode 7 0 idx 2 [] (InstParam 0 Borrow)
+    , MkUOpNode 8 0 idx 2 [6,3] (InstAlu AluMul)
+    , MkUOpNode 9 0 idx 2 [8,7] (InstAlu AluAdd)
+    , MkUOpNode 10 0 TF32 2 [0,9] (InstLoad LoadBorrow)
+    , MkUOpNode 11 0 TUnit 2 [10] InstReturn
+    , MkUOpNode 12 nfReduceReassocFlag TF32 1 [3,5] (InstReduce AcMax 2)
+    , MkUOpNode 13 0 TUnit 1 [1,6,12] (InstStore StoreRaw)
+    , MkUOpNode 14 0 TUnit 1 [] (InstConst CUnit)
+    , MkUOpNode 15 0 TUnit 1 [14] InstReturn
+    , MkUOpNode 16 0 TUnit 0 [2] (InstRange AxisGlobal 1)
+    , MkUOpNode 17 0 TUnit 0 [] (InstConst CUnit)
+    , MkUOpNode 18 0 TUnit 0 [17] InstReturn ]
+    [ MkRegionNode 0 Nothing RgnFnBody [0,1] [16] 18
+    , MkRegionNode 1 (Just 0) RgnRangeBody [6] [12,13] 15
+    , MkRegionNode 2 (Just 1) RgnReduceBody [7] [10] 11 ]
+
+refuses : TpuRefusalRule -> Either TpuEmitErr a -> Bool
+refuses rule (Left (ErrUnsupported r)) = r.why == rule
+refuses _ _ = False
 
 testUOpLowering : Either String (List String)
 testUOpLowering = do
-  let gemmFg = mkSyntheticUOpGemmGraph "uop_fp8_ffn" 1024 2048 1024
-      redFg  = mkSyntheticUOpReduceGraph "uop_row_max" 512 4096
-      colls  = [ CollAllReduce IciSum IciAxisX [[0, 1, 2, 3]] 1
+  let colls  = [ CollAllReduce IciSum IciAxisX [[0, 1, 2, 3]] 1
                , CollAllToAll 0 0 4 IciAxisY [[0, 1, 2, 3]] 2
                ]
-  shloGemm <- assertOk "lower UOp FnGraph GEMM -> StableHLO" (lowerUOpToStableHlo gemmFg colls)
-  shloRed  <- assertOk "lower UOp FnGraph Reduce -> StableHLO" (lowerUOpToStableHlo redFg [])
-  mosRes   <- assertOk "lower UOp FnGraph -> 24-layer Mosaic megakernel" (lowerUOpToMosaic 24 gemmFg colls True)
+  strict <- checkedProduct 512 0
+  fma <- checkedProduct 512 nfFpContractFlag
+  tree <- checkedProduct 512 nfReduceReassocFlag
+  product <- checkedProduct 512 nfRelaxedMmaFlag
+  mixed <- checkedProduct 384 nfRelaxedMmaFlag
+  rows <- verifyKernel rowMaximum
+  dot <- assertOk "lower product" (lowerUOpWithBindingPlan product colls)
+  fold <- assertOk "lower row maximum" (lowerUOpWithBindingPlan rows [])
+  mos <- assertOk "lower product to Mosaic" (lowerUOpToMosaic product)
+  small <- assertOk "lower mixed multiples to Mosaic" (lowerUOpToMosaic mixed)
+  -- Byte arrays carry no FP8 encoding or activation. Both are explicit
+  -- in the native kernel specification.
+  fp8 <- assertOk "build FP8 ReLU" (buildTpuKernel (MkTpuKernelSpec "fp8_relu" 24 DoubleBuffered
+           1024 2048 1024 256 256 256 TpuF8E4M3FN TpuF32 v7VmemPerCoreBytes [] colls True 64 2 TpuEpiRelu))
+  let relu = emitTpuKernelStableHlo fp8
+      aux = emitMosaicMegakernel fp8
+      plain = emitMosaicMegakernel mos
+      shloGemm = dot.stableHloText
+      shloRed = fold.stableHloText
+      rejectBoth : TpuRefusalRule -> VerifiedKernel -> Bool
+      rejectBoth rule kernel = refuses rule (lowerUOpToStableHlo kernel [])
+                            && refuses rule (lowerUOpToMosaic kernel)
   checkAllPreds
-    [ ("UOp->StableHLO GEMM emits balanced FP8 dot_general + ReLU + ICI all_reduce + all_to_all",
+    [ ("Strict product refuses unordered TPU dots", rejectBoth RuleStrictFpOrder strict)
+    , ("FMA alone preserves reduction order", rejectBoth RuleContractWithoutReassoc fma)
+    , ("Reassociation alone preserves separate rounding", rejectBoth RuleReassocWithoutContract tree)
+    , ("Explicit FP8 product emits ReLU in StableHLO and Mosaic",
+        checkBalancedMlir relu && hasSubstr "xf8E4M3FN>" relu
+        && hasSubstr "stablehlo.dot_general" relu && hasSubstr "stablehlo.maximum" relu
+        && hasSubstr "arith.maximumf" aux)
+    , ("Explicit 24-layer Mosaic kernel includes ICI and SparseCore",
+        checkBalancedMlir aux && layerCount fp8.layers == 24
+        && hasSubstr "tpu.enqueue_remote_dma" aux && hasSubstr "tpu.sparsecore_pull_gather_async" aux)
+    , ("Verified F32 product emits dot_general and both collectives",
         checkBalancedMlir shloGemm
         && hasSubstr "stablehlo.dot_general" shloGemm
-        && hasSubstr "stablehlo.maximum" shloGemm
+        && map logicalShape dot.bindingPlan.argBindings == [[1024,512], [512,2048]]
+        && map logicalShape dot.bindingPlan.outBindings == [[1024,2048]]
+        && dot.bindingPlan.arithContract == ArithFpContractReassoc
+        && hasSubstr "-> tensor<1024x2048xf32>" shloGemm
         && hasSubstr "stablehlo.all_reduce" shloGemm
         && hasSubstr "stablehlo.all_to_all" shloGemm)
-    , ("UOp->StableHLO Reduce emits balanced stablehlo.reduce(maximum)",
+    , ("Row maximum reduces columns with a negative infinity seed",
         checkBalancedMlir shloRed
-        && hasSubstr "stablehlo.reduce(" shloRed
+        && map logicalShape fold.bindingPlan.argBindings == [[512,4096]]
+        && map logicalShape fold.bindingPlan.outBindings == [[512]]
+        && fold.bindingPlan.arithContract == ArithFpReassocOnly
+        && hasSubstr "0xFF800000" shloRed && hasSubstr "dimensions = array<i64: 1>" shloRed
+        && hasSubstr "stablehlo.reduce" shloRed
         && hasSubstr "stablehlo.maximum" shloRed)
-    , ("UOp->Mosaic lowers to 24-layer persistent 256x256 Ironwood megakernel within 64 MiB VMEM",
-        checkBalancedMlir mosRes.mosaicMlir
-        && mosRes.usesMxu256
-        && mosRes.numLayers == 24
-        && mosRes.peakVmemB <= v7VmemPerCoreBytes
-        && hasSubstr "arith.maximumf" mosRes.mosaicMlir
-        && hasSubstr "tpu.enqueue_remote_dma" mosRes.mosaicMlir
-        && hasSubstr "tpu.sparsecore_pull_gather_async" mosRes.mosaicMlir)
+    , ("Mosaic preserves the product axes and three-buffer interface",
+        checkBalancedMlir plain && hasSubstr "vector.contract" plain
+        && (mos.mDim, mos.nDim, mos.kDim) == (1024, 2048, 512)
+        && length mos.hbmInputs == 2 && length mos.hbmOutputs == 1
+        && null mos.sparseCoreOps && null mos.iciCollectives && mos.epilogue == TpuEpiNone
+        && mxuModeIs256 mos.mxuMode && layerCount mos.layers == 1
+        && peakVmemBytes mos.vmemPlan.plan <= v7VmemPerCoreBytes)
+    , ("Mixed multiples fit a full MXU subtile on every axis",
+        (small.tileM, small.tileN, small.tileK) == (128, 128, 128))
     ]
 
 -- 8. Test Runner
@@ -505,8 +551,7 @@ runSuite = do
   mosPass  <- testMosaicMegakernelEmission
   uopPass  <- testUOpLowering
   Right (
-    [ "=== Google TPU v7 (Ironwood+ TPU7x) Proofs & Pure-Idris StableHLO + Mosaic Suite ==="
-    , "  [PASS] Compile-time UOp.Proof.TpuV7 theorem bundle (--total, 0 escape hatches)"
+    [ "  [PASS] Compile-time UOp.Proof.TpuV7 theorem bundle (--total, 0 escape hatches)"
     , "  [PASS] Linear QTT DMA ping-pong + ICI RDMA + asymmetric SparseCore Push/Pull protocol"
     , vregPass
     , mxuPass
@@ -517,6 +562,7 @@ main : IO ()
 main =
   case runSuite of
     Right ls => do
+      putStrLn "=== Google TPU v7 (Ironwood+ TPU7x) Proofs & Pure-Idris StableHLO + Mosaic Suite ==="
       printLines ls
       putStrLn ("ALL TPU v7 CONTRACT TESTS PASSED (" ++ show (length ls) ++ " checks).")
     Left err => do

@@ -723,31 +723,6 @@ staticExtentAllowZero nm fnName mUid =
            "dynamic or unresolved tensor extent in StableHLO lowering"
            "specialize extents to static non-negative integer constants before TPU emission"
 
-||| Enforce strict separation between `nfFpContract` (512, FMA contraction only)
-||| and `nfReduceReassoc` (4096, K-reduction reordering) for `stablehlo.dot_general`.
-||| Float `dot_general` on TPU MXU contracts mul+add AND reorders the K reduction,
-||| so BOTH flags are required; exact integer `i32` contractions are associative
-||| by algebra and need neither flag.
-requireDotArith : String -> Bool -> TpuArithContract -> Either TpuEmitErr TpuArithContract
-requireDotArith _    False _ = Right ArithExactInt
-requireDotArith site True  ArithExactInt =
-  refuse site RuleStrictFpOrder
-    "integer-only arithmetic contract cannot license floating-point stablehlo.dot_general"
-    "supply ArithFpContractReassoc (both nfFpContract 512 and nfReduceReassoc 4096) for float dot_general"
-requireDotArith site True  ArithFpExactOrder =
-  refuse site RuleStrictFpOrder
-    "strict exact-order floating-point contraction cannot lower to unordered stablehlo.dot_general"
-    "set both nfFpContract (512) and nfReduceReassoc (4096) on OpReduce to authorize MXU FMA contraction and K-reduction reordering"
-requireDotArith site True  ArithFpContractOnly =
-  refuse site RuleContractWithoutReassoc
-    "nfFpContract (512) authorizes FMA contraction only, not K-reduction reordering in stablehlo.dot_general"
-    "also set nfReduceReassoc (4096) on OpReduce to authorize MXU dot_general K-reduction reordering"
-requireDotArith site True  ArithFpReassocOnly =
-  refuse site RuleReassocWithoutContract
-    "nfReduceReassoc (4096) alone forbids multiply-add contraction performed by TPU MXU stablehlo.dot_general"
-    "also set nfFpContract (512) alongside nfReduceReassoc (4096) on OpReduce to authorize MXU dot_general"
-requireDotArith _    True  ArithFpContractReassoc = Right ArithFpContractReassoc
-
 ||| Enforce strict separation between `nfFpContract` (512) and `nfReduceReassoc`
 ||| (4096) for tree-reordered `stablehlo.reduce`. Parallel `stablehlo.reduce` has
 ||| no multiply-add contraction and requires `nfReduceReassoc` (4096) on floats;

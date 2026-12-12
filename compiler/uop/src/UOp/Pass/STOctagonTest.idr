@@ -263,28 +263,28 @@ Eq PVal where
 evalPureFn : FnGraph -> List PVal -> Maybe PVal
 evalPureFn fg args = do
   rn <- lookupRegion fg.root fg.regions; tnd <- lookupNode rn.term fg.nodes
-  case (tnd.op, tnd.src) of (OpReturn, [retId]) => go (S (length fg.nodes)) retId; _ => Nothing
+  case (tnd.instr, tnd.src) of (InstReturn, [retId]) => go (S (length fg.nodes)) retId; _ => Nothing
   where
     getArg : Nat -> List PVal -> Maybe PVal; getArg _ [] = Nothing; getArg Z (v :: _) = Just v; getArg (S k) (_ :: vs) = getArg k vs
     go : Nat -> UOpId -> Maybe PVal
     go Z _ = Nothing
     go (S f) u = do
       nd <- lookupNode u fg.nodes
-      case (nd.op, nd.arg, nd.src) of
-        (OpParam, ArgParamSlot idx _, _) => getArg idx args
-        (OpConst, ArgConst (CBits w s r), _) => Just (PInt w s (maskBits w r))
-        (OpConst, ArgConst (CBool b), _) => Just (PBool b)
-        (OpCast, ArgCast cop, [s0]) => case go f s0 of
+      case (nd.instr, nd.src) of
+        (InstParam idx _, _) => getArg idx args
+        (InstConst (CBits w s r), _) => Just (PInt w s (maskBits w r))
+        (InstConst (CBool b), _) => Just (PBool b)
+        (InstCast cop, [s0]) => case go f s0 of
           Just (PInt w1 _ a) => case (cop, nd.ty) of
             (CastZExt, TInt w2 s2)    => Just (PInt w2 s2 (castZExtBits w1 w2 a))
             (CastTrunc, TInt w2 s2)   => Just (PInt w2 s2 (castTruncBits w1 w2 a))
             (CastBitcast, TInt w2 s2) => Just (PInt w2 s2 (maskBits w2 a))
             _                         => Nothing
           _ => Nothing
-        (OpWhere, ArgNone, [c, t, e]) => case go f c of Just (PBool b) => if b then go f t else go f e; _ => Nothing
-        (OpAlu, ArgAlu AluNeg, [a]) => case go f a of Just (PInt w s x) => Just (PInt w s (bitNeg w x)); _ => Nothing
-        (OpAlu, ArgAlu AluBitNot, [a]) => case go f a of Just (PInt w s x) => Just (PInt w s (bitNot w x)); _ => Nothing
-        (OpAlu, ArgAlu aop, [a, b]) => case (go f a, go f b) of
+        (InstWhere, [c, t, e]) => case go f c of Just (PBool b) => if b then go f t else go f e; _ => Nothing
+        (InstAlu AluNeg, [a]) => case go f a of Just (PInt w s x) => Just (PInt w s (bitNeg w x)); _ => Nothing
+        (InstAlu AluBitNot, [a]) => case go f a of Just (PInt w s x) => Just (PInt w s (bitNot w x)); _ => Nothing
+        (InstAlu aop, [a, b]) => case (go f a, go f b) of
           (Just (PInt w s x), Just (PInt _ _ y)) => case aop of
             AluAdd => Just (PInt w s (bitAdd w x y)); AluSub => Just (PInt w s (bitSub w x y))
             AluMul => Just (PInt w s (bitMul w x y)); AluAnd => Just (PInt w s (bitAnd w x y))
@@ -303,10 +303,10 @@ evalPureFn fg args = do
 mkFn : List Ty -> Ty -> List UOpNode -> UOpId -> FnGraph
 mkFn ps ret ns resId =
   let pNodes = goP 0 ps; retId = S (foldl (\m, n => max m n.nodeId) (length ps) ns)
-  in MkFnGraph "t" (map (\t => (t, Owned)) ps) ret 0 (pNodes ++ ns ++ [MkUOpNode retId OpReturn 0 TUnit 0 [resId] ArgNone])
+  in MkFnGraph "t" (map (\t => (t, Owned)) ps) ret 0 (pNodes ++ ns ++ [MkUOpNode retId 0 TUnit 0 [resId] InstReturn])
        [MkRegionNode 0 Nothing RgnFnBody (map (.nodeId) pNodes) [] retId]
   where
-    goP : Nat -> List Ty -> List UOpNode; goP _ [] = []; goP i (t :: ts) = MkUOpNode i OpParam 0 t 0 [] (ArgParamSlot i Owned) :: goP (S i) ts
+    goP : Nat -> List Ty -> List UOpNode; goP _ [] = []; goP i (t :: ts) = MkUOpNode i 0 t 0 [] (InstParam i Owned) :: goP (S i) ts
 
 reachAny : (UOpNode -> Bool) -> FnGraph -> Bool
 reachAny p fg = case lookupRegion fg.root fg.regions of
@@ -320,10 +320,10 @@ sameEval orig opt inputs = allL (\xs => evalPureFn orig xs == evalPureFn opt xs 
 testDivConstPeepholes : Either String String
 testDivConstPeepholes =
   let i64 = TInt W64 Signed; u64 = TInt W64 Unsigned; i32 = TInt W32 Signed; u32 = TInt W32 Unsigned
-      cN : UOpId -> Ty -> ConstVal -> UOpNode; cN i t v = MkUOpNode i OpConst 0 t 0 [] (ArgConst v)
-      aN : UOpId -> AluOp -> Ty -> List UOpId -> UOpNode; aN i o t ss = MkUOpNode i OpAlu 0 t 0 ss (ArgAlu o)
-      hasA : AluOp -> FnGraph -> Bool; hasA a = reachAny (\n => n.op == OpAlu && n.arg == ArgAlu a)
-      hasW : FnGraph -> Bool; hasW = reachAny (\n => n.op == OpWhere)
+      cN : UOpId -> Ty -> ConstVal -> UOpNode; cN i t v = MkUOpNode i 0 t 0 [] (InstConst v)
+      aN : UOpId -> AluOp -> Ty -> List UOpId -> UOpNode; aN i o t ss = MkUOpNode i 0 t 0 ss (InstAlu o)
+      hasA : AluOp -> FnGraph -> Bool; hasA a = reachAny (\n => n.instr == InstAlu a)
+      hasW : FnGraph -> Bool; hasW = reachAny (\n => n.instr == InstWhere)
       fU32 = mkFn [u32] u32 [cN 1 u32 (CBits W32 Unsigned 7), aN 2 AluUDiv u32 [0, 1]] 2
       fE32 = mkFn [i32] i32 [cN 1 i32 (CBits W32 Signed (-7)), aN 2 AluEuclidDiv i32 [0, 1]] 2
       fM64 = mkFn [i64] i64 [cN 1 i64 (CBits W64 Signed (negate (widthSignBit W64))), aN 2 AluEuclidMod i64 [0, 1]] 2
@@ -331,9 +331,9 @@ testDivConstPeepholes =
       fDiv7  = mkFn [u64] TBool [cN 1 u64 (CBits W64 Unsigned 7), aN 2 AluURem u64 [0, 1], cN 3 u64 (CBits W64 Unsigned 0), aN 4 AluEq TBool [2, 3]] 4
       fDiv12 = mkFn [u64] TBool [cN 1 u64 (CBits W64 Unsigned 12), aN 2 AluURem u64 [0, 1], cN 3 u64 (CBits W64 Unsigned 0), aN 4 AluNe TBool [2, 3]] 4
       fDiv32 = mkFn [u32] TBool [cN 1 u32 (CBits W32 Unsigned 7), aN 2 AluURem u32 [0, 1], cN 3 u32 (CBits W32 Unsigned 0), aN 4 AluEq TBool [2, 3]] 4
-      fRng = mkFn [i64] TBool [cN 1 i64 (CBits W64 Signed (-10)), cN 2 i64 (CBits W64 Signed 10), aN 3 AluSLe TBool [1, 0], aN 4 AluSLt TBool [0, 2], cN 5 TBool (CBool False), MkUOpNode 6 OpWhere 0 TBool 0 [3, 4, 5] ArgNone] 6
-      fAbs = mkFn [i64] i64 [cN 1 i64 (CBits W64 Signed 0), aN 2 AluSLt TBool [0, 1], aN 3 AluNeg i64 [0], MkUOpNode 4 OpWhere 0 i64 0 [2, 3, 0] ArgNone] 4
-      fMon = mkFn [u64, u64] u64 [aN 2 AluULt TBool [0, 1], cN 3 u64 (CBits W64 Unsigned 0), aN 4 AluSub u64 [0, 1], MkUOpNode 5 OpWhere 0 u64 0 [2, 3, 4] ArgNone] 5
+      fRng = mkFn [i64] TBool [cN 1 i64 (CBits W64 Signed (-10)), cN 2 i64 (CBits W64 Signed 10), aN 3 AluSLe TBool [1, 0], aN 4 AluSLt TBool [0, 2], cN 5 TBool (CBool False), MkUOpNode 6 0 TBool 0 [3, 4, 5] InstWhere] 6
+      fAbs = mkFn [i64] i64 [cN 1 i64 (CBits W64 Signed 0), aN 2 AluSLt TBool [0, 1], aN 3 AluNeg i64 [0], MkUOpNode 4 0 i64 0 [2, 3, 0] InstWhere] 4
+      fMon = mkFn [u64, u64] u64 [aN 2 AluULt TBool [0, 1], cN 3 u64 (CBits W64 Unsigned 0), aN 4 AluSub u64 [0, 1], MkUOpNode 5 0 u64 0 [2, 3, 4] InstWhere] 5
       fSel = mkFn [u64, u64, u64] u64 [aN 3 AluAnd u64 [0, 2], aN 4 AluBitNot u64 [2], aN 5 AluAnd u64 [1, 4], aN 6 AluOr u64 [3, 5]] 6
       oU32 = rewriteDivConstFn fU32; oE32 = rewriteDivConstFn fE32; oM64 = rewriteDivConstFn fM64; oD64 = rewriteDivConstFn fD64
       oDiv7 = rewriteDivConstFn fDiv7; oDiv12 = rewriteDivConstFn fDiv12; oDiv32 = rewriteDivConstFn fDiv32

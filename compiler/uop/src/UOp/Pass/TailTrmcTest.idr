@@ -41,9 +41,6 @@ import UOp.Pass.TailTrmc
 
 -- 1. Oracle, verifier, builder, and tree-model helpers
 
-nd : UOpId -> Op -> Ty -> RegionId -> List UOpId -> ArgPayload -> UOpNode
-nd i o t r s a = MkUOpNode i o 0 t r s a
-
 rn : RegionId -> Maybe RegionId -> RegionKind -> List UOpId -> List UOpId -> UOpId -> RegionNode
 rn = MkRegionNode
 
@@ -66,11 +63,11 @@ countOp o fg = length (filter (\n => n.op == o) fg.nodes)
 
 countHoleKind : HoleKind -> FnGraph -> Nat
 countHoleKind hk fg =
-  length (filter (\n => n.op == OpHole && n.arg == ArgHole hk) fg.nodes)
+  length (filter (\n => n.instr == InstHole hk) fg.nodes)
 
 countHoleField : FnGraph -> Nat
 countHoleField fg =
-  length (filter (\n => case (n.op, n.arg) of (OpHole, ArgHole (HoleField _)) => True; _ => False) fg.nodes)
+  length (filter (\n => case n.instr of InstHole (HoleField _) => True; _ => False) fg.nodes)
 
 findFn : String -> UIRModule -> Either String FnGraph
 findFn nm m = go m.fns
@@ -253,8 +250,8 @@ genMixedTree (S d) s =
 traceStdout : Heap -> String
 traceStdout h = concatMap (\ev => case ev of EvStdout s => s; _ => "") (reverse h.traceRev)
 
-extArg : BuiltinSym -> ArgPayload
-extArg bs = ArgExtSym (symId bs) (symName bs)
+extCall : BuiltinSym -> Instruction
+extCall bs = InstExtCall (symId bs) (symName bs)
 
 loc0 : Loc
 loc0 = MkLoc "TailTrmcTest.idr" 1 1
@@ -267,22 +264,22 @@ loc0 = MkLoc "TailTrmcTest.idr" 1 1
 mkMapTreeMod : UIRModule
 mkMapTreeMod =
   let fg = MkFnGraph "map_tree" [(treeTy, Borrow)] treeTy 0
-        [ nd 0  OpParam  treeTy 0 [] (ArgParamSlot 0 Borrow)
-        , nd 1  OpTag    u32Ty  0 [0] ArgNone
-        , nd 2  OpSwitch TUnit  0 [1] (ArgSwitch [(0, 1)] 2)
+        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
+        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
+        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
         -- Arm 1: Leaf
-        , nd 3  OpConst  treeTy 1 [] (ArgConst (CAtom 1 0))
-        , nd 4  OpReturn TUnit  1 [3] ArgNone
+        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
+        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
         -- Arm 2: Node l x r
-        , nd 5  OpField  treeTy 2 [0] (ArgField 1 1 0)
-        , nd 6  OpField  i64Ty  2 [0] (ArgField 1 1 1)
-        , nd 7  OpField  treeTy 2 [0] (ArgField 1 1 2)
-        , nd 8  OpCall   treeTy 2 [5] (ArgCall 0 "map_tree")
-        , nd 9  OpConst  i64Ty  2 []  (ArgConst (CBits W64 Signed 1))
-        , nd 10 OpAlu    i64Ty  2 [6, 9] (ArgAlu AluAdd)
-        , nd 11 OpCall   treeTy 2 [7] (ArgCall 0 "map_tree")
-        , nd 12 OpCon    treeTy 2 [8, 10, 11] (ArgCon 1 1 0)
-        , nd 13 OpReturn TUnit  2 [12] ArgNone
+        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 1 0)
+        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 1)
+        , MkUOpNode 7 0 treeTy 2 [0] (InstField 1 1 2)
+        , MkUOpNode 8 0 treeTy 2 [5] (InstCall 0 "map_tree")
+        , MkUOpNode 9 0 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
+        , MkUOpNode 10 0 i64Ty 2 [6, 9] (InstAlu AluAdd)
+        , MkUOpNode 11 0 treeTy 2 [7] (InstCall 0 "map_tree")
+        , MkUOpNode 12 0 treeTy 2 [8, 10, 11] (InstCon 1 1 0)
+        , MkUOpNode 13 0 TUnit 2 [12] InstReturn
         ]
         [ rn 0 Nothing  RgnFnBody    [0] [1]                 2
         , rn 1 (Just 0) RgnSwitchArm []  []                  4
@@ -295,23 +292,23 @@ mkMapTreeMod =
 mkMapTreeIoMod : UIRModule
 mkMapTreeIoMod =
   let fg = MkFnGraph "map_tree_io" [(treeTy, Borrow)] treeTy 0
-        [ nd 0  OpParam   treeTy 0 [] (ArgParamSlot 0 Borrow)
-        , nd 1  OpTag     u32Ty  0 [0] ArgNone
-        , nd 2  OpSwitch  TUnit  0 [1] (ArgSwitch [(0, 1)] 2)
-        , nd 3  OpConst   treeTy 1 [] (ArgConst (CAtom 1 0))
-        , nd 4  OpReturn  TUnit  1 [3] ArgNone
-        , nd 5  OpField   treeTy 2 [0] (ArgField 1 1 0)
-        , nd 6  OpField   i64Ty  2 [0] (ArgField 1 1 1)
-        , nd 7  OpField   treeTy 2 [0] (ArgField 1 1 2)
-        , nd 8  OpCall    treeTy 2 [5] (ArgCall 0 "map_tree_io")
-        , nd 9  OpExtCall TUnit  2 [6] (extArg SymIoPutS)
-        , nd 10 OpConst   TStr   2 []  (ArgConst (CStr ","))
-        , nd 11 OpExtCall TUnit  2 [10] (extArg SymIoPutStr)
-        , nd 12 OpConst   i64Ty  2 []  (ArgConst (CBits W64 Signed 1))
-        , nd 13 OpAlu     i64Ty  2 [6, 12] (ArgAlu AluAdd)
-        , nd 14 OpCall    treeTy 2 [7] (ArgCall 0 "map_tree_io")
-        , nd 15 OpCon     treeTy 2 [8, 13, 14] (ArgCon 1 1 0)
-        , nd 16 OpReturn  TUnit  2 [15] ArgNone
+        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
+        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
+        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
+        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
+        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
+        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 1 0)
+        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 1)
+        , MkUOpNode 7 0 treeTy 2 [0] (InstField 1 1 2)
+        , MkUOpNode 8 0 treeTy 2 [5] (InstCall 0 "map_tree_io")
+        , MkUOpNode 9 0 TUnit 2 [6] (extCall SymIoPutS)
+        , MkUOpNode 10 0 TStr 2 [] (InstConst (CStr ","))
+        , MkUOpNode 11 0 TUnit 2 [10] (extCall SymIoPutStr)
+        , MkUOpNode 12 0 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
+        , MkUOpNode 13 0 i64Ty 2 [6, 12] (InstAlu AluAdd)
+        , MkUOpNode 14 0 treeTy 2 [7] (InstCall 0 "map_tree_io")
+        , MkUOpNode 15 0 treeTy 2 [8, 13, 14] (InstCon 1 1 0)
+        , MkUOpNode 16 0 TUnit 2 [15] InstReturn
         ]
         [ rn 0 Nothing  RgnFnBody    [0] [1]                        2
         , rn 1 (Just 0) RgnSwitchArm []  []                         4
@@ -326,38 +323,38 @@ mkMapTreeIoMod =
 mkInsertBstMod : UIRModule
 mkInsertBstMod =
   let fg = MkFnGraph "insert_bst" [(i64Ty, Borrow), (treeTy, Borrow)] treeTy 0
-        [ nd 0  OpParam  i64Ty  0 [] (ArgParamSlot 0 Borrow)
-        , nd 1  OpParam  treeTy 0 [] (ArgParamSlot 1 Borrow)
-        , nd 2  OpTag    u32Ty  0 [1] ArgNone
-        , nd 3  OpSwitch TUnit  0 [2] (ArgSwitch [(0, 1)] 2)
+        [ MkUOpNode 0 0 i64Ty 0 [] (InstParam 0 Borrow)
+        , MkUOpNode 1 0 treeTy 0 [] (InstParam 1 Borrow)
+        , MkUOpNode 2 0 u32Ty 0 [1] InstTag
+        , MkUOpNode 3 0 TUnit 0 [2] (InstSwitch [(0, 1)] 2)
         -- Arm 1: Leaf -> Node Leaf k Leaf
-        , nd 4  OpConst  treeTy 1 [] (ArgConst (CAtom 1 0))
-        , nd 5  OpCon    treeTy 1 [4, 0, 4] (ArgCon 1 1 0)
-        , nd 6  OpReturn TUnit  1 [5] ArgNone
+        , MkUOpNode 4 0 treeTy 1 [] (InstConst (CAtom 1 0))
+        , MkUOpNode 5 0 treeTy 1 [4, 0, 4] (InstCon 1 1 0)
+        , MkUOpNode 6 0 TUnit 1 [5] InstReturn
         -- Arm 2: Node l x r
-        , nd 7  OpField  treeTy 2 [1] (ArgField 1 1 0)
-        , nd 8  OpField  i64Ty  2 [1] (ArgField 1 1 1)
-        , nd 9  OpField  treeTy 2 [1] (ArgField 1 1 2)
-        , nd 10 OpAlu    TBool  2 [0, 8] (ArgAlu AluSLt) -- k < x
-        , nd 11 OpSwitch TUnit  2 [10] (ArgSwitch [(1, 3)] 4)
+        , MkUOpNode 7 0 treeTy 2 [1] (InstField 1 1 0)
+        , MkUOpNode 8 0 i64Ty 2 [1] (InstField 1 1 1)
+        , MkUOpNode 9 0 treeTy 2 [1] (InstField 1 1 2)
+        , MkUOpNode 10 0 TBool 2 [0, 8] (InstAlu AluSLt) -- k < x
+        , MkUOpNode 11 0 TUnit 2 [10] (InstSwitch [(1, 3)] 4)
         -- Arm 3: k < x -> Node (insert_bst k l) x r (holeFieldIdx = 0!)
-        , nd 12 OpCall   treeTy 3 [0, 7] (ArgCall 0 "insert_bst")
-        , nd 13 OpDup    TUnit  3 [9]    ArgNone -- share unchanged right subtree `r`
-        , nd 14 OpCon    treeTy 3 [12, 8, 9] (ArgCon 1 1 0)
-        , nd 15 OpReturn TUnit  3 [14] ArgNone
+        , MkUOpNode 12 0 treeTy 3 [0, 7] (InstCall 0 "insert_bst")
+        , MkUOpNode 13 0 TUnit 3 [9] InstDup -- share unchanged right subtree `r`
+        , MkUOpNode 14 0 treeTy 3 [12, 8, 9] (InstCon 1 1 0)
+        , MkUOpNode 15 0 TUnit 3 [14] InstReturn
         -- Arm 4: check x < k
-        , nd 16 OpAlu    TBool  4 [8, 0] (ArgAlu AluSLt) -- x < k
-        , nd 17 OpSwitch TUnit  4 [16] (ArgSwitch [(1, 5)] 6)
+        , MkUOpNode 16 0 TBool 4 [8, 0] (InstAlu AluSLt) -- x < k
+        , MkUOpNode 17 0 TUnit 4 [16] (InstSwitch [(1, 5)] 6)
         -- Arm 5: x < k -> Node l x (insert_bst k r) (holeFieldIdx = 2!)
-        , nd 18 OpCall   treeTy 5 [0, 9] (ArgCall 0 "insert_bst")
-        , nd 19 OpDup    TUnit  5 [7]    ArgNone -- share unchanged left subtree `l`
-        , nd 20 OpCon    treeTy 5 [7, 8, 18] (ArgCon 1 1 0)
-        , nd 21 OpReturn TUnit  5 [20] ArgNone
+        , MkUOpNode 18 0 treeTy 5 [0, 9] (InstCall 0 "insert_bst")
+        , MkUOpNode 19 0 TUnit 5 [7] InstDup -- share unchanged left subtree `l`
+        , MkUOpNode 20 0 treeTy 5 [7, 8, 18] (InstCon 1 1 0)
+        , MkUOpNode 21 0 TUnit 5 [20] InstReturn
         -- Arm 6: k == x -> rebuild Node l x r (base exit)
-        , nd 22 OpDup    TUnit  6 [7]    ArgNone
-        , nd 23 OpDup    TUnit  6 [9]    ArgNone
-        , nd 24 OpCon    treeTy 6 [7, 8, 9] (ArgCon 1 1 0)
-        , nd 25 OpReturn TUnit  6 [24] ArgNone
+        , MkUOpNode 22 0 TUnit 6 [7] InstDup
+        , MkUOpNode 23 0 TUnit 6 [9] InstDup
+        , MkUOpNode 24 0 treeTy 6 [7, 8, 9] (InstCon 1 1 0)
+        , MkUOpNode 25 0 TUnit 6 [24] InstReturn
         ]
         [ rn 0 Nothing  RgnFnBody    [0, 1] [2]           3
         , rn 1 (Just 0) RgnSwitchArm []     [5]           6
@@ -379,21 +376,21 @@ mkInsertBstMod =
 mkMultiCtorTreeMod : UIRModule
 mkMultiCtorTreeMod =
   let fg = MkFnGraph "wrap_chain" [(treeTy, Borrow)] treeTy 0
-        [ nd 0  OpParam  treeTy 0 [] (ArgParamSlot 0 Borrow)
-        , nd 1  OpTag    u32Ty  0 [0] ArgNone
-        , nd 2  OpSwitch TUnit  0 [1] (ArgSwitch [(0, 1)] 2)
-        , nd 3  OpConst  treeTy 1 [] (ArgConst (CAtom 1 0))
-        , nd 4  OpReturn TUnit  1 [3] ArgNone
-        , nd 5  OpField  treeTy 2 [0] (ArgField 1 1 0)
-        , nd 6  OpField  i64Ty  2 [0] (ArgField 1 1 1)
-        , nd 7  OpField  treeTy 2 [0] (ArgField 1 1 2)
-        , nd 8  OpCall   treeTy 2 [5] (ArgCall 0 "wrap_chain")
-        , nd 9  OpCall   treeTy 2 [7] (ArgCall 0 "wrap_chain")
-        , nd 10 OpCon    wrapTy 2 [9] (ArgCon 2 0 0)         -- botId: Box(r')
-        , nd 11 OpCon    treeTy 2 [10] (ArgCon 1 4 0)        -- midId: Wrapped(Box(r'))
-        , nd 12 OpCon    wrapTy 2 [6] (ArgCon 2 1 0)         -- sibling non-rec Tag(x) built AFTER midId
-        , nd 13 OpCon    treeTy 2 [8, 11, 12] (ArgCon 1 5 0) -- topId: PairWrap(l', Wrapped(Box(r')), Tag(x))
-        , nd 14 OpReturn TUnit  2 [13] ArgNone
+        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
+        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
+        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
+        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
+        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
+        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 1 0)
+        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 1)
+        , MkUOpNode 7 0 treeTy 2 [0] (InstField 1 1 2)
+        , MkUOpNode 8 0 treeTy 2 [5] (InstCall 0 "wrap_chain")
+        , MkUOpNode 9 0 treeTy 2 [7] (InstCall 0 "wrap_chain")
+        , MkUOpNode 10 0 wrapTy 2 [9] (InstCon 2 0 0)         -- botId: Box(r')
+        , MkUOpNode 11 0 treeTy 2 [10] (InstCon 1 4 0)        -- midId: Wrapped(Box(r'))
+        , MkUOpNode 12 0 wrapTy 2 [6] (InstCon 2 1 0)         -- sibling non-rec Tag(x) built AFTER midId
+        , MkUOpNode 13 0 treeTy 2 [8, 11, 12] (InstCon 1 5 0) -- topId: PairWrap(l', Wrapped(Box(r')), Tag(x))
+        , MkUOpNode 14 0 TUnit 2 [13] InstReturn
         ]
         [ rn 0 Nothing  RgnFnBody    [0] [1]                        2
         , rn 1 (Just 0) RgnSwitchArm []  []                         4
@@ -405,24 +402,24 @@ mkMultiCtorTreeMod =
 mkMapTreeReuseMod : UIRModule
 mkMapTreeReuseMod =
   let fg = MkFnGraph "map_tree_reuse" [(treeTy, Owned)] treeTy 0
-        [ nd 0  OpParam  treeTy    0 [] (ArgParamSlot 0 Owned)
-        , nd 1  OpTag    u32Ty     0 [0] ArgNone
-        , nd 2  OpSwitch TUnit     0 [1] (ArgSwitch [(0, 1)] 2)
+        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Owned)
+        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
+        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
         -- Arm 1: Leaf (drop owned atom param, return Leaf)
-        , nd 3  OpDrop   TUnit     1 [0] (ArgDrop DropFull)
-        , nd 4  OpConst  treeTy    1 [] (ArgConst (CAtom 1 0))
-        , nd 5  OpReturn TUnit     1 [4] ArgNone
+        , MkUOpNode 3 0 TUnit 1 [0] (InstDrop DropFull)
+        , MkUOpNode 4 0 treeTy 1 [] (InstConst (CAtom 1 0))
+        , MkUOpNode 5 0 TUnit 1 [4] InstReturn
         -- Arm 2: Node l x r -> dup l, dup r, tok = reset t, l' = map l, r' = map r, reuse(mask=6) tok Node(l', x, r')
-        , nd 6  OpField  treeTy    2 [0] (ArgField 1 1 0)
-        , nd 7  OpField  i64Ty     2 [0] (ArgField 1 1 1)
-        , nd 8  OpField  treeTy    2 [0] (ArgField 1 1 2)
-        , nd 9  OpDup    TUnit     2 [6] ArgNone
-        , nd 10 OpDup    TUnit     2 [8] ArgNone
-        , nd 11 OpReset  TReuseTok 2 [0] ArgNone
-        , nd 12 OpCall   treeTy    2 [6] (ArgCall 0 "map_tree_reuse")
-        , nd 13 OpCall   treeTy    2 [8] (ArgCall 0 "map_tree_reuse")
-        , nd 14 OpReuse  treeTy    2 [11, 12, 7, 13] (ArgReuse 1 1 6) -- bit1 (x) + bit2 (r') set
-        , nd 15 OpReturn TUnit     2 [14] ArgNone
+        , MkUOpNode 6 0 treeTy 2 [0] (InstField 1 1 0)
+        , MkUOpNode 7 0 i64Ty 2 [0] (InstField 1 1 1)
+        , MkUOpNode 8 0 treeTy 2 [0] (InstField 1 1 2)
+        , MkUOpNode 9 0 TUnit 2 [6] InstDup
+        , MkUOpNode 10 0 TUnit 2 [8] InstDup
+        , MkUOpNode 11 0 TReuseTok 2 [0] InstReset
+        , MkUOpNode 12 0 treeTy 2 [6] (InstCall 0 "map_tree_reuse")
+        , MkUOpNode 13 0 treeTy 2 [8] (InstCall 0 "map_tree_reuse")
+        , MkUOpNode 14 0 treeTy 2 [11, 12, 7, 13] (InstReuse 1 1 6) -- bit1 (x) + bit2 (r') set
+        , MkUOpNode 15 0 TUnit 2 [14] InstReturn
         ]
         [ rn 0 Nothing  RgnFnBody    [0] [1]                               2
         , rn 1 (Just 0) RgnSwitchArm []  [3]                               5
@@ -433,33 +430,33 @@ mkMapTreeReuseMod =
 mkMixedSwitchMod : UIRModule
 mkMixedSwitchMod =
   let fg = MkFnGraph "mixed_tree" [(treeTy, Borrow)] treeTy 0
-        [ nd 0  OpParam    treeTy 0 [] (ArgParamSlot 0 Borrow)
-        , nd 1  OpTag      u32Ty  0 [0] ArgNone
-        , nd 2  OpSwitch   TUnit  0 [1] (ArgSwitch [(0, 1), (2, 2), (3, 3)] 4)
+        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
+        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
+        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1), (2, 2), (3, 3)] 4)
         -- Arm 1: Leaf -> return Leaf (base case)
-        , nd 3  OpConst    treeTy 1 [] (ArgConst (CAtom 1 0))
-        , nd 4  OpReturn   TUnit  1 [3] ArgNone
+        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
+        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
         -- Arm 2: Skip t -> pure self-tail call mixed_tree(t)
-        , nd 5  OpField    treeTy 2 [0] (ArgField 1 2 0)
-        , nd 6  OpTailCall TUnit  2 [5] (ArgCall 0 "mixed_tree")
+        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 2 0)
+        , MkUOpNode 6 0 TUnit 2 [5] (InstTailCall 0 "mixed_tree")
         -- Arm 3: Unary x r -> Unary (x + 10) (mixed_tree r) (single-child TRMC, hole=1)
-        , nd 7  OpField    i64Ty  3 [0] (ArgField 1 3 0)
-        , nd 8  OpField    treeTy 3 [0] (ArgField 1 3 1)
-        , nd 9  OpConst    i64Ty  3 []  (ArgConst (CBits W64 Signed 10))
-        , nd 10 OpAlu      i64Ty  3 [7, 9] (ArgAlu AluAdd)
-        , nd 11 OpCall     treeTy 3 [8] (ArgCall 0 "mixed_tree")
-        , nd 12 OpCon      treeTy 3 [10, 11] (ArgCon 1 3 0)
-        , nd 13 OpReturn   TUnit  3 [12] ArgNone
+        , MkUOpNode 7 0 i64Ty 3 [0] (InstField 1 3 0)
+        , MkUOpNode 8 0 treeTy 3 [0] (InstField 1 3 1)
+        , MkUOpNode 9 0 i64Ty 3 [] (InstConst (CBits W64 Signed 10))
+        , MkUOpNode 10 0 i64Ty 3 [7, 9] (InstAlu AluAdd)
+        , MkUOpNode 11 0 treeTy 3 [8] (InstCall 0 "mixed_tree")
+        , MkUOpNode 12 0 treeTy 3 [10, 11] (InstCon 1 3 0)
+        , MkUOpNode 13 0 TUnit 3 [12] InstReturn
         -- Arm 4: Node l x r -> Node (mixed_tree l) (x + 1) (mixed_tree r) (binary TRMC, hole=2)
-        , nd 14 OpField    treeTy 4 [0] (ArgField 1 1 0)
-        , nd 15 OpField    i64Ty  4 [0] (ArgField 1 1 1)
-        , nd 16 OpField    treeTy 4 [0] (ArgField 1 1 2)
-        , nd 17 OpCall     treeTy 4 [14] (ArgCall 0 "mixed_tree")
-        , nd 18 OpConst    i64Ty  4 []   (ArgConst (CBits W64 Signed 1))
-        , nd 19 OpAlu      i64Ty  4 [15, 18] (ArgAlu AluAdd)
-        , nd 20 OpCall     treeTy 4 [16] (ArgCall 0 "mixed_tree")
-        , nd 21 OpCon      treeTy 4 [17, 19, 20] (ArgCon 1 1 0)
-        , nd 22 OpReturn   TUnit  4 [21] ArgNone
+        , MkUOpNode 14 0 treeTy 4 [0] (InstField 1 1 0)
+        , MkUOpNode 15 0 i64Ty 4 [0] (InstField 1 1 1)
+        , MkUOpNode 16 0 treeTy 4 [0] (InstField 1 1 2)
+        , MkUOpNode 17 0 treeTy 4 [14] (InstCall 0 "mixed_tree")
+        , MkUOpNode 18 0 i64Ty 4 [] (InstConst (CBits W64 Signed 1))
+        , MkUOpNode 19 0 i64Ty 4 [15, 18] (InstAlu AluAdd)
+        , MkUOpNode 20 0 treeTy 4 [16] (InstCall 0 "mixed_tree")
+        , MkUOpNode 21 0 treeTy 4 [17, 19, 20] (InstCon 1 1 0)
+        , MkUOpNode 22 0 TUnit 4 [21] InstReturn
         ]
         [ rn 0 Nothing  RgnFnBody    [0] [1]                     2
         , rn 1 (Just 0) RgnSwitchArm []  []                      4
@@ -472,19 +469,19 @@ mkMixedSwitchMod =
 mkNegIoAfterMod : UIRModule
 mkNegIoAfterMod =
   let fg = MkFnGraph "neg_io_after" [(treeTy, Borrow)] treeTy 0
-        [ nd 0  OpParam   treeTy 0 [] (ArgParamSlot 0 Borrow)
-        , nd 1  OpTag     u32Ty  0 [0] ArgNone
-        , nd 2  OpSwitch  TUnit  0 [1] (ArgSwitch [(0, 1)] 2)
-        , nd 3  OpConst   treeTy 1 [] (ArgConst (CAtom 1 0))
-        , nd 4  OpReturn  TUnit  1 [3] ArgNone
-        , nd 5  OpField   treeTy 2 [0] (ArgField 1 1 0)
-        , nd 6  OpField   i64Ty  2 [0] (ArgField 1 1 1)
-        , nd 7  OpField   treeTy 2 [0] (ArgField 1 1 2)
-        , nd 8  OpCall    treeTy 2 [5] (ArgCall 0 "neg_io_after")
-        , nd 9  OpCall    treeTy 2 [7] (ArgCall 0 "neg_io_after")
-        , nd 10 OpExtCall TUnit  2 [6] (extArg SymIoPutS) -- EFFECTFUL IO AFTER r'!
-        , nd 11 OpCon     treeTy 2 [8, 6, 9] (ArgCon 1 1 0)
-        , nd 12 OpReturn  TUnit  2 [11] ArgNone
+        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
+        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
+        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
+        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
+        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
+        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 1 0)
+        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 1)
+        , MkUOpNode 7 0 treeTy 2 [0] (InstField 1 1 2)
+        , MkUOpNode 8 0 treeTy 2 [5] (InstCall 0 "neg_io_after")
+        , MkUOpNode 9 0 treeTy 2 [7] (InstCall 0 "neg_io_after")
+        , MkUOpNode 10 0 TUnit 2 [6] (extCall SymIoPutS) -- EFFECTFUL IO AFTER r'!
+        , MkUOpNode 11 0 treeTy 2 [8, 6, 9] (InstCon 1 1 0)
+        , MkUOpNode 12 0 TUnit 2 [11] InstReturn
         ]
         [ rn 0 Nothing  RgnFnBody    [0] [1]                     2
         , rn 1 (Just 0) RgnSwitchArm []  []                      4
@@ -495,18 +492,18 @@ mkNegIoAfterMod =
 mkNegGuardAfterMod : UIRModule
 mkNegGuardAfterMod =
   let fg = MkFnGraph "neg_guard_after" [(treeTy, Borrow)] treeTy 0
-        [ nd 0  OpParam  treeTy 0 [] (ArgParamSlot 0 Borrow)
-        , nd 1  OpTag    u32Ty  0 [0] ArgNone
-        , nd 2  OpSwitch TUnit  0 [1] (ArgSwitch [(0, 1)] 2)
-        , nd 3  OpConst  treeTy 1 [] (ArgConst (CAtom 1 0))
-        , nd 4  OpReturn TUnit  1 [3] ArgNone
-        , nd 5  OpField  treeTy 2 [0] (ArgField 1 1 0)
-        , nd 6  OpField  i64Ty  2 [0] (ArgField 1 1 1)
-        , nd 7  OpField  treeTy 2 [0] (ArgField 1 1 2)
-        , nd 8  OpCall   treeTy 2 [7] (ArgCall 0 "neg_guard_after")
-        , nd 9  OpGuard  i64Ty  2 [6] (ArgGuard GuardNonZero CrashDivisionByZero loc0)
-        , nd 10 OpCon    treeTy 2 [5, 9, 8] (ArgCon 1 1 0)
-        , nd 11 OpReturn TUnit  2 [10] ArgNone
+        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
+        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
+        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
+        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
+        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
+        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 1 0)
+        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 1)
+        , MkUOpNode 7 0 treeTy 2 [0] (InstField 1 1 2)
+        , MkUOpNode 8 0 treeTy 2 [7] (InstCall 0 "neg_guard_after")
+        , MkUOpNode 9 0 i64Ty 2 [6] (InstGuard GuardNonZero CrashDivisionByZero loc0)
+        , MkUOpNode 10 0 treeTy 2 [5, 9, 8] (InstCon 1 1 0)
+        , MkUOpNode 11 0 TUnit 2 [10] InstReturn
         ]
         [ rn 0 Nothing  RgnFnBody    [0] [1]                2
         , rn 1 (Just 0) RgnSwitchArm []  []                 4
@@ -517,18 +514,18 @@ mkNegGuardAfterMod =
 mkNegUnsafeDropMod : UIRModule
 mkNegUnsafeDropMod =
   let fg = MkFnGraph "neg_unsafe_drop" [(treeTy, Borrow)] treeTy 0
-        [ nd 0  OpParam  treeTy 0 [] (ArgParamSlot 0 Borrow)
-        , nd 1  OpTag    u32Ty  0 [0] ArgNone
-        , nd 2  OpSwitch TUnit  0 [1] (ArgSwitch [(0, 1)] 2)
-        , nd 3  OpConst  treeTy 1 [] (ArgConst (CAtom 1 0))
-        , nd 4  OpReturn TUnit  1 [3] ArgNone
-        , nd 5  OpField  treeTy 2 [0] (ArgField 1 1 0)
-        , nd 6  OpField  i64Ty  2 [0] (ArgField 1 1 1)
-        , nd 7  OpField  treeTy 2 [0] (ArgField 1 1 2)
-        , nd 8  OpCall   treeTy 2 [7] (ArgCall 0 "neg_unsafe_drop")
-        , nd 9  OpDrop   TUnit  2 [0] (ArgDrop DropFull) -- drops parent of borrowed `7`!
-        , nd 10 OpCon    treeTy 2 [5, 6, 8] (ArgCon 1 1 0)
-        , nd 11 OpReturn TUnit  2 [10] ArgNone
+        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
+        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
+        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
+        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
+        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
+        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 1 0)
+        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 1)
+        , MkUOpNode 7 0 treeTy 2 [0] (InstField 1 1 2)
+        , MkUOpNode 8 0 treeTy 2 [7] (InstCall 0 "neg_unsafe_drop")
+        , MkUOpNode 9 0 TUnit 2 [0] (InstDrop DropFull) -- drops parent of borrowed `7`!
+        , MkUOpNode 10 0 treeTy 2 [5, 6, 8] (InstCon 1 1 0)
+        , MkUOpNode 11 0 TUnit 2 [10] InstReturn
         ]
         [ rn 0 Nothing  RgnFnBody    [0] [1]                2
         , rn 1 (Just 0) RgnSwitchArm []  []                 4
@@ -539,16 +536,16 @@ mkNegUnsafeDropMod =
 mkNegDupUseMod : UIRModule
 mkNegDupUseMod =
   let fg = MkFnGraph "neg_dup_use" [(treeTy, Borrow)] treeTy 0
-        [ nd 0  OpParam  treeTy 0 [] (ArgParamSlot 0 Borrow)
-        , nd 1  OpTag    u32Ty  0 [0] ArgNone
-        , nd 2  OpSwitch TUnit  0 [1] (ArgSwitch [(0, 1)] 2)
-        , nd 3  OpConst  treeTy 1 [] (ArgConst (CAtom 1 0))
-        , nd 4  OpReturn TUnit  1 [3] ArgNone
-        , nd 5  OpField  i64Ty  2 [0] (ArgField 1 1 1)
-        , nd 6  OpField  treeTy 2 [0] (ArgField 1 1 2)
-        , nd 7  OpCall   treeTy 2 [6] (ArgCall 0 "neg_dup_use")
-        , nd 8  OpCon    treeTy 2 [7, 5, 7] (ArgCon 1 1 0) -- `7` used TWICE!
-        , nd 9  OpReturn TUnit  2 [8] ArgNone
+        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
+        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
+        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
+        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
+        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
+        , MkUOpNode 5 0 i64Ty 2 [0] (InstField 1 1 1)
+        , MkUOpNode 6 0 treeTy 2 [0] (InstField 1 1 2)
+        , MkUOpNode 7 0 treeTy 2 [6] (InstCall 0 "neg_dup_use")
+        , MkUOpNode 8 0 treeTy 2 [7, 5, 7] (InstCon 1 1 0) -- `7` used TWICE!
+        , MkUOpNode 9 0 TUnit 2 [8] InstReturn
         ]
         [ rn 0 Nothing  RgnFnBody    [0] [1]        2
         , rn 1 (Just 0) RgnSwitchArm []  []         4
@@ -697,8 +694,8 @@ runTailTrmcSuite = do
   _ <- assertOk "verify map_tree_reuse post-Tail Perceus" (UOp.Pass.Pipeline.verifyModulePerceusStrict PhPostMemory mReuseTail)
   fgReuseE <- findFn "map_tree_reuse" mReuseTail
   fgReuseW <- findFn "map_tree_reuse__trmc" mReuseTail
-  let reuseMasksE = mapMaybe (\n => case (n.op, n.arg) of (OpReuse, ArgReuse _ _ m) => Just m; _ => Nothing) fgReuseE.nodes
-  let reuseMasksW = mapMaybe (\n => case (n.op, n.arg) of (OpReuse, ArgReuse _ _ m) => Just m; _ => Nothing) fgReuseW.nodes
+  let reuseMasksE = mapMaybe (\n => case n.instr of InstReuse _ _ m => Just m; _ => Nothing) fgReuseE.nodes
+  let reuseMasksW = mapMaybe (\n => case n.instr of InstReuse _ _ m => Just m; _ => Nothing) fgReuseW.nodes
   let (mReuseFr, stReuseFr) = runFrameCyclePlanningWithStats mReuseTail ltReuse
   _ <- assertOk "verify map_tree_reuse post-Frames" (UOp.Pass.Pipeline.verifyModule PhPostFrames mReuseFr)
   t5 <- assertEq "map_tree_reuse FBIP TRMC: OpReuse preserved, unchanged mask 6->2, Perceus+Frames PASS, 0 residual cycles"
