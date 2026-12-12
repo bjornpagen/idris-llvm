@@ -58,10 +58,10 @@ loadArrST fg = do
   forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
   pure (MkArrST nodes rgns nextN nextR)
 
-freshNodeST : ArrST s -> Op -> Bits16 -> Ty -> RegionId -> List UOpId -> ArgPayload -> ST s UOpId
-freshNodeST st op fl ty home srcs arg = do
+freshNodeST : ArrST s -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> ST s UOpId
+freshNodeST st fl ty home srcs ins = do
   nid <- readSTRef st.nextNId; writeSTRef st.nextNId (S nid)
-  insertNatMap st.nodes nid (MkUOpNode nid op fl ty home srcs arg)
+  insertNatMap st.nodes nid (MkUOpNode nid fl ty home srcs ins)
   pure nid
 
 freshRgnST : ArrST s -> Maybe RegionId -> RegionKind -> List UOpId -> List UOpId -> UOpId -> ST s RegionId
@@ -141,7 +141,7 @@ i64TyA : Ty
 i64TyA = TInt W64 Signed
 
 emitFlatIndexST : ArrST s -> RegionId -> List UOpId -> List UOpId -> ST s UOpId
-emitFlatIndexST st home [] _ = freshNodeST st OpConst 0 i64TyA home [] (ArgConst (CBits W64 Signed 0))
+emitFlatIndexST st home [] _ = freshNodeST st 0 i64TyA home [] (InstConst (CBits W64 Signed 0))
 emitFlatIndexST st home (i0 :: restIdxs) exts =
   case exts of
     [] => pure i0
@@ -151,14 +151,14 @@ emitFlatIndexST st home (i0 :: restIdxs) exts =
     go flat [] _ = pure flat
     go flat _ [] = pure flat
     go flat (i :: is) (e :: es) = do
-      mulId <- freshNodeST st OpAlu 0 i64TyA home [flat, e] (ArgAlu AluMul)
-      addId <- freshNodeST st OpAlu 0 i64TyA home [mulId, i] (ArgAlu AluAdd)
+      mulId <- freshNodeST st 0 i64TyA home [flat, e] (InstAlu AluMul)
+      addId <- freshNodeST st 0 i64TyA home [mulId, i] (InstAlu AluAdd)
       go addId is es
 
 emitUnitRetST : ArrST s -> RegionId -> ST s UOpId
 emitUnitRetST st r = do
-  uc <- freshNodeST st OpConst 0 TUnit r [] (ArgConst CUnit)
-  freshNodeST st OpReturn 0 TUnit r [uc] ArgNone
+  uc <- freshNodeST st 0 TUnit r [] (InstConst CUnit)
+  freshNodeST st 0 TUnit r [uc] InstReturn
 
 -- 1. Single-use producer-consumer pull-array fusion (`ArrayBuild` -> `ArrayIndex`)
 
@@ -167,13 +167,13 @@ findFusiblePairST _ _ [] = pure Nothing
 findFusiblePairST st uses (n :: ns) =
   case (n.op, n.src) of
     (OpArrayIndex, prodId :: idxArgs) => do
-      Just prod@(MkUOpNode _ OpArrayBuild _ _ _ _ (ArgArrayBuild rk bodyR)) <- lookupNatMap st.nodes prodId
+      Just prod@(MkUOpNode _ _ _ _ _ (InstArrayBuild rk bodyR)) <- lookupNatMap st.nodes prodId
         | _ => findFusiblePairST st uses ns
       uCnt <- readIdTableOr uses prod.nodeId 0
       ifST (uCnt /= 1 || length idxArgs /= rk) (findFusiblePairST st uses ns) (do
         Just body <- lookupNatMap st.rgns bodyR | Nothing => findFusiblePairST st uses ns
         ifST (length body.params /= rk) (findFusiblePairST st uses ns) (do
-          Just (MkUOpNode _ OpReturn _ _ _ [retVal] _) <- lookupNatMap st.nodes body.term
+          Just (MkUOpNode _ _ _ _ [retVal] InstReturn) <- lookupNatMap st.nodes body.term
             | _ => findFusiblePairST st uses ns
           pure (Just (n, prod, body, retVal))))
     _ => findFusiblePairST st uses ns
@@ -214,11 +214,11 @@ arrayEscapes fg bldId = any escapesIn fg.nodes where
   escapesIn n = case (n.op, n.src) of (OpArrayIndex, _ :: rest) => elem bldId rest; _ => elem bldId n.src
 
 emitExtentProductST : ArrST s -> RegionId -> List UOpId -> ST s UOpId
-emitExtentProductST st home [] = freshNodeST st OpConst 0 i64TyA home [] (ArgConst (CBits W64 Signed 1))
+emitExtentProductST st home [] = freshNodeST st 0 i64TyA home [] (InstConst (CBits W64 Signed 1))
 emitExtentProductST st home (e0 :: es) = go e0 es where
   go : UOpId -> List UOpId -> ST s UOpId
   go acc [] = pure acc
-  go acc (e :: rest) = do mId <- freshNodeST st OpAlu 0 i64TyA home [acc, e] (ArgAlu AluMul); go mId rest
+  go acc (e :: rest) = do mId <- freshNodeST st 0 i64TyA home [acc, e] (InstAlu AluMul); go mId rest
 
 buildNestedRangesST : ArrST s -> RegionId -> List UOpId -> ST s (RegionId, Maybe UOpId, List UOpId)
 buildNestedRangesST st home exts = go home Nothing [] exts where
@@ -226,9 +226,9 @@ buildNestedRangesST st home exts = go home Nothing [] exts where
   go dstR outerR idxsRev [] = pure (dstR, outerR, reverse idxsRev)
   go dstR outerR idxsRev (ext :: rest) = do
     rId <- freshRgnST st (Just dstR) RgnRangeBody [] [] 0
-    pId <- freshNodeST st OpParam 0 i64TyA rId [] (ArgParamSlot 0 Borrow)
+    pId <- freshNodeST st 0 i64TyA rId [] (InstParam 0 Borrow)
     insertNatMap st.rgns rId (MkRegionNode rId (Just dstR) RgnRangeBody [pId] [] 0)
-    rngId <- freshNodeST st OpRange 0 TUnit dstR [ext] (ArgRange AxisLoop rId)
+    rngId <- freshNodeST st 0 TUnit dstR [ext] (InstRange AxisLoop rId)
     outer1 <- case outerR of
       Nothing => pure (Just rngId)
       Just o  => do
@@ -250,7 +250,7 @@ rewriteIndexUsersToLoadsST st bldId exts = do
     Just snap <- lookupNatMap st.nodes uid | Nothing => pure ()
     let idxs = case snap.src of (_ :: rs) => rs; [] => []
     lf <- emitFlatIndexST st snap.home idxs exts
-    insertNatMap st.nodes uid ({ op := OpLoad, arg := ArgLoad LoadBorrow, src := [bldId, lf] } snap)
+    insertNatMap st.nodes uid ({ instr := InstLoad LoadBorrow, src := [bldId, lf] } snap)
     Just rn <- lookupNatMap st.rgns snap.home | Nothing => pure ()
     unlessST (elem uid rn.stmts) (do
       rn' <- insertStmtsBeforeUseST st rn uid [uid]
@@ -271,13 +271,13 @@ lowerOneArrayBuild fg0 =
           let home = bldNd.home; exts = bldNd.src; elemTy = arrayElemTy bldNd.ty; escapes = arrayEscapes fg0 bldNd.nodeId
           totalId <- emitExtentProductST st home exts
           let allocTy = if escapes then bldNd.ty else TLArray 1 elemTy
-          insertNatMap st.nodes bldNd.nodeId ({ op := OpAlloc, ty := allocTy, arg := ArgAlloc AllocHeapObject, src := [totalId] } bldNd)
+          insertNatMap st.nodes bldNd.nodeId ({ ty := allocTy, instr := InstAlloc AllocHeapObject, src := [totalId] } bldNd)
           (dstRgn, mOuterRng, loopIdxs) <- buildNestedRangesST st home exts
           nCap <- readSTRef st.nextNId
           substMap <- fromListNatMap nCap (zip bodyRn.params loopIdxs)
           elemVal <- lookupNatMapOr substMap elemVal0 elemVal0
           flatId <- emitFlatIndexST st dstRgn loopIdxs exts
-          stId <- freshNodeST st OpStore 0 TUnit dstRgn [bldNd.nodeId, flatId, elemVal] (ArgStore StoreRaw)
+          stId <- freshNodeST st 0 TUnit dstRgn [bldNd.nodeId, flatId, elemVal] (InstStore StoreRaw)
           toInsert <- case mOuterRng of
             Nothing => pure (bodyRn.stmts ++ [stId])
             Just outerRng => do

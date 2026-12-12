@@ -293,14 +293,12 @@ compactLiveFunctionsST env = do
     let nameMap = buildNameMap 0 liveFns smEmpty
         reidx   = map (\fg =>
                     { nodes := map (\nd =>
-                        if isCallNode nd then
-                          case nd.arg of
-                            ArgCall _ nm =>
-                              case smLookup nm nameMap of
-                                Just ni => { arg := ArgCall ni nm } nd
-                                Nothing => nd
-                            _ => nd
-                        else nd) fg.nodes } fg) liveFns
+                        case nd.arg of
+                          ArgCall _ nm =>
+                            case smLookup nm nameMap of
+                              Just ni => retargetCall nd ni nm nd.src
+                              Nothing => nd
+                          _ => nd) fg.nodes } fg) liveFns
     pure (MkUIRModule env.entryName env.sums reidx))
   where
     buildNameMap : Nat -> List FnGraph -> StrMap Nat -> StrMap Nat

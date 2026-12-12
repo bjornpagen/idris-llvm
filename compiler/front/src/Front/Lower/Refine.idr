@@ -80,11 +80,11 @@ emitPredN Z     u b = (u, b)
 emitPredN (S d) u b = let (p, b1) = emitRt rtBigPred [u] b in emitPredN d p b1
 
 public export
-emitUnmatchedCrash : FC -> FnBuilder -> LowerM (Op, List UOpId, ArgPayload, FnBuilder)
+emitUnmatchedCrash : FC -> FnBuilder -> LowerM RegionEnd
 emitUnmatchedCrash fc b = do
   st <- get LSt
   let cause = if st.inCovering then CrashPremiseFalse else CrashNoClauseMatched
-  ok (OpCrash, [], ArgCrash cause (crashLoc st fc), b)
+  ok (InstCrash cause (crashLoc st fc), [], b)
 
 ||| Check whether a constructor's return-type indices are compatible with a closed scrutinee type.
 public export

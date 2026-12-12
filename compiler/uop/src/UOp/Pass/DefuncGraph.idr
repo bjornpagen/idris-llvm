@@ -100,23 +100,6 @@ mutual
     pure (t' :: ts')
 
 public export
-remapArgRegionsST : STTable s RegionId -> ArgPayload -> ST s ArgPayload
-remapArgRegionsST rm (ArgRegion r)        = do r' <- lookupIdST rm r; pure (ArgRegion r')
-remapArgRegionsST rm (ArgJump r)          = do r' <- lookupIdST rm r; pure (ArgJump r')
-remapArgRegionsST rm (ArgSwitch arms d)   = do
-  arms' <- mapListST (\(k, r) => do r' <- lookupIdST rm r; pure (k, r')) arms
-  d' <- lookupIdST rm d
-  pure (ArgSwitch arms' d')
-remapArgRegionsST rm (ArgWait r1 r2)      = do r1' <- lookupIdST rm r1; r2' <- lookupIdST rm r2; pure (ArgWait r1' r2')
-remapArgRegionsST rm (ArgLambda c r)      = do r' <- lookupIdST rm r; pure (ArgLambda c r')
-remapArgRegionsST rm (ArgMemoDelay b r)   = do r' <- lookupIdST rm r; pure (ArgMemoDelay b r')
-remapArgRegionsST rm (ArgArrayBuild rk r) = do r' <- lookupIdST rm r; pure (ArgArrayBuild rk r')
-remapArgRegionsST rm (ArgRange ax r)      = do r' <- lookupIdST rm r; pure (ArgRange ax r')
-remapArgRegionsST rm (ArgReduce ac r)     = do r' <- lookupIdST rm r; pure (ArgReduce ac r')
-remapArgRegionsST rm (ArgArrayUpdate r)   = do r' <- lookupIdST rm r; pure (ArgArrayUpdate r')
-remapArgRegionsST _  a                    = pure a
-
-public export
 regionDepthST : Nat -> STTable s RegionNode -> RegionId -> ST s Nat
 regionDepthST limit rm start = do
   mr <- lookupST rm start
@@ -204,8 +187,8 @@ compactFnGraphST fg rmNodeBits rmRgnBits = do
   forEachST kNodes (\nd => do
     h'  <- lookupIdST rMap nd.home
     ss' <- mapListST (lookupIdST nMap) nd.src
-    ag' <- remapArgRegionsST rMap nd.arg
-    _ <- pushSTVec outNodes ({ home := h', src := ss', arg := ag' } nd); pure ())
+    instr <- traverseInstrRegions (lookupIdST rMap) nd.instr
+    _ <- pushSTVec outNodes ({ home := h', src := ss', instr := instr } nd); pure ())
   outRgns <- newSTVec (length kRgns)
   forEachST kRgns (\rn => do
     p' <- case rn.parent of

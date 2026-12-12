@@ -10,6 +10,9 @@ import Core.FC
 import Core.Name
 import Core.Name.Ident
 import Core.Name.Namespace
+import Core.Termination
+import Core.TT
+import Core.TT.Primitive
 import Core.TT.Term
 import Data.List
 import Data.Maybe
@@ -124,82 +127,86 @@ auditAfterLower mainMod mainDef = do
   Right () <- pure (checkEscapes (mainFcOf mainMod mainDef) defs.sourceSpelling) | Left err => pure (Left err)
   auditLoadedWith (\fc, _, sp => checkEscapes fc sp) defs.allImported
 
-collectTermRefs : Term vars -> List Name
-collectTermRefs (Ref _ Func n)               = [n]
-collectTermRefs (Ref _ (TyCon _) n)          = [n]
-collectTermRefs (App _ f a)                  = collectTermRefs f ++ collectTermRefs a
-collectTermRefs (Bind _ _ (Let _ _ v t) sc)  = collectTermRefs v ++ collectTermRefs t ++ collectTermRefs sc
-collectTermRefs (Bind _ _ (PLet _ _ v t) sc) = collectTermRefs v ++ collectTermRefs t ++ collectTermRefs sc
-collectTermRefs (Bind _ _ (Lam _ _ _ t) sc)  = collectTermRefs t ++ collectTermRefs sc
-collectTermRefs (Bind _ _ (Pi _ _ _ t) sc)   = collectTermRefs t ++ collectTermRefs sc
-collectTermRefs (As _ _ _ p)                 = collectTermRefs p
-collectTermRefs (TDelay _ _ _ a)             = collectTermRefs a
-collectTermRefs (TForce _ _ t)               = collectTermRefs t
-collectTermRefs (Erased _ (Dotted t))        = collectTermRefs t
-collectTermRefs _                            = []
-
 ||| True iff every definition transitively referenced by an erased proof term is
 ||| total, covering, strictly positive, and escape-hatch-free.
 export
 isProofTermTrusted : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ClosedTerm -> Core Bool
-isProofTermTrusted tm = get Ctxt >>= \defs => checkAll defs (collectTermRefs tm)
+isProofTermTrusted (Erased _ (Dotted tm)) = isProofTermTrusted tm
+isProofTermTrusted (Erased _ _) = pure False
+isProofTermTrusted tm =
+  if isNil (keys (getMetas tm)) then checkAll (keys (getRefs (NS builtinNS (knownUN Kassert_total)) tm))
+  else pure False
   where
     markUntrusted : String -> Core Bool
     markUntrusted k = get LSt >>= \st => put LSt ({ trustedMap $= insert k False } st) >> pure False
 
-    bfs : Defs -> List Name -> NameMap () -> Core Bool
-    bfs _ [] _ = pure True
-    bfs defs (n :: ns) seen = do
+    -- Generated functions can still be unchecked. Failure to establish
+    -- termination or positivity leaves the runtime check in place.
+    checked : Name -> GlobalDef -> Core Bool
+    checked fullN gd = do
+      result <- case gd.totality.isTerminating of
+        Unchecked => catch (checkTotal gd.location fullN) (\_ => pure Unchecked)
+        t => pure t
+      pure $ case result of IsTerminating => True; _ => False
+
+    trustedDef : Name -> GlobalDef -> Core Bool
+    trustedDef fullN gd =
+      if gd.isEscapeHatch || any id (values (refersTo gd)) then pure False else
+      case gd.definition of
+        PMDef {} => case (gd.totality.isCovering, gd.refersToM) of
+          (IsCovering, Just _) => checked fullN gd
+          _ => pure False
+        TCon {} => checked fullN gd
+        DCon {} => pure (isTrustedTotal gd)
+        Builtin BelieveMe => pure False
+        Builtin Crash => pure False
+        Builtin _ => pure (isTrustedTotal gd)
+        _ => pure False
+
+    bfs : List Name -> NameMap () -> Core Bool
+    bfs [] _ = pure True
+    bfs (n :: ns) seen = do
       fullN <- toFullNames n
       case lookup fullN seen of
-        Just () => bfs defs ns seen
+        Just () => bfs ns seen
         Nothing => do
           st <- get LSt; let k = canonicalNameKey fullN; seen' = insert fullN () seen
           case lookup k st.trustedMap of
-            Just True  => bfs defs ns seen'
+            Just True  => bfs ns seen'
             Just False => pure False
             Nothing => do
-              Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => bfs defs ns seen'
-              case gd.definition of
-                PMDef {} => if not (isTrustedTotal gd) then markUntrusted k else bfs defs (keys (refersTo gd) ++ ns) seen'
-                TCon {}  => case gd.totality.isTerminating of IsTerminating => bfs defs ns seen'; _ => markUntrusted k
-                Hole {}  => pure False
-                _        => bfs defs ns seen'
+              defs <- get Ctxt
+              Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => markUntrusted k
+              if !(trustedDef fullN gd)
+                then bfs (keys (refersTo gd) ++ ns) seen'
+                else markUntrusted k
 
-    checkAll : Defs -> List Name -> Core Bool
-    checkAll _ [] = pure True
-    checkAll defs (r :: rs) = do
+    checkAll : List Name -> Core Bool
+    checkAll [] = pure True
+    checkAll (r :: rs) = do
       fullR <- toFullNames r; st <- get LSt
       let k = canonicalNameKey fullR
       case lookup k st.trustedMap of
-        Just True  => checkAll defs rs
+        Just True  => checkAll rs
         Just False => pure False
         Nothing => do
-          ok <- bfs defs [fullR] empty
+          ok <- bfs [fullR] empty
           st1 <- get LSt; put LSt ({ trustedMap $= insert k ok } st1)
-          if ok then checkAll defs rs else pure False
+          if ok then checkAll rs else pure False
 
 public export
 data RewriteKind = RwImpl | RwReplace
 
-||| Inspect erased proof arguments at a call site and record the user-visible
-||| presumption location when a `rewrite`/`replace`/`natToFinLT` or user GADT
-||| equality cast relies on an untrusted proof.
+||| An untrusted equality cast must check the result at this call site.
 export
 checkUntrustedPremise : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                        Name -> FC -> GlobalDef -> List (Term vars) -> LocalEnv vars -> Core (Maybe RewriteKind)
-checkUntrustedPremise fullN callFc gdef callArgs lenv = do
-  st <- get LSt
-  let (mRw, isFin) : (Maybe RewriteKind, Bool) = case splitLeaf fullN of
-        Just (_, l) => case l.text of
-          "rewrite__impl" => (Just RwImpl, False); "replace" => (Just RwReplace, False)
-          "natToFinLT" => (Nothing, True); "natToFinLt" => (Nothing, True); _ => (Nothing, False)
-        Nothing => (Nothing, False)
-      isSpec = isJust mRw || isFin
-      finClosed = isFin && case callArgs of (_ :: nTm :: _) => (case substStaticEnv lenv nTm of Erased _ _ => False; _ => True); _ => False
-  if isSpec || isUserFC st.userMods gdef.location
-    then checkArgs mRw isSpec finClosed gdef.type callArgs (if isSpec then callFc else gdef.location)
-    else pure Nothing
+                        Name -> GlobalDef -> List (Term vars) -> LocalEnv vars -> Core (Maybe RewriteKind)
+checkUntrustedPremise fullN gdef callArgs lenv = case splitLeaf fullN of
+  Just (_, l) => case l.text of
+    "rewrite__impl" => checkArgs RwImpl gdef.type callArgs
+    "replace" => checkArgs RwReplace gdef.type callArgs
+    _ => pure Nothing
+  Nothing => pure Nothing
   where
     isProofDomain : {0 vs : Scope} -> Term vs -> Bool
     isProofDomain (TType _ _) = False; isProofDomain (Bind _ _ (Pi {}) _) = False
@@ -207,14 +214,10 @@ checkUntrustedPremise fullN callFc gdef callArgs lenv = do
       Ref _ (TyCon _) tn => case splitLeaf tn of Just (_, i) => i.text /= "InBounds"; _ => True
       _                  => True
 
-    checkArgs : {0 vs : Scope} -> Maybe RewriteKind -> Bool -> Bool -> Term vs -> List (Term vars) -> FC -> Core (Maybe RewriteKind)
-    checkArgs mRw isSpec finClosed (Bind _ _ (Pi _ rig _ dom) cod) (a :: as) siteFc =
+    checkArgs : {0 vs : Scope} -> RewriteKind -> Term vs -> List (Term vars) -> Core (Maybe RewriteKind)
+    checkArgs rw (Bind _ _ (Pi _ rig _ dom) cod) (a :: as) =
       if isErased rig && isProofDomain dom
-        then let closedA = substStaticEnv lenv a in
-             if isSpec || not (isNil (collectTermRefs closedA))
-               then if not !(isProofTermTrusted closedA)
-                      then notePremiseFc isSpec (isJust mRw) finClosed siteFc >> pure mRw
-                      else checkArgs mRw isSpec finClosed cod as siteFc
-               else checkArgs mRw isSpec finClosed cod as siteFc
-        else checkArgs mRw isSpec finClosed cod as siteFc
-    checkArgs _ _ _ _ _ _ = pure Nothing
+        then if !(isProofTermTrusted (substStaticEnv lenv a))
+               then checkArgs rw cod as else pure (Just rw)
+        else checkArgs rw cod as
+    checkArgs _ _ _ = pure Nothing

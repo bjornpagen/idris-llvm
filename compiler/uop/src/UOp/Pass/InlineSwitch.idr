@@ -49,7 +49,6 @@ record ConvMatch where
   rF      : RegionNode
   tnT     : UOpNode
   tnF     : UOpNode
-  bothRet : Bool
 
 otherArmDeadST : STTable s UOpNode -> STTable s RegionNode -> RegionId -> RegionId -> RegionId -> ST s Bool
 otherArmDeadST nm rm armT armF ar =
@@ -87,15 +86,13 @@ checkConvertibleRgnST nm rm hasChild byRgn rn = do
                             (do mtT <- lookupST nm rT.term; mtF <- lookupST nm rF.term
                                 case (mtT, mtF) of
                                   (Just tnT, Just tnF) => do
-                                    let bothRet = tnT.op == OpReturn && tnF.op == OpReturn
-                                                  && length tnT.src == 1 && length tnF.src == 1
-                                        bothJmp = case (tnT.op, tnT.arg, tnF.op, tnF.arg) of
-                                                    (OpJump, ArgJump j1, OpJump, ArgJump j2) =>
-                                                      j1 == j2 && length tnT.src == length tnF.src
-                                                    _ => False
-                                    ifST (not (bothRet || bothJmp)) (pure Nothing) (do
+                                    let sameTerm = case (tnT.instr, tnF.instr) of
+                                          (InstReturn, InstReturn) => length tnT.src == 1
+                                          (InstJump j1, InstJump j2) => j1 == j2
+                                          _ => False
+                                    ifST (not sameTerm || length tnT.src /= length tnF.src) (pure Nothing) (do
                                       defOk <- allListST (otherArmDeadST nm rm armT armF) (defR :: map Builtin.snd arms)
-                                      ifST (not defOk || length tnT.src /= length tnF.src) (pure Nothing) (do
+                                      ifST (not defOk) (pure Nothing) (do
                                         aOk <- allListST (\(a, b) => do
                                                  mna <- lookupST nm a; mnb <- lookupST nm b
                                                  pure (case (mna, mnb) of
@@ -109,7 +106,7 @@ checkConvertibleRgnST nm rm hasChild byRgn rn = do
                                           pure (if length armNodesT <= 6 && length armNodesF <= 6
                                                    && all isSpeculatablePure armNodesT
                                                    && all isSpeculatablePure armNodesF
-                                                  then Just (MkConvMatch rn cond rT rF tnT tnF bothRet)
+                                                  then Just (MkConvMatch rn cond rT rF tnT tnF)
                                                   else Nothing))))
                                   _ => pure Nothing)
                         _ => pure Nothing))
@@ -154,16 +151,14 @@ ifConvertPureSwitchesST fg0 =
                 ifST (a == b) (pure a) (do
                   nid <- readSTRef nextIdRef; writeSTRef nextIdRef (S nid)
                   mna <- lookupST nm a
-                  _ <- pushSTVec addedVec (MkUOpNode nid OpWhere 0 (maybe TUnit (.ty) mna) m.rgn.rgnId [m.cond, a, b] ArgNone)
+                  _ <- pushSTVec addedVec (MkUOpNode nid 0 (maybe TUnit (.ty) mna) m.rgn.rgnId [m.cond, a, b] InstWhere)
                   pure nid)) (zip m.tnT.src m.tnF.src)
               added <- toListSTVec addedVec
-              let newTerm = if m.bothRet
-                              then MkUOpNode m.rgn.term OpReturn 0 TUnit m.rgn.rgnId merged ArgNone
-                              else MkUOpNode m.rgn.term OpJump 0 TUnit m.rgn.rgnId merged m.tnT.arg
+              let newTerm = MkUOpNode m.rgn.term 0 TUnit m.rgn.rgnId merged m.tnT.instr
                   nds' = map (\nd =>
                            if nd.nodeId == m.rgn.term then newTerm
-                           else if nd.nodeId == m.rT.term then MkUOpNode m.rT.term OpConst 0 TUnit armT [] (ArgConst CUnit)
-                           else if nd.nodeId == m.rF.term then MkUOpNode m.rF.term OpConst 0 TUnit armF [] (ArgConst CUnit)
+                           else if nd.nodeId == m.rT.term then MkUOpNode m.rT.term 0 TUnit armT [] (InstConst CUnit)
+                           else if nd.nodeId == m.rF.term then MkUOpNode m.rF.term 0 TUnit armF [] (InstConst CUnit)
                            else if nd.home == armT || nd.home == armF then { home := m.rgn.rgnId } nd
                            else nd) g.nodes ++ added
                   rgs' = map (\r =>
@@ -199,10 +194,10 @@ collapseBoolSwitchesST fg =
     addedVec <- newSTVec 8
     upds     <- newSTTable (maxNodeCapI fg.nodes)
     anyCRef  <- newSTRef False
-    let addNd : Op -> Ty -> RegionId -> List UOpId -> ArgPayload -> ST s UOpId
-        addNd op ty r src arg = do
+    let addNd : Ty -> RegionId -> List UOpId -> Instruction -> ST s UOpId
+        addNd ty r src inst = do
           nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
-          let nd = MkUOpNode nid op 0 ty r src arg
+          let nd = MkUOpNode nid 0 ty r src inst
           insertST nm nid nd; _ <- pushSTVec addedVec nd; pure nid
         pureBoolRet : RegionId -> ST s (Maybe Bool)
         pureBoolRet ar = do
@@ -220,15 +215,15 @@ collapseBoolSwitchesST fg =
         constBool : UOpId -> ST s (Maybe Bool)
         constBool u = do mnd <- lookupST nm u; pure (nodeConstBool mnd)
         mkBool : RegionId -> Bool -> ST s UOpId
-        mkBool r bv = addNd OpConst TBool r [] (ArgConst (CBool bv))
+        mkBool r bv = addNd TBool r [] (InstConst (CBool bv))
         combineWhere : RegionId -> UOpId -> UOpId -> UOpId -> ST s UOpId
         combineWhere r cond vt vf =
           ifST (vt == vf) (pure vt) (do
             bt <- constBool vt; bf <- constBool vf
             case (bt, bf) of
               (Just t, Just f) =>
-                ifST (t == f) (mkBool r t) (ifST t (pure cond) (addNd OpAlu TBool r [cond] (ArgAlu AluNot)))
-              _ => addNd OpWhere TBool r [cond, vt, vf] ArgNone)
+                ifST (t == f) (mkBool r t) (ifST t (pure cond) (addNd TBool r [cond] (InstAlu AluNot)))
+              _ => addNd TBool r [cond, vt, vf] InstWhere)
     let evalTag : Nat -> RegionId -> UOpNode -> UOpId -> ST s (Maybe UOpId)
         evalTag Z _ _ _ = pure Nothing
         evalTag (S d) r sw u = do
@@ -307,7 +302,7 @@ collapseBoolSwitchesST fg =
             mRes     <- evalInt 5 rn.rgnId sw sc
             case mRes of
               Just resId => do
-                let retNd = MkUOpNode rn.term OpReturn 0 TUnit rn.rgnId [resId] ArgNone
+                let retNd = MkUOpNode rn.term 0 TUnit rn.rgnId [resId] InstReturn
                 insertST nm rn.term retNd; insertST upds rn.term retNd; writeSTRef anyCRef True
               Nothing => do
                 curLen <- lenSTVec addedVec

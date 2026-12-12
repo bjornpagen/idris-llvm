@@ -202,7 +202,7 @@ scheduleRangeifyAxes target fg =
           case (n.op, n.arg) of
             (OpRange, ArgRange AxisLoop bodyR) =>
               if not (hasInnerRange f bodyR) && hasUnitStrideAccess f n
-                then ({ arg := ArgRange AxisUpcast bodyR } n, 1)
+                then ({ instr := InstRange AxisUpcast bodyR } n, 1)
                 else (n, 0)
             (OpRange, ArgRange AxisUpcast _) => (n, 1)
             (OpRange, ArgRange AxisUnroll _) => (n, 1)
@@ -246,14 +246,14 @@ scheduleRangeifyAxes target fg =
                    then let ax1 = if ax == AxisLoop
                                     then (if d == 0 then AxisGlobal else AxisTensor)
                                     else ax
-                        in ({ flags := f1 .|. nfTensorMma, arg := ArgRange ax1 bodyR } n, 1)
+                        in ({ flags := f1 .|. nfTensorMma, instr := InstRange ax1 bodyR } n, 1)
                    else if ax == AxisLoop
                      then let mExt = case n.src of (e :: _) => constInt64Val f e; [] => Nothing
                               wf   = d > 0 && case mExt of
                                        Just ev => ev > 0 && cast ev <= target.warpWidth && not (hasInnerRange f bodyR)
                                        Nothing => False
                               ax1  = if d == 0 then AxisGlobal else if wf then AxisWarp else AxisLocal
-                          in ({ flags := f1, arg := ArgRange ax1 bodyR } n, 1)
+                          in ({ flags := f1, instr := InstRange ax1 bodyR } n, 1)
                      else ({ flags := f1 } n, 1)
             _ =>
               let asyncOk = target.hasAsyncCopy && (hasLocal || canMma) &&

@@ -123,14 +123,14 @@ tryOneMemoST g rLim rCap nm rm useTbl mR si mId = do
                                             setBitST killBits (if replacesTerm then fRn.term else memoRn.term)
                                             nds1 <- mapListST (\nd => do
                                               k <- testBitST killBits nd.nodeId
-                                              ifST k (pure (MkUOpNode nd.nodeId OpConst 0 TUnit nd.home [] (ArgConst CUnit))) (do
+                                              ifST k (pure (MkUOpNode nd.nodeId 0 TUnit nd.home [] (InstConst CUnit))) (do
                                                 inSub <- testBitST subBits nd.home
                                                 nd1 <- ifST (not inSub) (pure nd) (do
                                                   s1 <- mapListST (\sv => lookupOrST pSubTbl sv sv) nd.src
                                                   let n1 = { src := s1 } nd
                                                   inRet <- ifST (isJumpF && not isSingleR && n1.op == OpReturn && length n1.src == 1)
                                                              (testBitST inRetBits nd.home) (pure False)
-                                                  let n2 = if inRet then MkUOpNode n1.nodeId OpJump 0 TUnit n1.home n1.src (ArgJump jumpTgt) else n1
+                                                  let n2 = if inRet then MkUOpNode n1.nodeId 0 TUnit n1.home n1.src (InstJump jumpTgt) else n1
                                                   isP <- containsST pSubTbl n2.nodeId
                                                   pure (if n2.home == memoR && not isP then { home := fNd.home } n2 else n2))
                                                 pure (if not replacesTerm

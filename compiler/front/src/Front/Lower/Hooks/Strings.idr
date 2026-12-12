@@ -47,19 +47,19 @@ ensureSynthFn key stem params retTy build = do
       put LSt ({ nextFn := S fnIdx, fnMap $= insert key info, fnGraphs $= insert (cast fnIdx) (build fnIdx mangled pIds b0) } st)
       ok info
 
-switchArm : FnBuilder -> (FnBuilder -> (Op, List UOpId, ArgPayload, FnBuilder)) -> (RegionId, FnBuilder)
-switchArm b0 f = let (_, _, b1) = enterSubRegion RgnSwitchArm [] b0; (op, ss, arg, b2) = f b1 in finishSubRegion op ss arg b2
+switchArm : FnBuilder -> (FnBuilder -> RegionEnd) -> (RegionId, FnBuilder)
+switchArm b0 f = let (_, _, b1) = enterSubRegion RgnSwitchArm [] b0 in finishSubRegion (f b1)
 
 ensureListToStrFn : Nat -> Ty -> LowerM FnInfo
 ensureListToStrFn listSid elemTy =
   ensureSynthFn ("__idr_list_to_str[" ++ show listSid ++ "," ++ show elemTy ++ "]") "list_to_str"
     [(TSum listSid, Owned), (TBuilder, Owned)] TStr $ \fnIdx, mangled, pIds, b0 =>
       let curL = fromMaybe 0 (getAt 0 pIds); curB = fromMaybe 0 (getAt 1 pIds); (tagU, b1) = emitTag curL b0
-          (nilA, b2)  = switchArm b1 (\ba => let (fr, ba1) = emitCoreExt symStrFreeze [curB] ba in (OpReturn, [fr], ArgNone, ba1))
+          (nilA, b2)  = switchArm b1 (\ba => let (fr, ba1) = emitCoreExt symStrFreeze [curB] ba in (InstReturn, [fr], ba1))
           (consA, b3) = switchArm b2 (\bb => let (hd, bb1) = emitField listSid 1 0 elemTy curL bb; (tl, bb2) = emitField listSid 1 1 (TSum listSid) curL bb1
-                                                 (cb', bb3) = emitStrPutPart curB (hd, elemTy) bb2 in (OpTailCall, [tl, cb'], ArgCall fnIdx mangled, bb3))
-          (defA, b4)  = switchArm b3 (\bc => (OpCrash, [], ArgCrash CrashNoClauseMatched (MkLoc "<prim>" 0 0), bc))
-      in finishRoot OpSwitch [tagU] (ArgSwitch [(0, nilA), (1, consA)] defA) b4
+                                                 (cb', bb3) = emitStrPutPart curB (hd, elemTy) bb2 in (InstTailCall fnIdx mangled, [tl, cb'], bb3))
+          (defA, b4)  = switchArm b3 (\bc => (InstCrash CrashNoClauseMatched (MkLoc "<prim>" 0 0), [], bc))
+      in finishRoot (InstSwitch [(0, nilA), (1, consA)] defA, [tagU], b4)
 
 ||| O(N) forward UTF-8 string unpacker lowered to a zero-stack TRMC destination loop.
 ensureStrUnpackFn : Nat -> LowerM FnInfo
@@ -68,11 +68,11 @@ ensureStrUnpackFn listSid =
     [(TStr, Borrow), (i64Ty, Owned), (i64Ty, Owned)] (TSum listSid) $ \fnIdx, mangled, pIds, b0 =>
       let sP = fromMaybe 0 (getAt 0 pIds); oP = fromMaybe 0 (getAt 1 pIds); nP = fromMaybe 0 (getAt 2 pIds)
           (done, b1)  = emitAlu AluSLe TBool [nP, oP] b0
-          (doneA, b2) = switchArm b1 (\ba => let (nilU, ba1) = emitCon listSid 0 [] ba in (OpReturn, [nilU], ArgNone, ba1))
+          (doneA, b2) = switchArm b1 (\ba => let (nilU, ba1) = emitCon listSid 0 [] ba in (InstReturn, [nilU], ba1))
           (stepA, b3) = switchArm b2 (\bb => let (ch, bb1) = emitRt rtStrScalarAt [sP, oP] bb; (st, bb2) = emitCoreExt symStrScalarBytes [ch] bb1
                                                  (no, bb3) = emitAlu AluAdd i64Ty [oP, st] bb2; (tl, bb4) = emitCall fnIdx mangled (TSum listSid) [sP, no, nP] bb3
-                                                 (cl, bb5) = emitCon listSid 1 [ch, tl] bb4 in (OpReturn, [cl], ArgNone, bb5))
-      in finishRoot OpSwitch [done] (ArgSwitch [(1, doneA)] stepA) b3
+                                                 (cl, bb5) = emitCon listSid 1 [ch, tl] bb4 in (InstReturn, [cl], bb5))
+      in finishRoot (InstSwitch [(1, doneA)] stepA, [done], b3)
 
 ensureNamedSum : FC -> List String -> String -> List ClosedTerm -> LowerM Nat
 ensureNamedSum fc nsParts nm args = do ns <- mkNS nsParts; idn <- intern nm; ensureSum fc (NS ns (UN (Basic idn))) args
@@ -165,9 +165,9 @@ ensureSnocValFn : Loc -> Nat -> LowerM FnInfo
 ensureSnocValFn loc sid = ensureSynthFn ("__idr_Array_snoc_val[" ++ show sid ++ "@" ++ show loc ++ "]") "Array_snoc_val"
   [(TSum sid, Borrow)] TBig $ \_, _, pIds, b0 =>
     let x = fromMaybe 0 (getAt 0 pIds); (tg, b1) = emitTag x b0
-        (okA, b2)  = switchArm b1 (\ba => let (v, ba1) = emitField sid 1 1 TBig x ba in (OpReturn, [v], ArgNone, ba1))
-        (badA, b3) = switchArm b2 (\bb => (OpCrash, [], ArgCrash CrashPremiseFalse loc, bb))
-    in finishRoot OpSwitch [tg] (ArgSwitch [(1, okA)] badA) b3
+        (okA, b2)  = switchArm b1 (\ba => let (v, ba1) = emitField sid 1 1 TBig x ba in (InstReturn, [v], ba1))
+        (badA, b3) = switchArm b2 (\bb => (InstCrash CrashPremiseFalse loc, [], bb))
+    in finishRoot (InstSwitch [(1, okA)] badA, [tg], b3)
 
 ensureTab1DFn : Nat -> Nat -> Nat -> Nat -> Ty -> LowerM FnInfo
 ensureTab1DFn arrSid extSid idxSid closId elTy = ensureSynthFn
@@ -179,12 +179,12 @@ ensureTab1DFn arrSid extSid idxSid closId elTy = ensureSynthFn
         (stepA, b2) = switchArm b1 (\ba => let (jb, ba1) = emitCast CastNumWiden TBig iP ba; (ln, ba2) = emitCon idxSid 0 [] ba1
                                                (ix, ba3) = emitCon idxSid 1 [ln, jb] ba2; (el, ba4) = emitApplyStmt fP [ix] elTy ba3
                                                (_, ba5) = emitStoreStmt StoreRaw [arrP, iP, el] ba4; (one, ba6) = emitConst (CBits W64 Signed 1) ba5
-                                               (i1, ba7) = emitAlu AluAdd i64Ty [iP, one] ba6 in (OpTailCall, [eP, arrP, fP, i1, nP], ArgCall fnIdx mangled, ba7))
+                                               (i1, ba7) = emitAlu AluAdd i64Ty [iP, one] ba6 in (InstTailCall fnIdx mangled, [eP, arrP, fP, i1, nP], ba7))
         (doneA, b3) = switchArm b2 (\bb => let (z, bb1) = emitConst (CBits W64 Signed 0) bb; (isZ, bb2) = emitAlu AluEq TBool [nP, z] bb1
-                                               (emA, bb3) = switchArm bb2 (\bc => let (v, bc1) = emitCon arrSid 0 [eP] bc in (OpReturn, [v], ArgNone, bc1))
-                                               (stA, bb4) = switchArm bb3 (\bd => let (v, bd1) = emitCon arrSid 1 [eP, arrP] bd in (OpReturn, [v], ArgNone, bd1))
-                                           in (OpSwitch, [isZ], ArgSwitch [(1, emA)] stA, bb4))
-    in finishRoot OpSwitch [cond] (ArgSwitch [(1, stepA)] doneA) b3
+                                               (emA, bb3) = switchArm bb2 (\bc => let (v, bc1) = emitCon arrSid 0 [eP] bc in (InstReturn, [v], bc1))
+                                               (stA, bb4) = switchArm bb3 (\bd => let (v, bd1) = emitCon arrSid 1 [eP, arrP] bd in (InstReturn, [v], bd1))
+                                           in (InstSwitch [(1, emA)] stA, [isZ], bb4))
+    in finishRoot (InstSwitch [(1, stepA)] doneA, [cond], b3)
 
 ensureIdx1DFn : Loc -> Nat -> Ty -> LowerM FnInfo
 ensureIdx1DFn loc arrSid elTy = ensureSynthFn ("__idr_Array_idx1d[" ++ show arrSid ++ "," ++ show elTy ++ "@" ++ show loc ++ "]") "Array_idx1d"
@@ -192,20 +192,20 @@ ensureIdx1DFn loc arrSid elTy = ensureSynthFn ("__idr_Array_idx1d[" ++ show arrS
     let arrP = fromMaybe 0 (getAt 0 pIds); jP = fromMaybe 0 (getAt 1 pIds); (tg, b1) = emitTag arrP b0
         (stoA, b2) = switchArm b1 (\ba => let (sl, ba1) = emitField arrSid 1 1 (TIOArray elTy) arrP ba; (off, ba2) = emitCast CastNumNarrow i64Ty jP ba1
                                               (len, ba3) = emitRt rtIoArrayLen [sl] ba2; (okI, ba4) = emitGuard GuardInBounds CrashIndexOutOfBounds loc i64Ty [off, len] ba3
-                                              (v, ba5) = emitLoadStmt LoadBorrow elTy [sl, okI] ba4 in (OpReturn, [v], ArgNone, ba5))
-        (empA, b3) = switchArm b2 (\bb => (OpCrash, [], ArgCrash CrashPremiseFalse loc, bb))
-    in finishRoot OpSwitch [tg] (ArgSwitch [(1, stoA)] empA) b3
+                                              (v, ba5) = emitLoadStmt LoadBorrow elTy [sl, okI] ba4 in (InstReturn, [v], ba5))
+        (empA, b3) = switchArm b2 (\bb => (InstCrash CrashPremiseFalse loc, [], bb))
+    in finishRoot (InstSwitch [(1, stoA)] empA, [tg], b3)
 
 ensureNatDecEqFn : FC -> Nat -> List Ty -> List Ty -> LowerM (Maybe FnInfo)
 ensureNatDecEqFn fc decSid [TSum eqSid] [TClosure noCid] = bindL (lookupClosSig noCid) $ \case
   Just ([eqArgTy], _) => map Just <$> ensureSynthFn ("__idr_nat_deceq[" ++ show decSid ++ "," ++ show eqSid ++ "," ++ show noCid ++ "]")
     "nat_deceq" [(TBig, Borrow), (TBig, Borrow)] (TSum decSid) (\_, _, pIds, b0 =>
       let (isEq, b1) = natCmpZero AluEq (fromMaybe 0 (getAt 0 pIds)) (fromMaybe 0 (getAt 1 pIds)) b0
-          (yesA, b2) = switchArm b1 (\ba => let (r, ba1) = emitConst (CAtom eqSid 0) ba; (y, ba2) = emitCon decSid 0 [r] ba1 in (OpReturn, [y], ArgNone, ba2))
+          (yesA, b2) = switchArm b1 (\ba => let (r, ba1) = emitConst (CAtom eqSid 0) ba; (y, ba2) = emitCon decSid 0 [r] ba1 in (InstReturn, [y], ba2))
           (noA, b3)  = switchArm b2 (\bb => let (lr, _, bl0) = enterSubRegion RgnLambda [(eqArgTy, Owned)] bb
-                                                (_, bb1) = finishSubRegion OpCrash [] (ArgCrash CrashPremiseFalse (fcToLoc fc)) bl0
-                                                (nl, bb2) = emitLambdaStmt noCid lr [] bb1; (n, bb3) = emitCon decSid 1 [nl] bb2 in (OpReturn, [n], ArgNone, bb3))
-      in finishRoot OpSwitch [isEq] (ArgSwitch [(1, yesA)] noA) b3)
+                                                (_, bb1) = finishSubRegion (InstCrash CrashPremiseFalse (fcToLoc fc), [], bl0)
+                                                (nl, bb2) = emitLambdaStmt noCid lr [] bb1; (n, bb3) = emitCon decSid 1 [nl] bb2 in (InstReturn, [n], bb3))
+      in finishRoot (InstSwitch [(1, yesA)] noA, [isEq], b3))
   _ => ok Nothing
 ensureNatDecEqFn _ _ _ _ = ok Nothing
 
@@ -291,9 +291,9 @@ ensureFinBoundFn : FC -> Integer -> LowerM FnInfo
 ensureFinBoundFn fc bound = let loc = fcToLoc fc in
   ensureSynthFn ("__idr_fin_bound[" ++ show bound ++ "@" ++ show loc ++ "]") "fin_bound" [(TBig, Borrow)] TUnit $ \_, _, pIds, b0 =>
     let (bndU, b1) = emitConst (CBig bound) b0; (okB, b2) = natCmpZero AluSLt (fromMaybe 0 (getAt 0 pIds)) bndU b1
-        (okA, b3)  = switchArm b2 (\ba => let (u0, ba1) = emitConst CUnit ba in (OpReturn, [u0], ArgNone, ba1))
-        (badA, b4) = switchArm b3 (\bb => (OpCrash, [], ArgCrash CrashPremiseFalse loc, bb))
-    in finishRoot OpSwitch [okB] (ArgSwitch [(1, okA)] badA) b4
+        (okA, b3)  = switchArm b2 (\ba => let (u0, ba1) = emitConst CUnit ba in (InstReturn, [u0], ba1))
+        (badA, b4) = switchArm b3 (\bb => (InstCrash CrashPremiseFalse loc, [], bb))
+    in finishRoot (InstSwitch [(1, okA)] badA, [okB], b4)
 
 extractFinBound : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe Integer)
 extractFinBound rawTy = case unwindApp !(normaliseHead rawTy) of

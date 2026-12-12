@@ -149,21 +149,6 @@ mapListDceST f xs = do
   forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
   map reverse (readSTRef acc)
 
-remapArgRegionsST : STNatMap s RegionId -> ArgPayload -> ST s ArgPayload
-remapArgRegionsST rm (ArgRegion r)        = map ArgRegion (lookupNatMapOr rm r r)
-remapArgRegionsST rm (ArgJump r)          = map ArgJump (lookupNatMapOr rm r r)
-remapArgRegionsST rm (ArgSwitch arms d)   = do
-  arms' <- mapListDceST (\(k, r) => do r' <- lookupNatMapOr rm r r; pure (k, r')) arms
-  d' <- lookupNatMapOr rm d d; pure (ArgSwitch arms' d')
-remapArgRegionsST rm (ArgWait r c)        = do r' <- lookupNatMapOr rm r r; c' <- lookupNatMapOr rm c c; pure (ArgWait r' c')
-remapArgRegionsST rm (ArgLambda cid r)    = map (ArgLambda cid) (lookupNatMapOr rm r r)
-remapArgRegionsST rm (ArgMemoDelay f r)   = map (ArgMemoDelay f) (lookupNatMapOr rm r r)
-remapArgRegionsST rm (ArgArrayBuild k r)  = map (ArgArrayBuild k) (lookupNatMapOr rm r r)
-remapArgRegionsST rm (ArgRange ax r)      = map (ArgRange ax) (lookupNatMapOr rm r r)
-remapArgRegionsST rm (ArgReduce op r)     = map (ArgReduce op) (lookupNatMapOr rm r r)
-remapArgRegionsST rm (ArgArrayUpdate r)   = map ArgArrayUpdate (lookupNatMapOr rm r r)
-remapArgRegionsST _  other                = pure other
-
 pushIfInTbl : STNatMap s a -> STWorklist s VisitOnce -> Nat -> ST s ()
 pushIfInTbl tbl wl k = do ok <- containsNatMap tbl k; whenST ok (do _ <- pushWorklist wl k; pure ())
 
@@ -225,8 +210,9 @@ dceAndCompactFn tenv fnEff fnWrites fg =
        outN <- newSTVec (length kNodes); outR <- newSTVec (length kRgns)
        forEachST kNodes (\nd => do
          nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; hm <- lookupNatMapOr rMap nd.home nd.home
-         ss <- mapListDceST (\u => lookupNatMapOr nMap u u) nd.src; ag <- remapArgRegionsST rMap nd.arg
-         _ <- pushSTVec outN (MkUOpNode nid nd.op nd.flags nd.ty hm ss ag); pure ())
+         ss <- mapListDceST (\u => lookupNatMapOr nMap u u) nd.src
+         instr <- traverseInstrRegions (\r => lookupNatMapOr rMap r r) nd.instr
+         _ <- pushSTVec outN (MkUOpNode nid nd.flags nd.ty hm ss instr); pure ())
        forEachST kRgns (\rn => do
          rid <- lookupNatMapOr rMap rn.rgnId rn.rgnId
          par <- case rn.parent of Nothing => pure Nothing; Just p => map Just (lookupNatMapOr rMap p p)
@@ -293,7 +279,7 @@ computeLcaST rFuel r seen depth nTbl rTbl (u0 :: rest) = do
 trySinkConST : Nat -> RegionId -> STBitSet s -> STIdTable s Nat -> STNatMap s (List UOpId) ->
                STNatMap s UOpNode -> STNatMap s RegionNode -> UOpId -> ST s Bool
 trySinkConST rFuel r seen depth users nTbl rTbl cid = do
-  Just cnd@(MkUOpNode _ OpCon 0 _ _ _ (ArgCon _ _ 0)) <- lookupNatMap nTbl cid | _ => pure False
+  Just cnd@(MkUOpNode _ 0 _ _ _ (InstCon _ _ 0)) <- lookupNatMap nTbl cid | _ => pure False
   us <- lookupNatMapOr users cid []
   Just lca <- computeLcaST rFuel r seen depth nTbl rTbl us | Nothing => pure False
   ifST (lca == r) (pure False) (do

@@ -36,6 +36,56 @@ isStaticCellFlag fl = (fl .&. nfStaticCell) /= 0
 public export isImmortalVal : UOpNode -> Bool
 isImmortalVal nd = nd.op == OpConst || (nd.op == OpCon && isStaticCellFlag nd.flags)
 
+-- Several keys can reach one region. A default also receives every constructor
+-- whose key is absent, including atoms that have no entry in a reuse-size table.
+armCtorIdST : SumLayoutInfo -> RegionId -> List (Integer, RegionId) -> RegionId -> ST s (Maybe Nat)
+armCtorIdST si cur arms defR =
+  ifST (cur /= defR)
+    (pure $ case filter (\(_, r) => r == cur) arms of
+       [(k, _)] => if k >= 0 then Just (cast k) else Nothing
+       _ => Nothing)
+    (do elsewhere <- newSTTable (length arms)
+        forEachST arms (\(k, r) => whenST (r /= cur && k >= 0) (insertST elsewhere (cast k) ()))
+        soleRemaining elsewhere Nothing si.ctors)
+  where
+    soleRemaining : STTable s () -> Maybe Nat -> List CtorLayout -> ST s (Maybe Nat)
+    soleRemaining _ found [] = pure found
+    soleRemaining elsewhere found (cl :: rest) = do
+      covered <- lookupST elsewhere cl.ctorId
+      case (covered, found) of
+        (Just _, _) => soleRemaining elsewhere found rest
+        (Nothing, Nothing) => soleRemaining elsewhere (Just cl.ctorId) rest
+        (Nothing, Just _) => pure Nothing
+
+||| Constructor facts used both to select a reuse size and to unpack a unique cell.
+public export
+findKnownCtorIdST : SumLayoutInfo -> (UOpId -> ST s (Maybe UOpNode)) -> (RegionId -> ST s (Maybe RegionNode)) ->
+                    Nat -> RegionId -> UOpNode -> ST s (Maybe Nat)
+findKnownCtorIdST si nodeAt regionAt maxSteps start val = case val.instr of
+  InstCon _ cid _ => pure (Just cid)
+  InstReuse _ cid _ => pure (Just cid)
+  _ => case si.ctors of
+    [only] => pure (Just only.ctorId)
+    _ => do
+      curRef <- newSTRef start
+      hitRef <- newSTRef (the (Maybe Nat) Nothing)
+      whileFuelST maxSteps (do
+        cur <- readSTRef curRef
+        Just rn <- regionAt cur | Nothing => pure False
+        let Just pr = rn.parent | Nothing => pure False
+        hit <- atParent pr cur
+        case hit of
+          Just cid => writeSTRef hitRef (Just cid) >> pure False
+          Nothing => writeSTRef curRef pr >> pure True)
+      readSTRef hitRef
+  where
+    atParent : RegionId -> RegionId -> ST s (Maybe Nat)
+    atParent pr cur = do
+      Just parent <- regionAt pr | Nothing => pure Nothing
+      Just (MkUOpNode _ _ _ _ [sc] (InstSwitch arms defR)) <- nodeAt parent.term | _ => pure Nothing
+      Just (MkUOpNode _ _ _ _ [x] InstTag) <- nodeAt sc | _ => pure Nothing
+      ifST (x == val.nodeId) (armCtorIdST si cur arms defR) (pure Nothing)
+
 public export isStrictlyLinearTy : Ty -> Bool
 isStrictlyLinearTy TReuseTok    = True
 isStrictlyLinearTy (THolePtr _) = True
@@ -355,7 +405,7 @@ applyBorrowToFn candBorrow meta = do
         nVec <- newSTVec (length meta.fg.nodes)
         forEachST meta.fg.nodes (\nd => do
           mSl <- lookupST promSlotTbl nd.nodeId
-          _ <- pushSTVec nVec (maybe nd (\sl => { arg := ArgParamSlot sl Borrow } nd) mSl); pure ())
+          _ <- pushSTVec nVec (maybe nd (\sl => { instr := InstParam sl Borrow } nd) mSl); pure ())
         nodes' <- toListSTVec nVec
         pure ({ params := params', nodes := nodes' } meta.fg, cnt)
 

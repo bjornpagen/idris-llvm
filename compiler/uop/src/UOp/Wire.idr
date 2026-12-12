@@ -603,6 +603,54 @@ encodeNode nd =
   ++ encodeList encodeNat nd.src
   ++ encodeArg nd.arg
 
+decodeInstruction : Op -> ArgPayload -> Either String Instruction
+decodeInstruction OpConst (ArgConst x0) = Right (InstConst x0)
+decodeInstruction OpParam (ArgParamSlot x0 x1) = Right (InstParam x0 x1)
+decodeInstruction OpAlu (ArgAlu x0) = Right (InstAlu x0)
+decodeInstruction OpCast (ArgCast x0) = Right (InstCast x0)
+decodeInstruction OpWhere ArgNone = Right InstWhere
+decodeInstruction OpGuard (ArgGuard x0 x1 x2) = Right (InstGuard x0 x1 x2)
+decodeInstruction OpJoin (ArgRegion x0) = Right (InstJoin x0)
+decodeInstruction OpLoop (ArgRegion x0) = Right (InstLoop x0)
+decodeInstruction OpSwitch (ArgSwitch x0 x1) = Right (InstSwitch x0 x1)
+decodeInstruction OpWait (ArgWait x0 x1) = Right (InstWait x0 x1)
+decodeInstruction OpCon (ArgCon x0 x1 x2) = Right (InstCon x0 x1 x2)
+decodeInstruction OpField (ArgField x0 x1 x2) = Right (InstField x0 x1 x2)
+decodeInstruction OpTag ArgNone = Right InstTag
+decodeInstruction OpLambda (ArgLambda x0 x1) = Right (InstLambda x0 x1)
+decodeInstruction OpApply ArgNone = Right InstApply
+decodeInstruction OpMemoDelay (ArgMemoDelay x0 x1) = Right (InstMemoDelay x0 x1)
+decodeInstruction OpMemoForce (ArgMemoForce x0 x1) = Right (InstMemoForce x0 x1)
+decodeInstruction OpArrayBuild (ArgArrayBuild x0 x1) = Right (InstArrayBuild x0 x1)
+decodeInstruction OpArrayIndex ArgNone = Right InstArrayIndex
+decodeInstruction OpArrayView (ArgArrayView x0) = Right (InstArrayView x0)
+decodeInstruction OpRange (ArgRange x0 x1) = Right (InstRange x0 x1)
+decodeInstruction OpReduce (ArgReduce x0 x1) = Right (InstReduce x0 x1)
+decodeInstruction OpBarrier (ArgBarrier x0) = Right (InstBarrier x0)
+decodeInstruction OpAlloc (ArgAlloc x0) = Right (InstAlloc x0)
+decodeInstruction OpLoad (ArgLoad x0) = Right (InstLoad x0)
+decodeInstruction OpStore (ArgStore x0) = Right (InstStore x0)
+decodeInstruction OpExchange (ArgAtomic x0 x1) = Right (InstExchange x0 x1)
+decodeInstruction OpMma (ArgMma x0 x1) = Right (InstMma x0 x1)
+decodeInstruction OpArrayUpdate (ArgArrayUpdate x0) = Right (InstArrayUpdate x0)
+decodeInstruction OpShuffle (ArgShuffle x0) = Right (InstShuffle x0)
+decodeInstruction OpAsyncCopy (ArgAsyncCopy x0) = Right (InstAsyncCopy x0)
+decodeInstruction OpDup ArgNone = Right InstDup
+decodeInstruction OpDrop (ArgDrop x0) = Right (InstDrop x0)
+decodeInstruction OpIsUnique ArgNone = Right InstIsUnique
+decodeInstruction OpReset ArgNone = Right InstReset
+decodeInstruction OpReuse (ArgReuse x0 x1 x2) = Right (InstReuse x0 x1 x2)
+decodeInstruction OpHole (ArgHole x0) = Right (InstHole x0)
+decodeInstruction OpFrameOp (ArgFrame x0 x1) = Right (InstFrameOp x0 x1)
+decodeInstruction OpCall (ArgCall x0 x1) = Right (InstCall x0 x1)
+decodeInstruction OpTailCall (ArgCall x0 x1) = Right (InstTailCall x0 x1)
+decodeInstruction OpExtCall (ArgExtSym x0 x1) = Right (InstExtCall x0 x1)
+decodeInstruction OpReturn ArgNone = Right InstReturn
+decodeInstruction OpJump (ArgJump x0) = Right (InstJump x0)
+decodeInstruction OpCrash (ArgCrash x0 x1) = Right (InstCrash x0 x1)
+decodeInstruction OpUnreachable (ArgUnreachable x0) = Right (InstUnreachable x0)
+decodeInstruction o _ = Left ("mismatched argument for " ++ show o)
+
 public export
 decodeNode : List Bits8 -> Either String (UOpNode, List Bits8)
 decodeNode bs =
@@ -613,7 +661,8 @@ decodeNode bs =
   bindE (decodeNat r4) $ \(hm, r5) =>
   bindE (decodeList decodeNat r5) $ \(srcs, r6) =>
   bindE (decodeArg r6) $ \(a, r7) =>
-  Right (MkUOpNode nid op fl t hm srcs a, r7)
+  bindE (decodeInstruction op a) $ \ins =>
+  Right (MkUOpNode nid fl t hm srcs ins, r7)
 
 public export
 encodeRegion : RegionNode -> List Bits8

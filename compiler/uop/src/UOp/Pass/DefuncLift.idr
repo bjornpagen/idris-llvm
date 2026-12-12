@@ -164,8 +164,8 @@ liftOneLambdaST nextFnIdx origTbl lamsTbl famsTbl rMap nMap stk subRVec subNVec 
               newId <- lookupIdST nMap oldU
               hm'   <- lookupIdST rMap nd.home
               ss'   <- mapListST (lookupIdST nMap) nd.src
-              ag'   <- remapArgRegionsST rMap nd.arg
-              _ <- pushSTVec liftedNodesVec (MkUOpNode newId nd.op nd.flags nd.ty hm' ss' ag'); pure ()))
+              instr <- traverseInstrRegions (lookupIdST rMap) nd.instr
+              _ <- pushSTVec liftedNodesVec (MkUOpNode newId nd.flags nd.ty hm' ss' instr); pure ()))
           lRgns  <- toListSTVec liftedRgnsVec
           lNodes <- toListSTVec liftedNodesVec
           let liftedFn  = MkFnGraph site.liftedName liftedParams liftedRet 0 lNodes lRgns
@@ -174,8 +174,8 @@ liftOneLambdaST nextFnIdx origTbl lamsTbl famsTbl rMap nMap stk subRVec subNVec 
           mLam <- lookupST st.nodeTbl site.lamNodeId
           whenJustST mLam (\lamNd =>
             let rew = if isZeroCap
-                        then { op := OpConst, src := [], arg := ArgConst (CAtom fam.sumId site.ctorId) } lamNd
-                        else { op := OpCon, arg := ArgCon fam.sumId site.ctorId 0 } lamNd
+                        then { instr := InstConst (CAtom fam.sumId site.ctorId), src := [] } lamNd
+                        else { instr := InstCon fam.sumId site.ctorId 0 } lamNd
             in insertST st.nodeTbl site.lamNodeId rew)
           whenST isZeroCap (do setBitST st.zeroCap site.lamNodeId; writeSTRef st.hasZeroCap True)
           forEachST subNodes (setBitST st.rmNodes)
@@ -212,16 +212,16 @@ buildDispatcherST fam lamsTbl = do
   nextR    <- newSTRef (the Nat 1)
   nodesVec <- newSTVec 16
   rgnsVec  <- newSTVec 8
-  let addNode : Op -> Ty -> RegionId -> List UOpId -> ArgPayload -> ST s UOpId
-      addNode o t h ss a = do
+  let addNode : Ty -> RegionId -> List UOpId -> Instruction -> ST s UOpId
+      addNode t h ss instr = do
         nid <- readSTRef nextN; writeSTRef nextN (S nid)
-        _ <- pushSTVec nodesVec (MkUOpNode nid o 0 t h ss a); pure nid
-  closP <- addNode OpParam (TSum fam.sumId) 0 [] (ArgParamSlot 0 Owned)
+        _ <- pushSTVec nodesVec (MkUOpNode nid 0 t h ss instr); pure nid
+  closP <- addNode (TSum fam.sumId) 0 [] (InstParam 0 Owned)
   argPsVec <- newSTVec (length aTys)
   slotRef  <- newSTRef (the Nat 1)
   forEachST aTys (\t => do
     sl <- readSTRef slotRef; writeSTRef slotRef (S sl)
-    p <- addNode OpParam t 0 [] (ArgParamSlot sl Owned); _ <- pushSTVec argPsVec p; pure ())
+    p <- addNode t 0 [] (InstParam sl Owned); _ <- pushSTVec argPsVec p; pure ())
   argPs <- toListSTVec argPsVec
   let rootPs = closP :: argPs
       emitArm : RegionId -> LambdaSite -> ST s (List UOpId, UOpId)
@@ -230,21 +230,21 @@ buildDispatcherST fam lamsTbl = do
         fiRef   <- newSTRef (the Nat 0)
         forEachST site.capTys (\ct => do
           fi <- readSTRef fiRef; writeSTRef fiRef (S fi)
-          fid <- addNode OpField ct rid [closP] (ArgField fam.sumId site.ctorId fi)
+          fid <- addNode ct rid [closP] (InstField fam.sumId site.ctorId fi)
           _ <- pushSTVec fIdsVec fid; pure ())
         fIds <- toListSTVec fIdsVec
-        tcId <- addNode OpTailCall TUnit rid (argPs ++ fIds) (ArgCall site.liftedFnIdx site.liftedName)
+        tcId <- addNode TUnit rid (argPs ++ fIds) (InstTailCall site.liftedFnIdx site.liftedName)
         pure (fIds, tcId)
   case fam.lambdaIndices of
     [] => do
-      crId <- addNode OpCrash TUnit 0 [] (ArgCrash CrashNoClauseMatched (MkLoc "" 0 0))
+      crId <- addNode TUnit 0 [] (InstCrash CrashNoClauseMatched (MkLoc "" 0 0))
       nds <- toListSTVec nodesVec
       pure (MkFnGraph fam.dispatchName fnPars retT 0 nds [MkRegionNode 0 Nothing RgnFnBody rootPs [] crId])
     [onlyIdx] => do
       ms <- lookupST lamsTbl onlyIdx
       case ms of
         Nothing => do
-          crId <- addNode OpCrash TUnit 0 [] (ArgCrash CrashNoClauseMatched (MkLoc "" 0 0))
+          crId <- addNode TUnit 0 [] (InstCrash CrashNoClauseMatched (MkLoc "" 0 0))
           nds <- toListSTVec nodesVec
           pure (MkFnGraph fam.dispatchName fnPars retT 0 nds [MkRegionNode 0 Nothing RgnFnBody rootPs [] crId])
         Just site => do
@@ -252,7 +252,7 @@ buildDispatcherST fam lamsTbl = do
           nds <- toListSTVec nodesVec
           pure (MkFnGraph fam.dispatchName fnPars retT 0 nds [MkRegionNode 0 Nothing RgnFnBody rootPs stmts termId])
     idxs@(_ :: _ :: _) => do
-      tagId <- addNode OpTag (TInt W32 Unsigned) 0 [closP] ArgNone
+      tagId <- addNode (TInt W32 Unsigned) 0 [closP] InstTag
       armsVec <- newSTVec (length idxs)
       forEachST idxs (\idx => do
         ms <- lookupST lamsTbl idx
@@ -262,9 +262,9 @@ buildDispatcherST fam lamsTbl = do
           _ <- pushSTVec rgnsVec (MkRegionNode armId (Just 0) RgnSwitchArm [] stmts termId)
           _ <- pushSTVec armsVec (cast site.ctorId, armId); pure ()))
       defId <- readSTRef nextR; writeSTRef nextR (S defId)
-      unrId <- addNode OpUnreachable TUnit defId [] (ArgUnreachable True)
+      unrId <- addNode TUnit defId [] (InstUnreachable True)
       _ <- pushSTVec rgnsVec (MkRegionNode defId (Just 0) RgnSwitchArm [] [] unrId)
       arms <- toListSTVec armsVec
-      swId <- addNode OpSwitch TUnit 0 [tagId] (ArgSwitch arms defId)
+      swId <- addNode TUnit 0 [tagId] (InstSwitch arms defId)
       nds <- toListSTVec nodesVec; rgs <- toListSTVec rgnsVec
       pure (MkFnGraph fam.dispatchName fnPars retT 0 nds (MkRegionNode 0 Nothing RgnFnBody rootPs [tagId] swId :: rgs))

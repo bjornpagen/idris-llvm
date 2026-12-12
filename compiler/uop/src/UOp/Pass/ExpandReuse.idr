@@ -88,7 +88,7 @@ allocNodeIdsST ns mp st = forEachST ns (\nd => do nid <- readSTRef st.nextNode; 
 cloneFlatSliceST : RegionId -> List UOpNode -> List (UOpId, UOpId) -> EditST s -> ST s (STNatMap s UOpId)
 cloneFlatSliceST dstR nodes initPairs st = do
   nCap <- readSTRef st.nextNode; nMap <- fromListNatMap nCap initPairs; allocNodeIdsST nodes nMap st
-  forEachST nodes (\nd => do nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; ss <- remapIdsST nMap nd.src; putNodeST st (MkUOpNode nid nd.op nd.flags nd.ty dstR ss nd.arg))
+  forEachST nodes (\nd => do nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; ss <- remapIdsST nMap nd.src; putNodeST st (MkUOpNode nid nd.flags nd.ty dstR ss nd.instr))
   pure nMap
 
 -- 2. Mode 1 (Same-Region) & Mode 2 (Cross-Region Switch Subtree) Expansion
@@ -172,7 +172,7 @@ setupHotColdST : LayoutTable -> RegionId -> UOpId -> KnownTag -> List UOpId -> L
 setupHotColdST layouts curR xId kt pre absGrps absIds hotR coldR st = do
   nCap <- readSTRef st.nextNode; absBits <- newSTBitSet nCap; forEachST absIds (setBitST absBits)
   preKeep <- filterNotBitST absBits pre; preAnc <- anchorCellFieldsST st curR xId kt preKeep
-  existingF <- anchoredFieldsOfCellST st.nodeMap xId kt preAnc; uniqNd <- freshNodeST st OpIsUnique 0 TBool curR [xId] ArgNone
+  existingF <- anchoredFieldsOfCellST st.nodeMap xId kt preAnc; uniqNd <- freshNodeST st 0 TBool curR [xId] InstIsUnique
   (tokHot, hotPfx, _, savedHot) <- emitHotUnpackPrefixST layouts xId kt absGrps existingF hotR st
   coldPfx <- emitColdUnsharePrefixST xId absGrps coldR st; pure (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx)
 
@@ -185,15 +185,15 @@ applySameRegionST layouts rn resetId reuseId xId kt pre midIds postIds absGrps a
   uMask <- computeUnchangedMaskST st.nodeMap xId kt rSid rCid rFields
   let reuseFl = nfReuseKnownNonNull .|. (if rSid == kt.sumId && rCid == kt.ctorId then nfReuseSameCtor else 0)
   joinR <- freshRgnIdST st; hotR <- freshRgnIdST st; coldR <- freshRgnIdST st
-  joinNd <- freshNodeST st OpJoin 0 TUnit curR [] (ArgRegion joinR); resParam <- freshNodeST st OpParam 0 (TSum rSid) joinR [] (ArgParamSlot 0 Owned)
+  joinNd <- freshNodeST st 0 TUnit curR [] (InstJoin joinR); resParam <- freshNodeST st 0 (TSum rSid) joinR [] (InstParam 0 Owned)
   (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps absIds hotR coldR st
   nMapH <- cloneFlatSliceST hotR (midPures ++ midNodes) [(resetId, tokHot)] st; hFields <- remapIdsST nMapH rFields; hMids <- remapIdsST nMapH midIds
-  resHot <- freshNodeST st OpReuse reuseFl (TSum rSid) hotR (tokHot :: hFields) (ArgReuse rSid rCid uMask); jmpH <- freshNodeST st OpJump 0 TUnit hotR [resHot] (ArgJump joinR)
+  resHot <- freshNodeST st reuseFl (TSum rSid) hotR (tokHot :: hFields) (InstReuse rSid rCid uMask); jmpH <- freshNodeST st 0 TUnit hotR [resHot] (InstJump joinR)
   putRgnST st (MkRegionNode hotR (Just curR) RgnSwitchArm [] (hotPfx ++ hMids ++ [resHot]) jmpH)
   nMapC <- cloneFlatSliceST coldR (midPures ++ midNodes) [] st; cFields <- remapIdsST nMapC rFields; cMids <- remapIdsST nMapC midIds
-  resCold <- freshNodeST st OpCon 0 (TSum rSid) coldR cFields (ArgCon rSid rCid 0); jmpC <- freshNodeST st OpJump 0 TUnit coldR [resCold] (ArgJump joinR)
+  resCold <- freshNodeST st 0 (TSum rSid) coldR cFields (InstCon rSid rCid 0); jmpC <- freshNodeST st 0 TUnit coldR [resCold] (InstJump joinR)
   putRgnST st (MkRegionNode coldR (Just curR) RgnSwitchArm [] (coldPfx ++ cMids ++ [resCold]) jmpC)
-  swId <- freshNodeST st OpSwitch 0 TUnit curR [uniqNd] (ArgSwitch [(1, hotR)] coldR)
+  swId <- freshNodeST st 0 TUnit curR [uniqNd] (InstSwitch [(1, hotR)] coldR)
   moveTailToJoinST curR joinR [resParam] postIds rn.term [(reuseId, resParam)] st
   putRgnST st ({ stmts := preAnc ++ [joinNd, uniqNd], term := swId } rn)
   delNodesST st (resetId :: reuseId :: absIds ++ midIds ++ map (.nodeId) midPures)
@@ -209,19 +209,20 @@ cloneSubtreeArmST isHot resetId xId kt curR armR midPures midIds termNd descRgns
   nMap <- fromListNatMap nCap (if isHot then [(resetId, tokHot)] else []); allocNodeIdsST keptNodes nMap st
   skRef <- newSTRef (the Nat 0); cnRef <- newSTRef (the Nat 0)
   forEachST keptNodes (\nd => do
-    nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; hm <- lookupNatMapOr rMap nd.home nd.home; arg1 <- remapArgRgnsST rMap nd.arg
-    case (nd.op, nd.arg, nd.src) of
-      (OpReuse, ArgReuse rSid rCid _, t :: fs) => ifST (t /= resetId)
-        (do ss <- remapIdsST nMap nd.src; putNodeST st (MkUOpNode nid nd.op nd.flags nd.ty hm ss arg1))
+    nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; hm <- lookupNatMapOr rMap nd.home nd.home
+    let copyNode = do ss <- remapIdsST nMap nd.src
+                      instr <- traverseInstrRegions (\r => lookupNatMapOr rMap r r) nd.instr
+                      putNodeST st (MkUOpNode nid nd.flags nd.ty hm ss instr)
+    case (nd.instr, nd.src) of
+      (InstReuse rSid rCid _, t :: fs) => ifST (t /= resetId) copyNode
         (ifST isHot
           (do uMask <- computeUnchangedMaskST st.nodeMap xId kt rSid rCid fs; fs' <- remapIdsST nMap fs
               let flH = nfReuseKnownNonNull .|. (if rSid == kt.sumId && rCid == kt.ctorId then nfReuseSameCtor else 0)
-              putNodeST st (MkUOpNode nid OpReuse flH nd.ty hm (tokHot :: fs') (ArgReuse rSid rCid uMask)); modifySTRef skRef (+ popcount64 uMask))
-          (do fs' <- remapIdsST nMap fs; putNodeST st (MkUOpNode nid OpCon 0 nd.ty hm fs' (ArgCon rSid rCid 0)); modifySTRef cnRef S))
-      (OpDrop, ArgDrop DropMaybeToken, [t]) => ifST (isHot && t == resetId)
-        (putNodeST st (MkUOpNode nid OpDrop 0 nd.ty hm [tokHot] (ArgDrop DropToken)))
-        (do ss <- remapIdsST nMap nd.src; putNodeST st (MkUOpNode nid nd.op nd.flags nd.ty hm ss arg1))
-      _ => do ss <- remapIdsST nMap nd.src; putNodeST st (MkUOpNode nid nd.op nd.flags nd.ty hm ss arg1))
+              putNodeST st (MkUOpNode nid flH nd.ty hm (tokHot :: fs') (InstReuse rSid rCid uMask)); modifySTRef skRef (+ popcount64 uMask))
+          (do fs' <- remapIdsST nMap fs; putNodeST st (MkUOpNode nid 0 nd.ty hm fs' (InstCon rSid rCid 0)); modifySTRef cnRef S))
+      (InstDrop DropMaybeToken, [t]) => ifST (isHot && t == resetId)
+        (putNodeST st (MkUOpNode nid 0 nd.ty hm [tokHot] (InstDrop DropToken))) copyNode
+      _ => copyNode)
   mids' <- remapIdsST nMap midIds; tm' <- lookupNatMapOr nMap termNd.nodeId termNd.nodeId
   putRgnST st (MkRegionNode armR (Just curR) RgnSwitchArm [] (pfxStmts ++ mids') tm')
   forEachST descRgns (\r => do
@@ -241,7 +242,7 @@ applyCrossSubtreeST layouts rn resetId xId kt pre midIds absGrps absIds midPures
     (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps absIds hotR coldR st
     (skips, _) <- cloneSubtreeArmST True resetId xId kt curR hotR midPures midIds termNd descRgns descNodes tokHot hotPfx st
     (_, coldCons) <- cloneSubtreeArmST False resetId xId kt curR coldR midPures midIds termNd descRgns descNodes tokHot coldPfx st
-    swId <- freshNodeST st OpSwitch 0 TUnit curR [uniqNd] (ArgSwitch [(1, hotR)] coldR)
+    swId <- freshNodeST st 0 TUnit curR [uniqNd] (InstSwitch [(1, hotR)] coldR)
     putRgnST st ({ stmts := preAnc ++ [uniqNd], term := swId } rn)
     delNodesST st (resetId :: termNd.nodeId :: absIds ++ midIds ++ map (.nodeId) midPures ++ map (.nodeId) descNodes)
     delRgnsST st (map (.rgnId) descRgns); pure (MkExpandReuseStats 1 0 1 coldCons savedHot skips coldCons)) mTerm

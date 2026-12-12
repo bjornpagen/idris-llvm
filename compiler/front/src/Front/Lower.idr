@@ -72,22 +72,6 @@ isPrimScalarTy (TInt _ _) = True; isPrimScalarTy TF64 = True; isPrimScalarTy TCh
 isPrimScalarTy TStr = True;       isPrimScalarTy TBig = True; isPrimScalarTy TBool = True
 isPrimScalarTy _ = False
 
-rewritePremiseFns : Maybe FC -> Bool -> Bool -> List FnGraph -> List FnGraph
-rewritePremiseFns Nothing _ _ fns = fns
-rewritePremiseFns (Just pFc) isRw finClosed fns = map (patchFn (fcToLoc pFc)) fns
-  where
-    patchNode : Bool -> Loc -> UOpNode -> UOpNode
-    patchNode isArr pLoc nd = case (nd.op, nd.arg) of
-      (OpCrash, ArgCrash CrashPremiseFalse _) => { arg := ArgCrash CrashPremiseFalse pLoc } nd
-      (OpGuard, ArgGuard GuardInBounds CrashIndexOutOfBounds _) =>
-        if isArr && (isRw || finClosed)
-          then { arg := ArgGuard GuardInBounds (if isRw then CrashPremiseFalse else CrashIndexOutOfBounds) pLoc } nd
-          else nd
-      _ => nd
-
-    patchFn : Loc -> FnGraph -> FnGraph
-    patchFn pLoc fg = { nodes $= map (patchNode (isInfixOf "Array_" fg.fnName) pLoc) } fg
-
 record FnScopeSave where
   constructor MkFnScopeSave
   sInUser : Bool
@@ -103,7 +87,7 @@ record FnLookupRes where
   lCallFc : Maybe FC
   lKey    : String
   lHit    : Maybe FnInfo
-  lStack  : List (Name, List (Nat, String))
+  lStack  : SpecStack
 
 mutual
   cbs : LowerCallbacks
@@ -177,9 +161,9 @@ mutual
                            } st2)
                   case res of
                     Left err => failE err
-                    Right (termOp, termSrcs, termArg, bFin) => do
+                    Right term => do
                       st3 <- get LSt
-                      put LSt ({ fnGraphs $= insert (cast info.fnIdx) (finishRoot termOp termSrcs termArg bFin) } st3)
+                      put LSt ({ fnGraphs $= insert (cast info.fnIdx) (finishRoot term) } st3)
                       ok info
           ForeignDef _ _ => failE (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
                               "foreign C/Scheme declarations are not supported; use pure Idris or supported runtime primitives")
@@ -215,8 +199,8 @@ mutual
     put LSt ({ polySites $= insert key ({ paDoneCnt := length mems } site) } st0)
     bindL (buildArms polyUid rtUids mems b1) $ \(arms, b2) => do
       let (_, _, bd0) = enterSubRegion RgnSwitchArm [] b2
-          (defArm, b3) = finishSubRegion OpCrash [] (ArgCrash CrashPremiseFalse (fcToLoc site.paFc)) bd0
-          fg = finishRoot OpSwitch [tagUid] (ArgSwitch arms defArm) b3
+          (defArm, b3) = finishSubRegion (InstCrash CrashPremiseFalse (fcToLoc site.paFc), [], bd0)
+          fg = finishRoot (InstSwitch arms defArm, [tagUid], b3)
       st1 <- get LSt
       put LSt ({ fnGraphs $= insert (cast site.paFnIdx) fg } st1)
       ok ()
@@ -237,8 +221,8 @@ mutual
         peelCapLams LNil m.pmCapTm capVals [] $ \capEnv, bodyTm, _ =>
           feedPolyArgs m.pmFc capEnv bodyTm site.paArgSpecs rtUids [] $ \armEnv, armBody, argTms =>
             bindL (lowerTail cbs m.pmFc False armEnv (foldl (\f, a => App m.pmFc f a) armBody argTms)
-                             (TargetReturn site.paRetTy) ba1) $ \(op, srcs, arg, ba2) =>
-              let (armR, ba3) = finishSubRegion op srcs arg ba2 in
+                             (TargetReturn site.paRetTy) ba1) $ \term =>
+              let (armR, ba3) = finishSubRegion term in
               bindL (buildArms pUid rtUids ms ba3) $ \(rest, bFin) => ok ((cast m.pmCtorId, armR) :: rest, bFin)
 
   lowerPendingPolySites : LowerM ()
@@ -261,13 +245,13 @@ buildEntryWrapper mainInfo =
         _  => let (u, ba) = emitConst CUnit b0 in (replicate (length mainInfo.paramTys) u, ba)
       (mUid, b1) = emitCall mainInfo.fnIdx mainInfo.mangledName mainInfo.retTy callArgs b0a
   in case mainInfo.retTy of
-    TUnit => ok (finishRoot OpReturn [mUid] ArgNone b1)
+    TUnit => ok (finishRoot (InstReturn, [mUid], b1))
     TClosure cid =>
       bindL (lookupClosSig cid) $ \mSig =>
         let (wUid, b2) = emitConst CUnit b1
             (_, b3)    = emitApplyStmt mUid [wUid] (maybe TUnit snd mSig) b2
-        in ok (finishRoot OpReturn [wUid] ArgNone b3)
-    _ => let (uUnit, b2) = emitConst CUnit b1 in ok (finishRoot OpReturn [uUnit] ArgNone b2)
+        in ok (finishRoot (InstReturn, [wUid], b3))
+    _ => let (uUnit, b2) = emitConst CUnit b1 in ok (finishRoot (InstReturn, [uUnit], b2))
 
 verifyAllFns : TypeEnv -> List FnSig -> List FnGraph -> Either FrontErr ()
 verifyAllFns tenv sigs allFns =
@@ -286,8 +270,8 @@ checkMutableCycles fc sumInfos fns =
     collectFn : IntMap (List Ty) -> FnGraph -> IntMap (List Ty)
     collectFn acc fg =
       let tyMap = foldl (\m, n => insert (cast n.nodeId) n.ty m) empty fg.nodes in
-      foldl (\m, nd => case (nd.op, nd.arg) of
-        (OpLambda, ArgLambda cid _) =>
+      foldl (\m, nd => case nd.instr of
+        InstLambda cid _ =>
           let ctys = mapMaybe (\u => lookup (cast u) tyMap) nd.src
           in insert (cast cid) (ctys ++ fromMaybe [] (lookup (cast cid) m)) m
         _ => m) acc fg.nodes
@@ -345,7 +329,7 @@ lowerModule mainMod doVerify doTrace = do
     Just (mainName, mainDef) => do
       Right () <- auditBeforeLower mainMod mainName mainDef | Left err => failE err
       let buildMods = mapMaybe (\l => case l.foundIn of InBuild => Just l.ident; _ => Nothing) defs.allImported
-          st0 = MkLowerState buf 0 empty empty 0 empty empty 0 empty empty [] (mainMod :: buildMods) True False Nothing empty empty Nothing False Nothing False False doTrace Nothing 0 empty empty empty
+          st0 = MkLowerState buf 0 empty empty 0 empty empty 0 empty empty [] (mainMod :: buildMods) True False Nothing empty empty Nothing False doTrace Nothing 0 empty empty empty
       ls <- newRef LSt st0
       bindL (ensureFnMode True mainDef.location mainName []) $ \mainInfo =>
         bindL lowerPendingPolySites $ \() => do
@@ -356,7 +340,7 @@ lowerModule mainMod doVerify doTrace = do
         bindL (buildEntryWrapper mainInfo) $ \entryFn => do
           stFin <- get LSt
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
-              allFns  = rewritePremiseFns stFin.premiseFc stFin.premiseIsRw stFin.premiseFinClosed (values stFin.fnGraphs ++ [entryFn])
+              allFns  = values stFin.fnGraphs ++ [entryFn]
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles mainDef.location stFin.sumInfos allFns of
             Left err => failE err

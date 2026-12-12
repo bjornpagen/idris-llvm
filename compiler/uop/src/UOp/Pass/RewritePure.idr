@@ -93,8 +93,8 @@ Ord CseKey where
   compare a b = compare (cseKeyTag a) (cseKeyTag b)
 
 public export
-cseKeyOf : Op -> List UOpId -> ArgPayload -> CseKey
-cseKeyOf OpConst _ (ArgConst cv) =
+cseKeyOf : Instruction -> List UOpId -> CseKey
+cseKeyOf (InstConst cv) _ =
   case cv of
     CStr s        => CKConstStr s
     CUnit         => CKConstInt 0 0
@@ -106,16 +106,7 @@ cseKeyOf OpConst _ (ArgConst cv) =
     CAtom sid cid => CKConstAtom sid cid
     CEmptyBuilder => CKConstInt 13 0
     CNullToken    => CKConstInt 14 0
-cseKeyOf o ss _ = CKOp (opCode o) ss
-
-public export
-record CseEntry where
-  constructor MkCseEntry
-  op  : Op
-  ty  : Ty
-  src : List UOpId
-  arg : ArgPayload
-  id  : UOpId
+cseKeyOf instr ss = CKOp (opCode (instructionOp instr)) ss
 
 public export
 record ConInfo where
@@ -133,8 +124,8 @@ record ScopeLayer where
   constructor MkScopeLayer
   rgnId    : RegionId
   isolated : Bool
-  pureCse  : OptMap CseKey (List CseEntry)
-  heapCse  : OptMap CseKey (List CseEntry)
+  pureCse  : OptMap CseKey (List UOpNode)
+  heapCse  : OptMap CseKey (List UOpNode)
   cons     : OptMap UOpId ConInfo
 
 public export
@@ -145,7 +136,7 @@ public export
 pushScopeLayer : RegionId -> Bool -> ScopeStack -> ScopeStack
 pushScopeLayer rid iso sc = MkScopeLayer rid iso EmptyMap EmptyMap EmptyMap :: sc
 
-insertBucket : CseKey -> CseEntry -> OptMap CseKey (List CseEntry) -> OptMap CseKey (List CseEntry)
+insertBucket : CseKey -> UOpNode -> OptMap CseKey (List UOpNode) -> OptMap CseKey (List UOpNode)
 insertBucket k e m =
   let prev = case lookupOptMap k m of
                Just es => es
@@ -153,15 +144,15 @@ insertBucket k e m =
   in insertOptMap k (e :: prev) m
 
 public export
-insertCseLayer : CseEntry -> ScopeLayer -> ScopeLayer
+insertCseLayer : UOpNode -> ScopeLayer -> ScopeLayer
 insertCseLayer e l =
-  let k = cseKeyOf e.op e.src e.arg
+  let k = cseKeyOf e.instr e.src
   in if isHeapReadOp e.op
        then { heapCse := insertBucket k e l.heapCse } l
        else { pureCse := insertBucket k e l.pureCse } l
 
 public export
-insertCseTop : CseEntry -> ScopeStack -> ScopeStack
+insertCseTop : UOpNode -> ScopeStack -> ScopeStack
 insertCseTop _ [] = []
 insertCseTop e (l :: ls) = insertCseLayer e l :: ls
 
@@ -179,30 +170,28 @@ barrierHeapReads (l :: ls) =
   MkScopeLayer l.rgnId l.isolated l.pureCse EmptyMap EmptyMap :: barrierHeapReads ls
 
 public export
-lookupCseList : List CseEntry -> Op -> Ty -> List UOpId -> ArgPayload -> Maybe UOpId
-lookupCseList [] _ _ _ _ = Nothing
-lookupCseList (e :: es) o t ss a =
-  if e.op == o
-    then if e.ty == t && e.src == ss && e.arg == a
-           then Just e.id
-           else lookupCseList es o t ss a
-    else lookupCseList es o t ss a
+lookupCseList : List UOpNode -> UOpNode -> Maybe UOpId
+lookupCseList [] _ = Nothing
+lookupCseList (e :: es) nd =
+  if e.ty == nd.ty && e.src == nd.src && e.instr == nd.instr
+    then Just e.nodeId
+    else lookupCseList es nd
 
 public export
-lookupCseLayer : ScopeLayer -> Op -> Ty -> List UOpId -> ArgPayload -> Maybe UOpId
-lookupCseLayer l o t ss a =
-  let mp = if isHeapReadOp o then l.heapCse else l.pureCse
-  in case lookupOptMap (cseKeyOf o ss a) mp of
+lookupCseLayer : ScopeLayer -> UOpNode -> Maybe UOpId
+lookupCseLayer l nd =
+  let mp = if isHeapReadOp nd.op then l.heapCse else l.pureCse
+  in case lookupOptMap (cseKeyOf nd.instr nd.src) mp of
        Nothing => Nothing
-       Just es => lookupCseList es o t ss a
+       Just es => lookupCseList es nd
 
 public export
-lookupCse : ScopeStack -> Op -> Ty -> List UOpId -> ArgPayload -> Maybe UOpId
-lookupCse [] _ _ _ _ = Nothing
-lookupCse (l :: ls) o t ss a =
-  case lookupCseLayer l o t ss a of
+lookupCse : ScopeStack -> UOpNode -> Maybe UOpId
+lookupCse [] _ = Nothing
+lookupCse (l :: ls) nd =
+  case lookupCseLayer l nd of
     Just hit => Just hit
-    Nothing  => if l.isolated then Nothing else lookupCse ls o t ss a
+    Nothing  => if l.isolated then Nothing else lookupCse ls nd
 
 public export
 lookupCon : ScopeStack -> UOpId -> Maybe ConInfo
@@ -217,15 +206,14 @@ lookupCon (l :: ls) u =
 ||| Universal theorem: after a memory barrier, NO heap-reading CSE entry
 ||| (`OpField`, `OpTag`, `OpArrayIndex`) can EVER be returned from any scope layer.
 public export
-barrierEvictsHeapCse : (sc : ScopeStack) -> (o : Op) -> isHeapReadOp o = True ->
-                       (t : Ty) -> (ss : List UOpId) -> (a : ArgPayload) ->
-                       lookupCse (barrierHeapReads sc) o t ss a = Nothing
-barrierEvictsHeapCse [] _ _ _ _ _ = Refl
-barrierEvictsHeapCse (MkScopeLayer rid iso pureM _ _ :: ls) o ho t ss a =
+barrierEvictsHeapCse : (sc : ScopeStack) -> (nd : UOpNode) -> isHeapReadOp nd.op = True ->
+                       lookupCse (barrierHeapReads sc) nd = Nothing
+barrierEvictsHeapCse [] _ _ = Refl
+barrierEvictsHeapCse (MkScopeLayer rid iso pureM _ _ :: ls) nd ho =
   rewrite ho in
   case iso of
     True  => Refl
-    False => barrierEvictsHeapCse ls o ho t ss a
+    False => barrierEvictsHeapCse ls nd ho
 
 ||| Universal theorem: after a memory barrier, NO stale `ConInfo` cell record
 ||| remains visible in any scope layer.
@@ -357,7 +345,7 @@ data SimplifyOutcome
   = SimpNone
   | SimpAlias UOpId
   | SimpConst Ty ConstVal
-  | SimpRewriteNode Op (List UOpId) ArgPayload
+  | SimpRewriteNode Instruction (List UOpId)
 
 countInitBefore : Bits64 -> Nat -> Nat -> Nat
 countInitBefore _ _ Z = 0
@@ -448,7 +436,7 @@ trySimplifyPureWith getNd resolve sc nd =
           if t == f then SimpAlias t
           else case (getC t, getC f) of
             (Just (CBool True),  Just (CBool False)) => SimpAlias c
-            (Just (CBool False), Just (CBool True))  => SimpRewriteNode OpAlu [c] (ArgAlu AluNot)
+            (Just (CBool False), Just (CBool True))  => SimpRewriteNode (InstAlu AluNot) [c]
             _ =>
               let tryMinMax : SimplifyOutcome
                   tryMinMax =
@@ -461,8 +449,8 @@ trySimplifyPureWith getNd resolve sc nd =
                                 x = resolve xRaw
                                 y = resolve yRaw
                             in if sCmp || uCmp then
-                                 if x == t && y == f then SimpRewriteNode OpAlu [x, y] (ArgAlu AluMin)
-                                 else if x == f && y == t then SimpRewriteNode OpAlu [x, y] (ArgAlu AluMax)
+                                 if x == t && y == f then SimpRewriteNode (InstAlu AluMin) [x, y]
+                                 else if x == f && y == t then SimpRewriteNode (InstAlu AluMax) [x, y]
                                  else SimpNone
                                else SimpNone
                           _ => SimpNone
@@ -470,7 +458,7 @@ trySimplifyPureWith getNd resolve sc nd =
               in case tryMinMax of
                    SimpNone =>
                      case isUnaryAlu c AluNot of
-                       Just cInner => SimpRewriteNode OpWhere [cInner, f, t] ArgNone
+                       Just cInner => SimpRewriteNode InstWhere [cInner, f, t]
                        Nothing     => SimpNone
                    hit => hit
     (OpField, ArgField sid cid fidx, [cell]) =>
@@ -522,8 +510,8 @@ trySimplifyPureWith getNd resolve sc nd =
               case getNd s0 of
                 Just inner =>
                   case (inner.op, inner.arg, inner.src) of
-                    (OpAlu, ArgAlu AluEq, [a, b]) => SimpRewriteNode OpAlu [resolve a, resolve b] (ArgAlu AluNe)
-                    (OpAlu, ArgAlu AluNe, [a, b]) => SimpRewriteNode OpAlu [resolve a, resolve b] (ArgAlu AluEq)
+                    (OpAlu, ArgAlu AluEq, [a, b]) => SimpRewriteNode (InstAlu AluNe) [resolve a, resolve b]
+                    (OpAlu, ArgAlu AluNe, [a, b]) => SimpRewriteNode (InstAlu AluEq) [resolve a, resolve b]
                     _ => SimpNone
                 Nothing => SimpNone
             else SimpNone

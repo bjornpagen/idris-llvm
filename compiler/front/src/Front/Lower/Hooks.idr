@@ -12,7 +12,6 @@ import Data.List
 import Data.Maybe
 import Front.Builder
 import Front.Diag
-import Front.Lower.Audit
 import Front.Lower.Env
 import public Front.Lower.Hooks.Util
 import Front.Lower.Hooks.Buffer
@@ -138,15 +137,15 @@ lowerExternalHook cb fc HookExitWith fullN args lenv expTy b0 =
               ecP = fromMaybe ecU (getAt 1 pIds); (tagU, b3) = emitTag ecP b2
               (_, _, ba0)  = enterSubRegion RgnSwitchArm [] b3
               (z8, ba1)    = emitConst (CBits W8 Unsigned 0) ba0; (_, ba2) = emitCoreExt symExit [z8] ba1
-              (arm0, b4)   = finishSubRegion OpUnreachable [] (ArgUnreachable True) ba2
+              (arm0, b4)   = finishSubRegion (InstUnreachable True, [], ba2)
               (_, _, bb0)  = enterSubRegion RgnSwitchArm [] b4
               (codeU, bb1) = emitField ecSid 1 0 i64Ty ecP bb0
               (okC, bb2)   = emitGuard GuardFitsByte CrashExitStatusOutOfRange loc i64Ty [codeU] bb1
               (u8, bb3)    = emitCast CastTrunc (TInt W8 Unsigned) okC bb2; (_, bb4) = emitCoreExt symExit [u8] bb3
-              (arm1, b5)   = finishSubRegion OpUnreachable [] (ArgUnreachable True) bb4
+              (arm1, b5)   = finishSubRegion (InstUnreachable True, [], bb4)
               (_, _, bd0)  = enterSubRegion RgnSwitchArm [] b5
-              (defR, b6)   = finishSubRegion OpCrash [] (ArgCrash CrashNoClauseMatched loc) bd0
-              (_, b7)      = finishSubRegion OpSwitch [tagU] (ArgSwitch [(0, arm0), (1, arm1)] defR) b6
+              (defR, b6)   = finishSubRegion (InstCrash CrashNoClauseMatched loc, [], bd0)
+              (_, b7)      = finishSubRegion (InstSwitch [(0, arm0), (1, arm1)] defR, [tagU], b6)
           in ok (emitLambdaStmt cid lamR [ecU] b7)
     (_ :: _, _) => failE (refuse RefPrimitive fc "System.exitWith requires an IO result type" "call exitWith in IO")
     ([], _)     => failE (refuse RefPrimitive fc "System.exitWith expects ExitCode" "pass an ExitCode")
@@ -171,7 +170,7 @@ lowerExternalHook cb fc HookNewArray _ (tyTm :: lenTm :: defTm :: rest) lenv exp
           (arr, ba) = emitAllocStmt AllocIOArray l (TIOArray elTy) b
           (rb, rps, bb) = enterSubRegion RgnRangeBody [(i64Ty, Owned)] ba
           (_, bc) = emitStoreStmt StoreRaw [arr, fromMaybe l (getAt 0 rps), d] bb
-          (u, bd) = emitConst CUnit bc; (_, be) = finishSubRegion OpReturn [u] ArgNone bd
+          (u, bd) = emitConst CUnit bc; (_, be) = finishSubRegion (InstReturn, [u], bd)
       in (arr, snd (emitRangeStmt AxisLoop l rb be))) b0
 lowerExternalHook cb fc HookArrayGet _ (tyTm :: arrTm :: idxTm :: rest) lenv expTy b0 = do
   st <- get LSt; let loc = crashLoc st fc
@@ -231,8 +230,8 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 = case fh of
              bindL (cb.cbLowerExpr fc lenv fTm TBig b1) $ \(fU, b2) => ok (emitCoreExt symBigAdd [mU, fU] b2)
            _ => failE (refuse RefPrimitive fc "Data.Fin.shift expects Nat and Fin" "check arguments")
   FinFromNat => if length args < 3 then etaHook cb fc fullN 3 args lenv expTy b0
-    else do defs <- get Ctxt
-            whenJust !(lookupCtxtExact fullN defs.gamma) $ \gd => ignore $ checkUntrustedPremise fullN fc gd (take 3 args) lenv
-            case args of (xTm :: _) => cb.cbLowerExpr fc lenv xTm TBig b0; [] => failE (refuse RefPrimitive fc (show fullN ++ " missing Nat argument") "check arguments")
+    else case args of
+      (xTm :: _) => cb.cbLowerExpr fc lenv xTm TBig b0
+      [] => failE (refuse RefPrimitive fc (show fullN ++ " missing Nat argument") "check arguments")
 lowerExternalHook _ fc _ fullN _ _ _ _ =
   failE (refuse RefPrimitive fc (show fullN ++ " received unexpected arity") "check primitive arguments")

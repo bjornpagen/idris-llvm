@@ -170,8 +170,8 @@ constI64Of fg u =
 
 emitUnitReturn : RegionId -> FnGraph -> (UOpId, FnGraph)
 emitUnitReturn r fg =
-  let (uc, fg1) = appendFreshNode OpConst 0 TUnit r [] (ArgConst CUnit) fg
-  in appendFreshNode OpReturn 0 TUnit r [uc] ArgNone fg1
+  let (uc, fg1) = appendFreshNode 0 TUnit r [] (InstConst CUnit) fg
+  in appendFreshNode 0 TUnit r [uc] InstReturn fg1
 
 substId : List (UOpId, UOpId) -> UOpId -> UOpId
 substId [] u = u
@@ -217,8 +217,8 @@ tileRangeNode rngId factor innerAx fg0 =
   else case lookupNode rngId fg0.nodes of
     Nothing => fg0
     Just rngNd =>
-      case (rngNd.op, rngNd.arg, rngNd.src) of
-        (OpRange, ArgRange oldAx bodyR, [extId]) =>
+      case (rngNd.instr, rngNd.src) of
+        (InstRange oldAx bodyR, [extId]) =>
           case (constI64Of fg0 extId, lookupRegion bodyR fg0.regions) of
             (Just eVal, Just bodyRn) =>
               if eVal <= cast factor then fg0
@@ -228,23 +228,23 @@ tileRangeNode rngId factor innerAx fg0 =
                       outerExt = natCeilDiv eNat factor
                       divides  = natMod eNat factor == 0
                       homeR    = rngNd.home
-                      (outerExtId, fg1) = appendFreshNode OpConst 0 i64Ty homeR []
-                                            (ArgConst (CBits W64 Signed (cast outerExt))) fg0
+                      (outerExtId, fg1) = appendFreshNode 0 i64Ty homeR []
+                                            (InstConst (CBits W64 Signed (cast outerExt))) fg0
                       outerR = nextRegionIdT fg1
-                      (pOuter, fg2) = appendFreshNode OpParam 0 i64Ty outerR [] (ArgParamSlot 0 Borrow) fg1
-                      (innerExtId, fg3) = appendFreshNode OpConst 0 i64Ty outerR []
-                                            (ArgConst (CBits W64 Signed (cast factor))) fg2
+                      (pOuter, fg2) = appendFreshNode 0 i64Ty outerR [] (InstParam 0 Borrow) fg1
+                      (innerExtId, fg3) = appendFreshNode 0 i64Ty outerR []
+                                            (InstConst (CBits W64 Signed (cast factor))) fg2
                       innerR = S outerR
-                      (pInner, fg4) = appendFreshNode OpParam 0 i64Ty innerR [] (ArgParamSlot 0 Borrow) fg3
-                      (fConst, fg5) = appendFreshNode OpConst 0 i64Ty innerR []
-                                        (ArgConst (CBits W64 Signed (cast factor))) fg4
-                      (mulId, fg6) = appendFreshNode OpAlu 0 i64Ty innerR [pOuter, fConst] (ArgAlu AluMul) fg5
-                      (origIdx, fg7) = appendFreshNode OpAlu 0 i64Ty innerR [mulId, pInner] (ArgAlu AluAdd) fg6
-                      (innerRngId, fg8) = appendFreshNode OpRange rngNd.flags TUnit outerR [innerExtId]
-                                            (ArgRange innerAx innerR) fg7
+                      (pInner, fg4) = appendFreshNode 0 i64Ty innerR [] (InstParam 0 Borrow) fg3
+                      (fConst, fg5) = appendFreshNode 0 i64Ty innerR []
+                                        (InstConst (CBits W64 Signed (cast factor))) fg4
+                      (mulId, fg6) = appendFreshNode 0 i64Ty innerR [pOuter, fConst] (InstAlu AluMul) fg5
+                      (origIdx, fg7) = appendFreshNode 0 i64Ty innerR [mulId, pInner] (InstAlu AluAdd) fg6
+                      (innerRngId, fg8) = appendFreshNode rngNd.flags TUnit outerR [innerExtId]
+                                            (InstRange innerAx innerR) fg7
                       (outerRet, fg9) = emitUnitReturn outerR fg8
                       outerRn = MkRegionNode outerR (Just homeR) RgnRangeBody [pOuter] [innerRngId] outerRet
-                      rngUpdated = { src := [outerExtId], arg := ArgRange oldAx outerR } rngNd
+                      rngUpdated = { src := [outerExtId], instr := InstRange oldAx outerR } rngNd
                       fg10 = updateNodeT rngUpdated fg9
                   in if divides
                        then
@@ -254,10 +254,10 @@ tileRangeNode rngId factor innerAx fg0 =
                        else
                          let thenR = S innerR
                              elseR = S thenR
-                             (cmpId, fg11) = appendFreshNode OpAlu 0 TBool innerR [origIdx, extId] (ArgAlu AluSLt) fg10
+                             (cmpId, fg11) = appendFreshNode 0 TBool innerR [origIdx, extId] (InstAlu AluSLt) fg10
                              (elseRet, fg12) = emitUnitReturn elseR fg11
-                             (swId, fg13) = appendFreshNode OpSwitch 0 TUnit innerR [cmpId]
-                                              (ArgSwitch [(1, thenR)] elseR) fg12
+                             (swId, fg13) = appendFreshNode 0 TUnit innerR [cmpId]
+                                              (InstSwitch [(1, thenR)] elseR) fg12
                              fg14 = rehomeRegionNodes bodyR thenR [pOld] [(pOld, origIdx)] fg13
                              innerRn = MkRegionNode innerR (Just outerR) RgnRangeBody [pInner] [] swId
                              thenRn  = MkRegionNode thenR  (Just innerR) RgnSwitchArm [] bodyRn.stmts bodyRn.term
@@ -268,19 +268,19 @@ tileRangeNode rngId factor innerAx fg0 =
         _ => fg0
 
 emitZeroConstFor : Ty -> RegionId -> FnGraph -> (UOpId, FnGraph)
-emitZeroConstFor TF64 r fg = appendFreshNode OpConst 0 TF64 r [] (ArgConst (CF64 f64PosZeroBits)) fg
-emitZeroConstFor (TInt w s) r fg = appendFreshNode OpConst 0 (TInt w s) r [] (ArgConst (CBits w s 0)) fg
+emitZeroConstFor TF64 r fg = appendFreshNode 0 TF64 r [] (InstConst (CF64 f64PosZeroBits)) fg
+emitZeroConstFor (TInt w s) r fg = appendFreshNode 0 (TInt w s) r [] (InstConst (CBits w s 0)) fg
 emitZeroConstFor t r fg =
   -- For TF32/TF16/TBF16, narrow from TF64 0.0 so `verifyFn` passes strictly!
-  let (z64, fg1) = appendFreshNode OpConst 0 TF64 r [] (ArgConst (CF64 f64PosZeroBits)) fg
-  in appendFreshNode OpCast 0 t r [z64] (ArgCast CastNumNarrow) fg1
+  let (z64, fg1) = appendFreshNode 0 TF64 r [] (InstConst (CF64 f64PosZeroBits)) fg
+  in appendFreshNode 0 t r [z64] (InstCast CastNumNarrow) fg1
 
 emitOneConstFor : Ty -> RegionId -> FnGraph -> (UOpId, FnGraph)
-emitOneConstFor TF64 r fg = appendFreshNode OpConst 0 TF64 r [] (ArgConst (CF64 0x3FF0000000000000)) fg
-emitOneConstFor (TInt w s) r fg = appendFreshNode OpConst 0 (TInt w s) r [] (ArgConst (CBits w s 1)) fg
+emitOneConstFor TF64 r fg = appendFreshNode 0 TF64 r [] (InstConst (CF64 0x3FF0000000000000)) fg
+emitOneConstFor (TInt w s) r fg = appendFreshNode 0 (TInt w s) r [] (InstConst (CBits w s 1)) fg
 emitOneConstFor t r fg =
-  let (o64, fg1) = appendFreshNode OpConst 0 TF64 r [] (ArgConst (CF64 0x3FF0000000000000)) fg
-  in appendFreshNode OpCast 0 t r [o64] (ArgCast CastNumNarrow) fg1
+  let (o64, fg1) = appendFreshNode 0 TF64 r [] (InstConst (CF64 0x3FF0000000000000)) fg
+  in appendFreshNode 0 t r [o64] (InstCast CastNumNarrow) fg1
 
 emitAcIdentity : AcOp -> Ty -> UOpId -> RegionId -> FnGraph -> (UOpId, FnGraph)
 emitAcIdentity AcAdd ty _    r fg = emitZeroConstFor ty r fg
@@ -288,7 +288,7 @@ emitAcIdentity AcMul ty _    r fg = emitOneConstFor ty r fg
 emitAcIdentity AcOr  ty _    r fg = emitZeroConstFor ty r fg
 emitAcIdentity AcXor ty _    r fg = emitZeroConstFor ty r fg
 emitAcIdentity AcAnd (TInt w s) _ r fg =
-  appendFreshNode OpConst 0 (TInt w s) r [] (ArgConst (CBits w s (-1))) fg
+  appendFreshNode 0 (TInt w s) r [] (InstConst (CBits w s (-1))) fg
 emitAcIdentity _     _  origInit _ fg = (origInit, fg)
 
 ||| Real K-tiling / split-K on an `OpReduce`: splits `Reduce(K, init, body)` into
@@ -299,8 +299,8 @@ splitReduceNode redId factor fg0 =
   else case lookupNode redId fg0.nodes of
     Nothing => fg0
     Just redNd =>
-      case (redNd.op, redNd.arg, redNd.src) of
-        (OpReduce, ArgReduce acOp bodyR, [extId, initId]) =>
+      case (redNd.instr, redNd.src) of
+        (InstReduce acOp bodyR, [extId, initId]) =>
           case (constI64Of fg0 extId, lookupRegion bodyR fg0.regions) of
             (Just eVal, Just bodyRn) =>
               if eVal <= cast factor then fg0
@@ -310,24 +310,24 @@ splitReduceNode redId factor fg0 =
                       outerExt = natCeilDiv eNat factor
                       divides  = natMod eNat factor == 0
                       homeR    = redNd.home
-                      (outerExtId, fg1) = appendFreshNode OpConst 0 i64Ty homeR []
-                                            (ArgConst (CBits W64 Signed (cast outerExt))) fg0
+                      (outerExtId, fg1) = appendFreshNode 0 i64Ty homeR []
+                                            (InstConst (CBits W64 Signed (cast outerExt))) fg0
                       outerR = nextRegionIdT fg1
-                      (pOuter, fg2) = appendFreshNode OpParam 0 i64Ty outerR [] (ArgParamSlot 0 Borrow) fg1
-                      (innerExtId, fg3) = appendFreshNode OpConst 0 i64Ty outerR []
-                                            (ArgConst (CBits W64 Signed (cast factor))) fg2
+                      (pOuter, fg2) = appendFreshNode 0 i64Ty outerR [] (InstParam 0 Borrow) fg1
+                      (innerExtId, fg3) = appendFreshNode 0 i64Ty outerR []
+                                            (InstConst (CBits W64 Signed (cast factor))) fg2
                       (innerInitId, fg4) = emitAcIdentity acOp redNd.ty initId outerR fg3
                       innerR = S outerR
-                      (pInner, fg5) = appendFreshNode OpParam 0 i64Ty innerR [] (ArgParamSlot 0 Borrow) fg4
-                      (fConst, fg6) = appendFreshNode OpConst 0 i64Ty innerR []
-                                        (ArgConst (CBits W64 Signed (cast factor))) fg5
-                      (mulId, fg7) = appendFreshNode OpAlu 0 i64Ty innerR [pOuter, fConst] (ArgAlu AluMul) fg6
-                      (origIdx, fg8) = appendFreshNode OpAlu 0 i64Ty innerR [mulId, pInner] (ArgAlu AluAdd) fg7
-                      (innerRedId, fg9) = appendFreshNode OpReduce redNd.flags redNd.ty outerR
-                                            [innerExtId, innerInitId] (ArgReduce acOp innerR) fg8
-                      (outerRet, fg10) = appendFreshNode OpReturn 0 TUnit outerR [innerRedId] ArgNone fg9
+                      (pInner, fg5) = appendFreshNode 0 i64Ty innerR [] (InstParam 0 Borrow) fg4
+                      (fConst, fg6) = appendFreshNode 0 i64Ty innerR []
+                                        (InstConst (CBits W64 Signed (cast factor))) fg5
+                      (mulId, fg7) = appendFreshNode 0 i64Ty innerR [pOuter, fConst] (InstAlu AluMul) fg6
+                      (origIdx, fg8) = appendFreshNode 0 i64Ty innerR [mulId, pInner] (InstAlu AluAdd) fg7
+                      (innerRedId, fg9) = appendFreshNode redNd.flags redNd.ty outerR
+                                            [innerExtId, innerInitId] (InstReduce acOp innerR) fg8
+                      (outerRet, fg10) = appendFreshNode 0 TUnit outerR [innerRedId] InstReturn fg9
                       outerRn = MkRegionNode outerR (Just homeR) RgnReduceBody [pOuter] [innerRedId] outerRet
-                      redUpdated = { src := [outerExtId, initId], arg := ArgReduce acOp outerR } redNd
+                      redUpdated = { src := [outerExtId, initId], instr := InstReduce acOp outerR } redNd
                       fg11 = updateNodeT redUpdated fg10
                   in if divides
                        then
@@ -337,10 +337,10 @@ splitReduceNode redId factor fg0 =
                        else
                          let thenR = S innerR
                              elseR = S thenR
-                             (cmpId, fg12) = appendFreshNode OpAlu 0 TBool innerR [origIdx, extId] (ArgAlu AluSLt) fg11
-                             (elseRet, fg13) = appendFreshNode OpReturn 0 TUnit elseR [innerInitId] ArgNone fg12
-                             (swId, fg14) = appendFreshNode OpSwitch 0 TUnit innerR [cmpId]
-                                              (ArgSwitch [(1, thenR)] elseR) fg13
+                             (cmpId, fg12) = appendFreshNode 0 TBool innerR [origIdx, extId] (InstAlu AluSLt) fg11
+                             (elseRet, fg13) = appendFreshNode 0 TUnit elseR [innerInitId] InstReturn fg12
+                             (swId, fg14) = appendFreshNode 0 TUnit innerR [cmpId]
+                                              (InstSwitch [(1, thenR)] elseR) fg13
                              fg15 = rehomeRegionNodes bodyR thenR [pOld] [(pOld, origIdx)] fg14
                              innerRn = MkRegionNode innerR (Just outerR) RgnReduceBody [pInner] [] swId
                              thenRn  = MkRegionNode thenR  (Just innerR) RgnSwitchArm [] bodyRn.stmts bodyRn.term
@@ -390,8 +390,8 @@ bindRangeAxis : Nat -> AxisKind -> FnGraph -> FnGraph
 bindRangeAxis idx kind fg =
   case nthList idx (listRanges fg) of
     Just rngNd =>
-      case rngNd.arg of
-        ArgRange _ bodyR => updateNodeT ({ arg := ArgRange kind bodyR } rngNd) fg
+      case rngNd.instr of
+        InstRange _ bodyR => updateNodeT ({ instr := InstRange kind bodyR } rngNd) fg
         _ => fg
     Nothing =>
       -- If binding a reduction axis (e.g. `BindAxis 2 AxisWarp`), mark the OpReduce node
@@ -434,25 +434,25 @@ stageSharedOperand shape st opIdx pad fg0 =
               cTile  = min 32 (case nthList opSpec.colAxis st.axes of Just a => activeExtent a; Nothing => 4)
               bufLen = max 1 (rTile * (cTile + pad))
               copyLen = min 4 (min rTile cTile)
-              (cntId, fg1) = appendFreshNode OpConst 0 i64Ty targetR []
-                               (ArgConst (CBits W64 Signed (cast bufLen))) fg0
-              (locId, fg2) = appendFreshNode OpAlloc nfGpuKernel (TLArray 1 elemTy) targetR
-                               [cntId] (ArgAlloc AllocLocal) fg1
-              (cpExtId, fg3) = appendFreshNode OpConst 0 i64Ty targetR []
-                                 (ArgConst (CBits W64 Signed (cast copyLen))) fg2
+              (cntId, fg1) = appendFreshNode 0 i64Ty targetR []
+                               (InstConst (CBits W64 Signed (cast bufLen))) fg0
+              (locId, fg2) = appendFreshNode nfGpuKernel (TLArray 1 elemTy) targetR
+                               [cntId] (InstAlloc AllocLocal) fg1
+              (cpExtId, fg3) = appendFreshNode 0 i64Ty targetR []
+                                 (InstConst (CBits W64 Signed (cast copyLen))) fg2
               stageR = nextRegionIdT fg3
-              (pSt, fg4) = appendFreshNode OpParam 0 i64Ty stageR [] (ArgParamSlot 0 Borrow) fg3
-              (ldId, fg5) = appendFreshNode OpLoad nfGpuKernel elemTy stageR [bufId, pSt] (ArgLoad LoadBorrow) fg4
-              (padC, fg6) = appendFreshNode OpConst 0 i64Ty stageR []
-                              (ArgConst (CBits W64 Signed (cast (1 + pad)))) fg5
-              (dstIx, fg7) = appendFreshNode OpAlu 0 i64Ty stageR [pSt, padC] (ArgAlu AluMul) fg6
-              (stId, fg8) = appendFreshNode OpStore nfGpuKernel TUnit stageR [locId, dstIx, ldId] (ArgStore StoreRaw) fg7
+              (pSt, fg4) = appendFreshNode 0 i64Ty stageR [] (InstParam 0 Borrow) fg3
+              (ldId, fg5) = appendFreshNode nfGpuKernel elemTy stageR [bufId, pSt] (InstLoad LoadBorrow) fg4
+              (padC, fg6) = appendFreshNode 0 i64Ty stageR []
+                              (InstConst (CBits W64 Signed (cast (1 + pad)))) fg5
+              (dstIx, fg7) = appendFreshNode 0 i64Ty stageR [pSt, padC] (InstAlu AluMul) fg6
+              (stId, fg8) = appendFreshNode nfGpuKernel TUnit stageR [locId, dstIx, ldId] (InstStore StoreRaw) fg7
               (stRet, fg9) = emitUnitReturn stageR fg8
               stageRn = MkRegionNode stageR (Just targetR) RgnRangeBody [pSt] [ldId, stId] stRet
-              (stRng, fg10) = appendFreshNode OpRange nfGpuKernel TUnit targetR [cpExtId]
-                                (ArgRange AxisLocal stageR) fg9
-              (bar1, fg11) = appendFreshNode OpBarrier nfGpuKernel TUnit targetR [] (ArgBarrier ScopeCta) fg10
-              (bar2, fg12) = appendFreshNode OpBarrier nfGpuKernel TUnit targetR [] (ArgBarrier ScopeCta) fg11
+              (stRng, fg10) = appendFreshNode nfGpuKernel TUnit targetR [cpExtId]
+                                (InstRange AxisLocal stageR) fg9
+              (bar1, fg11) = appendFreshNode nfGpuKernel TUnit targetR [] (InstBarrier ScopeCta) fg10
+              (bar2, fg12) = appendFreshNode nfGpuKernel TUnit targetR [] (InstBarrier ScopeCta) fg11
               fg13 = { regions := fg12.regions ++ [stageRn] } fg12
           in case lookupRegion targetR fg13.regions of
                Just trn' =>
@@ -479,9 +479,9 @@ applyDoubleBufferFlags stages fg0 =
         Just ln =>
           case ln.src of
             [cntId] =>
-              let (stC, fg1) = appendFreshNode OpConst 0 i64Ty ln.home []
-                                 (ArgConst (CBits W64 Signed (cast stages))) fg
-                  (mulId, fg2) = appendFreshNode OpAlu 0 i64Ty ln.home [cntId, stC] (ArgAlu AluMul) fg1
+              let (stC, fg1) = appendFreshNode 0 i64Ty ln.home []
+                                 (InstConst (CBits W64 Signed (cast stages))) fg
+                  (mulId, fg2) = appendFreshNode 0 i64Ty ln.home [cntId, stC] (InstAlu AluMul) fg1
               in updateNodeT ({ src := [mulId], flags := ln.flags .|. nfAsyncCopy } ln) fg2
             _ => fg
         Nothing => fg
@@ -490,13 +490,13 @@ applyTensorCoreFlags : HwProfile -> FnGraph -> FnGraph
 applyTensorCoreFlags hw fg =
   let gBit : Bits16 = if hw.isGpu then nfGpuKernel else 0
       ns' = map (\n =>
-              case (n.op, n.arg) of
-                (OpReduce, _) =>
+              case n.instr of
+                InstReduce _ _ =>
                   { flags := n.flags .|. gBit .|. nfTensorMma } n
-                (OpRange, ArgRange ax bR) =>
+                InstRange ax bR =>
                   let d = rangeNestingDepth fg n.home
                       ax' = if ax == AxisLoop && d >= 1 then AxisTensor else ax
-                  in { flags := n.flags .|. gBit .|. nfTensorMma, arg := ArgRange ax' bR } n
+                  in { flags := n.flags .|. gBit .|. nfTensorMma, instr := InstRange ax' bR } n
                 _ => n) fg.nodes
   in { nodes := ns' } fg
 
@@ -677,36 +677,36 @@ fuseOnlineReduceInGraph fg0 =
                       stepR  = S loopR
                       doneR  = S stepR
                       -- Join region parameters receive the fused `(m, d)` results
-                      (pResM, fg1) = appendFreshNode OpParam 0 elemTy joinR [] (ArgParamSlot 0 Borrow) fg0
-                      (pResD, fg2) = appendFreshNode OpParam 0 elemTy joinR [] (ArgParamSlot 1 Borrow) fg1
+                      (pResM, fg1) = appendFreshNode 0 elemTy joinR [] (InstParam 0 Borrow) fg0
+                      (pResD, fg2) = appendFreshNode 0 elemTy joinR [] (InstParam 1 Borrow) fg1
                       -- Split homeRn.stmts around (maxNd, sumNd): preStmts stay in homeR, postStmts move to joinR
                       (preStmts, postStmts) = splitAfterTwo maxNd.nodeId sumNd.nodeId homeRn.stmts
                       -- Loop region params: `(pI : i64, pM : elemTy, pD : elemTy)`
-                      (pI, fg3) = appendFreshNode OpParam 0 i64Ty  loopR [] (ArgParamSlot 0 Borrow) fg2
-                      (pM, fg4) = appendFreshNode OpParam 0 elemTy loopR [] (ArgParamSlot 1 Borrow) fg3
-                      (pD, fg5) = appendFreshNode OpParam 0 elemTy loopR [] (ArgParamSlot 2 Borrow) fg4
+                      (pI, fg3) = appendFreshNode 0 i64Ty  loopR [] (InstParam 0 Borrow) fg2
+                      (pM, fg4) = appendFreshNode 0 elemTy loopR [] (InstParam 1 Borrow) fg3
+                      (pD, fg5) = appendFreshNode 0 elemTy loopR [] (InstParam 2 Borrow) fg4
                       -- Loop condition: `pI < extId`
-                      (condId, fg6) = appendFreshNode OpAlu 0 TBool loopR [pI, extId] (ArgAlu AluSLt) fg5
-                      (swId,   fg7) = appendFreshNode OpSwitch 0 TUnit loopR [condId] (ArgSwitch [(1, stepR)] doneR) fg6
+                      (condId, fg6) = appendFreshNode 0 TBool loopR [pI, extId] (InstAlu AluSLt) fg5
+                      (swId,   fg7) = appendFreshNode 0 TUnit loopR [condId] (InstSwitch [(1, stepR)] doneR) fg6
                       -- Done arm: jump to joinR(pM, pD)
-                      (doneJmp, fg8) = appendFreshNode OpJump 0 TUnit doneR [pM, pD] (ArgJump joinR) fg7
+                      (doneJmp, fg8) = appendFreshNode 0 TUnit doneR [pM, pD] (InstJump joinR) fg7
                       -- Step arm: re-home index computation from maxR into stepR (substituting pMaxIdx -> pI),
                       -- single `OpLoad`, then online `(m', d')` update!
-                      (singleLd, fg9) = appendFreshNode OpLoad loadNd.flags elemTy stepR
-                                          [bufId, substId [(pMaxIdx, pI)] idxExprId] (ArgLoad LoadBorrow) fg8
-                      (mNext, fg10)   = appendFreshNode OpAlu 0 elemTy stepR [pM, singleLd] (ArgAlu AluMax) fg9
+                      (singleLd, fg9) = appendFreshNode loadNd.flags elemTy stepR
+                                          [bufId, substId [(pMaxIdx, pI)] idxExprId] (InstLoad LoadBorrow) fg8
+                      (mNext, fg10)   = appendFreshNode 0 elemTy stepR [pM, singleLd] (InstAlu AluMax) fg9
                       -- Integer/log-domain exact rescaling vs float exp rescaling
                       (dNext, fg11)   = emitOnlineUpdate elemTy stepR pI pM pD singleLd mNext fg10
-                      (cOne,  fg12)   = appendFreshNode OpConst 0 i64Ty stepR [] (ArgConst (CBits W64 Signed 1)) fg11
-                      (iNext, fg13)   = appendFreshNode OpAlu 0 i64Ty stepR [pI, cOne] (ArgAlu AluAdd) fg12
-                      (backJmp, fg14) = appendFreshNode OpJump 0 TUnit stepR [iNext, mNext, dNext] (ArgJump loopR) fg13
+                      (cOne,  fg12)   = appendFreshNode 0 i64Ty stepR [] (InstConst (CBits W64 Signed 1)) fg11
+                      (iNext, fg13)   = appendFreshNode 0 i64Ty stepR [pI, cOne] (InstAlu AluAdd) fg12
+                      (backJmp, fg14) = appendFreshNode 0 TUnit stepR [iNext, mNext, dNext] (InstJump loopR) fg13
                       -- Entry in homeR: OpJoin, OpLoop, OpJump(0, initMax, initSum)
-                      (cZero,  fg15) = appendFreshNode OpConst 0 i64Ty homeR [] (ArgConst (CBits W64 Signed 0)) fg14
-                      (joinOp, fg16) = appendFreshNode OpJoin 0 TUnit homeR [] (ArgRegion joinR) fg15
-                      (loopOp, fg17) = appendFreshNode OpLoop 0 TUnit homeR [cZero, initMaxId, initSumId]
-                                         (ArgRegion loopR) fg16
-                      (entJmp, fg18) = appendFreshNode OpJump 0 TUnit homeR [cZero, initMaxId, initSumId]
-                                         (ArgJump loopR) fg17
+                      (cZero,  fg15) = appendFreshNode 0 i64Ty homeR [] (InstConst (CBits W64 Signed 0)) fg14
+                      (joinOp, fg16) = appendFreshNode 0 TUnit homeR [] (InstJoin joinR) fg15
+                      (loopOp, fg17) = appendFreshNode 0 TUnit homeR [cZero, initMaxId, initSumId]
+                                         (InstLoop loopR) fg16
+                      (entJmp, fg18) = appendFreshNode 0 TUnit homeR [cZero, initMaxId, initSumId]
+                                         (InstJump loopR) fg17
                       -- Re-home pure index-addressing nodes from maxR into stepR (excluding pMaxIdx, loadNd, maxRn.term)
                       deadMax = [pMaxIdx, loadNd.nodeId, maxRn.term]
                       fg19 = rehomeRegionNodes maxR stepR deadMax [(pMaxIdx, pI)] fg18
@@ -756,20 +756,20 @@ fuseOnlineReduceInGraph fg0 =
     emitOnlineUpdate ty r pI pM pD xVal mNext fg =
       if isFloatTy ty then
         -- Milakov-Gimelshein FP online softmax: `d' = d * exp(m - m') + exp(x - m')`
-        let (dm,  f1) = appendFreshNode OpAlu 0 ty r [pM, mNext]   (ArgAlu AluFSub) fg
-            (sc,  f2) = appendFreshNode OpAlu 0 ty r [dm]          (ArgAlu AluExp)  f1
-            (ds,  f3) = appendFreshNode OpAlu 0 ty r [pD, sc]      (ArgAlu AluFMul) f2
-            (dx,  f4) = appendFreshNode OpAlu 0 ty r [xVal, mNext] (ArgAlu AluFSub) f3
-            (ex,  f5) = appendFreshNode OpAlu 0 ty r [dx]          (ArgAlu AluExp)  f4
-        in appendFreshNode OpAlu 0 ty r [ds, ex] (ArgAlu AluFAdd) f5
+        let (dm,  f1) = appendFreshNode 0 ty r [pM, mNext]   (InstAlu AluFSub) fg
+            (sc,  f2) = appendFreshNode 0 ty r [dm]          (InstAlu AluExp)  f1
+            (ds,  f3) = appendFreshNode 0 ty r [pD, sc]      (InstAlu AluFMul) f2
+            (dx,  f4) = appendFreshNode 0 ty r [xVal, mNext] (InstAlu AluFSub) f3
+            (ex,  f5) = appendFreshNode 0 ty r [dx]          (InstAlu AluExp)  f4
+        in appendFreshNode 0 ty r [ds, ex] (InstAlu AluFAdd) f5
       else
         -- Exact integer log-domain online rescaling proved by `onlineRescaleSound`:
         -- `d' = d + i * (m' - m) + (m' - x)`
-        let (dm,  f1) = appendFreshNode OpAlu 0 ty r [mNext, pM]   (ArgAlu AluSub) fg
-            (sc,  f2) = appendFreshNode OpAlu 0 ty r [pI, dm]      (ArgAlu AluMul) f1
-            (ds,  f3) = appendFreshNode OpAlu 0 ty r [pD, sc]      (ArgAlu AluAdd) f2
-            (dx,  f4) = appendFreshNode OpAlu 0 ty r [mNext, xVal] (ArgAlu AluSub) f3
-        in appendFreshNode OpAlu 0 ty r [ds, dx] (ArgAlu AluAdd) f4
+        let (dm,  f1) = appendFreshNode 0 ty r [mNext, pM]   (InstAlu AluSub) fg
+            (sc,  f2) = appendFreshNode 0 ty r [pI, dm]      (InstAlu AluMul) f1
+            (ds,  f3) = appendFreshNode 0 ty r [pD, sc]      (InstAlu AluAdd) f2
+            (dx,  f4) = appendFreshNode 0 ty r [mNext, xVal] (InstAlu AluSub) f3
+        in appendFreshNode 0 ty r [ds, dx] (InstAlu AluAdd) f4
 
 -- 6. Top-Level Verified Schedule Application (`applySchedule`)
 
@@ -878,38 +878,38 @@ mkGemmGraph : String -> Ty -> (m, n, k : Nat) -> FnGraph
 mkGemmGraph nm elemTy m n k =
   let arrT = TLArray 1 elemTy
       fg0  = MkFnGraph nm [(arrT, Borrow), (arrT, Borrow), (arrT, Borrow)] TUnit 0 [] []
-      (pA,  f1) = appendFreshNode OpParam 0 arrT  0 [] (ArgParamSlot 0 Borrow) fg0
-      (pB,  f2) = appendFreshNode OpParam 0 arrT  0 [] (ArgParamSlot 1 Borrow) f1
-      (pC,  f3) = appendFreshNode OpParam 0 arrT  0 [] (ArgParamSlot 2 Borrow) f2
-      (cM,  f4) = appendFreshNode OpConst 0 i64Ty 0 [] (ArgConst (CBits W64 Signed (cast m))) f3
-      (cN,  f5) = appendFreshNode OpConst 0 i64Ty 0 [] (ArgConst (CBits W64 Signed (cast n))) f4
-      (cK,  f6) = appendFreshNode OpConst 0 i64Ty 0 [] (ArgConst (CBits W64 Signed (cast k))) f5
+      (pA,  f1) = appendFreshNode 0 arrT  0 [] (InstParam 0 Borrow) fg0
+      (pB,  f2) = appendFreshNode 0 arrT  0 [] (InstParam 1 Borrow) f1
+      (pC,  f3) = appendFreshNode 0 arrT  0 [] (InstParam 2 Borrow) f2
+      (cM,  f4) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast m))) f3
+      (cN,  f5) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast n))) f4
+      (cK,  f6) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast k))) f5
       -- Region 1: outer M range (`pI`)
-      (pI,  f7) = appendFreshNode OpParam 0 i64Ty 1 [] (ArgParamSlot 0 Borrow) f6
+      (pI,  f7) = appendFreshNode 0 i64Ty 1 [] (InstParam 0 Borrow) f6
       -- Region 2: inner N range (`pJ`)
-      (pJ,  f8) = appendFreshNode OpParam 0 i64Ty 2 [] (ArgParamSlot 0 Borrow) f7
+      (pJ,  f8) = appendFreshNode 0 i64Ty 2 [] (InstParam 0 Borrow) f7
       (z0,  f9) = emitZeroConstFor elemTy 2 f8
       -- Region 3: K reduction (`pK`)
-      (pK, f10) = appendFreshNode OpParam 0 i64Ty 3 [] (ArgParamSlot 0 Borrow) f9
-      (iK, f11) = appendFreshNode OpAlu   0 i64Ty 3 [pI, cK] (ArgAlu AluMul) f10
-      (aIx,f12) = appendFreshNode OpAlu   0 i64Ty 3 [iK, pK] (ArgAlu AluAdd) f11
-      (aV, f13) = appendFreshNode OpLoad  0 elemTy 3 [pA, aIx] (ArgLoad LoadBorrow) f12
-      (kN, f14) = appendFreshNode OpAlu   0 i64Ty 3 [pK, cN] (ArgAlu AluMul) f13
-      (bIx,f15) = appendFreshNode OpAlu   0 i64Ty 3 [kN, pJ] (ArgAlu AluAdd) f14
-      (bV, f16) = appendFreshNode OpLoad  0 elemTy 3 [pB, bIx] (ArgLoad LoadBorrow) f15
-      (pr, f17) = appendFreshNode OpAlu   0 elemTy 3 [aV, bV] (ArgAlu (mulAluFor elemTy)) f16
-      (r3t,f18) = appendFreshNode OpReturn 0 TUnit 3 [pr] ArgNone f17
+      (pK, f10) = appendFreshNode 0 i64Ty 3 [] (InstParam 0 Borrow) f9
+      (iK, f11) = appendFreshNode 0 i64Ty 3 [pI, cK] (InstAlu AluMul) f10
+      (aIx,f12) = appendFreshNode 0 i64Ty 3 [iK, pK] (InstAlu AluAdd) f11
+      (aV, f13) = appendFreshNode 0 elemTy 3 [pA, aIx] (InstLoad LoadBorrow) f12
+      (kN, f14) = appendFreshNode 0 i64Ty 3 [pK, cN] (InstAlu AluMul) f13
+      (bIx,f15) = appendFreshNode 0 i64Ty 3 [kN, pJ] (InstAlu AluAdd) f14
+      (bV, f16) = appendFreshNode 0 elemTy 3 [pB, bIx] (InstLoad LoadBorrow) f15
+      (pr, f17) = appendFreshNode 0 elemTy 3 [aV, bV] (InstAlu (mulAluFor elemTy)) f16
+      (r3t,f18) = appendFreshNode 0 TUnit 3 [pr] InstReturn f17
       -- Finish Region 2: reduce K, store C[i*N + j]
-      (red,f19) = appendFreshNode OpReduce 0 elemTy 2 [cK, z0] (ArgReduce AcAdd 3) f18
-      (iN, f20) = appendFreshNode OpAlu    0 i64Ty 2 [pI, cN] (ArgAlu AluMul) f19
-      (cIx,f21) = appendFreshNode OpAlu    0 i64Ty 2 [iN, pJ] (ArgAlu AluAdd) f20
-      (stC,f22) = appendFreshNode OpStore  0 TUnit 2 [pC, cIx, red] (ArgStore StoreRaw) f21
+      (red,f19) = appendFreshNode 0 elemTy 2 [cK, z0] (InstReduce AcAdd 3) f18
+      (iN, f20) = appendFreshNode 0 i64Ty 2 [pI, cN] (InstAlu AluMul) f19
+      (cIx,f21) = appendFreshNode 0 i64Ty 2 [iN, pJ] (InstAlu AluAdd) f20
+      (stC,f22) = appendFreshNode 0 TUnit 2 [pC, cIx, red] (InstStore StoreRaw) f21
       (r2t,f23) = emitUnitReturn 2 f22
       -- Finish Region 1: N range
-      (rnN,f24) = appendFreshNode OpRange 0 TUnit 1 [cN] (ArgRange AxisLoop 2) f23
+      (rnN,f24) = appendFreshNode 0 TUnit 1 [cN] (InstRange AxisLoop 2) f23
       (r1t,f25) = emitUnitReturn 1 f24
       -- Finish Region 0: M range
-      (rnM,f26) = appendFreshNode OpRange 0 TUnit 0 [cM] (ArgRange AxisLoop 1) f25
+      (rnM,f26) = appendFreshNode 0 TUnit 0 [cM] (InstRange AxisLoop 1) f25
       (r0t,f27) = emitUnitReturn 0 f26
       rgns = [ MkRegionNode 0 Nothing  RgnFnBody     [pA, pB, pC] [rnM]      r0t
              , MkRegionNode 1 (Just 0) RgnRangeBody  [pI]         [rnN]      r1t
@@ -924,49 +924,49 @@ mkGemmBiasReluGraph : String -> Ty -> (m, n, k : Nat) -> FnGraph
 mkGemmBiasReluGraph nm elemTy m n k =
   let arrT = TLArray 1 elemTy
       fg0  = MkFnGraph nm [(arrT, Borrow), (arrT, Borrow), (arrT, Borrow), (arrT, Borrow)] TUnit 0 [] []
-      (pA,   f1) = appendFreshNode OpParam 0 arrT  0 [] (ArgParamSlot 0 Borrow) fg0
-      (pB,   f2) = appendFreshNode OpParam 0 arrT  0 [] (ArgParamSlot 1 Borrow) f1
-      (pC,   f3) = appendFreshNode OpParam 0 arrT  0 [] (ArgParamSlot 2 Borrow) f2
-      (pBi,  f4) = appendFreshNode OpParam 0 arrT  0 [] (ArgParamSlot 3 Borrow) f3
-      (cM,   f5) = appendFreshNode OpConst 0 i64Ty 0 [] (ArgConst (CBits W64 Signed (cast m))) f4
-      (cN,   f6) = appendFreshNode OpConst 0 i64Ty 0 [] (ArgConst (CBits W64 Signed (cast n))) f5
-      (cK,   f7) = appendFreshNode OpConst 0 i64Ty 0 [] (ArgConst (CBits W64 Signed (cast k))) f6
+      (pA,   f1) = appendFreshNode 0 arrT  0 [] (InstParam 0 Borrow) fg0
+      (pB,   f2) = appendFreshNode 0 arrT  0 [] (InstParam 1 Borrow) f1
+      (pC,   f3) = appendFreshNode 0 arrT  0 [] (InstParam 2 Borrow) f2
+      (pBi,  f4) = appendFreshNode 0 arrT  0 [] (InstParam 3 Borrow) f3
+      (cM,   f5) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast m))) f4
+      (cN,   f6) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast n))) f5
+      (cK,   f7) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast k))) f6
       -- Loop 1 (Regions 1, 2, 3): GEMM -> C
-      (pI,   f8) = appendFreshNode OpParam 0 i64Ty 1 [] (ArgParamSlot 0 Borrow) f7
-      (pJ,   f9) = appendFreshNode OpParam 0 i64Ty 2 [] (ArgParamSlot 0 Borrow) f8
+      (pI,   f8) = appendFreshNode 0 i64Ty 1 [] (InstParam 0 Borrow) f7
+      (pJ,   f9) = appendFreshNode 0 i64Ty 2 [] (InstParam 0 Borrow) f8
       (z0,  f10) = emitZeroConstFor elemTy 2 f9
-      (pK,  f11) = appendFreshNode OpParam 0 i64Ty 3 [] (ArgParamSlot 0 Borrow) f10
-      (iK,  f12) = appendFreshNode OpAlu   0 i64Ty 3 [pI, cK] (ArgAlu AluMul) f11
-      (aIx, f13) = appendFreshNode OpAlu   0 i64Ty 3 [iK, pK] (ArgAlu AluAdd) f12
-      (aV,  f14) = appendFreshNode OpLoad  0 elemTy 3 [pA, aIx] (ArgLoad LoadBorrow) f13
-      (kN,  f15) = appendFreshNode OpAlu   0 i64Ty 3 [pK, cN] (ArgAlu AluMul) f14
-      (bIx, f16) = appendFreshNode OpAlu   0 i64Ty 3 [kN, pJ] (ArgAlu AluAdd) f15
-      (bV,  f17) = appendFreshNode OpLoad  0 elemTy 3 [pB, bIx] (ArgLoad LoadBorrow) f16
-      (pr,  f18) = appendFreshNode OpAlu   0 elemTy 3 [aV, bV] (ArgAlu (mulAluFor elemTy)) f17
-      (r3t, f19) = appendFreshNode OpReturn 0 TUnit 3 [pr] ArgNone f18
-      (red, f20) = appendFreshNode OpReduce 0 elemTy 2 [cK, z0] (ArgReduce AcAdd 3) f19
-      (iN,  f21) = appendFreshNode OpAlu    0 i64Ty 2 [pI, cN] (ArgAlu AluMul) f20
-      (cIx, f22) = appendFreshNode OpAlu    0 i64Ty 2 [iN, pJ] (ArgAlu AluAdd) f21
-      (stC, f23) = appendFreshNode OpStore  0 TUnit 2 [pC, cIx, red] (ArgStore StoreRaw) f22
+      (pK,  f11) = appendFreshNode 0 i64Ty 3 [] (InstParam 0 Borrow) f10
+      (iK,  f12) = appendFreshNode 0 i64Ty 3 [pI, cK] (InstAlu AluMul) f11
+      (aIx, f13) = appendFreshNode 0 i64Ty 3 [iK, pK] (InstAlu AluAdd) f12
+      (aV,  f14) = appendFreshNode 0 elemTy 3 [pA, aIx] (InstLoad LoadBorrow) f13
+      (kN,  f15) = appendFreshNode 0 i64Ty 3 [pK, cN] (InstAlu AluMul) f14
+      (bIx, f16) = appendFreshNode 0 i64Ty 3 [kN, pJ] (InstAlu AluAdd) f15
+      (bV,  f17) = appendFreshNode 0 elemTy 3 [pB, bIx] (InstLoad LoadBorrow) f16
+      (pr,  f18) = appendFreshNode 0 elemTy 3 [aV, bV] (InstAlu (mulAluFor elemTy)) f17
+      (r3t, f19) = appendFreshNode 0 TUnit 3 [pr] InstReturn f18
+      (red, f20) = appendFreshNode 0 elemTy 2 [cK, z0] (InstReduce AcAdd 3) f19
+      (iN,  f21) = appendFreshNode 0 i64Ty 2 [pI, cN] (InstAlu AluMul) f20
+      (cIx, f22) = appendFreshNode 0 i64Ty 2 [iN, pJ] (InstAlu AluAdd) f21
+      (stC, f23) = appendFreshNode 0 TUnit 2 [pC, cIx, red] (InstStore StoreRaw) f22
       (r2t, f24) = emitUnitReturn 2 f23
-      (rnN, f25) = appendFreshNode OpRange 0 TUnit 1 [cN] (ArgRange AxisLoop 2) f24
+      (rnN, f25) = appendFreshNode 0 TUnit 1 [cN] (InstRange AxisLoop 2) f24
       (r1t, f26) = emitUnitReturn 1 f25
-      (rnM, f27) = appendFreshNode OpRange 0 TUnit 0 [cM] (ArgRange AxisLoop 1) f26
+      (rnM, f27) = appendFreshNode 0 TUnit 0 [cM] (InstRange AxisLoop 1) f26
       -- Loop 2 (Regions 4, 5): Unfused Bias + ReLU epilogue over C
-      (eI,  f28) = appendFreshNode OpParam 0 i64Ty 4 [] (ArgParamSlot 0 Borrow) f27
-      (eJ,  f29) = appendFreshNode OpParam 0 i64Ty 5 [] (ArgParamSlot 0 Borrow) f28
-      (eiN, f30) = appendFreshNode OpAlu   0 i64Ty 5 [eI, cN] (ArgAlu AluMul) f29
-      (ecIx,f31) = appendFreshNode OpAlu   0 i64Ty 5 [eiN, eJ] (ArgAlu AluAdd) f30
-      (ldC, f32) = appendFreshNode OpLoad  0 elemTy 5 [pC, ecIx] (ArgLoad LoadBorrow) f31
-      (ldB, f33) = appendFreshNode OpLoad  0 elemTy 5 [pBi, eJ]  (ArgLoad LoadBorrow) f32
-      (addB,f34) = appendFreshNode OpAlu   0 elemTy 5 [ldC, ldB] (ArgAlu (addAluFor elemTy)) f33
+      (eI,  f28) = appendFreshNode 0 i64Ty 4 [] (InstParam 0 Borrow) f27
+      (eJ,  f29) = appendFreshNode 0 i64Ty 5 [] (InstParam 0 Borrow) f28
+      (eiN, f30) = appendFreshNode 0 i64Ty 5 [eI, cN] (InstAlu AluMul) f29
+      (ecIx,f31) = appendFreshNode 0 i64Ty 5 [eiN, eJ] (InstAlu AluAdd) f30
+      (ldC, f32) = appendFreshNode 0 elemTy 5 [pC, ecIx] (InstLoad LoadBorrow) f31
+      (ldB, f33) = appendFreshNode 0 elemTy 5 [pBi, eJ]  (InstLoad LoadBorrow) f32
+      (addB,f34) = appendFreshNode 0 elemTy 5 [ldC, ldB] (InstAlu (addAluFor elemTy)) f33
       (zR,  f35) = emitZeroConstFor elemTy 5 f34
-      (relu,f36) = appendFreshNode OpAlu   0 elemTy 5 [addB, zR] (ArgAlu AluMax) f35
-      (stE, f37) = appendFreshNode OpStore 0 TUnit 5 [pC, ecIx, relu] (ArgStore StoreRaw) f36
+      (relu,f36) = appendFreshNode 0 elemTy 5 [addB, zR] (InstAlu AluMax) f35
+      (stE, f37) = appendFreshNode 0 TUnit 5 [pC, ecIx, relu] (InstStore StoreRaw) f36
       (r5t, f38) = emitUnitReturn 5 f37
-      (enN, f39) = appendFreshNode OpRange 0 TUnit 4 [cN] (ArgRange AxisLoop 5) f38
+      (enN, f39) = appendFreshNode 0 TUnit 4 [cN] (InstRange AxisLoop 5) f38
       (r4t, f40) = emitUnitReturn 4 f39
-      (enM, f41) = appendFreshNode OpRange 0 TUnit 0 [cM] (ArgRange AxisLoop 4) f40
+      (enM, f41) = appendFreshNode 0 TUnit 0 [cM] (InstRange AxisLoop 4) f40
       (r0t, f42) = emitUnitReturn 0 f41
       rgns = [ MkRegionNode 0 Nothing  RgnFnBody     [pA, pB, pC, pBi] [rnM, enM]      r0t
              , MkRegionNode 1 (Just 0) RgnRangeBody  [pI]              [rnN]           r1t
@@ -986,34 +986,34 @@ mkTwoPassReduceGraph : String -> Ty -> (rows, cols : Nat) -> FnGraph
 mkTwoPassReduceGraph nm elemTy rows cols =
   let arrT = TLArray 1 elemTy
       fg0  = MkFnGraph nm [(arrT, Borrow), (arrT, Borrow)] TUnit 0 [] []
-      (pX,   f1) = appendFreshNode OpParam 0 arrT  0 [] (ArgParamSlot 0 Borrow) fg0
-      (pOut, f2) = appendFreshNode OpParam 0 arrT  0 [] (ArgParamSlot 1 Borrow) f1
-      (cR,   f3) = appendFreshNode OpConst 0 i64Ty 0 [] (ArgConst (CBits W64 Signed (cast rows))) f2
-      (cC,   f4) = appendFreshNode OpConst 0 i64Ty 0 [] (ArgConst (CBits W64 Signed (cast cols))) f3
+      (pX,   f1) = appendFreshNode 0 arrT  0 [] (InstParam 0 Borrow) fg0
+      (pOut, f2) = appendFreshNode 0 arrT  0 [] (InstParam 1 Borrow) f1
+      (cR,   f3) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast rows))) f2
+      (cC,   f4) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast cols))) f3
       -- Region 1: row range (`pRow`)
-      (pRow, f5) = appendFreshNode OpParam 0 i64Ty 1 [] (ArgParamSlot 0 Borrow) f4
-      (rOff, f6) = appendFreshNode OpAlu   0 i64Ty 1 [pRow, cC] (ArgAlu AluMul) f5
+      (pRow, f5) = appendFreshNode 0 i64Ty 1 [] (InstParam 0 Borrow) f4
+      (rOff, f6) = appendFreshNode 0 i64Ty 1 [pRow, cC] (InstAlu AluMul) f5
       (zM,   f7) = emitZeroConstFor elemTy 1 f6
       (zS,   f8) = emitZeroConstFor elemTy 1 f7
       -- Region 2: Pass 1 max reduction (`pC1`)
-      (pC1,  f9) = appendFreshNode OpParam 0 i64Ty 2 [] (ArgParamSlot 0 Borrow) f8
-      (ix1, f10) = appendFreshNode OpAlu   0 i64Ty 2 [rOff, pC1] (ArgAlu AluAdd) f9
-      (ld1, f11) = appendFreshNode OpLoad  0 elemTy 2 [pX, ix1] (ArgLoad LoadBorrow) f10
-      (r2t, f12) = appendFreshNode OpReturn 0 TUnit 2 [ld1] ArgNone f11
-      (rMax,f13) = appendFreshNode OpReduce 0 elemTy 1 [cC, zM] (ArgReduce AcMax 2) f12
+      (pC1,  f9) = appendFreshNode 0 i64Ty 2 [] (InstParam 0 Borrow) f8
+      (ix1, f10) = appendFreshNode 0 i64Ty 2 [rOff, pC1] (InstAlu AluAdd) f9
+      (ld1, f11) = appendFreshNode 0 elemTy 2 [pX, ix1] (InstLoad LoadBorrow) f10
+      (r2t, f12) = appendFreshNode 0 TUnit 2 [ld1] InstReturn f11
+      (rMax,f13) = appendFreshNode 0 elemTy 1 [cC, zM] (InstReduce AcMax 2) f12
       -- Region 3: Pass 2 shifted-sum / exp-sum reduction (`pC2`)
-      (pC2, f14) = appendFreshNode OpParam 0 i64Ty 3 [] (ArgParamSlot 0 Borrow) f13
-      (ix2, f15) = appendFreshNode OpAlu   0 i64Ty 3 [rOff, pC2] (ArgAlu AluAdd) f14
-      (ld2, f16) = appendFreshNode OpLoad  0 elemTy 3 [pX, ix2] (ArgLoad LoadBorrow) f15
+      (pC2, f14) = appendFreshNode 0 i64Ty 3 [] (InstParam 0 Borrow) f13
+      (ix2, f15) = appendFreshNode 0 i64Ty 3 [rOff, pC2] (InstAlu AluAdd) f14
+      (ld2, f16) = appendFreshNode 0 elemTy 3 [pX, ix2] (InstLoad LoadBorrow) f15
       (val2,f17) = if isFloatTy elemTy
-                     then let (df, fa) = appendFreshNode OpAlu 0 elemTy 3 [ld2, rMax] (ArgAlu AluFSub) f16
-                          in appendFreshNode OpAlu 0 elemTy 3 [df] (ArgAlu AluExp) fa
-                     else appendFreshNode OpAlu 0 elemTy 3 [rMax, ld2] (ArgAlu AluSub) f16
-      (r3t, f18) = appendFreshNode OpReturn 0 TUnit 3 [val2] ArgNone f17
-      (rSum,f19) = appendFreshNode OpReduce 0 elemTy 1 [cC, zS] (ArgReduce AcAdd 3) f18
-      (stO, f20) = appendFreshNode OpStore  0 TUnit 1 [pOut, pRow, rSum] (ArgStore StoreRaw) f19
+                     then let (df, fa) = appendFreshNode 0 elemTy 3 [ld2, rMax] (InstAlu AluFSub) f16
+                          in appendFreshNode 0 elemTy 3 [df] (InstAlu AluExp) fa
+                     else appendFreshNode 0 elemTy 3 [rMax, ld2] (InstAlu AluSub) f16
+      (r3t, f18) = appendFreshNode 0 TUnit 3 [val2] InstReturn f17
+      (rSum,f19) = appendFreshNode 0 elemTy 1 [cC, zS] (InstReduce AcAdd 3) f18
+      (stO, f20) = appendFreshNode 0 TUnit 1 [pOut, pRow, rSum] (InstStore StoreRaw) f19
       (r1t, f21) = emitUnitReturn 1 f20
-      (rngR,f22) = appendFreshNode OpRange 0 TUnit 0 [cR] (ArgRange AxisLoop 1) f21
+      (rngR,f22) = appendFreshNode 0 TUnit 0 [cR] (InstRange AxisLoop 1) f21
       (r0t, f23) = emitUnitReturn 0 f22
       rgns = [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pOut] [rngR]          r0t
              , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow]     [rMax, rSum, stO] r1t

@@ -361,7 +361,7 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                            if isNil extraArgs then coerceUnionVal fc chkUid fnInfo.retTy expTy b3
                            else applyClosureArgs cb fc lenv chkUid fnInfo.retTy (Just retT) extraArgs b3
               in do
-                mUntrustedRw <- checkUntrustedPremise fullN fc gdef callArgs lenv
+                mUntrustedRw <- checkUntrustedPremise fullN gdef callArgs lenv
                 bindL (partitionCallArgs fc ar gdef.type callArgs lenv) $ \(sArgs, rtTerms, retT) =>
                   if isNil rtTerms && not (isNil extraArgs)
                     then case !(tryUnfoldStaticApp fc fullN callArgs lenv) of

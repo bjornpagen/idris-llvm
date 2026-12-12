@@ -44,7 +44,7 @@ rewriteAppliesInFnST famsTbl fg =
                   mfam <- lookupST famsTbl cid
                   case mfam of
                     Just fam => do
-                      _ <- pushSTVec outNodes ({ op := OpCall, arg := ArgCall fam.dispatchFnIdx fam.dispatchName } nd)
+                      _ <- pushSTVec outNodes ({ instr := InstCall fam.dispatchFnIdx fam.dispatchName } nd)
                       _ <- pushSTVec dispIds nd.nodeId
                       modifySTRef cntRef S
                     Nothing => do _ <- pushSTVec outNodes nd; pure ()
@@ -99,13 +99,13 @@ promoteTailAppliesFnST allFnsTbl dispIds fg =
               (do mcnd <- lookupST nm cid
                   case mcnd of
                     Just cnd =>
-                      case (cnd.op, cnd.arg) of
-                        (OpCall, ArgCall dispIdx _) => do
+                      case cnd.instr of
+                        InstCall dispIdx dispName => do
                           mDisp <- lookupST allFnsTbl dispIdx
                           case mDisp of
                             Just disp =>
                               ifST (disp.retTy == fg.retTy && length cnd.src == length disp.params)
-                                (do insertST upds term.nodeId ({ op := OpTailCall, ty := TUnit, src := cnd.src, arg := cnd.arg } term)
+                                (do insertST upds term.nodeId ({ instr := InstTailCall dispIdx dispName, ty := TUnit, src := cnd.src } term)
                                     setBitST rmBits cid
                                     writeSTRef promRef True
                                     _ <- pushSTVec rgnsOut ({ stmts := initSafe rn.stmts } rn); pure ())

@@ -80,50 +80,19 @@ verifyModule ph m = do
               Right (MkVerifiedList (MkVerifiedFn ph g' :: vs) (AVCons Refl okRest))
             else Left (ErrPhaseViolation ph OpConst 0)
 
-||| Strict Perceus linear ownership check across every function in `m`.
+verifyOwnership : (Ty -> Bool) -> Phase -> UIRModule -> Either OwnershipError ()
+verifyOwnership managed ph m =
+  let sigs = moduleFnSigs m
+  in traverse_ (verifyPerceus managed ph sigs) m.fns
+
 public export
 verifyModulePerceusStrict : Phase -> UIRModule -> Either OwnershipError ()
-verifyModulePerceusStrict ph m = go (moduleFnSigs m) m.fns
-  where
-    go : List FnSig -> List FnGraph -> Either OwnershipError ()
-    go _ [] = Right ()
-    go sigs (fg :: rest) = do
-      verifyPerceus ph sigs fg
-      go sigs rest
+verifyModulePerceusStrict = verifyOwnership isManagedTy
 
-fnUsesUnboxedSum : LayoutTable -> FnGraph -> Bool
-fnUsesUnboxedSum layouts fg =
-  any (\nd => tyHasUnboxedSum nd.ty) fg.nodes ||
-  any (\(t, _) => tyHasUnboxedSum t) fg.params ||
-  tyHasUnboxedSum fg.retTy
-  where
-    mutual
-      tyHasUnboxedSum : Ty -> Bool
-      tyHasUnboxedSum (TSum sid) =
-        case findSum sid layouts of
-          Just si => si.maxCellBytes == 0
-          Nothing => False
-      tyHasUnboxedSum (TProd es) = anyUnboxed es
-      tyHasUnboxedSum _ = False
-
-      anyUnboxed : List Ty -> Bool
-      anyUnboxed [] = False
-      anyUnboxed (e :: es) = tyHasUnboxedSum e || anyUnboxed es
-
-||| Layout-aware Perceus ownership check: verifies every heap-managed function
-||| in `m` with `UOp.Arena.verifyPerceus`.
+||| Unboxed values carry no reference count. Their neighbours still do.
 public export
 verifyModulePerceus : Phase -> LayoutTable -> UIRModule -> Either OwnershipError ()
-verifyModulePerceus ph layouts m = go (moduleFnSigs m) m.fns
-  where
-    go : List FnSig -> List FnGraph -> Either OwnershipError ()
-    go _ [] = Right ()
-    go sigs (fg :: rest) =
-      if fnUsesUnboxedSum layouts fg
-        then go sigs rest
-        else do
-          verifyPerceus ph sigs fg
-          go sigs rest
+verifyModulePerceus ph layouts = verifyOwnership (\t => isTrackedLayoutTy t layouts) ph
 
 -- Pipeline error, stats & phase-witnessed result
 

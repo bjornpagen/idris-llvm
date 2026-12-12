@@ -157,13 +157,13 @@ narrowKernelFn newtypes fg =
                              else Owned
                   in (nt, om)) [0 .. minus (length fg.params) 1] fg.params
       nodes2 = map (\nd =>
-                 if nd.op == OpParam && nd.home == fg.root then
-                   case nd.arg of
-                     ArgParamSlot sl _ =>
+                 if nd.home == fg.root then
+                   case nd.instr of
+                     InstParam sl _ =>
                        let om = if isArrayTy nd.ty
                                   then (if SS.contains sl written then Unique else Borrow)
                                   else Owned
-                       in { arg := ArgParamSlot sl om } nd
+                       in { instr := InstParam sl om } nd
                      _ => nd
                  else nd) nodes1
   in { params := params1, retTy := narrowTy newtypes fg.retTy, nodes := nodes2, regions := rgns1 } fg
@@ -192,8 +192,8 @@ narrowKernelFn newtypes fg =
       else if isNamedExt "idris_rt_big_pred" nd then
         case nd.src of
           [xId] =>
-            let oneNd = MkUOpNode nid OpConst 0 (TInt W64 Signed) nd.home [] (ArgConst (CBits W64 Signed 1))
-                subNd = MkUOpNode nd.nodeId OpAlu 0 (TInt W64 Signed) nd.home [xId, nid] (ArgAlu AluSub)
+            let oneNd = MkUOpNode nid 0 (TInt W64 Signed) nd.home [] (InstConst (CBits W64 Signed 1))
+                subNd = MkUOpNode nd.nodeId 0 (TInt W64 Signed) nd.home [xId, nid] (InstAlu AluSub)
             in (subNd :: oneNd :: acc, sub, drp, SS.insert nd.nodeId pur, S nid)
           _ => ({ ty := narrowTy newtypes nd.ty } nd :: acc, sub, drp, pur, nid)
       else if isNamedExt "idris_rt_big_cmp" nd then
@@ -202,20 +202,20 @@ narrowKernelFn newtypes fg =
             let eqId = nid
                 zId  = S nid
                 oId  = S (S nid)
-                eqNd = MkUOpNode eqId OpAlu 0 TBool nd.home [aId, bId] (ArgAlu AluEq)
-                zNd  = MkUOpNode zId OpConst 0 (TInt W32 Signed) nd.home [] (ArgConst (CBits W32 Signed 0))
-                oNd  = MkUOpNode oId OpConst 0 (TInt W32 Signed) nd.home [] (ArgConst (CBits W32 Signed 1))
-                whNd = MkUOpNode nd.nodeId OpWhere 0 (TInt W32 Signed) nd.home [eqId, zId, oId] ArgNone
+                eqNd = MkUOpNode eqId 0 TBool nd.home [aId, bId] (InstAlu AluEq)
+                zNd  = MkUOpNode zId 0 (TInt W32 Signed) nd.home [] (InstConst (CBits W32 Signed 0))
+                oNd  = MkUOpNode oId 0 (TInt W32 Signed) nd.home [] (InstConst (CBits W32 Signed 1))
+                whNd = MkUOpNode nd.nodeId 0 (TInt W32 Signed) nd.home [eqId, zId, oId] InstWhere
             in (whNd :: oNd :: zNd :: eqNd :: acc, sub, drp, SS.insert nd.nodeId pur, S (S (S nid)))
           _ => ({ ty := narrowTy newtypes nd.ty } nd :: acc, sub, drp, pur, nid)
       else case (nd.op, nd.arg) of
         (OpConst, ArgConst (CF64 bits)) =>
           let b32  : Integer = cast (f64BitsToF32Bits bits)
-              cNd  = MkUOpNode nid OpConst 0 (TInt W32 Unsigned) nd.home [] (ArgConst (CBits W32 Unsigned b32))
-              bcNd = MkUOpNode nd.nodeId OpCast 0 TF32 nd.home [nid] (ArgCast CastBitcast)
+              cNd  = MkUOpNode nid 0 (TInt W32 Unsigned) nd.home [] (InstConst (CBits W32 Unsigned b32))
+              bcNd = MkUOpNode nd.nodeId 0 TF32 nd.home [nid] (InstCast CastBitcast)
           in (bcNd :: cNd :: acc, sub, drp, pur, S nid)
         (OpConst, ArgConst (CBig v)) =>
-          let iNd = MkUOpNode nd.nodeId OpConst 0 (TInt W64 Signed) nd.home [] (ArgConst (CBits W64 Signed v))
+          let iNd = MkUOpNode nd.nodeId 0 (TInt W64 Signed) nd.home [] (InstConst (CBits W64 Signed v))
           in (iNd :: acc, sub, drp, pur, nid)
         _ =>
           ({ ty := narrowTy newtypes nd.ty } nd :: acc, sub, drp, pur, nid)
@@ -304,7 +304,7 @@ promoteCountedLoop axis fg = do
   let bodyRId = S (maxRgnId fg)
       nid0    = S (maxNodeId fg)
       ivId    = nid0
-      ivNd    = MkUOpNode ivId OpParam 0 (TInt W64 Signed) bodyRId [] (ArgParamSlot 0 Owned)
+      ivNd    = MkUOpNode ivId 0 (TInt W64 Signed) bodyRId [] (InstParam 0 Owned)
   -- Partition classified loop params
   let (mExt, mRed, deadSet, sub0, extraBodyNodes, nid1) = buildRoles nMap bodyRId ivId (S nid0) roles
   extId <- maybe (Left ("no countdown param found in " ++ fg.fnName)) Right mExt
@@ -316,27 +316,27 @@ promoteCountedLoop axis fg = do
   case mRed of
     Just (initAcc, stepVal, accTy) =>
       let bodyRetId = nid1
-          bodyRetNd = MkUOpNode bodyRetId OpReturn 0 TUnit bodyRId [subst stepVal] ArgNone
+          bodyRetNd = MkUOpNode bodyRetId 0 TUnit bodyRId [subst stepVal] InstReturn
           bodyRgn   = MkRegionNode bodyRId (Just fg.root) RgnReduceBody [ivId] stepStmts bodyRetId
           redId     = S nid1
-          redNd     = MkUOpNode redId OpReduce 0 accTy fg.root [extId, initAcc] (ArgReduce AcAdd bodyRId)
+          redNd     = MkUOpNode redId 0 accTy fg.root [extId, initAcc] (InstReduce AcAdd bodyRId)
           rootRetId = S (S nid1)
-          rootRetNd = MkUOpNode rootRetId OpReturn 0 TUnit fg.root [redId] ArgNone
+          rootRetNd = MkUOpNode rootRetId 0 TUnit fg.root [redId] InstReturn
           rootRgn   = MkRegionNode fg.root Nothing RgnFnBody rootR.params [redId] rootRetId
           allNodes  = rootKeep ++ [redNd, rootRetNd, ivNd] ++ extraBodyNodes ++ stepKeep ++ [bodyRetNd]
       in Right ({ nodes := allNodes, regions := [rootRgn, bodyRgn] } fg)
     Nothing =>
       let bodyUnitId = nid1
-          bodyUnitNd = MkUOpNode bodyUnitId OpConst 0 TUnit bodyRId [] (ArgConst CUnit)
+          bodyUnitNd = MkUOpNode bodyUnitId 0 TUnit bodyRId [] (InstConst CUnit)
           bodyRetId  = S nid1
-          bodyRetNd  = MkUOpNode bodyRetId OpReturn 0 TUnit bodyRId [bodyUnitId] ArgNone
+          bodyRetNd  = MkUOpNode bodyRetId 0 TUnit bodyRId [bodyUnitId] InstReturn
           bodyRgn    = MkRegionNode bodyRId (Just fg.root) RgnRangeBody [ivId] stepStmts bodyRetId
           rngId      = S (S nid1)
-          rngNd      = MkUOpNode rngId OpRange 0 TUnit fg.root [extId] (ArgRange axis bodyRId)
+          rngNd      = MkUOpNode rngId 0 TUnit fg.root [extId] (InstRange axis bodyRId)
           rootUnitId = S (S (S nid1))
-          rootUnitNd = MkUOpNode rootUnitId OpConst 0 TUnit fg.root [] (ArgConst CUnit)
+          rootUnitNd = MkUOpNode rootUnitId 0 TUnit fg.root [] (InstConst CUnit)
           rootRetId  = S (S (S (S nid1)))
-          rootRetNd  = MkUOpNode rootRetId OpReturn 0 TUnit fg.root [rootUnitId] ArgNone
+          rootRetNd  = MkUOpNode rootRetId 0 TUnit fg.root [rootUnitId] InstReturn
           rootRgn    = MkRegionNode fg.root Nothing RgnFnBody rootR.params [rngId] rootRetId
           allNodes   = rootKeep ++ [rngNd, rootUnitNd, rootRetNd, ivNd] ++ extraBodyNodes ++ stepKeep ++ [bodyUnitNd, bodyRetNd]
       in Right ({ nodes := allNodes, regions := [rootRgn, bodyRgn] } fg)
@@ -356,21 +356,13 @@ promoteCountedLoop axis fg = do
              if isConstI64 nMap 0 baseV then
                (mE, mR, SS.insert deadAdd dead, SM.insert lp ivId sub, extra, nid')
              else
-               let curNd = MkUOpNode nid' OpAlu 0 (TInt W64 Signed) bR [baseV, ivId] (ArgAlu AluAdd)
+               let curNd = MkUOpNode nid' 0 (TInt W64 Signed) bR [baseV, ivId] (InstAlu AluAdd)
                in (mE, mR, SS.insert deadAdd dead, SM.insert lp nid' sub, curNd :: extra, S nid')
            RoleReduceAdd initAcc stepV deadFAdd =>
              let accTy = maybe TF32 (.ty) (SM.lookup lp nMap)
              in (mE, Just (initAcc, stepV, accTy), SS.insert deadFAdd dead, sub, extra, nid')
 
 -- 4. Pass 3: Structured Single-Region Call Inliner
-
-remapArgRgn : (RegionId -> RegionId) -> ArgPayload -> ArgPayload
-remapArgRgn f (ArgRange ax r)      = ArgRange ax (f r)
-remapArgRgn f (ArgReduce ac r)     = ArgReduce ac (f r)
-remapArgRgn f (ArgRegion r)        = ArgRegion (f r)
-remapArgRgn f (ArgJump r)          = ArgJump (f r)
-remapArgRgn f (ArgSwitch arms d)   = ArgSwitch (map (\(k, r) => (k, f r)) arms) (f d)
-remapArgRgn _ a                    = a
 
 inlineOneCall : FnGraph -> FnGraph -> Either String FnGraph
 inlineOneCall caller callee =
@@ -395,8 +387,8 @@ inlineOneCall caller callee =
           cRootParamSet = foldl (\s, p => SS.insert p s) SS.empty cRoot.params
           remappedCalleeNodes =
             map (\n =>
-              MkUOpNode (nOff + n.nodeId) n.op n.flags n.ty (mapR n.home)
-                (map mapN n.src) (remapArgRgn mapR n.arg))
+              MkUOpNode (nOff + n.nodeId) n.flags n.ty (mapR n.home)
+                (map mapN n.src) (mapInstrRegions mapR n.instr))
               (filter (\n => n.nodeId /= cRoot.term && not (SS.contains n.nodeId cRootParamSet)) callee.nodes)
           remappedCalleeRgns =
             map (\r =>
@@ -432,8 +424,8 @@ inlineOneCall caller callee =
 setOuterRangeAxes : AxisKind -> FnGraph -> FnGraph
 setOuterRangeAxes ax fg =
   { nodes := map (\n =>
-      case (n.op, n.arg) of
-        (OpRange, ArgRange _ br) => { arg := ArgRange ax br } n
+      case n.instr of
+        InstRange _ br => { instr := InstRange ax br } n
         _ => n) fg.nodes } fg
 
 specializeScalarParams : List (Nat, Integer) -> FnGraph -> FnGraph
@@ -458,7 +450,7 @@ specializeScalarParams specs fg =
     buildSpecs slotMap rootR ((sl, val) :: rest) s cs nid =
       case SM.lookup sl slotMap of
         Just pid =>
-          let cNd = MkUOpNode nid OpConst 0 (TInt W64 Signed) rootR [] (ArgConst (CBits W64 Signed val))
+          let cNd = MkUOpNode nid 0 (TInt W64 Signed) rootR [] (InstConst (CBits W64 Signed val))
           in buildSpecs slotMap rootR rest (SM.insert pid nid s) (cNd :: cs) (S nid)
         Nothing => buildSpecs slotMap rootR rest s cs nid
 

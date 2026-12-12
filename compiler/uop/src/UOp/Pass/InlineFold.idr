@@ -115,8 +115,8 @@ foldLocalConFieldsST sumTbl fg0 =
                   (OpTag, [src0]) => do
                     kc <- findKnownConST rLim nm rm nd.home src0
                     whenJustST kc (\(_, cid, _) => do
-                      let cNd = MkUOpNode nd.nodeId OpConst 0 (TInt W32 Unsigned) nd.home []
-                                  (ArgConst (CBits W32 Unsigned (cast cid)))
+                      let cNd = MkUOpNode nd.nodeId 0 (TInt W32 Unsigned) nd.home []
+                                  (InstConst (CBits W32 Unsigned (cast cid)))
                       insertST tConsts nd.nodeId cNd
                       setBitST erased nd.nodeId; writeSTRef hasErRef True
                       writeSTRef progRef True)
@@ -128,7 +128,7 @@ foldLocalConFieldsST sumTbl fg0 =
             hasEr  <- readSTRef hasErRef
             nds' <- mapListST (\nd => do
               k <- testBitST killed nd.nodeId
-              ifST k (pure (MkUOpNode nd.nodeId OpConst 0 TUnit nd.home [] (ArgConst CUnit))) (do
+              ifST k (pure (MkUOpNode nd.nodeId 0 TUnit nd.home [] (InstConst CUnit))) (do
                 mc <- lookupST tConsts nd.nodeId
                 case mc of
                   Just cNd => pure cNd
@@ -188,7 +188,7 @@ foldConstSwitchesST fg0 =
         Just (rn, cr) => do
           let chosen = cr.rgnId
               nds' = map (\nd =>
-                       if nd.nodeId == rn.term then MkUOpNode nd.nodeId OpConst 0 TUnit rn.rgnId [] (ArgConst CUnit)
+                       if nd.nodeId == rn.term then MkUOpNode nd.nodeId 0 TUnit rn.rgnId [] (InstConst CUnit)
                        else if nd.home == chosen then { home := rn.rgnId } nd
                        else nd) g.nodes
               rn' = { stmts := rn.stmts ++ cr.stmts, term := cr.term } rn

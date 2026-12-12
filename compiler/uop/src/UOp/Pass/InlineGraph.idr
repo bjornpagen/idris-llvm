@@ -95,21 +95,8 @@ buildSumCtorsTblST sums = do
   pure tbl
 
 public export
-remapArgPayloadST : STTable s RegionId -> ArgPayload -> ST s ArgPayload
-remapArgPayloadST rm (ArgRegion r)       = do r' <- lookupOrST rm r r; pure (ArgRegion r')
-remapArgPayloadST rm (ArgJump r)         = do r' <- lookupOrST rm r r; pure (ArgJump r')
-remapArgPayloadST rm (ArgSwitch arms d)  = do
-  arms' <- mapListST (\(k, r) => do r' <- lookupOrST rm r r; pure (k, r')) arms
-  d' <- lookupOrST rm d d
-  pure (ArgSwitch arms' d')
-remapArgPayloadST rm (ArgWait r c)       = do r' <- lookupOrST rm r r; c' <- lookupOrST rm c c; pure (ArgWait r' c')
-remapArgPayloadST rm (ArgLambda cid r)   = do r' <- lookupOrST rm r r; pure (ArgLambda cid r')
-remapArgPayloadST rm (ArgMemoDelay fl r) = do r' <- lookupOrST rm r r; pure (ArgMemoDelay fl r')
-remapArgPayloadST rm (ArgArrayBuild k r) = do r' <- lookupOrST rm r r; pure (ArgArrayBuild k r')
-remapArgPayloadST rm (ArgRange ax r)     = do r' <- lookupOrST rm r r; pure (ArgRange ax r')
-remapArgPayloadST rm (ArgReduce op r)    = do r' <- lookupOrST rm r r; pure (ArgReduce op r')
-remapArgPayloadST rm (ArgArrayUpdate r)  = do r' <- lookupOrST rm r r; pure (ArgArrayUpdate r')
-remapArgPayloadST _  other               = pure other
+remapInstructionST : STTable s RegionId -> Instruction -> ST s Instruction
+remapInstructionST rm = traverseInstrRegions (\r => lookupOrST rm r r)
 
 public export
 resolveSubstST : Nat -> STTable s UOpId -> UOpId -> ST s UOpId
@@ -227,8 +214,8 @@ normalizeDenseIds fg =
         id' <- lookupOrST nMap n.nodeId n.nodeId
         hm' <- lookupOrST rMap n.home n.home
         ss' <- mapListST (\u => lookupOrST nMap u u) n.src
-        ag' <- remapArgPayloadST rMap n.arg
-        pure (MkUOpNode id' n.op n.flags n.ty hm' ss' ag')) fg.nodes
+        inst <- remapInstructionST rMap n.instr
+        pure (MkUOpNode id' n.flags n.ty hm' ss' inst)) fg.nodes
       rgs' <- mapListST (\r => do
         id' <- lookupOrST rMap r.rgnId r.rgnId
         p'  <- case r.parent of Nothing => pure Nothing; Just p => do pm <- lookupOrST rMap p p; pure (Just pm)

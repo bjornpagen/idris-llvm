@@ -63,7 +63,7 @@ wrapIOAction capArgs hasWorld expTy emitAct b0 =
     (False, TClosure cid) =>
       let (lamR, pIds, b1) = enterSubRegion RgnLambda ((TUnit, Owned) :: map (\(_, t) => (t, Owned)) capArgs) b0
           (resUid, b2)     = emitAct (drop 1 pIds) b1
-          (_, b3)          = finishSubRegion OpReturn [resUid] ArgNone b2
+          (_, b3)          = finishSubRegion (InstReturn, [resUid], b2)
       in ok (emitLambdaStmt cid lamR (map fst capArgs) b3)
     _ => ok (emitAct (map fst capArgs) b0)
 

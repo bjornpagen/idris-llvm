@@ -58,10 +58,10 @@ nextRegionIdT fg = go 0 fg.regions
     go acc (r :: rs) = go (max acc (S r.rgnId)) rs
 
 public export
-appendFreshNode : Op -> Bits16 -> Ty -> RegionId -> List UOpId -> ArgPayload -> FnGraph -> (UOpId, FnGraph)
-appendFreshNode op flags ty home srcs arg fg =
+appendFreshNode : Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> FnGraph -> (UOpId, FnGraph)
+appendFreshNode flags ty home srcs ins fg =
   let nid = nextNodeIdT fg
-      nd  = MkUOpNode nid op flags ty home srcs arg
+      nd  = MkUOpNode nid flags ty home srcs ins
   in (nid, { nodes := fg.nodes ++ [nd] } fg)
 
 public export
@@ -158,11 +158,11 @@ loadFnArenaST fg = do
   pure (MkSTFnArena fg.fnName pRef fg.retTy rtRef nMap nOrd rMap rOrd nxtN nxtR)
 
 public export
-appendFreshNodeST : STFnArena s -> Op -> Bits16 -> Ty -> RegionId -> List UOpId -> ArgPayload -> ST s UOpId
-appendFreshNodeST arena op flags ty home srcs arg = do
+appendFreshNodeST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> ST s UOpId
+appendFreshNodeST arena flags ty home srcs ins = do
   nid <- readSTRef arena.nextNode
   writeSTRef arena.nextNode (S nid)
-  insertNatMap arena.nodeMap nid (MkUOpNode nid op flags ty home srcs arg)
+  insertNatMap arena.nodeMap nid (MkUOpNode nid flags ty home srcs ins)
   _ <- pushSTVec arena.nodeOrder nid
   pure nid
 
@@ -449,28 +449,28 @@ record StateLoopInfo where
   loopStateId : UOpId
 
 public export
-wrapFnBodyInStateLoopST : STFnArena s -> Ty -> OwnershipMode -> Op -> ArgPayload -> Bool -> ST s StateLoopInfo
-wrapFnBodyInStateLoopST arena stateTy stateMode initOp initArg addInitStmt = do
+wrapFnBodyInStateLoopST : STFnArena s -> Ty -> OwnershipMode -> Instruction -> Bool -> ST s StateLoopInfo
+wrapFnBodyInStateLoopST arena stateTy stateMode ins addInitStmt = do
   loopR <- readSTRef arena.rootRef
   newRootR <- readSTRef arena.nextRgn
   writeSTRef arena.nextRgn (S newRootR)
-  initStateId <- appendFreshNodeST arena initOp 0 stateTy newRootR [] initArg
+  initStateId <- appendFreshNodeST arena 0 stateTy newRootR [] ins
   ps <- readSTRef arena.paramsRef
   entryParamsVec <- newSTVec (max 4 (length ps))
   idxRef <- newSTRef (the Nat 0)
   forEachST ps (\(ty, mode) => do
     idx <- readSTRef idxRef
     writeSTRef idxRef (S idx)
-    pid <- appendFreshNodeST arena OpParam 0 ty newRootR [] (ArgParamSlot idx mode)
+    pid <- appendFreshNodeST arena 0 ty newRootR [] (InstParam idx mode)
     _ <- pushSTVec entryParamsVec pid
     pure ())
   entryParams <- toListSTVec entryParamsVec
   let initArgs = initStateId :: entryParams
-  loopOpId <- appendFreshNodeST arena OpLoop nfTrmcLoop TUnit newRootR initArgs (ArgRegion loopR)
-  jumpId   <- appendFreshNodeST arena OpJump 0          TUnit newRootR initArgs (ArgJump loopR)
+  loopOpId <- appendFreshNodeST arena nfTrmcLoop TUnit newRootR initArgs (InstLoop loopR)
+  jumpId   <- appendFreshNodeST arena 0 TUnit newRootR initArgs (InstJump loopR)
   let entryStmts = if addInitStmt then [initStateId, loopOpId] else [loopOpId]
   let entryRn = MkRegionNode newRootR Nothing RgnFnBody entryParams entryStmts jumpId
-  loopStateId <- appendFreshNodeST arena OpParam 0 stateTy loopR [] (ArgParamSlot 0 stateMode)
+  loopStateId <- appendFreshNodeST arena 0 stateTy loopR [] (InstParam 0 stateMode)
   mLoopRn <- lookupRegionST arena loopR
   whenJustST mLoopRn (\loopRn => do
     sIdxRef <- newSTRef (the Nat 1)
@@ -480,7 +480,7 @@ wrapFnBodyInStateLoopST arena stateTy stateMode initOp initArg addInitStmt = do
       mPn <- lookupNodeST arena pid
       whenJustST mPn (\pn =>
         case pn.arg of
-          ArgParamSlot _ m => putNodeST arena ({ arg := ArgParamSlot sIdx m } pn)
+          ArgParamSlot _ m => putNodeST arena ({ instr := InstParam sIdx m } pn)
           _                => pure ()))
     putRegionST arena ({ parent := Just newRootR
                        , kind   := RgnLoop
@@ -495,8 +495,8 @@ rewriteTermToJumpST : STFnArena s -> UOpId -> UOpId -> List UOpId -> RegionId ->
 rewriteTermToJumpST arena termId stateVal args loopR = do
   mTn <- lookupNodeST arena termId
   whenJustST mTn (\tn =>
-    putNodeST arena ({ op := OpJump, ty := TUnit, flags := 0
-                     , src := stateVal :: args, arg := ArgJump loopR } tn))
+    putNodeST arena ({ ty := TUnit, flags := 0
+                     , src := stateVal :: args, instr := InstJump loopR } tn))
 
 public export
 rewriteStateLoopExitsST : STFnArena s -> STBitSet s -> StateLoopInfo ->
@@ -525,11 +525,11 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
               (OpTailCall, tcSrc, ArgCall cid nm) =>
                 ifST (nm == arena.fnName && length tcSrc == paramLen)
                   (rewriteTermToJumpST arena rn.term lp.loopStateId tcSrc lp.loopR)
-                  (do callId <- appendFreshNodeST arena OpCall 0 arena.retTy rid tcSrc (ArgCall cid nm)
+                  (do callId <- appendFreshNodeST arena 0 arena.retTy rid tcSrc (InstCall cid nm)
                       mRn1 <- lookupRegionST arena rid
                       whenJustST mRn1 (\rn1 => putRegionST arena ({ stmts := rn1.stmts ++ [callId] } rn1))
                       resId <- finishVal rid callId True
-                      putNodeST arena (MkUOpNode rn.term OpReturn 0 TUnit rid [resId] ArgNone))
+                      putNodeST arena (MkUOpNode rn.term 0 TUnit rid [resId] InstReturn))
               _ => pure ()))))
 
 -- Interprocedural call-graph Iterative Tarjan SCC in Linear.ST (`STBitMatrix` + `STIdTable` + `STVec`)
@@ -786,12 +786,12 @@ lowerSelfTailLoopInFn fg0 =
         forEachST fg0.params (\(ty, mode) => do
           idx <- readSTRef idxRef
           writeSTRef idxRef (S idx)
-          pid <- appendFreshNodeST arena OpParam 0 ty newRootR [] (ArgParamSlot idx mode)
+          pid <- appendFreshNodeST arena 0 ty newRootR [] (InstParam idx mode)
           _ <- pushSTVec entryParamsVec pid
           pure ())
         entryParams <- toListSTVec entryParamsVec
-        loopOpId <- appendFreshNodeST arena OpLoop nfTrmcLoop TUnit newRootR entryParams (ArgRegion loopR)
-        jumpId   <- appendFreshNodeST arena OpJump 0          TUnit newRootR entryParams (ArgJump loopR)
+        loopOpId <- appendFreshNodeST arena nfTrmcLoop TUnit newRootR entryParams (InstLoop loopR)
+        jumpId   <- appendFreshNodeST arena 0 TUnit newRootR entryParams (InstJump loopR)
         let entryRn = MkRegionNode newRootR Nothing RgnFnBody entryParams [loopOpId] jumpId
         mLoopRn <- lookupRegionST arena loopR
         whenJustST mLoopRn (\loopRn =>
@@ -806,6 +806,6 @@ lowerSelfTailLoopInFn fg0 =
             whenJustST mRn (\rn => do
               mTn <- lookupNodeST arena rn.term
               whenJustST mTn (\tn =>
-                putNodeST arena ({ op := OpJump, ty := TUnit, flags := 0, arg := ArgJump loopR } tn)))))
+                putNodeST arena ({ ty := TUnit, flags := 0, instr := InstJump loopR } tn)))))
         fgOut <- freezeFnArenaST arena
         pure (Just fgOut))

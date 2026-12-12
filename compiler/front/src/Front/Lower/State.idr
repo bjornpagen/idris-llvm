@@ -94,6 +94,17 @@ record PolyApplySite where
   paDoneCnt  : Nat
 
 public export
+record ArgGrowth where
+  constructor MkArgGrowth
+  termNodes  : Nat
+  subKey     : String
+  chainDepth : Nat
+
+public export
+SpecStack : Type
+SpecStack = List (Name, List ArgGrowth)
+
+public export
 record LowerState where
   constructor MkLowerState
   scratchBuf  : Buffer
@@ -106,7 +117,7 @@ record LowerState where
   nextFn      : Nat
   fnMap       : SortedMap String FnInfo
   fnGraphs    : IntMap FnGraph
-  specStack   : List (Name, List (Nat, String))
+  specStack   : SpecStack
   userMods    : List ModuleIdent
   inUserCode  : Bool
   inDecEqCore : Bool
@@ -115,9 +126,6 @@ record LowerState where
   trustedMap  : SortedMap String Bool
   userCallFc  : Maybe FC
   inCovering  : Bool
-  premiseFc        : Maybe FC
-  premiseIsRw      : Bool
-  premiseFinClosed : Bool
   traceLower       : Bool
   curFnTy          : Maybe ClosedTerm
   curFnArity       : Nat
@@ -142,7 +150,7 @@ record LowerCallbacks where
   cbLowerExpr   : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
                   FnBuilder -> LowerM (UOpId, FnBuilder)
   cbLowerTail   : {0 vars : Scope} -> FC -> Bool -> LocalEnv vars -> Term vars ->
-                  LowerTarget -> FnBuilder -> LowerM (Op, List UOpId, ArgPayload, FnBuilder)
+                  LowerTarget -> FnBuilder -> LowerM RegionEnd
   cbLowerExecIO : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
                   FnBuilder -> LowerM (UOpId, FnBuilder)
 
@@ -284,51 +292,41 @@ tryUnfoldStaticApp fc fullN callArgs lenv = do
   let progressed = case fst (unwindApp unfolded) of Ref _ Func n' => n' /= fullN; _ => True
   pure (if progressed then Just unfolded else Nothing)
 
-||| Keep the checked sizes and keys for the next specialization on this path.
+||| Each slot remembers the longest chain ending at this specialization.
+||| A nearer embedding can belong to a shorter chain than an older one.
 public export total
-checkPolymorphicGrowth : FC -> Name -> List StaticArg -> List (Name, List (Nat, String)) ->
-                         Either FrontErr (List (Nat, String))
+checkPolymorphicGrowth : FC -> Name -> List StaticArg -> SpecStack -> Either FrontErr (List ArgGrowth)
 checkPolymorphicGrowth fc nm sArgs stack =
-  let current = map (\a => (staticArgSize a, staticArgSubKey a)) sArgs in
-  case checkStack [] stack current of
-    Nothing => Right current
-    Just prev => Left (refuse RefPolymorphism fc
-      ("repeated specialization growth in " ++ show nm ++ ", latest increase: "
-        ++ joinBy ", " (describe 1 sArgs prev current))
-      "keep recursive type arguments stable and pass changing state as runtime data")
+  slots 1 sArgs (mapMaybe (\(n, args) => if nm == n then Just args else Nothing) stack)
   where
-    grows : (Nat, String) -> (Nat, String) -> Bool
-    grows (pSz, pKey) (cSz, cKey) = pSz > 0 && cSz > pSz && isInfixOf pKey cKey
-
-    embedsGrowth : List (Nat, String) -> List (Nat, String) -> Bool
-    embedsGrowth (p :: ps) (c :: cs) = grows p c || embedsGrowth ps cs
-    embedsGrowth _ _ = False
+    -- Rows are newest first. Keep the nearest parent on ties and ignore
+    -- transparent wrappers whose canonical key did not change.
+    choose : Nat -> String -> Maybe ArgGrowth -> List ArgGrowth -> Maybe ArgGrowth
+    choose size key best [] = best
+    choose size key best (p :: _) =
+      if p.termNodes > 0 && p.termNodes < size && maybe True (\b => p.chainDepth > b.chainDepth) best
+         && p.subKey /= key && isInfixOf p.subKey key
+        then Just p else best
 
     kind : StaticArg -> String
     kind (SAStatic _ _) = "static term"
     kind (SACap _ tys) = "closure with " ++ show (length tys) ++ " captures"
     kind (SARuntime _) = "runtime argument"
 
-    describe : Nat -> List StaticArg -> List (Nat, String) -> List (Nat, String) -> List String
-    describe i (a :: args) (p :: ps) (c :: cs) =
-      let rest = describe (S i) args ps cs in
-      if grows p c
-        then ("slot " ++ show i ++ " (" ++ kind a ++ ") grew from " ++ show (fst p)
-              ++ " to " ++ show (fst c) ++ " term nodes") :: rest
-        else rest
-    describe _ _ _ _ = []
-
-    -- Different slots can grow at each step. The nearest match is the one
-    -- whose new sizes correspond to the actual arguments still in scope.
-    checkStack : List (List (Nat, String)) -> List (Name, List (Nat, String)) ->
-                 List (Nat, String) -> Maybe (List (Nat, String))
-    checkStack _ [] _ = Nothing
-    checkStack hits ((n', prevInfo) :: rs) curInfo =
-      if n' == nm && embedsGrowth prevInfo curInfo
-        then case hits of
-               [_, nearest] => Just nearest
-               _ => checkStack (prevInfo :: hits) rs prevInfo
-        else checkStack hits rs curInfo
+    slots : Nat -> List StaticArg -> List (List ArgGrowth) -> Either FrontErr (List ArgGrowth)
+    slots _ [] _ = Right []
+    slots i (a :: args) rows =
+      let size = staticArgSize a
+          key = staticArgSubKey a
+          parent = foldl (choose size key) Nothing rows
+          depth = maybe 0 (\p => S p.chainDepth) parent
+      in case parent of
+        Just (MkArgGrowth prev _ (S (S _))) => Left (refuse RefPolymorphism fc
+          ("repeated specialization growth in " ++ show nm ++ ", slot " ++ show i
+           ++ " (" ++ kind a ++ ") grew from " ++ show prev ++ " to " ++ show size
+           ++ " term nodes on the third increase")
+          "keep recursive type arguments stable and pass changing state as runtime data")
+        _ => (MkArgGrowth size key depth ::) <$> slots (S i) args (map (drop 1) rows)
 
 public export
 isTrustedTotal : GlobalDef -> Bool
@@ -341,14 +339,3 @@ public export
 crashLoc : LowerState -> FC -> Loc
 crashLoc st fc =
   if not (isUserFC st.userMods fc) then fcToLoc (fromMaybe fc st.userCallFc) else fcToLoc fc
-
-public export
-notePremiseFc : {auto ls : Ref LSt LowerState} -> Bool -> Bool -> Bool -> FC -> Core ()
-notePremiseFc overwrite isRw finClosed fc = do
-  st <- get LSt
-  when (isUserFC st.userMods fc) $
-    when (overwrite || isNothing st.premiseFc) $
-      put LSt ({ premiseFc := Just fc
-               , premiseIsRw := st.premiseIsRw || isRw
-               , premiseFinClosed := st.premiseFinClosed || finClosed
-               } st)

@@ -26,7 +26,7 @@ mkParams : Nat -> List (Ty, OwnershipMode) -> (List UOpId, List UOpNode)
 mkParams _ [] = ([], [])
 mkParams idx ((t, m) :: rest) =
   let (ids, nds) = mkParams (S idx) rest
-  in (idx :: ids, MkUOpNode idx OpParam 0 t 0 [] (ArgParamSlot idx m) :: nds)
+  in (idx :: ids, MkUOpNode idx 0 t 0 [] (InstParam idx m) :: nds)
 
 public export
 buildFusedDispatchST : FnGraph -> FnGraph -> String -> ST s (Maybe FnGraph)
@@ -48,7 +48,7 @@ buildFusedDispatchST calA calB name = do
                   extraBIds       = drop (length rA.params) pIds
                   tagId           = length pNodes
                   p0Out           = fromMaybe 0 (lookupAssoc pA0 pMapPairs)
-                  tagNd           = MkUOpNode tagId OpTag 0 (TInt W32 Unsigned) 0 [p0Out] ArgNone
+                  tagNd           = MkUOpNode tagId 0 (TInt W32 Unsigned) 0 [p0Out] InstTag
                   r0              = MkRegionNode 0 Nothing RgnFnBody pIds [tagId] 0
                   g0              = MkFnGraph name outParams calB.retTy 0 (pNodes ++ [tagNd]) [r0]
               cache <- newSTTable (maxRgnCapI calA.regions)
@@ -73,7 +73,7 @@ buildFusedDispatchST calA calB name = do
                               Nothing  => pure Nothing
                               Just tnA =>
                                 ifST (tnA.op == OpUnreachable || tnA.op == OpCrash) (do
-                                  let (tid, g2) = addDenseNode tnA.op tnA.flags tnA.ty dstArm [] tnA.arg g1
+                                  let (tid, g2) = addDenseNode tnA.flags tnA.ty dstArm [] tnA.instr g1
                                       rn'       = { term := tid } newR
                                   writeSTRef gRef ({ regions := replaceRegion rn' g2.regions } g2)
                                   pure (Just dstArm)) (
@@ -108,7 +108,7 @@ buildFusedDispatchST calA calB name = do
                                                     newSrc <- toListSTVec srcV
                                                     nid    <- readSTRef nextRef; writeSTRef nextRef (S nid)
                                                     insertST lMap sv nid
-                                                    _ <- pushSTVec ndsVec (MkUOpNode nid nd.op nd.flags nd.ty dstArm newSrc nd.arg)
+                                                    _ <- pushSTVec ndsVec (MkUOpNode nid nd.flags nd.ty dstArm newSrc nd.instr)
                                                     _ <- pushSTVec stVec nid; pure ())))
                                           ok1 <- readSTRef okRef
                                           ifST (not ok1) (pure Nothing) (
@@ -130,7 +130,7 @@ buildFusedDispatchST calA calB name = do
                                                               ifST (cf.op == OpConst) (do
                                                                 nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
                                                                 insertST lMap fv nid
-                                                                _ <- pushSTVec ndsVec (MkUOpNode nid cf.op cf.flags cf.ty dstArm cf.src cf.arg)
+                                                                _ <- pushSTVec ndsVec (MkUOpNode nid cf.flags cf.ty dstArm cf.src cf.instr)
                                                                 _ <- pushSTVec fVec nid; pure ())
                                                                 (writeSTRef okRef False)
                                                             Nothing => writeSTRef okRef False)))
@@ -167,7 +167,7 @@ buildFusedDispatchST calA calB name = do
                   Just defOut => do
                     armsOut <- toListSTVec armsVec
                     g2      <- readSTRef gRef
-                    let (swId, g3) = addDenseNode OpSwitch 0 TUnit 0 [tagId] (ArgSwitch armsOut defOut) g2
+                    let (swId, g3) = addDenseNode 0 TUnit 0 [tagId] (InstSwitch armsOut defOut) g2
                         r0' = case lookupRegion 0 g3.regions of Just r => { term := swId } r; Nothing => { term := swId } r0
                     pure (Just ({ regions := replaceRegion r0' g3.regions } g3)))
             _ => pure Nothing
@@ -259,8 +259,8 @@ fuseInCallerST env callerIdx = do
                                                       Nothing => pure False
                                                       Just (fIdx, fNm) => do
                                                         let newSrc = n1.src ++ drop 1 n2.src
-                                                        insertST cNM s2 ({ src := newSrc, arg := ArgCall fIdx fNm } n2)
-                                                        insertST cNM s1 (MkUOpNode s1 OpConst 0 TUnit rn.rgnId [] (ArgConst CUnit))
+                                                        insertST cNM s2 (retargetCall n2 fIdx fNm newSrc)
+                                                        insertST cNM s1 (MkUOpNode s1 0 TUnit rn.rgnId [] (InstConst CUnit))
                                                         decCallCountST env calAIdx; decCallCountST env calBIdx
                                                         incCallCountST env fIdx
                                                         modifySTRef env.statsRef (\st => { dispatchesFused $= S } st)

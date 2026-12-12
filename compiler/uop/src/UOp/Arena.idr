@@ -5,6 +5,7 @@
 ||| structural/type verifier, and post-memory Perceus linear ownership checker.
 module UOp.Arena
 
+import Control.Monad.Identity
 import Data.Bits
 import Data.List
 import Data.Maybe
@@ -113,27 +114,201 @@ public export
 Eq ArgPayload where
   (==) = eqArgPayload
 
-||| Flat UOp node matching `UOp(op, subop, flags, ty, home, src[], arg)`.
+||| Each instruction determines both its opcode and its operands on the wire.
+public export
+data Instruction : Type where
+  InstConst : ConstVal -> Instruction
+  InstParam : Nat -> OwnershipMode -> Instruction
+  InstAlu : AluOp -> Instruction
+  InstCast : CastOp -> Instruction
+  InstWhere : Instruction
+  InstGuard : GuardKind -> CrashCause -> Loc -> Instruction
+  InstJoin : RegionId -> Instruction
+  InstLoop : RegionId -> Instruction
+  InstSwitch : List (Integer, RegionId) -> RegionId -> Instruction
+  InstWait : RegionId -> RegionId -> Instruction
+  InstCon : (sumId : Nat) -> (ctorId : Nat) -> (holeMask : Bits64) -> Instruction
+  InstField : (sumId : Nat) -> (ctorId : Nat) -> (fieldIdx : Nat) -> Instruction
+  InstTag : Instruction
+  InstLambda : Nat -> RegionId -> Instruction
+  InstApply : Instruction
+  InstMemoDelay : Bool -> RegionId -> Instruction
+  InstMemoForce : MemoMode -> Loc -> Instruction
+  InstArrayBuild : Nat -> RegionId -> Instruction
+  InstArrayIndex : Instruction
+  InstArrayView : Nat -> Instruction
+  InstRange : AxisKind -> RegionId -> Instruction
+  InstReduce : AcOp -> RegionId -> Instruction
+  InstBarrier : MemScope -> Instruction
+  InstAlloc : AllocKind -> Instruction
+  InstLoad : LoadMode -> Instruction
+  InstStore : StoreMode -> Instruction
+  InstExchange : MemScope -> CacheHint -> Instruction
+  InstMma : MmaShape -> MmaDType -> Instruction
+  InstArrayUpdate : RegionId -> Instruction
+  InstShuffle : ShuffleMode -> Instruction
+  InstAsyncCopy : AsyncCopyKind -> Instruction
+  InstDup : Instruction
+  InstDrop : DropKind -> Instruction
+  InstIsUnique : Instruction
+  InstReset : Instruction
+  InstReuse : Nat -> Nat -> Bits64 -> Instruction
+  InstHole : HoleKind -> Instruction
+  InstFrameOp : FrameKind -> Nat -> Instruction
+  InstCall : Nat -> String -> Instruction
+  InstTailCall : Nat -> String -> Instruction
+  InstExtCall : Nat -> String -> Instruction
+  InstReturn : Instruction
+  InstJump : RegionId -> Instruction
+  InstCrash : CrashCause -> Loc -> Instruction
+  InstUnreachable : (trusted : Bool) -> Instruction
+
+public export
+instructionOp : Instruction -> Op
+instructionOp (InstConst _) = OpConst
+instructionOp (InstParam _ _) = OpParam
+instructionOp (InstAlu _) = OpAlu
+instructionOp (InstCast _) = OpCast
+instructionOp InstWhere = OpWhere
+instructionOp (InstGuard _ _ _) = OpGuard
+instructionOp (InstJoin _) = OpJoin
+instructionOp (InstLoop _) = OpLoop
+instructionOp (InstSwitch _ _) = OpSwitch
+instructionOp (InstWait _ _) = OpWait
+instructionOp (InstCon _ _ _) = OpCon
+instructionOp (InstField _ _ _) = OpField
+instructionOp InstTag = OpTag
+instructionOp (InstLambda _ _) = OpLambda
+instructionOp InstApply = OpApply
+instructionOp (InstMemoDelay _ _) = OpMemoDelay
+instructionOp (InstMemoForce _ _) = OpMemoForce
+instructionOp (InstArrayBuild _ _) = OpArrayBuild
+instructionOp InstArrayIndex = OpArrayIndex
+instructionOp (InstArrayView _) = OpArrayView
+instructionOp (InstRange _ _) = OpRange
+instructionOp (InstReduce _ _) = OpReduce
+instructionOp (InstBarrier _) = OpBarrier
+instructionOp (InstAlloc _) = OpAlloc
+instructionOp (InstLoad _) = OpLoad
+instructionOp (InstStore _) = OpStore
+instructionOp (InstExchange _ _) = OpExchange
+instructionOp (InstMma _ _) = OpMma
+instructionOp (InstArrayUpdate _) = OpArrayUpdate
+instructionOp (InstShuffle _) = OpShuffle
+instructionOp (InstAsyncCopy _) = OpAsyncCopy
+instructionOp InstDup = OpDup
+instructionOp (InstDrop _) = OpDrop
+instructionOp InstIsUnique = OpIsUnique
+instructionOp InstReset = OpReset
+instructionOp (InstReuse _ _ _) = OpReuse
+instructionOp (InstHole _) = OpHole
+instructionOp (InstFrameOp _ _) = OpFrameOp
+instructionOp (InstCall _ _) = OpCall
+instructionOp (InstTailCall _ _) = OpTailCall
+instructionOp (InstExtCall _ _) = OpExtCall
+instructionOp InstReturn = OpReturn
+instructionOp (InstJump _) = OpJump
+instructionOp (InstCrash _ _) = OpCrash
+instructionOp (InstUnreachable _) = OpUnreachable
+
+public export
+instructionArg : Instruction -> ArgPayload
+instructionArg (InstConst x0) = ArgConst x0
+instructionArg (InstParam x0 x1) = ArgParamSlot x0 x1
+instructionArg (InstAlu x0) = ArgAlu x0
+instructionArg (InstCast x0) = ArgCast x0
+instructionArg InstWhere = ArgNone
+instructionArg (InstGuard x0 x1 x2) = ArgGuard x0 x1 x2
+instructionArg (InstJoin x0) = ArgRegion x0
+instructionArg (InstLoop x0) = ArgRegion x0
+instructionArg (InstSwitch x0 x1) = ArgSwitch x0 x1
+instructionArg (InstWait x0 x1) = ArgWait x0 x1
+instructionArg (InstCon x0 x1 x2) = ArgCon x0 x1 x2
+instructionArg (InstField x0 x1 x2) = ArgField x0 x1 x2
+instructionArg InstTag = ArgNone
+instructionArg (InstLambda x0 x1) = ArgLambda x0 x1
+instructionArg InstApply = ArgNone
+instructionArg (InstMemoDelay x0 x1) = ArgMemoDelay x0 x1
+instructionArg (InstMemoForce x0 x1) = ArgMemoForce x0 x1
+instructionArg (InstArrayBuild x0 x1) = ArgArrayBuild x0 x1
+instructionArg InstArrayIndex = ArgNone
+instructionArg (InstArrayView x0) = ArgArrayView x0
+instructionArg (InstRange x0 x1) = ArgRange x0 x1
+instructionArg (InstReduce x0 x1) = ArgReduce x0 x1
+instructionArg (InstBarrier x0) = ArgBarrier x0
+instructionArg (InstAlloc x0) = ArgAlloc x0
+instructionArg (InstLoad x0) = ArgLoad x0
+instructionArg (InstStore x0) = ArgStore x0
+instructionArg (InstExchange x0 x1) = ArgAtomic x0 x1
+instructionArg (InstMma x0 x1) = ArgMma x0 x1
+instructionArg (InstArrayUpdate x0) = ArgArrayUpdate x0
+instructionArg (InstShuffle x0) = ArgShuffle x0
+instructionArg (InstAsyncCopy x0) = ArgAsyncCopy x0
+instructionArg InstDup = ArgNone
+instructionArg (InstDrop x0) = ArgDrop x0
+instructionArg InstIsUnique = ArgNone
+instructionArg InstReset = ArgNone
+instructionArg (InstReuse x0 x1 x2) = ArgReuse x0 x1 x2
+instructionArg (InstHole x0) = ArgHole x0
+instructionArg (InstFrameOp x0 x1) = ArgFrame x0 x1
+instructionArg (InstCall x0 x1) = ArgCall x0 x1
+instructionArg (InstTailCall x0 x1) = ArgCall x0 x1
+instructionArg (InstExtCall x0 x1) = ArgExtSym x0 x1
+instructionArg InstReturn = ArgNone
+instructionArg (InstJump x0) = ArgJump x0
+instructionArg (InstCrash x0 x1) = ArgCrash x0 x1
+instructionArg (InstUnreachable x0) = ArgUnreachable x0
+
+public export
+Eq Instruction where
+  a == b = instructionOp a == instructionOp b && instructionArg a == instructionArg b
+
+public export
+traverseInstrRegions : Applicative f => (RegionId -> f RegionId) -> Instruction -> f Instruction
+traverseInstrRegions f (InstJoin r) = InstJoin <$> f r
+traverseInstrRegions f (InstLoop r) = InstLoop <$> f r
+traverseInstrRegions f (InstJump r) = InstJump <$> f r
+traverseInstrRegions f (InstSwitch arms d) =
+  InstSwitch <$> traverse (\(k, r) => MkPair k <$> f r) arms <*> f d
+traverseInstrRegions f (InstWait r c) = InstWait <$> f r <*> f c
+traverseInstrRegions f (InstLambda cid r) = InstLambda cid <$> f r
+traverseInstrRegions f (InstMemoDelay caf r) = InstMemoDelay caf <$> f r
+traverseInstrRegions f (InstArrayBuild rank r) = InstArrayBuild rank <$> f r
+traverseInstrRegions f (InstArrayUpdate r) = InstArrayUpdate <$> f r
+traverseInstrRegions f (InstRange ax r) = InstRange ax <$> f r
+traverseInstrRegions f (InstReduce ac r) = InstReduce ac <$> f r
+traverseInstrRegions _ i = pure i
+
+public export
+mapInstrRegions : (RegionId -> RegionId) -> Instruction -> Instruction
+mapInstrRegions f i = runIdentity (traverseInstrRegions (Id . f) i)
+
 public export
 record UOpNode where
   constructor MkUOpNode
   nodeId : UOpId
-  op     : Op
   flags  : Bits16
   ty     : Ty
   home   : RegionId
   src    : List UOpId
-  arg    : ArgPayload
+  instr  : Instruction
+
+public export
+(.op) : UOpNode -> Op
+(.op) n = instructionOp n.instr
+
+public export
+(.arg) : UOpNode -> ArgPayload
+(.arg) n = instructionArg n.instr
 
 public export
 Eq UOpNode where
   a == b = a.nodeId == b.nodeId
-        && a.op     == b.op
         && a.flags  == b.flags
         && a.ty     == b.ty
         && a.home   == b.home
         && a.src    == b.src
-        && a.arg    == b.arg
+        && a.instr  == b.instr
 
 ||| Flat Region node matching `Region(parent, kind, params[], stmts[], term)`.
 public export
@@ -287,67 +462,65 @@ finishRegionState : RegionNode -> BuildState -> BuildState
 finishRegionState rn (MkBuildState nn nr ns rs sc) = MkBuildState nn nr ns (rn :: rs) (popScope sc)
 
 public export
-allocNode : Op -> Bits16 -> Ty -> RegionId -> List UOpId -> ArgPayload -> BuildState -> (UOpId, BuildState)
-allocNode o fl t r ss a (MkBuildState nn nr ns rs sc) =
-  (nn, MkBuildState (S nn) nr (MkUOpNode nn o fl t r ss a :: ns) rs sc)
+allocNode : Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> BuildState -> (UOpId, BuildState)
+allocNode fl t r ss ins (MkBuildState nn nr ns rs sc) =
+  (nn, MkBuildState (S nn) nr (MkUOpNode nn fl t r ss ins :: ns) rs sc)
 
 ||| Returns `(uid, wasFresh, st')` so freshly allocated heap-reading pure nodes
 ||| (`FIELD`, `TAG`, `ARRAY_INDEX`) can be anchored in `stmts` before any
 ||| subsequent `RESET`/`DROP`/`REUSE` destroys their source cell.
 public export
-emitConsed : PureKey -> Op -> Ty -> RegionId -> List UOpId -> ArgPayload -> BuildState -> (UOpId, Bool, BuildState)
-emitConsed key o t r ss a st =
+emitConsed : PureKey -> Ty -> RegionId -> List UOpId -> Instruction -> BuildState -> (UOpId, Bool, BuildState)
+emitConsed key t r ss ins st =
   case lookupScope key st.scopes of
     Just existing => (existing, False, st)
     Nothing =>
-      let (uid, st1) = allocNode o 0 t r ss a st
+      let (uid, st1) = allocNode 0 t r ss ins st
       in (uid, True, setScopes (insertScope key uid st1.scopes) st1)
 
 public export
 lowerPure : RegionId -> Env ctx UOpId -> PureExpr tenv ctx t -> BuildState -> (UOpId, Bool, BuildState)
 lowerPure r _ (EConst c) st =
-  emitConsed (PKConst c) OpConst (constTy c) r [] (ArgConst c) st
+  emitConsed (PKConst c) (constTy c) r [] (InstConst c) st
 lowerPure r env (EAluUnary op v resTy) st =
   let u = lookupVar env v
-  in emitConsed (PKAlu op resTy [u]) OpAlu resTy r [u] (ArgAlu op) st
+  in emitConsed (PKAlu op resTy [u]) resTy r [u] (InstAlu op) st
 lowerPure r env (EAluBin op v1 v2 resTy) st =
   let u1 = lookupVar env v1
       u2 = lookupVar env v2
-  in emitConsed (PKAlu op resTy [u1, u2]) OpAlu resTy r [u1, u2] (ArgAlu op) st
+  in emitConsed (PKAlu op resTy [u1, u2]) resTy r [u1, u2] (InstAlu op) st
 lowerPure r env (EAluDiv op a v1 (MkWitness v2)) st =
   let u1 = lookupVar env v1
       u2 = lookupVar env v2
-  in emitConsed (PKAlu op a [u1, u2]) OpAlu a r [u1, u2] (ArgAlu op) st
+  in emitConsed (PKAlu op a [u1, u2]) a r [u1, u2] (InstAlu op) st
 lowerPure r env (ECast cop v resTy) st =
   let u = lookupVar env v
-  in emitConsed (PKCast cop resTy u) OpCast resTy r [u] (ArgCast cop) st
+  in emitConsed (PKCast cop resTy u) resTy r [u] (InstCast cop) st
 lowerPure r env (EWhere a vc vt vf) st =
   let c = lookupVar env vc
       t = lookupVar env vt
       f = lookupVar env vf
-  in emitConsed (PKWhere a c t f) OpWhere a r [c, t, f] ArgNone st
+  in emitConsed (PKWhere a c t f) a r [c, t, f] InstWhere st
 lowerPure r env (EFieldVal sid cid fidx fty v) st =
   let u = lookupVar env v
-  in emitConsed (PKField sid cid fidx fty u) OpField fty r [u] (ArgField sid cid fidx) st
+  in emitConsed (PKField sid cid fidx fty u) fty r [u] (InstField sid cid fidx) st
 lowerPure r env (ETag v) st =
   let u = lookupVar env v
-  in emitConsed (PKTag u) OpTag (TInt W32 Unsigned) r [u] ArgNone st
+  in emitConsed (PKTag u) (TInt W32 Unsigned) r [u] InstTag st
 lowerPure r env (EArrayIndex a arr idxs) st =
   let ua = lookupVar env arr
       us = lookupVectVars env idxs
-  in emitConsed (PKArrayIndex a ua us) OpArrayIndex a r (ua :: us) ArgNone st
+  in emitConsed (PKArrayIndex a ua us) a r (ua :: us) InstArrayIndex st
 lowerPure r env (EArrayView a arr outRank off exts strs) st =
   let ua = lookupVar env arr
       uo = lookupVar env off
       ue = lookupVectVars env exts
       us = lookupVectVars env strs
       allSrc = ua :: uo :: (ue ++ us)
-  in emitConsed (PKArrayView outRank (TArray outRank a) allSrc)
-       OpArrayView (TArray outRank a) r allSrc (ArgArrayView outRank) st
+  in emitConsed (PKArrayView outRank (TArray outRank a) allSrc) (TArray outRank a) r allSrc (InstArrayView outRank) st
 lowerPure r env (EExtPure sym args) st =
   let us = lookupAllVars env args
-  in emitConsed (PKExtPure sym.symId sym.ret us)
-       OpExtCall sym.ret r us (ArgExtSym sym.symId sym.name) st
+  in emitConsed (PKExtPure sym.symId sym.ret us) sym.ret r us (InstExtCall sym.symId sym.name) st
 
 public export
 pureReadsHeap : PureExpr tenv ctx t -> Bool
@@ -365,7 +538,7 @@ allocParamsEnv : RegionId -> Nat -> (ps : List (Ty, OwnershipMode)) -> BuildStat
                  (List UOpId, Env (map Builtin.fst ps) UOpId, BuildState)
 allocParamsEnv _ _ [] st = ([], ENil, st)
 allocParamsEnv r idx ((t, m) :: rest) st =
-  let (u, st1) = allocNode OpParam 0 t r [] (ArgParamSlot idx m) st
+  let (u, st1) = allocNode 0 t r [] (InstParam idx m) st
       (us, envRest, st2) = allocParamsEnv r (S idx) rest st1
   in (u :: us, ECons u envRest, st2)
 
@@ -374,7 +547,7 @@ allocOwnedParamsEnv : RegionId -> Nat -> (ts : List Ty) -> BuildState ->
                       (List UOpId, Env ts UOpId, BuildState)
 allocOwnedParamsEnv _ _ [] st = ([], ENil, st)
 allocOwnedParamsEnv r idx (t :: ts) st =
-  let (u, st1) = allocNode OpParam 0 t r [] (ArgParamSlot idx Owned) st
+  let (u, st1) = allocNode 0 t r [] (InstParam idx Owned) st
       (us, envRest, st2) = allocOwnedParamsEnv r (S idx) ts st1
   in (u :: us, ECons u envRest, st2)
 
@@ -383,7 +556,7 @@ allocRankIdxParams : RegionId -> Nat -> (k : Nat) -> BuildState ->
                      (List UOpId, Env (repeatTy k (TInt W64 Signed)) UOpId, BuildState)
 allocRankIdxParams _ _ Z st = ([], ENil, st)
 allocRankIdxParams r idx (S k) st =
-  let (u, st1) = allocNode OpParam 0 (TInt W64 Signed) r [] (ArgParamSlot idx Borrow) st
+  let (u, st1) = allocNode 0 (TInt W64 Signed) r [] (InstParam idx Borrow) st
       (us, envRest, st2) = allocRankIdxParams r (S idx) k st1
   in (u :: us, ECons u envRest, st2)
 
@@ -407,12 +580,12 @@ mutual
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SGuard g cause loc t _ v extras k) st =
     let uv = lookupVar vEnv v
         ue = lookupAllVars vEnv extras
-        (u, st1) = allocNode OpGuard 0 t r (uv :: ue) (ArgGuard g cause loc) st
+        (u, st1) = allocNode 0 t r (uv :: ue) (InstGuard g cause loc) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) (k (MkWitness Here)) st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SJoin jParams jBody cont) st =
     let (jr, st1) = buildSubRegionSpecs (Just r) RgnJoin jEnv lEnv vEnv jParams jBody st
-        (u, st2) = allocNode OpJoin 0 TUnit r [] (ArgRegion jr) st1
+        (u, st2) = allocNode 0 TUnit r [] (InstJoin jr) st1
     in lowerRegionBody r (ECons jr jEnv) lEnv vEnv (u :: stmtsRev) cont st2
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLoop lParams inits body) st =
@@ -423,45 +596,45 @@ mutual
         rNode = MkRegionNode lr (Just r) RgnLoop pIds bStmts bTerm
         st3 = finishRegionState rNode st2
         initIds = lookupAllVars vEnv inits
-        (u, st4) = allocNode OpLoop 0 TUnit r initIds (ArgRegion lr) st3
-        (termId, st5) = allocNode OpJump 0 TUnit r initIds (ArgJump lr) st4
+        (u, st4) = allocNode 0 TUnit r initIds (InstLoop lr) st3
+        (termId, st5) = allocNode 0 TUnit r initIds (InstJump lr) st4
     in (reverse (u :: stmtsRev), termId, st5)
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SCall fv fnName resTy args k) st =
     let us = lookupAllVars vEnv args
-        (u, st1) = allocNode OpCall 0 resTy r us (ArgCall (fnVarIdx fv) fnName) (barrierScopes st)
+        (u, st1) = allocNode 0 resTy r us (InstCall (fnVarIdx fv) fnName) (barrierScopes st)
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExtCall sym args k) st =
     let us = lookupAllVars vEnv args
         stIn = if sym.mem == MemWrite || sym.flags.writesRc then barrierScopes st else st
-        (u, st1) = allocNode OpExtCall 0 sym.ret r us (ArgExtSym sym.symId sym.name) stIn
+        (u, st1) = allocNode 0 sym.ret r us (InstExtCall sym.symId sym.name) stIn
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SCon sid cid _ finits k) st =
     let us = lookupFieldInits vEnv finits
         hmask = holeMaskOf 0 finits
-        (u, st1) = allocNode OpCon 0 (TSum sid) r us (ArgCon sid cid hmask) st
+        (u, st1) = allocNode 0 (TSum sid) r us (InstCon sid cid hmask) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SHoleRoot hty k) st =
-    let (u, st1) = allocNode OpHole 0 (THolePtr hty) r [] (ArgHole HoleRoot) st
+    let (u, st1) = allocNode 0 (THolePtr hty) r [] (InstHole HoleRoot) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SHoleField _ _ fidx hty cell k) st =
     let uc = lookupVar vEnv cell
-        (u, st1) = allocNode OpHole 0 (THolePtr hty) r [uc] (ArgHole (HoleField fidx)) st
+        (u, st1) = allocNode 0 (THolePtr hty) r [uc] (InstHole (HoleField fidx)) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SHoleFill hp val k) st =
     let uh = lookupVar vEnv hp
         uv = lookupVar vEnv val
-        (u, st1) = allocNode OpHole 0 TUnit r [uh, uv] (ArgHole HoleFill) (barrierScopes st)
+        (u, st1) = allocNode 0 TUnit r [uh, uv] (InstHole HoleFill) (barrierScopes st)
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SHoleTake a hp k) st =
     let uh = lookupVar vEnv hp
-        (u, st1) = allocNode OpHole 0 a r [uh] (ArgHole HoleTake) st
+        (u, st1) = allocNode 0 a r [uh] (InstHole HoleTake) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLambda cid capTys argTys _ caps body k) st =
@@ -472,13 +645,13 @@ mutual
         (bStmts, bTerm, st2) = lowerRegionBody lamR ENil ENil pEnv [] body st1
         rNode = MkRegionNode lamR (Just r) RgnLambda pIds bStmts bTerm
         st3 = finishRegionState rNode st2
-        (u, st4) = allocNode OpLambda 0 (TClosure cid) r capIds (ArgLambda cid lamR) st3
+        (u, st4) = allocNode 0 (TClosure cid) r capIds (InstLambda cid lamR) st3
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st4
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SApply clos _ resTy args k) st =
     let uc = lookupVar vEnv clos
         us = lookupAllVars vEnv args
-        (u, st1) = allocNode OpApply 0 resTy r (uc :: us) ArgNone (barrierScopes st)
+        (u, st1) = allocNode 0 resTy r (uc :: us) InstApply (barrierScopes st)
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SMemoDelay resTy isCaf capTys caps body k) st =
@@ -489,12 +662,12 @@ mutual
         (bStmts, bTerm, st2) = lowerRegionBody memoR ENil ENil pEnv [] body st1
         rNode = MkRegionNode memoR (Just r) RgnMemo pIds bStmts bTerm
         st3 = finishRegionState rNode st2
-        (u, st4) = allocNode OpMemoDelay 0 (TMemo resTy) r capIds (ArgMemoDelay isCaf memoR) st3
+        (u, st4) = allocNode 0 (TMemo resTy) r capIds (InstMemoDelay isCaf memoR) st3
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st4
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SMemoForce mode a thunk k) st =
     let ut = lookupVar vEnv thunk
-        (u, st1) = allocNode OpMemoForce 0 a r [ut] (ArgMemoForce mode (MkLoc "" 0 0)) (barrierScopes st)
+        (u, st1) = allocNode 0 a r [ut] (InstMemoForce mode (MkLoc "" 0 0)) (barrierScopes st)
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SArrayBuild rank elemTy exts body k) st =
@@ -505,46 +678,46 @@ mutual
         (bStmts, bTerm, st2) = lowerRegionBody bR ENil ENil (appendEnv pEnv vEnv) [] body st1
         rNode = MkRegionNode bR (Just r) RgnArrayBody pIds bStmts bTerm
         st3 = finishRegionState rNode st2
-        (u, st4) = allocNode OpArrayBuild 0 (TArray rank elemTy) r ue (ArgArrayBuild rank bR) st3
+        (u, st4) = allocNode 0 (TArray rank elemTy) r ue (InstArrayBuild rank bR) st3
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st4
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SRange axis ext body k) st =
     let ue = lookupVar vEnv ext
         (bR, st1) = buildSubRegionSpecs (Just r) RgnRangeBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st
-        (u, st2) = allocNode OpRange 0 TUnit r [ue] (ArgRange axis bR) st1
+        (u, st2) = allocNode 0 TUnit r [ue] (InstRange axis bR) st1
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st2
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SReduce acOp a ext initV body k) st =
     let ue = lookupVar vEnv ext
         ui = lookupVar vEnv initV
         (bR, st1) = buildSubRegionSpecs (Just r) RgnReduceBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st
-        (u, st2) = allocNode OpReduce 0 a r [ue, ui] (ArgReduce acOp bR) st1
+        (u, st2) = allocNode 0 a r [ue, ui] (InstReduce acOp bR) st1
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st2
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SBarrier sc k) st =
-    let (u, st1) = allocNode OpBarrier 0 TUnit r [] (ArgBarrier sc) st
+    let (u, st1) = allocNode 0 TUnit r [] (InstBarrier sc) st
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k) st =
     let uc = lookupVar vEnv cnt
-        (u, st1) = allocNode OpAlloc 0 resTy r [uc] (ArgAlloc kind) st
+        (u, st1) = allocNode 0 resTy r [uc] (InstAlloc kind) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLoad mode elemTy target k) st =
     let srcs = bufTargetSrcs vEnv target
-        (u, st1) = allocNode OpLoad 0 elemTy r srcs (ArgLoad mode) st
+        (u, st1) = allocNode 0 elemTy r srcs (InstLoad mode) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SStore mode target val k) st =
     let srcs = bufTargetSrcs vEnv target ++ [lookupVar vEnv val]
-        (u, st1) = allocNode OpStore 0 TUnit r srcs (ArgStore mode) (barrierScopes st)
+        (u, st1) = allocNode 0 TUnit r srcs (InstStore mode) (barrierScopes st)
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExchange sc ch a buf idx val k) st =
     let ub = lookupVar vEnv buf
         ui = lookupVar vEnv idx
         uv = lookupVar vEnv val
-        (u, st1) = allocNode OpExchange 0 a r [ub, ui, uv] (ArgAtomic sc ch) (barrierScopes st)
+        (u, st1) = allocNode 0 a r [ub, ui, uv] (InstExchange sc ch) (barrierScopes st)
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SArrayUpdate a buf idx upd k) st =
@@ -556,104 +729,104 @@ mutual
         (bStmts, bTerm, st2) = lowerRegionBody uR ENil ENil pEnv [] upd st1
         rNode = MkRegionNode uR (Just r) RgnUpdateBody pIds bStmts bTerm
         st3 = finishRegionState rNode st2
-        (u, st4) = allocNode OpArrayUpdate 0 TUnit r [ub, ui] (ArgArrayUpdate uR) (barrierScopes st3)
+        (u, st4) = allocNode 0 TUnit r [ub, ui] (InstArrayUpdate uR) (barrierScopes st3)
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st4
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SMma sh dt accTy va vb vacc k) st =
     let ua = lookupVar vEnv va
         ub = lookupVar vEnv vb
         uc = lookupVar vEnv vacc
-        (u, st1) = allocNode OpMma 0 accTy r [ua, ub, uc] (ArgMma sh dt) st
+        (u, st1) = allocNode 0 accTy r [ua, ub, uc] (InstMma sh dt) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SShuffle mode valTy vv vl k) st =
     let uv = lookupVar vEnv vv
         ul = lookupVar vEnv vl
-        (u, st1) = allocNode OpShuffle 0 valTy r [uv, ul] (ArgShuffle mode) st
+        (u, st1) = allocNode 0 valTy r [uv, ul] (InstShuffle mode) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SAsyncCopy kind vdst vsrc vlen k) st =
     let ud = lookupVar vEnv vdst
         us = lookupVar vEnv vsrc
         ul = lookupVar vEnv vlen
-        (u, st1) = allocNode OpAsyncCopy 0 THandle r [ud, us, ul] (ArgAsyncCopy kind) (barrierScopes st)
+        (u, st1) = allocNode 0 THandle r [ud, us, ul] (InstAsyncCopy kind) (barrierScopes st)
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SDup v k) st =
     let uv = lookupVar vEnv v
-        (u, st1) = allocNode OpDup 0 TUnit r [uv] ArgNone st
+        (u, st1) = allocNode 0 TUnit r [uv] InstDup st
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SDrop dk v k) st =
     let uv = lookupVar vEnv v
-        (u, st1) = allocNode OpDrop 0 TUnit r [uv] (ArgDrop dk) (barrierScopes st)
+        (u, st1) = allocNode 0 TUnit r [uv] (InstDrop dk) (barrierScopes st)
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SIsUnique v k) st =
     let uv = lookupVar vEnv v
-        (u, st1) = allocNode OpIsUnique 0 TBool r [uv] ArgNone st
+        (u, st1) = allocNode 0 TBool r [uv] InstIsUnique st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SReset cell k) st =
     let uc = lookupVar vEnv cell
-        (u, st1) = allocNode OpReset 0 TReuseTok r [uc] ArgNone (barrierScopes st)
+        (u, st1) = allocNode 0 TReuseTok r [uc] InstReset (barrierScopes st)
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SReuse tok sid cid mask _ fields k) st =
     let ut = lookupVar vEnv tok
         us = lookupAllVars vEnv fields
-        (u, st1) = allocNode OpReuse 0 (TSum sid) r (ut :: us) (ArgReuse sid cid mask) (barrierScopes st)
+        (u, st1) = allocNode 0 (TSum sid) r (ut :: us) (InstReuse sid cid mask) (barrierScopes st)
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SFrameOp fk bytesOrOff _ resTy args k) st =
     let us = lookupAllVars vEnv args
-        (u, st1) = allocNode OpFrameOp 0 resTy r us (ArgFrame fk bytesOrOff) st
+        (u, st1) = allocNode 0 resTy r us (InstFrameOp fk bytesOrOff) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   -- Terminators
   lowerRegionBody r _ _ vEnv stmtsRev (TReturn v) st =
     let uv = lookupVar vEnv v
-        (u, st1) = allocNode OpReturn 0 TUnit r [uv] ArgNone st
+        (u, st1) = allocNode 0 TUnit r [uv] InstReturn st
     in (reverse stmtsRev, u, st1)
 
   lowerRegionBody r jEnv _ vEnv stmtsRev (TJumpJoin jv args) st =
     let jr = lookupJoin jEnv jv
         us = lookupAllVars vEnv args
-        (u, st1) = allocNode OpJump 0 TUnit r us (ArgJump jr) st
+        (u, st1) = allocNode 0 TUnit r us (InstJump jr) st
     in (reverse stmtsRev, u, st1)
 
   lowerRegionBody r _ lEnv vEnv stmtsRev (TJumpLoop lv args) st =
     let lr = lookupLoop lEnv lv
         us = lookupAllVars vEnv args
-        (u, st1) = allocNode OpJump 0 TUnit r us (ArgJump lr) st
+        (u, st1) = allocNode 0 TUnit r us (InstJump lr) st
     in (reverse stmtsRev, u, st1)
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (TSwitch scrut arms defArm) st =
     let us = lookupVar vEnv scrut
         (armPairs, st1) = lowerArms r jEnv lEnv vEnv arms st
         (defRgn, st2) = buildSubRegionSpecs (Just r) RgnSwitchArm jEnv lEnv vEnv [] defArm st1
-        (u, st3) = allocNode OpSwitch 0 TUnit r [us] (ArgSwitch armPairs defRgn) st2
+        (u, st3) = allocNode 0 TUnit r [us] (InstSwitch armPairs defRgn) st2
     in (reverse stmtsRev, u, st3)
 
   lowerRegionBody r _ _ vEnv stmtsRev (TTailCall fv fnName args) st =
     let us = lookupAllVars vEnv args
-        (u, st1) = allocNode OpTailCall 0 TUnit r us (ArgCall (fnVarIdx fv) fnName) st
+        (u, st1) = allocNode 0 TUnit r us (InstTailCall (fnVarIdx fv) fnName) st
     in (reverse stmtsRev, u, st1)
 
   lowerRegionBody r _ _ vEnv stmtsRev (TCrash cause loc mOp) st =
     let us = case mOp of Nothing => []; Just v => [lookupVar vEnv v]
-        (u, st1) = allocNode OpCrash 0 TUnit r us (ArgCrash cause loc) st
+        (u, st1) = allocNode 0 TUnit r us (InstCrash cause loc) st
     in (reverse stmtsRev, u, st1)
 
   lowerRegionBody r _ _ _ stmtsRev (TUnreachable _) st =
-    let (u, st1) = allocNode OpUnreachable 0 TUnit r [] (ArgUnreachable True) st
+    let (u, st1) = allocNode 0 TUnit r [] (InstUnreachable True) st
     in (reverse stmtsRev, u, st1)
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (TWait valTy fut resumeRgn cancelRgn) st =
     let uf = lookupVar vEnv fut
         (resR, st1) = buildSubRegionSpecs (Just r) RgnWaitResume jEnv lEnv vEnv [(valTy, Owned)] resumeRgn st
         (canR, st2) = buildSubRegionSpecs (Just r) RgnWaitCancel jEnv lEnv vEnv [] cancelRgn st1
-        (u, st3) = allocNode OpWait 0 TUnit r [uf] (ArgWait resR canR) st2
+        (u, st3) = allocNode 0 TUnit r [uf] (InstWait resR canR) st2
     in (reverse stmtsRev, u, st3)
 
   public export
@@ -1006,31 +1179,31 @@ verifyFn ph tenv sigs fg = do
                      UOpNode -> Either VerifyError ()
     checkNodeTypes nodeMap rgnMap nd = do
       tys <- srcTys nodeMap nd.src
-      case (nd.op, nd.arg) of
-        (OpConst, ArgConst c) =>
+      case nd.instr of
+        InstConst c =>
           if isNil tys && nd.ty == constTy c then Right ()
           else Left (ErrTypeMismatch nd.nodeId "const type mismatch")
-        (OpParam, ArgParamSlot _ _) =>
+        InstParam _ _ =>
           if isNil tys then Right () else Left (ErrTypeMismatch nd.nodeId "param must take 0 srcs")
-        (OpAlu, ArgAlu aop) =>
+        InstAlu aop =>
           if aluTypesOk aop tys nd.ty then Right ()
           else Left (ErrTypeMismatch nd.nodeId ("bad alu types for " ++ show aop))
-        (OpCast, ArgCast cop) =>
+        InstCast cop =>
           case tys of
             [tIn] => if castTypesOk cop tIn nd.ty then Right ()
                      else Left (ErrTypeMismatch nd.nodeId ("bad cast " ++ show cop))
             _ => Left (ErrTypeMismatch nd.nodeId "cast expects 1 operand")
-        (OpWhere, ArgNone) =>
+        InstWhere =>
           case tys of
             [TBool, t1, t2] => if t1 == t2 && nd.ty == t1 then Right ()
                                else Left (ErrTypeMismatch nd.nodeId "where branch types mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "where expects (bool, a, a)")
-        (OpGuard, ArgGuard gk _ _) =>
+        InstGuard gk _ _ =>
           if guardTypesOk gk tys nd.ty then Right ()
           else Left (ErrTypeMismatch nd.nodeId ("bad guard types for " ++ show gk))
-        (OpJoin, ArgRegion jr) => checkChild rgnMap nd.home RgnJoin jr
-        (OpLoop, ArgRegion lr) => checkChild rgnMap nd.home RgnLoop lr
-        (OpSwitch, ArgSwitch arms defR) => do
+        InstJoin jr => checkChild rgnMap nd.home RgnJoin jr
+        InstLoop lr => checkChild rgnMap nd.home RgnLoop lr
+        InstSwitch arms defR => do
           case tys of
             [st] => if isScrutTyBool st then Right ()
                     else Left (ErrTypeMismatch nd.nodeId "switch scrutinee must be int/bool/char")
@@ -1038,91 +1211,91 @@ verifyFn ph tenv sigs fg = do
           checkNoDupKeys nd.nodeId SS.empty (map Builtin.fst arms)
           checkAll (\(_, ar) => checkChild rgnMap nd.home RgnSwitchArm ar) arms
           checkChild rgnMap nd.home RgnSwitchArm defR
-        (OpWait, ArgWait resR canR) => do
+        InstWait resR canR => do
           case tys of
             [THandle] => Right ()
             _ => Left (ErrTypeMismatch nd.nodeId "wait expects handle")
           checkChild rgnMap nd.home RgnWaitResume resR
           checkChild rgnMap nd.home RgnWaitCancel canR
-        (OpCon, ArgCon sid cid hmask) =>
+        InstCon sid cid hmask =>
           case lookupCtorFields tenv sid cid of
             Nothing => Left (ErrTypeMismatch nd.nodeId "unknown sum/ctor in con")
             Just allF =>
               let expectedSrc = filterInitializedTys hmask 0 allF
               in if tys == expectedSrc && nd.ty == TSum sid then Right ()
                  else Left (ErrTypeMismatch nd.nodeId "con field types mismatch")
-        (OpField, ArgField sid cid fidx) =>
+        InstField sid cid fidx =>
           case (tys, lookupFieldTy tenv sid cid fidx) of
             ([TSum s'], Just fty) =>
               if s' == sid && nd.ty == fty then Right ()
               else Left (ErrTypeMismatch nd.nodeId "field projection type mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "invalid field projection")
-        (OpTag, ArgNone) =>
+        InstTag =>
           case tys of
             [TSum _] => if nd.ty == TInt W32 Unsigned then Right ()
                         else Left (ErrTypeMismatch nd.nodeId "tag must return u32")
             _ => Left (ErrTypeMismatch nd.nodeId "tag expects sum")
-        (OpLambda, ArgLambda _ lamR) => checkChild rgnMap nd.home RgnLambda lamR
-        (OpApply, ArgNone) =>
+        InstLambda _ lamR => checkChild rgnMap nd.home RgnLambda lamR
+        InstApply =>
           case tys of
             (TClosure _ :: _) => Right ()
             _ => Left (ErrTypeMismatch nd.nodeId "apply expects closure")
-        (OpMemoDelay, ArgMemoDelay _ memoR) => checkChild rgnMap nd.home RgnMemo memoR
-        (OpMemoForce, ArgMemoForce _ _) =>
+        InstMemoDelay _ memoR => checkChild rgnMap nd.home RgnMemo memoR
+        InstMemoForce _ _ =>
           case tys of
             [TMemo a] => if nd.ty == a then Right ()
                          else Left (ErrTypeMismatch nd.nodeId "memo_force return mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "memo_force expects memo")
-        (OpArrayBuild, ArgArrayBuild rk bR) => do
+        InstArrayBuild rk bR => do
           checkChild rgnMap nd.home RgnArrayBody bR
           case nd.ty of
             TArray rk' _ =>
               if rk == rk' && length tys == rk && all (== TInt W64 Signed) tys then Right ()
               else Left (ErrTypeMismatch nd.nodeId "array_build rank/extents mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "array_build must return TArray")
-        (OpArrayIndex, ArgNone) =>
+        InstArrayIndex =>
           case tys of
             (TArray rk elemT :: idxs) =>
               if length idxs == rk && all (== TInt W64 Signed) idxs && nd.ty == elemT then Right ()
               else Left (ErrTypeMismatch nd.nodeId "array_index rank/elem mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "array_index expects TArray")
-        (OpArrayView, ArgArrayView outRk) =>
+        InstArrayView outRk =>
           case (tys, nd.ty) of
             (TArray _ elemT :: rest, TArray outRk' elemT') =>
               if outRk == outRk' && elemT == elemT' && length rest == S (outRk + outRk) && all (== TInt W64 Signed) rest
                 then Right ()
                 else Left (ErrTypeMismatch nd.nodeId "array_view rank/stride mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "array_view type mismatch")
-        (OpRange, ArgRange _ bR) => do
+        InstRange _ bR => do
           checkChild rgnMap nd.home RgnRangeBody bR
           if tys == [TInt W64 Signed]
             then Right ()
             else Left (ErrTypeMismatch nd.nodeId "range expects i64 extent")
-        (OpReduce, ArgReduce _ bR) => do
+        InstReduce _ bR => do
           checkChild rgnMap nd.home RgnReduceBody bR
           case tys of
             [TInt W64 Signed, accT] => if nd.ty == accT then Right ()
                                        else Left (ErrTypeMismatch nd.nodeId "reduce acc type mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "reduce expects (i64, acc)")
-        (OpBarrier, ArgBarrier _) => Right ()
-        (OpAlloc, ArgAlloc _) =>
+        InstBarrier _ => Right ()
+        InstAlloc _ =>
           if tys == [TInt W64 Signed] then Right ()
           else Left (ErrTypeMismatch nd.nodeId "alloc expects i64 count")
-        (OpLoad, ArgLoad _) =>
+        InstLoad _ =>
           case tys of
             [TLArray 1 a, TInt W64 Signed]  => if nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "load larray mismatch")
             [TIOArray a, TInt W64 Signed]   => if nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "load ioarray mismatch")
             [TIORef a]                      => if nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "load ioref mismatch")
             [TBuffer, TInt W64 Signed]      => if isUnboxedScalar nd.ty then Right () else Left (ErrTypeMismatch nd.nodeId "load buffer expects scalar")
             _ => Left (ErrTypeMismatch nd.nodeId "invalid load target")
-        (OpStore, ArgStore _) =>
+        InstStore _ =>
           case tys of
             [TLArray 1 a, TInt W64 Signed, v] => if a == v then Right () else Left (ErrTypeMismatch nd.nodeId "store larray mismatch")
             [TIOArray a, TInt W64 Signed, v]  => if a == v then Right () else Left (ErrTypeMismatch nd.nodeId "store ioarray mismatch")
             [TIORef a, v]                     => if a == v then Right () else Left (ErrTypeMismatch nd.nodeId "store ioref mismatch")
             [TBuffer, TInt W64 Signed, v]     => if isUnboxedScalar v then Right () else Left (ErrTypeMismatch nd.nodeId "store buffer expects scalar")
             _ => Left (ErrTypeMismatch nd.nodeId "invalid store target")
-        (OpExchange, ArgAtomic _ _) =>
+        InstExchange _ _ =>
           case tys of
             [TLArray 1 a, TInt W64 Signed, v] =>
               if a == v && nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "exchange type mismatch")
@@ -1131,29 +1304,29 @@ verifyFn ph tenv sigs fg = do
             [TIORef a, v] =>
               if a == v && nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "exchange ioref mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "exchange expects (larr/ioarr, i64, a) or (ioref, a)")
-        (OpMma, ArgMma _ dt) =>
+        InstMma _ dt =>
           case (dt, tys) of
             (MmaMxf4F32, [_, _, acc, _, _]) =>
               if nd.ty == acc then Right () else Left (ErrTypeMismatch nd.nodeId "mma result type must match acc")
             (_, [_, _, acc]) =>
               if nd.ty == acc then Right () else Left (ErrTypeMismatch nd.nodeId "mma result type must match acc")
             _ => Left (ErrTypeMismatch nd.nodeId "mma expects [a, b, acc] (or +[scaleA, scaleB] for mxf4)")
-        (OpArrayUpdate, ArgArrayUpdate uR) => do
+        InstArrayUpdate uR => do
           checkChild rgnMap nd.home RgnUpdateBody uR
           case tys of
             [TLArray 1 _, TInt W64 Signed] => Right ()
             _ => Left (ErrTypeMismatch nd.nodeId "array_update expects (larr, i64)")
-        (OpShuffle, ArgShuffle _) =>
+        InstShuffle _ =>
           case tys of
             [valT, TInt _ _] =>
               if nd.ty == valT then Right () else Left (ErrTypeMismatch nd.nodeId "shuffle result type must match value")
             _ => Left (ErrTypeMismatch nd.nodeId "shuffle expects (val, laneOrMask)")
-        (OpAsyncCopy, ArgAsyncCopy _) =>
+        InstAsyncCopy _ =>
           if length tys >= 3 && nd.ty == THandle then Right ()
           else Left (ErrTypeMismatch nd.nodeId "async_copy expects >= 3 operands and returns handle")
-        (OpDup, ArgNone) =>
+        InstDup =>
           if length tys == 1 then Right () else Left (ErrTypeMismatch nd.nodeId "dup expects 1 arg")
-        (OpDrop, ArgDrop dk) =>
+        InstDrop dk =>
           case (dk, tys) of
             (DropToken, [TReuseTok])      => Right ()
             (DropMaybeToken, [TReuseTok]) => Right ()
@@ -1161,52 +1334,52 @@ verifyFn ph tenv sigs fg = do
             (DropMaybeToken, _)           => Left (ErrTypeMismatch nd.nodeId "drop.maybe_token expects reuse_tok")
             (_, [_])                      => Right ()
             _                             => Left (ErrTypeMismatch nd.nodeId "drop expects 1 arg")
-        (OpIsUnique, ArgNone) =>
+        InstIsUnique =>
           if length tys == 1 && nd.ty == TBool then Right ()
           else Left (ErrTypeMismatch nd.nodeId "is_unique expects 1 arg -> bool")
-        (OpReset, ArgNone) =>
+        InstReset =>
           case tys of
             [TSum _] => if nd.ty == TReuseTok then Right ()
                         else Left (ErrTypeMismatch nd.nodeId "reset must return reuse_tok")
             _ => Left (ErrTypeMismatch nd.nodeId "reset expects sum cell")
-        (OpReuse, ArgReuse sid cid _) =>
+        InstReuse sid cid _ =>
           case (tys, lookupCtorFields tenv sid cid) of
             (TReuseTok :: fTys, Just expF) =>
               if fTys == expF && nd.ty == TSum sid then Right ()
               else Left (ErrTypeMismatch nd.nodeId "reuse field types mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "reuse expects (reuse_tok, fields...)")
-        (OpHole, ArgHole HoleRoot) =>
+        InstHole HoleRoot =>
           case nd.ty of
             THolePtr _ => if isNil tys then Right () else Left (ErrTypeMismatch nd.nodeId "hole.root takes 0 args")
             _ => Left (ErrTypeMismatch nd.nodeId "hole.root must return THolePtr")
-        (OpHole, ArgHole (HoleField _)) =>
+        InstHole (HoleField _) =>
           case (tys, nd.ty) of
             ([TSum _], THolePtr _) => Right ()
             _ => Left (ErrTypeMismatch nd.nodeId "hole.field expects sum -> THolePtr")
-        (OpHole, ArgHole HoleFill) =>
+        InstHole HoleFill =>
           case tys of
             [THolePtr a, v] => if a == v && nd.ty == TUnit then Right ()
                                else Left (ErrTypeMismatch nd.nodeId "hole.fill type mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "hole.fill expects (THolePtr a, a)")
-        (OpHole, ArgHole HoleTake) =>
+        InstHole HoleTake =>
           case tys of
             [THolePtr a] => if nd.ty == a then Right ()
                             else Left (ErrTypeMismatch nd.nodeId "hole.take type mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "hole.take expects THolePtr a")
-        (OpFrameOp, ArgFrame _ _) => Right ()
-        (OpCall, ArgCall _ nm) =>
+        InstFrameOp _ _ => Right ()
+        InstCall _ nm =>
           case lookupFnSigByName nm sigs of
             Nothing => Right () -- allow standalone functions when sigs is empty
             Just sig =>
               if tys == map Builtin.fst sig.params && nd.ty == sig.retTy then Right ()
               else Left (ErrTypeMismatch nd.nodeId ("call @" ++ nm ++ " signature mismatch"))
-        (OpTailCall, ArgCall _ nm) =>
+        InstTailCall _ nm =>
           case lookupFnSigByName nm sigs of
             Nothing => Right ()
             Just sig =>
               if tys == map Builtin.fst sig.params && sig.retTy == fg.retTy then Right ()
               else Left (ErrTypeMismatch nd.nodeId ("tail_call @" ++ nm ++ " signature mismatch"))
-        (OpExtCall, ArgExtSym sid nm) =>
+        InstExtCall sid nm =>
           let matchTy : Ty -> Ty -> Bool
               matchTy a e =
                 a == e
@@ -1229,14 +1402,13 @@ verifyFn ph tenv sigs fg = do
                 Just sym =>
                   if matchList tys (map Builtin.fst sym.params) && matchTy nd.ty sym.ret then Right ()
                   else Left (ErrTypeMismatch nd.nodeId ("ext_call @" ++ sym.name ++ " signature mismatch"))
-        (OpReturn, ArgNone) =>
+        InstReturn =>
           if length tys <= 1 then Right ()
           else Left (ErrTypeMismatch nd.nodeId "return expects 0 or 1 val")
-        (OpJump, ArgJump _) => Right ()
-        (OpCrash, ArgCrash _ _) => Right ()
-        (OpUnreachable, ArgUnreachable True) => Right ()
-        (OpUnreachable, ArgUnreachable False) => Left (ErrUntrustedUnreachable nd.nodeId)
-        _ => Left (ErrTypeMismatch nd.nodeId ("mismatched arg payload for " ++ show nd.op))
+        InstJump _ => Right ()
+        InstCrash _ _ => Right ()
+        InstUnreachable True => Right ()
+        InstUnreachable False => Left (ErrUntrustedUnreachable nd.nodeId)
 
     checkNode : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
                 Nat -> SS.SortedSet UOpId -> UOpNode -> Either VerifyError ()
@@ -1435,26 +1607,6 @@ addOwn u st =
             Just k  => S k
   in { owned := SM.insert u n st.owned } st
 
-consumeOwnMap : SM.SortedMap UOpId UOpNode -> UOpId -> OwnState -> Either OwnershipError OwnState
-consumeOwnMap nodeMap u st =
-  case SM.lookup u nodeMap of
-    Just nd =>
-      if nd.op == OpConst || (nd.op == OpCon && (nd.flags .&. 1) /= 0) then Right st
-      else if not (isManagedTy nd.ty) && not (isStrictlyLinearTy nd.ty) then Right st
-      else case SM.lookup u st.owned of
-        Just (S Z)     => Right ({ owned := SM.delete u st.owned } st)
-        Just (S (S m)) => Right ({ owned := SM.insert u (S m) st.owned } st)
-        _ =>
-          if SS.contains u st.borrowed then Left (ErrConsumeBorrowed u)
-          else Left (ErrUseAfterConsume u)
-    Nothing => Right st
-
-consumeAllOwnMap : SM.SortedMap UOpId UOpNode -> List UOpId -> OwnState -> Either OwnershipError OwnState
-consumeAllOwnMap _ [] st = Right st
-consumeAllOwnMap nodeMap (u :: us) st = do
-  st1 <- consumeOwnMap nodeMap u st
-  consumeAllOwnMap nodeMap us st1
-
 liveOwnedIds : OwnState -> List UOpId
 liveOwnedIds st = SM.keys st.owned
 
@@ -1462,8 +1614,8 @@ liveOwnedIds st = SM.keys st.owned
 ||| Checks that every `Owned` value, `TReuseTok`, `THolePtr`, and `TBuilder` is
 ||| consumed/dropped exactly once along every path with zero leaks and zero double-use.
 public export
-verifyPerceus : Phase -> List FnSig -> FnGraph -> Either OwnershipError ()
-verifyPerceus ph sigs fg =
+verifyPerceus : (Ty -> Bool) -> Phase -> List FnSig -> FnGraph -> Either OwnershipError ()
+verifyPerceus managed ph sigs fg =
   if phaseOrd ph < phaseOrd PhPostMemory then Right ()
   else do
     let nodeMap : SM.SortedMap UOpId UOpNode
@@ -1473,6 +1625,26 @@ verifyPerceus ph sigs fg =
     _ <- checkRegionOwn nodeMap rgnMap (S (length fg.regions)) fg.root emptyOwnState SM.empty
     Right ()
   where
+    consumeOwnMap : SM.SortedMap UOpId UOpNode -> UOpId -> OwnState -> Either OwnershipError OwnState
+    consumeOwnMap nodeMap u st =
+      case SM.lookup u nodeMap of
+        Just nd =>
+          if nd.op == OpConst || (nd.op == OpCon && (nd.flags .&. 1) /= 0) then Right st
+          else if not (managed nd.ty) && not (isStrictlyLinearTy nd.ty) then Right st
+          else case SM.lookup u st.owned of
+            Just (S Z)     => Right ({ owned := SM.delete u st.owned } st)
+            Just (S (S m)) => Right ({ owned := SM.insert u (S m) st.owned } st)
+            _ =>
+              if SS.contains u st.borrowed then Left (ErrConsumeBorrowed u)
+              else Left (ErrUseAfterConsume u)
+        Nothing => Right st
+
+    consumeAllOwnMap : SM.SortedMap UOpId UOpNode -> List UOpId -> OwnState -> Either OwnershipError OwnState
+    consumeAllOwnMap _ [] st = Right st
+    consumeAllOwnMap nodeMap (u :: us) st = do
+      st1 <- consumeOwnMap nodeMap u st
+      consumeAllOwnMap nodeMap us st1
+
     JoinMemo : Type
     JoinMemo = SM.SortedMap RegionId (List OwnKey)
 
@@ -1484,7 +1656,7 @@ verifyPerceus ph sigs fg =
                     case nd.arg of
                       ArgParamSlot _ Borrow => { borrowed := SS.insert p st.borrowed } st
                       ArgParamSlot _ _ =>
-                        if isManagedTy nd.ty || isStrictlyLinearTy nd.ty then addOwn p st else st
+                        if managed nd.ty || isStrictlyLinearTy nd.ty then addOwn p st else st
                       _ => st
                   Nothing => st
       in bindRegionParams nodeMap ps st1
@@ -1511,7 +1683,7 @@ verifyPerceus ph sigs fg =
                   [v] => case SM.lookup v nodeMap of
                     Just vnd =>
                       if isStrictlyLinearTy vnd.ty then Left (ErrDupLinearCapability v)
-                      else if isManagedTy vnd.ty then Right (addOwn v st, memo)
+                      else if managed vnd.ty then Right (addOwn v st, memo)
                       else Right (st, memo)
                     Nothing => Right (st, memo)
                   _ => Right (st, memo)
@@ -1534,7 +1706,7 @@ verifyPerceus ph sigs fg =
                   _ => Right (st, memo)
               OpCon => do
                 st1 <- consumeAllOwnMap nodeMap nd.src st
-                Right (if (nd.flags .&. 1) /= 0 then st1 else addOwn uid st1, memo)
+                Right (if (nd.flags .&. 1) /= 0 || not (managed nd.ty) then st1 else addOwn uid st1, memo)
               OpHole =>
                 case (nd.arg, nd.src) of
                   (ArgHole HoleRoot, _) => Right (addOwn uid st, memo)
@@ -1547,9 +1719,9 @@ verifyPerceus ph sigs fg =
                       Right ({ filledH := SS.insert hp st2.filledH } st2, memo)
                   (ArgHole HoleTake, [hp]) =>
                     if not (SS.contains hp st.filledH) then Left (ErrPrematureHoleTake hp)
-                    else Right (if isManagedTy nd.ty then addOwn uid st else st, memo)
+                    else Right (if managed nd.ty then addOwn uid st else st, memo)
                   _ => Right (st, memo)
-              OpAlloc => Right (if isManagedTy nd.ty then addOwn uid st else st, memo)
+              OpAlloc => Right (if managed nd.ty then addOwn uid st else st, memo)
               OpArrayBuild => Right (addOwn uid st, memo)
               OpArrayUpdate =>
                 case nd.arg of
@@ -1567,13 +1739,13 @@ verifyPerceus ph sigs fg =
                 case (nd.arg, nd.src) of
                   (ArgMemoForce MemoConsume _, [m]) => do
                     st1 <- consumeOwnMap nodeMap m st
-                    Right (if isManagedTy nd.ty then addOwn uid st1 else st1, memo)
-                  _ => Right (if isManagedTy nd.ty then addOwn uid st else st, memo)
+                    Right (if managed nd.ty then addOwn uid st1 else st1, memo)
+                  _ => Right (if managed nd.ty then addOwn uid st else st, memo)
               OpExchange =>
                 case nd.src of
                   [_, _, newV] => do
                     st1 <- consumeOwnMap nodeMap newV st
-                    Right (if isManagedTy nd.ty then addOwn uid st1 else st1, memo)
+                    Right (if managed nd.ty then addOwn uid st1 else st1, memo)
                   _ => Right (st, memo)
               OpExtCall =>
                 case nd.arg of
@@ -1581,12 +1753,12 @@ verifyPerceus ph sigs fg =
                     case resolveBuiltinSym sid nm of
                       Just bs => do
                         st1 <- consumeByModes nodeMap (zip nd.src (map Builtin.snd (extCallParamSpecs bs (length nd.src)))) st
-                        Right (if isManagedTy nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
+                        Right (if managed nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
                       Nothing =>
                         case lookupExtSymFast sid of
                           Just sym => do
                             st1 <- consumeByModes nodeMap (zip nd.src (map Builtin.snd sym.params)) st
-                            Right (if isManagedTy nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
+                            Right (if managed nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
                           Nothing => Right (st, memo)
                   _ => Right (st, memo)
               OpCall =>
@@ -1595,7 +1767,7 @@ verifyPerceus ph sigs fg =
                     case lookupFnSigByName nm sigs of
                       Just sig => do
                         st1 <- consumeByModes nodeMap (zip nd.src (map Builtin.snd sig.params)) st
-                        Right (if isManagedTy nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
+                        Right (if managed nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
                       Nothing => Right (st, memo)
                   _ => Right (st, memo)
               OpCast => Right (if nd.ty == TBig then addOwn uid st else st, memo)

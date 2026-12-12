@@ -173,13 +173,12 @@ spliceSubgraphST caller callee curR entryR args fieldSubst isCall stmtPos killOl
           nid <- readSTRef nextNRef; writeSTRef nextNRef (S nid)
           isCC <- testBitST cloneCBits cn.nodeId
           newHome <- ifST isCC (pure curR) (lookupOrST rMap cn.home cn.home)
-          newArg  <- remapArgPayloadST rMap cn.arg
-          let (newOp, newTy, newFl) =
-                if isCall && cn.nodeId == entryTermId && cn.op == OpTailCall
-                  then (OpCall, callTy, cn.flags .&. complement nfMustTailBit)
-                  else (cn.op, cn.ty, cn.flags)
+          inst <- remapInstructionST rMap cn.instr
+          let (newInst, newTy, newFl) = case (isCall && cn.nodeId == entryTermId, inst) of
+                (True, InstTailCall idx nm) => (InstCall idx nm, callTy, cn.flags .&. complement nfMustTailBit)
+                _ => (inst, cn.ty, cn.flags)
           insertST nMap cn.nodeId nid
-          _ <- pushSTVec addedRawVec (MkUOpNode nid newOp newFl newTy newHome cn.src newArg); pure ()))
+          _ <- pushSTVec addedRawVec (MkUOpNode nid newFl newTy newHome cn.src newInst); pure ()))
       addedRaw <- toListSTVec addedRawVec
       addedNodes <- mapListST (\nd => do
         ss' <- mapListST (\u => lookupOrST nMap u u) nd.src
@@ -198,7 +197,7 @@ spliceSubgraphST caller callee curR entryR args fieldSubst isCall stmtPos killOl
         let oldTerm = callerR.term
             callerNodes1 = if killOldTerm
               then map (\nd => if nd.nodeId == oldTerm
-                                 then MkUOpNode oldTerm OpConst 0 TUnit curR [] (ArgConst CUnit)
+                                 then MkUOpNode oldTerm 0 TUnit curR [] (InstConst CUnit)
                                  else nd) caller.nodes
               else caller.nodes
         newEntryTerm <- lookupOrST nMap entryTermId entryTermId
@@ -214,7 +213,7 @@ spliceSubgraphST caller callee curR entryR args fieldSubst isCall stmtPos killOl
         let est = if dropRet then est0 else est0 ++ [mappedRet]
             rewriteNd : UOpNode -> UOpNode
             rewriteNd nd =
-              if nd.nodeId == callId then MkUOpNode callId OpConst 0 TUnit curR [] (ArgConst CUnit)
+              if nd.nodeId == callId then MkUOpNode callId 0 TUnit curR [] (InstConst CUnit)
               else { src := map (\s => if s == callId then mappedRet else s) nd.src } nd
             nds' = map rewriteNd caller.nodes ++ map rewriteNd addedNodes
             rgs' = map (\rn => if rn.rgnId == curR
@@ -247,10 +246,10 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
               (beforeSt, afterAll) = splitAtN stmtPos callerR.stmts
               postSt = case afterAll of (_ :: xs) => xs; [] => []
               jParam = length caller.nodes
-              jParamNd = MkUOpNode jParam OpParam 0 callTy joinR [] (ArgParamSlot 0 Owned)
+              jParamNd = MkUOpNode jParam 0 callTy joinR [] (InstParam 0 Owned)
               jInit  = MkRegionNode joinR (Just curR) RgnJoin [jParam] postSt callerR.term
               nds4   = map (\nd =>
-                         if nd.nodeId == callId then MkUOpNode callId OpConst 0 TUnit curR [] (ArgConst CUnit)
+                         if nd.nodeId == callId then MkUOpNode callId 0 TUnit curR [] (InstConst CUnit)
                          else { src := map (\s => if s == callId then jParam else s) nd.src } nd) caller.nodes
                        ++ [jParamNd]
               curRNodes = filter (\nd => nd.home == curR) nds4
@@ -271,7 +270,7 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
             inM <- testBitST moved nd.nodeId
             whenST inM (forEachST (argChildRegions nd.arg) (setBitST childKids)))
           let joinNdId = S jParam
-              joinNd   = MkUOpNode joinNdId OpJoin 0 TUnit curR [] (ArgRegion joinR)
+              joinNd   = MkUOpNode joinNdId 0 TUnit curR [] (InstJoin joinR)
           nds5 <- mapListST (\nd => do
             inM <- testBitST moved nd.nodeId
             pure (if inM then { home := joinR } nd else nd)) nds4
@@ -289,19 +288,20 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
           nextIdRef  <- newSTRef (length fg8.nodes)
           chRef      <- newSTRef False
           hasRAdds   <- newSTRef False
-          forEachST splicedNds (\nd =>
-            ifST (nd.op == OpReturn && length nd.src == 1) (do
-              insertST nodeUpds nd.nodeId (MkUOpNode nd.nodeId OpJump 0 TUnit nd.home nd.src (ArgJump joinR))
-              writeSTRef chRef True) (
-            whenST (nd.op == OpTailCall && isCallNode nd) (do
+          forEachST splicedNds (\nd => case nd.instr of
+            InstReturn => whenST (length nd.src == 1) (do
+              insertST nodeUpds nd.nodeId (MkUOpNode nd.nodeId 0 TUnit nd.home nd.src (InstJump joinR))
+              writeSTRef chRef True)
+            InstTailCall idx nm => do
               nid <- readSTRef nextIdRef; writeSTRef nextIdRef (S nid)
               let cFlags = nd.flags .&. complement nfMustTailBit
-                  callNd = MkUOpNode nid OpCall cFlags callTy nd.home nd.src nd.arg
-                  jmpNd  = MkUOpNode nd.nodeId OpJump 0 TUnit nd.home [nid] (ArgJump joinR)
+                  callNd = MkUOpNode nid cFlags callTy nd.home nd.src (InstCall idx nm)
+                  jmpNd  = MkUOpNode nd.nodeId 0 TUnit nd.home [nid] (InstJump joinR)
               insertST nodeUpds nd.nodeId jmpNd
               _ <- pushSTVec extraCalls callNd
               modifyST rgnAdds nd.home (\cur => Just (nid :: fromMaybe [] cur))
-              writeSTRef chRef True; writeSTRef hasRAdds True)))
+              writeSTRef chRef True; writeSTRef hasRAdds True
+            _ => pure ())
           ch <- readSTRef chRef
           ifST (not ch) (pure fg8) (do
             extra <- toListSTVec extraCalls

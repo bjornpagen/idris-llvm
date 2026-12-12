@@ -40,15 +40,15 @@ buildSpecializedCloneST tenv sumTbl cal k sumId ctorId fieldTys newFnIdx newName
   forEachST fieldTys (\ft => do
     nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
     _ <- pushSTVec newPsVec nid
-    _ <- pushSTVec mintVec (MkUOpNode nid OpParam 0 ft cal.root [] (ArgParamSlot 0 Owned)); pure ())
+    _ <- pushSTVec mintVec (MkUOpNode nid 0 ft cal.root [] (InstParam 0 Owned)); pure ())
   newPs    <- toListSTVec newPsVec
   mintedPs <- toListSTVec mintVec
   synId    <- readSTRef nextRef
   let params' = spliceReplace k newFPs cal.params
       rootPs' = spliceReplace k newPs rootPs
       synNd   = if null newPs
-                  then MkUOpNode synId OpConst 0 (TSum sumId) cal.root [] (ArgConst (CAtom sumId ctorId))
-                  else MkUOpNode synId OpCon 0 (TSum sumId) cal.root newPs (ArgCon sumId ctorId 0)
+                  then MkUOpNode synId 0 (TSum sumId) cal.root [] (InstConst (CAtom sumId ctorId))
+                  else MkUOpNode synId 0 (TSum sumId) cal.root newPs (InstCon sumId ctorId 0)
       allNds0 = cal.nodes ++ mintedPs ++ [synNd]
   slotTbl <- newSTTable (S synId)
   idxRef  <- newSTRef (the Nat 0)
@@ -56,12 +56,12 @@ buildSpecializedCloneST tenv sumTbl cal k sumId ctorId fieldTys newFnIdx newName
   ndsRew <- mapListST (\nd => do
     ms <- lookupST slotTbl nd.nodeId
     let nd0 = case ms of
-                Just idx => case nd.arg of ArgParamSlot _ m => { arg := ArgParamSlot idx m } nd; _ => nd
+                Just idx => case nd.instr of InstParam _ m => { instr := InstParam idx m } nd; _ => nd
                 Nothing  => nd
     pure (if nd0.nodeId == oldPk then
-            MkUOpNode oldPk OpConst 0 TUnit cal.root [] (ArgConst CUnit)
-          else if isCallNode nd0 && (case nd0.arg of ArgCall _ nm => nm == origName; _ => False) then
-            { src := spliceReplace k newPs nd0.src, arg := ArgCall newFnIdx newName } nd0
+            MkUOpNode oldPk 0 TUnit cal.root [] (InstConst CUnit)
+          else if (case nd0.arg of ArgCall _ nm => nm == origName; _ => False) then
+            retargetCall nd0 newFnIdx newName (spliceReplace k newPs nd0.src)
           else
             { src := map (\sv => if sv == oldPk then synId else sv) nd0.src } nd0)) allNds0
   let rgsRew = map (\rr =>
@@ -193,7 +193,7 @@ trySiteInCallerST tenv env callerIdx rLim cNM cRM curR siteId = do
                                                 case existing of
                                                   Just (spIdx, spNm) => do
                                                     decCallCountST env calleeIdx; incCallCountST env spIdx
-                                                    writeSTRef resRef (Just ({ src := spliceReplace k flds sNd.src, arg := ArgCall spIdx spNm } sNd))
+                                                    writeSTRef resRef (Just (retargetCall sNd spIdx spNm (spliceReplace k flds sNd.src)))
                                                   Nothing => do
                                                     totSp <- readSTRef env.totalSpecsRef
                                                     whenST (totSp < 96) (
@@ -208,7 +208,7 @@ trySiteInCallerST tenv env callerIdx rLim cNM cRM curR siteId = do
                                                           insertSpecST env calleeIdx k sid cid (spIdx, spNm)
                                                           writeSTRef env.totalSpecsRef (S totSp)
                                                           modifySTRef env.statsRef (\st => { specsCreated $= S } st)
-                                                          writeSTRef resRef (Just ({ src := spliceReplace k flds sNd.src, arg := ArgCall spIdx spNm } sNd))))))))))))
+                                                          writeSTRef resRef (Just (retargetCall sNd spIdx spNm (spliceReplace k flds sNd.src)))))))))))))
                                   readSTRef resRef)
                       _ => pure Nothing))
           _ => pure Nothing)

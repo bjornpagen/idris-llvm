@@ -264,12 +264,12 @@ patchBotCtorForHoleST arena retSid retTy arm = do
   case arm.botKind of
     BotCon sid cid => do
       Just bNd <- lookupNodeST arena arm.botId | Nothing => pure ()
-      putNodeST arena ({ src := removeAt arm.holeFieldIdx bNd.src, arg := ArgCon sid cid bitMask } bNd)
+      putNodeST arena ({ src := removeAt arm.holeFieldIdx bNd.src, instr := InstCon sid cid bitMask } bNd)
     BotReuse sid cid mask => do
-      phId <- appendFreshNodeST arena OpConst 0 retTy arm.rgnId [] (ArgConst (CAtom retSid 0))
+      phId <- appendFreshNodeST arena 0 retTy arm.rgnId [] (InstConst (CAtom retSid 0))
       Just bNd <- lookupNodeST arena arm.botId | Nothing => pure ()
       putNodeST arena ({ src := setNth (S arm.holeFieldIdx) phId bNd.src
-                       , arg := ArgReuse sid cid (mask .&. complement bitMask) } bNd)
+                       , instr := InstReuse sid cid (mask .&. complement bitMask) } bNd)
 
 removeCallAndAppendST : STFnArena s -> RegionId -> UOpId -> List UOpId -> ST s (Maybe UOpId)
 removeCallAndAppendST arena rid callId extraStmts = do
@@ -283,19 +283,19 @@ removeCallAndAppendST arena rid callId extraStmts = do
 lowerAnalyzedSingleLoopST : FnGraph -> TrmcAnalysis s -> ST s FnGraph
 lowerAnalyzedSingleLoopST fg0 an = do
   let holeTy = THolePtr fg0.retTy
-  lp <- wrapFnBodyInStateLoopST an.arena holeTy Owned OpHole (ArgHole HoleRoot) True
+  lp <- wrapFnBodyInStateLoopST an.arena holeTy Owned (InstHole HoleRoot) True
   removedBS <- newSTBitSet an.nCap
   forRangeST 0 an.armCnt (\i => do
     Just arm <- readSTVec an.armsVec i | Nothing => pure ()
     patchBotCtorForHoleST an.arena an.retSid fg0.retTy arm
-    fillId     <- appendFreshNodeST an.arena OpHole 0 TUnit  arm.rgnId [lp.loopStateId, arm.topId] (ArgHole HoleFill)
-    nextHoleId <- appendFreshNodeST an.arena OpHole 0 holeTy arm.rgnId [arm.botId] (ArgHole (HoleField arm.holeFieldIdx))
+    fillId     <- appendFreshNodeST an.arena 0 TUnit arm.rgnId [lp.loopStateId, arm.topId] (InstHole HoleFill)
+    nextHoleId <- appendFreshNodeST an.arena 0 holeTy arm.rgnId [arm.botId] (InstHole (HoleField arm.holeFieldIdx))
     mTermId    <- removeCallAndAppendST an.arena arm.rgnId arm.callId [fillId, nextHoleId]
     whenJustST mTermId (\tid => rewriteTermToJumpST an.arena tid nextHoleId arm.callArgs lp.loopR)
     setBitST removedBS arm.callId)
   rewriteStateLoopExitsST an.arena an.fnRetBS lp (testBitST an.armRgnBS) (\rid, val, _ => do
-    fillId <- appendFreshNodeST an.arena OpHole 0 TUnit     rid [lp.loopStateId, val] (ArgHole HoleFill)
-    takeId <- appendFreshNodeST an.arena OpHole 0 fg0.retTy rid [lp.initStateId]      (ArgHole HoleTake)
+    fillId <- appendFreshNodeST an.arena 0 TUnit rid [lp.loopStateId, val] (InstHole HoleFill)
+    takeId <- appendFreshNodeST an.arena 0 fg0.retTy rid [lp.initStateId] (InstHole HoleTake)
     Just rn <- lookupRegionST an.arena rid | Nothing => pure takeId
     putRegionST an.arena ({ stmts := rn.stmts ++ [fillId, takeId] } rn)
     pure takeId)
@@ -317,8 +317,8 @@ freshWorkerName used base =
 rewriteTermToTailCallST : STFnArena s -> UOpId -> List UOpId -> String -> ST s ()
 rewriteTermToTailCallST arena termId args callee = do
   Just tn <- lookupNodeST arena termId | Nothing => pure ()
-  putNodeST arena ({ op := OpTailCall, ty := TUnit, flags := nfMustTail
-                   , src := args, arg := ArgCall 0 callee } tn)
+  putNodeST arena ({ ty := TUnit, flags := nfMustTail
+                   , src := args, instr := InstTailCall 0 callee } tn)
 
 rewriteWorkerExitST : STFnArena s -> String -> String -> Nat -> Ty ->
                       UOpId -> UOpId -> RegionId -> ST s ()
@@ -327,16 +327,16 @@ rewriteWorkerExitST wArena origName workerName paramLen retTy rootParamId holePa
   Just tc <- lookupNodeST wArena rn.term | Nothing => pure ()
   case (tc.op, tc.src, tc.arg) of
     (OpReturn, [v], _) => do
-      fillId <- appendFreshNodeST wArena OpHole 0 TUnit rid [holeParamId, v] (ArgHole HoleFill)
+      fillId <- appendFreshNodeST wArena 0 TUnit rid [holeParamId, v] (InstHole HoleFill)
       putRegionST wArena ({ stmts := rn.stmts ++ [fillId] } rn)
       putNodeST wArena ({ src := [rootParamId] } tc)
     (OpTailCall, tcSrc, ArgCall cid nm) =>
       ifST (nm == origName && length tcSrc == paramLen)
         (rewriteTermToTailCallST wArena rn.term (rootParamId :: holeParamId :: tcSrc) workerName)
-        (do callId <- appendFreshNodeST wArena OpCall 0 retTy rid tcSrc (ArgCall cid nm)
-            fillId <- appendFreshNodeST wArena OpHole 0 TUnit rid [holeParamId, callId] (ArgHole HoleFill)
+        (do callId <- appendFreshNodeST wArena 0 retTy rid tcSrc (InstCall cid nm)
+            fillId <- appendFreshNodeST wArena 0 TUnit rid [holeParamId, callId] (InstHole HoleFill)
             putRegionST wArena ({ stmts := rn.stmts ++ [callId, fillId] } rn)
-            putNodeST wArena (MkUOpNode rn.term OpReturn 0 TUnit rid [rootParamId] ArgNone))
+            putNodeST wArena (MkUOpNode rn.term 0 TUnit rid [rootParamId] InstReturn))
     _ => pure ()
 
 lowerAnalyzedSplitWorkerST : StrMap () -> FnGraph -> TrmcAnalysis s -> ST s (FnGraph, FnGraph)
@@ -350,7 +350,7 @@ lowerAnalyzedSplitWorkerST usedNames fg0 an = do
   forRangeST 0 an.armCnt (\i => do
     Just arm <- readSTVec an.armsVec i | Nothing => pure ()
     patchBotCtorForHoleST an.arena an.retSid fg0.retTy arm
-    h0Id    <- appendFreshNodeST an.arena OpHole 0 holeTy arm.rgnId [arm.botId] (ArgHole (HoleField arm.holeFieldIdx))
+    h0Id    <- appendFreshNodeST an.arena 0 holeTy arm.rgnId [arm.botId] (InstHole (HoleField arm.holeFieldIdx))
     mTermId <- removeCallAndAppendST an.arena arm.rgnId arm.callId [h0Id]
     whenJustST mTermId (\tid =>
       rewriteTermToTailCallST an.arena tid (arm.topId :: h0Id :: arm.callArgs) workerName)
@@ -358,8 +358,8 @@ lowerAnalyzedSplitWorkerST usedNames fg0 an = do
   fgEntry <- compactFnArenaST an.arena entryRemovedBS
 
   wArena <- loadFnArenaST ({ fnName := workerName } fg0)
-  rootParamId <- appendFreshNodeST wArena OpParam 0 fg0.retTy fg0.root [] (ArgParamSlot 0 Owned)
-  holeParamId <- appendFreshNodeST wArena OpParam 0 holeTy    fg0.root [] (ArgParamSlot 1 Owned)
+  rootParamId <- appendFreshNodeST wArena 0 fg0.retTy fg0.root [] (InstParam 0 Owned)
+  holeParamId <- appendFreshNodeST wArena 0 holeTy fg0.root [] (InstParam 1 Owned)
   mRootRn <- lookupRegionST wArena fg0.root
   whenJustST mRootRn (\rootRn => do
     slotRef <- newSTRef (the Nat 2)
@@ -368,7 +368,7 @@ lowerAnalyzedSplitWorkerST usedNames fg0 an = do
       writeSTRef slotRef (S sl)
       Just pn <- lookupNodeST wArena pid | Nothing => pure ()
       case pn.arg of
-        ArgParamSlot _ m => putNodeST wArena ({ arg := ArgParamSlot sl m } pn)
+        ArgParamSlot _ m => putNodeST wArena ({ instr := InstParam sl m } pn)
         _                => pure ())
     putRegionST wArena ({ params := rootParamId :: holeParamId :: rootRn.params } rootRn))
   writeSTRef wArena.paramsRef ((fg0.retTy, Owned) :: (holeTy, Owned) :: fg0.params)
@@ -377,8 +377,8 @@ lowerAnalyzedSplitWorkerST usedNames fg0 an = do
   forRangeST 0 an.armCnt (\i => do
     Just arm <- readSTVec an.armsVec i | Nothing => pure ()
     patchBotCtorForHoleST wArena an.retSid fg0.retTy arm
-    fillId     <- appendFreshNodeST wArena OpHole 0 TUnit  arm.rgnId [holeParamId, arm.topId] (ArgHole HoleFill)
-    nextHoleId <- appendFreshNodeST wArena OpHole 0 holeTy arm.rgnId [arm.botId] (ArgHole (HoleField arm.holeFieldIdx))
+    fillId     <- appendFreshNodeST wArena 0 TUnit arm.rgnId [holeParamId, arm.topId] (InstHole HoleFill)
+    nextHoleId <- appendFreshNodeST wArena 0 holeTy arm.rgnId [arm.botId] (InstHole (HoleField arm.holeFieldIdx))
     mTermId    <- removeCallAndAppendST wArena arm.rgnId arm.callId [fillId, nextHoleId]
     whenJustST mTermId (\tid =>
       rewriteTermToTailCallST wArena tid (rootParamId :: nextHoleId :: arm.callArgs) workerName)

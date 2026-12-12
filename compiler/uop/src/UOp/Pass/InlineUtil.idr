@@ -205,11 +205,17 @@ pureOpsNotBlockOp OpWait        Refl impossible
 
 public export
 isCallNode : UOpNode -> Bool
-isCallNode nd =
-  (nd.op == OpCall || nd.op == OpTailCall) &&
-  case nd.arg of
-    ArgCall _ _ => True
-    _           => False
+isCallNode nd = case nd.instr of
+  InstCall _ _ => True
+  InstTailCall _ _ => True
+  _ => False
+
+public export
+retargetCall : UOpNode -> Nat -> String -> List UOpId -> UOpNode
+retargetCall nd idx nm args = case nd.instr of
+  InstCall _ _ => { instr := InstCall idx nm, src := args } nd
+  InstTailCall _ _ => { instr := InstTailCall idx nm, src := args } nd
+  _ => nd
 
 startsWithStr : String -> String -> Bool
 startsWithStr pref s =
@@ -285,20 +291,6 @@ argChildRegions (ArgArrayUpdate r)  = [r]
 argChildRegions _                   = []
 
 public export
-remapArgPayload : (RegionId -> RegionId) -> ArgPayload -> ArgPayload
-remapArgPayload f (ArgRegion r)       = ArgRegion (f r)
-remapArgPayload f (ArgJump r)         = ArgJump (f r)
-remapArgPayload f (ArgSwitch arms d)  = ArgSwitch (map (\(k, r) => (k, f r)) arms) (f d)
-remapArgPayload f (ArgWait r c)       = ArgWait (f r) (f c)
-remapArgPayload f (ArgLambda cid r)   = ArgLambda cid (f r)
-remapArgPayload f (ArgMemoDelay fl r) = ArgMemoDelay fl (f r)
-remapArgPayload f (ArgArrayBuild k r) = ArgArrayBuild k (f r)
-remapArgPayload f (ArgRange ax r)     = ArgRange ax (f r)
-remapArgPayload f (ArgReduce op r)    = ArgReduce op (f r)
-remapArgPayload f (ArgArrayUpdate r)  = ArgArrayUpdate (f r)
-remapArgPayload _ other               = other
-
-public export
 switchArmFor : UOpNode -> Integer -> RegionId
 switchArmFor sw key =
   case sw.arg of
@@ -310,21 +302,21 @@ switchArmFor sw key =
     findArm ((k, r) :: rest) d = if k == key then r else findArm rest d
 
 public export
-addDenseNode : Op -> Bits16 -> Ty -> RegionId -> List UOpId -> ArgPayload -> FnGraph -> (UOpId, FnGraph)
-addDenseNode op fl ty home src arg fg =
+addDenseNode : Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> FnGraph -> (UOpId, FnGraph)
+addDenseNode fl ty home src inst fg =
   let nid = length fg.nodes
-  in (nid, { nodes := fg.nodes ++ [MkUOpNode nid op fl ty home src arg] } fg)
+  in (nid, { nodes := fg.nodes ++ [MkUOpNode nid fl ty home src inst] } fg)
 
 public export
-demoteTailCall : UOpId -> RegionId -> Ty -> Op -> ArgPayload -> FnGraph -> FnGraph
-demoteTailCall tid home callTy newTermOp newTermArg fg =
-  case lookupNode tid fg.nodes of
-    Nothing => fg
-    Just tn =>
+demoteTailCall : UOpNode -> RegionId -> FnGraph -> FnGraph
+demoteTailCall tn home fg =
+  case tn.instr of
+    InstTailCall idx nm =>
       let cFlags = tn.flags .&. complement nfMustTailBit
-          (cid, fg1) = addDenseNode OpCall cFlags callTy home tn.src tn.arg fg
-          tn' = MkUOpNode tid newTermOp 0 TUnit home [cid] newTermArg
+          (cid, fg1) = addDenseNode cFlags fg.retTy home tn.src (InstCall idx nm) fg
+          tn' = MkUOpNode tn.nodeId 0 TUnit home [cid] InstReturn
           rgs' = case lookupRegion home fg1.regions of
                    Nothing => fg1.regions
                    Just rn => replaceRegion ({ stmts := rn.stmts ++ [cid] } rn) fg1.regions
       in { nodes := replaceNode tn' fg1.nodes, regions := rgs' } fg1
+    _ => fg

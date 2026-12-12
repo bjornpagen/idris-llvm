@@ -346,22 +346,22 @@ fetch2LvlST tbl ids = do
       forEachST nd.src (\v => do mv <- lookupNatMap tbl v; whenJustST mv (\vnd => modifySTRef acc ((v, vnd) ::)))))
   readSTRef acc
 
-emitNodeST : DivRwST s -> RegionId -> Op -> Ty -> List UOpId -> ArgPayload -> ST s UOpId
-emitNodeST rw r o t ss a = do
+emitNodeST : DivRwST s -> RegionId -> Ty -> List UOpId -> Instruction -> ST s UOpId
+emitNodeST rw r t ss ins = do
   rNodes <- lookupNatMapOr rw.rgnM r []
-  case find (\n => n.op == o && n.ty == t && n.src == ss && n.arg == a) rNodes of
+  case find (\n => n.instr == ins && n.ty == t && n.src == ss) rNodes of
     Just hit => pure hit.nodeId
     Nothing  => do
       nid <- readSTRef rw.nextId; writeSTRef rw.nextId (S nid)
-      let nd = MkUOpNode nid o 0 t r ss a
+      let nd = MkUOpNode nid 0 t r ss ins
       _ <- pushSTVec rw.outNodes nd; insertNatMap rw.accM nid nd; insertNatMap rw.rgnM r (nd :: rNodes); pure nid
 
 mutual
   emitPeepST : DivRwST s -> RegionId -> PeepExpr -> ST s UOpId
   emitPeepST _  _ (PVar u)         = pure u
-  emitPeepST rw r (PConst ty cv)   = emitNodeST rw r OpConst ty [] (ArgConst cv)
-  emitPeepST rw r (PCast cop ty e) = do u <- emitPeepST rw r e; emitNodeST rw r OpCast ty [u] (ArgCast cop)
-  emitPeepST rw r (PAlu aop ty es) = do us <- emitPeepListST rw r es; emitNodeST rw r OpAlu ty us (ArgAlu aop)
+  emitPeepST rw r (PConst ty cv)   = emitNodeST rw r ty [] (InstConst cv)
+  emitPeepST rw r (PCast cop ty e) = do u <- emitPeepST rw r e; emitNodeST rw r ty [u] (InstCast cop)
+  emitPeepST rw r (PAlu aop ty es) = do us <- emitPeepListST rw r es; emitNodeST rw r ty us (InstAlu aop)
 
   emitPeepListST : DivRwST s -> RegionId -> List PeepExpr -> ST s (List UOpId)
   emitPeepListST _  _ [] = pure []

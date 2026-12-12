@@ -163,21 +163,25 @@ setClassNode ae u nd cost rk mcv = do writeIdTable ae.nodes u (Just nd); setBitS
 canonSrcs : AeGraph s -> Op -> ArgPayload -> List UOpId -> ST s (List UOpId)
 canonSrcs ae OpAlu (ArgAlu a) [r1, r2] = ifST (not (isCommAlu a)) (pure [r1, r2]) (do e1 <- readClass ae r1; e2 <- readClass ae r2; pure (case (e1.constOf, e2.constOf) of (Just _, Nothing) => [r2, r1]; (Nothing, Just _) => [r1, r2]; _ => if r1 <= r2 then [r1, r2] else [r2, r1]))
 canonSrcs _ _ _ ss = pure ss
-internFresh : AeGraph s -> Op -> Ty -> RegionId -> List UOpId -> ArgPayload -> Maybe ConstVal -> ST s UOpId
-internFresh ae op ty home rawSrcs arg mcv = do
+internFresh : AeGraph s -> Ty -> RegionId -> List UOpId -> Instruction -> Maybe ConstVal -> ST s UOpId
+internFresh ae ty home rawSrcs ins mcv = do
+  let op = instructionOp ins
+      arg = instructionArg ins
   srcs <- canonSrcs ae op arg !(mapListST (findUF ae.uf) rawSrcs)
   case !(lookupGvn ae.gvn PlanePure op ty srcs arg) of
     Just h => findUF ae.uf h
-    Nothing => do nid <- readSTRef ae.nextId; ifST (nid < ae.cap) (do writeSTRef ae.nextId (S nid); r <- setClassNode ae nid (MkUOpNode nid op 0 ty home srcs arg) !(nodeDagCost ae op arg srcs) !(maxRankOf ae srcs) mcv; insertGvn ae.gvn PlanePure op ty srcs arg r; pure r) (pure 0)
-internConst : AeGraph s -> RegionId -> Ty -> ConstVal -> ST s UOpId; internConst ae h t c = internFresh ae OpConst t h [] (ArgConst c) (Just c)
-attachAlt : AeGraph s -> UOpId -> Op -> Ty -> RegionId -> List UOpId -> ArgPayload -> ST s ()
-attachAlt ae cls op ty home rawSrcs arg = do
+    Nothing => do nid <- readSTRef ae.nextId; ifST (nid < ae.cap) (do writeSTRef ae.nextId (S nid); r <- setClassNode ae nid (MkUOpNode nid 0 ty home srcs ins) !(nodeDagCost ae op arg srcs) !(maxRankOf ae srcs) mcv; insertGvn ae.gvn PlanePure op ty srcs arg r; pure r) (pure 0)
+internConst : AeGraph s -> RegionId -> Ty -> ConstVal -> ST s UOpId; internConst ae h t c = internFresh ae t h [] (InstConst c) (Just c)
+attachAlt : AeGraph s -> UOpId -> Ty -> RegionId -> List UOpId -> Instruction -> ST s ()
+attachAlt ae cls ty home rawSrcs ins = do
+  let op = instructionOp ins
+      arg = instructionArg ins
   repSrcs <- canonSrcs ae op arg !(mapListST (findUF ae.uf) rawSrcs); rCls <- findUF ae.uf cls; ec <- readIdTableOr ae.classes rCls (emptyClass ae.cap)
   whenST (not (elem rCls repSrcs) && length ec.alts < maxEClassAlts) (
     case !(ifST (not (isHeapReadOp op)) (lookupGvn ae.gvn PlanePure op ty repSrcs arg) (pure Nothing)) of
       Just h => do rh <- findUF ae.uf h; whenST (rh /= rCls) (do modifySTRef ae.gvnHitRef S; _ <- unionInto ae rCls rh; pure ())
       Nothing => do aid <- readSTRef ae.nextId; whenST (aid < ae.cap) (do
-                      writeSTRef ae.nextId (S aid); writeIdTable ae.nodes aid (Just (MkUOpNode aid op 0 ty home repSrcs arg)); setBitST ae.pureDone aid
+                      writeSTRef ae.nextId (S aid); writeIdTable ae.nodes aid (Just (MkUOpNode aid 0 ty home repSrcs ins)); setBitST ae.pureDone aid
                       cost <- nodeDagCost ae op arg repSrcs; needRk <- maxRankOf ae repSrcs; _ <- unionUF ae.uf rCls aid; rNew <- findUF ae.uf rCls
                       let cand : ChoiceKey = (cost, opCode op, aid)
                       writeIdTable ae.classes rNew (MkEClass (if elem aid ec.alts then ec.alts else ec.alts ++ [aid]) (if isBetterChoice cand ec.best then cand else ec.best) (max ec.rank needRk) ec.constOf)
@@ -240,8 +244,8 @@ mulStrength ae cls home w sgn x u =
   let ty = TInt w sgn; shl = case sgn of Signed => AluShlS; Unsigned => AluShlU
       sc : Nat -> Maybe AluOp -> ST s ()
       sc k mop = do kc <- internConst ae home ty (canonicalBits w sgn (cast k))
-                    case mop of Nothing => attachAlt ae cls OpAlu ty home [x, kc] (ArgAlu shl); Just op => (do sh <- internFresh ae OpAlu ty home [x, kc] (ArgAlu shl) Nothing; attachAlt ae cls OpAlu ty home [sh, x] (ArgAlu op)) in
-  ifST (u == widthMod w - 1) (attachAlt ae cls OpAlu ty home [x] (ArgAlu AluNeg)) (ifST (u == 2) (attachAlt ae cls OpAlu ty home [x, x] (ArgAlu AluAdd))
+                    case mop of Nothing => attachAlt ae cls ty home [x, kc] (InstAlu shl); Just op => (do sh <- internFresh ae ty home [x, kc] (InstAlu shl) Nothing; attachAlt ae cls ty home [sh, x] (InstAlu op)) in
+  ifST (u == widthMod w - 1) (attachAlt ae cls ty home [x] (InstAlu AluNeg)) (ifST (u == 2) (attachAlt ae cls ty home [x, x] (InstAlu AluAdd))
     (case exactPow2 w u of
       Just k => sc k Nothing
       Nothing => case (if u >= 3 then exactPow2 w (u - 1) else Nothing) of
@@ -250,7 +254,7 @@ mulStrength ae cls home w sgn x u =
 emitMulC : AeGraph s -> UOpId -> RegionId -> Width -> Signedness -> UOpId -> Integer -> ST s (Maybe UOpId)
 emitMulC ae cls home w s x v = let ty = TInt w s in
   ifST (v == 0) (map Just (internConst ae home ty (CBits w s 0))) (ifST (v == 1) (pure (Just x)) (do
-    kc <- internConst ae home ty (canonicalBits w s v); attachAlt ae cls OpAlu ty home [x, kc] (ArgAlu AluMul); mulStrength ae cls home w s x v; pure Nothing))
+    kc <- internConst ae home ty (canonicalBits w s v); attachAlt ae cls ty home [x, kc] (InstAlu AluMul); mulStrength ae cls home w s x v; pure Nothing))
 
 tryCollapse : AeGraph s -> Op -> Ty -> RegionId -> List UOpId -> ArgPayload -> ST s (Maybe UOpId)
 tryCollapse ae OpConst ty home _ (ArgConst cv) = map Just (internConst ae home ty cv)
@@ -278,7 +282,7 @@ tryCollapse ae OpAlu ty home [r1, r2] (ArgAlu aop) = do
 tryCollapse _ _ _ _ _ _ = pure Nothing
 
 addEagerAlts : AeGraph s -> UOpId -> Op -> Ty -> RegionId -> List UOpId -> ArgPayload -> ST s (Maybe UOpId)
-addEagerAlts ae cls OpAlu _ home [r0] (ArgAlu AluNot) = do whenJustST !(matchBin ae r0 (isJust . invertCmp)) (\(a, x, y) => whenJustST (invertCmp a) (\(inv, sw) => attachAlt ae cls OpAlu TBool home (if sw then [y, x] else [x, y]) (ArgAlu inv))); pure Nothing
+addEagerAlts ae cls OpAlu _ home [r0] (ArgAlu AluNot) = do whenJustST !(matchBin ae r0 (isJust . invertCmp)) (\(a, x, y) => whenJustST (invertCmp a) (\(inv, sw) => attachAlt ae cls TBool home (if sw then [y, x] else [x, y]) (InstAlu inv))); pure Nothing
 addEagerAlts ae cls OpAlu ty home [r1, r2] (ArgAlu aop) = do
   e2 <- readClass ae r2
   mAsc <- case (ty, bitsVal e2.constOf) of
@@ -286,30 +290,30 @@ addEagerAlts ae cls OpAlu ty home [r1, r2] (ArgAlu aop) = do
       Just (ia, rx, c1) <- matchBinC ae r1 (\_ => True) | Nothing => pure Nothing
       case combineAssoc w aop ia c1 c2 of
         ARNone => pure Nothing; ARSelf => pure (Just rx); ARConst c => map Just (internConst ae home ty (canonicalBits w s c))
-        ARBin AluMul c => emitMulC ae cls home w s rx c; ARBin op' c => do kc <- internConst ae home ty (canonicalBits w s c); attachAlt ae cls OpAlu ty home [rx, kc] (ArgAlu op'); pure Nothing
+        ARBin AluMul c => emitMulC ae cls home w s rx c; ARBin op' c => do kc <- internConst ae home ty (canonicalBits w s c); attachAlt ae cls ty home [rx, kc] (InstAlu op'); pure Nothing
     _ => pure Nothing
   case mAsc of
     Just c => pure (Just c)
     Nothing => case aop of
-      AluFAdd => do whenST (ae.fpMode == FpAllowContract && isFloatTy ty) (do whenJustST !(matchBin ae r1 (== AluFMul)) (\(_, a, b) => attachAlt ae cls OpAlu ty home [a, b, r2] (ArgAlu AluFma)); whenJustST !(matchBin ae r2 (== AluFMul)) (\(_, a, b) => attachAlt ae cls OpAlu ty home [a, b, r1] (ArgAlu AluFma))); pure Nothing
+      AluFAdd => do whenST (ae.fpMode == FpAllowContract && isFloatTy ty) (do whenJustST !(matchBin ae r1 (== AluFMul)) (\(_, a, b) => attachAlt ae cls ty home [a, b, r2] (InstAlu AluFma)); whenJustST !(matchBin ae r2 (== AluFMul)) (\(_, a, b) => attachAlt ae cls ty home [a, b, r1] (InstAlu AluFma))); pure Nothing
       AluAdd => case ty of TInt w s => (case (!(matchBinC ae r1 (== AluMul)), !(matchBinC ae r2 (== AluMul))) of (Just (_, x1, v1), Just (_, x2, v2)) => ifST (x1 == x2) (emitMulC ae cls home w s x1 (bitAdd w v1 v2)) (pure Nothing); _ => pure Nothing); _ => pure Nothing
-      AluSub => do whenJustST !(matchUn ae r2 AluNeg) (\y => attachAlt ae cls OpAlu ty home [r1, y] (ArgAlu AluAdd)); pure Nothing
+      AluSub => do whenJustST !(matchUn ae r2 AluNeg) (\y => attachAlt ae cls ty home [r1, y] (InstAlu AluAdd)); pure Nothing
       AluMul => case (ty, bitsVal e2.constOf) of (TInt w s, Just (_, _, u)) => (do mulStrength ae cls home w s r1 u; pure Nothing); _ => pure Nothing
-      AluXor => do whenJustST (bitsVal e2.constOf) (\(w, _, u) => whenST (u == widthMod w - 1) (attachAlt ae cls OpAlu ty home [r1] (ArgAlu AluBitNot))); pure Nothing
+      AluXor => do whenJustST (bitsVal e2.constOf) (\(w, _, u) => whenST (u == widthMod w - 1) (attachAlt ae cls ty home [r1] (InstAlu AluBitNot))); pure Nothing
       AluAnd => (do deM AluOr; pure Nothing); AluOr => (do deM AluAnd; pure Nothing); _ => pure Nothing
-  where deM : AluOp -> ST s (); deM dual = case (!(matchUn ae r1 AluBitNot), !(matchUn ae r2 AluBitNot)) of (Just a, Just b) => (do u <- internFresh ae OpAlu ty home [a, b] (ArgAlu dual) Nothing; attachAlt ae cls OpAlu ty home [u] (ArgAlu AluBitNot)); _ => pure ()
-addEagerAlts ae cls OpAlu ty home [a, b, c] (ArgAlu AluFma) = do whenST (ae.fpMode == FpAllowContract && isFloatTy ty) (do m <- internFresh ae OpAlu ty home [a, b] (ArgAlu AluFMul) Nothing; attachAlt ae cls OpAlu ty home [m, c] (ArgAlu AluFAdd)); pure Nothing
+  where deM : AluOp -> ST s (); deM dual = case (!(matchUn ae r1 AluBitNot), !(matchUn ae r2 AluBitNot)) of (Just a, Just b) => (do u <- internFresh ae ty home [a, b] (InstAlu dual) Nothing; attachAlt ae cls ty home [u] (InstAlu AluBitNot)); _ => pure ()
+addEagerAlts ae cls OpAlu ty home [a, b, c] (ArgAlu AluFma) = do whenST (ae.fpMode == FpAllowContract && isFloatTy ty) (do m <- internFresh ae ty home [a, b] (InstAlu AluFMul) Nothing; attachAlt ae cls ty home [m, c] (InstAlu AluFAdd)); pure Nothing
 addEagerAlts ae cls OpWhere ty home [c, t, f] ArgNone = do
   et <- readClass ae t; ef <- readClass ae f
   case (et.constOf, ef.constOf) of
-    (Just (CBool False), Just (CBool True)) => do attachAlt ae cls OpAlu TBool home [c] (ArgAlu AluNot); pure Nothing
+    (Just (CBool False), Just (CBool True)) => do attachAlt ae cls TBool home [c] (InstAlu AluNot); pure Nothing
     _ => do
-      whenJustST !(matchUn ae c AluNot) (\ci => attachAlt ae cls OpWhere ty home [ci, f, t] ArgNone)
+      whenJustST !(matchUn ae c AluNot) (\ci => attachAlt ae cls ty home [ci, f, t] InstWhere)
       case ty of
         TInt w2 s2 => do
           whenJustST !(matchBin ae c (\a => a == AluSLt || a == AluSLe || a == AluULt || a == AluULe)) (\(cmp, rx, ry) =>
             whenST (((cmp == AluSLt || cmp == AluSLe) && s2 == Signed) || ((cmp == AluULt || cmp == AluULe) && s2 == Unsigned))
-              (ifST (rx == t && ry == f) (attachAlt ae cls OpAlu ty home [rx, ry] (ArgAlu AluMin)) (whenST (rx == f && ry == t) (attachAlt ae cls OpAlu ty home [rx, ry] (ArgAlu AluMax)))))
+              (ifST (rx == t && ry == f) (attachAlt ae cls ty home [rx, ry] (InstAlu AluMin)) (whenST (rx == f && ry == t) (attachAlt ae cls ty home [rx, ry] (InstAlu AluMax)))))
           case (bitsVal et.constOf, bitsVal ef.constOf) of (Just (_, _, 1), Just (_, _, 0)) => tryZExt True w2 s2; (Just (_, _, 0), Just (_, _, 1)) => tryZExt False w2 s2; _ => pure Nothing
         _ => pure Nothing
   where tryZExt : Bool -> Width -> Signedness -> ST s (Maybe UOpId)
@@ -318,8 +322,8 @@ addEagerAlts ae cls OpWhere ty home [c, t, f] ArgNone = do
           let ok = if is10 then (cmp == AluNe && kv == 0) || (cmp == AluEq && kv == 1) else (cmp == AluEq && kv == 0) || (cmp == AluNe && kv == 1)
           ifST (not ok) (pure Nothing) (case (!(matchBinC ae rx (\a => a == AluAnd || a == AluShrU)), !(nodeTyOf ae !(readClass ae rx))) of
             (Just (opB, _, bv), Just (TInt w1 s1)) => ifST (not ((opB == AluAnd && bv == 1) || (opB == AluShrU && bv == cast (minus (widthBits w1) 1)))) (pure Nothing)
-              (ifST (widthBits w1 < widthBits w2) (do attachAlt ae cls OpCast ty home [rx] (ArgCast CastZExt); pure Nothing)
-                (ifST (w1 == w2 && s1 == s2) (pure (Just rx)) (do attachAlt ae cls OpCast ty home [rx] (ArgCast (if w1 == w2 then CastBitcast else CastTrunc)); pure Nothing)))
+              (ifST (widthBits w1 < widthBits w2) (do attachAlt ae cls ty home [rx] (InstCast CastZExt); pure Nothing)
+                (ifST (w1 == w2 && s1 == s2) (pure (Just rx)) (do attachAlt ae cls ty home [rx] (InstCast (if w1 == w2 then CastBitcast else CastTrunc)); pure Nothing)))
             _ => pure Nothing)
 addEagerAlts _ _ _ _ _ _ _ = pure Nothing
 
@@ -384,7 +388,7 @@ record ElabST (0 s : Type) where
   constructor MkElabST
   ae : AeGraph s; outN : STVec s UOpNode; outRTbl : STIdTable s (Maybe RegionNode); elabMap : STIdTable s (Maybe (Nat, UOpId)); elabTr : STVec s (UOpId, Maybe (Nat, UOpId)); isoEp, nextIso : STRef s Nat
 bindElab : ElabST s -> UOpId -> UOpId -> ST s (); bindElab el rep oid = do _ <- pushSTVec el.elabTr (rep, !(readIdTableOr el.elabMap rep Nothing)); writeIdTable el.elabMap rep (Just (!(readSTRef el.isoEp), oid))
-emitOut : ElabST s -> Op -> Bits16 -> Ty -> RegionId -> List UOpId -> ArgPayload -> ST s UOpId; emitOut el op fl ty h ss a = do oid <- lenSTVec el.outN; _ <- pushSTVec el.outN (MkUOpNode oid op fl ty h ss a); pure oid
+emitOut : ElabST s -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> ST s UOpId; emitOut el fl ty h ss ins = do oid <- lenSTVec el.outN; _ <- pushSTVec el.outN (MkUOpNode oid fl ty h ss ins); pure oid
 
 mutual
   elabClass : Nat -> ElabST s -> RegionId -> UOpId -> ST s UOpId
@@ -396,7 +400,7 @@ mutual
       canonOut : Op -> ArgPayload -> List UOpId -> List UOpId -> ST s (List UOpId)
       canonOut OpAlu (ArgAlu a) [r1, r2] [o1, o2] = ifST (not (isCommAlu a)) (pure [o1, o2]) (do e1 <- readClass el.ae r1; e2 <- readClass el.ae r2; pure (case (e1.constOf, e2.constOf) of (Just _, Nothing) => [o2, o1]; (Nothing, Just _) => [o1, o2]; _ => if o1 <= o2 then [o1, o2] else [o2, o1]))
       canonOut _ _ _ os = pure os
-      mat : Nat -> UOpId -> ST s UOpId; mat fuel rep = case !(readIdTableOr el.ae.nodes (snd (snd !(extractBest el.ae rep))) Nothing) of Nothing => pure 0; Just nd => do os <- canonOut nd.op nd.arg nd.src !(mapListST (elabClass fuel el curR) nd.src); oid <- emitOut el nd.op nd.flags nd.ty curR os nd.arg; bindElab el rep oid; pure oid
+      mat : Nat -> UOpId -> ST s UOpId; mat fuel rep = case !(readIdTableOr el.ae.nodes (snd (snd !(extractBest el.ae rep))) Nothing) of Nothing => pure 0; Just nd => do os <- canonOut nd.op nd.arg nd.src !(mapListST (elabClass fuel el curR) nd.src); oid <- emitOut el nd.flags nd.ty curR os nd.instr; bindElab el rep oid; pure oid
 
   elabRegionP2 : Nat -> ElabST s -> STIdTable s (Maybe RegionNode) -> STBitSet s -> RegionId -> ST s ()
   elabRegionP2 Z _ _ _ _ = pure ()
@@ -404,13 +408,13 @@ mutual
     setBitST vis rid; Just rn <- readIdTableOr rTbl rid Nothing | Nothing => pure ()
     savedTr <- lenSTVec el.elabTr; savedIso <- readSTRef el.isoEp
     whenST (isIsolatedRgnKind rn.kind) (do n <- readSTRef el.nextIso; writeSTRef el.nextIso (S n); writeSTRef el.isoEp (S n))
-    outP <- mapListST (\p => case !(readIdTableOr el.ae.inNodes p Nothing) of Nothing => pure 0; Just nd => do oid <- emitOut el nd.op nd.flags nd.ty rid [] nd.arg; bindElab el !(findUF el.ae.uf p) oid; pure oid) rn.params
+    outP <- mapListST (\p => case !(readIdTableOr el.ae.inNodes p Nothing) of Nothing => pure 0; Just nd => do oid <- emitOut el nd.flags nd.ty rid [] nd.instr; bindElab el !(findUF el.ae.uf p) oid; pure oid) rn.params
     outS <- newSTRef (the (List UOpId) []); defR <- newSTRef (the (List RegionId) [])
     forEachST !(readIdTableOr el.ae.keptStmts rid []) (\sid => whenJustST !(readIdTableOr el.ae.nodes sid Nothing) (\nd => do
-      oid <- emitOut el nd.op nd.flags nd.ty rid !(mapListST (elabClass (S el.ae.cap) el rid) nd.src) nd.arg; bindElab el !(findUF el.ae.uf sid) oid; modifySTRef outS (oid ::)
+      oid <- emitOut el nd.flags nd.ty rid !(mapListST (elabClass (S el.ae.cap) el rid) nd.src) nd.instr; bindElab el !(findUF el.ae.uf sid) oid; modifySTRef outS (oid ::)
       (immK, latK) <- pure (stmtKids nd); forEachST immK (\(kr, _) => elabRegionP2 rFuel el rTbl vis kr); forEachST latK (\kr => modifySTRef defR (kr ::))))
     Just tn <- readIdTableOr el.ae.nodes rn.term Nothing | Nothing => pure ()
-    outT <- emitOut el tn.op tn.flags tn.ty rid !(mapListST (elabClass (S el.ae.cap) el rid) tn.src) tn.arg; writeIdTable el.outRTbl rid (Just (MkRegionNode rid rn.parent rn.kind outP !(map reverse (readSTRef outS)) outT))
+    outT <- emitOut el tn.flags tn.ty rid !(mapListST (elabClass (S el.ae.cap) el rid) tn.src) tn.instr; writeIdTable el.outRTbl rid (Just (MkRegionNode rid rn.parent rn.kind outP !(map reverse (readSTRef outS)) outT))
     forEachST (termKids tn) (\(kr, _) => elabRegionP2 rFuel el rTbl vis kr); forEachST !(map reverse (readSTRef defR)) (\kr => elabRegionP2 rFuel el rTbl vis kr)
     forRangeST savedTr !(lenSTVec el.elabTr) (\_ => whenJustST !(popSTVec el.elabTr) (\(r, prev) => writeIdTable el.elabMap r prev)); writeSTRef el.isoEp savedIso)
 

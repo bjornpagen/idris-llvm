@@ -60,7 +60,7 @@ tryCollapseUniformJumpSwitchST nm rm rq fg = do
               ok  <- readSTRef okRef
               acc <- readSTRef accRef
               whenST ok (whenJustST acc (\(tgt, args) => do
-                let jmpNd = MkUOpNode rn.term OpJump 0 TUnit r args (ArgJump tgt)
+                let jmpNd = MkUOpNode rn.term 0 TUnit r args (InstJump tgt)
                 writeSTRef resRef (Just ({ nodes := replaceNode jmpNd fg.nodes } fg))))
             _ => pure ()))))
   readSTRef resRef
@@ -93,7 +93,7 @@ trySinglePredJoinST rLim nm rm ownerR si jStmt jr [jmpR] fg = do
               nds' <- mapListST (\nd => do
                 let h' = if nd.home == jr then jmpR else nd.home
                 k <- testBitST killed nd.nodeId
-                ifST k (pure (MkUOpNode nd.nodeId OpConst 0 TUnit h' [] (ArgConst CUnit))) (do
+                ifST k (pure (MkUOpNode nd.nodeId 0 TUnit h' [] (InstConst CUnit))) (do
                   s' <- ifST hasSub (mapListST (resolveSubstST nLim subst) nd.src) (pure nd.src)
                   pure ({ home := h', src := s' } nd))) fg.nodes
               let deadJ = MkRegionNode jr Nothing RgnJoin [] [] 0
@@ -224,7 +224,7 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR si jStmt jr jrs fg =
                                   nds' <- mapListST (\nd => do
                                     h' <- lookupOrST reparentTbl nd.home nd.home
                                     k  <- testBitST killBits nd.nodeId
-                                    ifST k (pure (MkUOpNode nd.nodeId OpConst 0 TUnit h' [] (ArgConst CUnit))) (do
+                                    ifST k (pure (MkUOpNode nd.nodeId 0 TUnit h' [] (InstConst CUnit))) (do
                                       s' <- ifST hasSub (mapListST (resolveSubstST nLim repTbl) nd.src) (pure nd.src)
                                       pure ({ home := h', src := s' } nd))) fg.nodes
                                   rgs' <- mapListST (\rn =>

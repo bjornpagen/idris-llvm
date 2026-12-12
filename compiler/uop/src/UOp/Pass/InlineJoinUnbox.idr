@@ -33,7 +33,7 @@ applyParamSlotsST slotTbl nds =
     ms <- lookupST slotTbl nd.nodeId
     pure (case ms of
             Nothing  => nd
-            Just idx => case nd.arg of ArgParamSlot _ m => { arg := ArgParamSlot idx m } nd; _ => nd)) nds
+            Just idx => case nd.instr of InstParam _ m => { instr := InstParam idx m } nd; _ => nd)) nds
 
 public export
 applyBatchNodeEditsST : Nat -> STTable s UOpId -> Bool -> STBitSet s -> STTable s UOpNode ->
@@ -42,7 +42,7 @@ applyBatchNodeEditsST : Nat -> STTable s UOpId -> Bool -> STBitSet s -> STTable 
 applyBatchNodeEditsST nLim subst hasSub killed upds erased hasEr nds rgs = do
   nds' <- mapListST (\nd => do
     k <- testBitST killed nd.nodeId
-    ifST k (pure (MkUOpNode nd.nodeId OpConst 0 TUnit nd.home [] (ArgConst CUnit))) (do
+    ifST k (pure (MkUOpNode nd.nodeId 0 TUnit nd.home [] (InstConst CUnit))) (do
       mu <- lookupST upds nd.nodeId
       case mu of
         Just rep => pure rep
@@ -177,7 +177,7 @@ tryUnboxJoinParamST rLim nm rm reachBits jr jrs fg =
                                 nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
                                 mf0 <- lookupST nm f0
                                 _ <- pushSTVec newPsV nid
-                                _ <- pushSTVec mintV (MkUOpNode nid OpParam 0 (maybe TUnit (.ty) mf0) jr [] (ArgParamSlot 0 Owned)); pure ())
+                                _ <- pushSTVec mintV (MkUOpNode nid 0 (maybe TUnit (.ty) mf0) jr [] (InstParam 0 Owned)); pure ())
                               newPs     <- toListSTVec newPsV
                               mintedNds <- toListSTVec mintV
                               let nCap1 = baseId + length mintedNds
@@ -199,8 +199,8 @@ tryUnboxJoinParamST rLim nm rm reachBits jr jrs fg =
                               forEachST tagNodes (\tid => do
                                 mtnd <- lookupST nm tid
                                 whenJustST mtnd (\tnd => do
-                                  insertST upds tid (MkUOpNode tid OpConst 0 (TInt W32 Unsigned) tnd.home []
-                                                       (ArgConst (CBits W32 Unsigned (cast cCid))))
+                                  insertST upds tid (MkUOpNode tid 0 (TInt W32 Unsigned) tnd.home []
+                                                       (InstConst (CBits W32 Unsigned (cast cCid))))
                                   setBitST erased tid; writeSTRef hasErR True))
                               forEachST (zip jrs jFlds) (\(jmpR, flds) => do
                                 mr <- lookupST rm jmpR

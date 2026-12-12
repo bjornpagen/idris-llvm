@@ -97,8 +97,8 @@ pruneDeadCapturesFn fg =
                                lpRev <- readSTRef livePRef
                                let liveSrc = reverse lsRev
                                    newP    = argPs ++ reverse lpRev
-                                   newArg  = if isMemo && isNil liveSrc then ArgMemoDelay True brId else nd.arg
-                                   nd'     = { src := liveSrc, arg := newArg } nd
+                                   instr   = if isMemo && isNil liveSrc then InstMemoDelay True brId else nd.instr
+                                   nd'     = { src := liveSrc, instr := instr } nd
                                insertST rgnTbl brId ({ params := newP } br)
                                idxRef <- newSTRef (the Nat 0)
                                forEachST newP (\pid => do
@@ -120,8 +120,8 @@ pruneDeadCapturesFn fg =
                mSlot <- lookupST renumTbl nd.nodeId
                let nd1 = case mSlot of
                            Nothing  => nd
-                           Just idx => case nd.arg of
-                                         ArgParamSlot _ m => { arg := ArgParamSlot idx m } nd
+                           Just idx => case nd.instr of
+                                         InstParam _ m => { instr := InstParam idx m } nd
                                          _ => nd
                _ <- pushSTVec cleanOut nd1
                pure ()))

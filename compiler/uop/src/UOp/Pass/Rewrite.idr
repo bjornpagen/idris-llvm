@@ -72,7 +72,7 @@ setAliasSt st from to = whenST (from /= to) (insertNatMap st.aliases from to)
 allocConstSt : RwST s -> RegionId -> Ty -> ConstVal -> ST s UOpId
 allocConstSt st home ty cv = do
   cid <- readSTRef st.nextId; writeSTRef st.nextId (S cid)
-  insertNatMap st.nodes cid (MkUOpNode cid OpConst 0 ty home [] (ArgConst cv))
+  insertNatMap st.nodes cid (MkUOpNode cid 0 ty home [] (InstConst cv))
   pure cid
 
 recordFactsSt : RwST s -> STDbm s -> UOpId -> ST s ()
@@ -112,7 +112,7 @@ isPureExtNode nd =
 collectConstValsST : RwST s -> List UOpId -> ST s (Maybe (List ConstVal))
 collectConstValsST _ [] = pure (Just [])
 collectConstValsST st (u :: us) = do
-  Just (MkUOpNode _ OpConst _ _ _ _ (ArgConst cv)) <- lookupNatMap st.nodes u | _ => pure Nothing
+  Just (MkUOpNode _ _ _ _ _ (InstConst cv)) <- lookupNatMap st.nodes u | _ => pure Nothing
   map (map (cv ::)) (collectConstValsST st us)
 
 tryFoldExtCallST : RwST s -> UOpNode -> ST s (Maybe ConstVal)
@@ -151,12 +151,12 @@ cseOrKeepST layerR nd doFacts sc dbm st =
       keepSelf : ScopeStack -> ST s (Bool, UOpId, ScopeStack)
       keepSelf sc' = do whenST doFacts (recordFactsSt st dbm u); insertNatMap st.pureDone u (); pure (True, u, sc')
   in ifST (nd.flags /= 0) (keepSelf sc)
-       (case lookupCse (dominatingScopesFor layerR sc) nd.op nd.ty nd.src nd.arg of
+       (case lookupCse (dominatingScopesFor layerR sc) nd of
           Just hit =>
             ifST (hit == u) (keepSelf sc) (do
               setAliasSt st u hit; insertNatMap st.pureDone u (); modifySTRef st.csedRef S; pure (False, hit, sc))
           Nothing =>
-            keepSelf (updateScopeLayer layerR (insertCseLayer (MkCseEntry nd.op nd.ty nd.src nd.arg u)) sc))
+            keepSelf (updateScopeLayer layerR (insertCseLayer nd) sc))
 
 mutual
   resolvePureST : Nat -> ScopeStack -> STDbm s -> UOpId -> RwST s -> ST s (UOpId, ScopeStack)
@@ -177,13 +177,13 @@ mutual
             case simp of
               SimpAlias targetRaw => do target <- foldToAliasST st dbm u targetRaw; pure (target, sc1)
               SimpConst ty cv     => do cid <- foldToConstST st dbm nd1.home u ty cv; pure (cid, sc1)
-              SimpRewriteNode newOp newSrc newArg => do
+              SimpRewriteNode newInstr newSrc => do
                 (rSrc2, sc2) <- resolvePureListST fuel sc1 dbm newSrc st
-                let nd2 = { op := newOp, src := rSrc2, arg := newArg } nd1
+                let nd2 = { instr := newInstr, src := rSrc2 } nd1
                 insertNatMap st.nodes u nd2; insertNatMap st.pureDone u (); modifySTRef st.foldedRef S
                 recordFactsSt st dbm u
                 let sc3 = if nd2.flags == 0
-                            then updateScopeLayer nd2.home (insertCseLayer (MkCseEntry nd2.op nd2.ty nd2.src nd2.arg u)) sc2
+                            then updateScopeLayer nd2.home (insertCseLayer nd2) sc2
                             else sc2
                 pure (u, sc3)
               SimpNone => do (_, resId, sc2) <- cseOrKeepST nd1.home nd1 True sc1 dbm st; pure (resId, sc2)))
@@ -208,7 +208,7 @@ flattenAndMergeStrsST st home us = do
   forEachST us (\u => do
     mnd <- lookupNatMap st.nodes u
     case mnd of
-      Just (MkUOpNode _ OpConst _ _ _ _ (ArgConst (CStr ""))) => pure ()
+      Just (MkUOpNode _ _ _ _ _ (InstConst (CStr ""))) => pure ()
       Just nd =>
         ifST (isStrConcatNode nd)
           (forEachST nd.src (\x => do _ <- pushSTVec flat x; pure ()))
@@ -219,7 +219,7 @@ flattenAndMergeStrsST st home us = do
   forEachST fList (\u => do
     mnd <- lookupNatMap st.nodes u
     case mnd of
-      Just (MkUOpNode _ OpConst _ _ _ _ (ArgConst (CStr s))) => do
+      Just (MkUOpNode _ _ _ _ _ (InstConst (CStr s))) => do
         cur <- readSTRef accRef
         case cur of
           Nothing => writeSTRef accRef (Just (u, s))
@@ -246,7 +246,7 @@ checkConEtaST st nd = do
     matchFields _ _ _ base [] = pure base
     matchFields sid cid idx base (f :: fs) = do
       rf <- resolveSt st f
-      Just (MkUOpNode _ OpField _ _ _ [cellRaw] (ArgField fsid fcid fidx)) <- lookupNatMap st.nodes rf | _ => pure Nothing
+      Just (MkUOpNode _ _ _ _ [cellRaw] (InstField fsid fcid fidx)) <- lookupNatMap st.nodes rf | _ => pure Nothing
       ifST (fsid /= sid || fcid /= cid || fidx /= idx) (pure Nothing) (do
         cell <- resolveSt st cellRaw
         case base of
@@ -258,9 +258,9 @@ switchConstKeyST : RwST s -> UOpId -> ST s (Maybe Integer)
 switchConstKeyST st u = do
   mnd <- lookupNatMap st.nodes u
   pure (case mnd of
-    Just (MkUOpNode _ OpConst _ _ _ _ (ArgConst (CBits w s raw))) => Just (interpBits w s raw)
-    Just (MkUOpNode _ OpConst _ _ _ _ (ArgConst (CBool b)))       => Just (if b then 1 else 0)
-    Just (MkUOpNode _ OpConst _ _ _ _ (ArgConst (CChar c)))       => Just (cast (ord c))
+    Just (MkUOpNode _ _ _ _ _ (InstConst (CBits w s raw))) => Just (interpBits w s raw)
+    Just (MkUOpNode _ _ _ _ _ (InstConst (CBool b)))       => Just (if b then 1 else 0)
+    Just (MkUOpNode _ _ _ _ _ (InstConst (CChar c)))       => Just (cast (ord c))
     _ => Nothing)
 
 lookupSwitchTarget : Integer -> List (Integer, RegionId) -> RegionId -> RegionId

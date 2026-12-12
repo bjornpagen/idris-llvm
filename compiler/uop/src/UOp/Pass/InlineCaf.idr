@@ -204,8 +204,6 @@ fnHasLocalImpure tenv fg = any nodeImpure fg.nodes
         OpWait     => True
         OpApply    => True
         OpDrop     => hasEffectfulDrop tenv nd.ty
-        OpCall     => case nd.arg of ArgCall _ _ => False; _ => True
-        OpTailCall => case nd.arg of ArgCall _ _ => False; _ => True
         OpExtCall  =>
           case nd.arg of
             ArgExtSym sid nm =>
@@ -222,18 +220,15 @@ wrapCaf fg0 =
       sub     = collectSubtreeRegions True fg1 oldRoot
       fg2     = foldl (\g, r =>
                   case lookupRegion r g.regions >>= (\rn => lookupNode rn.term g.nodes) of
-                    Just tn =>
-                      if tn.op == OpTailCall && isCallNode tn
-                        then demoteTailCall tn.nodeId r g.retTy OpReturn ArgNone g
-                        else g
+                    Just tn => demoteTailCall tn r g
                     Nothing => g) fg1 sub
       newRoot = length fg2.regions
       mId     = length fg2.nodes
       fId     = S mId
       rId     = S fId
-      mNd     = MkUOpNode mId OpMemoDelay 0 (TMemo fg2.retTy) newRoot [] (ArgMemoDelay True oldRoot)
-      fNd     = MkUOpNode fId OpMemoForce 0 fg2.retTy newRoot [mId] (ArgMemoForce MemoShared (MkLoc "" 0 0))
-      rNd     = MkUOpNode rId OpReturn 0 TUnit newRoot [fId] ArgNone
+      mNd     = MkUOpNode mId 0 (TMemo fg2.retTy) newRoot [] (InstMemoDelay True oldRoot)
+      fNd     = MkUOpNode fId 0 fg2.retTy newRoot [mId] (InstMemoForce MemoShared (MkLoc "" 0 0))
+      rNd     = MkUOpNode rId 0 TUnit newRoot [fId] InstReturn
       rootRgn = MkRegionNode newRoot Nothing RgnFnBody [] [mId, fId] rId
       rgs'    = map (\rn => if rn.rgnId == oldRoot
                               then { kind := RgnMemo, parent := Just newRoot } rn

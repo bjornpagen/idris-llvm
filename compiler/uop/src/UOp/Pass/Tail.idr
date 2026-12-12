@@ -107,11 +107,11 @@ markTailCallsInFnST sigMap fg0 =
                 whenST (lastElem rn.stmts == Just retVal && uCnt == 1) $ do
                   mCall <- lookupNodeST arena retVal
                   whenJustST mCall (\callNd =>
-                    whenST (callNd.op == OpCall && calleeCompatibleMap sigMap fg0.retTy callNd) $ do
-                      putNodeST arena ({ op := OpTailCall
-                                       , ty := TUnit
+                    whenST (calleeCompatibleMap sigMap fg0.retTy callNd) $ do
+                      InstCall fid nm <- pure callNd.instr | _ => pure ()
+                      putNodeST arena ({ ty := TUnit
                                        , src := callNd.src
-                                       , arg := callNd.arg
+                                       , instr := InstTailCall fid nm
                                        , flags := termNd.flags .|. nfMustTail } termNd)
                       putRegionST arena ({ stmts := initList rn.stmts } rn)
                       setBitST removedBS retVal
@@ -248,10 +248,10 @@ classifyAccumComb nd retTy =
 emitAccumCombineST : STFnArena s -> AccumOp -> Ty -> RegionId -> UOpId -> UOpId -> ST s UOpId
 emitAccumCombineST arena op retTy rid lhs rhs =
   case accumBuiltinSym op of
-    Just bs => appendFreshNodeST arena OpExtCall 0 retTy rid [lhs, rhs] (ArgExtSym (symId bs) (symName bs))
+    Just bs => appendFreshNodeST arena 0 retTy rid [lhs, rhs] (InstExtCall (symId bs) (symName bs))
     Nothing =>
       let aop = fromMaybe AluAdd (accumAluOp op)
-      in appendFreshNodeST arena OpAlu 0 retTy rid [lhs, rhs] (ArgAlu aop)
+      in appendFreshNodeST arena 0 retTy rid [lhs, rhs] (InstAlu aop)
 
 record AccumArm where
   constructor MkAccumArm
@@ -388,7 +388,7 @@ lowerAccumInFnST fg0 =
              let big = isBigAccum aop
              let idConst = accumIdentityConst aop fg0.retTy
              lp <- wrapFnBodyInStateLoopST arena fg0.retTy (if big then Owned else Borrow)
-                     OpConst (ArgConst idConst) False
+                     (InstConst idConst) False
              removedBS <- newSTBitSet nCap
              forRangeST 0 armCnt (\i => do
                mArm <- readSTVec armsVec i
@@ -403,7 +403,7 @@ lowerAccumInFnST fg0 =
                        mDn <- lookupNodeST arena dId
                        whenJustST mDn (\dNd => putNodeST arena ({ src := [lp.loopStateId] } dNd))
                      Nothing => do
-                       dropAcc <- appendFreshNodeST arena OpDrop 0 TUnit arm.rgnId [lp.loopStateId] (ArgDrop DropFull)
+                       dropAcc <- appendFreshNodeST arena 0 TUnit arm.rgnId [lp.loopStateId] (InstDrop DropFull)
                        mArn <- lookupRegionST arena arm.rgnId
                        whenJustST mArn (\arn =>
                          let stmts1 = case findStmtIdx arm.combId arn.stmts of
@@ -421,12 +421,12 @@ lowerAccumInFnST fg0 =
              rewriteStateLoopExitsST arena fnRetBS lp (testBitST armRgnBS) (\rid, val, fromCall => do
                finalId <- emitAccumCombineST arena aop fg0.retTy rid lp.loopStateId val
                ifST (not big) (pure finalId) $ do
-                 dropAcc <- appendFreshNodeST arena OpDrop 0 TUnit rid [lp.loopStateId] (ArgDrop DropFull)
+                 dropAcc <- appendFreshNodeST arena 0 TUnit rid [lp.loopStateId] (InstDrop DropFull)
                  needDropVal <- ifST fromCall (pure True) $ do
                    mVn <- lookupNodeST arena val
                    pure (case mVn of Just vn => vn.op /= OpConst; Nothing => False)
                  extraDrops <- ifST needDropVal
-                   (do dv <- appendFreshNodeST arena OpDrop 0 TUnit rid [val] (ArgDrop DropFull); pure [dv])
+                   (do dv <- appendFreshNodeST arena 0 TUnit rid [val] (InstDrop DropFull); pure [dv])
                    (pure (the (List UOpId) []))
                  mRn <- lookupRegionST arena rid
                  whenJustST mRn (\rn =>
