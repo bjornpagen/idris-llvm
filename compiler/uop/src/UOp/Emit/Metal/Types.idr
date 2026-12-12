@@ -58,7 +58,6 @@ mslScalarLayout (TVec n el)         =
 mslScalarLayout TF16                = MkMslScalarLayout "half"   "half(0.0h)"   16 True  False True
 mslScalarLayout TBF16               = MkMslScalarLayout "bfloat" "bfloat(0.0f)" 16 True  False True
 mslScalarLayout TF32                = MkMslScalarLayout "float"  "0.0f"         32 True  False True
-mslScalarLayout TF64                = MkMslScalarLayout "float"  "0.0f"         32 True  False True
 mslScalarLayout (TInt W8  Unsigned) = MkMslScalarLayout "uchar"  "uchar(0)"     8  False True  False
 mslScalarLayout (TInt W8  Signed)   = MkMslScalarLayout "char"   "char(0)"      8  False True  True
 mslScalarLayout (TInt W16 Unsigned) = MkMslScalarLayout "ushort" "ushort(0)"    16 False True  False
@@ -138,7 +137,7 @@ public export
 formatConstLit : ConstVal -> Ty -> String
 formatConstLit (CBool True)  _  = "true"
 formatConstLit (CBool False) _  = "false"
-formatConstLit (CF64 bits)   ty = formatMslFloatBits bits (mslTyInfo ty).name ty
+formatConstLit (CF64 bits)   _  = "as_type<float>(0x" ++ hexPad 8 (cast (f64BitsToF32Bits bits)) ++ "u)"
 formatConstLit (CBits w s raw) ty =
   let i = mslTyInfo ty
   in if i.isSigned then
@@ -155,12 +154,42 @@ formatConstLit (CBits w s raw) ty =
             _  => i.name ++ "(" ++ show uv ++ "u)"
 formatConstLit _ _ = "0u"
 
-public export
-fnUsesF64 : FnGraph -> Bool
-fnUsesF64 fg =
-  fg.retTy == TF64
-  || any (\(t, _) => t == TF64 || arrayElemTy t == TF64) fg.params
-  || any (\n => n.ty == TF64) fg.nodes
+-- Metal has no FP64 arithmetic or storage. A constant may cross this
+-- boundary only through an explicit narrowing. For smaller destinations
+-- require the first cast through F32 to be exact, avoiding double rounding.
+export
+metalPrecision : IndexedGraph -> FnGraph -> Either String ()
+metalPrecision ig fg =
+  case find invalid fg.nodes of
+    Just n => Left ("Metal cannot preserve the precision of v" ++ show n.nodeId
+                    ++ " (" ++ show n.ty ++ ") in " ++ fg.fnName)
+    Nothing => Right ()
+  where
+    representable : Ty -> Bool
+    representable TF64 = False
+    representable TF8E4M3 = False
+    representable TF8E5M2 = False
+    representable (TVec _ el) = representable el
+    representable (TArray _ el) = representable el
+    representable (TLArray _ el) = representable el
+    representable _ = True
+
+    invalid : UOpNode -> Bool
+    invalid n = case n.instr of
+      InstConst (CF64 _) => False
+      _ => not (representable n.ty) || any (badSource n) n.src
+      where
+        badSource : UOpNode -> UOpId -> Bool
+        badSource user u = case findNodeM ig u of
+          Nothing => True
+          Just source => case source.instr of
+            InstConst (CF64 bits) =>
+              let exp = (bits `shiftR` 52) .&. 0x7FF
+                  exact = (bits .&. 0x7FFFFFFFFFFFFFFF) == 0 ||
+                          (exp >= 897 && exp <= 1150 && (bits .&. 0x1FFFFFFF) == 0)
+              in user.instr /= InstCast CastNumNarrow ||
+                 not (user.ty == TF32 || ((user.ty == TF16 || user.ty == TBF16) && exact))
+            _ => False
 
 -- 2. Metal Emitter Configuration & Pure State
 
@@ -284,10 +313,7 @@ formatCommaArgs (a :: as) = ("    " ++ a ++ ",") :: formatCommaArgs as
 public export
 emitSignature : GpuKernelSpec -> IndexedGraph -> Bool -> MetalState -> MetalState
 emitSignature spec ig includeGridSize st0 =
-  let st1 = if fnUsesF64 spec.body
-              then emitLine 0 "// Note: Metal GPUs have no hardware fp64; f64 lowers to float." st0
-              else st0
-      st2 = emitLine 0 ("kernel void " ++ spec.name ++ "(") st1
+  let st2 = emitLine 0 ("kernel void " ++ spec.name ++ "(") st0
       (pArgs, nextSlot) = mkParamArgs 0 spec.params
       impArgs = if ig.hasImplicitOut
                   then ["device " ++ (mslTyInfo spec.body.retTy).name
@@ -320,21 +346,14 @@ emitSignature spec ig includeGridSize st0 =
       in (arg :: rest, endI)
 
 public export
-emitHoistedLocalAllocs : FnGraph -> IndexedGraph -> MetalState -> MetalState
-emitHoistedLocalAllocs fg ig st0 = foldl step st0 fg.nodes
+emitHoistedLocalAllocs : List SharedBuffer -> MetalState -> MetalState
+emitHoistedLocalAllocs bs st0 = foldl step st0 bs
   where
-    step : MetalState -> UOpNode -> MetalState
-    step st nd =
-      if nd.op == OpAlloc && (nd.arg == ArgAlloc AllocLocal || nd.arg == ArgAlloc AllocShared) then
-        let cnt : Integer = case nd.src of
-              (e :: _) => case constInt64M ig e of
-                            Just v => if v > 0 then v else 256
-                            Nothing => 256
-              [] => 256
-            sn = "s" ++ show nd.nodeId
-            st1 = emitLine 1 ("threadgroup " ++ (mslTyInfo nd.ty).name ++ " " ++ sn ++ "[" ++ show cnt ++ "];") st
-        in bindVar nd.nodeId sn st1
-      else st
+    step : MetalState -> SharedBuffer -> MetalState
+    step st b =
+      let sn = "s" ++ show b.node
+          decl = "threadgroup " ++ (mslTyInfo b.ty).name ++ " " ++ sn ++ "[" ++ show b.count ++ "];"
+      in bindVar b.node sn (emitLine 1 decl st)
 
 public export
 bindRootParams : GpuKernelSpec -> IndexedGraph -> MetalState -> MetalState

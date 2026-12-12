@@ -17,6 +17,7 @@ import UOp.Emit.Metal.Mma
 import UOp.Emit.Metal.Reduce
 import UOp.Emit.Metal.Types
 import UOp.Op
+import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
@@ -129,9 +130,7 @@ mutual
                         (emitLine indent ("auto " ++ vn ++ " = " ++ nameOf st accId ++ "; simdgroup_multiply_accumulate("
                                           ++ vn ++ ", " ++ nameOf st aId ++ ", " ++ nameOf st bId ++ ", " ++ vn ++ ");") st))
           _ => Left "mma expects [a, b, acc, ...]"
-      OpAsyncCopy =>
-        let vn = "v" ++ show nd.nodeId
-        in Right (bindVar nd.nodeId vn (emitLine indent ("const ulong " ++ vn ++ " = 0ul; // async_copy") st))
+      OpAsyncCopy => Left "Metal OpAsyncCopy needs a threadgroup copy and completion event"
       OpLoad    =>
         case nd.src of
           (buf :: ix :: _) =>
@@ -320,17 +319,22 @@ emitGeneralMetalKernel : GpuKernelSpec -> IndexedGraph -> MetalState -> Either S
 emitGeneralMetalKernel spec ig st0 =
   let fg    = spec.body
       depth = S (S (length fg.regions) * 3)
-      st1   = bindRootParams spec ig (emitHoistedLocalAllocs fg ig (emitSignature spec ig False st0))
+      st1   = bindRootParams spec ig (emitHoistedLocalAllocs spec.buffers (emitSignature spec ig False st0))
   in do
     st2 <- emitRegionM fg ig depth fg.root 1 Nothing st1
     Right (emitLine 0 "}" st2)
 
+profileForTier : MetalTier -> HwId
+profileForTier GpuMetalM2 = HwMetalM2Max
+profileForTier GpuMetalM6 = HwMetalM6
+
 public export
 emitMetalKernel : MetalEmitConfig -> GpuKernelSpec -> Either String (String, MetalResidencySpec)
 emitMetalKernel cfg spec =
-  if not (isGpuFnAdmissible spec.body) then
-    Left ("kernel '" ++ spec.name ++ "' failed GPU admissibility gate")
-  else
+  if spec.profile /= profileForTier cfg.tier then
+    Left ("kernel '" ++ spec.name ++ "' was scheduled for " ++ show spec.profile ++ ", requested " ++ show cfg.tier)
+  else do
+    metalPrecision (indexKernel spec) spec.body
     let ig       = indexKernel spec
         resSpec  = residencySpecFor spec ig.hasImplicitOut
         depth    = S (S (length spec.body.regions) * 3)
@@ -340,13 +344,14 @@ emitMetalKernel cfg spec =
                      then emitLine 0 (formatResidencyMetadata resSpec) initMetalState
                      else initMetalState
         resSt    : Either String MetalState
-        resSt    = case spec.contraction of
-                     Just m => emitTensorMmaKernel cfg spec ig m st0
-                     Nothing =>
-                       case (if spec.usesWarpReduce then tryEmitWarpReduceKernel spec ig stmtFn redStep st0 else Nothing) of
-                         Just r => r
-                         Nothing => emitGeneralMetalKernel spec ig st0
-    in map (\st => (finishMetalLines st, resSpec)) resSt
+        resSt    = case spec.launch of
+                     MapTiledMma m => emitTensorMmaKernel cfg spec ig m st0
+                     MapSingleGroup _ nm => emitMetalGroup spec ig (Normalize nm) stmtFn st0
+                     MapGroupPerRow _ _ plan => emitMetalGroup spec ig plan stmtFn st0
+                     MapWarpPerRow _ _ rp rows wm => emitMetalWarp spec ig wm (Right (rp, rows)) stmtFn redStep st0
+                     MapGlobalReduce _ out wm => emitMetalWarp spec ig wm (Left out) stmtFn redStep st0
+                     _ => emitGeneralMetalKernel spec ig st0
+    map (\st => (finishMetalLines st, resSpec)) resSt
 
 metalHeader : MetalEmitConfig -> HwTarget -> String
 metalHeader cfg target =
@@ -359,6 +364,7 @@ metalHeader cfg target =
                 ++ "#include <metal_stdlib>\n"
                 ++ "#include <metal_simdgroup>\n"
                 ++ "#include <metal_simdgroup_matrix>\n"
+                ++ "#pragma clang fp contract(off)\n"
   in case mode of
        ModeMetal4CoopTensor =>
          baseHdr
@@ -372,6 +378,8 @@ metalHeader cfg target =
 public export
 emitMetalWithConfig : MetalEmitConfig -> UIRModule -> List GpuKernelSpec -> HwTarget -> Either String MetalEmitResult
 emitMetalWithConfig cfg _ kernels target = do
+  if target.backend == BackendMetal && target.name == (hwTargetOf (profileForTier cfg.tier)).name
+    then Right () else Left ("Metal tier " ++ show cfg.tier ++ " cannot target " ++ target.name)
   (srcsRev, namesRev, resRev) <- go kernels SS.empty [] [] []
   let fullSrc = metalHeader cfg target ++ fastConcat (reverse srcsRev)
   Right (MkMetalEmitResult fullSrc (reverse namesRev) (reverse resRev) cfg.tier (mmaModeOf cfg.mmaPlan))

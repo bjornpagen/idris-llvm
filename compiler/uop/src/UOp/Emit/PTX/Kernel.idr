@@ -85,14 +85,13 @@ blockDimOf h DimZ = h.blockZ
 
 validatePtxKernelHeader : GpuKernelSpec -> IndexedGraph -> Either String PtxKernelHeader
 validatePtxKernelHeader spec ig = do
-  ensure (isGpuFnAdmissible spec.body) ("kernel '" ++ spec.name ++ "' failed GPU admissibility gate")
+  ensure (spec.profile == HwPtxSm86) ("PTX kernel '" ++ spec.name ++ "' scheduled for " ++ show spec.profile)
   ensure (isValidPtxIdent spec.name) ("invalid PTX kernel identifier: '" ++ spec.name ++ "'")
   let (gx, gy, gz) = launchGridRules spec.launch
-  ensure (validAxis gx spec.gridX sm86Limits.maxGridX && validAxis gy spec.gridY sm86Limits.maxGridYZ
-          && validAxis gz spec.gridZ sm86Limits.maxGridYZ)
+  ensure (validAxis gx sm86Limits.maxGridX && validAxis gy sm86Limits.maxGridYZ
+          && validAxis gz sm86Limits.maxGridYZ)
     ("invalid PTX sm_86 grid dimensions for kernel '" ++ spec.name ++ "': " ++ show spec.launch)
-  ensure (launchBlockDims spec.launch == (spec.blockX, spec.blockY, spec.blockZ)
-          && validBlock spec.blockX spec.blockY spec.blockZ)
+  ensure (validBlock spec.blockX spec.blockY spec.blockZ)
     ("invalid PTX sm_86 block dimensions ("
      ++ show spec.blockX ++ ", " ++ show spec.blockY ++ ", " ++ show spec.blockZ
      ++ ") for kernel '" ++ spec.name ++ "'")
@@ -111,15 +110,13 @@ validatePtxKernelHeader spec ig = do
                            spec.blockX spec.blockY spec.blockZ parsedParams impOut)
   where
     -- Only the general per-element path binds dynamic grids to global axes.
-    validAxis : GridAxisRule -> Nat -> Nat -> Bool
-    validAxis (AxisConst n) cached lim = n == cached && n >= 1 && n <= lim
-    validAxis AxisUnresolved _ _ = False
-    validAxis (AxisParamDiv sl d) cached _ =
-      cached == 0 && d > 0 && not spec.usesTensorMma && not spec.usesWarpReduce
-        && case spec.launch of
-             MapElement1D {} => True
-             MapElement2D {} => True
-             _ => False
+    validAxis : GridAxisRule -> Nat -> Bool
+    validAxis (AxisConst n) lim = n >= 1 && n <= lim
+    validAxis AxisUnresolved _ = False
+    validAxis (AxisParamDiv _ d) _ = d > 0 && case spec.launch of
+      MapElement1D {} => True
+      MapElement2D {} => True
+      _ => False
 
     checkParams : Nat -> SS.SortedSet String -> List GpuKernelParam -> List (Ty, OwnershipMode) ->
                   List UOpId -> Either String (List PtxKernelParam, SS.SortedSet String)
@@ -178,7 +175,8 @@ maxParamAlignBytes = foldl step 1
 planGeneralPtxLaunch : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph -> Either String PtxLaunchPlan
 planGeneralPtxLaunch hdr spec ig = do
   let fg    = spec.body
-  (allocsRev, usedSmem) <- collectSharedAllocs fg.nodes [] 0
+  allocs <- traverse sharedAlloc spec.buffers
+  let usedSmem = spec.sharedMemBytes
   ensure (usedSmem <= sm86Limits.maxStaticSharedBytes)
     ("kernel '" ++ hdr.kernelName ++ "' static shared memory (" ++ show usedSmem
      ++ " B) exceeds sm_86 48 KiB (" ++ show sm86Limits.maxStaticSharedBytes ++ " B) limit")
@@ -201,36 +199,12 @@ planGeneralPtxLaunch hdr spec ig = do
       remMode  = if isNil parRanges then RemNone else RemExtentBounds
       vecAlign = maxParamAlignBytes hdr.params
   validatePtxLaunchPlan
-    (MkPtxLaunchPlan hdr dir (reverse allocsRev) usedSmem 0 vecAlign remMode 0 fullRangeMap)
+    (MkPtxLaunchPlan hdr dir allocs usedSmem 0 vecAlign remMode 0 fullRangeMap)
   where
-    collectSharedAllocs : List UOpNode -> List PtxSharedAlloc -> Nat -> Either String (List PtxSharedAlloc, Nat)
-    collectSharedAllocs [] acc used = Right (acc, used)
-    collectSharedAllocs (nd :: rest) acc used =
-      if nd.op /= OpAlloc then collectSharedAllocs rest acc used
-      else case nd.arg of
-        ArgAlloc AllocLocal  => addOne nd rest acc used
-        ArgAlloc AllocShared => addOne nd rest acc used
-        ArgAlloc ak => Left ("unsupported OpAlloc kind '" ++ allocKindName ak ++ "' in PTX kernel")
-        _           => Left "malformed OpAlloc payload in PTX kernel"
-      where
-        addOne : UOpNode -> List UOpNode -> List PtxSharedAlloc -> Nat -> Either String (List PtxSharedAlloc, Nat)
-        addOne n rs a u =
-          case n.src of
-            [cntId] =>
-              case constInt64M ig cntId of
-                Just v =>
-                  if v <= 0 then
-                    Left ("PTX static shared OpAlloc v" ++ show n.nodeId ++ " requires positive constant count, got " ++ show v)
-                  else if not (isArrayTy n.ty) then
-                    Left ("PTX OpAlloc v" ++ show n.nodeId ++ " must have array type, got " ++ show n.ty)
-                  else do
-                    elSc <- parsePtxScalarTy (arrayElemTy n.ty)
-                    let bytes = cast v * ptxScalarBytes elSc
-                        nextU = u + alignUpNat bytes sm86Limits.sharedAlignBytes
-                    collectSharedAllocs rs (MkPtxSharedAlloc n.nodeId ("smem_n" ++ show n.nodeId) bytes :: a) nextU
-                Nothing =>
-                  Left ("PTX static shared OpAlloc v" ++ show n.nodeId ++ " requires compile-time constant count")
-            _ => Left ("PTX OpAlloc v" ++ show n.nodeId ++ " expects 1 count operand")
+    sharedAlloc : SharedBuffer -> Either String PtxSharedAlloc
+    sharedAlloc b = do
+      sc <- parsePtxScalarTy b.ty
+      pure (MkPtxSharedAlloc b.node ("smem_n" ++ show b.node) (b.count * ptxScalarBytes sc))
 
     collectRangeOwners : List UOpNode -> SM.SortedMap RegionId UOpNode -> Either String (SM.SortedMap RegionId UOpNode)
     collectRangeOwners [] mp = Right mp
@@ -902,23 +876,21 @@ emitPtxKernelWithPlan spec = do
       sMap    = seqOnlyRangeMap spec.body
       spanFn  = \rid, ss, s => emitSpanP spec.body ig sMap depth rid ss s
       redStep = \br, acc, ac, ty, s => emitReduceStepP spec.body ig sMap depth br acc ac ty s
-  case tryEmitAmpereTensorMma hdr spec ig initPtxState of
-    Just r => do
-      st <- r
-      m  <- maybe (Left "PTX MMA missing CheckedContraction") Right spec.contraction
-      let mmaPlan = MkPtxLaunchPlan
-            hdr DirReqNtid [] m.sched.sharedBytes 0 16
-            (RemMmaCpAsyncZeroFill m.sched.tileN m.sched.tileK)
-            m.sched.regsPerThread SM.empty
-      finalizePtxKernel spec mmaPlan st
-    Nothing =>
-      case (if spec.usesWarpReduce then tryEmitWarpButterflyReducePlan hdr spec ig spanFn redStep initPtxState else Nothing) of
-        Just r => do
-          (wPlan, st) <- r
-          finalizePtxKernel spec wPlan st
-        Nothing => do
-          (gPlan, st) <- emitGeneralPtxKernel hdr spec ig
-          finalizePtxKernel spec gPlan st
+  (plan, st) <- case spec.launch of
+    MapTiledMma m => do
+      state <- emitAmpereTensorMma hdr spec ig m initPtxState
+      let mma = MkPtxLaunchPlan hdr DirReqNtid [] m.sched.sharedBytes 0 16
+                   (RemMmaCpAsyncZeroFill m.sched.tileN m.sched.tileK)
+                   m.sched.regsPerThread SM.empty
+      Right (mma, state)
+    MapWarpPerRow _ _ rp rows wm =>
+      emitWarpButterflyReducePlan hdr spec ig wm (RowPerWarp rp rows) spanFn redStep initPtxState
+    MapGlobalReduce _ out wm =>
+      emitWarpButterflyReducePlan hdr spec ig wm (SingleCta out) spanFn redStep initPtxState
+    MapGroupPerRow {} => Left "PTX has no online threadgroup reduction implementation"
+    MapSingleGroup {} => Left "PTX has no online threadgroup reduction implementation"
+    _ => emitGeneralPtxKernel hdr spec ig
+  finalizePtxKernel spec plan st
 
 public export
 emitPtxKernel : GpuKernelSpec -> Either String String

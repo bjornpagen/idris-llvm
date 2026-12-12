@@ -8,6 +8,7 @@
 ||| and emitted strictly through `UOp.Emit.Metal`.
 module EmitContractions
 
+import Array.Device.Graph
 import Data.Bits
 import Data.List
 import Data.Maybe
@@ -24,6 +25,7 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Rangeify
+import UOp.Schedule.Contraction
 import UOp.Schedule.CostModel
 import UOp.Schedule.Legality
 import UOp.Schedule.Search
@@ -35,16 +37,7 @@ import UOp.Wire
 
 %default total
 
--- 1. Exact Constants & Pure Total UOp Graph Builder
-
-i64T : Ty
-i64T = TInt W64 Signed
-
-u64T : Ty
-u64T = TInt W64 Unsigned
-
-i32T : Ty
-i32T = TInt W32 Signed
+-- Workload-specific constants
 
 i32MaxVal : Integer
 i32MaxVal = 2147483647
@@ -67,113 +60,7 @@ f64BadGeluCoeffBits = 0x3FA6E503FB374363 -- 0.044716 (F32 0x3D372820, off from 0
 f64Sqrt2OverPiBits : Bits64
 f64Sqrt2OverPiBits = 0x3FE9884533D43651 -- sqrt(2 / pi)
 
-record GraphAcc where
-  constructor MkGraphAcc
-  nextId   : UOpId
-  nodesRev : List UOpNode
-
-data BuildM : Type -> Type where
-  MkBuildM : (GraphAcc -> (a, GraphAcc)) -> BuildM a
-
-runBuildM : BuildM a -> (a, List UOpNode)
-runBuildM (MkBuildM f) =
-  let (x, st) = f (MkGraphAcc 0 [])
-  in (x, reverse st.nodesRev)
-
-Functor BuildM where
-  map g (MkBuildM f) = MkBuildM (\s => let (a, s1) = f s in (g a, s1))
-
-Applicative BuildM where
-  pure x = MkBuildM (\s => (x, s))
-  (MkBuildM ff) <*> (MkBuildM fa) = MkBuildM $ \s =>
-    let (g, s1) = ff s
-        (a, s2) = fa s1
-    in (g a, s2)
-
-Monad BuildM where
-  (MkBuildM fa) >>= k = MkBuildM $ \s =>
-    let (a, s1) = fa s
-        MkBuildM fb = k a
-    in fb s1
-
-emitNode : Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> BuildM UOpId
-emitNode fl ty r src ins = MkBuildM $ \st =>
-  let nid = st.nextId
-      nd  = MkUOpNode nid fl ty r src ins
-  in (nid, MkGraphAcc (S nid) (nd :: st.nodesRev))
-
-emitParam : Nat -> OwnershipMode -> Ty -> RegionId -> BuildM UOpId
-emitParam slot mode ty r = emitNode 0 ty r [] (InstParam slot mode)
-
-emitI64 : Integer -> RegionId -> BuildM UOpId
-emitI64 v r = emitNode 0 i64T r [] (InstConst (CBits W64 Signed (maskBits W64 v)))
-
-emitU64 : Integer -> RegionId -> BuildM UOpId
-emitU64 v r = emitNode 0 u64T r [] (InstConst (CBits W64 Unsigned (maskBits W64 v)))
-
-emitI32 : Integer -> RegionId -> BuildM UOpId
-emitI32 v r = emitNode 0 i32T r [] (InstConst (CBits W32 Signed (maskBits W32 v)))
-
-emitBool : Bool -> RegionId -> BuildM UOpId
-emitBool b r = emitNode 0 TBool r [] (InstConst (CBool b))
-
-emitFloatBits : Ty -> Bits64 -> RegionId -> BuildM UOpId
-emitFloatBits TF64 bits r = emitNode 0 TF64 r [] (InstConst (CF64 bits))
-emitFloatBits ty   bits r = do
-  c64 <- emitNode 0 TF64 r [] (InstConst (CF64 bits))
-  emitNode 0 ty r [c64] (InstCast CastNumNarrow)
-
-emitZero : Ty -> RegionId -> BuildM UOpId
-emitZero (TInt w s) r = emitNode 0 (TInt w s) r [] (InstConst (CBits w s 0))
-emitZero ty         r = emitFloatBits ty f64PosZeroBits r
-
-emitAlu : AluOp -> Ty -> RegionId -> List UOpId -> BuildM UOpId
-emitAlu op ty r srcs = emitNode 0 ty r srcs (InstAlu op)
-
-emitCast : CastOp -> Ty -> RegionId -> UOpId -> BuildM UOpId
-emitCast cop ty r src = emitNode 0 ty r [src] (InstCast cop)
-
-emitWhere : Ty -> RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-emitWhere ty r cond tVal fVal = emitNode 0 ty r [cond, tVal, fVal] InstWhere
-
-emitBoolAnd : RegionId -> UOpId -> UOpId -> BuildM UOpId
-emitBoolAnd r a b = do
-  cFalse <- emitBool False r
-  emitWhere TBool r a b cFalse
-
-emitLoad : Ty -> RegionId -> UOpId -> UOpId -> BuildM UOpId
-emitLoad ty r buf ix = emitNode 0 ty r [buf, ix] (InstLoad LoadBorrow)
-
-emitStore : RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-emitStore r buf ix val = emitNode 0 TUnit r [buf, ix, val] (InstStore StoreRaw)
-
-emitRange : Bits16 -> AxisKind -> RegionId -> UOpId -> RegionId -> BuildM UOpId
-emitRange fl ax r ext bodyR = emitNode fl TUnit r [ext] (InstRange ax bodyR)
-
-emitReduce : Bits16 -> AcOp -> Ty -> RegionId -> UOpId -> UOpId -> RegionId -> BuildM UOpId
-emitReduce fl ac ty r ext seed bodyR = emitNode fl ty r [ext, seed] (InstReduce ac bodyR)
-
-emitReturn : RegionId -> UOpId -> BuildM UOpId
-emitReturn r val = emitNode 0 TUnit r [val] InstReturn
-
-emitUnitRet : RegionId -> BuildM UOpId
-emitUnitRet r = do
-  u <- emitNode 0 TUnit r [] (InstConst CUnit)
-  emitReturn r u
-
-buildFnGraph : String -> List (Ty, OwnershipMode) -> Ty -> BuildM (List RegionNode) -> FnGraph
-buildFnGraph nm ps retT body =
-  let (rgns, ns) = runBuildM body
-  in MkFnGraph nm ps retT 0 ns rgns
-
 -- 2. Closed Workload Specification ADTs (Illegal Combinations Unrepresentable)
-
-data FloatDType = DtF32 | DtF16 | DtBF16
-
-floatTy : FloatDType -> Ty
-floatTy DtF32  = TF32
-floatTy DtF16  = TF16
-floatTy DtBF16 = TBF16
 
 floatDTypeName : FloatDType -> String
 floatDTypeName DtF32  = "f32"
@@ -192,61 +79,10 @@ bufferDTypeName : BufferDType -> String
 bufferDTypeName (BufFloat dt) = floatDTypeName dt
 bufferDTypeName BufI64        = "i64"
 
-||| Supported power-of-2 N-block widths (`32`, `64`, `128`) matching `UOp.Schedule.Search`
-||| blocked-N index parsing; unsupported block widths are unrepresentable.
-isPow2Block : Nat -> Bool
-isPow2Block bn = bn == 32 || bn == 64 || bn == 128
-
-blockShiftOf : Nat -> Nat
-blockShiftOf bn =
-  if bn == 32 then 5
-  else if bn == 64 then 6
-  else 7
-
-||| Storage orientation of the RHS weight matrix:
-||| - `RhsNormal`: row-major `B[K, N]` (`k * N + j`).
-||| - `RhsTransposed`: row-major transposed `B[N, K]` (`j * K + k`).
-||| - `RhsBlockedN bn`: N-blocked `B_blk[N/bn, K, bn]`
-|||   (`((j >> s) * (K * bn)) + (k * bn) + (j & (bn - 1))`).
-data RhsLayout : Type where
-  RhsNormal     : RhsLayout
-  RhsTransposed : RhsLayout
-  RhsBlockedN   : (bn : Nat) -> {auto 0 validBn : isPow2Block bn = True} -> RhsLayout
-
 isUnblockedLayout : RhsLayout -> Bool
 isUnblockedLayout RhsNormal       = True
 isUnblockedLayout RhsTransposed   = True
 isUnblockedLayout (RhsBlockedN _) = False
-
-||| Precision contract `(input, accumulator, output, inputRounding)` for a contraction workload.
-record DensePrecSpec where
-  constructor MkDensePrecSpec
-  inDt     : FloatDType
-  accDt    : FloatDType
-  outDt    : FloatDType
-  rounding : MmaInputRounding
-
-||| Legal contraction `(input, accumulator, output)` precision contracts.
-||| Unsupported mixed combinations (such as `bf16 -> f16` or `f32 -> f16`) are
-||| unrepresentable; `PrecBF16ViaF16F32` is an explicit opt-in `BF16 -> FP16 -> FP32`
-||| rounding contract kept structurally distinct from exact `PrecBF16F32`.
-data DensePrec
-  = PrecF32
-  | PrecF16F32
-  | PrecF16
-  | PrecBF16F32
-  | PrecBF16ViaF16F32
-  | PrecF16F32CastF16
-  | PrecBF16F32CastBF16
-
-densePrecSpec : DensePrec -> DensePrecSpec
-densePrecSpec PrecF32             = MkDensePrecSpec DtF32  DtF32 DtF32  InputExact
-densePrecSpec PrecF16F32          = MkDensePrecSpec DtF16  DtF32 DtF32  InputExact
-densePrecSpec PrecF16             = MkDensePrecSpec DtF16  DtF16 DtF16  InputExact
-densePrecSpec PrecBF16F32         = MkDensePrecSpec DtBF16 DtF32 DtF32  InputExact
-densePrecSpec PrecBF16ViaF16F32   = MkDensePrecSpec DtBF16 DtF32 DtF32  InputViaF16
-densePrecSpec PrecF16F32CastF16   = MkDensePrecSpec DtF16  DtF32 DtF16  InputExact
-densePrecSpec PrecBF16F32CastBF16 = MkDensePrecSpec DtBF16 DtF32 DtBF16 InputExact
 
 denseAccDType : DensePrec -> FloatDType
 denseAccDType prec = (densePrecSpec prec).accDt
@@ -579,56 +415,6 @@ workloadMeta (WScSparseTop64 rows dimD topK) =
 
 -- 3. Closed 45-Op UOp Graph Builders
 
-||| Emit N-blocked `[N/bn, K, bn]` linear index
-||| `((colIdx >> s) * (kExt * bn)) + (kIdx * bn) + (colIdx & (bn - 1))`
-||| using strictly typed `AluShrU` (via `CastBitcast` i64 <-> u64), `AluAnd`, `AluMul`, `AluAdd`.
-emitBlockedNIndex : (bn : Nat) -> {auto 0 validBn : isPow2Block bn = True} ->
-                    RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-emitBlockedNIndex bn r kIdx colIdx kExt = do
-  let s     : Integer = cast (blockShiftOf bn)
-      bnI   : Integer = cast bn
-      maskI : Integer = bnI - 1
-  cBn    <- emitI64 bnI r
-  cMask  <- emitI64 maskI r
-  cShU   <- emitU64 s r
-  colU   <- emitCast CastBitcast u64T r colIdx
-  blkU   <- emitAlu AluShrU u64T r [colU, cShU]
-  blk    <- emitCast CastBitcast i64T r blkU
-  kBn    <- emitAlu AluMul i64T r [kExt, cBn]
-  blkOff <- emitAlu AluMul i64T r [blk, kBn]
-  kOff   <- emitAlu AluMul i64T r [kIdx, cBn]
-  inBlk  <- emitAlu AluAnd i64T r [colIdx, cMask]
-  t0     <- emitAlu AluAdd i64T r [blkOff, kOff]
-  emitAlu AluAdd i64T r [t0, inBlk]
-
-||| Emit linear RHS element index for `B[K, rhsCols]` (`RhsNormal`: `k * rhsCols + col`),
-||| transposed `B[rhsCols, K]` (`RhsTransposed`: `col * kExt + k`), or
-||| N-blocked `B_blk[N/bn, K, bn]` (`RhsBlockedN bn`).
-emitRhsIndex : RhsLayout -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-emitRhsIndex RhsNormal r kIdx colIdx rhsCols _ = do
-  rowOff <- emitAlu AluMul i64T r [kIdx, rhsCols]
-  emitAlu AluAdd i64T r [rowOff, colIdx]
-emitRhsIndex RhsTransposed r kIdx colIdx _ kExt = do
-  rowOff <- emitAlu AluMul i64T r [colIdx, kExt]
-  emitAlu AluAdd i64T r [rowOff, kIdx]
-emitRhsIndex (RhsBlockedN bn {validBn}) r kIdx colIdx _ kExt =
-  emitBlockedNIndex bn {validBn} r kIdx colIdx kExt
-
-||| Widen a loaded contraction input to the reduction accumulator type.
-||| `InputViaF16` explicitly emits `TBF16 -> CastNumWiden TF32 -> CastNumNarrow TF16 -> CastNumWiden TF32`
-||| (100% legal under `UOp.Op.castTypesOk`), keeping opt-in FP16 rounding distinct from exact BF16.
-emitAccumOperand : DensePrecSpec -> RegionId -> UOpId -> BuildM UOpId
-emitAccumOperand ps r raw =
-  let inT  = floatTy ps.inDt
-      accT = floatTy ps.accDt
-  in case ps.rounding of
-       InputViaF16 => do
-         w32a <- emitCast CastNumWiden TF32 r raw
-         n16  <- emitCast CastNumNarrow TF16 r w32a
-         emitCast CastNumWiden TF32 r n16
-       InputExact =>
-         if inT /= accT then emitCast CastNumWiden accT r raw else pure raw
-
 ||| Overflow-safe FP32 `tanh(x)` evaluated via negative-exponent `exp(-2|x|)`
 ||| so large `|x|` never overflows. Shared by GeGLU and vocabulary logit softcap.
 emitTanhF32 : RegionId -> UOpId -> BuildM UOpId
@@ -667,55 +453,9 @@ emitGeGluF32 coeff r g u = do
   geluG   <- emitAlu AluFMul TF32 r [halfG, oneTh]
   emitAlu AluFMul TF32 r [geluG, u]
 
-||| Dense contraction `C[m, n] = sum_k A[m, k] * B(...)` with static extents.
-||| Supports row-major `B[K, N]` (`RhsNormal`), transposed `B[N, K]` (`RhsTransposed`),
-||| N-blocked `B_blk[N/bn, K, bn]` (`RhsBlockedN bn`), inside-reduction widening
-||| (including explicit `PrecBF16ViaF16F32`), post-reduction narrowing (`accT /= outT`),
-||| and orthogonal `DenseMode` arithmetic flags (`0`, `512`, `4096`, `4608`, `37376`).
 mkDenseFn : String -> Nat -> Nat -> Nat -> DensePrec -> DenseMode -> FnGraph
-mkDenseFn nm rows cols inner prec mode =
-  let ps     = densePrecSpec prec
-      inT    = floatTy ps.inDt
-      accT   = floatTy ps.accDt
-      outT   = floatTy ps.outDt
-      aT     = TLArray 1 inT
-      cT     = TLArray 1 outT
-      layout = denseModeLayout mode
-      redFl  = denseModeFlags mode
-  in buildFnGraph nm [(aT, Borrow), (aT, Borrow), (cT, Unique)] TUnit $ do
-       pA   <- emitParam 0 Borrow aT 0
-       pB   <- emitParam 1 Borrow aT 0
-       pC   <- emitParam 2 Unique cT 0
-       cM   <- emitI64 (cast rows) 0
-       cN   <- emitI64 (cast cols) 0
-       cK   <- emitI64 (cast inner) 0
-       pI   <- emitParam 0 Borrow i64T 1
-       pJ   <- emitParam 0 Borrow i64T 2
-       z0   <- emitZero accT 2
-       pKi  <- emitParam 0 Borrow i64T 3
-       iK   <- emitAlu AluMul i64T 3 [pI, cK]
-       aIx  <- emitAlu AluAdd i64T 3 [iK, pKi]
-       aV   <- emitLoad inT 3 pA aIx
-       bIx  <- emitRhsIndex layout 3 pKi pJ cN cK
-       bV   <- emitLoad inT 3 pB bIx
-       aW   <- emitAccumOperand ps 3 aV
-       bW   <- emitAccumOperand ps 3 bV
-       pr   <- emitAlu AluFMul accT 3 [aW, bW]
-       r3t  <- emitReturn 3 pr
-       red  <- emitReduce redFl AcAdd accT 2 cK z0 3
-       outV <- if accT /= outT then emitCast CastNumNarrow outT 2 red else pure red
-       iN   <- emitAlu AluMul i64T 2 [pI, cN]
-       cIx  <- emitAlu AluAdd i64T 2 [iN, pJ]
-       stC  <- emitStore 2 pC cIx outV
-       r2t  <- emitUnitRet 2
-       rnN  <- emitRange nfGpuKernel AxisGlobal 1 cN 2
-       r1t  <- emitUnitRet 1
-       rnM  <- emitRange nfGpuKernel AxisGlobal 0 cM 1
-       r0t  <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pA, pB, pC] [rnM]      r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pI]         [rnN]      r1t
-            , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ]         [red, stC] r2t
-            , MkRegionNode 3 (Just 2) RgnReduceBody [pKi]        [aV, bV]   r3t ]
+mkDenseFn nm m n k prec mode =
+  denseGraph nm (FixedRows m) n k prec (denseModeLayout mode) (denseModeFlags mode) f64PosZeroBits
 
 ||| Elementwise GeGLU on packed GateUp output `H[m, 2*halfCols] -> Out[m, halfCols]`.
 mkGeGluFn : String -> Nat -> Nat -> FnGraph
@@ -1769,10 +1509,10 @@ emitOneWorkload w = do
       prof   = meta.wmProfile
       target = profileTarget prof
       file   = w.name ++ ".metal"
-  case verifyFn PhPostArrays emptyTypeEnv [] fg of
-    Left err => Left ("verifyFn failed for " ++ w.name ++ ": " ++ show err)
-    Right _  =>
-      case extractGpuKernelFromFn target fg of
+  case verifyKernel fg of
+    Left err => Left ("verification failed for " ++ w.name ++ ": " ++ err)
+    Right verified =>
+      case extractGpuKernelFromFn target verified of
         Nothing   => Left ("extractGpuKernelFromFn returned Nothing for " ++ w.name)
         Just spec => do
           vl     <- verifyLaunchContract w.name meta.wmExpected spec

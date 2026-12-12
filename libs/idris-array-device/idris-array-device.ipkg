@@ -1,0 +1,11 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package idris-array-device
+version = 0.1.0
+authors = "Bjorn Pagen"
+license = "0BSD"
+brief = "Compile typed array views into verified CPU and device kernels"
+depends = base, idris-array, idris-llvm-emit, idris-llvm-device
+opts = "--total"
+
+modules = Array.Device.Graph, Array.Device

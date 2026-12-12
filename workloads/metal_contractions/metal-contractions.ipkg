@@ -7,10 +7,9 @@ authors = "Bjorn Pagen"
 license = "0BSD"
 brief = "Verified 45-op UOp contraction workload emitter for Apple Metal"
 
-sourcedir = "build/src"
 builddir = "build/ttc"
 outputdir = "build/exec"
-depends = base, idris-linear, idris-array
+depends = base, idris-llvm-emit, idris-llvm-device, idris-array-device
 main = EmitContractions
 executable = EmitContractions
 opts = "--total"

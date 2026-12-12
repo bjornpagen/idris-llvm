@@ -257,6 +257,7 @@ echo "[2/7] Emitting Metal shaders for current worktree..."
 rm -rf "$CUR_SRC"
 mkdir -p "$CUR_SRC"
 ln -s "$ROOT/compiler/uop/src/UOp" "$CUR_SRC/UOp"
+ln -s "$ROOT/libs/idris-array-device/Array" "$CUR_SRC/Array"
 ln -s "$WORK_DIR/EmitContractions.idr" "$CUR_SRC/EmitContractions.idr"
 
 build_and_emit "current" "$CUR_SRC" "$BUILD_DIR/ttc_current" "$BUILD_DIR/exec_current" "$BUILD_DIR/current"

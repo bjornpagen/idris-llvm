@@ -151,12 +151,7 @@ emitModuleFn mod hasMainEntry idx fg = do
       ga   = maybe "" (\g => " #" ++ show g) mGrp
       hdr  = "define " ++ qual ++ showCC fnCC ++ ra ++ showLlvmTy retLlvm
              ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ " {"
-  -- Matrix fragments require a device-specific lane layout. Feeding them
-  -- to scalar control lowering would silently discard the product.
-  ifST (any (\n => n.op == OpMma) fg.nodes)
-    (writeSTRef mod.errRef (Just (fg.fnName ++
-      ": unsupported MMA fragment in LLVM scalar lowering; emit a checked device tile or an ordered reduction")))
-    (withEmittedFnBuf mod hdr (\ctx => emitFunctionBody ctx fg fnCC retLlvm))
+  withEmittedFnBuf mod hdr (\ctx => emitFunctionBody ctx fg fnCC retLlvm)
   whenST (mod.opts.emitNvptxIr && isKernelFn fg) $ do
     _ <- pushSTVec mod.nvptxKernels fg.fnName
     pure ()

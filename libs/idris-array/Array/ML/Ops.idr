@@ -296,6 +296,7 @@ data BindingRole
   = RoleLhsInput
   | RoleRhsWeight
   | RoleReduceInput
+  | RoleMapInput
   | RoleOutput
 
 public export
@@ -303,6 +304,7 @@ Eq BindingRole where
   RoleLhsInput    == RoleLhsInput    = True
   RoleRhsWeight   == RoleRhsWeight   = True
   RoleReduceInput == RoleReduceInput = True
+  RoleMapInput    == RoleMapInput    = True
   RoleOutput      == RoleOutput      = True
   _               == _               = False
 
@@ -311,6 +313,7 @@ bindingRoleTag : BindingRole -> String
 bindingRoleTag RoleLhsInput    = "lhs_input"
 bindingRoleTag RoleRhsWeight   = "rhs_weight"
 bindingRoleTag RoleReduceInput = "reduce_input"
+bindingRoleTag RoleMapInput    = "map_input"
 bindingRoleTag RoleOutput      = "output"
 
 public export
@@ -322,11 +325,13 @@ public export
 data OpKind
   = OpProject Nat Nat Nat Double
   | OpRowReduce RowReduceKind Nat Nat Double
+  | OpScale Nat Nat Double
 
 public export
 opKindTag : OpKind -> String
 opKindTag (OpProject _ _ _ _)       = "project"
 opKindTag (OpRowReduce kind _ _ _)  = "row_reduce_" ++ rowReduceTag kind
+opKindTag (OpScale _ _ _)           = "scale"
 
 ||| Concrete binding descriptor for one tensor operand or result.
 public export
@@ -524,6 +529,15 @@ planRowReduce name target policy prec kind seed x =
        , aliasGroups = computeAliasGroups bs
        }
 
+||| Scale an immutable strided input into a fresh contiguous matrix.
+public export
+planScale : String -> DeviceTarget -> Double -> MatrixView m n a -> ExecutionPlanDesc
+planScale name target factor x =
+  let [<r, c] = x.extents
+      bs = [describeBinding "input" RoleMapInput x, describeOutputBinding "out" 0 r c x.dtype]
+  in MkExecutionPlanDesc name (OpScale r c factor) target StrictOrder
+       (uniformPrecision x.dtype) bs (computeAliasGroups bs)
+
 ------------------------------------------------------------------------------
 -- TSV and JSON plan serialization
 ------------------------------------------------------------------------------
@@ -590,6 +604,7 @@ renderAliasTsv g =
 opDimsTsv : OpKind -> List String
 opDimsTsv (OpProject m k n seed)    = [show m, show k, show n, formatDoubleToken seed]
 opDimsTsv (OpRowReduce _ m k seed)  = [show m, show k, "1", formatDoubleToken seed]
+opDimsTsv (OpScale m n factor)      = [show m, "1", show n, formatDoubleToken factor]
 
 ||| Render a single execution plan as tab-separated records (`PLAN`, `BINDING`, `ALIAS`).
 public export
@@ -648,6 +663,9 @@ renderAliasJson g =
   ",\"bindings\":[" ++ fastConcat (intersperse "," (map jsonStr g.bindingNames)) ++ "]}"
 
 renderOpJson : OpKind -> String
+renderOpJson (OpScale m n factor) =
+  "{\"kind\":\"scale\",\"m\":" ++ show m ++ ",\"n\":" ++ show n ++
+  ",\"factor\":" ++ formatDoubleJson factor ++ "}"
 renderOpJson (OpProject m k n seed) =
   "{\"kind\":\"project\",\"m\":" ++ show m ++ ",\"k\":" ++ show k ++
   ",\"n\":" ++ show n ++ ",\"seed\":" ++ formatDoubleJson seed ++ "}"

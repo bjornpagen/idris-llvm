@@ -148,10 +148,6 @@ parseAmperePlan spec ig m = do
   let threads = sc.sgM * warpColsNat sgCols * 32
   require (threads <= 1024) "PTX MMA exceeds 1024 threads/CTA"
   require (sc.threadsX == threads && sc.threadsY == 1) "PTX MMA schedule threads must be 1D (sgM * sgN * 32 x 1)"
-  require (spec.blockX == sc.threadsX && spec.blockY == sc.threadsY && spec.blockZ == 1)
-          "PTX MMA kernel block dimensions disagree with ContractionSchedule"
-  require (spec.gridX == natCeilDiv m.cols sc.tileN && spec.gridY == natCeilDiv m.rows sc.tileM && spec.gridZ == 1)
-          "PTX MMA kernel grid dimensions disagree with tile geometry"
   require (natMod sc.tileM (sc.sgM * 16) == 0 && natMod sc.tileN (warpColsNat sgCols * 8) == 0 && natMod sc.tileK 16 == 0)
           "PTX MMA tile dimensions not divisible by warp MMA shape"
   let wm     = natDiv sc.tileM sc.sgM
@@ -435,11 +431,8 @@ emitAmperePlan hdr spec ig p st0 = do
   Right (insn "ret;" (foldl storeTile s65 accs))
 
 public export
-tryEmitAmpereTensorMma : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph ->
-                         PtxState -> Maybe (Either String PtxState)
-tryEmitAmpereTensorMma hdr spec ig st0 =
-  case spec.contraction of
-    Nothing => Nothing
-    Just m  => Just $ do
-      plan <- parseAmperePlan spec ig m
-      emitAmperePlan hdr spec ig plan st0
+emitAmpereTensorMma : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph ->
+                      CheckedContraction -> PtxState -> Either String PtxState
+emitAmpereTensorMma hdr spec ig m st0 = do
+  plan <- parseAmperePlan spec ig m
+  emitAmperePlan hdr spec ig plan st0

@@ -1,0 +1,21 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package idris-llvm-device
+version = 0.2.0
+authors = "Bjorn Pagen"
+license = "0BSD"
+brief = "Metal, PTX and StableHLO consumers of checked array kernels"
+
+sourcedir = "src"
+builddir = "build/device"
+depends = base, idris-linear, idris-array, idris-llvm-emit
+opts = "--total"
+
+modules
+  = UOp.Proof.TensorCore, UOp.Proof.TpuV7
+  , UOp.Emit.GpuCommon
+  , UOp.Emit.Metal.Types, UOp.Emit.Metal.Expr, UOp.Emit.Metal.Mma
+  , UOp.Emit.Metal.Reduce, UOp.Emit.Metal.Kernel, UOp.Emit.Metal
+  , UOp.Emit.PTX.Types, UOp.Emit.PTX.Alu, UOp.Emit.PTX.Mma
+  , UOp.Emit.PTX.Reduce, UOp.Emit.PTX.Kernel, UOp.Emit.PTX
+  , UOp.Emit.TPU.Types, UOp.Emit.TPU.StableHLO

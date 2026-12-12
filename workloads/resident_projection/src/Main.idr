@@ -1,92 +1,66 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Bind a strict dense Metal manifest entry to caller inputs, a persistent
-||| weight and a caller output. The shader and plan share a directory.
+||| Array client with runtime inputs and no compiler dependencies.
 module Main
 
-import Array.ML
-import Data.List
-import Data.List1
+import Array
+import Array.Core
+import Array.Device
+import Data.Fin
 import Data.String
 import System
-import System.File.ReadWrite
-import System.File.Virtual
+import System.File
 
 %default total
 
-record Axis where
-  constructor MkAxis
-  groups : Nat
-  block : Nat
+usage : String
+usage = "resident_projection DIR cpu|metal|sm_86|tpu static|dynamic product|transpose|gram|sum|scale M K N"
 
-record Projection where
-  constructor MkProjection
-  entry : String
-  rows, cols, inner : Nat
-  x, y : Axis
-
-refuse : RefusalReason -> String -> Either Refusal a
-refuse why what = Left (MkRefusal what "resident_projection" why
-  "Pipe a dense_exact F32 element_2d row from the Metal emitter manifest.")
+refuse : String -> Either Refusal a
+refuse msg = Left (MkRefusal msg "resident_projection" UnsupportedShape usage)
 
 extent : String -> Either Refusal Nat
-extent token =
-  case the (Maybe Nat) (parsePositive token) of
-    Just n => if n > 0 && show n == token
-                 then Right n
-                 else refuse InvalidBounds ("invalid positive extent " ++ token)
-    Nothing => refuse InvalidBounds ("invalid extent " ++ token)
+extent s = case the (Maybe Nat) (parsePositive s) of
+  Just n => if show n == s then Right n else refuse s
+  Nothing => refuse s
 
-axis : Nat -> String -> String -> String -> Either Refusal Axis
-axis size rule count threads = do
-  g <- extent count
-  b <- extent threads
-  if rule == "const:" ++ count && (minus g 1) * b < size && size <= g * b
-    then Right (MkAxis g b)
-    else refuse UnsupportedShape "launch geometry does not cover exactly the required groups"
+binding : String -> Either Refusal RowBinding
+binding "static" = Right StaticRows
+binding "dynamic" = Right RuntimeRows
+binding s = refuse s
 
--- The operation identifies the layout and buffer ABI. A dense kernel that
--- allows reassociation, uses a tiled launch or transposes its RHS is distinct.
-projection : List String -> Either Refusal Projection
-projection [name, "dense_exact", "f32", "f32", m, n, k, "element_2d",
-            gx, gy, "const:1", nx, ny, "1", bx, by, "1",
-            "0", "0", "0", "0", "0", "0", file] = do
-  r <- extent m
-  c <- extent n
-  d <- extent k
-  x <- axis c gx nx bx
-  y <- axis r gy ny by
-  if file == name ++ ".metal" && not (null name) && all (\ch => isAlphaNum ch || ch == '_') (unpack name)
-    then Right (MkProjection name r c d x y)
-    else refuse CompileError "the entry name and Metal source disagree"
-projection _ = refuse UnsupportedArithContract "unsupported Metal manifest entry"
+-- Deterministic dyadic samples are exactly representable in binary32.
+sample : Nat -> Double
+sample i = (cast (mod i 23) - 11.0) / 8.0
 
-row : List String -> String
-row = joinBy "\t"
+signal : (m, k : Nat) -> MatrixView m k Double
+signal m k = tabulateView 1 [<m,k] F32 CallerInput (\i,j => sample (finToNat i * k + finToNat j))
 
-binding : TensorBindingDesc -> List String
-binding b =
-  let role = case b.placement of
-               ResidentReadOnly => "readonly_weight"
-               other => placementTag other
-  in [ row ["alloc", b.slotName, role, show b.backingBytes, show (dtypeBytes b.dtype), "caller"]
-     , row ["view", b.slotName, b.slotName, dtypeTag b.dtype, show b.rows, show b.cols,
-            show b.rowStride, show b.colStride, show (b.offset * dtypeBytes b.dtype), "0"] ]
+weights : (k, n : Nat) -> MatrixView k n Double
+weights k n = tabulateView 2 [<k,n] F32 ResidentReadOnly (\i,j => sample (finToNat j * k + finToNat i + 3))
 
-render : Projection -> String
-render p =
-  let lhs = { role := RoleLhsInput, placement := CallerInput }
-              (describeOutputBinding "lhs" 1 p.rows p.inner F32)
-      rhs = { role := RoleRhsWeight, placement := ResidentReadOnly }
-              (describeOutputBinding "rhs" 2 p.inner p.cols F32)
-      out = describeOutputBinding "out" 0 p.rows p.cols F32
-      grid = "const:" ++ show p.x.groups ++ ";const:" ++ show p.y.groups ++ ";const:1"
-      block = show p.x.block ++ "x" ++ show p.y.block ++ "x1"
-      shape = joinBy "x" [show p.rows, show p.cols, show p.inner]
-      kernel = row ["kernel", p.entry, p.entry ++ ".metal", p.entry, arithPolicyTag StrictOrder,
-                    "element_2d", shape, grid, block, "0", "-",
-                    "buf:0:lhs:r,buf:1:rhs:r,buf:2:out:w"]
-  in unlines ([row ["plan", p.entry]] ++ concatMap binding [lhs, rhs, out] ++ [kernel])
+operation : String -> (m, k, n : Nat) -> Either Refusal ArrayCall
+operation "product" m k n = Right (Multiply StrictOrder 0.0 (signal m k) (weights k n))
+operation "transpose" m k n = Right (Multiply StrictOrder 0.0 (signal m k) (transposeView (weights n k)))
+operation "gram" m k _ = Right (Gram (signal m k))
+operation "sum" m k _ = Right (RowSum 1.5 (signal m k))
+operation "scale" m k _ = do
+  let width = 2 * k + 1
+      samples = tabulate [<m * width] (\[<i] => sample (finToNat i))
+  view <- stridedView 1 [<m,k] 1 width 2 RowMajor F32 CallerInput KeepStrided samples
+  Right (ScaleBy 0.5 view)
+operation other _ _ _ = refuse other
+
+request : List String -> Either Refusal (String, DeviceTarget, RowBinding, ArrayCall)
+request [dir, backend, mode, op, rows, inner, cols] = do
+  target <- parseDeviceTarget backend
+  extentMode <- binding mode
+  m <- extent rows
+  k <- extent inner
+  n <- extent cols
+  call <- operation op m k n
+  Right (dir, target, extentMode, call)
+request _ = refuse "invalid arguments"
 
 report : Refusal -> IO ()
 report err = do
@@ -96,13 +70,10 @@ report err = do
 main : IO ()
 main = do
   _ :: args <- getArgs | [] => exitFailure
-  if args == ["--help"]
-    then putStrLn "resident_projection [--target=metal] [--plan=tsv] < dense-row.tsv > plan.tsv"
-    else if all (\a => elem a ["--plan", "--plan=tsv", "--target=metal"]) args
-      then do
-        line <- getLine
-        case projection (toList (split (== '\t') line)) of
-          Left err => report err
-          Right p => putStr (render p)
-      else report (MkRefusal "unsupported option" "resident_projection" UnsupportedTarget
-                   "Use --target=metal --plan=tsv with one dense_exact F32 row on stdin.")
+  case args of
+    ["--help"] => putStrLn usage
+    _ => case request args of
+      Left err => report err
+      Right (dir, target, mode, call) => do
+        Right () <- compileArray dir target mode call | Left err => report err
+        putStrLn (dir ++ "/plan.json")

@@ -26,6 +26,7 @@ import public UOp.Emit.TPU.Types
 import UOp.ExtSym
 import UOp.Op
 import UOp.Proof.TpuV7
+import UOp.Schedule.Contraction
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.Typed
@@ -193,6 +194,8 @@ shloReduceInitLit ShloRedMin TpuF8E4M3FN = "4.480000e+02"
 public export
 data ShloInst : Type where
   ShloConst             : (res : String) -> (ty : ShloTensorTy) -> (lit : String) -> ShloInst
+  ShloIota              : (res : String) -> (ty : ShloTensorTy) -> (axis : Nat) -> ShloInst
+  ShloBitcast           : (res, src : String) -> (srcTy, dstTy : ShloTensorTy) -> ShloInst
   ShloDotGeneral        : (res : String) -> (lhs : String) -> (lhsTy : ShloTensorTy) ->
                           (rhs : String) -> (rhsTy : ShloTensorTy) -> (outTy : ShloTensorTy) ->
                           (lhsContract : List Nat) -> (rhsContract : List Nat) ->
@@ -324,6 +327,12 @@ formatResultSig ts  = "(" ++ joinWith ", " (map formatShloTy ts) ++ ")"
 emitShloInst : Nat -> ShloInst -> MlirBuilder -> MlirBuilder
 emitShloInst ind (ShloConst res ty lit) b =
   emitMlirLine ind (res ++ " = stablehlo.constant dense<" ++ lit ++ "> : " ++ formatShloTy ty) b
+emitShloInst ind (ShloIota res ty axis) b =
+  emitMlirLine ind (res ++ " = \"stablehlo.iota\"() {iota_dimension = " ++ show axis
+                    ++ " : i64} : () -> " ++ formatShloTy ty) b
+emitShloInst ind (ShloBitcast res src srcTy dstTy) b =
+  emitMlirLine ind (res ++ " = \"stablehlo.bitcast_convert\"(" ++ src ++ ") : ("
+                    ++ formatShloTy srcTy ++ ") -> " ++ formatShloTy dstTy) b
 emitShloInst ind (ShloDotGeneral res lhs lhsTy rhs rhsTy outTy lCon rCon lBatch rBatch prec) b =
   let line = res ++ " = \"stablehlo.dot_general\"(" ++ lhs ++ ", " ++ rhs ++ ") {"
           ++ "dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = " ++ formatNatList lBatch
@@ -722,28 +731,19 @@ eqStaticOrId nm a b =
 
 lowerDenseDot : FnGraph -> SM.SortedMap UOpId UOpNode -> Either TpuEmitErr KernelCore
 lowerDenseDot fg nm = do
-  d <- case extractContractionChecked fg of
-         Left reason => refuse fg.fnName RuleMalformedIr (show reason) "provide a well-formed nested contraction graph"
-         Right desc  => Right desc
-  if d.lhs.addr /= AddrDirect || d.rhs.addr /= AddrDirect
-    then refuse fg.fnName RuleIndexedOperand
-           "indexed contraction operands cannot lower directly to dense stablehlo.dot_general"
-           "emit explicit stablehlo.gather before dot_general or use buildTpuSubgraphArtifact"
-    else pure ()
-  if isPackedRepr d.lhs.repr || isPackedRepr d.rhs.repr
-    then refuse fg.fnName RulePackedQuantizedInput
-           "packed or quantized contraction operands cannot lower directly to dense stablehlo.dot_general over raw storage words"
-           "emit explicit gather + bit extraction + codebook conversion + group scaling before dot_general"
-    else pure ()
-  if d.epilogue /= CEpiNone
-    then refuse fg.fnName RuleUnsupportedEpilogue
-           "contraction epilogue is not supported in direct single-function dot_general lowering"
-           "lower epilogue as explicit post-dot StableHLO ops via buildTpuSubgraphArtifact"
-    else pure ()
-  vc <- case parseContractionGraph fg of
-          Left reason => refuse fg.fnName RuleMalformedIr (show reason) "ensure contraction satisfies region/spine closure"
-          Right ok    => Right ok
-  if vc.desc /= d || vc.form /= FormDenseSingle || isJust d.rowOffSlot
+  vc <- case classifyContraction fg of
+    Left reason => refuse fg.fnName RuleMalformedIr (show reason) "provide a complete contraction with a +0 seed"
+    Right (DirectContraction checked) => Right checked
+    Right (IndexedOrPacked d) =>
+      if d.lhs.addr /= AddrDirect || d.rhs.addr /= AddrDirect
+        then refuse fg.fnName RuleIndexedOperand
+               "indexed contraction operands cannot lower directly to dense stablehlo.dot_general"
+               "emit explicit stablehlo.gather before dot_general"
+        else refuse fg.fnName RulePackedQuantizedInput
+               "packed operands cannot lower to stablehlo.dot_general over raw storage words"
+               "emit bit extraction, codebook conversion and group scaling before dot_general"
+  let d = vc.desc
+  if vc.form /= FormDenseSingle || d.epilogue /= CEpiNone || isJust d.rowOffSlot
     then refuse fg.fnName RuleUnsupportedEpilogue
            "contraction form (GateUp or row-offset shard) is outside single contiguous dot_general"
            "lower multi-op or sliced contractions via buildTpuSubgraphArtifact"
@@ -764,7 +764,8 @@ lowerDenseDot fg nm = do
   Just root <- pure (lookupRegion fg.root fg.regions)
     | Nothing => refuse fg.fnName RuleMalformedIr ("missing root region in " ++ fg.fnName) "supply valid root region"
   -- Refuse extra unaccounted params while preserving arbitrary slot order of (lhs, rhs, out).
-  if length fg.params /= 3 || length root.params /= 3
+  if length fg.params /= 3 || length root.params /= 3 || d.lhs.bufSlot == d.rhs.bufSlot
+     || d.outBufSlot == d.lhs.bufSlot || d.outBufSlot == d.rhs.bufSlot
     then refuse fg.fnName RuleMalformedIr
            "dense contraction lowering expects exactly 3 buffer parameters (lhs, rhs, out)"
            "remove unaccounted extra parameters or compose via buildTpuSubgraphArtifact"
@@ -1058,14 +1059,92 @@ buildZipBindings _   []               _         = []
 buildZipBindings idx ((nm, ty) :: ps) (r :: rs) = mkArgBinding idx nm r ty Nothing :: buildZipBindings (S idx) ps rs
 buildZipBindings idx ((nm, ty) :: ps) []        = mkArgBinding idx nm CallerInput ty Nothing :: buildZipBindings (S idx) ps []
 
-lowerOneFnGraph : FnGraph -> List IciCollective -> Either TpuEmitErr (ShloFunc, TpuBindingPlan)
-lowerOneFnGraph fg colls = do
-  let nm     = foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes
+-- Gather directly from the backing prefix. Zero strides broadcast, and a
+-- transpose switches the affine coefficients without a host-side copy.
+-- A zero-sized view has no legal one-element slice, even at index zero.
+affineRead : ArrayKernel -> Nat -> Nat -> (ShloTensorTy, ShloTensorTy, List ShloInst)
+affineRead k rows cols =
+  let empty = rows == 0 || cols == 0
+      span = if empty then 0 else S (k.offset + minus rows 1 * k.rowStride + minus cols 1 * k.colStride)
+      src = MkShloTensorTy [span] TpuF32
+      view = MkShloTensorTy [rows, cols] TpuF32
+      ix = MkShloTensorTy view.shape TpuS64
+      read = if empty || (k.offset == 0 && k.rowStride == cols && k.colStride == 1)
+        then [ShloReshape "%view" "%arg0" src view]
+        else [ ShloIota "%i" ix 0, ShloIota "%j" ix 1
+             , ShloConst "%rs" ix (show k.rowStride), ShloConst "%cs" ix (show k.colStride)
+             , ShloConst "%base" ix (show k.offset)
+             , ShloBinary "%ri" ShloMul "%i" "%rs" ix
+             , ShloBinary "%cj" ShloMul "%j" "%cs" ix
+             , ShloBinary "%relative" ShloAdd "%ri" "%cj" ix
+             , ShloBinary "%indices" ShloAdd "%relative" "%base" ix
+             , ShloGather "%view" "%arg0" src "%indices" ix view
+                 (MkShloGatherDims [] [0] [0] 2 [1] False) ]
+  in (src, view, read)
+
+-- Preserve the source narrowing even for signed zero and non-decimal
+-- constants. Printing the rounded bits avoids a second decimal rounding.
+f32Splat : ShloTensorTy -> Bits64 -> List ShloInst
+f32Splat ty bits =
+  let raw = MkShloTensorTy ty.shape TpuU32
+  in [ ShloConst "%bits" raw (show (f64BitsToF32Bits bits))
+     , ShloBitcast "%literal" "%bits" raw ty ]
+
+lowerAffine : FnGraph -> ArrayKernel -> Either TpuEmitErr KernelCore
+lowerAffine fg k = do
+  (BoundNat rows, BoundNat cols) <- pure (k.rows, k.cols)
+    | _ => refuse fg.fnName RuleNonStaticShape "parametric affine view in a static StableHLO function"
+             "specialize the runtime dimensions before requesting StableHLO"
+  let (src, view, read) = affineRead k rows cols
+      ps = [("%arg0", src)]
+      out = MkShloTensorTy [rows] TpuF32
+  if length fg.params /= 2 || k.inputSlot == k.outputSlot
+    then refuse fg.fnName RuleMalformedIr "unaccounted affine kernel arguments"
+           "supply one borrowed input and one unique contiguous output"
+    else pure ()
+  if any (> 9223372036854775807) (rows * cols :: src.shape ++ view.shape)
+    then refuse fg.fnName RuleNonStaticShape "affine shape or address exceeds signed 64-bit indexing"
+           "supply representable dimensions and storage"
+    else pure ()
+  case k.action of
+    ScaleMap factor =>
+      Right (MkKernelCore ps [CallerInput] view "%scaled"
+               (read ++ f32Splat view factor ++ [ShloBinary "%scaled" ShloMul "%view" "%literal" view])
+               ArithFpExactOrder)
+    SumRows seed policy =>
+      if cols == 0 || rows == 0
+        then Right (MkKernelCore ps [CallerInput] out "%literal" (f32Splat out seed) ArithFpExactOrder)
+        else do
+          let arith = case (policy.allowFma, policy.allowReassoc) of
+                (False, False) => ArithFpExactOrder
+                (True, False) => ArithFpContractOnly
+                (False, True) => ArithFpReassocOnly
+                (True, True) => ArithFpContractReassoc
+              scalar = MkShloTensorTy [] TpuF32
+          _ <- requireReduceArith fg.fnName True arith
+          -- The implementation may insert the reduction identity repeatedly.
+          -- The user's seed participates exactly once, outside the tree.
+          Right (MkKernelCore ps [CallerInput] out "%sum"
+                  (read ++ f32Splat out seed ++
+                   [ ShloConst "%identity" scalar "-0.000000e+00"
+                   , ShloReduce "%subtotal" ShloRedAdd "%view" view "%identity" scalar [1] out
+                   , ShloBinary "%sum" ShloAdd "%literal" "%subtotal" out ]) arith)
+
+lowerOneFnGraph : VerifiedKernel -> List IciCollective -> Either TpuEmitErr (ShloFunc, TpuBindingPlan)
+lowerOneFnGraph checked colls = do
+  let fg     = checked.graph
+      nm     = foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes
       ranges = filter (\n => n.op == OpRange) fg.nodes
       reds   = filter (\n => n.op == OpReduce) fg.nodes
   core <- case (ranges, reds) of
             (_ :: _ :: _, _ :: _) => lowerDenseDot fg nm
-            ([r], [red])          => lowerRowReduce fg nm r red
+            ([_, _], [])          => case parseArrayKernel checked of
+              Right k => lowerAffine fg k
+              Left err => refuse fg.fnName RuleUnsupportedEpilogue (show err)
+                            "supply a complete strided scale map with one output"
+            ([r], [red])          => case parseArrayKernel checked of
+              Right k => lowerAffine fg k
+              Left _ => lowerRowReduce fg nm r red
             ([r], [])             => lowerBinaryMap fg nm r
             _                     => refuse fg.fnName RuleMalformedIr
                                        ("cannot classify tensor loop nest for " ++ fg.fnName)
@@ -1083,16 +1162,16 @@ lowerOneFnGraph fg colls = do
 ||| Lower a single `FnGraph` into both StableHLO MLIR text (`"stablehlo-text-v1"`)
 ||| and its explicit `TpuBindingPlan` (always `RungEmitted`).
 public export
-lowerUOpWithBindingPlan : FnGraph -> List IciCollective -> Either TpuEmitErr TpuEmitArtifact
-lowerUOpWithBindingPlan fg colls = do
-  (fn, plan) <- lowerOneFnGraph fg colls
-  let modTxt = emitShloModule (MkShloModule fg.fnName plan.numPartitions plan.numReplicas TargetGenericTpu [fn])
+lowerUOpWithBindingPlan : VerifiedKernel -> List IciCollective -> Either TpuEmitErr TpuEmitArtifact
+lowerUOpWithBindingPlan checked colls = do
+  (fn, plan) <- lowerOneFnGraph checked colls
+  let modTxt = emitShloModule (MkShloModule fn.funcName plan.numPartitions plan.numReplicas TargetGenericTpu [fn])
   Right (MkTpuEmitArtifact modTxt plan)
 
 ||| Classify by the loop nest before resolving sizes so a rejected dot
 ||| cannot be reinterpreted as a row reduction when one extent is dynamic.
 public export
-lowerUOpToStableHlo : FnGraph -> List IciCollective -> Either TpuEmitErr String
+lowerUOpToStableHlo : VerifiedKernel -> List IciCollective -> Either TpuEmitErr String
 lowerUOpToStableHlo fg colls = map (.stableHloText) (lowerUOpWithBindingPlan fg colls)
 
 -- 5. Whole-Program StableHLO Module & Composed Subgraph Emission (Wave 2)
@@ -1101,49 +1180,35 @@ hasDuplicateNames : List String -> Bool
 hasDuplicateNames []        = False
 hasDuplicateNames (x :: xs) = elem x xs || hasDuplicateNames xs
 
-joinArithContract : TpuArithContract -> TpuArithContract -> TpuArithContract
-joinArithContract ArithExactInt          b                      = b
-joinArithContract a                      ArithExactInt          = a
-joinArithContract ArithFpContractReassoc _                      = ArithFpContractReassoc
-joinArithContract _                      ArithFpContractReassoc = ArithFpContractReassoc
-joinArithContract ArithFpContractOnly    ArithFpReassocOnly     = ArithFpContractReassoc
-joinArithContract ArithFpReassocOnly     ArithFpContractOnly    = ArithFpContractReassoc
-joinArithContract ArithFpReassocOnly     _                      = ArithFpReassocOnly
-joinArithContract _                      ArithFpReassocOnly     = ArithFpReassocOnly
-joinArithContract ArithFpContractOnly    _                      = ArithFpContractOnly
-joinArithContract _                      ArithFpContractOnly    = ArithFpContractOnly
-joinArithContract ArithFpExactOrder      ArithFpExactOrder      = ArithFpExactOrder
-
 ||| Lower multiple `FnGraph`s into a single whole-program StableHLO `module @modName`
 ||| alongside its `TpuBindingPlan` (`FormatStableHloTextV1`, `RungEmitted`).
 ||| The last function in `fns` is treated as the module's primary entry binding
 ||| (or the only function when `fns` is a singleton).
 public export
-lowerModuleToStableHlo : String -> List FnGraph -> List IciCollective -> Either TpuEmitErr TpuEmitArtifact
+lowerModuleToStableHlo : String -> List VerifiedKernel -> List IciCollective -> Either TpuEmitErr TpuEmitArtifact
 lowerModuleToStableHlo modName [] _ =
   refuse modName RuleMalformedIr "cannot emit empty StableHLO module" "supply at least one FnGraph"
 lowerModuleToStableHlo modName fns colls = do
-  if hasDuplicateNames (map (.fnName) fns)
+  if hasDuplicateNames (map (\k => k.graph.fnName) fns)
     then refuse modName RuleMalformedIr
            "duplicate function names inside whole-program StableHLO module"
            "assign distinct fnName values to each FnGraph in the module"
     else pure ()
-  lowered <- lowerAll fns
-  let shloFns  = map Builtin.fst lowered
-      plans    = map Builtin.snd lowered
-      combAr   = foldl (\acc, p => joinArithContract acc p.arithContract) ArithExactInt plans
-      nPart    = numPartitionsFor colls
-      entryPl  = fromMaybe (MkTpuBindingPlan modName "main" FormatStableHloTextV1
-                              (tpuPjrtFormatName FormatStableHloTextV1) RungEmitted combAr nPart 1 [] [] defaultTpuMxuPolicyNote)
-                           (last' plans)
-      modPlan  = { moduleName := modName, arithContract := combAr, numPartitions := nPart } entryPl
-      modTxt   = emitShloModule (MkShloModule modName nPart 1 TargetGenericTpu shloFns)
+  -- Other functions' permissions never change the entry point's contract.
+  (shloFns, entry) <- lowerAll fns
+  let modPlan = { moduleName := modName } entry
+      modTxt = emitShloModule (MkShloModule modName entry.numPartitions entry.numReplicas TargetGenericTpu shloFns)
   Right (MkTpuEmitArtifact modTxt modPlan)
   where
-    lowerAll : List FnGraph -> Either TpuEmitErr (List (ShloFunc, TpuBindingPlan))
-    lowerAll []        = Right []
-    lowerAll [g]       = do x <- lowerOneFnGraph g colls; Right [x]
-    lowerAll (g :: gs) = do x <- lowerOneFnGraph g []; xs <- lowerAll gs; Right (x :: xs)
+    lowerAll : List VerifiedKernel -> Either TpuEmitErr (List ShloFunc, TpuBindingPlan)
+    lowerAll [] = refuse modName RuleMalformedIr "empty StableHLO module" "supply a verified kernel"
+    lowerAll [g] = do
+      (fn, plan) <- lowerOneFnGraph g colls
+      Right ([fn], plan)
+    lowerAll (g :: gs) = do
+      (fn, _) <- lowerOneFnGraph g []
+      (rest, entry) <- lowerAll gs
+      Right (fn :: rest, entry)
 
 ||| Explicit parameter/output binding descriptor for whole-program composed subgraphs
 ||| (supports tied-weight `aliasOf`, `ReadOnlyWeight`, `MutableState`, `CallerInput`,

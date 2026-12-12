@@ -172,7 +172,9 @@ emitPureNode ig indent nd st =
          OpConst =>
            if nd.ty == TUnit then Right (bindVar nd.nodeId "0u" st)
            else case nd.arg of
-             ArgConst cv => Right (bindDecl (formatConstLit cv nd.ty))
+             ArgConst cv =>
+               let lit = formatConstLit cv nd.ty
+               in Right (if nd.ty == TF64 then bindVar nd.nodeId lit st else bindDecl lit)
              _           => Left "const missing ArgConst payload"
          OpAlu => do
            expr <- emitAluExpr st nd

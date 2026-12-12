@@ -56,8 +56,6 @@ combineGuardMacro FmaAllowed   = "IDRIS_ONLINE_VOCAB_COMBINE_FMA_DEFINED"
 combineGuardMacro FmaForbidden = "IDRIS_ONLINE_VOCAB_COMBINE_PLAIN_DEFINED"
 
 -- 1. 1-Pass Form-B Online Vocabulary Reduction Emitter
---    Uses `UOp.Emit.GpuCommon.matchOnlineVocabKernel` (single source of truth
---    shared with launch planning; zero duplicated matchers).
 
 emitOnlineVocabKernel : GpuKernelSpec -> IndexedGraph -> OnlineVocabMatch ->
                         (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
@@ -111,10 +109,6 @@ emitOnlineVocabKernel spec ig vm emitStmtFn st0 = do
   Right (emitLines 0 ["    }", "  }", "}"] st4)
 
 -- 2. Stage-2 Deterministic Cross-Group Online Vocabulary Merge Emitter
---    Uses `UOp.Emit.GpuCommon.matchOnlineVocabMergeKernel` (single source of
---    truth shared with launch planning). All 8 buffers, element types, access
---    modes, and row/chunk extents are parsed once at the boundary into
---    `OnlineVocabMergePlan`, making invalid MSL stores/loads unrepresentable.
 
 data MergeFloatBufFmt = MFloatF32 | MFloatF16 | MFloatBF16
 
@@ -326,11 +320,11 @@ emitOnlineNormKernel spec ig nm st0 = do
       f32IO = (mslTyInfo pIn.ty).name == "float" && outTy == "float"
       fma   = fmaModeOf nm.allowFma
       st1   = emitSignature spec ig True (bindRootParams spec ig st0)
-      rowHdr = case (nm.hasRows, nm.rowsNode) of
-                 (True, Just rn) =>
+      rowHdr = case nm.rowsNode of
+                 Just rn =>
                    [ "const ulong rows = " ++ ulExprM ig st1 rn ++ ", num_tgs = max(1ul, ulong(grid_size) / max(1ul, ulong(tg_size)));"
                    , "for (ulong row = ulong(tgid); row < rows; row += num_tgs) { const ulong base = row * cols;" ]
-                 _ => ["{ const ulong base = 0ul;"]
+                 Nothing => ["{ const ulong base = 0ul;"]
       st2 = emitLines 1 (["const ulong cols = " ++ ulExprM ig st1 nm.colsNode ++ ";", "threadgroup float _sm[32], _sd[32], _sc[32]; const uint nw = (tg_size + 31u) >> 5u;"] ++ rowHdr) st1
       tgMD = [ "float gm = simd_max(m), gd = simd_sum(d > 0.0f ? d * exp(m - gm) : 0.0f);"
              , "if (nw > 1u) { if (simd_lane == 0u) { _sm[simd_id] = gm; _sd[simd_id] = gd; } threadgroup_barrier(mem_flags::mem_threadgroup);"
@@ -388,15 +382,6 @@ emitOnlineNormKernel spec ig nm st0 = do
 
 -- 4. Unified Warp / Online Reduction Dispatcher
 
-||| Boundary parser for `MapWarpPerRow`: enforces SIMD intrinsic support once
-||| at entry via `tySupportsWarpSimdCombine BackendMetal` so an uncombined
-||| lane-0 partial result is unrepresentable.
-parseWarpSimdFn : AcOp -> Ty -> Either String String
-parseWarpSimdFn ac ty =
-  if tySupportsWarpSimdCombine BackendMetal ty
-    then Right (mslSimdFn ac)
-    else Left ("Metal MapWarpPerRow requires SIMD intrinsic support for " ++ show ty)
-
 ||| Closed threadgroup reduction combine strategy for `MapGlobalReduce`:
 ||| - `GlobalSimd sfn`: 2-stage SIMDgroup intrinsic + 32-slot scratch combine.
 ||| - `GlobalSmem cap`: general tree reduction over `threadgroup T _smem[cap]`
@@ -424,50 +409,52 @@ emitGlobalCombine ac tnm _ rv (GlobalSmem smemCap) st =
     , "for (; _s > 0u; _s >>= 1u) { if (lid < _s && lid + _s < tg_size) _smem[lid] = " ++ mslCombine ac "_smem[lid]" "_smem[lid + _s]" ++ "; threadgroup_barrier(mem_flags::mem_threadgroup); }"
     , tnm ++ " " ++ rv ++ " = _smem[0];" ] st
 
-public export
-tryEmitWarpReduceKernel : GpuKernelSpec -> IndexedGraph ->
-                          (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
-                          (RegionId -> Nat -> String -> AcOp -> MetalState -> Either String MetalState) ->
-                          MetalState -> Maybe (Either String MetalState)
-tryEmitWarpReduceKernel spec ig emitStmtFn emitReduceStepFn st0 =
-  case matchOnlineNormKernel spec ig of
-    Just nm => Just (emitOnlineNormKernel spec ig nm st0)
-    Nothing => case matchOnlineVocabKernel spec ig of
-      Just vm => Just (emitOnlineVocabKernel spec ig vm emitStmtFn st0)
-      Nothing => case matchOnlineVocabMergeKernel spec ig of
-        Just mm => Just (emitOnlineVocabMergeKernel spec ig mm st0)
-        Nothing => case matchWarpReduceKernel spec ig of
-          Nothing => Nothing
-          Just wm =>
-            let fg = spec.body; ac = case wm.redNd.arg of ArgReduce a _ => a; _ => AcAdd
-                tnm = (mslTyInfo wm.redNd.ty).name; ident = mslIdentity ac wm.redNd.ty
-                ivId = fromMaybe 0 (head' wm.bodyR.params); iv = "v" ++ show ivId; rv = "v" ++ show wm.redNd.nodeId
-                st1 = bindRootParams spec ig (emitHoistedLocalAllocs fg ig (emitSignature spec ig True st0))
-                preS = take wm.redPos wm.workR.stmts; postS = drop (S wm.redPos) wm.workR.stmts
-            in Just $ case (wm.rowParam, wm.rowsNode) of
-                 (Just rp, Just rNd) => do
-                   simdFn <- parseWarpSimdFn ac wm.redNd.ty
-                   let rowV = "v" ++ show rp
-                       st2 = emitLines 1
-                               [ "const long _rows = long(" ++ ulExprM ig st1 rNd ++ "), _sg_stride = max(1l, long((ulong(grid_size) + 31ul) >> 5u));"
-                               , "for (long " ++ rowV ++ " = long(tgid * max(1u, tg_size >> 5u) + simd_id); " ++ rowV ++ " < _rows; " ++ rowV ++ " += _sg_stride) {" ] (bindVar rp rowV st1)
-                   st3 <- emitStmtsSpanM fg ig wm.workR.rgnId preS 2 emitStmtFn st2
-                   let extS = maybe "0l" (nameOf st3) (listNth 0 wm.redNd.src); initS = maybe ident (nameOf st3) (listNth 1 wm.redNd.src)
-                       st4 = emitLines 2 [tnm ++ " _acc = " ++ ident ++ ";", "#pragma unroll 4", "for (long " ++ iv ++ " = long(simd_lane); " ++ iv ++ " < " ++ extS ++ "; " ++ iv ++ " += 32l) {"] (bindVar ivId iv st3)
-                   st5 <- emitReduceStepFn wm.bodyR.rgnId 3 "_acc" ac st4
-                   let st6 = emitLines 2 ["} " ++ tnm ++ " " ++ rv ++ " = " ++ simdFn ++ "(_acc);", "if (simd_lane == 0u) { " ++ rv ++ " = " ++ mslCombine ac initS rv ++ ";"] (bindVar wm.redNd.nodeId rv st5)
-                   st7 <- emitStmtsSpanM fg ig wm.workR.rgnId postS 3 emitStmtFn st6
-                   Right (emitLines 0 ["    }", "  }", "}"] st7)
-                 _ => do
-                   st2 <- emitStmtsSpanM fg ig fg.root preS 1 emitStmtFn st1
-                   let extS = maybe "0l" (nameOf st2) (listNth 0 wm.redNd.src); initS = maybe ident (nameOf st2) (listNth 1 wm.redNd.src)
-                       st3 = emitLine 1 (tnm ++ " _acc = " ++ ident ++ "; for (long " ++ iv ++ " = long(gid); " ++ iv ++ " < " ++ extS ++ "; " ++ iv ++ " += long(grid_size)) {") (bindVar ivId iv st2)
-                   st4 <- emitReduceStepFn wm.bodyR.rgnId 2 "_acc" ac st3
-                   let st5 = emitLine 1 "}" st4
-                       st6 = emitGlobalCombine ac tnm ident rv (globalCombinePlanFor ac wm.redNd.ty spec.blockX) st5
-                       st7 = emitLine 1 ("if (lid == 0u) { if (tgid == 0u) { " ++ rv ++ " = " ++ mslCombine ac initS rv ++ "; }") (bindVar wm.redNd.nodeId rv st6)
-                   st8 <- emitStmtsSpanM fg ig fg.root postS 2 emitStmtFn st7
-                   let st9 = case findNodeM ig wm.workR.term of
-                               Just term => if term.op == OpReturn && ig.hasImplicitOut then case term.src of (retV :: _) => emitLine 2 ("out_result[tgid] = " ++ nameOf st8 retV ++ ";") st8; [] => st8 else st8
-                               Nothing => st8
-                   Right (emitLines 0 ["  }", "}"] st9)
+export
+emitMetalGroup : GpuKernelSpec -> IndexedGraph -> GroupReduction ->
+                 (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
+                 MetalState -> Either String MetalState
+emitMetalGroup spec ig (Normalize nm) _ = emitOnlineNormKernel spec ig nm
+emitMetalGroup spec ig (OnlineVocab vm) stmt = emitOnlineVocabKernel spec ig vm stmt
+emitMetalGroup spec ig (MergeVocab mm) _ = emitOnlineVocabMergeKernel spec ig mm
+
+export
+emitMetalWarp : GpuKernelSpec -> IndexedGraph -> WarpReduceMatch ->
+                Either (Maybe UOpId) (UOpId, UOpId) ->
+                (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
+                (RegionId -> Nat -> String -> AcOp -> MetalState -> Either String MetalState) ->
+                MetalState -> Either String MetalState
+emitMetalWarp spec ig wm dest stmt step st0 = do
+  let fg = spec.body
+      tnm = (mslTyInfo wm.ty).name
+      ident = mslIdentity wm.ac wm.ty
+      iv = "v" ++ show wm.ivId
+      rv = "v" ++ show wm.redId
+      st1 = bindRootParams spec ig (emitSignature spec ig True st0)
+  (ind, lane, stride, st2) <- case dest of
+    Left _ => Right (1, "lid", "long(tg_size)", st1)
+    Right (rp, rows) => do
+      root <- emitStmtsSpanM fg ig fg.root [] 1 stmt st1
+      let row = "v" ++ show rp
+          header = "const long " ++ row ++ " = long(tgid) * long(tg_size >> 5u) + long(simd_id); if ("
+                   ++ row ++ " < " ++ nameOf root rows ++ ") {"
+      Right (2, "simd_lane", "32l", emitLine 1 header (bindVar rp row root))
+  st3 <- emitStmtsSpanM fg ig wm.workR.rgnId wm.preS ind stmt st2
+  let ext = nameOf st3 wm.extId
+      seed = nameOf st3 wm.iniId
+      start = tnm ++ " _acc = " ++ ident ++ "; for (long " ++ iv ++ " = long(" ++ lane
+              ++ "); " ++ iv ++ " < " ++ ext ++ "; " ++ iv ++ " += " ++ stride ++ ") {"
+  st4 <- step wm.bodyR.rgnId (S ind) "_acc" wm.ac (emitLine ind start (bindVar wm.ivId iv st3))
+  let st5 = emitLine ind "}" st4
+      st6 = case dest of
+        Left _ => emitGlobalCombine wm.ac tnm ident rv (globalCombinePlanFor wm.ac wm.ty spec.blockX) st5
+        Right _ => emitLine ind (tnm ++ " " ++ rv ++ " = " ++ mslSimdFn wm.ac ++ "(_acc);") st5
+      -- Empty reductions must preserve the seed, including the sign of zero.
+      finish = "if (" ++ lane ++ " == 0u) { " ++ rv ++ " = " ++ ext ++ " > 0l ? "
+               ++ mslCombine wm.ac seed rv ++ " : " ++ seed ++ ";"
+  st7 <- emitStmtsSpanM fg ig wm.workR.rgnId wm.postS (S ind) stmt
+                            (emitLine ind finish (bindVar wm.redId rv st6))
+  Right $ case dest of
+    Left out =>
+      let st8 = maybe st7 (\v => emitLine 2 ("out_result[0] = " ++ nameOf st7 v ++ ";") st7) out
+      in emitLines 0 ["  }", "}"] st8
+    Right _ => emitLines 0 ["    }", "  }", "}"] st7
