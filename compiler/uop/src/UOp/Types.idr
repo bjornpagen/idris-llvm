@@ -12,7 +12,6 @@ module UOp.Types
 import Data.List
 import Data.Maybe
 import Data.SortedMap
-import Decidable.Equality
 import UOp.Bits
 
 %default total
@@ -237,12 +236,32 @@ tyTag TF8E5M2      = 25
 tyTag (TPacked4 _) = 26
 tyTag (TVec _ _)   = 27
 
+-- A type identifier can be large. Compare the natural numbers once and
+-- keep the induction connecting that comparison to equality erased.
+public export
+0 equalNatSound : (m, n : Nat) -> (m == n) = True -> m = n
+equalNatSound Z     Z     _ = Refl
+equalNatSound Z     (S _) eq = absurd eq
+equalNatSound (S _) Z     eq = absurd eq
+equalNatSound (S m) (S n) eq = cong S (equalNatSound m n eq)
+
+public export
+0 equalNatSelf : (n : Nat) -> (n == n) = True
+equalNatSelf Z = Refl
+equalNatSelf (S n) = equalNatSelf n
+
+public export
+decNat : (m, n : Nat) -> Dec (m = n)
+decNat m n with (m == n) proof eq
+  _ | True  = Yes (irrelevantEq (equalNatSound m n eq))
+  _ | False = No (\Refl => void (absurd (trans (sym eq) (equalNatSelf m))))
+
 public export
 decEqTy : (a, b : Ty) -> Dec (a = b)
 public export
 decEqTyList : (xs, ys : List Ty) -> Dec (xs = ys)
 
-decEqTy a b with (decEq (tyTag a) (tyTag b))
+decEqTy a b with (decNat (tyTag a) (tyTag b))
   decEqTy a b | No neq = No (\eq => neq (cong tyTag eq))
   decEqTy TUnit TUnit | Yes _ = Yes Refl
   decEqTy TBool TBool | Yes _ = Yes Refl
@@ -258,7 +277,7 @@ decEqTy a b with (decEq (tyTag a) (tyTag b))
   decEqTy TBuilder TBuilder | Yes _ = Yes Refl
   decEqTy THandle THandle | Yes _ = Yes Refl
   decEqTy (TSum a) (TSum b) | Yes _ =
-    case decEq a b of
+    case decNat a b of
       Yes Refl => Yes Refl
       No neq   => No (\case Refl => neq Refl)
   decEqTy (TProd xs) (TProd ys) | Yes _ =
@@ -266,12 +285,12 @@ decEqTy a b with (decEq (tyTag a) (tyTag b))
       Yes Refl => Yes Refl
       No neq   => No (\case Refl => neq Refl)
   decEqTy (TArray r1 a) (TArray r2 b) | Yes _ =
-    case (decEq r1 r2, decEqTy a b) of
+    case (decNat r1 r2, decEqTy a b) of
       (Yes Refl, Yes Refl) => Yes Refl
       (No neq, _) => No (\case Refl => neq Refl)
       (_, No neq) => No (\case Refl => neq Refl)
   decEqTy (TLArray r1 a) (TLArray r2 b) | Yes _ =
-    case (decEq r1 r2, decEqTy a b) of
+    case (decNat r1 r2, decEqTy a b) of
       (Yes Refl, Yes Refl) => Yes Refl
       (No neq, _) => No (\case Refl => neq Refl)
       (_, No neq) => No (\case Refl => neq Refl)
@@ -285,7 +304,7 @@ decEqTy a b with (decEq (tyTag a) (tyTag b))
       Yes Refl => Yes Refl
       No neq   => No (\case Refl => neq Refl)
   decEqTy (TClosure a) (TClosure b) | Yes _ =
-    case decEq a b of
+    case decNat a b of
       Yes Refl => Yes Refl
       No neq   => No (\case Refl => neq Refl)
   decEqTy (TMemo a) (TMemo b) | Yes _ =
@@ -298,7 +317,7 @@ decEqTy a b with (decEq (tyTag a) (tyTag b))
       No neq   => No (\case Refl => neq Refl)
   decEqTy TReuseTok TReuseTok | Yes _ = Yes Refl
   decEqTy (TForeign a) (TForeign b) | Yes _ =
-    case decEq a b of
+    case decNat a b of
       Yes Refl => Yes Refl
       No neq   => No (\case Refl => neq Refl)
   decEqTy TF32 TF32 | Yes _ = Yes Refl
@@ -311,7 +330,7 @@ decEqTy a b with (decEq (tyTag a) (tyTag b))
       Yes Refl => Yes Refl
       No neq   => No (\case Refl => neq Refl)
   decEqTy (TVec n1 a) (TVec n2 b) | Yes _ =
-    case (decEq n1 n2, decEqTy a b) of
+    case (decNat n1 n2, decEqTy a b) of
       (Yes Refl, Yes Refl) => Yes Refl
       (No neq, _) => No (\case Refl => neq Refl)
       (_, No neq) => No (\case Refl => neq Refl)
