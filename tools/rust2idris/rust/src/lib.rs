@@ -6,7 +6,7 @@
 //! `idris-llvm` (`rlib` leaf + single top-level `staticlib`).
 
 use r2i_contract::{
-    GenericArgSpec, HandleAccess, HandleFamily, NATIVE_BUFFER_HEADER_BYTES, ParamContract, Refusal,
+    GenericArgSpec, HandleFamily, NATIVE_BUFFER_HEADER_BYTES, ParamContract, Refusal,
     ReturnContract, ScalarTy, SealedContract, VerifiedOperation,
 };
 use std::fmt::Write as _;
@@ -97,11 +97,6 @@ fn call_expr(op: &VerifiedOperation) -> String {
         return format!("<{st} as {tr}>::{meth}{suffix}");
     }
     format!("{}{suffix}", op.public_path)
-}
-
-fn handle_type_tag(def_path_hash: &str) -> u64 {
-    let digest = r2i_contract::sha256_str(def_path_hash);
-    u64::from_str_radix(&digest[..16], 16).unwrap_or(0x5232_4948_414e_444c)
 }
 
 fn contract_prefix_u64(contract: &SealedContract) -> u64 {
@@ -214,75 +209,29 @@ fn emit_common_core(contract: &SealedContract, no_std: bool) -> String {
     if needs_res && !no_std {
         s.push_str(
             r#"#[repr(C)]
-pub(crate) struct R2iHandleHeader {
-    pub(crate) data: *mut core::ffi::c_void,
-    pub(crate) drop_fn: unsafe fn(*mut core::ffi::c_void),
-    pub(crate) type_tag: u64,
-}
+struct Handle(Box<dyn std::any::Any>);
 
-unsafe fn drop_typed<T>(raw: *mut core::ffi::c_void) {
-    if !raw.is_null() {
-        unsafe { drop(Box::from_raw(raw as *mut T)); }
-    }
+#[allow(dead_code)]
+fn wrap_handle<T: 'static>(val: T) -> *mut core::ffi::c_void {
+    Box::into_raw(Box::new(Handle(Box::new(val)))).cast()
 }
 
 #[allow(dead_code)]
-pub(crate) fn wrap_handle<T>(val: T, type_tag: u64) -> *mut core::ffi::c_void {
-    let inner = Box::into_raw(Box::new(val)) as *mut core::ffi::c_void;
-    let hdr = Box::new(R2iHandleHeader {
-        data: inner,
-        drop_fn: drop_typed::<T>,
-        type_tag,
-    });
-    Box::into_raw(hdr) as *mut core::ffi::c_void
-}
-
-#[allow(dead_code)]
-pub(crate) unsafe fn with_handle_ref<T, R>(
+unsafe fn with_handle_ref<T: 'static, R>(
     raw: *const core::ffi::c_void,
-    expected_tag: u64,
     f: impl FnOnce(&T) -> R,
-) -> Option<R> {
-    if raw.is_null() {
-        return None;
-    }
-    let hdr = unsafe { &*(raw as *const R2iHandleHeader) };
-    if hdr.type_tag != expected_tag || hdr.data.is_null() {
-        return None;
-    }
-    let inner = unsafe { &*(hdr.data as *const T) };
-    Some(f(inner))
+) -> R {
+    // The caller supplies one live handle. Only Rust can recover its type.
+    let owner = unsafe { raw.cast::<Handle>().as_ref() }.expect("missing handle");
+    f(owner.0.downcast_ref::<T>().expect("wrong handle type"))
 }
 
 #[allow(dead_code)]
-pub(crate) unsafe fn take_handle_owned<T>(
-    raw: *mut core::ffi::c_void,
-    expected_tag: u64,
-) -> Option<T> {
-    if raw.is_null() {
-        return None;
-    }
-    let hdr = unsafe { Box::from_raw(raw as *mut R2iHandleHeader) };
-    if hdr.type_tag != expected_tag || hdr.data.is_null() {
-        // Put back to avoid double-free on tag mismatch, caller receives None.
-        let _ = Box::into_raw(hdr);
-        return None;
-    }
-    let val = unsafe { *Box::from_raw(hdr.data as *mut T) };
-    Some(val)
-}
-
-#[allow(dead_code)]
-pub(crate) unsafe fn drop_handle(raw: *mut core::ffi::c_void, expected_tag: u64) -> i64 {
+pub(crate) unsafe fn drop_handle(raw: *mut core::ffi::c_void) -> i64 {
     if raw.is_null() {
         return -2;
     }
-    let hdr = unsafe { Box::from_raw(raw as *mut R2iHandleHeader) };
-    if hdr.type_tag != expected_tag {
-        let _ = Box::into_raw(hdr);
-        return -2;
-    }
-    unsafe { (hdr.drop_fn)(hdr.data) };
+    unsafe { drop(Box::from_raw(raw.cast::<Handle>())); }
     0
 }
 
@@ -361,7 +310,7 @@ impl R2iOwnedResult {
 fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
     let mut sig_params = Vec::new();
     let mut call_args = Vec::new();
-    let mut handle_wrappers: Vec<(usize, String, String, HandleAccess)> = Vec::new();
+    let mut receiver = None;
 
     for p in &op.params {
         let pname = format!("p{}", p.index());
@@ -382,20 +331,10 @@ fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
                 sig_params.push(format!("{pname}: &[u8]"));
                 call_args.push(format!("&mut {pname}_copy"));
             }
-            ParamContract::OpaqueHandle {
-                index,
-                def_path_hash,
-                access,
-                ..
-            } => {
-                let raw_ty = match access {
-                    HandleAccess::BorrowShared => "*const core::ffi::c_void",
-                    HandleAccess::ConsumeOwned => "*mut core::ffi::c_void",
-                };
-                sig_params.push(format!("{pname}: {raw_ty}"));
-                let h_var = format!("h_{index}");
-                call_args.push(h_var.clone());
-                handle_wrappers.push((*index, h_var, def_path_hash.clone(), *access));
+            ParamContract::OpaqueHandle { index, .. } => {
+                sig_params.push(format!("{pname}: *const core::ffi::c_void"));
+                call_args.push("receiver".to_owned());
+                receiver = Some(*index);
             }
         }
     }
@@ -425,36 +364,14 @@ fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
 
     let body_expr = emit_return_decode(&op.returns, &call_invocation);
 
-    if handle_wrappers.is_empty() {
-        let _ = writeln!(out, "    {body_expr}");
-    } else if handle_wrappers.len() == 1 {
-        let (idx, h_var, dph, access) = &handle_wrappers[0];
-        let tag = handle_type_tag(dph);
-        let fallback = fallback_on_bad_handle(&op.returns);
-        match access {
-            HandleAccess::BorrowShared => {
-                let _ = writeln!(
-                    out,
-                    "    match unsafe {{ with_handle_ref(p{idx}, {tag:#x}u64, |{h_var}| {body_expr}) }} {{"
-                );
-                let _ = writeln!(out, "        Some(v) => v,");
-                let _ = writeln!(out, "        None => {fallback},");
-                let _ = writeln!(out, "    }}");
-            }
-            HandleAccess::ConsumeOwned => {
-                let _ = writeln!(
-                    out,
-                    "    match unsafe {{ take_handle_owned(p{idx}, {tag:#x}u64) }} {{"
-                );
-                let _ = writeln!(out, "        Some({h_var}) => {body_expr},");
-                let _ = writeln!(out, "        None => {fallback},");
-                let _ = writeln!(out, "    }}");
-            }
-        }
+    if let Some(index) = receiver {
+        let _ = writeln!(
+            out,
+            "    unsafe {{ with_handle_ref(p{index}, |receiver| {body_expr}) }}"
+        );
     } else {
         let _ = writeln!(out, "    {body_expr}");
     }
-
     out.push_str("}\n\n");
 }
 
@@ -512,28 +429,6 @@ fn core_return_rust_ty(ret: &ReturnContract) -> &'static str {
         | ReturnContract::ResultScalar { .. }
         | ReturnContract::OpaqueHandle { .. }
         | ReturnContract::ResultOpaqueHandle { .. } => "*mut R2iOwnedResult",
-    }
-}
-
-fn fallback_on_bad_handle(ret: &ReturnContract) -> &'static str {
-    match ret {
-        ReturnContract::Unit => "()",
-        ReturnContract::Scalar(ScalarTy::Bool) => "0u8",
-        ReturnContract::Scalar(ScalarTy::U8) => "0u8",
-        ReturnContract::Scalar(ScalarTy::U16) => "0u16",
-        ReturnContract::Scalar(ScalarTy::U32) => "0u32",
-        ReturnContract::Scalar(ScalarTy::U64) => "0u64",
-        ReturnContract::Scalar(ScalarTy::I8) => "0i8",
-        ReturnContract::Scalar(ScalarTy::I16) => "0i16",
-        ReturnContract::Scalar(ScalarTy::I32) => "0i32",
-        ReturnContract::Scalar(ScalarTy::I64)
-        | ReturnContract::Scalar(ScalarTy::Usize)
-        | ReturnContract::Scalar(ScalarTy::Isize) => "-2i64",
-        ReturnContract::Scalar(ScalarTy::F32) | ReturnContract::Scalar(ScalarTy::F64) => "0.0f64",
-        ReturnContract::OptionScalar(_)
-        | ReturnContract::OptionIndex { .. }
-        | ReturnContract::OptionPrefix { .. } => "-2i64",
-        _ => "R2iOwnedResult::contract_err()",
     }
 }
 
@@ -603,14 +498,12 @@ fn emit_return_decode(ret: &ReturnContract, call: &str) -> String {
                 "match {call} {{ Ok(v) => R2iOwnedResult::ok_scalar({conv}), Err(e) => R2iOwnedResult::err_msg(format!(\"{{e}}\")) }}"
             )
         }
-        ReturnContract::OpaqueHandle { def_path_hash, .. } => {
-            let tag = handle_type_tag(def_path_hash);
-            format!("R2iOwnedResult::ok_handle(wrap_handle({call}, {tag:#x}u64))")
+        ReturnContract::OpaqueHandle { .. } => {
+            format!("R2iOwnedResult::ok_handle(wrap_handle({call}))")
         }
-        ReturnContract::ResultOpaqueHandle { def_path_hash, .. } => {
-            let tag = handle_type_tag(def_path_hash);
+        ReturnContract::ResultOpaqueHandle { .. } => {
             format!(
-                "match {call} {{ Ok(h) => R2iOwnedResult::ok_handle(wrap_handle(h, {tag:#x}u64)), Err(e) => R2iOwnedResult::err_msg(format!(\"{{e}}\")) }}"
+                "match {call} {{ Ok(h) => R2iOwnedResult::ok_handle(wrap_handle(h)), Err(e) => R2iOwnedResult::err_msg(format!(\"{{e}}\")) }}"
             )
         }
     }
@@ -718,10 +611,9 @@ pub unsafe extern "C" fn r2i_res_free(res: *mut core::ffi::c_void) {
 }
 
 fn emit_handle_drop(out: &mut String, h: &HandleFamily) {
-    let tag = handle_type_tag(&h.def_path_hash);
     let _ = writeln!(
         out,
-        "#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn {}(ptr: *mut core::ffi::c_void) -> i64 {{\n    unsafe {{ r2i_core::drop_handle(ptr, {tag:#x}u64) }}\n}}\n",
+        "#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn {}(ptr: *mut core::ffi::c_void) -> i64 {{\n    unsafe {{ r2i_core::drop_handle(ptr) }}\n}}\n",
         h.drop_symbol
     );
 }
@@ -801,9 +693,15 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
                 // Native callers pass an object, Chez passes its payload and
                 // may supply a null address for an empty bytevector.
                 let (null, payload) = if is_native {
-                    (format!("p{i}_ptr.is_null()"), format!("p{i}_ptr.add(R2I_BUFFER_HEADER_BYTES)"))
+                    (
+                        format!("p{i}_ptr.is_null()"),
+                        format!("p{i}_ptr.add(R2I_BUFFER_HEADER_BYTES)"),
+                    )
                 } else {
-                    (format!("(p{i}_len != 0 && p{i}_ptr.is_null())"), format!("p{i}_ptr"))
+                    (
+                        format!("(p{i}_len != 0 && p{i}_ptr.is_null())"),
+                        format!("p{i}_ptr"),
+                    )
                 };
                 conversions.push(format!(
                     "    if p{i}_len < 0 || p{i}_len > isize::MAX as i64 || {null} {{ return {err_ret}; }}"
@@ -818,13 +716,9 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
                 }
                 core_args.push(format!("v{i}"));
             }
-            ParamContract::OpaqueHandle { access, .. } => {
+            ParamContract::OpaqueHandle { .. } => {
                 needs_unsafe = true;
-                let ptr_ty = match access {
-                    HandleAccess::BorrowShared => "*const core::ffi::c_void",
-                    HandleAccess::ConsumeOwned => "*mut core::ffi::c_void",
-                };
-                ffi_params.push(format!("h{i}: {ptr_ty}"));
+                ffi_params.push(format!("h{i}: *const core::ffi::c_void"));
                 core_args.push(format!("h{i}"));
             }
         }

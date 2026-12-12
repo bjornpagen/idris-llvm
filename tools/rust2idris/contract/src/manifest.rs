@@ -93,7 +93,7 @@ pub struct ImportSpec {
     pub args: Vec<GenericArgSpec>,
     pub self_type: Option<String>,
     pub result: ResultAnnotation,
-    /// Optional opaque handle name when this import borrows or consumes an existing handle receiver.
+    /// Opaque family for a method borrowing one registered receiver.
     pub handle: Option<String>,
 }
 

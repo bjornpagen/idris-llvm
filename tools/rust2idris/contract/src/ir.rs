@@ -150,12 +150,6 @@ pub enum NativeResult {
     Scalar(AbiScalar),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum HandleAccess {
-    BorrowShared,
-    ConsumeOwned,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorShape {
     Utf8Text,
@@ -187,8 +181,7 @@ pub enum ParamContract {
         index: usize,
         label: String,
         handle_name: String,
-        def_path_hash: String,
-        access: HandleAccess,
+        type_id: String,
     },
 }
 
@@ -252,16 +245,10 @@ pub enum ReturnContract {
     /// Infallible opaque Rust-owned resource constructor.
     OpaqueHandle {
         handle_name: String,
-        def_path_hash: String,
-        is_send: bool,
-        needs_drop: bool,
     },
     /// Fallible opaque Rust-owned resource constructor (`Result<H, E>`).
     ResultOpaqueHandle {
         handle_name: String,
-        def_path_hash: String,
-        is_send: bool,
-        needs_drop: bool,
         error_shape: ErrorShape,
     },
 }
@@ -382,7 +369,8 @@ pub struct VerifiedOperation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandleFamily {
     pub name: String,
-    pub def_path_hash: String,
+    pub type_id: String,
+    pub is_sync: bool,
     pub drop_symbol: String,
     pub is_send: bool,
     pub needs_drop: bool,
@@ -533,6 +521,45 @@ impl SealedContract {
             operations.push(op);
         }
 
+        // Constructors and their methods may appear in either order.
+        for op in &operations {
+            let mut has_receiver = false;
+            for p in &op.params {
+                if let ParamContract::OpaqueHandle {
+                    handle_name,
+                    type_id,
+                    ..
+                } = p
+                {
+                    if has_receiver
+                        || matches!(
+                            op.returns,
+                            ReturnContract::OpaqueHandle { .. }
+                                | ReturnContract::ResultOpaqueHandle { .. }
+                        )
+                    {
+                        return Err(Refusal::new(
+                            "an operation cannot combine multiple resource owners",
+                            &op.as_name,
+                            RefusalReason::UnsupportedParamType,
+                            "borrow one owner per method and construct it separately",
+                        ));
+                    }
+                    if !handles_by_name
+                        .get(handle_name)
+                        .is_some_and(|h| h.type_id == *type_id)
+                    {
+                        return Err(Refusal::new(
+                            format!("no matching constructor for {handle_name}"),
+                            &op.as_name,
+                            RefusalReason::UnsupportedParamType,
+                            "register a constructor for this exact Rust type including generic arguments",
+                        ));
+                    }
+                    has_receiver = true;
+                }
+            }
+        }
         let handles: Vec<HandleFamily> = handles_by_name.into_values().collect();
         let mut contract = Self {
             schema_version: CONTRACT_SCHEMA_VERSION,
@@ -714,9 +741,7 @@ fn verify_operation(
                 }
             }
             ExtractedTy::OpaqueAdt {
-                def_path_hash,
-                by_ref,
-                ..
+                type_id, by_ref, ..
             } => {
                 let Some(handle_name) = spec.handle.as_ref() else {
                     return Err(Refusal::new(
@@ -730,28 +755,19 @@ fn verify_operation(
                         "declare `handle = \"<HandleName>\"` on this import and register its constructor with `result = \"handle:<HandleName>\"`",
                     ));
                 };
-                let access = match by_ref {
-                    Some(RefKind::Shared) => HandleAccess::BorrowShared,
-                    None => HandleAccess::ConsumeOwned,
-                    Some(RefKind::Mutable) => {
-                        return Err(Refusal::new(
-                            format!(
-                                "`{}` parameter #{} (`{label}`) takes `&mut` on handle `{handle_name}` without an exclusivity proof",
-                                spec.path,
-                                p.index + 1
-                            ),
-                            ploc,
-                            RefusalReason::UnprovenMutableExclusivity,
-                            "use a shared-borrow method (`&Self`) or a consuming state-transition method (`self -> Self`)",
-                        ));
-                    }
-                };
+                if *by_ref != Some(RefKind::Shared) {
+                    return Err(Refusal::new(
+                        "a scoped resource method must borrow its receiver by shared reference",
+                        ploc,
+                        RefusalReason::UnprovenMutableExclusivity,
+                        "accept &Self and use the generated finish operation to release the owner",
+                    ));
+                }
                 ParamContract::OpaqueHandle {
                     index: p.index,
                     label,
                     handle_name: handle_name.clone(),
-                    def_path_hash: def_path_hash.clone(),
-                    access,
+                    type_id: type_id.clone(),
                 }
             }
             ExtractedTy::Callback { description } => {
@@ -955,64 +971,61 @@ fn classify_return(
                 BorrowOrigin::None,
             ))
         }
-        ResultAnnotation::Handle { name } => match &ex.return_ty {
-            ExtractedTy::OpaqueAdt {
-                def_path_hash,
+        ResultAnnotation::Handle { name } => {
+            let (owner, error) = match &ex.return_ty {
+                ExtractedTy::Result { ok, err } => (ok.as_ref(), Some(classify_error_shape(err))),
+                ty => (ty, None),
+            };
+            let ExtractedTy::OpaqueAdt {
+                type_id,
                 by_ref: None,
                 is_send,
+                is_sync,
                 needs_drop,
                 ..
-            } => {
-                register_handle(handles, name, def_path_hash, *is_send, *needs_drop, loc)?;
-                Ok((
-                    ReturnContract::OpaqueHandle {
-                        handle_name: name.clone(),
-                        def_path_hash: def_path_hash.clone(),
-                        is_send: *is_send,
-                        needs_drop: *needs_drop,
-                    },
-                    BorrowOrigin::None,
-                ))
-            }
-            ExtractedTy::Result { ok, err } => match ok.as_ref() {
-                ExtractedTy::OpaqueAdt {
-                    def_path_hash,
-                    by_ref: None,
-                    is_send,
-                    needs_drop,
-                    ..
-                } => {
-                    let error_shape = classify_error_shape(err);
-                    register_handle(handles, name, def_path_hash, *is_send, *needs_drop, loc)?;
-                    Ok((
-                        ReturnContract::ResultOpaqueHandle {
-                            handle_name: name.clone(),
-                            def_path_hash: def_path_hash.clone(),
-                            is_send: *is_send,
-                            needs_drop: *needs_drop,
-                            error_shape,
-                        },
-                        BorrowOrigin::None,
-                    ))
-                }
-                other => Err(Refusal::new(
-                    format!(
-                        "`handle:{name}` expects an owned Rust struct or `Result<T, E>`, got `Result<{other:?}, _>`"
-                    ),
-                    format!("{loc}, result"),
+            } = owner
+            else {
+                return Err(Refusal::new(
+                    format!("handle {name} requires an owned Rust type, got {owner:?}"),
+                    loc,
                     RefusalReason::UnsupportedReturnType,
-                    "return an owned Rust struct from the handle constructor",
-                )),
-            },
-            other => Err(Refusal::new(
-                format!(
-                    "`handle:{name}` expects an owned Rust struct or `Result<T, E>`, got `{other:?}`"
+                    "construct an owned resource or a Result containing one",
+                ));
+            };
+            let drop_hash = sha256_str(&format!("drop|{name}|{type_id}"));
+            let family = HandleFamily {
+                name: name.clone(),
+                type_id: type_id.clone(),
+                drop_symbol: format!(
+                    "r2i_drop_{}_{}",
+                    &drop_hash[..12],
+                    name.to_ascii_lowercase()
                 ),
-                format!("{loc}, result"),
-                RefusalReason::UnsupportedReturnType,
-                "return an owned Rust struct (not a reference or primitive) for `result = \"handle:<Name>\"`",
-            )),
-        },
+                is_send: *is_send,
+                is_sync: *is_sync,
+                needs_drop: *needs_drop,
+            };
+            if handles
+                .insert(name.clone(), family.clone())
+                .is_some_and(|prev| prev != family)
+            {
+                return Err(Refusal::new(
+                    format!("handle {name} has incompatible Rust types"),
+                    loc,
+                    RefusalReason::InvalidResultAnnotation,
+                    "assign a distinct name to each concrete Rust type",
+                ));
+            }
+            let handle_name = name.clone();
+            let ret = match error {
+                Some(error_shape) => ReturnContract::ResultOpaqueHandle {
+                    handle_name,
+                    error_shape,
+                },
+                None => ReturnContract::OpaqueHandle { handle_name },
+            };
+            Ok((ret, BorrowOrigin::None))
+        }
         ResultAnnotation::Ordinary => match &ex.return_ty {
             ExtractedTy::Unit => Ok((ReturnContract::Unit, BorrowOrigin::None)),
             ExtractedTy::Scalar(s) => Ok((ReturnContract::Scalar(*s), BorrowOrigin::None)),
@@ -1118,42 +1131,4 @@ fn classify_error_shape(err: &ExtractedTy) -> ErrorShape {
         ExtractedTy::OwnedString => ErrorShape::Utf8Text,
         _ => ErrorShape::OpaqueDisplay,
     }
-}
-
-fn register_handle(
-    handles: &mut BTreeMap<String, HandleFamily>,
-    name: &str,
-    def_path_hash: &str,
-    is_send: bool,
-    needs_drop: bool,
-    loc: &str,
-) -> Result<(), Refusal> {
-    let drop_hash = sha256_str(&format!("drop|{name}|{def_path_hash}"));
-    let drop_symbol = format!(
-        "r2i_drop_{}_{}",
-        &drop_hash[..12],
-        name.to_ascii_lowercase()
-    );
-    if let Some(existing) = handles.get(name) {
-        if existing.def_path_hash != def_path_hash {
-            return Err(Refusal::new(
-                format!("handle `{name}` bound to two incompatible Rust types"),
-                loc,
-                RefusalReason::InvalidResultAnnotation,
-                "assign distinct Idris handle names to distinct Rust opaque types",
-            ));
-        }
-        return Ok(());
-    }
-    handles.insert(
-        name.to_owned(),
-        HandleFamily {
-            name: name.to_owned(),
-            def_path_hash: def_path_hash.to_owned(),
-            drop_symbol,
-            is_send,
-            needs_drop,
-        },
-    );
-    Ok(())
 }

@@ -93,7 +93,7 @@ pub enum ExtractedTy {
     OpaqueAdt {
         crate_name: String,
         diagnostic_path: String,
-        def_path_hash: String,
+        type_id: String,
         by_ref: Option<RefKind>,
         is_send: bool,
         is_sync: bool,

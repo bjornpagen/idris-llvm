@@ -13,7 +13,7 @@ pub mod ir;
 pub mod manifest;
 pub mod refusal;
 
-pub const CONTRACT_SCHEMA_VERSION: u32 = 2;
+pub const CONTRACT_SCHEMA_VERSION: u32 = 3;
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const PINNED_RUSTC_CHANNEL: &str = "nightly-2026-10-09";
 pub const PINNED_RUSTC_COMMIT: &str = "a30aa9064df6a504b6a323c6884a2f4cfbfff666";
@@ -25,9 +25,9 @@ pub use extract_wire::{
 };
 pub use ir::{
     AbiScalar, AbiSummary, ArgAbi, BorrowOrigin, ContractReceipt, EffectProfile, ErrorShape,
-    FrameObservation, HandleAccess, HandleFamily, HostKind, MemAccess, NativeDescriptor,
-    NativeOperand, NativeResult, ParamContract, ReturnContract, ScalarTy, SealedContract,
-    TargetProfile, VerifiedOperation, sha256_bytes, sha256_str,
+    FrameObservation, HandleFamily, HostKind, MemAccess, NativeDescriptor, NativeOperand,
+    NativeResult, ParamContract, ReturnContract, ScalarTy, SealedContract, TargetProfile,
+    VerifiedOperation, sha256_bytes, sha256_str,
 };
 pub use manifest::{GenericArgSpec, ImportSpec, Manifest, ResultAnnotation};
 pub use refusal::{Refusal, RefusalReason};

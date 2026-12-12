@@ -11,7 +11,7 @@
 //!   linear continuations for Rust-owned opaque handles.
 
 use r2i_contract::{
-    HandleAccess, HandleFamily, ParamContract, Refusal, ReturnContract, ScalarTy, SealedContract,
+    HandleFamily, ParamContract, Refusal, ReturnContract, ScalarTy, SealedContract,
     VerifiedOperation,
 };
 use std::fmt::Write as _;
@@ -424,36 +424,12 @@ fn capitalize(s: &str) -> String {
 }
 
 fn emit_public_op(out: &mut String, op: &VerifiedOperation) {
-    // Check if this operation borrows a handle via linear continuation.
-    let borrowed_handle = op.params.iter().find_map(|p| match p {
-        ParamContract::OpaqueHandle {
-            index,
-            handle_name,
-            access: HandleAccess::BorrowShared,
-            ..
-        } => Some((*index, handle_name.clone())),
+    let mut borrowed_handle = None;
+    let constructor = match &op.returns {
+        ReturnContract::OpaqueHandle { handle_name } => Some((handle_name, false)),
+        ReturnContract::ResultOpaqueHandle { handle_name, .. } => Some((handle_name, true)),
         _ => None,
-    });
-
-    if let Some((h_idx, h_name)) = borrowed_handle {
-        emit_handle_borrow_method(out, op, h_idx, &h_name);
-        return;
-    }
-
-    // Handle constructors use rank-2 linear continuation `with<AsName>`.
-    match &op.returns {
-        ReturnContract::OpaqueHandle { handle_name, .. } => {
-            emit_handle_constructor(out, op, handle_name, false);
-            return;
-        }
-        ReturnContract::ResultOpaqueHandle { handle_name, .. } => {
-            emit_handle_constructor(out, op, handle_name, true);
-            return;
-        }
-        _ => {}
-    }
-
-    // Standard value / slice / owned-buffer / error operations.
+    };
     let mut implicits = Vec::new();
     let mut sig_args = Vec::new();
     let mut pat_args = Vec::new();
@@ -502,11 +478,56 @@ fn emit_public_op(out: &mut String, op: &VerifiedOperation) {
                 raw_call_args.push(format!("sbuf{i}"));
                 raw_call_args.push(format!("slen{i}"));
             }
-            ParamContract::OpaqueHandle { .. } => {}
+            ParamContract::OpaqueHandle { handle_name, .. } => {
+                borrowed_handle = Some(handle_name);
+                sig_args.push(format!("(1 h : {handle_name} r)"));
+                pat_args.push(format!("(Mk{handle_name} hptr)"));
+                raw_call_args.push("hptr".to_owned());
+            }
         }
     }
 
-    let ret_sig = public_return_sig(&op.returns);
+    let wrap_input = matches!(op.returns, ReturnContract::Unit | ReturnContract::Scalar(_))
+        && !matches!(op.returns, ReturnContract::Scalar(ScalarTy::Usize))
+        && op.params.iter().any(|p| {
+            matches!(
+                p,
+                ParamContract::Scalar {
+                    ty: ScalarTy::Usize,
+                    ..
+                } | ParamContract::SharedStr { .. }
+            )
+        });
+    let result_type = || {
+        let value = public_result_type(&op.returns);
+        if wrap_input {
+            format!("(Either BoundaryError {value})")
+        } else {
+            value
+        }
+    };
+    let (name, ret_sig) = if let Some((handle, fallible)) = constructor {
+        // Acquisition can fail before body is called. Its owner argument is
+        // linear, while the factory cannot capture an existing linear value.
+        sig_args.push(format!(
+            "(body : {{0 r : Type}} -> (1 h : {handle} r) -> IO (Closed r a))"
+        ));
+        pat_args.push("body".to_owned());
+        let value = if fallible { "(Either String a)" } else { "a" };
+        (
+            format!("with{}", capitalize(&op.as_name)),
+            format!("IO (Either BoundaryError {value})"),
+        )
+    } else if let Some(handle) = borrowed_handle {
+        let result = result_type();
+        sig_args.push(format!(
+            "(1 next : {result} -> (1 h : {handle} r) -> IO (Closed r a))"
+        ));
+        pat_args.push("next".to_owned());
+        (op.as_name.clone(), "IO (Closed r a)".to_owned())
+    } else {
+        (op.as_name.clone(), format!("IO {}", result_type()))
+    };
     let prefix_implicits = if implicits.is_empty() {
         String::new()
     } else {
@@ -520,8 +541,7 @@ fn emit_public_op(out: &mut String, op: &VerifiedOperation) {
 
     let _ = writeln!(
         out,
-        "export\n{} : {prefix_implicits}{arg_part}{ret_sig}",
-        op.as_name
+        "export\n{name} : {prefix_implicits}{arg_part}{ret_sig}"
     );
 
     let imp_pats: Vec<String> = op
@@ -541,25 +561,30 @@ fn emit_public_op(out: &mut String, op: &VerifiedOperation) {
         format!("Transport.raw_{} {}", op.as_name, raw_call_args.join(" "))
     };
 
-    let _ = writeln!(out, "{} {full_pat} = do", op.as_name);
+    let mut indent = if let Some(handle) = borrowed_handle {
+        let _ = writeln!(
+            out,
+            "{name} {full_pat} = io_bind run (\\ans => next ans (Mk{handle} hptr))\n  where\n    run : IO {}\n    run = do",
+            result_type()
+        );
+        String::from("      ")
+    } else {
+        let _ = writeln!(out, "{name} {full_pat} = do");
+        String::from("  ")
+    };
 
-    // Check `Usize` inputs fit in signed 64-bit transport when returning Either BoundaryError.
-    let returns_boundary = returns_boundary_error(&op.returns);
-    let mut indent = String::from("  ");
-    if returns_boundary {
-        for p in &op.params {
-            if let ParamContract::Scalar {
-                index,
-                ty: ScalarTy::Usize,
-                ..
-            } = p
-            {
-                let _ = writeln!(
-                    out,
-                    "{indent}if a{index} > maxI64Nat then pure (Left LengthOverflow) else do"
-                );
-                indent.push_str("  ");
-            }
+    for p in &op.params {
+        if let ParamContract::Scalar {
+            index,
+            ty: ScalarTy::Usize,
+            ..
+        } = p
+        {
+            let _ = writeln!(
+                out,
+                "{indent}if a{index} > maxI64Nat then pure (Left LengthOverflow) else do"
+            );
+            indent.push_str("  ");
         }
     }
     for line in &prep_lines {
@@ -569,8 +594,19 @@ fn emit_public_op(out: &mut String, op: &VerifiedOperation) {
     }
 
     let mut body_buf = String::new();
-    emit_public_return_body(&mut body_buf, &op.returns, &raw_call);
-    for line in body_buf.lines() {
+    if let Some((handle, fallible)) = constructor {
+        emit_handle_result(&mut body_buf, &raw_call, handle, fallible);
+    } else if wrap_input {
+        let lift = if matches!(op.returns, ReturnContract::Scalar(ScalarTy::Bool)) {
+            "(\\x => Right (x /= 0))"
+        } else {
+            "Right"
+        };
+        let _ = writeln!(body_buf, "  map {lift} ({raw_call})");
+    } else {
+        emit_public_return_body(&mut body_buf, &op.returns, &raw_call);
+    }
+    for line in body_buf.trim_end().lines() {
         let trimmed = line.strip_prefix("  ").unwrap_or(line);
         out.push_str(&indent);
         out.push_str(trimmed);
@@ -579,48 +615,40 @@ fn emit_public_op(out: &mut String, op: &VerifiedOperation) {
     out.push('\n');
 }
 
-fn returns_boundary_error(ret: &ReturnContract) -> bool {
-    !matches!(ret, ReturnContract::Unit)
-        && !matches!(ret, ReturnContract::Scalar(s) if *s != ScalarTy::Usize)
-}
-
-fn public_return_sig(ret: &ReturnContract) -> String {
+fn public_result_type(ret: &ReturnContract) -> String {
     match ret {
-        ReturnContract::Unit => "IO ()".to_owned(),
-        ReturnContract::Scalar(ScalarTy::Usize) => "IO (Either BoundaryError Nat)".to_owned(),
-        ReturnContract::Scalar(s) => format!("IO {}", s.idris_public_type()),
+        ReturnContract::Unit => "()".to_owned(),
+        ReturnContract::Scalar(ScalarTy::Usize) => "(Either BoundaryError Nat)".to_owned(),
+        ReturnContract::Scalar(s) => format!("{}", s.idris_public_type()),
         ReturnContract::OptionScalar(ScalarTy::Usize) => {
-            "IO (Either BoundaryError (Maybe Nat))".to_owned()
+            "(Either BoundaryError (Maybe Nat))".to_owned()
         }
         ReturnContract::OptionScalar(s) => {
-            format!(
-                "IO (Either BoundaryError (Maybe {}))",
-                s.idris_public_type()
-            )
+            format!("(Either BoundaryError (Maybe {}))", s.idris_public_type())
         }
         ReturnContract::OptionIndex { haystack_param } => {
-            format!("IO (Either BoundaryError (Maybe (Fin n{haystack_param})))")
+            format!("(Either BoundaryError (Maybe (Fin n{haystack_param})))")
         }
         ReturnContract::OptionPrefix {
             input_param,
             count_param,
         } => {
             // Note: `a<count_param>` must be bound in the type! Handled via named binder below.
-            format!("IO (Either BoundaryError (Maybe (Window n{input_param} a{count_param})))")
+            format!("(Either BoundaryError (Maybe (Window n{input_param} a{count_param})))")
         }
         ReturnContract::OwnedCopyBytes { .. } | ReturnContract::OwnedBytes => {
-            "IO (Either BoundaryError (m ** SizedBuffer m))".to_owned()
+            "(Either BoundaryError (m ** SizedBuffer m))".to_owned()
         }
-        ReturnContract::OwnedString => "IO (Either BoundaryError String)".to_owned(),
+        ReturnContract::OwnedString => "(Either BoundaryError String)".to_owned(),
         ReturnContract::ResultOwnedBytes { .. } => {
-            "IO (Either BoundaryError (Either String (m ** SizedBuffer m)))".to_owned()
+            "(Either BoundaryError (Either String (m ** SizedBuffer m)))".to_owned()
         }
         ReturnContract::ResultOwnedString { .. } => {
-            "IO (Either BoundaryError (Either String String))".to_owned()
+            "(Either BoundaryError (Either String String))".to_owned()
         }
         ReturnContract::ResultScalar { ok, .. } => {
             format!(
-                "IO (Either BoundaryError (Either String {}))",
+                "(Either BoundaryError (Either String {}))",
                 ok.idris_public_type()
             )
         }
@@ -763,93 +791,7 @@ fn emit_public_return_body(out: &mut String, ret: &ReturnContract, raw_call: &st
     }
 }
 
-fn emit_handle_constructor(
-    out: &mut String,
-    op: &VerifiedOperation,
-    handle_name: &str,
-    fallible: bool,
-) {
-    let fn_name = format!("with{}", capitalize(&op.as_name));
-    let mut implicits = Vec::new();
-    let mut sig_args = Vec::new();
-    let mut pat_args = Vec::new();
-    let mut prep_lines = Vec::new();
-    let mut raw_args = Vec::new();
-
-    for p in &op.params {
-        let i = p.index();
-        match p {
-            ParamContract::Scalar { ty, .. } => {
-                sig_args.push(ty.idris_public_type().to_owned());
-                pat_args.push(format!("a{i}"));
-                raw_args.push(match ty {
-                    ScalarTy::Bool => format!("(if a{i} then 1 else 0)"),
-                    ScalarTy::Usize => format!("(cast a{i})"),
-                    _ => format!("a{i}"),
-                });
-            }
-            ParamContract::SharedByteSlice { .. } | ParamContract::OwnedCopyMutSlice { .. } => {
-                let nv = format!("n{i}");
-                implicits.push(format!("{{{nv} : Nat}}"));
-                sig_args.push(format!("SizedBuffer {nv}"));
-                pat_args.push(format!("(MkSized buf{i})"));
-                raw_args.push(format!("buf{i}"));
-                raw_args.push(format!("(cast {nv})"));
-            }
-            ParamContract::SharedStr { .. } => {
-                sig_args.push("String".to_owned());
-                pat_args.push(format!("str{i}"));
-                prep_lines.push(format!(
-                    "  Just (sbuf{i}, slen{i}) <- Transport.stringToUtf8Buf str{i} | Nothing => pure (Left NullOwner)"
-                ));
-                raw_args.push(format!("sbuf{i}"));
-                raw_args.push(format!("slen{i}"));
-            }
-            ParamContract::OpaqueHandle { .. } => {}
-        }
-    }
-
-    let imp_str = if implicits.is_empty() {
-        String::new()
-    } else {
-        format!("{} -> ", implicits.join(" -> "))
-    };
-    let arg_str = if sig_args.is_empty() {
-        String::new()
-    } else {
-        format!("{} -> ", sig_args.join(" -> "))
-    };
-    let ret_ty = if fallible {
-        "IO (Either BoundaryError (Either String a))"
-    } else {
-        "IO (Either BoundaryError a)"
-    };
-    let _ = writeln!(
-        out,
-        "export\n{fn_name} : {imp_str}{arg_str}(1 body : {{0 r : Type}} -> (1 h : {handle_name} r) -> IO (Closed r a)) -> {ret_ty}"
-    );
-    let imp_pats: Vec<String> = op
-        .params
-        .iter()
-        .filter_map(|p| match p {
-            ParamContract::SharedByteSlice { index, .. }
-            | ParamContract::OwnedCopyMutSlice { index, .. } => Some(format!("{{n{index}}}")),
-            _ => None,
-        })
-        .collect();
-    let full_pat = [imp_pats, pat_args, vec!["body".to_owned()]]
-        .concat()
-        .join(" ");
-    let raw_call = if raw_args.is_empty() {
-        format!("Transport.raw_{}", op.as_name)
-    } else {
-        format!("Transport.raw_{} {}", op.as_name, raw_args.join(" "))
-    };
-    let _ = writeln!(out, "{fn_name} {full_pat} = do");
-    for line in &prep_lines {
-        out.push_str(line);
-        out.push('\n');
-    }
+fn emit_handle_result(out: &mut String, raw_call: &str, handle_name: &str, fallible: bool) {
     let _ = writeln!(out, "  res <- {raw_call}");
     out.push_str("  st <- Transport.resStatus res\n");
     out.push_str("  if st == 0\n    then do\n      ptr <- Transport.resTakeHandle res\n      Transport.resFree res\n      MkClosed out <- body {r = ()} (Mk");
@@ -863,145 +805,5 @@ fn emit_handle_constructor(
         out.push_str(
             "      pure (Right out)\n    else do Transport.resFree res; pure (Left NullOwner)\n\n",
         );
-    }
-}
-
-fn emit_handle_borrow_method(out: &mut String, op: &VerifiedOperation, h_idx: usize, h_name: &str) {
-    let mut implicits = Vec::new();
-    let mut sig_args = Vec::new();
-    let mut pat_args = Vec::new();
-    let mut raw_args = Vec::new();
-
-    for p in &op.params {
-        let i = p.index();
-        if i == h_idx {
-            sig_args.push(format!("(1 h : {h_name} r)"));
-            pat_args.push(format!("(Mk{h_name} hptr)"));
-            raw_args.push("hptr".to_owned());
-            continue;
-        }
-        match p {
-            ParamContract::Scalar { ty, .. } => {
-                sig_args.push(ty.idris_public_type().to_owned());
-                pat_args.push(format!("a{i}"));
-                raw_args.push(match ty {
-                    ScalarTy::Bool => format!("(if a{i} then 1 else 0)"),
-                    ScalarTy::Usize => format!("(cast a{i})"),
-                    _ => format!("a{i}"),
-                });
-            }
-            ParamContract::SharedByteSlice { .. } | ParamContract::OwnedCopyMutSlice { .. } => {
-                let nv = format!("n{i}");
-                implicits.push(format!("{{{nv} : Nat}}"));
-                sig_args.push(format!("SizedBuffer {nv}"));
-                pat_args.push(format!("(MkSized buf{i})"));
-                raw_args.push(format!("buf{i}"));
-                raw_args.push(format!("(cast {nv})"));
-            }
-            ParamContract::SharedStr { .. } => {
-                sig_args.push("String".to_owned());
-                pat_args.push(format!("str{i}"));
-                raw_args.push(format!("sbuf{i}"));
-                raw_args.push(format!("slen{i}"));
-            }
-            ParamContract::OpaqueHandle { .. } => {}
-        }
-    }
-
-    let ans_ty = match &op.returns {
-        ReturnContract::Scalar(ScalarTy::Usize) => "Either BoundaryError Nat".to_owned(),
-        ReturnContract::Scalar(s) => s.idris_public_type().to_owned(),
-        ReturnContract::OptionIndex { haystack_param } => {
-            format!("Either BoundaryError (Maybe (Fin n{haystack_param}))")
-        }
-        ReturnContract::OwnedBytes => "Either BoundaryError (m ** SizedBuffer m)".to_owned(),
-        ReturnContract::OwnedString => "Either BoundaryError String".to_owned(),
-        _ => "Either BoundaryError Int64".to_owned(),
-    };
-    let imp_str = if implicits.is_empty() {
-        String::new()
-    } else {
-        format!("{} -> ", implicits.join(" -> "))
-    };
-    let _ = writeln!(
-        out,
-        "export\n{} : {imp_str}{} -> (1 next : {ans_ty} -> (1 h : {h_name} r) -> IO (Closed r a)) -> IO (Closed r a)",
-        op.as_name,
-        sig_args.join(" -> ")
-    );
-    let imp_pats: Vec<String> = op
-        .params
-        .iter()
-        .filter_map(|p| match p {
-            ParamContract::SharedByteSlice { index, .. }
-            | ParamContract::OwnedCopyMutSlice { index, .. } => Some(format!("{{n{index}}}")),
-            _ => None,
-        })
-        .collect();
-    let full_pat = [imp_pats, pat_args, vec!["next".to_owned()]]
-        .concat()
-        .join(" ");
-    let raw_call = format!("Transport.raw_{} {}", op.as_name, raw_args.join(" "));
-    let _ = writeln!(out, "{} {full_pat} = do", op.as_name);
-
-    match &op.returns {
-        ReturnContract::OptionIndex { haystack_param } => {
-            let _ = writeln!(out, "  r <- {raw_call}");
-            let _ = writeln!(
-                out,
-                "  let ans = if r == -1 then Right Nothing else if r < 0 then Left InvalidIndex else asBoundedIndex (cast r) n{haystack_param}"
-            );
-            let _ = writeln!(out, "  next ans (Mk{h_name} hptr)\n");
-        }
-        ReturnContract::Scalar(ScalarTy::Usize) => {
-            let _ = writeln!(out, "  r <- {raw_call}");
-            let _ = writeln!(
-                out,
-                "  let ans = if r < 0 then Left LengthOverflow else Right (cast r)"
-            );
-            let _ = writeln!(out, "  next ans (Mk{h_name} hptr)\n");
-        }
-        ReturnContract::Scalar(ScalarTy::Bool) => {
-            let _ = writeln!(out, "  r <- {raw_call}");
-            let _ = writeln!(out, "  next (r /= 0) (Mk{h_name} hptr)\n");
-        }
-        ReturnContract::Scalar(_) => {
-            let _ = writeln!(out, "  r <- {raw_call}");
-            let _ = writeln!(out, "  next r (Mk{h_name} hptr)\n");
-        }
-        ReturnContract::OwnedBytes => {
-            let _ = writeln!(out, "  res <- {raw_call}");
-            let _ = writeln!(
-                out,
-                "  st <- Transport.resStatus res\n\
-                 \x20 ans <- if st /= 0\n\
-                 \x20   then do Transport.resFree res; pure (Left InvalidExtent)\n\
-                 \x20   else do\n\
-                 \x20     mBuf <- Transport.extractResultBuffer res\n\
-                 \x20     Transport.resFree res\n\
-                 \x20     pure $ case mBuf of\n\
-                 \x20       Just (b, len) => Right (len ** MkSized b)\n\
-                 \x20       Nothing => Left InvalidExtent\n\
-                 \x20 next ans (Mk{h_name} hptr)\n"
-            );
-        }
-        ReturnContract::OwnedString => {
-            let _ = writeln!(out, "  res <- {raw_call}");
-            let _ = writeln!(
-                out,
-                "  st <- Transport.resStatus res\n\
-                 \x20 ans <- if st /= 0\n\
-                 \x20   then do Transport.resFree res; pure (Left InvalidExtent)\n\
-                 \x20   else do\n\
-                 \x20     mStr <- Transport.extractResultString res\n\
-                 \x20     Transport.resFree res\n\
-                 \x20     pure $ maybe (Left InvalidExtent) Right mStr\n\
-                 \x20 next ans (Mk{h_name} hptr)\n"
-            );
-        }
-        _ => {
-            let _ = writeln!(out, "  r <- {raw_call}");
-            let _ = writeln!(out, "  next (Right r) (Mk{h_name} hptr)\n");
-        }
     }
 }

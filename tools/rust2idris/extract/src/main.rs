@@ -8,12 +8,15 @@ extern crate rustc_hir;
 extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_span;
+extern crate rustc_trait_selection;
 
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def::{DefKind, Res};
 use rustc_interface::interface::Compiler;
 use rustc_middle::ty::{self, Instance, Mutability, RegionKind, Ty, TyCtxt, TypingEnv};
 use rustc_span::def_id::{CRATE_DEF_ID, DefId, LocalDefId};
+use rustc_span::sym;
+use rustc_trait_selection::infer::{InferCtxtExt, TyCtxtInferExt};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -372,13 +375,15 @@ fn emit_opaque_adt_json<'tcx>(
 ) -> String {
     let crate_name = tcx.crate_name(did.krate).to_string();
     let diag = tcx.def_path_str(did);
-    let hash = format!("{:?}", tcx.def_path_hash(did));
+    let hash = format!("{:?}", tcx.type_id_hash(adt_ty));
     let needs_drop = adt_ty.needs_drop(tcx, env);
-    let is_send = !needs_drop || !diag.contains("Rc");
-    let is_sync = is_send;
+    let (infcx, param_env) = tcx.infer_ctxt().build_with_typing_env(env);
+    let proves = |id| infcx.type_implements_trait(id, [adt_ty], param_env).must_apply_modulo_regions();
+    let is_send = tcx.get_diagnostic_item(sym::Send).is_some_and(proves);
+    let is_sync = tcx.lang_items().sync_trait().is_some_and(proves);
     let by_ref_json = by_ref.unwrap_or("null");
     format!(
-        "{{\"OpaqueAdt\":{{\"crate_name\":{},\"diagnostic_path\":{},\"def_path_hash\":{},\"by_ref\":{by_ref_json},\"is_send\":{is_send},\"is_sync\":{is_sync},\"needs_drop\":{needs_drop}}}}}",
+        "{{\"OpaqueAdt\":{{\"crate_name\":{},\"diagnostic_path\":{},\"type_id\":{},\"by_ref\":{by_ref_json},\"is_send\":{is_send},\"is_sync\":{is_sync},\"needs_drop\":{needs_drop}}}}}",
         json_escape(&crate_name),
         json_escape(&diag),
         json_escape(&hash),

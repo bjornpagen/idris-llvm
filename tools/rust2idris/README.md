@@ -13,6 +13,7 @@ export PATH="$PWD/../../.toolchain/chez/bin:$PATH"
 export RUSTUP_HOME="${RUSTUP_HOME:-$PWD/../../.toolchain/rustup}"
 export CARGO_NET_OFFLINE=true
 cargo build --locked --offline
+project="$PWD"
 work=$(mktemp -d)
 cli="$PWD/target/debug/rust2idris"
 stock="$PWD/../../.toolchain/idris2/bin/idris2"
@@ -25,6 +26,14 @@ cd "$work"
 sh package/upstream/with-package.sh "$stock" --cg chez --total -Werror -p rust-search -o first-zero Main.idr
 sh package/upstream/with-package.sh build/exec/first-zero package/native/bitcode/memchr-*.bc
 sh package/upstream/with-package.sh build/exec/first-zero package/native/bitcode/memchr-*.bc 5
+cd "$project"
+"$cli" generate --manifest examples/search/project/Finder.toml --out "$work/finder" --host chez
+"$cli" verify --out "$work/finder"
+mkdir "$work/owner"
+cp examples/search/finder/Main.idr "$work/owner/"
+cd "$work/owner"
+sh ../finder/upstream/with-package.sh "$stock" --cg chez --total -Werror -p rust-finder -o find-zero Main.idr
+sh ../finder/upstream/with-package.sh build/exec/find-zero ../package/native/bitcode/memchr-*.bc Main.idr
 ```
 
 `with-package.sh` runs the command with the generated package and library directories on the search path. It works from outside the build directory. Keep the generated package intact. Only use a dedicated output directory, since regeneration replaces it. Each generation repeats selection. A dependency's source can change without changing a lockfile. The receipt covers the published files and can be checked without compiling again.
@@ -37,9 +46,17 @@ An optional byte count limits the search to a prefix. The second import, [`byte_
 
 The native archive expects a borrowed buffer object and its byte count. The Chez adapter sees a data pointer. These addresses differ by the native buffer header. The generated leaf library has no panic handler. Its static-library root supplies one when the composition is freestanding. The native output includes the verified binary LLVM members, machine frame observations, wrapper ABI and native descriptors. A wrapper frame size is local to that function. It does not bound the transitive call graph.
 
+## A scoped Rust owner on Chez
+
+The [Finder client](examples/search/finder/Main.idr) uses one stateful Rust finder for two searches. Its [selection](examples/search/project/Finder.toml) names a constructor and two methods. Rustc checks `Send` and `Sync` independently on the concrete type. This finder contains a `Cell<usize>`. It is movable between threads but cannot be shared concurrently. Neither fact grants a scheduling permission to the generated package.
+
+The constructor can fail before the body runs. Its callback therefore cannot capture another linear owner. On success the body receives one linear handle with a fresh abstract scope. Each shared method returns the same handle to its linear continuation. The generated method uses `io_bind` so its continuation is consumed once. `finishFinder` releases the Rust object and constructs a completion value tied to that scope. This is a synchronous protocol for normal returns. It does not guarantee cleanup after a crash or interrupted IO.
+
+The importer pairs methods with constructors by the concrete Rust type identity, including generic parameters. Only one shared receiver is admitted. The Rust adapter requires a static owner and recovers the concrete type via `Any`. Constructors that borrow an existing handle, consuming methods and exclusive receivers remain unsupported. This client uses stock Chez. The native compiler still needs owner registration and release operations.
+
 ## What a native descriptor means
 
-Contract version 2 represents a borrowed slice as a single operand with a mandatory extent. The ABI check consumes its object and signed 64-bit length together. Both generators use the same scalar transport mapping. The selection file still uses syntax version 1. Regenerate packages made with the earlier contract.
+Contract version 3 adds concrete handle identities and separate thread traits. It retains the borrowed slice as one operand with a mandatory extent. The ABI check consumes its object and signed 64-bit length together. Both generators use the same scalar transport mapping. The selection file still uses syntax version 1. Regenerate packages made with earlier contracts.
 
 Each wrapper has a required `local_frame` observation from LLVM after prologue and epilogue insertion. The fields describe fixed frame bytes, ordinary and tail calls, and opaque stack adjustments. The generator refuses a wrapper without a complete observation. It cannot certify the absence of indirect calls by looking for particular instruction names. Final link-time code generation can change all of these observations.
 

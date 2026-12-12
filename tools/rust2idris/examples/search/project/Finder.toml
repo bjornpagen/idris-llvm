@@ -1,0 +1,19 @@
+version = 1
+module = "Rust.Finder"
+package = "rust-finder"
+
+[[import]]
+path = "byte_windows::finder"
+as = "finder"
+result = "handle:Finder"
+
+[[import]]
+path = "byte_windows::locate"
+as = "locate"
+handle = "Finder"
+result = "index-of:#2"
+
+[[import]]
+path = "byte_windows::hit_count"
+as = "hitCount"
+handle = "Finder"
