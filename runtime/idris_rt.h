@@ -213,9 +213,8 @@ typedef idris_rt_program idris_rt_joined_program;
  * library's: the next call of its kind, or closing its directory, releases
  * it, and freeing its handle does nothing.
  *
- * An OSClock is a reading, its seconds shifted past its nanoseconds, or the
- * mark of a clock that could not be read, as the specification encodes them
- * (idr::clocks).
+ * An OSClock counts nanoseconds from its clock's origin. A reading that
+ * fails or falls outside the nonnegative signed range yields -1.
  *
  * A failing call sets the runtime's saved errno, which base's errno and
  * file errors read. */

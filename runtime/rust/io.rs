@@ -220,13 +220,17 @@ extern "C" fn idris_rt_io_term_lines() -> i64 {
     platform::terminal_size().1
 }
 
-// The signed clock word reserves the sign bit for an unreadable clock.
-// The low thirty bits hold nanoseconds, leaving thirty-three for seconds.
+// The frontend recovers both fields by dividing the reading by a billion.
+// Negative values are reserved for an unavailable clock.
 fn reading(clock: libc::clockid_t) -> i64 {
-    match saved(platform::clock(clock)) {
-        Some((seconds, nanos)) if (0..1i64 << 33).contains(&seconds) => seconds << 30 | nanos,
-        _ => -1,
-    }
+    let Some((seconds, nanos)) = saved(platform::clock(clock)) else {
+        return -1;
+    };
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|ns| ns.checked_add(nanos))
+        .filter(|&ns| ns >= 0)
+        .unwrap_or(-1)
 }
 
 #[unsafe(no_mangle)]
