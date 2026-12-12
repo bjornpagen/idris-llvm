@@ -39,13 +39,13 @@ abiParams i ((ty, mode) :: rest) = do
              , "  " ++ x ++ " = load ptr, ptr " ++ x ++ ".slot, align 1" ]
       buffer = \attrs => Param ("ptr " ++ attrs ++ " " ++ x) ("ptr " ++ x) slot
   p <- case (ty, mode) of
-    (TLArray 1 TF32, Borrow) => Right (buffer "readonly")
-    (TArray 1 TF32, Borrow) => Right (buffer "readonly")
-    (TLArray 1 TF32, Unique) => Right (buffer "writeonly")
+    (TLArray 1 _, Borrow) => Right (buffer "readonly")
+    (TArray 1 _, Borrow) => Right (buffer "readonly")
+    (TLArray 1 _, Unique) => Right (buffer "writeonly")
     (TInt W64 Signed, Borrow) =>
       Right (Param ("i64 " ++ x) ("i64 " ++ x ++ ".value")
               (slot ++ ["  " ++ x ++ ".value = load i64, ptr " ++ x ++ ", align 1"]))
-    _ => Left ("CPU kernel expects an F32 view or signed i64 bound at " ++ arg i)
+    _ => Left ("CPU kernel expects a flat view or signed i64 bound at " ++ arg i)
   pure (p :: !(abiParams (S i) rest))
 
 -- Each block starts at the first unprocessed index. Checking remaining
@@ -107,11 +107,11 @@ reduce tag hi ty seed sums terms =
 
 -- Offset and all strides count elements. A subview need not preserve
 -- vector alignment, so use only byte alignment at the raw buffer boundary.
-address : String -> Nat -> String -> String -> String -> List String
-address name slot row pitch col =
+address : String -> String -> Nat -> String -> String -> String -> List String
+address elemTy name slot row pitch col =
   [ "  " ++ name ++ ".base = mul i64 " ++ row ++ ", " ++ pitch
   , "  " ++ name ++ ".ix = add i64 " ++ name ++ ".base, " ++ col
-  , "  " ++ name ++ ".ptr = getelementptr float, ptr " ++ arg slot ++ ", i64 " ++ name ++ ".ix" ]
+  , "  " ++ name ++ ".ptr = getelementptr " ++ elemTy ++ ", ptr " ++ arg slot ++ ", i64 " ++ name ++ ".ix" ]
 
 load : String -> String -> String
 load name ty = "  " ++ name ++ " = load " ++ ty ++ ", ptr " ++ name ++ ".ptr, align 1"
@@ -119,22 +119,57 @@ load name ty = "  " ++ name ++ " = load " ++ ty ++ ", ptr " ++ name ++ ".ptr, al
 store : String -> String -> String -> String
 store name ty value = "  store " ++ ty ++ " " ++ value ++ ", ptr " ++ name ++ ".ptr, align 1"
 
+shortTy : ShortFloat -> String
+shortTy Binary16 = "half"
+shortTy BFloat16 = "bfloat"
+
+vector : Nat -> String -> String
+vector 1 ty = ty
+vector n ty = "<" ++ show n ++ " x " ++ ty ++ ">"
+
+-- Index storage at its physical element width. A cast on the way to the
+-- product acts independently on every lane, including scalar cleanup.
+readOperand : CpuInput -> Nat -> String -> Nat -> String -> String -> String -> List String
+readOperand src lanes name slot row pitch col =
+  let f32 = vector lanes "float"
+      addr = \ty, reg => address ty reg slot row pitch col ++ [load reg (vector lanes ty)]
+      widen = \ty, dst => addr ty (name ++ ".raw") ++
+        ["  " ++ dst ++ " = fpext " ++ vector lanes ty ++ " " ++ name ++ ".raw to " ++ f32]
+  in case src of
+    ReadF32 => addr "float" name
+    Widen fmt => widen (shortTy fmt) name
+    RoundBF16ViaF16 =>
+      let half = vector lanes "half" in
+      widen "bfloat" (name ++ ".wide") ++
+      [ "  " ++ name ++ ".rounded = fptrunc " ++ f32 ++ " " ++ name ++ ".wide to " ++ half
+      , "  " ++ name ++ " = fpext " ++ half ++ " " ++ name ++ ".rounded to " ++ f32 ]
+
+writeResult : CpuResult -> Nat -> RowPartition -> String -> String -> List String
+writeResult result lanes part row col =
+  let f32 = vector lanes "float"
+      addr = \ty => address ty row part.output row (bound part.pitch) col
+  in case result of
+    WriteF32 => addr "float" ++ [store row f32 (row ++ ".acc")]
+    Narrow fmt =>
+      let ty = shortTy fmt
+          dst = vector lanes ty in
+      addr ty ++
+      [ "  " ++ row ++ ".result = fptrunc " ++ f32 ++ " " ++ row ++ ".acc to " ++ dst
+      , store row dst (row ++ ".result") ]
+
 block : CpuDot hw -> String -> Nat -> String -> String -> Nat -> List String
 block op i height tag j lanes =
   let v = "%" ++ tag
       k = v ++ ".k"
       b = v ++ ".rhs"
-      ty = case lanes of
-             1 => "float"
-             _ => "<" ++ show lanes ++ " x float>"
+      ty = vector lanes "float"
       initial = "bitcast (i32 " ++ show op.seedBits ++ " to float)"
       seed = case lanes of 1 => initial; _ => "splat (float " ++ initial ++ ")"
       offsets = [0..minus height 1]
       rows = map (\r => v ++ ".r" ++ show r) offsets
       origins = zipWith (\r, off => "  " ++ r ++ " = add i64 " ++ i ++ ", " ++ show off) rows offsets
-      bAddr = if reprIsTransposed op.desc.rhs.repr
-                then address b op.desc.rhs.bufSlot j (bound op.rhsPitch) k
-                else address b op.desc.rhs.bufSlot k (bound op.rhsPitch) j
+      (br, bc) = if reprIsTransposed op.desc.rhs.repr then (j, k) else (k, j)
+      rhs = readOperand op.input lanes b op.desc.rhs.bufSlot br (bound op.rhsPitch) bc
       term : String -> List String
       term = \r =>
         let a = r ++ ".lhs"
@@ -144,12 +179,11 @@ block op i height tag j lanes =
                            , "  " ++ a ++ ".vec = shufflevector " ++ ty ++ " " ++ a ++ ".first, " ++ ty
                                ++ " poison, <" ++ show lanes ++ " x i32> zeroinitializer" ]
             x = case lanes of 1 => a; _ => a ++ ".vec" in
-        address a op.desc.lhs.bufSlot r (bound op.lhsPitch) k ++ [load a "float"] ++ splat ++
+        readOperand op.input 1 a op.desc.lhs.bufSlot r (bound op.lhsPitch) k ++ splat ++
         ["  " ++ r ++ ".acc.term = fmul " ++ ty ++ " " ++ x ++ ", " ++ b]
-      write = \r => address r op.partition.output r (bound op.partition.pitch) j
-                    ++ [store r ty (r ++ ".acc")]
+      write = \r => writeResult op.result lanes op.partition r j
   in origins ++ reduce (tag ++ ".k") op.inner ty seed (map (++ ".acc") rows)
-       (bAddr ++ [load b ty] ++ concatMap term rows) ++ concatMap write rows
+       (rhs ++ concatMap term rows) ++ concatMap write rows
 
 dot : CpuDot hw -> List String
 dot op =
@@ -166,17 +200,17 @@ arrayBody : ArrayKernel -> List String
 arrayBody op =
   let readAt = \name =>
         [ "  %offset = add i64 %row.base, " ++ show op.offset ] ++
-        address name op.inputSlot "%col" (show op.colStride) "%offset" ++ [load name "float"]
+        readOperand ReadF32 1 name op.inputSlot "%col" (show op.colStride) "%offset"
       rows = \body => tiles "row" op.rows 1 $ \_, _, _ =>
                ["  %row.base = mul i64 %row, " ++ show op.rowStride] ++ body
   in case op.action of
     ScaleMap bits =>
       literal bits :: rows (tiles "col" op.cols 1 $ \_, _, _ =>
         readAt "%item" ++ ["  %scaled = fmul float %item, %literal"] ++
-        address "%out" op.outputSlot "%row" (bound op.cols) "%col" ++ [store "%out" "float" "%scaled"])
+        address "float" "%out" op.outputSlot "%row" (bound op.cols) "%col" ++ [store "%out" "float" "%scaled"])
     SumRows bits _ =>
       literal bits :: rows (reduce "col" op.cols "float" "%literal" ["%sum"] (readAt "%sum.term") ++
-        address "%out" op.outputSlot "%row" "1" "0" ++ [store "%out" "float" "%sum"])
+        address "float" "%out" op.outputSlot "%row" "1" "0" ++ [store "%out" "float" "%sum"])
 
 ||| The bridge verifies the graph and provides nonnegative dimensions,
 ||| in-range views, a fresh output, and a validated LLVM symbol.

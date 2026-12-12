@@ -74,7 +74,7 @@ int main(int argc, char **argv) {
           resultBytes = bytes;
           result = storage = [NSMutableData dataWithLength:bytes];
         } else {
-          NSString *file = [key.stringValue stringByAppendingString:@".f32"];
+          NSString *file = [key.stringValue stringByAppendingString:@".bin"];
           storage = [NSMutableData dataWithContentsOfFile:file];
           if (!storage || storage.length != bytes) return fail(file);
           allocs[key] = storage;

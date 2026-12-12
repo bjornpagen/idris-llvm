@@ -28,4 +28,4 @@ modules
   , UOp.Pass.StaticPromote, UOp.Pass.Borrow, UOp.Pass.PerceusLive
   , UOp.Pass.Perceus, UOp.Pass.DropSpec, UOp.Pass.ExpandReuse
   , UOp.Pass.TailLoop, UOp.Pass.TailTrmc, UOp.Pass.Tail
-  , UOp.Pass.FrameTransform, UOp.Pass.FrameCycles, UOp.Pass.Pipeline
+  , UOp.Pass.Counted, UOp.Pass.FrameTransform, UOp.Pass.FrameCycles, UOp.Pass.Pipeline

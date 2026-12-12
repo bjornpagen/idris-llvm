@@ -14,7 +14,7 @@ import System.File
 %default total
 
 usage : String
-usage = "resident_projection DIR cpu|metal|sm_86|tpu static|dynamic product|transpose|gram|sum|scale M K N"
+usage = "resident_projection DIR cpu|metal|sm_86|tpu static|dynamic product|half|bf16|transpose|gram|sum|scale M K N"
 
 refuse : String -> Either Refusal a
 refuse msg = Left (MkRefusal msg "resident_projection" UnsupportedShape usage)
@@ -40,8 +40,12 @@ weights : (k, n : Nat) -> MatrixView k n Double
 weights k n = tabulateView 2 [<k,n] F32 ResidentReadOnly (\i,j => sample (finToNat j * k + finToNat i + 3))
 
 operation : String -> (m, k, n : Nat) -> Either Refusal ArrayCall
-operation "product" m k n = Right (Multiply StrictOrder 0.0 (signal m k) (weights k n))
-operation "transpose" m k n = Right (Multiply StrictOrder 0.0 (signal m k) (transposeView (weights n k)))
+operation "product" m k n = Right (Multiply Singles StrictOrder 0.0 (signal m k) (weights k n))
+operation "half" m k n = Right (Multiply HalfBits StrictOrder 0.0
+  (fillView 1 [<m,k] F16 CallerInput 0x3C00) (fillView 2 [<k,n] F16 ResidentReadOnly 0x3800))
+operation "bf16" m k n = Right (Multiply BrainBits StrictOrder 0.0
+  (fillView 1 [<m,k] BF16 CallerInput 0x3F80) (fillView 2 [<k,n] BF16 ResidentReadOnly 0x3F00))
+operation "transpose" m k n = Right (Multiply Singles StrictOrder 0.0 (signal m k) (transposeView (weights n k)))
 operation "gram" m k _ = Right (Gram (signal m k))
 operation "sum" m k _ = Right (RowSum 1.5 (signal m k))
 operation "scale" m k _ = do

@@ -12,7 +12,6 @@
 ||| `SemScPushWrite`, `SemScPull`).
 module UOp.Emit.TPU.Types
 
-import Data.Bits
 import Data.List
 import Data.Nat
 import Data.String
@@ -740,26 +739,7 @@ finishMlir b = joinWith "\n" (reverse b.linesRev) ++ "\n"
 
 -- 7. Arithmetic Permission Contract, Execution-Rung Tag & Device Binding Plan
 
-||| UOp node flag authorizing FMA contraction ONLY (single source of truth in `UOp.Schedule.Spec`).
-public export
-tpuNfFpContract : Bits16
-tpuNfFpContract = nfFpContractFlag
-
-||| UOp node flag authorizing reduction reassociation / parallel tree combine
-||| (single source of truth in `UOp.Schedule.Spec`).
-public export
-tpuNfReduceReassoc : Bits16
-tpuNfReduceReassoc = nfReduceReassocFlag
-
-||| Combined UOp node flag authorizing both FMA contraction and reduction
-||| reassociation for MXU `stablehlo.dot_general` (single source of truth in `UOp.Schedule.Spec`).
-public export
-tpuNfRelaxedMma : Bits16
-tpuNfRelaxedMma = nfRelaxedMmaFlag
-
-||| Closed arithmetic permission contract parsed ONCE from element dtypes and
-||| `OpReduce` flags so `nfFpContractFlag` and `nfReduceReassocFlag` can
-||| never be conflated downstream.
+||| A TPU dot may contract and reorder. A tree reduction only reorders.
 public export
 data TpuArithContract
   = ArithExactInt
@@ -792,14 +772,11 @@ public export
 Show TpuArithContract where
   show = tpuArithContractName
 
-||| Parse the arithmetic permission contract once at the lowering boundary.
+||| Only these two permissions affect the order of an exact row fold or dot.
 public export
-parseTpuArithContract : (isFloat : Bool) -> (flags : Bits16) -> TpuArithContract
-parseTpuArithContract False _  = ArithExactInt
-parseTpuArithContract True  fl =
-  let hasContract = (fl .&. tpuNfFpContract) /= 0
-      hasReassoc  = (fl .&. tpuNfReduceReassoc) /= 0
-  in case (hasContract, hasReassoc) of
+tpuFpArithmetic : FpContract -> TpuArithContract
+tpuFpArithmetic fp =
+  case (fp.allowFma, fp.allowReassoc) of
        (False, False) => ArithFpExactOrder
        (True,  False) => ArithFpContractOnly
        (False, True)  => ArithFpReassocOnly

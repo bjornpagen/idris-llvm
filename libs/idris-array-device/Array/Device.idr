@@ -9,7 +9,9 @@ import Array.Device.Graph
 import public Array.ML
 import Data.Bits
 import Data.Buffer
+import Data.Fin
 import Data.List
+import Data.Nat
 import Data.String
 import System.File
 import UOp.Arena
@@ -29,34 +31,46 @@ import UOp.Wire
 public export
 data RowBinding = StaticRows | RuntimeRows
 
+||| Half inputs already hold their exact storage bits. Widen them before
+||| multiplication, without passing through a second storage conversion.
+public export
+data Storage : Type -> Type where
+  Singles : Storage Double
+  HalfBits : Storage Bits16
+  BrainBits : Storage Bits16
+
+precision : Storage a -> PrecisionSpec
+precision Singles = f32Precision
+precision HalfBits = f16DecodeF32Precision
+precision BrainBits = bf16DecodeF32Precision
+
 ||| The ABI separates read-only backing storage from a fresh result.
 ||| A tied product owns one input, so both reads necessarily agree.
 public export
 data ArrayCall : Type where
-  Multiply : ArithPolicy -> Double -> MatrixView m k Double -> MatrixView k n Double -> ArrayCall
+  Multiply : Storage a -> ArithPolicy -> Double -> MatrixView m k a -> MatrixView k n a -> ArrayCall
   Gram : MatrixView m k Double -> ArrayCall
   RowSum : Double -> MatrixView m k Double -> ArrayCall
   ScaleBy : Double -> MatrixView m n Double -> ArrayCall
 
-record Input where
-  constructor Backing
-  identity : Nat
-  values : List Double
+data Input : Type where
+  Backing : Nat -> Storage a -> Vector n a -> Input
 
-input : MatrixView m n Double -> Input
-input v = Backing v.backingId (foldrArray (::) [] v.backing)
+identity : Input -> Nat
+identity (Backing i _ _) = i
 
-inputs : ArrayCall -> List Input
-inputs (Multiply _ _ x w) = [input x, input w]
-inputs (Gram x) = [input x]
-inputs (RowSum _ x) = [input x]
-inputs (ScaleBy _ x) = [input x]
+input : Storage a -> MatrixView m n a -> Input
+input fmt v = Backing v.backingId fmt v.backing
 
-describe : DeviceTarget -> ArrayCall -> ExecutionPlanDesc
-describe target (Multiply arith seed x w) = planProjection "projection" target arith f32Precision seed x w
-describe target (Gram x) = planProjectionTransposed "gram" target StrictOrder f32Precision 0.0 x x
-describe target (RowSum seed x) = planRowReduce "row_sum" target StrictOrder f32Precision ReduceSum seed x
-describe target (ScaleBy factor x) = planScale "scale" target factor x
+describe : DeviceTarget -> ArrayCall -> (ExecutionPlanDesc, List Input)
+describe target (Multiply fmt arith seed x w) =
+  (planProjection "projection" target arith (precision fmt) seed x w, [input fmt x, input fmt w])
+describe target (Gram x) =
+  (planProjectionTransposed "gram" target StrictOrder f32Precision 0.0 x x, [input Singles x])
+describe target (RowSum seed x) =
+  (planRowReduce "row_sum" target StrictOrder f32Precision ReduceSum seed x, [input Singles x])
+describe target (ScaleBy factor x) =
+  (planScale "scale" target factor x, [input Singles x])
 
 flags : ArithPolicy -> Bits16
 flags p = grant (allowsFmaContraction p) nfFpContractFlag
@@ -78,10 +92,10 @@ compiled (Right x) = Right x
 
 -- The largest physical byte offset must fit the signed addressing domain.
 -- ViewFits already proves the relationship between indices and storage.
-checkView : TensorBindingDesc -> Either Refusal ()
-checkView b =
-  if b.dtype /= F32 || b.packing /= KeepStrided
-    then refuse UnsupportedArithContract b.slotName "Supply unpacked F32 storage."
+checkView : DType -> TensorBindingDesc -> Either Refusal ()
+checkView storage b =
+  if b.dtype /= (if b.role == RoleOutput then F32 else storage) || b.packing /= KeepStrided
+    then refuse UnsupportedArithContract b.slotName "Supply unpacked storage matching the declared element type."
     else if any (> 9223372036854775807) [b.rows, b.cols, b.offset, b.rowStride, b.colStride, b.backingBytes]
       then refuse InvalidBounds b.slotName "Use dimensions and byte addresses representable by i64."
       else Right ()
@@ -91,7 +105,12 @@ dense x = x.offset == 0 && x.rowStride == x.cols && x.colStride == 1
 
 lower : RowBinding -> ExecutionPlanDesc -> Bits64 -> Either Refusal VerifiedKernel
 lower mode p bits = do
-  traverse_ checkView p.bindings
+  prec <- case p.precision.storageDType of
+    F32 => Right PrecF32
+    F16 => Right PrecF16F32
+    BF16 => Right PrecBF16F32
+    _ => refuse UnsupportedArithContract p.planName "Use F32 accumulation over F32, F16 or BF16."
+  traverse_ (checkView p.precision.storageDType) p.bindings
   let rows = case mode of
                StaticRows => FixedRows
                RuntimeRows => const ArgumentRows
@@ -101,7 +120,7 @@ lower mode p bits = do
                 else if b.offset == 0 && b.rowStride == 1 && b.colStride == k then Right RhsTransposed
                 else refuse UnsupportedShape b.slotName "Use a contiguous RHS or its transpose."
       if dense a
-        then Right (denseGraph p.planName (rows m) n k PrecF32 layout (flags p.arithPolicy) bits)
+        then Right (denseGraph p.planName (rows m) n k prec layout (flags p.arithPolicy) bits)
         else refuse UnsupportedShape a.slotName "Use contiguous left-hand rows."
     (OpRowReduce ReduceSum m _ _, [x, _]) =>
       Right (rowGraph p.planName (rows m) x (Sum (flags p.arithPolicy) bits))
@@ -175,22 +194,34 @@ payload scratch value = do
   setDouble scratch 0 value
   getBits64 scratch 0
 
+putValue : Buffer -> Buffer -> Storage a -> Int -> a -> IO ()
+putValue scratch buf Singles i x = do
+  bits <- payload scratch x
+  setBits32 buf (i * 4) (UOp.Schedule.Spec.f64BitsToF32Bits bits)
+putValue _ buf HalfBits i x = setBits16 buf (i * 2) x
+putValue _ buf BrainBits i x = setBits16 buf (i * 2) x
+
+-- Read each backing directly. Building a boxed list of samples doubles
+-- the lifetime of the source and erases the bound we already know.
+packValues : Vector n a -> (Int -> a -> IO ()) -> (i, left : Nat) -> (0 fits : i + left = n) -> IO ()
+packValues _ _ _ Z _ = pure ()
+packValues xs put i (S left) fits = do
+  let 0 next = trans (plusSuccRightSucc i left) fits
+      0 inside : LT i n
+      inside = replace {p = LTE (S i)} next (lteAddRight (S i))
+  put (cast i) (index1 xs (natToFinLT i {prf = inside}))
+  packValues xs put (S i) left next
+
 writeInput : Buffer -> String -> Input -> IO (Either Refusal ())
-writeInput scratch dir b = do
-  let bytes : Int = cast (length b.values * 4)
+writeInput scratch dir (Backing bid fmt xs) = do
+  let [<n] = shape xs
+      bytes : Int = cast (n * dtypeBytes (precision fmt).storageDType)
   Just buf <- newBuffer (max 1 bytes)
     | Nothing => pure (refuse InvalidBounds "input allocation" "Reduce the backing size.")
-  packValues buf 0 b.values
-  Right () <- writeBufferToFile (dir ++ "/" ++ show b.identity ++ ".f32") buf bytes
+  packValues xs (putValue scratch buf fmt) 0 n Refl
+  Right () <- writeBufferToFile (dir ++ "/" ++ show bid ++ ".bin") buf bytes
     | Left (err, _) => pure (refuse CompileError (show err) "Supply a writable output directory.")
   pure (Right ())
-  where
-    packValues : Buffer -> Int -> List Double -> IO ()
-    packValues buf i [] = pure ()
-    packValues buf i (x :: xs) = do
-      bits <- payload scratch x
-      setBits32 buf i (UOp.Schedule.Spec.f64BitsToF32Bits bits)
-      packValues buf (i + 4) xs
 
 writeText : String -> String -> IO (Either Refusal ())
 writeText path str = do
@@ -198,12 +229,11 @@ writeText path str = do
     | Left err => pure (refuse CompileError (show err) "Supply a writable output directory.")
   pure (Right ())
 
-||| Produce the source, original F32 backing storage and a typed launch
-||| manifest. Publishing the manifest last keeps partial builds unusable.
+||| Produce the source, original backing storage and a launch manifest.
 export
 compileArray : String -> DeviceTarget -> RowBinding -> ArrayCall -> IO (Either Refusal ())
 compileArray dir target mode call = do
-  let p = describe target call
+  let (p, sources) = describe target call
       (rows, literal) = case p.opKind of
         OpProject m _ _ seed => (m, seed)
         OpRowReduce _ m _ seed => (m, seed)
@@ -216,7 +246,6 @@ compileArray dir target mode call = do
   bits <- payload scratch literal
   let Right kernel = lower mode p bits | Left err => pure (Left err)
   let Right artifact = emit p args kernel | Left err => pure (Left err)
-  let sources = inputs call
   if length (nub (map identity sources)) /= length sources
     then pure (refuse InvalidBounds "ambiguous allocation identity"
                  "Use Gram for tied storage or assign distinct backing identities.")

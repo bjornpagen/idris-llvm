@@ -17,6 +17,7 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
+import UOp.Pass.Counted
 import public UOp.Pass.Layout
 import public UOp.Pass.Defunc
 import public UOp.Pass.Inline
@@ -197,10 +198,10 @@ lowerMemory target arrays = do
   verified <- checkStage "dropspec+expandreuse(PostMemory)" PhPostMemory expanded
   Right (MkMemoryPlan verified layouts, n, stats)
 
-lowerFrames : MemoryPlan -> Either PipelineError (VerifiedModule PhPostFrames, TailStats, FrameStats)
-lowerFrames plan = do
+lowerFrames : HwTarget -> MemoryPlan -> Either PipelineError (VerifiedModule PhPostFrames, TailStats, FrameStats)
+lowerFrames target plan = do
   let (loops, ts) = runTailPassWithStats plan.program.mod plan.layouts
-  let (frames, fs) = runFrameCyclePlanningWithStats loops plan.layouts
+  let (frames, fs) = runFrameCyclePlanningWithStats (lowerCountedLoops target loops) plan.layouts
   verified <- checkStage "tail+frames(PostFrames)" PhPostFrames frames
   Right (verified, ts, fs)
 
@@ -213,7 +214,7 @@ runMiddleEndOpts skipRewrite target raw = do
   (rewritten, rs, n, sw) <- rewriteFunctions skipRewrite target inlined
   (arrays, as0) <- lowerArrays target rewritten
   (plan, promoted, ms) <- lowerMemory target arrays
-  (frames, ts, fs) <- lowerFrames plan
+  (frames, ts, fs) <- lowerFrames target plan
   let is1 = { cafsMemoized $= (+ n) } is0
   Right (MkPipelineResult frames (MkPipelineStats ds is1 rs sw as0 promoted ms ts fs))
 
