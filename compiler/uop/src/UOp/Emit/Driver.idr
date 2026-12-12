@@ -92,8 +92,17 @@ appleSmeFeats = appleBaseFeats ++ ",+cssc,+faminmax,+sme,+sme2"
 profile : TargetId -> CpuArch -> String -> String -> Nat -> Bool -> Bool -> List String -> TargetProfile
 profile tid arch = MkTargetProfile tid arch (targetHardware tid)
 
+-- Ask the system allocator to tag eligible allocations. Cells managed by
+-- snmalloc keep their shared heap and have no per-cell hardware tags.
+taggedMac : TargetId -> Bool
+taggedMac TgtAppleM5 = True
+taggedMac TgtAppleM6 = True
+taggedMac _ = False
+
 mkAppleProfile : TargetId -> String -> TargetProfile
-mkAppleProfile tid feats = profile tid ArchArm64 feats darwinArm64DataLayout 128 True False arm64Mitigations
+mkAppleProfile tid feats =
+  let isa = if taggedMac tid then feats ++ ",+mte" else feats
+  in profile tid ArchArm64 isa darwinArm64DataLayout 128 True False arm64Mitigations
 
 mkMetalProfile : TargetId -> TargetProfile
 mkMetalProfile tid = profile tid ArchMetal "" darwinArm64DataLayout 0 True False []
@@ -277,7 +286,7 @@ cpuFlagsForTarget : TargetProfile -> String
 cpuFlagsForTarget tp = case (tp.targetId, tp.arch) of
   (TgtHost, _)    => "-mcpu=apple-m1+nossbs"
   (_, ArchX86_64) => "-march=" ++ tp.hw.cpuOrArch
-  _               => "-mcpu=" ++ tp.hw.cpuOrArch
+  _               => "-mcpu=" ++ tp.hw.cpuOrArch ++ if taggedMac tp.targetId then "+memtag" else ""
 
 ||| Default link flags across all CPU targets: single-pass ThinLTO O3 + lld everywhere (never mold).
 public export
@@ -1627,6 +1636,39 @@ compileShards mod shards opts baseTmp = do
     (_, []) =>
       pure (Left "empty CGU shard list")
 
+-- The ISA flag lets LLVM use MTE. Process enforcement comes from the
+-- signature on the final executable, after any stack-size relink.
+taggedEntitlements : String
+taggedEntitlements =
+  "<plist version=\"1.0\"><dict>" ++
+  "<key>com.apple.security.hardened-process</key><true/>" ++
+  "<key>com.apple.security.hardened-process.enhanced-security-version-string</key><string>1</string>" ++
+  "<key>com.apple.security.hardened-process.checked-allocations</key><true/>" ++
+  "<key>com.apple.security.hardened-process.checked-allocations.enable-pure-data</key><true/>" ++
+  "</dict></plist>"
+
+covering
+taggedExecutable : UIRModule -> List EmittedShard -> DriverOptions -> String -> IO (Either String DriverResult)
+taggedExecutable mod shards opts tmp = do
+  let dest = if opts.outputPath == "" then "a.out" else opts.outputPath
+      name = if opts.programName == "" then basenameOf dest else opts.programName
+      image = tmp ++ ".image"
+      plist = tmp ++ ".plist"
+      staged = { outputPath := image, programName := name } opts
+  Left _ <- openDir dest
+    | Right dir => do closeDir dir
+                      pure (Left ("output is a directory: " ++ dest))
+  Right result <- compileShards mod shards staged tmp | Left err => pure (Left err)
+  Right () <- writeFile plist taggedEntitlements | Left err => pure (Left (show err))
+  Right _ <- runStep "sign tagged executable" ["/usr/bin/codesign", "--force", "--sign", "-",
+                 "--timestamp=none", "--options", "runtime", "--entitlements", plist, image]
+    | Left err => pure (Left err)
+  Right _ <- runStep "verify tagged executable" ["/usr/bin/codesign", "--verify", "--strict", image]
+    | Left err => pure (Left err)
+  Right _ <- runStep "publish tagged executable" ["/bin/mv", "-f", "--", image, dest]
+    | Left err => pure (Left err)
+  pure (Right ({ outputPath := dest } result))
+
 -- Intermediate files belong to this invocation. Names beside the requested
 -- output can already belong to the caller, even on a failed compilation.
 public export
@@ -1636,7 +1678,10 @@ runLlvmPipeline mod shards opts = do
   (path, 0) <- System.run "mktemp -d"
     | _ => pure (Left "cannot create compiler working directory")
   let dir = trim path
-  result <- compileShards mod shards opts (dir ++ "/module")
+  let tmp = dir ++ "/module"
+  result <- if opts.emit == EmitExe && taggedMac opts.target.targetId
+               then taggedExecutable mod shards opts tmp
+               else compileShards mod shards opts tmp
   unless opts.keepTemps $ do
     Right files <- listDir dir
       | Left _ => pure ()
