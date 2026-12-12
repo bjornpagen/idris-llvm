@@ -6,6 +6,7 @@ module UOp.Schedule.Physical
 
 import Data.List
 import UOp.Arena
+import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Schedule.Contraction
@@ -63,6 +64,32 @@ checkViews fg d = do
     (Just Borrow, Just Borrow) => Right ()
     _ => Left "CPU input views require borrowed storage"
 
+-- LLVM addresses these views with signed i64 byte offsets. Compute the
+-- required storage as an unbounded Nat before any index is narrowed. The
+-- caller checks the actual allocation and supplies any dynamic dimensions.
+checkSpan : String -> Ty -> AffineBound -> AffineBound -> AffineBound -> Nat -> Nat -> Either String ()
+checkSpan name ty (BoundNat (S i)) (BoundNat (S j)) (BoundNat pitch) step offset =
+  let bytes = (1 + offset + i * pitch + j * step) * tyElemBytes ty in
+  if bytes <= 0x7FFFFFFFFFFFFFFF then Right ()
+  else Left ("CPU " ++ name ++ " byte span exceeds signed i64 addressing")
+checkSpan _ _ _ _ _ _ _ = Right ()
+
+checkArray : ArrayKernel -> Either String ()
+checkArray op =
+  let read = \v => checkSpan "input" TF32 op.rows v.cols (BoundNat v.rowStride) v.colStride v.offset
+      write = \n => checkSpan "output" TF32 op.rows n n 1 0
+  in case op.action of
+    ScaleMap v _ _ => read v *> write v.cols
+    SumRows src _ _ _ => do
+      -- Every result includes the seed, even if the source has no entries.
+      write (BoundNat 1)
+      case src of
+        ReadRows v => read v
+        -- Row i reads offsets[i] and offsets[i+1]. The entry and sample
+        -- ranges come from the caller's validated offsets and indices.
+        SegmentedRows {} =>
+          checkSpan "segment offsets" (TInt W64 Signed) op.rows (BoundNat 2) (BoundNat 1) 1 0
+
 -- A symbolic pitch must be the same value as the row width. Two unrelated
 -- parameters carry no ordering evidence even if their cost hints agree.
 rowPartition : Nat -> AffineBound -> AffineBound -> AffineBound -> Either String RowPartition
@@ -103,7 +130,7 @@ planDot hw fg vc seed = do
   let d = vc.desc
   let FormDenseSingle = vc.form
         | _ => Left "CPU register tiles require a single ordered product with no epilogue"
-  let RhsStrided _ stride = vc.rhsStorage
+  let RhsStrided transposed stride = vc.rhsStorage
         | _ => Left "CPU register tiles require a strided or transposed RHS"
   let Nothing = d.rowOffSlot
         | _ => Left "CPU row partitions take subviews with a common origin"
@@ -116,6 +143,15 @@ planDot hw fg vc seed = do
   b <- resolve fg stride
   c <- resolve fg vc.outStride
   part <- rowPartition d.outBufSlot m n c
+  checkSpan "output" d.outTy m n c 1 0
+  -- A zero free axis suppresses both inputs. A zero K only suppresses
+  -- the reads, so the output span above still covers every seed store.
+  case (m, n) of
+    (BoundNat (S _), BoundNat (S _)) => do
+      checkSpan "lhs" (reprElemTy d.lhs.repr) m k a 1 0
+      let (rows, cols) = if transposed then (n, k) else (k, n)
+      checkSpan "rhs" (reprElemTy d.rhs.repr) rows cols b 1 0
+    _ => Right ()
   let Right win = selectVerifiedContractionSchedule hw d
         | Left err => Left (show err)
   Right (OrderedDot (MkCpuDot d win src dst seed part k a b))
@@ -132,6 +168,7 @@ planCpuKernel hw kernel = do
   case fg.regions of
     [_, _, _] => do
       let Right op = parseArrayKernel kernel | Left err => Left (show err)
+      checkArray op
       Right (OrderedArray op)
     _ => do
       let Right (vc, seed) = parseSeededContraction fg | Left err => Left (show err)

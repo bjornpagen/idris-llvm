@@ -24,6 +24,19 @@ bound : AffineBound -> String
 bound (BoundArg i) = arg i
 bound (BoundNat n) = show n
 
+-- Quoted LLVM identifiers preserve source names such as Signal.sum'.
+-- Object symbols must not contain a NUL or a target control prefix.
+dispatchName : String -> Either String String
+dispatchName name =
+  let chars = unpack name in
+  if any (\c => ord c < 32) chars then Left "CPU kernel name contains a control character"
+  else Right ("@\"" ++ concatMap escape chars ++ "_dispatch\"")
+  where
+    escape : Char -> String
+    escape '"' = "\\22"
+    escape '\\' = "\\5C"
+    escape c = singleton c
+
 -- Every partition sees the original argument table. A dynamic extent
 -- can also be a stride or a reduction bound, so it keeps its full value.
 abiParams : Nat -> List (Ty, OwnershipMode) -> Either String (List String)
@@ -257,9 +270,10 @@ emitCpuContraction : HwProfile -> VerifiedKernel -> Either String String
 emitCpuContraction hw verified = do
   let fg = verified.graph
   kernel <- planCpuKernel hw verified
+  name <- dispatchName fg.fnName
   ps <- abiParams 0 fg.params
   let body = case kernel of
                OrderedDot op => dot op
                OrderedArray op => arrayBody op
-      entry = "define void @" ++ fg.fnName ++ "_dispatch(ptr %args, i64 %begin, i64 %end) {"
+      entry = "define void " ++ name ++ "(ptr %args, i64 %begin, i64 %end) {"
   pure (unlines ([entry, "entry:"] ++ ps ++ body ++ ["  ret void", "}"]))
