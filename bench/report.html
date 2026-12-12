@@ -1,0 +1,773 @@
+<!-- SPDX-License-Identifier: 0BSD -->
+<!-- Copyright (c) 2026 Bjorn Pagen -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>idris-llvm · The Computer Language Benchmarks Game</title>
+<style>
+:root {
+  --bg: #090d16;
+  --surface: #111827;
+  --surface-2: #162033;
+  --border: #1f2b42;
+  --text: #e6edf7;
+  --muted: #8b9bb8;
+  --accent: #38bdf8;
+  --good: #10b981;
+  --warn: #f59e0b;
+  --bad: #f43f5e;
+  --c-col: #94a3b8;
+  --mono: "SF Mono", ui-monospace, "Cascadia Code", Menlo, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: radial-gradient(1200px 600px at 15% -10%, #162447 0%, transparent 60%),
+              radial-gradient(900px 500px at 85% 0%, #0f293a 0%, transparent 55%),
+              var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+.wrap { max-width: 1380px; margin: 0 auto; padding: 32px 24px 64px; }
+header {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end;
+  gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 20px; margin-bottom: 26px;
+}
+.brand h1 {
+  margin: 0; font-size: 28px; font-weight: 750; letter-spacing: -0.025em;
+  background: linear-gradient(90deg, #f8fafc 0%, #7dd3fc 55%, #34d399 100%);
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+}
+.brand p { margin: 6px 0 0; color: var(--muted); font-size: 14px; }
+.meta-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+.pill {
+  font-family: var(--mono); font-size: 12px; color: #cbd5e1;
+  background: var(--surface); border: 1px solid var(--border);
+  padding: 5px 10px; border-radius: 999px;
+}
+.pill strong { color: var(--accent); }
+.kpi-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 16px; margin-bottom: 28px;
+}
+.kpi {
+  background: linear-gradient(180deg, rgba(22,32,51,0.92), rgba(17,24,39,0.96));
+  border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px;
+  box-shadow: 0 10px 28px rgba(0,0,0,0.28);
+}
+.kpi-label { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; }
+.kpi-val { font-size: 34px; font-weight: 800; letter-spacing: -0.03em; margin: 6px 0 4px; font-family: var(--mono); }
+.kpi-val.good { color: var(--good); }
+.kpi-val.accent { color: var(--accent); }
+.kpi-sub { font-size: 12.5px; color: var(--muted); }
+.badge {
+  display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: 0.05em;
+  padding: 2px 8px; border-radius: 999px; vertical-align: middle; margin-left: 8px;
+}
+.badge-good { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.35); }
+.badge-info { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.35); }
+.badge-warn { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
+.badge-bad { background: rgba(244,63,94,0.16); color: #fb7185; border: 1px solid rgba(244,63,94,0.35); }
+
+.controls {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+  gap: 12px; margin-bottom: 16px;
+}
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.tab {
+  background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+  padding: 8px 14px; border-radius: 10px; font-size: 13px; font-weight: 600;
+  cursor: pointer; transition: all 0.15s ease;
+}
+.tab:hover { border-color: #334155; color: var(--text); }
+.tab.active { background: rgba(56,189,248,0.15); border-color: var(--accent); color: #e0f2fe; }
+.search {
+  background: var(--surface); border: 1px solid var(--border); color: var(--text);
+  padding: 8px 12px; border-radius: 10px; font-size: 13px; min-width: 220px; outline: none;
+}
+.search:focus { border-color: var(--accent); }
+
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+  overflow: hidden; margin-bottom: 24px; box-shadow: 0 10px 28px rgba(0,0,0,0.22);
+}
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+thead th {
+  background: var(--surface-2); color: var(--muted); font-size: 11.5px;
+  text-transform: uppercase; letter-spacing: 0.06em; font-weight: 700;
+  padding: 12px 12px; text-align: right; border-bottom: 1px solid var(--border);
+  cursor: pointer; user-select: none; white-space: nowrap;
+}
+thead th:first-child, tbody td:first-child { text-align: left; padding-left: 16px; }
+thead th:hover { color: var(--text); }
+thead th.sorted { color: var(--accent); }
+tbody tr { border-bottom: 1px solid rgba(31,43,66,0.65); transition: background 0.1s; }
+tbody tr:hover { background: rgba(56,189,248,0.05); }
+tbody td { padding: 10px 12px; text-align: right; font-family: var(--mono); white-space: nowrap; }
+.bname { font-family: var(--sans); font-weight: 650; color: var(--text); font-size: 13.5px; }
+.bdesc { font-family: var(--sans); font-size: 11.5px; color: var(--muted); white-space: normal; max-width: 290px; }
+.binput { font-family: var(--mono); font-size: 11px; color: #7dd3fc; opacity: 0.85; }
+.ratio-good { color: #34d399; font-weight: 700; }
+.ratio-mid { color: #7dd3fc; font-weight: 600; }
+.ratio-slow { color: #fb7185; font-weight: 600; }
+.chez-sp { color: #38bdf8; font-weight: 700; }
+
+.mini-bars { display: flex; flex-direction: column; gap: 3px; min-width: 150px; }
+.bar-row { display: flex; align-items: center; gap: 6px; }
+.bar-track { flex: 1; height: 6px; background: rgba(148,163,184,0.12); border-radius: 4px; overflow: hidden; }
+.bar-fill { height: 100%; border-radius: 4px; }
+.bar-o { background: var(--accent); }
+.bar-c { background: var(--c-col); }
+.bar-z { background: var(--warn); }
+
+.charts-grid {
+  display: grid; grid-template-columns: 1fr; gap: 20px; margin-bottom: 28px;
+}
+.chart-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px;
+}
+.chart-svg { display: block; max-width: 100%; height: auto; }
+.svg-title { fill: var(--text); font-size: 15px; font-weight: 700; font-family: var(--sans); }
+.svg-sub { fill: var(--muted); font-size: 11.5px; font-family: var(--sans); }
+.svg-label { fill: #cbd5e1; font-size: 12px; font-family: var(--mono); }
+.svg-val { fill: var(--text); font-size: 11.5px; font-family: var(--mono); }
+.svg-tick { fill: var(--muted); font-size: 11px; font-family: var(--mono); }
+.svg-grid { stroke: rgba(148,163,184,0.16); stroke-width: 1; }
+.svg-zero { stroke: rgba(248,250,252,0.55); stroke-width: 1.5; stroke-dasharray: 4 3; }
+
+footer {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+  padding: 18px 22px; color: var(--muted); font-size: 12.5px;
+}
+footer h3 { margin: 0 0 10px; font-size: 13.5px; color: var(--text); }
+footer code { font-family: var(--mono); font-size: 12px; color: #bae6fd; background: rgba(56,189,248,0.08); padding: 1px 5px; border-radius: 4px; }
+.prov-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 8px 20px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>idris-llvm · The Computer Language Benchmarks Game</h1>
+      <p>Apples-to-apples native LLVM 24 (O3+LTO+lld) vs pinned <code>clang -O3 -flto</code> vs Stock Idris 2 on Chez Scheme · 100% Byte-Exact Verified</p>
+    </div>
+    <div class="meta-pills">
+      <span class="pill">commit <strong>2a6304b-dirty</strong></span>
+      <span class="pill"><strong>Apple M2 Max</strong> (12 CPUs)</span>
+      <span class="pill">arm64-apple-macosx14.0</span>
+      <span class="pill">2026-12-12 00:47 UTC</span>
+    </div>
+  </header>
+
+  <section class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">Official 10 CLBG · Geomean vs C <span class="badge badge-good">PARITY WITH C</span></div>
+      <div class="kpi-val good">1.00×</div>
+      <div class="kpi-sub">idris-llvm / clang -O3 -flto · 6/10 faster than or matching C (Full suite: 1.96×)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Official 10 CLBG · Speedup vs Chez</div>
+      <div class="kpi-val accent">7.8×</div>
+      <div class="kpi-sub">Geomean Chez / idris-llvm · Full suite (34 benches): 3.6× faster</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Peak Physical Memory vs Chez</div>
+      <div class="kpi-val accent">11.1× less</div>
+      <div class="kpi-sub">macOS kernel physical footprint (not RSS) · vs C: 0.90× (Full suite: 14.5× less than Chez)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Byte-Exact SHA-256 Verification</div>
+      <div class="kpi-val good">10/10 CLBG</div>
+      <div class="kpi-sub">Full suite: 34/34 idris-llvm · 33/34 Chez byte-exact vs C</div>
+    </div>
+  </section>
+
+  <div class="controls">
+    <div class="tabs" id="tabs">
+      <button class="tab active" data-filter="official">Official 10 Benchmarks Game (10)</button>
+      <button class="tab" data-filter="all">Full Suite (All 34)</button>
+      <button class="tab" data-filter="algorithms">Algorithms &amp; Variants</button>
+      <button class="tab" data-filter="parsing">Parsing &amp; Micro</button>
+    </div>
+    <input class="search" id="search" type="search" placeholder="Filter benchmarks..."/>
+  </div>
+
+  <div class="card">
+    <div class="table-wrap">
+      <table id="bench-table">
+        <thead>
+          <tr>
+            <th data-col="name">Benchmark</th>
+            <th data-col="ours_ms">idris-llvm</th>
+            <th data-col="c_ms">C (clang -O3)</th>
+            <th data-col="chez_ms">Idris 2 (Chez)</th>
+            <th data-col="vs_c">vs C</th>
+            <th data-col="vs_chez">vs Chez</th>
+            <th data-col="bars">Relative Time (log)</th>
+            <th data-col="ours_mem">Mem (ours)</th>
+            <th data-col="c_mem">Mem (C)</th>
+            <th data-col="chez_mem">Mem (Chez)</th>
+            <th data-col="ours_bin">Bin (KiB)</th>
+            <th data-col="verify">Stdout</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <section class="charts-grid" id="charts-official">
+    <div class="chart-card"><svg class="chart-svg" viewBox="0 0 830 358" width="100%" xmlns="http://www.w3.org/2000/svg">
+<text x="185" y="22" class="svg-title">Official 10 Benchmarks Game: Runtime vs C (clang -O3 -flto)</text>
+<text x="185" y="40" class="svg-sub">Log scale of idris-llvm / C (clang -O3 -flto). Left of 1.0× (green) = idris-llvm faster than C.</text>
+<line x1="305.2" y1="48" x2="305.2" y2="314" class="svg-grid"/>
+<text x="305.2" y="332" text-anchor="middle" class="svg-tick">0.5×</text>
+<line x1="445.0" y1="48" x2="445.0" y2="314" class="svg-zero"/>
+<text x="445.0" y="332" text-anchor="middle" class="svg-tick">1.0× (even)</text>
+<line x1="584.8" y1="48" x2="584.8" y2="314" class="svg-grid"/>
+<text x="584.8" y="332" text-anchor="middle" class="svg-tick">2×</text>
+<text x="175" y="71" text-anchor="end" class="svg-label">binary-trees</text>
+<rect x="361.2" y="59" width="83.8" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="71" text-anchor="start" class="svg-val">0.66× (1.52× faster)</text>
+<text x="175" y="97" text-anchor="end" class="svg-label">pidigits</text>
+<rect x="411.0" y="85" width="34.0" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="97" text-anchor="start" class="svg-val">0.85× (1.18× faster)</text>
+<text x="175" y="123" text-anchor="end" class="svg-label">fasta</text>
+<rect x="433.4" y="111" width="11.6" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="123" text-anchor="start" class="svg-val">0.94× (1.06× faster)</text>
+<text x="175" y="149" text-anchor="end" class="svg-label">mandelbrot</text>
+<rect x="435.3" y="137" width="9.7" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="149" text-anchor="start" class="svg-val">0.95× (1.05× faster)</text>
+<text x="175" y="175" text-anchor="end" class="svg-label">fannkuch-redux</text>
+<rect x="435.6" y="163" width="9.4" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="175" text-anchor="start" class="svg-val">0.95× (1.05× faster)</text>
+<text x="175" y="201" text-anchor="end" class="svg-label">spectral-norm</text>
+<rect x="436.6" y="189" width="8.4" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="201" text-anchor="start" class="svg-val">0.96× (1.04× faster)</text>
+<text x="175" y="227" text-anchor="end" class="svg-label">regex-redux</text>
+<rect x="445.0" y="215" width="16.0" height="15" rx="3" fill="#38bdf8"/>
+<text x="469.0" y="227" text-anchor="start" class="svg-val">1.08×</text>
+<text x="175" y="253" text-anchor="end" class="svg-label">n-body</text>
+<rect x="445.0" y="241" width="18.0" height="15" rx="3" fill="#38bdf8"/>
+<text x="471.0" y="253" text-anchor="start" class="svg-val">1.09×</text>
+<text x="175" y="279" text-anchor="end" class="svg-label">k-nucleotide</text>
+<rect x="445.0" y="267" width="48.5" height="15" rx="3" fill="#38bdf8"/>
+<text x="501.5" y="279" text-anchor="start" class="svg-val">1.27×</text>
+<text x="175" y="305" text-anchor="end" class="svg-label">reverse-complement</text>
+<rect x="445.0" y="293" width="83.9" height="15" rx="3" fill="#38bdf8"/>
+<text x="536.9" y="305" text-anchor="start" class="svg-val">1.52×</text>
+</svg></div>
+    <div class="chart-card"><svg class="chart-svg" viewBox="0 0 820 358" width="100%" xmlns="http://www.w3.org/2000/svg">
+<text x="185" y="22" class="svg-title">Official 10 Benchmarks Game: Speedup over Idris 2 (Chez Scheme)</text>
+<text x="185" y="40" class="svg-sub">Log scale speedup (Chez / idris-llvm). Higher is faster for idris-llvm.</text>
+<line x1="185.0" y1="48" x2="185.0" y2="314" class="svg-zero"/>
+<text x="185.0" y="332" text-anchor="middle" class="svg-tick">1×</text>
+<line x1="278.0" y1="48" x2="278.0" y2="314" class="svg-grid"/>
+<text x="278.0" y="332" text-anchor="middle" class="svg-tick">2×</text>
+<line x1="400.8" y1="48" x2="400.8" y2="314" class="svg-grid"/>
+<text x="400.8" y="332" text-anchor="middle" class="svg-tick">5×</text>
+<line x1="493.8" y1="48" x2="493.8" y2="314" class="svg-grid"/>
+<text x="493.8" y="332" text-anchor="middle" class="svg-tick">10×</text>
+<line x1="616.7" y1="48" x2="616.7" y2="314" class="svg-grid"/>
+<text x="616.7" y="332" text-anchor="middle" class="svg-tick">25×</text>
+<text x="175" y="71" text-anchor="end" class="svg-label">n-body</text>
+<rect x="185.0" y="59" width="452.2" height="15" rx="3" fill="#38bdf8"/>
+<text x="645.2" y="71" text-anchor="start" class="svg-val">29.1×</text>
+<text x="175" y="97" text-anchor="end" class="svg-label">spectral-norm</text>
+<rect x="185.0" y="85" width="397.1" height="15" rx="3" fill="#38bdf8"/>
+<text x="590.1" y="97" text-anchor="start" class="svg-val">19.3×</text>
+<text x="175" y="123" text-anchor="end" class="svg-label">fannkuch-redux</text>
+<rect x="185.0" y="111" width="365.4" height="15" rx="3" fill="#38bdf8"/>
+<text x="558.4" y="123" text-anchor="start" class="svg-val">15.3×</text>
+<text x="175" y="149" text-anchor="end" class="svg-label">mandelbrot</text>
+<rect x="185.0" y="137" width="326.4" height="15" rx="3" fill="#38bdf8"/>
+<text x="519.4" y="149" text-anchor="start" class="svg-val">11.4×</text>
+<text x="175" y="175" text-anchor="end" class="svg-label">pidigits</text>
+<rect x="185.0" y="163" width="321.7" height="15" rx="3" fill="#38bdf8"/>
+<text x="514.7" y="175" text-anchor="start" class="svg-val">11.0×</text>
+<text x="175" y="201" text-anchor="end" class="svg-label">k-nucleotide</text>
+<rect x="185.0" y="189" width="293.5" height="15" rx="3" fill="#38bdf8"/>
+<text x="486.5" y="201" text-anchor="start" class="svg-val">8.92×</text>
+<text x="175" y="227" text-anchor="end" class="svg-label">reverse-complement</text>
+<rect x="185.0" y="215" width="216.0" height="15" rx="3" fill="#38bdf8"/>
+<text x="409.0" y="227" text-anchor="start" class="svg-val">5.01×</text>
+<text x="175" y="253" text-anchor="end" class="svg-label">regex-redux</text>
+<rect x="185.0" y="241" width="191.4" height="15" rx="3" fill="#38bdf8"/>
+<text x="384.4" y="253" text-anchor="start" class="svg-val">4.17×</text>
+<text x="175" y="279" text-anchor="end" class="svg-label">fasta</text>
+<rect x="185.0" y="267" width="138.2" height="15" rx="3" fill="#38bdf8"/>
+<text x="331.2" y="279" text-anchor="start" class="svg-val">2.80×</text>
+<text x="175" y="305" text-anchor="end" class="svg-label">binary-trees</text>
+<rect x="185.0" y="293" width="61.6" height="15" rx="3" fill="#38bdf8"/>
+<text x="254.6" y="305" text-anchor="start" class="svg-val">1.58×</text>
+</svg></div>
+    <div class="chart-card"><svg class="chart-svg" viewBox="0 0 830 404" width="100%" xmlns="http://www.w3.org/2000/svg">
+<text x="185" y="22" class="svg-title">Official 10 Benchmarks Game: Peak Physical Memory Footprint (log scale)</text>
+<rect x="185" y="34" width="10" height="10" rx="2" fill="#38bdf8"/><text x="200" y="43" class="svg-sub">idris-llvm</text>
+<rect x="280" y="34" width="10" height="10" rx="2" fill="#94a3b8"/><text x="295" y="43" class="svg-sub">C (clang -O3)</text>
+<rect x="400" y="34" width="10" height="10" rx="2" fill="#f59e0b"/><text x="415" y="43" class="svg-sub">Idris 2 (Chez)</text>
+<line x1="185.0" y1="54" x2="185.0" y2="360" class="svg-grid"/>
+<text x="185.0" y="378" text-anchor="middle" class="svg-tick">1000 KiB</text>
+<line x1="320.0" y1="54" x2="320.0" y2="360" class="svg-grid"/>
+<text x="320.0" y="378" text-anchor="middle" class="svg-tick">9.77 MiB</text>
+<line x1="455.0" y1="54" x2="455.0" y2="360" class="svg-grid"/>
+<text x="455.0" y="378" text-anchor="middle" class="svg-tick">97.7 MiB</text>
+<line x1="590.0" y1="54" x2="590.0" y2="360" class="svg-grid"/>
+<text x="590.0" y="378" text-anchor="middle" class="svg-tick">976.6 MiB</text>
+<line x1="725.0" y1="54" x2="725.0" y2="360" class="svg-grid"/>
+<text x="725.0" y="378" text-anchor="middle" class="svg-tick">9.54 GiB</text>
+<text x="175" y="79" text-anchor="end" class="svg-label">binary-trees</text>
+<rect x="185" y="64" width="270.2" height="6" rx="2" fill="#38bdf8"><title>binary-trees: 98.0 MiB</title></rect>
+<rect x="185" y="71" width="286.7" height="6" rx="2" fill="#94a3b8"><title>binary-trees: 129.8 MiB</title></rect>
+<rect x="185" y="78" width="321.3" height="6" rx="2" fill="#f59e0b"><title>binary-trees: 234.4 MiB</title></rect>
+<text x="733" y="78" class="svg-val">98.0 MiB</text>
+<text x="175" y="109" text-anchor="end" class="svg-label">fannkuch-redux</text>
+<rect x="185" y="94" width="18.7" height="6" rx="2" fill="#38bdf8"><title>fannkuch-redux: 1.34 MiB</title></rect>
+<rect x="185" y="101" width="9.9" height="6" rx="2" fill="#94a3b8"><title>fannkuch-redux: 1.16 MiB</title></rect>
+<rect x="185" y="108" width="229.8" height="6" rx="2" fill="#f59e0b"><title>fannkuch-redux: 49.2 MiB</title></rect>
+<text x="733" y="108" class="svg-val">1.34 MiB</text>
+<text x="175" y="139" text-anchor="end" class="svg-label">fasta</text>
+<rect x="185" y="124" width="22.0" height="6" rx="2" fill="#38bdf8"><title>fasta: 1.42 MiB</title></rect>
+<rect x="185" y="131" width="9.9" height="6" rx="2" fill="#94a3b8"><title>fasta: 1.16 MiB</title></rect>
+<rect x="185" y="138" width="229.7" height="6" rx="2" fill="#f59e0b"><title>fasta: 49.1 MiB</title></rect>
+<text x="733" y="138" class="svg-val">1.42 MiB</text>
+<text x="175" y="169" text-anchor="end" class="svg-label">k-nucleotide</text>
+<rect x="185" y="154" width="350.7" height="6" rx="2" fill="#38bdf8"><title>k-nucleotide: 386.6 MiB</title></rect>
+<rect x="185" y="161" width="444.2" height="6" rx="2" fill="#94a3b8"><title>k-nucleotide: 1.86 GiB</title></rect>
+<rect x="185" y="168" width="402.0" height="6" rx="2" fill="#f59e0b"><title>k-nucleotide: 928.6 MiB</title></rect>
+<text x="733" y="168" class="svg-val">386.6 MiB</text>
+<text x="175" y="199" text-anchor="end" class="svg-label">mandelbrot</text>
+<rect x="185" y="184" width="18.7" height="6" rx="2" fill="#38bdf8"><title>mandelbrot: 1.34 MiB</title></rect>
+<rect x="185" y="191" width="9.1" height="6" rx="2" fill="#94a3b8"><title>mandelbrot: 1.14 MiB</title></rect>
+<rect x="185" y="198" width="229.7" height="6" rx="2" fill="#f59e0b"><title>mandelbrot: 49.1 MiB</title></rect>
+<text x="733" y="198" class="svg-val">1.34 MiB</text>
+<text x="175" y="229" text-anchor="end" class="svg-label">n-body</text>
+<rect x="185" y="214" width="20.7" height="6" rx="2" fill="#38bdf8"><title>n-body: 1.39 MiB</title></rect>
+<rect x="185" y="221" width="10.7" height="6" rx="2" fill="#94a3b8"><title>n-body: 1.17 MiB</title></rect>
+<rect x="185" y="228" width="229.8" height="6" rx="2" fill="#f59e0b"><title>n-body: 49.2 MiB</title></rect>
+<text x="733" y="228" class="svg-val">1.39 MiB</text>
+<text x="175" y="259" text-anchor="end" class="svg-label">pidigits</text>
+<rect x="185" y="244" width="95.0" height="6" rx="2" fill="#38bdf8"><title>pidigits: 4.94 MiB</title></rect>
+<rect x="185" y="251" width="80.6" height="6" rx="2" fill="#94a3b8"><title>pidigits: 3.86 MiB</title></rect>
+<rect x="185" y="258" width="229.7" height="6" rx="2" fill="#f59e0b"><title>pidigits: 49.1 MiB</title></rect>
+<text x="733" y="258" class="svg-val">4.94 MiB</text>
+<text x="175" y="289" text-anchor="end" class="svg-label">regex-redux</text>
+<rect x="185" y="274" width="285.2" height="6" rx="2" fill="#38bdf8"><title>regex-redux: 126.5 MiB</title></rect>
+<rect x="185" y="281" width="323.4" height="6" rx="2" fill="#94a3b8"><title>regex-redux: 242.7 MiB</title></rect>
+<rect x="185" y="288" width="374.8" height="6" rx="2" fill="#f59e0b"><title>regex-redux: 583.3 MiB</title></rect>
+<text x="733" y="288" class="svg-val">126.5 MiB</text>
+<text x="175" y="319" text-anchor="end" class="svg-label">reverse-complement</text>
+<rect x="185" y="304" width="365.9" height="6" rx="2" fill="#38bdf8"><title>reverse-complement: 501.2 MiB</title></rect>
+<rect x="185" y="311" width="347.3" height="6" rx="2" fill="#94a3b8"><title>reverse-complement: 365.0 MiB</title></rect>
+<rect x="185" y="318" width="408.9" height="6" rx="2" fill="#f59e0b"><title>reverse-complement: 1.02 GiB</title></rect>
+<text x="733" y="318" class="svg-val">501.2 MiB</text>
+<text x="175" y="349" text-anchor="end" class="svg-label">spectral-norm</text>
+<rect x="185" y="334" width="27.6" height="6" rx="2" fill="#38bdf8"><title>spectral-norm: 1.56 MiB</title></rect>
+<rect x="185" y="341" width="16.6" height="6" rx="2" fill="#94a3b8"><title>spectral-norm: 1.30 MiB</title></rect>
+<rect x="185" y="348" width="229.7" height="6" rx="2" fill="#f59e0b"><title>spectral-norm: 49.1 MiB</title></rect>
+<text x="733" y="348" class="svg-val">1.56 MiB</text>
+</svg></div>
+  </section>
+
+  <section class="charts-grid" id="charts-all" style="display:none">
+    <div class="chart-card"><svg class="chart-svg" viewBox="0 0 830 982" width="100%" xmlns="http://www.w3.org/2000/svg">
+<text x="185" y="22" class="svg-title">Full Suite (34 Benchmarks): Runtime vs C (clang -O3 -flto)</text>
+<text x="185" y="40" class="svg-sub">Log scale of idris-llvm / C (clang -O3 -flto). Left of 1.0× (green) = idris-llvm faster than C.</text>
+<line x1="342.9" y1="48" x2="342.9" y2="938" class="svg-grid"/>
+<text x="342.9" y="956" text-anchor="middle" class="svg-tick">0.2×</text>
+<line x1="401.0" y1="48" x2="401.0" y2="938" class="svg-grid"/>
+<text x="401.0" y="956" text-anchor="middle" class="svg-tick">0.5×</text>
+<line x1="445.0" y1="48" x2="445.0" y2="938" class="svg-zero"/>
+<text x="445.0" y="956" text-anchor="middle" class="svg-tick">1.0× (even)</text>
+<line x1="489.0" y1="48" x2="489.0" y2="938" class="svg-grid"/>
+<text x="489.0" y="956" text-anchor="middle" class="svg-tick">2×</text>
+<line x1="547.1" y1="48" x2="547.1" y2="938" class="svg-grid"/>
+<text x="547.1" y="956" text-anchor="middle" class="svg-tick">5×</text>
+<line x1="591.1" y1="48" x2="591.1" y2="938" class="svg-grid"/>
+<text x="591.1" y="956" text-anchor="middle" class="svg-tick">10×</text>
+<line x1="693.2" y1="48" x2="693.2" y2="938" class="svg-grid"/>
+<text x="693.2" y="956" text-anchor="middle" class="svg-tick">50×</text>
+<text x="175" y="71" text-anchor="end" class="svg-label">binary-trees</text>
+<rect x="418.6" y="59" width="26.4" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="71" text-anchor="start" class="svg-val">0.66× (1.52× faster)</text>
+<text x="175" y="97" text-anchor="end" class="svg-label">deriv</text>
+<rect x="421.3" y="85" width="23.7" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="97" text-anchor="start" class="svg-val">0.69× (1.45× faster)</text>
+<text x="175" y="123" text-anchor="end" class="svg-label">ack</text>
+<rect x="423.4" y="111" width="21.6" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="123" text-anchor="start" class="svg-val">0.71× (1.40× faster)</text>
+<text x="175" y="149" text-anchor="end" class="svg-label">pidigits</text>
+<rect x="434.3" y="137" width="10.7" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="149" text-anchor="start" class="svg-val">0.85× (1.18× faster)</text>
+<text x="175" y="175" text-anchor="end" class="svg-label">nqueens</text>
+<rect x="436.4" y="163" width="8.6" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="175" text-anchor="start" class="svg-val">0.87× (1.14× faster)</text>
+<text x="175" y="201" text-anchor="end" class="svg-label">fasta-redux</text>
+<rect x="438.9" y="189" width="6.1" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="201" text-anchor="start" class="svg-val">0.91× (1.10× faster)</text>
+<text x="175" y="227" text-anchor="end" class="svg-label">fasta</text>
+<rect x="441.4" y="215" width="3.6" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="227" text-anchor="start" class="svg-val">0.94× (1.06× faster)</text>
+<text x="175" y="253" text-anchor="end" class="svg-label">mandelbrot</text>
+<rect x="441.9" y="241" width="3.1" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="253" text-anchor="start" class="svg-val">0.95× (1.05× faster)</text>
+<text x="175" y="279" text-anchor="end" class="svg-label">fannkuch-redux</text>
+<rect x="442.1" y="267" width="2.9" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="279" text-anchor="start" class="svg-val">0.95× (1.05× faster)</text>
+<text x="175" y="305" text-anchor="end" class="svg-label">spectral-norm</text>
+<rect x="442.4" y="293" width="2.6" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="305" text-anchor="start" class="svg-val">0.96× (1.04× faster)</text>
+<text x="175" y="331" text-anchor="end" class="svg-label">collatz</text>
+<rect x="444.0" y="319" width="2.0" height="15" rx="3" fill="#10b981"/>
+<text x="453.0" y="331" text-anchor="start" class="svg-val">0.99× (1.02× faster)</text>
+<text x="175" y="357" text-anchor="end" class="svg-label">mandelbrot-count</text>
+<rect x="445.0" y="345" width="2.0" height="15" rx="3" fill="#10b981"/>
+<text x="453.8" y="357" text-anchor="start" class="svg-val">1.01×</text>
+<text x="175" y="383" text-anchor="end" class="svg-label">harmonic</text>
+<rect x="445.0" y="371" width="2.0" height="15" rx="3" fill="#10b981"/>
+<text x="454.8" y="383" text-anchor="start" class="svg-val">1.03×</text>
+<text x="175" y="409" text-anchor="end" class="svg-label">json-lines</text>
+<rect x="445.0" y="397" width="2.4" height="15" rx="3" fill="#10b981"/>
+<text x="455.4" y="409" text-anchor="start" class="svg-val">1.04×</text>
+<text x="175" y="435" text-anchor="end" class="svg-label">regex-redux</text>
+<rect x="445.0" y="423" width="5.0" height="15" rx="3" fill="#38bdf8"/>
+<text x="458.0" y="435" text-anchor="start" class="svg-val">1.08×</text>
+<text x="175" y="461" text-anchor="end" class="svg-label">n-body</text>
+<rect x="445.0" y="449" width="5.7" height="15" rx="3" fill="#38bdf8"/>
+<text x="458.7" y="461" text-anchor="start" class="svg-val">1.09×</text>
+<text x="175" y="487" text-anchor="end" class="svg-label">cfold</text>
+<rect x="445.0" y="475" width="7.3" height="15" rx="3" fill="#38bdf8"/>
+<text x="460.3" y="487" text-anchor="start" class="svg-val">1.12×</text>
+<text x="175" y="513" text-anchor="end" class="svg-label">meteor-contest</text>
+<rect x="445.0" y="501" width="11.8" height="15" rx="3" fill="#38bdf8"/>
+<text x="464.8" y="513" text-anchor="start" class="svg-val">1.20×</text>
+<text x="175" y="539" text-anchor="end" class="svg-label">k-nucleotide</text>
+<rect x="445.0" y="527" width="15.3" height="15" rx="3" fill="#38bdf8"/>
+<text x="468.3" y="539" text-anchor="start" class="svg-val">1.27×</text>
+<text x="175" y="565" text-anchor="end" class="svg-label">rbtree-ck</text>
+<rect x="445.0" y="553" width="19.2" height="15" rx="3" fill="#38bdf8"/>
+<text x="472.2" y="565" text-anchor="start" class="svg-val">1.35×</text>
+<text x="175" y="591" text-anchor="end" class="svg-label">chameneos-redux</text>
+<rect x="445.0" y="579" width="24.8" height="15" rx="3" fill="#38bdf8"/>
+<text x="477.8" y="591" text-anchor="start" class="svg-val">1.48×</text>
+<text x="175" y="617" text-anchor="end" class="svg-label">reverse-complement</text>
+<rect x="445.0" y="605" width="26.4" height="15" rx="3" fill="#38bdf8"/>
+<text x="479.4" y="617" text-anchor="start" class="svg-val">1.52×</text>
+<text x="175" y="643" text-anchor="end" class="svg-label">rbtree</text>
+<rect x="445.0" y="631" width="28.1" height="15" rx="3" fill="#38bdf8"/>
+<text x="481.1" y="643" text-anchor="start" class="svg-val">1.56×</text>
+<text x="175" y="669" text-anchor="end" class="svg-label">fib</text>
+<rect x="445.0" y="657" width="54.0" height="15" rx="3" fill="#f43f5e"/>
+<text x="507.0" y="669" text-anchor="start" class="svg-val">2.34×</text>
+<text x="175" y="695" text-anchor="end" class="svg-label">thread-ring</text>
+<rect x="445.0" y="683" width="72.5" height="15" rx="3" fill="#f43f5e"/>
+<text x="525.5" y="695" text-anchor="start" class="svg-val">3.13×</text>
+<text x="175" y="721" text-anchor="end" class="svg-label">tak</text>
+<rect x="445.0" y="709" width="86.4" height="15" rx="3" fill="#f43f5e"/>
+<text x="539.4" y="721" text-anchor="start" class="svg-val">3.91×</text>
+<text x="175" y="747" text-anchor="end" class="svg-label">spectral-norm-linear</text>
+<rect x="445.0" y="735" width="86.5" height="15" rx="3" fill="#f43f5e"/>
+<text x="539.5" y="747" text-anchor="start" class="svg-val">3.91×</text>
+<text x="175" y="773" text-anchor="end" class="svg-label">qsort</text>
+<rect x="445.0" y="761" width="90.1" height="15" rx="3" fill="#f43f5e"/>
+<text x="543.1" y="773" text-anchor="start" class="svg-val">4.14×</text>
+<text x="175" y="799" text-anchor="end" class="svg-label">json-hand</text>
+<rect x="445.0" y="787" width="91.3" height="15" rx="3" fill="#f43f5e"/>
+<text x="544.3" y="799" text-anchor="start" class="svg-val">4.21×</text>
+<text x="175" y="825" text-anchor="end" class="svg-label">fannkuch-linear</text>
+<rect x="445.0" y="813" width="115.1" height="15" rx="3" fill="#f43f5e"/>
+<text x="568.1" y="825" text-anchor="start" class="svg-val">6.14×</text>
+<text x="175" y="851" text-anchor="end" class="svg-label">unionfind</text>
+<rect x="445.0" y="839" width="128.2" height="15" rx="3" fill="#f43f5e"/>
+<text x="581.2" y="851" text-anchor="start" class="svg-val">7.54×</text>
+<text x="175" y="877" text-anchor="end" class="svg-label">json-linear</text>
+<rect x="445.0" y="865" width="220.7" height="15" rx="3" fill="#f43f5e"/>
+<text x="673.7" y="877" text-anchor="start" class="svg-val">32.44×</text>
+<text x="175" y="903" text-anchor="end" class="svg-label">json-bytes</text>
+<rect x="445.0" y="891" width="230.9" height="15" rx="3" fill="#f43f5e"/>
+<text x="683.9" y="903" text-anchor="start" class="svg-val">38.06×</text>
+<text x="175" y="929" text-anchor="end" class="svg-label">json-comb</text>
+<rect x="445.0" y="917" width="232.1" height="15" rx="3" fill="#f43f5e"/>
+<text x="685.1" y="929" text-anchor="start" class="svg-val">38.82×</text>
+</svg></div>
+    <div class="chart-card"><svg class="chart-svg" viewBox="0 0 820 956" width="100%" xmlns="http://www.w3.org/2000/svg">
+<text x="185" y="22" class="svg-title">Full Suite (34 Benchmarks): Speedup over Idris 2 (Chez Scheme)</text>
+<text x="185" y="40" class="svg-sub">Log scale speedup (Chez / idris-llvm). Higher is faster for idris-llvm.</text>
+<line x1="220.8" y1="48" x2="220.8" y2="912" class="svg-zero"/>
+<text x="220.8" y="930" text-anchor="middle" class="svg-tick">1×</text>
+<line x1="307.3" y1="48" x2="307.3" y2="912" class="svg-grid"/>
+<text x="307.3" y="930" text-anchor="middle" class="svg-tick">2×</text>
+<line x1="421.7" y1="48" x2="421.7" y2="912" class="svg-grid"/>
+<text x="421.7" y="930" text-anchor="middle" class="svg-tick">5×</text>
+<line x1="508.3" y1="48" x2="508.3" y2="912" class="svg-grid"/>
+<text x="508.3" y="930" text-anchor="middle" class="svg-tick">10×</text>
+<line x1="622.7" y1="48" x2="622.7" y2="912" class="svg-grid"/>
+<text x="622.7" y="930" text-anchor="middle" class="svg-tick">25×</text>
+<text x="175" y="71" text-anchor="end" class="svg-label">n-body</text>
+<rect x="220.8" y="59" width="421.1" height="15" rx="3" fill="#38bdf8"/>
+<text x="649.8" y="71" text-anchor="start" class="svg-val">29.1×</text>
+<text x="175" y="97" text-anchor="end" class="svg-label">spectral-norm</text>
+<rect x="220.8" y="85" width="369.8" height="15" rx="3" fill="#38bdf8"/>
+<text x="598.6" y="97" text-anchor="start" class="svg-val">19.3×</text>
+<text x="175" y="123" text-anchor="end" class="svg-label">fannkuch-redux</text>
+<rect x="220.8" y="111" width="340.2" height="15" rx="3" fill="#38bdf8"/>
+<text x="569.0" y="123" text-anchor="start" class="svg-val">15.3×</text>
+<text x="175" y="149" text-anchor="end" class="svg-label">mandelbrot</text>
+<rect x="220.8" y="137" width="304.0" height="15" rx="3" fill="#38bdf8"/>
+<text x="532.7" y="149" text-anchor="start" class="svg-val">11.4×</text>
+<text x="175" y="175" text-anchor="end" class="svg-label">pidigits</text>
+<rect x="220.8" y="163" width="299.6" height="15" rx="3" fill="#38bdf8"/>
+<text x="528.3" y="175" text-anchor="start" class="svg-val">11.0×</text>
+<text x="175" y="201" text-anchor="end" class="svg-label">mandelbrot-count</text>
+<rect x="220.8" y="189" width="296.9" height="15" rx="3" fill="#38bdf8"/>
+<text x="525.7" y="201" text-anchor="start" class="svg-val">10.8×</text>
+<text x="175" y="227" text-anchor="end" class="svg-label">harmonic</text>
+<rect x="220.8" y="215" width="293.9" height="15" rx="3" fill="#38bdf8"/>
+<text x="522.6" y="227" text-anchor="start" class="svg-val">10.5×</text>
+<text x="175" y="253" text-anchor="end" class="svg-label">collatz</text>
+<rect x="220.8" y="241" width="288.6" height="15" rx="3" fill="#38bdf8"/>
+<text x="517.3" y="253" text-anchor="start" class="svg-val">10.1×</text>
+<text x="175" y="279" text-anchor="end" class="svg-label">k-nucleotide</text>
+<rect x="220.8" y="267" width="273.3" height="15" rx="3" fill="#38bdf8"/>
+<text x="502.0" y="279" text-anchor="start" class="svg-val">8.92×</text>
+<text x="175" y="305" text-anchor="end" class="svg-label">qsort</text>
+<rect x="220.8" y="293" width="238.9" height="15" rx="3" fill="#38bdf8"/>
+<text x="467.7" y="305" text-anchor="start" class="svg-val">6.77×</text>
+<text x="175" y="331" text-anchor="end" class="svg-label">json-lines</text>
+<rect x="220.8" y="319" width="203.9" height="15" rx="3" fill="#38bdf8"/>
+<text x="432.7" y="331" text-anchor="start" class="svg-val">5.12×</text>
+<text x="175" y="357" text-anchor="end" class="svg-label">reverse-complement</text>
+<rect x="220.8" y="345" width="201.2" height="15" rx="3" fill="#38bdf8"/>
+<text x="429.9" y="357" text-anchor="start" class="svg-val">5.01×</text>
+<text x="175" y="383" text-anchor="end" class="svg-label">meteor-contest</text>
+<rect x="220.8" y="371" width="195.8" height="15" rx="3" fill="#38bdf8"/>
+<text x="424.6" y="383" text-anchor="start" class="svg-val">4.80×</text>
+<text x="175" y="409" text-anchor="end" class="svg-label">regex-redux</text>
+<rect x="220.8" y="397" width="178.2" height="15" rx="3" fill="#38bdf8"/>
+<text x="407.0" y="409" text-anchor="start" class="svg-val">4.17×</text>
+<text x="175" y="435" text-anchor="end" class="svg-label">thread-ring</text>
+<rect x="220.8" y="423" width="165.1" height="15" rx="3" fill="#38bdf8"/>
+<text x="393.9" y="435" text-anchor="start" class="svg-val">3.75×</text>
+<text x="175" y="461" text-anchor="end" class="svg-label">nqueens</text>
+<rect x="220.8" y="449" width="147.2" height="15" rx="3" fill="#38bdf8"/>
+<text x="375.9" y="461" text-anchor="start" class="svg-val">3.25×</text>
+<text x="175" y="487" text-anchor="end" class="svg-label">json-hand</text>
+<rect x="220.8" y="475" width="138.7" height="15" rx="3" fill="#38bdf8"/>
+<text x="367.5" y="487" text-anchor="start" class="svg-val">3.04×</text>
+<text x="175" y="513" text-anchor="end" class="svg-label">spectral-norm-linear</text>
+<rect x="220.8" y="501" width="138.2" height="15" rx="3" fill="#38bdf8"/>
+<text x="367.0" y="513" text-anchor="start" class="svg-val">3.02×</text>
+<text x="175" y="539" text-anchor="end" class="svg-label">cfold</text>
+<rect x="220.8" y="527" width="135.2" height="15" rx="3" fill="#38bdf8"/>
+<text x="364.0" y="539" text-anchor="start" class="svg-val">2.95×</text>
+<text x="175" y="565" text-anchor="end" class="svg-label">fasta</text>
+<rect x="220.8" y="553" width="128.7" height="15" rx="3" fill="#38bdf8"/>
+<text x="357.5" y="565" text-anchor="start" class="svg-val">2.80×</text>
+<text x="175" y="591" text-anchor="end" class="svg-label">fasta-redux</text>
+<rect x="220.8" y="579" width="127.3" height="15" rx="3" fill="#38bdf8"/>
+<text x="356.0" y="591" text-anchor="start" class="svg-val">2.77×</text>
+<text x="175" y="617" text-anchor="end" class="svg-label">rbtree-ck</text>
+<rect x="220.8" y="605" width="113.1" height="15" rx="3" fill="#38bdf8"/>
+<text x="341.9" y="617" text-anchor="start" class="svg-val">2.47×</text>
+<text x="175" y="643" text-anchor="end" class="svg-label">deriv</text>
+<rect x="220.8" y="631" width="80.1" height="15" rx="3" fill="#38bdf8"/>
+<text x="308.9" y="643" text-anchor="start" class="svg-val">1.90×</text>
+<text x="175" y="669" text-anchor="end" class="svg-label">unionfind</text>
+<rect x="220.8" y="657" width="70.0" height="15" rx="3" fill="#38bdf8"/>
+<text x="298.8" y="669" text-anchor="start" class="svg-val">1.75×</text>
+<text x="175" y="695" text-anchor="end" class="svg-label">fib</text>
+<rect x="220.8" y="683" width="60.9" height="15" rx="3" fill="#38bdf8"/>
+<text x="289.7" y="695" text-anchor="start" class="svg-val">1.63×</text>
+<text x="175" y="721" text-anchor="end" class="svg-label">binary-trees</text>
+<rect x="220.8" y="709" width="57.3" height="15" rx="3" fill="#38bdf8"/>
+<text x="286.1" y="721" text-anchor="start" class="svg-val">1.58×</text>
+<text x="175" y="747" text-anchor="end" class="svg-label">rbtree</text>
+<rect x="220.8" y="735" width="34.5" height="15" rx="3" fill="#38bdf8"/>
+<text x="263.3" y="747" text-anchor="start" class="svg-val">1.32×</text>
+<text x="175" y="773" text-anchor="end" class="svg-label">chameneos-redux</text>
+<rect x="220.8" y="761" width="32.6" height="15" rx="3" fill="#38bdf8"/>
+<text x="261.4" y="773" text-anchor="start" class="svg-val">1.30×</text>
+<text x="175" y="799" text-anchor="end" class="svg-label">ack</text>
+<rect x="220.8" y="787" width="25.6" height="15" rx="3" fill="#38bdf8"/>
+<text x="254.4" y="799" text-anchor="start" class="svg-val">1.23×</text>
+<text x="175" y="825" text-anchor="end" class="svg-label">tak</text>
+<rect x="209.7" y="813" width="11.0" height="15" rx="3" fill="#f43f5e"/>
+<text x="228.8" y="825" text-anchor="start" class="svg-val">0.92×</text>
+<text x="175" y="851" text-anchor="end" class="svg-label">json-bytes</text>
+<rect x="199.4" y="839" width="21.4" height="15" rx="3" fill="#f43f5e"/>
+<text x="228.8" y="851" text-anchor="start" class="svg-val">0.84×</text>
+<text x="175" y="877" text-anchor="end" class="svg-label">json-comb</text>
+<rect x="190.6" y="865" width="30.1" height="15" rx="3" fill="#f43f5e"/>
+<text x="228.8" y="877" text-anchor="start" class="svg-val">0.79×</text>
+<text x="175" y="903" text-anchor="end" class="svg-label">json-linear</text>
+<rect x="185.0" y="891" width="35.8" height="15" rx="3" fill="#f43f5e"/>
+<text x="228.8" y="903" text-anchor="start" class="svg-val">0.75×</text>
+</svg></div>
+  </section>
+
+  <footer>
+    <h3>Provenance &amp; Methodology</h3>
+    <p>Every benchmark compiles from the identical Idris 2 source (<code>Main.idr</code>, zero <code>believe_me</code>) on both <code>idris-llvm</code> and stock Idris 2 (Chez Scheme), and is verified byte-for-byte via SHA-256 against the sibling <code>main.c</code> compiled with pinned LLVM 24 <code>clang -O3 -mcpu=apple-m1+nossbs -flto -ffp-contract=off</code> and identical linker flags. Memory is kernel peak physical footprint via <code>tools/host.sh peak_memory</code> (never RSS). Reproduce with <code>python3 bench/game.py</code>.</p>
+    <div class="prov-grid">
+      <div><strong>Backend:</strong> <code>compiler/uop/build/exec/idris-llvm</code></div>
+      <div><strong>C Compiler:</strong> <code>clang version 24.0.0git (https://github.com/llvm/llvm-project.git a0aba9f5545f1c1c1f893aad05ce715311d05bec)</code></div>
+      <div><strong>Stock Idris 2:</strong> <code>Idris 2, version 0.8.0-cecc1d5d9</code></div>
+      <div><strong>Chez Scheme:</strong> <code>10.4.1</code></div>
+      <div><strong>Host OS:</strong> <code>Darwin 27.2.0 (arm64)</code></div>
+      <div><strong>Timing Policy:</strong> median of 3 direct runs (1 warmup; slow runs &ge; 5.0s adaptively capped)</div>
+    </div>
+  </footer>
+</div>
+
+<script>
+const DATA = {"schema_version":1,"provenance":{"timestamp_utc":"2026-12-12 00:47 UTC","git_revision":"2a6304b-dirty","os":"Darwin 27.2.0 (arm64)","cpu":"Apple M2 Max","ncpu":12,"target_triple":"arm64-apple-macosx14.0","cpu_flags":"-mcpu=apple-m1+nossbs","link_flags":"--target=arm64-apple-macosx14.0 -flto -fuse-ld=lld -Wl,-dead_strip -Wl,--icf=all /Users/bjorn/Documents/idris-llvm/.toolchain/sysroot/usr/lib/libgmp.a","backend_path":"compiler/uop/build/exec/idris-llvm","clang_version":"clang version 24.0.0git (https://github.com/llvm/llvm-project.git a0aba9f5545f1c1c1f893aad05ce715311d05bec)","idris2_version":"Idris 2, version 0.8.0-cecc1d5d9","chez_version":"10.4.1","runs":3,"warmups":1,"slow_threshold_s":5.0,"timeout_s":600,"chez_timeout_s":120},"summary":{"official_10":{"total":10,"passed_idris_llvm":10,"passed_c":10,"passed_chez":10,"exact_idris_llvm":10,"exact_chez":10,"beat_or_match_c_count":6,"geomean_vs_c":1.0048,"geomean_speedup_vs_chez":7.85,"geomean_mem_vs_c":0.8971,"geomean_mem_reduction_vs_chez":11.1},"all_suite":{"total":34,"passed_idris_llvm":34,"passed_c":34,"passed_chez":33,"exact_idris_llvm":34,"exact_chez":33,"beat_or_match_c_count":11,"geomean_vs_c":1.9551,"geomean_speedup_vs_chez":3.59,"geomean_mem_vs_c":1.2687,"geomean_mem_reduction_vs_chez":14.5}},"benchmarks":[{"name":"binary-trees","category":"official","is_official":true,"description":"Allocate, walk, and free perfect binary trees (Perceus / snmalloc)","input_kind":"literal","input_spec":"21","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":861.96,"runs_ms":[20378.164],"median_ms":20378.164,"min_ms":20378.164,"peak_mem_kib":132864,"binary_kib":32.81,"stdout_sha256":"341de11a51feab3d8122b4b5d6a68b038a2d14434aa9bc2372f39300bf5f48e1","stdout_bytes":455,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":2151.5,"runs_ms":[13445.511],"median_ms":13445.511,"min_ms":13445.511,"peak_mem_kib":100320,"binary_kib":114.72,"stdout_sha256":"341de11a51feab3d8122b4b5d6a68b038a2d14434aa9bc2372f39300bf5f48e1","stdout_bytes":455,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1676.56,"runs_ms":[21279.073],"median_ms":21279.073,"min_ms":21279.073,"peak_mem_kib":240048,"binary_kib":13.04,"stdout_sha256":"341de11a51feab3d8122b4b5d6a68b038a2d14434aa9bc2372f39300bf5f48e1","stdout_bytes":455,"exact_match":true}}},{"name":"fannkuch-redux","category":"official","is_official":true,"description":"Indexed prefix-reversal permutation search over unboxed buffers","input_kind":"literal","input_spec":"12","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":861.12,"runs_ms":[51579.025],"median_ms":51579.025,"min_ms":51579.025,"peak_mem_kib":1184,"binary_kib":32.95,"stdout_sha256":"4265a65135c506a68d90d6474003fb9030b7ee244a06c046bd89b3932a28ce20","stdout_bytes":29,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":3451.73,"runs_ms":[49236.763],"median_ms":49236.763,"min_ms":49236.763,"peak_mem_kib":1376,"binary_kib":114.75,"stdout_sha256":"4265a65135c506a68d90d6474003fb9030b7ee244a06c046bd89b3932a28ce20","stdout_bytes":29,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":2211.91,"runs_ms":[750889.445],"median_ms":750889.445,"min_ms":750889.445,"peak_mem_kib":50352,"binary_kib":21.06,"stdout_sha256":"4265a65135c506a68d90d6474003fb9030b7ee244a06c046bd89b3932a28ce20","stdout_bytes":29,"exact_match":true}}},{"name":"fasta","category":"official","is_official":true,"description":"Generate ALU and cumulative-probability random DNA sequences","input_kind":"literal","input_spec":"25000000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":173.87,"runs_ms":[2493.931,2491.568,2493.156],"median_ms":2493.156,"min_ms":2491.568,"peak_mem_kib":1184,"binary_kib":48.98,"stdout_sha256":"3fcf4f78104c8a65ef210fe1d469f4e473456c791225f2f1f9114f4986aa09fa","stdout_bytes":254166745,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":3397.19,"runs_ms":[2355.592,2354.153,2351.382],"median_ms":2354.153,"min_ms":2351.382,"peak_mem_kib":1456,"binary_kib":114.92,"stdout_sha256":"3fcf4f78104c8a65ef210fe1d469f4e473456c791225f2f1f9114f4986aa09fa","stdout_bytes":254166745,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":2305.69,"runs_ms":[6597.799],"median_ms":6597.799,"min_ms":6597.799,"peak_mem_kib":50320,"binary_kib":22.96,"stdout_sha256":"3fcf4f78104c8a65ef210fe1d469f4e473456c791225f2f1f9114f4986aa09fa","stdout_bytes":254166745,"exact_match":true}}},{"name":"k-nucleotide","category":"official","is_official":true,"description":"Count k-mer frequencies in 125M DNA bases via resizing hash table","input_kind":"generator","input_spec":"fasta 25000000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":257.01,"runs_ms":[2668.88,2623.702,2730.756],"median_ms":2668.88,"min_ms":2623.702,"peak_mem_kib":1951588,"binary_kib":33.25,"stdout_sha256":"f8c042fe770dda8f870b967605ea40ca2e353f2bdf92e89a327209dd31d445c7","stdout_bytes":259,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":4915.0,"runs_ms":[3003.12,3395.337,4719.265],"median_ms":3395.337,"min_ms":3003.12,"peak_mem_kib":395888,"binary_kib":147.95,"stdout_sha256":"f8c042fe770dda8f870b967605ea40ca2e353f2bdf92e89a327209dd31d445c7","stdout_bytes":259,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":3278.15,"runs_ms":[30287.923],"median_ms":30287.923,"min_ms":30287.923,"peak_mem_kib":950881,"binary_kib":42.57,"stdout_sha256":"f8c042fe770dda8f870b967605ea40ca2e353f2bdf92e89a327209dd31d445c7","stdout_bytes":259,"exact_match":true}}},{"name":"mandelbrot","category":"official","is_official":true,"description":"Render 16000x16000 Mandelbrot PBM bitmap (50 iterations/pixel)","input_kind":"literal","input_spec":"16000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":129.47,"runs_ms":[14954.763],"median_ms":14954.763,"min_ms":14954.763,"peak_mem_kib":1168,"binary_kib":32.78,"stdout_sha256":"5de04b12e11bcfd32c505d582433075b26278566b551ef3ae15b1ce9007e7029","stdout_bytes":32000015,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":3226.76,"runs_ms":[14251.221],"median_ms":14251.221,"min_ms":14251.221,"peak_mem_kib":1376,"binary_kib":114.95,"stdout_sha256":"5de04b12e11bcfd32c505d582433075b26278566b551ef3ae15b1ce9007e7029","stdout_bytes":32000015,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1471.2,"runs_ms":[162571.884],"median_ms":162571.884,"min_ms":162571.884,"peak_mem_kib":50320,"binary_kib":18.69,"stdout_sha256":"5de04b12e11bcfd32c505d582433075b26278566b551ef3ae15b1ce9007e7029","stdout_bytes":32000015,"exact_match":true}}},{"name":"n-body","category":"official","is_official":true,"description":"Symplectic Euler 5-body solar system integration (50M steps)","input_kind":"literal","input_spec":"50000000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":191.85,"runs_ms":[1304.359,1300.267,1297.542],"median_ms":1300.267,"min_ms":1297.542,"peak_mem_kib":1200,"binary_kib":48.88,"stdout_sha256":"3e6c9ef9d26cfe312a4cd8e1b81b3f671b88fbce84de543e8c23c206a942504d","stdout_bytes":26,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":5443.28,"runs_ms":[1422.521,1419.209,1421.959],"median_ms":1421.959,"min_ms":1419.209,"peak_mem_kib":1424,"binary_kib":131.5,"stdout_sha256":"3e6c9ef9d26cfe312a4cd8e1b81b3f671b88fbce84de543e8c23c206a942504d","stdout_bytes":26,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":9717.61,"runs_ms":[41427.226],"median_ms":41427.226,"min_ms":41427.226,"peak_mem_kib":50352,"binary_kib":45.91,"stdout_sha256":"3e6c9ef9d26cfe312a4cd8e1b81b3f671b88fbce84de543e8c23c206a942504d","stdout_bytes":26,"exact_match":true}}},{"name":"pidigits","category":"official","is_official":true,"description":"Unbounded streaming spigot for 10,000 digits of pi (GMP bigints)","input_kind":"literal","input_spec":"10000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":132.75,"runs_ms":[458.812,458.169,465.604],"median_ms":458.812,"min_ms":458.169,"peak_mem_kib":3952,"binary_kib":148.28,"stdout_sha256":"bdfa7b6c756d96492f472f97aee9cc139bee954d271eacedfd7ace5d2875f06c","stdout_bytes":16893,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":3207.61,"runs_ms":[385.916,389.131,387.697],"median_ms":387.697,"min_ms":385.916,"peak_mem_kib":5056,"binary_kib":230.06,"stdout_sha256":"bdfa7b6c756d96492f472f97aee9cc139bee954d271eacedfd7ace5d2875f06c","stdout_bytes":16893,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1996.81,"runs_ms":[4268.758,4422.271,4265.22],"median_ms":4268.758,"min_ms":4265.22,"peak_mem_kib":50304,"binary_kib":15.98,"stdout_sha256":"bdfa7b6c756d96492f472f97aee9cc139bee954d271eacedfd7ace5d2875f06c","stdout_bytes":16893,"exact_match":true}}},{"name":"regex-redux","category":"official","is_official":true,"description":"Compiled byte-buffer DFA regex matching and replacement on 50 MB DNA","input_kind":"generator","input_spec":"fasta 5000000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":195.17,"runs_ms":[3254.699,3226.198,3265.71],"median_ms":3254.699,"min_ms":3226.198,"peak_mem_kib":248512,"binary_kib":33.05,"stdout_sha256":"a37e6da1d43b332d5c0f4fc25b76090e9095d4c97c25f1a7186385e87706e4af","stdout_bytes":298,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":1959.95,"runs_ms":[3513.095,3523.789,3550.521],"median_ms":3523.789,"min_ms":3513.095,"peak_mem_kib":129488,"binary_kib":147.59,"stdout_sha256":"a37e6da1d43b332d5c0f4fc25b76090e9095d4c97c25f1a7186385e87706e4af","stdout_bytes":298,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":591.28,"runs_ms":[14680.861],"median_ms":14680.861,"min_ms":14680.861,"peak_mem_kib":597344,"binary_kib":47.9,"stdout_sha256":"a37e6da1d43b332d5c0f4fc25b76090e9095d4c97c25f1a7186385e87706e4af","stdout_bytes":298,"exact_match":true}}},{"name":"reverse-complement","category":"official","is_official":true,"description":"Reverse-complement 250 MB FASTA DNA stream in 60-byte lines","input_kind":"generator","input_spec":"fasta 25000000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":146.57,"runs_ms":[380.158,377.016,386.163],"median_ms":380.158,"min_ms":377.016,"peak_mem_kib":373760,"binary_kib":32.95,"stdout_sha256":"e5730d4fd55c464f276e5c6062c80f46e0a735281de15d8c957e2731a9baf70e","stdout_bytes":254166745,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":3684.68,"runs_ms":[576.306,576.726,573.411],"median_ms":576.306,"min_ms":573.411,"peak_mem_kib":513216,"binary_kib":131.0,"stdout_sha256":"e5730d4fd55c464f276e5c6062c80f46e0a735281de15d8c957e2731a9baf70e","stdout_bytes":254166745,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":2641.17,"runs_ms":[2885.745,2957.399,2881.662],"median_ms":2885.745,"min_ms":2881.662,"peak_mem_kib":1069377,"binary_kib":23.02,"stdout_sha256":"e5730d4fd55c464f276e5c6062c80f46e0a735281de15d8c957e2731a9baf70e","stdout_bytes":254166745,"exact_match":true}}},{"name":"spectral-norm","category":"official","is_official":true,"description":"Power-method eigenvalue of infinite matrix A (N=5500, NEON)","input_kind":"literal","input_spec":"5500","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":166.47,"runs_ms":[1158.007,1152.268,1165.169],"median_ms":1158.007,"min_ms":1152.268,"peak_mem_kib":1328,"binary_kib":32.84,"stdout_sha256":"f9d5b5e3eb7657cf1bbba4cc856651864df9cd9fd9a6be9b9bc5fcbb67150deb","stdout_bytes":12,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":4224.53,"runs_ms":[1110.451,1110.776,1114.783],"median_ms":1110.776,"min_ms":1110.451,"peak_mem_kib":1600,"binary_kib":131.5,"stdout_sha256":"f9d5b5e3eb7657cf1bbba4cc856651864df9cd9fd9a6be9b9bc5fcbb67150deb","stdout_bytes":12,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":2521.65,"runs_ms":[21469.2],"median_ms":21469.2,"min_ms":21469.2,"peak_mem_kib":50320,"binary_kib":20.36,"stdout_sha256":"f9d5b5e3eb7657cf1bbba4cc856651864df9cd9fd9a6be9b9bc5fcbb67150deb","stdout_bytes":12,"exact_match":true}}},{"name":"ack","category":"micro","is_official":false,"description":"Ackermann function A(3, 10) stressing deep recursion","input_kind":"literal","input_spec":"10","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":128.13,"runs_ms":[141.825,140.501,142.619],"median_ms":141.825,"min_ms":140.501,"peak_mem_kib":1408,"binary_kib":32.75,"stdout_sha256":"7e88bfdd7c1d1d055fc1aa49c2bca3a26afa0a929161e40dbc2e39c87dcb8f5d","stdout_bytes":5,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":2356.26,"runs_ms":[103.167,100.931,100.962],"median_ms":100.962,"min_ms":100.931,"peak_mem_kib":1680,"binary_kib":114.58,"stdout_sha256":"7e88bfdd7c1d1d055fc1aa49c2bca3a26afa0a929161e40dbc2e39c87dcb8f5d","stdout_bytes":5,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1873.51,"runs_ms":[124.101,115.884,123.946],"median_ms":123.946,"min_ms":115.884,"peak_mem_kib":50320,"binary_kib":8.7,"stdout_sha256":"7e88bfdd7c1d1d055fc1aa49c2bca3a26afa0a929161e40dbc2e39c87dcb8f5d","stdout_bytes":5,"exact_match":true}}},{"name":"cfold","category":"algorithms","is_official":false,"description":"Algebraic constant-folding tree pass (depth 20)","input_kind":"literal","input_spec":"20","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":160.39,"runs_ms":[95.829,101.218,88.641],"median_ms":95.829,"min_ms":88.641,"peak_mem_kib":116240,"binary_kib":33.3,"stdout_sha256":"0e038ab6ade055e804defde3964089b402ca17170e264b5918b07bece2ffa061","stdout_bytes":16,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":2761.2,"runs_ms":[107.475,114.723,105.384],"median_ms":107.475,"min_ms":105.384,"peak_mem_kib":89392,"binary_kib":114.75,"stdout_sha256":"0e038ab6ade055e804defde3964089b402ca17170e264b5918b07bece2ffa061","stdout_bytes":16,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1900.93,"runs_ms":[327.764,317.327,301.409],"median_ms":317.327,"min_ms":301.409,"peak_mem_kib":231184,"binary_kib":12.82,"stdout_sha256":"0e038ab6ade055e804defde3964089b402ca17170e264b5918b07bece2ffa061","stdout_bytes":16,"exact_match":true}}},{"name":"chameneos-redux","category":"algorithms","is_official":false,"description":"Color-complementing creature meeting simulation (6M meetings)","input_kind":"literal","input_spec":"6000000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":123.32,"runs_ms":[133.211,114.978,126.413],"median_ms":126.413,"min_ms":114.978,"peak_mem_kib":1184,"binary_kib":33.0,"stdout_sha256":"f28e98bf323a2d619f495494041e412d2575d135961304ffaef5703002f7b53e","stdout_bytes":509,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":3279.89,"runs_ms":[176.97,191.967,186.978],"median_ms":186.978,"min_ms":176.97,"peak_mem_kib":1488,"binary_kib":130.92,"stdout_sha256":"f28e98bf323a2d619f495494041e412d2575d135961304ffaef5703002f7b53e","stdout_bytes":509,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":2158.95,"runs_ms":[255.09,242.841,239.403],"median_ms":242.841,"min_ms":239.403,"peak_mem_kib":50336,"binary_kib":15.89,"stdout_sha256":"f28e98bf323a2d619f495494041e412d2575d135961304ffaef5703002f7b53e","stdout_bytes":509,"exact_match":true}}},{"name":"collatz","category":"micro","is_official":false,"description":"Longest Collatz chain search up to 3,000,000","input_kind":"literal","input_spec":"3000000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":140.0,"runs_ms":[488.235,506.594,484.661],"median_ms":488.235,"min_ms":484.661,"peak_mem_kib":1184,"binary_kib":32.75,"stdout_sha256":"97960da7aeed691aa22ae387163bc9ec3bd6fbe9f3a79a77184eb94a11f29b74","stdout_bytes":8,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":2054.55,"runs_ms":[480.352,496.657,480.915],"median_ms":480.915,"min_ms":480.352,"peak_mem_kib":1328,"binary_kib":114.5,"stdout_sha256":"97960da7aeed691aa22ae387163bc9ec3bd6fbe9f3a79a77184eb94a11f29b74","stdout_bytes":8,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1255.12,"runs_ms":[4848.111,4950.436,4274.43],"median_ms":4848.111,"min_ms":4274.43,"peak_mem_kib":50320,"binary_kib":10.14,"stdout_sha256":"97960da7aeed691aa22ae387163bc9ec3bd6fbe9f3a79a77184eb94a11f29b74","stdout_bytes":8,"exact_match":true}}},{"name":"deriv","category":"algorithms","is_official":false,"description":"Symbolic differentiation and simplification (10 rounds)","input_kind":"literal","input_spec":"10","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":192.89,"runs_ms":[1133.597,1141.336,1056.405],"median_ms":1133.597,"min_ms":1056.405,"peak_mem_kib":1002065,"binary_kib":32.83,"stdout_sha256":"a890f13e09ee97ef41bd412254e1c823fe4c571fe3001aca8a4c5eec05c83bdb","stdout_bytes":144,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":2180.09,"runs_ms":[779.944,777.313,782.404],"median_ms":779.944,"min_ms":777.313,"peak_mem_kib":430512,"binary_kib":130.92,"stdout_sha256":"a890f13e09ee97ef41bd412254e1c823fe4c571fe3001aca8a4c5eec05c83bdb","stdout_bytes":144,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1576.27,"runs_ms":[1481.649,1516.648,1474.083],"median_ms":1481.649,"min_ms":1474.083,"peak_mem_kib":810736,"binary_kib":15.88,"stdout_sha256":"a890f13e09ee97ef41bd412254e1c823fe4c571fe3001aca8a4c5eec05c83bdb","stdout_bytes":144,"exact_match":true}}},{"name":"fannkuch-linear","category":"variant","is_official":false,"description":"fannkuch-redux over quantity-1 linear vectors (Linear.Vec)","input_kind":"literal","input_spec":"12","packages":["idris-linear","idris-array"],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":106.8,"runs_ms":[26417.91],"median_ms":26417.91,"min_ms":26417.91,"peak_mem_kib":1184,"binary_kib":32.95,"stdout_sha256":"4265a65135c506a68d90d6474003fb9030b7ee244a06c046bd89b3932a28ce20","stdout_bytes":29,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":1442.82,"runs_ms":[162168.797],"median_ms":162168.797,"min_ms":162168.797,"peak_mem_kib":1376,"binary_kib":213.25,"stdout_sha256":"4265a65135c506a68d90d6474003fb9030b7ee244a06c046bd89b3932a28ce20","stdout_bytes":29,"exact_match":true},"chez":{"compiler":"chez","status":"timeout","error":"timed out after 120s","compile_ms":503.68,"runs_ms":[],"median_ms":null,"min_ms":null,"peak_mem_kib":null,"binary_kib":24.46,"stdout_sha256":null,"stdout_bytes":null,"exact_match":null}}},{"name":"fasta-redux","category":"variant","is_official":false,"description":"fasta using a precomputed 139,968-entry residue lookup table","input_kind":"literal","input_spec":"25000000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":163.14,"runs_ms":[734.699,704.128,703.147],"median_ms":704.128,"min_ms":703.147,"peak_mem_kib":1440,"binary_kib":48.98,"stdout_sha256":"3fcf4f78104c8a65ef210fe1d469f4e473456c791225f2f1f9114f4986aa09fa","stdout_bytes":254166745,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":2727.22,"runs_ms":[640.115,639.741,638.407],"median_ms":639.741,"min_ms":638.407,"peak_mem_kib":1744,"binary_kib":114.92,"stdout_sha256":"3fcf4f78104c8a65ef210fe1d469f4e473456c791225f2f1f9114f4986aa09fa","stdout_bytes":254166745,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":2058.41,"runs_ms":[1756.886,1772.443,1781.902],"median_ms":1772.443,"min_ms":1756.886,"peak_mem_kib":50320,"binary_kib":23.87,"stdout_sha256":"3fcf4f78104c8a65ef210fe1d469f4e473456c791225f2f1f9114f4986aa09fa","stdout_bytes":254166745,"exact_match":true}}},{"name":"fib","category":"micro","is_official":false,"description":"Recursive Fibonacci fib(38)","input_kind":"literal","input_spec":"38","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":134.08,"runs_ms":[115.61,115.705,115.82],"median_ms":115.705,"min_ms":115.61,"peak_mem_kib":1184,"binary_kib":32.75,"stdout_sha256":"13deca4120a43354256a8b06847dff0509e866db3d5f25b3c5bff12a044efc65","stdout_bytes":9,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":1722.98,"runs_ms":[269.093,270.971,273.162],"median_ms":270.971,"min_ms":269.093,"peak_mem_kib":1408,"binary_kib":114.58,"stdout_sha256":"13deca4120a43354256a8b06847dff0509e866db3d5f25b3c5bff12a044efc65","stdout_bytes":9,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1292.14,"runs_ms":[439.315,441.27,453.587],"median_ms":441.27,"min_ms":439.315,"peak_mem_kib":50304,"binary_kib":8.53,"stdout_sha256":"13deca4120a43354256a8b06847dff0509e866db3d5f25b3c5bff12a044efc65","stdout_bytes":9,"exact_match":true}}},{"name":"harmonic","category":"micro","is_official":false,"description":"Harmonic and alternating series partial sums (200M terms)","input_kind":"literal","input_spec":"200000000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":122.36,"runs_ms":[193.36,192.861,194.765],"median_ms":193.36,"min_ms":192.861,"peak_mem_kib":1184,"binary_kib":32.75,"stdout_sha256":"61f6eba210bfce3c7eec9120144e549028e77bcf482a2e914c4e420f5f492864","stdout_bytes":25,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":2229.73,"runs_ms":[196.646,198.971,199.621],"median_ms":198.971,"min_ms":196.646,"peak_mem_kib":1376,"binary_kib":131.5,"stdout_sha256":"61f6eba210bfce3c7eec9120144e549028e77bcf482a2e914c4e420f5f492864","stdout_bytes":25,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":2134.42,"runs_ms":[2093.144,2093.293,2095.381],"median_ms":2093.293,"min_ms":2093.144,"peak_mem_kib":50320,"binary_kib":13.21,"stdout_sha256":"61f6eba210bfce3c7eec9120144e549028e77bcf482a2e914c4e420f5f492864","stdout_bytes":25,"exact_match":true}}},{"name":"json-bytes","category":"parsing","is_official":false,"description":"Zero-copy linear byte-handle parser combinators (Linear.Parser)","input_kind":"generator","input_spec":"json-lines 200000","packages":["idris-linear","idris-array"],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":377.2,"runs_ms":[36.807,39.11,39.006],"median_ms":39.006,"min_ms":36.807,"peak_mem_kib":1184,"binary_kib":32.95,"stdout_sha256":"ae50afc7273a36e81ac92125c96be933da8b7aa7bc3fc764b977bdbffe60685a","stdout_bytes":75,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":9686.91,"runs_ms":[1478.962,1484.603,1505.722],"median_ms":1484.603,"min_ms":1478.962,"peak_mem_kib":27664,"binary_kib":294.91,"stdout_sha256":"ae50afc7273a36e81ac92125c96be933da8b7aa7bc3fc764b977bdbffe60685a","stdout_bytes":75,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":2303.73,"runs_ms":[1251.465,1251.294,1212.576],"median_ms":1251.294,"min_ms":1212.576,"peak_mem_kib":377744,"binary_kib":59.56,"stdout_sha256":"ae50afc7273a36e81ac92125c96be933da8b7aa7bc3fc764b977bdbffe60685a","stdout_bytes":75,"exact_match":true}}},{"name":"json-comb","category":"parsing","is_official":false,"description":"Monadic parser combinator benchmark on 200k JSON/expr lines","input_kind":"generator","input_spec":"json-lines 200000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":415.31,"runs_ms":[36.406,36.712,36.529],"median_ms":36.529,"min_ms":36.406,"peak_mem_kib":1184,"binary_kib":32.95,"stdout_sha256":"ae50afc7273a36e81ac92125c96be933da8b7aa7bc3fc764b977bdbffe60685a","stdout_bytes":75,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":10174.99,"runs_ms":[1418.076,1426.83,1417.46],"median_ms":1418.076,"min_ms":1417.46,"peak_mem_kib":1600,"binary_kib":327.67,"stdout_sha256":"ae50afc7273a36e81ac92125c96be933da8b7aa7bc3fc764b977bdbffe60685a","stdout_bytes":75,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":2268.53,"runs_ms":[1113.952,1135.749,1112.832],"median_ms":1113.952,"min_ms":1112.832,"peak_mem_kib":231184,"binary_kib":31.96,"stdout_sha256":"ae50afc7273a36e81ac92125c96be933da8b7aa7bc3fc764b977bdbffe60685a","stdout_bytes":75,"exact_match":true}}},{"name":"json-hand","category":"parsing","is_official":false,"description":"Hand-written recursive-descent JSON and expression parser","input_kind":"generator","input_spec":"json-lines 200000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":247.6,"runs_ms":[38.366,38.63,37.646],"median_ms":38.366,"min_ms":37.646,"peak_mem_kib":1184,"binary_kib":32.95,"stdout_sha256":"ae50afc7273a36e81ac92125c96be933da8b7aa7bc3fc764b977bdbffe60685a","stdout_bytes":75,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":3959.2,"runs_ms":[161.707,168.377,160.203],"median_ms":161.707,"min_ms":160.203,"peak_mem_kib":1632,"binary_kib":262.92,"stdout_sha256":"ae50afc7273a36e81ac92125c96be933da8b7aa7bc3fc764b977bdbffe60685a","stdout_bytes":75,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":2048.67,"runs_ms":[490.192,491.365,491.15],"median_ms":491.15,"min_ms":490.192,"peak_mem_kib":231184,"binary_kib":24.99,"stdout_sha256":"ae50afc7273a36e81ac92125c96be933da8b7aa7bc3fc764b977bdbffe60685a","stdout_bytes":75,"exact_match":true}}},{"name":"json-linear","category":"parsing","is_official":false,"description":"Quantity-1 linear parser combinators over 200k lines","input_kind":"generator","input_spec":"json-lines 200000","packages":["idris-linear","idris-array"],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":252.51,"runs_ms":[36.92,36.787,36.894],"median_ms":36.894,"min_ms":36.787,"peak_mem_kib":1168,"binary_kib":32.95,"stdout_sha256":"ae50afc7273a36e81ac92125c96be933da8b7aa7bc3fc764b977bdbffe60685a","stdout_bytes":75,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":10660.33,"runs_ms":[1191.476,1204.135,1196.81],"median_ms":1196.81,"min_ms":1191.476,"peak_mem_kib":27664,"binary_kib":311.09,"stdout_sha256":"ae50afc7273a36e81ac92125c96be933da8b7aa7bc3fc764b977bdbffe60685a","stdout_bytes":75,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":2471.76,"runs_ms":[898.799,938.196,891.186],"median_ms":898.799,"min_ms":891.186,"peak_mem_kib":377744,"binary_kib":51.02,"stdout_sha256":"ae50afc7273a36e81ac92125c96be933da8b7aa7bc3fc764b977bdbffe60685a","stdout_bytes":75,"exact_match":true}}},{"name":"json-lines","category":"parsing","is_official":false,"description":"Synthetic JSON and arithmetic expression workload generator","input_kind":"literal","input_spec":"200000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":201.61,"runs_ms":[141.381,141.848,140.539],"median_ms":141.381,"min_ms":140.539,"peak_mem_kib":1184,"binary_kib":49.0,"stdout_sha256":"8af2b60b68a6090d6bc7051573459299ce3194a0e02366db66839e9b5a35271c","stdout_bytes":10072648,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":2406.22,"runs_ms":[148.751,146.898,146.842],"median_ms":146.898,"min_ms":146.842,"peak_mem_kib":1600,"binary_kib":130.84,"stdout_sha256":"8af2b60b68a6090d6bc7051573459299ce3194a0e02366db66839e9b5a35271c","stdout_bytes":10072648,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1556.65,"runs_ms":[753.975,752.071,749.019],"median_ms":752.071,"min_ms":749.019,"peak_mem_kib":50336,"binary_kib":18.06,"stdout_sha256":"8af2b60b68a6090d6bc7051573459299ce3194a0e02366db66839e9b5a35271c","stdout_bytes":10072648,"exact_match":true}}},{"name":"mandelbrot-count","category":"micro","is_official":false,"description":"Scalar Mandelbrot set pixel membership count (2000x2000)","input_kind":"literal","input_spec":"2000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":114.24,"runs_ms":[230.144,230.857,230.733],"median_ms":230.733,"min_ms":230.144,"peak_mem_kib":1168,"binary_kib":32.75,"stdout_sha256":"de4a5c7c3446274d0fde5951fb462a4f65916029c69df79a527533a944c68bfc","stdout_bytes":8,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":1911.14,"runs_ms":[232.495,233.73,233.481],"median_ms":233.481,"min_ms":232.495,"peak_mem_kib":1328,"binary_kib":114.5,"stdout_sha256":"de4a5c7c3446274d0fde5951fb462a4f65916029c69df79a527533a944c68bfc","stdout_bytes":8,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1302.37,"runs_ms":[2506.765,2577.225,2516.336],"median_ms":2516.336,"min_ms":2506.765,"peak_mem_kib":50352,"binary_kib":11.59,"stdout_sha256":"de4a5c7c3446274d0fde5951fb462a4f65916029c69df79a527533a944c68bfc","stdout_bytes":8,"exact_match":true}}},{"name":"meteor-contest","category":"algorithms","is_official":false,"description":"Exact-cover hex board tiling search (2098 solutions)","input_kind":"literal","input_spec":"2098","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":177.27,"runs_ms":[244.221,248.083,252.929],"median_ms":248.083,"min_ms":244.221,"peak_mem_kib":1248,"binary_kib":32.91,"stdout_sha256":"c7dc7d40a7ec21ddbfcfd79dc946e48982928aec756f514030b57a13ff5c6ed0","stdout_bytes":254,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":4138.14,"runs_ms":[300.412,294.753,298.867],"median_ms":298.867,"min_ms":294.753,"peak_mem_kib":1712,"binary_kib":131.28,"stdout_sha256":"c7dc7d40a7ec21ddbfcfd79dc946e48982928aec756f514030b57a13ff5c6ed0","stdout_bytes":254,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":2166.06,"runs_ms":[1434.098,1429.205,1465.405],"median_ms":1434.098,"min_ms":1429.205,"peak_mem_kib":50336,"binary_kib":29.11,"stdout_sha256":"c7dc7d40a7ec21ddbfcfd79dc946e48982928aec756f514030b57a13ff5c6ed0","stdout_bytes":254,"exact_match":true}}},{"name":"nqueens","category":"algorithms","is_official":false,"description":"Backtracking N-Queens solver (N=13)","input_kind":"literal","input_spec":"13","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":130.6,"runs_ms":[590.676,594.245,589.587],"median_ms":590.676,"min_ms":589.587,"peak_mem_kib":110512,"binary_kib":32.86,"stdout_sha256":"eae643511b97dc0b433fa0f027cbb9b17008754b3701c98ef5bc02dc697ae2c3","stdout_bytes":6,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":1640.9,"runs_ms":[515.94,526.007,512.642],"median_ms":515.94,"min_ms":512.642,"peak_mem_kib":97040,"binary_kib":114.69,"stdout_sha256":"eae643511b97dc0b433fa0f027cbb9b17008754b3701c98ef5bc02dc697ae2c3","stdout_bytes":6,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1535.37,"runs_ms":[1679.588,1669.88,1676.437],"median_ms":1676.437,"min_ms":1669.88,"peak_mem_kib":147728,"binary_kib":11.14,"stdout_sha256":"eae643511b97dc0b433fa0f027cbb9b17008754b3701c98ef5bc02dc697ae2c3","stdout_bytes":6,"exact_match":true}}},{"name":"qsort","category":"algorithms","is_official":false,"description":"In-place linear quicksort across random arrays","input_kind":"literal","input_spec":"400","packages":["idris-linear","idris-array"],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":131.17,"runs_ms":[980.943,989.482,983.057],"median_ms":983.057,"min_ms":980.943,"peak_mem_kib":1552,"binary_kib":32.86,"stdout_sha256":"2713871de14df73422e0d2dc4bae19f8ed36d4d80eeb5f5174de8f051de8ba44","stdout_bytes":16,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":4220.45,"runs_ms":[4104.283,4070.31,4056.163],"median_ms":4070.31,"min_ms":4056.163,"peak_mem_kib":1776,"binary_kib":229.88,"stdout_sha256":"2713871de14df73422e0d2dc4bae19f8ed36d4d80eeb5f5174de8f051de8ba44","stdout_bytes":16,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":2058.56,"runs_ms":[27569.789],"median_ms":27569.789,"min_ms":27569.789,"peak_mem_kib":50336,"binary_kib":23.37,"stdout_sha256":"2713871de14df73422e0d2dc4bae19f8ed36d4d80eeb5f5174de8f051de8ba44","stdout_bytes":16,"exact_match":true}}},{"name":"rbtree","category":"algorithms","is_official":false,"description":"Persistent red-black tree insertion with FBIP reuse (4.2M ops)","input_kind":"literal","input_spec":"4200000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":149.64,"runs_ms":[729.295,710.576,735.486],"median_ms":729.295,"min_ms":710.576,"peak_mem_kib":133072,"binary_kib":32.81,"stdout_sha256":"f52a268554b60f60dd84ec62ff997da7e60e39b4671189bb8ed6b5cb0b01d13a","stdout_bytes":7,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":2411.71,"runs_ms":[1135.388,1134.588,1151.014],"median_ms":1135.388,"min_ms":1134.588,"peak_mem_kib":179728,"binary_kib":114.75,"stdout_sha256":"f52a268554b60f60dd84ec62ff997da7e60e39b4671189bb8ed6b5cb0b01d13a","stdout_bytes":7,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1310.58,"runs_ms":[1496.634,1497.706,1496.712],"median_ms":1496.712,"min_ms":1496.634,"peak_mem_kib":374496,"binary_kib":11.88,"stdout_sha256":"f52a268554b60f60dd84ec62ff997da7e60e39b4671189bb8ed6b5cb0b01d13a","stdout_bytes":7,"exact_match":true}}},{"name":"rbtree-ck","category":"algorithms","is_official":false,"description":"Checkpointed red-black tree updates stressing RC sharing","input_kind":"literal","input_spec":"4200000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":153.28,"runs_ms":[1184.834,1187.235,1185.8],"median_ms":1185.8,"min_ms":1184.834,"peak_mem_kib":1399921,"binary_kib":32.81,"stdout_sha256":"b8ca8004ecb0f050dabbdc1b089c482f32b852afbcb5d08742da6bf415d9d8f9","stdout_bytes":14,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":2186.68,"runs_ms":[1608.425,1600.315,1603.89],"median_ms":1603.89,"min_ms":1600.315,"peak_mem_kib":1244257,"binary_kib":114.75,"stdout_sha256":"b8ca8004ecb0f050dabbdc1b089c482f32b852afbcb5d08742da6bf415d9d8f9","stdout_bytes":14,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1510.66,"runs_ms":[4034.171,3967.797,3963.12],"median_ms":3967.797,"min_ms":3963.12,"peak_mem_kib":2097921,"binary_kib":13.59,"stdout_sha256":"b8ca8004ecb0f050dabbdc1b089c482f32b852afbcb5d08742da6bf415d9d8f9","stdout_bytes":14,"exact_match":true}}},{"name":"spectral-norm-linear","category":"variant","is_official":false,"description":"spectral-norm in %default total code over pure typed Array","input_kind":"literal","input_spec":"5500","packages":["idris-linear","idris-array"],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":149.87,"runs_ms":[1153.914,1153.477,1153.946],"median_ms":1153.914,"min_ms":1153.477,"peak_mem_kib":1328,"binary_kib":32.84,"stdout_sha256":"f9d5b5e3eb7657cf1bbba4cc856651864df9cd9fd9a6be9b9bc5fcbb67150deb","stdout_bytes":12,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":3100.18,"runs_ms":[4440.371,4541.185,4513.794],"median_ms":4513.794,"min_ms":4440.371,"peak_mem_kib":1664,"binary_kib":147.73,"stdout_sha256":"f9d5b5e3eb7657cf1bbba4cc856651864df9cd9fd9a6be9b9bc5fcbb67150deb","stdout_bytes":12,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1823.91,"runs_ms":[13650.042],"median_ms":13650.042,"min_ms":13650.042,"peak_mem_kib":50352,"binary_kib":26.68,"stdout_sha256":"f9d5b5e3eb7657cf1bbba4cc856651864df9cd9fd9a6be9b9bc5fcbb67150deb","stdout_bytes":12,"exact_match":true}}},{"name":"tak","category":"micro","is_official":false,"description":"Takeuchi tri-recursive function (1000 rounds)","input_kind":"literal","input_spec":"18","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":131.13,"runs_ms":[72.216,72.324,73.854],"median_ms":72.324,"min_ms":72.216,"peak_mem_kib":1184,"binary_kib":32.75,"stdout_sha256":"0196202e7c80a66995fa0835d3a002514c27027d8ba106440f77f8b848aa4875","stdout_bytes":5,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":1873.32,"runs_ms":[280.191,282.625,282.463],"median_ms":282.463,"min_ms":280.191,"peak_mem_kib":1392,"binary_kib":114.58,"stdout_sha256":"0196202e7c80a66995fa0835d3a002514c27027d8ba106440f77f8b848aa4875","stdout_bytes":5,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1140.25,"runs_ms":[257.028,258.606,259.745],"median_ms":258.606,"min_ms":257.028,"peak_mem_kib":50336,"binary_kib":11.0,"stdout_sha256":"0196202e7c80a66995fa0835d3a002514c27027d8ba106440f77f8b848aa4875","stdout_bytes":5,"exact_match":true}}},{"name":"thread-ring","category":"algorithms","is_official":false,"description":"Token passing around a 503-node ring (50M hops)","input_kind":"literal","input_spec":"50000000","packages":[],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":126.63,"runs_ms":[200.544,203.069,205.418],"median_ms":203.069,"min_ms":200.544,"peak_mem_kib":1168,"binary_kib":32.73,"stdout_sha256":"af1fc8a3216d04f9fda156fcadebe89fbfff7c61e112eaa3f7a3a72d03ba0550","stdout_bytes":4,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":1752.44,"runs_ms":[636.343,635.864,644.098],"median_ms":636.343,"min_ms":635.864,"peak_mem_kib":1360,"binary_kib":114.75,"stdout_sha256":"af1fc8a3216d04f9fda156fcadebe89fbfff7c61e112eaa3f7a3a72d03ba0550","stdout_bytes":4,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1234.93,"runs_ms":[2387.326,2447.112,2356.261],"median_ms":2387.326,"min_ms":2356.261,"peak_mem_kib":50304,"binary_kib":14.88,"stdout_sha256":"af1fc8a3216d04f9fda156fcadebe89fbfff7c61e112eaa3f7a3a72d03ba0550","stdout_bytes":4,"exact_match":true}}},{"name":"unionfind","category":"algorithms","is_official":false,"description":"Disjoint-set union-find with path compression (3M elements)","input_kind":"literal","input_spec":"3000000","packages":["idris-linear","idris-array"],"results":{"c":{"compiler":"c","status":"ok","error":"","compile_ms":144.6,"runs_ms":[98.55,98.628,99.955],"median_ms":98.628,"min_ms":98.55,"peak_mem_kib":48080,"binary_kib":32.86,"stdout_sha256":"c0eeb0887685a0065703def66073a1c90f9714a86820ab384bd760618ca42f9f","stdout_bytes":11,"exact_match":true},"idris-llvm":{"compiler":"idris-llvm","status":"ok","error":"","compile_ms":3213.09,"runs_ms":[743.955,742.724,751.346],"median_ms":743.955,"min_ms":742.724,"peak_mem_kib":95680,"binary_kib":213.31,"stdout_sha256":"c0eeb0887685a0065703def66073a1c90f9714a86820ab384bd760618ca42f9f","stdout_bytes":11,"exact_match":true},"chez":{"compiler":"chez","status":"ok","error":"","compile_ms":1260.02,"runs_ms":[1303.511,1293.096,1305.905],"median_ms":1303.511,"min_ms":1293.096,"peak_mem_kib":123872,"binary_kib":22.64,"stdout_sha256":"c0eeb0887685a0065703def66073a1c90f9714a86820ab384bd760618ca42f9f","stdout_bytes":11,"exact_match":true}}}]};
+let activeFilter = "official";
+let sortCol = "name";
+let sortAsc = true;
+let query = "";
+
+function fmtMs(v) {
+  if (v == null) return "—";
+  if (v >= 10000) return (v / 1000).toFixed(2) + " s";
+  if (v >= 1000) return v.toFixed(0) + " ms";
+  if (v >= 100) return v.toFixed(1) + " ms";
+  return v.toFixed(2) + " ms";
+}
+function fmtMem(kib) {
+  if (kib == null) return "—";
+  if (kib >= 1048576) return (kib / 1048576).toFixed(2) + " GiB";
+  if (kib >= 10240) return (kib / 1024).toFixed(1) + " MiB";
+  if (kib >= 1024) return (kib / 1024).toFixed(2) + " MiB";
+  return kib + " KiB";
+}
+function rowMetrics(b) {
+  const ro = b.results["idris-llvm"] || {};
+  const rc = b.results["c"] || {};
+  const rz = b.results["chez"] || {};
+  const om = ro.status === "ok" ? ro.median_ms : null;
+  const cm = rc.status === "ok" ? rc.median_ms : null;
+  const zm = rz.status === "ok" ? rz.median_ms : null;
+  return {
+    name: b.name,
+    ours_ms: om,
+    c_ms: cm,
+    chez_ms: zm,
+    vs_c: (om != null && cm != null && cm > 0) ? om / cm : null,
+    vs_chez: (om != null && zm != null && om > 0) ? zm / om : null,
+    ours_mem: ro.status === "ok" ? ro.peak_mem_kib : null,
+    c_mem: rc.status === "ok" ? rc.peak_mem_kib : null,
+    chez_mem: rz.status === "ok" ? rz.peak_mem_kib : null,
+    ours_bin: ro.binary_kib != null ? ro.binary_kib : null,
+    ro, rc, rz, b
+  };
+}
+function matchesFilter(b) {
+  if (query && !(b.name.toLowerCase().includes(query) || b.description.toLowerCase().includes(query))) return false;
+  if (activeFilter === "official") return b.is_official;
+  if (activeFilter === "all") return true;
+  if (activeFilter === "algorithms") return b.category === "algorithms" || b.category === "variant";
+  if (activeFilter === "parsing") return b.category === "parsing" || b.category === "micro";
+  return true;
+}
+function statusBadge(r) {
+  if (!r || !r.status) return "";
+  if (r.status === "ok") return "";
+  const map = { timeout: ["TO", "badge-warn"], mismatch: ["DIFF", "badge-bad"], build_fail: ["BFAIL", "badge-bad"], run_fail: ["FAIL", "badge-bad"], skipped: ["SKIP", "badge-info"] };
+  const [lbl, cls] = map[r.status] || [r.status, "badge-bad"];
+  return `<span class="badge ${cls}" title="${(r.error || "").replace(/"/g, "&quot;")}">${lbl}</span>`;
+}
+function render() {
+  const rows = DATA.benchmarks.filter(matchesFilter).map(rowMetrics);
+  rows.sort((a, b) => {
+    if (sortCol === "name") return sortAsc ? a.name.localeCompare(b.name) : b.name.localeCompare(a.name);
+    const av = a[sortCol], bv = b[sortCol];
+    if (av == null && bv == null) return 0;
+    if (av == null) return 1;
+    if (bv == null) return -1;
+    return sortAsc ? av - bv : bv - av;
+  });
+
+  const tbody = document.getElementById("tbody");
+  tbody.innerHTML = rows.map(m => {
+    const vals = [m.ours_ms, m.c_ms, m.chez_ms].filter(v => v != null && v > 0);
+    const maxLog = vals.length ? Math.log10(Math.max(...vals) + 1) : 1;
+    const pct = v => (v != null && v > 0) ? Math.max(4, Math.min(100, (Math.log10(v + 1) / Math.max(maxLog, 0.5)) * 100)).toFixed(1) : 0;
+
+    let vsCHtml = "—";
+    if (m.vs_c != null) {
+      const cls = m.vs_c <= 1.05 ? "ratio-good" : (m.vs_c <= 2.0 ? "ratio-mid" : "ratio-slow");
+      vsCHtml = `<span class="${cls}">${m.vs_c.toFixed(2)}×</span>`;
+    }
+    let vsZHtml = "—";
+    if (m.vs_chez != null) {
+      vsZHtml = `<span class="chez-sp">${m.vs_chez >= 10 ? m.vs_chez.toFixed(1) : m.vs_chez.toFixed(2)}×</span>`;
+    }
+
+    const exactO = m.ro.exact_match === true;
+    const exactZ = m.rz.exact_match === true;
+    let verHtml = "";
+    if (exactO && exactZ) verHtml = `<span class="badge badge-good" title="SHA-256: ${m.ro.stdout_sha256 || ""}">EXACT 3/3</span>`;
+    else if (exactO) verHtml = `<span class="badge badge-info" title="idris-llvm matches C byte-for-byte">EXACT O=C</span>`;
+    else verHtml = `<span class="badge badge-bad">CHECK</span>`;
+
+    return `<tr>
+      <td>
+        <div class="bname">${m.name} ${m.b.is_official ? '<span class="badge badge-info">CLBG</span>' : ''}</div>
+        <div class="bdesc">${m.b.description} · <span class="binput">${m.b.input_spec}</span></div>
+      </td>
+      <td>${fmtMs(m.ours_ms)}${statusBadge(m.ro)}</td>
+      <td>${fmtMs(m.c_ms)}${statusBadge(m.rc)}</td>
+      <td>${fmtMs(m.chez_ms)}${statusBadge(m.rz)}</td>
+      <td>${vsCHtml}</td>
+      <td>${vsZHtml}</td>
+      <td>
+        <div class="mini-bars">
+          <div class="bar-row"><div class="bar-track"><div class="bar-fill bar-o" style="width:${pct(m.ours_ms)}%"></div></div></div>
+          <div class="bar-row"><div class="bar-track"><div class="bar-fill bar-c" style="width:${pct(m.c_ms)}%"></div></div></div>
+          <div class="bar-row"><div class="bar-track"><div class="bar-fill bar-z" style="width:${pct(m.chez_ms)}%"></div></div></div>
+        </div>
+      </td>
+      <td>${fmtMem(m.ours_mem)}</td>
+      <td>${fmtMem(m.c_mem)}</td>
+      <td>${fmtMem(m.chez_mem)}</td>
+      <td>${m.ours_bin != null ? m.ours_bin.toFixed(0) : "—"}</td>
+      <td>${verHtml}</td>
+    </tr>`;
+  }).join("");
+
+  document.getElementById("charts-official").style.display = (activeFilter === "official") ? "grid" : "none";
+  document.getElementById("charts-all").style.display = (activeFilter !== "official") ? "grid" : "none";
+}
+
+document.getElementById("tabs").addEventListener("click", e => {
+  const btn = e.target.closest(".tab");
+  if (!btn) return;
+  document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+  btn.classList.add("active");
+  activeFilter = btn.dataset.filter;
+  render();
+});
+document.getElementById("search").addEventListener("input", e => {
+  query = e.target.value.trim().toLowerCase();
+  render();
+});
+document.querySelectorAll("thead th[data-col]").forEach(th => {
+  th.addEventListener("click", () => {
+    const col = th.dataset.col;
+    if (col === "bars" || col === "verify") return;
+    if (sortCol === col) sortAsc = !sortAsc; else { sortCol = col; sortAsc = (col === "name" || col === "vs_c" || col.endsWith("_ms") || col.endsWith("_mem") || col.endsWith("_bin")); }
+    document.querySelectorAll("thead th").forEach(x => x.classList.remove("sorted"));
+    th.classList.add("sorted");
+    render();
+  });
+});
+render();
+</script>
+</body>
+</html>

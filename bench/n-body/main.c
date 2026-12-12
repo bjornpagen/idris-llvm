@@ -26,7 +26,7 @@ int main(void) {
   double px = 0, py = 0, pz = 0;
   for (int i = 0; i < 5; i++) { px += bs[i].vx * bs[i].m; py += bs[i].vy * bs[i].m; pz += bs[i].vz * bs[i].m; }
   bs[0].vx = -px / SM; bs[0].vy = -py / SM; bs[0].vz = -pz / SM;
-  printf("%.17g\n", energy());
+  printf("%.9f\n", energy());
   for (long k = 0; k < n; k++) {
     for (int i = 0; i < 5; i++) for (int j = i + 1; j < 5; j++) {
       double dx = bs[i].x - bs[j].x, dy = bs[i].y - bs[j].y, dz = bs[i].z - bs[j].z;
@@ -35,4 +35,4 @@ int main(void) {
       bs[i].vx -= dx * mj; bs[i].vy -= dy * mj; bs[i].vz -= dz * mj;
       bs[j].vx += dx * mi; bs[j].vy += dy * mi; bs[j].vz += dz * mi; }
     for (int i = 0; i < 5; i++) { bs[i].x += 0.01 * bs[i].vx; bs[i].y += 0.01 * bs[i].vy; bs[i].z += 0.01 * bs[i].vz; } }
-  printf("%.17g\n", energy()); return 0; }
+  printf("%.9f\n", energy()); return 0; }

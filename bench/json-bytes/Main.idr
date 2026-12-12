@@ -21,6 +21,23 @@ import Linear.Parser
 
 %default covering
 
+infixl 3 <||>
+
+pPure : a -> Parser r n a
+pPure = Linear.Parser.Parser.pure
+
+pMap : (a -> b) -> Parser r n a -> Parser r n b
+pMap = Linear.Parser.Parser.map
+
+pBind : Parser r n a -> (a -> Parser r n b) -> Parser r n b
+pBind = Linear.Parser.Parser.(>>=)
+
+pSeq : Parser r n () -> Parser r n b -> Parser r n b
+pSeq = Linear.Parser.Parser.(>>)
+
+(<||>) : Parser r n a -> Parser r n a -> Parser r n a
+(<||>) = Linear.Parser.Parser.(<|>)
+
 data JSON = JNull | JBool Bool | JNum Integer | JStr | JArr (List JSON) | JObj (List JSON)
 
 -- A line ends at its newline, so a space is any blank but that.
@@ -40,33 +57,33 @@ signed : Bool -> Integer -> Integer
 signed neg v = if neg then negate v else v
 
 spaces : Parser r n ()
-spaces = spanWhile isBlank >>= \_ => pure ()
+spaces = spanWhile isBlank `pBind` \_ => pPure ()
 
 token : Parser r n a -> Parser r n a
-token p = p >>= \x => spaces >>= \_ => pure x
+token p = p `pBind` \x => spaces `pBind` \_ => pPure x
 
 symbol : Bits8 -> Parser r n Bits8
 symbol c = token (byte c)
 
 keyword : String -> a -> Parser r n a
-keyword w v = token (literal (bytesOf w) >>= \_ => pure v)
+keyword w v = token (literal (bytesOf w) `pBind` \_ => pPure v)
 
 sign : Parser r n Bool
-sign = (byte 45 >>= \_ => pure True) <|> pure False
+sign = (byte 45 `pBind` \_ => pPure True) <||> pPure False
 
 -- A number is read as its value while it is parsed.
 number : Parser r n Integer
-number = token (sign >>= \neg => some (satisfy isDigitByte) >>= \ds => pure (signed neg (digitsValue ds)))
+number = token (sign `pBind` \neg => some (satisfy isDigitByte) `pBind` \ds => pPure (signed neg (digitsValue ds)))
 
 -- A string is a view of the bytes between its quotes, kept nowhere.
 str : Parser r n ()
-str = token (byte 34 >>= \_ => spanWhile (\b => b /= 34 && b /= 10) >>= \_ => byte 34 >>= \_ => pure ())
+str = token (byte 34 `pBind` \_ => spanWhile (\b => b /= 34 && b /= 10) `pBind` \_ => byte 34 `pBind` \_ => pPure ())
 
 sepBy : Parser r n a -> Parser r n s -> Parser r n (List a)
-sepBy p sep = (p >>= \x => many (sep >>= \_ => p) >>= \xs => pure (x :: xs)) <|> pure []
+sepBy p sep = (p `pBind` \x => many (sep `pBind` \_ => p) `pBind` \xs => pPure (x :: xs)) <||> pPure []
 
 between : Parser r n o -> Parser r n c -> Parser r n a -> Parser r n a
-between o c p = o >>= \_ => p >>= \x => c >>= \_ => pure x
+between o c p = o `pBind` \_ => p `pBind` \x => c `pBind` \_ => pPure x
 
 -- A recursive parser takes its arguments before it runs its alternatives,
 -- so building it does not build itself.
@@ -77,18 +94,18 @@ mutual
   valueAlternatives : Parser r n JSON
   valueAlternatives =
     keyword "null" JNull
-      <|> keyword "true" (JBool True)
-      <|> keyword "false" (JBool False)
-      <|> map JNum number
-      <|> map (const JStr) str
-      <|> map JArr array
-      <|> map JObj object
+      <||> keyword "true" (JBool True)
+      <||> keyword "false" (JBool False)
+      <||> pMap JNum number
+      <||> pMap (const JStr) str
+      <||> pMap JArr array
+      <||> pMap JObj object
 
   array : Parser r n (List JSON)
   array = between (symbol 91) (symbol 93) (sepBy value (symbol 44))
 
   member : Parser r n JSON
-  member = str >> (symbol 58 >>= \_ => value)
+  member = str `pSeq` (symbol 58 `pBind` \_ => value)
 
   object : Parser r n (List JSON)
   object = between (symbol 123) (symbol 125) (sepBy member (symbol 44))
@@ -97,25 +114,25 @@ mutual
 -- whose operand does not follow is left unread.
 mutual
   expr : Parser r n Integer
-  expr input from within far = (term >>= exprRest) input from within far
+  expr input from within far = (term `pBind` exprRest) input from within far
 
   exprRest : Integer -> Parser r n Integer
   exprRest acc =
-    (symbol 43 >>= \_ => term >>= \v => exprRest (acc + v))
-      <|> (symbol 45 >>= \_ => term >>= \v => exprRest (acc - v))
-      <|> pure acc
+    (symbol 43 `pBind` \_ => term `pBind` \v => exprRest (acc + v))
+      <||> (symbol 45 `pBind` \_ => term `pBind` \v => exprRest (acc - v))
+      <||> pPure acc
 
   term : Parser r n Integer
-  term = factor >>= termRest
+  term = factor `pBind` termRest
 
   termRest : Integer -> Parser r n Integer
   termRest acc =
-    (symbol 42 >>= \_ => factor >>= \v => termRest (acc * v))
-      <|> (symbol 47 >>= \_ => factor >>= \v => termRest (div acc v))
-      <|> pure acc
+    (symbol 42 `pBind` \_ => factor `pBind` \v => termRest (acc * v))
+      <||> (symbol 47 `pBind` \_ => factor `pBind` \v => termRest (div acc v))
+      <||> pPure acc
 
   factor : Parser r n Integer
-  factor = number <|> (symbol 40 >>= \_ => expr >>= \v => symbol 41 >>= \_ => pure v)
+  factor = number <||> (symbol 40 `pBind` \_ => expr `pBind` \v => symbol 41 `pBind` \_ => pPure v)
 
 size : JSON -> Integer
 size (JArr xs) = 1 + sum (map size xs)
@@ -138,17 +155,17 @@ record Tally where
   jsonLines, nodes, jsonSum, exprLines, exprSum, errorLines : Integer
 
 lineEnd : Parser r n ()
-lineEnd = (byte 10 >>= \_ => pure ()) <|> eof
+lineEnd = (byte 10 `pBind` \_ => pPure ()) <||> eof
 
 jsonLine : Parser r n JSON
-jsonLine = spaces >> (value >>= \j => lineEnd >> pure j)
+jsonLine = spaces `pSeq` (value `pBind` \j => lineEnd `pSeq` pPure j)
 
 exprLine : Parser r n Integer
-exprLine = spaces >> (expr >>= \v => lineEnd >> pure v)
+exprLine = spaces `pSeq` (expr `pBind` \v => lineEnd `pSeq` pPure v)
 
 -- What is left of a line, and its newline or the end: never fails.
 skipLine : Parser r n ()
-skipLine = spanWhile (/= 10) >>= \_ => lineEnd
+skipLine = spanWhile (/= 10) `pBind` \_ => lineEnd
 
 -- Every line from `from` on, into the tally: a JSON value when one spans
 -- the line, else an expression when one does, else neither, skipped to

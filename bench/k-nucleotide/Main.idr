@@ -2,65 +2,31 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Main
 
--- k-nucleotide (the Benchmarks Game): the frequencies of nucleotides and
--- pairs in the third sequence of a FASTA input, then the counts of five
--- longer fragments. The sequence is a byte per nucleotide. Each fragment
--- is a key packed two bits a nucleotide and rolled along it, counted in
--- one open-addressing table: a slot is the key beside its count, an empty
--- slot is a zero key, and the same hash as the C (`key ^ (key >> 15)`).
--- The table holds twice as many slots as there are fragments to count, or
--- twice the 4^k possible keys when that is fewer: a 1-mer has four keys.
--- The table is a linear array (Array's LArray) threaded through the counting
--- loop at quantity 1 and frozen for the lookups; the sequence is an array
--- copied once out of the input buffer. A slot or a position the program
--- computes is checked against its array where it is used; the program keeps
--- every one inside it.
+-- k-nucleotide (the Benchmarks Game): nucleotide and fragment frequencies in
+-- the third sequence of a FASTA input, counted in a dynamically resizing
+-- open-addressed hash table backed by a single 16-byte interleaved Buffer
+-- ([key+1, count] per slot; zero key marks empty).
 
 import Prelude
 import Data.Bits
 import Data.Buffer
 import Data.List
-import Linear.Notation
-import Array
 import System.File
 
-record Slot where
-  constructor MkSlot
-  k : Int
-  n : Int
-
--- A nucleotide's code, the same for either case: A 0, C 1, T 2, G 3.
 codeOf : Bits8 -> Bits8
-codeOf b =
-  let v : Int = cast b
-  in cast ((v `shiftR` 1) .&. 3)
+codeOf b = cast (((cast {to = Int} b) `shiftR` 1) .&. 3)
 
 nl : Bits8
-nl = cast (ord '\n')
+nl = 10
 
 gt : Bits8
-gt = cast (ord '>')
+gt = 62
 
--- A non-negative size is a buffer; a negative one is empty, and nothing here
--- asks for a negative size.
 alloc : Int -> IO Buffer
 alloc n = do
-  Just buf <- newBuffer n
-    | Nothing => emptyBuffer
+  Just buf <- newBuffer n | Nothing => emptyBuffer
   pure buf
 
-copy : Buffer -> Int -> Buffer -> Int -> Int -> IO ()
-copy src si dst di n = go 0
-  where
-    go : Int -> IO ()
-    go j =
-      if j >= n then pure ()
-      else do
-        b <- getBits8 src (si + j)
-        setBits8 dst (di + j) b
-        go (j + 1)
-
--- The whole input. A short read is the end; a full buffer is doubled.
 readAll : IO (Buffer, Int)
 readAll = do
   buf <- alloc 1048576
@@ -71,33 +37,31 @@ readAll = do
       Right got <- readBufferData stdin buf len (cap - len)
         | Left _ => pure (buf, len)
       let len' = len + got
-      if got == 0 || len' < cap then pure (buf, len')
+      if got == 0 || len' < cap
+        then pure (buf, len')
         else do
           let cap' = cap * 2
           bigger <- alloc cap'
-          copy buf 0 bigger 0 len'
+          copyData buf 0 len' bigger 0
           go bigger cap' len'
 
--- True when buf[start..end) begins with ">THREE".
 startsThree : Buffer -> Int -> Int -> IO Bool
-startsThree buf start end = go 0
-  where
-    pat : Int -> Bits8
-    pat 0 = gt
-    pat 1 = cast (ord 'T')
-    pat 2 = cast (ord 'H')
-    pat 3 = cast (ord 'R')
-    pat 4 = cast (ord 'E')
-    pat _ = cast (ord 'E')
-    go : Int -> IO Bool
-    go j =
-      if j >= 6 then pure True
-      else if start + j >= end then pure False
-      else do
-        b <- getBits8 buf (start + j)
-        if b == pat j then go (j + 1) else pure False
+startsThree buf start end =
+  if start + 6 > end then pure False
+  else do
+    b0 <- getBits8 buf start
+    if b0 /= gt then pure False else do
+      b1 <- getBits8 buf (start + 1)
+      if b1 /= 84 then pure False else do
+        b2 <- getBits8 buf (start + 2)
+        if b2 /= 72 then pure False else do
+          b3 <- getBits8 buf (start + 3)
+          if b3 /= 82 then pure False else do
+            b4 <- getBits8 buf (start + 4)
+            if b4 /= 69 then pure False else do
+              b5 <- getBits8 buf (start + 5)
+              pure (b5 == 69)
 
--- The index just after the ">THREE" line, or `len` when there is none.
 findThree : Buffer -> Int -> IO Int
 findThree buf len = line 0 0
   where
@@ -106,114 +70,132 @@ findThree buf len = line 0 0
       if i >= len then pure len
       else do
         b <- getBits8 buf i
-        if b /= nl then line (i + 1) start
+        if b /= nl
+          then line (i + 1) start
           else do
             yes <- startsThree buf start i
             if yes then pure (i + 1) else line (i + 1) (i + 1)
 
--- The third sequence as codes, newlines dropped, up to the next header.
 codesOf : Buffer -> Int -> Int -> IO (Buffer, Int)
 codesOf input len from = do
   out <- alloc (len - from)
-  n <- take input from out 0
+  n <- go out from 0
   pure (out, n)
   where
-    take : Buffer -> Int -> Buffer -> Int -> IO Int
-    take input i out used =
+    go : Buffer -> Int -> Int -> IO Int
+    go out i used =
       if i >= len then pure used
       else do
         b <- getBits8 input i
-        if b == gt then pure used
-          else if b == nl then take input (i + 1) out used
-          else do
-            setBits8 out used (codeOf b)
-            take input (i + 1) out (used + 1)
+        if b == gt
+          then pure used
+          else if b == nl
+            then go out (i + 1) used
+            else do
+              setBits8 out used (codeOf b)
+              go out (i + 1) (used + 1)
 
--- 4^k, the number of fragments of k nucleotides.
-fragments : Int -> Int
-fragments k = if k <= 0 then 1 else 4 * fragments (k - 1)
-
--- Twice the fragments, or twice the possible keys when fewer of those exist.
-capacity : Int -> Int -> Int
-capacity nfrag k =
-  let need = max 1 (min nfrag (fragments k))
-  in grow 1 need
-  where
-    grow : Int -> Int -> Int
-    grow c need = if c < 2 * need then grow (c * 2) need else c
+pow4 : Int -> Int
+pow4 k = if k <= 0 then 1 else 4 * pow4 (k - 1)
 
 slotOf : Int -> Int -> Int
-slotOf key mask = (key `xor` (key `shiftR` 15)) .&. mask
+slotOf key mask =
+  let h = key `xor` (key `shiftR` 17)
+      h' = h `xor` (h `shiftR` 7)
+  in h' .&. mask
 
-Slots : Nat -> Type
-Slots cap = LArray [<cap] Slot
+insertRehash : Buffer -> Int -> Int -> Int -> Int -> IO ()
+insertRehash dst mask key1 cnt i = do
+  let off = i `shiftL` 4
+  k <- getInt dst off
+  if k == 0
+    then do
+      setInt dst off key1
+      setInt dst (off + 8) cnt
+    else insertRehash dst mask key1 cnt ((i + 1) .&. mask)
 
--- The slot at i, with the table given back (an empty slot past the end).
-slotAt : {cap : Nat} -> (1 _ : Slots cap) -> Int -> Res Slot (const (Slots cap))
-slotAt t i = case coordinate cap (cast i) of
-  Just j => read t [<j]
-  Nothing => MkSlot 0 0 # t
+rehashLoop : Buffer -> Int -> Buffer -> Int -> Int -> IO ()
+rehashLoop src oldCap dst newMask i =
+  if i >= oldCap then pure ()
+  else do
+    let off = i `shiftL` 4
+    k <- getInt src off
+    if k /= 0
+      then do
+        cnt <- getInt src (off + 8)
+        insertRehash dst newMask k cnt (slotOf (k - 1) newMask)
+        rehashLoop src oldCap dst newMask (i + 1)
+      else rehashLoop src oldCap dst newMask (i + 1)
 
--- The table with s at i (unchanged past the end).
-store : {cap : Nat} -> (1 _ : Slots cap) -> Int -> Slot -> Slots cap
-store t i s = case coordinate cap (cast i) of
-  Just j => write t [<j] s
-  Nothing => t
+growTable : Buffer -> Int -> IO (Buffer, Int)
+growTable src oldCap = do
+  let newCap = oldCap * 2
+  let newMask = newCap - 1
+  dst <- alloc (newCap `shiftL` 4)
+  rehashLoop src oldCap dst newMask 0
+  pure (dst, newCap)
 
--- `frag` is stored as frag + 1, so a zero key is the empty slot.
-bump : {cap : Nat} -> (1 _ : Slots cap) -> Int -> Int -> Int -> Slots cap
-bump a mask frag i =
-  let s # a1 = slotAt a i in
-  if s.k == 0 then store a1 i (MkSlot (frag + 1) 1)
-    else if s.k == frag + 1 then store a1 i (MkSlot (frag + 1) (s.n + 1))
-    else bump a1 mask frag ((i + 1) .&. mask)
+bump : Buffer -> Int -> Int -> Int -> IO Int
+bump tbl mask frag1 i = do
+  let off = i `shiftL` 4
+  k <- getInt tbl off
+  if k == frag1
+    then do
+      c <- getInt tbl (off + 8)
+      setInt tbl (off + 8) (c + 1)
+      pure 0
+    else if k == 0
+      then do
+        setInt tbl off frag1
+        setInt tbl (off + 8) 1
+        pure 1
+      else bump tbl mask frag1 ((i + 1) .&. mask)
 
--- The counts of one fragment length: the frozen table, its size and its
--- mask.
-record Counts where
-  constructor MkCounts
-  size : Nat
-  slots : Vector size Slot
-  mask : Int
+rollInit : Buffer -> Int -> Int -> Int -> IO Int
+rollInit codes k i key =
+  if i >= k - 1 then pure key
+  else do
+    b <- getBits8 codes i
+    rollInit codes k (i + 1) ((key `shiftL` 2) .|. cast b)
 
--- The counting loop over the sequence: its own test of the position
--- against the sequence's length gives the position it reads.
-roll : {n, cap : Nat} -> Vector n Bits8 -> Int -> (1 _ : Slots cap) -> Int -> Int -> Int -> Nat -> Slots cap
-roll codes k table mask keyMask key i =
-  case checkIndex n i of
-    Nothing => table
-    Just j =>
-      let c : Int = cast (codes !! [<j])
-          key' = ((key `shiftL` 2) .|. c) .&. keyMask
-          table' = if cast i >= k - 1
-                      then bump table mask key' (slotOf key' mask)
-                      else table
-      in roll codes k table' mask keyMask key' (S i)
+rollLoop : Buffer -> Int -> Buffer -> Int -> Int -> Int -> Int -> Int -> Int -> IO (Buffer, Int)
+rollLoop codes len tbl cap mask used keyMask key i =
+  if i >= len then pure (tbl, mask)
+  else do
+    b <- getBits8 codes i
+    let key' = ((key `shiftL` 2) .|. cast b) .&. keyMask
+    added <- bump tbl mask (key' + 1) (slotOf key' mask)
+    let used' = used + added
+    if used' * 2 >= cap
+      then do
+        (tbl', cap') <- growTable tbl cap
+        rollLoop codes len tbl' cap' (cap' - 1) used' keyMask key' (i + 1)
+      else rollLoop codes len tbl cap mask used' keyMask key' (i + 1)
 
--- The counts of the fragments of length k: a fresh table threaded through
--- the counting loop, then frozen. The sequence is a value, so the loop is
--- pure, and the buffer it came from is not carried through it, where it
--- would be retained and released on every nucleotide.
-tally : {n : Nat} -> Vector n Bits8 -> Int -> Counts
-tally codes k =
-  let len = cast {to = Int} n
-      nfrag = if len >= k then len - k + 1 else 0
-      cap = capacity nfrag k
-      mask = cap - 1
-      keyMask = fragments k - 1
-      size = cast {to = Nat} cap
-      frozen = unrestricted (withArray [<size] (MkSlot 0 0) (\t => freeze (roll codes k t mask keyMask 0 0)))
-  in MkCounts size frozen mask
+tally : Buffer -> Int -> Int -> IO (Buffer, Int)
+tally codes len k = do
+  let initCap : Int = if k <= 2 then 32 else if k <= 4 then 512 else 8192
+  let keyMask = pow4 k - 1
+  tbl <- alloc (initCap `shiftL` 4)
+  if len >= k
+    then do
+      key0 <- rollInit codes k 0 0
+      rollLoop codes len tbl initCap (initCap - 1) 0 keyMask key0 (k - 1)
+    else pure (tbl, initCap - 1)
 
-found : Counts -> Int -> Int
-found (MkCounts size t mask) frag = go (slotOf frag mask)
+found : Buffer -> Int -> Int -> IO Int
+found tbl mask frag = go (slotOf frag mask)
   where
-    go : Int -> Int
-    go i = case t !? [<cast i] of
-      Nothing => 0
-      Just s =>
-        if s.k == 0 then 0
-          else if s.k == frag + 1 then s.n
+    frag1 : Int
+    frag1 = frag + 1
+    go : Int -> IO Int
+    go i = do
+      let off = i `shiftL` 4
+      k <- getInt tbl off
+      if k == 0
+        then pure 0
+        else if k == frag1
+          then getInt tbl (off + 8)
           else go ((i + 1) .&. mask)
 
 letter : Int -> Char
@@ -230,10 +212,7 @@ name k key = pack (go k key [])
     go j rest acc = go (j - 1) (rest `shiftR` 2) (letter (rest .&. 3) :: acc)
 
 packed : String -> Int
-packed s = foldl (\key, c => key * 4 + code c) 0 (unpack s)
-  where
-    code : Char -> Int
-    code c = (ord c `shiftR` 1) .&. 3
+packed s = foldl (\key, c => key * 4 + ((ord c `shiftR` 1) .&. 3)) 0 (unpack s)
 
 fixed : Nat -> Double -> String
 fixed d x =
@@ -247,28 +226,43 @@ byFrequency (k1, c1) (k2, c2) = case compare c2 c1 of
   EQ => compare k1 k2
   o => o
 
-frequencies : {n : Nat} -> Vector n Bits8 -> Int -> IO ()
-frequencies seq k = do
-  let t = tally seq k
-  let counts = map (\key => (name k key, found t key)) [0 .. fragments k - 1]
-  let denom = cast (cast n - k + 1)
-  traverse_ (\(key, c) => putStrLn (key ++ " " ++ fixed 3 (100.0 * cast c / denom)))
-    (sortBy byFrequency counts)
+collectFreqs : Buffer -> Int -> Int -> Int -> List (String, Int) -> IO (List (String, Int))
+collectFreqs tbl mask k i acc =
+  if i < 0 then pure acc
+  else do
+    c <- found tbl mask i
+    collectFreqs tbl mask k (i - 1) ((name k i, c) :: acc)
+
+printFreqs : Double -> List (String, Int) -> IO ()
+printFreqs _ [] = pure ()
+printFreqs denom ((nm, c) :: rest) = do
+  putStrLn (nm ++ " " ++ fixed 3 (100.0 * cast c / denom))
+  printFreqs denom rest
+
+frequencies : Buffer -> Int -> Int -> IO ()
+frequencies codes len k = do
+  (tbl, mask) <- tally codes len k
+  xs <- collectFreqs tbl mask k (pow4 k - 1) []
+  let denom = cast (len - k + 1)
+  printFreqs denom (sortBy byFrequency xs)
   putStrLn ""
 
-fragment : {n : Nat} -> Vector n Bits8 -> String -> IO ()
-fragment seq frag = do
+fragment : Buffer -> Int -> String -> IO ()
+fragment codes len frag = do
   let k = cast (length frag)
-      t = tally seq k
-  putStrLn (show (found t (packed frag)) ++ "\t" ++ frag)
+  (tbl, mask) <- tally codes len k
+  c <- found tbl mask (packed frag)
+  putStrLn (show c ++ "\t" ++ frag)
 
 main : IO ()
 main = do
   (input, len) <- readAll
   from <- findThree input len
-  (seq, n) <- codesOf input len from
-  -- One copy out of the IO buffer, then the counts are pure loops over it.
-  codes <- tabulateIO [<cast n] (\[<i] => getBits8 seq (cast (finToNat i)))
-  frequencies codes 1
-  frequencies codes 2
-  traverse_ (fragment codes) ["GGT", "GGTA", "GGTATT", "GGTATTTTAATT", "GGTATTTTAATTTATAGT"]
+  (codes, n) <- codesOf input len from
+  frequencies codes n 1
+  frequencies codes n 2
+  fragment codes n "GGT"
+  fragment codes n "GGTA"
+  fragment codes n "GGTATT"
+  fragment codes n "GGTATTTTAATT"
+  fragment codes n "GGTATTTTAATTTATAGT"

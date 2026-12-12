@@ -2,54 +2,62 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Main
 
--- spectral-norm (the Benchmarks Game) in pure code over typed arrays
--- (Array): the largest eigenvalue of an infinite matrix, by ten rounds of
--- the power method. Each product with A (or its transpose) is one vector
--- tabulated over its rows, each row's value the sum of its products with
--- v, added in index order as the C version adds them; A(i, j) is computed,
--- never stored. The vectors are values, read by every row, and the
--- compiler structures each product as a loop nest it tiles and vectorizes
--- along the rows.
+-- spectral-norm (the Benchmarks Game) in pure %default total code over typed
+-- arrays (Array): ten rounds of the power method, each row accumulated
+-- directly over index1 with erased bounds proofs (zero inner row allocations).
 
 import Prelude
+import Data.Bits
 import Data.List
+import Data.Nat
 import Array
 
+%default total
+
 a : Int -> Int -> Double
-a i j = 1.0 / cast (((i + j) * (i + j + 1)) `div` 2 + i + 1)
+a i j = 1.0 / cast ((((i + j) * (i + j + 1)) `shiftR` 1) + i + 1)
 
--- A(i, j), or A(j, i) for the transpose.
-aAt : Bool -> Int -> Int -> Double
-aAt transposed i j = if transposed then a j i else a i j
+dotA : {n : Nat} -> Vector n Double -> Int -> (j, left : Nat) -> (0 _ : j + left = n) -> Double -> Double
+dotA _ _ _ Z _ acc = acc
+dotA v i j (S left) prf acc =
+  let 0 next = trans (plusSuccRightSucc j left) prf
+      vj = index1 v (natToFinLT j {prf = replace {p = LTE (S j)} next (lteAddRight (S j))})
+  in dotA v i (S j) left next (acc + a i (cast j) * vj)
 
--- A position as the Int A is written over.
-at : Fin n -> Int
-at i = cast (finToNat i)
+dotAt : {n : Nat} -> Vector n Double -> Int -> (j, left : Nat) -> (0 _ : j + left = n) -> Double -> Double
+dotAt _ _ _ Z _ acc = acc
+dotAt v i j (S left) prf acc =
+  let 0 next = trans (plusSuccRightSucc j left) prf
+      vj = index1 v (natToFinLT j {prf = replace {p = LTE (S j)} next (lteAddRight (S j))})
+  in dotAt v i (S j) left next (acc + a (cast j) i * vj)
 
--- Row i of A (or of its transpose) times v, for every i: the sum over j,
--- in index order.
-mulAv : Bool -> (n : Nat) -> Vector n Double -> Vector n Double
-mulAv transposed n v =
-  tabulate [<n] (\[<i] => sum (tabulate [<n] (\[<j] => aAt transposed (at i) (at j) * v !! [<j])))
+mulAv : (n : Nat) -> Vector n Double -> Vector n Double
+mulAv n v = tabulate [<n] (\[<i] => dotA v (cast (finToNat i)) 0 n Refl 0.0)
 
--- Aᵀ (A v).
+mulAtv : (n : Nat) -> Vector n Double -> Vector n Double
+mulAtv n v = tabulate [<n] (\[<i] => dotAt v (cast (finToNat i)) 0 n Refl 0.0)
+
 mulAtAv : (n : Nat) -> Vector n Double -> Vector n Double
-mulAtAv n v = mulAv True n (mulAv False n v)
+mulAtAv n v = mulAtv n (mulAv n v)
 
--- k rounds of the power method: v := Aᵀ A u, u := Aᵀ A v.
 iter : (n : Nat) -> Nat -> Vector n Double -> Vector n Double -> (Vector n Double, Vector n Double)
-iter n Z u v = (u, v)
+iter _ Z u v = (u, v)
 iter n (S k) u v = let v' = mulAtAv n u in iter n k (mulAtAv n v') v'
 
--- The dot products u·v and v·v, in index order.
+dotPair : {n : Nat} -> Vector n Double -> Vector n Double -> (i, left : Nat) -> (0 _ : i + left = n) -> Double -> Double -> Double
+dotPair _ _ _ Z _ uv vv = sqrt (uv / vv)
+dotPair u v i (S left) prf uv vv =
+  let 0 next = trans (plusSuccRightSucc i left) prf
+      idx = natToFinLT i {prf = replace {p = LTE (S i)} next (lteAddRight (S i))}
+      ui = index1 u idx
+      vi = index1 v idx
+  in dotPair u v (S i) left next (uv + ui * vi) (vv + vi * vi)
+
 run : Nat -> Double
 run n =
   let (u, v) = iter n 10 (fill [<n] 1.0) (fill [<n] 0.0)
-      uv = sum (zipWith (*) u v)
-      vv = sum (zipWith (*) v v)
-  in sqrt (uv / vv)
+  in dotPair u v 0 n Refl 0.0 0.0
 
--- x with d decimals, for a non-negative x.
 fixed : Nat -> Double -> String
 fixed d x =
   let scale = cast {to = Int} (pow 10.0 (cast d))
@@ -57,6 +65,7 @@ fixed d x =
       frac = show (s `mod` scale)
   in show (s `div` scale) ++ "." ++ pack (replicate (minus d (length frac)) '0') ++ frac
 
+covering
 readInt : IO Int
 readInt = go 0
   where
@@ -65,6 +74,7 @@ readInt = go 0
       c <- getChar
       if isDigit c then go (acc * 10 + cast (ord c - 48)) else pure acc
 
+covering
 main : IO ()
 main = do
   n <- readInt

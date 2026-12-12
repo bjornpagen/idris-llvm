@@ -20,7 +20,7 @@ mutual
     in if a2 >= n1
          then let s = n1 * 3 + a2
                   q = s `div` d1
-                  u = s `mod` d1 + n1
+                  u = (s - q * d1) + n1
               in if d1 > u then emit wanted k' n1 a2 d1 k1' i line q
                  else digits wanted k' n1 a2 d1 k1' i line
          else digits wanted k' n1 a2 d1 k1' i line

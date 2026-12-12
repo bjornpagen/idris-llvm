@@ -2,128 +2,166 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Main
 
--- fasta (the Benchmarks Game): a repeated sequence and two random ones
--- drawn from cumulative tables by a linear congruential generator, written
--- 60 characters to a line.
+-- fasta (the Benchmarks Game): a repeated ALU sequence and two random
+-- sequences drawn from cumulative probability tables scanned in order by a
+-- linear congruential generator, written 60 characters to a line through a
+-- 64 KiB output buffer.
 
 import Prelude
 import Data.Buffer
 import Data.List
 import System.File
 
-alu : List Char
-alu = unpack ("GGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGG"
-           ++ "GAGGCCGAGGCGGGCGGATCACCTGAGGTCAGGAGTTCGAGA"
-           ++ "CCAGCCTGGCCAACATGGTGAAACCCCGTCTCTACTAAAAAT"
-           ++ "ACAAAAATTAGCCGGGCGTGGTGGCGCGCGCCTGTAATCCCA"
-           ++ "GCTACTCGGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGG"
-           ++ "AGGCGGAGGTTGCAGTGAGCCGAGATCGCGCCACTGCACTCC"
-           ++ "AGCCTGGGCGACAGAGCGAGACTCCGTCTCAAAAA")
+aluStr : String
+aluStr = "GGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGG"
+      ++ "GAGGCCGAGGCGGGCGGATCACCTGAGGTCAGGAGTTCGAGA"
+      ++ "CCAGCCTGGCCAACATGGTGAAACCCCGTCTCTACTAAAAAT"
+      ++ "ACAAAAATTAGCCGGGCGTGGTGGCGCGCGCCTGTAATCCCA"
+      ++ "GCTACTCGGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGG"
+      ++ "AGGCGGAGGTTGCAGTGAGCCGAGATCGCGCCACTGCACTCC"
+      ++ "AGCCTGGGCGACAGAGCGAGACTCCGTCTCAAAAA"
 
 aluLen : Int
-aluLen = cast (length alu)
-
-record Sym where
-  constructor MkSym
-  symbol : Char
-  cum : Double
-
--- Cumulative probabilities, summed in order, as the C version sums them.
-table : List (Char, Double) -> List Sym
-table = go 0.0
-  where
-    go : Double -> List (Char, Double) -> List Sym
-    go _ [] = []
-    go acc ((c, p) :: rest) = let acc' = acc + p in MkSym c acc' :: go acc' rest
-
-iub : List Sym
-iub = table [ ('a', 0.27), ('c', 0.12), ('g', 0.12), ('t', 0.27)
-            , ('B', 0.02), ('D', 0.02), ('H', 0.02), ('K', 0.02), ('M', 0.02), ('N', 0.02)
-            , ('R', 0.02), ('S', 0.02), ('V', 0.02), ('W', 0.02), ('Y', 0.02) ]
-
-homo : List Sym
-homo = table [ ('a', 0.3029549426680), ('c', 0.1979883004921)
-             , ('g', 0.1975473066391), ('t', 0.3015094502008) ]
-
-random : Int -> Int
-random seed = (seed * 3877 + 29573) `mod` 139968
-
-pick : List Sym -> Double -> Char
-pick [] _ = 'a'
-pick [MkSym c _] _ = c
-pick (MkSym c p :: rest) r = if r < p then c else pick rest r
+aluLen = 287
 
 lineLen : Int
 lineLen = 60
 
--- A non-negative size is a buffer; a negative one is empty, and nothing here
--- asks for a negative size.
+bufCap : Int
+bufCap = 61000
+
 alloc : Int -> IO Buffer
 alloc n = do
-  Just buf <- newBuffer n
-    | Nothing => emptyBuffer
+  Just buf <- newBuffer n | Nothing => emptyBuffer
   pure buf
 
--- alu ++ alu, so a line that starts before the end of alu copies straight
--- through, the same slice `take` of `drop` took.
-aluBuffer : IO (Buffer, Int)
-aluBuffer = do
-  let cs = alu ++ alu
-  let n = cast (length cs)
-  buf <- alloc n
+buildAlu : IO Buffer
+buildAlu = do
+  let cs = unpack (aluStr ++ aluStr)
+  buf <- alloc (aluLen * 2)
   fill buf cs 0
-  pure (buf, n)
+  pure buf
   where
     fill : Buffer -> List Char -> Int -> IO ()
     fill _ [] _ = pure ()
-    fill buf (c :: cs) i = do
-      setBits8 buf i (cast (ord c))
-      fill buf cs (i + 1)
+    fill b (c :: cs) i = do
+      setBits8 b i (cast (ord c))
+      fill b cs (i + 1)
 
-copySlice : Buffer -> Int -> Buffer -> Int -> IO ()
-copySlice src start dst n = go 0
-  where
-    go : Int -> IO ()
-    go i =
-      if i >= n then pure ()
+-- Cumulative probabilities summed in exact table order (matching main.c);
+-- scanned linearly as required by the Benchmarks Game fasta specification.
+iub0 : Double; iub0 = 0.27
+iub1 : Double; iub1 = iub0 + 0.12
+iub2 : Double; iub2 = iub1 + 0.12
+iub3 : Double; iub3 = iub2 + 0.27
+iub4 : Double; iub4 = iub3 + 0.02
+iub5 : Double; iub5 = iub4 + 0.02
+iub6 : Double; iub6 = iub5 + 0.02
+iub7 : Double; iub7 = iub6 + 0.02
+iub8 : Double; iub8 = iub7 + 0.02
+iub9 : Double; iub9 = iub8 + 0.02
+iub10 : Double; iub10 = iub9 + 0.02
+iub11 : Double; iub11 = iub10 + 0.02
+iub12 : Double; iub12 = iub11 + 0.02
+iub13 : Double; iub13 = iub12 + 0.02
+
+pickIub : Double -> Bits8
+pickIub r =
+  if r < iub0 then 97       -- 'a'
+  else if r < iub1 then 99  -- 'c'
+  else if r < iub2 then 103 -- 'g'
+  else if r < iub3 then 116 -- 't'
+  else if r < iub4 then 66  -- 'B'
+  else if r < iub5 then 68  -- 'D'
+  else if r < iub6 then 72  -- 'H'
+  else if r < iub7 then 75  -- 'K'
+  else if r < iub8 then 77  -- 'M'
+  else if r < iub9 then 78  -- 'N'
+  else if r < iub10 then 82 -- 'R'
+  else if r < iub11 then 83 -- 'S'
+  else if r < iub12 then 86 -- 'V'
+  else if r < iub13 then 87 -- 'W'
+  else 89                   -- 'Y'
+
+homo0 : Double; homo0 = 0.3029549426680
+homo1 : Double; homo1 = homo0 + 0.1979883004921
+homo2 : Double; homo2 = homo1 + 0.1975473066391
+
+pickHomo : Double -> Bits8
+pickHomo r =
+  if r < homo0 then 97       -- 'a'
+  else if r < homo1 then 99  -- 'c'
+  else if r < homo2 then 103 -- 'g'
+  else 116                   -- 't'
+
+flushOut : Buffer -> Int -> IO ()
+flushOut out pos =
+  if pos <= 0 then pure ()
+  else ignore (writeBufferData stdout out 0 pos)
+
+repeatFasta : Buffer -> Buffer -> Int -> Int -> Int -> IO ()
+repeatFasta alu out k n pos =
+  if n <= 0
+    then flushOut out pos
+    else if pos + 61 > bufCap
+      then do
+        flushOut out pos
+        repeatFasta alu out k n 0
       else do
-        b <- getBits8 src (start + i)
-        setBits8 dst i b
-        go (i + 1)
+        let m = if n < lineLen then n else lineLen
+        copyData alu k m out pos
+        setBits8 out (pos + m) 10
+        let k' = k + m
+        let k'' = if k' >= aluLen then k' - aluLen else k'
+        repeatFasta alu out k'' (n - m) (pos + m + 1)
 
-putLine : Buffer -> Int -> IO ()
-putLine line m = do
-  ignore (writeBufferData stdout line 0 m)
-  putChar '\n'
-
-repeatFasta : Buffer -> Buffer -> Int -> Int -> IO ()
-repeatFasta alu line k n =
-  if n <= 0 then pure ()
+genLineIub : Buffer -> Int -> Int -> Int -> IO Int
+genLineIub out s pos rem =
+  if rem <= 0 then pure s
   else do
-    let m = min n lineLen
-    copySlice alu k line m
-    putLine line m
-    repeatFasta alu line ((k + m) `mod` aluLen) (n - m)
+    let s' = (s * 3877 + 29573) `mod` 139968
+    setBits8 out pos (pickIub (cast s' / 139968.0))
+    genLineIub out s' (pos + 1) (rem - 1)
 
--- One line, written into `line`. The probabilities are still searched in
--- order: the scaled lookup is what this program refuses.
-gen : Buffer -> List Sym -> Int -> Int -> Int -> IO Int
-gen line tbl s k i =
-  if k <= 0 then pure s
+genLineHomo : Buffer -> Int -> Int -> Int -> IO Int
+genLineHomo out s pos rem =
+  if rem <= 0 then pure s
   else do
-    let s' = random s
-    let c = pick tbl (cast s' / 139968.0)
-    setBits8 line i (cast (ord c))
-    gen line tbl s' (k - 1) (i + 1)
+    let s' = (s * 3877 + 29573) `mod` 139968
+    setBits8 out pos (pickHomo (cast s' / 139968.0))
+    genLineHomo out s' (pos + 1) (rem - 1)
 
-randomFasta : Buffer -> List Sym -> Int -> Int -> IO Int
-randomFasta line tbl seed n =
-  if n <= 0 then pure seed
-  else do
-    let m = min n lineLen
-    seed' <- gen line tbl seed m 0
-    putLine line m
-    randomFasta line tbl seed' (n - m)
+randomIub : Buffer -> Int -> Int -> Int -> IO Int
+randomIub out seed n pos =
+  if n <= 0
+    then do
+      flushOut out pos
+      pure seed
+    else if pos + 61 > bufCap
+      then do
+        flushOut out pos
+        randomIub out seed n 0
+      else do
+        let m = if n < lineLen then n else lineLen
+        seed' <- genLineIub out seed pos m
+        setBits8 out (pos + m) 10
+        randomIub out seed' (n - m) (pos + m + 1)
+
+randomHomo : Buffer -> Int -> Int -> Int -> IO Int
+randomHomo out seed n pos =
+  if n <= 0
+    then do
+      flushOut out pos
+      pure seed
+    else if pos + 61 > bufCap
+      then do
+        flushOut out pos
+        randomHomo out seed n 0
+      else do
+        let m = if n < lineLen then n else lineLen
+        seed' <- genLineHomo out seed pos m
+        setBits8 out (pos + m) 10
+        randomHomo out seed' (n - m) (pos + m + 1)
 
 readInt : IO Int
 readInt = go 0
@@ -136,12 +174,12 @@ readInt = go 0
 main : IO ()
 main = do
   n <- readInt
-  (alu, _) <- aluBuffer
-  line <- alloc lineLen
+  alu <- buildAlu
+  out <- alloc bufCap
   putStrLn ">ONE Homo sapiens alu"
-  repeatFasta alu line 0 (n * 2)
+  repeatFasta alu out 0 (n * 2) 0
   putStrLn ">TWO IUB ambiguity codes"
-  s <- randomFasta line iub 42 (n * 3)
+  s <- randomIub out 42 (n * 3) 0
   putStrLn ">THREE Homo sapiens frequency"
-  _ <- randomFasta line homo s (n * 5)
+  _ <- randomHomo out s (n * 5) 0
   pure ()

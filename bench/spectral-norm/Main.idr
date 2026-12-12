@@ -2,36 +2,72 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Main
 
--- spectral-norm (the Benchmarks Game): the largest eigenvalue of an
--- infinite matrix, by ten rounds of the power method over lists of
--- doubles, each lane summed in index order as the C version sums it.
+-- spectral-norm (the Benchmarks Game): the largest eigenvalue of an infinite
+-- matrix by ten rounds of the power method over unboxed contiguous Double
+-- buffers, each row summed in index order as the C entry sums it.
 
 import Prelude
+import Data.Bits
+import Data.Buffer
 import Data.List
 
 a : Int -> Int -> Double
-a i j = 1.0 / cast (((i + j) * (i + j + 1)) `div` 2 + i + 1)
+a i j = 1.0 / cast ((((i + j) * (i + j + 1)) `shiftR` 1) + i + 1)
 
-dotRow : (Int -> Int -> Double) -> Int -> Int -> List Double -> Double -> Double
-dotRow f i j [] acc = acc
-dotRow f i j (u :: us) acc = dotRow f i (j + 1) us (acc + f i j * u)
+dotA : Buffer -> Int -> Int -> Int -> Double -> IO Double
+dotA v n i j acc =
+  if j >= n then pure acc
+  else do
+    vj <- getDouble v (j `shiftL` 3)
+    dotA v n i (j + 1) (acc + a i j * vj)
 
-mulAv : Int -> (Int -> Int -> Double) -> List Double -> List Double
-mulAv n f u = map (\i => dotRow f i 0 u 0.0) [0 .. n - 1]
+dotAt : Buffer -> Int -> Int -> Int -> Double -> IO Double
+dotAt v n i j acc =
+  if j >= n then pure acc
+  else do
+    vj <- getDouble v (j `shiftL` 3)
+    dotAt v n i (j + 1) (acc + a j i * vj)
 
-mulAtAv : Int -> List Double -> List Double
-mulAtAv n u = mulAv n (\i, j => a j i) (mulAv n a u)
+mulAv : Int -> Buffer -> Buffer -> Int -> IO ()
+mulAv n v out i =
+  if i >= n then pure ()
+  else do
+    s <- dotA v n i 0 0.0
+    setDouble out (i `shiftL` 3) s
+    mulAv n v out (i + 1)
 
-iter : Int -> Int -> List Double -> List Double -> (List Double, List Double)
-iter n 0 u v = (u, v)
-iter n k u v = let v' = mulAtAv n u
-                   u' = mulAtAv n v'
-               in iter n (k - 1) u' v'
+mulAtv : Int -> Buffer -> Buffer -> Int -> IO ()
+mulAtv n v out i =
+  if i >= n then pure ()
+  else do
+    s <- dotAt v n i 0 0.0
+    setDouble out (i `shiftL` 3) s
+    mulAtv n v out (i + 1)
 
-dot : List Double -> List Double -> Double
-dot xs ys = foldl (+) 0.0 (zipWith (*) xs ys)
+fillBuf : Buffer -> Int -> Int -> Double -> IO ()
+fillBuf b n i val =
+  if i >= n then pure ()
+  else do
+    setDouble b (i `shiftL` 3) val
+    fillBuf b n (i + 1) val
 
--- x with d decimals, for a non-negative x.
+rounds : Int -> Int -> Buffer -> Buffer -> Buffer -> IO ()
+rounds 0 _ _ _ _ = pure ()
+rounds k n u v tmp = do
+  mulAv n u tmp 0
+  mulAtv n tmp v 0
+  mulAv n v tmp 0
+  mulAtv n tmp u 0
+  rounds (k - 1) n u v tmp
+
+dots : Int -> Buffer -> Buffer -> Int -> Double -> Double -> IO Double
+dots n u v i uv vv =
+  if i >= n then pure (sqrt (uv / vv))
+  else do
+    ui <- getDouble u (i `shiftL` 3)
+    vi <- getDouble v (i `shiftL` 3)
+    dots n u v (i + 1) (uv + ui * vi) (vv + vi * vi)
+
 fixed : Nat -> Double -> String
 fixed d x =
   let scale = cast {to = Int} (pow 10.0 (cast d))
@@ -50,5 +86,11 @@ readInt = go 0
 main : IO ()
 main = do
   n <- readInt
-  let (u, v) = iter n 10 (replicate (cast n) 1.0) []
-  putStrLn (fixed 9 (sqrt (dot u v / dot v v)))
+  let bytes = n `shiftL` 3
+  Just u <- newBuffer bytes | Nothing => pure ()
+  Just v <- newBuffer bytes | Nothing => pure ()
+  Just tmp <- newBuffer bytes | Nothing => pure ()
+  fillBuf u n 0 1.0
+  rounds 10 n u v tmp
+  ans <- dots n u v 0 0.0 0.0
+  putStrLn (fixed 9 ans)
