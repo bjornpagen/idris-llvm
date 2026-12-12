@@ -325,9 +325,9 @@ public export
 record PtxKernelHeader where
   constructor MkPtxKernelHeader
   kernelName  : String
-  gridX       : Nat
-  gridY       : Nat
-  gridZ       : Nat
+  gridX       : GridAxisRule
+  gridY       : GridAxisRule
+  gridZ       : GridAxisRule
   blockX      : Nat
   blockY      : Nat
   blockZ      : Nat

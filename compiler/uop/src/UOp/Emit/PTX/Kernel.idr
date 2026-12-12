@@ -75,7 +75,24 @@ validatePtxTarget target = do
   ensure (target.warpWidth == 32)
     ("emitPTX requires 32-lane warp target, got warpWidth=" ++ show target.warpWidth)
 
-gridDimOf : PtxKernelHeader -> PtxDim -> Nat
+validBlock : Nat -> Nat -> Nat -> Bool
+validBlock x y z = x >= 1 && x <= sm86MaxBlockXY && y >= 1 && y <= sm86MaxBlockXY
+                   && z >= 1 && z <= sm86MaxBlockZ && x * y * z <= sm86MaxBlockThreads
+
+||| Resolve actual argument values before dispatch. The shared thread bounds
+||| alone do not enforce Ampere's smaller grid limits on y and z.
+public export
+evalPtxLaunchGrid : LaunchMapping -> (Nat -> Maybe Integer) -> Either String DispatchGrid
+evalPtxLaunchGrid launch args = do
+  Right grid <- pure (evalLaunchGrid launch args) | Left err => Left (show err)
+  case grid of
+    DispatchEmpty => Right DispatchEmpty
+    DispatchRun x y z bx by bz => do
+      ensure (validBlock bx by bz && x <= sm86MaxGridX && y <= sm86MaxGridYZ && z <= sm86MaxGridYZ)
+        ("invalid PTX sm_86 launch: " ++ show grid)
+      Right grid
+
+gridDimOf : PtxKernelHeader -> PtxDim -> GridAxisRule
 gridDimOf h DimX = h.gridX
 gridDimOf h DimY = h.gridY
 gridDimOf h DimZ = h.gridZ
@@ -89,16 +106,12 @@ validatePtxKernelHeader : GpuKernelSpec -> IndexedGraph -> Either String PtxKern
 validatePtxKernelHeader spec ig = do
   ensure (isGpuFnAdmissible spec.body) ("kernel '" ++ spec.name ++ "' failed GPU admissibility gate")
   ensure (isValidPtxIdent spec.name) ("invalid PTX kernel identifier: '" ++ spec.name ++ "'")
-  ensure (spec.gridX >= 1 && spec.gridX <= sm86MaxGridX
-          && spec.gridY >= 1 && spec.gridY <= sm86MaxGridYZ
-          && spec.gridZ >= 1 && spec.gridZ <= sm86MaxGridYZ)
-    ("invalid PTX sm_86 grid dimensions ("
-     ++ show spec.gridX ++ ", " ++ show spec.gridY ++ ", " ++ show spec.gridZ
-     ++ ") for kernel '" ++ spec.name ++ "'")
-  ensure (spec.blockX >= 1 && spec.blockX <= sm86MaxBlockXY
-          && spec.blockY >= 1 && spec.blockY <= sm86MaxBlockXY
-          && spec.blockZ >= 1 && spec.blockZ <= sm86MaxBlockZ
-          && spec.blockX * spec.blockY * spec.blockZ <= sm86MaxBlockThreads)
+  let (gx, gy, gz) = launchGridRules spec.launch
+  ensure (validAxis gx spec.gridX sm86MaxGridX && validAxis gy spec.gridY sm86MaxGridYZ
+          && validAxis gz spec.gridZ sm86MaxGridYZ)
+    ("invalid PTX sm_86 grid dimensions for kernel '" ++ spec.name ++ "': " ++ show spec.launch)
+  ensure (launchBlockDims spec.launch == (spec.blockX, spec.blockY, spec.blockZ)
+          && validBlock spec.blockX spec.blockY spec.blockZ)
     ("invalid PTX sm_86 block dimensions ("
      ++ show spec.blockX ++ ", " ++ show spec.blockY ++ ", " ++ show spec.blockZ
      ++ ") for kernel '" ++ spec.name ++ "'")
@@ -113,9 +126,20 @@ validatePtxKernelHeader spec ig = do
   ensure (length rootR.params == length spec.params) ("kernel '" ++ spec.name ++ "' root region param count mismatch")
   (parsedParams, seenNames) <- checkParams 0 SS.empty spec.params spec.body.params rootR.params
   impOut <- checkImplicitOut seenNames
-  Right (MkPtxKernelHeader spec.name spec.gridX spec.gridY spec.gridZ
+  Right (MkPtxKernelHeader spec.name gx gy gz
                            spec.blockX spec.blockY spec.blockZ parsedParams impOut)
   where
+    -- Only the general per-element path binds dynamic grids to global axes.
+    validAxis : GridAxisRule -> Nat -> Nat -> Bool
+    validAxis (AxisConst n) cached lim = n == cached && n >= 1 && n <= lim
+    validAxis AxisUnresolved _ _ = False
+    validAxis (AxisParamDiv sl d) cached _ =
+      cached == 0 && d > 0 && not spec.usesTensorMma && not spec.usesWarpReduce
+        && case spec.launch of
+             MapElement1D {} => True
+             MapElement2D {} => True
+             _ => False
+
     checkParams : Nat -> SS.SortedSet String -> List GpuKernelParam -> List (Ty, OwnershipMode) ->
                   List UOpId -> Either String (List PtxKernelParam, SS.SortedSet String)
     checkParams _ seen [] [] [] = Right ([], seen)
@@ -143,12 +167,17 @@ validatePtxKernelHeader spec ig = do
         ensure (not (SS.contains "out_result" seen))
           ("kernel '" ++ spec.name ++ "' param 'out_result' collides with implicit output buffer")
         retSc <- parsePtxScalarTy spec.body.retTy
-        let totalT = spec.gridX * spec.gridY * spec.gridZ * spec.blockX * spec.blockY * spec.blockZ
-        Right (Just (MkPtxImplicitOut retSc (totalT > 1)))
+        let single = launchGridRules spec.launch == (AxisConst 1, AxisConst 1, AxisConst 1)
+                     && launchBlockDims spec.launch == (1, 1, 1)
+        Right (Just (MkPtxImplicitOut retSc (not single)))
       else do
         ensure (spec.body.retTy == TUnit)
           ("PTX kernel '" ++ spec.name ++ "' with output buffer param must return unit, got " ++ show spec.body.retTy)
         Right Nothing
+
+isDynamic : GridAxisRule -> Bool
+isDynamic (AxisParamDiv _ _) = True
+isDynamic _ = False
 
 isParallelAxis : AxisKind -> Bool
 isParallelAxis AxisGlobal = True
@@ -175,7 +204,7 @@ planGeneralPtxLaunch hdr spec ig = do
   ensure (not hasWarpOp || natMod totalBlock 32 == 0)
     ("kernel '" ++ hdr.kernelName ++ "' uses full-mask warp ops with non-warp-aligned block size "
      ++ show totalBlock)
-  let needsReq = hasWarpOp
+  let needsReq = hasWarpOp || any isDynamic [hdr.gridX, hdr.gridY, hdr.gridZ]
                  || any (\(_, ax, _) => ax == AxisLocal || ax == AxisWarp) parRanges
                  || any (\n => n.op == OpBarrier && n.arg == ArgBarrier ScopeCta) fg.nodes
       dir = if needsReq then DirReqNtid else DirMaxNtid
@@ -267,7 +296,7 @@ planGeneralPtxLaunch hdr spec ig = do
     checkInactiveDims _ [] = Right ()
     checkInactiveDims active (d :: ds) =
       if elem d active then checkInactiveDims active ds
-      else if gridDimOf hdr d /= 1 || blockDimOf hdr d /= 1 then
+      else if gridDimOf hdr d /= AxisConst 1 || blockDimOf hdr d /= 1 then
         Left ("unmapped PTX launch dimension " ++ dimSuffix d
               ++ " (grid=" ++ show (gridDimOf hdr d) ++ ", block=" ++ show (blockDimOf hdr d)
               ++ ") for " ++ show (length active) ++ "D parallel kernel '" ++ hdr.kernelName ++ "'")
@@ -293,9 +322,19 @@ planGeneralPtxLaunch hdr spec ig = do
     bindParallelRanges active ((n, ax, dIdx) :: rest) mp = do
       dim <- maybe (Left "internal PTX launch dimension index error") Right (listNth dIdx active)
       case ax of
-        AxisGlobal => bindParallelRanges active rest (SM.insert n.nodeId (BindGlobal dim) mp)
+        AxisGlobal => do
+          case gridDimOf hdr dim of
+            AxisParamDiv slot divisor => do
+              [ext] <- pure n.src | _ => Left "dynamic PTX range requires one extent"
+              Just p <- pure (listNth slot hdr.params) | _ => Left "missing PTX extent parameter"
+              PParamScalar (PSInt _ _) <- pure p.ty | _ => Left "non-integer PTX extent parameter"
+              ensure (divisor == blockDimOf hdr dim &&
+                      resolveGridExtent ig spec.body.root (S (length spec.body.nodes)) ext == ExtentParam slot)
+                ("PTX launch rule disagrees with global range v" ++ show n.nodeId)
+            _ => Right ()
+          bindParallelRanges active rest (SM.insert n.nodeId (BindGlobal dim) mp)
         AxisLocal =>
-          if gridDimOf hdr dim /= 1 then
+          if gridDimOf hdr dim /= AxisConst 1 then
             Left ("AxisLocal on " ++ dimSuffix dim ++ " cannot launch with grid" ++ dimSuffix dim
                   ++ "=" ++ show (gridDimOf hdr dim) ++ " > 1 (would execute duplicate CTAs)")
           else do
@@ -304,7 +343,7 @@ planGeneralPtxLaunch hdr spec ig = do
         AxisWarp =>
           if dim /= DimX then
             Left ("AxisWarp must bind innermost DimX, not " ++ dimSuffix dim)
-          else if hdr.gridX /= 1 then
+          else if hdr.gridX /= AxisConst 1 then
             Left ("AxisWarp cannot launch with grid.x=" ++ show hdr.gridX ++ " > 1")
           else if not ((hdr.blockY == 1 && hdr.blockZ == 1 && hdr.blockX <= 32) || hdr.blockX == 32) then
             Left ("AxisWarp requires single warp (block.x <= 32, block.y = block.z = 1) or block.x = 32, got ("
@@ -355,9 +394,9 @@ bindIdxFrom64P ig p0 idx64 st0 = do
 emitThread0GuardP : PtxKernelHeader -> String -> PtxState -> PtxState
 emitThread0GuardP hdr skipL st0 =
   let axes : List String
-      axes = (if hdr.gridX  > 1 then ["%ctaid.x"] else [])
-          ++ (if hdr.gridY  > 1 then ["%ctaid.y"] else [])
-          ++ (if hdr.gridZ  > 1 then ["%ctaid.z"] else [])
+      axes = (if hdr.gridX /= AxisConst 1 then ["%ctaid.x"] else [])
+          ++ (if hdr.gridY /= AxisConst 1 then ["%ctaid.y"] else [])
+          ++ (if hdr.gridZ /= AxisConst 1 then ["%ctaid.z"] else [])
           ++ (if hdr.blockX > 1 then ["%tid.x"]   else [])
           ++ (if hdr.blockY > 1 then ["%tid.y"]   else [])
           ++ (if hdr.blockZ > 1 then ["%tid.z"]   else [])
@@ -863,7 +902,7 @@ emitPtxKernel spec = do
         Just r  => map (wrapValidatedPtxKernel hdr DirReqNtid) r
         Nothing => do
           (dir, st) <- emitGeneralPtxKernel hdr spec ig
-          Right (wrapValidatedPtxKernel hdr dir st)
+          Right ("// " ++ formatLaunchDescriptor spec.launch ++ "\n" ++ wrapValidatedPtxKernel hdr dir st)
 
 public export
 emitPTX : UIRModule -> List GpuKernelSpec -> HwTarget -> Either String PtxEmitResult
