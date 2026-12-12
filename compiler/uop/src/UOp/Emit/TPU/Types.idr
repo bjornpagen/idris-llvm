@@ -36,6 +36,7 @@ data TpuDType
   | TpuI4Packed
   | TpuS64
   | TpuU32
+  | TpuF16
 
 public export
 tpuDTypeCode : TpuDType -> Nat
@@ -47,6 +48,7 @@ tpuDTypeCode TpuS32      = 4
 tpuDTypeCode TpuI4Packed = 5
 tpuDTypeCode TpuS64      = 6
 tpuDTypeCode TpuU32      = 7
+tpuDTypeCode TpuF16      = 8
 
 public export
 Eq TpuDType where
@@ -57,6 +59,7 @@ tpuDTypeName : TpuDType -> String
 tpuDTypeName TpuF8E4M3FN = "f8E4M3FN"
 tpuDTypeName TpuF8E5M2   = "f8E5M2"
 tpuDTypeName TpuBF16     = "bf16"
+tpuDTypeName TpuF16      = "f16"
 tpuDTypeName TpuF32      = "f32"
 tpuDTypeName TpuS32      = "i32"
 tpuDTypeName TpuI4Packed = "i4"
@@ -72,6 +75,7 @@ tpuDTypeBits : TpuDType -> Nat
 tpuDTypeBits TpuF8E4M3FN = 8
 tpuDTypeBits TpuF8E5M2   = 8
 tpuDTypeBits TpuBF16     = 16
+tpuDTypeBits TpuF16      = 16
 tpuDTypeBits TpuF32      = 32
 tpuDTypeBits TpuS32      = 32
 tpuDTypeBits TpuI4Packed = 4
@@ -83,6 +87,7 @@ tpuDTypeZeroLit : TpuDType -> String
 tpuDTypeZeroLit TpuF8E4M3FN = "0.000000e+00"
 tpuDTypeZeroLit TpuF8E5M2   = "0.000000e+00"
 tpuDTypeZeroLit TpuBF16     = "0.000000e+00"
+tpuDTypeZeroLit TpuF16      = "0.000000e+00"
 tpuDTypeZeroLit TpuF32      = "0.000000e+00"
 tpuDTypeZeroLit TpuS32      = "0"
 tpuDTypeZeroLit TpuI4Packed = "0"
@@ -94,6 +99,7 @@ tpuDTypeIsFloat : TpuDType -> Bool
 tpuDTypeIsFloat TpuF8E4M3FN = True
 tpuDTypeIsFloat TpuF8E5M2   = True
 tpuDTypeIsFloat TpuBF16     = True
+tpuDTypeIsFloat TpuF16      = True
 tpuDTypeIsFloat TpuF32      = True
 tpuDTypeIsFloat TpuS32      = False
 tpuDTypeIsFloat TpuI4Packed = False
@@ -120,7 +126,7 @@ tpuDTypeFromUOpTy (TPacked4 _)  = TpuI4Packed
 tpuDTypeFromUOpTy (TVec _ e)    = tpuDTypeFromUOpTy e
 tpuDTypeFromUOpTy (TInt W8 _)   = TpuF8E4M3FN
 tpuDTypeFromUOpTy TBF16         = TpuBF16
-tpuDTypeFromUOpTy TF16          = TpuBF16
+tpuDTypeFromUOpTy TF16          = TpuF16
 tpuDTypeFromUOpTy TF32          = TpuF32
 tpuDTypeFromUOpTy TF64          = TpuF32
 tpuDTypeFromUOpTy (TInt _ _)    = TpuS32
@@ -578,6 +584,10 @@ buildTpuKernel : TpuKernelSpec -> Either TpuEmitErr TpuKernel
 buildTpuKernel sp = do
   if sp.mDim == 0 || sp.nDim == 0 || sp.kDim == 0
     then Left ErrZeroDim
+    else Right ()
+  if sp.inDType == TpuF16 || sp.outDType == TpuF16
+    then Left (ErrUnsupported (MkTpuRefusal "native MXU lowering cannot directly consume or produce f16 storage"
+           sp.kernelName RuleUnsupportedDType "use StableHLO with explicit f16 widening and f32 output"))
     else Right ()
   mxuM <- case parseMxu256TileShape sp.tileM sp.tileN sp.tileK of
             Just ok256 => Right (Mxu256Native ok256)

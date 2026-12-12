@@ -181,6 +181,7 @@ shloReduceInitLit ShloRedMax TpuU32      = "0"
 shloReduceInitLit ShloRedMax TpuI4Packed = "-8"
 shloReduceInitLit ShloRedMax TpuF32      = "0xFF800000"
 shloReduceInitLit ShloRedMax TpuBF16     = "0xFF80"
+shloReduceInitLit ShloRedMax TpuF16      = "0xFC00"
 shloReduceInitLit ShloRedMax TpuF8E5M2   = "0xFC"
 shloReduceInitLit ShloRedMax TpuF8E4M3FN = "-4.480000e+02"
 shloReduceInitLit ShloRedMin TpuS32      = "2147483647"
@@ -189,6 +190,7 @@ shloReduceInitLit ShloRedMin TpuU32      = "4294967295"
 shloReduceInitLit ShloRedMin TpuI4Packed = "7"
 shloReduceInitLit ShloRedMin TpuF32      = "0x7F800000"
 shloReduceInitLit ShloRedMin TpuBF16     = "0x7F80"
+shloReduceInitLit ShloRedMin TpuF16      = "0x7C00"
 shloReduceInitLit ShloRedMin TpuF8E5M2   = "0x7C"
 shloReduceInitLit ShloRedMin TpuF8E4M3FN = "4.480000e+02"
 
@@ -765,19 +767,35 @@ eqStaticOrId nm a b =
       Just (MkUOpNode _ _ _ _ [] (InstConst (CBits w Unsigned raw))) => Just (interpBits w Unsigned raw)
       _ => Nothing
 
+-- Emit rounded bits directly to preserve signed zero and avoid another
+-- decimal rounding of the source literal.
+f32Splat : String -> ShloTensorTy -> Bits32 -> List ShloInst
+f32Splat name ty bits =
+  let raw = MkShloTensorTy [] TpuU32
+      scalar = MkShloTensorTy [] TpuF32
+      payload = name ++ "_bits"
+      rounded = name ++ "_rounded"
+  in [ ShloConst payload raw (show bits)
+     , ShloBitcast rounded payload raw scalar
+     , ShloBroadcastInDim name rounded scalar ty [] ]
+
+-- The half input path represents an explicit widening in the product body.
+-- Keep the physical parameter shape and precision separate from the dot.
+dotInput : String -> String -> ShloTensorTy -> (String, ShloTensorTy, List ShloInst)
+dotInput name arg ty =
+  if ty.dtype == TpuF16
+    then let wide = MkShloTensorTy ty.shape TpuF32
+         in (name, wide, [ShloConvert name arg ty wide])
+    else (arg, ty, [])
+
 lowerDenseDot : FnGraph -> SM.SortedMap UOpId UOpNode -> Either TpuEmitErr KernelCore
 lowerDenseDot fg nm = do
-  vc <- case classifyContraction fg of
-    Left reason => refuse fg.fnName RuleMalformedIr (show reason) "provide a complete contraction with a +0 seed"
-    Right (DirectContraction checked) => Right checked
-    Right (IndexedOrPacked d) =>
-      if d.lhs.addr /= AddrDirect || d.rhs.addr /= AddrDirect
-        then refuse fg.fnName RuleIndexedOperand
-               "indexed contraction operands cannot lower directly to dense stablehlo.dot_general"
-               "emit explicit stablehlo.gather before dot_general"
-        else refuse fg.fnName RulePackedQuantizedInput
-               "packed operands cannot lower to stablehlo.dot_general over raw storage words"
-               "emit bit extraction, codebook conversion and group scaling before dot_general"
+  (vc, seed) <- case parseSeededContraction fg of
+    Right checked => Right checked
+    Left (RejectUnsupportedEpilogue why) => refuse fg.fnName RuleUnsupportedEpilogue why
+      "supply a single product reduction with a known seed"
+    Left reason => refuse fg.fnName RuleMalformedIr (show reason)
+      "supply direct dense operands or lower explicit gathers and unpacking before the product"
   let d = vc.desc
   if vc.form /= FormDenseSingle || d.epilogue /= CEpiNone || isJust d.rowOffSlot
     then refuse fg.fnName RuleUnsupportedEpilogue
@@ -797,14 +815,15 @@ lowerDenseDot fg nm = do
         ("tile-blocked RHS storage [N/" ++ show bn ++ ", K, " ++ show bn
          ++ "] cannot be emitted as flat 2D stablehlo.dot_general")
         "provide contiguous 2D row-major [K, N] or transposed [N, K] RHS storage, or unpack blocked tiles via buildTpuSubgraphArtifact"
-  Just root <- pure (lookupRegion fg.root fg.regions)
-    | Nothing => refuse fg.fnName RuleMalformedIr ("missing root region in " ++ fg.fnName) "supply valid root region"
-  -- Refuse extra unaccounted params while preserving arbitrary slot order of (lhs, rhs, out).
-  if length fg.params /= 3 || length root.params /= 3 || d.lhs.bufSlot == d.rhs.bufSlot
-     || d.outBufSlot == d.lhs.bufSlot || d.outBufSlot == d.rhs.bufSlot
+  -- The parser ties each slot to its root parameter. Read ownership in
+  -- operand order since any of the three slots can be the output.
+  let modes = map (\sl => map snd (listNth sl fg.params))
+                  [d.lhs.bufSlot, d.rhs.bufSlot, d.outBufSlot]
+  if length fg.params /= 3 || d.lhs.bufSlot == d.rhs.bufSlot
+     || modes /= [Just Borrow, Just Borrow, Just Unique]
     then refuse fg.fnName RuleMalformedIr
-           "dense contraction lowering expects exactly 3 buffer parameters (lhs, rhs, out)"
-           "remove unaccounted extra parameters or compose via buildTpuSubgraphArtifact"
+           "dense contraction requires two borrowed inputs and a unique output"
+           "supply exactly the three distinct buffer slots used by the contraction"
     else pure ()
   ReprDense inEl False <- pure d.lhs.repr
     | _ => refuse fg.fnName RulePackedQuantizedInput
@@ -819,18 +838,27 @@ lowerDenseDot fg nm = do
            "heterogeneous LHS/RHS operand element types in direct dot_general"
            "convert operands to matching TPU element types explicitly"
     else pure ()
-  let rhsStrideExpected = if rhsTrans then vc.kExtent else vc.nExtent
-  if not (eqStaticOrId nm vc.lhsStride vc.kExtent
-          && eqStaticOrId nm rhsLd rhsStrideExpected
-          && eqStaticOrId nm vc.outStride vc.nExtent)
+  m <- staticExtentAllowZero nm fg.fnName d.mExtent
+  n <- staticExtentAllowZero nm fg.fnName d.nExtent
+  k <- staticExtentAllowZero nm fg.fnName d.kExtent
+  -- The stride of a zero-element tensor cannot affect its physical signature.
+  -- A nonempty result still requires its actual layout when K is zero.
+  let tight : Nat -> Nat -> UOpId -> UOpId -> Bool
+      tight rows cols stride width = rows == 0 || cols == 0 || eqStaticOrId nm stride width
+  if not (tight m k vc.lhsStride vc.kExtent
+          && tight k n rhsLd (if rhsTrans then vc.kExtent else vc.nExtent)
+          && tight m n vc.outStride vc.nExtent)
     then refuse fg.fnName RuleNonStaticShape
            "non-tight row strides cannot lower directly to contiguous stablehlo.dot_general"
            "use contiguous row strides matching extent (or explicit stablehlo.slice in subgraph)"
     else pure ()
-  Just inDt  <- pure (tensorDType inEl)
+  let storage = case (inEl, d.accTy) of
+                  (TF16, TF32) => Just TpuF16
+                  _ => tensorDType inEl
+  Just inDt <- pure storage
     | Nothing => refuse fg.fnName RuleUnsupportedDType
                    ("unsupported TPU compute input dtype " ++ show inEl)
-                   "use exact TPU compute types (f32, bf16, f8E4M3FN, f8E5M2, or signed i32); never coerce f16/f64/packed words"
+                   "supply an exact compute type or f16 storage with explicit f32 multiplication"
   Just accDt <- pure (tensorDType d.accTy)
     | Nothing => refuse fg.fnName RuleUnsupportedDType
                    ("unsupported TPU accumulator dtype " ++ show d.accTy)
@@ -839,26 +867,37 @@ lowerDenseDot fg nm = do
     | Nothing => refuse fg.fnName RuleUnsupportedDType
                    ("unsupported TPU output dtype " ++ show d.outTy)
                    "use exact TPU output types (f32, bf16, f8E4M3FN, f8E5M2, or signed i32)"
-  let isFp = tpuDTypeIsFloat inDt || tpuDTypeIsFloat accDt || tpuDTypeIsFloat outDt
-  arith <- requireDotArith fg.fnName isFp (tpuFpArithmetic d.fpContract)
-  m <- staticExtentAllowZero nm fg.fnName d.mExtent
-  n <- staticExtentAllowZero nm fg.fnName d.nExtent
-  k <- staticExtentAllowZero nm fg.fnName d.kExtent
   let lhsTy   = MkShloTensorTy [m, k] inDt
       rhsTy   = if rhsTrans then MkShloTensorTy [n, k] inDt else MkShloTensorTy [k, n] inDt
       rhsCon  : List Nat = if rhsTrans then [1] else [0]
       accTy   = MkShloTensorTy [m, n] accDt
       outTy   = MkShloTensorTy [m, n] outDt
-      prec    = defaultDotPrecision arith inDt inDt accDt
       (ps, lhsArg, rhsArg) =
         if d.lhs.bufSlot < d.rhs.bufSlot
           then ([inputBinding 0 lhsTy, inputBinding 1 rhsTy], "%arg0", "%arg1")
           else ([inputBinding 0 rhsTy, inputBinding 1 lhsTy], "%arg1", "%arg0")
-      dotInst = ShloDotGeneral "%dot0" lhsArg lhsTy rhsArg rhsTy accTy [1] rhsCon [] [] prec
-      (outVar, insts) =
-        if accDt == outDt
-          then ("%dot0", [dotInst])
-          else ("%dot_cast", [dotInst, ShloConvert "%dot_cast" "%dot0" accTy outTy])
+      isFp = tpuDTypeIsFloat inDt || tpuDTypeIsFloat accDt || tpuDTypeIsFloat outDt
+  -- parseSeededContraction admits only exact positive zero for non-F32
+  -- accumulators. Materialize that identity at the declared precision.
+  (arith, steps) <- if m == 0 || n == 0 || k == 0
+    then let seedOps = if accDt == TpuF32
+                         then f32Splat "%dot0" accTy seed
+                         else [ShloConst "%dot0" accTy (tpuDTypeZeroLit accDt)]
+         in Right (if isFp then ArithFpExactOrder else ArithExactInt, seedOps)
+    else do
+      arith <- requireDotArith fg.fnName isFp (tpuFpArithmetic d.fpContract)
+      if seed /= 0 then refuse fg.fnName RuleUnsupportedEpilogue
+        "a nonempty stablehlo.dot_general cannot carry this reduction seed"
+        "use a +0 seed or an ordered product kernel"
+        else pure ()
+      let (lhs, lt, lOps) = dotInput "%lhs" lhsArg lhsTy
+          (rhs, rt, rOps) = dotInput "%rhs" rhsArg rhsTy
+          prec = defaultDotPrecision arith lt.dtype rt.dtype accDt
+          dot = ShloDotGeneral "%dot0" lhs lt rhs rt accTy [1] rhsCon [] [] prec
+      Right (arith, lOps ++ rOps ++ [dot])
+  let (outVar, insts) = if accDt == outDt
+        then ("%dot0", steps)
+        else ("%dot_cast", steps ++ [ShloConvert "%dot_cast" "%dot0" accTy outTy])
   Right (MkKernelCore ps (oneOutput outVar outTy) insts arith)
 
 -- StableHLO reduce evaluates across an implementation-defined tree schedule
@@ -1108,21 +1147,9 @@ affineRead k rows cols =
                  (MkShloGatherDims [] [0] [0] 2 [1] False) ]
   in (src, view, read)
 
--- Preserve the source narrowing even for signed zero and non-decimal
--- constants. Printing the rounded bits avoids a second decimal rounding.
-f32Splat : String -> ShloTensorTy -> Bits64 -> List ShloInst
-f32Splat name ty bits =
-  let raw = MkShloTensorTy [] TpuU32
-      scalar = MkShloTensorTy [] TpuF32
-      payload = name ++ "_bits"
-      rounded = name ++ "_rounded"
-  in [ ShloConst payload raw (show (f64BitsToF32Bits bits))
-     , ShloBitcast rounded payload raw scalar
-     , ShloBroadcastInDim name rounded scalar ty [] ]
-
 scaleValue : String -> ShloTensorTy -> Bits64 -> List ShloInst
 scaleValue value ty factor =
-  f32Splat "%factor" ty factor ++ [ShloBinary "%scaled" ShloMul value "%factor" ty]
+  f32Splat "%factor" ty (f64BitsToF32Bits factor) ++ [ShloBinary "%scaled" ShloMul value "%factor" ty]
 
 -- The second result consumes exactly the first fold. The output order
 -- follows parameter order even when the stores occur in reverse order.
@@ -1157,7 +1184,7 @@ lowerAffine fg k = do
       Right (MkKernelCore ps (oneOutput "%scaled" view) (read ++ scaleValue "%view" view factor) ArithFpExactOrder)
     SumRows _ seed policy outputs =>
       let arith = tpuFpArithmetic policy
-          init = f32Splat "%seed" out seed
+          init = f32Splat "%seed" out (f64BitsToF32Bits seed)
           scalar = MkShloTensorTy [] TpuF32
           -- An ordered fold carries the exact seed into the first step.
           -- A tree can insert its identity repeatedly, so add the seed once
