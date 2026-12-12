@@ -691,6 +691,10 @@ buildNameIndexMap i (fg :: rest) acc =
 -- caller and whether that caller has made a non-tail call yet.
 data LastEdge = NoEdge | TailFrom Nat | NonTailFrom Nat
 
+||| Iterative Tarjan over dense vertex IDs. Components are returned sink first.
+export
+strongComponentsST : STIdTable s (List Nat) -> ST s (List (List Nat))
+
 ||| O(F + E + N log F) interprocedural call graph and iterative Tarjan SCC
 ||| decomposition with O(F + E) graph storage.
 public export
@@ -701,7 +705,6 @@ computeCallGraphST mod = do
   seen     <- newSTIdTable nFns NoEdge
   adjTbl   <- newSTIdTable nFns (the (List Nat) [])
   ntTbl    <- newSTIdTable nFns (the (List Nat) [])
-  edgesRef <- newSTRef (the Nat 0)
   fnIdxRef <- newSTRef (the Nat 0)
   forEachST mod.fns (\fg => do
     u <- readSTRef fnIdxRef
@@ -725,18 +728,21 @@ computeCallGraphST mod = do
                     hasNonTail = case prev of
                                    NonTailFrom c => c == u
                                    _ => False
-                unlessST hasEdge $ do
-                  modifyIdTable adjTbl u (v ::)
-                  modifySTRef edgesRef S
+                unlessST hasEdge (modifyIdTable adjTbl u (v ::))
                 ifST (nd.op == OpCall)
                   (unlessST hasNonTail $ do
                     modifyIdTable ntTbl u (v ::)
                     writeIdTable seen v (NonTailFrom u))
                   (unlessST hasEdge (writeIdTable seen v (TailFrom u))))
             _ => pure ()))
-  -- Iterative Tarjan SCC (1-based `disc`, 0 = unvisited)
-  totalEdges <- readSTRef edgesRef
-  let dfsFuel = S (2 * nFns + totalEdges + 1)
+  sccs <- strongComponentsST adjTbl
+  pure (MkSTCallGraph nFns adjTbl ntTbl sccs)
+
+strongComponentsST adjTbl = do
+  let nFns = idTableCap adjTbl
+  totalEdges <- foldIdTable (\n, _, vs => n + length vs) 0 adjTbl
+  -- Each iteration consumes an edge or closes a vertex, plus one empty pop.
+  let dfsFuel = S (nFns + totalEdges)
   disc      <- newSTIdTable nFns (the Nat 0)
   low       <- newSTIdTable nFns (the Nat 0)
   onStk     <- newSTBitSet nFns
@@ -801,8 +807,7 @@ computeCallGraphST mod = do
                     lu <- readIdTableOr low u 0
                     whenST (dv < lu) (writeIdTable low u dv)
                   pure True))
-  sccs <- toListSTVec sccsVec
-  pure (MkSTCallGraph nFns adjTbl ntTbl sccs)
+  toListSTVec sccsVec
 
 ||| O(F + E) over all SCCs. Singletons only need to check for a self edge.
 public export
