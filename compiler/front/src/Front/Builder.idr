@@ -35,6 +35,7 @@ compareMode : OwnershipMode -> OwnershipMode -> Ordering
 compareMode a b = compare (ownershipCode a) (ownershipCode b)
 
 mutual
+  export
   compareTy : Ty -> Ty -> Ordering
   compareTy a b = case compare (tyTag a) (tyTag b) of
     EQ => compareSame a b

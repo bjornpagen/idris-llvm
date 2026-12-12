@@ -16,8 +16,8 @@ import Core.TT.Binder
 import Core.TT.Term
 import Core.TT.Term.Subst
 import Data.List
+import Libraries.Data.StringMap
 import Data.Maybe
-import Data.SortedMap
 import Data.String
 import Front.Lower.Env
 import Front.Lower.State

@@ -14,7 +14,6 @@ import Core.TT.Term
 import Core.TT.Term.Subst
 import Data.List
 import Data.Maybe
-import Data.SortedMap
 import Data.Vect
 import Front.Builder
 import Front.Diag
@@ -26,6 +25,7 @@ import Front.Prims.Arith
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Libraries.Data.IntMap
+import Libraries.Data.StringMap
 import Libraries.Data.NatSet
 import UOp.Arena
 import UOp.Bits
@@ -40,7 +40,7 @@ ensureSynthFn : {0 n : Nat} -> String -> String -> Vect n (Ty, OwnershipMode) ->
                 (Nat -> String -> Vect n UOpId -> FnBuilder -> Either FrontErr FnGraph) -> LowerM FnInfo
 ensureSynthFn key stem params retTy build = do
   st <- get LSt
-  case SortedMap.lookup key st.fnMap of
+  case StringMap.lookup key st.fnMap of
     Just (SpecResolved info) => ok info
     Just (SpecPending info)  => ok info
     Just (SpecRejected err)  => failE err
@@ -55,7 +55,7 @@ ensureSynthFn key stem params retTy build = do
         Just pVect => case build fnIdx mangled pVect b0 of
           Left err => failE err
           Right fg => do
-            put LSt ({ nextFn := S fnIdx, fnMap $= SortedMap.insert key (SpecResolved info), fnGraphs $= IntMap.insert (cast fnIdx) fg } st)
+            put LSt ({ nextFn := S fnIdx, fnMap $= StringMap.insert key (SpecResolved info), fnGraphs $= IntMap.insert (cast fnIdx) fg } st)
             ok info
 
 switchArm : FnBuilder -> (FnBuilder -> Either FrontErr RegionEnd) -> Either FrontErr (RegionId, FnBuilder)

@@ -13,8 +13,8 @@ import Core.Name.Namespace
 import Core.Termination
 import Core.TT
 import Data.List
+import Libraries.Data.StringMap
 import Data.Maybe
-import Data.SortedMap
 import Data.String
 import Front.Diag
 import Front.Lower.Env

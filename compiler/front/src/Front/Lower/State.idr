@@ -18,7 +18,6 @@ import Core.Value
 import Data.Buffer
 import Data.List
 import Data.Maybe
-import Data.SortedMap
 import Data.String
 import public Front.Builder
 import Front.Diag
@@ -26,6 +25,7 @@ import Front.Lower.Env
 import public Idris.Syntax
 import Libraries.Data.ANameMap
 import Libraries.Data.IntMap
+import Libraries.Data.StringMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import UOp.Arena
@@ -121,19 +121,19 @@ record LowerState where
   constructor MkLowerState
   scratchBuf  : Buffer
   nextSum     : Nat
-  sumIdMap    : SortedMap String Nat
+  sumIdMap    : StringMap Nat
   sumInfos    : IntMap SumInfo
   closTable   : ClosTable
   nextFn      : Nat
-  fnMap       : SortedMap String SpecStatus
+  fnMap       : StringMap SpecStatus
   fnGraphs    : IntMap FnGraph
   specStack   : SpecStack
   userMods    : List ModuleIdent
   inUserCode  : Bool
   inDecEqCore : Bool
   bufSumId    : Maybe Nat
-  relParamMap : SortedMap String NatSet
-  trustedMap  : SortedMap String Bool
+  relParamMap : StringMap NatSet
+  trustedMap  : StringMap Bool
   userCallFc  : Maybe FC
   inCovering  : Bool
   traceLower       : Bool
@@ -141,7 +141,7 @@ record LowerState where
   curFnArity       : Nat
   polyTys          : IntMap ClosedTerm
   polyMems         : IntMap (List PolyMember)
-  polySites        : SortedMap String PolyApplySite
+  polySites        : StringMap PolyApplySite
 
 public export
 data LSt : Type where

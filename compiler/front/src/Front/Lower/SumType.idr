@@ -19,7 +19,6 @@ import Core.TT.Term
 import Core.TT.Term.Subst
 import Data.List
 import Data.Maybe
-import Data.SortedMap
 import Data.String
 import Front.Diag
 import Front.Lower.Env
@@ -28,6 +27,7 @@ import Front.Lower.State
 import Front.Lower.Types
 import Front.Prims.Types
 import Libraries.Data.IntMap
+import Libraries.Data.StringMap
 import Libraries.Data.NatSet
 import System.File
 import UOp.Arena

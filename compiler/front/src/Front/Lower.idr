@@ -19,6 +19,7 @@ import Data.Buffer
 import Data.List
 import Data.Maybe
 import Data.SortedMap
+import Data.SortedSet as Seen
 import Data.String
 import Front.Builder
 import Front.Diag
@@ -34,6 +35,7 @@ import Front.Lower.Types
 import Front.Prims.Types
 import Idris.Syntax
 import Libraries.Data.IntMap
+import Libraries.Data.StringMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import System.File
@@ -115,7 +117,7 @@ mutual
                   Nothing => ""
                   Just u => if isCrashCapableLib fullN gdef then "@" ++ show (fcToLoc u) else ""
           k   = canonicalNameKey fullN ++ "[" ++ joinBy ";" (map showStaticArgKey staticArgs) ++ "]" ++ lK ++ (if execIO then "#io" else "")
-      pure (MkFnLookupRes inU uFc k (SortedMap.lookup k st.fnMap) st.specStack)
+      pure (MkFnLookupRes inU uFc k (StringMap.lookup k st.fnMap) st.specStack)
     case mHit of
       Just (SpecResolved info) => ok info
       Just (SpecPending info)  => ok info
@@ -249,7 +251,7 @@ mutual
     st <- get LSt
     let pending = filter (\(k, s) =>
           let cnt = length (fromMaybe [] (lookup (cast s.paPolySid) st.polyMems))
-          in s.paDoneCnt /= cnt || isNothing (lookup (cast s.paFnIdx) st.fnGraphs)) (SortedMap.toList st.polySites)
+          in s.paDoneCnt /= cnt || isNothing (lookup (cast s.paFnIdx) st.fnGraphs)) (StringMap.toList st.polySites)
     case pending of
       [] => ok ()
       ((k, s) :: _) =>
@@ -298,20 +300,25 @@ verifyAllFns trace fnGraphs mod =
                       else errs
                 in go ix (S n) details rest
 
+private
+Ord Ty where
+  compare = compareTy
+
 -- A suspended memo owns its environment until it owns its result.
 -- Both states are possible at a store, even when the result is scalar.
 record Captures where
   constructor MkCaptures
   closures : IntMap (List Ty)
-  delays : List (Ty, List Ty)
+  delays : SortedMap Ty (List Ty)
 
 ||| Reject any reference cycle crossing a mutable cell (`IORef` / `IOArray`).
 checkMutableCycles : Bool -> FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
 checkMutableCycles trace fc sumInfos fns = do
-  caps <- foldlM collectFn (MkCaptures empty []) fns
-  let mutRoots = nubBy (==) (concatMap (\fg => concatMap (mutParts . (.ty)) fg.nodes) fns
-                             ++ concatMap (\si => concatMap (concatMap mutParts . (.fieldTys)) si.ctors) (values sumInfos))
-  checkRoots caps mutRoots
+  caps <- foldlM collectFn (MkCaptures empty empty) fns
+  let fromFns = foldl (\acc, fg => foldl (\a, n => mutParts a n.ty) acc fg.nodes) (Seen.empty, []) fns
+      (_, roots) = foldl (\acc, si => foldl (\a, c => foldl mutParts a c.fieldTys) acc si.ctors)
+                         fromFns (values sumInfos)
+  checkRoots caps (reverse roots)
   where
     collectFn : Captures -> FnGraph -> Either FrontErr Captures
     collectFn acc fg = case filter hasEnv fg.nodes of
@@ -333,11 +340,10 @@ checkMutableCycles trace fc sumInfos fns = do
           case (nd.instr, nd.ty) of
             (InstLambda cid _, TClosure sig) =>
               if cid /= sig then Left (ErrIO ("wrong closure signature in " ++ fg.fnName))
-              else let key = cast cid
-                       prev = fromMaybe [] (lookup key acc.closures)
-                   in Right ({ closures $= insert key (fields ++ prev) } acc)
+              else Right ({ closures $= IntMap.insertWith (++) (cast cid) fields } acc)
             (InstMemoDelay _ _, TMemo ty) =>
-              if isNil fields then Right acc else Right ({ delays $= ((ty, fields) ::) } acc)
+              if isNil fields then Right acc
+              else Right ({ delays $= SortedMap.insertWith (++) ty fields } acc)
             _ => Left (ErrIO ("invalid environment type in " ++ fg.fnName))
 
     parts : Ty -> List Ty
@@ -350,26 +356,34 @@ checkMutableCycles trace fc sumInfos fns = do
     parts (TProd fields) = fields
     parts _ = []
 
-    mutParts : Ty -> List Ty
-    mutParts t@(TIORef e) = t :: mutParts e
-    mutParts t@(TIOArray e) = t :: mutParts e
-    mutParts t = concatMap mutParts (parts t)
+    -- Preserve first occurrence for diagnostics. A repeated cell's nested
+    -- cells were all collected during its first visit.
+    mutParts : (SortedSet Ty, List Ty) -> Ty -> (SortedSet Ty, List Ty)
+    addCell : (SortedSet Ty, List Ty) -> Ty -> Ty -> (SortedSet Ty, List Ty)
+    mutParts acc t@(TIORef e) = addCell acc t e
+    mutParts acc t@(TIOArray e) = addCell acc t e
+    mutParts acc t = foldl mutParts acc (parts t)
+
+    addCell acc@(seen, roots) t e =
+      if Seen.contains t seen then acc else mutParts (Seen.insert t seen, t :: roots) e
 
     tyChildren : Captures -> Ty -> List Ty
     tyChildren _  (TSum sid)     = maybe [] (concatMap (.fieldTys) . (.ctors)) (lookup (cast sid) sumInfos)
     tyChildren cc (TClosure cid) = fromMaybe [] (lookup (cast cid) cc.closures)
-    tyChildren cc (TMemo e) = e :: concatMap (\(t, fields) => if e == t then fields else []) cc.delays
+    tyChildren cc (TMemo e) = e :: fromMaybe [] (lookup e cc.delays)
     tyChildren _ t = parts t
 
-    findPath : Captures -> Ty -> List Ty -> Ty -> List Ty -> Either (List Ty) (List Ty)
+    findPath : Captures -> Ty -> SortedSet Ty -> Ty -> List Ty -> Either (SortedSet Ty) (List Ty)
     findPath cc target vis here path = go (tyChildren cc here) vis
       where
-        go : List Ty -> List Ty -> Either (List Ty) (List Ty)
+        go : List Ty -> SortedSet Ty -> Either (SortedSet Ty) (List Ty)
         go [] seen = Left seen
         go (c :: cs) seen =
           if c == target then Right (reverse (c :: here :: path))
-          else if elem c seen then go cs seen
-          else either (go cs) Right (findPath cc target (c :: seen) c (here :: path))
+          else if Seen.contains c seen then go cs seen
+          else case findPath cc target (Seen.insert c seen) c (here :: path) of
+            Left visited => go cs visited
+            Right cyclePath => Right cyclePath
 
     describe : Ty -> String
     describe t@(TSum sid) = case lookup (cast sid) sumInfos of
@@ -378,7 +392,7 @@ checkMutableCycles trace fc sumInfos fns = do
     describe t = show t
 
     cycle : Captures -> Ty -> Maybe String
-    cycle cc m = case findPath cc m [m] m [] of
+    cycle cc m = case findPath cc m (Seen.insert m Seen.empty) m [] of
       Left _ => Nothing
       Right path => Just (joinBy " -> " (map describe path))
 
