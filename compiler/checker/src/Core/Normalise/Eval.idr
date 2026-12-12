@@ -11,10 +11,8 @@ import Core.Primitives
 import Core.TT.Stored
 import Core.Value
 
-import Array
 import Data.DPair
 import Data.List.Quantifiers
-import Data.So
 import Data.Vect
 import Libraries.Data.List.SizeOf
 
@@ -454,9 +452,6 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
     evalLocal o env fc mrig idx prf stk EmptyL lift with (outerLetTail topopts.running mrig (outerVar o prf) env) proof bound
       _ | IsOuterLet o' val = eval o' env LocalEnv.empty val stk (\y => lift (LOuterLet bound y))
       _ | NoOuterLet = pure (Element (NApp fc (NLocal mrig (outerIdx o idx) (outerVar o prf)) stk) (lift (LOuter bound)))
-    evalLocal o env fc mrig idx prf stk (FrameL len hl vec) lift with (choose (idx < len)) proof inFrame
-      _ | Left lt = evalLocClosure stk (index1 vec (natToFinLt idx @{lt})) (\y => lift (LFrame inFrame y))
-      _ | Right ge = evalLocal o env fc mrig (minus idx len) (dropFrameIsVar hl ge prf) stk EmptyL (\y => lift (LPastFrame inFrame y))
     evalLocal o env fc mrig Z First stk (ConsL x locs) lift
         = evalLocClosure stk x (\y => lift (LHere y))
     evalLocal o env fc mrig (S idx) (Later p) stk (ConsL _ locs) lift

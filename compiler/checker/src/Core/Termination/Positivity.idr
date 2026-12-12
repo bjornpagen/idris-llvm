@@ -10,9 +10,7 @@ import Core.Value
 
 import Core.Termination.References
 
-import Array
 import Data.List.Quantifiers
-import Data.Nat
 import Data.String
 
 import Libraries.Data.NameMap
@@ -91,14 +89,6 @@ mayName a (MkClosure _ _ locs _ tm) =
   where
     locals : LocalEnv [] vs -> Core Bool
     locals EmptyL = pure False
-    locals (FrameL len _ vec) = go 0 len Refl
-      where
-        go : (done, left : Nat) -> (0 _ : done + left = len) -> Core Bool
-        go _ Z _ = pure False
-        go done (S left) eq =
-          let 0 next = trans (plusSuccRightSucc done left) eq
-              j = natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))} in
-          if !(mayName a (index1 vec j)) then pure True else go (S done) left next
     locals (ConsL cl cls) = if !(mayName a cl) then pure True else locals cls
 
 mutual

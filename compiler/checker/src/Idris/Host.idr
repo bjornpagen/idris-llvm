@@ -65,7 +65,6 @@ import Idris.SetOptions
 import Idris.Syntax
 
 import Data.DPair
-import Data.List.HasLength
 import Data.List.Quantifiers
 import Data.Nat
 import Data.So
@@ -776,7 +775,6 @@ mutual
                  LocalEnv free vs -> Core (Term (around ++ free))
   localWritten {i = Z} value sh _ (ConsL cl _) = closureUnder value sh cl
   localWritten {i = S k} value sh p (ConsL _ cls) = localWritten value sh (dropLater p) cls
-  localWritten {i} value sh p (FrameL len hl vec) = closureUnder value sh (index1 vec (natToFinLT i {prf = isVarLT hl p}))
   localWritten value sh First EmptyL impossible
   localWritten value sh (Later _) EmptyL impossible
 
@@ -858,22 +856,8 @@ mutual
         Element (MkSharedClosure var' val') (SharedHeldOnly hvar hval)
 
   covering
-  frameHeldOnly : {0 suf : Scope} -> Vector len (Closure free) ->
-                  (done, left : Nat) -> (0 _ : done + left = len) ->
-                  (0 _ : HasLength left suf) ->
-                  Subset (LocalEnv free suf) LocalsHeldOnly
-  frameHeldOnly _ _ Z _ Z = Element EmptyL NoLocalsHeld
-  frameHeldOnly vec done (S left) eq (S hl) =
-    let 0 next = trans (plusSuccRightSucc done left) eq
-        j = natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))}
-        Element cl' h = heldOnly (index1 vec j)
-        Element cls' hs = frameHeldOnly vec (S done) left next hl in
-    Element (ConsL cl' cls') (LocalHeldOnly h hs)
-
-  covering
   localsHeldOnly : LocalEnv free vs -> Subset (LocalEnv free vs) LocalsHeldOnly
   localsHeldOnly EmptyL = Element EmptyL NoLocalsHeld
-  localsHeldOnly (FrameL len hl vec) = frameHeldOnly vec Z len Refl hl
   localsHeldOnly (ConsL cl cls) =
     let Element cl' h = heldOnly cl
         Element cls' hs = localsHeldOnly cls in

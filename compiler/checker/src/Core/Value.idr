@@ -6,8 +6,6 @@ import Core.Context
 import Core.Env
 import public Core.Evaluation
 
-import Array
-import Data.List.HasLength
 import Data.List.Quantifiers
 import Libraries.Data.List.SizeOf
 
@@ -103,15 +101,11 @@ nameTypeOf BoundName = Bound
 nameTypeOf (StuckOn _) = Func
 
 mutual
-  ||| A 2-tier chunked local environment: a flat `Vector` frame (`FrameL`) for
-  ||| function arguments populated once from the call stack (O(1) `index1`
-  ||| access), topped by a small linked prefix (`ConsL`) for pattern-match
-  ||| fields, lambdas, and `let`s, or empty (`EmptyL`).
+  ||| One immutable binding per name, nearest first. Closures can share
+  ||| the tail when an application adds arguments or reads a local.
   public export
   data LocalEnv : Scope -> Scope -> Type where
     EmptyL : LocalEnv free []
-    FrameL : (len : Nat) -> (0 _ : HasLength len args) ->
-             Vector len (Closure free) -> LocalEnv free args
     ConsL  : Closure free -> LocalEnv free vs -> LocalEnv free (x :: vs)
 
   public export

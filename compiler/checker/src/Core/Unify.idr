@@ -12,10 +12,8 @@ import Core.Options
 import public Core.UnifyState
 import Core.Value
 
-import Array
 import Data.List.Quantifiers
 import Data.Maybe
-import Data.Nat
 
 import Libraries.Data.List.SizeOf
 
@@ -317,14 +315,6 @@ mutual
 
   localEnvMetas : IntMap () -> LocalEnv free vs -> IntMap ()
   localEnvMetas acc EmptyL = acc
-  localEnvMetas acc (FrameL len _ vec) = go acc 0 len Refl
-    where
-      go : IntMap () -> (done, left : Nat) -> (0 _ : done + left = len) -> IntMap ()
-      go m _ Z _ = m
-      go m done (S left) eq =
-        let 0 next = trans (plusSuccRightSucc done left) eq
-            j = natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))} in
-        go (closureMetas m (index1 vec j)) (S done) left next
   localEnvMetas acc (ConsL c cs) = localEnvMetas (closureMetas acc c) cs
 
   closuresMetas : IntMap () -> List (Closure vs) -> IntMap ()
@@ -426,14 +416,6 @@ slotNeedsUnify _ = True
 
 localEnvNeedsUnify : LocalEnv free vs -> Bool
 localEnvNeedsUnify EmptyL = False
-localEnvNeedsUnify (FrameL len _ vec) = go 0 len Refl
-  where
-    go : (done, left : Nat) -> (0 _ : done + left = len) -> Bool
-    go _ Z _ = False
-    go done (S left) eq =
-      let 0 next = trans (plusSuccRightSucc done left) eq
-          j = natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))} in
-      slotNeedsUnify (index1 vec j) || go (S done) left next
 localEnvNeedsUnify (ConsL c cs) = slotNeedsUnify c || localEnvNeedsUnify cs
 
 mutual

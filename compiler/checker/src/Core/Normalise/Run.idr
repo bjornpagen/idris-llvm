@@ -38,7 +38,6 @@ import Data.Vect
 
 import Libraries.Data.List.SizeOf
 import Libraries.Data.WithDefault
-import Linear.Notation
 
 %default total
 
@@ -162,9 +161,6 @@ mkClosure o opts locs env tm@(Local _ _ idx _)
   where
     localAt : {0 vs : Scope} -> Nat -> LocalEnv free vs -> Maybe (Closure free)
     localAt _ EmptyL = Nothing
-    localAt idx (FrameL len _ vec) = case choose (idx < len) of
-      Left lt => Just (index1 vec (natToFinLt idx @{lt}))
-      Right _ => Nothing
     localAt Z (ConsL x _) = Just x
     localAt (S idx) (ConsL _ locs) = localAt idx locs
 mkClosure o opts locs env tm = MkClosure o opts locs env tm
@@ -185,24 +181,6 @@ outerVar Whole p = p
 outerVar Leaf First impossible
 outerVar Leaf (Later _) impossible
 outerVar (Tail shift same) p = rewrite sym same in weakenIsVar shift p
-
-||| Every variable inside a scope of length `len` has index strictly below `len`.
-public export
-0 isVarLT : HasLength len vars -> IsVar nm idx vars -> LT idx len
-isVarLT (S _) First = LTESucc LTEZero
-isVarLT (S hl) (Later p) = LTESucc (isVarLT hl p)
-isVarLT Z First impossible
-isVarLT Z (Later _) impossible
-
-||| A variable at or past a frame of length `len` sits in `ext` at `minus idx len`.
-public export
-0 dropFrameIsVar : {0 args, ext : Scope} -> {len, idx : Nat} ->
-                   HasLength len args -> So (not (idx < len)) ->
-                   IsVar nm idx (args ++ ext) ->
-                   IsVar nm (minus idx len) ext
-dropFrameIsVar {idx} Z _ p = rewrite minusZeroRight idx in p
-dropFrameIsVar {idx = S k} (S hl) ge (Later p) = dropFrameIsVar hl ge p
-dropFrameIsVar {idx = Z} (S _) ge _ = absurd ge
 
 ||| What an evaluation does with a `let` it meets (`LetHandling`): one
 ||| that runs every definition puts the value in; one that only reduces
@@ -388,7 +366,6 @@ public export
 localAsked : (idx : Nat) -> (0 _ : IsVar nm idx vars) -> LocalEnv free vars -> AskedOf
 localAsked Z _ (ConsL x _) = slotAsked x
 localAsked (S idx) p (ConsL _ locs) = localAsked idx (dropLater p) locs
-localAsked idx p (FrameL len hl vec) = slotAsked (index1 vec (natToFinLT idx {prf = isVarLT hl p}))
 localAsked _ First EmptyL impossible
 localAsked _ (Later _) EmptyL impossible
 
@@ -434,15 +411,6 @@ updateLocal opts env idx _ locs nf = fromMaybe locs (tryUpdate idx locs)
   where
     tryUpdate : {0 vs : Scope} -> Nat -> LocalEnv free vs -> Maybe (LocalEnv free vs)
     tryUpdate _ EmptyL = Nothing
-    tryUpdate i (FrameL len hl vec) = case choose (i < len) of
-      Left lt =>
-        let j = natToFinLt i @{lt}
-            old = index1 vec j in
-        if isSettledClosure old
-           then Nothing
-           else Just (FrameL len hl (Array.Core.update vec [<j]
-                        (MkReadClosure (appliedOf old) (askedEvaluation opts (slotAsked old)) env nf)))
-      Right _ => Nothing
     tryUpdate Z (ConsL x locs) =
       if isSettledClosure x
          then Nothing
@@ -458,50 +426,15 @@ data ArgsTaken : (free, args : Scope) -> Type where
   AllGiven : All (\_ => FC) args -> LocalEnv free args -> (rest : Stack free) -> ArgsTaken free args
   ShortBy : (more : Nat) -> ArgsTaken free args
 
-takeFCs : (args : Scope) -> Stack free ->
-          Either Nat (SizeOf args, All (\_ => FC) args, Stack free)
-takeFCs [] stk = Right (zero, [], stk)
-takeFCs (_ :: ns) [] = Left (length ns)
-takeFCs (_ :: ns) ((fc, _) :: stk) = case takeFCs ns stk of
-  Left more => Left more
-  Right (sz, fcs, rest) => Right (suc sz, fc :: fcs, rest)
-
-fillFrame : (1 _ : LArray [<totalLen] (Closure free)) ->
-            (done, left : Nat) -> (0 _ : done + left = totalLen) ->
-            Stack free -> LArray [<totalLen] (Closure free)
-fillFrame arr done Z _ _ = arr
-fillFrame arr done (S left) eq ((_, cl) :: stk) =
-  let 0 next = trans (plusSuccRightSucc done left) eq
-      j = natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))} in
-  fillFrame (LArray.write1 arr j cl) (S done) left next stk
-fillFrame arr _ (S _) _ [] = arr
-
-||| A definition's arguments taken from a stack (`ArgsTaken`): populates a
-||| single flat `FrameL` via `LArray.withArray` + `LArray.write1` + `freeze`
-||| for 2+ arguments, `ConsL` for 1 argument, and `EmptyL` for 0.
+||| Take the closures and their locations together in application order.
+||| Both carry the same scope, so `respine` can pair them up again.
 public export
 argsFromStack : (args : List Name) -> Stack free -> ArgsTaken free args
 argsFromStack [] stk = AllGiven [] EmptyL stk
 argsFromStack (_ :: ns) [] = ShortBy (length ns)
-argsFromStack [_] ((fc, cl) :: rest) = AllGiven [fc] (ConsL cl EmptyL) rest
-argsFromStack (_ :: _ :: ns) [_] = ShortBy (length ns)
-argsFromStack (_ :: _ :: ns) ((fc1, c1) :: (fc2, c2) :: stk) =
-  case takeFCs ns stk of
-    Left more => ShortBy more
-    Right (MkSizeOf k hl, fcs, rest) =>
-      let vec = unrestricted (LArray.withArray [<S (S k)] c1 (\arr =>
-                  LArray.freeze (fillFrame (LArray.write1 arr (FS FZ) c2) 2 k Refl stk))) in
-      AllGiven (fc1 :: fc2 :: fcs) (FrameL (S (S k)) (S (S hl)) vec) rest
-
-respineFrame : {0 suf : Scope} -> Vector len (Closure free) ->
-               (done, left : Nat) -> (0 _ : done + left = len) ->
-               (0 _ : HasLength left suf) ->
-               All (\_ => FC) suf -> Stack free -> Stack free
-respineFrame vec done Z _ Z [] rest = rest
-respineFrame vec done (S left) eq (S hl) (fc :: fcs) rest =
-  let 0 next = trans (plusSuccRightSucc done left) eq
-      j = natToFinLT done {prf = replace {p = LTE (S done)} next (lteAddRight (S done))} in
-  (fc, index1 vec j) :: respineFrame vec (S done) left next hl fcs rest
+argsFromStack (_ :: ns) ((fc, cl) :: stk) = case argsFromStack ns stk of
+  ShortBy more => ShortBy more
+  AllGiven fcs locs rest => AllGiven (fc :: fcs) (ConsL cl locs) rest
 
 ||| A definition's arguments as its walk left them, put back where they
 ||| were applied, over the rest of the stack.
@@ -509,7 +442,6 @@ public export
 respine : All (\_ => FC) args -> LocalEnv free args -> Stack free -> Stack free
 respine [] EmptyL rest = rest
 respine (fc :: fcs) (ConsL cl cls) rest = (fc, cl) :: respine fcs cls rest
-respine fcs (FrameL len hl vec) rest = respineFrame vec Z len Refl hl fcs rest
 
 ||| A definition that computes a type, applied to fewer arguments than it
 ||| takes, as a type's normalisation reads it: its eta-expansion, a lambda
@@ -597,14 +529,6 @@ data AltOutcome : (t : Scoped) -> (free, args : Scope) -> Type where
   Matched : Walked t free args -> AltOutcome t free args
   Missed : AltOutcome t free args
 
-0 hasLengthSplit : {0 ns, more : Scope} -> {len : Nat} ->
-                   HasLength len (ns ++ more) ->
-                   (LTE (length ns) len, HasLength (minus len (length ns)) more)
-hasLengthSplit {ns = []} {len} hl = (LTEZero, rewrite minusZeroRight len in hl)
-hasLengthSplit {ns = _ :: _} {len = S _} (S hl) =
-  let (fits, rest) = hasLengthSplit hl in (LTESucc fits, rest)
-hasLengthSplit {ns = _ :: _} {len = Z} Z impossible
-
 ||| A walk under an alternative's bound names, as the walk of the
 ||| alternative's own scope: a stop leaves the closures the binding added,
 ||| which the scrutinee's value holds.
@@ -616,9 +540,6 @@ outerWalked inner (StuckWith b locs) = StuckWith b (dropInner inner locs)
     dropInner : (ns : Scope) -> LocalEnv free (ns ++ more) -> LocalEnv free more
     dropInner [] locs = locs
     dropInner (_ :: ns) (ConsL _ locs) = dropInner ns locs
-    dropInner ns (FrameL len hl vec) =
-      let 0 sp = hasLengthSplit {ns} hl in
-      FrameL (minus len (length ns)) (snd sp) (Array.Core.drop (length ns) @{fst sp} vec)
     dropInner (_ :: _) EmptyL impossible
 
 ||| A metavariable's arguments put under a stack, as the stack its
@@ -628,25 +549,13 @@ metaStack : List (Closure free) -> Stack free -> Stack free
 metaStack args [] = map (EmptyFC,) args
 metaStack args stk = map (EmptyFC,) args ++ stk
 
-||| A metavariable's arguments closed over a local environment: each local
-||| among them the environment's closure for it, read off the environment
-||| once, as far as the deepest local argument, so closing k arguments costs
-||| k; any other closed as it is, as is a local past the environment, which
-||| stays a term of the outer one.
+||| Close a metavariable's arguments over the locals. A temporary index up
+||| to the deepest local argument lets all arguments share one traversal.
+||| A local beyond the environment stays a term of the outer one.
 public export
 metaArgs : {vars : _} -> {0 ext : Scope} -> (o : Outer free ext) -> Evaluation ->
            LocalEnv free vars -> Env Term free -> List (Term (Scope.addInner ext vars)) -> List (Closure free)
 metaArgs o opts EmptyL env args = map (MkClosure o opts EmptyL env) args
-metaArgs o opts locs@(FrameL len _ vec) env args = closeArgs len vec args
-  where
-    closeArgs : (n : Nat) -> Vector n (Closure free) -> List (Term (Scope.addInner ext vars)) -> List (Closure free)
-    closeArgs n near [] = []
-    closeArgs n near (t@(Local _ _ i _) :: ts)
-        = (case checkIndex n i of
-                Just j => index1 near j
-                Nothing => MkClosure o opts locs env t)
-            :: closeArgs n near ts
-    closeArgs n near (t :: ts) = MkClosure o opts locs env t :: closeArgs n near ts
 metaArgs o opts locs env args = let near = nearest (reach Z args) locs in closeArgs (length near) (fromList near) args
   where
     reach : Nat -> List (Term (Scope.addInner ext vars)) -> Nat
@@ -654,16 +563,9 @@ metaArgs o opts locs env args = let near = nearest (reach Z args) locs in closeA
     reach deepest (Local _ _ i _ :: ts) = reach (max (S i) deepest) ts
     reach deepest (_ :: ts) = reach deepest ts
 
-    takeFrame : {len : Nat} -> Vector len (Closure free) -> (done, want : Nat) -> List (Closure free)
-    takeFrame _ _ Z = []
-    takeFrame vec done (S want) = case checkIndex len done of
-      Just j => index1 vec j :: takeFrame vec (S done) want
-      Nothing => []
-
     nearest : Nat -> LocalEnv free vs -> List (Closure free)
     nearest Z _ = []
     nearest _ EmptyL = []
-    nearest n (FrameL _ _ vec) = takeFrame vec Z n
     nearest (S n) (ConsL c cs) = c :: nearest n cs
 
     closeArgs : (n : Nat) -> Vector n (Closure free) -> List (Term (Scope.addInner ext vars)) -> List (Closure free)
@@ -1846,12 +1748,6 @@ mutual
                 LocalRuns src defs ev o env fc mrig idx p stk EmptyL v
     LOuter : (0 _ : outerLetTail ev.running mrig (outerVar o p) env = NoOuterLet) ->
              LocalRuns src defs ev o env fc mrig idx p stk EmptyL (NApp fc (NLocal mrig (outerIdx o idx) (outerVar o p)) stk)
-    LFrame : (0 inFrame : choose (idx < len) = Left lt) ->
-             LocClosureRuns src defs ev stk (index1 vec (natToFinLt idx @{lt})) v ->
-             LocalRuns src defs ev o env fc mrig idx p stk (FrameL len hl vec) v
-    LPastFrame : (0 outFrame : choose (idx < len) = Right ge) ->
-                 LocalRuns src defs ev o env fc mrig (minus idx len) (dropFrameIsVar hl ge p) stk EmptyL v ->
-                 LocalRuns src defs ev o env fc mrig idx p stk (FrameL len hl vec) v
     LHere : LocClosureRuns src defs ev stk x v -> LocalRuns src defs ev o env fc mrig Z First stk (ConsL x locs) v
     LThere : LocalRuns src defs ev o env fc mrig idx p stk locs v ->
              LocalRuns src defs ev o env fc mrig (S idx) (Later p) stk (ConsL y locs) v
