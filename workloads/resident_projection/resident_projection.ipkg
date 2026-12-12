@@ -1,0 +1,15 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package resident_projection
+version = 0.1.0
+authors = "idris-llvm"
+license = "0BSD"
+brief = "Ordinary resident-weight matrix projection and row-reduction application over Array.ML"
+
+sourcedir = "src"
+depends = base, idris-array
+opts = "--total -Werror"
+main = Main
+executable = resident_projection
+
+modules = Main
