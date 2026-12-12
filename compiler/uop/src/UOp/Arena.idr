@@ -1651,8 +1651,12 @@ checkFnAt ph ix fg families = do
     checkNodeTypes nodeMap rgnMap rgnCount nd tys =
       case nd.instr of
         InstConst c =>
-          if isNil tys && nd.ty == constTy c then Right ()
-          else Left (ErrTypeMismatch nd.nodeId "const type mismatch")
+          if not (isNil tys) || nd.ty /= constTy c then Left (ErrTypeMismatch nd.nodeId "const type mismatch")
+          else case c of
+            CAtom sid cid => case ctorFieldsAt ix sid cid of
+              Just [] => Right ()
+              _ => Left (ErrTypeMismatch nd.nodeId ("atom " ++ show sid ++ "." ++ show cid ++ " requires a nullary constructor"))
+            _ => Right ()
         InstParam _ _ =>
           if isNil tys then Right () else Left (ErrTypeMismatch nd.nodeId "param must take 0 srcs")
         InstAlu aop =>
@@ -2014,7 +2018,8 @@ data AllVerifiedAt : (0 ph : Phase) -> (0 ix : VerifyIndex) -> (0 fns : List FnG
 export
 data LinkedProof : (0 ph : Phase) -> (0 sums : List (Nat, List (List Ty))) ->
                    (0 fns : List FnGraph) -> Type where
-  MkLinkedProof : (0 ix : VerifyIndex) -> (0 indexed : moduleVerifyIndex sums fns = Right ix) ->
+  MkLinkedProof : {0 sums : List (Nat, List (List Ty))} -> (0 ix : VerifyIndex) ->
+                  (0 indexed : moduleVerifyIndex sums fns = Right ix) ->
                   (0 checks : AllVerifiedAt ph ix fns) -> LinkedProof ph sums fns
 
 checkFunctions : (ph : Phase) -> (ix : VerifyIndex) -> SM.SortedMap Nat ClosFamState ->
@@ -2037,7 +2042,8 @@ checkLinked ph sums fns with (moduleVerifyIndex sums fns) proof eq
 
 ||| Only wire clients requesting individual wrappers pay for the list.
 export
-verifiedGraphs : (ph : Phase) -> (fns : List FnGraph) ->
+verifiedGraphs : {0 sums : List (Nat, List (List Ty))} ->
+                 (ph : Phase) -> (fns : List FnGraph) ->
                  (0 ok : LinkedProof ph sums fns) -> List VerifiedFn
 verifiedGraphs ph fns (MkLinkedProof ix _ checks) = collect fns checks
   where

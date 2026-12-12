@@ -39,7 +39,9 @@ mutual
   layoutTySizeAlign layouts (TSum sid) =
     case findSum sid layouts of
       Just si => case si.repr of
-        SLZeroWord   => MkSizeAlign 0 A1
+        -- A singleton can be reconstructed. An empty sum has no atom, so
+        -- its original SSA byte must travel through the frame unchanged.
+        SLZeroWord   => MkSizeAlign (if isNil si.ctors then 1 else 0) A1
         SLPureEnum c => if c <= 256 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
         _            => MkSizeAlign wordBytes A8
       Nothing => MkSizeAlign wordBytes A8
