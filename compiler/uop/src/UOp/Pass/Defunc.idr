@@ -139,15 +139,20 @@ defunctionalizeModuleChecked mod0 =
            else runST (\s => do
              let sumsWithClos = mod1.sums ++ newSums
              errsRef <- newSTRef {s} (the (List (Nat, String)) [])
+             -- Only source graphs that supply a lifted lambda need mutable indices.
+             origins <- newSTBitSet plan.origFnCount
+             lamsTbl <- newSTTable (length plan.allLambdas)
+             idxRef <- newSTRef (the Nat 0)
+             forEachST plan.allLambdas (\ls => do
+               i <- readSTRef idxRef; writeSTRef idxRef (S i)
+               setBitST origins ls.fnIdx
+               insertST lamsTbl i ls)
              origTbl <- newSTTable plan.origFnCount
-             idxRef  <- newSTRef (the Nat 0)
+             writeSTRef idxRef 0
              forEachST mod1.fns (\fg => do
                i <- readSTRef idxRef; writeSTRef idxRef (S i)
-               ost <- mkOrigST fg; insertST origTbl i ost)
-             lamsTbl <- newSTTable (length plan.allLambdas)
-             lIdxRef <- newSTRef (the Nat 0)
-             forEachST plan.allLambdas (\ls => do
-               i <- readSTRef lIdxRef; writeSTRef lIdxRef (S i); insertST lamsTbl i ls)
+               needed <- testBitST origins i
+               whenST needed (do ost <- mkOrigST fg; insertST origTbl i ost))
              famsTbl <- newSTTable (length resolvedFams)
              forEachST resolvedFams (\f => insertST famsTbl f.closId f)
              rMap <- newSTTable 32; nMap <- newSTTable 64
@@ -164,13 +169,16 @@ defunctionalizeModuleChecked mod0 =
                    writeSTRef nextFnRef (S nIdx); modifySTRef lamCntRef S
                    _ <- pushSTVec liftedVec lfn; pure ())
              origOutVec <- newSTVec plan.origFnCount
-             forRangeST 0 plan.origFnCount (\i => do
+             writeSTRef idxRef 0
+             forEachST mod1.fns (\fg => do
+               i <- readSTRef idxRef; writeSTRef idxRef (S i)
                mOst <- lookupST origTbl i
-               whenJustST mOst (\ost => do
-                 res <- finalizeOrigST ost
-                 case res of
-                   Left err  => modifySTRef errsRef ((i, err) ::)
-                   Right fg' => do _ <- pushSTVec origOutVec fg'; pure ()))
+               res <- case mOst of
+                        Nothing  => pure (Right fg)
+                        Just ost => finalizeOrigST ost
+               case res of
+                 Left err  => modifySTRef errsRef ((i, err) ::)
+                 Right fg' => do _ <- pushSTVec origOutVec fg'; pure ())
              compOrigs <- toListSTVec origOutVec
              liftedFns <- toListSTVec liftedVec
              let fnsAfterLift = compOrigs ++ liftedFns
