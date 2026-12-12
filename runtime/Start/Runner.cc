@@ -68,6 +68,7 @@ void *runTask(void *argument) {
   Kept::keepGuard(&task.guard);
   rt::alloc::adoptThread();
   task.fn(task.arg);
+  rt::alloc::releaseThreadFrames();
   Kept::keepGuard(nullptr);
   return nullptr;
 }

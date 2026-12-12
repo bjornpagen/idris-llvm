@@ -830,8 +830,16 @@ void activeDispatchBeforeShutdownFn(IdrisRtShard *self, void *raw) noexcept {
     auto payload = allocOwnedPayload(seed, &ctx->own);
     IdrisRtShardMsg m{k, payloadToWord(payload), seed, self->id, 6};
     const uint32_t dst = (self->id + 1u) % self->count;
-    if (!idris_rt_shard_try_send(self->rt, dst, &m) || !msgIsZero(m)) {
-      ctx->own.errors.fetch_add(1, std::memory_order_relaxed);
+    if (idris_rt_shard_try_send(self->rt, dst, &m)) {
+      if (!msgIsZero(m)) ctx->own.errors.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      // Concurrent shutdown already set `shutting_down`: failed send MUST return `*msg` untouched!
+      if (m.tag != k || m.word0 != payloadToWord(payload) || m.word1 != seed ||
+          m.src_shard != self->id || m.flags != 6) {
+        ctx->own.errors.fetch_add(1, std::memory_order_relaxed);
+      }
+      verifyAndFreePayload(m.word0, seed, &ctx->own);
+      ctx->own.destroyed_on_reject.fetch_add(1, std::memory_order_relaxed);
     }
   }
   idris_rt_shard_barrier(self);
@@ -931,10 +939,13 @@ bool testMailboxOwnershipAndDrain() noexcept {
     idris_rt_shard_dispatch(rt, activeDispatchBeforeShutdownFn, &wctx);
     pthread_join(shut_tid, nullptr);
     const uint64_t want = kStressShards * 8u;
+    const uint64_t shut_d = wctx.own.destroyed_on_shutdown.load();
+    const uint64_t rej_d = wctx.own.destroyed_on_reject.load();
     if (wctx.own.errors.load() != 0 || wctx.own.allocated.load() != want ||
-        wctx.own.destroyed_on_shutdown.load() != want ||
-        sarg.final_stats.messages_sent != want ||
-        sarg.final_stats.messages_destroyed_on_shutdown != want ||
+        shut_d + rej_d != want ||
+        sarg.final_stats.messages_sent != shut_d ||
+        sarg.final_stats.messages_rejected != rej_d ||
+        sarg.final_stats.messages_destroyed_on_shutdown != shut_d ||
         sarg.final_stats.dispatches != 1 || sarg.final_stats.shutdowns != 1) {
       return false;
     }

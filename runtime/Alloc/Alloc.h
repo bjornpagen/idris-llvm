@@ -64,8 +64,25 @@ bool initialise(size_t limit) noexcept;
 // one allocator being initialise's.
 void adoptThread() noexcept;
 
-// Releases any heap chunks kept on the calling thread's LIFO frame stack
-// before a `Threads::Many` shard worker exits.
+// Headerless LIFO frame-stack state (5 pointers, zero constructors). Under
+// `Threads::Many` each shard worker embeds its own `FrameStack` inside its
+// `Worker` record (outliving macOS `dyld` TLV teardown) so `endWorker` frees
+// every chunk reliably without relying on TLS destruction order.
+struct FrameStack {
+  char *first;
+  char *top;
+  char *limit;
+  void *newest;
+  void *spare;
+};
+
+// Bind the calling thread's frame stack to caller-owned storage (`Threads::Many`).
+void bindThreadFrames(FrameStack *fs) noexcept;
+
+// Release every heap chunk held by `fs` and zero its pointers.
+void releaseFrameStack(FrameStack &fs) noexcept;
+
+// Release any heap chunks kept on the calling thread's current LIFO frame stack.
 void releaseThreadFrames() noexcept;
 
 // `size` bytes of address space, whole pages, from the span's start, before

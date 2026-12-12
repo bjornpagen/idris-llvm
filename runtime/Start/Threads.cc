@@ -26,6 +26,7 @@ struct alignas(16) Worker {
   rt::platform::Guard guard;
   char *region;
   size_t bytes;
+  rt::alloc::FrameStack frames;
 };
 static_assert(offsetof(Worker, guard) == 0, "a worker's kept guard is the worker");
 
@@ -33,11 +34,12 @@ static_assert(offsetof(Worker, guard) == 0, "a worker's kept guard is the worker
 // time in a process.
 rt::start::Given kept{};
 
-// A worker ends with its guard kept: its signal stack is dropped before its
-// region, the record with it, goes back.
+// A worker ends with its guard kept: its frame chunks are freed from the
+// `Worker`-owned `FrameStack` (still live even after macOS `dyld` clears TLV),
+// then its signal stack is dropped before its region goes back.
 void endWorker(rt::platform::Guard *guard) {
   auto *worker = reinterpret_cast<Worker *>(guard);
-  rt::alloc::releaseThreadFrames();
+  rt::alloc::releaseFrameStack(worker->frames);
   rt::platform::dropSignalStack();
   rt::platform::release(worker->region, worker->bytes);
 }
@@ -70,8 +72,9 @@ extern "C" void idris_rt_start_thread(void) {
   if (region == nullptr || !rt::platform::commit(region + kept.guard, signal))
     rt::end::end(rt::end::OutOfMemory{});
   auto *worker = reinterpret_cast<Worker *>(region + bytes) - 1;
-  *worker = Worker{rt::platform::libraryGuard(), region, bytes};
+  *worker = Worker{rt::platform::libraryGuard(), region, bytes, rt::alloc::FrameStack{}};
   rt::platform::useSignalStack(region + kept.guard, signal - sizeof(Worker));
   rt::platform::keepGuard(&worker->guard);
   rt::alloc::adoptThread();
+  rt::alloc::bindThreadFrames(&worker->frames);
 }

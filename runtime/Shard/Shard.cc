@@ -301,6 +301,7 @@ struct IdrisRtShardRuntime {
   pthread_cond_t idle_cv;
   Lifecycle lifecycle;
   bool dispatch_active;
+  uint32_t active_inline_dispatches;
   uint32_t workers_ready;
   uint32_t workers_remaining;
   uint64_t dispatch_gen;
@@ -439,7 +440,10 @@ void executeDispatch(IdrisRtShardRuntime *rt, const DispatchWork &work) noexcept
   }
   if (rt->dispatch_active) {
     // Contended caller (concurrent external thread or cross-runtime re-entry):
-    // execute inline immediately without blocking to guarantee zero deadlocks.
+    // track active inline count under `rt->mu` so `shutdown` cannot unmap `rt`
+    // while this inline callback is still running, then execute inline without
+    // blocking to guarantee zero deadlocks.
+    ++rt->active_inline_dispatches;
     pthread_mutex_unlock(&rt->mu);
     recordDispatchCount(rt, false);
     if (active != nullptr) {
@@ -447,6 +451,12 @@ void executeDispatch(IdrisRtShardRuntime *rt, const DispatchWork &work) noexcept
     } else {
       runContendedExternalInline(rt, work);
     }
+    pthread_mutex_lock(&rt->mu);
+    assert(rt->active_inline_dispatches > 0u);
+    if (--rt->active_inline_dispatches == 0u && !rt->dispatch_active) {
+      pthread_cond_broadcast(&rt->idle_cv);
+    }
+    pthread_mutex_unlock(&rt->mu);
     return;
   }
 
@@ -465,7 +475,9 @@ void executeDispatch(IdrisRtShardRuntime *rt, const DispatchWork &work) noexcept
     pthread_cond_wait(&rt->dispatch_done_cv, &rt->mu);
   }
   rt->dispatch_active = false;
-  pthread_cond_broadcast(&rt->idle_cv);
+  if (rt->active_inline_dispatches == 0u) {
+    pthread_cond_broadcast(&rt->idle_cv);
+  }
   pthread_mutex_unlock(&rt->mu);
 }
 
@@ -609,6 +621,7 @@ IdrisRtShardRuntime *idris_rt_shard_open(uint32_t num_shards, const IdrisRtShard
   pthread_cond_init(&rt->idle_cv, nullptr);
   rt->lifecycle = count == 1 ? Lifecycle::Running : Lifecycle::Starting;
   rt->dispatch_active = false;
+  rt->active_inline_dispatches = 0;
   rt->workers_ready = 0;
   rt->workers_remaining = 0;
   rt->dispatch_gen = 0;
@@ -697,18 +710,25 @@ void idris_rt_shard_shutdown_with_stats(IdrisRtShardRuntime *rt,
   const size_t mapped_bytes = rt->mapped_bytes;
 
   if (count > 1) {
+    // Publish `ShuttingDown` + `shutting_down` and wake all parked `recv_wait`
+    // workers BEFORE waiting on `idle_cv` so an active dispatch blocked inside
+    // `recv_wait` exits cleanly instead of AB/BA deadlocking with `shutdown`.
     pthread_mutex_lock(&rt->mu);
-    while (rt->dispatch_active) {
-      pthread_cond_wait(&rt->idle_cv, &rt->mu);
-    }
     rt->lifecycle = Lifecycle::ShuttingDown;
     rt->shutting_down.store(true, std::memory_order_seq_cst);
-    pthread_cond_broadcast(&rt->work_cv);
     pthread_mutex_unlock(&rt->mu);
 
     for (uint32_t i = 0; i < count; ++i) {
       rt->slots[i].inbox.wake();
     }
+
+    pthread_mutex_lock(&rt->mu);
+    while (rt->dispatch_active || rt->active_inline_dispatches > 0u) {
+      pthread_cond_wait(&rt->idle_cv, &rt->mu);
+    }
+    pthread_cond_broadcast(&rt->work_cv);
+    pthread_mutex_unlock(&rt->mu);
+
     for (uint32_t i = 1; i < count; ++i) {
       pthread_join(rt->slots[i].thread, nullptr);
     }
@@ -720,8 +740,8 @@ void idris_rt_shard_shutdown_with_stats(IdrisRtShardRuntime *rt,
   // Wait for any in-flight external producer that passed the `shutting_down`
   // check before `shutting_down.store(true, seq_cst)` to finish publishing its
   // reserved ring slot so zero reserved-but-unpublished slots remain when we
-  // drain all inboxes.
-  while (rt->active_senders.load(std::memory_order_acquire) != 0u) {
+  // drain all inboxes (`seq_cst` completes formal C++23 Dekker ordering).
+  while (rt->active_senders.load(std::memory_order_seq_cst) != 0u) {
     sched_yield();
   }
 

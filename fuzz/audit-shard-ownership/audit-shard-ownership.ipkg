@@ -1,0 +1,15 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package audit-shard-ownership
+version = 0.1.0
+
+brief = "Exhaustive Test.Search.Interleave audit of runtime/Shard/Shard.cc ownership, cancel/shutdown races, contended inline UAF, and partial startup failure"
+authors = "Bjorn Pagen"
+license = "0BSD"
+
+depends = base, contrib, idris-test
+
+main = OwnershipInterleave
+executable = audit-ownership-interleave
+
+modules = OwnershipInterleave
