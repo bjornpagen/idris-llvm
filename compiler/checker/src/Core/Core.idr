@@ -931,12 +931,11 @@ wrapRef : (0 x : label) -> {auto ref : Ref x a} ->
           Core b
 wrapRef x onClose op
   = do v <- get x
+       let restore = put x v >> onClose v
        o <- catch op $ \err =>
-              do onClose v
-                 put x v
+              do restore
                  throw err
-       onClose v
-       put x v
+       restore
        pure o
 
 export

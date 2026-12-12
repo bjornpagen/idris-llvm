@@ -167,7 +167,7 @@ nsToSource loc ns
 
 
 -- A directory as the system names it: entered, and its name read back
--- (`currentDir`), as `setWorkingDir` names the working directory, which
+-- (`currentDir`), as `getWorkingDir` names the working directory, which
 -- is entered again after. One that cannot be entered keeps the name it
 -- was given: no file in it can be read either, which the reader reports.
 -- Essential: entering a directory is the one way the system names it, and
@@ -179,8 +179,7 @@ systemNamed dir = do
   True <- coreLift (changeDir dir)
     | False => pure dir
   named <- coreLift currentDir
-  True <- coreLift (changeDir here)
-    | False => throw (FileErr here FileNotFound)
+  setWorkingDir here
   pure (fromMaybe dir named)
 
 -- A file's path with the directory it is in as the system names it.
@@ -193,7 +192,7 @@ inSystemNamed path = case splitParent path of
 -- namespace for it. Its parts are a file's path, so they become identifiers
 -- here, where the path enters the compiler. An absolute filename is
 -- compared with the working directory, whose name is the system's
--- (`setWorkingDir`), so both sides' directories are named by the system
+-- (`getWorkingDir`), so both sides' directories are named by the system
 -- first: a path can reach a directory through a link (macOS's /var and
 -- /tmp are links), and only the system's names of one directory are one
 -- text.
@@ -225,9 +224,7 @@ export
 ctxtPathToNS : {auto c : Ref Ctxt Defs} -> String -> Core ModuleIdent
 ctxtPathToNS fname = do
   defs <- get Ctxt
-  let wdir = defs.options.dirs.working_dir
-  let sdir = defs.options.dirs.source_dir
-  corePathToNS wdir sdir fname
+  corePathToNS !getWorkingDir defs.options.dirs.source_dir fname
 
 dirExists : String -> IO Bool
 dirExists dir = do Right d <- openDir dir

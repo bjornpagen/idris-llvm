@@ -153,7 +153,7 @@ compileFile cfg inputPath outputPath = withSession (defaultOpts ErrorLvl) $
     when (not cfg.noPrelude) $ addPkgIfPresent "prelude" >> addPkgIfPresent "base"
     traverse_ (\p => if p == "contrib" then addPkgIfPresent p else addPkgDir p anyBounds) cfg.packages
     let (dir, fname) = case cfg.sourceDir of
-          Just sdir => let pref = sdir ++ "/" in (sdir, if isPrefixOf pref inputPath then pack (drop (length pref) (unpack inputPath)) else inputPath)
+          Just sdir => (sdir, inputPath)
           Nothing   => fromMaybe (".", inputPath) (splitParent inputPath)
     setWorkingDir dir; setBuildDir (outputPath ++ ".idris-build")
     mainMod <- ctxtPathToNS fname

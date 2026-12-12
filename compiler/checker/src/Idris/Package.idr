@@ -701,7 +701,7 @@ processPackage cmd file
                  | Nothing => notPackageFile file
              let True = isSuffixOf ".ipkg" filename
                  | _ => notPackageFile file
-             setWorkingDir dir
+             unless (dir == "") (setWorkingDir dir)
              pkg <- parsePkgFile True filename
              refuseUnsupported pkg
              whenJust (builddir pkg) setBuildDir

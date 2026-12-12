@@ -45,7 +45,6 @@ Show PackageDir where
 public export
 record Dirs where
   constructor MkDirs
-  working_dir : String
   source_dir : Maybe String -- source directory, relative to working directory
   build_dir : String -- build directory, relative to working directory
   depends_dir : String -- local dependencies directory, relative to working directory
@@ -139,7 +138,7 @@ record Options where
   extensions : List LangExt
 
 defaultDirs : Dirs
-defaultDirs = MkDirs "." Nothing "build" "depends" Nothing
+defaultDirs = MkDirs Nothing "build" "depends" Nothing
                      "/usr/local" ["."] [] [] [] []
 
 defaultPPrint : PPrinter

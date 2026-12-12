@@ -42,6 +42,7 @@ import Libraries.Text.Distance.Levenshtein
 
 import System.Clock
 import System.Directory
+import System.File.Error
 
 %default total
 
@@ -2347,12 +2348,11 @@ setSourceDir : {auto c : Ref Ctxt Defs} -> Maybe String -> Core ()
 setSourceDir mdir = update Ctxt { options->dirs->source_dir := mdir }
 
 export
-setWorkingDir : {auto c : Ref Ctxt Defs} -> String -> Core ()
+setWorkingDir : String -> Core ()
 setWorkingDir dir
-    = do coreLift_ $ changeDir dir
-         Just cdir <- coreLift $ currentDir
-              | Nothing => throw (InternalError "Can't get current directory")
-         update Ctxt { options->dirs->working_dir := cdir }
+    = do True <- coreLift (changeDir dir)
+              | False => coreLift returnError >>= either (throw . FileErr dir) pure
+         pure ()
 
 export
 getWorkingDir : Core String
@@ -2363,11 +2363,10 @@ getWorkingDir
 
 export
 withCtxt : {auto c : Ref Ctxt Defs} -> Core a -> Core a
-withCtxt = wrapRef Ctxt resetCtxt
-  where
-    resetCtxt : Defs -> Core ()
-    resetCtxt defs = do let dir = defs.options.dirs.working_dir
-                        coreLift_ $ changeDir dir
+withCtxt op = do
+  -- A relative path would name a different directory after entering a package.
+  here <- getWorkingDir
+  wrapRef Ctxt (\_ => setWorkingDir here) op
 
 export
 setPrefix : {auto c : Ref Ctxt Defs} -> String -> Core ()
