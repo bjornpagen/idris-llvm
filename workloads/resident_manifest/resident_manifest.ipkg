@@ -1,0 +1,15 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package resident_manifest
+version = 0.1.0
+authors = "idris-llvm"
+license = "0BSD"
+brief = "Inspect a DiffusionGemma checkpoint directory using only config, index and shard headers"
+
+sourcedir = "src"
+depends = base
+opts = "--total -Werror"
+main = Model.ManifestCheck
+executable = resident-manifest
+
+modules = Weights.Safetensors, Model.DiffusionGemma, Model.ManifestCheck
