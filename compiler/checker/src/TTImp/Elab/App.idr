@@ -510,7 +510,8 @@ mutual
   findNamed : Name -> List (Name, a) -> Maybe ((Name, a), List (Name, a))
   findNamed n = findAndDeleteBy $ (== n) . fst
 
-  findBindAllExpPattern : List (Name, RawImp) -> Maybe RawImp
+  export
+  findBindAllExpPattern : List (Name, a) -> Maybe a
   findBindAllExpPattern = lookup (UN Underscore)
 
   isImplicitAs : RawImp -> Bool

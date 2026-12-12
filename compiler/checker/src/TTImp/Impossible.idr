@@ -89,22 +89,18 @@ mutual
           processArgs con (App e.fc fn e')
                       !(applyScope defs sc (toClosure defaultOpts Env.empty e'))
                       exps autos named
-  processArgs con fn (NBind _ x (Pi _ _ Explicit ty) sc) [] autos named
-     = do defs <- get Ctxt
-          case findNamed x named of
-            Just ((_, e), named') =>
-               do e' <- mkTerm e.val (Just ty)
-                  processArgs con (App e.fc fn e')
-                              !(applyScope defs sc (toClosure defaultOpts Env.empty e'))
-                              [] autos named'
-            Nothing => -- Expected an explicit argument, but only implicits left
-                       do let False = con
-                            | True => throw $ GenericMsg (getLoc fn) $
-                                                "Cannot match on a partially applied constructor: "
-                                                ++ show !(toFullNames fn)
-                          let True = null autos && null named
-                            | False => badClause fn [] autos named -- unexpected arguments
-                          pure fn
+  processArgs con fn ty@(NBind _ x (Pi _ _ Explicit _) _) [] autos named
+     = case findNamed x named of
+          Just ((_, e), named') => processArgs con fn ty [e] autos named'
+          Nothing =>
+            -- The bind-all pattern supplies a fresh variable at each remaining
+            -- explicit field. Keep it available for the next field as well.
+            case (con, findBindAllExpPattern named) of
+              (True, Just e) => processArgs True fn ty [e] autos named
+              (True, Nothing) => throw $ GenericMsg (getLoc fn) $
+                                   "Cannot match on a partially applied constructor: "
+                                   ++ show !(toFullNames fn)
+              _ => if null autos && null named then pure fn else badClause fn [] autos named
   processArgs con fn (NBind _ x (Pi _ _ Implicit ty) sc) exps autos named
      = do defs <- get Ctxt
           case findNamed x named of
@@ -140,6 +136,9 @@ mutual
                                        !(applyScope defs sc (toClosure defaultOpts Env.empty e'))
                                        exps [] named'
   processArgs _ fn _ [] [] [] = pure fn
+  -- Only the bind-all marker may remain after a saturated constructor.
+  processArgs True fn (NTCon {}) [] [] [(UN Underscore, MkFCVal _ (Implicit _ True))] = pure fn
+  processArgs True fn (NType {}) [] [] [(UN Underscore, MkFCVal _ (Implicit _ True))] = pure fn
   processArgs _ fn _ (x :: _) autos named
      = throw $ GenericMsg x.fc "Too many arguments"
   processArgs _ fn _ exps autos named
