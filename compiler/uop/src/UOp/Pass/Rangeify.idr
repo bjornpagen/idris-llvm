@@ -113,27 +113,6 @@ gpuScalarIsParamTy (THolePtr _) h = absurd h
 gpuScalarIsParamTy TReuseTok    h = absurd h
 gpuScalarIsParamTy (TForeign _) h = absurd h
 
--- Each successful fusion or materialization consumes exactly one build.
--- No other node creates work. Exhaust fusion before choosing storage.
-lowerBuilds : List UOpNode -> FnGraph -> Nat -> (FnGraph, Nat)
-lowerBuilds [] fg cnt = (fg, cnt)
-lowerBuilds (_ :: rest) fg cnt =
-  case lowerOneArrayBuild fg of
-    Nothing => (fg, cnt)
-    Just next => lowerBuilds rest next (S cnt)
-
-fuseBuilds : List UOpNode -> FnGraph -> Nat -> (FnGraph, Nat)
-fuseBuilds [] fg cnt = (fg, cnt)
-fuseBuilds pending@(_ :: rest) fg cnt =
-  case fuseOnePullArray fg of
-    Nothing => lowerBuilds pending fg cnt
-    Just next => fuseBuilds rest next (S cnt)
-
-runArraysOnFn : FnGraph -> (FnGraph, ArraysStats)
-runArraysOnFn fg =
-  let (lowered, count) = fuseBuilds (filter (\n => n.op == OpArrayBuild) fg.nodes) fg 0
-  in (lowered, MkArraysStats count (verifyLinearMoves lowered))
-
 addArraysStats : ArraysStats -> ArraysStats -> ArraysStats
 addArraysStats a b = MkArraysStats
   (a.arrayBuildsLowered  + b.arrayBuildsLowered)

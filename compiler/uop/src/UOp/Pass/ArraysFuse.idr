@@ -357,9 +357,11 @@ lowerOneArrayBuild fg0 =
 
 -- 3. Linear `TLArray` move algebra verification (`STBitSet` + `STNatMap`)
 
-public export
-verifyLinearMoves : FnGraph -> Nat
-verifyLinearMoves fg =
+-- Build lowering can change the buffer operand but never introduces an
+-- exchange or update. Resolve only the original update IDs after lowering.
+verifyLinearMoves : List UOpId -> FnGraph -> Nat
+verifyLinearMoves [] _ = 0
+verifyLinearMoves updates fg =
   let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes
       rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
   in runST (\s => do
@@ -368,20 +370,51 @@ verifyLinearMoves fg =
          insertNatMap nodesTbl nd.nodeId nd; consNatMap rgnNodes nd.home nd
          case (nd.op, nd.src) of (OpDup, x :: _) => setBitST duped x; _ => pure ())
        cntRef <- newSTRef (the Nat 0)
-       forEachST fg.nodes (\n =>
-         whenST (n.op == OpExchange || n.op == OpArrayUpdate) (
-           case n.src of
-             [] => pure ()
-             (bufId :: restSrc) => do
-               Just bufNd <- lookupNatMap nodesTbl bufId | Nothing => pure ()
-               case bufNd.ty of
-                 TLArray _ _ => do
-                   isDup <- testBitST duped bufId
-                   unlessST (isDup || elem bufId restSrc) (
-                     case (n.op, n.arg) of
-                       (OpArrayUpdate, ArgArrayUpdate updR) => do
-                         inR <- lookupNatMapOr rgnNodes updR []
-                         unlessST (any (\inNd => elem bufId inNd.src) inR) (modifySTRef cntRef S)
-                       _ => modifySTRef cntRef S)
-                 _ => pure ()))
+       forEachST updates (\u => do
+         Just n <- lookupNatMap nodesTbl u | Nothing => pure ()
+         let (bufId :: restSrc) = n.src | [] => pure ()
+         Just bufNd <- lookupNatMap nodesTbl bufId | Nothing => pure ()
+         let TLArray _ _ = bufNd.ty | _ => pure ()
+         isDup <- testBitST duped bufId
+         unlessST (isDup || elem bufId restSrc) (
+           case n.instr of
+             InstArrayUpdate updR => do
+               inR <- lookupNatMapOr rgnNodes updR []
+               unlessST (any (\inNd => elem bufId inNd.src) inR) (modifySTRef cntRef S)
+             _ => modifySTRef cntRef S))
        readSTRef cntRef)
+
+-- Each successful rewrite consumes one build. Exhaust fusion before
+-- choosing storage, then resolve move operands on the final graph.
+lowerBuilds : Nat -> List UOpId -> FnGraph -> (FnGraph, ArraysStats)
+lowerBuilds builds updates fg = fuse builds fg
+  where
+    finish : Nat -> FnGraph -> (FnGraph, ArraysStats)
+    finish remaining g =
+      (g, MkArraysStats (minus builds remaining) (verifyLinearMoves updates g))
+
+    materialize : Nat -> FnGraph -> (FnGraph, ArraysStats)
+    materialize Z g = finish 0 g
+    materialize n@(S rest) g = case lowerOneArrayBuild g of
+      Nothing => finish n g
+      Just next => materialize rest next
+
+    fuse : Nat -> FnGraph -> (FnGraph, ArraysStats)
+    fuse Z g = finish 0 g
+    fuse n@(S rest) g = case fuseOnePullArray g of
+      Nothing => materialize n g
+      Just next => fuse rest next
+
+||| One traversal identifies the exact work before allocating mutable
+||| tables. Only exchanges and updates can enter the private move list.
+export
+runArraysOnFn : FnGraph -> (FnGraph, ArraysStats)
+runArraysOnFn fg = collect fg.nodes 0 []
+  where
+    collect : List UOpNode -> Nat -> List UOpId -> (FnGraph, ArraysStats)
+    collect [] builds updates = lowerBuilds builds updates fg
+    collect (u :: us) builds updates = case u.op of
+      OpArrayBuild => collect us (S builds) updates
+      OpExchange => collect us builds (u.nodeId :: updates)
+      OpArrayUpdate => collect us builds (u.nodeId :: updates)
+      _ => collect us builds updates
