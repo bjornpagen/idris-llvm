@@ -161,7 +161,11 @@ mutual
                            , curFnTy := saved.sFnTy, curFnArity := saved.sFnAr
                            } st2)
                   case res of
-                    Left err => failE err
+                    Left err => do
+                      when st2.traceLower $
+                        coreLift (ignore $ fPutStrLn stderr ("[trace] while lowering " ++ key ++
+                          " parameters=" ++ show pmArgs ++ " runtime=" ++ show rtParams ++ " at " ++ show fc))
+                      failE err
                     Right term => do
                       st3 <- get LSt
                       put LSt ({ fnGraphs $= insert (cast info.fnIdx) (finishRoot term) } st3)
