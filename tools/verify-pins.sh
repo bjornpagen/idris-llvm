@@ -189,6 +189,7 @@ check() {
       for path in "compiler/uop/build/exec/idris-llvm" \
                   "compiler/front/build/exec/idris-llvm-front" \
                   "${dev_prefix#"$root"/}/runtime/libidris_rt.a" \
+                  "${dev_prefix#"$root"/}/runtime/idris_rt.thin.o" \
                   "${dev_prefix#"$root"/}/runtime/libidris_rt_checked.a" \
                   "${dev_prefix#"$root"/}/runtime/wasm64-unknown-unknown/libidris_rt.a"; do
         [ -s "$root/$path" ] || fail "$path is missing or empty; run: make build front"
