@@ -160,6 +160,17 @@ uniformNonAtomBytes (cl :: rest) acc = if ctorIsAtom cl then uniformNonAtomBytes
 freeTokCall : EmitCtx s -> LlvmVal -> ST s ()
 freeTokCall ctx v = do ft <- rtFreeToken ctx.mod; _ <- emitCall ctx CCC lVoid ft [v]; pure ()
 
+-- Only use a sized release when the layout fixes the allocation class.
+public export
+freeSumCell : EmitCtx s -> LlvmVal -> Nat -> CtorLayout -> ST s ()
+freeSumCell ctx val sid cl = do
+  entry <- lookupNatMap ctx.mod.unsizedCells sid
+  unknown <- case entry of
+    Nothing => pure False
+    Just RawSum => pure True
+    Just (ReusedCtors cs) => containsNatMap cs cl.ctorId
+  ifST unknown (freeTokCall ctx val) (emitFreeSized ctx val (ctorTotalBytes cl))
+
 mutual
   public export emitDropIfNonNull : EmitCtx s -> LlvmVal -> Ty -> ST s ()
   emitDropIfNonNull ctx elem elTy = whenST (isManagedTy elTy) $ case elTy of
@@ -237,7 +248,9 @@ mutual
                     ifST (sumNeedsReleaseHelper si)
                       (callSumRelease ctx sid val)
                       (case uniformNonAtomBytes si.ctors 0 of
-                         Just sz => emitFreeSized ctx val sz
+                         Just sz => do
+                           unknown <- containsNatMap ctx.mod.unsizedCells sid
+                           ifST unknown (freeTokCall ctx val) (emitFreeSized ctx val sz)
                          Nothing => freeTokCall ctx val))
           _ => do
             let lays = ctx.mod.layouts
@@ -307,7 +320,7 @@ ensureSumSccStepHelper mod sid = do
     emitMultiScc : EmitCtx s -> Maybe (LlvmVal, LlvmVal, LlvmVal) -> String -> LlvmVal -> LlvmVal ->
                    CtorLayout -> List (FieldSlot, LlvmVal) ->
                    (LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> ST s ()) -> ST s ()
-    emitMultiScc ctx Nothing _ curCell _ cl _ _ = do emitFreeSized ctx curCell (ctorTotalBytes cl); emitRetVoid ctx
+    emitMultiScc ctx Nothing _ curCell _ cl _ _ = do freeSumCell ctx curCell sid cl; emitRetVoid ctx
     emitMultiScc ctx (Just (ncS, nsS, npS)) fPush curCell initPushed cl fields tailOrPop = do
       let mod = ctx.mod
       storeAt ctx nullPtr ncS 0 0; storeAt ctx nullPtr nsS 0 0; storeAt ctx initPushed npS 0 0
@@ -343,7 +356,7 @@ ensureSumSccStepHelper mod sid = do
                     (emitCallMemoDrop ctx fv)
               _ => pure ()
             goFields (S idx) rest
-      goFields 0 fields; emitFreeSized ctx curCell (ctorTotalBytes cl)
+      goFields 0 fields; freeSumCell ctx curCell sid cl
       nc <- loadAt ctx lPtr ncS 0 0; ns <- loadAt ctx lPtr nsS 0 0; np <- loadAt ctx lI64 npS 0 0
       hasNc <- emitICmp ctx "ne" nc nullPtr; tailOrPop hasNc ns nc np
 
@@ -398,12 +411,12 @@ ensureSumSccStepHelper mod sid = do
             sccRev <- readSTRef sccRef
             case reverse sccRev of
               [] => do
-                emitFreeSized ctx curCell (ctorTotalBytes cl)
+                freeSumCell ctx curCell sid cl
                 bb <- getInsertBlock ctx; addPhiIncoming ctx popPushedPhi initPushed bb; emitBr ctx popOrRetBB
               [(s0, fv0)] => case s0.ty of
                 TSum cSid => do
                   mChSi <- lookupSum mod cSid
-                  dying <- emitIsDyingSum ctx fv0 mChSi; emitFreeSized ctx curCell (ctorTotalBytes cl)
+                  dying <- emitIsDyingSum ctx fv0 mChSi; freeSumCell ctx curCell sid cl
                   tailOrPop dying (mkConst lPtr (llvmGlobalRef (sumSccStepName cSid))) fv0 initPushed
                 _ => emitMultiScc ctx mSlots fPush curCell initPushed cl [(s0, fv0)] tailOrPop
               fs => emitMultiScc ctx mSlots fPush curCell initPushed cl fs tailOrPop)
@@ -451,7 +464,7 @@ ensureSumReleaseHelper mod si = do
           ifST (maxSelf == 0)
             (do emitSumCtorFieldSwitch ctx arg0 info "rel.c" defBB (\cl => do
                   forEachManagedField ctx arg0 cl (\s, fv => emitDropOfTy ctx fv s.ty DropFull)
-                  emitFreeSized ctx arg0 (ctorTotalBytes cl); emitRetVoid ctx)
+                  freeSumCell ctx arg0 info.sumId cl; emitRetVoid ctx)
                 setInsertPoint ctx defBB; freeTokCall ctx arg0; emitRetVoid ctx)
             (do let needWl = maxSelf > 1
                 loopBB <- mkBB ctx "loop"
@@ -485,7 +498,7 @@ ensureSumReleaseHelper mod si = do
                       (emitDropOfTy ctx fv slot.ty DropFull))
                   selfRev <- readSTRef selfRef
                   (nextCur, wlOut) <- foldSelf ctx info (reverse selfRev) nullPtr (fromMaybe nullPtr (map Builtin.snd mWl)) 0
-                  emitFreeSized ctx curV (ctorTotalBytes cl)
+                  freeSumCell ctx curV info.sumId cl
                   case selfRev of
                     [] => branchDone (map (const wlOut) mWl)
                     _ => do

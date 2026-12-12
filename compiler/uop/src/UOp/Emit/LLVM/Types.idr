@@ -520,6 +520,13 @@ renderFnBufST sc fb = do
 
 -- 5. Module, Function-Builder, and Per-Function Lowering Contexts (`ModCtx`, `EmitCtx`, `FnCtx`)
 
+-- Entries describe constructors whose storage may be larger than their layout.
+-- A raw allocation supplies a count, with no constructor identity.
+public export
+data UnsizedCells : (0 s : Type) -> Type where
+  RawSum : UnsizedCells s
+  ReusedCtors : STNatMap s () -> UnsizedCells s
+
 ||| Module-scoped mutable LLVM emission context (allocated once per module, never copied).
 public export
 record ModCtx (0 s : Type) where
@@ -529,6 +536,7 @@ record ModCtx (0 s : Type) where
   opts                : LlvmEmitOptions
   sumTbl              : STNatMap s SumLayoutInfo
   sumCap              : Nat
+  unsizedCells        : STNatMap s (UnsizedCells s)
   fnSigsByIdx         : STVec s FnEmitSig
   fnSigByName         : StrMap FnEmitSig
   externSeenRef       : STRef s (StrMap ())
@@ -644,6 +652,7 @@ record SharedModMeta (0 s : Type) where
   constructor MkSharedModMeta
   sumTbl      : STNatMap s SumLayoutInfo
   sumCap      : Nat
+  unsizedCells : STNatMap s (UnsizedCells s)
   fnSigsByIdx : STVec s FnEmitSig
   fnSigByName : StrMap FnEmitSig
   scratch     : FnScratch s
@@ -654,7 +663,21 @@ newSharedModMeta uir lays opts = do
   (sumTbl, sumCap) <- buildSumLayoutTblST lays
   (fnSigsByIdx, fnSigByName) <- buildFnSigsST uir lays opts
   scratch <- newFnScratch
-  pure (MkSharedModMeta sumTbl sumCap fnSigsByIdx fnSigByName scratch)
+  -- A reuse token carries no size and can cross function and shard boundaries.
+  unsized <- newSTNatMap sumCap
+  forEachST uir.fns (\fg => forEachST fg.nodes (\nd => case nd.instr of
+    InstReuse sid cid _ => do
+      entry <- lookupNatMap unsized sid
+      case entry of
+        Just RawSum => pure ()
+        Just (ReusedCtors cs) => insertNatMap cs cid ()
+        Nothing => do
+          cs <- newSTNatMap 4
+          insertNatMap cs cid ()
+          insertNatMap unsized sid (ReusedCtors cs)
+    InstAlloc _ => case nd.ty of TSum sid => insertNatMap unsized sid RawSum; _ => pure ()
+    _ => pure ()))
+  pure (MkSharedModMeta sumTbl sumCap unsized fnSigsByIdx fnSigByName scratch)
 
 public export
 newModCtxFromShared : UIRModule -> LayoutTable -> LlvmEmitOptions -> SharedModMeta s -> Nat -> ST s (ModCtx s)
@@ -684,7 +707,7 @@ newModCtxFromShared uir lays opts shared fnHint = do
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
   errRef <- newSTRef (the (Maybe String) Nothing)
-  pure (MkModCtx uir lays opts shared.sumTbl shared.sumCap shared.fnSigsByIdx shared.fnSigByName
+  pure (MkModCtx uir lays opts shared.sumTbl shared.sumCap shared.unsizedCells shared.fnSigsByIdx shared.fnSigByName
           externSeenRef externDecls globals helperFns emittedFns nvptxKernels
           strPoolRef textPoolRef atomPool
           sumReleaseDone sumReleaseChildDone sumSccStepDone sumSccGroup

@@ -281,7 +281,7 @@ scanFusedUnpackST nmap xId sumId ctorId (sid :: rest) preRev fdupsRev = do
                then scanFusedUnpackST nmap xId sumId ctorId rest (sid :: preRev) fdupsRev
                else pure NoUnpack
 
-findUnpackCandidateST : FnCtx s -> List UOpId -> ST s (Maybe (UOpId, CtorLayout, UnpackPlan))
+findUnpackCandidateST : FnCtx s -> List UOpId -> ST s (Maybe (UOpId, KnownTag, UnpackPlan))
 findUnpackCandidateST _ [] = pure Nothing
 findUnpackCandidateST fc stmts@(s0 :: _) = do
   mf0 <- asFieldNodeST fc.nodeMap s0
@@ -297,16 +297,14 @@ findUnpackCandidateST fc stmts@(s0 :: _) = do
   case firstField of
     Nothing => pure Nothing
     Just (xId, sumId, ctorId, _, _) => do
-      msi <- lookupSum fc.emit.mod sumId
-      case msi >>= (\si => map (\cl => (si, cl)) (findCtor ctorId si)) of
-        Nothing => pure Nothing
-        Just (si, cl) =>
-          ifST (ctorIsAtom cl || si.maxCellBytes == 0 || ctorTotalBytes cl < 8)
-            (pure Nothing)
-            (do plan <- scanFusedUnpackST fc.nodeMap xId sumId ctorId stmts [] []
-                pure $ case plan of
-                  NoUnpack => Nothing
-                  p        => Just (xId, cl, p))
+      Just start <- lookupNatMap fc.nodeMap s0 | Nothing => pure Nothing
+      Just kt <- inferKnownTagST fc.emit.mod.layouts fc.nodeMap fc.rgnMap fc.rgnCap start.home xId
+        | Nothing => pure Nothing
+      let True = kt.sumId == sumId && kt.ctorId == ctorId | False => pure Nothing
+      plan <- scanFusedUnpackST fc.nodeMap xId sumId ctorId stmts [] []
+      pure $ case plan of
+        NoUnpack => Nothing
+        p        => Just (xId, kt, p)
 
 repeatDup : EmitCtx s -> Nat -> LlvmVal -> Ty -> ST s ()
 repeatDup _   Z     _ _ = pure ()
@@ -367,6 +365,33 @@ resolveCallee mod (ArgCall idx nm) =
         Just sig => pure (Just sig)
         Nothing  => do recordError mod ("call unknown callee idx " ++ show idx); pure Nothing
 resolveCallee mod _ = do recordError mod "call node missing ArgCall payload"; pure Nothing
+
+-- The shallow reset must immediately follow a successful uniqueness check.
+-- Only field projections can intervene without changing the reference count.
+knownTokenCell : FnCtx s -> UOpNode -> ST s (Maybe KnownTag)
+knownTokenCell fc nd = case (nd.instr, nd.src) of
+  (InstDrop DropToken, [tok]) => do
+    Just (MkUOpNode _ flags TReuseTok home [cell] InstReset) <- lookupNatMap fc.nodeMap tok
+      | _ => pure Nothing
+    let True = hasNodeFlag flags nfShallowReset | False => pure Nothing
+    Just arm <- lookupNatMap fc.rgnMap home | Nothing => pure Nothing
+    let Just parent = arm.parent | Nothing => pure Nothing
+    Just owner <- lookupNatMap fc.rgnMap parent | Nothing => pure Nothing
+    Just (MkUOpNode _ _ _ _ [sc] (InstSwitch [(k, yes)] no)) <- lookupNatMap fc.nodeMap owner.term
+      | _ => pure Nothing
+    let lastId :: _ = reverse owner.stmts | [] => pure Nothing
+    let True = k == 1 && yes == home && no /= home && lastId == sc | False => pure Nothing
+    Just (MkUOpNode _ _ TBool _ [x] InstIsUnique) <- lookupNatMap fc.nodeMap sc | _ => pure Nothing
+    let True = x == cell | False => pure Nothing
+    True <- fieldsBefore tok arm.stmts | False => pure Nothing
+    inferKnownTagST fc.emit.mod.layouts fc.nodeMap fc.rgnMap fc.rgnCap home cell
+  _ => pure Nothing
+  where
+    fieldsBefore : UOpId -> List UOpId -> ST s Bool
+    fieldsBefore _ [] = pure False
+    fieldsBefore tok (uid :: rest) = ifST (uid == tok) (pure True) $ do
+      Just nd <- lookupNatMap fc.nodeMap uid | Nothing => pure False
+      ifST (nd.op == OpField) (fieldsBefore tok rest) (pure False)
 
 firstSrcWithTy : FnCtx s -> UOpNode -> List LlvmVal -> ST s (Maybe (LlvmVal, Ty))
 firstSrcWithTy fc nd srcs =
@@ -510,7 +535,12 @@ mutual
                 OpDrop => do
                   ms <- firstSrcWithTy fc nd srcs
                   let dk = case nd.arg of ArgDrop d => d; _ => DropFull
-                  whenJustST ms (\(s0, t0) => do emitDropOfTy ctx s0 t0 dk; bindVal fc uid unitVal)
+                  whenJustST ms (\(s0, t0) => do
+                    tag <- knownTokenCell fc nd
+                    case tag of
+                      Just kt => freeSumCell ctx s0 kt.sumId kt.ctor
+                      Nothing => emitDropOfTy ctx s0 t0 dk
+                    bindVal fc uid unitVal)
                 OpIsUnique => do
                   ms <- firstSrcWithTy fc nd srcs
                   whenJustST ms (\(s0, t0) => do v <- emitIsUnique ctx s0 t0; bindVal fc uid v)
@@ -541,7 +571,8 @@ mutual
     let ctx = fc.emit
     mCand <- findUnpackCandidateST fc stmts
     case mCand of
-      Just (xId, cl, MkUnpackPlan preStmts fdups endUid isReset tailStmts) => do
+      Just (xId, kt, MkUnpackPlan preStmts fdups endUid isReset tailStmts) => do
+        let cl = kt.ctor
         emitPlainStmts remRgns fc preStmts retMode inlineExit
         xVal  <- materializeVal fc xId
         fVals <- mapListST (\fd => do v <- materializeVal fc fd.fieldId; pure (fd, v)) fdups
@@ -564,7 +595,7 @@ mutual
                       fv <- loadDecorated ctx (llvmTy ctx.mod.layouts slot.ty) slot.ty xVal slot.byteOffset
                               (max (alignBytes slot.align) 1) False True
                       emitDropOfTy ctx fv slot.ty DropFull))
-              unlessST isReset (emitFreeSized ctx xVal (ctorTotalBytes cl))
+              unlessST isReset (freeSumCell ctx xVal kt.sumId cl)
             onShared : ST s ()
             onShared = do
               forEachST fVals (\(fd, v) => do

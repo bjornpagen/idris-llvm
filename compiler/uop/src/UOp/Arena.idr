@@ -1928,7 +1928,9 @@ checkFnAt ph ix fg families = do
             RgnJoin =>
               if dominatesMap rgnMap rgnCount toR fromR
                 then Left (ErrCyclicJoin fromR toR)
-                else Right ()
+                else if maybe False (\scope => dominatesMap rgnMap rgnCount scope fromR) target.parent
+                  then Right ()
+                  else Left (ErrBadJumpTarget fromR toR)
             RgnLoop =>
               if dominatesMap rgnMap rgnCount toR fromR || target.parent == Just fromR
                 then Right ()
@@ -1940,6 +1942,12 @@ checkFnAt ph ix fg families = do
             then Right ()
             else Left (ErrJumpArgMismatch fromR toR)
 
+    -- Dominance and switch-arm facts depend on the scheduled region.
+    checkHome : RegionId -> UOpNode -> Either VerifyError ()
+    checkHome rid nd =
+      if nd.home == rid then Right ()
+      else Left (ErrTypeMismatch nd.nodeId ("scheduled in r" ++ show rid ++ " but belongs to r" ++ show nd.home))
+
     checkCausalStmts : SM.SortedMap UOpId UOpNode -> RegionId ->
                        SM.SortedMap UOpId Nat -> Nat -> List UOpId -> Either VerifyError ()
     checkCausalStmts _ _ _ _ [] = Right ()
@@ -1947,6 +1955,7 @@ checkFnAt ph ix fg families = do
       case SM.lookup u nodeMap of
         Nothing => Left (ErrMissingNode u)
         Just nd => do
+          checkHome rid nd
           if opRole nd.op == RoleTerm
             then Left (ErrTerminatorInStmts nd.op u)
             else Right ()
@@ -1974,6 +1983,7 @@ checkFnAt ph ix fg families = do
       case SM.lookup rn.term nodeMap of
         Nothing => Left (ErrMissingNode rn.term)
         Just tn => do
+          checkHome rn.rgnId tn
           if opRole tn.op /= RoleTerm
             then Left (ErrNonTerminatorAsTerm tn.op rn.term)
             else Right ()
