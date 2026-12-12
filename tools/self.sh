@@ -20,10 +20,9 @@
 # the compiler has, and the dev build, which the tests run, is not
 # optimized.
 #
-# Each stage compiles a fresh copy of compiler/front/src, at the one path
-# build/self/src, against the same prefix, so that nothing differs between
-# two stages but the frontend, and no TTC one stage wrote is loaded by the
-# next. Stage N keeps, in build/self/stageN/:
+# Each stage compiles the same snapshot of the frontend sources and packages.
+# The frontend puts its TTCs beside the output module in a fresh directory
+# for each stage. Stage N keeps, in build/self/stageN/:
 #   idris-llvm-front.uirm
 #                        the frontend's canonical 45-op UIRM binary module
 #   frontend-stdout, frontend-stderr
@@ -31,8 +30,7 @@
 #                        (tools/host.sh) reads it: on macOS its physical
 #                        footprint, on Linux its resident set
 #   frontend-seconds     its wall time, from which later stages' limits are set
-#   ttc/                 build/self/src/build as the frontend left it: the
-#                        TTCs of compiler/front/src
+#   ttc/                 a copy of idris-llvm-front.uirm.idris-build
 #   pipeline-stdout, pipeline-stderr
 #                        pure-Idris idris-llvm's LLVM 24 + LTO + lld output
 #   pipeline-kib         idris-llvm's peak memory, in KiB, read the same way
@@ -62,7 +60,6 @@ limit_factor=5
 
 last=${1:-3}
 self=$root/build/self
-mkdir -p "$self"
 
 # half NAME LIMIT CMD...: CMD, half NAME of stage $n, under its own
 # timeout and peak_memory: stopped after LIMIT seconds and killed 10 s
@@ -105,14 +102,17 @@ half() {
   fi
 }
 
-# stage N: the frontend on a fresh copy of compiler/front/src, its TTCs kept,
-# then the pipeline on the module it wrote.
+# Compile the snapshot with the preceding frontend, then link its output.
 stage() {
   n=$1
   out=$self/stage$n
-  # Stage 1's frontend is the one input of the chain the run does not
-  # make: the build's.
+  rm -rf "$out" && mkdir -p "$out" || exit 1
   if [ "$n" -eq 1 ]; then
+    # Copy once so edits during a long build cannot change later stages.
+    rm -rf "$self/src" "$self/prefix" &&
+      cp -R "$root/compiler/front/src" "$self/src" &&
+      cp -RL "$checkout_prefix" "$self/prefix" &&
+      rm -rf "$self/src/build" || exit 1
     front=$self_idris_llvm_front
     frontend_limit=0
     pipeline_limit=0
@@ -122,14 +122,8 @@ stage() {
     pipeline_limit=$((limit_factor * $(cat "$self/stage1/pipeline-seconds")))
   fi
   echo "==> stage $n: ${front#"$root"/}, then ${self_idris_llvm#"$root"/}"
-  # The fresh copy, or the run stops: cp -R into a directory that is still
-  # there would copy into it, beside what an earlier stage left.
-  rm -rf "$out" "$self/src" &&
-    mkdir -p "$out" &&
-    cp -R "$root/compiler/front/src" "$self/src" &&
-    rm -rf "$self/src/build" &&
-    cd "$self/src" || exit 1
-  half frontend "$frontend_limit" "$front" --source-dir "$self/src" --prefix "$checkout_prefix" \
+  cd "$self/src" || exit 1
+  half frontend "$frontend_limit" "$front" --source-dir "$self/src" --prefix "$self/prefix" \
     -p idris-llvm-checker -p idris-llvm-pipeline -p idris-linear -p idris-array \
     -o "$out/idris-llvm-front.uirm" Front/Main.idr
   cp -R "$out/idris-llvm-front.uirm.idris-build" "$out/ttc" || exit 1
