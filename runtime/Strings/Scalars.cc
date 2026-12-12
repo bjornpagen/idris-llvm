@@ -87,7 +87,7 @@ const idris_rt_str *slice(const idris_rt_str *s, uint64_t from, uint64_t to) {
 
 // Out-of-line slow paths for the pre-O3 inlined ASCII fast paths below:
 // external linkage so pre-O3 bitcode inlining resolves calls against
-// Scalars.cpp.o in libidris_rt.a.
+// Scalars.cc.o in libidris_rt.a.
 namespace rt::strings {
 
 [[gnu::noinline]] int32_t decodeUtf8(const char *p) { return decode(p); }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 // rt::numerals: `cast` from String, read once for every number type: what
-// it reads in a string is readNumeral's (Reading.cpp), which keeps what it
+// it reads in a string is readNumeral's (Reading.cc), which keeps what it
 // learned as it read: an integer literal's value modulo 2^64, and whether
 // that is all of it. rt::big reads an Integer's value and rt::doubles a
 // Double's.
@@ -47,7 +47,7 @@ struct Numeral {
   }
 };
 
-// What the n bytes at p are, read whole (Reading.cpp).
+// What the n bytes at p are, read whole (Reading.cc).
 Numeral readNumeral(const char *p, size_t n);
 
 } // namespace rt::numerals

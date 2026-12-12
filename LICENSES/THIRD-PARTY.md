@@ -21,7 +21,7 @@ whenever a third-party dependency changes.
 
 One entry is not permissive: **GMP**, which we take under
 LGPL-3.0, not GPL-2.0. The runtime calls it for `Integer` (30 entry
-points, all behind `runtime/Big/` and `runtime/Alloc/Gmp.cpp`), and it
+points, all behind `runtime/Big/` and `runtime/Alloc/Gmp.cc`), and it
 enters every link as a static archive, never as bitcode, so a shipped
 compiler carries it, and so does every program that uses `Integer`.
 LGPL-3.0 §4 lets such a combined work go out under our terms with its

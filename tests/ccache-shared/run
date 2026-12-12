@@ -17,7 +17,7 @@ if [ -z "$launcher" ]; then
   say "the dev build's compiles have no ccache launcher ($dev_prefix/build.ninja)"
   exit 0
 fi
-unit=$root/runtime/Rc/Counting.cpp
+unit=$root/runtime/Rc/Counting.cc
 command=$(awk -v unit="\"file\": \"$unit\"" '
   /"command":/ { line = $0 }
   index($0, unit) { sub(/^[[:space:]]*"command": "/, "", line); sub(/",$/, "", line); print line; exit }' "$commands" |

@@ -138,7 +138,7 @@ endforeach()
 #                                       source does not
 #   IDRIS_LLVM_TOOL_STACK_BYTES,        stack margin cache variables passed by
 #   IDRIS_LLVM_TOOL_SIGNAL_BYTES,       Makefile; IDRIS_LLVM_OUTSIDE_STACK_BYTES
-#   IDRIS_LLVM_OUTSIDE_STACK_BYTES      is compiled into runtime/Start/Runner.cpp
+#   IDRIS_LLVM_OUTSIDE_STACK_BYTES      is compiled into runtime/Start/Runner.cc
 #
 # The page size, which the toolchain file names and no entry sets, is the
 # one number the runtime's startup check compares with the system's: 16384
@@ -168,7 +168,7 @@ if(CMAKE_CXX_COMPILER_TARGET MATCHES "-linux-gnu$")
 	# dynamically, and against everything else statically, by the pinned
 	# lld. snmalloc takes its entropy and its waits from the kernel's
 	# headers, which the system's C library ships beside its own.
-	set(IDRIS_LLVM_RUNTIME_OS Platform/Linux/Host.cpp)
+	set(IDRIS_LLVM_RUNTIME_OS Platform/Linux/Host.cc)
 	# ELF: fat LTO objects.
 	set(IDRIS_LLVM_RUNTIME_BITCODE_FLAGS -flto=full -ffat-lto-objects)
 	set(IDRIS_LLVM_RUNTIME_SECTIONS -ffunction-sections -fdata-sections)
@@ -186,7 +186,7 @@ if(CMAKE_CXX_COMPILER_TARGET MATCHES "^x86_64-[^-]+-linux-gnu$" AND IDRIS_LLVM_P
 	# snmalloc needs CMPXCHG16B, which the baseline lacks.
 	set(IDRIS_LLVM_PROGRAM_CPU -march=x86-64-v3)
 	set(IDRIS_LLVM_BASELINE_CPU -march=x86-64 -mcx16)
-	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/X86_64/Cpu.cpp)
+	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/X86_64/Cpu.cc)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_x86_64.h)
 	# Haswell's kernels use AVX2 and BMI2, which x86-64-v3 has.
 	set(IDRIS_LLVM_RUNTIME_SIMDUTF haswell)
@@ -195,7 +195,7 @@ elseif(CMAKE_CXX_COMPILER_TARGET MATCHES "^aarch64-[^-]+-linux-gnu$" AND IDRIS_L
 	# arm64 Linux on the kernel's default 4 KiB pages.
 	set(IDRIS_LLVM_PROGRAM_CPU -mcpu=generic)
 	set(IDRIS_LLVM_BASELINE_CPU -march=armv8-a)
-	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Linux.cpp)
+	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Linux.cc)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_aarch64.h)
 	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
 	idris_llvm_unmeasured_stacks()
@@ -203,7 +203,7 @@ elseif(CMAKE_CXX_COMPILER_TARGET MATCHES "^aarch64-[^-]+-linux-gnu$" AND IDRIS_L
 	# arm64 Linux on 16 KiB pages (Pi 5 / Apple Silicon under Linux).
 	set(IDRIS_LLVM_PROGRAM_CPU -mcpu=cortex-a76)
 	set(IDRIS_LLVM_BASELINE_CPU -mcpu=cortex-a76)
-	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Linux.cpp)
+	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Linux.cc)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_aarch64.h)
 	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
 	idris_llvm_unmeasured_stacks()
@@ -211,11 +211,11 @@ elseif(CMAKE_CXX_COMPILER_TARGET MATCHES "^arm64-apple-macosx" AND IDRIS_LLVM_PA
 	# Apple Silicon: apple-m1 less SSBS (for macOS virtualization guests).
 	set(IDRIS_LLVM_PROGRAM_CPU -mcpu=apple-m1+nossbs)
 	set(IDRIS_LLVM_BASELINE_CPU -mcpu=apple-m1+nossbs)
-	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Darwin.cpp)
+	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Darwin.cc)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_aarch64.h)
 	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
 	# snmalloc chooses its Apple platform itself (mach_vm, arc4random).
-	set(IDRIS_LLVM_RUNTIME_OS Platform/Darwin/Host.cpp)
+	set(IDRIS_LLVM_RUNTIME_OS Platform/Darwin/Host.cc)
 	# Mach-O: embedded bitcode; subsections_via_symbols handles -dead_strip.
 	set(IDRIS_LLVM_RUNTIME_BITCODE_FLAGS -fembed-bitcode=all)
 	set(IDRIS_LLVM_RUNTIME_SECTIONS "")
@@ -233,11 +233,11 @@ else()
 endif()
 # Each CPU as the code generator reads it, an LLVM CPU name and features,
 # derived once from the entry's flags by the pinned C++ compiler.
-file(WRITE "${CMAKE_BINARY_DIR}/cpu-probe.cpp" "void idris_llvm_cpu_probe() {}\n")
+file(WRITE "${CMAKE_BINARY_DIR}/cpu-probe.cc" "void idris_llvm_cpu_probe() {}\n")
 function(idris_llvm_cpu out)
 	execute_process(
 		COMMAND "${CMAKE_CXX_COMPILER}" "--target=${CMAKE_CXX_COMPILER_TARGET}" ${ARGN}
-			-O3 -S -emit-llvm -o - "${CMAKE_BINARY_DIR}/cpu-probe.cpp"
+			-O3 -S -emit-llvm -o - "${CMAKE_BINARY_DIR}/cpu-probe.cc"
 		OUTPUT_VARIABLE ir ERROR_VARIABLE error RESULT_VARIABLE status)
 	if(NOT status EQUAL 0 OR NOT ir MATCHES "\"target-cpu\"=\"([^\"]*)\"")
 		message(FATAL_ERROR "${CMAKE_CXX_COMPILER} names no CPU for the flags ${ARGN}: ${error}")

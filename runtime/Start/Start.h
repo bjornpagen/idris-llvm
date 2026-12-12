@@ -36,7 +36,7 @@ namespace rt::start {
 }
 
 // The arguments main received, kept by idris_rt_start before the program
-// runs (Arguments.cpp).
+// runs (Arguments.cc).
 void keepArguments(int32_t count, char **text) noexcept;
 
 // The number of the program's arguments, which idris_rt_start kept.
@@ -87,7 +87,7 @@ private:
 
 // Many: each thread's guard in the platform's slot of the thread, prepared
 // with what gives back a tool's worker's record of its guard as the worker
-// ends; and the sizes, which each worker takes (Threads.cpp, in the tools'
+// ends; and the sizes, which each worker takes (Threads.cc, in the tools'
 // runtime alone).
 template <> struct PerThread<rt::alloc::Threads::Many> {
   static bool prepare() noexcept;
@@ -96,7 +96,7 @@ template <> struct PerThread<rt::alloc::Threads::Many> {
   static rt::platform::Guard *keptGuard() noexcept { return rt::platform::keptGuard(); }
 };
 
-// GMP's memory functions, over the runtime's allocator (Alloc/Gmp.cpp),
+// GMP's memory functions, over the runtime's allocator (Alloc/Gmp.cc),
 // which the runner sets once, before any thread that may use GMP starts.
 void pointGmp() noexcept;
 

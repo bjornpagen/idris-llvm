@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// rt::alloc: the runtime's memory, over snmalloc (Cells.cpp): the heap's
+// rt::alloc: the runtime's memory, over snmalloc (Cells.cc): the heap's
 // span, set up once by the runner; raw blocks; cells; arrays; and GMP's
 // allocation through it. No allocation returns a failure: running out of
 // memory is the process's out-of-memory ending, wherever it is met.

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Bjorn Pagen
 // rt::io: the program's input and output. Every stream reads and writes a
 // descriptor through a buffer of the runtime's: standard input and every
-// open file through a channel (Channels.cpp), standard output through a
+// open file through a channel (Channels.cc), standard output through a
 // static buffer of its own, which the fault handler may write. Base's
 // files, directories, process, terminal, errors and clocks are over the
 // platform layer (rt::platform), and their pointers are handles of one
@@ -31,7 +31,7 @@ inline constexpr size_t bufferSize = rt::platform::pageSize();
 static_assert(bufferSize >= 4, "the output buffer holds a character's longest UTF-8, which "
                                "idris_rt_io_put_char encodes in place");
 
-// Errors (Errors.cpp): the errno base reads after a call that failed.
+// Errors (Errors.cc): the errno base reads after a call that failed.
 
 // The errno of the last failing call. A call that succeeds leaves it.
 extern int64_t savedErrno;
@@ -60,7 +60,7 @@ inline int64_t status(rt::platform::Outcome<int64_t> outcome) {
   return -1;
 }
 
-// Gathered bytes (Gathered.cpp): bytes being gathered on the heap before
+// Gathered bytes (Gathered.cc): bytes being gathered on the heap before
 // they become a string, for a read longer than one fill of its stream's
 // buffer and the current directory's path. Empty, it holds no block.
 class Gathered {
@@ -87,7 +87,7 @@ private:
   size_t capacity = 0;
 };
 
-// A string as the C library takes one (Gathered.cpp): its bytes and a NUL
+// A string as the C library takes one (Gathered.cc): its bytes and a NUL
 // after them, in a block of their own, given back with it. A NUL in the
 // string ends it there, as C reads it.
 class CText {
@@ -103,7 +103,7 @@ private:
   char *text;
 };
 
-// A channel (Channels.cpp): a descriptor read and written through a buffer
+// A channel (Channels.cc): a descriptor read and written through a buffer
 // of bufferSize bytes, right after the channel in the same memory. The
 // buffer holds either bytes read ahead and not yet taken, [position,
 // length), or bytes written and not yet sent, [0, length). It never holds
@@ -138,7 +138,7 @@ Channel *openChannel(int descriptor, rt::platform::Access access);
 // memory given back. Sending's failure first, then closing's.
 rt::platform::Failure closeChannel(Channel *channel);
 
-// The handle table (Handles.cpp). Its null handle and the standard
+// The handle table (Handles.cc). Its null handle and the standard
 // streams' handles are the specification's (idr::handles), which a
 // program's constants are written from too, so neither side restates them.
 
@@ -221,7 +221,7 @@ void closed(rt::platform::Failure failure);
 // it ends.
 void releaseHandles();
 
-// Writes standard output's pending bytes (Output.cpp), and its failure:
+// Writes standard output's pending bytes (Output.cc), and its failure:
 // what every ending writes first.
 rt::platform::Failure writePending();
 
@@ -230,7 +230,7 @@ rt::platform::Failure writePending();
 // write, when a write would not fit, and when the stream is flushed.
 void flushOutput();
 
-// Standard output's writes (Output.cpp): the n bytes at p after what is
+// Standard output's writes (Output.cc): the n bytes at p after what is
 // pending, through the buffer, or at once when they are more than it holds;
 // and, for text formatted where it goes, room for n bytes, at most the
 // buffer's, after a flush when they would not fit, whose first n bytes
@@ -314,7 +314,7 @@ concept Stream = requires(const S &stream, const char *from, char *into, size_t 
 int64_t pollDescriptor(int descriptor);
 
 // What standard input and an open file share: a channel, read and written
-// through its buffer (Channels.cpp).
+// through its buffer (Channels.cc).
 struct ChannelStream {
   Channel *channel;
 
@@ -371,14 +371,14 @@ struct WrittenStandard : Unreadable {
   int64_t poll() const { return pollDescriptor(descriptor()); }
 };
 
-// Standard output (Output.cpp).
+// Standard output (Output.cc).
 struct OutputStream : WrittenStandard<idr::handles::StandardStream::Output> {
   Written write(const char *p, size_t n) const;
   bool flush() const;
   void close() const;
 };
 
-// Standard error (Output.cpp).
+// Standard error (Output.cc).
 struct ErrorStream : WrittenStandard<idr::handles::StandardStream::Error> {
   Written write(const char *p, size_t n) const;
   bool flush() const;

@@ -47,7 +47,7 @@ struct WriteAt {
 };
 
 // A string of `bytes` bytes that the caller fills, with its scalar count
-// (Making.cpp): a new one, or for no bytes the empty one, which a fill of no
+// (Making.cc): a new one, or for no bytes the empty one, which a fill of no
 // bytes leaves unwritten.
 idris_rt_str *newString(uint64_t bytes, uint64_t scalars);
 

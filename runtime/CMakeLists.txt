@@ -32,7 +32,7 @@ endif()
 # class of its own), the target entry's page, and its own small STL, since
 # the runtime links no C++ library. How it finds a thread's allocator and
 # ends a thread, which a header-only build leaves to its user, is
-# Alloc/Cells.cpp's, by the archive's threads; its one mitigation is
+# Alloc/Cells.cc's, by the archive's threads; its one mitigation is
 # idris_rt_allocator's, which alone compiles it.
 set(SNMALLOC_HEADER_ONLY_LIBRARY ON CACHE BOOL "" FORCE)
 set(SNMALLOC_BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -53,67 +53,67 @@ add_subdirectory("${IDRIS_LLVM_SNMALLOC}" "${CMAKE_CURRENT_BINARY_DIR}/snmalloc"
 # written through a buffer of the runtime's, and its directories, process,
 # terminal, errors and clocks behind the handle table (Io), the program's
 # entry and the runner (Start), and the one way a process ends (End). The
-# memory's allocator, Alloc/Cells.cpp, is no unit of the list: each archive
+# memory's allocator, Alloc/Cells.cc, is no unit of the list: each archive
 # compiles it as an object of its own (idris_rt_allocator). The platform
 # layer (Platform) is implemented on every POSIX system by Platform/Posix,
 # for what the host decides by the target entry's operating system unit
 # (IDRIS_LLVM_RUNTIME_OS), and on the target's processor by the target
 # entry's unit (IDRIS_LLVM_RUNTIME_CPU_TEST).
 set(IDRIS_RT_SOURCES
-	Alloc/Arenas.cpp
-	Alloc/Arrays.cpp
-	Alloc/Frames.cpp
-	Alloc/Gmp.cpp
-	Alloc/Peaks.cpp
-	Rc/Counting.cpp
-	Strings/Concat.cpp
-	Strings/Making.cpp
-	Strings/Order.cpp
-	Strings/Replacement.cpp
-	Strings/Scalars.cpp
-	Strings/Show.cpp
-	Strings/Simd.cpp
-	Numerals/Machine.cpp
-	Numerals/Reading.cpp
-	Big/Arithmetic.cpp
-	Big/Bitwise.cpp
-	Big/Compare.cpp
-	Big/Conversions.cpp
-	Big/Digits.cpp
-	Big/Operands.cpp
-	Big/Words.cpp
-	Doubles/Parsing.cpp
-	Doubles/Printing.cpp
-	Doubles/Truncation.cpp
-	Io/Buffer.cpp
-	Io/Bytes.cpp
-	Io/Channels.cpp
-	Io/Clock.cpp
-	Io/Directories.cpp
-	Io/Errors.cpp
-	Io/Files.cpp
-	Io/FileTimes.cpp
-	Io/Gathered.cpp
-	Io/Handles.cpp
-	Io/Lines.cpp
-	Io/Output.cpp
-	Io/Process.cpp
-	Io/Processors.cpp
-	Io/Terminal.cpp
-	Start/Arguments.cpp
-	Start/Entry.cpp
-	Start/Runner.cpp
-	End/End.cpp
-	Platform/Posix/Cgroups.cpp
-	Platform/Posix/Clocks.cpp
-	Platform/Posix/Directories.cpp
-	Platform/Posix/Faults.cpp
-	Platform/Posix/Files.cpp
-	Platform/Posix/Memory.cpp
-	Platform/Posix/Process.cpp
-	Platform/Posix/Processors.cpp
-	Platform/Posix/Stacks.cpp
-	Platform/Posix/Terminal.cpp
+	Alloc/Arenas.cc
+	Alloc/Arrays.cc
+	Alloc/Frames.cc
+	Alloc/Gmp.cc
+	Alloc/Peaks.cc
+	Rc/Counting.cc
+	Strings/Concat.cc
+	Strings/Making.cc
+	Strings/Order.cc
+	Strings/Replacement.cc
+	Strings/Scalars.cc
+	Strings/Show.cc
+	Strings/Simd.cc
+	Numerals/Machine.cc
+	Numerals/Reading.cc
+	Big/Arithmetic.cc
+	Big/Bitwise.cc
+	Big/Compare.cc
+	Big/Conversions.cc
+	Big/Digits.cc
+	Big/Operands.cc
+	Big/Words.cc
+	Doubles/Parsing.cc
+	Doubles/Printing.cc
+	Doubles/Truncation.cc
+	Io/Buffer.cc
+	Io/Bytes.cc
+	Io/Channels.cc
+	Io/Clock.cc
+	Io/Directories.cc
+	Io/Errors.cc
+	Io/Files.cc
+	Io/FileTimes.cc
+	Io/Gathered.cc
+	Io/Handles.cc
+	Io/Lines.cc
+	Io/Output.cc
+	Io/Process.cc
+	Io/Processors.cc
+	Io/Terminal.cc
+	Start/Arguments.cc
+	Start/Entry.cc
+	Start/Runner.cc
+	End/End.cc
+	Platform/Posix/Cgroups.cc
+	Platform/Posix/Clocks.cc
+	Platform/Posix/Directories.cc
+	Platform/Posix/Faults.cc
+	Platform/Posix/Files.cc
+	Platform/Posix/Memory.cc
+	Platform/Posix/Process.cc
+	Platform/Posix/Processors.cc
+	Platform/Posix/Stacks.cc
+	Platform/Posix/Terminal.cc
 	${IDRIS_LLVM_RUNTIME_OS}
 	${IDRIS_LLVM_RUNTIME_CPU_TEST}
 )
@@ -218,10 +218,10 @@ set(IDRIS_LLVM_SIMDUTF_INCLUDE_DIRECTORIES
 # idris_rt_c_flags below), but the page and
 # which runtime it joins: what code outside the compiled code takes on a
 # stack, measured for the target, which the runner adds to a program's and a
-# tool's (Start/Runner.cpp); the program CPU's features as LLVM names them,
+# tool's (Start/Runner.cc); the program CPU's features as LLVM names them,
 # which the machine a tool runs on must have, since the runtime's native
 # code the tool links calls simdutf kernels of those features
-# (Start/Runner.cpp); the simdutf implementation the runtime calls, its
+# (Start/Runner.cc); the simdutf implementation the runtime calls, its
 # header and its class; and what simdutf itself is told.
 set(IDRIS_RT_UNIT_DEFINITIONS
 	IDRIS_RT_OUTSIDE_STACK_BYTES=${IDRIS_LLVM_OUTSIDE_STACK_BYTES}
@@ -254,19 +254,19 @@ function(idris_rt_compile target checked threads)
 	target_link_libraries(${target} PRIVATE idris_llvm_runtime_profile idris_llvm_warnings)
 endfunction()
 
-# The allocator, Alloc/Cells.cpp: an object of ARCHIVE's own, compiled as
+# The allocator, Alloc/Cells.cc: an object of ARCHIVE's own, compiled as
 # the archive's units are (CHECKED and THREADS its facts) and linted as
 # they are, and the one unit that sees snmalloc's headers and is told its
 # one mitigation, so the allocator is compiled once, where its fast paths
 # inline into newCell, newBlock and freeCell.
 function(idris_rt_allocator archive checked threads)
-	add_library(${archive}_allocator OBJECT Alloc/Cells.cpp)
+	add_library(${archive}_allocator OBJECT Alloc/Cells.cc)
 	idris_rt_headers(${archive}_allocator PRIVATE)
 	idris_rt_compile(${archive}_allocator ${checked} ${threads})
 	# snmalloc's one mitigation: a reservation stays inaccessible until
 	# snmalloc commits it, so a reservation is address space alone and a
 	# commit a strict host refuses is snmalloc's refusal, out of memory
-	# (Alloc/Cells.cpp).
+	# (Alloc/Cells.cc).
 	target_compile_definitions(${archive}_allocator PRIVATE
 		SNMALLOC_CHECK_CLIENT_MITIGATIONS=pal_enforce_access)
 	target_link_libraries(${archive}_allocator PRIVATE snmalloc)
@@ -329,7 +329,7 @@ target_include_directories(idris_rt_simdutf SYSTEM PRIVATE ${IDRIS_LLVM_SIMDUTF_
 target_compile_definitions(idris_rt_simdutf PRIVATE ${IDRIS_LLVM_SIMDUTF_DEFINITIONS})
 target_link_libraries(idris_rt_simdutf PRIVATE idris_llvm_runtime_profile)
 
-# Ryu's shortest digits, which Doubles/Printing.cpp wraps; C, unmodified.
+# Ryu's shortest digits, which Doubles/Printing.cc wraps; C, unmodified.
 add_library(idris_rt_ryu OBJECT "${IDRIS_LLVM_THIRD_PARTY}/ryu/ryu/d2s.c")
 target_include_directories(idris_rt_ryu SYSTEM PRIVATE "${IDRIS_LLVM_THIRD_PARTY}/ryu")
 target_link_libraries(idris_rt_ryu PRIVATE idris_llvm_runtime_profile)
@@ -363,11 +363,11 @@ set_target_properties(idris_rt_checked PROPERTIES CXX_CLANG_TIDY ""
 
 # The tools' runtime: the same units built for many threads, each thread
 # with its own allocator, and one unit more, the entry points that start a
-# tool's other threads (Start/Threads.cpp), which no program's runtime has
+# tool's other threads (Start/Threads.cc), which no program's runtime has
 # and which the lint graph reads as it reads the units idris_rt compiles.
 # idris-llvm, its sibling tools and the unit tests link its native code,
 # where the folders call it on MLIR's worker threads; no program links it.
-add_library(idris_rt_thread_starts OBJECT Start/Threads.cpp)
+add_library(idris_rt_thread_starts OBJECT Start/Threads.cc)
 idris_rt_headers(idris_rt_thread_starts PRIVATE)
 idris_rt_compile(idris_rt_thread_starts 0 Many)
 add_library(idris_rt_threads STATIC
@@ -417,7 +417,7 @@ set_target_properties(idris_rt PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURR
 
 # Optional Google TPU PJRT dynamic loader bridge (`dlopen("libtpu.so")`),
 # kept separate from `idris_rt` so pure CPU executables link zero `dlopen` refs.
-add_library(idris_rt_tpu STATIC Tpu/Pjrt.cpp)
+add_library(idris_rt_tpu STATIC Tpu/Pjrt.cc)
 idris_rt_headers(idris_rt_tpu PUBLIC)
 target_compile_options(idris_rt_tpu PRIVATE -O3 ${IDRIS_LLVM_BASELINE_CPU} -ffp-contract=off -UNDEBUG)
 target_link_libraries(idris_rt_tpu PRIVATE idris_llvm_warnings)
@@ -427,7 +427,7 @@ set_target_properties(idris_rt_tpu PROPERTIES CXX_CLANG_TIDY ""
 # Optional freestanding POSIX work-stealing thread pool (`idris_rt_par_for`),
 # kept separate from `idris_rt` so single-threaded user binaries link zero
 # `pthread` symbols and `idris_rt_link_check` stays untouched.
-add_library(idris_rt_parallel STATIC Parallel/Pool.cpp)
+add_library(idris_rt_parallel STATIC Parallel/Pool.cc)
 idris_rt_headers(idris_rt_parallel PUBLIC)
 target_compile_options(idris_rt_parallel PRIVATE -O3 ${IDRIS_LLVM_BASELINE_CPU} -ffp-contract=off -UNDEBUG)
 target_link_libraries(idris_rt_parallel PRIVATE idris_llvm_warnings)

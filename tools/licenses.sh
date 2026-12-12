@@ -46,7 +46,7 @@ NOTICE -- the attribution notices, which quote the parties' own
 */packages */covers */heap-free */libm-lines */targets */suite */about */compilers -- a mark or a datum of a fixture or a benchmark, which its harness reads
 */allowlist */allowed */uncovered */without-fixture -- a list a spec test reads
 tests/*/*.idr tests/*.mlir tests/*.ll -- a fixture's source, whose line numbers reach its expected output
-upstream/*/*.mlir upstream/*/*.ll upstream/*/*.sh upstream/*/*.idr upstream/*/*.c upstream/*/*.cpp -- a reproducer, which its report quotes and its upstream test copies
+upstream/*/*.mlir upstream/*/*.ll upstream/*/*.sh upstream/*/*.idr upstream/*/*.c upstream/*/*.cc -- a reproducer, which its report quotes and its upstream test copies
 tests/licenses/witness/* -- the files tests/licenses plants for this check to refuse, each without its line or with a wrong one
 bench/records/* -- a record of a measurement, kept as it was taken
 EOF
@@ -58,7 +58,7 @@ kinds() {
   cat << 'EOF'
 *.md *.html -- <!-- -->
 *.idr *.ipkg -- --
-*.c *.cc *.cpp *.mm *.h *.hpp *.inc *.td -- //
+*.c *.cc *.mm *.h *.hpp *.inc *.td -- //
 *.sh */run *.py *.txt *.yml *.yaml *.toml Makefile */Makefile CMakeLists.txt */CMakeLists.txt .gitignore .editorconfig .clang-tidy -- #
 EOF
 }

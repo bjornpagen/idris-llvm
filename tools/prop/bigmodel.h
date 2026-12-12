@@ -19,7 +19,7 @@
 namespace bigmodel {
 
 // Maximum limbs drawn by standard property families (512 bits: fits comfortably
-// below bigs.cpp's 1022-bit widen baseline and literal stack buffers).
+// below bigs.cc's 1022-bit widen baseline and literal stack buffers).
 inline constexpr size_t maxLimbs = 8;
 
 // Number of value families drawn by bigmodel::draw.

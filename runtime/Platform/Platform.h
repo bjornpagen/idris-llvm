@@ -7,9 +7,9 @@
 // the host decides and only it knows how to (where its address space is
 // free, its limits, what its signal delivery takes, what its stat calls its
 // times); and the startup of the processor's features has its own file, one
-// per processor (Platform/X86_64/Cpu.cpp), or one per operating system
+// per processor (Platform/X86_64/Cpu.cc), or one per operating system
 // where compiler-rt starts them by an entry of each one's own
-// (Platform/Aarch64/Darwin.cpp, Platform/Aarch64/Linux.cpp). The host's
+// (Platform/Aarch64/Darwin.cc, Platform/Aarch64/Linux.cc). The host's
 // facts are read once, at start, and kept by whoever asked.
 //
 // What runs before the processor test (the page-size check, the test, and
@@ -53,7 +53,7 @@ struct Outcome {
   Failure failure;
 };
 
-// Clocks (Posix/Clocks.cpp).
+// Clocks (Posix/Clocks.cc).
 
 // A clock's reading: the seconds, and the nanoseconds past them.
 struct Instant {
@@ -71,7 +71,7 @@ Outcome<Instant> readClock(idr::clocks::ClockKind clock) noexcept;
 // before anything shows that the processor has more.
 uint64_t cpuFeatures() noexcept;
 
-// Directories (Posix/Directories.cpp).
+// Directories (Posix/Directories.cc).
 
 // An open directory: the C library's stream of its entries.
 using Directory = DIR;
@@ -95,7 +95,7 @@ Failure createDirectory(const char *path) noexcept;
 
 Failure removeDirectory(const char *path) noexcept;
 
-// Faults (Posix/Faults.cpp).
+// Faults (Posix/Faults.cc).
 
 // From now on a fault on memory calls onFault with the faulting address, on
 // the thread's signal stack; when onFault returns, the fault gets the action
@@ -104,7 +104,7 @@ Failure removeDirectory(const char *path) noexcept;
 // replace onFault.
 void catchFaults(void (*onFault)(uintptr_t address)) noexcept;
 
-// Files (Posix/Files.cpp).
+// Files (Posix/Files.cc).
 
 // The descriptor a process is started with for each standard stream, as
 // POSIX numbers them.
@@ -180,7 +180,7 @@ IDRIS_RT_BASELINE Failure writeAll(int fd, const char *p, size_t n) noexcept;
 // input.
 Outcome<size_t> readSome(int fd, char *p, size_t n) noexcept;
 
-// Memory (Posix/Memory.cpp, and the operating system's unit).
+// Memory (Posix/Memory.cc, and the operating system's unit).
 
 // The size of a page, which a guard and a region are multiples of: the
 // target entry's (IDRIS_RT_PAGE_SIZE, CMakeLists.txt), a constant, so that
@@ -250,12 +250,12 @@ size_t commitLimit() noexcept;
 // ends it, as a Linux host's cgroup files under `root` state it: the lowest
 // limit on the way from the process's group to its hierarchy's mount, with
 // the swap that group may use, less what the group holds already; SIZE_MAX
-// where none holds. It reads files alone (Posix/Cgroups.cpp), so it is the
+// where none holds. It reads files alone (Posix/Cgroups.cc), so it is the
 // same reader on every target.
 size_t cgroupLimit(const char *root) noexcept;
 
 // The bytes the process may map in all, its address-space limit (`ulimit
-// -v`, Posix/Memory.cpp), which counts every mapping; SIZE_MAX where none
+// -v`, Posix/Memory.cc), which counts every mapping; SIZE_MAX where none
 // holds.
 size_t addressSpaceLimit() noexcept;
 
@@ -268,7 +268,7 @@ size_t signalStackMinimum() noexcept;
 // given, its own descriptor and thread-local storage.
 size_t threadStackMinimum() noexcept;
 
-// The process (Posix/Process.cpp).
+// The process (Posix/Process.cc).
 
 // strerror's text of an error number, valid until the next call.
 const char *errorText(int code) noexcept;
@@ -311,13 +311,13 @@ void ignoreBrokenPipes() noexcept;
 // for an internal error, SIGPIPE for a reader gone. Async-signal-safe.
 [[noreturn]] void raiseSignal(idr::endings::EndingSignal signal) noexcept;
 
-// Processors (Posix/Processors.cpp).
+// Processors (Posix/Processors.cc).
 
 // The number of processors online, from the system, at the moment it is
 // asked. -1 when the system does not say.
 int64_t nprocessors() noexcept;
 
-// Stacks (Posix/Stacks.cpp).
+// Stacks (Posix/Stacks.cc).
 
 // Runs fn(arg) on a new thread whose stack is the `size` bytes at `stack`,
 // and returns once it has; false when no thread could start, and fn did
@@ -351,7 +351,7 @@ Guard *keptGuard() noexcept;
 // made the thread, as the operating system's unit reads it.
 Guard libraryGuard() noexcept;
 
-// The terminal (Posix/Terminal.cpp).
+// The terminal (Posix/Terminal.cc).
 
 // Standard input without echo and without line editing, so a read sees each
 // byte as it is typed; a failure when its mode cannot be read or set.

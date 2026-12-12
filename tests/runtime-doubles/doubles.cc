@@ -224,7 +224,7 @@ bool readDecimal(const char *t, size_t n, Decimal &d) {
 }
 
 // The text the runtime's layout writes for (sign, D, E): positional when E
-// is in [-3, 9], which is "from 1e-3 up to 1e10" (and Printing.cpp's
+// is in [-3, 9], which is "from 1e-3 up to 1e10" (and Printing.cc's
 // choice), with a digit after the point; else D's first digit, the rest
 // after a point when there is a rest, `e` and E. Returns its length; out
 // has room for 64. `top`, the last positional E, is 9 but for a mutant's.

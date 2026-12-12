@@ -6,7 +6,7 @@
 # (IDRIS_LLVM_PAGE_SIZE, which the build records in runtime/page-size) is
 # the system's, and otherwise names both, runs nothing and ends as a
 # program this machine cannot run (126), its stderr the ending's one line.
-# The check is the entry's own (runtime/Start/Entry.cpp), so that unit
+# The check is the entry's own (runtime/Start/Entry.cc), so that unit
 # alone is compiled here, as the build compiles it, once for the build's
 # page size and once each for pages 2 and 4 times smaller and larger, and
 # linked ahead of the build's runtime archive, whose own copy of it the
@@ -30,7 +30,7 @@ esac
 # build's runtime, into $work/NAME.
 program() {
   if ! runtime_c "$runtime" target_clang --driver-mode=g++ -std=c++26 -fno-exceptions \
-      -fno-rtti -O2 "-DIDRIS_RT_PAGE_SIZE=$2" -c "$root/runtime/Start/Entry.cpp" \
+      -fno-rtti -O2 "-DIDRIS_RT_PAGE_SIZE=$2" -c "$root/runtime/Start/Entry.cc" \
       -o "$work/$1-entry.o" > "$work/cc.log" 2>&1; then
     say "$1: the entry does not compile"
     show "$work/cc.log"

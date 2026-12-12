@@ -5,14 +5,14 @@
 # property draws and every input of its boxes: each operation is what GMP's
 # arithmetic states it is, on small operands and large ones, so whichever of
 # its entry's paths runs, the laws hold among the operations, and every
-# operation borrows its operands and returns one owned result (bigs.cpp).
+# operation borrows its operands and returns one owned result (bigs.cc).
 # Each run draws its cases from a fresh seed, which a failure names; each
 # check then runs again with its own planted fault, mostly a word
 # operation's mistake at the small range's edges, and must catch it. The
 # report beside the transcript says how the cases fell into classes.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 . "$root/tools/prop/prop.sh"
-build_program "$here/bigs.cpp" "$work/bigs" || exit 0
+build_program "$here/bigs.cc" "$work/bigs" || exit 0
 # Debt: 20000 cases a property ran in under a second on the coding machine
 # (the host's clang, arm64 macOS); the owner's build sets the number so
 # that the program ends well within step_limit on both targets.

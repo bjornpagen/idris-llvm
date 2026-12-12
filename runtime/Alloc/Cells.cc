@@ -426,7 +426,7 @@ struct SmallBin {
 };
 
 // External linkage so post-O3 inlined idris_rt_cell / idris_rt_free_cell_sized
-// in compiled objects resolve to the single BSS table in Cells.cpp.o.
+// in compiled objects resolve to the single BSS table in Cells.cc.o.
 SNMALLOC_REQUIRE_CONSTINIT SmallBin smallBins[smallBinCount]{};
 
 [[gnu::noinline]] void *allocBlockSlow(size_t size) noexcept { return snmalloc::alloc<Ends>(size); }

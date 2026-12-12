@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
 # The heap starts in one 4 GiB-aligned region (rt::alloc, runtime/Alloc/
-# Cells.cpp): every cell of a heap smaller than 4 GiB has the upper 32 bits
+# Cells.cc): every cell of a heap smaller than 4 GiB has the upper 32 bits
 # of every other, which a data memory-dependent prefetcher asks of a word
 # and its address before it follows the word; and the heap grows past the
 # region. region.c runs as a program on the build's checked runtime, its

@@ -852,7 +852,7 @@ bool ownership(const Operand &ca, const Operand &cb, const Operand &cAmount, pro
 
 // Compute the exact top-63-bit quotient bounds (qLo, qHi) for two multi-limb
 // magnitudes (U, V) with vn >= 2 and un in {vn, vn + 1}, mirroring the
-// interval in Arithmetic.cpp's tryTopQuotient so mutants can trigger strictly
+// interval in Arithmetic.cc's tryTopQuotient so mutants can trigger strictly
 // on inputs that hit each exact internal boundary.
 struct TopBounds {
   bool valid = false;

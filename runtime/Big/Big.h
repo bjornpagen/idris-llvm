@@ -23,7 +23,7 @@ namespace rt::big {
 
 // A big's word: a small value, tagged, in the small range
 // (IDRIS_RT_SMALL_MIN to IDRIS_RT_SMALL_MAX), or a large one's cell
-// (Words.cpp checks the layout this reads).
+// (Words.cc checks the layout this reads).
 //
 // The least magnitude that does not fit a small word, as a double. 2^62 is
 // exactly a double and IDRIS_RT_SMALL_MAX is not, so every double inside
@@ -33,7 +33,7 @@ static_assert(smallBound == -static_cast<double>(IDRIS_RT_SMALL_MIN));
 
 // A small value's tagged word, 2v + 1, for a v in the small range. Defined
 // inline here so every runtime/Big unit folds constants and emits the shift
-// and tag directly without a cross-unit call; idris_rt_small_word (Words.cpp)
+// and tag directly without a cross-unit call; idris_rt_small_word (Words.cc)
 // is the C ABI entry over this same definition.
 inline constexpr idris_rt_big smallWord(int64_t value) {
   return static_cast<idris_rt_big>((static_cast<uint64_t>(value) << 1) | 1);
@@ -85,7 +85,7 @@ inline void release(idris_rt_big a) {
   rt::rc::dropLeaf<rt::rc::BigWord>(reinterpret_cast<const void *>(a));
 }
 
-// Bigs as GMP reads and writes them (Operands.cpp).
+// Bigs as GMP reads and writes them (Operands.cc).
 
 // A read-only GMP view of any big, which copies nothing: a large one's limbs
 // in its cell, or a small one's value in one limb on the stack. Every large
@@ -165,7 +165,7 @@ private:
 
 // A machine integer as a big: its small word, inline, or a large one, which
 // only a value outside 63 bits needs, its limbs written straight into its
-// cell with no GMP temporary, signed or unsigned (Operands.cpp).
+// cell with no GMP temporary, signed or unsigned (Operands.cc).
 idris_rt_big largeOfInt64(int64_t v);
 inline idris_rt_big ofInt64(int64_t v) {
   if (fits(v)) [[likely]]
@@ -174,7 +174,7 @@ inline idris_rt_big ofInt64(int64_t v) {
 }
 
 // The ops of bigs whose small case is a word op are split in two, each op
-// a type of its own (Arithmetic.cpp, Bitwise.cpp): `small`, given small
+// a type of its own (Arithmetic.cc, Bitwise.cc): `small`, given small
 // words, writes the result and gives true when it is small too, and false
 // when it leaves the small range; `large` takes any bigs, small ones
 // included, and is out of line.
@@ -202,13 +202,13 @@ template <class Op, class... Words>
 }
 
 // The order of two large bigs, and one-limb integers past the small range,
-// out of line as a split op's large path is (Compare.cpp, Operands.cpp).
+// out of line as a split op's large path is (Compare.cc, Operands.cc).
 int32_t cmpLarge(idris_rt_big a, idris_rt_big b);
 idris_rt_big fromUnsignedLarge(uint64_t value);
 idris_rt_big fromNegativeLarge(uint64_t magnitude);
 
 // The negative of a magnitude below 2^64 as a big: its small word when it
-// fits, or a fresh one-limb cell (Operands.cpp).
+// fits, or a fresh one-limb cell (Operands.cc).
 inline idris_rt_big negativeOf(uint64_t magnitude) {
   constexpr uint64_t smallest = 0 - static_cast<uint64_t>(IDRIS_RT_SMALL_MIN);
   if (magnitude <= smallest) [[likely]]
@@ -240,7 +240,7 @@ inline void reach(size_t limbs) {
 }
 
 // The natural number the n bytes at p write in `base`, digits that
-// underscores may separate (Digits.cpp).
+// underscores may separate (Digits.cc).
 idris_rt_big bigOfDigits(const char *p, size_t n, rt::numerals::Base base);
 
 } // namespace rt::big

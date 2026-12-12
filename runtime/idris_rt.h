@@ -164,7 +164,7 @@ extern const idris_rt_built idris_rt_program_built;
  * test reads it from the flags the build writes beside the archive it
  * links): the record of what the lowering knows of the program, and the
  * start @main calls with it. Each runtime defines its own start alone
- * (Start/Entry.cpp, through these), so a unit compiled for one runtime
+ * (Start/Entry.cc, through these), so a unit compiled for one runtime
  * links with no other; both are the declarations above, which a pairing
  * that drifted from them does not compile against. A unit compiled for no
  * runtime, the compiler's, names neither. */

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// Counted word kinds and reference-counting entry table for Rc/Counting.cpp.
+// Counted word kinds and reference-counting entry table for Rc/Counting.cc.
 #ifndef IDRIS_RT_COUNTING_H
 #define IDRIS_RT_COUNTING_H
 

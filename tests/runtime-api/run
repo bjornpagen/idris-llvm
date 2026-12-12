@@ -17,8 +17,8 @@
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 . "$root/tools/prop/prop.sh"
 # Each program, of the checked runtime (checked.h), is linked with the
-# count of the cells it holds (tools/prop/held.cpp).
-build_program "$here/rc.c" "$work/rc" "$root/tools/prop/held.cpp" || exit 0
+# count of the cells it holds (tools/prop/held.cc).
+build_program "$here/rc.c" "$work/rc" "$root/tools/prop/held.cc" || exit 0
 
 # rc_mode [MODE]: rc in MODE; its exit status, then every line of its
 # stdout and stderr.
@@ -32,7 +32,7 @@ rc_mode
 rc_mode leak
 rc_mode crash
 
-build_program "$here/handles.c" "$work/handles" "$root/tools/prop/held.cpp" || exit 0
+build_program "$here/handles.c" "$work/handles" "$root/tools/prop/held.cc" || exit 0
 # handles writes to standard output and error through the runtime, in one
 # order, so both go to one file; its standard input is a file of its own.
 bounded "$work/handles" > "$work/handles.out" 2>&1

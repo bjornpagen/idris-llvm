@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-/* Where the runtime's allocator puts cells (rt::alloc, Alloc/Cells.cpp): a
+/* Where the runtime's allocator puts cells (rt::alloc, Alloc/Cells.cc): a
  * heap smaller than 4 GiB lies in one 4 GiB-aligned region, so every cell
  * has the upper 32 bits of every other, and a heap that outgrows the region
  * keeps growing. It runs as a program does, on idris_rt_start, so the

@@ -96,7 +96,7 @@ code is the way it is; they cite no documents and no rule numbers.
 - **Proper tail calls, TRMC, and statically bounded native stacks.** Tail
   calls (`tailcc`/`musttail`) never grow the stack; TRMC self-calls become
   destination loops; non-tail cycles live on headerless, linkless contiguous
-  LIFO frame stacks (`runtime/Alloc/Frames.cpp`). Acyclic native stack depth
+  LIFO frame stacks (`runtime/Alloc/Frames.cc`). Acyclic native stack depth
   is computed at build time from LLVM `DiagnosticInfoStackSize`.
 - **Strict hosts & Unix exit table.** Programs commit nothing before use and
   start under `overcommit_memory=2` and `ulimit -v`. Exit codes: `0` returned,

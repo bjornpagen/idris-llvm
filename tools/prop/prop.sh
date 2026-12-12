@@ -22,7 +22,7 @@ build_program() {
       c_args=""
       for arg in "$@"; do
         case "$arg" in
-          *.cpp)
+          *.cc)
             held_obj="$work/$(basename "$arg").o"
             # shellcheck disable=SC2086
             "$cxx" $target_flags -std=c++26 -O2 -Wall -Wextra -Werror -Wold-style-cast -UNDEBUG \
@@ -60,7 +60,7 @@ build_program() {
         -isystem "$root/.toolchain/llvm-project/compiler-rt/include" \
         -isystem "$root/.toolchain/sysroot/usr/include" \
         $extra_flags \
-        -o "$out" "$src" "$root/tools/prop/held.cpp" "$@" \
+        -o "$out" "$src" "$root/tools/prop/held.cc" "$@" \
         "$rt_archive" "$root/.toolchain/sysroot/usr/lib/libgmp.a" \
         || {
           say "FAIL: could not compile $src"

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// The thread's frame stack (runtime/Alloc/Frames.cpp) against a model of
+// The thread's frame stack (runtime/Alloc/Frames.cc) against a model of
 // what the runtime says it means: a stack of frames, each the bytes its
 // push took, contiguous within a chunk, read below where the top frame ends
 // (idris_rt_frame_top) and given back by its size (idris_rt_frame_pop).

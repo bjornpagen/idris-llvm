@@ -7,11 +7,11 @@
 # with its patches, compiled for both arm64 targets: its pause is
 # llvm.aarch64.hint, and no asm is left.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-printf '#include <snmalloc/aal/aal.h>\nvoid spin() { snmalloc::Aal::pause(); }\n' > "$work/spin.cpp"
+printf '#include <snmalloc/aal/aal.h>\nvoid spin() { snmalloc::Aal::pause(); }\n' > "$work/spin.cc"
 for target in arm64-apple-macosx14.0 aarch64-linux-gnu; do
   if ! bounded "$llvm_bin/clang++" --target="$target" -std=c++20 -O2 -fno-exceptions -fno-rtti \
        -DSNMALLOC_USE_SELF_VENDORED_STL -I "$snmalloc_source/src" -emit-llvm -S \
-       -o "$work/spin.ll" "$work/spin.cpp" 2> "$work/err"; then
+       -o "$work/spin.ll" "$work/spin.cc" 2> "$work/err"; then
     say "$target: does not compile"
     show "$work/err"
   elif grep -q 'asm sideeffect' "$work/spin.ll"; then

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-/* A call's frame bound, as the checked runtime holds it (Alloc/Peaks.cpp):
+/* A call's frame bound, as the checked runtime holds it (Alloc/Peaks.cc):
  * the compiled program says where an activation begins, with the bound the
  * compiler computed for its function, each change of what it holds that it
  * no longer needs, and where it ends; a cell made while a call holds more

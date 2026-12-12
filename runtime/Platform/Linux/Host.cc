@@ -3,7 +3,7 @@
 // What a Linux host decides, which only Linux says how to read: a fixed
 // reservation that never lands on a mapping, where the address space is
 // free, how much memory the process's cgroup lets it reach before the
-// kernel's killer ends it (its own files, read by Posix/Cgroups.cpp), and
+// kernel's killer ends it (its own files, read by Posix/Cgroups.cc), and
 // what the kernel's signal frame takes, each read once, at start; and where
 // the C library put a thread's guard.
 #include "Platform/Platform.h"

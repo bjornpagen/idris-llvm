@@ -3,7 +3,7 @@
 // Base's files (System.File): opening a file, which reads base's mode text
 // once into what it is opened for; what base asks of any stream; and the
 // files at a path. An open file is a slot of the handle table holding its
-// channel (Channels.cpp); the standard streams are the table's first
+// channel (Channels.cc); the standard streams are the table's first
 // slots, and stay open.
 #include "Io/Io.h"
 #include "Platform/Platform.h"

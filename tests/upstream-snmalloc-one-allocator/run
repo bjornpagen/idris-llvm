@@ -5,7 +5,7 @@
 # configuration flags have SingleAllocator, under which an allocator reads
 # no message queue and frees every owned object locally, with no remote
 # path; a program's runtime, whose heap is one allocator, sets it
-# (runtime/Alloc/Cells.cpp, which fails to compile without it). At the pin
+# (runtime/Alloc/Cells.cc, which fails to compile without it). At the pin
 # no flag says so.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 commonconfig=$snmalloc_source/src/snmalloc/backend_helpers/commonconfig.h
