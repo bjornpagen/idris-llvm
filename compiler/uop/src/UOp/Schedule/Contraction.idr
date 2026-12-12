@@ -10,27 +10,12 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.Typed
 import UOp.Types
 
 %default total
-
-||| Array entry points are closed over their arguments. Separate this
-||| boundary from verification of whole programs with linked calls.
-export
-data VerifiedKernel : Type where
-  MkVerifiedKernel : FnGraph -> VerifiedKernel
-
-export
-(.graph) : VerifiedKernel -> FnGraph
-(.graph) (MkVerifiedKernel fg) = fg
-
-export
-verifyKernel : FnGraph -> Either String VerifiedKernel
-verifyKernel fg = case verifyFn PhPostArrays emptyTypeEnv [] fg of
-  Left err => Left (show err)
-  Right _ => Right (MkVerifiedKernel fg)
 
 ||| A dynamic bound is the signed i64 supplied at this argument slot.
 ||| The caller must establish its range before using it to size storage.
@@ -83,6 +68,37 @@ record ArrayKernel where
 
 i64 : Ty
 i64 = TInt W64 Signed
+
+-- Nonnegative strides put the last element at the far corner. An empty
+-- domain reads no prefix of the backing, even with a nonzero offset.
+export
+storageSpan : (rows, cols, pitch, step, offset : Nat) -> Nat
+storageSpan (S i) (S j) pitch step offset = S (offset + i * pitch + j * step)
+storageSpan _ _ _ _ _ = 0
+
+||| Static byte spans must fit signed i64 addressing. The caller proves
+||| allocation lengths and resolves any dynamic extents or pitches.
+checkSpan : String -> Ty -> AffineBound -> AffineBound -> AffineBound -> Nat -> Nat -> Either String ()
+checkSpan name ty (BoundNat m) (BoundNat n) (BoundNat pitch) step offset =
+  if storageSpan m n pitch step offset * tyElemBytes ty <= 0x7FFFFFFFFFFFFFFF
+    then Right ()
+    else Left (name ++ " byte span exceeds signed i64 addressing")
+checkSpan _ _ _ _ _ _ _ = Right ()
+
+checkStorage : ArrayKernel -> Either String ()
+checkStorage op =
+  let read = \v => checkSpan "input" TF32 op.rows v.cols (BoundNat v.rowStride) v.colStride v.offset
+      write = \n => checkSpan "output" TF32 op.rows n n 1 0
+  in case op.action of
+    ScaleMap v _ _ => read v *> write v.cols
+    SumRows source _ _ _ => do
+      case source of
+        ReadRows v => read v
+        -- Adjacent offsets delimit each row. Only the binding can prove
+        -- the data-dependent entry counts and sample indices.
+        SegmentedRows {} => checkSpan "segment offsets" i64 op.rows (BoundNat 2) (BoundNat 1) 1 0
+      -- Each destination gets one value per row, including the empty sum.
+      write (BoundNat 1)
 
 node : FnGraph -> UOpId -> Either ContractionReject UOpNode
 node fg u = maybe (Left (RejectMissingOperand ("v" ++ show u))) Right (lookupNode u fg.nodes)
@@ -262,10 +278,8 @@ rowOutputs _ _ _ _ = Left (RejectUnsupportedEpilogue "unaccounted row statements
 ||| A verified function anchors heap reads and effects in statement spines.
 ||| Consume the entire three-region spine, including all return values.
 ||| Any extra use or effect keeps the ordinary graph lowering.
-export
-parseArrayKernel : VerifiedKernel -> Either ContractionReject ArrayKernel
-parseArrayKernel (MkVerifiedKernel fg) = do
-  let [_, _, _] = fg.regions | _ => Left RejectNoContractionNest
+extractArray : FnGraph -> Either ContractionReject ArrayKernel
+extractArray fg = do
   root <- region fg fg.root
   let [outer] = root.stmts | _ => Left RejectNoContractionNest
   row <- node fg outer >>= counted fg root
@@ -318,3 +332,79 @@ parseArrayKernel (MkVerifiedKernel fg) = do
       InstAlu _ => False
       InstCast _ => False
       _ => not (elem n.nodeId ids)
+
+||| Extents and leading dimensions come from the exact index expressions.
+||| A scheduling estimate cannot name a scalar argument or an empty axis.
+public export
+record DenseBounds where
+  constructor MkDenseBounds
+  rows, cols, inner, lhsPitch, rhsPitch, outPitch : AffineBound
+
+directBounds : FnGraph -> VerifiedContraction -> Either ContractionReject DenseBounds
+directBounds fg vc = do
+  let FormDenseSingle = vc.form
+        | _ => Left (RejectUnsupportedEpilogue ("expected one dense product, got " ++ show vc.form))
+  let Nothing = vc.desc.rowOffSlot
+        | Just slot => Left (RejectUnsupportedEpilogue ("row offset in argument " ++ show slot))
+  let RhsStrided _ _ = vc.rhsStorage
+        | RhsBlockedN _ => Left (RejectUnsupportedEpilogue "blocked RHS requires tiled addressing")
+  let bound = affineBound fg
+  [| MkDenseBounds (bound vc.mExtent) (bound vc.nExtent) (bound vc.kExtent)
+                   (bound vc.lhsStride) (bound vc.rhsStride) (bound vc.outStride) |]
+
+-- Every output row stores even when K is zero. Inputs are live only
+-- when both free axes run. A dynamic free axis can still make them empty.
+checkProduct : VerifiedContraction -> DenseBounds -> Either String ()
+checkProduct vc b = do
+  let d = vc.desc
+  checkSpan "output" d.outTy b.rows b.cols b.outPitch 1 0
+  case (b.rows, b.cols) of
+    (BoundNat (S _), BoundNat (S _)) => do
+      let (r, c) = case vc.rhsStorage of
+            RhsStrided True _ => (b.cols, b.inner)
+            _ => (b.inner, b.cols)
+      checkSpan "lhs" (reprElemTy d.lhs.repr) b.rows b.inner b.lhsPitch 1 0
+      checkSpan "rhs" (reprElemTy d.rhs.repr) r c b.rhsPitch 1 0
+    _ => Right ()
+
+-- The region trees are disjoint. A rejected match retains its diagnostic
+-- for specialized consumers while the graph remains available to others.
+public export
+data KernelForm
+  = ArrayForm ArrayKernel
+  | ProductForm VerifiedContraction Bits32 (Either ContractionReject DenseBounds)
+  | OtherForm ContractionReject
+
+classify : FnGraph -> Either String KernelForm
+classify fg = case fg.regions of
+  [_, _, _] => do
+    let Right op = extractArray fg | Left err => Right (OtherForm err)
+    checkStorage op
+    Right (ArrayForm op)
+  _ :: _ :: _ :: _ :: _ => do
+    let Right (vc, seed) = parseSeededContraction fg | Left err => Right (OtherForm err)
+    let bounds = directBounds fg vc
+    traverse_ (checkProduct vc) bounds
+    Right (ProductForm vc seed bounds)
+  _ => Right (OtherForm RejectNoContractionNest)
+
+||| Entry points are closed over their arguments. Keep the verified graph
+||| and its one structural classification together for every target.
+export
+data VerifiedKernel : Type where
+  MkVerifiedKernel : FnGraph -> KernelForm -> VerifiedKernel
+
+export
+(.graph) : VerifiedKernel -> FnGraph
+(.graph) (MkVerifiedKernel fg _) = fg
+
+export
+kernelForm : VerifiedKernel -> KernelForm
+kernelForm (MkVerifiedKernel _ form) = form
+
+||| Reject unaddressable storage before choosing a backend.
+export
+verifyKernel : FnGraph -> Either String VerifiedKernel
+verifyKernel fg = do
+  let Right _ = verifyFn PhPostArrays emptyTypeEnv [] fg | Left err => Left (show err)
+  MkVerifiedKernel fg <$> classify fg

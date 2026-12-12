@@ -48,8 +48,7 @@ abiParams i (role :: rest) =
       pointer = \name => "  " ++ name ++ " = load ptr, ptr " ++ x ++ ".slot, align 1"
       loadSlot = case role of
         SharedExtent => [pointer (x ++ ".ref"), "  " ++ x ++ " = load i64, ptr " ++ x ++ ".ref, align 1"]
-        SharedInput _ => [pointer x]
-        ExclusiveRows _ => [pointer x]
+        _ => [pointer x]
   in slot :: (loadSlot ++ abiParams (S i) rest)
 
 -- Each block starts at the first unprocessed index. Checking remaining

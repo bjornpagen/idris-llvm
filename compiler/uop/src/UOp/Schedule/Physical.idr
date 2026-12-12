@@ -21,15 +21,15 @@ import UOp.Types
 ||| Argument slots are shared across the whole scope. Only the row slices
 ||| of output buffers are exclusive to an invocation.
 public export
-data CpuBinding = SharedInput Ty | SharedExtent | ExclusiveRows Ty
+data CpuBinding = SharedInput | SharedExtent | ExclusiveRows
 
 bindings : Nat -> List (Ty, OwnershipMode) -> Either String (List CpuBinding)
 bindings _ [] = Right []
 bindings i (p :: ps) = do
   role <- case p of
-    (TLArray 1 ty, Borrow) => Right (SharedInput ty)
-    (TArray 1 ty, Borrow) => Right (SharedInput ty)
-    (TLArray 1 ty, Unique) => Right (ExclusiveRows ty)
+    (TLArray 1 _, Borrow) => Right SharedInput
+    (TArray 1 _, Borrow) => Right SharedInput
+    (TLArray 1 _, Unique) => Right ExclusiveRows
     (TInt W64 Signed, Borrow) => Right SharedExtent
     _ => Left ("CPU kernel expects a flat view or signed i64 bound at %arg" ++ show i)
   pure (role :: !(bindings (S i) ps))
@@ -95,44 +95,19 @@ record CpuKernel (0 hw : HwProfile) where
 -- No non-aliasing promise is needed between the borrowed arguments.
 checkViews : List CpuBinding -> ContractionDesc -> Either String ()
 checkViews slots d = do
-  let Just (ExclusiveRows _) = nthList d.outBufSlot slots
+  let Just ExclusiveRows = nthList d.outBufSlot slots
         | _ => Left "CPU output requires a unique buffer disjoint from borrowed inputs"
   let mode = \op => nthList op.bufSlot slots
   case (mode d.lhs, mode d.rhs) of
-    (Just (SharedInput _), Just (SharedInput _)) => Right ()
+    (Just SharedInput, Just SharedInput) => Right ()
     _ => Left "CPU input views require borrowed storage"
-
--- LLVM addresses these views with signed i64 byte offsets. Compute the
--- required storage as an unbounded Nat before any index is narrowed. The
--- caller checks the actual allocation and supplies any dynamic dimensions.
-checkSpan : String -> Ty -> AffineBound -> AffineBound -> AffineBound -> Nat -> Nat -> Either String ()
-checkSpan name ty (BoundNat (S i)) (BoundNat (S j)) (BoundNat pitch) step offset =
-  let bytes = (1 + offset + i * pitch + j * step) * tyElemBytes ty in
-  if bytes <= 0x7FFFFFFFFFFFFFFF then Right ()
-  else Left ("CPU " ++ name ++ " byte span exceeds signed i64 addressing")
-checkSpan _ _ _ _ _ _ _ = Right ()
 
 arrayPartition : ArrayKernel -> Either String RowPartition
 arrayPartition op =
-  let read = \v => checkSpan "input" TF32 op.rows v.cols (BoundNat v.rowStride) v.colStride v.offset
-      write = \n => checkSpan "output" TF32 op.rows n n 1 0 *> rowPartition op.rows n n
-  in case op.action of
-    ScaleMap v _ _ => read v *> write v.cols
-    SumRows src _ _ _ => do
-      case src of
-        ReadRows v => read v
-        -- Row i reads offsets[i] and offsets[i+1]. The entry and sample
-        -- ranges come from the caller's validated offsets and indices.
-        SegmentedRows {} =>
-          checkSpan "segment offsets" (TInt W64 Signed) op.rows (BoundNat 2) (BoundNat 1) 1 0
-
-      -- Every result includes the seed, even if the source has no entries.
-      write (BoundNat 1)
-
-resolve : FnGraph -> UOpId -> Either String AffineBound
-resolve fg id = case affineBound fg id of
-  Left err => Left (show err)
-  Right bound => Right bound
+  let width = case op.action of
+        ScaleMap v _ _ => v.cols
+        SumRows {} => BoundNat 1
+  in rowPartition op.rows width width
 
 -- The graph parser proves identical input types and conversions on both
 -- operands, including the type of the product fed to the reduction.
@@ -153,39 +128,8 @@ conversions vc = do
     _ => Left "CPU register tiles require an F32 result or a final narrowing to F16 or BF16"
   Right (src, dst)
 
-planDot : (hw : HwProfile) -> FnGraph -> List CpuBinding -> VerifiedContraction -> Bits32 -> Either String (CpuKernel hw)
-planDot hw fg slots vc seed = do
-  let d = vc.desc
-  let FormDenseSingle = vc.form
-        | _ => Left "CPU register tiles require a single ordered product with no epilogue"
-  let RhsStrided transposed stride = vc.rhsStorage
-        | _ => Left "CPU register tiles require a strided or transposed RHS"
-  let Nothing = d.rowOffSlot
-        | _ => Left "CPU row partitions take subviews with a common origin"
-  (src, dst) <- conversions vc
-  checkViews slots d
-  m <- resolve fg vc.mExtent
-  n <- resolve fg vc.nExtent
-  k <- resolve fg vc.kExtent
-  a <- resolve fg vc.lhsStride
-  b <- resolve fg stride
-  c <- resolve fg vc.outStride
-  part <- rowPartition m n c
-  checkSpan "output" d.outTy m n c 1 0
-  -- A zero free axis suppresses both inputs. A zero K only suppresses
-  -- the reads, so the output span above still covers every seed store.
-  case (m, n) of
-    (BoundNat (S _), BoundNat (S _)) => do
-      checkSpan "lhs" (reprElemTy d.lhs.repr) m k a 1 0
-      let (rows, cols) = if transposed then (n, k) else (k, n)
-      checkSpan "rhs" (reprElemTy d.rhs.repr) rows cols b 1 0
-    _ => Right ()
-  let Right win = selectVerifiedContractionSchedule hw d
-        | Left err => Left (show err)
-  Right (ScopedRows slots part (OrderedDot (MkCpuDot d win src dst seed k a b)))
-
-||| An affine read and a dense contraction have different region trees.
-||| Each parser checks the entire tree, including the exact statement spines.
+||| The verified graph already determines its operation and static spans.
+||| CPU planning checks buffer ownership and exclusive row partitions.
 public export
 planCpuKernel : (hw : HwProfile) -> VerifiedKernel -> Either String (CpuKernel hw)
 planCpuKernel hw kernel = do
@@ -194,11 +138,18 @@ planCpuKernel hw kernel = do
     then Left "CPU kernel generation requires an LLVM CPU profile"
     else Right ()
   slots <- bindings 0 fg.params
-  case fg.regions of
-    [_, _, _] => do
-      let Right op = parseArrayKernel kernel | Left err => Left (show err)
+  case kernelForm kernel of
+    ArrayForm op => do
       part <- arrayPartition op
       Right (ScopedRows slots part (OrderedArray op.action))
-    _ => do
-      let Right (vc, seed) = parseSeededContraction fg | Left err => Left (show err)
-      planDot hw fg slots vc seed
+    ProductForm vc seed (Right shape) => do
+      let d = vc.desc
+      (src, dst) <- conversions vc
+      checkViews slots d
+      part <- rowPartition shape.rows shape.cols shape.outPitch
+      let Right win = selectVerifiedContractionSchedule hw d
+            | Left err => Left (show err)
+      let op = MkCpuDot d win src dst seed shape.inner shape.lhsPitch shape.rhsPitch
+      Right (ScopedRows slots part (OrderedDot op))
+    ProductForm _ _ (Left err) => Left (show err)
+    OtherForm err => Left (show err)

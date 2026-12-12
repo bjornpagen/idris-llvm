@@ -194,12 +194,20 @@ shloReduceInitLit ShloRedMin TpuF16      = "0x7C00"
 shloReduceInitLit ShloRedMin TpuF8E5M2   = "0x7C"
 shloReduceInitLit ShloRedMin TpuF8E4M3FN = "4.480000e+02"
 
+-- A strict row fold needs one column at a time. A zero column stride
+-- permits sharing the same gathered vector across every iteration.
+public export
+data ShloColumns
+  = SliceColumns String
+  | RepeatColumn String
+  | GatherColumns String ShloTensorTy String String
+
 public export
 data ShloInst : Type where
   ShloConst             : (res : String) -> (ty : ShloTensorTy) -> (lit : String) -> ShloInst
   ShloIota              : (res : String) -> (ty : ShloTensorTy) -> (axis : Nat) -> ShloInst
   ShloBitcast           : (res, src : String) -> (srcTy, dstTy : ShloTensorTy) -> ShloInst
-  ShloFoldColumns       : (res, src, seed : String) -> (rows, cols : Nat) -> ShloInst
+  ShloFoldColumns       : (res : String) -> ShloColumns -> (seed : String) -> (rows, cols : Nat) -> ShloInst
   ShloDotGeneral        : (res : String) -> (lhs : String) -> (lhsTy : ShloTensorTy) ->
                           (rhs : String) -> (rhsTy : ShloTensorTy) -> (outTy : ShloTensorTy) ->
                           (lhsContract : List Nat) -> (rhsContract : List Nat) ->
@@ -328,6 +336,41 @@ formatResultSig []  = "()"
 formatResultSig [t] = formatShloTy t
 formatResultSig ts  = "(" ++ joinWith ", " (map formatShloTy ts) ++ ")"
 
+gatherLine : String -> String -> ShloTensorTy -> String -> ShloTensorTy -> ShloTensorTy -> ShloGatherDims -> String
+gatherLine res opnd opndTy idx idxTy outTy d =
+  res ++ " = \"stablehlo.gather\"(" ++ opnd ++ ", " ++ idx ++ ") {"
+    ++ "dimension_numbers = #stablehlo.gather<"
+    ++ "offset_dims = " ++ formatNatList d.offsetDims
+    ++ ", collapsed_slice_dims = " ++ formatNatList d.collapsedSliceDims
+    ++ ", start_index_map = " ++ formatNatList d.startIndexMap
+    ++ ", index_vector_dim = " ++ show d.indexVectorDim ++ ">"
+    ++ ", indices_are_sorted = " ++ (if d.indicesAreSorted then "true" else "false")
+    ++ ", slice_sizes = " ++ formatI64Array d.sliceSizes
+    ++ "} : (" ++ formatShloTy opndTy ++ ", " ++ formatShloTy idxTy ++ ") -> " ++ formatShloTy outTy
+
+columnGather : ShloGatherDims
+columnGather = MkShloGatherDims [] [0] [0] 1 [1] False
+
+foldRead : ShloColumns -> Nat -> Nat -> String -> (String, List String)
+foldRead (RepeatColumn values) _ _ _ = (values, [])
+foldRead (SliceColumns src) rows cols zero =
+  let col = formatShloTy (MkShloTensorTy [rows, 1] TpuF32)
+      matrix = formatShloTy (MkShloTensorTy [rows, cols] TpuF32)
+      acc = formatShloTy (MkShloTensorTy [rows] TpuF32)
+  in ("%values",
+       [ "%slice = \"stablehlo.dynamic_slice\"(" ++ src ++ ", " ++ zero ++ ", %column)"
+         ++ " {slice_sizes = " ++ formatI64Array [rows, 1] ++ "} : (" ++ matrix
+         ++ ", tensor<i64>, tensor<i64>) -> " ++ col
+       , "%values = stablehlo.reshape %slice : (" ++ col ++ ") -> " ++ acc ])
+foldRead (GatherColumns src ty offsets stride) rows _ _ =
+  let ix = MkShloTensorTy [rows] TpuS64
+      vec = formatShloTy ix
+  in ("%values",
+       [ "%delta = stablehlo.multiply %column, " ++ stride ++ " : tensor<i64>"
+       , "%shift = stablehlo.broadcast_in_dim %delta, dims = [] : (tensor<i64>) -> " ++ vec
+       , "%indices = stablehlo.add " ++ offsets ++ ", %shift : " ++ vec
+       , gatherLine "%values" src ty "%indices" ix (MkShloTensorTy [rows] TpuF32) columnGather ])
+
 emitShloInst : Nat -> ShloInst -> MlirBuilder -> MlirBuilder
 emitShloInst ind (ShloConst res ty lit) b =
   emitMlirLine ind (res ++ " = stablehlo.constant dense<" ++ lit ++ "> : " ++ formatShloTy ty) b
@@ -340,15 +383,14 @@ emitShloInst ind (ShloBitcast res src srcTy dstTy) b =
 emitShloInst ind (ShloFoldColumns res src seed rows cols) b =
   let scalar = "tensor<i64>"
       acc = formatShloTy (MkShloTensorTy [rows] TpuF32)
-      col = formatShloTy (MkShloTensorTy [rows, 1] TpuF32)
-      matrix = formatShloTy (MkShloTensorTy [rows, cols] TpuF32)
       pair = scalar ++ ", " ++ acc
       args = "^bb0(%column: " ++ scalar ++ ", %carry: " ++ acc ++ "):"
       zero = res ++ "_zero"
       one = res ++ "_step"
       limit = res ++ "_limit"
+      (values, read) = foldRead src rows cols zero
   in emitMlirLines ind
-       [ zero ++ " = stablehlo.constant dense<0> : " ++ scalar
+       ([ zero ++ " = stablehlo.constant dense<0> : " ++ scalar
        , one ++ " = stablehlo.constant dense<1> : " ++ scalar
        , limit ++ " = stablehlo.constant dense<" ++ show cols ++ "> : " ++ scalar
        , res ++ "_end, " ++ res ++ " = \"stablehlo.while\"(" ++ zero ++ ", " ++ seed ++ ") ({"
@@ -357,15 +399,11 @@ emitShloInst ind (ShloFoldColumns res src seed rows cols) b =
          ++ ") {comparison_direction = #stablehlo<comparison_direction LT>} : (tensor<i64>, tensor<i64>) -> tensor<i1>"
        , "    stablehlo.return %more : tensor<i1>"
        , "}, {"
-       , "  " ++ args
-       , "    %slice = \"stablehlo.dynamic_slice\"(" ++ src ++ ", " ++ zero ++ ", %column)"
-         ++ " {slice_sizes = " ++ formatI64Array [rows, 1] ++ "} : (" ++ matrix
-         ++ ", tensor<i64>, tensor<i64>) -> " ++ col
-       , "    %values = stablehlo.reshape %slice : (" ++ col ++ ") -> " ++ acc
-       , "    %total = stablehlo.add %carry, %values : " ++ acc
+       , "  " ++ args ] ++ map ("    " ++) read ++
+       [ "    %total = stablehlo.add %carry, " ++ values ++ " : " ++ acc
        , "    %next = stablehlo.add %column, " ++ one ++ " : " ++ scalar
        , "    stablehlo.return %next, %total : " ++ pair
-       , "}) : (" ++ pair ++ ") -> (" ++ pair ++ ")" ] b
+       , "}) : (" ++ pair ++ ") -> (" ++ pair ++ ")" ]) b
 emitShloInst ind (ShloDotGeneral res lhs lhsTy rhs rhsTy outTy lCon rCon lBatch rBatch prec) b =
   let line = res ++ " = \"stablehlo.dot_general\"(" ++ lhs ++ ", " ++ rhs ++ ") {"
           ++ "dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = " ++ formatNatList lBatch
@@ -396,15 +434,7 @@ emitShloInst ind (ShloSlice res src srcTy dstTy starts limits strides) b =
                     ++ ", strides = " ++ formatI64Array strides
                     ++ "} : (" ++ formatShloTy srcTy ++ ") -> " ++ formatShloTy dstTy) b
 emitShloInst ind (ShloGather res opnd opndTy idx idxTy outTy d) b =
-  emitMlirLine ind (res ++ " = \"stablehlo.gather\"(" ++ opnd ++ ", " ++ idx ++ ") {"
-                    ++ "dimension_numbers = #stablehlo.gather<"
-                    ++ "offset_dims = " ++ formatNatList d.offsetDims
-                    ++ ", collapsed_slice_dims = " ++ formatNatList d.collapsedSliceDims
-                    ++ ", start_index_map = " ++ formatNatList d.startIndexMap
-                    ++ ", index_vector_dim = " ++ show d.indexVectorDim ++ ">"
-                    ++ ", indices_are_sorted = " ++ (if d.indicesAreSorted then "true" else "false")
-                    ++ ", slice_sizes = " ++ formatI64Array d.sliceSizes
-                    ++ "} : (" ++ formatShloTy opndTy ++ ", " ++ formatShloTy idxTy ++ ") -> " ++ formatShloTy outTy) b
+  emitMlirLine ind (gatherLine res opnd opndTy idx idxTy outTy d) b
 emitShloInst ind (ShloReduce res kind src srcTy initVal initTy dims outTy) b =
   let scalarTy = formatShloTy initTy
   in emitMlirLines ind
@@ -757,16 +787,6 @@ bindingParam b = (b.argName, MkShloTensorTy b.physicalShape b.physicalDType)
 oneOutput : String -> ShloTensorTy -> List1 TpuArgBinding
 oneOutput name ty = mkArgBinding 0 name CallerOutput ty Nothing ::: []
 
-eqStaticOrId : SM.SortedMap UOpId UOpNode -> UOpId -> UOpId -> Bool
-eqStaticOrId nm a b =
-  a == b || (staticVal a == staticVal b && isJust (staticVal a))
-  where
-    staticVal : UOpId -> Maybe Integer
-    staticVal u = case SM.lookup u nm of
-      Just (MkUOpNode _ _ _ _ [] (InstConst (CBits w Signed raw)))   => Just (interpBits w Signed raw)
-      Just (MkUOpNode _ _ _ _ [] (InstConst (CBits w Unsigned raw))) => Just (interpBits w Unsigned raw)
-      _ => Nothing
-
 -- Emit rounded bits directly to preserve signed zero and avoid another
 -- decimal rounding of the source literal.
 f32Splat : String -> ShloTensorTy -> Bits32 -> List ShloInst
@@ -788,16 +808,11 @@ dotInput name arg ty =
          in (name, wide, [ShloConvert name arg ty wide])
     else (arg, ty, [])
 
-lowerDenseDot : FnGraph -> SM.SortedMap UOpId UOpNode -> Either TpuEmitErr KernelCore
-lowerDenseDot fg nm = do
-  (vc, seed) <- case parseSeededContraction fg of
-    Right checked => Right checked
-    Left (RejectUnsupportedEpilogue why) => refuse fg.fnName RuleUnsupportedEpilogue why
-      "supply a single product reduction with a known seed"
-    Left reason => refuse fg.fnName RuleMalformedIr (show reason)
-      "supply direct dense operands or lower explicit gathers and unpacking before the product"
+lowerDenseDot : FnGraph -> VerifiedContraction -> Bits32 -> Either ContractionReject DenseBounds ->
+                Either TpuEmitErr KernelCore
+lowerDenseDot fg vc seed bounds = do
   let d = vc.desc
-  if vc.form /= FormDenseSingle || d.epilogue /= CEpiNone || isJust d.rowOffSlot
+  if vc.form /= FormDenseSingle || isJust d.rowOffSlot
     then refuse fg.fnName RuleUnsupportedEpilogue
            "contraction form (GateUp or row-offset shard) is outside single contiguous dot_general"
            "lower multi-op or sliced contractions via buildTpuSubgraphArtifact"
@@ -808,8 +823,8 @@ lowerDenseDot fg nm = do
       refuse fg.fnName RuleUnsupportedDType
         "explicit InputViaF16 operand rounding cannot be silently dropped by exact-input stablehlo.dot_general"
         "emit explicit f16 conversion ops via buildTpuSubgraphArtifact or use InputExact BF16/F32 inputs"
-  (rhsTrans, rhsLd) <- case vc.rhsStorage of
-    RhsStrided isTrans ld => Right (isTrans, ld)
+  rhsTrans <- case vc.rhsStorage of
+    RhsStrided isTrans _ => Right isTrans
     RhsBlockedN bn =>
       refuse fg.fnName RulePackedQuantizedInput
         ("tile-blocked RHS storage [N/" ++ show bn ++ ", K, " ++ show bn
@@ -819,35 +834,26 @@ lowerDenseDot fg nm = do
   -- operand order since any of the three slots can be the output.
   let modes = map (\sl => map snd (listNth sl fg.params))
                   [d.lhs.bufSlot, d.rhs.bufSlot, d.outBufSlot]
-  if length fg.params /= 3 || d.lhs.bufSlot == d.rhs.bufSlot
-     || modes /= [Just Borrow, Just Borrow, Just Unique]
+  if length fg.params /= 3 || modes /= [Just Borrow, Just Borrow, Just Unique]
     then refuse fg.fnName RuleMalformedIr
            "dense contraction requires two borrowed inputs and a unique output"
            "supply exactly the three distinct buffer slots used by the contraction"
     else pure ()
-  ReprDense inEl False <- pure d.lhs.repr
-    | _ => refuse fg.fnName RulePackedQuantizedInput
-             "LHS operand must be dense non-transposed [M, K] for direct dot_general"
-             "provide dense row-major LHS or lower unpacked/transposed view via buildTpuSubgraphArtifact"
-  ReprDense rhsEl _ <- pure d.rhs.repr
-    | _ => refuse fg.fnName RulePackedQuantizedInput
-             "RHS operand must be dense [K, N] or transposed [N, K] for direct dot_general"
-             "unpack quantized RHS before dot_general"
-  if rhsEl /= inEl
-    then refuse fg.fnName RuleUnsupportedDType
-           "heterogeneous LHS/RHS operand element types in direct dot_general"
-           "convert operands to matching TPU element types explicitly"
-    else pure ()
-  m <- staticExtentAllowZero nm fg.fnName d.mExtent
-  n <- staticExtentAllowZero nm fg.fnName d.nExtent
-  k <- staticExtentAllowZero nm fg.fnName d.kExtent
+  let inEl = reprElemTy d.lhs.repr
+  Right layout <- pure bounds
+    | Left reason => refuse fg.fnName RuleNonStaticShape (show reason)
+                       "supply fixed non-negative extents and row strides"
+  let (BoundNat m, BoundNat n, BoundNat k) = (layout.rows, layout.cols, layout.inner)
+        | _ => refuse fg.fnName RuleNonStaticShape
+                 "dynamic or unresolved tensor extent in StableHLO lowering"
+                 "specialize extents to static non-negative integer constants before TPU emission"
   -- The stride of a zero-element tensor cannot affect its physical signature.
   -- A nonempty result still requires its actual layout when K is zero.
-  let tight : Nat -> Nat -> UOpId -> UOpId -> Bool
-      tight rows cols stride width = rows == 0 || cols == 0 || eqStaticOrId nm stride width
-  if not (tight m k vc.lhsStride vc.kExtent
-          && tight k n rhsLd (if rhsTrans then vc.kExtent else vc.nExtent)
-          && tight m n vc.outStride vc.nExtent)
+  let tight : Nat -> Nat -> AffineBound -> Nat -> Bool
+      tight rows cols pitch width = rows == 0 || cols == 0 || pitch == BoundNat width
+  if not (tight m k layout.lhsPitch k
+          && tight k n layout.rhsPitch (if rhsTrans then k else n)
+          && tight m n layout.outPitch n)
     then refuse fg.fnName RuleNonStaticShape
            "non-tight row strides cannot lower directly to contiguous stablehlo.dot_general"
            "use contiguous row strides matching extent (or explicit stablehlo.slice in subgraph)"
@@ -877,7 +883,7 @@ lowerDenseDot fg nm = do
           then ([inputBinding 0 lhsTy, inputBinding 1 rhsTy], "%arg0", "%arg1")
           else ([inputBinding 0 rhsTy, inputBinding 1 lhsTy], "%arg1", "%arg0")
       isFp = tpuDTypeIsFloat inDt || tpuDTypeIsFloat accDt || tpuDTypeIsFloat outDt
-  -- parseSeededContraction admits only exact positive zero for non-F32
+  -- The verified product admits only exact positive zero for non-F32
   -- accumulators. Materialize that identity at the declared precision.
   (arith, steps) <- if m == 0 || n == 0 || k == 0
     then let seedOps = if accDt == TpuF32
@@ -1124,28 +1130,38 @@ lowerBinaryMap fg nm r = do
               _                => Nothing
       pure (op, loop.dtype, lhsArg, rhsArg)
 
--- Gather directly from the backing prefix. Zero strides broadcast, and a
--- transpose switches the affine coefficients without a host-side copy.
--- A zero-sized view has no legal one-element slice, even at index zero.
-affineRead : AffineRead -> Nat -> Nat -> (ShloTensorTy, ShloTensorTy, List ShloInst)
-affineRead k rows cols =
-  let empty = rows == 0 || cols == 0
-      span = if empty then 0 else S (k.offset + minus rows 1 * k.rowStride + minus cols 1 * k.colStride)
-      src = MkShloTensorTy [span] TpuF32
-      view = MkShloTensorTy [rows, cols] TpuF32
-      ix = MkShloTensorTy view.shape TpuS64
-      read = if empty || (k.offset == 0 && k.rowStride == cols && k.colStride == 1)
-        then [ShloReshape "%view" "%arg0" src view]
-        else [ ShloIota "%i" ix 0, ShloIota "%j" ix 1
-             , ShloConst "%rs" ix (show k.rowStride), ShloConst "%cs" ix (show k.colStride)
-             , ShloConst "%base" ix (show k.offset)
-             , ShloBinary "%ri" ShloMul "%i" "%rs" ix
-             , ShloBinary "%cj" ShloMul "%j" "%cs" ix
-             , ShloBinary "%relative" ShloAdd "%ri" "%cj" ix
-             , ShloBinary "%indices" ShloAdd "%relative" "%base" ix
-             , ShloGather "%view" "%arg0" src "%indices" ix view
-                 (MkShloGatherDims [] [0] [0] 2 [1] False) ]
-  in (src, view, read)
+rowOffsets : AffineRead -> ShloTensorTy -> List ShloInst
+rowOffsets k ix =
+  [ ShloIota "%i" ix 0
+  , ShloConst "%rs" ix (show k.rowStride)
+  , ShloConst "%base" ix (show k.offset)
+  , ShloBinary "%ri" ShloMul "%i" "%rs" ix
+  , ShloBinary "%offsets" ShloAdd "%ri" "%base" ix ]
+
+-- Only maps and tree reductions require a matrix of indices.
+matrixRead : AffineRead -> Bool -> ShloTensorTy -> ShloTensorTy -> List ShloInst
+matrixRead _ True src view = [ShloReshape "%view" "%arg0" src view]
+matrixRead k False src view =
+  let ix = MkShloTensorTy view.shape TpuS64
+  in rowOffsets k ix ++
+     [ ShloIota "%j" ix 1, ShloConst "%cs" ix (show k.colStride)
+     , ShloBinary "%cj" ShloMul "%j" "%cs" ix
+     , ShloBinary "%indices" ShloAdd "%offsets" "%cj" ix
+     , ShloGather "%view" "%arg0" src "%indices" ix view
+         (MkShloGatherDims [] [0] [0] 2 [1] False) ]
+
+foldColumns : AffineRead -> Bool -> ShloTensorTy -> Nat -> Nat -> List ShloInst
+foldColumns k dense src rows cols =
+  let ix = MkShloTensorTy [rows] TpuS64
+      (setup, source) = if dense
+        then ([ShloReshape "%view" "%arg0" src (MkShloTensorTy [rows, cols] TpuF32)], SliceColumns "%view")
+        else if k.colStride == 0
+          then (rowOffsets k ix ++
+                 [ShloGather "%values" "%arg0" src "%offsets" ix (MkShloTensorTy [rows] TpuF32) columnGather],
+                RepeatColumn "%values")
+          else (rowOffsets k ix ++ [ShloConst "%cs" (MkShloTensorTy [] TpuS64) (show k.colStride)],
+                GatherColumns "%arg0" src "%offsets" "%cs")
+  in setup ++ [ShloFoldColumns "%sum" source "%seed" rows cols]
 
 scaleValue : String -> ShloTensorTy -> Bits64 -> List ShloInst
 scaleValue value ty factor =
@@ -1172,16 +1188,16 @@ lowerAffine fg k = do
   (BoundNat rows, BoundNat cols) <- pure (k.rows, source.cols)
     | _ => refuse fg.fnName RuleNonStaticShape "parametric affine view in a static StableHLO function"
              "specialize the runtime dimensions before requesting StableHLO"
-  let (src, view, read) = affineRead source rows cols
+  let empty = rows == 0 || cols == 0
+      dense = empty || (source.offset == 0 && source.rowStride == cols && source.colStride == 1)
+      src = MkShloTensorTy [storageSpan rows cols source.rowStride source.colStride source.offset] TpuF32
+      view = MkShloTensorTy [rows, cols] TpuF32
       ps = [{ physicalShape := src.shape } (inputBinding 0 view)]
       out = MkShloTensorTy [rows] TpuF32
-  if any (> 9223372036854775807) (rows * cols :: src.shape ++ view.shape)
-    then refuse fg.fnName RuleNonStaticShape "affine shape or address exceeds signed 64-bit indexing"
-           "supply representable dimensions and storage"
-    else pure ()
   core <- case k.action of
     ScaleMap _ factor _ =>
-      Right (MkKernelCore ps (oneOutput "%scaled" view) (read ++ scaleValue "%view" view factor) ArithFpExactOrder)
+      let read = matrixRead source dense src view
+      in Right (MkKernelCore ps (oneOutput "%scaled" view) (read ++ scaleValue "%view" view factor) ArithFpExactOrder)
     SumRows _ seed policy outputs =>
       let arith = tpuFpArithmetic policy
           init = f32Splat "%seed" out (f64BitsToF32Bits seed)
@@ -1189,14 +1205,15 @@ lowerAffine fg k = do
           -- An ordered fold carries the exact seed into the first step.
           -- A tree can insert its identity repeatedly, so add the seed once
           -- outside that tree only when reassociation is authorized.
-          steps = if policy.allowReassoc
-            then [ ShloConst "%identity" scalar "-0.000000e+00"
+          (value, steps) = if empty then ("%seed", the (List ShloInst) [])
+            else if policy.allowReassoc
+            then ("%sum", matrixRead source dense src view ++
+                 [ ShloConst "%identity" scalar "-0.000000e+00"
                  , ShloReduce "%subtotal" ShloRedAdd "%view" view "%identity" scalar [1] out
-                 , ShloBinary "%sum" ShloAdd "%seed" "%subtotal" out ]
-            else [ShloFoldColumns "%sum" "%view" "%seed" rows cols]
-          (value, fold) = if cols == 0 || rows == 0 then ("%seed", init) else ("%sum", read ++ init ++ steps)
+                 , ShloBinary "%sum" ShloAdd "%seed" "%subtotal" out ])
+            else ("%sum", foldColumns source dense src rows cols)
           (results, epilogue) = sumResults value out outputs
-      in Right (MkKernelCore ps results (fold ++ epilogue) arith)
+      in Right (MkKernelCore ps results (init ++ steps ++ epilogue) arith)
   if length fg.params == S (length core.outputs)
     then Right core
     else refuse fg.fnName RuleMalformedIr "unaccounted affine kernel arguments"
@@ -1213,31 +1230,71 @@ collectResults site _ _ =
   refuse site RuleUnsupportedEpilogue "collective target is ambiguous for multiple results"
     "bind each collective to its result in a composed StableHLO subgraph"
 
+-- Only the remaining tensor primitives need a target-local node index.
+lowerTensorLoop : FnGraph -> ContractionReject -> Either TpuEmitErr KernelCore
+lowerTensorLoop fg err =
+  let (nm, ranges, reds) = foldl collect (SM.empty, [], []) fg.nodes in
+  case (ranges, reds) of
+    ([r], [red]) => lowerRowReduce fg nm r red
+    ([r], []) => lowerBinaryMap fg nm r
+    ([_, _], []) => refuse fg.fnName RuleUnsupportedEpilogue (show err)
+                      "supply a complete strided scale map with one output"
+    (_ :: _ :: _, _ :: _) => case err of
+      RejectUnsupportedEpilogue why => refuse fg.fnName RuleUnsupportedEpilogue why
+        "supply a single product reduction with a known seed"
+      reason => refuse fg.fnName RuleMalformedIr (show reason)
+        "supply direct dense operands or lower explicit gathers and unpacking before the product"
+    _ => refuse fg.fnName RuleMalformedIr
+           ("cannot classify tensor loop nest for " ++ fg.fnName)
+           "supply a dense contraction, row reduction, or binary elementwise map"
+  where
+    collect : (SM.SortedMap UOpId UOpNode, List UOpNode, List UOpNode) -> UOpNode ->
+              (SM.SortedMap UOpId UOpNode, List UOpNode, List UOpNode)
+    collect (m, rs, ds) n =
+      let next = SM.insert n.nodeId n m in
+      case n.op of
+        OpRange => (next, n :: rs, ds)
+        OpReduce => (next, rs, n :: ds)
+        _ => (next, rs, ds)
+
+-- Source spans describe accesses. The emitted signature also names unused
+-- inputs, and a compact broadcast need never materialize its logical matrix.
+checkKernelStorage : ShloFunc -> Either TpuEmitErr ()
+checkKernelStorage fn = do
+  traverse_ (check . snd) (fn.params ++ fn.results)
+  traverse_ temporary fn.body
+  where
+    check : ShloTensorTy -> Either TpuEmitErr ()
+    check ty =
+      let limit : Nat = 0x7FFFFFFFFFFFFFFF in
+      if all (<= limit) ty.shape && tpuTensorBytes (foldl (*) 1 ty.shape) ty.dtype <= limit
+        then Right ()
+        else refuse fn.funcName RuleNonStaticShape
+               (formatShloTy ty ++ " exceeds signed 64-bit tensor addressing")
+               "use a smaller physical tensor or an ordered row fold"
+
+    -- The index grid bounds each gather. A conversion can widen either
+    -- side of a dot, and all-to-all can increase a single dimension.
+    temporary : ShloInst -> Either TpuEmitErr ()
+    temporary (ShloIota _ ty _) = check ty
+    temporary (ShloConvert _ _ src dst) = check src *> check dst
+    temporary (ShloAllToAll _ _ _ ty _ _ _ _ _) = check ty
+    temporary _ = Right ()
+
 lowerOneFnGraph : VerifiedKernel -> List IciCollective -> Either TpuEmitErr (ShloFunc, TpuBindingPlan)
 lowerOneFnGraph checked colls = do
-  let fg     = checked.graph
-      nm     = foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes
-      ranges = filter (\n => n.op == OpRange) fg.nodes
-      reds   = filter (\n => n.op == OpReduce) fg.nodes
-  core <- case (ranges, reds) of
-            (_ :: _ :: _, _ :: _) => lowerDenseDot fg nm
-            ([_, _], [])          => case parseArrayKernel checked of
-              Right k => lowerAffine fg k
-              Left err => refuse fg.fnName RuleUnsupportedEpilogue (show err)
-                            "supply a complete strided scale map with one output"
-            ([r], [red])          => case parseArrayKernel checked of
-              Right k => lowerAffine fg k
-              Left _ => lowerRowReduce fg nm r red
-            ([r], [])             => lowerBinaryMap fg nm r
-            _                     => refuse fg.fnName RuleMalformedIr
-                                       ("cannot classify tensor loop nest for " ++ fg.fnName)
-                                       "supply a dense contraction, row reduction, or binary elementwise map"
+  let fg = checked.graph
+  core <- case kernelForm checked of
+    ArrayForm op => lowerAffine fg op
+    ProductForm vc seed bounds => lowerDenseDot fg vc seed bounds
+    OtherForm err => lowerTensorLoop fg err
   (outsB, cOps) <- collectResults fg.fnName core.outputs colls
   let fn    = MkShloFunc fg.fnName (map bindingParam core.inputs) (map bindingParam outsB) (core.insts ++ cOps) True
       nPart = numPartitionsFor colls
       plan  = MkTpuBindingPlan
                 fg.fnName fg.fnName FormatStableHloTextV1 (tpuPjrtFormatName FormatStableHloTextV1)
                 RungEmitted core.arith nPart 1 core.inputs outsB defaultTpuMxuPolicyNote
+  checkKernelStorage fn
   Right (fn, plan)
 
 ||| Lower a single `FnGraph` into both StableHLO MLIR text (`"stablehlo-text-v1"`)

@@ -115,7 +115,7 @@ parseAmperePlan spec ig m = do
   require (m.desc.accTy == TF32 && m.desc.outTy == TF32) "PTX MMA requires FP32 accumulation and FP32 output"
   require (m.rhsStorage == CheckedRhsStrided False m.cols) "PTX MMA requires unblocked row-major RHS"
   require (m.inputRounding == InputExact) "PTX MMA requires exact input precision"
-  require (m.lhsStride == m.inner && m.rhsStride == m.cols && m.outStride == m.cols) "PTX MMA requires tight row strides"
+  require (m.lhsStride == m.inner && m.outStride == m.cols) "PTX MMA requires tight row strides"
   let sc   = m.sched
       aIdx = m.desc.lhs.bufSlot
       bIdx = m.desc.rhs.bufSlot

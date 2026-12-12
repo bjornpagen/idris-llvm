@@ -380,7 +380,6 @@ record CheckedContraction where
   cols          : Nat
   inner         : Nat
   lhsStride     : Nat
-  rhsStride     : Nat
   outStride     : Nat
   kind          : CheckedContractionKind
   rhsStorage    : CheckedRhsStorage
@@ -407,7 +406,6 @@ Eq CheckedContraction where
         && a.cols == b.cols
         && a.inner == b.inner
         && a.lhsStride == b.lhsStride
-        && a.rhsStride == b.rhsStride
         && a.outStride == b.outStride
         && a.kind == b.kind
         && a.rhsStorage == b.rhsStorage
@@ -1192,32 +1190,28 @@ matchMetalGroup fg ig bx = do
 -- A cooperative launch changes the mapping from threads to outputs. Only
 -- select it when the emitter implements the whole operation and the graph
 -- licenses reordering. A store alone says nothing about disjointness.
-public export
-scheduledContraction : HwTarget -> FnGraph -> IndexedGraph -> Maybe CheckedContraction
-scheduledContraction target fg ig = do
-  Right vc <- pure (parseContractionGraph fg) | Left _ => Nothing
-  let d = vc.desc
+scheduledContraction : HwTarget -> VerifiedKernel -> IndexedGraph -> Maybe CheckedContraction
+scheduledContraction target kernel ig = do
+  let ProductForm vc 0 _ = kernelForm kernel | _ => Nothing
+  let fg = kernel.graph
+      d = vc.desc
   (_, Unique) <- nthList d.outBufSlot fg.params | _ => Nothing
   guard (fpContractAllowsMma d.fpContract)
-  guard (isNothing d.rowOffSlot && d.kElemsPerIter == 1)
+  guard (isNothing d.rowOffSlot)
   m   <- constInt64M ig vc.mExtent
   n   <- constInt64M ig vc.nExtent
   k   <- constInt64M ig vc.kExtent
   ldA <- constInt64M ig vc.lhsStride
   ldC <- constInt64M ig vc.outStride
   guard (m > 0 && n > 0 && k > 0 && ldA >= k && ldC > 0)
-  (rhsStor, ldBNat) <- case vc.rhsStorage of
+  rhsStor <- case vc.rhsStorage of
     RhsStrided tr strideNd => do
       ldB <- constInt64M ig strideNd
       guard (ldB > 0)
-      let ldBN : Nat = cast ldB
-      pure (CheckedRhsStrided tr ldBN, ldBN)
+      pure (CheckedRhsStrided tr (cast ldB))
     RhsBlockedN bn => do
       guard (bn > 0)
-      let ldB : Nat = case constInt64M ig vc.rhsStride of
-                        Just v  => if v > 0 then cast v else bn
-                        Nothing => bn
-      pure (CheckedRhsBlockedN bn, ldB)
+      pure (CheckedRhsBlockedN bn)
   kind <- case vc.form of
     FormDenseSingle => do
       guard (ldC >= n)
@@ -1242,75 +1236,44 @@ scheduledContraction target fg ig = do
       case rhsStor of
         CheckedRhsStrided tr ldB => guard (ldB >= (if tr then cast k else cast n))
         CheckedRhsBlockedN _     => pure ()
-      (pSumTy, Unique) <- nthList pSumSl fg.params | _ => Nothing
-      (pWTy,   Unique) <- nthList pWSl   fg.params | _ => Nothing
-      (pArgTy, Unique) <- nthList pArgSl fg.params | _ => Nothing
-      guard (isArrayTy pSumTy && arrayElemTy pSumTy == TF32)
-      guard (isArrayTy pWTy   && arrayElemTy pWTy   == TF32)
-      guard (isArrayTy pArgTy && arrayElemTy pArgTy == TInt W32 Signed)
-      (invTTy, _) <- nthList invT fg.params
-      (scTy,   _) <- nthList scSl fg.params
-      guard (invTTy == TF32 && scTy == TF32)
-      case mSl of
-        Nothing => pure ()
-        Just ms => do
-          (mTy, Borrow) <- nthList ms fg.params | _ => Nothing
-          let mEl = arrayElemTy mTy
-          guard (isArrayTy mTy && (mEl == TInt W8 Unsigned || mEl == TInt W32 Signed))
-      let outSlots : List Nat
-          outSlots = [d.outBufSlot, pSumSl, pWSl, pArgSl]
-          inSlots  : List Nat
-          inSlots  = d.lhs.bufSlot :: d.rhs.bufSlot :: maybe [] (\ms => [ms]) mSl
-      guard (allDistinctNat outSlots && all (\o => not (elem o inSlots)) outSlots)
       pure (CkOnlineVocabStage1 (cast nc) (cast cc) invT scSl mSl pSumSl pWSl pArgSl chkFma)
   let hw = hwProfileForTarget target
       blockN = case rhsStor of CheckedRhsBlockedN width => Just width; _ => Nothing
   Right vs <- pure (selectVerifiedContractionSchedule {blockN} hw d) | Left _ => Nothing
+  -- Product verification already proves homogeneous direct loads, the
+  -- conversion chain and every epilogue store. Check target limits here.
   let sc = vs.sched
+      aEl = reprElemTy d.lhs.repr
   case (target.backend, sc.tileKind) of
     (BackendMetal, TileSimdgroupMma) => do
-      let aEl = reprElemTy d.lhs.repr
-          bEl = reprElemTy d.rhs.repr
       accPolicy <- resolveMmaAccumPolicy d.accTy d.fpContract
       guard (case accPolicy of
                AccExactF32        => True
                AccWidenedF16ToF32 => True
                AccExactF16        =>
-                 kind == CkDenseSingle && aEl == TF16 && bEl == TF16
+                 kind == CkDenseSingle && aEl == TF16
                  && d.outTy == TF16 && vc.inputRounding == InputExact)
       guard (d.outTy == TF32 || d.outTy == TF16 || d.outTy == TBF16)
-      guard (d.lhs.addr == AddrDirect && d.rhs.addr == AddrDirect)
-      guard (not (isPackedRepr d.lhs.repr) && not (isPackedRepr d.rhs.repr))
-      guard (not (reprIsTransposed d.lhs.repr))
-      guard (aEl == bEl && (aEl == TF32 || aEl == TF16 || aEl == TBF16))
-      guard (case vc.inputRounding of
-               InputExact  => True
-               InputViaF16 => aEl == TBF16 && d.accTy == TF32)
+      guard (aEl == TF32 || aEl == TF16 || aEl == TBF16)
       guard (case kind of
-               CkDenseSingle                       => d.epilogue == CEpiNone
-               CkGateUpGeGlu _                     => d.epilogue == CEpiGeGluHalf
                CkOnlineVocabStage1 {} =>
                  accPolicy == AccExactF32 && d.accTy == TF32 && d.outTy == TF32
                  && n <= int32MaxVal
                  && sc.tileM == 64 && sc.tileN == 64
                  && sc.sgM == 2 && sc.sgN == 2
                  && sc.threadsX == 128 && sc.threadsY == 1
-                 && (case d.epilogue of
-                       CEpiSoftcapOnlineVocab _ _ _ _ _ => True
-                       _                                => False))
+               _ => True)
     (BackendPTX, TileAmpereMma) => do
       -- The Ampere emitter uses 16-byte loads, tight strides, exact inputs, and FP32 output.
-      guard (kind == CkDenseSingle && d.epilogue == CEpiNone)
+      guard (kind == CkDenseSingle)
       guard (rhsStor == CheckedRhsStrided False (cast n))
       guard (vc.inputRounding == InputExact)
       guard (d.accTy == TF32 && d.outTy == TF32)
-      guard (d.lhs.addr == AddrDirect && d.rhs.addr == AddrDirect)
-      guard (d.lhs.repr == ReprDense TF16 False || d.lhs.repr == ReprDense TBF16 False)
-      guard (d.rhs.repr == d.lhs.repr)
-      guard (ldA == k && ldBNat == cast n && ldC == n)
+      guard (aEl == TF16 || aEl == TBF16)
+      guard (ldA == k && ldC == n)
       guard (mod k 8 == 0 && mod n 8 == 0)
     _ => Nothing
-  pure (MkCheckedContraction hw d vs (cast m) (cast n) (cast k) (cast ldA) ldBNat (cast ldC) kind rhsStor vc.inputRounding)
+  pure (MkCheckedContraction hw d vs (cast m) (cast n) (cast k) (cast ldA) (cast ldC) kind rhsStor vc.inputRounding)
 
 -- Loop and unroll axes run inside a thread. Counting them as grid axes
 -- makes multiple threads execute the same stores.
@@ -1415,7 +1378,7 @@ extractGpuKernelFromFn target kernel = do
       width = min hw.maxThreadsPerGroup (8 * hw.warpWidth)
   guard (not (indexed.hasImplicitOut && any isOutputParam ps))
   bs <- traverse (buffer indexed) (filter (\n => n.op == OpAlloc) fg.nodes)
-  lm <- (MapTiledMma <$> scheduledContraction target fg indexed)
+  lm <- (MapTiledMma <$> scheduledContraction target kernel indexed)
         <|> (guard (target.backend == BackendMetal) *> matchMetalGroup fg indexed width)
         <|> matchWarpLaunch target fg indexed width
         <|> elementLaunch fg indexed width

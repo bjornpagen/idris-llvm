@@ -49,8 +49,8 @@ compiled : Either String a -> Either Refusal a
 compiled (Left err) = refuse CompileError err "Check the kernel's shape, addressing and arithmetic contract."
 compiled (Right x) = Right x
 
--- The largest physical byte offset must fit the signed addressing domain.
--- ViewFits already proves the relationship between indices and storage.
+-- At binding time even a dynamic row count is concrete. Check its full
+-- address range against the actual backing before passing it to a kernel.
 checkView : DType -> TensorBindingDesc -> Either Refusal ()
 checkView storage b =
   let expected = case b.role of
@@ -62,7 +62,9 @@ checkView storage b =
     then refuse UnsupportedArithContract b.slotName "Supply unpacked storage matching the declared element type."
     else if any (> 9223372036854775807) [b.rows, b.cols, b.offset, b.rowStride, b.colStride, b.backingBytes]
       then refuse InvalidBounds b.slotName "Use dimensions and byte addresses representable by i64."
-      else Right ()
+      else if storageSpan b.rows b.cols b.rowStride b.colStride b.offset > b.backingElems
+        then refuse InvalidBounds b.slotName "Supply backing storage covering every element of the view."
+        else Right ()
 
 dense : TensorBindingDesc -> Bool
 dense x = x.offset == 0 && x.rowStride == x.cols && x.colStride == 1

@@ -1417,14 +1417,15 @@ verifyLaunchContract nm exp spec =
                   ++ gxRule ++ ", " ++ gyRule ++ ", " ++ gzRule ++ ")")
      else Right (MkVerifiedLaunch gotMode gxRule gyRule gzRule desc)
 
-contractionDiagnostic : HwTarget -> FnGraph -> GpuKernelSpec -> VerifiedLaunch -> String -> Maybe String
-contractionDiagnostic target fg spec vl noteStr =
+contractionDiagnostic : HwTarget -> VerifiedKernel -> GpuKernelSpec -> VerifiedLaunch -> String -> Maybe String
+contractionDiagnostic target kernel spec vl noteStr =
   case spec.contraction of
     Just _  => Nothing
     Nothing =>
-      let reason = case parseContractionGraph fg of
-                     Left rej => "parseContractionGraph -> " ++ show rej
-                     Right vc =>
+      let reason = case kernelForm kernel of
+                     ArrayForm _ => "array kernel"
+                     OtherForm rej => show rej
+                     ProductForm vc 0 _ =>
                        let d     = vc.desc
                            notes = explainContractionSelection (hwProfileForTarget target) d
                            extra = case notes of
@@ -1434,7 +1435,8 @@ contractionDiagnostic target fg spec vl noteStr =
                        in if not (fpContractAllowsMma d.fpContract)
                             then "contraction valid as " ++ cName ++ " (MMA refused to preserve arithmetic contract)" ++ extra
                             else "contraction schedule rejected by target (" ++ cName ++ ")" ++ extra
-      in Just (fg.fnName ++ " [" ++ vl.vlDescriptor ++ "; " ++ noteStr ++ "]: " ++ reason)
+                     ProductForm _ _ _ => "MMA requires a +0 reduction seed"
+      in Just (kernel.graph.fnName ++ " [" ++ vl.vlDescriptor ++ "; " ++ noteStr ++ "]: " ++ reason)
 
 record ManifestCtx where
   constructor MkManifestCtx
@@ -1512,7 +1514,7 @@ emitOneWorkload w = do
               noteStr = "contract=" ++ cName ++ ",acc_frag=" ++ detectedAccFragStr detAcc
               row     = formatManifestRow w meta spec vl file
               f16Mma  = isJust spec.contraction && isBufF16 meta.wmInDt && isBufF16 meta.wmOutDt
-              diag    = contractionDiagnostic target fg spec vl noteStr
+              diag    = contractionDiagnostic target verified spec vl noteStr
           Right (MkEmittedWorkload w.name file source row noteStr f16Mma diag)
 
 emitAllWorkloads : List WorkloadSpec -> Either String (List EmittedWorkload)
