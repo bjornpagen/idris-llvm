@@ -19,9 +19,8 @@ host=$("$RUSTC" -vV | sed -n 's/^host: //p')
 cd "$root/runtime/rust"
 release=$CARGO_TARGET_DIR/$host/release
 
-# Rust folds the used pieces of core into the primitive definitions. The
-# pinned Clang then emits the native object with the same stack probes and
-# embedded IR as every other archive member. Compiler-rt owns builtins.
+# One Rust codegen unit feeds both the native archive and the program link.
+# Compiler-rt owns builtins.
 member() {
   input=$1 name=$2
   unit=$("$ar" t "$input" | awk -v name="$name-" 'index($0,name)==1 && /[.]o$/ {print; n++} END {exit n!=1}') ||
@@ -33,8 +32,11 @@ export RUSTFLAGS="-Dwarnings -Cpanic=abort -Ccodegen-units=1 -Cembed-bitcode=yes
 native() {
   module=$1
   shift
+  # Fold core and ryu into one Rust module. Its next link is ThinLTO with
+  # the program, so rustc's default full-LTO marker would isolate it.
   "$cargo" rustc -p idris-rt --release --frozen --target "$host" -Zbuild-std=core \
-    -Zbuild-std-features= --crate-type staticlib -- -Clto=fat -Clinker-plugin-lto "$@"
+    -Zbuild-std-features= --crate-type staticlib -- -Clto=fat -Clinker-plugin-lto \
+    -Zllvm-module-flag=ThinLTO:u32:1:override "$@"
   member "$release/libidris_rt.a" idris_rt "$module"
   # Only generated programs pull in the reference to idris_rt_program_built.
   "$cargo" rustc -p idris-rt-entry --release --frozen --target "$host" \

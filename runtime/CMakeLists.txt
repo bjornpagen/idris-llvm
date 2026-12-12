@@ -43,12 +43,25 @@ add_custom_command(
 
 set(native_flags -O3 ${IDRIS_LLVM_BASELINE_CPU} ${IDRIS_LLVM_RUNTIME_BITCODE_FLAGS}
 	${IDRIS_LLVM_RUNTIME_SECTIONS} ${IDRIS_LLVM_STACK_PROBES} -fno-strict-aliasing -ffp-contract=off)
+# Only the program's primitive definitions participate in cross-module
+# imports. Entry and shard objects remain demand-loaded archive members.
+set(thin_core "${CMAKE_CURRENT_BINARY_DIR}/idris_rt.thin.o")
+add_custom_command(OUTPUT "${thin_core}"
+	COMMAND "${IDRIS_LLVM_CLANG_BIN}/opt" -passes=verify --thinlto-bc
+		"${rust_out}/idris_rt.bc" -o "${thin_core}"
+	DEPENDS "${rust_out}/idris_rt.bc" "${IDRIS_LLVM_CLANG_BIN}/opt"
+	VERBATIM)
 foreach(member IN LISTS members)
+	if(member STREQUAL "idris_rt")
+		set(ir "${thin_core}")
+	else()
+		set(ir "${rust_out}/${member}.bc")
+	endif()
 	add_custom_command(
 		OUTPUT "${rust_out}/${member}.o"
 		COMMAND "${CMAKE_C_COMPILER}" "--target=${CMAKE_C_COMPILER_TARGET}" ${native_flags}
-			-Wno-override-module -x ir -c "${rust_out}/${member}.bc" -o "${rust_out}/${member}.o"
-		DEPENDS "${rust_out}/${member}.bc"
+			-Wno-override-module -x ir -c "${ir}" -o "${rust_out}/${member}.o"
+		DEPENDS "${ir}"
 		VERBATIM)
 endforeach()
 

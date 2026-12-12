@@ -890,7 +890,7 @@ emitProgramBuiltIR tp rawName maxStackBytes maxFrameBytes =
        , "!1 = !{i32 7, !\"PIE Level\", i32 2}"
        ]
 
--- 5. Pure Toolchain Command Builders (opt, llvm-link, llc, clang, lld, llvm-readobj)
+-- 5. Pure Toolchain Command Builders (opt, llc, clang, lld, llvm-readobj)
 
 public export
 record ToolchainPaths where
@@ -899,14 +899,13 @@ record ToolchainPaths where
   llcBin                : String
   wasmLdBin             : String
   wasmRuntimeArchive    : String
-  llvmLinkBin           : String
   clangBin              : String
   llvmReadobjBin        : String
   llvmObjdumpBin        : String
   jobsBin               : String
   runtimeArchive        : String
   runtimeCheckedArchive : String
-  runtimePostO3Bc       : Maybe String
+  runtimeBitcode        : String
   gmpArchive            : Maybe String
 
 public export
@@ -919,14 +918,13 @@ defaultToolchainPaths root =
        (bin ++ "/llc")
        (bin ++ "/wasm-ld")
        (rt ++ "/wasm64-unknown-unknown/libidris_rt.a")
-       (bin ++ "/llvm-link")
        (bin ++ "/clang")
        (bin ++ "/llvm-readobj")
        (bin ++ "/llvm-objdump")
        (rt ++ "/idris-llvm-jobs")
        (rt  ++ "/libidris_rt.a")
        (rt  ++ "/libidris_rt_checked.a")
-       Nothing
+       (rt ++ "/idris_rt.thin.o")
        (Just (root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"))
 
 public export
@@ -975,28 +973,6 @@ optThinBcArgs tc tp inLl outObj =
   ]
   ++ targetAttrArg tp
   ++ [inLl, "-o", outObj]
-
-||| Stage 2a: Link post-O3 runtime allocator bitcode via `llvm-link`
-||| (internalizing linked-in runtime definitions when sharded across CGUs).
-public export
-llvmLinkArgs : ToolchainPaths -> Bool -> String -> String -> String -> List String
-llvmLinkArgs tc internalizeRt progBc rtAllocBc outBc =
-  [tc.llvmLinkBin, progBc]
-  ++ (if internalizeRt then ["-internalize"] else [])
-  ++ [rtAllocBc, "-o", outBc]
-
-||| Stage 2b: Force-inline linked runtime allocator fast paths post-O3 via `opt`.
-public export
-postO3InlineArgs : ToolchainPaths -> TargetProfile -> Bool -> Bool -> String -> String -> List String
-postO3InlineArgs tc tp emitText emitThinBc inBc outPath =
-  [ tc.optBin
-  , "-passes=always-inline,instcombine,simplifycfg,gvn,dce"
-  , "-mtriple=" ++ tp.hw.triple
-  , "-mcpu=" ++ tp.hw.cpuOrArch
-  ]
-  ++ targetAttrArg tp
-  ++ (if emitText then ["-S"] else if emitThinBc then ["--thinlto-bc"] else [])
-  ++ [inBc, "-o", outPath]
 
 ||| Stage 3a: Emit target assembly with `llc`.
 public export
@@ -1050,6 +1026,15 @@ thinLtoCacheArgs tp (Just dir) =
     then ["-Wl,-cache_path_lto," ++ dir, "-Wl,--thinlto-cache-policy=" ++ thinLtoCachePolicy]
     else ["-Wl,--thinlto-cache-dir=" ++ dir, "-Wl,--thinlto-cache-policy=" ++ thinLtoCachePolicy]
 
+-- Give the linker one definition of the Rust primitives before it searches
+-- the archive for the entry point, dependencies and optional shard pool.
+-- All CGUs can import small operations without copying the allocator state.
+runtimeImport : DriverOptions -> Maybe String
+runtimeImport opts =
+  if opts.enableLto && opts.optimize && not opts.checkedRuntime
+     then Just opts.toolchain.runtimeBitcode
+     else Nothing
+
 ||| Stage 5: Link executable with single-pass parallel ThinLTO O3 + bounded
 ||| incremental cache + lld everywhere (never mold).
 public export
@@ -1078,7 +1063,9 @@ linkExeArgs opts progInputs builtInput =
      ++ tp.mitigationFlags
      ++ [cpuFlagsForTarget tp]
      ++ progInputs
-     ++ [builtInput, rtLib]
+     ++ [builtInput]
+     ++ maybe [] pure (runtimeImport opts)
+     ++ [rtLib]
      ++ gmpArg
      ++ executableLayoutArgs tp
      ++ ["-o", opts.outputPath]
@@ -1252,12 +1239,13 @@ hashBuf128Loop buf i lim a b c d =
       else pure (MkHash128 a b c d)
 
 covering
-hashFile128 : Hash128 -> String -> IO Hash128
+hashFile128 : Hash128 -> String -> IO (Either String Hash128)
 hashFile128 seed path = do
-  Right buf <- createBufferFromFile path | Left _ => pure seed
+  Right buf <- createBufferFromFile path
+    | Left err => pure (Left ("cannot hash " ++ path ++ ": " ++ show err))
   sz <- rawSize buf
   let MkHash128 a b c d = mixWord128 seed (cast sz)
-  hashBuf128Loop buf 0 sz a b c d
+  Right <$> hashBuf128Loop buf 0 sz a b c d
 
 covering
 runStepCommand : String -> String -> IO (Either String String)
@@ -1276,9 +1264,6 @@ record CguWork where
   shardIdx  : Nat
   fnNames   : List String
   rawLl     : String
-  o3Bc      : String
-  linkedBc  : String
-  postBc    : String
   activeOut : String
   warnLog   : String
   roLog     : String
@@ -1288,9 +1273,6 @@ mkCguWork baseTmp sh =
   let pfx = baseTmp ++ ".cgu" ++ show sh.shardIdx
   in MkCguWork sh.shardIdx sh.fnNames
        (pfx ++ ".ll")
-       (pfx ++ ".o3.bc")
-       (pfx ++ ".linked.bc")
-       (pfx ++ ".post.bc")
        (pfx ++ ".o")
        (pfx ++ ".warn.log")
        (pfx ++ ".ro.log")
@@ -1311,23 +1293,15 @@ record ParallelJob where
   first    : Invocation
   rest     : List Invocation
 
-buildCguJob : DriverOptions -> Bool -> Maybe String -> CguWork -> ParallelJob
-buildCguJob opts isMulti mPostO3Rt w =
+buildCguJob : DriverOptions -> CguWork -> ParallelJob
+buildCguJob opts w =
   let tc = opts.toolchain
       tp = opts.target
       job = MkParallelJob ("cgu " ++ show w.shardIdx) (w.rawLl ++ ".log")
-      object = \src => Invoke (emitObjArgs tc tp opts.optimize src w.activeOut) (Warnings w.warnLog)
       sizes = if tp.isDarwin then [] else [Invoke (readStackSizesArgs tc w.activeOut) (StackSizes w.roLog)]
-  in case mPostO3Rt of
-       Nothing => if opts.enableLto
-                     then job (Invoke (optThinBcArgs tc tp w.rawLl w.activeOut) Diagnostics) []
-                     else job (object w.rawLl) sizes
-       Just rtBc =>
-         let dst = if opts.enableLto then w.activeOut else w.postBc
-             final = if opts.enableLto then [] else object w.postBc :: sizes
-         in job (Invoke (optO3Args tc tp True False w.rawLl w.o3Bc) Diagnostics)
-                (Invoke (llvmLinkArgs tc isMulti w.o3Bc rtBc w.linkedBc) Diagnostics ::
-                 Invoke (postO3InlineArgs tc tp False opts.enableLto w.linkedBc dst) Diagnostics :: final)
+  in if opts.enableLto
+        then job (Invoke (optThinBcArgs tc tp w.rawLl w.activeOut) Diagnostics) []
+        else job (Invoke (emitObjArgs tc tp opts.optimize w.rawLl w.activeOut) (Warnings w.warnLog)) sizes
 
 writeAllShards : List (CguWork, String) -> IO (Either String ())
 writeAllShards [] = pure (Right ())
@@ -1396,28 +1370,20 @@ collectCguStackFrames jobs = go smEmpty (concatMap (\j => j.first :: j.rest) job
           | Left err => pure (Left err)
         go (mergeFrameSizes acc frames) steps
 
-cacheEnvSeed : DriverOptions -> Maybe String -> Hash128
-cacheEnvSeed opts mPostO3Rt =
+covering
+cacheEnvSeed : DriverOptions -> IO (Either String Hash128)
+cacheEnvSeed opts =
   let tp = opts.target
       h0 = mixStr128 initHash128 tp.hw.triple
       h1 = mixStr128 h0 tp.hw.cpuOrArch
       h2 = mixStr128 h1 tp.features
       h3 = mixWord128 h2 ((if opts.optimize then 1 else 0)
                           + (if opts.checkedRuntime then 2 else 0)
-                          + (if tp.isDarwin then 4 else 0)
-                          + (if isJust mPostO3Rt then 8 else 0))
-  in mixWord128 h3 (cast tp.redZoneBytes)
-
-covering
-hashCguObjects : Hash128 -> List CguWork -> IO (Hash128, List (CguWork, String))
-hashCguObjects seed ws = go ws seed []
-  where
-    covering
-    go : List CguWork -> Hash128 -> List (CguWork, String) -> IO (Hash128, List (CguWork, String))
-    go [] acc pairs = pure (acc, reverse pairs)
-    go (w :: rest) acc pairs = do
-      ch <- hashFile128 seed w.activeOut
-      go rest (mixHash128 acc ch) ((w, hash128Hex ch) :: pairs)
+                          + (if tp.isDarwin then 4 else 0))
+      seed = mixWord128 h3 (cast tp.redZoneBytes)
+  in case runtimeImport opts of
+       Nothing => pure (Right seed)
+       Just bc => hashFile128 seed bc
 
 covering
 loadStackSidecar : String -> String -> IO (Maybe StackReport)
@@ -1425,6 +1391,37 @@ loadStackSidecar cacheDir wholeHex = do
   let path = cacheDir ++ "/idris-stack-" ++ wholeHex ++ ".txt"
   Right txt <- readFile path | Left _ => pure Nothing
   pure (parseStackSidecar txt)
+
+-- A ThinLTO hit produces no frame diagnostics. Both links and the stack
+-- reports therefore share one directory per target and imported runtime.
+record LinkCache where
+  constructor MkLinkCache
+  directory : String
+  wholeHex : String
+  cguHashes : List (CguWork, String)
+  report : Maybe StackReport
+
+covering
+prepareLinkCache : DriverOptions -> List CguWork -> IO (Either String (Maybe LinkCache))
+prepareLinkCache opts works = case opts.ltoCacheDir of
+  Nothing => pure (Right Nothing)
+  Just "" => pure (Right Nothing)
+  Just root => do
+    Right seed <- cacheEnvSeed opts | Left err => pure (Left err)
+    go root seed works seed []
+  where
+    covering
+    go : String -> Hash128 -> List CguWork -> Hash128 -> List (CguWork, String) ->
+         IO (Either String (Maybe LinkCache))
+    go root seed [] acc pairs = do
+      let dir = root ++ "/" ++ hash128Hex seed
+          key = hash128Hex acc
+      ensureDirExists dir
+      cached <- loadStackSidecar dir key
+      pure (Right (Just (MkLinkCache dir key (reverse pairs) cached)))
+    go root seed (w :: rest) acc pairs = do
+      Right ch <- hashFile128 seed w.activeOut | Left err => pure (Left err)
+      go root seed rest (mixHash128 acc ch) ((w, hash128Hex ch) :: pairs)
 
 covering
 saveStackSidecar : String -> String -> StackReport -> IO ()
@@ -1481,25 +1478,12 @@ saveCguFrameSidecars cacheDir pairs freshFrames =
             else ignore (writeFile path (formatFrameMapSidecar mine))
           go leafOwner es rest
 
--- Resolve the last optimization stage before choosing which tool writes
--- the requested output. A successful earlier stage cannot stand in for it.
-postO3Runtime : DriverOptions -> IO (Maybe String)
-postO3Runtime opts =
-  case (opts.optimize && not opts.checkedRuntime && opts.target.hw.backend /= BackendPTX, opts.toolchain.runtimePostO3Bc) of
-    (True, Just rtBc) => do
-      hasLink <- exists opts.toolchain.llvmLinkBin
-      hasRtBc <- exists rtBc
-      pure (if hasLink && hasRtBc then Just rtBc else Nothing)
-    _ => pure Nothing
-
 covering
 runSingleArtifactPipeline : UIRModule -> String -> DriverOptions -> String -> String -> IO (Either String DriverResult)
 runSingleArtifactPipeline mod llvmIrText opts outPath baseTmp = do
   let tc       = opts.toolchain
       tp       = opts.target
       rawLl    = baseTmp ++ ".raw.ll"
-      o3Bc     = baseTmp ++ ".o3.bc"
-      linkedBc = baseTmp ++ ".linked.bc"
       postBc   = baseTmp ++ ".post.bc"
   if opts.emit == EmitLlvm && not opts.optimize
     then do
@@ -1509,23 +1493,12 @@ runSingleArtifactPipeline mod llvmIrText opts outPath baseTmp = do
     else do
       Right () <- writeFile rawLl llvmIrText
         | Left err => pure (Left ("cannot write temporary IR " ++ rawLl ++ ": " ++ show err))
-      runtime <- postO3Runtime opts
       -- LLVM copies its input path into ModuleID. Read from stdin so that
       -- temporary names never leak into the emitted text.
       let emitText = opts.emit == EmitLlvm
           dest = if emitText then outPath else postBc
-          optimize = \text, path =>
-            let args = optO3Args tc tp opts.optimize text "-" path
-            in runStepCommand "opt" (escapeCmd args ++ " < " ++ escapeArg rawLl)
-      finish <- case runtime of
-        Nothing => optimize emitText dest
-        Just rtBc => do
-          Right _ <- optimize False o3Bc
-            | Left err => pure (Left err)
-          Right _ <- runStep "llvm-link" (llvmLinkArgs tc False o3Bc rtBc linkedBc)
-            | Left err => pure (Left err)
-          runStep "opt(post-O3)" (postO3InlineArgs tc tp emitText False linkedBc dest)
-      Right _ <- pure finish
+          args = optO3Args tc tp opts.optimize emitText "-" dest
+      Right _ <- runStepCommand "opt" (escapeCmd args ++ " < " ++ escapeArg rawLl)
         | Left err => pure (Left err)
       if emitText
         then pure (Right (MkDriverResult outPath (MkStackReport 0 0 (moduleHasFrameStackCycle mod))))
@@ -1595,13 +1568,11 @@ compileShards mod shards opts baseTmp = do
     (_, EmitExe, _ :: _) => do
       let workPairs   = map (\sh => (mkCguWork baseTmp sh, sh.llvmIr)) shards
           works       = map Builtin.fst workPairs
-          isMulti     = length works > 1
           builtLl     = baseTmp ++ ".built.ll"
           builtObj    = baseTmp ++ ".built.o"
           builtErr    = baseTmp ++ ".built.err.log"
       Right () <- writeAllShards workPairs
         | Left err => pure (Left err)
-      mPostO3Rt <- postO3Runtime opts
       let opts'   = { outputPath := outPath, programName := progName } opts
           cguOuts = map (.activeOut) works
       if opts.enableLto
@@ -1615,26 +1586,17 @@ compileShards mod shards opts baseTmp = do
             | Left err => pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
           let builtJob = MkParallelJob "built.o" builtErr
                            (Invoke (optThinBcArgs tc tp builtLl builtObj) Diagnostics) []
-              jobs     = map (buildCguJob opts' isMulti mPostO3Rt) works ++ [builtJob]
+              jobs     = map (buildCguJob opts') works ++ [builtJob]
           Right () <- runParallelJobs tc baseTmp jobs
             | Left err => pure (Left err)
           -- Optional bounded incremental ThinLTO cache + stack-report sidecar.
-          mCacheCtx <- case opts'.ltoCacheDir of
-            Just dir =>
-              if dir == "" then pure Nothing
-              else do
-                ensureDirExists dir
-                let envSeed = cacheEnvSeed opts' mPostO3Rt
-                (wholeH, cguHashes) <- hashCguObjects envSeed works
-                let wholeHex = hash128Hex wholeH
-                mCachedRep <- loadStackSidecar dir wholeHex
-                pure (Just (dir, wholeHex, cguHashes, mCachedRep))
-            Nothing => pure Nothing
+          Right cache <- prepareLinkCache opts' works | Left err => pure (Left err)
+          let linkOpts = { ltoCacheDir := map (.directory) cache } opts'
+              link = linkExeArgs linkOpts cguOuts builtObj
+              cached = cache >>= (.report)
           -- If a cached stack report already knows a larger stack/frame bound
           -- than the initial floor, update `built.o` before the single link.
-          let preReport = case mCacheCtx of
-                            Just (_, _, _, Just cachedRep) => cachedRep
-                            _                              => staticReport
+          let preReport = fromMaybe staticReport cached
               prePlan   = builtStackPlan tp preReport.maxStackBytes preReport.maxFrameBytes
           preBuiltRes <-
             if prePlan /= staticPlan
@@ -1648,21 +1610,20 @@ compileShards mod shards opts baseTmp = do
             | Left err => pure (Left err)
           -- Single-pass parallel ThinLTO link; `lld` emits exact post-ThinLTO
           -- `warn-stack-size` diagnostics straight to stderr for every compiled CGU.
-          Right linkOut <- runStep "clang(thinlto+lld)" (linkExeArgs opts' cguOuts builtObj)
+          Right linkOut <- runStep "clang(thinlto+lld)" link
             | Left err => pure (Left err)
-          finalReport <- case mCacheCtx of
-            Just (_, _, _, Just cachedRep) => pure cachedRep
+          finalReport <- case cached of
+            Just cachedRep => pure cachedRep
             _ => do
               let freshFrames = parseWarnStackSizes linkOut
-              mergedFrames <- case mCacheCtx of
-                Just (dir, _, cguHashes, Nothing) =>
-                  mergeCachedCguFrames dir cguHashes freshFrames
+              mergedFrames <- case cache of
+                Just c => mergeCachedCguFrames c.directory c.cguHashes freshFrames
                 _ => pure freshFrames
               let rep = computeMaxStackBytes mod mergedFrames tp.redZoneBytes
-              case mCacheCtx of
-                Just (dir, wholeHex, cguHashes, Nothing) => do
-                  saveStackSidecar dir wholeHex rep
-                  saveCguFrameSidecars dir cguHashes freshFrames
+              case cache of
+                Just c => do
+                  saveStackSidecar c.directory c.wholeHex rep
+                  saveCguFrameSidecars c.directory c.cguHashes freshFrames
                 _ => pure ()
               pure rep
           let finalPlan = builtStackPlan tp finalReport.maxStackBytes finalReport.maxFrameBytes
@@ -1675,11 +1636,11 @@ compileShards mod shards opts baseTmp = do
                 Right _ <- runStep "opt(built.o)" (optThinBcArgs tc tp builtLl builtObj)
                   | Left err => pure (Left err)
                 -- Re-link hits 100% of CGU entries in `lld`'s ThinLTO cache.
-                runStep "clang(thinlto+lld)" (linkExeArgs opts' cguOuts builtObj)
+                runStep "clang(thinlto+lld)" link
               else pure (Right "")
           pure (MkDriverResult outPath finalReport <$ relinkRes)
         else do
-          let jobs = map (buildCguJob opts' isMulti mPostO3Rt) works
+          let jobs = map (buildCguJob opts') works
           Right () <- runParallelJobs tc baseTmp jobs
             | Left err => pure (Left err)
           Right frames <- collectCguStackFrames jobs

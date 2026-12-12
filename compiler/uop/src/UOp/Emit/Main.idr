@@ -130,6 +130,7 @@ discoverRuntimeDir root = do
     complete : String -> IO Bool
     complete dir = do
       True <- exists (dir ++ "/libidris_rt.a") | False => pure False
+      True <- exists (dir ++ "/idris_rt.thin.o") | False => pure False
       exists (dir ++ "/idris-llvm-jobs")
 
     probe : IO String
@@ -151,6 +152,7 @@ discoverToolchain = do
       gmpDef = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
   hasGmp <- exists gmpDef
   pure ({ runtimeArchive := rtDir ++ "/libidris_rt.a"
+        , runtimeBitcode := rtDir ++ "/idris_rt.thin.o"
         , jobsBin := rtDir ++ "/idris-llvm-jobs"
         , runtimeCheckedArchive := rtDir ++ "/libidris_rt_checked.a"
         , gmpArchive := if hasGmp then Just gmpDef else Nothing
