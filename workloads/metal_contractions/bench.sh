@@ -396,7 +396,6 @@ KIND_NORM: Dict[str, str] = {
     "dense_exact": "dense",
     "dense_f16_acc": "dense",
     "dense_blk64": "dense",
-    "dense_bf16_via_f16": "dense",
     "f16_acc_overflow": "f16_acc_overflow",
     "f16_acc_overflow_widened": "f16_acc_overflow_widened",
     "softmax_strict": "softmax",
@@ -406,7 +405,6 @@ KIND_NORM: Dict[str, str] = {
     "row_sum_i64": "row_sum_i64",
     "row_sum_bf16": "row_sum_bf16",
     "vocab_fused_s1": "vocab_fused_online",
-    "vocab_fused_s1_masked": "vocab_fused_online",
 }
 
 ZERO_K_KINDS = frozenset({
@@ -460,6 +458,7 @@ class SustainedOrder(Enum):
 
 @dataclasses.dataclass(frozen=True)
 class BenchRow:
+    clock: str
     name: str
     variant: str
     kind: str
@@ -588,7 +587,7 @@ def _parse_outcome(kind: str, m: int, status: str, p50_ms: float, note: str) -> 
     return RowOutcome.ERR
 
 
-def parse_row(raw: Dict[str, str]) -> BenchRow:
+def parse_row(raw: Dict[str, str], clock: str) -> BenchRow:
     name = (raw.get("name") or "").strip()
     variant = (raw.get("variant") or "spec").strip()
     kind = (raw.get("kind") or "").strip()
@@ -597,8 +596,13 @@ def parse_row(raw: Dict[str, str]) -> BenchRow:
     m = _parse_int(raw, "M", 0)
     n = _parse_int(raw, "N", 0)
     k = _parse_int(raw, "K", 0)
-    p50_ms = _parse_float(raw, "p50_ms", 0.0)
-    p95_ms = _parse_float(raw, "p95_ms", 0.0)
+    if "wall_p50_ms" in raw:
+        p50_ms = _parse_float(raw, "wall_p50_ms", 0.0)
+        p95_ms = _parse_float(raw, "wall_p95_ms", 0.0)
+        clock = "wall:" + raw["pacing_mode"]
+    else:
+        p50_ms = _parse_float(raw, "p50_ms", 0.0)
+        p95_ms = _parse_float(raw, "p95_ms", 0.0)
     launch_mode = (raw.get("launch_mode") or "-").strip() or "-"
     launch_rule = (raw.get("launch_rule") or "-").strip() or "-"
     outcome = _parse_outcome(kind, m, status, p50_ms, note)
@@ -607,6 +611,7 @@ def parse_row(raw: Dict[str, str]) -> BenchRow:
     if outcome is RowOutcome.PASS_EMPTY and status == "PASS":
         short_st = "EMPTY"
     return BenchRow(
+        clock=clock,
         name=name,
         variant=variant,
         kind=kind,
@@ -662,7 +667,7 @@ def parse_sustained_row(raw: Dict[str, str]) -> SustainedRow:
     raw_order = _first_col(raw, ("order", "direction", "pass_order", "pass", "rotation"))
     order, order_label = _parse_sustained_order(raw_order)
     kernel = _first_col(raw, ("kernel", "kernel_name", "name"), "-")
-    p50_ms = _parse_float(raw, "p50_ms", 0.0)
+    p50_ms = _parse_float(raw, "wall_p50_ms", 0.0)
     raw_status = _first_col(raw, ("status",)) or ("PASS" if p50_ms > 0.0 else "ERR")
     short_st = STATUS_SHORT.get(raw_status, raw_status[:5] or "-")
     return SustainedRow(
@@ -673,10 +678,10 @@ def parse_sustained_row(raw: Dict[str, str]) -> SustainedRow:
         status=raw_status,
         short_status=short_st,
         is_pass=(raw_status == "PASS" and p50_ms > 0.0),
-        step0_ms=_parse_float(raw, "step0_ms", 0.0),
-        step13_ms=_parse_float(raw, "step13_ms", 0.0),
+        step0_ms=_parse_float(raw, "step0_wall_ms", 0.0),
+        step13_ms=_parse_float(raw, "step13_wall_ms", 0.0),
         p50_ms=p50_ms,
-        p95_ms=_parse_float(raw, "p95_ms", 0.0),
+        p95_ms=_parse_float(raw, "wall_p95_ms", 0.0),
         tflops=_parse_float(raw, "tflops", 0.0),
         ring_mib=_parse_float(raw, "ring_mib", 0.0),
         peak_phys_mib=_parse_float(raw, "peak_phys_mib", 0.0),
@@ -684,12 +689,12 @@ def parse_sustained_row(raw: Dict[str, str]) -> SustainedRow:
     )
 
 
-def load_tsv(path: str) -> List[BenchRow]:
+def load_tsv(path: str, clock: str) -> List[BenchRow]:
     if not path or not os.path.exists(path):
         return []
     with open(path, "r", encoding="utf-8") as f:
         return [
-            parse_row(r)
+            parse_row(r, clock)
             for r in csv.DictReader(f, delimiter="\t")
             if any((v or "").strip() for v in r.values())
         ]
@@ -706,9 +711,9 @@ def load_sustained_tsv(path: str) -> List[SustainedRow]:
         ]
 
 
-base_rows = load_tsv(base_path)
-cur_rows = load_tsv(cur_path)
-mlx_rows = load_tsv(mlx_path)
+base_rows = load_tsv(base_path, "device")
+cur_rows = load_tsv(cur_path, "device")
+mlx_rows = load_tsv(mlx_path, "wall:continuous")
 sustained_rows = load_sustained_tsv(sustained_path)
 base_skipped = not base_path
 
@@ -725,25 +730,25 @@ def norm_k(k: str, kval: int) -> int:
 
 
 mlx_exact: Dict[Tuple[str, str, str, int, int, int], BenchRow] = {}
-mlx_by_in: Dict[Tuple[str, str, int, int, int], BenchRow] = {}
 for r in mlx_rows:
     if r.variant != "spec":
         continue
     nk_kind = norm_kind(r.kind)
     nk = norm_k(nk_kind, r.k)
     mlx_exact[(nk_kind, r.in_ty, r.out_ty, r.m, r.n, nk)] = r
-    mlx_by_in.setdefault((nk_kind, r.in_ty, r.m, r.n, nk), r)
 
 
 def lookup_mlx(r: Optional[BenchRow]) -> Optional[BenchRow]:
     if r is None or r.m == 0 or r.category is RowCategory.EMIT_ONLY:
         return None
+    # MLX rounds the projection before the activation. The fused Metal
+    # operation keeps its accumulator through the activation.
+    if r.kind in VOCAB_FUSED_S1_KINDS and r.in_ty != "f32":
+        return None
     nk_kind = norm_kind(r.kind)
     nk = norm_k(nk_kind, r.k)
     hit = mlx_exact.get((nk_kind, r.in_ty, r.out_ty, r.m, r.n, nk))
-    if hit is not None:
-        return hit
-    return mlx_by_in.get((nk_kind, r.in_ty, r.m, r.n, nk))
+    return hit if hit is not None and hit.clock == r.clock else None
 
 
 def fmt_geom(r: Optional[BenchRow]) -> str:
@@ -809,6 +814,8 @@ def fmt_opt_ratio(num: Optional[float], den: Optional[float]) -> str:
 
 
 def fmt_ratio(num: Optional[BenchRow], den: Optional[BenchRow]) -> str:
+    if num and den and num.clock != den.clock:
+        return "-"
     return fmt_opt_ratio(timed_p50(num), timed_p50(den))
 
 
@@ -816,7 +823,7 @@ def fmt_vs_base(b: Optional[BenchRow], c: Optional[BenchRow]) -> str:
     if b is None or c is None:
         return "-"
     if b.outcome is RowOutcome.PASS_TIMED and c.outcome is RowOutcome.PASS_TIMED:
-        return f"{b.p50_ms / c.p50_ms:.2f}x"
+        return fmt_ratio(b, c)
     if b.outcome in FAILING_OUTCOMES and c.outcome in PASSING_OUTCOMES:
         return "FIXED"
     if b.outcome in PASSING_OUTCOMES and c.outcome in FAILING_OUTCOMES:
@@ -1105,7 +1112,6 @@ def match_unblocked_dense(blk: BenchRow, dense_list: Sequence[BenchRow]) -> Opti
         dense_list,
         (
             lambda r: (r.in_ty, r.out_ty, r.m, r.n, r.k) == (blk.in_ty, blk.out_ty, blk.m, blk.n, blk.k),
-            lambda r: (r.in_ty, r.m, r.n, r.k) == (blk.in_ty, blk.m, blk.n, blk.k),
         ),
     )
 
@@ -1290,18 +1296,6 @@ def lookup_mlx_vocab_ms(s1: BenchRow) -> Tuple[Optional[float], str]:
     mx_fused_ms = timed_p50(mx_fused)
     if mx_fused_ms is not None:
         return mx_fused_ms, "fused"
-    mx_lm = (
-        mlx_exact.get(("dense", s1.in_ty, "f32", s1.m, s1.n, s1.k))
-        or mlx_by_in.get(("dense", s1.in_ty, s1.m, s1.n, s1.k))
-    )
-    mx_vo = (
-        mlx_exact.get(("vocab_online", "f32", "f32", s1.m, s1.n, 0))
-        or mlx_by_in.get(("vocab_online", "f32", s1.m, s1.n, 0))
-    )
-    lm_ms = timed_p50(mx_lm)
-    vo_ms = timed_p50(mx_vo)
-    if lm_ms is not None and vo_ms is not None:
-        return lm_ms + vo_ms, "lm+vo"
     return None, "-"
 
 
@@ -1328,9 +1322,9 @@ if vocab_s1_rows or vocab_s2_rows:
         s2 = match_vocab_s2(s1, vocab_s2_rows)
         if s2 is not None:
             matched_s2_names.add(s2.name)
-        s1_ms = timed_p50(s1)
-        s2_ms = timed_p50(s2)
-        tot_ms = (s1_ms + s2_ms) if (s1_ms is not None and s2_ms is not None) else None
+        s1_ms = kv_float(s1.note_kv, ("s1_wall_ms",))
+        s2_ms = kv_float(s1.note_kv, ("s2_wall_ms",))
+        tot_ms = timed_p50(s1)
         scr_kib = compute_vocab_scratch_kib(s1, s2)
         logits_mib = (s1.m * s1.n * 4) / (1024.0 * 1024.0)
         unfus_ms = lookup_unfused_vocab_ms(s1)
@@ -1386,7 +1380,7 @@ if vocab_s1_rows or vocab_s2_rows:
                 f"p50={fmt_ms(s2, 'p50')}ms perf={fmt_perf(s2)}"
             )
     print(
-        "Vocab legend: total_ms=s1_ms+s2_ms; scr_KiB=Stage 1->2 partial (max,sum,w,argmax) scratch KiB vs "
+        "Vocab total_ms is the median wall time across both dispatches. scr_KiB covers partial (max,sum,w,argmax) scratch vs "
         "log_MiB materialized FP32 logits (256.0 MiB at 256x262144); unfus_ms=lmhead+vocab_online; "
         "vs_unfus=unfus_ms/total_ms; vs_mlx=mlx_ms/total_ms."
     )
@@ -1632,8 +1626,8 @@ print(
     f"current={cur_peak:.1f}{sus_peak_part}  mlx={mlx_peak_s}"
 )
 print(
-    "Legend: st(b/c)=baseline/current status; vs_base=base_p50/cur_p50 (>1.0x faster); "
-    "vs_mlx=mlx_p50/cur_p50 (>1.0x faster than MLX); c/bdiag=bdiag_p50/cprod_p50."
+    "Current and MLX times are wall milliseconds. Historical device times are shown separately. "
+    "Ratios require matching clocks. Matching shape and dtypes alone cannot establish identical arithmetic."
 )
 PYEOF
 else

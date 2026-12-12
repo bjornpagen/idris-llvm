@@ -7,14 +7,19 @@
 //
 // Compiles every emitted `.metal` shader live with MTLLanguageVersion3_2 +
 // MTLMathModeSafe, verifies outputs against an independent CPU FP64/FP32 oracle,
-// dispatches watchdog-safe per-command-buffer timings (warmups + runs), and
-// tracks exact macOS physical footprint (`TASK_VM_INFO.phys_footprint`).
+// records strictly separated monotonic wall elapsed (`steady_clock`) and hardware
+// GPU timestamps (`GPUEndTime - GPUStartTime`) with exact run completion counts,
+// defaults to continuous dispatch (`--pace-ms 0`; optional `--pace-ms <N>` labels
+// paced runs explicitly), and tracks exact macOS physical footprint
+// (`TASK_VM_INFO.phys_footprint` + `RUSAGE_INFO_V4.ri_lifetime_max_phys_footprint`).
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <libproc.h>
 #include <mach/mach.h>
 #include <mach/task_info.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <bit>
@@ -356,6 +361,53 @@ struct ManifestRow {
   std::string metalFile;
 };
 
+// Pacing policy parsed once at the CLI boundary. Continuous (paceMs == 0) is
+// always the default; paced experiments require explicit --pace-ms <N> and are
+// stamped in every row so paced numbers cannot be misread as continuous runs.
+struct PacingConfig {
+  enum class Mode : uint8_t {
+    Continuous,
+    Paced,
+  };
+  Mode mode = Mode::Continuous;
+  uint64_t paceMs = 0;
+
+  static constexpr PacingConfig continuous() { return {Mode::Continuous, 0u}; }
+  static constexpr PacingConfig fromMs(uint64_t ms) {
+    return (ms == 0u) ? continuous() : PacingConfig{Mode::Paced, ms};
+  }
+
+  std::string label() const {
+    if (mode == Mode::Continuous) return "continuous";
+    return "paced_" + std::to_string(paceMs) + "ms";
+  }
+
+  void sleepBetweenRuns() const {
+    if (mode == Mode::Paced && paceMs > 0u) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(paceMs));
+    }
+  }
+};
+
+struct RunAccounting {
+  uint64_t warmups = 0;       // warmup iterations completed cleanly
+  uint64_t startedRuns = 0;   // timed runs started
+  uint64_t completedRuns = 0; // timed runs completed cleanly
+  uint64_t failedRuns = 0;    // failed runs/dispatches (never omitted from denominator)
+  uint64_t cmdBufs = 0;       // MTLCommandBuffers committed during timed phase
+  uint64_t cpuWaits = 0;      // waitUntilCompleted calls during timed phase
+};
+
+// Strictly separate clock domains: monotonic steady_clock wall time is primary;
+// Metal hardware GPU timestamps (GPUEndTime - GPUStartTime) are secondary and
+// remain empty whenever unavailable — never falling back to wall time.
+struct ClockSummary {
+  std::optional<double> wallP50Ms;
+  std::optional<double> wallP95Ms;
+  std::optional<double> gpuP50Ms;
+  std::optional<double> gpuP95Ms;
+};
+
 struct KernelResult {
   std::string label;
   std::string name;
@@ -371,22 +423,25 @@ struct KernelResult {
   bool usesMma = false;
   bool usesWarp = false;
   uint64_t tileM = 0, tileN = 0, tileK = 0;
+  std::string pacingMode = "continuous";
   RunStatus status = RunStatus::Fail;
   double compileMs = 0.0;
-  double p50Ms = 0.0;
-  double p95Ms = 0.0;
+  RunAccounting counts;
+  ClockSummary timing;
   double tflops = 0.0;
   double gbps = 0.0;
   double maxAbsErr = 0.0;
   double relL2Err = 0.0;
   uint64_t nanInfCount = 0;
   uint64_t verifiedElems = 0;
+  double physFootprintMiB = 0.0;
   double peakPhysMiB = 0.0;
   double deltaPhysMiB = 0.0;
   std::string note;
 };
 
-KernelResult makeBaseResult(const ManifestRow &row, const std::string &label) {
+KernelResult makeBaseResult(const ManifestRow &row, const std::string &label,
+                            const PacingConfig &pacing) {
   KernelResult res;
   res.label = label;
   res.name = row.name;
@@ -402,6 +457,7 @@ KernelResult makeBaseResult(const ManifestRow &row, const std::string &label) {
   res.usesMma = row.usesMma;
   res.usesWarp = row.usesWarp;
   res.tileM = row.tileM; res.tileN = row.tileN; res.tileK = row.tileK;
+  res.pacingMode = pacing.label();
   return res;
 }
 
@@ -762,21 +818,34 @@ struct PhysMemSample {
 };
 
 PhysMemSample samplePhysFootprint() {
+  constexpr double kMiB = 1024.0 * 1024.0;
+  double cur = 0.0;
+  double peak = 0.0;
+
   task_vm_info_data_t vm{};
   mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
   if (task_info(mach_task_self(), TASK_VM_INFO,
                 reinterpret_cast<task_info_t>(&vm), &count) == KERN_SUCCESS) {
-    constexpr double kMiB = 1024.0 * 1024.0;
-    double cur = static_cast<double>(vm.phys_footprint) / kMiB;
-    double peak = cur;
+    cur = static_cast<double>(vm.phys_footprint) / kMiB;
+    peak = cur;
 #ifdef TASK_VM_INFO_REV2_COUNT
     if (count >= TASK_VM_INFO_REV2_COUNT) {
-      peak = std::max(cur, static_cast<double>(vm.ledger_phys_footprint_peak) / kMiB);
+      peak = std::max(peak, static_cast<double>(vm.ledger_phys_footprint_peak) / kMiB);
     }
 #endif
-    return {cur, peak};
   }
-  return {};
+
+  // proc_pid_rusage(RUSAGE_INFO_V4) captures kernel-tracked lifetime peak
+  // physical footprint even when unprivileged TASK_VM_INFO omits ledger peak.
+  rusage_info_v4 ru{};
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4,
+                      reinterpret_cast<rusage_info_t *>(&ru)) == 0) {
+    if (cur == 0.0) {
+      cur = static_cast<double>(ru.ri_phys_footprint) / kMiB;
+    }
+    peak = std::max(peak, static_cast<double>(ru.ri_lifetime_max_phys_footprint) / kMiB);
+  }
+  return {cur, peak};
 }
 
 double percentile(std::vector<double> vals, double q) {
@@ -789,7 +858,38 @@ double percentile(std::vector<double> vals, double q) {
   return vals[lo] * (1.0 - frac) + vals[hi] * frac;
 }
 
-std::string sanitizeOneLine(std::string s, size_t maxLen = 180) {
+ClockSummary summarizeClocks(const std::vector<double> &wallMs,
+                             const std::vector<double> &gpuMs,
+                             uint64_t completedRuns) {
+  ClockSummary cs;
+  if (!wallMs.empty()) {
+    cs.wallP50Ms = percentile(wallMs, 0.50);
+    cs.wallP95Ms = percentile(wallMs, 0.95);
+  }
+  // Emit hardware GPU percentiles only when every completed run reported valid
+  // GPUStartTime/GPUEndTime timestamps so missing samples cannot skew medians.
+  if (!gpuMs.empty() && gpuMs.size() == static_cast<size_t>(completedRuns)) {
+    cs.gpuP50Ms = percentile(gpuMs, 0.50);
+    cs.gpuP95Ms = percentile(gpuMs, 0.95);
+  }
+  return cs;
+}
+
+std::string formatOptMs(const std::optional<double> &v, int prec) {
+  if (!v) return "na";
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(prec) << *v;
+  return os.str();
+}
+
+std::string formatRunDenom(const RunAccounting &c) {
+  std::ostringstream os;
+  os << c.completedRuns << "/" << c.startedRuns;
+  if (c.failedRuns > 0u) os << "!";
+  return os.str();
+}
+
+std::string sanitizeOneLine(std::string s, size_t maxLen = 320) {
   for (char &c : s) {
     if (c == '\n' || c == '\r' || c == '\t') c = ' ';
   }
@@ -2767,7 +2867,11 @@ OracleMetrics verifyScSparseTop64(const ManifestRow &row,
 // ---------------------------------------------------------------------------
 
 void computeThroughput(KernelResult &res) {
-  if (res.p50Ms <= 0.0) return;
+  if (res.status == RunStatus::RuntimeFail ||
+      !res.timing.wallP50Ms || *res.timing.wallP50Ms <= 0.0) {
+    return;
+  }
+  const double wallMs = *res.timing.wallP50Ms;
   const double inB  = static_cast<double>(dtypeInfo(res.inTy).elemBytes);
   const double outB = static_cast<double>(dtypeInfo(res.outTy).elemBytes);
   const double M = static_cast<double>(res.M);
@@ -2833,8 +2937,8 @@ void computeThroughput(KernelResult &res) {
     case KernelKind::EmitOnly:
       return;
   }
-  res.tflops = flops / (res.p50Ms * 1e9);
-  res.gbps = bytes / (res.p50Ms * 1e6);
+  res.tflops = flops / (wallMs * 1e9);
+  res.gbps = bytes / (wallMs * 1e6);
 }
 
 // ---------------------------------------------------------------------------
@@ -2879,10 +2983,12 @@ std::string appendMetaNote(const std::string &baseNote, const std::string &metaN
 }
 
 KernelResult inspectEmitOnly(const ManifestRow &row, const std::string &label,
+                             const PacingConfig &pacing,
                              const std::filesystem::path &metalPath) {
-  KernelResult res = makeBaseResult(row, label);
+  KernelResult res = makeBaseResult(row, label, pacing);
 
   const PhysMemSample pm = samplePhysFootprint();
+  res.physFootprintMiB = pm.curMiB;
   res.peakPhysMiB = pm.curMiB;
 
   std::ifstream ifs(metalPath);
@@ -3438,56 +3544,69 @@ void bindKernelArgs(id<MTLComputeCommandEncoder> enc,
   }
 }
 
-struct DispatchOutcome {
-  bool ok = false;
-  double gpuMs = 0.0;
+// Strictly separate wall and hardware GPU timestamps; an error carries no
+// timing payload, and missing GPU timestamps remain std::nullopt rather than
+// silently aliasing steady_clock wall time.
+struct DispatchTiming {
+  double wallMs = 0.0;
+  std::optional<double> gpuMs;
+};
+
+struct DispatchError {
   std::string errMsg;
 };
 
+using DispatchOutcome = std::variant<DispatchTiming, DispatchError>;
+
+std::string formatCmdBufError(id<MTLCommandBuffer> cb) {
+  std::ostringstream os;
+  os << "cmdbuf_status=" << static_cast<int>(cb.status);
+  if (cb.error) {
+    const char *dom = cb.error.domain ? [cb.error.domain UTF8String] : "";
+    const char *desc = cb.error.localizedDescription ? [cb.error.localizedDescription UTF8String] : "";
+    os << ":" << dom << "(" << static_cast<long>(cb.error.code) << "):"
+       << sanitizeOneLine(desc, 220);
+  }
+  return os.str();
+}
+
 DispatchOutcome dispatchOnce(id<MTLCommandQueue> queue, id<MTLComputePipelineState> pso,
                              const KernelBuffers &kb,
-                             const ScalarBindings &scalars, const ValidGrid &grid) {
-  DispatchOutcome out;
+                             const ScalarBindings &scalars, const ValidGrid &grid,
+                             RunAccounting *timedCounts = nullptr) {
   @autoreleasepool {
     const auto w0 = Clock::now();
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     if (!cb) {
-      out.errMsg = "commandBuffer_nil";
-      return out;
+      return DispatchError{"commandBuffer_nil"};
     }
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (!enc) {
-      out.errMsg = "computeCommandEncoder_nil";
-      return out;
+      return DispatchError{"computeCommandEncoder_nil"};
     }
     [enc setComputePipelineState:pso];
     bindKernelArgs(enc, kb, scalars);
     [enc dispatchThreadgroups:MTLSizeMake(grid.gX, grid.gY, grid.gZ)
         threadsPerThreadgroup:MTLSizeMake(grid.bX, grid.bY, grid.bZ)];
     [enc endEncoding];
+    if (timedCounts) ++timedCounts->cmdBufs;
     [cb commit];
+    if (timedCounts) ++timedCounts->cpuWaits;
     [cb waitUntilCompleted];
     const auto w1 = Clock::now();
 
     if (cb.status != MTLCommandBufferStatusCompleted) {
-      std::ostringstream os;
-      os << "cmdbuf_status=" << static_cast<int>(cb.status);
-      if (cb.error) {
-        os << ":" << sanitizeOneLine([[cb.error localizedDescription] UTF8String], 120);
-      }
-      out.errMsg = os.str();
-      return out;
+      return DispatchError{formatCmdBufError(cb)};
     }
+    DispatchTiming t;
+    t.wallMs = std::chrono::duration<double, std::milli>(w1 - w0).count();
     const double gpuStart = cb.GPUStartTime;
     const double gpuEnd = cb.GPUEndTime;
     if (gpuStart > 0.0 && gpuEnd >= gpuStart) {
-      out.gpuMs = (gpuEnd - gpuStart) * 1000.0;
-    } else {
-      out.gpuMs = std::chrono::duration<double, std::milli>(w1 - w0).count();
+      t.gpuMs = (gpuEnd - gpuStart) * 1000.0;
     }
-    out.ok = true;
+    return t;
   }
-  return out;
 }
 
 OracleMetrics runOracle(const ManifestRow &row, const KernelBuffers &kb) {
@@ -3585,15 +3704,24 @@ OracleMetrics runOracle(const ManifestRow &row, const KernelBuffers &kb) {
   }
 }
 
+void recordResultMemory(KernelResult &res, double beforeMiB, double &peakMiB) {
+  const PhysMemSample now = samplePhysFootprint();
+  peakMiB = std::max(peakMiB, now.curMiB);
+  res.physFootprintMiB = now.curMiB;
+  res.peakPhysMiB = peakMiB;
+  res.deltaPhysMiB = std::max(0.0, peakMiB - beforeMiB);
+}
+
 KernelResult executeVocabFusedPipeline(
     id<MTLCommandQueue> queue,
     id<MTLComputePipelineState> psoS1, id<MTLComputePipelineState> psoS2,
     const ManifestRow &row, const KernelBuffers &kb,
     const ScalarBindings &scalarsS1, const ValidGrid &gridS1,
     const ScalarBindings &scalarsS2, const ValidGrid &gridS2,
-    const std::string &label, double compileMs, const std::string &shaderMetaNote,
-    int warmups, int runs, double beforeMiB, double &peakMiB) {
-  KernelResult res = makeBaseResult(row, label);
+    const std::string &label, const PacingConfig &pacing,
+    double compileMs, const std::string &shaderMetaNote,
+    uint64_t warmups, uint64_t runs, double beforeMiB, double &peakMiB) {
+  KernelResult res = makeBaseResult(row, label, pacing);
   res.gridX = gridS1.gX; res.gridY = gridS1.gY; res.gridZ = gridS1.gZ;
   res.blockX = gridS1.bX; res.blockY = gridS1.bY; res.blockZ = gridS1.bZ;
   res.compileMs = compileMs;
@@ -3606,8 +3734,7 @@ KernelResult executeVocabFusedPipeline(
       res.note = std::string(stage) + "_bad_launch(tgThreads=" +
                  std::to_string(static_cast<uint64_t>(tgThreads)) +
                  ",max=" + std::to_string(maxTg) + ")";
-      res.peakPhysMiB = peakMiB;
-      res.deltaPhysMiB = std::max(0.0, peakMiB - beforeMiB);
+      recordResultMemory(res, beforeMiB, peakMiB);
       return false;
     }
     return true;
@@ -3630,20 +3757,20 @@ KernelResult executeVocabFusedPipeline(
   // Dedicated 2-dispatch verification on freshly poisoned partials & outputs.
   poisonOutputs(row, kb);
   const DispatchOutcome v1 = dispatchOnce(queue, psoS1, kb, scalarsS1, gridS1);
-  if (!v1.ok) {
+  if (const auto *err = std::get_if<DispatchError>(&v1)) {
     res.status = RunStatus::RuntimeFail;
-    res.note = "s1_verify:" + v1.errMsg;
-    res.peakPhysMiB = std::max(peakMiB, samplePhysFootprint().curMiB);
-    res.deltaPhysMiB = std::max(0.0, res.peakPhysMiB - beforeMiB);
+    res.counts.failedRuns = 1u;
+    res.note = appendMetaNote("s1_verify:" + err->errMsg, shaderMetaNote);
+    recordResultMemory(res, beforeMiB, peakMiB);
     return res;
   }
   const DispatchOutcome v2 = dispatchOnce(queue, psoS2, kbS2, scalarsS2, gridS2);
   peakMiB = std::max(peakMiB, samplePhysFootprint().curMiB);
-  if (!v2.ok) {
+  if (const auto *err = std::get_if<DispatchError>(&v2)) {
     res.status = RunStatus::RuntimeFail;
-    res.note = "s2_verify:" + v2.errMsg;
-    res.peakPhysMiB = peakMiB;
-    res.deltaPhysMiB = std::max(0.0, peakMiB - beforeMiB);
+    res.counts.failedRuns = 1u;
+    res.note = appendMetaNote("s2_verify:" + err->errMsg, shaderMetaNote);
+    recordResultMemory(res, beforeMiB, peakMiB);
     return res;
   }
 
@@ -3654,86 +3781,123 @@ KernelResult executeVocabFusedPipeline(
   res.verifiedElems = om.verifiedElems;
   res.status = om.passed ? RunStatus::Pass : RunStatus::Fail;
   res.note = om.note;
+  pacing.sleepBetweenRuns();
 
-  // Watchdog-safe warmup + timed back-to-back Stage-1 + Stage-2 runs.
-  for (int w = 0; w < warmups; ++w) {
+  // Warmup Stage-1 + Stage-2 runs; stop immediately on any device error.
+  for (uint64_t w = 0; w < warmups; ++w) {
     const DispatchOutcome d1 = dispatchOnce(queue, psoS1, kb, scalarsS1, gridS1);
-    if (!d1.ok) {
+    if (const auto *err = std::get_if<DispatchError>(&d1)) {
       res.status = RunStatus::RuntimeFail;
-      res.note = "s1_warmup_" + std::to_string(w) + ":" + d1.errMsg;
-      res.peakPhysMiB = std::max(peakMiB, samplePhysFootprint().curMiB);
-      res.deltaPhysMiB = std::max(0.0, res.peakPhysMiB - beforeMiB);
+      res.counts.failedRuns = 1u;
+      res.note = appendMetaNote("s1_warmup_" + std::to_string(w) + "/" +
+                                std::to_string(warmups) + ":" + err->errMsg,
+                                shaderMetaNote);
+      recordResultMemory(res, beforeMiB, peakMiB);
       return res;
     }
     const DispatchOutcome d2 = dispatchOnce(queue, psoS2, kbS2, scalarsS2, gridS2);
-    if (!d2.ok) {
+    if (const auto *err = std::get_if<DispatchError>(&d2)) {
       res.status = RunStatus::RuntimeFail;
-      res.note = "s2_warmup_" + std::to_string(w) + ":" + d2.errMsg;
-      res.peakPhysMiB = std::max(peakMiB, samplePhysFootprint().curMiB);
-      res.deltaPhysMiB = std::max(0.0, res.peakPhysMiB - beforeMiB);
+      res.counts.failedRuns = 1u;
+      res.note = appendMetaNote("s2_warmup_" + std::to_string(w) + "/" +
+                                std::to_string(warmups) + ":" + err->errMsg,
+                                shaderMetaNote);
+      recordResultMemory(res, beforeMiB, peakMiB);
       return res;
     }
+    ++res.counts.warmups;
+    pacing.sleepBetweenRuns();
   }
 
-  std::vector<double> s1TimesMs;
-  std::vector<double> s2TimesMs;
-  std::vector<double> totTimesMs;
-  s1TimesMs.reserve(static_cast<size_t>(std::max(1, runs)));
-  s2TimesMs.reserve(static_cast<size_t>(std::max(1, runs)));
-  totTimesMs.reserve(static_cast<size_t>(std::max(1, runs)));
-  for (int r = 0; r < runs; ++r) {
-    const DispatchOutcome d1 = dispatchOnce(queue, psoS1, kb, scalarsS1, gridS1);
-    if (!d1.ok) {
+  std::vector<double> s1WallMs;
+  std::vector<double> s2WallMs;
+  std::vector<double> totWallMs;
+  std::vector<double> s1GpuMs;
+  std::vector<double> s2GpuMs;
+  std::vector<double> totGpuMs;
+  s1WallMs.reserve(static_cast<size_t>(std::max<uint64_t>(1u, runs)));
+  s2WallMs.reserve(static_cast<size_t>(std::max<uint64_t>(1u, runs)));
+  totWallMs.reserve(static_cast<size_t>(std::max<uint64_t>(1u, runs)));
+  s1GpuMs.reserve(static_cast<size_t>(std::max<uint64_t>(1u, runs)));
+  s2GpuMs.reserve(static_cast<size_t>(std::max<uint64_t>(1u, runs)));
+  totGpuMs.reserve(static_cast<size_t>(std::max<uint64_t>(1u, runs)));
+
+  for (uint64_t r = 0; r < runs; ++r) {
+    ++res.counts.startedRuns;
+    const auto runW0 = Clock::now();
+    const DispatchOutcome d1 = dispatchOnce(queue, psoS1, kb, scalarsS1, gridS1, &res.counts);
+    if (const auto *err = std::get_if<DispatchError>(&d1)) {
+      ++res.counts.failedRuns;
       res.status = RunStatus::RuntimeFail;
-      res.note = "s1_run_" + std::to_string(r) + ":" + d1.errMsg;
-      res.peakPhysMiB = std::max(peakMiB, samplePhysFootprint().curMiB);
-      res.deltaPhysMiB = std::max(0.0, res.peakPhysMiB - beforeMiB);
+      res.timing = summarizeClocks(totWallMs, totGpuMs, res.counts.completedRuns);
+      res.note = appendMetaNote("s1_run_" + std::to_string(r) + "/" +
+                                std::to_string(runs) + ":" + err->errMsg,
+                                shaderMetaNote);
+      recordResultMemory(res, beforeMiB, peakMiB);
       return res;
     }
-    const DispatchOutcome d2 = dispatchOnce(queue, psoS2, kbS2, scalarsS2, gridS2);
-    if (!d2.ok) {
+    const DispatchOutcome d2 = dispatchOnce(queue, psoS2, kbS2, scalarsS2, gridS2, &res.counts);
+    if (const auto *err = std::get_if<DispatchError>(&d2)) {
+      ++res.counts.failedRuns;
       res.status = RunStatus::RuntimeFail;
-      res.note = "s2_run_" + std::to_string(r) + ":" + d2.errMsg;
-      res.peakPhysMiB = std::max(peakMiB, samplePhysFootprint().curMiB);
-      res.deltaPhysMiB = std::max(0.0, res.peakPhysMiB - beforeMiB);
+      res.timing = summarizeClocks(totWallMs, totGpuMs, res.counts.completedRuns);
+      res.note = appendMetaNote("s2_run_" + std::to_string(r) + "/" +
+                                std::to_string(runs) + ":" + err->errMsg,
+                                shaderMetaNote);
+      recordResultMemory(res, beforeMiB, peakMiB);
       return res;
     }
-    s1TimesMs.push_back(d1.gpuMs);
-    s2TimesMs.push_back(d2.gpuMs);
-    totTimesMs.push_back(d1.gpuMs + d2.gpuMs);
+    const auto runW1 = Clock::now();
+    ++res.counts.completedRuns;
+
+    const auto &t1 = std::get<DispatchTiming>(d1);
+    const auto &t2 = std::get<DispatchTiming>(d2);
+    const double runWallMs = std::chrono::duration<double, std::milli>(runW1 - runW0).count();
+    s1WallMs.push_back(t1.wallMs);
+    s2WallMs.push_back(t2.wallMs);
+    totWallMs.push_back(runWallMs);
+    if (t1.gpuMs && t2.gpuMs) {
+      s1GpuMs.push_back(*t1.gpuMs);
+      s2GpuMs.push_back(*t2.gpuMs);
+      totGpuMs.push_back(*t1.gpuMs + *t2.gpuMs);
+    }
+    pacing.sleepBetweenRuns();
   }
 
-  peakMiB = std::max(peakMiB, samplePhysFootprint().curMiB);
-  const double s1P50 = percentile(s1TimesMs, 0.50);
-  const double s2P50 = percentile(s2TimesMs, 0.50);
-  res.p50Ms = percentile(totTimesMs, 0.50);
-  res.p95Ms = percentile(totTimesMs, 0.95);
+  res.timing = summarizeClocks(totWallMs, totGpuMs, res.counts.completedRuns);
   computeThroughput(res);
 
+  const double s1WallP50 = percentile(s1WallMs, 0.50);
+  const double s2WallP50 = percentile(s2WallMs, 0.50);
   const double scratchKiB = static_cast<double>(row.M * kb.numChunks * 16u) / 1024.0;
   const double logitsKiB = static_cast<double>(row.M * row.N * 4u) / 1024.0;
   std::ostringstream noteOs;
   if (!res.note.empty()) noteOs << res.note << ";";
-  noteOs << "s1_ms=" << std::fixed << std::setprecision(3) << s1P50
-         << ",s2_ms=" << std::fixed << std::setprecision(3) << s2P50
-         << ",total_ms=" << std::fixed << std::setprecision(3) << (s1P50 + s2P50)
-         << ",scratch_kib=" << std::fixed << std::setprecision(1) << scratchKiB
+  noteOs << "s1_wall_ms=" << std::fixed << std::setprecision(3) << s1WallP50
+         << ",s2_wall_ms=" << std::fixed << std::setprecision(3) << s2WallP50
+         << ",total_wall_ms=" << std::fixed << std::setprecision(3)
+         << (res.timing.wallP50Ms ? *res.timing.wallP50Ms : 0.0);
+  if (totGpuMs.size() == static_cast<size_t>(res.counts.completedRuns) && !totGpuMs.empty()) {
+    noteOs << ",s1_gpu_ms=" << std::fixed << std::setprecision(3) << percentile(s1GpuMs, 0.50)
+           << ",s2_gpu_ms=" << std::fixed << std::setprecision(3) << percentile(s2GpuMs, 0.50)
+           << ",total_gpu_ms=" << std::fixed << std::setprecision(3) << *res.timing.gpuP50Ms;
+  }
+  noteOs << ",scratch_kib=" << std::fixed << std::setprecision(1) << scratchKiB
          << ",logits_kib=" << std::fixed << std::setprecision(1) << logitsKiB;
   res.note = appendMetaNote(noteOs.str(), shaderMetaNote);
 
-  res.peakPhysMiB = peakMiB;
-  res.deltaPhysMiB = std::max(0.0, peakMiB - beforeMiB);
+  recordResultMemory(res, beforeMiB, peakMiB);
   return res;
 }
 
 KernelResult executeKernel(
     id<MTLCommandQueue> queue, id<MTLComputePipelineState> pso,
     const ManifestRow &row, const KernelBuffers &kb, const ScalarBindings &scalars,
-    const std::string &label, const ValidGrid &grid,
-    double compileMs, const std::string &shaderMetaNote, int warmups, int runs,
+    const std::string &label, const PacingConfig &pacing, const ValidGrid &grid,
+    double compileMs, const std::string &shaderMetaNote, uint64_t warmups, uint64_t runs,
     double beforeMiB, double &peakMiB,
     PackTimingCache &packCache) {
-  KernelResult res = makeBaseResult(row, label);
+  KernelResult res = makeBaseResult(row, label, pacing);
   res.gridX = grid.gX; res.gridY = grid.gY; res.gridZ = grid.gZ;
   res.blockX = grid.bX; res.blockY = grid.bY; res.blockZ = grid.bZ;
   res.compileMs = compileMs;
@@ -3745,8 +3909,7 @@ KernelResult executeKernel(
     res.status = RunStatus::RuntimeFail;
     res.note = "bad_launch(tgThreads=" + std::to_string(static_cast<uint64_t>(tgThreads)) +
                ",max=" + std::to_string(maxTg) + ")";
-    res.peakPhysMiB = peakMiB;
-    res.deltaPhysMiB = std::max(0.0, peakMiB - beforeMiB);
+    recordResultMemory(res, beforeMiB, peakMiB);
     return res;
   }
 
@@ -3754,11 +3917,11 @@ KernelResult executeKernel(
   poisonOutputs(row, kb);
   const DispatchOutcome verifyDisp = dispatchOnce(queue, pso, kb, scalars, grid);
   peakMiB = std::max(peakMiB, samplePhysFootprint().curMiB);
-  if (!verifyDisp.ok) {
+  if (const auto *err = std::get_if<DispatchError>(&verifyDisp)) {
     res.status = RunStatus::RuntimeFail;
-    res.note = verifyDisp.errMsg;
-    res.peakPhysMiB = peakMiB;
-    res.deltaPhysMiB = std::max(0.0, peakMiB - beforeMiB);
+    res.counts.failedRuns = 1u;
+    res.note = appendMetaNote("verify:" + err->errMsg, shaderMetaNote);
+    recordResultMemory(res, beforeMiB, peakMiB);
     return res;
   }
 
@@ -3769,63 +3932,76 @@ KernelResult executeKernel(
   res.verifiedElems = om.verifiedElems;
   res.status = om.passed ? RunStatus::Pass : RunStatus::Fail;
   res.note = om.note;
+  pacing.sleepBetweenRuns();
 
-  // Watchdog-safe warmup + timed runs (each in its own MTLCommandBuffer).
-  for (int w = 0; w < warmups; ++w) {
+  // Warmups; stop immediately on any device error.
+  for (uint64_t w = 0; w < warmups; ++w) {
     const DispatchOutcome d = dispatchOnce(queue, pso, kb, scalars, grid);
-    if (!d.ok) {
+    if (const auto *err = std::get_if<DispatchError>(&d)) {
       res.status = RunStatus::RuntimeFail;
-      res.note = "warmup_" + std::to_string(w) + ":" + d.errMsg;
-      res.peakPhysMiB = std::max(peakMiB, samplePhysFootprint().curMiB);
-      res.deltaPhysMiB = std::max(0.0, res.peakPhysMiB - beforeMiB);
+      res.counts.failedRuns = 1u;
+      res.note = appendMetaNote("warmup_" + std::to_string(w) + "/" +
+                                std::to_string(warmups) + ":" + err->errMsg,
+                                shaderMetaNote);
+      recordResultMemory(res, beforeMiB, peakMiB);
       return res;
     }
+    ++res.counts.warmups;
+    pacing.sleepBetweenRuns();
   }
 
+  std::vector<double> wallTimesMs;
   std::vector<double> gpuTimesMs;
-  gpuTimesMs.reserve(static_cast<size_t>(std::max(1, runs)));
-  for (int r = 0; r < runs; ++r) {
-    const DispatchOutcome d = dispatchOnce(queue, pso, kb, scalars, grid);
-    if (!d.ok) {
+  wallTimesMs.reserve(static_cast<size_t>(std::max<uint64_t>(1u, runs)));
+  gpuTimesMs.reserve(static_cast<size_t>(std::max<uint64_t>(1u, runs)));
+  for (uint64_t r = 0; r < runs; ++r) {
+    ++res.counts.startedRuns;
+    const DispatchOutcome d = dispatchOnce(queue, pso, kb, scalars, grid, &res.counts);
+    if (const auto *err = std::get_if<DispatchError>(&d)) {
+      ++res.counts.failedRuns;
       res.status = RunStatus::RuntimeFail;
-      res.note = "run_" + std::to_string(r) + ":" + d.errMsg;
-      res.peakPhysMiB = std::max(peakMiB, samplePhysFootprint().curMiB);
-      res.deltaPhysMiB = std::max(0.0, res.peakPhysMiB - beforeMiB);
+      res.timing = summarizeClocks(wallTimesMs, gpuTimesMs, res.counts.completedRuns);
+      res.note = appendMetaNote("run_" + std::to_string(r) + "/" +
+                                std::to_string(runs) + ":" + err->errMsg,
+                                shaderMetaNote);
+      recordResultMemory(res, beforeMiB, peakMiB);
       return res;
     }
-    gpuTimesMs.push_back(d.gpuMs);
+    const auto &t = std::get<DispatchTiming>(d);
+    ++res.counts.completedRuns;
+    wallTimesMs.push_back(t.wallMs);
+    if (t.gpuMs) gpuTimesMs.push_back(*t.gpuMs);
+    pacing.sleepBetweenRuns();
   }
 
-  peakMiB = std::max(peakMiB, samplePhysFootprint().curMiB);
-  res.p50Ms = percentile(gpuTimesMs, 0.50);
-  res.p95Ms = percentile(gpuTimesMs, 0.95);
+  res.timing = summarizeClocks(wallTimesMs, gpuTimesMs, res.counts.completedRuns);
   computeThroughput(res);
 
   res.note = appendMetaNote(res.note, shaderMetaNote);
 
-  if (row.kind == KernelKind::PackBlk64 && res.status == RunStatus::Pass) {
-    packCache.record(row.inTy, row.M, row.N, res.p50Ms);
+  if (row.kind == KernelKind::PackBlk64 && res.status == RunStatus::Pass && res.timing.wallP50Ms) {
+    packCache.record(row.inTy, row.M, row.N, *res.timing.wallP50Ms);
   } else if (row.kind == KernelKind::DenseBlk64) {
     res.note = formatDenseBlk64Note(row.inTy, row.N, row.K, packCache, res.note);
   }
 
-  res.peakPhysMiB = peakMiB;
-  res.deltaPhysMiB = std::max(0.0, peakMiB - beforeMiB);
+  recordResultMemory(res, beforeMiB, peakMiB);
   return res;
 }
 
 void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                     const ManifestRow &row, const std::string &label,
+                    const PacingConfig &pacing,
                     const std::filesystem::path &manifestDir,
                     const ManifestRow *s2RowOrNull,
                     Stage2PipelineCache &s2Cache,
                     PackTimingCache &packCache,
-                    int warmups, int runs,
+                    uint64_t warmups, uint64_t runs,
                     std::vector<KernelResult> &allResults,
                     double &globalPeakMiB) {
   const std::filesystem::path metalPath = resolveMetalPath(manifestDir, row.metalFile);
   if (row.kind == KernelKind::EmitOnly) {
-    KernelResult r = inspectEmitOnly(row, label, metalPath);
+    KernelResult r = inspectEmitOnly(row, label, pacing, metalPath);
     globalPeakMiB = std::max(globalPeakMiB, r.peakPhysMiB);
     allResults.push_back(std::move(r));
     return;
@@ -3841,7 +4017,7 @@ void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
 
     auto makeFail = [&](RunStatus st, double compileMs, const std::string &msg,
                         bool zeroSubmittedGrid = false) {
-      KernelResult res = makeBaseResult(row, label);
+      KernelResult res = makeBaseResult(row, label, pacing);
       if (zeroSubmittedGrid) {
         res.gridX = 0; res.gridY = 0; res.gridZ = 0;
       }
@@ -3850,6 +4026,7 @@ void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
       const PhysMemSample now = samplePhysFootprint();
       localPeakMiB = std::max(localPeakMiB, now.curMiB);
       globalPeakMiB = std::max({globalPeakMiB, localPeakMiB, now.lifetimePeakMiB});
+      res.physFootprintMiB = now.curMiB;
       res.peakPhysMiB = localPeakMiB;
       res.deltaPhysMiB = std::max(0.0, localPeakMiB - before.curMiB);
       res.note = sanitizeOneLine(msg);
@@ -3878,17 +4055,18 @@ void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
               allResults.push_back(makeFail(RunStatus::RuntimeFail, cs.compileMs, msg, true));
             },
             [&](const EmptyNoOp &noop) {
-              KernelResult res = makeBaseResult(row, label);
+              KernelResult res = makeBaseResult(row, label, pacing);
               res.gridX = 0; res.gridY = 0; res.gridZ = 0;
               res.blockX = noop.bX; res.blockY = noop.bY; res.blockZ = noop.bZ;
               res.compileMs = cs.compileMs;
               res.status = RunStatus::Pass;
-              res.p50Ms = 0.0;
-              res.p95Ms = 0.0;
+              res.timing.wallP50Ms = 0.0;
+              res.timing.wallP95Ms = 0.0;
               res.note = "empty_noop";
               const PhysMemSample now = samplePhysFootprint();
               localPeakMiB = std::max(localPeakMiB, now.curMiB);
               globalPeakMiB = std::max({globalPeakMiB, localPeakMiB, now.lifetimePeakMiB});
+              res.physFootprintMiB = now.curMiB;
               res.peakPhysMiB = localPeakMiB;
               res.deltaPhysMiB = std::max(0.0, localPeakMiB - before.curMiB);
               allResults.push_back(std::move(res));
@@ -3927,7 +4105,7 @@ void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                 KernelResult res = executeVocabFusedPipeline(
                     queue, cs.pso, s2Cs.pso, row, kb,
                     scalars, grid, s2Scalars, *s2Grid,
-                    label, cs.compileMs, cs.metaNote, warmups, runs, before.curMiB, localPeakMiB);
+                    label, pacing, cs.compileMs, cs.metaNote, warmups, runs, before.curMiB, localPeakMiB);
                 globalPeakMiB = std::max({globalPeakMiB, localPeakMiB, samplePhysFootprint().lifetimePeakMiB});
                 allResults.push_back(std::move(res));
                 return;
@@ -3940,7 +4118,7 @@ void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                 return;
               }
               KernelResult res = executeKernel(
-                  queue, cs.pso, row, kb, scalars, label, grid,
+                  queue, cs.pso, row, kb, scalars, label, pacing, grid,
                   cs.compileMs, cs.metaNote, warmups, runs, before.curMiB, localPeakMiB, packCache);
               globalPeakMiB = std::max({globalPeakMiB, localPeakMiB, samplePhysFootprint().lifetimePeakMiB});
               allResults.push_back(std::move(res));
@@ -3977,14 +4155,18 @@ constexpr ContractSpec kSustained14Contracts[] = {
 struct Sustained14Result {
   std::string order;
   std::string contract;
+  std::string pacingMode = "continuous";
+  RunStatus status = RunStatus::RuntimeFail;
+  RunAccounting counts;
   double ringMiB = 0.0;
-  double step0Ms = 0.0;
-  double step13Ms = 0.0;
-  double p50Ms = 0.0;
-  double p95Ms = 0.0;
+  std::optional<double> step0WallMs;
+  std::optional<double> step13WallMs;
+  std::optional<double> step0GpuMs;
+  std::optional<double> step13GpuMs;
+  ClockSummary timing;
   double tflops = 0.0;
+  double physFootprintMiB = 0.0;
   double peakPhysMiB = 0.0;
-  bool ok = false;
   std::string note;
 };
 
@@ -4043,6 +4225,7 @@ const ManifestRow *findSustainedContractRow(const std::vector<ManifestRow> &rows
 Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                                             const ManifestRow *row, const ContractSpec &cs,
                                             const std::string &orderName,
+                                            const PacingConfig &pacing,
                                             const std::filesystem::path &manifestDir,
                                             const std::string &label) {
   constexpr size_t kRingSlots = 16u;
@@ -4050,20 +4233,32 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
   Sustained14Result sr;
   sr.order = orderName;
   sr.contract = cs.contractName;
+  sr.pacingMode = pacing.label();
 
   if (row == nullptr) {
     sr.note = std::string("missing_manifest_row:") + cs.manifestName;
+    const PhysMemSample pm = samplePhysFootprint();
+    sr.physFootprintMiB = pm.curMiB;
+    sr.peakPhysMiB = pm.curMiB;
     return sr;
   }
 
   @autoreleasepool {
     double localPeakMiB = samplePhysFootprint().curMiB;
+    auto recordMem = [&]() {
+      const PhysMemSample pm = samplePhysFootprint();
+      localPeakMiB = std::max(localPeakMiB, pm.curMiB);
+      sr.physFootprintMiB = pm.curMiB;
+      sr.peakPhysMiB = localPeakMiB;
+    };
+
     const std::filesystem::path metalPath = resolveMetalPath(manifestDir, row->metalFile);
     const CompiledShader compiled = compileMetalShader(
         dev, metalPath, row->name, kindInfo(row->kind).expectedMaxSlot, label);
     if (!compiled.pso) {
+      sr.status = compiled.failStatus;
       sr.note = "compile_fail:" + compiled.errMsg;
-      sr.peakPhysMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
+      recordMem();
       return sr;
     }
 
@@ -4073,7 +4268,7 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
     const auto *grid = std::get_if<ValidGrid>(&launch);
     if (!grid) {
       sr.note = "invalid_launch_grid";
-      sr.peakPhysMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
+      recordMem();
       return sr;
     }
 
@@ -4088,7 +4283,7 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
     id<MTLBuffer> bufC = bufA ? allocSharedBuf(dev, row->M * row->N * outB, allocErr) : nil;
     if (!bufA || !bufC) {
       sr.note = allocErr;
-      sr.peakPhysMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
+      recordMem();
       return sr;
     }
 
@@ -4101,7 +4296,7 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
       ringB[s] = allocSharedBuf(dev, bBytes, allocErr);
       if (!ringB[s]) {
         sr.note = "ring_slot_" + std::to_string(s) + ":" + allocErr;
-        sr.peakPhysMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
+        recordMem();
         return sr;
       }
       fillColdRingSlot([ringB[s] contents], row->inTy, bElems, invSqrtK,
@@ -4116,76 +4311,100 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
       warmKb.slots[1] = ringB[kRingSlots - 1u];
       warmKb.slots[2] = bufC;
       const DispatchOutcome wd = dispatchOnce(queue, compiled.pso, warmKb, scalars, *grid);
-      if (!wd.ok) {
-        sr.note = "warmup:" + wd.errMsg;
-        sr.peakPhysMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
+      if (const auto *err = std::get_if<DispatchError>(&wd)) {
+        sr.counts.failedRuns = 1u;
+        sr.note = "warmup:" + err->errMsg;
+        recordMem();
         return sr;
       }
+      sr.counts.warmups = 1u;
+      pacing.sleepBetweenRuns();
     }
 
     // 14 back-to-back sustained steps; each step sweeps all 16 distinct layers
     // in rotated slot order so zero weight matrices remain resident in 48 MiB SLC.
-    std::vector<double> stepTimesMs;
-    stepTimesMs.reserve(kSteps);
+    std::vector<double> stepWallMs;
+    std::vector<double> stepGpuMs;
+    stepWallMs.reserve(kSteps);
+    stepGpuMs.reserve(kSteps);
     for (size_t step = 0; step < kSteps; ++step) {
+      ++sr.counts.startedRuns;
+      bool stepFailed = false;
       @autoreleasepool {
         const auto w0 = Clock::now();
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         if (!cb) {
+          ++sr.counts.failedRuns;
           sr.note = "step_" + std::to_string(step) + ":commandBuffer_nil";
-          sr.peakPhysMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
-          return sr;
-        }
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        if (!enc) {
-          sr.note = "step_" + std::to_string(step) + ":computeCommandEncoder_nil";
-          sr.peakPhysMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
-          return sr;
-        }
-        [enc setComputePipelineState:compiled.pso];
-        [enc setBuffer:bufA offset:0 atIndex:0];
-        [enc setBuffer:bufC offset:0 atIndex:2];
-        for (size_t layer = 0; layer < kRingSlots; ++layer) {
-          const size_t slot = (layer + step) % kRingSlots;
-          [enc setBuffer:ringB[slot] offset:0 atIndex:1];
-          [enc dispatchThreadgroups:MTLSizeMake(grid->gX, grid->gY, grid->gZ)
-              threadsPerThreadgroup:MTLSizeMake(grid->bX, grid->bY, grid->bZ)];
-        }
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        const auto w1 = Clock::now();
+          stepFailed = true;
+        } else {
+          id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+          if (!enc) {
+            ++sr.counts.failedRuns;
+            sr.note = "step_" + std::to_string(step) + ":computeCommandEncoder_nil";
+            stepFailed = true;
+          } else {
+            [enc setComputePipelineState:compiled.pso];
+            [enc setBuffer:bufA offset:0 atIndex:0];
+            [enc setBuffer:bufC offset:0 atIndex:2];
+            for (size_t layer = 0; layer < kRingSlots; ++layer) {
+              const size_t slot = (layer + step) % kRingSlots;
+              [enc setBuffer:ringB[slot] offset:0 atIndex:1];
+              [enc dispatchThreadgroups:MTLSizeMake(grid->gX, grid->gY, grid->gZ)
+                  threadsPerThreadgroup:MTLSizeMake(grid->bX, grid->bY, grid->bZ)];
+            }
+            [enc endEncoding];
+            ++sr.counts.cmdBufs;
+            [cb commit];
+            ++sr.counts.cpuWaits;
+            [cb waitUntilCompleted];
+            const auto w1 = Clock::now();
 
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-          std::ostringstream os;
-          os << "step_" << step << ":cmdbuf_status=" << static_cast<int>(cb.status);
-          if (cb.error) {
-            os << ":" << sanitizeOneLine([[cb.error localizedDescription] UTF8String], 100);
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+              ++sr.counts.failedRuns;
+              sr.note = "step_" + std::to_string(step) + ":" + formatCmdBufError(cb);
+              stepFailed = true;
+            } else {
+              ++sr.counts.completedRuns;
+              const double wallMs = std::chrono::duration<double, std::milli>(w1 - w0).count();
+              stepWallMs.push_back(wallMs);
+              const double gpuStart = cb.GPUStartTime;
+              const double gpuEnd = cb.GPUEndTime;
+              if (gpuStart > 0.0 && gpuEnd >= gpuStart) {
+                stepGpuMs.push_back((gpuEnd - gpuStart) * 1000.0);
+              }
+            }
           }
-          sr.note = os.str();
-          sr.peakPhysMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
-          return sr;
         }
-        const double gpuStart = cb.GPUStartTime;
-        const double gpuEnd = cb.GPUEndTime;
-        const double ms = (gpuStart > 0.0 && gpuEnd >= gpuStart)
-            ? ((gpuEnd - gpuStart) * 1000.0)
-            : std::chrono::duration<double, std::milli>(w1 - w0).count();
-        stepTimesMs.push_back(ms);
       }
       localPeakMiB = std::max(localPeakMiB, samplePhysFootprint().curMiB);
+      if (stepFailed) {
+        if (!stepWallMs.empty()) sr.step0WallMs = stepWallMs.front();
+        if (!stepGpuMs.empty() && stepGpuMs.size() == stepWallMs.size()) {
+          sr.step0GpuMs = stepGpuMs.front();
+        }
+        sr.timing = summarizeClocks(stepWallMs, stepGpuMs, sr.counts.completedRuns);
+        recordMem();
+        return sr;
+      }
+      pacing.sleepBetweenRuns();
     }
 
-    sr.step0Ms = stepTimesMs.front();
-    sr.step13Ms = stepTimesMs.back();
-    sr.p50Ms = percentile(stepTimesMs, 0.50);
-    sr.p95Ms = percentile(stepTimesMs, 0.95);
+    sr.step0WallMs = stepWallMs.front();
+    sr.step13WallMs = stepWallMs.back();
+    if (stepGpuMs.size() == kSteps) {
+      sr.step0GpuMs = stepGpuMs.front();
+      sr.step13GpuMs = stepGpuMs.back();
+    }
+    sr.timing = summarizeClocks(stepWallMs, stepGpuMs, sr.counts.completedRuns);
     const double stepFlops =
         static_cast<double>(kRingSlots) * 2.0 *
         static_cast<double>(row->M) * static_cast<double>(row->N) * static_cast<double>(row->K);
-    sr.tflops = (sr.p50Ms > 0.0) ? (stepFlops / (sr.p50Ms * 1e9)) : 0.0;
-    sr.peakPhysMiB = localPeakMiB;
-    sr.ok = true;
+    sr.tflops = (sr.timing.wallP50Ms && *sr.timing.wallP50Ms > 0.0)
+        ? (stepFlops / (*sr.timing.wallP50Ms * 1e9))
+        : 0.0;
+    sr.status = RunStatus::Pass;
+    recordMem();
   }
   return sr;
 }
@@ -4194,6 +4413,7 @@ bool runSustained14Benchmark(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                              const std::vector<ManifestRow> &rows,
                              const std::filesystem::path &manifestDir,
                              const std::string &label,
+                             const PacingConfig &pacing,
                              const std::string &gpuName,
                              const std::filesystem::path &tsvOutPath) {
   constexpr size_t kForwardIdx[4] = {0u, 1u, 2u, 3u};
@@ -4207,16 +4427,16 @@ bool runSustained14Benchmark(id<MTLDevice> dev, id<MTLCommandQueue> queue,
     const auto &cs = kSustained14Contracts[idx];
     const ManifestRow *mr = findSustainedContractRow(rows, cs);
     Sustained14Result sr = runOneSustained14Contract(
-        dev, queue, mr, cs, "forward", manifestDir, label);
-    if (!sr.ok) allOk = false;
+        dev, queue, mr, cs, "forward", pacing, manifestDir, label);
+    if (sr.status != RunStatus::Pass) allOk = false;
     out.push_back(std::move(sr));
   }
   for (size_t idx : kReverseIdx) {
     const auto &cs = kSustained14Contracts[idx];
     const ManifestRow *mr = findSustainedContractRow(rows, cs);
     Sustained14Result sr = runOneSustained14Contract(
-        dev, queue, mr, cs, "reversed", manifestDir, label);
-    if (!sr.ok) allOk = false;
+        dev, queue, mr, cs, "reversed", pacing, manifestDir, label);
+    if (sr.status != RunStatus::Pass) allOk = false;
     out.push_back(std::move(sr));
   }
 
@@ -4225,51 +4445,80 @@ bool runSustained14Benchmark(id<MTLDevice> dev, id<MTLCommandQueue> queue,
     std::cerr << "runner: fatal: cannot write sustained-14 TSV: " << tsvOutPath << "\n";
     std::exit(2);
   }
-  ofs << "order\tcontract\tring_mib\tstep0_ms\tstep13_ms\tp50_ms\tp95_ms\ttflops\tpeak_phys_mib\n";
+  ofs << "order\tcontract\tpacing_mode\tstatus\twarmups\tstarted_runs\tcompleted_runs\t"
+         "failed_runs\tcmd_bufs\tcpu_waits\tring_mib\t"
+         "step0_wall_ms\tstep13_wall_ms\twall_p50_ms\twall_p95_ms\t"
+         "step0_gpu_ms\tstep13_gpu_ms\tgpu_p50_ms\tgpu_p95_ms\t"
+         "tflops\tphys_footprint_mib\tpeak_phys_mib\tnote\n";
   for (const auto &r : out) {
-    ofs << r.order << '\t' << r.contract << '\t'
+    ofs << r.order << '\t' << r.contract << '\t' << r.pacingMode << '\t'
+        << statusName(r.status) << '\t'
+        << r.counts.warmups << '\t' << r.counts.startedRuns << '\t'
+        << r.counts.completedRuns << '\t' << r.counts.failedRuns << '\t'
+        << r.counts.cmdBufs << '\t' << r.counts.cpuWaits << '\t'
         << std::fixed << std::setprecision(1) << r.ringMiB << '\t'
-        << std::fixed << std::setprecision(4) << r.step0Ms << '\t'
-        << std::fixed << std::setprecision(4) << r.step13Ms << '\t'
-        << std::fixed << std::setprecision(4) << r.p50Ms << '\t'
-        << std::fixed << std::setprecision(4) << r.p95Ms << '\t'
+        << formatOptMs(r.step0WallMs, 4) << '\t'
+        << formatOptMs(r.step13WallMs, 4) << '\t'
+        << formatOptMs(r.timing.wallP50Ms, 4) << '\t'
+        << formatOptMs(r.timing.wallP95Ms, 4) << '\t'
+        << formatOptMs(r.step0GpuMs, 4) << '\t'
+        << formatOptMs(r.step13GpuMs, 4) << '\t'
+        << formatOptMs(r.timing.gpuP50Ms, 4) << '\t'
+        << formatOptMs(r.timing.gpuP95Ms, 4) << '\t'
         << std::fixed << std::setprecision(4) << r.tflops << '\t'
-        << std::fixed << std::setprecision(1) << r.peakPhysMiB << '\n';
+        << std::fixed << std::setprecision(1) << r.physFootprintMiB << '\t'
+        << std::fixed << std::setprecision(1) << r.peakPhysMiB << '\t'
+        << sanitizeOneLine(r.note) << '\n';
   }
 
   std::cout << "\n=== Rotated 14-Step >48 MiB SLC Cold-DRAM Sustained [" << label
-            << "] | GPU: " << gpuName << " | 16 layers/step x 14 steps ===\n";
+            << "] | GPU: " << gpuName << " | pacing_mode=" << pacing.label()
+            << " | 16 layers/step x 14 steps ===\n";
+  if (pacing.mode == PacingConfig::Mode::Paced) {
+    std::cout << "  NOTE: PACED EXPERIMENT (" << pacing.label()
+              << ") — NOT continuous throughput.\n";
+  }
   std::cout << std::left
             << std::setw(10) << "order"
             << std::setw(16) << "contract"
+            << std::setw(13) << "status"
+            << std::setw(8)  << "runs"
             << std::right
-            << std::setw(10) << "ring_mib"
-            << std::setw(10) << "step0_ms"
-            << std::setw(11) << "step13_ms"
-            << std::setw(10) << "p50_ms"
-            << std::setw(10) << "p95_ms"
-            << std::setw(9)  << "tflops"
-            << std::setw(14) << "peak_phys_mib"
+            << std::setw(9)  << "ring_mib"
+            << std::setw(10) << "s0_wall"
+            << std::setw(10) << "s13_wall"
+            << std::setw(10) << "wall_p50"
+            << std::setw(10) << "wall_p95"
+            << std::setw(10) << "gpu_p50"
+            << std::setw(10) << "gpu_p95"
+            << std::setw(8)  << "tflops"
+            << std::setw(10) << "phys_mib"
+            << std::setw(10) << "peak_mib"
             << "\n";
-  std::cout << std::string(100, '-') << "\n";
+  std::cout << std::string(144, '-') << "\n";
   for (const auto &r : out) {
     std::cout << std::left
               << std::setw(10) << r.order
               << std::setw(16) << r.contract
+              << std::setw(13) << statusName(r.status)
+              << std::setw(8)  << formatRunDenom(r.counts)
               << std::right
-              << std::setw(10) << std::fixed << std::setprecision(1) << r.ringMiB
-              << std::setw(10) << std::fixed << std::setprecision(3) << r.step0Ms
-              << std::setw(11) << std::fixed << std::setprecision(3) << r.step13Ms
-              << std::setw(10) << std::fixed << std::setprecision(3) << r.p50Ms
-              << std::setw(10) << std::fixed << std::setprecision(3) << r.p95Ms
-              << std::setw(9)  << std::fixed << std::setprecision(2) << r.tflops
-              << std::setw(14) << std::fixed << std::setprecision(1) << r.peakPhysMiB;
+              << std::setw(9)  << std::fixed << std::setprecision(1) << r.ringMiB
+              << std::setw(10) << formatOptMs(r.step0WallMs, 3)
+              << std::setw(10) << formatOptMs(r.step13WallMs, 3)
+              << std::setw(10) << formatOptMs(r.timing.wallP50Ms, 3)
+              << std::setw(10) << formatOptMs(r.timing.wallP95Ms, 3)
+              << std::setw(10) << formatOptMs(r.timing.gpuP50Ms, 3)
+              << std::setw(10) << formatOptMs(r.timing.gpuP95Ms, 3)
+              << std::setw(8)  << std::fixed << std::setprecision(2) << r.tflops
+              << std::setw(10) << std::fixed << std::setprecision(1) << r.physFootprintMiB
+              << std::setw(10) << std::fixed << std::setprecision(1) << r.peakPhysMiB;
     if (!r.note.empty()) {
-      std::cout << "  [" << sanitizeOneLine(r.note, 64) << "]";
+      std::cout << "  [" << sanitizeOneLine(r.note, 96) << "]";
     }
     std::cout << "\n";
   }
-  std::cout << std::string(100, '-') << "\n";
+  std::cout << std::string(144, '-') << "\n";
   return allOk;
 }
 
@@ -4286,9 +4535,11 @@ void writeTsv(const std::filesystem::path &path, const std::vector<KernelResult>
   ofs << "label\tname\tvariant\tkind\tin_ty\tout_ty\tM\tN\tK\t"
          "launch_mode\tlaunch_rule\t"
          "gridX\tgridY\tgridZ\tblockX\tblockY\tblockZ\tsharedBytes\t"
-         "usesMma\tusesWarp\ttileM\ttileN\ttileK\tstatus\tcompile_ms\t"
-         "p50_ms\tp95_ms\ttflops\tgbps\tmax_abs_err\trel_l2_err\tnan_inf\t"
-         "verified_elems\tpeak_phys_mib\tdelta_phys_mib\tnote\n";
+         "usesMma\tusesWarp\ttileM\ttileN\ttileK\tpacing_mode\tstatus\tcompile_ms\t"
+         "warmups\tstarted_runs\tcompleted_runs\tfailed_runs\tcmd_bufs\tcpu_waits\t"
+         "wall_p50_ms\twall_p95_ms\tgpu_p50_ms\tgpu_p95_ms\t"
+         "tflops\tgbps\tmax_abs_err\trel_l2_err\tnan_inf\t"
+         "verified_elems\tphys_footprint_mib\tpeak_phys_mib\tdelta_phys_mib\tnote\n";
   for (const auto &r : results) {
     ofs << r.label << '\t' << r.name << "\tspec\t"
         << kindName(r.kind) << '\t' << dtypeInfo(r.inTy).name << '\t' << dtypeInfo(r.outTy).name << '\t'
@@ -4298,15 +4549,21 @@ void writeTsv(const std::filesystem::path &path, const std::vector<KernelResult>
         << r.blockX << '\t' << r.blockY << '\t' << r.blockZ << '\t'
         << r.sharedBytes << '\t' << (r.usesMma ? 1 : 0) << '\t' << (r.usesWarp ? 1 : 0) << '\t'
         << r.tileM << '\t' << r.tileN << '\t' << r.tileK << '\t'
-        << statusName(r.status) << '\t'
+        << r.pacingMode << '\t' << statusName(r.status) << '\t'
         << std::fixed << std::setprecision(3) << r.compileMs << '\t'
-        << std::fixed << std::setprecision(4) << r.p50Ms << '\t'
-        << std::fixed << std::setprecision(4) << r.p95Ms << '\t'
+        << r.counts.warmups << '\t' << r.counts.startedRuns << '\t'
+        << r.counts.completedRuns << '\t' << r.counts.failedRuns << '\t'
+        << r.counts.cmdBufs << '\t' << r.counts.cpuWaits << '\t'
+        << formatOptMs(r.timing.wallP50Ms, 4) << '\t'
+        << formatOptMs(r.timing.wallP95Ms, 4) << '\t'
+        << formatOptMs(r.timing.gpuP50Ms, 4) << '\t'
+        << formatOptMs(r.timing.gpuP95Ms, 4) << '\t'
         << std::fixed << std::setprecision(4) << r.tflops << '\t'
         << std::fixed << std::setprecision(2) << r.gbps << '\t'
         << std::scientific << std::setprecision(3) << r.maxAbsErr << '\t'
         << std::scientific << std::setprecision(3) << r.relL2Err << '\t'
         << r.nanInfCount << '\t' << r.verifiedElems << '\t'
+        << std::fixed << std::setprecision(1) << r.physFootprintMiB << '\t'
         << std::fixed << std::setprecision(1) << r.peakPhysMiB << '\t'
         << std::fixed << std::setprecision(1) << r.deltaPhysMiB << '\t'
         << sanitizeOneLine(r.note) << '\n';
@@ -4314,30 +4571,39 @@ void writeTsv(const std::filesystem::path &path, const std::vector<KernelResult>
 }
 
 void printTable(const std::string &label, const std::string &gpuName,
-                int warmups, int runs, double globalPeakMiB,
+                const PacingConfig &pacing, uint64_t warmups, uint64_t runs,
+                double globalPeakMiB,
                 const std::vector<KernelResult> &results) {
   std::cout << "\n=== Metal 3.2 Runner [" << label << "] | GPU: " << gpuName
+            << " | pacing_mode=" << pacing.label()
             << " | warmups=" << warmups << " runs=" << runs << " ===\n";
+  if (pacing.mode == PacingConfig::Mode::Paced) {
+    std::cout << "  NOTE: PACED EXPERIMENT (" << pacing.label()
+              << ") — NOT continuous throughput.\n";
+  }
   std::cout << std::left
-            << std::setw(50) << "name"
-            << std::setw(23) << "kind"
-            << std::setw(12) << "types"
-            << std::setw(18) << "MxNxK"
-            << std::setw(15) << "mode"
-            << std::setw(15) << "grid/blk"
+            << std::setw(46) << "name"
+            << std::setw(22) << "kind"
+            << std::setw(11) << "types"
+            << std::setw(17) << "MxNxK"
+            << std::setw(14) << "mode"
             << std::setw(13) << "status"
+            << std::setw(9)  << "runs"
             << std::right
-            << std::setw(9)  << "p50_ms"
-            << std::setw(9)  << "p95_ms"
-            << std::setw(11) << "perf"
-            << std::setw(11) << "maxAbs"
-            << std::setw(11) << "relL2"
-            << std::setw(7)  << "nan"
+            << std::setw(9)  << "wall_p50"
+            << std::setw(9)  << "wall_p95"
+            << std::setw(9)  << "gpu_p50"
+            << std::setw(9)  << "gpu_p95"
+            << std::setw(11) << "wall_perf"
+            << std::setw(10) << "maxAbs"
+            << std::setw(10) << "relL2"
+            << std::setw(9)  << "physMiB"
             << std::setw(9)  << "peakMiB"
             << "\n";
-  std::cout << std::string(213, '-') << "\n";
+  std::cout << std::string(217, '-') << "\n";
 
   int nPass = 0, nFail = 0, nCompFail = 0, nRtFail = 0, nEmitOnly = 0;
+  uint64_t totStarted = 0, totCompleted = 0, totFailed = 0, totCmdBufs = 0, totCpuWaits = 0;
   for (const auto &r : results) {
     switch (r.status) {
       case RunStatus::Pass:         ++nPass; break;
@@ -4347,12 +4613,17 @@ void printTable(const std::string &label, const std::string &gpuName,
       case RunStatus::EmitOnlyOk:   ++nEmitOnly; break;
       case RunStatus::EmitOnlyFail: ++nFail; break;
     }
+    totStarted += r.counts.startedRuns;
+    totCompleted += r.counts.completedRuns;
+    totFailed += r.counts.failedRuns;
+    totCmdBufs += r.counts.cmdBufs;
+    totCpuWaits += r.counts.cpuWaits;
+
     const std::string types = std::string(dtypeInfo(r.inTy).name) + "->" + dtypeInfo(r.outTy).name;
     const std::string shape = std::to_string(r.M) + "x" + std::to_string(r.N) + "x" + std::to_string(r.K);
-    const std::string geom  = std::to_string(r.gridX) + "x" + std::to_string(r.gridY) + "/" +
-                              std::to_string(r.blockX) + "x" + std::to_string(r.blockY);
     std::ostringstream perf;
-    if (r.status == RunStatus::Pass || r.status == RunStatus::Fail) {
+    if ((r.status == RunStatus::Pass || r.status == RunStatus::Fail) &&
+        r.timing.wallP50Ms && *r.timing.wallP50Ms > 0.0) {
       if (isContractionKind(r.kind)) {
         perf << std::fixed << std::setprecision(2) << r.tflops << " TF";
       } else {
@@ -4362,44 +4633,45 @@ void printTable(const std::string &label, const std::string &gpuName,
       perf << "-";
     }
 
+    const bool hasOracle = (r.status == RunStatus::Pass || r.status == RunStatus::Fail);
     std::cout << std::left
-              << std::setw(50) << (r.name.size() > 49 ? r.name.substr(0, 49) : r.name)
-              << std::setw(23) << kindName(r.kind)
-              << std::setw(12) << types
-              << std::setw(18) << shape
-              << std::setw(15) << launchModeName(r.launchMode)
-              << std::setw(15) << geom
+              << std::setw(46) << (r.name.size() > 45 ? r.name.substr(0, 45) : r.name)
+              << std::setw(22) << kindName(r.kind)
+              << std::setw(11) << types
+              << std::setw(17) << shape
+              << std::setw(14) << launchModeName(r.launchMode)
               << std::setw(13) << statusName(r.status)
-              << std::right;
-    if (r.status == RunStatus::Pass || r.status == RunStatus::Fail) {
-      std::cout << std::setw(9)  << std::fixed << std::setprecision(3) << r.p50Ms
-                << std::setw(9)  << std::fixed << std::setprecision(3) << r.p95Ms
-                << std::setw(11) << perf.str()
-                << std::setw(11) << std::scientific << std::setprecision(2) << r.maxAbsErr
-                << std::setw(11) << std::scientific << std::setprecision(2) << r.relL2Err
-                << std::setw(7)  << r.nanInfCount
-                << std::setw(9)  << std::fixed << std::setprecision(1) << r.peakPhysMiB;
+              << std::setw(9)  << formatRunDenom(r.counts)
+              << std::right
+              << std::setw(9)  << (r.timing.wallP50Ms ? formatOptMs(r.timing.wallP50Ms, 3) : "-")
+              << std::setw(9)  << (r.timing.wallP95Ms ? formatOptMs(r.timing.wallP95Ms, 3) : "-")
+              << std::setw(9)  << (r.timing.gpuP50Ms ? formatOptMs(r.timing.gpuP50Ms, 3) : "-")
+              << std::setw(9)  << (r.timing.gpuP95Ms ? formatOptMs(r.timing.gpuP95Ms, 3) : "-")
+              << std::setw(11) << perf.str();
+    if (hasOracle) {
+      std::cout << std::setw(10) << std::scientific << std::setprecision(2) << r.maxAbsErr
+                << std::setw(10) << std::scientific << std::setprecision(2) << r.relL2Err;
     } else {
-      std::cout << std::setw(9)  << "-"
-                << std::setw(9)  << "-"
-                << std::setw(11) << "-"
-                << std::setw(11) << "-"
-                << std::setw(11) << "-"
-                << std::setw(7)  << "-"
-                << std::setw(9)  << std::fixed << std::setprecision(1) << r.peakPhysMiB;
+      std::cout << std::setw(10) << "-"
+                << std::setw(10) << "-";
     }
+    std::cout << std::setw(9)  << std::fixed << std::setprecision(1) << r.physFootprintMiB
+              << std::setw(9)  << std::fixed << std::setprecision(1) << r.peakPhysMiB;
     if (!r.note.empty()) {
-      std::cout << "  [" << sanitizeOneLine(r.note, 64) << "]";
+      std::cout << "  [" << sanitizeOneLine(r.note, 110) << "]";
     }
     std::cout << "\n";
   }
 
   const PhysMemSample finalMem = samplePhysFootprint();
   const double peak = std::max({globalPeakMiB, finalMem.lifetimePeakMiB, finalMem.curMiB});
-  std::cout << std::string(213, '-') << "\n";
-  std::cout << "Summary [" << label << "]: PASS=" << nPass << " FAIL=" << nFail
-            << " COMPILE_FAIL=" << nCompFail << " RUNTIME_FAIL=" << nRtFail
-            << " EMIT_ONLY=" << nEmitOnly
+  std::cout << std::string(217, '-') << "\n";
+  std::cout << "Summary [" << label << " | " << pacing.label() << "]: PASS=" << nPass
+            << " FAIL=" << nFail << " COMPILE_FAIL=" << nCompFail
+            << " RUNTIME_FAIL=" << nRtFail << " EMIT_ONLY=" << nEmitOnly
+            << " | runs=" << totCompleted << "/" << totStarted
+            << " (failed=" << totFailed << ", cmd_bufs=" << totCmdBufs
+            << ", cpu_waits=" << totCpuWaits << ")"
             << " | peak_phys_footprint=" << std::fixed << std::setprecision(1) << peak << " MiB"
             << " (cur=" << finalMem.curMiB << " MiB)\n";
 }
@@ -4407,17 +4679,26 @@ void printTable(const std::string &label, const std::string &gpuName,
 } // namespace
 
 int main(int argc, char **argv) {
+  if (argc >= 2 && (std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "--help")) {
+    std::cout << "Usage: " << argv[0]
+              << " <manifest.tsv> <label> [--warmups 10] [--runs 50] [--pace-ms 0]"
+              << " [--tsv-out <out.tsv>] [--sustained-14 <tsv_out>] [--strict]\n"
+              << "  --pace-ms N  Inter-dispatch sleep outside timers (default: 0 = continuous;\n"
+              << "               N > 0 labels every row pacing_mode=paced_<N>ms)\n";
+    return 0;
+  }
   if (argc < 3) {
     std::cerr << "Usage: " << argv[0]
-              << " <manifest.tsv> <label> [--warmups 10] [--runs 50]"
+              << " <manifest.tsv> <label> [--warmups 10] [--runs 50] [--pace-ms 0]"
               << " [--tsv-out <out.tsv>] [--sustained-14 <tsv_out>] [--strict]\n";
     return 2;
   }
 
   const std::filesystem::path manifestPath(argv[1]);
   const std::string label(argv[2]);
-  int warmups = 10;
-  int runs = 50;
+  uint64_t warmups = 10u;
+  uint64_t runs = 50u;
+  uint64_t paceMs = 0u;
   std::optional<std::filesystem::path> tsvOut;
   std::optional<std::filesystem::path> sustained14Out;
   bool strict = false;
@@ -4425,9 +4706,20 @@ int main(int argc, char **argv) {
   for (int i = 3; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "--warmups" && i + 1 < argc) {
-      warmups = std::atoi(argv[++i]);
+      if (!parseU64(argv[++i], warmups)) {
+        std::cerr << "runner: invalid --warmups value\n";
+        return 2;
+      }
     } else if (arg == "--runs" && i + 1 < argc) {
-      runs = std::atoi(argv[++i]);
+      if (!parseU64(argv[++i], runs) || runs < 1u) {
+        std::cerr << "runner: invalid --runs value (must be >= 1)\n";
+        return 2;
+      }
+    } else if (arg == "--pace-ms" && i + 1 < argc) {
+      if (!parseU64(argv[++i], paceMs)) {
+        std::cerr << "runner: invalid --pace-ms value (must be non-negative integer)\n";
+        return 2;
+      }
     } else if (arg == "--tsv-out" && i + 1 < argc) {
       tsvOut = std::filesystem::path(argv[++i]);
     } else if (arg == "--sustained-14" && i + 1 < argc) {
@@ -4439,11 +4731,8 @@ int main(int argc, char **argv) {
       return 2;
     }
   }
-  if (warmups < 0 || runs < 1) {
-    std::cerr << "runner: invalid --warmups/--runs\n";
-    return 2;
-  }
 
+  const PacingConfig pacing = PacingConfig::fromMs(paceMs);
   verifyLaunchBoundaryContract();
 
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -4476,7 +4765,7 @@ int main(int argc, char **argv) {
   double globalPeakMiB = samplePhysFootprint().curMiB;
 
   for (const auto &row : rows) {
-    runManifestRow(dev, queue, row, label, manifestDir, s2ManifestRow,
+    runManifestRow(dev, queue, row, label, pacing, manifestDir, s2ManifestRow,
                    s2Cache, packCache, warmups, runs, results, globalPeakMiB);
   }
 
@@ -4493,7 +4782,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  printTable(label, gpuName, warmups, runs, globalPeakMiB, results);
+  printTable(label, gpuName, pacing, warmups, runs, globalPeakMiB, results);
   if (tsvOut) {
     writeTsv(*tsvOut, results);
   }
@@ -4501,7 +4790,7 @@ int main(int argc, char **argv) {
   bool sustainedOk = true;
   if (sustained14Out) {
     sustainedOk = runSustained14Benchmark(
-        dev, queue, rows, manifestDir, label, gpuName, *sustained14Out);
+        dev, queue, rows, manifestDir, label, pacing, gpuName, *sustained14Out);
   }
 
   if (strict) {
