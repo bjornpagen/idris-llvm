@@ -4,12 +4,8 @@
 module Idris.Parser.Let
 
 import Idris.Syntax
-import Idris.Syntax.Tree
 import Libraries.Text.Bounded
-import Linear.Notation
-import Parser.Cursor
 
-import Data.Either
 import Data.List1
 
 %default total
@@ -29,77 +25,88 @@ public export
 record LetBinder where
   constructor MkLetBinder
   letUsage     : RigCount
-  letPattern   : Id FTerm
-  letBoundType : Id FTerm
-  letBoundTerm : Id FTerm
-  letUnhappy   : List (Id FClause)
+  letPattern   : PTerm
+  letBoundType : PTerm
+  letBoundTerm : PTerm
+  letUnhappy   : List PClause
 
 public export
 LetDecl : Type
-LetDecl = List (Id FDecl)
+LetDecl = List PDecl
 
 ------------------------------------------------------------------------
--- Direct-style linear let-binding builders (zero Build monad closures)
+-- Direct typed let-binding builders (tail-recursive, O(1) stack)
 ------------------------------------------------------------------------
 
-LetBlock : Type
-LetBlock = Either (List1 (WithBounds LetBinder)) (List1 (WithBounds LetDecl))
+flattenChunks : List (List a) -> List a
+flattenChunks chunks = go [<] chunks
+  where
+    go : SnocList a -> List (List a) -> List a
+    go acc [] = acc <>> []
+    go acc (xs :: xss) = go (acc <>< xs) xss
 
-groupLets : List1 (WithBounds (Either LetBinder LetDecl)) -> List LetBlock
-groupLets blocks = compress (forget $ map (\b => bimap (<$ b) (<$ b) b.val) blocks)
-
-buildLetBinds : OriginDesc -> List (WithBounds LetBinder) -> Id FTerm ->
-                (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-buildLetBinds _ [] sc st = sc # st
-buildLetBinds origin (b :: rest) sc st =
-  case buildLetBinds origin rest sc st of
-    inner # st1 =>
+export
+mkLets : OriginDesc -> List1 (WithBounds (Either LetBinder LetDecl)) -> PTerm -> PTerm
+mkLets origin blocks scope = go scope (reverse (forget blocks))
+  where
+    buildBind : WithBounds LetBinder -> PTerm -> PTerm
+    buildBind b inner =
       let MkLetBinder rig pat ty val alts = b.val in
-      pushAst (TmLet (virtualiseFC $ boundToFC origin b) rig pat ty val inner alts) st1
+      PLet (virtualiseFC $ boundToFC origin b) rig pat ty val inner alts
 
-buildLetsGroups : OriginDesc -> List LetBlock -> Id FTerm ->
-                  (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-buildLetsGroups _ [] scope st = scope # st
-buildLetsGroups origin (g :: gs) scope st =
-  case buildLetsGroups origin gs scope st of
-    inner # st1 =>
-      case g of
-        Left letBinds => buildLetBinds origin (forget letBinds) inner st1
-        Right letDecls =>
-          let bounds = mergeBounds (head letDecls) (last letDecls)
-              decls  = map val (forget letDecls) <$ bounds
-          in pushAst (TmLocal (virtualiseFC $ boundToFC origin decls) decls.val inner) st1
+    mutual
+      flushDecls : WithBounds LetDecl -> WithBounds LetDecl -> List (List PDecl) ->
+                   PTerm -> List (WithBounds (Either LetBinder LetDecl)) -> PTerm
+      flushDecls firstB lastB chunks inner [] =
+        PLocal (virtualiseFC $ boundToFC origin (mergeBounds firstB lastB))
+               (flattenChunks chunks) inner
+      flushDecls firstB lastB chunks inner (b :: rest) =
+        case b.val of
+          Right ds => flushDecls (ds <$ b) lastB (ds :: chunks) inner rest
+          Left lb =>
+            let localTerm = PLocal (virtualiseFC $ boundToFC origin (mergeBounds firstB lastB))
+                                   (flattenChunks chunks) inner
+            in go (buildBind (lb <$ b) localTerm) rest
 
-export
-mkLets : OriginDesc -> List1 (WithBounds (Either LetBinder LetDecl)) ->
-         Id FTerm -> (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-mkLets origin blocks scope st = buildLetsGroups origin (groupLets blocks) scope st
+      go : PTerm -> List (WithBounds (Either LetBinder LetDecl)) -> PTerm
+      go acc [] = acc
+      go acc (b :: rest) =
+        case b.val of
+          Left lb  => go (buildBind (lb <$ b) acc) rest
+          Right ds => flushDecls (ds <$ b) (ds <$ b) [ds] acc rest
 
-buildDoBinds : OriginDesc -> List (WithBounds LetBinder) -> List (Id FDo) ->
-               (1 _ : PState n rem) -> Res (List (Id FDo)) (const (PState n rem))
-buildDoBinds _ [] rest st = rest # st
-buildDoBinds origin (b :: bs) rest st =
-  let MkLetBinder rig pat ty val alts = b.val in
-  case pushAst (StLet (boundToFC origin b) rig pat ty val alts) st of
-    d # st1 =>
-      case buildDoBinds origin bs rest st1 of
-        ds # st2 => (d :: ds) # st2
-
-buildDoLetsGroups : OriginDesc -> List LetBlock ->
-                    (1 _ : PState n rem) -> Res (List (Id FDo)) (const (PState n rem))
-buildDoLetsGroups _ [] st = [] # st
-buildDoLetsGroups origin (g :: gs) st =
-  case buildDoLetsGroups origin gs st of
-    rest # st1 =>
-      case g of
-        Left letBinds => buildDoBinds origin (forget letBinds) rest st1
-        Right letDecls =>
-          let bounds = mergeBounds (head letDecls) (last letDecls)
-              decls  = map val (forget letDecls) <$ bounds
-          in case pushAst (StLetLocal (boundToFC origin decls) decls.val) st1 of
-               d # st2 => (d :: rest) # st2
+letBound : FC -> RigCount -> PTerm -> PTerm -> PTerm -> List PClause -> PDo
+letBound fc rig (PRef fc' (UN un)) ty val []
+    = if isPatternVariable un
+         then DoLet fc fc' (UN un) rig ty val
+         else DoLetPat fc (PRef fc' (UN un)) ty val []
+letBound fc rig (PImplicit fc') ty val [] = DoLet fc fc' (UN Underscore) rig ty val
+letBound fc rig pat ty val alts = DoLetPat fc pat ty val alts
 
 export
-mkDoLets : OriginDesc -> List1 (WithBounds (Either LetBinder LetDecl)) ->
-           (1 _ : PState n rem) -> Res (List (Id FDo)) (const (PState n rem))
-mkDoLets origin blocks st = buildDoLetsGroups origin (groupLets blocks) st
+mkDoLets : OriginDesc -> List1 (WithBounds (Either LetBinder LetDecl)) -> List PDo
+mkDoLets origin blocks = go [<] (forget blocks)
+  where
+    buildBind : WithBounds LetBinder -> PDo
+    buildBind b =
+      let MkLetBinder rig pat ty val alts = b.val in
+      letBound (boundToFC origin b) rig pat ty val alts
+
+    mutual
+      flushDecls : WithBounds LetDecl -> WithBounds LetDecl -> SnocList PDecl ->
+                   SnocList PDo -> List (WithBounds (Either LetBinder LetDecl)) -> List PDo
+      flushDecls firstB lastB ds acc [] =
+        (acc :< DoLetLocal (boundToFC origin (mergeBounds firstB lastB)) (ds <>> [])) <>> []
+      flushDecls firstB lastB ds acc (b :: rest) =
+        case b.val of
+          Right d => flushDecls firstB (d <$ b) (ds <>< d) acc rest
+          Left lb =>
+            let localDo = DoLetLocal (boundToFC origin (mergeBounds firstB lastB)) (ds <>> []) in
+            go (acc :< localDo :< buildBind (lb <$ b)) rest
+
+      go : SnocList PDo -> List (WithBounds (Either LetBinder LetDecl)) -> List PDo
+      go acc [] = acc <>> []
+      go acc (b :: rest) =
+        case b.val of
+          Left lb => go (acc :< buildBind (lb <$ b)) rest
+          Right d => flushDecls (d <$ b) (d <$ b) ([<] <>< d) acc rest

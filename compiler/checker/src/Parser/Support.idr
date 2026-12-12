@@ -5,12 +5,12 @@ module Parser.Support
 
 import public Parser.Lexer.Tape
 import public Parser.Cursor
+import Data.String
 import Libraries.Data.String.Extra
 import Libraries.Text.Bounded
-import Libraries.Text.PrettyPrint.Prettyprinter
 
-import Core.TT
 import Core.Core
+import Core.FC
 import Parser.Unlit
 import public Parser.Support.Escaping
 
@@ -21,15 +21,11 @@ fromLitError : OriginDesc -> LiterateError -> Error
 fromLitError origin (MkLitErr l c _) = LitFail (MkFC origin (l, c) (l, c + 1))
 
 export
-fromLexError : OriginDesc -> (StopReason, Int, Int) -> Error
-fromLexError origin (ComposeNotClosing begin end, _, _)
+fromLexError : OriginDesc -> StopReason -> Error
+fromLexError origin (ComposeNotClosing begin end)
     = LexFail (MkFC origin begin end) "Bracket is not properly closed."
-fromLexError origin (_, l, c)
+fromLexError origin (NoRuleApply l c)
     = LexFail (MkFC origin (l, c) (l, c + 1)) "Can't recognise token."
-
-export
-fromLexError4 : OriginDesc -> (StopReason, Int, Int, String) -> Error
-fromLexError4 origin (r, l, c, _) = fromLexError origin (r, l, c)
 
 export
 fromParsingErrors : OriginDesc -> List1 ParsingError -> Error
@@ -48,8 +44,6 @@ fromParsingErrors origin = ParseFail . (map fromError)
 export
 getCharLit : String -> Maybe Char
 getCharLit str
-   = do e <- unescape 0 str
-        case unpack e of
-             [c] => Just c
-             [] => Just '\0000' -- parsed the NULL character that terminated the string!
-             _ => Nothing
+   = case strUncons (unescapeString 0 str) of
+       Just (c, rest) => if rest == "" then Just c else Nothing
+       Nothing => Just '\0000' -- parsed the NULL character that terminated the string!

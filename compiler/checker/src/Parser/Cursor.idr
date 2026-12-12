@@ -3,7 +3,8 @@
 ||| Direct-style linear indexed-cursor parser engine over flat `TokenTape`.
 |||
 ||| Runs plain first-order linear state transitions (`PState n rem -> PRes n c rem a`)
-||| with zero-alloc `Expected` error descriptors, O(1) rollback marks, tail-recursive
+||| producing typed AST values directly with erased progress proofs (`Step c rem' rem`),
+||| zero-alloc `Expected` error descriptors, O(1) rollback marks, tail-recursive
 ||| repetition loops, and 3-instruction layout primitives.
 module Parser.Cursor
 
@@ -21,7 +22,6 @@ import Data.Nat.Order.Properties
 import Data.Singleton
 import Data.So
 import Idris.Syntax.Pragmas
-import Idris.Syntax.Tree
 import Libraries.Text.Bounded
 import Linear.Notation
 import Linear.Vec
@@ -43,7 +43,6 @@ public export
 ParsingWarnings : Type
 ParsingWarnings = List (Maybe Bounds, ParseWarning)
 
-public export
 data Commitment = Open | Committed
 
 public export
@@ -72,10 +71,8 @@ data Expected
   | ExpDotIdent
   | ExpHole
   | ExpNamespaced
-  | ExpAnyKw
   | ExpDebugInfo
   | ExpCGDir
-  | ExpEndOfBlock
   | ExpNotEndOfBlock
   | ExpInvalidIndent
   | ExpUnexpectedEOF
@@ -83,7 +80,6 @@ data Expected
   | ExpCantUseReservedName Ident
   | ExpNeedCap Ident
   | ExpMustContinue (Maybe String)
-  | ExpReservedIdent
 
 public export
 record PError where
@@ -114,10 +110,8 @@ renderExpected ExpDoc                     = "Expected documentation comment"
 renderExpected ExpDotIdent                = "Expected dot+identifier"
 renderExpected ExpHole                    = "Expected hole name"
 renderExpected ExpNamespaced              = "Expected namespaced name"
-renderExpected ExpAnyKw                   = "Expected a keyword"
 renderExpected ExpDebugInfo               = "Expected a magic debug info directive"
 renderExpected ExpCGDir                   = "Expected CG directive"
-renderExpected ExpEndOfBlock              = "Expected end of block"
 renderExpected ExpNotEndOfBlock           = "Not the end of a block entry"
 renderExpected ExpInvalidIndent           = "Invalid indentation"
 renderExpected ExpUnexpectedEOF           = "Unexpected end of expression"
@@ -126,7 +120,6 @@ renderExpected (ExpCantUseReservedName i) = "Can't use reserved name " ++ i.text
 renderExpected (ExpNeedCap i)             = "Expected a capitalised identifier, got: " ++ i.text
 renderExpected (ExpMustContinue Nothing)  = "Unexpected end of expression"
 renderExpected (ExpMustContinue (Just s)) = "Expected '" ++ s ++ "'"
-renderExpected ExpReservedIdent           = "Expected reserved identifier"
 
 export
 renderPError : PError -> ParsingError
@@ -216,15 +209,15 @@ record PRead (n : Nat) where
   origin : OriginDesc
 
 ||| Linear parser cursor state at erased remaining-token count `rem`
-||| (`pos + rem = n`). All mutable structures update in-place and roll back in O(1).
-public export
+||| (`pos + rem = n`). Constructor is module-private so `pos + rem = n` and
+||| `Commitment` scoping cannot be broken by callers.
+export
 data PState : (0 n : Nat) -> (0 rem : Nat) -> Type where
   MkPS :
     {0 p, w : Nat}
     -> (pos     : Nat)
     -> (0 inv   : pos + rem = n)
     -> (com     : Commitment)
-    -> (1 ast   : AstBuilder)
     -> (1 prags : Vec p PragmaUse)
     -> (1 warns : Vec w (Maybe Bounds, ParseWarning))
     -> PState n rem
@@ -243,72 +236,35 @@ data PCheck : (0 n : Nat) -> (0 rem : Nat) -> Type where
   COk  : (1 st : PState n rem) -> PCheck n rem
   CErr : (1 st : PState n rem) -> (sev : Severity) -> (errs : List1 PError) -> PCheck n rem
 
-||| O(1) rollback snapshot for speculative choice (`alt`).
-public export
+||| Immutable O(1) rollback snapshot for speculative choice (`alt`), private to
+||| `Parser.Cursor` so every `saveMark` is statically paired with `leaveMark`.
 record Mark (0 n : Nat) (0 rem : Nat) where
   constructor MkMark
-  savedPos : Nat
+  savedPos   : Nat
   0 savedInv : savedPos + rem = n
-  outerCom : Commitment
-  astMark  : AstMark
-  pragMark : Nat
-  warnMark : Nat
+  outerCom   : Commitment
+  pragMark   : Nat
+  warnMark   : Nat
 
 ------------------------------------------------------------------------------
--- O(1) state inspection, AST/pragma/warning mutation, and rollback
+-- O(1) state inspection, pragma/warning mutation, and rollback
 ------------------------------------------------------------------------------
 
 export %inline
 getPos : (1 _ : PState n rem) -> Res Nat (const (PState n rem))
-getPos (MkPS pos inv com ast ps ws) = pos # MkPS pos inv com ast ps ws
+getPos (MkPS pos inv com ps ws) = pos # MkPS pos inv com ps ws
 
 export %inline
 commitSt : (1 _ : PState n rem) -> PState n rem
-commitSt (MkPS pos inv _ ast ps ws) = MkPS pos inv Committed ast ps ws
-
-export %inline
-pushAst : NodeOf Id -> (1 _ : PState n rem) -> Res (Id x) (const (PState n rem))
-pushAst nd (MkPS pos inv com ast ps ws) =
-  case pushNode nd ast of
-    nid # ast' => nid # MkPS pos inv com ast' ps ws
-
-export %inline
-pushAstApp : FC -> Id FTerm -> Id FTerm -> (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-pushAstApp fc f a (MkPS pos inv com ast ps ws) =
-  case pushApp fc f a ast of
-    nid # ast' => nid # MkPS pos inv com ast' ps ws
-
-export %inline
-pushAstImplicit : FC -> (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-pushAstImplicit fc (MkPS pos inv com ast ps ws) =
-  case pushImplicit fc ast of
-    nid # ast' => nid # MkPS pos inv com ast' ps ws
-
-export %inline
-pushAstInfer : FC -> (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-pushAstInfer fc (MkPS pos inv com ast ps ws) =
-  case pushInfer fc ast of
-    nid # ast' => nid # MkPS pos inv com ast' ps ws
-
-export %inline
-pushAstType : FC -> (1 _ : PState n rem) -> Res (Id FTerm) (const (PState n rem))
-pushAstType fc (MkPS pos inv com ast ps ws) =
-  case pushType fc ast of
-    nid # ast' => nid # MkPS pos inv com ast' ps ws
-
-export %inline
-checkImplicitAst : OriginDesc -> Id FTerm -> (1 _ : PState n rem) -> Res (Maybe FC) (const (PState n rem))
-checkImplicitAst orig i (MkPS pos inv com ast ps ws) =
-  case implicitAtAst orig i ast of
-    mfc # ast' => mfc # MkPS pos inv com ast' ps ws
+commitSt (MkPS pos inv _ ps ws) = MkPS pos inv Committed ps ws
 
 export %inline
 pushPragma : PragmaUse -> (1 _ : PState n rem) -> PState n rem
-pushPragma u (MkPS pos inv com ast ps ws) = MkPS pos inv com ast (push ps u) ws
+pushPragma u (MkPS pos inv com ps ws) = MkPS pos inv com (push ps u) ws
 
 export %inline
 pushWarn : Maybe Bounds -> ParseWarning -> (1 _ : PState n rem) -> PState n rem
-pushWarn mb w (MkPS pos inv com ast ps ws) = MkPS pos inv com ast ps (push ws (mb, w))
+pushWarn mb w (MkPS pos inv com ps ws) = MkPS pos inv com ps (push ws (mb, w))
 
 trimVec : (keep : Nat) -> (1 _ : Vec m a) -> Res Nat (\k => Vec k a)
 trimVec keep v =
@@ -320,26 +276,33 @@ trimVec keep v =
           Left le => keep # Linear.Vec.truncate keep (fromLteSucc (ltOpReflectsLT keep (S cur) le)) v'
           Right _ => cur # v'
 
-export
 saveMark : (1 _ : PState n rem) -> Res (Mark n rem) (const (PState n rem))
-saveMark (MkPS pos inv com ast ps ws) =
-  case markAst ast of
-    am # ast' => case Linear.Vec.size ps of
-      Val pN # ps' => case Linear.Vec.size ws of
-        Val wN # ws' =>
-          MkMark pos inv com am pN wN # MkPS pos inv Open ast' ps' ws'
+saveMark (MkPS pos inv com ps ws) =
+  case Linear.Vec.size ps of
+    Val pN # ps' => case Linear.Vec.size ws of
+      Val wN # ws' =>
+        MkMark pos inv com pN wN # MkPS pos inv Open ps' ws'
 
-export
 restoreMark : Mark n rem -> (1 _ : PState n rem') -> PState n rem
-restoreMark (MkMark sPos sInv _ am pN wN) (MkPS _ _ _ ast ps ws) =
+restoreMark (MkMark sPos sInv _ pN wN) (MkPS _ _ _ ps ws) =
   case trimVec pN ps of
     _ # ps' => case trimVec wN ws of
-      _ # ws' => MkPS sPos sInv Open (rollbackAst am ast) ps' ws'
+      _ # ws' => MkPS sPos sInv Open ps' ws'
 
-export %inline
+%inline
+joinCom : Commitment -> Commitment -> Commitment
+joinCom Committed _ = Committed
+joinCom Open      c = c
+
+%inline
 leaveMark : Mark n rem -> (1 _ : PState n rem') -> PState n rem'
-leaveMark (MkMark _ _ outer _ _ _) (MkPS pos inv _ ast ps ws) =
-  MkPS pos inv outer ast ps ws
+leaveMark (MkMark _ _ outer _ _) (MkPS pos inv _ ps ws) =
+  MkPS pos inv outer ps ws
+
+%inline
+leaveMarkErr : Mark n rem -> (1 _ : PState n rem') -> PState n rem'
+leaveMarkErr (MkMark _ _ outer _ _) (MkPS pos inv com ps ws) =
+  MkPS pos inv (joinCom outer com) ps ws
 
 ------------------------------------------------------------------------------
 -- Span & FC helpers over PRead (zero intermediate Bounds unioning!)
@@ -375,8 +338,8 @@ tokFC env pos =
 
 export %inline
 curPosLoc : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> Res (Maybe Bounds) (const (PState n rem))
-curPosLoc env (MkPS pos inv com ast ps ws) =
-  tapeBounds env.tape pos # MkPS pos inv com ast ps ws
+curPosLoc env (MkPS pos inv com ps ws) =
+  tapeBounds env.tape pos # MkPS pos inv com ps ws
 
 ------------------------------------------------------------------------------
 -- Primitive token steps and failures
@@ -393,8 +356,8 @@ weakenRes (PErr st sev es) = PErr st sev es
 
 export %inline
 failExp : {n : Nat} -> {0 r, rem : Nat} -> Expected -> PRead n -> (1 _ : PState n r) -> PRes n c rem a
-failExp e env (MkPS pos inv com ast ps ws) =
-  PErr (MkPS pos inv com ast ps ws) Recoverable (MkPError e (tapeBounds env.tape pos) ::: [])
+failExp e env (MkPS pos inv com ps ws) =
+  PErr (MkPS pos inv com ps ws) Recoverable (MkPError e (tapeBounds env.tape pos) ::: [])
 
 export %inline
 failAt : {0 r, rem : Nat} -> Maybe Bounds -> Expected -> (1 _ : PState n r) -> PRes n c rem a
@@ -402,14 +365,14 @@ failAt loc e st = PErr st Recoverable (MkPError e loc ::: [])
 
 export %inline
 fatalExp : {n : Nat} -> {0 r, rem : Nat} -> Expected -> PRead n -> (1 _ : PState n r) -> PRes n c rem a
-fatalExp e env (MkPS pos inv com ast ps ws) =
-  PErr (MkPS pos inv com ast ps ws) Fatal (MkPError e (tapeBounds env.tape pos) ::: [])
+fatalExp e env (MkPS pos inv com ps ws) =
+  PErr (MkPS pos inv com ps ws) Fatal (MkPError e (tapeBounds env.tape pos) ::: [])
 
 export %inline
 fatalAt : {n : Nat} -> {0 r, rem : Nat} -> Maybe Bounds -> Expected -> PRead n -> (1 _ : PState n r) -> PRes n c rem a
 fatalAt (Just b) e _   st = PErr st Fatal (MkPError e (Just b) ::: [])
-fatalAt Nothing  e env (MkPS pos inv com ast ps ws) =
-  PErr (MkPS pos inv com ast ps ws) Fatal (MkPError e (tapeBounds env.tape pos) ::: [])
+fatalAt Nothing  e env (MkPS pos inv com ps ws) =
+  PErr (MkPS pos inv com ps ws) Fatal (MkPError e (tapeBounds env.tape pos) ::: [])
 
 export %inline
 failMsg : {n : Nat} -> {0 r, rem : Nat} -> String -> PRead n -> (1 _ : PState n r) -> PRes n c rem a
@@ -432,20 +395,20 @@ fatalLocMsg loc s = fatalAt loc (ExpMsg s)
 ||| erased proof `LT rem' rem`.
 export %inline
 stepToken : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Nat
-stepToken {n} env (MkPS pos inv com ast ps ws) =
+stepToken {n} env (MkPS pos inv com ps ws) =
   case choose (pos < n) of
     Left lt =>
       let 0 posLt : LT pos n = ltOpReflectsLT pos n lt
           0 inv' : (S pos + minus n (S pos) = n) = plusMinusInv (S pos) n posLt
           0 step : LT (minus n (S pos)) rem = stepLtRem inv inv'
-      in POk (StepLt step) (MkPS (S pos) inv' com ast ps ws) pos
+      in POk (StepLt step) (MkPS (S pos) inv' com ps ws) pos
     Right _ =>
-      PErr (MkPS pos inv com ast ps ws) Recoverable (MkPError ExpEndOfInput Nothing ::: [])
+      PErr (MkPS pos inv com ps ws) Recoverable (MkPError ExpEndOfInput Nothing ::: [])
 
 ||| Match an exact 1-byte `TokTag` and advance, returning the consumed token index.
 export %inline
 expectTag : {n : Nat} -> TokTag -> Expected -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Nat
-expectTag {n} want err env (MkPS pos inv com ast ps ws) =
+expectTag {n} want err env (MkPS pos inv com ps ws) =
   case choose (pos < n) of
     Left lt =>
       let f = natToFinLt pos @{lt} in
@@ -453,12 +416,12 @@ expectTag {n} want err env (MkPS pos inv com ast ps ws) =
         let 0 posLt : LT pos n = ltOpReflectsLT pos n lt
             0 inv' : (S pos + minus n (S pos) = n) = plusMinusInv (S pos) n posLt
             0 step : LT (minus n (S pos)) rem = stepLtRem inv inv'
-        in POk (StepLt step) (MkPS (S pos) inv' com ast ps ws) pos
+        in POk (StepLt step) (MkPS (S pos) inv' com ps ws) pos
       else
         let b = lcBounds (index1 env.tape.startLC f) (index1 env.tape.endLC f) in
-        PErr (MkPS pos inv com ast ps ws) Recoverable (MkPError err (Just b) ::: [])
+        PErr (MkPS pos inv com ps ws) Recoverable (MkPError err (Just b) ::: [])
     Right _ =>
-      PErr (MkPS pos inv com ast ps ws) Recoverable (MkPError ExpEndOfInput Nothing ::: [])
+      PErr (MkPS pos inv com ps ws) Recoverable (MkPError ExpEndOfInput Nothing ::: [])
 
 export %inline
 expectSym : {n : Nat} -> Reserved -> PRead n -> (1 _ : PState n rem) -> PRes n True rem ()
@@ -498,16 +461,21 @@ alt0 st f g =
     m # st0 =>
       case f st0 of
         POk s1 st1 v1 => POk (stepAltL {c1} {c2} s1) (leaveMark m st1) v1
-        PErr (MkPS p1 i1 Open ast1 ps1 ws1) Recoverable errs1 =>
-          let stRest = restoreMark m (MkPS p1 i1 Open ast1 ps1 ws1) in
+        PErr (MkPS p1 i1 Open ps1 ws1) Recoverable errs1 =>
+          let stRest = restoreMark m (MkPS p1 i1 Open ps1 ws1) in
           case g stRest of
             POk s2 st2 v2 => POk (stepAltR {c1} {c2} s2) (leaveMark m st2) v2
-            PErr (MkPS p2 i2 Open ast2 ps2 ws2) Recoverable errs2 =>
-              PErr (leaveMark m (MkPS p2 i2 Open ast2 ps2 ws2)) Recoverable (errs1 ++ errs2)
+            PErr (MkPS p2 i2 Open ps2 ws2) Recoverable errs2 =>
+              if p1 > p2 then
+                PErr (leaveMarkErr m (MkPS p1 i1 Open ps2 ws2)) Recoverable errs1
+              else if p2 > p1 then
+                PErr (leaveMarkErr m (MkPS p2 i2 Open ps2 ws2)) Recoverable errs2
+              else
+                PErr (leaveMarkErr m (MkPS p2 i2 Open ps2 ws2)) Recoverable (errs1 ++ errs2)
             PErr st2 sev2 errs2 =>
-              PErr st2 sev2 errs2
+              PErr (leaveMarkErr m st2) sev2 errs2
         PErr st1 sev1 errs1 =>
-          PErr (leaveMark m st1) sev1 errs1
+          PErr (leaveMarkErr m st1) sev1 errs1
 
 ||| Consuming alternative (`c1 = True, c2 = True`, the 95% common case).
 export %inline
@@ -640,11 +608,40 @@ parseMany acc le st item = go [<] StepSame (stepAccLe acc le) st
           case item (stepLte sp) s0 of
             POk sp1 s1 v =>
               go (sn :< v) (stepAddF sp sp1) (rec _ (stepLt sp1)) (leaveMark m s1)
-            PErr (MkPS p1 i1 Open ast1 ps1 ws1) Recoverable _ =>
-              let sRest = leaveMark m (restoreMark m (MkPS p1 i1 Open ast1 ps1 ws1)) in
+            PErr (MkPS p1 i1 Open ps1 ws1) Recoverable _ =>
+              let sRest = leaveMark m (restoreMark m (MkPS p1 i1 Open ps1 ws1)) in
               POk sp sRest (sn <>> [])
             PErr s1 sev es =>
-              PErr (leaveMark m s1) sev es
+              PErr (leaveMarkErr m s1) sev es
+
+||| Repeat a consuming parser zero or more times while `canStart pos` holds,
+||| skipping speculative `saveMark`/`restoreMark` once the lookahead fails.
+export
+parseManyWhile : {0 bound, rem : Nat} ->
+                 (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
+                 (1 st : PState n rem) ->
+                 (canStart : Nat -> Bool) ->
+                 ({0 r : Nat} -> (0 leStep : LTE r rem) -> (1 _ : PState n r) -> PRes n True r a) ->
+                 PRes n False rem (List a)
+parseManyWhile acc le st canStart item = go [<] StepSame (stepAccLe acc le) st
+  where
+    go : {0 cur : Nat} -> SnocList a -> (0 sp : Step False cur rem) ->
+         (0 _ : Accessible LT cur) -> (1 _ : PState n cur) -> PRes n False rem (List a)
+    go sn sp (Access rec) s =
+      case getPos s of
+        p # s0 =>
+          if not (canStart p) then POk sp s0 (sn <>> [])
+          else
+            case saveMark s0 of
+              m # s1 =>
+                case item (stepLte sp) s1 of
+                  POk sp1 s2 v =>
+                    go (sn :< v) (stepAddF sp sp1) (rec _ (stepLt sp1)) (leaveMark m s2)
+                  PErr (MkPS p1 i1 Open ps1 ws1) Recoverable _ =>
+                    let sRest = leaveMark m (restoreMark m (MkPS p1 i1 Open ps1 ws1)) in
+                    POk sp sRest (sn <>> [])
+                  PErr s2 sev es =>
+                    PErr (leaveMarkErr m s2) sev es
 
 export
 parseSome : {0 bound, rem : Nat} ->
@@ -876,11 +873,11 @@ parseBlockEntries initValid env acc le st rule = go [<] initValid StepSame (step
                     case parseBlockEntry valid env s1 (\ind, s' => rule ind (stepLte sp) s') of
                       POk sp1 s2 (v, valid') =>
                         go (sn :< v) valid' (stepAddF sp sp1) (rec _ (stepLt sp1)) (leaveMark m s2)
-                      PErr (MkPS p1 i1 Open ast1 ps1 ws1) Recoverable _ =>
-                        let sRest = leaveMark m (restoreMark m (MkPS p1 i1 Open ast1 ps1 ws1)) in
+                      PErr (MkPS p1 i1 Open ps1 ws1) Recoverable _ =>
+                        let sRest = leaveMark m (restoreMark m (MkPS p1 i1 Open ps1 ws1)) in
                         POk sp sRest (sn <>> [])
                       PErr s2 sev es =>
-                        PErr (leaveMark m s2) sev es
+                        PErr (leaveMarkErr m s2) sev es
 
 export
 parseBlock : {0 bound, rem : Nat} -> {n : Nat} -> PRead n ->
@@ -895,7 +892,7 @@ parseBlock env acc le st item =
         case stepToken env st0 of
           POk sp1 st1 _ =>
             let 0 le1 = stepLte sp1 in
-            case parseBlockEntries AnyIndent env acc (transitive le1 le) st1 (\ind, leStep, s' => item ind (transitive leStep le1) s') of
+            case parseBlockEntries AnyIndent env acc (transitive le1 le) (commitSt st1) (\ind, leStep, s' => item ind (transitive leStep le1) s') of
                  POk sp2 st2 ps =>
                    case expectSym SymBraceClose env st2 of
                      POk sp3 st3 () =>
@@ -936,7 +933,7 @@ parseNonEmptyBlock env acc le st item =
         case stepToken env st0 of
           POk sp1 st1 _ =>
             let 0 le1 = stepLte sp1 in
-            case parseBlockEntry AnyIndent env st1 (\ind, s' => item ind le1 s') of
+            case parseBlockEntry AnyIndent env (commitSt st1) (\ind, s' => item ind le1 s') of
                  POk sp2 st2 (x, v') =>
                    let 0 sp12 = stepAdd sp1 sp2
                        0 le12 = stepLte sp12
@@ -997,7 +994,7 @@ parseBlockWithOptHeaderAfter mincol env acc le st header item =
         case stepToken env st0 of
           POk sp1 st1 _ =>
             let 0 le1 = stepLte sp1 in
-            case optMaybe st1 (\s => parseBlockEntry AnyIndent env s (\ind, s' => header ind le1 s')) of
+            case optMaybe (commitSt st1) (\s => parseBlockEntry AnyIndent env s (\ind, s' => header ind le1 s')) of
                  POk sp2 st2 mhd =>
                    let 0 sp12 = stepAdd sp1 sp2
                        0 le12 = stepLte sp12
@@ -1024,7 +1021,7 @@ parseBlockWithOptHeaderAfter mincol env acc le st header item =
             PErr st1 sev es => PErr st1 sev es
 
 ------------------------------------------------------------------------------
--- Top-level cursor runner (freezes linear AstBuilder, pragmas, and warnings once)
+-- Top-level cursor runner (freezes linear pragmas and warnings once)
 ------------------------------------------------------------------------------
 
 vecToList : {m : Nat} -> Vector m a -> List a
@@ -1034,40 +1031,37 @@ vecToList {m} v = go m reflexive []
     go Z _ acc = acc
     go (S k) fits acc = go k (lteSuccLeft fits) (index1 v (natToFinLT k {prf = fits}) :: acc)
 
-finishPS : OriginDesc -> (1 _ : PState n rem) -> !* (ParsingWarnings, List PragmaUse, ParseTree)
-finishPS orig (MkPS _ _ _ ast ps ws) =
-  case freezeAst orig ast of
-    MkBang tree => case Linear.Vec.size ps of
-      Val _ # ps' => case Linear.Vec.freeze ps' of
-        MkBang pV => case Linear.Vec.size ws of
-          Val _ # ws' => case Linear.Vec.freeze ws' of
-            MkBang wV => MkBang (vecToList wV, vecToList pV, tree)
+finishPS : (1 _ : PState n rem) -> !* (ParsingWarnings, List PragmaUse)
+finishPS (MkPS _ _ _ ps ws) =
+  case Linear.Vec.size ps of
+    Val _ # ps' => case Linear.Vec.freeze ps' of
+      MkBang pV => case Linear.Vec.size ws of
+        Val _ # ws' => case Linear.Vec.freeze ws' of
+          MkBang wV => MkBang (vecToList wV, vecToList pV)
 
 dropPS : (1 _ : PState n rem) -> !* ()
-dropPS (MkPS _ _ _ ast ps ws) =
-  case dropAstBuilder ast of
-    MkBang () => case Linear.Vec.freeze ps of
-      MkBang _ => case Linear.Vec.freeze ws of
-        MkBang _ => MkBang ()
+dropPS (MkPS _ _ _ ps ws) =
+  case Linear.Vec.freeze ps of
+    MkBang _ => case Linear.Vec.freeze ws of
+      MkBang _ => MkBang ()
 
-||| Run a direct-style cursor parser over an interned `TokenTape n`, freezing
-||| its `ParseTree`, pragma uses, and warnings on success, or rendering its
-||| `PError`s only on failure.
+||| Run a direct-style cursor parser over an interned `TokenTape n`, returning
+||| its typed value directly alongside frozen pragma uses and warnings on
+||| success, or rendering its `PError`s only on failure.
 export
 runCursor : {n : Nat} -> {0 c : Bool} -> TokenTape n -> OriginDesc ->
             ((env : PRead n) -> (0 acc : Accessible LT n) -> (1 st : PState n n) -> PRes n c n a) ->
-            Either (List1 ParsingError) (ParsingWarnings, List PragmaUse, ParseTree, a)
+            Either (List1 ParsingError) (ParsingWarnings, List PragmaUse, a)
 runCursor {n} tape orig entry =
   let env = MkPRead tape orig
       MkBang out =
-        withAstBuilder (max 32 n) (\ast =>
         withCapacity 8 (MkPragmaUse KwDefault EmptyFC) (\ps =>
         withCapacity 4 (Nothing, TrailingLambda) (\ws =>
-          case entry env (wellFounded n) (MkPS 0 Refl Open ast ps ws) of
+          case entry env (wellFounded n) (MkPS 0 Refl Open ps ws) of
             POk _ st' val =>
-              case finishPS orig st' of
-                MkBang (warns, prags, tree) => MkBang (Right (warns, prags, tree, val))
+              case finishPS st' of
+                MkBang (warns, prags) => MkBang (Right (warns, prags, val))
             PErr st' _ errs =>
               case dropPS st' of
-                MkBang () => MkBang (Left (map renderPError errs)))))
+                MkBang () => MkBang (Left (map renderPError errs))))
   in out

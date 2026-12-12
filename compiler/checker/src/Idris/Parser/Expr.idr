@@ -20,7 +20,7 @@ import Idris.Parser.ExprAtom
 %hide Core.Core.map
 
 parseSimplerNonTilde : IndentInfo -> {n : Nat} -> PRead n ->
-                       {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+                       {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parseSimplerNonTilde indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -43,8 +43,7 @@ parseSimplerNonTilde indents env rec le st =
             PErr st1 sev es => PErr st1 sev es
             POk lt st1 b =>
               let (x, e) = b.val in
-              case pushAst (TmAs (boundToFC env.origin b) (boundToFC env.origin x) x.val e) st1 of
-                nid # st2 => POk lt st2 nid
+              POk lt st1 (PAs (boundToFC env.origin b) (boundToFC env.origin x) x.val e)
         else if t1 == TOK_SYM_DOT_IDIOM then
           parseIdiomExpr indents env rec le st0
         else parseAtom env st0
@@ -109,9 +108,7 @@ parseSimplerNonTilde indents env rec le st =
                          POk lt3 s3 () => POk (stepAdd (stepAdd lt1 lt2) lt3) s3 tm
                          PErr s3 sev es => PErr s3 sev es) of
           PErr st1 sev es => PErr st1 sev es
-          POk lt st1 b =>
-            case pushAst (TmDotted (boundToFC env.origin b) b.val) st1 of
-              nid # st2 => POk lt st2 nid
+          POk lt st1 b => POk lt st1 (PDotted (boundToFC env.origin b) b.val)
       else if t == TOK_SYM_QUOTE_PAREN then
         case withBounds env st0 (\s =>
                case stepToken env s of
@@ -124,9 +121,7 @@ parseSimplerNonTilde indents env rec le st =
                          POk lt3 s3 () => POk (stepAdd (stepAdd lt1 lt2) lt3) s3 tm
                          PErr s3 sev es => PErr s3 sev es) of
           PErr st1 sev es => PErr st1 sev es
-          POk lt st1 b =>
-            case pushAst (TmQuote (boundToFC env.origin b) b.val) st1 of
-              nid # st2 => POk lt st2 nid
+          POk lt st1 b => POk lt st1 (PQuote (boundToFC env.origin b) b.val)
       else if t == TOK_SYM_QUOTE_BRACE then
         case withBounds env st0 (\s =>
                case stepToken env s of
@@ -139,9 +134,7 @@ parseSimplerNonTilde indents env rec le st =
                          POk lt3 s3 () => POk (stepAdd (stepAdd lt1 lt2) lt3) s3 nm
                          PErr s3 sev es => PErr s3 sev es) of
           PErr st1 sev es => PErr st1 sev es
-          POk lt st1 b =>
-            case pushAst (TmQuoteName (boundToFC env.origin b) b.val) st1 of
-              nid # st2 => POk lt st2 nid
+          POk lt st1 b => POk lt st1 (PQuoteName (boundToFC env.origin b) b.val)
       else if t == TOK_SYM_QUOTE_BRACKET then
         case withBounds env st0 (\s =>
                case stepToken env s of
@@ -154,9 +147,7 @@ parseSimplerNonTilde indents env rec le st =
                          POk lt3 s3 () => POk (stepAdd (stepAdd lt1 lt2) lt3) s3 ts
                          PErr s3 sev es => PErr s3 sev es) of
           PErr st1 sev es => PErr st1 sev es
-          POk lt st1 b =>
-            case pushAst (TmQuoteDecl (boundToFC env.origin b) (forget b.val)) st1 of
-              nid # st2 => POk lt st2 nid
+          POk lt st1 b => POk lt st1 (PQuoteDecl (boundToFC env.origin b) (collectDefs (forget b.val)))
       else if t == TOK_SYM_BANG then
         case withBounds env st0 (\s =>
                case stepToken env s of
@@ -166,9 +157,7 @@ parseSimplerNonTilde indents env rec le st =
                      POk lt2 s2 e => POk (stepAdd lt1 lt2) s2 e
                      PErr s2 sev es => PErr s2 sev es) of
           PErr st1 sev es => PErr st1 sev es
-          POk lt st1 b =>
-            case pushAst (TmBang (virtualiseFC $ boundToFC env.origin b) b.val) st1 of
-              nid # st2 => POk lt st2 nid
+          POk lt st1 b => POk lt st1 (PBang (virtualiseFC $ boundToFC env.origin b) b.val)
       else if t == TOK_PRAGMA && cast (tapeAux env.tape pos) == pragmaTag KwLogging then
         case withBounds env st0 (\s =>
                case parsePragma KwLogging env s of
@@ -188,8 +177,7 @@ parseSimplerNonTilde indents env rec le st =
           PErr st1 sev es => PErr st1 sev es
           POk lt st1 b =>
             let (lvl, e) = b.val in
-            case pushAst (TmUnifyLog (boundToFC env.origin b) lvl e) st1 of
-              nid # st2 => POk lt st2 nid
+            POk lt st1 (PUnifyLog (boundToFC env.origin b) lvl e)
       else if t == TOK_SYM_BACKSLASH then
         withWarn TrailingLambda env st0 (parseLam indents env rec le)
       else parseAtom env st0
@@ -197,10 +185,10 @@ parseSimplerNonTilde indents env rec le st =
 
 export
 parseSimplerExpr : IndentInfo -> {n : Nat} -> PRead n ->
-                   {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+                   {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parseSimplerExpr indents env rec le st = go (stepAccLe rec.acc le) le st
   where
-    go : {0 cur : Nat} -> (0 _ : Accessible LT cur) -> (0 leC : LTE cur bound) -> (1 _ : PState n cur) -> PRes n True cur (Id FTerm)
+    go : {0 cur : Nat} -> (0 _ : Accessible LT cur) -> (0 leC : LTE cur bound) -> (1 _ : PState n cur) -> PRes n True cur PTerm
     go (Access recG) leC s =
       case getPos s of
         pos # s0 =>
@@ -213,14 +201,12 @@ parseSimplerExpr indents env rec le st = go (stepAccLe rec.acc le) le st
                          POk lt2 s3 e => POk (stepAdd lt1 lt2) s3 e
                          PErr s3 sev es => PErr s3 sev es) of
               PErr s1 sev es => PErr s1 sev es
-              POk lt s1 b =>
-                case pushAst (TmUnquote (boundToFC env.origin b) b.val) s1 of
-                  nid # s2 => POk lt s2 nid
+              POk lt s1 b => POk lt s1 (PUnquote (boundToFC env.origin b) b.val)
           else parseSimplerNonTilde indents env rec leC s0
 
 export
 parseSimpleExpr : IndentInfo -> {n : Nat} -> PRead n ->
-                  {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+                  {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parseSimpleExpr indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -235,8 +221,7 @@ parseSimpleExpr indents env rec le st =
           PErr st1 sev es => PErr st1 sev es
           POk lt st1 b =>
             let projs = map (\p => (boundToFC env.origin p, p.val)) b.val in
-            case pushAst (TmPostfixAppPartial (boundToFC env.origin b) projs) st1 of
-              nid # st2 => POk lt st2 nid
+            POk lt st1 (PPostfixAppPartial (boundToFC env.origin b) projs)
       else
         case withBounds env st0 (\s =>
                case parseSimplerExpr indents env rec le s of
@@ -256,24 +241,25 @@ parseSimpleExpr indents env rec le st =
               [] => POk lt st1 root
               _  =>
                 let ps = map (\p => (boundToFC env.origin p, p.val)) projs in
-                case pushAst (TmPostfixApp (boundToFC env.origin b) root ps) st1 of
-                  nid # st2 => POk lt st2 nid
+                POk lt st1 (PPostfixApp (boundToFC env.origin b) root ps)
 
 
 export
 parseLazy : IndentInfo -> {n : Nat} -> PRead n ->
-            {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+            {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parseLazy indents env rec le st =
   case getPos st of
     pos # st0 =>
-      let i = tapeIdent env.tape (tapeAux env.tape pos) in
-      if i == known KLazy then runLazy "Lazy only takes one argument" (\fc, x => TmDelayed fc LLazy x) st0
-      else if i == known KInf then runLazy "Inf only takes one argument" (\fc, x => TmDelayed fc LInf x) st0
-      else if i == known KDelay then runLazy "Delay only takes one argument" TmDelay st0
-      else if i == known KForce then runLazy "Force only takes one argument" TmForce st0
-      else failExp (ExpKnown KLazy) env st0
+      if tapeTag env.tape pos /= TOK_IDENT then failExp (ExpKnown KLazy) env st0
+      else
+        let i = tapeIdent env.tape (tapeAux env.tape pos) in
+        if i == known KLazy then runLazy "Lazy only takes one argument" (\fc, x => PDelayed fc LLazy x) st0
+        else if i == known KInf then runLazy "Inf only takes one argument" (\fc, x => PDelayed fc LInf x) st0
+        else if i == known KDelay then runLazy "Delay only takes one argument" PDelay st0
+        else if i == known KForce then runLazy "Force only takes one argument" PForce st0
+        else failExp (ExpKnown KLazy) env st0
   where
-    runLazy : String -> (FC -> Id FTerm -> NodeOf Id) -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+    runLazy : String -> (FC -> PTerm -> PTerm) -> (1 _ : PState n rem) -> PRes n True rem PTerm
     runLazy msg mk s =
       case withBounds env s (\s0 =>
              case stepToken env s0 of
@@ -290,9 +276,7 @@ parseLazy indents env rec le st =
                        POk le3 s3 () => POk (stepAdd lt12 le3) s3 tm
                        PErr s3 sev es => PErr s3 sev es) of
         PErr s1 sev es => PErr s1 sev es
-        POk lt s1 tm =>
-          case pushAst (mk (boundToFC env.origin tm) tm.val) s1 of
-            nid # s2 => POk lt s2 nid
+        POk lt s1 tm => POk lt s1 (mk (boundToFC env.origin tm) tm.val)
 
 
 export
@@ -306,14 +290,15 @@ parseBraceArgs indents env rec le st =
         case stepToken env st0 of
           PErr st1 sev es => PErr st1 sev es
           POk lt1 st1 _ =>
-            case callType rec env ((transitive (stepLt lt1) le)) pdef indents st1 of
-              PErr st2 sev es => PErr st2 sev es
-              POk lt2 st2 tm =>
-                case expectSym SymBraceClose env st2 of
-                  PErr st3 sev es => PErr st3 sev es
-                  POk lt3 st3 () =>
-                    POk (stepAdd (stepAdd lt1 lt2) lt3)
-                        st3 [UnnamedAutoArg tm]
+            mustWorkRes $
+              case callType rec env ((transitive (stepLt lt1) le)) pdef indents (commitSt st1) of
+                PErr st2 sev es => PErr st2 sev es
+                POk lt2 st2 tm =>
+                  case expectSym SymBraceClose env st2 of
+                    PErr st3 sev es => PErr st3 sev es
+                    POk lt3 st3 () =>
+                      POk (stepAdd (stepAdd lt1 lt2) lt3)
+                          st3 [UnnamedAutoArg tm]
       else
         case withBounds env st0 (expectSym SymBrace env) of
           PErr st1 sev es => PErr st1 sev es
@@ -342,8 +327,7 @@ parseBraceArgs indents env rec le st =
                       POk lt3 s4 tm => POk (stepAdd lt12 lt3) s4 (NamedArg x.val tm)
                       PErr s4 sev es => PErr s4 sev es
               else
-                case pushAst (TmRef fc x.val) s2 of
-                  nid # s3 => POk lt1 s3 (NamedArg x.val nid)
+                POk lt1 s2 (NamedArg x.val (PRef fc x.val))
 
     parseBraceBody : {0 r1 : Nat} -> (0 _ : Step True r1 rem) -> WithBounds () ->
                      (1 _ : PState n r1) -> PRes n False r1 (List ArgType)
@@ -359,8 +343,7 @@ parseBraceArgs indents env rec le st =
                        case withBounds env s3 (expectSym SymUnderscore env) of
                          PErr s4 sev es => PErr s4 sev es
                          POk lt4 s4 x =>
-                           case pushAstImplicit (boundToFC env.origin x) s4 of
-                             u # s5 => POk (stepAdd lt3 lt4) s5 [NamedArg (UN Underscore) u]
+                           POk (stepAdd lt3 lt4) s4 [NamedArg (UN Underscore) (PImplicit (boundToFC env.origin x))]
                  else failMsg "non-empty list required" env s') of
             PErr s3 sev es => PErr s3 sev es
             POk le3 s3 matchAny =>
@@ -369,8 +352,7 @@ parseBraceArgs indents env rec le st =
                 POk lt4 s4 end =>
                   let 0 leAll = stepAdd (stepAdd le2 le3) (stepWeaken lt4) in
                   if isNil list then
-                    case pushAstImplicit (boundToFC env.origin (mergeBounds start end)) s4 of
-                      u # s5 => POk leAll s5 (NamedArg (UN Underscore) u :: list)
+                    POk leAll s4 (NamedArg (UN Underscore) (PImplicit (boundToFC env.origin (mergeBounds start end))) :: list)
                   else POk leAll s4 (matchAny ++ list)
 
 
@@ -447,13 +429,16 @@ canStartArg allowBar t =
 
 export
 parseSimpleApp : ParseOpts -> IndentInfo -> {n : Nat} -> PRead n ->
-                 {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+                 {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parseSimpleApp q indents env rec le st =
   case withBounds env st (\s =>
          case parseSimpleExpr indents env rec le s of
            PErr s1 sev es => PErr s1 sev es
            POk lt1 s1 f =>
-             case goArgs (stepAcc rec.acc (transitive (stepLt lt1) le)) (transitive (stepLte lt1) le) [<] s1 of
+             let 0 le1 = transitive (stepLte lt1) le in
+             case parseManyWhile rec.acc le1 s1
+                    (\p => canContinue indents env p && canStartArg (withOK q) (tapeTag env.tape p))
+                    (\leStep, s' => parseArgExpr q indents env rec (transitive leStep le1) s') of
                PErr s2 sev es => PErr s2 sev es
                POk le2 s2 argss => POk (stepAdd lt1 le2) s2 (f, argss)) of
     PErr st1 sev es => PErr st1 sev es
@@ -461,34 +446,12 @@ parseSimpleApp q indents env rec le st =
       let (f, argss) = b.val in
       case argss of
         [] => POk lt st1 f
-        _  =>
-          case pushApplied (boundToFC env.origin b) f (concat argss) st1 of
-            nid # st2 => POk lt st2 nid
-  where
-    goArgs : {0 cur : Nat} -> (0 _ : Accessible LT cur) -> (0 leC : LTE cur bound) ->
-             SnocList (List ArgType) -> (1 _ : PState n cur) -> PRes n False cur (List (List ArgType))
-    goArgs (Access recG) leC acc s =
-      case getPos s of
-        p # s0 =>
-          if not (canContinue indents env p) || not (canStartArg (withOK q) (tapeTag env.tape p)) then
-            POk StepSame s0 (acc <>> [])
-          else
-            case saveMark s0 of
-              m # s1 =>
-                case parseArgExpr q indents env rec leC s1 of
-                  POk ltA s2 a =>
-                    case goArgs (recG _ (stepLt ltA)) (transitive (stepLte ltA) leC) (acc :< a) (leaveMark m s2) of
-                      POk leR s3 as => POk (stepWeaken (stepAdd ltA leR)) s3 as
-                      PErr s3 sev es => PErr s3 sev es
-                  PErr (MkPS p1 i1 Open ast1 ps1 ws1) Recoverable _ =>
-                    POk StepSame (leaveMark m (restoreMark m (MkPS p1 i1 Open ast1 ps1 ws1))) (acc <>> [])
-                  PErr s2 sev es =>
-                    PErr (leaveMark m s2) sev es
+        _  => POk lt st1 (applyArgs (boundToFC env.origin b) f (concat argss))
 
 
 export
 parsePrefixOp : IndentInfo -> {n : Nat} -> PRead n ->
-                {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+                {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parsePrefixOp indents env rec le st =
   case withFC env st (\s =>
          case withFC env s (parseIOperator env) of
@@ -500,13 +463,12 @@ parsePrefixOp indents env rec le st =
     PErr st1 sev es => PErr st1 sev es
     POk lt st1 b =>
       let (op, arg) = b.val in
-      case pushAst (TmPrefixOp b.fc op arg) st1 of
-        nid # st2 => POk lt st2 nid
+      POk lt st1 (PPrefixOp b.fc op arg)
 
 
 export
 parseAppExpr : ParseOpts -> IndentInfo -> {n : Nat} -> PRead n ->
-               {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+               {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parseAppExpr q indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -535,7 +497,7 @@ parseAppExpr q indents env rec le st =
 
 export
 parseOpExprBase : ParseOpts -> IndentInfo -> {n : Nat} -> PRead n ->
-                  {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+                  {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parseOpExprBase q indents env rec le st =
   case withBounds env st (parseAppExpr q indents env rec le) of
     PErr st1 sev es => PErr st1 sev es
@@ -560,9 +522,9 @@ parseOpExprBase q indents env rec le st =
                     POk ltRhs s1 rhs =>
                       let fc = boundToFC env.origin (mergeBounds l rhs)
                           opFC = virtualiseFC fc
-                      in case pushAst (TmOp fc (MkFCVal (boundToFC env.origin l) (NoBinder l.val))
-                                            (MkFCVal opFC (OpSymbols (knownUN KEquals))) rhs.val) s1 of
-                           nid # s2 => POk ltRhs s2 nid)
+                      in POk ltRhs s1
+                             (POp fc (MkFCVal (boundToFC env.origin l) (NoBinder l.val))
+                                  (MkFCVal opFC (OpSymbols (knownUN KEquals))) rhs.val))
                 (\s => POk StepSame s l.val)
             else if t2 == TOK_SYMBOL || t2 == TOK_SYM_BACKQUOTE then
               finishStep lt1 $ alt0 {c1 = True} {c2 = False} st2
@@ -588,12 +550,11 @@ parseOpExprBase q indents env rec le st =
                     POk ltB s1 b =>
                       let (op, rhs) = b.val
                           fc = boundToFC env.origin (mergeBounds l b)
-                      in case pushAst (TmOp fc (MkFCVal (boundToFC env.origin l) (NoBinder l.val)) op rhs) s1 of
-                           nid # s2 => POk ltB s2 nid)
+                      in POk ltB s1 (POp fc (MkFCVal (boundToFC env.origin l) (NoBinder l.val)) op rhs))
                 (\s => POk StepSame s l.val)
             else POk lt1 st2 l.val
   where
-    finishStep : {0 r1 : Nat} -> (0 _ : Step True r1 rem) -> (1 _ : PRes n False r1 (Id FTerm)) -> PRes n True rem (Id FTerm)
+    finishStep : {0 r1 : Nat} -> (0 _ : Step True r1 rem) -> (1 _ : PRes n False r1 PTerm) -> PRes n True rem PTerm
     finishStep lt1 (POk le s v) = POk (stepAdd lt1 le) s v
     finishStep _   (PErr s sev es) = PErr s sev es
 
@@ -670,7 +631,7 @@ hasExplicitPiShape {n} env pos =
 
 export
 parseOpExpr : ParseOpts -> IndentInfo -> {n : Nat} -> PRead n ->
-              {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+              {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parseOpExpr q indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -681,7 +642,7 @@ parseOpExpr q indents env rec le st =
 
 export
 parseExpr : ParseOpts -> IndentInfo -> {n : Nat} -> PRead n ->
-            {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+            {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parseExpr q indents env rec le st =
   case getPos st of
     pos # st0 =>
@@ -693,7 +654,7 @@ parseExpr q indents env rec le st =
 
 export
 parseTypeExprPlain : ParseOpts -> IndentInfo -> {n : Nat} -> PRead n ->
-                     {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+                     {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parseTypeExprPlain q indents env rec le st =
   case withBounds env st (parseExpr q indents env rec le) of
     PErr st1 sev es => PErr st1 sev es
@@ -710,14 +671,13 @@ parseTypeExprPlain q indents env rec le st =
                   PErr st4 sev es => PErr st4 sev es
                   POk lt3 st4 scB =>
                     let fc = boundToFC env.origin (mergeBounds argB scB) in
-                    case pushAst (TmPi fc top bd Nothing argB.val scB.val) st4 of
-                      nid # st5 => POk (stepAdd lt12 lt3) st5 nid
+                    POk (stepAdd lt12 lt3) st4 (PPi fc top bd Nothing argB.val scB.val)
           else POk lt1 st2 argB.val
 
 
 export
 parseTypeExpr : ParseOpts -> IndentInfo -> {n : Nat} -> PRead n ->
-                {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (Id FTerm)
+                {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem PTerm
 parseTypeExpr q indents env rec le st =
   case getPos st of
     pos # st0 =>

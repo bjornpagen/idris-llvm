@@ -42,15 +42,12 @@ mkRec (Access rec) = MkRec (Access rec) (\env', lt, nt', s' => runNT (rec _ lt) 
 
 ||| Parse only a module's header (`doc`, `module ...`, `import ...`).
 export
-progHdr : {n : Nat} -> PRead n -> (0 acc : Accessible LT n) -> (1 _ : PState n n) -> PRes n False n (ParseTree -> Maybe Module)
-progHdr env acc st =
-  case parseModuleHead env acc reflexive st of
-    POk le st1 mod => POk le st1 (\_ => Just mod)
-    PErr st1 sev es => PErr st1 sev es
+progHdr : {n : Nat} -> PRead n -> (0 acc : Accessible LT n) -> (1 _ : PState n n) -> PRes n False n Module
+progHdr env acc st = parseModuleHead env acc reflexive st
 
 ||| Parse a complete Idris 2 module (`moduleHead`, `block topDecl`, `eoi`).
 export
-prog : {n : Nat} -> PRead n -> (0 acc : Accessible LT n) -> (1 _ : PState n n) -> PRes n False n (ParseTree -> Maybe Module)
+prog : {n : Nat} -> PRead n -> (0 acc : Accessible LT n) -> (1 _ : PState n n) -> PRes n False n Module
 prog env acc st =
   case parseModuleHead env acc reflexive st of
     PErr st1 sev es => PErr st1 sev es
@@ -62,4 +59,15 @@ prog env acc st =
           case checkEOI env st2 of
             CErr st3 sev es => PErr st3 sev es
             COk st3 =>
-              POk (stepAdd le1 le2) st3 (\t => (\parsed => { decls := parsed } mod) <$> declsIn ds t)
+              POk (stepAdd le1 le2) st3 ({ decls := collectDefs ds } mod)
+
+||| Parse a single Idris 2 expression followed by end-of-input.
+export
+expr : {n : Nat} -> PRead n -> (0 acc : Accessible LT n) -> (1 _ : PState n n) -> PRes n True n PTerm
+expr env acc st =
+  case parseTypeExpr pdef initIndent env (mkRec acc) reflexive st of
+    PErr st1 sev es => PErr st1 sev es
+    POk lt st1 tm =>
+      case checkEOI env st1 of
+        CErr st2 sev es => PErr st2 sev es
+        COk st2 => POk lt st2 tm

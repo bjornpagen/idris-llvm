@@ -3,7 +3,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Source ingestion pipeline: unlit -> byte-table DFA (`RawTokenTape`) ->
 ||| single-pass zero-copy `internBytes` (`TokenTape` + `SourceSpelling`) ->
-||| direct-style cursor parse (`ParseTree`) -> `child < parent` decode.
+||| direct-style typed cursor parse (`ty`).
 module Parser.Source
 
 import public Parser.Cursor
@@ -24,7 +24,6 @@ import Data.IORef
 import Data.Nat
 import Data.So
 import Idris.Syntax.Pragmas
-import Idris.Syntax.Tree
 import Libraries.Data.IntMap
 import Libraries.Text.Bounded
 import Linear.Bytes
@@ -104,30 +103,30 @@ internDotSepIO sb off len tbl0 dirty0 = go [<] off off len tbl0 dirty0
           go (segs :< segId) (S cur) (S cur) r tbl' dirty'
         else go segs segStart (S cur) r tbl dirty
 
-internTapeIO : OriginDesc -> (raw : RawTokenTape) -> Idents ->
-               IO (TokenTape raw.count, SourceSpelling, Idents, Bool)
-internTapeIO orig raw tbl0 = do
+internTapeIO : OriginDesc -> (rawTape : RawTokenTape) -> Idents ->
+               IO (TokenTape rawTape.count, SourceSpelling, Idents, Bool)
+internTapeIO orig rawTape tbl0 = do
   accRef <- newIORef (MkInternAcc tbl0 False empty [] [] 0 [<] 0 [<])
-  auxVec <- tabulateIO [<raw.count] (\[<f] => step accRef f)
+  auxVec <- tabulateIO [<rawTape.count] (\[<f] => step accRef f)
   acc <- readIORef accRef
   let idList = acc.idList <>> []
       dsList = acc.dsList <>> []
-      tape : TokenTape raw.count =
-        MkTokenTape raw.tags auxVec raw.byteOff raw.startLC raw.endLC raw.src
+      tape : TokenTape rawTape.count =
+        MkTokenTape rawTape.tags auxVec rawTape.byteOff rawTape.startLC rawTape.endLC rawTape.src
                     (length idList) (fromList idList)
                     (length dsList) (fromList dsList)
-                    raw.biCount raw.bigIntPool raw.dbCount raw.doublePool
+                    rawTape.biCount rawTape.bigIntPool rawTape.dbCount rawTape.doublePool
       spelling = MkSourceSpelling (reverse acc.spelt) (reverse acc.holes)
   pure (tape, spelling, acc.idents, acc.dirty)
   where
-    step : IORef InternAcc -> Fin raw.count -> IO Bits32
+    step : IORef InternAcc -> Fin rawTape.count -> IO Bits32
     step accRef f =
-      let tag = index1 raw.tags f
-          ax  = index1 raw.aux f
+      let tag = index1 rawTape.tags f
+          ax  = index1 rawTape.aux f
       in if tag == TOK_IDENT then do
            acc <- readIORef accRef
-           let off = index1 raw.byteOff f
-           (i, tbl', dirty') <- internSegIO raw.src (cast off) (cast ax) acc.idents acc.dirty
+           let off = index1 rawTape.byteOff f
+           (i, tbl', dirty') <- internSegIO rawTape.src (cast off) (cast ax) acc.idents acc.dirty
            let poolIdx : Bits32 = cast acc.idCount
            writeIORef accRef $ recordSpelling i
              ({ idents := tbl', dirty := dirty'
@@ -136,10 +135,10 @@ internTapeIO orig raw tbl0 = do
            pure poolIdx
          else if tag == TOK_HOLE then do
            acc <- readIORef accRef
-           let off = index1 raw.byteOff f
-           (h, tbl', dirty') <- internSegIO raw.src (cast off) (cast ax) acc.idents acc.dirty
+           let off = index1 rawTape.byteOff f
+           (h, tbl', dirty') <- internSegIO rawTape.src (cast off) (cast ax) acc.idents acc.dirty
            let poolIdx : Bits32 = cast acc.idCount
-               b = boundsAt raw f
+               b = boundsAt rawTape f
                fc = MkFC orig (startBounds b) (endBounds b)
            writeIORef accRef
              ({ idents := tbl', dirty := dirty'
@@ -149,8 +148,8 @@ internTapeIO orig raw tbl0 = do
            pure poolIdx
          else if tag == TOK_DOT_IDENT || tag == TOK_SYMBOL then do
            acc <- readIORef accRef
-           let off = index1 raw.byteOff f
-           (i, tbl', dirty') <- internSegIO raw.src (cast off) (cast ax) acc.idents acc.dirty
+           let off = index1 rawTape.byteOff f
+           (i, tbl', dirty') <- internSegIO rawTape.src (cast off) (cast ax) acc.idents acc.dirty
            let poolIdx : Bits32 = cast acc.idCount
            writeIORef accRef
              ({ idents := tbl', dirty := dirty'
@@ -159,8 +158,8 @@ internTapeIO orig raw tbl0 = do
            pure poolIdx
          else if tag == TOK_DOT_SEP then do
            acc <- readIORef accRef
-           let off = index1 raw.byteOff f
-           ((ns, lastId), tbl', dirty') <- internDotSepIO raw.src (cast off) (cast ax) acc.idents acc.dirty
+           let off = index1 rawTape.byteOff f
+           ((ns, lastId), tbl', dirty') <- internDotSepIO rawTape.src (cast off) (cast ax) acc.idents acc.dirty
            let poolIdx : Bits32 = cast acc.dsCount
            writeIORef accRef $ recordSpelling lastId
              ({ idents := tbl', dirty := dirty'
@@ -176,7 +175,7 @@ internTapeIO orig raw tbl0 = do
 
 runRawTape : {auto c : Ref Ctxt Defs} -> {0 e : Bool} ->
              (origin : OriginDesc) -> RawTokenTape ->
-             ({n : Nat} -> PRead n -> (0 acc : Accessible LT n) -> (1 st : PState n n) -> PRes n e n (ParseTree -> Maybe ty)) ->
+             ({n : Nat} -> PRead n -> (0 acc : Accessible LT n) -> (1 st : PState n n) -> PRes n e n ty) ->
              Core (Either Error (List Warning, List PragmaUse, SourceSpelling, ty))
 runRawTape origin raw rule =
   case firstRefusedPragma origin raw of
@@ -188,10 +187,8 @@ runRawTape origin raw rule =
       (tape, spelling, tbl', dirty) <- coreLift (internTapeIO origin raw tbl0)
       when dirty (put Interned @{idsRef} tbl')
       pure $ do
-        (ws, uses, tree, reader) <- mapFst (fromParsingErrors origin) $
+        (ws, uses, parsed) <- mapFst (fromParsingErrors origin) $
           runCursor tape origin (\env, acc, st => rule env acc st)
-        let Just parsed = reader tree
-          | Nothing => Left (InternalError "A parse tree decodes to no syntax")
         let warns = ws <&> \(mb, warn) =>
                       let mkFC = \b => MkFC origin (startBounds b) (endBounds b)
                       in ParserWarning (maybe EmptyFC mkFC mb) warn
@@ -205,7 +202,7 @@ runParserBytes : {auto c : Ref Ctxt Defs} -> {0 e : Bool} ->
                  Maybe LiterateStyle ->
                  (stopOnColon : Bool) ->
                  SourceBytes ->
-                 ({n : Nat} -> PRead n -> (0 acc : Accessible LT n) -> (1 st : PState n n) -> PRes n e n (ParseTree -> Maybe ty)) ->
+                 ({n : Nat} -> PRead n -> (0 acc : Accessible LT n) -> (1 st : PState n n) -> PRes n e n ty) ->
                  Core (Either Error (List Warning, List PragmaUse, SourceSpelling, ty))
 runParserBytes origin Nothing stopOnColon sb rule =
   case lexSourceBytes stopOnColon sb of
@@ -227,7 +224,7 @@ runParserTo : {auto c : Ref Ctxt Defs} -> {0 e : Bool} ->
               Maybe LiterateStyle ->
               (stopOnColon : Bool) ->
               String ->
-              ({n : Nat} -> PRead n -> (0 acc : Accessible LT n) -> (1 st : PState n n) -> PRes n e n (ParseTree -> Maybe ty)) ->
+              ({n : Nat} -> PRead n -> (0 acc : Accessible LT n) -> (1 st : PState n n) -> PRes n e n ty) ->
               Core (Either Error (List Warning, List PragmaUse, SourceSpelling, ty))
 runParserTo origin lit stopOnColon str rule =
   case unlit lit str of
@@ -240,6 +237,6 @@ runParserTo origin lit stopOnColon str rule =
 export
 runParser : {auto c : Ref Ctxt Defs} -> {0 e : Bool} ->
             (origin : OriginDesc) -> Maybe LiterateStyle -> String ->
-            ({n : Nat} -> PRead n -> (0 acc : Accessible LT n) -> (1 st : PState n n) -> PRes n e n (ParseTree -> Maybe ty)) ->
+            ({n : Nat} -> PRead n -> (0 acc : Accessible LT n) -> (1 st : PState n n) -> PRes n e n ty) ->
             Core (Either Error (List Warning, List PragmaUse, SourceSpelling, ty))
 runParser origin lit = runParserTo origin lit False

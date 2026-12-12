@@ -12,14 +12,11 @@ module Parser.Lexer.Tape
 import Array
 import Core.Name
 import Data.Bits
-import Data.Buffer
 import Data.Nat
 import Data.So
 import Libraries.Text.Bounded
 import Linear.Bytes
-import Parser.Lexer.Pragma
 import public Parser.Lexer.Reserved
-import Parser.Lexer.Tables
 
 %default total
 
@@ -27,21 +24,18 @@ import Parser.Lexer.Tables
 -- Lexer stop reason & source token metadata
 ------------------------------------------------------------------------------
 
+||| Why lexing stopped before reaching the end of input.
+||| `EndInput` is not a failure case and is unrepresentable here.
 public export
 data StopReason
-  = EndInput
-  | NoRuleApply
+  = NoRuleApply Int Int
   | ComposeNotClosing (Int, Int) (Int, Int)
 
 public export
 Eq StopReason where
-  EndInput == EndInput = True
-  NoRuleApply == NoRuleApply = True
+  NoRuleApply l1 c1 == NoRuleApply l2 c2 = l1 == l2 && c1 == c2
   ComposeNotClosing a b == ComposeNotClosing c d = a == c && b == d
   _ == _ = False
-
-public export
-data IsMultiline = Multi | Single
 
 public export
 data DebugInfo
@@ -96,12 +90,54 @@ public export TOK_DBG_LINE         : TokTag; TOK_DBG_LINE         = 23
 public export TOK_DBG_COL          : TokTag; TOK_DBG_COL          = 24
 
 public export %inline
+vectorLen : {k : Nat} -> Vector k a -> Nat
+vectorLen {k} _ = k
+
+||| Exclusive upper bound of reserved-symbol `TokTag`s, derived directly from
+||| `reservedAtTable`'s type-level length so the vocabulary size lives in one place.
+public export
+tokSymEnd : TokTag
+tokSymEnd = tokSymBase + cast (vectorLen reservedAtTable)
+
+public export %inline
 isKeywordTag : TokTag -> Bool
 isKeywordTag t = t >= tokKwBase && t < tokSymBase
 
 public export %inline
 isReservedTag : TokTag -> Bool
-isReservedTag t = t >= tokSymBase && t < (tokSymBase + 38)
+isReservedTag t = t >= tokSymBase && t < tokSymEnd
+
+||| Parse a `TokTag` into its `Keyword` in one step (eliminates validate-then-decode).
+public export %inline
+tagAsKeyword : TokTag -> Maybe Keyword
+tagAsKeyword t =
+  if t >= tokKwBase && t < tokSymBase
+    then keywordAt (t - tokKwBase)
+    else Nothing
+
+||| Parse a `TokTag` into its `Reserved` symbol in one step.
+public export %inline
+tagAsReserved : TokTag -> Maybe Reserved
+tagAsReserved t =
+  if t >= tokSymBase
+    then reservedAt (t - tokSymBase)
+    else Nothing
+
+public export %inline
+debugInfoTokTag : DebugInfo -> TokTag
+debugInfoTokTag DebugLoc  = TOK_DBG_LOC
+debugInfoTokTag DebugFile = TOK_DBG_FILE
+debugInfoTokTag DebugLine = TOK_DBG_LINE
+debugInfoTokTag DebugCol  = TOK_DBG_COL
+
+public export %inline
+tagAsDebugInfo : TokTag -> Maybe DebugInfo
+tagAsDebugInfo t =
+  if t == TOK_DBG_LOC then Just DebugLoc
+  else if t == TOK_DBG_FILE then Just DebugFile
+  else if t == TOK_DBG_LINE then Just DebugLine
+  else if t == TOK_DBG_COL then Just DebugCol
+  else Nothing
 
 ------------------------------------------------------------------------------
 -- Packed line/column coordinates: (line : Bits32) << 32 | (col : Bits32)
@@ -138,13 +174,8 @@ lcBounds s e = MkBounds (unpackLine s) (unpackCol s) (unpackLine e) (unpackCol e
 -- Flat SoA RawTokenTape (produced directly by Parser.Lexer.DFA)
 ------------------------------------------------------------------------------
 
-public export
-record ByteSpan where
-  constructor MkByteSpan
-  spanOff : Bits32
-  spanLen : Bits32
-
 ||| Flat Structure-of-Arrays token tape for an Idris 2 source file (pre-interning).
+||| All 5 columns share one exact length `count`; slot `count - 1` is `TOK_END_INPUT`.
 |||
 ||| `aux` encoding by `TokTag`:
 ||| - `TOK_IDENT`, `TOK_HOLE`, `TOK_DOT_IDENT`, `TOK_SYMBOL`, `TOK_DOT_SEP`,
@@ -171,73 +202,16 @@ record RawTokenTape where
   bigIntPool : Vector biCount Integer
   dbCount    : Nat
   doublePool : Vector dbCount Double
-  cmtCount   : Nat
-  cmtStartLC : Vector cmtCount Bits64
-  cmtEndLC   : Vector cmtCount Bits64
-
-public export %inline
-tagAt : (t : RawTokenTape) -> Fin t.count -> TokTag
-tagAt t i = index1 t.tags i
-
-public export %inline
-auxAt : (t : RawTokenTape) -> Fin t.count -> Bits32
-auxAt t i = index1 t.aux i
-
-public export %inline
-byteOffAt : (t : RawTokenTape) -> Fin t.count -> Int
-byteOffAt t i = cast (index1 t.byteOff i)
-
-public export %inline
-startLCAt : (t : RawTokenTape) -> Fin t.count -> Bits64
-startLCAt t i = index1 t.startLC i
-
-public export %inline
-endLCAt : (t : RawTokenTape) -> Fin t.count -> Bits64
-endLCAt t i = index1 t.endLC i
-
-public export %inline
-startColAt : (t : RawTokenTape) -> Fin t.count -> Int
-startColAt t i = unpackCol (index1 t.startLC i)
 
 public export %inline
 boundsAt : (t : RawTokenTape) -> Fin t.count -> Bounds
 boundsAt t i = lcBounds (index1 t.startLC i) (index1 t.endLC i)
 
 public export %inline
-payloadTextAt : (t : RawTokenTape) -> Fin t.count -> String
-payloadTextAt t i = sliceUtf8 t.src (cast (index1 t.byteOff i)) (cast (index1 t.aux i))
-
-public export %inline
 smallIntVal : Bits32 -> Integer
 smallIntVal u =
   let i32 : Int32 = cast u in
   cast i32
-
-public export %inline
-bigIntAt : (t : RawTokenTape) -> Bits32 -> Integer
-bigIntAt t idx = case checkIndex t.biCount (cast idx) of
-  Just f  => index1 t.bigIntPool f
-  Nothing => 0
-
-public export %inline
-doubleAt : (t : RawTokenTape) -> Bits32 -> Double
-doubleAt t idx = case checkIndex t.dbCount (cast idx) of
-  Just f  => index1 t.doublePool f
-  Nothing => 0.0
-
-||| Split a `TOK_DOT_SEP` slice (`"A.B.c"`) directly on raw bytes without `List Char`.
-export
-splitDotBytes : SourceBytes -> (off, len : Nat) -> (List String, String)
-splitDotBytes sb off len = go [<] off off len
-  where
-    go : SnocList String -> (segStart, cur, rem : Nat) -> (List String, String)
-    go acc segStart cur Z =
-      (acc <>> [], sliceUtf8 sb (cast segStart) (cast (minus cur segStart)))
-    go acc segStart cur (S r) =
-      if peekByte sb.bytes cur == 46 -- '.'
-        then let seg = sliceUtf8 sb (cast segStart) (cast (minus cur segStart)) in
-             go (acc :< seg) (S cur) (S cur) r
-        else go acc segStart (S cur) r
 
 ------------------------------------------------------------------------------
 -- Interned SoA TokenTape (shared arrays from RawTokenTape + interned Ident pools)
@@ -268,6 +242,42 @@ record TokenTape (n : Nat) where
   bigIntPool  : Vector biCount Integer
   dbCount     : Nat
   doublePool  : Vector dbCount Double
+
+-- Direct `Fin`-indexed column and pool readers (zero bounds check).
+
+public export %inline
+tapeTagAt : TokenTape n -> Fin n -> TokTag
+tapeTagAt t i = index1 t.tags i
+
+public export %inline
+tapeAuxAt : TokenTape n -> Fin n -> Bits32
+tapeAuxAt t i = index1 t.aux i
+
+public export %inline
+tapeBoundsFin : TokenTape n -> Fin n -> Bounds
+tapeBoundsFin t i = lcBounds (index1 t.startLC i) (index1 t.endLC i)
+
+public export %inline
+tapePayloadTextFin : TokenTape n -> Fin n -> String
+tapePayloadTextFin t i = sliceUtf8 t.src (cast (index1 t.byteOff i)) (cast (index1 t.aux i))
+
+public export %inline
+tapeIdentAt : (t : TokenTape n) -> Fin t.identCount -> Ident
+tapeIdentAt t i = index1 t.identPool i
+
+public export %inline
+tapeDotSepAt : (t : TokenTape n) -> Fin t.dotSepCount -> (Namespace, Ident)
+tapeDotSepAt t i = index1 t.dotSepPool i
+
+public export %inline
+tapeBigIntAt : (t : TokenTape n) -> Fin t.biCount -> Integer
+tapeBigIntAt t i = index1 t.bigIntPool i
+
+public export %inline
+tapeDoubleAt : (t : TokenTape n) -> Fin t.dbCount -> Double
+tapeDoubleAt t i = index1 t.doublePool i
+
+-- Boundary-checked `Nat` / `Bits32` readers used by `Parser.Cursor` and `Parser.Rule.Source`.
 
 public export %inline
 tapeTag : {n : Nat} -> TokenTape n -> (pos : Nat) -> TokTag
@@ -306,17 +316,13 @@ tapeStartCol t pos = unpackCol (tapeStartLC t pos)
 public export %inline
 tapeBounds : {n : Nat} -> TokenTape n -> (pos : Nat) -> Maybe Bounds
 tapeBounds {n} t pos = case choose (pos < n) of
-  Left lt =>
-    let f = natToFinLt pos @{lt} in
-    Just (lcBounds (index1 t.startLC f) (index1 t.endLC f))
+  Left lt => Just (tapeBoundsFin t (natToFinLt pos @{lt}))
   Right _ => Nothing
 
 public export %inline
 tapeBoundsAt : {n : Nat} -> TokenTape n -> (pos : Nat) -> Bounds
 tapeBoundsAt {n} t pos = case choose (pos < n) of
-  Left lt =>
-    let f = natToFinLt pos @{lt} in
-    lcBounds (index1 t.startLC f) (index1 t.endLC f)
+  Left lt => tapeBoundsFin t (natToFinLt pos @{lt})
   Right _ => MkBounds 0 0 0 0
 
 public export %inline
@@ -345,4 +351,6 @@ tapeDouble t idx = case choose (cast idx < t.dbCount) of
 
 public export %inline
 tapePayloadText : {n : Nat} -> TokenTape n -> (pos : Nat) -> String
-tapePayloadText t pos = sliceUtf8 t.src (tapeByteOff t pos) (cast (tapeAux t pos))
+tapePayloadText {n} t pos = case choose (pos < n) of
+  Left lt => tapePayloadTextFin t (natToFinLt pos @{lt})
+  Right _ => ""

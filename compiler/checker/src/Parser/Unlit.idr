@@ -2,10 +2,8 @@
 -- Copyright (c) 2020 Edwin Brady
 module Parser.Unlit
 
-import Libraries.Utils.Path
 import public Libraries.Text.Literate
 import Data.String
-import Data.List1
 import Data.Maybe
 
 %default total
