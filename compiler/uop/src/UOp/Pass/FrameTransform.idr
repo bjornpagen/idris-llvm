@@ -247,42 +247,32 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
       let beforeStmts = take foundSi rn.stmts
 
       -- 1. Discover all tail regions reachable from statements/term after `callId`
-      descOfCurBS    <- computeDescRgnsST callerArena.rgnMap fg0.regions rCap rgnId
       tailRgnWL      <- newVisitWorklist rCap
       tailRgnsVec    <- newSTVec 8
-      strictDescBS   <- newSTBitSet rCap
-      clonedJoinBS   <- newSTBitSet rCap
-      clonedJoinsVec <- newSTVec 4
       let enqRgn : RegionId -> ST s ()
           enqRgn tgt =
             whenST (tgt /= rgnId) $ do
               mTrn <- lookupRegionST callerArena tgt
-              whenJustST mTrn (\trn => do
+              whenJustST mTrn (\_ => do
                 added <- pushWorklist tailRgnWL tgt
                 whenST added $ do
                   _ <- pushSTVec tailRgnsVec tgt
-                  isD <- testBitST descOfCurBS tgt
-                  ifST isD
-                    (setBitST strictDescBS tgt)
-                    (whenST (trn.kind == RgnJoin) $ do
-                      setBitST clonedJoinBS tgt
-                      _ <- pushSTVec clonedJoinsVec tgt
-                      pure ()))
-      forEachST (rn.term :: afterStmts) (\uid => do
-        mNd <- lookupNodeST callerArena uid
-        whenJustST mNd (\nd => forEachST (argRegions nd.arg) enqRgn))
+                  pure ())
+      let visit : UOpId -> ST s ()
+          visit uid = do
+            mNd <- lookupNodeST callerArena uid
+            whenJustST mNd (\nd => forEachST (argRegions nd.arg) enqRgn)
+      forEachST (rn.term :: afterStmts) visit
       drainVisitOnce tailRgnWL (\tgt => do
         mTrn <- lookupRegionST callerArena tgt
-        whenJustST mTrn (\trn =>
-          forEachST (trn.term :: trn.stmts) (\uid => do
-            mNd <- lookupNodeST callerArena uid
-            whenJustST mNd (\nd => forEachST (argRegions nd.arg) enqRgn))))
+        whenJustST mTrn (\trn => forEachST (trn.term :: trn.stmts) visit))
       let tailRgnBS = visitedSet tailRgnWL
 
       -- 2. Pre-call defined nodes (`preBS`) & O(N + E) tail-defined pure DAG closure (`tailDefBS`)
       preBS <- newSTBitSet nCap
       forEachST beforeStmts (setBitST preBS)
       forEachST rn.params   (setBitST preBS)
+      outerSpines <- newSTRef [beforeStmts]
       ancRef <- newSTRef rn.parent
       whileFuelST (S (length fg0.regions)) $ do
         mP <- readSTRef ancRef
@@ -295,6 +285,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
               Just arn => do
                 forEachST arn.params (setBitST preBS)
                 forEachST arn.stmts  (setBitST preBS)
+                modifySTRef outerSpines (arn.stmts ::)
                 writeSTRef ancRef arn.parent
                 pure True
 
@@ -417,11 +408,9 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
           mNewR <- lookupNatMap rgnRemap cr
           case (mOr, mNewR) of
             (Just oR, Just newR) => do
-              isCj <- testBitST clonedJoinBS cr
-              parR <- ifST isCj (pure (the RegionId 0)) $
-                        case oR.parent of
-                          Nothing => pure (the RegionId 0)
-                          Just p  => lookupNatMapOr rgnRemap p 0
+              parR <- case oR.parent of
+                        Nothing => pure (the RegionId 0)
+                        Just p  => lookupNatMapOr rgnRemap p 0
               mDst <- lookupRegionST contArena newR
               whenJustST mDst (\dstR => putRegionST contArena ({ parent := Just parR } dstR))
             _ => pure ()))
@@ -449,15 +438,22 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
             ins <- traverseInstrRegions (\r => lookupNatMapOr rgnRemap r r) nd.instr
             putNodeST contArena ({ src := src', instr := ins } nd))))
 
-      cjLen <- lenSTVec clonedJoinsVec
-      joinStmtsVec <- newSTVec (max 4 cjLen)
-      forRangeST 0 cjLen (\i => do
-        mCr <- readSTVec clonedJoinsVec i
-        whenJustST mCr (\cr => do
-          mappedR <- lookupNatMapOr rgnRemap cr 0
-          jid <- appendFreshNodeST contArena 0 TUnit 0 [] (InstJoin mappedR)
-          _ <- pushSTVec joinStmtsVec jid
-          pure ()))
+      -- Import declarations in lexical order. A join can jump to an
+      -- earlier join, and nested declarations already travel with their
+      -- parent region. A jump discovers a target but never owns it.
+      spines <- readSTRef outerSpines
+      joinStmtsVec <- newSTVec 4
+      forEachST spines (\ss => forEachST ss (\u => do
+        mNd <- lookupNodeST callerArena u
+        whenJustST mNd (\nd => case nd.instr of
+          InstJoin jr => do
+            needed <- testBitST tailRgnBS jr
+            whenST needed $ do
+              mapped <- lookupNatMapOr rgnRemap jr 0
+              jid <- appendFreshNodeST contArena 0 TUnit 0 [] (InstJoin mapped)
+              _ <- pushSTVec joinStmtsVec jid
+              pure ()
+          _ => pure ())))
       joinStmts <- toListSTVec joinStmtsVec
       afterMapped <- mapListST (\u => lookupNatMapOr nodeRemap u u) afterStmts
       termMapped  <- lookupNatMapOr nodeRemap rn.term rn.term
@@ -484,15 +480,31 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
                       (map (\(_, o, t) => (o, t)) storedCaps) contName newContFnIdx
 
       -- 5. Rewrite caller (`callerArena`): push frame, store captures + tag, tail-call `__fr`, prune dead joins & tail
-      let isDeadJoinST : UOpNode -> ST s Bool
-          isDeadJoinST sn = case (sn.op, sn.arg) of
-            (OpJoin, ArgRegion jr) => testBitST strictDescBS jr
-            _                      => pure False
+      -- The caller loses the suffix and every join declared in this
+      -- region, including unused siblings. Follow ownership edges only.
+      -- An outer join reached by a jump remains in the caller.
+      removed <- newVisitWorklist rCap
+      let removeOwned : UOpId -> ST s ()
+          removeOwned u = do
+            mNd <- lookupNodeST callerArena u
+            whenJustST mNd (\nd => case nd.instr of
+              InstJump _ => pure ()
+              _ => pushAllWorklist removed (argRegions nd.arg))
+      forEachST (rn.term :: afterStmts) removeOwned
       kept0 <- filterListST (\sid => do
         mSn <- lookupNodeST callerArena sid
         case mSn of
-          Just sn => do dj <- isDeadJoinST sn; pure (not dj)
+          Just sn => case sn.instr of
+            InstJoin jr => do
+              _ <- pushWorklist removed jr
+              deleteNodeST callerArena sid
+              pure False
+            _ => pure True
           Nothing => pure True) beforeStmts
+      drainVisitOnce removed (\rid => do
+        mR <- lookupRegionST callerArena rid
+        whenJustST mR (\r => forEachST (r.term :: r.stmts) removeOwned)
+        deleteRegionST callerArena rid)
       fpId <- emitFrameOpST callerArena rgnId (TInt W64 Signed) FramePush frameBytes [] False
       storeIdsVec <- newSTVec (max 4 (length storedCaps))
       forEachST storedCaps (\(origU, fOff, _) => do
@@ -510,15 +522,10 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
           pure (ic :: callArgs)
       tcId <- emitFrameTailCallST callerArena rgnId tailArgs calleeMem.frName
       putRegionST callerArena ({ stmts := keptFinal, term := tcId } rn)
-      forEachBitST strictDescBS (deleteRegionST callerArena)
       forEachST fg0.nodes (\nd => do
-        dj <- isDeadJoinST nd
-        ifST dj
-          (deleteNodeST callerArena nd.nodeId)
-          (do inTd <- testBitST tailDefBS nd.nodeId
-              whenST inTd $ do
-                inTr <- testBitST tailRgnBS nd.home
-                inSd <- testBitST strictDescBS nd.home
-                unlessST (inTr && not inSd) (deleteNodeST callerArena nd.nodeId)))
+        gone <- testBitST (visitedSet removed) nd.home
+        inTd <- testBitST tailDefBS nd.nodeId
+        inTr <- testBitST tailRgnBS nd.home
+        whenST (gone || (inTd && not inTr)) (deleteNodeST callerArena nd.nodeId))
       callerUpdated <- freezeFnArenaST callerArena
       pure (Just (MkSplitResult callerUpdated contFg contRec callRetTy))
