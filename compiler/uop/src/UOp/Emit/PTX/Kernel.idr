@@ -1,12 +1,14 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| NVIDIA PTX ISA 8.0 (`sm_86`, RTX 3090) structured statement & region
-||| lowering (strictly decreasing on region depth), kernel dispatcher, and
-||| `emitPTX` entrypoint. Zero `.local` spills.
+||| NVIDIA PTX ISA 8.0 (`sm_86`, RTX 3090) validated launch planning,
+||| structured statement & region lowering (strictly decreasing on region depth),
+||| kernel dispatcher, and `emitPTX` entrypoint. Zero `.local` spills.
 module UOp.Emit.PTX.Kernel
 
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Data.String
 import UOp.Arena
 import UOp.Bits
@@ -15,7 +17,9 @@ import UOp.Emit.PTX.Alu
 import UOp.Emit.PTX.Mma
 import UOp.Emit.PTX.Reduce
 import UOp.Emit.PTX.Types
+import UOp.ExtSym
 import UOp.Op
+import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
@@ -28,262 +32,763 @@ record PtxEmitResult where
   ptxSource   : String
   kernelNames : List String
 
--- 1. Structured Statement & Region Lowering (100% Structurally Total)
+-- Hardware ceilings for NVIDIA Ampere `sm_86` (Compute Capability 8.6)
+sm86MaxGridX : Nat
+sm86MaxGridX = 2147483647
+
+sm86MaxGridYZ : Nat
+sm86MaxGridYZ = 65535
+
+sm86MaxBlockXY : Nat
+sm86MaxBlockXY = 1024
+
+sm86MaxBlockZ : Nat
+sm86MaxBlockZ = 64
+
+sm86MaxBlockThreads : Nat
+sm86MaxBlockThreads = 1024
+
+sm86MaxStaticSharedBytes : Nat
+sm86MaxStaticSharedBytes = 49152  -- 48 KiB static `.shared` limit on sm_86
+
+sm86MaxCtaSharedBytes : Nat
+sm86MaxCtaSharedBytes = 101376    -- 99 KiB max per-block shared memory on sm_86
+
+-- 1. Boundary Target, Header, and Launch-Geometry Parsing
+
+isValidPtxIdent : String -> Bool
+isValidPtxIdent s =
+  case unpack s of
+    [] => False
+    (c :: cs) => (isAlpha c || c == '_' || c == '$')
+                 && all (\x => isAlphaNum x || x == '_' || x == '$') cs
+
+ensure : Bool -> String -> Either String ()
+ensure True  _   = Right ()
+ensure False msg = Left msg
+
+validatePtxTarget : HwTarget -> Either String ()
+validatePtxTarget target = do
+  ensure (target.backend == BackendPTX) ("emitPTX requires BackendPTX target, got " ++ target.name)
+  ensure (target.cpuOrArch == "sm_86")
+    ("emitPTX targets PTX ISA 8.0 / sm_86 only, got " ++ target.name ++ " (" ++ target.cpuOrArch ++ ")")
+  ensure (target.warpWidth == 32)
+    ("emitPTX requires 32-lane warp target, got warpWidth=" ++ show target.warpWidth)
+
+gridDimOf : PtxKernelHeader -> PtxDim -> Nat
+gridDimOf h DimX = h.gridX
+gridDimOf h DimY = h.gridY
+gridDimOf h DimZ = h.gridZ
+
+blockDimOf : PtxKernelHeader -> PtxDim -> Nat
+blockDimOf h DimX = h.blockX
+blockDimOf h DimY = h.blockY
+blockDimOf h DimZ = h.blockZ
+
+validatePtxKernelHeader : GpuKernelSpec -> IndexedGraph -> Either String PtxKernelHeader
+validatePtxKernelHeader spec ig = do
+  ensure (isGpuFnAdmissible spec.body) ("kernel '" ++ spec.name ++ "' failed GPU admissibility gate")
+  ensure (isValidPtxIdent spec.name) ("invalid PTX kernel identifier: '" ++ spec.name ++ "'")
+  ensure (spec.gridX >= 1 && spec.gridX <= sm86MaxGridX
+          && spec.gridY >= 1 && spec.gridY <= sm86MaxGridYZ
+          && spec.gridZ >= 1 && spec.gridZ <= sm86MaxGridYZ)
+    ("invalid PTX sm_86 grid dimensions ("
+     ++ show spec.gridX ++ ", " ++ show spec.gridY ++ ", " ++ show spec.gridZ
+     ++ ") for kernel '" ++ spec.name ++ "'")
+  ensure (spec.blockX >= 1 && spec.blockX <= sm86MaxBlockXY
+          && spec.blockY >= 1 && spec.blockY <= sm86MaxBlockXY
+          && spec.blockZ >= 1 && spec.blockZ <= sm86MaxBlockZ
+          && spec.blockX * spec.blockY * spec.blockZ <= sm86MaxBlockThreads)
+    ("invalid PTX sm_86 block dimensions ("
+     ++ show spec.blockX ++ ", " ++ show spec.blockY ++ ", " ++ show spec.blockZ
+     ++ ") for kernel '" ++ spec.name ++ "'")
+  ensure (spec.sharedMemBytes <= sm86MaxCtaSharedBytes)
+    ("kernel '" ++ spec.name ++ "' shared memory " ++ show spec.sharedMemBytes
+     ++ " B exceeds sm_86 CTA limit (" ++ show sm86MaxCtaSharedBytes ++ " B)")
+  ensure (length spec.params == length spec.body.params)
+    ("kernel '" ++ spec.name ++ "' param count mismatch: spec has "
+     ++ show (length spec.params) ++ ", body has " ++ show (length spec.body.params))
+  rootR <- maybe (Left ("kernel '" ++ spec.name ++ "' missing root region")) Right (findRgnM ig spec.body.root)
+  ensure (rootR.kind == RgnFnBody) ("kernel '" ++ spec.name ++ "' root region is not RgnFnBody")
+  ensure (length rootR.params == length spec.params) ("kernel '" ++ spec.name ++ "' root region param count mismatch")
+  (parsedParams, seenNames) <- checkParams 0 SS.empty spec.params spec.body.params rootR.params
+  impOut <- checkImplicitOut seenNames
+  Right (MkPtxKernelHeader spec.name spec.gridX spec.gridY spec.gridZ
+                           spec.blockX spec.blockY spec.blockZ parsedParams impOut)
+  where
+    checkParams : Nat -> SS.SortedSet String -> List GpuKernelParam -> List (Ty, OwnershipMode) ->
+                  List UOpId -> Either String (List PtxKernelParam, SS.SortedSet String)
+    checkParams _ seen [] [] [] = Right ([], seen)
+    checkParams idx seen (gp :: gps) ((bTy, _) :: bts) (pid :: pids) = do
+      ensure (isValidPtxIdent gp.name)
+        ("invalid PTX parameter identifier '" ++ gp.name ++ "' in kernel '" ++ spec.name ++ "'")
+      ensure (not (SS.contains gp.name seen))
+        ("duplicate PTX parameter name '" ++ gp.name ++ "' in kernel '" ++ spec.name ++ "'")
+      ensure (gp.ty == bTy)
+        ("param '" ++ gp.name ++ "' type mismatch: spec " ++ show gp.ty ++ " vs body " ++ show bTy)
+      pn <- maybe (Left ("missing root param node v" ++ show pid)) Right (findNodeM ig pid)
+      case pn.instr of
+        InstParam sl _ => do
+          ensure (pn.home == spec.body.root && sl == idx && pn.ty == bTy)
+            ("root param v" ++ show pid ++ " slot/type mismatch in kernel '" ++ spec.name ++ "'")
+          pty <- parsePtxParamTy gp.ty
+          (rest, seen') <- checkParams (S idx) (SS.insert gp.name seen) gps bts pids
+          Right (MkPtxKernelParam idx gp.name pty :: rest, seen')
+        _ => Left ("root param node v" ++ show pid ++ " is not OpParam")
+    checkParams _ _ _ _ _ = Left ("param list mismatch in kernel '" ++ spec.name ++ "'")
+
+    checkImplicitOut : SS.SortedSet String -> Either String (Maybe PtxImplicitOut)
+    checkImplicitOut seen =
+      if ig.hasImplicitOut then do
+        ensure (not (SS.contains "out_result" seen))
+          ("kernel '" ++ spec.name ++ "' param 'out_result' collides with implicit output buffer")
+        retSc <- parsePtxScalarTy spec.body.retTy
+        let totalT = spec.gridX * spec.gridY * spec.gridZ * spec.blockX * spec.blockY * spec.blockZ
+        Right (Just (MkPtxImplicitOut retSc (totalT > 1)))
+      else do
+        ensure (spec.body.retTy == TUnit)
+          ("PTX kernel '" ++ spec.name ++ "' with output buffer param must return unit, got " ++ show spec.body.retTy)
+        Right Nothing
+
+isParallelAxis : AxisKind -> Bool
+isParallelAxis AxisGlobal = True
+isParallelAxis AxisLocal  = True
+isParallelAxis AxisWarp   = True
+isParallelAxis _          = False
+
+planGeneralPtxLaunch : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph -> Either String PtxLaunchPlan
+planGeneralPtxLaunch hdr spec ig = do
+  let fg = spec.body
+  (allocsRev, usedSmem) <- collectSharedAllocs fg.nodes [] 0
+  ensure (usedSmem <= sm86MaxStaticSharedBytes)
+    ("kernel '" ++ hdr.kernelName ++ "' static shared memory (" ++ show usedSmem
+     ++ " B) exceeds sm_86 48 KiB (" ++ show sm86MaxStaticSharedBytes ++ " B) limit")
+  owners <- collectRangeOwners fg.nodes SM.empty
+  (seqMap, parRanges) <- classifyRanges owners fg.nodes SM.empty []
+  let maxParDepth : Nat = foldl (\mx, (_, _, d) => max mx (S d)) 0 parRanges
+  activeDims <- dimsForDepth maxParDepth
+  checkInactiveDims activeDims [DimX, DimY, DimZ]
+  fullRangeMap <- bindParallelRanges activeDims parRanges seqMap
+  let hasWarpOp = any (\n => n.op == OpShuffle
+                          || (n.op == OpBarrier && n.arg == ArgBarrier ScopeWarp)) fg.nodes
+      totalBlock = hdr.blockX * hdr.blockY * hdr.blockZ
+  ensure (not hasWarpOp || natMod totalBlock 32 == 0)
+    ("kernel '" ++ hdr.kernelName ++ "' uses full-mask warp ops with non-warp-aligned block size "
+     ++ show totalBlock)
+  let needsReq = hasWarpOp
+                 || any (\(_, ax, _) => ax == AxisLocal || ax == AxisWarp) parRanges
+                 || any (\n => n.op == OpBarrier && n.arg == ArgBarrier ScopeCta) fg.nodes
+      dir = if needsReq then DirReqNtid else DirMaxNtid
+  Right (MkPtxLaunchPlan hdr dir (reverse allocsRev) fullRangeMap)
+  where
+    collectSharedAllocs : List UOpNode -> List PtxSharedAlloc -> Nat -> Either String (List PtxSharedAlloc, Nat)
+    collectSharedAllocs [] acc used = Right (acc, used)
+    collectSharedAllocs (nd :: rest) acc used =
+      if nd.op /= OpAlloc then collectSharedAllocs rest acc used
+      else case nd.arg of
+        ArgAlloc AllocLocal  => addOne nd rest acc used
+        ArgAlloc AllocShared => addOne nd rest acc used
+        ArgAlloc ak => Left ("unsupported OpAlloc kind '" ++ allocKindName ak ++ "' in PTX kernel")
+        _           => Left "malformed OpAlloc payload in PTX kernel"
+      where
+        addOne : UOpNode -> List UOpNode -> List PtxSharedAlloc -> Nat -> Either String (List PtxSharedAlloc, Nat)
+        addOne n rs a u =
+          case n.src of
+            [cntId] =>
+              case constInt64M ig cntId of
+                Just v =>
+                  if v <= 0 then
+                    Left ("PTX static shared OpAlloc v" ++ show n.nodeId ++ " requires positive constant count, got " ++ show v)
+                  else if not (isArrayTy n.ty) then
+                    Left ("PTX OpAlloc v" ++ show n.nodeId ++ " must have array type, got " ++ show n.ty)
+                  else do
+                    elSc <- parsePtxScalarTy (arrayElemTy n.ty)
+                    let bytes = cast v * ptxScalarBytes elSc
+                        nextU = u + alignUpNat bytes 16
+                    collectSharedAllocs rs (MkPtxSharedAlloc n.nodeId ("smem_n" ++ show n.nodeId) bytes :: a) nextU
+                Nothing =>
+                  Left ("PTX static shared OpAlloc v" ++ show n.nodeId ++ " requires compile-time constant count")
+            _ => Left ("PTX OpAlloc v" ++ show n.nodeId ++ " expects 1 count operand")
+
+    collectRangeOwners : List UOpNode -> SM.SortedMap RegionId UOpNode -> Either String (SM.SortedMap RegionId UOpNode)
+    collectRangeOwners [] mp = Right mp
+    collectRangeOwners (n :: ns) mp =
+      case n.instr of
+        InstRange _ bId =>
+          case SM.lookup bId mp of
+            Just _  => Left ("duplicate OpRange owner for region r" ++ show bId)
+            Nothing => collectRangeOwners ns (SM.insert bId n mp)
+        _ => collectRangeOwners ns mp
+
+    parallelDepthOf : SM.SortedMap RegionId UOpNode -> Nat -> RegionId -> Nat -> Either String Nat
+    parallelDepthOf _ Z _ _ = Left "cyclic region tree while computing PTX parallel range depth"
+    parallelDepthOf owners (S fuel) rgnId acc =
+      case findRgnM ig rgnId of
+        Nothing => Left ("missing region r" ++ show rgnId ++ " while planning PTX launch")
+        Just rn =>
+          if rn.kind == RgnReduceBody then
+            Left "parallel OpRange inside OpReduce body is unsupported in PTX"
+          else
+            let acc1 = if rn.kind == RgnRangeBody then
+                         case SM.lookup rgnId owners of
+                           Just owner => case owner.instr of
+                             InstRange ax _ => if isParallelAxis ax then S acc else acc
+                             _ => acc
+                           Nothing => acc
+                       else acc
+            in case rn.parent of
+                 Nothing => Right acc1
+                 Just p  => parallelDepthOf owners fuel p acc1
+
+    classifyRanges : SM.SortedMap RegionId UOpNode -> List UOpNode ->
+                     SM.SortedMap UOpId PtxRangeBinding -> List (UOpNode, AxisKind, Nat) ->
+                     Either String (SM.SortedMap UOpId PtxRangeBinding, List (UOpNode, AxisKind, Nat))
+    classifyRanges _ [] mp pars = Right (mp, pars)
+    classifyRanges owners (n :: ns) mp pars =
+      if n.op /= OpRange then classifyRanges owners ns mp pars
+      else case n.arg of
+        ArgRange AxisLoop _   => classifyRanges owners ns (SM.insert n.nodeId BindSeqLoop mp) pars
+        ArgRange AxisUnroll _ => classifyRanges owners ns (SM.insert n.nodeId BindSeqLoop mp) pars
+        ArgRange ax _ =>
+          if isParallelAxis ax then do
+            d <- parallelDepthOf owners (S (length spec.body.regions)) n.home 0
+            classifyRanges owners ns mp ((n, ax, d) :: pars)
+          else Left ("unsupported range axis '" ++ axisKindName ax ++ "' in general PTX kernel")
+        _ => Left ("malformed OpRange payload at v" ++ show n.nodeId)
+
+    dimsForDepth : Nat -> Either String (List PtxDim)
+    dimsForDepth 0 = Right []
+    dimsForDepth 1 = Right [DimX]
+    dimsForDepth 2 = Right [DimY, DimX]
+    dimsForDepth 3 = Right [DimZ, DimY, DimX]
+    dimsForDepth n = Left ("PTX supports at most 3 nested parallel axes, got " ++ show n)
+
+    checkInactiveDims : List PtxDim -> List PtxDim -> Either String ()
+    checkInactiveDims _ [] = Right ()
+    checkInactiveDims active (d :: ds) =
+      if elem d active then checkInactiveDims active ds
+      else if gridDimOf hdr d /= 1 || blockDimOf hdr d /= 1 then
+        Left ("unmapped PTX launch dimension " ++ dimSuffix d
+              ++ " (grid=" ++ show (gridDimOf hdr d) ++ ", block=" ++ show (blockDimOf hdr d)
+              ++ ") for " ++ show (length active) ++ "D parallel kernel '" ++ hdr.kernelName ++ "'")
+      else checkInactiveDims active ds
+
+    checkLocalExtent : UOpNode -> PtxDim -> Nat -> Either String ()
+    checkLocalExtent n dim blk =
+      case n.src of
+        (extId :: _) =>
+          case constInt64M ig extId of
+            Just e =>
+              if e > cast blk then
+                Left ("AxisLocal/AxisWarp extent " ++ show e ++ " at v" ++ show n.nodeId
+                      ++ " exceeds block" ++ dimSuffix dim ++ "=" ++ show blk)
+              else Right ()
+            Nothing => Right ()
+        [] => Left ("malformed OpRange missing extent at v" ++ show n.nodeId)
+
+    bindParallelRanges : List PtxDim -> List (UOpNode, AxisKind, Nat) ->
+                         SM.SortedMap UOpId PtxRangeBinding ->
+                         Either String (SM.SortedMap UOpId PtxRangeBinding)
+    bindParallelRanges _ [] mp = Right mp
+    bindParallelRanges active ((n, ax, dIdx) :: rest) mp = do
+      dim <- maybe (Left "internal PTX launch dimension index error") Right (listNth dIdx active)
+      case ax of
+        AxisGlobal => bindParallelRanges active rest (SM.insert n.nodeId (BindGlobal dim) mp)
+        AxisLocal =>
+          if gridDimOf hdr dim /= 1 then
+            Left ("AxisLocal on " ++ dimSuffix dim ++ " cannot launch with grid" ++ dimSuffix dim
+                  ++ "=" ++ show (gridDimOf hdr dim) ++ " > 1 (would execute duplicate CTAs)")
+          else do
+            checkLocalExtent n dim (blockDimOf hdr dim)
+            bindParallelRanges active rest (SM.insert n.nodeId (BindLocal dim) mp)
+        AxisWarp =>
+          if dim /= DimX then
+            Left ("AxisWarp must bind innermost DimX, not " ++ dimSuffix dim)
+          else if hdr.gridX /= 1 then
+            Left ("AxisWarp cannot launch with grid.x=" ++ show hdr.gridX ++ " > 1")
+          else if not ((hdr.blockY == 1 && hdr.blockZ == 1 && hdr.blockX <= 32) || hdr.blockX == 32) then
+            Left ("AxisWarp requires single warp (block.x <= 32, block.y = block.z = 1) or block.x = 32, got ("
+                  ++ show hdr.blockX ++ ", " ++ show hdr.blockY ++ ", " ++ show hdr.blockZ ++ ")")
+          else do
+            checkLocalExtent n DimX hdr.blockX
+            bindParallelRanges active rest (SM.insert n.nodeId BindWarp mp)
+        _ => Left ("unexpected axis kind in PTX parallel binding: " ++ axisKindName ax)
+
+seqOnlyRangeMap : FnGraph -> SM.SortedMap UOpId PtxRangeBinding
+seqOnlyRangeMap fg =
+  foldl (\mp, n => case n.instr of
+                     InstRange AxisLoop _   => SM.insert n.nodeId BindSeqLoop mp
+                     InstRange AxisUnroll _ => SM.insert n.nodeId BindSeqLoop mp
+                     _ => mp) SM.empty fg.nodes
+
+-- 2. Structured Statement & Region Lowering (100% Structurally Total)
+
+data PtxReturnTarget
+  = RetKernel PtxKernelHeader
+  | RetRangeExit String
+  | RetReduceVal String AcOp PtxScalarTy String
+
+emitWidenExtent64P : IndexedGraph -> UOpId -> PtxState -> Either String (String, Bool, PtxState)
+emitWidenExtent64P ig extId st0 = do
+  nd <- maybe (Left ("PTX range/reduce missing extent node v" ++ show extId)) Right (findNodeM ig extId)
+  sc <- parsePtxScalarTy nd.ty
+  r  <- lookupRegP st0 extId
+  case sc of
+    PSInt W64 Signed   => Right (r, False, st0)
+    PSInt W64 Unsigned => Right (r, True,  st0)
+    PSInt _   Signed   => let (r6, s1) = cvt64  r st0 in Right (r6, False, s1)
+    PSInt _   Unsigned => let (r6, s1) = cvtU64 r st0 in Right (r6, True,  s1)
+    _ => Left ("PTX range/reduce extent v" ++ show extId ++ " must be an integer, got " ++ show nd.ty)
+
+bindIdxFrom64P : IndexedGraph -> UOpId -> String -> PtxState -> Either String PtxState
+bindIdxFrom64P ig p0 idx64 st0 = do
+  pn <- maybe (Left ("PTX range/reduce missing index param v" ++ show p0)) Right (findNodeM ig p0)
+  sc <- parsePtxScalarTy pn.ty
+  case sc of
+    PSInt W64 _ => Right (bindP p0 idx64 st0)
+    PSInt w   s =>
+      let (r, s1) = r32 st0
+          s2 = canonIntP w s r (op2 "cvt.u32.u64" r idx64 s1)
+      in Right (bindP p0 r s2)
+    _ => Left ("PTX range/reduce index param v" ++ show p0 ++ " must be an integer, got " ++ show pn.ty)
+
+emitThread0GuardP : PtxKernelHeader -> String -> PtxState -> PtxState
+emitThread0GuardP hdr skipL st0 =
+  let axes : List String
+      axes = (if hdr.gridX  > 1 then ["%ctaid.x"] else [])
+          ++ (if hdr.gridY  > 1 then ["%ctaid.y"] else [])
+          ++ (if hdr.gridZ  > 1 then ["%ctaid.z"] else [])
+          ++ (if hdr.blockX > 1 then ["%tid.x"]   else [])
+          ++ (if hdr.blockY > 1 then ["%tid.y"]   else [])
+          ++ (if hdr.blockZ > 1 then ["%tid.z"]   else [])
+  in case axes of
+       [] => st0
+       (a0 :: rest) =>
+         let (acc, s1) = r32 st0
+             s2 = mov ".u32" acc a0 s1
+             s3 = foldl (\s, ax =>
+                          let (t, sa) = r32 s
+                          in op3 "or.b32" acc acc t (mov ".u32" t ax sa)) s2 rest
+         in brUnless "eq.u32" acc "0" skipL s3
 
 emitJoinOrLoopP : IndexedGraph -> Bool -> UOpNode -> PtxState -> Either String PtxState
 emitJoinOrLoopP ig isJoin nd st0 =
   case nd.arg of
-    ArgRegion srId =>
-      case findRgnM ig srId of
-        Nothing => Left "join/loop missing region in PTX"
-        Just sr =>
-          let st1 = allocParams 0 sr.params st0
-          in Right (if isJoin then { pendingJoins := sr.rgnId :: st1.pendingJoins } st1 else st1)
+    ArgRegion srId => do
+      sr <- maybe (Left "join/loop missing region in PTX") Right (findRgnM ig srId)
+      ensure (isJoin || length sr.params == length nd.src)
+        ("OpLoop arg count (" ++ show (length nd.src) ++ ") does not match loop param count ("
+         ++ show (length sr.params) ++ ")")
+      st1 <- allocParams sr.params nd.src st0
+      Right (if isJoin then { pendingJoins := sr.rgnId :: st1.pendingJoins } st1 else st1)
     _ => Left "join/loop missing ArgRegion in PTX"
   where
-    allocParams : Nat -> List UOpId -> PtxState -> PtxState
-    allocParams _ [] s = s
-    allocParams i (pid :: ps) s =
-      let pi = maybe (ptxTyInfo (TInt W64 Signed)) (\pn => ptxTyInfo pn.ty) (findNodeM ig pid)
-          (r, s1) = allocS pi.rc s
-          s2 = if not isJoin then
-                 case listNth i nd.src of
-                   Just v  => mov pi.arithTy r (regOf s1 v) s1
-                   Nothing => s1
-               else s1
-      in allocParams (S i) ps (bindP pid r s2)
+    allocParams : List UOpId -> List UOpId -> PtxState -> Either String PtxState
+    allocParams [] _ s = Right s
+    allocParams (pid :: ps) args s = do
+      pn <- maybe (Left ("join/loop missing param node v" ++ show pid)) Right (findNodeM ig pid)
+      case pn.ty of
+        TUnit => do
+          restArgs <- if isJoin then Right args else
+            case args of
+              (a :: as) => do
+                an <- maybe (Left ("loop missing init arg v" ++ show a)) Right (findNodeM ig a)
+                ensure (an.ty == TUnit) ("loop init arg type mismatch at v" ++ show a)
+                Right as
+              [] => Left "loop missing init arg"
+          allocParams ps restArgs (markUnitEmittedP pid s)
+        _ => do
+          pty <- parsePtxParamTy pn.ty
+          let rc = case pty of PParamPtr _ => RC_S64; PParamScalar sc => ptxScalarRegClass sc
+              (r, s1) = allocS rc s
+          (s2, restArgs) <- if isJoin then Right (s1, args) else
+            case args of
+              (a :: as) => do
+                an <- maybe (Left ("loop missing init arg v" ++ show a)) Right (findNodeM ig a)
+                ensure (an.ty == pn.ty) ("loop init arg type mismatch at v" ++ show a)
+                case pty of
+                  PParamPtr _ => do
+                    ensure (not (SS.contains a s1.sharedBufs) && isNothing (SM.lookup a s1.views))
+                      "passing shared buffer or array view through OpLoop parameter is unsupported in PTX"
+                    aR <- lookupRegP s1 a
+                    Right (emitCopyParamP pty r aR s1, as)
+                  PParamScalar _ => do
+                    aR <- lookupRegP s1 a
+                    Right (emitCopyParamP pty r aR s1, as)
+              [] => Left "loop missing init arg"
+          allocParams ps restArgs (bindP pid r s2)
+
+copyJumpArgsP : IndexedGraph -> List UOpId -> List UOpId -> PtxState -> Either String PtxState
+copyJumpArgsP ig params args st0 =
+  if length params /= length args then
+    Left ("OpJump arg count (" ++ show (length args) ++ ") does not match target param count ("
+          ++ show (length params) ++ ")")
+  else do
+    (tmps, st1) <- allocTmps (zip params args) st0
+    moveTmps tmps st1
+  where
+    allocTmps : List (UOpId, UOpId) -> PtxState -> Either String (List (String, PtxParamTy, String), PtxState)
+    allocTmps [] s = Right ([], s)
+    allocTmps ((p, v) :: rest) s0 = do
+      pn <- maybe (Left ("jump missing param node v" ++ show p)) Right (findNodeM ig p)
+      vn <- maybe (Left ("jump missing arg node v" ++ show v)) Right (findNodeM ig v)
+      ensure (pn.ty == vn.ty) ("jump arg type mismatch: v" ++ show v ++ " -> v" ++ show p)
+      case pn.ty of
+        TUnit => allocTmps rest s0
+        _ => do
+          pty <- parsePtxParamTy pn.ty
+          case pty of
+            PParamPtr _ =>
+              ensure (not (SS.contains v s0.sharedBufs) && isNothing (SM.lookup v s0.views))
+                "passing shared buffer or array view through OpJump is unsupported in PTX"
+            PParamScalar _ => Right ()
+          pR <- lookupRegP s0 p
+          vR <- lookupRegP s0 v
+          let rc = case pty of PParamPtr _ => RC_S64; PParamScalar sc => ptxScalarRegClass sc
+              (t, s1) = allocS rc s0
+              s2 = emitCopyParamP pty t vR s1
+          (rs, s3) <- allocTmps rest s2
+          Right ((pR, pty, t) :: rs, s3)
+
+    moveTmps : List (String, PtxParamTy, String) -> PtxState -> Either String PtxState
+    moveTmps [] s = Right s
+    moveTmps ((pR, pty, t) :: rest) s = moveTmps rest (emitCopyParamP pty pR t s)
+
+emitShuffleP : IndexedGraph -> UOpNode -> PtxState -> Either String PtxState
+emitShuffleP ig nd st0 =
+  case (nd.arg, nd.src) of
+    (ArgShuffle sm, [valId, laneId]) => do
+      valNd  <- maybe (Left ("shuffle missing value node v" ++ show valId)) Right (findNodeM ig valId)
+      laneNd <- maybe (Left ("shuffle missing lane node v" ++ show laneId)) Right (findNodeM ig laneId)
+      ensure (valNd.ty == nd.ty) ("shuffle result type mismatch at v" ++ show nd.nodeId)
+      valSc  <- parsePtxScalarTy nd.ty
+      laneSc <- parsePtxScalarTy laneNd.ty
+      valR   <- lookupRegP st0 valId
+      laneR0 <- lookupRegP st0 laneId
+      (lane32, s1) <- laneTo32 laneSc laneNd.ty laneR0 st0
+      let modeS = case sm of
+                    ShflXor       => "bfly"
+                    ShflDown      => "down"
+                    ShflUp        => "up"
+                    ShflIdx       => "idx"
+                    ShflBroadcast => "idx"
+          clamp = case sm of ShflUp => "0"; _ => "31"
+          shfl1 : String -> String -> PtxState -> PtxState
+          shfl1 d a = insn ("shfl.sync." ++ modeS ++ ".b32 " ++ d ++ ", " ++ a ++ ", "
+                            ++ lane32 ++ ", " ++ clamp ++ ", 0xffffffff;")
+      let (dst, s2) = allocS (ptxScalarRegClass valSc) s1
+      case valSc of
+        PSBool =>
+          let (b0, s3) = rB32 s2; (b1, s4) = rB32 s3
+              s5 = op3 "setp.ne.u32" dst b1 "0"
+                 $ shfl1 b1 b0
+                 $ insn ("selp.u32 " ++ b0 ++ ", 1, 0, " ++ valR ++ ";") s4
+          in Right (bindP nd.nodeId dst s5)
+        PSInt W64 _ =>
+          let (l0, s3) = rB32 s2; (h0, s4) = rB32 s3; (l1, s5) = rB32 s4; (h1, s6) = rB32 s5
+              s7 = op2 "mov.b64" dst ("{" ++ l1 ++ ", " ++ h1 ++ "}")
+                 $ shfl1 h1 h0 $ shfl1 l1 l0
+                 $ op2 "mov.b64" ("{" ++ l0 ++ ", " ++ h0 ++ "}") valR s6
+          in Right (bindP nd.nodeId dst s7)
+        PSFloat PF64 =>
+          let (l0, s3) = rB32 s2; (h0, s4) = rB32 s3; (l1, s5) = rB32 s4; (h1, s6) = rB32 s5
+              s7 = op2 "mov.b64" dst ("{" ++ l1 ++ ", " ++ h1 ++ "}")
+                 $ shfl1 h1 h0 $ shfl1 l1 l0
+                 $ op2 "mov.b64" ("{" ++ l0 ++ ", " ++ h0 ++ "}") valR s6
+          in Right (bindP nd.nodeId dst s7)
+        _ =>
+          Right (bindP nd.nodeId dst (shfl1 dst valR s2))
+    _ => Left "shuffle expects ArgShuffle + [val, laneOrMask] in PTX"
+  where
+    laneTo32 : PtxScalarTy -> Ty -> String -> PtxState -> Either String (String, PtxState)
+    laneTo32 (PSInt W64 _) _ lr st = let (r, s) = r32 st in Right (r, op2 "cvt.u32.u64" r lr s)
+    laneTo32 (PSInt w   s) _ lr st = Right (maskSubWordP w s lr st)
+    laneTo32 _ origTy _ _ = Left ("shuffle lane/mask operand must be an integer, got " ++ show origTy)
+
+emitAsyncCopyP : IndexedGraph -> UOpNode -> PtxState -> Either String PtxState
+emitAsyncCopyP ig nd st0 =
+  case (nd.arg, nd.src) of
+    (ArgAsyncCopy CopyGlobalToShared, [dstId, srcId, bytesId]) =>
+      if isJust (SM.lookup dstId st0.views) || isJust (SM.lookup srcId st0.views) then
+        Left "PTX async_copy on OpArrayView is unsupported"
+      else if not (SS.contains dstId st0.sharedBufs) then
+        Left ("PTX async_copy destination v" ++ show dstId ++ " must be a .shared allocation")
+      else if SS.contains srcId st0.sharedBufs then
+        Left ("PTX async_copy source v" ++ show srcId ++ " must be in .global memory")
+      else case constInt64M ig bytesId of
+        Just nBytes =>
+          if nBytes /= 4 && nBytes /= 8 && nBytes /= 16 then
+            Left ("PTX cp.async supports only 4, 8, or 16 bytes, got " ++ show nBytes)
+          else do
+            dst64 <- lookupRegP st0 dstId
+            src64 <- lookupRegP st0 srcId
+            let (dst32, s1) = r32 st0
+                cacheOp = if nBytes == 16 then ".cg" else ".ca"
+                s2 = insn "cp.async.wait_group 0;"
+                   $ insn "cp.async.commit_group;"
+                   $ insn ("cp.async" ++ cacheOp ++ ".shared.global [" ++ dst32 ++ "], ["
+                           ++ src64 ++ "], " ++ show nBytes ++ ";")
+                   $ op2 "cvt.u32.u64" dst32 dst64 s1
+            case nd.ty of
+              TUnit => Right (markUnitEmittedP nd.nodeId s2)
+              _ =>
+                let (hReg, s3) = r64 s2
+                in Right (bindP nd.nodeId hReg (mov ".u64" hReg "0" s3))
+        Nothing => Left "PTX cp.async requires compile-time constant byte count (4, 8, or 16)"
+    (ArgAsyncCopy kind, _) =>
+      Left ("unsupported async_copy kind '" ++ asyncCopyKindName kind ++ "' on PTX sm_86")
+    _ => Left "async_copy expects ArgAsyncCopy + [dst, src, bytes] in PTX"
 
 mutual
-  emitStmtsListP : FnGraph -> IndexedGraph -> Nat -> RegionId -> List UOpId ->
-                   PtxState -> Either String PtxState
-  emitStmtsListP _ _ _ _ [] st = Right st
-  emitStmtsListP fg ig depth rgnId (sid :: rest) st =
+  emitStmtsListP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
+                   Nat -> RegionId -> List UOpId -> PtxState -> Either String PtxState
+  emitStmtsListP _ _ _ _ _ [] st = Right st
+  emitStmtsListP fg ig rMap depth rgnId (sid :: rest) st =
     case findNodeM ig sid of
-      Nothing => emitStmtsListP fg ig depth rgnId rest st
+      Nothing => Left ("missing statement node v" ++ show sid ++ " in PTX")
       Just sn => do
-        st1 <- emitStmtP fg ig depth sn st
+        st1 <- emitStmtP fg ig rMap depth sn st
         st2 <- flushPureP fg ig rgnId st1
-        emitStmtsListP fg ig depth rgnId rest st2
+        emitStmtsListP fg ig rMap depth rgnId rest st2
 
-  emitSpanP : FnGraph -> IndexedGraph -> Nat -> RegionId -> List UOpId ->
-              PtxState -> Either String PtxState
-  emitSpanP fg ig depth rgnId stmts st0 = do
+  emitSpanP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
+              Nat -> RegionId -> List UOpId -> PtxState -> Either String PtxState
+  emitSpanP fg ig rMap depth rgnId stmts st0 = do
     st1 <- flushPureP fg ig rgnId st0
-    emitStmtsListP fg ig depth rgnId stmts st1
+    emitStmtsListP fg ig rMap depth rgnId stmts st1
 
-  emitReduceStepP : FnGraph -> IndexedGraph -> Nat -> RegionId -> String -> AcOp -> Ty ->
+  emitReduceStepP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
+                    Nat -> RegionId -> String -> AcOp -> PtxScalarTy ->
                     PtxState -> Either String PtxState
-  emitReduceStepP _ _ Z _ _ _ _ _ = Left "region nesting exceeded graph region count"
-  emitReduceStepP fg ig (S depth) bodyRgn accReg ac accTy st0 =
-    case findRgnM ig bodyRgn of
-      Nothing => Left "missing reduce body region in PTX"
-      Just rn => do
-        st1 <- emitSpanP fg ig depth bodyRgn rn.stmts st0
-        case findNodeM ig rn.term of
-          Just term =>
-            case (term.op, term.src) of
-              (OpReturn, r0 :: _) => Right (emitCombineP ac accTy accReg accReg (regOf st1 r0) st1)
-              _ => Left "reduce body must terminate with return value in PTX"
-          Nothing => Left "missing reduce body terminator in PTX"
+  emitReduceStepP _ _ _ Z _ _ _ _ _ = Left "region nesting exceeded graph region count"
+  emitReduceStepP fg ig rMap (S depth) bodyRgn accReg ac accSc st0 = do
+    let (stepL, s1) = freshLbl "red_step" st0
+    s2 <- emitRegionP fg ig rMap depth bodyRgn (RetReduceVal accReg ac accSc stepL) [] s1
+    Right (label stepL s2)
 
-  emitStmtP : FnGraph -> IndexedGraph -> Nat -> UOpNode -> PtxState -> Either String PtxState
-  emitStmtP _ _ Z _ _ = Left "region nesting exceeded graph region count"
-  emitStmtP fg ig (S depth) nd st =
+  emitStmtP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
+              Nat -> UOpNode -> PtxState -> Either String PtxState
+  emitStmtP _ _ _ Z _ _ = Left "region nesting exceeded graph region count"
+  emitStmtP fg ig rMap (S depth) nd st =
     if opRole nd.op == RolePure then emitPureNodeP ig nd st
     else case nd.op of
-      OpAlloc   => Right st
+      OpAlloc =>
+        case nd.arg of
+          ArgAlloc AllocLocal  => Right st
+          ArgAlloc AllocShared => Right st
+          _ => Left ("unsupported OpAlloc in PTX at v" ++ show nd.nodeId)
       OpBarrier =>
-        let barInsn = case nd.arg of
-              ArgBarrier ScopeWarp   => "bar.warp.sync 0xffffffff;"
-              ArgBarrier ScopeDevice => "membar.gl;"
-              ArgBarrier ScopeSystem => "membar.sys;"
-              _                      => "bar.sync 0;"
-        in Right (insn barInsn st)
-      OpShuffle =>
-        case (nd.arg, nd.src) of
-          (ArgShuffle sm, [valId, laneId]) =>
-            let ri = ptxTyInfo nd.ty
-                (dst, s1) = allocS ri.rc st
-                modeS = case sm of
-                          ShflXor       => "bfly"
-                          ShflDown      => "down"
-                          ShflUp        => "up"
-                          ShflIdx       => "idx"
-                          ShflBroadcast => "idx"
-                clamp = case sm of ShflUp => "0"; _ => "31"
-                s2 = insn ("shfl.sync." ++ modeS ++ ".b32 " ++ dst ++ ", " ++ regOf s1 valId ++ ", " ++ regOf s1 laneId ++ ", " ++ clamp ++ ", 0xffffffff;") s1
-            in Right (bindP nd.nodeId dst s2)
-          _ => Left "shuffle expects ArgShuffle + (val, laneOrMask) in PTX"
+        case nd.arg of
+          ArgBarrier ScopeThread => Right st
+          ArgBarrier ScopeWarp   => Right (insn "bar.warp.sync 0xffffffff;" st)
+          ArgBarrier ScopeCta    => Right (insn "bar.sync 0;" st)
+          ArgBarrier ScopeDevice => Right (insn "membar.gl;" st)
+          ArgBarrier ScopeSystem => Right (insn "membar.sys;" st)
+          _                      => Left "malformed barrier payload in PTX"
+      OpShuffle => emitShuffleP ig nd st
       OpMma =>
+        Left "scalar OpMma is unsupported in general PTX kernel (requires scheduled contraction Tensor Core path)"
+      OpAsyncCopy => emitAsyncCopyP ig nd st
+      OpLoad =>
         case (nd.arg, nd.src) of
-          (ArgMma sh dt, aId :: bId :: accId :: _) =>
-            let ri = ptxTyInfo nd.ty
-                (dst, s1) = allocS ri.rc st
-                shS = case sh of Mma16x8x64 => "m16n8k64"; _ => "m16n8k16"
-                dtS = case dt of MmaBF16F32 => "f32.bf16.bf16.f32"; MmaF8E4M3F32 => "f32.e4m3.e4m3.f32"; _ => "f32.f16.f16.f32"
-                s2 = insn ("// mma.sync.aligned." ++ shS ++ ".row.col." ++ dtS ++ " " ++ dst ++ ", " ++ regOf s1 aId ++ ", " ++ regOf s1 bId ++ ", " ++ regOf s1 accId ++ ";") s1
-                s3 = mov ri.arithTy dst (regOf s2 accId) s2
-            in Right (bindP nd.nodeId dst s3)
-          _ => Left "mma expects ArgMma + [a, b, acc, ...] in PTX"
-      OpAsyncCopy =>
-        case nd.src of
-          (dstId :: srcId :: _) =>
-            let (hReg, s1) = allocS RC_S64 st
-                s2 = insn ("cp.async.cg.shared.global [" ++ regOf s1 dstId ++ "], [" ++ regOf s1 srcId ++ "], 16;") s1
-                s3 = mov ".u64" hReg "0" (insn "cp.async.commit_group;" s2)
-            in Right (bindP nd.nodeId hReg s3)
-          _ => Left "async_copy expects [dst, src, bytes] in PTX"
-      OpLoad    =>
-        case nd.src of
-          (buf :: ix :: _) =>
-            let (addr, sh, s1) = emitElemAddrP buf (regOf st ix) (ptxTyInfo nd.ty).elemBytes st
-                (val, s2) = emitLoadVal nd.ty addr (if sh then ".shared" else ".global") s1
-            in Right (bindP nd.nodeId val s2)
-          _ => Left "load expects (buf, idx) in PTX"
-      OpStore   =>
-        case nd.src of
-          (buf :: ix :: val :: _) =>
-            let vTy = maybe TF32 (.ty) (findNodeM ig val)
-                (addr, sh, s1) = emitElemAddrP buf (regOf st ix) (ptxTyInfo vTy).elemBytes st
-            in Right (emitStoreVal vTy addr (regOf s1 val) sh s1)
-          _ => Left "store expects (buf, idx, val) in PTX"
-      OpRange   =>
+          (ArgLoad mode, [buf, ix]) => do
+            elSc  <- parsePtxScalarTy nd.ty
+            bufNd <- maybe (Left ("load missing buffer node v" ++ show buf)) Right (findNodeM ig buf)
+            ensure (isArrayTy bufNd.ty && arrayElemTy bufNd.ty == nd.ty)
+              ("load buffer/element type mismatch at v" ++ show nd.nodeId)
+            ensure (mode /= LoadMaybeCell && not (mode == LoadUnalignedBytes && ptxScalarBytes elSc > 1))
+              ("unsupported load mode '" ++ loadModeName mode ++ "' in PTX at v" ++ show nd.nodeId)
+            (addr, sh, s1) <- emitIndexedAddrP ig buf [ix] elSc st
+            let (val, s2) = emitLoadScalarP elSc addr (if sh then ".shared" else ".global") s1
+            Right (bindP nd.nodeId val s2)
+          _ => Left "load expects ArgLoad + [buf, idx] in PTX"
+      OpStore =>
+        case (nd.arg, nd.src) of
+          (ArgStore mode, [buf, ix, val]) => do
+            valNd <- maybe (Left ("store missing value node v" ++ show val)) Right (findNodeM ig val)
+            bufNd <- maybe (Left ("store missing buffer node v" ++ show buf)) Right (findNodeM ig buf)
+            elSc  <- parsePtxScalarTy valNd.ty
+            ensure (isArrayTy bufNd.ty && arrayElemTy bufNd.ty == valNd.ty)
+              ("store buffer/value type mismatch at v" ++ show nd.nodeId)
+            ensure (not (mode == StoreUnalignedBytes && ptxScalarBytes elSc > 1))
+              ("unsupported store mode '" ++ storeModeName mode ++ "' in PTX at v" ++ show nd.nodeId)
+            (addr, sh, s1) <- emitIndexedAddrP ig buf [ix] elSc st
+            valR <- lookupRegP s1 val
+            Right (emitStoreScalarP elSc addr valR sh s1)
+          _ => Left "store expects ArgStore + [buf, idx, val] in PTX"
+      OpRange =>
         case (nd.src, nd.arg) of
-          (ext :: _, ArgRange ax bodyId) =>
-            case findRgnM ig bodyId of
-              Nothing => Left "malformed range: missing body region in PTX"
-              Just rb =>
-                case rb.params of
-                  [] => Left "malformed range: missing index param in PTX"
-                  (p0 :: _) =>
-                    let extR = regOf st ext
-                    in case ax of
-                         AxisGlobal =>
-                           let (rCoord, s1) = r32 st
-                               (endL,   s2) = freshLbl "rng_end" s1
-                               (dim,    s3) = if ig.use2D && s2.globalAxisIdx == 0
-                                                then (".y", { globalAxisIdx := S s2.globalAxisIdx } s2)
-                                                else (".x", { globalAxisIdx := S s2.globalAxisIdx } s2)
-                               (rC, s4) = r32 s3; (rN, s5) = r32 s4; (rT, s6) = r32 s5
-                               s7 = insn ("mad.lo.s32 " ++ rCoord ++ ", " ++ rC ++ ", " ++ rN ++ ", " ++ rT ++ ";")
-                                  $ mov ".u32" rT ("%tid" ++ dim)
-                                  $ mov ".u32" rN ("%ntid" ++ dim)
-                                  $ mov ".u32" rC ("%ctaid" ++ dim) s6
-                               (idxR, s8) = cvt64 rCoord s7
-                               s9 = brUnless "lt.s64" idxR extR endL (bindP p0 idxR s8)
-                           in do
-                             s10 <- emitRegionP fg ig depth rb.rgnId Nothing s9
-                             Right (label endL s10)
-                         AxisLocal =>
-                           let (rCoord, s1) = r32 st
-                               (endL,   s2) = freshLbl "rng_end" s1
-                               (dim,    s3) = if ig.use2D && s2.localAxisIdx == 0
-                                                then (".y", { localAxisIdx := S s2.localAxisIdx } s2)
-                                                else (".x", { localAxisIdx := S s2.localAxisIdx } s2)
-                               (idxR, s4) = cvt64 rCoord (mov ".u32" rCoord ("%tid" ++ dim) s3)
-                               s5 = brUnless "lt.s64" idxR extR endL (bindP p0 idxR s4)
-                           in do
-                             s6 <- emitRegionP fg ig depth rb.rgnId Nothing s5
-                             Right (label endL s6)
-                         AxisWarp =>
-                           let (rCoord, s1) = r32 st
-                               (endL,   s2) = freshLbl "rng_end" s1
-                               (idxR,   s3) = cvt64 rCoord (mov ".u32" rCoord "%laneid" s2)
-                               s4 = brUnless "lt.s64" idxR extR endL (bindP p0 idxR s3)
-                           in do
-                             s5 <- emitRegionP fg ig depth rb.rgnId Nothing s4
-                             Right (label endL s5)
-                         _ =>
-                           let (idxR, s1) = r64 st
-                               (hdr,  s2) = freshLbl "lp_hdr" (mov ".s64" idxR "0" (bindP p0 idxR s1))
-                               (end,  s3) = freshLbl "lp_end" s2
-                               s4 = brUnless "lt.s64" idxR extR end (label hdr s3)
-                           in do
-                             s5 <- emitRegionP fg ig depth rb.rgnId Nothing s4
-                             Right (label end (insn ("bra " ++ hdr ++ ";") (op3 "add.s64" idxR idxR "1" s5)))
+          ([ext], ArgRange _ bodyId) => do
+            binding <- maybe (Left ("unplanned OpRange v" ++ show nd.nodeId ++ " in PTX")) Right (SM.lookup nd.nodeId rMap)
+            rb      <- maybe (Left "malformed range: missing body region in PTX") Right (findRgnM ig bodyId)
+            p0      <- maybe (Left "malformed range: missing index param in PTX") Right (head' rb.params)
+            (ext64, extUns, s0) <- emitWidenExtent64P ig ext st
+            let cmp64 = if extUns then "lo.u64" else "lt.s64"
+            case binding of
+              BindGlobal dim => do
+                let dSfx = dimSuffix dim
+                    (endL, s1) = freshLbl "rng_end" s0
+                    (rC, s2) = r32 s1; (rN, s3) = r32 s2; (rT, s4) = r32 s3
+                    (rdT, s5) = r64 s4; (idx64, s6) = r64 s5
+                    s7 = insn ("mad.wide.u32 " ++ idx64 ++ ", " ++ rC ++ ", " ++ rN ++ ", " ++ rdT ++ ";")
+                       $ op2 "cvt.u64.u32" rdT rT
+                       $ mov ".u32" rT ("%tid" ++ dSfx)
+                       $ mov ".u32" rN ("%ntid" ++ dSfx)
+                       $ mov ".u32" rC ("%ctaid" ++ dSfx) s6
+                    s8 = brUnless cmp64 idx64 ext64 endL s7
+                s9  <- bindIdxFrom64P ig p0 idx64 s8
+                s10 <- emitRegionP fg ig rMap depth rb.rgnId (RetRangeExit endL) [] s9
+                Right (label endL s10)
+              BindLocal dim => do
+                let dSfx = dimSuffix dim
+                    (endL, s1) = freshLbl "rng_end" s0
+                    (rT, s2) = r32 s1
+                    (idx64, s3) = cvtU64 rT (mov ".u32" rT ("%tid" ++ dSfx) s2)
+                    s4 = brUnless cmp64 idx64 ext64 endL s3
+                s5 <- bindIdxFrom64P ig p0 idx64 s4
+                s6 <- emitRegionP fg ig rMap depth rb.rgnId (RetRangeExit endL) [] s5
+                Right (label endL s6)
+              BindWarp => do
+                let (endL, s1) = freshLbl "rng_end" s0
+                    (rL, s2) = r32 s1
+                    (idx64, s3) = cvtU64 rL (mov ".u32" rL "%laneid" s2)
+                    s4 = brUnless cmp64 idx64 ext64 endL s3
+                s5 <- bindIdxFrom64P ig p0 idx64 s4
+                s6 <- emitRegionP fg ig rMap depth rb.rgnId (RetRangeExit endL) [] s5
+                Right (label endL s6)
+              BindSeqLoop => do
+                let (idx64, s1) = r64 s0
+                    (hdr,  s2) = freshLbl "lp_hdr" (mov ".b64" idx64 "0" s1)
+                    (step, s3) = freshLbl "lp_step" s2
+                    (end,  s4) = freshLbl "lp_end" s3
+                    s5 = brUnless cmp64 idx64 ext64 end (label hdr s4)
+                s6 <- bindIdxFrom64P ig p0 idx64 s5
+                s7 <- emitRegionP fg ig rMap depth rb.rgnId (RetRangeExit step) [] s6
+                Right (label end (insn ("bra " ++ hdr ++ ";") (op3 "add.u64" idx64 idx64 "1" (label step s7))))
           _ => Left "malformed range in PTX"
-      OpReduce  =>
+      OpReduce =>
         case (nd.src, nd.arg) of
-          (ext :: initV :: _, ArgReduce ac bodyId) =>
-            case findRgnM ig bodyId of
-              Nothing => Left "malformed reduce: missing body region in PTX"
-              Just rb =>
-                case rb.params of
-                  [] => Left "malformed reduce: missing index param in PTX"
-                  (p0 :: _) =>
-                    let i = ptxTyInfo nd.ty
-                        (acc, s1) = allocS i.rc st
-                        (iv,  s2) = r64 s1
-                        (hdr, s3) = freshLbl "red_hdr" (mov ".s64" iv "0" (mov i.arithTy acc (regOf s2 initV) (bindP p0 iv s2)))
-                        (end, s4) = freshLbl "red_end" s3
-                        s5 = brUnless "lt.s64" iv (regOf s4 ext) end (label hdr s4)
-                    in do
-                      s6 <- emitReduceStepP fg ig depth rb.rgnId acc ac nd.ty s5
-                      let s7 = label end (insn ("bra " ++ hdr ++ ";") (op3 "add.s64" iv iv "1" s6))
-                      Right (bindP nd.nodeId acc s7)
+          ([ext, initV], ArgReduce ac bodyId) => do
+            rb     <- maybe (Left "malformed reduce: missing body region in PTX") Right (findRgnM ig bodyId)
+            p0     <- maybe (Left "malformed reduce: missing index param in PTX") Right (head' rb.params)
+            initNd <- maybe (Left ("reduce missing init node v" ++ show initV)) Right (findNodeM ig initV)
+            ensure (initNd.ty == nd.ty) ("reduce init type mismatch at v" ++ show nd.nodeId)
+            accSc <- parsePtxScalarTy nd.ty
+            initR <- lookupRegP st initV
+            (ext64, extUns, s0) <- emitWidenExtent64P ig ext st
+            let cmp64 = if extUns then "lo.u64" else "lt.s64"
+                (acc, s1) = allocS (ptxScalarRegClass accSc) s0
+                (iv,  s2) = r64 s1
+                (hdr, s3) = freshLbl "red_hdr" (mov ".b64" iv "0" (emitCopyScalarP accSc acc initR s2))
+                (step,s4) = freshLbl "red_step" s3
+                (end, s5) = freshLbl "red_end" s4
+                s6 = brUnless cmp64 iv ext64 end (label hdr s5)
+            s7 <- bindIdxFrom64P ig p0 iv s6
+            s8 <- emitRegionP fg ig rMap depth rb.rgnId (RetReduceVal acc ac accSc step) [] s7
+            let s9 = label end (insn ("bra " ++ hdr ++ ";") (op3 "add.u64" iv iv "1" (label step s8)))
+            Right (bindP nd.nodeId acc s9)
           _ => Left "malformed reduce in PTX"
-      OpJoin    => emitJoinOrLoopP ig True nd st
-      OpLoop    => emitJoinOrLoopP ig False nd st
-      _         => Left ("unsupported statement op in PTX kernel: " ++ opName nd.op)
+      OpJoin => emitJoinOrLoopP ig True nd st
+      OpLoop => emitJoinOrLoopP ig False nd st
+      _      => Left ("unsupported statement op in PTX kernel: " ++ opName nd.op)
 
-  emitSwitchArmBodiesP : FnGraph -> IndexedGraph -> Nat -> Maybe (RegionId, String) ->
+  emitSwitchArmBodiesP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
+                         Nat -> PtxReturnTarget -> List (RegionId, String) ->
                          String -> List (String, RegionId) -> PtxState -> Either String PtxState
-  emitSwitchArmBodiesP _ _ _ _ _ [] st = Right st
-  emitSwitchArmBodiesP fg ig depth activeLoop endL ((lbl, tgt) :: rest) st0 = do
-    st1 <- emitRegionP fg ig depth tgt activeLoop (label lbl st0)
-    emitSwitchArmBodiesP fg ig depth activeLoop endL rest (insn ("bra " ++ endL ++ ";") st1)
+  emitSwitchArmBodiesP _ _ _ _ _ _ _ [] st = Right st
+  emitSwitchArmBodiesP fg ig rMap depth retTgt activeLoops endL ((lbl, tgt) :: rest) st0 = do
+    st1 <- emitRegionP fg ig rMap depth tgt retTgt activeLoops (label lbl st0)
+    emitSwitchArmBodiesP fg ig rMap depth retTgt activeLoops endL rest (insn ("bra " ++ endL ++ ";") st1)
 
-  flushPendingJoinsP : FnGraph -> IndexedGraph -> Nat -> Nat -> Maybe (RegionId, String) ->
+  flushPendingJoinsP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
+                       Nat -> Nat -> PtxReturnTarget -> List (RegionId, String) ->
                        PtxState -> Either String PtxState
-  flushPendingJoinsP _ _ Z _ _ st0 = Right st0
-  flushPendingJoinsP fg ig (S d') joinMark activeLoop st0 =
+  flushPendingJoinsP _ _ _ Z joinMark _ _ st0 =
+    if length st0.pendingJoins <= joinMark then Right st0
+    else Left "region nesting exceeded graph region count while flushing joins"
+  flushPendingJoinsP fg ig rMap (S d') joinMark retTgt activeLoops st0 =
     if length st0.pendingJoins <= joinMark then Right st0
     else case st0.pendingJoins of
       [] => Right st0
       (jid :: rest) => do
-        st1 <- emitRegionP fg ig d' jid activeLoop (label ("L_join_r" ++ show jid) ({ pendingJoins := rest } st0))
-        flushPendingJoinsP fg ig d' joinMark activeLoop st1
+        st1 <- emitRegionP fg ig rMap d' jid retTgt activeLoops
+                 (label ("L_join_r" ++ show jid) ({ pendingJoins := rest } st0))
+        flushPendingJoinsP fg ig rMap d' joinMark retTgt activeLoops st1
 
-  emitRegionP : FnGraph -> IndexedGraph -> Nat -> RegionId -> Maybe (RegionId, String) ->
+  emitRegionP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
+                Nat -> RegionId -> PtxReturnTarget -> List (RegionId, String) ->
                 PtxState -> Either String PtxState
-  emitRegionP _ _ Z _ _ _ = Left "region nesting exceeded graph region count"
-  emitRegionP fg ig (S depth) rgnId activeLoop st0 =
+  emitRegionP _ _ _ Z _ _ _ _ = Left "region nesting exceeded graph region count"
+  emitRegionP fg ig rMap (S depth) rgnId retTgt activeLoops st0 =
     case findRgnM ig rgnId of
       Nothing => Left "missing region in PTX"
       Just rn => do
         let joinMark = length st0.pendingJoins
-        st1 <- emitSpanP fg ig depth rgnId rn.stmts st0
+        st1 <- emitSpanP fg ig rMap depth rgnId rn.stmts st0
         case findNodeM ig rn.term of
           Nothing => Left "missing terminator in PTX"
           Just term => do
-            st2 <- emitTermP fg ig depth rn term activeLoop st1
-            flushPendingJoinsP fg ig depth joinMark activeLoop st2
+            st2 <- emitTermP fg ig rMap depth rn term retTgt activeLoops st1
+            flushPendingJoinsP fg ig rMap depth joinMark retTgt activeLoops st2
 
-  emitTermP : FnGraph -> IndexedGraph -> Nat -> RegionNode -> UOpNode -> Maybe (RegionId, String) ->
+  emitTermP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
+              Nat -> RegionNode -> UOpNode -> PtxReturnTarget -> List (RegionId, String) ->
               PtxState -> Either String PtxState
-  emitTermP fg ig depth rn term activeLoop st =
+  emitTermP fg ig rMap depth rn term retTgt activeLoops st =
     case term.op of
       OpReturn =>
-        if rn.kind == RgnFnBody then
-          let s1 = if ig.hasImplicitOut then
-                     case term.src of
-                       (rv :: _) => emitStoreVal fg.retTy st.outBufReg (regOf st rv) False st
-                       []        => st
-                   else st
-          in Right (insn "ret;" s1)
-        else Right st
-      OpUnreachable => Right (insn "ret;" st)
+        case retTgt of
+          RetKernel hdr =>
+            case hdr.implicitOut of
+              Nothing => Right (insn "ret;" st)
+              Just imp =>
+                case term.src of
+                  [rv] => do
+                    rvNd <- maybe (Left ("return missing value node v" ++ show rv)) Right (findNodeM ig rv)
+                    rvSc <- parsePtxScalarTy rvNd.ty
+                    ensure (rvSc == imp.retTy)
+                      ("return value type mismatch in PTX kernel '" ++ hdr.kernelName ++ "'")
+                    rvR <- lookupRegP st rv
+                    case imp.needsThread0Guard of
+                      True =>
+                        let (skipL, s1) = freshLbl "imp_skip" st
+                            s2 = emitThread0GuardP hdr skipL s1
+                            s3 = emitStoreScalarP imp.retTy s2.outBufReg rvR False s2
+                        in Right (insn "ret;" (label skipL s3))
+                      False =>
+                        Right (insn "ret;" (emitStoreScalarP imp.retTy st.outBufReg rvR False st))
+                  _ => Left ("PTX kernel '" ++ hdr.kernelName ++ "' return missing value for implicit output")
+          RetRangeExit stepL =>
+            if rn.kind == RgnRangeBody then Right st
+            else Right (insn ("bra " ++ stepL ++ ";") st)
+          RetReduceVal accReg ac accSc stepL =>
+            case term.src of
+              [r0] => do
+                r0Nd <- maybe (Left ("reduce return missing value v" ++ show r0)) Right (findNodeM ig r0)
+                r0Sc <- parsePtxScalarTy r0Nd.ty
+                ensure (r0Sc == accSc) "reduce body return type mismatch in PTX"
+                r0R <- lookupRegP st r0
+                s1  <- emitCombineScalarP ac accSc accReg accReg r0R st
+                case rn.kind of
+                  RgnReduceBody => Right s1
+                  _             => Right (insn ("bra " ++ stepL ++ ";") s1)
+              _ => Left "reduce body must terminate with single return value in PTX"
+      OpUnreachable =>
+        case term.arg of
+          ArgUnreachable True => Right (insn "trap;" st)
+          _ => Left ("untrusted OpUnreachable in PTX at v" ++ show term.nodeId)
       OpSwitch =>
         case (term.src, term.arg) of
-          (sc :: _, ArgSwitch arms defR) =>
-            let si = maybe (ptxTyInfo (TInt W64 Signed)) (\nd => ptxTyInfo nd.ty) (findNodeM ig sc)
-                (endL, s1) = freshLbl "sw_end" st
-                (armPairs, s2) = emitSwitchDispatch si (regOf s1 sc) arms s1
-            in do
-              s3 <- emitRegionP fg ig depth defR activeLoop s2
-              s4 <- emitSwitchArmBodiesP fg ig depth activeLoop endL armPairs (insn ("bra " ++ endL ++ ";") s3)
-              Right (label endL s4)
-          _ => Left "switch missing scrutinee in PTX"
+          ([sc], ArgSwitch arms defR) => do
+            scNd <- maybe (Left ("switch missing scrutinee node v" ++ show sc)) Right (findNodeM ig sc)
+            scSc <- parsePtxScalarTy scNd.ty
+            scR  <- lookupRegP st sc
+            let (endL, s1) = freshLbl "sw_end" st
+            (armPairs, s2) <- emitSwitchDispatch scSc scR arms s1
+            s3 <- emitRegionP fg ig rMap depth defR retTgt activeLoops s2
+            s4 <- emitSwitchArmBodiesP fg ig rMap depth retTgt activeLoops endL armPairs (insn ("bra " ++ endL ++ ";") s3)
+            Right (label endL s4)
+          _ => Left "switch expects 1 scrutinee and ArgSwitch in PTX"
       OpJump =>
         case term.arg of
           ArgJump targetR =>
@@ -291,98 +796,91 @@ mutual
               Nothing => Left "jump missing target in PTX"
               Just tr =>
                 case tr.kind of
-                  RgnLoop =>
-                    case activeLoop of
-                      Just (aR, aLbl) =>
-                        if aR == targetR then
-                          let pairs = zip tr.params term.src
-                              (tmps, s1) = allocLoopTmps ig pairs st
-                              s2 = moveLoopTmps ig tmps s1
-                          in Right (insn ("bra " ++ aLbl ++ ";") s2)
-                        else emitFreshLoop targetR
-                      Nothing => emitFreshLoop targetR
-                  RgnJoin =>
-                    let s1 = foldl (\s, (p, v) =>
-                                     let ty = maybe (TInt W64 Signed) (.ty) (findNodeM ig p)
-                                     in mov (ptxTyInfo ty).arithTy (regOf s p) (regOf s v) s)
-                                   st (zip tr.params term.src)
-                    in Right (insn ("bra L_join_r" ++ show targetR ++ ";") s1)
+                  RgnLoop => do
+                    s1 <- copyJumpArgsP ig tr.params term.src st
+                    case lookup targetR activeLoops of
+                      Just aLbl => Right (insn ("bra " ++ aLbl ++ ";") s1)
+                      Nothing =>
+                        let (lp, s2) = freshLbl ("loop_r" ++ show targetR) s1
+                        in emitRegionP fg ig rMap depth targetR retTgt ((targetR, lp) :: activeLoops) (label lp s2)
+                  RgnJoin => do
+                    s1 <- copyJumpArgsP ig tr.params term.src st
+                    Right (insn ("bra L_join_r" ++ show targetR ++ ";") s1)
                   _ => Left "invalid jump target region kind in PTX"
           _ => Left "jump missing ArgJump in PTX"
       _ => Left ("unsupported terminator in PTX kernel: " ++ opName term.op)
     where
-      emitFreshLoop : RegionId -> Either String PtxState
-      emitFreshLoop targetR =
-        let (lp, s1) = freshLbl ("loop_r" ++ show targetR) st
-        in emitRegionP fg ig depth targetR (Just (targetR, lp)) (label lp s1)
+      emitSwitchDispatch : PtxScalarTy -> String -> List (Integer, RegionId) -> PtxState ->
+                           Either String (List (String, RegionId), PtxState)
+      emitSwitchDispatch (PSFloat _) _ _ _ = Left "switch scrutinee cannot be floating-point in PTX"
+      emitSwitchDispatch _ _ [] s = Right ([], s)
+      emitSwitchDispatch PSBool scReg ((k, tgt) :: rest) s0 =
+        if k == 0 || k == 1 then do
+          let (lbl, s1) = freshLbl "sw_arm" s0
+              s2 = insn ((if k == 0 then "@!" else "@") ++ scReg ++ " bra " ++ lbl ++ ";") s1
+          (rs, s3) <- emitSwitchDispatch PSBool scReg rest s2
+          Right ((lbl, tgt) :: rs, s3)
+        else
+          -- Out-of-range key can never match a `TBool` scrutinee.
+          emitSwitchDispatch PSBool scReg rest s0
+      emitSwitchDispatch (PSInt w s) scReg ((k, tgt) :: rest) s0 =
+        if interpBits w s k /= k then
+          -- Out-of-range key can never match `interpBits w s` in `UOp.Eval`.
+          emitSwitchDispatch (PSInt w s) scReg rest s0
+        else do
+          let (lbl, s1) = freshLbl "sw_arm" s0
+              (pm,  sa) = rP s1
+              eqOpc     = ptxIntEqOpc w s k
+              s2 = insn ("@" ++ pm ++ " bra " ++ lbl ++ ";") (op3 eqOpc pm scReg (ptxIntLit w s k) sa)
+          (rs, s3) <- emitSwitchDispatch (PSInt w s) scReg rest s2
+          Right ((lbl, tgt) :: rs, s3)
 
-      emitSwitchDispatch : PtxTyInfo -> String -> List (Integer, RegionId) -> PtxState ->
-                           (List (String, RegionId), PtxState)
-      emitSwitchDispatch _ _ [] s = ([], s)
-      emitSwitchDispatch si scReg ((k, tgt) :: rest) s0 =
-        let (lbl, s1) = freshLbl "sw_arm" s0
-            s2 = if si.rc == RC_Pred then
-                   insn ((if k == 0 then "@!" else "@") ++ scReg ++ " bra " ++ lbl ++ ";") s1
-                 else
-                   let (pm, sa) = rP s1
-                   in insn ("@" ++ pm ++ " bra " ++ lbl ++ ";") (op3 ("setp.eq" ++ si.arithTy) pm scReg (show k) sa)
-            (rs, s3) = emitSwitchDispatch si scReg rest s2
-        in ((lbl, tgt) :: rs, s3)
+-- 3. Single-Kernel & Module Entrypoints
 
-      allocLoopTmps : IndexedGraph -> List (UOpId, UOpId) -> PtxState -> (List (UOpId, String), PtxState)
-      allocLoopTmps _ [] s = ([], s)
-      allocLoopTmps ig' ((p, v) :: rest) s0 =
-        let pi = maybe (ptxTyInfo (TInt W64 Signed)) (\nd => ptxTyInfo nd.ty) (findNodeM ig' p)
-            (t, s1) = allocS pi.rc s0
-            s2 = mov pi.arithTy t (regOf s1 v) s1
-            (rs, s3) = allocLoopTmps ig' rest s2
-        in ((p, t) :: rs, s3)
-
-      moveLoopTmps : IndexedGraph -> List (UOpId, String) -> PtxState -> PtxState
-      moveLoopTmps _ [] s = s
-      moveLoopTmps ig' ((p, t) :: rest) s =
-        let pi = maybe (ptxTyInfo (TInt W64 Signed)) (\nd => ptxTyInfo nd.ty) (findNodeM ig' p)
-        in moveLoopTmps ig' rest (mov pi.arithTy (regOf s p) t s)
-
--- 2. Single-Kernel & Module Entrypoints
-
-emitGeneralPtxKernel : GpuKernelSpec -> IndexedGraph -> PtxState -> Either String PtxState
-emitGeneralPtxKernel spec ig st0 =
+emitGeneralPtxKernel : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph -> Either String (PtxLaunchDirective, PtxState)
+emitGeneralPtxKernel hdr spec ig = do
+  plan <- planGeneralPtxLaunch hdr spec ig
   let fg    = spec.body
       depth = S (S (length fg.regions) * 3)
-      st1   = declareHoistedLocalAllocsP fg ig (loadRootParamsP spec ig st0)
-  in emitRegionP fg ig depth fg.root Nothing st1
+  st1 <- loadValidatedParamsP hdr ig fg.root initPtxState
+  let st2 = declareValidatedSharedAllocsP plan.sharedAllocs st1
+  st3 <- emitRegionP fg ig plan.rangeMap depth fg.root (RetKernel hdr) [] st2
+  Right (plan.directive, st3)
 
 public export
 emitPtxKernel : GpuKernelSpec -> Either String String
-emitPtxKernel spec =
-  if not (isGpuFnAdmissible spec.body) then
-    Left ("kernel '" ++ spec.name ++ "' failed GPU admissibility gate")
-  else
-    let ig      = indexKernel spec
-        depth   = S (S (length spec.body.regions) * 3)
-        spanFn  = \rid, ss, s => emitSpanP spec.body ig depth rid ss s
-        redStep = \br, acc, ac, ty, s => emitReduceStepP spec.body ig depth br acc ac ty s
-        resSt   : Either String PtxState
-        resSt   = case tryEmitAmpereTensorMma spec ig initPtxState of
-                    Just r  => r
-                    Nothing =>
-                      case (if spec.usesWarpReduce then tryEmitWarpButterflyReduce spec ig spanFn redStep initPtxState else Nothing) of
-                        Just r  => r
-                        Nothing => emitGeneralPtxKernel spec ig initPtxState
-    in map (wrapPtxKernel spec ig) resSt
+emitPtxKernel spec = do
+  let ig = indexKernel spec
+  hdr <- validatePtxKernelHeader spec ig
+  let depth   = S (S (length spec.body.regions) * 3)
+      sMap    = seqOnlyRangeMap spec.body
+      spanFn  = \rid, ss, s => emitSpanP spec.body ig sMap depth rid ss s
+      redStep = \br, acc, ac, ty, s => emitReduceStepP spec.body ig sMap depth br acc ac ty s
+  case tryEmitAmpereTensorMma hdr spec ig initPtxState of
+    Just r  => map (wrapValidatedPtxKernel hdr DirReqNtid) r
+    Nothing =>
+      case (if spec.usesWarpReduce then tryEmitWarpButterflyReduce hdr spec ig spanFn redStep initPtxState else Nothing) of
+        Just r  => map (wrapValidatedPtxKernel hdr DirReqNtid) r
+        Nothing => do
+          (dir, st) <- emitGeneralPtxKernel hdr spec ig
+          Right (wrapValidatedPtxKernel hdr dir st)
 
 public export
 emitPTX : UIRModule -> List GpuKernelSpec -> HwTarget -> Either String PtxEmitResult
 emitPTX _ kernels target = do
-  (srcsRev, namesRev) <- go kernels [] []
+  validatePtxTarget target
+  (srcsRev, namesRev) <- go kernels SS.empty [] []
   let hdr = "// Generated by idris-llvm PTX backend (" ++ target.name
             ++ ", warp=" ++ show target.warpWidth ++ ")\n"
             ++ ".version 8.0\n.target sm_86\n.address_size 64\n\n"
   Right (MkPtxEmitResult (hdr ++ fastConcat (reverse srcsRev)) (reverse namesRev))
   where
-    go : List GpuKernelSpec -> List String -> List String -> Either String (List String, List String)
-    go [] ss ns = Right (ss, ns)
-    go (k :: ks) ss ns = do
-      kSrc <- emitPtxKernel k
-      go ks ((kSrc ++ "\n") :: ss) (k.name :: ns)
+    go : List GpuKernelSpec -> SS.SortedSet String -> List String -> List String ->
+         Either String (List String, List String)
+    go [] _ ss ns = Right (ss, ns)
+    go (k :: ks) seen ss ns =
+      if SS.contains k.name seen then
+        Left ("duplicate PTX kernel name '" ++ k.name ++ "'")
+      else do
+        kSrc <- emitPtxKernel k
+        go ks (SS.insert k.name seen) ((kSrc ++ "\n") :: ss) (k.name :: ns)
