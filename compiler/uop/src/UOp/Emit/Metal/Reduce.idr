@@ -1,8 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Specialized Apple Metal vec4 Online Softmax, Welford Online LayerNorm,
-||| 1-pass Form-B Online Vocabulary Reduction, Stage-2 Deterministic Online
-||| Vocabulary Merge, and SIMDgroup warp-reduction emitters.
+||| Cooperative Metal reductions and online normalization.
 module UOp.Emit.Metal.Reduce
 
 import Data.List
@@ -25,12 +23,6 @@ ulExprM ig st u =
     Just c  => if c >= 0 then show c ++ "ul" else "ulong(" ++ nameOf st u ++ ")"
     Nothing => "ulong(" ++ nameOf st u ++ ")"
 
-||| Closed FMA contraction mode for specialized online reductions.
-||| Parsed once from `allowFma`:
-||| - `FmaAllowed`: emits hardware `fma(a, b, c)` and `dot(a, b)`.
-||| - `FmaForbidden`: emits separate IEEE-754 `((a) * (b) + (c))` and pairwise
-|||   products with zero unlicensed FMA contraction, plus distinct helper
-|||   symbols so FMA and non-FMA merge kernels in one module never collide.
 data FmaMode = FmaAllowed | FmaForbidden
 
 fmaModeOf : Bool -> FmaMode
@@ -46,270 +38,6 @@ emitDot4 FmaAllowed   a b = "dot(" ++ a ++ ", " ++ b ++ ")"
 emitDot4 FmaForbidden a b =
   "(((" ++ a ++ ".x * " ++ b ++ ".x) + (" ++ a ++ ".y * " ++ b ++ ".y)) + (("
   ++ a ++ ".z * " ++ b ++ ".z) + (" ++ a ++ ".w * " ++ b ++ ".w)))"
-
-combineTag : FmaMode -> String
-combineTag FmaAllowed   = "fma"
-combineTag FmaForbidden = "plain"
-
-combineGuardMacro : FmaMode -> String
-combineGuardMacro FmaAllowed   = "IDRIS_ONLINE_VOCAB_COMBINE_FMA_DEFINED"
-combineGuardMacro FmaForbidden = "IDRIS_ONLINE_VOCAB_COMBINE_PLAIN_DEFINED"
-
--- 1. 1-Pass Form-B Online Vocabulary Reduction Emitter
-
-emitOnlineVocabKernel : GpuKernelSpec -> IndexedGraph -> OnlineVocabMatch ->
-                        (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
-                        MetalState -> Either String MetalState
-emitOnlineVocabKernel spec ig vm emitStmtFn st0 = do
-  pIn <- paramAt spec vm.inIdx
-  let fg  = spec.body
-      fma = fmaModeOf vm.allowFma
-      st1 = emitSignature spec ig True (bindRootParams spec ig st0)
-      st2 = emitLines 1
-              [ "const ulong cols = " ++ ulExprM ig st1 vm.colsNode ++ ", rows = " ++ ulExprM ig st1 vm.rowsNode
-                ++ ", num_tgs = max(1ul, ulong(grid_size) / max(1ul, ulong(tg_size)));"
-              , "threadgroup float _sm[32], _sd[32], _sw[32]; const uint nw = (tg_size + 31u) >> 5u;"
-              , "for (ulong row = ulong(tgid); row < rows; row += num_tgs) {"
-              , "  const ulong base = row * cols; float m = -INFINITY, d = 0.0f, w = 0.0f;"
-              , "  if ((cols & 3ul) == 0ul) {"
-              , "    const ulong vcols = cols >> 2u; device const float4* in4 = (device const float4*)(" ++ pIn.name ++ " + base);"
-              , "    for (ulong vc = ulong(lid); vc < vcols; vc += ulong(tg_size)) {"
-              , "      const float4 v = in4[vc]; const float mv = max(max(v.x, v.y), max(v.z, v.w));"
-              , "      if (mv > m) {"
-              , "        const float dm = (d > 0.0f) ? (mv - m) : 0.0f, sc = (d > 0.0f) ? exp(-dm) : 0.0f;"
-              , "        const float4 dz = mv - v, ev = exp(-dz);"
-              , "        w = " ++ emitMulAdd fma (emitMulAdd fma "d" "dm" "w") "sc" (emitDot4 fma "ev" "dz")
-                ++ "; d = " ++ emitMulAdd fma "d" "sc" "((ev.x + ev.y) + (ev.z + ev.w))" ++ "; m = mv;"
-              , "      } else { const float4 dz = m - v, ev = exp(-dz); w += " ++ emitDot4 fma "ev" "dz" ++ "; d += (ev.x + ev.y) + (ev.z + ev.w); }"
-              , "    }"
-              , "  } else {"
-              , "    for (ulong c = ulong(lid); c < cols; c += ulong(tg_size)) {"
-              , "      const float x = " ++ pIn.name ++ "[base + c];"
-              , "      if (x > m) { const float dm = (d > 0.0f) ? (x - m) : 0.0f, sc = (d > 0.0f) ? exp(-dm) : 0.0f; w = "
-                ++ emitMulAdd fma "d" "dm" "w" ++ " * sc; d = " ++ emitMulAdd fma "d" "sc" "1.0f" ++ "; m = x; }"
-              , "      else { const float dz = m - x, ex = exp(-dz); w = " ++ emitMulAdd fma "ex" "dz" "w" ++ "; d += ex; }"
-              , "    }"
-              , "  }"
-              , "  float gm = simd_max(m); const float dml = (d > 0.0f) ? (gm - m) : 0.0f, scl = (d > 0.0f) ? exp(-dml) : 0.0f;"
-              , "  float gd = simd_sum(d * scl), gw = simd_sum(" ++ emitMulAdd fma "d" "dml" "w" ++ " * scl);"
-              , "  if (nw > 1u) {"
-              , "    if (simd_lane == 0u) { _sm[simd_id] = gm; _sd[simd_id] = gd; _sw[simd_id] = gw; } threadgroup_barrier(mem_flags::mem_threadgroup);"
-              , "    if (simd_id == 0u) {"
-              , "      const float vm = (simd_lane < nw) ? _sm[simd_lane] : -INFINITY, vd = (simd_lane < nw) ? _sd[simd_lane] : 0.0f, vw = (simd_lane < nw) ? _sw[simd_lane] : 0.0f;"
-              , "      const float g2 = simd_max(vm), d2m = (vd > 0.0f) ? (g2 - vm) : 0.0f, sc2 = (vd > 0.0f) ? exp(-d2m) : 0.0f;"
-              , "      const float gd2 = simd_sum(vd * sc2), gw2 = simd_sum(" ++ emitMulAdd fma "vd" "d2m" "vw" ++ " * sc2);"
-              , "      if (simd_lane == 0u) { _sm[0] = g2; _sd[0] = gd2; _sw[0] = gw2; }"
-              , "    }"
-              , "    threadgroup_barrier(mem_flags::mem_threadgroup); gm = _sm[0]; gd = _sd[0]; gw = _sw[0]; threadgroup_barrier(mem_flags::mem_threadgroup);"
-              , "  }"
-              , "  if (lid == 0u) {" ] st1
-      st3 = bindVar vm.rowParam "long(row)"
-              (bindVar vm.rMaxNd.nodeId "gm" (bindVar vm.rSumNd.nodeId "gd" (bindVar vm.rWNd.nodeId "gw" st2)))
-  st4 <- emitStmtsSpanM fg ig vm.workR.rgnId vm.postS 3 emitStmtFn st3
-  Right (emitLines 0 ["    }", "  }", "}"] st4)
-
--- 2. Stage-2 Deterministic Cross-Group Online Vocabulary Merge Emitter
-
-data MergeFloatBufFmt = MFloatF32 | MFloatF16 | MFloatBF16
-
-data MergeIdxBufFmt = MIdxI32 | MIdxI64
-
-record OnlineVocabMergePlan where
-  constructor MkOnlineVocabMergePlan
-  rowsExpr   : String
-  chunksExpr : String
-  fmaMode    : FmaMode
-  partMax    : (GpuKernelParam, MergeFloatBufFmt)
-  partSum    : (GpuKernelParam, MergeFloatBufFmt)
-  partW      : (GpuKernelParam, MergeFloatBufFmt)
-  partArgmax : (GpuKernelParam, MergeIdxBufFmt)
-  outLse     : (GpuKernelParam, MergeFloatBufFmt)
-  outEnt     : (GpuKernelParam, MergeFloatBufFmt)
-  outMax     : (GpuKernelParam, MergeFloatBufFmt)
-  outArgmax  : (GpuKernelParam, MergeIdxBufFmt)
-
-requireM : Bool -> String -> Either String ()
-requireM True  _   = Right ()
-requireM False msg = Left msg
-
-requireMergeAccess : ParamAccess -> GpuKernelParam -> String -> Either String ()
-requireMergeAccess ParamReadOnly  _ _     = Right ()
-requireMergeAccess ParamReadWrite p label =
-  requireM (p.access == ParamReadWrite) ("online vocab merge " ++ label ++ " must be read_write")
-
-parseMergeFloatBuf : GpuKernelSpec -> Nat -> ParamAccess -> String -> Either String (GpuKernelParam, MergeFloatBufFmt)
-parseMergeFloatBuf spec idx reqAcc label = do
-  p <- paramAt spec idx
-  requireM (isArrayTy p.ty) ("online vocab merge " ++ label ++ " must be a device array")
-  requireMergeAccess reqAcc p label
-  fmt <- case arrayElemTy p.ty of
-           TF32  => Right MFloatF32
-           TF16  => Right MFloatF16
-           TBF16 => Right MFloatBF16
-           t     => Left ("unsupported online vocab merge float type for " ++ label ++ ": " ++ show t)
-  Right (p, fmt)
-
-parseMergeIdxBuf : GpuKernelSpec -> Nat -> ParamAccess -> String -> Either String (GpuKernelParam, MergeIdxBufFmt)
-parseMergeIdxBuf spec idx reqAcc label = do
-  p <- paramAt spec idx
-  requireM (isArrayTy p.ty) ("online vocab merge " ++ label ++ " must be a device array")
-  requireMergeAccess reqAcc p label
-  fmt <- case arrayElemTy p.ty of
-           TInt W32 Signed => Right MIdxI32
-           TInt W64 Signed => Right MIdxI64
-           t               => Left ("unsupported online vocab merge index type for " ++ label ++ ": " ++ show t)
-  Right (p, fmt)
-
-resolveExtentUlong : GpuKernelSpec -> IndexedGraph -> String -> UOpId -> Either String String
-resolveExtentUlong spec ig label u =
-  case resolveGridExtent ig spec.body.root (S (length spec.body.nodes)) u of
-    ExtentConst n    => Right (show n ++ "ul")
-    ExtentParam slot => do
-      p <- paramAt spec slot
-      Right ("ulong(" ++ p.name ++ ")")
-    ExtentUnresolved =>
-      Left ("online vocab merge requires constant or root-parameter " ++ label ++ " extent")
-
-parseOnlineVocabMergePlan : GpuKernelSpec -> IndexedGraph -> OnlineVocabMergeMatch ->
-                            Either String OnlineVocabMergePlan
-parseOnlineVocabMergePlan spec ig mm = do
-  requireM (not ig.use2D) "Metal online vocab merge requires 1D threadgroup launch"
-  requireM (not ig.hasImplicitOut) "Metal online vocab merge expects explicit output buffers"
-  rowsExpr   <- resolveExtentUlong spec ig "rows" mm.rowsNode
-  chunksExpr <- resolveExtentUlong spec ig "chunks" mm.chunksNode
-  partMax    <- parseMergeFloatBuf spec mm.partMaxIdx ParamReadOnly "partMax"
-  partSum    <- parseMergeFloatBuf spec mm.partSumIdx ParamReadOnly "partSum"
-  partW      <- parseMergeFloatBuf spec mm.partWIdx ParamReadOnly "partW"
-  partArgmax <- parseMergeIdxBuf spec mm.partArgmaxIdx ParamReadOnly "partArgmax"
-  outLse     <- parseMergeFloatBuf spec mm.outLseIdx ParamReadWrite "outLse"
-  outEnt     <- parseMergeFloatBuf spec mm.outEntIdx ParamReadWrite "outEnt"
-  outMax     <- parseMergeFloatBuf spec mm.outMaxIdx ParamReadWrite "outMax"
-  outArgmax  <- parseMergeIdxBuf spec mm.outArgmaxIdx ParamReadWrite "outArgmax"
-  Right (MkOnlineVocabMergePlan rowsExpr chunksExpr (fmaModeOf mm.allowFma) partMax partSum partW partArgmax outLse outEnt outMax outArgmax)
-
-readMergeFloat : (GpuKernelParam, MergeFloatBufFmt) -> String -> String
-readMergeFloat (p, MFloatF32)  ix = p.name ++ "[" ++ ix ++ "]"
-readMergeFloat (p, MFloatF16)  ix = "float(" ++ p.name ++ "[" ++ ix ++ "])"
-readMergeFloat (p, MFloatBF16) ix = "float(" ++ p.name ++ "[" ++ ix ++ "])"
-
-writeMergeFloat : (GpuKernelParam, MergeFloatBufFmt) -> String -> String -> String
-writeMergeFloat (p, MFloatF32)  ix rhs = p.name ++ "[" ++ ix ++ "] = " ++ rhs ++ ";"
-writeMergeFloat (p, MFloatF16)  ix rhs = p.name ++ "[" ++ ix ++ "] = half(" ++ rhs ++ ");"
-writeMergeFloat (p, MFloatBF16) ix rhs = p.name ++ "[" ++ ix ++ "] = bfloat(" ++ rhs ++ ");"
-
-readMergeIdx : (GpuKernelParam, MergeIdxBufFmt) -> String -> String
-readMergeIdx (p, MIdxI32) ix = p.name ++ "[" ++ ix ++ "]"
-readMergeIdx (p, MIdxI64) ix = "int(" ++ p.name ++ "[" ++ ix ++ "])"
-
-writeMergeIdx : (GpuKernelParam, MergeIdxBufFmt) -> String -> String -> String
-writeMergeIdx (p, MIdxI32) ix rhs = p.name ++ "[" ++ ix ++ "] = " ++ rhs ++ ";"
-writeMergeIdx (p, MIdxI64) ix rhs = p.name ++ "[" ++ ix ++ "] = long(" ++ rhs ++ ");"
-
-||| Single shared online-vocab state combine & 5-step `simd_shuffle_down` helper
-||| parameterized by `FmaMode` (`fma` vs `plain` helper names and include guards
-||| so FMA and non-FMA merge kernels in the same Metal module never cross-contaminate).
-emitOnlineVocabCombineHelper : FmaMode -> MetalState -> MetalState
-emitOnlineVocabCombineHelper fma =
-  let tag   = combineTag fma
-      guard = combineGuardMacro fma
-      comb  = "idris_online_vocab_combine_" ++ tag
-      step  = "idris_online_vocab_simd_step_" ++ tag
-      red   = "idris_online_vocab_simd_reduce_" ++ tag
-  in emitLines 0
-       [ "#ifndef IDRIS_ONLINE_VOCAB_STATE_DEFINED"
-       , "#define IDRIS_ONLINE_VOCAB_STATE_DEFINED"
-       , "struct IdrisOnlineVocabState { float m; float d; float w; int idx; };"
-       , "#endif"
-       , "#ifndef " ++ guard
-       , "#define " ++ guard
-       , "static inline IdrisOnlineVocabState " ++ comb ++ "(IdrisOnlineVocabState a, IdrisOnlineVocabState b) {"
-       , "  if (a.d <= 0.0f) return b;"
-       , "  if (b.d <= 0.0f) return a;"
-       , "  const float gm = max(a.m, b.m);"
-       , "  const float dm_a = gm - a.m, dm_b = gm - b.m;"
-       , "  const float sc_a = exp(-dm_a), sc_b = exp(-dm_b);"
-       , "  const float nd = a.d * sc_a + b.d * sc_b;"
-       , "  const float wa = (sc_a > 0.0f) ? (" ++ emitMulAdd fma "a.d" "dm_a" "a.w" ++ " * sc_a) : 0.0f;"
-       , "  const float wb = (sc_b > 0.0f) ? (" ++ emitMulAdd fma "b.d" "dm_b" "b.w" ++ " * sc_b) : 0.0f;"
-       , "  const float nw = wa + wb;"
-       , "  const int ni = (a.m > b.m) ? a.idx : ((b.m > a.m) ? b.idx : min(a.idx, b.idx));"
-       , "  return IdrisOnlineVocabState{ gm, nd, nw, ni };"
-       , "}"
-       , "static inline IdrisOnlineVocabState " ++ step ++ "("
-       , "    IdrisOnlineVocabState acc, uint simd_lane, uint active_lanes, ushort off) {"
-       , "  const IdrisOnlineVocabState other = IdrisOnlineVocabState{"
-       , "    simd_shuffle_down(acc.m, off),"
-       , "    simd_shuffle_down(acc.d, off),"
-       , "    simd_shuffle_down(acc.w, off),"
-       , "    simd_shuffle_down(acc.idx, off)"
-       , "  };"
-       , "  return (simd_lane + uint(off) < active_lanes) ? " ++ comb ++ "(acc, other) : acc;"
-       , "}"
-       , "static inline IdrisOnlineVocabState " ++ red ++ "("
-       , "    IdrisOnlineVocabState acc, uint simd_lane, uint active_lanes) {"
-       , "  acc = " ++ step ++ "(acc, simd_lane, active_lanes, ushort(16));"
-       , "  acc = " ++ step ++ "(acc, simd_lane, active_lanes, ushort(8));"
-       , "  acc = " ++ step ++ "(acc, simd_lane, active_lanes, ushort(4));"
-       , "  acc = " ++ step ++ "(acc, simd_lane, active_lanes, ushort(2));"
-       , "  acc = " ++ step ++ "(acc, simd_lane, active_lanes, ushort(1));"
-       , "  return acc;"
-       , "}"
-       , "#endif"
-       ]
-
-emitOnlineVocabMergeKernel : GpuKernelSpec -> IndexedGraph -> OnlineVocabMergeMatch ->
-                             MetalState -> Either String MetalState
-emitOnlineVocabMergeKernel spec ig mm st0 = do
-  plan <- parseOnlineVocabMergePlan spec ig mm
-  let tag  = combineTag plan.fmaMode
-      comb = "idris_online_vocab_combine_" ++ tag
-      red  = "idris_online_vocab_simd_reduce_" ++ tag
-      st1  = emitSignature spec ig True (emitOnlineVocabCombineHelper plan.fmaMode st0)
-      st2  = emitLines 1
-               [ "const ulong chunks = " ++ plan.chunksExpr ++ ", rows = " ++ plan.rowsExpr
-                 ++ ", num_tgs = max(1ul, ulong(grid_size) / max(1ul, ulong(tg_size)));"
-               , "threadgroup float _sm[32], _sd[32], _sw[32]; threadgroup int _si[32];"
-               , "const uint nw = (tg_size + 31u) >> 5u, sg_lanes = min(32u, tg_size - (simd_id << 5u));"
-               , "for (ulong row = ulong(tgid); row < rows; row += num_tgs) {"
-               , "  const ulong base = row * chunks;"
-               , "  IdrisOnlineVocabState acc = IdrisOnlineVocabState{ -INFINITY, 0.0f, 0.0f, 2147483647 };"
-               , "  for (ulong c = ulong(lid); c < chunks; c += ulong(tg_size)) {"
-               , "    const IdrisOnlineVocabState cur = IdrisOnlineVocabState{ "
-                 ++ readMergeFloat plan.partMax "base + c" ++ ", "
-                 ++ readMergeFloat plan.partSum "base + c" ++ ", "
-                 ++ readMergeFloat plan.partW "base + c" ++ ", "
-                 ++ readMergeIdx plan.partArgmax "base + c" ++ " };"
-               , "    acc = " ++ comb ++ "(acc, cur);"
-               , "  }"
-               , "  acc = " ++ red ++ "(acc, simd_lane, sg_lanes);"
-               , "  if (nw > 1u) {"
-               , "    if (simd_lane == 0u) { _sm[simd_id] = acc.m; _sd[simd_id] = acc.d; _sw[simd_id] = acc.w; _si[simd_id] = acc.idx; }"
-               , "    threadgroup_barrier(mem_flags::mem_threadgroup);"
-               , "    if (simd_id == 0u) {"
-               , "      acc = (simd_lane < nw) ? IdrisOnlineVocabState{ _sm[simd_lane], _sd[simd_lane], _sw[simd_lane], _si[simd_lane] } : IdrisOnlineVocabState{ -INFINITY, 0.0f, 0.0f, 2147483647 };"
-               , "      acc = " ++ red ++ "(acc, simd_lane, min(nw, 32u));"
-               , "    }"
-               , "    threadgroup_barrier(mem_flags::mem_threadgroup);"
-               , "  }"
-               , "  if (lid == 0u) {"
-               , "    if (acc.d > 0.0f) {"
-               , "      const float log_d = log(acc.d);"
-               , "      " ++ writeMergeFloat plan.outLse "row" "acc.m + log_d"
-               , "      " ++ writeMergeFloat plan.outEnt "row" "log_d + (acc.w / acc.d)"
-               , "      " ++ writeMergeFloat plan.outMax "row" "acc.m"
-               , "      " ++ writeMergeIdx plan.outArgmax "row" "acc.idx"
-               , "    } else {"
-               , "      " ++ writeMergeFloat plan.outLse "row" "-INFINITY"
-               , "      " ++ writeMergeFloat plan.outEnt "row" "0.0f"
-               , "      " ++ writeMergeFloat plan.outMax "row" "-INFINITY"
-               , "      " ++ writeMergeIdx plan.outArgmax "row" "-1"
-               , "    }"
-               , "  }"
-               , "}"
-               ] st1
-  Right (emitLine 0 "}" st2)
-
--- 3. Online Softmax (Streaming `float4` for Arbitrary `cols`) & Welford LayerNorm
 
 emitOnlineNormKernel : GpuKernelSpec -> IndexedGraph -> OnlineNormMatch -> MetalState -> Either String MetalState
 emitOnlineNormKernel spec ig nm st0 = do
@@ -380,7 +108,7 @@ emitOnlineNormKernel spec ig nm st0 = do
                    else emitLines 2 welf st2
   Right (emitLines 0 ["  }", "}"] st3)
 
--- 4. Unified Warp / Online Reduction Dispatcher
+-- Cooperative loops use the original body, including data-dependent masks.
 
 ||| Closed threadgroup reduction combine strategy for `MapGlobalReduce`:
 ||| - `GlobalSimd sfn`: 2-stage SIMDgroup intrinsic + 32-slot scratch combine.
@@ -397,25 +125,77 @@ globalCombinePlanFor ac ty blockX =
     then GlobalSimd (mslSimdFn ac)
     else GlobalSmem (max 1 blockX)
 
-emitGlobalCombine : AcOp -> String -> String -> String -> GlobalCombinePlan -> MetalState -> MetalState
-emitGlobalCombine _ tnm ident rv (GlobalSimd sfn) st =
+emitGlobalCombine : AcOp -> String -> String -> String -> String -> GlobalCombinePlan -> MetalState -> MetalState
+emitGlobalCombine _ tnm ident rv acc (GlobalSimd sfn) st =
   emitLines 1
-    [ "_acc = " ++ sfn ++ "(_acc); threadgroup " ++ tnm ++ " _smem[32]; if (simd_lane == 0u) _smem[simd_id] = _acc; threadgroup_barrier(mem_flags::mem_threadgroup);"
+    [ acc ++ " = " ++ sfn ++ "(" ++ acc ++ "); threadgroup " ++ tnm ++ " _smem[32]; if (simd_lane == 0u) _smem[simd_id] = " ++ acc ++ "; threadgroup_barrier(mem_flags::mem_threadgroup);"
     , tnm ++ " " ++ rv ++ " = " ++ ident ++ "; if (simd_id == 0u) { " ++ rv ++ " = " ++ sfn ++ "((simd_lane < ((tg_size + 31u) >> 5u)) ? _smem[simd_lane] : " ++ ident ++ "); }" ] st
-emitGlobalCombine ac tnm _ rv (GlobalSmem smemCap) st =
+emitGlobalCombine ac tnm _ rv acc (GlobalSmem smemCap) st =
   emitLines 1
-    [ "threadgroup " ++ tnm ++ " _smem[" ++ show smemCap ++ "]; _smem[lid] = _acc; threadgroup_barrier(mem_flags::mem_threadgroup);"
+    [ "threadgroup " ++ tnm ++ " _smem[" ++ show smemCap ++ "]; _smem[lid] = " ++ acc ++ "; threadgroup_barrier(mem_flags::mem_threadgroup);"
     , "uint _s = 1u; while ((_s << 1u) < tg_size) _s <<= 1u;"
     , "for (; _s > 0u; _s >>= 1u) { if (lid < _s && lid + _s < tg_size) _smem[lid] = " ++ mslCombine ac "_smem[lid]" "_smem[lid + _s]" ++ "; threadgroup_barrier(mem_flags::mem_threadgroup); }"
     , tnm ++ " " ++ rv ++ " = _smem[0];" ] st
 
+-- SIMD lanes stripe the original loop. The seed belongs to the combined
+-- result exactly once, and survives an empty iteration domain bit for bit.
+stripedLoop : CooperativeFold -> Nat -> String -> String ->
+              (RegionId -> Nat -> String -> AcOp -> MetalState -> Either String MetalState) ->
+              MetalState -> Either String MetalState
+stripedLoop f ind lane stride step st = do
+  let iv = "v" ++ show f.ivId
+      acc = "acc" ++ show f.redId
+      hdr = (mslTyInfo f.ty).name ++ " " ++ acc ++ " = " ++ mslIdentity f.ac f.ty
+            ++ "; for (long " ++ iv ++ " = long(" ++ lane ++ "); " ++ iv ++ " < "
+            ++ nameOf st f.extId ++ "; " ++ iv ++ " += " ++ stride ++ ") {"
+  body <- step f.bodyR.rgnId (S ind) acc f.ac (emitLine ind hdr (bindVar f.ivId iv st))
+  Right (emitLine ind "}" body)
+
+seeded : CooperativeFold -> MetalState -> String -> String
+seeded f st value =
+  let seed = nameOf st f.iniId
+  in nameOf st f.extId ++ " > 0l ? " ++ mslCombine f.ac seed value ++ " : " ++ seed
+
 export
 emitMetalGroup : GpuKernelSpec -> IndexedGraph -> GroupReduction ->
                  (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
+                 (RegionId -> Nat -> String -> AcOp -> MetalState -> Either String MetalState) ->
                  MetalState -> Either String MetalState
-emitMetalGroup spec ig (Normalize nm) _ = emitOnlineNormKernel spec ig nm
-emitMetalGroup spec ig (OnlineVocab vm) stmt = emitOnlineVocabKernel spec ig vm stmt
-emitMetalGroup spec ig (MergeVocab mm) _ = emitOnlineVocabMergeKernel spec ig mm
+emitMetalGroup spec ig (Normalize nm) _ _ = emitOnlineNormKernel spec ig nm
+emitMetalGroup spec ig (RowFolds plan) stmt step = \st => do
+  let fg = spec.body
+      row = "v" ++ show plan.rowParam
+      parts = show (rowPartialCount spec.blockX)
+      st1 = bindRootParams spec ig (emitSignature spec ig False st)
+  root <- emitStmtsSpanM fg ig fg.root [] 1 stmt st1
+  let start = emitLines 1
+        [ "threadgroup uint partials[" ++ parts ++ "];"
+        , "const long " ++ row ++ " = long(tgid);"
+        , "if (" ++ row ++ " < " ++ nameOf root plan.rowsNode ++ ") {" ] (bindVar plan.rowParam row root)
+  results <- loops plan.folds start
+  done <- emitStmtsSpanM fg ig plan.workR.rgnId plan.postS 3 stmt (emitLine 2 "if (lid == 0u) {" results)
+  Right (emitLines 0 ["    }", "  }", "}"] done)
+  where
+    loops : List CooperativeFold -> MetalState -> Either String MetalState
+    loops [] s = Right s
+    loops (f :: rest) s = do
+      ready <- emitStmtsSpanM spec.body ig plan.workR.rgnId [] 2 stmt s
+      local <- stripedLoop f 2 "lid" "long(tg_size)" step ready
+      let ty = (mslTyInfo f.ty).name
+          rv = "v" ++ show f.redId
+          acc = "acc" ++ show f.redId
+          simd = mslSimdFn f.ac
+          -- All SIMD groups read the same partials. No writer can reuse
+          -- the array until every group has finished its read.
+          reduced = emitLines 2
+            [ acc ++ " = " ++ simd ++ "(" ++ acc ++ ");"
+            , "if (simd_lane == 0u) partials[simd_id] = as_type<uint>(" ++ acc ++ ");"
+            , "threadgroup_barrier(mem_flags::mem_threadgroup);"
+            , acc ++ " = " ++ simd ++ "(simd_lane < ((tg_size + 31u) >> 5u) ? as_type<" ++ ty
+              ++ ">(partials[simd_lane]) : " ++ mslIdentity f.ac f.ty ++ ");"
+            , "const " ++ ty ++ " " ++ rv ++ " = " ++ seeded f local acc ++ ";" ] local
+          next = if isNil rest then reduced else emitLine 2 "threadgroup_barrier(mem_flags::mem_threadgroup);" reduced
+      loops rest (bindVar f.redId rv next)
 
 export
 emitMetalWarp : GpuKernelSpec -> IndexedGraph -> WarpReduceMatch ->
@@ -423,11 +203,11 @@ emitMetalWarp : GpuKernelSpec -> IndexedGraph -> WarpReduceMatch ->
                 (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
                 (RegionId -> Nat -> String -> AcOp -> MetalState -> Either String MetalState) ->
                 MetalState -> Either String MetalState
-emitMetalWarp spec ig wm dest stmt step st0 = do
+emitMetalWarp spec ig plan dest stmt step st0 = do
+  let wm = plan.reduction
   let fg = spec.body
       tnm = (mslTyInfo wm.ty).name
       ident = mslIdentity wm.ac wm.ty
-      iv = "v" ++ show wm.ivId
       rv = "v" ++ show wm.redId
       st1 = bindRootParams spec ig (emitSignature spec ig True st0)
   (ind, lane, stride, st2) <- case dest of
@@ -438,20 +218,14 @@ emitMetalWarp spec ig wm dest stmt step st0 = do
           header = "const long " ++ row ++ " = long(tgid) * long(tg_size >> 5u) + long(simd_id); if ("
                    ++ row ++ " < " ++ nameOf root rows ++ ") {"
       Right (2, "simd_lane", "32l", emitLine 1 header (bindVar rp row root))
-  st3 <- emitStmtsSpanM fg ig wm.workR.rgnId wm.preS ind stmt st2
-  let ext = nameOf st3 wm.extId
-      seed = nameOf st3 wm.iniId
-      start = tnm ++ " _acc = " ++ ident ++ "; for (long " ++ iv ++ " = long(" ++ lane
-              ++ "); " ++ iv ++ " < " ++ ext ++ "; " ++ iv ++ " += " ++ stride ++ ") {"
-  st4 <- step wm.bodyR.rgnId (S ind) "_acc" wm.ac (emitLine ind start (bindVar wm.ivId iv st3))
-  let st5 = emitLine ind "}" st4
+  st3 <- emitStmtsSpanM fg ig plan.workR.rgnId plan.preS ind stmt st2
+  st4 <- stripedLoop wm ind lane stride step st3
+  let acc = "acc" ++ show wm.redId
       st6 = case dest of
-        Left _ => emitGlobalCombine wm.ac tnm ident rv (globalCombinePlanFor wm.ac wm.ty spec.blockX) st5
-        Right _ => emitLine ind (tnm ++ " " ++ rv ++ " = " ++ mslSimdFn wm.ac ++ "(_acc);") st5
-      -- Empty reductions must preserve the seed, including the sign of zero.
-      finish = "if (" ++ lane ++ " == 0u) { " ++ rv ++ " = " ++ ext ++ " > 0l ? "
-               ++ mslCombine wm.ac seed rv ++ " : " ++ seed ++ ";"
-  st7 <- emitStmtsSpanM fg ig wm.workR.rgnId wm.postS (S ind) stmt
+        Left _ => emitGlobalCombine wm.ac tnm ident rv acc (globalCombinePlanFor wm.ac wm.ty spec.blockX) st4
+        Right _ => emitLine ind (tnm ++ " " ++ rv ++ " = " ++ mslSimdFn wm.ac ++ "(" ++ acc ++ ");") st4
+      finish = "if (" ++ lane ++ " == 0u) { " ++ rv ++ " = " ++ seeded wm st6 rv ++ ";"
+  st7 <- emitStmtsSpanM fg ig plan.workR.rgnId plan.postS (S ind) stmt
                             (emitLine ind finish (bindVar wm.redId rv st6))
   Right $ case dest of
     Left out =>

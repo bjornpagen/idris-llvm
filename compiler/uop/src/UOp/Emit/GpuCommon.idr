@@ -491,12 +491,11 @@ public export
 Show GridAxisRule where
   show = formatGridAxisRule
 
-||| Work duplicated across lanes is read-only. The postlude executes once
-||| per result, with the original reduction node bound to the combined value.
+||| Reassociation covers one loop. Its operands and return expression stay
+||| in the source region, including masks and references to earlier results.
 public export
-record WarpReduceMatch where
-  constructor MkWarpReduceMatch
-  workR  : RegionNode
+record CooperativeFold where
+  constructor MkCooperativeFold
   bodyR  : RegionNode
   redId  : UOpId
   ac     : AcOp
@@ -504,6 +503,12 @@ record WarpReduceMatch where
   ivId   : UOpId
   extId  : UOpId
   iniId  : UOpId
+
+public export
+record WarpReduceMatch where
+  constructor MkWarpReduceMatch
+  workR  : RegionNode
+  reduction : CooperativeFold
   preS   : List UOpId
   postS  : List UOpId
 
@@ -522,41 +527,22 @@ record OnlineNormMatch where
   allowFma : Bool
 
 public export
-record OnlineVocabMatch where
-  constructor MkOnlineVocabMatch
-  workR    : RegionNode
+record RowFoldPlan where
+  constructor MkRowFoldPlan
+  workR : RegionNode
   rowParam : UOpId
   rowsNode : UOpId
-  colsNode : UOpId
-  inIdx    : Nat
-  rMaxNd   : UOpNode
-  rSumNd   : UOpNode
-  rWNd     : UOpNode
-  postS    : List UOpId
-  allowFma : Bool
+  folds : List CooperativeFold
+  postS : List UOpId
 
 public export
-record OnlineVocabMergeMatch where
-  constructor MkOnlineVocabMergeMatch
-  workR         : RegionNode
-  rowParam      : UOpId
-  rowsNode      : UOpId
-  chunksNode    : UOpId
-  partMaxIdx    : Nat
-  partSumIdx    : Nat
-  partWIdx      : Nat
-  partArgmaxIdx : Nat
-  outLseIdx     : Nat
-  outEntIdx     : Nat
-  outMaxIdx     : Nat
-  outArgmaxIdx  : Nat
-  allowFma      : Bool
+rowPartialCount : Nat -> Nat
+rowPartialCount bx = natDiv (bx + 31) 32
 
 public export
 data GroupReduction
   = Normalize OnlineNormMatch
-  | OnlineVocab OnlineVocabMatch
-  | MergeVocab OnlineVocabMergeMatch
+  | RowFolds RowFoldPlan
 
 ||| The implementation and its grid are inseparable. A cooperative dispatch
 ||| carries the matched graph, so neither emitter can silently switch to
@@ -1170,13 +1156,6 @@ isF32RecipOfM ig target u = fromMaybe False $ do
     (InstAlu AluFDiv,  [o, x]) => pure (constF32BitsM ig o == Just f32OneBits && x == target)
     _                          => pure False
 
-constI32M : IndexedGraph -> UOpId -> Maybe Integer
-constI32M ig u = do
-  nd <- findNodeM ig u
-  guard (nd.ty == TInt W32 Signed && isNil nd.src)
-  InstConst (CBits W32 Signed raw) <- pure nd.instr | _ => Nothing
-  pure (interpBits W32 Signed raw)
-
 sameExtentM : IndexedGraph -> UOpId -> UOpId -> Bool
 sameExtentM ig a b =
   a == b || case (constInt64M ig a, constInt64M ig b) of
@@ -1232,14 +1211,6 @@ matchNormAddrM ig (NormAddr2D rowP)   colsNd colP ix = fromMaybe False $ do
   (InstAlu AluMul, [x, y]) <- pure (mulN.instr, mulN.src) | _ => Nothing
   guard (addN.ty == TInt W64 Signed && mulN.ty == addN.ty)
   pure ((x == rowP && sameExtentM ig y colsNd) || (y == rowP && sameExtentM ig x colsNd))
-
-matchIndexedLoadM : IndexedGraph -> RegionNode -> UOpId -> UOpId -> RegionNode -> UOpId -> Ty -> UOpId -> Maybe Nat
-matchIndexedLoadM ig root rowP colsNd body colP elemTy ldId = do
-  ld <- findNodeM ig ldId
-  guard (ld.home == body.rgnId && ld.ty == elemTy)
-  (InstLoad LoadBorrow, [buf, ix]) <- pure (ld.instr, ld.src) | _ => Nothing
-  guard (matchNormAddrM ig (NormAddr2D rowP) colsNd colP ix)
-  rootSlotM ig root Borrow buf
 
 data TracedEps
   = EpsParam Nat
@@ -1676,553 +1647,80 @@ matchOnlineNormGraph fg ig params = do
             pure (MkAffineNormParts x eps gVal bVal)) a b
         _ => Nothing
 
-||| Single-source structural backward-SSA matcher for 1-pass Form-B Online
-||| Vocabulary Reduction (shared by launch planning and `UOp.Emit.Metal.Reduce`):
-||| `OpRange AxisGlobal (rows)` -> `[rMax: AcMax(x, -inf), rSum: AcAdd(exp(x - rMax), +0),`
-||| `rW: AcAdd(exp(x - rMax) * (rMax - x), +0), postS...]` with verified root slots,
-||| exact identities, row stores, and explicit `reduceAllowsReassoc && reduceAllowsApprox`
-||| on all three online-rescaling reductions.
-public export
-matchOnlineVocabGraph : FnGraph -> IndexedGraph -> List GpuKernelParam -> Maybe OnlineVocabMatch
-matchOnlineVocabGraph fg ig params = do
-  rootR <- findRgnM ig fg.root
-  guard (fg.retTy == TUnit && rootR.kind == RgnFnBody)
-  matchUnitReturnM ig rootR
-  [rngId] <- pure rootR.stmts | _ => Nothing
-  rngNd <- findNodeM ig rngId
-  (InstRange AxisGlobal workId, [rowsNd]) <- pure (rngNd.instr, rngNd.src) | _ => Nothing
-  matchExtentM ig rootR rowsNd
-  workR <- findRgnM ig workId
-  guard (workR.kind == RgnRangeBody && workR.parent == Just fg.root)
-  matchUnitReturnM ig workR
-  rowP <- loopIndexM ig workR
-  (s0 :: s1 :: s2 :: postS) <- pure workR.stmts | _ => Nothing
-  guard (not (isNil postS))
-  _ <- traverse (matchRowStore rootR rowP) postS
-  (rMax, b0, cols0) <- matchVocabReduce workId AcMax f32NegInfBits s0
-  (rSum, b1, cols1) <- matchVocabReduce workId AcAdd f32PosZeroBits s1
-  (rW, b2, cols2) <- matchVocabReduce workId AcAdd f32PosZeroBits s2
-  guard (cols0 == cols1 && cols0 == cols2)
-  matchExtentM ig rootR cols0
-  in0 <- retValOfM ig b0 >>= matchRowLoad rootR rowP cols0 b0
-  in1 <- retValOfM ig b1 >>= matchExpSub rMax.nodeId >>= matchRowLoad rootR rowP cols0 b1
-  guard (in0 == in1)
-  v2 <- retValOfM ig b2
-  mulNd <- findNodeM ig v2
-  guard (mulNd.ty == TF32 && mulNd.arg == ArgAlu AluFMul)
-  [ma, mb] <- pure mulNd.src | _ => Nothing
-  (x2a, x2b) <- case (matchExpSub rMax.nodeId ma, matchSub mb) of
-                  (Just xa, Just (m, xb)) => if m == rMax.nodeId then Just (xa, xb) else Nothing
-                  _ => case (matchExpSub rMax.nodeId mb, matchSub ma) of
-                         (Just xa, Just (m, xb)) => if m == rMax.nodeId then Just (xa, xb) else Nothing
-                         _ => Nothing
-  guard (x2a == x2b)
-  in2 <- matchRowLoad rootR rowP cols0 b2 x2a
-  guard (in0 == in2)
-  pIn <- listNth in0 params
-  guard ((pIn.ty == TLArray 1 TF32 || pIn.ty == TArray 1 TF32) && pIn.access == ParamReadOnly)
-  pure (MkOnlineVocabMatch workR rowP rowsNd cols0 in0 rMax rSum rW postS
-          (reduceAllowsFma rMax && reduceAllowsFma rSum && reduceAllowsFma rW))
-  where
-    matchRowLoad : RegionNode -> UOpId -> UOpId -> RegionNode -> UOpId -> Maybe Nat
-    matchRowLoad root rowP colsNd body ldId = do
-      colP <- loopIndexM ig body
-      guard (body.stmts == [ldId])
-      matchIndexedLoadM ig root rowP colsNd body colP TF32 ldId
+-- A lane may duplicate a prelude or stripe a loop only over immutable
+-- inputs. The postlude runs once and owns exactly the row it writes.
+readOnlyStep : IndexedGraph -> RegionNode -> RegionId -> UOpId -> Maybe ()
+readOnlyStep ig root rid u = do
+  n <- findNodeM ig u
+  guard (n.home == rid)
+  case (n.instr, n.src) of
+    (InstLoad LoadBorrow, [buf, _]) => map (const ()) (rootSlotM ig root Borrow buf)
+    _ => guard (isPureScalarOp n.op)
 
-    matchSub : UOpId -> Maybe (UOpId, UOpId)
-    matchSub u = do
-      nd <- findNodeM ig u
-      guard (nd.ty == TF32 && nd.arg == ArgAlu AluFSub)
-      [a, b] <- pure nd.src | _ => Nothing
-      pure (a, b)
+rowPost : IndexedGraph -> RegionNode -> RegionId -> Maybe UOpId -> UOpId -> Maybe ()
+rowPost ig root rid row u = do
+  n <- findNodeM ig u
+  case (n.instr, n.src) of
+    (InstStore StoreRaw, [buf, ix, _]) => do
+      guard (n.home == rid && maybe True (== ix) row)
+      map (const ()) (rootSlotM ig root Unique buf)
+    _ => readOnlyStep ig root rid u
 
-    matchExpSub : UOpId -> UOpId -> Maybe UOpId
-    matchExpSub rMaxId u = do
-      nd <- findNodeM ig u
-      guard (nd.ty == TF32 && nd.arg == ArgAlu AluExp)
-      [arg] <- pure nd.src | _ => Nothing
-      (x, m) <- matchSub arg
-      guard (m == rMaxId)
-      pure x
-
-    -- Each online-rescaling reduction independently licenses both reassociation
-    -- (`nfReduceReassoc`) and approximate rescaling (`nfApproxMath`), starting
-    -- at the exact identity hardwired into the loop.
-    matchVocabReduce : RegionId -> AcOp -> Bits32 -> UOpId -> Maybe (UOpNode, RegionNode, UOpId)
-    matchVocabReduce work op seedBits u = do
-      n <- findNodeM ig u
-      (InstReduce ac rid, [cols, seed]) <- pure (n.instr, n.src) | _ => Nothing
-      guard (n.home == work && n.ty == TF32 && ac == op && reduceAllowsOnline n && constF32BitsM ig seed == Just seedBits)
-      body <- findRgnM ig rid
-      guard (body.kind == RgnReduceBody && body.parent == Just work)
-      pure (n, body, cols)
-
-    matchRowStore : RegionNode -> UOpId -> UOpId -> Maybe ()
-    matchRowStore root rowP u = do
-      n <- findNodeM ig u
-      (InstStore StoreRaw, [buf, ix, val]) <- pure (n.instr, n.src) | _ => Nothing
-      slot <- rootSlotM ig root Unique buf
-      out <- listNth slot params
-      v <- findNodeM ig val
-      guard (ix == rowP && v.ty == TF32 && out.ty == TLArray 1 TF32 && out.access == ParamReadWrite)
-
-data MergeOutRole = MergeOutLse | MergeOutEnt | MergeOutMax | MergeOutArgmax
-
-Eq MergeOutRole where
-  MergeOutLse    == MergeOutLse    = True
-  MergeOutEnt    == MergeOutEnt    = True
-  MergeOutMax    == MergeOutMax    = True
-  MergeOutArgmax == MergeOutArgmax = True
-  _              == _              = False
-
-||| Single-source structural backward-SSA matcher for Stage-2 Cross-Group Online
-||| Vocabulary Merge (shared by launch planning and `UOp.Emit.Metal.Reduce`):
-||| verifies 4 chunk reductions (`rMax: AcMax TF32 -inf`, `rSum: AcAdd TF32 +0`,
-||| `rW: AcAdd TF32 +0`, `rArgmax: AcMin i32 2147483647`) over the same `chunksNd`
-||| with `reduceAllowsReassoc && reduceAllowsApprox` on all 3 float rescaling
-||| reductions and `reduceAllowsReassoc` on integer argmax, guarded on
-||| `partSum > 0.0f`, followed by 4 `OpStore StoreRaw` writes `(outLse, outEnt,
-||| outMax, outArgmax)` at `rowP`.
-public export
-matchOnlineVocabMergeGraph : FnGraph -> IndexedGraph -> List GpuKernelParam -> Maybe OnlineVocabMergeMatch
-matchOnlineVocabMergeGraph fg ig params = do
-  rootR <- findRgnM ig fg.root
-  guard (fg.retTy == TUnit && rootR.kind == RgnFnBody && isNothing rootR.parent)
-  matchUnitReturnM ig rootR
-  [rngId] <- pure rootR.stmts | _ => Nothing
-  rngNd <- findNodeM ig rngId
-  (InstRange AxisGlobal workId, [rowsNd]) <- pure (rngNd.instr, rngNd.src) | _ => Nothing
-  guard (rngNd.home == fg.root)
-  matchExtentM ig rootR rowsNd
-  workR <- findRgnM ig workId
-  guard (workR.kind == RgnRangeBody && workR.parent == Just fg.root)
-  matchUnitReturnM ig workR
-  rowP <- loopIndexM ig workR
-  [s0, s1, s2, s3, st0, st1, st2, st3] <- pure workR.stmts | _ => Nothing
-  (rMax, b0, chunks0, c0) <- matchF32Reduce workId AcMax f32NegInfBits s0
-  (rSum, b1, chunks1, c1) <- matchF32Reduce workId AcAdd f32PosZeroBits s1
-  (rW, b2, chunks2, c2) <- matchF32Reduce workId AcAdd f32PosZeroBits s2
-  (rArgmax, b3, chunks3, c3) <- matchArgmaxReduce workId s3
-  guard (sameExtentM ig chunks0 chunks1 && sameExtentM ig chunks0 chunks2 && sameExtentM ig chunks0 chunks3)
-  matchExtentM ig rootR chunks0
-  -- Body 0 (`rMax`): `where (partSum[row*C+c] > 0.0f) partMax[row*C+c] (-inf)`
-  ret0 <- retValOfM ig b0
-  (dId0, mId0, fb0) <- matchAnyGuarded ret0
-  guard (isNegInf fb0)
-  guard (b0.stmts == [mId0, dId0] || b0.stmts == [dId0, mId0])
-  partMaxIdx <- matchIndexedLoadM ig rootR rowP chunks0 b0 c0 TF32 mId0
-  partSumIdx <- matchIndexedLoadM ig rootR rowP chunks0 b0 c0 TF32 dId0
-  guard (partMaxIdx /= partSumIdx)
-  -- Body 1 (`rSum`): `partSum * exp(partMax - rMax)` guarded on `partSum > 0.0f`
-  [l1a, l1b] <- pure b1.stmts | _ => Nothing
-  s1a <- matchIndexedLoadM ig rootR rowP chunks0 b1 c1 TF32 l1a
-  s1b <- matchIndexedLoadM ig rootR rowP chunks0 b1 c1 TF32 l1b
-  (dId1, mId1) <- if s1a == partSumIdx && s1b == partMaxIdx then Just (l1a, l1b)
-                  else if s1b == partSumIdx && s1a == partMaxIdx then Just (l1b, l1a)
-                  else Nothing
-  ret1 <- retValOfM ig b1
-  matchSumRet rMax.nodeId dId1 mId1 ret1
-  -- Body 2 (`rW`): `(partW + partSum * (rMax - partMax)) * exp(partMax - rMax)` guarded on `partSum > 0.0f`
-  [l2a, l2b, l2c] <- pure b2.stmts | _ => Nothing
-  s2a <- matchIndexedLoadM ig rootR rowP chunks0 b2 c2 TF32 l2a
-  s2b <- matchIndexedLoadM ig rootR rowP chunks0 b2 c2 TF32 l2b
-  s2c <- matchIndexedLoadM ig rootR rowP chunks0 b2 c2 TF32 l2c
-  let pairs2 = [(l2a, s2a), (l2b, s2b), (l2c, s2c)]
-  (mId2, _) <- find (\(_, s) => s == partMaxIdx) pairs2
-  (dId2, _) <- find (\(_, s) => s == partSumIdx) pairs2
-  (wId2, partWIdx) <- find (\(_, s) => s /= partMaxIdx && s /= partSumIdx) pairs2
-  guard (allDistinctNat [mId2, dId2, wId2] && partWIdx /= partMaxIdx && partWIdx /= partSumIdx)
-  ret2 <- retValOfM ig b2
-  matchWRet rMax.nodeId dId2 mId2 wId2 ret2
-  -- Body 3 (`rArgmax`): `where (partSum > 0.0f && partMax == rMax) partArgmax 2147483647`
-  [l3a, l3b, l3c] <- pure b3.stmts | _ => Nothing
-  t3s <- traverse (classifyLoad3 rootR rowP chunks0 b3 c3) [l3a, l3b, l3c]
-  (mId3, _, _) <- find (\(_, s, ty) => ty == TF32 && s == partMaxIdx) t3s
-  (dId3, _, _) <- find (\(_, s, ty) => ty == TF32 && s == partSumIdx) t3s
-  (aId3, partArgmaxIdx, _) <- find (\(_, _, ty) => ty == TInt W32 Signed) t3s
-  guard (allDistinctNat [mId3, dId3, aId3])
-  ret3 <- retValOfM ig b3
-  matchArgmaxRet rMax.nodeId dId3 mId3 aId3 ret3
-  -- 4 output stores at `rowP` in any permutation of `(outLse, outEnt, outMax, outArgmax)`
-  stRoles <- traverse (classifyStore workId rootR rowP rMax.nodeId rSum.nodeId rW.nodeId rArgmax.nodeId) [st0, st1, st2, st3]
-  (outLseIdx, outEntIdx, outMaxIdx, outArgmaxIdx) <- extractOutSlots stRoles
-  -- Full region & effectful-node closure (no extra hidden regions or unaccounted loads/stores)
-  let expRgns : List RegionId = [fg.root, workId, b0.rgnId, b1.rgnId, b2.rgnId, b3.rgnId]
-      expRgnSet = foldl (\s, r => SS.insert r s) SS.empty expRgns
-      accIds : List UOpId =
-        rootR.params ++ workR.params ++ b0.params ++ b1.params ++ b2.params ++ b3.params
-        ++ rootR.stmts ++ workR.stmts ++ b0.stmts ++ b1.stmts ++ b2.stmts ++ b3.stmts
-        ++ [rootR.term, workR.term, b0.term, b1.term, b2.term, b3.term]
-      accSet = foldl (\s, u => SS.insert u s) SS.empty accIds
-  guard (allDistinctNat expRgns && length fg.regions == 6 && all (\r => SS.contains r.rgnId expRgnSet) fg.regions)
-  guard (all (\nd => SS.contains nd.home expRgnSet
-                     && (isPureScalarOp nd.op || SS.contains nd.nodeId accSet)) fg.nodes)
-  pMax <- listNth partMaxIdx params
-  pSum <- listNth partSumIdx params
-  pW   <- listNth partWIdx params
-  pArg <- listNth partArgmaxIdx params
-  guard (isF32RO pMax && isF32RO pSum && isF32RO pW && isI32RO pArg)
-  guard (allDistinctNat [partMaxIdx, partSumIdx, partWIdx, partArgmaxIdx, outLseIdx, outEntIdx, outMaxIdx, outArgmaxIdx])
-  pure (MkOnlineVocabMergeMatch workR rowP rowsNd chunks0
-          partMaxIdx partSumIdx partWIdx partArgmaxIdx
-          outLseIdx outEntIdx outMaxIdx outArgmaxIdx
-          (reduceAllowsFma rMax && reduceAllowsFma rSum && reduceAllowsFma rW))
-  where
-    isF32Bits : Bits32 -> UOpId -> Bool
-    isF32Bits bits u = constF32BitsM ig u == Just bits
-
-    isPosZero : UOpId -> Bool
-    isPosZero = isF32Bits f32PosZeroBits
-
-    isNegInf : UOpId -> Bool
-    isNegInf = isF32Bits f32NegInfBits
-
-    isInt32Max : UOpId -> Bool
-    isInt32Max u = constI32M ig u == Just int32MaxVal
-
-    isF32RO : GpuKernelParam -> Bool
-    isF32RO p = (p.ty == TLArray 1 TF32 || p.ty == TArray 1 TF32) && p.access == ParamReadOnly
-
-    isI32RO : GpuKernelParam -> Bool
-    isI32RO p = (p.ty == TLArray 1 (TInt W32 Signed) || p.ty == TArray 1 (TInt W32 Signed)) && p.access == ParamReadOnly
-
-    f32Bin : AluOp -> UOpId -> Maybe (UOpId, UOpId)
-    f32Bin = f32BinM ig
-
-    matchNegatable : (UOpId -> Maybe a) -> (a -> a) -> UOpId -> Maybe a
-    matchNegatable atom negFn condId =
-      atom condId
-      <|> (do nd <- findNodeM ig condId
-              guard (nd.ty == TBool && nd.instr == InstAlu AluNot)
-              [inner] <- pure nd.src | _ => Nothing
-              map negFn (atom inner))
-
-    matchGtZeroPred : UOpId -> Maybe (UOpId, Bool)
-    matchGtZeroPred condId = matchNegatable atom (\(v, p) => (v, not p)) condId
-      where
-        atom : UOpId -> Maybe (UOpId, Bool)
-        atom u = do
-          nd <- findNodeM ig u
-          guard (nd.ty == TBool)
-          case (nd.instr, nd.src) of
-            (InstAlu AluFLt, [a, b]) => if isPosZero a then Just (b, True)  else Nothing
-            (InstAlu AluFLe, [a, b]) => if isPosZero b then Just (a, False) else Nothing
-            _ => Nothing
-
-    matchAnyGuarded : UOpId -> Maybe (UOpId, UOpId, UOpId)
-    matchAnyGuarded u = do
-      nd <- findNodeM ig u
-      (InstWhere, [cond, tVal, fVal]) <- pure (nd.instr, nd.src) | _ => Nothing
-      (v, pol) <- matchGtZeroPred cond
-      pure (if pol then (v, tVal, fVal) else (v, fVal, tVal))
-
-    matchGuardedOn : UOpId -> UOpId -> Maybe (UOpId, UOpId)
-    matchGuardedOn target u = do
-      (v, act, inact) <- matchAnyGuarded u
-      guard (v == target)
-      pure (act, inact)
-
-    matchF32Reduce : RegionId -> AcOp -> Bits32 -> UOpId -> Maybe (UOpNode, RegionNode, UOpId, UOpId)
-    matchF32Reduce work op seedBits u = do
-      n <- findNodeM ig u
-      (InstReduce ac rid, [chunks, seed]) <- pure (n.instr, n.src) | _ => Nothing
-      guard (n.home == work && n.ty == TF32 && ac == op && reduceAllowsOnline n && isF32Bits seedBits seed)
-      body <- findRgnM ig rid
-      guard (body.kind == RgnReduceBody && body.parent == Just work)
-      cP <- loopIndexM ig body
-      pure (n, body, chunks, cP)
-
-    matchArgmaxReduce : RegionId -> UOpId -> Maybe (UOpNode, RegionNode, UOpId, UOpId)
-    matchArgmaxReduce work u = do
-      n <- findNodeM ig u
-      (InstReduce AcMin rid, [chunks, seed]) <- pure (n.instr, n.src) | _ => Nothing
-      guard (n.home == work && n.ty == TInt W32 Signed && reduceAllowsReassoc n && isInt32Max seed)
-      body <- findRgnM ig rid
-      guard (body.kind == RgnReduceBody && body.parent == Just work)
-      cP <- loopIndexM ig body
-      pure (n, body, chunks, cP)
-
-    matchDeltaMax : UOpId -> UOpId -> UOpId -> UOpId -> Bool
-    matchDeltaMax rMaxId dId mId u =
-      isRaw u || fromMaybe False (do (a, fb) <- matchGuardedOn dId u; pure (isRaw a && isPosZero fb))
-      where
-        isRaw : UOpId -> Bool
-        isRaw x = f32Bin AluFSub x == Just (rMaxId, mId)
-
-    matchNegDelta : UOpId -> UOpId -> UOpId -> UOpId -> Maybe Bool
-    matchNegDelta rMaxId dId mId u =
-      (if isRaw u then Just False else Nothing)
-      <|> (do (act, fb) <- matchGuardedOn dId u
-              guard (isRaw act)
-              if isNegInf fb
-                then Just True
-                else if isPosZero fb
-                  then Just False
-                  else Nothing)
-      where
-        isRaw : UOpId -> Bool
-        isRaw x = fromMaybe False $ do
-          nd <- findNodeM ig x
-          guard (nd.ty == TF32)
-          case (nd.instr, nd.src) of
-            (InstAlu AluFSub, [a, b]) => pure (a == mId && b == rMaxId)
-            (InstAlu AluFNeg, [dm])   => pure (matchDeltaMax rMaxId dId mId dm)
-            _                         => pure False
-
-    matchExpScale : UOpId -> UOpId -> UOpId -> UOpId -> Maybe Bool
-    matchExpScale rMaxId dId mId u =
-      matchRaw u
-      <|> (do (act, fb) <- matchGuardedOn dId u
-              guard (isPosZero fb)
-              _ <- matchRaw act
-              pure True)
-      where
-        matchRaw : UOpId -> Maybe Bool
-        matchRaw x = do
-          nd <- findNodeM ig x
-          guard (nd.ty == TF32 && nd.instr == InstAlu AluExp)
-          [arg] <- pure nd.src | _ => Nothing
-          matchNegDelta rMaxId dId mId arg
-
-    matchMulWithScale : UOpId -> UOpId -> UOpId -> (UOpId -> Bool) -> UOpId -> Maybe Bool
-    matchMulWithScale rMaxId dId mId lhsOk u = do
-      (a, b) <- f32Bin AluFMul u
-      tryComm (\x, y => do guard (lhsOk x); matchExpScale rMaxId dId mId y) a b
-
-    matchSumRet : UOpId -> UOpId -> UOpId -> UOpId -> Maybe ()
-    matchSumRet rMaxId dId mId retId =
-      (do (act, fb) <- matchGuardedOn dId retId
-          guard (isPosZero fb)
-          _ <- matchMulWithScale rMaxId dId mId (== dId) act
-          pure ())
-      <|> (do guarded <- matchMulWithScale rMaxId dId mId (== dId) retId
-              guard guarded)
-
-    isDTimesDm : UOpId -> UOpId -> UOpId -> UOpId -> Bool
-    isDTimesDm rMaxId dId mId u = fromMaybe False $ do
-      (a, b) <- f32Bin AluFMul u
-      pure ((a == dId && matchDeltaMax rMaxId dId mId b)
-            || (b == dId && matchDeltaMax rMaxId dId mId a))
-
-    isShiftSum : UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> Bool
-    isShiftSum rMaxId dId mId wId u = fromMaybe False $ do
-      nd <- findNodeM ig u
-      guard (nd.ty == TF32)
-      case (nd.instr, nd.src) of
-        (InstAlu AluFma, [a, b, c]) =>
-          pure (c == wId && ((a == dId && matchDeltaMax rMaxId dId mId b)
-                             || (b == dId && matchDeltaMax rMaxId dId mId a)))
-        (InstAlu AluFAdd, [a, b]) =>
-          pure ((a == wId && isDTimesDm rMaxId dId mId b) || (b == wId && isDTimesDm rMaxId dId mId a))
-        _ => pure False
-
-    matchDDmTimesSc : UOpId -> UOpId -> UOpId -> UOpId -> Maybe Bool
-    matchDDmTimesSc rMaxId dId mId u = do
-      (a, b) <- f32Bin AluFMul u
-      tryComm (\x, y => (do guard (isDTimesDm rMaxId dId mId x); matchExpScale rMaxId dId mId y)
-                    <|> (do guard (x == dId); matchMulWithScale rMaxId dId mId (matchDeltaMax rMaxId dId mId) y)
-                    <|> (do guard (matchDeltaMax rMaxId dId mId x); matchMulWithScale rMaxId dId mId (== dId) y)) a b
-
-    matchWExpr : UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> Maybe Bool
-    matchWExpr rMaxId dId mId wId u =
-      factored u <|> distributed u <|> scGuarded u
-      where
-        factored : UOpId -> Maybe Bool
-        factored = matchMulWithScale rMaxId dId mId (isShiftSum rMaxId dId mId wId)
-
-        distributed : UOpId -> Maybe Bool
-        distributed x = do
-          nd <- findNodeM ig x
-          guard (nd.ty == TF32)
-          case (nd.instr, nd.src) of
-            (InstAlu AluFAdd, [a, b]) =>
-              tryComm (\p, q => do g1 <- matchMulWithScale rMaxId dId mId (== wId) p
-                                   g2 <- matchDDmTimesSc rMaxId dId mId q
-                                   pure (g1 && g2)) a b
-            (InstAlu AluFma, [a, b, c]) =>
-              (do gC <- matchMulWithScale rMaxId dId mId (== wId) c
-                  gAB <- tryComm (\p, q => (do guard (isDTimesDm rMaxId dId mId p); matchExpScale rMaxId dId mId q)
-                                       <|> (do guard (p == dId); matchMulWithScale rMaxId dId mId (matchDeltaMax rMaxId dId mId) q)) a b
-                  pure (gC && gAB))
-              <|> (do gC <- matchDDmTimesSc rMaxId dId mId c
-                      gAB <- tryComm (\p, q => do guard (p == wId); matchExpScale rMaxId dId mId q) a b
-                      pure (gC && gAB))
-            _ => Nothing
-
-        scGuarded : UOpId -> Maybe Bool
-        scGuarded x = do
-          (scNode, act, fb) <- matchAnyGuarded x
-          guard (isPosZero fb)
-          gSc <- matchExpScale rMaxId dId mId scNode
-          gAct <- factored act <|> distributed act
-          pure (gSc && gAct)
-
-    matchWRet : UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> Maybe ()
-    matchWRet rMaxId dId mId wId retId =
-      (do (act, fb) <- matchGuardedOn dId retId
-          guard (isPosZero fb)
-          _ <- matchWExpr rMaxId dId mId wId act
-          pure ())
-      <|> (do guarded <- matchWExpr rMaxId dId mId wId retId
-              guard guarded)
-
-    classifyLoad3 : RegionNode -> UOpId -> UOpId -> RegionNode -> UOpId -> UOpId -> Maybe (UOpId, Nat, Ty)
-    classifyLoad3 root rowP chunksNd body colP lid =
-      (do s <- matchIndexedLoadM ig root rowP chunksNd body colP TF32 lid; pure (lid, s, TF32))
-      <|> (do s <- matchIndexedLoadM ig root rowP chunksNd body colP (TInt W32 Signed) lid; pure (lid, s, TInt W32 Signed))
-
-    matchEqMaxPred : UOpId -> UOpId -> UOpId -> Maybe Bool
-    matchEqMaxPred rMaxId mId condId = matchNegatable atom not condId
-      where
-        atom : UOpId -> Maybe Bool
-        atom u = do
-          nd <- findNodeM ig u
-          guard (nd.ty == TBool)
-          case (nd.instr, nd.src) of
-            (InstAlu AluFEq, [a, b]) =>
-              if (a == mId && b == rMaxId) || (b == mId && a == rMaxId) then Just True else Nothing
-            (InstAlu AluFNe, [a, b]) =>
-              if (a == mId && b == rMaxId) || (b == mId && a == rMaxId) then Just False else Nothing
-            (InstAlu AluFLe, [a, b]) =>
-              if a == rMaxId && b == mId then Just True else Nothing
-            (InstAlu AluFLt, [a, b]) =>
-              if a == mId && b == rMaxId then Just False else Nothing
-            _ => Nothing
-
-    matchEqMaxWhere : UOpId -> UOpId -> UOpId -> Maybe (UOpId, UOpId)
-    matchEqMaxWhere rMaxId mId u = do
-      nd <- findNodeM ig u
-      (InstWhere, [cond, tVal, fVal]) <- pure (nd.instr, nd.src) | _ => Nothing
-      pol <- matchEqMaxPred rMaxId mId cond
-      pure (if pol then (tVal, fVal) else (fVal, tVal))
-
-    matchArgmaxRet : UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> Maybe ()
-    matchArgmaxRet rMaxId dId mId aId retId =
-      (do nd <- findNodeM ig retId
-          (InstWhere, [cond, tVal, fVal]) <- pure (nd.instr, nd.src) | _ => Nothing
-          cNd <- findNodeM ig cond
-          guard (cNd.ty == TBool)
-          let bothOk : Bool -> UOpId -> UOpId -> Bool
-              bothOk pol p1 p2 =
-                (matchGtZeroPred p1 == Just (dId, pol) && matchEqMaxPred rMaxId mId p2 == Just pol)
-                || (matchGtZeroPred p2 == Just (dId, pol) && matchEqMaxPred rMaxId mId p1 == Just pol)
-          case (cNd.instr, cNd.src) of
-            (InstAlu AluAnd, [p1, p2]) => guard (tVal == aId && isInt32Max fVal && bothOk True p1 p2)
-            (InstAlu AluOr,  [p1, p2]) => guard (fVal == aId && isInt32Max tVal && bothOk False p1 p2)
-            (InstWhere, [p1, p2, fls]) =>
-              case findNodeM ig fls of
-                Just fn => guard (fn.ty == TBool && fn.instr == InstConst (CBool False)
-                                  && tVal == aId && isInt32Max fVal && bothOk True p1 p2)
-                Nothing => Nothing
-            _ => Nothing)
-      <|> (do (act, fb) <- matchGuardedOn dId retId
-              guard (isInt32Max fb)
-              (eqA, eqFb) <- matchEqMaxWhere rMaxId mId act
-              guard (eqA == aId && isInt32Max eqFb))
-      <|> (do (eqA, eqFb) <- matchEqMaxWhere rMaxId mId retId
-              guard (isInt32Max eqFb)
-              (act, fb) <- matchGuardedOn dId eqA
-              guard (act == aId && isInt32Max fb))
-
-    isLogOf : UOpId -> UOpId -> Bool
-    isLogOf target u = fromMaybe False $ do
-      nd <- findNodeM ig u
-      pure (nd.ty == TF32 && nd.instr == InstAlu AluLog && nd.src == [target])
-
-    isWDivSum : UOpId -> UOpId -> UOpId -> Bool
-    isWDivSum wR sumR u =
-      f32Bin AluFDiv u == Just (wR, sumR)
-      || fromMaybe False (do
-           (a, b) <- f32Bin AluFMul u
-           pure ((a == wR && isF32RecipOfM ig sumR b) || (b == wR && isF32RecipOfM ig sumR a)))
-
-    isLseCore : UOpId -> UOpId -> UOpId -> Bool
-    isLseCore maxR sumR u = fromMaybe False $ do
-      (a, b) <- f32Bin AluFAdd u
-      pure ((a == maxR && isLogOf sumR b) || (b == maxR && isLogOf sumR a))
-
-    isEntCore : UOpId -> UOpId -> UOpId -> Bool
-    isEntCore sumR wR u = fromMaybe False $ do
-      (a, b) <- f32Bin AluFAdd u
-      pure ((isLogOf sumR a && isWDivSum wR sumR b) || (isLogOf sumR b && isWDivSum wR sumR a))
-
-    matchesDirectOrGuarded : UOpId -> (UOpId -> Bool) -> (UOpId -> Bool) -> UOpId -> Bool
-    matchesDirectOrGuarded sumR coreOk fbOk u =
-      coreOk u || fromMaybe False (do (a, fb) <- matchGuardedOn sumR u; pure (coreOk a && fbOk fb))
-
-    classifyStore : RegionId -> RegionNode -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId ->
-                    Maybe (MergeOutRole, Nat)
-    classifyStore work root rowP maxR sumR wR argR stId = do
-      stNd <- findNodeM ig stId
-      guard (stNd.home == work)
-      (InstStore StoreRaw, [buf, ix, val]) <- pure (stNd.instr, stNd.src) | _ => Nothing
-      guard (ix == rowP)
-      slot <- rootSlotM ig root Unique buf
-      outP <- listNth slot params
-      vNd  <- findNodeM ig val
-      guard (outP.access == ParamReadWrite && (outP.ty == TLArray 1 vNd.ty || outP.ty == TArray 1 vNd.ty))
-      role <-
-        if vNd.ty == TInt W32 Signed then
-          if matchesDirectOrGuarded sumR (== argR) (\fb => constI32M ig fb == Just (-1) || isInt32Max fb) val
-            then Just MergeOutArgmax
-            else Nothing
-        else if vNd.ty == TF32 then
-          if matchesDirectOrGuarded sumR (== maxR) isNegInf val then Just MergeOutMax
-          else if matchesDirectOrGuarded sumR (isLseCore maxR sumR) isNegInf val then Just MergeOutLse
-          else if matchesDirectOrGuarded sumR (isEntCore sumR wR) isPosZero val then Just MergeOutEnt
-          else Nothing
-        else Nothing
-      pure (role, slot)
-
-    extractOutSlots : List (MergeOutRole, Nat) -> Maybe (Nat, Nat, Nat, Nat)
-    extractOutSlots pairs = do
-      (_, lseI) <- find (\(r, _) => r == MergeOutLse) pairs
-      (_, entI) <- find (\(r, _) => r == MergeOutEnt) pairs
-      (_, maxI) <- find (\(r, _) => r == MergeOutMax) pairs
-      (_, argI) <- find (\(r, _) => r == MergeOutArgmax) pairs
-      pure (lseI, entI, maxI, argI)
-
--- A warp replicates the prelude and stripes the body across lanes. Only
--- immutable reads can be repeated there. Require each row store to name
--- its own row in a unique output, and preserve the complete postlude.
-matchWarpReduceGraph : FnGraph -> IndexedGraph -> RegionNode -> RegionNode ->
-                       Maybe UOpId -> Maybe WarpReduceMatch
-matchWarpReduceGraph fg ig root work row = do
-  [red] <- pure (filter (\n => n.op == OpReduce) fg.nodes) | _ => Nothing
+matchFold : IndexedGraph -> RegionNode -> RegionId -> UOpNode -> Maybe CooperativeFold
+matchFold ig root work red = do
   (InstReduce ac bodyId, [ext, ini]) <- pure (red.instr, red.src) | _ => Nothing
-  guard (red.home == work.rgnId && reduceAllowsReassoc red)
+  guard (red.home == work && reduceAllowsReassoc red)
   k <- findNodeM ig ext
   seed <- findNodeM ig ini
   guard (k.ty == TInt W64 Signed && seed.ty == red.ty)
   body <- findRgnM ig bodyId
-  guard (body.kind == RgnReduceBody && body.parent == Just work.rgnId)
+  guard (body.kind == RgnReduceBody && body.parent == Just work)
   iv <- loopIndexM ig body
   value <- retValOfM ig body >>= findNodeM ig
   guard (value.ty == red.ty)
+  _ <- traverse (readOnlyStep ig root bodyId) body.stmts
+  pure (MkCooperativeFold body red.nodeId ac red.ty iv ext ini)
+
+matchWarpReduceGraph : FnGraph -> IndexedGraph -> RegionNode -> RegionNode ->
+                       Maybe UOpId -> Maybe WarpReduceMatch
+matchWarpReduceGraph fg ig root work row = do
+  [red] <- pure (filter (\n => n.op == OpReduce) fg.nodes) | _ => Nothing
+  reduction <- matchFold ig root work.rgnId red
   let (before, rest) = break (== red.nodeId) work.stmts
   (_ :: after) <- pure rest | _ => Nothing
-  _ <- traverse (readOnly work.rgnId) before
-  _ <- traverse (readOnly bodyId) body.stmts
-  _ <- traverse post after
-  pure (MkWarpReduceMatch work body red.nodeId ac red.ty iv ext ini before after)
-  where
-    readOnly : RegionId -> UOpId -> Maybe ()
-    readOnly rid u = do
-      n <- findNodeM ig u
-      guard (n.home == rid)
-      case (n.instr, n.src) of
-        (InstLoad LoadBorrow, [buf, _]) => map (const ()) (rootSlotM ig root Borrow buf)
-        _ => guard (isPureScalarOp n.op)
+  _ <- traverse (readOnlyStep ig root work.rgnId) before
+  _ <- traverse (rowPost ig root work.rgnId row) after
+  pure (MkWarpReduceMatch work reduction before after)
 
-    post : UOpId -> Maybe ()
-    post u = do
-      n <- findNodeM ig u
-      case (n.instr, n.src) of
-        (InstStore StoreRaw, [buf, ix, _]) => do
-          guard (n.home == work.rgnId && maybe True (== ix) row)
-          map (const ()) (rootSlotM ig root Unique buf)
-        _ => readOnly work.rgnId u
+-- Each group member needs the preceding result before the next loop.
+-- A single shared word per SIMD group suffices for all 32-bit folds.
+matchRowFolds : FnGraph -> IndexedGraph -> Maybe RowFoldPlan
+matchRowFolds fg ig = do
+  root <- findRgnM ig fg.root
+  guard (fg.retTy == TUnit && root.kind == RgnFnBody && isNothing root.parent)
+  matchUnitReturnM ig root
+  [sid] <- pure root.stmts | _ => Nothing
+  rng <- findNodeM ig sid
+  (InstRange AxisGlobal wid, [rows]) <- pure (rng.instr, rng.src) | _ => Nothing
+  guard (rng.home == fg.root)
+  matchExtentM ig root rows
+  work <- findRgnM ig wid
+  guard (work.kind == RgnRangeBody && work.parent == Just fg.root)
+  matchUnitReturnM ig work
+  row <- loopIndexM ig work
+  nodes <- traverse (findNodeM ig) work.stmts
+  let (reds, tail) = span (\n => n.op == OpReduce) nodes
+      post = map (.nodeId) tail
+  guard (length reds >= 2 && any (\n => n.op == OpStore) tail)
+  folds <- traverse (matchFold ig root wid) reds
+  guard (all (\f => tyElemBytes f.ty == 4 && tySupportsWarpSimdCombine BackendMetal f.ty) folds)
+  _ <- traverse (rowPost ig root wid (Just row)) post
+  let regions = root :: work :: map (.bodyR) folds
+      ids = map (.rgnId) regions
+      covered = foldl (\s, r => foldl (flip SS.insert) s (r.term :: r.params ++ r.stmts)) SS.empty regions
+  guard (length fg.regions == length ids && allDistinctNat ids)
+  guard (all (\n => isPureScalarOp n.op || SS.contains n.nodeId covered) fg.nodes)
+  pure (MkRowFoldPlan work row rows folds post)
 
 -- A cooperative launch changes the mapping from threads to outputs. Only
 -- select it when the emitter implements the whole operation and the graph
@@ -2358,13 +1856,13 @@ isLaunchAxis n = case n.instr of
 
 launchSharedBytes : HwTarget -> LaunchMapping -> Nat
 launchSharedBytes _ (MapTiledMma plan) = plan.sched.sharedBytes
-launchSharedBytes _ (MapGroupPerRow _ _ (MergeVocab _)) = 4 * 32 * 4
+launchSharedBytes _ (MapGroupPerRow _ bx (RowFolds _)) = rowPartialCount bx * 4
 launchSharedBytes _ (MapGroupPerRow {}) = 3 * 32 * 4
 launchSharedBytes _ (MapSingleGroup {}) = 3 * 32 * 4
 launchSharedBytes target (MapGlobalReduce bx _ wm) =
   case target.backend of
-    BackendPTX => alignUpNat (natDiv bx target.warpWidth * tyElemBytes wm.ty) 16
-    _ => (if tySupportsWarpSimdCombine BackendMetal wm.ty then 32 else bx) * tyElemBytes wm.ty
+    BackendPTX => alignUpNat (natDiv bx target.warpWidth * tyElemBytes wm.reduction.ty) 16
+    _ => (if tySupportsWarpSimdCombine BackendMetal wm.reduction.ty then 32 else bx) * tyElemBytes wm.reduction.ty
 launchSharedBytes _ _ = 0
 
 -- The online algorithms are Metal implementations. PTX can still lower the
@@ -2376,11 +1874,9 @@ matchMetalGroup fg ig params bx =
     Just nm => case nm.rowsNode of
       Just r => Just (MapGroupPerRow (extent r) bx (Normalize nm))
       Nothing => Just (MapSingleGroup bx nm)
-    Nothing => case matchOnlineVocabGraph fg ig params of
-      Just vm => Just (MapGroupPerRow (extent vm.rowsNode) bx (OnlineVocab vm))
-      Nothing => do
-        mm <- matchOnlineVocabMergeGraph fg ig params
-        pure (MapGroupPerRow (extent mm.rowsNode) bx (MergeVocab mm))
+    Nothing => do
+      plan <- matchRowFolds fg ig
+      pure (MapGroupPerRow (extent plan.rowsNode) bx (RowFolds plan))
 
 matchWarpLaunch : HwTarget -> FnGraph -> IndexedGraph -> Nat -> Maybe LaunchMapping
 matchWarpLaunch target fg ig bx = do
@@ -2399,7 +1895,7 @@ matchWarpLaunch target fg ig bx = do
           matchUnitReturnM ig work
           rp <- loopIndexM ig work
           wm <- matchWarpReduceGraph fg ig root work (Just rp)
-          guard (tySupportsWarpSimdCombine target.backend wm.ty)
+          guard (tySupportsWarpSimdCombine target.backend wm.reduction.ty)
           let ext = resolveGridExtent ig fg.root (S (length fg.nodes)) rows
           pure (MapWarpPerRow ext (natDiv bx target.warpWidth) rp rows wm)
         _ => single root
@@ -2409,7 +1905,7 @@ matchWarpLaunch target fg ig bx = do
     single root = do
       guard (length fg.regions == 2)
       wm <- matchWarpReduceGraph fg ig root root Nothing
-      guard (target.backend == BackendMetal || tySupportsWarpSimdCombine target.backend wm.ty)
+      guard (target.backend == BackendMetal || tySupportsWarpSimdCombine target.backend wm.reduction.ty)
       out <- if ig.hasImplicitOut
                 then map Just (retValOfM ig root)
                 else matchUnitReturnM ig root $> Nothing

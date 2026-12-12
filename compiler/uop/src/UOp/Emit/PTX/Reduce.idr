@@ -47,7 +47,8 @@ emitWarpButterflyReducePlan : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph -
                               (RegionId -> List UOpId -> PtxState -> Either String PtxState) ->
                               (RegionId -> String -> AcOp -> PtxScalarTy -> PtxState -> Either String PtxState) ->
                               PtxState -> Either String (PtxLaunchPlan, PtxState)
-emitWarpButterflyReducePlan hdr spec ig p mode span step st0 = do
+emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
+  let p = planMatch.reduction
   sc <- parsePtxScalarTy p.ty
   let nw = natDiv hdr.blockX sm86Limits.warpSize
       remMode = case mode of
@@ -79,7 +80,7 @@ emitWarpButterflyReducePlan hdr spec ig p mode span step st0 = do
       Right (lane, sm86Limits.warpSize, se)
     SingleCta _ =>
       Right (tid, hdr.blockX, addSharedDecl ("  .shared .align 16 .b8 smem[" ++ show bytes ++ "];") s6)
-  s8 <- span p.workR.rgnId p.preS s7
+  s8 <- span planMatch.workR.rgnId planMatch.preS s7
   limit <- lookupRegP s8 p.extId
   seed <- lookupRegP s8 p.iniId
   let (iv, s9) = r64 s8
@@ -103,7 +104,7 @@ emitWarpButterflyReducePlan hdr spec ig p mode span step st0 = do
       (finish, s19) = freshLbl "red_finish" s18
       s20 = brUnless "gt.s64" limit "0" finish (mov (ptxScalarMoveTy sc) value seed s19)
   s21 <- emitCombineScalarP p.ac sc value seed acc s20
-  s22 <- span p.workR.rgnId p.postS (bindP p.redId value (label finish s21))
+  s22 <- span planMatch.workR.rgnId planMatch.postS (bindP p.redId value (label finish s21))
   s23 <- case mode of
     SingleCta (Just rv) => do
       ret <- lookupRegP s22 rv
