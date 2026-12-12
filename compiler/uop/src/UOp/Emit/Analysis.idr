@@ -339,8 +339,7 @@ foldMaxBytes (MkMaxAligned b p) (cl :: rest) =
 buildReprLookup : List (Nat, SumRepr, List (List Ty)) -> (Nat -> Maybe SumRepr)
 buildReprLookup classified =
   let cap = S (foldl (\m, (sid, _, _) => max m sid) 0 classified)
-      arr : Array [<cap] (Maybe SumRepr)
-      arr = runST (\s => do
+      arr = the (Array [<cap] (Maybe SumRepr)) $ runST (\s => do
         a <- newSTArray {s} cap (the (Maybe SumRepr) Nothing)
         _ <- forEachST classified (\(sid, sr, _) => writeSTArrayNat a sid (Just sr))
         freezeSTArray a)
