@@ -93,8 +93,10 @@ mslIdentity ac t =
   let i = mslTyInfo t
       nm = i.name
   in case ac of
+       -- Adding +0 would change the sign of an all-negative-zero row.
+       AcAdd => if i.isFloat then nm ++ "(-0.0f)" else i.zeroLit
        AcMul => nm ++ (if i.isFloat then "(1.0f)" else "(1)")
-       AcAnd => if i.isInt then "~" ++ nm ++ "(0)" else i.zeroLit
+       AcAnd => if t == TBool then "true" else "~" ++ nm ++ "(0)"
        AcMin =>
          if i.isFloat then nm ++ "(INFINITY)"
          else if not i.isSigned then "~" ++ nm ++ "(0)"

@@ -7,6 +7,7 @@ import Array
 import Array.Core
 import Array.Device
 import Data.Fin
+import Data.List
 import Data.String
 import System
 import System.File
@@ -14,7 +15,7 @@ import System.File
 %default total
 
 usage : String
-usage = "resident_projection DIR cpu|metal|sm_86|tpu static|dynamic product|half|bf16|transpose|gram|sum|scaled|fanout|scale M K N"
+usage = "resident_projection DIR cpu|metal|sm_86|tpu static|dynamic product|half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments M K N"
 
 refuse : String -> Either Refusal a
 refuse msg = Left (MkRefusal msg "resident_projection" UnsupportedShape usage)
@@ -47,9 +48,22 @@ operation "bf16" m k n = Right (Multiply BrainBits StrictOrder 0.0
   (fillView 1 [<m,k] BF16 CallerInput 0x3F80) (fillView 2 [<k,n] BF16 ResidentReadOnly 0x3F00))
 operation "transpose" m k n = Right (Multiply Singles StrictOrder 0.0 (signal m k) (transposeView (weights n k)))
 operation "gram" m k _ = Right (Gram (signal m k))
-operation "sum" m k _ = Right (RowSum 1.5 RawRows (signal m k))
-operation "scaled" m k _ = Right (RowSum 1.5 (ScaledRows 0.5) (signal m k))
-operation "fanout" m k _ = Right (RowSum 1.5 (BothRows 0.5) (signal m k))
+operation "sum" m k _ = Right (RowSum StrictOrder 1.5 RawRows (signal m k))
+operation "parallel-sum" m k _ = Right (RowSum ReassocOnly 1.5 RawRows (signal m k))
+operation "scaled" m k _ = Right (RowSum StrictOrder 1.5 (ScaledRows 0.5) (signal m k))
+operation "fanout" m k _ = Right (RowSum StrictOrder 1.5 (BothRows 0.5) (signal m k))
+operation "windows" m (S k) _ = do
+  let samples = tabulate [<m + k] (\[<i] => sample (finToNat i))
+  view <- stridedView 1 [<m,S k] 0 1 1 RowMajor F32 CallerInput KeepStrided samples
+  Right (RowSum StrictOrder 0.0 (ScaledRows (1.0 / cast (S k))) view)
+operation "segments" m k Z =
+  Right (WeightedRows 1.5 (Array.fromList []) (replicate m []))
+operation "segments" m k (S n) =
+  let samples = tabulate [<S n] (\[<i] => sample (finToNat i))
+      row : Nat -> List (Fin (S n), Double)
+      row = \i => let len = mod i (S k) in
+        map (\j => (restrict n (cast (i + div j 2)), sample j)) (take len [0..len])
+  in Right (WeightedRows 1.5 samples (map row (take m [0..m])))
 operation "scale" m k _ = do
   let width = 2 * k + 1
       samples = tabulate [<m * width] (\[<i] => sample (finToNat i))

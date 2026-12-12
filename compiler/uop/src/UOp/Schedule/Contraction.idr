@@ -51,19 +51,34 @@ data SumOutput
   | ScaledOnly Bits64 Nat
   | SumAndScaled Nat Bits64 Nat
 
-||| Keep the binary64 payload until the explicit narrowing to binary32.
-public export
-data ArrayAction = ScaleMap Bits64 Nat | SumRows Bits64 FpContract SumOutput
-
 ||| The single read is at offset + row * rowStride + col * colStride.
-||| A zero stride broadcasts. The caller owns the allocation extent and
-||| must establish exclusivity of every contiguous output.
+||| A zero stride broadcasts.
+public export
+record AffineRead where
+  constructor MkAffineRead
+  cols : AffineBound
+  inputSlot : Nat
+  offset, rowStride, colStride : Nat
+
+||| A segment reads [offsets[i], offsets[i+1]) in order. Bindings prove
+||| monotone offsets spanning the entries and bounded sample indices.
+public export
+data RowSource : Type where
+  ReadRows : AffineRead -> RowSource
+  SegmentedRows : (offsets, indices, weights, samples : Nat) -> RowSource
+
+||| A map needs a rectangular result. A fold can reduce a different
+||| number of elements per row. Keep literals until their F32 narrowing.
+public export
+data ArrayAction
+  = ScaleMap AffineRead Bits64 Nat
+  | SumRows RowSource Bits64 FpContract SumOutput
+
+||| The caller establishes exclusivity of every contiguous output.
 public export
 record ArrayKernel where
   constructor MkArrayKernel
-  rows, cols : AffineBound
-  inputSlot : Nat
-  offset, rowStride, colStride : Nat
+  rows : AffineBound
   action : ArrayAction
 
 i64 : Ty
@@ -132,9 +147,12 @@ inputMap fg i j addr = do
     then [| (,,) (constant fg offset) (constant fg rs) (constant fg cs) |]
     else Left (RejectMissingOperand "row and column induction variables")
 
+data Iteration = FreeAxis | AddAxis Bits64 FpContract
+
 record Counted where
   constructor MkCounted
-  extent : AffineBound
+  iteration : Iteration
+  extent : UOpId
   iv : UOpId
   body : RegionNode
 
@@ -151,19 +169,64 @@ unitExit fg body = do
 
 counted : FnGraph -> RegionNode -> UOpNode -> Either ContractionReject Counted
 counted fg parent n = do
-  (ext, bodyId, kind) <- case (n.instr, n.ty, n.src) of
-    (InstRange AxisGlobal b, TUnit, [e]) => Right (e, b, RgnRangeBody)
-    (InstRange AxisLoop b, TUnit, [e]) => Right (e, b, RgnRangeBody)
-    (InstReduce AcAdd b, TF32, [e, _]) => Right (e, b, RgnReduceBody)
+  (ext, bodyId, iteration) <- case (n.instr, n.ty, n.src) of
+    (InstRange AxisGlobal b, TUnit, [e]) => Right (e, b, FreeAxis)
+    (InstRange AxisLoop b, TUnit, [e]) => Right (e, b, FreeAxis)
+    (InstReduce AcAdd b, TF32, [e, seed]) => do
+      bits <- floatOperand fg seed
+      Right (e, b, AddAxis bits (parseFpContract n.flags))
     _ => Left RejectNoContractionNest
+  let kind = case iteration of FreeAxis => RgnRangeBody; AddAxis _ _ => RgnReduceBody
   body <- region fg bodyId
   let [iv] = body.params | _ => Left RejectNoContractionNest
   p <- node fg iv
-  bound <- affineBound fg ext
   if n.home == parent.rgnId && body.parent == Just parent.rgnId && body.kind == kind
      && p.ty == i64 && p.instr == InstParam 0 Borrow && p.home == bodyId
-    then Right (MkCounted bound iv body)
+    then Right (MkCounted iteration ext iv body)
     else Left RejectNoContractionNest
+
+readAt : FnGraph -> Ty -> UOpId -> Either ContractionReject (Nat, UOpId)
+readAt fg ty id = do
+  ld <- node fg id
+  let (InstLoad LoadBorrow, [src, ix]) = (ld.instr, ld.src)
+        | _ => Left (RejectMissingOperand "borrowed read")
+  slot <- node fg src >>= slotOf fg (TLArray 1 ty) Borrow
+  if ld.ty == ty then Right (slot, ix)
+                 else Left (RejectMissingOperand "input element type")
+
+affineRead : FnGraph -> UOpId -> Counted -> UOpId -> Either ContractionReject AffineRead
+affineRead fg i col ld = do
+  cols <- affineBound fg col.extent
+  (input, ix) <- readAt fg TF32 ld
+  (off, rs, cs) <- inputMap fg i col.iv ix
+  Right (MkAffineRead cols input off rs cs)
+
+-- Both offset loads, the count, both uses of the entry position and
+-- the final gather belong to a single ordered read. Repeated sample
+-- indices contribute once per entry, including across segment boundaries.
+rowSource : FnGraph -> UOpId -> Counted -> List UOpId -> UOpId -> Either ContractionReject RowSource
+rowSource fg i col before value = case (before, col.body.stmts) of
+  ([], [ld]) =>
+    if value == ld then ReadRows <$> affineRead fg i col ld
+                   else Left (RejectUnsupportedEpilogue "expected direct row read")
+  ([lo, hi], [idx, weight, sample]) => do
+    (offsets, start) <- readAt fg i64 lo
+    (other, stop) <- readAt fg i64 hi
+    (row, step) <- binary fg i64 AluAdd stop
+    one <- constant fg step
+    (end, begin) <- binary fg i64 AluSub col.extent
+    if offsets /= other || start /= i || row /= i || one /= 1 || begin /= lo || end /= hi
+      then Left (RejectMissingOperand "consecutive segment offsets")
+      else Right ()
+    (indices, pos) <- readAt fg i64 idx
+    (base, j) <- binary fg i64 AluAdd pos
+    (weights, at) <- readAt fg TF32 weight
+    (samples, key) <- readAt fg TF32 sample
+    (x, w) <- binary fg TF32 AluFMul value
+    if base == lo && j == col.iv && pos == at && key == idx && x == sample && w == weight
+      then Right (SegmentedRows offsets indices weights samples)
+      else Left (RejectMissingOperand "weighted gather at the segment position")
+  _ => Left (RejectUnsupportedEpilogue "unaccounted reads in row reduction")
 
 output : FnGraph -> UOpId -> Either ContractionReject (Nat, UOpId, UOpId)
 output fg id = do
@@ -206,45 +269,47 @@ parseArrayKernel (MkVerifiedKernel fg) = do
   root <- region fg fg.root
   let [outer] = root.stmts | _ => Left RejectNoContractionNest
   row <- node fg outer >>= counted fg root
-  let RgnRangeBody = row.body.kind | _ => Left RejectNoContractionNest
+  let FreeAxis = row.iteration | _ => Left RejectNoContractionNest
+  rows <- affineBound fg row.extent
   unitExit fg root
   unitExit fg row.body
-  let (inner :: rest) = row.body.stmts | _ => Left RejectNoContractionNest
-  axis <- node fg inner
-  col <- counted fg row.body axis
-  -- Only the map has a second free axis. A reduction stores its results
-  -- outside the loop and returns exactly the read value on every step.
-  (loadId, action) <- case (axis.instr, rest, col.body.stmts) of
-    (InstRange _ _, [], [ld, st]) => do
+  -- Only a ragged row reads its two bounds before entering the fold.
+  let (first :: following) = row.body.stmts | _ => Left RejectNoContractionNest
+  head <- node fg first
+  (before, inner, rest) <- case head.instr of
+    InstLoad LoadBorrow => do
+      let (hi :: axis :: stores) = following | _ => Left RejectNoContractionNest
+      loop <- node fg axis
+      Right ([first, hi], loop, stores)
+    _ => Right ([], head, following)
+  col <- counted fg row.body inner
+  -- Only the map has a second free axis. A reduction writes its
+  -- results after the last term, independently of the row length.
+  action <- case col.iteration of
+    FreeAxis => do
+      let ([], [], [ld, st]) = (before, rest, col.body.stmts)
+            | _ => Left (RejectUnsupportedEpilogue "unaccounted map statements")
       unitExit fg col.body
+      src <- affineRead fg row.iv col ld
       (slot, ix, v) <- output fg st
       (base, j) <- binary fg i64 AluAdd ix
       (i, width) <- binary fg i64 AluMul base
       stride <- affineBound fg width
       bits <- scale fg ld v
-      if i == row.iv && j == col.iv && stride == col.extent
-        then Right (ld, ScaleMap bits slot)
+      if i == row.iv && j == col.iv && stride == src.cols
+        then Right (ScaleMap src bits slot)
         else Left (RejectUnsupportedEpilogue "expected contiguous scaled map")
-    (InstReduce AcAdd _, stores, [ld]) => do
-      let [_, seed] = axis.src | _ => Left RejectNoContractionNest
-      bits <- floatOperand fg seed
+    AddAxis bits contract => do
       value <- returned fg col.body
-      outputs <- rowOutputs fg row.iv inner stores
-      if value == ld
-        then Right (ld, SumRows bits (parseFpContract axis.flags) outputs)
-        else Left (RejectUnsupportedEpilogue "expected contiguous row sum")
-    _ => Left (RejectUnsupportedEpilogue "unaccounted statement in array body")
-  load <- node fg loadId
-  let (InstLoad LoadBorrow, TF32, [src, ix]) = (load.instr, load.ty, load.src)
-        | _ => Left (RejectMissingOperand "borrowed f32 read")
-  input <- node fg src >>= slotOf fg (TLArray 1 TF32) Borrow
-  (off, rs, cs) <- inputMap fg row.iv col.iv ix
+      src <- rowSource fg row.iv col before value
+      outputs <- rowOutputs fg row.iv inner.nodeId rest
+      Right (SumRows src bits contract outputs)
   -- Shape verification establishes scope. Even an unreferenced read
   -- or effect outside the matched spines cannot disappear on emission.
   let consumed = [outer, root.term, row.body.term, col.body.term] ++ row.body.stmts ++ col.body.stmts
   case find (uncovered consumed) fg.nodes of
     Just n => Left (RejectUnsupportedEpilogue ("unaccounted " ++ opName n.op ++ " in array graph"))
-    Nothing => Right (MkArrayKernel row.extent col.extent input off rs cs action)
+    Nothing => Right (MkArrayKernel rows action)
   where
     uncovered : List UOpId -> UOpNode -> Bool
     uncovered ids n = case n.instr of

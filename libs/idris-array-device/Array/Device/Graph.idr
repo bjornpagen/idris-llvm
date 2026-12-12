@@ -417,3 +417,32 @@ rowGraph nm rows x action =
        exit <- emitUnitRet 1
        outer <- emitRange nfGpuKernel AxisGlobal 0 m 1
        pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [i] stmts exit, inner])
+
+||| Each row owns one result. Equal adjacent offsets return the seed.
+export
+weightedGraph : String -> RowExtent -> Bits64 -> FnGraph
+weightedGraph nm rows bits =
+  let ix = (TLArray 1 i64T, Borrow)
+      src = (TLArray 1 TF32, Borrow)
+  in arrayKernel nm rows [ix, ix, src, src, (TLArray 1 TF32, Unique)] $
+       \[offsets, indices, weights, samples, dst], m => do
+         one <- emitI64 1 0
+         i <- emitParam 0 Borrow i64T 1
+         next <- emitAlu AluAdd i64T 1 [i, one]
+         lo <- emitLoad i64T 1 offsets i
+         hi <- emitLoad i64T 1 offsets next
+         count <- emitAlu AluSub i64T 1 [hi, lo]
+         j <- emitParam 0 Borrow i64T 2
+         p <- emitAlu AluAdd i64T 2 [lo, j]
+         idx <- emitLoad i64T 2 indices p
+         w <- emitLoad TF32 2 weights p
+         x <- emitLoad TF32 2 samples idx
+         term <- emitAlu AluFMul TF32 2 [x, w]
+         value <- emitReturn 2 term
+         seed <- emitFloatBits TF32 bits 1
+         red <- emitReduce 0 AcAdd TF32 1 count seed 2
+         st <- emitStore 1 dst i red
+         exit <- emitUnitRet 1
+         outer <- emitRange nfGpuKernel AxisGlobal 0 m 1
+         pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [i] [lo, hi, red, st] exit,
+                       MkRegionNode 2 (Just 1) RgnReduceBody [j] [idx, w, x] value])

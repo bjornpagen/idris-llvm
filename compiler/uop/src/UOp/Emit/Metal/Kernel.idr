@@ -41,15 +41,17 @@ flushPureM fg ig rid indent = flushReadyPure fg.nodes rid ig (emitPureNode ig in
 -- The 2D launch proves a root range and its direct child. Both local and
 -- global axes follow this nesting. A local extent fits in one group along
 -- its dimension, so the other dimension cannot replicate its iterations.
-threadCoord : FnGraph -> IndexedGraph -> UOpNode -> AxisKind -> Either String (Maybe String)
-threadCoord fg ig n axis =
+rangeHeader : FnGraph -> IndexedGraph -> UOpNode -> AxisKind -> String -> String -> Either String (List String)
+rangeHeader fg ig n axis iv extent =
   let dim = if not ig.use2D then "" else if n.home == fg.root then "2.y" else "2.x"
+      parallel = \coord => ["const long " ++ iv ++ " = long(" ++ coord ++ "); if (" ++ iv ++ " < " ++ extent ++ ") {"]
+      serial = "for (long " ++ iv ++ " = 0l; " ++ iv ++ " < " ++ extent ++ "; ++" ++ iv ++ ") {"
   in case axis of
-    AxisGlobal => Right (Just ("gid" ++ dim))
-    AxisLocal => Right (Just ("lid" ++ dim))
-    AxisWarp => Right (Just "simd_lane")
-    AxisLoop => Right Nothing
-    AxisUnroll => Right Nothing
+    AxisGlobal => Right (parallel ("gid" ++ dim))
+    AxisLocal => Right (parallel ("lid" ++ dim))
+    AxisWarp => Right (parallel "simd_lane")
+    AxisLoop => Right [serial]
+    AxisUnroll => Right ["#pragma unroll", serial]
     _ => Left ("unsupported Metal range axis " ++ axisKindName axis)
 
 emitJoinOrLoop : IndexedGraph -> Bool -> UOpNode -> Nat -> MetalState -> Either String MetalState
@@ -166,23 +168,12 @@ mutual
               Just body =>
                 case body.params of
                   [] => Left "malformed range: missing index param"
-                  (p0 :: _) =>
-                    let iv   = "v" ++ show p0
-                        extS = nameOf st ext
-                        st1  = bindVar p0 iv st
-                    in case threadCoord fg ig nd ax of
-                         Left err => Left err
-                         Right (Just coord) =>
-                           let st2 = emitLine indent ("const long " ++ iv ++ " = long(" ++ coord ++ "); if (" ++ iv ++ " < " ++ extS ++ ") {") st1
-                           in do
-                             st3 <- emitRegionM fg ig depth body.rgnId (S indent) Nothing st2
-                             Right (emitLine indent "}" st3)
-                         Right Nothing =>
-                           let st2 = if ax == AxisUnroll then emitLine indent "#pragma unroll" st1 else st1
-                               st3 = emitLine indent ("for (long " ++ iv ++ " = 0l; " ++ iv ++ " < " ++ extS ++ "; ++" ++ iv ++ ") {") st2
-                           in do
-                             st4 <- emitRegionM fg ig depth body.rgnId (S indent) Nothing st3
-                             Right (emitLine indent "}" st4)
+                  (p0 :: _) => do
+                    let iv = "v" ++ show p0
+                    header <- rangeHeader fg ig nd ax iv (nameOf st ext)
+                    let st1 = emitLines indent header (bindVar p0 iv st)
+                    st2 <- emitRegionM fg ig depth body.rgnId (S indent) Nothing st1
+                    Right (emitLine indent "}" st2)
           _ => Left "malformed range node"
       OpReduce  =>
         case (nd.src, nd.arg) of

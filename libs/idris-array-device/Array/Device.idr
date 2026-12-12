@@ -4,6 +4,7 @@
 ||| actual data. The compiler owns the graph, schedule and buffer ABI.
 module Array.Device
 
+import Array
 import Array.Core
 import Array.Device.Graph
 import public Array.ML
@@ -50,25 +51,60 @@ public export
 data ArrayCall : Type where
   Multiply : Storage a -> ArithPolicy -> Double -> MatrixView m k a -> MatrixView k n a -> ArrayCall
   Gram : MatrixView m k Double -> ArrayCall
-  RowSum : Double -> RowResult Double -> MatrixView m k Double -> ArrayCall
+  RowSum : ArithPolicy -> Double -> RowResult Double -> MatrixView m k Double -> ArrayCall
+  WeightedRows : Double -> Vector n Double -> List (List (Fin n, Double)) -> ArrayCall
   ScaleBy : Double -> MatrixView m n Double -> ArrayCall
 
+data Encoding : Type -> Type where
+  Elements : Storage a -> Encoding a
+  Index64 : Encoding Nat
+
+elementType : Encoding a -> DType
+elementType (Elements fmt) = (precision fmt).storageDType
+elementType Index64 = I64
+
 data Input : Type where
-  Backing : Nat -> Storage a -> Vector n a -> Input
+  Backing : Nat -> Encoding a -> Vector n a -> Input
 
 identity : Input -> Nat
 identity (Backing i _ _) = i
 
 input : Storage a -> MatrixView m n a -> Input
-input fmt v = Backing v.backingId fmt v.backing
+input fmt v = Backing v.backingId (Elements fmt) v.backing
+
+-- Adjacent differences are row lengths. The last offset is the size
+-- of both entry arrays, and Fin bounds every read of the sample vector.
+offsets : Nat -> List (List a) -> List Nat
+offsets start [] = [start]
+offsets start (xs :: rest) = start :: offsets (start + length xs) rest
+
+column : String -> BindingRole -> Nat -> Encoding a -> Vector n a -> (TensorBindingDesc, Input)
+column name role bid enc xs =
+  let [<rows] = shape xs
+      dt = elementType enc
+      b = MkTensorBindingDesc name role bid rows 1 0 1 1 RowMajor dt CallerInput KeepStrided
+            rows (rows * dtypeBytes dt) 0
+  in (b, Backing bid enc xs)
 
 describe : DeviceTarget -> ArrayCall -> (ExecutionPlanDesc, List Input)
 describe target (Multiply fmt arith seed x w) =
   (planProjection "projection" target arith (precision fmt) seed x w, [input fmt x, input fmt w])
 describe target (Gram x) =
   (planProjectionTransposed "gram" target StrictOrder f32Precision 0.0 x x, [input Singles x])
-describe target (RowSum seed outputs x) =
-  (planRowReduce "row_sum" target StrictOrder f32Precision ReduceSum seed outputs x, [input Singles x])
+describe target (RowSum policy seed outputs x) =
+  (planRowReduce "row_sum" target policy f32Precision ReduceSum seed outputs x, [input Singles x])
+describe target (WeightedRows seed xs groups) =
+  let [<n] = shape xs
+      m = length groups
+      entries = concat groups
+      inputs = [column "offsets" RoleOffsets 1 Index64 (Array.fromList (offsets 0 groups)),
+                column "indices" RoleIndices 2 Index64 (Array.fromList (map (finToNat . fst) entries)),
+                column "weights" RoleRhsWeight 3 (Elements Singles) (Array.fromList (map snd entries)),
+                column "samples" RoleReduceInput 4 (Elements Singles) xs]
+      bs = map fst inputs ++ [describeOutputBinding "out" 0 m 1 F32]
+      op = OpWeightedRows m (length entries) n seed
+  in (MkExecutionPlanDesc "weighted_rows" op target StrictOrder f32Precision bs (computeAliasGroups bs),
+      map snd inputs)
 describe target (ScaleBy factor x) =
   (planScale "scale" target factor x, [input Singles x])
 
@@ -94,7 +130,12 @@ compiled (Right x) = Right x
 -- ViewFits already proves the relationship between indices and storage.
 checkView : DType -> TensorBindingDesc -> Either Refusal ()
 checkView storage b =
-  if b.dtype /= (if b.role == RoleOutput then F32 else storage) || b.packing /= KeepStrided
+  let expected = case b.role of
+        RoleOutput => F32
+        RoleIndices => I64
+        RoleOffsets => I64
+        _ => storage
+  in if b.dtype /= expected || b.packing /= KeepStrided
     then refuse UnsupportedArithContract b.slotName "Supply unpacked storage matching the declared element type."
     else if any (> 9223372036854775807) [b.rows, b.cols, b.offset, b.rowStride, b.colStride, b.backingBytes]
       then refuse InvalidBounds b.slotName "Use dimensions and byte addresses representable by i64."
@@ -125,7 +166,8 @@ lower mode p bits outputs = do
     (OpRowReduce ReduceSum m _ _ _, x :: _) =>
       Right (rowGraph p.planName (rows m) x (Sum (flags p.arithPolicy) bits outputs))
     (OpScale m _ _, [x, _]) => Right (rowGraph p.planName (rows m) x (Scale bits))
-    _ => refuse UnsupportedShape p.planName "Use a projection, row sum or scale."
+    (OpWeightedRows m _ _ _, _) => Right (weightedGraph p.planName (rows m) bits)
+    _ => refuse UnsupportedShape p.planName "Use a projection, row sum, weighted rows or scale."
   compiled (verifyKernel fg)
 
 record Product where
@@ -195,12 +237,13 @@ payload scratch value = do
   setDouble scratch 0 value
   getBits64 scratch 0
 
-putValue : Buffer -> Buffer -> Storage a -> Int -> a -> IO ()
-putValue scratch buf Singles i x = do
+putValue : Buffer -> Buffer -> Encoding a -> Int -> a -> IO ()
+putValue _ buf Index64 i x = setBits64 buf (i * 8) (cast x)
+putValue scratch buf (Elements Singles) i x = do
   bits <- payload scratch x
   setBits32 buf (i * 4) (UOp.Schedule.Spec.f64BitsToF32Bits bits)
-putValue _ buf HalfBits i x = setBits16 buf (i * 2) x
-putValue _ buf BrainBits i x = setBits16 buf (i * 2) x
+putValue _ buf (Elements HalfBits) i x = setBits16 buf (i * 2) x
+putValue _ buf (Elements BrainBits) i x = setBits16 buf (i * 2) x
 
 -- Read each backing directly. Building a boxed list of samples doubles
 -- the lifetime of the source and erases the bound we already know.
@@ -216,7 +259,7 @@ packValues xs put i (S left) fits = do
 writeInput : Buffer -> String -> Input -> IO (Either Refusal ())
 writeInput scratch dir (Backing bid fmt xs) = do
   let [<n] = shape xs
-      bytes : Int = cast (n * dtypeBytes (precision fmt).storageDType)
+      bytes : Int = cast (n * dtypeBytes (elementType fmt))
   Just buf <- newBuffer (max 1 bytes)
     | Nothing => pure (refuse InvalidBounds "input allocation" "Reduce the backing size.")
   packValues xs (putValue scratch buf fmt) 0 n Refl
@@ -239,6 +282,7 @@ compileArray dir target mode call = do
         OpProject m _ _ seed => (m, seed, RawRows)
         OpRowReduce _ m _ seed outs => (m, seed, outs)
         OpScale m _ factor => (m, factor, RawRows)
+        OpWeightedRows m _ _ seed => (m, seed, RawRows)
       args : List Nat = case mode of
         StaticRows => []
         RuntimeRows => [rows]

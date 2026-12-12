@@ -73,24 +73,11 @@ evalPtxLaunchGrid launch args = do
         ("invalid PTX sm_86 launch: " ++ show grid)
       Right grid
 
-gridDimOf : PtxKernelHeader -> PtxDim -> GridAxisRule
-gridDimOf h DimX = h.gridX
-gridDimOf h DimY = h.gridY
-gridDimOf h DimZ = h.gridZ
-
-blockDimOf : PtxKernelHeader -> PtxDim -> Nat
-blockDimOf h DimX = h.blockX
-blockDimOf h DimY = h.blockY
-blockDimOf h DimZ = h.blockZ
-
 validatePtxKernelHeader : GpuKernelSpec -> IndexedGraph -> Either String PtxKernelHeader
 validatePtxKernelHeader spec ig = do
   ensure (spec.profile == HwPtxSm86) ("PTX kernel '" ++ spec.name ++ "' scheduled for " ++ show spec.profile)
   ensure (isValidPtxIdent spec.name) ("invalid PTX kernel identifier: '" ++ spec.name ++ "'")
   let (gx, gy, gz) = launchGridRules spec.launch
-  ensure (validAxis gx sm86Limits.maxGridX && validAxis gy sm86Limits.maxGridYZ
-          && validAxis gz sm86Limits.maxGridYZ)
-    ("invalid PTX sm_86 grid dimensions for kernel '" ++ spec.name ++ "': " ++ show spec.launch)
   ensure (validBlock spec.blockX spec.blockY spec.blockZ)
     ("invalid PTX sm_86 block dimensions ("
      ++ show spec.blockX ++ ", " ++ show spec.blockY ++ ", " ++ show spec.blockZ
@@ -109,15 +96,6 @@ validatePtxKernelHeader spec ig = do
   Right (MkPtxKernelHeader spec.name gx gy gz
                            spec.blockX spec.blockY spec.blockZ parsedParams impOut)
   where
-    -- Only the general per-element path binds dynamic grids to global axes.
-    validAxis : GridAxisRule -> Nat -> Bool
-    validAxis (AxisConst n) lim = n >= 1 && n <= lim
-    validAxis AxisUnresolved _ = False
-    validAxis (AxisParamDiv _ d) _ = d > 0 && case spec.launch of
-      MapElement1D {} => True
-      MapElement2D {} => True
-      _ => False
-
     checkParams : Nat -> SS.SortedSet String -> List GpuKernelParam -> List (Ty, OwnershipMode) ->
                   List UOpId -> Either String (List PtxKernelParam, SS.SortedSet String)
     checkParams _ seen [] [] [] = Right ([], seen)
@@ -176,10 +154,6 @@ planGeneralPtxLaunch : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph -> Eithe
 planGeneralPtxLaunch hdr spec ig = do
   let fg    = spec.body
   allocs <- traverse sharedAlloc spec.buffers
-  let usedSmem = spec.sharedMemBytes
-  ensure (usedSmem <= sm86Limits.maxStaticSharedBytes)
-    ("kernel '" ++ hdr.kernelName ++ "' static shared memory (" ++ show usedSmem
-     ++ " B) exceeds sm_86 48 KiB (" ++ show sm86Limits.maxStaticSharedBytes ++ " B) limit")
   owners <- collectRangeOwners fg.nodes SM.empty
   (seqMap, parRanges) <- classifyRanges owners fg.nodes SM.empty []
   let maxParDepth : Nat = foldl (\mx, (_, _, d) => max mx (S d)) 0 parRanges
@@ -198,8 +172,7 @@ planGeneralPtxLaunch hdr spec ig = do
       dir      = if needsReq then DirReqNtid else DirMaxNtid
       remMode  = if isNil parRanges then RemNone else RemExtentBounds
       vecAlign = maxParamAlignBytes hdr.params
-  validatePtxLaunchPlan
-    (MkPtxLaunchPlan hdr dir allocs usedSmem 0 vecAlign remMode 0 fullRangeMap)
+  Right (MkPtxLaunchPlan hdr dir allocs spec.sharedMemBytes 0 vecAlign remMode 0 fullRangeMap)
   where
     sharedAlloc : SharedBuffer -> Either String PtxSharedAlloc
     sharedAlloc b = do
@@ -291,12 +264,9 @@ planGeneralPtxLaunch hdr spec ig = do
       case ax of
         AxisGlobal => do
           case gridDimOf hdr dim of
-            AxisParamDiv slot divisor => do
+            AxisParamDiv slot _ => do
               [ext] <- pure n.src | _ => Left "dynamic PTX range requires one extent"
-              Just p <- pure (listNth slot hdr.params) | _ => Left "missing PTX extent parameter"
-              PParamScalar (PSInt _ _) <- pure p.ty | _ => Left "non-integer PTX extent parameter"
-              ensure (divisor == blockDimOf hdr dim &&
-                      resolveGridExtent ig spec.body.root (S (length spec.body.nodes)) ext == ExtentParam slot)
+              ensure (resolveGridExtent ig spec.body.root (S (length spec.body.nodes)) ext == ExtentParam slot)
                 ("PTX launch rule disagrees with global range v" ++ show n.nodeId)
             _ => Right ()
           bindParallelRanges active rest (SM.insert n.nodeId (BindGlobal dim) mp)
@@ -861,6 +831,8 @@ emitGeneralPtxKernel hdr spec ig = do
 
 finalizePtxKernel : GpuKernelSpec -> PtxLaunchPlan -> PtxState -> Either String (String, PtxBindingPlan)
 finalizePtxKernel spec plan st = do
+  -- All paths pass the same plan and emitted-resource checks before
+  -- serializing either the kernel or its host-visible launch contract.
   kBody <- wrapPtxLaunchPlan plan st
   let bp = buildPtxBindingPlan plan spec.params (derivePtxArithContract spec.body)
   Right ("// " ++ formatLaunchDescriptor spec.launch ++ "\n" ++ formatPtxBindingPlan bp ++ kBody, bp)

@@ -405,12 +405,13 @@ emitShloInst ind (ShloGather res opnd opndTy idx idxTy outTy d) b =
                     ++ "} : (" ++ formatShloTy opndTy ++ ", " ++ formatShloTy idxTy ++ ") -> " ++ formatShloTy outTy) b
 emitShloInst ind (ShloReduce res kind src srcTy initVal initTy dims outTy) b =
   let scalarTy = formatShloTy initTy
-      b1 = emitMlirLine ind (res ++ " = stablehlo.reduce(" ++ src ++ " init: " ++ initVal ++ ") across dimensions = "
-                             ++ formatNatList dims ++ " : (" ++ formatShloTy srcTy ++ ", " ++ scalarTy ++ ") -> " ++ formatShloTy outTy) b
-      b2 = emitMlirLine ind (" reducer(%lhs: " ++ scalarTy ++ ", %rhs: " ++ scalarTy ++ ") {") b1
-      b3 = emitMlirLine (S ind) ("%acc = " ++ shloReduceOpName kind ++ " %lhs, %rhs : " ++ scalarTy) b2
-      b4 = emitMlirLine (S ind) ("stablehlo.return %acc : " ++ scalarTy) b3
-  in emitMlirLine ind "}" b4
+  in emitMlirLines ind
+       [ res ++ " = \"stablehlo.reduce\"(" ++ src ++ ", " ++ initVal ++ ") ({"
+       , "  ^bb0(%lhs: " ++ scalarTy ++ ", %rhs: " ++ scalarTy ++ "):"
+       , "    %acc = " ++ shloReduceOpName kind ++ " %lhs, %rhs : " ++ scalarTy
+       , "    stablehlo.return %acc : " ++ scalarTy
+       , "}) {dimensions = " ++ formatI64Array dims ++ "} : (" ++ formatShloTy srcTy
+         ++ ", " ++ scalarTy ++ ") -> " ++ formatShloTy outTy ] b
 emitShloInst ind (ShloCall res callee args retTys) b =
   let argNames = joinWith ", " (map Builtin.fst args)
       argTys   = joinWith ", " (map (\(_, t) => formatShloTy t) args)
@@ -1093,7 +1094,7 @@ lowerBinaryMap fg nm r = do
 -- Gather directly from the backing prefix. Zero strides broadcast, and a
 -- transpose switches the affine coefficients without a host-side copy.
 -- A zero-sized view has no legal one-element slice, even at index zero.
-affineRead : ArrayKernel -> Nat -> Nat -> (ShloTensorTy, ShloTensorTy, List ShloInst)
+affineRead : AffineRead -> Nat -> Nat -> (ShloTensorTy, ShloTensorTy, List ShloInst)
 affineRead k rows cols =
   let empty = rows == 0 || cols == 0
       span = if empty then 0 else S (k.offset + minus rows 1 * k.rowStride + minus cols 1 * k.colStride)
@@ -1141,10 +1142,16 @@ sumResults value ty (SumAndScaled raw factor scaled) =
 
 lowerAffine : FnGraph -> ArrayKernel -> Either TpuEmitErr KernelCore
 lowerAffine fg k = do
-  (BoundNat rows, BoundNat cols) <- pure (k.rows, k.cols)
+  source <- case k.action of
+    ScaleMap x _ _ => Right x
+    SumRows (ReadRows x) _ _ _ => Right x
+    SumRows (SegmentedRows {}) _ _ _ =>
+      refuse fg.fnName RuleIndexedOperand "row offsets and gathered sample indices require a segmented fold"
+        "use an ordered CPU, Metal or PTX row kernel for ragged segments"
+  (BoundNat rows, BoundNat cols) <- pure (k.rows, source.cols)
     | _ => refuse fg.fnName RuleNonStaticShape "parametric affine view in a static StableHLO function"
              "specialize the runtime dimensions before requesting StableHLO"
-  let (src, view, read) = affineRead k rows cols
+  let (src, view, read) = affineRead source rows cols
       ps = [{ physicalShape := src.shape } (inputBinding 0 view)]
       out = MkShloTensorTy [rows] TpuF32
   if any (> 9223372036854775807) (rows * cols :: src.shape ++ view.shape)
@@ -1152,9 +1159,9 @@ lowerAffine fg k = do
            "supply representable dimensions and storage"
     else pure ()
   core <- case k.action of
-    ScaleMap factor _ =>
+    ScaleMap _ factor _ =>
       Right (MkKernelCore ps (oneOutput "%scaled" view) (read ++ scaleValue "%view" view factor) ArithFpExactOrder)
-    SumRows seed policy outputs =>
+    SumRows _ seed policy outputs =>
       let arith = tpuFpArithmetic policy
           init = f32Splat "%seed" out seed
           scalar = MkShloTensorTy [] TpuF32

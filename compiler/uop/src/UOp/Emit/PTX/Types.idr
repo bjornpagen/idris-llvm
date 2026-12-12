@@ -647,6 +647,18 @@ record PtxKernelHeader where
   params      : List PtxKernelParam
   implicitOut : Maybe PtxImplicitOut
 
+export
+gridDimOf : PtxKernelHeader -> PtxDim -> GridAxisRule
+gridDimOf h DimX = h.gridX
+gridDimOf h DimY = h.gridY
+gridDimOf h DimZ = h.gridZ
+
+export
+blockDimOf : PtxKernelHeader -> PtxDim -> Nat
+blockDimOf h DimX = h.blockX
+blockDimOf h DimY = h.blockY
+blockDimOf h DimZ = h.blockZ
+
 ||| Single checked launch plan from which `.reqntid`/`.maxntid`, shared memory
 ||| declarations, remainder masking, vector alignment, and `PtxBindingPlan` all derive.
 public export
@@ -1231,9 +1243,9 @@ public export
 validatePtxLaunchPlan : PtxLaunchPlan -> Either String PtxLaunchPlan
 validatePtxLaunchPlan plan = do
   let hdr = plan.header
-  checkGridAxis "x" hdr.gridX sm86Limits.maxGridX
-  checkGridAxis "y" hdr.gridY sm86Limits.maxGridYZ
-  checkGridAxis "z" hdr.gridZ sm86Limits.maxGridYZ
+  checkGridAxis DimX hdr.gridX sm86Limits.maxGridX
+  checkGridAxis DimY hdr.gridY sm86Limits.maxGridYZ
+  checkGridAxis DimZ hdr.gridZ sm86Limits.maxGridYZ
   let blockThreads = hdr.blockX * hdr.blockY * hdr.blockZ
       warpsPerBlk  = natCeilDiv blockThreads sm86Limits.warpSize
   req (hdr.blockX >= 1 && hdr.blockX <= sm86Limits.maxBlockXY
@@ -1273,19 +1285,25 @@ validatePtxLaunchPlan plan = do
     req True  _   = Right ()
     req False msg = Left msg
 
-    checkGridAxis : String -> GridAxisRule -> Nat -> Either String ()
+    -- A whole warp covers one row, whereas a scalar launch covers one
+    -- element per lane. Validate the divisor against the chosen mask.
+    checkGridAxis : PtxDim -> GridAxisRule -> Nat -> Either String ()
     checkGridAxis ax (AxisConst n) maxD =
       req (n >= 1 && n <= maxD)
-          ("PTX sm_86 static grid." ++ ax ++ " out of bounds: " ++ show n)
+          ("PTX sm_86 static grid" ++ dimSuffix ax ++ " out of bounds: " ++ show n)
     checkGridAxis ax (AxisParamDiv sl d) _ = do
-      req (d >= 1 && plan.directive == DirReqNtid && plan.remainderMode == RemExtentBounds)
-          ("PTX sm_86 parametric grid." ++ ax ++ " requires fixed block and extent masking")
+      let matches = case plan.remainderMode of
+            RemExtentBounds => d == blockDimOf plan.header ax
+            RemWarpLockstepMask => ax == DimX && d * sm86Limits.warpSize == plan.header.blockX
+            _ => False
+      req (d >= 1 && plan.directive == DirReqNtid && matches)
+          ("PTX sm_86 parametric grid" ++ dimSuffix ax ++ " divisor does not match fixed block and mask")
       case listNth sl plan.header.params of
         Just p => case p.ty of
           PParamScalar (PSInt _ _) => Right ()
-          _ => Left ("PTX grid." ++ ax ++ " param slot " ++ show sl ++ " is not an integer scalar")
-        Nothing => Left ("PTX grid." ++ ax ++ " param slot " ++ show sl ++ " out of bounds")
-    checkGridAxis ax AxisUnresolved _ = Left ("unresolved PTX sm_86 grid." ++ ax)
+          _ => Left ("PTX grid" ++ dimSuffix ax ++ " param slot " ++ show sl ++ " is not an integer scalar")
+        Nothing => Left ("PTX grid" ++ dimSuffix ax ++ " param slot " ++ show sl ++ " out of bounds")
+    checkGridAxis ax AxisUnresolved _ = Left ("unresolved PTX sm_86 grid" ++ dimSuffix ax)
 
     checkRemainder : Nat -> Either String ()
     checkRemainder bt =
@@ -1296,6 +1314,7 @@ validatePtxLaunchPlan plan = do
         RemExtentBounds => Right ()
         RemWarpLockstepMask =>
           req (plan.directive == DirReqNtid
+               && plan.header.gridY == AxisConst 1 && plan.header.gridZ == AxisConst 1
                && plan.header.blockY == 1 && plan.header.blockZ == 1
                && natMod bt sm86Limits.warpSize == 0)
               ("PTX RemWarpLockstepMask requires 1D warp-aligned .reqntid block, got " ++ show bt)

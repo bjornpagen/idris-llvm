@@ -297,6 +297,8 @@ data BindingRole
   | RoleRhsWeight
   | RoleReduceInput
   | RoleMapInput
+  | RoleOffsets
+  | RoleIndices
   | RoleOutput
 
 public export
@@ -305,6 +307,8 @@ Eq BindingRole where
   RoleRhsWeight   == RoleRhsWeight   = True
   RoleReduceInput == RoleReduceInput = True
   RoleMapInput    == RoleMapInput    = True
+  RoleOffsets     == RoleOffsets     = True
+  RoleIndices     == RoleIndices     = True
   RoleOutput      == RoleOutput      = True
   _               == _               = False
 
@@ -314,6 +318,8 @@ bindingRoleTag RoleLhsInput    = "lhs_input"
 bindingRoleTag RoleRhsWeight   = "rhs_weight"
 bindingRoleTag RoleReduceInput = "reduce_input"
 bindingRoleTag RoleMapInput    = "map_input"
+bindingRoleTag RoleOffsets     = "offsets"
+bindingRoleTag RoleIndices     = "indices"
 bindingRoleTag RoleOutput      = "output"
 
 public export
@@ -330,12 +336,14 @@ data OpKind
   = OpProject Nat Nat Nat Double
   | OpRowReduce RowReduceKind Nat Nat Double (RowResult Double)
   | OpScale Nat Nat Double
+  | OpWeightedRows Nat Nat Nat Double
 
 public export
 opKindTag : OpKind -> String
 opKindTag (OpProject _ _ _ _)       = "project"
 opKindTag (OpRowReduce kind _ _ _ _) = "row_reduce_" ++ rowReduceTag kind
 opKindTag (OpScale _ _ _)           = "scale"
+opKindTag (OpWeightedRows _ _ _ _)  = "weighted_rows"
 
 ||| Concrete binding descriptor for one tensor operand or result.
 public export
@@ -617,6 +625,8 @@ opDimsTsv (OpRowReduce _ m k seed outputs) = [show m, show k, "1", formatDoubleT
     ScaledRows f => ["scaled", formatDoubleToken f]
     BothRows f => ["both", formatDoubleToken f]
 opDimsTsv (OpScale m n factor)      = [show m, "1", show n, formatDoubleToken factor]
+opDimsTsv (OpWeightedRows m entries samples seed) =
+  [show m, show entries, show samples, formatDoubleToken seed]
 
 ||| Render a single execution plan as tab-separated records (`PLAN`, `BINDING`, `ALIAS`).
 public export
@@ -675,6 +685,9 @@ renderAliasJson g =
   ",\"bindings\":[" ++ fastConcat (intersperse "," (map jsonStr g.bindingNames)) ++ "]}"
 
 renderOpJson : OpKind -> String
+renderOpJson (OpWeightedRows m entries samples seed) =
+  "{\"kind\":\"weighted_rows\",\"m\":" ++ show m ++ ",\"entries\":" ++ show entries ++
+  ",\"samples\":" ++ show samples ++ ",\"seed\":" ++ formatDoubleJson seed ++ "}"
 renderOpJson (OpScale m n factor) =
   "{\"kind\":\"scale\",\"m\":" ++ show m ++ ",\"n\":" ++ show n ++
   ",\"factor\":" ++ formatDoubleJson factor ++ "}"

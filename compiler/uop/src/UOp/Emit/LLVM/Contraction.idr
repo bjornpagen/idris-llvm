@@ -85,7 +85,7 @@ tiles tag hi width body =
 
 -- The latch advances K by one. Each output has its own phi and observes
 -- its seed directly when the header has no work.
-reduce : String -> AffineBound -> String -> String -> List String -> List String -> List String
+reduce : String -> String -> String -> String -> List String -> List String -> List String
 reduce tag hi ty seed sums terms =
   let v = "%" ++ tag
       phi = \s => "  " ++ s ++ " = phi " ++ ty ++ " [ " ++ seed ++ ", " ++ v ++ ".start ], [ "
@@ -97,7 +97,7 @@ reduce tag hi ty seed sums terms =
   , tag ++ ".head:"
   , "  " ++ v ++ " = phi i64 [ 0, " ++ v ++ ".start ], [ " ++ v ++ ".next, " ++ v ++ ".body ]"
   ] ++ map phi sums ++
-  [ "  " ++ v ++ ".more = icmp slt i64 " ++ v ++ ", " ++ bound hi
+  [ "  " ++ v ++ ".more = icmp slt i64 " ++ v ++ ", " ++ hi
   , "  br i1 " ++ v ++ ".more, label " ++ v ++ ".body, label " ++ v ++ ".done"
   , tag ++ ".body:"
   ] ++ terms ++ map add sums ++
@@ -107,11 +107,15 @@ reduce tag hi ty seed sums terms =
 
 -- Offset and all strides count elements. A subview need not preserve
 -- vector alignment, so use only byte alignment at the raw buffer boundary.
+atIndex : String -> String -> Nat -> String -> String
+atIndex elemTy name slot index =
+  "  " ++ name ++ ".ptr = getelementptr " ++ elemTy ++ ", ptr " ++ arg slot ++ ", i64 " ++ index
+
 address : String -> String -> Nat -> String -> String -> String -> List String
 address elemTy name slot row pitch col =
   [ "  " ++ name ++ ".base = mul i64 " ++ row ++ ", " ++ pitch
   , "  " ++ name ++ ".ix = add i64 " ++ name ++ ".base, " ++ col
-  , "  " ++ name ++ ".ptr = getelementptr " ++ elemTy ++ ", ptr " ++ arg slot ++ ", i64 " ++ name ++ ".ix" ]
+  , atIndex elemTy name slot (name ++ ".ix") ]
 
 load : String -> String -> String
 load name ty = "  " ++ name ++ " = load " ++ ty ++ ", ptr " ++ name ++ ".ptr, align 1"
@@ -182,7 +186,7 @@ block op i height tag j lanes =
         readOperand op.input 1 a op.desc.lhs.bufSlot r (bound op.lhsPitch) k ++ splat ++
         ["  " ++ r ++ ".acc.term = fmul " ++ ty ++ " " ++ x ++ ", " ++ b]
       write = \r => writeResult op.result lanes op.partition r j
-  in origins ++ reduce (tag ++ ".k") op.inner ty seed (map (++ ".acc") rows)
+  in origins ++ reduce (tag ++ ".k") (bound op.inner) ty seed (map (++ ".acc") rows)
        (rhs ++ concatMap term rows) ++ concatMap write rows
 
 dot : CpuDot hw -> List String
@@ -209,21 +213,41 @@ sumOutput result =
     ScaledOnly bits dst => scale bits dst
     SumAndScaled raw bits dst => save raw ++ scale bits dst
 
+rowOrigin : AffineRead -> List String
+rowOrigin view =
+  [ "  %origin = mul i64 %row, " ++ show view.rowStride
+  , "  %offset = add i64 %origin, " ++ show view.offset ]
+
+readColumn : AffineRead -> String -> List String
+readColumn view name =
+  readOperand ReadF32 1 name view.inputSlot "%col" (show view.colStride) "%offset"
+
+-- Offsets delimit a contiguous slice of entries, including repeats and
+-- empty slices. Only the sample load follows the indirect index.
+rowFold : RowSource -> List String
+rowFold (ReadRows view) =
+  rowOrigin view ++ reduce "col" (bound view.cols) "float" "%seed" ["%sum"] (readColumn view "%sum.term")
+rowFold (SegmentedRows offsets indices weights samples) =
+  let fetch = \ty, name, slot, ix => [atIndex ty name slot ix, load name ty]
+      term = ["  %position = add i64 %lo, %col"] ++
+             fetch "i64" "%index" indices "%position" ++
+             fetch "float" "%weight" weights "%position" ++
+             fetch "float" "%sample" samples "%index" ++
+             ["  %sum.term = fmul float %sample, %weight"]
+  in fetch "i64" "%lo" offsets "%row" ++
+     ["  %end = add i64 %row, 1"] ++ fetch "i64" "%hi" offsets "%end" ++
+     ["  %count = sub i64 %hi, %lo"] ++ reduce "col" "%count" "float" "%seed" ["%sum"] term
+
 arrayBody : ArrayKernel -> List String
 arrayBody op =
-  let readAt = \name =>
-        [ "  %offset = add i64 %row.base, " ++ show op.offset ] ++
-        readOperand ReadF32 1 name op.inputSlot "%col" (show op.colStride) "%offset"
-      rows = \body => tiles "row" op.rows 1 $ \_, _, _ =>
-               ["  %row.base = mul i64 %row, " ++ show op.rowStride] ++ body
+  let rows = \body => tiles "row" op.rows 1 $ \_, _, _ => body
   in case op.action of
-    ScaleMap bits dst =>
-      literal "%factor" bits :: rows (tiles "col" op.cols 1 $ \_, _, _ =>
-        readAt "%item" ++ ["  %scaled = fmul float %item, %factor"] ++
-        address "float" "%out" dst "%row" (bound op.cols) "%col" ++ [store "%out" "float" "%scaled"])
-    SumRows seed _ result =>
-      literal "%seed" seed :: rows (reduce "col" op.cols "float" "%seed" ["%sum"] (readAt "%sum.term") ++
-        sumOutput result)
+    ScaleMap view bits dst =>
+      literal "%factor" bits :: rows (rowOrigin view ++ tiles "col" view.cols 1 (\_, _, _ =>
+        readColumn view "%item" ++ ["  %scaled = fmul float %item, %factor"] ++
+        address "float" "%out" dst "%row" (bound view.cols) "%col" ++ [store "%out" "float" "%scaled"]))
+    SumRows source seed _ result =>
+      literal "%seed" seed :: rows (rowFold source ++ sumOutput result)
 
 ||| The bridge verifies the graph and provides nonnegative dimensions,
 ||| in-range views, a fresh output, and a validated LLVM symbol.
