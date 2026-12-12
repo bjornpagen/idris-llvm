@@ -1,0 +1,8 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package gemma-lower
+version = 0.1.0
+depends = base, contrib, idris-llvm-uop, idris-array, idris-linear
+modules = EvalF32, LowerUirm
+main = LowerUirm
+executable = gemma-lower
