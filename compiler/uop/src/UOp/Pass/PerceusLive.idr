@@ -212,11 +212,6 @@ record OperandRoles where
   constructor MkOperandRoles
   consumed, borrowed : List UOpId
 
-paramModeAt : Nat -> List (Ty, OwnershipMode) -> OwnershipMode
-paramModeAt _ [] = Owned
-paramModeAt Z ((_, m) :: _) = m
-paramModeAt (S k) (_ :: ps) = paramModeAt k ps
-
 collectFloatingPureDepsST : FnIndexST s -> STBitSet s -> STBitSet s -> STVec s UOpId ->
                             STVec s UOpId -> UOpId -> STVec s UOpId -> ST s ()
 collectFloatingPureDepsST idx scheduled vis dirty stk rootVal borVec = do
@@ -245,33 +240,28 @@ classifyNodeOperandsST : StrMap (List (Ty, OwnershipMode)) -> FnIndexST s -> STB
                          STVec s UOpId -> STVec s UOpId -> UOpNode -> ST s OperandRoles
 classifyNodeOperandsST fnParamsMap idx scheduled vis dirty stk consVec borVec nd = do
   clearSTVec consVec; clearSTVec borVec
-  case nd.op of
-    OpCon       => addAll False nd.src
-    OpMemoDelay => addAll False nd.src
-    OpReuse     => case nd.src of (_ :: fs) => addAll False fs; [] => pure ()
-    OpReset     => addFirst False nd.src
-    OpDrop      => addFirst False nd.src
-    OpReturn    => addFirst False nd.src
-    OpMemoForce => addFirst (case nd.arg of ArgMemoForce MemoConsume _ => False; _ => True) nd.src
-    OpHole      => case nd.arg of
-      ArgHole HoleFill => case nd.src of (_ :: val :: _) => addRole False val; _ => pure ()
-      _                => addAll True nd.src
-    OpExchange  => case nd.src of
+  case nd.instr of
+    InstCon _ _ _       => addAll False nd.src
+    InstMemoDelay _ _   => addAll False nd.src
+    InstReuse _ _ _     => case nd.src of (_ :: fs) => addAll False fs; [] => pure ()
+    InstReset           => addFirst False nd.src
+    InstDrop _          => addFirst False nd.src
+    InstReturn          => addFirst False nd.src
+    InstMemoForce m _   => addFirst (m /= MemoConsume) nd.src
+    InstHole HoleFill   => case nd.src of (_ :: val :: _) => addRole False val; _ => pure ()
+    InstExchange _ _    => case nd.src of
       [a, b, c] => addRole True a >> addRole True b >> addRole False c
       [a, b]    => addRole True a >> addRole True b
       _         => addAll True nd.src
-    OpCall      => case nd.arg of ArgCall _ nm => addByModes (smLookup nm fnParamsMap) 0 nd.src; _ => addAll False nd.src
-    OpTailCall  => case nd.arg of ArgCall _ nm => addByModes (smLookup nm fnParamsMap) 0 nd.src; _ => addAll False nd.src
-    OpExtCall   => case nd.arg of
-      ArgExtSym sid nm => addByModes (map (\bs => extCallParamSpecs bs (length nd.src)) (resolveBuiltinSym sid nm)) 0 nd.src
-      _ => addAll False nd.src
-    OpJump      => case nd.arg of
-      ArgJump targetR => do
-        mTrn <- lookupST idx.rgnTbl targetR
-        case mTrn of Nothing => addByModes (Just []) 0 nd.src; Just trn => addByJumpParams trn.params nd.src
-      _ => pure ()
-    OpLoop      => pure ()
-    _           => addAll True nd.src
+    InstCall _ nm     => addByModes (fromMaybe [] (smLookup nm fnParamsMap)) nd.src
+    InstTailCall _ nm => addByModes (fromMaybe [] (smLookup nm fnParamsMap)) nd.src
+    InstExtCall sid nm =>
+      addByModes (maybe [] (\bs => extCallParamSpecs bs (length nd.src)) (resolveBuiltinSym sid nm)) nd.src
+    InstJump targetR => do
+      mTrn <- lookupST idx.rgnTbl targetR
+      addByJumpParams (maybe [] (.params) mTrn) nd.src
+    InstLoop _       => pure ()
+    _                => addAll True nd.src
   cs <- toListSTVec consVec; bs <- toListSTVec borVec
   pure (MkOperandRoles cs bs)
   where
@@ -289,15 +279,14 @@ classifyNodeOperandsST fnParamsMap idx scheduled vis dirty stk consVec borVec nd
     addFirst _ [] = pure ()
     addFirst b (u :: _) = addRole b u
 
-    addByModes : Maybe (List (Ty, OwnershipMode)) -> Nat -> List UOpId -> ST s ()
-    addByModes _ _ [] = pure ()
-    addByModes mps slot (u :: us) = do
-      addRole (case mps of Just ps => paramModeAt slot ps == Borrow; Nothing => False) u
-      addByModes mps (S slot) us
+    addByModes : List (Ty, OwnershipMode) -> List UOpId -> ST s ()
+    addByModes _ [] = pure ()
+    addByModes [] us = addAll False us
+    addByModes ((_, m) :: ps) (u :: us) = addRole (m == Borrow) u >> addByModes ps us
 
     addByJumpParams : List UOpId -> List UOpId -> ST s ()
     addByJumpParams _ [] = pure ()
-    addByJumpParams [] (u :: us) = addRole False u >> addByJumpParams [] us
+    addByJumpParams [] us = addAll False us
     addByJumpParams (p :: ps) (u :: us) = do
       mPn <- lookupST idx.nodeTbl p
       let isBor = case mPn of Just pn => (case pn.arg of ArgParamSlot _ Borrow => True; _ => False); Nothing => False
