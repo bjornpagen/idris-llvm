@@ -13,6 +13,7 @@ import UOp.Emit.GpuCommon
 import UOp.Emit.Metal.Expr
 import UOp.Emit.Metal.Types
 import UOp.Op
+import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 
@@ -388,10 +389,11 @@ emitOnlineNormKernel spec ig nm st0 = do
 -- 4. Unified Warp / Online Reduction Dispatcher
 
 ||| Boundary parser for `MapWarpPerRow`: enforces SIMD intrinsic support once
-||| at entry so an uncombined lane-0 partial result is unrepresentable.
+||| at entry via `tySupportsWarpSimdCombine BackendMetal` so an uncombined
+||| lane-0 partial result is unrepresentable.
 parseWarpSimdFn : AcOp -> Ty -> Either String String
 parseWarpSimdFn ac ty =
-  if (mslTyInfo ty).supportsSimdIntrinsic
+  if tySupportsWarpSimdCombine BackendMetal ty
     then Right (mslSimdFn ac)
     else Left ("Metal MapWarpPerRow requires SIMD intrinsic support for " ++ show ty)
 
@@ -404,9 +406,9 @@ data GlobalCombinePlan
   = GlobalSimd String
   | GlobalSmem Nat
 
-globalCombinePlanFor : AcOp -> MslTyInfo -> Nat -> GlobalCombinePlan
-globalCombinePlanFor ac info blockX =
-  if info.supportsSimdIntrinsic
+globalCombinePlanFor : AcOp -> Ty -> Nat -> GlobalCombinePlan
+globalCombinePlanFor ac ty blockX =
+  if tySupportsWarpSimdCombine BackendMetal ty
     then GlobalSimd (mslSimdFn ac)
     else GlobalSmem (max 1 blockX)
 
@@ -438,7 +440,7 @@ tryEmitWarpReduceKernel spec ig emitStmtFn emitReduceStepFn st0 =
           Nothing => Nothing
           Just wm =>
             let fg = spec.body; ac = case wm.redNd.arg of ArgReduce a _ => a; _ => AcAdd
-                info = mslTyInfo wm.redNd.ty; tnm = info.name; ident = mslIdentity ac wm.redNd.ty
+                tnm = (mslTyInfo wm.redNd.ty).name; ident = mslIdentity ac wm.redNd.ty
                 ivId = fromMaybe 0 (head' wm.bodyR.params); iv = "v" ++ show ivId; rv = "v" ++ show wm.redNd.nodeId
                 st1 = bindRootParams spec ig (emitHoistedLocalAllocs fg ig (emitSignature spec ig True st0))
                 preS = take wm.redPos wm.workR.stmts; postS = drop (S wm.redPos) wm.workR.stmts
@@ -462,7 +464,7 @@ tryEmitWarpReduceKernel spec ig emitStmtFn emitReduceStepFn st0 =
                        st3 = emitLine 1 (tnm ++ " _acc = " ++ ident ++ "; for (long " ++ iv ++ " = long(gid); " ++ iv ++ " < " ++ extS ++ "; " ++ iv ++ " += long(grid_size)) {") (bindVar ivId iv st2)
                    st4 <- emitReduceStepFn wm.bodyR.rgnId 2 "_acc" ac st3
                    let st5 = emitLine 1 "}" st4
-                       st6 = emitGlobalCombine ac tnm ident rv (globalCombinePlanFor ac info spec.blockX) st5
+                       st6 = emitGlobalCombine ac tnm ident rv (globalCombinePlanFor ac wm.redNd.ty spec.blockX) st5
                        st7 = emitLine 1 ("if (lid == 0u) { if (tgid == 0u) { " ++ rv ++ " = " ++ mslCombine ac initS rv ++ "; }") (bindVar wm.redNd.nodeId rv st6)
                    st8 <- emitStmtsSpanM fg ig fg.root postS 2 emitStmtFn st7
                    let st9 = case findNodeM ig wm.workR.term of

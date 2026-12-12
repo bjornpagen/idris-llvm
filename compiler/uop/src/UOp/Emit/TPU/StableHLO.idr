@@ -748,6 +748,19 @@ lowerDenseDot fg nm = do
            "contraction form (GateUp or row-offset shard) is outside single contiguous dot_general"
            "lower multi-op or sliced contractions via buildTpuSubgraphArtifact"
     else pure ()
+  case vc.inputRounding of
+    InputExact  => pure ()
+    InputViaF16 =>
+      refuse fg.fnName RuleUnsupportedDType
+        "explicit InputViaF16 operand rounding cannot be silently dropped by exact-input stablehlo.dot_general"
+        "emit explicit f16 conversion ops via buildTpuSubgraphArtifact or use InputExact BF16/F32 inputs"
+  (rhsTrans, rhsLd) <- case vc.rhsStorage of
+    RhsStrided isTrans ld => Right (isTrans, ld)
+    RhsBlockedN bn =>
+      refuse fg.fnName RulePackedQuantizedInput
+        ("tile-blocked RHS storage [N/" ++ show bn ++ ", K, " ++ show bn
+         ++ "] cannot be emitted as flat 2D stablehlo.dot_general")
+        "provide contiguous 2D row-major [K, N] or transposed [N, K] RHS storage, or unpack blocked tiles via buildTpuSubgraphArtifact"
   Just root <- pure (lookupRegion fg.root fg.regions)
     | Nothing => refuse fg.fnName RuleMalformedIr ("missing root region in " ++ fg.fnName) "supply valid root region"
   -- Refuse extra unaccounted params while preserving arbitrary slot order of (lhs, rhs, out).
@@ -760,7 +773,7 @@ lowerDenseDot fg nm = do
     | _ => refuse fg.fnName RulePackedQuantizedInput
              "LHS operand must be dense non-transposed [M, K] for direct dot_general"
              "provide dense row-major LHS or lower unpacked/transposed view via buildTpuSubgraphArtifact"
-  ReprDense rhsEl rhsTrans <- pure d.rhs.repr
+  ReprDense rhsEl _ <- pure d.rhs.repr
     | _ => refuse fg.fnName RulePackedQuantizedInput
              "RHS operand must be dense [K, N] or transposed [N, K] for direct dot_general"
              "unpack quantized RHS before dot_general"
@@ -771,7 +784,7 @@ lowerDenseDot fg nm = do
     else pure ()
   let rhsStrideExpected = if rhsTrans then vc.kExtent else vc.nExtent
   if not (eqStaticOrId nm vc.lhsStride vc.kExtent
-          && eqStaticOrId nm vc.rhsStride rhsStrideExpected
+          && eqStaticOrId nm rhsLd rhsStrideExpected
           && eqStaticOrId nm vc.outStride vc.nExtent)
     then refuse fg.fnName RuleNonStaticShape
            "non-tight row strides cannot lower directly to contiguous stablehlo.dot_general"

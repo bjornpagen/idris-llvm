@@ -143,10 +143,35 @@ record ParsedRhs where
   strideVal : Nat
   alignedB  : Bool
 
+||| Closed FMA contraction mode for Stage-1 online vocabulary chunk reductions.
+||| Parsed once at the boundary from `CkOnlineVocabStage1`'s `chunkAllowFma`:
+||| - `FormBFmaAllowed`: emits hardware `fma(a, b, c)` in `idris_formb_*_fma`.
+||| - `FormBFmaForbidden`: emits separate IEEE-754 `((a) * (b) + (c))` with
+|||   zero `fma(` in `idris_formb_*_plain`, guarded separately so FMA and
+|||   non-FMA Stage-1 kernels in one Metal module never collide.
+data FormBFmaMode = FormBFmaAllowed | FormBFmaForbidden
+
+formBFmaModeOf : Bool -> FormBFmaMode
+formBFmaModeOf True  = FormBFmaAllowed
+formBFmaModeOf False = FormBFmaForbidden
+
+formBMulAdd : FormBFmaMode -> String -> String -> String -> String
+formBMulAdd FormBFmaAllowed   a b c = "fma(" ++ a ++ ", " ++ b ++ ", " ++ c ++ ")"
+formBMulAdd FormBFmaForbidden a b c = "((" ++ a ++ ") * (" ++ b ++ ") + (" ++ c ++ "))"
+
+formBTag : FormBFmaMode -> String
+formBTag FormBFmaAllowed   = "fma"
+formBTag FormBFmaForbidden = "plain"
+
+formBGuardMacro : FormBFmaMode -> String
+formBGuardMacro FormBFmaAllowed   = "IDRIS_FORMB_ONLINE_FMA_DEFINED"
+formBGuardMacro FormBFmaForbidden = "IDRIS_FORMB_ONLINE_PLAIN_DEFINED"
+
 ||| Boundary-validated parameters for fused Stage-1 online vocabulary projection.
 record OnlineVocabStage1Plan where
   constructor MkOnlineVocabStage1Plan
   numChunks  : Nat
+  fmaMode    : FormBFmaMode
   pInvTemp   : GpuKernelParam
   pSoftcap   : GpuKernelParam
   pMask      : Maybe GpuKernelParam
@@ -208,11 +233,13 @@ parseInputFmt _          InputExact  TF32  TF32  = Right FmtF32
 parseInputFmt _          InputExact  TF16  TF16  = Right FmtF16
 parseInputFmt GpuMetalM2 InputExact  TBF16 TBF16 = Right FmtBf16Widen
 parseInputFmt GpuMetalM2 InputViaF16 TBF16 TBF16 = Right FmtBf16ViaF16
-parseInputFmt GpuMetalM6 _           TBF16 TBF16 = Right FmtBf16Native
+parseInputFmt GpuMetalM6 InputExact  TBF16 TBF16 = Right FmtBf16Native
+parseInputFmt GpuMetalM6 InputViaF16 TBF16 TBF16 =
+  Left "Metal M6 native bfloat MMA refuses explicit InputViaF16 narrowing"
 parseInputFmt _          InputViaF16 aEl   bEl   =
   Left ("InputViaF16 rounding is only valid for BF16xBF16 Metal MMA inputs (got "
         ++ show aEl ++ " x " ++ show bEl ++ ")")
-parseInputFmt _          _           aEl   bEl   =
+parseInputFmt _          InputExact  aEl   bEl   =
   Left ("unsupported Metal MMA input element types: " ++ show aEl ++ " x " ++ show bEl)
 
 parseOutFmt : Ty -> Either String MmaOutFmt
@@ -243,19 +270,19 @@ parseDenseStoreMode AccF16 outFmt  _       =
         ++ "); never silently widens to FP32")
 
 epilogueMatchesKind : CheckedContractionKind -> ContractionEpilogue -> Bool
-epilogueMatchesKind CkDenseSingle                       CEpiNone                       = True
-epilogueMatchesKind (CkGateUpGeGlu _)                   CEpiGeGluHalf                  = True
-epilogueMatchesKind (CkOnlineVocabStage1 _ _ _ _ _ _ _) (CEpiSoftcapOnlineVocab _ _ _ _ _) = True
-epilogueMatchesKind (CkOnlineVocabStage1 _ _ _ _ _ _ _) CEpiNone                       = True
-epilogueMatchesKind _                                   _                              = False
+epilogueMatchesKind CkDenseSingle                         CEpiNone                           = True
+epilogueMatchesKind (CkGateUpGeGlu _)                     CEpiGeGluHalf                      = True
+epilogueMatchesKind (CkOnlineVocabStage1 _ _ _ _ _ _ _ _) (CEpiSoftcapOnlineVocab _ _ _ _ _) = True
+epilogueMatchesKind (CkOnlineVocabStage1 _ _ _ _ _ _ _ _) CEpiNone                           = True
+epilogueMatchesKind _                                     _                                  = False
 
 rhsRequiredStride : Bool -> CheckedContraction -> Nat
 rhsRequiredStride True  m = m.inner
 rhsRequiredStride False m =
   case m.kind of
-    CkDenseSingle                     => m.cols
-    CkGateUpGeGlu upOf                => upOf + m.cols
-    CkOnlineVocabStage1 _ _ _ _ _ _ _ => m.cols
+    CkDenseSingle                       => m.cols
+    CkGateUpGeGlu upOf                  => upOf + m.cols
+    CkOnlineVocabStage1 _ _ _ _ _ _ _ _ => m.cols
 
 parseRhsLayout : ContractionSchedule -> CheckedContraction -> Either String ParsedRhs
 parseRhsLayout tc m =
@@ -327,7 +354,7 @@ parseKindPlan spec tc m pC cEl accFmt =
          require (m.outStride >= m.cols) "Metal MMA output stride must cover matrix columns"
          outFmt <- parseOutFmt cEl
          Right (KindGateUpGeGlu upOff outFmt (natMod m.outStride 2 == 0))
-       CkOnlineVocabStage1 numChunks invTempSlot softcapSlot maskSlot partSumSlot partWSlot partArgmaxSlot => do
+       CkOnlineVocabStage1 numChunks invTempSlot softcapSlot maskSlot partSumSlot partWSlot partArgmaxSlot chunkAllowFma => do
          require (accFmt == AccF32)
            "Metal MMA AccExactF16 is only supported for dense single contractions (online vocab stage-1 requires FP32 accumulation)"
          require (numChunks > 0) "Metal online vocab stage-1 requires positive numChunks"
@@ -348,7 +375,7 @@ parseKindPlan spec tc m pC cEl accFmt =
              outSlots = [cIdx, partSumSlot, partWSlot, partArgmaxSlot]
          require (all (\o => not (elem o inSlots)) outSlots)
            "Metal online vocab stage-1 output buffers cannot alias input buffers"
-         Right (KindOnlineVocabStage1 (MkOnlineVocabStage1Plan numChunks pInvT pScap pMask pC pSum pW pArgmx))
+         Right (KindOnlineVocabStage1 (MkOnlineVocabStage1Plan numChunks (formBFmaModeOf chunkAllowFma) pInvT pScap pMask pC pSum pW pArgmx))
 
 parseMetalMmaPlan : MetalEmitConfig -> GpuKernelSpec -> IndexedGraph -> CheckedContraction ->
                     Either String MetalMmaPlanInfo
@@ -462,78 +489,88 @@ emitGeGluHelper =
 
 ||| Overflow-safe FP32 softcap and Form-B online statistics push/merge helpers
 ||| (`0.0f * inf = NaN`-free, deterministic smallest-index tie-breaking, exact
-||| `-INFINITY` / empty-identity handling).
-emitFormBOnlineHelpers : MetalState -> MetalState
-emitFormBOnlineHelpers =
-  emitLines 0
-    [ "#ifndef IDRIS_FORMB_ONLINE_DEFINED"
-    , "#define IDRIS_FORMB_ONLINE_DEFINED"
-    , "static inline float idris_softcap_f32(float z, float softcap) {"
-    , "  const float sc_arg = z / softcap;"
-    , "  const float two_a = 2.0f * sc_arg;"
-    , "  const bool pos = (0.0f <= sc_arg);"
-    , "  const float ex = exp(pos ? -two_a : two_a);"
-    , "  const float th = (1.0f - ex) / (1.0f + ex);"
-    , "  return softcap * (pos ? th : -th);"
-    , "}"
-    , "static inline void idris_formb_push(thread float& m, thread float& d, thread float& w, thread int& idx, float z, int c) {"
-    , "  if (z == -INFINITY) { return; }"
-    , "  if (d <= 0.0f) {"
-    , "    if (isnan(z)) { m = NAN; d = NAN; w = NAN; idx = -1; return; }"
-    , "    m = z; d = 1.0f; w = 0.0f; idx = c;"
-    , "  } else if (z > m) {"
-    , "    const float dm = z - m;"
-    , "    const float sc = exp(-dm);"
-    , "    w = (sc > 0.0f) ? (fma(d, dm, w) * sc) : 0.0f;"
-    , "    d = (sc > 0.0f) ? fma(d, sc, 1.0f) : 1.0f;"
-    , "    m = z;"
-    , "    idx = c;"
-    , "  } else if (z == m) {"
-    , "    d += 1.0f;"
-    , "    idx = min(idx, c);"
-    , "  } else if (z < m) {"
-    , "    const float dz = m - z;"
-    , "    const float ex = exp(-dz);"
-    , "    if (ex > 0.0f) {"
-    , "      w = fma(ex, dz, w);"
-    , "      d += ex;"
-    , "    }"
-    , "  } else {"
-    , "    m = NAN; d = NAN; w = NAN; idx = -1;"
-    , "  }"
-    , "}"
-    , "static inline void idris_formb_merge("
-    , "    float ma, float da, float wa, int ia,"
-    , "    float mb, float db, float wb, int ib,"
-    , "    thread float& out_m, thread float& out_d, thread float& out_w, thread int& out_i) {"
-    , "  if (isnan(da) || isnan(db) || isnan(ma) || isnan(mb)) {"
-    , "    out_m = NAN; out_d = NAN; out_w = NAN; out_i = -1; return;"
-    , "  }"
-    , "  if (da <= 0.0f) { out_m = mb; out_d = db; out_w = wb; out_i = ib; return; }"
-    , "  if (db <= 0.0f) { out_m = ma; out_d = da; out_w = wa; out_i = ia; return; }"
-    , "  if (ma > mb) {"
-    , "    const float dmb = ma - mb;"
-    , "    const float scb = exp(-dmb);"
-    , "    out_m = ma;"
-    , "    out_d = (scb > 0.0f) ? fma(db, scb, da) : da;"
-    , "    out_w = (scb > 0.0f) ? fma(fma(db, dmb, wb), scb, wa) : wa;"
-    , "    out_i = ia;"
-    , "  } else if (mb > ma) {"
-    , "    const float dma = mb - ma;"
-    , "    const float sca = exp(-dma);"
-    , "    out_m = mb;"
-    , "    out_d = (sca > 0.0f) ? fma(da, sca, db) : db;"
-    , "    out_w = (sca > 0.0f) ? fma(fma(da, dma, wa), sca, wb) : wb;"
-    , "    out_i = ib;"
-    , "  } else {"
-    , "    out_m = ma;"
-    , "    out_d = da + db;"
-    , "    out_w = wa + wb;"
-    , "    out_i = min(ia, ib);"
-    , "  }"
-    , "}"
-    , "#endif"
-    ]
+||| `-INFINITY` / empty-identity handling), parameterized by `FormBFmaMode`
+||| so `FormBFmaForbidden` emits plain `((a) * (b) + (c))` with zero `fma(`
+||| and separate include guards prevent collisions when FMA and non-FMA Stage-1
+||| kernels appear in the same Metal module.
+emitFormBOnlineHelpers : FormBFmaMode -> MetalState -> MetalState
+emitFormBOnlineHelpers fma =
+  let tag     = formBTag fma
+      guard   = formBGuardMacro fma
+      pushFn  = "idris_formb_push_" ++ tag
+      mergeFn = "idris_formb_merge_" ++ tag
+  in emitLines 0
+       [ "#ifndef IDRIS_SOFTCAP_F32_DEFINED"
+       , "#define IDRIS_SOFTCAP_F32_DEFINED"
+       , "static inline float idris_softcap_f32(float z, float softcap) {"
+       , "  const float sc_arg = z / softcap;"
+       , "  const float two_a = 2.0f * sc_arg;"
+       , "  const bool pos = (0.0f <= sc_arg);"
+       , "  const float ex = exp(pos ? -two_a : two_a);"
+       , "  const float th = (1.0f - ex) / (1.0f + ex);"
+       , "  return softcap * (pos ? th : -th);"
+       , "}"
+       , "#endif"
+       , "#ifndef " ++ guard
+       , "#define " ++ guard
+       , "static inline void " ++ pushFn ++ "(thread float& m, thread float& d, thread float& w, thread int& idx, float z, int c) {"
+       , "  if (z == -INFINITY) { return; }"
+       , "  if (d <= 0.0f) {"
+       , "    if (isnan(z)) { m = NAN; d = NAN; w = NAN; idx = -1; return; }"
+       , "    m = z; d = 1.0f; w = 0.0f; idx = c;"
+       , "  } else if (z > m) {"
+       , "    const float dm = z - m;"
+       , "    const float sc = exp(-dm);"
+       , "    w = (sc > 0.0f) ? (" ++ formBMulAdd fma "d" "dm" "w" ++ " * sc) : 0.0f;"
+       , "    d = (sc > 0.0f) ? " ++ formBMulAdd fma "d" "sc" "1.0f" ++ " : 1.0f;"
+       , "    m = z;"
+       , "    idx = c;"
+       , "  } else if (z == m) {"
+       , "    d += 1.0f;"
+       , "    idx = min(idx, c);"
+       , "  } else if (z < m) {"
+       , "    const float dz = m - z;"
+       , "    const float ex = exp(-dz);"
+       , "    if (ex > 0.0f) {"
+       , "      w = " ++ formBMulAdd fma "ex" "dz" "w" ++ ";"
+       , "      d += ex;"
+       , "    }"
+       , "  } else {"
+       , "    m = NAN; d = NAN; w = NAN; idx = -1;"
+       , "  }"
+       , "}"
+       , "static inline void " ++ mergeFn ++ "("
+       , "    float ma, float da, float wa, int ia,"
+       , "    float mb, float db, float wb, int ib,"
+       , "    thread float& out_m, thread float& out_d, thread float& out_w, thread int& out_i) {"
+       , "  if (isnan(da) || isnan(db) || isnan(ma) || isnan(mb)) {"
+       , "    out_m = NAN; out_d = NAN; out_w = NAN; out_i = -1; return;"
+       , "  }"
+       , "  if (da <= 0.0f) { out_m = mb; out_d = db; out_w = wb; out_i = ib; return; }"
+       , "  if (db <= 0.0f) { out_m = ma; out_d = da; out_w = wa; out_i = ia; return; }"
+       , "  if (ma > mb) {"
+       , "    const float dmb = ma - mb;"
+       , "    const float scb = exp(-dmb);"
+       , "    out_m = ma;"
+       , "    out_d = (scb > 0.0f) ? " ++ formBMulAdd fma "db" "scb" "da" ++ " : da;"
+       , "    out_w = (scb > 0.0f) ? " ++ formBMulAdd fma (formBMulAdd fma "db" "dmb" "wb") "scb" "wa" ++ " : wa;"
+       , "    out_i = ia;"
+       , "  } else if (mb > ma) {"
+       , "    const float dma = mb - ma;"
+       , "    const float sca = exp(-dma);"
+       , "    out_m = mb;"
+       , "    out_d = (sca > 0.0f) ? " ++ formBMulAdd fma "da" "sca" "db" ++ " : db;"
+       , "    out_w = (sca > 0.0f) ? " ++ formBMulAdd fma (formBMulAdd fma "da" "dma" "wa") "sca" "wb" ++ " : wb;"
+       , "    out_i = ib;"
+       , "  } else {"
+       , "    out_m = ma;"
+       , "    out_d = da + db;"
+       , "    out_w = wa + wb;"
+       , "    out_i = min(ia, ib);"
+       , "  }"
+       , "}"
+       , "#endif"
+       ]
 
 emitTileCoords : Nat -> TileRasterOrder -> String -> String -> MetalState -> MetalState
 emitTileCoords ind RasterLinear bmE bnE =
@@ -968,12 +1005,13 @@ emitSimdgroupMma raster plan epi st1 =
 --    2-step `simd_shuffle_xor` row combine (`^1u`, `^8u`), and one final
 --    2 KiB threadgroup scratch merge per chunk.
 
-emitVocabPushElem : Nat -> Maybe GpuKernelParam -> Bool -> String -> String -> MetalState -> MetalState
-emitVocabPushElem ind pMask fullGrid gcVar elemIdx st0 =
-  let body =
+emitVocabPushElem : Nat -> FormBFmaMode -> Maybe GpuKernelParam -> Bool -> String -> String -> MetalState -> MetalState
+emitVocabPushElem ind fma pMask fullGrid gcVar elemIdx st0 =
+  let pushFn = "idris_formb_push_" ++ formBTag fma
+      body =
         [ "float _z = acc[mi][ni].thread_elements()[" ++ elemIdx ++ "] * _inv_temp;"
         , "if (_has_softcap) { _z = idris_softcap_f32(_z, _softcap); }"
-        , "idris_formb_push(rm[mi], rd[mi], rw[mi], ri[mi], _z, int(" ++ gcVar ++ "));" ]
+        , pushFn ++ "(rm[mi], rd[mi], rw[mi], ri[mi], _z, int(" ++ gcVar ++ "));" ]
       cond = case (fullGrid, pMask) of
                (True,  Nothing) => Nothing
                (True,  Just pm) => Just (pm.name ++ "[" ++ gcVar ++ "] != 0")
@@ -983,8 +1021,8 @@ emitVocabPushElem ind pMask fullGrid gcVar elemIdx st0 =
        Nothing => emitLine ind "}" (emitLines (S ind) body (emitLine ind "{" st0))
        Just c  => emitLine ind "}" (emitLines (S ind) body (emitLine ind ("if (" ++ c ++ ") {") st0))
 
-emitVocabAccPush : Nat -> Bool -> Maybe GpuKernelParam -> MetalState -> MetalState
-emitVocabAccPush ind fullGrid pMask st0 =
+emitVocabAccPush : Nat -> FormBFmaMode -> Bool -> Maybe GpuKernelParam -> MetalState -> MetalState
+emitVocabAccPush ind fma fullGrid pMask st0 =
   let innerNi : Nat -> MetalState -> MetalState
       innerNi i s0 =
         let s1 = emitLines i
@@ -992,8 +1030,8 @@ emitVocabAccPush ind fullGrid pMask st0 =
                    , "for (uint ni = 0u; ni < TN; ++ni) {"
                    , "  const uint gc0 = col_base + sg_c + ni * 8u + l_col;"
                    , "  const uint gc1 = gc0 + 1u;" ] s0
-            s2 = emitVocabPushElem (S i) pMask fullGrid "gc0" "0" s1
-            s3 = emitVocabPushElem (S i) pMask fullGrid "gc1" "1" s2
+            s2 = emitVocabPushElem (S i) fma pMask fullGrid "gc0" "0" s1
+            s3 = emitVocabPushElem (S i) fma pMask fullGrid "gc1" "1" s2
         in emitLine i "}" s3
   in if fullGrid then
        let s1 = emitLines ind
@@ -1012,6 +1050,7 @@ emitOnlineVocabStage1Mma : MetalMmaPlanInfo -> OnlineVocabStage1Plan -> MetalSta
 emitOnlineVocabStage1Mma plan vp st1 =
   let m        = plan.contr
       tc       = m.sched
+      mergeFn  = "idris_formb_merge_" ++ formBTag vp.fmaMode
       fullGrid = natMod m.rows tc.tileM == 0 && natMod m.cols tc.tileN == 0
       hasKRem  = natMod m.inner tc.tileK >= 8
       hasKTail = natMod m.inner 8 /= 0
@@ -1049,7 +1088,7 @@ emitOnlineVocabStage1Mma plan vp st1 =
                   sB = emitInteriorKLoop 3 plan hasKRem sA
               in emitLine 2 "}" (emitBoundaryKLoop 3 plan (emitLine 2 "} else {" sB))
       stT = if hasKTail then emitKTailStep 2 plan stK else stK
-      stP = emitLine 1 "}" (emitVocabAccPush 2 fullGrid vp.pMask stT)
+      stP = emitLine 1 "}" (emitVocabAccPush 2 vp.fmaMode fullGrid vp.pMask stT)
       stR = emitLines 1
               [ "#pragma clang loop unroll(full)"
               , "for (uint mi = 0u; mi < TM; ++mi) {"
@@ -1060,14 +1099,14 @@ emitOnlineVocabStage1Mma plan vp st1 =
               , "    const float d1 = simd_shuffle_xor(d0, ushort(1u));"
               , "    const float w1 = simd_shuffle_xor(w0, ushort(1u));"
               , "    const int i1 = simd_shuffle_xor(i0, ushort(1u));"
-              , "    idris_formb_merge(m0, d0, w0, i0, m1, d1, w1, i1, m0, d0, w0, i0);"
+              , "    " ++ mergeFn ++ "(m0, d0, w0, i0, m1, d1, w1, i1, m0, d0, w0, i0);"
               , "  }"
               , "  {"
               , "    const float m1 = simd_shuffle_xor(m0, ushort(8u));"
               , "    const float d1 = simd_shuffle_xor(d0, ushort(8u));"
               , "    const float w1 = simd_shuffle_xor(w0, ushort(8u));"
               , "    const int i1 = simd_shuffle_xor(i0, ushort(8u));"
-              , "    idris_formb_merge(m0, d0, w0, i0, m1, d1, w1, i1, m0, d0, w0, i0);"
+              , "    " ++ mergeFn ++ "(m0, d0, w0, i0, m1, d1, w1, i1, m0, d0, w0, i0);"
               , "  }"
               , "  if ((simd_lane & 9u) == 0u) {"
               , "    const uint lr = sg_r + mi * 8u + l_row;"
@@ -1086,7 +1125,7 @@ emitOnlineVocabStage1Mma plan vp st1 =
               , "    if (gr < dim_m) {"
               , "      float fm, fd, fw;"
               , "      int fi;"
-              , "      idris_formb_merge("
+              , "      " ++ mergeFn ++ "("
               , "        _sm[lr][0], _sd[lr][0], _sw[lr][0], _si[lr][0],"
               , "        _sm[lr][1], _sd[lr][1], _sw[lr][1], _si[lr][1],"
               , "        fm, fd, fw, fi);"
@@ -1125,4 +1164,4 @@ emitTensorMmaKernel cfg spec ig m st0 = do
         KindGateUpGeGlu _ outFmt evenOut =>
           Right (emitSimdgroupMma raster plan (GeGluEpi outFmt evenOut) (emitHdr (emitGeGluHelper st0)))
         KindOnlineVocabStage1 vocabPlan =>
-          Right (emitOnlineVocabStage1Mma plan vocabPlan (emitHdr (emitFormBOnlineHelpers st0)))
+          Right (emitOnlineVocabStage1Mma plan vocabPlan (emitHdr (emitFormBOnlineHelpers vocabPlan.fmaMode st0)))

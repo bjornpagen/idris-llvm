@@ -313,8 +313,10 @@ reduceAllowsOnline nd = reduceAllowsReassoc nd && reduceAllowsApprox nd
 ||| True iff `backend` provides complete cross-lane warp/SIMDgroup reduction
 ||| combiners for `ty` (all lanes combined with zero lane-0 partial truncation).
 ||| - `BackendMetal`: matches `UOp.Emit.Metal.Types.mslTyInfo.supportsSimdIntrinsic`
-|||   for arithmetic scalar types (`TF32`, `TF16`, `TF64`, `TInt W32/W16/W8`);
-|||   strictly `False` for `TBool`, `TVec`, `TBF16`, `TInt W64`, and packed/FP8 bytes.
+|||   for hardware-supported arithmetic scalar types (`TF32`, `TF16`, `TInt W32/W16/W8`);
+|||   strictly `False` for `TF64` (Apple Silicon Metal has no hardware FP64 and demotes
+|||   `TF64` to 32-bit `float` while `tyElemBytes TF64 = 8`), `TBool`, `TVec`, `TBF16`,
+|||   `TInt W64`, and packed/FP8 bytes.
 ||| - `BackendPTX`: matches `UOp.Emit.PTX.Reduce.WarpRedTy` (`TF32`, `TF16`,
 |||   `TBF16`, `TF64`, `TInt W64`, `TInt W32`).
 ||| - Other backends (`BackendLLVM`, etc.): `False`.
@@ -322,7 +324,7 @@ public export
 tySupportsWarpSimdCombine : BackendKind -> Ty -> Bool
 tySupportsWarpSimdCombine BackendMetal TF32         = True
 tySupportsWarpSimdCombine BackendMetal TF16         = True
-tySupportsWarpSimdCombine BackendMetal TF64         = True
+tySupportsWarpSimdCombine BackendMetal TF64         = False
 tySupportsWarpSimdCombine BackendMetal (TInt W32 _) = True
 tySupportsWarpSimdCombine BackendMetal (TInt W16 _) = True
 tySupportsWarpSimdCombine BackendMetal (TInt W8  _) = True
@@ -389,31 +391,33 @@ data CheckedContractionKind : Type where
   ||| Column offset (normal B) or row offset (transposed B) for the `up` half.
   CkGateUpGeGlu       : (rhsUpOff : Nat) -> CheckedContractionKind
   ||| Fused Stage-1 online vocabulary contraction over `numChunks` N-chunks writing
-  ||| per-chunk partial `(max, sum, w, argmax)` outputs (`outBufSlot` holds `partMax`).
+  ||| per-chunk partial `(max, sum, w, argmax)` outputs (`outBufSlot` holds `partMax`),
+  ||| carrying `chunkAllowFma` from the chunk reductions' `nfFpContract` permission.
   CkOnlineVocabStage1 : (numChunks : Nat) -> (invTempSlot : Nat) -> (softcapSlot : Nat) ->
                         (maskSlot : Maybe Nat) -> (partSumSlot : Nat) -> (partWSlot : Nat) ->
-                        (partArgmaxSlot : Nat) -> CheckedContractionKind
+                        (partArgmaxSlot : Nat) -> (chunkAllowFma : Bool) -> CheckedContractionKind
 
 public export
 Eq CheckedContractionKind where
   CkDenseSingle   == CkDenseSingle   = True
   CkGateUpGeGlu a == CkGateUpGeGlu b = a == b
-  CkOnlineVocabStage1 nc1 it1 sc1 m1 ps1 pw1 pa1 == CkOnlineVocabStage1 nc2 it2 sc2 m2 ps2 pw2 pa2 =
-    nc1 == nc2 && it1 == it2 && sc1 == sc2 && m1 == m2 && ps1 == ps2 && pw1 == pw2 && pa1 == pa2
+  CkOnlineVocabStage1 nc1 it1 sc1 m1 ps1 pw1 pa1 f1 == CkOnlineVocabStage1 nc2 it2 sc2 m2 ps2 pw2 pa2 f2 =
+    nc1 == nc2 && it1 == it2 && sc1 == sc2 && m1 == m2 && ps1 == ps2 && pw1 == pw2 && pa1 == pa2 && f1 == f2
   _               == _               = False
 
 public export
 Show CheckedContractionKind where
   show CkDenseSingle         = "dense_single"
   show (CkGateUpGeGlu upOff) = "gate_up_geglu(off=" ++ show upOff ++ ")"
-  show (CkOnlineVocabStage1 nc it sc m ps pw pa) =
+  show (CkOnlineVocabStage1 nc it sc m ps pw pa fma) =
     "online_vocab_stage1(chunks=" ++ show nc
     ++ ",invTemp=p" ++ show it
     ++ ",softcap=p" ++ show sc
     ++ maybe "" (\ms => ",mask=p" ++ show ms) m
     ++ ",partSum=p" ++ show ps
     ++ ",partW=p" ++ show pw
-    ++ ",partArgmax=p" ++ show pa ++ ")"
+    ++ ",partArgmax=p" ++ show pa
+    ++ ",chunkAllowFma=" ++ show fma ++ ")"
 
 ||| Boundary-checked GPU contraction carrying the verified `ContractionDesc`,
 ||| the legality-proved `ValidContractionSchedule hw desc` (erased `0` proofs,
@@ -559,8 +563,8 @@ public export
 launchGridRules : LaunchMapping -> (GridAxisRule, GridAxisRule, GridAxisRule)
 launchGridRules (MapTiledMma plan) =
   let gx = case plan.kind of
-             CkOnlineVocabStage1 numChunks _ _ _ _ _ _ => numChunks
-             _                                         => natCeilDiv plan.cols plan.sched.tileN
+             CkOnlineVocabStage1 numChunks _ _ _ _ _ _ _ => numChunks
+             _                                           => natCeilDiv plan.cols plan.sched.tileN
   in (AxisConst gx, AxisConst (natCeilDiv plan.rows plan.sched.tileM), AxisConst 1)
 launchGridRules (MapGroupPerRow ext _)      = (ruleForExtent ext 1, AxisConst 1, AxisConst 1)
 launchGridRules (MapSingleGroup _)          = (AxisConst 1, AxisConst 1, AxisConst 1)
@@ -1390,9 +1394,9 @@ matchOnlineNormGraph fg ig params = do
       guard (constF32BitsM ig seed0 == Just f32PosZeroBits && constF32BitsM ig seed1 == Just f32PosZeroBits)
       ret1 <- retValOfM ig b1
       (da, db) <- f32BinM ig AluFMul ret1
-      x1a <- matchCenteredSqOperand r0.nodeId cols0 da
-      x1b <- matchCenteredSqOperand r0.nodeId cols0 db
-      guard (x1a == x1b)
+      (x1a, polA) <- matchCenteredSqOperand r0.nodeId cols0 da
+      (x1b, polB) <- matchCenteredSqOperand r0.nodeId cols0 db
+      guard (x1a == x1b && polA == polB)
       (ld1Id, in1, inEl1) <- matchNormLoadF32 rootR normAddr cols0 b1 c1 x1a
       guard (ld1Id == ld1Nd.nodeId && in1 == inI && inEl1 == inEl)
       wr <-
@@ -1537,13 +1541,15 @@ matchOnlineNormGraph fg ig params = do
                   _                          => pure False
           pure ((a == numId && isInvCols b) || (b == numId && isInvCols a))
 
-    matchCenteredSqOperand : UOpId -> UOpId -> UOpId -> Maybe UOpId
+    -- Returns `(x, True)` for `x - mean` and `(x, False)` for `mean - x`, so the
+    -- caller rejects mixed-polarity products `(x - mean) * (mean - x) = -(x - mean)^2`.
+    matchCenteredSqOperand : UOpId -> UOpId -> UOpId -> Maybe (UOpId, Bool)
     matchCenteredSqOperand r0Id colsNd u = do
       (a, b) <- f32BinM ig AluFSub u
       if isDivCols r0Id colsNd b
-        then Just a
+        then Just (a, True)
         else if isDivCols r0Id colsNd a
-          then Just b
+          then Just (b, False)
           else Nothing
 
     matchXMinusMean : UOpId -> UOpId -> UOpId -> Maybe UOpId
@@ -2279,7 +2285,7 @@ scheduledContraction target fg ig = do
         CheckedRhsBlockedN bn =>
           guard (natMod (cast upOff) bn == 0)
       pure (CkGateUpGeGlu (cast upOff))
-    FormOnlineVocabStage1 numChunksNd invT scSl mSl pSumSl pWSl pArgSl => do
+    FormOnlineVocabStage1 numChunksNd invT scSl mSl pSumSl pWSl pArgSl chkFma => do
       nc <- constInt64M ig numChunksNd
       guard (nc > 0 && ldC >= nc)
       case rhsStor of
@@ -2305,7 +2311,7 @@ scheduledContraction target fg ig = do
           inSlots  : List Nat
           inSlots  = d.lhs.bufSlot :: d.rhs.bufSlot :: maybe [] (\ms => [ms]) mSl
       guard (allDistinctNat outSlots && all (\o => not (elem o inSlots)) outSlots)
-      pure (CkOnlineVocabStage1 (cast nc) invT scSl mSl pSumSl pWSl pArgSl)
+      pure (CkOnlineVocabStage1 (cast nc) invT scSl mSl pSumSl pWSl pArgSl chkFma)
   let hw = hwProfileForTarget target
   vs <- selectScheduleFor hw target.backend d kind rhsStor
   let sc = vs.sched
@@ -2333,9 +2339,9 @@ scheduledContraction target fg ig = do
                InputExact  => True
                InputViaF16 => aEl == TBF16 && d.accTy == TF32)
       guard (case kind of
-               CkDenseSingle                     => d.epilogue == CEpiNone
-               CkGateUpGeGlu _                   => d.epilogue == CEpiGeGluHalf
-               CkOnlineVocabStage1 _ _ _ _ _ _ _ =>
+               CkDenseSingle                       => d.epilogue == CEpiNone
+               CkGateUpGeGlu _                     => d.epilogue == CEpiGeGluHalf
+               CkOnlineVocabStage1 _ _ _ _ _ _ _ _ =>
                  accPolicy == AccExactF32 && d.accTy == TF32 && d.outTy == TF32
                  && n <= int32MaxVal
                  && sc.tileM == 64 && sc.tileN == 64
@@ -2374,7 +2380,7 @@ scheduledContraction target fg ig = do
     selectScheduleFor : (hw : HwProfile) -> BackendKind -> (d : ContractionDesc) ->
                         CheckedContractionKind -> CheckedRhsStorage ->
                         Maybe (ValidContractionSchedule hw d)
-    selectScheduleFor hw BackendMetal d (CkOnlineVocabStage1 _ _ _ _ _ _ _) _ =
+    selectScheduleFor hw BackendMetal d (CkOnlineVocabStage1 _ _ _ _ _ _ _ _) _ =
       -- Stage-1 online vocab partitions N in 64-col tiles across 2x2 simdgroups (128x1).
       verifyMetalTile hw d 64 64 2 2 128
     selectScheduleFor hw BackendMetal d _ (CheckedRhsBlockedN bn) =
@@ -2408,8 +2414,8 @@ launchSharedBytes : Nat -> Nat -> LaunchMapping -> Nat
 launchSharedBytes _ _ (MapTiledMma plan) =
   case plan.kind of
     -- 4 simdgroups x tileM rows x 16B `(m, d, w, idx)` online reduction scratch.
-    CkOnlineVocabStage1 _ _ _ _ _ _ _ => plan.sched.tileM * 4 * 16
-    _                                 => plan.sched.sharedBytes
+    CkOnlineVocabStage1 _ _ _ _ _ _ _ _ => plan.sched.tileM * 4 * 16
+    _                                   => plan.sched.sharedBytes
 launchSharedBytes localB coopSh _ = max localB coopSh
 
 matchCoopLaunch : HwTarget -> FnGraph -> IndexedGraph -> List GpuKernelParam -> Nat -> Nat ->

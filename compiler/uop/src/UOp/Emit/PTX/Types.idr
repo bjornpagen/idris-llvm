@@ -366,14 +366,14 @@ public export
   )
 sm86LimitsConsistent = (Refl, Refl, Refl, Refl)
 
-||| Explicit node flag (bit 14 = 16384, orthogonal to `nfFpContract = 512`,
-||| `nfReduceReassoc = 4096`, `nfScaleFactor = 8192`, and `nfAllowAccWiden = 32768`)
-||| authorizing hardware SFU `.approx` transcendental instructions
-||| (`ex2.approx.ftz.f32`, `lg2.approx.f32`, `rsqrt.approx.f32`,
+||| Explicit node flag (`UOp.Schedule.Spec.nfApproxMathFlag`, orthogonal to
+||| `nfFpContractFlag`, `nfReduceReassocFlag`, `nfScaleFactorFlag`, and
+||| `nfAllowAccWidenFlag`) authorizing hardware SFU `.approx` transcendental
+||| instructions (`ex2.approx.ftz.f32`, `lg2.approx.f32`, `rsqrt.approx.f32`,
 ||| `sin.approx.f32`, `cos.approx.f32`).
 public export
 nfApproxMath : Bits16
-nfApproxMath = 16384
+nfApproxMath = nfApproxMathFlag
 
 ||| True iff an `OpAlu` node explicitly authorizes PTX SFU `.approx` lowering.
 ||| Neither `nfFpContract` nor `nfReduceReassoc` ever implies `nfApproxMath`.
@@ -457,15 +457,12 @@ Show PtxArithContract where
   show c = show c.rounding ++ "," ++ show c.fmaContract ++ ","
         ++ show c.reduceReassoc ++ "," ++ show c.transcendental
 
-ptxFpContractFlagBit : Bits16
-ptxFpContractFlagBit = 512
-
 ||| Derive the kernel's exact `PtxArithContract` once from its UOp graph nodes.
 public export
 derivePtxArithContract : FnGraph -> PtxArithContract
 derivePtxArithContract fg =
   let hasContract = any (\n => (n.op == OpReduce || n.op == OpAlu)
-                            && (n.flags .&. ptxFpContractFlagBit) /= 0) fg.nodes
+                            && (n.flags .&. nfFpContractFlag) /= 0) fg.nodes
       hasReassoc  = any (\n => n.op == OpReduce && isFloatTy n.ty && reduceAllowsReassoc n) fg.nodes
       hasApprox   = any aluAllowsApprox fg.nodes
   in MkPtxArithContract

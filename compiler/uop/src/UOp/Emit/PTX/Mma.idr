@@ -67,10 +67,10 @@ warpColsNat WarpCols4 = 4
 warpColsNat WarpCols8 = 8
 
 -- Validated boundary-parsed Ampere MMA plan: unsupported contraction variants
--- (fused epilogues, transposed/blocked/indirect operands, narrowed inputs,
--- non-FP32 acc/out, non-tight strides), invalid tile geometry, launch dims,
--- element types, pipeline depth, alignment, or static shared-memory overflow
--- are rejected once here and cannot be constructed downstream.
+-- (fused epilogues, strict-order FP contracts, transposed/blocked/indirect
+-- operands, narrowed inputs, non-FP32 acc/out, non-tight strides), invalid tile
+-- geometry, launch dims, element types, pipeline depth, alignment, or static
+-- shared-memory overflow are rejected once here and cannot be constructed downstream.
 record AmperePlan where
   constructor MkAmperePlan
   aId           : UOpId
@@ -108,6 +108,8 @@ require False msg = Left msg
 parseAmperePlan : GpuKernelSpec -> IndexedGraph -> CheckedContraction -> Either String AmperePlan
 parseAmperePlan spec ig m = do
   require (m.kind == CkDenseSingle && m.desc.epilogue == CEpiNone) "PTX MMA does not support fused epilogues"
+  require (m.desc.fpMode == FpAllowFmaReassoc && fpContractAllowsMma m.desc.fpContract)
+          "PTX Ampere MMA requires nfFpContract | nfReduceReassoc"
   require (not m.rhsTrans && not (reprIsTransposed m.desc.lhs.repr)) "PTX MMA does not support transposed operands"
   require (m.desc.lhs.addr == AddrDirect && m.desc.rhs.addr == AddrDirect) "PTX MMA requires direct contiguous operands"
   require (m.desc.accTy == TF32 && m.desc.outTy == TF32) "PTX MMA requires FP32 accumulation and FP32 output"

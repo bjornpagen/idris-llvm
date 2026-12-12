@@ -16,6 +16,7 @@ import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.ExtSym
 import UOp.Op
+import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 
@@ -35,30 +36,57 @@ record MslTyInfo where
   supportsSimdIntrinsic : Bool
 
 public export
-mslTyInfo : Ty -> MslTyInfo
-mslTyInfo TBool               = MkMslTyInfo "bool"   "false"        8  False False False False
-mslTyInfo TF8E4M3             = MkMslTyInfo "uchar"  "uchar(0)"     8  False True  False True
-mslTyInfo TF8E5M2             = MkMslTyInfo "uchar"  "uchar(0)"     8  False True  False True
-mslTyInfo (TPacked4 _)        = MkMslTyInfo "uchar"  "uchar(0)"     8  False True  False True
-mslTyInfo (TVec n el)         =
-  let ei = mslTyInfo el
+record MslScalarLayout where
+  constructor MkMslScalarLayout
+  name     : String
+  zeroLit  : String
+  bitWidth : Nat
+  isFloat  : Bool
+  isInt    : Bool
+  isSigned : Bool
+
+public export
+mslScalarLayout : Ty -> MslScalarLayout
+mslScalarLayout TBool               = MkMslScalarLayout "bool"   "false"        8  False False False
+mslScalarLayout TF8E4M3             = MkMslScalarLayout "uchar"  "uchar(0)"     8  False True  False
+mslScalarLayout TF8E5M2             = MkMslScalarLayout "uchar"  "uchar(0)"     8  False True  False
+mslScalarLayout (TPacked4 _)        = MkMslScalarLayout "uchar"  "uchar(0)"     8  False True  False
+mslScalarLayout (TVec n el)         =
+  let ei = mslScalarLayout el
       nm = if n == 2 || n == 3 || n == 4 then ei.name ++ show n else "array<" ++ ei.name ++ ", " ++ show n ++ ">"
-  in MkMslTyInfo nm (nm ++ "(0)") (n * ei.bitWidth) ei.isFloat ei.isInt ei.isSigned False
-mslTyInfo TF16                = MkMslTyInfo "half"   "half(0.0h)"   16 True  False True  True
-mslTyInfo TBF16              = MkMslTyInfo "bfloat" "bfloat(0.0f)" 16 True  False True  False
-mslTyInfo TF32               = MkMslTyInfo "float"  "0.0f"         32 True  False True  True
-mslTyInfo TF64               = MkMslTyInfo "float"  "0.0f"         32 True  False True  True
-mslTyInfo (TInt W8  Unsigned) = MkMslTyInfo "uchar"  "uchar(0)"    8  False True  False True
-mslTyInfo (TInt W8  Signed)   = MkMslTyInfo "char"   "char(0)"     8  False True  True  True
-mslTyInfo (TInt W16 Unsigned) = MkMslTyInfo "ushort" "ushort(0)"   16 False True  False True
-mslTyInfo (TInt W16 Signed)   = MkMslTyInfo "short"  "short(0)"    16 False True  True  True
-mslTyInfo (TInt W32 Unsigned) = MkMslTyInfo "uint"   "0u"          32 False True  False True
-mslTyInfo (TInt W32 Signed)   = MkMslTyInfo "int"    "0"           32 False True  True  True
-mslTyInfo (TInt W64 Unsigned) = MkMslTyInfo "ulong"  "0ul"         64 False True  False False
-mslTyInfo (TInt W64 Signed)   = MkMslTyInfo "long"   "0l"          64 False True  True  False
-mslTyInfo (TArray _ el)      = mslTyInfo el
-mslTyInfo (TLArray _ el)     = mslTyInfo el
-mslTyInfo _                  = MkMslTyInfo "uint"   "0u"           32 False True  False True
+  in MkMslScalarLayout nm (nm ++ "(0)") (n * ei.bitWidth) ei.isFloat ei.isInt ei.isSigned
+mslScalarLayout TF16                = MkMslScalarLayout "half"   "half(0.0h)"   16 True  False True
+mslScalarLayout TBF16               = MkMslScalarLayout "bfloat" "bfloat(0.0f)" 16 True  False True
+mslScalarLayout TF32                = MkMslScalarLayout "float"  "0.0f"         32 True  False True
+mslScalarLayout TF64                = MkMslScalarLayout "float"  "0.0f"         32 True  False True
+mslScalarLayout (TInt W8  Unsigned) = MkMslScalarLayout "uchar"  "uchar(0)"     8  False True  False
+mslScalarLayout (TInt W8  Signed)   = MkMslScalarLayout "char"   "char(0)"      8  False True  True
+mslScalarLayout (TInt W16 Unsigned) = MkMslScalarLayout "ushort" "ushort(0)"    16 False True  False
+mslScalarLayout (TInt W16 Signed)   = MkMslScalarLayout "short"  "short(0)"     16 False True  True
+mslScalarLayout (TInt W32 Unsigned) = MkMslScalarLayout "uint"   "0u"           32 False True  False
+mslScalarLayout (TInt W32 Signed)   = MkMslScalarLayout "int"    "0"            32 False True  True
+mslScalarLayout (TInt W64 Unsigned) = MkMslScalarLayout "ulong"  "0ul"          64 False True  False
+mslScalarLayout (TInt W64 Signed)   = MkMslScalarLayout "long"   "0l"           64 False True  True
+mslScalarLayout (TArray _ el)       = mslScalarLayout el
+mslScalarLayout (TLArray _ el)      = mslScalarLayout el
+mslScalarLayout _                   = MkMslScalarLayout "uint"   "0u"           32 False True  False
+
+||| Metal type descriptor whose `supportsSimdIntrinsic` delegates directly to
+||| `UOp.Emit.GpuCommon.tySupportsWarpSimdCombine BackendMetal` so SIMD
+||| capability has one authority and can never drift across `Ty` constructors.
+public export
+mslTyInfo : Ty -> MslTyInfo
+mslTyInfo ty =
+  let s = mslScalarLayout ty
+  in MkMslTyInfo s.name s.zeroLit s.bitWidth s.isFloat s.isInt s.isSigned
+                 (tySupportsWarpSimdCombine BackendMetal ty)
+
+||| Erased compile-time witness that `(mslTyInfo ty).supportsSimdIntrinsic`
+||| agrees with `tySupportsWarpSimdCombine BackendMetal ty` on every `Ty`.
+public export
+0 mslTyInfoSimdMatchesAuthority : (ty : Ty) ->
+  (mslTyInfo ty).supportsSimdIntrinsic = tySupportsWarpSimdCombine BackendMetal ty
+mslTyInfoSimdMatchesAuthority _ = Refl
 
 public export
 mslIdentity : AcOp -> Ty -> String

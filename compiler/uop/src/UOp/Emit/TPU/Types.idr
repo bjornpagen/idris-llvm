@@ -740,25 +740,25 @@ finishMlir b = joinWith "\n" (reverse b.linesRev) ++ "\n"
 
 -- 7. Arithmetic Permission Contract, Execution-Rung Tag & Device Binding Plan
 
-||| UOp node flag authorizing FMA contraction ONLY (bit 9; never reduction reordering).
+||| UOp node flag authorizing FMA contraction ONLY (single source of truth in `UOp.Schedule.Spec`).
 public export
 tpuNfFpContract : Bits16
-tpuNfFpContract = 512
+tpuNfFpContract = nfFpContractFlag
 
-||| UOp node flag authorizing reduction reassociation / parallel tree combine (bit 12).
+||| UOp node flag authorizing reduction reassociation / parallel tree combine
+||| (single source of truth in `UOp.Schedule.Spec`).
 public export
 tpuNfReduceReassoc : Bits16
-tpuNfReduceReassoc = 4096
+tpuNfReduceReassoc = nfReduceReassocFlag
 
 ||| Combined UOp node flag authorizing both FMA contraction and reduction
-||| reassociation (`tpuNfFpContract .|. tpuNfReduceReassoc = 4608`) for MXU
-||| `stablehlo.dot_general`.
+||| reassociation for MXU `stablehlo.dot_general` (single source of truth in `UOp.Schedule.Spec`).
 public export
 tpuNfRelaxedMma : Bits16
-tpuNfRelaxedMma = 4608
+tpuNfRelaxedMma = nfRelaxedMmaFlag
 
 ||| Closed arithmetic permission contract parsed ONCE from element dtypes and
-||| `OpReduce` flags so `nfFpContract` (512) and `nfReduceReassoc` (4096) can
+||| `OpReduce` flags so `nfFpContractFlag` and `nfReduceReassocFlag` can
 ||| never be conflated downstream.
 public export
 data TpuArithContract
