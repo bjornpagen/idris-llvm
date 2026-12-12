@@ -21,7 +21,7 @@ import public UOp.Pass.ArraysFuse
 
 %default total
 
--- Canonical GPU / Rangeify node flags matching `core/UOp/Types.h`
+-- Canonical GPU / Rangeify node flags
 
 public export
 nfGpuKernel : Bits16
@@ -318,7 +318,3 @@ runArraysPassWithStats target mod =
       let (fg1, s1) = runArraysOnFn target fg
           (rs1, s2) = go rest
       in (fg1 :: rs1, addArraysStats s1 s2)
-
-public export
-runArraysPass : HwTarget -> UIRModule -> UIRModule
-runArraysPass target mod = Builtin.fst (runArraysPassWithStats target mod)

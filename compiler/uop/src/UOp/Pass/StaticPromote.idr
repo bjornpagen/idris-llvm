@@ -28,10 +28,6 @@ public export
 setStaticFlag : Bits16 -> Bits16
 setStaticFlag fl = fl .|. nfStaticCell
 
-public export
-staticFlagOnZero : isStaticCellFlag (setStaticFlag 0) = True
-staticFlagOnZero = Refl
-
 -- Cached per-module promise-free `STBitSet` (De Morgan dual of `coveredPromise`).
 -- Bit `sid` is 1 iff `sid` is a known sum in `env.sums` with no `in_place`
 -- promise and no reachable `in_place` / `TLArray` field. Unknown sums (and
@@ -195,14 +191,6 @@ promoteFnST pf fg =
           pure ())
         nodes' <- toListSTVec outNodes
         pure ({ nodes := nodes' } fg, tot)
-
-||| Promote closed constant `OpCon` cells in a single function graph.
-public export
-promoteStaticInFn : TypeEnv -> FnGraph -> (FnGraph, Nat)
-promoteStaticInFn tenv fg =
-  runST (\s => do
-    pf <- buildPromFreeST {s} tenv []
-    promoteFnST pf fg)
 
 ||| Run static `.rodata` cell promotion across every function in `mod`.
 public export

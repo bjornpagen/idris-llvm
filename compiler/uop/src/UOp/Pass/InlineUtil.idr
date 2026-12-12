@@ -9,6 +9,7 @@ import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.String
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -17,6 +18,7 @@ import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
+%hide Prelude.(>>)
 %default total
 
 public export
@@ -66,8 +68,22 @@ splitAtN (S k) (x :: xs) =
   let (l, r) = splitAtN k xs in (x :: l, r)
 
 public export
-addUniq : Eq a => a -> List a -> List a
-addUniq x xs = if elem x xs then xs else x :: xs
+mapListST : (a -> ST s b) -> List a -> ST s (List b)
+mapListST _ [] = pure []
+mapListST f xs = do
+  acc <- newSTRef (the (List b) [])
+  forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
+  rev <- readSTRef acc
+  pure (reverse rev)
+
+public export
+filterListST : (a -> ST s Bool) -> List a -> ST s (List a)
+filterListST _ [] = pure []
+filterListST p xs = do
+  acc <- newSTRef (the (List a) [])
+  forEachST xs (\x => do keep <- p x; whenST keep (modifySTRef acc (x ::)))
+  rev <- readSTRef acc
+  pure (reverse rev)
 
 public export
 findStmtIdx : UOpId -> List UOpId -> Maybe Nat
@@ -298,23 +314,6 @@ addDenseNode : Op -> Bits16 -> Ty -> RegionId -> List UOpId -> ArgPayload -> FnG
 addDenseNode op fl ty home src arg fg =
   let nid = length fg.nodes
   in (nid, { nodes := fg.nodes ++ [MkUOpNode nid op fl ty home src arg] } fg)
-
-public export
-killNode : UOpId -> RegionId -> FnGraph -> FnGraph
-killNode uid home fg =
-  { nodes := replaceNode (MkUOpNode uid OpConst 0 TUnit home [] (ArgConst CUnit)) fg.nodes } fg
-
-public export
-replaceAllUses : UOpId -> UOpId -> FnGraph -> FnGraph
-replaceAllUses oldId newId fg =
-  { nodes := map (\nd => { src := map (\s => if s == oldId then newId else s) nd.src } nd) fg.nodes } fg
-
-public export
-reparentRegion : RegionId -> RegionId -> FnGraph -> FnGraph
-reparentRegion oldR newR fg =
-  let nds' = map (\nd => if nd.home == oldR then { home := newR } nd else nd) fg.nodes
-      rgs' = map (\rn => if rn.parent == Just oldR then { parent := Just newR } rn else rn) fg.regions
-  in { nodes := nds', regions := rgs' } fg
 
 public export
 demoteTailCall : UOpId -> RegionId -> Ty -> Op -> ArgPayload -> FnGraph -> FnGraph

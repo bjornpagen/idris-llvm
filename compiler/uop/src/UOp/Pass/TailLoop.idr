@@ -18,13 +18,14 @@ import UOp.Op
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.Borrow
+import public UOp.Pass.InlineUtil
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 
 %hide Prelude.(>>)
 %default total
 
--- Canonical UOpNode bit flags matching `core/UOp/Types.h`
+-- Canonical UOpNode bit flags
 
 public export
 nfMustTail : Bits16
@@ -80,26 +81,6 @@ updateRegionT rn fg = { regions := go fg.regions } fg
     go (x :: xs) = if x.rgnId == rn.rgnId then rn :: xs else x :: go xs
 
 public export
-findStmtIdx : RegionNode -> UOpId -> Maybe Nat
-findStmtIdx rn u = go 0 rn.stmts
-  where
-    go : Nat -> List UOpId -> Maybe Nat
-    go _ [] = Nothing
-    go idx (s :: ss) = if s == u then Just idx else go (S idx) ss
-
-public export
-removeAtIdx : Nat -> List a -> List a
-removeAtIdx _ [] = []
-removeAtIdx Z (_ :: xs) = xs
-removeAtIdx (S k) (x :: xs) = x :: removeAtIdx k xs
-
-public export
-replaceAtIdx : Nat -> a -> List a -> List a
-replaceAtIdx _ _ [] = []
-replaceAtIdx Z v (_ :: xs) = v :: xs
-replaceAtIdx (S k) v (x :: xs) = x :: replaceAtIdx k v xs
-
-public export
 insertAfterIdx : Nat -> a -> List a -> List a
 insertAfterIdx _ v [] = [v]
 insertAfterIdx Z v (x :: xs) = x :: v :: xs
@@ -120,26 +101,6 @@ isValueSubRegionKind RgnRangeBody  = True
 isValueSubRegionKind RgnReduceBody = True
 isValueSubRegionKind RgnUpdateBody = True
 isValueSubRegionKind _             = False
-
--- Tail-recursive ST list helpers (zero __fr)
-
-public export
-mapListST : (a -> ST s b) -> List a -> ST s (List b)
-mapListST _ [] = pure []
-mapListST f xs = do
-  acc <- newSTRef (the (List b) [])
-  forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
-  rev <- readSTRef acc
-  pure (reverse rev)
-
-public export
-filterListST : (a -> ST s Bool) -> List a -> ST s (List a)
-filterListST _ [] = pure []
-filterListST p xs = do
-  acc <- newSTRef (the (List a) [])
-  forEachST xs (\x => do keep <- p x; whenST keep (modifySTRef acc (x ::)))
-  rev <- readSTRef acc
-  pure (reverse rev)
 
 -- Mutable O(1) FnGraph editor (`STFnArena`)
 
@@ -396,18 +357,7 @@ computeDescRgnsST rgnMap rgns rCap anc =
     if rn.rgnId == anc then RgnStopTrue
     else case rn.parent of Nothing => RgnStopFalse; Just _ => RgnFollowParent)
 
-||| True iff returning from `rgnId` returns from the enclosing function (not a
-||| value-producing sub-region such as `RgnLambda`, `RgnMemo`, or `RgnRangeBody`).
-public export
-isFnReturningRegion : FnGraph -> RegionId -> Bool
-isFnReturningRegion fg rgnId = runST (\s => do
-  let rCap = max 1 (nextRegionIdT fg)
-  rMap <- newSTNatMap {s} rCap
-  forEachST fg.regions (\rn => insertNatMap rMap rn.rgnId rn)
-  bs <- computeFnRetRgnsST rMap fg.regions rCap
-  testBitST bs rgnId)
-
--- Exact O(N + E) use-count table & dense node compaction (preserving RegionIds)
+-- Exact O(N + E) use-count table
 
 public export
 countNodeUsesTableST : Nat -> List UOpNode -> ST s (STIdTable s Nat)
@@ -415,30 +365,6 @@ countNodeUsesTableST nCap nodes = do
   tbl <- newSTIdTable (max 1 nCap) (the Nat 0)
   forEachST nodes (\nd => forEachST nd.src (\u => modifyIdTable tbl u S))
   pure tbl
-
-public export
-countNodeUses : FnGraph -> List (UOpId, Nat)
-countNodeUses fg = runST (\s => do
-  let nCap = max 1 (nextNodeIdT fg)
-  tbl <- newSTNatMap {s} nCap
-  forEachST fg.nodes (\nd =>
-    forEachST nd.src (\u => modifyNatMap tbl u (\mc => Just (S (fromMaybe 0 mc)))))
-  toListNatMap tbl)
-
-public export
-useCountOf : UOpId -> List (UOpId, Nat) -> Nat
-useCountOf _ [] = 0
-useCountOf u ((k, n) :: rest) = if u == k then n else useCountOf u rest
-
-public export
-compactRemovedNodes : List UOpId -> FnGraph -> FnGraph
-compactRemovedNodes [] fg = fg
-compactRemovedNodes removed fg = runST (\s => do
-  arena <- loadFnArenaST {s} fg
-  nCap  <- readSTRef arena.nextNode
-  remBS <- newSTBitSet (max 1 nCap)
-  forEachST removed (setBitST remBS)
-  compactFnArenaST arena remBS)
 
 -- Trailing-gap reordering safety checks (for TRMC & AccumLoop) in O(N + E)
 
@@ -477,17 +403,6 @@ collectUnsafeDropTargetsST nodeMap nCap fnParams callNd = do
   pure unsafeBS
 
 public export
-collectUnsafeDropTargets : FnGraph -> UOpNode -> List UOpId
-collectUnsafeDropTargets fg callNd = runST (\s => do
-  let nCap = max 1 (nextNodeIdT fg)
-  nMap <- newSTNatMap {s} nCap
-  forEachST fg.nodes (\nd => insertNatMap nMap nd.nodeId nd)
-  bs <- collectUnsafeDropTargetsST nMap nCap fg.params callNd
-  outRef <- newSTRef (the (List UOpId) [])
-  forEachBitST bs (\u => modifySTRef outRef (u ::))
-  readSTRef outRef)
-
-public export
 isSafeReorderedStmtST : Maybe UOpNode -> STBitSet s -> ST s Bool
 isSafeReorderedStmtST Nothing _ = pure False
 isSafeReorderedStmtST (Just mid) unsafeBS =
@@ -497,17 +412,6 @@ isSafeReorderedStmtST (Just mid) unsafeBS =
        (OpDrop,  [x]) => do u <- testBitST unsafeBS x; pure (not u)
        (OpReset, [x]) => do u <- testBitST unsafeBS x; pure (not u)
        _              => pure False)
-
-public export
-isSafeReorderedStmt : Maybe UOpNode -> List UOpId -> Bool
-isSafeReorderedStmt Nothing _ = False
-isSafeReorderedStmt (Just mid) unsafeDrops =
-  if not (opMayHaveEffect mid.op) || mid.op == OpDup || mid.op == OpCon || mid.op == OpReuse
-    then True
-    else case (mid.op, mid.src) of
-      (OpDrop,  [x]) => not (elem x unsafeDrops)
-      (OpReset, [x]) => not (elem x unsafeDrops)
-      _              => False
 
 public export
 hasCleanTrailingGapST : STNatMap s UOpNode -> Nat -> List (Ty, OwnershipMode) ->
@@ -527,14 +431,6 @@ hasCleanTrailingGapST nodeMap nCap fnParams rn callStmtIdx callId skipPred = do
           safe <- isSafeReorderedStmtST mNd unsafeBS
           unlessST safe (writeSTRef okRef False))
       readSTRef okRef
-
-public export
-hasCleanTrailingGap : FnGraph -> RegionNode -> Nat -> UOpId -> (UOpId -> Bool) -> Bool
-hasCleanTrailingGap fg rn callStmtIdx callId skipPred = runST (\s => do
-  let nCap = max 1 (nextNodeIdT fg)
-  nMap <- newSTNatMap {s} nCap
-  forEachST fg.nodes (\nd => insertNatMap nMap nd.nodeId nd)
-  hasCleanTrailingGapST nMap nCap fg.params rn callStmtIdx callId skipPred)
 
 public export
 hasLoopBlockingOps : FnGraph -> Bool
@@ -595,28 +491,12 @@ wrapFnBodyInStateLoopST arena stateTy stateMode initOp initArg addInitStmt = do
   pure (MkStateLoopInfo newRootR loopR initStateId loopStateId)
 
 public export
-wrapFnBodyInStateLoop : Ty -> OwnershipMode -> Op -> ArgPayload -> Bool -> FnGraph ->
-                        (StateLoopInfo, FnGraph)
-wrapFnBodyInStateLoop stateTy stateMode initOp initArg addInitStmt fg0 = runST (\s => do
-  arena <- loadFnArenaST {s} fg0
-  lp <- wrapFnBodyInStateLoopST arena stateTy stateMode initOp initArg addInitStmt
-  fg1 <- freezeFnArenaST arena
-  pure (lp, fg1))
-
-public export
 rewriteTermToJumpST : STFnArena s -> UOpId -> UOpId -> List UOpId -> RegionId -> ST s ()
 rewriteTermToJumpST arena termId stateVal args loopR = do
   mTn <- lookupNodeST arena termId
   whenJustST mTn (\tn =>
     putNodeST arena ({ op := OpJump, ty := TUnit, flags := 0
                      , src := stateVal :: args, arg := ArgJump loopR } tn))
-
-public export
-rewriteTermToJump : UOpId -> UOpId -> List UOpId -> RegionId -> FnGraph -> FnGraph
-rewriteTermToJump termId stateVal args loopR fg = runST (\s => do
-  arena <- loadFnArenaST {s} fg
-  rewriteTermToJumpST arena termId stateVal args loopR
-  freezeFnArenaST arena)
 
 public export
 rewriteStateLoopExitsST : STFnArena s -> STBitSet s -> StateLoopInfo ->
@@ -651,48 +531,6 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
                       resId <- finishVal rid callId True
                       putNodeST arena (MkUOpNode rn.term OpReturn 0 TUnit rid [resId] ArgNone))
               _ => pure ()))))
-
-public export
-rewriteStateLoopExits : StateLoopInfo -> (RegionId -> Bool) ->
-                        (RegionId -> UOpId -> Bool -> FnGraph -> (UOpId, FnGraph)) ->
-                        FnGraph -> FnGraph
-rewriteStateLoopExits lp skipRgn finishVal fg0 =
-  let rgnIds = map (.rgnId) fg0.regions
-      rCap   = max 1 (nextRegionIdT fg0)
-      fnRetList : List Bool = runST (\s => do
-        rMap <- newSTNatMap {s} rCap
-        forEachST fg0.regions (\rn => insertNatMap rMap rn.rgnId rn)
-        bs <- computeFnRetRgnsST rMap fg0.regions rCap
-        mapListST (testBitST bs) rgnIds)
-  in foldl stepRgn fg0 (zip rgnIds fnRetList)
-  where
-    stepRgn : FnGraph -> (RegionId, Bool) -> FnGraph
-    stepRgn fg (rid, isFnRet) =
-      if rid == lp.newRootR || skipRgn rid || not isFnRet then fg
-      else case lookupRegion rid fg.regions of
-        Nothing => fg
-        Just rn =>
-          case lookupNode rn.term fg.nodes of
-            Nothing => fg
-            Just tc =>
-              case (tc.op, tc.src, tc.arg) of
-                (OpReturn, [v], _) =>
-                  let (resId, fg1) = finishVal rid v False fg
-                  in case lookupNode rn.term fg1.nodes of
-                       Just tn => updateNodeT ({ src := [resId] } tn) fg1
-                       Nothing => fg1
-                (OpTailCall, tcSrc, ArgCall cid nm) =>
-                  if nm == fg.fnName && length tcSrc == length fg.params
-                    then rewriteTermToJump rn.term lp.loopStateId tcSrc lp.loopR fg
-                    else
-                      let (callId, fg1) = appendFreshNode OpCall 0 fg.retTy rid tcSrc (ArgCall cid nm) fg
-                          fg2 = case lookupRegion rid fg1.regions of
-                                  Just rn1 => updateRegionT ({ stmts := rn1.stmts ++ [callId] } rn1) fg1
-                                  Nothing  => fg1
-                          (resId, fg3) = finishVal rid callId True fg2
-                          retNd = MkUOpNode rn.term OpReturn 0 TUnit rid [resId] ArgNone
-                      in updateNodeT retNd fg3
-                _ => fg
 
 -- Interprocedural call-graph Iterative Tarjan SCC in Linear.ST (`STBitMatrix` + `STIdTable` + `STVec`)
 
@@ -879,7 +717,7 @@ sccHasIntraNonTail info scc =
   any (\u => any (\v => elem v scc) (lookupNatAdj u info.nonTailAdj)) scc
 
 ||| Names of functions belonging to a multi-function mutually recursive SCC
-||| containing at least one intra-SCC non-tail call (matching `FrameCycles.cpp`).
+||| containing at least one intra-SCC non-tail call (handled by `UOp.Pass.FrameCycles`).
 public export
 computeMultiFnSccNames : UIRModule -> List String
 computeMultiFnSccNames mod = runST (\s => do

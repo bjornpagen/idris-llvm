@@ -2,8 +2,8 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Exact canonical binary `.uir` wire codec (magic `UIR\x01`).
 |||
-||| Defines the byte-level interchange contract between Idris (`compiler/front/`)
-||| and C++ (`core/`), with total encoder/decoder pairs for every IR entity.
+||| Defines the byte-level interchange contract between `compiler/front/` and
+||| `compiler/uop/`, with total encoder/decoder pairs for every IR entity.
 module UOp.Wire
 
 import Control.WellFounded
@@ -671,7 +671,7 @@ decodeFn (0x55 :: 0x49 :: 0x52 :: 0x01 :: rest) =
 decodeFn _ = Left "bad UIR magic header"
 
 ||| Canonical module-level `.uir` binary container (`"UIRM"`, version 1) shared
-||| between `compiler/front/` (Idris 2) and `core/UOp.cpp` (C++26).
+||| between `compiler/front/` and `compiler/uop/`.
 public export
 uirModMagic : List Bits8
 uirModMagic = [0x55, 0x49, 0x52, 0x4D, 0x01]

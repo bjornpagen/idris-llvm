@@ -102,10 +102,6 @@ mutual
   flattenListAt base fidx (t :: ts) =
     mapPrependField fidx (flattenTreeAt base t) ++ flattenListAt (base + leafCount t) (S fidx) ts
 
-public export
-flattenTree : FlatTree -> List SoAColumn
-flattenTree = flattenTreeAt 0
-
 ||| Result of projecting a field path within a `FlatTree` starting at column offset `base`.
 public export
 data FlatProjResult : Type where
@@ -370,10 +366,6 @@ classifyFlatProduct sums ty = case ty of TSum _ => build ty; TProd _ => build ty
         in Just (MkFlatProduct rt ft (flattenTreeAt 0 ft) (flattenTreeLengthEq 0 ft) ge2)
     build : Ty -> Maybe FlatProduct
     build rootT = parseFlatTree sums sums [] rootT >>= buildWithCount rootT
-
-public export
-classifyModuleFlatProduct : UIRModule -> Ty -> Maybe FlatProduct
-classifyModuleFlatProduct mod = classifyFlatProduct mod.sums
 
 public export
 record SoAStats where

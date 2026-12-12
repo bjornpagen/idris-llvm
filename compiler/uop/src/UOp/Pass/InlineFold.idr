@@ -145,13 +145,6 @@ foldLocalConFieldsST sumTbl fg0 =
         gOut <- readSTRef gRef; anyP <- readSTRef anyPRef
         pure (gOut, anyP))
 
-public export
-foldLocalConFields : UIRModule -> FnGraph -> FnGraph
-foldLocalConFields mod fg = runST (\s => do
-  sumTbl <- buildSumCtorsTblST {s} mod.sums
-  (g, _) <- foldLocalConFieldsST sumTbl fg
-  pure g)
-
 -- 2. Constant switch folding
 
 constKey : UOpNode -> Maybe Integer
@@ -210,7 +203,3 @@ foldConstSwitchesST fg0 =
           pure True)
     gOut <- readSTRef gRef; anyC <- readSTRef anyCRef
     pure (gOut, anyC))
-
-public export
-foldConstSwitches : FnGraph -> (FnGraph, Bool)
-foldConstSwitches fg = runST (\s => foldConstSwitchesST {s} fg)

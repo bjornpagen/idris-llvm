@@ -23,7 +23,7 @@ import UOp.Pass.TailLoop
 %hide Prelude.(>>)
 %default total
 
--- Canonical frame-stack flags & constants matching `core/UOp/Types.h`
+-- Canonical frame-stack flags & constants
 
 public export
 nfFrameStack : Bits16
@@ -58,22 +58,8 @@ layoutTySize : LayoutTable -> Ty -> Nat
 layoutTySize layouts t = (layoutTySizeAlign layouts t).byteSize
 
 public export
-layoutTyAlign : LayoutTable -> Ty -> Align
-layoutTyAlign layouts t = (layoutTySizeAlign layouts t).align
-
-public export
 alignUpWord : Nat -> Nat
 alignUpWord n = alignUp n A8
-
-||| Machine-checked invariant: every frame stack size `alignUpWord off + 8` is
-||| always 8-byte aligned and strictly positive (>= 8 bytes for the tag word).
-public export
-frameSizeAtLeast8 : (off : Nat) -> LTE 8 (alignUpWord off + 8)
-frameSizeAtLeast8 off = go (alignUpWord off)
-  where
-    go : (m : Nat) -> LTE 8 (m + 8)
-    go Z     = LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))
-    go (S k) = lteSuccRight (go k)
 
 -- Frame-cycle SCC metadata & continuation records
 
@@ -97,54 +83,7 @@ record ContRec where
   contName   : String
   contFnIdx  : Nat
 
--- Frame-stack IR builder helpers (pure + O(1) STFnArena variants)
-
-public export
-makeFrameFn : String -> Ty -> FnGraph
-makeFrameFn name retTy =
-  MkFnGraph name [] retTy 0 [] [MkRegionNode 0 Nothing RgnFnBody [] [] 0]
-
-public export
-addFrameFnParam : Ty -> OwnershipMode -> FnGraph -> (UOpId, FnGraph)
-addFrameFnParam ty mode fg =
-  let slot = length fg.params
-      fg1  = { params := fg.params ++ [(ty, mode)] } fg
-      (pid, fg2) = appendFreshNode OpParam 0 ty 0 [] (ArgParamSlot slot mode) fg1
-      fg3  = case lookupRegion 0 fg2.regions of
-               Just r0 => updateRegionT ({ params := r0.params ++ [pid] } r0) fg2
-               Nothing => fg2
-  in (pid, fg3)
-
-public export
-emitConstI64 : RegionId -> Integer -> FnGraph -> (UOpId, FnGraph)
-emitConstI64 r val fg =
-  appendFreshNode OpConst 0 (TInt W64 Signed) r [] (ArgConst (CBits W64 Signed (maskBits W64 val))) fg
-
-public export
-emitConstUnit : RegionId -> FnGraph -> (UOpId, FnGraph)
-emitConstUnit r fg =
-  appendFreshNode OpConst 0 TUnit r [] (ArgConst CUnit) fg
-
-public export
-emitFrameOp : RegionId -> Ty -> FrameKind -> Nat -> List UOpId -> Bool -> FnGraph -> (UOpId, FnGraph)
-emitFrameOp r ty fk bytesOrOff srcs addStmt fg =
-  let (nid, fg1) = appendFreshNode OpFrameOp nfFrameStack ty r srcs (ArgFrame fk bytesOrOff) fg
-      fg2 = if not addStmt then fg1
-            else case lookupRegion r fg1.regions of
-              Just rn => updateRegionT ({ stmts := rn.stmts ++ [nid] } rn) fg1
-              Nothing => fg1
-  in (nid, fg2)
-
-public export
-emitSubI64 : RegionId -> UOpId -> Nat -> FnGraph -> (UOpId, FnGraph)
-emitSubI64 r lhs imm fg =
-  let (cId, fg1) = emitConstI64 r (cast imm) fg
-  in appendFreshNode OpAlu 0 (TInt W64 Signed) r [lhs, cId] (ArgAlu AluSub) fg1
-
-public export
-emitFrameTailCall : RegionId -> List UOpId -> String -> FnGraph -> (UOpId, FnGraph)
-emitFrameTailCall r args callee fg =
-  appendFreshNode OpTailCall (nfMustTail .|. nfFrameStack) TUnit r args (ArgCall 0 callee) fg
+-- Frame-stack IR builder helpers (O(1) STFnArena)
 
 public export
 addFrameFnParamST : STFnArena s -> Ty -> OwnershipMode -> ST s UOpId
@@ -269,10 +208,6 @@ packCapMetas (c :: cs) off =
        else let off1 = alignUp off c.capSA.align
                 (st, uc, finOff) = packCapMetas cs (off1 + sz)
             in ((c.capUid, off1, c.capTy) :: st, uc, finOff)
-
-buildMemberMap : List SccMember -> StrMap SccMember -> StrMap SccMember
-buildMemberMap [] acc = acc
-buildMemberMap (m :: ms) acc = buildMemberMap ms (smInsert m.origName m acc)
 
 -- Split ONE cyclic non-tail `OpCall` in `fg0` into a frame-stack push + tailcall + continuation fn
 
@@ -604,10 +539,3 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
                 unlessST (inTr && not inSd) (deleteNodeST callerArena nd.nodeId)))
       callerUpdated <- freezeFnArenaST callerArena
       pure (Just (MkSplitResult callerUpdated contFg contRec callRetTy))
-
-public export
-splitOneCyclicCallSite : Nat -> Nat -> Nat -> List SccMember -> LayoutTable -> FnGraph ->
-                         Maybe SplitResult
-splitOneCyclicCallSite sccId nextTag newContFnIdx members layouts fg0 =
-  let memMap = buildMemberMap members smEmpty
-  in runST (\s => splitOneCyclicCallSiteST {s} sccId nextTag newContFnIdx memMap layouts fg0)

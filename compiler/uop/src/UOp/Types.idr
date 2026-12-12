@@ -507,45 +507,7 @@ Eq Repr where
   RPacked   == RPacked   = True
   _         == _         = False
 
--- Niche sum layouts & count-free sentinel model
-
-public export
-record Niche where
-  constructor MkNiche
-  first : Nat
-  count : Nat
-
-public export
-cellPointerNiche : Niche
-cellPointerNiche = MkNiche 0 2
-
-public export
-bigWordNiche : Niche
-bigWordNiche = MkNiche 0 1
-
-public export
-data SumLayout : Type where
-  Single : SumLayout
-  Tagged : Width -> SumLayout
-  Niched : (slot : Nat) -> (untaggedCtor : Nat) -> (firstNiche : Nat) -> (nicheCount : Nat) -> SumLayout
-
-public export
-Eq SumLayout where
-  Single == Single = True
-  Tagged w1 == Tagged w2 = w1 == w2
-  Niched s1 u1 f1 c1 == Niched s2 u2 f2 c2 =
-    s1 == s2 && u1 == u2 && f1 == f2 && c1 == c2
-  _ == _ = False
-
-||| Encode a constructor index into its runtime niche word.
-||| Returns `Nothing` for the untagged payload constructor and `Just (firstNiche + off)`
-||| for every atom constructor.
-public export
-encodeNicheTag : (untaggedCtor : Nat) -> (firstNiche : Nat) -> (ctor : Nat) -> Maybe Nat
-encodeNicheTag untagged firstNiche ctor =
-  if ctor == untagged then Nothing
-  else if ctor < untagged then Just (firstNiche + ctor)
-  else Just (firstNiche + minus ctor 1)
+-- Niche decoding & count-free sentinel model
 
 ||| Decode a raw word back to its constructor index.
 public export
@@ -863,12 +825,6 @@ computeSendMap env =
   iterateSumMap env.sums
     (stepSumMap True env.sums (\sm, vals => all (sendMapStepList env vals) sm.ctors))
     (initSumMap True env.sums)
-
-public export
-sendFixpoint : TypeEnv -> List (Nat, Bool)
-sendFixpoint env =
-  let m = computeSendMap env
-  in map (\sm => (sm.sumId, lookupMapVal False sm.sumId m)) env.sums
 
 -- Dual reachability DFS for `not . isSendTy` (returns True iff a `!Send` witness is reachable).
 mutual

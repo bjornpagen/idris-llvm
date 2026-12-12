@@ -51,10 +51,6 @@ runSoAUnboxFnWithStats sums fg0 =
       stF <- readSTRef accRef
       pure (fgF, stF))
 
-public export
-runSoAUnboxFn : List (Nat, List (List Ty)) -> FnGraph -> FnGraph
-runSoAUnboxFn sums fg = Builtin.fst (runSoAUnboxFnWithStats sums fg)
-
 ||| Run Struct-of-Arrays unboxing across every function in a `UIRModule`.
 public export
 runSoAUnboxWithStats : UIRModule -> (UIRModule, SoAStats)
@@ -68,7 +64,3 @@ runSoAUnboxWithStats mod =
       let (fg1, s1) = runSoAUnboxFnWithStats mod.sums fg
           (rs1, s2) = go rest
       in (fg1 :: rs1, addSoAStats s1 s2)
-
-public export
-runSoAUnbox : UIRModule -> UIRModule
-runSoAUnbox mod = Builtin.fst (runSoAUnboxWithStats mod)

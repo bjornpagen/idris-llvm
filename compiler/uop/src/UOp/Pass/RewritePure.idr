@@ -350,10 +350,6 @@ foldBuiltinExtCallWithTy SymStrCmp _ [CStr a, CStr b] =
   in Just (canonicalBits W32 Signed r)
 foldBuiltinExtCallWithTy _ _ _ = Nothing
 
-public export
-foldBuiltinExtCall : BuiltinSym -> List ConstVal -> Maybe ConstVal
-foldBuiltinExtCall bs args = foldBuiltinExtCallWithTy bs (builtinExtSym bs).ret args
-
 -- Pure algebraic simplification (closed outcome ADT replaces in-place mutation + Maybe)
 
 public export
@@ -571,7 +567,3 @@ trySimplifyPureWith getNd resolve sc nd =
         AluULt => if x == y then SimpConst TBool (CBool False) else SimpNone
         _ => SimpNone
     tryAluAlgebra _ _ _ _ = SimpNone
-
-public export
-trySimplifyPure : FnGraph -> (UOpId -> UOpId) -> ScopeStack -> UOpNode -> SimplifyOutcome
-trySimplifyPure fg = trySimplifyPureWith (\u => lookupNode u fg.nodes)

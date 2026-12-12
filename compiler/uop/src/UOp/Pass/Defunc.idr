@@ -198,8 +198,3 @@ defunctionalizeModuleWithStats mod0 =
          lamCnt <- readSTRef lamCntRef; appCnt <- readSTRef appCntRef; dispCnt <- readSTRef dispCntRef
          pure (MkUIRModule mod1.entryName sumsTyped fnsPromoted,
                MkDefuncStats lamCnt appCnt sumsCreated dispCnt))
-
-||| Pure closure defunctionalization pass (`PhPreDefunc -> PhPostDefunc`).
-public export
-defunctionalizeModule : UIRModule -> UIRModule
-defunctionalizeModule m = Builtin.fst (defunctionalizeModuleWithStats m)

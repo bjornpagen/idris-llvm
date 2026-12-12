@@ -19,6 +19,7 @@ import UOp.Wire
 import UOp.Op
 import UOp.Typed
 import UOp.Types
+import UOp.Pass.InlineUtil
 import UOp.Pass.STTables
 import public UOp.Pass.Zone
 import public UOp.Pass.RewritePure
@@ -61,13 +62,6 @@ record RwST (0 s : Type) where
   rgnCap : Nat; nextId : STRef s UOpId; aliases : STNatMap s UOpId
   resetTargets : STBitSet s; pureDone : STNatMap s ()
   foldedRef, csedRef, guardsRef, switchesRef : STRef s Nat
-
-mapListST : (a -> ST s b) -> List a -> ST s (List b)
-mapListST _ [] = pure []
-mapListST f xs = do
-  acc <- newSTRef (the (List b) [])
-  forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
-  map reverse (readSTRef acc)
 
 resolveSt : RwST s -> UOpId -> ST s UOpId
 resolveSt st u = do n <- readSTRef st.nextId; resolveAliasST (S n) st.aliases u
@@ -433,12 +427,6 @@ rewriteFnWithEffects tenv fnEff fnWrites fg =
   in (sinkConToUses fg2, { dced := dcedCnt } stRaw)
 
 public export
-rewriteFn : TypeEnv -> FnGraph -> (FnGraph, RewriteStats)
-rewriteFn tenv fg =
-  let effMap = computeFnEffectsMap tenv [fg]; wrMap = computeFnWritesMemMap [fg]
-  in rewriteFnWithEffects tenv (\nm => fromMaybe pureEff (lookup nm effMap)) (\nm => fromMaybe True (lookup nm wrMap)) fg
-
-public export
 moduleTypeEnv : UIRModule -> TypeEnv
 moduleTypeEnv m = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums) []
 
@@ -449,7 +437,3 @@ rewriteModuleWithStats m =
       fnEff = \nm => fromMaybe pureEff (lookup nm effMap); fnWr = \nm => fromMaybe True (lookup nm wrMap)
       (fnsRev, st) = foldl (\(acc, s), fg => let (f1, s1) = rewriteFnWithEffects tenv fnEff fnWr fg in (f1 :: acc, addRewriteStats s s1)) ([], zeroRewriteStats) m.fns
   in ({ fns := reverse fnsRev } m, st)
-
-public export
-rewriteModule : UIRModule -> UIRModule
-rewriteModule m = Builtin.fst (rewriteModuleWithStats m)

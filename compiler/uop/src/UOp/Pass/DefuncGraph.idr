@@ -10,7 +10,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.Op
 import UOp.Pass.DefuncTypes
-import UOp.Pass.Layout
+import public UOp.Pass.InlineUtil
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -50,26 +50,12 @@ indexFrom _ []        = []
 indexFrom i (x :: xs) = (i, x) :: indexFrom (S i) xs
 
 public export
-lookupIdMap : Nat -> List (Nat, Nat) -> Nat
-lookupIdMap x [] = x
-lookupIdMap x ((k, v) :: rest) = if x == k then v else lookupIdMap x rest
-
-public export
 maxNodeCap : List UOpNode -> Nat
 maxNodeCap = foldl (\m, nd => max m (S nd.nodeId)) 0
 
 public export
 maxRgnCap : List RegionNode -> Nat
 maxRgnCap = foldl (\m, rn => max m (S rn.rgnId)) 0
-
-public export
-mapListST : (a -> ST s b) -> List a -> ST s (List b)
-mapListST _ [] = pure []
-mapListST f xs = do
-  acc <- newSTRef (the (List b) [])
-  forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
-  rev <- readSTRef acc
-  pure (reverse rev)
 
 public export
 lookupIdST : STTable s Nat -> Nat -> ST s Nat
@@ -129,13 +115,6 @@ remapArgRegionsST rm (ArgRange ax r)      = do r' <- lookupIdST rm r; pure (ArgR
 remapArgRegionsST rm (ArgReduce ac r)     = do r' <- lookupIdST rm r; pure (ArgReduce ac r')
 remapArgRegionsST rm (ArgArrayUpdate r)   = do r' <- lookupIdST rm r; pure (ArgArrayUpdate r')
 remapArgRegionsST _  a                    = pure a
-
-public export
-remapArgRegions : List (RegionId, RegionId) -> ArgPayload -> ArgPayload
-remapArgRegions pairs arg = runST (\s => do
-  rm <- newSTTable {s} (length pairs)
-  forEachST pairs (\(k, v) => insertST rm k v)
-  remapArgRegionsST rm arg)
 
 public export
 regionDepthST : Nat -> STTable s RegionNode -> RegionId -> ST s Nat
@@ -201,37 +180,6 @@ inSameValueBodyST limit rm bodyRgn start = do
   readSTRef resRef
 
 public export
-isInSubtree : FnGraph -> RegionId -> RegionId -> Bool
-isInSubtree fg start anc = runST (\s => do
-  rm <- loadRgnTableST {s} fg.regions
-  curRef <- newSTRef (Just start)
-  resRef <- newSTRef False
-  whileFuelST (S (length fg.regions)) (do
-    mr <- readSTRef curRef
-    case mr of
-      Nothing => pure False
-      Just r  =>
-        ifST (r == anc)
-          (do writeSTRef resRef True; writeSTRef curRef Nothing; pure False)
-          (do mrn <- lookupST rm r
-              case mrn of
-                Nothing => do writeSTRef curRef Nothing; pure False
-                Just rn => do writeSTRef curRef rn.parent; pure (isJust rn.parent)))
-  readSTRef resRef)
-
-public export
-regionDepth : FnGraph -> RegionId -> Nat
-regionDepth fg start = runST (\s => do
-  rm <- loadRgnTableST {s} fg.regions
-  regionDepthST (length fg.regions) rm start)
-
-public export
-isFnReturningRegion : FnGraph -> RegionId -> Bool
-isFnReturningRegion fg start = runST (\s => do
-  rm <- loadRgnTableST {s} fg.regions
-  isFnReturningRegionST (S (length fg.regions)) fg.root rm start)
-
-public export
 compactFnGraphST : FnGraph -> STBitSet s -> STBitSet s -> ST s FnGraph
 compactFnGraphST fg rmNodeBits rmRgnBits = do
   rMap <- newSTTable (maxRgnCap fg.regions)
@@ -279,12 +227,3 @@ compactFnGraphST fg rmNodeBits rmRgnBits = do
   nsOut <- toListSTVec outNodes
   rsOut <- toListSTVec outRgns
   pure (MkFnGraph fg.fnName fg.params fg.retTy newRoot nsOut rsOut)
-
-public export
-compactFnGraph : FnGraph -> List UOpId -> List RegionId -> FnGraph
-compactFnGraph fg rmNodes rmRgns = runST (\s => do
-  rmN <- newSTBitSet {s} (maxNodeCap fg.nodes)
-  rmR <- newSTBitSet {s} (maxRgnCap fg.regions)
-  forEachST rmNodes (setBitST rmN)
-  forEachST rmRgns  (setBitST rmR)
-  compactFnGraphST fg rmN rmR)

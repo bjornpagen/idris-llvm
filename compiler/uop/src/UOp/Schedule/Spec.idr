@@ -11,6 +11,7 @@ import Data.List
 import Data.Nat
 import UOp.Bits
 import UOp.Op
+import public UOp.Pass.InlineUtil
 import UOp.TargetProofs
 import UOp.Types
 
@@ -130,18 +131,6 @@ hwProfileFor HwAppleM6 = mkProfile HwAppleM6 2400  9600  400 1    32  1  12 1  2
 hwProfileFor HwAmdZen3 = mkProfile HwAmdZen3 640   640   64  1    16  1  8  1  33554432 250
 hwProfileFor HwMetalM6 = mkProfile HwMetalM6 16000 32000 400 1024 128 32 40 32 25165824 3500
 hwProfileFor HwPtxSm86 = mkProfile HwPtxSm86 35580 71000 936 1024 255 32 82 48 6291456  6000
-
-||| Map any `UOp.TargetProofs.HwTarget` onto its closest `HwProfile`.
-public export
-hwProfileFromTarget : HwTarget -> HwProfile
-hwProfileFromTarget t =
-  case t.backend of
-    BackendMetal => hwProfileFor HwMetalM6
-    BackendPTX   => hwProfileFor HwPtxSm86
-    BackendLLVM  =>
-      if t.mmaM > 0 || t.hasDmp
-        then hwProfileFor HwAppleM6
-        else hwProfileFor HwAmdZen3
 
 -- 2. Closed Scheduling Language ADT (Zero Strings, Zero New UOp Opcodes)
 
@@ -444,13 +433,6 @@ shapeForKind KGemmBiasRelu       = shapeGemmBiasRelu
 shapeForKind KOnlineSoftmax      = shapeOnlineSoftmax
 shapeForKind KLayerNorm          = shapeLayerNorm
 shapeForKind KFlashAttentionTile = shapeFlashAttention
-
--- Small helper for indexing lists by `Nat` cleanly
-public export
-nthList : Nat -> List a -> Maybe a
-nthList _     []        = Nothing
-nthList Z     (x :: _)  = Just x
-nthList (S k) (_ :: xs) = nthList k xs
 
 public export
 replaceAt : Nat -> a -> List a -> List a

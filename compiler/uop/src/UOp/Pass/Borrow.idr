@@ -89,45 +89,6 @@ isTrackedLayoutTy t layouts =
     anyTracked [] = False
     anyTracked (e :: es) = isTrackedLayoutTy e layouts || anyTracked es
 
-||| Structural ownership classification of a UOp node's result.
-public export
-classifyValue : UOpNode -> LayoutTable -> ValOwnKind
-classifyValue nd layouts =
-  if not (isTrackedLayoutTy nd.ty layouts) || isImmortalVal nd then VOUnmanaged
-  else case nd.op of
-    OpParam      => case nd.arg of ArgParamSlot _ Borrow => VOBorrowed; _ => VOOwned
-    OpCon        => VOOwned
-    OpReuse      => VOOwned
-    OpReset      => VOOwned
-    OpAlloc      => VOOwned
-    OpArrayBuild => VOOwned
-    OpMemoDelay  => VOOwned
-    OpMemoForce  => VOOwned
-    OpExchange   => VOOwned
-    OpCall       => VOOwned
-    OpExtCall    => VOOwned
-    OpApply      => VOOwned
-    OpLambda     => VOOwned
-    OpHole       => case nd.arg of ArgHole HoleTake => VOOwned; _ => VOUnmanaged
-    OpCast       => case nd.ty of TBig => VOOwned; _ => VOBorrowedView
-    OpField      => VOBorrowedView
-    OpLoad       => VOBorrowedView
-    OpArrayIndex => VOBorrowedView
-    OpArrayView  => VOBorrowedView
-    OpWhere      => VOBorrowedView
-    OpGuard      => VOBorrowedView
-    OpReduce     => VOBorrowedView
-    OpFrameOp    => VOBorrowedView
-    _            => VOUnmanaged
-
-||| Machine-checked invariant: pure-atom sum types (`maxCellBytes == 0`) are
-||| never RC-tracked, so Perceus inserts zero `OpDup`/`OpDrop` on enum values.
-public export
-pureAtomSumUntracked : (sid : Nat) -> (layouts : LayoutTable) -> (si : SumLayoutInfo) ->
-                       findSum sid layouts = Just si -> si.maxCellBytes = 0 ->
-                       isTrackedLayoutTy (TSum sid) layouts = False
-pureAtomSumUntracked sid layouts si fEq zEq = rewrite fEq in rewrite zEq in Refl
-
 -- Shared flat Linear.ST helpers (one source of truth across Borrow, StaticPromote, PerceusLive, Perceus)
 
 public export maxNodeCap : List UOpNode -> Nat -> Nat

@@ -505,7 +505,7 @@ symIdRoundtrip SymStrPutU                 = Refl
 symIdRoundtrip SymStrPutD                 = Refl
 symIdRoundtrip SymStrPutB                 = Refl
 
--- Compact ABI descriptor builders matching core/UOp/ExtSym.cpp
+-- Compact ABI descriptor builders for canonical runtime symbols
 
 public export
 ti32 : Ty
@@ -739,10 +739,6 @@ allBuiltinSyms =
   ]
 
 public export
-builtinSymCount : length UOp.ExtSym.allBuiltinSyms = 116
-builtinSymCount = Refl
-
-public export
 symFromName : String -> Maybe BuiltinSym
 symFromName nm = go allBuiltinSyms
   where
@@ -772,10 +768,6 @@ symIoPutStr = builtinExtSym SymIoPutStr
 public export
 symIoPutChar : ExtSym
 symIoPutChar = builtinExtSym SymIoPutChar
-
-public export
-symIoPutS : ExtSym
-symIoPutS = builtinExtSym SymIoPutS
 
 public export
 symExit : ExtSym
@@ -877,26 +869,6 @@ symBigCmp = builtinExtSym SymBigCmp
 public export
 symNatFromBig : ExtSym
 symNatFromBig = builtinExtSym SymNatFromBig
-
-public export
-symToInt : ExtSym
-symToInt = builtinExtSym SymToInt
-
-public export
-symArenaOpen : ExtSym
-symArenaOpen = builtinExtSym SymArenaOpen
-
-public export
-symArenaClose : ExtSym
-symArenaClose = builtinExtSym SymArenaClose
-
-public export
-symMemrefCopy : ExtSym
-symMemrefCopy = builtinExtSym SymMemrefCopy
-
-public export
-symShardFork : ExtSym
-symShardFork = builtinExtSym SymShardFork
 
 public export
 coreExtSyms : List ExtSym

@@ -318,7 +318,3 @@ simplifyJoinsST fg0 =
                 Nothing => pure False)
         gOut <- readSTRef gRef; cnt <- readSTRef cntRef
         pure (gOut, cnt))
-
-public export
-simplifyJoins : FnGraph -> (FnGraph, Nat)
-simplifyJoins fg = runST (\s => simplifyJoinsST {s} fg)

@@ -3,8 +3,7 @@
 ||| End-to-end verification suite for `UOp.Pass.Tail` (`NF_MUST_TAIL`,
 ||| self-tail loops, TRMC `OpHole`+`OpLoop`, `AccumLoop`) and
 ||| `UOp.Pass.Pipeline` (`Defunc -> Rewrite -> Layout -> Borrow -> Perceus -> Tail`),
-||| including a multi-function `UIRM\x01` demo that executes natively through LLVM
-||| with all C++ middle-end passes skipped.
+||| including a multi-function `UIRM\x01` demo for direct native LLVM emission.
 module UOp.Pass.TestPipe
 
 import Data.Bits
@@ -508,34 +507,7 @@ runTailAndPipelineSuite = do
 
   Right [t1, t2, t3, t4, t5, t6, t6a, t6b, t6c, t7, t8, t9, t10, t11, t12, t13, t14, t14a, t14b, t15, t16]
 
--- Binary UIRM\x01 reader & writer (works identically on Chez AND native idris-llvm!)
-
-readBytesRaw : String -> IO (Either String (List Bits8))
-readBytesRaw path = do
-  Right fh <- openFile path Read
-    | Left err => pure (Left ("failed opening " ++ path ++ ": " ++ show err))
-  Right sz <- fileSize fh
-    | Left err => do closeFile fh; pure (Left ("failed sizing " ++ path ++ ": " ++ show err))
-  let cap = if sz > 0 then sz else 0
-  if cap == 0
-    then do closeFile fh; pure (Right [])
-    else do
-      Just buf <- newBuffer cap
-        | Nothing => do closeFile fh; pure (Left ("failed allocating " ++ show cap ++ "-byte read buffer"))
-      res <- readBufferData fh buf 0 cap
-      closeFile fh
-      case res of
-        Left err  => pure (Left ("failed reading " ++ path ++ ": " ++ show err))
-        Right got => do
-          let n : Nat = if got > 0 then cast got else 0
-          bs <- drainBuf buf n []
-          pure (Right bs)
-  where
-    drainBuf : Buffer -> Nat -> List Bits8 -> IO (List Bits8)
-    drainBuf _ Z acc = pure acc
-    drainBuf buf (S k) acc = do
-      b <- getBits8 buf (cast k)
-      drainBuf buf k (b :: acc)
+-- Binary UIRM\x01 writer (works identically on Chez AND native idris-llvm)
 
 writeBytesRaw : String -> List Bits8 -> IO (Either String ())
 writeBytesRaw path bytes = do
@@ -553,7 +525,7 @@ writeBytesRaw path bytes = do
 
 ||| Compile `mkFullPipelineDemoMod` through the complete pure Idris 2 middle-end
 ||| (`UOp.Pass.Pipeline.compileMiddleEndToUirm`) and write the verified `PhPostFrames`
-||| `UIRM\x01` binary file to `outPath` for direct LLVM codegen (`--skip-pass=...`).
+||| `UIRM\x01` binary file to `outPath` for direct LLVM codegen.
 public export
 emitDemoUirm : String -> IO (Either String String)
 emitDemoUirm outPath =
@@ -564,24 +536,3 @@ emitDemoUirm outPath =
         | Left ioErr => pure (Left ioErr)
       pure (Right ("WROTE " ++ show (length bytes) ++ " bytes UIRM v1 to " ++ outPath
                    ++ " | " ++ show res.stats))
-
-||| Read any binary `UIRM\x01` file produced by `idris-llvm-front`, run the
-||| complete pure Idris 2 middle-end (`UOp.Pass.Pipeline.compileMiddleEndToUirm`),
-||| and write the verified `PhPostFrames` `UIRM\x01` binary file to `outPath`.
-public export
-optUirmFile : String -> String -> IO (Either String String)
-optUirmFile inPath outPath = do
-  Right inBytes <- readBytesRaw inPath
-    | Left ioErr => pure (Left ioErr)
-  case decodeModule inBytes of
-    Left decErr => pure (Left ("decode failed on " ++ inPath ++ ": " ++ decErr))
-    Right mod0  =>
-      case compileMiddleEndToUirm targetAppleM6 mod0 of
-        Left pipeErr => pure (Left (show pipeErr))
-        Right (outBytes, res) => do
-          Right () <- writeBytesRaw outPath outBytes
-            | Left ioErr => pure (Left ioErr)
-          pure (Right ("OPT " ++ inPath ++ " (" ++ show (length inBytes) ++ "B -> "
-                       ++ show (length outBytes) ++ "B, "
-                       ++ show (length mod0.fns) ++ "->" ++ show (length res.postTail.mod.fns) ++ " fns) | "
-                       ++ show res.stats))

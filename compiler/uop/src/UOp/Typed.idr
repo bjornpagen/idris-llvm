@@ -197,14 +197,6 @@ public export
 data Witness : GuardKind -> List Ty -> Ty -> Type where
   MkWitness : (v : Var ctx t) -> Witness g ctx t
 
-public export
-weakenVar : Var ctx t -> Var (u :: ctx) t
-weakenVar = There
-
-public export
-weakenWitness : Witness g ctx t -> Witness g (u :: ctx) t
-weakenWitness (MkWitness v) = MkWitness (There v)
-
 ||| Strictly typed mutable storage targets for `SLoad` / `SStore`.
 ||| Eliminates fake `idx = 0` on `IORef` and forbids passing `THolePtr` or scalars.
 public export

@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Exact Perceus DUP/DROP insertion, FBIP Reset+Reuse pairing (same-region and
 ||| cross-region switch-arm trees using target-exact 2-pass physical cell byte
-||| sizes matching `core/Mem/Layout.cpp`), dead-parameter stripping, uniqueness
+||| sizes from `UOp.Pass.Layout`), dead-parameter stripping, uniqueness
 ||| promise verification, and top-level `runMemoryPass` orchestration on `Linear.ST`.
 module UOp.Pass.Perceus
 
@@ -664,25 +664,6 @@ materializeFnST fg nTbl rTbl newVec = do
   ns' <- toListSTVec outNodes; rs' <- toListSTVec outRgns
   pure ({ nodes := ns', regions := rs' } fg)
 
-public export
-runReusePairing : LayoutTable -> FnGraph -> MemoryStats -> (FnGraph, MemoryStats)
-runReusePairing layouts fg0 st0 =
-  if isNil fg0.nodes || isNil fg0.regions then (fg0, st0)
-  else runST (\s => do
-    (sumTbl, sumCap) <- buildSumLayoutTblST {s} layouts
-    reuseTbl <- buildReuseTableST sumTbl sumCap layouts
-    let nCap = maxNodeCap fg0.nodes 1; rCap = maxRgnCap fg0.regions 1
-    nTbl <- newSTTable nCap; rTbl <- newSTTable rCap
-    forEachST fg0.nodes (\nd => insertST nTbl nd.nodeId nd)
-    forEachST fg0.regions (\rn => insertST rTbl rn.rgnId rn)
-    nxtRef <- newSTRef nCap; newVec <- newSTVec 16; cnts <- newMemCounters st0
-    let env = MkFnMutEnv fg0.retTy nTbl rTbl nxtRef newVec (length fg0.regions) rCap cnts
-    runReusePairingOnEnvST env reuseTbl (map (.rgnId) fg0.regions)
-    st1 <- readMemStats st0.borrowParams cnts
-    ifST (st1.resetsInserted == st0.resetsInserted) (pure (fg0, st1)) $ do
-      fg' <- materializeFnST fg0 nTbl rTbl newVec
-      pure (fg', st1))
-
 -- 3. Dead-parameter stripping in Linear.ST
 
 totalModuleParams : List FnGraph -> Nat
@@ -820,9 +801,8 @@ listAtU _ [] = Nothing
 listAtU Z (x :: _) = Just x
 listAtU (S k) (_ :: xs) = listAtU k xs
 
-||| Total interprocedural uniqueness-promise verifier (exact mirror of C++
-||| `Reuse.cpp` `checkUniquenessPromises`). Refuses any call or suspension
-||| capture that passes a shared value to an in-place rebuilding parameter.
+||| Total interprocedural uniqueness-promise verifier. Refuses any call or
+||| suspension capture that passes a shared value to an in-place rebuilding parameter.
 public export
 checkUniquenessPromises : UIRModule -> Either UniquenessRefusal ()
 checkUniquenessPromises mod =
@@ -1064,12 +1044,6 @@ runMemoryModule mod layouts borrowCnt =
       _ <- pushSTVec outFns fg'; pure ())
     fns' <- toListSTVec outFns; st <- readMemStats borrowCnt counters
     pure ({ fns := fns' } mod, st))
-
-||| Run Perceus RC insertion + FBIP Reset/Reuse pairing WITHOUT borrow inference
-||| (preserves caller-specified parameter ownership modes).
-public export
-runMemoryPassNoBorrow : UIRModule -> LayoutTable -> (UIRModule, MemoryStats)
-runMemoryPassNoBorrow mod layouts = runMemoryModule mod layouts 0
 
 ||| Full memory pass: dead-parameter stripping -> interprocedural borrow inference
 ||| -> floating heap-read anchoring -> Perceus DUP/DROP insertion -> FBIP Reset/Reuse pairing.

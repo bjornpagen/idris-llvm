@@ -199,11 +199,6 @@ anchorFloatingHeapReadsST sumTbl fg =
       rgns' <- toListSTVec outRgns
       pure ({ regions := rgns' } fg)
 
-public export
-anchorFloatingHeapReads : FnGraph -> LayoutTable -> FnGraph
-anchorFloatingHeapReads fg layouts =
-  runST (\s => do (sumTbl, _) <- buildSumLayoutTblST {s} layouts; anchorFloatingHeapReadsST sumTbl fg)
-
 -- 2. Operand borrow/consume classification (ZERO string comparisons for ExtSym!)
 
 public export

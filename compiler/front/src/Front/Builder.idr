@@ -44,7 +44,7 @@ record FnBuilder where
   scopes          : ScopedTable
   savedScopes     : List ScopedTable
 
-||| Typed external C runtime symbol matching `core/UOp/ExtSym.cpp` dense IDs.
+||| Typed external C runtime symbol matching `UOp.ExtSym` dense IDs.
 public export
 record RtSym where
   constructor MkRtSym

@@ -11,6 +11,7 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Pass.Rewrite
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -44,10 +45,6 @@ Show DefuncStats where
         ++ ", applies=" ++ show s.appliesDispatched
         ++ ", sums=" ++ show s.sumsCreated
         ++ ", dispatchFns=" ++ show s.dispatchFnsCreated ++ ")"
-
-public export
-moduleTypeEnv : UIRModule -> TypeEnv
-moduleTypeEnv m = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums) []
 
 public export
 moduleFnSigs : UIRModule -> List FnSig

@@ -52,10 +52,6 @@ Show TailStats where
         ++ ", trmc=" ++ show s.trmcLoopsLowered
         ++ ", accum=" ++ show s.accumLoopsLowered ++ "}"
 
-public export
-zeroTailStats : TailStats
-zeroTailStats = MkTailStats 0 0 0 0
-
 -- 1. Trailing `Call + Return` -> `OpTailCall` promotion & `NF_MUST_TAIL` marking
 
 buildFnSigMap : List FnGraph -> StrMap (Ty, Nat) -> StrMap (Ty, Nat)
@@ -410,14 +406,14 @@ lowerAccumInFnST fg0 =
                        dropAcc <- appendFreshNodeST arena OpDrop 0 TUnit arm.rgnId [lp.loopStateId] (ArgDrop DropFull)
                        mArn <- lookupRegionST arena arm.rgnId
                        whenJustST mArn (\arn =>
-                         let stmts1 = case findStmtIdx arn arm.combId of
+                         let stmts1 = case findStmtIdx arm.combId arn.stmts of
                                         Just cPos => insertAfterIdx cPos dropAcc arn.stmts
                                         Nothing   => arn.stmts ++ [dropAcc]
                          in putRegionST arena ({ stmts := stmts1 } arn))
                  mArn2 <- lookupRegionST arena arm.rgnId
                  whenJustST mArn2 (\arn => do
-                   let stmts1 = case findStmtIdx arn arm.callId of
-                                  Just pos => removeAtIdx pos arn.stmts
+                   let stmts1 = case findStmtIdx arm.callId arn.stmts of
+                                  Just pos => removeAt pos arn.stmts
                                   Nothing  => arn.stmts
                    putRegionST arena ({ stmts := stmts1 } arn)
                    rewriteTermToJumpST arena arn.term arm.combId callArgs lp.loopR)
@@ -439,12 +435,6 @@ lowerAccumInFnST fg0 =
              fgOut <- compactFnArenaST arena removedBS
              pure (Just fgOut)
          _ => pure Nothing
-
-||| Lower self-recursive associative/commutative integer or `TBig` functions
-||| (e.g., `sumList`, `lenList`, `prodList`) into constant-stack accumulator loops.
-public export
-lowerAccumInFn : FnGraph -> Maybe FnGraph
-lowerAccumInFn fg0 = runST (\s => lowerAccumInFnST {s} fg0)
 
 -- 3. Top-level Tail pass orchestration
 
@@ -492,7 +482,3 @@ runTailPassWithStats mod0 layouts =
     trmcCnt <- readSTRef trmcRef
     accCnt  <- readSTRef accRef
     pure ({ fns := fns' } mod1, MkTailStats marked selfCnt trmcCnt accCnt))
-
-public export
-runTailPass : UIRModule -> LayoutTable -> UIRModule
-runTailPass mod layouts = Builtin.fst (runTailPassWithStats mod layouts)

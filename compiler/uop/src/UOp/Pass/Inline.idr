@@ -242,7 +242,3 @@ inlineModuleWithStats tenv mod0 = runST (\s => do
   mFinal   <- readSTRef mFinalRef
   st0      <- readSTRef env.statsRef
   pure ({ fns := fnsFinal } mod2, { memosInlined $= (+ mFinal) } st0))
-
-public export
-inlineModule : TypeEnv -> UIRModule -> UIRModule
-inlineModule tenv = Builtin.fst . inlineModuleWithStats tenv

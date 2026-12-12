@@ -1,11 +1,10 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Lossless human-readable `.uir` ASCII printer using single-source names from
-||| `UOp.Op`, plus opcode-summary round-trip helper.
+||| `UOp.Op`.
 module UOp.Codec
 
 import Data.List
-import Data.List1
 import Data.String
 import UOp.Arena
 import UOp.Bits
@@ -108,26 +107,3 @@ printFn fg =
 public export
 Show FnGraph where
   show = printFn
-
-public export
-printOpSummary : FnGraph -> String
-printOpSummary fg =
-  fg.fnName ++ ":" ++ joinBy "," (map (\n => opName n.op) fg.nodes)
-
-public export
-parseOpSummary : String -> Either String (String, List Op)
-parseOpSummary s =
-  case break (== ':') s of
-    (nm, rest) =>
-      case strUncons rest of
-        Nothing => Left "missing ':' in summary"
-        Just (_, body) =>
-          if body == "" then Right (nm, [])
-          else map (\ops => (nm, ops)) (traverseOps (forget (split (== ',') body)) [])
-  where
-    traverseOps : List String -> List Op -> Either String (List Op)
-    traverseOps [] acc = Right (reverse acc)
-    traverseOps (tok :: ts) acc =
-      case parseOpName (trim tok) of
-        Nothing => Left ("unknown opcode: " ++ tok)
-        Just o  => traverseOps ts (o :: acc)

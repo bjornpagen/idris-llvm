@@ -135,12 +135,6 @@ computeFnWritesMemMap fns =
        forEachST indexed (\(i, fg) => do w <- isVisited wl i; modifySTRef outRef (insert fg.fnName w))
        readSTRef outRef)
 
-public export
-computeFnWritesMem : List FnGraph -> List (String, Bool)
-computeFnWritesMem fns =
-  let wm = computeFnWritesMemMap fns
-  in map (\fg => (fg.fnName, fromMaybe True (lookup fg.fnName wm))) fns
-
 -- Effect-gated reachability DCE & O(N + R) dense ID compaction in `Linear.ST`
 
 nodeRefRegions : UOpNode -> List RegionId

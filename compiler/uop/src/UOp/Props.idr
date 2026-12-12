@@ -1,12 +1,11 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Pure structural IR properties, flow-insensitive intervals, reverse use-def
-||| lists, and fuel-free Knaster-Tarski interprocedural call-graph effect fixpoint.
+||| Pure structural IR properties and fuel-free Knaster-Tarski interprocedural
+||| call-graph effect fixpoint.
 module UOp.Props
 
 import Data.List
 import UOp.Arena
-import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
@@ -14,38 +13,6 @@ import UOp.Typed
 import UOp.Types
 
 %default total
-
-||| Flow-insensitive closed integer interval `[lo, hi]` for scalar bounds.
-public export
-record IntInterval where
-  constructor MkInterval
-  lo : Integer
-  hi : Integer
-
-public export
-Eq IntInterval where
-  a == b = a.lo == b.lo && a.hi == b.hi
-
-public export
-joinInterval : IntInterval -> IntInterval -> IntInterval
-joinInterval a b = MkInterval (min a.lo b.lo) (max a.hi b.hi)
-
-public export
-singletonInterval : Integer -> IntInterval
-singletonInterval x = MkInterval x x
-
-public export
-widthInterval : Width -> Signedness -> IntInterval
-widthInterval w Unsigned = MkInterval 0 (widthMod w - 1)
-widthInterval w Signed   = MkInterval (negate (widthSignBit w)) (widthSignBit w - 1)
-
-public export
-intervalNonZero : IntInterval -> Bool
-intervalNonZero iv = iv.hi < 0 || iv.lo > 0
-
-public export
-intervalFitsByte : IntInterval -> Bool
-intervalFitsByte iv = iv.lo >= 0 && iv.hi < 256
 
 ||| Exact local 5-bit effect row of a single UOp node given a callee effect table.
 public export
@@ -136,14 +103,3 @@ computeFnEffects tenv fns =
       step cur = map (\fg => (fg.fnName, fnBodyEffects tenv (\nm => lookupFnEff nm cur) fg)) fns
       steps = 5 * length fns
   in iterateEff (S steps) step init
-
-||| Compute reverse use lists `(defId, [userIds...])` for every node in a function.
-public export
-computeUses : FnGraph -> List (UOpId, List UOpId)
-computeUses fg =
-  map (\nd => (nd.nodeId, map (.nodeId) (filter (\u => elem nd.nodeId u.src) fg.nodes))) fg.nodes
-
-||| Number of uses of node `u` in `fg`.
-public export
-useCount : FnGraph -> UOpId -> Nat
-useCount fg u = length (filter (\nd => elem u nd.src) fg.nodes)

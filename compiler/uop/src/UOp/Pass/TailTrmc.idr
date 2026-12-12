@@ -264,17 +264,17 @@ patchBotCtorForHoleST arena retSid retTy arm = do
   case arm.botKind of
     BotCon sid cid => do
       Just bNd <- lookupNodeST arena arm.botId | Nothing => pure ()
-      putNodeST arena ({ src := removeAtIdx arm.holeFieldIdx bNd.src, arg := ArgCon sid cid bitMask } bNd)
+      putNodeST arena ({ src := removeAt arm.holeFieldIdx bNd.src, arg := ArgCon sid cid bitMask } bNd)
     BotReuse sid cid mask => do
       phId <- appendFreshNodeST arena OpConst 0 retTy arm.rgnId [] (ArgConst (CAtom retSid 0))
       Just bNd <- lookupNodeST arena arm.botId | Nothing => pure ()
-      putNodeST arena ({ src := replaceAtIdx (S arm.holeFieldIdx) phId bNd.src
+      putNodeST arena ({ src := setNth (S arm.holeFieldIdx) phId bNd.src
                        , arg := ArgReuse sid cid (mask .&. complement bitMask) } bNd)
 
 removeCallAndAppendST : STFnArena s -> RegionId -> UOpId -> List UOpId -> ST s (Maybe UOpId)
 removeCallAndAppendST arena rid callId extraStmts = do
   Just rn <- lookupRegionST arena rid | Nothing => pure Nothing
-  let stmts1 = maybe rn.stmts (\cPos => removeAtIdx cPos rn.stmts) (findStmtIdx rn callId)
+  let stmts1 = maybe rn.stmts (\cPos => removeAt cPos rn.stmts) (findStmtIdx callId rn.stmts)
   putRegionST arena ({ stmts := stmts1 ++ extraStmts } rn)
   pure (Just rn.term)
 
@@ -406,14 +406,6 @@ lowerTrmcPlanInFnST usedNames sumCtorsTbl sumLayoutTbl fg0 = do
         pure (Just (TrmcSplitWorker fgE fgW)))
     (do fg1 <- lowerAnalyzedSingleLoopST fg0 an
         pure (Just (TrmcSingleLoop fg1)))
-
-public export
-lowerTrmcPlanInFn : UIRModule -> LayoutTable -> FnGraph -> Maybe TrmcPlan
-lowerTrmcPlanInFn mod layouts fg0 =
-  let usedNames = foldl (\m, f => smInsert f.fnName () m) smEmpty mod.fns
-  in runST (\s => do
-    (cTbl, lTbl) <- buildSumTablesST {s} mod layouts
-    lowerTrmcPlanInFnST usedNames cTbl lTbl fg0)
 
 public export
 lowerTrmcInFnST : STNatMap s (List (List Ty)) -> STNatMap s SumLayoutInfo ->

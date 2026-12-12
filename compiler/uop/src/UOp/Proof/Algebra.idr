@@ -3,7 +3,7 @@
 ||| Machine-checked branchless arithmetic (`Switch -> Where -> Min/Max`,
 ||| 3-way compare, RFC 3629 UTF-8 byte length) and Miné Difference-Bound Matrix
 ||| (DBM) zone soundness theorems licensing `GuardInBounds` / `GuardNonZero`
-||| elimination in `UOp.Pass.Zone` and `core/Opt/Zone.cpp`.
+||| elimination in `UOp.Pass.Zone`.
 module UOp.Proof.Algebra
 
 import Data.Nat

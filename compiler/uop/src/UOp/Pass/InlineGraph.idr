@@ -25,24 +25,6 @@ maxRgnCapI : List RegionNode -> Nat
 maxRgnCapI = foldl (\m, rn => max m (S rn.rgnId)) 0
 
 public export
-mapListST : (a -> ST s b) -> List a -> ST s (List b)
-mapListST _ [] = pure []
-mapListST f xs = do
-  acc <- newSTRef (the (List b) [])
-  forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
-  rev <- readSTRef acc
-  pure (reverse rev)
-
-public export
-filterListST : (a -> ST s Bool) -> List a -> ST s (List a)
-filterListST _ [] = pure []
-filterListST p xs = do
-  acc <- newSTRef (the (List a) [])
-  forEachST xs (\x => do ok <- p x; whenST ok (modifySTRef acc (x ::)))
-  rev <- readSTRef acc
-  pure (reverse rev)
-
-public export
 allListST : (a -> ST s Bool) -> List a -> ST s Bool
 allListST _ [] = pure True
 allListST p xs = do
@@ -160,12 +142,6 @@ isRgnDescendantST limit rm cur anc = do
   readSTRef resRef
 
 public export
-isRgnDescendantOf : FnGraph -> RegionId -> RegionId -> Bool
-isRgnDescendantOf fg cur anc = runST (\s => do
-  rm <- loadRgnTblST {s} fg.regions
-  isRgnDescendantST (S (length fg.regions)) rm cur anc)
-
-public export
 collectSubtreeRegionsST : Nat -> Nat -> STTable s (List RegionId) -> RegionId -> ST s (List RegionId)
 collectSubtreeRegionsST limit rCap childTbl start = do
   vis <- newSTBitSet (max (S start) rCap)
@@ -222,13 +198,6 @@ collectReachableRegionsST limit rCap nm rm rootR = do
   toListSTVec out
 
 public export
-collectReachableRegions : FnGraph -> List RegionId
-collectReachableRegions fg = runST (\s => do
-  nm <- loadNodeTblST {s} fg.nodes
-  rm <- loadRgnTblST fg.regions
-  collectReachableRegionsST (S (length fg.regions)) (maxRgnCapI fg.regions) nm rm fg.root)
-
-public export
 findKnownConST : Nat -> STTable s UOpNode -> STTable s RegionNode -> RegionId -> UOpId ->
                  ST s (Maybe (Nat, Nat, List UOpId))
 findKnownConST rLim nm rm curR val = do
@@ -241,13 +210,6 @@ findKnownConST rLim nm rm curR val = do
         case matchConOrAtom nd of
           Nothing         => pure Nothing
           Just (sid, cid) => pure (Just (sid, cid, if nd.op == OpCon then nd.src else [])))
-
-public export
-findKnownCon : FnGraph -> RegionId -> UOpId -> Maybe (Nat, Nat, List UOpId)
-findKnownCon fg curR val = runST (\s => do
-  nm <- loadNodeTblST {s} fg.nodes
-  rm <- loadRgnTblST fg.regions
-  findKnownConST (S (length fg.regions)) nm rm curR val)
 
 public export
 normalizeDenseIds : FnGraph -> FnGraph

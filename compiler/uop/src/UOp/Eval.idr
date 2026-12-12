@@ -276,15 +276,6 @@ allocCell sid cid fs h =
   in (a, h')
 
 public export
-allocStaticCell : Nat -> Nat -> List Val -> Heap -> (Addr, Heap)
-allocStaticCell sid cid fs h =
-  let a = h.nextAddr
-      h' = { nextAddr := S a
-           , cells := (a, CellStatic sid cid fs) :: h.cells
-           } h
-  in (a, h')
-
-public export
 allocArray : List Val -> Heap -> (Addr, Heap)
 allocArray elems h =
   let a = h.nextAddr
