@@ -2,9 +2,10 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Drop-in pure-Idris CLI driver for the LLVM 24 codegen backend (`idris-llvm`).
 ||| Decodes canonical `UIRM\x01` / `UIR\x01` binary modules, runs proof-carrying
-||| target-aware ADT layout analysis, emits LLVM 24 IR via `UOp.Emit.LLVM.Module`,
-||| and drives `opt -O3` + `.stack_sizes` verification + LTO/`lld` linking via
-||| `UOp.Emit.Driver` with zero C++ core dependencies.
+||| target-aware ADT layout analysis, partitions functions into deterministic
+||| size-balanced CGUs via `UOp.Emit.LLVM.Shard`, emits LLVM 24 IR via
+||| `UOp.Emit.LLVM.Module`, and drives parallel ThinLTO + stack-size verification
+||| + `lld` linking via `UOp.Emit.Driver`.
 module UOp.Emit.Main
 
 import Data.Buffer
@@ -20,6 +21,7 @@ import UOp.Codec
 import UOp.Emit.Analysis
 import UOp.Emit.Driver
 import UOp.Emit.LLVM.Types
+import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.Module
 import UOp.Module
 import UOp.Op
@@ -195,16 +197,18 @@ runCompile cli = do
     EmitMetal => failExit "Metal emission is handled by UOp.Emit.Metal (use --emit=llvm/obj/asm/exe here)"
     EmitPtx => failExit "PTX emission is handled by UOp.Emit.PTX (use --emit=llvm/obj/asm/exe here)"
     _ => do
-      let wantStdout = (cli.emit == EmitLlvm || cli.emit == EmitAsm)
-                       && (cli.outputPath == "" || cli.outputPath == "-")
-          progName   = if wantStdout then "a.out" else basenameOfPath cli.outputPath
-          emitOpts   = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
-                         (tp.hw.backend == BackendPTX) progName
-      Right llvmIrText <- pure (emitLlvmModule mod layouts emitOpts)
+      let wantStdout  = (cli.emit == EmitLlvm || cli.emit == EmitAsm)
+                        && (cli.outputPath == "" || cli.outputPath == "-")
+          progName    = if wantStdout then "a.out" else basenameOfPath cli.outputPath
+          emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
+                          (tp.hw.backend == BackendPTX) progName
+          forceSingle = cli.emit /= EmitExe || tp.hw.backend == BackendPTX
+          plan        = partitionModule mod cli.cguPolicy forceSingle
+      Right shards <- pure (emitLlvmShards mod layouts emitOpts plan)
         | Left err => failExit err
-      if wantStdout && cli.emit == EmitLlvm && not cli.optimize
-        then putStr llvmIrText
-        else do
+      case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of
+        (True, (_, ir0) :: _) => putStr ir0
+        _ => do
           tc <- discoverToolchain
           let actualOut = if wantStdout
                             then cli.inputPath ++ ".idris_stdout_tmp"
@@ -212,10 +216,11 @@ runCompile cli = do
                             else cli.outputPath
               drvOpts   = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
                             cli.enableLto progName actualOut tc False
-          Right res <- runLlvmPipeline mod llvmIrText drvOpts
+          Right res <- runLlvmPipeline mod shards drvOpts
             | Left err => failExit err
           when cli.showStats $
-            ignore (fPutStr stderr (describeTargetProfile tp ++ "llvm: " ++ show res.stackReport ++ "\n"))
+            ignore (fPutStr stderr (describeTargetProfile tp
+                     ++ "llvm: cgu=" ++ show plan.cguCount ++ " " ++ show res.stackReport ++ "\n"))
           when wantStdout $ do
             Right txt <- readFile res.outputPath
               | Left err => ignore (removeFile res.outputPath) >> failExit ("cannot read temp output: " ++ show err)

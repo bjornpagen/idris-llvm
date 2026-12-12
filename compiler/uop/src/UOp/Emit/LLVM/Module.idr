@@ -1,10 +1,12 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Module-level LLVM 24 orchestration in flat `Linear.ST`: `tailcc` signatures,
-||| `nofree` / `nosync` / `mustprogress` inference, sound `noalias` gating, sum
-||| release & SCC step helper generation, NVPTX kernel annotations, runtime entry
-||| trampoline (`__idris_body`, `__idris_release_cells`, `@__idris_program`,
-||| `@main`), and linear `fastConcat` LLVM 24 `.ll` module rendering.
+||| Module-level LLVM 24 orchestration in flat `Linear.ST`: single-CGU and
+||| sharded multi-CGU emission (`dso_local hidden` cross-CGU visibility),
+||| `tailcc` signatures, `nofree` / `nosync` / `mustprogress` inference, sound
+||| `noalias` gating, sum release & SCC step helper generation, NVPTX kernel
+||| annotations, runtime entry trampoline (`__idris_body`,
+||| `__idris_release_cells`, `@__idris_program`, `@main`), and linear
+||| `fastConcat` LLVM 24 `.ll` rendering.
 module UOp.Emit.LLVM.Module
 
 import Data.Bits
@@ -22,6 +24,7 @@ import UOp.Emit.LLVM.RcFast
 import UOp.Emit.LLVM.Drop
 import UOp.Emit.LLVM.MemoStr
 import UOp.Emit.LLVM.Control
+import UOp.Emit.LLVM.Shard
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
@@ -69,7 +72,7 @@ emitRuntimeEntry mod entryName entryCC entryRetTy = do
            [mkConst lPtr "@__idris_program", mkReg lI32 "%argc", mkReg lPtr "%argv"]
     emitUnreachable ctx)
 
--- 2. Module Function Emission Orchestration (`emitAllST`)
+-- 2. Module & Sharded CGU Function Emission Orchestration
 
 findEntryFn : String -> List FnGraph -> Maybe FnGraph
 findEntryFn "" _  = Nothing
@@ -87,8 +90,52 @@ formatParamList tbl noFree i ps = fastJoinBy ", " (go i ps)
           seg   = showLlvmTy lt ++ (if attrs == "" then " " else " " ++ attrs ++ " ") ++ "%arg" ++ show k
       in seg :: go (S k) rest
 
-emitModuleFn : ModCtx s -> Bool -> Nat -> FnGraph -> ST s ()
-emitModuleFn mod hasMainEntry idx fg = do
+emitCrossCguFnDecl : ModCtx s -> STVec s FnGraph -> Nat -> ST s ()
+emitCrossCguFnDecl mod fnsVec idx = do
+  mFg  <- readSTVec fnsVec idx
+  mSig <- readSTVec mod.fnSigsByIdx idx
+  case (mFg, mSig) of
+    (Just fg, Just sig) => do
+      let (noFree, noSy) = if mod.opts.emitNvptxIr then (False, False) else fnIsNoFree fg
+          mustProg       = not mod.opts.emitNvptxIr && fnIsMustProgress fg
+          retAttrs       = retAttrsForTy mod.layouts fg.retTy
+          fnAttrs        = fmtAttrs
+                             [ Just "nounwind"
+                             , if noFree then Just "nofree" else Nothing
+                             , if noFree && noSy then Just "nosync" else Nothing
+                             , if mustProg then Just "mustprogress" else Nothing
+                             ]
+          pSpecs         = map (\(t, mode) =>
+                                 (llvmTy mod.layouts t, paramAttrsForTy mod.layouts t (noFree && mode == Unique)))
+                               fg.params
+      _ <- declareHiddenExtern mod (MkExternDecl fg.fnName retAttrs fnAttrs sig.retTy pSpecs (not mod.opts.emitNvptxIr) sig.cc)
+      pure ()
+    _ => pure ()
+
+emitSharedSumReleaseHelpersRoot : ModCtx s -> ST s ()
+emitSharedSumReleaseHelpersRoot mod =
+  unlessST mod.opts.emitNvptxIr $ do
+    computeSumSccs mod
+    writeSTRef mod.helperVisRef VisHidden
+    forEachST mod.layouts.sums (\si =>
+      whenST (sumNeedsReleaseHelper si) (do _ <- ensureSumReleaseHelper mod si; pure ()))
+    writeSTRef mod.helperVisRef VisInternal
+    forEachST mod.layouts.sums (\si => do
+      mg <- lookupNatMap mod.sumSccGroup si.sumId
+      whenJustST mg (\_ => do _ <- ensureSumSccStepHelper mod si.sumId; pure ()))
+
+emitSharedSumReleaseDeclsLeaf : ModCtx s -> ST s ()
+emitSharedSumReleaseDeclsLeaf mod =
+  unlessST mod.opts.emitNvptxIr $
+    forEachST mod.layouts.sums (\si =>
+      whenST (sumNeedsReleaseHelper si) $ do
+        _ <- declareHiddenExtern mod
+               (MkExternDecl (sumReleaseName si.sumId) "" "nounwind cold" lVoid
+                  [(lPtr, cellArgAttrs 8)] True CCC)
+        pure ())
+
+emitModuleFn : ModCtx s -> ShardRole -> Bool -> Nat -> FnGraph -> ST s ()
+emitModuleFn mod role hasMainEntry idx fg = do
   mSig <- readSTVec mod.fnSigsByIdx idx
   let fnCC           = maybe CCC (.cc) mSig
       fnGlobalRef    = maybe (llvmGlobalRef fg.fnName) (.globalRef) mSig
@@ -104,40 +151,54 @@ emitModuleFn mod hasMainEntry idx fg = do
                          , if mustProg then Just "mustprogress" else Nothing
                          ]
   mGrp <- internAttrGroup mod fullAttrs
-  let lnk  = if hasMainEntry then "internal " else ""
-      dso  = if mod.opts.emitNvptxIr then "" else "dso_local "
+  let qual = case role of
+               ShardSingle =>
+                 (if hasMainEntry then "internal " else "")
+                 ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")
+               _ =>
+                 if mod.opts.emitNvptxIr then "hidden " else "dso_local hidden "
       ra   = if retAttrs == "" then "" else retAttrs ++ " "
       ps   = formatParamList mod.layouts noFree 0 fg.params
       ga   = maybe "" (\g => " #" ++ show g) mGrp
-      hdr  = "define " ++ lnk ++ dso ++ showCC fnCC ++ ra ++ showLlvmTy retLlvm
+      hdr  = "define " ++ qual ++ showCC fnCC ++ ra ++ showLlvmTy retLlvm
              ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ " {"
   withEmittedFnBuf mod hdr (\ctx => emitFunctionBody ctx fg fnCC retLlvm)
   whenST (mod.opts.emitNvptxIr && isKernelFn fg) $ do
     _ <- pushSTVec mod.nvptxKernels fg.fnName
     pure ()
 
-public export
-emitAllST : ModCtx s -> ST s ()
-emitAllST mod = do
+emitShardST : ModCtx s -> STVec s FnGraph -> CguShard -> ST s ()
+emitShardST mod fnsVec shard = do
   let mEntry  = if mod.opts.emitNvptxIr then Nothing else findEntryFn mod.uir.entryName mod.uir.fns
       hasMain = case mEntry of
                   Just ef => isNil ef.params
                   Nothing => False
-  -- Pre-generate all O(1)-stack sum release & mutually-recursive SCC step helpers.
-  emitAllSumReleaseHelpers mod
-  idxRef <- newSTRef (the Nat 0)
-  forEachST mod.uir.fns (\fg => do
+  case shard.role of
+    ShardSingle    => emitAllSumReleaseHelpers mod
+    ShardMultiRoot => emitSharedSumReleaseHelpersRoot mod
+    ShardMultiLeaf => emitSharedSumReleaseDeclsLeaf mod
+  forEachST shard.externCallees (emitCrossCguFnDecl mod fnsVec)
+  forEachST shard.fnEntries (\(idx, fg) => do
     err <- hasError mod
-    unlessST err $ do
-      i <- readSTRef idxRef
-      writeSTRef idxRef (S i)
-      emitModuleFn mod hasMain i fg)
+    unlessST err (emitModuleFn mod shard.role hasMain idx fg))
   err <- hasError mod
   unlessST err $
-    whenJustST mEntry (\ef =>
-      whenST hasMain $ do
-        let entryCC = maybe CCC (.cc) (smLookup ef.fnName mod.fnSigByName)
-        emitRuntimeEntry mod ef.fnName entryCC ef.retTy)
+    case shard.role of
+      ShardMultiLeaf => pure ()
+      _ =>
+        whenJustST mEntry (\ef =>
+          whenST hasMain $ do
+            let entryCC = maybe CCC (.cc) (smLookup ef.fnName mod.fnSigByName)
+            emitRuntimeEntry mod ef.fnName entryCC ef.retTy)
+
+public export
+emitAllST : ModCtx s -> ST s ()
+emitAllST mod = do
+  fnsVec <- fromListSTVec mod.uir.fns
+  let plan = partitionModule mod.uir (CguFixed 1) True
+  case plan.shards of
+    (sh :: _) => emitShardST mod fnsVec sh
+    []        => pure ()
 
 -- 3. Canonical Linear-Time LLVM 24 `.ll` Module Rendering (`fastConcat`)
 
@@ -147,11 +208,9 @@ resolveTripleAndDL opts =
     then ("nvptx64-nvidia-cuda", nvptx64DataLayout)
     else (opts.target.hw.triple, opts.target.dataLayout)
 
-public export
-renderModuleST : ModCtx s -> ST s String
-renderModuleST mod = do
+renderModuleWithNameST : ModCtx s -> String -> ST s String
+renderModuleWithNameST mod srcName = do
   let (triple, dl) = resolveTripleAndDL mod.opts
-      srcName      = if mod.opts.programName == "" then "idris_module" else mod.opts.programName
   chunks <- newSTVec 16
   _ <- pushSTVec chunks (fastUnlines
          [ "source_filename = \"" ++ escapeLlvmString srcName ++ "\""
@@ -221,15 +280,46 @@ renderModuleST mod = do
   allChunks <- toListSTVec chunks
   pure (fastConcat allChunks)
 
-||| Top-level pure-Idris LLVM 24 IR emitter entry point covering all 45 UOps.
+public export
+renderModuleST : ModCtx s -> ST s String
+renderModuleST mod =
+  let srcName = if mod.opts.programName == "" then "idris_module" else mod.opts.programName
+  in renderModuleWithNameST mod srcName
+
+||| Emit all CGU shards in a `ShardPlan` sharing layout/signature tables once.
+public export
+emitLlvmShards : UIRModule -> LayoutTable -> LlvmEmitOptions -> ShardPlan -> Either String (List (Nat, String))
+emitLlvmShards uir tbl opts plan = runST (\s => do
+  shared <- newSharedModMeta {s} uir tbl opts
+  fnsVec <- fromListSTVec {s} uir.fns
+  let baseSrc = if opts.programName == "" then "idris_module" else opts.programName
+  outVec <- newSTVec {s} (max 1 plan.cguCount)
+  errRef <- newSTRef (the (Maybe String) Nothing)
+  forEachST plan.shards (\shard => do
+    prevErr <- readSTRef errRef
+    whenST (isNothing prevErr) $ do
+      ctx <- newModCtxFromShared uir tbl opts shared (length shard.fnEntries)
+      emitShardST ctx fnsVec shard
+      mErr <- readSTRef ctx.errRef
+      case mErr of
+        Just err => writeSTRef errRef (Just err)
+        Nothing  => do
+          let srcName = case shard.role of
+                          ShardSingle => baseSrc
+                          _           => baseSrc ++ ".cgu" ++ show shard.shardIdx
+          ir <- renderModuleWithNameST ctx srcName
+          _ <- pushSTVec outVec (shard.shardIdx, ir)
+          pure ())
+  mFinalErr <- readSTRef errRef
+  case mFinalErr of
+    Just err => pure (Left err)
+    Nothing  => map Right (toListSTVec outVec))
+
+||| Top-level single-module pure-Idris LLVM 24 IR emitter entry point covering all 45 UOps.
 public export
 emitLlvmModule : UIRModule -> LayoutTable -> LlvmEmitOptions -> Either String String
-emitLlvmModule mod tbl opts = runST (\s => do
-  ctx <- newModCtx {s} mod tbl opts
-  emitAllST ctx
-  mErr <- readSTRef ctx.errRef
-  case mErr of
-    Just err => pure (Left err)
-    Nothing  => do
-      ir <- renderModuleST ctx
-      pure (Right ir))
+emitLlvmModule mod tbl opts =
+  case emitLlvmShards mod tbl opts (partitionModule mod (CguFixed 1) True) of
+    Left err           => Left err
+    Right ((_, ir) :: _) => Right ir
+    Right []           => Left "empty CGU shard plan"

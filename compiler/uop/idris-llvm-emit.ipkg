@@ -5,7 +5,7 @@ package idris-llvm-emit
 version = 0.2.0
 authors = "Bjorn Pagen"
 license = "0BSD"
-brief = "Pure Idris 2 LLVM 24 backend driver (zero C++ core, default LTO + lld)"
+brief = "Pure Idris 2 LLVM 24 backend driver (sharded CGU + parallel ThinLTO + lld)"
 
 sourcedir = "src"
 builddir = "build-emit"
@@ -36,6 +36,7 @@ modules
   , UOp.Pass.Rangeify
   , UOp.Pass.DropSpec
   , UOp.Emit.Analysis
+  , UOp.Emit.LLVM.Shard
   , UOp.Emit.Driver
   , UOp.Emit.LLVM.Types
   , UOp.Emit.LLVM.Constants
@@ -47,5 +48,4 @@ modules
   , UOp.Emit.LLVM.Loops
   , UOp.Emit.LLVM.Control
   , UOp.Emit.LLVM.Module
-  , UOp.Emit.LLVM.EmitIR
   , UOp.Emit.Main

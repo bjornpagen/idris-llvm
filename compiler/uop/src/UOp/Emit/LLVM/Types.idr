@@ -261,6 +261,7 @@ llvmLocalRef s = "%" ++ llvmIdent s
 public export data ReturnMode = RMFnReturn | RMInlineExit
 public export data CallConv   = CCC | CCTail
 public export data Linkage    = LinkExternal | LinkInternal | LinkPrivate
+public export data HelperVis  = VisInternal | VisHidden
 public export data LlvmMemEff = EffDefault | EffNone | EffReadOnly | EffArgMemRead
 
 public export
@@ -312,6 +313,15 @@ formatExternDecl mGrp d =
       ps  = fastJoinBy ", " (map (\(t, a) => if a == "" then showLlvmTy t else showLlvmTy t ++ " " ++ a) d.params)
       ga  = maybe "" (\g => " #" ++ show g) mGrp
   in "declare " ++ dso ++ showCC d.cc ++ ra ++ showLlvmTy d.retTy ++ " " ++ llvmGlobalRef d.name ++ "(" ++ ps ++ ")" ++ ga
+
+public export
+formatHiddenExternDecl : Maybe Nat -> ExternDecl -> String
+formatHiddenExternDecl mGrp d =
+  let vis = if d.dsoLocal then "dso_local hidden " else "hidden "
+      ra  = if d.retAttrs == "" then "" else d.retAttrs ++ " "
+      ps  = fastJoinBy ", " (map (\(t, a) => if a == "" then showLlvmTy t else showLlvmTy t ++ " " ++ a) d.params)
+      ga  = maybe "" (\g => " #" ++ show g) mGrp
+  in "declare " ++ vis ++ showCC d.cc ++ ra ++ showLlvmTy d.retTy ++ " " ++ llvmGlobalRef d.name ++ "(" ++ ps ++ ")" ++ ga
 
 ||| Unified per-function call signature computed once at module entry.
 public export
@@ -543,6 +553,7 @@ record ModCtx (0 s : Type) where
   attrGroupMapRef     : STRef s (StrMap Nat)
   attrGroupList       : STVec s String
   uniqueCounterRef    : STRef s Nat
+  helperVisRef        : STRef s HelperVis
   errRef              : STRef s (Maybe String)
   scratch             : FnScratch s
 
@@ -625,24 +636,40 @@ buildFnSigsST uir lays opts = do
         sm <- readSTRef sigMapRef
         pure (sigsVec, sm))
 
+||| Shared read-only module-wide signature and layout cache reused across CGU shards.
 public export
-newModCtx : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (ModCtx s)
-newModCtx uir lays opts = do
+record SharedModMeta (0 s : Type) where
+  constructor MkSharedModMeta
+  sumTbl      : STNatMap s SumLayoutInfo
+  sumCap      : Nat
+  fnSigsByIdx : STVec s FnEmitSig
+  fnSigByName : StrMap FnEmitSig
+  scratch     : FnScratch s
+
+public export
+newSharedModMeta : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (SharedModMeta s)
+newSharedModMeta uir lays opts = do
   (sumTbl, sumCap) <- buildSumLayoutTblST lays
   (fnSigsByIdx, fnSigByName) <- buildFnSigsST uir lays opts
+  scratch <- newFnScratch
+  pure (MkSharedModMeta sumTbl sumCap fnSigsByIdx fnSigByName scratch)
+
+public export
+newModCtxFromShared : UIRModule -> LayoutTable -> LlvmEmitOptions -> SharedModMeta s -> Nat -> ST s (ModCtx s)
+newModCtxFromShared uir lays opts shared fnHint = do
   externSeenRef <- newSTRef (the (StrMap ()) smEmpty)
   externDecls <- newSTVec 32
   globals <- newSTVec 32
   helperFns <- newSTVec 16
-  emittedFns <- newSTVec (max 16 (length uir.fns))
+  emittedFns <- newSTVec (max 16 fnHint)
   nvptxKernels <- newSTVec 4
   strPoolRef <- newSTRef (the (StrMap String) smEmpty)
   textPoolRef <- newSTRef (the (StrMap String) smEmpty)
   atomPool <- newSTNatMap 16
-  sumReleaseDone <- newSTBitSet sumCap
-  sumReleaseChildDone <- newSTBitSet sumCap
-  sumSccStepDone <- newSTBitSet sumCap
-  sumSccGroup <- newSTNatMap sumCap
+  sumReleaseDone <- newSTBitSet shared.sumCap
+  sumReleaseChildDone <- newSTBitSet shared.sumCap
+  sumSccStepDone <- newSTBitSet shared.sumCap
+  sumSccGroup <- newSTNatMap shared.sumCap
   sccPopDoneRef <- newSTRef False
   memoTrackDoneRef <- newSTRef False
   memoUntrackDoneRef <- newSTRef False
@@ -654,15 +681,21 @@ newModCtx uir lays opts = do
   attrGroupMapRef <- newSTRef (the (StrMap Nat) smEmpty)
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
+  helperVisRef <- newSTRef VisInternal
   errRef <- newSTRef (the (Maybe String) Nothing)
-  scratch <- newFnScratch
-  pure (MkModCtx uir lays opts sumTbl sumCap fnSigsByIdx fnSigByName
+  pure (MkModCtx uir lays opts shared.sumTbl shared.sumCap shared.fnSigsByIdx shared.fnSigByName
           externSeenRef externDecls globals helperFns emittedFns nvptxKernels
           strPoolRef textPoolRef atomPool
           sumReleaseDone sumReleaseChildDone sumSccStepDone sumSccGroup
           sccPopDoneRef memoTrackDoneRef memoUntrackDoneRef liveMemoHeadRef
           cafGlobals mdPoolRef mdList attrGroupMapRef attrGroupList
-          uniqueCounterRef errRef scratch)
+          uniqueCounterRef helperVisRef errRef shared.scratch)
+
+public export
+newModCtx : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (ModCtx s)
+newModCtx uir lays opts = do
+  shared <- newSharedModMeta uir lays opts
+  newModCtxFromShared uir lays opts shared (length uir.fns)
 
 ||| Bind an SSA value in `fc.vals`, logging to `valTrail` only inside inline scopes.
 public export
@@ -780,13 +813,37 @@ declareExtern mod decl = do
       pure decl.name
 
 public export
+declareHiddenExtern : ModCtx s -> ExternDecl -> ST s String
+declareHiddenExtern mod decl = do
+  seen <- readSTRef mod.externSeenRef
+  case smLookup decl.name seen of
+    Just _  => pure decl.name
+    Nothing => do
+      mGrp <- internAttrGroup mod decl.fnAttrs
+      _ <- pushSTVec mod.externDecls (formatHiddenExternDecl mGrp decl)
+      modifySTRef mod.externSeenRef (smInsert decl.name ())
+      pure decl.name
+
+public export
 addGlobal : ModCtx s -> String -> ST s ()
 addGlobal mod l = do _ <- pushSTVec mod.globals l; pure ()
+
+promoteInternalToHidden : String -> String
+promoteInternalToHidden hdr =
+  if isPrefixOf "define internal dso_local " hdr
+    then "define dso_local hidden " ++ substr 26 (minus (length hdr) 26) hdr
+  else if isPrefixOf "define internal " hdr
+    then "define hidden " ++ substr 16 (minus (length hdr) 16) hdr
+  else hdr
 
 public export
 withHelperFnBuf : ModCtx s -> String -> (EmitCtx s -> ST s ()) -> ST s ()
 withHelperFnBuf mod hdr body = do
-  fb <- newSTFnBuf hdr
+  vis <- readSTRef mod.helperVisRef
+  let effHdr = case vis of
+                 VisInternal => hdr
+                 VisHidden   => promoteInternalToHidden hdr
+  fb <- newSTFnBuf effHdr
   body (MkEmitCtx mod fb)
   ir <- renderFnBufST mod.scratch fb
   _ <- pushSTVec mod.helperFns ir
