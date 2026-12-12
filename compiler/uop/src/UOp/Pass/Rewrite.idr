@@ -233,9 +233,9 @@ checkConEtaST st nd = do
   let InstCon sid cid 0 = nd.instr | _ => pure Nothing
   isRst <- testBitST st.resetTargets nd.nodeId
   ifST (nd.flags /= 0 || isRst) (pure Nothing) (do
+    Just base <- matchFields sid cid 0 Nothing nd.src | Nothing => pure Nothing
     let Just fs = lookupCtorFields st.tenv sid cid | Nothing => pure Nothing
     ifST (null fs || length nd.src /= length fs) (pure Nothing) (do
-      Just base <- matchFields sid cid 0 Nothing nd.src | Nothing => pure Nothing
       Just bnd <- lookupNatMap st.nodes base | Nothing => pure Nothing
       let holed = case bnd.instr of InstCon _ _ bm => bm /= 0; _ => False
       pure (if bnd.ty == nd.ty && not holed then Just base else Nothing)))
