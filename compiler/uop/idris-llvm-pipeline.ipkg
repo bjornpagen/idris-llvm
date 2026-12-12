@@ -1,0 +1,31 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package idris-llvm-pipeline
+version = 0.2.0
+authors = "Bjorn Pagen"
+license = "0BSD"
+
+sourcedir = "src"
+builddir = "build/pipeline"
+depends = base, idris-linear, idris-array
+opts = "--total"
+
+modules
+  = UOp.Bits, UOp.Effects, UOp.Types, UOp.ExtSym, UOp.Module, UOp.Op
+  , UOp.Typed, UOp.Arena, UOp.Wire, UOp.Codec, UOp.Props, UOp.TargetProofs
+  , UOp.Pass.STTables, UOp.Pass.STDbm, UOp.Pass.Layout
+  , UOp.Pass.DefuncTypes, UOp.Pass.DefuncGraph, UOp.Pass.DefuncLift
+  , UOp.Pass.DefuncCollect, UOp.Pass.Defunc
+  , UOp.Pass.InlineUtil, UOp.Pass.InlineGraph, UOp.Pass.InlineScore
+  , UOp.Pass.InlineFold, UOp.Pass.InlineSwitch, UOp.Pass.InlineClone
+  , UOp.Pass.InlineJoinUnbox, UOp.Pass.InlineJoin, UOp.Pass.InlineMemo
+  , UOp.Pass.InlineCaf, UOp.Pass.InlineEnv, UOp.Pass.InlineFuse
+  , UOp.Pass.InlineSpec, UOp.Pass.Inline
+  , UOp.Pass.Zone, UOp.Pass.RewritePure, UOp.Pass.Dce, UOp.Pass.Rewrite
+  , UOp.Pass.DivConst, UOp.Pass.Aegraph, UOp.Pass.StrWriter
+  , UOp.Pass.SoAUnboxTypes, UOp.Pass.SoAUnboxPlan, UOp.Pass.SoAUnboxApply
+  , UOp.Pass.SoAUnbox, UOp.Pass.ArraysFuse, UOp.Pass.Rangeify
+  , UOp.Pass.StaticPromote, UOp.Pass.Borrow, UOp.Pass.PerceusLive
+  , UOp.Pass.Perceus, UOp.Pass.DropSpec, UOp.Pass.ExpandReuse
+  , UOp.Pass.TailLoop, UOp.Pass.TailTrmc, UOp.Pass.Tail
+  , UOp.Pass.FrameTransform, UOp.Pass.FrameCycles, UOp.Pass.Pipeline

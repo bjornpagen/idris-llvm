@@ -129,8 +129,8 @@ stage() {
     cp -R "$root/compiler/front/src" "$self/src" &&
     rm -rf "$self/src/build" &&
     cd "$self/src" || exit 1
-  half frontend "$frontend_limit" "$front" --prefix "$checkout_prefix" \
-    -p idris-llvm-checker -p idris-llvm-uop -p idris-linear -p idris-array \
+  half frontend "$frontend_limit" "$front" --source-dir "$self/src" --prefix "$checkout_prefix" \
+    -p idris-llvm-checker -p idris-llvm-pipeline -p idris-linear -p idris-array \
     -o "$out/idris-llvm-front.uirm" Front/Main.idr
   cp -R "$out/idris-llvm-front.uirm.idris-build" "$out/ttc" || exit 1
   half pipeline "$pipeline_limit" "$self_idris_llvm" --stats \

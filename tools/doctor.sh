@@ -84,19 +84,17 @@ for path in "${idris_llvm#"$root"/}" \
             "compiler/uop/build/exec/uop-check"; do
   if [ -f "$root/$path" ]; then echo "$path: built"; else echo "$path: not built"; fi
 done
-# The prefixes `make build` makes: what the pinned Idris installs for this
-# checkout (the checker, and libs/ for the benchmarks' Chez baseline), and
-# the frontend's own, every package of it built by the frontend.
-if [ -d "$host_prefix/idris2-0.8.0/idris-llvm-checker-0.8.0" ] && [ -d "$host_prefix/idris2-0.8.0/idris-llvm-uop-0.2.0" ]; then
-  echo "${host_prefix#"$root"/}: checker + uop + libs installed for the pinned Idris"
-else
-  echo "${host_prefix#"$root"/}: checker/uop not installed"
-fi
-if [ -d "$checkout_prefix/idris2-0.8.0/prelude-0.8.0" ] && [ -d "$checkout_prefix/idris2-0.8.0/base-0.8.0" ] && [ -d "$checkout_prefix/idris2-0.8.0/idris-array-0.1.0" ]; then
-  echo "${checkout_prefix#"$root"/}: prelude, base, libs (idris-linear/array/hash), checker, and uop installed"
-else
-  echo "${checkout_prefix#"$root"/}: frontend prefix incomplete"
-fi
+# The host and frontend install different packages. List what each actually
+# finished installing, including the version, so stale installs are visible.
+for prefix in "$host_prefix" "$checkout_prefix"; do
+  packages=
+  for file in "$prefix"/idris2-*/*/*.ipkg; do
+    [ -f "$file" ] || continue
+    dir=${file%/*}
+    packages="$packages ${dir##*/}"
+  done
+  echo "${prefix#"$root"/}:${packages:- no packages installed}"
+done
 if [ -f "${llvm_bin%/bin}/provenance.json" ]; then
   echo "Local LLVM tools: built at $(stamp_field "${llvm_bin%/bin}" llvm_revision)"
   for tool in clang ld.lld opt llc llvm-nm FileCheck \

@@ -12,6 +12,7 @@ module UOp.TargetProofs
 import Data.List
 import Data.List.Elem
 import Data.Nat
+import System.Info
 import UOp.Bits
 import UOp.Op
 import UOp.Types
@@ -52,11 +53,31 @@ record HwTarget where
   hasAsyncCopy      : Bool
 
 public export
+appleMacTarget : String -> Nat -> Nat -> HwTarget
+appleMacTarget cpu vecBits mmaDim = MkHwTarget
+  cpu BackendLLVM "arm64-apple-macosx14.0" cpu
+  16384 128 vecBits 1 0 mmaDim mmaDim mmaDim True False True True False
+
+public export
+targetAppleHost : HwTarget
+targetAppleHost = { name := "apple-host" } (appleMacTarget "apple-m1" 128 0)
+
+public export
 targetAppleM6 : HwTarget
-targetAppleM6 = MkHwTarget
-  "apple-m6" BackendLLVM "arm64-apple-macosx14.0" "apple-m4"
-  16384 128 512 1 0 16 16 16
-  True False True True False
+targetAppleM6 = appleMacTarget "apple-m6" 512 16
+
+arm64LinuxTarget : String -> String -> Nat -> HwTarget
+arm64LinuxTarget nm cpu page = MkHwTarget
+  nm BackendLLVM "aarch64-unknown-linux-gnu" cpu
+  page 64 128 1 0 0 0 0 False False True False False
+
+public export
+targetArm64Linux16K : HwTarget
+targetArm64Linux16K = arm64LinuxTarget "aarch64-linux-16k" "cortex-a76" 16384
+
+public export
+targetArm64Linux4K : HwTarget
+targetArm64Linux4K = arm64LinuxTarget "aarch64-linux-4k" "generic" 4096
 
 public export
 targetZen3 : HwTarget
@@ -64,6 +85,12 @@ targetZen3 = MkHwTarget
   "zen3" BackendLLVM "x86_64-unknown-linux-gnu" "znver3"
   4096 64 256 1 0 0 0 0
   False True True False False
+
+-- The stock host exposes its OS but not its page size. Both stages
+-- must use the same default, with Linux Arm profiles selected explicitly.
+public export
+selectHostProfile : (apple, zen3 : a) -> a
+selectHostProfile apple zen3 = if System.Info.os == "darwin" then apple else zen3
 
 public export
 targetMetalM6 : HwTarget

@@ -58,8 +58,7 @@ coerceUnionVal _ uid actTy expTy b0 =
       bindL (lookupSumInfo expSid) $ \case
         Just es =>
           if es.isUnion
-            then let targetF = if actTy == TUnit then [] else [actTy] in
-                 case find (\ci => ci.fieldTys == targetF) es.ctors of
+            then case unionMember actTy es of
                    Just ci => ok (emitCon expSid ci.ctorId (if actTy == TUnit then [] else [uid]) b0)
                    Nothing => tryProject
             else tryProject
@@ -72,7 +71,7 @@ coerceUnionVal _ uid actTy expTy b0 =
         bindL (lookupSumInfo actSid) $ \case
           Just as =>
             if as.isUnion
-              then case find (\ci => ci.fieldTys == [expTy]) as.ctors of
+              then case unionMember expTy as of
                      Just ci => ok (emitField actSid ci.ctorId 0 expTy uid b0)
                      Nothing => ok (uid, b0)
               else ok (uid, b0)
@@ -255,12 +254,18 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
                Nothing => failE (refuse RefUnsupported fc ("missing sum info for sum#" ++ show sid) "report this issue")
                Just sinfo =>
                  if sinfo.isUnion
-                   then bindL (findUnionMemberForCtor fullN tag sinfo.ctors) $ \case
-                          Just (uci, innerSid) =>
-                            bindL (lowerDataCon cb fc dconName tag arity args lenv (TSum innerSid) b0) $ \(innerU, b1) =>
-                              ok (emitCon sid uci.ctorId [innerU] b1)
-                          Nothing => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " not found in union sum#" ++ show sid)
-                                              "ensure data constructor matches its type")
+                   then do
+                     defs <- get Ctxt
+                     Just cdef <- lookupCtxtExact fullN defs.gamma
+                       | Nothing => failE (refuse RefUnsupported fc ("unknown constructor " ++ show fullN) "check constructor declaration")
+                     bindL (partitionCallArgs fc arity cdef.type args lenv) $ \(_, _, result) =>
+                       bindL (lowerTypeTerm fc result) $ \innerTy =>
+                         case (innerTy, unionMember innerTy sinfo) of
+                           (TSum _, Just uci) =>
+                             bindL (lowerDataCon cb fc dconName tag arity args lenv innerTy b0) $ \(innerU, b1) =>
+                               ok (emitCon sid uci.ctorId [innerU] b1)
+                           _ => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " returns " ++ show innerTy ++ " outside union sum#" ++ show sid)
+                                        "ensure the constructor has a concrete result type")
                    else case find (\ci => ci.ctorName == fullN || ci.ctorId == cast tag) sinfo.ctors of
                      Just ci =>
                        let trimmed = drop (minus (length ci.erasedPos) (length args)) ci.erasedPos

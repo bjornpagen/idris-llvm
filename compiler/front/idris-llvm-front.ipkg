@@ -7,7 +7,7 @@ license = "0BSD"
 brief = "Idris 2 strict-subset frontend emitting canonical 45-op UIRM binary modules"
 
 sourcedir = "src"
-depends = base, idris-llvm-checker, idris-llvm-uop
+depends = base, idris-llvm-checker, idris-llvm-pipeline
 
 main = Front.Main
 executable = idris-llvm-front

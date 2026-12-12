@@ -2,34 +2,49 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
 # Compile an Idris 2 program to a native executable via idris-llvm-front + idris-llvm.
-# Usage: tools/compile.sh [-p PKG ...] [--checked] [--no-opt] <Main.idr> <out-name>
 set -eu
+unset CDPATH
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tools/toolchain.sh"
 
-pkgs=""
-comp_flags=""
-while [ $# -gt 2 ]; do
+usage() {
+  echo "usage: tools/compile.sh [-p PKG ...] [--checked] [--no-opt] [--verify] [--cgu=auto|N] <Main.idr> <out-name>" >&2
+  exit 2
+}
+
+# Move each package pair behind the two filenames to preserve argument boundaries.
+remaining=$#
+flags=
+cgu=
+while [ "$remaining" -gt 2 ]; do
   case "$1" in
-    -p) pkgs="$pkgs -p $2"; shift 2 ;;
-    --checked|--no-opt|--verify) comp_flags="$comp_flags $1"; shift ;;
-    *) break ;;
+    -p) set -- "$@" -p "$2"; shift; remaining=$((remaining - 1)) ;;
+    --checked|--no-opt|--verify) flags="$flags $1" ;;
+    --cgu=*) cgu=$1 ;;
+    *) usage ;;
   esac
+  shift
+  remaining=$((remaining - 1))
 done
 
-[ $# -eq 2 ] || { echo "usage: tools/compile.sh [-p PKG ...] [--checked] [--no-opt] <Main.idr> <out-name>" >&2; exit 2; }
+[ "$remaining" -eq 2 ] || usage
 src=$1
 out_name=$2
+shift 2
 src_dir=$(cd "$(dirname "$src")" && pwd)
 src_base=$(basename "$src")
 out_dir="$src_dir/build/exec"
 mkdir -p "$out_dir"
-uir="$out_dir/$out_name.uir"
+# A saved module can sit next to the executable. The intermediate and its
+# per-invocation type information belong to this compilation alone.
+work=$(mktemp -d "$src_dir/build/compile.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+uir="$work/module.uir"
 exe="$out_dir/$out_name"
 
+(cd "$src_dir" && "$idris_llvm_front" "$src_base" "$@" --prefix "$checkout_prefix" -o "$uir")
+# Only the fixed flag literals above split into words. The caller may be in
+# a different compiler checkout, so name this one's runtime and toolchain.
 # shellcheck disable=SC2086
-(cd "$src_dir" && "$idris_llvm_front" "$src_base" $pkgs --prefix "$checkout_prefix" -o "$uir")
-# shellcheck disable=SC2086
-"$idris_llvm" "$uir" $comp_flags -o "$exe"
-rm -f "$uir"
+IDRIS_LLVM_ROOT="${IDRIS_LLVM_ROOT:-$root}" "$idris_llvm" "$uir" $flags ${cgu:+"$cgu"} -o "$exe"

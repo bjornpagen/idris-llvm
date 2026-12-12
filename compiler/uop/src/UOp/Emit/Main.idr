@@ -32,7 +32,7 @@ import UOp.Wire
 
 %default covering
 
-failExit : String -> IO ()
+failExit : String -> IO a
 failExit msg = do
   ignore (fPutStrLn stderr ("idris-llvm: error: " ++ msg))
   exitWith (ExitFailure 1)
@@ -146,6 +146,14 @@ discoverToolchain = do
         , gmpArchive := if hasGmp then Just gmpDef else Nothing
         } tc0)
 
+-- Output sent to stdout must not borrow a filename beside the input. Two
+-- compilers can read the same module, including from a read-only directory.
+stdoutTemp : IO String
+stdoutTemp = do
+  (path, 0) <- System.run "mktemp"
+    | _ => failExit "cannot create temporary output"
+  pure (trim path)
+
 writeTextOrStdout : String -> String -> IO ()
 writeTextOrStdout path content =
   if path == "" || path == "-"
@@ -236,23 +244,23 @@ runCompile cli = do
         _ => do
           tc       <- discoverToolchain
           cacheDir <- resolveLtoCacheDir cli.ltoCache
-          let actualOut     = if wantStdout
-                                then cli.inputPath ++ ".idris_stdout_tmp"
-                                     ++ (if cli.emit == EmitAsm then ".s" else ".ll")
-                                else cli.outputPath
-              emittedShards = attachShardFns plan.shards shards
+          actualOut <- if wantStdout then stdoutTemp else pure cli.outputPath
+          let emittedShards = attachShardFns plan.shards shards
               drvOpts       = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
                                 cli.enableLto cacheDir progName actualOut tc False
           Right res <- runLlvmPipeline mod emittedShards drvOpts
-            | Left err => failExit err
+            | Left err => do
+                when wantStdout $ ignore (removeFile actualOut)
+                failExit err
           when cli.showStats $
             ignore (fPutStr stderr (describeTargetProfile tp
                      ++ "llvm: cgu=" ++ show plan.cguCount ++ " " ++ show res.stackReport ++ "\n"))
           when wantStdout $ do
-            Right txt <- readFile res.outputPath
-              | Left err => ignore (removeFile res.outputPath) >> failExit ("cannot read temp output: " ++ show err)
-            ignore (removeFile res.outputPath)
-            putStr txt
+            txt <- readFile actualOut
+            ignore (removeFile actualOut)
+            case txt of
+              Left err => failExit ("cannot read temp output: " ++ show err)
+              Right s => putStr s
 
 main : IO ()
 main = do

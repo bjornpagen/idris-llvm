@@ -159,10 +159,18 @@ Idris 2, GMP, `snmalloc`, `simdutf`, `fast_float`, Ryu) builds locally under
 ```sh
 make doctor      # Check host prerequisites and pinned toolchain state
 make bootstrap   # Build the pinned toolchain into .toolchain/
-make build       # Configure and build runtime/ and the pure-Idris LLVM 24 backend
+make build       # Build the frontend, LLVM backend, runtime and local libraries
 make uop-check   # Type-check, prove (UOp.Proof.*), and run the UOp kernel checks
-make front       # Build the Idris 2 -> UIR frontend executable
+make front       # Rebuild just the frontend and its local libraries
 make test        # Run UOp proofs and all checked Idris contract tests
+```
+
+From the checkout, compile a program that imports `Array` with both packages
+on the search path. The executable goes under the source directory.
+
+```sh
+tools/compile.sh -p idris-linear -p idris-array Main.idr app
+./build/exec/app
 ```
 
 ### Running Benchmarks

@@ -196,19 +196,12 @@ stepAccLe acc le = Access (\y, lt => stepAcc acc (transitive lt le))
 0 plusMinusInv : (p, n : Nat) -> LTE p n -> p + minus n p = n
 plusMinusInv p n le = trans (plusCommutative p (minus n p)) (plusMinusLte p n le)
 
-0 remEqMinus : (pos, rem, n : Nat) -> pos + rem = n -> rem = minus n pos
-remEqMinus Z rem n eq = rewrite sym eq in rewrite minusZeroRight rem in Refl
-remEqMinus (S p) rem Z eq = absurd eq
-remEqMinus (S p) rem (S .(p + rem)) Refl = remEqMinus p rem (p + rem) Refl
-
-0 stepMinusLt : (pos, n : Nat) -> LT pos n -> LT (minus n (S pos)) (minus n pos)
-stepMinusLt Z (S k) _ = rewrite minusZeroRight k in reflexive
-stepMinusLt (S p) (S k) (LTESucc lt) = stepMinusLt p k lt
-stepMinusLt _ Z lt = absurd lt
-
-0 stepLtRem : (pos, rem, n : Nat) -> pos + rem = n -> LT pos n -> LT (minus n (S pos)) rem
-stepLtRem pos rem n inv lt =
-  replace {p = \m => LT (minus n (S pos)) m} (sym (remEqMinus pos rem n inv)) (stepMinusLt pos n lt)
+-- Both cursor positions describe the same tape. Cancel the consumed prefix
+-- to see that exactly one token has left the remainder.
+0 stepLtRem : {pos, rem, rest, n : Nat} -> pos + rem = n -> S pos + rest = n -> LT rest rem
+stepLtRem {pos} {rem} {rest} before after =
+  rewrite plusLeftCancel pos rem (S rest)
+            (trans before (trans (sym after) (plusSuccRightSucc pos rest))) in reflexive
 
 ------------------------------------------------------------------------------
 -- Read-only environment + Linear mutable cursor state + PRes
@@ -444,7 +437,7 @@ stepToken {n} env (MkPS pos inv com ast ps ws) =
     Left lt =>
       let 0 posLt : LT pos n = ltOpReflectsLT pos n lt
           0 inv' : (S pos + minus n (S pos) = n) = plusMinusInv (S pos) n posLt
-          0 step : LT (minus n (S pos)) rem = stepLtRem pos rem n inv posLt
+          0 step : LT (minus n (S pos)) rem = stepLtRem inv inv'
       in POk (StepLt step) (MkPS (S pos) inv' com ast ps ws) pos
     Right _ =>
       PErr (MkPS pos inv com ast ps ws) Recoverable (MkPError ExpEndOfInput Nothing ::: [])
@@ -459,7 +452,7 @@ expectTag {n} want err env (MkPS pos inv com ast ps ws) =
       if index1 env.tape.tags f == want then
         let 0 posLt : LT pos n = ltOpReflectsLT pos n lt
             0 inv' : (S pos + minus n (S pos) = n) = plusMinusInv (S pos) n posLt
-            0 step : LT (minus n (S pos)) rem = stepLtRem pos rem n inv posLt
+            0 step : LT (minus n (S pos)) rem = stepLtRem inv inv'
         in POk (StepLt step) (MkPS (S pos) inv' com ast ps ws) pos
       else
         let b = lcBounds (index1 env.tape.startLC f) (index1 env.tape.endLC f) in

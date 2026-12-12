@@ -332,13 +332,13 @@ mutual
                            in bindL (lowerIntArms (key :: seen) rs bc) $ \(rest, bd) => ok ((key, armR) :: rest, bd)
       lowerIntArms seen (_ :: rs) b = lowerIntArms seen rs b
 
-      dispatchUnionScalar : Nat -> SumInfo -> Ty -> String ->
-                            Core (Either FrontErr (Op, List UOpId, ArgPayload, FnBuilder))
-      dispatchUnionScalar sid sinfo innerTy label =
-        case find (\ci => ci.fieldTys == [innerTy]) sinfo.ctors of
-          Just uci => let (u, b1) = emitField sid uci.ctorId 0 innerTy scrutUid b0
+      dispatchUnionMember : SumInfo -> Ty -> Core (Either FrontErr (Op, List UOpId, ArgPayload, FnBuilder))
+      dispatchUnionMember sinfo innerTy =
+        case unionMember innerTy sinfo of
+          Just uci => let (u, b1) = emitField sinfo.sumId uci.ctorId 0 innerTy scrutUid b0
                       in lowerRuntimeCase cb fc trusted leaf lenv Nothing u innerTy Nothing scrutTyTerm alts tgt b1
-          Nothing  => failE (refuse RefUnsupported fc ("missing " ++ label ++ " arm in union sum#" ++ show sid) "report this issue")
+          Nothing  => failE (refuse RefUnsupported fc ("cannot select " ++ show innerTy ++ " in union sum#" ++ show sinfo.sumId)
+                               "refine the type index before matching the value")
 
       dispatchByTy : Core (Either FrontErr (Op, List UOpId, ArgPayload, FnBuilder))
       dispatchByTy = case scrutTy of
@@ -360,24 +360,23 @@ mutual
             Just sinfo =>
               if sinfo.isUnion
                 then case find (\case ConCase {} => True; _ => False) alts of
-                  Just (ConCase cn ctag _ _) => do
+                  Just (ConCase cn _ _ _) => do
                     fullC <- toFullNames cn
                     case classifyDataCon fullC of
                       Just DCMkUnit => case alts of
                         (ConCase _ _ cargs sc :: _) =>
                           lowerTree cb fc trusted leaf (prependLocals cargs (replicate (length cargs) VErased) lenv) sc tgt b0
                         _ => ok (OpCrash, [], ArgCrash CrashNoClauseMatched (fcToLoc fc), b0)
-                      Just DCTrue  => dispatchUnionScalar sid sinfo TBool "Bool"
-                      Just DCFalse => dispatchUnionScalar sid sinfo TBool "Bool"
-                      Just DCZ     => dispatchUnionScalar sid sinfo TBig "Nat"
-                      Just DCS     => dispatchUnionScalar sid sinfo TBig "Nat"
-                      Just DCFZ    => dispatchUnionScalar sid sinfo TBig "Fin"
-                      Just DCFS    => dispatchUnionScalar sid sinfo TBig "Fin"
-                      _ => bindL (findUnionMemberForCtor fullC ctag sinfo.ctors) $ \case
-                             Just (uci, innerSid) =>
-                               let (u, b1) = emitField sid uci.ctorId 0 (TSum innerSid) scrutUid b0
-                               in lowerRuntimeCase cb fc trusted leaf lenv Nothing u (TSum innerSid) Nothing scrutTyTerm alts tgt b1
-                             Nothing => failE (refuse RefUnsupported fc ("missing ctor " ++ show fullC ++ " in union sum#" ++ show sid) "report this issue")
+                      Just DCTrue  => dispatchUnionMember sinfo TBool
+                      Just DCFalse => dispatchUnionMember sinfo TBool
+                      Just DCZ     => dispatchUnionMember sinfo TBig
+                      Just DCS     => dispatchUnionMember sinfo TBig
+                      Just DCFZ    => dispatchUnionMember sinfo TBig
+                      Just DCFS    => dispatchUnionMember sinfo TBig
+                      _ => bindL (lowerTypeTerm fc (substStaticEnv lenv scrutTyTerm)) $ \case
+                             ty@(TSum _) => dispatchUnionMember sinfo ty
+                             ty => failE (refuse RefUnsupported fc ("cannot match " ++ show fullC ++ " on " ++ show ty)
+                                            "refine the type index before matching the value")
                   _ => maybe (ok (OpCrash, [], ArgCrash CrashNoClauseMatched (fcToLoc fc), b0))
                              (\sc => lowerTree cb fc trusted leaf lenv sc tgt b0) mDef
                 else case (sinfo.ctors, alts) of

@@ -58,19 +58,19 @@ record CliConfig where
   noPrelude, dumpUir, verifyUir, totalDefault, traceLower, rawUir, skipRewrite : Bool
   hwTarget     : HwTarget
 
+hostHwTarget : HwTarget
+hostHwTarget = selectHostProfile targetAppleHost targetZen3
+
 defaultConfig : CliConfig
-defaultConfig = MkCliConfig Nothing Nothing Nothing Nothing Nothing [] [] False False True False False False False targetAppleM6
+defaultConfig = MkCliConfig Nothing Nothing Nothing Nothing Nothing [] [] False False True False False False False hostHwTarget
 
 parseHwTarget : String -> Maybe HwTarget
-parseHwTarget "apple-m6"        = Just targetAppleM6
-parseHwTarget "host"            = Just targetAppleM6
-parseHwTarget "arm64-linux-16k" = Just targetAppleM6
-parseHwTarget "arm64-linux-4k"  = Just targetAppleM6
-parseHwTarget "zen3"            = Just targetZen3
+parseHwTarget "host"            = Just hostHwTarget
+parseHwTarget "arm64-linux-16k" = Just targetArm64Linux16K
+parseHwTarget "arm64-linux-4k"  = Just targetArm64Linux4K
 parseHwTarget "x86_64-linux-4k" = Just targetZen3
-parseHwTarget "metal-m6"        = Just targetMetalM6
-parseHwTarget "ptx-sm86"        = Just targetPtxSm86
-parseHwTarget _                 = Nothing
+parseHwTarget nm = find (\hw => hw.name == nm)
+  [targetAppleM6, targetArm64Linux16K, targetArm64Linux4K, targetZen3, targetMetalM6, targetPtxSm86]
 
 parseCli : List String -> Either String CliConfig
 parseCli args = go args defaultConfig
@@ -100,11 +100,7 @@ parseCli args = go args defaultConfig
     go ("--install-pkg" :: p :: r) c    = go r ({ action := Just (ActBuildPkg Install p) } c)
     go ("--build-pkg" :: p :: r) c      = go r ({ action := Just (ActBuildPkg Build p) } c)
     go (arg :: r) c =
-      if isPrefixOf "--target=" arg then
-        let t = substr 9 (length arg) arg in
-        case parseHwTarget t of
-          Just hw => go r ({ hwTarget := hw } c)
-          Nothing => Left ("unknown target: " ++ t)
+      if isPrefixOf "--target=" arg then go ("--target" :: substr 9 (length arg) arg :: r) c
       else if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
       else case c.inputFile of Nothing => go r ({ inputFile := Just arg } c); Just _ => Left ("multiple input files given: " ++ arg)
 

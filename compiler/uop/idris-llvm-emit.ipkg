@@ -30,10 +30,9 @@ modules
   , UOp.Pass.STTables
   , UOp.Pass.Layout
   , UOp.Pass.Borrow
+  , UOp.Pass.InlineUtil
   , UOp.Pass.TailLoop
   , UOp.Pass.FrameTransform
-  , UOp.Pass.ArraysFuse
-  , UOp.Pass.Rangeify
   , UOp.Pass.DropSpec
   , UOp.Emit.Analysis
   , UOp.Emit.LLVM.Shard

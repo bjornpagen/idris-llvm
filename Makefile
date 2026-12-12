@@ -10,13 +10,22 @@ STACK_ARGS = \
 	-DIDRIS_LLVM_TOOL_SIGNAL_BYTES=$(SIGNAL_BYTES) \
 	-DIDRIS_LLVM_OUTSIDE_STACK_BYTES=$(OUTSIDE_BYTES)
 
+STOCK := .toolchain/idris2
+VERSION := $(shell awk '$$1=="version" {print $$3; exit}' $(STOCK)/src/libs/prelude/prelude.ipkg 2>/dev/null)
+API := idris2-$(VERSION)
+HOST := build/idris2-host/$(API)
+LOCAL := build/idris2/$(API)
+FRONT := compiler/front/build/exec/idris-llvm-front
+EMIT := compiler/uop/build/exec/idris-llvm
 IDRIS_HOST_ENV = \
 	CHEZ="$(CURDIR)/.toolchain/chez/bin/scheme" \
 	PATH="$(CURDIR)/.toolchain/chez/bin:$$PATH" \
 	IDRIS2_PREFIX="$(CURDIR)/build/idris2-host" \
-	IDRIS2_DATA="$(CURDIR)/.toolchain/idris2/idris2-0.8.0/support" \
-	IDRIS2_LIBS="$(CURDIR)/.toolchain/idris2/idris2-0.8.0/lib" \
-	IDRIS2_PACKAGE_PATH="$(CURDIR)/build/idris2-host/idris2-0.8.0:$(CURDIR)/.toolchain/idris2/idris2-0.8.0"
+	IDRIS2_DATA="$(CURDIR)/$(STOCK)/$(API)/support" \
+	IDRIS2_LIBS="$(CURDIR)/$(STOCK)/$(API)/lib" \
+	IDRIS2_PACKAGE_PATH="$(CURDIR)/$(HOST):$(CURDIR)/$(STOCK)/$(API)"
+IDRIS = $(IDRIS_HOST_ENV) "$(CURDIR)/$(STOCK)/bin/idris2" --quiet
+INSTALL = $(FRONT) --prefix "$(CURDIR)/build/idris2" --install-pkg
 
 .PHONY: help doctor bootstrap configure runtime emit build uop-check front test self clean
 
@@ -26,9 +35,9 @@ help:
 	@echo "  make bootstrap   build pinned MLIR-free toolchain into .toolchain/"
 	@echo "  make runtime     build freestanding C++ runtime archives (PRESET=$(PRESET))"
 	@echo "  make emit        build pure-Idris LLVM 24 backend driver (idris-llvm)"
-	@echo "  make build       build runtime + pure-Idris LLVM 24 backend (PRESET=$(PRESET))"
+	@echo "  make build       build the compiler, libraries and runtime (PRESET=$(PRESET))"
 	@echo "  make uop-check   type-check, prove, and run the 45-op Idris UOp kernel oracle"
-	@echo "  make front       build the Idris 2 -> UIRM frontend executable"
+	@echo "  make front       build the frontend and its local libraries"
 	@echo "  make test        run UOp proofs and the 704-test Idris --checked contract suite"
 	@echo "  make self        run native self-hosting (stage 1 -> stage 2 == stage 3)"
 	@echo "  make clean       remove build artifacts"
@@ -45,16 +54,73 @@ configure:
 runtime: configure
 	@.toolchain/cmake/bin/cmake --build --preset $(PRESET)
 
-emit:
-	@$(IDRIS_HOST_ENV) sh -c 'cd compiler/uop && ../../.toolchain/idris2/bin/idris2 --build idris-llvm-emit.ipkg'
+# Each compiler writes its own TTC format. The installed manifest is the
+# last file it writes, so a missing package is a missing prerequisite.
+installed = $(shell awk '$$1=="package" {p=$$2} $$1=="version" {print p "-" $$3 "/" p ".ipkg"; exit}' $(1))
+LINEAR := $(call installed,libs/idris-linear/idris-linear.ipkg)
+ARRAY := $(call installed,libs/idris-array/idris-array.ipkg)
+HASH := $(call installed,libs/idris-hash/idris-hash.ipkg)
+CHECKER := $(call installed,compiler/checker/idris-llvm-checker.ipkg)
+PIPELINE := $(call installed,compiler/uop/idris-llvm-pipeline.ipkg)
+LIBS := $(LINEAR) $(ARRAY) $(CHECKER) $(PIPELINE)
+# Our manifests end with the module list. Reading that list keeps missing
+# files in the graph and separates packages that share a source directory.
+inputs = $(1) $(shell awk -v dir="$(dir $(1))" '\
+	/^sourcedir/ {gsub(/"/, "", $$3); dir = dir $$3 "/"} \
+	/^modules/ {mods = 1; sub(/^modules/, "")} \
+	mods {sub(/--.*/, ""); gsub(/[,=]/, " "); gsub(/\./, "/"); \
+	      for (i=1; i<=NF; ++i) print dir $$i ".idr"}' $(1))
 
-build: runtime emit
+$(HOST)/$(LINEAR) $(LOCAL)/$(LINEAR): $(call inputs,libs/idris-linear/idris-linear.ipkg)
+$(HOST)/$(ARRAY) $(LOCAL)/$(ARRAY): $(call inputs,libs/idris-array/idris-array.ipkg)
+$(HOST)/$(CHECKER) $(LOCAL)/$(CHECKER): $(call inputs,compiler/checker/idris-llvm-checker.ipkg)
+$(HOST)/$(PIPELINE) $(LOCAL)/$(PIPELINE): $(call inputs,compiler/uop/idris-llvm-pipeline.ipkg)
+
+$(HOST)/$(LINEAR): $(STOCK)/provenance.json
+$(HOST)/$(ARRAY): $(HOST)/$(LINEAR)
+$(HOST)/$(CHECKER) $(HOST)/$(PIPELINE): $(HOST)/$(ARRAY)
+$(addprefix $(HOST)/,$(LINEAR) $(ARRAY) $(PIPELINE)):
+	@echo "Installing $< for stock Idris"
+	@$(IDRIS) --install $<
+
+# Inlined parser code refers to private case helpers whose names can change
+# without changing the interface hash. Build the checker as a unit on edits.
+$(HOST)/$(CHECKER):
+	@echo "Installing $< for stock Idris"
+	@set -e; dir=$$(mktemp -d "$(CURDIR)/build/checker.XXXXXXXX"); \
+	  trap 'rm -rf "$$dir"' EXIT; \
+	  $(IDRIS) --build-dir "$$dir" --install $<
+
+$(EMIT): $(call inputs,compiler/uop/idris-llvm-emit.ipkg) $(HOST)/$(ARRAY)
+	@$(IDRIS) --build $<
+
+$(FRONT): $(call inputs,compiler/front/idris-llvm-front.ipkg) $(HOST)/$(CHECKER) $(HOST)/$(PIPELINE)
+	@$(IDRIS) --build $<
+
+# Keep the frontend's build products out of the pinned sources.
+PRELUDE := $(LOCAL)/prelude-$(VERSION)/prelude.ipkg
+BASE := $(LOCAL)/base-$(VERSION)/base.ipkg
+$(PRELUDE): $(FRONT) $(STOCK)/provenance.json
+$(BASE): $(PRELUDE)
+$(PRELUDE) $(BASE):
+	@set -e; dir=$$(mktemp -d build/$(@F:.ipkg=).XXXXXXXX); \
+	  trap 'rm -rf "$$dir"' EXIT; \
+	  cp -R $(filter-out %/build,$(wildcard $(STOCK)/src/libs/$(@F:.ipkg=)/*)) "$$dir"; \
+	  $(INSTALL) "$$dir/$(@F)"
+
+$(LOCAL)/$(LINEAR): $(BASE)
+$(LOCAL)/$(ARRAY): $(LOCAL)/$(LINEAR)
+$(LOCAL)/$(HASH): $(call inputs,libs/idris-hash/idris-hash.ipkg) $(LOCAL)/$(ARRAY)
+$(LOCAL)/$(CHECKER) $(LOCAL)/$(PIPELINE): $(LOCAL)/$(ARRAY)
+$(addprefix $(LOCAL)/,$(LIBS) $(HASH)):
+	@$(INSTALL) $<
+
+emit: $(EMIT)
+front: $(FRONT) $(LOCAL)/$(HASH)
+build: runtime emit front
 
 uop-check:
 	@$(IDRIS_HOST_ENV) sh -c 'cd compiler/uop && ../../.toolchain/idris2/bin/idris2 --build idris-llvm-uop.ipkg && ./build/exec/uop-check'
-
-front:
-	@$(IDRIS_HOST_ENV) sh -c 'cd compiler/front && ../../.toolchain/idris2/bin/idris2 --build idris-llvm-front.ipkg'
 
 test: uop-check build front
 	@python3 tools/run_tests.py \
@@ -64,8 +130,9 @@ test: uop-check build front
 	  --prefix build/idris2 \
 	  --checked
 
-self: build front
+self: build $(LOCAL)/$(CHECKER) $(LOCAL)/$(PIPELINE)
 	@sh tools/self.sh 3
 
 clean:
-	@rm -rf build compiler/uop/build compiler/uop/build-emit compiler/front/build
+	@rm -rf build compiler/uop/build compiler/uop/build-emit compiler/front/build compiler/checker/build \
+	  libs/idris-linear/build libs/idris-array/build libs/idris-hash/build

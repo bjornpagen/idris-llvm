@@ -129,20 +129,13 @@ checkNonRegularData fc tyN paramPos (cn :: cns) = do
       (if isErased rig then Nothing else findGrowth {vs} d retBinds dom) <|> checkCtor (nm :: vs) (S d) retBinds sc
     checkCtor _ _ _ _ = Nothing
 
-||| Look up the member sum inside a closed type-function union matching `fullN`/`tag`.
+||| Union arms are unique by lowered type. Different instantiations of Pair,
+||| for example, share both a constructor name and a tag.
 public export
-findUnionMemberForCtor : Name -> Int -> List CtorInfo -> LowerM (Maybe (CtorInfo, Nat))
-findUnionMemberForCtor _ _ [] = ok Nothing
-findUnionMemberForCtor fullN tag (ci :: rest) =
-  case ci.fieldTys of
-    [TSum innerSid] =>
-      bindL (lookupSumInfo innerSid) $ \case
-        Just isi =>
-          if any (\c => c.ctorName == fullN || c.ctorId == cast tag) isi.ctors
-            then ok (Just (ci, innerSid))
-            else findUnionMemberForCtor fullN tag rest
-        Nothing => findUnionMemberForCtor fullN tag rest
-    _ => findUnionMemberForCtor fullN tag rest
+unionMember : Ty -> SumInfo -> Maybe CtorInfo
+unionMember ty info =
+  let fields = if ty == TUnit then [] else [ty]
+  in find (\ci => ci.fieldTys == fields) info.ctors
 
 mutual
   lowerTypeFnUnion : FC -> Name -> List ClosedTerm -> ClosedTerm -> LowerM Ty

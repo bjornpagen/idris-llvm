@@ -16,7 +16,6 @@ import System.Directory
 import System.Escape
 import System.File
 import System.File.Buffer
-import System.Info
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.LLVM.Shard
@@ -150,11 +149,9 @@ appleBaseFeats = "+fp-armv8,+neon,+crc,+fullfp16,+dotprod,+rcpc,+lse,+lse2"
 appleSmeFeats : String
 appleSmeFeats = appleBaseFeats ++ ",+cssc,+faminmax,+sme,+sme2"
 
-mkAppleMacProfile : TargetId -> String -> String -> Nat -> Nat -> String -> TargetProfile
-mkAppleMacProfile tid nm cpu vecBits mmaDim feats = MkTargetProfile
-  tid ArchArm64
-  (MkHwTarget nm BackendLLVM "arm64-apple-macosx14.0" cpu
-    16384 128 vecBits 1 0 mmaDim mmaDim mmaDim True False True True False)
+mkAppleMacProfile : TargetId -> HwTarget -> String -> TargetProfile
+mkAppleMacProfile tid hw feats = MkTargetProfile
+  tid ArchArm64 hw
   feats darwinArm64DataLayout 128 True False arm64Mitigations
 
 mkAppleIosProfile : TargetId -> String -> String -> Nat -> Nat -> String -> TargetProfile
@@ -174,31 +171,31 @@ mkMetalProfile tid nm mslVer shMem = MkTargetProfile
 public export
 profileAppleHost : TargetProfile
 profileAppleHost =
-  mkAppleMacProfile TgtHost "apple-host" "apple-m1" 128 0 (appleBaseFeats ++ ",-ssbs")
+  mkAppleMacProfile TgtHost targetAppleHost (appleBaseFeats ++ ",-ssbs")
 
 public export
 profileAppleM1 : TargetProfile
-profileAppleM1 = mkAppleMacProfile TgtAppleM1 "apple-m1" "apple-m1" 128 0 appleBaseFeats
+profileAppleM1 = mkAppleMacProfile TgtAppleM1 (appleMacTarget "apple-m1" 128 0) appleBaseFeats
 
 public export
 profileAppleM2 : TargetProfile
-profileAppleM2 = mkAppleMacProfile TgtAppleM2 "apple-m2" "apple-m2" 128 0 (appleBaseFeats ++ ",+bf16,+i8mm")
+profileAppleM2 = mkAppleMacProfile TgtAppleM2 (appleMacTarget "apple-m2" 128 0) (appleBaseFeats ++ ",+bf16,+i8mm")
 
 public export
 profileAppleM3 : TargetProfile
-profileAppleM3 = mkAppleMacProfile TgtAppleM3 "apple-m3" "apple-m3" 128 0 (appleBaseFeats ++ ",+bf16,+i8mm")
+profileAppleM3 = mkAppleMacProfile TgtAppleM3 (appleMacTarget "apple-m3" 128 0) (appleBaseFeats ++ ",+bf16,+i8mm")
 
 public export
 profileAppleM4 : TargetProfile
-profileAppleM4 = mkAppleMacProfile TgtAppleM4 "apple-m4" "apple-m4" 512 16 appleSmeFeats
+profileAppleM4 = mkAppleMacProfile TgtAppleM4 (appleMacTarget "apple-m4" 512 16) appleSmeFeats
 
 public export
 profileAppleM5 : TargetProfile
-profileAppleM5 = mkAppleMacProfile TgtAppleM5 "apple-m5" "apple-m5" 512 16 appleSmeFeats
+profileAppleM5 = mkAppleMacProfile TgtAppleM5 (appleMacTarget "apple-m5" 512 16) appleSmeFeats
 
 public export
 profileAppleM6 : TargetProfile
-profileAppleM6 = mkAppleMacProfile TgtAppleM6 "apple-m6" "apple-m6" 512 16 appleSmeFeats
+profileAppleM6 = mkAppleMacProfile TgtAppleM6 targetAppleM6 appleSmeFeats
 
 public export
 profileAppleIPad : TargetProfile
@@ -211,9 +208,7 @@ profileAppleIPhone18Pro = mkAppleIosProfile TgtAppleIPhone18Pro "apple-iphone18-
 public export
 profileZen3 : TargetProfile
 profileZen3 = MkTargetProfile
-  TgtZen3 ArchX86_64
-  (MkHwTarget "zen3" BackendLLVM "x86_64-unknown-linux-gnu" "znver3"
-    4096 64 256 1 0 0 0 0 False True True False False)
+  TgtZen3 ArchX86_64 targetZen3
   "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx,-avx512f"
   x8664LinuxDataLayout 128 False True x86LinuxMitigations
 
@@ -300,18 +295,14 @@ profileTpuV7 = MkTargetProfile
 public export
 profileArm64Linux16K : TargetProfile
 profileArm64Linux16K = MkTargetProfile
-  TgtArm64Linux16K ArchArm64
-  (MkHwTarget "aarch64-linux-16k" BackendLLVM "aarch64-unknown-linux-gnu" "cortex-a76"
-    16384 64 128 1 0 0 0 0 False False True False False)
+  TgtArm64Linux16K ArchArm64 targetArm64Linux16K
   "+fp-armv8,+neon,+crc,+dotprod,+lse,+rcpc"
   aarch64LinuxDataLayout 0 False False arm64Mitigations
 
 public export
 profileArm64Linux4K : TargetProfile
 profileArm64Linux4K = MkTargetProfile
-  TgtArm64Linux4K ArchArm64
-  (MkHwTarget "aarch64-linux-4k" BackendLLVM "aarch64-unknown-linux-gnu" "generic"
-    4096 64 128 1 0 0 0 0 False False True False False)
+  TgtArm64Linux4K ArchArm64 targetArm64Linux4K
   "+fp-armv8,+neon"
   aarch64LinuxDataLayout 0 False False arm64Mitigations
 
@@ -345,8 +336,7 @@ targetProfileFor TgtTpuV7            = profileTpuV7
 
 public export
 hostTargetProfile : TargetProfile
-hostTargetProfile =
-  if System.Info.os == "darwin" then profileAppleHost else profileZen3
+hostTargetProfile = selectHostProfile profileAppleHost profileZen3
 
 public export
 resolveTargetProfile : TargetId -> TargetProfile
@@ -1365,20 +1355,16 @@ runCmdCaptured : List String -> IO (String, Int)
 runCmdCaptured args = System.run (escapeCmd args ++ " 2>&1")
 
 covering
-runStep : String -> List String -> IO (Either String String)
-runStep label args = do
-  (out, rc) <- runCmdCaptured args
+runStepCommand : String -> String -> IO (Either String String)
+runStepCommand label cmd = do
+  (out, rc) <- System.run (cmd ++ " 2>&1")
   if rc == 0
     then pure (Right out)
     else pure (Left (label ++ " failed (exit " ++ show rc ++ "): " ++ trim out))
 
-removeQuiet : String -> IO ()
-removeQuiet p = ignore (removeFile p)
-
 covering
-cleanupFiles : Bool -> List String -> IO ()
-cleanupFiles True  _  = pure ()
-cleanupFiles False ps = traverse_ removeQuiet ps
+runStep : String -> List String -> IO (Either String String)
+runStep label args = runStepCommand label (escapeCmd args)
 
 record CguWork where
   constructor MkCguWork
@@ -1407,10 +1393,6 @@ mkCguWork baseTmp sh =
        (pfx ++ ".ro.log")
        (pfx ++ ".err.log")
        (pfx ++ ".rc")
-
-cguTempPaths : CguWork -> List String
-cguTempPaths w =
-  [w.rawLl, w.o3Bc, w.linkedBc, w.postBc, w.activeOut, w.warnLog, w.roLog, w.errLog, w.rcFile]
 
 record ParallelJob where
   constructor MkParallelJob
@@ -1613,6 +1595,17 @@ saveCguFrameSidecars cacheDir pairs freshFrames =
             else ignore (writeFile path (formatFrameMapSidecar mine))
           go leafOwner es rest
 
+-- Resolve the last optimization stage before choosing which tool writes
+-- the requested output. A successful earlier stage cannot stand in for it.
+postO3Runtime : DriverOptions -> IO (Maybe String)
+postO3Runtime opts =
+  case (opts.optimize && not opts.checkedRuntime && opts.target.hw.backend /= BackendPTX, opts.toolchain.runtimePostO3Bc) of
+    (True, Just rtBc) => do
+      hasLink <- exists opts.toolchain.llvmLinkBin
+      hasRtBc <- exists rtBc
+      pure (if hasLink && hasRtBc then Just rtBc else Nothing)
+    _ => pure Nothing
+
 covering
 runSingleArtifactPipeline : UIRModule -> String -> DriverOptions -> String -> String -> IO (Either String DriverResult)
 runSingleArtifactPipeline mod llvmIrText opts outPath baseTmp = do
@@ -1622,7 +1615,6 @@ runSingleArtifactPipeline mod llvmIrText opts outPath baseTmp = do
       o3Bc     = baseTmp ++ ".o3.bc"
       linkedBc = baseTmp ++ ".linked.bc"
       postBc   = baseTmp ++ ".post.bc"
-      temps    = [rawLl, o3Bc, linkedBc, postBc]
   if opts.emit == EmitLlvm && not opts.optimize
     then do
       Right () <- writeFile outPath llvmIrText
@@ -1631,64 +1623,43 @@ runSingleArtifactPipeline mod llvmIrText opts outPath baseTmp = do
     else do
       Right () <- writeFile rawLl llvmIrText
         | Left err => pure (Left ("cannot write temporary IR " ++ rawLl ++ ": " ++ show err))
-      let wantTextDirectly = opts.emit == EmitLlvm && (opts.checkedRuntime || isNothing tc.runtimePostO3Bc)
-      Right _ <- runStep "opt" (optO3Args tc tp opts.optimize wantTextDirectly rawLl
-                                  (if wantTextDirectly then outPath else o3Bc))
-        | Left err => cleanupFiles opts.keepTemps temps >> pure (Left err)
-      if wantTextDirectly
-        then do
-          cleanupFiles opts.keepTemps temps
-          pure (Right (MkDriverResult outPath (MkStackReport 0 0 (moduleHasFrameStackCycle mod))))
-        else do
-          bcReady <- case (opts.optimize && not opts.checkedRuntime && tp.hw.backend /= BackendPTX, tc.runtimePostO3Bc) of
-            (True, Just rtBc) => do
-              hasLink <- exists tc.llvmLinkBin
-              hasRtBc <- exists rtBc
-              if hasLink && hasRtBc
-                then do
-                  Right _ <- runStep "llvm-link" (llvmLinkArgs tc False o3Bc rtBc linkedBc)
-                    | Left err => pure (Left err)
-                  let emitTxt = opts.emit == EmitLlvm
-                  Right _ <- runStep "opt(post-O3)" (postO3InlineArgs tc tp emitTxt False linkedBc
-                                                       (if emitTxt then outPath else postBc))
-                    | Left err => pure (Left err)
-                  pure (Right (if emitTxt then outPath else postBc))
-                else pure (Right o3Bc)
-            _ => pure (Right o3Bc)
-          Right activeBc <- pure bcReady
-            | Left err => cleanupFiles opts.keepTemps temps >> pure (Left err)
-          if opts.emit == EmitLlvm
-            then do
-              when (activeBc /= outPath) $ do
-                _ <- runStep "opt(-S)" [tc.optBin, "-S", activeBc, "-o", outPath]
-                pure ()
-              cleanupFiles opts.keepTemps temps
-              pure (Right (MkDriverResult outPath (MkStackReport 0 0 (moduleHasFrameStackCycle mod))))
-            else if opts.emit == EmitAsm
-              then do
-                Right diagOut <- runStep "llc(asm)" (emitAsmArgs tc tp opts.optimize activeBc outPath)
-                  | Left err => cleanupFiles opts.keepTemps temps >> pure (Left err)
-                let report = computeMaxStackBytes mod (parseWarnStackSizes diagOut) tp.redZoneBytes
-                cleanupFiles opts.keepTemps temps
-                pure (Right (MkDriverResult outPath report))
-              else do
-                Right objDiag <- runStep "clang(obj)" (emitObjArgs tc tp opts.optimize activeBc outPath)
-                  | Left err => cleanupFiles opts.keepTemps temps >> pure (Left err)
-                (roOut, _) <- runCmdCaptured (readStackSizesArgs tc outPath)
-                let frames = mergeFrameSizes (parseWarnStackSizes objDiag) (parseReadobjStackSizes roOut)
-                    report = computeMaxStackBytes mod frames tp.redZoneBytes
-                cleanupFiles opts.keepTemps temps
-                pure (Right (MkDriverResult outPath report))
+      runtime <- postO3Runtime opts
+      -- LLVM copies its input path into ModuleID. Read from stdin so that
+      -- temporary names never leak into the emitted text.
+      let emitText = opts.emit == EmitLlvm
+          dest = if emitText then outPath else postBc
+          optimize = \text, path =>
+            let args = optO3Args tc tp opts.optimize text "-" path
+            in runStepCommand "opt" (escapeCmd args ++ " < " ++ escapeArg rawLl)
+      finish <- case runtime of
+        Nothing => optimize emitText dest
+        Just rtBc => do
+          Right _ <- optimize False o3Bc
+            | Left err => pure (Left err)
+          Right _ <- runStep "llvm-link" (llvmLinkArgs tc False o3Bc rtBc linkedBc)
+            | Left err => pure (Left err)
+          runStep "opt(post-O3)" (postO3InlineArgs tc tp emitText False linkedBc dest)
+      Right _ <- pure finish
+        | Left err => pure (Left err)
+      if emitText
+        then pure (Right (MkDriverResult outPath (MkStackReport 0 0 (moduleHasFrameStackCycle mod))))
+        else if opts.emit == EmitAsm
+          then do
+            Right diagOut <- runStep "llc(asm)" (emitAsmArgs tc tp opts.optimize dest outPath)
+              | Left err => pure (Left err)
+            let report = computeMaxStackBytes mod (parseWarnStackSizes diagOut) tp.redZoneBytes
+            pure (Right (MkDriverResult outPath report))
+          else do
+            Right objDiag <- runStep "clang(obj)" (emitObjArgs tc tp opts.optimize dest outPath)
+              | Left err => pure (Left err)
+            (roOut, _) <- runCmdCaptured (readStackSizesArgs tc outPath)
+            let frames = mergeFrameSizes (parseWarnStackSizes objDiag) (parseReadobjStackSizes roOut)
+                report = computeMaxStackBytes mod frames tp.redZoneBytes
+            pure (Right (MkDriverResult outPath report))
 
-||| End-to-end pure-Idris native compilation pipeline:
-||| Sharded `cgu_0..cgu_{K-1}.ll` + `built.ll` -> parallel `opt -passes=verify
-||| --thinlto-bc` directly to `.o` (zero redundant `clang -cc1` or `llc`) ->
-||| single-pass parallel `lld` ThinLTO O3 + bounded incremental cache, parsing
-||| exact post-ThinLTO `warn-stack-size` diagnostics straight from `lld` stderr.
-public export
 covering
-runLlvmPipeline : UIRModule -> List EmittedShard -> DriverOptions -> IO (Either String DriverResult)
-runLlvmPipeline mod shards opts = do
+compileShards : UIRModule -> List EmittedShard -> DriverOptions -> String -> IO (Either String DriverResult)
+compileShards mod shards opts baseTmp = do
   let tc       = opts.toolchain
       tp       = opts.target
       outPath  = if opts.outputPath == ""
@@ -1699,7 +1670,6 @@ runLlvmPipeline mod shards opts = do
                           _        => "a.out"
                    else opts.outputPath
       progName = if opts.programName == "" then basenameOf outPath else opts.programName
-      baseTmp  = outPath ++ ".idr_tmp"
   case (opts.emit, shards) of
     (EmitExe, _ :: _) => do
       let workPairs   = map (\sh => (mkCguWork baseTmp sh, sh.llvmIr)) shards
@@ -1709,15 +1679,9 @@ runLlvmPipeline mod shards opts = do
           builtObj    = baseTmp ++ ".built.o"
           builtErr    = baseTmp ++ ".built.err.log"
           builtRc     = baseTmp ++ ".built.rc"
-          allTemps    = concatMap cguTempPaths works ++ [builtLl, builtObj, builtErr, builtRc]
       Right () <- writeAllShards workPairs
-        | Left err => cleanupFiles opts.keepTemps allTemps >> pure (Left err)
-      mPostO3Rt <- case (opts.optimize && not opts.checkedRuntime && tp.hw.backend /= BackendPTX, tc.runtimePostO3Bc) of
-        (True, Just rtBc) => do
-          hasLink <- exists tc.llvmLinkBin
-          hasRtBc <- exists rtBc
-          pure (if hasLink && hasRtBc then Just rtBc else Nothing)
-        _ => pure Nothing
+        | Left err => pure (Left err)
+      mPostO3Rt <- postO3Runtime opts
       let opts'   = { outputPath := outPath, programName := progName } opts
           cguOuts = map (.activeOut) works
       if opts.enableLto
@@ -1728,13 +1692,12 @@ runLlvmPipeline mod shards opts = do
               staticPlan   = builtStackPlan tp staticReport.maxStackBytes staticReport.maxFrameBytes
               initBuiltIr  = emitProgramBuiltIR tp progName staticReport.maxStackBytes staticReport.maxFrameBytes
           Right () <- writeFile builtLl initBuiltIr
-            | Left err => cleanupFiles opts.keepTemps allTemps
-                       >> pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
+            | Left err => pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
           let builtJob = MkParallelJob (length works) "built.o"
                            (escapeCmd (optThinBcArgs tc tp builtLl builtObj)) "" builtErr builtRc
               jobs     = map (buildCguJob opts' isMulti mPostO3Rt) works ++ [builtJob]
           Right () <- runParallelJobs jobs
-            | Left err => cleanupFiles opts.keepTemps allTemps >> pure (Left err)
+            | Left err => pure (Left err)
           -- Optional bounded incremental ThinLTO cache + stack-report sidecar.
           mCacheCtx <- case opts'.ltoCacheDir of
             Just dir =>
@@ -1762,11 +1725,11 @@ runLlvmPipeline mod shards opts = do
                 runStep "opt(built.o)" (optThinBcArgs tc tp builtLl builtObj)
               else pure (Right "")
           Right _ <- pure preBuiltRes
-            | Left err => cleanupFiles opts.keepTemps allTemps >> pure (Left err)
+            | Left err => pure (Left err)
           -- Single-pass parallel ThinLTO link; `lld` emits exact post-ThinLTO
           -- `warn-stack-size` diagnostics straight to stderr for every compiled CGU.
           Right linkOut <- runStep "clang(thinlto+lld)" (linkExeArgs opts' cguOuts builtObj)
-            | Left err => cleanupFiles opts.keepTemps allTemps >> pure (Left err)
+            | Left err => pure (Left err)
           finalReport <- case mCacheCtx of
             Just (_, _, _, Just cachedRep) => pure cachedRep
             _ => do
@@ -1794,27 +1757,37 @@ runLlvmPipeline mod shards opts = do
                 -- Re-link hits 100% of CGU entries in `lld`'s ThinLTO cache.
                 runStep "clang(thinlto+lld)" (linkExeArgs opts' cguOuts builtObj)
               else pure (Right "")
-          cleanupFiles opts.keepTemps allTemps
-          case relinkRes of
-            Left err => pure (Left err)
-            Right _  => pure (Right (MkDriverResult outPath finalReport))
+          pure (MkDriverResult outPath finalReport <$ relinkRes)
         else do
           Right () <- runParallelJobs (map (buildCguJob opts' isMulti mPostO3Rt) works)
-            | Left err => cleanupFiles opts.keepTemps allTemps >> pure (Left err)
+            | Left err => pure (Left err)
           frames <- collectCguStackFrames tp.isDarwin works smEmpty
           let report  = computeMaxStackBytes mod frames tp.redZoneBytes
               builtIr = emitProgramBuiltIR tp progName report.maxStackBytes report.maxFrameBytes
           Right () <- writeFile builtLl builtIr
-            | Left err => cleanupFiles opts.keepTemps allTemps
-                       >> pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
+            | Left err => pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
           Right _ <- runStep "clang(built.o)" (emitObjArgs tc tp False builtLl builtObj)
-            | Left err => cleanupFiles opts.keepTemps allTemps >> pure (Left err)
+            | Left err => pure (Left err)
           linkRes <- runStep "clang(lld)" (linkExeArgs opts' cguOuts builtObj)
-          cleanupFiles opts.keepTemps allTemps
-          case linkRes of
-            Left err => pure (Left err)
-            Right _  => pure (Right (MkDriverResult outPath report))
+          pure (MkDriverResult outPath report <$ linkRes)
     (_, sh0 :: _) =>
       runSingleArtifactPipeline mod sh0.llvmIr opts outPath baseTmp
     (_, []) =>
       pure (Left "empty CGU shard list")
+
+-- Intermediate files belong to this invocation. Names beside the requested
+-- output can already belong to the caller, even on a failed compilation.
+public export
+covering
+runLlvmPipeline : UIRModule -> List EmittedShard -> DriverOptions -> IO (Either String DriverResult)
+runLlvmPipeline mod shards opts = do
+  (path, 0) <- System.run "mktemp -d"
+    | _ => pure (Left "cannot create compiler working directory")
+  let dir = trim path
+  result <- compileShards mod shards opts (dir ++ "/module")
+  unless opts.keepTemps $ do
+    Right files <- listDir dir
+      | Left _ => pure ()
+    traverse_ (\f => ignore (removeFile (dir ++ "/" ++ f))) files
+    removeDir dir
+  pure result
