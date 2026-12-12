@@ -120,17 +120,13 @@ Show PipelineStats where
         ++ show s.tailStats ++ ", "
         ++ show s.frameStats ++ "}"
 
+||| Serialization needs only the final graph. Earlier verified modules and
+||| layouts can be released as soon as their consuming stage finishes.
 public export
 record PipelineResult where
   constructor MkPipelineResult
-  postDefunc  : VerifiedModule PhPostDefunc
-  postInline  : VerifiedModule PhPostDefunc
-  postRewrite : VerifiedModule PhPostDefunc
-  postArrays  : VerifiedModule PhPostArrays
-  layouts     : LayoutTable
-  postMemory  : VerifiedModule PhPostMemory
-  postTail    : VerifiedModule PhPostFrames
-  stats       : PipelineStats
+  postTail : VerifiedModule PhPostFrames
+  stats    : PipelineStats
 
 mapLeft : (e -> e') -> Either e a -> Either e' a
 mapLeft f (Left e)  = Left (f e)
@@ -219,8 +215,7 @@ runMiddleEndOpts skipRewrite target raw = do
   (plan, promoted, ms) <- lowerMemory target arrays
   (frames, ts, fs) <- lowerFrames plan
   let is1 = { cafsMemoized $= (+ n) } is0
-  Right (MkPipelineResult closed inlined rewritten arrays plan.layouts plan.program frames
-           (MkPipelineStats ds is1 rs sw as0 promoted ms ts fs))
+  Right (MkPipelineResult frames (MkPipelineStats ds is1 rs sw as0 promoted ms ts fs))
 
 export
 runMiddleEnd : HwTarget -> UIRModule -> Either PipelineError PipelineResult
