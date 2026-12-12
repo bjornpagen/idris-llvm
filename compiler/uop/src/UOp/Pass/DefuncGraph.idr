@@ -209,9 +209,12 @@ renumberParamSlot idx nd =
 
 ||| Update a capture-bearing `OpLambda` or `OpMemoDelay` after dead-capture pruning.
 public export
-pruneCaptureNode : Bool -> RegionId -> List UOpId -> UOpNode -> UOpNode
-pruneCaptureNode isMemo brId liveSrc nd =
-  let ins = if isMemo && isNil liveSrc then InstMemoDelay True brId else nd.instr
+pruneCaptureNode : List UOpId -> UOpNode -> UOpNode
+pruneCaptureNode liveSrc nd =
+  -- A captured suspension stays per-allocation even when its last field dies.
+  let ins = case nd.instr of
+              InstMemoDelay caf r => InstMemoDelay (caf && isNil nd.src) r
+              other => other
   in rewriteNodeInstr ins liveSrc nd
 
 ||| Terminator node handle minted exclusively by terminator emitters on `FnBuildST`,

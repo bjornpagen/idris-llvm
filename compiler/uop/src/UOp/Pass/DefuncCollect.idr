@@ -32,11 +32,11 @@ totalCaptureEdges fg = go fg.nodes 0
         then go rest (acc + length nd.src)
         else go rest acc
 
-targetCapRegion : UOpNode -> Maybe (Bool, RegionId)
+targetCapRegion : UOpNode -> Maybe RegionId
 targetCapRegion nd =
   case nd.instr of
-    InstLambda _ brId    => Just (False, brId)
-    InstMemoDelay _ brId => Just (True, brId)
+    InstLambda _ brId    => Just brId
+    InstMemoDelay _ brId => Just brId
     _                    => Nothing
 
 public export
@@ -67,14 +67,14 @@ pruneDeadCapturesFn fg =
          stepCh <- newSTRef False
          forEachST curNodes (\nd =>
            case (nd.src, targetCapRegion nd) of
-             (_ :: _, Just (isMemo, brId)) => do
+             (_ :: _, Just brId) => do
                mbr <- lookupST rgnTbl brId
                case mbr of
                  Nothing => do _ <- pushSTVec stepNodes nd; pure ()
                  Just br => do
                    let nSrc = length nd.src
                        nPar = length br.params
-                   ifST (nPar < nSrc || (isMemo && minus nPar nSrc /= 0))
+                   ifST (nPar < nSrc || (nd.op == OpMemoDelay && nPar /= nSrc))
                      (do _ <- pushSTVec stepNodes nd; pure ())
                      (do let capOff = minus nPar nSrc
                              argPs  = takeNat capOff br.params
@@ -94,7 +94,7 @@ pruneDeadCapturesFn fg =
                                lpRev <- readSTRef livePRef
                                let liveSrc = reverse lsRev
                                    newP    = argPs ++ reverse lpRev
-                                   nd'     = pruneCaptureNode isMemo brId liveSrc nd
+                                   nd'     = pruneCaptureNode liveSrc nd
                                insertST rgnTbl brId (withRegionParams newP br)
                                idxRef <- newSTRef (the Nat 0)
                                forEachST newP (\pid => do
