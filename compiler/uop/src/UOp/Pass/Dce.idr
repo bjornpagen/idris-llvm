@@ -155,7 +155,7 @@ isMustKeepStmt : TypeEnv -> (String -> Effects) -> (String -> Bool) -> UOpNode -
 isMustKeepStmt tenv fnEff fnWrites nd =
   if hasAnyEff (fastNodeLocalEffects tenv fnEff nd) then True
   else case nd.op of
-    OpStore => True; OpExchange => True; OpSwap => True; OpBarrier => True; OpStrWrite => True
+    OpStore => True; OpExchange => True; OpBarrier => True; OpMma => True; OpShuffle => True; OpAsyncCopy => True
     OpDup => True; OpDrop => True; OpReset => True; OpReuse => True; OpHole => True; OpFrameOp => True
     OpArrayBuild => True; OpRange => True; OpReduce => True; OpArrayUpdate => True
     OpCall => case nd.arg of ArgCall _ nm => fnWrites nm; _ => True

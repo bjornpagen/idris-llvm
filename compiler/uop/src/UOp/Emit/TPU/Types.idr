@@ -102,6 +102,10 @@ tpuTensorBytes elems dt = natCeilDiv (elems * tpuDTypeBits dt) 8
 
 public export
 tpuDTypeFromUOpTy : Ty -> TpuDType
+tpuDTypeFromUOpTy TF8E4M3       = TpuF8E4M3FN
+tpuDTypeFromUOpTy TF8E5M2       = TpuF8E5M2
+tpuDTypeFromUOpTy (TPacked4 _)  = TpuI4Packed
+tpuDTypeFromUOpTy (TVec _ e)    = tpuDTypeFromUOpTy e
 tpuDTypeFromUOpTy (TInt W8 _)   = TpuF8E4M3FN
 tpuDTypeFromUOpTy TBF16         = TpuBF16
 tpuDTypeFromUOpTy TF16          = TpuBF16

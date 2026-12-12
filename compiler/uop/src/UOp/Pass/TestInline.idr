@@ -4,7 +4,7 @@
 ||| (Guard-leaf, Con-eta, Product-Con join unboxing, `Tag(Where)` bool-switch
 ||| collapse, injective known-Con join threading, closure specialization,
 ||| `inlineNonEscapingMemos`, `memoizePureCafs`) and `UOp.Pass.StrWriter`
-||| (tail-accumulator & self-recursive `OpStrConcat` -> `TBuilder` + `OpStrWrite`
+||| (tail-accumulator & self-recursive `SymStrConcat` -> `TBuilder` + `SymStrPut*`
 ||| + `SymStrFreeze`).
 module UOp.Pass.TestInline
 
@@ -305,8 +305,8 @@ mkTailAccStrMod =
         , MkUOpNode 5  OpSwitch    0 TUnit 0 [4]       (ArgSwitch [(1, 1)] 2)
         -- r1: return acc
         , MkUOpNode 6  OpReturn    0 TUnit 1 [2]       ArgNone
-        -- r2: acc1 = StrConcat [acc, s]; tailcall rep_tail(n-1, s, acc1)
-        , MkUOpNode 7  OpStrConcat 0 TStr  2 [2, 1]    ArgNone
+        -- r2: acc1 = SymStrConcat [acc, s]; tailcall rep_tail(n-1, s, acc1)
+        , MkUOpNode 7  OpExtCall   0 TStr  2 [2, 1]    (ArgExtSym (symId SymStrConcat) symStrConcat.name)
         , MkUOpNode 8  OpConst     0 i64Ty 2 []        (ArgConst (CBits W64 Signed 1))
         , MkUOpNode 9  OpAlu       0 i64Ty 2 [0, 8]    (ArgAlu AluSub)
         , MkUOpNode 10 OpTailCall  0 TUnit 2 [9, 1, 7] (ArgCall 0 "rep_tail")
@@ -334,7 +334,7 @@ mkSelfRecStrMod =
         , MkUOpNode 8  OpCall      0 TStr  2 [7]       (ArgCall 0 "wrap_rec")
         , MkUOpNode 9  OpConst     0 TStr  2 []        (ArgConst (CStr "("))
         , MkUOpNode 10 OpConst     0 TStr  2 []        (ArgConst (CStr ")"))
-        , MkUOpNode 11 OpStrConcat 0 TStr  2 [9, 8, 10] ArgNone
+        , MkUOpNode 11 OpExtCall   0 TStr  2 [9, 8, 10] (ArgExtSym (symId SymStrConcat) symStrConcat.name)
         , MkUOpNode 12 OpReturn    0 TUnit 2 [11]      ArgNone
         ]
         [ MkRegionNode 0 Nothing  RgnFnBody    [0] []      3
@@ -459,19 +459,23 @@ runInlineAndStrWriterSuite = do
           (cafCnt, hasCafDelay, countOp OpMemoForce cafFn, v8Pre, v8Post)
 
   -- 9. StrWriter Pass 1 — Tail-recursive String accumulator + full runMiddleEnd!
+  let countExtSym : (BuiltinSym -> Bool) -> FnGraph -> Nat
+      countExtSym p fg = length (filter (\nd => case (nd.op, nd.arg) of
+        (OpExtCall, ArgExtSym sid nm) => maybe False p (resolveBuiltinSym sid nm)
+        _ => False) fg.nodes)
   let m9 = mkTailAccStrMod
   let (m9Out, sw9) = lowerStringWritersWithStats m9
   _ <- assertOk "verify StrWriter tailAcc post-StrWriter" (verMod PhPostDefunc m9Out)
   sw9Fn <- findFn "rep_tail__sw" m9Out
   wr9Fn <- findFn "rep_tail" m9Out
-  let hasFreeze9 = any (\nd => case (nd.op, nd.arg) of (OpExtCall, ArgExtSym sid _) => sid == symId SymStrFreeze; _ => False) wr9Fn.nodes
+  let hasFreeze9 = countExtSym (== SymStrFreeze) wr9Fn >= 1
   (v9Pre, _)  <- evalFn m9    "rep_tail" [VBits W64 Signed 4, VStr "ab", VStr "!"] emptyHeap
   (v9Post, _) <- evalFn m9Out "rep_tail" [VBits W64 Signed 4, VStr "ab", VStr "!"] emptyHeap
   pipe9 <- assertOk "full runMiddleEnd on StrWriter tailAcc" (runMiddleEnd targetAppleM6 m9)
-  c9 <- assertEq "StrWriter tailAcc lowers to TBuilder + OpStrWrite + SymStrFreeze & full pipeline + Eval parity"
+  c9 <- assertEq "StrWriter tailAcc lowers to TBuilder + SymStrPut* + SymStrFreeze & full pipeline + Eval parity"
           (1, 0, True, 0, True, VStr "!abababab", VStr "!abababab", 1)
-          (sw9.tailAccLowered, countOp OpStrConcat sw9Fn, countOp OpStrWrite sw9Fn >= 1,
-           countOp OpStrConcat wr9Fn, hasFreeze9, v9Pre, v9Post, pipe9.stats.strWriterStats.tailAccLowered)
+          (sw9.tailAccLowered, countExtSym (== SymStrConcat) sw9Fn, countExtSym isStrPutSym sw9Fn >= 1,
+           countExtSym (== SymStrConcat) wr9Fn, hasFreeze9, v9Pre, v9Post, pipe9.stats.strWriterStats.tailAccLowered)
 
   -- 10. StrWriter Pass 2 — Self-recursive StrConcat builder + full runMiddleEnd!
   let m10 = mkSelfRecStrMod
@@ -479,13 +483,13 @@ runInlineAndStrWriterSuite = do
   _ <- assertOk "verify StrWriter selfRec post-StrWriter" (verMod PhPostDefunc m10Out)
   sw10Fn <- findFn "wrap_rec__sw" m10Out
   wr10Fn <- findFn "wrap_rec" m10Out
-  let hasFreeze10 = any (\nd => case (nd.op, nd.arg) of (OpExtCall, ArgExtSym sid _) => sid == symId SymStrFreeze; _ => False) wr10Fn.nodes
+  let hasFreeze10 = countExtSym (== SymStrFreeze) wr10Fn >= 1
   (v10Pre, _)  <- evalFn m10    "wrap_rec" [VBits W64 Signed 3] emptyHeap
   (v10Post, _) <- evalFn m10Out "wrap_rec" [VBits W64 Signed 3] emptyHeap
   pipe10 <- assertOk "full runMiddleEnd on StrWriter selfRec" (runMiddleEnd targetAppleM6 m10)
-  c10 <- assertEq "StrWriter selfRec lowers to TBuilder + OpStrWrite + SymStrFreeze & full pipeline + Eval parity"
+  c10 <- assertEq "StrWriter selfRec lowers to TBuilder + SymStrPut* + SymStrFreeze & full pipeline + Eval parity"
            (1, 0, True, True, VStr "(((*)))", VStr "(((*)))", 1)
-           (sw10.selfRecLowered, countOp OpStrConcat sw10Fn, countOp OpStrWrite sw10Fn >= 2,
+           (sw10.selfRecLowered, countExtSym (== SymStrConcat) sw10Fn, countExtSym isStrPutSym sw10Fn >= 2,
             hasFreeze10, v10Pre, v10Post, pipe10.stats.strWriterStats.selfRecLowered)
 
   -- 11. Pure-arm Switch -> OpWhere if-conversion + Rewrite OpWhere -> AluMin!

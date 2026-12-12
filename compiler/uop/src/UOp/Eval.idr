@@ -649,16 +649,20 @@ evalAlu AluNeg [VBits w s a] = Right (VBits w s (bitNeg w a))
 evalAlu AluBitNot [VBits w s a] = Right (VBits w s (bitNot w a))
 evalAlu AluNot [VBool b] = Right (VBool (not b))
 evalAlu AluFNeg [VF64 b] = Right (VF64 (xor b doubleSignBit))
-evalAlu AluToCharS [VBits w Signed a] = Right (VChar (chr (cast (intToCharCode w Signed a))))
-evalAlu AluToCharU [VBits w Unsigned a] = Right (VChar (chr (cast (intToCharCode w Unsigned a))))
-evalAlu AluMinusLeadsS [VBits w s a] = Right (VBool (minusLeadsInt w s a))
-evalAlu AluMinusLeadsF [VF64 b] = Right (VBool (minusLeadsF64Bits b))
+evalAlu AluPopcnt [VBits w s a] = Right (VBits w s (bitPopcnt w a))
+evalAlu AluClz [VBits w s a] = Right (VBits w s (bitClz w a))
+evalAlu AluCtz [VBits w s a] = Right (VBits w s (bitCtz w a))
+evalAlu AluBswap [VBits w s a] = Right (VBits w s (bitBswap w a))
 evalAlu AluAdd [VBits w s a, VBits _ _ b] = Right (VBits w s (bitAdd w a b))
 evalAlu AluSub [VBits w s a, VBits _ _ b] = Right (VBits w s (bitSub w a b))
 evalAlu AluMul [VBits w s a, VBits _ _ b] = Right (VBits w s (bitMul w a b))
 evalAlu AluAnd [VBits w s a, VBits _ _ b] = Right (VBits w s (bitAnd w a b))
 evalAlu AluOr  [VBits w s a, VBits _ _ b] = Right (VBits w s (bitOr w a b))
 evalAlu AluXor [VBits w s a, VBits _ _ b] = Right (VBits w s (bitXor w a b))
+evalAlu AluRotl [VBits w s a, VBits _ _ b] = Right (VBits w s (bitRotl w a b))
+evalAlu AluMulHi [VBits w s a, VBits _ _ b] = Right (VBits w s (bitMulHi w s a b))
+evalAlu (AluLop3 imm) [VBits w s a, VBits _ _ b, VBits _ _ c] = Right (VBits w s (bitLop3 w imm a b c))
+evalAlu AluPrmt [VBits W32 s a, VBits W32 _ b, VBits W32 _ sel] = Right (VBits W32 s (bitPrmt a b sel))
 evalAlu AluShlS [VBits w Signed a, VBits _ Signed b] = Right (VBits w Signed (bitShl w Signed a b))
 evalAlu AluShlU [VBits w Unsigned a, VBits _ Unsigned b] = Right (VBits w Unsigned (bitShl w Unsigned a b))
 evalAlu AluShrS [VBits w Signed a, VBits _ Signed b] = Right (VBits w Signed (bitShr w Signed a b))
@@ -756,6 +760,13 @@ evalExtSym SymExit [VBits W8 Unsigned n] h =
   let code : Int = cast (maskBits W8 n)
   in Right (Left code)
 evalExtSym SymStrFreeze [VBuilder s] h = Right (Right (VStr s, h))
+evalExtSym SymStrConcat ps h = Right (Right (VStr (concat (map valToStr ps)), h))
+evalExtSym SymStrPutS [VBuilder b, VStr s] h = Right (Right (VBuilder (b ++ s), h))
+evalExtSym SymStrPutC [VBuilder b, VChar c] h = Right (Right (VBuilder (b ++ pack [c]), h))
+evalExtSym SymStrPutI [VBuilder b, VBits W64 Signed n] h = Right (Right (VBuilder (b ++ show (toSigned W64 n)), h))
+evalExtSym SymStrPutU [VBuilder b, VBits W64 Unsigned n] h = Right (Right (VBuilder (b ++ show (maskBits W64 n)), h))
+evalExtSym SymStrPutD [VBuilder b, v] h = Right (Right (VBuilder (b ++ valToStr v), h))
+evalExtSym SymStrPutB [VBuilder b, VBig n] h = Right (Right (VBuilder (b ++ show n), h))
 evalExtSym SymStrLength [VStr s] h = Right (Right (VBits W64 Signed (maskBits W64 (cast (length s))), h))
 evalExtSym SymStrBytesLength [VStr s] h = Right (Right (VBits W64 Signed (maskBits W64 (cast (length s))), h))
 evalExtSym SymStrScalarBytes [VChar c] h =
@@ -1179,17 +1190,11 @@ mutual
                      Left f => Left (OutFault f h)
                      Right (oldV, h1) => evalStmts fuel prog fg rest (setVal uid oldV env1) h1
               Right _ => Left (OutFault (FaultTypeError "exchange expects (larr, i64, val)") h)
-          OpSwap =>
+          OpMma =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
-              Right ([VArray a, VBits W64 Signed i, VBits W64 Signed k], env1) =>
-                let si = toSigned W64 i
-                    sk = toSigned W64 k
-                in if si < 0 || sk < 0 then Left (OutFault (FaultOutOfBounds a si) h)
-                   else case swapSlot h a (cast si) (cast sk) of
-                     Left f => Left (OutFault f h)
-                     Right h1 => evalStmts fuel prog fg rest env1 h1
-              Right _ => Left (OutFault (FaultTypeError "swap expects (larr, i64, i64)") h)
+              Right (_ :: _ :: acc :: _, env1) => evalStmts fuel prog fg rest (setVal uid acc env1) h
+              Right _ => Left (OutFault (FaultTypeError "mma expects [a, b, acc, ...]") h)
           OpArrayBuild =>
             case nd.arg of
               ArgArrayBuild _ bodyR =>
@@ -1301,17 +1306,17 @@ mutual
                             in evalStmts fuel prog fg rest (setVal uid v env1) h3
                   Right _ => Left (OutFault (FaultTypeError "memo_force expects memo") h)
               _ => Left (OutFault (FaultTypeError "memo_force missing arg") h)
-          OpStrConcat =>
+          OpShuffle =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
-              Right (ps, env1) =>
-                evalStmts fuel prog fg rest (setVal uid (VStr (concat (map valToStr ps))) env1) h
-          OpStrWrite =>
+              Right ([v, _], env1) => evalStmts fuel prog fg rest (setVal uid v env1) h
+              Right _ => Left (OutFault (FaultTypeError "shuffle expects (val, laneOrMask)") h)
+          OpAsyncCopy =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
-              Right (VBuilder b :: ps, env1) =>
-                evalStmts fuel prog fg rest (setVal uid (VBuilder (b ++ concat (map valToStr ps))) env1) h
-              Right _ => Left (OutFault (FaultTypeError "str_write expects builder") h)
+              Right (_ :: _ :: _ :: _, env1) =>
+                evalStmts fuel prog fg rest (setVal uid (VFuture (Just VUnit)) env1) h
+              Right _ => Left (OutFault (FaultTypeError "async_copy expects >= 3 operands") h)
           OpDup =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
@@ -1807,7 +1812,7 @@ mutual
              Left f => (OutFault f h, st)
              Right (resV, h1, st1) => evalRegionTypedS fuel st1 jEnv lEnv (ECons resV vEnv) k h1
       _ => (OutFault (FaultTypeError "reduce expects i64") h, st)
-  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SBarrier k) h =
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SBarrier _ k) h =
     evalRegionTypedS fuel st jEnv lEnv vEnv k h
   evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SAlloc _ cntV _ k) h =
     case lookupVar vEnv cntV of
@@ -1851,7 +1856,7 @@ mutual
             evalRegionTypedS fuel st jEnv lEnv vEnv k ({ arrays := setAssoc a (ArrLive rc (SlotVal val :: ss)) h.arrays } h)
           _ => (OutFault (FaultUseAfterFree a) h, st)
       _ => (OutFault (FaultTypeError "store target mismatch") h, st)
-  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SExchange _ bufV idxV valV k) h =
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SExchange _ _ _ bufV idxV valV k) h =
     case (lookupVar vEnv bufV, lookupVar vEnv idxV) of
       (VArray a, VBits W64 Signed idx) =>
         let si = toSigned W64 idx
@@ -1860,16 +1865,6 @@ mutual
              Left f => (OutFault f h, st)
              Right (oldV, h1) => evalRegionTypedS fuel st jEnv lEnv (ECons oldV vEnv) k h1
       _ => (OutFault (FaultTypeError "exchange expects (larr, i64)") h, st)
-  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SSwap bufV iV kV cont) h =
-    case (lookupVar vEnv bufV, lookupVar vEnv iV, lookupVar vEnv kV) of
-      (VArray a, VBits W64 Signed i, VBits W64 Signed j) =>
-        let si = toSigned W64 i
-            sj = toSigned W64 j
-        in if si < 0 || sj < 0 then (OutFault (FaultOutOfBounds a si) h, st)
-           else case swapSlot h a (cast si) (cast sj) of
-             Left f => (OutFault f h, st)
-             Right h1 => evalRegionTypedS fuel st jEnv lEnv vEnv cont h1
-      _ => (OutFault (FaultTypeError "swap expects (larr, i64, i64)") h, st)
   evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SArrayUpdate _ bufV idxV upd k) h =
     case (lookupVar vEnv bufV, lookupVar vEnv idxV) of
       (VArray a, VBits W64 Signed idx) =>
@@ -1885,15 +1880,12 @@ mutual
                      Right hRefilled => evalRegionTypedS fuel st1 jEnv lEnv vEnv k hRefilled
                  other => other
       _ => (OutFault (FaultTypeError "array_update expects (larr, i64)") h, st)
-  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SStrConcat _ pieces k) h =
-    let s = concat (map valToStr (lookupAllVars vEnv pieces))
-    in evalRegionTypedS fuel st jEnv lEnv (ECons (VStr s) vEnv) k h
-  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SStrWrite bV _ pieces k) h =
-    case lookupVar vEnv bV of
-      VBuilder b =>
-        let s = b ++ concat (map valToStr (lookupAllVars vEnv pieces))
-        in evalRegionTypedS fuel st jEnv lEnv (ECons (VBuilder s) vEnv) k h
-      _ => (OutFault (FaultTypeError "str_write expects builder") h, st)
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SMma _ _ _ _ _ accV k) h =
+    evalRegionTypedS fuel st jEnv lEnv (ECons (lookupVar vEnv accV) vEnv) k h
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SShuffle _ _ valV _ k) h =
+    evalRegionTypedS fuel st jEnv lEnv (ECons (lookupVar vEnv valV) vEnv) k h
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SAsyncCopy _ _ _ _ k) h =
+    evalRegionTypedS fuel st jEnv lEnv (ECons (VFuture (Just VUnit)) vEnv) k h
   evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SDup v k) h =
     case dupVal (lookupVar vEnv v) h of
       Left f => (OutFault f h, st)

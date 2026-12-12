@@ -192,16 +192,7 @@ emitStoreStmt : StoreMode -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
 emitStoreStmt mode srcs = emitStmt OpStore TUnit srcs (ArgStore mode)
 public export
 emitExchangeStmt : Ty -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitExchangeStmt elemTy srcs = emitStmt OpExchange elemTy srcs ArgNone
-public export
-emitSwapStmt : List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitSwapStmt srcs = emitStmt OpSwap TUnit srcs ArgNone
-public export
-emitStrConcat : List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitStrConcat pieces = emitStmt OpStrConcat TStr pieces ArgNone
-public export
-emitStrWrite : UOpId -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitStrWrite bld pieces = emitStmt OpStrWrite TBuilder (bld :: pieces) ArgNone
+emitExchangeStmt elemTy srcs = emitStmt OpExchange elemTy srcs (ArgAtomic ScopeDevice CacheDefault)
 public export
 emitLambdaStmt : Nat -> RegionId -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
 emitLambdaStmt closId lamR caps = emitStmt OpLambda (TClosure closId) caps (ArgLambda closId lamR)

@@ -146,8 +146,9 @@ isFnGpuAdmissible fg =
       && isGpuParamTy n.ty
       && (n.op /= OpConst || isGpuScalarTy n.ty)
       && (case (n.op, n.arg) of
-            (OpAlloc, ArgAlloc AllocLocal) => True
-            (OpAlloc, _)                   => False
+            (OpAlloc, ArgAlloc AllocLocal)  => True
+            (OpAlloc, ArgAlloc AllocShared) => True
+            (OpAlloc, _)                    => False
             _                              => True)
 
 ||| Machine-checked invariant: every GPU scalar type is automatically a valid GPU parameter type.
@@ -158,8 +159,12 @@ gpuScalarIsParamTy TBool        _ = Refl
 gpuScalarIsParamTy (TInt _ _)   _ = Refl
 gpuScalarIsParamTy TF64         _ = Refl
 gpuScalarIsParamTy TF32         _ = Refl
-gpuScalarIsParamTy TF16         _ = Refl
-gpuScalarIsParamTy TBF16        _ = Refl
+gpuScalarIsParamTy TF16         _  = Refl
+gpuScalarIsParamTy TBF16        _  = Refl
+gpuScalarIsParamTy TF8E4M3      _  = Refl
+gpuScalarIsParamTy TF8E5M2      _  = Refl
+gpuScalarIsParamTy (TPacked4 _) _  = Refl
+gpuScalarIsParamTy (TVec _ _)   ok = ok
 gpuScalarIsParamTy TChar        h = absurd h
 gpuScalarIsParamTy TBig         h = absurd h
 gpuScalarIsParamTy TStr         h = absurd h

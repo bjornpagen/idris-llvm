@@ -404,9 +404,8 @@ verifyPerceusSpecialized ph layouts sigs fg =
           _ => pure (Right st)
         OpCon => map (map (\s => if isStaticCellFlag nd.flags || not (isTrackedLayoutTy nd.ty layouts) then s else addO uid s)) (foldEST (consOne nMap) st nd.src)
         OpCall => case nd.arg of ArgCall _ nm => maybe (pure (Right st)) (\sig => consCall nMap uid nd.ty nd.src (map Builtin.snd sig.params) st) (lookupFnSigByName nm sigs); _ => pure (Right st)
-        OpExtCall => case nd.arg of ArgExtSym sid nm => maybe (pure (Right st)) (\bs => consCall nMap uid nd.ty nd.src (map Builtin.snd (builtinExtSym bs).params) st) (resolveBuiltinSym sid nm); _ => pure (Right st)
-        OpStrWrite => case nd.src of (b :: _) => map (map (addO uid)) (consOne nMap st b); _ => pure (Right st)
-        OpStrConcat => pure (Right (addO uid st)); OpAlloc => pure (Right (if isTrackedLayoutTy nd.ty layouts then addO uid st else st))
+        OpExtCall => case nd.arg of ArgExtSym sid nm => maybe (pure (Right st)) (\bs => consCall nMap uid nd.ty nd.src (map Builtin.snd (extCallParamSpecs bs (length nd.src))) st) (resolveBuiltinSym sid nm); _ => pure (Right st)
+        OpAlloc => pure (Right (if isTrackedLayoutTy nd.ty layouts then addO uid st else st))
         OpCast => pure (Right (if nd.ty == TBig then addO uid st else st)); _ => pure (Right st)) mnd
     mutual
       mapModes : STNatMap s UOpNode -> List UOpId -> ST s (List OwnershipMode)

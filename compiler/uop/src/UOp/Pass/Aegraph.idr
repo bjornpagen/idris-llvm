@@ -90,7 +90,9 @@ mix64 : Bits64 -> Bits64 -> Bits64; mix64 h v = xor h v * 0x100000001b3
 hashGvnKey : Nat -> Op -> Ty -> List UOpId -> ArgPayload -> Bits64
 hashGvnKey ep o t ss a =
   mix64 (foldl (\acc, u => mix64 acc (cast u)) (mix64 (mix64 (mix64 0xcbf29ce484222325 (cast ep)) (cast (opCode o))) (cast (tyTag t))) ss) $ case a of
-    ArgNone => 0; ArgAlu x => mix64 11 (cast (aluOpCode x)); ArgCast x => mix64 12 (cast (castOpCode x))
+    ArgNone => 0
+    ArgAlu x => case x of AluLop3 imm => mix64 (mix64 11 62) (cast imm); _ => mix64 11 (cast (aluOpCode x))
+    ArgCast x => mix64 12 (cast (castOpCode x))
     ArgField s c f => mix64 (mix64 (mix64 13 (cast s)) (cast c)) (cast f); ArgLoad m => mix64 14 (cast (loadModeCode m)); ArgArrayView rk => mix64 15 (cast rk); ArgExtSym sid _ => mix64 16 (cast sid)
     ArgConst cv => case cv of CBits w s r => mix64 (mix64 (cast (widthCode w)) (cast (signedCode s))) (cast (maskBits w r)); CF64 b => mix64 4 b; CBool b => if b then 2 else 3; CChar c => mix64 5 (cast (ord c)); CBig n => mix64 6 (cast n); CStr s => mix64 7 (cast (length s)); CAtom s c => mix64 (mix64 8 (cast s)) (cast c); _ => 9
     _ => 17

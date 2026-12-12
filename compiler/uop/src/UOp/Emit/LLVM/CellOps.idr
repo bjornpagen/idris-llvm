@@ -271,19 +271,3 @@ emitExchange fc nd srcs = do
       storeAt ctx val ptr 0 al
       pure old
     _ => failEmitVal ctx "Op::Exchange missing operands"
-
-public export emitSwap : FnCtx s -> UOpNode -> List LlvmVal -> ST s ()
-emitSwap fc nd srcs = do
-  let ctx = fc.emit
-      lays = ctx.mod.layouts
-  bufTy <- lookupNodeTy fc nd.src
-  let elTy = case bufTy of TArray _ e => e; TLArray _ e => e; TIOArray e => e; TIORef e => e; _ => TInt W64 Signed
-      eb   = tyLayoutSize lays elTy
-      al   = max (alignBytes (tyLayoutAlign lays elTy)) 1
-      hdr  = arrayHeaderBytes bufTy
-  case srcs of
-    (s0 :: s1 :: s2 :: _) => do
-      pi <- emitElemPtr ctx s0 s1 eb hdr; pj <- emitElemPtr ctx s0 s2 eb hdr
-      vi <- loadAt ctx (llvmTy lays elTy) pi 0 al; vj <- loadAt ctx (llvmTy lays elTy) pj 0 al
-      storeAt ctx vj pi 0 al; storeAt ctx vi pj 0 al
-    _ => recordError ctx.mod "Op::Swap missing operands"

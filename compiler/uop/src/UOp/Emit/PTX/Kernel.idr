@@ -92,7 +92,47 @@ mutual
     if opRole nd.op == RolePure then emitPureNodeP ig nd st
     else case nd.op of
       OpAlloc   => Right st
-      OpBarrier => Right (insn "bar.sync 0;" st)
+      OpBarrier =>
+        let barInsn = case nd.arg of
+              ArgBarrier ScopeWarp   => "bar.warp.sync 0xffffffff;"
+              ArgBarrier ScopeDevice => "membar.gl;"
+              ArgBarrier ScopeSystem => "membar.sys;"
+              _                      => "bar.sync 0;"
+        in Right (insn barInsn st)
+      OpShuffle =>
+        case (nd.arg, nd.src) of
+          (ArgShuffle sm, [valId, laneId]) =>
+            let ri = ptxTyInfo nd.ty
+                (dst, s1) = allocS ri.rc st
+                modeS = case sm of
+                          ShflXor       => "bfly"
+                          ShflDown      => "down"
+                          ShflUp        => "up"
+                          ShflIdx       => "idx"
+                          ShflBroadcast => "idx"
+                clamp = case sm of ShflUp => "0"; _ => "31"
+                s2 = insn ("shfl.sync." ++ modeS ++ ".b32 " ++ dst ++ ", " ++ regOf s1 valId ++ ", " ++ regOf s1 laneId ++ ", " ++ clamp ++ ", 0xffffffff;") s1
+            in Right (bindP nd.nodeId dst s2)
+          _ => Left "shuffle expects ArgShuffle + (val, laneOrMask) in PTX"
+      OpMma =>
+        case (nd.arg, nd.src) of
+          (ArgMma sh dt, aId :: bId :: accId :: _) =>
+            let ri = ptxTyInfo nd.ty
+                (dst, s1) = allocS ri.rc st
+                shS = case sh of Mma16x8x64 => "m16n8k64"; _ => "m16n8k16"
+                dtS = case dt of MmaBF16F32 => "f32.bf16.bf16.f32"; MmaF8E4M3F32 => "f32.e4m3.e4m3.f32"; _ => "f32.f16.f16.f32"
+                s2 = insn ("// mma.sync.aligned." ++ shS ++ ".row.col." ++ dtS ++ " " ++ dst ++ ", " ++ regOf s1 aId ++ ", " ++ regOf s1 bId ++ ", " ++ regOf s1 accId ++ ";") s1
+                s3 = mov ri.arithTy dst (regOf s2 accId) s2
+            in Right (bindP nd.nodeId dst s3)
+          _ => Left "mma expects ArgMma + [a, b, acc, ...] in PTX"
+      OpAsyncCopy =>
+        case nd.src of
+          (dstId :: srcId :: _) =>
+            let (hReg, s1) = allocS RC_S64 st
+                s2 = insn ("cp.async.cg.shared.global [" ++ regOf s1 dstId ++ "], [" ++ regOf s1 srcId ++ "], 16;") s1
+                s3 = mov ".u64" hReg "0" (insn "cp.async.commit_group;" s2)
+            in Right (bindP nd.nodeId hReg s3)
+          _ => Left "async_copy expects [dst, src, bytes] in PTX"
       OpLoad    =>
         case nd.src of
           (buf :: ix :: _) =>

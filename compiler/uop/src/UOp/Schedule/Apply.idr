@@ -451,8 +451,8 @@ stageSharedOperand shape st opIdx pad fg0 =
               stageRn = MkRegionNode stageR (Just targetR) RgnRangeBody [pSt] [ldId, stId] stRet
               (stRng, fg10) = appendFreshNode OpRange nfGpuKernel TUnit targetR [cpExtId]
                                 (ArgRange AxisLocal stageR) fg9
-              (bar1, fg11) = appendFreshNode OpBarrier nfGpuKernel TUnit targetR [] ArgNone fg10
-              (bar2, fg12) = appendFreshNode OpBarrier nfGpuKernel TUnit targetR [] ArgNone fg11
+              (bar1, fg11) = appendFreshNode OpBarrier nfGpuKernel TUnit targetR [] (ArgBarrier ScopeCta) fg10
+              (bar2, fg12) = appendFreshNode OpBarrier nfGpuKernel TUnit targetR [] (ArgBarrier ScopeCta) fg11
               fg13 = { regions := fg12.regions ++ [stageRn] } fg12
           in case lookupRegion targetR fg13.regions of
                Just trn' =>

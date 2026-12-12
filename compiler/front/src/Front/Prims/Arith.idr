@@ -48,10 +48,50 @@ emitIntConvert w1 s1 w2 s2 x b =
   else emitCast CastTrunc (TInt w2 s2) x b
 
 public export
-formatToStr : List UOpId -> FnBuilder -> (UOpId, FnBuilder)
+emitIntToChar : Width -> Signedness -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
+emitIntToChar w s x b0 =
+  let u64Ty = TInt W64 Unsigned
+      u32Ty = TInt W32 Unsigned
+      (w64, b1)   = emitIntConvert w s W64 Unsigned x b0
+      (loMax, b2) = emitConst (CBits W64 Unsigned 0xD7FF) b1
+      (hiMin, b3) = emitConst (CBits W64 Unsigned 0xE000) b2
+      (hiMax, b4) = emitConst (CBits W64 Unsigned 0x10FFFF) b3
+      (c1, b5)    = emitAlu AluULe TBool [w64, loMax] b4
+      (c2, b6)    = emitAlu AluULe TBool [hiMin, w64] b5
+      (c3, b7)    = emitAlu AluULe TBool [w64, hiMax] b6
+      (cT, b8)    = emitConst (CBool True) b7
+      (cF, b9)    = emitConst (CBool False) b8
+      (hi, b10)   = emitWhere TBool c2 c3 cF b9
+      (ok, b11)   = emitWhere TBool c1 cT hi b10
+      (u32, b12)  = emitCast CastTrunc u32Ty w64 b11
+      (z32, b13)  = emitConst (CBits W32 Unsigned 0) b12
+      (sel, b14)  = emitWhere u32Ty ok u32 z32 b13
+  in emitCast CastBitcast TChar sel b14
+
+public export
+emitStrPutPart : UOpId -> (UOpId, Ty) -> FnBuilder -> (UOpId, FnBuilder)
+emitStrPutPart bld (val, TStr)  b0 = emitCoreExt symStrPutS [bld, val] b0
+emitStrPutPart bld (val, TChar) b0 = emitCoreExt symStrPutC [bld, val] b0
+emitStrPutPart bld (val, TF64)  b0 = emitCoreExt symStrPutD [bld, val] b0
+emitStrPutPart bld (val, TBig)  b0 = emitCoreExt symStrPutB [bld, val] b0
+emitStrPutPart bld (val, TInt w Signed) b0 =
+  let (w64, b1) = emitIntConvert w Signed W64 Signed val b0
+  in emitCoreExt symStrPutI [bld, w64] b1
+emitStrPutPart bld (val, TInt w Unsigned) b0 =
+  let (w64, b1) = emitIntConvert w Unsigned W64 Unsigned val b0
+  in emitCoreExt symStrPutU [bld, w64] b1
+emitStrPutPart bld (val, _) b0 = emitCoreExt symStrPutS [bld, val] b0
+
+public export
+formatToStr : List (UOpId, Ty) -> FnBuilder -> (UOpId, FnBuilder)
 formatToStr pieces b0 =
-  let (bld0, b1) = emitConst CEmptyBuilder b0; (bld1, b2) = emitStrWrite bld0 pieces b1
+  let (bld0, b1) = emitConst CEmptyBuilder b0
+      (bld1, b2) = go bld0 pieces b1
   in emitCoreExt symStrFreeze [bld1] b2
+  where
+    go : UOpId -> List (UOpId, Ty) -> FnBuilder -> (UOpId, FnBuilder)
+    go cur []        st = (cur, st)
+    go cur (p :: ps) st = let (nxt, st1) = emitStrPutPart cur p st in go nxt ps st1
 
 lowerCast : FC -> PrimType -> PrimType -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 lowerCast fc fromPt toPt x b =
@@ -64,15 +104,18 @@ lowerCast fc fromPt toPt x b =
       in Right (emitCast (case s2 of Signed => CastFPToSI; Unsigned => CastFPToUI) (TInt w2 s2) finX b1)
     (PCInt _ _, PCBig)         => Right (emitCast CastNumWiden TBig x b)
     (PCBig, PCInt w2 s2)       => Right (emitCast CastNumNarrow (TInt w2 s2) x b)
-    (PCInt _ s, PCChar)        => Right (emitAlu (case s of Signed => AluToCharS; Unsigned => AluToCharU) TChar [x] b)
+    (PCInt w s, PCChar)        => Right (emitIntToChar w s x b)
     (PCChar, PCInt w2 s2)      => let (u32, b1) = emitCast CastBitcast (TInt W32 Unsigned) x b in Right (emitIntConvert W32 Unsigned w2 s2 u32 b1)
     (PCChar, PCBig)            => let (u32, b1) = emitCast CastBitcast (TInt W32 Unsigned) x b in Right (emitCast CastNumWiden TBig u32 b1)
-    (PCBig, PCChar)            => let (i64, b1) = emitCast CastNumNarrow (TInt W64 Signed) x b in Right (emitAlu AluToCharS TChar [i64] b1)
+    (PCBig, PCChar)            => let (i64, b1) = emitCast CastNumNarrow (TInt W64 Signed) x b in Right (emitIntToChar W64 Signed i64 b1)
     (PCF64, PCBig)             => let (finX, b1) = emitGuard GuardFinite CrashNonFiniteCast loc TF64 [x] b
                                   in Right (emitRt (MkRtSym 26 "idris_rt_big_from_double" TBig) [finX] b1)
     (PCBig, PCF64)             => Right (emitRt (MkRtSym 27 "idris_rt_big_to_double" TF64) [x] b)
     (PCStr, PCStr)             => Right (x, b)
-    (_, PCStr)                 => Right (formatToStr [x] b)
+    (PCInt w s, PCStr)         => Right (formatToStr [(x, TInt w s)] b)
+    (PCF64, PCStr)             => Right (formatToStr [(x, TF64)] b)
+    (PCChar, PCStr)            => Right (formatToStr [(x, TChar)] b)
+    (PCBig, PCStr)             => Right (formatToStr [(x, TBig)] b)
     (PCStr, PCInt w2 s2)       => let (i64, b1) = emitRt (MkRtSym 35 "idris_rt_str_to_int" (TInt W64 Signed)) [x] b
                                   in Right (emitIntConvert W64 Signed w2 s2 i64 b1)
     (PCStr, PCBig)             => Right (emitRt (MkRtSym 28 "idris_rt_big_from_str" TBig) [x] b)
@@ -186,8 +229,8 @@ lowerPrimValue fc pfn args st = case (classifyPrimFn pfn, args) of
       let (len, st1) = emitCoreExt symStrLength [s] st
           (okI, st2) = emitGuard GuardInBounds CrashStringIndexOutOfRange (fcToLoc fc) (TInt W64 Signed) [i, len] st1
       in Right (emitRt (MkRtSym 31 "idris_rt_str_index" TChar) [s, okI] st2)
-    (StrCons, [c, s])          => Right (formatToStr [c, s] st)
-    (StrAppend, [a, b])        => Right (emitStrConcat [a, b] st)
+    (StrCons, [c, s])          => Right (formatToStr [(c, TChar), (s, TStr)] st)
+    (StrAppend, [a, b])        => Right (emitCoreExt symStrConcat [a, b] st)
     (StrReverse, [s])          => Right (emitRt (MkRtSym 32 "idris_rt_str_reverse" TStr) [s] st)
     (StrSubstr, [off, len, s]) => Right (emitRt (MkRtSym 33 "idris_rt_str_substr" TStr) [s, off, len] st)
     _ => Left (refuse RefPrimitive fc ("primitive " ++ show pfn ++ " received unexpected arity " ++ show (length args))

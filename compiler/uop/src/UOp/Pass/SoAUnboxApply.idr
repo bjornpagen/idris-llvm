@@ -187,7 +187,7 @@ buildColumnArrayNodeST gi nodeBound homeRgn rank oldBodyR retVal exts rootTree c
       _ <- pushSTVec rw.newRgns (MkRegionNode newR (Just homeRgn) RgnArrayBody newParams (baseStmts ++ exF) termId)
       allocRwNodeST rw OpArrayBuild 0 (TArray rank col.scalarTy) homeRgn exts (ArgArrayBuild rank newR)
 
--- 3. Column Root, View, Read, Store, Swap, Drop & Dup Rewriters
+-- 3. Column Root, View, Read, Store, Drop & Dup Rewriters
 
 emitRootColumnsST : STGraphIndex s -> Nat -> SoAPlan -> RwST s -> ST s (List UOpId)
 emitRootColumnsST gi nodeBound plan rw = case plan.arrKind of
@@ -335,7 +335,6 @@ applySoAPlanST fg gi plan = do
   emitColumnViewsST plan.product.columns plan.views arrCols rw
   readsRw <- rewriteAllReadsST gi plan.product.columns arrCols plan.reads rw
   rewriteAllStoresST gi.nodeMap nodeBound plan.product rootCols plan.stores rw
-  rewritePerColOpST rootCols plan.swaps (.swapId) (\sw, c => allocRwNodeST rw OpSwap sw.flags TUnit sw.home [c, sw.idxI, sw.idxJ] ArgNone) rw
   rewritePerColOpST rootCols plan.drops (.dropId) (\dr, c => allocRwNodeST rw OpDrop dr.flags TUnit dr.home [c] (ArgDrop dr.dropKind)) rw
   rewritePerColOpST rootCols plan.dups  (.dupId)  (\dp, c => allocRwNodeST rw OpDup  dp.flags TUnit dp.home [c] ArgNone) rw
   newN <- toListSTVec rw.newNodes; newR <- toListSTVec rw.newRgns; peeled <- toListSTVec rw.peeledCons

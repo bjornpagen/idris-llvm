@@ -736,8 +736,9 @@ isGpuFnAdmissible fg =
       && isGpuParamTy n.ty
       && (n.op /= OpConst || isGpuScalarTy n.ty)
       && (case (n.op, n.arg) of
-            (OpAlloc, ArgAlloc AllocLocal) => True
-            (OpAlloc, _)                   => False
+            (OpAlloc, ArgAlloc AllocLocal)  => True
+            (OpAlloc, ArgAlloc AllocShared) => True
+            (OpAlloc, _)                    => False
             _                              => True)
 
 isGemmReduce : FnGraph -> UOpNode -> Bool
@@ -775,7 +776,8 @@ extractGpuKernelFromFn target mTile fg =
              usesWarp = any (\n => n.op == OpReduce
                                 || (case (n.op, n.arg) of (OpRange, ArgRange AxisWarp _) => True; _ => False)) fg.nodes
              hasLoc   = any (\n => (n.flags .&. nfAsyncCopyFlag) /= 0
-                                || (n.op == OpAlloc && n.arg == ArgAlloc AllocLocal)) fg.nodes
+                                || n.op == OpAsyncCopy
+                                || (n.op == OpAlloc && (n.arg == ArgAlloc AllocLocal || n.arg == ArgAlloc AllocShared))) fg.nodes
              redOp    = case filter (\n => n.op == OpReduce) fg.nodes of
                           (r :: _) => case r.arg of ArgReduce ac _ => ac; _ => AcAdd
                           []       => AcAdd
@@ -790,7 +792,9 @@ extractGpuKernelFromFn target mTile fg =
                                           _ => s) SS.empty fg.nodes
              localB   = foldl (\acc, n =>
                                 case (n.op, n.arg) of
-                                  (OpAlloc, ArgAlloc AllocLocal) =>
+                                  (OpAlloc, ArgAlloc ak) =>
+                                    if ak /= AllocLocal && ak /= AllocShared then acc
+                                    else
                                     let cnt : Nat = case n.src of
                                           (e :: _) => case constInt64M igTmp e of
                                                         Just v => if v > 0 then cast v else 256

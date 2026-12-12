@@ -4,9 +4,11 @@
 ||| selects, array views/indexing, and bounded pure-DAG scheduling.
 module UOp.Emit.Metal.Expr
 
+import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
+import Data.String
 import UOp.Arena
 import UOp.Emit.GpuCommon
 import UOp.Emit.Metal.Types
@@ -33,6 +35,12 @@ mslAluTable AluExp    = Just (MUnFn "exp")
 mslAluTable AluLog    = Just (MUnFn "log")
 mslAluTable AluFloor  = Just (MUnFn "floor")
 mslAluTable AluCeil   = Just (MUnFn "ceil")
+mslAluTable AluPopcnt = Just (MUnFn "popcount")
+mslAluTable AluClz    = Just (MUnFn "clz")
+mslAluTable AluCtz    = Just (MUnFn "ctz")
+mslAluTable AluExp2   = Just (MUnFn "exp2")
+mslAluTable AluLog2   = Just (MUnFn "log2")
+mslAluTable AluRsqrt  = Just (MUnFn "rsqrt")
 mslAluTable AluAdd    = Just (MBinOp "+")
 mslAluTable AluFAdd   = Just (MBinOp "+")
 mslAluTable AluSub    = Just (MBinOp "-")
@@ -62,6 +70,8 @@ mslAluTable AluFLe    = Just (MBinOp "<=")
 mslAluTable AluFPow   = Just (MBinFn "pow")
 mslAluTable AluMin    = Just (MBinFn "min")
 mslAluTable AluMax    = Just (MBinFn "max")
+mslAluTable AluRotl   = Just (MBinFn "rotate")
+mslAluTable AluMulHi  = Just (MBinFn "mulhi")
 mslAluTable _         = Nothing
 
 argAt : MetalState -> List UOpId -> Nat -> String
@@ -83,8 +93,29 @@ emitAluExpr st nd =
            Nothing => case aop of
              AluRecip =>
                Right ("(" ++ (mslTyInfo nd.ty).name ++ "(1.0f) / " ++ a ++ ")")
-             AluMinusLeadsS => Right ("(" ++ a ++ " < 0)")
-             AluMinusLeadsF => Right ("(" ++ a ++ " < 0)")
+             AluBswap =>
+               Right ("(((" ++ a ++ " & 0xFFu) << 24) | ((" ++ a ++ " & 0xFF00u) << 8) | (("
+                      ++ a ++ " >> 8) & 0xFF00u) | ((" ++ a ++ " >> 24) & 0xFFu))")
+             AluLop3 imm =>
+               let na = "(~" ++ a ++ ")"; nb = "(~" ++ b ++ ")"; nc = "(~" ++ c ++ ")"
+                   terms : List String
+                   terms = catMaybes
+                     [ if (imm .&. 0x01) /= 0 then Just ("(" ++ na ++ " & " ++ nb ++ " & " ++ nc ++ ")") else Nothing
+                     , if (imm .&. 0x02) /= 0 then Just ("(" ++ na ++ " & " ++ nb ++ " & " ++ c  ++ ")") else Nothing
+                     , if (imm .&. 0x04) /= 0 then Just ("(" ++ na ++ " & " ++ b  ++ " & " ++ nc ++ ")") else Nothing
+                     , if (imm .&. 0x08) /= 0 then Just ("(" ++ na ++ " & " ++ b  ++ " & " ++ c  ++ ")") else Nothing
+                     , if (imm .&. 0x10) /= 0 then Just ("(" ++ a  ++ " & " ++ nb ++ " & " ++ nc ++ ")") else Nothing
+                     , if (imm .&. 0x20) /= 0 then Just ("(" ++ a  ++ " & " ++ nb ++ " & " ++ c  ++ ")") else Nothing
+                     , if (imm .&. 0x40) /= 0 then Just ("(" ++ a  ++ " & " ++ b  ++ " & " ++ nc ++ ")") else Nothing
+                     , if (imm .&. 0x80) /= 0 then Just ("(" ++ a  ++ " & " ++ b  ++ " & " ++ c  ++ ")") else Nothing
+                     ]
+               in case terms of
+                    [] => Right "0u"
+                    ts => Right ("(" ++ joinBy " | " ts ++ ")")
+             AluSplat =>
+               Right ((mslTyInfo nd.ty).name ++ "(" ++ a ++ ")")
+             AluExtract =>
+               Right ("(" ++ a ++ "[" ++ b ++ "])")
              AluFma =>
                if nd.ty == TBF16
                  then Right ("bfloat(fma(float(" ++ a ++ "), float(" ++ b ++ "), float(" ++ c ++ ")))")

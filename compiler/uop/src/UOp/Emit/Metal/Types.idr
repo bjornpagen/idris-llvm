@@ -36,8 +36,15 @@ record MslTyInfo where
 
 public export
 mslTyInfo : Ty -> MslTyInfo
-mslTyInfo TBool              = MkMslTyInfo "bool"   "false"        8  False False False False
-mslTyInfo TF16               = MkMslTyInfo "half"   "half(0.0h)"   16 True  False True  True
+mslTyInfo TBool               = MkMslTyInfo "bool"   "false"        8  False False False False
+mslTyInfo TF8E4M3             = MkMslTyInfo "uchar"  "uchar(0)"     8  False True  False True
+mslTyInfo TF8E5M2             = MkMslTyInfo "uchar"  "uchar(0)"     8  False True  False True
+mslTyInfo (TPacked4 _)        = MkMslTyInfo "uchar"  "uchar(0)"     8  False True  False True
+mslTyInfo (TVec n el)         =
+  let ei = mslTyInfo el
+      nm = if n == 2 || n == 3 || n == 4 then ei.name ++ show n else "array<" ++ ei.name ++ ", " ++ show n ++ ">"
+  in MkMslTyInfo nm (nm ++ "(0)") (n * ei.bitWidth) ei.isFloat ei.isInt ei.isSigned False
+mslTyInfo TF16                = MkMslTyInfo "half"   "half(0.0h)"   16 True  False True  True
 mslTyInfo TBF16              = MkMslTyInfo "bfloat" "bfloat(0.0f)" 16 True  False True  False
 mslTyInfo TF32               = MkMslTyInfo "float"  "0.0f"         32 True  False True  True
 mslTyInfo TF64               = MkMslTyInfo "float"  "0.0f"         32 True  False True  True
@@ -310,7 +317,7 @@ emitHoistedLocalAllocs fg ig st0 = foldl step st0 fg.nodes
   where
     step : MetalState -> UOpNode -> MetalState
     step st nd =
-      if nd.op == OpAlloc && nd.arg == ArgAlloc AllocLocal then
+      if nd.op == OpAlloc && (nd.arg == ArgAlloc AllocLocal || nd.arg == ArgAlloc AllocShared) then
         let cnt : Integer = case nd.src of
               (e :: _) => case constInt64M ig e of
                             Just v => if v > 0 then v else 256

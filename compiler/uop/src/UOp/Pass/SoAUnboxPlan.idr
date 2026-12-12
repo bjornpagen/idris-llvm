@@ -54,11 +54,6 @@ record StoreInfo where
   storeId : UOpId; home : RegionId; idxId, valId : UOpId; flags : Bits16
 
 public export
-record SwapInfo where
-  constructor MkSwapInfo
-  swapId : UOpId; home : RegionId; idxI, idxJ : UOpId; flags : Bits16
-
-public export
 record DropInfo where
   constructor MkDropInfo
   dropId : UOpId; home : RegionId; dropKind : DropKind; flags : Bits16
@@ -74,7 +69,7 @@ record SoAPlan where
   constructor MkSoAPlan
   rootId  : UOpId; homeRgn : RegionId; arrKind : ArrayKind; product : FlatProduct
   views   : List ViewInfo; reads : List ElemReadInfo; stores : List StoreInfo
-  swaps   : List SwapInfo; drops : List DropInfo; dups : List DupInfo
+  drops   : List DropInfo; dups : List DupInfo
 
 -- 2. Flat `Linear.ST` Graph Index
 
@@ -291,7 +286,7 @@ checkCandidateST gi rootNd arrKind fp = do
   vis <- newSTBitSet gi.nodeCap; setBitST vis rootNd.nodeId
   work <- newSTVec 16; _ <- pushSTVec work rootNd.nodeId; qHead <- newSTRef (the Nat 0)
   views <- newSTVec 8; reads <- newSTVec 16; stores <- newSTVec 8
-  swaps <- newSTVec 4; drops <- newSTVec 4; dups <- newSTVec 4; okRef <- newSTRef True
+  drops <- newSTVec 4; dups <- newSTVec 4; okRef <- newSTRef True
   let cap1 = S gi.nodeCap
   whileFuelST cap1 (do
     ok <- readSTRef okRef; h <- readSTRef qHead; len <- lenSTVec work
@@ -328,9 +323,6 @@ checkCandidateST gi rootNd arrKind fp = do
                       (do sOk <- allST (\col => canResolveStorePathST gi.nodeMap cap1 val col.fieldPath fp.tree) fp.columns
                           ifST sOk (do _ <- pushSTVec stores (MkStoreInfo uId uNd.home idx val uNd.flags); pure ()) (writeSTRef okRef False))
                       (writeSTRef okRef False)
-                  (OpSwap, ArgNone, [base, idxI, idxJ]) =>
-                    ifST (base == curArrId && curArrId == rootNd.nodeId && isLinearKind arrKind && idxI /= curArrId && idxJ /= curArrId)
-                      (do _ <- pushSTVec swaps (MkSwapInfo uId uNd.home idxI idxJ uNd.flags); pure ()) (writeSTRef okRef False)
                   (OpDrop, ArgDrop dk, [base]) =>
                     ifST (base == curArrId && curArrId == rootNd.nodeId && dk /= DropToken && dk /= DropMaybeToken)
                       (do _ <- pushSTVec drops (MkDropInfo uId uNd.home dk uNd.flags); pure ()) (writeSTRef okRef False)
@@ -342,8 +334,8 @@ checkCandidateST gi rootNd arrKind fp = do
   ok <- readSTRef okRef; h <- readSTRef qHead; len <- lenSTVec work
   ifST (ok && h == len)
     (do vs <- toListSTVec views; rs <- toListSTVec reads; ss <- toListSTVec stores
-        sw <- toListSTVec swaps; dr <- toListSTVec drops; dp <- toListSTVec dups
-        pure (Just (MkSoAPlan rootNd.nodeId rootNd.home arrKind fp vs rs ss sw dr dp)))
+        dr <- toListSTVec drops; dp <- toListSTVec dups
+        pure (Just (MkSoAPlan rootNd.nodeId rootNd.home arrKind fp vs rs ss dr dp)))
     (pure Nothing)
 
 ||| Locate the first SoA-eligible candidate array in `fg`, or count declined flat-product arrays.

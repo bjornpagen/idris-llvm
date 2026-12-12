@@ -291,6 +291,10 @@ encodeTy (TForeign k)  = 20 :: encodeNat k
 encodeTy TF32          = [21]
 encodeTy TF16          = [22]
 encodeTy TBF16         = [23]
+encodeTy TF8E4M3       = [24]
+encodeTy TF8E5M2       = [25]
+encodeTy (TPacked4 k)  = [26, packed4Code k]
+encodeTy (TVec n a)    = 27 :: encodeNat n ++ encodeTy a
 
 encodeTyElems []        = []
 encodeTyElems (t :: ts) = encodeTy t ++ encodeTyElems ts
@@ -367,6 +371,19 @@ decodeTyAcc (tag :: rest) (Access rec) =
     21 => Right (TF32, Element rest (LTESucc reflexive))
     22 => Right (TF16, Element rest (LTESucc reflexive))
     23 => Right (TBF16, Element rest (LTESucc reflexive))
+    24 => Right (TF8E4M3, Element rest (LTESucc reflexive))
+    25 => Right (TF8E5M2, Element rest (LTESucc reflexive))
+    26 =>
+      case rest of
+        [] => Left "unexpected EOF reading byte"
+        (b1 :: r1) =>
+          case packed4FromCode b1 of
+            Nothing => Left ("invalid packed4 code " ++ show b1)
+            Just k  => Right (TPacked4 k, Element r1 (LTESucc (lteSuccRight reflexive)))
+    27 =>
+      bindE (decodeNatBound rest) $ \(n, Element r1 q) =>
+      bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
+      Right (TVec n el, Element r2 (transitive p2 (lteSuccRight q)))
     _  => Left ("unknown Ty tag " ++ show tag)
 
 decodeTyListAcc Z bs _ = Right ([], Element bs reflexive)
@@ -455,7 +472,7 @@ encodeArg : ArgPayload -> List Bits8
 encodeArg ArgNone               = [0]
 encodeArg (ArgConst c)          = 1 :: encodeConst c
 encodeArg (ArgParamSlot i m)    = 2 :: encodeNat i ++ [ownershipCode m]
-encodeArg (ArgAlu a)            = [3, aluOpCode a]
+encodeArg (ArgAlu a)            = 3 :: encodeAluOp a
 encodeArg (ArgCast c)           = [4, castOpCode c]
 encodeArg (ArgGuard g c l)      = 5 :: guardKindCode g :: crashCauseCode c :: encodeLoc l
 encodeArg (ArgCrash c l)        = 6 :: crashCauseCode c :: encodeLoc l
@@ -483,6 +500,11 @@ encodeArg (ArgDrop dk)          = [27, dropKindCode dk]
 encodeArg (ArgReuse s c m)      = 28 :: encodeNat s ++ encodeNat c ++ encodeBits64LE m
 encodeArg (ArgHole hk)          = 29 :: encodeHoleKind hk
 encodeArg (ArgFrame fk n)       = 30 :: frameKindCode fk :: encodeNat n
+encodeArg (ArgBarrier sc)       = [31, memScopeCode sc]
+encodeArg (ArgAtomic sc ch)     = [32, memScopeCode sc, cacheHintCode ch]
+encodeArg (ArgMma sh dt)        = [33, mmaShapeCode sh, mmaDTypeCode dt]
+encodeArg (ArgShuffle sm)       = [34, shuffleModeCode sm]
+encodeArg (ArgAsyncCopy ak)     = [35, asyncCopyKindCode ak]
 
 public export
 decodeArg : List Bits8 -> Either String (ArgPayload, List Bits8)
@@ -495,7 +517,7 @@ decodeArg bs =
       bindE (decodeNat rest) $ \(i, r1) =>
       bindE (decodeTag "ownership" ownershipFromCode r1) $ \(m, r2) =>
       Right (ArgParamSlot i m, r2)
-    3  => bindE (decodeTag "alu" aluOpFromCode rest) $ \(a, r1) => Right (ArgAlu a, r1)
+    3  => bindE (decodeAluOp rest) $ \(a, r1) => Right (ArgAlu a, r1)
     4  => bindE (decodeTag "cast" castOpFromCode rest) $ \(c, r1) => Right (ArgCast c, r1)
     5  =>
       bindE (decodeTag "guard" guardKindFromCode rest) $ \(g, r1) =>
@@ -555,6 +577,17 @@ decodeArg bs =
       bindE (decodeTag "frame" frameKindFromCode rest) $ \(fk, r1) =>
       bindE (decodeNat r1) $ \(n, r2) =>
       Right (ArgFrame fk n, r2)
+    31 => bindE (decodeTag "scope" memScopeFromCode rest) $ \(sc, r1) => Right (ArgBarrier sc, r1)
+    32 =>
+      bindE (decodeTag "scope" memScopeFromCode rest) $ \(sc, r1) =>
+      bindE (decodeTag "cache" cacheHintFromCode r1) $ \(ch, r2) =>
+      Right (ArgAtomic sc ch, r2)
+    33 =>
+      bindE (decodeTag "mma_shape" mmaShapeFromCode rest) $ \(sh, r1) =>
+      bindE (decodeTag "mma_dtype" mmaDTypeFromCode r1) $ \(dt, r2) =>
+      Right (ArgMma sh dt, r2)
+    34 => bindE (decodeTag "shuffle" shuffleModeFromCode rest) $ \(sm, r1) => Right (ArgShuffle sm, r1)
+    35 => bindE (decodeTag "async_copy" asyncCopyKindFromCode rest) $ \(ak, r1) => Right (ArgAsyncCopy ak, r1)
     _  => Left ("unknown ArgPayload tag " ++ show tag)
 
 -- UOpNode, RegionNode, FnGraph

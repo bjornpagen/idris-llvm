@@ -66,6 +66,11 @@ showArg (ArgDrop dk) = " ." ++ dropKindName dk
 showArg (ArgReuse sid cid mask) = " sum#" ++ show sid ++ ".c" ++ show cid ++ " mask=" ++ show mask
 showArg (ArgHole hk) = " ." ++ holeKindName hk
 showArg (ArgFrame fk n) = " ." ++ frameKindName fk ++ "#" ++ show n
+showArg (ArgBarrier sc) = " ." ++ memScopeName sc
+showArg (ArgAtomic sc ch) = " ." ++ memScopeName sc ++ "." ++ cacheHintName ch
+showArg (ArgMma sh dt) = " ." ++ mmaShapeName sh ++ "." ++ mmaDTypeName dt
+showArg (ArgShuffle sm) = " ." ++ shuffleModeName sm
+showArg (ArgAsyncCopy ak) = " ." ++ asyncCopyKindName ak
 
 showSrcs : List UOpId -> String
 showSrcs [] = ""

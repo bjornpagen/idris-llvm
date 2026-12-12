@@ -349,32 +349,17 @@ appendBuilderPart ctx cell bytes scalars room pTy rawArg = do
     preparePart _ _ = pure Nothing
 
 public export
-emitStrWrite : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitStrWrite fc nd srcs = let ctx = fc.emit in
-  case (nd.src, srcs) of
-    (_ :: srcIds, bVal :: partVals) => do
-      cell0    <- emitExtractValue ctx bVal 0 lPtr
-      bytes0   <- emitExtractValue ctx bVal 1 lI64
-      scalars0 <- emitExtractValue ctx bVal 2 lI64
-      room0    <- emitExtractValue ctx bVal 3 lI64
-      (c1, b1, s1, r1) <- stepParts ctx cell0 bytes0 scalars0 room0 srcIds partVals
-      v0 <- emitInsertValue ctx (poisonVal lBuilderTy) c1 0
-      v1 <- emitInsertValue ctx v0 b1 1
-      v2 <- emitInsertValue ctx v1 s1 2
-      emitInsertValue ctx v2 r1 3
-    _ => failEmitVal ctx "OpStrWrite requires builder operand"
-  where
-    stepParts : EmitCtx s -> LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> List UOpId -> List LlvmVal ->
-                ST s (LlvmVal, LlvmVal, LlvmVal, LlvmVal)
-    stepParts _ c b s r [] _ = pure (c, b, s, r)
-    stepParts _ c b s r _ [] = pure (c, b, s, r)
-    stepParts ctx c b s r (sid :: sids) (pv :: pvs) = do
-      msn <- lookupNatMap fc.nodeMap sid
-      case msn of
-        Nothing => do recordError ctx.mod ("OpStrWrite missing operand node v" ++ show sid); pure (c, b, s, r)
-        Just sn => do
-          (c', b', s', r') <- appendBuilderPart ctx c b s r sn.ty pv
-          stepParts ctx c' b' s' r' sids pvs
+emitStrPut : EmitCtx s -> Ty -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitStrPut ctx partTy bVal partVal = do
+  cell0    <- emitExtractValue ctx bVal 0 lPtr
+  bytes0   <- emitExtractValue ctx bVal 1 lI64
+  scalars0 <- emitExtractValue ctx bVal 2 lI64
+  room0    <- emitExtractValue ctx bVal 3 lI64
+  (c1, b1, s1, r1) <- appendBuilderPart ctx cell0 bytes0 scalars0 room0 partTy partVal
+  v0 <- emitInsertValue ctx (poisonVal lBuilderTy) c1 0
+  v1 <- emitInsertValue ctx v0 b1 1
+  v2 <- emitInsertValue ctx v1 s1 2
+  emitInsertValue ctx v2 r1 3
 
 -- 4. Runtime / Foreign / Shard-Fork External Call Lowering (`OpExtCall`)
 
@@ -436,6 +421,13 @@ emitExtCall ctx nd srcs =
            s <- emitExtractValue ctx b 2 lI64
            fnSym <- declRt ctx.mod "idris_rt_str_freeze" lPtr [lPtr, lI64, lI64] EffDefault False False False
            emitCall ctx CCC lPtr fnSym [c, n, s]
+         (Just SymStrConcat, parts) => emitStrConcat ctx parts
+         (Just SymStrPutS, [b, v])  => emitStrPut ctx TStr b v
+         (Just SymStrPutC, [b, v])  => emitStrPut ctx TChar b v
+         (Just SymStrPutI, [b, v])  => emitStrPut ctx (TInt W64 Signed) b v
+         (Just SymStrPutU, [b, v])  => emitStrPut ctx (TInt W64 Unsigned) b v
+         (Just SymStrPutD, [b, v])  => emitStrPut ctx TF64 b v
+         (Just SymStrPutB, [b, v])  => emitStrPut ctx TBig b v
          _ => do
            let lays        = ctx.mod.layouts
                returnsUnit = nd.ty == TUnit

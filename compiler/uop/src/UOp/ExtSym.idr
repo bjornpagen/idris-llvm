@@ -1,9 +1,10 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Single-source closed external runtime symbol ADT (`BuiltinSym`, IDs 0..108)
+||| Single-source closed external runtime symbol ADT (`BuiltinSym`, IDs 0..115)
 ||| with machine-checked wire-ID bijection and complete ABI/effect metadata.
 module UOp.ExtSym
 
+import Data.List
 import UOp.Bits
 import UOp.Effects
 import UOp.Types
@@ -91,7 +92,7 @@ extCanHashCons s =
   && not s.flags.writesRc
   && not s.flags.isFork
 
-||| Closed 109-symbol runtime ABI algebra matching canonical wire IDs `0..108`.
+||| Closed 116-symbol runtime ABI algebra matching canonical wire IDs `0..115`.
 ||| Compiler passes pattern-match `BuiltinSym` directly with zero string comparisons.
 public export
 data BuiltinSym
@@ -135,8 +136,11 @@ data BuiltinSym
   | SymIoClockMonotonic | SymIoClockUtc | SymIoClockProcess | SymIoClockThread
   | SymHandleString | SymIoHandleFree | SymHandleHoldsString | SymIoNProcessors
   | SymIoArrayLen
+  -- 109..115: String concatenation & typed builder append primitives
+  | SymStrConcat
+  | SymStrPutS | SymStrPutC | SymStrPutI | SymStrPutU | SymStrPutD | SymStrPutB
 
-||| Exact canonical wire ID (`0..108`) for each `BuiltinSym`.
+||| Exact canonical wire ID (`0..115`) for each `BuiltinSym`.
 public export
 symId : BuiltinSym -> Nat
 symId SymIoPutStr                = 0
@@ -248,8 +252,15 @@ symId SymIoHandleFree            = 105
 symId SymHandleHoldsString       = 106
 symId SymIoNProcessors           = 107
 symId SymIoArrayLen              = 108
+symId SymStrConcat               = 109
+symId SymStrPutS                 = 110
+symId SymStrPutC                 = 111
+symId SymStrPutI                 = 112
+symId SymStrPutU                 = 113
+symId SymStrPutD                 = 114
+symId SymStrPutB                 = 115
 
-||| Total decoder from canonical wire ID (`0..108`) to `BuiltinSym`.
+||| Total decoder from canonical wire ID (`0..115`) to `BuiltinSym`.
 public export
 symFromId : Nat -> Maybe BuiltinSym
 symFromId 0   = Just SymIoPutStr
@@ -361,13 +372,20 @@ symFromId 105 = Just SymIoHandleFree
 symFromId 106 = Just SymHandleHoldsString
 symFromId 107 = Just SymIoNProcessors
 symFromId 108 = Just SymIoArrayLen
+symFromId 109 = Just SymStrConcat
+symFromId 110 = Just SymStrPutS
+symFromId 111 = Just SymStrPutC
+symFromId 112 = Just SymStrPutI
+symFromId 113 = Just SymStrPutU
+symFromId 114 = Just SymStrPutD
+symFromId 115 = Just SymStrPutB
 symFromId _   = Nothing
 
 public export
 Eq BuiltinSym where
   a == b = symId a == symId b
 
-||| Machine-checked bijection theorem across all 109 canonical wire IDs.
+||| Machine-checked bijection theorem across all 116 canonical wire IDs.
 public export
 symIdRoundtrip : (s : BuiltinSym) -> symFromId (symId s) = Just s
 symIdRoundtrip SymIoPutStr                = Refl
@@ -479,6 +497,13 @@ symIdRoundtrip SymIoHandleFree            = Refl
 symIdRoundtrip SymHandleHoldsString       = Refl
 symIdRoundtrip SymIoNProcessors           = Refl
 symIdRoundtrip SymIoArrayLen              = Refl
+symIdRoundtrip SymStrConcat               = Refl
+symIdRoundtrip SymStrPutS                 = Refl
+symIdRoundtrip SymStrPutC                 = Refl
+symIdRoundtrip SymStrPutI                 = Refl
+symIdRoundtrip SymStrPutU                 = Refl
+symIdRoundtrip SymStrPutD                 = Refl
+symIdRoundtrip SymStrPutB                 = Refl
 
 -- Compact ABI descriptor builders matching core/UOp/ExtSym.cpp
 
@@ -547,7 +572,7 @@ public export
 stA : BuiltinSym -> String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
 stA s nm ps r = mkSym s nm ps r pureEff MemArgMemRead False flFold
 
-||| Single-source ABI, effect, and memory metadata for every `BuiltinSym` (`0..108`).
+||| Single-source ABI, effect, and memory metadata for every `BuiltinSym` (`0..115`).
 public export
 builtinExtSym : BuiltinSym -> ExtSym
 builtinExtSym s@SymIoPutStr                = ioW s "idris_rt_io_put_str" [br TStr] TUnit
@@ -659,6 +684,13 @@ builtinExtSym s@SymIoHandleFree            = ioW s "idris_rt_io_handle_free" [br
 builtinExtSym s@SymHandleHoldsString       = mkSym s "idris_rt_handle_holds_string" [br THandle] TBool pureEff MemRead False defaultExtFlags
 builtinExtSym s@SymIoNProcessors           = ioR s "idris_rt_io_n_processors" [] ti64
 builtinExtSym s@SymIoArrayLen              = stA s "idris_rt_ioarray_len" [br (TIOArray TUnit)] ti64
+builtinExtSym s@SymStrConcat               = mkSym s "idris_rt_str_concat" [] TStr pureEff MemNone True flFold
+builtinExtSym s@SymStrPutS                 = mkSym s "idris_rt_str_put_s_bld" [ow TBuilder, br TStr] TBuilder pureEff MemWrite True defaultExtFlags
+builtinExtSym s@SymStrPutC                 = mkSym s "idris_rt_str_put_c_bld" [ow TBuilder, br TChar] TBuilder pureEff MemWrite True defaultExtFlags
+builtinExtSym s@SymStrPutI                 = mkSym s "idris_rt_str_put_i_bld" [ow TBuilder, br ti64] TBuilder pureEff MemWrite True defaultExtFlags
+builtinExtSym s@SymStrPutU                 = mkSym s "idris_rt_str_put_u_bld" [ow TBuilder, br tu64] TBuilder pureEff MemWrite True defaultExtFlags
+builtinExtSym s@SymStrPutD                 = mkSym s "idris_rt_str_put_d_bld" [ow TBuilder, br TF64] TBuilder pureEff MemWrite True defaultExtFlags
+builtinExtSym s@SymStrPutB                 = mkSym s "idris_rt_str_put_b_bld" [ow TBuilder, br TBig] TBuilder pureEff MemWrite True defaultExtFlags
 
 public export
 symName : BuiltinSym -> String
@@ -702,10 +734,12 @@ allBuiltinSyms =
   , SymIoClockMonotonic, SymIoClockUtc, SymIoClockProcess, SymIoClockThread
   , SymHandleString, SymIoHandleFree, SymHandleHoldsString, SymIoNProcessors
   , SymIoArrayLen
+  , SymStrConcat
+  , SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB
   ]
 
 public export
-builtinSymCount : length UOp.ExtSym.allBuiltinSyms = 109
+builtinSymCount : length UOp.ExtSym.allBuiltinSyms = 116
 builtinSymCount = Refl
 
 public export
@@ -762,6 +796,75 @@ symStrScalarBytes = builtinExtSym SymStrScalarBytes
 public export
 symStrFreeze : ExtSym
 symStrFreeze = builtinExtSym SymStrFreeze
+
+public export
+symStrConcat : ExtSym
+symStrConcat = builtinExtSym SymStrConcat
+
+public export
+symStrPutS : ExtSym
+symStrPutS = builtinExtSym SymStrPutS
+
+public export
+symStrPutC : ExtSym
+symStrPutC = builtinExtSym SymStrPutC
+
+public export
+symStrPutI : ExtSym
+symStrPutI = builtinExtSym SymStrPutI
+
+public export
+symStrPutU : ExtSym
+symStrPutU = builtinExtSym SymStrPutU
+
+public export
+symStrPutD : ExtSym
+symStrPutD = builtinExtSym SymStrPutD
+
+public export
+symStrPutB : ExtSym
+symStrPutB = builtinExtSym SymStrPutB
+
+||| Single-source parameter (type, ownership) list for any builtin call of arity `arity`.
+||| Handles variadic `SymStrConcat` (all `TStr`, `Borrow`) uniformly across verification,
+||| borrow inference, Perceus liveness, and reuse analysis.
+public export
+extCallParamSpecs : BuiltinSym -> (arity : Nat) -> List (Ty, OwnershipMode)
+extCallParamSpecs SymStrConcat arity = replicate arity (TStr, Borrow)
+extCallParamSpecs s            _     = (builtinExtSym s).params
+
+||| Ownership mode of operand `slot` on a builtin call (single source of truth).
+public export
+extCallParamMode : BuiltinSym -> (slot : Nat) -> OwnershipMode
+extCallParamMode SymStrConcat _ = Borrow
+extCallParamMode s slot = go slot (builtinExtSym s).params
+  where
+    go : Nat -> List (Ty, OwnershipMode) -> OwnershipMode
+    go _     []              = Owned
+    go Z     ((_, m) :: _)   = m
+    go (S k) (_ :: rest)     = go k rest
+
+||| Select the typed builder-append `BuiltinSym` for a piece type.
+public export
+strPutSymForTy : Ty -> Maybe BuiltinSym
+strPutSymForTy TStr               = Just SymStrPutS
+strPutSymForTy TChar              = Just SymStrPutC
+strPutSymForTy (TInt W64 Signed)  = Just SymStrPutI
+strPutSymForTy (TInt W64 Unsigned) = Just SymStrPutU
+strPutSymForTy TF64               = Just SymStrPutD
+strPutSymForTy TBig               = Just SymStrPutB
+strPutSymForTy _                  = Nothing
+
+||| True iff `bs` is one of the typed string-builder append primitives.
+public export
+isStrPutSym : BuiltinSym -> Bool
+isStrPutSym SymStrPutS = True
+isStrPutSym SymStrPutC = True
+isStrPutSym SymStrPutI = True
+isStrPutSym SymStrPutU = True
+isStrPutSym SymStrPutD = True
+isStrPutSym SymStrPutB = True
+isStrPutSym _          = False
 
 public export
 symBigAdd : ExtSym

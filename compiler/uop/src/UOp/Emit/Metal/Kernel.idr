@@ -99,7 +99,38 @@ mutual
     if opRole nd.op == RolePure then emitPureNode ig indent nd st
     else case nd.op of
       OpAlloc   => Right st
-      OpBarrier => Right (emitLine indent "threadgroup_barrier(mem_flags::mem_threadgroup);" st)
+      OpBarrier =>
+        let barStmt = case nd.arg of
+              ArgBarrier ScopeWarp   => "simdgroup_barrier(mem_flags::mem_threadgroup);"
+              ArgBarrier ScopeDevice => "threadgroup_barrier(mem_flags::mem_device);"
+              ArgBarrier ScopeSystem => "threadgroup_barrier(mem_flags::mem_device);"
+              _                      => "threadgroup_barrier(mem_flags::mem_threadgroup);"
+        in Right (emitLine indent barStmt st)
+      OpShuffle =>
+        case (nd.arg, nd.src) of
+          (ArgShuffle sm, [valId, laneId]) =>
+            let vn = "v" ++ show nd.nodeId
+                fn = case sm of
+                       ShflXor       => "simd_shuffle_xor"
+                       ShflDown      => "simd_shuffle_down"
+                       ShflUp        => "simd_shuffle_up"
+                       ShflIdx       => "simd_shuffle"
+                       ShflBroadcast => "simd_broadcast"
+            in Right (bindVar nd.nodeId vn
+                        (emitLine indent ("const " ++ (mslTyInfo nd.ty).name ++ " " ++ vn ++ " = "
+                                          ++ fn ++ "(" ++ nameOf st valId ++ ", ushort(" ++ nameOf st laneId ++ "));") st))
+          _ => Left "shuffle expects ArgShuffle + (val, laneOrMask)"
+      OpMma =>
+        case nd.src of
+          (aId :: bId :: accId :: _) =>
+            let vn = "v" ++ show nd.nodeId
+            in Right (bindVar nd.nodeId vn
+                        (emitLine indent ("auto " ++ vn ++ " = " ++ nameOf st accId ++ "; simdgroup_multiply_accumulate("
+                                          ++ vn ++ ", " ++ nameOf st aId ++ ", " ++ nameOf st bId ++ ", " ++ vn ++ ");") st))
+          _ => Left "mma expects [a, b, acc, ...]"
+      OpAsyncCopy =>
+        let vn = "v" ++ show nd.nodeId
+        in Right (bindVar nd.nodeId vn (emitLine indent ("const ulong " ++ vn ++ " = 0ul; // async_copy") st))
       OpLoad    =>
         case nd.src of
           (buf :: ix :: _) =>

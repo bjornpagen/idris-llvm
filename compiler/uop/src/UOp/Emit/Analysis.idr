@@ -621,7 +621,7 @@ nodeGpuAdmissible n =
   && isGpuParamTy n.ty
   && (n.op /= OpConst || isGpuScalarTy n.ty)
   && (case n.op of
-        OpAlloc => n.arg == ArgAlloc AllocLocal
+        OpAlloc => n.arg == ArgAlloc AllocLocal || n.arg == ArgAlloc AllocShared
         _       => True)
 
 ||| Verify GPU kernel admissibility matching `UOp.TargetProofs.gpuOpAllowed` +
@@ -744,7 +744,9 @@ extractFnKernel tgt fg =
           , reduceOp       := if acc1.hasReduce then acc1.reduceOp else ac
           , usesTensorMma  := acc1.usesTensorMma || isGemmReducePattern fg rmap n
           } acc1
-        (OpAlloc, ArgAlloc AllocLocal) =>
+        (OpAlloc, ArgAlloc ak) =>
+          if ak /= AllocLocal && ak /= AllocShared then acc1
+          else
           let cnt : Nat = case n.src of
                             (s0 :: _) => case constInt64 nmap s0 of
                                            Just c  => if c > 0 then cast c else 256

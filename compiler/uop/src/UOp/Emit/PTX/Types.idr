@@ -49,6 +49,12 @@ record PtxTyInfo where
 public export
 ptxTyInfo : Ty -> PtxTyInfo
 ptxTyInfo TBool               = MkPtxTyInfo ".u8"  ".pred" RC_Pred 1 False False False
+ptxTyInfo TF8E4M3             = MkPtxTyInfo ".u8"  ".u32"  RC_S32  1 False False False
+ptxTyInfo TF8E5M2             = MkPtxTyInfo ".u8"  ".u32"  RC_S32  1 False False False
+ptxTyInfo (TPacked4 _)        = MkPtxTyInfo ".u8"  ".u32"  RC_S32  1 False False False
+ptxTyInfo (TVec n el)         =
+  let ei = ptxTyInfo el
+  in MkPtxTyInfo ei.memTy ei.arithTy ei.rc (n * ei.elemBytes) ei.isFloat ei.isSigned (n * ei.elemBytes >= 8)
 ptxTyInfo TF16                = MkPtxTyInfo ".b16" ".f32"  RC_F32  2 True  True  False
 ptxTyInfo TBF16               = MkPtxTyInfo ".b16" ".f32"  RC_F32  2 True  True  False
 ptxTyInfo TF32                = MkPtxTyInfo ".f32" ".f32"  RC_F32  4 True  True  False
@@ -307,7 +313,7 @@ declareHoistedLocalAllocsP fg ig st0 = foldl step st0 fg.nodes
   where
     step : PtxState -> UOpNode -> PtxState
     step st nd =
-      if nd.op == OpAlloc && nd.arg == ArgAlloc AllocLocal then
+      if nd.op == OpAlloc && (nd.arg == ArgAlloc AllocLocal || nd.arg == ArgAlloc AllocShared) then
         let cnt : Nat = case nd.src of
               (e :: _) => case constInt64M ig e of
                             Just v => if v > 0 then cast v else 256

@@ -119,7 +119,7 @@ lowerExternalHook cb fc HookDirEntryError fullN args lenv expTy b0 = case args o
   []          => etaHook cb fc fullN 1 [] lenv expTy b0
 lowerExternalHook _ _ HookGetChar _ args _ expTy b0 =
   wrapIOAction [] (not (isNil args)) expTy
-    (\_, b => let (bUid, b1) = emitRt rtIoGetByte [] b in emitAlu AluToCharS TChar [bUid] b1) b0
+    (\_, b => let (bUid, b1) = emitRt rtIoGetByte [] b in emitIntToChar W32 Signed bUid b1) b0
 lowerExternalHook cb fc HookExit _ (codeTm :: rest) lenv expTy b0 =
   lowerWithIO cb fc lenv [(codeTm, i64Ty)] (not (isNil rest)) expTy
     (\us, b =>
@@ -185,10 +185,14 @@ lowerExternalHook cb fc HookArrayExchange _ (tyTm :: arrTm :: idxTm :: valTm :: 
 lowerExternalHook cb fc HookArraySwap _ (tyTm :: arrTm :: iTm :: jTm :: rest) lenv expTy b0 = do
   st <- get LSt; let loc = crashLoc st fc
   withElemIO cb fc tyTm (not (isNil rest)) lenv expTy (\elTy => [(arrTm, TIOArray elTy), (iTm, i64Ty), (jTm, i64Ty)])
-    (\_, us, b => let au = fromMaybe 0 (getAt 0 us); (lenU, ba) = emitRt rtIoArrayLen [au] b
-                      (okI, bb) = emitGuard GuardInBounds CrashIndexOutOfBounds loc i64Ty [fromMaybe 0 (getAt 1 us), lenU] ba
-                      (okJ, bc) = emitGuard GuardInBounds CrashIndexOutOfBounds loc i64Ty [fromMaybe 0 (getAt 2 us), lenU] bb
-                  in (au, snd (emitSwapStmt [au, okI, okJ] bc))) b0
+    (\elTy, us, b => let au = fromMaybe 0 (getAt 0 us); (lenU, ba) = emitRt rtIoArrayLen [au] b
+                         (okI, bb) = emitGuard GuardInBounds CrashIndexOutOfBounds loc i64Ty [fromMaybe 0 (getAt 1 us), lenU] ba
+                         (okJ, bc) = emitGuard GuardInBounds CrashIndexOutOfBounds loc i64Ty [fromMaybe 0 (getAt 2 us), lenU] bb
+                         (vi, bd)  = emitLoadStmt LoadBorrow elTy [au, okI] bc
+                         (vj, be)  = emitLoadStmt LoadBorrow elTy [au, okJ] bd
+                         (_, bf)   = emitStoreStmt StoreRaw [au, okI, vj] be
+                         (_, bg)   = emitStoreStmt StoreRaw [au, okJ, vi] bf
+                     in (au, bg)) b0
 lowerExternalHook cb fc HookNewIORef _ (tyTm :: valTm :: rest) lenv expTy b0 =
   withElemIO cb fc tyTm (not (isNil rest)) lenv expTy (\elTy => [(valTm, elTy)])
     (\elTy, us, b => let (one, ba) = emitConst (CBits W64 Signed 1) b; (ref, bb) = emitAllocStmt AllocIORef one (TIORef elTy) ba

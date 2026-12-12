@@ -361,7 +361,7 @@ data Region : (0 tenv : TypeEnv) ->
             Region tenv sigs ph joins loops (accTy :: ctx) retT ->
             Region tenv sigs ph joins loops ctx retT
 
-  SBarrier : Region tenv sigs ph joins loops ctx retT ->
+  SBarrier : MemScope -> Region tenv sigs ph joins loops ctx retT ->
              Region tenv sigs ph joins loops ctx retT
 
   -- Linear & mutable memory
@@ -377,27 +377,27 @@ data Region : (0 tenv : TypeEnv) ->
            Region tenv sigs ph joins loops ctx retT ->
            Region tenv sigs ph joins loops ctx retT
 
-  SExchange : (elemTy : Ty) -> Var ctx (TLArray 1 elemTy) -> Var ctx (TInt W64 Signed) -> Var ctx elemTy ->
+  SExchange : MemScope -> CacheHint -> (elemTy : Ty) -> Var ctx (TLArray 1 elemTy) -> Var ctx (TInt W64 Signed) -> Var ctx elemTy ->
               Region tenv sigs ph joins loops (elemTy :: ctx) retT ->
               Region tenv sigs ph joins loops ctx retT
-
-  SSwap : Var ctx (TLArray 1 a) -> Var ctx (TInt W64 Signed) -> Var ctx (TInt W64 Signed) ->
-          Region tenv sigs ph joins loops ctx retT ->
-          Region tenv sigs ph joins loops ctx retT
 
   SArrayUpdate : (elemTy : Ty) -> Var ctx (TLArray 1 elemTy) -> Var ctx (TInt W64 Signed) ->
                  (upd : Region tenv sigs ph [] [] [elemTy] elemTy) ->
                  Region tenv sigs ph joins loops ctx retT ->
                  Region tenv sigs ph joins loops ctx retT
 
-  -- Variadic text & linear 4-word builder
-  SStrConcat : (pieceTys : List Ty) -> AllVars ctx pieceTys ->
-               Region tenv sigs ph joins loops (TStr :: ctx) retT ->
-               Region tenv sigs ph joins loops ctx retT
+  -- Hardware-aligned Tensor Core MMA, warp shuffle, and asynchronous DMA copy
+  SMma : MmaShape -> MmaDType -> (accTy : Ty) -> Var ctx a -> Var ctx b -> Var ctx accTy ->
+         Region tenv sigs ph joins loops (accTy :: ctx) retT ->
+         Region tenv sigs ph joins loops ctx retT
 
-  SStrWrite : Var ctx TBuilder -> (pieceTys : List Ty) -> AllVars ctx pieceTys ->
-              Region tenv sigs ph joins loops (TBuilder :: ctx) retT ->
-              Region tenv sigs ph joins loops ctx retT
+  SShuffle : ShuffleMode -> (valTy : Ty) -> Var ctx valTy -> Var ctx (TInt w s) ->
+             Region tenv sigs ph joins loops (valTy :: ctx) retT ->
+             Region tenv sigs ph joins loops ctx retT
+
+  SAsyncCopy : AsyncCopyKind -> Var ctx dst -> Var ctx src -> Var ctx (TInt W64 Signed) ->
+               Region tenv sigs ph joins loops (THandle :: ctx) retT ->
+               Region tenv sigs ph joins loops ctx retT
 
   -- Post-Memory Perceus RC & unforgeable FBIP Reuse
   SDup : {auto 0 ok : allowedInPhase ph OpDup = True} ->

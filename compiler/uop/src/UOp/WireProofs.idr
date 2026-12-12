@@ -157,6 +157,13 @@ mutual
   wireTyAccRoundtrip _ TF32 rest (Access _) = (LTESucc reflexive ** Refl)
   wireTyAccRoundtrip _ TF16 rest (Access _) = (LTESucc reflexive ** Refl)
   wireTyAccRoundtrip _ TBF16 rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip _ TF8E4M3 rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip _ TF8E5M2 rest (Access _) = (LTESucc reflexive ** Refl)
+  wireTyAccRoundtrip _ (TPacked4 k) rest (Access _) =
+    (LTESucc (lteSuccRight reflexive) ** rewrite wirePacked4Roundtrip k in Refl)
+  wireTyAccRoundtrip laws (TVec n a) rest acc =
+    stepVec laws n a rest ((encodeNat n ++ encodeTy a) ++ rest)
+      (sym (appendAssociative (encodeNat n) (encodeTy a) rest)) acc
 
   stepProd :
     (laws : WirePrimLaws) -> (xs : List Ty) -> (rest : List Bits8) ->
@@ -188,6 +195,17 @@ mutual
       decodeTyAcc (12 :: bs) acc = Right (TLArray rk a, Element rest p))
   stepLArray laws rk a rest _ Refl (Access rec) =
     let (q ** eqN) = wireNatBoundLaw laws rk (encodeTy a ++ rest)
+        (p2 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTy a ++ rest) (LTESucc q))
+    in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)
+
+  stepVec :
+    (laws : WirePrimLaws) -> (n : Nat) -> (a : Ty) -> (rest : List Bits8) ->
+    (bs : List Bits8) -> bs = encodeNat n ++ (encodeTy a ++ rest) ->
+    (acc : SizeAccessible (27 :: bs)) ->
+    (p : LT (length rest) (length (27 :: bs)) **
+      decodeTyAcc (27 :: bs) acc = Right (TVec n a, Element rest p))
+  stepVec laws n a rest _ Refl (Access rec) =
+    let (q ** eqN) = wireNatBoundLaw laws n (encodeTy a ++ rest)
         (p2 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTy a ++ rest) (LTESucc q))
     in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)
 
@@ -270,7 +288,7 @@ wireArgRoundtrip laws (ArgParamSlot i m) rest =
   rewrite sym (appendAssociative (encodeNat i) [ownershipCode m] rest) in
   rewrite laws.natLaw i (ownershipCode m :: rest) in
   rewrite wireOwnershipRoundtrip m in Refl
-wireArgRoundtrip _ (ArgAlu a) _ = rewrite wireAluRoundtrip a in Refl
+wireArgRoundtrip _ (ArgAlu a) rest = rewrite wireAluRoundtrip a rest in Refl
 wireArgRoundtrip _ (ArgCast c) _ = rewrite wireCastRoundtrip c in Refl
 wireArgRoundtrip laws (ArgGuard g c l) rest =
   rewrite wireGuardRoundtrip g in
@@ -345,6 +363,13 @@ wireArgRoundtrip laws (ArgReuse s c m) rest =
 wireArgRoundtrip laws (ArgHole hk) rest = rewrite wireHoleKindRoundtrip laws hk rest in Refl
 wireArgRoundtrip laws (ArgFrame fk n) rest =
   rewrite wireFrameRoundtrip fk in rewrite laws.natLaw n rest in Refl
+wireArgRoundtrip _ (ArgBarrier sc) _ = rewrite wireMemScopeRoundtrip sc in Refl
+wireArgRoundtrip _ (ArgAtomic sc ch) _ =
+  rewrite wireMemScopeRoundtrip sc in rewrite wireCacheHintRoundtrip ch in Refl
+wireArgRoundtrip _ (ArgMma sh dt) _ =
+  rewrite wireMmaShapeRoundtrip sh in rewrite wireMmaDTypeRoundtrip dt in Refl
+wireArgRoundtrip _ (ArgShuffle sm) _ = rewrite wireShuffleRoundtrip sm in Refl
+wireArgRoundtrip _ (ArgAsyncCopy ak) _ = rewrite wireAsyncCopyRoundtrip ak in Refl
 
 public export
 wireNodeRoundtrip : (laws : WirePrimLaws) -> (nd : UOpNode) -> (rest : List Bits8) ->

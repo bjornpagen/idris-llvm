@@ -63,6 +63,98 @@ byteClassAlwaysValid n with (n <= 256)
         byteClassAlwaysValid n | False | False | False | True  = VBC64
         byteClassAlwaysValid n | False | False | False | False = VBCBig
 
+||| IEEE/OCP floating-point scalar kinds.
+public export
+data FloatKind = F8E4M3 | F8E5M2 | F16 | BF16 | F32 | F64
+
+public export
+floatKindCode : FloatKind -> Bits8
+floatKindCode F8E4M3 = 0
+floatKindCode F8E5M2 = 1
+floatKindCode F16    = 2
+floatKindCode BF16   = 3
+floatKindCode F32    = 4
+floatKindCode F64    = 5
+
+public export
+floatKindFromCode : Bits8 -> Maybe FloatKind
+floatKindFromCode 0 = Just F8E4M3
+floatKindFromCode 1 = Just F8E5M2
+floatKindFromCode 2 = Just F16
+floatKindFromCode 3 = Just BF16
+floatKindFromCode 4 = Just F32
+floatKindFromCode 5 = Just F64
+floatKindFromCode _ = Nothing
+
+public export
+Eq FloatKind where
+  a == b = floatKindCode a == floatKindCode b
+
+public export
+floatKindName : FloatKind -> String
+floatKindName F8E4M3 = "f8e4m3"
+floatKindName F8E5M2 = "f8e5m2"
+floatKindName F16    = "f16"
+floatKindName BF16   = "bf16"
+floatKindName F32    = "f32"
+floatKindName F64    = "f64"
+
+public export
+Show FloatKind where
+  show = floatKindName
+
+public export
+floatKindBytes : FloatKind -> Nat
+floatKindBytes F8E4M3 = 1
+floatKindBytes F8E5M2 = 1
+floatKindBytes F16    = 2
+floatKindBytes BF16   = 2
+floatKindBytes F32    = 4
+floatKindBytes F64    = 8
+
+||| Packed 4-bit nibble pairs (1 byte = 2 packed 4-bit elements, unmanaged scalar).
+public export
+data Packed4Kind = P4E2M1 | P4S4 | P4U4
+
+public export
+packed4Code : Packed4Kind -> Bits8
+packed4Code P4E2M1 = 0
+packed4Code P4S4   = 1
+packed4Code P4U4   = 2
+
+public export
+packed4FromCode : Bits8 -> Maybe Packed4Kind
+packed4FromCode 0 = Just P4E2M1
+packed4FromCode 1 = Just P4S4
+packed4FromCode 2 = Just P4U4
+packed4FromCode _ = Nothing
+
+public export
+decEqPacked4Kind : (a, b : Packed4Kind) -> Dec (a = b)
+decEqPacked4Kind P4E2M1 P4E2M1 = Yes Refl
+decEqPacked4Kind P4S4   P4S4   = Yes Refl
+decEqPacked4Kind P4U4   P4U4   = Yes Refl
+decEqPacked4Kind P4E2M1 P4S4   = No (\case Refl impossible)
+decEqPacked4Kind P4E2M1 P4U4   = No (\case Refl impossible)
+decEqPacked4Kind P4S4   P4E2M1 = No (\case Refl impossible)
+decEqPacked4Kind P4S4   P4U4   = No (\case Refl impossible)
+decEqPacked4Kind P4U4   P4E2M1 = No (\case Refl impossible)
+decEqPacked4Kind P4U4   P4S4   = No (\case Refl impossible)
+
+public export
+Eq Packed4Kind where
+  a == b = packed4Code a == packed4Code b
+
+public export
+packed4Name : Packed4Kind -> String
+packed4Name P4E2M1 = "e2m1"
+packed4Name P4S4   = "s4"
+packed4Name P4U4   = "u4"
+
+public export
+Show Packed4Kind where
+  show = packed4Name
+
 ||| Plain monomorphic IR types.
 public export
 data Ty : Type where
@@ -90,6 +182,29 @@ data Ty : Type where
   TF32      : Ty
   TF16      : Ty
   TBF16     : Ty
+  TF8E4M3   : Ty
+  TF8E5M2   : Ty
+  TPacked4  : Packed4Kind -> Ty
+  TVec      : (lanes : Nat) -> Ty -> Ty
+
+public export
+tyOfFloatKind : FloatKind -> Ty
+tyOfFloatKind F8E4M3 = TF8E4M3
+tyOfFloatKind F8E5M2 = TF8E5M2
+tyOfFloatKind F16    = TF16
+tyOfFloatKind BF16   = TBF16
+tyOfFloatKind F32    = TF32
+tyOfFloatKind F64    = TF64
+
+public export
+floatKindOfTy : Ty -> Maybe FloatKind
+floatKindOfTy TF8E4M3 = Just F8E4M3
+floatKindOfTy TF8E5M2 = Just F8E5M2
+floatKindOfTy TF16    = Just F16
+floatKindOfTy TBF16   = Just BF16
+floatKindOfTy TF32    = Just F32
+floatKindOfTy TF64    = Just F64
+floatKindOfTy _       = Nothing
 
 public export
 tyTag : Ty -> Nat
@@ -117,6 +232,10 @@ tyTag (TForeign _) = 20
 tyTag TF32         = 21
 tyTag TF16         = 22
 tyTag TBF16        = 23
+tyTag TF8E4M3      = 24
+tyTag TF8E5M2      = 25
+tyTag (TPacked4 _) = 26
+tyTag (TVec _ _)   = 27
 
 public export
 decEqTy : (a, b : Ty) -> Dec (a = b)
@@ -185,6 +304,17 @@ decEqTy a b with (decEq (tyTag a) (tyTag b))
   decEqTy TF32 TF32 | Yes _ = Yes Refl
   decEqTy TF16 TF16 | Yes _ = Yes Refl
   decEqTy TBF16 TBF16 | Yes _ = Yes Refl
+  decEqTy TF8E4M3 TF8E4M3 | Yes _ = Yes Refl
+  decEqTy TF8E5M2 TF8E5M2 | Yes _ = Yes Refl
+  decEqTy (TPacked4 a) (TPacked4 b) | Yes _ =
+    case decEqPacked4Kind a b of
+      Yes Refl => Yes Refl
+      No neq   => No (\case Refl => neq Refl)
+  decEqTy (TVec n1 a) (TVec n2 b) | Yes _ =
+    case (decEq n1 n2, decEqTy a b) of
+      (Yes Refl, Yes Refl) => Yes Refl
+      (No neq, _) => No (\case Refl => neq Refl)
+      (_, No neq) => No (\case Refl => neq Refl)
 
 decEqTyList [] [] = Yes Refl
 decEqTyList (x :: xs) (y :: ys) =
@@ -233,6 +363,10 @@ showTy (TForeign k) = "foreign#" ++ show k
 showTy TF32 = "f32"
 showTy TF16 = "f16"
 showTy TBF16 = "bf16"
+showTy TF8E4M3 = "f8e4m3"
+showTy TF8E5M2 = "f8e5m2"
+showTy (TPacked4 k) = "p4_" ++ packed4Name k
+showTy (TVec n a) = "vec<" ++ show n ++ "," ++ showTy a ++ ">"
 
 showTyList [] = ""
 showTyList [x] = showTy x
@@ -263,33 +397,43 @@ isScrutTyBool _          = False
 ||| are intentionally excluded so casts can NEVER forge capabilities.
 public export
 isFloatTy : Ty -> Bool
-isFloatTy TF64  = True
-isFloatTy TF32  = True
-isFloatTy TF16  = True
-isFloatTy TBF16 = True
-isFloatTy _     = False
+isFloatTy TF64    = True
+isFloatTy TF32    = True
+isFloatTy TF16    = True
+isFloatTy TBF16   = True
+isFloatTy TF8E4M3 = True
+isFloatTy TF8E5M2 = True
+isFloatTy _       = False
 
 public export
 floatRank : Ty -> Nat
-floatRank TF16  = 1
-floatRank TBF16 = 1
-floatRank TF32  = 2
-floatRank TF64  = 3
-floatRank _     = 0
+floatRank TF8E4M3 = 1
+floatRank TF8E5M2 = 1
+floatRank TF16    = 2
+floatRank TBF16   = 2
+floatRank TF32    = 3
+floatRank TF64    = 4
+floatRank _       = 0
 
 public export
 data CanBitcast : Ty -> Ty -> Type where
-  BitcastIntSign : CanBitcast (TInt w s1) (TInt w s2)
-  BitcastI64F64  : CanBitcast (TInt W64 s) TF64
-  BitcastF64I64  : CanBitcast TF64 (TInt W64 s)
-  BitcastI32F32  : CanBitcast (TInt W32 s) TF32
-  BitcastF32I32  : CanBitcast TF32 (TInt W32 s)
-  BitcastI16F16  : CanBitcast (TInt W16 s) TF16
-  BitcastF16I16  : CanBitcast TF16 (TInt W16 s)
-  BitcastI16BF16 : CanBitcast (TInt W16 s) TBF16
-  BitcastBF16I16 : CanBitcast TBF16 (TInt W16 s)
-  BitcastU32Char : CanBitcast (TInt W32 Unsigned) TChar
-  BitcastCharU32 : CanBitcast TChar (TInt W32 Unsigned)
+  BitcastIntSign    : CanBitcast (TInt w s1) (TInt w s2)
+  BitcastI64F64     : CanBitcast (TInt W64 s) TF64
+  BitcastF64I64     : CanBitcast TF64 (TInt W64 s)
+  BitcastI32F32     : CanBitcast (TInt W32 s) TF32
+  BitcastF32I32     : CanBitcast TF32 (TInt W32 s)
+  BitcastI16F16     : CanBitcast (TInt W16 s) TF16
+  BitcastF16I16     : CanBitcast TF16 (TInt W16 s)
+  BitcastI16BF16    : CanBitcast (TInt W16 s) TBF16
+  BitcastBF16I16    : CanBitcast TBF16 (TInt W16 s)
+  BitcastI8F8E4M3   : CanBitcast (TInt W8 s) TF8E4M3
+  BitcastF8E4M3I8   : CanBitcast TF8E4M3 (TInt W8 s)
+  BitcastI8F8E5M2   : CanBitcast (TInt W8 s) TF8E5M2
+  BitcastF8E5M2I8   : CanBitcast TF8E5M2 (TInt W8 s)
+  BitcastI8Packed4  : CanBitcast (TInt W8 s) (TPacked4 k)
+  BitcastPacked4I8  : CanBitcast (TPacked4 k) (TInt W8 s)
+  BitcastU32Char    : CanBitcast (TInt W32 Unsigned) TChar
+  BitcastCharU32    : CanBitcast TChar (TInt W32 Unsigned)
 
 public export
 canBitcastBool : Ty -> Ty -> Bool
@@ -302,6 +446,12 @@ canBitcastBool (TInt W16 _) TF16 = True
 canBitcastBool TF16 (TInt W16 _) = True
 canBitcastBool (TInt W16 _) TBF16 = True
 canBitcastBool TBF16 (TInt W16 _) = True
+canBitcastBool (TInt W8 _) TF8E4M3 = True
+canBitcastBool TF8E4M3 (TInt W8 _) = True
+canBitcastBool (TInt W8 _) TF8E5M2 = True
+canBitcastBool TF8E5M2 (TInt W8 _) = True
+canBitcastBool (TInt W8 _) (TPacked4 _) = True
+canBitcastBool (TPacked4 _) (TInt W8 _) = True
 canBitcastBool (TInt W32 Unsigned) TChar = True
 canBitcastBool TChar (TInt W32 Unsigned) = True
 canBitcastBool _ _ = False
@@ -316,6 +466,10 @@ isUnboxedScalar TF64         = True
 isUnboxedScalar TF32         = True
 isUnboxedScalar TF16         = True
 isUnboxedScalar TBF16        = True
+isUnboxedScalar TF8E4M3      = True
+isUnboxedScalar TF8E5M2      = True
+isUnboxedScalar (TPacked4 _) = True
+isUnboxedScalar (TVec _ a)   = isUnboxedScalar a
 isUnboxedScalar TChar        = True
 isUnboxedScalar THandle      = True
 isUnboxedScalar (THolePtr _) = True
@@ -333,6 +487,10 @@ isManagedTy TF64         = False
 isManagedTy TF32         = False
 isManagedTy TF16         = False
 isManagedTy TBF16        = False
+isManagedTy TF8E4M3      = False
+isManagedTy TF8E5M2      = False
+isManagedTy (TPacked4 _) = False
+isManagedTy (TVec _ a)   = isManagedTy a
 isManagedTy TChar        = False
 isManagedTy THandle      = False
 isManagedTy _            = True
@@ -546,6 +704,7 @@ dropStepTy env vals (TLArray _ a) = dropStepTy env vals a
 dropStepTy env vals (TIORef a) = dropStepTy env vals a
 dropStepTy env vals (TIOArray a) = dropStepTy env vals a
 dropStepTy env vals (TMemo a) = dropStepTy env vals a
+dropStepTy env vals (TVec _ a) = dropStepTy env vals a
 dropStepTy _ _ _ = False
 
 dropStepList _ _ [] = False
@@ -566,6 +725,7 @@ hasEffectfulDropWithMap env vals (TLArray _ a) = hasEffectfulDropWithMap env val
 hasEffectfulDropWithMap env vals (TIORef a) = hasEffectfulDropWithMap env vals a
 hasEffectfulDropWithMap env vals (TIOArray a) = hasEffectfulDropWithMap env vals a
 hasEffectfulDropWithMap env vals (TMemo a) = hasEffectfulDropWithMap env vals a
+hasEffectfulDropWithMap env vals (TVec _ a) = hasEffectfulDropWithMap env vals a
 hasEffectfulDropWithMap _ _ _ = False
 
 dropMapStepList _ _ [] = False
@@ -607,6 +767,7 @@ mutual
   dropDfsTy env rem vis (TIORef a) = dropDfsTy env rem vis a
   dropDfsTy env rem vis (TIOArray a) = dropDfsTy env rem vis a
   dropDfsTy env rem vis (TMemo a) = dropDfsTy env rem vis a
+  dropDfsTy env rem vis (TVec _ a) = dropDfsTy env rem vis a
   dropDfsTy _ _ vis _ = (False, vis)
 
   public export
@@ -638,6 +799,7 @@ hasEffectfulDrop env (TLArray _ a) = hasEffectfulDrop env a
 hasEffectfulDrop env (TIORef a) = hasEffectfulDrop env a
 hasEffectfulDrop env (TIOArray a) = hasEffectfulDrop env a
 hasEffectfulDrop env (TMemo a) = hasEffectfulDrop env a
+hasEffectfulDrop env (TVec _ a) = hasEffectfulDrop env a
 hasEffectfulDrop _ _ = False
 
 -- 2. `isSendTy`: greatest fixpoint (starts from all True; cycle without !Send = True)
@@ -662,6 +824,7 @@ sendStepTy env vals (TProd xs) = sendStepList env vals xs
 sendStepTy env vals (TArray _ a) = sendStepTy env vals a
 sendStepTy env vals (TLArray _ a) = sendStepTy env vals a
 sendStepTy env vals (TMemo a) = sendStepTy env vals a
+sendStepTy env vals (TVec _ a) = sendStepTy env vals a
 sendStepTy _ _ _ = True
 
 sendStepList _ _ [] = True
@@ -686,6 +849,7 @@ isSendTyWithMap env vals (TProd xs) = sendMapStepList env vals xs
 isSendTyWithMap env vals (TArray _ a) = isSendTyWithMap env vals a
 isSendTyWithMap env vals (TLArray _ a) = isSendTyWithMap env vals a
 isSendTyWithMap env vals (TMemo a) = isSendTyWithMap env vals a
+isSendTyWithMap env vals (TVec _ a) = isSendTyWithMap env vals a
 isSendTyWithMap _ _ _ = True
 
 sendMapStepList _ _ [] = True
@@ -731,6 +895,7 @@ mutual
   notSendDfsTy env rem vis (TArray _ a) = notSendDfsTy env rem vis a
   notSendDfsTy env rem vis (TLArray _ a) = notSendDfsTy env rem vis a
   notSendDfsTy env rem vis (TMemo a) = notSendDfsTy env rem vis a
+  notSendDfsTy env rem vis (TVec _ a) = notSendDfsTy env rem vis a
   notSendDfsTy _ _ vis _ = (False, vis)
 
   public export
@@ -767,6 +932,7 @@ isSendTy env (TProd xs) = not (fst (notSendDfsList env env.sums [] xs))
 isSendTy env (TArray _ a) = isSendTy env a
 isSendTy env (TLArray _ a) = isSendTy env a
 isSendTy env (TMemo a) = isSendTy env a
+isSendTy env (TVec _ a) = isSendTy env a
 isSendTy _ _ = True
 
 -- 3. `coveredPromise`: least fixpoint (starts from all False)
@@ -781,6 +947,7 @@ promiseStepTy env vals (TProd xs) = promiseStepList env vals xs
 promiseStepTy env vals (TArray _ a) = promiseStepTy env vals a
 promiseStepTy _ _ (TLArray _ _) = True
 promiseStepTy env vals (TMemo a) = promiseStepTy env vals a
+promiseStepTy env vals (TVec _ a) = promiseStepTy env vals a
 promiseStepTy _ _ _ = False
 
 promiseStepList _ _ [] = False
@@ -795,6 +962,7 @@ coveredPromiseWithMap env vals (TProd xs) = promiseMapStepList env vals xs
 coveredPromiseWithMap env vals (TArray _ a) = coveredPromiseWithMap env vals a
 coveredPromiseWithMap _ _ (TLArray _ _) = True
 coveredPromiseWithMap env vals (TMemo a) = coveredPromiseWithMap env vals a
+coveredPromiseWithMap env vals (TVec _ a) = coveredPromiseWithMap env vals a
 coveredPromiseWithMap _ _ _ = False
 
 promiseMapStepList _ _ [] = False
@@ -832,6 +1000,7 @@ mutual
   promiseDfsTy env rem vis (TArray _ a) = promiseDfsTy env rem vis a
   promiseDfsTy _ _ vis (TLArray _ _) = (True, vis)
   promiseDfsTy env rem vis (TMemo a) = promiseDfsTy env rem vis a
+  promiseDfsTy env rem vis (TVec _ a) = promiseDfsTy env rem vis a
   promiseDfsTy _ _ vis _ = (False, vis)
 
   public export
@@ -858,4 +1027,5 @@ coveredPromise env (TProd xs) = fst (promiseDfsList env env.sums [] xs)
 coveredPromise env (TArray _ a) = coveredPromise env a
 coveredPromise _ (TLArray _ _) = True
 coveredPromise env (TMemo a) = coveredPromise env a
+coveredPromise env (TVec _ a) = coveredPromise env a
 coveredPromise _ _ = False

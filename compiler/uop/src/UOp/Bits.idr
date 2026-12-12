@@ -177,6 +177,135 @@ public export
 bitXor : Width -> Integer -> Integer -> Integer
 bitXor w a b = fromBits64 w (xor (toBits64 w a) (toBits64 w b))
 
+||| Exact fixed-width population count (number of 1-bits in `[0, widthBits w)`).
+public export
+bitPopcnt : Width -> Integer -> Integer
+bitPopcnt w a = go (widthBits w) (toBits64 w a) 0
+  where
+    go : Nat -> Bits64 -> Integer -> Integer
+    go Z     _ acc = acc
+    go (S k) v acc = go k (shiftR v 1) (acc + cast (v .&. 1))
+
+shr64 : Nat -> Bits64 -> Bits64
+shr64 Z     v = v
+shr64 (S k) v = shr64 k (shiftR v 1)
+
+shl64 : Nat -> Bits64 -> Bits64
+shl64 Z     v = v
+shl64 (S k) v = shl64 k (shiftL v 1)
+
+||| Exact fixed-width count leading zeros (`0` -> `widthBits w`).
+public export
+bitClz : Width -> Integer -> Integer
+bitClz w a =
+  let bw = widthBits w
+      v  = toBits64 w a
+  in go bw v 0
+  where
+    go : Nat -> Bits64 -> Integer -> Integer
+    go Z     _ acc = acc
+    go (S k) v acc =
+      if (shr64 k v .&. 1) /= 0 then acc else go k v (acc + 1)
+
+||| Exact fixed-width count trailing zeros (`0` -> `widthBits w`).
+public export
+bitCtz : Width -> Integer -> Integer
+bitCtz w a = go (widthBits w) (toBits64 w a) 0
+  where
+    go : Nat -> Bits64 -> Integer -> Integer
+    go Z     _ acc = acc
+    go (S k) v acc = if (v .&. 1) /= 0 then acc else go k (shiftR v 1) (acc + 1)
+
+||| Exact fixed-width byte swap.
+public export
+bitBswap : Width -> Integer -> Integer
+bitBswap W8  a = maskBits W8 a
+bitBswap W16 a =
+  let v = toBits64 W16 a
+  in fromBits64 W16 ((shiftL (v .&. 0x00FF) 8) .|. (shiftR (v .&. 0xFF00) 8))
+bitBswap W32 a =
+  let v = toBits64 W32 a
+  in fromBits64 W32
+       (shiftL (v .&. 0x000000FF) 24
+        .|. shiftL (v .&. 0x0000FF00) 8
+        .|. shiftR (v .&. 0x00FF0000) 8
+        .|. shiftR (v .&. 0xFF000000) 24)
+bitBswap W64 a =
+  let v = toBits64 W64 a
+  in fromBits64 W64
+       (shiftL (v .&. 0x00000000000000FF) 56
+        .|. shiftL (v .&. 0x000000000000FF00) 40
+        .|. shiftL (v .&. 0x0000000000FF0000) 24
+        .|. shiftL (v .&. 0x00000000FF000000) 8
+        .|. shiftR (v .&. 0x000000FF00000000) 8
+        .|. shiftR (v .&. 0x0000FF0000000000) 24
+        .|. shiftR (v .&. 0x00FF000000000000) 40
+        .|. shiftR (v .&. 0xFF00000000000000) 56)
+
+||| Exact fixed-width rotate-left (`b` taken modulo `widthBits w`).
+public export
+bitRotl : Width -> Integer -> Integer -> Integer
+bitRotl w a b =
+  let bw : Integer = cast (widthBits w)
+      k  : Nat     = cast (maskBits w b `mod` bw)
+      v  = toBits64 w a
+  in if k == 0 then fromBits64 w v
+     else fromBits64 w (shl64 k v .|. shr64 (minus (widthBits w) k) v)
+
+||| Exact high half of widening multiplication (`(a * b) >> widthBits w`).
+public export
+bitMulHi : Width -> Signedness -> Integer -> Integer -> Integer
+bitMulHi w s a b =
+  let va = interpBits w s a
+      vb = interpBits w s b
+      m  = widthMod w
+      p  = va * vb
+      q  = if p >= 0 then p `div` m
+           else let q0 = p `div` m; r0 = p `mod` m in if r0 == 0 then q0 else q0 - 1
+  in maskBits w q
+
+||| Exact 3-input bitwise truth-table LUT matching PTX `lop3.b32` (generalized to any `Width`).
+||| Index `idx = (a_i << 2) | (b_i << 1) | c_i`; output bit `i = (imm >> idx) & 1`.
+public export
+bitLop3 : Width -> Bits8 -> Integer -> Integer -> Integer -> Integer
+bitLop3 w imm a b c =
+  let va = toBits64 w a
+      vb = toBits64 w b
+      vc = toBits64 w c
+      na = complement va
+      nb = complement vb
+      nc = complement vc
+      term : Bits8 -> Bits64 -> Bits64
+      term bit mask = if (imm .&. bit) /= 0 then mask else 0
+      res = term 0x01 (na .&. nb .&. nc)
+        .|. term 0x02 (na .&. nb .&. vc)
+        .|. term 0x04 (na .&. vb .&. nc)
+        .|. term 0x08 (na .&. vb .&. vc)
+        .|. term 0x10 (va .&. nb .&. nc)
+        .|. term 0x20 (va .&. nb .&. vc)
+        .|. term 0x40 (va .&. vb .&. nc)
+        .|. term 0x80 (va .&. vb .&. vc)
+  in fromBits64 w res
+
+||| Exact 32-bit 4-byte permute matching PTX `prmt.b32` default mode.
+public export
+bitPrmt : Integer -> Integer -> Integer -> Integer
+bitPrmt a b sel =
+  let src64 : Bits64 = toBits64 W32 a .|. shiftL (toBits64 W32 b) 32
+      s32   : Bits64 = toBits64 W32 sel
+      pick : Bits64 -> Bits64
+      pick nib =
+        let idx : Nat = cast (nib .&. 7)
+            raw = shr64 (idx * 8) src64 .&. 0xFF
+        in if (nib .&. 8) /= 0
+             then if (raw .&. 0x80) /= 0 then 0xFF else 0x00
+             else raw
+      b0 = pick (s32 .&. 0xF)
+      b1 = pick (shiftR s32 4 .&. 0xF)
+      b2 = pick (shiftR s32 8 .&. 0xF)
+      b3 = pick (shiftR s32 12 .&. 0xF)
+  in fromBits64 W32 (b0 .|. shiftL b1 8 .|. shiftL b2 16 .|. shiftL b3 24)
+
 ||| Unsigned division (caller has guarded `b /= 0`).
 public export
 bitUDiv : Width -> Integer -> Integer -> Integer

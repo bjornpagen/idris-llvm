@@ -492,7 +492,9 @@ mutual
                   (s0 :: s1 :: _) => do v <- emitReduce lowerSub fc nd s0 s1; bindVal fc uid v
                   _               => recordError ctx.mod "OpReduce requires extent and init"
                 OpBarrier => do
-                  emitLine ctx "fence seq_cst"
+                  case nd.arg of
+                    ArgBarrier ScopeThread => emitLine ctx "fence syncscope(\"singlethread\") seq_cst"
+                    _                      => emitLine ctx "fence seq_cst"
                   bindVal fc uid unitVal
                 OpAlloc => case srcs of
                   (v0 :: _) => do v <- emitAlloc ctx nd v0; bindVal fc uid v
@@ -506,18 +508,17 @@ mutual
                 OpExchange => do
                   v <- emitExchange fc nd srcs
                   bindVal fc uid v
-                OpSwap => do
-                  emitSwap fc nd srcs
-                  bindVal fc uid unitVal
+                OpMma => case srcs of
+                  (_ :: _ :: acc :: _) => bindVal fc uid acc
+                  _                    => recordError ctx.mod "OpMma expects [a, b, acc, ...]"
                 OpArrayUpdate => do
                   emitArrayUpdate lowerSub fc nd srcs
                   bindVal fc uid unitVal
-                OpStrConcat => do
-                  v <- emitStrConcat ctx srcs
-                  bindVal fc uid v
-                OpStrWrite => do
-                  v <- emitStrWrite fc nd srcs
-                  bindVal fc uid v
+                OpShuffle => case srcs of
+                  (v0 :: _) => bindVal fc uid v0
+                  _         => recordError ctx.mod "OpShuffle missing value operand"
+                OpAsyncCopy => do
+                  bindVal fc uid (ci64 0)
                 OpDup => do
                   ms <- firstSrcWithTy fc nd srcs
                   whenJustST ms (\(s0, t0) => do emitDup ctx s0 t0; bindVal fc uid unitVal)

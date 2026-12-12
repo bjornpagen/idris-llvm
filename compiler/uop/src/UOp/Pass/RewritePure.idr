@@ -259,22 +259,27 @@ utf8ByteLength s = foldl (\acc, c => acc + utf8ScalarBytes c) 0 (unpack s)
 public export
 evalAluConst : AluOp -> Ty -> List ConstVal -> Maybe ConstVal
 evalAluConst AluFNeg TF64 [CF64 bits] = Just (CF64 (xor bits doubleSignBit))
-evalAluConst AluMinusLeadsF TBool [CF64 bits] = Just (CBool (minusLeadsF64Bits bits))
 evalAluConst AluNot TBool [CBool b] = Just (CBool (not b))
 evalAluConst AluNeg (TInt w s) [CBits w1 _ a] =
   if w == w1 then Just (canonicalBits w s (bitNeg w a)) else Nothing
 evalAluConst AluBitNot (TInt w s) [CBits w1 _ a] =
   if w == w1 then Just (canonicalBits w s (bitNot w a)) else Nothing
-evalAluConst AluToCharS TChar [CBits w _ a] =
-  Just (CChar (chr (cast (intToCharCode w Signed a))))
-evalAluConst AluToCharU TChar [CBits w _ a] =
-  Just (CChar (chr (cast (intToCharCode w Unsigned a))))
-evalAluConst AluMinusLeadsS TBool [CBits w s a] =
-  Just (CBool (minusLeadsInt w s a))
+evalAluConst AluPopcnt (TInt w s) [CBits w1 _ a] =
+  if w == w1 then Just (canonicalBits w s (bitPopcnt w a)) else Nothing
+evalAluConst AluClz (TInt w s) [CBits w1 _ a] =
+  if w == w1 then Just (canonicalBits w s (bitClz w a)) else Nothing
+evalAluConst AluCtz (TInt w s) [CBits w1 _ a] =
+  if w == w1 then Just (canonicalBits w s (bitCtz w a)) else Nothing
+evalAluConst AluBswap (TInt w s) [CBits w1 _ a] =
+  if w == w1 then Just (canonicalBits w s (bitBswap w a)) else Nothing
 evalAluConst AluEq TBool [CBool a, CBool b] = Just (CBool (a == b))
 evalAluConst AluNe TBool [CBool a, CBool b] = Just (CBool (a /= b))
 evalAluConst AluEq TBool [CChar a, CChar b] = Just (CBool (a == b))
 evalAluConst AluNe TBool [CChar a, CChar b] = Just (CBool (a /= b))
+evalAluConst (AluLop3 imm) (TInt w s) [CBits w1 _ a, CBits w2 _ b, CBits w3 _ c] =
+  if w == w1 && w == w2 && w == w3 then Just (canonicalBits w s (bitLop3 w imm a b c)) else Nothing
+evalAluConst AluPrmt (TInt W32 s) [CBits W32 _ a, CBits W32 _ b, CBits W32 _ sel] =
+  Just (canonicalBits W32 s (bitPrmt a b sel))
 evalAluConst aop _ [CBits w s a, CBits w2 _ b] =
   if w /= w2 then Nothing
   else case aop of
@@ -284,6 +289,8 @@ evalAluConst aop _ [CBits w s a, CBits w2 _ b] =
     AluAnd       => Just (canonicalBits w s (bitAnd w a b))
     AluOr        => Just (canonicalBits w s (bitOr w a b))
     AluXor       => Just (canonicalBits w s (bitXor w a b))
+    AluRotl      => Just (canonicalBits w s (bitRotl w a b))
+    AluMulHi     => Just (canonicalBits w s (bitMulHi w s a b))
     AluShlS      => Just (canonicalBits w Signed (bitShl w Signed a b))
     AluShlU      => Just (canonicalBits w Unsigned (bitShl w Unsigned a b))
     AluShrS      => Just (canonicalBits w Signed (bitShr w Signed a b))
@@ -505,13 +512,7 @@ trySimplifyPureWith getNd resolve sc nd =
     notFloat : UOpId -> Bool
     notFloat u =
       case getNd u of
-        Just n =>
-          case n.ty of
-            TF64  => False
-            TF32  => False
-            TF16  => False
-            TBF16 => False
-            _     => True
+        Just n  => not (isFloatTy n.ty)
         Nothing => False
 
     tryAluAlgebra : (UOpId -> Maybe ConstVal) -> (UOpId -> AluOp -> Maybe UOpId) ->

@@ -104,8 +104,6 @@ classifyValue nd layouts =
     OpMemoDelay  => VOOwned
     OpMemoForce  => VOOwned
     OpExchange   => VOOwned
-    OpStrConcat  => VOOwned
-    OpStrWrite   => VOOwned
     OpCall       => VOOwned
     OpExtCall    => VOOwned
     OpApply      => VOOwned
@@ -274,15 +272,13 @@ checkParamUseAt env meta gs pId nd slotIdx = case nd.op of
   OpLoad       => pure ()
   OpArrayIndex => pure ()
   OpArrayView  => pure ()
-  OpStrConcat  => pure ()
   OpIsUnique   => pure ()
   OpGuard      => pure ()
   OpReturn     => do d <- testBitST meta.destructed pId; unlessST d (enqueueClear env gs)
-  OpStrWrite   => whenST (slotIdx == 0) (enqueueClear env gs)
   OpMemoForce  => case nd.arg of ArgMemoForce MemoShared _ => pure (); _ => enqueueClear env gs
   OpExtCall    => case nd.arg of
     ArgExtSym sid nm => case resolveBuiltinSym sid nm of
-      Just bs => unlessST (case listAtB slotIdx (builtinExtSym bs).params of Just (_, Borrow) => True; _ => False) (enqueueClear env gs)
+      Just bs => unlessST (extCallParamMode bs slotIdx == Borrow) (enqueueClear env gs)
       Nothing => enqueueClear env gs
     _ => enqueueClear env gs
   OpCall       => checkCallTarget nd.arg

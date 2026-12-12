@@ -49,6 +49,7 @@ mutual
   llvmTySizeAlign t = case t of
     LVoid => (0, A1); LPtr => (8, A8); LF16 => (2, A2); LBF16 => (2, A2); LF32 => (4, A4); LF64 => (8, A8)
     LInt bw => (divNatNZ (bw + 7) 8 ItIsSucc, if bw <= 8 then A1 else if bw <= 16 then A2 else if bw <= 32 then A4 else A8)
+    LVec n el => let (sz, al) = llvmTySizeAlign el; tot = n * sz in (tot, if tot >= 8 then A8 else if tot >= 4 then maxAlign A4 al else if tot >= 2 then maxAlign A2 al else al)
     LArray n el => let (sz, al) = llvmTySizeAlign el in (n * sz, al)
     LStruct True  fs => (packedSum fs, A1)
     LStruct False fs => alignedStruct fs 0 A1

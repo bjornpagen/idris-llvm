@@ -63,6 +63,11 @@ data ArgPayload : Type where
   ArgReuse       : Nat -> Nat -> Bits64 -> ArgPayload
   ArgHole        : HoleKind -> ArgPayload
   ArgFrame       : FrameKind -> Nat -> ArgPayload
+  ArgBarrier     : MemScope -> ArgPayload
+  ArgAtomic      : MemScope -> CacheHint -> ArgPayload
+  ArgMma         : MmaShape -> MmaDType -> ArgPayload
+  ArgShuffle     : ShuffleMode -> ArgPayload
+  ArgAsyncCopy   : AsyncCopyKind -> ArgPayload
 
 public export
 eqArgPayload : ArgPayload -> ArgPayload -> Bool
@@ -97,6 +102,11 @@ eqArgPayload (ArgDrop a) (ArgDrop b) = a == b
 eqArgPayload (ArgReuse s1 c1 m1) (ArgReuse s2 c2 m2) = s1 == s2 && c1 == c2 && m1 == m2
 eqArgPayload (ArgHole a) (ArgHole b) = a == b
 eqArgPayload (ArgFrame k1 n1) (ArgFrame k2 n2) = k1 == k2 && n1 == n2
+eqArgPayload (ArgBarrier s1) (ArgBarrier s2) = s1 == s2
+eqArgPayload (ArgAtomic s1 h1) (ArgAtomic s2 h2) = s1 == s2 && h1 == h2
+eqArgPayload (ArgMma s1 d1) (ArgMma s2 d2) = s1 == s2 && d1 == d2
+eqArgPayload (ArgShuffle m1) (ArgShuffle m2) = m1 == m2
+eqArgPayload (ArgAsyncCopy k1) (ArgAsyncCopy k2) = k1 == k2
 eqArgPayload _ _ = False
 
 public export
@@ -511,8 +521,8 @@ mutual
         (u, st2) = allocNode OpReduce 0 a r [ue, ui] (ArgReduce acOp bR) st1
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st2
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SBarrier k) st =
-    let (u, st1) = allocNode OpBarrier 0 TUnit r [] ArgNone st
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SBarrier sc k) st =
+    let (u, st1) = allocNode OpBarrier 0 TUnit r [] (ArgBarrier sc) st
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k) st =
@@ -530,19 +540,12 @@ mutual
         (u, st1) = allocNode OpStore 0 TUnit r srcs (ArgStore mode) (barrierScopes st)
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st1
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExchange a buf idx val k) st =
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExchange sc ch a buf idx val k) st =
     let ub = lookupVar vEnv buf
         ui = lookupVar vEnv idx
         uv = lookupVar vEnv val
-        (u, st1) = allocNode OpExchange 0 a r [ub, ui, uv] ArgNone (barrierScopes st)
+        (u, st1) = allocNode OpExchange 0 a r [ub, ui, uv] (ArgAtomic sc ch) (barrierScopes st)
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
-
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SSwap buf i j k) st =
-    let ub = lookupVar vEnv buf
-        ui = lookupVar vEnv i
-        uj = lookupVar vEnv j
-        (u, st1) = allocNode OpSwap 0 TUnit r [ub, ui, uj] ArgNone (barrierScopes st)
-    in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SArrayUpdate a buf idx upd k) st =
     let ub = lookupVar vEnv buf
@@ -556,15 +559,24 @@ mutual
         (u, st4) = allocNode OpArrayUpdate 0 TUnit r [ub, ui] (ArgArrayUpdate uR) (barrierScopes st3)
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st4
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SStrConcat _ pieces k) st =
-    let us = lookupAllVars vEnv pieces
-        (u, st1) = allocNode OpStrConcat 0 TStr r us ArgNone st
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SMma sh dt accTy va vb vacc k) st =
+    let ua = lookupVar vEnv va
+        ub = lookupVar vEnv vb
+        uc = lookupVar vEnv vacc
+        (u, st1) = allocNode OpMma 0 accTy r [ua, ub, uc] (ArgMma sh dt) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SStrWrite b _ pieces k) st =
-    let ub = lookupVar vEnv b
-        us = lookupAllVars vEnv pieces
-        (u, st1) = allocNode OpStrWrite 0 TBuilder r (ub :: us) ArgNone st
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SShuffle mode valTy vv vl k) st =
+    let uv = lookupVar vEnv vv
+        ul = lookupVar vEnv vl
+        (u, st1) = allocNode OpShuffle 0 valTy r [uv, ul] (ArgShuffle mode) st
+    in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
+
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SAsyncCopy kind vdst vsrc vlen k) st =
+    let ud = lookupVar vEnv vdst
+        us = lookupVar vEnv vsrc
+        ul = lookupVar vEnv vlen
+        (u, st1) = allocNode OpAsyncCopy 0 THandle r [ud, us, ul] (ArgAsyncCopy kind) (barrierScopes st)
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SDup v k) st =
@@ -1092,7 +1104,7 @@ verifyFn ph tenv sigs fg = do
             [TInt W64 Signed, accT] => if nd.ty == accT then Right ()
                                        else Left (ErrTypeMismatch nd.nodeId "reduce acc type mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "reduce expects (i64, acc)")
-        (OpBarrier, ArgNone) => Right ()
+        (OpBarrier, ArgBarrier _) => Right ()
         (OpAlloc, ArgAlloc _) =>
           if tys == [TInt W64 Signed] then Right ()
           else Left (ErrTypeMismatch nd.nodeId "alloc expects i64 count")
@@ -1110,7 +1122,7 @@ verifyFn ph tenv sigs fg = do
             [TIORef a, v]                     => if a == v then Right () else Left (ErrTypeMismatch nd.nodeId "store ioref mismatch")
             [TBuffer, TInt W64 Signed, v]     => if isUnboxedScalar v then Right () else Left (ErrTypeMismatch nd.nodeId "store buffer expects scalar")
             _ => Left (ErrTypeMismatch nd.nodeId "invalid store target")
-        (OpExchange, ArgNone) =>
+        (OpExchange, ArgAtomic _ _) =>
           case tys of
             [TLArray 1 a, TInt W64 Signed, v] =>
               if a == v && nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "exchange type mismatch")
@@ -1119,23 +1131,26 @@ verifyFn ph tenv sigs fg = do
             [TIORef a, v] =>
               if a == v && nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "exchange ioref mismatch")
             _ => Left (ErrTypeMismatch nd.nodeId "exchange expects (larr/ioarr, i64, a) or (ioref, a)")
-        (OpSwap, ArgNone) =>
-          case tys of
-            [TLArray 1 _, TInt W64 Signed, TInt W64 Signed] => Right ()
-            [TIOArray _, TInt W64 Signed, TInt W64 Signed]  => Right ()
-            _ => Left (ErrTypeMismatch nd.nodeId "swap expects (larr/ioarr, i64, i64)")
+        (OpMma, ArgMma _ dt) =>
+          case (dt, tys) of
+            (MmaMxf4F32, [_, _, acc, _, _]) =>
+              if nd.ty == acc then Right () else Left (ErrTypeMismatch nd.nodeId "mma result type must match acc")
+            (_, [_, _, acc]) =>
+              if nd.ty == acc then Right () else Left (ErrTypeMismatch nd.nodeId "mma result type must match acc")
+            _ => Left (ErrTypeMismatch nd.nodeId "mma expects [a, b, acc] (or +[scaleA, scaleB] for mxf4)")
         (OpArrayUpdate, ArgArrayUpdate uR) => do
           checkChild rgnMap nd.home RgnUpdateBody uR
           case tys of
             [TLArray 1 _, TInt W64 Signed] => Right ()
             _ => Left (ErrTypeMismatch nd.nodeId "array_update expects (larr, i64)")
-        (OpStrConcat, ArgNone) =>
-          if nd.ty == TStr then Right () else Left (ErrTypeMismatch nd.nodeId "str_concat must return str")
-        (OpStrWrite, ArgNone) =>
+        (OpShuffle, ArgShuffle _) =>
           case tys of
-            (TBuilder :: _) => if nd.ty == TBuilder then Right ()
-                               else Left (ErrTypeMismatch nd.nodeId "str_write must return builder")
-            _ => Left (ErrTypeMismatch nd.nodeId "str_write expects builder")
+            [valT, TInt _ _] =>
+              if nd.ty == valT then Right () else Left (ErrTypeMismatch nd.nodeId "shuffle result type must match value")
+            _ => Left (ErrTypeMismatch nd.nodeId "shuffle expects (val, laneOrMask)")
+        (OpAsyncCopy, ArgAsyncCopy _) =>
+          if length tys >= 3 && nd.ty == THandle then Right ()
+          else Left (ErrTypeMismatch nd.nodeId "async_copy expects >= 3 operands and returns handle")
         (OpDup, ArgNone) =>
           if length tys == 1 then Right () else Left (ErrTypeMismatch nd.nodeId "dup expects 1 arg")
         (OpDrop, ArgDrop dk) =>
@@ -1191,22 +1206,29 @@ verifyFn ph tenv sigs fg = do
             Just sig =>
               if tys == map Builtin.fst sig.params && sig.retTy == fg.retTy then Right ()
               else Left (ErrTypeMismatch nd.nodeId ("tail_call @" ++ nm ++ " signature mismatch"))
-        (OpExtCall, ArgExtSym sid _) =>
-          case lookupExtSymFast sid of
-            Nothing => Right ()
-            Just sym =>
-              let matchTy : Ty -> Ty -> Bool
-                  matchTy a e =
-                    a == e
-                    || (case (a, e) of (TIOArray _, TIOArray TUnit) => True; _ => False)
-                    || ((a == TInt W64 Signed || a == THandle) && (e == TInt W64 Signed || e == THandle))
-                    || ((a == TInt W32 Signed || a == TChar) && (e == TInt W32 Signed || e == TChar))
-                  matchList : List Ty -> List Ty -> Bool
-                  matchList [] [] = True
-                  matchList (x :: xs) (y :: ys) = matchTy x y && matchList xs ys
-                  matchList _ _ = False
-              in if matchList tys (map Builtin.fst sym.params) && matchTy nd.ty sym.ret then Right ()
+        (OpExtCall, ArgExtSym sid nm) =>
+          let matchTy : Ty -> Ty -> Bool
+              matchTy a e =
+                a == e
+                || (case (a, e) of (TIOArray _, TIOArray TUnit) => True; _ => False)
+                || ((a == TInt W64 Signed || a == THandle) && (e == TInt W64 Signed || e == THandle))
+                || ((a == TInt W32 Signed || a == TChar) && (e == TInt W32 Signed || e == TChar))
+              matchList : List Ty -> List Ty -> Bool
+              matchList [] [] = True
+              matchList (x :: xs) (y :: ys) = matchTy x y && matchList xs ys
+              matchList _ _ = False
+          in case resolveBuiltinSym sid nm of
+            Just bs =>
+              let sym    = builtinExtSym bs
+                  expTys = map Builtin.fst (extCallParamSpecs bs (length tys))
+              in if matchList tys expTys && matchTy nd.ty sym.ret then Right ()
                  else Left (ErrTypeMismatch nd.nodeId ("ext_call @" ++ sym.name ++ " signature mismatch"))
+            Nothing =>
+              case lookupExtSymFast sid of
+                Nothing => Right ()
+                Just sym =>
+                  if matchList tys (map Builtin.fst sym.params) && matchTy nd.ty sym.ret then Right ()
+                  else Left (ErrTypeMismatch nd.nodeId ("ext_call @" ++ sym.name ++ " signature mismatch"))
         (OpReturn, ArgNone) =>
           if length tys <= 1 then Right ()
           else Left (ErrTypeMismatch nd.nodeId "return expects 0 or 1 val")
@@ -1553,21 +1575,19 @@ verifyPerceus ph sigs fg =
                     st1 <- consumeOwnMap nodeMap newV st
                     Right (if isManagedTy nd.ty then addOwn uid st1 else st1, memo)
                   _ => Right (st, memo)
-              OpStrConcat => Right (addOwn uid st, memo)
-              OpStrWrite =>
-                case nd.src of
-                  (b :: _) => do
-                    st1 <- consumeOwnMap nodeMap b st
-                    Right (addOwn uid st1, memo)
-                  _ => Right (st, memo)
               OpExtCall =>
                 case nd.arg of
-                  ArgExtSym sid _ =>
-                    case lookupExtSymFast sid of
-                      Just sym => do
-                        st1 <- consumeByModes nodeMap (zip nd.src (map Builtin.snd sym.params)) st
+                  ArgExtSym sid nm =>
+                    case resolveBuiltinSym sid nm of
+                      Just bs => do
+                        st1 <- consumeByModes nodeMap (zip nd.src (map Builtin.snd (extCallParamSpecs bs (length nd.src)))) st
                         Right (if isManagedTy nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
-                      Nothing => Right (st, memo)
+                      Nothing =>
+                        case lookupExtSymFast sid of
+                          Just sym => do
+                            st1 <- consumeByModes nodeMap (zip nd.src (map Builtin.snd sym.params)) st
+                            Right (if isManagedTy nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
+                          Nothing => Right (st, memo)
                   _ => Right (st, memo)
               OpCall =>
                 case nd.arg of

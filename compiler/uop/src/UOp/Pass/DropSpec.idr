@@ -217,7 +217,7 @@ isFieldConsumeOp nd = case nd.op of
   OpWait => True; OpDrop => True; OpReset => True; OpReuse => True; OpCon => True
   OpCall => True; OpTailCall => True; OpExtCall => True; OpApply => True
   OpIsUnique => True; OpLambda => True; OpMemoDelay => True; OpStore => True
-  OpExchange => True; OpSwap => True; OpArrayUpdate => True; OpStrWrite => True
+  OpExchange => True; OpArrayUpdate => True; OpAsyncCopy => True
   OpHole => case nd.arg of ArgHole HoleFill => True; _ => False
   _ => False
 

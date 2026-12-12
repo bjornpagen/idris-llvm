@@ -9,7 +9,7 @@
 ||| - Nested product `((F32, F32), F32)` flattened into 3 unboxed `TArray 1 TF32` columns
 ||| - Executable `UOp.Eval.runFn` differential oracle (bit-identical results + 0 heap cells)
 |||   for `Array (I64, I64)`, nested `((I64, I64), I64)`, `OpArrayView`, and chained pass-through
-||| - Linear `OpAlloc` + `OpRange` + `OpStore` + `OpLoad` + `OpSwap` + `OpDrop` with
+||| - Linear `OpAlloc` + `OpRange` + `OpStore` + `OpLoad` + swap-via-load/store + `OpDrop` with
 |||   `verifyModule PhPostMemory` + `verifyPerceus` (0 leaks) + `UOp.Eval` parity
 ||| - Full escape-safety negative suite (`OpExtCall`, `OpCall`, `OpReturn`, escaping view,
 |||   escaping whole element, impure `OpArrayBuild` body) + selective mixed-function unboxing.
@@ -519,7 +519,7 @@ mkEvalNestedViewI64Mod =
   in MkUIRModule "eval_nested_view" [(1, [[i64Ty, i64Ty]]), (2, [[TSum 1, i64Ty]])] [fg]
 
 ------------------------------------------------------------------------------
--- 7. Fixture F: Linear `OpAlloc` + `OpRange` + `OpStore` + `OpLoad` + `OpSwap` + `OpDrop`
+-- 7. Fixture F: Linear `OpAlloc` + `OpRange` + `OpStore` + `OpLoad` + swap + `OpDrop`
 --    (PhPostMemory + `verifyPerceus` + `UOp.Eval` zero-cell & zero-leak oracle!)
 ------------------------------------------------------------------------------
 
@@ -531,7 +531,8 @@ mkLinearAllocDropMod =
       --   buf = OpAlloc(AllocHeapObject, n) : TLArray 1 (I64, I64)
       --   OpRange[n](\i => OpStore buf i (MkPair (i + 1) (i * 2)))
       --   OpRange[n](\i => let p = OpLoad buf i in OpStore buf i (MkPair (p.0 + 10) (p.1 * 3)))
-      --   OpSwap buf 0 (n - 1)
+      --   let p0 = OpLoad buf 0; pn = OpLoad buf (n - 1)
+      --   OpStore buf 0 (MkPair pn.0 pn.1); OpStore buf (n - 1) (MkPair p0.0 p0.1)
       --   acc = OpReduce(AcAdd, n, 0, \j => let q = OpLoad buf j in q.0 + q.1)
       --   OpDrop(DropFull, buf)
       --   return acc
@@ -543,7 +544,17 @@ mkLinearAllocDropMod =
         , MkUOpNode 4  OpConst  0 i64Ty  0 []           (ArgConst (CBits W64 Signed 0))
         , MkUOpNode 5  OpConst  0 i64Ty  0 []           (ArgConst (CBits W64 Signed 1))
         , MkUOpNode 6  OpAlu    0 i64Ty  0 [0, 5]       (ArgAlu AluSub)
-        , MkUOpNode 7  OpSwap   0 TUnit  0 [1, 4, 6]    ArgNone
+        -- Swap endpoints via Load + Load + Store + Store
+        , MkUOpNode 38 OpLoad   0 pairTy 0 [1, 4]       (ArgLoad LoadBorrow)
+        , MkUOpNode 39 OpField  0 i64Ty  0 [38]         (ArgField 1 0 0)
+        , MkUOpNode 40 OpField  0 i64Ty  0 [38]         (ArgField 1 0 1)
+        , MkUOpNode 41 OpLoad   0 pairTy 0 [1, 6]       (ArgLoad LoadBorrow)
+        , MkUOpNode 42 OpField  0 i64Ty  0 [41]         (ArgField 1 0 0)
+        , MkUOpNode 43 OpField  0 i64Ty  0 [41]         (ArgField 1 0 1)
+        , MkUOpNode 44 OpCon    0 pairTy 0 [42, 43]     (ArgCon 1 0 0)
+        , MkUOpNode 45 OpStore  0 TUnit  0 [1, 4, 44]   (ArgStore StoreRaw)
+        , MkUOpNode 46 OpCon    0 pairTy 0 [39, 40]     (ArgCon 1 0 0)
+        , MkUOpNode 7  OpStore  0 TUnit  0 [1, 6, 46]   (ArgStore StoreRaw)
         , MkUOpNode 8  OpReduce 0 i64Ty  0 [0, 4]       (ArgReduce AcAdd 3)
         , MkUOpNode 9  OpDrop   0 TUnit  0 [1]          (ArgDrop DropFull)
         , MkUOpNode 10 OpReturn 0 TUnit  0 [8]          ArgNone
@@ -578,7 +589,7 @@ mkLinearAllocDropMod =
         , MkUOpNode 36 OpAlu    0 i64Ty  3 [34, 35]     (ArgAlu AluAdd)
         , MkUOpNode 37 OpReturn 0 TUnit  3 [36]         ArgNone
         ]
-        [ MkRegionNode 0 Nothing  RgnFnBody     [0]  [1, 2, 3, 7, 8, 9]  10
+        [ MkRegionNode 0 Nothing  RgnFnBody     [0]  [1, 2, 3, 38, 39, 40, 41, 42, 43, 44, 45, 46, 7, 8, 9] 10
         , MkRegionNode 1 (Just 0) RgnRangeBody  [11] [16, 17]            19
         , MkRegionNode 2 (Just 0) RgnRangeBody  [20] [21, 22, 23, 28, 29] 31
         , MkRegionNode 3 (Just 0) RgnReduceBody [32] [33, 34, 35]        37
@@ -1056,7 +1067,7 @@ runSoAUnboxSuite = do
              countOpWithTy OpArrayBuild (TArray 1 i64Ty) evPostFn,
              countOpWithTy OpArrayView (TArray 1 i64Ty) evPostFn])
 
-  -- 7. Linear OpAlloc + OpRange + OpStore + OpLoad + OpSwap + OpDrop (PhPostMemory + Perceus + Eval!)
+  -- 7. Linear OpAlloc + OpRange + OpStore + OpLoad + swap + OpDrop (PhPostMemory + Perceus + Eval!)
   let linPre = mkLinearAllocDropMod
   _ <- assertOk "linear_soa_drop pre-pass verify" (verifyMod PhPostMemory linPre)
   _ <- assertOk "linear_soa_drop pre-pass Perceus" (verifyModPerceus PhPostMemory linPre)
@@ -1066,14 +1077,14 @@ runSoAUnboxSuite = do
   linPostFn <- findFn "linear_soa_drop" linPost
   (linVPre,  linHPre)  <- evalFn linPre  "linear_soa_drop" [VBits W64 Signed 6]
   (linVPost, linHPost) <- evalFn linPost "linear_soa_drop" [VBits W64 Signed 6]
-  rLin <- assertEq "linear_soa_drop: 0 OpCon, 2 TLArray i64 allocs, 2 OpDrop, 2 OpSwap, Perceus OK, Eval exact & 0 cells/leaks"
-            (MkSoAStats 1 2 4 1 0, [0, 0, 2, 2, 2, 0, 0], (True, linVPre))
+  rLin <- assertEq "linear_soa_drop: 0 OpCon, 2 TLArray i64 allocs, 2 OpDrop, 8 OpStore, Perceus OK, Eval exact & 0 cells/leaks"
+            (MkSoAStats 1 2 8 1 0, [0, 0, 2, 2, 8, 0, 0], (True, linVPre))
             (linSt,
              [countOp OpCon linPostFn,
               countOp OpField linPostFn,
               countOpWithTy OpAlloc (TLArray 1 i64Ty) linPostFn,
               countOp OpDrop linPostFn,
-              countOp OpSwap linPostFn,
+              countOp OpStore linPostFn,
               length linHPost.cells,
               linHPost.liveAllocCount],
              (length linHPre.cells > 0, linVPost))

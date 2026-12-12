@@ -17,6 +17,7 @@ import UOp.ExtSym
 import UOp.LowerProofs
 import UOp.Module
 import UOp.Op
+import UOp.Pass.Layout
 import UOp.Pass.Test
 import UOp.Proofs
 import UOp.Props
@@ -321,6 +322,43 @@ runSmallScopeSearch as bs fs xs = goA as 0
     goA [] cnt = Right cnt
     goA (a :: as') cnt = do c1 <- goB a bs cnt; goA as' c1
 
+runHw45Checks : Either String (List String)
+runHw45Checks = do
+  r72h <- assertEq "closed opcode count == 45" (the Nat 45) (length UOp.Op.allOps)
+  let mxf4BlockTy : Ty = TVec 16 (TPacked4 P4E2M1)
+  r72i <- assertEq "TVec 16 (TPacked4 P4E2M1) layout == 16 bytes" (the Nat 16) (tySizeAlign mxf4BlockTy).byteSize
+  let lop3Res : Either MachineFault Val
+      lop3Res = evalAlu (AluLop3 (the Bits8 0xEA))
+                  [VBits W32 Unsigned 0xF0F0, VBits W32 Unsigned 0xCCCC, VBits W32 Unsigned 0x00FF]
+  r72j <- assertEq "AluLop3 0xEA eval ((a & b) | c)"
+            (the (Either MachineFault Val) (Right (VBits W32 Unsigned 0xC0FF)))
+            lop3Res
+  r72k <- assertEq "OpMma/OpShuffle/OpAsyncCopy RoleStmt & never hash-consed" True
+            (opRole OpMma == RoleStmt && not (opCanHashCons OpMma)
+             && opRole OpShuffle == RoleStmt && not (opCanHashCons OpShuffle)
+             && opRole OpAsyncCopy == RoleStmt && not (opCanHashCons OpAsyncCopy))
+  let hwFn : FnGraph
+      hwFn = MkFnGraph "hw_3in_wire"
+        [(mxf4BlockTy, Borrow), (mxf4BlockTy, Borrow), (TF32, Borrow), (TInt W32 Unsigned, Borrow), (TInt W64 Signed, Borrow)]
+        TF32 0
+        [ MkUOpNode 0 OpParam     0 mxf4BlockTy         0 []              (ArgParamSlot 0 Borrow)
+        , MkUOpNode 1 OpParam     0 mxf4BlockTy         0 []              (ArgParamSlot 1 Borrow)
+        , MkUOpNode 2 OpParam     0 TF32                0 []              (ArgParamSlot 2 Borrow)
+        , MkUOpNode 3 OpParam     0 (TInt W32 Unsigned) 0 []              (ArgParamSlot 3 Borrow)
+        , MkUOpNode 4 OpParam     0 (TInt W64 Signed)   0 []              (ArgParamSlot 4 Borrow)
+        , MkUOpNode 5 OpMma       0 TF32                0 [0, 1, 2, 3, 3] (ArgMma Mma16x8x64 MmaMxf4F32)
+        , MkUOpNode 6 OpShuffle   0 TF32                0 [5, 3]          (ArgShuffle ShflXor)
+        , MkUOpNode 7 OpAsyncCopy 0 THandle             0 [0, 1, 4]       (ArgAsyncCopy CopyTma2D)
+        , MkUOpNode 8 OpBarrier   0 TUnit               0 []              (ArgBarrier ScopeCta)
+        , MkUOpNode 9 OpAlu       0 (TInt W32 Unsigned) 0 [3, 3, 3]       (ArgAlu (AluLop3 0xEA))
+        , MkUOpNode 10 OpReturn   0 TUnit               0 [6]             ArgNone
+        ]
+        [MkRegionNode 0 Nothing RgnFnBody [0, 1, 2, 3, 4] [5, 6, 7, 8] 10]
+  _ <- assertRight "verify hw_3in_wire" (verifyFn PhPostDefunc emptyTypeEnv [] hwFn)
+  hwDec <- assertRight "decode hw_3in_wire" (decodeFn (encodeFn hwFn))
+  r72l <- assertEq "OpMma/OpShuffle/OpAsyncCopy/AluLop3/TVec wire roundtrip" True (hwFn == hwDec)
+  Right [r72h, r72i, r72j, r72k, r72l]
+
 runSuite : Either String (List String)
 runSuite = do
   -- 0. Compile-time proof witnesses & bitvector edge cases (matching Inline.h!)
@@ -432,7 +470,7 @@ runSuite = do
   -- 8. Linear string builder + async WAIT resume/cancel
   (outStr, r33) <- checkDifferential "build_greeting" PhPostMemory fnBuildGreeting [VBits W64 Signed 7] emptyHeap
   r34 <- case outStr of
-           OutReturned (VStr "count=7!") hEnd => assertEq "str_write 0 leaks" 0 hEnd.liveAllocCount
+           OutReturned (VStr "count=7!") hEnd => assertEq "str_put 0 leaks" 0 hEnd.liveAllocCount
            _ => Left "FAIL: build_greeting failed"
 
   let (wCell1, hW1) = allocCell 1 1 [VBits W64 Signed 1, VAtom 1 0] emptyHeap
@@ -555,6 +593,9 @@ runSuite = do
             (dmpSortFields [(0, TInt W64 Signed), (1, TSum 1), (2, TF32), (3, TStr)])
   r72g <- assertEq "Rangeify tile split (tile=32, idx=100) == (3, 4)" (3, 4) (divModTile 31 100)
 
+  -- 15b. Closed 45-op 3-Out/3-In hardware-aligned IR & type layout contracts
+  hwLines <- runHw45Checks
+
   -- 16. Small-scope exhaustive differential + wire + rewrite search (5 * 5 * 2 * 4 = 200 cases!)
   searchCount <- runSmallScopeSearch [0, 1, -1, 42, 9223372036854775807] [0, 1, -1, 7, -9223372036854775808] [False, True] [0, 1, -5, 1000]
   r73 <- assertEq "small-scope search 200/200 diff+wire+rewrite cases" 200 searchCount
@@ -566,7 +607,7 @@ runSuite = do
           r21, r22, r23, r24, r25, r26, r27, r28, r29, r30, r31, r31b, r32, r33, r34, r35, r36, r37, r38, r39, r40,
           r41, r42, r43, r44, r45, r46, r47, r48, r49, r50, r51, r51b, r52, r53, r54, r55, r56, r57, r58, r59, r60,
           r61, r62, r63, r64, r65, r66, r67, r68, r69, r70, r71, r72a, r72b, r72c, r72d, r72e, r72f, r72g, r73]
-         ++ passLines)
+         ++ hwLines ++ passLines)
   where
     checkLebCases : List (Nat, Nat) -> Either String String
     checkLebCases [] = Right "PASS: compact LEB128 exact byte lengths & round-trips (0..2^21)"

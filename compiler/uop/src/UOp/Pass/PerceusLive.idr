@@ -67,8 +67,6 @@ classifyNodeKindST sumTbl nd = do
       OpMemoDelay  => VOOwned
       OpMemoForce  => VOOwned
       OpExchange   => VOOwned
-      OpStrConcat  => VOOwned
-      OpStrWrite   => VOOwned
       OpCall       => VOOwned
       OpExtCall    => VOOwned
       OpApply      => VOOwned
@@ -261,11 +259,10 @@ classifyNodeOperandsST fnParamsMap idx scheduled vis dirty stk consVec borVec nd
       [a, b, c] => addRole True a >> addRole True b >> addRole False c
       [a, b]    => addRole True a >> addRole True b
       _         => addAll True nd.src
-    OpStrWrite  => case nd.src of (b :: rest) => addRole False b >> addAll True rest; [] => pure ()
     OpCall      => case nd.arg of ArgCall _ nm => addByModes (smLookup nm fnParamsMap) 0 nd.src; _ => addAll False nd.src
     OpTailCall  => case nd.arg of ArgCall _ nm => addByModes (smLookup nm fnParamsMap) 0 nd.src; _ => addAll False nd.src
     OpExtCall   => case nd.arg of
-      ArgExtSym sid nm => addByModes (map (\bs => (builtinExtSym bs).params) (resolveBuiltinSym sid nm)) 0 nd.src
+      ArgExtSym sid nm => addByModes (map (\bs => extCallParamSpecs bs (length nd.src)) (resolveBuiltinSym sid nm)) 0 nd.src
       _ => addAll False nd.src
     OpJump      => case nd.arg of
       ArgJump targetR => do

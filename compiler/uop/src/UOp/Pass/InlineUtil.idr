@@ -174,10 +174,10 @@ pureOpsNotBlockOp OpAlloc       Refl impossible
 pureOpsNotBlockOp OpLoad        Refl impossible
 pureOpsNotBlockOp OpStore       Refl impossible
 pureOpsNotBlockOp OpExchange    Refl impossible
-pureOpsNotBlockOp OpSwap        Refl impossible
+pureOpsNotBlockOp OpMma         Refl impossible
 pureOpsNotBlockOp OpArrayUpdate Refl impossible
-pureOpsNotBlockOp OpStrConcat   Refl impossible
-pureOpsNotBlockOp OpStrWrite    Refl impossible
+pureOpsNotBlockOp OpShuffle     Refl impossible
+pureOpsNotBlockOp OpAsyncCopy   Refl impossible
 pureOpsNotBlockOp OpDup         Refl impossible
 pureOpsNotBlockOp OpDrop        Refl impossible
 pureOpsNotBlockOp OpIsUnique    Refl impossible

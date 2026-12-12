@@ -115,15 +115,21 @@ fnKeepOddTRMC = MkTypedFn "keep_odd_trmc" [(TSum 1, Borrow)] (TSum 1) $
                   (ConsV (There (There (There (There Here))))
                     (ConsV (There (There (There (There (There (There (There (There Here)))))))) NilV)) ) ) )
 
--- 4. Linear array zero-RC SWAP
+-- 4. Linear array swap via Load + Load + Store + Store
 
 public export
 fnSwapLArray : TypedFn UOp.Examples.exampleTypeEnv [] PhPostMemory
 fnSwapLArray = MkTypedFn "swap_larray"
   [(TLArray 1 (TInt W64 Signed), Owned), (TInt W64 Signed, Borrow), (TInt W64 Signed, Borrow)]
   (TLArray 1 (TInt W64 Signed)) $
-  SSwap Here (There Here) (There (There Here)) $
-  TReturn Here
+  -- ctx = [arr(0), i(1), j(2)]
+  SLoad LoadBorrow (TInt W64 Signed) (BufLArray Here (There Here)) $
+  -- ctx = [vi(0), arr(1), i(2), j(3)]
+  SLoad LoadBorrow (TInt W64 Signed) (BufLArray (There Here) (There (There (There Here)))) $
+  -- ctx = [vj(0), vi(1), arr(2), i(3), j(4)]
+  SStore StoreRaw (BufLArray (There (There Here)) (There (There (There Here)))) Here $
+  SStore StoreRaw (BufLArray (There (There Here)) (There (There (There (There Here))))) (There Here) $
+  TReturn (There (There Here))
 
 -- 5. Pull-array `ARRAY_BUILD` (Vect rank) + strided `ARRAY_VIEW` + `ARRAY_INDEX`
 
@@ -161,7 +167,7 @@ fnMemoConsume = MkTypedFn "memo_consume" [(TInt W64 Signed, Borrow)] (TInt W64 S
   SMemoForce MemoConsume (TInt W64 Signed) Here $
   TReturn Here
 
--- 7. Linear 4-word string builder
+-- 7. Linear 4-word string builder via typed `SExtCall symStrPut*`
 
 public export
 fnBuildGreeting : TypedFn UOp.Examples.exampleTypeEnv [] PhPostMemory
@@ -169,8 +175,12 @@ fnBuildGreeting = MkTypedFn "build_greeting" [(TInt W64 Signed, Borrow)] TStr $
   SPure (EConst CEmptyBuilder) $
   SPure (EConst (CStr "count=")) $
   SPure (EConst (CStr "!")) $
-  SStrWrite (There (There Here)) [TStr, TInt W64 Signed, TStr]
-    (ConsV (There Here) (ConsV (There (There (There Here))) (ConsV Here NilV))) $
+  -- ctx = ["!"(0), "count="(1), bld0(2), n(3)]
+  SExtCall symStrPutS (ConsV (There (There Here)) (ConsV (There Here) NilV)) $
+  -- ctx = [bld1(0), "!"(1), "count="(2), bld0(3), n(4)]
+  SExtCall symStrPutI (ConsV Here (ConsV (There (There (There (There Here)))) NilV)) $
+  -- ctx = [bld2(0), bld1(1), "!"(2), "count="(3), bld0(4), n(5)]
+  SExtCall symStrPutS (ConsV Here (ConsV (There (There Here)) NilV)) $
   SExtCall symStrFreeze (ConsV Here NilV) $
   TReturn Here
 
@@ -251,7 +261,7 @@ public export
 fnExchangeSlot : TypedFn UOp.Examples.exampleTypeEnv [] PhPostMemory
 fnExchangeSlot = MkTypedFn "exchange_slot"
   [(TLArray 1 (TSum 1), Owned), (TInt W64 Signed, Borrow), (TSum 1, Owned)] (TLArray 1 (TSum 1)) $
-  SExchange (TSum 1) Here (There Here) (There (There Here)) $
+  SExchange ScopeDevice CacheDefault (TSum 1) Here (There Here) (There (There Here)) $
   SDrop DropFull Here $
   TReturn (There Here)
 

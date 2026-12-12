@@ -200,7 +200,13 @@ mutual
     (u1, sc1) <- resolvePureST fuel sc dbm u st; (us1, sc2) <- resolvePureListST fuel sc1 dbm us st
     pure (u1 :: us1, sc2)
 
--- OpStrConcat flattening, constructor eta, and switch folding helpers
+-- `SymStrConcat` flattening, constructor eta, and switch folding helpers
+
+isStrConcatNode : UOpNode -> Bool
+isStrConcatNode nd =
+  nd.op == OpExtCall && case nd.arg of
+    ArgExtSym sid nm => resolveBuiltinSym sid nm == Just SymStrConcat
+    _                => False
 
 flattenAndMergeStrsST : RwST s -> RegionId -> List UOpId -> ST s (List UOpId)
 flattenAndMergeStrsST st home us = do
@@ -209,8 +215,11 @@ flattenAndMergeStrsST st home us = do
     mnd <- lookupNatMap st.nodes u
     case mnd of
       Just (MkUOpNode _ OpConst _ _ _ _ (ArgConst (CStr ""))) => pure ()
-      Just (MkUOpNode _ OpStrConcat _ _ _ ss _) => forEachST ss (\x => do _ <- pushSTVec flat x; pure ())
-      _ => do _ <- pushSTVec flat u; pure ())
+      Just nd =>
+        ifST (isStrConcatNode nd)
+          (forEachST nd.src (\x => do _ <- pushSTVec flat x; pure ()))
+          (do _ <- pushSTVec flat u; pure ())
+      Nothing => do _ <- pushSTVec flat u; pure ())
   fList <- toListSTVec flat; out <- newSTVec (length fList)
   accRef <- newSTRef (the (Maybe (UOpId, String)) Nothing)
   forEachST fList (\u => do
@@ -315,21 +324,21 @@ mutual
             ifST red (do setAliasSt st sid v; modifySTRef st.guardsRef S; pure (Nothing, sc1))
                      (do recordGuardFactsST nd1 dbm; pure (Just sid, sc1))
           _ => pure (Just sid, sc1)
-      OpStrConcat => do
-        flat1 <- flattenAndMergeStrsST st curR nd1.src
-        case flat1 of
-          []       => do cid <- allocConstSt st curR TStr (CStr ""); setAliasSt st sid cid; modifySTRef st.foldedRef S; pure (Nothing, sc1)
-          [single] => do setAliasSt st sid single; modifySTRef st.foldedRef S; pure (Nothing, sc1)
-          _ => ifST (flat1 == nd1.src) (pure (Just sid, sc1))
-                 (do insertNatMap st.nodes sid ({ src := flat1 } nd1); modifySTRef st.foldedRef S; pure (Just sid, sc1))
-      OpExtCall => do
-        mcv <- tryFoldExtCallST st nd1
-        case mcv of
-          Just cv => do _ <- foldToConstST st dbm curR sid nd1.ty cv; pure (Nothing, sc1)
-          Nothing =>
-            ifST (isPureExtNode nd1 && nd1.flags == 0)
-              (do (kept, _, sc2) <- cseOrKeepST curR nd1 False sc1 dbm st; pure (if kept then Just sid else Nothing, sc2))
-              (pure (Just sid, if nodeIsMemoryBarrier nd1 then barrierHeapReads sc1 else sc1))
+      OpExtCall =>
+        ifST (isStrConcatNode nd1) (do
+          flat1 <- flattenAndMergeStrsST st curR nd1.src
+          case flat1 of
+            []       => do cid <- allocConstSt st curR TStr (CStr ""); setAliasSt st sid cid; modifySTRef st.foldedRef S; pure (Nothing, sc1)
+            [single] => do setAliasSt st sid single; modifySTRef st.foldedRef S; pure (Nothing, sc1)
+            _ => ifST (flat1 == nd1.src) (pure (Just sid, sc1))
+                   (do insertNatMap st.nodes sid ({ src := flat1 } nd1); modifySTRef st.foldedRef S; pure (Just sid, sc1))) (do
+          mcv <- tryFoldExtCallST st nd1
+          case mcv of
+            Just cv => do _ <- foldToConstST st dbm curR sid nd1.ty cv; pure (Nothing, sc1)
+            Nothing =>
+              ifST (isPureExtNode nd1 && nd1.flags == 0)
+                (do (kept, _, sc2) <- cseOrKeepST curR nd1 False sc1 dbm st; pure (if kept then Just sid else Nothing, sc2))
+                (pure (Just sid, if nodeIsMemoryBarrier nd1 then barrierHeapReads sc1 else sc1)))
       OpCon => do
         mEta <- checkConEtaST st nd1
         case mEta of

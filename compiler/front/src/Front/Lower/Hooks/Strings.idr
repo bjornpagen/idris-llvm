@@ -57,7 +57,7 @@ ensureListToStrFn listSid elemTy =
       let curL = fromMaybe 0 (getAt 0 pIds); curB = fromMaybe 0 (getAt 1 pIds); (tagU, b1) = emitTag curL b0
           (nilA, b2)  = switchArm b1 (\ba => let (fr, ba1) = emitCoreExt symStrFreeze [curB] ba in (OpReturn, [fr], ArgNone, ba1))
           (consA, b3) = switchArm b2 (\bb => let (hd, bb1) = emitField listSid 1 0 elemTy curL bb; (tl, bb2) = emitField listSid 1 1 (TSum listSid) curL bb1
-                                                 (cb', bb3) = emitStrWrite curB [hd] bb2 in (OpTailCall, [tl, cb'], ArgCall fnIdx mangled, bb3))
+                                                 (cb', bb3) = emitStrPutPart curB (hd, elemTy) bb2 in (OpTailCall, [tl, cb'], ArgCall fnIdx mangled, bb3))
           (defA, b4)  = switchArm b3 (\bc => (OpCrash, [], ArgCrash CrashNoClauseMatched (MkLoc "<prim>" 0 0), bc))
       in finishRoot OpSwitch [tagU] (ArgSwitch [(0, nilA), (1, consA)] defA) b4
 

@@ -84,6 +84,7 @@ mutual
   tyHasClosure (TIOArray a)  = tyHasClosure a
   tyHasClosure (TMemo a)     = tyHasClosure a
   tyHasClosure (THolePtr a)  = tyHasClosure a
+  tyHasClosure (TVec _ a)    = tyHasClosure a
   tyHasClosure _             = False
 
   public export
@@ -102,6 +103,7 @@ mutual
   allClosuresMapped m (TIOArray a)   = allClosuresMapped m a
   allClosuresMapped m (TMemo a)      = allClosuresMapped m a
   allClosuresMapped m (THolePtr a)   = allClosuresMapped m a
+  allClosuresMapped m (TVec _ a)     = allClosuresMapped m a
   allClosuresMapped _ _              = True
 
   public export
@@ -123,6 +125,7 @@ mutual
   rewriteClosureTy m (TIOArray a)   = TIOArray (rewriteClosureTy m a)
   rewriteClosureTy m (TMemo a)      = TMemo (rewriteClosureTy m a)
   rewriteClosureTy m (THolePtr a)   = THolePtr (rewriteClosureTy m a)
+  rewriteClosureTy m (TVec n a)     = TVec n (rewriteClosureTy m a)
   rewriteClosureTy _ t              = t
 
   public export
@@ -168,6 +171,10 @@ mutual
   rewriteEliminatesClosures _ TF32          _  = Refl
   rewriteEliminatesClosures _ TF16          _  = Refl
   rewriteEliminatesClosures _ TBF16         _  = Refl
+  rewriteEliminatesClosures _ TF8E4M3       _  = Refl
+  rewriteEliminatesClosures _ TF8E5M2       _  = Refl
+  rewriteEliminatesClosures _ (TPacked4 _)  _  = Refl
+  rewriteEliminatesClosures m (TVec _ a)    ok = rewriteEliminatesClosures m a ok
 
   public export
   rewriteEliminatesClosuresList : (m : List (Nat, Nat)) -> (ts : List Ty) ->

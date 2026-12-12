@@ -24,8 +24,11 @@ isSoAScalarTy TBool      = True
 isSoAScalarTy (TInt _ _) = True
 isSoAScalarTy TF64       = True
 isSoAScalarTy TF32       = True
-isSoAScalarTy TF16       = True
-isSoAScalarTy TBF16      = True
+isSoAScalarTy TF16         = True
+isSoAScalarTy TBF16        = True
+isSoAScalarTy TF8E4M3      = True
+isSoAScalarTy TF8E5M2      = True
+isSoAScalarTy (TPacked4 _) = True
 isSoAScalarTy _          = False
 
 ||| Descriptor for one flattened leaf scalar column carrying an erased scalar witness.
@@ -139,6 +142,8 @@ soaScalarIsUnboxed : (t : Ty) -> isSoAScalarTy t = True -> isUnboxedScalar t = T
 soaScalarIsUnboxed TBool _ = Refl; soaScalarIsUnboxed (TInt _ _) _ = Refl
 soaScalarIsUnboxed TF64 _ = Refl; soaScalarIsUnboxed TF32 _ = Refl
 soaScalarIsUnboxed TF16 _ = Refl; soaScalarIsUnboxed TBF16 _ = Refl
+soaScalarIsUnboxed TF8E4M3 _ = Refl; soaScalarIsUnboxed TF8E5M2 _ = Refl; soaScalarIsUnboxed (TPacked4 _) _ = Refl
+soaScalarIsUnboxed (TVec _ _) h = absurd h
 soaScalarIsUnboxed TUnit h = absurd h; soaScalarIsUnboxed TChar h = absurd h
 soaScalarIsUnboxed TBig h = absurd h; soaScalarIsUnboxed TStr h = absurd h
 soaScalarIsUnboxed TBuilder h = absurd h; soaScalarIsUnboxed THandle h = absurd h
@@ -155,6 +160,8 @@ soaScalarIsNotManaged : (t : Ty) -> isSoAScalarTy t = True -> isManagedTy t = Fa
 soaScalarIsNotManaged TBool _ = Refl; soaScalarIsNotManaged (TInt _ _) _ = Refl
 soaScalarIsNotManaged TF64 _ = Refl; soaScalarIsNotManaged TF32 _ = Refl
 soaScalarIsNotManaged TF16 _ = Refl; soaScalarIsNotManaged TBF16 _ = Refl
+soaScalarIsNotManaged TF8E4M3 _ = Refl; soaScalarIsNotManaged TF8E5M2 _ = Refl; soaScalarIsNotManaged (TPacked4 _) _ = Refl
+soaScalarIsNotManaged (TVec _ _) h = absurd h
 soaScalarIsNotManaged TUnit h = absurd h; soaScalarIsNotManaged TChar h = absurd h
 soaScalarIsNotManaged TBig h = absurd h; soaScalarIsNotManaged TStr h = absurd h
 soaScalarIsNotManaged TBuilder h = absurd h; soaScalarIsNotManaged THandle h = absurd h
@@ -171,6 +178,8 @@ soaScalarIsGpuScalar : (t : Ty) -> isSoAScalarTy t = True -> isGpuScalarTy t = T
 soaScalarIsGpuScalar TBool _ = Refl; soaScalarIsGpuScalar (TInt _ _) _ = Refl
 soaScalarIsGpuScalar TF64 _ = Refl; soaScalarIsGpuScalar TF32 _ = Refl
 soaScalarIsGpuScalar TF16 _ = Refl; soaScalarIsGpuScalar TBF16 _ = Refl
+soaScalarIsGpuScalar TF8E4M3 _ = Refl; soaScalarIsGpuScalar TF8E5M2 _ = Refl; soaScalarIsGpuScalar (TPacked4 _) _ = Refl
+soaScalarIsGpuScalar (TVec _ _) h = absurd h
 soaScalarIsGpuScalar TUnit h = absurd h; soaScalarIsGpuScalar TChar h = absurd h
 soaScalarIsGpuScalar TBig h = absurd h; soaScalarIsGpuScalar TStr h = absurd h
 soaScalarIsGpuScalar TBuilder h = absurd h; soaScalarIsGpuScalar THandle h = absurd h

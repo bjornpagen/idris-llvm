@@ -189,10 +189,10 @@ cafBodyOk fg =
               (nd.flags .&. nfGpuKernelBit) /= 0 ||
               (isBlockOp nd.op && nd.op /= OpMemoDelay && nd.op /= OpLoop) ||
               nd.op == OpLoad || nd.op == OpStore || nd.op == OpExchange ||
-              nd.op == OpSwap || nd.op == OpBarrier) fg.nodes
+              nd.op == OpBarrier || nd.op == OpMma || nd.op == OpShuffle || nd.op == OpAsyncCopy) fg.nodes
       work = any (\nd =>
               nd.op == OpCall || nd.op == OpTailCall || nd.op == OpLoop ||
-              nd.op == OpStrConcat || nd.op == OpExtCall) fg.nodes
+              nd.op == OpExtCall) fg.nodes
   in not bad && work
 
 fnHasLocalImpure : TypeEnv -> FnGraph -> Bool

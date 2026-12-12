@@ -43,7 +43,7 @@ data Op
   | OpApply
   | OpMemoDelay
   | OpMemoForce
-  -- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Text (14)
+  -- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Hardware Primitives (14)
   | OpArrayBuild
   | OpArrayIndex
   | OpArrayView
@@ -54,10 +54,10 @@ data Op
   | OpLoad
   | OpStore
   | OpExchange
-  | OpSwap
+  | OpMma
   | OpArrayUpdate
-  | OpStrConcat
-  | OpStrWrite
+  | OpShuffle
+  | OpAsyncCopy
   -- Group 5: Perceus RC, FBIP Reuse, TRMC Holes & LIFO Frames (7)
   | OpDup
   | OpDrop
@@ -104,10 +104,10 @@ opCode OpAlloc       = 29
 opCode OpLoad        = 30
 opCode OpStore       = 31
 opCode OpExchange    = 32
-opCode OpSwap        = 33
+opCode OpMma         = 33
 opCode OpArrayUpdate = 34
-opCode OpStrConcat   = 35
-opCode OpStrWrite    = 36
+opCode OpShuffle     = 35
+opCode OpAsyncCopy   = 36
 opCode OpDup         = 37
 opCode OpDrop        = 38
 opCode OpIsUnique    = 39
@@ -152,10 +152,10 @@ opFromCode 29 = Just OpAlloc
 opFromCode 30 = Just OpLoad
 opFromCode 31 = Just OpStore
 opFromCode 32 = Just OpExchange
-opFromCode 33 = Just OpSwap
+opFromCode 33 = Just OpMma
 opFromCode 34 = Just OpArrayUpdate
-opFromCode 35 = Just OpStrConcat
-opFromCode 36 = Just OpStrWrite
+opFromCode 35 = Just OpShuffle
+opFromCode 36 = Just OpAsyncCopy
 opFromCode 37 = Just OpDup
 opFromCode 38 = Just OpDrop
 opFromCode 39 = Just OpIsUnique
@@ -205,10 +205,10 @@ opName OpAlloc       = "alloc"
 opName OpLoad        = "load"
 opName OpStore       = "store"
 opName OpExchange    = "exchange"
-opName OpSwap        = "swap"
+opName OpMma         = "mma"
 opName OpArrayUpdate = "array_update"
-opName OpStrConcat   = "str_concat"
-opName OpStrWrite    = "str_write"
+opName OpShuffle     = "shuffle"
+opName OpAsyncCopy   = "async_copy"
 opName OpDup         = "dup"
 opName OpDrop        = "drop"
 opName OpIsUnique    = "is_unique"
@@ -257,10 +257,10 @@ parseOpName "alloc"        = Just OpAlloc
 parseOpName "load"         = Just OpLoad
 parseOpName "store"        = Just OpStore
 parseOpName "exchange"     = Just OpExchange
-parseOpName "swap"         = Just OpSwap
+parseOpName "mma"          = Just OpMma
 parseOpName "array_update" = Just OpArrayUpdate
-parseOpName "str_concat"   = Just OpStrConcat
-parseOpName "str_write"    = Just OpStrWrite
+parseOpName "shuffle"      = Just OpShuffle
+parseOpName "async_copy"   = Just OpAsyncCopy
 parseOpName "dup"          = Just OpDup
 parseOpName "drop"         = Just OpDrop
 parseOpName "is_unique"    = Just OpIsUnique
@@ -279,8 +279,8 @@ allOps =
   , OpGuard, OpCrash, OpUnreachable, OpWait
   , OpCon, OpField, OpTag, OpLambda, OpApply, OpMemoDelay, OpMemoForce
   , OpArrayBuild, OpArrayIndex, OpArrayView, OpRange, OpReduce, OpBarrier
-  , OpAlloc, OpLoad, OpStore, OpExchange, OpSwap, OpArrayUpdate
-  , OpStrConcat, OpStrWrite
+  , OpAlloc, OpLoad, OpStore, OpExchange, OpMma, OpArrayUpdate
+  , OpShuffle, OpAsyncCopy
   , OpDup, OpDrop, OpIsUnique, OpReset, OpReuse, OpHole, OpFrameOp
   , OpExtCall
   ]
@@ -289,190 +289,249 @@ allOps =
 
 public export
 data AluOp
-  -- Unary (20)
+  -- Unary (24): integer, boolean, IEEE/SFU float, bit manipulation, vector splat
   = AluNeg | AluBitNot | AluNot | AluFNeg
   | AluSqrt | AluSin | AluCos | AluTan | AluASin | AluACos | AluATan
   | AluExp | AluLog | AluFloor | AluCeil | AluRecip
-  | AluToCharS | AluToCharU | AluMinusLeadsS | AluMinusLeadsF
-  -- Binary (31)
+  | AluPopcnt | AluClz | AluCtz | AluBswap
+  | AluExp2 | AluLog2 | AluRsqrt | AluSplat
+  -- Binary (37): integer, float, bitwise, shift, rotate, mul-hi, comparisons, min/max, vector/LUT
   | AluAdd | AluSub | AluMul | AluUDiv | AluURem | AluEuclidDiv | AluEuclidMod
   | AluFAdd | AluFSub | AluFMul | AluFDiv | AluFPow
   | AluAnd | AluOr | AluXor | AluShlS | AluShlU | AluShrS | AluShrU
   | AluEq | AluNe | AluSLt | AluSLe | AluULt | AluULe
   | AluFEq | AluFNe | AluFLt | AluFLe
   | AluMin | AluMax
-  -- Ternary (1): fused multiply-add a * b + c (Apple M6 fmadd, Zen 3 vfmadd, Metal fma, PTX fma.rn)
+  | AluRotl | AluMulHi | AluLut4 | AluExtract | AluZipLo | AluZipHi
+  -- Ternary (4): fused multiply-add, 3-input bitwise LUT, byte permute, vector lane insert
   | AluFma
+  | AluLop3 Bits8
+  | AluPrmt
+  | AluInsert
 
 public export
 aluOpCode : AluOp -> Bits8
-aluOpCode AluNeg = 0
-aluOpCode AluBitNot = 1
-aluOpCode AluNot = 2
-aluOpCode AluFNeg = 3
-aluOpCode AluSqrt = 4
-aluOpCode AluSin = 5
-aluOpCode AluCos = 6
-aluOpCode AluTan = 7
-aluOpCode AluASin = 8
-aluOpCode AluACos = 9
-aluOpCode AluATan = 10
-aluOpCode AluExp = 11
-aluOpCode AluLog = 12
-aluOpCode AluFloor = 13
-aluOpCode AluCeil = 14
-aluOpCode AluRecip = 15
-aluOpCode AluToCharS = 16
-aluOpCode AluToCharU = 17
-aluOpCode AluMinusLeadsS = 18
-aluOpCode AluMinusLeadsF = 19
-aluOpCode AluAdd = 20
-aluOpCode AluSub = 21
-aluOpCode AluMul = 22
-aluOpCode AluUDiv = 23
-aluOpCode AluURem = 24
-aluOpCode AluEuclidDiv = 25
-aluOpCode AluEuclidMod = 26
-aluOpCode AluFAdd = 27
-aluOpCode AluFSub = 28
-aluOpCode AluFMul = 29
-aluOpCode AluFDiv = 30
-aluOpCode AluFPow = 31
-aluOpCode AluAnd = 32
-aluOpCode AluOr = 33
-aluOpCode AluXor = 34
-aluOpCode AluShlS = 35
-aluOpCode AluShlU = 36
-aluOpCode AluShrS = 37
-aluOpCode AluShrU = 38
-aluOpCode AluEq = 39
-aluOpCode AluNe = 40
-aluOpCode AluSLt = 41
-aluOpCode AluSLe = 42
-aluOpCode AluULt = 43
-aluOpCode AluULe = 44
-aluOpCode AluFEq = 45
-aluOpCode AluFNe = 46
-aluOpCode AluFLt = 47
-aluOpCode AluFLe = 48
-aluOpCode AluMin = 49
-aluOpCode AluMax = 50
-aluOpCode AluFma = 51
+aluOpCode AluNeg       = 0
+aluOpCode AluBitNot    = 1
+aluOpCode AluNot       = 2
+aluOpCode AluFNeg      = 3
+aluOpCode AluSqrt      = 4
+aluOpCode AluSin       = 5
+aluOpCode AluCos       = 6
+aluOpCode AluTan       = 7
+aluOpCode AluASin      = 8
+aluOpCode AluACos      = 9
+aluOpCode AluATan      = 10
+aluOpCode AluExp       = 11
+aluOpCode AluLog       = 12
+aluOpCode AluFloor     = 13
+aluOpCode AluCeil      = 14
+aluOpCode AluRecip     = 15
+aluOpCode AluPopcnt    = 16
+aluOpCode AluClz       = 17
+aluOpCode AluCtz       = 18
+aluOpCode AluBswap     = 19
+aluOpCode AluExp2      = 20
+aluOpCode AluLog2      = 21
+aluOpCode AluRsqrt     = 22
+aluOpCode AluSplat     = 23
+aluOpCode AluAdd       = 24
+aluOpCode AluSub       = 25
+aluOpCode AluMul       = 26
+aluOpCode AluUDiv      = 27
+aluOpCode AluURem      = 28
+aluOpCode AluEuclidDiv = 29
+aluOpCode AluEuclidMod = 30
+aluOpCode AluFAdd      = 31
+aluOpCode AluFSub      = 32
+aluOpCode AluFMul      = 33
+aluOpCode AluFDiv      = 34
+aluOpCode AluFPow      = 35
+aluOpCode AluAnd       = 36
+aluOpCode AluOr        = 37
+aluOpCode AluXor       = 38
+aluOpCode AluShlS      = 39
+aluOpCode AluShlU      = 40
+aluOpCode AluShrS      = 41
+aluOpCode AluShrU      = 42
+aluOpCode AluEq        = 43
+aluOpCode AluNe        = 44
+aluOpCode AluSLt       = 45
+aluOpCode AluSLe       = 46
+aluOpCode AluULt       = 47
+aluOpCode AluULe       = 48
+aluOpCode AluFEq       = 49
+aluOpCode AluFNe       = 50
+aluOpCode AluFLt       = 51
+aluOpCode AluFLe       = 52
+aluOpCode AluMin       = 53
+aluOpCode AluMax       = 54
+aluOpCode AluRotl      = 55
+aluOpCode AluMulHi     = 56
+aluOpCode AluLut4      = 57
+aluOpCode AluExtract   = 58
+aluOpCode AluZipLo     = 59
+aluOpCode AluZipHi     = 60
+aluOpCode AluFma       = 61
+aluOpCode (AluLop3 _)  = 62
+aluOpCode AluPrmt      = 63
+aluOpCode AluInsert    = 64
 
 public export
 aluOpFromCode : Bits8 -> Maybe AluOp
-aluOpFromCode 0 = Just AluNeg
-aluOpFromCode 1 = Just AluBitNot
-aluOpFromCode 2 = Just AluNot
-aluOpFromCode 3 = Just AluFNeg
-aluOpFromCode 4 = Just AluSqrt
-aluOpFromCode 5 = Just AluSin
-aluOpFromCode 6 = Just AluCos
-aluOpFromCode 7 = Just AluTan
-aluOpFromCode 8 = Just AluASin
-aluOpFromCode 9 = Just AluACos
+aluOpFromCode 0  = Just AluNeg
+aluOpFromCode 1  = Just AluBitNot
+aluOpFromCode 2  = Just AluNot
+aluOpFromCode 3  = Just AluFNeg
+aluOpFromCode 4  = Just AluSqrt
+aluOpFromCode 5  = Just AluSin
+aluOpFromCode 6  = Just AluCos
+aluOpFromCode 7  = Just AluTan
+aluOpFromCode 8  = Just AluASin
+aluOpFromCode 9  = Just AluACos
 aluOpFromCode 10 = Just AluATan
 aluOpFromCode 11 = Just AluExp
 aluOpFromCode 12 = Just AluLog
 aluOpFromCode 13 = Just AluFloor
 aluOpFromCode 14 = Just AluCeil
 aluOpFromCode 15 = Just AluRecip
-aluOpFromCode 16 = Just AluToCharS
-aluOpFromCode 17 = Just AluToCharU
-aluOpFromCode 18 = Just AluMinusLeadsS
-aluOpFromCode 19 = Just AluMinusLeadsF
-aluOpFromCode 20 = Just AluAdd
-aluOpFromCode 21 = Just AluSub
-aluOpFromCode 22 = Just AluMul
-aluOpFromCode 23 = Just AluUDiv
-aluOpFromCode 24 = Just AluURem
-aluOpFromCode 25 = Just AluEuclidDiv
-aluOpFromCode 26 = Just AluEuclidMod
-aluOpFromCode 27 = Just AluFAdd
-aluOpFromCode 28 = Just AluFSub
-aluOpFromCode 29 = Just AluFMul
-aluOpFromCode 30 = Just AluFDiv
-aluOpFromCode 31 = Just AluFPow
-aluOpFromCode 32 = Just AluAnd
-aluOpFromCode 33 = Just AluOr
-aluOpFromCode 34 = Just AluXor
-aluOpFromCode 35 = Just AluShlS
-aluOpFromCode 36 = Just AluShlU
-aluOpFromCode 37 = Just AluShrS
-aluOpFromCode 38 = Just AluShrU
-aluOpFromCode 39 = Just AluEq
-aluOpFromCode 40 = Just AluNe
-aluOpFromCode 41 = Just AluSLt
-aluOpFromCode 42 = Just AluSLe
-aluOpFromCode 43 = Just AluULt
-aluOpFromCode 44 = Just AluULe
-aluOpFromCode 45 = Just AluFEq
-aluOpFromCode 46 = Just AluFNe
-aluOpFromCode 47 = Just AluFLt
-aluOpFromCode 48 = Just AluFLe
-aluOpFromCode 49 = Just AluMin
-aluOpFromCode 50 = Just AluMax
-aluOpFromCode 51 = Just AluFma
-aluOpFromCode _ = Nothing
+aluOpFromCode 16 = Just AluPopcnt
+aluOpFromCode 17 = Just AluClz
+aluOpFromCode 18 = Just AluCtz
+aluOpFromCode 19 = Just AluBswap
+aluOpFromCode 20 = Just AluExp2
+aluOpFromCode 21 = Just AluLog2
+aluOpFromCode 22 = Just AluRsqrt
+aluOpFromCode 23 = Just AluSplat
+aluOpFromCode 24 = Just AluAdd
+aluOpFromCode 25 = Just AluSub
+aluOpFromCode 26 = Just AluMul
+aluOpFromCode 27 = Just AluUDiv
+aluOpFromCode 28 = Just AluURem
+aluOpFromCode 29 = Just AluEuclidDiv
+aluOpFromCode 30 = Just AluEuclidMod
+aluOpFromCode 31 = Just AluFAdd
+aluOpFromCode 32 = Just AluFSub
+aluOpFromCode 33 = Just AluFMul
+aluOpFromCode 34 = Just AluFDiv
+aluOpFromCode 35 = Just AluFPow
+aluOpFromCode 36 = Just AluAnd
+aluOpFromCode 37 = Just AluOr
+aluOpFromCode 38 = Just AluXor
+aluOpFromCode 39 = Just AluShlS
+aluOpFromCode 40 = Just AluShlU
+aluOpFromCode 41 = Just AluShrS
+aluOpFromCode 42 = Just AluShrU
+aluOpFromCode 43 = Just AluEq
+aluOpFromCode 44 = Just AluNe
+aluOpFromCode 45 = Just AluSLt
+aluOpFromCode 46 = Just AluSLe
+aluOpFromCode 47 = Just AluULt
+aluOpFromCode 48 = Just AluULe
+aluOpFromCode 49 = Just AluFEq
+aluOpFromCode 50 = Just AluFNe
+aluOpFromCode 51 = Just AluFLt
+aluOpFromCode 52 = Just AluFLe
+aluOpFromCode 53 = Just AluMin
+aluOpFromCode 54 = Just AluMax
+aluOpFromCode 55 = Just AluRotl
+aluOpFromCode 56 = Just AluMulHi
+aluOpFromCode 57 = Just AluLut4
+aluOpFromCode 58 = Just AluExtract
+aluOpFromCode 59 = Just AluZipLo
+aluOpFromCode 60 = Just AluZipHi
+aluOpFromCode 61 = Just AluFma
+aluOpFromCode 63 = Just AluPrmt
+aluOpFromCode 64 = Just AluInsert
+aluOpFromCode _  = Nothing
+
+public export
+encodeAluOp : AluOp -> List Bits8
+encodeAluOp (AluLop3 imm) = [62, imm]
+encodeAluOp a             = [aluOpCode a]
+
+public export
+decodeAluOp : List Bits8 -> Either String (AluOp, List Bits8)
+decodeAluOp (62 :: imm :: rest) = Right (AluLop3 imm, rest)
+decodeAluOp (62 :: [])          = Left "wire: truncated lop3 immediate"
+decodeAluOp (b :: rest)         =
+  case aluOpFromCode b of
+    Just a  => Right (a, rest)
+    Nothing => Left ("wire: invalid alu code " ++ show b)
+decodeAluOp []                  = Left "wire: unexpected EOF reading alu"
 
 public export
 Eq AluOp where
-  a == b = aluOpCode a == aluOpCode b
+  AluLop3 a == AluLop3 b = a == b
+  a         == b         = aluOpCode a == aluOpCode b
 
 public export
 aluOpName : AluOp -> String
-aluOpName AluNeg = "neg"
-aluOpName AluBitNot = "bitnot"
-aluOpName AluNot = "not"
-aluOpName AluFNeg = "fneg"
-aluOpName AluSqrt = "sqrt"
-aluOpName AluSin = "sin"
-aluOpName AluCos = "cos"
-aluOpName AluTan = "tan"
-aluOpName AluASin = "asin"
-aluOpName AluACos = "acos"
-aluOpName AluATan = "atan"
-aluOpName AluExp = "exp"
-aluOpName AluLog = "log"
-aluOpName AluFloor = "floor"
-aluOpName AluCeil = "ceil"
-aluOpName AluRecip = "recip"
-aluOpName AluToCharS = "to_char_s"
-aluOpName AluToCharU = "to_char_u"
-aluOpName AluMinusLeadsS = "minus_leads_s"
-aluOpName AluMinusLeadsF = "minus_leads_f"
-aluOpName AluAdd = "add"
-aluOpName AluSub = "sub"
-aluOpName AluMul = "mul"
-aluOpName AluUDiv = "udiv"
-aluOpName AluURem = "urem"
-aluOpName AluEuclidDiv = "ediv"
-aluOpName AluEuclidMod = "emod"
-aluOpName AluFAdd = "fadd"
-aluOpName AluFSub = "fsub"
-aluOpName AluFMul = "fmul"
-aluOpName AluFDiv = "fdiv"
-aluOpName AluFPow = "fpow"
-aluOpName AluAnd = "and"
-aluOpName AluOr = "or"
-aluOpName AluXor = "xor"
-aluOpName AluShlS = "shl_s"
-aluOpName AluShlU = "shl_u"
-aluOpName AluShrS = "shr_s"
-aluOpName AluShrU = "shr_u"
-aluOpName AluEq = "eq"
-aluOpName AluNe = "ne"
-aluOpName AluSLt = "slt"
-aluOpName AluSLe = "sle"
-aluOpName AluULt = "ult"
-aluOpName AluULe = "ule"
-aluOpName AluFEq = "feq"
-aluOpName AluFNe = "fne"
-aluOpName AluFLt = "flt"
-aluOpName AluFLe = "fle"
-aluOpName AluMin = "min"
-aluOpName AluMax = "max"
-aluOpName AluFma = "fma"
+aluOpName AluNeg        = "neg"
+aluOpName AluBitNot     = "bitnot"
+aluOpName AluNot        = "not"
+aluOpName AluFNeg       = "fneg"
+aluOpName AluSqrt       = "sqrt"
+aluOpName AluSin        = "sin"
+aluOpName AluCos        = "cos"
+aluOpName AluTan        = "tan"
+aluOpName AluASin       = "asin"
+aluOpName AluACos       = "acos"
+aluOpName AluATan       = "atan"
+aluOpName AluExp        = "exp"
+aluOpName AluLog        = "log"
+aluOpName AluFloor      = "floor"
+aluOpName AluCeil       = "ceil"
+aluOpName AluRecip      = "recip"
+aluOpName AluPopcnt     = "popcnt"
+aluOpName AluClz        = "clz"
+aluOpName AluCtz        = "ctz"
+aluOpName AluBswap      = "bswap"
+aluOpName AluExp2       = "exp2"
+aluOpName AluLog2       = "log2"
+aluOpName AluRsqrt      = "rsqrt"
+aluOpName AluSplat      = "splat"
+aluOpName AluAdd        = "add"
+aluOpName AluSub        = "sub"
+aluOpName AluMul        = "mul"
+aluOpName AluUDiv       = "udiv"
+aluOpName AluURem       = "urem"
+aluOpName AluEuclidDiv  = "ediv"
+aluOpName AluEuclidMod  = "emod"
+aluOpName AluFAdd       = "fadd"
+aluOpName AluFSub       = "fsub"
+aluOpName AluFMul       = "fmul"
+aluOpName AluFDiv       = "fdiv"
+aluOpName AluFPow       = "fpow"
+aluOpName AluAnd        = "and"
+aluOpName AluOr         = "or"
+aluOpName AluXor        = "xor"
+aluOpName AluShlS       = "shl_s"
+aluOpName AluShlU       = "shl_u"
+aluOpName AluShrS       = "shr_s"
+aluOpName AluShrU       = "shr_u"
+aluOpName AluEq         = "eq"
+aluOpName AluNe         = "ne"
+aluOpName AluSLt        = "slt"
+aluOpName AluSLe        = "sle"
+aluOpName AluULt        = "ult"
+aluOpName AluULe        = "ule"
+aluOpName AluFEq        = "feq"
+aluOpName AluFNe        = "fne"
+aluOpName AluFLt        = "flt"
+aluOpName AluFLe        = "fle"
+aluOpName AluMin        = "min"
+aluOpName AluMax        = "max"
+aluOpName AluRotl       = "rotl"
+aluOpName AluMulHi      = "mul_hi"
+aluOpName AluLut4       = "lut4"
+aluOpName AluExtract    = "extract"
+aluOpName AluZipLo      = "zip_lo"
+aluOpName AluZipHi      = "zip_hi"
+aluOpName AluFma        = "fma"
+aluOpName (AluLop3 imm) = "lop3_" ++ show imm
+aluOpName AluPrmt       = "prmt"
+aluOpName AluInsert     = "insert"
 
 public export
 Show AluOp where
@@ -488,93 +547,105 @@ aluRequiresNonZero _            = False
 
 public export
 aluArity : AluOp -> Nat
-aluArity AluNeg         = 1
-aluArity AluBitNot      = 1
-aluArity AluNot         = 1
-aluArity AluFNeg        = 1
-aluArity AluSqrt        = 1
-aluArity AluSin         = 1
-aluArity AluCos         = 1
-aluArity AluTan         = 1
-aluArity AluASin        = 1
-aluArity AluACos        = 1
-aluArity AluATan        = 1
-aluArity AluExp         = 1
-aluArity AluLog         = 1
-aluArity AluFloor       = 1
-aluArity AluCeil        = 1
-aluArity AluRecip       = 1
-aluArity AluToCharS     = 1
-aluArity AluToCharU     = 1
-aluArity AluMinusLeadsS = 1
-aluArity AluMinusLeadsF = 1
-aluArity AluFma         = 3
-aluArity _              = 2
+aluArity AluNeg      = 1
+aluArity AluBitNot   = 1
+aluArity AluNot      = 1
+aluArity AluFNeg     = 1
+aluArity AluSqrt     = 1
+aluArity AluSin      = 1
+aluArity AluCos      = 1
+aluArity AluTan      = 1
+aluArity AluASin     = 1
+aluArity AluACos     = 1
+aluArity AluATan     = 1
+aluArity AluExp      = 1
+aluArity AluLog      = 1
+aluArity AluFloor    = 1
+aluArity AluCeil     = 1
+aluArity AluRecip    = 1
+aluArity AluPopcnt   = 1
+aluArity AluClz      = 1
+aluArity AluCtz      = 1
+aluArity AluBswap    = 1
+aluArity AluExp2     = 1
+aluArity AluLog2     = 1
+aluArity AluRsqrt    = 1
+aluArity AluSplat    = 1
+aluArity AluFma      = 3
+aluArity (AluLop3 _) = 3
+aluArity AluPrmt     = 3
+aluArity AluInsert   = 3
+aluArity _           = 2
 
 ||| Data-driven unary ALU typing relation (makes ill-typed scalar ops unrepresentable).
 public export
 data AluUnaryTyping : AluOp -> Ty -> Ty -> Type where
-  AUTNeg         : AluUnaryTyping AluNeg (TInt w s) (TInt w s)
-  AUTBitNot      : AluUnaryTyping AluBitNot (TInt w s) (TInt w s)
-  AUTNot         : AluUnaryTyping AluNot TBool TBool
-  AUTFNeg        : AluUnaryTyping AluFNeg TF64 TF64
-  AUTSqrt        : AluUnaryTyping AluSqrt TF64 TF64
-  AUTSin         : AluUnaryTyping AluSin TF64 TF64
-  AUTCos         : AluUnaryTyping AluCos TF64 TF64
-  AUTTan         : AluUnaryTyping AluTan TF64 TF64
-  AUTASin        : AluUnaryTyping AluASin TF64 TF64
-  AUTACos        : AluUnaryTyping AluACos TF64 TF64
-  AUTATan        : AluUnaryTyping AluATan TF64 TF64
-  AUTExp         : AluUnaryTyping AluExp TF64 TF64
-  AUTLog         : AluUnaryTyping AluLog TF64 TF64
-  AUTFloor       : AluUnaryTyping AluFloor TF64 TF64
-  AUTCeil        : AluUnaryTyping AluCeil TF64 TF64
-  AUTRecip       : AluUnaryTyping AluRecip TF64 TF64
-  AUTToCharS     : AluUnaryTyping AluToCharS (TInt w Signed) TChar
-  AUTToCharU     : AluUnaryTyping AluToCharU (TInt w Unsigned) TChar
-  AUTMinusLeadsS : AluUnaryTyping AluMinusLeadsS (TInt w s) TBool
-  AUTMinusLeadsF : AluUnaryTyping AluMinusLeadsF TF64 TBool
+  AUTNeg    : AluUnaryTyping AluNeg    (TInt w s) (TInt w s)
+  AUTBitNot : AluUnaryTyping AluBitNot (TInt w s) (TInt w s)
+  AUTNot    : AluUnaryTyping AluNot    TBool      TBool
+  AUTFNeg   : AluUnaryTyping AluFNeg   TF64       TF64
+  AUTSqrt   : AluUnaryTyping AluSqrt   TF64       TF64
+  AUTSin    : AluUnaryTyping AluSin    TF64       TF64
+  AUTCos    : AluUnaryTyping AluCos    TF64       TF64
+  AUTTan    : AluUnaryTyping AluTan    TF64       TF64
+  AUTASin   : AluUnaryTyping AluASin   TF64       TF64
+  AUTACos   : AluUnaryTyping AluACos   TF64       TF64
+  AUTATan   : AluUnaryTyping AluATan   TF64       TF64
+  AUTExp    : AluUnaryTyping AluExp    TF64       TF64
+  AUTLog    : AluUnaryTyping AluLog    TF64       TF64
+  AUTFloor  : AluUnaryTyping AluFloor  TF64       TF64
+  AUTCeil   : AluUnaryTyping AluCeil   TF64       TF64
+  AUTRecip  : AluUnaryTyping AluRecip  TF64       TF64
+  AUTPopcnt : AluUnaryTyping AluPopcnt (TInt w s) (TInt w s)
+  AUTClz    : AluUnaryTyping AluClz    (TInt w s) (TInt w s)
+  AUTCtz    : AluUnaryTyping AluCtz    (TInt w s) (TInt w s)
+  AUTBswap  : AluUnaryTyping AluBswap  (TInt w s) (TInt w s)
+  AUTExp2   : AluUnaryTyping AluExp2   TF64       TF64
+  AUTLog2   : AluUnaryTyping AluLog2   TF64       TF64
+  AUTRsqrt  : AluUnaryTyping AluRsqrt  TF64       TF64
 
 ||| Data-driven binary ALU typing relation (covers all total binary ops).
 public export
 data AluBinTyping : AluOp -> Ty -> Ty -> Ty -> Type where
-  ABTAdd   : AluBinTyping AluAdd (TInt w s) (TInt w s) (TInt w s)
-  ABTSub   : AluBinTyping AluSub (TInt w s) (TInt w s) (TInt w s)
-  ABTMul   : AluBinTyping AluMul (TInt w s) (TInt w s) (TInt w s)
-  ABTAnd   : AluBinTyping AluAnd (TInt w s) (TInt w s) (TInt w s)
-  ABTOr    : AluBinTyping AluOr  (TInt w s) (TInt w s) (TInt w s)
-  ABTXor   : AluBinTyping AluXor (TInt w s) (TInt w s) (TInt w s)
-  ABTShlS  : AluBinTyping AluShlS (TInt w Signed) (TInt w Signed) (TInt w Signed)
-  ABTShlU  : AluBinTyping AluShlU (TInt w Unsigned) (TInt w Unsigned) (TInt w Unsigned)
-  ABTShrS  : AluBinTyping AluShrS (TInt w Signed) (TInt w Signed) (TInt w Signed)
-  ABTShrU  : AluBinTyping AluShrU (TInt w Unsigned) (TInt w Unsigned) (TInt w Unsigned)
-  ABTMin   : AluBinTyping AluMin (TInt w s) (TInt w s) (TInt w s)
-  ABTMax   : AluBinTyping AluMax (TInt w s) (TInt w s) (TInt w s)
-  ABTFAdd  : AluBinTyping AluFAdd TF64 TF64 TF64
-  ABTFSub  : AluBinTyping AluFSub TF64 TF64 TF64
-  ABTFMul  : AluBinTyping AluFMul TF64 TF64 TF64
-  ABTFDiv  : AluBinTyping AluFDiv TF64 TF64 TF64
-  ABTFPow  : AluBinTyping AluFPow TF64 TF64 TF64
-  ABTEqInt : AluBinTyping AluEq (TInt w s) (TInt w s) TBool
-  ABTEqBool : AluBinTyping AluEq TBool TBool TBool
-  ABTEqChar : AluBinTyping AluEq TChar TChar TBool
-  ABTNeInt : AluBinTyping AluNe (TInt w s) (TInt w s) TBool
-  ABTNeBool : AluBinTyping AluNe TBool TBool TBool
-  ABTNeChar : AluBinTyping AluNe TChar TChar TBool
-  ABTSLt   : AluBinTyping AluSLt (TInt w s) (TInt w s) TBool
-  ABTSLe   : AluBinTyping AluSLe (TInt w s) (TInt w s) TBool
-  ABTULt   : AluBinTyping AluULt (TInt w s) (TInt w s) TBool
-  ABTULe   : AluBinTyping AluULe (TInt w s) (TInt w s) TBool
-  ABTFEq   : AluBinTyping AluFEq TF64 TF64 TBool
-  ABTFNe   : AluBinTyping AluFNe TF64 TF64 TBool
-  ABTFLt   : AluBinTyping AluFLt TF64 TF64 TBool
-  ABTFLe   : AluBinTyping AluFLe TF64 TF64 TBool
+  ABTAdd    : AluBinTyping AluAdd   (TInt w s) (TInt w s) (TInt w s)
+  ABTSub    : AluBinTyping AluSub   (TInt w s) (TInt w s) (TInt w s)
+  ABTMul    : AluBinTyping AluMul   (TInt w s) (TInt w s) (TInt w s)
+  ABTAnd    : AluBinTyping AluAnd   (TInt w s) (TInt w s) (TInt w s)
+  ABTOr     : AluBinTyping AluOr    (TInt w s) (TInt w s) (TInt w s)
+  ABTXor    : AluBinTyping AluXor   (TInt w s) (TInt w s) (TInt w s)
+  ABTShlS   : AluBinTyping AluShlS  (TInt w Signed) (TInt w Signed) (TInt w Signed)
+  ABTShlU   : AluBinTyping AluShlU  (TInt w Unsigned) (TInt w Unsigned) (TInt w Unsigned)
+  ABTShrS   : AluBinTyping AluShrS  (TInt w Signed) (TInt w Signed) (TInt w Signed)
+  ABTShrU   : AluBinTyping AluShrU  (TInt w Unsigned) (TInt w Unsigned) (TInt w Unsigned)
+  ABTMin    : AluBinTyping AluMin   (TInt w s) (TInt w s) (TInt w s)
+  ABTMax    : AluBinTyping AluMax   (TInt w s) (TInt w s) (TInt w s)
+  ABTRotl   : AluBinTyping AluRotl  (TInt w s) (TInt w s) (TInt w s)
+  ABTMulHi  : AluBinTyping AluMulHi (TInt w s) (TInt w s) (TInt w s)
+  ABTFAdd   : AluBinTyping AluFAdd  TF64 TF64 TF64
+  ABTFSub   : AluBinTyping AluFSub  TF64 TF64 TF64
+  ABTFMul   : AluBinTyping AluFMul  TF64 TF64 TF64
+  ABTFDiv   : AluBinTyping AluFDiv  TF64 TF64 TF64
+  ABTFPow   : AluBinTyping AluFPow  TF64 TF64 TF64
+  ABTEqInt  : AluBinTyping AluEq    (TInt w s) (TInt w s) TBool
+  ABTEqBool : AluBinTyping AluEq    TBool TBool TBool
+  ABTEqChar : AluBinTyping AluEq    TChar TChar TBool
+  ABTNeInt  : AluBinTyping AluNe    (TInt w s) (TInt w s) TBool
+  ABTNeBool : AluBinTyping AluNe    TBool TBool TBool
+  ABTNeChar : AluBinTyping AluNe    TChar TChar TBool
+  ABTSLt    : AluBinTyping AluSLt   (TInt w s) (TInt w s) TBool
+  ABTSLe    : AluBinTyping AluSLe   (TInt w s) (TInt w s) TBool
+  ABTULt    : AluBinTyping AluULt   (TInt w s) (TInt w s) TBool
+  ABTULe    : AluBinTyping AluULe   (TInt w s) (TInt w s) TBool
+  ABTFEq    : AluBinTyping AluFEq   TF64 TF64 TBool
+  ABTFNe    : AluBinTyping AluFNe   TF64 TF64 TBool
+  ABTFLt    : AluBinTyping AluFLt   TF64 TF64 TBool
+  ABTFLe    : AluBinTyping AluFLe   TF64 TF64 TBool
 
 ||| Data-driven guarded division/remainder ALU typing relation.
 public export
 data AluDivTyping : AluOp -> Ty -> Type where
-  ADTUDiv      : AluDivTyping AluUDiv (TInt w Unsigned)
-  ADTURem      : AluDivTyping AluURem (TInt w Unsigned)
+  ADTUDiv      : AluDivTyping AluUDiv      (TInt w Unsigned)
+  ADTURem      : AluDivTyping AluURem      (TInt w Unsigned)
   ADTEuclidDiv : AluDivTyping AluEuclidDiv (TInt w Signed)
   ADTEuclidMod : AluDivTyping AluEuclidMod (TInt w Signed)
 
@@ -583,11 +654,11 @@ public export
 aluTypesOk : AluOp -> List Ty -> Ty -> Bool
 aluTypesOk AluNeg [TInt w s] r = r == TInt w s
 aluTypesOk AluBitNot [TInt w s] r = r == TInt w s
+aluTypesOk AluPopcnt [TInt w s] r = r == TInt w s
+aluTypesOk AluClz [TInt w s] r = r == TInt w s
+aluTypesOk AluCtz [TInt w s] r = r == TInt w s
+aluTypesOk AluBswap [TInt w s] r = r == TInt w s
 aluTypesOk AluNot [TBool] TBool = True
-aluTypesOk AluToCharS [TInt _ Signed] TChar = True
-aluTypesOk AluToCharU [TInt _ Unsigned] TChar = True
-aluTypesOk AluMinusLeadsS [TInt _ _] TBool = True
-aluTypesOk AluMinusLeadsF [t] TBool = isFloatTy t
 aluTypesOk AluFNeg [t] r = isFloatTy t && r == t
 aluTypesOk AluSqrt [t] r = isFloatTy t && r == t
 aluTypesOk AluSin [t] r = isFloatTy t && r == t
@@ -601,12 +672,18 @@ aluTypesOk AluLog [t] r = isFloatTy t && r == t
 aluTypesOk AluFloor [t] r = isFloatTy t && r == t
 aluTypesOk AluCeil [t] r = isFloatTy t && r == t
 aluTypesOk AluRecip [t] r = isFloatTy t && r == t
+aluTypesOk AluExp2 [t] r = isFloatTy t && r == t
+aluTypesOk AluLog2 [t] r = isFloatTy t && r == t
+aluTypesOk AluRsqrt [t] r = isFloatTy t && r == t
+aluTypesOk AluSplat [el] (TVec n el') = n > 0 && isUnboxedScalar el && el == el'
 aluTypesOk AluAdd [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
 aluTypesOk AluSub [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
 aluTypesOk AluMul [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
 aluTypesOk AluAnd [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
 aluTypesOk AluOr  [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
 aluTypesOk AluXor [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
+aluTypesOk AluRotl [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
+aluTypesOk AluMulHi [TInt w1 s1, TInt w2 s2] r = w1 == w2 && s1 == s2 && r == TInt w1 s1
 aluTypesOk AluMin [t1, t2] r = (isFloatTy t1 || (case t1 of TInt _ _ => True; _ => False)) && t1 == t2 && r == t1
 aluTypesOk AluMax [t1, t2] r = (isFloatTy t1 || (case t1 of TInt _ _ => True; _ => False)) && t1 == t2 && r == t1
 aluTypesOk AluShlS [TInt w1 Signed, TInt w2 Signed] r = w1 == w2 && r == TInt w1 Signed
@@ -623,6 +700,15 @@ aluTypesOk AluFMul [t1, t2] r = isFloatTy t1 && t1 == t2 && r == t1
 aluTypesOk AluFDiv [t1, t2] r = isFloatTy t1 && t1 == t2 && r == t1
 aluTypesOk AluFPow [t1, t2] r = isFloatTy t1 && t1 == t2 && r == t1
 aluTypesOk AluFma [t1, t2, t3] r = isFloatTy t1 && t1 == t2 && t1 == t3 && r == t1
+aluTypesOk (AluLop3 _) [TInt w1 s1, TInt w2 s2, TInt w3 s3] r =
+  w1 == w2 && w1 == w3 && s1 == s2 && s1 == s3 && r == TInt w1 s1
+aluTypesOk AluPrmt [TInt W32 s1, TInt W32 s2, TInt W32 s3] r =
+  s1 == s2 && s1 == s3 && r == TInt W32 s1
+aluTypesOk AluLut4 [a, b] r = isUnboxedScalar a && isUnboxedScalar b && isUnboxedScalar r
+aluTypesOk AluExtract [TVec _ el, TInt _ _] r = r == el
+aluTypesOk AluInsert [TVec n el, el', TInt _ _] r = el == el' && r == TVec n el
+aluTypesOk AluZipLo [TVec n1 el1, TVec n2 el2] r = n1 == n2 && el1 == el2 && r == TVec n1 el1
+aluTypesOk AluZipHi [TVec n1 el1, TVec n2 el2] r = n1 == n2 && el1 == el2 && r == TVec n1 el1
 aluTypesOk AluEq [TInt w1 s1, TInt w2 s2] TBool = w1 == w2 && s1 == s2
 aluTypesOk AluEq [TBool, TBool] TBool = True
 aluTypesOk AluEq [TChar, TChar] TBool = True
@@ -743,14 +829,27 @@ castTypesOk cop a TF32 =
     _                             => False
 castTypesOk cop a TF16 =
   case (cop, a) of
+    (CastNumWiden, t)             => isFloatTy t && floatRank t < floatRank TF16
     (CastNumNarrow, t)            => isFloatTy t && floatRank TF16 < floatRank t
     (CastBitcast, _)              => canBitcastBool a TF16
     _                             => False
 castTypesOk cop a TBF16 =
   case (cop, a) of
+    (CastNumWiden, t)             => isFloatTy t && floatRank t < floatRank TBF16
     (CastNumNarrow, t)            => isFloatTy t && floatRank TBF16 < floatRank t
     (CastBitcast, _)              => canBitcastBool a TBF16
     _                             => False
+castTypesOk cop a TF8E4M3 =
+  case (cop, a) of
+    (CastNumNarrow, t)            => isFloatTy t && floatRank TF8E4M3 < floatRank t
+    (CastBitcast, _)              => canBitcastBool a TF8E4M3
+    _                             => False
+castTypesOk cop a TF8E5M2 =
+  case (cop, a) of
+    (CastNumNarrow, t)            => isFloatTy t && floatRank TF8E5M2 < floatRank t
+    (CastBitcast, _)              => canBitcastBool a TF8E5M2
+    _                             => False
+castTypesOk cop a (TPacked4 k) = case cop of CastBitcast => canBitcastBool a (TPacked4 k); _ => False
 castTypesOk cop a TChar = case cop of CastBitcast => canBitcastBool a TChar; _ => False
 castTypesOk cop a TBig  = case (cop, a) of (CastNumWiden, TInt _ _) => True; _ => False
 castTypesOk _ _ _ = False
@@ -1005,6 +1104,7 @@ public export
 data AllocKind
   = AllocHeapUncounted | AllocHeapObject | AllocBuffer
   | AllocIORef | AllocIOArray | AllocArena | AllocLocal
+  | AllocShared | AllocPeer
 
 public export
 allocKindCode : AllocKind -> Bits8
@@ -1015,6 +1115,8 @@ allocKindCode AllocIORef         = 3
 allocKindCode AllocIOArray       = 4
 allocKindCode AllocArena         = 5
 allocKindCode AllocLocal         = 6
+allocKindCode AllocShared        = 7
+allocKindCode AllocPeer          = 8
 
 public export
 allocKindFromCode : Bits8 -> Maybe AllocKind
@@ -1025,6 +1127,8 @@ allocKindFromCode 3 = Just AllocIORef
 allocKindFromCode 4 = Just AllocIOArray
 allocKindFromCode 5 = Just AllocArena
 allocKindFromCode 6 = Just AllocLocal
+allocKindFromCode 7 = Just AllocShared
+allocKindFromCode 8 = Just AllocPeer
 allocKindFromCode _ = Nothing
 
 public export
@@ -1040,6 +1144,227 @@ allocKindName AllocIORef         = "ioref"
 allocKindName AllocIOArray       = "ioarr"
 allocKindName AllocArena         = "arena"
 allocKindName AllocLocal         = "local"
+allocKindName AllocShared        = "shared"
+allocKindName AllocPeer          = "peer"
+
+-- Hardware-aligned MMA, Shuffle, AsyncCopy, CacheHint, and MemScope sub-enums
+
+public export
+data MmaShape
+  = Mma8x8x8 | Mma16x8x16 | Mma16x8x64 | Mma32x32 | Mma256x256
+
+public export
+mmaShapeCode : MmaShape -> Bits8
+mmaShapeCode Mma8x8x8   = 0
+mmaShapeCode Mma16x8x16 = 1
+mmaShapeCode Mma16x8x64 = 2
+mmaShapeCode Mma32x32   = 3
+mmaShapeCode Mma256x256 = 4
+
+public export
+mmaShapeFromCode : Bits8 -> Maybe MmaShape
+mmaShapeFromCode 0 = Just Mma8x8x8
+mmaShapeFromCode 1 = Just Mma16x8x16
+mmaShapeFromCode 2 = Just Mma16x8x64
+mmaShapeFromCode 3 = Just Mma32x32
+mmaShapeFromCode 4 = Just Mma256x256
+mmaShapeFromCode _ = Nothing
+
+public export
+Eq MmaShape where
+  a == b = mmaShapeCode a == mmaShapeCode b
+
+public export
+mmaShapeName : MmaShape -> String
+mmaShapeName Mma8x8x8   = "8x8x8"
+mmaShapeName Mma16x8x16 = "16x8x16"
+mmaShapeName Mma16x8x64 = "16x8x64"
+mmaShapeName Mma32x32   = "32x32"
+mmaShapeName Mma256x256 = "256x256"
+
+public export
+Show MmaShape where
+  show = mmaShapeName
+
+public export
+data MmaDType
+  = MmaF16F32 | MmaBF16F32 | MmaF32 | MmaF8E4M3F32 | MmaMxf4F32 | MmaS8S32
+
+public export
+mmaDTypeCode : MmaDType -> Bits8
+mmaDTypeCode MmaF16F32    = 0
+mmaDTypeCode MmaBF16F32   = 1
+mmaDTypeCode MmaF32       = 2
+mmaDTypeCode MmaF8E4M3F32 = 3
+mmaDTypeCode MmaMxf4F32   = 4
+mmaDTypeCode MmaS8S32     = 5
+
+public export
+mmaDTypeFromCode : Bits8 -> Maybe MmaDType
+mmaDTypeFromCode 0 = Just MmaF16F32
+mmaDTypeFromCode 1 = Just MmaBF16F32
+mmaDTypeFromCode 2 = Just MmaF32
+mmaDTypeFromCode 3 = Just MmaF8E4M3F32
+mmaDTypeFromCode 4 = Just MmaMxf4F32
+mmaDTypeFromCode 5 = Just MmaS8S32
+mmaDTypeFromCode _ = Nothing
+
+public export
+Eq MmaDType where
+  a == b = mmaDTypeCode a == mmaDTypeCode b
+
+public export
+mmaDTypeName : MmaDType -> String
+mmaDTypeName MmaF16F32    = "f16_f32"
+mmaDTypeName MmaBF16F32   = "bf16_f32"
+mmaDTypeName MmaF32       = "f32"
+mmaDTypeName MmaF8E4M3F32 = "f8e4m3_f32"
+mmaDTypeName MmaMxf4F32   = "mxf4_f32"
+mmaDTypeName MmaS8S32     = "s8_s32"
+
+public export
+Show MmaDType where
+  show = mmaDTypeName
+
+public export
+data ShuffleMode
+  = ShflXor | ShflDown | ShflUp | ShflIdx | ShflBroadcast
+
+public export
+shuffleModeCode : ShuffleMode -> Bits8
+shuffleModeCode ShflXor       = 0
+shuffleModeCode ShflDown      = 1
+shuffleModeCode ShflUp        = 2
+shuffleModeCode ShflIdx       = 3
+shuffleModeCode ShflBroadcast = 4
+
+public export
+shuffleModeFromCode : Bits8 -> Maybe ShuffleMode
+shuffleModeFromCode 0 = Just ShflXor
+shuffleModeFromCode 1 = Just ShflDown
+shuffleModeFromCode 2 = Just ShflUp
+shuffleModeFromCode 3 = Just ShflIdx
+shuffleModeFromCode 4 = Just ShflBroadcast
+shuffleModeFromCode _ = Nothing
+
+public export
+Eq ShuffleMode where
+  a == b = shuffleModeCode a == shuffleModeCode b
+
+public export
+shuffleModeName : ShuffleMode -> String
+shuffleModeName ShflXor       = "xor"
+shuffleModeName ShflDown      = "down"
+shuffleModeName ShflUp        = "up"
+shuffleModeName ShflIdx       = "idx"
+shuffleModeName ShflBroadcast = "broadcast"
+
+public export
+Show ShuffleMode where
+  show = shuffleModeName
+
+public export
+data AsyncCopyKind
+  = CopyGlobalToShared | CopyTma2D | CopyVmemDma | CopyIciSend | CopyPeerStore
+
+public export
+asyncCopyKindCode : AsyncCopyKind -> Bits8
+asyncCopyKindCode CopyGlobalToShared = 0
+asyncCopyKindCode CopyTma2D          = 1
+asyncCopyKindCode CopyVmemDma        = 2
+asyncCopyKindCode CopyIciSend        = 3
+asyncCopyKindCode CopyPeerStore      = 4
+
+public export
+asyncCopyKindFromCode : Bits8 -> Maybe AsyncCopyKind
+asyncCopyKindFromCode 0 = Just CopyGlobalToShared
+asyncCopyKindFromCode 1 = Just CopyTma2D
+asyncCopyKindFromCode 2 = Just CopyVmemDma
+asyncCopyKindFromCode 3 = Just CopyIciSend
+asyncCopyKindFromCode 4 = Just CopyPeerStore
+asyncCopyKindFromCode _ = Nothing
+
+public export
+Eq AsyncCopyKind where
+  a == b = asyncCopyKindCode a == asyncCopyKindCode b
+
+public export
+asyncCopyKindName : AsyncCopyKind -> String
+asyncCopyKindName CopyGlobalToShared = "g2s"
+asyncCopyKindName CopyTma2D          = "tma2d"
+asyncCopyKindName CopyVmemDma        = "vmem_dma"
+asyncCopyKindName CopyIciSend        = "ici_send"
+asyncCopyKindName CopyPeerStore      = "peer_store"
+
+public export
+Show AsyncCopyKind where
+  show = asyncCopyKindName
+
+public export
+data CacheHint = CacheDefault | CacheStreaming | CachePersist
+
+public export
+cacheHintCode : CacheHint -> Bits8
+cacheHintCode CacheDefault   = 0
+cacheHintCode CacheStreaming = 1
+cacheHintCode CachePersist   = 2
+
+public export
+cacheHintFromCode : Bits8 -> Maybe CacheHint
+cacheHintFromCode 0 = Just CacheDefault
+cacheHintFromCode 1 = Just CacheStreaming
+cacheHintFromCode 2 = Just CachePersist
+cacheHintFromCode _ = Nothing
+
+public export
+Eq CacheHint where
+  a == b = cacheHintCode a == cacheHintCode b
+
+public export
+cacheHintName : CacheHint -> String
+cacheHintName CacheDefault   = "default"
+cacheHintName CacheStreaming = "streaming"
+cacheHintName CachePersist   = "persist"
+
+public export
+Show CacheHint where
+  show = cacheHintName
+
+public export
+data MemScope = ScopeThread | ScopeWarp | ScopeCta | ScopeDevice | ScopeSystem
+
+public export
+memScopeCode : MemScope -> Bits8
+memScopeCode ScopeThread = 0
+memScopeCode ScopeWarp   = 1
+memScopeCode ScopeCta    = 2
+memScopeCode ScopeDevice = 3
+memScopeCode ScopeSystem = 4
+
+public export
+memScopeFromCode : Bits8 -> Maybe MemScope
+memScopeFromCode 0 = Just ScopeThread
+memScopeFromCode 1 = Just ScopeWarp
+memScopeFromCode 2 = Just ScopeCta
+memScopeFromCode 3 = Just ScopeDevice
+memScopeFromCode 4 = Just ScopeSystem
+memScopeFromCode _ = Nothing
+
+public export
+Eq MemScope where
+  a == b = memScopeCode a == memScopeCode b
+
+public export
+memScopeName : MemScope -> String
+memScopeName ScopeThread = "thread"
+memScopeName ScopeWarp   = "warp"
+memScopeName ScopeCta    = "cta"
+memScopeName ScopeDevice = "device"
+memScopeName ScopeSystem = "system"
+
+public export
+Show MemScope where
+  show = memScopeName
 
 public export
 data LoadMode = LoadBorrow | LoadMaybeCell | LoadUnalignedBytes
@@ -1327,8 +1652,6 @@ opAllocates OpHole       = True
 opAllocates OpLambda     = True
 opAllocates OpMemoDelay  = True
 opAllocates OpArrayBuild = True
-opAllocates OpStrConcat  = True
-opAllocates OpStrWrite   = True
 opAllocates OpExtCall    = True
 opAllocates _            = False
 
@@ -1341,7 +1664,7 @@ opReadsMutable OpHole        = True
 opReadsMutable OpMemoForce   = True
 opReadsMutable OpFrameOp     = True
 opReadsMutable OpExchange    = True
-opReadsMutable OpSwap        = True
+opReadsMutable OpAsyncCopy   = True
 opReadsMutable OpArrayUpdate = True
 opReadsMutable OpCall        = True
 opReadsMutable OpTailCall    = True
@@ -1352,7 +1675,7 @@ public export
 opWritesMemory : Op -> Bool
 opWritesMemory OpStore       = True
 opWritesMemory OpExchange    = True
-opWritesMemory OpSwap        = True
+opWritesMemory OpAsyncCopy   = True
 opWritesMemory OpArrayUpdate = True
 opWritesMemory OpDup         = True
 opWritesMemory OpDrop        = True
@@ -1361,7 +1684,6 @@ opWritesMemory OpReuse       = True
 opWritesMemory OpHole        = True
 opWritesMemory OpMemoForce   = True
 opWritesMemory OpFrameOp     = True
-opWritesMemory OpStrWrite    = True
 opWritesMemory OpCall        = True
 opWritesMemory OpTailCall    = True
 opWritesMemory OpExtCall     = True

@@ -426,20 +426,32 @@ widthSizeAlign W64 = MkSizeAlign 8 A8
 
 public export
 scalarSizeAlign : Ty -> SizeAlign
-scalarSizeAlign TUnit      = MkSizeAlign 0 A1
-scalarSizeAlign TBool      = MkSizeAlign 1 A1
-scalarSizeAlign (TInt w _) = widthSizeAlign w
-scalarSizeAlign TF16       = MkSizeAlign 2 A2
-scalarSizeAlign TBF16      = MkSizeAlign 2 A2
-scalarSizeAlign TF32       = MkSizeAlign 4 A4
-scalarSizeAlign TChar      = MkSizeAlign 4 A4
-scalarSizeAlign TBuilder   = MkSizeAlign builderBytes A8
-scalarSizeAlign _          = MkSizeAlign wordBytes A8
+scalarSizeAlign TUnit        = MkSizeAlign 0 A1
+scalarSizeAlign TBool        = MkSizeAlign 1 A1
+scalarSizeAlign (TInt w _)   = widthSizeAlign w
+scalarSizeAlign TF8E4M3      = MkSizeAlign 1 A1
+scalarSizeAlign TF8E5M2      = MkSizeAlign 1 A1
+scalarSizeAlign (TPacked4 _) = MkSizeAlign 1 A1
+scalarSizeAlign TF16         = MkSizeAlign 2 A2
+scalarSizeAlign TBF16        = MkSizeAlign 2 A2
+scalarSizeAlign TF32         = MkSizeAlign 4 A4
+scalarSizeAlign TChar        = MkSizeAlign 4 A4
+scalarSizeAlign TBuilder     = MkSizeAlign builderBytes A8
+scalarSizeAlign _            = MkSizeAlign wordBytes A8
 
 mutual
   public export
   tySizeAlign : Ty -> SizeAlign
   tySizeAlign (TProd elems) = prodSizeAlign elems 0 A1
+  tySizeAlign (TVec n el)   =
+    case tySizeAlign el of
+      MkSizeAlign esz al =>
+        let tot = n * esz
+            val = if tot >= 8 then A8
+                  else if tot >= 4 then maxAlign A4 al
+                  else if tot >= 2 then maxAlign A2 al
+                  else al
+        in MkSizeAlign tot val
   tySizeAlign t             = scalarSizeAlign t
 
   public export
@@ -477,6 +489,10 @@ dmpPtrIsWordSized (TForeign _)  p = absurd p
 dmpPtrIsWordSized TF32          p = absurd p
 dmpPtrIsWordSized TF16          p = absurd p
 dmpPtrIsWordSized TBF16         p = absurd p
+dmpPtrIsWordSized TF8E4M3       p = absurd p
+dmpPtrIsWordSized TF8E5M2       p = absurd p
+dmpPtrIsWordSized (TPacked4 _)  p = absurd p
+dmpPtrIsWordSized (TVec _ _)    p = absurd p
 
 -- DMP managed-pointer-first + scalars-descending-by-alignment field sorting
 

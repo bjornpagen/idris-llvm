@@ -40,6 +40,8 @@ ptxAluTable AluATan   = Just (KUnAt,   "mov")
 ptxAluTable AluFloor  = Just (KUnAt2,  "cvt.rmi")
 ptxAluTable AluCeil   = Just (KUnAt2,  "cvt.rpi")
 ptxAluTable AluBitNot = Just (KUnBit,  "not")
+ptxAluTable AluPopcnt = Just (KUnBit,  "popc")
+ptxAluTable AluClz    = Just (KUnBit,  "clz")
 ptxAluTable AluNot    = Just (KUnPrd,  "not.pred")
 ptxAluTable AluAdd    = Just (KBinAt,  "add")
 ptxAluTable AluSub    = Just (KBinAt,  "sub")
@@ -126,11 +128,28 @@ emitAluP ig nd st0 =
                AluFma =>
                  Right (bindP nd.nodeId dst
                           (insn ("fma.rn" ++ aty ++ " " ++ dst ++ ", " ++ a0 ++ ", " ++ a1 ++ ", " ++ a2 ++ ";") st1))
-               AluMinusLeadsS =>
-                 Right (bindP nd.nodeId dst (op3 ("setp.lt" ++ s0i.arithTy) dst a0 "0" st1))
-               AluMinusLeadsF =>
-                 let zLit = if s0i.is64 then hexF64Bits f64PosZeroBits else hexF32FromF64Bits f64PosZeroBits
-                 in Right (bindP nd.nodeId dst (op3 ("setp.lt" ++ s0i.arithTy) dst a0 zLit st1))
+               AluLop3 imm =>
+                 Right (bindP nd.nodeId dst
+                          (insn ("lop3.b32 " ++ dst ++ ", " ++ a0 ++ ", " ++ a1 ++ ", " ++ a2 ++ ", " ++ show (cast {to = Nat} imm) ++ ";") st1))
+               AluPrmt =>
+                 Right (bindP nd.nodeId dst
+                          (insn ("prmt.b32 " ++ dst ++ ", " ++ a0 ++ ", " ++ a1 ++ ", " ++ a2 ++ ";") st1))
+               AluCtz =>
+                 let (rev, s2) = allocS ri.rc st1
+                     s3 = op2 ("clz" ++ bty) dst rev (op2 ("brev" ++ bty) rev a0 s2)
+                 in Right (bindP nd.nodeId dst s3)
+               AluBswap =>
+                 Right (bindP nd.nodeId dst (insn ("prmt.b32 " ++ dst ++ ", " ++ a0 ++ ", 0, 0x0123;") st1))
+               AluRotl =>
+                 Right (bindP nd.nodeId dst (insn ("shf.l.wrap.b32 " ++ dst ++ ", " ++ a0 ++ ", " ++ a0 ++ ", " ++ a1 ++ ";") st1))
+               AluMulHi =>
+                 Right (bindP nd.nodeId dst (op3 ("mul.hi" ++ aty) dst a0 a1 st1))
+               AluExp2 =>
+                 Right (emitSfu ri dst a0 a1 st1 (\f0, fOut, s => op2 "ex2.approx.ftz.f32" fOut f0 s))
+               AluLog2 =>
+                 Right (emitSfu ri dst a0 a1 st1 (\f0, fOut, s => op2 "lg2.approx.f32" fOut f0 s))
+               AluRsqrt =>
+                 Right (emitSfu ri dst a0 a1 st1 (\f0, fOut, s => op2 "rsqrt.approx.f32" fOut f0 s))
                AluSin => Right (emitSfu ri dst a0 a1 st1 (\f0, fOut, s => op2 "sin.approx.f32" fOut f0 s))
                AluCos => Right (emitSfu ri dst a0 a1 st1 (\f0, fOut, s => op2 "cos.approx.f32" fOut f0 s))
                AluTan => Right (emitSfu ri dst a0 a1 st1 (\f0, fOut, s =>

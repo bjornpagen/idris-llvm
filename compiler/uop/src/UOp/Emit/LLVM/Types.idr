@@ -51,7 +51,7 @@ hasNodeFlag fl bit = (fl .&. bit) /= 0
 -- 2. Closed LLVM IR Type & Value Representations
 
 public export
-data LlvmTy = LVoid | LPtr | LInt Nat | LF16 | LBF16 | LF32 | LF64 | LArray Nat LlvmTy | LStruct Bool (List LlvmTy)
+data LlvmTy = LVoid | LPtr | LInt Nat | LF16 | LBF16 | LF32 | LF64 | LVec Nat LlvmTy | LArray Nat LlvmTy | LStruct Bool (List LlvmTy)
 
 mutual
   public export
@@ -59,6 +59,7 @@ mutual
   showLlvmTy t = case t of
     LVoid => "void"; LPtr => "ptr"; LInt bw => "i" ++ show bw
     LF16 => "half"; LBF16 => "bfloat"; LF32 => "float"; LF64 => "double"
+    LVec n el => "<" ++ show n ++ " x " ++ showLlvmTy el ++ ">"
     LArray n el => "[" ++ show n ++ " x " ++ showLlvmTy el ++ "]"
     LStruct False fs => "{ " ++ showLlvmTyList fs ++ " }"
     LStruct True  fs => "<{ " ++ showLlvmTyList fs ++ " }>"
@@ -77,6 +78,7 @@ mutual
   eqLlvmTy LBF16           LBF16           = True
   eqLlvmTy LF32            LF32            = True
   eqLlvmTy LF64            LF64            = True
+  eqLlvmTy (LVec n1 e1)    (LVec n2 e2)    = n1 == n2 && eqLlvmTy e1 e2
   eqLlvmTy (LArray n1 e1)  (LArray n2 e2)  = n1 == n2 && eqLlvmTy e1 e2
   eqLlvmTy (LStruct p1 f1) (LStruct p2 f2) = p1 == p2 && eqLlvmTyList f1 f2
   eqLlvmTy _               _               = False
@@ -118,8 +120,9 @@ llvmIntrSuffix LF32      = "f32"
 llvmIntrSuffix LF16      = "f16"
 llvmIntrSuffix LBF16     = "bf16"
 llvmIntrSuffix (LInt bw) = "i" ++ show bw
-llvmIntrSuffix LPtr      = "p0"
-llvmIntrSuffix t         = showLlvmTy t
+llvmIntrSuffix LPtr        = "p0"
+llvmIntrSuffix (LVec n el) = "v" ++ show n ++ llvmIntrSuffix el
+llvmIntrSuffix t           = showLlvmTy t
 
 mutual
   public export
@@ -127,6 +130,8 @@ mutual
   llvmTy lays t = case t of
     TUnit => lI8; TBool => lI1; TInt w _ => LInt (widthBits w)
     TF64 => lF64; TF32 => lF32; TF16 => lF16; TBF16 => lBF16
+    TF8E4M3 => lI8; TF8E5M2 => lI8; TPacked4 _ => lI8
+    TVec n el => LVec n (llvmTy lays el)
     TChar => lI32; TBig => lI64; THandle => lI64; TBuilder => lBuilderTy
     TSum sid => case findSum sid lays of
       Just si => case si.repr of

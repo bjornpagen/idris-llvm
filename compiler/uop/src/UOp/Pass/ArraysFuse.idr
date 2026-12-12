@@ -307,7 +307,7 @@ verifyLinearMoves fg =
          case (nd.op, nd.src) of (OpDup, x :: _) => setBitST duped x; _ => pure ())
        cntRef <- newSTRef (the Nat 0)
        forEachST fg.nodes (\n =>
-         whenST (n.op == OpExchange || n.op == OpSwap || n.op == OpArrayUpdate) (
+         whenST (n.op == OpExchange || n.op == OpArrayUpdate) (
            case n.src of
              [] => pure ()
              (bufId :: restSrc) => do

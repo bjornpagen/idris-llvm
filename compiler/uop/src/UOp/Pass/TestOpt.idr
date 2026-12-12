@@ -162,7 +162,7 @@ mkAlgebraMod =
         , MkUOpNode 22 OpConst     0 TStr  0 []     (ArgConst (CStr "hi"))
         , MkUOpNode 23 OpConst     0 TStr  0 []     (ArgConst (CStr " "))
         , MkUOpNode 24 OpConst     0 TStr  0 []     (ArgConst (CStr "idris"))
-        , MkUOpNode 25 OpStrConcat 0 TStr  0 [21, 22, 23, 24, 21] ArgNone                -- "hi idris"
+        , MkUOpNode 25 OpExtCall   0 TStr  0 [21, 22, 23, 24, 21] (ArgExtSym (symId SymStrConcat) "") -- "hi idris"
         , MkUOpNode 26 OpExtCall   0 i64Ty 0 [25]   (ArgExtSym (symId SymStrLength) "")  -- 8i64
         , MkUOpNode 27 OpAlu       0 TBool 0 [1]    (ArgAlu AluNot)
         , MkUOpNode 28 OpAlu       0 TBool 0 [27]   (ArgAlu AluNot)        -- Not(Not cond) => cond
@@ -399,8 +399,8 @@ runOptAndMemorySuite : Either String (List String)
 runOptAndMemorySuite = do
   -- 1. BuiltinSym ADT bijection & zero-string resolution
   let allOk = all (\s => symFromId (symId s) == Just s) allBuiltinSyms
-  o1 <- assertEq "BuiltinSym 109-ctor wire ID bijection & coreExtSyms count"
-          (True, 109, 109) (allOk, length allBuiltinSyms, length coreExtSyms)
+  o1 <- assertEq "BuiltinSym 116-ctor wire ID bijection & coreExtSyms count"
+          (True, 116, 116) (allOk, length allBuiltinSyms, length coreExtSyms)
   o2 <- assertEq "resolveBuiltinSym resolves strictly by ID with empty name (zero strings)"
           (Just SymBigAdd, Just SymNatFromBig, Just SymShardFork)
           (resolveBuiltinSym (symId SymBigAdd) "",
@@ -413,9 +413,9 @@ runOptAndMemorySuite = do
   let (algRw, algSt) = rewriteModuleWithStats algMod
   _ <- assertOk "verify post-rewrite algebra_test" (verifyMod PhPostDefunc algRw)
   algFg <- findFn "algebra_test" algRw
-  o3 <- assertEq "algebra_test folds all ExtCall/StrConcat/Field/Tag/Con away"
-          ([0, 0, 0, 0, 0], True, True)
-          ([countOp OpExtCall algFg, countOp OpStrConcat algFg,
+  o3 <- assertEq "algebra_test folds all ExtCall/SymStrConcat/Field/Tag/Con away"
+          ([0, 0, 0, 0], True, True)
+          ([countOp OpExtCall algFg,
             countOp OpField algFg, countOp OpTag algFg, countOp OpCon algFg],
            algSt.folded >= 10, algSt.dced >= 15)
   (aPreT, _) <- evalVal algMod "algebra_test" [VBits W64 Signed 10, VBool True]  emptyHeap
