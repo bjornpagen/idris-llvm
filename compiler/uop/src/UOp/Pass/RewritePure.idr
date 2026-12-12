@@ -388,6 +388,15 @@ mkZeroConst : Ty -> SimplifyOutcome
 mkZeroConst (TInt w s) = SimpConst (TInt w s) (CBits w s 0)
 mkZeroConst _          = SimpNone
 
+||| A widening preserves all source bits. The caller checks the resolved
+||| source has the exact result type, including signedness.
+public export
+integerRoundTrip : CastOp -> Ty -> UOpNode -> Maybe UOpId
+integerRoundTrip CastTrunc (TInt _ _) (MkUOpNode _ 0 (TInt _ _) _ [x] (InstCast op)) =
+  if op == CastSExt || op == CastZExt then Just x else Nothing
+integerRoundTrip CastNumNarrow (TInt _ _) (MkUOpNode _ 0 TBig _ [x] (InstCast CastNumWiden)) = Just x
+integerRoundTrip _ _ _ = Nothing
+
 ||| Pure algebraic simplification over a single already-operand-resolved node,
 ||| parameterized by an O(log N) node lookup function.
 public export
@@ -417,15 +426,10 @@ trySimplifyPureWith getNd resolve sc nd =
       let sameTy = case getNd s0 of Just sn => sn.ty == nd.ty; Nothing => False
       in if sameTy && (cop == CastBitcast || cop == CastSExt || cop == CastZExt || cop == CastTrunc)
            then SimpAlias s0
-         else case (cop, getNd s0) of
-           (CastTrunc, Just inner) =>
-             case (inner.op, inner.arg, inner.src) of
-               (OpCast, ArgCast inCop, [xRaw]) =>
-                 let x = resolve xRaw
-                     xSameTy = case getNd x of Just xn => xn.ty == nd.ty; Nothing => False
-                 in if (inCop == CastSExt || inCop == CastZExt) && xSameTy
-                      then SimpAlias x
-                      else foldCastConst getC cop s0
+         else case (nd.flags, getNd s0 >>= integerRoundTrip cop nd.ty) of
+           (0, Just xRaw) =>
+             let x = resolve xRaw in case getNd x of
+               Just xn => if xn.ty == nd.ty then SimpAlias x else foldCastConst getC cop s0
                _ => foldCastConst getC cop s0
            _ => foldCastConst getC cop s0
     (OpWhere, ArgNone, [c, t, f]) =>

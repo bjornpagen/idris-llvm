@@ -263,7 +263,9 @@ tryCollapse ae OpCast ty home [r0] (ArgCast cop) = do
   case e0.constOf >>= evalCastConst cop ty of
     Just cv => map Just (internConst ae home ty cv)
     Nothing => ifST (!(nodeTyOf ae e0) == Just ty && (cop == CastBitcast || cop == CastSExt || cop == CastZExt || cop == CastTrunc)) (pure (Just r0))
-      (case !(findAlt ae r0 (\i => case (cop, i.op, i.arg, i.src) of (CastTrunc, OpCast, ArgCast ic, [x]) => if ic == CastZExt || ic == CastSExt then Just x else Nothing; (CastBitcast, OpCast, ArgCast CastBitcast, [x]) => Just x; _ => Nothing)) of
+      (case !(findAlt ae r0 (\i => case (cop, i.instr, i.src) of
+         (CastBitcast, InstCast CastBitcast, [x]) => Just x
+         _ => integerRoundTrip cop ty i)) of
         Nothing => pure Nothing; Just x => do rx <- findUF ae.uf x; ex <- readClass ae rx; pure (if !(nodeTyOf ae ex) == Just ty then Just rx else Nothing))
 tryCollapse ae OpWhere _ _ [c, t, f] ArgNone = do
   ec <- readClass ae c; et <- readClass ae t; ef <- readClass ae f
