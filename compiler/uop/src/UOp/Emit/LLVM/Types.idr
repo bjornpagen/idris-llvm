@@ -548,11 +548,9 @@ record ModCtx (0 s : Type) where
   strPoolRef          : STRef s (StrMap String)
   textPoolRef         : STRef s (StrMap String)
   atomPool            : STNatMap s (STNatMap s String)
-  sumReleaseDone      : STBitSet s
+  sumReleaseKnown     : STBitSet s
   sumReleaseChildDone : STBitSet s
-  sumSccStepDone      : STBitSet s
   sumSccGroup         : STNatMap s Nat
-  sccPopDoneRef       : STRef s Bool
   memoTrackDoneRef    : STRef s Bool
   memoUntrackDoneRef  : STRef s Bool
   liveMemoHeadRef     : STRef s Bool
@@ -691,11 +689,9 @@ newModCtxFromShared uir lays opts shared fnHint = do
   strPoolRef <- newSTRef (the (StrMap String) smEmpty)
   textPoolRef <- newSTRef (the (StrMap String) smEmpty)
   atomPool <- newSTNatMap 16
-  sumReleaseDone <- newSTBitSet shared.sumCap
+  sumReleaseKnown <- newSTBitSet shared.sumCap
   sumReleaseChildDone <- newSTBitSet shared.sumCap
-  sumSccStepDone <- newSTBitSet shared.sumCap
   sumSccGroup <- newSTNatMap shared.sumCap
-  sccPopDoneRef <- newSTRef False
   memoTrackDoneRef <- newSTRef False
   memoUntrackDoneRef <- newSTRef False
   liveMemoHeadRef <- newSTRef False
@@ -710,8 +706,8 @@ newModCtxFromShared uir lays opts shared fnHint = do
   pure (MkModCtx uir lays opts shared.sumTbl shared.sumCap shared.unsizedCells shared.fnSigsByIdx shared.fnSigByName
           externSeenRef externDecls globals helperFns emittedFns nvptxKernels
           strPoolRef textPoolRef atomPool
-          sumReleaseDone sumReleaseChildDone sumSccStepDone sumSccGroup
-          sccPopDoneRef memoTrackDoneRef memoUntrackDoneRef liveMemoHeadRef
+          sumReleaseKnown sumReleaseChildDone sumSccGroup
+          memoTrackDoneRef memoUntrackDoneRef liveMemoHeadRef
           cafGlobals mdPoolRef mdList attrGroupMapRef attrGroupList
           uniqueCounterRef ShardSingle VisInternal errRef shared.scratch)
 

@@ -156,15 +156,15 @@ emitModuleFn mod hasMainEntry idx fg = do
     _ <- pushSTVec mod.nvptxKernels fg.fnName
     pure ()
 
-emitShardST : ModCtx s -> STVec s FnGraph -> CguShard -> ST s ()
-emitShardST base fnsVec shard = do
+emitShardST : ModCtx s -> STVec s FnGraph -> Bool -> CguShard -> ST s ()
+emitShardST base fnsVec hasSteps shard = do
   let mod = { shardRole := shard.role } base
       mEntry  = if mod.opts.emitNvptxIr || mod.shardRole == ShardMultiLeaf then Nothing
                 else findEntryFn mod.uir.entryName mod.uir.fns
       hasMain = case mEntry of
                   Just ef => isNil ef.params
                   Nothing => False
-  emitAllSumReleaseHelpers mod
+  emitSumReleases mod hasSteps shard.releases
   forEachST shard.externCallees (emitCrossCguFnDecl mod fnsVec)
   forEachST shard.fnEntries (\(idx, fg) => do
     err <- hasError mod
@@ -179,9 +179,9 @@ public export
 emitAllST : ModCtx s -> ST s ()
 emitAllST mod = do
   fnsVec <- fromListSTVec mod.uir.fns
-  let plan = partitionModule mod.uir (CguFixed 1) True
+  let plan = partitionModule mod.uir (releaseGroups mod.layouts mod.opts) (CguFixed 1) True
   case plan.shards of
-    (sh :: _) => emitShardST mod fnsVec sh
+    (sh :: _) => emitShardST mod fnsVec (any (isJust . stepGroup) sh.releases) sh
     []        => pure ()
 
 -- 3. Canonical Linear-Time LLVM 24 `.ll` Module Rendering (`fastConcat`)
@@ -276,14 +276,15 @@ emitLlvmShards : UIRModule -> LayoutTable -> LlvmEmitOptions -> ShardPlan -> Eit
 emitLlvmShards uir tbl opts plan = runST (\s => do
   shared <- newSharedModMeta {s} uir tbl opts
   fnsVec <- fromListSTVec {s} uir.fns
-  let baseSrc = if opts.programName == "" then "idris_module" else opts.programName
+  let hasSteps = any (any (isJust . stepGroup) . releases) plan.shards
+      baseSrc = if opts.programName == "" then "idris_module" else opts.programName
   outVec <- newSTVec {s} (max 1 plan.cguCount)
   errRef <- newSTRef (the (Maybe String) Nothing)
   forEachST plan.shards (\shard => do
     prevErr <- readSTRef errRef
     whenST (isNothing prevErr) $ do
       ctx <- newModCtxFromShared uir tbl opts shared (length shard.fnEntries)
-      emitShardST ctx fnsVec shard
+      emitShardST ctx fnsVec hasSteps shard
       mErr <- readSTRef ctx.errRef
       case mErr of
         Just err => writeSTRef errRef (Just err)
@@ -303,7 +304,7 @@ emitLlvmShards uir tbl opts plan = runST (\s => do
 public export
 emitLlvmModule : UIRModule -> LayoutTable -> LlvmEmitOptions -> Either String String
 emitLlvmModule mod tbl opts =
-  case emitLlvmShards mod tbl opts (partitionModule mod (CguFixed 1) True) of
+  case emitLlvmShards mod tbl opts (partitionModule mod (releaseGroups tbl opts) (CguFixed 1) True) of
     Left err           => Left err
     Right ((_, ir) :: _) => Right ir
     Right []           => Left "empty CGU shard plan"

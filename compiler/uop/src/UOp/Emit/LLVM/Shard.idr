@@ -4,8 +4,8 @@
 ||| `UIRModule` into sharded LLVM Codegen Units (`--cgu=N`) in flat `Linear.ST`.
 |||
 ||| Entry functions and `OpMemoDelay` (CAF / checked live-memo) owners are pinned
-||| to CGU 0 so checked exit teardown (`__idris_release_cells`) and shared sum
-||| release helpers remain single-owner with zero cross-CGU global state.
+||| to CGU 0 with the checked live-memo list. A release component moves as a
+||| unit, so its internal tail calls never cross codegen units.
 module UOp.Emit.LLVM.Shard
 
 import Data.List
@@ -93,15 +93,6 @@ public export
 fnWeight : FnGraph -> Nat
 fnWeight fg = length fg.nodes + length fg.regions * 4 + 1
 
-||| Estimated LLVM IR weight of CGU 0's shared sum release / SCC helpers so LPT
-||| accounts for CGU 0's helper load before placing unpinned functions.
-sumRootWeight : List (Nat, List (List Ty)) -> Nat
-sumRootWeight [] = 0
-sumRootWeight ((_, ctors) :: rest) =
-  let payloadCtors = length (filter (not . isNil) ctors)
-      w = if payloadCtors == 0 then 0 else payloadCtors * 8 + 12
-  in w + sumRootWeight rest
-
 ||| Default auto-sharding rule:
 ||| - `< 32` functions -> 1 CGU (zero sharding overhead on tiny modules)
 ||| - otherwise `min 8 (max 2 (fnCount `div` 24))`
@@ -130,12 +121,24 @@ isPinnedToRootCgu entryName fg =
 
 -- 3. Shard Plan & Total O(N log N) Bottom-Up Merge Sort
 
+||| An indivisible set of release helpers. A step group uses local tail calls.
+public export
+record ReleaseGroup where
+  constructor MkReleaseGroup
+  stepGroup : Maybe Nat
+  members   : List SumLayoutInfo
+  weight    : Nat
+  needsMemoHead : Bool
+
+data ShardJob = EmitFn Nat FnGraph | EmitReleases ReleaseGroup
+
 public export
 record CguShard where
   constructor MkCguShard
   shardIdx      : Nat
   role          : ShardRole
   fnEntries     : List (Nat, FnGraph)
+  releases      : List ReleaseGroup
   totalWeight   : Nat
   externCallees : List Nat
 
@@ -170,7 +173,7 @@ zipFnIdx : Nat -> List FnGraph -> List (Nat, FnGraph)
 zipFnIdx _ []        = []
 zipFnIdx i (f :: fs) = (i, f) :: zipFnIdx (S i) fs
 
-lptOrder : (Nat, Nat, FnGraph) -> (Nat, Nat, FnGraph) -> Bool
+lptOrder : (Nat, Nat, ShardJob) -> (Nat, Nat, ShardJob) -> Bool
 lptOrder (w1, i1, _) (w2, i2, _) = w1 > w2 || (w1 == w2 && i1 >= i2)
 
 ascIdxOrder : (Nat, FnGraph) -> (Nat, FnGraph) -> Bool
@@ -196,30 +199,34 @@ collectExternalCallees fnOwner nameToIdx seen myShard entries = do
 -- 4. Deterministic LPT Partitioning in Flat Linear.ST
 
 ||| Partition `uir` into `1..K` deterministic size-balanced CGU shards.
+oneShard : UIRModule -> List ReleaseGroup -> ShardPlan
+oneShard uir helpers =
+  let tot = foldl (\w, f => w + fnWeight f) 0 uir.fns
+          + foldl (\w, g => w + g.weight) 0 helpers
+  in MkShardPlan 1 [MkCguShard 0 ShardSingle (zipFnIdx 0 uir.fns) helpers tot []]
+
 ||| Empty leaf shards are eliminated by construction so every shard in the plan
 ||| is non-empty (except for an empty 0-function module, which yields 1 `ShardSingle`).
 public export
-partitionModule : UIRModule -> CguPolicy -> Bool -> ShardPlan
-partitionModule uir policy forceSingle =
+partitionModule : UIRModule -> List ReleaseGroup -> CguPolicy -> Bool -> ShardPlan
+partitionModule uir helpers policy forceSingle =
   let nFns = length uir.fns
       reqK = if forceSingle then 1 else resolveCguCount policy nFns
   in if reqK <= 1
-       then
-         let indexed = zipFnIdx 0 uir.fns
-             totW    = foldl (\acc, (_, f) => acc + fnWeight f) 0 indexed
-         in MkShardPlan 1 [MkCguShard 0 ShardSingle indexed totW []]
+       then oneShard uir helpers
        else
          runST (\s => do
            bucketLoad <- newSTArray {s} reqK (the Nat 0)
-           writeSTArrayNat bucketLoad 0 (sumRootWeight uir.sums)
-           emptyVec   <- newSTVec {s} {a = (Nat, FnGraph)} 4
-           bucketFns  <- newSTArray {s} reqK emptyVec
-           forRangeST 0 reqK (\b => do
-             v <- newSTVec {s} 16
-             writeSTArrayNat bucketFns b v)
+           bucketFns  <- newSTArray {s} reqK (the (List (Nat, FnGraph)) [])
+           bucketDefs <- newSTArray {s} reqK (the (List ReleaseGroup) [])
            fnOwner    <- newSTArray {s} nFns (the Nat 0)
            nameIdxRef <- newSTRef (the (StrMap Nat) smEmpty)
            unpinned   <- newSTVec {s} nFns
+           forEachST helpers (\g =>
+             ifST g.needsMemoHead
+               (do modifySTArrayNat bucketLoad 0 (+ g.weight)
+                   modifySTArrayNat bucketDefs 0 (g ::))
+               (do _ <- pushSTVec unpinned (g.weight, 0, EmitReleases g); pure ()))
            idxRef     <- newSTRef (the Nat 0)
            forEachST uir.fns (\fg => do
              i <- readSTRef idxRef
@@ -227,55 +234,48 @@ partitionModule uir policy forceSingle =
              modifySTRef nameIdxRef (smInsert fg.fnName i)
              let w = fnWeight fg
              ifST (isPinnedToRootCgu uir.entryName fg)
-               (do mv <- readSTArrayNat bucketFns 0
-                   whenJustST mv (\v => do _ <- pushSTVec v (i, fg); pure ())
-                   modifySTArrayNat bucketLoad 0 (+ w)
-                   writeSTArrayNat fnOwner i 0)
-               (do _ <- pushSTVec unpinned (w, i, fg)
-                   pure ()))
+               (do modifySTArrayNat bucketFns 0 ((i, fg) ::)
+                   modifySTArrayNat bucketLoad 0 (+ w))
+               (do _ <- pushSTVec unpinned (w, S i, EmitFn i fg); pure ()))
            unpinnedList <- toListSTVec unpinned
            let sorted = mergeSortBy lptOrder unpinnedList
-           forEachST sorted (\(w, i, fg) => do
+           forEachST sorted (\(w, _, job) => do
              -- Find lightest bucket; strict `<` breaks ties by lowest bucket index.
              load0 <- fromMaybe 0 <$> readSTArrayNat bucketLoad 0
              (bestB, _) <- foldRangeST 1 reqK (the Nat 0, load0) (\(bb, bl), b => do
                lb <- fromMaybe 0 <$> readSTArrayNat bucketLoad b
                pure (if lb < bl then (b, lb) else (bb, bl)))
-             mv <- readSTArrayNat bucketFns bestB
-             whenJustST mv (\v => do _ <- pushSTVec v (i, fg); pure ())
-             modifySTArrayNat bucketLoad bestB (+ w)
-             writeSTArrayNat fnOwner i bestB)
+             case job of
+               EmitFn i fg => modifySTArrayNat bucketFns bestB ((i, fg) ::)
+               EmitReleases g => modifySTArrayNat bucketDefs bestB (g ::)
+             modifySTArrayNat bucketLoad bestB (+ w))
            -- Compact out any empty leaf buckets so empty CGUs are unrepresentable.
            liveBuckets <- newSTVec {s} reqK
            forRangeST 0 reqK (\b => do
-             mv <- readSTArrayNat bucketFns b
-             es <- case mv of
-                     Just v  => toListSTVec v
-                     Nothing => pure []
-             whenST (b == 0 || not (isNil es)) $ do
+             es <- fromMaybe [] <$> readSTArrayNat bucketFns b
+             defs <- fromMaybe [] <$> readSTArrayNat bucketDefs b
+             whenST (b == 0 || not (isNil es && isNil defs)) $ do
                lb <- fromMaybe 0 <$> readSTArrayNat bucketLoad b
                let sortedEs = mergeSortBy ascIdxOrder es
-               _ <- pushSTVec liveBuckets (sortedEs, lb)
+               _ <- pushSTVec liveBuckets (sortedEs, defs, lb)
                pure ())
            actualK <- lenSTVec liveBuckets
            ifST (actualK <= 1)
-             (do let indexed = zipFnIdx 0 uir.fns
-                     totW    = foldl (\acc, (_, f) => acc + fnWeight f) 0 indexed
-                 pure (MkShardPlan 1 [MkCguShard 0 ShardSingle indexed totW []]))
+             (pure (oneShard uir helpers))
              (do -- Re-index `fnOwner` to compacted shard indices [0, actualK).
                  forRangeST 0 actualK (\sid => do
                    mb <- readSTVec liveBuckets sid
-                   whenJustST mb (\(es, _) =>
+                   whenJustST mb (\(es, _, _) =>
                      forEachST es (\(fnIdx, _) => writeSTArrayNat fnOwner fnIdx sid)))
                  nameIdx <- readSTRef nameIdxRef
                  seen    <- newSTBitSet {s} nFns
                  shardsV <- newSTVec {s} actualK
                  forRangeST 0 actualK (\sid => do
                    mb <- readSTVec liveBuckets sid
-                   whenJustST mb (\(es, wt) => do
+                   whenJustST mb (\(es, defs, wt) => do
                      exts <- collectExternalCallees fnOwner nameIdx seen sid es
                      let role = if sid == 0 then ShardMultiRoot else ShardMultiLeaf
-                     _ <- pushSTVec shardsV (MkCguShard sid role es wt exts)
+                     _ <- pushSTVec shardsV (MkCguShard sid role es defs wt exts)
                      pure ()))
                  shardsList <- toListSTVec shardsV
                  pure (MkShardPlan actualK shardsList)))

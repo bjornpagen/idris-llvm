@@ -21,6 +21,7 @@ import UOp.Codec
 import UOp.Emit.Analysis
 import UOp.Emit.Driver
 import UOp.Emit.LLVM.Types
+import UOp.Emit.LLVM.Drop
 import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.Module
 import UOp.Module
@@ -202,10 +203,20 @@ resolveLtoCacheDir LtoCacheDefault  = do
                Nothing => "/tmp"
   pure (Just (base ++ "/idris-llvm-lto-cache"))
 
+-- The linker assigns unlisted stack diagnostics to the entry unit. Include
+-- generated symbols so a cache hit on a leaf recovers its actual frames.
+releaseNames : ReleaseGroup -> List String
+releaseNames g = concatMap names g.members
+  where
+    names : SumLayoutInfo -> List String
+    names si = sumReleaseName si.sumId ::
+      (if isJust g.stepGroup then [sumSccStepName si.sumId] else [])
+
 attachShardFns : List CguShard -> List (Nat, String) -> List EmittedShard
 attachShardFns [] [] = []
 attachShardFns (sh :: shs) ((sid, ir) :: irs) =
-  MkEmittedShard sid (map (\(_, fg) => fg.fnName) sh.fnEntries) ir :: attachShardFns shs irs
+  let names = map (\(_, fg) => fg.fnName) sh.fnEntries ++ concatMap releaseNames sh.releases
+  in MkEmittedShard sid names ir :: attachShardFns shs irs
 attachShardFns _ ((sid, ir) :: irs) =
   MkEmittedShard sid [] ir :: attachShardFns [] irs
 attachShardFns _ [] = []
@@ -239,7 +250,7 @@ runCompile cli = do
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
                           (tp.hw.backend == BackendPTX) progName
           forceSingle = cli.emit /= EmitExe || tp.hw.backend == BackendPTX
-          plan        = partitionModule mod cli.cguPolicy forceSingle
+          plan        = partitionModule mod (releaseGroups layouts emitOpts) cli.cguPolicy forceSingle
       Right shards <- pure (emitLlvmShards mod layouts emitOpts plan)
         | Left err => failExit err
       case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of

@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Typed O(1)-stack Perceus release helpers (0-self direct, 1-self spine loop,
 ||| multi-self dying-list worklist, and mutually recursive tailcc SCC step
-||| helpers with O(V + E) iterative `Linear.ST` Kosaraju SCC detection).
+||| helpers with iterative Tarjan SCC detection).
 module UOp.Emit.LLVM.Drop
 
 import Data.List
@@ -13,6 +13,7 @@ import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.STTables
+import UOp.Pass.TailLoop
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
@@ -21,22 +22,22 @@ import UOp.Emit.LLVM.Shard
 %hide Prelude.(>>)
 %default total
 
--- 1. Helper Symbol Naming & O(V + E) Iterative Linear.ST Kosaraju SCC Detection
+-- 1. Helper Symbol Naming & Release Component Planning
 
 public export sumReleaseName, sumReleaseChildName, sumSccStepName : Nat -> String
 sumReleaseName      sid = "__idris_release_sum_" ++ show sid
 sumReleaseChildName sid = "__idris_release_children_sum_" ++ show sid
 sumSccStepName      sid = "__idris_release_step_" ++ show sid
 
--- A leaf imports only the release symbols it calls, including calls inside
--- generated helpers. The owner can refer directly to forward definitions.
+-- Register all local definitions before emitting any body. The remaining
+-- first uses need one hidden import, including calls inside generated helpers.
 callSumRelease : EmitCtx s -> Nat -> LlvmVal -> ST s ()
 callSumRelease ctx sid val = do
   let nm = sumReleaseName sid
-  whenST (ctx.mod.shardRole == ShardMultiLeaf && not ctx.mod.opts.emitNvptxIr) $ do
-    done <- testBitST ctx.mod.sumReleaseDone sid
+  whenST (ctx.mod.shardRole /= ShardSingle) $ do
+    done <- testBitST ctx.mod.sumReleaseKnown sid
     unlessST done $ do
-      setBitST ctx.mod.sumReleaseDone sid
+      setBitST ctx.mod.sumReleaseKnown sid
       _ <- declareHiddenExtern ctx.mod (MkExternDecl nm "" "nounwind cold" lVoid [(lPtr, cellArgAttrs 8)] True CCC)
       pure ()
   _ <- emitCall ctx CCC lVoid nm [val]
@@ -47,95 +48,51 @@ extractSumRef (TSum sid)         = Just (sid, False)
 extractSumRef (TMemo (TSum sid)) = Just (sid, True)
 extractSumRef _                  = Nothing
 
-addEdgeST : STNatMap s (List Nat) -> STRef s Nat -> Nat -> Nat -> ST s ()
-addEdgeST m edgeCnt u v = do
-  cur <- lookupNatMapOr m u []
-  unlessST (elem v cur) $ do
-    insertNatMap m u (v :: cur)
-    modifySTRef edgeCnt S
+-- Charge the same region weight as fnWeight for each constructor arm and
+-- for the two conditional blocks surrounding a managed field's last use.
+releaseWeight : SumLayoutInfo -> Nat
+releaseWeight si = foldl cost 1 si.ctors
+  where
+    cost : Nat -> CtorLayout -> Nat
+    cost w cl = if ctorIsAtom cl then w
+                else w + 4 + 8 * length (filter managedSlot (ctorFields cl))
 
-||| Populate `mod.sumSccGroup` in O(S + E) using flat `STBitSet` + `STVec` Kosaraju.
+-- Keep step functions and their tail-call targets in one unit. A plain
+-- self-edge uses the local spine loop, unless it passes through a memo.
+-- Only checked memo steps may touch the entry unit's live-memo list.
+memoTargets : (Nat -> Bool) -> SumLayoutInfo -> Bool
+memoTargets p si = any (any viaMemo . ctorFields) si.ctors
+  where
+    viaMemo : FieldSlot -> Bool
+    viaMemo field = case field.ty of TMemo (TSum tid) => p tid; _ => False
+
 public export
-computeSumSccs : ModCtx s -> ST s ()
-computeSumSccs mod = do
-  let cap = mod.sumCap
-      nSums = length mod.layouts.sums
-  adj <- newSTNatMap cap
-  revAdj <- newSTNatMap cap
-  selfMemo <- newSTBitSet cap
-  edgeCntRef <- newSTRef (the Nat 0)
-  forEachST mod.layouts.sums (\si =>
-    whenST (si.maxCellBytes > 0) $
-      forEachST si.ctors (\cl =>
-        unlessST (ctorIsAtom cl) $
+releaseGroups : LayoutTable -> LlvmEmitOptions -> List ReleaseGroup
+releaseGroups tbl opts =
+  if opts.emitNvptxIr then [] else runST (\s => do
+    let cap = foldl (\n, si => max n (S si.sumId)) 0 tbl.sums
+    adj <- newSTIdTable {s} cap (the (List Nat) [])
+    forEachST tbl.sums (\si =>
+      whenST (si.maxCellBytes > 0) $
+        forEachST si.ctors (\cl =>
           forEachST (ctorFields cl) (\slot =>
             case extractSumRef slot.ty of
-              Just (tid, isM) => do
-                mt <- lookupSum mod tid
-                whenJustST mt (\_ => do
-                  addEdgeST adj edgeCntRef si.sumId tid
-                  addEdgeST revAdj edgeCntRef tid si.sumId
-                  whenST (isM && tid == si.sumId) (setBitST selfMemo si.sumId))
+              Just (tid, _) =>
+                whenST (isJust (findSum tid tbl)) (modifyIdTable adj si.sumId (tid ::))
               Nothing => pure ())))
-  -- Pass 1: iterative postorder DFS on `adj` (exact upper bound: 2 * nSums + edges + 1).
-  edgeCnt <- readSTRef edgeCntRef
-  let maxSteps = 2 * nSums + edgeCnt + 1
-  vis1 <- newSTBitSet cap
-  order <- newSTVec nSums
-  stk <- newSTVec (max 16 (2 * nSums))
-  forEachST mod.layouts.sums (\si => do
-    let root = si.sumId
-    seen <- testBitST vis1 root
-    unlessST seen $ do
-      _ <- pushSTVec stk (root, False)
-      whileFuelST maxSteps (do
-        mp <- popSTVec stk
-        case mp of
-          Nothing => pure False
-          Just (u, True) => do
-            _ <- pushSTVec order u
-            pure True
-          Just (u, False) => do
-            done <- testBitST vis1 u
-            ifST done (pure True) $ do
-              setBitST vis1 u
-              _ <- pushSTVec stk (u, True)
-              nbrs <- lookupNatMapOr adj u []
-              forEachST nbrs (\v => do
-                vs <- testBitST vis1 v
-                unlessST vs (do _ <- pushSTVec stk (v, False); pure ()))
-              pure True))
-  -- Pass 2: reverse-postorder components on `revAdj`.
-  vis2 <- newSTBitSet cap
-  compStk <- newSTVec (max 8 nSums)
-  compMem <- newSTVec (max 8 nSums)
-  nextGrpRef <- newSTRef (the Nat 1)
-  ordLen <- lenSTVec order
-  forDownST ordLen (\idx => do
-    mu <- readSTVec order idx
-    whenJustST mu (\u => do
-      seen <- testBitST vis2 u
-      unlessST seen $ do
-        clearSTVec compMem
-        setBitST vis2 u
-        _ <- pushSTVec compStk u
-        whileFuelST (S nSums) (do
-          mp <- popSTVec compStk
-          case mp of
-            Nothing => pure False
-            Just w => do
-              _ <- pushSTVec compMem w
-              nbrs <- lookupNatMapOr revAdj w []
-              forEachST nbrs (\v => do
-                vs <- testBitST vis2 v
-                unlessST vs (do setBitST vis2 v; _ <- pushSTVec compStk v; pure ()))
-              pure True)
-        cLen <- lenSTVec compMem
-        isSelfM <- testBitST selfMemo u
-        whenST (cLen > 1 || (cLen == 1 && isSelfM)) $ do
-          gid <- readSTRef nextGrpRef
-          writeSTRef nextGrpRef (S gid)
-          forEachVecST compMem (\w => insertNatMap mod.sumSccGroup w gid)))
+    groups <- strongComponentsST adj
+    out <- newSTVec {s} (length tbl.sums)
+    forEachST groups (\ids => case ids of
+      [] => pure ()
+      sid :: rest => do
+        let members = mapMaybe (flip findSum tbl) ids
+        whenST (any sumNeedsReleaseHelper members) $ do
+          let stepped = not (isNil rest) || any (memoTargets (== sid)) members
+              pinned = opts.checkedRuntime && stepped && any (memoTargets (const True)) members
+              weight = foldl (\w, si => w + releaseWeight si) 0 members
+          _ <- pushSTVec out (MkReleaseGroup (if stepped then Just sid else Nothing) members weight pinned)
+          pure ())
+    toListSTVec out)
 
 -- 2. Shared Ctor-Field Switch and Container/Value Drops
 
@@ -148,7 +105,7 @@ emitSumCtorFieldSwitch ctx cell si armPfx defBB onCtor = case filter (not . ctor
   pCtors => do
     raw <- loadAt ctx lI32 cell 4 4
     tag <- emitBinOp ctx "and" raw (ci32 0xFFFF)
-    armList <- mapListST (\cl => do bb <- mkBB ctx (armPfx ++ show cl.ctorId); pure (cl, bb)) pCtors
+    armList <- Types.mapListST (\cl => do bb <- mkBB ctx (armPfx ++ show cl.ctorId); pure (cl, bb)) pCtors
     emitSwitch ctx tag defBB (map (\(cl, bb) => (ci32 cl.ctorId, bb)) armList)
     forEachST armList (\(cl, bb) => do setInsertPoint ctx bb; onCtor cl)
 
@@ -287,35 +244,27 @@ ensureSumReleaseChildrenHelper mod si = do
     pure ()
   pure nm
 
-public export ensureSccPopFn : ModCtx s -> ST s String
-ensureSccPopFn mod = do
-  let nm = "__idris_release_scc_pop"
-  done <- readSTRef mod.sccPopDoneRef
-  unlessST done $ do
-    writeSTRef mod.sccPopDoneRef True
-    _ <- emitHelperFn mod nm lVoid "" [(lPtr, ""), (lI64, "")] CCTail False True (\ctx, args => case args of
-      [_, cnt] => do
-        topFn <- declRt mod "idris_rt_frame_top" lPtr [] EffDefault False False False
-        popFn <- declRt mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False
-        top <- emitCall ctx CCC lPtr topFn []; itemPtr <- gep8Signed ctx top (-16)
-        curCell <- loadAt ctx lPtr itemPtr 0 0; curStep <- loadAt ctx lPtr itemPtr 8 0
-        _ <- emitCall ctx CCC lVoid popFn [ci64 16]; rem <- emitBinOpFlags ctx "sub" "nsw" cnt (ci64 1)
-        emitMustTailIndirectVoid ctx curStep [curCell, rem]
-      _ => emitRetVoid ctx)
-    pure ()
-  pure nm
+sccPopName : String
+sccPopName = "__idris_release_scc_pop"
 
-public export ensureSumSccStepHelper : ModCtx s -> Nat -> ST s String
-ensureSumSccStepHelper mod sid = do
-  let nm = sumSccStepName sid
-  done <- testBitST mod.sumSccStepDone sid
-  unlessST done $ do
-    popName <- ensureSccPopFn mod
-    setBitST mod.sumSccStepDone sid
-    _ <- emitHelperFn mod nm lVoid "" [(lPtr, cellArgAttrs 8), (lI64, "")] CCTail False True (\ctx, args =>
-      case args of [c, p] => emitStepBody ctx sid popName c p; _ => emitRetVoid ctx)
-    pure ()
-  pure nm
+emitSccPop : ModCtx s -> ST s ()
+emitSccPop mod = do
+  _ <- emitHelperFn mod sccPopName lVoid "" [(lPtr, ""), (lI64, "")] CCTail False True (\ctx, args => case args of
+    [_, cnt] => do
+      topFn <- declRt mod "idris_rt_frame_top" lPtr [] EffDefault False False False
+      popFn <- declRt mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False
+      top <- emitCall ctx CCC lPtr topFn []; itemPtr <- gep8Signed ctx top (-16)
+      curCell <- loadAt ctx lPtr itemPtr 0 0; curStep <- loadAt ctx lPtr itemPtr 8 0
+      _ <- emitCall ctx CCC lVoid popFn [ci64 16]; rem <- emitBinOpFlags ctx "sub" "nsw" cnt (ci64 1)
+      emitMustTailIndirectVoid ctx curStep [curCell, rem]
+    _ => emitRetVoid ctx)
+  pure ()
+
+emitSumSccStep : ModCtx s -> Nat -> ST s ()
+emitSumSccStep mod sid = do
+  _ <- emitHelperFn mod (sumSccStepName sid) lVoid "" [(lPtr, cellArgAttrs 8), (lI64, "")] CCTail False True (\ctx, args =>
+    case args of [c, p] => emitStepBody ctx sid sccPopName c p; _ => emitRetVoid ctx)
+  pure ()
   where
     emitMultiScc : EmitCtx s -> Maybe (LlvmVal, LlvmVal, LlvmVal) -> String -> LlvmVal -> LlvmVal ->
                    CtorLayout -> List (FieldSlot, LlvmVal) ->
@@ -422,21 +371,17 @@ ensureSumSccStepHelper mod sid = do
               fs => emitMultiScc ctx mSlots fPush curCell initPushed cl fs tailOrPop)
         _ => emitBr ctx defBB
 
-public export ensureSumReleaseHelper : ModCtx s -> SumLayoutInfo -> ST s String
-ensureSumReleaseHelper mod si = do
+emitSumRelease : ModCtx s -> SumLayoutInfo -> ST s ()
+emitSumRelease mod si = do
   let nm = sumReleaseName si.sumId
-  done <- testBitST mod.sumReleaseDone si.sumId
-  unlessST done $ do
-    setBitST mod.sumReleaseDone si.sumId
-    mGrp <- lookupNatMap mod.sumSccGroup si.sumId
-    case mGrp of
-      Just _ => do
-        _ <- emitHelperFn mod nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC True True (\ctx, args => case args of
-          [a0] => do _ <- emitCall ctx CCTail lVoid (sumSccStepName si.sumId) [a0, ci64 0]; emitRetVoid ctx
-          _ => emitRetVoid ctx)
-        pure ()
-      Nothing => do _ <- emitNonScc nm si; pure ()
-  pure nm
+  mGrp <- lookupNatMap mod.sumSccGroup si.sumId
+  case mGrp of
+    Just _ => do
+      _ <- emitHelperFn mod nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC True True (\ctx, args => case args of
+        [a0] => do _ <- emitCall ctx CCTail lVoid (sumSccStepName si.sumId) [a0, ci64 0]; emitRetVoid ctx
+        _ => emitRetVoid ctx)
+      pure ()
+    Nothing => do _ <- emitNonScc nm si; pure ()
   where
     maxSelfOf : SumLayoutInfo -> Nat
     maxSelfOf info = foldl (\m, cl => max m (if ctorIsAtom cl then 0 else length (filter (\s => s.ty == TSum info.sumId) (ctorFields cl)))) 0 info.ctors
@@ -510,18 +455,23 @@ ensureSumReleaseHelper mod si = do
                 setInsertPoint ctx exitBB; emitRetVoid ctx)
         _ => emitRetVoid ctx)
 
-public export emitAllSumReleaseHelpers : ModCtx s -> ST s ()
-emitAllSumReleaseHelpers mod =
-  unlessST (mod.opts.emitNvptxIr || mod.shardRole == ShardMultiLeaf) $ do
-    computeSumSccs mod
-    let defs = case mod.shardRole of
-                 ShardMultiRoot => { helperVis := VisHidden } mod
-                 _ => mod
-    forEachST mod.layouts.sums (\si =>
-      whenST (sumNeedsReleaseHelper si) (do _ <- ensureSumReleaseHelper defs si; pure ()))
-    forEachST mod.layouts.sums (\si => do
-      mg <- lookupNatMap mod.sumSccGroup si.sumId
-      whenJustST mg (\_ => do _ <- ensureSumSccStepHelper mod si.sumId; pure ()))
+public export
+emitSumReleases : ModCtx s -> Bool -> List ReleaseGroup -> ST s ()
+emitSumReleases mod hasSteps groups = do
+  forEachST groups (\g => forEachST g.members (\si => do
+    setBitST mod.sumReleaseKnown si.sumId
+    whenJustST g.stepGroup (insertNatMap mod.sumSccGroup si.sumId)))
+  let defs = case mod.shardRole of
+               ShardSingle => mod
+               _ => { helperVis := VisHidden } mod
+  case mod.shardRole of
+    ShardMultiLeaf => whenST (any (isJust . stepGroup) groups) $ do
+      _ <- declareHiddenExtern mod (MkExternDecl sccPopName "" "nounwind" lVoid [(lPtr, ""), (lI64, "")] True CCTail)
+      pure ()
+    _ => whenST hasSteps (emitSccPop defs)
+  forEachST groups (\g => do
+    forEachST g.members (emitSumRelease defs)
+    whenJustST g.stepGroup (\_ => forEachST g.members (\si => emitSumSccStep mod si.sumId)))
 
 public export emitReset : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
 emitReset = emitResetWith ensureSumReleaseChildrenHelper
