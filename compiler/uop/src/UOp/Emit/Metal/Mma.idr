@@ -385,8 +385,8 @@ parseMetalMmaPlan cfg spec ig m = do
       bIdx = m.desc.rhs.bufSlot
       cIdx = m.desc.outBufSlot
   require (tc.tileKind == TileSimdgroupMma) "Metal MMA requires TileSimdgroupMma"
-  require (m.desc.fpMode == FpAllowFmaReassoc && fpContractAllowsMma m.desc.fpContract)
-    ("Metal MMA requires FpAllowFmaReassoc with both allowFma and allowReassoc (got "
+  require (fpContractAllowsMma m.desc.fpContract)
+    ("Metal MMA requires both allowFma and allowReassoc (got "
      ++ fpContractName m.desc.fpContract ++ ")")
   require (epilogueMatchesKind m.kind m.desc.epilogue) "Metal MMA contraction kind does not match epilogue"
   require (m.desc.lhs.addr == AddrDirect && m.desc.rhs.addr == AddrDirect) "Metal MMA requires AddrDirect operands"

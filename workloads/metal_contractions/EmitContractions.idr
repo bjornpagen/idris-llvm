@@ -1230,7 +1230,7 @@ allWorkloads =
   , MkWorkloadSpec "dense_bt_256x2816x2816_bf16_f32"       (WDense 256 2816   2816 PrecBF16F32 (DenseRelaxedMma RhsTransposed EmitM2Live))
   , MkWorkloadSpec "odd_bt_17x35x53_f16_f32"               (WDense 17  35     53   PrecF16F32  (DenseRelaxedMma RhsTransposed EmitM2Live))
   , MkWorkloadSpec "vocab_lmhead_bt_256x262144x2816_f16_f32" (WDense 256 262144 2816 PrecF16F32 (DenseRelaxedMma RhsTransposed EmitM2Live))
-    -- Strict arithmetic (FpExactOrder, flags = 0) & Wave 0 Gate 1 flag separation
+    -- Contraction and reduction order are separate permissions.
   , MkWorkloadSpec "dense_exact_64x64x64_f32"              (WDense 64  64 64 PrecF32 DenseExact)
   , MkWorkloadSpec "dense_contract_only_17x35x53_f32"      (WDense 17  35 53 PrecF32 DenseContractOnly)
   , MkWorkloadSpec "dense_reassoc_only_17x35x53_f32"       (WDense 17  35 53 PrecF32 DenseReassocOnly)
@@ -1440,7 +1440,7 @@ contractionDiagnostic target fg spec vl noteStr =
                                      [] => ""
                                      _  => " [" ++ joinBy "; " notes ++ "]"
                            cName = UOp.Schedule.Spec.fpContractName d.fpContract
-                       in if d.fpMode == FpExactOrder
+                       in if not (fpContractAllowsMma d.fpContract)
                             then "contraction valid as " ++ cName ++ " (MMA refused to preserve arithmetic contract)" ++ extra
                             else "contraction schedule rejected by target (" ++ cName ++ ")" ++ extra
       in Just (fg.fnName ++ " [" ++ vl.vlDescriptor ++ "; " ++ noteStr ++ "]: " ++ reason)

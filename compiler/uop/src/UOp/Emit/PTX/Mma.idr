@@ -108,7 +108,7 @@ require False msg = Left msg
 parseAmperePlan : GpuKernelSpec -> IndexedGraph -> CheckedContraction -> Either String AmperePlan
 parseAmperePlan spec ig m = do
   require (m.kind == CkDenseSingle && m.desc.epilogue == CEpiNone) "PTX MMA does not support fused epilogues"
-  require (m.desc.fpMode == FpAllowFmaReassoc && fpContractAllowsMma m.desc.fpContract)
+  require (fpContractAllowsMma m.desc.fpContract)
           "PTX Ampere MMA requires nfFpContract | nfReduceReassoc"
   require (not m.rhsTrans && not (reprIsTransposed m.desc.lhs.repr)) "PTX MMA does not support transposed operands"
   require (m.desc.lhs.addr == AddrDirect && m.desc.rhs.addr == AddrDirect) "PTX MMA requires direct contiguous operands"

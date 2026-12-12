@@ -1792,7 +1792,6 @@ parseSeededContraction fg =
                      (meetFpContract hdrMax.fpContract hdrSum.fpContract)
                      (meetFpContract hdrW.fpContract   hdrArg.fpContract)
           fpc    = { allowApproxMath := chkFpc.allowApproxMath } dotFpc
-          fpm    = fpContractToLegalityMode fpc
           lhsOp = MkContractionOperand pMax.prod.lhsSlot AddrDirect (ReprDense pMax.prod.inTy False)
                     (MkAxisDep True False True False 0)
           rhsOp = MkContractionOperand pMax.prod.rhsSlot AddrDirect
@@ -1806,7 +1805,7 @@ parseSeededContraction fg =
                    (constNatHint nm (Just mExt) 1)
                    (constNatHint nm (Just pMax.vExt) 1)
                    (constNatHint nm (Just pMax.prod.kExt) 1)
-                   1 lhsOp rhsOp partMaxSlot outStrideSl TF32 TF32 fpm epi fpc
+                   1 lhsOp rhsOp partMaxSlot outStrideSl TF32 TF32 epi fpc
           form = FormOnlineVocabStage1 cNumChunks pMax.invTempSlot pMax.softcapSlot pMax.maskSlot
                    partSumSlot partWSlot partArgmaxSlot chkFpc.allowFma
       Right (MkVerifiedContraction desc mExt pMax.vExt pMax.prod.kExt
@@ -1889,7 +1888,6 @@ parseSeededContraction fg =
             else Right ()
           checkRegionAndNodeClosure nm root rM rN [b.rk]
           let fpc = b.fpContract
-              fpm = fpContractToLegalityMode fpc
               lhsOp = MkContractionOperand b.lhsSlot AddrDirect (ReprDense b.inTy False)
                         (MkAxisDep True False True False 0)
               rhsOp = MkContractionOperand b.rhsSlot AddrDirect (ReprDense b.inTy (rhsStorageTrans b.rhsStorage))
@@ -1901,7 +1899,7 @@ parseSeededContraction fg =
                        (constNatHint nm (Just mExt) 1)
                        (constNatHint nm (Just nExt) 1)
                        (constNatHint nm (Just b.kExt) 1)
-                       1 lhsOp rhsOp outSlot outStrideSl outTy b.accTy fpm CEpiNone fpc
+                       1 lhsOp rhsOp outSlot outStrideSl outTy b.accTy CEpiNone fpc
           Right (MkVerifiedContraction desc mExt nExt b.kExt
                    b.lhsAff.strideId (rhsStorageStride b.kExt b.rhsStorage) outAff.strideId
                    FormDenseSingle b.rhsStorage b.inRounding, b.seedBits)
@@ -1969,7 +1967,6 @@ parseSeededContraction fg =
             else Right ()
           checkRegionAndNodeClosure nm root rM rN [gateB.rk, upB.rk]
           let fpc = meetFpContract gateB.fpContract upB.fpContract
-              fpm = fpContractToLegalityMode fpc
               lhsOp = MkContractionOperand gateB.lhsSlot AddrDirect (ReprDense gateB.inTy False)
                         (MkAxisDep True False True False 0)
               rhsOp = MkContractionOperand gateB.rhsSlot AddrDirect (ReprDense gateB.inTy (rhsStorageTrans gateB.rhsStorage))
@@ -1981,7 +1978,7 @@ parseSeededContraction fg =
                        (constNatHint nm (Just mExt) 1)
                        (constNatHint nm (Just nExt) 1)
                        (constNatHint nm (Just gateB.kExt) 1)
-                       1 lhsOp rhsOp outSlot outStrideSl outTy TF32 fpm CEpiGeGluHalf fpc
+                       1 lhsOp rhsOp outSlot outStrideSl outTy TF32 CEpiGeGluHalf fpc
               form = FormGateUpGeGlu upOffNode (constNatOpt nm upOffNode)
           Right (MkVerifiedContraction desc mExt nExt gateB.kExt
                    gateB.lhsAff.strideId (rhsStorageStride gateB.kExt gateB.rhsStorage) outAff.strideId
@@ -2365,14 +2362,13 @@ extractPackedContraction fg =
         kH  = constNatHint nm (Just kExt) kPerIter
         ro  = outTr.rowOffSlot <|> foldl (\a, lf => a <|> lf.trace.rowOffSlot) Nothing lhsLoads
         fpc = parseFpContract redNd.flags
-        fpm = fpContractToLegalityMode fpc
         stop : UOpNode -> Bool
         stop n = n.nodeId == redNd.nodeId || n.nodeId == mp || n.nodeId == np || isJust (rootSlot fg.root n)
     let Just epiNodes = postorder nm work stop [stVal]
           | Nothing => Left (RejectUnsupportedEpilogue "cyclic or incomplete value")
     let epi = if stVal == redNd.nodeId then CEpiNone else CEpiUOpNodes (map (.nodeId) epiNodes) (Just stVal)
     Right (MkContractionDesc mExt nExt (Just kExt) ro (Just mp) (Just np) (Just kp) (Just redNd.nodeId)
-             mH nH kH kPerIter lhsOp rhsOp outSl outTr.strideSlot val.ty redNd.ty fpm epi fpc)
+             mH nH kH kPerIter lhsOp rhsOp outSl outTr.strideSlot val.ty redNd.ty epi fpc)
   where
     operandValueLoadIds : ClassifiedOperand -> List UOpId
     operandValueLoadIds c =
@@ -2532,8 +2528,8 @@ extractContraction fg =
 candidateContractionSchedules : HwProfile -> ContractionDesc -> List ContractionSchedule
 candidateContractionSchedules hw desc =
   let packed         = isPackedRepr desc.lhs.repr || isPackedRepr desc.rhs.repr
-      canFactorScale = packed && desc.fpMode == FpAllowFmaReassoc && desc.fpContract.allowScaleFactor
-      mmaPolicy      = if desc.fpMode == FpAllowFmaReassoc
+      canFactorScale = packed && fpContractAllowsMma desc.fpContract && desc.fpContract.allowScaleFactor
+      mmaPolicy      = if fpContractAllowsMma desc.fpContract
                          then resolveMmaAccumPolicy desc.accTy desc.fpContract
                          else Nothing
       mk : Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Bool -> Bool -> Nat -> Nat -> Bool ->

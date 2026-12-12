@@ -1,10 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Closed scheduling language ADT, microarchitectural hardware roofline profiles
-||| parameterized by `UOp.TargetProofs.HwTarget`, and typed ML kernel shape descriptors.
-|||
-||| Zero stringly-typed symbols: every transformation step, hardware target, axis role,
-||| epilogue op, and associative reduction pair is a closed algebraic data type.
+||| Target resource profiles, contraction operands and arithmetic permissions.
 module UOp.Schedule.Spec
 
 import Data.Bits
@@ -19,7 +15,6 @@ import UOp.Types
 
 %default total
 
--- 1. Closed Hardware Target Identifier & Microarchitectural Roofline Profile
 
 ||| Cost models shared by targets in the same family.
 public export
@@ -146,106 +141,6 @@ hwProfileForTarget t =
     BackendPTX   => HwPtxSm86
     BackendLLVM  => if t.hasFastBmi2 then HwAmdZen3 else HwAppleM6
 
--- 2. Closed Scheduling Language ADT (Zero Strings, Zero New UOp Opcodes)
-
-||| Atomic schedule transformation steps over an ordered kernel loop nest.
-||| Every step lowers onto the existing 45-op UOp IR (`OpRange`, `OpReduce`,
-||| `OpAlloc AllocLocal`, `OpBarrier`, `AxisKind`, and node flags).
-public export
-data SchedStep : Type where
-  ||| Split spatial or tiled axis `axis` by tile factor `factor > 1`.
-  TileAxis           : (axis : Nat) -> (factor : Nat) -> SchedStep
-  ||| Split reduction axis `axis` by factor `factor > 1` (K-tiling / split-K).
-  SplitReduce        : (axis : Nat) -> (factor : Nat) -> SchedStep
-  ||| Loop interchange of axes `a` and `b`.
-  SwapAxes           : (a : Nat) -> (b : Nat) -> SchedStep
-  ||| Vectorize / SIMD-lane upcast axis `axis` by lane width `factor > 1`.
-  UpcastAxis         : (axis : Nat) -> (factor : Nat) -> SchedStep
-  ||| Register unroll axis `axis` by `factor > 1`.
-  UnrollAxis         : (axis : Nat) -> (factor : Nat) -> SchedStep
-  ||| Bind axis `axis` to a concrete hardware `AxisKind` from `UOp.Op`.
-  BindAxis           : (axis : Nat) -> (kind : AxisKind) -> SchedStep
-  ||| Stage operand `operand` tile into shared/threadgroup SRAM with row bank-pad
-  ||| delta `padElems` (e.g. `+1` for 32-bank conflict-free column access, or XOR swizzle).
-  StageShared        : (operand : Nat) -> (padElems : Nat) -> SchedStep
-  ||| Overlap `cp.async` staging across K-tile iterations with `stages >= 2` buffers.
-  DoubleBuffer       : (stages : Nat) -> SchedStep
-  ||| Map inner matrix multiply-accumulate onto hardware MMA tile `(m, n, k)`.
-  UseTensorCore      : (m : Nat) -> (n : Nat) -> (k : Nat) -> SchedStep
-  ||| Fuse consumer elementwise/activation epilogue `epilogueIdx` into producer store.
-  FuseEpilogue       : (epilogueIdx : Nat) -> SchedStep
-  ||| Fuse 2-pass associative reduction (`max`+`sum(exp)` / `mean`+`var`) into 1 pass.
-  OnlineReduceFusion : SchedStep
-
-public export
-Eq SchedStep where
-  TileAxis a1 f1       == TileAxis a2 f2       = a1 == a2 && f1 == f2
-  SplitReduce a1 f1    == SplitReduce a2 f2    = a1 == a2 && f1 == f2
-  SwapAxes a1 b1       == SwapAxes a2 b2       = a1 == a2 && b1 == b2
-  UpcastAxis a1 f1     == UpcastAxis a2 f2     = a1 == a2 && f1 == f2
-  UnrollAxis a1 f1     == UnrollAxis a2 f2     = a1 == a2 && f1 == f2
-  BindAxis a1 k1       == BindAxis a2 k2       = a1 == a2 && k1 == k2
-  StageShared o1 p1    == StageShared o2 p2    = o1 == o2 && p1 == p2
-  DoubleBuffer s1      == DoubleBuffer s2      = s1 == s2
-  UseTensorCore m1 n1 k1 == UseTensorCore m2 n2 k2 = m1 == m2 && n1 == n2 && k1 == k2
-  FuseEpilogue e1      == FuseEpilogue e2      = e1 == e2
-  OnlineReduceFusion   == OnlineReduceFusion   = True
-  _                    == _                    = False
-
-public export
-Show SchedStep where
-  show (TileAxis a f)        = "Tile(" ++ show a ++ "," ++ show f ++ ")"
-  show (SplitReduce a f)     = "SplitK(" ++ show a ++ "," ++ show f ++ ")"
-  show (SwapAxes a b)        = "Swap(" ++ show a ++ "," ++ show b ++ ")"
-  show (UpcastAxis a f)      = "Upcast(" ++ show a ++ "," ++ show f ++ ")"
-  show (UnrollAxis a f)      = "Unroll(" ++ show a ++ "," ++ show f ++ ")"
-  show (BindAxis a k)        = "Bind(" ++ show a ++ "," ++ axisKindName k ++ ")"
-  show (StageShared o p)     = "Shared(op" ++ show o ++ ",pad=" ++ show p ++ ")"
-  show (DoubleBuffer s)      = "DoubleBuf(" ++ show s ++ "x)"
-  show (UseTensorCore m n k) = "MMA(" ++ show m ++ "x" ++ show n ++ "x" ++ show k ++ ")"
-  show (FuseEpilogue e)      = "FuseEpi(" ++ show e ++ ")"
-  show OnlineReduceFusion    = "OnlineReduce"
-
--- 3. Typed Kernel Shape Descriptors & Standard ML Workloads
-
-public export
-data AxisRole = AxisSpatial | AxisReduction
-
-public export
-Eq AxisRole where
-  AxisSpatial   == AxisSpatial   = True
-  AxisReduction == AxisReduction = True
-  _             == _             = False
-
-||| Closed associative monoid pairs licensing 2-pass -> 1-pass online reduction fusion.
-public export
-data ReduceMonoidPair
-  = PairNone
-  | PairMaxSumExp        -- (max, sum(exp(x - m))) for Online Softmax & FlashAttention
-  | PairMeanM2           -- Welford (count, mean, M2) for 1-pass LayerNorm / RMSNorm
-  | PairMaxSumExpEntropy -- (max, sum(exp), sum(exp*(z-m))) + online weighted matmul (1-pass vocab)
-
-public export
-Eq ReduceMonoidPair where
-  PairNone             == PairNone             = True
-  PairMaxSumExp        == PairMaxSumExp        = True
-  PairMeanM2           == PairMeanM2           = True
-  PairMaxSumExpEntropy == PairMaxSumExpEntropy = True
-  _                    == _                    = False
-
-public export
-data EpilogueOp
-  = EpiBiasRelu
-  | EpiScaleMask
-  | EpiResidualAdd
-
-public export
-Eq EpilogueOp where
-  EpiBiasRelu    == EpiBiasRelu    = True
-  EpiScaleMask   == EpiScaleMask   = True
-  EpiResidualAdd == EpiResidualAdd = True
-  _              == _              = False
-
 public export
 data KernelKind
   = KGemm
@@ -289,30 +184,6 @@ Show KernelKind where
   show KFlashAttentionTile = "FlashAttn-Tile(16x16x1024x64,f16)"
 
 public export
-record AxisSpec where
-  constructor MkAxisSpec
-  extent       : Nat
-  role         : AxisRole
-  vectorizable : Bool
-
-public export
-Eq AxisSpec where
-  a == b = a.extent == b.extent && a.role == b.role && a.vectorizable == b.vectorizable
-
-public export
-record OperandSpec where
-  constructor MkOperandSpec
-  rowAxis   : Nat
-  colAxis   : Nat
-  elemBytes : Nat
-  isWeight  : Bool
-
-public export
-Eq OperandSpec where
-  a == b = a.rowAxis == b.rowAxis && a.colAxis == b.colAxis
-        && a.elemBytes == b.elemBytes && a.isWeight == b.isWeight
-
-public export
 tyElemBytes : Ty -> Nat
 tyElemBytes TBool        = 1
 tyElemBytes (TInt W8 _)  = 1
@@ -329,157 +200,11 @@ tyElemBytes TF32         = 4
 tyElemBytes TF64         = 8
 tyElemBytes _            = 8
 
-||| Complete static shape & algebraic metadata of a tensor kernel.
-public export
-record KernelShape where
-  constructor MkKernelShape
-  kind               : KernelKind
-  elemTy             : Ty
-  axes               : List AxisSpec
-  operands           : List OperandSpec
-  epilogues          : List EpilogueOp
-  reducePair         : ReduceMonoidPair
-  flopsPerIter       : Nat
-  hasDependentReduce : Bool
-  supportsMma        : Bool
-  hasQuadScoreMat    : Bool   -- True for Attention (N x N score matrix eliminated by SRAM tiling + online fusion)
-
-public export
-Eq KernelShape where
-  a == b = a.kind == b.kind
-        && a.elemTy == b.elemTy
-        && a.axes == b.axes
-        && a.operands == b.operands
-        && a.epilogues == b.epilogues
-        && a.reducePair == b.reducePair
-        && a.flopsPerIter == b.flopsPerIter
-        && a.hasDependentReduce == b.hasDependentReduce
-        && a.supportsMma == b.supportsMma
-        && a.hasQuadScoreMat == b.hasQuadScoreMat
-
--- Standard benchmark kernel shapes
-
-||| Dense GEMM: C[M, N] = A[M, K] * B[K, N] (1024x1024x1024 FP16).
-public export
-shapeGemm : KernelShape
-shapeGemm = MkKernelShape
-  KGemm TF16
-  [ MkAxisSpec 1024 AxisSpatial   False  -- 0: M
-  , MkAxisSpec 1024 AxisSpatial   True   -- 1: N (unit-stride coalesced)
-  , MkAxisSpec 1024 AxisReduction True   -- 2: K
-  ]
-  [ MkOperandSpec 0 2 2 False            -- op0: A[M, K]
-  , MkOperandSpec 2 1 2 True             -- op1: B[K, N]
-  ]
-  [] PairNone 2 False True False
-
-||| Low-latency Batch=1 LLM Decode GEMV: y[1, N] = x[1, K] * W[K, N] (1x4096x4096 FP16).
-public export
-shapeGemvBatch1 : KernelShape
-shapeGemvBatch1 = MkKernelShape
-  KGemvBatch1 TF16
-  [ MkAxisSpec 1    AxisSpatial   False  -- 0: M = 1 (batch=1 decode!)
-  , MkAxisSpec 4096 AxisSpatial   True   -- 1: N
-  , MkAxisSpec 4096 AxisReduction True   -- 2: K
-  ]
-  [ MkOperandSpec 0 2 2 False            -- op0: x[1, K]
-  , MkOperandSpec 2 1 2 True             -- op1: W[K, N]
-  ]
-  [] PairNone 2 False False False
-
-||| Fused GEMM + Bias + ReLU: C[M, N] = max(0, A[M, K] * B[K, N] + bias[N]) (512^3 FP16).
-public export
-shapeGemmBiasRelu : KernelShape
-shapeGemmBiasRelu = MkKernelShape
-  KGemmBiasRelu TF16
-  [ MkAxisSpec 512 AxisSpatial   False   -- 0: M
-  , MkAxisSpec 512 AxisSpatial   True    -- 1: N
-  , MkAxisSpec 512 AxisReduction True    -- 2: K
-  ]
-  [ MkOperandSpec 0 2 2 False            -- op0: A[M, K]
-  , MkOperandSpec 2 1 2 True             -- op1: B[K, N]
-  ]
-  [EpiBiasRelu] PairNone 2 False True False
-
-||| Row-wise Softmax over [64, 4096] FP32 (2-pass max + sum(exp) -> 1-pass online).
-public export
-shapeOnlineSoftmax : KernelShape
-shapeOnlineSoftmax = MkKernelShape
-  KOnlineSoftmax TF32
-  [ MkAxisSpec 64   AxisSpatial   False  -- 0: batch/row
-  , MkAxisSpec 4096 AxisReduction True   -- 1: sequence/vocab reduction
-  ]
-  [ MkOperandSpec 0 1 4 False            -- op0: X[B, L]
-  ]
-  [] PairMaxSumExp 5 True False False
-
-||| Row-wise LayerNorm over [64, 4096] FP32 (2-pass mean + var -> 1-pass Welford online).
-public export
-shapeLayerNorm : KernelShape
-shapeLayerNorm = MkKernelShape
-  KLayerNorm TF32
-  [ MkAxisSpec 64   AxisSpatial   False  -- 0: batch/row
-  , MkAxisSpec 4096 AxisReduction True   -- 1: hidden dim reduction
-  ]
-  [ MkOperandSpec 0 1 4 False            -- op0: X[B, H]
-  ]
-  [] PairMeanM2 6 True False False
-
-||| FlashAttention tile: O[B*H, N, D] = softmax(Q * K^T / sqrt(D)) * V
-||| with B*H = 256, N = 1024, D = 64, K-seq = 1024 (FP16).
-public export
-shapeFlashAttention : KernelShape
-shapeFlashAttention = MkKernelShape
-  KFlashAttentionTile TF16
-  [ MkAxisSpec 1024 AxisSpatial   False  -- 0: Q-seq (Br tiled)
-  , MkAxisSpec 64   AxisSpatial   True   -- 1: head-dim D
-  , MkAxisSpec 1024 AxisReduction True   -- 2: KV-seq (Bc tiled)
-  ]
-  [ MkOperandSpec 0 1 2 False            -- op0: Q[Br, D]
-  , MkOperandSpec 2 1 2 True             -- op1: K[Bc, D]
-  , MkOperandSpec 2 1 2 True             -- op2: V[Bc, D]
-  ]
-  [EpiScaleMask] PairMaxSumExp 4 False True True
-
-public export
-shapeForKind : KernelKind -> KernelShape
-shapeForKind KGemm               = shapeGemm
-shapeForKind KGemvBatch1         = shapeGemvBatch1
-shapeForKind KGemmBiasRelu       = shapeGemmBiasRelu
-shapeForKind KOnlineSoftmax      = shapeOnlineSoftmax
-shapeForKind KLayerNorm          = shapeLayerNorm
-shapeForKind KFlashAttentionTile = shapeFlashAttention
-
 public export
 replaceAt : Nat -> a -> List a -> List a
 replaceAt _     _ []        = []
 replaceAt Z     v (_ :: xs) = v :: xs
 replaceAt (S k) v (x :: xs) = x :: replaceAt k v xs
-
--- 4. Unified Representation-First Contraction IR & Schedule Facts (Zero New UOp Opcodes)
---    Captures dense GEMM, left-indexed gather-proj, right-indexed grouped MoE, and
---    dual-orientation tied vocabulary in one closed algebraic representation so
---    CPU (LLVM+Shard), Metal, PTX, and TPU StableHLO share one source of truth.
-
-||| Coarse legality projection of `FpContract` for schedule checking.
-||| - `FpExactOrder`: preserves IEEE-754 signed zeros (`-0.0`), exact K reduction
-|||   order, and unfactored per-element scaling (forbids hardware MMA).
-||| - `FpAllowFmaReassoc`: licenses hardware MMA (`simdgroup_float8x8` /
-|||   `mma.sync.aligned`) when both FMA contraction and reduction reassociation
-|||   are explicitly granted in `FpContract`.
-public export
-data FpContractMode = FpExactOrder | FpAllowFmaReassoc
-
-public export
-Eq FpContractMode where
-  FpExactOrder      == FpExactOrder      = True
-  FpAllowFmaReassoc == FpAllowFmaReassoc = True
-  _                 == _                 = False
-
-public export
-Show FpContractMode where
-  show FpExactOrder      = "fp-exact"
-  show FpAllowFmaReassoc = "fp-contract"
 
 -- Canonical zero-collision Bits16 NodeFlags arithmetic permission constants.
 -- Each bit grants one orthogonal relaxation; none implies another.
@@ -559,11 +284,6 @@ parseFpContract flags =
 public export
 fpContractAllowsMma : FpContract -> Bool
 fpContractAllowsMma c = c.allowFma && c.allowReassoc
-
-public export
-fpContractToLegalityMode : FpContract -> FpContractMode
-fpContractToLegalityMode c =
-  if fpContractAllowsMma c then FpAllowFmaReassoc else FpExactOrder
 
 public export
 fpContractName : FpContract -> String
@@ -771,7 +491,6 @@ record ContractionDesc where
   outStrideSlot : Maybe Nat         -- optional leading dimension N stride slot (if distinct from nExtent)
   outTy         : Ty
   accTy         : Ty
-  fpMode        : FpContractMode
   epilogue      : ContractionEpilogue
   fpContract    : FpContract
 
@@ -785,7 +504,7 @@ Eq ContractionDesc where
         && a.lhs == b.lhs && a.rhs == b.rhs
         && a.outBufSlot == b.outBufSlot && a.outStrideSlot == b.outStrideSlot
         && a.outTy == b.outTy && a.accTy == b.accTy
-        && a.fpMode == b.fpMode && a.epilogue == b.epilogue
+        && a.epilogue == b.epilogue
         && a.fpContract == b.fpContract
 
 ||| Closed backend execution tile strategy chosen by the scheduler for a `ContractionDesc`.
@@ -794,7 +513,7 @@ data ContractionTileKind
   = TileScalarExact       -- 1 thread/output fallback (no SRAM staging)
   | TileSimdgroupMma      -- Apple Silicon `simdgroup_float8x8` / `simdgroup_half8x8` cooperative MMA
   | TileAmpereMma         -- NVIDIA `sm_86` `mma.sync.aligned.m16n8k16` cooperative MMA
-  | TileCpuRegBlock       -- CPU NEON/AVX2 register-tiled MR x NR loop with scale-group coalescing
+  | TileCpuRegBlock       -- CPU register tiles over independent outputs
 
 public export
 Eq ContractionTileKind where
@@ -817,14 +536,13 @@ isMmaTileKind TileSimdgroupMma = True
 isMmaTileKind TileAmpereMma    = True
 isMmaTileKind _                = False
 
-||| Single source of truth for tile geometry, threadgroup launch shape, SRAM layout,
-||| and precision-legal optimizations emitted by CPU, Metal, PTX, and TPU backends.
+||| Physical loops and launch geometry for LLVM, Metal and PTX.
 public export
 record ContractionSchedule where
   constructor MkContractionSchedule
   tileM            : Nat
   tileN            : Nat
-  tileK            : Nat    -- logical K elements per tile step (multiple of 8/16/32)
+  tileK            : Nat    -- logical K elements per step, one for ordered CPU loops
   sgM              : Nat    -- simdgroup / warp grid rows
   sgN              : Nat    -- simdgroup / warp grid cols
   threadsX         : Nat    -- authoritative launch block dim X (fixes PTX .maxntid drift)
@@ -835,7 +553,7 @@ record ContractionSchedule where
   pipelineStages   : Nat    -- 1 (Metal/exact) or 2..4 (PTX cp.async)
   useXorSwizzle    : Bool
   tileKind         : ContractionTileKind
-  factorGroupScale : Bool   -- True ONLY under `FpAllowFmaReassoc`
+  factorGroupScale : Bool   -- requires explicit scale movement permission
   sharedBytes      : Nat
   regsPerThread    : Nat
   estDecodeOps     : Nat
@@ -993,7 +711,6 @@ Show WeightLayoutChoice where
         ++ ", totalNs=" ++ show c.totalAmortizedNs
         ++ ", reuse=" ++ show c.reuseCount ++ ")"
 
--- 5. Pure IEEE-754 Binary64 -> Binary32 Conversion
 
 ||| Pure bit-exact IEEE-754 binary64 -> binary32 round-to-nearest-even conversion.
 ||| Shared as a single source of truth by `UOp.Schedule.Search` (constant DAG

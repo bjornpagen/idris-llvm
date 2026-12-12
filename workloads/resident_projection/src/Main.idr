@@ -15,7 +15,7 @@ import System.File
 %default total
 
 usage : String
-usage = "resident_projection DIR cpu|metal|sm_86|tpu static|dynamic product|half|relaxed-half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments|scatter M K N"
+usage = "resident_projection DIR cpu|metal|sm_86|tpu static|dynamic product|relaxed-product|half|relaxed-half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments|scatter M K N"
 
 refuse : String -> Either Refusal a
 refuse msg = Left (MkRefusal msg "resident_projection" UnsupportedShape usage)
@@ -46,6 +46,7 @@ halfProduct policy m k n = Multiply HalfBits policy 0.0
 
 operation : String -> (m, k, n : Nat) -> Either Refusal ArrayCall
 operation "product" m k n = Right (Multiply Singles StrictOrder 0.0 (signal m k) (weights k n))
+operation "relaxed-product" m k n = Right (Multiply Singles relaxedMma 0.0 (signal m k) (weights k n))
 operation "half" m k n = Right (halfProduct StrictOrder m k n)
 operation "relaxed-half" m k n = Right (halfProduct relaxedMma m k n)
 operation "bf16" m k n = Right (Multiply BrainBits StrictOrder 0.0

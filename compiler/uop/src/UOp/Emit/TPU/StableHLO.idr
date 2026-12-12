@@ -696,30 +696,25 @@ staticExtentAllowZero nm fnName mUid =
 ||| Float `dot_general` on TPU MXU contracts mul+add AND reorders the K reduction,
 ||| so BOTH flags are required; exact integer `i32` contractions are associative
 ||| by algebra and need neither flag.
-requireDotArith : String -> Bool -> TpuArithContract -> FpContractMode -> Either TpuEmitErr TpuArithContract
-requireDotArith _    False _                      _ = Right ArithExactInt
-requireDotArith site True  ArithExactInt          _ =
+requireDotArith : String -> Bool -> TpuArithContract -> Either TpuEmitErr TpuArithContract
+requireDotArith _    False _ = Right ArithExactInt
+requireDotArith site True  ArithExactInt =
   refuse site RuleStrictFpOrder
     "integer-only arithmetic contract cannot license floating-point stablehlo.dot_general"
     "supply ArithFpContractReassoc (both nfFpContract 512 and nfReduceReassoc 4096) for float dot_general"
-requireDotArith site True  ArithFpExactOrder      _ =
+requireDotArith site True  ArithFpExactOrder =
   refuse site RuleStrictFpOrder
     "strict exact-order floating-point contraction cannot lower to unordered stablehlo.dot_general"
     "set both nfFpContract (512) and nfReduceReassoc (4096) on OpReduce to authorize MXU FMA contraction and K-reduction reordering"
-requireDotArith site True  ArithFpContractOnly    _ =
+requireDotArith site True  ArithFpContractOnly =
   refuse site RuleContractWithoutReassoc
     "nfFpContract (512) authorizes FMA contraction only, not K-reduction reordering in stablehlo.dot_general"
     "also set nfReduceReassoc (4096) on OpReduce to authorize MXU dot_general K-reduction reordering"
-requireDotArith site True  ArithFpReassocOnly     _ =
+requireDotArith site True  ArithFpReassocOnly =
   refuse site RuleReassocWithoutContract
     "nfReduceReassoc (4096) alone forbids multiply-add contraction performed by TPU MXU stablehlo.dot_general"
     "also set nfFpContract (512) alongside nfReduceReassoc (4096) on OpReduce to authorize MXU dot_general"
-requireDotArith site True  ArithFpContractReassoc fpMode =
-  if fpMode == FpAllowFmaReassoc
-    then Right ArithFpContractReassoc
-    else refuse site RuleStrictFpOrder
-           "contraction fpMode forbids lowering floating-point reduction to unordered stablehlo.dot_general"
-           "ensure OpReduce carries both nfFpContract (512) and nfReduceReassoc (4096)"
+requireDotArith _    True  ArithFpContractReassoc = Right ArithFpContractReassoc
 
 ||| Enforce strict separation between `nfFpContract` (512) and `nfReduceReassoc`
 ||| (4096) for tree-reordered `stablehlo.reduce`. Parallel `stablehlo.reduce` has
@@ -844,9 +839,8 @@ lowerDenseDot fg nm = do
     | Nothing => refuse fg.fnName RuleUnsupportedDType
                    ("unsupported TPU output dtype " ++ show d.outTy)
                    "use exact TPU output types (f32, bf16, f8E4M3FN, f8E5M2, or signed i32)"
-  let isFp  = tpuDTypeIsFloat inDt || tpuDTypeIsFloat accDt || tpuDTypeIsFloat outDt
-      arith = if isFp then tpuFpArithmetic d.fpContract else ArithExactInt
-  _ <- requireDotArith fg.fnName isFp arith d.fpMode
+  let isFp = tpuDTypeIsFloat inDt || tpuDTypeIsFloat accDt || tpuDTypeIsFloat outDt
+  arith <- requireDotArith fg.fnName isFp (tpuFpArithmetic d.fpContract)
   m <- staticExtentAllowZero nm fg.fnName d.mExtent
   n <- staticExtentAllowZero nm fg.fnName d.nExtent
   k <- staticExtentAllowZero nm fg.fnName d.kExtent
@@ -1312,7 +1306,7 @@ validateSubgraphInst site arith (ShloDotGeneral _ _ lhsTy _ rhsTy outTy _ _ _ _ 
            "emit explicit gather + bit extraction + codebook conversion + scaling before dot_general"
     else pure ()
   let isFp = tpuDTypeIsFloat lhsTy.dtype || tpuDTypeIsFloat rhsTy.dtype || tpuDTypeIsFloat outTy.dtype
-  _ <- requireDotArith site isFp arith FpAllowFmaReassoc
+  _ <- requireDotArith site isFp arith
   pure ()
 validateSubgraphInst site arith (ShloReduce _ _ _ srcTy _ _ _ outTy) = do
   let isFp = tpuDTypeIsFloat srcTy.dtype || tpuDTypeIsFloat outTy.dtype

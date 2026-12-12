@@ -2234,7 +2234,7 @@ scheduledContraction target fg ig = do
   Right vc <- pure (parseContractionGraph fg) | Left _ => Nothing
   let d = vc.desc
   (_, Unique) <- nthList d.outBufSlot fg.params | _ => Nothing
-  guard (d.fpMode == FpAllowFmaReassoc && fpContractAllowsMma d.fpContract)
+  guard (fpContractAllowsMma d.fpContract)
   guard (isNothing d.rowOffSlot && d.kElemsPerIter == 1)
   m   <- constInt64M ig vc.mExtent
   n   <- constInt64M ig vc.nExtent
