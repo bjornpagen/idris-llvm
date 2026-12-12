@@ -218,45 +218,25 @@ emitArrayUpdate lowerRgn fc nd srcs = do
           storeAt ctx newPhiVal ptr 0 al
     _ => recordError ctx.mod "OpArrayUpdate requires buffer and index operands"
 
-mulExtents : EmitCtx s -> LlvmVal -> List LlvmVal -> ST s LlvmVal
-mulExtents _   acc []        = pure acc
-mulExtents ctx acc (e :: es) = do
-  acc' <- emitBinOp ctx "mul" acc e
-  mulExtents ctx acc' es
-
 public export
-emitArrayBuild : LowerRegionFn s -> FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitArrayBuild lowerRgn fc nd exts = do
-  let ctx = fc.emit
-      bodyRgn = case nd.arg of ArgArrayBuild _ r => r; _ => 0
-  mrn <- lookupNatMap fc.rgnMap bodyRgn
-  case mrn of
-    Nothing => failEmitVal ctx "OpArrayBuild missing body region"
-    Just _  => do
-      let lays     = ctx.mod.layouts
-          elemTy   = elemTyOfBuf nd.ty
-          isObjArr = isObjectArrayTy nd.ty
-          hdrBytes : Nat = if isObjArr then 16 else 8
-          eb       = max (tyLayoutSize lays elemTy) 1
-          al       = max (alignBytes (tyLayoutAlign lays elemTy)) 1
-          eLlvm    = llvmTy lays elemTy
-      totalElems <- mulExtents ctx (ci64 1) exts
-      payload    <- emitBinOp ctx "mul" totalElems (ci64 eb)
-      allocBytes <- emitBinOp ctx "add" (ci64 hdrBytes) payload
-      cell       <- emitAllocCell ctx allocBytes
-      storeHeader ctx cell 1 0 False
-      whenST isObjArr $ do
-        storeInv ctx totalElems cell 8 8
-        whenST (length exts /= 1) $ do
-          dst <- gep8 ctx cell hdrBytes
-          emitMemSetZero ctx dst payload 8
-      case exts of
-        [e0] => do
-          emitCountedLoop fc bodyRgn e0 "ab" (Just eLlvm) AxisUpcast lowerRgn
-            (\_ => pure ())
-            (\_, iv, mVal, _ =>
-               whenJustST mVal (\v => do
-                 ep <- emitElemPtr ctx cell iv eb hdrBytes
-                 storeAt ctx v ep 0 al))
-          pure cell
-        _ => pure cell
+emitArrayBuild : LowerRegionFn s -> FnCtx s -> Ty -> RegionId -> LlvmVal -> ST s LlvmVal
+emitArrayBuild lowerRgn fc arrTy bodyRgn extent = do
+  let ctx      = fc.emit
+      lays     = ctx.mod.layouts
+      elemTy   = elemTyOfBuf arrTy
+      hdrBytes = arrayHeaderBytes arrTy
+      eb       = max (tyLayoutSize lays elemTy) 1
+      al       = max (alignBytes (tyLayoutAlign lays elemTy)) 1
+      eLlvm    = llvmTy lays elemTy
+  payload    <- emitBinOp ctx "mul" extent (ci64 eb)
+  allocBytes <- emitBinOp ctx "add" (ci64 hdrBytes) payload
+  cell       <- emitAllocCell ctx allocBytes
+  storeHeader ctx cell 1 0 False
+  whenST (isObjectArrayTy arrTy) (storeInv ctx extent cell 8 8)
+  emitCountedLoop fc bodyRgn extent "ab" (Just eLlvm) AxisUpcast lowerRgn
+    (\_ => pure ())
+    (\_, iv, mVal, _ =>
+       whenJustST mVal (\v => do
+         ep <- emitElemPtr ctx cell iv eb hdrBytes
+         storeAt ctx v ep 0 al))
+  pure cell

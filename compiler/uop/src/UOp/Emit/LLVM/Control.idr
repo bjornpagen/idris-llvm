@@ -482,9 +482,14 @@ mutual
                 OpMemoForce => case srcs of
                   (v0 :: _) => do v <- emitMemoForce emitCrashCall fc nd v0; bindVal fc uid v
                   []        => recordError ctx.mod "OpMemoForce missing thunk"
-                OpArrayBuild => do
-                  v <- emitArrayBuild lowerSub fc nd srcs
-                  bindVal fc uid v
+                -- A scalar has one element and no index. Higher ranks need
+                -- nested ranges to bind every index in the builder body.
+                OpArrayBuild => case (nd.arg, nd.ty, srcs) of
+                  (ArgArrayBuild 0 r, TArray 0 _, []) =>
+                    emitArrayBuild lowerSub fc nd.ty r (ci64 1) >>= bindVal fc uid
+                  (ArgArrayBuild 1 r, TArray 1 _, [extent]) =>
+                    emitArrayBuild lowerSub fc nd.ty r extent >>= bindVal fc uid
+                  _ => recordError ctx.mod "OpArrayBuild requires matching scalar or vector extents after Rangeify"
                 OpRange => case srcs of
                   (v0 :: _) => do emitRange lowerSub fc nd v0; bindVal fc uid unitVal
                   []        => recordError ctx.mod "OpRange missing extent"

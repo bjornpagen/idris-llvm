@@ -41,10 +41,17 @@ import UOp.Types
 
 %default covering
 
-zipFilter : List Bool -> List (Term vars) -> List Ty -> List (Term vars, Ty)
-zipFilter (True :: es)  (_ :: as) ts        = zipFilter es as ts
-zipFilter (False :: es) (a :: as) (t :: ts) = (a, t) :: zipFilter es as ts
-zipFilter _ _ _ = []
+-- Specialization can omit leading erased binders. Skipping a stored binder
+-- would pair the next argument with the wrong field type.
+ctorFields : CtorInfo -> List (Term vars) -> Maybe (List (Term vars, Ty))
+ctorFields ci args = go (minus (length ci.erasedPos) (length args)) ci.erasedPos args ci.fieldTys
+  where
+    go : Nat -> List Bool -> List (Term vars) -> List Ty -> Maybe (List (Term vars, Ty))
+    go (S k) (True :: es) as ts = go k es as ts
+    go Z (True :: es) (_ :: as) ts = go Z es as ts
+    go Z (False :: es) (a :: as) (t :: ts) = map ((a, t) ::) (go Z es as ts)
+    go Z [] [] [] = Just []
+    go _ _ _ _ = Nothing
 
 ||| Inject into or project out of a closed type-function union sum when a
 ||| statically refined branch meets a generalized type-function boundary.
@@ -266,12 +273,14 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
                                ok (emitCon sid uci.ctorId [innerU] b1)
                            _ => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " returns " ++ show innerTy ++ " outside union sum#" ++ show sid)
                                         "ensure the constructor has a concrete result type")
-                   else case find (\ci => ci.ctorName == fullN || ci.ctorId == cast tag) sinfo.ctors of
-                     Just ci =>
-                       let trimmed = drop (minus (length ci.erasedPos) (length args)) ci.erasedPos
-                       in bindL (lowerExprListH cb fc lenv (zipFilter trimmed args ci.fieldTys) b0) $ \(fUids, b1) =>
-                            ok (emitCon sid ci.ctorId fUids b1)
-                     Nothing => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " not found in sum#" ++ show sid)
+                   else case find (\ci => ci.ctorName == fullN && not ci.isImpossible) sinfo.ctors of
+                     Just ci => do
+                       Just fields <- pure (ctorFields ci args)
+                         | Nothing => failE (refuse RefUnsupported fc ("constructor argument mismatch for " ++ show fullN)
+                                        "check the constructor arguments and erased parameters")
+                       bindL (lowerExprListH cb fc lenv fields b0) $ \(fUids, b1) =>
+                         ok (emitCon sid ci.ctorId fUids b1)
+                     Nothing => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " unavailable in sum#" ++ show sid)
                                          "check constructor declaration and type arguments")
            TUnit => ok (emitConst CUnit b0)
            _     => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " has non-sum expected type " ++ show expTy)

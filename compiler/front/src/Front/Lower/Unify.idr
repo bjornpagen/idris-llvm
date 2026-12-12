@@ -10,6 +10,7 @@ import Core.Name.Scoped
 import Core.Primitives.Names
 import Core.TT
 import Core.TT.Binder
+import Core.TT.Primitive
 import Core.TT.Term
 import Data.List
 import Data.Maybe
@@ -144,13 +145,14 @@ mutual
   termKey (TDelayed _ _ t)             = "D(" ++ termKey t ++ ")"
   termKey (TDelay _ _ ty a)            = "d(" ++ termKey ty ++ "," ++ termKey a ++ ")"
   termKey (TForce _ _ t)               = "f(" ++ termKey t ++ ")"
-  termKey (PrimVal _ c)                = "C(" ++ show c ++ ")"
+  -- Numeric constants of different widths can have identical display text.
+  termKey (PrimVal _ c)                = "C(" ++ maybe "Type" show (primType c) ++ "," ++ show c ++ ")"
   termKey (Erased _ (Dotted t))        = termKey t
   termKey (Erased _ _)                 = "_"
   termKey (TType _ _)                  = "T"
 
   rigTag : RigCount -> String
-  rigTag r = if isErased r then "0" else "1"
+  rigTag r = if isErased r then "0" else if isLinear r then "1" else "w"
 
   termKeyList : List (Term vars) -> String
   termKeyList []        = ""
