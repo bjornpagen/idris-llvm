@@ -8,8 +8,8 @@
 //! `rustc` [`ProbeReport`] output.
 
 use crate::extract_wire::{
-    ExtractedAbi, ExtractedArgAbi, ExtractedCall, ExtractedLifetimeOrigin, ExtractedTy,
-    ProbeReport, RefKind,
+    Extension, ExtractedAbi, ExtractedArgAbi, ExtractedCall, ExtractedLifetimeOrigin, ExtractedTy,
+    Passing, ProbeReport, RefKind,
 };
 use crate::manifest::{GenericArgSpec, ImportSpec, Manifest, ResultAnnotation};
 use crate::refusal::{Refusal, RefusalReason};
@@ -138,8 +138,48 @@ impl AbiScalar {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeScalar {
+    Plain(AbiScalar),
+    ZeroExt8,
+    SignExt8,
+    ZeroExt16,
+    SignExt16,
+    ZeroExt32,
+    SignExt32,
+}
+
+impl ExtractedArgAbi {
+    /// Match the physical wrapper type exactly. Semantic widening belongs
+    /// in the wrapper, so usize and bool are never substitutes here.
+    pub fn native_scalar(&self, expected: AbiScalar) -> Option<NativeScalar> {
+        let Passing::Direct(ty, ext) = self.passing else {
+            return None;
+        };
+        if ty.transport() != expected {
+            return None;
+        }
+        use NativeScalar::*;
+        use ScalarTy::*;
+        let (bytes, pass) = match (ty, ext) {
+            (U8 | I8, Extension::None) => (1, Plain(expected)),
+            (U16 | I16, Extension::None) => (2, Plain(expected)),
+            (U32 | I32, Extension::None) => (4, Plain(expected)),
+            (U64 | I64 | F64, Extension::None) => (8, Plain(expected)),
+            (U8, Extension::Zero) => (1, ZeroExt8),
+            (I8, Extension::Sign) => (1, SignExt8),
+            (U16, Extension::Zero) => (2, ZeroExt16),
+            (I16, Extension::Sign) => (2, SignExt16),
+            (U32, Extension::Zero) => (4, ZeroExt32),
+            (I32, Extension::Sign) => (4, SignExt32),
+            _ => return None,
+        };
+        (self.size_bytes == bytes).then_some(pass)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeOperand {
-    Copy(AbiScalar),
+    Copy(NativeScalar),
     /// One borrow with a mandatory extent, passed as an object and an i64 byte count.
     BorrowedSlice,
 }
@@ -147,7 +187,7 @@ pub enum NativeOperand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeResult {
     Unit,
-    Scalar(AbiScalar),
+    Scalar(NativeScalar),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,48 +336,6 @@ pub struct TargetProfile {
     pub native_buffer_header_bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AbiSummary {
-    pub conv: String,
-    pub can_unwind: bool,
-    pub fixed_count: usize,
-    pub args: Vec<ArgAbi>,
-    pub ret: ArgAbi,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArgAbi {
-    pub ty_display: String,
-    pub size_bytes: u64,
-    pub align_bytes: u64,
-    pub backend_repr: String,
-    pub pass_mode: String,
-}
-
-impl From<&ExtractedAbi> for AbiSummary {
-    fn from(a: &ExtractedAbi) -> Self {
-        Self {
-            conv: a.conv.clone(),
-            can_unwind: a.can_unwind,
-            fixed_count: a.fixed_count,
-            args: a.args.iter().map(ArgAbi::from).collect(),
-            ret: ArgAbi::from(&a.ret),
-        }
-    }
-}
-
-impl From<&ExtractedArgAbi> for ArgAbi {
-    fn from(a: &ExtractedArgAbi) -> Self {
-        Self {
-            ty_display: a.ty_display.clone(),
-            size_bytes: a.size_bytes,
-            align_bytes: a.align_bytes,
-            backend_repr: a.backend_repr.clone(),
-            pass_mode: a.pass_mode.clone(),
-        }
-    }
-}
-
 /// Checked, normalized, monomorphic operation bound to real `rustc` evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedOperation {
@@ -362,7 +360,7 @@ pub struct VerifiedOperation {
     pub borrow_origin: BorrowOrigin,
     pub effects: EffectProfile,
     pub mem_access: MemAccess,
-    pub callee_abi: AbiSummary,
+    pub callee_abi: ExtractedAbi,
 }
 
 /// Registered opaque Rust-owned handle family discovered across the contract.
@@ -391,33 +389,6 @@ pub struct SealedContract {
     pub operations: Vec<VerifiedOperation>,
     /// Canonical SHA-256 digest of the entire contract (excluding this field).
     pub contract_sha256: String,
-}
-
-impl NativeDescriptor {
-    pub fn agrees_with(&self, abi: &crate::ExtractedAbi) -> bool {
-        let mut args = abi.args.iter();
-        abi.conv == "C"
-            && !abi.can_unwind
-            && abi.fixed_count == abi.args.len()
-            && self.operands.iter().all(|operand| match operand {
-                NativeOperand::Copy(s) => {
-                    args.next().is_some_and(|a| a.ty_display == s.rust_name())
-                }
-                NativeOperand::BorrowedSlice => {
-                    args.next()
-                        .is_some_and(|a| a.ty_display == "*const u8" && a.size_bytes == 8)
-                        && args
-                            .next()
-                            .is_some_and(|a| a.ty_display == AbiScalar::I64.rust_name())
-                }
-            })
-            && args.next().is_none()
-            && abi.ret.ty_display
-                == match self.result {
-                    NativeResult::Unit => "()",
-                    NativeResult::Scalar(scalar) => scalar.rust_name(),
-                }
-    }
 }
 
 /// MachineFrameInfo for one wrapper before final linking. This cannot certify
@@ -830,7 +801,7 @@ fn verify_operation(
         borrow_origin,
         effects: EffectProfile::CONSERVATIVE_ALL,
         mem_access: MemAccess::MemWrite,
-        callee_abi: AbiSummary::from(&ex.abi),
+        callee_abi: ex.abi.clone(),
     })
 }
 

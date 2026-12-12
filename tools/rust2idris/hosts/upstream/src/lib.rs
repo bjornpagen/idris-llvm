@@ -9,36 +9,21 @@
 //! relocatable package-local environment helper so downstream executables run from
 //! outside the generation and build directories.
 
-use r2i_contract::{Refusal, RefusalReason, SealedContract};
+use r2i_cargo::AdapterBuild;
+use r2i_contract::{Refusal, RefusalReason, WrapperVerifyReport};
 use r2i_idris::generate_chez_package;
 use r2i_rust::generate_chez_crate;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[derive(Debug, Clone)]
-pub struct UpstreamHostTools {
-    pub cargo: PathBuf,
-    pub rustc: PathBuf,
-    pub rust_sysroot: PathBuf,
-    pub llvm_bin: PathBuf,
-    pub idris2: PathBuf,
-    pub chez: PathBuf,
-}
-
-#[derive(Debug, Clone)]
-pub struct UpstreamBuildResult {
-    pub rust_crate_dir: PathBuf,
-    pub rust_crate_name: String,
-    pub rust_target_dir: PathBuf,
-}
-
 pub fn build_upstream_chez(
-    contract: &SealedContract,
+    build: &AdapterBuild<'_>,
     dependencies_toml: &str,
     consumer_lock: &Path,
     staging_dir: &Path,
-    tools: &UpstreamHostTools,
-) -> Result<UpstreamBuildResult, Refusal> {
+) -> Result<WrapperVerifyReport, Refusal> {
+    let contract = build.contract;
+    let tools = build.tools;
     let upstream_dir = staging_dir.join("upstream");
     let rust_dir = upstream_dir.join("rust-bridge");
     let rust_src = rust_dir.join("src");
@@ -96,34 +81,33 @@ pub fn build_upstream_chez(
         .arg(&rust_target_dir)
         .arg("--offline")
         .arg("--release")
-        .env("RUSTC", &tools.rustc)
-        .env("RUST_SYSROOT", &tools.rust_sysroot)
         .env("RUSTFLAGS", rustflags);
     if clang.exists() {
         build_cmd.env(&linker_env_key, &clang);
     }
 
-    let build_out = build_cmd.output().map_err(|e| {
-        Refusal::new(
-            format!("failed to build generated Chez cdylib: {e}"),
-            rust_dir.display().to_string(),
-            RefusalReason::BuildFailed,
-            "verify pinned cargo, rustc, and clang/lld are available",
-        )
-    })?;
-    if !build_out.status.success() {
-        return Err(Refusal::new(
-            format!(
-                "generated Chez cdylib `{}` failed to compile",
-                generated_rust.crate_name
-            ),
-            rust_dir.display().to_string(),
-            RefusalReason::BuildFailed,
-            "inspect generated Rust adapter compiler diagnostics",
-        )
-        .with_notes(vec![
-            String::from_utf8_lossy(&build_out.stderr).trim().to_owned(),
-        ]));
+    let report = build.compile(
+        &mut build_cmd,
+        &generated_rust.crate_name,
+        &rust_dir,
+        &rust_target_dir,
+    )?;
+    for op in &contract.operations {
+        if !report
+            .wrappers
+            .iter()
+            .any(|w| w.symbol_name == op.symbol_name)
+        {
+            return Err(Refusal::new(
+                format!(
+                    "compiled wrapper crate missing exported symbol `{}`",
+                    op.symbol_name
+                ),
+                rust_dir.display().to_string(),
+                RefusalReason::AbiMismatch,
+                "verify generated adapter exports all contract symbols",
+            ));
+        }
     }
 
     let dylib_ext = if contract.target.rust_triple.contains("apple-darwin") {
@@ -224,11 +208,8 @@ exec "$@"
 "#;
     std::fs::write(upstream_dir.join("with-package.sh"), env_sh).map_err(io_fail)?;
 
-    Ok(UpstreamBuildResult {
-        rust_crate_dir: rust_dir,
-        rust_crate_name: generated_rust.crate_name,
-        rust_target_dir,
-    })
+    std::fs::remove_dir_all(rust_target_dir).map_err(io_fail)?;
+    Ok(report)
 }
 
 fn detect_stock_idris_libdir(idris2: &Path) -> Result<PathBuf, Refusal> {

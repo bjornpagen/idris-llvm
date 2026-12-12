@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+r2i-cargo.workspace = true
 r2i-contract.workspace = true
 r2i-rust.workspace = true
-serde.workspace = true
 serde_json.workspace = true

@@ -555,93 +555,80 @@ pub fn extract_and_seal(
     )
 }
 
-/// Compile a generated Rust wrapper crate under `VerifyWrappers` mode to record and check
-/// the actual `extern "C"` ABI of every emitted `r2i_*` symbol.
-pub fn verify_wrapper_crate(
-    wrapper_dir: &Path,
-    crate_name: &str,
-    tc: &ToolchainPaths,
-    extractor_bin: &Path,
-    target_dir: &Path,
-) -> Result<WrapperVerifyReport, Refusal> {
-    let req = ProbeRequest {
-        probe_crate: crate_name.to_owned(),
-        mode: ExtractMode::VerifyWrappers,
-        items: Vec::new(),
-    };
-    std::fs::create_dir_all(target_dir).map_err(|e| {
-        Refusal::new(
-            e.to_string(),
-            target_dir.display().to_string(),
-            RefusalReason::BuildFailed,
-            "check wrapper build directory",
-        )
-    })?;
-    let req_path = target_dir.join("verify-request.json");
-    let out_path = target_dir.join("verify-report.json");
-    std::fs::write(&req_path, request_json(&req)?).map_err(|e| {
-        Refusal::new(
-            format!("cannot write wrapper verify request: {e}"),
-            req_path.display().to_string(),
-            RefusalReason::BuildFailed,
-            "check staging directory permissions",
-        )
-    })?;
+/// Capture the ABI during the very invocation that emits each adapter.
+/// The native leaf is a dependency of the static library, so a workspace
+/// wrapper alone would miss it.
+pub struct AdapterBuild<'a> {
+    pub tools: &'a ToolchainPaths,
+    pub extractor: &'a Path,
+    pub contract: &'a SealedContract,
+}
 
-    let output = Command::new(&tc.cargo)
-        .arg("check")
-        .arg("--manifest-path")
-        .arg(wrapper_dir.join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(target_dir)
-        .arg("--offline")
-        .arg("--release")
-        .arg("--message-format=json")
-        .env("RUSTC", &tc.rustc)
-        .env("RUSTC_WORKSPACE_WRAPPER", extractor_bin)
-        .env("RUST_SYSROOT", &tc.rust_sysroot)
-        .env("R2I_EXTRACT_REQUEST", &req_path)
-        .env("R2I_EXTRACT_OUTPUT", &out_path)
-        .env("R2I_RUSTC_VERSION", &tc.rustc_version)
-        .env("RUSTFLAGS", "-Dwarnings")
-        .output()
-        .map_err(|e| {
+impl AdapterBuild<'_> {
+    pub fn compile(
+        &self,
+        command: &mut Command,
+        crate_name: &str,
+        wrapper_dir: &Path,
+        target_dir: &Path,
+    ) -> Result<WrapperVerifyReport, Refusal> {
+        let problem = |what: String| {
             Refusal::new(
-                format!("failed to run wrapper ABI check: {e}"),
+                what,
                 wrapper_dir.display().to_string(),
                 RefusalReason::BuildFailed,
-                "verify generated wrapper crate compiles under pinned rustc",
+                "inspect the generated adapter and pinned compiler diagnostics",
             )
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        return Err(Refusal::new(
-            format!("generated wrapper crate `{crate_name}` failed compiler/ABI check"),
-            wrapper_dir.display().to_string(),
-            RefusalReason::AbiMismatch,
-            "inspect the rustc diagnostics in notes",
-        )
-        .with_notes(vec![stderr, stdout]));
+        };
+        let io = |err: std::io::Error| problem(err.to_string());
+        std::fs::create_dir_all(target_dir).map_err(io)?;
+        let dir = target_dir.canonicalize().map_err(io)?;
+        let req_path = dir.join("verify-request.json");
+        let out_path = dir.join("verify-report.json");
+        let req = ProbeRequest {
+            probe_crate: crate_name.to_owned(),
+            mode: ExtractMode::VerifyWrappers,
+            items: Vec::new(),
+        };
+        std::fs::write(&req_path, request_json(&req)?).map_err(io)?;
+        let output = command
+            .env("RUSTC", &self.tools.rustc)
+            .env("RUST_SYSROOT", &self.tools.rust_sysroot)
+            .env("RUSTC_WRAPPER", self.extractor)
+            .env("RUSTC_WORKSPACE_WRAPPER", "")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env("R2I_WRAPPER_DIR", wrapper_dir.canonicalize().map_err(io)?)
+            .env("R2I_EXTRACT_REQUEST", &req_path)
+            .env("R2I_EXTRACT_OUTPUT", &out_path)
+            .env("R2I_RUSTC_VERSION", &self.tools.rustc_version)
+            .output()
+            .map_err(io)?;
+        if !output.status.success() {
+            return Err(problem(format!(
+                "generated adapter `{crate_name}` failed compilation"
+            ))
+            .with_notes(vec![
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            ]));
+        }
+        let bytes = std::fs::read(&out_path)
+            .map_err(|e| problem(format!("no ABI report from `{crate_name}`: {e}")))?;
+        let report: WrapperVerifyReport = serde_json::from_slice(&bytes)
+            .map_err(|e| problem(format!("invalid ABI report from `{crate_name}`: {e}")))?;
+        if report.target_llvm != self.contract.target.llvm_target
+            || report.target_data_layout != self.contract.target.data_layout
+            || report.rustc_version != self.contract.rustc_version
+        {
+            return Err(Refusal::new(
+                "wrapper compiler or target differs from the selected Rust API",
+                &self.contract.module,
+                RefusalReason::TargetMismatch,
+                "generate all artifacts under the same target profile",
+            ));
+        }
+        Ok(report)
     }
-
-    let report_text = std::fs::read_to_string(&out_path).map_err(|e| {
-        Refusal::new(
-            format!("wrapper ABI verification produced no report: {e}"),
-            out_path.display().to_string(),
-            RefusalReason::AbiMismatch,
-            "force a fresh wrapper check without stale target artifacts",
-        )
-    })?;
-    serde_json::from_str(&report_text).map_err(|e| {
-        Refusal::new(
-            format!("invalid wrapper ABI verification JSON: {e}"),
-            out_path.display().to_string(),
-            RefusalReason::AbiMismatch,
-            "inspect verify-report.json",
-        )
-    })
 }
 
 fn request_json(req: &ProbeRequest) -> Result<Vec<u8>, Refusal> {

@@ -133,14 +133,31 @@ pub enum ExtractedLifetimeOrigin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedAbi {
     pub conv: String,
+    pub fixed_c: bool,
     pub can_unwind: bool,
     pub fixed_count: usize,
     pub args: Vec<ExtractedArgAbi>,
     pub ret: ExtractedArgAbi,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Extension {
+    None,
+    Sign,
+    Zero,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Passing {
+    Unit,
+    Direct(ScalarTy, Extension),
+    ConstBytes,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedArgAbi {
+    pub passing: Passing,
     pub ty_display: String,
     pub size_bytes: u64,
     pub align_bytes: u64,

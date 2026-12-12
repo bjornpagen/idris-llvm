@@ -3,11 +3,13 @@
 
 #![feature(rustc_private)]
 
+extern crate rustc_abi;
 extern crate rustc_driver;
 extern crate rustc_hir;
 extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_span;
+extern crate rustc_target;
 extern crate rustc_trait_selection;
 
 use rustc_driver::{Callbacks, Compilation};
@@ -16,6 +18,7 @@ use rustc_interface::interface::Compiler;
 use rustc_middle::ty::{self, Instance, Mutability, RegionKind, Ty, TyCtxt, TypingEnv};
 use rustc_span::def_id::{CRATE_DEF_ID, DefId, LocalDefId};
 use rustc_span::sym;
+use rustc_target::callconv::{ArgAbi, ArgExtension, PassMode};
 use rustc_trait_selection::infer::{InferCtxtExt, TyCtxtInferExt};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -378,7 +381,11 @@ fn emit_opaque_adt_json<'tcx>(
     let hash = format!("{:?}", tcx.type_id_hash(adt_ty));
     let needs_drop = adt_ty.needs_drop(tcx, env);
     let (infcx, param_env) = tcx.infer_ctxt().build_with_typing_env(env);
-    let proves = |id| infcx.type_implements_trait(id, [adt_ty], param_env).must_apply_modulo_regions();
+    let proves = |id| {
+        infcx
+            .type_implements_trait(id, [adt_ty], param_env)
+            .must_apply_modulo_regions()
+    };
     let is_send = tcx.get_diagnostic_item(sym::Send).is_some_and(proves);
     let is_sync = tcx.lang_items().sync_trait().is_some_and(proves);
     let by_ref_json = by_ref.unwrap_or("null");
@@ -390,39 +397,53 @@ fn emit_opaque_adt_json<'tcx>(
     )
 }
 
+// Classify the adjusted, target-specific ABI. Source types alone do not
+// distinguish a bare integer register from a sign- or zero-extended one.
+fn arg_json<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>) -> String {
+    let ty = arg.layout.ty;
+    let passing = match &arg.mode {
+        PassMode::Ignore if ty.is_unit() => json_escape("Unit"),
+        PassMode::Direct(attrs) => match (ty.kind(), attrs.arg_ext) {
+            (ty::RawPtr(elem, Mutability::Not), ArgExtension::None)
+                if matches!(elem.kind(), ty::Uint(ty::UintTy::U8)) =>
+            {
+                json_escape("ConstBytes")
+            }
+            _ => match scalar_variant(ty) {
+                Some(s) => {
+                    let ext = match attrs.arg_ext {
+                        ArgExtension::None => "None",
+                        ArgExtension::Zext => "Zero",
+                        ArgExtension::Sext => "Sign",
+                    };
+                    format!("{{\"Direct\":[\"{s}\",\"{ext}\"]}}")
+                }
+                None => json_escape("Other"),
+            },
+        },
+        _ => json_escape("Other"),
+    };
+    format!(
+        "{{\"passing\":{passing},\"ty_display\":{},\"size_bytes\":{},\"align_bytes\":{},\"backend_repr\":{},\"pass_mode\":{}}}",
+        json_escape(&format!("{ty:?}")),
+        arg.layout.size.bytes(),
+        arg.layout.align.abi.bytes(),
+        json_escape(&format!("{:?}", arg.layout.backend_repr)),
+        json_escape(&format!("{:?}", arg.mode)),
+    )
+}
+
 fn abi_json<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<String, String> {
     let env = TypingEnv::fully_monomorphized();
     let abi = tcx
         .fn_abi_of_instance(env.as_query_input((instance, ty::List::empty())))
         .map_err(|e| format!("fn_abi_of_instance failed: {e:?}"))?;
 
-    let mut args_json = Vec::with_capacity(abi.args.len());
-    for arg in abi.args.iter() {
-        let layout = tcx
-            .layout_of(env.as_query_input(arg.layout.ty))
-            .map_err(|e| format!("layout_of failed: {e:?}"))?;
-        args_json.push(format!(
-            "{{\"ty_display\":{},\"size_bytes\":{},\"align_bytes\":{},\"backend_repr\":{},\"pass_mode\":{}}}",
-            json_escape(&format!("{:?}", arg.layout.ty)),
-            layout.size.bytes(),
-            layout.align.abi.bytes(),
-            json_escape(&format!("{:?}", layout.backend_repr)),
-            json_escape(&format!("{:?}", arg.mode)),
-        ));
-    }
-    let ret_layout = tcx
-        .layout_of(env.as_query_input(abi.ret.layout.ty))
-        .map_err(|e| format!("layout_of(ret) failed: {e:?}"))?;
-    let ret_json = format!(
-        "{{\"ty_display\":{},\"size_bytes\":{},\"align_bytes\":{},\"backend_repr\":{},\"pass_mode\":{}}}",
-        json_escape(&format!("{:?}", abi.ret.layout.ty)),
-        ret_layout.size.bytes(),
-        ret_layout.align.abi.bytes(),
-        json_escape(&format!("{:?}", ret_layout.backend_repr)),
-        json_escape(&format!("{:?}", abi.ret.mode)),
-    );
+    let args_json = abi.args.iter().map(arg_json).collect::<Vec<_>>();
+    let ret_json = arg_json(&abi.ret);
+    let fixed_c = matches!(abi.conv, rustc_abi::CanonAbi::C) && !abi.c_variadic;
     Ok(format!(
-        "{{\"conv\":{},\"can_unwind\":{},\"fixed_count\":{},\"args\":[{}],\"ret\":{ret_json}}}",
+        "{{\"conv\":{},\"fixed_c\":{fixed_c},\"can_unwind\":{},\"fixed_count\":{},\"args\":[{}],\"ret\":{ret_json}}}",
         json_escape(&format!("{:?}", abi.conv)),
         abi.can_unwind,
         abi.fixed_count,
@@ -584,6 +605,16 @@ impl Callbacks for ExtractorDriver {
     fn after_analysis<'tcx>(&mut self, _compiler: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         let crate_name = tcx.crate_name(CRATE_DEF_ID.to_def_id().krate);
         if crate_name.as_str() != self.req.probe_crate {
+            return Compilation::Continue;
+        }
+        // A dependency can share the wrapper's crate name. Only the
+        // generated package whose archive we are building owns the report.
+        if let Some(dir) = std::env::var_os("R2I_WRAPPER_DIR")
+            && std::env::var_os("CARGO_MANIFEST_DIR")
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .as_deref()
+                != Some(std::path::Path::new(&dir))
+        {
             return Compilation::Continue;
         }
         self.output = Some(match self.req.mode {

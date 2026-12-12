@@ -4,33 +4,27 @@
 //! Native `idris-llvm` sealed descriptor emitter, LLVM 24 binary bitcode verifier,
 //! and frame inspector for generated leaf functions.
 
+use r2i_cargo::AdapterBuild;
 use r2i_contract::{
-    AbiScalar, FrameObservation, NATIVE_BUFFER_HEADER_BYTES, NativeDescriptor, NativeOperand,
-    NativeResult, ParamContract, Refusal, RefusalReason, ReturnContract, SealedContract,
-    VerifiedOperation,
+    AbiScalar, ExtractedAbi, FrameObservation, NATIVE_BUFFER_HEADER_BYTES, NativeDescriptor,
+    NativeOperand, NativeResult, NativeScalar, ParamContract, Passing, Refusal, RefusalReason,
+    ReturnContract, SealedContract, VerifiedOperation, WrapperVerifyReport,
 };
 use r2i_rust::{
     contract_supports_no_std, generate_native_leaf_crate, generate_native_staticlib_crate,
 };
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-#[derive(Debug, Clone)]
-pub struct NativeHostTools {
-    pub cargo: PathBuf,
-    pub rustc: PathBuf,
-    pub rust_sysroot: PathBuf,
-    pub llvm_bin: PathBuf,
-}
-
 pub fn build_native_artifacts(
-    contract: &SealedContract,
+    build: &AdapterBuild<'_>,
     dependencies_toml: &str,
     consumer_lock: &Path,
     staging_dir: &Path,
-    tools: &NativeHostTools,
-) -> Result<(String, Vec<NativeDescriptor>), Refusal> {
+) -> Result<WrapperVerifyReport, Refusal> {
+    let contract = build.contract;
+    let tools = build.tools;
     let native_dir = staging_dir.join("native");
     let leaf_dir = native_dir.join("leaf");
     let leaf_src = leaf_dir.join("src");
@@ -57,10 +51,11 @@ pub fn build_native_artifacts(
     std::fs::write(static_src.join("lib.rs"), &top.lib_rs).map_err(io_fail)?;
 
     let rustflags = format!(
-        "-Clinker-plugin-lto -Ctarget-cpu={} -Ccodegen-units=1 -Cpanic=abort",
+        "-Dwarnings -Clinker-plugin-lto -Ctarget-cpu={} -Ccodegen-units=1 -Cpanic=abort",
         contract.target.cpu
     );
-    let build_out = Command::new(&tools.cargo)
+    let mut command = Command::new(&tools.cargo);
+    command
         .arg("rustc")
         .arg("--manifest-path")
         .arg(static_dir.join("Cargo.toml"))
@@ -72,31 +67,9 @@ pub fn build_native_artifacts(
         .arg("--offline")
         .arg("--release")
         .arg("--")
-        .arg("-Dwarnings")
         .arg("--emit=llvm-bc")
-        .env("RUSTC", &tools.rustc)
-        .env("RUST_SYSROOT", &tools.rust_sysroot)
-        .env("RUSTFLAGS", &rustflags)
-        .output()
-        .map_err(|e| {
-            Refusal::new(
-                format!("failed to invoke cargo rustc for native staticlib: {e}"),
-                static_dir.display().to_string(),
-                RefusalReason::BuildFailed,
-                "verify pinned cargo and rustc are available",
-            )
-        })?;
-    if !build_out.status.success() {
-        return Err(Refusal::new(
-            format!("native staticlib `{}` failed compilation", top.crate_name),
-            static_dir.display().to_string(),
-            RefusalReason::BuildFailed,
-            "inspect rustc stderr notes",
-        )
-        .with_notes(vec![
-            String::from_utf8_lossy(&build_out.stderr).trim().to_owned(),
-        ]));
-    }
+        .env("RUSTFLAGS", &rustflags);
+    let report = build.compile(&mut command, &leaf.crate_name, &leaf_dir, &cargo_target)?;
 
     let archive_name = format!("lib{}.a", top.lib_stem);
     let built_archive = cargo_target.join("release").join(&archive_name);
@@ -171,6 +144,17 @@ pub fn build_native_artifacts(
         }
     }
 
+    let mut wrappers = BTreeMap::new();
+    for entry in &report.wrappers {
+        if wrappers.insert(&entry.symbol_name, &entry.abi).is_some() {
+            return Err(Refusal::new(
+                "ambiguous native wrapper ABI",
+                &entry.symbol_name,
+                RefusalReason::AbiMismatch,
+                "each wrapper must have a unique export",
+            ));
+        }
+    }
     let descriptors: Vec<NativeDescriptor> = contract
         .operations
         .iter()
@@ -178,12 +162,20 @@ pub fn build_native_artifacts(
             let local_frame = stack_facts.get(&op.symbol_name).copied().ok_or_else(|| {
                 Refusal::new(
                     format!("missing or incomplete machine frame for {}", op.as_name),
-                    staged_archive.display().to_string(),
+                    native_dir.display().to_string(),
                     RefusalReason::AbiMismatch,
                     "check the leaf export and pinned LLVM target",
                 )
             })?;
-            build_descriptor(contract, op, local_frame)
+            let abi = wrappers.get(&op.symbol_name).ok_or_else(|| {
+                Refusal::new(
+                    "missing native wrapper ABI",
+                    &op.as_name,
+                    RefusalReason::AbiMismatch,
+                    "check the leaf export",
+                )
+            })?;
+            build_descriptor(contract, op, local_frame, abi)
         })
         .collect::<Result<_, Refusal>>()?;
 
@@ -197,7 +189,8 @@ pub fn build_native_artifacts(
     })?;
     std::fs::write(native_dir.join("native-descriptors.json"), descriptors_json)
         .map_err(io_fail)?;
-    Ok((leaf.crate_name, descriptors))
+    std::fs::remove_dir_all(cargo_target).map_err(io_fail)?;
+    Ok(report)
 }
 
 // Only the top-level frameInfo mapping belongs to this machine function.
@@ -269,6 +262,7 @@ fn build_descriptor(
     contract: &SealedContract,
     op: &VerifiedOperation,
     local_frame: FrameObservation,
+    abi: &ExtractedAbi,
 ) -> Result<NativeDescriptor, Refusal> {
     let needs_owner = || {
         Refusal::new(
@@ -278,11 +272,34 @@ fn build_descriptor(
             "use the Chez host for this import until native ownership transfer is available",
         )
     };
+    let mismatch = || {
+        Refusal::new(
+            "leaf ABI does not match the native transport",
+            &op.as_name,
+            RefusalReason::AbiMismatch,
+            "check the fixed C calling convention, argument and result passing modes",
+        )
+    };
+    if !abi.fixed_c || abi.can_unwind || abi.fixed_count != abi.args.len() {
+        return Err(mismatch());
+    }
+    let mut args = abi.args.iter();
     let mut operands = Vec::new();
     for param in &op.params {
         match param {
-            ParamContract::Scalar { ty, .. } => operands.push(NativeOperand::Copy(ty.transport())),
+            ParamContract::Scalar { ty, .. } => {
+                let pass = args.next().and_then(|a| a.native_scalar(ty.transport()));
+                operands.push(NativeOperand::Copy(pass.ok_or_else(mismatch)?));
+            }
             ParamContract::SharedByteSlice { .. } | ParamContract::SharedStr { .. } => {
+                if !args
+                    .next()
+                    .is_some_and(|a| a.passing == Passing::ConstBytes && a.size_bytes == 8)
+                    || args.next().and_then(|a| a.native_scalar(AbiScalar::I64))
+                        != Some(NativeScalar::Plain(AbiScalar::I64))
+                {
+                    return Err(mismatch());
+                }
                 operands.push(NativeOperand::BorrowedSlice);
             }
             ParamContract::OpaqueHandle { .. } | ParamContract::OwnedCopyMutSlice { .. } => {
@@ -290,12 +307,22 @@ fn build_descriptor(
             }
         }
     }
+    if args.next().is_some() {
+        return Err(mismatch());
+    }
+    let scalar = |ty| {
+        abi.ret
+            .native_scalar(ty)
+            .map(NativeResult::Scalar)
+            .ok_or_else(mismatch)
+    };
     let result = match op.returns {
-        ReturnContract::Unit => NativeResult::Unit,
-        ReturnContract::Scalar(ty) => NativeResult::Scalar(ty.transport()),
+        ReturnContract::Unit if abi.ret.passing == Passing::Unit => NativeResult::Unit,
+        ReturnContract::Unit => return Err(mismatch()),
+        ReturnContract::Scalar(ty) => scalar(ty.transport())?,
         ReturnContract::OptionScalar(_)
         | ReturnContract::OptionIndex { .. }
-        | ReturnContract::OptionPrefix { .. } => NativeResult::Scalar(AbiScalar::I64),
+        | ReturnContract::OptionPrefix { .. } => scalar(AbiScalar::I64)?,
         _ => return Err(needs_owner()),
     };
     Ok(NativeDescriptor {

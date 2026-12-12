@@ -5,15 +5,14 @@
 //! stock-Chez packages, native `idris-llvm` sealed descriptors, and immutable receipts.
 
 use r2i_cargo::{
-    discover_toolchain, ensure_extractor, extract_and_seal, resolve_consumer_cargo,
-    verify_wrapper_crate,
+    AdapterBuild, discover_toolchain, ensure_extractor, extract_and_seal, resolve_consumer_cargo,
 };
 use r2i_contract::{
     CONTRACT_SCHEMA_VERSION, ContractReceipt, HostKind, Manifest, Refusal, RefusalReason,
     SealedContract, sha256_bytes,
 };
-use r2i_host_native::{NativeHostTools, build_native_artifacts};
-use r2i_host_upstream::{UpstreamHostTools, build_upstream_chez};
+use r2i_host_native::build_native_artifacts;
+use r2i_host_upstream::build_upstream_chez;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -299,100 +298,31 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
             )
         })?;
 
+        let build = AdapterBuild {
+            tools: &tc,
+            extractor: &extractor,
+            contract: &contract,
+        };
         if matches!(host_sel, HostSelection::Chez | HostSelection::Both) {
-            let tools = UpstreamHostTools {
-                cargo: tc.cargo.clone(),
-                rustc: tc.rustc.clone(),
-                rust_sysroot: tc.rust_sysroot.clone(),
-                llvm_bin: tc.llvm_bin.clone(),
-                idris2: tc.idris2.clone(),
-                chez: tc.chez.clone(),
-            };
-            let up = build_upstream_chez(
-                &contract,
+            let report = build_upstream_chez(
+                &build,
                 &consumer.dependencies_toml,
                 &consumer.cargo_lock,
                 &staging,
-                &tools,
             )?;
-            let abi_report = verify_wrapper_crate(
-                &up.rust_crate_dir,
-                &up.rust_crate_name,
-                &tc,
-                &extractor,
-                &up.rust_target_dir.join("verify"),
-            )?;
-            validate_target(&abi_report, &contract)?;
-            // Confirm every operation symbol appears in the verified wrapper ABI report.
-            for op in &contract.operations {
-                if !abi_report
-                    .wrappers
-                    .iter()
-                    .any(|w| w.symbol_name == op.symbol_name)
-                {
-                    return Err(Refusal::new(
-                        format!(
-                            "compiled wrapper crate missing exported symbol `{}`",
-                            op.symbol_name
-                        ),
-                        up.rust_crate_dir.display().to_string(),
-                        RefusalReason::AbiMismatch,
-                        "verify generated adapter exports all contract symbols",
-                    ));
-                }
-            }
-            let abi_json = encode(&abi_report)?;
-            let abi_path = staging.join("upstream").join("wrapper-abi.json");
-            std::fs::write(&abi_path, &abi_json).map_err(|e| {
-                Refusal::new(
-                    format!("cannot write wrapper-abi.json: {e}"),
-                    abi_path.display().to_string(),
-                    RefusalReason::BuildFailed,
-                    "check permissions",
-                )
-            })?;
-            // Keep published directory clean: drop heavy Cargo target build artifacts after copying dylib.
-            std::fs::remove_dir_all(&up.rust_target_dir).map_err(io_error)?;
+            std::fs::write(staging.join("upstream/wrapper-abi.json"), encode(&report)?)
+                .map_err(io_error)?;
         }
 
         if matches!(host_sel, HostSelection::Native | HostSelection::Both) {
-            let tools = NativeHostTools {
-                cargo: tc.cargo.clone(),
-                rustc: tc.rustc.clone(),
-                rust_sysroot: tc.rust_sysroot.clone(),
-                llvm_bin: tc.llvm_bin.clone(),
-            };
-            let (leaf, descriptors) = build_native_artifacts(
-                &contract,
+            let report = build_native_artifacts(
+                &build,
                 &consumer.dependencies_toml,
                 &consumer.cargo_lock,
                 &staging,
-                &tools,
             )?;
-            let native = staging.join("native");
-            let cargo_target = native.join("cargo-target");
-            let report = verify_wrapper_crate(
-                &native.join("leaf"),
-                &leaf,
-                &tc,
-                &extractor,
-                &cargo_target.join("verify"),
-            )?;
-            validate_target(&report, &contract)?;
-            for desc in &descriptors {
-                if !report.wrappers.iter().any(|entry| {
-                    entry.symbol_name == desc.symbol_name && desc.agrees_with(&entry.abi)
-                }) {
-                    return Err(Refusal::new(
-                        "leaf ABI does not match the native descriptor",
-                        &desc.idris_name,
-                        RefusalReason::AbiMismatch,
-                        "check the wrapper parameter and result types",
-                    ));
-                }
-            }
-            std::fs::write(native.join("wrapper-abi.json"), encode(&report)?).map_err(io_error)?;
-            std::fs::remove_dir_all(cargo_target).map_err(io_error)?;
+            std::fs::write(staging.join("native/wrapper-abi.json"), encode(&report)?)
+                .map_err(io_error)?;
         }
 
         let receipt = ContractReceipt {
@@ -607,22 +537,4 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, String>, Refusal> {
         }
     }
     Ok(files)
-}
-
-fn validate_target(
-    report: &r2i_contract::WrapperVerifyReport,
-    contract: &SealedContract,
-) -> Result<(), Refusal> {
-    if report.target_llvm != contract.target.llvm_target
-        || report.target_data_layout != contract.target.data_layout
-        || report.rustc_version != contract.rustc_version
-    {
-        return Err(Refusal::new(
-            "wrapper compiler or target differs from the selected Rust API",
-            &contract.module,
-            RefusalReason::TargetMismatch,
-            "generate all artifacts under the same target profile",
-        ));
-    }
-    Ok(())
 }

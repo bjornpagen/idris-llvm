@@ -56,7 +56,9 @@ The importer pairs methods with constructors by the concrete Rust type identity,
 
 ## What a native descriptor means
 
-Contract version 3 adds concrete handle identities and separate thread traits. It retains the borrowed slice as one operand with a mandatory extent. The ABI check consumes its object and signed 64-bit length together. Both generators use the same scalar transport mapping. The selection file still uses syntax version 1. Regenerate packages made with earlier contracts.
+Contract version 4 records the ABI from the rustc invocation that builds each adapter. A direct scalar carries its target-specific calling convention. For example, `ZeroExt8` requires `i8 zeroext` at an LLVM argument site. Read the structured argument and result descriptions. Rust's debug text is diagnostic only.
+
+The native generator requires fixed, non-unwinding C calls. A shared slice is one operand whose transport consumes both a buffer object and a signed 64-bit extent. Each host uses the same scalar transport mapping. Concrete handle identities and their separate thread traits stay in the semantic contract. The selection file still uses syntax version 1. Regenerate packages made with earlier contracts.
 
 Each wrapper has a required `local_frame` observation from LLVM after prologue and epilogue insertion. The fields describe fixed frame bytes, ordinary and tail calls, and opaque stack adjustments. The generator refuses a wrapper without a complete observation. It cannot certify the absence of indirect calls by looking for particular instruction names. Final link-time code generation can change all of these observations.
 

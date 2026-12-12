@@ -138,9 +138,9 @@ dependencies = [
 name = "r2i-host-native"
 version = "0.1.0"
 dependencies = [
+ "r2i-cargo",
  "r2i-contract",
  "r2i-rust",
- "serde",
  "serde_json",
 ]
 
@@ -148,11 +148,10 @@ dependencies = [
 name = "r2i-host-upstream"
 version = "0.1.0"
 dependencies = [
+ "r2i-cargo",
  "r2i-contract",
  "r2i-idris",
  "r2i-rust",
- "serde",
- "serde_json",
 ]
 
 [[package]]
