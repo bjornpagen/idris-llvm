@@ -48,7 +48,7 @@ doctor:
 	@sh tools/doctor.sh
 
 bootstrap:
-	@sh tools/bootstrap.sh
+	@sh tools/bootstrap.sh all
 
 configure:
 	@.toolchain/cmake/bin/cmake --preset $(PRESET) $(STACK_ARGS)
