@@ -74,13 +74,31 @@ findFnByPrefix pfx (fg :: rest) =
 
 -- 2. Pass 1: Bounds-Guard Stripping + Bounded-Nat & FP32 Narrowing
 
-narrowTy : Ty -> Ty
-narrowTy (TIOArray el)  = TLArray 1 (narrowTy el)
-narrowTy (TArray rk el) = TArray rk (narrowTy el)
-narrowTy (TLArray rk el) = TLArray rk (narrowTy el)
-narrowTy TF64           = TF32
-narrowTy TBig           = TInt W64 Signed
-narrowTy t              = t
+collectNewtypes : List (Nat, List (List Ty)) -> SM.SortedMap Nat Ty
+collectNewtypes sums =
+  foldl (\m, (sid, ctors) => case ctors of
+    [[inner]] => SM.insert sid inner m
+    _         => m) SM.empty sums
+
+narrowBaseTy : Ty -> Ty
+narrowBaseTy (TIOArray el)   = TLArray 1 (narrowBaseTy el)
+narrowBaseTy (TArray rk el)  = TArray rk (narrowBaseTy el)
+narrowBaseTy (TLArray rk el) = TLArray rk (narrowBaseTy el)
+narrowBaseTy TF64            = TF32
+narrowBaseTy TBig            = TInt W64 Signed
+narrowBaseTy t               = t
+
+narrowTy : SM.SortedMap Nat Ty -> Ty -> Ty
+narrowTy nt (TIOArray el)   = TLArray 1 (narrowTy nt el)
+narrowTy nt (TArray rk el)  = TArray rk (narrowTy nt el)
+narrowTy nt (TLArray rk el) = TLArray rk (narrowTy nt el)
+narrowTy _  TF64            = TF32
+narrowTy _  TBig            = TInt W64 Signed
+narrowTy nt (TSum sid)      =
+  case SM.lookup sid nt of
+    Just inner => narrowBaseTy inner
+    Nothing    => TSum sid
+narrowTy _  t               = t
 
 isNamedExt : String -> UOpNode -> Bool
 isNamedExt nm nd = case (nd.op, nd.arg) of
@@ -118,8 +136,8 @@ collectWrittenParams fg =
              Nothing => s
          _ => s) SS.empty fg.nodes
 
-narrowKernelFn : FnGraph -> FnGraph
-narrowKernelFn fg =
+narrowKernelFn : SM.SortedMap Nat Ty -> FnGraph -> FnGraph
+narrowKernelFn newtypes fg =
   let next0   = S (maxNodeId fg)
       validPs = foldl (\s, r => foldl (\s1, p => SS.insert p s1) s r.params) SS.empty fg.regions
       (newNodesRev, subst, dropIds, purifyIds, _) =
@@ -133,7 +151,7 @@ narrowKernelFn fg =
                  in { stmts := stmts', term := res r.term } r) fg.regions
       written = collectWrittenParams fg
       params1 = zipWith (\i, (t, _) =>
-                  let nt = narrowTy t
+                  let nt = narrowTy newtypes t
                       om = if isArrayTy nt
                              then (if SS.contains i written then Unique else Borrow)
                              else Owned
@@ -148,7 +166,7 @@ narrowKernelFn fg =
                        in { arg := ArgParamSlot sl om } nd
                      _ => nd
                  else nd) nodes1
-  in { params := params1, retTy := narrowTy fg.retTy, nodes := nodes2, regions := rgns1 } fg
+  in { params := params1, retTy := narrowTy newtypes fg.retTy, nodes := nodes2, regions := rgns1 } fg
   where
     step : SS.SortedSet UOpId ->
            (List UOpNode, SM.SortedMap UOpId UOpId, SS.SortedSet UOpId, SS.SortedSet UOpId, UOpId) ->
@@ -159,18 +177,25 @@ narrowKernelFn fg =
         (acc, sub, SS.insert nd.nodeId drp, pur, nid)
       else if nd.op == OpDup || nd.op == OpDrop || isNamedExt "idris_rt_ioarray_len" nd then
         (acc, sub, SS.insert nd.nodeId drp, pur, nid)
+      else if nd.op == OpField then
+        case (nd.arg, nd.src) of
+          (ArgField sid 0 0, [s0]) =>
+            case SM.lookup sid newtypes of
+              Just _  => (acc, SM.insert nd.nodeId s0 sub, SS.insert nd.nodeId drp, pur, nid)
+              Nothing => ({ ty := narrowTy newtypes nd.ty } nd :: acc, sub, drp, pur, nid)
+          _ => ({ ty := narrowTy newtypes nd.ty } nd :: acc, sub, drp, pur, nid)
       else if nd.op == OpGuard then
         case (nd.arg, nd.src) of
           (ArgGuard GuardInBounds _ _, idxId :: _) =>
             (acc, SM.insert nd.nodeId idxId sub, SS.insert nd.nodeId drp, pur, nid)
-          _ => ({ ty := narrowTy nd.ty } nd :: acc, sub, drp, pur, nid)
+          _ => ({ ty := narrowTy newtypes nd.ty } nd :: acc, sub, drp, pur, nid)
       else if isNamedExt "idris_rt_big_pred" nd then
         case nd.src of
           [xId] =>
             let oneNd = MkUOpNode nid OpConst 0 (TInt W64 Signed) nd.home [] (ArgConst (CBits W64 Signed 1))
                 subNd = MkUOpNode nd.nodeId OpAlu 0 (TInt W64 Signed) nd.home [xId, nid] (ArgAlu AluSub)
             in (subNd :: oneNd :: acc, sub, drp, SS.insert nd.nodeId pur, S nid)
-          _ => ({ ty := narrowTy nd.ty } nd :: acc, sub, drp, pur, nid)
+          _ => ({ ty := narrowTy newtypes nd.ty } nd :: acc, sub, drp, pur, nid)
       else if isNamedExt "idris_rt_big_cmp" nd then
         case nd.src of
           [aId, bId] =>
@@ -182,7 +207,7 @@ narrowKernelFn fg =
                 oNd  = MkUOpNode oId OpConst 0 (TInt W32 Signed) nd.home [] (ArgConst (CBits W32 Signed 1))
                 whNd = MkUOpNode nd.nodeId OpWhere 0 (TInt W32 Signed) nd.home [eqId, zId, oId] ArgNone
             in (whNd :: oNd :: zNd :: eqNd :: acc, sub, drp, SS.insert nd.nodeId pur, S (S (S nid)))
-          _ => ({ ty := narrowTy nd.ty } nd :: acc, sub, drp, pur, nid)
+          _ => ({ ty := narrowTy newtypes nd.ty } nd :: acc, sub, drp, pur, nid)
       else case (nd.op, nd.arg) of
         (OpConst, ArgConst (CF64 bits)) =>
           let b32  : Integer = cast (f64BitsToF32Bits bits)
@@ -193,7 +218,7 @@ narrowKernelFn fg =
           let iNd = MkUOpNode nd.nodeId OpConst 0 (TInt W64 Signed) nd.home [] (ArgConst (CBits W64 Signed v))
           in (iNd :: acc, sub, drp, pur, nid)
         _ =>
-          ({ ty := narrowTy nd.ty } nd :: acc, sub, drp, pur, nid)
+          ({ ty := narrowTy newtypes nd.ty } nd :: acc, sub, drp, pur, nid)
 
 -- 3. Pass 2: Canonical Counted `OpLoop` -> Structured `OpRange` / `OpReduce`
 
@@ -560,16 +585,24 @@ lowerAllFromUirm mod = do
   rawColsT  <- findFnByPrefix "idr_GemmaGather_projectFromTempColsPrim" mod.fns
   rawProjS  <- findFnByPrefix "idr_GemmaGather_gemmaProjectFromTempSlicePrim" mod.fns
 
-  -- Pass 1: Narrow & strip proven bounds guards (licensed by FrozenIndices)
-  let nScan   = { fnName := "scan_max_u32" } (narrowKernelFn rawScan)
-      nDotF   = narrowKernelFn rawDotF
-      nColsF  = narrowKernelFn rawColsF
-      nSliceF = narrowKernelFn rawSliceF
-      nDeqW   = narrowKernelFn rawDeqW
-      nDeqS   = narrowKernelFn rawDeqS
-      nDotT   = narrowKernelFn rawDotT
-      nColsT  = narrowKernelFn rawColsT
-      nProjS  = narrowKernelFn rawProjS
+  -- Pass 1: Narrow, unbox single-field newtypes (`ReadOnlyIndices`), & strip proven bounds guards
+  let newtypes = collectNewtypes mod.sums
+      nScan    = { fnName := "scan_max_u32" } (narrowKernelFn newtypes rawScan)
+      nDotF    = narrowKernelFn newtypes rawDotF
+      nColsF   = narrowKernelFn newtypes rawColsF
+      nSliceF0 = narrowKernelFn newtypes rawSliceF
+      nDeqW    = narrowKernelFn newtypes rawDeqW
+      nDeqS0   = narrowKernelFn newtypes rawDeqS
+      nDotT    = narrowKernelFn newtypes rawDotT
+      nColsT   = narrowKernelFn newtypes rawColsT
+      nProjS   = narrowKernelFn newtypes rawProjS
+  (nSliceF, nDeqS) <- case findFnByPrefix "idr_ValidatedIndices_readOnlyIndexPrim" mod.fns of
+    Right rawRo => do
+      let nRo = narrowKernelFn newtypes rawRo
+      s1 <- inlineOneCall nSliceF0 nRo
+      s2 <- inlineOneCall nDeqS0 nRo
+      Right (s1, s2)
+    Left _ => Right (nSliceF0, nDeqS0)
 
   -- Pass 2: Promote canonical counted tail-loops into structured OpRange / OpReduce
   pDotF   <- promoteCountedLoop AxisLoop nDotF

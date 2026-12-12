@@ -141,16 +141,17 @@ projectRowColsFusedPrim wPacked wScale pPacked pScale yOut nWordsI nBlksI wWordB
 ||| Zero `[M, H]` intermediate buffer is ever allocated or written.
 export
 gemmaGatherProjSlicePrim :
+  {0 s : Type} -> {0 rows, n : Nat} ->
   ArrayData Bits32 ->
   ArrayData Double ->
-  ArrayData Bits32 ->
+  ReadOnlyIndices s rows n ->
   ArrayData Bits32 ->
   ArrayData Double ->
   ArrayData Double ->
   Int -> Nat -> Int -> Nat -> Int -> Nat -> PrimIO ()
 gemmaGatherProjSlicePrim _ _ _ _ _ _ _ Z _ _ _ _ w = MkIORes () w
 gemmaGatherProjSlicePrim wPacked wScale idxBuf pPacked pScale yOut row (S leftRows) nDimI nDimNat nWordsI nWordsNat w =
-  let MkIORes rowU32 w1 = prim__arrayGet idxBuf row w
+  let MkIORes rowU32 w1 = readOnlyIndexPrim idxBuf row w
       rowIdx     : Int = cast rowU32
       nBlksI     : Int = prim__shr_Int (nWordsI + 1) 1
       wWordBase  : Int = rowIdx * nWordsI
@@ -161,9 +162,10 @@ gemmaGatherProjSlicePrim wPacked wScale idxBuf pPacked pScale yOut row (S leftRo
 
 export
 gemmaGatherProjSlice :
+  {0 s : Type} -> {0 rows, n : Nat} ->
   ArrayData Bits32 ->
   ArrayData Double ->
-  ArrayData Bits32 ->
+  ReadOnlyIndices s rows n ->
   ArrayData Bits32 ->
   ArrayData Double ->
   ArrayData Double ->
@@ -197,14 +199,15 @@ dequantWordsRowPrim wPacked wScale tmpBuf wWordBase wScaleBase tmpRowBase kw (S 
 ||| Phase 1 of unfused baseline: materialize dequantized `tmp[row, k]` (`[M, H]`).
 export
 gemmaDequantGatherSlicePrim :
+  {0 s : Type} -> {0 rows, n : Nat} ->
   ArrayData Bits32 ->
   ArrayData Double ->
-  ArrayData Bits32 ->
+  ReadOnlyIndices s rows n ->
   ArrayData Double ->
   Int -> Nat -> Int -> Nat -> PrimIO ()
 gemmaDequantGatherSlicePrim _ _ _ _ _ Z _ _ w = MkIORes () w
 gemmaDequantGatherSlicePrim wPacked wScale idxBuf tmpBuf row (S leftRows) nWordsI nWordsNat w =
-  let MkIORes rowU32 w1 = prim__arrayGet idxBuf row w
+  let MkIORes rowU32 w1 = readOnlyIndexPrim idxBuf row w
       rowIdx     : Int = cast rowU32
       nBlksI     : Int = prim__shr_Int (nWordsI + 1) 1
       wWordBase  : Int = rowIdx * nWordsI
@@ -215,9 +218,10 @@ gemmaDequantGatherSlicePrim wPacked wScale idxBuf tmpBuf row (S leftRows) nWords
 
 export
 gemmaDequantGatherSlice :
+  {0 s : Type} -> {0 rows, n : Nat} ->
   ArrayData Bits32 ->
   ArrayData Double ->
-  ArrayData Bits32 ->
+  ReadOnlyIndices s rows n ->
   ArrayData Double ->
   Int -> Nat -> Int -> Nat -> IO ()
 gemmaDequantGatherSlice wPacked wScale idxBuf tmpBuf row leftRows nWordsI nWordsNat =
@@ -348,8 +352,8 @@ checkTwoRowMain = do
                     (\_, rawBad =>
                       discardMutableThen rawBad (putStrLn "ERROR: valid indices unexpectedly rejected"))
                     (\snap =>
-                      withFrozenBuffer snap
-                        (\idxBuf, mN, _ => do
+                      withFrozenReadOnly snap
+                        (\_, idxBuf, mN, _ => do
                           gemmaGatherProjSlice wPacked wScale idxBuf pPacked pScale yFused 0 mN 3 nCols 2 nWords
                           gemmaDequantGatherSlice wPacked wScale idxBuf tmpBuf 0 mN 2 nWords
                           gemmaProjectFromTempSlice tmpBuf pPacked pScale yUnfus 0 mN 3 nCols 2 nWords)

@@ -784,17 +784,17 @@ void runStage2EdgeCaseMatrix(const MetalKernels &mk, IdrisRtShardRuntime *rts[4]
   }
 }
 
-void runStage3PersistentShardLifecycle(const MetalKernels &mk) {
+void runStage3PersistentShardLifecycle() {
   std::cout << "\n=== STAGE 3: PERSISTENT SHARD LIFECYCLE (2 DISPATCHES + 10,000 DISPATCHES, 8 SHARDS) ===\n";
   const int64_t V = 32, M = 16, N = 16, nWords = 4, nBlks = 2;
   UnifiedArray<uint32_t> wPacked, idx, pPacked;
   UnifiedArray<float> wScale, pScale, yOut;
-  wPacked.allocate(mk.dev, V * nWords);
-  wScale.allocate(mk.dev, V * nBlks);
-  idx.allocate(mk.dev, M);
-  pPacked.allocate(mk.dev, N * nWords);
-  pScale.allocate(mk.dev, N * nBlks);
-  yOut.allocate(mk.dev, M * N);
+  wPacked.allocate(nil, V * nWords);
+  wScale.allocate(nil, V * nBlks);
+  idx.allocate(nil, M);
+  pPacked.allocate(nil, N * nWords);
+  pScale.allocate(nil, N * nBlks);
+  yOut.allocate(nil, M * N);
   uint64_t rng = 0x51A2D001ull;
   for (int64_t i = 0; i < V * nWords; ++i) wPacked.data()[i] = splitmix32(rng);
   for (int64_t i = 0; i < V * nBlks; ++i) wScale.data()[i] = 1.0f;
@@ -1101,7 +1101,12 @@ int main(int argc, char **argv) {
   const std::string metalPath =
       (argc >= 2) ? argv[1] : "workloads/gemma_gather/build/gemma_gather_metal.metal";
 
-  std::cout << "=== STARTUP: LIVE METAL 3.2 COMPILE + PERSISTENT SHARD POOL OPEN ===\n";
+  // Run pure-CPU 10,000-dispatch persistent shard lifecycle check BEFORE Metal.framework
+  // initializes background GCD/XPC threads so `malloc_zone_statistics` measures our CPU
+  // shard pool and Idris kernel with zero framework noise.
+  runStage3PersistentShardLifecycle();
+
+  std::cout << "\n=== STARTUP: LIVE METAL 3.2 COMPILE + PERSISTENT SHARD POOL OPEN ===\n";
   MetalKernels mk = compileEmittedMetal(metalPath);
   std::cout << "metal_device=\"" << [[mk.dev name] UTF8String] << "\""
             << " compile_and_pso_ms=" << std::fixed << std::setprecision(2) << (mk.compileAndPsoUs / 1000.0)
@@ -1131,7 +1136,6 @@ int main(int argc, char **argv) {
 
   runStage1TwoRowProof(mk, rts, shardCounts);
   runStage2EdgeCaseMatrix(mk, rts, shardCounts);
-  runStage3PersistentShardLifecycle(mk);
   runStage4DiffusionGemmaBenchmarks(mk, rts, shardCounts);
 
   std::cout << "\n=== SHUTDOWN PERSISTENT SHARD POOLS ===\n";
