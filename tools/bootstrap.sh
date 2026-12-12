@@ -1278,9 +1278,16 @@ recipe_rust() {
       "$root/runtime/rust/Cargo.lock"
 }
 
+fetch_runtime_crates() {
+  env CARGO_HOME="$toolchain/cargo" RUSTC="$rustc" \
+    "${rustc%/*}/cargo" fetch --locked --manifest-path "$root/runtime/rust/Cargo.toml" \
+    -Zbuild-std=core -Zbuild-std-features= --target host-tuple "$@"
+}
+
 step_rust() {
   need rustup
-  if ! project_rustc >/dev/null || [ ! -d "$toolchain/cargo/registry" ]; then
+  # Cargo can evict individual crates while leaving the registry directory.
+  if ! rustc=$(project_rustc) || ! fetch_runtime_crates --offline >/dev/null 2>&1; then
     rm -f "$(stamp_of rust)"
   fi
   begin rust "Rust runtime and Rust2Idris" || return 0
@@ -1290,9 +1297,7 @@ step_rust() {
     run "install pinned nightly and components" in_dir "$root/tools/rust2idris" \
       env -u RUSTUP_TOOLCHAIN RUSTUP_HOME="$toolchain/rustup" rustup toolchain install --no-self-update
   rustc=$(project_rustc) || die "installed rustc does not match the Rust2Idris commit"
-  run "cache locked native runtime crates" env CARGO_HOME="$toolchain/cargo" RUSTC="$rustc" \
-    "${rustc%/*}/cargo" fetch --locked --manifest-path "$root/runtime/rust/Cargo.toml" \
-    -Zbuild-std=core -Zbuild-std-features= --target host-tuple
+  run "cache locked native runtime crates" fetch_runtime_crates
   write_stamp "$(stamp_of rust)" step rust rustc "$rustc" \
     inputs "$step_inputs" built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   finished

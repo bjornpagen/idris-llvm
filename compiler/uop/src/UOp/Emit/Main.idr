@@ -125,15 +125,20 @@ discoverRuntimeDir root = do
     Just d => if d /= "" then pure d else probe
     Nothing => probe
   where
+    complete : String -> IO Bool
+    complete dir = do
+      True <- exists (dir ++ "/libidris_rt.a") | False => pure False
+      exists (dir ++ "/idris-llvm-jobs")
+
     probe : IO String
     probe = do
       let devDir = root ++ "/build/dev/runtime"
           relDir = root ++ "/build/release/runtime"
-      okDev <- exists (devDir ++ "/libidris_rt.a")
+      okDev <- complete devDir
       if okDev
         then pure devDir
         else do
-          okRel <- exists (relDir ++ "/libidris_rt.a")
+          okRel <- complete relDir
           pure (if okRel then relDir else devDir)
 
 discoverToolchain : IO ToolchainPaths

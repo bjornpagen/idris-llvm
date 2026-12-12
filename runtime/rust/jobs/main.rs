@@ -11,6 +11,7 @@ use std::{
     io::{self, Write},
     os::unix::process::ExitStatusExt,
     process::{Command, ExitCode, Stdio},
+    sync::Mutex,
 };
 
 struct Step<'a> {
@@ -164,12 +165,17 @@ fn batch(request: &str) -> Result<ExitCode, &'static str> {
     }
     let limit = u32::try_from(jobs.len()).unwrap_or(u32::MAX);
     let requested = if workers == 0 { idris_rt_shard::idris_rt_shard_default_count() } else { workers };
-    let mut pool = Pool::new(requested.min(limit)).ok_or("cannot start compiler job pool")?;
+    let workers = requested.min(limit);
+    let mut pool = Pool::new(workers).ok_or("cannot start compiler job pool")?;
     let mut outcomes = vec![None; jobs.len()];
-    pool.for_each_chunk(&mut outcomes, |chunk| {
-        for (job, outcome) in jobs[chunk.start..].iter().zip(chunk.items) {
-            *outcome = Some(job.execute());
-        }
+    // Lend each job together with its result slot. A free worker takes
+    // the next job without changing diagnostic order or holding a lock
+    // across a child process.
+    let pending = Mutex::new(jobs.iter().zip(&mut outcomes));
+    pool.for_each_chunk(&mut vec![(); workers as usize], |_| loop {
+        let next = pending.lock().unwrap().next();
+        let Some((job, outcome)) = next else { break };
+        *outcome = Some(job.execute());
     });
     let mut stderr = io::stderr().lock();
     let mut status = ExitCode::SUCCESS;
