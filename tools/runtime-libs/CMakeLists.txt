@@ -7,7 +7,6 @@ set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
-set(ryu "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/ryu")
 
 # Only the C interfaces leave this build. Every library is compiled for the
 # same baseline, with assertions enabled and no C++ runtime or unwinder.
@@ -19,10 +18,10 @@ set(SNMALLOC_USE_SELF_VENDORED_STL ON CACHE BOOL "" FORCE)
 set(CMAKE_DISABLE_FIND_PACKAGE_Backtrace TRUE)
 add_subdirectory("${IDRIS_LLVM_SNMALLOC}" snmalloc EXCLUDE_FROM_ALL SYSTEM)
 
-add_library(idris_deps STATIC Snmalloc.cc Simd.cc "${IDRIS_LLVM_SIMDUTF}/src/simdutf.cpp" "${ryu}/ryu/d2s.c")
+add_library(idris_deps STATIC Snmalloc.cc Simd.cc "${IDRIS_LLVM_SIMDUTF}/src/simdutf.cpp")
 target_link_libraries(idris_deps PRIVATE snmalloc)
 target_include_directories(idris_deps SYSTEM PRIVATE
-	"${IDRIS_LLVM_SIMDUTF}/include" "${IDRIS_LLVM_SIMDUTF}/src" "${ryu}")
+	"${IDRIS_LLVM_SIMDUTF}/include" "${IDRIS_LLVM_SIMDUTF}/src")
 target_compile_options(idris_deps PRIVATE
 	-O3 -UNDEBUG -fno-strict-aliasing -ffp-contract=off
 	${IDRIS_LLVM_BASELINE_CPU} ${IDRIS_LLVM_RUNTIME_BITCODE_FLAGS}

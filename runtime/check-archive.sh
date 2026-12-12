@@ -103,7 +103,7 @@ sections_named "$thread_locals" "$work/thread-locals"
 
 # The count of cells a program holds is the checked runtime's alone: a shipped
 # program counts nothing for a test.
-grep -E 'cellsHeld' "$work/defined" > "$work/counts" || true
+grep -E 'cellsHeld|idris_rt_cells_held|CELLS_HELD' "$work/defined" > "$work/counts" || true
 
 # A thread's teardown, which the C library would call as a thread ends: a
 # program's runtime has no thread state to tear down.

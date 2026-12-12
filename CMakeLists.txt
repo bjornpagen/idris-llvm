@@ -35,6 +35,7 @@ endfunction()
 idris_llvm_toolchain(toolchain)
 file(GLOB IDRIS_LLVM_PIN_INPUTS CONFIGURE_DEPENDS
 	"${CMAKE_SOURCE_DIR}/upstream/*/*.patch"
+	"${CMAKE_SOURCE_DIR}/tools/runtime-libs/*"
 	"${toolchain_toolchain}/*/provenance.json"
 	"${toolchain_toolchain}/sysroot/provenance/*.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
@@ -95,15 +96,9 @@ endforeach()
 #   IDRIS_LLVM_BASELINE_CPU             its flags for the CPU every machine
 #                                       of the target has, which the
 #                                       runtime is compiled for
-#   IDRIS_LLVM_RUNTIME_CPU_TEST         the runtime's test of the processor
-#                                       at a program's entry, the runtime's
-#                                       unit for it (runtime/Platform/)
 #   IDRIS_LLVM_RUNTIME_CPU_FEATURES     the features that test names, each
 #                                       as the test spells it and as LLVM
 #                                       does (a runtime/ header)
-#   IDRIS_LLVM_RUNTIME_OS               the runtime's unit for what the host
-#                                       decides by its operating system
-#                                       (runtime/Platform/)
 #   IDRIS_LLVM_RUNTIME_SIMDUTF          the one simdutf implementation the
 #                                       runtime calls, whose kernels use
 #                                       only the program CPU's features
@@ -138,7 +133,7 @@ endforeach()
 #                                       source does not
 #   IDRIS_LLVM_TOOL_STACK_BYTES,        stack margin cache variables passed by
 #   IDRIS_LLVM_TOOL_SIGNAL_BYTES,       Makefile; IDRIS_LLVM_OUTSIDE_STACK_BYTES
-#   IDRIS_LLVM_OUTSIDE_STACK_BYTES      is compiled into runtime/Start/Runner.cc
+#   IDRIS_LLVM_OUTSIDE_STACK_BYTES      is compiled into runtime/rust/start.rs
 #
 # The page size, which the toolchain file names and no entry sets, is the
 # one number the runtime's startup check compares with the system's: 16384
@@ -163,15 +158,12 @@ function(idris_llvm_unmeasured_stacks)
 		endif()
 	endforeach()
 endfunction()
+include(tools/runtime-libs/Target.cmake)
 if(CMAKE_CXX_COMPILER_TARGET MATCHES "-linux-gnu$")
 	# Linux: ELF executables linked against glibc, the system's C library,
 	# dynamically, and against everything else statically, by the pinned
 	# lld. snmalloc takes its entropy and its waits from the kernel's
 	# headers, which the system's C library ships beside its own.
-	set(IDRIS_LLVM_RUNTIME_OS Platform/Linux/Host.cc)
-	# ELF: fat LTO objects.
-	set(IDRIS_LLVM_RUNTIME_BITCODE_FLAGS -flto=full -ffat-lto-objects)
-	set(IDRIS_LLVM_RUNTIME_SECTIONS -ffunction-sections -fdata-sections)
 	# A PIE against glibc, the driver's default.
 	set(IDRIS_LLVM_EXECUTABLE_FLAGS -fuse-ld=lld)
 	set(IDRIS_LLVM_NO_UNWINDER --unwindlib=none)
@@ -185,47 +177,29 @@ if(CMAKE_CXX_COMPILER_TARGET MATCHES "^x86_64-[^-]+-linux-gnu$" AND IDRIS_LLVM_P
 	# (2013) and AMD's Zen, and an executable names what an older one lacks.
 	# snmalloc needs CMPXCHG16B, which the baseline lacks.
 	set(IDRIS_LLVM_PROGRAM_CPU -march=x86-64-v3)
-	set(IDRIS_LLVM_BASELINE_CPU -march=x86-64 -mcx16)
 	set(IDRIS_LLVM_RUST_FLAGS -Ctarget-feature=+cmpxchg16b)
-	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/X86_64/Cpu.cc)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_x86_64.h)
-	# Haswell's kernels use AVX2 and BMI2, which x86-64-v3 has.
-	set(IDRIS_LLVM_RUNTIME_SIMDUTF haswell)
 	idris_llvm_unmeasured_stacks()
 elseif(CMAKE_CXX_COMPILER_TARGET MATCHES "^aarch64-[^-]+-linux-gnu$" AND IDRIS_LLVM_PAGE_SIZE EQUAL 4096)
 	# arm64 Linux on the kernel's default 4 KiB pages.
 	set(IDRIS_LLVM_PROGRAM_CPU -mcpu=generic)
-	set(IDRIS_LLVM_BASELINE_CPU -march=armv8-a)
 	set(IDRIS_LLVM_RUST_FLAGS -Ctarget-feature=-outline-atomics)
-	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Linux.cc)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_aarch64.h)
-	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
 	idris_llvm_unmeasured_stacks()
 elseif(CMAKE_CXX_COMPILER_TARGET MATCHES "^aarch64-[^-]+-linux-gnu$" AND IDRIS_LLVM_PAGE_SIZE EQUAL 16384)
 	# arm64 Linux on 16 KiB pages (Pi 5 / Apple Silicon under Linux).
 	set(IDRIS_LLVM_PROGRAM_CPU -mcpu=cortex-a76)
-	set(IDRIS_LLVM_BASELINE_CPU -mcpu=cortex-a76)
 	set(IDRIS_LLVM_RUST_FLAGS -Ctarget-feature=-outline-atomics)
-	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Linux.cc)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_aarch64.h)
-	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
 	idris_llvm_unmeasured_stacks()
 elseif(CMAKE_CXX_COMPILER_TARGET MATCHES "^arm64-apple-macosx" AND IDRIS_LLVM_PAGE_SIZE EQUAL 16384)
 	# Apple Silicon: apple-m1 less SSBS (for macOS virtualization guests).
 	set(IDRIS_LLVM_PROGRAM_CPU -mcpu=apple-m1+nossbs)
-	set(IDRIS_LLVM_BASELINE_CPU -mcpu=apple-m1+nossbs)
 	set(IDRIS_LLVM_RUST_FLAGS -Ctarget-feature=-ssbs -Zbranch-protection=bti,pac-ret)
 	string(REGEX REPLACE "^arm64-apple-macosx" "" macos_version "${CMAKE_C_COMPILER_TARGET}")
 	set(IDRIS_LLVM_RUST_ENV "MACOSX_DEPLOYMENT_TARGET=${macos_version}"
 		"IDRIS_LLVM_JOB_LINK=-Clink-arg=-Wl,-dead_strip_dylibs")
-	set(IDRIS_LLVM_RUNTIME_CPU_TEST Platform/Aarch64/Darwin.cc)
 	set(IDRIS_LLVM_RUNTIME_CPU_FEATURES cpu_aarch64.h)
-	set(IDRIS_LLVM_RUNTIME_SIMDUTF arm64)
-	# snmalloc chooses its Apple platform itself (mach_vm, arc4random).
-	set(IDRIS_LLVM_RUNTIME_OS Platform/Darwin/Host.cc)
-	# Mach-O: embedded bitcode; subsections_via_symbols handles -dead_strip.
-	set(IDRIS_LLVM_RUNTIME_BITCODE_FLAGS -fembed-bitcode=all)
-	set(IDRIS_LLVM_RUNTIME_SECTIONS "")
 	# A dynamic PIE against libSystem, linked by the pinned ld64.lld.
 	set(IDRIS_LLVM_EXECUTABLE_FLAGS -fuse-ld=lld)
 	# libSystem is the unwinder; there is no separate one to leave out.
@@ -270,8 +244,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # No unit is a C++ module, so no target scans its sources for one.
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
-# Every C++ unit of the build, ours and the runtime's, is compiled as LLVM
-# is, without exceptions or RTTI, and against libc++'s extensive hardening.
+# The device host archives use LLVM's exception and RTTI settings and
+# libc++'s extensive hardening.
 string(APPEND CMAKE_CXX_FLAGS " -fno-exceptions -fno-rtti -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE")
 
 include(CheckCXXSourceCompiles)
@@ -286,8 +260,7 @@ if(NOT IDRIS_LLVM_HAS_LIBCXX)
 	message(FATAL_ERROR "production builds require the pinned libc++")
 endif()
 
-# Warnings are errors, for every target with our own C++ (the runtime
-# too), in every preset.
+# Warnings are errors for both C and C++ in every preset.
 add_library(idris_llvm_warnings INTERFACE)
 target_compile_options(idris_llvm_warnings INTERFACE
 	-Werror
@@ -307,11 +280,5 @@ target_compile_options(idris_llvm_warnings INTERFACE
 	-Wimplicit-fallthrough
 )
 
-# Stack probes for the runtime (runtime/CMakeLists.txt): every frame is
-# probed a page at a time so no frame steps over the one-page guard below
-# its stack; the pinned clang probes on Darwin as on Linux.
-set(IDRIS_LLVM_STACK_PROBES -fstack-clash-protection)
-
-# The freestanding runtime (the only C++ in the repository; the compiler
-# frontend, middle-end, and LLVM/Metal/PTX/TPU emitters are 100% pure Idris 2).
 add_subdirectory(runtime)
+add_subdirectory(packages/device-hosts)

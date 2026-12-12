@@ -42,7 +42,7 @@ case "$1" in
     "$tc/llvm/bin/llc" -O3 -filetype=obj kernel.bc -o kernel.o
     runtime=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}
     args=("-DARRAY_ENTRY=${entry}_dispatch" "-I$root/runtime/Shard" kernel.o
-          "$runtime/libidris_rt_shard.a")
+          "$runtime/libidris_rt.a")
     ;;
   metal) ;;
   sm_86|tpu) echo "Source emitted only"; exit 0 ;;

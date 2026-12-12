@@ -161,12 +161,13 @@ extern const idris_rt_built idris_rt_program_built;
  * test reads it from the flags the build writes beside the archive it
  * links): the record of what the lowering knows of the program, and the
  * start @main calls with it. Each runtime defines its own start alone
- * (Start/Entry.cc, through these), so a unit compiled for one runtime
+ * (rust/start.rs), so a unit compiled for one runtime
  * links with no other; both are the declarations above, which a pairing
  * that drifted from them does not compile against. A unit compiled for no
  * runtime, the compiler's, names neither. */
 #ifdef IDRIS_RT_CHECKED
 #if IDRIS_RT_CHECKED
+uint64_t idris_rt_cells_held(void);
 typedef idris_rt_checked_program idris_rt_joined_program;
 #define idris_rt_joined_start idris_rt_start_checked
 #else

@@ -17,17 +17,17 @@
 #   runtimes  compiler-rt's builtins and the C++ runtimes   -> .toolchain/runtimes,
 #             (libc++ and libc++abi; libunwind on Linux),      and beside stage 1
 #             built with stage 1 for the target
-#   stage2    LLVM, clang, lld, and the test tools,         -> .toolchain/llvm
-#             test tools, built with stage 1 against the
+#   stage2    LLVM, clang, lld and the test tools,          -> .toolchain/llvm
+#             with WebAssembly, built with stage 1 against the
 #             runtimes, which it installs beside itself
 #   gmp       GMP (third_party/gmp), static, built with the -> .toolchain/sysroot
 #             stage-2 clang
 #   snmalloc  the runtime's allocator (third_party/snmalloc) -> .toolchain/snmalloc
-#             at the lock's revision, with its patches: the
-#             source the runtime's build compiles
+#             at the lock's revision, with its patches
 #   simdutf   the runtime's UTF-8 kernels (third_party/      -> .toolchain/simdutf
 #             simdutf) at the lock's revision, with its
-#             patches: the source the runtime's build compiles
+#             patches
+#   deps      static snmalloc and simdutf bindings          -> .toolchain/runtime-libs
 #   chez      Chez Scheme, threaded, with the host's C      -> .toolchain/chez
 #             compiler: it runs Idris 2 and bench/'s baseline
 #   idris     Idris 2 and its API (third_party/Idris2), on  -> .toolchain/idris2
@@ -130,9 +130,6 @@ logs=$toolchain/logs
 builds=$toolchain/build
 host_cc=cc
 host_cxx=c++
-# Every LLVM this builds has AArch64 (Apple Silicon / arm64 Linux), X86 (Zen 3 / x86-64 Linux),
-# and NVPTX (Ampere sm_86 / PTX codegen), whichever host builds it.
-llvm_targets='AArch64;X86;NVPTX'
 
 # --- The target ---------------------------------------------------------
 
@@ -158,12 +155,14 @@ llvm_targets='AArch64;X86;NVPTX'
 #                   directory: the triple on Linux, darwin on Darwin
 #   gmp_host        GMP's name for the target, and gmp_fat its run-time CPU
 #                   dispatch, an x86 feature
+#   chez_machine    Chez Scheme's threaded host machine type
 #   stage2_disk     GiB a stage-2 build and install takes (measured on
 #                   x86_64 Linux and arm64 Darwin)
 host_kind=
 case $(uname -s):$(uname -m) in
-  Linux:x86_64 | Linux:aarch64) host_kind=linux ;;
-  Darwin:arm64) host_kind=darwin ;;
+  Linux:x86_64) host_kind=linux chez_machine=ta6le ;;
+  Linux:aarch64) host_kind=linux chez_machine=tarm64le ;;
+  Darwin:arm64) host_kind=darwin chez_machine=tarm64osx ;;
   *) die "no target for a $(uname -s) $(uname -m) host: the targets are x86_64 and arm64 Linux and arm64 macOS" ;;
 esac
 # machine_fact SYSCTL GETCONF: a fact of the machine, from the kernel that
@@ -238,7 +237,7 @@ native_cmake_flags() {
 
 usage() {
   if [ $# -gt 0 ]; then printf 'bootstrap: %s\n' "$*" >&2; fi
-  echo 'usage: tools/bootstrap.sh STEP...  (cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf chez idris rust llvm all)' >&2
+  echo 'usage: tools/bootstrap.sh STEP...  (cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf deps chez idris rust llvm all)' >&2
   echo '       tools/bootstrap.sh --identity=host|stage1' >&2
   exit 2
 }
@@ -249,9 +248,9 @@ query=
 for arg in "$@"; do
   case $arg in
     --identity=host | --identity=stage1) query=${arg#--identity=}_identity ;;
-    cmake | ninja | stage1 | libc | runtimes | stage2 | gmp | snmalloc | simdutf | chez | idris | rust) steps="$steps $arg" ;;
+    cmake | ninja | stage1 | libc | runtimes | stage2 | gmp | snmalloc | simdutf | deps | chez | idris | rust) steps="$steps $arg" ;;
     llvm) steps="$steps stage1 libc runtimes stage2" ;;
-    all) steps="$steps cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf chez idris rust" ;;
+    all) steps="$steps cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf deps chez idris rust" ;;
     -h | --help)
       sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
       exit 0
@@ -462,10 +461,6 @@ write_stamp() {
   mv "$write_stamp_file.new" "$write_stamp_file"
 }
 
-digest() {
-  sha256 | cut -c1-64
-}
-
 stamp_of() {
   case $1 in
     cmake) echo "$cmake_prefix/provenance.json" ;;
@@ -476,6 +471,7 @@ stamp_of() {
     stage2) echo "$llvm_prefix/provenance.json" ;;
     snmalloc) echo "$snmalloc_prefix/provenance.json" ;;
     simdutf) echo "$simdutf_prefix/provenance.json" ;;
+    deps) echo "$deps_prefix/provenance.json" ;;
     chez) echo "$chez_prefix/provenance.json" ;;
     idris) echo "$idris_prefix/provenance.json" ;;
     rust) echo "$toolchain/rustup/provenance.json" ;;
@@ -489,12 +485,16 @@ inputs() {
   printf '%s\n' "$inputs_text" | digest
 }
 
-# current STEP: its stamp records its present inputs.
+# current STEP [INPUTS]: the installed step matches its present inputs.
 current() {
   current_stamp=$(stamp_of "$1")
   [ -f "$current_stamp" ] || return 1
-  current_inputs=$(inputs "$1") || exit 1
-  [ "$(stamp_get "$current_stamp" inputs)" = "$current_inputs" ]
+  current_inputs=${2:-$(inputs "$1")} || exit 1
+  [ "$(stamp_get "$current_stamp" inputs)" = "$current_inputs" ] || return 1
+  case $1 in
+    stage2) llvm_stage2_current ;;
+    deps) deps_ready ;;
+  esac
 }
 
 # require STEP...: what this step builds with is built and current.
@@ -528,7 +528,7 @@ patch_inputs() {
 begin() {
   step=$1
   step_inputs=$(inputs "$1") || exit 1
-  if [ -f "$(stamp_of "$1")" ] && [ "$(stamp_get "$(stamp_of "$1")" inputs)" = "$step_inputs" ]; then
+  if current "$1" "$step_inputs"; then
     say "==> $1: up to date"
     summary="$summary
   $1: up to date"
@@ -1039,7 +1039,7 @@ stage1_from() {
 # analyzer or plugins, what it installs, and the options of every LLVM this
 # script builds.
 stage1_options() {
-  printf '%s\n' '-DLLVM_ENABLE_PROJECTS=clang;lld' "-DLLVM_TARGETS_TO_BUILD=$llvm_targets" \
+  printf '%s\n' '-DLLVM_ENABLE_PROJECTS=clang;lld' "-DLLVM_TARGETS_TO_BUILD=$stage1_targets" \
     "-DLLVM_DEFAULT_TARGET_TRIPLE=$triple" \
     -DCLANG_ENABLE_STATIC_ANALYZER=OFF -DCLANG_PLUGIN_SUPPORT=OFF \
     "-DLLVM_DISTRIBUTION_COMPONENTS=$stage1_components"
@@ -1216,9 +1216,7 @@ recipe_gmp() {
   args_gmp
 }
 
-# snmalloc and simdutf are compiled by the runtime's build, each from its
-# export: the submodule's commit, which is the lock's, with its patches
-# applied.
+# The dependency archive uses patched exports of the pinned submodules.
 recipe_export() {
   recipe_export_revision=$(submodule "third_party/$1" "$1") || exit 1
   printf '%s\n' "$1 $recipe_export_revision"
@@ -1233,22 +1231,12 @@ recipe_simdutf() {
   recipe_export simdutf
 }
 
-# chez_machine: Chez Scheme's threaded machine type for the host it runs on
-# (it is a host program, like CMake, not a target).
-chez_machine() {
-  case $host_kind in
-    linux) echo ta6le ;;
-    darwin) echo tarm64osx ;;
-  esac
-}
-
 # Chez's own configure, with its vendored zlib and LZ4. The REPL's editor
 # (curses) and X11 are left out: Idris runs Chez only on programs. The
 # install prefix is passed apart, so that a toolchain that links this one's
 # Chez reads the same inputs.
 args_chez() {
-  args_chez_machine=$(chez_machine) || exit 1
-  printf '%s\n' --threads "-m=$args_chez_machine" --disable-curses --disable-x11 --as-is "CC=$host_cc"
+  printf '%s\n' --threads "-m=$chez_machine" --disable-curses --disable-x11 --as-is "CC=$host_cc"
 }
 
 recipe_chez() {
@@ -1268,37 +1256,49 @@ find_chez() {
 recipe_idris() {
   recipe_idris_revision=$(submodule third_party/Idris2) || exit 1
   recipe_chez_inputs=$(inputs chez) || exit 1
+  recipe_chez_path=$(find_chez) || exit 1
+  recipe_gmp_inputs=$(inputs gmp) || exit 1
   printf '%s\n' "idris2 $recipe_idris_revision"
   patch_inputs idris
-  printf '%s\n' "chez $recipe_chez_inputs" "make bootstrap install install-api"
+  printf '%s\n' "prefix $idris_prefix" "chez $recipe_chez_inputs" "scheme $recipe_chez_path" "gmp $recipe_gmp_inputs" \
+    "make bootstrap install install-api"
 }
 
 recipe_rust() {
-  cat "$root/tools/rust2idris/rust-toolchain.toml" "$root/tools/rust2idris/rustc-commit" \
-      "$root/runtime/rust/Cargo.lock"
+  printf '%s\n' "$triple" "wasm64-unknown-unknown"
+  cat "$rust_project/rust-toolchain.toml" "$rust_project/rustc-commit" \
+      "$rust_project/Cargo.lock" "$root/runtime/rust/Cargo.lock"
 }
 
-fetch_runtime_crates() {
-  env CARGO_HOME="$toolchain/cargo" RUSTC="$rustc" \
-    "${rustc%/*}/cargo" fetch --locked --manifest-path "$root/runtime/rust/Cargo.toml" \
-    -Zbuild-std=core -Zbuild-std-features= --target host-tuple "$@"
-}
+# Cargo resolves the standard library against rust-src's own lock. Its
+# wasm64 dependencies include crates that the native build never fetches.
+fetch_rust_crates() (
+  export CARGO_HOME="$toolchain/cargo" RUSTC="$rustc"
+  cargo=${rustc%/*}/cargo
+  "$cargo" fetch --locked "$@" --manifest-path "$root/runtime/rust/Cargo.toml" \
+    -Zbuild-std=core,alloc --target host-tuple --target wasm64-unknown-unknown &&
+  "$cargo" fetch --locked "$@" --manifest-path "$rust_project/Cargo.toml" \
+    --target host-tuple
+)
 
 step_rust() {
   need rustup
+  # Rustup can name the active nightly even when it lacks components.
+  # Apply the whole pinned profile, leaving a complete install offline.
+  if ! in_dir "$rust_project" env -u RUSTUP_TOOLCHAIN \
+      CARGO_HOME="$toolchain/cargo" RUSTUP_HOME="$toolchain/rustup" \
+      rustup toolchain install --no-self-update --no-update ||
+     ! rustc=$(project_rustc); then
+    rm -f "$(stamp_of rust)"
+    die "cannot install the pinned Rust2Idris compiler and components"
+  fi
   # Cargo can evict individual crates while leaving the registry directory.
-  if ! rustc=$(project_rustc) || ! fetch_runtime_crates --offline >/dev/null 2>&1; then
+  if [ -f "$(stamp_of rust)" ] && ! fetch_rust_crates --offline >/dev/null 2>&1; then
     rm -f "$(stamp_of rust)"
   fi
   begin rust "Rust runtime and Rust2Idris" || return 0
-  # Use the same toolchain file for a fresh setup and the offline cache.
-  in_dir "$root/tools/rust2idris" env -u RUSTUP_TOOLCHAIN RUSTUP_HOME="$toolchain/rustup" \
-    RUSTUP_AUTO_INSTALL=0 rustup show active-toolchain >/dev/null 2>&1 ||
-    run "install pinned nightly and components" in_dir "$root/tools/rust2idris" \
-      env -u RUSTUP_TOOLCHAIN RUSTUP_HOME="$toolchain/rustup" rustup toolchain install --no-self-update
-  rustc=$(project_rustc) || die "installed rustc does not match the Rust2Idris commit"
-  run "cache locked native runtime crates" fetch_runtime_crates
-  write_stamp "$(stamp_of rust)" step rust rustc "$rustc" \
+  run "cache locked native, wasm64 and Rust2Idris crates" fetch_rust_crates
+  write_stamp "$(stamp_of rust)" step rust rustc_revision "$(cat "$rust_project/rustc-commit")" \
     inputs "$step_inputs" built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   finished
 }
@@ -1367,7 +1367,7 @@ step_stage1() {
   [ "$("$stage1/bin/clang" "--target=$triple" -print-resource-dir)" = "$stage1/lib/clang/$llvm_major" ] ||
     die "stage 1's resource directory is not $stage1/lib/clang/$llvm_major"
   write_stamp "$(stamp_of stage1)" step stage1 revision "$llvm_revision" "$llvm_name_key" "$llvm_name" \
-    version "$llvm_version" targets "$llvm_targets" inputs "$step_inputs" patches "$(patch_stamp stage1)" \
+    version "$llvm_version" targets "$stage1_targets" inputs "$step_inputs" patches "$(patch_stamp stage1)" \
     host_compiler "$("$host_cxx" --version 2>&1 | head -n 1)" jobs "$jobs" compiler_cache "$ccache_state" \
     seconds "$(($(date +%s) - started))" peak_memory_mib "$((peak_kib / 1024))" \
     baseline_memory_mib "$((baseline_kib / 1024))" build_dir_mib "$build_mib" \
@@ -1476,8 +1476,8 @@ step_stage2() {
   install_runtimes "$llvm_prefix"
   config_file > "$llvm_prefix/bin/$triple.cfg"
   toolchain_file > "$llvm_prefix/toolchain.cmake"
-  for stage2_file in bin/clang bin/clang++ bin/ld.lld bin/ld64.lld bin/clang-scan-deps \
-    bin/opt bin/llc bin/llvm-nm bin/llvm-ar bin/llvm-ranlib bin/llvm-readelf bin/llvm-objdump \
+  for stage2_file in bin/clang bin/clang++ bin/ld.lld bin/ld64.lld bin/wasm-ld bin/clang-scan-deps \
+    bin/opt bin/llc bin/llvm-config bin/llvm-nm bin/llvm-ar bin/llvm-ranlib bin/llvm-readelf bin/llvm-readobj bin/llvm-objdump \
     bin/FileCheck bin/not bin/count \
     lib/cmake/llvm/LLVMConfig.cmake lib/libLLVMSupport.a \
     "lib/clang/$llvm_major/include/stddef.h" \
@@ -1486,9 +1486,12 @@ step_stage2() {
   done
   version_is "$llvm_prefix/bin/clang" "clang version $llvm_version"
   version_is "$llvm_prefix/bin/ld.lld" "LLD $lld_version"
+  version_is "$llvm_prefix/bin/wasm-ld" "LLD $lld_version"
+  version_is "$llvm_prefix/bin/opt" "LLVM version $llvm_version"
   version_is "$llvm_prefix/bin/llc" "LLVM version $llvm_version"
+  run "check: wasm64 SIMD128 with clang, opt, llc and wasm-ld" llvm_targets_ready
   version_is "$llvm_prefix/bin/FileCheck" "LLVM version $llvm_version"
-  for stage2_file in bin/clang bin/llc; do
+  for stage2_file in bin/clang bin/opt bin/llc bin/ld.lld bin/wasm-ld; do
     check_executable "$llvm_prefix" "$llvm_prefix/$stage2_file"
   done
   for stage2_file in $builtins_files "$cxx_libdir/libc++.a"; do
@@ -1576,6 +1579,23 @@ step_simdutf() {
   step_export simdutf "$simdutf_prefix" "$simdutf_tag" include/simdutf/implementation.h
 }
 
+step_deps() {
+  require cmake ninja stage2 snmalloc simdutf
+  begin deps "native runtime dependencies" || return 0
+  build_dir
+  eval "set -- $({ native_cmake_flags; ccache_flags stage2; } | quote_lines)"
+  run configure "$cmake" -S "$root/tools/runtime-libs" -B "$build" -G Ninja \
+    "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_TOOLCHAIN_FILE=$llvm_prefix/toolchain.cmake" \
+    "-DCMAKE_INSTALL_PREFIX=$deps_prefix" "$@"
+  run build "$ninja" -C "$build" -j "$jobs" install
+  [ -s "$deps_archive" ] || die "missing $deps_archive"
+  check_native "$llvm_prefix" "$deps_archive"
+  [ "$step_inputs" = "$(inputs deps)" ] || die "runtime dependency inputs changed during build"
+  write_stamp "$(stamp_of deps)" step deps inputs "$step_inputs" \
+    archive "$(digest < "$deps_archive")" built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  finish
+}
+
 # Chez Scheme, with the host's C compiler. Idris 2 runs on it and bench/
 # times Idris's Chez backend on it, so it is one pinned release on every
 # host, not whichever the host packages. Idris's support library is
@@ -1596,7 +1616,6 @@ step_chez() {
   rm -rf "$chez_prefix"
   run install in_dir "$build/src" make install
   version_is "$chez_prefix/bin/scheme" "$chez_version"
-  chez_machine=$(chez_machine) || exit 1
   chez_says=$(echo '(display (list (machine-type) (threaded?)))' | "$chez_prefix/bin/scheme" -q) ||
     die "the installed scheme does not run"
   [ "$chez_says" = "($chez_machine #t)" ] || die "the installed scheme is $chez_says, not ($chez_machine #t)"
@@ -1615,7 +1634,7 @@ step_chez() {
 # commit's 9-character hash.
 step_idris() {
   begin idris "Idris 2 and its API, on Chez Scheme $chez_tag" || return 0
-  require chez
+  require chez gmp
   need git make
   idris_revision=$(submodule third_party/Idris2) || exit 1
   chez=$(find_chez) || exit 1

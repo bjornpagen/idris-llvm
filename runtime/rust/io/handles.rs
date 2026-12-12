@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: 0BSD
+// Copyright (c) 2026 Bjorn Pagen
+
+//! Each handle is a slot number, including the three standard streams.
+//! Doubling blocks leave slot addresses stable and permit constant-time
+//! lookup. Directory entries and the environment retain their own strings.
+
+use super::{NONE, Str, memory, output, platform, saved, streams::Channel, strings};
+use core::{mem, ptr};
+
+pub(super) const ENV: i64 = 3;
+
+#[derive(Clone, Copy)]
+pub(super) enum Slot {
+    Input,
+    Output,
+    Error,
+    File(*mut Channel),
+    Directory(*mut libc::DIR, i64),
+    Times(*mut [i64; 6]),
+    Owned(*const Str),
+    Kept(*const Str),
+    Free(i64),
+}
+
+const SEED: [Slot; 4] = [
+    Slot::Input,
+    Slot::Output,
+    Slot::Error,
+    Slot::Kept(ptr::null()),
+];
+const SHIFT: u32 = SEED.len().trailing_zeros();
+const BLOCKS: usize = (usize::BITS - SHIFT) as usize;
+static mut SEEDED: [Slot; SEED.len()] = SEED;
+static mut EXTRA: [*mut Slot; BLOCKS] = [ptr::null_mut(); BLOCKS];
+static mut USED: usize = SEED.len();
+static mut FREE: i64 = NONE;
+
+// The highest bit of a non-seed index names its block; the rest name
+// its slot within the block. The caller bounds i by USED.
+unsafe fn at(i: usize) -> *mut Slot {
+    unsafe {
+        if i < SEED.len() {
+            return (&raw mut SEEDED).cast::<Slot>().add(i);
+        }
+        let shift = i.ilog2();
+        let block = *(&raw const EXTRA)
+            .cast::<*mut Slot>()
+            .add((shift - SHIFT) as usize);
+        block.add(i - (1 << shift))
+    }
+}
+
+pub(super) unsafe fn slot(handle: i64) -> Slot {
+    unsafe {
+        if (handle as usize) < USED {
+            *at(handle as usize)
+        } else {
+            Slot::Free(NONE)
+        }
+    }
+}
+
+pub(super) unsafe fn new_slot(item: Slot) -> i64 {
+    unsafe {
+        let i = if let Slot::Free(next) = slot(FREE)
+            && FREE != NONE
+        {
+            let free = FREE as usize;
+            FREE = next;
+            free
+        } else {
+            let n = USED;
+            if n.is_power_of_two() {
+                let Some(size) = n.checked_mul(mem::size_of::<Slot>()) else {
+                    crate::end::oom()
+                };
+                let block = memory::allocate(size).cast();
+                *(&raw mut EXTRA)
+                    .cast::<*mut Slot>()
+                    .add((n.ilog2() - SHIFT) as usize) = block;
+            }
+            USED = n + 1;
+            n
+        };
+        at(i).write(item);
+        i as i64
+    }
+}
+
+pub(super) unsafe fn keep(handle: i64, text: *const Str) {
+    unsafe {
+        if let Slot::Kept(old) = slot(handle)
+            && !old.is_null()
+        {
+            memory::drop_leaf(old.cast_mut().cast());
+        }
+        at(handle as usize).write(Slot::Kept(text));
+    }
+}
+
+pub(super) unsafe fn new_directory(dir: *mut libc::DIR) -> i64 {
+    unsafe {
+        let handle = new_slot(Slot::Directory(dir, NONE));
+        let entry = new_slot(Slot::Kept(ptr::null()));
+        at(handle as usize).write(Slot::Directory(dir, entry));
+        handle
+    }
+}
+
+unsafe fn release(item: Slot) -> Result<(), i32> {
+    unsafe {
+        match item {
+            Slot::File(channel) => return Channel::close(channel),
+            Slot::Directory(dir, _) => {
+                saved(platform::close_directory(dir));
+            }
+            Slot::Times(p) => memory::release(p.cast()),
+            Slot::Owned(s) | Slot::Kept(s) if !s.is_null() => {
+                memory::drop_leaf(s.cast_mut().cast())
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+unsafe fn free(handle: i64, item: Slot) -> Result<(), i32> {
+    unsafe {
+        at(handle as usize).write(Slot::Free(FREE));
+        FREE = handle;
+        release(item)
+    }
+}
+
+pub(super) unsafe fn close(handle: i64, item: Slot) {
+    unsafe {
+        let result = free(handle, item);
+        if let Slot::Directory(_, entry) = item {
+            let _ = free(entry, slot(entry));
+        }
+        output::check_pipe(result);
+        saved(result);
+    }
+}
+
+pub(crate) unsafe fn release_handles() {
+    unsafe {
+        for i in 0..USED {
+            let _ = release(*at(i));
+        }
+        let mut first = SEED.len();
+        while first < USED {
+            memory::release(at(first).cast());
+            first *= 2;
+        }
+        SEEDED = SEED;
+        USED = SEED.len();
+        FREE = NONE;
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_handle_holds_string(handle: i64) -> bool {
+    matches!(unsafe { slot(handle) }, Slot::Kept(_) | Slot::Owned(_))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_handle_string(handle: i64) -> *const Str {
+    unsafe {
+        match slot(handle) {
+            Slot::Owned(s) | Slot::Kept(s) if !s.is_null() => {
+                memory::inc_cell(s.cast_mut().cast());
+                s
+            }
+            _ => strings::alloc(0, 0),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_io_handle_free(handle: i64) {
+    unsafe {
+        let item = slot(handle);
+        match item {
+            Slot::File(_) | Slot::Directory(_, _) | Slot::Times(_) | Slot::Owned(_) => {
+                close(handle, item)
+            }
+            _ => {}
+        }
+    }
+}

@@ -14,7 +14,7 @@
 #               Chez Scheme
 #   llvm        the stage-2 LLVM and clang were built at the lock's revision
 #   sysroot     the target's C library, the LLVM runtimes, GMP and the
-#               runtime's snmalloc and simdutf are the ones the toolchain
+#               runtime dependency archive are the ones the toolchain
 #               was built with: the lock's revisions, and the SDK the host
 #               has now where libSystem is the C library
 #   cmake, ninja, chez
@@ -135,13 +135,15 @@ check() {
       [ "$(stamp_field "$prefix" llvm_revision)" = "$(lock_field llvm revision)" ] ||
         fail "Local LLVM tools are stale; rerun tools/bootstrap.sh llvm"
       patched stage2 "$prefix/provenance.json"
+      llvm_stage2_current ||
+        fail "LLVM needs $llvm_targets with working wasm64 SIMD128 tools; rerun tools/bootstrap.sh stage2"
       ;;
     sysroot)
       # What programs link against, as the steps that made it recorded it
       # (tools/bootstrap.sh): the system's C library, which must be the one
       # the host has now (glibc's version, or the macOS SDK's), the runtimes
-      # beside the pinned clang, GMP in the sysroot, and the snmalloc and
-      # simdutf the runtime compiles.
+      # beside the pinned clang, GMP in the sysroot, and the dependencies
+      # linked into the native runtime.
       stamp=$sysroot/provenance/libc.json
       [ -f "$stamp" ] || fail "The sysroot has no C library; run: tools/bootstrap.sh libc"
       case $(stamp_value "$stamp" libc) in
@@ -159,8 +161,7 @@ check() {
       [ -f "$stamp" ] || fail "The sysroot has no gmp; run: tools/bootstrap.sh gmp"
       [ "$(stamp_value "$stamp" revision)" = "$(lock_field gmp revision)" ] ||
         fail "The sysroot's gmp is stale; rerun tools/bootstrap.sh gmp"
-      # The libraries the runtime compiles from the bootstrap's exports,
-      # each at the prefix tools/toolchain.sh names (<name>_prefix).
+      # The patched sources the archive was built from.
       for exported in snmalloc simdutf; do
         eval "stamp=\$${exported}_prefix/provenance.json"
         [ -f "$stamp" ] || fail "The runtime's $exported is not exported; run: tools/bootstrap.sh $exported"
@@ -168,6 +169,9 @@ check() {
           fail "The runtime's $exported is stale; rerun tools/bootstrap.sh $exported"
         patched "$exported" "$stamp"
       done
+      recipe=$(recipe_deps) || fail "Cannot read native runtime dependencies"
+      [ "$(stamp_field "$deps_prefix" inputs)" = "$(printf '%s\n' "$recipe" | digest)" ] &&
+        deps_ready || fail "Native runtime dependencies missing or stale; rerun tools/bootstrap.sh deps"
       ;;
     cmake | ninja | chez)
       want=$(lock_field "$1" revision)
@@ -179,9 +183,11 @@ check() {
       for path in "compiler/uop/build/exec/idris-llvm" \
                   "compiler/front/build/exec/idris-llvm-front" \
                   "${dev_prefix#"$root"/}/runtime/libidris_rt.a" \
-                  "${dev_prefix#"$root"/}/runtime/libidris_rt_checked.a"; do
-        [ -f "$root/$path" ] || fail "$path is missing; run: make build front"
+                  "${dev_prefix#"$root"/}/runtime/libidris_rt_checked.a" \
+                  "${dev_prefix#"$root"/}/runtime/wasm64-unknown-unknown/libidris_rt.a"; do
+        [ -s "$root/$path" ] || fail "$path is missing or empty; run: make build front"
       done
+      [ -x "$dev_prefix/runtime/idris-llvm-jobs" ] || fail "idris-llvm-jobs is missing or not executable; run: make runtime"
       ;;
     prefix)
       # The pinned Idris source's packages, and each package of libs/ (a

@@ -13,7 +13,7 @@ workloads/resident_projection/run.sh tpu static relaxed-product 17 53 37
 
 The arguments are backend, row binding, operation, M, K and N. Only M can be dynamic. In the artifact directory run `./consume 41` for CPU or Metal. The GPU grid comes from the verified kernel. PTX and StableHLO stop at source emission.
 
-The CPU launcher links the shared Rust workers from `build/dev/runtime/libidris_rt_shard.a`. Build that archive from the current checkout or set `IDRIS_LLVM_RUNTIME_DIR` to its directory. An optional second number limits each callback to that many rows, as in `./consume 41 5`. Each range keeps the original backing addresses and owns complete output rows. The worker pool joins before the next call can reuse any output.
+The CPU launcher links the shared Rust workers from the unified runtime archive `build/dev/runtime/libidris_rt.a`. Build that archive from the current checkout or set `IDRIS_LLVM_RUNTIME_DIR` to its directory. An optional second number limits each callback to that many rows, as in `./consume 41 5`. Each range keeps the original backing addresses and owns complete output rows. The worker pool joins before the next call can reuse any output.
 
 One prepared CPU plan serves a single invocation. When parallel work is possible, it uses real requested calls to measure serial and pooled execution after a cold first call. It chooses by median time and never replays a call to collect a sample. Setup includes opening the pool. The reported warm percentiles include the measured calls after the first, so short series include the cost of learning. A fresh process starts a new plan.
 

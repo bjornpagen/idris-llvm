@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Bjorn Pagen
 # End-to-end reproducible pipeline for the Gemma-diffusion quantized row-gather
 # + fused projection workload (ONE Idris source -> ONE .uirm -> single-core CPU,
-# 1/2/4/8 persistent CPU shards via libidris_rt_shard.a, live Apple M2 Max Metal
+# 1/2/4/8 persistent CPU shards via libidris_rt.a, live Apple M2 Max Metal
 # 3.2 GPU via Metal.framework, compile-only PTX sm_86 & TPU StableHLO, UOp.Eval).
 set -eu
 
@@ -24,7 +24,7 @@ IDRIS2="$REPO_ROOT/.toolchain/idris2/bin/idris2"
 FRONT="$REPO_ROOT/compiler/front/build/exec/idris-llvm-front"
 BACKEND="$REPO_ROOT/compiler/uop/build/exec/idris-llvm"
 OBJDUMP="$REPO_ROOT/.toolchain/llvm/bin/llvm-objdump"
-SHARD_LIB="$REPO_ROOT/build/dev/runtime/libidris_rt_shard.a"
+SHARD_LIB="$REPO_ROOT/build/dev/runtime/libidris_rt.a"
 
 run_to() {
   sec="$1"
@@ -111,7 +111,7 @@ echo "gemma_gather_cpu.o: bl_call_instructions=$bl_count (must be 0)"
 }
 
 echo ""
-echo "=== [7/8] Link Unified Runner (gemma_gather_cpu.o + libidris_rt_shard.a + Metal.framework) ==="
+echo "=== [7/8] Link Unified Runner (gemma_gather_cpu.o + libidris_rt.a + Metal.framework) ==="
 [ -f "$SHARD_LIB" ] || {
   echo "FAIL: missing $SHARD_LIB (build runtime first)" >&2
   exit 1

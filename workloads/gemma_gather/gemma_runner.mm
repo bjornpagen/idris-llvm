@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// Unified native CPU (1/2/4/8 persistent shards via `libidris_rt_shard.a`) and
+// Unified native CPU (1/2/4/8 persistent shards via `libidris_rt.a`) and
 // live Apple M2 Max Metal 3.2 GPU verification & benchmark runner for the
 // single-source Idris 2 quantized row-gather + fused projection workload.
 //

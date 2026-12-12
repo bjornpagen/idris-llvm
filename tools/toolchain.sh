@@ -18,24 +18,48 @@ if [ -d "$toolchain" ]; then toolchain=$(cd "$toolchain" && pwd -P); fi
 
 # Bootstrap and Rust2Idris must agree on one compiler. Discovery never
 # installs a toolchain or reads a user's default toolchain.
+rust_project=$root/packages/rust2idris
 rust_channel() {
-  sed -n 's/^channel = "\([^"]*\)"$/\1/p' "$root/tools/rust2idris/rust-toolchain.toml"
+  sed -n 's/^channel = "\([^"]*\)"$/\1/p' "$rust_project/rust-toolchain.toml"
 }
 
 project_rustc() (
   export RUSTUP_HOME="$toolchain/rustup" RUSTUP_AUTO_INSTALL=0
   rustc=$(rustup which --toolchain "$(rust_channel)" rustc 2>/dev/null) || exit 1
   revision=$("$rustc" -vV | sed -n 's/^commit-hash: //p')
-  [ -n "$revision" ] && [ "$revision" = "$(cat "$root/tools/rust2idris/rustc-commit")" ] || exit 1
+  [ -n "$revision" ] && [ "$revision" = "$(cat "$rust_project/rustc-commit")" ] || exit 1
   printf '%s\n' "$rustc"
 )
-# The runtime's snmalloc and simdutf, each exported with its patches
-# (tools/bootstrap.sh snmalloc, simdutf): the source the runtime's build
-# compiles, and its stamp.
+
+# The patched exports used to build the native runtime's dependencies.
 snmalloc_prefix=$toolchain/snmalloc
 # The exported repository's root, which the runtime's IDRIS_LLVM_SNMALLOC names.
 snmalloc_source=$snmalloc_prefix/src
 simdutf_prefix=$toolchain/simdutf
+deps_prefix=$toolchain/runtime-libs
+deps_archive=$deps_prefix/lib/libidris_deps.a
+
+digest() {
+  sha256 | cut -c1-64
+}
+
+# The stage-2 inputs include the target, page size and CMake toolchain.
+# Hash relative file names so a copied installation can be verified.
+recipe_deps() (
+  cd "$root/tools/runtime-libs" || exit 1
+  for dep in "$llvm_prefix" "$snmalloc_prefix" "$simdutf_prefix"; do
+    key=$(stamp_field "$dep" inputs)
+    [ -n "$key" ] || exit 1
+    printf '%s %s\n' "${dep##*/}" "$key"
+  done
+  sha256 CMakeLists.txt Target.cmake Simd.cc Simd.h Snmalloc.cc
+)
+
+deps_ready() {
+  [ -s "$deps_archive" ] &&
+    [ "$(stamp_field "$deps_prefix" archive)" = "$(digest < "$deps_archive")" ]
+}
+
 # The pinned Chez Scheme: Idris 2 runs on it, and so does bench/'s baseline.
 chez_prefix=$toolchain/chez
 # Idris 2 and its libraries, built from third_party/Idris2 on that Chez.
@@ -62,6 +86,34 @@ prefix_stamp=.built
 # toolchain file every preset reads. One prefix on every host (tools/bootstrap.sh).
 llvm_prefix=$toolchain/llvm
 llvm_bin=$llvm_prefix/bin
+# Stage 1 builds the native runtimes. Only the shipped LLVM needs WebAssembly.
+stage1_targets='AArch64;X86;NVPTX'
+llvm_targets="$stage1_targets;WebAssembly"
+
+# A stamp can outlive a replaced tool. Check the installed pipeline on the
+# memory and vector operations the compiler needs.
+llvm_targets_ready() (
+  [ "$("$llvm_bin/llvm-config" --targets-built | tr ' ' ';')" = "$llvm_targets" ] || exit 1
+  d=$(mktemp -d "${TMPDIR:-/tmp}/idris-llvm.XXXXXXXX") || exit 1
+  trap 'rm -rf "$d"' EXIT
+  "$llvm_bin/clang" --target=wasm64-unknown-unknown -msimd128 -ffreestanding -O1 \
+    -x c -c -emit-llvm - -o "$d/add.bc" <<'C' || exit 1
+typedef float lanes __attribute__((vector_size(16)));
+void add(lanes *out, const lanes *a, const lanes *b) { *out = *a + *b; }
+C
+  # opt warns and exits successfully if it cannot create a target machine.
+  msg=$("$llvm_bin/opt" -passes='default<O2>' "$d/add.bc" -o "$d/opt.bc" 2>&1) || { echo "$msg" >&2; exit 1; }
+  [ -z "$msg" ] || { echo "$msg" >&2; exit 1; }
+  "$llvm_bin/llc" -filetype=obj "$d/opt.bc" -o "$d/add.o" || exit 1
+  "$llvm_bin/wasm-ld" -mwasm64 --no-entry --export=add "$d/add.o" -o "$d/add.wasm" || exit 1
+  "$llvm_bin/llvm-readobj" --file-headers "$d/add.wasm" | grep -q '^Arch: wasm64$' &&
+    "$llvm_bin/llvm-objdump" -d "$d/add.wasm" | grep -q 'f32x4\.add'
+)
+
+llvm_stage2_current() {
+  [ "$(stamp_field "$llvm_prefix" targets)" = "$llvm_targets" ] && llvm_targets_ready
+}
+
 # The configure preset `make runtime` uses (CMakePresets.json) and its build dir.
 dev_preset=dev
 dev_prefix=$root/build/$dev_preset

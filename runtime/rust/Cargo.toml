@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: 0BSD
 [workspace]
-members = ["shard", "jobs"]
+members = ["entry", "shard", "jobs"]
 resolver = "3"
 
 [workspace.package]
@@ -18,6 +18,15 @@ publish.workspace = true
 
 [lib]
 path = "lib.rs"
+
+[dependencies]
+ryu = { version = "=1.0.23", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm64"))'.dependencies]
+libc = { version = "=0.2.191", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(idris_rt_checked)"] }
 
 [profile.release]
 panic = "abort"

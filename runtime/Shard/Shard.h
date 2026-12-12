@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// Freestanding persistent shared-nothing shard runtime (`libidris_rt_shard.a`).
+// Freestanding persistent shared-nothing shard runtime.
 //
 // Each worker has a private scratch arena and a bounded MPSC inbox.
 // A startup hook may initialize its own thread state. Workers cannot
 // concurrently mutate the program's counted heap or continuation stack.
 //
-// The worker object carries TLS and is linked only by clients of this API.
+// Live pools share a pthread key. It borrows a stack frame only during a callback.
 #ifndef IDRIS_RT_SHARD_SHARD_H
 #define IDRIS_RT_SHARD_SHARD_H
 

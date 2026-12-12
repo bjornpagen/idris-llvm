@@ -11,8 +11,7 @@ whenever a third-party dependency changes.
 | Part | Used as | License (SPDX) | Text |
 | --- | --- | --- | --- |
 | snmalloc | the runtime's allocator | MIT | `third_party/snmalloc/LICENSE` |
-| ryu | float printing in the runtime | Apache-2.0 OR BSL-1.0 | `third_party/ryu/LICENSE-Apache2`, `LICENSE-Boost` |
-| fast_float | float parsing in the runtime | Apache-2.0 OR MIT OR BSL-1.0 | `third_party/fast_float/LICENSE-*` |
+| dtolnay/ryu | Rust float printing in the runtime | Apache-2.0 OR BSL-1.0 | [LICENSE-APACHE](https://github.com/dtolnay/ryu/blob/1.0.23/LICENSE-APACHE), [LICENSE-BOOST](https://github.com/dtolnay/ryu/blob/1.0.23/LICENSE-BOOST) |
 | simdutf | UTF work in the runtime | Apache-2.0 OR MIT | `third_party/simdutf/LICENSE-*` |
 | GMP | big integers (`Integer` in `runtime/Big/`) | LGPL-3.0-or-later OR GPL-2.0-or-later | `third_party/gmp/COPYING*` |
 | LLVM 24 (`clang`, `lld`, `libc++`, `compiler-rt`) | toolchain compiler/linker and runtime bitcode | Apache-2.0 WITH LLVM-exception | `LICENSES/Apache-2.0.txt`, `LICENSES/LLVM-exception.txt` |

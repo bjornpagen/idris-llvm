@@ -1,9 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# Build the two independently linkable members with the same core, CPU
-# and panic policy. Cargo owns dependency resolution, clang owns codegen.
+# Keep the worker pool independently selectable inside the program archive.
+# Only the host tool needs Rust's standard library.
 set -eu
+# Ninja runs this step without the parent make process's jobserver pipes.
+unset MAKEFLAGS MFLAGS
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tools/toolchain.sh"
 out=$1
@@ -12,22 +14,48 @@ clang=$3
 shift 3
 RUSTC=$(project_rustc) || { echo 'Run tools/bootstrap.sh rust first' >&2; exit 1; }
 export RUSTC CARGO_HOME="$toolchain/cargo" CARGO_TARGET_DIR="$out/cargo"
-export RUSTFLAGS="-Cpanic=abort -Clinker-plugin-lto -Ccodegen-units=1 $*"
+cargo=${RUSTC%/*}/cargo
 host=$("$RUSTC" -vV | sed -n 's/^host: //p')
 cd "$root/runtime/rust"
-"${RUSTC%/*}/cargo" build -p idris-rt -p idris-rt-shard --release --frozen --target "$host" \
-  -Zbuild-std=core -Zbuild-std-features=
-for name in idris_rt idris_rt_shard; do
-  lib=$CARGO_TARGET_DIR/$host/release/lib$name.rlib
-  member=$("$ar" t "$lib" | awk '/[.]o$/ {print; n++} END {exit n != 1}') ||
-    { echo "expected one codegen unit in $lib" >&2; exit 1; }
-  "$ar" p "$lib" "$member" > "$out/$name.bc.tmp"
-  mv "$out/$name.bc.tmp" "$out/$name.bc"
-done
+release=$CARGO_TARGET_DIR/$host/release
 
-# The tool host owns process creation. It consumes the same shard crate
-# through Rust's normal library interface and never links into a user image.
-export RUSTFLAGS="-Clinker=$clang -Clink-arg=-fuse-ld=lld -Cpanic=abort ${IDRIS_LLVM_JOB_LINK-}"
-"${RUSTC%/*}/cargo" build -p idris-llvm-jobs --release --frozen --target "$host"
-cp "$CARGO_TARGET_DIR/$host/release/idris-llvm-jobs" "$out/idris-llvm-jobs.tmp"
+# Rust folds the used pieces of core into the primitive definitions. The
+# pinned Clang then emits the native object with the same stack probes and
+# embedded IR as every other archive member. Compiler-rt owns builtins.
+member() {
+  input=$1 name=$2
+  unit=$("$ar" t "$input" | awk -v name="$name-" 'index($0,name)==1 && /[.]o$/ {print; n++} END {exit n!=1}') ||
+    { echo "expected one $name codegen unit in $input" >&2; exit 1; }
+  "$ar" p "$input" "$unit" > "$out/$3.bc.tmp"
+  mv "$out/$3.bc.tmp" "$out/$3.bc"
+}
+export RUSTFLAGS="-Dwarnings -Cpanic=abort -Ccodegen-units=1 -Cembed-bitcode=yes $*"
+native() {
+  module=$1
+  shift
+  "$cargo" rustc -p idris-rt --release --frozen --target "$host" -Zbuild-std=core \
+    -Zbuild-std-features= --crate-type staticlib -- -Clto=fat -Clinker-plugin-lto "$@"
+  member "$release/libidris_rt.a" idris_rt "$module"
+  # Only generated programs pull in the reference to idris_rt_program_built.
+  "$cargo" rustc -p idris-rt-entry --release --frozen --target "$host" \
+    -Zbuild-std=core -Zbuild-std-features= -- -Clinker-plugin-lto "$@"
+  member "$release/libidris_rt_entry.rlib" idris_rt_entry "${module}_entry"
+}
+native idris_rt
+native idris_rt_checked --cfg idris_rt_checked
+"$cargo" rustc -p idris-rt-shard --release --frozen --target "$host" \
+  -Zbuild-std=core -Zbuild-std-features= -- -Clinker-plugin-lto
+member "$release/libidris_rt_shard.rlib" idris_rt_shard idris_rt_shard
+
+export RUSTFLAGS="-Clinker=$clang -Clink-arg=-fuse-ld=lld -Cpanic=abort -Dwarnings ${IDRIS_LLVM_JOB_LINK-}"
+"$cargo" build -p idris-llvm-jobs --release --frozen --target "$host"
+cp "$release/idris-llvm-jobs" "$out/idris-llvm-jobs.tmp"
 mv "$out/idris-llvm-jobs.tmp" "$out/../idris-llvm-jobs"
+
+wasm=wasm64-unknown-unknown
+export RUSTFLAGS="-Dwarnings -Ctarget-feature=+simd128,+bulk-memory,+tail-call"
+"$cargo" rustc -p idris-rt --release --frozen --target "$wasm" \
+  -Zbuild-std=core,alloc --crate-type staticlib
+mkdir -p "$out/../$wasm"
+cp "$CARGO_TARGET_DIR/$wasm/release/libidris_rt.a" "$out/$wasm.tmp"
+mv "$out/$wasm.tmp" "$out/../$wasm/libidris_rt.a"

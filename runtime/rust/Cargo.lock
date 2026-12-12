@@ -12,6 +12,14 @@ dependencies = [
 [[package]]
 name = "idris-rt"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "ryu",
+]
+
+[[package]]
+name = "idris-rt-entry"
+version = "0.1.0"
 
 [[package]]
 name = "idris-rt-shard"
@@ -25,3 +33,9 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "ryu"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"

@@ -7,6 +7,13 @@
 
 use core::{mem, ptr, slice};
 
+mod build;
+mod decimal;
+#[cfg(not(target_arch = "wasm64"))]
+pub(crate) use build::encode;
+pub(crate) use build::{alloc, decode_utf8};
+pub(crate) use decimal::Decimal;
+
 #[repr(C)]
 pub(crate) struct Str {
     count: u32,
@@ -20,11 +27,6 @@ const _: () = {
     assert!(mem::offset_of!(Str, scalars) == 16);
     assert!(mem::size_of::<Str>() == 24);
 };
-
-unsafe extern "C" {
-    fn idris_rt_str_alloc(bytes: i64, scalars: i64) -> *mut Str;
-    fn idris_rt_utf8_count(data: *const u8, bytes: usize) -> usize;
-}
 
 impl Str {
     pub(crate) fn data(s: *const Self) -> *const u8 {
@@ -109,7 +111,7 @@ impl Text<'_> {
     unsafe fn copy(&self, begin: usize, end: usize, scalars: usize) -> *const Str {
         let n = end - begin;
         unsafe {
-            let out = idris_rt_str_alloc(n as i64, scalars as i64);
+            let out = alloc(n, scalars);
             if n != 0 {
                 ptr::copy_nonoverlapping(
                     self.bytes.as_ptr().add(begin),
@@ -123,7 +125,7 @@ impl Text<'_> {
 
     unsafe fn substr(&self, first: usize, count: usize) -> *const Str {
         if count == 0 {
-            return unsafe { idris_rt_str_alloc(0, 0) };
+            return unsafe { alloc(0, 0) };
         }
         let begin = unsafe { self.advance(0, first) };
         let end = if first + count == self.scalars {
@@ -208,7 +210,7 @@ pub(crate) unsafe extern "C" fn idris_rt_str_substr(
 pub(crate) unsafe extern "C" fn idris_rt_str_reverse(s: *const Str) -> *const Str {
     let text = unsafe { Str::read(s) };
     let n = text.bytes.len();
-    let out = unsafe { idris_rt_str_alloc(n as i64, text.scalars as i64) };
+    let out = unsafe { alloc(n, text.scalars) };
     let dst = Str::data(out).cast_mut();
     if text.ascii() {
         for i in 0..n {
@@ -252,7 +254,7 @@ pub(crate) unsafe extern "C" fn idris_rt_str_drop_bytes(s: *const Str, offset: i
     let scalars = if n == 0 || text.ascii() {
         n
     } else {
-        text.scalars - unsafe { idris_rt_utf8_count(text.bytes.as_ptr(), at) }
+        text.scalars - unsafe { build::idris_rt_utf8_count(text.bytes.as_ptr(), at) }
     };
     unsafe { text.copy(at, text.bytes.len(), scalars) }
 }

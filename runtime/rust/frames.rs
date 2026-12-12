@@ -3,18 +3,8 @@
 //! One headerless frame stack for the runner's single active program thread.
 //! Only chunks carry links. Popping a frame subtracts its compiler-known size.
 
+use crate::memory;
 use core::{mem::size_of, ptr::null_mut};
-
-#[repr(C)]
-struct Allocation {
-    base: *mut u8,
-    bytes: usize,
-}
-
-unsafe extern "C" {
-    fn idris_rt_alloc_chunk(older: usize, bytes: usize, overhead: usize) -> Allocation;
-    fn idris_rt_arena_close(base: *mut u8);
-}
 
 #[repr(C)]
 struct Chunk {
@@ -62,8 +52,8 @@ unsafe fn grow(s: &mut Stack, frame: usize) -> *mut u8 {
             } else {
                 capacity(s.newest)
             };
-            let mem = idris_rt_alloc_chunk(older, frame, header);
-            (mem.base.cast(), mem.base.add(mem.bytes))
+            let (base, bytes) = memory::chunk(older, frame, header);
+            (base.cast(), base.add(bytes))
         };
         chunk.write(Chunk {
             older: s.newest,
@@ -95,9 +85,9 @@ unsafe fn retire(s: &mut Stack) {
         if s.spare.is_null() {
             s.spare = chunk;
         } else if capacity(s.spare) >= capacity(chunk) {
-            idris_rt_arena_close(chunk.cast());
+            memory::release(chunk.cast());
         } else {
-            idris_rt_arena_close(s.spare.cast());
+            memory::release(s.spare.cast());
             s.spare = chunk;
         }
     }
@@ -135,18 +125,17 @@ pub unsafe extern "C" fn idris_rt_frame_pop(bytes: i64) {
     }
 }
 
-// The runner calls this once the program has returned, before joining its thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn idris_rt_release_frames() {
+// Both hosts clear every link before the next execution starts.
+pub(crate) unsafe fn release() {
     unsafe {
         let s = &mut *(&raw mut FRAMES);
         if !s.spare.is_null() {
-            idris_rt_arena_close(s.spare.cast());
+            memory::release(s.spare.cast());
         }
         let mut chunk = s.newest;
         while !chunk.is_null() {
             let older = (*chunk).older;
-            idris_rt_arena_close(chunk.cast());
+            memory::release(chunk.cast());
             chunk = older;
         }
         *s = EMPTY;

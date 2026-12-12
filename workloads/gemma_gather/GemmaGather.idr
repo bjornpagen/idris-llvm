@@ -6,7 +6,7 @@
 ||| Compiled by `idris-llvm-front` into ONE `.uirm` module (`gemma_gather.uirm`),
 ||| which is then consumed directly by:
 |||   1. Single-core CPU (`idris-llvm` standalone + single-shard native object),
-|||   2. Persistent multi-shard CPU (`libidris_rt_shard.a` on 1/2/4/8 shards),
+|||   2. Persistent multi-shard CPU (`libidris_rt.a` on 1/2/4/8 shards),
 |||   3. Live Apple M2 Max Metal GPU (`UOp.Emit.Metal` -> `Metal.framework`),
 |||   4. Compile-only NVIDIA PTX (`UOp.Emit.PTX`) & TPU StableHLO (`UOp.Emit.TPU`),
 |||   5. `UOp.Eval` exact interpreter verification.

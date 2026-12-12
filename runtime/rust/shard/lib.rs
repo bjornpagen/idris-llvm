@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 //! Persistent worker pool and bounded, ownership-transferring mailboxes.
-//! Kept in its own archive member so only shard clients acquire TLS and pthreads.
+//! The worker pool links as one archive member. Only live pools need a pthread key.
 //!
 //! Handles belong to the current callback. The caller owns the context and
 //! keeps it alive through dispatch. A thread creator must obey pthread_create's
@@ -9,7 +9,6 @@
 //! stop initiating calls on the runtime. Shutdown waits for admitted callbacks
 //! and senders, and must itself run outside those callbacks.
 #![no_std]
-#![feature(thread_local)]
 
 use core::{
     cell::{Cell, UnsafeCell},
@@ -22,7 +21,7 @@ use core::{
         Ordering::{self, Acquire, Relaxed, Release, SeqCst},
     },
 };
-use libc::{pthread_attr_t, pthread_cond_t, pthread_mutex_t, pthread_t};
+use libc::{pthread_attr_t, pthread_cond_t, pthread_key_t, pthread_mutex_t, pthread_t};
 
 #[path = "../../Platform/Posix/Monotonic.rs"]
 mod monotonic;
@@ -352,6 +351,7 @@ struct Barrier {
 
 pub struct Runtime {
     count: u32,
+    context: Context,
     mapped: usize,
     hooks: Hooks,
     slots: *mut Slot,
@@ -401,43 +401,84 @@ impl Runtime {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Active {
     handle: *mut Shard,
     owner: *const Slot,
     outer: *const Active,
 }
 
-#[thread_local]
-static ACTIVE: Cell<Active> = Cell::new(Active { handle: null_mut(), owner: null(), outer: null() });
+// All pools on one thread see the same callback chain, even when an
+// ancestor belongs to another pool. The lock is taken only during pool
+// construction and destruction. No thread destructor owns a frame.
+struct Context(pthread_key_t);
+static mut KEY_LOCK: pthread_mutex_t = libc::PTHREAD_MUTEX_INITIALIZER;
+static mut LIVE_POOLS: usize = 0;
+static mut KEY: pthread_key_t = 0;
 
-fn run(handle: *mut Shard, owner: *const Slot, work: Work) {
-    let previous = ACTIVE.get();
-    ACTIVE.set(Active { handle, owner, outer: &raw const previous });
-    work.invoke(handle);
-    ACTIVE.set(previous);
+impl Context {
+    fn acquire() -> Option<Self> {
+        unsafe {
+            require(libc::pthread_mutex_lock(&raw mut KEY_LOCK) == 0);
+            let context = if LIVE_POOLS != 0 || libc::pthread_key_create(&raw mut KEY, None) == 0 {
+                LIVE_POOLS += 1;
+                Some(Self(KEY))
+            } else {
+                None
+            };
+            require(libc::pthread_mutex_unlock(&raw mut KEY_LOCK) == 0);
+            context
+        }
+    }
+
+    fn release(&self) {
+        unsafe {
+            require(libc::pthread_mutex_lock(&raw mut KEY_LOCK) == 0);
+            LIVE_POOLS -= 1;
+            if LIVE_POOLS == 0 {
+                require(libc::pthread_key_delete(self.0) == 0);
+            }
+            require(libc::pthread_mutex_unlock(&raw mut KEY_LOCK) == 0);
+        }
+    }
+
+    #[inline]
+    fn current(&self) -> *const Active {
+        unsafe { libc::pthread_getspecific(self.0).cast() }
+    }
+
+    // Every callback runs synchronously at a non-unwinding ABI boundary.
+    // Restore the borrowed predecessor before this local frame goes away.
+    fn run(&self, handle: *mut Shard, owner: *const Slot, outer: *const Active, work: Work) {
+        let frame = Active { handle, owner, outer };
+        unsafe {
+            require(libc::pthread_setspecific(self.0, (&raw const frame).cast()) == 0);
+            work.invoke(handle);
+            require(libc::pthread_setspecific(self.0, outer.cast()) == 0);
+        }
+    }
 }
 
 // A callback may synchronously dispatch another pool. Waiting for any
 // ancestor from inside that callback would also wait for the caller itself.
-fn inside(raw: *mut Runtime) -> bool {
-    let mut frame = ACTIVE.get();
-    while !frame.handle.is_null() {
-        if unsafe { (*frame.handle).rt == raw } {
+fn inside(rt: &Runtime) -> bool {
+    let mut cursor = rt.context.current();
+    while let Some(frame) = unsafe { cursor.as_ref() } {
+        if core::ptr::eq(unsafe { (*frame.handle).rt }, rt) {
             return true;
         }
-        frame = unsafe { *frame.outer };
+        cursor = frame.outer;
     }
     false
 }
 
-fn run_slot(slot: &Slot, work: Work) {
-    run(slot.handle.get(), slot, work);
-}
-
-fn owner(rt: *mut Runtime) -> Option<*const Slot> {
-    let slot = ACTIVE.get().owner;
-    if !slot.is_null() && unsafe { (*(*slot).handle.get()).rt == rt } { Some(slot) } else { None }
+fn owner(rt: &Runtime) -> Option<*const Slot> {
+    let frame = unsafe { rt.context.current().as_ref() }?;
+    let slot = frame.owner;
+    if !slot.is_null() && core::ptr::eq(unsafe { (*(*slot).handle.get()).rt }, rt) {
+        Some(slot)
+    } else {
+        None
+    }
 }
 
 fn resolve(handle: *mut Shard, rt: &Runtime) -> Option<*const Slot> {
@@ -448,10 +489,10 @@ fn resolve(handle: *mut Shard, rt: &Runtime) -> Option<*const Slot> {
             return Some(slot);
         }
     }
-    owner(unsafe { (*handle).rt })
+    owner(rt)
 }
 
-fn run_inline(rt: *mut Runtime, base: *mut u8, cap: usize, work: Work) {
+fn run_inline(rt: *mut Runtime, outer: *const Active, base: *mut u8, cap: usize, work: Work) {
     let mut child = Shard {
         id: 0,
         count: 1,
@@ -461,18 +502,20 @@ fn run_inline(rt: *mut Runtime, base: *mut u8, cap: usize, work: Work) {
         scratch_cap: cap,
         scratch_used: 0,
     };
-    run(&raw mut child, ACTIVE.get().owner, work);
+    let owner = unsafe { outer.as_ref() }.map_or(null(), |frame| frame.owner);
+    unsafe { (*rt).context.run(&raw mut child, owner, outer, work) };
 }
 
-fn nested(rt: *mut Runtime, parent: *mut Shard, work: Work) {
+fn nested(rt: *mut Runtime, outer: &Active, work: Work) {
     unsafe {
+        let parent = outer.handle;
         let used = (*parent).scratch_used;
         let cap = (*parent).scratch_cap;
         let base = (*parent).scratch_base;
         if !base.is_null() && used <= cap {
-            run_inline(rt, base.add(used), cap - used, work);
+            run_inline(rt, outer, base.add(used), cap - used, work);
         } else {
-            run_inline(rt, null_mut(), 0, work);
+            run_inline(rt, outer, null_mut(), 0, work);
         }
     }
 }
@@ -480,7 +523,7 @@ fn nested(rt: *mut Runtime, parent: *mut Shard, work: Work) {
 #[inline(never)]
 fn external(rt: *mut Runtime, work: Work) {
     let mut scratch = Line(MaybeUninit::<[u8; 4096]>::uninit());
-    run_inline(rt, scratch.0.as_mut_ptr().cast(), 4096, work);
+    run_inline(rt, null(), scratch.0.as_mut_ptr().cast(), 4096, work);
 }
 
 fn increment(count: &AtomicU64, single_writer: bool) {
@@ -495,10 +538,11 @@ fn dispatch(raw: *mut Runtime, work: Work) {
     let Some(rt) = (unsafe { raw.as_ref() }) else {
         return;
     };
-    let parent = ACTIVE.get().handle;
-    if !parent.is_null() && unsafe { (*parent).rt == raw } {
+    let outer = rt.context.current();
+    let parent = unsafe { outer.as_ref() };
+    if let Some(frame) = parent.filter(|frame| unsafe { (*frame.handle).rt == raw }) {
         rt.dispatches.0.fetch_add(1, Relaxed);
-        nested(raw, parent, work);
+        nested(raw, frame, work);
         return;
     }
     if rt.count == 1 {
@@ -508,11 +552,12 @@ fn dispatch(raw: *mut Runtime, work: Work) {
         if !rt.shutting_down.load(SeqCst) {
             rt.dispatches.0.fetch_add(1, Relaxed);
             if first {
-                run_slot(rt.slot(0), work);
-            } else if parent.is_null() {
-                external(raw, work);
+                let slot = rt.slot(0);
+                rt.context.run(slot.handle.get(), slot, outer, work);
+            } else if let Some(frame) = parent {
+                nested(raw, frame, work);
             } else {
-                nested(raw, parent, work);
+                external(raw, work);
             }
         }
         rt.single_calls.fetch_sub(1, Release);
@@ -527,10 +572,10 @@ fn dispatch(raw: *mut Runtime, work: Work) {
     if state.active {
         state.inline += 1;
         drop(state);
-        if parent.is_null() {
-            external(raw, work);
+        if let Some(frame) = parent {
+            nested(raw, frame, work);
         } else {
-            nested(raw, parent, work);
+            external(raw, work);
         }
         let mut state = pool.lock();
         require(state.inline > 0);
@@ -546,7 +591,8 @@ fn dispatch(raw: *mut Runtime, work: Work) {
     state.generation = state.generation.wrapping_add(1);
     pool.changed.all();
     drop(state);
-    run_slot(rt.slot(0), work);
+    let slot = rt.slot(0);
+    rt.context.run(slot.handle.get(), slot, outer, work);
     let mut state = pool.lock();
     while state.pending != 0 {
         state.wait(&rt.done);
@@ -592,7 +638,7 @@ extern "C" fn worker(arg: *mut c_void) -> *mut c_void {
         seen = state.generation;
         let work = state.work;
         drop(state);
-        run_slot(slot, work);
+        rt.context.run(slot.handle.get(), slot, null(), work);
         state = pool.lock();
         state.pending -= 1;
         if state.pending == 0 {
@@ -751,10 +797,15 @@ fn open(count: u32, mut hooks: Hooks) -> Option<*mut Runtime> {
             libc::munmap(mem, mapped);
             return None;
         }
+        let Some(context) = Context::acquire() else {
+            libc::munmap(mem, mapped);
+            return None;
+        };
         let raw = mem.cast::<Runtime>();
         let slots = raw.add(1).cast::<Slot>();
         let base = slots.add(count as usize).cast::<u8>();
         (*raw).count = count;
+        (*raw).context = context;
         (*raw).mapped = mapped;
         (*raw).hooks = hooks;
         (*raw).slots = slots;
@@ -783,6 +834,7 @@ fn open(count: u32, mut hooks: Hooks) -> Option<*mut Runtime> {
             }
             rt.destroy(count);
         }
+        rt.context.release();
         libc::munmap(mem, mapped);
         None
     }
@@ -819,7 +871,7 @@ pub unsafe extern "C" fn idris_rt_shard_shutdown_with_stats(
         }
         return;
     };
-    require(!inside(raw));
+    require(!inside(rt));
     if rt.count > 1 {
         let pool = &rt.pool.0;
         let mut state = pool.lock();
@@ -868,6 +920,7 @@ pub unsafe extern "C" fn idris_rt_shard_shutdown_with_stats(
         }
     }
     rt.destroy(rt.count);
+    rt.context.release();
     let len = rt.mapped;
     unsafe {
         libc::munmap(raw.cast(), len);
@@ -974,7 +1027,7 @@ pub unsafe extern "C" fn idris_rt_shard_try_send(
             msg.write(Message::default());
         }
     }
-    let home = owner(raw);
+    let home = owner(rt);
     let counters = home.map(|slot| unsafe { &(*slot).counters }).unwrap_or(&rt.external);
     increment(if sent { &counters.sent } else { &counters.rejected }, home.is_some());
     rt.senders.fetch_sub(1, Release);

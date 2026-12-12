@@ -35,26 +35,12 @@
     "tag": "v9.5.1",
     "version": "9.5.1"
   },
-  "fast_float": {
-    "path": "third_party/fast_float",
-    "repository": "https://github.com/fastfloat/fast_float.git",
-    "revision": "7b546290044a3ad1f44ca7a36f42356048cc4f57",
-    "tag": "v9.0.0",
-    "version": "9.0.0"
-  },
   "snmalloc": {
     "path": "third_party/snmalloc",
     "repository": "https://github.com/microsoft/snmalloc.git",
     "revision": "f126f1c94d624976d57568d2c6c8a80bc66549bc",
     "tag": "0.7.6",
     "version": "0.7.6"
-  },
-  "ryu": {
-    "path": "third_party/ryu",
-    "repository": "https://github.com/ulfjack/ryu.git",
-    "revision": "4c0618b0e44f7ef027ebae05d2cc7812048f7c8f",
-    "describe": "v2.0-108-g4c0618b",
-    "version": "2.0-108"
   },
   "chez": {
     "repository": "https://github.com/cisco/ChezScheme.git",
