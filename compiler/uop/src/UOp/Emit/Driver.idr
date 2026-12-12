@@ -304,7 +304,9 @@ cpuFlagsForTarget tp = case (tp.targetId, tp.arch) of
 executableLayoutArgs : TargetProfile -> List String
 executableLayoutArgs tp =
   let page = show tp.hw.pageBytes
-      elf = ["-pie", "-Wl,-z,relro,-z,now,-z,noexecstack,-z,separate-code",
+      -- LLVM can lower floating primitives to libm calls on Linux.
+      elf = ["-Wl,--push-state,--as-needed,-lm,--pop-state",
+             "-pie", "-Wl,-z,relro,-z,now,-z,noexecstack,-z,separate-code",
              "-Wl,-z,max-page-size=" ++ page ++ ",-z,common-page-size=" ++ page]
       policy = case tp.arch of
                  ArchArm64  => if tp.isDarwin then ["-Wl,-pie"] else elf
