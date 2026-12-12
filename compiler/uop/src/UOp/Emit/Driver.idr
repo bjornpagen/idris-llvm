@@ -32,7 +32,7 @@ import UOp.Wire
 -- 1. Hardware Target Profiles (single source of truth across LLVM, Metal, PTX, TPU)
 
 public export
-data CpuArch = ArchArm64 | ArchX86_64 | ArchMetal | ArchPTX | ArchTPU
+data CpuArch = ArchArm64 | ArchX86_64 | ArchMetal | ArchPTX | ArchTPU | ArchWasm64
 
 public export
 Eq CpuArch where
@@ -41,6 +41,7 @@ Eq CpuArch where
   ArchMetal  == ArchMetal  = True
   ArchPTX    == ArchPTX    = True
   ArchTPU    == ArchTPU    = True
+  ArchWasm64 == ArchWasm64 = True
   _          == _          = False
 
 public export
@@ -209,6 +210,12 @@ profileTpuV7 : TargetProfile
 profileTpuV7 = profile TgtTpuV7 ArchTPU "" "" 0 False False []
 
 public export
+profileWasm64 : TargetProfile
+profileWasm64 = profile TgtWasm64 ArchWasm64 "+simd128,+bulk-memory,+tail-call"
+  "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
+  0 False False []
+
+public export
 profileArm64Linux16K : TargetProfile
 profileArm64Linux16K = profile TgtArm64Linux16K ArchArm64
   "+fp-armv8,+neon,+crc,+dotprod,+lse,+rcpc"
@@ -247,6 +254,7 @@ targetProfileFor TgtPtxSm100a        = profilePtxSm100a
 targetProfileFor TgtPtxSm120a        = profilePtxSm120a
 targetProfileFor TgtTpuV6e           = profileTpuV6e
 targetProfileFor TgtTpuV7            = profileTpuV7
+targetProfileFor TgtWasm64           = profileWasm64
 
 public export
 hostTargetProfile : TargetProfile
@@ -286,14 +294,33 @@ cpuFlagsForTarget : TargetProfile -> String
 cpuFlagsForTarget tp = case (tp.targetId, tp.arch) of
   (TgtHost, _)    => "-mcpu=apple-m1+nossbs"
   (_, ArchX86_64) => "-march=" ++ tp.hw.cpuOrArch
+  (_, ArchWasm64) => "-msimd128 -mbulk-memory -mtail-call"
   _               => "-mcpu=" ++ tp.hw.cpuOrArch ++ if taggedMac tp.targetId then "+memtag" else ""
+
+||| Use the same executable layout when linking and when reporting flags.
+||| Mach-O already separates executable text and gives the stack no execute
+||| permission. ELF resolves relocations before protecting their pages. Match
+||| the RELRO boundary and text isolation to the target's actual page size.
+executableLayoutArgs : TargetProfile -> List String
+executableLayoutArgs tp =
+  let page = show tp.hw.pageBytes
+      elf = ["-pie", "-Wl,-z,relro,-z,now,-z,noexecstack,-z,separate-code",
+             "-Wl,-z,max-page-size=" ++ page ++ ",-z,common-page-size=" ++ page]
+      policy = case tp.arch of
+                 ArchArm64  => if tp.isDarwin then ["-Wl,-pie"] else elf
+                 ArchX86_64 => elf
+                 _          => []
+      collect = if tp.isDarwin then "-Wl,-dead_strip" else "-Wl,--gc-sections"
+  in policy ++ [collect, "-Wl,--icf=all"]
 
 ||| Default link flags across all CPU targets: single-pass ThinLTO O3 + lld everywhere (never mold).
 public export
 linkFlagsForTarget : TargetProfile -> String
 linkFlagsForTarget tp =
-  "--target=" ++ tp.hw.triple ++ " -flto=thin -fuse-ld=lld -Wl,--lto-O3 -Wl,--lto-CGO3 -Wl,--thinlto-jobs=all "
-  ++ (if tp.isDarwin then "-Wl,-dead_strip -Wl,--icf=all" else "-Wl,--gc-sections -Wl,--icf=all")
+  "--target=" ++ tp.hw.triple ++ case tp.arch of
+    ArchWasm64 => " -nostdlib -Wl,--no-entry -Wl,--export-memory"
+    _ => " -flto=thin -fuse-ld=lld -Wl,--lto-O3 -Wl,--lto-CGO3 -Wl,--thinlto-jobs=all "
+         ++ joinBy " " (executableLayoutArgs tp)
 
 backendKindLabel : CpuArch -> BackendKind -> String
 backendKindLabel ArchTPU _            = "tpu"
@@ -432,7 +459,7 @@ public export
 usageText : String
 usageText =
   "Usage: idris-llvm [options] <input.uir>\n\nOptions:\n"
-  ++ "  --target=<host|apple-m1..m6|apple-ipad|apple-iphone18-pro|aarch64-linux-4k|aarch64-linux-16k|zen3|zen4|zen5|metal-m1..m6|ptx-sm86|ptx-sm100a|ptx-sm120a|tpu-v6e|tpu-v7>\n"
+  ++ "  --target=<host|apple-m1..m6|apple-ipad|apple-iphone18-pro|aarch64-linux-4k|aarch64-linux-16k|zen3|zen4|zen5|metal-m1..m6|ptx-sm86|ptx-sm100a|ptx-sm120a|tpu-v6e|tpu-v7|wasm64-unknown-unknown>\n"
   ++ "  --emit=<exe|obj|llvm|asm|uir|metal|ptx>\n"
   ++ "  --emit-llvm, --emit-ir        Alias for --emit=llvm (single-module dump)\n"
   ++ "  --cgu=<auto|N>                Codegen unit shards (default: auto; 0=auto, 1=single)\n"
@@ -868,6 +895,8 @@ record ToolchainPaths where
   constructor MkToolchainPaths
   optBin                : String
   llcBin                : String
+  wasmLdBin             : String
+  wasmRuntimeArchive    : String
   llvmLinkBin           : String
   clangBin              : String
   llvmReadobjBin        : String
@@ -886,6 +915,8 @@ defaultToolchainPaths root =
   in MkToolchainPaths
        (bin ++ "/opt")
        (bin ++ "/llc")
+       (bin ++ "/wasm-ld")
+       (rt ++ "/wasm64-unknown-unknown/libidris_rt.a")
        (bin ++ "/llvm-link")
        (bin ++ "/clang")
        (bin ++ "/llvm-readobj")
@@ -1026,8 +1057,6 @@ linkExeArgs opts progInputs builtInput =
       tp     = opts.target
       rtLib  = if opts.checkedRuntime then tc.runtimeCheckedArchive else tc.runtimeArchive
       gmpArg = maybe [] (\g => if g == "" then [] else [g]) tc.gmpArchive
-      gcArgs = if tp.isDarwin then ["-Wl,-dead_strip", "-Wl,--icf=all"]
-               else ["-Wl,--gc-sections", "-Wl,--icf=all"]
       ltoLvl = if opts.optimize then "3" else "0"
       ltoArg = if opts.enableLto
                  then [ "-flto=thin"
@@ -1049,7 +1078,7 @@ linkExeArgs opts progInputs builtInput =
      ++ progInputs
      ++ [builtInput, rtLib]
      ++ gmpArg
-     ++ gcArgs
+     ++ executableLayoutArgs tp
      ++ ["-o", opts.outputPath]
 
 -- 6. Stack-Report Sidecar Codecs & Unboxed 128-Bit Cache Fingerprinting
@@ -1517,6 +1546,32 @@ runSingleArtifactPipeline mod llvmIrText opts outPath baseTmp = do
                 report = computeMaxStackBytes mod frames tp.redZoneBytes
             pure (Right (MkDriverResult outPath report))
 
+-- No host startup, sysroot, hidden imports or native stack probes are
+-- legal in a freestanding library. Its closed runtime links with wasm-ld.
+covering
+compileWasm : UIRModule -> String -> DriverOptions -> String -> String -> IO (Either String DriverResult)
+compileWasm mod ir opts out tmp = do
+  let tc = opts.toolchain
+      tp = opts.target
+      src = tmp ++ ".ll"
+      bc = tmp ++ ".bc"
+      obj = if opts.emit == EmitExe then tmp ++ ".o" else out
+  Right () <- writeFile src ir | Left err => pure (Left ("cannot write " ++ src ++ ": " ++ show err))
+  Right _ <- runStep "opt(wasm64)" (optO3Args tc tp opts.optimize False src bc)
+    | Left err => pure (Left err)
+  let codegen = [tc.llcBin, if opts.emit == EmitAsm then "-filetype=asm" else "-filetype=obj",
+                 "-mtriple=" ++ tp.hw.triple, "-mcpu=" ++ tp.hw.cpuOrArch,
+                 if opts.optimize then "-O3" else "-O0"] ++ targetAttrArg tp ++ [bc, "-o", obj]
+  Right sizes <- runStep "llc(wasm64)" codegen | Left err => pure (Left err)
+  let report = MkDriverResult out (computeMaxStackBytes mod (parseWarnStackSizes sizes) tp.redZoneBytes)
+  if opts.emit /= EmitExe then pure (Right report) else do
+    let exports = map ("--export=" ++) ["begin", "input", "run", "output", "length", "end"]
+        (stackBytes, _) = builtStackPlan tp report.stackReport.maxStackBytes report.stackReport.maxFrameBytes
+    linked <- runStep "wasm-ld" ([tc.wasmLdBin, "-mwasm64", "--no-entry", "--export-memory", "--stack-first",
+                  "-z", "stack-size=" ++ show stackBytes,
+                  "--fatal-warnings", "--gc-sections", "--strip-debug"] ++ exports ++ [obj, tc.wasmRuntimeArchive, "-o", out])
+    pure (report <$ linked)
+
 covering
 compileShards : UIRModule -> List EmittedShard -> DriverOptions -> String -> IO (Either String DriverResult)
 compileShards mod shards opts baseTmp = do
@@ -1527,11 +1582,15 @@ compileShards mod shards opts baseTmp = do
                           EmitObj  => "a.o"
                           EmitAsm  => "a.s"
                           EmitLlvm => "a.ll"
+                          EmitExe  => if tp.arch == ArchWasm64 then "a.wasm" else "a.out"
                           _        => "a.out"
                    else opts.outputPath
       progName = if opts.programName == "" then basenameOf outPath else opts.programName
-  case (opts.emit, shards) of
-    (EmitExe, _ :: _) => do
+  case (tp.arch, opts.emit, shards) of
+    (ArchWasm64, EmitLlvm, [sh]) => runSingleArtifactPipeline mod sh.llvmIr opts outPath baseTmp
+    (ArchWasm64, _, [sh]) => compileWasm mod sh.llvmIr opts outPath baseTmp
+    (ArchWasm64, _, _) => pure (Left "wasm64 expects one library module")
+    (_, EmitExe, _ :: _) => do
       let workPairs   = map (\sh => (mkCguWork baseTmp sh, sh.llvmIr)) shards
           works       = map Builtin.fst workPairs
           isMulti     = length works > 1
@@ -1631,9 +1690,9 @@ compileShards mod shards opts baseTmp = do
             | Left err => pure (Left err)
           linkRes <- runStep "clang(lld)" (linkExeArgs opts' cguOuts builtObj)
           pure (MkDriverResult outPath report <$ linkRes)
-    (_, sh0 :: _) =>
+    (_, _, sh0 :: _) =>
       runSingleArtifactPipeline mod sh0.llvmIr opts outPath baseTmp
-    (_, []) =>
+    (_, _, []) =>
       pure (Left "empty CGU shard list")
 
 -- The ISA flag lets LLVM use MTE. Process enforcement comes from the

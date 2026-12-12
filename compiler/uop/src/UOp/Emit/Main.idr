@@ -24,6 +24,7 @@ import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Drop
 import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.Module
+import UOp.Emit.Wasm
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Layout
@@ -54,7 +55,7 @@ readBinaryFile path = do
   pure (Right bs)
 
 -- A single graph may refer to callees outside its input. A module is closed.
-data Input = Single FnGraph | Whole UIRModule
+data Input = Single FnGraph | Whole UIRModule | Library (List Bits8) UIRModule
 
 decodeAnyUIR : List Bits8 -> Either String Input
 decodeAnyUIR bs@(0x55 :: 0x49 :: 0x52 :: 0x4D :: 0x01 :: _) = Whole <$> decodeModule bs
@@ -179,12 +180,13 @@ runQuery QueryTargetTriple tid = putStrLn (resolveTargetProfile tid).hw.triple
 runQuery QueryLinkFlags tid = do
   tc <- discoverToolchain
   let tp     = resolveTargetProfile tid
-      gmpSuf = maybe "" (\g => " " ++ g) tc.gmpArchive
+      gmpSuf = if tp.arch == ArchWasm64 then "" else maybe "" (\g => " " ++ g) tc.gmpArchive
   putStrLn (linkFlagsForTarget tp ++ gmpSuf)
 
 verifyInputMod : Phase -> Input -> Either VerifyError ()
 verifyInputMod ph (Single fg) = ignore $ verifyFn ph emptyTypeEnv [graphSignature fg] fg
 verifyInputMod ph (Whole m) = ignore (checkLinked ph m.sums m.fns)
+verifyInputMod ph (Library _ m) = ignore (checkLinked ph m.sums m.fns)
 
 trimTrailingSlashes : String -> String
 trimTrailingSlashes s =
@@ -226,9 +228,12 @@ runCompile cli = do
   let tp = resolveTargetProfile cli.targetId
   Right rawBytes <- readBinaryFile cli.inputPath
     | Left err => failExit err
-  Right input <- pure (decodeAnyUIR rawBytes)
+  let decoded = case tp.arch of
+                  ArchWasm64 => uncurry Library <$> decodeLibrary rawBytes
+                  _ => decodeAnyUIR rawBytes
+  Right input <- pure decoded
     | Left err => failExit ("decode failed: " ++ err)
-  when cli.verifyInput $ do
+  when (cli.verifyInput || tp.arch == ArchWasm64) $ do
     let ph = if cli.emit == EmitMetal || cli.emit == EmitPtx then PhPreDefunc else PhPostFrames
     case verifyInputMod ph input of
       Left verr => failExit ("verify failed: " ++ show verr)
@@ -236,6 +241,7 @@ runCompile cli = do
   let mod = case input of
               Single fg => MkUIRModule fg.fnName [] [fg]
               Whole m => m
+              Library _ m => m
       layouts = UOp.Emit.Analysis.computeLayouts mod tp.hw
   when cli.dumpLayout $
     ignore (fPutStr stderr (dumpLayoutTable layouts))
@@ -249,10 +255,15 @@ runCompile cli = do
           progName    = if wantStdout then "a.out" else basenameOfPath cli.outputPath
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
                           (tp.hw.backend == BackendPTX) progName
-          forceSingle = cli.emit /= EmitExe || tp.hw.backend == BackendPTX
+          forceSingle = cli.emit /= EmitExe || tp.hw.backend == BackendPTX || tp.arch == ArchWasm64
           plan        = partitionModule mod (releaseGroups layouts emitOpts) cli.cguPolicy forceSingle
-      Right shards <- pure (emitLlvmShards mod layouts emitOpts plan)
-        | Left err => failExit err
+      shards <- case input of
+        Library contract _ => do
+          when cli.checkedRuntime $ failExit "the native checked runtime cannot be linked into wasm64"
+          Right ir <- pure (emitWasm mod layouts emitOpts contract)
+            | Left err => failExit err
+          pure [(the Nat 0, ir)]
+        _ => either failExit pure (emitLlvmShards mod layouts emitOpts plan)
       case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of
         (True, (_, ir0) :: _) => putStr ir0
         _ => do
@@ -268,7 +279,8 @@ runCompile cli = do
                 failExit err
           when cli.showStats $
             ignore (fPutStr stderr (describeTargetProfile tp
-                     ++ "llvm: cgu=" ++ show plan.cguCount ++ " " ++ show res.stackReport ++ "\n"))
+                     ++ "llvm: cgu=" ++ show plan.cguCount
+                     ++ (if tp.arch == ArchWasm64 then "" else " " ++ show res.stackReport) ++ "\n"))
           when wantStdout $ do
             txt <- readFile actualOut
             ignore (removeFile actualOut)

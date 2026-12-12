@@ -48,6 +48,7 @@ data TargetId
   | TgtPtxSm120a
   | TgtTpuV6e
   | TgtTpuV7
+  | TgtWasm64
 
 public export
 parseCpuTargetId : String -> Maybe TargetId
@@ -84,6 +85,7 @@ parseCpuTargetId "zen4"                 = Just TgtZen4
 parseCpuTargetId "amd-zen4"             = Just TgtZen4
 parseCpuTargetId "zen5"                 = Just TgtZen5
 parseCpuTargetId "amd-zen5"             = Just TgtZen5
+parseCpuTargetId "wasm64-unknown-unknown" = Just TgtWasm64
 parseCpuTargetId _                      = Nothing
 
 public export
@@ -143,6 +145,14 @@ targetArm64Linux16K = arm64LinuxTarget "aarch64-linux-16k" "cortex-a76" 16384
 public export
 targetArm64Linux4K : HwTarget
 targetArm64Linux4K = arm64LinuxTarget "aarch64-linux-4k" "generic" 4096
+
+-- Linear memory grows in 64 KiB pages. No cache geometry or fused
+-- arithmetic is guaranteed by the portable SIMD instruction set.
+public export
+targetWasm64 : HwTarget
+targetWasm64 = MkHwTarget
+  "wasm64" BackendLLVM "wasm64-unknown-unknown" "generic"
+  65536 16 128 1 0 0 0 0 False False False False False
 
 public export
 targetZen3 : HwTarget
@@ -215,6 +225,7 @@ targetHardware TgtPtxSm100a        = ptxTarget "ptx-sm100a" "sm_100a" 233472
 targetHardware TgtPtxSm120a        = ptxTarget "ptx-sm120a" "sm_120a" 102400
 targetHardware TgtTpuV6e           = tpuTarget "tpu-v6e" "tpu-google-v6e" 33554432
 targetHardware TgtTpuV7            = tpuTarget "tpu-v7" "tpu-google-v7" 67108864
+targetHardware TgtWasm64           = targetWasm64
 
 ||| Exact hardware divisibility & warp/MMA tile lane-mapping proofs:
 ||| - Apple M6: 128B cache line divides 16 KiB page (128 * 128 = 16384), 512b SME2 = 4 * 128b NEON

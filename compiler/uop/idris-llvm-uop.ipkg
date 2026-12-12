@@ -22,6 +22,7 @@ modules
   , UOp.Typed
   , UOp.Arena
   , UOp.Wire
+  , UOp.Contract
   , UOp.Codec
   , UOp.Decide
   , UOp.DecideTest
@@ -120,6 +121,7 @@ modules
   , UOp.Emit.LLVM.Loops
   , UOp.Emit.LLVM.Control
   , UOp.Emit.LLVM.Module
+  , UOp.Emit.Wasm
   , UOp.Emit.GpuCommon
   , UOp.Emit.Metal.Types
   , UOp.Emit.Metal.Expr

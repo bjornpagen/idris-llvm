@@ -149,7 +149,7 @@ emitModuleFn mod hasMainEntry idx fg = do
       ra   = if retAttrs == "" then "" else retAttrs ++ " "
       ps   = formatParamList mod.layouts noFree 0 fg.params
       ga   = maybe "" (\g => " #" ++ show g) mGrp
-      hdr  = "define " ++ qual ++ showCC fnCC ++ ra ++ showLlvmTy retLlvm
+      hdr  = "define " ++ qual ++ targetCC mod.opts fnCC ++ ra ++ showLlvmTy retLlvm
              ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ " {"
   withEmittedFnBuf mod hdr (\ctx => emitFunctionBody ctx fg fnCC retLlvm)
   whenST (mod.opts.emitNvptxIr && isKernelFn fg) $ do
@@ -162,7 +162,7 @@ emitShardST base fnsVec hasSteps shard = do
       mEntry  = if mod.opts.emitNvptxIr || mod.shardRole == ShardMultiLeaf then Nothing
                 else findEntryFn mod.uir.entryName mod.uir.fns
       hasMain = case mEntry of
-                  Just ef => isNil ef.params
+                  Just ef => mod.opts.target.arch /= ArchWasm64 && isNil ef.params
                   Nothing => False
   emitSumReleases mod hasSteps shard.releases
   forEachST shard.externCallees (emitCrossCguFnDecl mod fnsVec)
@@ -226,7 +226,7 @@ renderModuleWithNameST mod srcName = do
   namedMd <- newSTVec 4
   extraMd <- newSTVec 4
   nextIdRef <- newSTRef baseMdLen
-  unlessST mod.opts.emitNvptxIr $ do
+  unlessST (mod.opts.emitNvptxIr || mod.opts.target.arch == ArchWasm64) $ do
     picId <- readSTRef nextIdRef
     let pieId = S picId
     writeSTRef nextIdRef (S pieId)

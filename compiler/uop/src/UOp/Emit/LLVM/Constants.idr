@@ -432,11 +432,33 @@ emitInsertValue ctx agg val i = do
   emitLine ctx (r ++ " = insertvalue " ++ showLlvmTy agg.ty ++ " " ++ agg.repr ++ ", " ++ showLlvmTy val.ty ++ " " ++ val.repr ++ ", " ++ show i)
   pure (mkReg agg.ty r)
 
+-- WebAssembly supports swifttailcc for musttail across different argument
+-- lists. The native tailcc convention is unavailable on this target.
+export
+targetCC : LlvmEmitOptions -> CallConv -> String
+targetCC opts CCTail = if opts.target.arch == ArchWasm64 then "swifttailcc " else showCC CCTail
+targetCC _ cc = showCC cc
+
+-- The Rust runtime returns predicates as i1 and takes an unsigned byte
+-- at exit. Its C ABI extends both on Darwin and Wasm, only the byte on
+-- x86-64 Linux. These attributes belong on declarations and calls alike.
+-- Generated helpers and LLVM intrinsics have their own calling conventions.
+runtimeAttrs : TargetProfile -> String -> LlvmTy -> String -> String
+runtimeAttrs tp ref ty rest =
+  let extend = case ty of
+        LInt 1 => tp.isDarwin || tp.arch == ArchWasm64
+        LInt 8 => tp.isDarwin || tp.arch == ArchWasm64 || tp.arch == ArchX86_64
+        _ => False
+  in if extend && isPrefixOf "@idris_rt_" ref
+       then if rest == "" then "zeroext" else "zeroext " ++ rest
+       else rest
+
 public export
 emitCallCore : EmitCtx s -> String -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
 emitCallCore ctx tp cc rt ref args =
-  let rhs = tp ++ "call " ++ showCC cc ++ showLlvmTy rt ++ " " ++ ref
-            ++ "(" ++ fastJoinBy ", " (map (\v => showLlvmTy v.ty ++ " " ++ v.repr) args) ++ ")"
+  let attrs = runtimeAttrs ctx.mod.opts.target ref
+      rhs = tp ++ "call " ++ targetCC ctx.mod.opts cc ++ attrs rt (showLlvmTy rt) ++ " " ++ ref
+            ++ "(" ++ fastJoinBy ", " (map (\v => showLlvmTy v.ty ++ " " ++ attrs v.ty v.repr) args) ++ ")"
   in case rt of
     LVoid => do emitLine ctx rhs; pure unitVal
     _     => do r <- freshReg ctx "c"; emitLine ctx (r ++ " = " ++ rhs); pure (mkReg rt r)
@@ -493,7 +515,7 @@ emitHelperFn mod name retTy retAttrs params cc cold noInline body = do
   mGrp <- internAttrGroup mod (targetFnAttrs mod.opts cold noInline)
   let (pStrs, argVals) = mkP 0 params
       hdr = "define internal " ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")
-            ++ showCC cc ++ (if retAttrs == "" then "" else retAttrs ++ " ")
+            ++ targetCC mod.opts cc ++ (if retAttrs == "" then "" else retAttrs ++ " ")
             ++ showLlvmTy retTy ++ " " ++ llvmGlobalRef name
             ++ "(" ++ fastJoinBy ", " pStrs ++ ")"
             ++ maybe "" (\g => " #" ++ show g) mGrp ++ " {"
@@ -588,7 +610,9 @@ declRtFull mod name rt ra ps memEff noRet cold extra =
               , if cold then Just "cold" else Nothing
               , if extra /= "" then Just extra else Nothing
               ]
-  in declareExtern mod (MkExternDecl name ra fna rt ps (not mod.opts.emitNvptxIr) CCC)
+      attrs = runtimeAttrs mod.opts.target ("@" ++ name)
+      params = map (\(ty, a) => (ty, attrs ty a)) ps
+  in declareExtern mod (MkExternDecl name (attrs rt ra) fna rt params (not mod.opts.emitNvptxIr) CCC)
 
 public export
 declRt : ModCtx s -> String -> LlvmTy -> List LlvmTy -> LlvmMemEff -> Bool -> Bool -> Bool -> ST s String

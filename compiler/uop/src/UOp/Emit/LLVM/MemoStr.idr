@@ -11,6 +11,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Analysis
+import UOp.Emit.Driver
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
@@ -154,7 +155,9 @@ emitMemoDelay lowerRgn fc nd caps = do
             insertNatMap subFc.rgnEntryBB memoRgn evalEntry
             lowerRgn subFc memoRgn RMInlineExit (Just (retBB, Just retPhi))
           _ => emitUnreachable subCtx)
-      let isCaf          = isCafFlag && isNil caps
+      -- A freestanding instance reclaims the whole region after each
+      -- operation. No cached pointer may outlive the call that produced it.
+      let isCaf          = isCafFlag && isNil caps && mod.opts.target.arch /= ArchWasm64
           valBytes       = max (max (tyLayoutSize mod.layouts resTy) 8) (length caps * 8)
           totalMemoBytes = payOff + valBytes
       dropUid <- freshUnique mod
@@ -343,7 +346,9 @@ appendBuilderPart ctx cell bytes scalars room pTy rawArg = do
       ab <- emitCall ctx CCC lI64 bs [arg]
       pure (Just (ab, ab, "idris_rt_str_put_f64", arg))
     preparePart TBig arg = do
-      bs <- declRt ctx.mod "idris_rt_text_bytes_big" lI64 [lI64] EffReadOnly False False False
+      -- The freestanding formatter uses the operation's arena for scratch limbs.
+      let eff = if ctx.mod.opts.target.arch == ArchWasm64 then EffDefault else EffReadOnly
+      bs <- declRt ctx.mod "idris_rt_text_bytes_big" lI64 [lI64] eff False False False
       ab <- emitCall ctx CCC lI64 bs [arg]
       pure (Just (ab, ab, "idris_rt_str_put_big", arg))
     preparePart _ _ = pure Nothing
@@ -409,6 +414,21 @@ emitExtCall ctx nd srcs =
        else case (mBsym, srcs) of
          (Just SymShardFork, _) => failEmitVal ctx
            "Cannot emit SymShardFork because the runtime has no task launch ABI"
+         -- Ordinary handles are integer slot numbers. These operations
+         -- carry addresses in handle words, with pointers at the C boundary.
+         (Just SymArenaOpen, [size]) => do
+           fn <- declRt ctx.mod symName lPtr [lI64] EffDefault False False False
+           p <- emitCall ctx CCC lPtr fn [size]
+           emitCastInst ctx "ptrtoint" p lI64
+         (Just SymArenaClose, [handle]) => do
+           p <- emitCastInst ctx "inttoptr" handle lPtr
+           fn <- declRt ctx.mod symName lVoid [lPtr] EffDefault False False False
+           emitCall ctx CCC lVoid fn [p]
+         (Just SymMemrefCopy, [rank, stride, src, dst]) => do
+           fromPtr <- emitCastInst ctx "inttoptr" src lPtr
+           toPtr <- emitCastInst ctx "inttoptr" dst lPtr
+           fn <- declRt ctx.mod symName lVoid [lI64, lI32, lPtr, lPtr] EffDefault False False False
+           emitCall ctx CCC lVoid fn [rank, stride, fromPtr, toPtr]
          (Just SymIoArrayLen, [arr]) =>
            loadWithRange ctx lI64 arr 8 8 True 64 0 9223372036854775808
          (Just SymStrLength, [s]) => do

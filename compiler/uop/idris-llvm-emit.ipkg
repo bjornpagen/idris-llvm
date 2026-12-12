@@ -26,6 +26,7 @@ modules
   , UOp.Arena
   , UOp.TargetProofs
   , UOp.Wire
+  , UOp.Contract
   , UOp.Codec
   , UOp.Pass.STTables
   , UOp.Pass.Layout
@@ -52,4 +53,5 @@ modules
   , UOp.Emit.LLVM.Loops
   , UOp.Emit.LLVM.Control
   , UOp.Emit.LLVM.Module
+  , UOp.Emit.Wasm
   , UOp.Emit.Main
