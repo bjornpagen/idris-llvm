@@ -101,9 +101,11 @@ buildSpecializedClone tenv mod cal k sumId ctorId fieldTys newFnIdx newName = ru
   sumTbl <- buildSumCtorsTblST {s} mod.sums
   buildSpecializedCloneST tenv sumTbl cal k sumId ctorId fieldTys newFnIdx newName)
 
-passesToUniqueParam : UOpId -> List (Ty, OwnershipMode) -> List UOpId -> Bool
-passesToUniqueParam pk ps srcs =
-  any (\((_, mode), arg) => mode == Unique && arg == pk) (zip ps srcs)
+export
+passesToUniqueParam : (Ty -> UOpId -> Bool) -> List (Ty, OwnershipMode) -> List UOpId -> Bool
+passesToUniqueParam pick ((t, m) :: ps) (u :: us) =
+  (m == Unique && pick t u) || passesToUniqueParam pick ps us
+passesToUniqueParam _ _ _ = False
 
 checkSpecUsefulST : STInlineEnv s -> FnGraph -> Nat -> UOpId -> Nat -> Nat -> Nat -> ST s Bool
 checkSpecUsefulST env cal k pk sid cid nFlds = do
@@ -140,7 +142,7 @@ checkSpecUsefulST env cal k pk sid cid nFlds = do
                           mtinf <- lookupST env.infoTbl ti
                           case (mtcal, mtinf) of
                             (Just tcal, Just tinf) =>
-                              ifST (passesToUniqueParam pk tcal.params nd.src) (writeSTRef okRef False) (
+                              ifST (passesToUniqueParam (\_, u => u == pk) tcal.params nd.src) (writeSTRef okRef False) (
                                 case tinf.switchParamIdx of
                                   Just tsw =>
                                     ifST (nthList tsw nd.src == Just pk) (

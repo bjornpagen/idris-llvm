@@ -152,10 +152,10 @@ buildFusedDispatchST calA calB name = do
                                                       let g4   = { nodes   := g1.nodes ++ addedNds
                                                                  , regions := replaceRegion ({ stmts := stIds } newR) g1.regions } g1
                                                           armB = lookupSwitchArm armsB defB (cast cid)
-                                                      mSubst <- canPeelArmST calB armB 0 sid cid mappedFields False True
-                                                      case mSubst of
+                                                      plan <- canPeelArmST calB armB 0 sid cid mappedFields False True
+                                                      case plan of
                                                         Nothing     => pure Nothing
-                                                        Just fSubst => do
+                                                        Just (MkPeelPlan fSubst _ _) => do
                                                           mG5 <- spliceSubgraphCheckedST g4 calB dstArm armB (0 :: extraBIds) fSubst False 0 False
                                                           case mG5 of
                                                             Nothing => pure Nothing

@@ -23,12 +23,33 @@ import public UOp.Pass.InlineCaf
 import public UOp.Pass.InlineEnv
 import public UOp.Pass.InlineFuse
 import public UOp.Pass.InlineSpec
+import UOp.Pass.Layout
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
+
+-- A retained constructor keeps its fields shared. Substituting a field
+-- into a remaining unique call would hide the parent from ownership analysis.
+preserveFieldOwners : STInlineEnv s -> FnGraph -> UOpNode -> UOpId ->
+                      Maybe PeelPlan -> ST s (Maybe PeelPlan)
+preserveFieldOwners env caller site arg plan@(Just (MkPeelPlan fields@(_ :: _) nodes _)) = do
+  names <- readSTRef env.fnByNameRef
+  let exposed : Ty -> UOpId -> Bool
+      exposed (TSum _) u = any ((== u) . fst) fields
+      exposed _ _ = False
+  forwards <- anyListST (\nd => case nd.arg of
+    ArgCall _ nm => do
+      Just i <- pure (smLookup nm names) | Nothing => pure True
+      Just target <- lookupST env.fnsTbl i | Nothing => pure True
+      pure (passesToUniqueParam exposed target.params nd.src)
+    _ => pure False) nodes
+  pure $ if forwards && (length (filter (== arg) site.src) /= 1 ||
+                         any (\nd => nd.nodeId /= site.nodeId && elem arg nd.src) caller.nodes)
+           then Nothing else plan
+preserveFieldOwners _ _ _ _ plan = pure plan
 
 tryPeelAtST : STInlineEnv s -> Nat -> FnGraph -> Nat -> STTable s UOpNode ->
               STTable s RegionNode -> RegionId -> Nat -> UOpId -> Nat -> FnGraph ->
@@ -55,12 +76,13 @@ tryPeelAtST env callerIdx caller rLim cNM cRM curR si siteId ci callee isCall = 
                       Nothing     => pure Nothing
                       Just swTerm => do
                         let armR = switchArmFor swTerm (cast cid)
-                        mSubst <- canPeelArmST callee armR swIdx sid cid flds isCall False
-                        case mSubst of
+                        plan <- canPeelArmST callee armR swIdx sid cid flds isCall False
+                        mPlan <- preserveFieldOwners env caller sNd argU plan
+                        case mPlan of
                           Nothing     => pure Nothing
-                          Just fSubst => do
+                          Just (MkPeelPlan fSubst _ regions) => do
                             let baseLen  = length caller.nodes
-                                multiArm = isCall && length (collectSubtreeRegions False callee armR) > 1
+                                multiArm = isCall && length regions > 1
                             caller' <- ifST multiArm
                                          (spliceCallWithJoinST caller callee curR si sNd.src armR fSubst)
                                          (spliceSubgraphST caller callee curR armR sNd.src fSubst isCall si True)

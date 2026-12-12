@@ -29,8 +29,15 @@ collectNodesInRgnsST rs byRgn = do
   toListSTVec out
 
 public export
+record PeelPlan where
+  constructor MkPeelPlan
+  substitutions : List (UOpId, UOpId)
+  armNodes      : List UOpNode
+  armRegions    : List RegionId
+
+public export
 canPeelArmST : FnGraph -> RegionId -> Nat -> Nat -> Nat -> List UOpId -> Bool -> Bool ->
-               ST s (Maybe (List (UOpId, UOpId)))
+               ST s (Maybe PeelPlan)
 canPeelArmST callee armR swParamIdx sid cid fields isCall forbidP0Use = do
   let rCap = maxRgnCapI callee.regions
       nCap = maxNodeCapI callee.nodes
@@ -98,14 +105,14 @@ canPeelArmST callee armR swParamIdx sid cid fields isCall forbidP0Use = do
                            (do sa <- allListST srcAllowed nd.src; unlessST sa (writeSTRef okRef False))
                        _ => do sa <- allListST srcAllowed nd.src; unlessST sa (writeSTRef okRef False))))
               ok <- readSTRef okRef
-              ifST ok (do acc <- toListSTVec accVec; pure (Just acc)) (pure Nothing)))
+              ifST ok (do acc <- toListSTVec accVec; pure (Just (MkPeelPlan acc subNodes subRgns))) (pure Nothing)))
     _ => pure Nothing
 
 public export
 canPeelArm : FnGraph -> RegionId -> Nat -> Nat -> Nat -> List UOpId -> Bool -> Bool ->
              Maybe (List (UOpId, UOpId))
 canPeelArm callee armR swParamIdx sid cid fields isCall forbidP0Use =
-  runST (\s => canPeelArmST {s} callee armR swParamIdx sid cid fields isCall forbidP0Use)
+  map substitutions $ runST (\s => canPeelArmST {s} callee armR swParamIdx sid cid fields isCall forbidP0Use)
 
 data SpliceSite = SpliceTail | SpliceCall UOpId Ty
 
