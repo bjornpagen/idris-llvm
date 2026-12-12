@@ -16,7 +16,7 @@ modules
   , FuzzWhole.Gen
   , FuzzWhole.Runner
   , FuzzWhole.Props
-  , Main
+  , HostMain
 
-main = Main
+main = HostMain
 executable = fuzz-whole

@@ -18,7 +18,7 @@ modules
   , FuzzChecker.ArenaProp
   , FuzzChecker.KernelProp
   , FuzzChecker.ParallelProp
-  , Main
+  , HostMain
 
-main = Main
+main = HostMain
 executable = fuzz-checker

@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Standalone `Test.Search.Golden` CLI entrypoint for the whole-program
 ||| Idris 2 model-oracle & primitive semantics generative fuzzer.
-module Main
+module HostMain
 
 import FuzzWhole.Props
 import Test.Search

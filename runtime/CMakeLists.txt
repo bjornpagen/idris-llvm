@@ -424,17 +424,17 @@ target_link_libraries(idris_rt_tpu PRIVATE idris_llvm_warnings)
 set_target_properties(idris_rt_tpu PROPERTIES CXX_CLANG_TIDY ""
 	ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
-# Optional freestanding POSIX work-stealing thread pool (`idris_rt_par_for`),
+# Optional freestanding shared-nothing shard runtime (`idris_rt_shard_*`),
 # kept separate from `idris_rt` so single-threaded user binaries link zero
 # `pthread` symbols and `idris_rt_link_check` stays untouched.
-add_library(idris_rt_parallel STATIC Parallel/Pool.cc)
-idris_rt_headers(idris_rt_parallel PUBLIC)
-target_compile_options(idris_rt_parallel PRIVATE -O3 ${IDRIS_LLVM_BASELINE_CPU} -ffp-contract=off -UNDEBUG)
-target_link_libraries(idris_rt_parallel PRIVATE idris_llvm_warnings)
+add_library(idris_rt_shard STATIC Shard/Shard.cc)
+idris_rt_headers(idris_rt_shard PUBLIC)
+target_compile_options(idris_rt_shard PRIVATE -O3 ${IDRIS_LLVM_BASELINE_CPU} -ffp-contract=off -UNDEBUG)
+target_link_libraries(idris_rt_shard PRIVATE idris_llvm_warnings)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-	target_link_libraries(idris_rt_parallel INTERFACE pthread)
+	target_link_libraries(idris_rt_shard INTERFACE pthread)
 endif()
-set_target_properties(idris_rt_parallel PROPERTIES CXX_CLANG_TIDY ""
+set_target_properties(idris_rt_shard PROPERTIES CXX_CLANG_TIDY ""
 	ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 
 # idris-llvm links these runtime archives directly (no C++ core wrapper).

@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Standalone `Test.Search.Golden` CLI entrypoint for the `Core.FastKernel`
 ||| and `Core.ParallelCheck` generative fuzzing suite.
-module Main
+module HostMain
 
 import FuzzChecker.ArenaProp
 import FuzzChecker.KernelProp

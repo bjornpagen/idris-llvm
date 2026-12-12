@@ -32,9 +32,9 @@ inline constexpr bool checked = IDRIS_RT_CHECKED != 0;
 // one thread uses the heap at a time, the thread create and the join
 // ordering them. There the heap is one allocator at an address the link
 // fixes, and nothing of the runtime is per thread. Many in the tools'
-// archive, libidris_rt_threads.a, whose folders run the runtime on MLIR's
-// worker threads: each thread has its allocator, made as it adopts the
-// heap. The same sources build both; only this constant differs.
+// archive, libidris_rt_threads.a, whose shard workers share the heap: each
+// thread has its allocator, made as it adopts the heap. The same sources build
+// both; only this constant differs.
 enum class Threads { One, Many };
 inline constexpr Threads threads = Threads::IDRIS_RT_THREADS;
 
@@ -63,6 +63,10 @@ bool initialise(size_t limit) noexcept;
 // memory ends the process as out of memory; under One nothing is made, the
 // one allocator being initialise's.
 void adoptThread() noexcept;
+
+// Releases any heap chunks kept on the calling thread's LIFO frame stack
+// before a `Threads::Many` shard worker exits.
+void releaseThreadFrames() noexcept;
 
 // `size` bytes of address space, whole pages, from the span's start, before
 // any chunk: the runner's stacks, which so lie in the heap's first region.

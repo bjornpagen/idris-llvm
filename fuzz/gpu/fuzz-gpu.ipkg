@@ -1,0 +1,13 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package fuzz-gpu
+version = 0.1.0
+
+brief = "Generative live-Metal and cross-target PTX/TPU differential fuzzer"
+authors = "Bjorn Pagen"
+license = "0BSD"
+
+depends = base, contrib, test, idris-test, idris-llvm-uop, idris-linear, idris-array
+
+main = HostMain
+executable = fuzz-gpu

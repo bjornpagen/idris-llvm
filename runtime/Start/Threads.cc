@@ -37,6 +37,7 @@ rt::start::Given kept{};
 // region, the record with it, goes back.
 void endWorker(rt::platform::Guard *guard) {
   auto *worker = reinterpret_cast<Worker *>(guard);
+  rt::alloc::releaseThreadFrames();
   rt::platform::dropSignalStack();
   rt::platform::release(worker->region, worker->bytes);
 }

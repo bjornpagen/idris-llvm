@@ -1,0 +1,23 @@
+shard-partition-proof: exit 0
+shard-c11-header: exit 0
+shard-single-thread-fast-path: ok
+shard-persistent-reuse-10k-frames-scratch: ok
+shard-range-partition-exact: ok
+shard-mailbox-ownership-and-drain: ok
+shard-cancel-nested-and-partial-open: ok
+shard-gmp-barrier-concurrent-runtimes: ok
+shard-pinned: exit 0
+shard-single-thread-fast-path: ok
+shard-persistent-reuse-10k-frames-scratch: ok
+shard-range-partition-exact: ok
+shard-mailbox-ownership-and-drain: ok
+shard-cancel-nested-and-partial-open: ok
+shard-gmp-barrier-concurrent-runtimes: ok
+shard-asan-ubsan: exit 0
+shard-single-thread-fast-path: ok
+shard-persistent-reuse-10k-frames-scratch: ok
+shard-range-partition-exact: ok
+shard-mailbox-ownership-and-drain: ok
+shard-cancel-nested-and-partial-open: ok
+shard-gmp-barrier-concurrent-runtimes: ok
+shard-tsan: exit 0
