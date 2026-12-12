@@ -10,6 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#ifdef ARRAY_ENTRY
+#include <memory>
+#include "Shard.h"
+#endif
 
 using Clock = std::chrono::steady_clock;
 using Samples = std::vector<double>;
@@ -61,7 +65,10 @@ int main(int argc, char **argv) {
     NSDictionary *op = plan[@"operation"];
     NSArray *bindings = op[@"bindings"];
     NSMutableDictionary *allocs = [NSMutableDictionary dictionary];
-    NSMutableArray<NSMutableData *> *buffers = [NSMutableArray array];
+    // The CPU argument table borrows raw bytes through the last join and
+    // result read. ARC must retain the backing allocations for this scope.
+    __attribute__((objc_precise_lifetime)) NSMutableArray<NSMutableData *> *buffers =
+        [NSMutableArray array];
     struct Output { NSUInteger slot, bytes; };
     std::vector<Output> results;
     NSUInteger resultBytes = 0, backingBytes = 0;
@@ -101,7 +108,12 @@ int main(int argc, char **argv) {
     for (NSMutableData *b in buffers) args.push_back(b.mutableBytes);
     const int64_t rows = [op[@"op"][@"m"] longLongValue];
     const int64_t span = argc == 3 ? strtoll(argv[2], nullptr, 10) : std::max<int64_t>(1, rows);
-    if (span <= 0) return fail(@"expected a positive partition size");
+    IdrisRtRowPlan rowPlan{};
+    if (!idris_rt_shard_prepare_rows(&rowPlan, rows, span, ARRAY_ENTRY))
+      return fail(@"invalid CPU row plan");
+    auto closePool = [](IdrisRtShardRuntime *rt) { idris_rt_shard_shutdown(rt, nullptr, nullptr); };
+    std::unique_ptr<IdrisRtShardRuntime, decltype(closePool)> pool(idris_rt_shard_open(0, nullptr));
+    if (!pool) return fail(@"cannot open CPU worker pool");
     printf("row_span=%lld ", span);
 #else
     if (argc != 2) return fail(@"Metal uses the compiled launch grid");
@@ -152,14 +164,8 @@ int main(int argc, char **argv) {
     for (; complete < iterations; ++complete) @autoreleasepool {
       const auto submit = Clock::now();
 #ifdef ARRAY_ENTRY
-      // Keep all views based at the original allocation, including the
-      // two orientations of a tied input and variable-length segments.
-      int64_t begin = 0;
-      do {
-        const int64_t end = begin + std::min(span, rows - begin);
-        ARRAY_ENTRY(args.data(), begin, end);
-        begin = end;
-      } while (begin < rows);
+      if (!idris_rt_shard_run_rows(pool.get(), &rowPlan, args.data()))
+        return fail(@"CPU row dispatch failed");
       wall.push_back(elapsed(submit));
 #else
       id<MTLCommandBuffer> cb = [queue commandBuffer];

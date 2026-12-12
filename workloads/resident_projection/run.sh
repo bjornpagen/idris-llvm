@@ -40,7 +40,9 @@ case "$1" in
     entry=$(plutil -extract operation.planName raw plan.json)
     "$tc/llvm/bin/opt" -passes='verify,default<O3>' kernel.ll -o kernel.bc
     "$tc/llvm/bin/llc" -O3 -filetype=obj kernel.bc -o kernel.o
-    args=("-DARRAY_ENTRY=${entry}_dispatch" kernel.o)
+    runtime=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}
+    args=("-DARRAY_ENTRY=${entry}_dispatch" "-I$root/runtime/Shard" kernel.o
+          "$runtime/libidris_rt_shard.a")
     ;;
   metal) ;;
   sm_86|tpu) echo "Source emitted only"; exit 0 ;;
