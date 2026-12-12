@@ -71,33 +71,6 @@ Show MetalTier where
   show GpuMetalM2 = "metal-m2"
   show GpuMetalM6 = "metal-m6"
 
-||| Metal matrix-multiply emission strategy.
-public export
-data MetalMmaMode = ModeSimdgroupMatrix | ModeMetal4CoopTensor
-
-public export
-Eq MetalMmaMode where
-  ModeSimdgroupMatrix  == ModeSimdgroupMatrix  = True
-  ModeMetal4CoopTensor == ModeMetal4CoopTensor = True
-  _                    == _                    = False
-
-public export
-Show MetalMmaMode where
-  show ModeSimdgroupMatrix  = "simdgroup_matrix"
-  show ModeMetal4CoopTensor = "metal4_coop_tensor"
-
-||| NVIDIA Ampere PTX tier (`ptx-sm86`, RTX 3090).
-public export
-data PtxTier = GpuPtxSm86
-
-public export
-Eq PtxTier where
-  GpuPtxSm86 == GpuPtxSm86 = True
-
-public export
-Show PtxTier where
-  show GpuPtxSm86 = "ptx-sm86"
-
 public export
 data NormKind = NormSoftmax | NormLayerNorm
 
@@ -812,6 +785,20 @@ sanitizeKernelName raw =
 export
 (.name) : GpuKernelSpec -> String
 (.name) spec = sanitizeKernelName spec.body.fnName
+
+-- Symbol sanitization can merge distinct source names. Check the final
+-- names once while collecting kernels in source order for either target.
+export
+emitKernelBatch : (GpuKernelSpec -> Either String a) -> List GpuKernelSpec -> Either String (List a)
+emitKernelBatch emit = go SS.empty []
+  where
+    go : SS.SortedSet String -> List a -> List GpuKernelSpec -> Either String (List a)
+    go _ acc [] = Right (reverse acc)
+    go seen acc (k :: ks) =
+      if SS.contains k.name seen then Left ("duplicate GPU kernel name " ++ k.name)
+      else do
+        result <- emit k
+        go (SS.insert k.name seen) (result :: acc) ks
 
 export
 (.contraction) : GpuKernelSpec -> Maybe CheckedContraction

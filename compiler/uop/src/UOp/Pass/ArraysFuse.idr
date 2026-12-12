@@ -25,19 +25,17 @@ import UOp.Types
 public export
 record ArraysStats where
   constructor MkArraysStats
-  arrayBuildsLowered, rangeLoopsTiled, larrayMovesVerified, gpuKernelsExtracted : Nat
+  arrayBuildsLowered, larrayMovesVerified : Nat
 
 public export
 Eq ArraysStats where
-  a == b = a.arrayBuildsLowered == b.arrayBuildsLowered && a.rangeLoopsTiled == b.rangeLoopsTiled
-        && a.larrayMovesVerified == b.larrayMovesVerified && a.gpuKernelsExtracted == b.gpuKernelsExtracted
+  a == b = a.arrayBuildsLowered == b.arrayBuildsLowered && a.larrayMovesVerified == b.larrayMovesVerified
 
 public export
 Show ArraysStats where
-  show s = "ArraysStats{builds=" ++ show s.arrayBuildsLowered ++ ", tiled=" ++ show s.rangeLoopsTiled
-        ++ ", larrayMoves=" ++ show s.larrayMovesVerified ++ ", gpuKernels=" ++ show s.gpuKernelsExtracted ++ "}"
+  show s = "ArraysStats{builds=" ++ show s.arrayBuildsLowered ++ ", larrayMoves=" ++ show s.larrayMovesVerified ++ "}"
 
-public export zeroArraysStats : ArraysStats; zeroArraysStats = MkArraysStats 0 0 0 0
+public export zeroArraysStats : ArraysStats; zeroArraysStats = MkArraysStats 0 0
 
 -- Mutable `Linear.ST` arena state & O(1) graph helpers
 
@@ -119,19 +117,19 @@ stmtUsesPureTransitivelyST st rgnId startId targetId =
               whenST (sn.home == rgnId && opRole sn.op == RolePure) (do _ <- pushWorklist wl s; pure ()))))))
     readSTRef found)
 
-insertStmtsBeforeUseST : ArrST s -> RegionNode -> UOpId -> List UOpId -> ST s RegionNode
-insertStmtsBeforeUseST st rgn anchorId extra =
-  ifST (isNil extra) (pure rgn) (do
-    ss' <- insertIn (elem anchorId rgn.stmts) rgn.stmts
-    pure ({ stmts := ss' } rgn))
+-- An index already anchored in the spine keeps its position. Otherwise
+-- the new load must precede the first statement that needs its value.
+anchorLoadST : ArrST s -> RegionNode -> UOpId -> ST s ()
+anchorLoadST st rgn uid =
+  unlessST (elem uid rgn.stmts) (do
+    ss' <- insertIn rgn.stmts
+    insertNatMap st.rgns rgn.rgnId ({ stmts := ss' } rgn))
   where
-    insertIn : Bool -> List UOpId -> ST s (List UOpId)
-    insertIn _ [] = pure extra
-    insertIn True (s :: ss) =
-      ifST (s == anchorId) (pure (extra ++ (s :: ss))) (map (s ::) (insertIn True ss))
-    insertIn False (s :: ss) = do
-      hit <- stmtUsesPureTransitivelyST st rgn.rgnId s anchorId
-      ifST hit (pure (extra ++ (s :: ss))) (map (s ::) (insertIn False ss))
+    insertIn : List UOpId -> ST s (List UOpId)
+    insertIn [] = pure [uid]
+    insertIn (s :: ss) = do
+      hit <- stmtUsesPureTransitivelyST st rgn.rgnId s uid
+      ifST hit (pure (uid :: s :: ss)) (map (s ::) (insertIn ss))
 
 insertAfterStmt : UOpId -> List UOpId -> List UOpId -> List UOpId
 insertAfterStmt _ extra [] = extra
@@ -273,14 +271,10 @@ fuseOnePullArray fg0 = runST (\s => do
 
 -- 2. Materialize remaining `OpArrayBuild` into `OpAlloc` + nested `OpRange` + `OpStore`
 
-findFirstArrayBuild : List UOpNode -> Maybe UOpNode
-findFirstArrayBuild [] = Nothing
-findFirstArrayBuild (n :: ns) = if n.op == OpArrayBuild then Just n else findFirstArrayBuild ns
-
-arrayElemTy : Ty -> Ty
-arrayElemTy (TArray _ e)  = e
-arrayElemTy (TLArray _ e) = e
-arrayElemTy _             = TF64
+arrayElemTy : Ty -> Maybe Ty
+arrayElemTy (TArray _ e)  = Just e
+arrayElemTy (TLArray _ e) = Just e
+arrayElemTy _             = Nothing
 
 arrayEscapes : FnGraph -> UOpId -> Bool
 arrayEscapes fg bldId = any escapesIn fg.nodes where
@@ -315,25 +309,18 @@ buildNestedRangesST st home exts = go home Nothing [] exts where
 rewriteIndexUsersToLoadsST : ArrST s -> UOpId -> List UOpId -> ST s ()
 rewriteIndexUsersToLoadsST st bldId exts = do
   allN <- valuesNatMap st.nodes
-  idxIds <- newSTVec 8
-  forEachST allN (\n => case (n.op, n.src) of
-    (OpArrayIndex, s0 :: _) => whenST (s0 == bldId) (do _ <- pushSTVec idxIds n.nodeId; pure ())
+  forEachST allN (\n => case (n.instr, n.src) of
+    (InstArrayIndex, src :: idxs) => whenST (src == bldId) (do
+      lf <- emitFlatIndexST st n.home idxs exts
+      insertNatMap st.nodes n.nodeId ({ instr := InstLoad LoadBorrow, src := [bldId, lf] } n)
+      Just rn <- lookupNatMap st.rgns n.home | Nothing => pure ()
+      anchorLoadST st rn n.nodeId)
     _ => pure ())
-  ids <- toListSTVec idxIds
-  forEachST ids (\uid => do
-    Just snap <- lookupNatMap st.nodes uid | Nothing => pure ()
-    let idxs = case snap.src of (_ :: rs) => rs; [] => []
-    lf <- emitFlatIndexST st snap.home idxs exts
-    insertNatMap st.nodes uid ({ instr := InstLoad LoadBorrow, src := [bldId, lf] } snap)
-    Just rn <- lookupNatMap st.rgns snap.home | Nothing => pure ()
-    unlessST (elem uid rn.stmts) (do
-      rn' <- insertStmtsBeforeUseST st rn uid [uid]
-      insertNatMap st.rgns snap.home rn'))
 
 public export
 lowerOneArrayBuild : FnGraph -> Maybe FnGraph
 lowerOneArrayBuild fg0 =
-  case findFirstArrayBuild fg0.nodes of
+  case find (\n => n.op == OpArrayBuild) fg0.nodes of
     Nothing => Nothing
     Just bldNd =>
       case bldNd.arg of
@@ -341,8 +328,9 @@ lowerOneArrayBuild fg0 =
           st <- loadArrST {s} fg0
           Just bodyRn <- lookupNatMap st.rgns bodyR | Nothing => pure Nothing
           Just termNd <- lookupNatMap st.nodes bodyRn.term | Nothing => pure Nothing
-          let (elemVal0 :: _) = termNd.src | [] => pure Nothing
-          let home = bldNd.home; exts = bldNd.src; elemTy = arrayElemTy bldNd.ty; escapes = arrayEscapes fg0 bldNd.nodeId
+          let (InstReturn, [elemVal0]) = (termNd.instr, termNd.src) | _ => pure Nothing
+          let Just elemTy = arrayElemTy bldNd.ty | Nothing => pure Nothing
+          let home = bldNd.home; exts = bldNd.src; escapes = arrayEscapes fg0 bldNd.nodeId
           totalId <- emitExtentProductST st home exts
           let allocTy = if escapes then bldNd.ty else TLArray 1 elemTy
           insertNatMap st.nodes bldNd.nodeId ({ ty := allocTy, instr := InstAlloc AllocHeapObject, src := [totalId] } bldNd)

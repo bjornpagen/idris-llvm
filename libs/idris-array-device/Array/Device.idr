@@ -24,89 +24,12 @@ import UOp.Schedule.Contraction
 import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
 
 %default total
 
 ||| Runtime rows have an i64 argument. Static rows are graph constants.
 public export
 data RowBinding = StaticRows | RuntimeRows
-
-||| Half inputs already hold their exact storage bits. Widen them before
-||| multiplication, without passing through a second storage conversion.
-public export
-data Storage : Type -> Type where
-  Singles : Storage Double
-  HalfBits : Storage Bits16
-  BrainBits : Storage Bits16
-
-precision : Storage a -> PrecisionSpec
-precision Singles = f32Precision
-precision HalfBits = f16DecodeF32Precision
-precision BrainBits = bf16DecodeF32Precision
-
-||| The ABI separates read-only backing storage from a fresh result.
-||| A tied product owns one input, so both reads necessarily agree.
-public export
-data ArrayCall : Type where
-  Multiply : Storage a -> ArithPolicy -> Double -> MatrixView m k a -> MatrixView k n a -> ArrayCall
-  Gram : MatrixView m k Double -> ArrayCall
-  RowSum : ArithPolicy -> Double -> RowResult Double -> MatrixView m k Double -> ArrayCall
-  WeightedRows : Double -> Vector n Double -> List (List (Fin n, Double)) -> ArrayCall
-  ScaleBy : Double -> MatrixView m n Double -> ArrayCall
-
-data Encoding : Type -> Type where
-  Elements : Storage a -> Encoding a
-  Index64 : Encoding Nat
-
-elementType : Encoding a -> DType
-elementType (Elements fmt) = (precision fmt).storageDType
-elementType Index64 = I64
-
-data Input : Type where
-  Backing : Nat -> Encoding a -> Vector n a -> Input
-
-identity : Input -> Nat
-identity (Backing i _ _) = i
-
-input : Storage a -> MatrixView m n a -> Input
-input fmt v = Backing v.backingId (Elements fmt) v.backing
-
--- Adjacent differences are row lengths. The last offset is the size
--- of both entry arrays, and Fin bounds every read of the sample vector.
-offsets : Nat -> List (List a) -> List Nat
-offsets start [] = [start]
-offsets start (xs :: rest) = start :: offsets (start + length xs) rest
-
-column : String -> BindingRole -> Nat -> Encoding a -> Vector n a -> (TensorBindingDesc, Input)
-column name role bid enc xs =
-  let [<rows] = shape xs
-      dt = elementType enc
-      b = MkTensorBindingDesc name role bid rows 1 0 1 1 RowMajor dt CallerInput KeepStrided
-            rows (rows * dtypeBytes dt) 0
-  in (b, Backing bid enc xs)
-
-describe : DeviceTarget -> ArrayCall -> (ExecutionPlanDesc, List Input)
-describe target (Multiply fmt arith seed x w) =
-  (planProjection "projection" target arith (precision fmt) seed x w, [input fmt x, input fmt w])
-describe target (Gram x) =
-  (planProjectionTransposed "gram" target StrictOrder f32Precision 0.0 x x, [input Singles x])
-describe target (RowSum policy seed outputs x) =
-  (planRowReduce "row_sum" target policy f32Precision ReduceSum seed outputs x, [input Singles x])
-describe target (WeightedRows seed xs groups) =
-  let [<n] = shape xs
-      m = length groups
-      entries = concat groups
-      inputs = [column "offsets" RoleOffsets 1 Index64 (Array.fromList (offsets 0 groups)),
-                column "indices" RoleIndices 2 Index64 (Array.fromList (map (finToNat . fst) entries)),
-                column "weights" RoleRhsWeight 3 (Elements Singles) (Array.fromList (map snd entries)),
-                column "samples" RoleReduceInput 4 (Elements Singles) xs]
-      bs = map fst inputs ++ [describeOutputBinding "out" 0 m 1 F32]
-      op = OpWeightedRows m (length entries) n seed
-  in (MkExecutionPlanDesc "weighted_rows" op target StrictOrder f32Precision bs (computeAliasGroups bs),
-      map snd inputs)
-describe target (ScaleBy factor x) =
-  (planScale "scale" target factor x, [input Singles x])
 
 flags : ArithPolicy -> Bits16
 flags p = grant (allowsFmaContraction p) nfFpContractFlag
@@ -189,7 +112,6 @@ launchJson (DispatchRun x y z a b c) =
 emit : ExecutionPlanDesc -> List Nat -> VerifiedKernel -> Either Refusal Product
 emit p args verified =
   let fg = verified.graph
-      program = MkUIRModule fg.fnName [] [fg]
       lookupArg = argument (length p.bindings) args
       gpu : HwTarget -> Either Refusal GpuKernelSpec
       gpu = \hw => do
@@ -207,8 +129,8 @@ emit p args verified =
       grid <- case evalLaunchGrid spec.launch lookupArg of
         Left err => refuse InvalidBounds (show err) "Supply a representable Metal launch extent."
         Right g => Right g
-      msl <- compiled (emitMetal program [spec] hw)
-      Right (Emitted "metal" msl.mslSource
+      msl <- compiled (emitMetal [spec] hw)
+      Right (Emitted "metal" msl
         ("\"profile\":\"metal-m2\",\"scratch\":" ++ show spec.sharedMemBytes ++ "," ++ launchJson grid))
     TargetNvidiaSm86 => do
       spec <- gpu targetPtxSm86
@@ -216,7 +138,7 @@ emit p args verified =
         Left err => refuse InvalidBounds err "Supply a representable sm_86 launch extent."
         Right DispatchEmpty => refuse UnsupportedShape "empty PTX launch" "No threads are required. Omit dispatch."
         Right g => Right g
-      ptx <- compiled (emitPTX program [spec] targetPtxSm86)
+      ptx <- compiled (emitPTX [spec] targetPtxSm86)
       let [plan] = ptx.bindingPlans
             | _ => refuse CompileError fg.fnName "Expected one PTX entry."
       Right (Emitted "ptx" ptx.ptxSource

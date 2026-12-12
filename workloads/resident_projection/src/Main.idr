@@ -15,7 +15,7 @@ import System.File
 %default total
 
 usage : String
-usage = "resident_projection DIR cpu|metal|sm_86|tpu static|dynamic product|half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments M K N"
+usage = "resident_projection DIR cpu|metal|sm_86|tpu static|dynamic product|half|relaxed-half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments|scatter M K N"
 
 refuse : String -> Either Refusal a
 refuse msg = Left (MkRefusal msg "resident_projection" UnsupportedShape usage)
@@ -40,10 +40,14 @@ signal m k = tabulateView 1 [<m,k] F32 CallerInput (\i,j => sample (finToNat i *
 weights : (k, n : Nat) -> MatrixView k n Double
 weights k n = tabulateView 2 [<k,n] F32 ResidentReadOnly (\i,j => sample (finToNat j * k + finToNat i + 3))
 
+halfProduct : ArithPolicy -> (m, k, n : Nat) -> ArrayCall
+halfProduct policy m k n = Multiply HalfBits policy 0.0
+  (fillView 1 [<m,k] F16 CallerInput 0x3C00) (fillView 2 [<k,n] F16 ResidentReadOnly 0x3800)
+
 operation : String -> (m, k, n : Nat) -> Either Refusal ArrayCall
 operation "product" m k n = Right (Multiply Singles StrictOrder 0.0 (signal m k) (weights k n))
-operation "half" m k n = Right (Multiply HalfBits StrictOrder 0.0
-  (fillView 1 [<m,k] F16 CallerInput 0x3C00) (fillView 2 [<k,n] F16 ResidentReadOnly 0x3800))
+operation "half" m k n = Right (halfProduct StrictOrder m k n)
+operation "relaxed-half" m k n = Right (halfProduct relaxedMma m k n)
 operation "bf16" m k n = Right (Multiply BrainBits StrictOrder 0.0
   (fillView 1 [<m,k] BF16 CallerInput 0x3F80) (fillView 2 [<k,n] BF16 ResidentReadOnly 0x3F00))
 operation "transpose" m k n = Right (Multiply Singles StrictOrder 0.0 (signal m k) (transposeView (weights n k)))
@@ -64,6 +68,13 @@ operation "segments" m k (S n) =
       row = \i => let len = mod i (S k) in
         map (\j => (restrict n (cast (i + div j 2)), sample j)) (take len [0..len])
   in Right (WeightedRows 1.5 samples (map row (take m [0..m])))
+operation "scatter" m Z n = Right (weightedScatter m 1.5
+  (tabulate [<n] (\[<i] => sample (finToNat i))) (Array.fromList []))
+operation "scatter" (S m) count (S n) =
+  let samples = tabulate [<S n] (\[<i] => sample (finToNat i))
+      updates = tabulate [<count] (\[<j] => let i = finToNat j in
+        (restrict m (cast (3 * i)), restrict n (cast (div i 2)), sample (i + 1)))
+  in Right (weightedScatter (S m) 1.5 samples updates)
 operation "scale" m k _ = do
   let width = 2 * k + 1
       samples = tabulate [<m * width] (\[<i] => sample (finToNat i))

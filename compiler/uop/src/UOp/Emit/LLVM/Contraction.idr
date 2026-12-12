@@ -24,29 +24,22 @@ bound : AffineBound -> String
 bound (BoundArg i) = arg i
 bound (BoundNat n) = show n
 
--- Derive both signatures and the pointer-vector unpacking from each source
--- parameter. Runtime dimensions are passed by address in the argument table.
-record Parameter where
-  constructor Param
-  formal, actual : String
-  bindings : List String
-
-abiParams : Nat -> List (Ty, OwnershipMode) -> Either String (List Parameter)
+-- Every partition sees the original argument table. A dynamic extent
+-- can also be a stride or a reduction bound, so it keeps its full value.
+abiParams : Nat -> List (Ty, OwnershipMode) -> Either String (List String)
 abiParams _ [] = Right []
 abiParams i ((ty, mode) :: rest) = do
   let x = arg i
-      slot = [ "  " ++ x ++ ".slot = getelementptr ptr, ptr %args, i64 " ++ show i
-             , "  " ++ x ++ " = load ptr, ptr " ++ x ++ ".slot, align 1" ]
-      buffer = \attrs => Param ("ptr " ++ attrs ++ " " ++ x) ("ptr " ++ x) slot
+      slot = "  " ++ x ++ ".slot = getelementptr ptr, ptr %args, i64 " ++ show i
+      pointer = \name => "  " ++ name ++ " = load ptr, ptr " ++ x ++ ".slot, align 1"
   p <- case (ty, mode) of
-    (TLArray 1 _, Borrow) => Right (buffer "readonly")
-    (TArray 1 _, Borrow) => Right (buffer "readonly")
-    (TLArray 1 _, Unique) => Right (buffer "writeonly")
+    (TLArray 1 _, Borrow) => Right [pointer x]
+    (TArray 1 _, Borrow) => Right [pointer x]
+    (TLArray 1 _, Unique) => Right [pointer x]
     (TInt W64 Signed, Borrow) =>
-      Right (Param ("i64 " ++ x) ("i64 " ++ x ++ ".value")
-              (slot ++ ["  " ++ x ++ ".value = load i64, ptr " ++ x ++ ", align 1"]))
+      Right [pointer (x ++ ".ref"), "  " ++ x ++ " = load i64, ptr " ++ x ++ ".ref, align 1"]
     _ => Left ("CPU kernel expects a flat view or signed i64 bound at " ++ arg i)
-  pure (p :: !(abiParams (S i) rest))
+  pure (slot :: (p ++ !(abiParams (S i) rest)))
 
 -- Each block starts at the first unprocessed index. Checking remaining
 -- length before the step avoids both overflow and a padded memory access.
@@ -70,18 +63,26 @@ strip tag lo hi width body =
   , "  br label " ++ v ++ ".head"
   , tag ++ ".done:" ]
 
+-- A partition can begin or end inside any full-domain tile. Recover the
+-- scalar cleanup origin from the terminating phi of this partition.
+interval : String -> String -> String -> Nat -> (String -> String -> Nat -> List String) -> List String
+interval tag lo hi 1 body = strip tag lo hi 1 body
+interval tag lo hi width body =
+  strip tag lo hi width body ++ strip (tag ++ ".tail") ("%" ++ tag) hi 1 body
+
+rowTiles : String -> AffineBound -> Nat -> (String -> String -> Nat -> List String) -> List String
+rowTiles _ (BoundNat 0) _ _ = []
+rowTiles tag _ width body = interval tag "%begin" "%end" width body
+
+-- Static column domains omit unreachable blocks and empty cleanup loops.
 tiles : String -> AffineBound -> Nat -> (String -> String -> Nat -> List String) -> List String
 tiles _ (BoundNat 0) _ _ = []
-tiles tag hi 1 body = strip tag "0" (bound hi) 1 body
--- Static domains omit unreachable full blocks and empty cleanup loops.
--- Dynamic domains recover the cleanup origin from the terminating phi.
 tiles tag (BoundNat n) width body =
   let rest = natMod n width
       stop = show (minus n rest)
       full = if n < width then [] else strip tag "0" stop width body
   in if rest == 0 then full else full ++ strip (tag ++ ".tail") stop (show n) 1 body
-tiles tag hi width body =
-  strip tag "0" (bound hi) width body ++ strip (tag ++ ".tail") ("%" ++ tag) (bound hi) 1 body
+tiles tag hi width body = interval tag "0" (bound hi) width body
 
 -- The latch advances K by one. Each output has its own phi and observes
 -- its seed directly when the header has no work.
@@ -192,7 +193,7 @@ block op i height tag j lanes =
 dot : CpuDot hw -> List String
 dot op =
   let s = op.decision.sched in
-  tiles "m" op.partition.rows s.tileM $ \tag, i, h =>
+  rowTiles "m" op.partition.rows s.tileM $ \tag, i, h =>
     tiles (tag ++ ".n") op.partition.cols s.tileN (block op i h)
 
 -- The literal's exact 64-bit payload survives the same explicit narrowing
@@ -235,12 +236,12 @@ rowFold (SegmentedRows offsets indices weights samples) =
              fetch "float" "%sample" samples "%index" ++
              ["  %sum.term = fmul float %sample, %weight"]
   in fetch "i64" "%lo" offsets "%row" ++
-     ["  %end = add i64 %row, 1"] ++ fetch "i64" "%hi" offsets "%end" ++
+     ["  %successor = add i64 %row, 1"] ++ fetch "i64" "%hi" offsets "%successor" ++
      ["  %count = sub i64 %hi, %lo"] ++ reduce "col" "%count" "float" "%seed" ["%sum"] term
 
 arrayBody : ArrayKernel -> List String
 arrayBody op =
-  let rows = \body => tiles "row" op.rows 1 $ \_, _, _ => body
+  let rows = \body => rowTiles "row" op.rows 1 $ \_, _, _ => body
   in case op.action of
     ScaleMap view bits dst =>
       literal "%factor" bits :: rows (rowOrigin view ++ tiles "col" view.cols 1 (\_, _, _ =>
@@ -249,8 +250,8 @@ arrayBody op =
     SumRows source seed _ result =>
       literal "%seed" seed :: rows (rowFold source ++ sumOutput result)
 
-||| The bridge verifies the graph and provides nonnegative dimensions,
-||| in-range views, a fresh output, and a validated LLVM symbol.
+||| The caller supplies in-range views and fresh outputs. Disjoint calls
+||| satisfy 0 <= begin <= end <= rows and share only immutable reads.
 export
 emitCpuContraction : HwProfile -> VerifiedKernel -> Either String String
 emitCpuContraction hw verified = do
@@ -260,8 +261,5 @@ emitCpuContraction hw verified = do
   let body = case kernel of
                OrderedDot op => dot op
                OrderedArray op => arrayBody op
-      name = "@" ++ fg.fnName
-  pure (unlines (["define void " ++ name ++ "(" ++ joinBy ", " (map (.formal) ps) ++ ") {", "entry:"]
-                 ++ body ++ ["  ret void", "}", "", "define void " ++ name ++ "_dispatch(ptr %args) {"]
-                 ++ concatMap (.bindings) ps ++
-                 ["  call void " ++ name ++ "(" ++ joinBy ", " (map (.actual) ps) ++ ")", "  ret void", "}"]))
+      entry = "define void @" ++ fg.fnName ++ "_dispatch(ptr %args, i64 %begin, i64 %end) {"
+  pure (unlines ([entry, "entry:"] ++ ps ++ body ++ ["  ret void", "}"]))

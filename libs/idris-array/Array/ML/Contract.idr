@@ -284,8 +284,7 @@ Show DeviceTarget where
 ||| Closed taxonomy of why an ML contract, view, or dispatch was refused.
 public export
 data RefusalReason
-  = MissingDriver
-  | UnsupportedShape
+  = UnsupportedShape
   | UnsupportedArithContract
   | UnsupportedTarget
   | CompileError
@@ -293,7 +292,6 @@ data RefusalReason
 
 public export
 Eq RefusalReason where
-  MissingDriver            == MissingDriver            = True
   UnsupportedShape         == UnsupportedShape         = True
   UnsupportedArithContract == UnsupportedArithContract = True
   UnsupportedTarget        == UnsupportedTarget        = True
@@ -303,7 +301,6 @@ Eq RefusalReason where
 
 public export
 refusalReasonTag : RefusalReason -> String
-refusalReasonTag MissingDriver            = "missing_driver"
 refusalReasonTag UnsupportedShape         = "unsupported_shape"
 refusalReasonTag UnsupportedArithContract = "unsupported_arith_contract"
 refusalReasonTag UnsupportedTarget        = "unsupported_target"

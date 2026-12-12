@@ -132,14 +132,12 @@ fuseBuilds pending@(_ :: rest) fg cnt =
 runArraysOnFn : FnGraph -> (FnGraph, ArraysStats)
 runArraysOnFn fg =
   let (lowered, count) = fuseBuilds (filter (\n => n.op == OpArrayBuild) fg.nodes) fg 0
-  in (lowered, MkArraysStats count 0 (verifyLinearMoves lowered) 0)
+  in (lowered, MkArraysStats count (verifyLinearMoves lowered))
 
 addArraysStats : ArraysStats -> ArraysStats -> ArraysStats
 addArraysStats a b = MkArraysStats
   (a.arrayBuildsLowered  + b.arrayBuildsLowered)
-  (a.rangeLoopsTiled     + b.rangeLoopsTiled)
   (a.larrayMovesVerified + b.larrayMovesVerified)
-  (a.gpuKernelsExtracted + b.gpuKernelsExtracted)
 
 ||| Only explicit counted domains and array builds have known bounds here.
 ||| Recursive calls survive to memory planning. Late tail lowering can then

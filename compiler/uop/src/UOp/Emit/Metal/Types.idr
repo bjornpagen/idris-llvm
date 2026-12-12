@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Apple Metal Shading Language (MSL 3.2 / 4.0) type descriptors, reduction
 ||| identities, literal formatting, emitter configuration (`GpuMetalM2` vs
-||| `GpuMetalM6` + `ModeMetal4CoopTensor`), and pure `MetalState` builder.
+||| `GpuMetalM6` + `PlanMetal4Coop`), and pure `MetalState` builder.
 module UOp.Emit.Metal.Types
 
 import Data.Bits
@@ -225,11 +225,6 @@ Eq MetalMmaPlan where
   PlanSimdgroup r1  == PlanSimdgroup r2  = r1 == r2
   PlanMetal4Coop r1 == PlanMetal4Coop r2 = r1 == r2
   _                 == _                 = False
-
-public export
-mmaModeOf : MetalMmaPlan -> MetalMmaMode
-mmaModeOf (PlanSimdgroup _)  = ModeSimdgroupMatrix
-mmaModeOf (PlanMetal4Coop _) = ModeMetal4CoopTensor
 
 public export
 record MetalEmitConfig where

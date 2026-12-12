@@ -35,7 +35,7 @@ static void report(const char *name, Samples &us) {
 }
 
 #ifdef ARRAY_ENTRY
-extern "C" void ARRAY_ENTRY(void **);
+extern "C" void ARRAY_ENTRY(void **, int64_t begin, int64_t end);
 #else
 static MTLSize sizeOf(NSArray<NSNumber *> *a) {
   return MTLSizeMake(a[0].unsignedIntegerValue, a[1].unsignedIntegerValue, a[2].unsignedIntegerValue);
@@ -44,7 +44,7 @@ static MTLSize sizeOf(NSArray<NSNumber *> *a) {
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 3) return 2;
     const auto iterations = strtoul(argv[1], nullptr, 10);
     if (iterations < 2) return 2;
     const auto start = Clock::now();
@@ -99,7 +99,12 @@ int main(int argc, char **argv) {
     if (![op[@"target"] isEqual:@"cpu"]) return fail(@"expected a CPU product");
     std::vector<void *> args;
     for (NSMutableData *b in buffers) args.push_back(b.mutableBytes);
+    const int64_t rows = [op[@"op"][@"m"] longLongValue];
+    const int64_t span = argc == 3 ? strtoll(argv[2], nullptr, 10) : std::max<int64_t>(1, rows);
+    if (span <= 0) return fail(@"expected a positive partition size");
+    printf("row_span=%lld ", span);
 #else
+    if (argc != 2) return fail(@"Metal uses the compiled launch grid");
     if (![op[@"target"] isEqual:@"metal"]) return fail(@"expected a Metal product");
     if ([plan[@"empty"] boolValue]) {
       if (resultBytes) return fail(@"empty grid has a nonempty result");
@@ -147,7 +152,14 @@ int main(int argc, char **argv) {
     for (; complete < iterations; ++complete) @autoreleasepool {
       const auto submit = Clock::now();
 #ifdef ARRAY_ENTRY
-      ARRAY_ENTRY(args.data());
+      // Keep all views based at the original allocation, including the
+      // two orientations of a tied input and variable-length segments.
+      int64_t begin = 0;
+      do {
+        const int64_t end = begin + std::min(span, rows - begin);
+        ARRAY_ENTRY(args.data(), begin, end);
+        begin = end;
+      } while (begin < rows);
       wall.push_back(elapsed(submit));
 #else
       id<MTLCommandBuffer> cb = [queue commandBuffer];

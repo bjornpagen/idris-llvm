@@ -33,7 +33,6 @@ import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %default total
 
@@ -121,7 +120,7 @@ profileTarget EmitM2Live      = targetHardware TgtMetalM2
 profileTarget EmitM6Smoke     = targetMetalM6
 profileTarget EmitM4CoopSmoke = targetMetalM6
 
-profileEmitter : EmitProfile -> UIRModule -> List GpuKernelSpec -> HwTarget -> Either String MetalEmitResult
+profileEmitter : EmitProfile -> List GpuKernelSpec -> HwTarget -> Either String String
 profileEmitter EmitM2Live      = emitMetal
 profileEmitter EmitM6Smoke     = emitMetalM6
 profileEmitter EmitM4CoopSmoke = emitMetal4CoopTensor
@@ -1516,14 +1515,14 @@ emitOneWorkload w = do
         Nothing   => Left ("extractGpuKernelFromFn returned Nothing for " ++ w.name)
         Just spec => do
           vl     <- verifyLaunchContract w.name meta.wmExpected spec
-          res    <- profileEmitter prof (MkUIRModule fg.fnName [] [fg]) [spec] target
-          detAcc <- verifyEmittedMsl w.name meta.wmAccFrag res.mslSource
+          source <- profileEmitter prof [spec] target
+          detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
           let cName   = graphContractName fg spec
               noteStr = "contract=" ++ cName ++ ",acc_frag=" ++ detectedAccFragStr detAcc
               row     = formatManifestRow w meta spec vl file
               f16Mma  = isJust spec.contraction && isBufF16 meta.wmInDt && isBufF16 meta.wmOutDt
               diag    = contractionDiagnostic target fg spec vl noteStr
-          Right (MkEmittedWorkload w.name file res.mslSource row noteStr f16Mma diag)
+          Right (MkEmittedWorkload w.name file source row noteStr f16Mma diag)
 
 emitAllWorkloads : List WorkloadSpec -> Either String (List EmittedWorkload)
 emitAllWorkloads [] = Right []
