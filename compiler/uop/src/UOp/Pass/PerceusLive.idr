@@ -476,8 +476,8 @@ dropLE : Nat -> List Nat -> List Nat
 dropLE _ [] = []
 dropLE bound (x :: xs) = if x <= bound then dropLE bound xs else x :: xs
 
-promoteFieldsInScopeST : FnIndexST s -> List RegionId -> STBitSet s -> STBitSet s -> ST s ()
-promoteFieldsInScopeST idx scopeRgns scopeSet promSet = do
+promoteFieldsInScopeST : FnIndexST s -> List RegionId -> STBitSet s -> STBitSet s -> STBitSet s -> ST s ()
+promoteFieldsInScopeST idx scopeRgns scopeSet callMoves promSet = do
   rgnHasCall <- newSTBitSet idx.rgnCap; rgnConSums <- newSTTable idx.rgnCap
   useRgnsByVal <- newSTTable idx.nodeCap; rgnOutTgts <- newSTTable idx.rgnCap
   forEachST scopeRgns (\r => do
@@ -582,22 +582,31 @@ promoteFieldsInScopeST idx scopeRgns scopeSet promSet = do
                         insertST consAsc sid trimmed
                         pure (case trimmed of (x :: _) => Just x; [] => Nothing)
                     let mFirstCall = case callsNext of (x :: _) => Just x; [] => Nothing
+                    -- When a field outlives a call that takes its container,
+                    -- retain the field itself so the container can move unshared.
+                    moves <- ifST (immutableLeaf fnd.ty) (testBitST callMoves cid) (pure False)
+                    let crosses : Nat -> ST s Bool
+                        crosses at = do
+                          live <- usedAtOrAfter at fid
+                          ifST live (ifST moves (pure True) (map not (usedAtOrAfter at cid))) (pure False)
                     pCon <- case mFirstCon of
                       Nothing => pure False
                       Just fc => do fU <- usedAtOrAfter fc fid; ifST fU (map not (usedAtOrAfter fc cid)) (pure False)
                     pCall <- case mFirstCall of
                       Nothing => pure False
-                      Just fcl => do
-                        fU0 <- usedAtOrAfter fcl fid
-                        ok0 <- ifST fU0 (map not (usedAtOrAfter fcl cid)) (pure False)
-                        ifST ok0 (pure True) (do fU1 <- usedAtOrAfter (S fcl) fid; ifST fU1 (map not (usedAtOrAfter (S fcl) cid)) (pure False))
+                      Just fcl => do hit <- crosses fcl; ifST hit (pure True) (crosses (S fcl))
                     dCon <- case cSum of Just sid => testBitST descConSums sid; Nothing => pure False
-                    pDesc <- ifST (descHasCall || dCon)
-                               (do fU <- usedAtOrAfter stmtLen fid; ifST fU (map not (usedAtOrAfter stmtLen cid)) (pure False))
-                               (pure False)
+                    pDesc <- ifST (descHasCall || dCon || moves) (crosses stmtLen) (pure False)
                     whenST (pCon || pCall || pDesc) (setBitST promSet fid)
                 _ => pure ()))))
   where
+    -- A scope-wide transfer in another arm cannot justify retaining a
+    -- mutable child or a compound value with its own in-place descendants.
+    immutableLeaf : Ty -> Bool
+    immutableLeaf TBig = True
+    immutableLeaf TStr = True
+    immutableLeaf _ = False
+
     hasCandidateField : List UOpId -> ST s Bool
     hasCandidateField [] = pure False
     hasCandidateField (s :: ss) = do
@@ -671,7 +680,7 @@ analyzePerceusScopeST fnParamsMap idx scopeRoot = do
   scheduled <- newSTBitSet idx.nodeCap
   forEachST scopeRgns (\r => do mRn <- lookupST idx.rgnTbl r; whenJustST mRn (\rn => forEachST rn.stmts (setBitST scheduled)))
   promSet <- newSTBitSet idx.nodeCap; unionInPlaceST promSet idx.basePromotedLoads
-  promoteFieldsInScopeST idx scopeRgns scopeSet promSet
+  callMoves <- newSTBitSet idx.nodeCap
   rolesTbl <- newSTTable idx.nodeCap; vis <- newSTBitSet idx.nodeCap; dirty <- newSTVec 16
   stk <- newSTVec 16; consVec <- newSTVec 8; borVec <- newSTVec 8
   let classifyOne : UOpId -> ST s ()
@@ -679,8 +688,10 @@ analyzePerceusScopeST fnParamsMap idx scopeRoot = do
         mNd <- lookupST idx.nodeTbl u
         whenJustST mNd (\nd => do
           roles <- classifyNodeOperandsST fnParamsMap idx scheduled vis dirty stk consVec borVec nd
+          whenST (nd.op == OpCall || nd.op == OpTailCall) (forEachST roles.consumed (setBitST callMoves))
           insertST rolesTbl u roles)
   forEachST scopeRgns (\r => do mRn <- lookupST idx.rgnTbl r; whenJustST mRn (\rn => forEachST rn.stmts classifyOne >> classifyOne rn.term))
+  promoteFieldsInScopeST idx scopeRgns scopeSet callMoves promSet
   liveInTbl <- newSTTable idx.rgnCap
   let sc = MkPerceusScopeST scopeRoot scopeRgns scopeSet promSet scheduled rolesTbl liveInTbl
   computeLiveInFixpointST idx sc
