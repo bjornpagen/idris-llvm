@@ -288,7 +288,7 @@ finishMiddleEnd : PreparedProgram -> Either PipelineError PipelineResult
 finishMiddleEnd (Prepared target plan ds is1 rs sw as0 promoted ms maps) = do
   (frames, ts, fs) <- lowerFrames target plan
   Right (MkPipelineResult plan.layouts frames (MkPipelineStats ds is1 rs sw as0 promoted ms ts fs)
-          (resolveJobs maps frames.mod))
+          (resolveJobs maps plan.layouts frames.mod))
 
 export
 runMiddleEnd : HwTarget -> UIRModule -> Either PipelineError PipelineResult

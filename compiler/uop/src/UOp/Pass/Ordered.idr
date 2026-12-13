@@ -12,6 +12,7 @@ import UOp.Bits
 import UOp.Contract
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.Borrow
 import UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
 import UOp.Pass.Layout
@@ -328,23 +329,32 @@ abiFor site i f j g =
   ClosedWorker i j site.shape.transport (TSum site.shape.closure)
     site.shape.source site.shape.result f.fnName g.fnName (map snd f.params)
 
+-- The parent retains the capture until publication. Only the final
+-- signature tells us whether a tracked environment is borrowed.
+publishable : LayoutTable -> UIRModule -> Shape -> FnGraph -> FnGraph -> Bool
+publishable layouts m shape f worker =
+  eligible m shape f worker && case worker.params of
+    (ty, mode) :: _ => mode == Borrow || not (isTrackedLayoutTy ty layouts)
+    [] => False
+
 export
 data OrderedJob : Type where
   Certified : (abi : WorkerABI) -> (0 origin : MapSite) -> (0 linked : UIRModule) ->
+              (0 layouts : LayoutTable) ->
               (0 i, j : Nat) -> (0 wrapper, kernel : FnGraph) ->
               (0 exact : abi = abiFor origin i wrapper j kernel) ->
-              (0 legal : eligible linked origin.shape wrapper kernel = True) -> OrderedJob
+              (0 legal : publishable layouts linked origin.shape wrapper kernel = True) -> OrderedJob
 
 export
 workerABI : OrderedJob -> WorkerABI
-workerABI (Certified abi _ _ _ _ _ _ _ _) = abi
+workerABI (Certified abi _ _ _ _ _ _ _ _ _) = abi
 
 -- Graph IDs can change during compaction. Resolve both against the
 -- verified emission snapshot, never against the original numbering.
 export
-resolveJobs : List MapSite -> UIRModule -> List OrderedJob
-resolveJobs [] _ = []
-resolveJobs sites m =
+resolveJobs : List MapSite -> LayoutTable -> UIRModule -> List OrderedJob
+resolveJobs [] _ _ = []
+resolveJobs sites layouts m =
   let wanted = foldl (\acc, s => smInsert s.name () (smInsert s.shape.worker () acc)) smEmpty sites
   in mapMaybe (resolve (indexWanted wanted 0 m.fns smEmpty)) sites
   where
@@ -356,9 +366,9 @@ resolveJobs sites m =
         Just () => smInsert f.fnName (i, f) out)
 
     certify : MapSite -> Nat -> FnGraph -> Nat -> FnGraph -> Maybe OrderedJob
-    certify site i f j g with (eligible m site.shape f g) proof ok
+    certify site i f j g with (publishable layouts m site.shape f g) proof ok
       _ | False = Nothing
-      _ | True = Just (Certified (abiFor site i f j g) site m i j f g Refl ok)
+      _ | True = Just (Certified (abiFor site i f j g) site m layouts i j f g Refl ok)
 
     resolve : StrMap (Nat, FnGraph) -> MapSite -> Maybe OrderedJob
     resolve index site = do
