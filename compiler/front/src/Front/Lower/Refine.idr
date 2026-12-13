@@ -227,10 +227,10 @@ equalRefinement _ _ _ = Nothing
 public export
 refineEnvForCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                    {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
-                   Name -> List LocalVal -> FnBuilder -> Core (Maybe (LocalEnv vars, List LocalVal, FnBuilder))
+                   Name -> List LocalVal -> FnBuilder -> Core (Maybe (LocalEnv vars, List LocalVal, List (Nat,Nat), FnBuilder))
 refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   defs <- get Ctxt
-  Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => pure (Just (lenv, fVals, bIn))
+  Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => pure (Just (lenv, fVals, [], bIn))
   cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
   let rawScrut = substStaticEnv lenv scrutTyTerm
   closedScrut0 <- normaliseTypeTerm rawScrut
@@ -295,7 +295,7 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
                   _       => pure (rest, b1)
               _ => pure (rest, b1)
   (fromExt, bOut2) <- resolveExtract pairs bOut
-  pure (Just (refineLocalEnv (known ++ fromExt) lenv, fVals', bOut2))
+  pure (Just (refineLocalEnv (known ++ fromExt) lenv, fVals', indexLinks cTy normScrut, bOut2))
 
 quoteClosedArg : {auto c : Ref Ctxt Defs} -> (FC, Closure []) -> Core ClosedTerm
 quoteClosedArg (_, cl) = do

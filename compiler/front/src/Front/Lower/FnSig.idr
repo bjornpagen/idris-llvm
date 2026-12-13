@@ -305,6 +305,8 @@ mutual
     VStatic tm    => inertField 0 LNil tm
     VStaticCap {} => pure False
   lookupInertAt (S k) (LCons _ rest) = lookupInertAt k rest
+  lookupInertAt Z (LIndex _ _) = pure True
+  lookupInertAt (S k) (LIndex _ rest) = lookupInertAt k rest
 
   inertField : {auto c : Ref Ctxt Defs} -> {0 outer, vars : Scope} -> Nat -> LocalEnv outer ->
                Term vars -> Core Bool

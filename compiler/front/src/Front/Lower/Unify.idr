@@ -210,6 +210,20 @@ outerIndexRef (As _ _ _ p)              = outerIndexRef p
 outerIndexRef (Erased _ (Dotted p))     = outerIndexRef p
 outerIndexRef _                         = Nothing
 
+-- Match bare arguments of the same nominal family. Decomposing a type
+-- function here would assume that it was injective.
+export
+indexLinks : ClosedTerm -> ClosedTerm -> List (Nat, Nat)
+indexLinks ctor ty = peelPiBinders 0 ctor $ \d, ret =>
+  case (unwindApp ret, unwindApp ty) of
+    ((Ref _ (TyCon _) x, xs), (Ref _ (TyCon _) y, ys)) =>
+      if x == y then mapMaybe (link d) (zip xs ys) else []
+    _ => []
+  where
+    link : {0 vs : Scope} -> Nat -> (Term vs, ClosedTerm) -> Maybe (Nat, Nat)
+    link n (Local _ _ i _, val) = [| MkPair (binderPos n i) (outerIndexRef val) |]
+    link _ _ = Nothing
+
 ||| Match a constructor's return type against a scrutinee type (supporting both
 ||| `Local` and `Ref Bound (MN Kx i)`) to map outer indices to `(ctorBinderPos, succDepth)`.
 public export

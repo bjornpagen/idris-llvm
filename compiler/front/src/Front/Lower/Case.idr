@@ -96,7 +96,7 @@ mutual
         fullC <- toFullNames cn
         case !(refineEnvForCtor fc lenv st fullC [] b0) of
           Nothing => lowerTree cb fc leaf lenv Impossible tgt b0
-          Just (refEnv, _, b1) =>
+          Just (refEnv, _, _, b1) =>
             lowerTree cb fc leaf (prependErased cargs refEnv) sc tgt b1
       [DelayCase _ _ sc] => lowerTree cb fc leaf (LCons VErased (LCons VErased lenv)) sc tgt b0
       [ConstCase _ sc] => lowerTree cb fc leaf lenv sc tgt b0
@@ -210,7 +210,7 @@ mutual
                 lowerTree cb fc leaf env' sc tgt bx
             enterCtor True vals bx = case !(refineEnvForCtor fc lenv scrutTyTerm fullC vals bx) of
               Nothing                  => ok (InstCrash CrashPremiseFalse (fcToLoc fc), [], bx)
-              Just (refEnv, vals', b') =>
+              Just (refEnv, vals', _, b') =>
                 bindL (bindCaseVars fc (show fullC) cargs vals' refEnv) $ \env' =>
                   lowerTree cb fc leaf env' sc tgt b'
         if isZero && (dc == Just DCZ || dc == Just DCFZ || ctag == 0)
@@ -336,14 +336,19 @@ mutual
           Just (fVals, bb) =>
             case !(refineEnvForCtor fc lenv scrutTyTerm ci.ctorName fVals bb) of
               Nothing => ok (InstCrash CrashPremiseFalse (fcToLoc fc), [], bb)
-              Just (refEnv, fVals', bb') => do
+              Just (refEnv, fVals', links, bb') => do
                 let ctorTerm = foldl (\a, _ => App fc a (Erased fc Placeholder))
                                  (Ref fc (DataCon (cast ci.ctorId) (length ci.erasedPos)) ci.ctorName) ci.erasedPos
                     refEnv1  = maybe refEnv (\sIdx => setLocalVal sIdx (VRefined scrutUid scrutTy ctorTerm) refEnv) mScrutIdx
+                let arity = length fVals'
+                    skipped = minus arity (length cargs)
                 if !(hasEmptyErasedWitness refEnv1)
                   then ok (InstCrash CrashPremiseFalse (fcToLoc fc), [], bb')
-                  else bindL (bindCaseVars fc (show ci.ctorName) cargs (drop (minus (length fVals') (length cargs)) fVals') refEnv1) $ \innerEnv =>
-                         lowerTree cb fc leaf innerEnv sc tgt bb'
+                  else bindL (bindCaseVars fc (show ci.ctorName) cargs (drop skipped fVals') refEnv1) $ \innerEnv =>
+                         let linked = foldl (\env, (pos, outer) =>
+                               if pos < skipped then env else linkIndex (minus pos skipped) (minus arity (S pos) + outer) env)
+                               innerEnv links
+                         in lowerTree cb fc leaf linked sc tgt bb'
 
       -- A singleton sum fixes the tag. The pattern still has to name that constructor.
       lowerSoleCtor : Nat -> CtorInfo -> List (CaseAlt' t vars) -> Core (Either FrontErr RegionEnd)
