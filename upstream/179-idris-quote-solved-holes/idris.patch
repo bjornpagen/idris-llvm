@@ -1,0 +1,26 @@
+diff --git a/src/TTImp/Elab/RunElab.idr b/src/TTImp/Elab/RunElab.idr
+index aa7c149..4ac5f61 100644
+--- a/src/TTImp/Elab/RunElab.idr
++++ b/src/TTImp/Elab/RunElab.idr
+@@ -3,6 +3,7 @@ module TTImp.Elab.RunElab
+ import Core.Directory
+ import Core.Env
+ import Core.Metadata
++import Core.Normalise
+ import Core.Reflect
+ import Core.Unify
+ import Core.Value
+@@ -286,7 +287,12 @@ elabScript rig fc nest env script@(NDCon nfc nm t ar args) exp
+         = do tm' <- evalClosure defs tm
+              defs <- get Ctxt
+              empty <- clearDefs defs
+-             scriptRet $ map rawName !(unelabUniqueBinders env !(quote empty env tm'))
++             -- a solved metavariable is reflected as its solution: it is
++             -- the elaborator's bookkeeping, not a definition the script
++             -- may see folded, and a term that names it twice is checked
++             -- again as one hole defined twice
++             qtm <- normaliseHoles defs env !(quote empty env tm')
++             scriptRet $ map rawName !(unelabUniqueBinders env qtm)
+     elabCon defs "Lambda" [x, _, scope]
+         = do empty <- clearDefs defs
+              NBind bfc x (Lam fc' c p ty) sc <- evalClosure defs scope

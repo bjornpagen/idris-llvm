@@ -1,0 +1,138 @@
+diff --git a/src/Idris/Driver.idr b/src/Idris/Driver.idr
+index 964b7d4..b9306e0 100644
+--- a/src/Idris/Driver.idr
++++ b/src/Idris/Driver.idr
+@@ -218,15 +218,12 @@ stMain cgs opts
+                                 pure res
+ 
+                post <- get PostS
+-               Continue <- catch (postOptions result post)
+-                               (\err => emitError err *> pure Abort)
+-                | Abort => do
+-                    -- exit with an error code if there was an error, otherwise
+-                    -- just exit
+-                     ropts <- get ROpts
++               Interact <- catch (postOptions result post)
++                               (\err => emitError err *> pure QuitFailed)
++                | QuitSucceeded => showTimeRecord
++                | QuitFailed => do
+                      showTimeRecord
+-                     whenJust (errorLine ropts) $ \ _ =>
+-                       coreLift $ exitWith (ExitFailure 1)
++                     coreLift $ exitWith (ExitFailure 1)
+                if ide || ideSocket then
+                    if not ideSocket
+                     then do
+diff --git a/src/Idris/SetOptions.idr b/src/Idris/SetOptions.idr
+index dfcf8db..ce89ab5 100644
+--- a/src/Idris/SetOptions.idr
++++ b/src/Idris/SetOptions.idr
+@@ -560,42 +560,80 @@ preOptions (NoCSE :: opts)
+          preOptions opts
+ preOptions (_ :: opts) = preOptions opts
+ 
+--- Options to be processed after type checking. Returns whether execution
+--- should continue (i.e., whether to start a REPL)
++||| What a command line does once its file is loaded: stay in the REPL, or
++||| quit, having done what it asked for or not.
++public export
++data PostFlow = Interact | QuitSucceeded | QuitFailed
++
++||| Whether a step a command line asked for did what it was asked: loading
++||| the file it named, compiling it, running an expression or a REPL command.
++succeeded : REPLResult -> Bool
++succeeded Done = True
++succeeded (REPLError {}) = False
++succeeded (Executed {}) = True
++succeeded RequestedHelp = True
++succeeded (RequestedDetails {}) = True
++succeeded (Evaluated {}) = True
++succeeded (Printed {}) = True
++succeeded (PrintedDoc {}) = True
++succeeded (TermChecked {}) = True
++succeeded (FileLoaded {}) = True
++succeeded (ModuleLoaded {}) = True
++succeeded (ErrorLoadingModule {}) = False
++succeeded (ErrorLoadingFile {}) = False
++succeeded (ErrorsBuildingFile {}) = False
++succeeded NoFileLoaded = False
++succeeded (CurrentDirectory {}) = True
++succeeded CompilationFailed = False
++succeeded (Compiled {}) = True
++succeeded (ProofFound {}) = True
++succeeded (Missed {}) = True
++succeeded (CheckedTotal {}) = True
++succeeded (OptionsSet {}) = True
++succeeded (LogLevelSet {}) = True
++succeeded (ConsoleWidthSet {}) = True
++succeeded (ColorSet {}) = True
++succeeded (VersionIs {}) = True
++succeeded DefDeclared = True
++succeeded Exited = True
++succeeded (Edited (DisplayEdit {})) = True
++succeeded (Edited (EditError {})) = False
++succeeded (Edited (MadeLemma {})) = True
++succeeded (Edited (MadeWith {})) = True
++succeeded (Edited (MadeCase {})) = True
++succeeded (Edited (MadeIntro {})) = True
++
++-- Options to be processed after type checking: compile the file and
++-- execute the given expressions, when it loaded, then run the REPL command
++-- given, in this order. A command line that asks for any of those, or for
++-- --check, quits, failing if the file did not load or a step failed; one
++-- that asks for none runs the REPL.
+ export
+ postOptions : {auto c : Ref Ctxt Defs} ->
+               {auto u : Ref UST UState} ->
+               {auto s : Ref Syn SyntaxInfo} ->
+               {auto o : Ref ROpts REPLOpts} ->
+               {auto m : Ref MD Metadata} ->
+-              REPLResult -> PostSession -> Core ControlFlow
+--- In case of error loading the output file, we abort immediately without doing anything
+-postOptions res@(ErrorLoadingFile {}) (MkPostSession _ (Just _) _ _)
+-    = pure Abort
+--- otherwise, we compile the file and
+--- either :
+--- - execute the given expression
+--- - quit because the --check flag was given
+--- - run the REPL
+--- in this order, if either of those happened, we abort execution
+--- if none happened we continue
+-postOptions _ (MkPostSession check out ex runRepl)
+-    = do controlFlow <- newRef ControlFlow Continue
+-         whenJust out $ \ outfile => do
+-             ignore $ compileExp (PRef EmptyFC (UN $ Basic "main")) outfile
+-             put ControlFlow Abort
+-         flip traverse_ (reverse ex) $ \ expr => do
+-             setCurrentElabSource expr
++              REPLResult -> PostSession -> Core PostFlow
++postOptions _ (MkPostSession False Nothing [] Nothing) = pure Interact
++postOptions res (MkPostSession _ out ex runRepl)
++    = do let compile = map (compileExp (PRef EmptyFC (UN $ Basic "main"))) (toList out)
++         let steps = if succeeded res then compile ++ map exec (reverse ex) else []
++         results <- traverse id (steps ++ map client (toList runRepl))
++         pure $ if all succeeded (res :: results) then QuitSucceeded else QuitFailed
++  where
++    exec : String -> Core REPLResult
++    exec expr
++        = do setCurrentElabSource expr
+              let Right (_, _, e) = runParser (Virtual Interactive) Nothing expr $ aPTerm <* eoi
+                    | Left err => throw err
+-             ignore $ execExp e
+-             put ControlFlow Abort
+-         when check $
+-             put ControlFlow Abort
+-         whenJust runRepl $ \cmd => do
+-             replCmd cmd
+-             put ControlFlow Abort
+-         get ControlFlow
++             execExp e
++
++    client : String -> Core REPLResult
++    client cmd
++        = do res <- interpret cmd
++             displayResult res
++             pure res
+ 
+ export
+ ideMode : List CLOpt -> Bool
