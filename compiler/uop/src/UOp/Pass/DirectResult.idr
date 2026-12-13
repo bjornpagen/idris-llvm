@@ -208,10 +208,13 @@ lower tr = do
           | Nothing => Left err
         pure x) k.code
 
--- An accepted transfer is a calling convention. Keep its obligation
--- separate from optional optimizer statistics until frames are fixed.
+-- A transfer commits to a tail edge without a cell. An observation
+-- commits to the scalar interface chosen by its original consumer.
+-- The second may have an ordinary continuation or a frame wrapper.
+data ReturnLaw = TransferFields Nat | ObserveAs Ty FoldForm
+
 export
-data DirectReturns = CheckedReturns (SM.SortedMap String Nat)
+data DirectReturns = CheckedReturns (SM.SortedMap String ReturnLaw)
 
 export
 noDirectReturns : DirectReturns
@@ -230,26 +233,42 @@ checkDirectReturns (CheckedReturns promised) m =
   where
     edge : String -> SM.SortedMap String () -> UOpNode -> Either String (SM.SortedMap String ())
     edge owner acc n = case n.arg of
-      ArgCall _ callee => if isNothing (SM.lookup callee promised) then Right acc else
-        if n.op /= OpTailCall || (n.flags .&. nfMustTailBit) == 0
-          then Left (owner ++ " lost its tail transfer to " ++ callee)
-          else Right (if owner == callee then acc else SM.insert callee () acc)
+      ArgCall _ callee => do
+        Just law <- pure (SM.lookup callee promised) | Nothing => Right acc
+        let recordEdge = if owner == callee then acc else SM.insert callee () acc
+        case law of
+          ObserveAs _ _ => Right recordEdge
+          TransferFields _ =>
+            if n.op /= OpTailCall || (n.flags .&. nfMustTailBit) == 0
+              then Left (owner ++ " lost its tail transfer to " ++ callee)
+              else Right recordEdge
       _ => Right acc
 
     collect : SM.SortedMap String FnGraph -> FnGraph -> SM.SortedMap String FnGraph
     collect fs g = if isJust (SM.lookup g.fnName promised) then SM.insert g.fnName g fs else fs
-    check : SM.SortedMap String FnGraph -> SM.SortedMap String () -> (String, Nat) -> Either String ()
-    check seen reached (name, sid) = do
+    check : SM.SortedMap String FnGraph -> SM.SortedMap String () -> (String, ReturnLaw) -> Either String ()
+    check seen reached (name, law) = do
       Just g <- pure (SM.lookup name seen) | Nothing => Left (name ++ " lost its worker")
       Just () <- pure (SM.lookup name reached) | Nothing => Left (name ++ " lost its incoming transfer")
-      if g.retTy == TSum sid || any (allocates sid) g.nodes
-        then Left (name ++ " rebuilt sum#" ++ show sid ++ " after direct return lowering")
-        else Right ()
+      case law of
+        ObserveAs ty form => do
+          True <- pure (g.retTy == ty)
+            | False => Left (name ++ " lost its observed result " ++ show ty ++ ", got " ++ show g.retTy)
+          case form of
+            ScalarWorker => Right ()
+            ClosedLoop =>
+              if any (\n => elem n.op [OpFrameOp, OpCall, OpTailCall, OpExtCall, OpCon, OpReuse]) g.nodes
+                then Left (name ++ " lost its closed scalar loop after frame lowering")
+                else Right ()
+        TransferFields sid =>
+          if g.retTy == TSum sid || any (allocates sid) g.nodes
+            then Left (name ++ " rebuilt sum#" ++ show sid ++ " after direct return lowering")
+            else Right ()
 
 record Changes where
   constructor Changed
   bodies : SM.SortedMap String FnGraph
-  obligations : SM.SortedMap String Nat
+  obligations : SM.SortedMap String ReturnLaw
 
 routeDirect : TypeEnv -> Demands -> Either String (Maybe (UIRModule, DirectReturns))
 routeDirect tenv demands = do
@@ -304,7 +323,7 @@ routeDirect tenv demands = do
                       Just t => do
                         (start, worker) <- lower t
                         let fs = SM.insert g.fnName start (SM.insert worker.fnName worker acc.bodies)
-                        Right (Changed fs (SM.insert worker.fnName t.worker.sid acc.obligations))
+                        Right (Changed fs (SM.insert worker.fnName (TransferFields t.worker.sid) acc.obligations))
               out <- foldlM visit done (reverse root.stmts)
               pure (case SM.lookup g.fnName out.bodies of
                 Nothing => out
@@ -319,6 +338,8 @@ routeResults tenv demands = do
   -- owner, including one captured in a memo with a scalar result.
   SilentDrops <- pure (dropOrder tenv (computeDropMap tenv) (demandProgram demands))
     | ObservableDrops => Right Nothing
-  Just m <- pure (synthesizeFolds tenv demands) | Nothing => routeDirect tenv demands
+  Just (m, observed) <- pure (synthesizeFolds tenv demands) | Nothing => routeDirect tenv demands
   routed <- routeDirect tenv (observeCalls m)
-  pure (Just (fromMaybe (m, noDirectReturns) routed))
+  let (out, CheckedReturns transfers) = fromMaybe (m, noDirectReturns) routed
+      laws = foldl (\acc, (name, ty, form) => SM.insert name (ObserveAs ty form) acc) transfers observed
+  pure (Just (out, CheckedReturns laws))

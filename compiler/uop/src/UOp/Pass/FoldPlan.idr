@@ -12,7 +12,7 @@ import UOp.Op
 import UOp.Pass.Borrow
 import UOp.Pass.Demand
 import UOp.Pass.FoldState
-import UOp.Pass.FoldWorker
+import public UOp.Pass.FoldWorker
 import UOp.Pass.InlineGraph
 import UOp.Pass.Tail
 import UOp.Pass.TailLoop
@@ -139,7 +139,7 @@ record Plan where
   constructor Workers
   next : Nat
   cache : SM.SortedMap (String,String) (Maybe Worker)
-  generated : List FnGraph
+  generated : List (FnGraph, Ty, FoldForm)
 
 -- Only original observation edges are candidates. Each producer and
 -- observer pair gets at most one worker, including across different callers.
@@ -152,18 +152,18 @@ select sources req plan =
     Just decided => (plan, decided)
     Nothing => case build name of
       Nothing => ({ cache := save Nothing } plan, Nothing)
-      Just (body, seed) =>
+      Just (body, seed, form) =>
         let w = Just (WorkerAt plan.next name seed)
-        in (Workers (S plan.next) (save w) (body :: plan.generated), w)
+        in (Workers (S plan.next) (save w) ((body, req.spec.result, form) :: plan.generated), w)
   where
-    build : String -> Maybe (FnGraph, Maybe ConstVal)
+    build : String -> Maybe (FnGraph, Maybe ConstVal, FoldForm)
     build name = do
       guard (isNothing (SM.lookup name sources.defs))
       case accumulate req.producer req.spec plan.next name of
-        Just g => pure (g, Just req.spec.base)
+        Just g => pure (g, Just req.spec.base, ScalarWorker)
         Nothing => do
-          g <- summarizeProducer req.producer req.spec plan.next name
-          pure (g, Nothing)
+          (g, form) <- summarizeProducer req.producer req.spec plan.next name
+          pure (g, Nothing, form)
 
 apply : Sources -> (Plan, List (UOpId, UOpNode), List UOpId) -> Request ->
         (Plan, List (UOpId, UOpNode), List UOpId)
@@ -189,7 +189,7 @@ rewriteCaller sources (plan, done) g =
   in (p, out :: done)
 
 export
-synthesizeFolds : TypeEnv -> Demands -> Maybe UIRModule
+synthesizeFolds : TypeEnv -> Demands -> Maybe (UIRModule, List (String, Ty, FoldForm))
 synthesizeFolds tenv demands = do
   let m = demandProgram demands
       folds = SM.fromList (mapMaybe observer m.fns)
@@ -197,7 +197,9 @@ synthesizeFolds tenv demands = do
   let sources = SourceGraph (SM.fromList (map (\f => (f.fnName, f)) m.fns)) folds demands
       (plan, bodies) = foldl (rewriteCaller sources) (Workers (length m.fns) SM.empty [], []) m.fns
   guard (not (null plan.generated))
-  pure ({ fns := reverseOnto (reverse plan.generated) bodies } m)
+  let generated = reverse plan.generated
+  pure ({ fns := reverseOnto (map fst generated) bodies } m,
+        map (\(g, ty, form) => (g.fnName, ty, form)) generated)
   where
     observer : FnGraph -> Maybe (String, FoldSpec)
     observer g = do
