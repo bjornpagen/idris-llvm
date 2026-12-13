@@ -63,7 +63,6 @@ deps_ready() {
 # Native JSON consumers link this archive separately from the runtime.
 simdjson_prefix=$toolchain/simdjson
 simdjson_archive=$simdjson_prefix/lib/libsimdjson.a
-simdjson_header=$simdjson_prefix/include/simdjson.h
 
 simdjson_flags() {
   printf '%s\n' -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_LIBDIR=lib \
@@ -80,11 +79,20 @@ recipe_simdjson() {
   simdjson_flags
 }
 
+# The CMake target publishes the ABI options used to compile the archive.
+simdjson_installation() (
+  cd "$simdjson_prefix" || exit 1
+  pkg=lib/cmake/simdjson
+  files=$(sha256 lib/libsimdjson.a include/simdjson.h \
+    "$pkg/simdjson-config.cmake" "$pkg/simdjson-config-version.cmake" \
+    "$pkg/simdjsonTargets.cmake" "$pkg/simdjsonTargets-release.cmake") || exit 1
+  printf '%s\n' "$files" | digest
+)
+
 simdjson_ready() {
-  [ "$(stamp_field "$simdjson_prefix" revision)" = "$simdjson_revision" ] &&
-    [ -s "$simdjson_archive" ] && [ -s "$simdjson_header" ] &&
-    [ "$(stamp_field "$simdjson_prefix" archive)" = "$(digest < "$simdjson_archive")" ] &&
-    [ "$(stamp_field "$simdjson_prefix" header)" = "$(digest < "$simdjson_header")" ]
+  [ "$(stamp_field "$simdjson_prefix" revision)" = "$simdjson_revision" ] || return 1
+  installed=$(simdjson_installation 2>/dev/null) || return 1
+  [ "$(stamp_field "$simdjson_prefix" installed)" = "$installed" ]
 }
 
 # The pinned Chez Scheme: Idris 2 runs on it, and so does bench/'s baseline.

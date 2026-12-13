@@ -1040,14 +1040,16 @@ stage1_from() {
   patch_inputs stage1
 }
 
-# What stage 1 is: its projects, backends and default target, with no
-# analyzer or plugins, what it installs, and the options of every LLVM this
-# script builds.
-stage1_options() {
-  printf '%s\n' '-DLLVM_ENABLE_PROJECTS=clang;lld' "-DLLVM_TARGETS_TO_BUILD=$stage1_targets" \
+# ClangIR would bring MLIR into both stages as an implicit dependency.
+compiler_projects() {
+  printf '%s\n' '-DLLVM_ENABLE_PROJECTS=clang;lld' "-DLLVM_TARGETS_TO_BUILD=$1" \
     "-DLLVM_DEFAULT_TARGET_TRIPLE=$triple" \
-    -DCLANG_ENABLE_STATIC_ANALYZER=OFF -DCLANG_PLUGIN_SUPPORT=OFF \
-    "-DLLVM_DISTRIBUTION_COMPONENTS=$stage1_components"
+    -DCLANG_ENABLE_CIR=OFF -DCLANG_ENABLE_STATIC_ANALYZER=OFF -DCLANG_PLUGIN_SUPPORT=OFF \
+    "-DLLVM_DISTRIBUTION_COMPONENTS=$2"
+}
+
+stage1_options() {
+  compiler_projects "$stage1_targets" "$stage1_components"
   llvm_header_options
   native_cmake_flags
   llvm_without_host_libraries
@@ -1167,13 +1169,11 @@ stage2_components='clang;llvm-config;clang-scan-deps;clang-resource-headers;lld;
 args_stage2() {
   printf '%s\n' -G Ninja -DCMAKE_BUILD_TYPE=Release
   stage1_tools
+  compiler_projects "$llvm_targets" "$stage2_components"
   printf '%s\n' "-DCMAKE_INSTALL_PREFIX=$llvm_prefix" \
-    '-DLLVM_ENABLE_PROJECTS=clang;lld' "-DLLVM_TARGETS_TO_BUILD=$llvm_targets" \
-    "-DLLVM_HOST_TRIPLE=$triple" "-DLLVM_DEFAULT_TARGET_TRIPLE=$triple" \
+    "-DLLVM_HOST_TRIPLE=$triple" \
     -DLLVM_ENABLE_LIBCXX=ON -DLLVM_INSTALL_UTILS=ON \
-    -DLLVM_ENABLE_LTO=OFF -DLLVM_ENABLE_PLUGINS=OFF \
-    -DCLANG_ENABLE_STATIC_ANALYZER=OFF \
-    -DCLANG_PLUGIN_SUPPORT=OFF "-DLLVM_DISTRIBUTION_COMPONENTS=$stage2_components"
+    -DLLVM_ENABLE_LTO=OFF -DLLVM_ENABLE_PLUGINS=OFF
   llvm_header_options
   printf '%s\n' -DCMAKE_C_FLAGS=-fstack-clash-protection -DCMAKE_CXX_FLAGS=-fstack-clash-protection
   native_cmake_flags
@@ -1630,9 +1630,9 @@ CPP
     "-I$simdjson_prefix/include" "$build/read.cc" "$simdjson_archive" -o "$build/read"
   check_executable "$llvm_prefix" "$build/read"
   run "read toolchain.lock.json" "$build/read" "$lock" "$simdjson_revision"
+  installed=$(simdjson_installation) || die "incomplete simdjson install"
   write_stamp "$(stamp_of simdjson)" step simdjson revision "$simdjson_revision" tag "$simdjson_tag" \
-    inputs "$step_inputs" archive "$(digest < "$simdjson_archive")" header "$(digest < "$simdjson_header")" \
-    built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    inputs "$step_inputs" installed "$installed" built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   finish
 }
 
