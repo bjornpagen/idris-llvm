@@ -8,6 +8,26 @@ import System
 %default total
 
 export
+dependency : JSON -> IO String
+dependency (JObject [(name,_)]) = pure name
+dependency _ = die "invalid package dependency"
+
+export
+location : String -> String
+location "prelude" = ".toolchain/idris2/src/libs/prelude"
+location "base" = ".toolchain/idris2/src/libs/base"
+location "idris-llvm-checker" = "compiler/checker"
+location "idris-llvm-pipeline" = "compiler/uop"
+location "idris-llvm-emit" = "compiler/uop"
+location "idris-llvm-device" = "compiler/uop"
+location "idris-llvm-front" = "compiler/front"
+location lib = "libs/" ++ lib
+
+export
+manifest : String -> String
+manifest name = location name ++ "/" ++ name ++ ".ipkg"
+
+export
 stockCommand : IO (List String)
 stockCommand = do
   Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "missing IDRIS_LLVM_ROOT"

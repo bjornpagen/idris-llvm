@@ -8,6 +8,7 @@ import Core.Context
 import Core.Core
 import Core.FC
 import Core.Name
+import Core.Name.Ident
 import Core.Name.Scoped
 import Core.TT
 import Core.TT.Binder
@@ -382,6 +383,32 @@ lowerRust cb fc name decl args lenv expTy b = do
             in emitExtCall rustImportId leaf.callKey leaf.result actual next
       in lowerWithIOList cb fc lenv (zip args tys) world expTy emit b
 
+-- Only the two declared process services can cross this boundary. A
+-- same-named Idris function remains an ordinary definition.
+export
+lowerForeign : LowerCallbacks -> FC -> Name -> List String -> ClosedTerm -> List (Term vars) ->
+               LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+lowerForeign cb fc name conventions decl args lenv expTy b = do
+  let Just sym = service name | _ => forbidden
+  let abi = builtinExtSym sym
+  let tys = map fst abi.params
+  if elem ("idris-llvm:" ++ abi.name) conventions && !(rustSignature tys abi.ret decl)
+    then lowerExternalHook cb fc (HookDirectRt sym) name args lenv expTy b
+    else forbidden
+  where
+    service : Name -> Maybe BuiltinSym
+    service n = do
+      ([p,c], leaf) <- splitLeaf n | _ => Nothing
+      True <- pure (c.text == "Concurrent" && p.text == "Process") | _ => Nothing
+      case leaf.text of
+        "prim__grant" => Just SymIoGrant
+        "prim__jobs" => Just SymIoJobs
+        _ => Nothing
+
+    forbidden : Core (Either FrontErr (UOpId, FnBuilder))
+    forbidden = failE (refuse RefForeign fc ("foreign function " ++ show name ++ " is forbidden")
+                          "replace %foreign calls with pure Idris or supported runtime primitives")
+
 public export
 lowerFuncApp : LowerCallbacks -> FC -> FC -> Name -> List (Term vars) -> LocalEnv vars -> Ty ->
                FnBuilder -> LowerM (UOpId, FnBuilder)
@@ -404,8 +431,7 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
         | Nothing => failE (refuse RefUnsupported fc ("undefined symbol " ++ show fullN) "ensure symbol is defined and imported")
       case gdef.definition of
         Builtin pfn    => lowerPrimApp cb fc fullN pfn args lenv expTy b0
-        ForeignDef _ _ => failE (refuse RefForeign fc ("foreign function " ++ show fullN ++ " is forbidden")
-                                   "replace %foreign calls with pure Idris or supported runtime primitives")
+        ForeignDef _ cs => lowerForeign cb fc fullN cs gdef.type args lenv expTy b0
         ExternDef _    => lowerRust cb fc fullN gdef.type args lenv expTy b0
         PMDef _ pmArgs _ =>
           let ar = length pmArgs in

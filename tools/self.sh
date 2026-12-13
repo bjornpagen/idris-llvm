@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# tools/self.sh [1|2|3] with the hosted compiler and packages installed.
+# tools/self.sh [1|2|3] with the hosted compiler installed.
 # Only a complete fixed point becomes visible to clients. Interrupted runs
 # keep their own diagnostics and canonical requests.
 set -efu
@@ -21,11 +21,10 @@ ln -s "$toolchain" "$run/.toolchain"
 runtime=${IDRIS_LLVM_RUNTIME_DIR:-$dev_prefix/runtime}
 export IDRIS_LLVM_ROOT="$run" IDRIS_LLVM_RUNTIME_DIR="$run/build/dev/runtime"
 mkdir -p "$IDRIS_LLVM_RUNTIME_DIR/wasm64-unknown-unknown"
-export IDRIS2_PREFIX="$run/prefix" PATH="$chez_prefix/bin:$llvm_bin:$PATH"
-unset IDRIS2_PACKAGE_PATH
+export PATH="$chez_prefix/bin:$llvm_bin:$PATH"
+unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH DESTDIR
 
 snapshot() {
-  cp -RL "$checkout_prefix" "$run/prefix"
   cp "$root/toolchain.lock.json" "$run/client/"
   cp -R "$root/tools/idris" "$run/src/dev"
   mkdir "$run/src/dev/Core"
@@ -73,19 +72,39 @@ compile() {
   name=$1
   main=$2
   shift 2
-  phase "$name" "$prev/idris-llvm" --stats --source-dir "$PWD" --prefix "$run/prefix" \
+  phase "$name" "$prev/idris-llvm" --stats --source-dir "$PWD" --prefix "$IDRIS2_PREFIX" \
     "$@" --save-request="$out/$name.uirm" "$PWD/$main" -o "$out/$name"
 }
+
+# Strip only the TTC version directory. Compare the exact declared paths
+# before comparing whole trees, so two incomplete builds cannot agree.
+interfaces() (
+  cd "$2"
+  find . -type f -name '*.ttc' -size +0c | cut -d/ -f3- | LC_ALL=C "$sort_tool" > "$out/$1.interfaces"
+  diff -u "$run/$1.interfaces" "$out/$1.interfaces"
+)
 
 stage() {
   prev=$run/stage$(($1 - 1))
   out=$run/stage$1
-  mkdir "$out"
+  # No stage inherits even a prelude TTC from the preceding compiler.
+  export IDRIS2_PREFIX="$out/prefix"
+  mkdir -p "$IDRIS2_PREFIX"
+  cp -R "$run/packages" "$out/packages"
   # ThinLTO may reuse work within a link, never across different stages.
   export TMPDIR=$out
+  cd "$out/packages"
+  while read -r pkg; do
+    phase "$pkg" "$prev/idris-llvm" --prefix "$IDRIS2_PREFIX" \
+      --install-pkg "$pkg/$pkg.ipkg" </dev/null
+    metadata=$(find "$IDRIS2_PREFIX" -name "$pkg.ipkg" -type f)
+    [ -s "$metadata" ] || { echo "missing installed manifest for $pkg" >&2; exit 1; }
+    interfaces "$pkg" "${metadata%/*}"
+  done < "$run/packages.plan"
   cd "$run/src/$compiler"
   # The manifest supplies only -p and package names.
   compile "$compiler" "$compiler_main" $compiler_packages
+  interfaces idris-llvm-front "$out/$compiler.idris-build/ttc"
 }
 
 compare() {
@@ -93,9 +112,9 @@ compare() {
   b=$run/stage3/$compiler
   cmp "$a" "$b"
   cmp "$a.uirm" "$b.uirm"
-  [ -s "$a.uirm" ] && [ -n "$(find "$a.idris-build" -name '*.ttc' -print -quit)" ] ||
-    { echo "empty UIRM or TTC tree for $compiler" >&2; exit 1; }
+  [ -s "$a.uirm" ] || { echo "empty UIRM for $compiler" >&2; exit 1; }
   diff -rq "$a.idris-build" "$b.idris-build"
+  diff -rq "$run/stage2/prefix" "$run/stage3/prefix"
 }
 
 client() (
@@ -117,6 +136,7 @@ client() (
 
 # Publish the compiler, package tree and runtime together.
 publish() {
+  ln -s stage3/prefix "$run/prefix"
   ln -s "${run##*/}/stage3" "$run/native"
   "$mv_tool" -Tf "$run/native" "$root/build/self/native"
 }
@@ -139,4 +159,4 @@ compiler_identity "$runtime" > "$run/finished"
 cmp "$run/identity" "$run/finished" ||
   { echo "compiler inputs changed during self-hosting" >&2; exit 1; }
 publish
-echo "stage 2 = stage 3 for the compiler, request and TTCs, native clients succeeded"
+echo "stage 2 = stage 3 for the compiler, request, packages and TTCs, native clients succeeded"

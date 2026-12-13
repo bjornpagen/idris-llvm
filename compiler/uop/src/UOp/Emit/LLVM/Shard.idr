@@ -12,6 +12,7 @@ import Data.List
 import Data.Maybe
 import Data.Nat
 import Data.String
+import public Concurrent.Process
 import Linear.ST
 import UOp.Arena
 import UOp.Op
@@ -101,15 +102,6 @@ fnWeight fg = foldl charge (1 + 4 * length fg.regions) fg.nodes
       InstMemoDelay _ _ => w + 1 + 2 + 6 * 4
       InstMemoForce _ _ => w + 1 + 4 * 4
       _ => S w
-
-||| The supervisor yields to its children when it lends the entire grant.
-||| At least the calling processor is present, even under a fractional quota.
-public export
-data CpuGrant = PrimaryPlus Nat
-
-public export
-processors : CpuGrant -> Nat
-processors (PrimaryPlus n) = S n
 
 ||| Keep tiny modules together. The number of available processors limits
 ||| automatic fanout. An explicit unit plan can outnumber processors.

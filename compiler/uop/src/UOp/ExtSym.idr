@@ -179,6 +179,7 @@ data BuiltinSym
   | SymStrConcat
   | SymStrPutS | SymStrPutC | SymStrPutI | SymStrPutU | SymStrPutD | SymStrPutB
   | SymIoPipeOpen | SymIoPipeClose
+  | SymIoGrant | SymIoJobs
 
 ||| Canonical wire ID for each builtin.
 public export
@@ -301,6 +302,8 @@ symId SymStrPutD                 = 114
 symId SymStrPutB                 = 115
 symId SymIoPipeOpen              = 116
 symId SymIoPipeClose             = 117
+symId SymIoGrant                 = 118
+symId SymIoJobs                  = 119
 
 ||| Decode a canonical wire ID.
 public export
@@ -423,6 +426,8 @@ symFromId 114 = Just SymStrPutD
 symFromId 115 = Just SymStrPutB
 symFromId 116 = Just SymIoPipeOpen
 symFromId 117 = Just SymIoPipeClose
+symFromId 118 = Just SymIoGrant
+symFromId 119 = Just SymIoJobs
 symFromId _   = Nothing
 
 public export
@@ -550,6 +555,8 @@ symIdRoundtrip SymStrPutD                 = Refl
 symIdRoundtrip SymStrPutB                 = Refl
 symIdRoundtrip SymIoPipeOpen              = Refl
 symIdRoundtrip SymIoPipeClose             = Refl
+symIdRoundtrip SymIoGrant                 = Refl
+symIdRoundtrip SymIoJobs                  = Refl
 
 -- Compact ABI descriptor builders for canonical runtime symbols
 
@@ -687,6 +694,8 @@ builtinExtSym s@SymIoFileOpen              = ioW s "idris_rt_io_file_open" [br T
 builtinExtSym s@SymIoFileClose             = closeIO s "idris_rt_io_file_close" TUnit
 builtinExtSym s@SymIoPipeOpen              = ioW s "idris_rt_io_pipe_open" [br TStr, br TStr] THandle
 builtinExtSym s@SymIoPipeClose             = closeIO s "idris_rt_io_pipe_close" ti64
+builtinExtSym s@SymIoGrant                 = ioW s "idris_rt_io_grant" [] ti64
+builtinExtSym s@SymIoJobs                  = mkSym s "idris_rt_io_jobs" [br TStr] TStr (joinEff effIO effWait) MemWrite True defaultExtFlags
 builtinExtSym s@SymIoFileError             = ioW s "idris_rt_io_file_error" [br THandle] ti64
 builtinExtSym s@SymIoFileErrno             = ioR s "idris_rt_io_file_errno" [] ti64
 builtinExtSym s@SymIoFileReadLine          = ioW s "idris_rt_io_file_read_line" [br THandle] THandle
@@ -789,6 +798,7 @@ allBuiltinSyms =
   , SymStrConcat
   , SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB
   , SymIoPipeOpen, SymIoPipeClose
+  , SymIoGrant, SymIoJobs
   ]
 
 public export

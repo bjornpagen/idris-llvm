@@ -104,23 +104,25 @@ Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels
   - `UOp.Proof.Algebra` — Branchless comparison, min/max, and UTF-8 byte-length
     equivalence plus Miné DBM triangle inequality and bounds soundness.
 - **Two compiler hosts.** Stock Idris 2 on Chez builds the seed.
-  The native frontend and backend then compile their own sources.
+  One native executable then rebuilds the checker, frontend, pipeline and emitter.
 
 ## Verified Results & Benchmarks
 
 ### Correctness
 
-`./dev test` runs `./dev uop-check` and uses the Chez-hosted compiler pair
+`./dev test` runs `./dev uop-check` and uses the Chez-hosted compiler
 to check refusal diagnostics and run native programs linked with
 `libidris_rt_checked.a`. Expected refusals count as passes when the compiler
 exits with code 3 and the diagnostic matches. Failures and timeouts fail
 the suite. Entries reported as unsupported are counted separately and do
 not fail the command.
 
-`./dev self` starts from the hosted pair. Each stage builds both compilers
-with the preceding pair and one snapshot of the installed dependencies.
-Stages 2 and 3 must produce byte-identical executables, serialized modules
-and local TTC trees for both compilers.
+`./dev self` freezes the source files declared by each package manifest.
+Each stage starts with an empty package directory. The previous compiler
+builds the prelude, base and the remaining packages in dependency order
+before compiling the next executable. Stages 2 and 3 must agree byte for
+byte on the executable, serialized module, local TTCs, installed package
+metadata and every installed TTC.
 
 ### CPU & Compiler Performance
 
@@ -172,14 +174,14 @@ Rust and linking. The project build and test commands use Idris. Until the first
 ```sh
 git submodule update --init
 ./dev bootstrap
-./dev self        # Build, verify and publish the native compiler pair
+./dev self        # Build, verify and publish the native compiler
 ```
 
-After stages 2 and 3 agree, the stage 3 pair compiles a client using
+After stages 2 and 3 agree, the stage 3 compiler builds a client using
 `idris-json`. The build runs it and checks the LLVM revision against
 `toolchain.lock.json` before publishing. The same compiler builds the native `dev` tool and runs its archive check. The build then updates `build/self/native` atomically.
 A failed run leaves the previous publication in place. `tools/compile.sh`
-uses the published pair, package prefix and runtime archives and requires
+uses the published compiler, package prefix and runtime archives and requires
 a matching lock file. Rerun `./dev self` to publish compiler, package or
 runtime changes.
 
@@ -204,10 +206,9 @@ tools/compile.sh -p idris-linear -p idris-array Main.idr app
 ./build/exec/app
 ```
 
-For development, `./dev front` builds the hosted frontend and installs
+For development, `./dev compiler` builds the hosted compiler and installs
 the local library packages in `build/idris2`. `./dev build` also builds
-the hosted backend and the native and Wasm64 runtime archives.
-`./dev self-deps` installs the checker and pipeline packages for self-hosting.
+the native and Wasm64 runtime archives.
 
 Run `./dev test` for the UOp proofs, native archive checks, Wasm64 tests
 and checked native suite. `./dev uop-check` and `./dev wasm-test` also run
@@ -259,18 +260,15 @@ decimal : String -> Double
 decimal text = cast text
 ```
 
-After `./dev self`, select the published compiler and its library prefix
-once for both commands.
+After `./dev self`, use the published compiler and its library prefix.
 
 ```sh
 sh -eu <<'SH'
 root=$(pwd -P)
 . tools/toolchain.sh
 use_native_compiler
-"$idris_llvm_front" --prefix "$checkout_prefix" --target wasm64-unknown-unknown \
-  --source-dir "$PWD" --total --library Casting.idr -o build/Casting.uir
-"$idris_llvm" --target wasm64-unknown-unknown \
-  build/Casting.uir -o build/Casting.idr.wasm
+"$idris_llvm" --prefix "$checkout_prefix" --target wasm64-unknown-unknown \
+  --source-dir "$PWD" --total --library Casting.idr -o build/Casting.idr.wasm
 SH
 ```
 

@@ -60,17 +60,6 @@ field key path = do
   JString value <- property key path | _ => die ("expected text for " ++ key ++ " in " ++ path)
   pure value
 
-dependency : JSON -> IO String
-dependency (JObject [(name,_)]) = pure name
-dependency _ = die "invalid package dependency"
-
-manifest : String -> String
-manifest "idris-llvm-checker" = "compiler/checker/idris-llvm-checker.ipkg"
-manifest "idris-llvm-pipeline" = "compiler/uop/idris-llvm-pipeline.ipkg"
-manifest "idris-llvm-emit" = "compiler/uop/idris-llvm-emit.ipkg"
-manifest "idris-llvm-device" = "compiler/uop/idris-llvm-device.ipkg"
-manifest lib = "libs/" ++ lib ++ "/" ++ lib ++ ".ipkg"
-
 setting : String -> String -> IO String
 setting key def = pure (fromMaybe def !(getEnv key))
 
@@ -95,14 +84,9 @@ exec cfg argv = do
   code <- System.runProcessingOutput putStr (escapeCmd ([cfg.timeout, "3600"] ++ argv))
   unless (code == 0) $ die ("command failed (" ++ show code ++ ") " ++ escapeCmd argv)
 
-library : Environment -> String -> IO String
-library cfg "prelude" = pure (stock cfg ++ "/src/libs/prelude/prelude.ipkg")
-library cfg "base" = pure (stock cfg ++ "/src/libs/base/base.ipkg")
-library cfg lib = pure (manifest lib)
-
 directory : Environment -> Host -> String -> IO String
 directory cfg which lib = do
-  version <- field "version" !(library cfg lib)
+  version <- field "version" (manifest lib)
   pure (store cfg which ++ "/" ++ cfg.api ++ "/" ++ lib ++ "-" ++ version)
 
 verify : String -> String -> IO ()
@@ -151,7 +135,9 @@ execute cfg Configure = exec cfg ["sh","tools/verify-pins.sh","llvm","sysroot"]
 execute cfg Runtime = Native.runtime cfg.root (cfg.root ++ "/build/" ++ cfg.preset ++ "/runtime") cfg.timeout (exec cfg)
 execute cfg MetalRunner = Native.metal cfg.root (cfg.root ++ "/build/" ++ cfg.preset ++ "/runtime") cfg.timeout (exec cfg)
 execute cfg (Install host name) = install cfg host name
-execute cfg Compiler = exec cfg (seed cfg ++ ["--build","compiler/front/idris-llvm-front.ipkg"])
+execute cfg Compiler = do
+  exec cfg (seed cfg ++ ["--build","compiler/front/idris-llvm-front.ipkg"])
+  exec cfg ["sh","tools/chez-support.sh",compiler ++ "_app"]
 execute cfg Proofs = do
   exec cfg (seed cfg ++ ["--build","compiler/uop/idris-llvm-uop.ipkg"])
   exec cfg ["compiler/uop/build/exec/uop-check"]
@@ -175,23 +161,21 @@ plan cfg target =
   let core = map (Install Seed) cfg.core
       deps = ["idris-llvm-checker","idris-llvm-pipeline","idris-llvm-emit"]
       local = map (Install Native) (["prelude","base"] ++ cfg.core ++ ["idris-hash","idris-json"])
-      host = core ++ map (Install Seed) deps ++ [Install Seed "idris-json", Compiler] ++ local
-      build = [Configure, Runtime] ++ host
-      self = map (Install Native) deps in
+      hosted = core ++ map (Install Seed) deps ++ [Install Seed "idris-json", Compiler]
+      build = [Configure, Runtime] ++ hosted ++ local in
   case target of
     "configure" => Just [Configure]
     "runtime" => Just [Configure, Runtime]
     "metal-run" => Just [Configure, MetalRunner]
     "devices" => Just (core ++ map (Install Seed) ["idris-llvm-pipeline","idris-llvm-emit","idris-llvm-device","idris-array-device"])
-    "compiler" => Just host
+    "compiler" => Just build
     "uop-check" => Just (core ++ [Proofs])
     "check-archive" => Just [ArchiveContracts]
     "verify-prefix" => Just [VerifyPrefix]
     "build" => Just build
     "test" => Just (build ++ [Proofs,ArchiveContracts,WasmClient])
     "wasm-test" => Just (build ++ [WasmClient])
-    "self-deps" => Just (host ++ self)
-    "self" => Just (build ++ self ++ [SelfHost])
+    "self" => Just ([Configure, Runtime] ++ hosted ++ [SelfHost])
     _ => Nothing
 
 export

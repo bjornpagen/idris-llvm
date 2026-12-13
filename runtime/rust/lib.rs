@@ -10,8 +10,9 @@
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("The runtime requires a 64-bit address space");
 
-#[cfg(target_arch = "wasm64")]
 extern crate alloc;
+#[cfg(not(target_arch = "wasm64"))]
+mod jobs;
 #[cfg(target_arch = "wasm64")]
 mod wasm;
 

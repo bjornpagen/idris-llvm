@@ -5,6 +5,30 @@
 use super::heap::{self, Local, current};
 use crate::end;
 use core::ptr;
+use core::alloc::{GlobalAlloc, Layout};
+
+#[global_allocator]
+static ALLOCATOR: Managed = Managed;
+
+struct Managed;
+
+// Core alloc collections belong to the creating shard. Only word-aligned
+// values cross the compiler boundary. Over-aligned layouts may be refused.
+unsafe impl GlobalAlloc for Managed {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.align() > align_of::<usize>() {
+            ptr::null_mut()
+        } else {
+            unsafe { allocate(layout.size()) }
+        }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, _: Layout) {
+        unsafe { release(ptr) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, _: Layout, size: usize) -> *mut u8 {
+        unsafe { reallocate(ptr, size) }
+    }
+}
 
 #[inline]
 pub(crate) fn class_size(size: usize) -> usize {

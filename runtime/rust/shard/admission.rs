@@ -13,39 +13,9 @@ pub struct Request {
     pub placement: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct Admission {
-    pub requested: u32,
-    pub available: u32,
-    pub physical: u32,
-    pub admitted: u32,
-    pub bound: u32,
-    pub refusal: u32,
-    pub placement: u32,
-    pub error: i32,
-    pub quota_us: u64,
-    pub period_us: u64,
-}
-
-impl Admission {
-    pub fn reason(&self) -> &'static str {
-        match self.refusal {
-            0 => "admitted",
-            1 => "unknown worker placement",
-            2 => "requested width exceeds the permitted physical core count",
-            3 => "requested width exceeds the CPU quota",
-            4 => "insufficient simultaneous participants",
-            5 => "physical placement unavailable",
-            6 => "cannot allocate shard resources",
-            7 => "invalid worker stack size",
-            8 => "worker affinity refused",
-            9 => "worker creation failed",
-            10 => "worker initialization failed",
-            _ => "missing program entry",
-        }
-    }
-}
+#[path = "report.rs"]
+mod report;
+pub use report::Admission;
 
 pub(super) struct Plan {
     pub(super) count: u32,
@@ -148,6 +118,14 @@ pub fn budget(request: Request) -> Result<u32, Admission> {
 #[unsafe(no_mangle)]
 pub extern "C" fn idris_rt_shard_default_count() -> u32 {
     budget(Request::default()).unwrap_or(1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn idris_rt_tool_budget(workers: u32) -> Admission {
+    match Plan::discover(Request { workers, ..Request::default() }) {
+        Ok(plan) => Admission { admitted: plan.count, ..plan.report },
+        Err(report) => report,
+    }
 }
 
 #[unsafe(no_mangle)]

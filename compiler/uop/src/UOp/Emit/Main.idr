@@ -140,8 +140,7 @@ discoverRuntimeDir root = do
     complete : String -> IO Bool
     complete dir = do
       True <- exists (dir ++ "/libidris_rt.a") | False => pure False
-      True <- exists (dir ++ "/idris_rt.thin.o") | False => pure False
-      exists (dir ++ "/idris-llvm-jobs")
+      exists (dir ++ "/idris_rt.thin.o")
 
     probe : IO String
     probe = do
@@ -160,14 +159,14 @@ discoverToolchain needsGrant = do
   rtDir <- discoverRuntimeDir root
   let gmp = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
   hasGmp <- exists gmp
-  grant <- if needsGrant then discoverGrant rtDir >>= either failExit pure else pure (PrimaryPlus 0)
+  grant <- if needsGrant then discoverGrant >>= either failExit pure else pure (PrimaryPlus 0)
   pure (MkToolchainPaths (root ++ "/.toolchain/llvm/bin") rtDir (if hasGmp then Just gmp else Nothing) grant)
 
 -- Output sent to stdout must not borrow a filename beside the input. Two
 -- compilers can read the same module, including from a read-only directory.
 stdoutTemp : IO String
 stdoutTemp = do
-  (path, 0) <- System.run "mktemp"
+  Right path <- runCommand "temporary output" Nothing ["mktemp"]
     | _ => failExit "cannot create temporary output"
   pure (trim path)
 

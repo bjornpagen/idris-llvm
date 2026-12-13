@@ -371,7 +371,7 @@ runOptAndMemorySuite = do
   -- 1. BuiltinSym ADT bijection & zero-string resolution
   let allOk = all (\s => symFromId (symId s) == Just s) allBuiltinSyms
   o1 <- assertEq "BuiltinSym wire ID bijection and complete ABI table"
-          (True, the (List Nat) [0 .. 117], 118)
+          (True, the (List Nat) [0 .. 119], 120)
           (allOk, map (.symId) coreExtSyms, length allBuiltinSyms)
   o2 <- assertEq "resolveBuiltinSym resolves strictly by ID with empty name (zero strings)"
           (Just SymBigAdd, Just SymNatFromBig, Just SymShardFork)

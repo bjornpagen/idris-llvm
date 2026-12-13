@@ -100,6 +100,8 @@ int64_t idris_rt_io_file_open(const idris_rt_str *path, const idris_rt_str *mode
 void idris_rt_io_file_close(int64_t file);
 int64_t idris_rt_io_pipe_open(const idris_rt_str *command, const idris_rt_str *mode);
 int64_t idris_rt_io_pipe_close(int64_t file);
+int64_t idris_rt_io_grant(void);
+const idris_rt_str *idris_rt_io_jobs(const idris_rt_str *request);
 // idr.io.file_error
 int64_t idris_rt_io_file_error(int64_t handle);
 // idr.io.file_errno

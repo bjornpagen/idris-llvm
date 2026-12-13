@@ -149,14 +149,14 @@ llvm_stage2_current() {
 }
 
 # Build outputs consumed by the self-host and the developer commands.
-dev_prefix=$root/build/dev
+dev_prefix=$root/build/${PRESET:-dev}
 # The sysroot programs link against: GMP, beside the system's C library.
 sysroot=$toolchain/sysroot
 cmake=$toolchain/cmake/bin/cmake
 # The hosted compiler seeds the build. Applications use the last
 # complete self-host, including its own prefix and Rust archives.
 idris_llvm=$root/compiler/front/build/exec/idris-llvm
-runtime_inputs="libidris_rt.a libidris_rt_checked.a idris_rt.thin.o idris-llvm-jobs reactor-stack wasm64-unknown-unknown/libidris_rt.a"
+runtime_inputs="libidris_rt.a libidris_rt_checked.a idris_rt.thin.o reactor-stack wasm64-unknown-unknown/libidris_rt.a"
 
 compiler_plan() {
   { read -r compiler compiler_main compiler_packages && ! read -r extra; } < "$1/plan" &&
@@ -168,7 +168,7 @@ native_ready() {
   release=${native%/*}
   [ -s "$release/identity" ] && cmp -s "$release/identity" "$release/finished" &&
     cmp -s "$root/toolchain.lock.json" "$release/client/toolchain.lock.json" &&
-    [ -d "$release/prefix" ] && [ -x "$release/build/dev/runtime/idris-llvm-jobs" ] || return 1
+    [ -d "$release/prefix" ] || return 1
   compiler_plan "$release" && [ -x "$native/$compiler" ] && [ -s "$native/$compiler" ] &&
     [ "$(head -c 2 "$native/$compiler")" != '#!' ] || return 1
   for input in $runtime_inputs; do
@@ -199,7 +199,7 @@ compiler_identity() (
   {
     printf '%s\0' toolchain.lock.json dev tools/self.sh tools/toolchain.sh \
       tools/idris/MetalProbe.m "$idris_llvm" || exit 1
-    find "${idris_llvm}_app" "$checkout_prefix" \
+    find "${idris_llvm}_app" "$idris_export/libs/prelude" "$idris_export/libs/base" \
       \( -type f -o -type l \) -print0 || exit 1
     find compiler libs tools/idris -name 'build*' -prune -o \( -name '*.idr' -o -name '*.ipkg' \) -print0 || exit 1
     for input in $runtime_inputs; do printf '%s\0' "$1/$input" || exit 1; done

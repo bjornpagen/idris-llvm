@@ -12,7 +12,6 @@ import Data.String
 import Linear.ST
 import System
 import System.Directory
-import System.Escape
 import System.File
 import UOp.Arena
 import UOp.Bits
@@ -1314,26 +1313,8 @@ ensureDirExists dir = do
         Nothing => pure ()
       ignore (createDir dir)
 
-covering
-runStepCommand : String -> String -> IO (Either String String)
-runStepCommand label cmd = do
-  (out, rc) <- System.run (cmd ++ " 2>&1")
-  if rc == 0
-    then pure (Right out)
-    else pure (Left (label ++ " failed (exit " ++ show rc ++ "): " ++ trim out))
-
-covering
 runStep : String -> List String -> IO (Either String String)
-runStep label args = runStepCommand label (escapeCmd args)
-
-export covering
-discoverGrant : String -> IO (Either String CpuGrant)
-discoverGrant runtime = do
-  Right report <- runStep "host CPU admission" [runtime ++ "/idris-llvm-jobs", "--grant"]
-    | Left err => pure (Left err)
-  pure $ case parseDecNat (trim report) of
-    Just (S n) => Right (PrimaryPlus n)
-    _ => Left "invalid or zero host CPU grant"
+runStep label = runCommand label Nothing
 
 export covering
 verifyRustPackage : String -> IO (Either String String)
@@ -1357,23 +1338,6 @@ mkCguWork baseTmp sh =
        (pfx ++ ".warn.log")
        (pfx ++ ".ro.log")
 
--- Preserve argument boundaries all the way to the process launcher. Each
--- compiler step produces at most one extra stream for stack accounting.
-data Capture = Diagnostics | Warnings String | StackSizes String
-
-record Invocation where
-  constructor Invoke
-  args    : List String
-  capture : Capture
-
-record ParallelJob where
-  constructor MkParallelJob
-  jobLabel : String
-  errLog   : String
-  hashPath : String
-  first    : Invocation
-  rest     : List Invocation
-
 fingerprint : DriverOptions -> Bool
 fingerprint opts = opts.enableLto && maybe False (/= "") opts.ltoCacheDir
 
@@ -1382,11 +1346,11 @@ buildCguJob opts w =
   let tc = opts.toolchain
       tp = opts.target
       job = MkParallelJob ("cgu " ++ show w.shardIdx) (w.rawLl ++ ".log")
-                (if fingerprint opts then w.activeOut else "")
-      sizes = if tp.isDarwin then [] else [Invoke (readStackSizesArgs tc w.activeOut) (StackSizes w.roLog)]
+                (if fingerprint opts then Just w.activeOut else Nothing)
+      sizes = if tp.isDarwin then [] else [Invoke (readStackSizesArgs tc w.activeOut) (SaveStdout w.roLog)]
   in if opts.enableLto
-        then job (Invoke (optThinBcArgs tc tp w.rawLl w.activeOut) Diagnostics) []
-        else job (Invoke (emitObjArgs tc tp opts.optimize w.rawLl w.activeOut) (Warnings w.warnLog)) sizes
+        then job (Invoke (optThinBcArgs tc tp w.rawLl w.activeOut) Together) []
+        else job (Invoke (emitObjArgs tc tp opts.optimize w.rawLl w.activeOut) (SaveStderr w.warnLog)) sizes
 
 writeAllShards : List (CguWork, String) -> IO (Either String ())
 writeAllShards [] = pure (Right ())
@@ -1395,18 +1359,10 @@ writeAllShards ((w, ir) :: rest) = do
     | Left err => pure (Left ("cannot write temporary IR " ++ w.rawLl ++ ": " ++ show err))
   writeAllShards rest
 
--- Lengths count Unicode scalar values on both sides. A filename can contain
--- whitespace, quotes or a newline without changing the argument vector.
-jobRequest : DriverOptions -> List ParallelJob -> String
-jobRequest opts jobs = "IJ2\n" ++ show (processors opts.toolchain.grant) ++ ":" ++ environment ++ batch encodeJob jobs
+runParallelJobs : DriverOptions -> List ParallelJob -> IO (Either String (List String))
+runParallelJobs opts = runJobs opts.toolchain.grant Nothing environment
   where
-    field : String -> String
-    field s = show (length s) ++ ":" ++ s
-
-    batch : (a -> String) -> List a -> String
-    batch encode xs = show (length xs) ++ ":" ++ concatMap encode xs
-
-    environment : String
+    environment : Fingerprints
     environment =
       if fingerprint opts then
         let tp = opts.target
@@ -1420,28 +1376,8 @@ jobRequest opts jobs = "IJ2\n" ++ show (processors opts.toolchain.grant) ++ ":" 
             seed = if isNil opts.imports then base else
                      mixWord128 (mixWord128 base (cast opts.reactor.depth)) (cast opts.reactor.largest)
             inputs = map (.archive) opts.imports ++ maybe [] pure (runtimeImport opts)
-        in field (hash128Hex seed) ++ batch field inputs
-      else field ""
-
-    encodeStep : Invocation -> String
-    encodeStep (Invoke args dest) =
-      let (out, err) = case dest of
-                         Diagnostics => ("", "")
-                         Warnings path => ("", path)
-                         StackSizes path => (path, "")
-      in field "" ++ field out ++ field err ++ batch field args
-
-    encodeJob : ParallelJob -> String
-    encodeJob j = field j.jobLabel ++ field j.errLog ++ field j.hashPath ++ batch encodeStep (j.first :: j.rest)
-
-covering
-runParallelJobs : DriverOptions -> String -> List ParallelJob -> IO (Either String (List String))
-runParallelJobs opts base jobs = do
-  let path = base ++ ".jobs"
-  Right () <- writeFile path (jobRequest opts jobs)
-    | Left err => pure (Left ("cannot write compiler jobs " ++ path ++ ": " ++ show err))
-  Right output <- runStep "LLVM jobs" [opts.toolchain.runtimeDir ++ "/idris-llvm-jobs", path] | Left err => pure (Left err)
-  pure (Right (lines (trim output)))
+        in FromSeed (hash128Hex seed) inputs
+      else NoFingerprints
 
 -- A warning stream can legitimately be empty. ELF readobj prints a
 -- StackSizes section even when it contains no entries.
@@ -1460,12 +1396,12 @@ collectCguStackFrames jobs = go smEmpty (concatMap (\j => j.first :: j.rest) job
     go : StrMap Nat -> List Invocation -> IO (Either String (StrMap Nat))
     go acc [] = pure (Right acc)
     go acc (step :: steps) = case step.capture of
-      Diagnostics => go acc steps
-      Warnings path => do
+      Together => go acc steps
+      SaveStderr path => do
         Right txt <- readFile path
           | Left err => pure (Left ("cannot read " ++ path ++ ": " ++ show err))
         go (mergeFrameSizes acc (parseWarnStackSizes txt)) steps
-      StackSizes path => do
+      SaveStdout path => do
         Right txt <- readFile path
           | Left err => pure (Left ("cannot read " ++ path ++ ": " ++ show err))
         Right frames <- pure (objectFrames path txt)
@@ -1580,7 +1516,7 @@ runSingleArtifactPipeline mod llvmIrText opts outPath baseTmp = do
       let emitText = opts.emit == EmitLlvm
           dest = if emitText then outPath else postBc
           args = optO3Args tc tp opts.optimize emitText "-" dest
-      Right _ <- runStepCommand "opt" (escapeCmd args ++ " < " ++ escapeArg rawLl)
+      Right _ <- runCommand "opt" (Just rawLl) args
         | Left err => pure (Left err)
       if emitText
         then pure (Right (MkDriverResult outPath (MkStackReport 0 0 (moduleHasFrameStackCycle mod))))
@@ -1685,10 +1621,10 @@ compileShards mod shards opts baseTmp = do
               initBuiltIr  = emitProgramBuiltIR tp progName staticReport.maxStackBytes staticReport.maxFrameBytes
           Right () <- writeFile builtLl initBuiltIr
             | Left err => pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
-          let builtJob = MkParallelJob "built.o" builtErr ""
-                           (Invoke (optThinBcArgs tc tp builtLl builtObj) Diagnostics) []
+          let builtJob = MkParallelJob "built.o" builtErr Nothing
+                           (Invoke (optThinBcArgs tc tp builtLl builtObj) Together) []
               jobs     = map (buildCguJob opts') works ++ [builtJob]
-          Right keys <- runParallelJobs opts' baseTmp jobs
+          Right keys <- runParallelJobs opts' jobs
             | Left err => pure (Left err)
           -- Optional bounded incremental ThinLTO cache + stack-report sidecar.
           Right cache <- prepareLinkCache opts' works keys | Left err => pure (Left err)
@@ -1742,7 +1678,7 @@ compileShards mod shards opts baseTmp = do
           pure (MkDriverResult outPath finalReport <$ relinkRes)
         else do
           let jobs = map (buildCguJob opts') works
-          Right [] <- runParallelJobs opts' baseTmp jobs
+          Right [] <- runParallelJobs opts' jobs
             | Left err => pure (Left err)
             | Right _ => pure (Left "unexpected fingerprints for object jobs")
           Right frames <- collectCguStackFrames jobs
@@ -1799,7 +1735,7 @@ public export
 covering
 runLlvmPipeline : UIRModule -> List EmittedShard -> DriverOptions -> IO (Either String DriverResult)
 runLlvmPipeline mod shards opts = do
-  (path, 0) <- System.run "mktemp -d"
+  Right path <- runStep "compiler working directory" ["mktemp", "-d"]
     | _ => pure (Left "cannot create compiler working directory")
   let dir = trim path
   let tmp = dir ++ "/module"

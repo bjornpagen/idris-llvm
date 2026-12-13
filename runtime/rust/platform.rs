@@ -9,6 +9,7 @@ use core::mem;
 use core::ptr;
 
 mod cgroups;
+pub(crate) mod children;
 mod files;
 pub(crate) mod local;
 mod process;

@@ -25,8 +25,6 @@ use libc::{pthread_attr_t, pthread_cond_t, pthread_key_t, pthread_mutex_t, pthre
 
 #[path = "../../Platform/Posix/Monotonic.rs"]
 mod monotonic;
-#[path = "../platform/children.rs"]
-pub mod children;
 mod admission;
 mod batch;
 mod hosted;

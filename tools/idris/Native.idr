@@ -51,8 +51,7 @@ rustFlags LinuxX64 = ["-Ctarget-feature=+cmpxchg16b"]
 rustFlags _ = ["-Ctarget-feature=-outline-atomics"]
 
 rustEnv : Platform -> List String
-rustEnv (Apple version) = ["MACOSX_DEPLOYMENT_TARGET=" ++ version,
-                           "IDRIS_LLVM_JOB_LINK=-Clink-arg=-Wl,-dead_strip_dylibs"]
+rustEnv (Apple version) = ["MACOSX_DEPLOYMENT_TARGET=" ++ version]
 rustEnv _ = []
 
 darwin : Platform -> Bool
@@ -143,7 +142,7 @@ objects c info = do
   c.command (["env"] ++ rustEnv p ++
     ["IDRIS_RT_PAGE_SIZE=" ++ c.machine.page,"IDRIS_RT_OUTSIDE_STACK_BYTES=" ++ info.outside,
      "IDRIS_RT_PROGRAM_CPU_FEATURES=" ++ info.features,
-     "sh","tools/runtime-rust.sh",dir,c.bin ++ "/llvm-ar",c.bin ++ "/clang",
+     "sh","tools/runtime-rust.sh",dir,c.bin ++ "/llvm-ar",
      "-Ctarget-cpu=" ++ info.name] ++ rustFlags p)
   c.command [c.bin ++ "/opt","-passes=verify","--thinlto-bc",dir ++ "/idris_rt.bc","-o",thin]
   for_ ["idris_rt","idris_rt_entry","idris_rt_checked","idris_rt_checked_entry",

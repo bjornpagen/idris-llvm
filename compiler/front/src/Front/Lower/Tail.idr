@@ -318,6 +318,8 @@ mutual
             Builtin Crash => case m of ExecTail => lowerCrashTail cb callFc lenv args b0; ExecVal => fallback
             ExternDef _ => map (finishExec m) <$> lowerRust cb callFc fullN gdef.type
                               (args ++ [PrimVal callFc WorldVal]) lenv innerTy b0
+            ForeignDef _ cs => map (finishExec m) <$> lowerForeign cb callFc fullN cs gdef.type
+                                  (args ++ [PrimVal callFc WorldVal]) lenv innerTy b0
             PMDef _ pmArgs _ =>
               let ar = length pmArgs in
               if length args == ar then do

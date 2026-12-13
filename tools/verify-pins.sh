@@ -26,7 +26,7 @@
 # also stale when their stamp records other patches than the step that
 # built them builds with now: those of upstream/*/<project>.patch that
 # write what it reads (tools/patches.sh).
-#   built       the compiler, runtime and job runner from `./dev build`
+#   built       the compiler and runtime from `./dev build`
 #   prefix      the package manifests installed by ./dev compiler
 #   test-tools  the pinned LLVM has FileCheck, not and count
 #
@@ -112,6 +112,24 @@ source_revision() {
   [ -z "$modified" ] || fail "third_party/Idris2 has tracked modifications"
 }
 
+# A stock Chez image has the same filename. Check what the dynamic loader
+# can resolve, including the pinned bootstrap and the runtime entry points.
+check_support() (
+  app=${idris_llvm}_app/libidris2_support
+  case "$(stamp_field "$llvm_prefix" triple)" in
+    *-apple-macosx*) image=$app.dylib; prefix=_; set -- ;;
+    *-linux-gnu) image=$app.so; prefix=; set -- --dynamic ;;
+    *) fail "unsupported Chez host" ;;
+  esac
+  symbols=$("$llvm_bin/llvm-nm" "$@" --extern-only --defined-only -j "$image") ||
+    fail "cannot read $image; run: ./dev compiler"
+  for entry in idris2_changeDir idris_rt_chez_jobs idris_rt_io_grant idris_rt_release \
+               idris_rt_reactor_start idris_rt_shard_admit; do
+    printf '%s\n' "$symbols" | grep -Fxq "$prefix$entry" ||
+      fail "$image does not export $entry; run: ./dev compiler"
+  done
+)
+
 check() {
   case $1 in
     source) source_revision ;;
@@ -192,10 +210,11 @@ check() {
     built)
       [ -x "$idris_llvm" ] && [ -s "$idris_llvm" ] && [ -s "${idris_llvm}_app/idris-llvm.so" ] ||
         fail "$idris_llvm or its compiler image is missing; run: ./dev build"
+      check_support || exit 1
+      runtime=${IDRIS_LLVM_RUNTIME_DIR:-$dev_prefix/runtime}
       for item in $runtime_inputs; do
-        [ -s "$dev_prefix/runtime/$item" ] || fail "$item is missing or empty; run: ./dev runtime"
+        [ -s "$runtime/$item" ] || fail "$runtime/$item is missing or empty; run: ./dev runtime"
       done
-      [ -x "$dev_prefix/runtime/idris-llvm-jobs" ] || fail "idris-llvm-jobs is missing or not executable; run: ./dev runtime"
       ;;
     prefix)
       "$root/dev" verify-prefix || exit 1

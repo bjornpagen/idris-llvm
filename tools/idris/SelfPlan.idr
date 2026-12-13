@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module SelfPlan
 
+import Data.List
 import Data.String
 import Language.JSON
 import Manifest
@@ -13,38 +14,83 @@ import System.File
 invoke : List String -> IO ()
 invoke args = do
   (_, 0) <- System.Escaped.run args
-    | (_, code) => die ("command failed (" ++ show code ++ ") " ++ escapeCmd args)
+    | (out, code) => die ("command failed (" ++ show code ++ ") " ++ escapeCmd args ++ "\n" ++ out)
   pure ()
 
-source : String -> String
-source name = pack (map (\c => if c == '.' then '/' else c) (unpack name)) ++ ".idr"
+stem : String -> String
+stem name = pack (map (\c => if c == '.' then '/' else c) (unpack name))
 
--- A local source hides an installed TTC. Freeze exactly the declared
--- modules and pass direct dependencies in their manifest order.
+record Sources where
+  constructor Declared
+  name, dir : String
+  files, imports : List String
+
+readSources : String -> JSON -> IO Sources
+readSources name info = do
+  let path = manifest name
+  Just (JString actual) <- pure (lookup "name" info) | _ => die ("missing name in " ++ path)
+  unless (actual == name) (die ("wrong package in " ++ path))
+  Just (JArray mods) <- pure (lookup "modules" info) | _ => die ("missing modules in " ++ path)
+  Just (JArray deps) <- pure (lookup "depends" info) | _ => die ("missing dependencies in " ++ path)
+  let dir = case lookup "sourcedir" info of
+        Just (JString src) => src
+        _ => "."
+  files <- for mods $ \m => case m of
+    JString mod => pure (stem mod)
+    _ => die ("invalid module in " ++ path)
+  when (null files) (die ("empty package " ++ path))
+  pure (Declared name dir files !(traverse dependency deps))
+
+-- Resolve each manifest once. The active path distinguishes a cycle from
+-- another edge to a previously frozen dependency.
+collect : List String -> List Sources -> String -> IO (List Sources)
+collect path done name = do
+  when (elem name path) (die ("package cycle " ++ show (reverse (name :: path))))
+  if any ((== name) . (.name)) done then pure done else do
+    pkg <- readSources name !(packageInfo (manifest name))
+    prior <- foldlM (collect (name :: path)) done pkg.imports
+    pure (pkg :: prior)
+
+-- The pipeline and emitter share a source directory. Snapshot only the
+-- declared files, so a local source cannot shadow an installed dependency.
+copySources : String -> String -> Sources -> IO ()
+copySources dir dest pkg = do
+  let archive = dir ++ "/sources.tar"
+      src = location pkg.name ++ "/" ++ pkg.dir
+  invoke ["mkdir", "-p", dest]
+  invoke (["tar","-chf",archive,"-C",src] ++ map (++ ".idr") pkg.files)
+  invoke ["tar","-xf",archive,"-C",dest]
+  invoke ["rm",archive]
+  Right () <- writeFile (dir ++ "/" ++ pkg.name ++ ".interfaces")
+                         (unlines (sort (map (++ ".ttc") pkg.files)))
+    | Left err => die (show err)
+  pure ()
+
+writePlan : String -> List String -> IO ()
+writePlan path rows = do
+  Right () <- writeFile path (unlines rows) | Left err => die (show err)
+  pure ()
+
 export
 freeze : String -> IO ()
 freeze dir = do
-  let pkg = "compiler/front"
-      path = pkg ++ "/idris-llvm-front.ipkg"
+  let name = "idris-llvm-front"
+      path = manifest name
   info <- packageInfo path
+  front <- readSources name info
   Just (JString exe) <- pure (lookup "executable" info) | _ => die ("missing executable in " ++ path)
   Just (JString main) <- pure (lookup "main" info) | _ => die ("missing main in " ++ path)
-  Just (JString src) <- pure (lookup "sourcedir" info) | _ => die ("missing sourcedir in " ++ path)
-  Just (JArray mods) <- pure (lookup "modules" info) | _ => die ("missing modules in " ++ path)
-  Just (JArray deps) <- pure (lookup "depends" info) | _ => die ("missing dependencies in " ++ path)
-  files <- for mods $ \m => case m of
-    JString name => pure (source name)
-    _ => die ("invalid module in " ++ path)
-  unless (elem (source main) files) $ die ("undeclared main in " ++ path)
-  flags <- for deps $ \d => case d of
-    JObject [(name,_)] => pure (if name == "base" then [] else ["-p",name])
-    _ => die ("invalid dependency in " ++ path)
-  let dest = dir ++ "/src/" ++ exe
-      archive = dir ++ "/sources.tar"
-  invoke ["mkdir",dest]
-  invoke (["tar","-chf",archive,"-C",pkg ++ "/" ++ src] ++ files)
-  invoke ["tar","-xf",archive,"-C",dest]
-  invoke ["rm",archive]
-  let plan = unwords (exe :: source main :: concat flags)
-  Right () <- writeFile (dir ++ "/plan") (plan ++ "\n") | Left err => die (show err)
-  pure ()
+  unless (elem (stem main) front.files) $ die ("undeclared main in " ++ path)
+  copySources dir (dir ++ "/src/" ++ exe) front
+  let flags = concatMap (\dep => if dep == "base" then [] else ["-p",dep]) front.imports
+  writePlan (dir ++ "/plan") [unwords (exe :: (stem main ++ ".idr") :: flags)]
+  -- The implicit standard libraries and the published client libraries
+  -- are roots even when the compiler itself does not import them.
+  let roots = ["prelude","base"] ++ front.imports ++ ["idris-hash","idris-json"]
+  packages <- foldlM (collect []) [] roots
+  rows <- for (reverse packages) $ \pkg => do
+    let dest = dir ++ "/packages/" ++ pkg.name
+    copySources dir (dest ++ "/" ++ pkg.dir) pkg
+    invoke ["cp", manifest pkg.name, dest]
+    pure pkg.name
+  writePlan (dir ++ "/packages.plan") rows

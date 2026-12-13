@@ -3,12 +3,9 @@
 //! ThinLTO fingerprints. Each bitcode file starts at the same environment
 //! seed. Only the final four-word reduction depends on job order.
 
-use std::{
-    fmt,
-    fs::File,
-    io::{self, Read, Write},
-};
-
+use crate::platform::{Access, children::File};
+use alloc::{string::String, vec};
+use core::fmt::{self, Write};
 #[derive(Clone, Copy)]
 pub struct Hash([u32; 4]);
 
@@ -41,18 +38,18 @@ impl Hash {
         Self([a ^ (d >> 11), b ^ (c >> 7), c ^ (b >> 5), d ^ (a >> 15)])
     }
 
-    pub fn file(self, path: &str) -> io::Result<Self> {
-        let mut file = File::open(path)?;
-        let mut left = file.metadata()?.len();
+    pub fn file(self, path: &str) -> Result<Self, i32> {
+        let file = File::open(Access::Read, path)?;
+        let mut left = file.len()?;
         // The length word wraps at 32 bits. The read count must not.
         let [mut a, mut b, mut c, mut d] = self.word(left as u32).0;
         let mut buf = vec![0; 64 * 1024];
         while left != 0 {
             // Fill a multiple of 16 even across short reads. Only EOF can
             // switch from the four-lane mix to the byte tail.
-            let n = left.min(buf.len() as u64) as usize;
-            file.read_exact(&mut buf[..n])?;
-            left -= n as u64;
+            let n = left.min(buf.len());
+            file.fill(&mut buf[..n])?;
+            left -= n;
             let (blocks, tail) = buf[..n].as_chunks::<16>();
             for &block in blocks {
                 let w = u128::from_le_bytes(block);
@@ -76,13 +73,14 @@ impl Hash {
         Ok(Self([a, b, c, d]))
     }
 
-    pub fn report(self, hashes: &[Self]) -> io::Result<()> {
-        let whole = hashes.iter().fold(self, |acc, hash| hash.0.into_iter().fold(acc, Self::word));
-        let mut out = io::stdout().lock();
-        writeln!(out, "{self}\n{whole}")?;
+    pub fn report(self, hashes: &[Self]) -> String {
+        let whole = hashes
+            .iter()
+            .fold(self, |acc, hash| hash.0.into_iter().fold(acc, Self::word));
+        let mut out = alloc::format!("{self}\n{whole}\n");
         for hash in hashes {
-            writeln!(out, "{hash}")?;
+            let _ = writeln!(out, "{hash}");
         }
-        Ok(())
+        out
     }
 }

@@ -10,6 +10,7 @@ depends = base
 
 modules = Concurrent.Partition,
           Concurrent.Parallel,
+          Concurrent.Process,
           Concurrent.Gate,
           Concurrent.Shard,
           Concurrent.Sharded,

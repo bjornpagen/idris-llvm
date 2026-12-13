@@ -43,7 +43,7 @@ unsafe extern "C" fn idris_rt_domain_affinity(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) unsafe fn with_child_cpus<T>(launch: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
+pub(crate) unsafe fn with_child_cpus<T>(launch: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
     let Some(placement) = (unsafe { (*crate::memory::current()).placement }) else {
         return launch();
     };
