@@ -263,6 +263,13 @@ Eq Instruction where
   InstReduce a r == InstReduce b s = r == s && a.operation == b.operation && a.stateTy == b.stateTy
   a == b = instructionOp a == instructionOp b && instructionArg a == instructionArg b
 
+-- Keep the key and the result of the edge action at their concrete
+-- types while constructing the arm list, including for erased folds.
+traverseArms : Applicative f => (RegionId -> f RegionId) -> List (Integer, RegionId) ->
+               f (List (Integer, RegionId))
+traverseArms _ [] = pure []
+traverseArms f ((k, r) :: rs) = (\x, xs => (k, x) :: xs) <$> f r <*> traverseArms f rs
+
 -- A jump refers to an existing declaration. A subtree move owns the
 -- declaration edges only, while reachability and renaming follow both.
 public export
@@ -272,7 +279,7 @@ traverseRegionEdges f _ (InstJoin r) = InstJoin <$> f r
 traverseRegionEdges f _ (InstLoop r) = InstLoop <$> f r
 traverseRegionEdges _ target (InstJump r) = InstJump <$> target r
 traverseRegionEdges f _ (InstSwitch arms d) =
-  InstSwitch <$> traverse (\(k, r) => MkPair k <$> f r) arms <*> f d
+  InstSwitch <$> traverseArms f arms <*> f d
 traverseRegionEdges f _ (InstWait r c) = InstWait <$> f r <*> f c
 traverseRegionEdges f _ (InstLambda cid r) = InstLambda cid <$> f r
 traverseRegionEdges f _ (InstMemoDelay caf r) = InstMemoDelay caf <$> f r
