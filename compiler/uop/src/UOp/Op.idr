@@ -1973,8 +1973,8 @@ data Phase
   = PhPreDefunc
   | PhPostDefunc
   | PhPostArrays
-  | PhPostTRMC
   | PhPostMemory
+  | PhPostTRMC
   | PhPostFrames
 
 public export
@@ -1982,8 +1982,8 @@ phaseOrd : Phase -> Nat
 phaseOrd PhPreDefunc  = 0
 phaseOrd PhPostDefunc = 1
 phaseOrd PhPostArrays = 2
-phaseOrd PhPostTRMC   = 3
-phaseOrd PhPostMemory = 4
+phaseOrd PhPostMemory = 3
+phaseOrd PhPostTRMC   = 4
 phaseOrd PhPostFrames = 5
 
 public export
@@ -1997,6 +1997,7 @@ opMinPhase OpDrop     = PhPostMemory
 opMinPhase OpIsUnique = PhPostMemory
 opMinPhase OpReset    = PhPostMemory
 opMinPhase OpReuse    = PhPostMemory
+opMinPhase OpHole     = PhPostTRMC
 opMinPhase OpFrameOp  = PhPostFrames
 opMinPhase _          = PhPreDefunc
 

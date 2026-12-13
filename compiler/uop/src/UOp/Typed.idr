@@ -18,6 +18,7 @@ module UOp.Typed
 import Data.Bits
 import Data.List
 import Data.List.Elem
+import Data.Nat
 import Data.Vect
 import UOp.Bits
 import UOp.Effects
@@ -139,28 +140,24 @@ lookupAllVars : Env ctx v -> AllVars ctx ts -> List v
 lookupAllVars _   NilV         = []
 lookupAllVars env (ConsV x xs) = lookupVar env x :: lookupAllVars env xs
 
-||| Field initializers for `SCon`: each field is either a typed value or an
-||| explicit TRMC hole slot (making floating `CHole` values unrepresentable).
+||| Only destination slots need a bit in the TRMC mask. Fully initialized
+||| fields can extend past it without imposing a constructor arity limit.
 public export
-data FieldInits : List Ty -> List Ty -> Type where
-  FINil  : FieldInits ctx []
-  FIVal  : Var ctx t -> FieldInits ctx ts -> FieldInits ctx (t :: ts)
-  FIHole : (t : Ty) -> FieldInits ctx ts -> FieldInits ctx (t :: ts)
+data FieldInits : (0 ph : Phase) -> (0 i : Nat) -> List Ty -> List Ty -> Type where
+  FINil  : FieldInits ph i ctx []
+  FIVal  : Var ctx t -> FieldInits ph (S i) ctx ts -> FieldInits ph i ctx (t :: ts)
+  FIHole : {auto 0 ok : allowedInPhase ph OpHole = True} ->
+           {auto 0 fits : LT i 64} ->
+           (t : Ty) -> FieldInits ph (S i) ctx ts -> FieldInits ph i ctx (t :: ts)
 
 public export
-holeMaskOf : Nat -> FieldInits ctx ts -> Bits64
-holeMaskOf _   FINil         = 0
-holeMaskOf idx (FIVal _ fs)  = holeMaskOf (S idx) fs
-holeMaskOf idx (FIHole _ fs) =
-  let bit : Bits64 = cast (pow2Nat idx)
-  in bit .|. holeMaskOf (S idx) fs
-  where
-    pow2Nat : Nat -> Integer
-    pow2Nat Z     = 1
-    pow2Nat (S k) = 2 * pow2Nat k
+holeMaskOf : FieldInits ph i ctx ts -> Bits64
+holeMaskOf FINil         = 0
+holeMaskOf (FIVal _ fs)  = shiftL (holeMaskOf fs) 1
+holeMaskOf (FIHole _ fs) = shiftL (holeMaskOf fs) 1 .|. 1
 
 public export
-lookupFieldInits : Env ctx v -> FieldInits ctx ts -> List v
+lookupFieldInits : Env ctx v -> FieldInits ph i ctx ts -> List v
 lookupFieldInits _   FINil         = []
 lookupFieldInits env (FIVal x fs)  = lookupVar env x :: lookupFieldInits env fs
 lookupFieldInits env (FIHole _ fs) = lookupFieldInits env fs
@@ -340,26 +337,29 @@ data Region : (0 tenv : TypeEnv) ->
 
   SCon : (sumId : Nat) -> (ctorId : Nat) -> (fieldTys : List Ty) ->
          {auto 0 ok : lookupCtorFields tenv sumId ctorId = Just fieldTys} ->
-         FieldInits ctx fieldTys ->
+         FieldInits ph 0 ctx fieldTys ->
          Region tenv sigs cenv ph joins loops (TSum sumId :: ctx) (shiftGuards gctx) retT ->
          Region tenv sigs cenv ph joins loops ctx gctx retT
 
   -- Linear TRMC destination hole ops (replacing CHole, FieldHoleAddr, and dummy indices)
-  SHoleRoot : (holeTy : Ty) ->
+  SHoleRoot : {auto 0 ok : allowedInPhase ph OpHole = True} -> (holeTy : Ty) ->
               Region tenv sigs cenv ph joins loops (THolePtr holeTy :: ctx) (shiftGuards gctx) retT ->
               Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SHoleField : (sid : Nat) -> (cid : Nat) -> (fidx : Nat) -> (holeTy : Ty) ->
+  SHoleField : {auto 0 phaseOK : allowedInPhase ph OpHole = True} ->
+               (sid : Nat) -> (cid : Nat) -> (fidx : Nat) -> (holeTy : Ty) ->
                {auto 0 ok : lookupFieldTy tenv sid cid fidx = Just holeTy} ->
                Var ctx (TSum sid) ->
                Region tenv sigs cenv ph joins loops (THolePtr holeTy :: ctx) (shiftGuards gctx) retT ->
                Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SHoleFill : Var ctx (THolePtr a) -> Var ctx a ->
+  SHoleFill : {auto 0 ok : allowedInPhase ph OpHole = True} ->
+              Var ctx (THolePtr a) -> Var ctx a ->
               Region tenv sigs cenv ph joins loops ctx gctx retT ->
               Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SHoleTake : (a : Ty) -> Var ctx (THolePtr a) ->
+  SHoleTake : {auto 0 ok : allowedInPhase ph OpHole = True} ->
+              (a : Ty) -> Var ctx (THolePtr a) ->
               Region tenv sigs cenv ph joins loops (a :: ctx) (shiftGuards gctx) retT ->
               Region tenv sigs cenv ph joins loops ctx gctx retT
 

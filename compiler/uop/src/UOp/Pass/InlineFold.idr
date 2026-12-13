@@ -45,6 +45,11 @@ checkEtaFieldsST nm sid cid fvs = do
   ok <- readSTRef okRef
   ifST ok (readSTRef baseRef) (pure Nothing)
 
+export
+knownTag : UOpNode -> Nat -> UOpNode
+knownTag nd cid = (mkPureNode nd.nodeId 0 (TInt W32 Unsigned) nd.home []
+                    (InstConst (CBits W32 Unsigned (cast cid)))).node
+
 public export
 foldLocalConFieldsST : STTable s (List (List Ty)) -> FnGraph -> ST s (FnGraph, Bool)
 foldLocalConFieldsST sumTbl fg0 =
@@ -115,9 +120,7 @@ foldLocalConFieldsST sumTbl fg0 =
                   (OpTag, [src0]) => do
                     kc <- findKnownConST rLim nm rm nd.home src0
                     whenJustST kc (\(_, cid, _) => do
-                      let cNd = (mkPureNode nd.nodeId 0 (TInt W32 Unsigned) nd.home []
-                                   (InstConst (CBits W32 Unsigned (cast cid)))).node
-                      insertST tConsts nd.nodeId cNd
+                      insertST tConsts nd.nodeId (knownTag nd cid)
                       setBitST erased nd.nodeId; writeSTRef hasErRef True
                       writeSTRef progRef True)
                   _ => pure ())

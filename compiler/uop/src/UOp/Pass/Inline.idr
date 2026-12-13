@@ -11,7 +11,6 @@ import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.DefuncGraph
 import UOp.Pass.Demand
 import public UOp.Pass.InlineUtil
 import public UOp.Pass.InlineGraph
@@ -78,6 +77,26 @@ record KnownArm where
   operand : UOpId
   sumId : Nat
   ctorId : Nat
+
+-- A second visit can consume only the observations just proved on this
+-- snapshot. An empty list of proved calls never means "scan all calls".
+data Sites = LocalCalls | Inherited (List KnownArm) (SM.SortedMap UOpId Nat)
+
+-- Splicing can reveal further observations of the same value. Record the
+-- value's tag once and discharge all reads before cleanup renumbers ids.
+applyTags : Sites -> FnGraph -> (FnGraph, Bool)
+applyTags LocalCalls g = (g, False)
+applyTags (Inherited _ facts) g =
+  let tags = SM.fromList (mapMaybe readTag g.nodes)
+      live = \u => isNothing (SM.lookup u tags)
+      replace = \n => maybe n (knownTag n) (SM.lookup n.nodeId tags)
+  in if null tags then (g, False) else
+       ({ nodes $= map replace, regions $= map (\r => { stmts $= filter live } r) } g, True)
+  where
+    readTag : UOpNode -> Maybe (UOpId, Nat)
+    readTag n = case (n.instr, n.src) of
+      (InstTag, [v]) => map (\c => (n.nodeId, c)) (SM.lookup v facts)
+      _ => Nothing
 
 record BodyIndex (0 s : Type) where
   constructor IndexedBody
@@ -151,10 +170,9 @@ visit env owner sweep arm u = do
     | Nothing => pure ()
   let label : Action
       label = (ci, case choice of Body _ => Nothing; Arm c _ _ => Just c)
-  -- All original sites may share a decision. On newly exposed edges only
-  -- the first instance can expand, even if peeling duplicated the edge.
-  known <- ifST (null sweep.prior) (pure sweep.prior) (readSTRef sweep.history)
-  unlessST (isJust (SM.lookup label known)) (do
+  -- Every sibling in the snapshot sees the same history. Only a descendant
+  -- exposed by this expansion can re-enter the action on a later sweep.
+  unlessST (isJust (SM.lookup label sweep.prior)) (do
     Just out <- splice sweep.scope caller cal n choice | Nothing => pure ()
     let retire = case choice of Body unique => unique; Arm _ _ _ => False
     retireOrDecST env ci retire (drop (length caller.nodes) out.nodes)
@@ -168,24 +186,24 @@ visit env owner sweep arm u = do
 
 -- Process every site in the snapshot, even when an earlier splice moves
 -- it to a join. Only a new action can expose another set of sites.
-sweepCaller : TypeEnv -> STInlineEnv s -> Nat -> STRef s (SM.SortedMap Action ()) -> List KnownArm -> ST s Bool
-sweepCaller tenv env i history atoms = do
+sweepCaller : TypeEnv -> STInlineEnv s -> Nat -> STRef s (SM.SortedMap Action ()) -> Sites -> ST s Bool
+sweepCaller tenv env i history sites = do
   Just f <- lookupST env.fnsTbl i | Nothing => pure False
-  True <- pure (any isCallNode f.nodes) | False => pure False
+  True <- pure (case sites of LocalCalls => any isCallNode f.nodes; _ => True) | False => pure False
   ns <- loadNodeTblST f.nodes
   rs <- loadRgnTblST f.regions
   prior <- readSTRef history
   current <- newSTRef f
   changed <- newSTRef False
   let sweep = Scanning (IndexedBody ns rs) current prior history changed
-  case atoms of
-    [] => forEachST f.regions (\r => do
+  case sites of
+    LocalCalls => forEachST f.regions (\r => do
       forEachST r.stmts (visit env i sweep Nothing)
       visit env i sweep Nothing r.term)
-    _ => forEachST atoms (\a => visit env i sweep (Just a) a.site)
+    Inherited atoms _ => forEachST atoms (\a => visit env i sweep (Just a) a.site)
   progress <- readSTRef changed
-  ifST (not progress) (pure False) (do
-    body <- readSTRef current
+  (body, tagged) <- map (applyTags sites) (readSTRef current)
+  ifST (progress || tagged) (do
     subCallCountsST env body.nodes
     (clean, m, j) <- cleanupAfterInlineST tenv env.sumTbl body
     addCallCountsST env clean.nodes
@@ -193,7 +211,7 @@ sweepCaller tenv env i history atoms = do
     info <- classifyFnST clean
     insertST env.infoTbl i info
     modifySTRef env.statsRef (\a => { memosInlined $= (+ m), joinsSimplified $= (+ j) } a)
-    pure True)
+    pure True) (pure False)
 
 -- Memoize only data constructors and their projections. Unknown operands
 -- leave the corresponding fields opaque. A function's SSA graph bounds any
@@ -204,10 +222,10 @@ resolve ns vs (S depth) u = do
   Nothing <- lookupST vs u | Just v => pure v
   Just n <- lookupST ns u | Nothing => pure Unknown
   let child = resolve ns vs depth
-  v <- case (n.instr, n.src) of
-    (InstConst (CAtom s c), []) => pure (Atom s c)
-    (InstCon s c 0, xs) => map (Packed s c) (mapListST child xs)
-    (InstField s c k, [p]) => do
+  v <- case (matchConOrAtom n, n.instr, n.src) of
+    (Just (s, c), InstConst _, []) => pure (Atom s c)
+    (Just (s, c), _, xs) => map (Packed s c) (mapListST child xs)
+    (_, InstField s c k, [p]) => do
       Packed a b xs <- child p | _ => pure Unknown
       pure (if s == a && c == b then fromMaybe Unknown (nthList k xs) else Unknown)
     _ => pure Unknown
@@ -221,9 +239,9 @@ resolve ns vs (S depth) u = do
 inherit : FnGraph -> List Value -> STTable s Value -> ST s ()
 inherit g args vs = do
   Just root <- pure (fastRootRegion g) | Nothing => pure ()
-  let loops = mapMaybe selfArgs g.nodes
-  forEachST (indexFrom 0 (zip root.params args)) (\(k, u, v) =>
-    whenST (all (\xs => nthList k xs == Just u) loops) (insertST vs u v))
+  forEachST (zip root.params args) (\(u, v) => insertST vs u v)
+  forEachST (mapMaybe selfArgs g.nodes) (\xs =>
+    forEachST (zip root.params xs) (\(u, x) => unlessST (u == x) (deleteST vs u)))
   where
     selfArgs : UOpNode -> Maybe (List UOpId)
     selfArgs n = case n.arg of
@@ -233,37 +251,57 @@ inherit g args vs = do
 -- Walk callers first over a frozen graph. A missing input (including a
 -- backedge in a mutual component) conveys no information. Compute all
 -- evidence before the first splice can change a call or renumber a node.
-supplies : STInlineEnv s -> List (List Nat) -> ST s (List (Nat, List KnownArm))
+supplies : STInlineEnv s -> List (List Nat) -> ST s (List (Nat, Sites))
 supplies env components = do
   fs <- toListST env.fnsTbl
   let d = observeCalls (MkUIRModule env.entryName env.sums (map snd fs))
   inputs <- newSTTable env.fnCount
-  work <- newSTRef (the (List (Nat, List KnownArm)) [])
+  work <- newSTRef (the (List (Nat, Sites)) [])
   forEachST (reverse components) (\group => forEachST group (\i => do
     Just g <- lookupST env.fnsTbl i | Nothing => pure ()
     incoming <- lookupST inputs i
-    whenST (isJust incoming || any literal g.nodes) (do
+    whenST (isJust incoming || any (isJust . matchConOrAtom) g.nodes) (do
       ns <- loadNodeTblST g.nodes
       vs <- newSTTable (maxNodeCapI g.nodes)
       whenJustST incoming (\args => inherit g args vs)
       atoms <- newSTRef (the (List KnownArm) [])
+      tags <- newSTRef (the (SM.SortedMap UOpId Nat) SM.empty)
       let value = resolve ns vs (S (length g.nodes))
-      forEachST g.nodes (\n => do
+          observe : UOpId -> ST s ()
+          observe u = do
+            v <- value u
+            case v of
+              Unknown => pure ()
+              Atom _ c => modifySTRef tags (SM.insert u c)
+              Packed _ c _ => modifySTRef tags (SM.insert u c)
+      forEachST g.regions (\r => forEachST (r.stmts ++ [r.term]) (\id => do
+        Just n <- lookupST ns id | Nothing => pure ()
+        whenST (n.op == OpTag) (forEachST n.src observe)
         ArgCall _ name <- pure n.arg | _ => pure ()
         True <- pure (name /= g.fnName) | False => pure ()
         Just j <- pure (smLookup name env.fnByName) | Nothing => pure ()
         whenST (externalCalls d name == 1 && privateBoundary d name) (do
-          args <- mapListST value n.src
-          whenST (any known args) (insertST inputs j args))
+          pinned <- testBitST env.retained j
+          unlessST pinned (do
+            args <- mapListST value n.src
+            whenST (any known args) (insertST inputs j args)))
         Just info <- lookupST env.infoTbl j | Nothing => pure ()
         Just k <- pure info.switchParamIdx | Nothing => pure ()
         Just u <- pure (nthList k n.src) | Nothing => pure ()
         Just a <- lookupST ns u | Nothing => pure ()
         False <- pure (literal a) | True => pure ()
         Atom sid cid <- value u | _ => pure ()
-        modifySTRef atoms (DispatchAt n.nodeId u sid cid ::))
+        modifySTRef tags (SM.insert u cid)
+        modifySTRef atoms (DispatchAt n.nodeId u sid cid ::)))
       found <- readSTRef atoms
-      unlessST (null found) (modifySTRef work ((i, reverse found) ::)))))
+      -- A selected arm may read another argument that was only forwarded
+      -- at the original site. Carry all invariant formals into that splice.
+      unlessST (null found) (do
+        Just root <- pure (fastRootRegion g) | Nothing => pure ()
+        forEachST root.params observe)
+      folded <- readSTRef tags
+      unlessST (null found && null folded)
+        (modifySTRef work ((i, Inherited (reverse found) folded) ::)))))
   readSTRef work
   where
     literal : UOpNode -> Bool
@@ -283,7 +321,7 @@ runInlinePeelST tenv env components = do
       actions = env.fnCount * S width
   forEachST components (\component => forEachST component (\i => do
     history <- newSTRef (the (SM.SortedMap Action ()) SM.empty)
-    whileFuelST (S actions) (sweepCaller tenv env i history [])))
+    whileFuelST (S actions) (sweepCaller tenv env i history LocalCalls)))
   pending <- supplies env components
   forEachST pending (\(i, atoms) => do
     history <- newSTRef (the (SM.SortedMap Action ()) SM.empty)

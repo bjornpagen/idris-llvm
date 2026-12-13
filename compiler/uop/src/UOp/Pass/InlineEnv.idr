@@ -78,6 +78,7 @@ record STInlineEnv (0 s : Type) where
   fnCount       : Nat
   fnByName      : StrMap Nat
   fixed         : STBitSet s
+  retained      : STBitSet s
   callCountTbl  : STTable s Nat
   infoTbl       : STTable s FnInlineInfo
   statsRef      : STRef s InlineStats
@@ -113,19 +114,25 @@ subCallCountsST env nds = targetsST env nds (decCallCountST env)
 -- transitive caller may carry that obligation, even from an uncalled body.
 -- Tarjan returns callees first, so each component sees the complete answer
 -- for every edge leaving it. Verification roots do not fix an external ABI.
-retainPromisesST : STInlineEnv s -> STIdTable s (List Nat) -> List (List Nat) ->
-                   STWorklist s VisitOnce -> ST s ()
-retainPromisesST env edges groups live = do
-  required <- newSTBitSet env.fnCount
+retainPromisesST : STInlineEnv s -> STIdTable s (List Nat) -> List (List Nat) -> ST s ()
+retainPromisesST env edges groups =
   forEachST groups (\group => do
     needed <- anyListST (\i => do
       Just f <- lookupST env.fnsTbl i | Nothing => pure False
       ifST (hasUniqueSumParam f.params) (pure True) (do
         callees <- readIdTableOr edges i []
-        anyListST (testBitST required) callees)) group
-    whenST needed (do
-      forEachST group (setBitST required)
-      pushAllWorklist live group))
+        anyListST (testBitST env.retained) callees)) group
+    whenST needed (forEachST group (setBitST env.retained)))
+
+-- Both walks start at the same ABI and proof roots. The second one
+-- follows the remaining calls, including edges in a recursive group.
+rootWorklist : STInlineEnv s -> ST s (STWorklist s VisitOnce)
+rootWorklist env = do
+  live <- newVisitWorklist env.fnCount
+  forRangeST 0 env.fnCount (\i => do
+    root <- testBitST env.retained i
+    whenST root (do _ <- pushWorklist live i; pure ()))
+  pure live
 
 public export
 buildInitialEnvST : UIRModule -> STTable s (List (List Ty)) -> InlineStats -> List Nat ->
@@ -136,6 +143,7 @@ buildInitialEnvST mod sumTbl initial roots = do
   infoTbl  <- newSTTable nFns
   ccTbl    <- newSTTable nFns
   fixed    <- newSTBitSet nFns
+  retained <- newSTBitSet nFns
   nmRef    <- newSTRef (the (StrMap Nat) smEmpty)
   idxRef   <- newSTRef (the Nat 0)
   forEachST mod.fns (\fg => do
@@ -146,19 +154,19 @@ buildInitialEnvST mod sumTbl initial roots = do
   fnByName <- readSTRef nmRef
   statsRef <- newSTRef initial
   let env = MkSTInlineEnv mod.entryName mod.sums sumTbl fnsTbl fnCnt fnByName fixed
-                          ccTbl infoTbl statsRef
+                          retained ccTbl infoTbl statsRef
   -- A specialized worker can disconnect its entire original call chain.
   -- Count edges and build the SCC graph from the same traversal, so those
   -- retired callers never keep a live helper artificially multi-use.
-  live <- newVisitWorklist nFns
   edges <- newSTIdTable nFns (the (List Nat) [])
   forEachST roots (setBitST fixed)
-  pushAllWorklist live roots
   forRangeST 0 nFns (\i => do
     Just fg <- lookupST fnsTbl i | Nothing => pure ()
     targetsST env fg.nodes (\j => modifyIdTable edges i (j ::)))
   components <- strongComponentsST edges
-  retainPromisesST env edges components live
+  retainPromisesST env edges components
+  forEachST roots (setBitST retained)
+  live <- rootWorklist env
   drainVisitOnce live (\i => do
     Just fg <- lookupST fnsTbl i | Nothing => pure ()
     inf <- classifyFnST fg
@@ -219,8 +227,13 @@ public export
 compactLiveFunctionsST : STInlineEnv s -> ST s UIRModule
 compactLiveFunctionsST env = do
   let fnCnt = env.fnCount
+  live <- rootWorklist env
+  drainVisitOnce live (\i => do
+    Just fg <- lookupST env.fnsTbl i | Nothing => pure ()
+    targetsST env fg.nodes (\j => do _ <- pushWorklist live j; pure ()))
   liveVec <- newSTVec fnCnt
   forRangeST 0 fnCnt (\i => do
+    True <- isVisited live i | False => pure ()
     mfg <- lookupST env.fnsTbl i
     whenJustST mfg (\fg => do _ <- pushSTVec liveVec fg; pure ()))
   liveFns <- toListSTVec liveVec

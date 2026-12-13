@@ -152,7 +152,7 @@ data Instruction : Type where
   InstDrop : DropKind -> Instruction
   InstIsUnique : Instruction
   InstReset : Instruction
-  InstReuse : Nat -> Nat -> Bits64 -> Instruction
+  InstReuse : Nat -> Nat -> (unchangedMask : Bits64) -> Instruction
   InstHole : HoleKind -> Instruction
   InstFrameOp : FrameKind -> Nat -> Instruction
   InstCall : Nat -> String -> Instruction
@@ -894,7 +894,7 @@ mutual
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SCon sid cid _ finits k) st =
     let us = lookupFieldInits vEnv finits
-        hmask = holeMaskOf 0 finits
+        hmask = holeMaskOf finits
         (u, st1) = allocStmt 0 (TSum sid) r us (InstCon sid cid hmask) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
@@ -1371,28 +1371,14 @@ checkNoDupKeys u seen (k :: ks) =
 lookupExtSymFast : Nat -> Maybe ExtSym
 lookupExtSymFast sid = map builtinExtSym (symFromId sid)
 
-countZeroBits : Bits64 -> Nat -> Nat -> Nat
-countZeroBits _ _ Z = 0
-countZeroBits mask idx (S rem) =
-  let bit : Bits64 = cast (pow2 idx)
-      here : Nat = if (mask .&. bit) == 0 then 1 else 0
-  in here + countZeroBits mask (S idx) rem
-  where
-    pow2 : Nat -> Integer
-    pow2 Z     = 1
-    pow2 (S k) = 2 * pow2 k
-
-filterInitializedTys : Bits64 -> Nat -> List Ty -> List Ty
-filterInitializedTys _ _ [] = []
-filterInitializedTys mask idx (t :: ts) =
-  let bit : Bits64 = cast (pow2 idx)
-  in if (mask .&. bit) == 0
-       then t :: filterInitializedTys mask (S idx) ts
-       else filterInitializedTys mask (S idx) ts
-  where
-    pow2 : Nat -> Integer
-    pow2 Z     = 1
-    pow2 (S k) = 2 * pow2 k
+-- A TRMC destination omits exactly its masked operands. Once the mask
+-- runs out, the untouched suffix is already the expected signature.
+initializedTys : Bits64 -> List Ty -> Maybe (List Ty)
+initializedTys 0 fields = Just fields
+initializedTys _ [] = Nothing
+initializedTys mask (t :: ts) =
+  let rest = initializedTys (shiftR mask 1) ts in
+  if (mask .&. 1) == 0 then map (t ::) rest else rest
 
 isIsolatedKind : RegionKind -> Bool
 isIsolatedKind RgnUpdateBody = True
@@ -1866,17 +1852,21 @@ checkFnAt ph ix fg families = do
             _ => Left (ErrTypeMismatch nd.nodeId "wait expects handle")
           checkChild rgnMap nd.home RgnWaitResume resR
           checkChild rgnMap nd.home RgnWaitCancel canR
-        InstCon sid cid hmask =>
-          case ctorFieldsAt ix sid cid of
-            Nothing => Left (ErrTypeMismatch nd.nodeId "unknown sum/ctor in con")
-            Just allF =>
-              let expectedSrc = filterInitializedTys hmask 0 allF
-              in if tys == expectedSrc && nd.ty == TSum sid then Right ()
-                 else Left (ErrTypeMismatch nd.nodeId
-                        ("constructor " ++ show sid ++ "." ++ show cid ++
-                         " expects " ++ show expectedSrc ++ " -> " ++ show (TSum sid) ++
-                         ", got " ++ show tys ++ " -> " ++ show nd.ty ++
-                         " from " ++ show nd.src))
+        InstCon sid cid hmask => do
+          if hmask /= 0 && not (allowedInPhase ph OpHole)
+            then Left (ErrPhaseViolation ph OpHole nd.nodeId)
+            else Right ()
+          Just allF <- pure (ctorFieldsAt ix sid cid)
+            | Nothing => Left (ErrTypeMismatch nd.nodeId "unknown sum/ctor in con")
+          Just expectedSrc <- pure (initializedTys hmask allF)
+            | Nothing => Left (ErrTypeMismatch nd.nodeId "hole mask exceeds constructor arity")
+          if tys == expectedSrc && nd.ty == TSum sid
+            then Right ()
+            else Left (ErrTypeMismatch nd.nodeId
+                 ("constructor " ++ show sid ++ "." ++ show cid ++
+                  " expects " ++ show expectedSrc ++ " -> " ++ show (TSum sid) ++
+                  ", got " ++ show tys ++ " -> " ++ show nd.ty ++
+                  " from " ++ show nd.src))
         InstField sid cid fidx =>
           case (tys, ctorFieldsAt ix sid cid >>= listNth fidx) of
             ([TSum s'], Just fty) =>
