@@ -1204,7 +1204,6 @@ validatePtxLaunchPlan plan = do
           PParamScalar (PSInt _ _) => Right ()
           _ => Left ("PTX grid" ++ dimSuffix ax ++ " param slot " ++ show sl ++ " is not an integer scalar")
         Nothing => Left ("PTX grid" ++ dimSuffix ax ++ " param slot " ++ show sl ++ " out of bounds")
-    checkGridAxis ax AxisUnresolved _ = Left ("unresolved PTX sm_86 grid" ++ dimSuffix ax)
 
     checkRemainder : Nat -> Either String ()
     checkRemainder bt =

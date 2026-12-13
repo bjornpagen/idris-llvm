@@ -19,6 +19,7 @@ import UOp.Emit.PTX.Reduce
 import UOp.Emit.PTX.Types
 import UOp.ExtSym
 import UOp.Op
+import UOp.Schedule.Contraction
 import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
@@ -51,9 +52,10 @@ validBlock x y z = x >= 1 && x <= sm86Limits.maxBlockXY && y >= 1 && y <= sm86Li
 ||| Resolve actual argument values before dispatch. The shared thread bounds
 ||| alone do not enforce Ampere's smaller grid limits on y and z.
 public export
-evalPtxLaunchGrid : LaunchMapping -> (Nat -> Maybe Integer) -> Either String DispatchGrid
-evalPtxLaunchGrid launch args = do
-  Right grid <- pure (evalLaunchGrid launch args) | Left err => Left (show err)
+evalPtxLaunchGrid : GpuKernelSpec -> (Nat -> Maybe Integer) -> Either String DispatchGrid
+evalPtxLaunchGrid spec args = do
+  ensure (spec.profile == HwPtxSm86) "PTX dispatch requires an sm_86 kernel"
+  Right grid <- pure (evalLaunchGrid spec args) | Left err => Left (show err)
   case grid of
     DispatchEmpty => Right DispatchEmpty
     DispatchRun x y z bx by bz => do
@@ -254,7 +256,7 @@ planGeneralPtxLaunch hdr spec ig = do
           case gridDimOf hdr dim of
             AxisParamDiv slot _ => do
               [ext] <- pure n.src | _ => Left "dynamic PTX range requires one extent"
-              ensure (resolveGridExtent ig spec.body.root (S (length spec.body.nodes)) ext == ExtentParam slot)
+              ensure (resolveGridExtent ig spec.body.root (S (length spec.body.nodes)) ext == Just (BoundArg slot))
                 ("PTX launch rule disagrees with global range v" ++ show n.nodeId)
             _ => Right ()
           bindParallelRanges active rest (SM.insert n.nodeId (BindGlobal dim) mp)

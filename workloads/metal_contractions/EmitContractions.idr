@@ -1372,9 +1372,10 @@ boolBit : Bool -> String
 boolBit True  = "1"
 boolBit False = "0"
 
-verifyLaunchContract : String -> ExpectedLaunch -> GpuKernelSpec -> Either String VerifiedLaunch
-verifyLaunchContract nm exp spec =
-  let expMma       = expectedUsesMma exp
+verifyLaunchContract : String -> WorkloadMeta -> GpuKernelSpec -> Either String VerifiedLaunch
+verifyLaunchContract nm meta spec =
+  let exp          = meta.wmExpected
+      expMma       = expectedUsesMma exp
       expWarp      = expectedUsesWarp exp
       expMode      = expectedLaunchMode exp
       gotMode      = launchModeName spec.launch
@@ -1392,10 +1393,17 @@ verifyLaunchContract nm exp spec =
      else if gotMode /= expMode
        then Left ("launchMode mismatch for " ++ nm ++ ": expected "
                   ++ expMode ++ ", got " ++ gotMode ++ " (" ++ desc ++ ")")
-     else if gxRule == "unresolved" || gyRule == "unresolved" || gzRule == "unresolved"
-       then Left ("unresolved launch grid rule for " ++ nm ++ ": ("
-                  ++ gxRule ++ ", " ++ gyRule ++ ", " ++ gzRule ++ ")")
-     else Right (MkVerifiedLaunch gotMode gxRule gyRule gzRule desc)
+     else case evalLaunchGrid spec argument of
+       Left err => Left (nm ++ ": " ++ show err)
+       Right _ => Right (MkVerifiedLaunch gotMode gxRule gyRule gzRule desc)
+  where
+    -- Parametric workloads pass rows and columns immediately after the
+    -- buffers. Both affect addresses even for a one-dimensional grid.
+    argument : Nat -> Maybe Integer
+    argument slot =
+      let m = length (takeWhile (isArrayTy . (.ty)) spec.params)
+      in if slot == m then Just (cast meta.wmM)
+         else if slot == S m then Just (cast meta.wmN) else Nothing
 
 contractionDiagnostic : HwTarget -> VerifiedKernel -> GpuKernelSpec -> VerifiedLaunch -> String -> Maybe String
 contractionDiagnostic target kernel spec vl noteStr =
@@ -1487,7 +1495,7 @@ emitOneWorkload w = do
       case extractGpuKernelFromFn verified of
         Nothing   => Left ("extractGpuKernelFromFn returned Nothing for " ++ w.name)
         Just spec => do
-          vl     <- verifyLaunchContract w.name meta.wmExpected spec
+          vl     <- verifyLaunchContract w.name meta spec
           source <- profileEmitter prof [spec]
           detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
           let cName   = graphContractName verified.graph spec

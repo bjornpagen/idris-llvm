@@ -128,7 +128,7 @@ emit p args fg =
     TargetMetalApple => do
       let hw = targetHardware TgtMetalM2
       spec <- gpu hw
-      grid <- case evalLaunchGrid spec.launch lookupArg of
+      grid <- case evalLaunchGrid spec lookupArg of
         Left err => refuse InvalidBounds (show err) "Supply a representable Metal launch extent."
         Right g => Right g
       msl <- compiled (emitMetal [spec])
@@ -136,7 +136,7 @@ emit p args fg =
         ("\"profile\":\"metal-m2\",\"scratch\":" ++ show spec.sharedMemBytes ++ "," ++ launchJson grid))
     TargetNvidiaSm86 => do
       spec <- gpu targetPtxSm86
-      grid <- case evalPtxLaunchGrid spec.launch lookupArg of
+      grid <- case evalPtxLaunchGrid spec lookupArg of
         Left err => refuse InvalidBounds err "Supply a representable sm_86 launch extent."
         Right DispatchEmpty => refuse UnsupportedShape "empty PTX launch" "No threads are required. Omit dispatch."
         Right g => Right g

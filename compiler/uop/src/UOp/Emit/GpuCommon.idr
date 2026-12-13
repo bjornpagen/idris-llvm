@@ -399,48 +399,21 @@ public export
 maxGpuUint32 : Nat
 maxGpuUint32 = 4294967295
 
-||| Resolved extent of a GPU launch axis, distinguishing static constants
-||| (including `0` for empty dispatches), root integer parameter slots, and
-||| unresolvable expressions that must be rejected at dispatch time.
+||| A resolved launch axis is a constant or a root argument divided by the
+||| group size. Empty axes are valid. Unknown axes fail during extraction.
 public export
-data GridExtent
-  = ExtentConst Nat
-  | ExtentParam Nat
-  | ExtentUnresolved
-
-public export
-Eq GridExtent where
-  ExtentConst a    == ExtentConst b    = a == b
-  ExtentParam a    == ExtentParam b    = a == b
-  ExtentUnresolved == ExtentUnresolved = True
-  _                == _                = False
-
-public export
-Show GridExtent where
-  show (ExtentConst n)  = "const:" ++ show n
-  show (ExtentParam sl) = "param:" ++ show sl
-  show ExtentUnresolved = "unresolved"
-
-||| Dispatch rule for one grid axis: static dimension (including `0`),
-||| `ceilDiv arg[slot] divisor`, or explicitly unresolved.
-public export
-data GridAxisRule
-  = AxisConst Nat
-  | AxisParamDiv Nat Nat
-  | AxisUnresolved
+data GridAxisRule = AxisConst Nat | AxisParamDiv Nat Nat
 
 public export
 Eq GridAxisRule where
   AxisConst a        == AxisConst b        = a == b
   AxisParamDiv s1 d1 == AxisParamDiv s2 d2 = s1 == s2 && d1 == d2
-  AxisUnresolved     == AxisUnresolved     = True
   _                  == _                  = False
 
 public export
 formatGridAxisRule : GridAxisRule -> String
 formatGridAxisRule (AxisConst n)       = "const:" ++ show n
 formatGridAxisRule (AxisParamDiv sl d) = "param:" ++ show sl ++ ":div:" ++ show d
-formatGridAxisRule AxisUnresolved      = "unresolved"
 
 public export
 Show GridAxisRule where
@@ -496,12 +469,12 @@ rowPartialCount bx = natDiv bx 32
 public export
 data LaunchMapping
   = MapTiledMma CheckedContraction
-  | MapGroupPerRow GridExtent Nat UOpId UOpId RowFoldPlan
+  | MapGroupPerRow AffineBound Nat UOpId UOpId RowFoldPlan
   | MapSingleGroup Nat RowFoldPlan
-  | MapWarpPerRow GridExtent Nat UOpId UOpId WarpReduceMatch
+  | MapWarpPerRow AffineBound Nat UOpId UOpId WarpReduceMatch
   | MapGlobalReduce Nat (Maybe UOpId) WarpReduceMatch
-  | MapElement1D GridExtent Nat
-  | MapElement2D GridExtent GridExtent Nat Nat
+  | MapElement1D AffineBound Nat
+  | MapElement2D AffineBound AffineBound Nat Nat
   | MapScalar
 
 public export
@@ -515,10 +488,9 @@ launchModeName (MapElement1D _ _)     = "element_1d"
 launchModeName (MapElement2D _ _ _ _) = "element_2d"
 launchModeName MapScalar              = "scalar"
 
-ruleForExtent : GridExtent -> Nat -> GridAxisRule
-ruleForExtent (ExtentConst n)  d = AxisConst (if n == 0 then 0 else natCeilDiv n (max 1 d))
-ruleForExtent (ExtentParam sl) d = AxisParamDiv sl (max 1 d)
-ruleForExtent ExtentUnresolved _ = AxisUnresolved
+ruleForExtent : AffineBound -> Nat -> GridAxisRule
+ruleForExtent (BoundNat n)  d = AxisConst (if n == 0 then 0 else natCeilDiv n (max 1 d))
+ruleForExtent (BoundArg sl) d = AxisParamDiv sl (max 1 d)
 
 public export
 launchGridRules : LaunchMapping -> (GridAxisRule, GridAxisRule, GridAxisRule)
@@ -566,7 +538,7 @@ Show LaunchMapping where
 
 public export
 data LaunchError
-  = ErrUnresolvedExtent String
+  = ErrOutputDomain String
   | ErrMissingParam Nat
   | ErrNegativeExtent Nat Integer
   | ErrGridOverflow String Nat
@@ -574,7 +546,7 @@ data LaunchError
 
 public export
 Eq LaunchError where
-  ErrUnresolvedExtent a    == ErrUnresolvedExtent b    = a == b
+  ErrOutputDomain a    == ErrOutputDomain b    = a == b
   ErrMissingParam a        == ErrMissingParam b        = a == b
   ErrNegativeExtent s1 v1  == ErrNegativeExtent s2 v2  = s1 == s2 && v1 == v2
   ErrGridOverflow a1 n1    == ErrGridOverflow a2 n2    = a1 == a2 && n1 == n2
@@ -583,7 +555,7 @@ Eq LaunchError where
 
 public export
 Show LaunchError where
-  show (ErrUnresolvedExtent ax) = "unresolved grid extent on axis " ++ ax
+  show (ErrOutputDomain msg) = msg
   show (ErrMissingParam sl)     = "missing launch parameter slot " ++ show sl
   show (ErrNegativeExtent sl v) = "negative extent " ++ show v ++ " at parameter slot " ++ show sl
   show (ErrGridOverflow ax n)   = "grid overflow on axis " ++ ax ++ ": " ++ show n ++ " > " ++ show maxGpuUint32
@@ -608,49 +580,6 @@ Show DispatchGrid where
     "grid=" ++ show gx ++ "x" ++ show gy ++ "x" ++ show gz
     ++ " block=" ++ show bx ++ "x" ++ show by ++ "x" ++ show bz
 
-||| Evaluate a `LaunchMapping` against runtime integer parameter values once
-||| at the dispatch boundary, validating block dims, unresolved/missing/negative
-||| extents, empty zero-sized launches, and 32-bit GPU thread-grid bounds.
-public export
-evalLaunchGrid : LaunchMapping -> (Nat -> Maybe Integer) -> Either LaunchError DispatchGrid
-evalLaunchGrid lm lookupParam =
-  let (bx, by, bz) = launchBlockDims lm
-      (rx, ry, rz) = launchGridRules lm
-  in if bx == 0 || by == 0 || bz == 0
-       then Left (ErrInvalidBlock bx by bz)
-       else do
-         gx <- evalAxis "x" rx
-         gy <- evalAxis "y" ry
-         gz <- evalAxis "z" rz
-         if gx == 0 || gy == 0 || gz == 0
-           then Right DispatchEmpty
-           else do
-             checkThreads "x" gx bx
-             checkThreads "y" gy by
-             checkThreads "z" gz bz
-             Right (DispatchRun gx gy gz bx by bz)
-  where
-    maxI : Integer
-    maxI = cast maxGpuUint32
-
-    evalAxis : String -> GridAxisRule -> Either LaunchError Nat
-    evalAxis ax AxisUnresolved = Left (ErrUnresolvedExtent ax)
-    evalAxis _  (AxisConst n)  = Right n
-    evalAxis ax (AxisParamDiv sl d) =
-      case lookupParam sl of
-        Nothing => Left (ErrMissingParam sl)
-        Just v  =>
-          if v < 0 then Left (ErrNegativeExtent sl v)
-          else if v == 0 then Right 0
-          else if v > maxI then Left (ErrGridOverflow ax (cast v))
-          else Right (natCeilDiv (cast v) (max 1 d))
-
-    checkThreads : String -> Nat -> Nat -> Either LaunchError ()
-    checkThreads ax g b =
-      let tot : Integer = cast g * cast b
-      in if tot > maxI
-           then Left (ErrGridOverflow ax (cast tot))
-           else Right ()
 
 public export
 record IndexedGraph where
@@ -672,7 +601,62 @@ record SharedBuffer where
 ||| checked launch of one function with the body or bindings of another.
 export
 data GpuKernelSpec = MkGpuKernelSpec HwId FnGraph IndexedGraph (List GpuKernelParam)
-                                     LaunchMapping (List SharedBuffer) Nat
+                                     (LaunchMapping, List (Ty, StorageDomain)) (List SharedBuffer) Nat
+
+||| Dispatch needs the physical writes of this exact kernel. An argument
+||| used solely for a serial column loop or an offset is absent from its grid.
+export
+evalLaunchGrid : GpuKernelSpec -> (Nat -> Maybe Integer) -> Either LaunchError DispatchGrid
+evalLaunchGrid (MkGpuKernelSpec _ _ _ _ (lm, writes) _ _) lookupParam =
+  let (bx, by, bz) = launchBlockDims lm
+      (rx, ry, rz) = launchGridRules lm
+  in if bx == 0 || by == 0 || bz == 0
+       then Left (ErrInvalidBlock bx by bz)
+       else do
+         gx <- evalAxis "x" rx
+         gy <- evalAxis "y" ry
+         gz <- evalAxis "z" rz
+         if gx == 0 || gy == 0 || gz == 0
+           then Right DispatchEmpty
+           else do
+             checkThreads "x" gx bx
+             checkThreads "y" gy by
+             checkThreads "z" gz bz
+             traverse_ checked writes
+             Right (DispatchRun gx gy gz bx by bz)
+  where
+    argument : Nat -> Either String (Maybe Integer)
+    argument slot = case lookupParam slot of
+      Nothing => Left (show (ErrMissingParam slot))
+      Just v => if v < -9223372036854775808 || v > 9223372036854775807
+                  then Left ("argument " ++ show slot ++ " exceeds signed i64")
+                  else Right (Just v)
+
+    checked : (Ty, StorageDomain) -> Either LaunchError ()
+    checked (ty, shape) = case checkDomain argument "output" ty shape of
+      Right () => Right ()
+      Left msg => Left (ErrOutputDomain msg)
+
+    maxI : Integer
+    maxI = cast maxGpuUint32
+
+    evalAxis : String -> GridAxisRule -> Either LaunchError Nat
+    evalAxis _  (AxisConst n)  = Right n
+    evalAxis ax (AxisParamDiv sl d) =
+      case lookupParam sl of
+        Nothing => Left (ErrMissingParam sl)
+        Just v  =>
+          if v < 0 then Left (ErrNegativeExtent sl v)
+          else if v == 0 then Right 0
+          else if v > maxI then Left (ErrGridOverflow ax (cast v))
+          else Right (natCeilDiv (cast v) (max 1 d))
+
+    checkThreads : String -> Nat -> Nat -> Either LaunchError ()
+    checkThreads ax g b =
+      let tot : Integer = cast g * cast b
+      in if tot > maxI
+           then Left (ErrGridOverflow ax (cast tot))
+           else Right ()
 
 export
 (.profile) : GpuKernelSpec -> HwId
@@ -692,7 +676,7 @@ export
 
 export
 (.launch) : GpuKernelSpec -> LaunchMapping
-(.launch) (MkGpuKernelSpec _ _ _ _ lm _ _) = lm
+(.launch) (MkGpuKernelSpec _ _ _ _ (lm, _) _ _) = lm
 
 export
 (.buffers) : GpuKernelSpec -> List SharedBuffer
@@ -754,7 +738,6 @@ export
 staticGridDim : GridAxisRule -> Nat
 staticGridDim (AxisConst n)      = n
 staticGridDim (AxisParamDiv _ _) = 0
-staticGridDim AxisUnresolved     = 0
 
 export
 (.gridX) : GpuKernelSpec -> Nat
@@ -920,62 +903,38 @@ classifyParams ps = go 0 ps [] Nothing [] []
                       then go (S i) rest ro ob is (i :: fs)
                       else go (S i) rest ro ob is fs
 
-||| Resolve an extent SSA node to a closed `GridExtent` (`ExtentConst`,
-||| `ExtentParam`, or `ExtentUnresolved`). Preserves `0` as `ExtentConst 0`
-||| so empty launches remain distinct from unresolved dynamic expressions.
-public export
-resolveGridExtent : IndexedGraph -> RegionId -> Nat -> UOpId -> GridExtent
-resolveGridExtent _  _     Z       _ = ExtentUnresolved
-resolveGridExtent ig rootR (S lim) u =
-  case findNodeM ig u of
-    Nothing => ExtentUnresolved
-    Just nd =>
-      case (nd.op, nd.arg, nd.src) of
-        (OpConst, ArgConst (CBits w s raw), _) =>
-          let v = interpBits w s raw
-          in if v >= 0 then ExtentConst (cast v) else ExtentUnresolved
-        (OpParam, ArgParamSlot sl _, _) =>
-          if nd.home == rootR then
-            case nd.ty of
-              TInt _ _ => ExtentParam sl
-              _        => ExtentUnresolved
-          else ExtentUnresolved
-        (OpCast, ArgCast CastNumWiden, [src]) =>
-          resolveGridExtent ig rootR lim src
-        (OpCast, ArgCast CastZExt, [src]) =>
-          case (nd.ty, findNodeM ig src) of
-            (TInt _ _, Just sn) =>
-              case sn.ty of
-                TInt _ Unsigned => resolveGridExtent ig rootR lim src
-                _               => ExtentUnresolved
-            _ => ExtentUnresolved
-        (OpCast, ArgCast CastSExt, [src]) =>
-          case (nd.ty, findNodeM ig src) of
-            (TInt _ _, Just sn) =>
-              case sn.ty of
-                TInt _ Signed => resolveGridExtent ig rootR lim src
-                _             => ExtentUnresolved
-            _ => ExtentUnresolved
-        (OpCast, ArgCast CastBitcast, [src]) =>
-          -- Same-width integer sign bitcast (`BitcastIntSign` in `UOp.Types`).
-          case (nd.ty, findNodeM ig src) of
-            (TInt w2 s2, Just sn) =>
-              case sn.ty of
-                TInt w1 s1 =>
-                  if w1 /= w2 then ExtentUnresolved
-                  else if s1 == s2 then resolveGridExtent ig rootR lim src
-                  else if w2 == W64 then
-                    case (sn.op, sn.arg) of
-                      (OpConst, ArgConst (CBits cw _ raw)) =>
-                        if cw == W64 then
-                          let v = interpBits W64 s2 raw
-                          in if v >= 0 then ExtentConst (cast v) else ExtentUnresolved
-                        else ExtentUnresolved
-                      _ => resolveGridExtent ig rootR lim src
-                  else ExtentUnresolved
-                _ => ExtentUnresolved
-            _ => ExtentUnresolved
-        _ => ExtentUnresolved
+||| Preserve zero while rejecting an unresolvable grid axis.
+export
+resolveGridExtent : IndexedGraph -> RegionId -> Nat -> UOpId -> Maybe AffineBound
+resolveGridExtent _  _     Z       _ = Nothing
+resolveGridExtent ig rootR (S lim) u = do
+  nd <- findNodeM ig u
+  case (nd.instr, nd.src) of
+    (InstConst (CBits w s raw), []) => literal w s raw
+    (InstParam slot _, []) => do
+      guard (nd.home == rootR)
+      TInt _ _ <- pure nd.ty | _ => Nothing
+      Just (BoundArg slot)
+    (InstCast CastNumWiden, [src]) => resolveGridExtent ig rootR lim src
+    (InstCast op, [src]) => do
+      sn <- findNodeM ig src
+      (TInt w2 s2, TInt w1 s1) <- pure (nd.ty, sn.ty) | _ => Nothing
+      case op of
+        CastZExt => guard (s1 == Unsigned) *> resolveGridExtent ig rootR lim src
+        CastSExt => guard (s1 == Signed) *> resolveGridExtent ig rootR lim src
+        CastBitcast => do
+          guard (w1 == w2 && (s1 == s2 || w2 == W64))
+          case sn.instr of
+            InstConst (CBits w _ raw) => literal w s2 raw
+            _ => resolveGridExtent ig rootR lim src
+        _ => Nothing
+    _ => Nothing
+  where
+    literal : Width -> Signedness -> Integer -> Maybe AffineBound
+    literal w s raw = do
+      let v = interpBits w s raw
+      guard (v >= 0)
+      Just (BoundNat (cast v))
 
 int32MaxVal : Integer
 int32MaxVal = 2147483647
@@ -1140,7 +1099,7 @@ matchMetalGroup fg ig bx = do
       matchUnitReturnM ig work
       row <- loopIndexM ig work
       plan <- chain root work (Just row)
-      let ext = resolveGridExtent ig fg.root (S (length fg.nodes)) rows
+      ext <- resolveGridExtent ig fg.root (S (length fg.nodes)) rows
       pure (MapGroupPerRow ext bx row rows plan)
     _ => MapSingleGroup bx <$> chain root root Nothing
   where
@@ -1161,11 +1120,9 @@ matchMetalGroup fg ig bx = do
       guard (all (\n => isPureScalarOp n.op || SS.contains n.nodeId covered) fg.nodes)
       pure (MkRowFoldPlan work folds write)
 
--- Partitioning proves disjoint logical rows. The physical byte span must
--- also fit the address arithmetic for the element type being stored.
-outputSpan : Ty -> AffineBound -> AffineBound -> AffineBound -> Nat -> Nat -> Maybe ()
-outputSpan ty rows cols pitch step offset = do
-  Right () <- pure (checkSpan "output" ty rows cols pitch step offset) | Left _ => Nothing
+fitsOutput : (Ty, StorageDomain) -> Maybe ()
+fitsOutput (ty, shape) = do
+  Right () <- pure (checkDomain (const (Right Nothing)) "output" ty shape) | Left _ => Nothing
   pure ()
 
 -- A cooperative launch changes the mapping from threads to outputs. Only
@@ -1221,7 +1178,7 @@ scheduledContraction target kernel ig = do
         _ => cast n
   Right part <- pure (rowPartition (BoundNat (cast m)) (BoundNat cols) (BoundNat (cast ldC)))
     | Left _ => Nothing
-  outputSpan d.outTy part.rows part.cols part.pitch 1 0
+  fitsOutput (d.outTy, rectangle part.rows part.cols part.pitch)
   let hw = hwProfileForTarget target
       blockN = case rhsStor of CheckedRhsBlockedN width => Just width; _ => Nothing
   Right vs <- pure (selectVerifiedContractionSchedule {blockN} hw d) | Left _ => Nothing
@@ -1297,7 +1254,7 @@ matchWarpLaunch target fg ig bx = do
           rp <- loopIndexM ig work
           wm <- matchWarpReduceGraph fg ig root work (Just rp)
           guard (tySupportsWarpSimdCombine target.backend wm.reduction.red.accTy)
-          let ext = resolveGridExtent ig fg.root (S (length fg.nodes)) rows
+          ext <- resolveGridExtent ig fg.root (S (length fg.nodes)) rows
           pure (MapWarpPerRow ext (natDiv bx target.warpWidth) rp rows wm)
         _ => single root
     _ => single root
@@ -1319,34 +1276,25 @@ record OutputWrites where
   element : Ty
   common : Maybe UOpId
 
-onePerRow : AffineBound -> OutputWrites -> Maybe ()
-onePerRow count write = outputSpan write.element count (BoundNat 1) (BoundNat 1) 1 0
+onePerRow : AffineBound -> OutputWrites -> (Ty, StorageDomain)
+onePerRow count write = (write.element, rectangle count (BoundNat 1) (BoundNat 1))
 
-checkOutput : FnGraph -> IndexedGraph -> Ty -> AffineBound -> AffineBound -> OutputIndex -> Maybe ()
-checkOutput fg ig ty rows cols (PitchedIndex r p c) = do
+outputDomain : FnGraph -> IndexedGraph -> AffineBound -> AffineBound -> OutputIndex -> Maybe StorageDomain
+outputDomain fg ig rows cols (PitchedIndex r p c) = do
   Right pitch <- pure (affineBound fg p) | Left _ => Nothing
   Right part <- pure (rowPartition rows cols pitch) | Left _ => Nothing
-  -- A valid binding has nonnegative origin. Even when an argument sets
-  -- that origin, the distance between the first and last store must fit.
-  let origin = case (part.pitch, shift r, shift c) of
-        (BoundNat stride, Just i, Just j) => i * stride + j
-        _ => 0
-  outputSpan ty part.rows part.cols part.pitch 1 origin
+  pure (Pitched part.rows part.cols part.pitch 1 !(shift r) !(shift c))
   where
-    -- The index matcher admits positive constants and root scalar arguments.
-    shift : Maybe UOpId -> Maybe Nat
-    shift Nothing = Just 0
-    shift (Just u) = map cast (constInt64M ig u)
-checkOutput _ _ ty (BoundNat (S i)) (BoundNat n) (InterleavedIndex b) =
-  -- Division by b recovers the tile and column, the remainder its lane.
-  -- The final tile may only be occupied through lane i % b.
-  outputSpan ty (BoundNat (S (natDiv i b))) (BoundNat n) (BoundNat (n * b)) b (natMod i b)
-checkOutput _ _ _ _ _ (InterleavedIndex _) = pure ()
+    -- The index matcher only admits constants and root scalar arguments.
+    shift : Maybe UOpId -> Maybe AffineBound
+    shift Nothing = Just (BoundNat 0)
+    shift (Just u) = resolveGridExtent ig fg.root 1 u
+outputDomain _ _ rows cols (InterleavedIndex b) = Just (Interleaved rows cols b)
 
 -- Unique separates bindings, not threads. Check the actual destinations
 -- even when no specialized product matched. Different indices into one
 -- output could alias across invocations despite passing individually.
-checkRows : FnGraph -> IndexedGraph -> List OutputWrites -> UOpNode -> UOpNode -> Maybe ()
+checkRows : FnGraph -> IndexedGraph -> List OutputWrites -> UOpNode -> UOpNode -> Maybe (List (Ty, StorageDomain))
 checkRows fg ig writes a b = do
   (InstRange _ outer, [m]) <- pure (a.instr, a.src) | _ => Nothing
   (InstRange _ inner, [n]) <- pure (b.instr, b.src) | _ => Nothing
@@ -1356,36 +1304,36 @@ checkRows fg ig writes a b = do
   Right rows <- pure (affineBound fg m) | Left _ => Nothing
   Right cols <- pure (affineBound fg n) | Left _ => Nothing
   if (isLaunchAxis a && rows == BoundNat 0) || (isLaunchAxis b && cols == BoundNat 0)
-    then pure ()
-    else traverse_ (partition inner i j n rows cols) writes
+    then pure []
+    else traverse (partition inner i j n rows cols) writes
   where
     partition : RegionId -> UOpId -> UOpId -> UOpId -> AffineBound -> AffineBound ->
-                OutputWrites -> Maybe ()
+                OutputWrites -> Maybe (Ty, StorageDomain)
     partition inner i j n rows cols write = do
       ix <- write.common
       -- One output can hold a scalar per launched index while another
       -- gets a row. Only a serial axis may be absent from an address.
-      if ix == i && not (isLaunchAxis b) then onePerRow rows write
-        else if ix == j && not (isLaunchAxis a) then onePerRow cols write
+      if ix == i && not (isLaunchAxis b) then Just (onePerRow rows write)
+        else if ix == j && not (isLaunchAxis a) then Just (onePerRow cols write)
         else do
           layout <- outputIndex ig.nodeMap ig.rgnMap (S (length fg.regions)) fg.root inner i j n ix
-          checkOutput fg ig write.element rows cols layout
+          pure (write.element, !(outputDomain fg ig rows cols layout))
 
 -- A local index is only unique inside one block. A warp index is unique
 -- only within one warp. Dynamic local extents need a proved upper bound.
-elementLaunch : FnGraph -> IndexedGraph -> List OutputWrites -> Nat -> Maybe LaunchMapping
+elementLaunch : FnGraph -> IndexedGraph -> List OutputWrites -> Nat -> Maybe (LaunchMapping, List (Ty, StorageDomain))
 elementLaunch fg ig writes bx =
   let ranges = sortBy (comparing (rangeDepthM ig (S (length fg.regions)) . (.home)))
                       (filter (\n => n.op == OpRange) fg.nodes)
   in case filter isLaunchAxis ranges of
-    [] => Just MapScalar
+    [] => Just (MapScalar, [])
     [a] => do
       let width = case a.instr of InstRange AxisWarp _ => 32; _ => bx
       ext <- extent width a
       -- A serial inner loop owns a row. A lone index owns its own slot
       -- in each external output. Neither condition constrains reads.
-      case (ranges, writes) of
-        (_, []) => pure ()
+      shapes <- case (ranges, writes) of
+        (_, []) => pure []
         (x :: y :: _, _) => do
           guard (isLaunchAxis x || isLaunchAxis y)
           checkRows fg ig writes x y
@@ -1393,26 +1341,23 @@ elementLaunch fg ig writes bx =
           InstRange _ body <- pure a.instr | _ => Nothing
           i <- findRgnM ig body >>= loopIndexM ig
           guard (all (\w => w.common == Just i) writes)
-          case ext of
-            ExtentConst k => traverse_ (onePerRow (BoundNat k)) writes
-            _ => pure ()
-      pure (MapElement1D ext width)
+          pure (map (onePerRow ext) writes)
+      pure (MapElement1D ext width, shapes)
     [a, b] => do
-      checkRows fg ig writes a b
+      shapes <- checkRows fg ig writes a b
       r <- extent 16 a
       c <- extent 16 b
-      pure (MapElement2D r c 16 16)
+      pure (MapElement2D r c 16 16, shapes)
     _ => Nothing
   where
-    extent : Nat -> UOpNode -> Maybe GridExtent
+    extent : Nat -> UOpNode -> Maybe AffineBound
     extent width n = do
       [u] <- pure n.src | _ => Nothing
-      let ext = resolveGridExtent ig fg.root (S (length fg.nodes)) u
+      ext <- resolveGridExtent ig fg.root (S (length fg.nodes)) u
       case (n.instr, ext) of
-        (_, ExtentUnresolved) => Nothing
         (InstRange AxisGlobal _, _) => Just ext
-        (InstRange AxisLocal _, ExtentConst k) => guard (k <= width) $> ext
-        (InstRange AxisWarp _, ExtentConst k) => guard (width == 32 && k <= width) $> ext
+        (InstRange AxisLocal _, BoundNat k) => guard (k <= width) $> ext
+        (InstRange AxisWarp _, BoundNat k) => guard (width == 32 && k <= width) $> ext
         _ => Nothing
 
 public export
@@ -1435,31 +1380,39 @@ extractGpuKernelFromFn kernel = do
       width = min hw.maxThreadsPerGroup (8 * hw.warpWidth)
   guard (not (indexed.hasImplicitOut && any isOutputParam ps))
   bs <- traverse (buffer indexed) (filter (\n => n.op == OpAlloc) fg.nodes)
-  lm <- (MapTiledMma <$> scheduledContraction target kernel indexed)
+  let destinations = SM.values written
+  let special = (MapTiledMma <$> scheduledContraction target kernel indexed)
         <|> (guard (target.backend == BackendMetal) *> matchMetalGroup fg indexed width)
         <|> matchWarpLaunch target fg indexed width
-        <|> elementLaunch fg indexed (SM.values written) width
-  -- A cooperative column loop bypasses elementLaunch. Its row matcher
-  -- already established contiguous storage for each destination.
-  case lm of
-    MapGroupPerRow (ExtentConst m) _ _ _ plan => case plan.output of
-      LeaderStores _ => traverse_ (onePerRow (BoundNat m)) (SM.values written)
-      ColumnLoop _ _ width => columns fg written (BoundNat m) width
-    MapWarpPerRow (ExtentConst m) _ _ _ _ => traverse_ (onePerRow (BoundNat m)) (SM.values written)
-    MapSingleGroup _ plan => case plan.output of
-      ColumnLoop _ _ width => columns fg written (BoundNat 1) width
-      LeaderStores _ => pure ()
-    _ => pure ()
+  (lm, domains) <- case special of
+    Nothing => elementLaunch fg indexed destinations width
+    Just mapping => do
+      shapes <- cooperative fg destinations mapping
+      pure (mapping, shapes)
+  traverse_ fitsOutput domains
   let (x, y, z) = launchBlockDims lm
       bytes = launchSharedBytes target lm + sum (map (\b => alignUpNat (b.count * tyElemBytes b.ty) 16) bs)
       twoDim = case lm of MapTiledMma _ => True; _ => y > 1
   guard (x * y * z <= hw.maxThreadsPerGroup && bytes <= hw.maxSharedBytes)
-  pure (MkGpuKernelSpec hw.hwId fg ({ use2D := twoDim } indexed) ps lm bs bytes)
+  pure (MkGpuKernelSpec hw.hwId fg ({ use2D := twoDim } indexed) ps (lm, domains) bs bytes)
   where
-    columns : FnGraph -> SM.SortedMap Nat OutputWrites -> AffineBound -> UOpId -> Maybe ()
-    columns fg writes m width = do
-      Right n <- pure (affineBound fg width) | Left _ => Nothing
-      traverse_ (\w => outputSpan w.element m n n 1 0) (SM.values writes)
+    -- Only a per-row launch constrains a leader to write its own row.
+    -- A cooperative column loop always owns a contiguous rectangle.
+    cooperative : FnGraph -> List OutputWrites -> LaunchMapping -> Maybe (List (Ty, StorageDomain))
+    cooperative fg writes lm = case lm of
+      MapGroupPerRow m _ _ _ plan => case plan.output of
+        LeaderStores _ => pure (map (onePerRow m) writes)
+        ColumnLoop _ _ width => columns m width
+      MapWarpPerRow m _ _ _ _ => pure (map (onePerRow m) writes)
+      MapSingleGroup _ plan => case plan.output of
+        ColumnLoop _ _ width => columns (BoundNat 1) width
+        LeaderStores _ => pure []
+      _ => pure []
+      where
+        columns : AffineBound -> UOpId -> Maybe (List (Ty, StorageDomain))
+        columns m width = do
+          Right n <- pure (affineBound fg width) | Left _ => Nothing
+          pure (map (\w => (w.element, rectangle m n n)) writes)
 
     buffer : IndexedGraph -> UOpNode -> Maybe SharedBuffer
     buffer ig n = do

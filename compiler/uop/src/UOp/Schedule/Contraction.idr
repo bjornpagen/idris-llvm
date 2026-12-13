@@ -81,15 +81,58 @@ storageSpan : (rows, cols, pitch, step, offset : Nat) -> Nat
 storageSpan (S i) (S j) pitch step offset = S (offset + i * pitch + j * step)
 storageSpan _ _ _ _ _ = 0
 
-||| Static byte spans must fit signed i64 addressing. The caller proves
-||| allocation lengths and resolves any dynamic extents or pitches.
+||| A pitch is measured in elements. The origin is rowShift * pitch +
+||| colShift. Each interleaved block packs one lane from each row.
+public export
+data StorageDomain
+  = Pitched AffineBound AffineBound AffineBound Nat AffineBound AffineBound
+  | Interleaved AffineBound AffineBound Nat
+
+public export
+rectangle : AffineBound -> AffineBound -> AffineBound -> StorageDomain
+rectangle rows cols pitch = Pitched rows cols pitch 1 (BoundNat 0) (BoundNat 0)
+
+-- At planning, zero is a lower bound on missing extents and on the
+-- combined origin. At dispatch, every referenced argument is required.
 export
-checkSpan : String -> Ty -> AffineBound -> AffineBound -> AffineBound -> Nat -> Nat -> Either String ()
-checkSpan name ty (BoundNat m) (BoundNat n) (BoundNat pitch) step offset =
-  if storageSpan m n pitch step offset * tyElemBytes ty <= 0x7FFFFFFFFFFFFFFF
+checkDomain : (Nat -> Either String (Maybe Integer)) -> String -> Ty -> StorageDomain -> Either String ()
+checkDomain lookupArg name ty domain = do
+  count <- elements domain
+  if count * tyElemBytes ty <= 0x7FFFFFFFFFFFFFFF
     then Right ()
     else Left (name ++ " byte span exceeds signed i64 addressing")
-checkSpan _ _ _ _ _ _ _ = Right ()
+  where
+    value : AffineBound -> Either String (Maybe Integer)
+    value (BoundNat n) = Right (Just (cast n))
+    value (BoundArg slot) = lookupArg slot
+
+    extent : AffineBound -> Either String Nat
+    extent b = do
+      Just n <- value b | Nothing => Right 0
+      if n < 0 then Left (name ++ " negative extent or pitch") else Right (cast n)
+
+    elements : StorageDomain -> Either String Nat
+    elements (Pitched rows cols pitch step dr dc) = do
+      m <- extent rows
+      n <- extent cols
+      p <- extent pitch
+      r <- value dr
+      c <- value dc
+      let offset : Integer = case (r, c) of
+            (Just i, Just j) => i * cast p + j
+            _ => 0
+      if m == 0 || n == 0 then Right 0
+        else if offset < 0 then Left (name ++ " negative origin")
+        else Right (storageSpan m n p step (cast offset))
+    elements (Interleaved rows cols b) = do
+      S i <- extent rows | Z => Right 0
+      n <- extent cols
+      -- Only the occupied lanes of the last tile contribute.
+      Right (storageSpan (S (natDiv i b)) n (n * b) b (natMod i b))
+
+checkSpan : String -> Ty -> AffineBound -> AffineBound -> AffineBound -> Nat -> Nat -> Either String ()
+checkSpan name ty m n pitch step offset =
+  checkDomain (const (Right Nothing)) name ty (Pitched m n pitch step (BoundNat 0) (BoundNat offset))
 
 checkStorage : ArrayKernel -> Either String ()
 checkStorage op =
