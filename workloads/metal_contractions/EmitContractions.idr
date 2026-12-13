@@ -120,7 +120,7 @@ profileTarget EmitM2Live      = targetHardware TgtMetalM2
 profileTarget EmitM6Smoke     = targetMetalM6
 profileTarget EmitM4CoopSmoke = targetMetalM6
 
-profileEmitter : EmitProfile -> List GpuKernelSpec -> HwTarget -> Either String String
+profileEmitter : EmitProfile -> List GpuKernelSpec -> Either String String
 profileEmitter EmitM2Live      = emitMetal
 profileEmitter EmitM6Smoke     = emitMetalM6
 profileEmitter EmitM4CoopSmoke = emitMetal4CoopTensor
@@ -1508,7 +1508,7 @@ emitOneWorkload w = do
         Nothing   => Left ("extractGpuKernelFromFn returned Nothing for " ++ w.name)
         Just spec => do
           vl     <- verifyLaunchContract w.name meta.wmExpected spec
-          source <- profileEmitter prof [spec] target
+          source <- profileEmitter prof [spec]
           detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
           let cName   = graphContractName verified.graph spec
               noteStr = "contract=" ++ cName ++ ",acc_frag=" ++ detectedAccFragStr detAcc

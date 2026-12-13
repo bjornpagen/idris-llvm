@@ -341,26 +341,25 @@ metalHeader target mma =
      ++ "#pragma clang fp contract(off)\nusing namespace metal;\n" ++ namespaceMma ++ "\n"
 
 public export
-emitMetalWithConfig : MetalEmitConfig -> List GpuKernelSpec -> HwTarget -> Either String String
-emitMetalWithConfig cfg kernels target = do
-  if target.backend == BackendMetal && target.name == (hwTargetOf (profileForTier cfg.tier)).name
-    then Right () else Left ("Metal tier " ++ show cfg.tier ++ " cannot target " ++ target.name)
+emitMetalWithConfig : MetalEmitConfig -> List GpuKernelSpec -> Either String String
+emitMetalWithConfig cfg kernels = do
   sources <- emitKernelBatch (emitMetalKernel cfg) kernels
-  let mma = if any (.usesTensorMma) kernels then Just cfg.mmaPlan else Nothing
+  let target = hwTargetOf (profileForTier cfg.tier)
+      mma = if any (.usesTensorMma) kernels then Just cfg.mmaPlan else Nothing
   Right (metalHeader target mma ++ fastConcat sources)
 
 ||| Standard MSL 3.2 emission targeting live Apple M2 Max execution.
 public export
-emitMetal : List GpuKernelSpec -> HwTarget -> Either String String
+emitMetal : List GpuKernelSpec -> Either String String
 emitMetal = emitMetalWithConfig defaultMetalM2Config
 
 ||| Bleeding-edge `metal-m6` emission (`bfloat`/`simdgroup_bfloat8x8`,
 ||| dynamic-caching `64x128` 4x4 WMMA tiles, explicit `MTLResidencySet` metadata).
 public export
-emitMetalM6 : List GpuKernelSpec -> HwTarget -> Either String String
+emitMetalM6 : List GpuKernelSpec -> Either String String
 emitMetalM6 = emitMetalWithConfig defaultMetalM6Config
 
 ||| Metal 4.0 cooperative tensor (`mpp::tensor_ops::matmul2d`) emission mode.
 public export
-emitMetal4CoopTensor : List GpuKernelSpec -> HwTarget -> Either String String
+emitMetal4CoopTensor : List GpuKernelSpec -> Either String String
 emitMetal4CoopTensor = emitMetalWithConfig metal4CoopTensorConfig

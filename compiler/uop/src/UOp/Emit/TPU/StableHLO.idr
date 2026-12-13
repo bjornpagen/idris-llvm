@@ -964,6 +964,10 @@ parseTensorLoop fg nm r = do
   st <- last' row.stmts >>= (\sid => SM.lookup sid nm)
   [output, dst, value] <- pure st.src | _ => Nothing
   guard (st.home == rowR && st.instr == InstStore StoreRaw && dst == i)
+  -- Dropping the destination from the inputs turns it into a fresh
+  -- tensor result. A borrowed parameter cannot supply that permission.
+  out <- SM.lookup output nm
+  InstParam _ Unique <- pure out.instr | _ => Nothing
   v <- SM.lookup value nm
   dt <- tensorDType v.ty
   guard (v.home == rowR && checkBuffers v.ty 0 root.params)
@@ -988,7 +992,7 @@ lowerRowReduce fg nm r red = do
   Just loop <- pure (parseTensorLoop fg nm r)
     | Nothing => refuse fg.fnName RuleUnsupportedDType
                    "row reduction has unsupported element dtype or non-canonical loop structure"
-                   "use exact TPU compute types (f32, bf16, f8E4M3FN, f8E5M2, signed i32) and a canonical single-range row reduction"
+                   "use an exact TPU compute type and a single-range row reduction writing to a unique output"
   [input] <- pure loop.inputs
     | _ => refuse fg.fnName RuleMalformedIr
              "row reduction must take exactly 1 input buffer and 1 output buffer"
@@ -1055,7 +1059,7 @@ lowerBinaryMap fg nm r = do
   Just (op, dt, lhsArg, rhsArg) <- pure matchBinMap
     | Nothing => refuse fg.fnName RuleUnsupportedEpilogue
                    "elementwise kernel is outside the direct StableHLO binaryMap subset"
-                   "compose general elementwise graphs via buildTpuSubgraphArtifact"
+                   "write to a unique output or compose a general graph via buildTpuSubgraphArtifact"
   let inTy  = MkShloTensorTy [n] dt
       arith = if tpuDTypeIsFloat dt then ArithFpExactOrder else ArithExactInt
   Right (MkKernelCore [inputBinding 0 inTy, inputBinding 1 inTy] (oneOutput "%elem0" inTy)

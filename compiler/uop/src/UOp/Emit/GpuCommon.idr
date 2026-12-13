@@ -890,26 +890,6 @@ rootParamIdM ig rootR slot =
         Nothing => go rest
 
 public export
-paramSlotOfM : IndexedGraph -> RegionId -> Nat -> UOpId -> Maybe Nat
-paramSlotOfM ig rootR lim start = go lim start
-  where
-    go : Nat -> UOpId -> Maybe Nat
-    go Z _ = Nothing
-    go (S k) cur =
-      case findNodeM ig cur of
-        Nothing => Nothing
-        Just nd =>
-          if nd.op == OpParam && nd.home == rootR then
-            case nd.arg of
-              ArgParamSlot sl _ => Just sl
-              _ => Nothing
-          else if nd.op == OpArrayView then
-            case nd.src of
-              (b :: _) => go k b
-              []       => Nothing
-          else Nothing
-
-public export
 hasAluInRgn : IndexedGraph -> List UOpNode -> RegionId -> AluOp -> Bool
 hasAluInRgn _ nodes rid aop =
   any (\n => n.home == rid && n.op == OpAlu && n.arg == ArgAlu aop) nodes
@@ -1367,16 +1347,14 @@ extractGpuKernelFromFn kernel = do
   guard (hw.isGpu && hw.warpWidth == 32)
   guard (targetKey target == targetKey (hwTargetOf hw.hwId))
   guard (any (\n => (n.flags .&. nfGpuKernel) /= 0 || n.op == OpRange || n.op == OpReduce) fg.nodes)
-  let nLim = S (length fg.nodes)
-      indexed = MkIndexedGraph
+  let indexed = MkIndexedGraph
         (foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes)
         (foldl (\m, r => SM.insert r.rgnId r m) SM.empty fg.regions)
         (foldl (\s, r => foldl (flip SS.insert) s r.stmts) SS.empty fg.regions)
         (fg.retTy /= TUnit) False
-      written = foldl (\s, n => case (n.op, n.src) of
-                      (OpStore, b :: _) => maybe s (\sl => SS.insert sl s) (paramSlotOfM indexed fg.root nLim b)
-                      _ => s) SS.empty fg.nodes
-      ps = mkParams 0 written fg.params
+  root <- findRgnM indexed fg.root
+  written <- writeSlots indexed root SS.empty fg.nodes
+  let ps = mkParams 0 written fg.params
       width = min hw.maxThreadsPerGroup (8 * hw.warpWidth)
   guard (not (indexed.hasImplicitOut && any isOutputParam ps))
   bs <- traverse (buffer indexed) (filter (\n => n.op == OpAlloc) fg.nodes)
@@ -1396,6 +1374,22 @@ extractGpuKernelFromFn kernel = do
       count <- constInt64M ig u
       guard (isArrayTy n.ty && count > 0)
       pure (MkSharedBuffer n.nodeId (arrayElemTy n.ty) (cast count))
+
+    -- Checked stores write a linear buffer. Immutable array views are
+    -- read-only. Only kernel-local scratch has no external binding.
+    writeSlots : IndexedGraph -> RegionNode -> SS.SortedSet Nat -> List UOpNode ->
+                 Maybe (SS.SortedSet Nat)
+    writeSlots _ _ acc [] = Just acc
+    writeSlots ig root acc (n :: ns) = case n.instr of
+      InstStore _ => do
+        [buf, _, _] <- pure n.src | _ => Nothing
+        dst <- findNodeM ig buf
+        case dst.instr of
+          InstAlloc _ => writeSlots ig root acc ns
+          _ => do
+            slot <- rootSlotM ig root Unique buf
+            writeSlots ig root (SS.insert slot acc) ns
+      _ => writeSlots ig root acc ns
 
     mkParams : Nat -> SS.SortedSet Nat -> List (Ty, OwnershipMode) -> List GpuKernelParam
     mkParams _ _ [] = []

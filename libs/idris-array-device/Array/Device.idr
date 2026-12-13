@@ -120,16 +120,17 @@ emit p args fg =
         Right spec
   in case p.target of
     TargetCpuNative => do
-      verified <- compiled (verifyKernel (targetHardware TgtAppleM2) fg)
+      let hw = targetHardware (resolveHost TgtHost)
+      verified <- compiled (verifyKernel hw fg)
       ir <- compiled (emitArrayModule verified)
-      Right (Emitted "ll" ir "\"profile\":\"apple-m2\"")
+      Right (Emitted "ll" ir ("\"profile\":" ++ show hw.name))
     TargetMetalApple => do
       let hw = targetHardware TgtMetalM2
       spec <- gpu hw
       grid <- case evalLaunchGrid spec.launch lookupArg of
         Left err => refuse InvalidBounds (show err) "Supply a representable Metal launch extent."
         Right g => Right g
-      msl <- compiled (emitMetal [spec] hw)
+      msl <- compiled (emitMetal [spec])
       Right (Emitted "metal" msl
         ("\"profile\":\"metal-m2\",\"scratch\":" ++ show spec.sharedMemBytes ++ "," ++ launchJson grid))
     TargetNvidiaSm86 => do
@@ -138,7 +139,7 @@ emit p args fg =
         Left err => refuse InvalidBounds err "Supply a representable sm_86 launch extent."
         Right DispatchEmpty => refuse UnsupportedShape "empty PTX launch" "No threads are required. Omit dispatch."
         Right g => Right g
-      ptx <- compiled (emitPTX [spec] targetPtxSm86)
+      ptx <- compiled (emitPTX [spec])
       let [plan] = ptx.bindingPlans
             | _ => refuse CompileError fg.fnName "Expected one PTX entry."
       Right (Emitted "ptx" ptx.ptxSource
