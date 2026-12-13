@@ -78,7 +78,7 @@ addFrameFnParamST arena ty mode = do
   ps <- readSTRef arena.paramsRef
   let slot = length ps
   writeSTRef arena.paramsRef (ps ++ [(ty, mode)])
-  pid <- appendFreshNodeST arena 0 ty 0 [] (InstParam slot mode)
+  pid <- appendFreshParamST arena ty 0 slot mode
   mR0 <- lookupRegionST arena 0
   whenJustST mR0 (\r0 => putRegionST arena ({ params := r0.params ++ [pid] } r0))
   pure pid
@@ -86,17 +86,17 @@ addFrameFnParamST arena ty mode = do
 public export
 emitConstI64ST : STFnArena s -> RegionId -> Integer -> ST s UOpId
 emitConstI64ST arena r val =
-  appendFreshNodeST arena 0 (TInt W64 Signed) r [] (InstConst (CBits W64 Signed (maskBits W64 val)))
+  appendFreshPureST arena 0 (TInt W64 Signed) r [] (InstConst (CBits W64 Signed (maskBits W64 val)))
 
 public export
 emitConstUnitST : STFnArena s -> RegionId -> ST s UOpId
 emitConstUnitST arena r =
-  appendFreshNodeST arena 0 TUnit r [] (InstConst CUnit)
+  appendFreshPureST arena 0 TUnit r [] (InstConst CUnit)
 
 public export
 emitFrameOpST : STFnArena s -> RegionId -> Ty -> FrameKind -> Nat -> List UOpId -> Bool -> ST s UOpId
 emitFrameOpST arena r ty fk bytesOrOff srcs addStmt = do
-  nid <- appendFreshNodeST arena nfFrameStack ty r srcs (InstFrameOp fk bytesOrOff)
+  nid <- appendFreshStmtST arena nfFrameStack ty r srcs (InstFrameOp fk bytesOrOff)
   whenST addStmt $ do
     mRn <- lookupRegionST arena r
     whenJustST mRn (\rn => putRegionST arena ({ stmts := rn.stmts ++ [nid] } rn))
@@ -106,12 +106,12 @@ public export
 emitSubI64ST : STFnArena s -> RegionId -> UOpId -> Nat -> ST s UOpId
 emitSubI64ST arena r lhs imm = do
   cId <- emitConstI64ST arena r (cast imm)
-  appendFreshNodeST arena 0 (TInt W64 Signed) r [lhs, cId] (InstAlu AluSub)
+  appendFreshPureST arena 0 (TInt W64 Signed) r [lhs, cId] (InstAlu AluSub)
 
 public export
 emitFrameTailCallST : STFnArena s -> RegionId -> List UOpId -> String -> ST s UOpId
 emitFrameTailCallST arena r args callee =
-  appendFreshNodeST arena (nfMustTail .|. nfFrameStack) TUnit r args (InstTailCall 0 callee)
+  appendFreshTermST arena (nfMustTail .|. nfFrameStack) TUnit r args (InstTailCall 0 callee)
 
 -- Cheap pure rematerialization predicate (avoids spilling trivial integer/select ops)
 
@@ -374,7 +374,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
         mUn <- lookupNodeST callerArena u
         cNew <- case mUn of
                   Just un => case un.ty of
-                    TSum sid => appendFreshNodeST contArena 0 un.ty 0 [] (InstConst (CAtom sid 0))
+                    TSum sid => appendFreshPureST contArena 0 un.ty 0 [] (InstConst (CAtom sid 0))
                     _        => emitConstUnitST contArena 0
                   Nothing => emitConstUnitST contArena 0
         insertNatMap nodeRemap u cNew)
@@ -410,7 +410,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
           inRm <- testBitST rematBS   nd.nodeId
           whenST (inTd || inCs || inRm) $ do
             h   <- lookupNatMapOr rgnRemap nd.home 0
-            nid <- appendFreshNodeST contArena nd.flags nd.ty h nd.src nd.instr
+            nid <- cloneFrameNodeST contArena h nd
             insertNatMap nodeRemap nd.nodeId nid
             _ <- pushSTVec clonedIds nid
             pure ())
@@ -437,7 +437,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
             needed <- testBitST tailRgnBS jr
             whenST needed $ do
               mapped <- lookupNatMapOr rgnRemap jr 0
-              jid <- appendFreshNodeST contArena 0 TUnit 0 [] (InstJoin mapped)
+              jid <- appendFreshStmtST contArena nd.flags TUnit 0 [] (InstJoin mapped)
               _ <- pushSTVec joinStmtsVec jid
               pure ()
           _ => pure ())))
@@ -505,7 +505,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
       tailArgs <- case calleeMem.loopInit of
         Nothing => pure callArgs
         Just (iTy, iCv) => do
-          ic <- appendFreshNodeST callerArena 0 iTy rgnId [] (InstConst iCv)
+          ic <- appendFreshPureST callerArena 0 iTy rgnId [] (InstConst iCv)
           pure (ic :: callArgs)
       tcId <- emitFrameTailCallST callerArena rgnId tailArgs calleeMem.frName
       putRegionST callerArena ({ stmts := keptFinal, term := tcId } rn)

@@ -319,24 +319,13 @@ rebuildNodeChecked nid fl ty home srcs (InstParam slot mode) =
     then let base = (mkParamNode nid ty home slot mode).node
          in Just (if fl == 0 then base else { flags := fl } base)
     else Nothing
-rebuildNodeChecked _ _ _ _ _ (InstUnreachable False) = Nothing
-rebuildNodeChecked nid fl ty home srcs (InstUnreachable True) =
-  Just (mkTermNode nid fl ty home srcs (InstUnreachable True)).node
 rebuildNodeChecked nid fl ty home srcs ins with (opRole (instructionOp ins)) proof roleEq
   _ | RoleParam = Nothing
   _ | RolePure  = Just (mkPureNode nid fl ty home srcs ins {ok = roleEq}).node
   _ | RoleStmt  = Just (mkStmtNode nid fl ty home srcs ins {ok = roleEq}).node
-  _ | RoleTerm  =
-    case ins of
-      InstReturn            => Just (mkTermNode nid fl ty home srcs InstReturn).node
-      InstJump r            => Just (mkTermNode nid fl ty home srcs (InstJump r)).node
-      InstSwitch arms d     => Just (mkTermNode nid fl ty home srcs (InstSwitch arms d)).node
-      InstWait r c          => Just (mkTermNode nid fl ty home srcs (InstWait r c)).node
-      InstTailCall fid nm   => Just (mkTermNode nid fl ty home srcs (InstTailCall fid nm)).node
-      InstCrash c loc       => Just (mkTermNode nid fl ty home srcs (InstCrash c loc)).node
-      InstUnreachable True  => Just (mkTermNode nid fl ty home srcs (InstUnreachable True)).node
-      InstUnreachable False => Nothing
-      _                     => Nothing
+  _ | RoleTerm with (exitAllowed ins) proof admitted
+    _ | False = Nothing
+    _ | True  = Just (mkTermNode nid fl ty home srcs ins {ok = roleEq} {trOk = rewrite admitted in ()}).node
 
 nextFreshNodeId : List UOpNode -> UOpId
 nextFreshNodeId = foldl (\m, nd => max m (S nd.nodeId)) 0

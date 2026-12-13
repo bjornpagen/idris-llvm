@@ -74,7 +74,7 @@ buildEntryWrapperST m layouts = do
   initArg <- case m.loopInit of
     Nothing => pure (the (List UOpId) [])
     Just (iTy, iCv) => do
-      ic <- appendFreshNodeST arena 0 iTy 0 [] (InstConst iCv)
+      ic <- appendFreshPureST arena 0 iTy 0 [] (InstConst iCv)
       pure [ic]
   paramIdsVec <- newSTVec (max 4 (length m.origParams))
   forEachST m.origParams (\(ty, mode) => do
@@ -89,16 +89,16 @@ buildEntryWrapperST m layouts = do
   sfp <- emitFrameOpST arena 0 (TInt W64 Signed) FramePush sentBytes [] True
   c0  <- emitConstI64ST arena 0 0
   _   <- emitFrameOpST arena 0 TUnit FrameFieldStore slotBytes [sfp, c0] True
-  callId <- appendFreshNodeST arena nfFrameStack TUnit 0 pIds (InstCall 0 m.frName)
+  callId <- appendFreshStmtST arena nfFrameStack TUnit 0 pIds (InstCall 0 m.frName)
   mR0a <- lookupRegionST arena 0
   whenJustST mR0a (\r0 => putRegionST arena ({ stmts := r0.stmts ++ [callId] } r0))
   retVal <- ifST (retSz > 0)
               (emitFrameOpST arena 0 m.origRetTy FrameFieldLoad 0 [sfp] True)
               (case m.origRetTy of
-                 TSum sid => appendFreshNodeST arena 0 m.origRetTy 0 [] (InstConst (CAtom sid 0))
+                 TSum sid => appendFreshPureST arena 0 m.origRetTy 0 [] (InstConst (CAtom sid 0))
                  _        => emitConstUnitST arena 0)
   _     <- emitFrameOpST arena 0 TUnit FramePop sentBytes [] True
-  retId <- appendFreshNodeST arena 0 TUnit 0 [retVal] InstReturn
+  retId <- appendFreshTermST arena 0 TUnit 0 [retVal] InstReturn
   mR0b  <- lookupRegionST arena 0
   whenJustST mR0b (\r0 => putRegionST arena ({ term := retId } r0))
   freezeFnArenaST arena
@@ -122,7 +122,7 @@ tryInlinePureContST rArm contArgs cfg dfgArena =
                  forEachST (zip r0.params contArgs) (\(p, a) => insertNatMap nodeMap p a)
                  forEachST cfg.nodes (\nd =>
                    unlessST (nd.op == OpParam) $ do
-                     nid <- appendFreshNodeST dfgArena nd.flags nd.ty rArm nd.src nd.instr
+                     nid <- cloneFrameNodeST dfgArena rArm nd
                      insertNatMap nodeMap nd.nodeId nid
                      _ <- pushSTVec clonedIds nid
                      pure ())
@@ -163,7 +163,7 @@ buildRetDispatcherST sccId rtIdx retTy fnsVec conts layouts removedConts = do
     _ <- emitFrameOpST dfgArena rSent TUnit FrameFieldStore 0 [retSlotPtr, vVal] True
     pure ()
   uConst  <- emitConstUnitST dfgArena rSent
-  sentRet <- appendFreshNodeST dfgArena 0 TUnit rSent [uConst] InstReturn
+  sentRet <- appendFreshTermST dfgArena 0 TUnit rSent [uConst] InstReturn
   mRs <- lookupRegionST dfgArena rSent
   whenJustST mRs (\rs => putRegionST dfgArena ({ term := sentRet } rs))
 
@@ -196,12 +196,12 @@ buildRetDispatcherST sccId rtIdx retTy fnsVec conts layouts removedConts = do
 
   -- Default arm: trusted unreachable
   rDef  <- appendFreshRegionST dfgArena (Just 0) RgnSwitchArm [] [] 0
-  unrId <- appendFreshNodeST dfgArena 0 TUnit rDef [] (InstUnreachable True)
+  unrId <- appendFreshTermST dfgArena 0 TUnit rDef [] (InstUnreachable True)
   mRd   <- lookupRegionST dfgArena rDef
   whenJustST mRd (\rd => putRegionST dfgArena ({ term := unrId } rd))
 
   let allArms = (0, rSent) :: contArms
-  swId <- appendFreshNodeST dfgArena 0 TUnit 0 [tagId] (InstSwitch allArms rDef)
+  swId <- appendFreshTermST dfgArena 0 TUnit 0 [tagId] (InstSwitch allArms rDef)
   mR0  <- lookupRegionST dfgArena 0
   whenJustST mR0 (\r0 => putRegionST dfgArena ({ term := swId } r0))
   freezeFnArenaST dfgArena
@@ -293,9 +293,8 @@ peelAccumLoopInPlaceST frFg =
             whenST (nd.op == OpJump && nd.arg == ArgJump loopR) $ do
               inN <- testBitST inLoopNdBS nd.nodeId
               whenST inN $
-                putNodeST arena ({ flags := nfMustTail .|. nfFrameStack
-                                 , ty := TUnit
-                                 , instr := InstTailCall 0 frFg.fnName } nd))
+                putNodeST arena (mkTermNode nd.nodeId (nfMustTail .|. nfFrameStack)
+                  TUnit nd.home nd.src (InstTailCall 0 frFg.fnName)).node)
           forEachST frFg.regions (\r => do
             inR <- testBitST inLoopRgnBS r.rgnId
             ifST inR
@@ -329,22 +328,21 @@ rewriteFrReturnsST sccId selfMem memMap retTysVec frFg0 = do
               retArg <- case tn.src of
                           (v :: _) => pure v
                           []       => emitConstUnitST arena rid
-              putNodeST arena (MkUOpNode rn.term (nfMustTail .|. nfFrameStack) TUnit rid [retArg] (InstTailCall 0 retDisp))
+              putNodeST arena (mkTermNode rn.term (nfMustTail .|. nfFrameStack) TUnit rid [retArg] (InstTailCall 0 retDisp)).node
             (OpTailCall, ArgCall fid nm) =>
               case smLookup nm memMap of
                 Just callee => do
                   newSrc <- case callee.loopInit of
                     Nothing => pure tn.src
                     Just (iTy, iCv) => do
-                      ic <- appendFreshNodeST arena 0 iTy rid [] (InstConst iCv)
+                      ic <- appendFreshPureST arena 0 iTy rid [] (InstConst iCv)
                       pure (ic :: tn.src)
-                  putNodeST arena ({ src := newSrc
-                                   , instr := InstTailCall 0 callee.frName
-                                   , flags := tn.flags .|. nfMustTail .|. nfFrameStack } tn)
+                  putNodeST arena (mkTermNode tn.nodeId (tn.flags .|. nfMustTail .|. nfFrameStack)
+                    TUnit rid newSrc (InstTailCall 0 callee.frName)).node
                 Nothing =>
                   unlessST (nm == selfMem.frName) $ do
-                    putNodeST arena ({ instr := InstCall fid nm, ty := selfMem.origRetTy
-                                     , flags := tn.flags .&. complement nfMustTail } tn)
+                    putNodeST arena (mkStmtNode tn.nodeId (tn.flags .&. complement nfMustTail)
+                      selfMem.origRetTy rid tn.src (InstCall fid nm)).node
                     tcId <- emitFrameTailCallST arena rid [rn.term] retDisp
                     putRegionST arena ({ stmts := rn.stmts ++ [rn.term], term := tcId } rn)
             _ => pure ())))

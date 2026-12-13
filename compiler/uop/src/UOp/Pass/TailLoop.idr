@@ -58,80 +58,6 @@ nextRegionIdT fg = go 0 fg.regions
     go acc [] = acc
     go acc (r :: rs) = go (max acc (S r.rgnId)) rs
 
-||| Exhaustive role-checked node constructor over the closed 45-op `Instruction`
-||| sum, routing every instruction through `mkParamNode`/`mkPureNode`/`mkStmtNode`/
-||| `mkTermNode` and soundly normalizing untrusted `InstUnreachable False` to crash.
-public export
-mkCheckedUOpNode : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> UOpNode
-mkCheckedUOpNode nid _  ty home _    (InstParam slot mode)   = (mkParamNode nid ty home slot mode).node
-mkCheckedUOpNode nid fl ty home srcs (InstConst c)           = (mkPureNode nid fl ty home srcs (InstConst c)).node
-mkCheckedUOpNode nid fl ty home srcs (InstAlu a)             = (mkPureNode nid fl ty home srcs (InstAlu a)).node
-mkCheckedUOpNode nid fl ty home srcs (InstCast c)            = (mkPureNode nid fl ty home srcs (InstCast c)).node
-mkCheckedUOpNode nid fl ty home srcs InstWhere               = (mkPureNode nid fl ty home srcs InstWhere).node
-mkCheckedUOpNode nid fl ty home srcs (InstField s c f)       = (mkPureNode nid fl ty home srcs (InstField s c f)).node
-mkCheckedUOpNode nid fl ty home srcs InstTag                 = (mkPureNode nid fl ty home srcs InstTag).node
-mkCheckedUOpNode nid fl ty home srcs InstArrayIndex          = (mkPureNode nid fl ty home srcs InstArrayIndex).node
-mkCheckedUOpNode nid fl ty home srcs (InstArrayView rk)      = (mkPureNode nid fl ty home srcs (InstArrayView rk)).node
-mkCheckedUOpNode nid fl ty home srcs (InstGuard g c l)       = (mkStmtNode nid fl ty home srcs (InstGuard g c l)).node
-mkCheckedUOpNode nid fl ty home srcs (InstJoin r)            = (mkStmtNode nid fl ty home srcs (InstJoin r)).node
-mkCheckedUOpNode nid fl ty home srcs (InstLoop r)            = (mkStmtNode nid fl ty home srcs (InstLoop r)).node
-mkCheckedUOpNode nid fl ty home srcs (InstCon s c m)         = (mkStmtNode nid fl ty home srcs (InstCon s c m)).node
-mkCheckedUOpNode nid fl ty home srcs (InstLambda c r)        = (mkStmtNode nid fl ty home srcs (InstLambda c r)).node
-mkCheckedUOpNode nid fl ty home srcs InstApply               = (mkStmtNode nid fl ty home srcs InstApply).node
-mkCheckedUOpNode nid fl ty home srcs (InstMemoDelay f r)     = (mkStmtNode nid fl ty home srcs (InstMemoDelay f r)).node
-mkCheckedUOpNode nid fl ty home srcs (InstMemoForce m l)     = (mkStmtNode nid fl ty home srcs (InstMemoForce m l)).node
-mkCheckedUOpNode nid fl ty home srcs (InstArrayBuild k r)    = (mkStmtNode nid fl ty home srcs (InstArrayBuild k r)).node
-mkCheckedUOpNode nid fl ty home srcs (InstRange a r)         = (mkStmtNode nid fl ty home srcs (InstRange a r)).node
-mkCheckedUOpNode nid fl ty home srcs (InstReduce a r)        = (mkStmtNode nid fl ty home srcs (InstReduce a r)).node
-mkCheckedUOpNode nid fl ty home srcs (InstBarrier s)         = (mkStmtNode nid fl ty home srcs (InstBarrier s)).node
-mkCheckedUOpNode nid fl ty home srcs (InstAlloc k)           = (mkStmtNode nid fl ty home srcs (InstAlloc k)).node
-mkCheckedUOpNode nid fl ty home srcs (InstLoad m)            = (mkStmtNode nid fl ty home srcs (InstLoad m)).node
-mkCheckedUOpNode nid fl ty home srcs (InstStore m)           = (mkStmtNode nid fl ty home srcs (InstStore m)).node
-mkCheckedUOpNode nid fl ty home srcs (InstExchange s h)      = (mkStmtNode nid fl ty home srcs (InstExchange s h)).node
-mkCheckedUOpNode nid fl ty home srcs (InstArrayUpdate r)     = (mkStmtNode nid fl ty home srcs (InstArrayUpdate r)).node
-mkCheckedUOpNode nid fl ty home srcs (InstShuffle m)         = (mkStmtNode nid fl ty home srcs (InstShuffle m)).node
-mkCheckedUOpNode nid fl ty home srcs (InstAsyncCopy k)       = (mkStmtNode nid fl ty home srcs (InstAsyncCopy k)).node
-mkCheckedUOpNode nid fl ty home srcs InstDup                 = (mkStmtNode nid fl ty home srcs InstDup).node
-mkCheckedUOpNode nid fl ty home srcs (InstDrop k)            = (mkStmtNode nid fl ty home srcs (InstDrop k)).node
-mkCheckedUOpNode nid fl ty home srcs InstIsUnique            = (mkStmtNode nid fl ty home srcs InstIsUnique).node
-mkCheckedUOpNode nid fl ty home srcs InstReset               = (mkStmtNode nid fl ty home srcs InstReset).node
-mkCheckedUOpNode nid fl ty home srcs (InstReuse s c m)       = (mkStmtNode nid fl ty home srcs (InstReuse s c m)).node
-mkCheckedUOpNode nid fl ty home srcs (InstHole k)            = (mkStmtNode nid fl ty home srcs (InstHole k)).node
-mkCheckedUOpNode nid fl ty home srcs (InstFrameOp k n)       = (mkStmtNode nid fl ty home srcs (InstFrameOp k n)).node
-mkCheckedUOpNode nid fl ty home srcs (InstCall i nm)         = (mkStmtNode nid fl ty home srcs (InstCall i nm)).node
-mkCheckedUOpNode nid fl ty home srcs (InstExtCall i nm)      = (mkStmtNode nid fl ty home srcs (InstExtCall i nm)).node
-mkCheckedUOpNode nid fl ty home srcs (InstSwitch a d)        = (mkTermNode nid fl ty home srcs (InstSwitch a d)).node
-mkCheckedUOpNode nid fl ty home srcs (InstWait r c)          = (mkTermNode nid fl ty home srcs (InstWait r c)).node
-mkCheckedUOpNode nid fl ty home srcs (InstTailCall i nm)     = (mkTermNode nid fl ty home srcs (InstTailCall i nm)).node
-mkCheckedUOpNode nid fl ty home srcs InstReturn              = (mkTermNode nid fl ty home srcs InstReturn).node
-mkCheckedUOpNode nid fl ty home srcs (InstJump r)            = (mkTermNode nid fl ty home srcs (InstJump r)).node
-mkCheckedUOpNode nid fl ty home srcs (InstCrash c l)         = (mkTermNode nid fl ty home srcs (InstCrash c l)).node
-mkCheckedUOpNode nid fl ty home srcs (InstUnreachable True)  = (mkTermNode nid fl ty home srcs (InstUnreachable True)).node
-mkCheckedUOpNode nid fl ty home srcs (InstUnreachable False) =
-  (mkTermNode nid fl ty home srcs (InstCrash CrashPremiseFalse (MkLoc "" 0 0))).node
-
-public export
-appendFreshNode : Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> FnGraph -> (UOpId, FnGraph)
-appendFreshNode flags ty home srcs ins fg =
-  let nid = nextNodeIdT fg
-      nd  = mkCheckedUOpNode nid flags ty home srcs ins
-  in (nid, { nodes := fg.nodes ++ [nd] } fg)
-
-public export
-updateNodeT : UOpNode -> FnGraph -> FnGraph
-updateNodeT nd fg = { nodes := go fg.nodes } fg
-  where
-    go : List UOpNode -> List UOpNode
-    go [] = [nd]
-    go (x :: xs) = if x.nodeId == nd.nodeId then nd :: xs else x :: go xs
-
-public export
-updateRegionT : RegionNode -> FnGraph -> FnGraph
-updateRegionT rn fg = { regions := go fg.regions } fg
-  where
-    go : List RegionNode -> List RegionNode
-    go [] = [rn]
-    go (x :: xs) = if x.rgnId == rn.rgnId then rn :: xs else x :: go xs
 
 public export
 insertAfterIdx : Nat -> a -> List a -> List a
@@ -253,13 +179,15 @@ appendFreshTermST arena flags ty home srcs ins {ok} {trOk} = do
   nid <- allocFreshNodeIdST arena
   appendCheckedNodeST arena (mkTermNode nid flags ty home srcs ins {ok} {trOk})
 
+-- Frame cloning must preserve flags even on nested binders.
 public export
-appendFreshNodeST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> ST s UOpId
-appendFreshNodeST arena flags ty home srcs ins = do
-  nid <- allocFreshNodeIdST arena
-  insertNatMap arena.nodeMap nid (mkCheckedUOpNode nid flags ty home srcs ins)
-  _ <- pushSTVec arena.nodeOrder nid
-  pure nid
+cloneFrameNodeST : STFnArena s -> RegionId -> UOpNode -> ST s UOpId
+cloneFrameNodeST arena home nd with (exitAllowed nd.instr) proof allowed
+  _ | False = appendFreshTermST arena nd.flags nd.ty home nd.src
+                (InstCrash CrashPremiseFalse (MkLoc "" 0 0))
+  _ | True = do
+    nid <- allocFreshNodeIdST arena
+    appendCheckedNodeST arena (relocateNode nid home nd (rewrite allowed in ()))
 
 public export
 appendFreshRootRegionST : STFnArena s -> List UOpId -> List UOpId -> UOpId -> ST s RegionId
@@ -568,13 +496,25 @@ record StateLoopInfo where
   initStateId : UOpId
   loopStateId : UOpId
 
+-- Destination holes introduce a statement. A constant accumulator does
+-- not. The seed fixes the instruction, type and entry placement together.
 public export
-wrapFnBodyInStateLoopST : STFnArena s -> Ty -> OwnershipMode -> Instruction -> Bool -> ST s StateLoopInfo
-wrapFnBodyInStateLoopST arena stateTy stateMode ins addInitStmt = do
+data LoopSeed = Destination Ty | IdentityValue ConstVal OwnershipMode
+
+public export
+wrapFnBodyInStateLoopST : STFnArena s -> LoopSeed -> ST s StateLoopInfo
+wrapFnBodyInStateLoopST arena seed = do
   loopR <- readSTRef arena.rootRef
   newRootR <- readSTRef arena.nextRgn
   writeSTRef arena.nextRgn (S newRootR)
-  initStateId <- appendFreshNodeST arena 0 stateTy newRootR [] ins
+  (initStateId, stateTy, stateMode, initial) <- case seed of
+    Destination result => do
+      let hole = THolePtr result
+      u <- appendFreshStmtST arena 0 hole newRootR [] (InstHole HoleRoot)
+      pure (u, hole, Owned, [u])
+    IdentityValue k mode => do
+      u <- appendFreshPureST arena 0 (constTy k) newRootR [] (InstConst k)
+      pure (u, constTy k, mode, [])
   ps <- readSTRef arena.paramsRef
   entryParamsVec <- newSTVec (max 4 (length ps))
   idxRef <- newSTRef (the Nat 0)
@@ -588,8 +528,7 @@ wrapFnBodyInStateLoopST arena stateTy stateMode ins addInitStmt = do
   let initArgs = initStateId :: entryParams
   loopOpId <- appendFreshStmtST arena nfTrmcLoop TUnit newRootR initArgs (InstLoop loopR)
   jumpId   <- appendFreshTermST arena 0 TUnit newRootR initArgs (InstJump loopR)
-  let entryStmts = if addInitStmt then [initStateId, loopOpId] else [loopOpId]
-  let entryRn = mkRootRegion newRootR entryParams entryStmts jumpId
+  let entryRn = mkRootRegion newRootR entryParams (initial ++ [loopOpId]) jumpId
   loopStateId <- appendFreshParamST arena stateTy loopR 0 stateMode
   mLoopRn <- lookupRegionST arena loopR
   whenJustST mLoopRn (\loopRn => do

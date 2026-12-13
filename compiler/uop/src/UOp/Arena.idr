@@ -495,59 +495,21 @@ Eq FnGraph where
 -- reserved read-only passes that destructure/update graphs directly; new and
 -- writable builders/passes should construct nodes through these checked APIs.)
 
+-- Only a terminal instruction can claim that control never arrives.
+-- Dynamic clones use the same decision as the erased builder constraint.
 public export
-InstTrustedUnreachable : Instruction -> Type
-InstTrustedUnreachable (InstUnreachable False) = Void
-InstTrustedUnreachable _                       = ()
+exitAllowed : Instruction -> Bool
+exitAllowed (InstUnreachable False) = False
+exitAllowed _ = True
 
 public export
-nonTermAlwaysTrustedUnr : (ins : Instruction) -> Not (opRole (instructionOp ins) = RoleTerm) ->
-                          InstTrustedUnreachable ins
-nonTermAlwaysTrustedUnr (InstUnreachable False) neq = void (neq Refl)
-nonTermAlwaysTrustedUnr (InstUnreachable True)  _   = ()
-nonTermAlwaysTrustedUnr (InstConst _)           _   = ()
-nonTermAlwaysTrustedUnr (InstParam _ _)         _   = ()
-nonTermAlwaysTrustedUnr (InstAlu _)             _   = ()
-nonTermAlwaysTrustedUnr (InstCast _)            _   = ()
-nonTermAlwaysTrustedUnr InstWhere               _   = ()
-nonTermAlwaysTrustedUnr (InstGuard _ _ _)       _   = ()
-nonTermAlwaysTrustedUnr (InstJoin _)            _   = ()
-nonTermAlwaysTrustedUnr (InstLoop _)            _   = ()
-nonTermAlwaysTrustedUnr (InstSwitch _ _)        _   = ()
-nonTermAlwaysTrustedUnr (InstWait _ _)          _   = ()
-nonTermAlwaysTrustedUnr (InstCon _ _ _)         _   = ()
-nonTermAlwaysTrustedUnr (InstField _ _ _)       _   = ()
-nonTermAlwaysTrustedUnr InstTag                 _   = ()
-nonTermAlwaysTrustedUnr (InstLambda _ _)        _   = ()
-nonTermAlwaysTrustedUnr InstApply               _   = ()
-nonTermAlwaysTrustedUnr (InstMemoDelay _ _)     _   = ()
-nonTermAlwaysTrustedUnr (InstMemoForce _ _)     _   = ()
-nonTermAlwaysTrustedUnr (InstArrayBuild _ _)    _   = ()
-nonTermAlwaysTrustedUnr InstArrayIndex          _   = ()
-nonTermAlwaysTrustedUnr (InstArrayView _)       _   = ()
-nonTermAlwaysTrustedUnr (InstRange _ _)         _   = ()
-nonTermAlwaysTrustedUnr (InstReduce _ _)        _   = ()
-nonTermAlwaysTrustedUnr (InstBarrier _)         _   = ()
-nonTermAlwaysTrustedUnr (InstAlloc _)           _   = ()
-nonTermAlwaysTrustedUnr (InstLoad _)            _   = ()
-nonTermAlwaysTrustedUnr (InstStore _)           _   = ()
-nonTermAlwaysTrustedUnr (InstExchange _ _)      _   = ()
-nonTermAlwaysTrustedUnr (InstArrayUpdate _)     _   = ()
-nonTermAlwaysTrustedUnr (InstShuffle _)         _   = ()
-nonTermAlwaysTrustedUnr (InstAsyncCopy _)       _   = ()
-nonTermAlwaysTrustedUnr InstDup                 _   = ()
-nonTermAlwaysTrustedUnr (InstDrop _)            _   = ()
-nonTermAlwaysTrustedUnr InstIsUnique            _   = ()
-nonTermAlwaysTrustedUnr InstReset               _   = ()
-nonTermAlwaysTrustedUnr (InstReuse _ _ _)       _   = ()
-nonTermAlwaysTrustedUnr (InstHole _)            _   = ()
-nonTermAlwaysTrustedUnr (InstFrameOp _ _)       _   = ()
-nonTermAlwaysTrustedUnr (InstCall _ _)          _   = ()
-nonTermAlwaysTrustedUnr (InstTailCall _ _)      _   = ()
-nonTermAlwaysTrustedUnr (InstExtCall _ _)       _   = ()
-nonTermAlwaysTrustedUnr InstReturn              _   = ()
-nonTermAlwaysTrustedUnr (InstJump _)            _   = ()
-nonTermAlwaysTrustedUnr (InstCrash _ _)         _   = ()
+InstTrustedUnreachable : Instruction -> Type
+InstTrustedUnreachable ins = if exitAllowed ins then () else Void
+
+public export
+TrustFor : OpRole -> Instruction -> Type
+TrustFor RoleTerm ins = InstTrustedUnreachable ins
+TrustFor _ _ = ()
 
 ||| Role-checked `UOpNode` proving the instruction matches its declared `OpRole`
 ||| and is never an untrusted `OpUnreachable`.
@@ -556,7 +518,7 @@ record CheckedNode (role : OpRole) where
   constructor MkCheckedNode
   node          : UOpNode
   0 roleMatches : opRole node.op = role
-  0 trustedUnr  : InstTrustedUnreachable node.instr
+  0 trustedUnr  : TrustFor role node.instr
 
 public export
 mkParamNode : UOpId -> Ty -> RegionId -> Nat -> OwnershipMode -> CheckedNode RoleParam
@@ -567,15 +529,13 @@ public export
 mkPureNode : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
              {auto 0 ok : opRole (instructionOp ins) = RolePure} -> CheckedNode RolePure
 mkPureNode nid fl ty home srcs ins {ok} =
-  MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok
-    (nonTermAlwaysTrustedUnr ins (\eq => case trans (sym ok) eq of Refl impossible))
+  MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok ()
 
 public export
 mkStmtNode : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
              {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> CheckedNode RoleStmt
 mkStmtNode nid fl ty home srcs ins {ok} =
-  MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok
-    (nonTermAlwaysTrustedUnr ins (\eq => case trans (sym ok) eq of Refl impossible))
+  MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok ()
 
 public export
 mkTermNode : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
@@ -583,6 +543,22 @@ mkTermNode : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instructi
              {auto 0 trOk : InstTrustedUnreachable ins} -> CheckedNode RoleTerm
 mkTermNode nid fl ty home srcs ins {ok} {trOk} =
   MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok trOk
+
+-- Relocation preserves the exact role and all instruction data.
+-- The only dynamic admission is the same exit condition as on the wire.
+export
+relocateNode : UOpId -> RegionId -> (n : UOpNode) ->
+               (0 ok : InstTrustedUnreachable n.instr) -> CheckedNode (opRole n.op)
+relocateNode nid home (MkUOpNode _ fl ty _ ss ins) ok =
+  MkCheckedNode (MkUOpNode nid fl ty home ss ins) Refl
+    (trustAtRole (opRole (instructionOp ins)) ins ok)
+  where
+    0 trustAtRole : (r : OpRole) -> (i : Instruction) ->
+                    InstTrustedUnreachable i -> TrustFor r i
+    trustAtRole RoleTerm _ p = p
+    trustAtRole RoleStmt _ _ = ()
+    trustAtRole RolePure _ _ = ()
+    trustAtRole RoleParam _ _ = ()
 
 public export
 mkRootRegion : RegionId -> List UOpId -> List UOpId -> UOpId -> RegionNode
@@ -2038,8 +2014,7 @@ checkFnAt ph ix fg families = do
           else Left (ErrTypeMismatch nd.nodeId "return expects 0 or 1 val")
         InstJump _ => Right ()
         InstCrash _ _ => Right ()
-        InstUnreachable True => Right ()
-        InstUnreachable False => Left (ErrUntrustedUnreachable nd.nodeId)
+        InstUnreachable _ => Right ()
 
     checkNode : NodeMap -> SM.SortedMap RegionId RegionNode ->
                 Scopes -> SS.SortedSet UOpId -> UOpNode -> Either VerifyError ()
@@ -2056,9 +2031,7 @@ checkFnAt ph ix fg families = do
       if opRole nd.op == RoleStmt && not isPureExt && not (SS.contains nd.nodeId stmtSet)
         then Left (ErrFloatingStmt nd.op nd.nodeId)
         else Right ()
-      case nd.arg of
-        ArgUnreachable False => Left (ErrUntrustedUnreachable nd.nodeId)
-        _ => Right ()
+      if exitAllowed nd.instr then Right () else Left (ErrUntrustedUnreachable nd.nodeId)
       Just scope <- pure (SM.lookup nd.home scopes) | Nothing => Left (ErrMissingRegion nd.home)
       tys <- operands scope nd.src
       checkNodeTypes nodeMap rgnMap scope.returns nd tys

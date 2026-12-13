@@ -288,7 +288,7 @@ removeCallAndAppendST arena rid callId extraStmts = do
 lowerAnalyzedSingleLoopST : FnGraph -> TrmcAnalysis s -> ST s FnGraph
 lowerAnalyzedSingleLoopST fg0 an = do
   let holeTy = THolePtr fg0.retTy
-  lp <- wrapFnBodyInStateLoopST an.arena holeTy Owned (InstHole HoleRoot) True
+  lp <- wrapFnBodyInStateLoopST an.arena (Destination fg0.retTy)
   removedBS <- newSTBitSet an.nCap
   forRangeST 0 an.armCnt (\i => do
     Just arm <- readSTVec an.armsVec i | Nothing => pure ()

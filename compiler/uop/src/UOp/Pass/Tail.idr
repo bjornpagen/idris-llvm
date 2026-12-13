@@ -375,9 +375,8 @@ lowerAccumInFnST fg0 =
          (False, Just aop) =>
            ifST (armCnt == 0) (pure Nothing) $ do
              let big = isBigAccum aop
-             let idConst = accumIdentityConst aop
-             lp <- wrapFnBodyInStateLoopST arena fg0.retTy (if big then Owned else Borrow)
-                     (InstConst idConst) False
+             lp <- wrapFnBodyInStateLoopST arena (IdentityValue (accumIdentityConst aop)
+                     (if big then Owned else Borrow))
              removedBS <- newSTBitSet nCap
              forRangeST 0 armCnt (\i => do
                mArm <- readSTVec armsVec i
@@ -392,7 +391,7 @@ lowerAccumInFnST fg0 =
                        mDn <- lookupNodeST arena dId
                        whenJustST mDn (\dNd => putNodeST arena ({ src := [lp.loopStateId] } dNd))
                      Nothing => do
-                       dropAcc <- appendFreshNodeST arena 0 TUnit arm.rgnId [lp.loopStateId] (InstDrop DropFull)
+                       dropAcc <- appendFreshStmtST arena 0 TUnit arm.rgnId [lp.loopStateId] (InstDrop DropFull)
                        mArn <- lookupRegionST arena arm.rgnId
                        whenJustST mArn (\arn =>
                          let stmts1 = case findStmtIdx arm.combId arn.stmts of
@@ -408,14 +407,18 @@ lowerAccumInFnST fg0 =
                    rewriteTermToJumpST arena arn.term arm.combId callArgs lp.loopR)
                  setBitST removedBS arm.callId))
              rewriteStateLoopExitsST arena fnRetBS lp (testBitST armRgnBS) (\rid, val, fromCall => do
-               finalId <- appendFreshNodeST arena 0 (accumTy aop) rid [lp.loopStateId, val] (accumInstr aop)
+               let args = [lp.loopStateId, val]
+               finalId <- case aop of
+                 WordAccum w sign op _ _ => appendFreshPureST arena 0 (TInt w sign) rid args (InstAlu op)
+                 AccBigAdd => appendFreshStmtST arena 0 TBig rid args (accumInstr AccBigAdd)
+                 AccBigMul => appendFreshStmtST arena 0 TBig rid args (accumInstr AccBigMul)
                ifST (not big) (pure finalId) $ do
-                 dropAcc <- appendFreshNodeST arena 0 TUnit rid [lp.loopStateId] (InstDrop DropFull)
+                 dropAcc <- appendFreshStmtST arena 0 TUnit rid [lp.loopStateId] (InstDrop DropFull)
                  needDropVal <- ifST fromCall (pure True) $ do
                    mVn <- lookupNodeST arena val
                    pure (case mVn of Just vn => vn.op /= OpConst; Nothing => False)
                  extraDrops <- ifST needDropVal
-                   (do dv <- appendFreshNodeST arena 0 TUnit rid [val] (InstDrop DropFull); pure [dv])
+                   (do dv <- appendFreshStmtST arena 0 TUnit rid [val] (InstDrop DropFull); pure [dv])
                    (pure (the (List UOpId) []))
                  mRn <- lookupRegionST arena rid
                  whenJustST mRn (\rn =>
