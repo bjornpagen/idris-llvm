@@ -81,9 +81,9 @@ initList [] = []
 initList [_] = []
 initList (x :: xs) = x :: initList xs
 
-markTailCallsInFnST : StrMap (Ty, Nat) -> FnGraph -> ST s (FnGraph, Nat)
+markTailCallsInFnST : StrMap (Ty, Nat) -> FnGraph -> ST s FnGraph
 markTailCallsInFnST sigMap fg0 =
-  ifST (isNil fg0.nodes) (pure (fg0, 0)) $ do
+  ifST (not (any (\n => n.op == OpCall || n.op == OpTailCall) fg0.nodes)) (pure fg0) $ do
     arena   <- loadFnArenaST fg0
     nCap0   <- readSTRef arena.nextNode
     rCap0   <- readSTRef arena.nextRgn
@@ -93,7 +93,6 @@ markTailCallsInFnST sigMap fg0 =
     fnRetBS   <- computeFnRetRgnsST arena.rgnMap fg0.regions rCap
     removedBS <- newSTBitSet nCap
     hasRemRef <- newSTRef False
-    markedRef <- newSTRef (the Nat 0)
     forEachST fg0.regions (\rn0 => do
       isFr <- testBitST fnRetBS rn0.rgnId
       whenST isFr $ do
@@ -115,31 +114,25 @@ markTailCallsInFnST sigMap fg0 =
                                        , flags := termNd.flags .|. nfMustTail } termNd)
                       putRegionST arena ({ stmts := initList rn.stmts } rn)
                       setBitST removedBS retVal
-                      writeSTRef hasRemRef True
-                      modifySTRef markedRef S)
+                      writeSTRef hasRemRef True)
               (OpTailCall, _) =>
                 whenST (not (hasFlag termNd.flags nfMustTail) && calleeCompatibleMap sigMap fg0.retTy termNd) $ do
                   putNodeST arena ({ flags := termNd.flags .|. nfMustTail } termNd)
-                  modifySTRef markedRef S
               _ => pure ())))
     hasRem <- readSTRef hasRemRef
-    fgOut  <- ifST hasRem (compactFnArenaST arena removedBS) (freezeFnArenaST arena)
-    marked <- readSTRef markedRef
-    pure (fgOut, marked)
+    ifST hasRem (compactFnArenaST arena removedBS) (freezeFnArenaST arena)
 
-public export
-runTailCallMarking : UIRModule -> (UIRModule, Nat)
-runTailCallMarking mod = runST (\s => do
+export
+exposeTailCalls : UIRModule -> UIRModule
+exposeTailCalls mod = runST (\s => do
   let sigMap = buildFnSigMap mod.fns smEmpty
   outVec <- newSTVec (max 4 (length mod.fns))
-  cntRef <- newSTRef (the Nat 0)
   forEachST mod.fns (\fg => do
-    (fg1, c) <- markTailCallsInFnST {s} sigMap fg
+    fg1 <- markTailCallsInFnST {s} sigMap fg
     _ <- pushSTVec outVec fg1
-    modifySTRef cntRef (+ c))
+    pure ())
   fns' <- toListSTVec outVec
-  cnt  <- readSTRef cntRef
-  pure ({ fns := fns' } mod, cnt))
+  pure ({ fns := fns' } mod))
 
 -- 2. Associative + commutative accumulator loop lowering (`AccumLoop`, ZERO strings!)
 
@@ -440,18 +433,22 @@ lowerAccumInFnST fg0 =
 
 public export
 runTailPassWithStats : UIRModule -> LayoutTable -> (UIRModule, TailStats)
-runTailPassWithStats mod0 layouts =
-  let (mod1, marked) = runTailCallMarking mod0
-      multiSccMap    = computeMultiFnSccSet mod1
+runTailPassWithStats mod1 layouts =
+  let multiSccMap    = computeMultiFnSccSet mod1
       usedNames0     = foldl (\m, f => smInsert f.fnName () m) smEmpty mod1.fns
   in runST (\s => do
     (cTbl, lTbl) <- buildSumTablesST {s} mod1 layouts
     usedRef <- newSTRef usedNames0
     outVec  <- newSTVec (max 4 (length mod1.fns))
+    markedRef <- newSTRef (the Nat 0)
     selfRef <- newSTRef (the Nat 0)
     trmcRef <- newSTRef (the Nat 0)
     accRef  <- newSTRef (the Nat 0)
     forEachST mod1.fns (\fg => do
+      -- Count surviving transfers. A borrowed argument with a local owner
+      -- may have required a continuation during reference counting.
+      modifySTRef markedRef (\acc => foldl (\k, n =>
+        if n.op == OpTailCall && hasFlag n.flags nfMustTail then S k else k) acc fg.nodes)
       let inMulti = isJust (smLookup fg.fnName multiSccMap)
       ifST inMulti
         (do mAcc <- lowerAccumInFnST fg
@@ -478,6 +475,7 @@ runTailPassWithStats mod0 layouts =
                       Just fgS => do _ <- pushSTVec outVec fgS; modifySTRef selfRef S
                       Nothing  => do _ <- pushSTVec outVec fg; pure ()))
     fns'    <- toListSTVec outVec
+    marked <- readSTRef markedRef
     selfCnt <- readSTRef selfRef
     trmcCnt <- readSTRef trmcRef
     accCnt  <- readSTRef accRef

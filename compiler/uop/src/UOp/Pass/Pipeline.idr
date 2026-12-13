@@ -2,8 +2,8 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Complete pure Idris 2 middle-end pipeline:
 |||   PreDefunc -> Defunc -> Demand -> Inline -> Transitions -> Arrays+Rangeify
-|||   -> Rewrite+Zone -> MemoizeCafs -> StrWriter -> Layout -> StaticPromote -> Borrow -> Perceus+FBIP
-|||   -> Tail -> Frames
+|||   -> Rewrite+Zone -> MemoizeCafs -> StrWriter -> Layout -> StaticPromote -> Tail transfers
+|||   -> Borrow -> Perceus+FBIP -> Loops -> Frames
 ||| with phase-indexed witnesses through the final emission boundary.
 module UOp.Pass.Pipeline
 

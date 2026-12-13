@@ -6,6 +6,7 @@
 ||| promise verification, and top-level `runMemoryPass` orchestration on `Linear.ST`.
 module UOp.Pass.Perceus
 
+import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.String
@@ -21,6 +22,7 @@ import UOp.Pass.Demand
 import UOp.Pass.Layout
 import UOp.Pass.InlineUtil
 import UOp.Pass.Rewrite
+import UOp.Pass.Tail
 import public UOp.Pass.Borrow
 import public UOp.Pass.PerceusLive
 
@@ -305,7 +307,9 @@ runPerceusForScopeST fnParamsMap idx env scopeRoot = do
                 consumeWithPred r termRoles owned (testBitST borAtTail)
                 ifST demote
                   (do dropDeadKeepMask r owned (Just borAtTail)
-                      insertST env.nodeTbl termCopy.nodeId ({ instr := InstCall fn nm, ty := env.retTy } termCopy)
+                      insertST env.nodeTbl termCopy.nodeId
+                        ({ instr := InstCall fn nm, ty := env.retTy,
+                           flags := termCopy.flags .&. complement nfMustTailBit } termCopy)
                       _ <- pushSTVec outStmts rn.term
                       retId <- appendNodeST env 0 TUnit r [rn.term] InstReturn
                       dropDeadKeepMask r owned Nothing
@@ -1002,12 +1006,13 @@ runMemoryModule mod layouts borrowCnt =
     fns' <- toListSTVec outFns; st <- readMemStats borrowCnt counters
     pure ({ fns := fns' } mod, st))
 
-||| Full memory pass: dead-parameter stripping -> interprocedural borrow inference
-||| -> floating heap-read anchoring -> Perceus DUP/DROP insertion -> FBIP Reset/Reuse pairing.
+||| Expose tail transfers before choosing ownership. Borrowing a fresh value
+||| across a returned call would require a drop on the way back, turning a
+||| constant-space recursion into a chain of live owners and frames.
 public export
 runMemoryPassWithStats : UIRModule -> LayoutTable -> (UIRModule, MemoryStats)
 runMemoryPassWithStats mod layouts =
-  let mod0 = eliminateDeadParams mod
+  let mod0 = exposeTailCalls (eliminateDeadParams mod)
       (mod1, bCount) = runBorrowInference mod0 layouts
   in runMemoryModule mod1 layouts bCount
 
