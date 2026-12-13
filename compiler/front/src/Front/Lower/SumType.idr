@@ -138,9 +138,6 @@ unionMember ty info =
   let fields = if ty == TUnit then [] else [ty]
   in find (\ci => ci.fieldTys == fields) info.ctors
 
--- Compare a repeated constructor to its ancestors on this path. An exact
--- repeat reuses the reserved layout. A descending argument can represent
--- a finite nesting of arbitrary depth, even in a very large closed type.
 grows : TypeArguments -> TypeArguments -> Bool
 grows before after = go False before after
   where
@@ -149,6 +146,20 @@ grows before after = go False before after
     go larger (x :: xs) (y :: ys) =
       if x == y then go larger xs ys else properSubterm x y && go True xs ys
     go _ _ _ = False
+
+-- An input container can hold a tree whose children use the same
+-- container at a larger type. The first embedding records that change.
+-- Only another extension of that very chain witnesses repeated growth.
+-- Exact cycles have already closed through the reserved layout.
+visitLayout : TypeArguments -> List LayoutVisit -> Maybe LayoutVisit
+visitLayout args = walk (Initial args)
+  where
+    walk : LayoutVisit -> List LayoutVisit -> Maybe LayoutVisit
+    walk visit [] = Just visit
+    walk visit (Initial old :: rest) =
+      walk (if grows old args then Extended args else visit) rest
+    walk visit (Extended old :: rest) =
+      if grows old args then Nothing else walk visit rest
 
 mutual
   lowerTypeFnUnion : FC -> Name -> List ClosedTerm -> ClosedTerm -> LowerM Ty
@@ -285,8 +296,8 @@ mutual
               Just sid => ok sid
               Nothing => do
                 let parents = fromMaybe [] (NameMap.lookup fullN st.openSums)
-                False <- pure (any (\p => grows p args) parents)
-                  | True => failE (refuse RefPolymorphism fc ("recursive layout grows in " ++ show fullN)
+                Just visit <- pure (visitLayout args parents)
+                  | Nothing => failE (refuse RefPolymorphism fc ("recursive layout grows in " ++ show fullN)
                                   "keep recursive data type parameters regular instead of growing them")
                 let sid = st.nextSum
                 let dcons = fromMaybe [] mCons
@@ -295,7 +306,7 @@ mutual
                   | Left err => failE err
                 put LSt ({ nextSum := S sid
                          , sumIdMap $= insert key sid
-                         , openSums $= NameMap.insert fullN (args :: parents)
+                         , openSums $= NameMap.insert fullN (visit :: parents)
                          , sumInfos $= insert (cast sid) (MkSumInfo sid fullN [] False)
                          } st)
                 fields <- lowerCtors fc relPos keyArgs 0 dcons

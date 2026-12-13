@@ -121,6 +121,9 @@ TypeArguments : Type
 TypeArguments = List (List KeyNode)
 
 public export
+data LayoutVisit = Initial TypeArguments | Extended TypeArguments
+
+public export
 SumKey : Type
 SumKey = Either (List KeyNode) (Name, Either (List Ty) TypeArguments)
 
@@ -183,7 +186,7 @@ record LowerState where
   scratchBuf  : Buffer
   nextSum     : Nat
   sumIdMap    : SortedMap SumKey Nat
-  openSums    : NameMap (List TypeArguments)
+  openSums    : NameMap (List LayoutVisit)
   sumInfos    : IntMap SumInfo
   closTable   : ClosTable
   nextFn      : Nat
