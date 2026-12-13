@@ -4,13 +4,13 @@ package idris-llvm-front
 version = 0.1.0
 authors = "Bjorn Pagen"
 license = "0BSD"
-brief = "Idris 2 strict-subset frontend emitting target-bound UIRQ compilation requests"
+brief = "Idris 2 compiler with direct typed planning and explicit request replay"
 
 sourcedir = "src"
-depends = base, idris-llvm-checker, idris-llvm-pipeline, idris-linear, idris-array
+depends = base, idris-llvm-checker, idris-llvm-pipeline, idris-llvm-emit, idris-linear, idris-array, idris-concurrency
 
 main = Front.Main
-executable = idris-llvm-front
+executable = idris-llvm
 
 modules
   = Front.Diag

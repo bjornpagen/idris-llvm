@@ -21,8 +21,7 @@ export IDRIS2_LIBS="$REPO_ROOT/.toolchain/idris2/idris2-0.8.0/lib"
 export IDRIS2_PACKAGE_PATH="$REPO_ROOT/build/idris2-host/idris2-0.8.0:$REPO_ROOT/.toolchain/idris2/idris2-0.8.0"
 
 IDRIS2="$REPO_ROOT/.toolchain/idris2/bin/idris2"
-FRONT="$REPO_ROOT/compiler/front/build/exec/idris-llvm-front"
-BACKEND="$REPO_ROOT/compiler/uop/build/exec/idris-llvm"
+COMPILER="$REPO_ROOT/compiler/front/build/exec/idris-llvm"
 OBJDUMP="$REPO_ROOT/.toolchain/llvm/bin/llvm-objdump"
 SHARD_LIB="$REPO_ROOT/build/dev/runtime/libidris_rt.a"
 
@@ -81,14 +80,14 @@ echo "=== [2/8] Idris 2 QTT Positive & Negative Linearity Checks ==="
 )
 
 echo ""
-echo "=== [3/8] Real Frontend: GemmaGather.idr -> ONE gemma_gather.uirm ==="
+echo "=== [3/8] Compile GemmaGather.idr and capture gemma_gather.uirm ==="
 mkdir -p "$BUILD_DIR"
-run_to 120 "$FRONT" --source-dir "$WL_DIR" "$WL_DIR/GemmaGather.idr" -o "$BUILD_DIR/gemma_gather.uirm"
+run_to 120 "$COMPILER" --source-dir "$WL_DIR" --save-request="$BUILD_DIR/gemma_gather.uirm" \
+  "$WL_DIR/GemmaGather.idr" -o "$BUILD_DIR/gemma_standalone"
 ls -lh "$BUILD_DIR/gemma_gather.uirm"
 
 echo ""
-echo "=== [4/8] Real Backend Standalone CPU Exe: gemma_gather.uirm -> gemma_standalone ==="
-run_to 120 "$BACKEND" "$BUILD_DIR/gemma_gather.uirm" --emit=exe -o "$BUILD_DIR/gemma_standalone"
+echo "=== [4/8] Run standalone CPU executable ==="
 run_to 60 "$BUILD_DIR/gemma_standalone"
 
 echo ""
@@ -101,7 +100,7 @@ run_to 120 "$BUILD_DIR/exec/gemma-lower" "$BUILD_DIR/gemma_gather.uirm" "$BUILD_
 
 echo ""
 echo "=== [6/8] Real Backend Native ARM64 Object: gemma_gather_kernels.uirm -> gemma_gather_cpu.o ==="
-run_to 120 "$BACKEND" "$BUILD_DIR/gemma_gather_kernels.uirm" \
+run_to 120 "$COMPILER" "$BUILD_DIR/gemma_gather_kernels.uirm" \
   --target=apple-m2 --emit=obj -o "$BUILD_DIR/gemma_gather_cpu.o"
 bl_count="$("$OBJDUMP" -d "$BUILD_DIR/gemma_gather_cpu.o" | grep -cE '\bbl\b' || true)"
 echo "gemma_gather_cpu.o: bl_call_instructions=$bl_count (must be 0)"

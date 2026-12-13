@@ -40,10 +40,8 @@ function build(source: string, out: string, paths: string[]) {
     mkdirSync(dirname(stem), { recursive: true })
     const tmp = mkdtempSync(join(dirname(stem), ".idris2ts-"))
     try {
-      const uir = join(tmp, "module.uir")
       const wasm = join(tmp, "module.idr.wasm")
-      execFileSync(tools.checker, ["--library", ...target, ...tools.args, file, "-o", uir], exec)
-      execFileSync(tools.backend, [...target, uir, "-o", wasm], exec)
+      execFileSync(tools.checker, ["--library", ...target, ...tools.args, file, "-o", wasm], exec)
       writeFileSync(join(tmp, "entry.js"), entry(wasm, stem))
       renameSync(wasm, stem + ".wasm")
       renameSync(join(tmp, "entry.js"), stem + ".js")

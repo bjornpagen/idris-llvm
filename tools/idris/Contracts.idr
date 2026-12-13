@@ -17,24 +17,23 @@ import System.Escape
 
 record Options where
   constructor Opt
-  unit, suite, front, compiler, packageRoot : Maybe String
+  unit, suite, compiler, packageRoot : Maybe String
   glob : String
   timeout : Maybe Integer
   jobs : Maybe Nat
-  frontFlags, emitFlags : List String
+  flags : List String
   verbose : Bool
 
 defaults : Options
-defaults = Opt Nothing Nothing Nothing Nothing Nothing "*" Nothing Nothing [] [] False
+defaults = Opt Nothing Nothing Nothing Nothing "*" Nothing Nothing [] False
 
 usage : String
-usage = "contracts [--uop-tests BIN] [--suite DIR --frontend BIN --compiler BIN] " ++
+usage = "contracts [--uop-tests BIN] [--suite DIR --compiler BIN] " ++
         "[--prefix DIR] [--no-prelude] [--checked] [--filter GLOB] [--timeout SECONDS] [-j N] [-v]"
 
 option : Options -> String -> String -> Either String Options
 option o "--uop-tests" value = Right ({ unit := Just value } o)
 option o "--suite" value = Right ({ suite := Just value } o)
-option o "--frontend" value = Right ({ front := Just value } o)
 option o "--compiler" value = Right ({ compiler := Just value } o)
 option o "--prefix" value = Right ({ packageRoot := Just value } o)
 option o "--filter" value = Right ({ glob := value } o)
@@ -49,8 +48,8 @@ option o flag _ = Left ("unknown option " ++ flag)
 
 options : Options -> List String -> Either String Options
 options o [] = Right o
-options o ("--checked" :: xs) = options ({ emitFlags := ["--checked"] } o) xs
-options o ("--no-prelude" :: xs) = options ({ frontFlags := ["--no-prelude"] } o) xs
+options o ("--checked" :: xs) = options ({ flags $= ("--checked" ::) } o) xs
+options o ("--no-prelude" :: xs) = options ({ flags $= ("--no-prelude" ::) } o) xs
 options o ("-v" :: xs) = options ({ verbose := True } o) xs
 options o ("--verbose" :: xs) = options ({ verbose := True } o) xs
 options o (flag :: xs) =
@@ -114,14 +113,13 @@ toolsFor : String -> Options -> IO Tools
 toolsFor timer o = do
   Just cwd <- currentDir | Nothing => die "cannot determine working directory"
   let path = absolute cwd
-  let Just front = o.front | Nothing => die "--suite requires --frontend"
   let Just compiler = o.compiler | Nothing => die "--suite requires --compiler"
   pfx <- case o.packageRoot of
     Just dir => pure (Just (path dir))
     Nothing => do present <- directory "build/idris2"
                   pure (if present then Just (path "build/idris2") else Nothing)
-  let flags = maybe [] (\p => ["--prefix", p]) pfx ++ o.frontFlags
-  pure (Programs (path front) (path compiler) pfx flags o.emitFlags timer o.timeout)
+  let flags = maybe [] (\p => ["--prefix", p]) pfx ++ o.flags
+  pure (Programs (path compiler) pfx flags timer o.timeout)
 
 worker : String -> String -> Options -> IO Int
 worker timer name o = do
@@ -207,8 +205,8 @@ runContracts args = do
   let Right o = options defaults args | Left msg => error msg
   False <- pure (isNothing o.unit && isNothing o.suite)
     | True => error "provide --uop-tests and/or --suite"
-  False <- pure (isJust o.suite && (isNothing o.front || isNothing o.compiler))
-    | True => error "--suite requires --compiler and --frontend"
+  False <- pure (isJust o.suite && isNothing o.compiler)
+    | True => error "--suite requires --compiler"
   Just timer <- getEnv "IDRIS_LLVM_TIMEOUT"
     | Nothing => error "set IDRIS_LLVM_TIMEOUT to the timeout executable"
   start <- now

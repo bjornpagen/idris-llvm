@@ -252,6 +252,13 @@ const _: () = assert!(
     && core::mem::offset_of!(Addressed, result) == 24
 );
 
+// The exclusive scope owns this exchange until the primary has joined.
+// Store one in the domain, eliminating per-invocation allocations.
+pub(super) struct Exchange {
+    runner: Runner,
+    item: Addressed,
+}
+
 // The source supplies a logical home. Check it against the actual grant
 // before creating an obligation. No thief can claim a LOCAL request.
 #[unsafe(no_mangle)]
@@ -269,15 +276,15 @@ pub unsafe extern "C" fn idris_rt_addressed_begin(
             let why = b"service home outside admitted shard domain";
             idris_rt_domain_refused(why.as_ptr(), why.len(), 0);
         }
-        let r = runner(shard);
-        let item = idris_rt_allocate(size_of::<Addressed>()).cast::<Addressed>();
-        item.write(Addressed { capture, value, _stop: 0, result: 0, _hole: 0, family });
-        (*r).pieces = item.cast();
         let epoch = super::idris_rt_shard_reserve(shard, 1, 0, 0);
         if epoch == 0 {
             idris_rt_out_of_memory();
         }
-        (*r).epoch = epoch;
+        let exchange = (*(*slot)).service.get().cast::<Exchange>();
+        let r = &raw mut (*exchange).runner;
+        let item = &raw mut (*exchange).item;
+        item.write(Addressed { capture, value, _stop: 0, result: 0, _hole: 0, family });
+        r.write(Runner { shard, token: 0, epoch, pieces: item.cast(), count: 0, direct: null_mut() });
         let descriptor = super::Descriptor {
             token: 0, parent: 0, input: item.expose_provenance() as u64, output: 0,
             family, home, flags: super::pull::LOCAL, group: 0,
@@ -291,9 +298,6 @@ pub unsafe extern "C" fn idris_rt_addressed_begin(
 pub unsafe extern "C" fn idris_rt_addressed_finish(r: *mut Runner) -> u64 {
     unsafe {
         require(idris_rt_shard_release((*r).shard, (*r).epoch));
-        let result = (*(*r).pieces.cast::<Addressed>()).result;
-        idris_rt_release((*r).pieces.cast());
-        idris_rt_release(r.cast());
-        result
+        (*(*r).pieces.cast::<Addressed>()).result
     }
 }

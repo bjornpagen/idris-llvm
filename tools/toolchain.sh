@@ -153,11 +153,15 @@ dev_prefix=$root/build/dev
 # The sysroot programs link against: GMP, beside the system's C library.
 sysroot=$toolchain/sysroot
 cmake=$toolchain/cmake/bin/cmake
-# Hosted compilers are inputs to the build. Applications use the last
+# The hosted compiler seeds the build. Applications use the last
 # complete self-host, including its own prefix and Rust archives.
-idris_llvm=$root/compiler/uop/build/exec/idris-llvm
-idris_llvm_front=$root/compiler/front/build/exec/idris-llvm-front
+idris_llvm=$root/compiler/front/build/exec/idris-llvm
 runtime_inputs="libidris_rt.a libidris_rt_checked.a idris_rt.thin.o idris-llvm-jobs reactor-stack wasm64-unknown-unknown/libidris_rt.a"
+
+compiler_plan() {
+  { read -r compiler compiler_main compiler_packages && ! read -r extra; } < "$1/plan" &&
+    [ "$compiler" = idris-llvm ] && [ "$compiler_main" = Front/Main.idr ]
+}
 
 native_ready() {
   case "$native" in "$root"/build/self/run.*/stage3) ;; *) return 1 ;; esac
@@ -165,10 +169,8 @@ native_ready() {
   [ -s "$release/identity" ] && cmp -s "$release/identity" "$release/finished" &&
     cmp -s "$root/toolchain.lock.json" "$release/client/toolchain.lock.json" &&
     [ -d "$release/prefix" ] && [ -x "$release/build/dev/runtime/idris-llvm-jobs" ] || return 1
-  for tool in idris-llvm-front idris-llvm; do
-    [ -x "$native/$tool" ] && [ -s "$native/$tool" ] &&
-      [ "$(head -c 2 "$native/$tool")" != '#!' ] || return 1
-  done
+  compiler_plan "$release" && [ -x "$native/$compiler" ] && [ -s "$native/$compiler" ] &&
+    [ "$(head -c 2 "$native/$compiler")" != '#!' ] || return 1
   for input in $runtime_inputs; do
     [ -s "$release/build/dev/runtime/$input" ] || return 1
   done
@@ -179,14 +181,13 @@ use_native_compiler() {
   # backend between reading an application's source and linking it.
   native=$(cd "$root/build/self/native" 2>/dev/null && pwd -P) && native_ready ||
     { echo "error: no matching native compiler, run ./dev self" >&2; return 1; }
-  idris_llvm_front=$native/idris-llvm-front
-  idris_llvm=$native/idris-llvm
+  idris_llvm=$native/$compiler
   checkout_prefix=$release/prefix
   export IDRIS_LLVM_ROOT=$release
   export IDRIS_LLVM_RUNTIME_DIR=$IDRIS_LLVM_ROOT/build/dev/runtime
 }
 
-# The two hosted compilers, their packages and the runtime must belong to
+# The hosted compiler, its packages and the runtime must belong to
 # one build throughout a self-host. NUL-terminated hash records include
 # both bytes and names, independent of directory order and xargs batches.
 compiler_identity() (
@@ -196,9 +197,9 @@ compiler_identity() (
   files=$(mktemp -d) || exit 1
   trap 'rm -rf "$files"' EXIT
   {
-    printf '%s\0' toolchain.lock.json dev tools/idris/MetalProbe.m \
-      "$idris_llvm_front" "$idris_llvm" || exit 1
-    find "${idris_llvm_front}_app" "${idris_llvm}_app" "$checkout_prefix" \
+    printf '%s\0' toolchain.lock.json dev tools/self.sh tools/toolchain.sh \
+      tools/idris/MetalProbe.m "$idris_llvm" || exit 1
+    find "${idris_llvm}_app" "$checkout_prefix" \
       \( -type f -o -type l \) -print0 || exit 1
     find compiler libs tools/idris -name 'build*' -prune -o \( -name '*.idr' -o -name '*.ipkg' \) -print0 || exit 1
     for input in $runtime_inputs; do printf '%s\0' "$1/$input" || exit 1; done

@@ -21,9 +21,11 @@ source name = pack (map (\c => if c == '.' then '/' else c) (unpack name)) ++ ".
 
 -- A local source hides an installed TTC. Freeze exactly the declared
 -- modules and pass direct dependencies in their manifest order.
-freezePackage : String -> String -> String -> IO String
-freezePackage dir pkg file = do
-  let path = pkg ++ "/" ++ file
+export
+freeze : String -> IO ()
+freeze dir = do
+  let pkg = "compiler/front"
+      path = pkg ++ "/idris-llvm-front.ipkg"
   info <- packageInfo path
   Just (JString exe) <- pure (lookup "executable" info) | _ => die ("missing executable in " ++ path)
   Just (JString main) <- pure (lookup "main" info) | _ => die ("missing main in " ++ path)
@@ -43,12 +45,6 @@ freezePackage dir pkg file = do
   invoke (["tar","-chf",archive,"-C",pkg ++ "/" ++ src] ++ files)
   invoke ["tar","-xf",archive,"-C",dest]
   invoke ["rm",archive]
-  pure (unwords (exe :: source main :: concat flags))
-
-export
-freeze : String -> IO ()
-freeze dir = do
-  front <- freezePackage dir "compiler/front" "idris-llvm-front.ipkg"
-  emit <- freezePackage dir "compiler/uop" "idris-llvm-emit.ipkg"
-  Right () <- writeFile (dir ++ "/plan") (unlines [front,emit]) | Left err => die (show err)
+  let plan = unwords (exe :: source main :: concat flags)
+  Right () <- writeFile (dir ++ "/plan") (plan ++ "\n") | Left err => die (show err)
   pure ()

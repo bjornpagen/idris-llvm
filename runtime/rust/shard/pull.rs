@@ -141,8 +141,30 @@ pub(super) struct Scope {
     issued: u32,
     lent: u32,
     remaining: u64,
+    mobile: u32,
     bytes: u64,
     cancelling: bool,
+}
+
+// All park transitions are under the pool gate. Marking a sleeper
+// runnable consumes its wake, so successive injections can select different
+// peers without racing the condition wait or losing addressed work.
+impl Runtime {
+    fn notify_worker(&self, id: u32) -> bool {
+        let slot = self.slot(id);
+        if unsafe { slot.parked.get().replace(false) } {
+            slot.runnable.one();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn notify_workers(&self) {
+        for id in 0..self.count {
+            self.notify_worker(id);
+        }
+    }
 }
 
 fn cpu_time() -> u64 {
@@ -151,30 +173,38 @@ fn cpu_time() -> u64 {
     (time.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(time.tv_nsec as u64)
 }
 
+// The domain grants enough resident descriptor space for one request
+// with one scheduling class. Larger scopes reserve a mapping at admission.
+pub(super) fn scope_bytes(width: u32) -> usize {
+    size_of::<Task>() + width as usize * size_of::<Group>()
+}
+
 impl Scope {
     pub(super) fn closed(&self) -> bool {
         self.epoch == 0
     }
 
-    fn create(width: u32, capacity: u32, receipts: u32, bytes: u64, shares: &[u32]) -> Option<Self> {
+    fn create(rt: &Runtime, capacity: u32, receipts: u32, bytes: u64, shares: &[u32]) -> Option<Self> {
         if capacity == 0 || shares.is_empty() || shares.contains(&0) {
             return None;
         }
         let classes = shares.len() as u32;
-        let entries = width as usize * shares.len();
+        let entries = rt.count as usize * shares.len();
         let tasks_len = capacity as usize * size_of::<Task>();
         let loans_len = receipts as usize * size_of::<Loan>();
         let total = entries.checked_mul(size_of::<Group>())?.checked_add(tasks_len + loans_len)?;
-        let memory = Mapping::new(total)?;
+        let memory = if total <= scope_bytes(rt.count) { None } else { Some(Mapping::new(total)?) };
         let epoch = identities(1 + u64::from(capacity) + u64::from(receipts))?;
-        let base = memory.base.as_ptr();
+        let base = memory.as_ref().map_or(rt.local_scope, |m| m.base.as_ptr());
         let tasks = base.cast::<Task>();
         let loans = unsafe { base.add(tasks_len).cast::<Loan>() };
         let groups = unsafe { base.add(tasks_len + loans_len).cast::<Group>() };
         for (index, &weight) in shares.iter().cycle().take(entries).enumerate() {
-            unsafe { (*groups.add(index)).shares = weight };
+            unsafe { groups.add(index).write(Group {
+                local: Queue::default(), mobile: Queue::default(), service: 0, shares: weight,
+            }) };
         }
-        Some(Self { _memory: Some(memory), epoch, tasks, loans, groups, classes,
+        Some(Self { _memory: memory, epoch, tasks, loans, groups, classes,
             capacity, receipts, bytes, ..Self::default() })
     }
 
@@ -215,7 +245,7 @@ impl Scope {
 
     // Choose the least served eligible group on the executing shard. Local
     // continuations never enter a thief's search, including resumed jobs.
-    fn take(&self, rt: &Runtime, id: u32, victim: u32) -> Option<Descriptor> {
+    fn take(&mut self, rt: &Runtime, id: u32, victim: u32) -> Option<Descriptor> {
         let own = id == victim;
         let mut selected = None;
         let mut least = u64::MAX;
@@ -232,7 +262,12 @@ impl Scope {
         unsafe {
             let task = &mut *self.task(token)?;
             let g = &mut *self.group(victim, task.job.group);
-            let q = if task.job.flags & (LOCAL | RESUME) != 0 { &mut g.local } else { &mut g.mobile };
+            let q = if task.job.flags & (LOCAL | RESUME) != 0 {
+                &mut g.local
+            } else {
+                self.mobile -= 1;
+                &mut g.mobile
+            };
             if let Some(prev) = self.task(task.prev) { (*prev).next = task.next } else { q.head = task.next }
             if let Some(next) = self.task(task.next) { (*next).prev = task.prev } else { q.tail = task.prev }
             task.phase = Phase::Running;
@@ -266,7 +301,7 @@ impl Scope {
             (*task).wake = Wake::Quiet;
             self.enqueue(rt, task, (*task).owner);
         }
-        rt.pool.0.changed.all();
+        rt.notify_worker(unsafe { (*task).owner });
     }
 
     fn settle(&self, rt: &Runtime, task: *mut Task) {
@@ -302,9 +337,11 @@ pub unsafe extern "C" fn idris_rt_shard_reserve_groups(
     let shares = unsafe { core::slice::from_raw_parts(shares, groups as usize) };
     let Some(mut state) = acquire(rt) else { return 0 };
     if !state.scope.closed() { return 0; }
-    let Some(scope) = Scope::create(rt.count, tasks, receipts, bytes, shares) else { return 0 };
-    for id in 0..rt.count {
-        unsafe { (*rt.slot(id).queues.get()).floor = 0 };
+    let Some(scope) = Scope::create(rt, tasks, receipts, bytes, shares) else { return 0 };
+    if groups > 1 {
+        for id in 0..rt.count {
+            unsafe { (*rt.slot(id).queues.get()).floor = 0 };
+        }
     }
     state.scope = scope;
     state.scope.epoch
@@ -335,7 +372,7 @@ pub unsafe extern "C" fn idris_rt_shard_submit_all(
         epoch, remaining: count, leaves: Leaves { count, family, base, stride },
         ..Scope::default()
     };
-    rt.pool.0.changed.all();
+    rt.notify_workers();
     epoch
 }
 
@@ -367,8 +404,11 @@ pub unsafe extern "C" fn idris_rt_shard_submit(h: *mut Shard, epoch: u64, descri
     }
     s.issued += 1;
     s.remaining += 1;
+    s.mobile += u32::from(job.flags & LOCAL == 0);
     s.enqueue(rt, task, job.home);
-    if job.flags & LOCAL == 0 { rt.pool.0.changed.one(); } else { rt.pool.0.changed.all(); }
+    if !rt.notify_worker(job.home) && job.flags & LOCAL == 0 {
+        rt.slot(job.home).locality.peers(job.home, rt.count, |mut span| span.any(|i| rt.notify_worker(i)));
+    }
     token
 }
 
@@ -393,7 +433,7 @@ pub unsafe extern "C" fn idris_rt_shard_pull(h: *mut Shard, out: *mut Descriptor
         if s.remaining == 0 && id != 0 { rt.done.one(); }
     }
     while state.life == Life::Running {
-        let s = &state.scope;
+        let s = &mut state.scope;
         if s.leaves.count != 0 {
             if s.remaining != 0 && claims.epoch != s.epoch {
                 *claims = Claims { leaves: s.leaves, epoch: s.epoch, lane: id, ..Claims::default() };
@@ -411,7 +451,7 @@ pub unsafe extern "C" fn idris_rt_shard_pull(h: *mut Shard, out: *mut Descriptor
             }
         } else if s.remaining != 0 {
             let mut found = s.take(rt, id, id);
-            if found.is_none() {
+            if found.is_none() && s.mobile != 0 {
                 slot.locality.peers(id, rt.count, |span| {
                     found = span.into_iter().find_map(|i| s.take(rt, id, i));
                     found.is_some()
@@ -427,7 +467,9 @@ pub unsafe extern "C" fn idris_rt_shard_pull(h: *mut Shard, out: *mut Descriptor
         if !wait { return false; }
         // The producer commits the queue transition under this same gate.
         // pthread_cond_wait releases the gate and sleeps atomically.
-        state.wait(&rt.pool.0.changed);
+        unsafe { *slot.parked.get() = true };
+        state.wait(&slot.runnable);
+        unsafe { *slot.parked.get() = false };
     }
     false
 }
@@ -537,7 +579,7 @@ pub unsafe extern "C" fn idris_rt_shard_abort(raw: *mut Runtime, epoch: u64) -> 
         let task = unsafe { s.tasks.add(i as usize) };
         if unsafe { (*task).phase } == Phase::Waiting { s.resume(rt, task); }
     }
-    rt.pool.0.changed.all();
+    rt.notify_workers();
     true
 }
 
@@ -572,7 +614,7 @@ pub unsafe extern "C" fn idris_rt_shard_publish(h: *mut Shard, token: u64, statu
         s.settle(rt, parent);
     }
     s.remaining -= 1;
-    if s.remaining == 0 { rt.pool.0.changed.all(); }
+    if s.remaining == 0 { rt.notify_worker(0); }
     true
 }
 

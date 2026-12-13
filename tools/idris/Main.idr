@@ -25,7 +25,7 @@ contracts args = do
 
 usage : IO ()
 usage = putStrLn $ unlines
-  [ "./dev bootstrap | doctor | runtime | build | front | emit | metal-run"
+  [ "./dev bootstrap | doctor | runtime | build | compiler | metal-run"
   , "./dev test [--filter GLOB] [-j N] [-v] | uop-check | wasm-test | self"
   , "./dev contracts --help | check-archive | verify-prefix | self-deps"
   , "./dev package-check FILE.ipkg | gpu-check FILE... | devices"
@@ -53,8 +53,7 @@ dispatch ("contractions" :: args) = do
 dispatch ("gpu-check" :: args) = require (GpuGate.run args)
 dispatch ("test" :: args) = do
   runBuild "test"
-  contracts (["--suite","tests","--compiler","compiler/uop/build/exec/idris-llvm",
-              "--frontend","compiler/front/build/exec/idris-llvm-front",
+  contracts (["--suite","tests","--compiler","compiler/front/build/exec/idris-llvm",
               "--prefix","build/idris2","--checked"] ++ args)
 dispatch [goal] = runBuild goal
 dispatch _ = usage >> exitFailure

@@ -185,7 +185,7 @@ checkTranscript f Lifecycle calls = do
 
 record Driver where
   constructor Toolchain
-  front, emit, packages, fixture, tmp : String
+  compiler, packages, fixture, tmp : String
   budget : Budget
 
 target : List String
@@ -195,17 +195,26 @@ execute : Driver -> List String -> IO (Either Outcome Step)
 execute d args = invoke d.budget "wasm-library" d.tmp "/dev/null"
                   (d.tmp ++ "/out") (d.tmp ++ "/err") args
 
-build : Driver -> IO (Either Outcome Step)
-build d = execute d ([d.emit] ++ target ++ ["library.uir", "-o", "library.wasm"])
+compile : Driver -> List String -> IO (Either Outcome Step)
+compile d args = execute d (d.compiler :: target ++ args)
+
+replay : Driver -> IO (Either Outcome Step)
+replay d = compile d ["library.uir", "-o", "library.wasm"]
+
+-- Lifecycle checks inspect the serialized contract and replay malformed
+-- requests. Start with a successful replay of precisely that envelope.
+build : Driver -> Protocol -> List String -> IO (Either Outcome Step)
+build d Invoke args = compile d (args ++ ["-o", "library.wasm"])
+build d Lifecycle args = do
+  Right req <- compile d (args ++ ["--emit=request", "-o", "library.uir"])
+    | Left err => pure (Left err)
+  if req.status == 0 then replay d else pure (Right req)
 
 library : Driver -> String -> List String -> Protocol -> List Call -> IO Bool
 library d name extra mode calls = do
   let source = d.fixture ++ "/" ++ name ++ ".idr"
-  Right front <- execute d ([d.front, "--prefix", d.packages] ++ target ++ extra ++
-                             ["--library", source, "-o", "library.uir"])
+  Right wasm <- build d mode (["--prefix", d.packages, "--library", source] ++ extra)
     | Left e => issue (snd (report e))
-  0 <- pure front.status | _ => issue !(diagnostic front)
-  Right wasm <- build d | Left e => issue (snd (report e))
   0 <- pure wasm.status | _ => issue !(diagnostic wasm)
   Right stream <- openFile (d.tmp ++ "/calls") WriteTruncate | Left e => issue (show e)
   sent <- send stream calls
@@ -235,7 +244,7 @@ reject d fault contents = do
   fill b 0 contents
   Right () <- writeBufferToFile (d.tmp ++ "/library.uir") b n
     | Left _ => issue "cannot write envelope"
-  Right res <- build d | Left e => issue (snd (report e))
+  Right res <- replay d | Left e => issue (snd (report e))
   False <- exists (d.tmp ++ "/library.wasm") | True => issue "published invalid module"
   case fault of
     Truncated => if res.status > 0 && res.status < 128 then pure True else issue "expected clean rejection"
@@ -275,13 +284,13 @@ check d = do
 
 export
 run : List String -> IO Bool
-run [front, emit, packages] = do
+run [compiler, packages] = do
   Just cwd <- currentDir | Nothing => issue "missing current directory"
   Just timer <- getEnv "IDRIS_LLVM_TIMEOUT" | Nothing => issue "missing IDRIS_LLVM_TIMEOUT"
   result <- scratch $ \tmp => do
     let path = \s => if isPrefixOf "/" s then s else cwd ++ "/" ++ s
-    ok <- check (Toolchain (path front) (path emit) (path packages) (cwd ++ "/tests/wasm-library")
+    ok <- check (Toolchain (path compiler) (path packages) (cwd ++ "/tests/wasm-library")
                  tmp (Limit timer 30000000 Nothing))
     pure (if ok then 0 else 1)
   pure (result == 0)
-run _ = issue "expected frontend, emitter and package prefix"
+run _ = issue "expected compiler and package prefix"

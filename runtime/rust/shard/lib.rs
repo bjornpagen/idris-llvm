@@ -293,6 +293,8 @@ struct Slot {
     cursor: Line<AtomicU64>,
     queues: UnsafeCell<pull::Queues>,
     claims: UnsafeCell<pull::Claims>,
+    parked: UnsafeCell<bool>,
+    runnable: Signal,
     inbox: Inbox,
 }
 
@@ -359,6 +361,8 @@ pub struct Runtime {
     hooks: Hooks,
     slots: *mut Slot,
     words: *mut Line<AtomicU64>,
+    local_scope: *mut u8,
+    service: UnsafeCell<MaybeUninit<ordered::Exchange>>,
     #[cfg(target_os = "linux")]
     lease: Option<topology::Lease>,
     cancelled: Line<AtomicBool>,
@@ -750,7 +754,13 @@ impl Runtime {
             if self.idle.init() {
                 if self.barrier.0.init() {
                     for i in 0..self.count {
-                        if !self.slot(i).inbox.wake.init() {
+                        let slot = self.slot(i);
+                        if !slot.inbox.wake.init() {
+                            self.destroy(i);
+                            return false;
+                        }
+                        if !matches!(self.launch, Launch::Batch) && !slot.runnable.init() {
+                            slot.inbox.wake.destroy();
                             self.destroy(i);
                             return false;
                         }
@@ -766,6 +776,9 @@ impl Runtime {
     }
     fn destroy(&self, initialized: u32) {
         for i in 0..initialized {
+            if !matches!(self.launch, Launch::Batch) {
+                self.slot(i).runnable.destroy();
+            }
             self.slot(i).inbox.wake.destroy();
         }
         self.barrier.0.destroy();
@@ -878,7 +891,10 @@ fn open(plan: &mut admission::Plan, mut hooks: Hooks, launch: Launch) -> Option<
     let words = (count as usize).div_ceil(64);
     let bitmap = size_of::<Line<AtomicU64>>().checked_mul(words)?;
     let scratch = stride.checked_mul(count as usize)?;
-    let bytes = size_of::<Runtime>().checked_add(slots)?.checked_add(bitmap)?.checked_add(scratch)?;
+    let local_scope = if matches!(launch, Launch::Batch) { 0 } else {
+        align_up(pull::scope_bytes(count), align_of::<Slot>())?
+    };
+    let bytes = size_of::<Runtime>().checked_add(slots)?.checked_add(bitmap)?.checked_add(local_scope)?.checked_add(scratch)?;
     let mapped = align_up(bytes, page)?;
     let memory = Mapping::new(mapped)?;
     // The anonymous zeroed mapping starts with empty counters, inboxes and
@@ -888,7 +904,9 @@ fn open(plan: &mut admission::Plan, mut hooks: Hooks, launch: Launch) -> Option<
         let raw = memory.base.as_ptr().cast::<Runtime>();
         let slots = raw.add(1).cast::<Slot>();
         let bits = slots.add(count as usize).cast::<Line<AtomicU64>>();
-        let base = bits.add(words).cast::<u8>();
+        let arena = bits.add(words).cast::<u8>();
+        (*raw).local_scope = arena;
+        let base = arena.add(local_scope);
         (*raw).count = count;
         (*raw).launch = launch;
         (*raw).context = context;
@@ -998,7 +1016,11 @@ pub unsafe extern "C" fn idris_rt_shard_shutdown_with_stats(
         while state.active || state.inline != 0 {
             state.wait(&rt.idle);
         }
-        pool.changed.all();
+        if matches!(rt.launch, Launch::Batch) {
+            pool.changed.all();
+        } else {
+            rt.notify_workers();
+        }
         drop(state);
         rt.join(rt.count - 1);
     } else {

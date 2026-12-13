@@ -14,8 +14,6 @@ esac
 export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TIMEOUT="$timeout_cmd" IDRIS_LLVM_NCPU="$ncpu"
 export PATH="$root/.toolchain/chez/bin:$PATH" CHEZ="$root/.toolchain/chez/bin/scheme"
 unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH IDRIS2_DATA IDRIS2_LIBS DESTDIR
-stock="$root/.toolchain/idris2/bin/idris2"
-[ -x "$stock" ] || { echo 'Run ./dev bootstrap first.' >&2; exit 1; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/idris-dev.XXXXXXXX")
 work=$(cd "$work" && pwd -P)
 export IDRIS_LLVM_WORK="$work"
@@ -30,6 +28,8 @@ if [ "${1-}" != self ] && native=$(cd "$root/build/self/native" 2>/dev/null && p
   "$IDRIS_LLVM_TOOL" "$@"
   exit $?
 fi
+stock="$root/.toolchain/idris2/bin/idris2"
+[ -x "$stock" ] || { echo 'Run ./dev bootstrap first.' >&2; exit 1; }
 export IDRIS_LLVM_TOOL="$work/dev"
 cp -R tools/idris/. "$work/"
 mkdir -p "$work/Core"

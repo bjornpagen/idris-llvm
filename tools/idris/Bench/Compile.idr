@@ -97,9 +97,9 @@ flags cid = do
   let extra = cast {to=JSON} (gmp (root ++ "/.toolchain/sysroot/usr") c)
   case c of
     Native dir => do
-      let back = dir ++ "/stage3/idris-llvm"
-      triple <- query (release dir ++ [back,"--print-target-triple"])
-      pure $ JObject [("frontend_path", JString (back ++ "-front")),("backend_path", JString back),
+      let exe = dir ++ "/stage3/idris-llvm"
+      triple <- query (release dir ++ [exe,"--print-target-triple"])
+      pure $ JObject [("compiler_path",JString exe),
                       ("target_triple",JString triple),("flags",cast emitFlags)]
     Clang clang opts link =>
       pure $ JObject [("clang_version",!(version clang)),("clang_path",JString clang),
@@ -111,38 +111,22 @@ flags cid = do
       pure $ JObject [("idris2_version",!(version (stock ++ "/bin/idris2"))),
                       ("chez_version",!(version scheme)),("flags",cast chezFlags)]
 
-commands : String -> String -> String -> Compiler -> IO (List (String,List String))
-commands root name dir c = do
+arguments : String -> String -> String -> Compiler -> IO (List String)
+arguments root name dir c = do
   let src = root ++ "/bench/" ++ name
       pi = if name == "pidigits" then gmp (root ++ "/.toolchain/sysroot/usr") c else []
   pkgs <- words <$> optional (src ++ "/packages")
   let packages = concatMap (\p => ["-p",p]) pkgs
       input = ["--source-dir",src,src ++ "/Main.idr"]
   pure $ case c of
-    Native path =>
-      let back = path ++ "/stage3/idris-llvm" in
-      [("front", release path ++ [back ++ "-front","--prefix",path ++ "/prefix"] ++
-                 packages ++ ["-o","prog.uir"] ++ input),
-       ("compile", release path ++ [back] ++ emitFlags ++ ["prog.uir","-o","prog"])]
-    Clang clang opts link =>
-      [("compile", clang :: opts ++ [src ++ "/main.c","-o","prog"] ++ link ++ pi)]
-    Rust rustc opts =>
-      [("compile", rustc :: opts ++ [src ++ "/main.rs","-o","prog"] ++ pi)]
+    Native path => release path ++ [path ++ "/stage3/idris-llvm","--prefix",path ++ "/prefix"] ++
+                   emitFlags ++ packages ++ ["-o","prog"] ++ input
+    Clang clang opts link => clang :: opts ++ [src ++ "/main.c","-o","prog"] ++ link ++ pi
+    Rust rustc opts => rustc :: opts ++ [src ++ "/main.rs","-o","prog"] ++ pi
     Chez stock scheme paths =>
-      [("compile", ["env","IDRIS2_PREFIX=" ++ stock,"IDRIS2_PACKAGE_PATH=" ++ paths,
-                    "CHEZ=" ++ scheme, stock ++ "/bin/idris2"] ++ chezFlags ++ packages ++
-                   ["--output-dir",dir,"-o","prog"] ++ input)]
-
-compile : Budget -> String -> List (String,List String) -> IO Bool
-compile limit dir [] = exists (dir ++ "/prog")
-compile limit dir ((stage,argv) :: rest) = do
-  let log = dir ++ "/" ++ stage
-  Right step <- invoke limit stage dir "/dev/null" (log ++ ".out") (log ++ ".err") argv
-    | Left reason => do ignore (fPutStrLn stderr (snd (report reason))); pure False
-  0 <- pure step.status | code => do
-    ignore (fPutStrLn stderr (stage ++ " exited " ++ show code ++ "\n" ++ !(diagnostic step)))
-    pure False
-  compile limit dir rest
+      ["env","IDRIS2_PREFIX=" ++ stock,"IDRIS2_PACKAGE_PATH=" ++ paths,
+       "CHEZ=" ++ scheme, stock ++ "/bin/idris2"] ++ chezFlags ++ packages ++
+      ["--output-dir",dir,"-o","prog"] ++ input
 
 export
 build : String -> String -> String -> String -> IO Bool
@@ -152,8 +136,14 @@ build dir name cid seconds = do
   Just secs <- pure (parsePositive {a=Integer} seconds) | _ => die "invalid build timeout"
   mkdir dir
   ignore (output ["rm","-f",dir ++ "/prog"])
-  jobs <- commands root name dir !(compiler root cid)
+  argv <- arguments root name dir !(compiler root cid)
+  let limit = Limit timer (1000000 * secs) Nothing
   start <- now
-  ok <- compile (Limit timer (1000000 * secs) Nothing) dir jobs
+  result <- invoke limit "compile" dir "/dev/null" (dir ++ "/compile.out") (dir ++ "/compile.err") argv
   save (dir ++ "/build-ms") (show !(elapsed start))
-  pure ok
+  let Right step = result
+    | Left reason => do ignore (fPutStrLn stderr (snd (report reason))); pure False
+  0 <- pure step.status | code => do
+    ignore (fPutStrLn stderr ("compile exited " ++ show code ++ "\n" ++ !(diagnostic step)))
+    pure False
+  exists (dir ++ "/prog")

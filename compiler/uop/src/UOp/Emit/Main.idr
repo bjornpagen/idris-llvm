@@ -1,11 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Drop-in pure-Idris CLI driver for the LLVM 24 codegen backend (`idris-llvm`).
-||| Plans the source graph in a target-bound request, runs proof-carrying
-||| target-aware ADT layout analysis, partitions functions into deterministic
-||| size-balanced CGUs via `UOp.Emit.LLVM.Shard`, emits LLVM 24 IR via
-||| `UOp.Emit.LLVM.Module`, and drives parallel ThinLTO + stack-size verification
-||| + `lld` linking via `UOp.Emit.Driver`.
+||| Planning and emission consume the same typed graph from lowering or
+||| explicit replay. The graph never carries a precomputed layout or plan.
 module UOp.Emit.Main
 
 import Data.Buffer
@@ -37,6 +33,7 @@ import UOp.Wire
 
 %default covering
 
+export
 failExit : String -> IO a
 failExit msg = do
   ignore (fPutStrLn stderr ("idris-llvm: error: " ++ msg))
@@ -57,17 +54,26 @@ readBinaryFile path = do
   bs <- readBufBytes buf (sz - 1) []
   pure (Right bs)
 
-data Product = Program | Library (List Bits8)
+public export
+data Product = ProgramImage | LibraryImage (List Bits8)
 
-request : TargetProfile -> List Bits8 -> Either String (Product, String, UIRModule)
+public export
+record SourceGraph where
+  constructor MkSourceGraph
+  product : Product
+  origin : String
+  graph : UIRModule
+
+request : TargetProfile -> List Bits8 -> Either String SourceGraph
 request tp bytes = case tp.arch of
   ArchWasm64 => do
     (api, source, m) <- decodeLibrary tp.hw bytes
-    Right (Library api, source, m)
+    Right (MkSourceGraph (LibraryImage api) source m)
   _ => do
     (source, m) <- decodeRequest tp.hw bytes
-    Right (Program, source, m)
+    Right (MkSourceGraph ProgramImage source m)
 
+export
 printModuleAscii : UIRModule -> String
 printModuleAscii m =
   "; entry @" ++ m.entryName ++ "\n"
@@ -176,6 +182,7 @@ writeTextOrStdout path content =
         | Left err => failExit ("cannot write '" ++ path ++ "': " ++ show err)
       pure ()
 
+export
 runQuery : QueryKind -> TargetId -> IO ()
 runQuery QueryHelp _ = putStr usageText
 runQuery QueryCpuFlags tid = putStrLn (cpuFlagsForTarget (resolveTargetProfile tid))
@@ -211,24 +218,22 @@ loadRust hw path = do
   Right bs <- readBinaryFile (dir ++ "/native/imports.r2i") | Left msg => failExit msg
   either failExit pure (decodeRustPackage hw dir bs)
 
-emitProgram : CompileCli -> TargetProfile -> List RustPackage -> List RustLeaf -> Product -> PipelineResult -> IO ()
+public export
+record BuildInputs where
+  constructor MkBuildInputs
+  profile : TargetProfile
+  providers : List RustPackage
+  leaves : List RustLeaf
 
-runCompile : CompileCli -> IO ()
-runCompile cli = do
+export
+loadInputs : CompileCli -> IO BuildInputs
+loadInputs cli = do
   let tp = resolveTargetProfile cli.targetId
   packages <- traverse (loadRust tp.hw) cli.rustPackages
   Right imports <- pure (rustLeaves packages) | Left msg => failExit msg
-  Right rawBytes <- readBinaryFile cli.inputPath
-    | Left err => failExit err
-  Right (product, source, raw) <- pure (request tp rawBytes)
-    | Left err => failExit ("decode failed: " ++ err)
-  Right planned <- pure (runMiddleEnd tp.hw raw)
-    | Left (ErrRefusal r) => do
-        ignore (fPutStrLn stderr (uniquenessDiagnostic source r))
-        exitWith (ExitFailure 3)
-    | Left err => failExit ("middle-end failed: " ++ show err)
-  emitProgram cli tp packages imports product planned
+  pure (MkBuildInputs tp packages imports)
 
+emitProgram : CompileCli -> TargetProfile -> List RustPackage -> List RustLeaf -> Product -> PipelineResult -> IO ()
 emitProgram cli tp packages imports product planned = do
   let mod = emissionModule planned
       layouts = emissionLayouts planned
@@ -253,12 +258,12 @@ emitProgram cli tp packages imports product planned = do
           forceSingle = cli.emit /= EmitExe || tp.hw.backend == BackendPTX || tp.arch == ArchWasm64
           plan        = partitionModule mod (releaseGroups layouts emitOpts) jobs tc.grant cli.cguPolicy forceSingle
       shards <- case product of
-        Library contract => do
+        LibraryImage contract => do
           when cli.checkedRuntime $ failExit "the native checked runtime cannot be linked into wasm64"
           Right ir <- pure (emitWasm mod layouts emitOpts contract)
             | Left err => failExit err
           pure [MkEmittedShard 0 [] ir]
-        Program => either failExit (pure . units) (emitLlvmShards mod layouts emitOpts plan)
+        ProgramImage => either failExit (pure . units) (emitLlvmShards mod layouts emitOpts plan)
       case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of
         (True, first :: _) => putStr first.llvmIr
         _ => do
@@ -282,10 +287,21 @@ emitProgram cli tp packages imports product planned = do
               Left err => failExit ("cannot read temp output: " ++ show err)
               Right s => putStr s
 
-main : IO ()
-main = do
-  args <- drop 1 <$> getArgs
-  case parseCli args of
-    Left err               => failExit err
-    Right (ActQuery q tid) => runQuery q tid
-    Right (ActCompile cli) => runCompile cli
+export
+runModule : CompileCli -> BuildInputs -> SourceGraph -> IO ()
+runModule cli (MkBuildInputs tp packages imports) (MkSourceGraph product source raw) = do
+  Right planned <- pure (runMiddleEnd tp.hw raw)
+    | Left (ErrRefusal r) => do
+        ignore (fPutStrLn stderr (uniquenessDiagnostic source r))
+        exitWith (ExitFailure 3)
+    | Left err => failExit ("middle-end failed: " ++ show err)
+  emitProgram cli tp packages imports product planned
+
+export
+replay : CompileCli -> IO ()
+replay cli = do
+  inputs <- loadInputs cli
+  Right bytes <- readBinaryFile cli.inputPath | Left err => failExit err
+  Right source <- pure (request inputs.profile bytes)
+    | Left err => failExit ("decode failed: " ++ err)
+  runModule cli inputs source

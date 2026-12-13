@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# Compile an Idris 2 program to a native executable via idris-llvm-front + idris-llvm.
+# Compile an Idris 2 program with the verified native compiler.
 set -eu
 unset CDPATH
 
@@ -9,28 +9,19 @@ root=$(cd "$(dirname "$0")/.." && pwd -P)
 . "$root/tools/toolchain.sh"
 
 usage() {
-  echo "usage: tools/compile.sh [-p PKG ...] [--rust-package DIR ...] [--checked] [--no-opt] [--cgu=auto|N] <Main.idr> <out-name>" >&2
+  echo "usage: tools/compile.sh [-p PKG ...] [--rust-package DIR ...] [--checked] [--no-opt] [--cgu=auto|N] [--shards=1|auto] <Main.idr> <out-name>" >&2
   exit 2
 }
 
-# Move each package pair behind the two filenames to preserve argument boundaries.
+# Rotate options behind the filenames without splitting paths or package names.
 remaining=$#
-flags=
-cgu=
 while [ "$remaining" -gt 2 ]; do
   case "$1" in
-    -p) set -- "$@" -p "$2"; shift; remaining=$((remaining - 1)) ;;
-    --rust-package)
-      dir=$(cd "$2" && pwd)
-      set -- "$@" --rust-package "$dir"
-      shift
-      remaining=$((remaining - 1)) ;;
-    --checked|--no-opt) flags="$flags $1" ;;
-    --cgu=*) cgu=$1 ;;
+    -p|--rust-package) set -- "$@" "$1" "$2"; shift 2; remaining=$((remaining - 2)) ;;
+    --checked|--no-opt|--cgu=*|--shards=1|--shards=auto)
+      set -- "$@" "$1"; shift; remaining=$((remaining - 1)) ;;
     *) usage ;;
   esac
-  shift
-  remaining=$((remaining - 1))
 done
 
 [ "$remaining" -eq 2 ] || usage
@@ -38,24 +29,12 @@ use_native_compiler
 src=$1
 out_name=$2
 shift 2
-src_dir=$(cd "$(dirname "$src")" && pwd)
-src_base=$(basename "$src")
+case "$out_name" in ''|.|..|*/*) usage ;; esac
+src_dir=$(cd "$(dirname "$src")" && pwd -P)
 out_dir="$src_dir/build/exec"
 mkdir -p "$out_dir"
-# A saved module can sit next to the executable. The intermediate and its
-# per-invocation type information belong to this compilation alone.
+# Isolate the per-invocation TTC tree and publish only a linked executable.
 work=$(mktemp -d "$src_dir/build/compile.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-uir="$work/module.uir"
-exe="$out_dir/$out_name"
-
-(cd "$src_dir" && "$idris_llvm_front" "$src_base" "$@" --prefix "$checkout_prefix" -o "$uir")
-remaining=$#
-while [ "$remaining" -gt 0 ]; do
-  if [ "$1" = --rust-package ]; then set -- "$@" "$1" "$2"; fi
-  shift 2
-  remaining=$((remaining - 2))
-done
-# Only the fixed flag literals above split into words.
-# shellcheck disable=SC2086
-"$idris_llvm" "$uir" "$@" $flags ${cgu:+"$cgu"} -o "$exe"
+"$idris_llvm" --prefix "$checkout_prefix" "$@" "$src" -o "$work/$out_name"
+mv -f "$work/$out_name" "$out_dir/$out_name"

@@ -73,6 +73,7 @@ pub unsafe extern "C" fn idris_rt_shard_host_stop(raw: *mut Runtime) -> bool {
     state.life = Life::ShuttingDown;
     rt.shutting_down.store(true, super::SeqCst);
     rt.pool.0.changed.all();
+    rt.notify_workers();
     drop(state);
     rt.wake_all();
     true

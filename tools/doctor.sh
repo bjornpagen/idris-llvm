@@ -85,11 +85,10 @@ for name in cmake ninja chez llvm sysroot simdjson; do
   fi
 done
 for path in "${idris_llvm#"$root"/}" \
-            "${idris_llvm_front#"$root"/}" \
             "compiler/uop/build/exec/uop-check"; do
   if [ -f "$root/$path" ]; then echo "$path: built"; else echo "$path: not built"; fi
 done
-# The host and frontend install different packages. List what each actually
+# The two hosts install different packages. List what each actually
 # finished installing, including the version, so stale installs are visible.
 for prefix in "$host_prefix" "$checkout_prefix"; do
   packages=

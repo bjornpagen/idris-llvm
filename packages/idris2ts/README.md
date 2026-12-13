@@ -7,10 +7,10 @@ library root into a freestanding Wasm module.
 
 ## Local build
 
-Use a checkout with the front end, prelude and wasm64 backend built. From the
-repository root, run
+From the repository root, build the compiler, prelude and Wasm64 runtime.
 
 ```sh
+./dev build
 export IDRIS_LLVM_ROOT="$PWD"
 cd packages/idris2ts
 pnpm install --frozen-lockfile
@@ -103,8 +103,8 @@ pnpm exec idris2ts build src dist src/Echo.idr
 
 Supply each additional source path on the command line. Place `-p <package>`
 before the first path for each installed Idris package. TypeScript emits the
-rewritten caller and `.idr.d.ts`. The build command calls the library frontend
-and wasm64 backend with mandatory SIMD128, checks the digest in any sibling declaration, and writes
+rewritten caller and `.idr.d.ts`. The build command invokes the compiler once
+per library for Wasm64 with SIMD128, checks the digest in any sibling declaration, and writes
 `.idr.wasm` plus a generic `.idr.js` loader. To supply loaders for assets already
 compiled, run `idris2ts dist/Echo.idr.wasm`. Ship all three sibling files.
 A consumer needs the host and its Effect peer, with no compiler or plugin.

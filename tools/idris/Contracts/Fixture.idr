@@ -17,11 +17,9 @@ import System.Directory
 public export
 record Tools where
   constructor Programs
-  front : String
   compiler : String
   packageRoot : Maybe String
-  frontFlags : List String
-  emitFlags : List String
+  flags : List String
   timer : String
   timeout : Maybe Integer
 
@@ -58,7 +56,7 @@ libraries budget tools dir tmp = do
           extra = maybe [] (\p => ["--package-path", p ++ version]) tools.packageRoot
           label = "library install " ++ file
       Right res <- invoke budget label lib "/dev/null" (tmp ++ "/out") (tmp ++ "/err")
-                     ([tools.front, "--install-pkg", file, "--prefix", pfx] ++ extra)
+                     ([tools.compiler, "--install-pkg", file, "--prefix", pfx] ++ extra)
         | Left e => pure (Left e)
       0 <- pure res.status
         | _ => pure (Left (Failed (label ++ " failed: " ++ substr 0 180 !(text res.errors))))
@@ -78,16 +76,15 @@ runCases budget tmp ((name, dir) :: cases) = do
   Nothing <- checkCase dir res | Just msg => pure (Failed (label ++ ": " ++ msg))
   runCases budget tmp cases
 
--- A declared refusal can originate in either stage. Exit 3 on an ordinary
--- program is a separate result and must stay visible in the summary.
-complete : Budget -> String -> Expectation -> String -> Step -> IO Outcome
-complete budget tmp (Refuse kind msg) label res =
+-- Exit 3 without a declared refusal stays visible in the summary.
+complete : Budget -> String -> Expectation -> Step -> IO Outcome
+complete budget tmp (Refuse kind msg) res =
   pure (refusal kind msg res.status !(diagnostic res))
-complete budget tmp (Run cases) label res = do
+complete budget tmp (Run cases) res = do
   0 <- pure res.status
     | 3 => do line :: _ <- lines <$> diagnostic res | [] => pure (Unsupported "unsupported")
               pure (Unsupported line)
-    | code => pure (Failed (label ++ " exit " ++ show code ++ ": " ++ substr 0 200 !(diagnostic res)))
+    | code => pure (Failed ("compiler exit " ++ show code ++ ": " ++ substr 0 200 !(diagnostic res)))
   runCases budget tmp cases
 
 execute : Tools -> Budget -> String -> String -> String -> IO Outcome
@@ -96,15 +93,10 @@ execute tools budget dir tmp main = do
   expected <- discover dir main
   packages <- words <$> optional (dir ++ "/packages")
   Right libraries <- libraries budget tools dir tmp | Left e => pure e
-  let ir = tmp ++ "/prog.uir"
-      args = [tools.front, main, "-o", ir] ++ tools.frontFlags ++
+  let args = [tools.compiler, main, "-o", tmp ++ "/prog"] ++ tools.flags ++
              concatMap (\p => ["-p", p]) packages ++ libraries
-  Right checked <- command budget "frontend" tmp args | Left e => pure e
-  0 <- pure checked.status | _ => complete budget tmp expected "frontend" checked
-  Right compiled <- command budget "compiler" tmp
-                    ([tools.compiler, ir, "-o", tmp ++ "/prog"] ++ tools.emitFlags)
-    | Left e => pure e
-  complete budget tmp expected "compiler" compiled
+  Right compiled <- command budget "compiler" tmp args | Left e => pure e
+  complete budget tmp expected compiled
 
 -- A generated variant is required to compile. Track the variant by index
 -- so manifest values remain arguments and never become paths.

@@ -27,7 +27,7 @@
 # built them builds with now: those of upstream/*/<project>.patch that
 # write what it reads (tools/patches.sh).
 #   built       the compiler, runtime and job runner from `./dev build`
-#   prefix      the package manifests installed by ./dev front
+#   prefix      the package manifests installed by ./dev compiler
 #   test-tools  the pinned LLVM has FileCheck, not and count
 #
 #     tools/verify-pins.sh lock TOOL KEY    prints a string of the lock
@@ -190,10 +190,8 @@ check() {
       if [ "$1" = chez ]; then patched chez "$toolchain/chez/provenance.json"; fi
       ;;
     built)
-      for path in "$idris_llvm" "$idris_llvm_front"; do
-        [ -x "$path" ] && [ -s "$path" ] && [ -s "${path}_app/${path##*/}.so" ] ||
-          fail "$path or its compiler image is missing; run: ./dev build"
-      done
+      [ -x "$idris_llvm" ] && [ -s "$idris_llvm" ] && [ -s "${idris_llvm}_app/idris-llvm.so" ] ||
+        fail "$idris_llvm or its compiler image is missing; run: ./dev build"
       for item in $runtime_inputs; do
         [ -s "$dev_prefix/runtime/$item" ] || fail "$item is missing or empty; run: ./dev runtime"
       done

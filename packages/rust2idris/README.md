@@ -6,7 +6,7 @@ The pinned rustc resolves each public path in a downstream crate. It supplies pa
 
 ## Build the importer
 
-Use the repository toolchain from `make bootstrap` and a populated offline Cargo cache. Start in `packages/rust2idris`.
+Use the repository toolchain from `./dev bootstrap` and a populated offline Cargo cache. Start in `packages/rust2idris`.
 
 ```sh
 root=$(cd ../.. && pwd)
@@ -26,10 +26,10 @@ stock="$toolchain/idris2/bin/idris2"
 
 ## Poll, wait and cancel on both hosts
 
-The [timer client](examples/wake/Main.idr) polls a future which wakes itself during its first poll, awaits a one-millisecond timer and cancels a long timer. With the front end, driver and runtime built, run the following from the same shell.
+The [timer client](examples/wake/Main.idr) polls a future which wakes itself during its first poll, awaits a one-millisecond timer and cancels a long timer. With the compiler and runtime built, run the following from the same shell.
 
 ```sh
-export IDRIS_LLVM_RUNTIME_DIR="$root/build/dev/runtime"
+export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_RUNTIME_DIR="$root/build/dev/runtime"
 "$cli" generate --host both --manifest "$project/examples/wake/project/RustImports.toml" --out "$work/wake"
 "$cli" verify --out "$work/wake"
 mkdir "$work/client"
@@ -37,9 +37,8 @@ cp "$project/examples/wake/Main.idr" "$work/client/"
 cd "$work/client"
 sh "$work/wake/upstream/with-package.sh" "$stock" --cg chez --total -Werror -p rust-timers -o wake-host Main.idr
 sh "$work/wake/upstream/with-package.sh" build/exec/wake-host
-"$root/compiler/front/build/exec/idris-llvm-front" --prefix "$root/build/idris2" \
-  --rust-package "$work/wake" --total Main.idr -o Main.uir
-"$root/compiler/uop/build/exec/idris-llvm" --rust-package "$work/wake" --checked Main.uir -o wake
+"$root/compiler/front/build/exec/idris-llvm" --prefix "$root/build/idris2" \
+  --rust-package "$work/wake" --total --checked Main.idr -o wake
 ./wake
 cd "$project"
 ```

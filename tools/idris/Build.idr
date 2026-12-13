@@ -23,7 +23,7 @@ import Packages
 data Host = Seed | Native
 
 data Product = Configure | Runtime | MetalRunner | Install Host String
-             | Emitter | Frontend | Proofs | ArchiveContracts | VerifyPrefix | SelfHost | WasmClient
+             | Compiler | Proofs | ArchiveContracts | VerifyPrefix | SelfHost | WasmClient
 
 record Environment where
   constructor Env
@@ -46,9 +46,8 @@ seed cfg =
    "IDRIS2_PACKAGE_PATH=" ++ host ++ "/" ++ cfg.api ++ ":" ++ base,
    stock cfg ++ "/bin/idris2", "--quiet"]
 
-front, emit : String
-front = "compiler/front/build/exec/idris-llvm-front"
-emit = "compiler/uop/build/exec/idris-llvm"
+compiler : String
+compiler = "compiler/front/build/exec/idris-llvm"
 
 property : String -> String -> IO JSON
 property key path = do
@@ -141,7 +140,7 @@ install cfg host name = do
            exec cfg ["rm","-rf",local ++ "/build"]
            pure (local ++ "/" ++ name ++ ".ipkg")
          else pure (manifest name)
-      pure [front, "--prefix", store cfg Native, "--install-pkg",file]
+      pure [compiler, "--prefix", store cfg Native, "--install-pkg",file]
   exec cfg (["env", "DESTDIR=" ++ stage] ++ cmd)
   verify (stage ++ dest) name
   publish cfg (stage ++ dest) dest
@@ -152,8 +151,7 @@ execute cfg Configure = exec cfg ["sh","tools/verify-pins.sh","llvm","sysroot"]
 execute cfg Runtime = Native.runtime cfg.root (cfg.root ++ "/build/" ++ cfg.preset ++ "/runtime") cfg.timeout (exec cfg)
 execute cfg MetalRunner = Native.metal cfg.root (cfg.root ++ "/build/" ++ cfg.preset ++ "/runtime") cfg.timeout (exec cfg)
 execute cfg (Install host name) = install cfg host name
-execute cfg Emitter = exec cfg (seed cfg ++ ["--build","compiler/uop/idris-llvm-emit.ipkg"])
-execute cfg Frontend = exec cfg (seed cfg ++ ["--build","compiler/front/idris-llvm-front.ipkg"])
+execute cfg Compiler = exec cfg (seed cfg ++ ["--build","compiler/front/idris-llvm-front.ipkg"])
 execute cfg Proofs = do
   exec cfg (seed cfg ++ ["--build","compiler/uop/idris-llvm-uop.ipkg"])
   exec cfg ["compiler/uop/build/exec/uop-check"]
@@ -169,32 +167,31 @@ execute cfg SelfHost = do
   code <- System.runProcessingOutput putStr "sh tools/self.sh"
   unless (code == 0) $ die "self-hosting failed"
 execute cfg WasmClient = do
-  True <- Wasm.run [front,emit,store cfg Native] | False => die "Wasm64 contracts failed"
+  True <- Wasm.run [compiler,store cfg Native] | False => die "Wasm64 contracts failed"
   pure ()
 
 plan : Environment -> String -> Maybe (List Product)
 plan cfg target =
   let core = map (Install Seed) cfg.core
-      pipe = Install Seed "idris-llvm-pipeline"
+      deps = ["idris-llvm-checker","idris-llvm-pipeline","idris-llvm-emit"]
       local = map (Install Native) (["prelude","base"] ++ cfg.core ++ ["idris-hash","idris-json"])
-      host = [Install Seed "idris-llvm-checker", Install Seed "idris-json", Frontend]
-      both = [Configure, Runtime] ++ core ++ [pipe, Emitter] ++ host ++ local
-      deps = map (Install Native) ["idris-llvm-checker","idris-llvm-pipeline"] in
+      host = core ++ map (Install Seed) deps ++ [Install Seed "idris-json", Compiler] ++ local
+      build = [Configure, Runtime] ++ host
+      self = map (Install Native) deps in
   case target of
     "configure" => Just [Configure]
     "runtime" => Just [Configure, Runtime]
     "metal-run" => Just [Configure, MetalRunner]
-    "devices" => Just (core ++ [pipe] ++ map (Install Seed) ["idris-llvm-emit","idris-llvm-device","idris-array-device"])
-    "emit" => Just (core ++ [pipe, Emitter])
-    "front" => Just (core ++ [pipe] ++ host ++ local)
+    "devices" => Just (core ++ map (Install Seed) ["idris-llvm-pipeline","idris-llvm-emit","idris-llvm-device","idris-array-device"])
+    "compiler" => Just host
     "uop-check" => Just (core ++ [Proofs])
     "check-archive" => Just [ArchiveContracts]
     "verify-prefix" => Just [VerifyPrefix]
-    "build" => Just both
-    "test" => Just (both ++ [Proofs,ArchiveContracts,WasmClient])
-    "wasm-test" => Just (both ++ [WasmClient])
-    "self-deps" => Just (core ++ [pipe] ++ host ++ local ++ deps)
-    "self" => Just (both ++ deps ++ [SelfHost])
+    "build" => Just build
+    "test" => Just (build ++ [Proofs,ArchiveContracts,WasmClient])
+    "wasm-test" => Just (build ++ [WasmClient])
+    "self-deps" => Just (host ++ self)
+    "self" => Just (build ++ self ++ [SelfHost])
     _ => Nothing
 
 export

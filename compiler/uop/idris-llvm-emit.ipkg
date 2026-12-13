@@ -5,15 +5,11 @@ package idris-llvm-emit
 version = 0.2.0
 authors = "Bjorn Pagen"
 license = "0BSD"
-brief = "Pure Idris 2 LLVM 24 backend driver (sharded CGU + parallel ThinLTO + lld)"
+brief = "Typed planning, LLVM emission and replay"
 
 sourcedir = "src"
 builddir = "build/pipeline"
-outputdir = "build/exec"
 depends = base, idris-linear, idris-array, idris-llvm-pipeline
-
-main = UOp.Emit.Main
-executable = idris-llvm
 
 modules
   = UOp.Schedule.Spec, UOp.Schedule.Legality, UOp.Schedule.CostModel

@@ -432,9 +432,34 @@ record CompileCli where
   rustPackages   : List String
 
 public export
+record SourceOptions where
+  constructor MkSourceOptions
+  sourceDir, prefixDir : Maybe String
+  pkgPaths, packages : List String
+  noPrelude, dumpUir, totalDefault, traceLower : Bool
+
+public export
+data PackageAction = BuildPackage | InstallPackage
+
+public export
+data SourceProduct = MainProgram | PublicLibrary
+
+public export
+data Delivery = RequestOnly | GenerateCode (Maybe String)
+
+public export
+data SourceCommand = CheckDraft | DescribeAPI | Lower SourceProduct Delivery
+
+public export
 data CliAction
   = ActQuery QueryKind TargetId
-  | ActCompile CompileCli
+  | ActPackage SourceOptions PackageAction String
+  | ActSource SourceOptions SourceCommand CompileCli
+  | ActReplay CompileCli
+
+data Selection = SelectLibrary | SelectCheck | SelectInterface | SelectPkg PackageAction String
+
+data OutputSelection = ByTarget | RequestFile | OutputKind EmitKind
 
 record RawCli where
   constructor MkRawCli
@@ -442,8 +467,10 @@ record RawCli where
   inputPath      : Maybe String
   outputPath     : String
   targetId       : TargetId
-  emit           : EmitKind
-  emitExplicit   : Bool
+  output         : OutputSelection
+  saveRequest    : Maybe String
+  selection      : Maybe Selection
+  source         : SourceOptions
   cguPolicy      : CguPolicy
   placement      : ShardPolicy
   checkedRuntime : Bool
@@ -455,7 +482,9 @@ record RawCli where
   rustPackages   : List String
 
 emptyRawCli : RawCli
-emptyRawCli = MkRawCli Nothing Nothing "" TgtHost EmitExe False CguAuto AdmittedShards False False False True True LtoCacheDefault []
+emptyRawCli = MkRawCli Nothing Nothing "" TgtHost ByTarget Nothing Nothing
+  (MkSourceOptions Nothing Nothing [] [] False False False False)
+  CguAuto AdmittedShards False False False True True LtoCacheDefault []
 
 stripPrefixStr : String -> String -> Maybe String
 stripPrefixStr pfx s =
@@ -466,7 +495,18 @@ stripPrefixStr pfx s =
 public export
 usageText : String
 usageText =
-  "Usage: idris-llvm [options] <input.uir>\n\nOptions:\n"
+  "Usage: idris-llvm [options] <input.idr|request.uir>\n\nOptions:\n"
+  ++ "  --check, -c                   Check the source without lowering\n"
+  ++ "  --interface                   Read a draft from stdin and write IDRC\n"
+  ++ "  --library                     Lower public operations for Wasm64\n"
+  ++ "  --install-pkg, --build-pkg    Process a package file\n"
+  ++ "  --prefix, --package-path      Set the package prefix or search path\n"
+  ++ "  --source-dir <path>           Set the root of the source namespace\n"
+  ++ "  -p, --package <name>          Import a package\n"
+  ++ "  --no-prelude, --total         Suppress the Prelude or require totality\n"
+  ++ "  --trace, --dump-uir           Trace lowering or print the source graph\n"
+  ++ "  --emit=request -o <path>      Write the canonical request and stop\n"
+  ++ "  --save-request=<path>         Save the canonical request and continue\n"
   ++ "  --target=<host|apple-m1..m6|apple-ipad|apple-iphone18-pro|aarch64-linux-4k|aarch64-linux-16k|zen3|zen4|zen5|metal-m1..m6|ptx-sm86|ptx-sm100a|ptx-sm120a|tpu-v6e|tpu-v7|wasm64-unknown-unknown>\n"
   ++ "  --emit=<exe|obj|llvm|asm|uir|metal|ptx>\n"
   ++ "  --emit-llvm, --emit-ir        Alias for --emit=llvm (single-module dump)\n"
@@ -490,32 +530,92 @@ public export
 parseCli : List String -> Either String CliAction
 parseCli args = go args emptyRawCli
   where
+    delivery : RawCli -> Either String Delivery
+    delivery r = case (r.output, r.saveRequest) of
+      (RequestFile, Just _) => Left "--save-request and --emit=request are mutually exclusive"
+      (RequestFile, Nothing) => if r.outputPath == "" || r.outputPath == "-"
+                                  then Left "--emit=request requires -o <path>"
+                                  else Right RequestOnly
+      (_, Just path) => if path == r.outputPath || trim path == "" || path == "-"
+                            then Left "--save-request requires a distinct file path"
+                            else Right (GenerateCode (Just path))
+      _ => Right (GenerateCode Nothing)
+
+    sourceAction : SourceProduct -> RawCli -> CompileCli -> Either String CliAction
+    sourceAction product r cli = do
+      dest <- delivery r
+      pure (ActSource r.source (Lower product dest) cli)
+
+    finishInput : RawCli -> String -> Either String CliAction
+    finishInput r inp =
+      let tp = resolveTargetProfile r.targetId
+          em = case r.output of
+                 OutputKind kind => kind
+                 _ => case tp.hw.backend of
+                        BackendMetal => EmitMetal
+                        BackendPTX   => EmitPtx
+                        BackendLLVM  => EmitExe
+          placement = case tp.arch of
+                        ArchArm64 => r.placement
+                        ArchX86_64 => r.placement
+                        _ => SingleShard
+          cli = MkCompileCli inp r.outputPath r.targetId em r.cguPolicy placement
+                    r.checkedRuntime r.showStats r.dumpLayout r.optimize r.enableLto r.ltoCache r.rustPackages
+          inspect = \cmd => case (r.output, r.saveRequest, r.outputPath) of
+                  (ByTarget, Nothing, "") => Right (ActSource r.source cmd cli)
+                  _ => Left "checking and interface queries do not write output files"
+      in case r.selection of
+          Just (SelectPkg _ _) => Left "a package action takes only a package file"
+          Just SelectCheck => inspect CheckDraft
+          Just SelectInterface => inspect DescribeAPI
+          Just SelectLibrary => sourceAction PublicLibrary r cli
+          Nothing => if isSuffixOf ".idr" inp || isSuffixOf ".lidr" inp
+                       then sourceAction MainProgram r cli
+                       else case (r.output, r.saveRequest) of
+                              (RequestFile, _) => Left "--emit=request expects an Idris source"
+                              (_, Just _) => Left "--save-request expects an Idris source"
+                              _ => Right (ActReplay cli)
+
     finish : RawCli -> Either String CliAction
-    finish r =
-      case r.query of
-        Just q  => Right (ActQuery q r.targetId)
-        Nothing =>
-          case r.inputPath of
-            Nothing  => Left "expected <file.uir> (try --help)"
-            Just inp =>
-              let tp = resolveTargetProfile r.targetId
-                  em = if r.emitExplicit then r.emit
-                       else case tp.hw.backend of
-                              BackendMetal => EmitMetal
-                              BackendPTX   => EmitPtx
-                              BackendLLVM  => r.emit
-                  placement = case tp.arch of
-                                ArchArm64 => r.placement
-                                ArchX86_64 => r.placement
-                                _ => SingleShard
-              in Right (ActCompile (MkCompileCli inp r.outputPath r.targetId em r.cguPolicy placement
-                                      r.checkedRuntime r.showStats
-                                      r.dumpLayout r.optimize r.enableLto r.ltoCache r.rustPackages))
+    finish r = case (r.query, r.inputPath, r.selection) of
+      (Just q, _, _) => Right (ActQuery q r.targetId)
+      (_, Nothing, Just (SelectPkg cmd path)) => case (r.output, r.saveRequest, r.outputPath) of
+        (ByTarget, Nothing, "") => Right (ActPackage r.source cmd path)
+        _ => Left "a package action takes only a package file"
+      (_, Nothing, _) => Left "expected an Idris source or a binary request (try --help)"
+      (_, Just inp, _) => finishInput r inp
+
+    select : Selection -> RawCli -> Either String RawCli
+    select cmd r = case r.selection of
+      Nothing => Right ({selection := Just cmd} r)
+      _ => Left "select exactly one checking, compilation or package action"
+
+    setOutput : String -> RawCli -> Either String RawCli
+    setOutput "request" r = Right ({output := RequestFile} r)
+    setOutput name r = case parseEmitKind name of
+      Just kind => Right ({output := OutputKind kind} r)
+      Nothing => Left ("unknown emit kind: " ++ name)
 
     go : List String -> RawCli -> Either String CliAction
     go [] r = finish r
     go ("--help" :: _) r = Right (ActQuery QueryHelp r.targetId)
     go ("-h" :: _) r     = Right (ActQuery QueryHelp r.targetId)
+    go ("--interface" :: rest) r          = select SelectInterface r >>= go rest
+    go ("--check" :: rest) r              = select SelectCheck r >>= go rest
+    go ("-c" :: rest) r                   = select SelectCheck r >>= go rest
+    go ("--library" :: rest) r            = select SelectLibrary r >>= go rest
+    go ("--install-pkg" :: p :: rest) r   = select (SelectPkg InstallPackage p) r >>= go rest
+    go ("--build-pkg" :: p :: rest) r     = select (SelectPkg BuildPackage p) r >>= go rest
+    go ("--prefix" :: p :: rest) r        = go rest ({ source->prefixDir := Just p } r)
+    go ("--source-dir" :: d :: rest) r    = go rest ({ source->sourceDir := Just d } r)
+    go ("--package-path" :: d :: rest) r  = go rest ({ source->pkgPaths $= (++ [d]) } r)
+    go ("--package" :: p :: rest) r       = go rest ({ source->packages $= (++ [p]) } r)
+    go ("-p" :: p :: rest) r              = go rest ({ source->packages $= (++ [p]) } r)
+    go ("--total" :: rest) r              = go rest ({ source->totalDefault := True } r)
+    go ("--no-prelude" :: rest) r         = go rest ({ source->noPrelude := True } r)
+    go ("--dump-uir" :: rest) r           = go rest ({ source->dumpUir := True } r)
+    go ("--trace" :: rest) r              = go rest ({ source->traceLower := True } r)
+    go ("--save-request" :: p :: rest) r  = go rest ({ saveRequest := Just p } r)
     go ("--print-cpu-flags" :: rest) r     = go rest ({ query := Just QueryCpuFlags } r)
     go ("--print-target-triple" :: rest) r = go rest ({ query := Just QueryTargetTriple } r)
     go ("--print-link-flags" :: rest) r    = go rest ({ query := Just QueryLinkFlags } r)
@@ -532,9 +632,9 @@ parseCli args = go args emptyRawCli
                                                then Left "empty path after --lto-cache"
                                                else go rest ({ ltoCache := LtoCacheDir d } r)
     go ("--lto-cache" :: []) _             = Left "missing argument after --lto-cache"
-    go ("--emit-llvm" :: rest) r           = go rest ({ emit := EmitLlvm, emitExplicit := True } r)
-    go ("-emit-llvm" :: rest) r            = go rest ({ emit := EmitLlvm, emitExplicit := True } r)
-    go ("--emit-ir" :: rest) r             = go rest ({ emit := EmitLlvm, emitExplicit := True } r)
+    go ("--emit-llvm" :: rest) r           = setOutput "llvm" r >>= go rest
+    go ("-emit-llvm" :: rest) r            = setOutput "llvm" r >>= go rest
+    go ("--emit-ir" :: rest) r             = setOutput "llvm" r >>= go rest
     go ("--cgu" :: c :: rest) r            = case parseCguPolicy c of
                                                Right pol => go rest ({ cguPolicy := pol } r)
                                                Left err  => Left err
@@ -543,9 +643,7 @@ parseCli args = go args emptyRawCli
                                                Just tid => go rest ({ targetId := tid } r)
                                                Nothing  => Left ("unknown target: " ++ t)
     go ("--target" :: []) _                = Left "missing argument after --target"
-    go ("--emit" :: e :: rest) r           = case parseEmitKind e of
-                                               Just ek => go rest ({ emit := ek, emitExplicit := True } r)
-                                               Nothing => Left ("unknown emit kind: " ++ e)
+    go ("--emit" :: e :: rest) r           = setOutput e r >>= go rest
     go ("--emit" :: []) _                  = Left "missing argument after --emit"
     go ("-o" :: p :: rest) r               = go rest ({ outputPath := p } r)
     go ("-o" :: []) _                      = Left "missing argument after -o"
@@ -557,10 +655,7 @@ parseCli args = go args emptyRawCli
             Nothing  => Left ("unknown target: " ++ t)
         Nothing =>
           case stripPrefixStr "--emit=" arg of
-            Just e =>
-              case parseEmitKind e of
-                Just ek => go rest ({ emit := ek, emitExplicit := True } r)
-                Nothing => Left ("unknown emit kind: " ++ e)
+            Just e => setOutput e r >>= go rest
             Nothing =>
               case stripPrefixStr "--cgu=" arg of
                 Just c =>
@@ -574,10 +669,12 @@ parseCli args = go args emptyRawCli
                         then Left "empty path for --lto-cache="
                         else go rest ({ ltoCache := LtoCacheDir d } r)
                     Nothing =>
-                      if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
-                      else case r.inputPath of
-                             Nothing => go rest ({ inputPath := Just arg } r)
-                             Just _  => Left "multiple input files specified"
+                      case stripPrefixStr "--save-request=" arg of
+                        Just path => go rest ({ saveRequest := Just path } r)
+                        Nothing => if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
+                          else case r.inputPath of
+                                 Nothing => go rest ({ inputPath := Just arg } r)
+                                 Just _  => Left "multiple input files specified"
 
 -- 3. Pure Stack-Size Parsers & Compile-Time Acyclic Stack-Depth Verification
 

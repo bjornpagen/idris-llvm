@@ -1,10 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# tools/self.sh [1|2|3] with the hosted compilers and packages installed.
-# One producer directory
-# supplies both executables to a stage. Only a complete fixed point becomes
-# visible to clients. Interrupted runs keep their own diagnostics and UIRs.
+# tools/self.sh [1|2|3] with the hosted compiler and packages installed.
+# Only a complete fixed point becomes visible to clients. Interrupted runs
+# keep their own diagnostics and canonical requests.
 set -efu
 unset CDPATH
 root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -37,17 +36,15 @@ snapshot() {
   for input in $runtime_inputs; do
     cp "$runtime/$input" "$IDRIS_LLVM_RUNTIME_DIR/$input"
   done
-  for engine in "$idris_llvm_front" "$idris_llvm"; do
-    cp -RL "$engine" "${engine}_app" "$run/stage0/"
-    launcher=$run/stage0/${engine##*/}
-    # Native binaries have no Chez launcher. A deployment left in a seed
-    # directory must never turn stage 1 into another native stage.
-    [ "$(head -c 2 "$launcher")" = '#!' ] && [ -s "${launcher}_app/${engine##*/}.so" ] ||
-      { echo "expected pinned Chez seed at $engine" >&2; exit 1; }
-  done
+  cp -RL "$idris_llvm" "${idris_llvm}_app" "$run/stage0/"
+  # A native deployment left in the seed directory must never bootstrap itself.
+  [ "$(head -c 2 "$run/stage0/idris-llvm")" = '#!' ] &&
+    [ -s "$run/stage0/idris-llvm_app/idris-llvm.so" ] ||
+    { echo "expected pinned Chez seed at $idris_llvm" >&2; exit 1; }
   # The package reader needs the original stock prefix, before stage 1.
   IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TIMEOUT="$timeout_cmd" \
     "$timeout_cmd" 300 "${IDRIS_LLVM_TOOL:-$root/dev}" self-plan "$run"
+  compiler_plan "$run" || { echo "invalid compiler plan" >&2; exit 1; }
 }
 
 # Measure the process inside timeout, and forward signals to its group.
@@ -76,10 +73,8 @@ compile() {
   name=$1
   main=$2
   shift 2
-  module=$out/$name.uirm
-  phase "front-$name" "$prev/idris-llvm-front" --source-dir "$PWD" --prefix "$run/prefix" \
-    "$@" -o "$module" "$PWD/$main"
-  phase "emit-$name" "$prev/idris-llvm" --stats "$module" -o "$out/$name"
+  phase "$name" "$prev/idris-llvm" --stats --source-dir "$PWD" --prefix "$run/prefix" \
+    "$@" --save-request="$out/$name.uirm" "$PWD/$main" -o "$out/$name"
 }
 
 stage() {
@@ -88,23 +83,19 @@ stage() {
   mkdir "$out"
   # ThinLTO may reuse work within a link, never across different stages.
   export TMPDIR=$out
-  while read -r name main packages; do
-    cd "$run/src/$name"
-    # The plan contains only -p and package names.
-    compile "$name" "$main" $packages
-  done < "$run/plan"
+  cd "$run/src/$compiler"
+  # The manifest supplies only -p and package names.
+  compile "$compiler" "$compiler_main" $compiler_packages
 }
 
 compare() {
-  while read -r name main packages; do
-    a=$run/stage2/$name
-    b=$run/stage3/$name
-    cmp "$a" "$b"
-    cmp "$a.uirm" "$b.uirm"
-    [ -s "$a.uirm" ] && [ -n "$(find "$a.uirm.idris-build" -name '*.ttc' -print -quit)" ] ||
-      { echo "empty UIRM or TTC tree for $name" >&2; exit 1; }
-    diff -rq "$a.uirm.idris-build" "$b.uirm.idris-build"
-  done < "$run/plan"
+  a=$run/stage2/$compiler
+  b=$run/stage3/$compiler
+  cmp "$a" "$b"
+  cmp "$a.uirm" "$b.uirm"
+  [ -s "$a.uirm" ] && [ -n "$(find "$a.idris-build" -name '*.ttc' -print -quit)" ] ||
+    { echo "empty UIRM or TTC tree for $compiler" >&2; exit 1; }
+  diff -rq "$a.idris-build" "$b.idris-build"
 }
 
 client() (
@@ -124,7 +115,7 @@ client() (
   phase dev-archive "$IDRIS_LLVM_TOOL" archive-check wrapper "$IDRIS_LLVM_RUNTIME_DIR/libidris_rt.a"
 )
 
-# A stable path to two executables is published in a single rename.
+# Publish the compiler, package tree and runtime together.
 publish() {
   ln -s "${run##*/}/stage3" "$run/native"
   "$mv_tool" -Tf "$run/native" "$root/build/self/native"
@@ -148,4 +139,4 @@ compiler_identity "$runtime" > "$run/finished"
 cmp "$run/identity" "$run/finished" ||
   { echo "compiler inputs changed during self-hosting" >&2; exit 1; }
 publish
-echo "stage 2 = stage 3 for both compilers, native clients succeeded"
+echo "stage 2 = stage 3 for the compiler, request and TTCs, native clients succeeded"
