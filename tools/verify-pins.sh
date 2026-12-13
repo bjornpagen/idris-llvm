@@ -5,11 +5,12 @@
 # and the provenance stamps of the tools built under .toolchain/, which
 # commands refuse when missing or stale.
 #
-#     tools/verify-pins.sh             the Idris source matches its pin (make verify-pins)
+#     tools/verify-pins.sh             the Idris source matches its pin
 #     tools/verify-pins.sh CHECK...    each CHECK, silent when it passes:
 #
 #   source      the Idris checkout is the staged gitlink, without modifications
 #   revision    the same, printing the revision
+#   seed        the installed Idris 2 has the expected patches and Chez
 #   idris       the local Idris 2 was built from that checkout, on the pinned
 #               Chez Scheme
 #   llvm        the stage-2 LLVM and clang were built at the lock's revision
@@ -25,15 +26,15 @@
 # also stale when their stamp records other patches than the step that
 # built them builds with now: those of upstream/*/<project>.patch that
 # write what it reads (tools/patches.sh).
-#   built       the tools `make build` makes exist
-#   prefix      the package manifests installed by make front
+#   built       the compiler, runtime and job runner from `./dev build`
+#   prefix      the package manifests installed by ./dev front
 #   test-tools  the pinned LLVM has FileCheck, not and count
 #
 #     tools/verify-pins.sh lock TOOL KEY    prints a string of the lock
 #
 # A check that fails prints `error: <why and what to run>` and exits 1.
 # IDRIS_LLVM_TOOLCHAIN and IDRIS_LLVM_IDRIS_SOURCE stand for .toolchain and
-# third_party/Idris2 (the tests `make check` runs use them).
+# third_party/Idris2.
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tools/toolchain.sh"
@@ -116,12 +117,15 @@ check() {
     source) source_revision ;;
     revision) source_revision; echo "$revision" ;;
     idris)
+      source_revision
+      [ "$(stamp_field "$idris_prefix" idris2_revision)" = "$revision" ] ||
+        fail "Local Idris toolchain is stale; rerun tools/bootstrap.sh idris"
+      check seed
+      ;;
+    seed)
       prefix=$idris_prefix
       { [ -f "$prefix/provenance.json" ] && [ -f "$prefix/bin/idris2" ]; } ||
         fail "Build the local Idris 2 with tools/bootstrap.sh idris first"
-      source_revision
-      [ "$(stamp_field "$prefix" idris2_revision)" = "$revision" ] ||
-        fail "Local Idris toolchain is stale; rerun tools/bootstrap.sh idris"
       patched idris "$prefix/provenance.json"
       # Idris runs on the Chez Scheme it was built with: the pinned one.
       check chez
@@ -186,18 +190,17 @@ check() {
       if [ "$1" = chez ]; then patched chez "$toolchain/chez/provenance.json"; fi
       ;;
     built)
-      for path in "compiler/uop/build/exec/idris-llvm" \
-                  "compiler/front/build/exec/idris-llvm-front" \
-                  "${dev_prefix#"$root"/}/runtime/libidris_rt.a" \
-                  "${dev_prefix#"$root"/}/runtime/idris_rt.thin.o" \
-                  "${dev_prefix#"$root"/}/runtime/libidris_rt_checked.a" \
-                  "${dev_prefix#"$root"/}/runtime/wasm64-unknown-unknown/libidris_rt.a"; do
-        [ -s "$root/$path" ] || fail "$path is missing or empty; run: make build front"
+      for path in "$idris_llvm" "$idris_llvm_front"; do
+        [ -x "$path" ] && [ -s "$path" ] && [ -s "${path}_app/${path##*/}.so" ] ||
+          fail "$path or its compiler image is missing; run: ./dev build"
       done
-      [ -x "$dev_prefix/runtime/idris-llvm-jobs" ] || fail "idris-llvm-jobs is missing or not executable; run: make runtime"
+      for item in $runtime_inputs; do
+        [ -s "$dev_prefix/runtime/$item" ] || fail "$item is missing or empty; run: ./dev runtime"
+      done
+      [ -x "$dev_prefix/runtime/idris-llvm-jobs" ] || fail "idris-llvm-jobs is missing or not executable; run: ./dev runtime"
       ;;
     prefix)
-      make -s -C "$root" "STOCK=$idris_prefix" verify-prefix || exit 1
+      "$root/dev" verify-prefix || exit 1
       ;;
     test-tools)
       for tool in FileCheck not count; do

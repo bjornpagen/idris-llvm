@@ -57,7 +57,7 @@ code is the way it is; they cite no documents and no rule numbers.
   `UOp.TargetProofs`. The GPU backends target Apple Metal and NVIDIA PTX.
   `tools/bootstrap.sh` builds the toolchain on supported native hosts.
 - Nothing assumes x86, arm64, Linux, ELF, glibc or a page size outside the
-  target's entry in `CMakeLists.txt`, `HwTarget`, and `tools/bootstrap.sh`.
+  target's entry in `tools/idris/Platform.idr`, `HwTarget`, and `tools/bootstrap.sh`.
   Intrinsics go through LLVM; no inline asm, no cpuid outside the target's
   startup check, OS calls behind `runtime/Platform/`. Heap references are raw,
   untagged addresses (Apple Silicon DMP friendly).
@@ -65,7 +65,7 @@ code is the way it is; they cite no documents and no rule numbers.
   `glibc`) and everything else statically (our tools, every compiled program,
   LLVM and pinned `libc++`). The one exception is Chez Scheme loading Idris's
   support library during bootstrap.
-- **Toolchain lives under `.toolchain/`**, built by `make bootstrap` (LLVM 24
+- **Toolchain lives under `.toolchain/`**, built by `./dev bootstrap` (LLVM 24
   built with `clang;lld` only — no MLIR); never touch global compilers or shell
   configs. LLVM and Idris 2 track `main`; other dependencies stay pinned to
   latest releases in `toolchain.lock.json`.
@@ -186,6 +186,6 @@ code is the way it is; they cite no documents and no rule numbers.
 - Tests assert contracts only (exit status, stdout/stderr, programmatic
   UOp/LLVM properties, `libidris_rt_checked.a` memory safety, differential
   pass-skipping checks) — never SSA names, clone numbers, or op order.
-- Run `make uop-check`, `make build`, `make front`, and `make test` after
+- Run `./dev uop-check`, `./dev build`, `./dev front`, and `./dev test` after
   changes; never report skipped tests as passed. Every test command has a
   timeout.

@@ -1,3 +1,5 @@
+-- expect: elaboration
+-- message: caller is not total
 module Main
 
 import Prelude

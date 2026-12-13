@@ -110,14 +110,14 @@ Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels
 
 ### Correctness
 
-`make test` runs `make uop-check` and uses the Chez-hosted compiler pair
+`./dev test` runs `./dev uop-check` and uses the Chez-hosted compiler pair
 to check refusal diagnostics and run native programs linked with
 `libidris_rt_checked.a`. Expected refusals count as passes when the compiler
 exits with code 3 and the diagnostic matches. Failures and timeouts fail
 the suite. Entries reported as unsupported are counted separately and do
 not fail the command.
 
-`make self` starts from the hosted pair. Each stage builds both compilers
+`./dev self` starts from the hosted pair. Each stage builds both compilers
 with the preceding pair and one snapshot of the installed dependencies.
 Stages 2 and 3 must produce byte-identical executables, serialized modules
 and local TTC trees for both compilers.
@@ -131,20 +131,14 @@ and local TTC trees for both compilers.
 | `spectral-norm-linear` | **16×** faster | Closure specialization + flat slot loops (0 frame-stack `__fr` symbols across `libs/`) |
 | Scalar & SIMD codegen | 4–5 instr ARM64 BigInt ops | Branchless BigInt/UTF-8, 4× unrolled NEON (`apple-m6`), 256-bit AVX2 (`zen3`) |
 
-### GPU Kernels — Apple M2 Max Metal vs `tinygrad` (`DEV=METAL`) & Apple MPS
+### GPU kernels
 
-Measured on Apple M2 Max via `bench/ml/compare_tinygrad.py` and the proof-carrying
-Metal scheduler (`UOp.Schedule.*`):
-
-| Workload | `idris-llvm` (Metal) | Baseline | Speedup / Efficiency |
-| --- | ---: | ---: | --- |
-| Dispatch floor (1-elem F32 add) | **8.1 µs** | `22 µs` (`tinygrad`) | **2.72×** faster |
-| `gemm_f32_1024` | **7.68 TFLOP/s** | `2.90 TFLOP/s` (`tinygrad`) | **2.65×** faster |
-| `gemm_f32_2048` | **7.65 TFLOP/s** | `7.35 TFLOP/s` (Apple MPS) | **104%** of Apple MPS |
-| `gemv_f32_1x1024` | **10.5 µs** (`398.7 GB/s`) | `76.5 µs` (`tinygrad`) | **7.29×** faster (**99.7%** peak BW) |
-| `softmax_f32_1024` | **36.9 µs** | `120 µs` (`tinygrad`) | **3.25×** faster |
-| `layernorm_f32_1024` | **50.0 µs** | `123 µs` (`tinygrad`) | **2.46×** faster |
-| `sdpa_f32_512` (1-pass FlashAttention) | **235.6 µs** | `518 µs` (`tinygrad`) | **2.20×** faster |
+The [resident projection workload](workloads/resident_projection/README.md)
+runs an ordinary array operation on CPU or Metal and emits PTX or StableHLO.
+Pass generated `.metal` and `.ptx` files to `./dev gpu-check` to inspect the
+kernel contracts. Run `./dev contractions --warmups 1 --runs 3` on macOS
+to execute supported Metal kernels and check their numerical results.
+The report distinguishes kernels emitted for newer hardware.
 
 ## Targets
 
@@ -164,26 +158,29 @@ dynamically and everything else statically.
 ## Quick Start
 
 Install Xcode Command Line Tools on macOS, or C and C++ compilers, glibc
-development files and kernel headers on Linux. The build also uses Git,
-Make, Python 3, m4, tar, curl, GNU coreutils (including `timeout`), `ccache`
-and `rustup`. Run `make doctor` to inspect the host tools and pinned versions.
+development files and kernel headers on Linux. Run `./dev doctor` to check the host.
+Bootstrap uses Git, m4, tar, curl, GNU coreutils, ccache and rustup.
+Upstream projects still need their own build tools, including Make for
+Idris 2 and CMake, Ninja and Python for LLVM.
 
-`make bootstrap` installs the pinned toolchain under `.toolchain/`, including
-LLVM 24, CMake, Ninja, Chez Scheme, Idris 2, Rust nightly, GMP, `snmalloc`
-and `simdutf`.
+`./dev bootstrap` installs the pinned toolchain under `.toolchain/`.
+[dev.ipkg](tools/idris/dev.ipkg) builds the project driver with that
+Idris compiler. It asks Idris to read each package manifest, builds and
+installs packages with the compiler, and calls the pinned native tools for
+Rust and linking. The project build and test commands use Idris. Until the first publication, the launcher builds the same tool with stock Idris 2. `./dev self` always starts from the current sources.
 
 ```sh
 git submodule update --init
-make bootstrap
-make self        # Build, verify and publish the native compiler pair
+./dev bootstrap
+./dev self        # Build, verify and publish the native compiler pair
 ```
 
 After stages 2 and 3 agree, the stage 3 pair compiles a client using
 `idris-json`. The build runs it and checks the LLVM revision against
-`toolchain.lock.json` before atomically updating `build/self/native`.
+`toolchain.lock.json` before publishing. The same compiler builds the native `dev` tool and runs its archive check. The build then updates `build/self/native` atomically.
 A failed run leaves the previous publication in place. `tools/compile.sh`
 uses the published pair, package prefix and runtime archives and requires
-a matching lock file. Rerun `make self` to publish compiler, package or
+a matching lock file. Rerun `./dev self` to publish compiler, package or
 runtime changes.
 
 Save this program as `Main.idr` in the checkout.
@@ -207,15 +204,15 @@ tools/compile.sh -p idris-linear -p idris-array Main.idr app
 ./build/exec/app
 ```
 
-For development, `make front` builds the hosted frontend and installs
-the local library packages in `build/idris2`. `make build` also builds
+For development, `./dev front` builds the hosted frontend and installs
+the local library packages in `build/idris2`. `./dev build` also builds
 the hosted backend and the native and Wasm64 runtime archives.
-`make self-deps` installs the checker and pipeline packages for self-hosting.
+`./dev self-deps` installs the checker and pipeline packages for self-hosting.
 
-Run the checks separately. `make uop-check` builds and runs the UOp proof
-and kernel checks. `make test` includes those checks and the native contract
-suite. `make wasm-test` uses the hosted pair to compile libraries and runs
-their contracts in Node with Memory64, SIMD128 and tail calls.
+Run `./dev test` for the UOp proofs, native archive checks, Wasm64 tests
+and checked native suite. `./dev uop-check` and `./dev wasm-test` also run
+their respective checks individually. Node loads the Wasm64 modules and
+returns raw results to the Idris driver for verification.
 
 ### Native Rust imports
 
@@ -262,7 +259,7 @@ decimal : String -> Double
 decimal text = cast text
 ```
 
-After `make self`, select the published compiler and its library prefix
+After `./dev self`, select the published compiler and its library prefix
 once for both commands.
 
 ```sh
@@ -284,7 +281,7 @@ with a bounded cursor.
 
 ### Running Benchmarks
 
-`bench/` contains 34 CPU benchmarks paired with C `-O2` baselines across four
+`bench/` contains 34 CPU benchmarks paired with C `-O3` and Rust across five
 suites: numeric Prelude programs (`ack`, `collatz`, `fib`, `harmonic`,
 `mandelbrot-count`, `tak`), Computer Language Benchmarks Game ports (including
 typed-array `fannkuch-linear` and `spectral-norm-linear`), Perceus / Counting
@@ -293,21 +290,13 @@ Immutable Beans workloads (`rbtree`, `rbtree-ck`, `cfold`, `deriv`, `nqueens`,
 `json-comb`, `json-linear`, `json-bytes`).
 
 ```sh
-# Compare idris-llvm against pinned clang -O2 (verifying output agreement)
-./bench/run.sh --compilers idris-llvm,clang --runs 3 fib tak qsort
-
-# Record a full benchmark run and render summary tables via bench/report.sh
-./bench/run.sh --record bench/records/local
-
-# Run head-to-head Apple Silicon Metal ML benchmarks against tinygrad
-python3 bench/ml/compare_tinygrad.py
+./dev bench --compilers idris-llvm,c --runs 3 fib tak qsort
+./dev bench --record build/results/local
 ```
 
-Each benchmark directory `bench/<name>/` provides `Main.idr`, its paired
-`main.c`, and an `input` (or `input-from` generator). `bench/run.sh` checks
-that `idris-llvm` and `clang -O2` agree on output (exact text, floats within
-`1e-9`, byte-identical binary outputs) and prints wall-clock best times,
-ratios relative to C, and compile times.
+The [benchmark guide](bench/README.md) describes the 34 programs, inputs
+and compiler flags. When C is selected, the runner verifies byte counts and
+SHA-256 digests against its output before reporting a successful comparison.
 
 ## Repository Layout
 
@@ -322,7 +311,7 @@ ratios relative to C, and compile times.
 | `runtime/rust/wasm/` | Wasm64 linear memory, integer operations and host boundary |
 | `tools/runtime-libs/` | Native C++ dependencies installed by bootstrap as `libidris_deps.a` |
 | `packages/device-hosts/` | Static Metal and PJRT host libraries |
-| `bench/` | 34 C `-O2` paired CPU benchmarks and `bench/ml/` GPU Metal benchmarks |
+| `bench/` | 34 paired CPU benchmarks and array examples |
 | `tests/` | Contract tests, structured `unsupported` refusal suites, runtime & upstream tests |
 | `tools/` | Reproducible toolchain bootstrap (`bootstrap.sh`), license & pin verifiers, test runner |
 | `upstream/` | Minimal upstream patch quilt and reproducers for pinned dependencies |

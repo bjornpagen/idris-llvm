@@ -1,0 +1,159 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+module Contracts.Fixture
+
+import Contracts.Check
+import Contracts.Process
+import Data.List1
+import Data.Maybe
+import Data.String
+import Language.JSON
+import Manifest
+import System
+import System.Directory
+
+%default covering
+
+public export
+record Tools where
+  constructor Programs
+  front : String
+  compiler : String
+  packageRoot : Maybe String
+  frontFlags : List String
+  emitFlags : List String
+  timer : String
+  timeout : Maybe Integer
+
+-- A fixture's package build runs in its own copy so TTCs never enter the
+-- source tree and two invocations cannot overwrite the other's library.
+libraries : Budget -> Tools -> String -> String -> IO (Either Outcome (List String))
+libraries budget tools dir tmp = do
+  let src = dir ++ "/library"
+  True <- directory src | False => pure (Right [])
+  let lib = tmp ++ "/library"
+  Right copy <- command budget "library copy" tmp ["cp", "-R", src, lib]
+    | Left err => pure (Left err)
+  if copy.status /= 0 then pure (Left (Failed !(diagnostic copy))) else do
+    Right names <- listDir lib | Left err => pure (Left (Failed (show err)))
+    Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "missing IDRIS_LLVM_ROOT"
+    prelude <- packageInfo (root ++ "/.toolchain/idris2/src/libs/prelude/prelude.ipkg")
+    let Just (JString version) = lookup "version" prelude | _ => die "missing prelude version"
+    install lib ("/idris2-" ++ version) (filter (isSuffixOf ".ipkg") (sort names))
+  where
+    packageFlags : JSON -> Maybe (List String)
+    packageFlags info = do
+      JString name <- lookup "name" info | _ => Nothing
+      JArray deps <- lookup "depends" info | _ => Nothing
+      packages <- for deps $ \entry => case entry of
+        JObject [(pkg, _)] => Just pkg
+        _ => Nothing
+      let extra = filter (\p => not (elem p ["base", "prelude", name])) packages
+      pure (concatMap (\p => ["-p", p]) (name :: extra))
+
+    install : String -> String -> List String -> IO (Either Outcome (List String))
+    install lib version [] = pure (Right [])
+    install lib version (file :: fs) = do
+      let pfx = tmp ++ "/lib_pfx"
+          extra = maybe [] (\p => ["--package-path", p ++ version]) tools.packageRoot
+          label = "library install " ++ file
+      Right res <- invoke budget label lib "/dev/null" (tmp ++ "/out") (tmp ++ "/err")
+                     ([tools.front, "--install-pkg", file, "--prefix", pfx] ++ extra)
+        | Left e => pure (Left e)
+      0 <- pure res.status
+        | _ => pure (Left (Failed (label ++ " failed: " ++ substr 0 180 !(text res.errors))))
+      Just flags <- packageFlags <$> packageInfo (lib ++ "/" ++ file)
+        | Nothing => pure (Left (Failed ("invalid package metadata for " ++ file)))
+      Right more <- install lib version fs | Left e => pure (Left e)
+      pure (Right (["--package-path", pfx ++ version] ++ flags ++ more))
+
+runCases : Budget -> String -> List (String, String) -> IO Outcome
+runCases budget tmp [] = pure (Passed "")
+runCases budget tmp ((name, dir) :: cases) = do
+  let label = "case " ++ name
+  input <- firstExists [dir ++ "/stdin"]
+  Right res <- invoke budget label tmp (fromMaybe "/dev/null" input)
+               (tmp ++ "/out") (tmp ++ "/err") [tmp ++ "/prog"]
+    | Left e => pure e
+  Nothing <- checkCase dir res | Just msg => pure (Failed (label ++ ": " ++ msg))
+  runCases budget tmp cases
+
+-- A declared refusal can originate in either stage. Exit 3 on an ordinary
+-- program is a separate result and must stay visible in the summary.
+complete : Budget -> String -> Expectation -> String -> Step -> IO Outcome
+complete budget tmp (Refuse kind msg) label res =
+  pure (refusal kind msg res.status !(diagnostic res))
+complete budget tmp (Run cases) label res = do
+  0 <- pure res.status
+    | 3 => do line :: _ <- lines <$> diagnostic res | [] => pure (Unsupported "unsupported")
+              pure (Unsupported line)
+    | code => pure (Failed (label ++ " exit " ++ show code ++ ": " ++ substr 0 200 !(diagnostic res)))
+  runCases budget tmp cases
+
+execute : Tools -> Budget -> String -> String -> String -> IO Outcome
+execute tools budget dir tmp main = do
+  Right () <- createDir tmp | Left err => pure (Failed (show err))
+  expected <- discover dir main
+  packages <- words <$> optional (dir ++ "/packages")
+  Right libraries <- libraries budget tools dir tmp | Left e => pure e
+  let ir = tmp ++ "/prog.uir"
+      args = [tools.front, main, "-o", ir] ++ tools.frontFlags ++
+             concatMap (\p => ["-p", p]) packages ++ libraries
+  Right checked <- command budget "frontend" tmp args | Left e => pure e
+  0 <- pure checked.status | _ => complete budget tmp expected "frontend" checked
+  Right compiled <- command budget "compiler" tmp
+                    ([tools.compiler, ir, "-o", tmp ++ "/prog"] ++ tools.emitFlags)
+    | Left e => pure e
+  complete budget tmp expected "compiler" compiled
+
+-- A generated variant is required to compile. Track the variant by index
+-- so manifest values remain arguments and never become paths.
+variants : Tools -> Budget -> String -> String -> Nat -> List String -> IO Outcome
+variants tools budget dir tmp i [] = pure (Passed "")
+variants tools budget dir tmp i (value :: rest) = do
+  let main = tmp ++ "/Main.idr"
+      tag = value ++ ": "
+  Right step <- invoke budget (tag ++ "preparation") dir "/dev/null" main (tmp ++ "/err")
+                ["sh", "prepare", value]
+    | Left err => pure err
+  0 <- pure step.status
+    | _ => pure (Failed (tag ++ "preparation failed: " ++ substr 0 200 !(text step.errors)))
+  Right source <- openFile main Read | Left e => pure (Failed (show e))
+  filled <- nonempty source
+  closeFile source
+  True <- pure filled | False => pure (Failed (tag ++ "preparation failed: empty source"))
+  result <- execute tools budget dir (tmp ++ "/" ++ show i) main
+  case result of
+    Passed _ => variants tools budget dir tmp (S i) rest
+    TimedOut msg => pure (TimedOut (tag ++ msg))
+    other => pure (Failed (tag ++ snd (report other)))
+  where
+    nonempty : File -> IO Bool
+    nonempty file = do
+      False <- fEOF file | True => pure False
+      Right s <- fGetLine file | Left _ => pure False
+      if null (trim s) then nonempty file else pure True
+
+export
+fixture : Tools -> String -> String -> Integer -> IO Outcome
+fixture tools dir tmp start = do
+  limits <- words <$> optional (dir ++ "/limits")
+  let defaultStep = fromMaybe 30000000 tools.timeout
+  budget <- case limits of
+    [] => pure (Limit tools.timer defaultStep Nothing)
+    [step, totalTime] => do
+      Just seconds <- pure (parsePositive {a=Integer} step) | _ => die "invalid step budget"
+      Just totalSeconds <- pure (parsePositive {a=Integer} totalTime) | _ => die "invalid total budget"
+      pure (Limit tools.timer (fromMaybe (seconds * 1000000) tools.timeout)
+            (Just (start + totalSeconds * 1000000)))
+    _ => die (dir ++ "/limits requires step and total seconds")
+  let manifest = dir ++ "/variants"
+  True <- exists manifest
+    | False => do True <- exists (dir ++ "/Main.idr.in")
+                    | False => execute tools budget dir (tmp ++ "/case") (dir ++ "/Main.idr")
+                  pure (Failed "missing variants manifest")
+  values <- words <$> text manifest
+  False <- pure (null values || nub values /= values)
+    | True => pure (Failed "expected distinct variants")
+  Passed _ <- variants tools budget dir tmp 0 values | other => pure other
+  pure (Passed ("variants: " ++ joinBy ", " values))

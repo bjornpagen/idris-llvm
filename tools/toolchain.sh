@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
 # Where the pinned tools are, in one place: sourced, with $root set to the
-# repository, by the Makefile and by every script that runs a pinned tool.
+# repository, by every script that runs a pinned tool.
 # IDRIS_LLVM_TOOLCHAIN stands for .toolchain (the spec tests use it).
 
 # The repository is the caller's to name: a file sourced by sh cannot name
@@ -33,7 +33,6 @@ project_rustc() (
 
 # The patched exports used to build the native runtime's dependencies.
 snmalloc_prefix=$toolchain/snmalloc
-# The exported repository's root, which the runtime's IDRIS_LLVM_SNMALLOC names.
 snmalloc_source=$snmalloc_prefix/src
 simdutf_prefix=$toolchain/simdutf
 deps_prefix=$toolchain/runtime-libs
@@ -43,16 +42,19 @@ digest() {
   sha256 | cut -c1-64
 }
 
-# The stage-2 inputs include the target, page size and CMake toolchain.
-# Hash relative file names so a copied installation can be verified.
+# The stage-2 inputs include the target and page size. Hash the driver's
+# sources with relative names so a copied installation can be verified.
 recipe_deps() (
-  cd "$root/tools/runtime-libs" || exit 1
-  for dep in "$llvm_prefix" "$snmalloc_prefix" "$simdutf_prefix"; do
+  cd "$root" || exit 1
+  for dep in "$llvm_prefix" "$snmalloc_prefix" "$simdutf_prefix" "$idris_prefix"; do
     key=$(stamp_field "$dep" inputs)
     [ -n "$key" ] || exit 1
     printf '%s %s\n' "${dep##*/}" "$key"
   done
-  sha256 CMakeLists.txt Target.cmake Simd.cc Simd.h Snmalloc.cc
+  sha256 tools/idris/Platform.idr tools/idris/Dependencies.idr \
+    tools/runtime-libs/Simd.cc tools/runtime-libs/Simd.h tools/runtime-libs/Snmalloc.cc || exit 1
+  json=$(find libs/idris-json/Language libs/idris-json/Text -name '*.idr' -exec "$sha256_tool" {} +) || exit 1
+  printf '%s\n' "$json" | LC_ALL=C sort
 )
 
 deps_ready() {
@@ -114,8 +116,8 @@ checkout_prefix=$root/build/idris2
 # (checker, uop, libs/).
 host_prefix=$root/build/idris2-host
 # The stage-2 LLVM: clang, lld, opt, llc, llvm-nm, FileCheck, not, count,
-# with the runtimes beside them, their configuration file and the CMake
-# toolchain file every preset reads. One prefix on every host (tools/bootstrap.sh).
+# with the runtimes beside them and their configuration file. Upstream
+# projects using CMake read the installed toolchain file.
 llvm_prefix=$toolchain/llvm
 llvm_bin=$llvm_prefix/bin
 # Stage 1 builds the native runtimes. Only the shipped LLVM needs WebAssembly.
@@ -146,9 +148,8 @@ llvm_stage2_current() {
   [ "$(stamp_field "$llvm_prefix" targets)" = "$llvm_targets" ] && llvm_targets_ready
 }
 
-# The configure preset `make runtime` uses (CMakePresets.json) and its build dir.
-dev_preset=dev
-dev_prefix=$root/build/$dev_preset
+# Build outputs consumed by the self-host and the developer commands.
+dev_prefix=$root/build/dev
 # The sysroot programs link against: GMP, beside the system's C library.
 sysroot=$toolchain/sysroot
 cmake=$toolchain/cmake/bin/cmake
@@ -177,7 +178,7 @@ use_native_compiler() {
   # Resolve the link once. A concurrent publication cannot change the
   # backend between reading an application's source and linking it.
   native=$(cd "$root/build/self/native" 2>/dev/null && pwd -P) && native_ready ||
-    { echo "error: no matching native compiler, run make self" >&2; return 1; }
+    { echo "error: no matching native compiler, run ./dev self" >&2; return 1; }
   idris_llvm_front=$native/idris-llvm-front
   idris_llvm=$native/idris-llvm
   checkout_prefix=$release/prefix
@@ -186,28 +187,26 @@ use_native_compiler() {
 }
 
 # The two hosted compilers, their packages and the runtime must belong to
-# one build throughout a self-host. Hash contents only at publication time.
+# one build throughout a self-host. NUL-terminated hash records include
+# both bytes and names, independent of directory order and xargs batches.
 compiler_identity() (
   cd "$root" || exit 1
-  python3 -I - "$idris_llvm_front" "$idris_llvm" "$checkout_prefix" "$1" $runtime_inputs <<'PY'
-import hashlib, pathlib, sys
-front, emit, prefix, runtime, *archives = map(pathlib.Path, sys.argv[1:])
-inputs = [pathlib.Path("toolchain.lock.json")]
-for seed in (front, emit):
-    inputs.append(seed)
-    inputs.extend(seed.with_name(seed.name + "_app").iterdir())
-for tree in ("compiler", "libs"):
-    for path in pathlib.Path(tree).rglob("*"):
-        if path.suffix in (".idr", ".ipkg") and not any(p.startswith("build") for p in path.parts):
-            inputs.append(path)
-inputs.extend(p for p in prefix.rglob("*") if p.is_file())
-inputs.extend(runtime / name for name in archives)
-digest = hashlib.sha256()
-for path in sorted(inputs):
-    digest.update(bytes(path) + b"\0")
-    digest.update(hashlib.sha256(path.read_bytes()).digest())
-print(digest.hexdigest())
-PY
+  export LC_ALL=C
+  : "${sha256_tool:?need coreutils sha256sum}" "${sort_tool:?need coreutils sort}"
+  files=$(mktemp -d) || exit 1
+  trap 'rm -rf "$files"' EXIT
+  {
+    printf '%s\0' toolchain.lock.json dev tools/idris/MetalProbe.m \
+      "$idris_llvm_front" "$idris_llvm" || exit 1
+    find "${idris_llvm_front}_app" "${idris_llvm}_app" "$checkout_prefix" \
+      \( -type f -o -type l \) -print0 || exit 1
+    find compiler libs tools/idris -name 'build*' -prune -o \( -name '*.idr' -o -name '*.ipkg' \) -print0 || exit 1
+    for input in $runtime_inputs; do printf '%s\0' "$1/$input" || exit 1; done
+  } > "$files/paths" || exit 1
+  xargs -0 "$sha256_tool" -z -- < "$files/paths" > "$files/hashes" || exit 1
+  "$sort_tool" -z "$files/hashes" > "$files/sorted" || exit 1
+  sum=$(sha256 < "$files/sorted") || exit 1
+  printf '%s\n' "${sum%% *}"
 )
 
 # stamp_field PREFIX KEY: a string of PREFIX/provenance.json, the stamp a

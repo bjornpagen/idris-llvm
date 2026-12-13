@@ -1,6 +1,6 @@
 # idris-json
 
-`make front` installs the package into this checkout's stock and native
+`./dev front` installs the package into this checkout's stock and native
 Idris prefixes. Add `idris-json` to a package's `depends` list or pass
 `-p idris-json` to the compiler. It depends only on `base` and provides
 the nine `Language.JSON` modules from the Idris 2 contrib API. Use one
@@ -39,7 +39,7 @@ invalid.
 
 ## Native dependency
 
-`make bootstrap` also installs simdjson as a separate static C++ library
+`./dev bootstrap` also installs simdjson as a separate static C++ library
 under `.toolchain/simdjson`. Native consumers can use the exported
 `simdjson::simdjson` CMake target. Run `sh tools/verify-pins.sh simdjson`
 to verify the installed archive and header. The Idris parser runs on

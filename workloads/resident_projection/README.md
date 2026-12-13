@@ -2,7 +2,7 @@
 <!-- Copyright (c) 2026 Bjorn Pagen -->
 # Resident array applications
 
-Run from the repository root on arm64 macOS with the pinned toolchain. Each invocation builds packages under a fresh private prefix. The first line gives the artifact directory. Keep it to rerun the consumer without rebuilding.
+Run `./dev runtime` and `./dev devices` at the repository root on arm64 macOS. The runner uses its stock Idris packages and native runtime. Each invocation compiles the client against those packages in a private directory. The first line gives the artifact directory. Keep it to run the consumer again without rebuilding.
 
 ```sh
 workloads/resident_projection/run.sh cpu dynamic product 17 53 37
@@ -19,8 +19,27 @@ One prepared CPU plan serves a single invocation. When parallel work is possible
 
 ## Two entry points
 
-- [Signal](Signal.idr) and [Audio](Audio.idr) use ordinary Array functions. With a frontend-compatible installed prefix, invoke `compiler/front/build/exec/idris-llvm-front Signal.idr --total --prefix "$prefix" -p idris-linear -p idris-array --dump-uir -o Signal.uir`, then `compiler/uop/build/exec/idris-llvm --target=host --verify --no-lto-cache --emit=exe -o Signal Signal.uir`. Use a private working directory containing the source file. The reconstructed signed counted range is visible in the UIR dump. Signal produced 9,773 bytes and printed 1499. Audio produced 9,925 bytes and printed 110 with input `abcdefghijk` followed by a newline. Stock package files and the native frontend have different TTC versions.
-- [Main](src/Main.idr) calls the public typed operation interface. [Array.ML.Session](../../libs/idris-array/Array/ML/Session.idr) binds the actual data. [Array.Device](../../libs/idris-array-device/Array/Device.idr) lowers it through [Graph](../../libs/idris-array-device/Array/Device/Graph.idr) and the post-array verifier. This explicit path builds with stock Idris and independently installs `idris-linear`, `idris-array`, `idris-llvm-emit`, `idris-llvm-device` and `idris-array-device`. The resulting application emits a kernel, a plan and the original allocation bytes. Automatic extraction of arbitrary device programs from the default frontend remains open.
+[Signal](Signal.idr) and [Audio](Audio.idr) use ordinary Array functions. After `./dev self`, use the published native compiler pair from the repository root.
+
+```sh
+examples=workloads/resident_projection
+tools/compile.sh -p idris-linear -p idris-array "$examples/Signal.idr" Signal
+tools/compile.sh -p idris-linear -p idris-array "$examples/Audio.idr" Audio
+"$examples/build/exec/Signal"
+printf 'abcdefghijk\n' | "$examples/build/exec/Audio"
+```
+
+Signal prints 1499. Audio prints 110 for that input.
+
+[Main](src/Main.idr) calls the typed operation interface. [Array.ML.Session](../../libs/idris-array/Array/ML/Session.idr) binds the data. [Array.Device](../../libs/idris-array-device/Array/Device.idr) lowers it through [Graph](../../libs/idris-array-device/Array/Device/Graph.idr) and the post-array verifier. This stock Idris client emits a kernel, a plan and the original allocation bytes. Automatic extraction of arbitrary device programs from the default frontend remains open.
+
+To inspect actual output, pass the generated files to the GPU checker.
+
+```sh
+./dev gpu-check "$metal_dir/kernel.metal" "$ptx_dir/kernel.ptx"
+```
+
+Set `metal_dir` and `ptx_dir` to the artifact directories printed for the Metal and sm_86 runs. The checker inspects compiled Metal pipeline limits on macOS and checks PTX source. Offline Metal warnings and PTX assembly diagnostics require their respective tools. Running the consumer is a separate step.
 
 The ordinary [pipeline](../../compiler/uop/src/UOp/Pass/Pipeline.idr) runs array fusion before ownership and tail transformation. [Counted](../../compiler/uop/src/UOp/Pass/Counted.idr) takes the narrow backedge form available after the tail pass, before frame planning. It keeps the original lowering when its conditions fail. This is CPU-only.
 

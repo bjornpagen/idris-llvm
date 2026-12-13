@@ -3,10 +3,11 @@
 
 # Benchmarks Game
 
-Run from the repository root with Python 3. The default compiler selection is
-`--compilers idris-llvm,c,rust`. The wrapper prints Markdown and writes
-`results.json` and `report.html` under `--record`. Use a fresh directory for
-each measurement. Without `--record`, the runner overwrites the reports in `bench/`.
+Run `./dev bench` from the repository root. It compares Idris LLVM, C
+and Rust by default, prints Markdown and writes `results.json` and
+`report.html` in a fresh directory under `build/bench`. The `--record DIR`
+option selects the report directory. Regenerate a report with
+`./dev bench --from-json FILE --record DIR`.
 
 ## Build and run natively
 
@@ -15,31 +16,30 @@ the pinned Rust nightly through `project_rustc` and links Rust programs with
 the project's Clang. Several ports use nightly portable SIMD.
 
 ```sh
-make build
-bench/run.sh --suite all --jobs 2 --build-dir build/game --record build/results/native
+./dev self
+./dev bench --suite all --jobs 2 --build-dir build/game --record build/results/native
 ```
 
 The runner builds Idris through the frontend and native backend. Clang uses
 the backend's CPU and ThinLTO link flags with `-O3 -ffp-contract=off`. Rust uses
 edition 2024, opt-level 3, native CPU, fat LTO, one codegen unit and panic
 abort. Both C and Rust `pidigits` link static GMP from the project sysroot.
-`--jobs` affects builds only. Check the report for overrides from `--rustc`
-or `RUSTC` (compiler) and `RUST_LINKER` or `CC` (linker).
+`--jobs` affects builds only. The report records compiler flags.
 
 ## Run existing Linux binaries
 
 Copy the matching Linux executables into `build/game-linux/NAME/{ours,c,rust}/prog`,
-preserving execute permissions. A native run prints its `game-*` directory
+preserving execute permissions. A native run prints its `game.*` directory
 with this layout. Match the CPU features, ABI and page size of the run host.
 Keep the source revision, build flags and compiler versions with the binaries
 because execution-only reports cannot recover them.
 
 ```sh
-bench/run.sh --prebuilt-dir build/game-linux --suite unofficial --record build/results/extra
-bench/run.sh --prebuilt-dir build/game-linux --suite all --record build/results/linux
+./dev bench --prebuilt-dir build/game-linux --suite unofficial --record build/results/extra
+./dev bench --prebuilt-dir build/game-linux --suite all --record build/results/linux
 ```
 
-This mode needs no compiler. Keep the matching `bench/` inputs and
+This mode skips compilation of the measured programs. Keep the matching `bench/` inputs and
 `tools/host.sh`. For `input-from` workloads, include `fasta/c/prog` and
 `json-lines/c/prog` as applicable, even when selecting a single language.
 The runner generates each distinct input once per invocation.
@@ -48,7 +48,7 @@ The runner generates each distinct input once per invocation.
 
 `--suite official` selects 10 tasks. `--suite unofficial` selects the other
 24. `--suite all` runs all 34 by default. Positional names override the
-selection, e.g. `bench/run.sh --record build/results/trees rbtree rbtree-ck`.
+selection, e.g. `./dev bench --record build/results/trees rbtree rbtree-ck`.
 
 | Group | What the rows measure |
 | --- | --- |

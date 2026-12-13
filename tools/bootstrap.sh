@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Bjorn Pagen
 # The pinned toolchain, built from source into .toolchain/.
 #
-#     tools/bootstrap.sh STEP...          (make bootstrap runs `all`)
+#     tools/bootstrap.sh STEP...          (all builds the complete toolchain)
 #     tools/bootstrap.sh --identity=host|stage1
 #
 #   cmake     CMake, built with the host's C++ compiler    -> .toolchain/cmake
@@ -27,12 +27,12 @@
 #   simdutf   the runtime's UTF-8 kernels (third_party/      -> .toolchain/simdutf
 #             simdutf) at the lock's revision, with its
 #             patches
-#   deps      static snmalloc and simdutf bindings          -> .toolchain/runtime-libs
 #   simdjson  static C++ JSON parser and public header     -> .toolchain/simdjson
 #   chez      Chez Scheme, threaded, with the host's C      -> .toolchain/chez
 #             compiler: it runs Idris 2 and bench/'s baseline
 #   idris     Idris 2 and its API (third_party/Idris2), on  -> .toolchain/idris2
 #             the pinned Chez Scheme
+#   deps      static snmalloc and simdutf bindings          -> .toolchain/runtime-libs
 #   rust      runtime and Rust2Idris nightly via rustup     -> .toolchain/rustup
 #   llvm      stage1, libc, runtimes and stage2
 #   all       every step, in the order above
@@ -80,7 +80,8 @@
 # patch sets of LLVM and clang.
 #
 # The host provides: a C and C++ compiler (cc and c++), make, git, python3
-# (LLVM's configure), m4 (GMP), tar, coreutils (sha256sum, timeout, date),
+# (LLVM's configure), m4 (GMP), tar, coreutils, lockf on Darwin or flock
+# on Linux,
 # ccache, and curl to check release
 # tarballs; the system's C library to build against: on Linux glibc's
 # development files and the kernel's headers (Fedora's glibc-devel and
@@ -134,13 +135,11 @@ host_cxx=c++
 
 # --- The target ---------------------------------------------------------
 
-# The toolchain compiles for the host's own target, one of the two this
-# compiler has (AGENTS.md). The facts below are the ones the target's
-# operating system forces, and the rest of the script reads them:
+# The toolchain compiles for the host's own target. The facts below are
+# the ones the operating system forces, and the rest of the script reads them:
 #
-#   triple          the target programs are compiled for; CMakeLists.txt's
-#                   target entry for it and the page size decides every
-#                   fact of it the build needs
+#   triple          the target programs are compiled for. Platform.idr
+#                   reads it and the page size from the stage-2 stamp
 #   object_format   elf or macho: what an executable is, and what checks it
 #   libc            the system's C library, which every program and tool
 #                   links dynamically: glibc on Linux, libSystem on Darwin
@@ -180,8 +179,7 @@ machine_fact() {
   esac
   printf '%s\n' "$machine_fact_out"
 }
-# The page size, recorded in stage 2's recipe and stamp, named in the
-# toolchain file, where CMakeLists.txt's target entry reads it, and checked
+# The page size, recorded in stage 2's recipe and stamp and checked
 # at a program's entry: 16384 on Apple Silicon and the Raspberry Pi 5's
 # Linux, 4096 on x86-64 and arm64 Linux's default kernel.
 page_size=$(machine_fact hw.pagesize PAGESIZE) || exit 1
@@ -238,7 +236,7 @@ native_cmake_flags() {
 
 usage() {
   if [ $# -gt 0 ]; then printf 'bootstrap: %s\n' "$*" >&2; fi
-  echo 'usage: tools/bootstrap.sh STEP...  (cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf deps simdjson chez idris rust llvm all)' >&2
+  echo 'usage: tools/bootstrap.sh STEP...  (cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf simdjson chez idris deps rust llvm all)' >&2
   echo '       tools/bootstrap.sh --identity=host|stage1' >&2
   exit 2
 }
@@ -251,7 +249,7 @@ for arg in "$@"; do
     --identity=host | --identity=stage1) query=${arg#--identity=}_identity ;;
     cmake | ninja | stage1 | libc | runtimes | stage2 | gmp | snmalloc | simdutf | deps | simdjson | chez | idris | rust) steps="$steps $arg" ;;
     llvm) steps="$steps stage1 libc runtimes stage2" ;;
-    all) steps="$steps cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf deps simdjson chez idris rust" ;;
+    all) steps="$steps cmake ninja stage1 libc runtimes stage2 gmp snmalloc simdutf simdjson chez idris deps rust" ;;
     -h | --help)
       sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
       exit 0
@@ -954,10 +952,8 @@ $libc_flags
 CFG
 }
 
-# The CMake toolchain file of the pinned clang, which every configure preset
-# names (CMakePresets.json): the compilers and the tools beside them, the
-# target they compile for, and the linker. Its paths are its own directory's,
-# so the toolchain can move.
+# The CMake toolchain file for upstream builds such as simdjson. Its paths
+# are relative to its own directory so the toolchain can move.
 toolchain_file() {
   cat << CMAKE
 # idris-llvm's pinned toolchain for $triple, written by tools/bootstrap.sh.
@@ -1554,9 +1550,8 @@ step_gmp() {
 
 # step_export PROJECT PREFIX TAG FILE: a library the runtime compiles,
 # third_party/PROJECT at its gitlink, the lock's revision TAG, exported with
-# its patches into PREFIX/src, which must hold FILE, and which the toolchain
-# files name to the runtime's build (IDRIS_LLVM_SNMALLOC, IDRIS_LLVM_SIMDUTF).
-# Nothing is compiled here: the runtime compiles it with its own profile.
+# its patches into PREFIX/src, which must hold FILE. The deps step compiles
+# both exports with the runtime's target profile.
 step_export() {
   begin "$1" "$1 $3, with its patches, for the runtime" || return 0
   need git
@@ -1584,18 +1579,28 @@ step_simdutf() {
   step_export simdutf "$simdutf_prefix" "$simdutf_tag" include/simdutf/implementation.h
 }
 
+deps_driver() (
+  unset IDRIS2_PATH IDRIS2_PACKAGE_PATH IDRIS2_INC_CGS IDRIS2_DATA IDRIS2_LIBS IDRIS2_CG \
+    IDRIS2_BOOT IDRIS2_PREFIX
+  CHEZ=$(find_chez) || exit 1
+  export CHEZ
+  cd "$build/src" || exit 1
+  "$idris2" --total --build-dir "$build" --output-dir "$build" -o dependencies Dependencies.idr
+)
+
 step_deps() {
-  require cmake ninja stage2 snmalloc simdutf
+  require stage2 snmalloc simdutf idris
   begin deps "native runtime dependencies" || return 0
   build_dir
-  eval "set -- $({ native_cmake_flags; ccache_flags stage2; } | quote_lines)"
-  run configure "$cmake" -S "$root/tools/runtime-libs" -B "$build" -G Ninja \
-    "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_TOOLCHAIN_FILE=$llvm_prefix/toolchain.cmake" \
-    "-DCMAKE_INSTALL_PREFIX=$deps_prefix" "$@"
-  run build "$ninja" -C "$build" -j "$jobs" install
-  [ -s "$deps_archive" ] || die "missing $deps_archive"
-  check_native "$llvm_prefix" "$deps_archive"
+  mkdir -p "$build/src" "$deps_prefix/lib"
+  cp -R "$root/libs/idris-json/Language" "$root/libs/idris-json/Text" \
+    "$root/tools/idris/Platform.idr" "$root/tools/idris/Dependencies.idr" "$build/src/"
+  run "build the Idris driver" deps_driver
+  run "compile and archive" in_dir "$build" ./dependencies "$root/tools/runtime-libs" "$toolchain" "$ccache"
+  [ -s "$build/libidris_deps.a" ] || die "missing $build/libidris_deps.a"
+  check_native "$llvm_prefix" "$build/libidris_deps.a"
   [ "$step_inputs" = "$(inputs deps)" ] || die "runtime dependency inputs changed during build"
+  mv "$build/libidris_deps.a" "$deps_archive"
   write_stamp "$(stamp_of deps)" step deps inputs "$step_inputs" \
     archive "$(digest < "$deps_archive")" built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   finish
@@ -1745,19 +1750,16 @@ fi
 # The holder file only names the process for the message.
 mkdir -p "$toolchain"
 holder=$toolchain/.bootstrap.holder
-command -v python3 > /dev/null 2>&1 || die "tools/bootstrap.sh needs python3 on PATH (it takes the lock)"
 exec 9< "$toolchain"
 lock_status=0
-python3 -c 'import fcntl, sys
-try: fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError: sys.exit(3)' || lock_status=$?
+lock_directory 9 || lock_status=$?
 case $lock_status in
   0) ;;
-  3)
+  75)
     lock_holder=$(cat "$holder" 2> /dev/null) || lock_holder=
     die "another tools/bootstrap.sh${lock_holder:+ (process $lock_holder)}, or a build it started, is running in $toolchain"
     ;;
-  *) die "cannot lock $toolchain (python3's flock failed)" ;;
+  *) die "cannot lock $toolchain (descriptor lock failed with status $lock_status)" ;;
 esac
 echo $$ > "$holder"
 cleanup() {

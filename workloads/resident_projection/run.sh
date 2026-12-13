@@ -13,25 +13,11 @@ if [ "$#" -ne 6 ]; then
 fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/array-kernel.XXXXXXXX")
 echo "Artifacts in $work"
-api=idris2-$(awk '$1 == "version" {print $3; exit}' "$tc/idris2/src/libs/prelude/prelude.ipkg")
-export IDRIS2_PREFIX="$work/prefix"
-export IDRIS2_DATA="$tc/idris2/$api/support"
-export IDRIS2_LIBS="$tc/idris2/$api/lib"
-export IDRIS2_PACKAGE_PATH="$IDRIS2_PREFIX/$api:$tc/idris2/$api"
-mkdir -p "$IDRIS2_PREFIX" "$work/bin"
-build_package() {
-  echo "Building $2"
-  (cd "$1" && "$tc/idris2/bin/idris2" --quiet --build-dir "$work/$2" --output-dir "$work/bin" "$3" "$2.ipkg") \
-    >"$work/$2.log" 2>&1 || { tail -60 "$work/$2.log" >&2; return 1; }
-}
-time {
-  build_package "$root/libs/idris-linear" idris-linear --install
-  build_package "$root/libs/idris-array" idris-array --install
-  build_package "$root/compiler/uop" idris-llvm-emit --install
-  build_package "$root/compiler/uop" idris-llvm-device --install
-  build_package "$root/libs/idris-array-device" idris-array-device --install
-  build_package "$here" resident_projection --build
-}
+api=$(basename "$("$tc/idris2/bin/idris2" --libdir)")
+export IDRIS2_PREFIX="$tc/idris2"
+export IDRIS2_PACKAGE_PATH="$root/build/idris2-host/$api:$tc/idris2/$api"
+"$tc/idris2/bin/idris2" --quiet --build-dir "$work/ttc" --output-dir "$work/bin" \
+  --build "$here/resident_projection.ipkg"
 cd "$work"
 time bin/resident_projection . "$@"
 args=()

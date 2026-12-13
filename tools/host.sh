@@ -2,8 +2,8 @@
 # Copyright (c) 2026 Bjorn Pagen
 # The host's tools where GNU/Linux and macOS (BSD userland, MacPorts)
 # differ, decided in one place: sourced by tools/toolchain.sh, and so by
-# every script that sources it, and by tools/bootstrap.sh, bench/game.py,
-# tools/doctor.sh and tools/self.sh. Sourcing it runs nothing
+# every script that sources it, including bootstrap and self-hosting.
+# Sourcing it runs nothing
 # that can fail. A function whose tool is missing names it
 # on stderr and fails; none falls back to something weaker.
 #
@@ -14,10 +14,8 @@
 # The one CPU budget every build, test and compile in this repository
 # runs under: IDRIS_LLVM_NCPU when it names a positive count, else every
 # CPU of the machine. The default is maximal on purpose; a caller that
-# wants headroom sets the variable once (the Makefile exports its NCPU
-# as it, so nested scripts agree), and each layer -- make's job count,
-# the test runner's threads, bootstrap's jobs, a compilation's
-# --num-threads -- reads the same number here. $ncpu is that budget;
+# wants headroom sets the variable once so nested scripts agree.
+# $ncpu is that budget;
 # $ncpu_total is the machine's count.
 case $(uname -s) in
   Darwin) ncpu_total=$(sysctl -n hw.ncpu 2> /dev/null) || ncpu_total= ;;
@@ -80,8 +78,18 @@ esac
 # (not the `sha256sum` macOS ships on recent releases, which is another
 # tool).
 case $(uname -s) in
-  Darwin) sha256_tool=$(host_path gsha256sum) || sha256_tool= ;;
-  *) sha256_tool=$(host_path sha256sum) || sha256_tool= ;;
+  Darwin)
+    sha256_tool=$(host_path gsha256sum) || sha256_tool=
+    sort_tool=$(host_path gsort) || sort_tool=
+    mv_tool=$(host_path gmv) || mv_tool=
+    lock_directory() { /usr/bin/lockf -s -t 0 "$1"; }
+    ;;
+  *)
+    sha256_tool=$(host_path sha256sum) || sha256_tool=
+    sort_tool=$(host_path sort) || sort_tool=
+    mv_tool=$(host_path mv) || mv_tool=
+    lock_directory() { flock -n -E 75 "$1"; }
+    ;;
 esac
 sha256() {
   [ -n "$sha256_tool" ] || { echo "no sha256sum (coreutils; on macOS: sudo port install coreutils, for gsha256sum)" >&2; return 1; }
@@ -116,16 +124,15 @@ memory_used_kib() {
 #   is wanted, never a shell or a timeout in front of it.
 # - on Linux, which keeps no footprint ledger, its peak resident set size,
 #   which counts the clean file pages it maps too, or that of a process it
-#   waited for, whichever is larger: the getrusage that wait4 returns with
-#   its status, read through python3, which the host provides for the
-#   bootstrap, since a Linux host may have no /usr/bin/time.
+#   waited for, whichever is larger. GNU time's %M reports it in KiB.
 case $(uname -s) in
   Darwin)
+    memory_metric="peak physical footprint"
     peak_memory() {
       peak_memory_file=$1
       shift
-      /usr/bin/time -l -o "$peak_memory_file.rusage" "$@"
-      peak_memory_status=$?
+      peak_memory_status=0
+      /usr/bin/time -l -o "$peak_memory_file.rusage" "$@" || peak_memory_status=$?
       awk '$2 == "peak" && $3 == "memory" && $4 == "footprint" { print int($1 / 1024); found = 1 }
            END { if (!found) exit 1 }' "$peak_memory_file.rusage" > "$peak_memory_file" ||
         echo "peak_memory: /usr/bin/time -l reported no peak memory footprint" >&2
@@ -134,29 +141,11 @@ case $(uname -s) in
     }
     ;;
   *)
+    memory_metric="peak RSS"
     peak_memory() {
       peak_memory_file=$1
       shift
-      python3 -I -c '
-import os, signal, sys
-path, argv = sys.argv[1], sys.argv[2:]
-pid = os.fork()
-if pid == 0:
-    try:
-        os.execvp(argv[0], argv)
-    except OSError as error:
-        print(f"{argv[0]}: {error.strerror}", file=sys.stderr)
-    os._exit(127)
-# An interrupt, a termination or a hangup goes on to CMD, whose own
-# handling decides when it ends.
-for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-    signal.signal(signum, lambda signum, frame: os.kill(pid, signum))
-_, status, usage = os.wait4(pid, 0)
-# Linux counts ru_maxrss in KiB.
-with open(path, "w") as out:
-    print(usage.ru_maxrss, file=out)
-sys.exit(128 + os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status))
-' "$peak_memory_file" "$@"
+      /usr/bin/time -q -f '%M' -o "$peak_memory_file" -- "$@"
     }
     ;;
 esac

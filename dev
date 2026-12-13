@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Bootstrap has to work before there is an Idris compiler.
+set -eu
+unset CDPATH
+root=$(cd "$(dirname "$0")" && pwd -P)
+cd "$root"
+case "${1-}" in
+  bootstrap) shift; [ "$#" -gt 0 ] || set -- all; exec sh tools/bootstrap.sh "$@" ;;
+  doctor) shift; exec sh tools/doctor.sh "$@" ;;
+esac
+. tools/toolchain.sh
+export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TIMEOUT="$timeout_cmd" IDRIS_LLVM_NCPU="$ncpu"
+export PATH="$root/.toolchain/chez/bin:$PATH" CHEZ="$root/.toolchain/chez/bin/scheme"
+unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH IDRIS2_DATA IDRIS2_LIBS DESTDIR
+stock="$root/.toolchain/idris2/bin/idris2"
+[ -x "$stock" ] || { echo 'Run ./dev bootstrap first.' >&2; exit 1; }
+work=$(mktemp -d "${TMPDIR:-/tmp}/idris-dev.XXXXXXXX")
+work=$(cd "$work" && pwd -P)
+export IDRIS_LLVM_WORK="$work"
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+export IDRIS_LLVM_SHA256="$sha256_tool"
+# A rebuild of the compiler always starts from the checked-out Idris source.
+# Other commands can use the tool installed with the last verified compiler.
+if [ "${1-}" != self ] && native=$(cd "$root/build/self/native" 2>/dev/null && pwd -P) &&
+    native_ready && [ -x "$release/client/dev" ] && [ -s "$release/client/dev" ]; then
+  export IDRIS_LLVM_TOOL="$release/client/dev"
+  "$IDRIS_LLVM_TOOL" "$@"
+  exit $?
+fi
+export IDRIS_LLVM_TOOL="$work/dev"
+cp -R tools/idris/. "$work/"
+mkdir -p "$work/Core"
+cp compiler/checker/src/Core/ParallelCheck.idr "$work/Core/"
+cp -R libs/idris-json/Language libs/idris-json/Text "$work/"
+"$timeout_cmd" 180 "$stock" --quiet --build "$work/dev.ipkg"
+"$IDRIS_LLVM_TOOL" "$@"

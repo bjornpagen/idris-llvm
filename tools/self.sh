@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# tools/self.sh [1|2|3] after make build self-deps. One producer directory
+# tools/self.sh [1|2|3] with the hosted compilers and packages installed.
+# One producer directory
 # supplies both executables to a stage. Only a complete fixed point becomes
 # visible to clients. Interrupted runs keep their own diagnostics and UIRs.
 set -efu
@@ -9,6 +10,7 @@ unset CDPATH
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 . "$root/tools/toolchain.sh"
 : "${timeout_cmd:?$timeout_missing}"
+: "${mv_tool:?need coreutils mv}"
 last=${1-3}
 case "$#:$last" in 0:3|1:[123]) ;; *) echo "usage: tools/self.sh [1|2|3]" >&2; exit 2 ;; esac
 
@@ -23,35 +25,14 @@ mkdir -p "$IDRIS_LLVM_RUNTIME_DIR/wasm64-unknown-unknown"
 export IDRIS2_PREFIX="$run/prefix" PATH="$chez_prefix/bin:$llvm_bin:$PATH"
 unset IDRIS2_PACKAGE_PATH
 
-# Both manifests declare all direct imports. Freeze their entry points and
-# package arguments with the source snapshot before invoking either seed.
-plan() {
-  dir=${1%/*}
-  files=$(awk -v plan="$run/plan" '
-    { sub(/--.*/, "") }
-    $1 == "depends" { gsub(/,/, " "); for (i=3; i<=NF; i++)
-                      if ($i != "base") flags = flags " -p " $i }
-    $1 == "main" { main = $3; gsub(/\./, "/", main) }
-    $1 == "executable" { exe = $3 }
-    $1 == "sourcedir" { src = $3; gsub(/"/, "", src) }
-    $1 == "modules" { mods = 1; sub(/^modules/, ""); print src, exe }
-    mods { gsub(/[,=]/, " "); gsub(/\./, "/")
-           for (i=1; i<=NF; i++) print $i ".idr" }
-    END { if (!exe || !main || !src || !mods) exit 1; print exe, main ".idr" flags >> plan }
-  ' "$1")
-  # Copy only declared sources. A local source hides the installed TTC.
-  set -- $files
-  src=$dir/$1 dst=$run/src/$2
-  shift 2
-  mkdir "$dst"
-  tar -chf "$run/sources.tar" -C "$src" "$@"
-  tar -xf "$run/sources.tar" -C "$dst"
-  rm "$run/sources.tar"
-}
-
 snapshot() {
   cp -RL "$checkout_prefix" "$run/prefix"
-  cp "$root/toolchain.lock.json" "$run/client"
+  cp "$root/toolchain.lock.json" "$run/client/"
+  cp -R "$root/tools/idris" "$run/src/dev"
+  mkdir "$run/src/dev/Core"
+  cp "$root/compiler/checker/src/Core/ParallelCheck.idr" "$run/src/dev/Core/"
+  "$root/tools/verify-pins.sh" lock llvm revision > "$run/client/expected"
+  test -s "$run/client/expected"
   cp "$root/tools/host.sh" "$run/"
   for input in $runtime_inputs; do
     cp "$runtime/$input" "$IDRIS_LLVM_RUNTIME_DIR/$input"
@@ -64,8 +45,9 @@ snapshot() {
     [ "$(head -c 2 "$launcher")" = '#!' ] && [ -s "${launcher}_app/${engine##*/}.so" ] ||
       { echo "expected pinned Chez seed at $engine" >&2; exit 1; }
   done
-  plan "$root/compiler/front/idris-llvm-front.ipkg"
-  plan "$root/compiler/uop/idris-llvm-emit.ipkg"
+  # The package reader needs the original stock prefix, before stage 1.
+  IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TIMEOUT="$timeout_cmd" \
+    "$timeout_cmd" 300 "${IDRIS_LLVM_TOOL:-$root/dev}" self-plan "$run"
 }
 
 # Measure the process inside timeout, and forward signals to its group.
@@ -83,7 +65,7 @@ phase() {
   trap - HUP INT TERM
   seconds=$(($(date +%s) - started))
   echo "$seconds" > "$log-seconds"
-  echo "${out##*/} $label exited $status in ${seconds}s, peak $(cat "$log-kib") KiB"
+  echo "${out##*/} $label exited $status in ${seconds}s, $memory_metric $(cat "$log-kib") KiB"
   if [ "$status" -ne 0 ]; then
     tail -30 "$log-stderr" >&2
     exit "$status"
@@ -125,42 +107,27 @@ compare() {
   done < "$run/plan"
 }
 
-client() {
+client() (
   out=$run/client
   export TMPDIR=$out
+  cd "$run/src/dev"
+  compile revision Self.idr -p idris-json --total
+  compile dev Main.idr -p idris-json
   cd "$out"
-  cat > Main.idr <<'IDR'
-module Main
-
-import Language.JSON
-import System
-
-%default total
-
-main : IO ()
-main = do
-  [_, contents] <- getArgs | _ => exitFailure
-  Just (JString revision) <- pure (parse contents >>= lookup "llvm" >>= lookup "revision")
-    | _ => exitFailure
-  putStrLn revision
-IDR
-  compile revision Main.idr -p idris-json --total
-  phase run "$out/revision" "$(cat toolchain.lock.json)"
-}
+  phase run "$out/revision" "$(cat toolchain.lock.json)" "$(cat expected)"
+  cmp expected run-stdout
+  # The tool works in a checkout, using the runtime from its publication.
+  cd "$root"
+  export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TOOL="$out/dev"
+  export IDRIS_LLVM_TIMEOUT="$timeout_cmd" IDRIS_LLVM_SHA256="$sha256_tool" IDRIS_LLVM_NCPU="$ncpu"
+  phase dev-help "$IDRIS_LLVM_TOOL" --help
+  phase dev-archive "$IDRIS_LLVM_TOOL" archive-check wrapper "$IDRIS_LLVM_RUNTIME_DIR/libidris_rt.a"
+)
 
 # A stable path to two executables is published in a single rename.
 publish() {
-  python3 -I - "$run" <<'PY'
-import json, os, pathlib, sys
-run = pathlib.Path(sys.argv[1])
-client = run / "client"
-revision = json.loads((client / "toolchain.lock.json").read_bytes())["llvm"]["revision"]
-if (client / "run-stdout").read_text() != revision + "\n":
-    sys.exit("native client returned an incorrect LLVM revision")
-link = run / "native"
-link.symlink_to(run.name + "/stage3")
-os.replace(link, run.parent / "native")
-PY
+  ln -s "${run##*/}/stage3" "$run/native"
+  "$mv_tool" -Tf "$run/native" "$root/build/self/native"
 }
 
 cd "$root"
@@ -181,4 +148,4 @@ compiler_identity "$runtime" > "$run/finished"
 cmp "$run/identity" "$run/finished" ||
   { echo "compiler inputs changed during self-hosting" >&2; exit 1; }
 publish
-echo "stage 2 = stage 3 for both compilers, native client succeeded"
+echo "stage 2 = stage 3 for both compilers, native clients succeeded"

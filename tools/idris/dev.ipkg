@@ -1,0 +1,9 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package idris-llvm-dev
+
+version = 0.1.0
+depends = base
+main = Main
+executable = dev
+outputdir = "."

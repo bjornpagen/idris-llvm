@@ -4,8 +4,6 @@
 # Keep the worker pool and reactor independently selectable in the archive.
 # Only the host tool needs Rust's standard library.
 set -eu
-# Ninja runs this step without the parent make process's jobserver pipes.
-unset MAKEFLAGS MFLAGS
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tools/toolchain.sh"
 out=$1

@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# make doctor: what the build needs and what is built. It
+# What the build needs and what is built. This script
 # reports problems and never fails. IDRIS_LLVM_TOOLCHAIN and
 # IDRIS_LLVM_IDRIS_SOURCE are as in tools/verify-pins.sh.
 
@@ -29,17 +29,21 @@ llvm_name=$(lock_field llvm tag)
 [ -n "$llvm_name" ] || llvm_name=$(lock_field llvm describe)
 echo "LLVM pin: $llvm_name $(lock_field llvm revision)"
 # What the host provides, only to build the pinned tools, and what the
-# scripts run on it (tools/host.sh): coreutils' timeout, sha256sum and
-# date, and ccache, which launches every compile.
-for tool in git make cc c++ python3 m4 curl tar unzip; do
+# scripts run on it. Make builds upstream sources and LLVM's CMake
+# configuration requires a Python interpreter.
+for tool in git cc c++ m4 curl tar unzip; do
   echo "$tool: $(command -v "$tool" 2> /dev/null || echo 'not found')"
 done
+echo "upstream builds, make: $(command -v make || echo 'not found')"
+echo "LLVM configuration, python3: $(command -v python3 || echo 'not found')"
 echo "timeout: ${timeout_cmd:-not found: $timeout_missing}"
 echo "ccache: $(host_path ccache || echo 'not found (sudo port install ccache)')"
 echo "SHA-256: ${sha256_tool:-not found: sha256sum (coreutils)}"
 echo "date: ${date_cmd:-not found: date (coreutils)}"
 case $(uname -s) in
   Linux)
+    echo "flock: $(command -v flock || echo 'not found (util-linux)')"
+    [ -x /usr/bin/time ] || echo "GNU time: not found (install time)"
     echo "C library: $(getconf GNU_LIBC_VERSION 2> /dev/null || echo 'not found')"
     if [ -f /usr/include/stdio.h ] && [ -f /usr/include/linux/futex.h ]; then
       echo "C library and kernel headers: found"
@@ -48,6 +52,7 @@ case $(uname -s) in
     fi
     ;;
   Darwin)
+    [ -x /usr/bin/lockf ] || echo "lockf: not found"
     if sdk=$(macos_sdk path 2> /dev/null) && [ -d "$sdk" ]; then
       echo "macOS SDK: $sdk"
     else
@@ -57,7 +62,7 @@ case $(uname -s) in
     # benchmarks and the tests need, and which a non-interactive shell's
     # PATH may not name. Homebrew's names are checked too, since it
     # installs the same.
-    for gnu in gtimeout gsha256sum gdate; do
+    for gnu in gtimeout gsha256sum gdate gsort gmv; do
       echo "coreutils $gnu: $(command -v "$gnu" 2> /dev/null || { [ -x "/opt/local/bin/$gnu" ] && echo "/opt/local/bin/$gnu"; } || echo "not found (sudo port install coreutils)")"
     done
     ;;
