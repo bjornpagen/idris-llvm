@@ -83,6 +83,7 @@ storageSpan _ _ _ _ _ = 0
 
 ||| Static byte spans must fit signed i64 addressing. The caller proves
 ||| allocation lengths and resolves any dynamic extents or pitches.
+export
 checkSpan : String -> Ty -> AffineBound -> AffineBound -> AffineBound -> Nat -> Nat -> Either String ()
 checkSpan name ty (BoundNat m) (BoundNat n) (BoundNat pitch) step offset =
   if storageSpan m n pitch step offset * tyElemBytes ty <= 0x7FFFFFFFFFFFFFFF

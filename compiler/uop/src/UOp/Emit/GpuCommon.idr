@@ -1161,6 +1161,13 @@ matchMetalGroup fg ig bx = do
       guard (all (\n => isPureScalarOp n.op || SS.contains n.nodeId covered) fg.nodes)
       pure (MkRowFoldPlan work folds write)
 
+-- Partitioning proves disjoint logical rows. The physical byte span must
+-- also fit the address arithmetic for the element type being stored.
+outputSpan : Ty -> AffineBound -> AffineBound -> AffineBound -> Nat -> Nat -> Maybe ()
+outputSpan ty rows cols pitch step offset = do
+  Right () <- pure (checkSpan "output" ty rows cols pitch step offset) | Left _ => Nothing
+  pure ()
+
 -- A cooperative launch changes the mapping from threads to outputs. Only
 -- select it when the emitter implements the whole operation and the graph
 -- licenses reordering. A store alone says nothing about disjointness.
@@ -1212,8 +1219,9 @@ scheduledContraction target kernel ig = do
   let cols = case kind of
         CkOnlineVocabStage1 nc _ _ _ _ _ _ _ _ => nc
         _ => cast n
-  Right _ <- pure (rowPartition (BoundNat (cast m)) (BoundNat cols) (BoundNat (cast ldC)))
+  Right part <- pure (rowPartition (BoundNat (cast m)) (BoundNat cols) (BoundNat (cast ldC)))
     | Left _ => Nothing
+  outputSpan d.outTy part.rows part.cols part.pitch 1 0
   let hw = hwProfileForTarget target
       blockN = case rhsStor of CheckedRhsBlockedN width => Just width; _ => Nothing
   Right vs <- pure (selectVerifiedContractionSchedule {blockN} hw d) | Left _ => Nothing
@@ -1304,10 +1312,41 @@ matchWarpLaunch target fg ig bx = do
                 else matchUnitReturnM ig root $> Nothing
       pure (MapGlobalReduce bx out wm)
 
+-- Keep one entry per binding. Repeated stores to the same address have a
+-- common index, while distinct addresses need a joint separation proof.
+record OutputWrites where
+  constructor Writes
+  element : Ty
+  common : Maybe UOpId
+
+onePerRow : AffineBound -> OutputWrites -> Maybe ()
+onePerRow count write = outputSpan write.element count (BoundNat 1) (BoundNat 1) 1 0
+
+checkOutput : FnGraph -> IndexedGraph -> Ty -> AffineBound -> AffineBound -> OutputIndex -> Maybe ()
+checkOutput fg ig ty rows cols (PitchedIndex r p c) = do
+  Right pitch <- pure (affineBound fg p) | Left _ => Nothing
+  Right part <- pure (rowPartition rows cols pitch) | Left _ => Nothing
+  -- A valid binding has nonnegative origin. Even when an argument sets
+  -- that origin, the distance between the first and last store must fit.
+  let origin = case (part.pitch, shift r, shift c) of
+        (BoundNat stride, Just i, Just j) => i * stride + j
+        _ => 0
+  outputSpan ty part.rows part.cols part.pitch 1 origin
+  where
+    -- The index matcher admits positive constants and root scalar arguments.
+    shift : Maybe UOpId -> Maybe Nat
+    shift Nothing = Just 0
+    shift (Just u) = map cast (constInt64M ig u)
+checkOutput _ _ ty (BoundNat (S i)) (BoundNat n) (InterleavedIndex b) =
+  -- Division by b recovers the tile and column, the remainder its lane.
+  -- The final tile may only be occupied through lane i % b.
+  outputSpan ty (BoundNat (S (natDiv i b))) (BoundNat n) (BoundNat (n * b)) b (natMod i b)
+checkOutput _ _ _ _ _ (InterleavedIndex _) = pure ()
+
 -- Unique separates bindings, not threads. Check the actual destinations
 -- even when no specialized product matched. Different indices into one
 -- output could alias across invocations despite passing individually.
-checkRows : FnGraph -> IndexedGraph -> List (List UOpId) -> UOpNode -> UOpNode -> Maybe ()
+checkRows : FnGraph -> IndexedGraph -> List OutputWrites -> UOpNode -> UOpNode -> Maybe ()
 checkRows fg ig writes a b = do
   (InstRange _ outer, [m]) <- pure (a.instr, a.src) | _ => Nothing
   (InstRange _ inner, [n]) <- pure (b.instr, b.src) | _ => Nothing
@@ -1321,23 +1360,20 @@ checkRows fg ig writes a b = do
     else traverse_ (partition inner i j n rows cols) writes
   where
     partition : RegionId -> UOpId -> UOpId -> UOpId -> AffineBound -> AffineBound ->
-                List UOpId -> Maybe ()
-    partition inner i j n rows cols (ix :: rest) = do
-      guard (all (== ix) rest)
+                OutputWrites -> Maybe ()
+    partition inner i j n rows cols write = do
+      ix <- write.common
       -- One output can hold a scalar per launched index while another
       -- gets a row. Only a serial axis may be absent from an address.
-      if (ix == i && not (isLaunchAxis b)) || (ix == j && not (isLaunchAxis a))
-        then pure ()
+      if ix == i && not (isLaunchAxis b) then onePerRow rows write
+        else if ix == j && not (isLaunchAxis a) then onePerRow cols write
         else do
-          u <- outputPitch ig.nodeMap ig.rgnMap (S (length fg.regions)) fg.root inner i j n ix
-          Right pitch <- pure (affineBound fg u) | Left _ => Nothing
-          Right _ <- pure (rowPartition rows cols pitch) | Left _ => Nothing
-          pure ()
-    partition _ _ _ _ _ _ [] = Nothing
+          layout <- outputIndex ig.nodeMap ig.rgnMap (S (length fg.regions)) fg.root inner i j n ix
+          checkOutput fg ig write.element rows cols layout
 
 -- A local index is only unique inside one block. A warp index is unique
 -- only within one warp. Dynamic local extents need a proved upper bound.
-elementLaunch : FnGraph -> IndexedGraph -> List (List UOpId) -> Nat -> Maybe LaunchMapping
+elementLaunch : FnGraph -> IndexedGraph -> List OutputWrites -> Nat -> Maybe LaunchMapping
 elementLaunch fg ig writes bx =
   let ranges = sortBy (comparing (rangeDepthM ig (S (length fg.regions)) . (.home)))
                       (filter (\n => n.op == OpRange) fg.nodes)
@@ -1356,7 +1392,10 @@ elementLaunch fg ig writes bx =
         _ => do
           InstRange _ body <- pure a.instr | _ => Nothing
           i <- findRgnM ig body >>= loopIndexM ig
-          guard (all (all (== i)) writes)
+          guard (all (\w => w.common == Just i) writes)
+          case ext of
+            ExtentConst k => traverse_ (onePerRow (BoundNat k)) writes
+            _ => pure ()
       pure (MapElement1D ext width)
     [a, b] => do
       checkRows fg ig writes a b
@@ -1400,12 +1439,28 @@ extractGpuKernelFromFn kernel = do
         <|> (guard (target.backend == BackendMetal) *> matchMetalGroup fg indexed width)
         <|> matchWarpLaunch target fg indexed width
         <|> elementLaunch fg indexed (SM.values written) width
+  -- A cooperative column loop bypasses elementLaunch. Its row matcher
+  -- already established contiguous storage for each destination.
+  case lm of
+    MapGroupPerRow (ExtentConst m) _ _ _ plan => case plan.output of
+      LeaderStores _ => traverse_ (onePerRow (BoundNat m)) (SM.values written)
+      ColumnLoop _ _ width => columns fg written (BoundNat m) width
+    MapWarpPerRow (ExtentConst m) _ _ _ _ => traverse_ (onePerRow (BoundNat m)) (SM.values written)
+    MapSingleGroup _ plan => case plan.output of
+      ColumnLoop _ _ width => columns fg written (BoundNat 1) width
+      LeaderStores _ => pure ()
+    _ => pure ()
   let (x, y, z) = launchBlockDims lm
       bytes = launchSharedBytes target lm + sum (map (\b => alignUpNat (b.count * tyElemBytes b.ty) 16) bs)
       twoDim = case lm of MapTiledMma _ => True; _ => y > 1
   guard (x * y * z <= hw.maxThreadsPerGroup && bytes <= hw.maxSharedBytes)
   pure (MkGpuKernelSpec hw.hwId fg ({ use2D := twoDim } indexed) ps lm bs bytes)
   where
+    columns : FnGraph -> SM.SortedMap Nat OutputWrites -> AffineBound -> UOpId -> Maybe ()
+    columns fg writes m width = do
+      Right n <- pure (affineBound fg width) | Left _ => Nothing
+      traverse_ (\w => outputSpan w.element m n n 1 0) (SM.values writes)
+
     buffer : IndexedGraph -> UOpNode -> Maybe SharedBuffer
     buffer ig n = do
       [u] <- pure n.src | _ => Nothing
@@ -1415,8 +1470,8 @@ extractGpuKernelFromFn kernel = do
 
     -- Checked stores write a linear buffer. Immutable array views are
     -- read-only. Only kernel-local scratch has no external binding.
-    writeSlots : IndexedGraph -> RegionNode -> SM.SortedMap Nat (List UOpId) -> List UOpNode ->
-                 Maybe (SM.SortedMap Nat (List UOpId))
+    writeSlots : IndexedGraph -> RegionNode -> SM.SortedMap Nat OutputWrites -> List UOpNode ->
+                 Maybe (SM.SortedMap Nat OutputWrites)
     writeSlots _ _ acc [] = Just acc
     writeSlots ig root acc (n :: ns) = case n.instr of
       InstStore _ => do
@@ -1426,11 +1481,13 @@ extractGpuKernelFromFn kernel = do
           InstAlloc _ => writeSlots ig root acc ns
           _ => do
             slot <- rootSlotM ig root Unique buf
-            let indices = fromMaybe [] (SM.lookup slot acc)
-            writeSlots ig root (SM.insert slot (ix :: indices) acc) ns
+            let site = case SM.lookup slot acc of
+                  Nothing => Writes (arrayElemTy dst.ty) (Just ix)
+                  Just w => if w.common == Just ix then w else { common := Nothing } w
+            writeSlots ig root (SM.insert slot site acc) ns
       _ => writeSlots ig root acc ns
 
-    mkParams : Nat -> SM.SortedMap Nat (List UOpId) -> List (Ty, OwnershipMode) -> List GpuKernelParam
+    mkParams : Nat -> SM.SortedMap Nat OutputWrites -> List (Ty, OwnershipMode) -> List GpuKernelParam
     mkParams _ _ [] = []
     mkParams i wr ((t, _) :: rest) =
       let acc = if isArrayTy t && isJust (SM.lookup i wr) then ParamReadWrite else ParamReadOnly

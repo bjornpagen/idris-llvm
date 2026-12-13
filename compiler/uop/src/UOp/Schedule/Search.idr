@@ -563,17 +563,22 @@ parseBlockedRhsIndex nm rmMap rLim rootId useRgn kVar isNVar chunkHint kExt ix =
                  pure (bnVal, Nothing)
                Nothing => Nothing)
 
-||| Logical pitch of a two-axis output. Interleaving a block of rows
-||| maps (i,j) to ((i / b) * cols + j) * b + (i % b). The remainder
-||| recovers the lane and division by b recovers the packed coordinates.
+||| Distinct physical layouts need different last-element calculations.
+||| Preserve both shifts in (i + r) * pitch + j + c, or the block width
+||| in ((i / b) * cols + j) * b + (i % b).
+public export
+data OutputIndex = PitchedIndex (Maybe UOpId) UOpId (Maybe UOpId)
+                 | InterleavedIndex Nat
+
 export
-outputPitch : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
-              Nat -> RegionId -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> Maybe UOpId
-outputPitch nm rm lim root body i j cols ix =
-  (map (.strideId) (parseAffine2D nm rm lim root body i j ix)) <|> (do
-    (_, Nothing) <- parseBlockedRhsIndex nm rm lim root body j (== i) Nothing cols ix
+outputIndex : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+              Nat -> RegionId -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> Maybe OutputIndex
+outputIndex nm rm lim root body i j cols ix =
+  (do aff <- parseAffine2D nm rm lim root body i j ix
+      pure (PitchedIndex aff.rowShift aff.strideId aff.colShift)) <|> (do
+    (b, Nothing) <- parseBlockedRhsIndex nm rm lim root body j (== i) Nothing cols ix
       | _ => Nothing
-    pure cols)
+    pure (InterleavedIndex b))
 
 -- Exact IEEE-754 binary32 bit patterns for overflow-safe tanh / GELU-tanh / online vocab verification.
 f32ZeroBits : Bits32
