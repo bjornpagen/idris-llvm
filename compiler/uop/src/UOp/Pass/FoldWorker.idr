@@ -5,6 +5,7 @@ module UOp.Pass.FoldWorker
 
 import Data.List
 import Data.Maybe
+import Data.Nat
 import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
@@ -72,6 +73,48 @@ closed name n = case n.instr of
                                           AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe]
   _ => n.flags == 0 && elem n.op [OpConst, OpParam, OpReturn, OpSwitch]
 
+-- The emitter and the algebraic model use the same transition.
+applyAffine : Monad m => (mul, add : t -> t -> m t) -> (a,b,x : t) -> m t
+applyAffine mul add a b x = do
+  product <- mul a x
+  add product b
+
+composeAffine : Monad m => (mul, add : t -> t -> m t) -> (a,b,k,c : t) -> m (t,t)
+composeAffine mul add a b k c = do
+  offset <- applyAffine mul add a b c
+  scale <- mul a k
+  pure (scale, offset)
+
+-- The two hypotheses say that word multiplication and addition project
+-- the corresponding natural operations, including every intermediate wrap.
+0 composeCorrect : (r : Nat -> t) -> (mul,add : t -> t -> t) ->
+  (0 times : (u,v : Nat) -> mul (r u) (r v) = r (u*v)) ->
+  (0 plus : (u,v : Nat) -> add (r u) (r v) = r (u+v)) ->
+  (a,b,k,c,x : Nat) ->
+  (let m = \u,v => Just (mul u v)
+       p = \u,v => Just (add u v) in
+     do (scale, offset) <- composeAffine m p (r a) (r b) (r k) (r c)
+        applyAffine m p scale offset (r x)) =
+  Just (r (a * (k * x + c) + b))
+composeCorrect r mul add times plus a b k c x =
+  rewrite times a k in
+  rewrite times a c in
+  rewrite plus (a*c) b in
+  rewrite times (a*k) x in
+  rewrite plus ((a*k)*x) (a*c+b) in
+  rewrite multDistributesOverPlusRight a (k*x) c in
+  rewrite multAssociative a k x in
+  rewrite plusAssociative ((a*k)*x) (a*c) b in Refl
+
+-- On natural representatives, the final projection needs no assumptions.
+0 composeResidue : (n : Nat) -> (0 nz : NonZero n) -> (a,b,k,c,x : Nat) ->
+  (do (scale, offset) <- composeAffine (\u,v => Just (u*v)) (\u,v => Just (u+v)) a b k c
+      pure (modNatNZ (scale*x + offset) n nz)) =
+  Just (modNatNZ (a * (k * x + c) + b) n nz)
+composeResidue n nz a b k c x =
+  cong (map (\v => modNatNZ v n nz))
+       (composeCorrect id (*) (+) (\_,_ => Refl) (\_,_ => Refl) a b k c x)
+
 -- In a terminal arm with just one shared call, an additive observation
 -- has the form k*x+c in the result word. Count x through the expression
 -- DAG once. Leaving an unknown coefficient out loses only this reduction.
@@ -107,16 +150,16 @@ affineLoop w sign g = runST (\s => do
         arm = if home == g.root
           then mkChildRegion home rid RgnLoop (r.params ++ [a,b]) [] r.term
           else { stmts := [] } r
-        alu = \op, u, v => appendFreshPureST arena 0 g.retTy home [u,v] (InstAlu op)
+        mul = \u, v => appendFreshPureST arena 0 g.retTy home [u,v] (InstAlu AluMul)
+        add = \u, v => appendFreshPureST arena 0 g.retTy home [u,v] (InstAlu AluAdd)
     putRegionST arena arm
     Just t <- lookupNodeST arena r.term | Nothing => pure Nothing
     case (t.instr, t.src, r.stmts) of
       (InstSwitch _ _, _, []) => pure (Just ())
       (InstReturn, [v], ss) => do
-        scaled <- alu AluMul a v
-        offset <- alu AluAdd scaled b
         case ss of
           [] => do
+            offset <- applyAffine mul add a b v
             putNodeST arena ({ src := [offset] } t)
             pure (Just ())
           [u] => do
@@ -125,7 +168,7 @@ affineLoop w sign g = runST (\s => do
             -- The original expression evaluated at x=0 is the offset c.
             putNodeST arena (mkPureNode u 0 g.retTy home [] (InstConst (CBits w sign 0))).node
             factor <- literal home k
-            scale <- alu AluMul a factor
+            (scale, offset) <- composeAffine mul add a b factor v
             putNodeST arena (mkTermNode r.term 0 TUnit home (call.src ++ [scale,offset]) (InstJump g.root)).node
             pure (Just ())
           _ => pure Nothing
