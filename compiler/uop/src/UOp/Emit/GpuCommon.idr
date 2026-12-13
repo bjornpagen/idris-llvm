@@ -27,6 +27,7 @@ import UOp.Request
 import UOp.Proof.TensorCore
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
+import UOp.Schedule.Physical
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.TargetProofs
@@ -1187,13 +1188,11 @@ scheduledContraction target kernel ig = do
       pure (CheckedRhsBlockedN bn)
   kind <- case vc.form of
     FormDenseSingle => do
-      guard (ldC >= n)
       case rhsStor of
         CheckedRhsStrided tr ldB => guard (ldB >= (if tr then cast k else cast n))
         CheckedRhsBlockedN _     => pure ()
       pure CkDenseSingle
     FormGateUpGeGlu upNode _ => do
-      guard (ldC >= n)
       upOff <- constInt64M ig upNode
       guard (upOff >= n)
       case rhsStor of
@@ -1210,6 +1209,11 @@ scheduledContraction target kernel ig = do
         CheckedRhsStrided tr ldB => guard (ldB >= (if tr then cast k else cast n))
         CheckedRhsBlockedN _     => pure ()
       pure (CkOnlineVocabStage1 (cast nc) (cast cc) invT scSl mSl pSumSl pWSl pArgSl chkFma)
+  let cols = case kind of
+        CkOnlineVocabStage1 nc _ _ _ _ _ _ _ _ => nc
+        _ => cast n
+  Right _ <- pure (rowPartition (BoundNat (cast m)) (BoundNat cols) (BoundNat (cast ldC)))
+    | Left _ => Nothing
   let hw = hwProfileForTarget target
       blockN = case rhsStor of CheckedRhsBlockedN width => Just width; _ => Nothing
   Right vs <- pure (selectVerifiedContractionSchedule {blockN} hw d) | Left _ => Nothing
@@ -1300,21 +1304,62 @@ matchWarpLaunch target fg ig bx = do
                 else matchUnitReturnM ig root $> Nothing
       pure (MapGlobalReduce bx out wm)
 
+-- Unique separates bindings, not threads. Check the actual destinations
+-- even when no specialized product matched. Different indices into one
+-- output could alias across invocations despite passing individually.
+checkRows : FnGraph -> IndexedGraph -> List (List UOpId) -> UOpNode -> UOpNode -> Maybe ()
+checkRows fg ig writes a b = do
+  (InstRange _ outer, [m]) <- pure (a.instr, a.src) | _ => Nothing
+  (InstRange _ inner, [n]) <- pure (b.instr, b.src) | _ => Nothing
+  guard (b.home == outer && a.home == fg.root)
+  i <- findRgnM ig outer >>= loopIndexM ig
+  j <- findRgnM ig inner >>= loopIndexM ig
+  Right rows <- pure (affineBound fg m) | Left _ => Nothing
+  Right cols <- pure (affineBound fg n) | Left _ => Nothing
+  if (isLaunchAxis a && rows == BoundNat 0) || (isLaunchAxis b && cols == BoundNat 0)
+    then pure ()
+    else traverse_ (partition inner i j n rows cols) writes
+  where
+    partition : RegionId -> UOpId -> UOpId -> UOpId -> AffineBound -> AffineBound ->
+                List UOpId -> Maybe ()
+    partition inner i j n rows cols (ix :: rest) = do
+      guard (all (== ix) rest)
+      -- One output can hold a scalar per launched index while another
+      -- gets a row. Only a serial axis may be absent from an address.
+      if (ix == i && not (isLaunchAxis b)) || (ix == j && not (isLaunchAxis a))
+        then pure ()
+        else do
+          u <- outputPitch ig.nodeMap ig.rgnMap (S (length fg.regions)) fg.root inner i j n ix
+          Right pitch <- pure (affineBound fg u) | Left _ => Nothing
+          Right _ <- pure (rowPartition rows cols pitch) | Left _ => Nothing
+          pure ()
+    partition _ _ _ _ _ _ [] = Nothing
+
 -- A local index is only unique inside one block. A warp index is unique
 -- only within one warp. Dynamic local extents need a proved upper bound.
-elementLaunch : FnGraph -> IndexedGraph -> Nat -> Maybe LaunchMapping
-elementLaunch fg ig bx =
-  let axes = sortBy (comparing (rangeDepthM ig (S (length fg.regions)) . (.home)))
-                    (filter isLaunchAxis fg.nodes)
-  in case axes of
+elementLaunch : FnGraph -> IndexedGraph -> List (List UOpId) -> Nat -> Maybe LaunchMapping
+elementLaunch fg ig writes bx =
+  let ranges = sortBy (comparing (rangeDepthM ig (S (length fg.regions)) . (.home)))
+                      (filter (\n => n.op == OpRange) fg.nodes)
+  in case filter isLaunchAxis ranges of
     [] => Just MapScalar
     [a] => do
       let width = case a.instr of InstRange AxisWarp _ => 32; _ => bx
       ext <- extent width a
+      -- A serial inner loop owns a row. A lone index owns its own slot
+      -- in each external output. Neither condition constrains reads.
+      case (ranges, writes) of
+        (_, []) => pure ()
+        (x :: y :: _, _) => do
+          guard (isLaunchAxis x || isLaunchAxis y)
+          checkRows fg ig writes x y
+        _ => do
+          InstRange _ body <- pure a.instr | _ => Nothing
+          i <- findRgnM ig body >>= loopIndexM ig
+          guard (all (all (== i)) writes)
       pure (MapElement1D ext width)
     [a, b] => do
-      InstRange _ outer <- pure a.instr | _ => Nothing
-      guard (b.home == outer && a.home == fg.root)
+      checkRows fg ig writes a b
       r <- extent 16 a
       c <- extent 16 b
       pure (MapElement2D r c 16 16)
@@ -1346,7 +1391,7 @@ extractGpuKernelFromFn kernel = do
         (foldl (\s, r => foldl (flip SS.insert) s r.stmts) SS.empty fg.regions)
         (fg.retTy /= TUnit) False
   root <- findRgnM indexed fg.root
-  written <- writeSlots indexed root SS.empty fg.nodes
+  written <- writeSlots indexed root SM.empty fg.nodes
   let ps = mkParams 0 written fg.params
       width = min hw.maxThreadsPerGroup (8 * hw.warpWidth)
   guard (not (indexed.hasImplicitOut && any isOutputParam ps))
@@ -1354,7 +1399,7 @@ extractGpuKernelFromFn kernel = do
   lm <- (MapTiledMma <$> scheduledContraction target kernel indexed)
         <|> (guard (target.backend == BackendMetal) *> matchMetalGroup fg indexed width)
         <|> matchWarpLaunch target fg indexed width
-        <|> elementLaunch fg indexed width
+        <|> elementLaunch fg indexed (SM.values written) width
   let (x, y, z) = launchBlockDims lm
       bytes = launchSharedBytes target lm + sum (map (\b => alignUpNat (b.count * tyElemBytes b.ty) 16) bs)
       twoDim = case lm of MapTiledMma _ => True; _ => y > 1
@@ -1370,24 +1415,25 @@ extractGpuKernelFromFn kernel = do
 
     -- Checked stores write a linear buffer. Immutable array views are
     -- read-only. Only kernel-local scratch has no external binding.
-    writeSlots : IndexedGraph -> RegionNode -> SS.SortedSet Nat -> List UOpNode ->
-                 Maybe (SS.SortedSet Nat)
+    writeSlots : IndexedGraph -> RegionNode -> SM.SortedMap Nat (List UOpId) -> List UOpNode ->
+                 Maybe (SM.SortedMap Nat (List UOpId))
     writeSlots _ _ acc [] = Just acc
     writeSlots ig root acc (n :: ns) = case n.instr of
       InstStore _ => do
-        [buf, _, _] <- pure n.src | _ => Nothing
+        [buf, ix, _] <- pure n.src | _ => Nothing
         dst <- findNodeM ig buf
         case dst.instr of
           InstAlloc _ => writeSlots ig root acc ns
           _ => do
             slot <- rootSlotM ig root Unique buf
-            writeSlots ig root (SS.insert slot acc) ns
+            let indices = fromMaybe [] (SM.lookup slot acc)
+            writeSlots ig root (SM.insert slot (ix :: indices) acc) ns
       _ => writeSlots ig root acc ns
 
-    mkParams : Nat -> SS.SortedSet Nat -> List (Ty, OwnershipMode) -> List GpuKernelParam
+    mkParams : Nat -> SM.SortedMap Nat (List UOpId) -> List (Ty, OwnershipMode) -> List GpuKernelParam
     mkParams _ _ [] = []
     mkParams i wr ((t, _) :: rest) =
-      let acc = if isArrayTy t && SS.contains i wr then ParamReadWrite else ParamReadOnly
+      let acc = if isArrayTy t && isJust (SM.lookup i wr) then ParamReadWrite else ParamReadOnly
       in MkGpuKernelParam ("p" ++ show i) t acc :: mkParams (S i) wr rest
 
 -- 6. Pure IEEE-754 Binary64 -> Hex / Binary32 / MSL Float Literal Codecs

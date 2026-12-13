@@ -49,10 +49,11 @@ record RowPartition where
   rows, cols, pitch : AffineBound
   0 disjoint : separateRows cols pitch = True
 
+export
 rowPartition : AffineBound -> AffineBound -> AffineBound -> Either String RowPartition
 rowPartition m n pitch = case decideBool (separateRows n pitch) of
   IsTrue prf => Right (PartitionRows m n pitch prf)
-  IsFalse _ => Left "CPU output pitch must provably span a complete row"
+  IsFalse _ => Left "output pitch must provably span a complete row"
 
 ||| Operand and result conversions bracket a strict F32 product and sum.
 ||| Narrowing a BF16 value through half has observable overflow and rounding.

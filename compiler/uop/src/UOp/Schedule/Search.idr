@@ -563,6 +563,18 @@ parseBlockedRhsIndex nm rmMap rLim rootId useRgn kVar isNVar chunkHint kExt ix =
                  pure (bnVal, Nothing)
                Nothing => Nothing)
 
+||| Logical pitch of a two-axis output. Interleaving a block of rows
+||| maps (i,j) to ((i / b) * cols + j) * b + (i % b). The remainder
+||| recovers the lane and division by b recovers the packed coordinates.
+export
+outputPitch : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+              Nat -> RegionId -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> Maybe UOpId
+outputPitch nm rm lim root body i j cols ix =
+  (map (.strideId) (parseAffine2D nm rm lim root body i j ix)) <|> (do
+    (_, Nothing) <- parseBlockedRhsIndex nm rm lim root body j (== i) Nothing cols ix
+      | _ => Nothing
+    pure cols)
+
 -- Exact IEEE-754 binary32 bit patterns for overflow-safe tanh / GELU-tanh / online vocab verification.
 f32ZeroBits : Bits32
 f32ZeroBits = 0x00000000
