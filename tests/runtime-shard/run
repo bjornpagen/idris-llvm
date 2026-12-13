@@ -1,93 +1,42 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# Persistent shared-nothing shard runtime verification suite:
-#   0. Machine-checked `%default total` Idris 2 range partition proof (`PartitionProof.idr`)
-#   1. Pinned clang C11 header check + full runtime (`libidris_rt_shard.a` +
-#      `libidris_rt_threads.a` + `libgmp.a` via `idris_rt_run_on_stack`)
-#   2. ASan + UBSan directly over `runtime/Shard/Shard.cc` + `libgmp.a`
-#   3. TSan directly over `runtime/Shard/Shard.cc` + `libgmp.a`
 set -eu
-
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-root=$(CDPATH= cd -- "$here/../.." && pwd)
-# shellcheck source=../../tools/toolchain.sh
+here=$(cd "$(dirname "$0")" && pwd -P)
+root=$(cd "$here/../.." && pwd -P)
 . "$root/tools/toolchain.sh"
-cc="$llvm_bin/clang"
-cxx="$llvm_bin/clang++"
-rt_shard="$dev_prefix/runtime/libidris_rt_shard.a"
-rt_threads="$dev_prefix/runtime/libidris_rt_threads.a"
-gmp_inc="$sysroot/usr/include"
-gmp_lib="$sysroot/usr/lib/libgmp.a"
-
-for f in "$cc" "$cxx" "$idris2" "$rt_shard" "$rt_threads" "$gmp_lib"; do
-  if [ ! -e "$f" ]; then
-    echo "missing prerequisite: $f" >&2
-    exit 1
-  fi
-done
-
-work=$(mktemp -d "${TMPDIR:-/tmp}/idris-rt-shard.XXXXXX")
+runtime=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}
+target=$(stamp_field "$llvm_prefix" triple)
+cxx="$toolchain/runtimes"
+work=$(mktemp -d "${TMPDIR:-/tmp}/idris-shard.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-case "$(uname -s)" in
-  Darwin)
-    sdk=$(xcrun --show-sdk-path)
-    sys_flags="-isysroot $sdk"
-    san_cxx="/usr/bin/clang++"
-    pthread_flag=""
-    ;;
-  *)
-    sys_flags=""
-    san_cxx="$cxx"
-    pthread_flag="-lpthread"
-    ;;
+timeout 60 "$idris2" --source-dir "$here" --build-dir "$work/ttc" \
+  --total --check "$here/PartitionProof.idr" > "$work/proof.log" ||
+  { cat "$work/proof.log" >&2; exit 1; }
+echo 'shard-partition-proof: ok'
+printf '#include "rust/shard/Pull.h"\n_Static_assert(sizeof(IdrisRtShardMsg) == 32, "message ABI");\n' |
+  timeout 20 "$llvm_bin/clang" --target="$target" -std=c11 -Wall -Wextra -Wpedantic \
+    -Werror -I"$root/runtime" -x c -fsyntax-only -
+echo 'shard-c11-header: ok'
+
+rustc=$(project_rustc)
+timeout 40 "$rustc" --edition 2024 -Dwarnings -O -Cpanic=abort --crate-name reactor --crate-type rlib \
+  "$root/runtime/rust/reactor/lib.rs" -o "$work/libreactor.rlib"
+timeout 40 "$rustc" --edition 2024 -Dwarnings -O -Cpanic=abort --crate-type lib --emit=obj \
+  --extern "reactor=$work/libreactor.rlib" "$here/turn.rs" -o "$work/turn.o"
+
+rustlib=$("$rustc" --print target-libdir)
+case "$target" in
+  *-apple-macosx*) set -- -Wl,-dead_strip ;;
+  *-linux-gnu) set -- -Wl,--gc-sections -lpthread --unwindlib=none ;;
 esac
-
-# 0. Machine-checked Idris 2 `%default total` partition proof
-perl -e 'alarm 60; exec @ARGV' "$idris2" \
-  --source-dir "$here" --build-dir "$work/idris-build" \
-  --check "$here/PartitionProof.idr" > "$work/proof.log"
-echo "shard-partition-proof: exit $?"
-
-# 0b. Strict ISO C11 header compatibility check for `runtime/Shard/Shard.h`
-cat > "$work/c11_abi.c" <<'EOF'
-#include "Shard/Shard.h"
-int main(void) { return (int)sizeof(IdrisRtShardMsg) - 32; }
-EOF
-# shellcheck disable=SC2086
-"$cc" -std=c11 -Wall -Wextra -Werror -Wpedantic $sys_flags \
-  -I"$root/runtime" -fsyntax-only "$work/c11_abi.c"
-echo "shard-c11-header: exit $?"
-
-# 1. Pinned clang++ against full `libidris_rt_shard.a` + `libidris_rt_threads.a` + `libgmp.a`
-# shellcheck disable=SC2086
-"$cxx" -std=c++23 -O2 -UNDEBUG -Wall -Wextra -Werror -fuse-ld=lld $sys_flags \
-  -I"$root/runtime" -I"$root/runtime/Tables" -I"$gmp_inc" \
-  -o "$work/shard_pinned" "$here/shard.cc" \
-  "$rt_shard" "$rt_threads" "$gmp_lib" $pthread_flag
-perl -e 'alarm 60; exec @ARGV' "$work/shard_pinned"
-echo "shard-pinned: exit $?"
-
-# 2. ASan + UBSan + TSan directly over `runtime/Shard/Shard.cc` + `libgmp.a`
-if [ -x "$san_cxx" ]; then
-  # shellcheck disable=SC2086
-  "$san_cxx" -std=c++23 -O1 -g -UNDEBUG -Wall -Wextra -Werror \
-    -DIDRIS_SHARD_SANITIZER_MODE -fsanitize=address,undefined -fno-omit-frame-pointer \
-    $sys_flags -I"$root/runtime" -I"$gmp_inc" \
-    -o "$work/shard_asan" "$here/shard.cc" "$root/runtime/Shard/Shard.cc" \
-    "$gmp_lib" $pthread_flag
-  ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-    perl -e 'alarm 60; exec @ARGV' "$work/shard_asan"
-  echo "shard-asan-ubsan: exit $?"
-
-  # shellcheck disable=SC2086
-  "$san_cxx" -std=c++23 -O1 -g -UNDEBUG -Wall -Wextra -Werror \
-    -DIDRIS_SHARD_SANITIZER_MODE -fsanitize=thread -fno-omit-frame-pointer \
-    $sys_flags -I"$root/runtime" -I"$gmp_inc" \
-    -o "$work/shard_tsan" "$here/shard.cc" "$root/runtime/Shard/Shard.cc" \
-    "$gmp_lib" $pthread_flag
-  TSAN_OPTIONS=halt_on_error=1 \
-    perl -e 'alarm 60; exec @ARGV' "$work/shard_tsan"
-  echo "shard-tsan: exit $?"
-fi
+for lib in idris_rt idris_rt_checked; do
+  timeout 60 "$llvm_bin/clang++" --target="$target" -std=c++23 -O2 -UNDEBUG \
+    -Wall -Wextra -Werror -fuse-ld=lld -nostdinc++ -nostdlib++ \
+    -isystem "$cxx/include/c++/v1" -I"$root/runtime" -I"$root/runtime/Tables" \
+    -I"$sysroot/usr/include" "$here/shard.cc" "$work/turn.o" \
+    "$work/libreactor.rlib" "$rustlib"/libcore-*.rlib "$runtime/lib$lib.a" \
+    "$sysroot/usr/lib/libgmp.a" "$cxx/lib/libc++.a" "$cxx/lib/libc++abi.a" "$@" -o "$work/shard"
+  timeout 60 "$work/shard"
+done

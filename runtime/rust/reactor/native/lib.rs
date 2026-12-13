@@ -10,16 +10,29 @@
 #[path = "../abi.rs"]
 pub mod abi;
 mod platform;
+mod progress;
 mod queue;
 mod readiness;
 
 use abi::{Action, Direction, Methods};
 use core::{ptr, sync::atomic::{AtomicU64, Ordering}};
 use platform::{Driver, Gate, fatal};
+use progress::Progress;
 use queue::{Links, Ring, Timers, LIVE, READY, ROUTE};
 
 type IoResult<T> = Result<T, i32>;
-type Endpoint = Gate<Owner>;
+#[repr(C)]
+struct Endpoint {
+    progress: Progress,
+    owner: Gate<Owner>,
+}
+
+impl Endpoint {
+    fn with<T>(&self, f: impl FnOnce(&mut Owner) -> T) -> T {
+        self.owner.with(f)
+    }
+}
+
 type Routes = Ring<ROUTE>;
 
 unsafe extern "C" {
@@ -30,10 +43,16 @@ unsafe extern "C" {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    Cancel,
+    Driver(i32),
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Running,
-    Cancelling,
-    Cancelled,
+    Draining(Stop),
+    Stopped(Stop),
     Ready,
 }
 
@@ -60,6 +79,9 @@ enum Drive {
 struct Owner {
     driver: Driver,
     live: Ring<LIVE>,
+    // Results can remain live until their caller joins. Only unretired
+    // futures need scheduler turns or a readiness wait.
+    pending: usize,
     ready: Ring<READY>,
     timers: Timers,
     drive: Drive,
@@ -96,7 +118,7 @@ impl Owner {
     }
 
     fn notify(&mut self, slot: *mut Slot) {
-        if matches!(unsafe { (*slot).phase }, Phase::Running | Phase::Cancelling) {
+        if matches!(unsafe { (*slot).phase }, Phase::Running | Phase::Draining(_)) {
             self.ready.push(slot);
             if self.sleeping {
                 self.sleeping = false;
@@ -124,7 +146,7 @@ fn notify(key: u64, cancel: Option<*const u8>) -> IoResult<()> {
                     return Err(libc::EINVAL);
                 }
                 if (*slot).phase == Phase::Running {
-                    (*slot).phase = Phase::Cancelling;
+                    (*slot).phase = Phase::Draining(Stop::Cancel);
                 }
             }
             owner.notify(slot);
@@ -147,14 +169,18 @@ fn start_owner() -> IoResult<*mut Endpoint> {
     let driver = Driver::open()?;
     unsafe {
         let endpoint = idris_rt_allocate(size_of::<Endpoint>()).cast::<Endpoint>();
-        endpoint.write(Gate::new(Owner {
-            driver,
-            live: Ring::EMPTY,
-            ready: Ring::EMPTY,
-            timers: Timers::EMPTY,
-            drive: Drive::Idle,
-            sleeping: false,
-        }));
+        endpoint.write(Endpoint {
+            progress: Progress { turn, signal },
+            owner: Gate::new(Owner {
+                driver,
+                live: Ring::EMPTY,
+                pending: 0,
+                ready: Ring::EMPTY,
+                timers: Timers::EMPTY,
+                drive: Drive::Idle,
+                sleeping: false,
+            }),
+        });
         idris_rt_reactor_install(endpoint.cast(), shutdown);
         Ok(endpoint)
     }
@@ -201,6 +227,7 @@ unsafe extern "C" fn idris_rt_reactor_start(
         });
         (*endpoint).with(|owner| {
             owner.live.push(slot);
+            owner.pending += 1;
             owner.ready.push(slot);
         });
         route(id).with(|routes| routes.push(slot));
@@ -211,7 +238,7 @@ unsafe extern "C" fn idris_rt_reactor_start(
 
 // Poll each child admitted to this turn at most once. Reentrant wakes
 // append at the tail. Never hold either lock during poll or drop.
-#[inline(always)]
+#[inline(never)]
 unsafe fn pass(endpoint: &Endpoint, count: usize) {
     for _ in 0..count {
         let (slot, poll) = endpoint.with(|owner| unsafe {
@@ -227,23 +254,71 @@ unsafe fn pass(endpoint: &Endpoint, count: usize) {
             let ready = poll && ((*slot).methods.poll)((*slot).data, (*slot).key);
             let cancel = endpoint.with(|owner| {
                 owner.drive = Drive::Busy;
-                if (*slot).phase == Phase::Cancelling {
-                    owner.unschedule(slot);
-                    (*slot).phase = Phase::Cancelled;
-                    true
-                } else {
-                    if ready {
-                        owner.unschedule(slot);
-                        (*slot).phase = Phase::Ready;
-                    }
-                    false
-                }
+                let draining = match (*slot).phase {
+                    Phase::Draining(reason) => Phase::Stopped(reason),
+                    _ if ready => Phase::Ready,
+                    _ => return false,
+                };
+                owner.unschedule(slot);
+                owner.pending -= 1;
+                (*slot).phase = draining;
+                draining != Phase::Ready
             });
             if cancel {
                 ((*slot).methods.destroy)((*slot).data, ready, ptr::null_mut());
             }
         }
     }
+}
+
+// A scheduler notification may come before the owner reaches wait.
+// Both drivers retain a signal until a wait consumes it.
+unsafe extern "C" fn signal(raw: *const Progress) {
+    let endpoint = unsafe { &*raw.cast::<Endpoint>() };
+    if endpoint.with(|owner| owner.driver).signal().is_err() {
+        fatal()
+    }
+}
+
+// Interleave a single ready poll with each CPU claim. When the owner
+// runs out of CPU work, listen for either I/O or a scheduler notification.
+// A turn never consumes an operation's result or its unique join right.
+unsafe extern "C" fn turn(raw: *const Progress, park: bool) -> bool {
+    let endpoint = unsafe { &*raw.cast::<Endpoint>() };
+    let next = endpoint.with(|owner| {
+        if owner.pending == 0 || owner.drive != Drive::Idle {
+            return None;
+        }
+        owner.drive = Drive::Busy;
+        owner.sleeping = park && owner.ready.len == 0;
+        Some((owner.driver, owner.timers.first().map(|pair| pair.0), owner.sleeping))
+    });
+    let Some((driver, deadline, sleep)) = next else { return false };
+    let event = readiness::wait(endpoint, driver, deadline, sleep);
+    let count = endpoint.with(|owner| {
+        // A broken driver can no longer deliver readiness. Drain every
+        // pending owner now, preserving earlier cancellations and results.
+        if let Err(error) = event {
+            let mut slot = owner.live.head;
+            for _ in 0..owner.live.len {
+                unsafe {
+                    if (*slot).phase == Phase::Running {
+                        (*slot).phase = Phase::Draining(Stop::Driver(error));
+                        owner.ready.push(slot);
+                    }
+                    slot = (*slot).links[LIVE].next;
+                }
+            }
+            owner.ready.len
+        } else {
+            usize::from(owner.ready.len != 0)
+        }
+    });
+    unsafe { pass(endpoint, count) };
+    endpoint.with(|owner| {
+        owner.drive = Drive::Idle;
+        owner.pending != 0
+    })
 }
 
 #[inline(always)]
@@ -278,8 +353,13 @@ unsafe fn drive(endpoint: &Endpoint, target: *mut Slot, block: bool) -> IoResult
 unsafe fn retire(endpoint: &Endpoint, slot: *mut Slot, phase: Phase, output: *mut u8) {
     unsafe {
         route((*slot).key).with(|routes| routes.remove(slot));
-        endpoint.with(|owner| owner.unschedule(slot));
-        if phase != Phase::Cancelled {
+        endpoint.with(|owner| {
+            owner.unschedule(slot);
+            if matches!(phase, Phase::Running | Phase::Draining(_)) {
+                owner.pending -= 1;
+            }
+        });
+        if !matches!(phase, Phase::Stopped(_)) {
             ((*slot).methods.destroy)((*slot).data, phase == Phase::Ready, output);
         }
         endpoint.with(|owner| owner.live.remove(slot));
@@ -310,7 +390,7 @@ unsafe extern "C" fn idris_rt_reactor_step(
             owner.idle()?;
             owner.drive = Drive::Busy;
             if action == Action::Cancel && (*slot).phase == Phase::Running {
-                (*slot).phase = Phase::Cancelling;
+                (*slot).phase = Phase::Draining(Stop::Cancel);
             }
             Ok(slot)
         })
@@ -324,10 +404,11 @@ unsafe extern "C" fn idris_rt_reactor_step(
     let status = match result {
         Ok(Phase::Running) => 0,
         result => {
-            let phase = result.unwrap_or(Phase::Cancelling);
+            let phase = result.unwrap_or(Phase::Draining(Stop::Cancel));
             unsafe { retire(endpoint, slot, phase, output) };
             match result {
                 Ok(Phase::Ready) => 1,
+                Ok(Phase::Stopped(Stop::Driver(error))) => -error,
                 Err(error) => -error,
                 _ if action == Action::Cancel => 0,
                 _ => -libc::ECANCELED,
@@ -353,7 +434,7 @@ unsafe extern "C" fn shutdown() {
         owner.driver.close();
     });
     unsafe {
-        endpoint.destroy();
+        endpoint.owner.destroy();
         idris_rt_release(here.cast());
     }
 }

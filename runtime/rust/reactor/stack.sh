@@ -57,7 +57,7 @@ FILENAME == ARGV[2] {
 }
 /^Call graph node for function:/ { split($6, parts, "\047"); fn=parts[2] }
 /calls external node/ && !/CS<None>/ {
-	if (fn != "idris_rt_reactor_step" && fn !~ /retire$/) fail("unbound call in")
+	if (fn !~ /_23idris_rt_reactor_native(4pass|6retire)$/) fail("unbound call in")
 	callbacks++
 }
 /^SCC #[0-9]+:/ {

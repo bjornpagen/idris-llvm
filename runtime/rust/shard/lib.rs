@@ -293,7 +293,7 @@ struct Slot {
     cursor: Line<AtomicU64>,
     queues: UnsafeCell<pull::Queues>,
     claims: UnsafeCell<pull::Claims>,
-    parked: UnsafeCell<bool>,
+    parked: UnsafeCell<pull::Parked>,
     runnable: Signal,
     inbox: Inbox,
 }

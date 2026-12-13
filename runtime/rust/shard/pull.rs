@@ -7,6 +7,24 @@
 //! No borrowed user payload or continuation enters the scheduler.
 
 use super::{AtomicU64, Guard, Life, Mapping, Relaxed, Runtime, Shard};
+use core::ptr::NonNull;
+
+#[path = "../reactor/native/progress.rs"]
+mod progress;
+use progress::Progress;
+
+unsafe extern "C" {
+    fn idris_rt_reactor_local() -> *mut Progress;
+}
+
+// Only parked workers lend their endpoint to the pool. The owner removes
+// that loan under the same gate before returning to any user code.
+#[repr(u8)]
+pub(super) enum Parked {
+    Awake = 0,
+    Cpu,
+    Reactor(NonNull<Progress>),
+}
 
 pub(super) const LOCAL: u32 = 1;
 const CANCEL: u32 = 2;
@@ -152,12 +170,12 @@ pub(super) struct Scope {
 impl Runtime {
     fn notify_worker(&self, id: u32) -> bool {
         let slot = self.slot(id);
-        if unsafe { slot.parked.get().replace(false) } {
-            slot.runnable.one();
-            true
-        } else {
-            false
+        match unsafe { slot.parked.get().replace(Parked::Awake) } {
+            Parked::Awake => return false,
+            Parked::Cpu => slot.runnable.one(),
+            Parked::Reactor(endpoint) => unsafe { (endpoint.as_ref().signal)(endpoint.as_ptr()) },
         }
+        true
     }
 
     pub(super) fn notify_workers(&self) {
@@ -418,6 +436,8 @@ pub unsafe extern "C" fn idris_rt_shard_pull(h: *mut Shard, out: *mut Descriptor
     let slot = rt.slot(id);
     let claims = unsafe { &mut *slot.claims.get() };
     if out.is_null() || claims.active != 0 { return false; }
+    let mut reactor = NonNull::new(unsafe { idris_rt_reactor_local() })
+        .filter(|endpoint| unsafe { (endpoint.as_ref().turn)(endpoint.as_ptr(), false) });
     if claims.epoch != 0 && let Some(job) = claims.next(rt, id) {
         unsafe { out.write(job) };
         return true;
@@ -430,7 +450,7 @@ pub unsafe extern "C" fn idris_rt_shard_pull(h: *mut Shard, out: *mut Descriptor
     if claims.charged != 0 {
         let s = &mut state.scope;
         s.remaining -= claims.charged;
-        if s.remaining == 0 && id != 0 { rt.done.one(); }
+        if s.remaining == 0 && id != 0 { rt.notify_worker(0); }
     }
     while state.life == Life::Running {
         let s = &mut state.scope;
@@ -443,12 +463,7 @@ pub unsafe extern "C" fn idris_rt_shard_pull(h: *mut Shard, out: *mut Descriptor
                 }
             }
             *claims = Claims::default();
-            if id == 0 {
-                while wait && state.scope.remaining != 0 {
-                    state.wait(&rt.done);
-                }
-                return false;
-            }
+            if id == 0 && s.remaining == 0 { return false; }
         } else if s.remaining != 0 {
             let mut found = s.take(rt, id, id);
             if found.is_none() && s.mobile != 0 {
@@ -465,11 +480,20 @@ pub unsafe extern "C" fn idris_rt_shard_pull(h: *mut Shard, out: *mut Descriptor
             return false;
         }
         if !wait { return false; }
-        // The producer commits the queue transition under this same gate.
-        // pthread_cond_wait releases the gate and sleeps atomically.
-        unsafe { *slot.parked.get() = true };
-        state.wait(&slot.runnable);
-        unsafe { *slot.parked.get() = false };
+        // Publish a wake destination before releasing the queue gate.
+        // A driver retains a signal across the unlock-to-wait interval.
+        if let Some(endpoint) = reactor {
+            unsafe { *slot.parked.get() = Parked::Reactor(endpoint) };
+            drop(state);
+            if !unsafe { (endpoint.as_ref().turn)(endpoint.as_ptr(), true) } {
+                reactor = None;
+            }
+            state = rt.pool.0.lock();
+        } else {
+            unsafe { *slot.parked.get() = Parked::Cpu };
+            state.wait(&slot.runnable);
+        }
+        unsafe { *slot.parked.get() = Parked::Awake };
     }
     false
 }

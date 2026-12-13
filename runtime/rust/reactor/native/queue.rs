@@ -14,7 +14,7 @@ pub(super) const ROUTE: usize = 2;
 #[derive(Clone, Copy)]
 pub(super) struct Links {
     prev: *mut Slot,
-    next: *mut Slot,
+    pub(super) next: *mut Slot,
 }
 
 impl Links {
