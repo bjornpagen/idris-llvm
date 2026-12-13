@@ -18,6 +18,7 @@ import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.Counted
+import UOp.Pass.DirectResult
 import public UOp.Pass.Layout
 import public UOp.Pass.Defunc
 import public UOp.Pass.Inline
@@ -76,6 +77,7 @@ data PipelineError
   = ErrVerifyStage String VerifyError
   | ErrDefunc (List (Nat, String))
   | ErrScalarWrapper String
+  | ErrDirectResult String
   | ErrPerceusStage String OwnershipError
   | ErrRefusal UniquenessRefusal
 
@@ -84,6 +86,7 @@ Show PipelineError where
   show (ErrVerifyStage stg e)  = "verify failed at " ++ stg ++ ": " ++ show e
   show (ErrDefunc errs)        = "defunctionalization failed: " ++ show errs
   show (ErrScalarWrapper e)    = "scalar wrapper lowering failed: " ++ e
+  show (ErrDirectResult e)     = "cannot transfer constructed result: " ++ e
   show (ErrPerceusStage stg e) = "Perceus ownership failed at " ++ stg ++ ": " ++ show e
   show (ErrRefusal r)          = show r
 
@@ -181,25 +184,38 @@ record MemoryPlan where
   constructor MkMemoryPlan
   program : VerifiedModule PhPostMemory
   layouts : LayoutTable
+  returns : DirectReturns
 
 lowerMemory : HwTarget -> VerifiedModule PhPostArrays ->
               Either PipelineError (MemoryPlan, Nat, MemoryStats)
 lowerMemory target arrays = do
   let layouts = computeLayouts arrays.mod target
-  let (promoted, n) = runStaticPromotion (UOp.Pass.Rewrite.moduleTypeEnv arrays.mod) arrays.mod
-  let (owned, stats) = runMemoryPassWithStats promoted layouts
-  _ <- mapLeft ErrRefusal (checkUniquenessPromises owned)
+  let tenv = UOp.Pass.Rewrite.moduleTypeEnv arrays.mod
+  let (promoted, n) = runStaticPromotion tenv arrays.mod
+  -- Removing a result cell can remove the reset which witnesses a
+  -- uniqueness promise. Discharge every original promise before routing.
+  let (initial, counts) = runMemoryPassWithStats promoted layouts
+  _ <- mapLeft ErrRefusal (checkUniquenessPromises initial)
+  routed <- mapLeft ErrDirectResult (directResults target tenv promoted)
+  (owned, stats, returns) <- case routed of
+    Nothing => Right (initial, counts, noDirectReturns)
+    Just (m, promises) => do
+      direct <- checkStage "direct-results(PostArrays)" PhPostArrays m
+      let (final, revised) = runMemoryPassWithStats direct.mod layouts
+      _ <- mapLeft ErrRefusal (checkUniquenessPromises final)
+      Right (final, revised, promises)
   checked <- checkStage "memory(PostMemory)" PhPostMemory owned
   _ <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts checked.mod)
   let (expanded, _) = runDropSpecAndExpandReuseWithStats layouts checked.mod
   verified <- checkStage "dropspec+expandreuse(PostMemory)" PhPostMemory expanded
-  Right (MkMemoryPlan verified layouts, n, stats)
+  Right (MkMemoryPlan verified layouts returns, n, stats)
 
 lowerFrames : HwTarget -> MemoryPlan -> Either PipelineError (VerifiedModule PhPostFrames, TailStats, FrameStats)
 lowerFrames target plan = do
   let (loops, ts) = runTailPassWithStats plan.program.mod plan.layouts
   let (frames, fs) = runFrameCyclePlanningWithStats (lowerCountedLoops target loops) plan.layouts
   verified <- checkStage "tail+frames(PostFrames)" PhPostFrames frames
+  _ <- mapLeft ErrDirectResult (checkDirectReturns plan.returns verified.mod)
   Right (verified, ts, fs)
 
 ||| The last portable program, before introducing native stack addresses.

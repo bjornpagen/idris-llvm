@@ -842,31 +842,31 @@ sccHasIntraNonTail : CallGraphInfo -> List Nat -> Bool
 sccHasIntraNonTail info scc =
   any (\u => any (\v => elem v scc) (lookupNatAdj u info.nonTailAdj)) scc
 
-||| Names of functions belonging to a multi-function mutually recursive SCC
-||| containing at least one intra-SCC non-tail call (handled by `UOp.Pass.FrameCycles`).
+||| A non-tail edge within a recursive component requires a frame dispatcher.
+||| Self recursion is handled separately when planning TRMC.
 public export
-computeMultiFnSccNames : UIRModule -> List String
-computeMultiFnSccNames mod = runST (\s => do
+nonTailSccNames : (List Nat -> Bool) -> UIRModule -> List String
+nonTailSccNames includeScc mod = runST (\s => do
   cg <- computeCallGraphST {s} mod
   scratchBS <- newSTBitSet (max 1 cg.nFns)
-  multiBS   <- newSTBitSet (max 1 cg.nFns)
+  framed    <- newSTBitSet (max 1 cg.nFns)
   forEachST cg.sccs (\scc =>
-    whenST (length scc > 1) $ do
+    whenST (includeScc scc) $ do
       hasNt <- sccHasIntraNonTailST cg scratchBS scc
-      whenST hasNt (forEachST scc (setBitST multiBS)))
+      whenST hasNt (forEachST scc (setBitST framed)))
   outRef <- newSTRef (the (List String) [])
   idxRef <- newSTRef (the Nat 0)
   forEachST mod.fns (\fg => do
     i <- readSTRef idxRef
     writeSTRef idxRef (S i)
-    inM <- testBitST multiBS i
+    inM <- testBitST framed i
     whenST inM (modifySTRef outRef (fg.fnName ::)))
   rev <- readSTRef outRef
   pure (reverse rev))
 
 public export
 computeMultiFnSccSet : UIRModule -> StrMap ()
-computeMultiFnSccSet mod = foldl (\m, nm => smInsert nm () m) smEmpty (computeMultiFnSccNames mod)
+computeMultiFnSccSet mod = foldl (\m, nm => smInsert nm () m) smEmpty (nonTailSccNames (\scc => length scc > 1) mod)
 
 -- Pure self-recursive `OpTailCall` -> `OpLoop` + `OpJump` promotion
 
