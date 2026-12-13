@@ -1,0 +1,92 @@
+diff --git a/src/Idris/ModTree.idr b/src/Idris/ModTree.idr
+index 3721b0f..46f179b 100644
+--- a/src/Idris/ModTree.idr
++++ b/src/Idris/ModTree.idr
+@@ -199,19 +199,9 @@ needsBuilding sourceFile ttcFile depFiles
+        False <- missingIncremental ttcFile
+          | True => pure True
+ 
+-       -- in case we're loading the main file, make sure the TTC is
+-       -- using the appropriate default totality requirement
+-       Just f <- mainfile <$> get ROpts
+-         | Nothing => pure False
+-       log "totality.requirement" 10 $ concat {t = List}
+-         [ "Checking totality requirement of "
+-         , sourceFile
+-         , " (main file is "
+-         , f
+-         , ")"
+-         ]
+-       let True = sourceFile == f
+-         | False => pure False
++       -- every module this session builds from source is checked under
++       -- its default totality requirement, so a TTC checked under a weaker
++       -- one is built again, whichever module it is
+        True <- checkTotalReq sourceFile ttcFile !(totalReq <$> getSession)
+          | False => pure False
+        -- if it needs rebuilding then remove the buggy .ttc file to avoid going
+diff --git a/src/Idris/Package.idr b/src/Idris/Package.idr
+index 4daa076..2c1a69e 100644
+--- a/src/Idris/Package.idr
++++ b/src/Idris/Package.idr
+@@ -1037,6 +1037,7 @@ partitionOpts opts = foldr pOptUpdate (MkPFR [] [] False) opts
+     optType (OutputDir f)          = POpt
+     optType WarningsAsErrors       = POpt
+     optType HashesInsteadOfModTime = POpt
++    optType Total                  = POpt
+     optType Profile                = POpt
+     optType (ConsoleWidth n)       = PIgnore
+     optType (Color b)              = PIgnore
+@@ -1067,6 +1068,7 @@ errorMsg = unlines
+   , "    --directive <directive>"
+   , "    --build-dir <dir>"
+   , "    --output-dir <dir>"
++  , "    --total"
+   ]
+ 
+ parameters
+@@ -1081,7 +1083,7 @@ parameters
+       = do (MkPFR cmds@(_::_) opts' err) <- pure $ partitionOpts opts
+                | (MkPFR Nil opts' _) => pure Continue
+            if err
+-             then coreLift $ putStrLn errorMsg
++             then coreLift $ die errorMsg
+              else traverse_ (processPackage opts') cmds
+            pure Abort
+ 
+diff --git a/tests/idris2/pkg/pkg003/expected b/tests/idris2/pkg/pkg003/expected
+index 2aba71e..53faa1a 100644
+--- a/tests/idris2/pkg/pkg003/expected
++++ b/tests/idris2/pkg/pkg003/expected
+@@ -15,6 +15,7 @@ Overridable options are:
+     --directive <directive>
+     --build-dir <dir>
+     --output-dir <dir>
++    --total
+ 
+ Packages must have an '.ipkg' extension: "malformed-package-name".
+ Error: File error in non-existent-package.ipkg : File Not Found
+diff --git a/tests/idris2/total/total012/expected b/tests/idris2/total/total012/expected
+index cd92900..b6dddf7 100644
+--- a/tests/idris2/total/total012/expected
++++ b/tests/idris2/total/total012/expected
+@@ -1,5 +1,4 @@
+ 1/1: Building Issue1828 (Issue1828.idr)
+-LOG totality.requirement:10: Checking totality requirement of Issue1828.idr (main file is Issue1828.idr)
+ LOG totality.requirement:20: Reading totalReq from build/ttc/1/Issue1828.ttc
+ LOG totality.requirement:20: Got covering and expected total: we should rebuild
+ 1/1: Building Issue1828 (Issue1828.idr)
+@@ -21,13 +20,10 @@ Issue1828:6:3--6:14
+        ^^^^^^^^^^^
+ 
+ 1/1: Building Issue1828 (Issue1828.idr)
+-LOG totality.requirement:10: Checking totality requirement of Issue1828.idr (main file is Issue1828.idr)
+ LOG totality.requirement:20: Reading totalReq from build/ttc/1/Issue1828.ttc
+ LOG totality.requirement:20: Got covering and expected covering: we shouldn't rebuild
+ 1/1: Building TotallyTotal (TotallyTotal.idr)
+-LOG totality.requirement:10: Checking totality requirement of TotallyTotal.idr (main file is TotallyTotal.idr)
+ LOG totality.requirement:20: Reading totalReq from build/ttc/1/TotallyTotal.ttc
+ LOG totality.requirement:20: Got total and expected covering: we shouldn't rebuild
+-LOG totality.requirement:10: Checking totality requirement of TotallyTotal.idr (main file is TotallyTotal.idr)
+ LOG totality.requirement:20: Reading totalReq from build/ttc/1/TotallyTotal.ttc
+ LOG totality.requirement:20: Got total and expected total: we shouldn't rebuild
