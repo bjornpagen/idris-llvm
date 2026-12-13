@@ -84,7 +84,7 @@ ptrFactsFor lays ty = case ty of
       SLSingle => case si.ctors of
         (c :: _) => MkPtrFacts True (max (alignBytes (ctorAlign c)) 8) (ctorTotalBytes c)
         []       => MkPtrFacts False 0 0
-      SLTagged _ => case map ctorTotalBytes si.ctors of
+      SLTagged => case map ctorTotalBytes si.ctors of
         []        => MkPtrFacts True 8 8
         (b :: bs) => MkPtrFacts True 8 (max (foldl min b bs) 8)
       _ => MkPtrFacts False 0 0
@@ -338,6 +338,32 @@ emitSwitch ctx scrut defBB arms = do
                [] => pfx ++ " []"
                xs => pfx ++ " [\n" ++ fastUnlines xs ++ "  ]"
   emitTermWithSuccs ctx body scs
+
+-- Matching, reset and release agree on the immutable constructor word.
+-- A constructor can change only when the allocation starts a new lifetime.
+ctorTagOffset : Nat
+ctorTagOffset = 4
+
+public export
+storeCtorTag : EmitCtx s -> LlvmVal -> CtorLayout -> ST s ()
+storeCtorTag ctx cell cl = storeInv ctx (ci32 cl.ctorId) cell ctorTagOffset 4
+
+public export
+loadCtorTag : EmitCtx s -> LlvmVal -> SumLayoutInfo -> ST s LlvmVal
+loadCtorTag ctx cell si =
+  loadWithRange ctx lI32 cell ctorTagOffset 4 True 32 0 (cast (length si.ctors))
+
+public export
+emitSumCtorFieldSwitch : EmitCtx s -> LlvmVal -> SumLayoutInfo -> String -> BlockId ->
+                         (CtorLayout -> ST s ()) -> ST s ()
+emitSumCtorFieldSwitch ctx cell si armPfx defBB onCtor = case filter (not . ctorIsAtom) si.ctors of
+  [] => emitBr ctx defBB
+  [cl] => onCtor cl
+  pCtors => do
+    tag <- loadCtorTag ctx cell si
+    armList <- Types.mapListST (\cl => do bb <- mkBB ctx (armPfx ++ show cl.ctorId); pure (cl, bb)) pCtors
+    emitSwitch ctx tag defBB (map (\(cl, bb) => (ci32 cl.ctorId, bb)) armList)
+    forEachST armList (\(cl, bb) => do setInsertPoint ctx bb; onCtor cl)
 
 public export
 emitRet : EmitCtx s -> LlvmVal -> ST s ()
@@ -725,7 +751,7 @@ emitAtomConstant mod sumId ctorId = do
           Just gv => pure (mkConst lPtr (llvmGlobalRef gv))
           Nothing => do
             let gv = "__idris_atom_s" ++ show sumId ++ "_c" ++ show ctorId
-            addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant { i32, i32 } { i32 0, i32 " ++ show ctorId ++ " }, align 8")
+            addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant " ++ staticHeaderConst ctorId ++ ", align 8")
             insertNatMap inner ctorId gv
             pure (mkConst lPtr (llvmGlobalRef gv))
 

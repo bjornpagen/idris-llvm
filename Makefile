@@ -17,6 +17,7 @@ HOST := build/idris2-host/$(API)
 LOCAL := build/idris2/$(API)
 FRONT := compiler/front/build/exec/idris-llvm-front
 EMIT := compiler/uop/build/exec/idris-llvm
+RUNTIME_ENV = IDRIS_LLVM_ROOT="$(CURDIR)" IDRIS_LLVM_RUNTIME_DIR="$(CURDIR)/build/$(PRESET)/runtime"
 IDRIS_HOST_ENV = \
 	CHEZ="$(CURDIR)/.toolchain/chez/bin/scheme" \
 	PATH="$(CURDIR)/.toolchain/chez/bin:$$PATH" \
@@ -36,13 +37,13 @@ help:
 	@echo "  make runtime     build native and Wasm64 runtime archives (PRESET=$(PRESET))"
 	@echo "  make metal-run   build the optional idris-ml-run Metal plan runner (macOS)"
 	@echo "  make emit        build pure-Idris LLVM 24 backend driver (idris-llvm)"
-	@echo "  make build       build the compiler, libraries and runtime (PRESET=$(PRESET))"
-	@echo "  make uop-check   type-check, prove, and run the 45-op Idris UOp kernel oracle"
+	@echo "  make build       build the hosted seed, libraries and runtime (PRESET=$(PRESET))"
+	@echo "  make uop-check   type-check, prove, and run the Idris UOp kernel oracle"
 	@echo "  make front       build the frontend and its local libraries"
 	@echo "  make self-deps   install the compiler packages for native self-hosting"
 	@echo "  make test        run UOp proofs and the Idris --checked contract suite"
 	@echo "  make wasm-test   exercise compiled Wasm64 libraries in Node"
-	@echo "  make self        run native self-hosting (stage 1 -> stage 2 == stage 3)"
+	@echo "  make self        publish both native compilers after stage 2 == stage 3"
 	@echo "  make clean       remove build artifacts"
 
 doctor:
@@ -151,11 +152,11 @@ verify-prefix:
 	  test -s "$$pkg" || { echo "error: missing $$pkg, run make front" >&2; exit 1; }; \
 	done
 
-uop-check:
+uop-check: $(HOST)/$(ARRAY)
 	@$(IDRIS_HOST_ENV) sh -c 'cd compiler/uop && ../../.toolchain/idris2/bin/idris2 --build idris-llvm-uop.ipkg && ./build/exec/uop-check'
 
 test: uop-check build front
-	@python3 tools/run_tests.py \
+	@$(RUNTIME_ENV) python3 tools/run_tests.py \
 	  --suite tests \
 	  --compiler compiler/uop/build/exec/idris-llvm \
 	  --frontend compiler/front/build/exec/idris-llvm-front \
@@ -163,12 +164,12 @@ test: uop-check build front
 	  --checked
 
 wasm-test: runtime front emit
-	@$(IDRIS_HOST_ENV) timeout 240 node tests/wasm-library/check.mjs
+	@$(RUNTIME_ENV) $(IDRIS_HOST_ENV) sh -ec '. tools/host.sh; "$${timeout_cmd:?$$timeout_missing}" 240 node tests/wasm-library/check.mjs'
 
 self-deps: $(addprefix $(LOCAL)/,$(SELF_LIBS))
 
 self: build self-deps
-	@sh tools/self.sh 3
+	@$(RUNTIME_ENV) sh tools/self.sh
 
 clean:
 	@rm -rf build compiler/uop/build compiler/uop/build-emit compiler/front/build compiler/checker/build \

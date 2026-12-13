@@ -891,42 +891,13 @@ emitProgramBuiltIR tp rawName maxStackBytes maxFrameBytes =
 
 -- 5. Pure Toolchain Command Builders (opt, llc, clang, lld, llvm-readobj)
 
+-- All native, checked and Wasm64 artifacts come from one runtime build.
 public export
 record ToolchainPaths where
   constructor MkToolchainPaths
-  optBin                : String
-  llcBin                : String
-  wasmLdBin             : String
-  wasmRuntimeArchive    : String
-  clangBin              : String
-  llvmReadobjBin        : String
-  llvmObjdumpBin        : String
-  jobsBin               : String
-  runtimeArchive        : String
-  runtimeCheckedArchive : String
-  runtimeBitcode        : String
-  reactorStack          : String
-  gmpArchive            : Maybe String
-
-public export
-defaultToolchainPaths : String -> ToolchainPaths
-defaultToolchainPaths root =
-  let bin = root ++ "/.toolchain/llvm/bin"
-      rt  = root ++ "/build/dev/runtime"
-  in MkToolchainPaths
-       (bin ++ "/opt")
-       (bin ++ "/llc")
-       (bin ++ "/wasm-ld")
-       (rt ++ "/wasm64-unknown-unknown/libidris_rt.a")
-       (bin ++ "/clang")
-       (bin ++ "/llvm-readobj")
-       (bin ++ "/llvm-objdump")
-       (rt ++ "/idris-llvm-jobs")
-       (rt  ++ "/libidris_rt.a")
-       (rt  ++ "/libidris_rt_checked.a")
-       (rt ++ "/idris_rt.thin.o")
-       (rt ++ "/reactor-stack")
-       (Just (root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"))
+  llvmDir    : String
+  runtimeDir : String
+  gmpArchive : Maybe String
 
 public export
 record RustStack where
@@ -938,7 +909,7 @@ export covering
 reactorFrames : ToolchainPaths -> List RustPackage -> IO (Either String RustStack)
 reactorFrames tc packages =
   if any (.usesReactor) packages then do
-    Right text <- readFile tc.reactorStack | Left err => pure (Left ("missing reactor stack report: " ++ show err))
+    Right text <- readFile (tc.runtimeDir ++ "/reactor-stack") | Left err => pure (Left ("missing reactor stack report: " ++ show err))
     pure $ case map parseDecNat (lines (trim text)) of
       [Just depth, Just frame] =>
         if depth >= frame && frame > 0 then Right (MkRustStack depth frame)
@@ -969,7 +940,7 @@ targetAttrArg tp = if tp.features == "" then [] else ["-mattr=" ++ tp.features]
 public export
 optO3Args : ToolchainPaths -> TargetProfile -> Bool -> Bool -> String -> String -> List String
 optO3Args tc tp optimize emitText inPath outPath =
-  [ tc.optBin
+  [ tc.llvmDir ++ "/opt"
   , if optimize then "-passes=default<O3>" else "-passes=verify"
   , "-mtriple=" ++ tp.hw.triple
   , "-mcpu=" ++ tp.hw.cpuOrArch
@@ -986,7 +957,7 @@ optO3Args tc tp optimize emitText inPath outPath =
 public export
 optThinBcArgs : ToolchainPaths -> TargetProfile -> String -> String -> List String
 optThinBcArgs tc tp inLl outObj =
-  [ tc.optBin
+  [ tc.llvmDir ++ "/opt"
   , "-passes=verify"
   , "--thinlto-bc"
   , "-mtriple=" ++ tp.hw.triple
@@ -999,7 +970,7 @@ optThinBcArgs tc tp inLl outObj =
 public export
 emitAsmArgs : ToolchainPaths -> TargetProfile -> Bool -> String -> String -> List String
 emitAsmArgs tc tp optimize inBc outAsm =
-  [ tc.llcBin
+  [ tc.llvmDir ++ "/llc"
   , "-filetype=asm"
   , "-mtriple=" ++ tp.hw.triple
   , "-mcpu=" ++ tp.hw.cpuOrArch
@@ -1013,7 +984,7 @@ emitAsmArgs tc tp optimize inBc outAsm =
 public export
 emitObjArgs : ToolchainPaths -> TargetProfile -> Bool -> String -> String -> List String
 emitObjArgs tc tp optimize inPath outObj =
-  [ tc.clangBin
+  [ tc.llvmDir ++ "/clang"
   , "--target=" ++ tp.hw.triple
   , "-Wno-override-module"
   , "-c"
@@ -1030,7 +1001,7 @@ emitObjArgs tc tp optimize inPath outObj =
 public export
 readStackSizesArgs : ToolchainPaths -> String -> List String
 readStackSizesArgs tc objPath =
-  [tc.llvmReadobjBin, "--stack-sizes", objPath]
+  [tc.llvmDir ++ "/llvm-readobj", "--stack-sizes", objPath]
 
 ||| Bounded 512 MiB ThinLTO disk cache policy (24h expiry, 1h prune interval).
 public export
@@ -1053,7 +1024,7 @@ thinLtoCacheArgs tp (Just dir) =
 runtimeImport : DriverOptions -> Maybe String
 runtimeImport opts =
   if opts.enableLto && opts.optimize && not opts.checkedRuntime
-     then Just opts.toolchain.runtimeBitcode
+     then Just (opts.toolchain.runtimeDir ++ "/idris_rt.thin.o")
      else Nothing
 
 ||| Stage 5: Link executable with single-pass parallel ThinLTO O3 + bounded
@@ -1063,7 +1034,7 @@ linkExeArgs : DriverOptions -> List String -> String -> List String
 linkExeArgs opts progInputs builtInput =
   let tc     = opts.toolchain
       tp     = opts.target
-      rtLib  = if opts.checkedRuntime then tc.runtimeCheckedArchive else tc.runtimeArchive
+      rtLib  = tc.runtimeDir ++ (if opts.checkedRuntime then "/libidris_rt_checked.a" else "/libidris_rt.a")
       gmpArg = maybe [] (\g => if g == "" then [] else [g]) tc.gmpArchive
       ltoLvl = if opts.optimize then "3" else "0"
       ltoArg = if opts.enableLto
@@ -1075,7 +1046,7 @@ linkExeArgs opts progInputs builtInput =
                       ]
                       ++ thinLtoCacheArgs tp opts.ltoCacheDir
                  else []
-  in [ tc.clangBin
+  in [ tc.llvmDir ++ "/clang"
      , "--target=" ++ tp.hw.triple
      , "-Wno-override-module"
      , "-fuse-ld=lld"
@@ -1348,7 +1319,7 @@ runParallelJobs opts base jobs = do
   let path = base ++ ".jobs"
   Right () <- writeFile path (jobRequest opts jobs)
     | Left err => pure (Left ("cannot write compiler jobs " ++ path ++ ": " ++ show err))
-  Right output <- runStep "LLVM jobs" [opts.toolchain.jobsBin, path] | Left err => pure (Left err)
+  Right output <- runStep "LLVM jobs" [opts.toolchain.runtimeDir ++ "/idris-llvm-jobs", path] | Left err => pure (Left err)
   pure (Right (lines (trim output)))
 
 -- A warning stream can legitimately be empty. ELF readobj prints a
@@ -1524,7 +1495,7 @@ compileWasm mod ir opts out tmp = do
   Right () <- writeFile src ir | Left err => pure (Left ("cannot write " ++ src ++ ": " ++ show err))
   Right _ <- runStep "opt(wasm64)" (optO3Args tc tp opts.optimize False src bc)
     | Left err => pure (Left err)
-  let codegen = [tc.llcBin, if opts.emit == EmitAsm then "-filetype=asm" else "-filetype=obj",
+  let codegen = [tc.llvmDir ++ "/llc", if opts.emit == EmitAsm then "-filetype=asm" else "-filetype=obj",
                  "-mtriple=" ++ tp.hw.triple, "-mcpu=" ++ tp.hw.cpuOrArch,
                  if opts.optimize then "-O3" else "-O0"] ++ targetAttrArg tp ++ [bc, "-o", obj]
   Right sizes <- runStep "llc(wasm64)" codegen | Left err => pure (Left err)
@@ -1532,9 +1503,9 @@ compileWasm mod ir opts out tmp = do
   if opts.emit /= EmitExe then pure (Right report) else do
     let exports = map ("--export=" ++) ["begin", "input", "run", "output", "length", "end"]
         (stackBytes, _) = builtStackPlan tp report.stackReport.maxStackBytes report.stackReport.maxFrameBytes
-    linked <- runStep "wasm-ld" ([tc.wasmLdBin, "-mwasm64", "--no-entry", "--export-memory", "--stack-first",
+    linked <- runStep "wasm-ld" ([tc.llvmDir ++ "/wasm-ld", "-mwasm64", "--no-entry", "--export-memory", "--stack-first",
                   "-z", "stack-size=" ++ show stackBytes,
-                  "--fatal-warnings", "--gc-sections", "--strip-debug"] ++ exports ++ [obj, tc.wasmRuntimeArchive, "-o", out])
+                  "--fatal-warnings", "--gc-sections", "--strip-debug"] ++ exports ++ [obj, tc.runtimeDir ++ "/wasm64-unknown-unknown/libidris_rt.a", "-o", out])
     pure (report <$ linked)
 
 -- A wait can poll a child from a different package. All admitted Rust

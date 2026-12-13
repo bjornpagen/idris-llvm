@@ -225,10 +225,6 @@ void idris_rt_free_token(idris_rt_header *cell);
 void idris_rt_free_sized(idris_rt_header *cell, int64_t size);
 // frees the memory of a reuse token that may be null, whose fields were moved out
 void idris_rt_free_maybe_token(idris_rt_header *cell);
-// a dead cell on top of a dying list whose top was top, null for an empty list: the new top, the link in the cell's count and its info word's upper half
-idris_rt_header * idris_rt_dying_push(idris_rt_header *cell, idris_rt_header *top);
-// the cell below a dying list's top, null at its end: the link read out of the top and cleared
-idris_rt_header * idris_rt_dying_next(idris_rt_header *cell);
 // whether a handle holds a string, the program's or the runtime's: what check.holds_string asks
 bool idris_rt_handle_holds_string(int64_t handle);
 // a new string of bytes bytes and scalars scalar values, to be written in place

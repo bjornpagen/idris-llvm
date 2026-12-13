@@ -74,11 +74,6 @@ IDRIS_RT_STATIC_ASSERT(sizeof(void *) == IDRIS_RT_WORD_BYTES &&
 IDRIS_RT_STATIC_ASSERT(sizeof(idris_rt_header) == IDRIS_RT_WORD_BYTES,
                        "the header is one word, so the object slots after it are aligned");
 
-/* The tags a header's info word holds: a constructor's within its group,
- * below this limit. A sum of more constructors keeps its group's first tag
- * in a word right after the header. */
-#define IDRIS_RT_TAG_LIMIT 0x10000u
-
 /* The UTF-8 bytes of s, right after its lengths, valid as long as s is.
  * Inline, since every string operation reads them. */
 IDRIS_RT_INLINE const char *idris_rt_str_bytes(const idris_rt_str *s) {

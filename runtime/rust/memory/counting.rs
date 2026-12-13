@@ -3,8 +3,6 @@
 //! The owning thread changes counts. Static headers can live in read-only
 //! memory, and saturated headers never become counted again.
 
-#[cfg(not(target_arch = "wasm64"))]
-use super::TAG_MASK;
 use super::{Header, free_cell};
 #[cfg(idris_rt_checked)]
 use crate::end;
@@ -12,11 +10,14 @@ use core::ptr;
 
 #[inline(always)]
 unsafe fn count(cell: *mut Header) -> u32 {
+    let n = unsafe { (*cell).count };
+    // A claimed cell keeps its final count of one. Static and lexical
+    // headers have count zero and need no storage before the header.
     #[cfg(idris_rt_checked)]
-    if unsafe { (*cell).info } == super::FREED {
-        end::count_of_dead_cell();
+    if n == 1 {
+        unsafe { super::native::cell_class(cell.cast()) };
     }
-    unsafe { (*cell).count }
+    n
 }
 
 #[inline(always)]
@@ -96,41 +97,6 @@ unsafe extern "C" fn idris_rt_unshare(cell: *mut Header) {
     let n = unsafe { count(cell) };
     if counted(n) {
         unsafe { (*cell).count = n - 1 };
-    }
-}
-
-// A dying list stores a 48-bit heap address in the count and the upper
-// half of info. The low half stays available for constructor dispatch.
-#[cfg(not(target_arch = "wasm64"))]
-#[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_dying_push(cell: *mut Header, top: *mut Header) -> *mut Header {
-    let next = top.expose_provenance();
-    unsafe {
-        claimed(cell);
-        (*cell).count = next as u32;
-        (*cell).info = ((*cell).info & TAG_MASK) | ((next >> 32) as u32) << 16;
-    }
-    cell
-}
-
-#[cfg(not(target_arch = "wasm64"))]
-#[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_dying_next(cell: *mut Header) -> *mut Header {
-    unsafe {
-        let info = (*cell).info;
-        let next = (*cell).count as usize | (((info >> 16) as usize) << 32);
-        #[cfg(idris_rt_checked)]
-        {
-            // The checked free reads both fields even when LLVM can see
-            // this address dies at the next call.
-            (&raw mut (*cell).count).write_volatile(1);
-            (&raw mut (*cell).info).write_volatile(info & TAG_MASK);
-        }
-        #[cfg(not(idris_rt_checked))]
-        {
-            (*cell).info = info & TAG_MASK;
-        }
-        ptr::with_exposed_provenance_mut(next)
     }
 }
 

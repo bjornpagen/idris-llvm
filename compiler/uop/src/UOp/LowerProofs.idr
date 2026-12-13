@@ -6,6 +6,7 @@
 ||| strengthening semantic preservation over all `PureExpr`s).
 module UOp.LowerProofs
 
+import Data.Bits
 import Data.List
 import Data.List.Quantifiers
 import Data.Nat
@@ -143,6 +144,15 @@ allPhasesAllowed PhPostFrames o mMin mMax = rewrite mMin in rewrite mMax in Refl
 boolEqRestore : (b : Bool) -> (0 _ : b = True) -> b = True
 boolEqRestore True  _    = Refl
 boolEqRestore False Refl impossible
+
+-- OpCon is legal in every phase. Its field mask cannot introduce a
+-- destination before the phase that admits explicit hole operations.
+public export
+noDestinationMask : (ph : Phase) -> allowedInPhase ph OpHole = False ->
+                    (fields : FieldInits ph i ctx tys) -> holeMaskOf fields = 0
+noDestinationMask ph absent FINil = Refl
+noDestinationMask ph absent (FIVal _ rest) = rewrite noDestinationMask ph absent rest in Refl
+noDestinationMask ph absent (FIHole {ok} _ _) = absurd (trans (sym absent) ok)
 
 -- Node invariants and strictly descending node IDs
 
@@ -537,48 +547,48 @@ mutual
       in stepComp s1 s2
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SCon sid cid _ finits k) st inv
-      with (allocStmt 0 (TSum sid) r (lookupFieldInits vEnv finits) (InstCon sid cid (holeMaskOf 0 finits)) st) proof eqA
+      with (allocStmt 0 (TSum sid) r (lookupFieldInits vEnv finits) (InstCon sid cid (holeMaskOf finits)) st) proof eqA
     _ | (u, st1) =
       let s1 : StepPost ph st st1
           s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 (TSum sid) r (lookupFieldInits vEnv finits) (InstCon sid cid (holeMaskOf 0 finits)) st
+               stepAllocStmt 0 (TSum sid) r (lookupFieldInits vEnv finits) (InstCon sid cid (holeMaskOf finits)) st
                  (allPhasesAllowed ph OpCon Refl Refl) () inv
       in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleRoot hty k) st inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleRoot {ok = valid} hty k) st inv
       with (allocStmt 0 (THolePtr hty) r [] (InstHole HoleRoot) st) proof eqA
     _ | (u, st1) =
       let s1 : StepPost ph st st1
           s1 = rewrite sym (pairSnd eqA) in
                stepAllocStmt 0 (THolePtr hty) r [] (InstHole HoleRoot) st
-                 (allPhasesAllowed ph OpHole Refl Refl) () inv
+                 (boolEqRestore (allowedInPhase ph OpHole) valid) () inv
       in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleField _ _ fidx hty cell k) st inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleField {phaseOK = valid} _ _ fidx hty cell k) st inv
       with (allocStmt 0 (THolePtr hty) r [lookupVar vEnv cell] (InstHole (HoleField fidx)) st) proof eqA
     _ | (u, st1) =
       let s1 : StepPost ph st st1
           s1 = rewrite sym (pairSnd eqA) in
                stepAllocStmt 0 (THolePtr hty) r [lookupVar vEnv cell] (InstHole (HoleField fidx)) st
-                 (allPhasesAllowed ph OpHole Refl Refl) () inv
+                 (boolEqRestore (allowedInPhase ph OpHole) valid) () inv
       in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleFill hp val k) st inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleFill {ok = valid} hp val k) st inv
       with (allocStmt 0 TUnit r [lookupVar vEnv hp, lookupVar vEnv val] (InstHole HoleFill) st) proof eqA
     _ | (u, st1) =
       let s1 : StepPost ph st st1
           s1 = rewrite sym (pairSnd eqA) in
                stepAllocStmt 0 TUnit r [lookupVar vEnv hp, lookupVar vEnv val] (InstHole HoleFill) st
-                 (allPhasesAllowed ph OpHole Refl Refl) () inv
+                 (boolEqRestore (allowedInPhase ph OpHole) valid) () inv
       in stepComp s1 (stepLowerRegion r jEnv lEnv vEnv (u :: stmtsRev) k st1 s1.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleTake a hp k) st inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleTake {ok = valid} a hp k) st inv
       with (allocStmt 0 a r [lookupVar vEnv hp] (InstHole HoleTake) st) proof eqA
     _ | (u, st1) =
       let s1 : StepPost ph st st1
           s1 = rewrite sym (pairSnd eqA) in
                stepAllocStmt 0 a r [lookupVar vEnv hp] (InstHole HoleTake) st
-                 (allPhasesAllowed ph OpHole Refl Refl) () inv
+                 (boolEqRestore (allowedInPhase ph OpHole) valid) () inv
       in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SLambda {ok} cid capTys argTys _ caps body k) st inv

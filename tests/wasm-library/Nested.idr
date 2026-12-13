@@ -27,3 +27,11 @@ check (Leaf item) = if item.enabled then Right item.title else Left False
 export
 trees : List Tree -> List Tree
 trees xs = xs
+
+grow : Nat -> Bits16 -> Tree
+grow Z i = Leaf (MkItem True "" Nothing i)
+grow (S k) i = Branch (Leaf (MkItem True "" Nothing i)) (grow k (i + 1))
+
+export
+trim : Bits32 -> Either Bool String
+trim n = check (grow (cast n) 0)

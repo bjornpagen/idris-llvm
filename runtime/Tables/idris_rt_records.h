@@ -6,7 +6,9 @@
 
 #include <stdint.h>
 
-// Every heap object starts with this header.
+// Every heap object starts with this header. Counted cells must come
+// from idris_rt_cell or a typed runtime allocator. A header assembled
+// in static or lexical storage has count zero.
 //
 // count is how many owned references the object has, or one of two marks:
 // - 0: not counted. Static data, and every cell of a lexical lifetime
@@ -22,17 +24,9 @@
 // test that keeps a saturated count saturated is the one that leaves static
 // data alone, and costs nothing more.
 //
-// info is the cell's tag, below IDRIS_RT_TAG_LIMIT: a box's constructor
-// tag within its group (a sum of more constructors keeps its group's first
-// tag in the word right after the header), a thunk's state (the
-// constructor of its memo sum it holds); 0 for a string, a bignum and an
-// array. A live cell's info is its tag alone, its upper half zero: a dying
-// cell's upper half holds its link to the next while its type's release
-// frees the cells it reaches, and the checked runtime marks a freed cell's,
-// so neither is ever a live cell's. No header describes what its cell
-// holds: a dead cell is freed by its type's release, which the compiler
-// generates and which knows its type. idr-lower builds every word it writes
-// through its CellInfo, which exists only for a tag taken within its group.
+// info holds the constructor tag or thunk state. It is zero for a
+// string, bignum or array. The compiler generates a release for each
+// type, so the header need not describe the layout of its fields.
 //
 // An object slot holds a counted reference: a pointer to an object, NULL (an
 // unused pointer slot of an unboxed sum), or an odd word (a small Integer or
@@ -41,7 +35,7 @@
 typedef struct idris_rt_header {
   // owned references, or one of the two marks
   uint32_t count;
-  // the tag; a dying cell's link above it
+  // the tag
   uint32_t info;
 } idris_rt_header;
 

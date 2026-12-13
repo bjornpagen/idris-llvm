@@ -24,6 +24,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional
 
+DEFAULT_TIMEOUT = 30.0
+
 
 class Outcome(Enum):
     PASSED, FAILED, UNSUPPORTED, TIMED_OUT = "passed", "failed", "unsupported", "timed_out"
@@ -55,6 +57,12 @@ class RunCase:
     expected_stderr: Optional[bytes]
     ending: Ending
     libm_lines: frozenset[int] = frozenset()
+
+
+@dataclass(frozen=True)
+class Budget:
+    step: float
+    deadline: float = float("inf")
 
 
 @dataclass(frozen=True)
@@ -126,10 +134,7 @@ def load_case(case_dir: Path, name: str) -> RunCase:
     )
 
 
-def discover_test(test_dir: Path) -> Optional[TestSpec]:
-    main_idr = test_dir / "Main.idr"
-    if not main_idr.is_file():
-        return None
+def discover_test(test_dir: Path, main_idr: Path) -> TestSpec:
     pkg_file = test_dir / "packages"
     pkgs = tuple(pkg_file.read_text(encoding="utf-8").split()) if pkg_file.is_file() else ()
     refusal = parse_refusal(main_idr)
@@ -149,7 +154,10 @@ def discover_test(test_dir: Path) -> Optional[TestSpec]:
     return TestSpec(test_dir.name, test_dir, main_idr, pkgs, refusal, tuple(cases))
 
 
-def run_cmd(cmd: list[str], timeout: float, stdin_bytes: bytes = b"", cwd: Optional[Path] = None) -> tuple[Optional[int], bytes, bytes]:
+def run_cmd(cmd: list[str], budget: Budget, stdin_bytes: bytes = b"", cwd: Optional[Path] = None) -> tuple[Optional[int], bytes, bytes]:
+    timeout = min(budget.step, budget.deadline - time.monotonic())
+    if timeout <= 0:
+        return None, b"", b""
     try:
         p = subprocess.run(cmd, input=stdin_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False, cwd=cwd)
         return p.returncode, p.stdout, p.stderr
@@ -212,7 +220,7 @@ def check_case(case: RunCase, code: int, out: bytes, err: bytes) -> Optional[str
 
 def execute_test(
     spec: TestSpec, frontend: Path, compiler: Path, prefix: Optional[Path],
-    no_prelude: bool, checked: bool, differential: bool, timeout: float,
+    no_prelude: bool, checked: bool, differential: bool, timeout: Budget,
 ) -> TestResult:
     t0 = time.monotonic()
     dt = lambda: time.monotonic() - t0
@@ -308,9 +316,53 @@ def execute_test(
     return TestResult(spec.name, Outcome.PASSED, elapsed_s=dt())
 
 
+def run_fixture(
+    entry: Path, frontend: Path, compiler: Path, prefix: Optional[Path],
+    no_prelude: bool, checked: bool, differential: bool, timeout: Optional[float],
+) -> TestResult:
+    started = time.monotonic()
+    # Preparation and every variant spend the same fixture budget.
+    limits = entry / "limits"
+    step, total = map(int, limits.read_text().split()) if limits.is_file() else (DEFAULT_TIMEOUT, float("inf"))
+    budget = Budget(step if timeout is None else timeout, started + total)
+
+    def run(main: Path) -> TestResult:
+        return execute_test(discover_test(entry, main), frontend, compiler, prefix,
+                            no_prelude, checked, differential, budget)
+
+    manifest = entry / "variants"
+    if not (entry / "Main.idr.in").is_file() and not manifest.is_file():
+        return run(entry / "Main.idr")
+
+    def result(outcome: Outcome, detail: str) -> TestResult:
+        return TestResult(entry.name, outcome, detail, time.monotonic() - started)
+
+    if not manifest.is_file():
+        return result(Outcome.FAILED, "missing variants manifest")
+    variants = manifest.read_text().split()
+    if not variants or len(set(variants)) != len(variants):
+        return result(Outcome.FAILED, "expected distinct variants")
+
+    with tempfile.TemporaryDirectory(prefix="idris_variants_") as tmp:
+        main = Path(tmp) / "Main.idr"
+        for variant in variants:
+            rc, source, err = run_cmd(["sh", "prepare", variant], budget, cwd=entry)
+            if rc is None:
+                return result(Outcome.TIMED_OUT, f"{variant}: preparation timed out")
+            if rc != 0 or not source.strip():
+                reason = err.decode("utf-8", "replace")[:200] if rc else "empty source"
+                return result(Outcome.FAILED, f"{variant}: preparation failed: {reason}")
+            main.write_bytes(source)
+            case = run(main)
+            if case.outcome != Outcome.PASSED:
+                outcome = Outcome.FAILED if case.outcome == Outcome.UNSUPPORTED else case.outcome
+                return result(outcome, f"{variant}: {case.detail}")
+        return result(Outcome.PASSED, "variants: " + ", ".join(variants))
+
+
 def run_uop_binary(uop_bin: Path, timeout: float) -> bool:
     t0 = time.monotonic()
-    rc, out, err = run_cmd([str(uop_bin)], timeout)
+    rc, out, err = run_cmd([str(uop_bin)], Budget(timeout))
     dt = time.monotonic() - t0
     if rc is None:
         print(f"[TIMEOUT] {uop_bin} after {timeout:.1f}s", file=sys.stderr)
@@ -337,7 +389,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--filter", default="*", help="Glob filter on test directory names")
     ap.add_argument("--checked", action="store_true", help="Link checked runtime (libidris_rt_checked.a)")
     ap.add_argument("--differential", action="store_true", help="Cross-check against --skip-pass=rewrite")
-    ap.add_argument("--timeout", type=float, default=30.0, help="Per-test timeout in seconds")
+    ap.add_argument("--timeout", type=float, help="Override the per-command timeout in seconds")
     ap.add_argument("-j", "--jobs", type=int, default=max(1, min(10, os.cpu_count() or 4)), help="Parallel worker threads")
     ap.add_argument("-v", "--verbose", action="store_true", help="Print every test outcome")
     args = ap.parse_args(argv)
@@ -350,7 +402,7 @@ def main(argv: list[str]) -> int:
         if not args.uop_tests.is_file():
             print(f"error: uop test binary not found: {args.uop_tests}", file=sys.stderr)
             return 2
-        ok_all = run_uop_binary(args.uop_tests, args.timeout) and ok_all
+        ok_all = run_uop_binary(args.uop_tests, DEFAULT_TIMEOUT if args.timeout is None else args.timeout) and ok_all
 
     if args.suite:
         if not args.compiler or not args.frontend:
@@ -359,17 +411,17 @@ def main(argv: list[str]) -> int:
             print(f"error: suite directory not found: {args.suite}", file=sys.stderr)
             return 2
         prefix = args.prefix or (Path("build/idris2").resolve() if Path("build/idris2").is_dir() else None)
-        specs = [
-            spec for entry in sorted(args.suite.iterdir())
+        entries = [
+            entry for entry in sorted(args.suite.iterdir())
             if entry.is_dir() and fnmatch.fnmatch(entry.name, args.filter)
-            and (spec := discover_test(entry)) is not None
+            and any((entry / name).is_file() for name in ("Main.idr", "Main.idr.in", "variants"))
         ]
         counts = {o: 0 for o in Outcome}
         front_bin, comp_bin = args.frontend.resolve(), args.compiler.resolve()
-        def run_one(s: TestSpec) -> TestResult:
-            return execute_test(s, front_bin, comp_bin, prefix, args.no_prelude, args.checked, args.differential, args.timeout)
+        def run_one(entry: Path) -> TestResult:
+            return run_fixture(entry, front_bin, comp_bin, prefix, args.no_prelude, args.checked, args.differential, args.timeout)
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            for res in pool.map(run_one, specs):
+            for res in pool.map(run_one, entries):
                 counts[res.outcome] += 1
                 if args.verbose or res.outcome in (Outcome.FAILED, Outcome.TIMED_OUT):
                     detail = f" -- {res.detail}" if res.detail else ""

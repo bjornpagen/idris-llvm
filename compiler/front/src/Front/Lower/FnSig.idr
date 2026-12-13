@@ -4,11 +4,13 @@
 module Front.Lower.FnSig
 
 import Algebra
+import Core.Case.CaseTree
 import Core.Context
 import Core.Core
 import Core.FC
 import Core.Name
 import Core.Name.Scoped
+import Core.Normalise.Eval
 import Core.TT
 import Core.TT.Binder
 import Core.TT.Primitive
@@ -18,6 +20,7 @@ import Data.List
 import Data.Maybe
 import Data.String
 import Front.Diag
+import Front.Lower.Audit
 import Front.Lower.Env
 import Front.Lower.RelParam
 import Front.Lower.State
@@ -367,6 +370,39 @@ public export
 prepareStatic : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> LocalEnv vars -> Term vars -> Core (Term vars)
 prepareStatic env = prepareStaticGo 0 env
 
+-- A closed type may contain a saturated index function whose case tree
+-- already returns a constant constructor. Use that literal without reducing
+-- arguments or looking through any run-time call or dictionary.
+constantIndices : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                  ClosedTerm -> Core ClosedTerm
+constantIndices ty = do
+  (Ref _ (TyCon _) _, xs) <- pure (unwindApp ty) | _ => pure ty
+  True <- pure (any candidate xs) | False => pure ty
+  True <- isProofTermTrusted ty | False => pure ty
+  spine ty
+  where
+    candidate : ClosedTerm -> Bool
+    candidate tm@(App {}) = case getFn tm of Ref _ Func _ => True; _ => False
+    candidate _ = False
+
+    index : ClosedTerm -> Core ClosedTerm
+    index tm = do
+      (Ref _ Func fn, args@(_ :: _)) <- pure (unwindApp tm) | _ => pure tm
+      defs <- get Ctxt
+      Just gd <- lookupCtxtExact !(toFullNames fn) defs.gamma | Nothing => pure tm
+      PMDef _ ps body <- pure gd.definition | _ => pure tm
+      True <- pure (length ps == length args) | False => pure tm
+      NoImplementation <- implementationOf defs gd | _ => pure tm
+      walkTree body (\leaf, tree => case tree of
+        STerm _ rhs => do
+          Ref fc (DataCon tag 0) ctor <- leafTerm leaf rhs | _ => pure tm
+          pure (Ref fc (DataCon tag 0) !(toFullNames ctor))
+        _ => pure tm)
+
+    spine : ClosedTerm -> Core ClosedTerm
+    spine (App fc f x) = [| App (pure fc) (spine f) (index x) |]
+    spine t = pure t
+
 ||| Peel static vs runtime arguments of a function type at a call site using the
 ||| same `classifyPiSlot` telescope rule as `classifyFnParams`.
 public export
@@ -381,13 +417,12 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
       let ph = Erased fc Placeholder
           -- Canonicalize and mask static arguments once here so caller and callee
           -- substitute the exact same closed term into `cod`.
-          lowerStaticArg : ClosedTerm -> Term vars -> Core StaticArg
-          lowerStaticArg d prepArg = do
-            domHead <- normaliseHead d
-            normArg0 <- normaliseTypeTerm (substStaticEnv lenv prepArg)
+          lowerStaticArg : ClosedTerm -> Core StaticArg
+          lowerStaticArg raw = do
+            domHead <- normaliseHead dom
             normArg <- case domHead of
-                         TType _ _ => pure normArg0
-                         _         => maskIndicesClosed False normArg0
+                         TType _ _ => constantIndices raw >>= normaliseTypeTerm
+                         _ => normaliseTypeTerm raw >>= maskIndicesClosed False
             pure (SAStatic normArg)
       in bindL (classifyPiSlot rig dom cod) $ \case
            SlotErased => do
@@ -409,19 +444,14 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
              hasRt <- hasRuntimeArg lenv prepArg
              if not hasRt
                then do
-                 sa <- lowerStaticArg dom prepArg
+                 sa <- lowerStaticArg (substStaticEnv lenv prepArg)
                  bindL (partitionCallArgs fc k (subst (staticArgCodSubst fc sa) cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
                    ok (sa :: sArgs, rArgs, retT)
                else do
                  let (capTm0, caps) = abstractRuntimeLocals fc lenv prepArg
                  if isNil caps
                    then do
-                     domHead <- normaliseHead dom
-                     normArg0 <- normaliseTypeTerm capTm0
-                     normArg <- case domHead of
-                                  TType _ _ => pure normArg0
-                                  _         => maskIndicesClosed False normArg0
-                     let sa = SAStatic normArg
+                     sa <- lowerStaticArg capTm0
                      bindL (partitionCallArgs fc k (subst (staticArgCodSubst fc sa) cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
                        ok (sa :: sArgs, rArgs, retT)
                    else do
@@ -437,7 +467,7 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
                      -- A complete constructor tree can share a signature when
                      -- a proper prefix determines its codomain. The body still
                      -- receives and evaluates the entire original argument.
-                     closed <- lowerStaticArg dom prepArg
+                     closed <- lowerStaticArg (substStaticEnv lenv prepArg)
                      let value = staticArgCodSubst fc closed
                      Just (fullKey, sh) <- ctorShellForCod fc value cod | Nothing => pure closed
                      pure $ if termKey sh /= fullKey && termKey value == fullKey

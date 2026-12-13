@@ -6,7 +6,7 @@ module Main
 -- the chain is reduced there to the implementation's constructor: each
 -- step unfolds a definition not yet on the path it is reducing, which
 -- terminates however long the chain is, and no count of steps refuses the
--- program. The run script writes the chain where the line `-- CHAIN` is,
+-- program. Preparation writes the chain where the line `-- CHAIN` is,
 -- a hundred deep and a thousand, past the 64 steps a count once allowed,
 -- and names its last step where main names step100.
 

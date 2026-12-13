@@ -214,7 +214,7 @@ emitArrayBuild lowerRgn fc arrTy bodyRgn extent = do
   payload    <- emitBinOp ctx "mul" extent (ci64 eb)
   allocBytes <- emitBinOp ctx "add" (ci64 hdrBytes) payload
   cell       <- emitAllocCell ctx allocBytes
-  storeHeader ctx cell 1 0 False
+  storeBufferHeader ctx cell 1
   whenST (isObjectArrayTy arrTy) (storeInv ctx extent cell 8 8)
   emitCountedLoop fc bodyRgn extent "ab" AxisUpcast lowerRgn
     (\_ => pure ())

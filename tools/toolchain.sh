@@ -152,11 +152,63 @@ dev_prefix=$root/build/$dev_preset
 # The sysroot programs link against: GMP, beside the system's C library.
 sysroot=$toolchain/sysroot
 cmake=$toolchain/cmake/bin/cmake
-# Pure-Idris compiler executables: idris-llvm (LLVM 24 backend) and idris-llvm-front (frontend).
+# Hosted compilers are inputs to the build. Applications use the last
+# complete self-host, including its own prefix and Rust archives.
 idris_llvm=$root/compiler/uop/build/exec/idris-llvm
 idris_llvm_front=$root/compiler/front/build/exec/idris-llvm-front
-self_idris_llvm=$idris_llvm
-self_idris_llvm_front=$idris_llvm_front
+runtime_inputs="libidris_rt.a libidris_rt_checked.a idris_rt.thin.o idris-llvm-jobs reactor-stack wasm64-unknown-unknown/libidris_rt.a"
+
+native_ready() {
+  case "$native" in "$root"/build/self/run.*/stage3) ;; *) return 1 ;; esac
+  release=${native%/*}
+  [ -s "$release/identity" ] && cmp -s "$release/identity" "$release/finished" &&
+    cmp -s "$root/toolchain.lock.json" "$release/client/toolchain.lock.json" &&
+    [ -d "$release/prefix" ] && [ -x "$release/build/dev/runtime/idris-llvm-jobs" ] || return 1
+  for tool in idris-llvm-front idris-llvm; do
+    [ -x "$native/$tool" ] && [ -s "$native/$tool" ] &&
+      [ "$(head -c 2 "$native/$tool")" != '#!' ] || return 1
+  done
+  for input in $runtime_inputs; do
+    [ -s "$release/build/dev/runtime/$input" ] || return 1
+  done
+}
+
+use_native_compiler() {
+  # Resolve the link once. A concurrent publication cannot change the
+  # backend between reading an application's source and linking it.
+  native=$(cd "$root/build/self/native" 2>/dev/null && pwd -P) && native_ready ||
+    { echo "error: no matching native compiler, run make self" >&2; return 1; }
+  idris_llvm_front=$native/idris-llvm-front
+  idris_llvm=$native/idris-llvm
+  checkout_prefix=$release/prefix
+  export IDRIS_LLVM_ROOT=$release
+  export IDRIS_LLVM_RUNTIME_DIR=$IDRIS_LLVM_ROOT/build/dev/runtime
+}
+
+# The two hosted compilers, their packages and the runtime must belong to
+# one build throughout a self-host. Hash contents only at publication time.
+compiler_identity() (
+  cd "$root" || exit 1
+  python3 -I - "$idris_llvm_front" "$idris_llvm" "$checkout_prefix" "$1" $runtime_inputs <<'PY'
+import hashlib, pathlib, sys
+front, emit, prefix, runtime, *archives = map(pathlib.Path, sys.argv[1:])
+inputs = [pathlib.Path("toolchain.lock.json")]
+for seed in (front, emit):
+    inputs.append(seed)
+    inputs.extend(seed.with_name(seed.name + "_app").iterdir())
+for tree in ("compiler", "libs"):
+    for path in pathlib.Path(tree).rglob("*"):
+        if path.suffix in (".idr", ".ipkg") and not any(p.startswith("build") for p in path.parts):
+            inputs.append(path)
+inputs.extend(p for p in prefix.rglob("*") if p.is_file())
+inputs.extend(runtime / name for name in archives)
+digest = hashlib.sha256()
+for path in sorted(inputs):
+    digest.update(bytes(path) + b"\0")
+    digest.update(hashlib.sha256(path.read_bytes()).digest())
+print(digest.hexdigest())
+PY
+)
 
 # stamp_field PREFIX KEY: a string of PREFIX/provenance.json, the stamp a
 # bootstrap writes once every step of it succeeded.

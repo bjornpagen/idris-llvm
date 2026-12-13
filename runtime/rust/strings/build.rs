@@ -185,7 +185,7 @@ unsafe extern "C" fn idris_rt_str_grow(old: *mut Str, bytes: usize) -> *mut Str 
         let s = if old.is_null() {
             memory::new_cell(size)
         } else {
-            memory::reallocate(old.cast(), size)
+            memory::grow_cell(old.cast(), size)
         }
         .cast::<Str>();
         (*s).bytes = memory::class_size(size) - mem::size_of::<Str>();

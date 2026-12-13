@@ -362,16 +362,22 @@ mkFullPipelineDemoMod =
 public export
 runTailAndPipelineSuite : Either String (List String)
 runTailAndPipelineSuite = do
-  -- 1. Mutual recursion: `NF_MUST_TAIL` marking + `Call+Return` -> `OpTailCall` promotion,
-  --    while multi-fn SCC stays `OpTailCall` (NOT loop-wrapped!)
+  -- Both arms must transfer ownership before loop lowering, including
+  -- the arm that began as a call followed by a return.
   let mutMod = mkMutualTailMod
   let ltMut  = computeLayouts mutMod targetAppleM6
-  let (mutOut, mutSt) = runTailPassWithStats mutMod ltMut
-  _ <- assertOk "verify mutual recursion post-tail" (UOp.Pass.Pipeline.verifyModule PhPostFrames mutOut)
+  let (mutMemory, _) = runMemoryPassWithStats mutMod ltMut
+  _ <- assertOk "verify mutual recursion after ownership" (UOp.Pass.Pipeline.verifyModule PhPostMemory mutMemory)
+  let marked : List UOpNode -> List UOpNode
+      marked = filter (\n => n.op == OpTailCall && hasFlag n.flags nfMustTail)
+  _ <- assertEq "mutual tail calls visible after ownership" 2
+           (length (marked (concatMap (.nodes) mutMemory.fns)))
+  let (mutOut, mutSt) = runTailPassWithStats mutMemory ltMut
+  _ <- assertOk "verify mutual recursion post-tail" (UOp.Pass.Pipeline.verifyModule PhPostTRMC mutOut)
   evFn <- findFn "is_even" mutOut
   odFn <- findFn "is_odd"  mutOut
-  let evMust = length (filter (\n => n.op == OpTailCall && hasFlag n.flags nfMustTail) evFn.nodes)
-  let odMust = length (filter (\n => n.op == OpTailCall && hasFlag n.flags nfMustTail) odFn.nodes)
+  let evMust = length (marked evFn.nodes)
+  let odMust = length (marked odFn.nodes)
   t1 <- assertEq "mutual recursion marks both arms NF_MUST_TAIL, promotes Call+Return, keeps 0 OpLoop"
           [2, 1, 1, 0, 0]
           [mutSt.tailCallsMarked, evMust, odMust, countOp OpCall odFn, countOp OpLoop evFn]

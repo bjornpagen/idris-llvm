@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+set -eu
+exec awk -v depth="$1" '
+  /^-- CHAIN$/ { for (i = 1; i <= depth; i++) printf "step%d : Show Colour\nstep%d = step%d\n\n", i, i, i - 1; next }
+  /@\{step100\}/ { sub(/step100/, "step" depth) }
+  { print }' Main.idr.in

@@ -6,7 +6,7 @@
 
 `idris-llvm` is a whole-program compiler from a strict monomorphic subset of
 Idris 2 straight to native CPU (ARM64 Apple Silicon, ARM64 Linux, x86-64 Zen
-3/Linux) and GPU (Apple Metal, NVIDIA PTX) binaries through a closed 45-op
+3/Linux) and GPU (Apple Metal, NVIDIA PTX) binaries through a closed 44-op
 hash-consed `UOp` IR, a `%default total` pure-Idris middle-end, and LLVM 24
 (`clang` / `lld` + LTO).
 
@@ -21,7 +21,7 @@ Idris 2 Source (.idr)
   ▼  compiler/checker/   QTT dependent type checker (linear-array parser, flat TTC)
   ▼  compiler/front/     Total monomorphizer, QTT erasure, TT -> UOp (~6.6k LOC)
   │
-  ▼  compiler/uop/       Closed 45-op scoped-region UOp IR (%default total Idris 2)
+  ▼  compiler/uop/       Closed 44-op scoped-region UOp IR (%default total Idris 2)
        Pass/             Layout, defunc, Miné DBM zones, array fusion / Rangeify,
                          borrow inference, Perceus RC, FBIP reuse, static promotion,
                          TRMC destination loops, headerless LIFO frame stacks
@@ -44,7 +44,7 @@ Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels
   (~6.6k LOC) performing QTT erasure, closed-sum specialization,
   defunctionalization, and primitive fast paths (`ArrayBuild`, `NatDivNZ`,
   `Linear.ST`).
-- **`compiler/uop/`** — Closed 45-op hash-consed scoped-region `UOp` IR with
+- **`compiler/uop/`** — Closed 44-op hash-consed scoped-region `UOp` IR with
   canonical binary (`UIR\x01`) and ASCII (`.uir`) codecs, a `%default total`
   pure-Idris middle-end (Perceus reference counting, FBIP in-place cell reuse,
   borrow inference, static promotion, TRMC destination loops, headerless LIFO
@@ -54,9 +54,9 @@ Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels
   (`UOp.Emit.*`) targeting LLVM 24 (`clang` O3 + LTO + `lld`), Apple Metal,
   NVIDIA PTX (`sm_86`), and TPU.
 - **`libs/`** — Two-host standard libraries (`idris-array`, `idris-linear`,
-  `idris-hash`), including rank-2 region-scoped `Linear.ST` (`STRef`,
-  `STArray`, `STVec`, `STTable`, `STBitSet`, zero-copy `Borrow`) compiling
-  identically under stock Idris 2 and `idris-llvm`.
+  `idris-hash`, `idris-json`), including rank-2 region-scoped `Linear.ST`
+  (`STRef`, `STArray`, `STVec`, `STTable`, `STBitSet`, zero-copy `Borrow`)
+  for stock Idris 2 and `idris-llvm`.
 - **`runtime/`** — One Rust workspace supplies the native and Wasm64 archives.
   Native programs use one `snmalloc` heap, GMP and `simdutf`. Each Wasm64 call
   owns a region of linear memory. Both targets share counted cells, frame
@@ -78,12 +78,14 @@ Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels
   (`LT`, `LTE`, `Fin`, `Equal`, `Void`) licenses bounds or branch elimination
   *only* when its transitive `refersTo` closure is total, covering, strictly
   positive, and escape-hatch-free; otherwise it states nothing (never UB).
-- **Perceus + FBIP + zero-cycle memory safety.** Deterministic reference
-  counting with static borrow inference and Functional-But-In-Place reuse
-  eliminates GC pauses and recycles unique allocations in place. Reference
-  cycles are rejected statically, heap references remain raw untagged pointers
-  (Apple Silicon DMP friendly), and `libidris_rt_checked.a` validates every
-  allocation, refcount, and drop.
+- **Reference counting and reuse.** Perceus infers borrows and the compiler
+  recycles unique allocations in place. A counted constructor keeps its full
+  32-bit tag for its lifetime. Pattern matching, reset and release use the
+  same tag. Directly recursive sums and mutually recursive sums release
+  children with tail calls. Each pending sibling needs a 16-byte frame for
+  the cell and its release function. A single spine needs no sibling frames.
+  The checked native runtime keeps allocation state in a separate word and
+  reports counted cells still live on normal exit.
 - **Statically bounded native stacks, proper tail calls, and TRMC.** Tail calls
   compile via `tailcc`/`musttail` with zero stack growth; tail-recursive-modulo-cons
   self-calls become destination loops; non-tail recursive cycles run on
@@ -101,18 +103,24 @@ Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels
     bank-free XOR shared-memory swizzle injectivity.
   - `UOp.Proof.Algebra` — Branchless comparison, min/max, and UTF-8 byte-length
     equivalence plus Miné DBM triangle inequality and bounds soundness.
-- **Two-host self-hosting discipline.** All compiler and library Idris code
-  (`compiler/checker/`, `compiler/uop/`, `compiler/front/`, `libs/`) builds
-  identically under both stock Idris 2 (Chez) and `idris-llvm`.
+- **Two compiler hosts.** Stock Idris 2 on Chez builds the seed.
+  The native frontend and backend then compile their own sources.
 
 ## Verified Results & Benchmarks
 
 ### Correctness
 
-`make test` runs the proof and kernel checks before the native contract
-suite under `libidris_rt_checked.a`. The summary separates failures,
-unsupported programs and timeouts. `make self` compares the stage 2 and
-stage 3 native frontend, serialized module and compiled package files.
+`make test` runs `make uop-check` and uses the Chez-hosted compiler pair
+to check refusal diagnostics and run native programs linked with
+`libidris_rt_checked.a`. Expected refusals count as passes when the compiler
+exits with code 3 and the diagnostic matches. Failures and timeouts fail
+the suite. Entries reported as unsupported are counted separately and do
+not fail the command.
+
+`make self` starts from the hosted pair. Each stage builds both compilers
+with the preceding pair and one snapshot of the installed dependencies.
+Stages 2 and 3 must produce byte-identical executables, serialized modules
+and local TTC trees for both compilers.
 
 ### CPU & Compiler Performance
 
@@ -155,26 +163,59 @@ dynamically and everything else statically.
 
 ## Quick Start
 
-The self-contained toolchain (LLVM 24 `clang`/`lld`, CMake, Ninja, Chez Scheme,
-Idris 2, pinned Rust nightly, GMP, `snmalloc`, `simdutf`, Ryū) builds locally under
-`.toolchain/` without modifying global system compilers:
+Install Xcode Command Line Tools on macOS, or C and C++ compilers, glibc
+development files and kernel headers on Linux. The build also uses Git,
+Make, Python 3, m4, tar, curl, GNU coreutils (including `timeout`), `ccache`
+and `rustup`. Run `make doctor` to inspect the host tools and pinned versions.
+
+`make bootstrap` installs the pinned toolchain under `.toolchain/`, including
+LLVM 24, CMake, Ninja, Chez Scheme, Idris 2, Rust nightly, GMP, `snmalloc`
+and `simdutf`.
 
 ```sh
-make doctor      # Check host prerequisites and pinned toolchain state
-make bootstrap   # Build the pinned toolchain into .toolchain/
-make build       # Build the frontend, LLVM backend, runtime and local libraries
-make uop-check   # Type-check, prove (UOp.Proof.*), and run the UOp kernel checks
-make front       # Rebuild just the frontend and its local libraries
-make test        # Run UOp proofs and all checked Idris contract tests
+git submodule update --init
+make bootstrap
+make self        # Build, verify and publish the native compiler pair
 ```
 
-From the checkout, compile a program that imports `Array` with both packages
-on the search path. The executable goes under the source directory.
+After stages 2 and 3 agree, the stage 3 pair compiles a client using
+`idris-json`. The build runs it and checks the LLVM revision against
+`toolchain.lock.json` before atomically updating `build/self/native`.
+A failed run leaves the previous publication in place. `tools/compile.sh`
+uses the published pair, package prefix and runtime archives and requires
+a matching lock file. Rerun `make self` to publish compiler, package or
+runtime changes.
+
+Save this program as `Main.idr` in the checkout.
+
+```idris
+module Main
+
+import Array
+
+main : IO ()
+main = do
+  let xs = Array.fromList [the Int 20, 22]
+  printLn (xs !! [<0] + xs !! [<1])
+```
+
+Compile it with both packages on the search path. The executable prints
+`42` and lives under the source directory.
 
 ```sh
 tools/compile.sh -p idris-linear -p idris-array Main.idr app
 ./build/exec/app
 ```
+
+For development, `make front` builds the hosted frontend and installs
+the local library packages in `build/idris2`. `make build` also builds
+the hosted backend and the native and Wasm64 runtime archives.
+`make self-deps` installs the checker and pipeline packages for self-hosting.
+
+Run the checks separately. `make uop-check` builds and runs the UOp proof
+and kernel checks. `make test` includes those checks and the native contract
+suite. `make wasm-test` uses the hosted pair to compile libraries and runs
+their contracts in Node with Memory64, SIMD128 and tail calls.
 
 ### Native Rust imports
 
@@ -221,13 +262,19 @@ decimal : String -> Double
 decimal text = cast text
 ```
 
-After `make build`, compile the module with the pinned frontend and emitter.
+After `make self`, select the published compiler and its library prefix
+once for both commands.
 
 ```sh
-compiler/front/build/exec/idris-llvm-front --prefix "$PWD/build/idris2" \
+sh -eu <<'SH'
+root=$(pwd -P)
+. tools/toolchain.sh
+use_native_compiler
+"$idris_llvm_front" --prefix "$checkout_prefix" --target wasm64-unknown-unknown \
   --source-dir "$PWD" --total --library Casting.idr -o build/Casting.uir
-compiler/uop/build/exec/idris-llvm --target wasm64-unknown-unknown \
+"$idris_llvm" --target wasm64-unknown-unknown \
   build/Casting.uir -o build/Casting.idr.wasm
+SH
 ```
 
 Each instance runs one synchronous call at a time. The host copies the
@@ -268,8 +315,8 @@ ratios relative to C, and compile times.
 | --- | --- |
 | `compiler/checker/` | QTT dependent type checker (linear-array parser, flat TTC, size-change termination) |
 | `compiler/front/` | Total monomorphizer and `TT -> UOp` lowering |
-| `compiler/uop/` | 45-op `UOp` IR, `%default total` middle-end passes, `UOp.Proof.*`, `UOp.Schedule.*`, `UOp.Emit.*` |
-| `libs/` | Two-host standard libraries (`idris-array` + `Linear.ST`, `idris-linear`, `idris-hash`) |
+| `compiler/uop/` | 44-op `UOp` IR, `%default total` middle-end passes, `UOp.Proof.*`, `UOp.Schedule.*`, `UOp.Emit.*` |
+| `libs/` | Two-host standard libraries (`idris-array` + `Linear.ST`, `idris-linear`, `idris-hash`, `idris-json`) |
 | `packages/rust2idris/` | Rust signature extraction, Idris bindings and native bitcode generation |
 | `runtime/rust/` | Shared freestanding runtime, native entry point, shard pool, I/O reactor and host job runner |
 | `runtime/rust/wasm/` | Wasm64 linear memory, integer operations and host boundary |

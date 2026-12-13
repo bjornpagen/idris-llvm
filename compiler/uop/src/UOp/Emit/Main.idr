@@ -154,16 +154,9 @@ discoverToolchain : IO ToolchainPaths
 discoverToolchain = do
   root  <- discoverRoot
   rtDir <- discoverRuntimeDir root
-  let tc0    = defaultToolchainPaths root
-      gmpDef = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
-  hasGmp <- exists gmpDef
-  pure ({ runtimeArchive := rtDir ++ "/libidris_rt.a"
-        , runtimeBitcode := rtDir ++ "/idris_rt.thin.o"
-        , reactorStack := rtDir ++ "/reactor-stack"
-        , jobsBin := rtDir ++ "/idris-llvm-jobs"
-        , runtimeCheckedArchive := rtDir ++ "/libidris_rt_checked.a"
-        , gmpArchive := if hasGmp then Just gmpDef else Nothing
-        } tc0)
+  let gmp = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
+  hasGmp <- exists gmp
+  pure (MkToolchainPaths (root ++ "/.toolchain/llvm/bin") rtDir (if hasGmp then Just gmp else Nothing))
 
 -- Output sent to stdout must not borrow a filename beside the input. Two
 -- compilers can read the same module, including from a read-only directory.

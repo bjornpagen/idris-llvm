@@ -342,19 +342,6 @@ pub(crate) unsafe fn grow(old: *mut Str, need: usize) -> *mut Str {
     new
 }
 
-// A linked dead cell lives until the end of the region. Its allocation
-// prefix can therefore hold the next address, always below the cursor.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_dying_push(cell: *mut usize, top: usize) -> *mut usize {
-    unsafe { cell.sub(1).write(top) };
-    cell
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_dying_next(cell: *const usize) -> usize {
-    unsafe { cell.sub(1).read() }
-}
-
 pub(crate) unsafe fn allocate(count: usize) -> *mut u8 {
     context(|c| c.cell(count)).unwrap_or_else(|| wasm64::unreachable()) as *mut u8
 }

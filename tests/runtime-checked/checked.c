@@ -19,9 +19,7 @@
  *                    the same box, its memory freed as a nullable token's
  *   checked single   a box held once, released by its claim and freed as a
  *                    token: the claims kept
- *   checked static   a cell of static data, uncounted and read-only, put on
- *                    a dying list as the release of a claim that reached it
- *                    puts it
+ *   checked static   a sized free claimed on an uncounted, read-only cell
  *   checked static-token
  *                    the same static cell, freed directly as a token
  *
@@ -105,10 +103,10 @@ static void leak(void) { (void)box(NULL); }
 
 /* A cell of static data as a constant is laid out: the mark of no count,
  * in read-only memory. */
-static const idris_rt_header staticCell = {IDRIS_RT_START_UNCOUNTED, IDRIS_RT_INFO_UNTAGGED};
+static const idris_rt_header staticCell = {IDRIS_RT_START_UNCOUNTED, UINT32_C(0xffff0000)};
 
-static void dyingStatic(void) {
-  (void)idris_rt_dying_push((idris_rt_header *)&staticCell, NULL);
+static void staticSized(void) {
+  idris_rt_free_sized((idris_rt_header *)&staticCell, sizeof staticCell);
 }
 
 static void staticToken(void) {
@@ -135,7 +133,7 @@ static void body(void) {
   else if (strcmp(mode, "single") == 0)
     single();
   else if (strcmp(mode, "static") == 0)
-    dyingStatic();
+    staticSized();
   else if (strcmp(mode, "static-token") == 0)
     staticToken();
 }

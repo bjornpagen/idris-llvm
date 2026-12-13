@@ -159,6 +159,9 @@ function nested(api) {
   const list = cat(word(1), spine)
   call(0, spine, 1, Buffer.of(1))
   call(1, list, 0, list)
+  // Each owned branch keeps a live leaf pending while releasing the right subtree.
+  call(2, word(depth), 1, Buffer.of(1))
+  call(2, word(0), 0, word(0))
 }
 
 // Adjacent powers test both edges of the immediate range, carry and

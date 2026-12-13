@@ -401,7 +401,7 @@ runPassSuite = do
            Nothing => Left "missing packed layout"
 
   r24 <- case findSum 8 lt of
-           Just se => assertEq "Either i64 Str is Tagged W8, 16B" (Tagged, SLTagged W8, 16) (sumKind se, se.repr, se.maxCellBytes)
+           Just se => assertEq "Either i64 Str is Tagged, 16B" (Tagged, SLTagged, 16) (sumKind se, se.repr, se.maxCellBytes)
            Nothing => Left "missing Either layout"
 
   -- 7. Runtime verification of slot invariants, wire round-trip, and 24-permutation search

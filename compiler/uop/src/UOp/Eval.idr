@@ -1674,7 +1674,7 @@ mutual
       Right (Right (v, h1)) => evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) k h1
   evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SCon sid cid _ finits k) h =
     let inits = lookupFieldInits vEnv finits
-        hmask = holeMaskOf 0 finits
+        hmask = holeMaskOf finits
         (fields, h1) = expandConFields hmask 0 inits h
         (a, h2) = allocCell sid cid fields h1
     in evalRegionTypedS fuel st jEnv lEnv (ECons (VCell a) vEnv) k h2

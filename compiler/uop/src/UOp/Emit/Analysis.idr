@@ -59,7 +59,7 @@ dumpLayoutTable lt =
               SLPureEnum n     => (0, 0, n)
               SLSingle         => (0, 0, 0)
               SLPtrNiche u f n => (u, f, n)
-              SLTagged _       => (0, 0, 0)
+              SLTagged         => (0, 0, 0)
       in "sum #" ++ show si.sumId ++ " [" ++ show (sumKind si) ++ "] maxCell="
          ++ show si.maxCellBytes ++ "B untagged=" ++ show untagged
          ++ " niches=" ++ show niches ++ " (first=" ++ show firstN ++ ")\n"

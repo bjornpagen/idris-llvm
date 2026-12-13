@@ -3,8 +3,6 @@
 //! A native program owns a single snmalloc heap and cache.
 
 use super::heap;
-#[cfg(idris_rt_checked)]
-use super::{FREED, Header};
 use crate::end;
 use core::ptr;
 
@@ -170,30 +168,71 @@ pub(crate) unsafe extern "C" fn cells_held() -> u64 {
     unsafe { CELLS_HELD }
 }
 
+// Every count and tag is a valid live value. The checked allocator keeps
+// the cell's original size class just before its header and clears that
+// word on quarantine. The extra word never enters the size comparison.
+#[cfg(idris_rt_checked)]
+#[inline]
+pub(super) unsafe fn cell_class(cell: *mut u8) -> usize {
+    let size = unsafe { cell.cast::<usize>().sub(1).read() };
+    if size == 0 {
+        end::count_of_dead_cell();
+    }
+    size
+}
+
 #[inline(always)]
 pub(super) unsafe fn new_block(size: usize) -> *mut u8 {
     #[cfg(not(idris_rt_checked))]
     unsafe {
         let cached = cache::pop(size);
-        if !cached.is_null() {
-            return cached;
+        if cached.is_null() {
+            allocate(size)
+        } else {
+            cached
         }
     }
-    let block = unsafe { allocate(size) };
     #[cfg(idris_rt_checked)]
     unsafe {
+        let class = class_size(size);
+        if class < size || class == 0 {
+            end::oom();
+        }
+        let bytes = class
+            .checked_add(size_of::<usize>())
+            .unwrap_or_else(|| end::oom());
+        let base = allocate(bytes).cast::<usize>();
+        base.write(class);
         CELLS_HELD += 1;
+        base.add(1).cast()
     }
-    block
+}
+
+#[inline]
+pub(crate) unsafe fn grow_cell(cell: *mut u8, size: usize) -> *mut u8 {
+    #[cfg(not(idris_rt_checked))]
+    unsafe {
+        reallocate(cell, size)
+    }
+    #[cfg(idris_rt_checked)]
+    unsafe {
+        let held = cell_class(cell);
+        if held == class_size(size) {
+            return cell;
+        }
+        let moved = new_block(size);
+        ptr::copy_nonoverlapping(cell, moved, held.min(size));
+        free_cell(cell);
+        moved
+    }
 }
 
 #[inline]
 pub(crate) unsafe fn free_cell(cell: *mut u8) {
     #[cfg(idris_rt_checked)]
     unsafe {
-        // Keep the address reserved. Every subsequent count sees its mark.
+        cell.cast::<usize>().sub(1).write(0);
         CELLS_HELD -= 1;
-        (*cell.cast::<Header>()).info = FREED;
     }
     #[cfg(not(idris_rt_checked))]
     unsafe {
@@ -205,7 +244,7 @@ pub(crate) unsafe fn free_cell(cell: *mut u8) {
 pub(super) unsafe fn free_sized(cell: *mut u8, size: usize) {
     #[cfg(idris_rt_checked)]
     unsafe {
-        if heap::idris_sn_size(cell) != class_size(size) {
+        if cell_class(cell) != class_size(size) {
             end::allocator_failed(c"freeCellSized size class mismatch".as_ptr());
         }
         free_cell(cell);

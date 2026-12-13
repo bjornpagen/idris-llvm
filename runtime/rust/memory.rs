@@ -21,7 +21,7 @@ pub(crate) use {
     crate::end::oom,
     counting::drop_leaf,
     heap::{initialise, reserve_first},
-    native::{allocate, class_size, free_cell, reallocate, release},
+    native::{allocate, class_size, free_cell, grow_cell, reallocate, release},
 };
 #[cfg(not(target_arch = "wasm64"))]
 use {crate::platform::PAGE, native::new_block};
@@ -43,10 +43,6 @@ struct Header {
 }
 
 const _: () = assert!(size_of::<Header>() == size_of::<usize>());
-#[cfg(not(target_arch = "wasm64"))]
-const TAG_MASK: u32 = u16::MAX as u32;
-#[cfg(idris_rt_checked)]
-const FREED: u32 = !TAG_MASK;
 
 #[inline]
 pub(crate) unsafe fn new_cell(size: usize) -> *mut u8 {

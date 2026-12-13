@@ -478,10 +478,7 @@ emitTag fc nd cell = do
                in do isN <- emitICmp ctx "eq" cell nullPtr; emitSelect ctx isN (ci32 atomId) (ci32 untagged))
               (do asInt <- emitCastInst ctx "ptrtoint" cell lI64
                   foldAtoms ctx asInt fn 0 (filter ctorIsAtom si.ctors) (ci32 untagged))
-          SLTagged _ =>
-            ifST (isNil si.ctors)
-              (loadInv ctx lI32 cell 4 4)
-              (loadWithRange ctx lI32 cell 4 4 True 32 0 (cast (length si.ctors)))
+          SLTagged => loadCtorTag ctx cell si
     _ => failEmitVal ctx ("Op::Tag non-sum operand at v" ++ show nd.nodeId)
   where
     foldAtoms : EmitCtx s -> LlvmVal -> Nat -> Nat -> List CtorLayout -> LlvmVal -> ST s LlvmVal

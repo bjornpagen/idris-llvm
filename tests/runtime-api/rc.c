@@ -104,7 +104,8 @@ static void noOps(void) {
 
 static void balance(void) {
   uint64_t before = live();
-  void *c = prop_cell(16, 7);
+  const uint32_t tag = UINT32_C(0xffff0000);
+  void *c = prop_cell(16, tag);
   check(live() == before + 1, "a new cell is live");
   check(idris_rt_is_unique(c), "a new cell is exclusive");
   for (int i = 0; i < 7; ++i)
@@ -119,6 +120,7 @@ static void balance(void) {
   check(live() == before + 1, "a cell stays live while it has a reference");
   check(idris_rt_last_cell(c) && count(c) == 1, "the last reference's last is true, its count left 1");
   check(live() == before + 1, "last frees nothing: a dead cell is its release's to free");
+  check(header(c)->info == tag, "counting preserves the full constructor tag for release");
   idris_rt_free_token(c);
   check(live() == before, "free_token frees the dead cell");
 }

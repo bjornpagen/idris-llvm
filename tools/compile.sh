@@ -5,7 +5,7 @@
 set -eu
 unset CDPATH
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$(dirname "$0")/.." && pwd -P)
 . "$root/tools/toolchain.sh"
 
 usage() {
@@ -34,6 +34,7 @@ while [ "$remaining" -gt 2 ]; do
 done
 
 [ "$remaining" -eq 2 ] || usage
+use_native_compiler
 src=$1
 out_name=$2
 shift 2
@@ -55,7 +56,6 @@ while [ "$remaining" -gt 0 ]; do
   shift 2
   remaining=$((remaining - 2))
 done
-# Only the fixed flag literals above split into words. The caller may be in
-# a different compiler checkout, so name this one's runtime and toolchain.
+# Only the fixed flag literals above split into words.
 # shellcheck disable=SC2086
-IDRIS_LLVM_ROOT="${IDRIS_LLVM_ROOT:-$root}" "$idris_llvm" "$uir" "$@" $flags ${cgu:+"$cgu"} -o "$exe"
+"$idris_llvm" "$uir" "$@" $flags ${cgu:+"$cgu"} -o "$exe"

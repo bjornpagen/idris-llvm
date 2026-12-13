@@ -506,7 +506,8 @@ data SumRepr : Type where
                {auto 0 hasAtom : LTE 1 nicheCount} ->
                {auto 0 fitsNiche : LTE nicheCount 256} ->
                SumRepr
-  SLTagged   : (tagWidth : Width) -> SumRepr
+  -- Every header-backed discriminant occupies the entire i32 info word.
+  SLTagged   : SumRepr
 
 public export
 Eq SumRepr where
@@ -514,7 +515,7 @@ Eq SumRepr where
   SLPureEnum c1          == SLPureEnum c2          = c1 == c2
   SLSingle               == SLSingle               = True
   SLPtrNiche u1 f1 c1    == SLPtrNiche u2 f2 c2    = u1 == u2 && f1 == f2 && c1 == c2
-  SLTagged w1            == SLTagged w2            = w1 == w2
+  SLTagged               == SLTagged               = True
   _                      == _                      = False
 
 public export
@@ -523,7 +524,7 @@ Show SumRepr where
   show (SLPureEnum c)       = "SLPureEnum(" ++ show c ++ ")"
   show SLSingle             = "SLSingle"
   show (SLPtrNiche u f c)   = "SLPtrNiche(untagged=" ++ show u ++ ", first=" ++ show f ++ ", count=" ++ show c ++ ")"
-  show (SLTagged w)         = "SLTagged(u" ++ show w ++ ")"
+  show SLTagged             = "SLTagged"
 
 public export
 sumLayoutKind : SumRepr -> SumLayoutKind
@@ -531,7 +532,7 @@ sumLayoutKind SLZeroWord         = ZeroWord
 sumLayoutKind (SLPureEnum _)     = Niched
 sumLayoutKind SLSingle           = Single
 sumLayoutKind (SLPtrNiche _ _ _) = Niched
-sumLayoutKind (SLTagged _)       = Tagged
+sumLayoutKind SLTagged           = Tagged
 
 ||| Constructor physical representation: atoms carry zero fields; payload
 ||| constructors carry erased proofs of 8-byte alignment, header-safe
@@ -833,12 +834,6 @@ countCtors i (fs :: rest) =
        [] => (p, S a, sole)
        _  => (S p, a, i)
 
-tagWidthFor : Nat -> Width
-tagWidthFor n =
-  if n <= 256 then W8
-  else if n <= 65536 then W16
-  else W32
-
 public export
 classifySum : List (List Ty) -> SumRepr
 classifySum ctorsList =
@@ -848,13 +843,13 @@ classifySum ctorsList =
      else if payloadCtors == 0 then
        case (decLTE 2 atomCtors, decLTE atomCtors maxPureAtomNiches) of
          (EYes p2, EYes pMax) => SLPureEnum atomCtors {nonTrivial = p2} {fitsGuardPage = pMax}
-         _                    => SLTagged (tagWidthFor numCtors)
+         _                    => SLTagged
      else if numCtors == 1 then SLSingle
      else if payloadCtors == 1 then
        case (decLTE 1 atomCtors, decLTE atomCtors maxCellPointerNiches) of
          (EYes p1, EYes pMax) => SLPtrNiche solePayload 0 atomCtors {hasAtom = p1} {fitsNiche = pMax}
-         _                    => SLTagged (tagWidthFor numCtors)
-     else SLTagged (tagWidthFor numCtors)
+         _                    => SLTagged
+     else SLTagged
 
 finishCtorWith : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> Nat ->
                  (ordered : List (Nat, Ty)) -> Nat -> (packed : PackResult) ->
@@ -887,7 +882,7 @@ buildCtorWith _ srepr cid [] =
         SLPureEnum _     => CRAtomNiched
         SLPtrNiche _ _ _ => CRAtomNiched
         SLSingle         => CRAtomHeader
-        SLTagged _       => CRAtomHeader
+        SLTagged         => CRAtomHeader
   in MkCtorLayout cid crepr
 buildCtorWith rm _ cid logical@(_ :: _) =
   let indexed = indexFields 0 logical

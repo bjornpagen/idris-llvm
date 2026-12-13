@@ -1895,15 +1895,21 @@ arrayBuildGonePostArrays : allowedInPhase PhPostArrays OpArrayBuild = False
 arrayBuildGonePostArrays = Refl
 
 public export
-rcAbsentPreMemory : (allowedInPhase PhPostTRMC OpDup      = False,
-                     allowedInPhase PhPostTRMC OpDrop     = False,
-                     allowedInPhase PhPostTRMC OpIsUnique = False,
-                     allowedInPhase PhPostTRMC OpReset    = False,
-                     allowedInPhase PhPostTRMC OpReuse    = False)
+rcAbsentPreMemory : (allowedInPhase PhPostArrays OpDup      = False,
+                     allowedInPhase PhPostArrays OpDrop     = False,
+                     allowedInPhase PhPostArrays OpIsUnique = False,
+                     allowedInPhase PhPostArrays OpReset    = False,
+                     allowedInPhase PhPostArrays OpReuse    = False)
 rcAbsentPreMemory = (Refl, Refl, Refl, Refl, Refl)
 
 public export
-framesAbsentPreFrames : allowedInPhase PhPostMemory OpFrameOp = False
+holesStartAtTRMC : (allowedInPhase PhPostMemory OpHole = False,
+                    allowedInPhase PhPostTRMC OpHole = True,
+                    allowedInPhase PhPostFrames OpHole = True)
+holesStartAtTRMC = (Refl, Refl, Refl)
+
+public export
+framesAbsentPreFrames : allowedInPhase PhPostTRMC OpFrameOp = False
 framesAbsentPreFrames = Refl
 
 -- Fuel-free Knaster-Tarski convergence proofs on recursive & deeply nested ADTs

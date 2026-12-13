@@ -39,10 +39,16 @@ storeCtorFields ctx cell cl vals skipMask compact = go 0 (length (ctorFields cl)
                   go (S i) rem nextPos
                 _ => recordError ctx.mod "constructor field slot/operand mismatch"
 
-public export storeHeader : EmitCtx s -> LlvmVal -> Nat -> Nat -> Bool -> ST s ()
-storeHeader ctx cell count info invInfo = do
+public export
+storeBufferHeader : EmitCtx s -> LlvmVal -> Nat -> ST s ()
+storeBufferHeader ctx cell count = do
   storeAt ctx (ci32 count) cell 0 4
-  ifST invInfo (storeInv ctx (ci32 info) cell 4 4) (storeAt ctx (ci32 info) cell 4 4)
+  storeAt ctx (ci32 0) cell 4 4
+
+initCtorHeader : EmitCtx s -> LlvmVal -> CtorLayout -> ST s ()
+initCtorHeader ctx cell cl = do
+  storeAt ctx (ci32 1) cell 0 4
+  storeCtorTag ctx cell cl
 
 public export emitCon : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitCon ctx nd srcs = case nd.arg of
@@ -56,7 +62,7 @@ emitCon ctx nd srcs = case nd.arg of
           (ifST (hasNodeFlag nd.flags nfStaticCell && hmask == 0 && length srcs == length (ctorFields cl) && all isConstVal srcs)
              (emitStaticCellConstant ctx.mod cl srcs)
              (do cell <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
-                 storeHeader ctx cell 1 cid True
+                 initCtorHeader ctx cell cl
                  storeCtorFields ctx cell cl srcs hmask True
                  pure cell))
   _ => failEmitVal ctx ("Op::Con missing ArgCon at v" ++ show nd.nodeId)
@@ -74,17 +80,17 @@ emitReuse ctx nd srcs = case (nd.arg, srcs) of
               emitAtomConstant ctx.mod sid cid)
           (ifST (hasNodeFlag nd.flags nfReuseKnownNonNull)
              (do recycled <- emitLaunderInvGroup ctx tok
-                 unlessST (hasNodeFlag nd.flags nfReuseSameCtor) (storeInv ctx (ci32 cid) recycled 4 4)
+                 unlessST (hasNodeFlag nd.flags nfReuseSameCtor) (storeCtorTag ctx recycled cl)
                  storeCtorFields ctx recycled cl fieldVals mask False
                  pure recycled)
              (do hasTok <- emitICmp ctx "ne" tok nullPtr
                  emitIfElseValue ctx hasTok "reuse"
                    (do recycled <- emitLaunderInvGroup ctx tok
-                       unlessST (hasNodeFlag nd.flags nfReuseSameCtor) (storeInv ctx (ci32 cid) recycled 4 4)
+                       unlessST (hasNodeFlag nd.flags nfReuseSameCtor) (storeCtorTag ctx recycled cl)
                        storeCtorFields ctx recycled cl fieldVals mask False
                        pure recycled)
                    (do fresh <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
-                       storeHeader ctx fresh 1 cid True
+                       initCtorHeader ctx fresh cl
                        storeCtorFields ctx fresh cl fieldVals 0 False
                        pure fresh)))
   _ => failEmitVal ctx ("Op::Reuse malformed operands at v" ++ show nd.nodeId)
@@ -209,7 +215,7 @@ emitAlloc ctx nd countVal = do
       totBytes <- emitBinOp ctx "add" (ci64 hdrBytes) payload
       cell <- emitAllocCell ctx totBytes
       let rc = the Nat (if ak == AllocHeapUncounted || ak == AllocArena then 0 else 1)
-      storeHeader ctx cell rc 0 False
+      storeBufferHeader ctx cell rc
       whenST storesLen (storeInv ctx safeCount cell 8 8)
       whenST (needsZeroInit nd.ty) (do p <- gep8 ctx cell hdrBytes; emitMemSetZero ctx p payload 8)
       pure cell

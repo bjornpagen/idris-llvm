@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+set -eu
+exec awk -v count="$1" '/^-- CONSTRUCTORS$/ {
+       fields[2] = "Many -> Many -> Many -> "
+       fields[3] = "Many -> "
+       fields[65535] = "Int -> "
+       fields[65536] = "String -> "
+       fields[65537] = "String -> Many -> "
+       for (i = 0; i < count; i++)
+         printf "  C%d : %sMany\n", i, fields[i]
+       next }
+     { print }' Main.idr.in
