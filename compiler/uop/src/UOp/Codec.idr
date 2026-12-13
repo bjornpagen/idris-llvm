@@ -123,7 +123,7 @@ showFlagBits fl = " flags=0x" ++ pack (hexDigits 4 (cast fl) [])
 showInstruction : Instruction -> Bits16 -> String
 showInstruction ins fl =
   let (attr, other) = case ins of
-        InstCon _ _ _ => (if (fl .&. 1) /= 0 then " static" else "", fl .&. complement 1)
+        InstCon _ _ _ => (if isStaticCellFlag fl then " static" else "", fl .&. complement nfStaticCell)
         InstTailCall _ _ => (if (fl .&. 2) /= 0 then " musttail" else "", fl .&. complement 2)
         _ => ("", fl)
   in opName (instructionOp ins) ++ attr ++ showOperands ins ++ showFlagBits other

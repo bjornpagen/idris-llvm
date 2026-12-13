@@ -56,10 +56,14 @@ emitCon ctx nd srcs = case nd.arg of
     msi <- lookupSum ctx.mod sid
     case msi >>= (\si => map (\cl => (si, cl)) (findCtor cid si)) of
       Nothing => failEmitVal ctx "Op::Con unknown sum/ctor layout"
-      Just (si, cl) =>
+      Just (si, cl) => do
+        -- Ownership has already excluded immortal cells from reference counting.
+        let static = isStaticCellFlag nd.flags
+        let True = not static || (hmask == 0 && length srcs == length (ctorFields cl) && all isConstVal srcs)
+          | False => failEmitVal ctx ("static constructor lost its constant fields at v" ++ show nd.nodeId)
         ifST (ctorIsAtom cl || sumKind si == ZeroWord)
           (emitAtomConstant ctx.mod sid cid)
-          (ifST (hasNodeFlag nd.flags nfStaticCell && hmask == 0 && length srcs == length (ctorFields cl) && all isConstVal srcs)
+          (ifST static
              (emitStaticCellConstant ctx.mod cl srcs)
              (do cell <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
                  initCtorHeader ctx cell cl

@@ -9,6 +9,7 @@ import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
+import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
@@ -16,6 +17,7 @@ import UOp.Pass.Borrow
 import UOp.Pass.Demand
 import UOp.Pass.FoldPlan
 import UOp.Pass.InlineGraph
+import UOp.Pass.StaticPromote
 import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
@@ -131,6 +133,18 @@ caseArms g root p call tag = do
       guard (rn.kind == RgnSwitchArm && rn.parent == Just g.root && null rn.params)
       continuation p.sid call e (filter (\n => n.home == r) g.nodes) rn.stmts rn.term
 
+-- A static field crossing the cut must remain a literal in the worker.
+-- Carrying its address as a parameter would break the enclosing constant.
+captureClosure : FnGraph -> List UOpNode -> List UOpId -> List UOpId -> List UOpNode
+captureClosure g kept pre used = runST (\s => do
+  needed <- newSTBitSet {s} (maxNodeCapI g.nodes)
+  _ <- forEachST used (setBitST needed)
+  defs <- loadNodeTblST kept
+  cells <- staticDependencies (lookupST defs) needed pre
+  _ <- forEachST cells (clearBitST needed . (.nodeId))
+  values <- filterListST (testBitST needed . (.nodeId)) kept
+  pure (values ++ cells))
+
 -- Only closed root suffixes move. Everything evaluated before the call
 -- stays in the caller, including strict computations whose results die.
 plan : FnGraph -> UOpNode -> Producer -> Maybe Transfer
@@ -151,7 +165,7 @@ plan g call p = do
       caseArms g root p call.nodeId tag
     _ => Nothing
   let used = concatMap (\k => concatMap (.src) k.code) ks
-      env = filter (\n => elem n.nodeId used) kept
+      env = captureClosure g kept pre used
       start = { nodes := kept, regions := [{ stmts := pre, term := call.nodeId } root] } g
   pure (Connect call start p env ks)
 
@@ -161,8 +175,9 @@ lower : Transfer -> Either String (FnGraph, FnGraph)
 lower tr = do
   let g = tr.worker.body
   Just root <- pure (fastRootRegion g) | Nothing => Left g.fnName
-  let (lits, rest) = partition (\n => n.op == OpConst) tr.captures
-      stable = mapMaybe (invariant g) (zip [0 .. length root.params] (zip tr.site.src root.params))
+  let (lits, rest) = partition isImmortalVal tr.captures
+      stable = filter (\(v, _) => any (\n => v == n.nodeId) rest)
+                 (mapMaybe (invariant g) (zip [0 .. length root.params] (zip tr.site.src root.params)))
       carry = filter (\n => isNothing (lookupAssoc n.nodeId stable)) rest
       base = maxNodeCapI g.nodes
       arity = length g.params
@@ -171,6 +186,8 @@ lower tr = do
       params = map (\(i, n) => (mkParamNode (base + i) n.ty g.root (arity + i) Owned).node) caps
       extras = map (.nodeId) params
       offset = base + length params
+      constants = map (\n => { nodeId $= (offset +), home := g.root, src $= map (offset +) } n) lits
+      cells = map (.nodeId) (filter (\n => n.op == OpCon) constants)
       moved = map (.nodeId) lits ++ concatMap (\k => map (.nodeId) k.code) tr.branches
       ren = stable ++ zip args extras ++ map (\u => (u, offset + u)) moved
       removed = concatMap (\k => [k.result.cell, k.result.term]) tr.branches
@@ -181,11 +198,10 @@ lower tr = do
                     term := offset + k.term } r
         Nothing => r
       bind : RegionNode -> RegionNode
-      bind = \r => if r.rgnId == g.root then { params $= (++ extras) } r else r
+      bind = \r => if r.rgnId == g.root then { params $= (++ extras), stmts $= (cells ++) } r else r
       err = tr.start.fnName ++ " -> " ++ g.fnName
   InstCall idx nm <- pure tr.site.instr | _ => Left err
   let jump = (mkTermNode tr.site.nodeId 0 TUnit tr.start.root (tr.site.src ++ args) (InstTailCall idx nm)).node
-  let constants = map (\n => { nodeId $= (offset +), home := g.root } n) lits
   blocks <- traverse (move g err ren offset) tr.branches
   let worker = { params $= (++ map (\n => (n.ty, Owned)) carry), retTy := tr.start.retTy,
                  nodes := map recur keep ++ params ++ constants ++ concat blocks, regions := map (bind . fixRegion) g.regions } g
@@ -221,7 +237,7 @@ noDirectReturns : DirectReturns
 noDirectReturns = CheckedReturns SM.empty
 
 allocates : Nat -> UOpNode -> Bool
-allocates sid n = n.ty == TSum sid && (n.op == OpCon || n.op == OpReuse)
+allocates sid n = n.ty == TSum sid && (n.op == OpCon || n.op == OpReuse) && not (isImmortalVal n)
 
 export
 checkDirectReturns : DirectReturns -> UIRModule -> Either String ()

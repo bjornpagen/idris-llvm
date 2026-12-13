@@ -45,8 +45,8 @@ public export
 defaultEmitOptions : TargetProfile -> LlvmEmitOptions
 defaultEmitOptions tp = MkLlvmEmitOptions tp False True (tp.hw.backend == BackendPTX) "a.out" [] []
 
-public export nfStaticCell, nfMustTail, nfGpuKernel, nfTrmcLoop, nfInvariantLoad, nfNoAlias, nfAsyncCopy, nfTensorMma, nfFrameStack : Bits16
-nfStaticCell = 1; nfMustTail = 2; nfGpuKernel = 4; nfTrmcLoop = 8
+public export nfMustTail, nfGpuKernel, nfTrmcLoop, nfInvariantLoad, nfNoAlias, nfAsyncCopy, nfTensorMma, nfFrameStack : Bits16
+nfMustTail = 2; nfGpuKernel = 4; nfTrmcLoop = 8
 nfInvariantLoad = 16; nfNoAlias = 32; nfAsyncCopy = 64; nfTensorMma = 128; nfFrameStack = 256
 
 public export

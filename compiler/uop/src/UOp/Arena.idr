@@ -421,6 +421,19 @@ public export
 (.op) : UOpNode -> Op
 (.op) n = instructionOp n.instr
 
+public export nfStaticCell : Bits16
+nfStaticCell = 1
+
+public export isStaticCellFlag : Bits16 -> Bool
+isStaticCellFlag fl = (fl .&. nfStaticCell) /= 0
+
+||| Only literals and closed, fully initialized static cells outlive the heap.
+public export isImmortalVal : UOpNode -> Bool
+isImmortalVal nd = case nd.instr of
+  InstConst _ => True
+  InstCon _ _ 0 => isStaticCellFlag nd.flags
+  _ => False
+
 public export
 (.arg) : UOpNode -> ArgPayload
 (.arg) n = instructionArg n.instr
@@ -1865,6 +1878,12 @@ checkFnAt ph ix fg families = do
           checkChild rgnMap nd.home RgnWaitResume resR
           checkChild rgnMap nd.home RgnWaitCancel canR
         InstCon sid cid hmask => do
+          if not (isStaticCellFlag nd.flags) then Right ()
+            else if hmask /= 0 then Left (ErrTypeMismatch nd.nodeId "static constructor has uninitialized fields")
+            else checkAll (\u => case nodeAt u nodeMap of
+              Just src => if isImmortalVal src then Right ()
+                else Left (ErrTypeMismatch nd.nodeId ("static constructor depends on dynamic v" ++ show u))
+              Nothing => Left (ErrMissingNode u)) nd.src
           if hmask /= 0 && not (allowedInPhase ph OpHole)
             then Left (ErrPhaseViolation ph OpHole nd.nodeId)
             else Right ()
@@ -2317,7 +2336,7 @@ verifyPerceusWith managed ph sigs fg =
     consumeOwnMap nodeMap u st =
       case SM.lookup u nodeMap of
         Just nd =>
-          if nd.op == OpConst || (nd.op == OpCon && (nd.flags .&. 1) /= 0) then Right st
+          if isImmortalVal nd then Right st
           else if not (managed nd.ty) && not (isStrictlyLinearTy nd.ty) then Right st
           else case SM.lookup u st.owned of
             Just (S Z)     => Right ({ owned := SM.delete u st.owned } st)
@@ -2396,7 +2415,7 @@ verifyPerceusWith managed ph sigs fg =
                   _ => Right (st, memo)
               OpCon => do
                 st1 <- consumeAllOwnMap nodeMap nd.src st
-                Right (if (nd.flags .&. 1) /= 0 || not (managed nd.ty) then st1 else addOwn uid st1, memo)
+                Right (if isImmortalVal nd || not (managed nd.ty) then st1 else addOwn uid st1, memo)
               OpHole =>
                 case (nd.arg, nd.src) of
                   (ArgHole HoleRoot, _) => Right (addOwn uid st, memo)

@@ -24,18 +24,6 @@ import UOp.Pass.Layout
 %hide Prelude.(>>)
 %default total
 
--- Shared ownership classification helpers (used by Borrow, StaticPromote, PerceusLive, Perceus)
-
-public export nfStaticCell : Bits16
-nfStaticCell = 1
-
-public export isStaticCellFlag : Bits16 -> Bool
-isStaticCellFlag fl = (fl .&. nfStaticCell) /= 0
-
-||| Compile-time constants and `.rodata` static cells (`rc == 0`, immortal):
-||| never dup'd, never dropped, never reset, and safe across tail calls.
-public export isImmortalVal : UOpNode -> Bool
-isImmortalVal nd = nd.op == OpConst || (nd.op == OpCon && isStaticCellFlag nd.flags)
 
 -- Several keys can reach one region. A default also receives every constructor
 -- whose key is absent, including atoms that have no entry in a reuse-size table.

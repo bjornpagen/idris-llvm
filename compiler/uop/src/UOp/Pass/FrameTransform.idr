@@ -18,6 +18,7 @@ import UOp.Types
 import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.STTables
+import UOp.Pass.StaticPromote
 import UOp.Pass.TailLoop
 
 %hide Prelude.(>>)
@@ -288,13 +289,18 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
             unlessST sInTd $ do
               mSn <- lookupNodeST callerArena u
               whenJustST mSn (\sn =>
-                ifST (sn.op == OpConst)
+                ifST (isImmortalVal sn)
                   (setBitST constBS u)
                   (do seen <- testBitST capBS u
                       unlessST seen $ do
                         setBitST capBS u
                         _ <- pushSTVec capsVec u
                         pure ()))))
+
+      -- A suspended caller can only pass dynamic values in frame slots.
+      -- Rebuild the entire closed constant expression at the continuation root.
+      spines <- readSTRef outerSpines
+      statics <- staticDependencies (lookupNodeST callerArena) constBS (concat spines)
 
       -- `tailDef U caps U remat` is invariant as captures move to `remat`, so one pass is exact.
       rematBS <- newSTBitSet nCap
@@ -385,13 +391,18 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
             _ => pure ()))
 
       clonedIds <- newSTVec 16
+      staticStmts <- mapListST (\nd => do
+        nid <- cloneFrameNodeST contArena 0 nd
+        insertNatMap nodeRemap nd.nodeId nid
+        _ <- pushSTVec clonedIds nid
+        pure nid) statics
       forEachST fg0.nodes (\nd =>
         whenST (nd.nodeId /= callId) $ do
           inTd <- testBitST tailDefBS nd.nodeId
           inCs <- testBitST constBS   nd.nodeId
           inRm <- testBitST rematBS   nd.nodeId
-          whenST (inTd || inCs || inRm) $ do
-            h   <- lookupNatMapOr rgnRemap nd.home 0
+          whenST (inTd || (inCs && nd.op == OpConst) || inRm) $ do
+            h <- ifST inCs (pure 0) (lookupNatMapOr rgnRemap nd.home 0)
             nid <- cloneFrameNodeST contArena h nd
             insertNatMap nodeRemap nd.nodeId nid
             _ <- pushSTVec clonedIds nid
@@ -410,7 +421,6 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
       -- Import declarations in lexical order. A join can jump to an
       -- earlier join, and nested declarations already travel with their
       -- parent region. A jump discovers a target but never owns it.
-      spines <- readSTRef outerSpines
       joinStmtsVec <- newSTVec 4
       forEachST spines (\ss => forEachST ss (\u => do
         mNd <- lookupNodeST callerArena u
@@ -428,7 +438,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
       termMapped  <- lookupNatMapOr nodeRemap rn.term rn.term
       mContR0 <- lookupRegionST contArena 0
       whenJustST mContR0 (\r0 =>
-        putRegionST contArena ({ stmts := joinStmts ++ afterMapped, term := termMapped } r0))
+        putRegionST contArena ({ stmts := staticStmts ++ joinStmts ++ afterMapped, term := termMapped } r0))
 
       forRangeST 0 tRgnLen (\i => do
         mCr <- readSTVec tailRgnsVec i

@@ -28,6 +28,21 @@ public export
 setStaticFlag : Bits16 -> Bits16
 setStaticFlag fl = fl .|. nfStaticCell
 
+||| A static cell is a closed constant expression. Traverse a cut's lexical
+||| prefix backwards to close the needed set over its fields. The returned
+||| cells run in definition order, with their literals marked in needed.
+export
+staticDependencies : (UOpId -> ST s (Maybe UOpNode)) -> STBitSet s -> List UOpId -> ST s (List UOpNode)
+staticDependencies nodeAt needed spine = do
+  cells <- newSTRef []
+  forEachST (reverse spine) (\u => do
+    True <- testBitST needed u | False => pure ()
+    Just n <- nodeAt u | Nothing => pure ()
+    whenST (n.op == OpCon && isImmortalVal n) $ do
+      forEachST n.src (setBitST needed)
+      modifySTRef cells (n ::))
+  readSTRef cells
+
 -- Cached per-module promise-free `STBitSet` (De Morgan dual of `coveredPromise`).
 -- Bit `sid` is 1 iff `sid` is a known sum in `env.sums` with no `in_place`
 -- promise and no reachable `in_place` / `TLArray` field. Unknown sums (and
@@ -123,7 +138,7 @@ promoteFnST pf fg =
         OpConst => setBitST known nd.nodeId
         OpReset => case nd.src of (x :: _) => setBitST resets x; [] => pure ()
         OpCon =>
-          ifST (isStaticCellFlag nd.flags)
+          ifST (isImmortalVal nd)
             (setBitST known nd.nodeId)
             (case nd.arg of
                ArgCon _ _ 0 => do
