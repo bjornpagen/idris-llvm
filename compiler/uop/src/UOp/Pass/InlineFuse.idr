@@ -6,6 +6,7 @@ module UOp.Pass.InlineFuse
 
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -128,8 +129,8 @@ routeExits tenv w f output rest exits slot = do
   let extra = mint (maxNodeCapI f.nodes) (length f.params) rest
       ids = map (.nodeId) extra
       entry = { params $= (++ ids) } root
-      returns = map (\(e, target) => (e.term, (e.result, target))) exits
-      change = \n => case lookupAssoc n.nodeId returns of
+      returns = SM.fromList (map (\(e, target) => (e.term, (e.result, target))) exits)
+      change = \n => case SM.lookup n.nodeId returns of
         Nothing => n
         Just (result, target) =>
           let argv = take slot ids ++ actuals [result] ++ drop slot ids

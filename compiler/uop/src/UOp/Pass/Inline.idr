@@ -144,13 +144,17 @@ splice scope caller cal n expansion = do
 Action : Type
 Action = (Nat, Maybe Nat)
 
+-- A leaf removes a direct call without adding one. It can reappear when
+-- inlining another case block exposes an independent call to the same leaf.
+data Progress = Stable | FewerCalls | Expanded
+
 record Sweep (0 s : Type) where
   constructor Scanning
   scope : BodyIndex s
   current : STRef s FnGraph
   prior : SM.SortedMap Action ()
   history : STRef s (SM.SortedMap Action ())
-  changed : STRef s Bool
+  changed : STRef s Progress
 
 visit : STInlineEnv s -> Nat -> Sweep s -> Maybe KnownArm -> UOpId -> ST s ()
 visit env owner sweep arm u = do
@@ -170,31 +174,35 @@ visit env owner sweep arm u = do
     | Nothing => pure ()
   let label : Action
       label = (ci, case choice of Body _ => Nothing; Arm c _ _ => Just c)
+      leaf = case choice of
+        Body _ => info.isLeafTiny1Rgn || info.isLeafTinySwitch
+        Arm _ _ _ => False
   -- Every sibling in the snapshot sees the same history. Only a descendant
   -- exposed by this expansion can re-enter the action on a later sweep.
-  unlessST (isJust (SM.lookup label sweep.prior)) (do
+  whenST (leaf || isNothing (SM.lookup label sweep.prior)) (do
     Just out <- splice sweep.scope caller cal n choice | Nothing => pure ()
     let retire = case choice of Body unique => unique; Arm _ _ _ => False
     retireOrDecST env ci retire (drop (length caller.nodes) out.nodes)
     modifySTRef env.statsRef (\a => case choice of
       Arm _ _ _ => { armsPeeled $= S } a
       Body _ => if tail then { tailCallsInlined $= S } a else { callsInlined $= S } a)
-    modifySTRef sweep.history (SM.insert label ())
-    writeSTRef sweep.changed True
+    ifST leaf
+      (modifySTRef sweep.changed (\p => case p of Stable => FewerCalls; _ => p))
+      (modifySTRef sweep.history (SM.insert label ()) >> writeSTRef sweep.changed Expanded)
     writeSTRef sweep.current out
     refresh sweep.scope out)
 
 -- Process every site in the snapshot, even when an earlier splice moves
 -- it to a join. Only a new action can expose another set of sites.
-sweepCaller : TypeEnv -> STInlineEnv s -> Nat -> STRef s (SM.SortedMap Action ()) -> Sites -> ST s Bool
+sweepCaller : TypeEnv -> STInlineEnv s -> Nat -> STRef s (SM.SortedMap Action ()) -> Sites -> ST s Progress
 sweepCaller tenv env i history sites = do
-  Just f <- lookupST env.fnsTbl i | Nothing => pure False
-  True <- pure (case sites of LocalCalls => any isCallNode f.nodes; _ => True) | False => pure False
+  Just f <- lookupST env.fnsTbl i | Nothing => pure Stable
+  True <- pure (case sites of LocalCalls => any isCallNode f.nodes; _ => True) | False => pure Stable
   ns <- loadNodeTblST f.nodes
   rs <- loadRgnTblST f.regions
   prior <- readSTRef history
   current <- newSTRef f
-  changed <- newSTRef False
+  changed <- newSTRef Stable
   let sweep = Scanning (IndexedBody ns rs) current prior history changed
   case sites of
     LocalCalls => forEachST f.regions (\r => do
@@ -203,7 +211,7 @@ sweepCaller tenv env i history sites = do
     Inherited atoms _ => forEachST atoms (\a => visit env i sweep (Just a) a.site)
   progress <- readSTRef changed
   (body, tagged) <- map (applyTags sites) (readSTRef current)
-  ifST (progress || tagged) (do
+  ifST (case progress of Stable => tagged; _ => True) (do
     subCallCountsST env body.nodes
     (clean, m, j) <- cleanupAfterInlineST tenv env.sumTbl body
     addCallCountsST env clean.nodes
@@ -211,7 +219,7 @@ sweepCaller tenv env i history sites = do
     info <- classifyFnST clean
     insertST env.infoTbl i info
     modifySTRef env.statsRef (\a => { memosInlined $= (+ m), joinsSimplified $= (+ j) } a)
-    pure True) (pure False)
+    pure progress) (pure Stable)
 
 -- Memoize only data constructors and their projections. Unknown operands
 -- leave the corresponding fields opaque. A function's SSA graph bounds any
@@ -315,18 +323,28 @@ runInlinePeelST : TypeEnv -> STInlineEnv s -> List (List Nat) -> ST s ()
 runInlinePeelST tenv env components = do
   -- During one caller's expansion every other body is fixed or retired.
   -- Each has at most one root switch and one complete-body action. Each
-  -- successful sweep consumes at least one distinct action. The last
-  -- sweep observes stability, without allocating the Cartesian product.
+  -- expanding sweep consumes at least one distinct action. Between them
+  -- each leaf-only sweep strictly decreases the current number of calls.
   let width = foldl (\n, (_, ctors) => max n (length ctors)) 0 env.sums
       actions = env.fnCount * S width
   forEachST components (\component => forEachST component (\i => do
     history <- newSTRef (the (SM.SortedMap Action ()) SM.empty)
-    whileFuelST (S actions) (sweepCaller tenv env i history LocalCalls)))
+    whileFuelST (S actions) (do
+      Just g <- lookupST env.fnsTbl i | Nothing => pure False
+      expand history i g.nodes)))
   pending <- supplies env components
   forEachST pending (\(i, atoms) => do
     history <- newSTRef (the (SM.SortedMap Action ()) SM.empty)
     _ <- sweepCaller tenv env i history atoms
     pure ())
+  where
+    expand : STRef s (SM.SortedMap Action ()) -> Nat -> List UOpNode -> ST s Bool
+    expand _ _ [] = pure False
+    expand history i (_ :: rest) = do
+      case !(sweepCaller tenv env i history LocalCalls) of
+        Stable => pure False
+        Expanded => pure True
+        FewerCalls => expand history i rest
 
 ||| A constructor plan is required even for a module with no eligible sites.
 export
@@ -348,7 +366,7 @@ inlineModuleWithStats tenv plan = runST (\s => do
   initFns <- toListSTVec initFnsVec
   j0      <- readSTRef j0Ref
   (env, components) <- buildInitialEnvST ({ fns := initFns } mod0) sumTbl
-               ({ joinsSimplified := j0 } (constructorStats plan)) (fixedFunctions plan)
+               ({ joinsSimplified := j0 } (constructorStats plan)) (originalCount plan) (fixedFunctions plan)
   runInlinePeelST tenv env components
   mod2 <- compactLiveFunctionsST env
   finalVec  <- newSTVec (length mod2.fns)

@@ -116,9 +116,9 @@ emitDropST env home val outStmts = do
     nid <- appendNodeST env 0 TUnit home [val] (InstDrop (dropKindForTy vn.ty))
     modifySTRef env.counters.dropsRef S; _ <- pushSTVec outStmts nid; pure ())
 
-runPerceusForScopeST : StrMap (List (Ty, OwnershipMode)) -> FnIndexST s -> FnMutEnv s -> RegionId -> ST s ()
-runPerceusForScopeST fnParamsMap idx env scopeRoot = do
-  sc <- analyzePerceusScopeST fnParamsMap idx scopeRoot
+runPerceusForScopeST : CallFacts -> FnIndexST s -> FnMutEnv s -> RegionId -> ST s ()
+runPerceusForScopeST calls idx env scopeRoot = do
+  sc <- analyzePerceusScopeST calls idx scopeRoot
   let nCap = idx.nodeCap
   ownedAtEntry <- newSTTable idx.rgnCap; hasEntry <- newSTBitSet idx.rgnCap; queued <- newSTBitSet idx.rgnCap
   qVec <- newSTVec (max 4 (length sc.scopeRgns)); qHead <- newSTRef (the Nat 0)
@@ -631,16 +631,17 @@ updateRegionInList : RegionNode -> List RegionNode -> List RegionNode
 updateRegionInList rn [] = [rn]
 updateRegionInList rn (x :: xs) = if x.rgnId == rn.rgnId then rn :: xs else x :: updateRegionInList rn xs
 
-public export
-eliminateDeadParams : UIRModule -> UIRModule
-eliminateDeadParams mod =
+prepareCalls : UIRModule -> (DropOrder, UIRModule)
+prepareCalls mod =
   let tenv = moduleTypeEnv mod
       drops = computeDropMap tenv
+      order = dropOrder tenv drops mod
       -- A closure or memo can own a resource absent from its result type.
       hiddenDrop : FnGraph -> Bool
       hiddenDrop fg = any (\nd => nd.home /= fg.root && nd.op == OpParam &&
                               hasEffectfulDropWithMap tenv drops nd.ty) fg.nodes
-  in if isNil mod.fns || any hiddenDrop mod.fns then mod
+      captured = case order of SilentDrops => False; ObservableDrops => any hiddenDrop mod.fns
+  in (order, if isNil mod.fns || captured then mod
   else runST (\s => do
     let demands = observeCalls mod
     fnsRef <- newSTRef {s} mod.fns
@@ -691,7 +692,7 @@ eliminateDeadParams mod =
         writeSTRef fnsRef (map (\fg => { nodes := map (stripNode sm) fg.nodes } fg) fns1)
         pure True
     fns' <- readSTRef fnsRef
-    pure ({ fns := fns' } mod))
+    pure ({ fns := fns' } mod)))
   where
     stripNode : StrMap (Nat, List Bool) -> UOpNode -> UOpNode
     stripNode sm nd = case nd.arg of
@@ -699,6 +700,10 @@ eliminateDeadParams mod =
         Just (kLen, keep) => if length nd.src == kLen then { src := filterByMask keep nd.src } nd else nd
         Nothing => nd
       _ => nd
+
+public export
+eliminateDeadParams : UIRModule -> UIRModule
+eliminateDeadParams = snd . prepareCalls
 
 -- 4. Uniqueness promise verification (`in_place` / `Unique` parameter checks)
 
@@ -978,30 +983,30 @@ checkUniquenessPromises mod =
 
 -- 5. Top-level memory pass orchestration
 
-runPerceusOnFnST : StrMap (List (Ty, OwnershipMode)) -> STTable s SumLayoutInfo -> Nat ->
+runPerceusOnFnST : CallFacts -> STTable s SumLayoutInfo -> Nat ->
                    STTable s (SumReuseInfoST s) -> MemCounters s -> FnGraph -> ST s FnGraph
-runPerceusOnFnST fnParamsMap sumTbl sumCap reuseTbl counters fg0 =
+runPerceusOnFnST calls sumTbl sumCap reuseTbl counters fg0 =
   ifST (isNil fg0.nodes || isNil fg0.regions) (pure fg0) $ do
     fg1 <- anchorFloatingHeapReadsST sumTbl fg0
     idx <- buildFnIndexST sumTbl sumCap fg1
     nxtRef <- newSTRef idx.nodeCap; newVec <- newSTVec 32
     let env = MkFnMutEnv fg1.retTy idx.nodeTbl idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap counters
     let isoRoots = map (.rgnId) (filter (\rn => rn.rgnId /= fg1.root && isIsolatedMemRegion rn.kind) fg1.regions)
-    forEachST (fg1.root :: isoRoots) (runPerceusForScopeST fnParamsMap idx env)
+    forEachST (fg1.root :: isoRoots) (runPerceusForScopeST calls idx env)
     runReusePairingOnEnvST env reuseTbl (map (.rgnId) fg1.regions)
     materializeFnST fg1 idx.nodeTbl idx.rgnTbl newVec
 
-runMemoryModule : UIRModule -> LayoutTable -> Nat -> (UIRModule, MemoryStats)
-runMemoryModule mod layouts borrowCnt =
+runMemoryModule : DropOrder -> UIRModule -> LayoutTable -> Nat -> (UIRModule, MemoryStats)
+runMemoryModule order mod layouts borrowCnt =
   if isNil mod.fns then (mod, { borrowParams := borrowCnt } zeroMemoryStats)
   else runST (\s => do
     (sumTbl, sumCap) <- buildSumLayoutTblST {s} layouts
     reuseTbl <- buildReuseTableST sumTbl sumCap layouts
     counters <- newMemCounters zeroMemoryStats
-    let fnParamsMap = buildFnParamsMap mod
+    let calls = Calls (buildFnParamsMap mod) order
     outFns <- newSTVec (length mod.fns)
     forEachST mod.fns (\fg => do
-      fg' <- runPerceusOnFnST fnParamsMap sumTbl sumCap reuseTbl counters fg
+      fg' <- runPerceusOnFnST calls sumTbl sumCap reuseTbl counters fg
       _ <- pushSTVec outFns fg'; pure ())
     fns' <- toListSTVec outFns; st <- readMemStats borrowCnt counters
     pure ({ fns := fns' } mod, st))
@@ -1012,9 +1017,10 @@ runMemoryModule mod layouts borrowCnt =
 public export
 runMemoryPassWithStats : UIRModule -> LayoutTable -> (UIRModule, MemoryStats)
 runMemoryPassWithStats mod layouts =
-  let mod0 = exposeTailCalls (eliminateDeadParams mod)
+  let (order, stripped) = prepareCalls mod
+      mod0 = exposeTailCalls order stripped
       (mod1, bCount) = runBorrowInference mod0 layouts
-  in runMemoryModule mod1 layouts bCount
+  in runMemoryModule order mod1 layouts bCount
 
 public export
 runMemoryPass : UIRModule -> LayoutTable -> UIRModule

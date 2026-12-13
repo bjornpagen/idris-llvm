@@ -21,6 +21,18 @@ import UOp.Wire
 %hide Prelude.(>>)
 %default total
 
+-- A projected field can borrow an owner with a different drop effect.
+-- Even another caller may change which side drops it when inference
+-- links their modes. Include captured values hidden by a memo's result.
+public export
+data DropOrder = SilentDrops | ObservableDrops
+
+export
+dropOrder : TypeEnv -> SM.SortedMap Nat Bool -> UIRModule -> DropOrder
+dropOrder env drops m =
+  if any (\f => any (hasEffectfulDropWithMap env drops . (.ty)) f.nodes) m.fns
+     then ObservableDrops else SilentDrops
+
 -- Self tail edges preserve the boundary. A regular recursive call observes
 -- its own result, and a tail caller requires the original return convention.
 record Uses where

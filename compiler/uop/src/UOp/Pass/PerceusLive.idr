@@ -17,6 +17,7 @@ import UOp.Types
 import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
+import UOp.Pass.Demand
 
 %hide Prelude.(>>)
 %default total
@@ -449,10 +450,10 @@ discoverScopeRgnsST idx rootR = do
 
 -- Precomputed per-scope region summaries & cross-region field promotion
 
-reusableConSumId : UOpNode -> Maybe Nat
-reusableConSumId nd = case (nd.op, nd.arg) of
-  (OpCon, ArgCon sid _ 0) => if not (isStaticCellFlag nd.flags) then Just sid else Nothing
-  _                       => Nothing
+reusableCon : UOpNode -> Maybe (Nat, Nat)
+reusableCon nd = case nd.instr of
+  InstCon sid ctor 0 => if isStaticCellFlag nd.flags then Nothing else Just (sid, ctor)
+  _ => Nothing
 
 regionOutTargetsST : STTable s UOpNode -> RegionNode -> ST s (List RegionId)
 regionOutTargetsST nodeTbl rn = do
@@ -471,15 +472,24 @@ dropLE : Nat -> List Nat -> List Nat
 dropLE _ [] = []
 dropLE bound (x :: xs) = if x <= bound then dropLE bound xs else x :: xs
 
-promoteFieldsInScopeST : FnIndexST s -> List RegionId -> STBitSet s -> STBitSet s -> STBitSet s -> ST s ()
-promoteFieldsInScopeST idx scopeRgns scopeSet callMoves promSet = do
+promoteFieldsInScopeST : DropOrder -> FnIndexST s -> List RegionId -> STBitSet s -> STBitSet s -> STBitSet s -> ST s ()
+promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
   rgnHasCall <- newSTBitSet idx.rgnCap; rgnConSums <- newSTTable idx.rgnCap
+  rebuilt <- newSTBitSet idx.nodeCap
   useRgnsByVal <- newSTTable idx.nodeCap; rgnOutTgts <- newSTTable idx.rgnCap
   forEachST scopeRgns (\r => do
     mNodes <- lookupST idx.nodesByRgn r
     whenJustST mNodes (\rNodes => forEachST rNodes (\nd => do
       whenST (nd.op == OpCall) (setBitST rgnHasCall nd.home)
-      whenJustST (reusableConSumId nd) (\sid => modifyST rgnConSums nd.home (\cur => Just (sid :: fromMaybe [] cur)))
+      whenJustST (reusableCon nd) (\(sid, ctor) => do
+        modifyST rgnConSums nd.home (\cur => Just (sid :: fromMaybe [] cur))
+        -- A descendant rebuilding a record from its own fields can reuse
+        -- that record even when the surrounding container has a different type.
+        forEachST nd.src (\u => do
+          Just (MkUOpNode _ _ _ _ [v] (InstField s c _)) <- lookupST idx.nodeTbl u | _ => pure ()
+          whenST (s == sid && c == ctor) $ do
+            Just origin <- lookupST idx.nodeTbl v | Nothing => pure ()
+            whenST (origin.home /= r) (setBitST rebuilt v)))
       forEachST nd.src (\s => modifyST useRgnsByVal s (\cur =>
         case cur of Just (h :: t) => if h == nd.home then cur else Just (nd.home :: h :: t); _ => Just [nd.home]))))
     mRn <- lookupST idx.rgnTbl r
@@ -535,7 +545,7 @@ promoteFieldsInScopeST idx scopeRgns scopeSet callMoves promSet = do
           whenJustST mNd (\nd => do
             forEachST nd.src (\u => do prev <- lookupST lastUse u; whenST (isNothing prev) (insertST lastUse u j))
             whenST (nd.op == OpCall) (modifySTRef callsRef (j ::))
-            whenJustST (reusableConSumId nd) (\sumId => modifyST consAsc sumId (\cur => Just (j :: fromMaybe [] cur))))
+            whenJustST (reusableCon nd) (\(sumId, _) => modifyST consAsc sumId (\cur => Just (j :: fromMaybe [] cur))))
           writeSTRef jRef (minus j 1))
         mTn <- lookupST idx.nodeTbl rn.term; let termSrc = maybe [] (.src) mTn
         let usedAtOrAfter : Nat -> UOpId -> ST s Bool
@@ -591,7 +601,11 @@ promoteFieldsInScopeST idx scopeRgns scopeSet callMoves promSet = do
                       Nothing => pure False
                       Just fcl => do hit <- crosses fcl; ifST hit (pure True) (crosses (S fcl))
                     dCon <- case cSum of Just sid => testBitST descConSums sid; Nothing => pure False
-                    pDesc <- ifST (descHasCall || dCon || moves) (crosses stmtLen) (pure False)
+                    -- Promoting a child may release its container and siblings earlier.
+                    rebuild <- case order of
+                      SilentDrops => testBitST rebuilt fid
+                      ObservableDrops => pure False
+                    pDesc <- ifST (descHasCall || dCon || rebuild || moves) (crosses stmtLen) (pure False)
                     whenST (pCon || pCall || pDesc) (setBitST promSet fid)
                 _ => pure ()))))
   where
@@ -666,11 +680,17 @@ computeLiveInFixpointST idx sc = do
                 q <- testBitST inQueue p; unlessST q (setBitST inQueue p >> (do _ <- pushSTVec workVec p; pure ()))))))
         pure True
 
+public export
+record CallFacts where
+  constructor Calls
+  modes : StrMap (List (Ty, OwnershipMode))
+  cleanup : DropOrder
+
 ||| Full scope analysis in `Linear.ST`: scope discovery, `OpLoad` + cross-region
 ||| `OpField` ownership promotion, cached operand roles, and worklist liveness fixpoint.
 public export
-analyzePerceusScopeST : StrMap (List (Ty, OwnershipMode)) -> FnIndexST s -> RegionId -> ST s (PerceusScopeST s)
-analyzePerceusScopeST fnParamsMap idx scopeRoot = do
+analyzePerceusScopeST : CallFacts -> FnIndexST s -> RegionId -> ST s (PerceusScopeST s)
+analyzePerceusScopeST calls idx scopeRoot = do
   (scopeRgns, scopeSet) <- discoverScopeRgnsST idx scopeRoot
   scheduled <- newSTBitSet idx.nodeCap
   forEachST scopeRgns (\r => do mRn <- lookupST idx.rgnTbl r; whenJustST mRn (\rn => forEachST rn.stmts (setBitST scheduled)))
@@ -682,11 +702,11 @@ analyzePerceusScopeST fnParamsMap idx scopeRoot = do
       classifyOne u = do
         mNd <- lookupST idx.nodeTbl u
         whenJustST mNd (\nd => do
-          roles <- classifyNodeOperandsST fnParamsMap idx scheduled vis dirty stk consVec borVec nd
+          roles <- classifyNodeOperandsST calls.modes idx scheduled vis dirty stk consVec borVec nd
           whenST (nd.op == OpCall || nd.op == OpTailCall) (forEachST roles.consumed (setBitST callMoves))
           insertST rolesTbl u roles)
   forEachST scopeRgns (\r => do mRn <- lookupST idx.rgnTbl r; whenJustST mRn (\rn => forEachST rn.stmts classifyOne >> classifyOne rn.term))
-  promoteFieldsInScopeST idx scopeRgns scopeSet callMoves promSet
+  promoteFieldsInScopeST calls.cleanup idx scopeRgns scopeSet callMoves promSet
   liveInTbl <- newSTTable idx.rgnCap
   let sc = MkPerceusScopeST scopeRoot scopeRgns scopeSet promSet scheduled rolesTbl liveInTbl
   computeLiveInFixpointST idx sc

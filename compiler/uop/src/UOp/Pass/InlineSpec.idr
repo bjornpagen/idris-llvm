@@ -25,22 +25,26 @@ import UOp.Wire
 %hide Prelude.(>>)
 %default total
 
--- Original indices remain stable until final inline compaction. Appended
--- workers are private. Keep only the fixed roots, not the input graph.
+-- The original prefix carries source obligations. A worker appended to
+-- represent an intermediate continuation may have no caller at all.
 export
-data ConstructorPlan = Planned UIRModule InlineStats (List Nat)
+data ConstructorPlan = Planned UIRModule InlineStats Nat (List Nat)
 
 export
 plannedConstructors : ConstructorPlan -> UIRModule
-plannedConstructors (Planned m _ _) = m
+plannedConstructors (Planned m _ _ _) = m
 
 export
 constructorStats : ConstructorPlan -> InlineStats
-constructorStats (Planned _ stats _) = stats
+constructorStats (Planned _ stats _ _) = stats
+
+export
+originalCount : ConstructorPlan -> Nat
+originalCount (Planned _ _ n _) = n
 
 export
 fixedFunctions : ConstructorPlan -> List Nat
-fixedFunctions (Planned _ _ fixed) = fixed
+fixedFunctions (Planned _ _ _ fixed) = fixed
 
 export
 passesToUniqueParam : (Ty -> UOpId -> Bool) -> List (Ty, OwnershipMode) -> List UOpId -> Bool
@@ -95,15 +99,24 @@ record Consumer where
 Key : Type
 Key = (Nat, List (Maybe (Nat, Nat)))
 
+-- A continuation is identified by the consumer ABI, the producer and
+-- the slot fed by its result. Actual node ids stay in the caller.
+record Route where
+  constructor Routed
+  target : Worker
+  next : Maybe Consumer
+
 record Planner (0 s : Type) where
   constructor Search
   env : TypeEnv
   demands : Demands
   drops : SM.SortedMap Nat Bool
+  cleanup : DropOrder
   sums : STTable s (List (List Ty))
   originals : SM.SortedMap String (Nat, FnGraph)
   consumers : STTable s (Maybe Consumer)
   selected : STRef s (SM.SortedMap Key Worker)
+  routes : STRef s (SM.SortedMap (Nat, Nat, Key) (Maybe Route))
   workers : STVec s FnGraph
   nextId : STRef s Nat
   stats : STRef s InlineStats
@@ -221,7 +234,7 @@ argument st scope (Just slot, u) = do
 
 -- The worker set grows monotonically. A hit shares a complete ABI and
 -- never appends an entry or reprocesses its body.
-register : Planner s -> (Worker -> ST s (Maybe FnGraph)) -> ST s (Maybe Worker)
+register : Planner s -> (Worker -> ST s (Maybe FnGraph)) -> ST s (Maybe (Worker, FnGraph))
 register st build = do
   i <- readSTRef st.nextId
   let w = AtWorker i ("__idris_demand_" ++ show i)
@@ -231,7 +244,7 @@ register st build = do
           | Nothing => do writeSTRef st.error (Just ("cannot lower worker " ++ w.name)); pure Nothing
         _ <- pushSTVec st.workers f
         writeSTRef st.nextId (S i)
-        pure (Just w))
+        pure (Just (w, f)))
 
 request : Planner s -> Consumer -> List Argument -> ST s (Maybe Worker)
 request st cal args = do
@@ -240,28 +253,53 @@ request st cal args = do
   case SM.lookup key known of
     Just w => pure (Just w)
     Nothing => do
-      Just w <- register st (\w => specializeST st.env st.sums w cal.body args)
+      Just (w, _) <- register st (\w => specializeST st.env st.sums w cal.body args)
         | Nothing => pure Nothing
       writeSTRef st.selected (SM.insert key w known)
       modifySTRef st.stats (\a => { specsCreated $= S } a)
       pure (Just w)
 
--- A producer with a sole incoming call can contribute each exit exactly
--- once. Its successful returns must all supply a known constructor.
+-- A tail call to a constructor-only function is itself a constructor exit.
+-- Its formals must be forwarded exactly once, in declaration order. There
+-- is no body to inline and no expression to move across the transfer.
+tailResult : Planner s -> UOpNode -> Maybe UOpNode
+tailResult st site = do
+  InstTailCall _ name <- pure site.instr | _ => Nothing
+  Just (_, g) <- pure (SM.lookup name st.originals) | Nothing => Nothing
+  [r] <- pure g.regions | _ => Nothing
+  [v] <- pure r.stmts | _ => Nothing
+  Just ret <- pure (lookupNode r.term g.nodes) | Nothing => Nothing
+  Just box <- pure (lookupNode v g.nodes) | Nothing => Nothing
+  InstCon _ _ 0 <- pure box.instr | _ => Nothing
+  True <- pure (privateBoundary st.demands name && site.flags == 0 && ret.instr == InstReturn &&
+         ret.src == [v] && box.src == r.params && length r.params == length site.src &&
+         all (\(t, mode) => mode /= Borrow && movable st t) g.params &&
+         (not (hasUniqueSumParam g.params) || (classifyFn g).isLeafTiny1Rgn)) | False => Nothing
+  pure ({ src := site.src } box)
+
 producerExits : Planner s -> Slot -> FnGraph -> ST s (Maybe (List ConstructorExit))
 producerExits st slot f =
-  ifST (f.retTy /= TSum slot.sumId || not (soleConsumer st.demands f.fnName) ||
-        any (\n => n.op == OpTailCall) f.nodes ||
+  ifST (f.retTy /= TSum slot.sumId || not (privateBoundary st.demands f.fnName) ||
+        not (all (movable st . fst) f.params) ||
         any (\r => not (elem r.kind [RgnFnBody, RgnSwitchArm, RgnJoin])) f.regions)
     (pure Nothing) (do
-      scope <- indexScope f
-      let ends = filter (\n => n.op == OpReturn) f.nodes
-      ifST (null ends) (pure Nothing) (mapStrictST (exit scope) ends))
+      let ends = filter (\n => n.op == OpReturn || n.op == OpTailCall) f.nodes
+      -- A single exit has no choice to distribute. Keep its fields and
+      -- the caller's literals in the same scope for local substitution.
+      -- A shared worker here would turn known tags into opaque parameters.
+      case ends of
+        _ :: _ :: _ => do
+          scope <- indexScope f
+          mapStrictST (exit scope) ends
+        _ => pure Nothing)
   where
     exit : Scope s -> UOpNode -> ST s (Maybe ConstructorExit)
     exit scope ret = do
-      [v] <- pure ret.src | _ => pure Nothing
-      a@(Open _ _) <- argument st scope (Just slot, v) | _ => pure Nothing
+      a@(Open _ _) <- (case (ret.instr, ret.src) of
+        (InstReturn, [v]) => argument st scope (Just slot, v)
+        _ => case tailResult st ret of
+          Just box => openValue st slot box 1
+          Nothing => pure (Pass ret.nodeId)) | _ => pure Nothing
       pure (Just (Yields ret.nodeId a))
 
 -- Use the consumer argument position, not a distinguished first slot.
@@ -269,15 +307,17 @@ producerExits st slot f =
 record Transfer where
   constructor Via
   term : UOpNode
+  sourceId : Nat
   source : FnGraph
   before : Nat
-  exits : List ConstructorExit
+  destination : Slot
 
 findProducer : Planner s -> Scope s -> Consumer -> UOpNode -> UOpId -> ST s (Maybe Transfer)
 findProducer st scope cal site prev = do
+  SilentDrops <- pure st.cleanup | ObservableDrops => pure Nothing
   Just first <- lookupST scope.nodes prev | Nothing => pure Nothing
   InstCall _ name <- pure first.instr | _ => pure Nothing
-  Just (_, f) <- pure (SM.lookup name st.originals) | Nothing => pure Nothing
+  Just (i, f) <- pure (SM.lookup name st.originals) | Nothing => pure Nothing
   Just 1 <- lookupST scope.uses prev | _ => pure Nothing
   let k = length (takeWhile (/= prev) site.src)
   Just (Just slot) <- pure (nthList k cal.slots) | _ => pure Nothing
@@ -286,28 +326,40 @@ findProducer st scope cal site prev = do
   let rest = removeAt k cal.body.params
   ifST (first.flags /= 0 || first.home /= site.home || first.ty /= TSum slot.sumId ||
         name == cal.body.fnName || not (all (\(t, m) => m == Owned && movable st t) rest))
-    (pure Nothing) (do
-      Just exits <- producerExits st slot f | Nothing => pure Nothing
-      pure (Just (Via first f k exits)))
+    (pure Nothing) (pure (Just (Via first i f k slot)))
 
-fused : Planner s -> Consumer -> UOpNode -> List Argument -> Transfer -> ST s (Maybe UOpNode)
-fused st cal site args tr = do
+buildRoute : Planner s -> Consumer -> List Argument -> Transfer -> ST s (Maybe Route)
+buildRoute st cal args tr = do
+  Just exits <- producerExits st tr.destination tr.source | Nothing => pure Nothing
   let atExit : ConstructorExit -> ST s (Maybe (ConstructorExit, Worker))
       atExit e = do
         worker <- request st cal (setNth tr.before e.result args)
         pure (map (\w => (e, w)) worker)
-  Just targets <- mapStrictST atExit tr.exits | Nothing => pure Nothing
   let extra = removeAt tr.before args
       carry = concatMap spec (zip extra (removeAt tr.before cal.body.params))
       slot = length (actuals (take tr.before args))
-  Just w <- register st (\w => pure (routeExits st.env w tr.source cal.body.retTy carry targets slot))
+  Just targets <- mapStrictST atExit exits | Nothing => pure Nothing
+  Just (w, body) <- register st (\w => pure (routeExits st.env w tr.source cal.body.retTy carry targets slot))
     | Nothing => pure Nothing
-  modifySTRef st.stats (\a => { dispatchesFused $= S } a)
-  pure (Just (retargetCall site w.index w.name (tr.term.src ++ actuals extra)))
+  pure (Just (Routed w (consumer st w.index body)))
   where
     spec : (Argument, (Ty, OwnershipMode)) -> List (Ty, OwnershipMode)
     spec (Pass _, t) = [t]
     spec (Open c _, _) = map (\t => (t, Owned)) c.types
+
+fused : Planner s -> Consumer -> UOpNode -> List Argument -> Transfer -> ST s (Maybe (UOpNode, Maybe Consumer))
+fused st cal site args tr = do
+  let extra = removeAt tr.before args
+      key = (tr.sourceId, tr.before, (cal.fnId, map shape extra))
+  known <- readSTRef st.routes
+  Just route <- (case SM.lookup key known of
+    Just existing => pure existing
+    Nothing => do
+      fresh <- buildRoute st cal args tr
+      writeSTRef st.routes (SM.insert key fresh known)
+      pure fresh) | Nothing => pure Nothing
+  modifySTRef st.stats (\a => { dispatchesFused $= S } a)
+  pure (Just (retargetCall site route.target.index route.target.name (tr.term.src ++ actuals extra), route.next))
 
 record Edits (0 s : Type) where
   constructor Revisions
@@ -315,25 +367,27 @@ record Edits (0 s : Type) where
   removed : STBitSet s
   changed : STRef s Bool
 
-visit : Planner s -> Scope s -> Edits s -> UOpId -> List UOpId -> ST s ()
-visit st scope edits u previous = do
-  Just site <- lookupST scope.nodes u | Nothing => pure ()
-  Just cal <- consumerAt st site | Nothing => pure ()
+-- Consume only the adjacent, single-use producers in the original region.
+-- Each transfer removes one statement. Generated code is never scanned
+-- for more sites and identical suffixes share the same continuation.
+visit : Planner s -> Scope s -> Edits s -> UOpNode -> Consumer -> List UOpId -> ST s ()
+visit st scope edits site cal previous = do
   whenST (length site.src == length cal.slots) (do
+    let u = site.nodeId
     args <- mapListST (argument st scope) (zip cal.slots site.src)
-    route <- case previous of
-      [] => pure Nothing
-      p :: _ => findProducer st scope cal site p
-    case route of
-      Just tr => do
-        Just fresh <- fused st cal site args tr | Nothing => pure ()
-        setBitST edits.removed tr.term.nodeId
+    let direct = whenST (any (isJust . shape) args) (do
+           Just w <- request st cal args | Nothing => pure ()
+           insertST edits.changes u (directCall site w args)
+           writeSTRef edits.changed True)
+    case previous of
+      [] => direct
+      p :: rest => do
+        Just tr <- findProducer st scope cal site p | Nothing => direct
+        Just (fresh, next) <- fused st cal site args tr | Nothing => direct
+        setBitST edits.removed p
         insertST edits.changes u fresh
         writeSTRef edits.changed True
-      Nothing => whenST (any (isJust . shape) args) (do
-          Just w <- request st cal args | Nothing => pure ()
-          insertST edits.changes u (directCall site w args)
-          writeSTRef edits.changed True))
+        whenJustST next (\c => visit st scope edits fresh c rest))
 
 planBody : Planner s -> FnGraph -> ST s FnGraph
 planBody st f =
@@ -361,7 +415,10 @@ planBody st f =
     scan _ _ [] = pure ()
     scan scope edits (u :: rest) = do
       gone <- testBitST edits.removed u
-      unlessST gone (visit st scope edits u rest)
+      unlessST gone (do
+        Just site <- lookupST scope.nodes u | Nothing => pure ()
+        Just cal <- consumerAt st site | Nothing => pure ()
+        visit st scope edits site cal rest)
       scan scope edits rest
 
 export
@@ -376,16 +433,18 @@ planConstructorDemands tenv demands = runST (\s => do
   sums <- buildSumCtorsTblST {s} m.sums
   consumers <- newSTTable n
   selected <- newSTRef (the (SM.SortedMap Key Worker) SM.empty)
+  routes <- newSTRef (the (SM.SortedMap (Nat, Nat, Key) (Maybe Route)) SM.empty)
   workers <- newSTVec n
   next <- newSTRef n
   stats <- newSTRef emptyInlineStats
   err <- newSTRef (the (Maybe String) Nothing)
-  let st = Search tenv demands (computeDropMap tenv) sums originals consumers selected workers next stats err
+  let drops = computeDropMap tenv
+      st = Search tenv demands drops (dropOrder tenv drops m) sums originals consumers selected routes workers next stats err
   bodies <- mapListST (planBody st) m.fns
   Nothing <- readSTRef err | Just msg => pure (Left msg)
   additions <- toListSTVec workers
   counts <- readSTRef stats
-  pure (Right (Planned ({ fns := bodies ++ additions } m) counts fixed)))
+  pure (Right (Planned ({ fns := bodies ++ additions } m) counts n fixed)))
   where
     number : Nat -> List FnGraph -> List (String, (Nat, FnGraph))
     number _ [] = []

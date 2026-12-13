@@ -21,6 +21,7 @@ import UOp.Types
 import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
+import UOp.Pass.Demand
 import UOp.Pass.STTables
 import public UOp.Pass.TailLoop
 import public UOp.Pass.TailTrmc
@@ -81,8 +82,25 @@ initList [] = []
 initList [_] = []
 initList (x :: xs) = x :: initList xs
 
-markTailCallsInFnST : StrMap (Ty, Nat) -> FnGraph -> ST s FnGraph
-markTailCallsInFnST sigMap fg0 =
+-- An empty join returning its sole owned parameter is the same exit.
+-- Cache each answer, marking a pending chain false so cycles never qualify.
+returnsValueST : STFnArena s -> STNatMap s Bool -> List RegionNode -> Instruction -> ST s Bool
+returnsValueST arena seen rs InstReturn = pure True
+returnsValueST arena seen (_ :: rs) (InstJump j) = do
+  Nothing <- lookupNatMap seen j | Just result => pure result
+  insertNatMap seen j False
+  Just join <- lookupRegionST arena j | Nothing => pure False
+  let (RgnJoin, [p], []) = (join.kind, join.params, join.stmts) | _ => pure False
+  Just (MkUOpNode _ _ _ _ [] (InstParam 0 Owned)) <- lookupNodeST arena p | _ => pure False
+  Just exit <- lookupNodeST arena join.term | Nothing => pure False
+  let True = exit.src == [p] | False => pure False
+  result <- returnsValueST arena seen rs exit.instr
+  insertNatMap seen j result
+  pure result
+returnsValueST _ _ _ _ = pure False
+
+markTailCallsInFnST : DropOrder -> StrMap (Ty, Nat) -> FnGraph -> ST s FnGraph
+markTailCallsInFnST order sigMap fg0 =
   ifST (not (any (\n => n.op == OpCall || n.op == OpTailCall) fg0.nodes)) (pure fg0) $ do
     arena   <- loadFnArenaST fg0
     nCap0   <- readSTRef arena.nextNode
@@ -91,6 +109,7 @@ markTailCallsInFnST sigMap fg0 =
     let rCap = max 1 rCap0
     uses      <- countNodeUsesTableST nCap fg0.nodes
     fnRetBS   <- computeFnRetRgnsST arena.rgnMap fg0.regions rCap
+    seen      <- newSTNatMap 4
     removedBS <- newSTBitSet nCap
     hasRemRef <- newSTRef False
     forEachST fg0.regions (\rn0 => do
@@ -100,8 +119,12 @@ markTailCallsInFnST sigMap fg0 =
         whenJustST mRn (\rn => do
           mTerm <- lookupNodeST arena rn.term
           whenJustST mTerm (\termNd =>
-            case (termNd.op, termNd.src) of
-              (OpReturn, [retVal]) => do
+            case (order, termNd.op, termNd.src) of
+              (_, OpTailCall, _) =>
+                whenST (not (hasFlag termNd.flags nfMustTail) && calleeCompatibleMap sigMap fg0.retTy termNd) $ do
+                  putNodeST arena ({ flags := termNd.flags .|. nfMustTail } termNd)
+              (SilentDrops, _, [retVal]) => do
+                True <- returnsValueST arena seen fg0.regions termNd.instr | False => pure ()
                 uCnt <- readIdTableOr uses retVal 0
                 whenST (lastElem rn.stmts == Just retVal && uCnt == 1) $ do
                   mCall <- lookupNodeST arena retVal
@@ -115,136 +138,106 @@ markTailCallsInFnST sigMap fg0 =
                       putRegionST arena ({ stmts := initList rn.stmts } rn)
                       setBitST removedBS retVal
                       writeSTRef hasRemRef True)
-              (OpTailCall, _) =>
-                whenST (not (hasFlag termNd.flags nfMustTail) && calleeCompatibleMap sigMap fg0.retTy termNd) $ do
-                  putNodeST arena ({ flags := termNd.flags .|. nfMustTail } termNd)
               _ => pure ())))
     hasRem <- readSTRef hasRemRef
     ifST hasRem (compactFnArenaST arena removedBS) (freezeFnArenaST arena)
 
 export
-exposeTailCalls : UIRModule -> UIRModule
-exposeTailCalls mod = runST (\s => do
+exposeTailCalls : DropOrder -> UIRModule -> UIRModule
+exposeTailCalls order mod = runST (\s => do
   let sigMap = buildFnSigMap mod.fns smEmpty
   outVec <- newSTVec (max 4 (length mod.fns))
   forEachST mod.fns (\fg => do
-    fg1 <- markTailCallsInFnST {s} sigMap fg
+    fg1 <- markTailCallsInFnST {s} order sigMap fg
     _ <- pushSTVec outVec fg1
     pure ())
   fns' <- toListSTVec outVec
   pure ({ fns := fns' } mod))
 
--- 2. Associative + commutative accumulator loop lowering (`AccumLoop`, ZERO strings!)
-
-public export
-data AccumOp = AccAdd | AccMul | AccAnd | AccOr | AccXor | AccBigAdd | AccBigMul
-
-public export
-Eq AccumOp where
-  AccAdd    == AccAdd    = True
-  AccMul    == AccMul    = True
-  AccAnd    == AccAnd    = True
-  AccOr     == AccOr     = True
-  AccXor    == AccXor    = True
-  AccBigAdd == AccBigAdd = True
-  AccBigMul == AccBigMul = True
-  _         == _         = False
-
-public export
-isBigAccum : AccumOp -> Bool
-isBigAccum AccBigAdd = True
-isBigAccum AccBigMul = True
-isBigAccum _         = False
-
-public export
-accumBuiltinSym : AccumOp -> Maybe BuiltinSym
-accumBuiltinSym AccBigAdd = Just SymBigAdd
-accumBuiltinSym AccBigMul = Just SymBigMul
-accumBuiltinSym _         = Nothing
-
-public export
-accumAluOp : AccumOp -> Maybe AluOp
-accumAluOp AccAdd = Just AluAdd
-accumAluOp AccMul = Just AluMul
-accumAluOp AccAnd = Just AluAnd
-accumAluOp AccOr  = Just AluOr
-accumAluOp AccXor = Just AluXor
-accumAluOp _      = Nothing
-
-public export
-accumIdentityConst : AccumOp -> Ty -> ConstVal
-accumIdentityConst AccBigAdd _ = CBig 0
-accumIdentityConst AccBigMul _ = CBig 1
-accumIdentityConst op (TInt w s) =
-  let raw : Integer = case op of
-                        AccMul => 1
-                        AccAnd => maskBits w (-1)
-                        _      => 0
-  in CBits w s raw
-accumIdentityConst _ _ = CUnit
-
-||| Machine-checked invariant: every big-integer accumulator op dispatches strictly
-||| through closed `BuiltinSym` (`SymBigAdd` / `SymBigMul`), never string names.
-public export
-accumBigUsesBuiltinSym : (op : AccumOp) -> isBigAccum op = True ->
-                         Either (accumBuiltinSym op = Just SymBigAdd)
-                                (accumBuiltinSym op = Just SymBigMul)
-accumBigUsesBuiltinSym AccBigAdd _ = Left Refl
-accumBigUsesBuiltinSym AccBigMul _ = Right Refl
-accumBigUsesBuiltinSym AccAdd    h = absurd h
-accumBigUsesBuiltinSym AccMul    h = absurd h
-accumBigUsesBuiltinSym AccAnd    h = absurd h
-accumBigUsesBuiltinSym AccOr     h = absurd h
-accumBigUsesBuiltinSym AccXor    h = absurd h
-
-||| Machine-checked invariant: integer accumulator identity constants always match `TInt w s`.
-public export
-accumIntIdentityTy : (op : AccumOp) -> (w : Width) -> (s : Signedness) ->
-                     isBigAccum op = False ->
-                     constTy (accumIdentityConst op (TInt w s)) = TInt w s
-accumIntIdentityTy AccAdd    _ _ _ = Refl
-accumIntIdentityTy AccMul    _ _ _ = Refl
-accumIntIdentityTy AccAnd    _ _ _ = Refl
-accumIntIdentityTy AccOr     _ _ _ = Refl
-accumIntIdentityTy AccXor    _ _ _ = Refl
-accumIntIdentityTy AccBigAdd _ _ h = absurd h
-accumIntIdentityTy AccBigMul _ _ h = absurd h
-
-||| Machine-checked invariant: big-integer accumulator identity constants always have type `TBig`.
-public export
-accumBigIdentityTy : (op : AccumOp) -> isBigAccum op = True ->
-                     constTy (accumIdentityConst op TBig) = TBig
-accumBigIdentityTy AccBigAdd _ = Refl
-accumBigIdentityTy AccBigMul _ = Refl
-accumBigIdentityTy AccAdd    h = absurd h
-accumBigIdentityTy AccMul    h = absurd h
-accumBigIdentityTy AccAnd    h = absurd h
-accumBigIdentityTy AccOr     h = absurd h
-accumBigIdentityTy AccXor    h = absurd h
-
-classifyAccumComb : UOpNode -> Ty -> Maybe AccumOp
-classifyAccumComb nd retTy =
-  if nd.ty /= retTy || length nd.src /= 2 then Nothing
-  else case (retTy, nd.op, nd.arg) of
-    (TInt _ _, OpAlu, ArgAlu AluAdd) => Just AccAdd
-    (TInt _ _, OpAlu, ArgAlu AluMul) => Just AccMul
-    (TInt _ _, OpAlu, ArgAlu AluAnd) => Just AccAnd
-    (TInt _ _, OpAlu, ArgAlu AluOr)  => Just AccOr
-    (TInt _ _, OpAlu, ArgAlu AluXor) => Just AccXor
-    (TBig, OpExtCall, ArgExtSym sid nm) =>
-      case resolveBuiltinSym sid nm of
-        Just SymBigAdd => Just AccBigAdd
-        Just SymBigMul => Just AccBigMul
-        _              => Nothing
+-- Machine accumulators consume the same license to merge and pad as
+-- scheduled reductions. Big integers instead use the runtime's exact ops.
+wordIdentity : Width -> Signedness -> AluOp -> Maybe Integer
+wordIdentity w s alu = do
+  ac <- case alu of
+    AluAdd => Just AcAdd
+    AluMul => Just AcMul
+    AluAnd => Just AcAnd
+    AluOr  => Just AcOr
+    AluXor => Just AcXor
+    _ => Nothing
+  let step = MkScalarStep ac (TInt w s) ReduceInt
+  case mergeIdentity (foldPermission step 0) of
+    Just AddZero => Just 0
+    Just NoBits  => Just 0
+    Just MulOne  => Just 1
+    Just AllBits => Just (maskBits w (-1))
     _ => Nothing
 
-emitAccumCombineST : STFnArena s -> AccumOp -> Ty -> RegionId -> UOpId -> UOpId -> ST s UOpId
-emitAccumCombineST arena op retTy rid lhs rhs =
-  case accumBuiltinSym op of
-    Just bs => appendFreshNodeST arena 0 retTy rid [lhs, rhs] (InstExtCall (symId bs) (symName bs))
-    Nothing =>
-      let aop = fromMaybe AluAdd (accumAluOp op)
-      in appendFreshNodeST arena 0 retTy rid [lhs, rhs] (InstAlu aop)
+export
+data AccumOp : Type where
+  WordAccum : (w : Width) -> (s : Signedness) -> (alu : AluOp) -> (bits : Integer) ->
+              (0 valid : wordIdentity w s alu = Just bits) -> AccumOp
+  AccBigAdd : AccumOp
+  AccBigMul : AccumOp
+
+export
+Eq AccumOp where
+  WordAccum w s a _ _ == WordAccum v t b _ _ = w == v && s == t && a == b
+  AccBigAdd == AccBigAdd = True
+  AccBigMul == AccBigMul = True
+  _ == _ = False
+
+export
+isBigAccum : AccumOp -> Bool
+isBigAccum (WordAccum _ _ _ _ _) = False
+isBigAccum _ = True
+
+export
+accumInstr : AccumOp -> Instruction
+accumInstr (WordAccum _ _ alu _ _) = InstAlu alu
+accumInstr AccBigAdd = InstExtCall (symId SymBigAdd) (symName SymBigAdd)
+accumInstr AccBigMul = InstExtCall (symId SymBigMul) (symName SymBigMul)
+
+export
+accumTy : AccumOp -> Ty
+accumTy (WordAccum w s _ _ _) = TInt w s
+accumTy _ = TBig
+
+accumIdentityConst : AccumOp -> ConstVal
+accumIdentityConst (WordAccum w s _ bits _) = CBits w s bits
+accumIdentityConst AccBigAdd = CBig 0
+accumIdentityConst AccBigMul = CBig 1
+
+export
+accumBigUsesBuiltinSym : (op : AccumOp) -> isBigAccum op = True ->
+                         Either (accumInstr op = InstExtCall (symId SymBigAdd) (symName SymBigAdd))
+                                (accumInstr op = InstExtCall (symId SymBigMul) (symName SymBigMul))
+accumBigUsesBuiltinSym AccBigAdd _ = Left Refl
+accumBigUsesBuiltinSym AccBigMul _ = Right Refl
+accumBigUsesBuiltinSym (WordAccum _ _ _ _ _) h = absurd h
+
+export
+accumIdentityTy : (op : AccumOp) -> constTy (accumIdentityConst op) = accumTy op
+accumIdentityTy (WordAccum _ _ _ _ _) = Refl
+accumIdentityTy AccBigAdd = Refl
+accumIdentityTy AccBigMul = Refl
+
+wordAccum : Width -> Signedness -> AluOp -> Maybe AccumOp
+wordAccum w s alu with (wordIdentity w s alu) proof law
+  _ | Just bits = Just (WordAccum w s alu bits law)
+  _ | Nothing = Nothing
+
+export
+classifyAccumComb : UOpNode -> Ty -> Maybe AccumOp
+classifyAccumComb nd retTy =
+  if nd.ty /= retTy || length nd.src /= 2 || nd.flags /= 0 then Nothing
+  else case (retTy, nd.instr) of
+    (TInt w s, InstAlu alu) => wordAccum w s alu
+    (TBig, InstExtCall sid nm) => case resolveBuiltinSym sid nm of
+      Just SymBigAdd => Just AccBigAdd
+      Just SymBigMul => Just AccBigMul
+      _ => Nothing
+    _ => Nothing
 
 record AccumArm where
   constructor MkAccumArm
@@ -379,7 +372,7 @@ lowerAccumInFnST fg0 =
          (False, Just aop) =>
            ifST (armCnt == 0) (pure Nothing) $ do
              let big = isBigAccum aop
-             let idConst = accumIdentityConst aop fg0.retTy
+             let idConst = accumIdentityConst aop
              lp <- wrapFnBodyInStateLoopST arena fg0.retTy (if big then Owned else Borrow)
                      (InstConst idConst) False
              removedBS <- newSTBitSet nCap
@@ -412,7 +405,7 @@ lowerAccumInFnST fg0 =
                    rewriteTermToJumpST arena arn.term arm.combId callArgs lp.loopR)
                  setBitST removedBS arm.callId))
              rewriteStateLoopExitsST arena fnRetBS lp (testBitST armRgnBS) (\rid, val, fromCall => do
-               finalId <- emitAccumCombineST arena aop fg0.retTy rid lp.loopStateId val
+               finalId <- appendFreshNodeST arena 0 (accumTy aop) rid [lp.loopStateId, val] (accumInstr aop)
                ifST (not big) (pure finalId) $ do
                  dropAcc <- appendFreshNodeST arena 0 TUnit rid [lp.loopStateId] (InstDrop DropFull)
                  needDropVal <- ifST fromCall (pure True) $ do

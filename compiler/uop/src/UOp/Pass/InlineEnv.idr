@@ -124,20 +124,21 @@ retainPromisesST env edges groups =
         anyListST (testBitST env.retained) callees)) group
     whenST needed (forEachST group (setBitST env.retained)))
 
--- Both walks start at the same ABI and proof roots. The second one
--- follows the remaining calls, including edges in a recursive group.
-rootWorklist : STInlineEnv s -> ST s (STWorklist s VisitOnce)
-rootWorklist env = do
+-- Propagate obligations over every edge, including those through workers.
+-- Only original functions can independently require a generated body.
+-- Once reached, a worker keeps its proof obligations through compaction.
+rootWorklist : STInlineEnv s -> Nat -> ST s (STWorklist s VisitOnce)
+rootWorklist env roots = do
   live <- newVisitWorklist env.fnCount
-  forRangeST 0 env.fnCount (\i => do
+  forRangeST 0 roots (\i => do
     root <- testBitST env.retained i
     whenST root (do _ <- pushWorklist live i; pure ()))
   pure live
 
 public export
-buildInitialEnvST : UIRModule -> STTable s (List (List Ty)) -> InlineStats -> List Nat ->
+buildInitialEnvST : UIRModule -> STTable s (List (List Ty)) -> InlineStats -> Nat -> List Nat ->
                     ST s (STInlineEnv s, List (List Nat))
-buildInitialEnvST mod sumTbl initial roots = do
+buildInitialEnvST mod sumTbl initial originals roots = do
   let nFns = length mod.fns
   fnsTbl   <- newSTTable nFns
   infoTbl  <- newSTTable nFns
@@ -166,7 +167,7 @@ buildInitialEnvST mod sumTbl initial roots = do
   components <- strongComponentsST edges
   retainPromisesST env edges components
   forEachST roots (setBitST retained)
-  live <- rootWorklist env
+  live <- rootWorklist env originals
   drainVisitOnce live (\i => do
     Just fg <- lookupST fnsTbl i | Nothing => pure ()
     inf <- classifyFnST fg
@@ -176,7 +177,7 @@ buildInitialEnvST mod sumTbl initial roots = do
     forEachST callees (incCallCountST env))
   forRangeST 0 nFns (\i => do
     reached <- isVisited live i
-    unlessST reached (deleteST fnsTbl i))
+    unlessST reached (do clearBitST retained i; deleteST fnsTbl i))
   pure (env, components)
 
 public export
@@ -227,7 +228,7 @@ public export
 compactLiveFunctionsST : STInlineEnv s -> ST s UIRModule
 compactLiveFunctionsST env = do
   let fnCnt = env.fnCount
-  live <- rootWorklist env
+  live <- rootWorklist env env.fnCount
   drainVisitOnce live (\i => do
     Just fg <- lookupST env.fnsTbl i | Nothing => pure ()
     targetsST env fg.nodes (\j => do _ <- pushWorklist live j; pure ()))

@@ -14,6 +14,7 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Borrow
 import UOp.Pass.Demand
+import UOp.Pass.FoldPlan
 import UOp.Pass.InlineGraph
 import UOp.Pass.TailLoop
 import UOp.Typed
@@ -250,11 +251,8 @@ record Changes where
   bodies : SM.SortedMap String FnGraph
   obligations : SM.SortedMap String Nat
 
-||| The call census belongs to the exact graph being lowered. An exposed
-||| interface fixes that function's ABI, never its private neighbours' ABIs.
-export
-routeResults : TypeEnv -> Demands -> Either String (Maybe (UIRModule, DirectReturns))
-routeResults tenv demands = do
+routeDirect : TypeEnv -> Demands -> Either String (Maybe (UIRModule, DirectReturns))
+routeDirect tenv demands = do
   let m = demandProgram demands
       workers = SM.fromList (mapMaybe candidate m.fns)
   if null workers then pure Nothing else do
@@ -311,3 +309,16 @@ routeResults tenv demands = do
               pure (case SM.lookup g.fnName out.bodies of
                 Nothing => out
                 Just f => { bodies $= SM.insert g.fnName (normalizeDenseIds f) } out)
+
+||| Recount only when a synthesized worker has changed the graph. Even a
+||| fold-only change requires both the original and new ownership checks.
+export
+routeResults : TypeEnv -> Demands -> Either String (Maybe (UIRModule, DirectReturns))
+routeResults tenv demands = do
+  -- Eliminating a constructor can shorten the lifetime of a projected
+  -- owner, including one captured in a memo with a scalar result.
+  SilentDrops <- pure (dropOrder tenv (computeDropMap tenv) (demandProgram demands))
+    | ObservableDrops => Right Nothing
+  Just m <- pure (synthesizeFolds tenv demands) | Nothing => routeDirect tenv demands
+  routed <- routeDirect tenv (observeCalls m)
+  pure (Just (fromMaybe (m, noDirectReturns) routed))
