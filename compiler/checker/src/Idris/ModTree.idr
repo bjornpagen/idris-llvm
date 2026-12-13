@@ -19,10 +19,11 @@ import Data.List1
 import Data.String
 import Linear.Bytes
 import Libraries.Data.IntMap
+import Libraries.Data.NameMap
 
 import System.Directory
 
-import Data.SortedSet
+import Data.SortedMap
 
 %default covering
 
@@ -40,37 +41,48 @@ export
 Show BuildMod where
   show t = buildFile t ++ " [" ++ showSep ", " (map show (imports t)) ++ "]"
 
-data DoneMod : Type where
-data BuildOrder : Type where
+-- A package has already resolved each declared file. A lookup outside
+-- that set settles once, including the absence of a local source.
+data Discovery = Declared FileName | Visiting | Settled
+data Work = Discover ModuleIdent | Finish BuildMod
 
--- Postorder gives the build order directly. The active path explains a
--- cycle, while a finished module has already contributed its one step.
-visit : {auto c : Ref Ctxt Defs} ->
-        {auto o : Ref ROpts REPLOpts} ->
-        {auto d : Ref DoneMod (SortedSet ModuleIdent)} ->
-        {auto b : Ref BuildOrder (List BuildMod)} ->
-        List ModuleIdent -> Maybe FileName -> ModuleIdent -> Core ()
-visit active supplied name = do
-  when (name `elem` active) $ throw (CyclicImports (active ++ [name]))
-  done <- get DoneMod
-  unless (contains name done) $ do
-    Just file <- maybe (projectSource name) (pure . Just) supplied
-      | Nothing => pure ()
-    (bytes, header) <- readHeader file name
-    let deps = map path (imports header)
-    when (name `elem` deps) $ coreFail (CyclicImports [name, name])
-    traverse_ (visit (name :: active) Nothing) deps
-    update BuildOrder (MkBuildMod file name bytes deps ::)
-    update DoneMod (insert name)
+-- Finish frames are exactly the active import path. Materialise the
+-- diagnostic only for a back edge, preserving the parser's import order.
+walk : {auto c : Ref Ctxt Defs} ->
+       {auto o : Ref ROpts REPLOpts} ->
+       List Work -> SortedMap ModuleIdent Discovery -> List BuildMod -> Core (List BuildMod)
+walk [] seen done = pure (reverse done)
+walk (Finish mod :: rest) seen done =
+  walk rest (insert mod.buildNS Settled seen) (mod :: done)
+walk (Discover name :: rest) seen done =
+  case lookup name seen of
+    Just Settled => walk rest seen done
+    Just Visiting =>
+      let chain = takeWhile (/= name) (mapMaybe active rest)
+      in throw (CyclicImports (name :: reverse chain ++ [name]))
+    Just (Declared file) => expand file
+    Nothing => do
+      Just file <- projectSource name
+        | Nothing => walk rest (insert name Settled seen) done
+      expand file
+  where
+    active : Work -> Maybe ModuleIdent
+    active (Finish mod) = Just mod.buildNS
+    active (Discover _) = Nothing
+
+    expand : FileName -> Core (List BuildMod)
+    expand file = do
+      (bytes, header) <- readHeader file name
+      let deps = map (.path) header.imports
+      let close = Finish (MkBuildMod file name bytes deps)
+      walk (foldr ((::) . Discover) (close :: rest) deps) (insert name Visiting seen) done
 
 buildOrder : {auto c : Ref Ctxt Defs} ->
              {auto o : Ref ROpts REPLOpts} ->
              List (ModuleIdent, String) -> Core (List BuildMod)
-buildOrder mains
-    = do placed <- newRef DoneMod (the (SortedSet ModuleIdent) empty)
-         order <- newRef BuildOrder []
-         for_ mains $ \(name, file) => visit [] (Just file) name
-         pure (reverse !(get BuildOrder))
+buildOrder mains =
+  let declared = foldr (\(name, file) => SortedMap.insert name (Declared file)) SortedMap.empty mains
+  in walk (map (Discover . fst) mains) declared []
 
 checkTotalReq : {auto c : Ref Ctxt Defs} ->
                 String -> String -> TotalReq -> Core Bool
@@ -130,18 +142,17 @@ needsBuilding main ident sourceFile ttcFile depFiles
 buildMod : {auto c : Ref Ctxt Defs} ->
            {auto s : Ref Syn SyntaxInfo} ->
            {auto o : Ref ROpts REPLOpts} ->
-           (main : Maybe ModuleIdent) -> FC -> Nat -> Nat -> BuildMod ->
+           (main : Maybe ModuleIdent) -> List (String, Found) -> Nat -> Nat -> BuildMod ->
            Core (List Error)
-buildMod main loc num len mod
-   = do clearCtxt; addPrimitives
-        lazyActive True; setUnboundImplicits True
-
+buildMod main dirs num len mod
+   = do
         let sourceFile = buildFile mod
         let modNamespace = buildNS mod
         ttcFile <- moduleFileName modNamespace "ttc"
         -- We'd expect any errors in nsToPath to have been caught by now
         -- since the imports have been built! But we still have to check.
-        depFilesE <- traverse (nsToPath loc) (imports mod)
+        files <- (.files) <$> get Ctxt
+        depFilesE <- traverse (nsToPathWith files dirs EmptyFC) (imports mod)
         let (ferrs, depChecked) = partitionEithers depFilesE
         let depFiles = map (sourcePath . (.file)) depChecked
 
@@ -153,12 +164,18 @@ buildMod main loc num len mod
           ] ++ depFiles
         rebuild <- needsBuilding main modNamespace sourceFile ttcFile depFiles
 
-        u <- newRef UST initUState
-        dl <- newRef DLY (the DelayedElabs [])
         put Syn initSyntax
-
-        errs <- ifThenElse (not rebuild) (pure []) $
-           do let pad = minus (length $ show len) (length $ show num)
+        -- A reusable interface needs no primitives or metavariable store.
+        -- Missing imports still need a clean context for diagnostics.
+        if not rebuild && null ferrs then pure [] else do
+          clearCtxt
+          addPrimitives
+          lazyActive True
+          setUnboundImplicits True
+          errs <- ifThenElse (not rebuild) (pure []) $
+           do u <- newRef UST initUState
+              dl <- newRef DLY (the DelayedElabs [])
+              let pad = minus (length $ show len) (length $ show num)
               let msgPrefix : Doc IdrisAnn
                   = pretty0 (replicate pad ' ') <+> byShow num
                     <+> slash <+> byShow len <+> colon
@@ -168,18 +185,18 @@ buildMod main loc num len mod
               log "import.file" 10 $ "Processing " ++ sourceFile
               process {u} {dl} msgPrefix buildMsg sourceFile mod.source modNamespace ttcFile
 
-        ws <- emitWarningsAndErrors (if null errs then ferrs else errs)
-        pure (ws ++ if null errs then ferrs else ferrs ++ errs)
+          ws <- emitWarningsAndErrors (if null errs then ferrs else errs)
+          pure (ws ++ if null errs then ferrs else ferrs ++ errs)
 
 buildMods : {auto c : Ref Ctxt Defs} ->
             {auto s : Ref Syn SyntaxInfo} ->
             {auto o : Ref ROpts REPLOpts} ->
-            (main : Maybe ModuleIdent) -> FC -> Nat -> Nat -> List BuildMod ->
+            (main : Maybe ModuleIdent) -> List (String, Found) -> Nat -> Nat -> List BuildMod ->
             Core (List Error)
-buildMods main fc num len [] = pure []
-buildMods main fc num len (m :: ms)
-    = case !(buildMod main fc num len m) of
-           [] => buildMods main fc (1 + num) len ms
+buildMods main dirs num len [] = pure []
+buildMods main dirs num len (m :: ms)
+    = case !(buildMod main dirs num len m) of
+           [] => buildMods main dirs (1 + num) len ms
            errs => pure errs
 
 public export
@@ -272,7 +289,7 @@ buildDeps : {auto c : Ref Ctxt Defs} ->
 buildDeps mainModule fname
     = do mods <- buildOrder [(mainModule, fname)]
          log "import" 20 $ "Needs to rebuild: " ++ show mods
-         ok <- buildMods (Just mainModule) EmptyFC 1 (length mods) mods
+         ok <- buildMods (Just mainModule) !ttcSearchDirectories 1 (length mods) mods
          case ok of
               [] => do -- On success, reload the main ttc in a clean context
                        mainttc <- moduleFileName mainModule "ttc"
@@ -309,4 +326,4 @@ buildAll : {auto c : Ref Ctxt Defs} ->
            Core (List Error)
 buildAll allMods
     = do mods <- buildOrder allMods
-         buildMods Nothing EmptyFC 1 (length mods) mods
+         buildMods Nothing !ttcSearchDirectories 1 (length mods) mods
