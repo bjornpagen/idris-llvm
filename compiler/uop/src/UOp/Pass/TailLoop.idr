@@ -20,6 +20,7 @@ import UOp.Types
 import UOp.Wire
 import UOp.Pass.Borrow
 import public UOp.Pass.InlineUtil
+import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 
@@ -259,50 +260,15 @@ freezeFnArenaST arena = do
 public export
 compactFnArenaST : STFnArena s -> STBitSet s -> ST s FnGraph
 compactFnArenaST arena removedBS = do
-  ps    <- readSTRef arena.paramsRef
-  rt    <- readSTRef arena.rootRef
-  nCap  <- readSTRef arena.nextNode
-  idMap <- newSTNatMap (max 4 nCap)
-  nLen  <- lenSTVec arena.nodeOrder
-  keptV <- newSTVec nLen
-  idxR  <- newSTRef (the Nat 0)
-  forRangeST 0 nLen (\i => do
-    mUid <- readSTVec arena.nodeOrder i
-    whenJustST mUid (\uid => do
-      rem <- testBitST removedBS uid
-      unlessST rem $ do
-        mNd <- lookupNatMap arena.nodeMap uid
-        whenJustST mNd (\nd => do
-          newId <- readSTRef idxR
-          writeSTRef idxR (S newId)
-          insertNatMap idMap uid newId
-          _ <- pushSTVec keptV nd
-          pure ())))
-  kLen <- lenSTVec keptV
-  nOut <- newSTVec kLen
-  forRangeST 0 kLen (\i => do
-    mNd <- readSTVec keptV i
-    whenJustST mNd (\nd => do
-      nid' <- lookupNatMapOr idMap nd.nodeId nd.nodeId
-      src' <- mapListST (\u => lookupNatMapOr idMap u u) nd.src
-      _ <- pushSTVec nOut ({ nodeId := nid', src := src' } nd)
-      pure ()))
-  rLen <- lenSTVec arena.rgnOrder
-  rOut <- newSTVec rLen
-  forRangeST 0 rLen (\i => do
-    mRid <- readSTVec arena.rgnOrder i
-    whenJustST mRid (\rid => do
-      mRn <- lookupNatMap arena.rgnMap rid
-      whenJustST mRn (\rn => do
-        ps' <- mapListST (\u => lookupNatMapOr idMap u u) rn.params
-        ss0 <- filterListST (\u => do rm <- testBitST removedBS u; pure (not rm)) rn.stmts
-        ss' <- mapListST (\u => lookupNatMapOr idMap u u) ss0
-        t'  <- lookupNatMapOr idMap rn.term rn.term
-        _ <- pushSTVec rOut ({ params := ps', stmts := ss', term := t' } rn)
-        pure ())))
-  nds  <- toListSTVec nOut
-  rgns <- toListSTVec rOut
-  pure (MkFnGraph arena.fnName ps arena.retTy rt nds rgns)
+  -- Filter in the old namespace. Only a complete relocation may install
+  -- dense IDs, or a use of a removed value could name an unrelated survivor.
+  fg <- freezeFnArenaST arena
+  let kept = \u => map not (testBitST removedBS u)
+  nodes <- filterListST (kept . (.nodeId)) fg.nodes
+  regions <- mapListST (\rn => do
+    stmts <- filterListST kept rn.stmts
+    pure ({ stmts := stmts } rn)) fg.regions
+  pure (normalizeDenseIds ({ nodes := nodes, regions := regions } fg))
 
 -- Unified O(R) memoized region-chain bitset evaluator
 
