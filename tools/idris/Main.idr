@@ -27,7 +27,7 @@ usage : IO ()
 usage = putStrLn $ unlines
   [ "./dev bootstrap | doctor | runtime | build | compiler | metal-run"
   , "./dev test [--filter GLOB] [-j N] [-v] | uop-check | wasm-test | self"
-  , "./dev contracts --help | check-archive | verify-prefix | self-deps"
+  , "./dev contracts --help | check-archive | verify-prefix"
   , "./dev package-check FILE.ipkg | gpu-check FILE... | devices"
   , "./dev contractions [--warmups N] [--runs N] | bench --help" ]
 
