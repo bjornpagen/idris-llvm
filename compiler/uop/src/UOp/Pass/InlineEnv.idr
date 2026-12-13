@@ -12,6 +12,7 @@ import UOp.Arena
 import UOp.Effects
 import UOp.Op
 import UOp.Pass.Dce
+import UOp.Pass.Demand
 import UOp.Pass.InlineFold
 import UOp.Pass.InlineGraph
 import UOp.Pass.InlineJoin
@@ -19,6 +20,8 @@ import UOp.Pass.InlineMemo
 import UOp.Pass.InlineScore
 import UOp.Pass.InlineSwitch
 import UOp.Pass.Layout
+import UOp.Pass.STTables
+import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -75,69 +78,98 @@ record STInlineEnv (0 s : Type) where
   fnCount       : Nat
   fnByName      : StrMap Nat
   fixed         : STBitSet s
-  deadTbl       : STTable s ()
   callCountTbl  : STTable s Nat
   infoTbl       : STTable s FnInlineInfo
   statsRef      : STRef s InlineStats
-  anyModFnsRef  : STRef s Bool
 
 public export
 conservativeDce : TypeEnv -> FnGraph -> FnGraph
 conservativeDce tenv fg =
   Builtin.fst (dceAndCompactFn tenv (\_ => MkEffects True True True True True) (\_ => True) fg)
 
-public export
-addCallCountsST : STInlineEnv s -> List UOpNode -> ST s ()
-addCallCountsST env nds = do
-  forEachST nds (\nd =>
-    whenST (isCallNode nd) (
-      case nd.arg of
-        ArgCall _ nm =>
-          whenJustST (smLookup nm env.fnByName) (\ci =>
-            modifyST env.callCountTbl ci (\cur => Just (S (fromMaybe 0 cur))))
-        _ => pure ()))
+-- Each occurrence contributes a call, including tail calls in nested regions.
+targetsST : STInlineEnv s -> List UOpNode -> (Nat -> ST s ()) -> ST s ()
+targetsST env nds visit =
+  forEachST nds (\nd => case nd.arg of
+    ArgCall _ nm => whenJustST (smLookup nm env.fnByName) visit
+    _ => pure ())
+
+incCallCountST : STInlineEnv s -> Nat -> ST s ()
+incCallCountST env ci = modifyST env.callCountTbl ci (\cur => Just (S (fromMaybe 0 cur)))
 
 public export
-subCallCountsST : STInlineEnv s -> List UOpNode -> ST s ()
-subCallCountsST env nds = do
-  forEachST nds (\nd =>
-    whenST (isCallNode nd) (
-      case nd.arg of
-        ArgCall _ nm =>
-          whenJustST (smLookup nm env.fnByName) (\ci =>
-            modifyST env.callCountTbl ci (\cur => Just (minus (fromMaybe 0 cur) 1)))
-        _ => pure ()))
+addCallCountsST : STInlineEnv s -> List UOpNode -> ST s ()
+addCallCountsST env nds = targetsST env nds (incCallCountST env)
 
 public export
 decCallCountST : STInlineEnv s -> Nat -> ST s ()
 decCallCountST env ci = modifyST env.callCountTbl ci (\cur => Just (minus (fromMaybe 0 cur) 1))
 
 public export
-buildInitialEnvST : UIRModule -> STTable s (List (List Ty)) -> InlineStats -> List Nat -> ST s (STInlineEnv s)
+subCallCountsST : STInlineEnv s -> List UOpNode -> ST s ()
+subCallCountsST env nds = targetsST env nds (decCallCountST env)
+
+-- A reset can require exclusive access at a Unique sum parameter. Any
+-- transitive caller may carry that obligation, even from an uncalled body.
+-- Tarjan returns callees first, so each component sees the complete answer
+-- for every edge leaving it. Verification roots do not fix an external ABI.
+retainPromisesST : STInlineEnv s -> STIdTable s (List Nat) -> List (List Nat) ->
+                   STWorklist s VisitOnce -> ST s ()
+retainPromisesST env edges groups live = do
+  required <- newSTBitSet env.fnCount
+  forEachST groups (\group => do
+    needed <- anyListST (\i => do
+      Just f <- lookupST env.fnsTbl i | Nothing => pure False
+      ifST (hasUniqueSumParam f.params) (pure True) (do
+        callees <- readIdTableOr edges i []
+        anyListST (testBitST required) callees)) group
+    whenST needed (do
+      forEachST group (setBitST required)
+      pushAllWorklist live group))
+
+public export
+buildInitialEnvST : UIRModule -> STTable s (List (List Ty)) -> InlineStats -> List Nat ->
+                    ST s (STInlineEnv s, List (List Nat))
 buildInitialEnvST mod sumTbl initial roots = do
   let nFns = length mod.fns
   fnsTbl   <- newSTTable nFns
   infoTbl  <- newSTTable nFns
-  deadTbl  <- newSTTable 16
   ccTbl    <- newSTTable nFns
   fixed    <- newSTBitSet nFns
-  forEachST roots (setBitST fixed)
   nmRef    <- newSTRef (the (StrMap Nat) smEmpty)
   idxRef   <- newSTRef (the Nat 0)
   forEachST mod.fns (\fg => do
     i <- readSTRef idxRef; writeSTRef idxRef (S i)
     insertST fnsTbl i fg
-    modifySTRef nmRef (smInsert fg.fnName i)
-    inf <- classifyFnST fg
-    insertST infoTbl i inf)
+    modifySTRef nmRef (smInsert fg.fnName i))
   fnCnt    <- readSTRef idxRef
   fnByName <- readSTRef nmRef
   statsRef <- newSTRef initial
-  modRef   <- newSTRef False
-  let env = MkSTInlineEnv mod.entryName mod.sums sumTbl fnsTbl fnCnt fnByName fixed deadTbl
-                          ccTbl infoTbl statsRef modRef
-  forEachST mod.fns (\fg => addCallCountsST env fg.nodes)
-  pure env
+  let env = MkSTInlineEnv mod.entryName mod.sums sumTbl fnsTbl fnCnt fnByName fixed
+                          ccTbl infoTbl statsRef
+  -- A specialized worker can disconnect its entire original call chain.
+  -- Count edges and build the SCC graph from the same traversal, so those
+  -- retired callers never keep a live helper artificially multi-use.
+  live <- newVisitWorklist nFns
+  edges <- newSTIdTable nFns (the (List Nat) [])
+  forEachST roots (setBitST fixed)
+  pushAllWorklist live roots
+  forRangeST 0 nFns (\i => do
+    Just fg <- lookupST fnsTbl i | Nothing => pure ()
+    targetsST env fg.nodes (\j => modifyIdTable edges i (j ::)))
+  components <- strongComponentsST edges
+  retainPromisesST env edges components live
+  drainVisitOnce live (\i => do
+    Just fg <- lookupST fnsTbl i | Nothing => pure ()
+    inf <- classifyFnST fg
+    insertST infoTbl i inf
+    callees <- readIdTableOr edges i []
+    pushAllWorklist live callees
+    forEachST callees (incCallCountST env))
+  forRangeST 0 nFns (\i => do
+    reached <- isVisited live i
+    unlessST reached (deleteST fnsTbl i))
+  pure (env, components)
 
 public export
 findCalleeTargetST : STInlineEnv s -> Nat -> UOpNode -> Op -> Ty -> ST s (Maybe (Nat, FnGraph))
@@ -149,9 +181,8 @@ findCalleeTargetST env callerIdx nd expectOp expRet =
           Nothing => pure Nothing
           Just ci =>
             ifST (ci == callerIdx) (pure Nothing) (do
-              dead <- containsST env.deadTbl ci
               fixed <- testBitST env.fixed ci
-              ifST (dead || fixed) (pure Nothing) (do
+              ifST fixed (pure Nothing) (do
                 mf <- lookupST env.fnsTbl ci
                 pure (case mf of
                         Nothing => Nothing
@@ -165,12 +196,9 @@ public export
 retireOrDecST : STInlineEnv s -> Nat -> Bool -> List UOpNode -> ST s ()
 retireOrDecST env ci dropFn addedNodes =
   ifST dropFn (do
-    mcf <- lookupST env.fnsTbl ci
-    whenJustST mcf (\cf => insertST env.fnsTbl ci ({ nodes := [], regions := [] } cf))
-    insertST env.deadTbl ci ()
-    insertST env.callCountTbl ci 0
-    insertST env.infoTbl ci emptyInlineInfo
-    writeSTRef env.anyModFnsRef True)
+    deleteST env.fnsTbl ci
+    deleteST env.callCountTbl ci
+    deleteST env.infoTbl ci)
     (do decCallCountST env ci
         addCallCountsST env addedNodes)
 
@@ -193,13 +221,11 @@ compactLiveFunctionsST env = do
   let fnCnt = env.fnCount
   liveVec <- newSTVec fnCnt
   forRangeST 0 fnCnt (\i => do
-    dead <- containsST env.deadTbl i
-    unlessST dead (do
-      mfg <- lookupST env.fnsTbl i
-      whenJustST mfg (\fg => do _ <- pushSTVec liveVec fg; pure ())))
+    mfg <- lookupST env.fnsTbl i
+    whenJustST mfg (\fg => do _ <- pushSTVec liveVec fg; pure ()))
   liveFns <- toListSTVec liveVec
-  anyMod  <- readSTRef env.anyModFnsRef
-  ifST (not anyMod) (pure (MkUIRModule env.entryName env.sums liveFns)) (do
+  count <- lenSTVec liveVec
+  ifST (count == fnCnt) (pure (MkUIRModule env.entryName env.sums liveFns)) (do
     let nameMap = buildNameMap 0 liveFns smEmpty
         reidx   = map (\fg =>
                     { nodes := map (\nd =>

@@ -21,8 +21,6 @@ import public UOp.Pass.InlineCaf
 import public UOp.Pass.InlineEnv
 import public UOp.Pass.InlineSpec
 import UOp.Pass.Layout
-import UOp.Pass.STTables
-import UOp.Pass.TailLoop
 import UOp.Types
 import UOp.Wire
 
@@ -175,17 +173,8 @@ sweepCaller tenv env i history = do
     modifySTRef env.statsRef (\a => { memosInlined $= (+ m), joinsSimplified $= (+ j) } a)
     pure True)
 
--- Include calls in nested regions and entry points. The tail planner's
--- restricted edge relation would omit some consumers here.
-runInlinePeelST : TypeEnv -> STInlineEnv s -> ST s ()
-runInlinePeelST tenv env = do
-  edges <- newSTIdTable env.fnCount (the (List Nat) [])
-  forRangeST 0 env.fnCount (\i => do
-    Just f <- lookupST env.fnsTbl i | Nothing => pure ()
-    forEachST f.nodes (\n => case n.arg of
-      ArgCall _ name => whenJustST (smLookup name env.fnByName) (\j => modifyIdTable edges i (j ::))
-      _ => pure ()))
-  components <- strongComponentsST edges
+runInlinePeelST : TypeEnv -> STInlineEnv s -> List (List Nat) -> ST s ()
+runInlinePeelST tenv env components = do
   -- During one caller's expansion every other body is fixed or retired.
   -- Each has at most one root switch and one complete-body action. Each
   -- successful sweep consumes at least one distinct action. The last
@@ -215,9 +204,9 @@ inlineModuleWithStats tenv plan = runST (\s => do
     _ <- pushSTVec initFnsVec g5; pure ())
   initFns <- toListSTVec initFnsVec
   j0      <- readSTRef j0Ref
-  env     <- buildInitialEnvST ({ fns := initFns } mod0) sumTbl
+  (env, components) <- buildInitialEnvST ({ fns := initFns } mod0) sumTbl
                ({ joinsSimplified := j0 } (constructorStats plan)) (fixedFunctions plan)
-  runInlinePeelST tenv env
+  runInlinePeelST tenv env components
   mod2 <- compactLiveFunctionsST env
   finalVec  <- newSTVec (length mod2.fns)
   mFinalRef <- newSTRef (the Nat 0)

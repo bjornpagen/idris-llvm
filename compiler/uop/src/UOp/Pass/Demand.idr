@@ -13,6 +13,7 @@ import UOp.Contract
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.DefuncGraph
+import UOp.Pass.DefuncTypes
 import UOp.Pass.InlineGraph
 import UOp.Types
 import UOp.Wire
@@ -43,6 +44,20 @@ export
 privateBoundary : Demands -> String -> Bool
 privateBoundary (Observed _ uses) name = not (maybe False (.fixedAbi) (SM.lookup name uses))
 
+||| Only a private signature with known callers can shed formal parameters.
+export
+canStripParams : Demands -> String -> Bool
+canStripParams (Observed _ uses) name = case SM.lookup name uses of
+  Just (Seen (S _) False _) => True
+  _ => False
+
+-- A reset of a Unique sum seeds both retention and the in-place proof.
+export
+hasUniqueSumParam : List (Ty, OwnershipMode) -> Bool
+hasUniqueSumParam [] = False
+hasUniqueSumParam ((TSum _, Unique) :: _) = True
+hasUniqueSumParam (_ :: rest) = hasUniqueSumParam rest
+
 export
 soleConsumer : Demands -> String -> Bool
 soleConsumer (Observed _ uses) name = case SM.lookup name uses of
@@ -59,7 +74,10 @@ exposedRoot entry f = f.fnName == entry || f.fnName == "idris_main" || isLibrary
 -- private merely because its last visible caller disappeared.
 export
 observeCalls : UIRModule -> Demands
-observeCalls m = Observed m (foldl visit SM.empty m.fns)
+observeCalls m =
+  let (found, uses) = foldl visit (False, SM.empty) m.fns
+  -- Without a named entry the module does not delimit its public interface.
+  in Observed m (if found then uses else foldl (\acc, f => pin f.fnName acc) uses m.fns)
   where
     use : String -> Uses -> SM.SortedMap String Uses -> SM.SortedMap String Uses
     use name a acc =
@@ -67,16 +85,30 @@ observeCalls m = Observed m (foldl visit SM.empty m.fns)
       in SM.insert name (Seen (a.outside + b.outside) (a.fixedAbi || b.fixedAbi)
                          (a.observesReturn || b.observesReturn)) acc
 
+    pin : String -> SM.SortedMap String Uses -> SM.SortedMap String Uses
+    pin name = use name (Seen 0 True True)
+
+    -- A shard callback may use a dispatcher without an explicit call.
+    callback : SM.SortedMap String Uses -> (Ty, OwnershipMode) -> SM.SortedMap String Uses
+    callback acc (TClosure cid, _) = pin (defaultFamily cid).dispatchName acc
+    callback acc _ = acc
+
     recordUse : String -> SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses
     recordUse owner acc n = case n.instr of
       InstCall _ name => use name (if owner == name then Seen 0 False True else Seen 1 False False) acc
       InstTailCall _ name => if owner == name then acc else use name (Seen 1 False True) acc
-      InstExtCall _ name => use name (Seen 0 True True) acc
+      InstExtCall sid name =>
+        let fixed = pin name acc in
+        case resolveBuiltinSym sid name of
+          Nothing => fixed
+          Just sym => let abi = builtinExtSym sym in
+            if abi.flags.isFork then foldl callback fixed abi.params else fixed
       _ => acc
 
-    visit : SM.SortedMap String Uses -> FnGraph -> SM.SortedMap String Uses
-    visit acc f = foldl (recordUse f.fnName)
-      (if exposedRoot m.entryName f then use f.fnName (Seen 0 True True) acc else acc) f.nodes
+    visit : (Bool, SM.SortedMap String Uses) -> FnGraph -> (Bool, SM.SortedMap String Uses)
+    visit (found, acc) f =
+      let next = if exposedRoot m.entryName f then pin f.fnName acc else acc
+      in (found || (m.entryName /= "" && f.fnName == m.entryName), foldl (recordUse f.fnName) next f.nodes)
 
 -- A wrapper can disappear only when its entire use chain has a scalar
 -- representation. A single stored or externally visible occurrence rules it out.

@@ -6,7 +6,6 @@
 ||| promise verification, and top-level `runMemoryPass` orchestration on `Linear.ST`.
 module UOp.Pass.Perceus
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.String
@@ -18,6 +17,7 @@ import UOp.Module
 import UOp.Op
 import UOp.Types
 import UOp.Wire
+import UOp.Pass.Demand
 import UOp.Pass.Layout
 import UOp.Pass.InlineUtil
 import UOp.Pass.Rewrite
@@ -638,7 +638,7 @@ eliminateDeadParams mod =
                               hasEffectfulDropWithMap tenv drops nd.ty) fg.nodes
   in if isNil mod.fns || any hiddenDrop mod.fns then mod
   else runST (\s => do
-    let calledFns = foldl (\acc, fg => foldl addCall acc fg.nodes) smEmpty mod.fns
+    let demands = observeCalls mod
     fnsRef <- newSTRef {s} mod.fns
     whileFuelST (S (totalModuleParams mod.fns)) $ do
       curFns <- readSTRef fnsRef
@@ -646,9 +646,8 @@ eliminateDeadParams mod =
       changedRef <- newSTRef False; outFns <- newSTVec (length curFns)
       -- Keep declared borrowing and uniqueness contracts intact at every call.
       forEachST curFns (\fg =>
-        ifST (fg.fnName == "idris_main" || fg.fnName == mod.entryName || isNil fg.params || isNothing (smLookup fg.fnName calledFns)
-              || any (\pair => snd pair /= Owned) fg.params
-              || any (\nd => nd.flags .&. nfGpuKernelBit /= 0) fg.nodes)
+        ifST (isNil fg.params || any (\pair => snd pair /= Owned) fg.params
+              || not (canStripParams demands fg.fnName))
           (do _ <- pushSTVec outFns fg; pure ())
           (case lookupRegion fg.root fg.regions of
              Nothing => do _ <- pushSTVec outFns fg; pure ()
@@ -690,14 +689,11 @@ eliminateDeadParams mod =
     fns' <- readSTRef fnsRef
     pure ({ fns := fns' } mod))
   where
-    addCall : StrMap () -> UOpNode -> StrMap ()
-    addCall acc nd = case (nd.op, nd.arg) of
-      (OpCall, ArgCall _ cnm) => smInsert cnm () acc; (OpTailCall, ArgCall _ cnm) => smInsert cnm () acc; _ => acc
-
     stripNode : StrMap (Nat, List Bool) -> UOpNode -> UOpNode
-    stripNode sm nd = case (nd.op, nd.arg) of
-      (OpCall,     ArgCall _ nm) => case smLookup nm sm of Just (kLen, keep) => if length nd.src == kLen then { src := filterByMask keep nd.src } nd else nd; Nothing => nd
-      (OpTailCall, ArgCall _ nm) => case smLookup nm sm of Just (kLen, keep) => if length nd.src == kLen then { src := filterByMask keep nd.src } nd else nd; Nothing => nd
+    stripNode sm nd = case nd.arg of
+      ArgCall _ nm => case smLookup nm sm of
+        Just (kLen, keep) => if length nd.src == kLen then { src := filterByMask keep nd.src } nd else nd
+        Nothing => nd
       _ => nd
 
 -- 4. Uniqueness promise verification (`in_place` / `Unique` parameter checks)
@@ -766,12 +762,6 @@ listAtU : Nat -> List a -> Maybe a
 listAtU _ [] = Nothing
 listAtU Z (x :: _) = Just x
 listAtU (S k) (_ :: xs) = listAtU k xs
-
--- Only a reset of a unique sum can seed an in-place promise.
-hasUniqueSumParam : List (Ty, OwnershipMode) -> Bool
-hasUniqueSumParam [] = False
-hasUniqueSumParam ((TSum _, Unique) :: _) = True
-hasUniqueSumParam (_ :: rest) = hasUniqueSumParam rest
 
 ||| Total interprocedural uniqueness-promise verifier. Refuses any call or
 ||| suspension capture that passes a shared value to an in-place rebuilding parameter.
