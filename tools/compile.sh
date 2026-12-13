@@ -9,7 +9,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tools/toolchain.sh"
 
 usage() {
-  echo "usage: tools/compile.sh [-p PKG ...] [--checked] [--no-opt] [--cgu=auto|N] <Main.idr> <out-name>" >&2
+  echo "usage: tools/compile.sh [-p PKG ...] [--rust-package DIR ...] [--checked] [--no-opt] [--cgu=auto|N] <Main.idr> <out-name>" >&2
   exit 2
 }
 
@@ -20,6 +20,11 @@ cgu=
 while [ "$remaining" -gt 2 ]; do
   case "$1" in
     -p) set -- "$@" -p "$2"; shift; remaining=$((remaining - 1)) ;;
+    --rust-package)
+      dir=$(cd "$2" && pwd)
+      set -- "$@" --rust-package "$dir"
+      shift
+      remaining=$((remaining - 1)) ;;
     --checked|--no-opt) flags="$flags $1" ;;
     --cgu=*) cgu=$1 ;;
     *) usage ;;
@@ -44,7 +49,13 @@ uir="$work/module.uir"
 exe="$out_dir/$out_name"
 
 (cd "$src_dir" && "$idris_llvm_front" "$src_base" "$@" --prefix "$checkout_prefix" -o "$uir")
+remaining=$#
+while [ "$remaining" -gt 0 ]; do
+  if [ "$1" = --rust-package ]; then set -- "$@" "$1" "$2"; fi
+  shift 2
+  remaining=$((remaining - 2))
+done
 # Only the fixed flag literals above split into words. The caller may be in
 # a different compiler checkout, so name this one's runtime and toolchain.
 # shellcheck disable=SC2086
-IDRIS_LLVM_ROOT="${IDRIS_LLVM_ROOT:-$root}" "$idris_llvm" "$uir" $flags ${cgu:+"$cgu"} -o "$exe"
+IDRIS_LLVM_ROOT="${IDRIS_LLVM_ROOT:-$root}" "$idris_llvm" "$uir" "$@" $flags ${cgu:+"$cgu"} -o "$exe"

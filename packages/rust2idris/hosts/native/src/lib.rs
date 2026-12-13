@@ -5,17 +5,18 @@
 //! and frame inspector for generated leaf functions.
 
 use r2i_cargo::AdapterBuild;
+use r2i_contract::native::{Leaf, imports};
 use r2i_contract::{
-    AbiScalar, ExtractedAbi, FrameObservation, NATIVE_BUFFER_HEADER_BYTES, NativeDescriptor,
-    NativeOperand, NativeResult, NativeScalar, ParamContract, Passing, Refusal, RefusalReason,
-    ReturnContract, SealedContract, VerifiedOperation, WrapperVerifyReport,
+    AbiScalar, EffectProfile, ExtractedAbi, FrameObservation, MemAccess,
+    NATIVE_BUFFER_HEADER_BYTES, NativeDescriptor, NativeOperand, NativeResult, NativeScalar,
+    ParamContract, Passing, Refusal, RefusalReason, ReturnContract, SealedContract,
+    WrapperVerifyReport,
 };
-use r2i_rust::{
-    contract_supports_no_std, generate_native_leaf_crate, generate_native_staticlib_crate,
-};
+use r2i_rust::{generate_native_leaf_crate, generate_native_staticlib_crate};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+mod frames;
 
 pub fn build_native_artifacts(
     build: &AdapterBuild<'_>,
@@ -37,7 +38,6 @@ pub fn build_native_artifacts(
         std::fs::create_dir_all(d).map_err(io_fail)?;
     }
 
-    let no_std = contract_supports_no_std(contract);
     let leaf = generate_native_leaf_crate(contract, dependencies_toml)?;
     std::fs::write(leaf_dir.join("Cargo.toml"), &leaf.cargo_toml).map_err(io_fail)?;
     std::fs::copy(consumer_lock, leaf_dir.join("Cargo.lock")).map_err(io_fail)?;
@@ -45,13 +45,13 @@ pub fn build_native_artifacts(
     std::fs::write(leaf_src.join("r2i_core.rs"), &leaf.core_rs).map_err(io_fail)?;
     std::fs::write(leaf_src.join("adapter.rs"), &leaf.adapter_rs).map_err(io_fail)?;
 
-    let top = generate_native_staticlib_crate(contract, &leaf.crate_name, no_std)?;
+    let top = generate_native_staticlib_crate(contract, &leaf.crate_name)?;
     std::fs::write(static_dir.join("Cargo.toml"), &top.cargo_toml).map_err(io_fail)?;
     std::fs::copy(consumer_lock, static_dir.join("Cargo.lock")).map_err(io_fail)?;
     std::fs::write(static_src.join("lib.rs"), &top.lib_rs).map_err(io_fail)?;
 
     let rustflags = format!(
-        "-Dwarnings -Clinker-plugin-lto -Ctarget-cpu={} -Ccodegen-units=1 -Cpanic=abort",
+        "-Dwarnings -Cembed-bitcode=yes -Ctarget-cpu={} -Ccodegen-units=1 -Cpanic=abort",
         contract.target.cpu
     );
     let mut command = Command::new(&tools.cargo);
@@ -65,13 +65,15 @@ pub fn build_native_artifacts(
         .arg(static_dir.join("Cargo.toml"))
         .arg("--target-dir")
         .arg(&cargo_target)
-        .arg("--config")
-        .arg("profile.release.lto=false")
+        .arg("-Zbuild-std=core")
+        .arg("-Zbuild-std-features=")
         .arg("--lib")
         .arg("--offline")
         .arg("--release")
         .arg("--")
-        .arg("--emit=llvm-bc")
+        .arg("-Clto=fat")
+        .arg("-Clinker-plugin-lto")
+        .arg("-Zllvm-module-flag=ThinLTO:u32:1:override")
         .env("RUSTFLAGS", &rustflags);
     let report = build.compile(&mut command, &leaf.crate_name, &leaf_dir, &cargo_target)?;
 
@@ -81,75 +83,24 @@ pub fn build_native_artifacts(
         .join("release")
         .join(&archive_name);
     let staged_archive = native_dir.join(&archive_name);
-    std::fs::copy(&built_archive, &staged_archive).map_err(io_fail)?;
-
-    // Extract LLVM bitcode members from the staticlib and verify EVERY binary .bc member
-    // with pinned LLVM 24 `opt -passes=verify` (never textual .ll across LLVM 23 -> 24!).
-    let llvm_ar = tools.llvm_bin.join("llvm-ar");
-    let llvm_opt = tools.llvm_bin.join("opt");
-    let llvm_llc = tools.llvm_bin.join("llc");
-
-    // Inspect the archive once, independently of the dependency names.
-    let objects = cargo_target.join("objects");
-    std::fs::create_dir(&objects).map_err(io_fail)?;
-    let archive = std::fs::canonicalize(&staged_archive).map_err(io_fail)?;
-    let unpack = Command::new(llvm_ar)
-        .arg("x")
-        .arg(&archive)
-        .current_dir(&objects)
-        .output()
-        .map_err(io_fail)?;
-    if !unpack.status.success() {
-        return Err(Refusal::new(
-            "cannot extract native archive",
-            archive.display().to_string(),
-            RefusalReason::BuildFailed,
-            String::from_utf8_lossy(&unpack.stderr).into_owned(),
-        ));
-    }
-    let mut stack_facts = BTreeMap::new();
-    let leaf_prefix = format!("{}-", leaf.crate_name);
-    for file in std::fs::read_dir(&objects).map_err(io_fail)? {
-        let file = file.map_err(io_fail)?;
-        let path = file.path();
-        let bytes = std::fs::read(&path).map_err(io_fail)?;
-        let is_bc =
-            bytes.starts_with(b"BC\xc0\xde") || bytes.starts_with(&[0xde, 0xc0, 0x17, 0x0b]);
-        if !is_bc {
-            continue;
-        }
-        let bc_path = bc_dir.join(file.file_name()).with_extension("bc");
-        std::fs::rename(&path, &bc_path).map_err(io_fail)?;
-        let bc_name = bc_path.display();
-        let verify_out = Command::new(&llvm_opt)
-            .arg("-passes=verify")
-            .arg("-disable-output")
-            .arg(&bc_path)
-            .output()
-            .map_err(io_fail)?;
-        if !verify_out.status.success() {
-            return Err(Refusal::new(
-                format!("LLVM 24 bitcode verification failed on `{bc_name}`"),
-                bc_path.display().to_string(),
-                RefusalReason::TargetMismatch,
-                "verify binary bitcode auto-upgrade compatibility between pinned rustc and LLVM 24",
-            )
-            .with_notes(vec![
-                String::from_utf8_lossy(&verify_out.stderr)
-                    .trim()
-                    .to_owned(),
-            ]));
-        }
-        if file.file_name().to_string_lossy().starts_with(&leaf_prefix) {
-            inspect_frames(
-                &llvm_llc,
-                &bc_path,
-                &contract.target.llvm_target,
-                &contract.target.cpu,
-                &mut stack_facts,
-            )?;
-        }
-    }
+    let bc_path = bc_dir.join(format!("{}.bc", top.lib_stem));
+    compose(
+        &tools.llvm_bin,
+        &built_archive,
+        &staged_archive,
+        &bc_path,
+        &top.lib_stem,
+    )?;
+    let leaves: Vec<_> = std::iter::once(Leaf::digest(contract))
+        .chain(contract.operations.iter().flat_map(Leaf::operation))
+        .collect();
+    let (mut stack_facts, reactor) = frames::inspect(
+        &tools.llvm_bin,
+        &bc_path,
+        &cargo_target,
+        &contract.target,
+        &leaves,
+    )?;
 
     let mut wrappers = BTreeMap::new();
     for entry in &report.wrappers {
@@ -162,22 +113,21 @@ pub fn build_native_artifacts(
             ));
         }
     }
-    let descriptors: Vec<NativeDescriptor> = contract
-        .operations
-        .iter()
+    let descriptors: Vec<NativeDescriptor> = leaves
+        .into_iter()
         .map(|op| {
-            let local_frame = stack_facts.get(&op.symbol_name).copied().ok_or_else(|| {
+            let local_frame = stack_facts.remove(&op.symbol).ok_or_else(|| {
                 Refusal::new(
-                    format!("missing or incomplete machine frame for {}", op.as_name),
+                    format!("missing or incomplete machine frame for {}", op.idris),
                     native_dir.display().to_string(),
                     RefusalReason::AbiMismatch,
                     "check the leaf export and pinned LLVM target",
                 )
             })?;
-            let abi = wrappers.get(&op.symbol_name).ok_or_else(|| {
+            let abi = wrappers.get(&op.symbol).ok_or_else(|| {
                 Refusal::new(
                     "missing native wrapper ABI",
-                    &op.as_name,
+                    &op.idris,
                     RefusalReason::AbiMismatch,
                     "check the leaf export",
                 )
@@ -196,85 +146,101 @@ pub fn build_native_artifacts(
     })?;
     std::fs::write(native_dir.join("native-descriptors.json"), descriptors_json)
         .map_err(io_fail)?;
+    std::fs::write(
+        native_dir.join("imports.r2i"),
+        imports(contract, &archive_name, &descriptors, reactor, &stack_facts),
+    )
+    .map_err(io_fail)?;
+    r2i_idris::generate_native_package(contract, &descriptors)
+        .write_to(&native_dir)
+        .map_err(io_fail)?;
     std::fs::remove_dir_all(cargo_target).map_err(io_fail)?;
     Ok(report)
 }
 
-// Only the top-level frameInfo mapping belongs to this machine function.
-// An opcode search cannot prove that all call targets are known.
-fn frame_observation(document: &str) -> Option<(&str, FrameObservation)> {
-    let name = document
-        .lines()
-        .next()?
-        .strip_prefix("name:")?
-        .trim()
-        .trim_matches('\'');
-    let (_, frame) = document.split_once("\nframeInfo:\n")?;
-    let fields = frame.lines().map_while(|line| line.strip_prefix("  "));
-    let field = |key: &str| {
-        fields
-            .clone()
-            .find_map(|l| l.strip_prefix(key).map(str::trim))
-    };
-    Some((
-        name,
-        FrameObservation {
-            fixed_bytes: field("stackSize:")?.parse().ok()?,
-            has_calls: field("hasCalls:")?.parse().ok()?,
-            has_tail_call: field("hasTailCall:")?.parse().ok()?,
-            has_opaque_sp_adjustment: field("hasOpaqueSPAdjustment:")?.parse().ok()?,
-        },
-    ))
-}
-
-fn inspect_frames(
-    llvm_llc: &Path,
-    bc_path: &Path,
-    llvm_target: &str,
-    cpu: &str,
-    facts: &mut BTreeMap<String, FrameObservation>,
+// Rust's staticlib also contains compiler-builtins, which conflict with
+// compiler-rt's CPU initialization. Publish only the composed bitcode unit.
+fn compose(
+    llvm: &Path,
+    input: &Path,
+    archive: &Path,
+    bc: &Path,
+    stem: &str,
 ) -> Result<(), Refusal> {
-    let out = Command::new(llvm_llc)
-        .arg("-O3")
-        .arg(format!("-mtriple={llvm_target}"))
-        .arg(format!("-mcpu={cpu}"))
-        .arg("-stop-after=prolog-epilog")
-        .arg(bc_path)
-        .args(["-o", "-"])
-        .output()
-        .map_err(io_fail)?;
-    if !out.status.success() {
-        return Err(Refusal::new(
-            "cannot inspect machine frames",
-            bc_path.display().to_string(),
+    let fail = |why| {
+        Refusal::new(
+            "cannot isolate the native Rust import unit",
+            input.display().to_string(),
             RefusalReason::BuildFailed,
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        ));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for (name, frame) in text.split("\n---\n").filter_map(frame_observation) {
-        if facts.insert(name.to_owned(), frame).is_some() {
-            return Err(Refusal::new(
-                format!("duplicate machine function {name}"),
-                bc_path.display().to_string(),
-                RefusalReason::AbiMismatch,
-                "emit each wrapper in exactly one codegen unit",
-            ));
+            why,
+        )
+    };
+    let call = |cmd: &mut Command| {
+        let out = cmd.output().map_err(io_fail)?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(fail(String::from_utf8_lossy(&out.stderr).into_owned()))
+        }
+    };
+    let ar = llvm.join("llvm-ar");
+    let list = call(Command::new(&ar).arg("t").arg(input))?;
+    let list = String::from_utf8_lossy(&list);
+    let prefix = format!("{stem}-");
+    let mut members = list
+        .lines()
+        .filter(|s| s.starts_with(&prefix) && s.ends_with(".o"));
+    let (Some(root), None) = (members.next(), members.next()) else {
+        return Err(fail("expected one staticlib codegen unit".to_owned()));
+    };
+    let unit = input.with_extension("bc");
+    std::fs::write(
+        &unit,
+        call(Command::new(&ar).arg("p").arg(input).arg(root))?,
+    )
+    .map_err(io_fail)?;
+
+    // After Rust LTO, panicking core operations reach a private forwarding
+    // chain. Inline the pinned Rust shims so every failure reaches the same
+    // runtime handler and no import owns a panic implementation.
+    let names = call(
+        Command::new(llvm.join("llvm-nm"))
+            .args(["-j", "--defined-only"])
+            .arg(&unit),
+    )?;
+    let mut opt = Command::new(llvm.join("opt"));
+    opt.args([
+        "--module-summary",
+        "-passes=forceattrs,forceattrs,always-inline,globaldce,verify",
+    ]);
+    for name in String::from_utf8_lossy(&names).lines() {
+        let name = name
+            .strip_prefix("__R")
+            .map(|s| format!("_R{s}"))
+            .unwrap_or_else(|| name.into());
+        if name.ends_with("___rustc17rust_begin_unwind")
+            || name.ends_with("_4core9panicking9panic_fmt")
+            || name.ends_with("_4core9panicking11panic_const28panic_const_async_fn_resumed")
+        {
+            opt.arg(format!("--force-remove-attribute={name}:noinline"))
+                .arg(format!("--force-attribute={name}:alwaysinline"));
         }
     }
+    call(opt.arg(unit).arg("-o").arg(bc))?;
+    call(Command::new(ar).arg("rcsD").arg(archive).arg(bc))?;
     Ok(())
 }
 
 fn build_descriptor(
     contract: &SealedContract,
-    op: &VerifiedOperation,
+    op: Leaf<'_>,
     local_frame: FrameObservation,
     abi: &ExtractedAbi,
 ) -> Result<NativeDescriptor, Refusal> {
     let needs_owner = || {
         Refusal::new(
             "native result or operand requires a registered owner and drop function",
-            &op.as_name,
+            &op.idris,
             RefusalReason::AbiMismatch,
             "use the Chez host for this import until native ownership transfer is available",
         )
@@ -282,7 +248,7 @@ fn build_descriptor(
     let mismatch = || {
         Refusal::new(
             "leaf ABI does not match the native transport",
-            &op.as_name,
+            &op.idris,
             RefusalReason::AbiMismatch,
             "check the fixed C calling convention, argument and result passing modes",
         )
@@ -292,7 +258,7 @@ fn build_descriptor(
     }
     let mut args = abi.args.iter();
     let mut operands = Vec::new();
-    for param in &op.params {
+    for param in op.params {
         match param {
             ParamContract::Scalar { ty, .. } => {
                 let pass = args.next().and_then(|a| a.native_scalar(ty.transport()));
@@ -333,14 +299,15 @@ fn build_descriptor(
         _ => return Err(needs_owner()),
     };
     Ok(NativeDescriptor {
+        entry: op.entry,
         contract_sha256: contract.contract_sha256.clone(),
-        op_hash: op.op_hash.clone(),
-        symbol_name: op.symbol_name.clone(),
-        idris_name: op.as_name.clone(),
+        op_hash: op.op_hash.to_owned(),
+        symbol_name: op.symbol,
+        idris_name: op.idris,
         operands,
         result,
-        effects: op.effects,
-        mem_access: op.mem_access,
+        effects: EffectProfile::CONSERVATIVE_ALL,
+        mem_access: MemAccess::MemWrite,
         can_hash_cons: false,
         captures_pointers: true,
         buffer_header_bytes: NATIVE_BUFFER_HEADER_BYTES,

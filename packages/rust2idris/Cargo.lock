@@ -140,6 +140,7 @@ version = "0.1.0"
 dependencies = [
  "r2i-cargo",
  "r2i-contract",
+ "r2i-idris",
  "r2i-rust",
  "serde_json",
 ]

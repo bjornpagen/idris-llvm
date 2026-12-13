@@ -428,15 +428,21 @@ runtimeAttrs tp ref ty rest =
        then if rest == "" then "zeroext" else "zeroext " ++ rest
        else rest
 
+export
+emitCallText : EmitCtx s -> String -> CallConv -> LlvmTy -> String -> String -> List String -> ST s LlvmVal
+emitCallText ctx tp cc rt ret ref args =
+  let rhs = tp ++ "call " ++ targetCC ctx.mod.opts cc ++ ret ++ " " ++ ref
+            ++ "(" ++ fastJoinBy ", " args ++ ")"
+  in case rt of
+    LVoid => do emitLine ctx rhs; pure unitVal
+    _     => do r <- freshReg ctx "c"; emitLine ctx (r ++ " = " ++ rhs); pure (mkReg rt r)
+
 public export
 emitCallCore : EmitCtx s -> String -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
 emitCallCore ctx tp cc rt ref args =
   let attrs = runtimeAttrs ctx.mod.opts.target ref
-      rhs = tp ++ "call " ++ targetCC ctx.mod.opts cc ++ attrs rt (showLlvmTy rt) ++ " " ++ ref
-            ++ "(" ++ fastJoinBy ", " (map (\v => showLlvmTy v.ty ++ " " ++ attrs v.ty v.repr) args) ++ ")"
-  in case rt of
-    LVoid => do emitLine ctx rhs; pure unitVal
-    _     => do r <- freshReg ctx "c"; emitLine ctx (r ++ " = " ++ rhs); pure (mkReg rt r)
+  in emitCallText ctx tp cc rt (attrs rt (showLlvmTy rt)) ref
+       (map (\v => showLlvmTy v.ty ++ " " ++ attrs v.ty v.repr) args)
 
 public export
 emitCall : EmitCtx s -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal

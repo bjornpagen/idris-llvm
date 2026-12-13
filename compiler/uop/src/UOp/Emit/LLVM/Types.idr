@@ -15,6 +15,7 @@ import UOp.Bits
 import UOp.Emit.Driver
 import UOp.Emit.LLVM.Shard
 import UOp.Op
+import UOp.Rust
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -36,10 +37,11 @@ record LlvmEmitOptions where
   optimize       : Bool
   emitNvptxIr    : Bool
   programName    : String
+  rustImports    : List RustLeaf
 
 public export
 defaultEmitOptions : TargetProfile -> LlvmEmitOptions
-defaultEmitOptions tp = MkLlvmEmitOptions tp False True (tp.hw.backend == BackendPTX) "a.out"
+defaultEmitOptions tp = MkLlvmEmitOptions tp False True (tp.hw.backend == BackendPTX) "a.out" []
 
 public export nfStaticCell, nfMustTail, nfGpuKernel, nfTrmcLoop, nfInvariantLoad, nfNoAlias, nfAsyncCopy, nfTensorMma, nfFrameStack : Bits16
 nfStaticCell = 1; nfMustTail = 2; nfGpuKernel = 4; nfTrmcLoop = 8

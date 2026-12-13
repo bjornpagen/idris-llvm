@@ -9,7 +9,7 @@ use r2i_cargo::{
 };
 use r2i_contract::{
     CONTRACT_SCHEMA_VERSION, ContractReceipt, HostKind, Manifest, Refusal, RefusalReason,
-    SealedContract, sha256_bytes,
+    ReturnContract, SealedContract, sha256_bytes,
 };
 use r2i_host_native::build_native_artifacts;
 use r2i_host_upstream::build_upstream_chez;
@@ -89,6 +89,13 @@ fn locate_roots() -> Result<(PathBuf, PathBuf), Refusal> {
     Ok((repo_root, tools_r2i_root))
 }
 
+fn extractor_cache(root: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.to_owned())
+        .join(".r2i-cache")
+}
+
 fn cmd_inspect(args: &[String]) -> Result<(), Refusal> {
     let mut manifest_path: Option<PathBuf> = None;
     let mut i = 0;
@@ -116,7 +123,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), Refusal> {
 
     let (repo_root, tools_r2i_root) = locate_roots()?;
     let tc = discover_toolchain(&repo_root)?;
-    let cache_dir = tools_r2i_root.join(".r2i-cache");
+    let cache_dir = extractor_cache(&tools_r2i_root);
     let extractor = ensure_extractor(&tc, &tools_r2i_root, &cache_dir)?;
 
     let (manifest, manifest_sha) = read_selection(&manifest_path)?;
@@ -214,7 +221,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
 
     let (repo_root, tools_r2i_root) = locate_roots()?;
     let tc = discover_toolchain(&repo_root)?;
-    let cache_dir = tools_r2i_root.join(".r2i-cache");
+    let cache_dir = extractor_cache(&tools_r2i_root);
     let extractor = ensure_extractor(&tc, &tools_r2i_root, &cache_dir)?;
 
     let (manifest, manifest_sha) = read_selection(&manifest_path)?;
@@ -279,6 +286,20 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
             &probe_work,
         )?;
         std::fs::remove_dir_all(&probe_work).map_err(io_error)?;
+
+        if contract
+            .operations
+            .iter()
+            .any(|op| matches!(op.returns, ReturnContract::Owner(_)))
+            && (host_sel != HostSelection::Native || contract.has_panic_impl)
+        {
+            return Err(Refusal::new(
+                "the owner driver requires a freestanding native package",
+                &contract.module,
+                RefusalReason::UnsupportedAsync,
+                "use --host native and a no_std dependency graph without a panic handler",
+            ));
+        }
 
         let contract_json = serde_json::to_string_pretty(&contract).map_err(|e| {
             Refusal::new(
@@ -465,9 +486,17 @@ fn verify_artifacts_on_disk(out_dir: &Path, receipt: &ContractReceipt) -> Result
             "regenerate output directory",
         )
     })?;
-    if contract.contract_sha256 != receipt.contract_sha256 {
+    if contract.contract_sha256 != receipt.contract_sha256
+        || contract.contract_sha256 != contract.digest()?
+        || contract.schema_version != receipt.schema_version
+        || contract.target != receipt.target
+        || contract.rustc_commit != receipt.rustc_commit
+        || contract.rustc_version != receipt.rustc_version
+        || contract.cargo_lock_sha256 != receipt.cargo_lock_sha256
+        || contract.manifest_sha256 != receipt.manifest_sha256
+    {
         return Err(Refusal::new(
-            "contract.json digest does not match receipt.json",
+            "contract digest or build inputs differ from the receipt",
             out_dir.display().to_string(),
             RefusalReason::AbiMismatch,
             "regenerate output directory",

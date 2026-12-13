@@ -6,7 +6,6 @@
 module UOp.Emit.Driver
 
 import Data.Bits
-import Data.Buffer
 import Data.List
 import Data.Maybe
 import Data.String
@@ -15,7 +14,6 @@ import System
 import System.Directory
 import System.Escape
 import System.File
-import System.File.Buffer
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.LLVM.Shard
@@ -23,6 +21,7 @@ import UOp.Op
 import UOp.Pass.FrameTransform
 import UOp.Pass.Layout
 import UOp.Pass.TailLoop
+import UOp.Rust
 import public UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
@@ -424,6 +423,7 @@ record CompileCli where
   optimize       : Bool
   enableLto      : Bool
   ltoCache       : LtoCachePolicy
+  rustPackages   : List String
 
 public export
 data CliAction
@@ -445,9 +445,10 @@ record RawCli where
   optimize       : Bool
   enableLto      : Bool
   ltoCache       : LtoCachePolicy
+  rustPackages   : List String
 
 emptyRawCli : RawCli
-emptyRawCli = MkRawCli Nothing Nothing "" TgtHost EmitExe False CguAuto False False False True True LtoCacheDefault
+emptyRawCli = MkRawCli Nothing Nothing "" TgtHost EmitExe False CguAuto False False False True True LtoCacheDefault []
 
 stripPrefixStr : String -> String -> Maybe String
 stripPrefixStr pfx s =
@@ -466,6 +467,7 @@ usageText =
   ++ "  -o <path>                     Output file path\n"
   ++ "  --checked                     Link libidris_rt_checked.a (leak/UAF checks)\n"
   ++ "  --no-opt                      Disable LLVM O3 optimization\n"
+  ++ "  --rust-package <dir>          Verify and link a Rust2Idris native package\n"
   ++ "  --no-lto                      Disable ThinLTO (still links with lld)\n"
   ++ "  --lto-cache=<dir>             ThinLTO incremental cache directory (default: $TMPDIR/idris-llvm-lto-cache)\n"
   ++ "  --no-lto-cache                Disable incremental ThinLTO cache\n"
@@ -496,7 +498,7 @@ parseCli args = go args emptyRawCli
                               BackendLLVM  => r.emit
               in Right (ActCompile (MkCompileCli inp r.outputPath r.targetId em r.cguPolicy
                                       r.checkedRuntime r.showStats
-                                      r.dumpLayout r.optimize r.enableLto r.ltoCache))
+                                      r.dumpLayout r.optimize r.enableLto r.ltoCache r.rustPackages))
 
     go : List String -> RawCli -> Either String CliAction
     go [] r = finish r
@@ -506,6 +508,7 @@ parseCli args = go args emptyRawCli
     go ("--print-target-triple" :: rest) r = go rest ({ query := Just QueryTargetTriple } r)
     go ("--print-link-flags" :: rest) r    = go rest ({ query := Just QueryLinkFlags } r)
     go ("--checked" :: rest) r             = go rest ({ checkedRuntime := True } r)
+    go ("--rust-package" :: d :: rest) r   = go rest ({ rustPackages $= (++ [d]) } r)
     go ("--stats" :: rest) r               = go rest ({ showStats := True } r)
     go ("--dump-layout" :: rest) r         = go rest ({ dumpLayout := True } r)
     go ("--no-opt" :: rest) r              = go rest ({ optimize := False } r)
@@ -902,6 +905,7 @@ record ToolchainPaths where
   runtimeArchive        : String
   runtimeCheckedArchive : String
   runtimeBitcode        : String
+  reactorStack          : String
   gmpArchive            : Maybe String
 
 public export
@@ -921,7 +925,26 @@ defaultToolchainPaths root =
        (rt  ++ "/libidris_rt.a")
        (rt  ++ "/libidris_rt_checked.a")
        (rt ++ "/idris_rt.thin.o")
+       (rt ++ "/reactor-stack")
        (Just (root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"))
+
+public export
+record RustStack where
+  constructor MkRustStack
+  depth : Nat
+  largest : Nat
+
+export covering
+reactorFrames : ToolchainPaths -> List RustPackage -> IO (Either String RustStack)
+reactorFrames tc packages =
+  if any (.usesReactor) packages then do
+    Right text <- readFile tc.reactorStack | Left err => pure (Left ("missing reactor stack report: " ++ show err))
+    pure $ case map parseDecNat (lines (trim text)) of
+      [Just depth, Just frame] =>
+        if depth >= frame && frame > 0 then Right (MkRustStack depth frame)
+        else Left "inconsistent reactor stack report"
+      _ => Left "invalid reactor stack report"
+  else pure (Right (MkRustStack 0 0))
 
 public export
 record DriverOptions where
@@ -936,6 +959,8 @@ record DriverOptions where
   outputPath     : String
   toolchain      : ToolchainPaths
   keepTemps      : Bool
+  imports        : List RustPackage
+  reactor        : RustStack
 
 targetAttrArg : TargetProfile -> List String
 targetAttrArg tp = if tp.features == "" then [] else ["-mattr=" ++ tp.features]
@@ -1060,6 +1085,7 @@ linkExeArgs opts progInputs builtInput =
      ++ [cpuFlagsForTarget tp]
      ++ progInputs
      ++ [builtInput]
+     ++ map (.archive) opts.imports
      ++ maybe [] pure (runtimeImport opts)
      ++ [rtLib]
      ++ gmpArg
@@ -1107,10 +1133,6 @@ mixWord128 (MkHash128 a b c d) w =
       c' = (c `xor` shiftR a' 13) * 3266489917
       d' = (d `xor` shiftR b' 17) * 668265263
   in MkHash128 (a' `xor` shiftR d' 11) (b' `xor` shiftR c' 7) (c' `xor` shiftR b' 5) (d' `xor` shiftR a' 15)
-
-mixHash128 : Hash128 -> Hash128 -> Hash128
-mixHash128 h (MkHash128 a b c d) =
-  mixWord128 (mixWord128 (mixWord128 (mixWord128 h a) b) c) d
 
 mixStr128 : Hash128 -> String -> Hash128
 mixStr128 h s = foldl (\acc, ch => mixWord128 acc (cast (ord ch))) (mixWord128 h (cast (length s))) (unpack s)
@@ -1210,40 +1232,6 @@ ensureDirExists dir = do
       ignore (createDir dir)
 
 covering
-hashBuf128Loop : Buffer -> Int -> Int -> Bits32 -> Bits32 -> Bits32 -> Bits32 -> IO Hash128
-hashBuf128Loop buf i lim a b c d =
-  if i + 16 <= lim
-    then do
-      w0 <- getBits32 buf i
-      w1 <- getBits32 buf (i + 4)
-      w2 <- getBits32 buf (i + 8)
-      w3 <- getBits32 buf (i + 12)
-      let a' = (a `xor` w0) * 2654435761
-          b' = (b `xor` w1) * 2246822519
-          c' = (c `xor` w2) * 3266489917
-          d' = (d `xor` w3) * 668265263
-      hashBuf128Loop buf (i + 16) lim
-        (a' `xor` shiftR b' 13) (b' `xor` shiftR c' 17)
-        (c' `xor` shiftR d' 5)  (d' `xor` shiftR a' 11)
-    else if i < lim
-      then do
-        x <- getBits8 buf i
-        let w : Bits32 = cast x
-            a' = (a `xor` w) * 16777619
-            b' = (b `xor` (w + a')) * 2246822519
-        hashBuf128Loop buf (i + 1) lim a' b' (c `xor` a') (d `xor` b')
-      else pure (MkHash128 a b c d)
-
-covering
-hashFile128 : Hash128 -> String -> IO (Either String Hash128)
-hashFile128 seed path = do
-  Right buf <- createBufferFromFile path
-    | Left err => pure (Left ("cannot hash " ++ path ++ ": " ++ show err))
-  sz <- rawSize buf
-  let MkHash128 a b c d = mixWord128 seed (cast sz)
-  Right <$> hashBuf128Loop buf 0 sz a b c d
-
-covering
 runStepCommand : String -> String -> IO (Either String String)
 runStepCommand label cmd = do
   (out, rc) <- System.run (cmd ++ " 2>&1")
@@ -1254,6 +1242,10 @@ runStepCommand label cmd = do
 covering
 runStep : String -> List String -> IO (Either String String)
 runStep label args = runStepCommand label (escapeCmd args)
+
+export covering
+verifyRustPackage : String -> IO (Either String String)
+verifyRustPackage dir = runStep "Rust package verification" ["rust2idris", "verify", "--out", dir]
 
 record CguWork where
   constructor MkCguWork
@@ -1286,14 +1278,19 @@ record ParallelJob where
   constructor MkParallelJob
   jobLabel : String
   errLog   : String
+  hashPath : String
   first    : Invocation
   rest     : List Invocation
+
+fingerprint : DriverOptions -> Bool
+fingerprint opts = opts.enableLto && maybe False (/= "") opts.ltoCacheDir
 
 buildCguJob : DriverOptions -> CguWork -> ParallelJob
 buildCguJob opts w =
   let tc = opts.toolchain
       tp = opts.target
       job = MkParallelJob ("cgu " ++ show w.shardIdx) (w.rawLl ++ ".log")
+                (if fingerprint opts then w.activeOut else "")
       sizes = if tp.isDarwin then [] else [Invoke (readStackSizesArgs tc w.activeOut) (StackSizes w.roLog)]
   in if opts.enableLto
         then job (Invoke (optThinBcArgs tc tp w.rawLl w.activeOut) Diagnostics) []
@@ -1308,14 +1305,31 @@ writeAllShards ((w, ir) :: rest) = do
 
 -- Lengths count Unicode scalar values on both sides. A filename can contain
 -- whitespace, quotes or a newline without changing the argument vector.
-jobRequest : List ParallelJob -> String
-jobRequest jobs = "IJ1\n0:" ++ batch encodeJob jobs
+jobRequest : DriverOptions -> List ParallelJob -> String
+jobRequest opts jobs = "IJ2\n0:" ++ environment ++ batch encodeJob jobs
   where
     field : String -> String
     field s = show (length s) ++ ":" ++ s
 
     batch : (a -> String) -> List a -> String
     batch encode xs = show (length xs) ++ ":" ++ concatMap encode xs
+
+    environment : String
+    environment =
+      if fingerprint opts then
+        let tp = opts.target
+            h0 = mixStr128 initHash128 tp.hw.triple
+            h1 = mixStr128 h0 tp.hw.cpuOrArch
+            h2 = mixStr128 h1 tp.features
+            h3 = mixWord128 h2 ((if opts.optimize then 1 else 0)
+                              + (if opts.checkedRuntime then 2 else 0)
+                              + (if tp.isDarwin then 4 else 0))
+            base = mixWord128 h3 (cast tp.redZoneBytes)
+            seed = if isNil opts.imports then base else
+                     mixWord128 (mixWord128 base (cast opts.reactor.depth)) (cast opts.reactor.largest)
+            inputs = map (.archive) opts.imports ++ maybe [] pure (runtimeImport opts)
+        in field (hash128Hex seed) ++ batch field inputs
+      else field ""
 
     encodeStep : Invocation -> String
     encodeStep (Invoke args dest) =
@@ -1326,16 +1340,16 @@ jobRequest jobs = "IJ1\n0:" ++ batch encodeJob jobs
       in field "" ++ field out ++ field err ++ batch field args
 
     encodeJob : ParallelJob -> String
-    encodeJob j = field j.jobLabel ++ field j.errLog ++ batch encodeStep (j.first :: j.rest)
+    encodeJob j = field j.jobLabel ++ field j.errLog ++ field j.hashPath ++ batch encodeStep (j.first :: j.rest)
 
 covering
-runParallelJobs : ToolchainPaths -> String -> List ParallelJob -> IO (Either String ())
-runParallelJobs tc base jobs = do
+runParallelJobs : DriverOptions -> String -> List ParallelJob -> IO (Either String (List String))
+runParallelJobs opts base jobs = do
   let path = base ++ ".jobs"
-  Right () <- writeFile path (jobRequest jobs)
+  Right () <- writeFile path (jobRequest opts jobs)
     | Left err => pure (Left ("cannot write compiler jobs " ++ path ++ ": " ++ show err))
-  Right _ <- runStep "LLVM jobs" [tc.jobsBin, path] | Left err => pure (Left err)
-  pure (Right ())
+  Right output <- runStep "LLVM jobs" [opts.toolchain.jobsBin, path] | Left err => pure (Left err)
+  pure (Right (lines (trim output)))
 
 -- A warning stream can legitimately be empty. ELF readobj prints a
 -- StackSizes section even when it contains no entries.
@@ -1367,21 +1381,6 @@ collectCguStackFrames jobs = go smEmpty (concatMap (\j => j.first :: j.rest) job
         go (mergeFrameSizes acc frames) steps
 
 covering
-cacheEnvSeed : DriverOptions -> IO (Either String Hash128)
-cacheEnvSeed opts =
-  let tp = opts.target
-      h0 = mixStr128 initHash128 tp.hw.triple
-      h1 = mixStr128 h0 tp.hw.cpuOrArch
-      h2 = mixStr128 h1 tp.features
-      h3 = mixWord128 h2 ((if opts.optimize then 1 else 0)
-                          + (if opts.checkedRuntime then 2 else 0)
-                          + (if tp.isDarwin then 4 else 0))
-      seed = mixWord128 h3 (cast tp.redZoneBytes)
-  in case runtimeImport opts of
-       Nothing => pure (Right seed)
-       Just bc => hashFile128 seed bc
-
-covering
 loadStackSidecar : String -> String -> IO (Maybe StackReport)
 loadStackSidecar cacheDir wholeHex = do
   let path = cacheDir ++ "/idris-stack-" ++ wholeHex ++ ".txt"
@@ -1398,26 +1397,21 @@ record LinkCache where
   report : Maybe StackReport
 
 covering
-prepareLinkCache : DriverOptions -> List CguWork -> IO (Either String (Maybe LinkCache))
-prepareLinkCache opts works = case opts.ltoCacheDir of
-  Nothing => pure (Right Nothing)
-  Just "" => pure (Right Nothing)
-  Just root => do
-    Right seed <- cacheEnvSeed opts | Left err => pure (Left err)
-    go root seed works seed []
+prepareLinkCache : DriverOptions -> List CguWork -> List String -> IO (Either String (Maybe LinkCache))
+prepareLinkCache opts works keys = case (opts.ltoCacheDir, keys) of
+  (Nothing, []) => pure (Right Nothing)
+  (Just "", []) => pure (Right Nothing)
+  (Just root, seed :: key :: hashes) => do
+    True <- pure (root /= "" && length works == length hashes && all valid keys)
+      | False => pure (Left "invalid or incomplete codegen fingerprints")
+    let dir = root ++ "/" ++ seed
+    ensureDirExists dir
+    cached <- loadStackSidecar dir key
+    pure (Right (Just (MkLinkCache dir key (zip works hashes) cached)))
+  _ => pure (Left "unexpected compiler job result")
   where
-    covering
-    go : String -> Hash128 -> List CguWork -> Hash128 -> List (CguWork, String) ->
-         IO (Either String (Maybe LinkCache))
-    go root seed [] acc pairs = do
-      let dir = root ++ "/" ++ hash128Hex seed
-          key = hash128Hex acc
-      ensureDirExists dir
-      cached <- loadStackSidecar dir key
-      pure (Right (Just (MkLinkCache dir key (reverse pairs) cached)))
-    go root seed (w :: rest) acc pairs = do
-      Right ch <- hashFile128 seed w.activeOut | Left err => pure (Left err)
-      go root seed rest (mixHash128 acc ch) ((w, hash128Hex ch) :: pairs)
+    valid : String -> Bool
+    valid value = length value == 32 && all (\c => isDigit c || (c >= 'a' && c <= 'f')) (unpack value)
 
 covering
 saveStackSidecar : String -> String -> StackReport -> IO ()
@@ -1543,6 +1537,25 @@ compileWasm mod ir opts out tmp = do
                   "--fatal-warnings", "--gc-sections", "--strip-debug"] ++ exports ++ [obj, tc.wasmRuntimeArchive, "-o", out])
     pure (report <$ linked)
 
+-- A wait can poll a child from a different package. All admitted Rust
+-- frames belong to closed acyclic graphs, so summing them covers any
+-- nesting across those graphs without guessing which child is ready.
+nativeStack : DriverOptions -> UIRModule -> StrMap Nat -> StackReport
+nativeStack opts mod frames =
+  let base = computeMaxStackBytes mod frames opts.target.redZoneBytes
+      extra = foldl chargePackage opts.reactor opts.imports
+  in MkStackReport (maxOf extra.largest base.maxFrameBytes) (base.maxStackBytes + extra.depth) base.hasNonTailCycle
+  where
+    charge : RustStack -> (String, Nat) -> RustStack
+    charge acc (name, bound) =
+      let size = maxOf bound (fromMaybe 0 (smLookup name frames))
+               + (if opts.target.arch == ArchX86_64 then 8 else 0)
+      in MkRustStack (acc.depth + size) (maxOf size acc.largest)
+
+    chargePackage : RustStack -> RustPackage -> RustStack
+    chargePackage acc pkg =
+      foldl (\st, leaf => charge st (leaf.symbol, leaf.frameBytes)) (foldl charge acc pkg.helpers) pkg.leaves
+
 covering
 compileShards : UIRModule -> List EmittedShard -> DriverOptions -> String -> IO (Either String DriverResult)
 compileShards mod shards opts baseTmp = do
@@ -1575,18 +1588,18 @@ compileShards mod shards opts baseTmp = do
         then do
           -- Static call-graph cycle check determines the initial stack floor
           -- (128 KiB acyclic / 8 MiB cyclic) before running LLVM at all.
-          let staticReport = computeMaxStackBytes mod smEmpty tp.redZoneBytes
+          let staticReport = nativeStack opts mod smEmpty
               staticPlan   = builtStackPlan tp staticReport.maxStackBytes staticReport.maxFrameBytes
               initBuiltIr  = emitProgramBuiltIR tp progName staticReport.maxStackBytes staticReport.maxFrameBytes
           Right () <- writeFile builtLl initBuiltIr
             | Left err => pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
-          let builtJob = MkParallelJob "built.o" builtErr
+          let builtJob = MkParallelJob "built.o" builtErr ""
                            (Invoke (optThinBcArgs tc tp builtLl builtObj) Diagnostics) []
               jobs     = map (buildCguJob opts') works ++ [builtJob]
-          Right () <- runParallelJobs tc baseTmp jobs
+          Right keys <- runParallelJobs opts' baseTmp jobs
             | Left err => pure (Left err)
           -- Optional bounded incremental ThinLTO cache + stack-report sidecar.
-          Right cache <- prepareLinkCache opts' works | Left err => pure (Left err)
+          Right cache <- prepareLinkCache opts' works keys | Left err => pure (Left err)
           let linkOpts = { ltoCacheDir := map (.directory) cache } opts'
               link = linkExeArgs linkOpts cguOuts builtObj
               cached = cache >>= (.report)
@@ -1615,7 +1628,7 @@ compileShards mod shards opts baseTmp = do
               mergedFrames <- case cache of
                 Just c => mergeCachedCguFrames c.directory c.cguHashes freshFrames
                 _ => pure freshFrames
-              let rep = computeMaxStackBytes mod mergedFrames tp.redZoneBytes
+              let rep = nativeStack opts mod mergedFrames
               case cache of
                 Just c => do
                   saveStackSidecar c.directory c.wholeHex rep
@@ -1637,11 +1650,12 @@ compileShards mod shards opts baseTmp = do
           pure (MkDriverResult outPath finalReport <$ relinkRes)
         else do
           let jobs = map (buildCguJob opts') works
-          Right () <- runParallelJobs tc baseTmp jobs
+          Right [] <- runParallelJobs opts' baseTmp jobs
             | Left err => pure (Left err)
+            | Right _ => pure (Left "unexpected fingerprints for object jobs")
           Right frames <- collectCguStackFrames jobs
             | Left err => pure (Left err)
-          let report  = computeMaxStackBytes mod frames tp.redZoneBytes
+          let report  = nativeStack opts mod frames
               builtIr = emitProgramBuiltIR tp progName report.maxStackBytes report.maxFrameBytes
           Right () <- writeFile builtLl builtIr
             | Left err => pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))

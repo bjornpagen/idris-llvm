@@ -11,7 +11,7 @@ use crate::extract_wire::{
     Extension, ExtractedAbi, ExtractedArgAbi, ExtractedCall, ExtractedLifetimeOrigin, ExtractedTy,
     Passing, ProbeReport, RefKind,
 };
-use crate::manifest::{GenericArgSpec, ImportSpec, Manifest, ResultAnnotation};
+use crate::manifest::{Driver, GenericArgSpec, ImportSpec, Manifest, ResultAnnotation};
 use crate::refusal::{Refusal, RefusalReason};
 use crate::{CONTRACT_SCHEMA_VERSION, NATIVE_BUFFER_HEADER_BYTES, PINNED_RUSTC_COMMIT};
 use serde::{Deserialize, Serialize};
@@ -248,7 +248,17 @@ impl ParamContract {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FutureOutput {
+    Unit,
+    Value(ScalarTy),
+    /// Signed i32 application errors remain distinct from reactor failures.
+    Fallible(ScalarTy),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReturnContract {
+    /// A fresh, owner-polled admission. Drops synchronously on the owner.
+    Owner(FutureOutput),
     Unit,
     Scalar(ScalarTy),
     OptionScalar(ScalarTy),
@@ -405,6 +415,7 @@ pub struct FrameObservation {
 /// Finite native descriptor row emitted for `idris-llvm` consumption.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeDescriptor {
+    pub entry: crate::native::Entry,
     pub contract_sha256: String,
     pub op_hash: String,
     pub symbol_name: String,
@@ -489,7 +500,13 @@ impl SealedContract {
                 )
             })?;
 
-            let op = verify_operation(spec, extracted, &target, &mut handles_by_name)?;
+            let op = verify_operation(
+                &manifest.module,
+                spec,
+                extracted,
+                &target,
+                &mut handles_by_name,
+            )?;
             operations.push(op);
         }
 
@@ -548,7 +565,15 @@ impl SealedContract {
             contract_sha256: String::new(),
         };
 
-        let canonical = serde_json::to_string(&contract).map_err(|e| {
+        contract.contract_sha256 = contract.digest()?;
+        Ok(contract)
+    }
+
+    /// The digest field is empty in the canonical projection.
+    pub fn digest(&self) -> Result<String, Refusal> {
+        let mut body = self.clone();
+        body.contract_sha256.clear();
+        let canonical = serde_json::to_string(&body).map_err(|e| {
             Refusal::new(
                 format!("failed to serialize canonical contract: {e}"),
                 "contract sealing",
@@ -556,8 +581,7 @@ impl SealedContract {
                 "inspect contract IR fields for non-serializable values",
             )
         })?;
-        contract.contract_sha256 = sha256_str(&canonical);
-        Ok(contract)
+        Ok(sha256_str(&canonical))
     }
 }
 
@@ -621,6 +645,7 @@ fn resolve_label_to_index(
 }
 
 fn verify_operation(
+    module: &str,
     spec: &ImportSpec,
     ex: &ExtractedCall,
     target: &TargetProfile,
@@ -628,17 +653,6 @@ fn verify_operation(
 ) -> Result<VerifiedOperation, Refusal> {
     let loc = format!("import {} ({})", spec.as_name, spec.path);
 
-    if ex.is_async {
-        return Err(Refusal::new(
-            format!(
-                "`{}` is async; synchronous import path cannot bind an async fn",
-                spec.path
-            ),
-            loc,
-            RefusalReason::UnsupportedAsync,
-            "wrap synchronous completion in Rust or defer until the linear owner-poll receipt protocol is enabled",
-        ));
-    }
     if ex.is_unsafe {
         return Err(Refusal::new(
             format!(
@@ -754,9 +768,9 @@ fn verify_operation(
                     "specialize the callback on the Rust side; Rust callbacks into Idris are forbidden",
                 ));
             }
-            ExtractedTy::Future { description } => {
+            ExtractedTy::Future(_) => {
                 return Err(Refusal::new(
-                    format!("`{}` takes a Future parameter `{description}`", spec.path),
+                    format!("`{}` takes a Future parameter", spec.path),
                     ploc,
                     RefusalReason::UnsupportedAsync,
                     "keep future construction inside Rust and expose a synchronous or receipt-governed boundary",
@@ -776,8 +790,11 @@ fn verify_operation(
 
     let (returns, borrow_origin) = classify_return(spec, ex, &params, handles, &loc)?;
 
+    // Distinct public entries need distinct operation markers even if two
+    // selections happen to call the same Rust monomorphization.
     let op_seed = format!(
-        "v{CONTRACT_SCHEMA_VERSION}|{}|{}|{}|{}|{:?}|{:?}",
+        "v{CONTRACT_SCHEMA_VERSION}|{module}.{}|{}|{}|{}|{}|{:?}|{:?}",
+        spec.as_name,
         ex.def_path_hash,
         spec.public_path_key(),
         target.rust_triple,
@@ -813,6 +830,55 @@ impl ImportSpec {
     }
 }
 
+fn validate_future(
+    ex: &ExtractedCall,
+    spec: &ImportSpec,
+    params: &[ParamContract],
+    loc: &str,
+) -> Result<FutureOutput, Refusal> {
+    let reject = |why: &str| {
+        Refusal::new(
+            format!("{}: {why}", spec.path),
+            loc,
+            RefusalReason::UnsupportedAsync,
+            "use a no_std owner-polled future with owned scalar inputs and a unit, bool or <=32-bit integer output, optionally Result<integer, i32>",
+        )
+    };
+    let ExtractedTy::Future(output) = &ex.return_ty else {
+        return Err(reject("expected a Future with a concrete Output"));
+    };
+    if !matches!(spec.result, ResultAnnotation::Ordinary)
+        || spec.handle.is_some()
+        || !params
+            .iter()
+            .all(|p| matches!(p, ParamContract::Scalar { .. }))
+    {
+        return Err(reject(
+            "a suspended operation cannot retain borrows or opaque handles",
+        ));
+    }
+    // One word transports a disjoint outcome tag and 32 payload bits.
+    let scalar = |ty: &ExtractedTy| match ty {
+        ExtractedTy::Scalar(
+            s @ (ScalarTy::Bool
+            | ScalarTy::U8
+            | ScalarTy::U16
+            | ScalarTy::U32
+            | ScalarTy::I8
+            | ScalarTy::I16
+            | ScalarTy::I32),
+        ) => Ok(*s),
+        _ => Err(reject("future output does not fit the owner receipt")),
+    };
+    match output.as_ref() {
+        ExtractedTy::Unit => Ok(FutureOutput::Unit),
+        ExtractedTy::Result { ok, err } if **err == ExtractedTy::Scalar(ScalarTy::I32) => {
+            Ok(FutureOutput::Fallible(scalar(ok)?))
+        }
+        ty => Ok(FutureOutput::Value(scalar(ty)?)),
+    }
+}
+
 fn classify_return(
     spec: &ImportSpec,
     ex: &ExtractedCall,
@@ -820,6 +886,10 @@ fn classify_return(
     handles: &mut BTreeMap<String, HandleFamily>,
     loc: &str,
 ) -> Result<(ReturnContract, BorrowOrigin), Refusal> {
+    if spec.driver == Driver::Owner {
+        return validate_future(ex, spec, params, loc)
+            .map(|result| (ReturnContract::Owner(result), BorrowOrigin::None));
+    }
     match &spec.result {
         ResultAnnotation::IndexOf { haystack_label } => {
             let h_idx = resolve_label_to_index(haystack_label, ex, &format!("{loc}, result"))?;
@@ -1077,11 +1147,11 @@ fn classify_return(
                     )),
                 }
             }
-            ExtractedTy::Future { description } => Err(Refusal::new(
-                format!("`{}` returns a Future (`{description}`)", spec.as_name),
+            ExtractedTy::Future(_) => Err(Refusal::new(
+                format!("`{}` returns a Future", spec.as_name),
                 format!("{loc}, return"),
                 RefusalReason::UnsupportedAsync,
-                "defer async imports until the linear owner-poll receipt protocol is enabled",
+                "choose driver = \"owner\" for a freestanding, nonblocking, drop-safe future",
             )),
             ExtractedTy::Callback { description } => Err(Refusal::new(
                 format!("`{}` returns a callback (`{description}`)", spec.as_name),

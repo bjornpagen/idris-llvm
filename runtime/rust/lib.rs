@@ -45,5 +45,14 @@ const OUTSIDE: usize = setting(env!("IDRIS_RT_OUTSIDE_STACK_BYTES"));
 #[cfg(not(target_arch = "wasm64"))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
+    idris_rt_panic()
+}
+
+// A composed Rust import reaches the same failure path as this crate.
+#[cfg(not(target_arch = "wasm64"))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[cold]
+extern "C" fn idris_rt_panic() -> ! {
     unsafe { end::library_failed(c"runtime invariant violated".as_ptr()) }
 }

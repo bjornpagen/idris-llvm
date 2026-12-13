@@ -316,6 +316,8 @@ mutual
           Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => fallback
           case gdef.definition of
             Builtin Crash => case m of ExecTail => lowerCrashTail cb callFc lenv args b0; ExecVal => fallback
+            ExternDef _ => map (finishExec m) <$> lowerRust cb callFc fullN gdef.type
+                              (args ++ [PrimVal callFc WorldVal]) lenv innerTy b0
             PMDef _ pmArgs _ =>
               let ar = length pmArgs in
               if length args == ar then do

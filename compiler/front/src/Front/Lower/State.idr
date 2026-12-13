@@ -32,6 +32,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Rust
 import UOp.Typed
 import UOp.Types
 
@@ -142,6 +143,7 @@ record LowerState where
   polyTys          : IntMap ClosedTerm
   polyMems         : IntMap (List PolyMember)
   polySites        : StringMap PolyApplySite
+  rustImports      : List RustLeaf
 
 public export
 data LSt : Type where
@@ -232,12 +234,52 @@ staticArgSize (SARuntime _) = 0
 staticArgSize (SAStatic tm) = termSize tm
 staticArgSize (SACap tm _)  = termSize tm
 
+-- Substitution often leaves only a constructor spine. Such terms read
+-- back unchanged except for expansion of indexed names. A local under
+-- a binder still needs readback to restore its level and location.
+data Readback = Unchanged | ExpandNames | Evaluate
+
+nameWork : Name -> Readback
+nameWork (Resolved _) = ExpandNames
+nameWork _ = Unchanged
+
+combineWork : Readback -> Readback -> Readback
+combineWork Unchanged b = b
+combineWork a Unchanged = a
+combineWork ExpandNames ExpandNames = ExpandNames
+combineWork _ _ = Evaluate
+
+readbackWork : (applied : Bool) -> Term vars -> Readback
+readbackWork _ (App _ f x) = case readbackWork True f of
+  Evaluate => Evaluate
+  work => combineWork work (readbackWork False x)
+readbackWork False (Ref _ (TyCon Z) n) =
+  -- A bare primitive type can read back as a constant or universe.
+  case knownRoot n of
+    Nothing => nameWork n
+    Just _ => Evaluate
+readbackWork _ (Ref _ (TyCon _) n) = nameWork n
+readbackWork _ (Ref _ (DataCon _ _) n) = nameWork n
+readbackWork False (PrimVal _ _) = Unchanged
+readbackWork False (Erased _ Placeholder) = Unchanged
+readbackWork False (Erased _ Impossible) = Unchanged
+readbackWork False (TType _ n) = nameWork n
+readbackWork False (TDelayed _ _ t) = readbackWork False t
+readbackWork False (Bind _ _ (Pi _ _ (DefImplicit _) _) _) = Evaluate
+readbackWork False (Bind _ _ (Pi _ _ _ dom) cod) = case readbackWork False dom of
+  Evaluate => Evaluate
+  work => combineWork work (readbackWork False cod)
+readbackWork _ _ = Evaluate
+
 public export
 normaliseTypeTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
-normaliseTypeTerm tm = do
-  defs <- get Ctxt
-  v <- nfOpts (evaluationOf OfNormaliseTypes) defs Env.empty tm
-  quote (clearDefs defs) Env.empty v >>= toFullNames
+normaliseTypeTerm tm = case readbackWork False tm of
+  Unchanged => pure tm
+  ExpandNames => toFullNames tm
+  Evaluate => do
+    defs <- get Ctxt
+    v <- nfOpts (evaluationOf OfNormaliseTypes) defs Env.empty tm
+    quote (clearDefs defs) Env.empty v >>= toFullNames
 
 public export
 unfoldPiSpine : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
@@ -261,11 +303,11 @@ normaliseFullTerm tm = do
 public export
 normaliseHead : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
 normaliseHead rawTy = do
-  rawR <- case fst (unwindApp rawTy) of
+  rawR <- case getFn rawTy of
             Ref _ Func _ => toResolvedNames rawTy
             _            => pure rawTy
   ty0 <- normaliseTypeTerm rawR
-  case fst (unwindApp ty0) of
+  case getFn ty0 of
     Ref _ Func _ => normaliseFullTerm ty0
     _            => pure ty0
 

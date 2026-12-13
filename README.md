@@ -61,8 +61,9 @@ Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels
   Native programs use one `snmalloc` heap, GMP and `simdutf`. Each Wasm64 call
   owns a region of linear memory. Both targets share counted cells, frame
   stacks, string builders and Rust Ryū formatting. Native executables draw
-  shard workers from `libidris_rt.a` on demand. The checked native build
-  instruments the same code in `libidris_rt_checked.a`.
+  shard workers and the asynchronous I/O reactor from `libidris_rt.a` on
+  demand. The checked native build instruments the same code in
+  `libidris_rt_checked.a`.
 
 ## Language & Compiler Guarantees
 
@@ -175,6 +176,31 @@ tools/compile.sh -p idris-linear -p idris-array Main.idr app
 ./build/exec/app
 ```
 
+### Native Rust imports
+
+Build [Rust2Idris](packages/rust2idris/README.md) and put its executable
+on `PATH`. For example, from the repository root, generate the timer binding
+and run its Idris client.
+
+```sh
+work=$(mktemp -d)
+example=packages/rust2idris/examples/wake
+rust2idris generate --host native --manifest "$example/project/RustImports.toml" --out "$work/timers"
+tools/compile.sh --checked --rust-package "$work/timers" "$example/Main.idr" wake
+"$example/build/exec/wake"
+```
+
+The frontend checks the generated Idris package in the caller's build
+directory. The LLVM driver verifies the artifact receipt and resolves
+each primitive against the same contract. Repeat `--rust-package` for
+each imported package.
+
+The timer client demonstrates a pending poll, a self-wake, a timed wait
+and cancellation. One thread owns polling and cleanup. A scoped task
+returns a receipt before its result can leave the scope. A synchronous
+import can borrow a bounded buffer until it returns. An asynchronous
+import must own its inputs.
+
 ### Wasm64 libraries
 
 An Idris library exports concrete functions from an ordinary module.
@@ -245,7 +271,7 @@ ratios relative to C, and compile times.
 | `compiler/uop/` | 45-op `UOp` IR, `%default total` middle-end passes, `UOp.Proof.*`, `UOp.Schedule.*`, `UOp.Emit.*` |
 | `libs/` | Two-host standard libraries (`idris-array` + `Linear.ST`, `idris-linear`, `idris-hash`) |
 | `packages/rust2idris/` | Rust signature extraction, Idris bindings and native bitcode generation |
-| `runtime/rust/` | Shared freestanding runtime, native entry point, shard pool and host job runner |
+| `runtime/rust/` | Shared freestanding runtime, native entry point, shard pool, I/O reactor and host job runner |
 | `runtime/rust/wasm/` | Wasm64 linear memory, integer operations and host boundary |
 | `tools/runtime-libs/` | Native C++ dependencies installed by bootstrap as `libidris_deps.a` |
 | `packages/device-hosts/` | Static Metal and PJRT host libraries |

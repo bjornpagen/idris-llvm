@@ -162,12 +162,15 @@ public export
                       isMustKeepStmt tenv fnEff fnWrites nd = True
 barrierAlwaysKept _ _ _ (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
 
-mapListDceST : (a -> ST s b) -> List a -> ST s (List b)
-mapListDceST _ [] = pure []
-mapListDceST f xs = do
+mapReverseST : (a -> ST s b) -> List a -> ST s (List b)
+mapReverseST _ [] = pure []
+mapReverseST f xs = do
   acc <- newSTRef (the (List b) [])
   forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
-  map reverse (readSTRef acc)
+  readSTRef acc
+
+mapListDceST : (a -> ST s b) -> List a -> ST s (List b)
+mapListDceST f xs = map reverse (mapReverseST f xs)
 
 pushIfInTbl : STNatMap s a -> STWorklist s VisitOnce -> Nat -> ST s ()
 pushIfInTbl tbl wl k = do ok <- containsNatMap tbl k; whenST ok (do _ <- pushWorklist wl k; pure ())
@@ -177,8 +180,10 @@ pushIfInTbl tbl wl k = do ok <- containsNatMap tbl k; whenST ok (do _ <- pushWor
 public export
 dceAndCompactFn : TypeEnv -> (String -> Effects) -> (String -> Bool) -> FnGraph -> (FnGraph, Nat)
 dceAndCompactFn tenv fnEff fnWrites fg =
-  let nCap = foldl (\m, nd => max m (S nd.nodeId)) 0 fg.nodes
-      rCap = foldl (\m, rn => max m (S rn.rgnId)) (S fg.root) fg.regions
+  let nodeIds = idExtent (.nodeId) fg.nodes 0
+      regionIds = idExtent (.rgnId) fg.regions (S fg.root)
+      nCap = nodeIds.extent
+      rCap = regionIds.extent
   in runST (\s => do
        nodeTbl <- newSTNatMap {s} nCap; rgnTbl <- newSTNatMap rCap; rgnDefStmt <- newSTNatMap rCap
        forEachST fg.nodes (\nd => do
@@ -217,35 +222,27 @@ dceAndCompactFn tenv fnEff fnWrites fg =
                  pure True
                Nothing => pure False)
        let liveN = visitedSet nodeWL; liveR = visitedSet rgnWL
-       nMap <- newSTNatMap nCap; rMap <- newSTNatMap rCap
-       keptN <- newSTVec (length fg.nodes); keptR <- newSTVec (length fg.regions)
-       nextN <- newSTRef (the Nat 0); nextR <- newSTRef (the Nat 0)
-       forEachST fg.nodes (\nd => do
-         alive <- testBitST liveN nd.nodeId
-         whenST alive (do idx <- readSTRef nextN; writeSTRef nextN (S idx); insertNatMap nMap nd.nodeId idx; _ <- pushSTVec keptN nd; pure ()))
-       forEachST fg.regions (\rn => do
-         alive <- testBitST liveR rn.rgnId
-         whenST alive (do idx <- readSTRef nextR; writeSTRef nextR (S idx); insertNatMap rMap rn.rgnId idx; _ <- pushSTVec keptR rn; pure ()))
-       kNodes <- toListSTVec keptN; kRgns <- toListSTVec keptR
-       outN <- newSTVec (length kNodes); outR <- newSTVec (length kRgns)
-       forEachST kNodes (\nd => do
-         nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; hm <- lookupNatMapOr rMap nd.home nd.home
-         ss <- mapListDceST (\u => lookupNatMapOr nMap u u) nd.src
-         instr <- traverseInstrRegions (\r => lookupNatMapOr rMap r r) nd.instr
-         _ <- pushSTVec outN (MkUOpNode nid nd.flags nd.ty hm ss instr); pure ())
-       forEachST kRgns (\rn => do
-         rid <- lookupNatMapOr rMap rn.rgnId rn.rgnId
-         par <- case rn.parent of Nothing => pure Nothing; Just p => map Just (lookupNatMapOr rMap p p)
-         ps <- mapListDceST (\p => lookupNatMapOr nMap p p) rn.params
+       nodes <- rankLive (.nodeId) fg.nodes nodeIds liveN
+       regions <- rankLive (.rgnId) fg.regions regionIds liveR
+       let node = relocate nodes.ranks
+           region = relocate regions.ranks
+       newNodes <- mapReverseST (\nd => do
+         nid <- node nd.nodeId; hm <- region nd.home
+         ss <- mapListDceST node nd.src
+         instr <- traverseInstrRegions region nd.instr
+         pure (MkUOpNode nid nd.flags nd.ty hm ss instr)) nodes.newest
+       newRgns <- mapReverseST (\rn => do
+         rid <- region rn.rgnId
+         par <- case rn.parent of Nothing => pure Nothing; Just p => map Just (region p)
+         ps <- mapListDceST node rn.params
          stRev <- newSTRef (the (List UOpId) [])
          forEachST rn.stmts (\sId => do
            alive <- testBitST liveN sId
-           whenST alive (do s' <- lookupNatMapOr nMap sId sId; modifySTRef stRev (s' ::)))
-         ss <- map reverse (readSTRef stRev); tm <- lookupNatMapOr nMap rn.term rn.term
-         _ <- pushSTVec outR (MkRegionNode rid par rn.kind ps ss tm); pure ())
-       newRoot <- lookupNatMapOr rMap fg.root fg.root
-       newNodes <- toListSTVec outN; newRgns <- toListSTVec outR
-       pure (MkFnGraph fg.fnName fg.params fg.retTy newRoot newNodes newRgns, minus (length fg.nodes) (length newNodes)))
+           whenST alive (do s' <- node sId; modifySTRef stRev (s' ::)))
+         ss <- map reverse (readSTRef stRev); tm <- node rn.term
+         pure (MkRegionNode rid par rn.kind ps ss tm)) regions.newest
+       newRoot <- region fg.root
+       pure (MkFnGraph fg.fnName fg.params fg.retTy newRoot newNodes newRgns, minus (length fg.nodes) nodes.count))
 
 -- Cold-branch constructor sinking backed by `STNatMap` + `STBitSet` + `STVec`
 

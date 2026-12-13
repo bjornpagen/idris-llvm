@@ -22,6 +22,17 @@ name = "idris-rt-entry"
 version = "0.1.0"
 
 [[package]]
+name = "idris-rt-reactor"
+version = "0.1.0"
+
+[[package]]
+name = "idris-rt-reactor-native"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "idris-rt-shard"
 version = "0.1.0"
 dependencies = [

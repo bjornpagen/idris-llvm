@@ -1,0 +1,9 @@
+[package]
+name = "timers"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "0BSD"
+
+[dependencies]
+idris-rt-reactor = { path = "../../../../../../runtime/rust/reactor" }

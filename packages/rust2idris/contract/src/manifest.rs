@@ -33,6 +33,18 @@ struct RawImportSpec {
     result: Option<String>,
     #[serde(default)]
     handle: Option<String>,
+    #[serde(default)]
+    driver: Driver,
+}
+
+/// Choosing the owner driver attests that polling is nonblocking and drop
+/// retires all external loans. Rust's Future bound alone cannot prove this.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Driver {
+    #[default]
+    Direct,
+    Owner,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +100,7 @@ pub enum ResultAnnotation {
 /// Validated single import request from `RustImports.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportSpec {
+    pub driver: Driver,
     pub path: String,
     pub as_name: String,
     pub args: Vec<GenericArgSpec>,
@@ -125,7 +138,7 @@ impl Manifest {
                 format!("invalid RustImports.toml syntax or unknown key: {e}"),
                 source_label,
                 RefusalReason::InvalidManifest,
-                "check version, module, and [[import]] fields (path, as, args, self, result, handle)",
+                "check version, module, and [[import]] fields (path, as, args, self, result, handle, driver)",
             )
         })?;
 
@@ -200,6 +213,7 @@ impl Manifest {
                 validate_idris_type_ident(h, &format!("{loc}, handle"))?;
             }
             imports.push(ImportSpec {
+                driver: item.driver,
                 path: item.path,
                 as_name: item.as_name,
                 args,

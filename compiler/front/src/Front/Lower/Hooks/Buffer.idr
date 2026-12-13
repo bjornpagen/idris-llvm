@@ -24,6 +24,7 @@ import UOp.Types
 
 %default covering
 
+export
 bufCheckRange : Nat -> Loc -> UOpId -> UOpId -> UOpId -> FnBuilder -> (UOpId, UOpId, FnBuilder)
 bufCheckRange bufSid loc bu off len b0 =
   let (raw, b1) = emitField bufSid 0 0 TBuffer bu b0

@@ -23,10 +23,13 @@ import Front.Lower.Audit
 import Front.Lower.Env
 import Front.Lower.FnSig
 import Front.Lower.Hooks
+import Front.Lower.Hooks.Buffer
 import Front.Lower.Hooks.Strings
+import Front.Lower.Hooks.Util
 import Front.Lower.State
 import Front.Lower.SumType
 import Front.Lower.Types
+import Front.Lower.Unify
 import Front.Prims.Arith
 import Front.Prims.Hooks
 import Front.Prims.Types
@@ -36,6 +39,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Rust
 import UOp.Typed
 import UOp.Types
 
@@ -322,6 +326,62 @@ lowerPrimApp cb fc fullN {arity} pfn args lenv expTy b0 = case pfn of
                 bindL (pure (lowerPrimValue fc pfn aUids b1)) $ \(u, b2) =>
                   coerceUnionVal fc u (fromMaybe expTy (tyOfNode b2 u)) expTy b2
 
+-- Match the elaborated declaration, including its World binder. An
+-- external name on its own never authorizes a calling convention.
+rustType : {auto c : Ref Ctxt Defs} -> Ty -> ClosedTerm -> Core Bool
+rustType expected raw = do
+  case !(normaliseHead raw) of
+    PrimVal _ (PrT pt) => pure (expected /= TUnit && primTypeToTy pt == expected)
+    Ref _ (TyCon _) n => do
+      let cls = classifyTyConName !(toFullNames n)
+      pure ((expected == TBuffer && cls == Just STBuffer) || (expected == TUnit && cls == Just STUnit))
+    _ => pure False
+
+rustSignature : {auto c : Ref Ctxt Defs} -> List Ty -> Ty -> ClosedTerm -> Core Bool
+rustSignature tys ret raw = do
+  Bind fc _ (Pi _ rig _ dom) cod <- normaliseHead raw | _ => pure False
+  let rest = subst (Erased fc Placeholder) cod
+  case tys of
+    t :: ts => if not (isErased rig) && !(rustType t dom)
+                 then rustSignature ts ret rest else pure False
+    [] => do
+      PrimVal _ (PrT WorldType) <- normaliseHead dom | _ => pure False
+      let (Ref _ (TyCon _) io, [inner]) = unwindApp !(normaliseHead rest) | _ => pure False
+      if classifyTyConName !(toFullNames io) == Just STIORes then rustType ret inner else pure False
+
+-- A prefix view can be shorter than the allocation. Pass precisely the
+-- witnessed extent after checking the empty range at that offset.
+rustArgs : Nat -> Loc -> List Ty -> List UOpId -> FnBuilder -> (List UOpId, FnBuilder)
+rustArgs sid loc (TBuffer :: _ :: ts) (buf :: n :: us) b =
+  let (zero, b1) = emitConst (CBits W64 Signed 0) b
+      (raw, checked, b2) = bufCheckRange sid loc buf n zero b1
+      (tail, b3) = rustArgs sid loc ts us b2
+  in (raw :: checked :: tail, b3)
+rustArgs sid loc (_ :: ts) (u :: us) b =
+  let (tail, b1) = rustArgs sid loc ts us b in (u :: tail, b1)
+rustArgs _ _ _ _ b = ([], b)
+
+export
+lowerRust : LowerCallbacks -> FC -> Name -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
+            Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+lowerRust cb fc name decl args lenv expTy b = do
+  st <- get LSt
+  Just leaf <- pure (find (\op => op.primitive == show name) st.rustImports)
+    | Nothing => failE (refuse RefForeign fc ("extern function " ++ show name ++ " is forbidden")
+                          "use a generated Rust import with --rust-package")
+  let n = length leaf.operands
+      world = length args == S n
+  matches <- rustSignature leaf.operands leaf.result decl
+  if not matches || (length args /= n && not world) || (world && expTy /= leaf.result)
+    then failE (refuse RefForeign fc ("Rust signature mismatch for " ++ show name)
+                 "use the generated primitive at its declared type and arity")
+    else bindL (if elem TBuffer leaf.operands then ensureBufSumId else ok 0) $ \sid =>
+      let tys = map (\t => if t == TBuffer then TSum sid else t) leaf.operands
+          emit = \us, builder =>
+            let (actual, next) = rustArgs sid (crashLoc st fc) leaf.operands us builder
+            in emitExtCall rustImportId leaf.callKey leaf.result actual next
+      in lowerWithIOList cb fc lenv (zip args tys) world expTy emit b
+
 public export
 lowerFuncApp : LowerCallbacks -> FC -> FC -> Name -> List (Term vars) -> LocalEnv vars -> Ty ->
                FnBuilder -> LowerM (UOpId, FnBuilder)
@@ -346,8 +406,7 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
         Builtin pfn    => lowerPrimApp cb fc fullN pfn args lenv expTy b0
         ForeignDef _ _ => failE (refuse RefForeign fc ("foreign function " ++ show fullN ++ " is forbidden")
                                    "replace %foreign calls with pure Idris or supported runtime primitives")
-        ExternDef _    => failE (refuse RefForeign fc ("extern function " ++ show fullN ++ " is forbidden")
-                                   "replace %extern declarations with pure Idris")
+        ExternDef _    => lowerRust cb fc fullN gdef.type args lenv expTy b0
         PMDef _ pmArgs _ =>
           let ar = length pmArgs in
           if length args < ar

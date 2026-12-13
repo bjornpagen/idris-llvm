@@ -18,6 +18,7 @@ import UOp.Emit.LLVM.RcFast
 import UOp.Emit.LLVM.Drop
 import UOp.ExtSym
 import UOp.Op
+import UOp.Rust
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Typed
@@ -400,6 +401,43 @@ toLlvmMemEff MemRead       = EffReadOnly
 toLlvmMemEff MemArgMemRead = EffArgMemRead
 toLlvmMemEff MemWrite      = EffDefault
 
+-- Narrow integer extension is part of the C ABI at both the declaration
+-- and the call. Signedness has already disappeared from LLVM integer types.
+rustAttr : TargetProfile -> Ty -> String
+rustAttr tp (TInt width sign) =
+  if (tp.isDarwin || tp.arch == ArchX86_64) && (width == W8 || width == W16)
+    then if sign == Signed then "signext" else "zeroext"
+    else ""
+rustAttr _ _ = ""
+
+rustOperands : FnCtx s -> List Ty -> List UOpId -> ST s Bool
+rustOperands _ [] [] = pure True
+rustOperands fc (t :: ts) (u :: us) = do
+  nd <- lookupNatMap fc.nodeMap u
+  ifST (maybe False (\n => n.ty == t) nd) (rustOperands fc ts us) (pure False)
+rustOperands _ _ _ = pure False
+
+export
+emitRust : FnCtx s -> UOpNode -> String -> List LlvmVal -> ST s LlvmVal
+emitRust fc nd key srcs =
+  let ctx = fc.emit
+      lays = ctx.mod.layouts
+      attr = rustAttr ctx.mod.opts.target
+      annotate : String -> String -> String
+      annotate a v = if a == "" then v else a ++ " " ++ v
+  in case find (\l => l.callKey == key) ctx.mod.opts.rustImports of
+    Nothing => failEmitVal ctx ("missing --rust-package for " ++ key)
+    Just leaf => do
+      valid <- rustOperands fc leaf.operands nd.src
+      let ps = map (\t => (llvmTy lays t, attr t)) leaf.operands
+      ifST (valid && nd.ty == leaf.result && map fst ps == map (.ty) srcs)
+        (do let rt = if nd.ty == TUnit then lVoid else llvmTy lays nd.ty
+                ra = attr nd.ty
+                args = zipWith (\(t, a), v => showLlvmTy t ++ " " ++ annotate a v.repr) ps srcs
+            fn <- declRtFull ctx.mod leaf.symbol rt ra ps EffDefault False False ""
+            emitCallText ctx "" CCC rt (annotate ra (showLlvmTy rt)) (llvmGlobalRef fn) args)
+        (failEmitVal ctx ("Rust operand or result mismatch for " ++ leaf.primitive))
+
 public export
 emitExtCall : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitExtCall ctx nd srcs =
@@ -409,8 +447,8 @@ emitExtCall ctx nd srcs =
       mBsym   = resolveBuiltinSym sid rawNm
       mSym    = map builtinExtSym mBsym
       symName = case mSym of Just s => s.name; Nothing => rawNm
-  in if symName == ""
-       then failEmitVal ctx "OpExtCall missing symbol name"
+  in if isNothing mSym
+       then failEmitVal ctx "OpExtCall missing or invalid symbol binding"
        else case (mBsym, srcs) of
          (Just SymShardFork, _) => failEmitVal ctx
            "Cannot emit SymShardFork because the runtime has no task launch ABI"

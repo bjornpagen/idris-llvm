@@ -1,0 +1,15 @@
+[workspace]
+members = ["timers"]
+
+[package]
+name = "wake-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "0BSD"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+timers = { path = "timers" }

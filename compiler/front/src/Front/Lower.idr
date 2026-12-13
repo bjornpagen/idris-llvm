@@ -45,6 +45,7 @@ import UOp.Contract
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Rust
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -463,8 +464,8 @@ entryFunction (Library _ rest) fc info =
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              Entry -> ModuleIdent -> Bool -> Core (Either FrontErr UIRModule)
-lowerModule entry mainMod doTrace = do
+              Entry -> ModuleIdent -> Bool -> List RustLeaf -> Core (Either FrontErr UIRModule)
+lowerModule entry mainMod doTrace imports = do
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
     | Nothing => failE (ErrIO "failed to allocate 8-byte float conversion buffer")
@@ -483,7 +484,7 @@ lowerModule entry mainMod doTrace = do
         Program => map (map (const True)) (auditMain mainMod mainName mainDef))
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-          st0 = MkLowerState buf 0 empty empty emptyClosTable 0 empty empty NameMap.empty (mainMod :: buildMods) True False Nothing empty empty Nothing False doTrace Nothing 0 empty empty empty
+          st0 = MkLowerState buf 0 empty empty emptyClosTable 0 empty empty NameMap.empty (mainMod :: buildMods) True False Nothing empty empty Nothing False doTrace Nothing 0 empty empty empty imports
       ls <- newRef LSt st0
       bindL (ensureFnMode execIO mainDef.location mainName []) $ \mainInfo =>
         bindL (entryFunction entry mainDef.location mainInfo) $ \(root, wrappers) =>

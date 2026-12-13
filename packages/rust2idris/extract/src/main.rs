@@ -351,17 +351,6 @@ fn classify_ty_json<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<'tcx>)
                 json_escape(&format!("{ty:?}"))
             )
         }
-        ty::Coroutine(..) | ty::Alias(..) => {
-            let desc = format!("{ty:?}");
-            if desc.contains("Future") || matches!(ty.kind(), ty::Coroutine(..)) {
-                format!("{{\"Future\":{{\"description\":{}}}}}", json_escape(&desc))
-            } else {
-                format!(
-                    "{{\"Unsupported\":{{\"description\":{}}}}}",
-                    json_escape(&desc)
-                )
-            }
-        }
         _ => format!(
             "{{\"Unsupported\":{{\"description\":{}}}}}",
             json_escape(&format!("{ty:?}"))
@@ -496,7 +485,6 @@ fn extract_probe_calls<'tcx>(
         let poly_sig = tcx.fn_sig(did).instantiate(tcx, args);
         let declared_sig = poly_sig.skip_binder();
         let is_unsafe = declared_sig.safety().is_unsafe();
-        let is_async = tcx.asyncness(did).is_async();
         let borrow_origin_json =
             compute_borrow_origin_json(declared_sig.inputs(), declared_sig.output());
         let requires_static_flags: Vec<bool> = declared_sig
@@ -507,8 +495,9 @@ fn extract_probe_calls<'tcx>(
 
         let normalized_sig = tcx
             .try_normalize_erasing_regions(env, poly_sig)
-            .map_err(|e| format!("normalization failed for `{}`: {e:?}", item.public_path))?
-            .skip_binder();
+            .map_err(|e| format!("normalization failed for `{}`: {e:?}", item.public_path))?;
+        let result = tcx.instantiate_bound_regions_with_erased(normalized_sig.output());
+        let normalized_sig = normalized_sig.skip_binder();
 
         let labels = tcx.fn_arg_idents(did);
         let mut params_json = Vec::with_capacity(normalized_sig.inputs().len());
@@ -525,7 +514,28 @@ fn extract_probe_calls<'tcx>(
             ));
         }
 
-        let return_ty_json = classify_ty_json(tcx, env, normalized_sig.output());
+        // Ask rustc for <R as Future>::Output on the concrete return type.
+        // Opaque, named and compiler-generated futures use this same path.
+        let projected = tcx.lang_items().future_trait().and_then(|id| {
+            let (infcx, params) = tcx.infer_ctxt().build_with_typing_env(env);
+            if !infcx
+                .type_implements_trait(id, [result], params)
+                .must_apply_modulo_regions()
+            {
+                return None;
+            }
+            let output = tcx.lang_items().future_output()?;
+            Some(Ty::new_projection(tcx, ty::IsRigid::No, output, [result]))
+        });
+        let return_ty_json = match projected {
+            Some(output) => {
+                let ty = tcx
+                    .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(output))
+                    .map_err(|e| format!("cannot normalize Future::Output: {e:?}"))?;
+                format!("{{\"Future\":{}}}", classify_ty_json(tcx, env, ty))
+            }
+            None => classify_ty_json(tcx, env, normalized_sig.output()),
+        };
 
         let erased_args = tcx.erase_and_anonymize_regions(args);
         let instance = Instance::try_resolve(tcx, env, did, erased_args)
@@ -543,7 +553,7 @@ fn extract_probe_calls<'tcx>(
         let def_path_hash = format!("{:?}", tcx.def_path_hash(did));
 
         call_entries.push(format!(
-            "{{\"probe_fn\":{},\"as_name\":{},\"public_path\":{},\"resolved_crate\":{},\"diagnostic_def_path\":{},\"def_path_hash\":{},\"is_unsafe\":{is_unsafe},\"is_async\":{is_async},\"params\":[{}],\"return_ty\":{return_ty_json},\"borrow_origin\":{borrow_origin_json},\"abi\":{abi_str}}}",
+            "{{\"probe_fn\":{},\"as_name\":{},\"public_path\":{},\"resolved_crate\":{},\"diagnostic_def_path\":{},\"def_path_hash\":{},\"is_unsafe\":{is_unsafe},\"params\":[{}],\"return_ty\":{return_ty_json},\"borrow_origin\":{borrow_origin_json},\"abi\":{abi_str}}}",
             json_escape(&item.probe_fn),
             json_escape(&item.as_name),
             json_escape(&item.public_path),

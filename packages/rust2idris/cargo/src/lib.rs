@@ -41,10 +41,13 @@ pub struct ConsumerCargoInfo {
 
 /// Discover the pinned nightly Rust toolchain, LLVM 24 binaries, stock Idris 2, and Chez.
 pub fn discover_toolchain(repo_root: &Path) -> Result<ToolchainPaths, Refusal> {
+    let local = std::env::var_os("IDRIS_LLVM_TOOLCHAIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root.join(".toolchain"));
     let rustup_home = std::env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
         .or_else(|| {
-            let candidate = repo_root.join(".toolchain").join("rustup");
+            let candidate = local.join("rustup");
             candidate.exists().then_some(candidate)
         });
 
@@ -54,7 +57,7 @@ pub fn discover_toolchain(repo_root: &Path) -> Result<ToolchainPaths, Refusal> {
     let llvm_bin = std::env::var_os("LLVM_BIN")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("LLVM").map(PathBuf::from))
-        .unwrap_or_else(|| repo_root.join(".toolchain").join("llvm").join("bin"));
+        .unwrap_or_else(|| local.join("llvm").join("bin"));
     if !llvm_bin.join("opt").exists() {
         return Err(Refusal::new(
             format!("LLVM 24 `opt` not found under {}", llvm_bin.display()),
@@ -66,13 +69,7 @@ pub fn discover_toolchain(repo_root: &Path) -> Result<ToolchainPaths, Refusal> {
 
     let idris2 = std::env::var_os("IDRIS2_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            repo_root
-                .join(".toolchain")
-                .join("idris2")
-                .join("bin")
-                .join("idris2")
-        });
+        .unwrap_or_else(|| local.join("idris2/bin/idris2"));
     if !idris2.exists() {
         return Err(Refusal::new(
             format!("stock Idris 2 binary not found at {}", idris2.display()),
@@ -84,13 +81,7 @@ pub fn discover_toolchain(repo_root: &Path) -> Result<ToolchainPaths, Refusal> {
 
     let chez = std::env::var_os("CHEZ")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            repo_root
-                .join(".toolchain")
-                .join("chez")
-                .join("bin")
-                .join("scheme")
-        });
+        .unwrap_or_else(|| local.join("chez/bin/scheme"));
     if !chez.exists() {
         return Err(Refusal::new(
             format!("Chez Scheme binary not found at {}", chez.display()),
@@ -115,11 +106,17 @@ pub fn discover_toolchain(repo_root: &Path) -> Result<ToolchainPaths, Refusal> {
 fn discover_pinned_rust(
     rustup_home: Option<&Path>,
 ) -> Result<(PathBuf, PathBuf, PathBuf, String, String), Refusal> {
-    let mut sysroot_cmd = Command::new("rustc");
-    sysroot_cmd
-        .arg(format!("+{PINNED_RUSTC_CHANNEL}"))
-        .arg("--print")
-        .arg("sysroot");
+    // RUSTC names an actual binary in hermetic bootstraps. Only a rustup
+    // proxy accepts a channel selector. Both routes verify the same commit.
+    let mut sysroot_cmd = match std::env::var_os("RUSTC") {
+        Some(binary) => Command::new(binary),
+        None => {
+            let mut proxy = Command::new("rustc");
+            proxy.arg(format!("+{PINNED_RUSTC_CHANNEL}"));
+            proxy
+        }
+    };
+    sysroot_cmd.args(["--print", "sysroot"]);
     if let Some(rh) = rustup_home {
         sysroot_cmd.env("RUSTUP_HOME", rh);
     }
@@ -240,6 +237,8 @@ pub fn ensure_extractor(
 
     let out = Command::new(&tc.rustc)
         .arg("--edition=2024")
+        .arg(format!("-Clinker={}", tc.llvm_bin.join("clang").display()))
+        .arg("-Clink-arg=-fuse-ld=lld")
         .arg("-Dwarnings")
         .arg(&src)
         .arg("-L")

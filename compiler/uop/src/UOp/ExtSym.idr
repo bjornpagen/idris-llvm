@@ -11,6 +11,12 @@ import UOp.Types
 
 %default total
 
+-- Rust imports borrow every managed argument until the call returns.
+-- The descriptor digest and leaf symbol travel together in the name.
+public export
+rustImportId : Nat
+rustImportId = 65536
+
 ||| Per-argument ownership convention at call and region boundaries.
 public export
 data OwnershipMode = Borrow | Owned | Unique

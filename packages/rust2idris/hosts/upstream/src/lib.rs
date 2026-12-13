@@ -134,18 +134,7 @@ pub fn build_upstream_chez(
 
     // Generate and install Idris 2 package on stock Idris 2 + Chez.
     let gen_idris = generate_chez_package(contract, &generated_rust.lib_stem)?;
-    let ipkg_path = pkg_dir.join(format!("{}.ipkg", gen_idris.package_name));
-    let pub_path = pkg_dir.join(&gen_idris.public_module_relpath);
-    let tr_path = pkg_dir.join(&gen_idris.transport_module_relpath);
-    if let Some(parent) = pub_path.parent() {
-        std::fs::create_dir_all(parent).map_err(io_fail)?;
-    }
-    if let Some(parent) = tr_path.parent() {
-        std::fs::create_dir_all(parent).map_err(io_fail)?;
-    }
-    std::fs::write(&ipkg_path, &gen_idris.ipkg).map_err(io_fail)?;
-    std::fs::write(&pub_path, &gen_idris.public_module_source).map_err(io_fail)?;
-    std::fs::write(&tr_path, &gen_idris.transport_module_source).map_err(io_fail)?;
+    let ipkg_path = gen_idris.write_to(&pkg_dir).map_err(io_fail)?;
 
     let stock_libdir = detect_stock_idris_libdir(&tools.idris2)?;
     let stock_support_lib = stock_libdir.join("lib");

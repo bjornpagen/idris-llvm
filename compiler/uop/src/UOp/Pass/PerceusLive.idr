@@ -255,7 +255,8 @@ classifyNodeOperandsST fnParamsMap idx scheduled vis dirty stk consVec borVec nd
     InstCall _ nm     => addByModes (fromMaybe [] (smLookup nm fnParamsMap)) nd.src
     InstTailCall _ nm => addByModes (fromMaybe [] (smLookup nm fnParamsMap)) nd.src
     InstExtCall sid nm =>
-      addByModes (maybe [] (\bs => extCallParamSpecs bs (length nd.src)) (resolveBuiltinSym sid nm)) nd.src
+      if sid == rustImportId then addAll True nd.src
+      else addByModes (maybe [] (\bs => extCallParamSpecs bs (length nd.src)) (resolveBuiltinSym sid nm)) nd.src
     InstJump targetR => do
       mTrn <- lookupST idx.rgnTbl targetR
       addByJumpParams (maybe [] (.params) mTrn) nd.src

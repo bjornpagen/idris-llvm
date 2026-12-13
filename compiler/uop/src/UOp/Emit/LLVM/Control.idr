@@ -545,7 +545,10 @@ mutual
                   v <- emitFrameOp ctx nd srcs
                   bindVal fc uid v
                 OpExtCall => do
-                  v <- emitExtCall ctx nd srcs
+                  v <- case nd.arg of
+                    ArgExtSym sid key => if sid == rustImportId then emitRust fc nd key srcs
+                                         else emitExtCall ctx nd srcs
+                    _ => failEmitVal ctx "missing external symbol"
                   bindVal fc uid v
                 _ => recordError ctx.mod ("unhandled Op in EmitLLVM: " ++ show nd.op))
 

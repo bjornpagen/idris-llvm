@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 //! Run independent compiler jobs, each an ordered chain of argv invocations.
-//! IJ1 counts are decimal followed by ':'. Strings count Unicode scalars,
+//! IJ2 counts are decimal followed by ':'. Strings count Unicode scalars,
 //! matching Idris String.length regardless of encoded byte width.
 
+mod hash;
+
+use hash::Hash;
 use idris_rt_shard::Pool;
 use std::{
     env,
@@ -23,6 +26,7 @@ struct Step<'a> {
 struct Job<'a> {
     label: &'a str,
     log: &'a str,
+    fingerprint: Option<(Hash, &'a str)>,
     steps: Vec<Step<'a>>,
 }
 
@@ -52,7 +56,7 @@ impl<'a> Fields<'a> {
     // Grow only as complete records arrive. A count alone allocates nothing.
     fn list<T>(
         &mut self,
-        parse: fn(&mut Self) -> Result<T, &'static str>,
+        parse: impl Fn(&mut Self) -> Result<T, &'static str>,
     ) -> Result<Vec<T>, &'static str> {
         let count = self.count()?;
         if count == 0 {
@@ -76,13 +80,32 @@ impl<'a> Fields<'a> {
         Ok(Step { input, output, errors, args })
     }
 
-    fn job(&mut self) -> Result<Job<'a>, &'static str> {
+    // Only a cache-enabled request has ordered environment inputs.
+    fn seed(&mut self) -> Result<Option<Hash>, String> {
+        let text = self.text()?;
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let mut seed = Hash::parse(text)?;
+        for _ in 0..self.count()? {
+            let path = self.text()?;
+            seed = seed.file(path).map_err(|e| format!("cannot hash {path}: {e}"))?;
+        }
+        Ok(Some(seed))
+    }
+
+    fn job(&mut self, seed: Option<Hash>) -> Result<Job<'a>, &'static str> {
         let label = self.text()?;
         let log = self.text()?;
         if log.is_empty() {
             return Err("missing job log");
         }
-        Ok(Job { label, log, steps: self.list(Self::step)? })
+        // The built object has no per-CGU frame sidecar.
+        let fingerprint = match self.text()? {
+            "" => None,
+            path => Some((seed.ok_or("hash path without cache seed")?, path)),
+        };
+        Ok(Job { label, log, fingerprint, steps: self.list(Self::step)? })
     }
 }
 
@@ -101,7 +124,7 @@ fn redirect(path: &str, log: &File) -> Result<File, Failure> {
 }
 
 impl<'a> Job<'a> {
-    fn run(&self, logs: &mut Vec<&'a str>) -> Result<(), Failure> {
+    fn run(&self, logs: &mut Vec<&'a str>) -> Result<Option<Hash>, Failure> {
         let log = File::create(self.log).map_err(|e| file_error(self.log, e))?;
         logs.push(self.log);
         for step in &self.steps {
@@ -132,10 +155,12 @@ impl<'a> Job<'a> {
                 return Err((code, String::new()));
             }
         }
-        Ok(())
+        self.fingerprint
+            .map(|(seed, path)| seed.file(path).map_err(|e| file_error(path, e)))
+            .transpose()
     }
 
-    fn execute(&self) -> Result<(), Vec<u8>> {
+    fn execute(&self) -> Result<Option<Hash>, Vec<u8>> {
         let mut logs = Vec::new();
         self.run(&mut logs).map_err(|(code, cause)| {
             let mut detail = format!("{} failed (exit {code}): ", self.label).into_bytes();
@@ -155,12 +180,13 @@ impl<'a> Job<'a> {
     }
 }
 
-fn batch(request: &str) -> Result<ExitCode, &'static str> {
-    let mut fields = Fields(request.strip_prefix("IJ1\n").ok_or("invalid IJ1 header")?);
+fn batch(request: &str) -> Result<ExitCode, String> {
+    let mut fields = Fields(request.strip_prefix("IJ2\n").ok_or("invalid IJ2 header")?);
     let workers = u32::try_from(fields.count()?).map_err(|_| "invalid worker count")?;
-    let jobs = fields.list(Fields::job)?;
+    let seed = fields.seed()?;
+    let jobs = fields.list(|f| f.job(seed))?;
     if !fields.0.is_empty() {
-        return Err("trailing bytes after job list");
+        return Err("trailing bytes after job list".into());
     }
     let limit = u32::try_from(jobs.len()).unwrap_or(u32::MAX);
     let requested = if workers == 0 { idris_rt_shard::idris_rt_shard_default_count() } else { workers };
@@ -172,11 +198,19 @@ fn batch(request: &str) -> Result<ExitCode, &'static str> {
     });
     let mut stderr = io::stderr().lock();
     let mut status = ExitCode::SUCCESS;
+    let mut hashes = Vec::new();
     for outcome in outcomes {
-        if let Err(detail) = outcome.ok_or("incomplete job dispatch")? {
-            stderr.write_all(&detail).map_err(|_| "cannot write diagnostics")?;
-            status = ExitCode::FAILURE;
+        match outcome.ok_or("incomplete job dispatch")? {
+            Ok(hash) => hashes.extend(hash),
+            Err(detail) => {
+                stderr.write_all(&detail).map_err(|_| "cannot write diagnostics")?;
+                status = ExitCode::FAILURE;
+            }
         }
+    }
+    // A failed batch can never publish a partial key.
+    if status == ExitCode::SUCCESS && let Some(seed) = seed {
+        seed.report(&hashes).map_err(|e| format!("cannot write cache hashes: {e}"))?;
     }
     Ok(status)
 }

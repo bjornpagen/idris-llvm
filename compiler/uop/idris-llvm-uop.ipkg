@@ -23,6 +23,7 @@ modules
   , UOp.Arena
   , UOp.Wire
   , UOp.Contract
+  , UOp.Rust
   , UOp.Codec
   , UOp.Decide
   , UOp.DecideTest

@@ -290,7 +290,7 @@ checkParamUseAt env meta gs pId nd slotIdx = case nd.op of
   OpExtCall    => case nd.arg of
     ArgExtSym sid nm => case resolveBuiltinSym sid nm of
       Just bs => unlessST (extCallParamMode bs slotIdx == Borrow) (enqueueClear env gs)
-      Nothing => enqueueClear env gs
+      Nothing => unlessST (sid == rustImportId) (enqueueClear env gs)
     _ => enqueueClear env gs
   OpCall       => checkCallTarget nd.arg
   OpTailCall   => checkCallTarget nd.arg

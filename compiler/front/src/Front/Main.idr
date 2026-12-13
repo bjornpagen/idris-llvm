@@ -44,6 +44,7 @@ import UOp.Codec
 import UOp.Contract
 import UOp.Op
 import UOp.Request
+import UOp.Rust
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -58,12 +59,12 @@ record CliConfig where
   constructor MkCliConfig
   product      : Product
   inputFile, outputFile, sourceDir, prefixDir : Maybe String
-  pkgPaths, packages : List String
+  pkgPaths, packages, rustPackages : List String
   noPrelude, dumpUir, totalDefault, traceLower : Bool
   hwTarget     : HwTarget
 
 defaultConfig : CliConfig
-defaultConfig = MkCliConfig Executable Nothing Nothing Nothing Nothing [] [] False False False False (targetHardware (resolveHost TgtHost))
+defaultConfig = MkCliConfig Executable Nothing Nothing Nothing Nothing [] [] [] False False False False (targetHardware (resolveHost TgtHost))
 
 parseHwTarget : String -> Maybe HwTarget
 parseHwTarget "metal-m6" = Just targetMetalM6
@@ -103,6 +104,7 @@ parseCli args = do
     go ("--source-dir" :: d :: r) c     = go r ({ sourceDir := Just d } c)
     go ("--prefix" :: d :: r) c         = go r ({ prefixDir := Just d } c)
     go ("--package-path" :: d :: r) c   = go r ({ pkgPaths $= (++ [d]) } c)
+    go ("--rust-package" :: d :: r) c   = go r ({ rustPackages $= (++ [d]) } c)
     go ("-p" :: p :: r) c               = go r ({ packages $= (++ [p]) } c)
     go ("--package" :: p :: r) c        = go r ({ packages $= (++ [p]) } c)
     go ("--install-pkg" :: p :: r) c    = select (PackageCmd Install p) r c
@@ -208,6 +210,44 @@ prepare cfg inputPath = do
     setWorkingDir dir
     ctxtPathToNS fname
 
+-- Use an isolated package context so a generated primitive cannot grant
+-- permission for an extern pragma in an application module.
+compileBinding : CliConfig -> String -> RustPackage -> Core ()
+compileBinding cfg dir pkg = withSession (defaultOpts ErrorLvl) $ do
+  configurePkgPaths cfg
+  addPkgIfPresent "prelude"
+  addPkgIfPresent "base"
+  parts <- traverse intern (forget (Data.String.split (== '.') pkg.rootModule))
+  let root = nsAsModuleIdent (nsOf parts)
+  setSourceDir (Just pkg.sourceRoot)
+  setBuildDir dir
+  file <- nsToSource EmptyFC root
+  [] <- buildAll [(root, file)] | e :: _ => throw e
+  pure ()
+
+rustBindings : {auto c : Ref Ctxt Defs} -> CliConfig -> Core (List RustLeaf)
+rustBindings cfg = do
+  packages <- traverse load cfg.rustPackages
+  Right leaves <- pure (rustLeaves packages) | Left msg => throw (GenericMsg EmptyFC msg)
+  traverse_ buildBinding packages
+  pure leaves
+  where
+    load : String -> Core RustPackage
+    load dir = do
+      let desc = dir </> "native" </> "imports.r2i"
+      Right buf <- coreLift (createBufferFromFile desc) | Left err => throw (FileErr desc err)
+      bytes <- coreLift (bufferData' buf)
+      Right pkg <- pure (decodeRustPackage cfg.hwTarget dir bytes)
+        | Left msg => throw (GenericMsg EmptyFC msg)
+      pure pkg
+
+    buildBinding : RustPackage -> Core ()
+    buildBinding pkg = do
+      dirs <- getDirs
+      let dir = dirs.build_dir </> "rust" </> pkg.digest
+      compileBinding cfg dir pkg
+      addPackageDir (MkPackageDir pkg.rootModule Nothing (dir </> "ttc"))
+
 readSource : List String -> IO (Either FileError SourceBytes)
 readSource acc = do
   if !(fEOF stdin)
@@ -222,6 +262,7 @@ checkDraft : CliConfig -> String -> Core (Either FrontErr ())
 checkDraft cfg input = withSession (defaultOpts ErrorLvl) $
   catch (do
     origin <- prepare cfg input
+    ignore (rustBindings cfg)
     Right bytes <- coreLift (fileBytes input) | Left err => throw (FileErr input err)
     let report : GoalReporter
         report = \fc, name, locals, ty => do
@@ -249,6 +290,7 @@ checkInterface : CliConfig -> String -> Core (Either FrontErr ())
 checkInterface cfg input = withSession (defaultOpts ErrorLvl) $ do
   origin <- prepare cfg input
   catch (do
+    ignore (rustBindings cfg)
     Right bytes <- coreLift (readSource []) | Left err => throw (FileErr input err)
     (contract, dependencies) <- loadContract origin input bytes
     let (_, gd) = head (roots contract)
@@ -267,6 +309,7 @@ compileFile cfg inputPath outputPath = withSession (defaultOpts ErrorLvl) $
   catch (do
     mainMod <- prepare cfg inputPath
     setBuildDir (outputPath ++ ".idris-build")
+    imports <- rustBindings cfg
     (entry, contract) <- case cfg.product of
       LibraryCode => do
         Right bytes <- coreLift (fileBytes inputPath) | Left err => throw (FileErr inputPath err)
@@ -277,7 +320,7 @@ compileFile cfg inputPath outputPath = withSession (defaultOpts ErrorLvl) $
         Reloaded _ <- Idris.ModTree.buildMain mainMod inputPath
           | NotBuilt (e ::: _) => throw e
         pure (Program, Nothing)
-    Right mod <- lowerModule entry mainMod cfg.traceLower | Left ferr => pure (Left ferr)
+    Right mod <- lowerModule entry mainMod cfg.traceLower imports | Left ferr => pure (Left ferr)
     when cfg.dumpUir $ coreLift (putStr (dumpModuleAscii mod))
     Right () <- coreLift (writeModule cfg.hwTarget inputPath outputPath contract mod)
       | Left ioMsg => pure (Left (ErrIO ioMsg))
@@ -297,6 +340,7 @@ resolveOutputPath p = if isAbsolute p then pure p else maybe p (</> p) <$> curre
 resolvePkgPaths : CliConfig -> IO CliConfig
 resolvePkgPaths cfg = do
   paths <- traverse resolveOutputPath cfg.pkgPaths
+  rust <- traverse resolveOutputPath cfg.rustPackages
   pref <- case (cfg.prefixDir, cfg.product) of
     (Just p, _) => Just <$> resolveOutputPath p
     (Nothing, PackageCmd _ _) => pure Nothing
@@ -305,10 +349,10 @@ resolvePkgPaths cfg = do
       let cand = cwd </> "build" </> "idris2"
       okDir <- exists cand
       pure (if okDir then Just cand else Nothing)
-  pure ({ prefixDir := pref, pkgPaths := paths } cfg)
+  pure ({ prefixDir := pref, pkgPaths := paths, rustPackages := rust } cfg)
 
 usageText : String
-usageText = "usage: idris-llvm-front [--library] <input.idr> -o <output.uir> [--target <triple>] [--dump-uir] [--no-prelude] [--prefix <dir>] [--package-path <dir>] [-p <pkg>] [--total]\n       idris-llvm-front --check <input.idr> [--source-dir <dir>] [-p <pkg>] [--total]\n       idris-llvm-front --interface <input.idr> [--source-dir <dir>] < source.idr > interface.idrc\n       idris-llvm-front --install-pkg <pkg.ipkg> --prefix <dir>"
+usageText = "usage: idris-llvm-front [--library] <input.idr> -o <output.uir> [--target <triple>] [--dump-uir] [--no-prelude] [--prefix <dir>] [--package-path <dir>] [-p <pkg>] [--rust-package <dir>] [--total]\n       idris-llvm-front --check <input.idr> [--source-dir <dir>] [-p <pkg>] [--rust-package <dir>] [--total]\n       idris-llvm-front --interface <input.idr> [--source-dir <dir>] < source.idr > interface.idrc\n       idris-llvm-front --install-pkg <pkg.ipkg> --prefix <dir>"
 
 frontErrExit : FrontErr -> ExitCode
 frontErrExit (ErrDiag _) = ExitFailure 3; frontErrExit (ErrUsage _) = ExitFailure 2; frontErrExit (ErrIO _) = ExitFailure 1

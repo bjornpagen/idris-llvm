@@ -30,6 +30,7 @@ import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.Pipeline
 import UOp.Request
+import UOp.Rust
 import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
@@ -158,6 +159,7 @@ discoverToolchain = do
   hasGmp <- exists gmpDef
   pure ({ runtimeArchive := rtDir ++ "/libidris_rt.a"
         , runtimeBitcode := rtDir ++ "/idris_rt.thin.o"
+        , reactorStack := rtDir ++ "/reactor-stack"
         , jobsBin := rtDir ++ "/idris-llvm-jobs"
         , runtimeCheckedArchive := rtDir ++ "/libidris_rt_checked.a"
         , gmpArchive := if hasGmp then Just gmpDef else Nothing
@@ -207,29 +209,21 @@ resolveLtoCacheDir LtoCacheDefault  = do
                Nothing => "/tmp"
   pure (Just (base ++ "/idris-llvm-lto-cache"))
 
--- The linker assigns unlisted stack diagnostics to the entry unit. Include
--- generated symbols so a cache hit on a leaf recovers its actual frames.
-releaseNames : ReleaseGroup -> List String
-releaseNames g = concatMap names g.members
-  where
-    names : SumLayoutInfo -> List String
-    names si = sumReleaseName si.sumId ::
-      (if isJust g.stepGroup then [sumSccStepName si.sumId] else [])
+loadRust : HwTarget -> String -> IO RustPackage
+loadRust hw path = do
+  Just cwd <- currentDir | Nothing => failExit "cannot resolve Rust package directory"
+  let dir = if isPrefixOf "/" path then path else cwd ++ "/" ++ path
+  Right _ <- verifyRustPackage dir | Left msg => failExit msg
+  Right bs <- readBinaryFile (dir ++ "/native/imports.r2i") | Left msg => failExit msg
+  either failExit pure (decodeRustPackage hw dir bs)
 
-attachShardFns : List CguShard -> List (Nat, String) -> List EmittedShard
-attachShardFns [] [] = []
-attachShardFns (sh :: shs) ((sid, ir) :: irs) =
-  let names = map (\(_, fg) => fg.fnName) sh.fnEntries ++ concatMap releaseNames sh.releases
-  in MkEmittedShard sid names ir :: attachShardFns shs irs
-attachShardFns _ ((sid, ir) :: irs) =
-  MkEmittedShard sid [] ir :: attachShardFns [] irs
-attachShardFns _ [] = []
-
-emitProgram : CompileCli -> TargetProfile -> Product -> PipelineResult -> IO ()
+emitProgram : CompileCli -> TargetProfile -> List RustPackage -> List RustLeaf -> Product -> PipelineResult -> IO ()
 
 runCompile : CompileCli -> IO ()
 runCompile cli = do
   let tp = resolveTargetProfile cli.targetId
+  packages <- traverse (loadRust tp.hw) cli.rustPackages
+  Right imports <- pure (rustLeaves packages) | Left msg => failExit msg
   Right rawBytes <- readBinaryFile cli.inputPath
     | Left err => failExit err
   Right (product, source, raw) <- pure (request tp rawBytes)
@@ -239,9 +233,9 @@ runCompile cli = do
         ignore (fPutStrLn stderr (uniquenessDiagnostic source r))
         exitWith (ExitFailure 3)
     | Left err => failExit ("middle-end failed: " ++ show err)
-  emitProgram cli tp product planned
+  emitProgram cli tp packages imports product planned
 
-emitProgram cli tp product planned = do
+emitProgram cli tp packages imports product planned = do
   let mod = emissionModule planned
       layouts = emissionLayouts planned
   when cli.showStats $
@@ -257,7 +251,7 @@ emitProgram cli tp product planned = do
                         && (cli.outputPath == "" || cli.outputPath == "-")
           progName    = if wantStdout then "a.out" else basenameOfPath cli.outputPath
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
-                          (tp.hw.backend == BackendPTX) progName
+                          (tp.hw.backend == BackendPTX) progName imports
           forceSingle = cli.emit /= EmitExe || tp.hw.backend == BackendPTX || tp.arch == ArchWasm64
           plan        = partitionModule mod (releaseGroups layouts emitOpts) cli.cguPolicy forceSingle
       shards <- case product of
@@ -265,18 +259,18 @@ emitProgram cli tp product planned = do
           when cli.checkedRuntime $ failExit "the native checked runtime cannot be linked into wasm64"
           Right ir <- pure (emitWasm mod layouts emitOpts contract)
             | Left err => failExit err
-          pure [(the Nat 0, ir)]
-        Program => either failExit pure (emitLlvmShards mod layouts emitOpts plan)
+          pure [MkEmittedShard 0 [] ir]
+        Program => either failExit (pure . units) (emitLlvmShards mod layouts emitOpts plan)
       case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of
-        (True, (_, ir0) :: _) => putStr ir0
+        (True, first :: _) => putStr first.llvmIr
         _ => do
           tc       <- discoverToolchain
+          Right reactor <- reactorFrames tc packages | Left err => failExit err
           cacheDir <- resolveLtoCacheDir cli.ltoCache
           actualOut <- if wantStdout then stdoutTemp else pure cli.outputPath
-          let emittedShards = attachShardFns plan.shards shards
-              drvOpts       = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
-                                cli.enableLto cacheDir progName actualOut tc False
-          Right res <- runLlvmPipeline mod emittedShards drvOpts
+          let drvOpts = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
+                                cli.enableLto cacheDir progName actualOut tc False packages reactor
+          Right res <- runLlvmPipeline mod shards drvOpts
             | Left err => do
                 when wantStdout $ ignore (removeFile actualOut)
                 failExit err

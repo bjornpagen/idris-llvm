@@ -53,7 +53,6 @@ pub struct ExtractedCall {
     /// Stable per-definition hash (`tcx.def_path_hash`), never a session-local `DefId`.
     pub def_path_hash: String,
     pub is_unsafe: bool,
-    pub is_async: bool,
     pub params: Vec<ExtractedParam>,
     pub return_ty: ExtractedTy,
     pub borrow_origin: ExtractedLifetimeOrigin,
@@ -104,10 +103,8 @@ pub enum ExtractedTy {
     Callback {
         description: String,
     },
-    /// Future / coroutine — refused until async receipt protocol is enabled.
-    Future {
-        description: String,
-    },
+    /// Output of the concrete future projected by rustc before erasure.
+    Future(Box<ExtractedTy>),
     /// Any other type not in the supported transport vocabulary.
     Unsupported {
         description: String,

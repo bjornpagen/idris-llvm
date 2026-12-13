@@ -406,6 +406,7 @@ export
 emitCall : Nat -> String -> Ty -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
 emitCall fnIdx fnName = emitStmt (InstCall fnIdx fnName)
 
+export
 emitExtCall : Nat -> String -> Ty -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
 emitExtCall symId symName retTy args =
   let ins = InstExtCall symId symName in

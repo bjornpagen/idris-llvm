@@ -2,8 +2,8 @@
 # Copyright (c) 2026 Bjorn Pagen
 
 # The compiler and generated programs draw members from one archive. Only
-# generated programs pull in the start entry, and only parallel clients
-# pull in the shard pool. The bootstrap builds all C++ dependency code.
+# generated programs pull in the start entry. The shard pool and reactor
+# are independent archive members. The bootstrap builds all C++ dependencies.
 set(deps "${toolchain_toolchain}/runtime-libs/lib/libidris_deps.a")
 if(NOT EXISTS "${deps}")
 	message(FATAL_ERROR "Missing ${deps}. Run tools/bootstrap.sh deps")
@@ -11,7 +11,7 @@ endif()
 
 set(rust_out "${CMAKE_CURRENT_BINARY_DIR}/rust")
 set(rust_build "${PROJECT_SOURCE_DIR}/tools/runtime-rust.sh")
-set(members idris_rt idris_rt_entry idris_rt_checked idris_rt_checked_entry idris_rt_shard)
+set(members idris_rt idris_rt_entry idris_rt_checked idris_rt_checked_entry idris_rt_shard idris_rt_reactor_native)
 list(TRANSFORM members PREPEND "${rust_out}/" OUTPUT_VARIABLE bitcode)
 list(TRANSFORM bitcode APPEND ".bc")
 add_custom_command(
@@ -38,13 +38,16 @@ add_custom_command(
 		rust/io.rs rust/io/files.rs rust/io/handles.rs rust/io/output.rs rust/io/streams.rs
 		rust/wasm/mod.rs rust/wasm/codec.rs rust/wasm/integer.rs
 		rust/shard/Cargo.toml rust/shard/lib.rs rust/shard/scope.rs rust/shard/rows.rs
-		Platform/Posix/Monotonic.rs rust/jobs/Cargo.toml rust/jobs/main.rs
+		rust/reactor/abi.rs rust/reactor/native/Cargo.toml rust/reactor/native/lib.rs
+		rust/reactor/native/readiness.rs rust/reactor/native/platform.rs
+		rust/reactor/native/platform/kqueue.rs rust/reactor/native/platform/epoll.rs
+		Platform/Posix/Monotonic.rs rust/jobs/Cargo.toml rust/jobs/main.rs rust/jobs/hash.rs
 	VERBATIM)
 
 set(native_flags -O3 ${IDRIS_LLVM_BASELINE_CPU} ${IDRIS_LLVM_RUNTIME_BITCODE_FLAGS}
 	${IDRIS_LLVM_RUNTIME_SECTIONS} ${IDRIS_LLVM_STACK_PROBES} -fno-strict-aliasing -ffp-contract=off)
 # Only the program's primitive definitions participate in cross-module
-# imports. Entry and shard objects remain demand-loaded archive members.
+# imports. Entry, shard and reactor objects remain demand-loaded archive members.
 set(thin_core "${CMAKE_CURRENT_BINARY_DIR}/idris_rt.thin.o")
 add_custom_command(OUTPUT "${thin_core}"
 	COMMAND "${IDRIS_LLVM_CLANG_BIN}/opt" -passes=verify --thinlto-bc
@@ -57,20 +60,40 @@ foreach(member IN LISTS members)
 	else()
 		set(ir "${rust_out}/${member}.bc")
 	endif()
+	set(measure "")
+	set(usage "")
+	if(member STREQUAL "idris_rt_reactor_native" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		set(measure -fstack-usage)
+		set(usage "${rust_out}/${member}.su")
+	endif()
 	add_custom_command(
 		OUTPUT "${rust_out}/${member}.o"
-		COMMAND "${CMAKE_C_COMPILER}" "--target=${CMAKE_C_COMPILER_TARGET}" ${native_flags}
+		BYPRODUCTS ${usage}
+		COMMAND "${CMAKE_C_COMPILER}" "--target=${CMAKE_C_COMPILER_TARGET}" ${native_flags} ${measure}
 			-Wno-override-module -x ir -c "${ir}" -o "${rust_out}/${member}.o"
 		DEPENDS "${ir}"
 		VERBATIM)
 endforeach()
+
+# Measure the shared native member once. Only owner imports add these
+# reservations to their generated program's stack plan.
+set(reactor "${rust_out}/idris_rt_reactor_native.o")
+set(reactor_stack "${CMAKE_CURRENT_BINARY_DIR}/reactor-stack")
+add_custom_command(OUTPUT "${reactor_stack}"
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/rust/reactor/stack.sh"
+		"${IDRIS_LLVM_CLANG_BIN}" "${reactor}" "${reactor_stack}" "${CMAKE_SYSTEM_NAME}"
+		"${CMAKE_SIZEOF_VOID_P}"
+	DEPENDS "${reactor}" rust/reactor/stack.sh
+	VERBATIM)
+add_custom_target(idris_rt_reactor_stack DEPENDS "${reactor_stack}")
 
 # llvm-ar's L modifier incorporates the individual members of the pinned
 # archive. A changed dependency must also invalidate the static link step.
 set_source_files_properties(rust/platform/cpu.c PROPERTIES OBJECT_DEPENDS "${deps}")
 function(runtime_archive name checked)
 	add_library(${name} STATIC "${rust_out}/${name}.o" "${rust_out}/${name}_entry.o"
-		"${rust_out}/idris_rt_shard.o" rust/platform/cpu.c)
+		"${rust_out}/idris_rt_shard.o" "${reactor}" rust/platform/cpu.c)
+	add_dependencies(${name} idris_rt_reactor_stack)
 	target_include_directories(${name} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/Tables")
 	set(defs "IDRIS_RT_CPU_FEATURES_FILE=\"${IDRIS_LLVM_RUNTIME_CPU_FEATURES}\""
 		IDRIS_RT_CHECKED=${checked} IDRIS_RT_PAGE_SIZE=${IDRIS_LLVM_PAGE_SIZE}

@@ -15,7 +15,8 @@ pub(crate) fn class_size(size: usize) -> usize {
 
 // Keep the allocator call and retry off a cache hit's stack.
 #[inline(never)]
-pub(crate) unsafe fn allocate(size: usize) -> *mut u8 {
+#[unsafe(export_name = "idris_rt_allocate")]
+pub(crate) unsafe extern "C" fn allocate(size: usize) -> *mut u8 {
     let block = unsafe { heap::idris_sn_try_alloc(size) };
     if block.is_null() {
         return unsafe { exhausted(size) };
@@ -23,8 +24,8 @@ pub(crate) unsafe fn allocate(size: usize) -> *mut u8 {
     block
 }
 
-#[inline]
-pub(crate) unsafe fn release(block: *mut u8) {
+#[unsafe(export_name = "idris_rt_release")]
+pub(crate) unsafe extern "C" fn release(block: *mut u8) {
     unsafe { heap::idris_sn_dealloc(block) }
 }
 

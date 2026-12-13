@@ -1,22 +1,57 @@
 # Rust2Idris
 
-Generate a stock Idris 2 package for Chez and a native Rust static library with typed import descriptors. The native compiler still needs to consume those descriptors before a native Idris program can import the generated module directly.
+Generate typed Idris imports from a locked Cargo project. Native packages contain Idris source, a binary import descriptor and a single verified LLVM archive member. Synchronous imports can also target stock Idris 2 on Chez.
 
-The importer asks the pinned rustc to type check the selected public paths in a downstream crate. It extracts the resolved functions, parameter and result types, lifetime information and ABI. A common contract drives the Idris API and the two Rust adapters. The build also compiles the generated wrappers and records their ABI. The native target checks each generated entry point against the descriptor that the compiler would consume.
+The pinned rustc resolves each public path in a downstream crate. It supplies parameter and result types, lifetime information and ABI. A common contract drives the Idris API and the Rust adapters. The generator checks the compiled wrappers against the transport before publishing them. The compiler accepts the package through `--rust-package` at both compilation and link time.
 
-## Run the search client
+## Build the importer
 
-Use a project-local rustup home with the components in [rust-toolchain.toml](rust-toolchain.toml), a populated offline Cargo cache, and the repository toolchain from `make bootstrap`. Run these commands from `packages/rust2idris`. The example takes a file and prints the position of its first zero byte.
+Use the repository toolchain from `make bootstrap` and a populated offline Cargo cache. Start in `packages/rust2idris`.
 
 ```sh
-export PATH="$PWD/../../.toolchain/chez/bin:$PATH"
-export RUSTUP_HOME="${RUSTUP_HOME:-$PWD/../../.toolchain/rustup}"
+root=$(cd ../.. && pwd)
+. "$root/tools/toolchain.sh"
+export RUSTUP_HOME="$toolchain/rustup" CARGO_HOME="$toolchain/cargo"
+export RUSTC="$(project_rustc)" LLVM_BIN="$toolchain/llvm/bin"
+export PATH="${RUSTC%/*}:$LLVM_BIN:$toolchain/chez/bin:$PATH"
 export CARGO_NET_OFFLINE=true
-cargo build --locked --offline
 project="$PWD"
 work=$(mktemp -d)
-cli="$PWD/target/debug/rust2idris"
-stock="$PWD/../../.toolchain/idris2/bin/idris2"
+export CARGO_TARGET_DIR="$work/cargo"
+cargo build --locked --offline
+export PATH="$CARGO_TARGET_DIR/debug:$PATH"
+cli="$CARGO_TARGET_DIR/debug/rust2idris"
+stock="$toolchain/idris2/bin/idris2"
+```
+
+## Poll, wait and cancel in native Idris
+
+The [timer client](examples/wake/Main.idr) polls a future which wakes itself during its first poll, awaits a one-millisecond timer and cancels a long timer. With the front end, driver and runtime built, run the following from the same shell.
+
+```sh
+"$cli" generate --host native --manifest "$project/examples/wake/project/RustImports.toml" --out "$work/wake"
+"$cli" verify --out "$work/wake"
+mkdir "$work/client"
+cp "$project/examples/wake/Main.idr" "$work/client/"
+cd "$work/client"
+"$root/compiler/front/build/exec/idris-llvm-front" --prefix "$root/build/idris2" \
+  --rust-package "$work/wake" --total Main.idr -o Main.uir
+"$root/compiler/uop/build/exec/idris-llvm" --rust-package "$work/wake" --checked Main.uir -o wake
+./wake
+cd "$project"
+```
+
+The four output lines are `pending`, `-7`, `42` and `cancelled`. The [selection](examples/wake/project/RustImports.toml) specifies `driver = "owner"` per future. The selection is a promise by the adapter author that polling and cleanup are nonblocking, use the program's driver, never reenter dispatch and end all outstanding access on drop. Rust's trait solver cannot establish those properties or eventual progress.
+
+Rustc projects `Future::Output` on the selected concrete result. The generated call also requires the actual future to be `'static` with that output. The adapter accepts owned scalar inputs and unit, boolean or integer outputs up to 32 bits. A `Result<T, i32>` may carry a boolean or integer success. The owner pins the future until its last poll or cancellation and runs destruction on the program thread. Local futures can be `!Send` and `!Unpin`.
+
+Use `delayValue` to wait directly. Use `withDelayValue` to run a linear continuation that consumes a scoped task and returns its matching receipt. `poll` returns either a replacement running task or a draining task. `requestCancel` enters draining and `join` collects the outcome after cleanup. A committed result wins a later cancellation. The final `Outcome` distinguishes `Completed` (including application errors), `Cancelled`, `NotAdmitted` and `DriverError`. These are normal-return guarantees. A process crash can interrupt cleanup.
+
+## Run the search client on Chez
+
+The search client reads a file and prints the position of its first zero byte.
+
+```sh
 selection="$PWD/examples/search/project/RustImports.toml"
 "$cli" inspect --manifest "$selection"
 "$cli" generate --manifest "$selection" --out "$work/package" --host both
@@ -24,8 +59,9 @@ selection="$PWD/examples/search/project/RustImports.toml"
 cp examples/search/Main.idr "$work/"
 cd "$work"
 sh package/upstream/with-package.sh "$stock" --cg chez --total -Werror -p rust-search -o first-zero Main.idr
-sh package/upstream/with-package.sh build/exec/first-zero package/native/bitcode/memchr-*.bc
-sh package/upstream/with-package.sh build/exec/first-zero package/native/bitcode/memchr-*.bc 5
+printf 'abc\000def\000' > payload
+sh package/upstream/with-package.sh build/exec/first-zero payload
+sh package/upstream/with-package.sh build/exec/first-zero payload 3
 cd "$project"
 "$cli" generate --manifest examples/search/project/Finder.toml --out "$work/finder" --host chez
 "$cli" verify --out "$work/finder"
@@ -33,7 +69,7 @@ mkdir "$work/owner"
 cp examples/search/finder/Main.idr "$work/owner/"
 cd "$work/owner"
 sh ../finder/upstream/with-package.sh "$stock" --cg chez --total -Werror -p rust-finder -o find-zero Main.idr
-sh ../finder/upstream/with-package.sh build/exec/find-zero ../package/native/bitcode/memchr-*.bc Main.idr
+sh ../finder/upstream/with-package.sh build/exec/find-zero ../payload Main.idr
 ```
 
 `with-package.sh` runs the command with the generated package and library directories on the search path. It works from outside the build directory. Keep the generated package intact. Only use a dedicated output directory, since regeneration replaces it. Each generation repeats selection. A dependency's source can change without changing a lockfile. The receipt covers the published files and can be checked without compiling again.
@@ -44,7 +80,7 @@ The selection names `memchr::memchr` and requests an index in its second argumen
 
 An optional byte count limits the search to a prefix. The second import, [`byte_windows::prefix`](examples/search/project/slices/src/lib.rs), returns `Option<&[u8]>`. The extractor checks which input supplies the lifetime. That alone cannot prove the slice starts at byte zero. The core checks the range for a nonempty prefix and returns only its length. An empty prefix retains the owner and exposes no bytes. The Idris result is `IO (Either BoundaryError (Maybe (Window n k)))`. An oversized request returns `Right Nothing` when the count fits the transport. The erased bound lets `windowBytes` expose a `SizedBuffer k` to `findByte` using the existing buffer. No Rust reference survives the call.
 
-The native archive expects a borrowed buffer object and its byte count. The Chez adapter sees a data pointer. These addresses differ by the native buffer header. The generated leaf library has no panic handler. Its static-library root supplies one when the composition is freestanding. The native output includes the verified binary LLVM members, machine frame observations, wrapper ABI and native descriptors. A wrapper frame size is local to that function. It does not bound the transitive call graph.
+The native archive expects a borrowed buffer object and its byte count. The Chez adapter sees a data pointer. These addresses differ by the native buffer header. The synchronous search call creates no task and uses no reactor.
 
 ## A scoped Rust owner on Chez
 
@@ -56,17 +92,16 @@ The importer pairs methods with constructors by the concrete Rust type identity,
 
 ## What a native descriptor means
 
-Contract version 5 records the ABI from the rustc invocation that builds each adapter and whether the selected dependency graph already provides the panic handler. Only a freestanding graph without one receives a handler from the generated adapter. Explicit target selection keeps host build scripts out of the target's bitcode compilation.
+Contract version 6 records the ABI from the rustc invocation that builds each adapter. Native imports require a freestanding dependency graph. Rust LTO composes the selected code and core into a single module. The runtime owns panic handling, allocation and CPU initialization. The import archive excludes Rust's bundled compiler-builtins.
 
 A direct scalar carries its target-specific calling convention. For example, `ZeroExt8` requires `i8 zeroext` at an LLVM argument site. Read the structured argument and result descriptions. Rust's debug text is diagnostic only.
 
 The native generator requires fixed, non-unwinding C calls. A shared slice is one operand whose transport consumes both a buffer object and a signed 64-bit extent. Each host uses the same scalar transport mapping. Concrete handle identities and their separate thread traits stay in the semantic contract. The selection file still uses syntax version 1. Regenerate packages made with earlier contracts.
 
-Each wrapper has a required `local_frame` observation from LLVM after prologue and epilogue insertion. The fields describe fixed frame bytes, ordinary and tail calls, and opaque stack adjustments. The generator refuses a wrapper without a complete observation. It cannot certify the absence of indirect calls by looking for particular instruction names. Final link-time code generation can change all of these observations.
+The compiler reads `native/imports.r2i`. It binds the target, digest, archive basename and Idris module to the checked primitive names, symbols and scalar transports. Each wrapper carries a frame observation. The footer records reactor use and every private machine frame, including poll and drop callbacks. Frame sizes are measured after LLVM inserts prologues and epilogues. The importer checks the composed call graph for cycles, indirect calls and reentry, compares it with the machine functions and checks external symbols before and after lowering. The final driver accounts for the target and link-time observations. The JSON files are build evidence. The receipt detects changes to the published files and assumes a trusted generator and package directory.
 
 ## Scope of this cut
 
 * This is a developer tool. Use the pinned nightly, rustc-dev, stock Idris 2 on Chez and the pinned LLVM tools. There is no stable Rust build.
-* The exercised path is synchronous byte search on arm64 macOS. The Cargo consumer has direct dependencies, a local `Cargo.toml`, a `Cargo.lock` and an explicit selection. Full workspace feature unification and cross compilation remain work.
-* The broader import vocabulary is experimental. Native owner handles require a registered owner and release operation. The native emitter refuses them. The procedure for safe retained borrows, cancellation and closed transitive stack accounting is outside this release.
-* The compiler does not infer purity, unique access, or the right to retain an Idris buffer from a Rust signature. A downstream integration must preserve the conservative effect and alias contract and continue to reject arbitrary foreign declarations.
+* The exercised host is arm64 macOS. The Cargo consumer has direct dependencies, a local `Cargo.toml`, a `Cargo.lock` and an explicit selection. Full workspace feature unification and cross compilation remain work.
+* Native handles, suspended buffer borrows, futures requiring an ambient executor and async imports on Chez or Wasm are unsupported. The compiler treats Rust imports conservatively for effects and aliasing.

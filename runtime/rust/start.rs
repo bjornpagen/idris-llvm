@@ -26,6 +26,15 @@ unsafe extern "C" {
 static mut ARG_COUNT: i32 = 0;
 static mut ARGS: *const *const c_char = ptr::null();
 
+// Only live async imports register a completion hook. Keeping the reference
+// in that archive member lets the static linker omit the whole reactor.
+static mut REACTOR: Option<unsafe extern "C" fn()> = None;
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_reactor_cleanup(finish: unsafe extern "C" fn()) {
+    unsafe { REACTOR = Some(finish) };
+}
+
 pub(crate) unsafe fn argument_count() -> i64 {
     unsafe { ARG_COUNT as i64 }
 }
@@ -109,6 +118,11 @@ extern "C" fn task_main(arg: *mut c_void) -> *mut c_void {
     LOW.store(task.low, Ordering::Relaxed);
     HIGH.store(task.high, Ordering::Release);
     (task.run)(task.arg);
+    unsafe {
+        if let Some(finish) = (&raw mut REACTOR).replace(None) {
+            finish();
+        }
+    }
     unsafe { frames::release() };
     HIGH.store(0, Ordering::Release);
     ptr::null_mut()

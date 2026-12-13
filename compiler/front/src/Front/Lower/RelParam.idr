@@ -13,9 +13,11 @@ import Core.Name
 import Core.Name.Scoped
 import Core.TT
 import Core.TT.Binder
+import Core.TT.Subst
 import Core.TT.Term
 import Core.TT.Term.Subst
 import Data.List
+import Libraries.Data.List.SizeOf
 import Libraries.Data.StringMap
 import Data.Maybe
 import Data.String
@@ -31,26 +33,42 @@ relCacheKey fullN []       = canonicalNameKey fullN
 relCacheKey fullN instArgs =
   canonicalNameKey fullN ++ "#" ++ joinBy "," (map (\(i, t) => show i ++ "=" ++ termKey t) instArgs)
 
-||| Positions in a TyCon's Pi telescope whose domain is itself a function.
-hoParamPositions : {auto c : Ref Ctxt Defs} -> Nat -> ClosedTerm -> Core NatSet
-hoParamPositions i rawTy = do
-  ty <- normaliseTypeTerm rawTy
-  case ty of
-    Bind _ _ (Pi _ _ _ dom) sc => do
-      ndom <- normaliseTypeTerm dom
-      let isHo = case ndom of Bind _ _ (Pi {}) _ => True; _ => False
-      rest <- hoParamPositions (S i) (subst (Erased EmptyFC Placeholder) sc)
-      pure (if isHo then NatSet.insert i rest else rest)
-    _ => pure NatSet.empty
+-- Keep the pending erasures at the scope in which we found each Pi.
+-- Substitution cannot change a Pi or universe head. A reducible head
+-- still sees exactly the preceding binders replaced by placeholders.
+data PiHead : Type where
+  NonPi : PiHead
+  Arrow : {0 vs : Scope} -> {0 x : Name} ->
+          SizeOf vs -> SubstEnv vs [] -> Term vs -> Term (x :: vs) -> PiHead
 
-public export
-extractHoInst : {auto c : Ref Ctxt Defs} -> Name -> List (Nat, ClosedTerm) -> List (Term vars) ->
-                Core (List (Nat, ClosedTerm))
-extractHoInst fullN hoBinds args = do
+piHead : {auto c : Ref Ctxt Defs} -> SizeOf vs -> SubstEnv vs [] -> Term vs -> Core PiHead
+piHead sz env (Bind _ _ (Pi _ _ _ dom) sc) = pure (Arrow sz env dom sc)
+piHead _ _ (TType {}) = pure NonPi
+piHead sz env t = do
+  Bind _ _ (Pi _ _ _ dom) sc <- normaliseTypeTerm (substs sz env (Core.Name.Scoped.embed t))
+    | _ => pure NonPi
+  pure (Arrow zero [] dom sc)
+
+||| Positions in a TyCon's Pi telescope whose domain is itself a function.
+hoParamPositions : {auto c : Ref Ctxt Defs} -> Name -> Core NatSet
+hoParamPositions fullN = do
   defs <- get Ctxt
-  Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure []
-  hoPos <- hoParamPositions 0 tdef.type
-  if isNil (toList hoPos) then pure [] else go 0 hoPos args
+  Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure NatSet.empty
+  scan 0 zero [] tdef.type
+  where
+    scan : Nat -> SizeOf vs -> SubstEnv vs [] -> Term vs -> Core NatSet
+    scan i sz env rawTy = do
+      Arrow n sub dom sc <- piHead sz env rawTy | NonPi => pure NatSet.empty
+      domain <- piHead n sub dom
+      rest <- scan (S i) (suc n) (Erased EmptyFC Placeholder :: sub) sc
+      pure $ case domain of
+        Arrow {} => NatSet.insert i rest
+        NonPi => rest
+
+extractAt : {auto c : Ref Ctxt Defs} -> NatSet -> List (Nat, ClosedTerm) -> List (Term vars) ->
+            Core (List (Nat, ClosedTerm))
+extractAt positions hoBinds args =
+  if NatSet.isEmpty positions then pure [] else go 0 positions args
   where
     normRef : FC -> NameType -> Name -> Core ClosedTerm
     normRef fc nt n = toFullNames n >>= normaliseHead . Ref fc nt
@@ -84,12 +102,15 @@ extractHoInst fullN hoBinds args = do
         _ => pure rest
 
 public export
+extractHoInst : {auto c : Ref Ctxt Defs} -> Name -> List (Nat, ClosedTerm) -> List (Term vars) ->
+                Core (List (Nat, ClosedTerm))
+extractHoInst fullN hoBinds args = extractAt !(hoParamPositions fullN) hoBinds args
+
+public export
 extractHoInstClosed : {auto c : Ref Ctxt Defs} -> Name -> List ClosedTerm -> Core (List (Nat, ClosedTerm))
 extractHoInstClosed fullN args = do
-  defs <- get Ctxt
-  Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure []
-  hoPos <- hoParamPositions 0 tdef.type
-  if isNil (toList hoPos) then pure [] else go 0 hoPos args
+  hoPos <- hoParamPositions fullN
+  if NatSet.isEmpty hoPos then pure [] else go 0 hoPos args
   where
     normHo : ClosedTerm -> Core ClosedTerm
     normHo a = do
@@ -112,7 +133,7 @@ extractHoInstClosed fullN args = do
 data RelBatch : Type where
 
 RelEntry : Type
-RelEntry = (String, List (Nat, ClosedTerm), NatSet, List Name)
+RelEntry = (String, List (Nat, ClosedTerm), List Name)
 
 -- Branch agreement signature for type-level case trees: two branches return an
 -- equivalent representation only when their `TyCon` head, arity, and every
@@ -135,41 +156,46 @@ mutual
     let key = relCacheKey fullN instArgs
     case lookup key st.relParamMap of
       Just cached => pure cached
-      Nothing => do
-        defs <- get Ctxt
-        Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure NatSet.empty
-        case tdef.definition of
-          TCon _ paramPos _ fl _ mCons _ =>
-            if fl.external
-              then do
-                st' <- get LSt
-                put LSt ({ relParamMap $= insert key paramPos } st')
-                pure paramPos
-              else do
-                let dcons = fromMaybe [] mCons
-                put LSt ({ relParamMap $= insert key NatSet.empty } st)
-                bs <- get RelBatch
-                put RelBatch ((key, instArgs, paramPos, dcons) :: bs)
-                rel1 <- scanCtorsRel instArgs paramPos dcons NatSet.empty
-                st' <- get LSt
-                put LSt ({ relParamMap $= insert key rel1 } st')
-                pure rel1
-          _ => pure NatSet.empty
+      Nothing => startRelPos key fullN instArgs
+
+  -- Both an initial miss and a recursive discovery have already computed
+  -- the specialization key. Publish the lower bound before visiting a cycle.
+  startRelPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                {auto rb : Ref RelBatch (List RelEntry)} ->
+                String -> Name -> List (Nat, ClosedTerm) -> Core NatSet
+  startRelPos key fullN instArgs = do
+    defs <- get Ctxt
+    Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure NatSet.empty
+    TCon _ paramPos _ fl _ mCons _ <- pure tdef.definition | _ => pure NatSet.empty
+    st <- get LSt
+    if fl.external
+      then do
+        put LSt ({ relParamMap $= insert key paramPos } st)
+        pure paramPos
+      else do
+        let dcons = fromMaybe [] mCons
+        put LSt ({ relParamMap $= insert key NatSet.empty } st)
+        bs <- get RelBatch
+        put RelBatch ((key, instArgs, dcons) :: bs)
+        rel1 <- scanCtorsRel instArgs dcons NatSet.empty
+        st' <- get LSt
+        put LSt ({ relParamMap $= insert key rel1 } st')
+        pure rel1
 
   scanCtorsRel : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                  {auto rb : Ref RelBatch (List RelEntry)} ->
-                 List (Nat, ClosedTerm) -> NatSet -> List Name -> NatSet -> Core NatSet
-  scanCtorsRel _ _ [] acc = pure acc
-  scanCtorsRel instArgs ppos (cn :: cns) acc = do
+                 List (Nat, ClosedTerm) -> List Name -> NatSet -> Core NatSet
+  scanCtorsRel _ [] acc = pure acc
+  scanCtorsRel instArgs (cn :: cns) acc = do
     defs <- get Ctxt
     fullC <- toFullNames cn
-    Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => scanCtorsRel instArgs ppos cns acc
+    Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => scanCtorsRel instArgs cns acc
     cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
     let (depth, retArgs) = peelCtorRet 0 cTy
     let barePairs = bareBinderPairs 0 depth retArgs
     let allPairs  = barePairs ++ idxBinderPairs (map snd barePairs) 0 depth retArgs
     acc' <- walkCtorBinders barePairs allPairs 0 cTy acc
-    scanCtorsRel instArgs ppos cns acc'
+    scanCtorsRel instArgs cns acc'
     where
       peelCtorRet : {0 vs : Scope} -> Nat -> Term vs -> (Nat, List (Maybe Nat, List Nat))
       peelCtorRet d (Bind _ _ (Pi {}) sc) = peelCtorRet (S d) sc
@@ -306,12 +332,9 @@ mutual
             case classifyTyConName fullT of
               Just stc => checkRelPosArgs fullT (specialTyConRelPos stc) NatSet.empty rhsArgs extra
               Nothing => do
-                defs <- get Ctxt
-                hoPos <- case !(lookupCtxtExact fullT defs.gamma) of
-                           Just tdef => hoParamPositions 0 tdef.type
-                           Nothing   => pure NatSet.empty
+                hoPos <- hoParamPositions fullT
                 let subArgs = map (\a => fromMaybe (Erased EmptyFC Placeholder) (subArg callArgs depth a)) rhsArgs
-                hoInst <- extractHoInst fullT hb subArgs
+                hoInst <- extractAt hoPos hb subArgs
                 relPos <- discoverRelPos fullT hoInst
                 checkRelPosArgs fullT relPos hoPos rhsArgs extra
           _ => pure Nothing
@@ -407,10 +430,11 @@ runRelBatchFixpoint = do
   where
     stepAll : List RelEntry -> Bool -> Core Bool
     stepAll [] ch = pure ch
-    stepAll ((k, iArgs, pPos, dcons) :: rest) ch = do
+    stepAll ((k, iArgs, dcons) :: rest) ch = do
       st0 <- get LSt; let prev = fromMaybe NatSet.empty (lookup k st0.relParamMap)
-      next <- scanCtorsRel iArgs pPos dcons prev
-      if toList next == toList prev then stepAll rest ch
+      next <- scanCtorsRel iArgs dcons prev
+      -- A scan only inserts into prev, so equal cardinalities imply equality.
+      if NatSet.size next == NatSet.size prev then stepAll rest ch
         else get LSt >>= \st1 => put LSt ({ relParamMap $= insert k next } st1) >> stepAll rest True
 
 public export
@@ -423,10 +447,12 @@ relevantParamPos fullN instArgs = do
     Just cached => pure cached
     Nothing => do
       rb <- newRef RelBatch (the (List RelEntry) [])
-      _ <- discoverRelPos fullN instArgs
-      runRelBatchFixpoint
-      st' <- get LSt
-      pure (fromMaybe NatSet.empty (lookup key st'.relParamMap))
+      initial <- startRelPos key fullN instArgs
+      entries <- get RelBatch
+      if isNil entries then pure initial else do
+        runRelBatchFixpoint
+        st' <- get LSt
+        pure (fromMaybe NatSet.empty (lookup key st'.relParamMap))
 
 public export
 isRelevantInType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->

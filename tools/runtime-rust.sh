@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# Keep the worker pool independently selectable inside the program archive.
+# Keep the worker pool and reactor independently selectable in the archive.
 # Only the host tool needs Rust's standard library.
 set -eu
 # Ninja runs this step without the parent make process's jobserver pipes.
@@ -45,9 +45,15 @@ native() {
 }
 native idris_rt
 native idris_rt_checked --cfg idris_rt_checked
-"$cargo" rustc -p idris-rt-shard --release --frozen --target "$host" \
-  -Zbuild-std=core -Zbuild-std-features= -- -Clinker-plugin-lto
-member "$release/libidris_rt_shard.rlib" idris_rt_shard idris_rt_shard
+for package in idris-rt-shard idris-rt-reactor-native; do
+  # Account for every byte in reactor-stack, including leaf scratch.
+  frame=
+  if [ "$package" = idris-rt-reactor-native ]; then frame=-Cno-redzone=yes; fi
+  "$cargo" rustc -p "$package" --release --frozen --target "$host" \
+    -Zbuild-std=core -Zbuild-std-features= -- -Clinker-plugin-lto $frame
+  name=$(printf '%s' "$package" | tr - _)
+  member "$release/lib$name.rlib" "$name" "$name"
+done
 
 export RUSTFLAGS="-Clinker=$clang -Clink-arg=-fuse-ld=lld -Cpanic=abort -Dwarnings ${IDRIS_LLVM_JOB_LINK-}"
 "$cargo" build -p idris-llvm-jobs --release --frozen --target "$host"

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 
-//! Idris 2 code generator for Stock Idris 2 on Chez (`--cg chez --total -Werror`).
+//! Idris 2 code generator for stock Chez and sealed native imports.
 //!
 //! Emits two strictly separated modules per [`SealedContract`]:
 //! - `<Module>.Internal.Chez` — private `%foreign "C:..."` transport using `Int64`/`Bits8`/`Buffer`/`AnyPtr`
@@ -10,11 +10,14 @@
 //!   (`Fin n`, live `Window n k`, `before`), typed `BoundaryError` vs domain absence/errors, and sealed
 //!   linear continuations for Rust-owned opaque handles.
 
+use r2i_contract::native::Entry;
 use r2i_contract::{
-    HandleFamily, ParamContract, Refusal, ReturnContract, ScalarTy, SealedContract,
-    VerifiedOperation,
+    HandleFamily, NativeDescriptor, ParamContract, Refusal, ReturnContract, ScalarTy,
+    SealedContract, VerifiedOperation,
 };
 use std::fmt::Write as _;
+mod owner;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct GeneratedIdrisPackage {
@@ -26,17 +29,82 @@ pub struct GeneratedIdrisPackage {
     pub package_name: String,
 }
 
+impl GeneratedIdrisPackage {
+    pub fn write_to(&self, root: &Path) -> std::io::Result<PathBuf> {
+        let ipkg = root.join(format!("{}.ipkg", self.package_name));
+        for (relative, text) in [
+            (&self.public_module_relpath, &self.public_module_source),
+            (
+                &self.transport_module_relpath,
+                &self.transport_module_source,
+            ),
+        ] {
+            let path = root.join(relative);
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(path, text)?;
+        }
+        std::fs::write(&ipkg, &self.ipkg)?;
+        Ok(ipkg)
+    }
+}
+
 pub fn generate_chez_package(
     contract: &SealedContract,
     dylib_stem: &str,
 ) -> Result<GeneratedIdrisPackage, Refusal> {
+    Ok(package(contract, "Chez", |name| {
+        emit_transport_module(contract, name, dylib_stem)
+    }))
+}
+
+pub fn generate_native_package(
+    contract: &SealedContract,
+    leaves: &[NativeDescriptor],
+) -> GeneratedIdrisPackage {
+    package(contract, "Native", |name| {
+        let mut s = format!("module {name}\n\n");
+        if needs_utf8_buf_helper(contract) {
+            s.push_str("import Data.Buffer\nimport Data.String\n");
+        } else if needs_sized_buffers(contract) {
+            s.push_str("import Data.Buffer\n");
+        }
+        s.push_str("\n%default total\n\n");
+        emit_utf8_helper(&mut s, contract);
+        for leaf in leaves {
+            let prim = leaf.primitive();
+            let ret = leaf.output().idris();
+            let args = leaf.args();
+            let sig: String = args.iter().map(|t| format!("{} -> ", t.idris())).collect();
+            let pat: String = (0..args.len()).map(|i| format!(" a{i}")).collect();
+            let _ = writeln!(s, "%extern {prim} : {sig}PrimIO {ret}\n");
+            let raw = match leaf.entry {
+                Entry::Digest => leaf.idris_name.clone(),
+                Entry::Direct => format!("raw_{}", leaf.idris_name),
+                _ => continue,
+            };
+            let _ = writeln!(
+                s,
+                "export\n{raw} : {sig}IO {ret}\n{raw}{pat} = primIO ({prim}{pat})\n"
+            );
+        }
+        owner::emit(&mut s, contract);
+        s
+    })
+}
+
+fn package(
+    contract: &SealedContract,
+    host: &str,
+    generate: impl FnOnce(&str) -> String,
+) -> GeneratedIdrisPackage {
     let mod_path = contract.module.replace('.', "/");
     let public_module_relpath = format!("src/{mod_path}.idr");
-    let transport_module_name = format!("{}.Internal.Chez", contract.module);
-    let transport_module_relpath = format!("src/{mod_path}/Internal/Chez.idr");
+    let transport_module_name = format!("{}.Internal.{host}", contract.module);
+    let transport_module_relpath = format!("src/{mod_path}/Internal/{host}.idr");
 
-    let transport_module_source =
-        emit_transport_module(contract, &transport_module_name, dylib_stem);
+    let transport_module_source = generate(&transport_module_name);
     let public_module_source = emit_public_module(contract, &transport_module_name);
 
     let ipkg = format!(
@@ -44,14 +112,14 @@ pub fn generate_chez_package(
         contract.package_name, contract.module, transport_module_name
     );
 
-    Ok(GeneratedIdrisPackage {
+    GeneratedIdrisPackage {
         ipkg,
         public_module_relpath,
         public_module_source,
         transport_module_relpath,
         transport_module_source,
         package_name: contract.package_name.clone(),
-    })
+    }
 }
 
 fn needs_utf8_buf_helper(contract: &SealedContract) -> bool {
@@ -59,6 +127,20 @@ fn needs_utf8_buf_helper(contract: &SealedContract) -> bool {
         op.params
             .iter()
             .any(|p| matches!(p, ParamContract::SharedStr { .. }))
+    })
+}
+
+fn needs_sized_buffers(contract: &SealedContract) -> bool {
+    contract.operations.iter().any(|op| {
+        op.params.iter().any(|p| {
+            matches!(
+                p,
+                ParamContract::SharedByteSlice { .. } | ParamContract::OwnedCopyMutSlice { .. }
+            )
+        }) || matches!(
+            op.returns,
+            ReturnContract::OwnedBytes | ReturnContract::ResultOwnedBytes { .. }
+        )
     })
 }
 
@@ -76,6 +158,13 @@ fn needs_owned_result_ffi(contract: &SealedContract) -> bool {
                 | ReturnContract::ResultOpaqueHandle { .. }
         )
     })
+}
+
+fn emit_utf8_helper(s: &mut String, contract: &SealedContract) {
+    if needs_utf8_buf_helper(contract) {
+        s.push_str(include_str!("utf8.idr"));
+        s.push('\n');
+    }
 }
 
 fn emit_transport_module(
@@ -101,25 +190,7 @@ fn emit_transport_module(
     );
     s.push_str("export\ncontractDigestPrefix : IO Bits64\ncontractDigestPrefix = primIO prim__contractDigestPrefix\n\n");
 
-    if needs_utf8_buf_helper(contract) {
-        s.push_str(
-            r#"||| Copy a UTF-8 string into a freshly allocated Idris Buffer and return its exact UTF-8 byte length.
-export
-stringToUtf8Buf : String -> IO (Maybe (Buffer, Int64))
-stringToUtf8Buf str = do
-  let n = stringByteLength str
-  if n == 0
-    then do
-      Just b <- newBuffer 0 | Nothing => pure Nothing
-      pure (Just (b, 0))
-    else do
-      Just b <- newBuffer n | Nothing => pure Nothing
-      setString b 0 str
-      pure (Just (b, cast n))
-
-"#,
-        );
-    }
+    emit_utf8_helper(&mut s, contract);
 
     if needs_owned_result_ffi(contract) {
         let _ = writeln!(
@@ -272,13 +343,44 @@ fn emit_public_module(contract: &SealedContract, transport_mod: &str) -> String 
         "-- Generated public Rust2Idris binding module\n-- Contract SHA-256: {}\n-- Pinned rustc: {}\nmodule {}\n",
         contract.contract_sha256, contract.rustc_version, contract.module
     );
-    s.push_str("import Data.Buffer\n");
-    s.push_str("import Data.Fin\n");
-    s.push_str("import Data.Maybe\n");
-    s.push_str("import Data.Nat\n");
-    s.push_str("import Data.So\n");
-    s.push_str("import System.FFI\n");
-    let _ = writeln!(&mut s, "import {transport_mod} as Transport\n");
+    let sized = needs_sized_buffers(contract);
+    let checked_length = contract.operations.iter().any(|op| {
+        !matches!(op.returns, ReturnContract::Owner(_))
+            && op.params.iter().any(|p| {
+                matches!(
+                    p,
+                    ParamContract::Scalar {
+                        ty: ScalarTy::Usize,
+                        ..
+                    }
+                )
+            })
+    });
+    let boundary = sized
+        || checked_length
+        || needs_utf8_buf_helper(contract)
+        || needs_owned_result_ffi(contract)
+        || contract.operations.iter().any(|op| {
+            matches!(
+                op.returns,
+                ReturnContract::OptionScalar(_) | ReturnContract::Scalar(ScalarTy::Usize)
+            )
+        });
+    if sized {
+        s.push_str("import Data.Buffer\nimport Data.Fin\nimport Data.Nat\nimport Data.So\n");
+    }
+    if boundary {
+        s.push_str("import Data.Maybe\n");
+    }
+    if needs_owned_result_ffi(contract) {
+        s.push_str("import System.FFI\n");
+    }
+    let visibility = if owner::present(contract) {
+        "public "
+    } else {
+        ""
+    };
+    let _ = writeln!(&mut s, "import {visibility}{transport_mod} as Transport\n");
     s.push_str("%default total\n\n");
 
     let expected_prefix = u64::from_str_radix(&contract.contract_sha256[..16], 16).unwrap_or(0);
@@ -292,8 +394,9 @@ fn emit_public_module(contract: &SealedContract, transport_mod: &str) -> String 
         "export\nverifyLoadedContract : IO Bool\nverifyLoadedContract = map (== {expected_prefix}) Transport.contractDigestPrefix\n"
     );
 
-    s.push_str(
-        r#"public export
+    if boundary {
+        s.push_str(
+            r#"public export
 data BoundaryError
   = InvalidIndex
   | InvalidExtent
@@ -321,7 +424,12 @@ Show BoundaryError where
   show NullOwner        = "NullOwner"
   show ContractMismatch = "ContractMismatch"
 
-export
+"#,
+        );
+    }
+    if sized {
+        s.push_str(
+            r#"export
 data SizedBuffer : (0 n : Nat) -> Type where
   MkSized : Buffer -> SizedBuffer n
 
@@ -379,11 +487,12 @@ checkBoundedPrefix {n} bytes k status with (k < S n) proof ok
       else Left InvalidPrefix
   _ | False = if status == -1 then Right Nothing else Left InvalidPrefix
 
-maxI64Nat : Nat
-maxI64Nat = 9223372036854775807
-
 "#,
-    );
+        );
+    }
+    if checked_length {
+        s.push_str("maxI64Nat : Nat\nmaxI64Nat = 9223372036854775807\n\n");
+    }
 
     if !contract.handles.is_empty() {
         s.push_str(
@@ -409,7 +518,9 @@ data Closed : (0 r : Type) -> Type -> Type where
     }
 
     for op in &contract.operations {
-        emit_public_op(&mut s, op);
+        if !matches!(op.returns, ReturnContract::Owner(_)) {
+            emit_public_op(&mut s, op);
+        }
     }
 
     s
@@ -619,7 +730,7 @@ fn public_result_type(ret: &ReturnContract) -> String {
     match ret {
         ReturnContract::Unit => "()".to_owned(),
         ReturnContract::Scalar(ScalarTy::Usize) => "(Either BoundaryError Nat)".to_owned(),
-        ReturnContract::Scalar(s) => format!("{}", s.idris_public_type()),
+        ReturnContract::Scalar(s) => s.idris_public_type().to_string(),
         ReturnContract::OptionScalar(ScalarTy::Usize) => {
             "(Either BoundaryError (Maybe Nat))".to_owned()
         }
@@ -652,7 +763,9 @@ fn public_result_type(ret: &ReturnContract) -> String {
                 ok.idris_public_type()
             )
         }
-        ReturnContract::OpaqueHandle { .. } | ReturnContract::ResultOpaqueHandle { .. } => {
+        ReturnContract::Owner(_)
+        | ReturnContract::OpaqueHandle { .. }
+        | ReturnContract::ResultOpaqueHandle { .. } => {
             unreachable!()
         }
     }
@@ -787,7 +900,9 @@ fn emit_public_return_body(out: &mut String, ret: &ReturnContract, raw_call: &st
                  \x20     else do Transport.resFree res; pure (Left InvalidExtent)"
             );
         }
-        ReturnContract::OpaqueHandle { .. } | ReturnContract::ResultOpaqueHandle { .. } => {}
+        ReturnContract::Owner(_)
+        | ReturnContract::OpaqueHandle { .. }
+        | ReturnContract::ResultOpaqueHandle { .. } => {}
     }
 }
 

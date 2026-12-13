@@ -270,35 +270,56 @@ renderModuleST mod =
   let srcName = if mod.opts.programName == "" then "idris_module" else mod.opts.programName
   in renderModuleWithNameST mod srcName
 
-||| Emit all CGU shards in a `ShardPlan` sharing layout/signature tables once.
+-- The cache needs the names of generated release functions in the
+-- same unit as the corresponding definitions.
+releaseNames : ReleaseGroup -> List String
+releaseNames g = concatMap names g.members
+  where
+    names : SumLayoutInfo -> List String
+    names si = sumReleaseName si.sumId ::
+      (if isJust g.stepGroup then [sumSccStepName si.sumId] else [])
+
+||| Each result occupies exactly its position in the chosen plan.
 public export
-emitLlvmShards : UIRModule -> LayoutTable -> LlvmEmitOptions -> ShardPlan -> Either String (List (Nat, String))
+record Emission (0 plan : List CguShard) where
+  constructor Emitted
+  units : List EmittedShard
+  0 ordered : map (.shardIdx) units = map (.shardIdx) plan
+
+emitOrdered : (shards : List CguShard) -> (CguShard -> ST s (Either String String)) ->
+              ST s (Either String (Emission shards))
+emitOrdered [] _ = pure (Right (Emitted [] Refl))
+emitOrdered (sh :: rest) render = do
+  result <- render sh
+  case result of
+    Left err => pure (Left err)
+    Right ir => do
+      following <- emitOrdered rest render
+      pure $ case following of
+        Left err => Left err
+        Right (Emitted units order) =>
+          let names = map (\(_, fg) => fg.fnName) sh.fnEntries ++ concatMap releaseNames sh.releases
+          in Right (Emitted (MkEmittedShard sh.shardIdx names ir :: units) (cong (sh.shardIdx ::) order))
+
+public export
+emitLlvmShards : UIRModule -> LayoutTable -> LlvmEmitOptions -> (plan : ShardPlan) ->
+                 Either String (Emission plan.shards)
 emitLlvmShards uir tbl opts plan = runST (\s => do
   shared <- newSharedModMeta {s} uir tbl opts
   fnsVec <- fromListSTVec {s} uir.fns
   let hasSteps = any (any (isJust . stepGroup) . releases) plan.shards
       baseSrc = if opts.programName == "" then "idris_module" else opts.programName
-  outVec <- newSTVec {s} (max 1 plan.cguCount)
-  errRef <- newSTRef (the (Maybe String) Nothing)
-  forEachST plan.shards (\shard => do
-    prevErr <- readSTRef errRef
-    whenST (isNothing prevErr) $ do
-      ctx <- newModCtxFromShared uir tbl opts shared (length shard.fnEntries)
-      emitShardST ctx fnsVec hasSteps shard
-      mErr <- readSTRef ctx.errRef
-      case mErr of
-        Just err => writeSTRef errRef (Just err)
-        Nothing  => do
-          let srcName = case shard.role of
-                          ShardSingle => baseSrc
-                          _           => baseSrc ++ ".cgu" ++ show shard.shardIdx
-          ir <- renderModuleWithNameST ctx srcName
-          _ <- pushSTVec outVec (shard.shardIdx, ir)
-          pure ())
-  mFinalErr <- readSTRef errRef
-  case mFinalErr of
-    Just err => pure (Left err)
-    Nothing  => map Right (toListSTVec outVec))
+  emitOrdered plan.shards (\shard => do
+    ctx <- newModCtxFromShared uir tbl opts shared (length shard.fnEntries)
+    emitShardST ctx fnsVec hasSteps shard
+    mErr <- readSTRef ctx.errRef
+    case mErr of
+      Just err => pure (Left err)
+      Nothing  =>
+        let srcName = case shard.role of
+                        ShardSingle => baseSrc
+                        _ => baseSrc ++ ".cgu" ++ show shard.shardIdx
+        in map Right (renderModuleWithNameST ctx srcName)))
 
 ||| Top-level single-module pure-Idris LLVM 24 IR emitter.
 public export
@@ -306,5 +327,5 @@ emitLlvmModule : UIRModule -> LayoutTable -> LlvmEmitOptions -> Either String St
 emitLlvmModule mod tbl opts =
   case emitLlvmShards mod tbl opts (partitionModule mod (releaseGroups tbl opts) (CguFixed 1) True) of
     Left err           => Left err
-    Right ((_, ir) :: _) => Right ir
-    Right []           => Left "empty CGU shard plan"
+    Right (Emitted (unit :: _) _) => Right unit.llvmIr
+    Right (Emitted [] _) => Left "empty CGU shard plan"

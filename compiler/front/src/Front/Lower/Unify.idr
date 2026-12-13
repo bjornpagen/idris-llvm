@@ -47,18 +47,23 @@ public export
 etaExpandLam : FC -> Nat -> Term vars -> Term vars
 etaExpandLam fc k = etaExpandRigs fc (replicate k top)
 
+-- The tail holds the text following this subtree. Parents prepend
+-- delimiters without copying a key already produced by a child.
+nameParts : Name -> List String -> List String
+nameParts (NS ns n)         rest = "NS(" :: show ns :: "," :: nameParts n (")" :: rest)
+nameParts (UN u)            rest = "UN(" :: show u :: ")" :: rest
+nameParts (MN i k)          rest = "MN(" :: show i :: "," :: show k :: ")" :: rest
+nameParts (PV n k)          rest = "PV(" :: nameParts n ("," :: show k :: ")" :: rest)
+nameParts (DN _ n)          rest = "DN(" :: nameParts n (")" :: rest)
+nameParts (Nested (i, o) n) rest = "NT(" :: show i :: "," :: show o :: "," :: nameParts n (")" :: rest)
+nameParts (CaseBlock n ord) rest = "CB(" :: nameParts n ("," :: show ord :: ")" :: rest)
+nameParts (WithBlock n ord) rest = "WB(" :: nameParts n ("," :: show ord :: ")" :: rest)
+nameParts (Resolved i)      rest = "RS(" :: show i :: ")" :: rest
+
 ||| Lossless canonical key preserving `CaseBlock`/`WithBlock` ordinals and nested indices.
 public export
 canonicalNameKey : Name -> String
-canonicalNameKey (NS ns n)         = "NS(" ++ show ns ++ "," ++ canonicalNameKey n ++ ")"
-canonicalNameKey (UN u)            = "UN(" ++ show u ++ ")"
-canonicalNameKey (MN i k)          = "MN(" ++ show i ++ "," ++ show k ++ ")"
-canonicalNameKey (PV n k)          = "PV(" ++ canonicalNameKey n ++ "," ++ show k ++ ")"
-canonicalNameKey (DN _ n)          = "DN(" ++ canonicalNameKey n ++ ")"
-canonicalNameKey (Nested (i, o) n) = "NT(" ++ show i ++ "," ++ show o ++ "," ++ canonicalNameKey n ++ ")"
-canonicalNameKey (CaseBlock n ord) = "CB(" ++ canonicalNameKey n ++ "," ++ show ord ++ ")"
-canonicalNameKey (WithBlock n ord) = "WB(" ++ canonicalNameKey n ++ "," ++ show ord ++ ")"
-canonicalNameKey (Resolved i)      = "RS(" ++ show i ++ ")"
+canonicalNameKey n = fastConcat (nameParts n [])
 
 mutual
   public export
@@ -141,38 +146,44 @@ public export
 liveFreeIndices : Nat -> Term vars -> List Nat
 liveFreeIndices d tm = NatSet.toList (liveFreeIndicesSet d tm)
 
+rigTag : RigCount -> String
+rigTag r = if isErased r then "0" else if isLinear r then "1" else "w"
+
 mutual
-  ||| Alpha-canonical De Bruijn term key. Delayed type indices distinguish
-  ||| constructors even when their payloads share a runtime layout.
-  public export
-  termKey : Term vars -> String
-  termKey (Local _ _ idx _)            = "L" ++ show idx
-  termKey (Ref _ _ n)                  = "R(" ++ canonicalNameKey n ++ ")"
-  termKey (Meta _ n _ args)            = "M(" ++ canonicalNameKey n ++ "," ++ termKeyList args ++ ")"
-  termKey (Bind _ _ (Pi _ r _ d) sc)   = "Pi(" ++ rigTag r ++ "," ++ termKey d ++ "," ++ termKey sc ++ ")"
-  termKey (Bind _ _ (Lam _ r _ d) sc)  = "Lam(" ++ rigTag r ++ "," ++ termKey d ++ "," ++ termKey sc ++ ")"
-  termKey (Bind _ _ (Let _ r v t) sc)  = "Let(" ++ rigTag r ++ "," ++ termKey v ++ "," ++ termKey t ++ "," ++ termKey sc ++ ")"
-  termKey (Bind _ _ (PLet _ r v t) sc) = "Let(" ++ rigTag r ++ "," ++ termKey v ++ "," ++ termKey t ++ "," ++ termKey sc ++ ")"
-  termKey (Bind _ _ (PVar _ r _ t) sc) = "PV(" ++ rigTag r ++ "," ++ termKey t ++ "," ++ termKey sc ++ ")"
-  termKey (Bind _ _ (PVTy _ r t) sc)   = "PT(" ++ rigTag r ++ "," ++ termKey t ++ "," ++ termKey sc ++ ")"
-  termKey (App _ f a)                  = "(" ++ termKey f ++ " " ++ termKey a ++ ")"
-  termKey (As _ _ _ p)                 = termKey p
-  termKey (TDelayed _ r t)             = "D(" ++ show r ++ "," ++ termKey t ++ ")"
-  termKey (TDelay _ _ ty a)            = "d(" ++ termKey ty ++ "," ++ termKey a ++ ")"
-  termKey (TForce _ _ t)               = "f(" ++ termKey t ++ ")"
+  termParts : Term vars -> List String -> List String
+  termParts (Local _ _ idx _) rest = "L" :: show idx :: rest
+  termParts (Ref _ _ n) rest = "R(" :: nameParts n (")" :: rest)
+  termParts (Meta _ n _ args) rest = "M(" :: nameParts n ("," :: argParts args (")" :: rest))
+  termParts (Bind _ _ b sc) rest = binderParts b ("," :: termParts sc (")" :: rest))
+  termParts (App _ f a) rest = "(" :: termParts f (" " :: termParts a (")" :: rest))
+  termParts (As _ _ _ p) rest = termParts p rest
+  termParts (TDelayed _ r t) rest = "D(" :: show r :: "," :: termParts t (")" :: rest)
+  termParts (TDelay _ _ ty a) rest = "d(" :: termParts ty ("," :: termParts a (")" :: rest))
+  termParts (TForce _ _ t) rest = "f(" :: termParts t (")" :: rest)
   -- Numeric constants of different widths can have identical display text.
-  termKey (PrimVal _ c)                = "C(" ++ maybe "Type" show (primType c) ++ "," ++ show c ++ ")"
-  termKey (Erased _ (Dotted t))        = termKey t
-  termKey (Erased _ _)                 = "_"
-  termKey (TType _ _)                  = "T"
+  termParts (PrimVal _ c) rest = "C(" :: maybe "Type" show (primType c) :: "," :: show c :: ")" :: rest
+  termParts (Erased _ (Dotted t)) rest = termParts t rest
+  termParts (Erased _ _) rest = "_" :: rest
+  termParts (TType _ _) rest = "T" :: rest
 
-  rigTag : RigCount -> String
-  rigTag r = if isErased r then "0" else if isLinear r then "1" else "w"
+  binderParts : Binder (Term vars) -> List String -> List String
+  binderParts (Pi _ r _ d) rest   = "Pi(" :: rigTag r :: "," :: termParts d rest
+  binderParts (Lam _ r _ d) rest  = "Lam(" :: rigTag r :: "," :: termParts d rest
+  binderParts (Let _ r v t) rest  = "Let(" :: rigTag r :: "," :: termParts v ("," :: termParts t rest)
+  binderParts (PLet _ r v t) rest = "Let(" :: rigTag r :: "," :: termParts v ("," :: termParts t rest)
+  binderParts (PVar _ r _ t) rest = "PV(" :: rigTag r :: "," :: termParts t rest
+  binderParts (PVTy _ r t) rest   = "PT(" :: rigTag r :: "," :: termParts t rest
 
-  termKeyList : List (Term vars) -> String
-  termKeyList []        = ""
-  termKeyList [x]       = termKey x
-  termKeyList (x :: xs) = termKey x ++ "," ++ termKeyList xs
+  argParts : List (Term vars) -> List String -> List String
+  argParts [] rest = rest
+  argParts [x] rest = termParts x rest
+  argParts (x :: xs) rest = termParts x ("," :: argParts xs rest)
+
+||| Alpha-canonical De Bruijn term key. Delayed type indices distinguish
+||| constructors even when their payloads share a runtime layout.
+public export
+termKey : Term vars -> String
+termKey tm = fastConcat (termParts tm [])
 
 ||| Convert a De Bruijn index under `k` Pi binders into its 0-based outer binder position.
 public export
