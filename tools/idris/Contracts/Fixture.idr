@@ -90,7 +90,7 @@ complete budget tmp (Run cases) res = do
 execute : Tools -> Budget -> String -> String -> String -> IO Outcome
 execute tools budget dir tmp main = do
   Right () <- createDir tmp | Left err => pure (Failed (show err))
-  expected <- discover dir main
+  Right expected <- discover dir main | Left msg => pure (Failed msg)
   packages <- words <$> optional (dir ++ "/packages")
   Right libraries <- libraries budget tools dir tmp | Left e => pure e
   let args = [tools.compiler, main, "-o", tmp ++ "/prog"] ++ tools.flags ++
@@ -126,19 +126,24 @@ variants tools budget dir tmp i (value :: rest) = do
       Right s <- fGetLine file | Left _ => pure False
       if null (trim s) then nonempty file else pure True
 
+limits : Tools -> Integer -> List String -> Maybe Budget
+limits tools start [step, totalTime] = do
+  seconds <- parsePositive step
+  totalSeconds <- parsePositive totalTime
+  guard (seconds > 0 && totalSeconds > 0)
+  pure (Limit tools.timer (fromMaybe (seconds * 1000000) tools.timeout)
+        (Just (start + totalSeconds * 1000000)))
+limits _ _ _ = Nothing
+
 export
 fixture : Tools -> String -> String -> Integer -> IO Outcome
 fixture tools dir tmp start = do
-  limits <- words <$> optional (dir ++ "/limits")
-  let defaultStep = fromMaybe 30000000 tools.timeout
-  budget <- case limits of
-    [] => pure (Limit tools.timer defaultStep Nothing)
-    [step, totalTime] => do
-      Just seconds <- pure (parsePositive {a=Integer} step) | _ => die "invalid step budget"
-      Just totalSeconds <- pure (parsePositive {a=Integer} totalTime) | _ => die "invalid total budget"
-      pure (Limit tools.timer (fromMaybe (seconds * 1000000) tools.timeout)
-            (Just (start + totalSeconds * 1000000)))
-    _ => die (dir ++ "/limits requires step and total seconds")
+  let path = dir ++ "/limits"
+  bounds <- if !(exists path)
+               then (limits tools start . words) <$> text path
+               else pure (Just (Limit tools.timer (fromMaybe 30000000 tools.timeout) Nothing))
+  let Just budget = bounds
+    | Nothing => pure (Failed "limits requires positive step and total seconds")
   let manifest = dir ++ "/variants"
   True <- exists manifest
     | False => do True <- exists (dir ++ "/Main.idr.in")

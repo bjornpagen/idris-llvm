@@ -31,39 +31,50 @@ usage : String
 usage = "contracts [--uop-tests BIN] [--suite DIR --compiler BIN] " ++
         "[--prefix DIR] [--no-prelude] [--checked] [--filter GLOB] [--timeout SECONDS] [-j N] [-v]"
 
-option : Options -> String -> String -> Either String Options
-option o "--uop-tests" value = Right ({ unit := Just value } o)
-option o "--suite" value = Right ({ suite := Just value } o)
-option o "--compiler" value = Right ({ compiler := Just value } o)
-option o "--prefix" value = Right ({ packageRoot := Just value } o)
-option o "--filter" value = Right ({ glob := value } o)
-option o "--timeout" value = do
+data Entry = Direct | Test
+
+option : Entry -> Options -> String -> String -> Either String Options
+option Direct o "--uop-tests" value = Right ({ unit := Just value } o)
+option Direct o "--suite" value = Right ({ suite := Just value } o)
+option Direct o "--compiler" value = Right ({ compiler := Just value } o)
+option Direct o "--prefix" value = Right ({ packageRoot := Just value } o)
+option _ o "--filter" "" = Left "expected a nonempty filter"
+option _ o "--filter" value = Right ({ glob := value } o)
+option _ o "--timeout" value = do
   Just n <- pure (parseDouble value) | _ => Left "invalid timeout"
-  Right ({ timeout := Just (cast (n * 1000000)) } o)
-option o "--jobs" value = do
+  let us = n * 1000000
+  unless (us >= 1 && us - us == 0) (Left "timeout must be finite and at least one microsecond")
+  Right ({ timeout := Just (cast us) } o)
+option _ o "--jobs" value = do
   Just (S n) <- pure (parsePositive {a=Nat} value) | _ => Left "expected positive job count"
   Right ({ jobs := Just (S n) } o)
-option o "-j" value = option o "--jobs" value
-option o flag _ = Left ("unknown option " ++ flag)
+option mode o "-j" value = option mode o "--jobs" value
+option Test _ flag _ = Left ("invalid test option " ++ flag)
+option Direct _ flag _ = Left ("unknown option " ++ flag)
 
-options : Options -> List String -> Either String Options
-options o [] = Right o
-options o ("--checked" :: xs) = options ({ flags $= ("--checked" ::) } o) xs
-options o ("--no-prelude" :: xs) = options ({ flags $= ("--no-prelude" ::) } o) xs
-options o ("-v" :: xs) = options ({ verbose := True } o) xs
-options o ("--verbose" :: xs) = options ({ verbose := True } o) xs
-options o (flag :: xs) =
+options : Entry -> Options -> List String -> Either String Options
+options mode o [] = Right o
+options mode o ("--checked" :: xs) = options mode ({ flags $= ("--checked" ::) } o) xs
+options mode o ("--no-prelude" :: xs) = options mode ({ flags $= ("--no-prelude" ::) } o) xs
+options mode o ("-v" :: xs) = options mode ({ verbose := True } o) xs
+options mode o ("--verbose" :: xs) = options mode ({ verbose := True } o) xs
+options mode o (flag :: xs) =
   let (key, rest) = break (== '=') flag in
   if not (null rest)
-    then do next <- option o key (pack (drop 1 (unpack rest)))
-            options next xs
+    then do next <- option mode o key (pack (drop 1 (unpack rest)))
+            options mode next xs
     else if isPrefixOf "-j" flag && flag /= "-j"
-      then do next <- option o "-j" (pack (drop 2 (unpack flag)))
-              options next xs
+      then do next <- option mode o "-j" (pack (drop 2 (unpack flag)))
+              options mode next xs
       else case xs of
         [] => Left ("missing value for " ++ flag)
-        value :: tail => do next <- option o flag value
-                            options next tail
+        value :: tail => do next <- option mode o flag value
+                            options mode next tail
+
+-- The build supplies the suite, tool paths and packages for ./dev test.
+export
+testOptions : List String -> Either String ()
+testOptions args = options Test defaults args $> ()
 
 record Counts where
   constructor Totals
@@ -154,14 +165,17 @@ suite start o timer dir args = do
     candidate <- firstExists (map ((entry ++ "/") ++) ["Main.idr", "Main.idr.in", "variants"])
     pure (map (const (last (split (== '/') entry))) candidate)
   let entries = catMaybes names
+  False <- pure (null entries) | True => error ("no contract fixtures in " ++ dir ++ " matching " ++ show o.glob)
   jobs <- maybe defaultJobs pure o.jobs
   self :: _ <- getArgs | [] => error "missing tool path"
   tool <- fromMaybe self <$> getEnv "IDRIS_LLVM_TOOL"
   False <- pure (isSuffixOf ".so" tool)
     | True => error "set IDRIS_LLVM_TOOL to the absolute path of the driver launcher"
   progress <- newIORef (Pending entries empty (Totals 0 0 0 0))
-  status <- if null entries then pure 0 else do
-    let workers = ["xargs", "-0", "-n", "1", "-P", show jobs, tool, "contracts",
+  -- Own the worker workspace here too, so a worker that exits before
+  -- reporting its result cannot strand its build directory.
+  status <- scratch $ \tmp => do
+    let workers = ["env", "TMPDIR=" ++ tmp, "xargs", "-0", "-n", "1", "-P", show jobs, tool, "contracts",
                    "--worker", timer] ++ args
     System.runProcessingOutput (receive o.verbose progress)
         ("printf '%s\\0' " ++ escapeCmd entries ++ " | " ++ escapeCmd workers)
@@ -198,11 +212,11 @@ export
 runContracts : List String -> IO Int
 runContracts ("--worker" :: timer :: rest) = do
   let name :: rev = reverse rest | [] => error "missing fixture"
-  let Right o = options defaults (reverse rev) | Left msg => error msg
+  let Right o = options Direct defaults (reverse rev) | Left msg => error msg
   worker timer name o
 runContracts ["--help"] = putStrLn usage $> 0
 runContracts args = do
-  let Right o = options defaults args | Left msg => error msg
+  let Right o = options Direct defaults args | Left msg => error msg
   False <- pure (isNothing o.unit && isNothing o.suite)
     | True => error "provide --uop-tests and/or --suite"
   False <- pure (isJust o.suite && isNothing o.compiler)

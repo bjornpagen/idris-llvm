@@ -66,21 +66,15 @@ sections fmt member (row :: rest) =
 covering
 inspect : String -> String -> Format -> String -> IO Bool
 inspect bin timeout fmt path = do
-  -- An object carrying bitcode can have different references in its native
-  -- code. The default llvm-nm view reports only the embedded symbols.
-  Just native <- readTool "llvm-nm" ["--print-file-name", "--no-llvm-bc"] | Nothing => pure False
-  Just bitcode <- readTool "llvm-nm" ["--print-file-name"] | Nothing => pure False
-  let names = foldl (symbol fmt) (Names Set.empty Set.empty) (lines native ++ lines bitcode)
-  if not (Set.contains "idris_rt_start" names.defined)
-    then do putStrLn (path ++ ": no idris_rt_start"); pure False
-    else do
-      Just headers <- readTool "llvm-objdump" ["--section-headers"] | Nothing => pure False
-      let external = filter (\s => cxx s && not (Set.contains s names.defined)) (Set.toList names.unresolved)
-          invalid = filter badDefinition (Set.toList names.defined)
-          rejected = external ++ invalid ++ sections fmt "" (lines headers)
-      when (null rejected) (putStrLn (path ++ ": runtime archive checked"))
-      traverse_ (\reason => putStrLn (path ++ ": forbidden symbol or section " ++ reason)) rejected
-      pure (null rejected)
+  -- Embedded bitcode and native code can expose different definitions.
+  -- Each link must resolve its references entirely within its own view.
+  Just native <- view ["--no-llvm-bc"] | Nothing => pure False
+  Just bitcode <- view [] | Nothing => pure False
+  Just headers <- readTool "llvm-objdump" ["--section-headers"] | Nothing => pure False
+  let rejected = nub (native ++ bitcode) ++ sections fmt "" (lines headers)
+  when (null rejected) (putStrLn (path ++ ": runtime archive checked"))
+  traverse_ (\reason => putStrLn (path ++ ": invalid archive: " ++ reason)) rejected
+  pure (null rejected)
   where
     covering
     readTool : String -> List String -> IO (Maybe String)
@@ -88,6 +82,20 @@ inspect bin timeout fmt path = do
       (out, 0) <- System.Escaped.run ([timeout, "60", "env", "LC_ALL=C", bin ++ tool] ++ flags ++ [path])
         | _ => do putStrLn (tool ++ " failed on " ++ path); pure Nothing
       pure (Just out)
+
+    covering
+    view : List String -> IO (Maybe (List String))
+    view flags = do
+      let nm = readTool "llvm-nm" . (("--print-file-name" :: flags) ++)
+      Just visible <- nm ["--extern-only"] | Nothing => pure Nothing
+      -- The counter prohibition includes definitions private to one member.
+      Just definitions <- nm ["--defined-only"] | Nothing => pure Nothing
+      let scan = foldl (symbol fmt) (Names Set.empty Set.empty) . lines
+          names = scan visible
+          missing = if Set.contains "idris_rt_start" names.defined then [] else ["no idris_rt_start"]
+          external = filter (\s => cxx s && not (Set.contains s names.defined)) (Set.toList names.unresolved)
+          invalid = filter badDefinition (Set.toList (scan definitions).defined)
+      pure (Just (missing ++ external ++ invalid))
 
 export
 covering

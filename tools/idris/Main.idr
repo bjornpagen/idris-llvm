@@ -52,6 +52,7 @@ dispatch ("contractions" :: args) = do
   require (Contractions.run !hostCommand args)
 dispatch ("gpu-check" :: args) = require (GpuGate.run args)
 dispatch ("test" :: args) = do
+  let Right () = testOptions args | Left msg => die msg
   runBuild "test"
   contracts (["--suite","tests","--compiler","compiler/front/build/exec/idris-llvm",
               "--prefix","build/idris2","--checked"] ++ args)

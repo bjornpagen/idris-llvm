@@ -27,21 +27,22 @@ expectation comments =
 
 export
 covering
-discover : String -> String -> IO Expectation
+discover : String -> String -> IO (Either String Expectation)
 discover dir main = do
   Right (_, header) <- readFilePage 0 (limit 16) main
-    | Left err => die (main ++ ": " ++ show err)
+    | Left err => pure (Left (main ++ ": " ++ show err))
   let comments = takeWhile (\s => null s || isPrefixOf "--" s) (map trim header)
   Nothing <- pure (expectation comments)
-    | Just (kind, msg) => pure (Refuse kind msg)
+    | Just (kind, msg) => pure (Right (Refuse kind msg))
   let cases = dir ++ "/cases"
   if !(directory cases)
    then do
-    Right names <- listDir cases | Left e => die (show e)
+    Right names <- listDir cases | Left e => pure (Left (show e))
     dirs <- for (sort names) $ \n => do
       let path = cases ++ "/" ++ n
       pure (if !(directory path) then Just (n, path) else Nothing)
-    pure (Run (catMaybes dirs))
+    let cs = catMaybes dirs
+    pure (if null cs then Left "empty cases directory" else Right (Run cs))
    else do
     let outputs = [dir ++ "/expected-stdout", dir ++ "/expected-ending"]
     explicit <- firstExists outputs
@@ -49,7 +50,7 @@ discover dir main = do
     manual <- exists (dir ++ "/run")
     spec <- exists expected
     let compileOnly = manual || (spec && not (isInfixOf "cases:" !(optional expected)))
-    pure (Run (if isNothing explicit && compileOnly then [] else [("default", dir)]))
+    pure (Right (Run (if isNothing explicit && compileOnly then [] else [("default", dir)])))
 
 export
 refusal : String -> String -> Int -> String -> Outcome
