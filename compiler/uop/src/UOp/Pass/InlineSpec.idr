@@ -55,6 +55,7 @@ data Observation = Unused | Parts (List UOpNode) | Intact
 record Slot where
   constructor Observed
   sumId : Nat
+  mode : OwnershipMode
   formal : UOpId
   forwards : List UOpNode
 
@@ -121,10 +122,10 @@ consumer st i f = do
   pure (Reads i f slots)
   where
     slot : Nat -> UOpId -> (Ty, OwnershipMode) -> Maybe Slot
-    slot k p (TSum sid, Owned) = do
-      True <- pure (movable st (TSum sid)) | False => Nothing
+    slot k p (TSum sid, mode) = do
+      True <- pure (mode /= Unique && movable st (TSum sid)) | False => Nothing
       Parts edges <- pure (foldl (observe f.fnName k p sid) Unused f.nodes) | _ => Nothing
-      pure (Observed sid p edges)
+      pure (Observed sid mode p edges)
     slot _ _ _ = Nothing
 
     inspect : Nat -> List UOpId -> List (Ty, OwnershipMode) -> List (Maybe Slot)
@@ -143,7 +144,8 @@ consumerAt st n = do
       insertST st.consumers i found
       pure found
 
--- Only a switch with a pure entry can stand for a local observation.
+-- A singleton dispatcher projects fields at its root without a tag switch.
+-- A switch with a pure entry observes only its selected arm.
 -- Do not expose a captured owner to a unique call across this boundary.
 observesParts : Planner s -> Slot -> Nat -> List UOpId -> UOpNode -> ST s Bool
 observesParts st slot cid fields site = do
@@ -153,11 +155,14 @@ observesParts st slot cid fields site = do
   Just root <- pure (fastRootRegion f) | Nothing => pure False
   Just sw <- pure (lookupNode root.term f.nodes) | Nothing => pure False
   info <- classifyFnST f
-  Just k <- pure info.switchParamIdx | Nothing => pure False
-  True <- pure (nthList k site.src == Just slot.formal) | False => pure False
+  let k = length (takeWhile (/= slot.formal) site.src)
   Just (TSum s, mode) <- pure (nthList k f.params) | _ => pure False
   True <- pure (s == slot.sumId && mode /= Unique) | False => pure False
-  let arm = switchArmFor sw (cast cid)
+  Just arm <- pure (case info.switchParamIdx of
+    Just i => if i == k then Just (switchArmFor sw (cast cid)) else Nothing
+    Nothing => case (slot.mode, f.regions, sw.instr) of
+      (Borrow, [_], InstTailCall _ _) => Just f.root
+      _ => Nothing) | Nothing => pure False
   Just plan <- canPeelArmST f arm k s cid fields (site.op == OpCall) True
     | Nothing => pure False
   pure (null plan.substitutions || all (respectsOwners plan) plan.armNodes)
@@ -167,11 +172,17 @@ observesParts st slot cid fields site = do
       ArgCall _ nm => case SM.lookup nm st.originals of
         Nothing => False
         Just (_, target) =>
-          let exposed = \t, u => case t of
-                TSum _ => any ((== u) . fst) plan.substitutions
-                _ => False
+          let exposed = \t, u => (case t of TSum _ => True; _ => slot.mode == Borrow) &&
+                                   any ((== u) . fst) plan.substitutions
           in not (passesToUniqueParam exposed target.params n.src)
       _ => True
+
+-- A borrowed field may cross the call only as plain value data, with
+-- neither an owner to retain nor a mutable handle to alias.
+fieldAllowed : Planner s -> OwnershipMode -> Ty -> Bool
+fieldAllowed st Owned t = movable st t
+fieldAllowed st Borrow t = isUnboxedScalar t && isSendTyWithMap st.env SM.empty t
+fieldAllowed _ Unique _ = False
 
 -- Only a freshly produced, unshared cell can surrender its ownership.
 -- The atom case has no fields, so aliases cannot hide a child owner.
@@ -183,7 +194,7 @@ openValue st slot n uses = do
   Just cs <- lookupST st.sums sid | Nothing => pure intact
   Just ts <- pure (nthList c cs) | Nothing => pure intact
   True <- pure (n.flags == 0 && sid == s && n.ty == TSum sid &&
-                length n.src == length ts && (uses == 1 || null ts) && all (movable st) ts)
+                length n.src == length ts && (uses == 1 || null ts) && all (fieldAllowed st slot.mode) ts)
     | False => pure intact
   ok <- allListST (observesParts st slot c n.src) slot.forwards
   pure $ if ok then Open (FieldsOf sid c ts) n.src else intact
@@ -270,6 +281,8 @@ findProducer st scope cal site prev = do
   Just 1 <- lookupST scope.uses prev | _ => pure Nothing
   let k = length (takeWhile (/= prev) site.src)
   Just (Just slot) <- pure (nthList k cal.slots) | _ => pure Nothing
+  -- Routing exits as tail calls cannot extend a producer's borrow lifetime.
+  Owned <- pure slot.mode | _ => pure Nothing
   let rest = removeAt k cal.body.params
   ifST (first.flags /= 0 || first.home /= site.home || first.ty /= TSum slot.sumId ||
         name == cal.body.fnName || not (all (\(t, m) => m == Owned && movable st t) rest))

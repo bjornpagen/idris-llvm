@@ -52,7 +52,7 @@ directCall : UOpNode -> Worker -> List Argument -> UOpNode
 directCall n w args = retargetCall n w.index w.name (actuals args)
 
 -- Keep each unchanged mode and slot attached to the corresponding formal.
--- New fields enter Owned and are eligible for later borrow inference.
+-- Opening a borrowed shell does not transfer ownership of its fields.
 record Formals where
   constructor Bindings
   rootIds : List UOpId
@@ -69,7 +69,7 @@ bindFormals r fresh slot (p :: ps) (spec@(ty, mode) :: ts) (Pass _ :: args) = do
   more <- bindFormals r fresh (S slot) ps ts args
   let param = (mkParamNode p ty r slot mode).node
   pure ({ rootIds $= (p ::), params $= (spec ::), edits $= ((p, param) ::) } more)
-bindFormals r fresh slot (p :: ps) (_ :: ts) (Open c _ :: args) = do
+bindFormals r fresh slot (p :: ps) ((_, mode) :: ts) (Open c _ :: args) = do
   let count = length c.types
   more <- bindFormals r (fresh + count) (slot + count) ps ts args
   let nodes = mint fresh slot c.types
@@ -78,13 +78,13 @@ bindFormals r fresh slot (p :: ps) (_ :: ts) (Open c _ :: args) = do
       box = if null ids
                then (mkPureNode p 0 ty r [] (InstConst (CAtom c.sumId c.ctorId))).node
                else (mkStmtNode p 0 ty r ids (InstCon c.sumId c.ctorId 0)).node
-  pure (Bindings (ids ++ more.rootIds) (map (\t => (t, Owned)) c.types ++ more.params)
+  pure (Bindings (ids ++ more.rootIds) (map (\t => (t, mode)) c.types ++ more.params)
                  (nodes ++ more.minted) ((p, box) :: more.edits) ((p, ids) :: more.expanded)
                  (if null ids then more.boxes else p :: more.boxes))
   where
     mint : Nat -> Nat -> List Ty -> List UOpNode
     mint _ _ [] = []
-    mint n i (t :: rest) = (mkParamNode n t r i Owned).node :: mint (S n) (S i) rest
+    mint n i (t :: rest) = (mkParamNode n t r i mode).node :: mint (S n) (S i) rest
 bindFormals _ _ _ _ _ _ = Nothing
 
 ||| All the slot changes happen simultaneously, including on self edges.
