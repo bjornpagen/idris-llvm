@@ -195,36 +195,6 @@ mergeLambdaRet (LamRetAgreed t0)  t =
   else LamRetConflict ("lambda body returns conflicting types " ++ show t0 ++ " vs " ++ show t)
 mergeLambdaRet (LamRetConflict e) _ = LamRetConflict e
 
-||| Merge declared explicit-parameter ownership modes across alternatives of
-||| the same closure family without clobbering declared `Borrow`/`Unique` or
-||| fabricating exclusivity (`Unique`) on non-unique alternatives:
-||| - Identical modes stay exact (`Borrow`/`Owned`/`Unique`).
-||| - `Owned` + `Borrow` widens to `Owned` (caller transfers ownership once;
-|||   Perceus drops on the borrowing arm; zero exclusivity fabricated).
-||| - Mixing `Unique` with `Owned` or `Borrow` is rejected as a contract conflict.
-public export
-mergeArgMode : OwnershipMode -> OwnershipMode -> Either String OwnershipMode
-mergeArgMode Borrow Borrow = Right Borrow
-mergeArgMode Owned  Owned  = Right Owned
-mergeArgMode Unique Unique = Right Unique
-mergeArgMode Owned  Borrow = Right Owned
-mergeArgMode Borrow Owned  = Right Owned
-mergeArgMode Unique other  = Left ("conflicting explicit parameter ownership mode: Unique vs " ++ show other)
-mergeArgMode other  Unique = Left ("conflicting explicit parameter ownership mode: " ++ show other ++ " vs Unique")
-
-public export
-0 mergeArgModeNeverFabricatesUnique :
-    (m1, m2 : OwnershipMode) -> mergeArgMode m1 m2 = Right Unique -> (m1 = Unique, m2 = Unique)
-mergeArgModeNeverFabricatesUnique Unique Unique Refl = (Refl, Refl)
-mergeArgModeNeverFabricatesUnique Borrow Borrow Refl impossible
-mergeArgModeNeverFabricatesUnique Owned  Owned  Refl impossible
-mergeArgModeNeverFabricatesUnique Owned  Borrow Refl impossible
-mergeArgModeNeverFabricatesUnique Borrow Owned  Refl impossible
-mergeArgModeNeverFabricatesUnique Unique Borrow Refl impossible
-mergeArgModeNeverFabricatesUnique Unique Owned  Refl impossible
-mergeArgModeNeverFabricatesUnique Borrow Unique Refl impossible
-mergeArgModeNeverFabricatesUnique Owned  Unique Refl impossible
-
 public export
 mergeArgParams : List (Ty, OwnershipMode) -> List (Ty, OwnershipMode) ->
                  Either String (List (Ty, OwnershipMode))

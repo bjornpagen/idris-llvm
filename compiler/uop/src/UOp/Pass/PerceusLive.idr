@@ -253,14 +253,12 @@ classifyNodeOperandsST fnParamsMap idx scheduled vis dirty stk consVec borVec nd
     InstExchange _ _    => case exchangeTransfer nd.src of
       Just (address, replacement) => addAll True address >> addRole False replacement
       Nothing => addAll True nd.src
-    InstCall _ nm     => addByModes (fromMaybe [] (smLookup nm fnParamsMap)) nd.src
-    InstTailCall _ nm => addByModes (fromMaybe [] (smLookup nm fnParamsMap)) nd.src
-    InstExtCall sid nm =>
-      if sid == rustImportId then addAll True nd.src
-      else addByModes (maybe [] (\bs => extCallParamSpecs bs (length nd.src)) (resolveBuiltinSym sid nm)) nd.src
+    InstCall _ nm      => addCall nm
+    InstTailCall _ nm  => addCall nm
+    InstExtCall sid nm => addByModes (fromMaybe (BySignature []) (externalModes sid nm (length nd.src)))
     InstJump targetR => do
       mTrn <- lookupST idx.rgnTbl targetR
-      addByJumpParams (maybe [] (.params) mTrn) nd.src
+      addByModes (ByRegion (maybe [] (.params) mTrn))
     InstLoop _       => pure ()
     _                => addAll True nd.src
   cs <- toListSTVec consVec; bs <- toListSTVec borVec
@@ -280,18 +278,12 @@ classifyNodeOperandsST fnParamsMap idx scheduled vis dirty stk consVec borVec nd
     addFirst _ [] = pure ()
     addFirst b (u :: _) = addRole b u
 
-    addByModes : List (Ty, OwnershipMode) -> List UOpId -> ST s ()
-    addByModes _ [] = pure ()
-    addByModes [] us = addAll False us
-    addByModes ((_, m) :: ps) (u :: us) = addRole (m == Borrow) u >> addByModes ps us
+    addByModes : OperandModes -> ST s ()
+    addByModes modes = foldOperandModes (lookupST idx.nodeTbl)
+                          (\_, u, m => addRole (m == Borrow) u) () modes nd.src
 
-    addByJumpParams : List UOpId -> List UOpId -> ST s ()
-    addByJumpParams _ [] = pure ()
-    addByJumpParams [] us = addAll False us
-    addByJumpParams (p :: ps) (u :: us) = do
-      mPn <- lookupST idx.nodeTbl p
-      let isBor = case mPn of Just pn => (case pn.arg of ArgParamSlot _ Borrow => True; _ => False); Nothing => False
-      addRole isBor u >> addByJumpParams ps us
+    addCall : String -> ST s ()
+    addCall nm = addByModes (BySignature (fromMaybe [] (smLookup nm fnParamsMap)))
 
 -- 3. Scope ancestors, field promotion, and O(1) worklist backward liveness
 

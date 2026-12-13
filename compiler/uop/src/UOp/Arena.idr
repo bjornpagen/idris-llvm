@@ -409,6 +409,38 @@ public export
 (.arg) : UOpNode -> ArgPayload
 (.arg) n = instructionArg n.instr
 
+-- A call declares its parameters in the signature, a jump at the target.
+-- A Rust leaf borrows its whole input spine.
+public export
+data OperandModes = BySignature (List (Ty, OwnershipMode))
+                  | ByRegion (List UOpId)
+                  | BorrowAll
+
+public export
+externalModes : Nat -> String -> Nat -> Maybe OperandModes
+externalModes sid nm arity =
+  if sid == rustImportId then Just BorrowAll
+  else map (\s => BySignature (extCallParamSpecs s arity)) (resolveBuiltinSym sid nm)
+
+-- Read each actual occurrence once, including repeated values. Surplus
+-- operands consume by default rather than disappearing in a truncating zip.
+public export
+foldOperandModes : Monad m => (UOpId -> m (Maybe UOpNode)) ->
+                   (a -> UOpId -> OwnershipMode -> m a) ->
+                   a -> OperandModes -> List UOpId -> m a
+foldOperandModes _ _ acc _ [] = pure acc
+foldOperandModes get step acc modes (u :: us) = do
+  (mode, rest) <- case modes of
+    BySignature ((_, m) :: ps) => pure (m, BySignature ps)
+    ByRegion (p :: ps) => do
+      n <- get p
+      let m = case n of Just (MkUOpNode _ _ _ _ _ (InstParam _ k)) => k; _ => Owned
+      pure (m, ByRegion ps)
+    BorrowAll => pure (Borrow, BorrowAll)
+    _ => pure (Owned, modes)
+  val <- step acc u mode
+  foldOperandModes get step val rest us
+
 public export
 Eq UOpNode where
   a == b = a.nodeId == b.nodeId
@@ -1368,9 +1400,6 @@ checkNoDupKeys u seen (k :: ks) =
   if SS.contains k seen then Left (ErrDuplicateSwitchKey u k)
   else checkNoDupKeys u (SS.insert k seen) ks
 
-lookupExtSymFast : Nat -> Maybe ExtSym
-lookupExtSymFast sid = map builtinExtSym (symFromId sid)
-
 -- A TRMC destination omits exactly its masked operands. Once the mask
 -- runs out, the untouched suffix is already the expected signature.
 initializedTys : Bits64 -> List Ty -> Maybe (List Ty)
@@ -1545,19 +1574,10 @@ mergeClosRetTy uid cid (Just r1) (Just r2) =
   else Left (ErrClosureSigMismatch uid cid
          ("return type " ++ show r2 ++ " disagrees with " ++ show r1))
 
-mergeClosArgMode : OwnershipMode -> OwnershipMode -> Either String OwnershipMode
-mergeClosArgMode Borrow Borrow = Right Borrow
-mergeClosArgMode Owned  Owned  = Right Owned
-mergeClosArgMode Unique Unique = Right Unique
-mergeClosArgMode Owned  Borrow = Right Owned
-mergeClosArgMode Borrow Owned  = Right Owned
-mergeClosArgMode Unique other  = Left ("conflicting explicit param ownership mode Unique vs " ++ show other)
-mergeClosArgMode other  Unique = Left ("conflicting explicit param ownership mode " ++ show other ++ " vs Unique")
-
 mergeClosModesList : UOpId -> Nat -> List OwnershipMode -> List OwnershipMode -> Either VerifyError (List OwnershipMode)
 mergeClosModesList _   _   []        []        = Right []
 mergeClosModesList uid cid (m1 :: a) (m2 :: b) =
-  case mergeClosArgMode m1 m2 of
+  case mergeArgMode m1 m2 of
     Left msg => Left (ErrClosureSigMismatch uid cid msg)
     Right m  => map (m ::) (mergeClosModesList uid cid a b)
 mergeClosModesList uid cid _         _         =
@@ -2340,13 +2360,11 @@ verifyPerceusWith managed ph sigs fg =
                   Nothing => st
       in bindRegionParams nodeMap ps st1
 
-    consumeByModes : SM.SortedMap UOpId UOpNode -> List (UOpId, OwnershipMode) ->
+    consumeByModes : SM.SortedMap UOpId UOpNode -> OperandModes -> List UOpId ->
                      OwnState -> Either OwnershipError OwnState
-    consumeByModes _ [] st = Right st
-    consumeByModes nodeMap ((_, Borrow) :: rest) st = consumeByModes nodeMap rest st
-    consumeByModes nodeMap ((u, _) :: rest) st = do
-      st1 <- consumeOwnMap nodeMap u st
-      consumeByModes nodeMap rest st1
+    consumeByModes nodeMap modes us st =
+      foldOperandModes (\p => Right (SM.lookup p nodeMap))
+        (\s, u, m => if m == Borrow then Right s else consumeOwnMap nodeMap u s) st modes us
 
     mutual
       stepStmt : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
@@ -2356,7 +2374,11 @@ verifyPerceusWith managed ph sigs fg =
         case SM.lookup uid nodeMap of
           Nothing => Right (st, memo)
           Just nd =>
-            case nd.op of
+            let call : OperandModes -> Either OwnershipError (OwnState, JoinMemo)
+                call modes = do
+                  st1 <- consumeByModes nodeMap modes nd.src st
+                  Right (if managed nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
+            in case nd.op of
               OpDup =>
                 case nd.src of
                   [v] => case SM.lookup v nodeMap of
@@ -2426,29 +2448,18 @@ verifyPerceusWith managed ph sigs fg =
                     st1 <- consumeOwnMap nodeMap newV st
                     Right (if managed nd.ty then addOwn uid st1 else st1, memo)
                   _ => Right (st, memo)
-              OpExtCall =>
-                case nd.arg of
-                  ArgExtSym sid nm =>
-                    case resolveBuiltinSym sid nm of
-                      Just bs => do
-                        st1 <- consumeByModes nodeMap (zip nd.src (map Builtin.snd (extCallParamSpecs bs (length nd.src)))) st
-                        Right (if managed nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
-                      Nothing =>
-                        case lookupExtSymFast sid of
-                          Just sym => do
-                            st1 <- consumeByModes nodeMap (zip nd.src (map Builtin.snd sym.params)) st
-                            Right (if managed nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
-                          Nothing => Right (st, memo)
-                  _ => Right (st, memo)
-              OpCall =>
-                case nd.arg of
-                  ArgCall _ nm =>
-                    case SM.lookup nm sigs of
-                      Just sig => do
-                        st1 <- consumeByModes nodeMap (zip nd.src (map Builtin.snd sig.params)) st
-                        Right (if managed nd.ty || isStrictlyLinearTy nd.ty then addOwn uid st1 else st1, memo)
-                      Nothing => Right (st, memo)
-                  _ => Right (st, memo)
+              OpExtCall => case nd.instr of
+                InstExtCall sid nm => case externalModes sid nm (length nd.src) of
+                  Just modes => call modes
+                  Nothing => case symFromId sid of
+                    Just bs => call (BySignature (builtinExtSym bs).params)
+                    Nothing => Right (st, memo)
+                _ => Right (st, memo)
+              OpCall => case nd.instr of
+                InstCall _ nm => case SM.lookup nm sigs of
+                  Just sig => call (BySignature sig.params)
+                  Nothing => Right (st, memo)
+                _ => Right (st, memo)
               OpCast => Right (if nd.ty == TBig then addOwn uid st else st, memo)
               _ => Right (st, memo)
 
@@ -2499,7 +2510,7 @@ verifyPerceusWith managed ph sigs fg =
                 case tn.arg of
                   ArgCall _ nm => do
                     stEnd <- case SM.lookup nm sigs of
-                      Just sig => consumeByModes nodeMap (zip tn.src (map Builtin.snd sig.params)) st
+                      Just sig => consumeByModes nodeMap (BySignature sig.params) tn.src st
                       Nothing  => consumeAllOwnMap nodeMap tn.src st
                     case liveOwnedIds stEnd of
                       [] => Right memo
@@ -2522,12 +2533,7 @@ verifyPerceusWith managed ph sigs fg =
                     case SM.lookup targetR rgnMap of
                       Just trn =>
                         if trn.kind == RgnJoin then do
-                          let paramModes = map (\p => case SM.lookup p nodeMap of
-                                                        Just pn => case pn.arg of
-                                                          ArgParamSlot _ m => m
-                                                          _ => Owned
-                                                        Nothing => Owned) trn.params
-                          stAfterArgs <- consumeByModes nodeMap (zip tn.src paramModes) st
+                          stAfterArgs <- consumeByModes nodeMap (ByRegion trn.params) tn.src st
                           let key = ownStateKey stAfterArgs
                               already = case SM.lookup targetR memo of
                                           Nothing => False

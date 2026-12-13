@@ -187,11 +187,6 @@ clearDirtyBitsST bs dirty = do
 
 -- Flat O(1) Linear.ST interprocedural borrow inference
 
-listAtB : Nat -> List a -> Maybe a
-listAtB _ [] = Nothing
-listAtB Z (x :: _) = Just x
-listAtB (S k) (_ :: xs) = listAtB k xs
-
 record FnBorrowMeta (0 s : Type) where
   constructor MkFnBorrowMeta
   fg         : FnGraph
@@ -267,60 +262,51 @@ linkTailArg env caller calleeGs startId vis dirty stk reached = do
     nR <- lenSTVec reached
     forRangeST 0 nR (\i => do mg <- readSTVec reached i; whenJustST mg (\cgs => addClearDep env cgs calleeGs))
 
-jumpOrLoopAllows : FnBorrowMeta s -> RegionId -> Nat -> ST s Bool
-jumpOrLoopAllows meta targetR slotIdx = do
-  mTrn <- lookupST meta.rgnTbl targetR
-  case mTrn >>= (\trn => listAtB slotIdx trn.params) of
-    Nothing   => pure False
-    Just tpId => do
-      mTp <- lookupST meta.nodeTbl tpId
-      pure $ case mTp of Just tp => (case tp.arg of ArgParamSlot _ Borrow => True; _ => False); Nothing => False
-
-checkParamUseAt : BorrowEnv s -> FnBorrowMeta s -> Nat -> UOpId -> UOpNode -> Nat -> ST s ()
-checkParamUseAt env meta gs pId nd slotIdx = case nd.op of
-  OpField      => pure ()
-  OpTag        => pure ()
-  OpLoad       => pure ()
-  OpArrayIndex => pure ()
-  OpArrayView  => pure ()
-  OpIsUnique   => pure ()
-  OpGuard      => pure ()
-  OpReturn     => do d <- testBitST meta.destructed pId; unlessST d (enqueueClear env gs)
-  OpMemoForce  => case nd.arg of ArgMemoForce MemoShared _ => pure (); _ => enqueueClear env gs
-  OpExtCall    => case nd.arg of
-    ArgExtSym sid nm => case resolveBuiltinSym sid nm of
-      Just bs => unlessST (extCallParamMode bs slotIdx == Borrow) (enqueueClear env gs)
-      Nothing => unlessST (sid == rustImportId) (enqueueClear env gs)
-    _ => enqueueClear env gs
-  OpCall       => checkCallTarget nd.arg
-  OpTailCall   => checkCallTarget nd.arg
-  OpJump       => case nd.arg of
-    ArgJump tR => do ok <- jumpOrLoopAllows meta tR slotIdx; unlessST ok (enqueueClear env gs)
-    _          => enqueueClear env gs
-  OpLoop       => case nd.arg of
-    ArgRegion tR => do ok <- jumpOrLoopAllows meta tR slotIdx; unlessST ok (enqueueClear env gs)
-    _            => enqueueClear env gs
-  _            => enqueueClear env gs
+-- Resolve the target once, then visit every occurrence of each actual.
+-- A direct call depends on the evolving mode of its callee slot.
+checkSrcUses : BorrowEnv s -> FnBorrowMeta s -> STTable s Nat -> UOpNode -> ST s ()
+checkSrcUses env meta pSlotTbl nd = case nd.instr of
+  InstCall _ nm => direct nm
+  InstTailCall _ nm => direct nm
+  InstExtCall sid nm => fixed (fromMaybe (BySignature []) (externalModes sid nm (length nd.src)))
+  InstJump target => jump target
+  InstLoop target => jump target
+  InstMemoForce MemoShared _ => pure ()
+  InstReturn => forEachST nd.src (\u => candidate u (\gs => do
+    d <- testBitST meta.destructed u
+    unlessST d (enqueueClear env gs)))
+  _ => unlessST (elem nd.op [OpField, OpTag, OpLoad, OpArrayIndex, OpArrayView, OpIsUnique, OpGuard])
+                (forEachST nd.src consume)
   where
-    checkCallTarget : ArgPayload -> ST s ()
-    checkCallTarget (ArgCall _ calleeNm) = case smLookup calleeNm env.fnIdByName of
-      Nothing  => enqueueClear env gs
-      Just cfi => do
-        mC <- readSTVec env.fnMetas cfi
-        case mC of
-          Just cMeta => ifST (slotIdx < cMeta.pLen) (addClearDep env (cMeta.pOff + slotIdx) gs) (enqueueClear env gs)
-          Nothing    => enqueueClear env gs
-    checkCallTarget _ = enqueueClear env gs
+    candidate : UOpId -> (Nat -> ST s ()) -> ST s ()
+    candidate u use = do
+      Just pi <- lookupST pSlotTbl u | Nothing => pure ()
+      let gs = meta.pOff + pi
+      still <- testBitST env.candBorrow gs
+      whenST still (use gs)
 
-checkSrcUses : BorrowEnv s -> FnBorrowMeta s -> STTable s Nat -> UOpNode -> Nat -> List UOpId -> ST s ()
-checkSrcUses _ _ _ _ _ [] = pure ()
-checkSrcUses env meta pSlotTbl nd slotIdx (u :: us) = do
-  mPi <- lookupST pSlotTbl u
-  whenJustST mPi (\pi => do
-    let gs = meta.pOff + pi
-    still <- testBitST env.candBorrow gs
-    whenST still (checkParamUseAt env meta gs u nd slotIdx))
-  checkSrcUses env meta pSlotTbl nd (S slotIdx) us
+    consume : UOpId -> ST s ()
+    consume u = candidate u (enqueueClear env)
+
+    fixed : OperandModes -> ST s ()
+    fixed modes = foldOperandModes (lookupST meta.nodeTbl)
+                    (\_, u, m => unlessST (m == Borrow) (consume u)) () modes nd.src
+
+    link : Nat -> Nat -> List UOpId -> ST s ()
+    link _ _ [] = pure ()
+    link _ Z us = forEachST us consume
+    link off (S n) (u :: us) = candidate u (addClearDep env off) >> link (S off) n us
+
+    direct : String -> ST s ()
+    direct nm = do
+      Just i <- pure (smLookup nm env.fnIdByName) | Nothing => forEachST nd.src consume
+      Just callee <- readSTVec env.fnMetas i | Nothing => forEachST nd.src consume
+      link callee.pOff callee.pLen nd.src
+
+    jump : RegionId -> ST s ()
+    jump r = do
+      target <- lookupST meta.rgnTbl r
+      fixed (ByRegion (maybe [] (.params) target))
 
 checkTailCallArgs : BorrowEnv s -> FnBorrowMeta s -> FnBorrowMeta s ->
                     STBitSet s -> STVec s UOpId -> STVec s UOpId -> STVec s Nat ->
@@ -435,7 +421,7 @@ runBorrowInference mod layouts =
               isCand <- testBitST env.candBorrow (meta.pOff + pi)
               whenST isCand (insertST pSlotTbl pid pi >> writeSTRef hasCand True))
           anyC <- readSTRef hasCand
-          whenST anyC $ forEachST meta.fg.nodes (\nd => checkSrcUses env meta pSlotTbl nd 0 nd.src))))
+          whenST anyC $ forEachST meta.fg.nodes (checkSrcUses env meta pSlotTbl))))
     whileFuelST (S totP) $ do
       mDep <- popSTVec env.clearWork
       case mDep of
