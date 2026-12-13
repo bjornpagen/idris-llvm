@@ -185,32 +185,10 @@ TTC Name where
 cellOf : Index [<n] -> Fin n
 cellOf (_ :< i) = i
 
--- The number `putNatural` wrote at the position `at` holds, before `end`,
--- with `at` moved past it; or a mark in `ok` that the bytes hold none, and
--- nothing moved.
-naturalIn : Buffer -> (end : Int) -> (at : IORef Int) -> (ok : IORef Bool) -> IO Int
-naturalIn buffer end at ok
-    = do i <- readIORef at
-         if i >= end then refused else do
-           t <- cast {to = Int} <$> getBits8 buffer i
-           if t < 128 then moved (i + 1) t else
-             if i + 1 >= end then refused else do
-               t' <- cast {to = Int} <$> getBits8 buffer (i + 1)
-               if t' < 128 then moved (i + 2) (t - 128 + 128 * t') else
-                 if i + 10 > end then refused else do
-                   v <- getInt buffer (i + 2)
-                   if v < 0 then refused else moved (i + 10) v
-  where
-    refused : IO Int
-    refused = do writeIORef ok False; pure 0
-
-    moved : Int -> Int -> IO Int
-    moved i' v = do writeIORef at i'; pure v
-
 -- A column of `n` numbers the buffer holds next, each as `putNatural`
 -- writes it, read into an array as the bytes are read, the position held
--- in one cell, so that a number's bytes allocate nothing: the cell at a
--- position is `cell` of `next` given the position, the cell's value before
+-- in one cell throughout. The result at each position is `cell` of
+-- `next` given that position, the cell's value before
 -- it (0 before the first) and the number. Refused once it is read when the
 -- bytes do not hold it, which only a file this compiler did not write
 -- gives.
@@ -226,12 +204,21 @@ columnOf {b} n next cell
            | False => corrupt "column"
          pure col
   where
+    commit : IORef Int -> IORef Bool -> NumberRead -> PrimIO Int
+    commit at ok (NumberAt pos k) w =
+      let MkIORes () w' = toPrim (writeIORef at pos) w in MkIORes k w'
+    commit _ ok (BadNumber _ _) w =
+      let MkIORes () w' = toPrim (writeIORef ok False) w in MkIORes 0 w'
+
     cellAt : Fin n -> Buffer -> Int -> IORef Int -> IORef Bool -> IORef Int -> IO a
-    cellAt i buffer end at ok before
-        = do k <- naturalIn buffer end at ok
-             v <- (\p => next i p k) <$> readIORef before
-             writeIORef before v
-             pure (cell v)
+    cellAt i buffer end at ok before = fromPrim $ \w =>
+      let MkIORes pos w1 = toPrim (readIORef at) w
+          MkIORes read w2 = readNatural buffer pos end w1
+          MkIORes k w3 = commit at ok read w2
+          MkIORes p w4 = toPrim (readIORef before) w3
+          v = next i p k
+          MkIORes () w5 = toPrim (writeIORef before v) w4 in
+      MkIORes (cell v) w5
 
 ||| A column of `n` numbers of no sign, as `putNatural` writes each.
 getNaturals : {auto b : BinCursor} -> (n : Nat) -> Core (Vector n Nat)

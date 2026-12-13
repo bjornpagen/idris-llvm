@@ -480,7 +480,7 @@ mutual
 
 -- Core is the elaborator's monad: a function of the world that ends with
 -- an error or a result, not an IO action wrapped in a record. Its
--- combinators below are the only code that sees the world.
+-- combinators and primitive readers pass that world linearly.
 export
 record Core t where
   constructor MkCore
@@ -520,6 +520,12 @@ wrapError : (Error -> Error) -> Core a -> Core a
 wrapError fe (MkCore prog)
     = MkCore (\w => case prog w of
                       MkIORes r w' => MkIORes (mapFst fe r) w')
+
+-- An IO reader that already returns the elaborator's result needs no
+-- second success wrapper and bind to unpack it.
+export %inline
+coreResult : PrimIO (Either Error a) -> Core a
+coreResult = MkCore
 
 -- This would be better if we restrict it to a limited set of IO operations
 export

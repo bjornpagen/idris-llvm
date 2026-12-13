@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2026 Bjorn Pagen
-||| Branchless 256-byte classification tables and UTF-8 byte helpers for the
+||| Byte classification and UTF-8 byte helpers for the
 ||| flat DFA lexers (`Parser.Lexer.DFA`, `Parser.Lexer.Package`,
 ||| `Libraries.Text.Literate`, `Parser.Support.Escaping`).
 module Parser.Lexer.Tables
@@ -77,7 +77,7 @@ data LeadClass
   | ClUtf8
 
 ------------------------------------------------------------------------------
--- Per-byte bitmask flags (single 256-byte table answers 8 predicates)
+-- Per-byte bitmask flags (one byte answers eight predicates)
 ------------------------------------------------------------------------------
 
 public export FLAG_IDENT_TRAIL : Bits8; FLAG_IDENT_TRAIL = 0x01
@@ -89,8 +89,9 @@ public export FLAG_OCT         : Bits8; FLAG_OCT         = 0x20
 public export FLAG_SPACE       : Bits8; FLAG_SPACE       = 0x40
 public export FLAG_OP          : Bits8; FLAG_OP          = 0x80
 
-classifyLead : Bits8 -> LeadClass
-classifyLead b =
+public export %inline
+leadClass : Bits8 -> LeadClass
+leadClass b =
   if b >= 0x80 then ClUtf8
   else if b >= 97 && b <= 122 then ClAlphaLo
   else if b >= 65 && b <= 90  then ClAlphaHi
@@ -120,8 +121,9 @@ classifyLead b =
     95  => ClUnder    -- '_'
     _   => if isOpByte b then ClOp else ClOther
 
-classifyFlags : Bits8 -> Bits8
-classifyFlags b =
+public export %inline
+charFlags : Bits8 -> Bits8
+charFlags b =
   let isLo    = b >= 97 && b <= 122
       isUp    = b >= 65 && b <= 90
       isAlp   = isLo || isUp
@@ -140,44 +142,13 @@ classifyFlags b =
       f6 : Bits8 = if isSp    then f5 .|. FLAG_SPACE else f5
   in if isOp then f6 .|. FLAG_OP else f6
 
-classifyHex : Bits8 -> Bits8
-classifyHex b =
+public export %inline
+hexVal : Bits8 -> Bits8
+hexVal b =
   if b >= 48 && b <= 57 then b - 48
   else if b >= 97 && b <= 102 then b - 87
   else if b >= 65 && b <= 70  then b - 55
   else 0xFF
-
-public export
-leadClassTable : Vector 256 LeadClass
-leadClassTable = tabulate [<256] (\[<i] => classifyLead (cast (finToNat i)))
-
-public export
-charFlagsTable : Vector 256 Bits8
-charFlagsTable = tabulate [<256] (\[<i] => classifyFlags (cast (finToNat i)))
-
-public export
-hexValTable : Vector 256 Bits8
-hexValTable = tabulate [<256] (\[<i] => classifyHex (cast (finToNat i)))
-
-public export %inline
-fin256 : Bits8 -> Fin 256
-fin256 b =
-  let k : Nat = cast b in
-  case choose (k < 256) of
-    Left below => natToFinLt k @{below}
-    Right _    => FZ
-
-public export %inline
-leadClass : Bits8 -> LeadClass
-leadClass b = index1 leadClassTable (fin256 b)
-
-public export %inline
-charFlags : Bits8 -> Bits8
-charFlags b = index1 charFlagsTable (fin256 b)
-
-public export %inline
-hexVal : Bits8 -> Bits8
-hexVal b = index1 hexValTable (fin256 b)
 
 public export %inline
 hasFlag : Bits8 -> Bits8 -> Bool

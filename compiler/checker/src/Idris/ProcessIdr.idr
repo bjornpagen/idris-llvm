@@ -261,11 +261,11 @@ headerFrom path origin sb
 export
 readHeader : {auto c : Ref Ctxt Defs} ->
              {auto o : Ref ROpts REPLOpts} ->
-             String -> ModuleIdent -> Core Module
+             String -> ModuleIdent -> Core (SourceBytes, Module)
 readHeader path origin
     = do Right sb <- coreLift (fileBytes path)
             | Left err => throw (FileErr path err)
-         headerFrom path origin sb
+         pure (sb, !(headerFrom path origin sb))
 
 ||| Determine if the TTC is outdated based on any of the given
 ||| source or dependency source file names.
@@ -339,10 +339,7 @@ processMod sourceFileName msg sourcebytes origin
         pure (errs ++ totErrs, decls mod))
           (\err => pure ([err], []))
 
--- Process a file. Returns any errors, rather than throwing them, because there
--- might be lots of errors collected across a whole file. The file's module
--- and its TTC come from the caller, which named the module once: the path
--- is only the source read.
+-- Publish the TTC only after processing every declaration successfully.
 export
 process : {auto c : Ref Ctxt Defs} ->
           {auto u : Ref UST UState} ->
@@ -351,14 +348,12 @@ process : {auto c : Ref Ctxt Defs} ->
           {auto o : Ref ROpts REPLOpts} ->
           (msgPrefix : Doc IdrisAnn) ->
           (buildMsg : Doc IdrisAnn) ->
-          FileName ->
+          FileName -> SourceBytes ->
           (moduleIdent : ModuleIdent) ->
           (ttcFileName : String) ->
           Core (List Error)
-process msgPrefix buildMsg sourceFileName ident ttcFileName
-    = do Right sb <- coreLift (fileBytes sourceFileName)
-               | Left err => pure [FileErr sourceFileName err]
-         catch (do (errs, _) <- logTime 1 ("Elaborating " ++ sourceFileName) $
+process msgPrefix buildMsg sourceFileName sb ident ttcFileName
+    =    catch (do (errs, _) <- logTime 1 ("Elaborating " ++ sourceFileName) $
                               processMod sourceFileName
                                          (msgPrefix <++> "Building" <++> buildMsg)
                                          sb ident

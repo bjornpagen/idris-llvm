@@ -268,30 +268,24 @@ export
 corrupt : String -> Core a
 corrupt ty = throw (TTCError (Corrupt ty))
 
--- tag and getTag assume the Int is in the range 0-255 (we don't have
--- Bits8 yet!)
+-- A tag is one unsigned byte on disk. The public decoder returns an
+-- Int for the constructor dispatches in TTC instances.
 export
 tag : {auto b : BinCursor} -> Int -> Core ()
 tag {b} val = writeFixed b 1 (\buf, loc => setBits8 buf loc (cast val))
 
--- Returns 0..255 on success or -1 on EOF to avoid allocating `Maybe Int` on
--- every byte of the hot read path.
-getTagIO : BinCursor -> IO Int
-getTagIO b = do
-  loc <- readIORef b.locRef
-  used <- readIORef b.usedRef
-  if loc < used
-     then do buf <- readIORef b.bufRef
-             val <- getBits8 buf loc
-             writeIORef b.locRef (loc + 1)
-             pure (cast val)
-     else pure (-1)
-
 export
 getTag : {auto b : BinCursor} -> Core Int
-getTag {b}
-    = do v <- coreLift (getTagIO b)
-         if v >= 0 then pure v else throw (TTCError (EndOfBuffer "Bits8"))
+getTag {b} = coreResult $ \w =>
+  let MkIORes loc w1 = toPrim (readIORef b.locRef) w
+      MkIORes end w2 = toPrim (readIORef b.usedRef) w1 in
+  case loc < end of
+    False => MkIORes (Left (TTCError (EndOfBuffer "Bits8"))) w2
+    True =>
+      let MkIORes buf w3 = toPrim (readIORef b.bufRef) w2
+          MkIORes val w4 = toPrim (getBits8 buf loc) w3
+          MkIORes () w5 = toPrim (writeIORef b.locRef (loc + 1)) w4 in
+      MkIORes (Right (cast val)) w5
 
 remainingInt : BinCursor -> IO Int
 remainingInt b = do
@@ -406,44 +400,48 @@ putNatural {b} k
                         setBits8 buf (loc + 1) 255
                         setInt buf (loc + 2) n)
 
--- Returns non-negative Int on success, -1 on tag EOF, -2 on 8-byte EOF, -3 on
--- negative corrupt payload, avoiding allocating `Either` per natural read.
-getNaturalIO : BinCursor -> IO Int
-getNaturalIO b = do
-  loc <- readIORef b.locRef
-  used <- readIORef b.usedRef
-  if loc >= used
-     then pure (-1)
-     else do buf <- readIORef b.bufRef
-             t <- cast {to = Int} <$> getBits8 buf loc
-             if t < 128
-                then do writeIORef b.locRef (loc + 1)
-                        pure t
-                else if loc + 1 >= used
-                        then do writeIORef b.locRef (loc + 1)
-                                pure (-1)
-                        else do t' <- cast {to = Int} <$> getBits8 buf (loc + 1)
-                                if t' < 128
-                                   then do writeIORef b.locRef (loc + 2)
-                                           pure (t - 128 + 128 * t')
-                                   else if used - (loc + 2) < 8
-                                           then do writeIORef b.locRef (loc + 2)
-                                                   pure (-2)
-                                           else do val <- getInt buf (loc + 2)
-                                                   writeIORef b.locRef (loc + 10)
-                                                   if val < 0 then pure (-3) else pure val
+-- The scalar reader reports the exact byte reached by a failed read.
+-- A column commits only successful reads and rejects the whole column
+-- if any cell was missing.
+public export
+data NumberRead = NumberAt Int Int | BadNumber Int TTCErrorMsg
+
+export
+readNatural : Buffer -> (pos, end : Int) -> PrimIO NumberRead
+readNatural buf pos end w =
+  case pos < end of
+    False => MkIORes (BadNumber pos (EndOfBuffer "Bits8")) w
+    True =>
+      let MkIORes lo w1 = toPrim (getBits8 buf pos) w in
+      case lo < 128 of
+        True => MkIORes (NumberAt (pos + 1) (cast lo)) w1
+        False => case end - pos >= 2 of
+          False => MkIORes (BadNumber (pos + 1) (EndOfBuffer "Bits8")) w1
+          True =>
+            let MkIORes hi w2 = toPrim (getBits8 buf (pos + 1)) w1 in
+            case hi < 128 of
+              True => MkIORes (NumberAt (pos + 2) (cast lo - 128 + 128 * cast hi)) w2
+              False => case end - pos >= 10 of
+                False => MkIORes (BadNumber (pos + 2) (EndOfBuffer "number")) w2
+                True =>
+                  let MkIORes v w3 = toPrim (getInt buf (pos + 2)) w2 in
+                  MkIORes (if v < 0 then BadNumber (pos + 10) (Corrupt "number")
+                                    else NumberAt (pos + 10) v) w3
 
 export
 getNatural : {auto b : BinCursor} -> Core Nat
-getNatural {b}
-    = do v <- coreLift (getNaturalIO b)
-         if v >= 0
-            then pure (cast v)
-            else if v == -1
-                    then throw (TTCError (EndOfBuffer "Bits8"))
-                    else if v == -2
-                            then throw (TTCError (EndOfBuffer "number"))
-                            else corrupt "number"
+getNatural {b} = coreResult $ \w =>
+  let MkIORes pos w1 = toPrim (readIORef b.locRef) w
+      MkIORes end w2 = toPrim (readIORef b.usedRef) w1
+      MkIORes buf w3 = toPrim (readIORef b.bufRef) w2
+      MkIORes read w4 = readNatural buf pos end w3 in
+  case read of
+    NumberAt next n =>
+      let MkIORes () w5 = toPrim (writeIORef b.locRef next) w4 in
+      MkIORes (Right (cast n)) w5
+    BadNumber next e =>
+      let MkIORes () w5 = toPrim (writeIORef b.locRef next) w4 in
+      MkIORes (Left (TTCError e)) w5
 
 -- A number of either sign as one of none: twice it, or twice its negation
 -- less one, so that one near zero of either sign is short.
