@@ -625,7 +625,7 @@ runTailTrmcSuite = do
   -- 1c. `FrameCycles` interaction on `map_tree` + `map_tree__trmc`:
   --     Left-child non-tail call is frame-stacked (`frameCyclesFound == 1`, 0 non-tail cycles!),
   --     while right-spine TRMC remains `OpTailCall` to `map_tree__trmc__fr` (zero frames!).
-  let (mMapFr, stMapFr) = runFrameCyclePlanningWithStats mMapTail ltMap
+  (mMapFr, stMapFr) <- runFrameCyclePlanningWithStats mMapTail ltMap
   _ <- assertOk "verify map_tree post-Frames (PhPostFrames)" (UOp.Pass.Pipeline.verifyModule PhPostFrames mMapFr)
   fgMapFrE <- findFn "map_tree__fr" mMapFr
   fgMapFrW <- findFn "map_tree__trmc__fr" mMapFr
@@ -648,7 +648,7 @@ runTailTrmcSuite = do
   let mBst = mkInsertBstMod
   let ltBst = computeLayouts mBst targetAppleM6
   let (mBstTail, stBst) = runTailPassWithStats mBst ltBst
-  let (mBstFr, stBstFr) = runFrameCyclePlanningWithStats mBstTail ltBst
+  (mBstFr, stBstFr) <- runFrameCyclePlanningWithStats mBstTail ltBst
   _ <- assertOk "verify insert_bst post-Frames" (UOp.Pass.Pipeline.verifyModule PhPostFrames mBstFr)
   fgBst <- findFn "insert_bst" mBstTail
   t3a <- assertEq "insert_bst: single-fn TRMC OpLoop (hole=0 & hole=2), 0 OpCall, 0 FrameCycles"
@@ -676,7 +676,7 @@ runTailTrmcSuite = do
   let mChain = mkMultiCtorTreeMod
   let ltChain = computeLayouts mChain targetAppleM6
   let (mChainTail, stChain) = runTailPassWithStats mChain ltChain
-  let (mChainFr, stChainFr) = runFrameCyclePlanningWithStats mChainTail ltChain
+  (mChainFr, stChainFr) <- runFrameCyclePlanningWithStats mChainTail ltChain
   _ <- assertOk "verify wrap_chain post-Tail" (UOp.Pass.Pipeline.verifyModule PhPostTRMC mChainTail)
   _ <- assertOk "verify wrap_chain post-Frames" (UOp.Pass.Pipeline.verifyModule PhPostFrames mChainFr)
   checkTreeParity "wrap_chain balanced"    mChain mChainTail "wrap_chain" (mkBalanced 3 1)
@@ -696,7 +696,7 @@ runTailTrmcSuite = do
   fgReuseW <- findFn "map_tree_reuse__trmc" mReuseTail
   let reuseMasksE = mapMaybe (\n => case n.instr of InstReuse _ _ m => Just m; _ => Nothing) fgReuseE.nodes
   let reuseMasksW = mapMaybe (\n => case n.instr of InstReuse _ _ m => Just m; _ => Nothing) fgReuseW.nodes
-  let (mReuseFr, stReuseFr) = runFrameCyclePlanningWithStats mReuseTail ltReuse
+  (mReuseFr, stReuseFr) <- runFrameCyclePlanningWithStats mReuseTail ltReuse
   _ <- assertOk "verify map_tree_reuse post-Frames" (UOp.Pass.Pipeline.verifyModule PhPostFrames mReuseFr)
   t5 <- assertEq "map_tree_reuse FBIP TRMC: OpReuse preserved, unchanged mask 6->2, Perceus+Frames PASS, 0 residual cycles"
           (1, [2], [2], 1, False)
@@ -707,7 +707,7 @@ runTailTrmcSuite = do
   let ltMix = computeLayouts mMix targetAppleM6
   let (mMixTail, stMix) = runTailPassWithStats mMix ltMix
   let (mMixIdem, stMixIdem) = runTailPassWithStats mMixTail ltMix
-  let (mMixFr, stMixFr) = runFrameCyclePlanningWithStats mMixTail ltMix
+  (mMixFr, stMixFr) <- runFrameCyclePlanningWithStats mMixTail ltMix
   _ <- assertOk "verify mixed_tree post-Tail" (UOp.Pass.Pipeline.verifyModule PhPostTRMC mMixTail)
   _ <- assertOk "verify mixed_tree post-Frames" (UOp.Pass.Pipeline.verifyModule PhPostFrames mMixFr)
   checkRandomTrees "mixed_tree prng" genMixedTree mMix mMixTail "mixed_tree" 20 0xCAFEBABE0001
