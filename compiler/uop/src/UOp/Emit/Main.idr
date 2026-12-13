@@ -76,14 +76,12 @@ request tp bytes = case tp.arch of
 export
 printModuleAscii : UIRModule -> String
 printModuleAscii m =
-  "; entry @" ++ m.entryName ++ "\n"
-  ++ concatMap showSum m.sums
-  ++ concatMap printFn m.fns
+  fastConcat ("; entry @" :: m.entryName :: "\n" :: (map showSum m.sums ++ map printFn m.fns))
   where
     showSum : (Nat, List (List Ty)) -> String
     showSum (sid, ctors) =
       "sum #" ++ show sid ++ " = "
-      ++ joinBy " | " (map (\fs => "(" ++ joinBy ", " (map show fs) ++ ")") ctors) ++ "\n"
+      ++ fastJoinBy " | " (map (\fs => "(" ++ fastJoinBy ", " (map show fs) ++ ")") ctors) ++ "\n"
 
 parentDir : String -> Maybe String
 parentDir p =
