@@ -434,20 +434,44 @@ emitLoadRef : LoadMode -> Ty -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
 emitLoadRef mode ty ref = emitStmt (InstLoad mode) ty [ref]
 
 export
-emitLoadIdx : LoadMode -> Ty -> UOpId -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitLoadIdx mode ty buf idx = emitStmt (InstLoad mode) ty [buf, idx]
+emitLoadBytes : Ty -> UOpId -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
+emitLoadBytes ty buf off = emitStmt (InstLoad LoadUnalignedBytes) ty [buf, off]
 
 export
 emitStoreRef : StoreMode -> UOpId -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
 emitStoreRef mode ref val = emitStmt (InstStore mode) TUnit [ref, val]
 
 export
-emitStoreIdx : StoreMode -> UOpId -> UOpId -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitStoreIdx mode buf idx val = emitStmt (InstStore mode) TUnit [buf, idx, val]
+emitStoreBytes : UOpId -> UOpId -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
+emitStoreBytes buf off val = emitStmt (InstStore StoreUnalignedBytes) TUnit [buf, off, val]
+
+||| Initialization loops use the same extent for allocation and iteration.
+export
+emitArrayFill : UOpId -> UOpId -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
+emitArrayFill arr idx val = emitStmt (InstStore StoreRaw) TUnit [arr, idx, val]
+
+||| A checked operation cannot carry its guarded offset into another region
+||| or supply a different backing array for a subsequent store.
+public export
+data ArrayAccess = ReadSlot Ty | WriteSlot UOpId | ExchangeSlot Ty UOpId | SwapSlots Ty UOpId
 
 export
-emitExchangeIdx : Ty -> UOpId -> UOpId -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitExchangeIdx ty buf idx val = emitStmt (InstExchange ScopeDevice CacheDefault) ty [buf, idx, val]
+emitArrayAccess : Loc -> UOpId -> UOpId -> ArrayAccess -> FnBuilder -> (UOpId, FnBuilder)
+emitArrayAccess loc arr i op b =
+  let (len, b1) = emitCoreExt (builtinExtSym SymIoArrayLen) [arr] b
+      check = \idx => emitGuardVal GuardInBounds CrashIndexOutOfBounds loc ti64 idx [len]
+      load = \ty, idx => emitStmt (InstLoad LoadBorrow) ty [arr, idx]
+      (x, b2) = check i b1
+  in case op of
+    ReadSlot ty => load ty x b2
+    WriteSlot val => emitArrayFill arr x val b2
+    ExchangeSlot ty val => emitStmt (InstExchange ScopeDevice CacheDefault) ty [arr, x, val] b2
+    SwapSlots ty j =>
+      let (y, b3) = check j b2
+          (a, b4) = load ty x b3
+          (v, b5) = load ty y b4
+          (_, b6) = emitArrayFill arr x v b5
+      in (arr, snd (emitArrayFill arr y a b6))
 
 export
 emitLambdaHandle : ClosHandle -> RegionId -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)

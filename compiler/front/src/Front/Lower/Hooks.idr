@@ -36,11 +36,6 @@ emitIsNullHandle hU b0 =
       (eq, b2) = emitAluBin AluEq TBool hU nh b1
   in boolToInt64 eq b2
 
-arrCheckedIdx : Loc -> UOpId -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-arrCheckedIdx loc au iu b0 =
-  let (lenU, b1) = emitBuiltin SymIoArrayLen [au] b0
-  in emitGuardVal GuardInBounds CrashIndexOutOfBounds loc ti64 iu [lenU] b1
-
 withElemIOVect : {0 n : Nat} -> LowerCallbacks -> FC -> Term vars -> Bool -> LocalEnv vars -> Ty ->
                  (Ty -> Vect n (Term vars, Ty)) -> (Ty -> Vect n UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) ->
                  FnBuilder -> LowerM (UOpId, FnBuilder)
@@ -48,15 +43,13 @@ withElemIOVect cb fc tyTm hasW lenv expTy mkArgs emitBody b0 =
   bindL (lowerTypeTerm fc (substStaticEnv lenv tyTm)) $ \elTy =>
     lowerWithIOVect cb fc lenv (mkArgs elTy) hasW expTy (emitBody elTy) b0
 
-lowerArrayMut : (Ty -> UOpId -> UOpId -> UOpId -> FnBuilder -> (UOpId, FnBuilder)) -> LowerCallbacks -> FC ->
+lowerArrayMut : (Ty -> UOpId -> ArrayAccess) -> LowerCallbacks -> FC ->
                 Term vars -> Term vars -> Term vars -> Term vars -> Bool ->
                 LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerArrayMut emitOp cb fc tyTm arrTm idxTm valTm hasW lenv expTy b0 = do
+lowerArrayMut op cb fc tyTm arrTm idxTm valTm hasW lenv expTy b0 = do
   st <- get LSt; let loc = crashLoc st fc
   withElemIOVect cb fc tyTm hasW lenv expTy (\elTy => [(arrTm, TIOArray elTy), (idxTm, ti64), (valTm, elTy)])
-    (\elTy, [au, iu, vu], b =>
-      let (okI, ba) = arrCheckedIdx loc au iu b
-      in Right (emitOp elTy au okI vu ba)) b0
+    (\elTy, [au, iu, vu], b => Right (emitArrayAccess loc au iu (op elTy vu) b)) b0
 
 public export
 isDirectPrimIOHook : ExternalHook -> Bool
@@ -177,7 +170,7 @@ lowerExternalHook cb fc HookNewArray _ (tyTm :: lenTm :: defTm :: rest) lenv exp
           (rb, rps, bb) = enterSubRegion RgnRangeBody [(ti64, Owned)] ba
       in case rps of
         [idxP] => do
-          let (_, bc) = emitStoreIdx StoreRaw arr idxP d bb
+          let (_, bc) = emitArrayFill arr idxP d bb
               (u, bd) = emitConst CUnit bc
           (_, be) <- finishSubE (InstReturn, [u], bd)
           Right (arr, snd (emitRangeStmt AxisLoop l rb be))
@@ -185,24 +178,15 @@ lowerExternalHook cb fc HookNewArray _ (tyTm :: lenTm :: defTm :: rest) lenv exp
 lowerExternalHook cb fc HookArrayGet _ (tyTm :: arrTm :: idxTm :: rest) lenv expTy b0 = do
   st <- get LSt; let loc = crashLoc st fc
   withElemIOVect cb fc tyTm (not (isNil rest)) lenv expTy (\elTy => [(arrTm, TIOArray elTy), (idxTm, ti64)])
-    (\elTy, [au, iu], b => let (okI, ba) = arrCheckedIdx loc au iu b
-                           in Right (emitLoadIdx LoadBorrow elTy au okI ba)) b0
+    (\elTy, [au, iu], b => Right (emitArrayAccess loc au iu (ReadSlot elTy) b)) b0
 lowerExternalHook cb fc HookArraySet _ (tyTm :: arrTm :: idxTm :: valTm :: rest) lenv expTy b0 =
-  lowerArrayMut (\_ => emitStoreIdx StoreRaw) cb fc tyTm arrTm idxTm valTm (not (isNil rest)) lenv expTy b0
+  lowerArrayMut (\_ => WriteSlot) cb fc tyTm arrTm idxTm valTm (not (isNil rest)) lenv expTy b0
 lowerExternalHook cb fc HookArrayExchange _ (tyTm :: arrTm :: idxTm :: valTm :: rest) lenv expTy b0 =
-  lowerArrayMut emitExchangeIdx cb fc tyTm arrTm idxTm valTm (not (isNil rest)) lenv expTy b0
+  lowerArrayMut ExchangeSlot cb fc tyTm arrTm idxTm valTm (not (isNil rest)) lenv expTy b0
 lowerExternalHook cb fc HookArraySwap _ (tyTm :: arrTm :: iTm :: jTm :: rest) lenv expTy b0 = do
   st <- get LSt; let loc = crashLoc st fc
   withElemIOVect cb fc tyTm (not (isNil rest)) lenv expTy (\elTy => [(arrTm, TIOArray elTy), (iTm, ti64), (jTm, ti64)])
-    (\elTy, [au, iu, ju], b =>
-      let (lenU, ba) = emitBuiltin SymIoArrayLen [au] b
-          (okI, bb)  = emitGuardVal GuardInBounds CrashIndexOutOfBounds loc ti64 iu [lenU] ba
-          (okJ, bc)  = emitGuardVal GuardInBounds CrashIndexOutOfBounds loc ti64 ju [lenU] bb
-          (vi, bd)   = emitLoadIdx LoadBorrow elTy au okI bc
-          (vj, be)   = emitLoadIdx LoadBorrow elTy au okJ bd
-          (_, bf)    = emitStoreIdx StoreRaw au okI vj be
-          (_, bg)    = emitStoreIdx StoreRaw au okJ vi bf
-      in Right (au, bg)) b0
+    (\elTy, [au, iu, ju], b => Right (emitArrayAccess loc au iu (SwapSlots elTy ju) b)) b0
 lowerExternalHook cb fc HookNewIORef _ (tyTm :: valTm :: rest) lenv expTy b0 =
   withElemIOVect cb fc tyTm (not (isNil rest)) lenv expTy (\elTy => [(valTm, elTy)])
     (\elTy, [vu], b =>

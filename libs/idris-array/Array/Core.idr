@@ -1108,9 +1108,9 @@ namespace Frozen
   export
   peek : (1 _ : Frozen r [<n] a) -> (at : Nat) -> Peeked r n a at
   peek (FEmpty e empty) _ = End (FEmpty e empty)
-  peek (FStored [<m] slots) at = case choose (at < m) of
-    Left more => Holds (FStored [<m] slots) (readSlot slots (cast at)) (ltOpReflectsLT at m more)
-    Right _ => End (FStored [<m] slots)
+  peek (FStored e@(_ :< m) slots) at = case choose (at < m) of
+    Left more => Holds (FStored e slots) (readSlot slots (cast at)) (ltOpReflectsLT at m more)
+    Right _ => End (FStored e slots)
 
 ||| Replace every slot in place with `f` of its element, in row-major order.
 mapSlotsL : (a -> a) -> ArrayData a -> (slot : Int) -> (left : Nat) -> PrimIO (ArrayData a)

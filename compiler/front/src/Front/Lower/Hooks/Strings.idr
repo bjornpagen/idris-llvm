@@ -191,7 +191,7 @@ ensureTab1DFn arrSid extSid idxSid closH =
         let (jb, ba1) = emitCast CastNumWiden TBig iP ba; (ln, ba2) = emitCon idxSid 0 [] ba1
             (ix, ba3) = emitCon idxSid 1 [ln, jb] ba2
         (el, ba4) <- either (Left . regionErrToFront) Right (emitApplyHandle closH fP [ix] ba3)
-        let (_, ba5) = emitStoreIdx StoreRaw arrP iP el ba4; (one, ba6) = emitConst (CBits W64 Signed 1) ba5
+        let (_, ba5) = emitArrayFill arrP iP el ba4; (one, ba6) = emitConst (CBits W64 Signed 1) ba5
             (i1, ba7) = emitAluBin AluAdd ti64 iP one ba6
         Right (InstTailCall fnIdx mangled, [eP, arrP, fP, i1, nP], ba7))
       (doneA, b3) <- switchArm b2 (\bb => do
@@ -207,9 +207,8 @@ ensureIdx1DFn loc arrSid elTy = ensureSynthFn ("__idr_Array_idx1d[" ++ show arrS
     let (tg, b1) = emitTag arrP b0
     (stoA, b2) <- switchArm b1 (\ba =>
       let (sl, ba1) = emitField arrSid 1 1 (TIOArray elTy) arrP ba; (off, ba2) = emitCast CastNumNarrow ti64 jP ba1
-          (len, ba3) = emitBuiltin SymIoArrayLen [sl] ba2; (okI, ba4) = emitGuardVal GuardInBounds CrashIndexOutOfBounds loc ti64 off [len] ba3
-          (v, ba5) = emitLoadIdx LoadBorrow elTy sl okI ba4
-      in Right (InstReturn, [v], ba5))
+          (v, ba3) = emitArrayAccess loc sl off (ReadSlot elTy) ba2
+      in Right (InstReturn, [v], ba3))
     (empA, b3) <- switchArm b2 (\bb => Right (InstCrash CrashPremiseFalse loc, [], bb))
     finishRootE (InstSwitch [(1, stoA)] empA, [tg], b3)
 

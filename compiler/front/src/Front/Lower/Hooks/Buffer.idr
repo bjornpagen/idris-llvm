@@ -56,14 +56,14 @@ lowerBufHook cb fc hook args lenv expTy b0 =
         lowerWithIOVect cb fc lenv [(bTm, bt), (oTm, ti64)] (not (isNil rest)) expTy
           (\[bu, off], b =>
             let (raw, okO, ba) = bufCheckFixed bufSid loc bu off (cast (bufScalarBytes k)) b
-                (val, bb)      = emitLoadIdx LoadUnalignedBytes rawTy raw okO ba
+                (val, bb)      = emitLoadBytes rawTy raw okO ba
             in Right $ case k of BSByte => emitIntConvert W8 Unsigned W64 Signed val bb; _ => (val, bb)) b0
       (BufSet k, bTm :: oTm :: vTm :: rest) =>
         lowerWithIOVect cb fc lenv [(bTm, bt), (oTm, ti64), (vTm, bufScalarTy k)] (not (isNil rest)) expTy
           (\[bu, off, vu], b =>
             let (raw, okO, ba) = bufCheckFixed bufSid loc bu off (cast (bufScalarBytes k)) b
                 (stV, bb) = case k of BSByte => emitIntConvert W64 Signed W8 Unsigned vu ba; _ => (vu, ba)
-            in Right (emitStoreIdx StoreUnalignedBytes raw okO stV bb)) b0
+            in Right (emitStoreBytes raw okO stV bb)) b0
       (BufCopy, sTm :: soTm :: lenTm :: dTm :: doTm :: rest) =>
         lowerWithIOVect cb fc lenv [(sTm, bt), (soTm, ti64), (lenTm, ti64), (dTm, bt), (doTm, ti64)] (not (isNil rest)) expTy
           (\[su, so, ln, du, dOff], b =>
