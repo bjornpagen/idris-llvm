@@ -91,16 +91,17 @@ widenedProduct = do
   [x,y] <- pure mul.src
     | _ => Left "expected two product operands"
   let half = TLArray 1 TF16
-      widen = \arg => appendFreshNode 0 TF32 mul.home [arg] (InstCast CastNumWiden)
-      (a, g) = widen x fg
-      (b, h) = widen y g
+      a = nextNodeIdT fg
+      b = S a
+      widen = \nid, arg => (mkPureNode nid 0 TF32 mul.home [arg] (InstCast CastNumWiden)).node
       adjust : UOpNode -> UOpNode
       adjust n = case n.instr of
         InstParam i _ => if n.home == fg.root && i < 2 then { ty := half } n else n
         InstLoad _ => { ty := TF16 } n
         InstAlu AluFMul => { src := [a,b] } n
         _ => n
-  Right ({ params := [(half,Borrow), (half,Borrow), (TLArray 1 TF32,Borrow)], nodes $= map adjust } h)
+  Right ({ params := [(half,Borrow), (half,Borrow), (TLArray 1 TF32,Borrow)],
+           nodes := map adjust fg.nodes ++ [widen a x, widen b y] } fg)
 
 -- Compare the selected cost with a legal exact schedule. Tile dimensions
 -- and the use of matrix instructions are free choices within the contract.
