@@ -274,7 +274,7 @@ peelAccumLoopInPlaceST frFg =
                 whenST ok1 $ do
                   sIn <- testBitST inLoopNdBS u
                   unlessST sIn (writeSTRef closedRef False))
-              forEachST (argRegions nd.arg) (\t => do
+              forEachST (nodeRefRegions nd) (\t => do
                 ok2 <- readSTRef closedRef
                 whenST ok2 $ do
                   tIn <- testBitST inLoopRgnBS t

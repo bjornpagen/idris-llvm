@@ -112,22 +112,6 @@ computeFnWritesMemMap = foldl (\m, fg => insert fg.fnName (any nodeOrdersMemory 
 
 -- Effect-gated reachability DCE & O(N + R) dense ID compaction in `Linear.ST`
 
-nodeRefRegions : UOpNode -> List RegionId
-nodeRefRegions nd =
-  case nd.instr of
-    InstJoin r          => [r]
-    InstLoop r          => [r]
-    InstJump r          => [r]
-    InstSwitch arms d   => d :: map Builtin.snd arms
-    InstWait r c        => [r, c]
-    InstLambda _ r      => [r]
-    InstMemoDelay _ r   => [r]
-    InstArrayBuild _ r  => [r]
-    InstRange _ r       => [r]
-    InstReduce _ r      => [r]
-    InstArrayUpdate r   => [r]
-    _                   => []
-
 ||| Permission-to-erase axis: true iff `nd` MUST be kept live by DCE even when
 ||| its SSA result has zero uses. Strictly distinct from cache flush
 ||| (`nodeInvalidatesHeapReads`) and ordering (`nodeOrdersMemory`):

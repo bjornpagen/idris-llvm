@@ -296,12 +296,6 @@ public export makeCloneBitsST : Nat -> List UOpId -> List UOpNode -> ST s (STBit
 makeCloneBitsST nCap ids nds = do
   bs <- newSTBitSet nCap; forEachST ids (setBitST bs); forEachST nds (\n => setBitST bs n.nodeId); pure bs
 
-public export childRegionsOfNode : UOpNode -> List RegionId
-childRegionsOfNode nd = case nd.arg of
-  ArgRegion r => [r]; ArgSwitch arms d => d :: map Builtin.snd arms; ArgWait r c => [r, c]
-  ArgLambda _ r => [r]; ArgMemoDelay _ r => [r]; ArgArrayBuild _ r => [r]
-  ArgRange _ r => [r]; ArgReduce _ r => [r]; ArgArrayUpdate r => [r]; _ => []
-
 public export collectSubtreeRgnsST : List RegionNode -> Nat -> List RegionId -> ST s (STBitSet s)
 collectSubtreeRgnsST rs cap0 roots = do
   let cap = foldl (\m, r => max m (S r.rgnId)) cap0 rs

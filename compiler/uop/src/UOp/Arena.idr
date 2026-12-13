@@ -6,6 +6,7 @@
 module UOp.Arena
 
 import Array
+import Control.Applicative.Const
 import Control.Monad.Identity
 import Data.Bits
 import Data.List
@@ -262,21 +263,28 @@ Eq Instruction where
   InstReduce a r == InstReduce b s = r == s && a.operation == b.operation && a.stateTy == b.stateTy
   a == b = instructionOp a == instructionOp b && instructionArg a == instructionArg b
 
+-- A jump refers to an existing declaration. A subtree move owns the
+-- declaration edges only, while reachability and renaming follow both.
+public export
+traverseRegionEdges : Applicative f => (child, target : RegionId -> f RegionId) ->
+                      Instruction -> f Instruction
+traverseRegionEdges f _ (InstJoin r) = InstJoin <$> f r
+traverseRegionEdges f _ (InstLoop r) = InstLoop <$> f r
+traverseRegionEdges _ target (InstJump r) = InstJump <$> target r
+traverseRegionEdges f _ (InstSwitch arms d) =
+  InstSwitch <$> traverse (\(k, r) => MkPair k <$> f r) arms <*> f d
+traverseRegionEdges f _ (InstWait r c) = InstWait <$> f r <*> f c
+traverseRegionEdges f _ (InstLambda cid r) = InstLambda cid <$> f r
+traverseRegionEdges f _ (InstMemoDelay caf r) = InstMemoDelay caf <$> f r
+traverseRegionEdges f _ (InstArrayBuild rank r) = InstArrayBuild rank <$> f r
+traverseRegionEdges f _ (InstArrayUpdate r) = InstArrayUpdate <$> f r
+traverseRegionEdges f _ (InstRange ax r) = InstRange ax <$> f r
+traverseRegionEdges f _ (InstReduce ac r) = InstReduce ac <$> f r
+traverseRegionEdges _ _ i = pure i
+
 public export
 traverseInstrRegions : Applicative f => (RegionId -> f RegionId) -> Instruction -> f Instruction
-traverseInstrRegions f (InstJoin r) = InstJoin <$> f r
-traverseInstrRegions f (InstLoop r) = InstLoop <$> f r
-traverseInstrRegions f (InstJump r) = InstJump <$> f r
-traverseInstrRegions f (InstSwitch arms d) =
-  InstSwitch <$> traverse (\(k, r) => MkPair k <$> f r) arms <*> f d
-traverseInstrRegions f (InstWait r c) = InstWait <$> f r <*> f c
-traverseInstrRegions f (InstLambda cid r) = InstLambda cid <$> f r
-traverseInstrRegions f (InstMemoDelay caf r) = InstMemoDelay caf <$> f r
-traverseInstrRegions f (InstArrayBuild rank r) = InstArrayBuild rank <$> f r
-traverseInstrRegions f (InstArrayUpdate r) = InstArrayUpdate <$> f r
-traverseInstrRegions f (InstRange ax r) = InstRange ax <$> f r
-traverseInstrRegions f (InstReduce ac r) = InstReduce ac <$> f r
-traverseInstrRegions _ i = pure i
+traverseInstrRegions f = traverseRegionEdges f f
 
 public export
 mapInstrRegions : (RegionId -> RegionId) -> Instruction -> Instruction
@@ -291,6 +299,14 @@ record UOpNode where
   home   : RegionId
   src    : List UOpId
   instr  : Instruction
+
+export
+nodeRefRegions : UOpNode -> List RegionId
+nodeRefRegions n = runConst (traverseInstrRegions (\r => MkConst [r]) n.instr)
+
+export
+childRegionsOfNode : UOpNode -> List RegionId
+childRegionsOfNode n = runConst (traverseRegionEdges (\r => MkConst [r]) pure n.instr)
 
 ||| A reduction has exactly one extent, seed and element producer.
 ||| The accumulator result comes from the checked operation.

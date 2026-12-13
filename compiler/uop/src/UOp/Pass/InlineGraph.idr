@@ -212,10 +212,10 @@ collectReachableRegionsST limit rCap nm rm rootR = do
         whenJustST mrn (\rn => do
           _ <- pushSTVec out r
           mTerm <- lookupST nm rn.term
-          whenJustST mTerm (\tn => forEachST (reverse (argChildRegions tn.arg)) pushR)
+          whenJustST mTerm (\tn => forEachST (reverse (childRegionsOfNode tn)) pushR)
           forEachST (reverse rn.stmts) (\sid => do
             mnd <- lookupST nm sid
-            whenJustST mnd (\nd => forEachST (reverse (argChildRegions nd.arg)) pushR)))
+            whenJustST mnd (\nd => forEachST (reverse (childRegionsOfNode nd)) pushR)))
         pure True)
   toListSTVec out
 

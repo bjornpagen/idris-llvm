@@ -133,24 +133,6 @@ isCheapRematOp nd =
         _         => False
     _ => False
 
--- Region / arg-payload helpers
-
-public export
-argRegions : ArgPayload -> List RegionId
-argRegions (ArgRegion r)       = [r]
-argRegions (ArgJump r)         = [r]
-argRegions (ArgSwitch arms d)  = d :: map Builtin.snd arms
-argRegions (ArgWait r c)       = [r, c]
-argRegions (ArgLambda _ r)     = [r]
-argRegions (ArgMemoDelay _ r)  = [r]
-argRegions (ArgArrayBuild _ r) = [r]
-argRegions (ArgRange _ r)      = [r]
-argRegions (ArgReduce _ r)     = [r]
-argRegions (ArgArrayUpdate r)  = [r]
-argRegions _                   = []
-
--- Capture alignment descending sort & layout packing (layout computed once per capture)
-
 record CapMeta where
   constructor MkCapMeta
   capUid : UOpId
@@ -248,7 +230,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
       let visit : UOpId -> ST s ()
           visit uid = do
             mNd <- lookupNodeST callerArena uid
-            whenJustST mNd (\nd => forEachST (argRegions nd.arg) enqRgn)
+            whenJustST mNd (\nd => forEachST (nodeRefRegions nd) enqRgn)
       forEachST (rn.term :: afterStmts) visit
       drainVisitOnce tailRgnWL (\tgt => do
         mTrn <- lookupRegionST callerArena tgt
@@ -474,9 +456,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
       let removeOwned : UOpId -> ST s ()
           removeOwned u = do
             mNd <- lookupNodeST callerArena u
-            whenJustST mNd (\nd => case nd.instr of
-              InstJump _ => pure ()
-              _ => pushAllWorklist removed (argRegions nd.arg))
+            whenJustST mNd (\nd => pushAllWorklist removed (childRegionsOfNode nd))
       forEachST (rn.term :: afterStmts) removeOwned
       kept0 <- filterListST (\sid => do
         mSn <- lookupNodeST callerArena sid

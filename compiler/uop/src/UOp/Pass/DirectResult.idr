@@ -96,7 +96,7 @@ simpleEnd n = case n.instr of
 continuation : Nat -> UOpId -> Exit -> List UOpNode -> List UOpId -> UOpId -> Maybe Continuation
 continuation sid call e ns ss t = do
   end <- lookupNode t ns
-  guard (simpleEnd end && all (null . argChildRegions . (.arg)) ns)
+  guard (simpleEnd end && all (null . childRegionsOfNode) ns)
   let (fields, code) = partition (\n => elem call n.src) ns
   bs <- traverse bindField fields
   let slots = mapMaybe (\n => case n.instr of
@@ -141,7 +141,7 @@ plan g call p = do
   let keep = root.params ++ pre
       kept = filter (\n => n.home == g.root && (elem n.nodeId keep || n.op == OpConst)) g.nodes
       ids = map (.nodeId) kept
-  guard (all (\n => null (argChildRegions n.arg) && all (\u => elem u ids) n.src) kept
+  guard (all (\n => null (childRegionsOfNode n) && all (\u => elem u ids) n.src) kept
          && all (\u => elem u ids) call.src)
   let later = filter (\n => n.home == g.root && n.nodeId /= call.nodeId && not (elem n.nodeId ids)) g.nodes
   ks <- case (p.exits, g.regions, post) of

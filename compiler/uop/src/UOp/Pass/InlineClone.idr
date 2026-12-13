@@ -324,7 +324,7 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
           childKids <- newSTBitSet (S joinR)
           forEachST curRNodes (\nd => do
             inM <- testBitST moved nd.nodeId
-            whenST inM (forEachST (argChildRegions nd.arg) (setBitST childKids)))
+            whenST inM (forEachST (childRegionsOfNode nd) (setBitST childKids)))
           let joinNdId = S jParam
               joinNd   = (mkStmtNode joinNdId 0 TUnit curR [] (InstJoin joinR)).node
           nds5 <- mapListST (\nd => do

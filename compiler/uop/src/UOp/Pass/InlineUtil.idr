@@ -277,19 +277,6 @@ isManagedValueTy _             = False
 -- Region payload & simple graph edit helpers
 
 public export
-argChildRegions : ArgPayload -> List RegionId
-argChildRegions (ArgRegion r)       = [r]
-argChildRegions (ArgSwitch arms d)  = map Builtin.snd arms ++ [d]
-argChildRegions (ArgWait r c)       = [r, c]
-argChildRegions (ArgLambda _ r)     = [r]
-argChildRegions (ArgMemoDelay _ r)  = [r]
-argChildRegions (ArgArrayBuild _ r) = [r]
-argChildRegions (ArgRange _ r)      = [r]
-argChildRegions (ArgReduce _ r)     = [r]
-argChildRegions (ArgArrayUpdate r)  = [r]
-argChildRegions _                   = []
-
-public export
 lookupSwitchArm : List (Integer, RegionId) -> RegionId -> Integer -> RegionId
 lookupSwitchArm [] defR _ = defR
 lookupSwitchArm ((k, r) :: rest) defR key =
