@@ -274,12 +274,10 @@ applyCrossSubtreeST layouts rn resetId xId kt pre midIds absGrps absIds midPures
     delNodesST st (resetId :: termNd.nodeId :: absIds ++ midIds ++ map (.nodeId) midPures ++ map (.nodeId) descNodes)
     delRgnsST st (map (.rgnId) descRgns); pure (MkExpandReuseStats 1 0 1 coldCons savedHot skips coldCons)) mTerm
 
-public export expandResetReuseFnWithStats : LayoutTable -> FnGraph -> (FnGraph, ExpandReuseStats)
-expandResetReuseFnWithStats layouts fg =
-  let resets = foldl (\n, nd => if nd.op == OpReset && not (hasFlagBit nd.flags nfShallowReset) then S n else n) 0 fg.nodes in
-  if resets == 0 || isNil fg.regions then (fg, zeroExpandReuseStats)
-  else runST (\s => do
-    st <- initEditST {s} fg; accRef <- newSTRef {s} zeroExpandReuseStats
+expandST : LayoutTable -> Nat -> EditST s -> ST s (Maybe ExpandReuseStats)
+expandST layouts resets st =
+  ifST (resets == 0) (pure Nothing) (do
+    accRef <- newSTRef zeroExpandReuseStats
     cursor <- newSTRef Z
     whileFuelST (S resets) (do
       nCap <- nodeBoundST st; rCap <- regionBoundST st
@@ -294,31 +292,44 @@ expandResetReuseFnWithStats layouts fg =
           writeSTRef cursor rn.rgnId
           es <- applyCrossSubtreeST layouts rn rId xId kt pre mid aG aI mP dR dN st; modifySTRef accRef (\a => addExpandReuseStats a es); pure True)
     stats <- readSTRef accRef
-    ifST (stats.resetsExpanded == 0) (pure (fg, stats)) (do fg' <- materializeFnST fg st; pure (fg', stats)))
+    pure (if stats.resetsExpanded == 0 then Nothing else Just stats))
+
+public export expandResetReuseFnWithStats : LayoutTable -> FnGraph -> (FnGraph, ExpandReuseStats)
+expandResetReuseFnWithStats layouts fg =
+  let resets = foldl (\n, nd => if nd.op == OpReset && not (hasFlagBit nd.flags nfShallowReset) then S n else n) 0 fg.nodes in
+  if resets == 0 || isNil fg.regions then (fg, zeroExpandReuseStats)
+  else runST (\s => do
+    st <- initEditST {s} fg
+    Just stats <- expandST layouts resets st | Nothing => pure (fg, zeroExpandReuseStats)
+    g <- materializeFnST fg st
+    pure (g, stats))
 
 public export expandResetReuseWithStats : LayoutTable -> UIRModule -> (UIRModule, ExpandReuseStats)
 expandResetReuseWithStats layouts mod =
   let (fns', st) = foldl (\(fs, acc), fg => let (fg', es) = expandResetReuseFnWithStats layouts fg in (fg' :: fs, addExpandReuseStats acc es)) ([], zeroExpandReuseStats) mod.fns
   in ({ fns := reverse fns' } mod, st)
 public export expandResetReuse : LayoutTable -> UIRModule -> UIRModule; expandResetReuse layouts mod = Builtin.fst (expandResetReuseWithStats layouts mod)
--- A task borrows the frozen layout and owns both edits for one graph.
--- Only its materialized result leaves the private ST region.
-specializeGraph : LayoutTable -> FnGraph -> (FnGraph, ExpandReuseStats, DropSpecStats)
-specializeGraph layouts fg =
-  let (expanded, e) = expandResetReuseFnWithStats layouts fg
-      (result, d) = specializeDropsFnWithStats layouts expanded
-  in (result, e, d)
+
+-- Only the census traverses shared graphs. The owner commits the two
+-- edits in order. Equality to the ordered map ties every count to its
+-- graph and prevents either half of a truncated batch being consumed.
+commit : LayoutTable -> (graphs : List FnGraph) -> (batch : List Census) ->
+         (0 exact : mapOrdered (\f => census 0 0 f.nodes) graphs = batch) ->
+         List FnGraph -> ExpandReuseStats -> DropSpecStats ->
+         (List FnGraph, ExpandReuseStats, DropSpecStats)
+commit _ [] [] _ out es ds = (reverse out, es, ds)
+commit _ [] (_ :: _) Refl _ _ _ impossible
+commit _ (_ :: _) [] Refl _ _ _ impossible
+commit layouts (f :: fs) (c :: cs) exact out es ds =
+  let (g, edits, d) = withDrops layouts f c (fst (consInjective exact)) (expandST layouts)
+      next = maybe es (addExpandReuseStats es) edits
+  in commit layouts fs cs (snd (consInjective exact)) (g :: out) next (addDropSpecStats ds d)
 
 public export runDropSpecAndExpandReuseWithStats : LayoutTable -> UIRModule -> (UIRModule, DropSpecFullStats)
 runDropSpecAndExpandReuseWithStats layouts m =
-  let (graphs, e, d) = foldOrdered (specializeGraph layouts) collect
-                          ([], zeroExpandReuseStats, zeroDropSpecStats) m.fns
-  in ({ fns := reverse graphs } m, MkDropSpecFullStats e d)
-  where
-    collect : (List FnGraph, ExpandReuseStats, DropSpecStats) ->
-              (FnGraph, ExpandReuseStats, DropSpecStats) ->
-              (List FnGraph, ExpandReuseStats, DropSpecStats)
-    collect (fs, e, d) (g, es, ds) = (g :: fs, addExpandReuseStats e es, addDropSpecStats d ds)
+  let (graphs, e, d) = commit layouts m.fns (mapOrdered (\f => census 0 0 f.nodes) m.fns) Refl
+                          [] zeroExpandReuseStats zeroDropSpecStats
+  in ({ fns := graphs } m, MkDropSpecFullStats e d)
 public export runDropSpecAndExpandReuse : LayoutTable -> UIRModule -> UIRModule; runDropSpecAndExpandReuse layouts mod = Builtin.fst (runDropSpecAndExpandReuseWithStats layouts mod)
 
 -- 3. Hot-Path Quantitative Analyzer & Specialized Perceus Ownership Verifier

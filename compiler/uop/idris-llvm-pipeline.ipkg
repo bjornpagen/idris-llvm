@@ -27,7 +27,7 @@ modules
   , UOp.Pass.SoAUnbox, UOp.Pass.ArraysFuse, UOp.Pass.Rangeify
   , UOp.Pass.StaticPromote, UOp.Pass.Borrow, UOp.Pass.PerceusLive
   , UOp.Pass.Perceus, UOp.Pass.DropSpec, UOp.Pass.ExpandReuse
-  , UOp.Pass.Ordered
+  , UOp.Pass.Loan, UOp.Pass.Ordered
   , UOp.Pass.TailLoop, UOp.Pass.TailTrmc, UOp.Pass.Tail
   , UOp.Pass.FoldState, UOp.Pass.FoldWorker, UOp.Pass.FoldPlan
   , UOp.Pass.DirectResult, UOp.Pass.Counted, UOp.Pass.FrameTransform, UOp.Pass.FrameCycles, UOp.Pass.Pipeline

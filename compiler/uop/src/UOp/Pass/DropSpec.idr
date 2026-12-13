@@ -592,12 +592,24 @@ applyDropSpecPlanST layouts rn plan st = do
   delNodesST st (plan.dropNodeId :: plan.absorbedIds)
   pure (MkDropSpecStats 1 savedCnt deadCnt 1 1)
 
-public export specializeDropsFnWithStats : LayoutTable -> FnGraph -> (FnGraph, DropSpecStats)
-specializeDropsFnWithStats layouts fg =
-  let drops = foldl (\n, nd => case nd.instr of InstDrop DropFull => S n; _ => n) 0 fg.nodes in
-  if drops == 0 || isNil fg.regions then (fg, zeroDropSpecStats)
-  else runST (\s => do
-    st <- initEditST {s} fg; accRef <- newSTRef {s} zeroDropSpecStats
+-- Natural counts make the result independent of the source file format
+-- and of any increase in graph size during specialization.
+public export
+data Census = Counts Nat Nat
+
+public export
+census : Nat -> Nat -> List UOpNode -> Census
+census a b [] = Counts a b
+census a b (n :: ns) = case n.instr of
+  InstReset => if hasFlagBit n.flags nfShallowReset
+                 then census a b ns else census (S a) b ns
+  InstDrop DropFull => census a (S b) ns
+  _ => census a b ns
+
+specializeST : LayoutTable -> EditST s -> Nat -> ST s DropSpecStats
+specializeST layouts st drops =
+  ifST (drops == 0) (pure zeroDropSpecStats) (do
+    accRef <- newSTRef zeroDropSpecStats
     cursor <- newSTRef Z
     whileFuelST (S drops) (do
       rCap <- readSTRef st.nextRgn
@@ -610,8 +622,37 @@ specializeDropsFnWithStats layouts fg =
           writeSTRef cursor rn.rgnId
           modifySTRef accRef (\a => addDropSpecStats a ds)
           pure True)
-    stats <- readSTRef accRef
-    ifST (stats.dropsSpecialized == 0) (pure (fg, stats)) (do fg' <- materializeFnST fg st; pure (fg', stats)))
+    readSTRef accRef)
+
+-- The two edits own one arena. A nonempty expansion creates new cells
+-- and removes old ones. Count the live drops at that boundary without
+-- materializing, sorting and re-indexing the graph between the edits.
+export
+withDrops : LayoutTable -> (fg : FnGraph) -> (counts : Census) ->
+            (0 current : census 0 0 fg.nodes = counts) ->
+            ({0 s : Type} -> Nat -> EditST s -> ST s (Maybe a)) ->
+            (FnGraph, Maybe a, DropSpecStats)
+withDrops layouts fg (Counts resets drops) _ expand =
+  if (drops == 0 && resets == 0) || isNil fg.regions then (fg, Nothing, zeroDropSpecStats)
+  else runST (\s => do
+    st <- initEditST {s} fg
+    edits <- expand resets st
+    n <- case edits of
+      Nothing => pure drops
+      Just _ => foldNatMap (\i, _, nd => case nd.instr of InstDrop DropFull => S i; _ => i) 0 st.nodeMap
+    stats <- specializeST layouts st n
+    g <- ifST (isNothing edits && stats.dropsSpecialized == 0) (pure fg) (materializeFnST fg st)
+    pure (g, edits, stats))
+
+public export specializeDropsFnWithStats : LayoutTable -> FnGraph -> (FnGraph, DropSpecStats)
+specializeDropsFnWithStats layouts fg =
+  let drops = foldl (\n, nd => case nd.instr of InstDrop DropFull => S n; _ => n) 0 fg.nodes in
+  if drops == 0 || isNil fg.regions then (fg, zeroDropSpecStats)
+  else runST (\s => do
+    st <- initEditST {s} fg
+    stats <- specializeST layouts st drops
+    g <- ifST (stats.dropsSpecialized == 0) (pure fg) (materializeFnST fg st)
+    pure (g, stats))
 
 public export specializeDropsWithStats : LayoutTable -> UIRModule -> (UIRModule, DropSpecStats)
 specializeDropsWithStats layouts mod =

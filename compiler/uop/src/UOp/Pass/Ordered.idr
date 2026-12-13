@@ -16,6 +16,7 @@ import UOp.Pass.Borrow
 import UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
 import UOp.Pass.Layout
+import UOp.Pass.Loan
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -33,7 +34,7 @@ scalar _ = False
 listItem : UIRModule -> Nat -> Maybe Ty
 listItem m sid = do
   Just [[], [ty, TSum rest]] <- pure (lookup sid m.sums) | _ => Nothing
-  _ <- guard (rest == sid && scalar ty)
+  _ <- guard (rest == sid)
   pure ty
 
 -- A singleton family makes the tag premise of every field read
@@ -67,6 +68,7 @@ listShape m f = do
   let TSum o = f.retTy | _ => Nothing
   it <- listItem m i
   ot <- listItem m o
+  _ <- guard (candidate it ot)
   Just root <- pure (find (\r => r.rgnId == f.root) f.regions) | Nothing => Nothing
   let [env, xs] = root.params | _ => Nothing
   let [tag] = root.stmts | _ => Nothing
@@ -87,6 +89,12 @@ listShape m f = do
   _ <- guard (a == i && b == i && out == o && target == o && recur == f.fnName && worker /= recur)
   pure (Ordered worker cid (OrderedLists i o) it ot)
   where
+    candidate : Ty -> Ty -> Bool
+    candidate (TSum s) (TSum r) = case (lookup s m.sums, lookup r m.sums) of
+      (Just [_], Just [fields@(_ :: _)]) => all (== TBig) fields
+      _ => False
+    candidate a b = scalar a && scalar b
+
     arm : Nat -> Maybe RegionNode
     arm r = find (\a => a.rgnId == r && a.kind == RgnSwitchArm &&
                         a.parent == Just f.root && null a.params) f.regions
@@ -290,7 +298,7 @@ eligible m shape f worker =
         Addressed => map fst f.params == [TInt W32 Unsigned, env, shape.source] && f.retTy == shape.result
   in signature &&
      map fst worker.params == [env, shape.source] && worker.retTy == shape.result &&
-     frozen m shape.closure && all (leaf shape.closure) worker.nodes
+     frozen m shape.closure
 
 -- Publication ends a borrow. A tail transfer would instead force the
 -- callee to release an owned capture. Keep the parent until its leaf
@@ -302,7 +310,7 @@ retainAddressed m defs f = do
   let True = isAtRoot f.fnName | False => Nothing
   shape <- addressedShape f
   (worker, _) <- smLookup shape.worker defs
-  let True = eligible m shape f worker | False => Nothing
+  let True = eligible m shape f worker && all (leaf shape.closure) worker.nodes | False => Nothing
   let [root] = f.regions | _ => Nothing
   transfer <- find (\n => n.nodeId == root.term) f.nodes
   case transfer.instr of
@@ -337,24 +345,43 @@ publishable layouts m shape f worker =
     (ty, mode) :: _ => mode == Borrow || not (isTrackedLayoutTy ty layouts)
     [] => False
 
+data Kernel : (0 m : UIRModule) -> (0 env : Nat) -> (0 g : FnGraph) ->
+              (0 a, b : Ty) -> Type where
+  Registers : (0 legal : scalar a && scalar b && all (leaf env) g.nodes = True) ->
+              Kernel m env g a b
+  ReadOnly : (0 descent : Scan m x y g) -> Kernel m env g (TSum x) (TSum y)
+
+admit : (m : UIRModule) -> (env : Nat) -> (g : FnGraph) ->
+        (a, b : Ty) -> Maybe (Kernel m env g a b)
+admit m env g (TSum x) (TSum y) = do
+  walk <- scan m x y g
+  pure (ReadOnly walk)
+admit m env g a b with (scalar a && scalar b && all (leaf env) g.nodes) proof ok
+  _ | False = Nothing
+  _ | True = Just (Registers ok)
+
 export
 data OrderedJob : Type where
   Certified : (abi : WorkerABI) -> (0 origin : MapSite) -> (0 linked : UIRModule) ->
               (0 layouts : LayoutTable) ->
               (0 i, j : Nat) -> (0 wrapper, kernel : FnGraph) ->
               (0 exact : abi = abiFor origin i wrapper j kernel) ->
-              (0 legal : publishable layouts linked origin.shape wrapper kernel = True) -> OrderedJob
+              (0 verified : LinkedProof PhPostFrames linked.sums linked.fns) ->
+              (0 legal : publishable layouts linked origin.shape wrapper kernel = True) ->
+              (0 work : Kernel linked origin.shape.closure kernel origin.shape.source origin.shape.result) ->
+              OrderedJob
 
 export
 workerABI : OrderedJob -> WorkerABI
-workerABI (Certified abi _ _ _ _ _ _ _ _ _) = abi
+workerABI (Certified abi _ _ _ _ _ _ _ _ _ _ _) = abi
 
 -- Graph IDs can change during compaction. Resolve both against the
 -- verified emission snapshot, never against the original numbering.
 export
-resolveJobs : List MapSite -> LayoutTable -> UIRModule -> List OrderedJob
-resolveJobs [] _ _ = []
-resolveJobs sites layouts m =
+resolveJobs : List MapSite -> LayoutTable -> (m : UIRModule) ->
+              (0 linked : LinkedProof PhPostFrames m.sums m.fns) -> List OrderedJob
+resolveJobs [] _ _ _ = []
+resolveJobs sites layouts m linked =
   let wanted = foldl (\acc, s => smInsert s.name () (smInsert s.shape.worker () acc)) smEmpty sites
   in mapMaybe (resolve (indexWanted wanted 0 m.fns smEmpty)) sites
   where
@@ -368,7 +395,9 @@ resolveJobs sites layouts m =
     certify : MapSite -> Nat -> FnGraph -> Nat -> FnGraph -> Maybe OrderedJob
     certify site i f j g with (publishable layouts m site.shape f g) proof ok
       _ | False = Nothing
-      _ | True = Just (Certified (abiFor site i f j g) site m layouts i j f g Refl ok)
+      _ | True = do
+        proofOfWork <- admit m site.shape.closure g site.shape.source site.shape.result
+        pure (Certified (abiFor site i f j g) site m layouts i j f g Refl linked ok proofOfWork)
 
     resolve : StrMap (Nat, FnGraph) -> MapSite -> Maybe OrderedJob
     resolve index site = do

@@ -11,7 +11,6 @@ import Data.List
 import Data.Maybe
 import Data.String
 import Data.SortedMap
-import Concurrent.Parallel
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -454,10 +453,12 @@ consider env dead choices n = do
 choose : List Candidate -> Maybe Candidate
 choose [] = Nothing
 choose [only] = Just only
-choose cs@(c :: _ :: _) =
-  let scores = mapOrdered countBits64 (map (.mask) cs)
-  in Just (fst (foldl (\old, new => if snd new >= snd old then new else old)
-                   (c, 0) (zip cs scores)))
+choose (c :: rest@(_ :: _)) =
+  Just (fst (foldl better (c, countBits64 c.mask) rest))
+  where
+    better : (Candidate, Bits64) -> Candidate -> (Candidate, Bits64)
+    better old new = let score = countBits64 new.mask in
+      if score >= snd old then (new, score) else old
 
 rewriteConToReuseST : FnMutEnv s -> UOpId -> Candidate -> ST s ()
 rewriteConToReuseST env tokId (Reusable conNd mask) = case conNd.arg of
