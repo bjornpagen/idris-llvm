@@ -211,18 +211,19 @@ pub(crate) unsafe extern "C" fn idris_rt_big_to_int(v: i64) -> i64 {
 }
 
 #[inline(never)]
+#[cold]
 unsafe fn compare_large(a: i64, b: i64) -> i32 {
     if a == b {
         return 0;
     }
-    unsafe {
-        let x = (*(a as *const Big)).size;
-        let y = (*(b as *const Big)).size;
-        if x != y {
-            return x.cmp(&y) as i32;
-        }
-        let order = Operand::read(a, &mut 0).cmp_abs(Operand::read(b, &mut 0)) as i32;
-        if x < 0 { -order } else { order }
+    let (mut l, mut r) = (0, 0);
+    let x = unsafe { Operand::read(a, &mut l) };
+    let y = unsafe { Operand::read(b, &mut r) };
+    match (x.neg, y.neg) {
+        (true, false) => -1,
+        (false, true) => 1,
+        (false, false) => x.cmp_abs(y) as i32,
+        (true, true) => y.cmp_abs(x) as i32,
     }
 }
 
@@ -230,20 +231,10 @@ unsafe fn compare_large(a: i64, b: i64) -> i32 {
 #[expect(unused_attributes)]
 #[inline(always)]
 pub(crate) unsafe extern "C" fn idris_rt_big_cmp(a: i64, b: i64) -> i32 {
-    // A cell is strictly outside the immediate range. Its sign never
-    // compares equal to zero, so comparisons with a known tag fold away.
     if a & b & 1 != 0 {
         return a.cmp(&b) as i32;
     }
-    unsafe {
-        if a & 1 != 0 {
-            return -(((*(b as *const Big)).size >> 63) as i32 | 1);
-        }
-        if b & 1 != 0 {
-            return ((*(a as *const Big)).size >> 63) as i32 | 1;
-        }
-        compare_large(a, b)
-    }
+    unsafe { compare_large(a, b) }
 }
 
 // For tagged inputs the signed overflow flag on 2(x +/- y)+1 or
