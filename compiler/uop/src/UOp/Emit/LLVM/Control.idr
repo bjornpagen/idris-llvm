@@ -181,27 +181,28 @@ materializeSrcs fc nd = materializeListGo fc.fg.nodes fc nd.src
 emitGuard : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitGuard fc nd srcs = do
   let ctx = fc.emit
-      (gk, cc, loc) = case nd.arg of
-        ArgGuard g c l => (g, c, l)
-        _              => (GuardNonZero, CrashPremiseFalse, MkLoc "" 0 0)
-  case srcs of
-    [] => failEmitVal ctx "OpGuard requires at least one operand"
-    (s0 :: _) => do
-      cond   <- buildGuardCond ctx gk srcs
-      failBB <- mkBB ctx "guard.fail"
-      okBB   <- mkBB ctx "guard.ok"
-      emitCondBr ctx cond okBB failBB
-      setInsertPoint ctx failBB
-      emitCrashCall fc cc loc srcs
-      emitUnreachable ctx
-      setInsertPoint ctx okBB
-      pure s0
+  InstGuard kind cc loc <- pure nd.instr | _ => failEmitVal ctx "expected guard instruction"
+  Just (value, check) <- pure (guardCondition kind srcs)
+    | Nothing => failEmitVal ctx ("invalid operands for " ++ show kind)
+  cond <- buildGuardCond ctx value check
+  failBB <- mkBB ctx "guard.fail"
+  okBB <- mkBB ctx "guard.ok"
+  emitCondBr ctx cond okBB failBB
+  setInsertPoint ctx failBB
+  emitCrashCall fc cc loc srcs
+  emitUnreachable ctx
+  setInsertPoint ctx okBB
+  pure value
   where
-    buildGuardCond : EmitCtx s -> GuardKind -> List LlvmVal -> ST s LlvmVal
-    buildGuardCond ctx GuardNonZero (v0 :: _) =
-      emitICmp ctx "ne" v0 (mkConstInt (fromMaybe 64 (llvmIntBits v0.ty)) 0)
-    buildGuardCond ctx GuardInBounds (v0 :: v1 :: _) = emitICmp ctx "ult" v0 v1
-    buildGuardCond ctx GuardInRange (v0 :: v1 :: v2 :: _) = do
+    buildGuardCond : EmitCtx s -> LlvmVal -> GuardCondition LlvmVal -> ST s LlvmVal
+    buildGuardCond ctx v0 NonZeroInt = case llvmIntBits v0.ty of
+      Just w => emitICmp ctx "ne" v0 (mkConstInt w 0)
+      Nothing => failEmitVal ctx "nonzero guard requires an integer"
+    buildGuardCond ctx i (SignedIndexBelow len) = do
+      lo <- emitICmp ctx "sge" i (ci64 0)
+      hi <- emitICmp ctx "slt" i len
+      emitBinOp ctx "and" lo hi
+    buildGuardCond ctx v0 (SignedSliceWithin v1 v2) = do
       let z = ci64 0
       c0  <- emitICmp ctx "sge" v0 z
       c1  <- emitICmp ctx "sge" v1 z
@@ -211,26 +212,19 @@ emitGuard fc nd srcs = do
       c3  <- emitICmp ctx "sle" v1 rem
       a1  <- emitBinOp ctx "and" c2 c3
       emitBinOp ctx "and" a0 a1
-    buildGuardCond ctx GuardNonEmpty (v0 :: _) = do
+    buildGuardCond ctx v0 NonEmptyString = do
       lenSym <- rtStrBytesLen ctx.mod
       len    <- emitCall ctx CCC lI64 lenSym [v0]
       emitICmp ctx "ne" len (ci64 0)
-    buildGuardCond ctx GuardFinite (v0 :: _) = do
+    buildGuardCond ctx v0 FiniteDouble = do
       let inf = mkConstInt 64 9218868437227405312 -- 0x7FF0000000000000
       bits   <- emitCastInst ctx "bitcast" v0 lI64
       masked <- emitBinOp ctx "and" bits inf
       emitICmp ctx "ne" masked inf
-    buildGuardCond ctx GuardFitsByte (v0 :: _) =
-      let bw = fromMaybe 64 (llvmIntBits v0.ty)
-      in if bw <= 8 then pure (boolVal True)
-         else emitICmp ctx "ult" v0 (mkConstInt bw 256)
-    buildGuardCond ctx GuardHoldsString (v0 :: _) =
-      ifST (v0.ty == lI64)
-        (do sym <- declRt ctx.mod "idris_rt_handle_holds_string" lI1 [lI64] EffReadOnly False False False
-            emitCall ctx CCC lI1 sym [v0])
-        (pure (boolVal True))
-    buildGuardCond ctx GuardDistinctBuf (v0 :: v1 :: _) = emitICmp ctx "ne" v0 v1
-    buildGuardCond _ _ _ = pure (boolVal True)
+    buildGuardCond ctx v0 FitsByte = emitICmp ctx "ult" v0 (ci64 256)
+    buildGuardCond ctx _ (HoldsString _ _) =
+      failEmitVal ctx "holds_str on a buffer slice has no LLVM implementation"
+    buildGuardCond ctx v0 (DistinctFrom v1) = emitICmp ctx "ne" v0 v1
 
 -- 4. Exhaustive 45-Op Direct Dispatch, Fused Unpack & O(R) Region-Tree Lowering
 

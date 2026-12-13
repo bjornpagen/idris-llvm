@@ -83,19 +83,20 @@ recordScalarFactsST fuel nodes aliases u dbm = do
         _ => pure ()
 
 export
-checkGuardRedundantST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> UOpNode -> STDbm s -> ST s Bool
-checkGuardRedundantST fuel nodes aliases nd dbm =
-  case (nd.arg, nd.src) of
-    (ArgGuard GuardNonZero _ _, [x]) => do
+checkGuardRedundantST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId ->
+                        (UOpId, GuardCondition UOpId) -> STDbm s -> ST s Bool
+checkGuardRedundantST fuel nodes aliases check dbm =
+  case check of
+    (x, NonZeroInt) => do
       mc <- getConstST fuel nodes aliases x
       let cOk = case mc of Just (CBits w _ raw) => maskBits w raw /= 0; _ => False
       ifST cOk (pure True) (impliesNonZeroDbm dbm x)
-    (ArgGuard GuardInBounds _ _, [i, len]) => do
+    (i, SignedIndexBelow len) => do
       mi <- getSignedConstST fuel nodes aliases i
       ml <- getSignedConstST fuel nodes aliases len
       let cOk = case (mi, ml) of (Just si, Just sl) => si >= 0 && si < sl; _ => False
       ifST cOk (pure True) (impliesInBoundsDbm dbm i len)
-    (ArgGuard GuardInRange _ _, [off, cnt, sz]) => do
+    (off, SignedSliceWithin cnt sz) => do
       mo <- getSignedConstST fuel nodes aliases off
       mc <- getSignedConstST fuel nodes aliases cnt
       ms <- getSignedConstST fuel nodes aliases sz
@@ -103,39 +104,39 @@ checkGuardRedundantST fuel nodes aliases nd dbm =
                   (Just so, Just sc, Just ss) => so >= 0 && sc >= 0 && so <= ss && sc <= ss - so
                   _ => False
       ifST cOk (pure True) (impliesInRangeDbm dbm off cnt sz)
-    (ArgGuard GuardFitsByte _ _, [x]) => do
+    (x, FitsByte) => do
       mx <- getSignedConstST fuel nodes aliases x
       let cOk = case mx of Just sx => sx >= 0 && sx < 256; _ => False
       ifST cOk (pure True) (impliesFitsByteDbm dbm x)
-    (ArgGuard GuardFinite _ _, [x]) => do
+    (x, FiniteDouble) => do
       mc <- getConstST fuel nodes aliases x
       pure (case mc of Just (CF64 bits) => isFiniteF64Bits bits; _ => False)
-    (ArgGuard GuardNonEmpty _ _, [x]) => do
+    (x, NonEmptyString) => do
       mc <- getConstST fuel nodes aliases x
       pure (case mc of Just (CStr s) => s /= ""; _ => False)
     _ => pure False
 
 export
-recordGuardFactsST : UOpNode -> STDbm s -> ST s ()
-recordGuardFactsST nd dbm =
-  case (nd.arg, nd.src) of
-    (ArgGuard GuardNonZero _ _, [x]) => do
+recordGuardFactsST : UOpId -> (UOpId, GuardCondition UOpId) -> STDbm s -> ST s ()
+recordGuardFactsST result check dbm =
+  case check of
+    (x, NonZeroInt) => do
       addNonZeroDbm dbm x
-      addAliasDbm dbm nd.nodeId x
-    (ArgGuard GuardInBounds _ _, [i, len]) => do
+      addAliasDbm dbm result x
+    (i, SignedIndexBelow len) => do
       addGeConstDbm dbm i 0
       addVarDiffDbm dbm i len (-1)
-      addAliasDbm dbm nd.nodeId i
-    (ArgGuard GuardInRange _ _, [off, cnt, sz]) => do
+      addAliasDbm dbm result i
+    (off, SignedSliceWithin cnt sz) => do
       addGeConstDbm dbm off 0
       addGeConstDbm dbm cnt 0
       addVarDiffDbm dbm off sz 0
       addVarDiffDbm dbm cnt sz 0
-      addAliasDbm dbm nd.nodeId off
-    (ArgGuard GuardFitsByte _ _, [x]) => do
+      addAliasDbm dbm result off
+    (x, FitsByte) => do
       addGeConstDbm dbm x 0
       addLeConstDbm dbm x 255
-      addAliasDbm dbm nd.nodeId x
+      addAliasDbm dbm result x
     _ => pure ()
 
 export

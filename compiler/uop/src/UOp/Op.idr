@@ -1182,17 +1182,44 @@ public export
 Show GuardKind where
   show = guardKindName
 
+||| A guard returns its first operand on success. Its remaining operands
+||| belong to the relation it establishes. SignedIndexBelow len means
+||| 0 <= index && index < len, even when len is an arbitrary signed value.
+public export
+data GuardCondition a
+  = NonZeroInt
+  | SignedIndexBelow a
+  | SignedSliceWithin a a
+  | NonEmptyString
+  | FiniteDouble
+  | FitsByte
+  | HoldsString a a
+  | DistinctFrom a
+
+public export
+guardCondition : GuardKind -> List a -> Maybe (a, GuardCondition a)
+guardCondition GuardNonZero     [x]             = Just (x, NonZeroInt)
+guardCondition GuardInBounds    [i, len]        = Just (i, SignedIndexBelow len)
+guardCondition GuardInRange     [off, cnt, sz]  = Just (off, SignedSliceWithin cnt sz)
+guardCondition GuardNonEmpty    [s]             = Just (s, NonEmptyString)
+guardCondition GuardFinite      [x]             = Just (x, FiniteDouble)
+guardCondition GuardFitsByte    [x]             = Just (x, FitsByte)
+guardCondition GuardHoldsString [buf, off, len] = Just (buf, HoldsString off len)
+guardCondition GuardDistinctBuf [x, y]          = Just (x, DistinctFrom y)
+guardCondition _ _ = Nothing
+
 public export
 guardTypesOk : GuardKind -> List Ty -> Ty -> Bool
-guardTypesOk GuardNonZero     [TInt w s] (TInt w' s') = w == w' && s == s'
-guardTypesOk GuardInBounds    [TInt W64 Signed, TInt W64 Signed] (TInt W64 Signed) = True
-guardTypesOk GuardInRange     [TInt W64 Signed, TInt W64 Signed, TInt W64 Signed] (TInt W64 Signed) = True
-guardTypesOk GuardNonEmpty    [TStr] TStr = True
-guardTypesOk GuardFinite      [TF64] TF64 = True
-guardTypesOk GuardFitsByte    [TInt W64 Signed] (TInt W64 Signed) = True
-guardTypesOk GuardHoldsString [TBuffer, TInt W64 Signed, TInt W64 Signed] TBuffer = True
-guardTypesOk GuardDistinctBuf [TBuffer, TBuffer] TBuffer = True
-guardTypesOk _ _ _ = False
+guardTypesOk g ts result = case (guardCondition g ts, result) of
+  (Just (TInt w s, NonZeroInt), TInt w' s') => w == w' && s == s'
+  (Just (TInt W64 Signed, SignedIndexBelow (TInt W64 Signed)), TInt W64 Signed) => True
+  (Just (TInt W64 Signed, SignedSliceWithin (TInt W64 Signed) (TInt W64 Signed)), TInt W64 Signed) => True
+  (Just (TStr, NonEmptyString), TStr) => True
+  (Just (TF64, FiniteDouble), TF64) => True
+  (Just (TInt W64 Signed, FitsByte), TInt W64 Signed) => True
+  (Just (TBuffer, HoldsString (TInt W64 Signed) (TInt W64 Signed)), TBuffer) => True
+  (Just (TBuffer, DistinctFrom TBuffer), TBuffer) => True
+  _ => False
 
 public export
 data CrashCause

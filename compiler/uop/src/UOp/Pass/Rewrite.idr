@@ -317,11 +317,12 @@ mutual
       OpTag => rewriteHeapReadST curR sid nd1 sc1 dbm st
       OpArrayIndex => rewriteHeapReadST curR sid nd1 sc1 dbm st
       OpGuard =>
-        case (nd1.instr, nd1.src) of
-          (InstGuard _ _ _, v :: _) => do
-            red <- checkGuardRedundantST pFuel st.nodes st.aliases nd1 dbm
-            ifST red (do setAliasSt st sid v; modifySTRef st.guardsRef S; pure (Nothing, sc1))
-                     (do recordGuardFactsST nd1 dbm; pure (Just sid, sc1))
+        case nd1.instr of
+          InstGuard kind _ _ => do
+            Just check <- pure (guardCondition kind nd1.src) | Nothing => pure (Just sid, sc1)
+            red <- checkGuardRedundantST pFuel st.nodes st.aliases check dbm
+            ifST red (do setAliasSt st sid (fst check); modifySTRef st.guardsRef S; pure (Nothing, sc1))
+                     (do recordGuardFactsST sid check dbm; pure (Just sid, sc1))
           _ => pure (Just sid, sc1)
       OpExtCall =>
         ifST (isStrConcatNode nd1) (do
