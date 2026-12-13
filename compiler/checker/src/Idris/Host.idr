@@ -57,8 +57,6 @@ import Core.Value
 import Idris.CommandLine
 import Idris.Form
 import Idris.Error
-import Idris.ModTree
-import Idris.Package
 import Idris.REPL.Common
 import Idris.REPL.Opts
 import Idris.SetOptions
@@ -1413,20 +1411,6 @@ record Host where
   ||| `Core.Termination.checkPositive`.
   checkPositive : {auto c : Ref Ctxt Defs} -> FC -> Name -> Core Terminating
 
-  -- The driver.
-
-  ||| `Idris.ModTree.buildMain`: the elaborator, on a main file and what it
-  ||| imports, from a fresh context and fresh elaboration states; the
-  ||| errors it reports, or the main module as it reloads it. The main
-  ||| module is the one the file's path names, which the caller names once
-  ||| and gives with the path.
-  buildMain : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              {auto o : Ref ROpts REPLOpts} -> ModuleIdent -> String -> Core Built
-  ||| `Idris.Package.processPackage`: the elaborator, on a package, for one
-  ||| package command on one package file.
-  processPackage : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                   {auto o : Ref ROpts REPLOpts} -> PkgCommand -> String -> Core ()
-
   -- The error printer, Idris's one renderer of an error (`Idris.Error.perror`).
 
   ||| `Idris.REPL.Common.emitError`: the evaluator again, since an error is
@@ -1453,8 +1437,6 @@ host = MkHost
   , constructorFit = constructorFitIn
   , checkTerminating
   , checkPositive
-  , buildMain
-  , processPackage
   , emitError
   , errorText
   }

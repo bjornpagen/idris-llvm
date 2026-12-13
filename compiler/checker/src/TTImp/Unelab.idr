@@ -385,6 +385,14 @@ unelabNoSugar env tm
     = do tm' <- unelabTy (NoSugar False) [] env tm
          pure $ fst tm'
 
+||| Quotation must preserve which binder a local refers to, even when a
+||| nested binder was given the same name.
+export
+unelabUniqueBinders : {vars : _} ->
+                      {auto c : Ref Ctxt Defs} ->
+                      Env Term vars -> Term vars -> Core IRawImp
+unelabUniqueBinders env tm = fst <$> unelabTy (NoSugar True) [] env tm
+
 export
 unelabNoPatvars : {vars : _} ->
                   {auto c : Ref Ctxt Defs} ->

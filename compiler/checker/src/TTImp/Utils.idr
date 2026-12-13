@@ -266,6 +266,7 @@ findBindableNamesQuot env (IUnifyLog fc k x)
 findBindableNamesQuot env (IQuote fc x) = []
 findBindableNamesQuot env (IQuoteName fc x) = []
 findBindableNamesQuot env (IQuoteDecl fc xs) = []
+findBindableNamesQuot env (IRunElab _ _) = []
 
 -- What a variable contributes: its name, unless it is bound locally.
 freeName : (env : List Name) -> Name -> List Name

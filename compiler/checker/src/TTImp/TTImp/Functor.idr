@@ -58,6 +58,7 @@ parameters {0 a : Type} {0 b : Type} (f : a -> b)
   renameFnOpt (ForeignFn ts) = ForeignFn (renameRawImps ts)
   renameFnOpt Invertible = Invertible
   renameFnOpt (Totality tot) = Totality tot
+  renameFnOpt Macro = Macro
   renameFnOpt (SpecArgs ns) = SpecArgs ns
 
   renameFnOpts : List (FnOpt' a) -> List (FnOpt' b)
@@ -194,6 +195,8 @@ parameters {0 a : Type} {0 b : Type} (f : a -> b)
     = IQuoteDecl fc (renameImpDecls ds)
   renameRawImp (IUnquote fc t)
     = IUnquote fc (renameRawImp t)
+  renameRawImp (IRunElab fc t)
+    = IRunElab fc (renameRawImp t)
   renameRawImp (IPrimVal fc c)
     = IPrimVal fc c
   renameRawImp (IType fc)

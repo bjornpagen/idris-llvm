@@ -69,16 +69,12 @@ Pretty ann DotReason where
 
 ||| A pragma the checker refuses where it reads it, by what it would have
 ||| the checker do: each means something outside the language this compiler
-||| compiles, so the checker cannot go on past it. Indexed by the pragma,
-||| so only these five are refused.
+||| compiles, so the checker cannot go on past it.
 public export
 data Refused : KwPragma -> Type where
   ||| `%runElab` runs an elaborator script while the program is elaborated
   ||| (reading and writing files among what a script may do).
   RunsScript : Refused KwRunElab
-  ||| `%macro` makes a function an elaborator script, run where it is
-  ||| applied.
-  MakesScript : Refused KwMacro
   ||| `%export` names a function's symbol for a foreign language to call.
   Exports : Refused KwExport
   ||| `%nomangle`, `%export`'s old spelling.
@@ -90,7 +86,6 @@ data Refused : KwPragma -> Type where
 export
 refusedPragma : (p : KwPragma) -> Maybe (Refused p)
 refusedPragma KwRunElab = Just RunsScript
-refusedPragma KwMacro = Just MakesScript
 refusedPragma KwExport = Just Exports
 refusedPragma KwNoMangle = Just ExportsByOldName
 refusedPragma KwStart = Just Starts
@@ -115,16 +110,14 @@ public export
 data CheckerRefusal : Type where
   ||| A pragma, and why it is refused.
   RefusedPragma : (p : KwPragma) -> Refused p -> CheckerRefusal
-  ||| A package's `executable`, which asks for a code generator; the
-  ||| executable's file name as written.
-  Executable : (name : String) -> CheckerRefusal
+  RefusedElab : Name -> CheckerRefusal
   ||| A package's script.
   Script : (p : Property) -> (0 _ : IsScript p) -> CheckerRefusal
 
 export
 Eq CheckerRefusal where
   RefusedPragma p _ == RefusedPragma q _ = p == q
-  Executable a == Executable b = a == b
+  RefusedElab x == RefusedElab y = x == y
   Script p _ == Script q _ = p == q
   _ == _ = False
 

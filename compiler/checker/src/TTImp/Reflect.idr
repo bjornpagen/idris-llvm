@@ -54,6 +54,24 @@ Reflect DotReason where
   reflect fc defs lhs env UnderAppliedCon
       = getCon fc defs (reflectionttimp KUnderAppliedCon)
 
+-- Check consumes the expression fragment of TTImp. Declarations, nested
+-- elaborator calls and other unsupported forms must not enter the checker
+-- through a quotation.
+export
+Reify RawImp where
+  reify defs val = case !(reifyCon defs reflectionTTImpNS "TTImp" val) of
+    (KIVar, [fc, n]) => pure (IVar !(reifyArg defs fc) !(reifyArg defs n))
+    (KIApp, [fc, f, a]) =>
+      pure (IApp !(reifyArg defs fc) !(reifyArg defs f) !(reifyArg defs a))
+    (KINamedApp, [fc, f, n, a]) =>
+      pure (INamedApp !(reifyArg defs fc) !(reifyArg defs f) !(reifyArg defs n) !(reifyArg defs a))
+    (KIAutoApp, [fc, f, a]) =>
+      pure (IAutoApp !(reifyArg defs fc) !(reifyArg defs f) !(reifyArg defs a))
+    (KIPrimVal, [fc, c]) => pure (IPrimVal !(reifyArg defs fc) !(reifyArg defs c))
+    (KIType, [fc]) => pure (IType !(reifyArg defs fc))
+    (KImplicit, [fc, bind]) => pure (Implicit !(reifyArg defs fc) !(reifyArg defs bind))
+    (k, _) => throw (Unsupported (getLoc val) (RefusedElab (reflectionttimp k)))
+
 mutual
   export
   Reflect RawImp where
@@ -202,6 +220,8 @@ mutual
         = pure (Ref tfc Bound t)
     reflect fc defs lhs env (IUnquote tfc t)
         = throw (InternalError "Can't reflect an unquote: escapes should be lifted out")
+    reflect fc defs lhs env (IRunElab tfc _)
+        = throw (Unsupported tfc (RefusedElab (knownUN KMacro)))
     reflect fc defs lhs env (IPrimVal tfc t)
         = do fc' <- reflect fc defs lhs env tfc
              t' <- reflect fc defs lhs env t
@@ -263,6 +283,7 @@ mutual
     reflect fc defs lhs env (ForeignFn x)
         = do x' <- reflect fc defs lhs env x
              appCon fc defs (reflectionttimp KForeignFn) [x']
+    reflect fc defs lhs env Macro = getCon fc defs (reflectionttimp KMacro)
     reflect fc defs lhs env Invertible = getCon fc defs (reflectionttimp KInvertible)
     reflect fc defs lhs env (Totality r)
         = do r' <- reflect fc defs lhs env r

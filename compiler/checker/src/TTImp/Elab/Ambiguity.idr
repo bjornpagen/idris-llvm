@@ -138,10 +138,21 @@ expandAmbigName mode nest env orig args (IVar fc x) exp
     notLHS (InLHS _) = False
     notLHS _ = True
 
+    -- A macro can return a function. Try consuming all the arguments
+    -- first, then apply each remaining suffix to the checked result.
+    -- Share every prefix, including named and auto applications.
+    macroApp : RawImp -> List (FC, Maybe (Maybe Name), RawImp) -> List RawImp -> RawImp
+    macroApp f [] [] = IRunElab fc (ICoerced fc f)
+    macroApp f [] rest = IAlternative fc FirstSuccess (IRunElab fc (ICoerced fc f) :: rest)
+    macroApp f full@(arg :: more) rest =
+      macroApp (buildAlt f [arg]) more (buildAlt (IRunElab fc (ICoerced fc f)) full :: rest)
+
     mkTerm : Bool -> EState vars -> Name -> GlobalDef -> RawImp
     mkTerm prim est n def
-        = wrapDot prim est mode n (map (snd . snd) args)
-                  (definition def) (buildAlt (IVar fc n) args)
+        = if (Context.Macro `elem` def.flags) && notLHS mode
+             then macroApp (IVar fc n) args []
+             else wrapDot prim est mode n (map (snd . snd) args)
+                          (definition def) (buildAlt (IVar fc n) args)
 
     mkAlt : Bool -> EState vars -> (Name, Int, GlobalDef) -> RawImp
     mkAlt prim est (fullname, i, gdef)

@@ -746,6 +746,15 @@ continueNF : {auto c : Ref Ctxt Defs} ->
 continueNF defs env stuck
    = (.fst) <$> applyToStack defs defaultOpts Live env stuck [] id
 
+||| Apply an elaborator continuation without reading its function back
+||| into syntax. Its argument is a script result and may reduce fully.
+export
+applyArg : {auto c : Ref Ctxt Defs} ->
+           {vars : _} ->
+           Defs -> Evaluation -> Env Term vars -> NF vars -> Term vars -> Core (NF vars)
+applyArg defs ev env fn arg
+    = (.fst) <$> applyToStack defs ev Live env fn [(getLoc arg, toClosure withAll env arg)] id
+
 export
 gnf : {vars : _} ->
       Env Term vars -> Term vars -> Glued vars

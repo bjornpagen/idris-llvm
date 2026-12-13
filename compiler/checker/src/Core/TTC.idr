@@ -1437,6 +1437,7 @@ writeFlag gam Overloadable = tag 4
 writeFlag gam TCInline = tag 5
 writeFlag gam (SetTotal x) = do tag 6; toBuf x
 writeFlag gam BlockedHint = tag 7
+writeFlag gam Macro = tag 8
 writeFlag gam AllGuarded = tag 10
 writeFlag gam (ConType ci) = do tag 11; toBuf ci
 writeFlag gam (NaturalPrimitive (x ** c))
@@ -1452,6 +1453,7 @@ readFlag r
            5 => pure TCInline
            6 => SetTotal <$> fromBuf
            7 => pure BlockedHint
+           8 => pure Macro
            10 => pure AllGuarded
            11 => ConType <$> fromBuf
            -- The constructors are read in the order they were written, into

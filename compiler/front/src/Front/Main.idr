@@ -21,7 +21,6 @@ import Front.Diag
 import Front.Holes
 import Front.Lower
 import Front.Lower.Audit
-import Idris.CommandLine
 import Idris.Error
 import Idris.ModTree
 import Idris.Package
@@ -115,6 +114,8 @@ configureInput : {auto c : Ref Ctxt Defs} -> SourceOptions -> Core ()
 configureInput cfg = do
   configureLibraries cfg
   when cfg.noPrelude $ updateSession { noprelude := True }
+  when cfg.totalDefault $ updateSession { totalReq := Total }
+  traverse_ (\p => if p == "contrib" then addPkgIfPresent p else addPkgDir p anyBounds) cfg.packages
 
 errorToRefusal : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                  {auto o : Ref ROpts REPLOpts} -> SourceOptions -> Error -> Core FrontErr
@@ -132,8 +133,6 @@ withSession opts act = do c <- newRef Ctxt !initDefs; s <- newRef Syn initSyntax
 prepare : {auto c : Ref Ctxt Defs} -> SourceOptions -> String -> Core ModuleIdent
 prepare cfg inputPath = do
     configureInput cfg
-    when cfg.totalDefault $ updateSession { totalReq := Total }
-    traverse_ (\p => if p == "contrib" then addPkgIfPresent p else addPkgDir p anyBounds) cfg.packages
     let (dir, fname) = case cfg.sourceDir of
           Just sdir => (sdir, inputPath)
           Nothing   => fromMaybe (".", inputPath) (splitParent inputPath)
@@ -150,8 +149,7 @@ compileBinding cfg dir pkg = withSession (defaultOpts ErrorLvl) $ do
   setSourceDir (Just pkg.sourceRoot)
   setBuildDir dir
   file <- nsToSource EmptyFC root
-  [] <- buildAll [(root, file)] | e :: _ => throw e
-  pure ()
+  buildAll [(root, file)]
 
 rustBindings : {auto c : Ref Ctxt Defs} -> SourceOptions -> BuildInputs -> Core ()
 rustBindings cfg inputs = traverse_ buildBinding inputs.providers
@@ -232,17 +230,32 @@ compileFile cfg inputs product inputPath buildDir = withSession (defaultOpts Err
         let ((name, _) ::: rest) = roots api
         pure (Library name (map fst rest), LibraryImage (renderContract Release api))
       MainProgram => do
-        Reloaded _ <- Idris.ModTree.buildMain mainMod inputPath
-          | NotBuilt (e ::: _) => throw e
+        Idris.ModTree.buildMain mainMod inputPath []
         pure (Program, ProgramImage)
     Right mod <- lowerModule entry mainMod cfg.traceLower inputs.leaves | Left ferr => pure (Left ferr)
     pure (Right (MkSourceGraph image inputPath mod)))
     (\err => Left <$> errorToRefusal cfg err)
 
-runPkgAction : SourceOptions -> PkgCommand -> String -> Core (Either FrontErr ())
-runPkgAction cfg cmd pkgFile = withSession (defaultOpts InfoLvl) $ do
-  configureInput cfg
-  Idris.Package.processPackage cmd pkgFile; pure (Right ())
+-- Only the lowered program and resolved installation paths survive the
+-- session. The linker runs in the caller's directory, as for source files.
+compilePackage : SourceOptions -> PackageAction -> String -> BuildInputs ->
+                 Core (Either FrontErr (Maybe (String, SourceGraph), Core ()))
+compilePackage cfg cmd file inputs = withSession (defaultOpts InfoLvl) $
+  catch (withCtxt $ do
+    configureInput cfg
+    (pkg, program) <- buildPackage file (rustBindings cfg inputs)
+    publish <- case cmd of
+      BuildPackage => pure (pure ())
+      InstallPackage => prepareInstall pkg
+    case program of
+      Nothing => pure (Right (Nothing, publish))
+      Just app => do
+        Right mod <- lowerModule Program app.entry cfg.traceLower inputs.leaves
+          | Left ferr => pure (Left ferr)
+        pure (Right (Just (app.destination, MkSourceGraph ProgramImage app.sourceFile mod), publish)))
+    (\err => do
+      msg <- Idris.Error.errorText err
+      pure (Left (ErrIO ("package build failed: " ++ msg))))
 
 resolveOutputPath : String -> IO String
 resolveOutputPath p = if isAbsolute p then pure p else maybe p (</> p) <$> currentDir
@@ -304,10 +317,14 @@ main = do
     Left msg => ignore (fPutStrLn stderr ("usage error: " ++ msg ++ "\n" ++ UOp.Emit.Driver.usageText)) >> exitWith (ExitFailure 2)
     Right (ActQuery q tid) => runQuery q tid
     Right (ActReplay cli) => replay cli
-    Right (ActPackage opts cmd file) => do
+    Right (ActPackage opts cmd cli) => do
       cfg <- resolvePkgPaths False opts
-      let action = case cmd of BuildPackage => Build; InstallPackage => Install
-      runCoreAction (runPkgAction cfg action file) packageError (ExitFailure 1)
+      inputs <- loadInputs cli
+      (program, publish) <- runCoreAction (compilePackage cfg cmd cli.inputPath inputs) packageError (ExitFailure 1)
+      for_ program $ \(out, source) => do
+        when cfg.dumpUir $ putStr (printModuleAscii source.graph)
+        runModule ({ outputPath := out } cli) inputs source
+      runCoreAction (Right <$> publish) packageError (ExitFailure 1)
     Right (ActSource opts command cli) => do
       cfg <- resolvePkgPaths True opts
       path <- resolveOutputPath cli.inputPath

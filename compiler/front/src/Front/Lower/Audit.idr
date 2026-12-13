@@ -28,7 +28,7 @@ import Parser.Lexer.Pragma
 
 isForbiddenPragma : KwPragma -> Bool
 isForbiddenPragma KwBuiltin   = True; isForbiddenPragma KwExport    = True; isForbiddenPragma KwExtern   = True
-isForbiddenPragma KwForeign   = True; isForbiddenPragma KwInline    = True; isForbiddenPragma KwMacro    = True
+isForbiddenPragma KwForeign   = True; isForbiddenPragma KwInline    = True
 isForbiddenPragma KwNoInline  = True; isForbiddenPragma KwNoMangle  = True; isForbiddenPragma KwRunElab  = True
 isForbiddenPragma KwSpec      = True; isForbiddenPragma KwStart     = True; isForbiddenPragma KwTCInline = True
 isForbiddenPragma KwTransform = True; isForbiddenPragma KwUnsafe    = True; isForbiddenPragma _          = False

@@ -161,13 +161,13 @@ record PkgDesc where
   depends : List Depends -- packages to add to search path
   modules : List (ModuleIdent, String) -- modules to install (namespace, filename)
   mainmod : Maybe (ModuleIdent, String) -- main file (i.e. file to load at REPL)
+  executable : Maybe String
   options : Maybe (FC, String)
   sourcedir : Maybe String
   datadir : Maybe String
   builddir : Maybe String
   outputdir : Maybe String
-  ||| What the description asks for that the checker does not do (a script,
-  ||| an executable), each where it is written, in the order written.
+  ||| Package scripts, in declaration order, with their locations.
   unsupported : SnocList (FC, CheckerRefusal)
 
 export
@@ -175,7 +175,7 @@ initPkgDesc : String -> PkgDesc
 initPkgDesc pname
     = MkPkgDesc pname Nothing Nothing
                 [] []
-                Nothing Nothing Nothing Nothing Nothing Nothing
+                Nothing Nothing Nothing Nothing Nothing Nothing Nothing
                 [<]
 
 export
@@ -195,6 +195,7 @@ Pretty Void PkgDesc where
 
     , comment "main file (i.e. file to load at REPL)"
     , field PropMain (map (pretty . fst) desc.mainmod)
+    , strField PropExecutable desc.executable
 
     , strField PropOpts (snd <$> desc.options)
     , strField PropSourceDir desc.sourcedir

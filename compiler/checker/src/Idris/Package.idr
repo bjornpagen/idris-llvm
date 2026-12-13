@@ -16,7 +16,6 @@ import System.Directory
 import System.File
 
 import Libraries.Data.StringMap
-import Libraries.Data.StringTrie
 import Libraries.Data.WithDefault
 import Libraries.Utils.Path
 import Libraries.Text.PrettyPrint.Prettyprinter.Render.String
@@ -52,14 +51,14 @@ data DescField  : Type where
   -- A module the package names, as written: `addField` interns it.
   PModules      : List (FC, List1 String) -> DescField
   PMainMod      : FC -> List1 String -> DescField
+  PExecutable   : String -> DescField
   POpts         : FC -> String -> DescField
   PSourceDir    : FC -> String -> DescField
   PDataDir      : FC -> String -> DescField
   PBuildDir     : FC -> String -> DescField
   POutputDir    : FC -> String -> DescField
-  -- A field the checker refuses where it is written (a script, an
-  -- executable): read, since a dependency's description may write one,
-  -- and refused only for the package handled (`refuseUnsupported`).
+  -- Dependency metadata may mention scripts. Only a script on the
+  -- package being built is a request to execute it.
   PUnsupported  : FC -> CheckerRefusal -> DescField
 
 -- A property written with a value, with the evidence that it is one.
@@ -242,7 +241,7 @@ field fname =
         PkgOk {rest = r1} sp1 () =>
           case pkgAlt stringLit packageName r1 of
             PkgErr f e => PkgErr f e
-            PkgOk {rest = r2} sp2 e => PkgOk (stepAdd sp1 sp2) (PUnsupported (fcFrom start (pkgLoc r2)) (Executable e))
+            PkgOk sp2 e => PkgOk (stepAdd sp1 sp2) (PExecutable e)
 
 total
 parsePkgDesc : String -> Rule (String, List DescField)
@@ -293,6 +292,7 @@ addField (PModules ms)       pkg = do put ParsedMods !(traverse internModule ms)
                                       pure pkg
 addField (PMainMod loc n)    pkg = do put MainMod (Just !(internModule (loc, n)))
                                       pure pkg
+addField (PExecutable e)     pkg = pure $ { executable := Just e } pkg
 addField (POpts fc e)        pkg = pure $ { options := Just (fc, e) } pkg
 addField (PSourceDir fc a)   pkg = pure $ { sourcedir := Just a } pkg
 addField (PDataDir fc a)     pkg = pure $ { datadir := Just a } pkg
@@ -325,13 +325,8 @@ addFields setSrc xs desc = do
     go [] dsc = pure dsc
     go (x :: xs) dsc = go xs !(addField x dsc)
 
--- A package's scripts run shell commands around the build, and its
--- executable asks for a code generator; this compiler does neither when it
--- handles a package. A package that writes any of them is refused, at the
--- first it writes, before anything is built, installed or cleaned, rather
--- than handled without it. A dependency's description is read for its
--- dependencies alone, as upstream reads it, so what it writes is not
--- refused.
+-- A dependency contributes only metadata. Reject any hook requested by
+-- the root package before compiling or installing its modules.
 refuseUnsupported : PkgDesc -> Core ()
 refuseUnsupported pkg = case pkg.unsupported <>> [] of
   [] => pure ()
@@ -526,19 +521,6 @@ withWarnings op = do o <- catch op $ \err =>
       ignore emitWarnings
       update Ctxt { warnings := [] }
 
-prepareCompilation : {auto c : Ref Ctxt Defs} ->
-                     {auto s : Ref Syn SyntaxInfo} ->
-                     {auto o : Ref ROpts REPLOpts} ->
-                     PkgDesc ->
-                     Core (List Error)
-prepareCompilation pkg =
-  do
-    processOptions (options pkg)
-    withWarnings $ addDeps pkg
-
-    let toBuild = maybe (modules pkg) (:: modules pkg) (mainmod pkg)
-    buildAll toBuild
-
 assertIdrisCompatibility : PkgDesc -> Core ()
 assertIdrisCompatibility pkg
     = do let Just requiredBounds = pkg.langversion
@@ -546,175 +528,86 @@ assertIdrisCompatibility pkg
          unless (inBounds version requiredBounds) $
            throw (GenericMsg emptyFC "\{pkg.name} requires Idris2 \{show requiredBounds} but the installed version of Idris2 is \{show Version.version}.")
 
+||| A checked main in the current context, with its output path resolved
+||| after all package options have taken effect.
+public export
+record PackageProgram where
+  constructor MkPackageProgram
+  entry : ModuleIdent
+  sourceFile : String
+  destination : String
+
+packageModules : PkgDesc -> List (ModuleIdent, String)
+packageModules pkg = maybe pkg.modules (:: pkg.modules) pkg.mainmod
+
 export
-build : {auto c : Ref Ctxt Defs} ->
-        {auto s : Ref Syn SyntaxInfo} ->
-        {auto o : Ref ROpts REPLOpts} ->
-        PkgDesc ->
-        Core (List Error)
-build pkg
-    = do assertIdrisCompatibility pkg
-         prepareCompilation pkg
+buildPackage : {auto c : Ref Ctxt Defs} ->
+               {auto s : Ref Syn SyntaxInfo} ->
+               {auto o : Ref ROpts REPLOpts} ->
+               String -> Core () -> Core (PkgDesc, Maybe PackageProgram)
+buildPackage file bindings = do
+  let Just (dir, filename) = splitParent file
+    | Nothing => throw (UserError "Expected an .ipkg file")
+  unless (isSuffixOf ".ipkg" filename) $ throw (UserError "Expected an .ipkg file")
+  unless (dir == "") (setWorkingDir dir)
+  pkg <- parsePkgFile True filename
+  refuseUnsupported pkg
+  assertIdrisCompatibility pkg
+  whenJust pkg.builddir setBuildDir
+  whenJust pkg.datadir addDataDir
+  setOutputDir pkg.outputdir
+  processOptions pkg.options
+  withWarnings $ addDeps pkg
+  bindings
+  case pkg.executable of
+    Nothing => do
+      buildAll (packageModules pkg)
+      pure (pkg, Nothing)
+    Just exe => do
+      let Just (entry, source) = pkg.mainmod
+        | Nothing => throw (UserError "A package executable requires a main module")
+      dirs <- getDirs
+      let out = fromMaybe (dirs.build_dir </> "exec") dirs.output_dir
+      buildMain entry source pkg.modules
+      Right _ <- coreLift (mkdirAll out) | Left err => throw (FileErr out err)
+      cwd <- getWorkingDir
+      pure (pkg, Just (MkPackageProgram entry (cwd </> source) (cwd </> out </> exe)))
 
-installBuildArtifactFrom : String -> String -> String -> ModuleIdent -> Core ()
-
-installBuildArtifactFrom file_extension builddir destdir ns
-    = do let filename_trunk = ModuleIdent.toPath ns
-         let filename = builddir </> filename_trunk <.> file_extension
-
-         let modPath  = reverse $ map (.text) $ fromMaybe [] $ tail' $ unsafeUnfoldModuleIdent ns
-         let destNest = joinPath modPath
-         let destPath = destdir </> destNest
-         let destFile = destdir </> filename_trunk <.> file_extension
-
-         Right _ <- coreLift $ mkdirAll $ destPath
-             | Left err => throw $ InternalError $ unlines
-                             [ "Can't make directories " ++ show modPath
-                             , show err ]
-         coreLift $ putStrLn $ "Installing " ++ filename ++ " to " ++ destPath
-         Right _ <- coreLift $ copyFile filename destFile
-             | Left err => throw $ InternalError $ unlines
-                             [ "Can't copy file " ++ filename ++ " to " ++ destPath
-                             , show err ]
-
-         pure ()
-
-installFrom : {auto o : Ref ROpts REPLOpts} ->
-              {auto c : Ref Ctxt Defs} ->
-              String -> String -> ModuleIdent -> Core ()
-installFrom builddir destdir ns = installBuildArtifactFrom "ttc" builddir destdir ns
-
-absoluteInstallDir : (relativeInstallDir : String) -> Core String
-absoluteInstallDir relativeInstallDir = do
-  mdestdir <- coreLift $ getEnv "DESTDIR"
-  let destdir = fromMaybe "" mdestdir
-  pure $ destdir ++ relativeInstallDir
-
--- Install all the built modules in prefix/package/
--- We've already built and checked for success, so if any don't exist that's
--- an internal error.
-install : {auto c : Ref Ctxt Defs} ->
-          {auto o : Ref ROpts REPLOpts} ->
-          PkgDesc ->
-          Core ()
-install pkg
-    = do build <- ttcBuildDirectory
-         let lib = installDir pkg
-         libTargetDir <- absoluteInstallDir =<< libInstallDirectory lib
-         ttcTargetDir <- absoluteInstallDir =<< ttcInstallDirectory lib
-
-         let toInstall = maybe (modules pkg)
-                               (:: modules pkg)
-                               (mainmod pkg)
-         wdir <- getWorkingDir
-         -- Make the package installation directory
-         Right _ <- coreLift $ mkdirAll libTargetDir
-             | Left err => throw $ InternalError $ unlines
-                             [ "Can't make directory " ++ libTargetDir
-                             , show err ]
-
-         traverse_ (installFrom (wdir </> build) ttcTargetDir . fst) toInstall
-
-         -- install package file
-         let pkgFile = libTargetDir </> pkg.name <.> "ipkg"
-         coreLift $ putStrLn $ "Installing package file for \{pkg.name} to \{libTargetDir}"
-
-         let pkgStr = String.renderString $ layoutUnbounded $ pretty $ savePkgMetadata pkg
-         log "package.depends" 25 $ "  package file:\n\{pkgStr}"
-         Right () <- coreLift $ writeFile pkgFile pkgStr
-             | Left err => throw (FileErr pkgFile err)
-         pure ()
+-- An executable may also list its main among the exported modules. Only
+-- the first occurrence of a module contributes an installed interface.
+install : PkgDesc -> String -> String -> String -> Core ()
+install pkg src libDir ttcDir = do
+  Right _ <- coreLift (mkdirAll libDir) | Left err => throw (FileErr libDir err)
+  let names = foldl (\m, (n, _) => SortedMap.insert n () m) SortedMap.empty (packageModules pkg)
+  traverse_ (copyInterface . fst) (SortedMap.toList names)
+  let pkgFile = libDir </> pkg.name <.> "ipkg"
+  coreLift $ putStrLn $ "Installing package file for \{pkg.name} to \{libDir}"
+  let metadata = the (PkgDesc -> PkgDesc)
+                    { depends := pkg.depends, version := pkg.version } (initPkgDesc pkg.name)
+  let pkgStr = String.renderString $ layoutUnbounded $ pretty metadata
+  Right () <- coreLift (writeFile pkgFile pkgStr) | Left err => throw (FileErr pkgFile err)
+  pure ()
   where
-    savePkgMetadata : PkgDesc -> PkgDesc
-    savePkgMetadata pkg =
-      the (PkgDesc -> PkgDesc)
-      { depends := pkg.depends
-      , version := pkg.version
-      } $ initPkgDesc pkg.name
+    copyInterface : ModuleIdent -> Core ()
+    copyInterface ns = do
+      let file = ModuleIdent.toPath ns <.> "ttc"
+      let source = src </> file
+      let dest = ttcDir </> file
+      let Just (dir, _) = splitParent dest | Nothing => throw (UserError ("Invalid path " ++ dest))
+      Right _ <- coreLift (mkdirAll dir) | Left err => throw (FileErr dir err)
+      coreLift (putStrLn ("Installing " ++ source ++ " to " ++ dir))
+      Right _ <- coreLift (copyFile source dest) | Left (err, _) => throw (FileErr dest err)
+      pure ()
 
-clean : {auto c : Ref Ctxt Defs} ->
-        PkgDesc ->
-        Core ()
-clean pkg
-    = do let pkgmods = maybe
-                         (map fst (modules pkg))
-                         (\m => fst m :: map fst (modules pkg))
-                         (mainmod pkg)
-         let toClean : List (List String, String)
-               = mapMaybe (artifact . unsafeUnfoldModuleIdent) pkgmods
-         srcdir <- getWorkingDir
-         -- ttcBuildDirectory is already where the TTCs are (build/ttc/<TTC
-         -- version>); upstream appends another "ttc" and so removes nothing.
-         bdir <- ttcBuildDirectory
-         let builddir = srcdir </> bdir
-         -- the usual pair syntax breaks with `No such variable a` here for some reason
-         let pkgTrie : StringTrie (List String)
-                     = foldl (\trie, ksv =>
-                                let ks = Builtin.fst ksv
-                                    v = Builtin.snd ksv
-                                  in
-                                insertWith (reverse ks) (maybe [v] (v::)) trie) empty toClean
-         -- The fold takes its monad and monoid as one pair; Core's monad is
-         -- named, so it is given, and unit's monoid found.
-         foldWithKeysM @{(Monad.CORE, %search)} (deleteFolder builddir)
-                       (\ks => map concat . traverse (deleteBin builddir ks))
-                       pkgTrie
-         deleteFolder builddir []
-  where
-    -- Where a module's build artifact is, as file path parts: the
-    -- directories of its namespace, innermost first, and its own name.
-    artifact : List Ident -> Maybe (List String, String)
-    artifact [] = Nothing
-    artifact (x :: xs) = Just (map (.text) xs, x.text)
-
-    delete : String -> Core ()
-    delete path = do Right () <- coreLift $ removeFile path
-                       | Left err => pure ()
-                     coreLift $ putStrLn $ "Removed: " ++ path
-
-    deleteFolder : String -> List String -> Core ()
-    deleteFolder builddir ns = delete $ builddir </> joinPath ns
-
-    deleteBin : String -> List String -> String -> Core ()
-    deleteBin builddir ns mod
-        = do let ttFile = builddir </> joinPath ns </> mod
-             delete $ ttFile <.> "ttc"
--- The package path given is no package file's.
-notPackageFile : String -> Core a
-notPackageFile file
-    = do coreLift $ putStrLn ("Packages must have an '.ipkg' extension: " ++ show file ++ ".")
-         coreLift (exitWith (ExitFailure 1))
-
-||| A package command, on the package file given: building and checking a
-||| package are one, since a package's modules are checked and nothing is
-||| generated from them.
+-- Resolve paths in the package directory. The driver publishes the
+-- interfaces only after a successful link, outside the checker session.
 export
-processPackage : {auto c : Ref Ctxt Defs} ->
-                 {auto s : Ref Syn SyntaxInfo} ->
-                 {auto o : Ref ROpts REPLOpts} ->
-                 PkgCommand -> (file : String) -> Core ()
-processPackage cmd file
-    = withCtxt . withSyn . withROpts $
-          do -- A path with no last part (empty, or a root) names no file,
-             -- so no package file: it has no '.ipkg' extension either.
-             let Just (dir, filename) = splitParent file
-                 | Nothing => notPackageFile file
-             let True = isSuffixOf ".ipkg" filename
-                 | _ => notPackageFile file
-             unless (dir == "") (setWorkingDir dir)
-             pkg <- parsePkgFile True filename
-             refuseUnsupported pkg
-             whenJust (builddir pkg) setBuildDir
-             whenJust (datadir pkg) addDataDir
-             setOutputDir (outputdir pkg)
-             case cmd of
-                  Build => built pkg
-                  Install => do built pkg
-                                install pkg
-                  Typecheck => built pkg
-                  Clean => clean pkg
-  where
-    built : PkgDesc -> Core ()
-    built pkg = do [] <- build pkg
-                     | errs => coreLift (exitWith (ExitFailure 1))
-                   pure ()
+prepareInstall : {auto c : Ref Ctxt Defs} -> PkgDesc -> Core (Core ())
+prepareInstall pkg = do
+  build <- ttcBuildDirectory
+  let lib = installDir pkg
+  stage <- fromMaybe "" <$> coreLift (getEnv "DESTDIR")
+  cwd <- getWorkingDir
+  dest <- libInstallDirectory lib
+  ttc <- ttcInstallDirectory lib
+  pure (install pkg (cwd </> build) (stage ++ dest) (stage ++ ttc))

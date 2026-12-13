@@ -62,6 +62,128 @@ cantReflect : FC -> String -> Core a
 cantReflect fc ty
     = throw (GenericMsg fc ("Can't reflect as " ++ ty))
 
+||| A macro's Check action supplies base's reflected data. Read its syntax
+||| before handing it to the ordinary elaborator.
+public export
+interface Reify a where
+  reify : {auto c : Ref Ctxt Defs} -> {vars : _} ->
+          Defs -> NF vars -> Core a
+
+export
+cantReify : {vars : _} -> NF vars -> String -> Core a
+cantReify val ty = throw (GenericMsg (getLoc val) ("Can't reify as " ++ ty))
+
+||| Resolve a constructor once. Its fields stay suspended until the consumer
+||| knows their types. In particular we never evaluate erased type arguments.
+export
+reifyCon : {auto c : Ref Ctxt Defs} -> {vars : _} ->
+           Defs -> Namespace -> String -> NF vars ->
+           Core (Known, List (FC, Closure vars))
+reifyCon defs ns ty val@(NDCon fc n _ arity args) = do
+  con@(NS actual root) <- full (gamma defs) n | _ => cantReify val ty
+  -- A partial application or a constructor from a different namespace
+  -- is malformed. A new constructor of the expected family may be valid
+  -- syntax outside the supported fragment.
+  True <- pure (actual == ns && length args == arity) | _ => cantReify val ty
+  Just k <- pure (knownRoot root) | _ => throw (Unsupported fc (RefusedElab con))
+  pure (k, args)
+reifyCon defs ns ty val = cantReify val ty
+
+export
+reifyArg : {auto c : Ref Ctxt Defs} -> {vars : _} ->
+           Reify a => Defs -> (FC, Closure vars) -> Core a
+reifyArg defs (_, arg) = reify defs !(evalClosure defs arg)
+
+export
+Reify String where
+  reify defs (NPrimVal _ (Str s)) = pure s
+  reify defs val = cantReify val "String"
+
+export
+Reify Ident where
+  reify defs val = intern !(reify defs val)
+
+export
+Reify Int where
+  reify defs (NPrimVal _ (I i)) = pure i
+  reify defs val = cantReify val "Int"
+
+export
+Reify Bool where
+  reify defs val = case !(reifyCon defs basicsNS "Bool" val) of
+    (KTrue, []) => pure True
+    (KFalse, []) => pure False
+    _ => cantReify val "Bool"
+
+export
+Reify a => Reify (List a) where
+  reify defs val = case !(reifyCon defs basicsNS "List" val) of
+    (KNil, [_]) => pure []
+    (KCons, [_, x, xs]) => pure (!(reifyArg defs x) :: !(reifyArg defs xs))
+    _ => cantReify val "List"
+
+export
+(Reify a, Reify b) => Reify (a, b) where
+  reify defs val = case !(reifyCon defs builtinNS "Pair" val) of
+    (KMkPair, [_, _, x, y]) => pure (!(reifyArg defs x), !(reifyArg defs y))
+    _ => cantReify val "Pair"
+
+export
+Reify Namespace where
+  reify defs val = case !(reifyCon defs reflectionTTNS "Namespace" val) of
+    (KMkNS, [ids]) => pure (unsafeFoldNamespace !(reifyArg defs ids))
+    _ => cantReify val "Namespace"
+
+export
+Reify ModuleIdent where
+  reify defs val = case !(reifyCon defs reflectionTTNS "ModuleIdent" val) of
+    (KMkMI, [ids]) => pure (unsafeFoldModuleIdent !(reifyArg defs ids))
+    _ => cantReify val "ModuleIdent"
+
+export
+Reify UserName where
+  reify defs val = case !(reifyCon defs reflectionTTNS "UserName" val) of
+    (KBasic, [s]) => pure (Basic !(reifyArg defs s))
+    (KField, [s]) => pure (Field !(reifyArg defs s))
+    (KUnderscore, []) => pure Underscore
+    _ => cantReify val "UserName"
+
+-- A block's printed owner is not enough to reconstruct its full name.
+-- Never invent an identity for compiler-internal names.
+export
+Reify Name where
+  reify defs val = case !(reifyCon defs reflectionTTNS "Name" val) of
+    (KUN, [n]) => pure (UN !(reifyArg defs n))
+    (KMN, [s, i]) => pure (MN !(reifyArg defs s) !(reifyArg defs i))
+    (KNS, [ns, n]) => pure (NS !(reifyArg defs ns) !(reifyArg defs n))
+    (KDN, [s, n]) => pure (DN !(reifyArg defs s) !(reifyArg defs n))
+    (KNested, [i, n]) => pure (Nested !(reifyArg defs i) !(reifyArg defs n))
+    (KCaseBlock, [_, _]) => throw (Unsupported (getLoc val) (RefusedElab (reflectiontt KCaseBlock)))
+    (KWithBlock, [_, _]) => throw (Unsupported (getLoc val) (RefusedElab (reflectiontt KWithBlock)))
+    _ => cantReify val "Name"
+
+export
+Reify VirtualIdent where
+  reify defs val = case !(reifyCon defs reflectionTTNS "VirtualIdent" val) of
+    (KInteractive, []) => pure Interactive
+    _ => cantReify val "VirtualIdent"
+
+export
+Reify OriginDesc where
+  reify defs val = case !(reifyCon defs reflectionTTNS "OriginDesc" val) of
+    (KPhysicalIdrSrc, [m]) => pure (PhysicalIdrSrc !(reifyArg defs m))
+    (KPhysicalPkgSrc, [f]) => pure (PhysicalPkgSrc !(reifyArg defs f))
+    (KVirtual, [id]) => pure (Virtual !(reifyArg defs id))
+    _ => cantReify val "OriginDesc"
+
+export
+Reify FC where
+  reify defs val = case !(reifyCon defs reflectionTTNS "FC" val) of
+    (KEmptyFC, []) => pure EmptyFC
+    (KMkFC, [src, start, end]) =>
+      pure (MkFC !(reifyArg defs src) !(reifyArg defs start) !(reifyArg defs end))
+    _ => cantReify val "FC"
+
 export
 Reflect () where
   reflect fc defs lhs env _ = getCon fc defs (builtin KMkUnit)
@@ -290,51 +412,61 @@ Reflect PrimType where
       = getCon fc defs (reflectiontt KWorldType)
 
 export
+Reify PrimType where
+  reify defs val = case !(reifyCon defs reflectionTTNS "PrimType" val) of
+    (KIntType, []) => pure IntType
+    (KInt8Type, []) => pure Int8Type
+    (KInt16Type, []) => pure Int16Type
+    (KInt32Type, []) => pure Int32Type
+    (KInt64Type, []) => pure Int64Type
+    (KIntegerType, []) => pure IntegerType
+    (KBits8Type, []) => pure Bits8Type
+    (KBits16Type, []) => pure Bits16Type
+    (KBits32Type, []) => pure Bits32Type
+    (KBits64Type, []) => pure Bits64Type
+    (KStringType, []) => pure StringType
+    (KCharType, []) => pure CharType
+    (KDoubleType, []) => pure DoubleType
+    (KWorldType, []) => pure WorldType
+    _ => cantReify val "PrimType"
+
+-- A literal keeps its exact width and signedness in both directions.
+-- Only a reflected type has a constructor in place of a primitive payload.
+constantCon : Constant -> Known
+constantCon (I _) = KI
+constantCon (I8 _) = KI8
+constantCon (I16 _) = KI16
+constantCon (I32 _) = KI32
+constantCon (I64 _) = KI64
+constantCon (BI _) = KBI
+constantCon (B8 _) = KB8
+constantCon (B16 _) = KB16
+constantCon (B32 _) = KB32
+constantCon (B64 _) = KB64
+constantCon (Str _) = KStr
+constantCon (Ch _) = KCh
+constantCon (Db _) = KDb
+constantCon (PrT _) = KPrT
+constantCon WorldVal = KWorldVal
+
+export
+Reify Constant where
+  reify defs val = case !(reifyCon defs reflectionTTNS "Constant" val) of
+    (KWorldVal, []) => pure WorldVal
+    (KPrT, [ty]) => pure (PrT !(reifyArg defs ty))
+    (k, [(_, x)]) => do
+      NPrimVal _ lit <- evalClosure defs x | _ => cantReify val "literal"
+      if ordinal k == ordinal (constantCon lit) then pure lit else cantReify val "literal"
+    _ => cantReify val "Constant"
+
+export
 Reflect Constant where
-  reflect fc defs lhs env (I x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KI) [x']
-  reflect fc defs lhs env (I8 x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KI8) [x']
-  reflect fc defs lhs env (I16 x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KI16) [x']
-  reflect fc defs lhs env (I32 x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KI32) [x']
-  reflect fc defs lhs env (I64 x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KI64) [x']
-  reflect fc defs lhs env (BI x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KBI) [x']
-  reflect fc defs lhs env (B8 x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KB8) [x']
-  reflect fc defs lhs env (B16 x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KB16) [x']
-  reflect fc defs lhs env (B32 x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KB32) [x']
-  reflect fc defs lhs env (B64 x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KB64) [x']
-  reflect fc defs lhs env (Str x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KStr) [x']
-  reflect fc defs lhs env (Ch x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KCh) [x']
-  reflect fc defs lhs env (Db x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KDb) [x']
-  reflect fc defs lhs env (PrT x)
-      = do x' <- reflect fc defs lhs env x
-           appCon fc defs (reflectiontt KPrT) [x']
-  reflect fc defs lhs env WorldVal
-      = getCon fc defs (reflectiontt KWorldVal)
+  reflect fc defs lhs env lit =
+    let con = reflectiontt (constantCon lit) in
+    case lit of
+      WorldVal => getCon fc defs con
+      PrT ty => appCon fc defs con [!(reflect fc defs lhs env ty)]
+      _ => appCon fc defs con [PrimVal fc lit]
 
 export
 Reflect Visibility where

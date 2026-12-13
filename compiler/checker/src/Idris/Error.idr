@@ -808,26 +808,23 @@ perrorRaw (Unsupported fc r)
   where
     -- Why the pragma is refused: what it would have the checker do.
     reason : Refused p -> String
-    reason RunsScript = "runs an elaborator script, and this compiler runs no elaborator script"
-    reason MakesScript = "makes a function an elaborator script, run where it is applied, and this compiler runs no elaborator script"
+    reason RunsScript = "runs an explicit elaborator script, which this compiler does not support"
     reason Exports = "names a function for a foreign language to call, and this compiler has no foreign interface"
     reason ExportsByOldName = "names a function for a foreign language to call, and this compiler has no foreign interface"
     reason Starts = "names an expression for a REPL session to run, and this compiler runs no REPL"
 
     refusal : CheckerRefusal -> String
     refusal (RefusedPragma p why) = "the pragma %" ++ Pragma.spelling p ++ " " ++ reason why
-    refusal (Executable exec)
-        = "the package field `executable` (\{exec}) asks for a code generator, which this compiler does not run for a package"
+    refusal (RefusedElab op) = "unsupported elaborator operation " ++ show op
     refusal (Script p _)
         = "the package field `\{propertySpelling p}` runs a shell script, which this compiler does not run"
 
     guidance : CheckerRefusal -> String
     guidance (RefusedPragma _ RunsScript) = "write the generated definitions directly instead of running elaborator reflection."
-    guidance (RefusedPragma _ MakesScript) = "write the definition directly instead of using an elaborator macro."
+    guidance (RefusedElab _) = "use a pure expression macro with supported elaborator operations."
     guidance (RefusedPragma _ Exports) = "remove the foreign export pragma; foreign code cannot call into Idris in this compiler."
     guidance (RefusedPragma _ ExportsByOldName) = "remove the foreign export pragma; foreign code cannot call into Idris in this compiler."
     guidance (RefusedPragma _ Starts) = "define `main : IO ()` instead of a `%start` REPL entry point."
-    guidance (Executable _) = "compile the program directly rather than declaring an `executable` field in the package file."
     guidance (Script _ _) = "remove the package build hook and run build steps outside the `.ipkg` file."
 perrorRaw (UserError str) = pure . errorDesc $ pretty0 str
 perrorRaw (BadMultiline fc str)

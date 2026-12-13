@@ -13,20 +13,6 @@ import Data.Either
 
 %default total
 
-public export
-data PkgCommand
-      = Build
-      | Install
-      | Typecheck
-      | Clean
-
-export
-Show PkgCommand where
-  show Build = "--build"
-  show Install = "--install"
-  show Typecheck = "--typecheck"
-  show Clean = "--clean"
-
 ||| The options a package's `opts` field may give, which is where the
 ||| checker reads options: the frontend parses its own command line.
 public export

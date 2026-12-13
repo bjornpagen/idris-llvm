@@ -5,6 +5,7 @@ module Main
 import Build
 import Data.String
 import Contracts
+import PackageTest
 import GpuGate
 import Contractions
 import Packages
@@ -54,6 +55,7 @@ dispatch ("gpu-check" :: args) = require (GpuGate.run args)
 dispatch ("test" :: args) = do
   let Right () = testOptions args | Left msg => die msg
   runBuild "test"
+  unless (elem "--filter" args) $ require (PackageTest.run "compiler/front/build/exec/idris-llvm" "build/idris2")
   contracts (["--suite","tests","--compiler","compiler/front/build/exec/idris-llvm",
               "--prefix","build/idris2","--checked"] ++ args)
 dispatch [goal] = runBuild goal

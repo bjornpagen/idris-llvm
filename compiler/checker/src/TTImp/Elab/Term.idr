@@ -24,6 +24,7 @@ import TTImp.Elab.Lazy
 import TTImp.Elab.Local
 import TTImp.Elab.Prim
 import TTImp.Elab.Quote
+import TTImp.Elab.RunElab
 import TTImp.Elab.Record
 import TTImp.Elab.Rewrite
 import TTImp.TTImp
@@ -220,6 +221,8 @@ checkTerm rig elabinfo nest env (IForce fc tm) exp
     = checkForce rig elabinfo nest env fc tm exp
 checkTerm rig elabinfo nest env (IQuote fc tm) exp
     = checkQuote rig elabinfo nest env fc tm exp
+checkTerm rig elabinfo nest env (IRunElab fc tm) exp
+    = checkRunElab rig elabinfo nest env fc tm exp
 checkTerm rig elabinfo nest env (IQuoteName fc n) exp
     = checkQuoteName rig elabinfo nest env fc n exp
 checkTerm rig elabinfo nest env (IQuoteDecl fc ds) exp

@@ -53,6 +53,7 @@ parameters (f : RawImp' nm -> RawImp' nm)
   mapFnOpt (ForeignFn ts) = ForeignFn (mapTTImps ts)
   mapFnOpt Invertible = Invertible
   mapFnOpt (Totality treq) = Totality treq
+  mapFnOpt Macro = Macro
   mapFnOpt (SpecArgs ns) = SpecArgs ns
 
   mapFnOpts : List (FnOpt' nm) -> List (FnOpt' nm)
@@ -159,6 +160,7 @@ parameters (f : RawImp' nm -> RawImp' nm)
   mapTTImp (IQuoteName fc n) = f $ IQuoteName fc n
   mapTTImp (IQuoteDecl fc xs) = f $ IQuoteDecl fc (mapImpDecls xs)
   mapTTImp (IUnquote fc t) = f $ IUnquote fc (mapTTImp t)
+  mapTTImp (IRunElab fc t) = f $ IRunElab fc (mapTTImp t)
   mapTTImp (IPrimVal fc c) = f $ IPrimVal fc c
   mapTTImp (IType fc) = f $ IType fc
   mapTTImp (IHole fc str) = f $ IHole fc str

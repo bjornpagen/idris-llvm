@@ -452,7 +452,7 @@ data SourceCommand = CheckDraft | DescribeAPI | Lower SourceProduct Delivery
 public export
 data CliAction
   = ActQuery QueryKind TargetId
-  | ActPackage SourceOptions PackageAction String
+  | ActPackage SourceOptions PackageAction CompileCli
   | ActSource SourceOptions SourceCommand CompileCli
   | ActReplay CompileCli
 
@@ -498,7 +498,7 @@ usageText =
   ++ "  --check, -c                   Check the source without lowering\n"
   ++ "  --interface                   Read a draft from stdin and write IDRC\n"
   ++ "  --library                     Lower public operations for Wasm64\n"
-  ++ "  --install-pkg, --build-pkg    Process a package file\n"
+  ++ "  --install-pkg, --build-pkg    Build a package and its declared native executable\n"
   ++ "  --prefix, --package-path      Set the package prefix or search path\n"
   ++ "  --source-dir <path>           Set the root of the source namespace\n"
   ++ "  -p, --package <name>          Import a package\n"
@@ -564,7 +564,12 @@ parseCli args = go args emptyRawCli
                   (ByTarget, Nothing, "") => Right (ActSource r.source cmd cli)
                   _ => Left "checking and interface queries do not write output files"
       in case r.selection of
-          Just (SelectPkg _ _) => Left "a package action takes only a package file"
+          Just (SelectPkg cmd _) => case (r.output, r.saveRequest, r.outputPath) of
+            (ByTarget, Nothing, "") =>
+              if em == EmitExe && tp.arch /= ArchWasm64
+                then Right (ActPackage r.source cmd cli)
+                else Left "package executables require a native CPU target"
+            _ => Left "a package action takes only a package file"
           Just SelectCheck => inspect CheckDraft
           Just SelectInterface => inspect DescribeAPI
           Just SelectLibrary => sourceAction PublicLibrary r cli
@@ -578,9 +583,8 @@ parseCli args = go args emptyRawCli
     finish : RawCli -> Either String CliAction
     finish r = case (r.query, r.inputPath, r.selection) of
       (Just q, _, _) => Right (ActQuery q r.targetId)
-      (_, Nothing, Just (SelectPkg cmd path)) => case (r.output, r.saveRequest, r.outputPath) of
-        (ByTarget, Nothing, "") => Right (ActPackage r.source cmd path)
-        _ => Left "a package action takes only a package file"
+      (_, Nothing, Just (SelectPkg _ path)) => finishInput r path
+      (_, Just _, Just (SelectPkg _ _)) => Left "a package action takes only a package file"
       (_, Nothing, _) => Left "expected an Idris source or a binary request (try --help)"
       (_, Just inp, _) => finishInput r inp
 

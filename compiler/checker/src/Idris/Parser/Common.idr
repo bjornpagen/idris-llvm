@@ -729,6 +729,7 @@ isFnDirectOptPragma tag =
   || tag == pragmaTag KwDeprecate
   || tag == pragmaTag KwTCInline
   || tag == pragmaTag KwExtern
+  || tag == pragmaTag KwMacro
   || tag == pragmaTag KwSpec
   || tag == pragmaTag KwForeign
 
@@ -790,6 +791,7 @@ parseFnDirectOpt env rec le st =
         else if pt == pragmaTag KwDeprecate then emitOpt KwDeprecate True Deprecate st0
         else if pt == pragmaTag KwTCInline then emitOpt KwTCInline True TCInline st0
         else if pt == pragmaTag KwExtern then emitOpt KwExtern False ExternFn st0
+        else if pt == pragmaTag KwMacro then emitOpt KwMacro False Macro st0
         else if pt == pragmaTag KwSpec then
           case parsePragma KwSpec env st0 of
             PErr st1 sev es => PErr st1 sev es

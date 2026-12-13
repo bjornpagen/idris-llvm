@@ -771,13 +771,29 @@ parsing =
   , ("Kprefix", "prefix")
   ]
 
+elaboration : List Entry
+elaboration =
+  [ ("KMacro", "Macro")
+  , ("KElab", "Elab")
+  , ("KScriptTy", "scriptTy")
+  , ("KElabScript", "[elaborator script]")
+  , ("KElabPure", "Pure")
+  , ("KElabBind", "Bind")
+  , ("KElabAp", "Ap")
+  , ("KElabMap", "Map")
+  , ("KElabQuote", "Quote")
+  , ("KElabCheck", "Check")
+  , ("KElabFail", "Fail")
+  , ("KElabGetFC", "GetFC")
+  ]
+
 ||| The identifiers the compiler's own code spells (`Core.Name.Known`), in
 ||| the order of their ids: each is known when the compiler is built, so a
 ||| session's table of identifiers holds each at its ordinal before it meets
 ||| any other text.
 public export
 known : List Entry
-known = symbols ++ names ++ stems ++ operations ++ builtins ++ casts ++ types ++ parsing
+known = symbols ++ names ++ stems ++ operations ++ builtins ++ casts ++ types ++ parsing ++ elaboration
 
 ||| The words the language reserves (`Parser.Lexer.Reserved`'s `Keyword`):
 ||| no identifier is spelled as one.

@@ -36,7 +36,7 @@ import public Libraries.Utils.Binary
 ||| blob (`writeTTCFile`), which upstream's do not.
 export
 ttcVersion : Int
-ttcVersion = 1_2026_11_07_00
+ttcVersion = 1_2026_12_13_00
 
 export
 checkTTCVersion : String -> Int -> Int -> Core ()
@@ -221,7 +221,7 @@ writeTTCHead req
          toBuf req
 
 ||| A TTC file's head, as `writeTTCHead` writes it, its version checked:
-||| the totality the module asked for.
+||| the session's initial totality requirement.
 readTTCHead : {auto b : BinCursor} -> (file : String) -> Core TotalReq
 readTTCHead file
     = do hdr <- getText
@@ -455,7 +455,9 @@ encodeTTC extradata
          sp <- initSpelling
          scratch <- initBinaryS 65536
          gdefs <- getSaveDefs scratch (savedNames defs) [] defs
-         totalReq <- getDefaultTotalityOption
+         -- A later %default changes only the declarations that follow
+         -- it. Reuse depends on the default in force before the first.
+         let totalReq = defs.options.session.totalReq
          -- `getSaveDefs` appends contiguously into `scratch` and prepends onto
          -- `gdefs`, so the head's `end` is the exact scratch extent written so far.
          let scratchExtent = case gdefs of

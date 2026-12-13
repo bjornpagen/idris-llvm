@@ -84,67 +84,23 @@ buildOrder mains =
   let declared = foldr (\(name, file) => SortedMap.insert name (Declared file)) SortedMap.empty mains
   in walk (map (Discover . fst) mains) declared []
 
-checkTotalReq : {auto c : Ref Ctxt Defs} ->
-                String -> String -> TotalReq -> Core Bool
-checkTotalReq sourceFile ttcFile expected
-  = catch (do log "totality.requirement" 20 $
-                "Reading totalReq from " ++ ttcFile
-              Just got <- readTotalReq ttcFile
-                | Nothing => pure False
-              log "totality.requirement" 20 $ unwords
-                [ "Got", show got, "and expected", show expected ++ ":"
-                , "we", ifThenElse (got < expected) "should" "shouldn't"
-                , "rebuild" ]
-              -- if what we got (i.e. what we used when we checked the file the
-              -- first time around) was strictly less stringent than what we
-              -- expect now then we need to rebuild.
-              pure (got < expected))
-          (\error => pure False)
-
-needsBuildingTime : {auto c : Ref Ctxt Defs} ->
-                    (sourceFile : String) -> (ttcFile : String) ->
-                    (depFiles : List String) -> Core Bool
-needsBuildingTime sourceFile ttcFile depFiles
-  = isTTCOutdated ttcFile (sourceFile :: depFiles)
-
--- Whether a module's TTC must be made again: when it is missing or older
--- than its sources, or, for the main module of a program built (`main`, a
--- package's build has none), when it was checked under a weaker totality
--- requirement than the session's.
-needsBuilding :
-  {auto c : Ref Ctxt Defs} ->
-  (main : Maybe ModuleIdent) -> ModuleIdent ->
-  (sourceFile, ttcFile : String) -> List String -> Core Bool
-needsBuilding main ident sourceFile ttcFile depFiles
-  = do -- if the ttc file does not exist there is no point in asking
-       -- whether we need to rebuild it
-       True <- coreLift $ exists ttcFile
-         | False => pure True
-       False <- needsBuildingTime sourceFile ttcFile depFiles
-         | True => pure True
-
-       log "import" 20 $ "Mod Times still valid for " ++ sourceFile
-
-       -- in case we're loading the main module, make sure the TTC is
-       -- using the appropriate default totality requirement
-       let True = main == Just ident
-         | False => pure False
-       log "totality.requirement" 10 $ "Checking totality requirement of the main module, " ++ sourceFile
-       True <- checkTotalReq sourceFile ttcFile !(totalReq <$> getSession)
-         | False => pure False
-       -- if it needs rebuilding then remove the buggy .ttc file to avoid going
-       -- into an infinite loop!
-       Right () <- coreLift $ removeFile ttcFile
-         | Left err => throw (FileErr ttcFile err)
-       pure True
-
+-- The default totality requirement applies to every locally checked
+-- source. Changing only the package options leaves all timestamps intact.
+needsBuilding : {auto c : Ref Ctxt Defs} ->
+                (sourceFile, ttcFile : String) -> List String -> Core Bool
+needsBuilding sourceFile ttcFile depFiles = do
+  True <- coreLift (exists ttcFile) | False => pure True
+  False <- isTTCOutdated ttcFile (sourceFile :: depFiles) | True => pure True
+  expected <- totalReq <$> getSession
+  Just got <- readTotalReq ttcFile | Nothing => pure True
+  pure (got < expected)
 
 buildMod : {auto c : Ref Ctxt Defs} ->
            {auto s : Ref Syn SyntaxInfo} ->
            {auto o : Ref ROpts REPLOpts} ->
-           (main : Maybe ModuleIdent) -> List (String, Found) -> Nat -> Nat -> BuildMod ->
+           List (String, Found) -> Nat -> Nat -> BuildMod ->
            Core (List Error)
-buildMod main dirs num len mod
+buildMod dirs num len mod
    = do
         let sourceFile = buildFile mod
         let modNamespace = buildNS mod
@@ -162,7 +118,7 @@ buildMod main dirs num len mod
           , "(" ++ ttcFile ++ ")"
           , "with dependencies:"
           ] ++ depFiles
-        rebuild <- needsBuilding main modNamespace sourceFile ttcFile depFiles
+        rebuild <- needsBuilding sourceFile ttcFile depFiles
 
         put Syn initSyntax
         -- A reusable interface needs no primitives or metavariable store.
@@ -191,12 +147,12 @@ buildMod main dirs num len mod
 buildMods : {auto c : Ref Ctxt Defs} ->
             {auto s : Ref Syn SyntaxInfo} ->
             {auto o : Ref ROpts REPLOpts} ->
-            (main : Maybe ModuleIdent) -> List (String, Found) -> Nat -> Nat -> List BuildMod ->
+            List (String, Found) -> Nat -> Nat -> List BuildMod ->
             Core (List Error)
-buildMods main dirs num len [] = pure []
-buildMods main dirs num len (m :: ms)
-    = case !(buildMod main dirs num len m) of
-           [] => buildMods main dirs (1 + num) len ms
+buildMods dirs num len [] = pure []
+buildMods dirs num len (m :: ms)
+    = case !(buildMod dirs num len m) of
+           [] => buildMods dirs (1 + num) len ms
            errs => pure errs
 
 public export
@@ -273,57 +229,28 @@ checkSource reporter name file bytes
              syn <- get Syn
              pure (keepTTC syn path ident, decls)
 
-||| A main file built: the errors Idris reported, at least one, or the main
-||| module as the session reloaded it once every module was built, its
-||| checked file read under the module its path names, which the locations
-||| of its terms name.
-public export
-data Built = NotBuilt (List1 Error) | Reloaded Loaded
-
-buildDeps : {auto c : Ref Ctxt Defs} ->
-            {auto s : Ref Syn SyntaxInfo} ->
-            {auto u : Ref UST UState} ->
-            {auto o : Ref ROpts REPLOpts} ->
-            (mainModule : ModuleIdent) -> (mainFile : String) ->
-            Core Built
-buildDeps mainModule fname
-    = do mods <- buildOrder [(mainModule, fname)]
-         log "import" 20 $ "Needs to rebuild: " ++ show mods
-         ok <- buildMods (Just mainModule) !ttcSearchDirectories 1 (length mods) mods
-         case ok of
-              [] => do -- On success, reload the main ttc in a clean context
-                       mainttc <- moduleFileName mainModule "ttc"
-                       log "import" 10 $ "Reloading " ++ show mainttc ++ " from " ++ fname
-                       Reloaded <$> readAsMain mainModule (OnDisk mainttc)
-              (e :: es) => pure (NotBuilt (e ::: es)) -- Error happened, give up
-
-||| The main file and every module it imports, built in a session of their
-||| own: a unification state and delayed elaborators made here, and the
-||| context reset, before `buildDeps`. A driver that only builds a program
-||| never holds the session's state. The main module is the one the main
-||| file's path names, which the driver names once, before the build, and
-||| gives here with the path: the one reloaded.
-export
-buildMain : {auto c : Ref Ctxt Defs} ->
-            {auto s : Ref Syn SyntaxInfo} ->
-            {auto o : Ref ROpts REPLOpts} ->
-            (mainModule : ModuleIdent) -> (mainFile : String) ->
-            Core Built
-buildMain mainModule mainFile
-    = do u <- newRef UST initUState
-         dl <- newRef DLY (the DelayedElabs [])
-         resetContext
-         buildDeps mainModule mainFile
-
--- Every module is given with its file, as the caller holds them: a package
--- names each module and finds its file from the name, so the module is not
--- named again from the file.
+||| All local roots share one discovery walk and one set of search paths.
 export
 buildAll : {auto c : Ref Ctxt Defs} ->
            {auto s : Ref Syn SyntaxInfo} ->
            {auto o : Ref ROpts REPLOpts} ->
-           (allMods : List (ModuleIdent, String)) ->
-           Core (List Error)
-buildAll allMods
-    = do mods <- buildOrder allMods
-         buildMods Nothing !ttcSearchDirectories 1 (length mods) mods
+           List (ModuleIdent, String) -> Core ()
+buildAll roots = do
+  mods <- buildOrder roots
+  [] <- buildMods !ttcSearchDirectories 1 (length mods) mods
+    | e :: _ => throw e
+  pure ()
+
+||| Check every declared module. Reload only the entry point for lowering,
+||| even when the last module checked was unrelated to the program.
+export
+buildMain : {auto c : Ref Ctxt Defs} ->
+            {auto s : Ref Syn SyntaxInfo} ->
+            {auto o : Ref ROpts REPLOpts} ->
+            ModuleIdent -> String -> List (ModuleIdent, String) -> Core ()
+buildMain entry file others = do
+  u <- newRef UST initUState
+  dl <- newRef DLY (the DelayedElabs [])
+  resetContext
+  buildAll ((entry, file) :: others)
+  ignore (readAsMain entry (OnDisk !(moduleFileName entry "ttc")))

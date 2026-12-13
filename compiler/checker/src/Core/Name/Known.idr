@@ -696,6 +696,18 @@ data Known
   | Kinfixr
   | Kinfix
   | Kprefix
+  | KMacro
+  | KElab
+  | KScriptTy
+  | KElabScript
+  | KElabPure
+  | KElabBind
+  | KElabAp
+  | KElabMap
+  | KElabQuote
+  | KElabCheck
+  | KElabFail
+  | KElabGetFC
 
 ||| How the identifier is spelled.
 public export
@@ -1377,6 +1389,18 @@ spelling Kinfixl = "infixl"
 spelling Kinfixr = "infixr"
 spelling Kinfix = "infix"
 spelling Kprefix = "prefix"
+spelling KMacro = "Macro"
+spelling KElab = "Elab"
+spelling KScriptTy = "scriptTy"
+spelling KElabScript = "[elaborator script]"
+spelling KElabPure = "Pure"
+spelling KElabBind = "Bind"
+spelling KElabAp = "Ap"
+spelling KElabMap = "Map"
+spelling KElabQuote = "Quote"
+spelling KElabCheck = "Check"
+spelling KElabFail = "Fail"
+spelling KElabGetFC = "GetFC"
 
 ||| The identifier's id in every session's table.
 public export
@@ -2058,10 +2082,22 @@ ordinal Kinfixl = 673
 ordinal Kinfixr = 674
 ordinal Kinfix = 675
 ordinal Kprefix = 676
+ordinal KMacro = 677
+ordinal KElab = 678
+ordinal KScriptTy = 679
+ordinal KElabScript = 680
+ordinal KElabPure = 681
+ordinal KElabBind = 682
+ordinal KElabAp = 683
+ordinal KElabMap = 684
+ordinal KElabQuote = 685
+ordinal KElabCheck = 686
+ordinal KElabFail = 687
+ordinal KElabGetFC = 688
 
 ||| Every Known at its position, the table `fromOrdinal` reads.
 public export
-fromOrdinalTable : Vector 677 Known
+fromOrdinalTable : Vector 689 Known
 fromOrdinalTable = fromList
   [ KDollar
   , KMinus
@@ -2740,12 +2776,24 @@ fromOrdinalTable = fromList
   , Kinfixr
   , Kinfix
   , Kprefix
+  , KMacro
+  , KElab
+  , KScriptTy
+  , KElabScript
+  , KElabPure
+  , KElabBind
+  , KElabAp
+  , KElabMap
+  , KElabQuote
+  , KElabCheck
+  , KElabFail
+  , KElabGetFC
   ]
 
 ||| The known identifier at an id, if the id is one.
 public export
 fromOrdinal : Int -> Maybe Known
-fromOrdinal i = if i < 0 then Nothing else (\f => fromOrdinalTable !! [<f]) <$> checkIndex 677 (integerToNat (cast i))
+fromOrdinal i = if i < 0 then Nothing else (\f => fromOrdinalTable !! [<f]) <$> checkIndex 689 (integerToNat (cast i))
 
 ||| 256-entry byte classification table: 1 iff the byte is an operator character.
 public export
@@ -3523,8 +3571,20 @@ knownClass Kinfixl = Lower
 knownClass Kinfixr = Lower
 knownClass Kinfix = Lower
 knownClass Kprefix = Lower
+knownClass KMacro = Upper
+knownClass KElab = Upper
+knownClass KScriptTy = Lower
+knownClass KElabScript = Other
+knownClass KElabPure = Upper
+knownClass KElabBind = Upper
+knownClass KElabAp = Upper
+knownClass KElabMap = Upper
+knownClass KElabQuote = Upper
+knownClass KElabCheck = Upper
+knownClass KElabFail = Upper
+knownClass KElabGetFC = Upper
 
 ||| The first id a text the vocabulary does not spell gets.
 public export
 knownCount : Int
-knownCount = 677
+knownCount = 689

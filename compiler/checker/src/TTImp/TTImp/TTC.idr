@@ -79,6 +79,8 @@ mutual
         = do tag 23; toBuf fc; toBuf t
     toBuf (IUnquote fc t)
         = do tag 24; toBuf fc; toBuf t
+    toBuf (IRunElab fc t)
+        = do tag 25; toBuf fc; toBuf t
 
     toBuf (IPrimVal fc y)
         = do tag 26; toBuf fc; toBuf y
@@ -171,6 +173,8 @@ mutual
                         pure (IQuoteDecl fc y)
                24 => do fc <- fromBuf; y <- fromBuf
                         pure (IUnquote fc y)
+               25 => do fc <- fromBuf; y <- fromBuf
+                        pure (IRunElab fc y)
 
                26 => do fc <- fromBuf; y <- fromBuf
                         pure (IPrimVal fc y)
@@ -351,6 +355,7 @@ mutual
     toBuf (Totality Total) = tag 6
     toBuf (Totality CoveringOnly) = tag 7
     toBuf (Totality PartialOK) = tag 8
+    toBuf Macro = tag 9
     toBuf (SpecArgs ns) = do tag 10; toBuf ns
     toBuf TCInline = tag 11
     toBuf NoInline = tag 12
@@ -368,6 +373,7 @@ mutual
                6 => pure (Totality Total)
                7 => pure (Totality CoveringOnly)
                8 => pure (Totality PartialOK)
+               9 => pure Macro
                10 => do ns <- fromBuf; pure (SpecArgs ns)
                11 => pure TCInline
                12 => pure NoInline
