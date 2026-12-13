@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Bjorn Pagen
 //! Shard-local reuse over a single snmalloc heap.
 
-use super::heap::{self, current};
+use super::heap::{self, Local, current};
 use crate::end;
 use core::ptr;
 
@@ -11,11 +11,16 @@ pub(crate) fn class_size(size: usize) -> usize {
     unsafe { heap::idris_sn_round(size) }
 }
 
-// Keep the allocator call and retry off a cache hit's stack.
-#[inline(never)]
 #[unsafe(export_name = "idris_rt_allocate")]
 pub(crate) unsafe extern "C" fn allocate(size: usize) -> *mut u8 {
-    let block = unsafe { heap::idris_sn_try_alloc((*current()).allocator, size) };
+    unsafe { allocate_on(current(), size) }
+}
+
+// Cache misses already hold the worker's context. Keep the allocator
+// call and retry off a cache hit's stack.
+#[inline(never)]
+unsafe fn allocate_on(local: *mut Local, size: usize) -> *mut u8 {
+    let block = unsafe { heap::idris_sn_try_alloc((*local).allocator, size) };
     if block.is_null() {
         return unsafe { exhausted(size) };
     }
@@ -24,7 +29,12 @@ pub(crate) unsafe extern "C" fn allocate(size: usize) -> *mut u8 {
 
 #[unsafe(export_name = "idris_rt_release")]
 pub(crate) unsafe extern "C" fn release(block: *mut u8) {
-    unsafe { heap::idris_sn_dealloc((*current()).allocator, block) }
+    unsafe { release_on(current(), block) }
+}
+
+#[inline]
+unsafe fn release_on(local: *mut Local, block: *mut u8) {
+    unsafe { heap::idris_sn_dealloc((*local).allocator, block) }
 }
 
 pub(crate) unsafe fn reallocate(block: *mut u8, size: usize) -> *mut u8 {
@@ -45,7 +55,7 @@ pub(crate) unsafe fn reallocate(block: *mut u8, size: usize) -> *mut u8 {
 // retain at most 4.375 MiB, drained before an out-of-memory decision.
 #[cfg(not(idris_rt_checked))]
 pub(super) mod cache {
-    use super::{current, heap, release};
+    use super::{Local, current, heap, release_on};
     use core::ptr;
 
     const CAPACITY: u32 = 4096;
@@ -64,19 +74,19 @@ pub(super) mod cache {
     }; BINS];
 
     #[inline(always)]
-    unsafe fn bin(size: usize) -> Option<*mut Bin> {
+    unsafe fn bin(local: *mut Local, size: usize) -> Option<*mut Bin> {
         let index = size.wrapping_sub(1) / size_of::<usize>();
         if index < BINS {
-            Some(unsafe { (&raw mut (*current()).bins).cast::<Bin>().add(index) })
+            Some(unsafe { (&raw mut (*local).bins).cast::<Bin>().add(index) })
         } else {
             None
         }
     }
 
     #[inline(always)]
-    pub(super) unsafe fn pop(size: usize) -> *mut u8 {
+    pub(super) unsafe fn pop(local: *mut Local, size: usize) -> *mut u8 {
         unsafe {
-            if let Some(bin) = bin(size) {
+            if let Some(bin) = bin(local, size) {
                 let head = (*bin).head;
                 if !head.is_null() {
                     (*bin).head = head.cast::<*mut u8>().read();
@@ -90,23 +100,24 @@ pub(super) mod cache {
 
     #[cold]
     #[inline(never)]
-    unsafe fn drain(bin: *mut Bin, keep: u32) {
+    unsafe fn drain(local: *mut Local, bin: *mut Bin, keep: u32) {
         unsafe {
             while (*bin).count > keep {
                 let head = (*bin).head;
                 (*bin).head = head.cast::<*mut u8>().read();
                 (*bin).count -= 1;
-                release(head);
+                release_on(local, head);
             }
         }
     }
 
     pub(in crate::memory) unsafe fn drain_all() {
-        let bins = unsafe { &raw mut (*current()).bins };
+        let local = unsafe { current() };
+        let bins = unsafe { &raw mut (*local).bins };
         for i in 0..BINS {
             unsafe {
                 let bin = bins.cast::<Bin>().add(i);
-                drain(bin, 0);
+                drain(local, bin, 0);
             }
         }
     }
@@ -122,9 +133,9 @@ pub(super) mod cache {
 
     #[cold]
     #[inline(never)]
-    unsafe fn flush(bin: *mut Bin, cell: *mut u8) {
+    unsafe fn flush(local: *mut Local, bin: *mut Bin, cell: *mut u8) {
         unsafe {
-            drain(bin, CAPACITY / 2);
+            drain(local, bin, CAPACITY / 2);
             stash(bin, cell);
         }
     }
@@ -132,15 +143,16 @@ pub(super) mod cache {
     #[inline(always)]
     pub(super) unsafe fn push(cell: *mut u8, size: usize) {
         unsafe {
-            let Some(bin) = bin(size) else {
-                return release(cell);
+            let local = current();
+            let Some(bin) = bin(local, size) else {
+                return release_on(local, cell);
             };
             // A transferred cell must go through snmalloc's remote queue.
-            if !heap::idris_sn_same_origin(current().cast(), cell) {
-                return release(cell);
+            if !heap::idris_sn_same_origin(local.cast(), cell) {
+                return release_on(local, cell);
             }
             if (*bin).count == CAPACITY {
-                return flush(bin, cell);
+                return flush(local, bin, cell);
             }
             stash(bin, cell);
         }
@@ -191,9 +203,10 @@ pub(super) unsafe fn cell_class(cell: *mut u8) -> usize {
 pub(super) unsafe fn new_block(size: usize) -> *mut u8 {
     #[cfg(not(idris_rt_checked))]
     unsafe {
-        let cached = cache::pop(size);
+        let local = current();
+        let cached = cache::pop(local, size);
         if cached.is_null() {
-            allocate(size)
+            allocate_on(local, size)
         } else {
             cached
         }
