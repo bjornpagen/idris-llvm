@@ -18,6 +18,7 @@ import UOp.Module
 import UOp.Op
 import UOp.Types
 import UOp.Wire
+import UOp.Pass.Demand
 import UOp.Pass.Layout
 
 %hide Prelude.(>>)
@@ -319,8 +320,8 @@ checkTailCallArgs env caller callee vis dirty stk reached idx (argId :: rest) = 
     whenST isCand (linkTailArg env caller calleeGs argId vis dirty stk reached)
   checkTailCallArgs env caller callee vis dirty stk reached (S idx) rest
 
-buildBorrowEnv : List FnGraph -> LayoutTable -> ST s (BorrowEnv s, Nat)
-buildBorrowEnv fns layouts = do
+buildBorrowEnv : Demands -> List FnGraph -> LayoutTable -> ST s (BorrowEnv s, Nat)
+buildBorrowEnv boundaries fns layouts = do
   (sumTbl, sumCap) <- buildSumLayoutTblST layouts
   let (fnMap, totP) = indexNames fns 0 smEmpty 0
   fnMetas <- newSTVec (length fns); origBorrow <- newSTBitSet totP; candBorrow <- newSTBitSet totP
@@ -345,7 +346,10 @@ buildBorrowEnv fns layouts = do
             whenJustST (findCtor cid si) (\c => whenST (not (ctorIsAtom c) && ctorTotalBytes c >= 8) (setBitST reuseSums sid)))
         _ => pure ())
     mRoot <- lookupST rgnTbl fg.root
-    initFnSlots sumTbl origBorrow candBorrow destr reuseSums pOff fg.params (maybe [] (.params) mRoot)
+    -- Every declaration contributes its existing loans. Only private
+    -- binders can become new loans, since all their callers are visible.
+    let candidates = if privateBoundary boundaries fg.fnName then maybe [] (.params) mRoot else []
+    initFnSlots sumTbl origBorrow candBorrow destr reuseSums pOff fg.params candidates
     _ <- pushSTVec fnMetas (MkFnBorrowMeta fg pOff pLen nCap nodeTbl rgnTbl mRoot destr); pure ())
   pure (MkBorrowEnv sumTbl fnMap fnMetas origBorrow candBorrow clearDeps clearWork clearInQ, totP)
   where
@@ -398,11 +402,11 @@ applyBorrowToFn candBorrow meta = do
 ||| Run interprocedural borrow inference on a module, returning the rewritten
 ||| module and the exact number of parameters promoted from `Owned` to `Borrow`.
 public export
-runBorrowInference : UIRModule -> LayoutTable -> (UIRModule, Nat)
-runBorrowInference mod layouts =
+runBorrowInference : Demands -> UIRModule -> LayoutTable -> (UIRModule, Nat)
+runBorrowInference boundaries mod layouts =
   if isNil mod.fns then (mod, 0)
   else runST (\s => do
-    (env, totP) <- buildBorrowEnv {s} mod.fns layouts
+    (env, totP) <- buildBorrowEnv {s} boundaries mod.fns layouts
     nFns <- lenSTVec env.fnMetas
     forRangeST 0 nFns (\fi => do
       mMeta <- readSTVec env.fnMetas fi

@@ -631,9 +631,10 @@ updateRegionInList : RegionNode -> List RegionNode -> List RegionNode
 updateRegionInList rn [] = [rn]
 updateRegionInList rn (x :: xs) = if x.rgnId == rn.rgnId then rn :: xs else x :: updateRegionInList rn xs
 
-prepareCalls : UIRModule -> (DropOrder, UIRModule)
-prepareCalls mod =
-  let tenv = moduleTypeEnv mod
+prepareCalls : Demands -> (DropOrder, UIRModule)
+prepareCalls demands =
+  let mod = demandProgram demands
+      tenv = moduleTypeEnv mod
       drops = computeDropMap tenv
       order = dropOrder tenv drops mod
       -- A closure or memo can own a resource absent from its result type.
@@ -643,7 +644,6 @@ prepareCalls mod =
       captured = case order of SilentDrops => False; ObservableDrops => any hiddenDrop mod.fns
   in (order, if isNil mod.fns || captured then mod
   else runST (\s => do
-    let demands = observeCalls mod
     fnsRef <- newSTRef {s} mod.fns
     whileFuelST (S (totalModuleParams mod.fns)) $ do
       curFns <- readSTRef fnsRef
@@ -703,7 +703,7 @@ prepareCalls mod =
 
 public export
 eliminateDeadParams : UIRModule -> UIRModule
-eliminateDeadParams = snd . prepareCalls
+eliminateDeadParams = snd . prepareCalls . observeCalls
 
 -- 4. Uniqueness promise verification (`in_place` / `Unique` parameter checks)
 
@@ -1017,9 +1017,12 @@ runMemoryModule order mod layouts borrowCnt =
 public export
 runMemoryPassWithStats : UIRModule -> LayoutTable -> (UIRModule, MemoryStats)
 runMemoryPassWithStats mod layouts =
-  let (order, stripped) = prepareCalls mod
+  -- Removing private slots and forwarding returns preserves the fixed
+  -- boundaries. Borrow inference must respect the same external callers.
+  let demands = observeCalls mod
+      (order, stripped) = prepareCalls demands
       mod0 = exposeTailCalls order stripped
-      (mod1, bCount) = runBorrowInference mod0 layouts
+      (mod1, bCount) = runBorrowInference demands mod0 layouts
   in runMemoryModule order mod1 layouts bCount
 
 public export
