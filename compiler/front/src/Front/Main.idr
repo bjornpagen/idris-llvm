@@ -102,10 +102,19 @@ addPkgIfPresent pkgName = do
     ((dir, ver) :: _) => addPackageDir (MkPackageDir pkgName ver dir)
     []                => pure ()
 
-configurePkgPaths : {auto c : Ref Ctxt Defs} -> SourceOptions -> Core ()
-configurePkgPaths cfg = do
+-- Both standard libraries may be absent while bootstrapping. Disabling
+-- the implicit Prelude import still allows explicit imports from either.
+configureLibraries : {auto c : Ref Ctxt Defs} -> SourceOptions -> Core ()
+configureLibraries cfg = do
   whenJust cfg.prefixDir $ \dir => setPrefix dir >> pkgGlobalDirectory >>= addPackageSearchPath
   traverse_ addPackageSearchPath cfg.pkgPaths
+  addPkgIfPresent "prelude"
+  addPkgIfPresent "base"
+
+configureInput : {auto c : Ref Ctxt Defs} -> SourceOptions -> Core ()
+configureInput cfg = do
+  configureLibraries cfg
+  when cfg.noPrelude $ updateSession { noprelude := True }
 
 errorToRefusal : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                  {auto o : Ref ROpts REPLOpts} -> SourceOptions -> Error -> Core FrontErr
@@ -122,10 +131,8 @@ withSession opts act = do c <- newRef Ctxt !initDefs; s <- newRef Syn initSyntax
 
 prepare : {auto c : Ref Ctxt Defs} -> SourceOptions -> String -> Core ModuleIdent
 prepare cfg inputPath = do
-    configurePkgPaths cfg
-    when cfg.noPrelude $ updateSession { noprelude := True }
+    configureInput cfg
     when cfg.totalDefault $ updateSession { totalReq := Total }
-    when (not cfg.noPrelude) $ addPkgIfPresent "prelude" >> addPkgIfPresent "base"
     traverse_ (\p => if p == "contrib" then addPkgIfPresent p else addPkgDir p anyBounds) cfg.packages
     let (dir, fname) = case cfg.sourceDir of
           Just sdir => (sdir, inputPath)
@@ -137,9 +144,7 @@ prepare cfg inputPath = do
 -- permission for an extern pragma in an application module.
 compileBinding : SourceOptions -> String -> RustPackage -> Core ()
 compileBinding cfg dir pkg = withSession (defaultOpts ErrorLvl) $ do
-  configurePkgPaths cfg
-  addPkgIfPresent "prelude"
-  addPkgIfPresent "base"
+  configureLibraries cfg
   parts <- traverse intern (forget (Data.String.split (== '.') pkg.rootModule))
   let root = nsAsModuleIdent (nsOf parts)
   setSourceDir (Just pkg.sourceRoot)
@@ -236,7 +241,7 @@ compileFile cfg inputs product inputPath buildDir = withSession (defaultOpts Err
 
 runPkgAction : SourceOptions -> PkgCommand -> String -> Core (Either FrontErr ())
 runPkgAction cfg cmd pkgFile = withSession (defaultOpts InfoLvl) $ do
-  configurePkgPaths cfg; when (not cfg.noPrelude) $ addPkgIfPresent "prelude"
+  configureInput cfg
   Idris.Package.processPackage cmd pkgFile; pure (Right ())
 
 resolveOutputPath : String -> IO String
