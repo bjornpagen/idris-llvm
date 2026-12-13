@@ -10,8 +10,8 @@
 //! outside the generation and build directories.
 
 use r2i_cargo::AdapterBuild;
-use r2i_contract::{Refusal, RefusalReason, WrapperVerifyReport};
-use r2i_idris::generate_chez_package;
+use r2i_contract::{HostKind, NativeDescriptor, Refusal, RefusalReason, WrapperVerifyReport};
+use r2i_idris::{GeneratedIdrisPackage, generate_chez_package, generate_runtime_package};
 use r2i_rust::generate_chez_crate;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,11 +28,9 @@ pub fn build_upstream_chez(
     let rust_dir = upstream_dir.join("rust-bridge");
     let rust_src = rust_dir.join("src");
     let lib_dir = upstream_dir.join("lib");
-    let prefix_dir = upstream_dir.join("prefix");
-    let pkg_dir = upstream_dir.join("idris-pkg");
     let rust_target_dir = upstream_dir.join("cargo-target");
 
-    for d in [&rust_src, &lib_dir, &prefix_dir, &pkg_dir] {
+    for d in [&rust_src, &lib_dir] {
         std::fs::create_dir_all(d).map_err(|e| {
             Refusal::new(
                 format!("cannot create upstream staging dir {}: {e}", d.display()),
@@ -132,8 +130,53 @@ pub fn build_upstream_chez(
     let staged_dylib = lib_dir.join(&dylib_filename);
     std::fs::copy(&built_dylib, &staged_dylib).map_err(io_fail)?;
 
-    // Generate and install Idris 2 package on stock Idris 2 + Chez.
     let gen_idris = generate_chez_package(contract, &generated_rust.lib_stem)?;
+    install(build, &upstream_dir, gen_idris)?;
+    std::fs::remove_dir_all(rust_target_dir).map_err(io_fail)?;
+    Ok(report)
+}
+
+/// Link the verified provider into the one support image loaded by Chez.
+/// No provider gets a private reactor or a second allocator.
+pub fn build_hosted_owner(
+    build: &AdapterBuild<'_>,
+    root: &Path,
+    staging: &Path,
+    archive: &Path,
+    leaves: &[NativeDescriptor],
+) -> Result<(), Refusal> {
+    let upstream = staging.join("upstream");
+    let lib_dir = upstream.join("lib");
+    std::fs::create_dir_all(&lib_dir).map_err(io_fail)?;
+    let link = Command::new("sh")
+        .arg(root.join("tools/chez-support.sh"))
+        .arg(&lib_dir)
+        .arg(archive)
+        .output()
+        .map_err(io_fail)?;
+    if !link.status.success() {
+        return Err(Refusal::new(
+            "cannot compose the Chez runtime and the verified provider",
+            archive.display().to_string(),
+            RefusalReason::BuildFailed,
+            "build the pinned shared runtime and its Chez support archive",
+        )
+        .with_notes(vec![String::from_utf8_lossy(&link.stderr).into_owned()]));
+    }
+    let package = generate_runtime_package(build.contract, leaves, HostKind::StockChez);
+    install(build, &upstream, package)
+}
+
+fn install(
+    build: &AdapterBuild<'_>,
+    upstream_dir: &Path,
+    gen_idris: GeneratedIdrisPackage,
+) -> Result<(), Refusal> {
+    let tools = build.tools;
+    let lib_dir = upstream_dir.join("lib");
+    let prefix_dir = upstream_dir.join("prefix");
+    let pkg_dir = upstream_dir.join("idris-pkg");
+    std::fs::create_dir_all(&prefix_dir).map_err(io_fail)?;
     let ipkg_path = gen_idris.write_to(&pkg_dir).map_err(io_fail)?;
 
     let stock_libdir = detect_stock_idris_libdir(&tools.idris2)?;
@@ -197,8 +240,7 @@ exec "$@"
 "#;
     std::fs::write(upstream_dir.join("with-package.sh"), env_sh).map_err(io_fail)?;
 
-    std::fs::remove_dir_all(rust_target_dir).map_err(io_fail)?;
-    Ok(report)
+    Ok(())
 }
 
 fn detect_stock_idris_libdir(idris2: &Path) -> Result<PathBuf, Refusal> {

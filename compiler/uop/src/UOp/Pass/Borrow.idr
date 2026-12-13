@@ -348,7 +348,7 @@ buildBorrowEnv boundaries fns layouts = do
     mRoot <- lookupST rgnTbl fg.root
     -- Every declaration contributes its existing loans. Only private
     -- binders can become new loans, since all their callers are visible.
-    let candidates = if privateBoundary boundaries fg.fnName then maybe [] (.params) mRoot else []
+    let candidates = if canInferBorrow boundaries fg.fnName then maybe [] (.params) mRoot else []
     initFnSlots sumTbl origBorrow candBorrow destr reuseSums pOff fg.params candidates
     _ <- pushSTVec fnMetas (MkFnBorrowMeta fg pOff pLen nCap nodeTbl rgnTbl mRoot destr); pure ())
   pure (MkBorrowEnv sumTbl fnMap fnMetas origBorrow candBorrow clearDeps clearWork clearInQ, totP)

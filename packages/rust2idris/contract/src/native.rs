@@ -4,8 +4,8 @@
 //! Compact compiler projection of the measured native wrapper ABI.
 
 use crate::{
-    AbiScalar, FrameObservation, NativeDescriptor, NativeOperand, NativeResult, NativeScalar,
-    ParamContract, ReturnContract, ScalarTy, SealedContract, VerifiedOperation,
+    AbiScalar, FrameObservation, FutureOutput, NativeDescriptor, NativeOperand, NativeResult,
+    NativeScalar, ParamContract, ReturnContract, ScalarTy, SealedContract, VerifiedOperation,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -19,9 +19,14 @@ pub enum Entry {
     Wait,
     Request,
     Cancel,
+    Close,
 }
 
 impl Entry {
+    pub fn writes_receipt(self) -> bool {
+        matches!(self, Self::Poll | Self::Wait | Self::Request | Self::Cancel)
+    }
+
     fn suffix(self) -> &'static str {
         match self {
             Self::Digest | Self::Direct => "",
@@ -30,6 +35,7 @@ impl Entry {
             Self::Wait => "_wait",
             Self::Request => "_request",
             Self::Cancel => "_cancel",
+            Self::Close => "_close",
         }
     }
 
@@ -74,6 +80,9 @@ impl<'a> Leaf<'a> {
             ty: ScalarTy::U64,
         }];
         let entries: &[Entry] = match op.returns {
+            ReturnContract::Owner(FutureOutput::Open { .. }) => {
+                &[Start, Poll, Wait, Request, Cancel, Close]
+            }
             ReturnContract::Owner(_) => &[Start, Poll, Wait, Request, Cancel],
             _ => &[Direct],
         };
@@ -151,7 +160,7 @@ impl NativeDescriptor {
         for arg in &self.operands {
             match *arg {
                 NativeOperand::Copy(s) => args.push(s.into()),
-                NativeOperand::BorrowedSlice => {
+                NativeOperand::BorrowedSlice | NativeOperand::Receipt => {
                     args.extend([Transport::Buffer, Transport::Scalar(AbiScalar::I64)]);
                 }
             }
@@ -197,7 +206,7 @@ pub fn imports(
                 | (u8::from(f.has_tail_call) << 2),
         );
     }
-    let mut out = b"R2I\x01".to_vec();
+    let mut out = b"R2I\x02".to_vec();
     text(&mut out, &contract.target.llvm_target);
     text(&mut out, &contract.contract_sha256);
     text(&mut out, archive);

@@ -11,6 +11,7 @@ import Data.List
 import Data.Maybe
 import Data.String
 import Data.SortedMap
+import Concurrent.Parallel
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -386,13 +387,6 @@ buildReuseTableST sumTbl sumCap layouts = do
       insertST tbl si.sumId (MkSumReuseInfoST si cm unif))
   pure tbl
 
-popcount64 : Bits64 -> Nat
-popcount64 m = go 64 m 0
-  where
-    go : Nat -> Bits64 -> Nat -> Nat
-    go Z _ acc = acc
-    go (S k) v acc = if v == 0 then acc else go k (prim__shr_Bits64 v 1) (if prim__and_Bits64 v 1 /= 0 then S acc else acc)
-
 reuseUnchangedMaskST : STTable s UOpNode -> UOpId -> UOpNode -> ST s Bits64
 reuseUnchangedMaskST nodeTbl deadId conNd = case conNd.arg of ArgCon sid cid _ => go sid cid 0 conNd.src 0; _ => pure 0
   where
@@ -438,10 +432,36 @@ turnDropToResetST env dropNd = do
   insertST env.nodeTbl dropNd.nodeId ({ instr := InstReset, ty := TReuseTok } dropNd)
   modifySTRef env.counters.dropsRef (\d => minus d 1); modifySTRef env.counters.resetsRef S
 
-rewriteConToReuseST : FnMutEnv s -> UOpId -> UOpId -> UOpNode -> ST s ()
-rewriteConToReuseST env deadId tokId conNd = case conNd.arg of
+-- The chosen mask is also the rewrite's exact field certificate. It
+-- stays with the constructor while the two regions are being paired.
+record Candidate where
+  constructor Reusable
+  node : UOpNode
+  mask : Bits64
+
+consider : FnMutEnv s -> UOpId -> STRef s (List Candidate) -> UOpNode -> ST s ()
+consider env dead choices n = do
+  mask <- reuseUnchangedMaskST env.nodeTbl dead n
+  modifySTRef choices (\cs => case cs of
+    [] => [Reusable n mask]
+    c :: _ => if mask == 0 then cs
+              else if c.mask == 0 then [Reusable n mask]
+              else Reusable n mask :: cs)
+
+-- Single candidates need no score. Competing masks are immutable
+-- machine words. Prefer the earlier statement on a tie, since the
+-- pool was accumulated in reverse order.
+choose : List Candidate -> Maybe Candidate
+choose [] = Nothing
+choose [only] = Just only
+choose cs@(c :: _ :: _) =
+  let scores = mapOrdered countBits64 (map (.mask) cs)
+  in Just (fst (foldl (\old, new => if snd new >= snd old then new else old)
+                   (c, 0) (zip cs scores)))
+
+rewriteConToReuseST : FnMutEnv s -> UOpId -> Candidate -> ST s ()
+rewriteConToReuseST env tokId (Reusable conNd mask) = case conNd.arg of
   ArgCon sid cid _ => do
-    mask <- reuseUnchangedMaskST env.nodeTbl deadId conNd
     insertST env.nodeTbl conNd.nodeId ({ instr := InstReuse sid cid mask, src := tokId :: conNd.src } conNd)
     modifySTRef env.counters.reusesRef S
   _ => pure ()
@@ -465,7 +485,7 @@ pairSameRegionST env reuseTbl rgnId = do
           _ <- pushSTVec pool (i, s); pure ())))
     hd <- readSTRef hasDropRef; hc <- readSTRef hasConRef
     whenST (hd && hc) $ do
-      bestRef <- newSTRef (the (Maybe (UOpNode, Nat)) Nothing); writeSTRef idxRef 0
+      choices <- newSTRef []; writeSTRef idxRef 0
       forEachST rn.stmts (\s => do
         i <- readSTRef idxRef; writeSTRef idxRef (S i)
         mNd <- lookupST env.nodeTbl s
@@ -477,18 +497,14 @@ pairSameRegionST env reuseTbl rgnId = do
               whenJustST mBytes (\bytes => do
                 mPool <- lookupST consBySize bytes
                 whenJustST mPool (\pool => do
-                  writeSTRef bestRef Nothing; pLen <- lenSTVec pool
+                  writeSTRef choices []; pLen <- lenSTVec pool
                   forRangeST 0 pLen (\pi => do
                     mEntry <- readSTVec pool pi
                     whenJustST mEntry (\(j, cId) => whenST (j > i) $ do
                       mCNd <- lookupST env.nodeTbl cId
-                      whenJustST mCNd (\cNd => whenST (cNd.op == OpCon) $ do
-                        mask <- reuseUnchangedMaskST env.nodeTbl xId cNd
-                        let sc = popcount64 mask
-                        b <- readSTRef bestRef
-                        whenST (maybe True (\(_, bsc) => sc > bsc) b) (writeSTRef bestRef (Just (cNd, sc))))))
-                  mBest <- readSTRef bestRef
-                  whenJustST mBest (\(conNd, _) => turnDropToResetST env dropNd >> rewriteConToReuseST env xId dropNd.nodeId conNd))))))))
+                      whenJustST mCNd (\cNd => whenST (cNd.op == OpCon) (consider env xId choices cNd))))
+                  mBest <- map choose (readSTRef choices)
+                  whenJustST mBest (\con => turnDropToResetST env dropNd >> rewriteConToReuseST env dropNd.nodeId con))))))))
 
 switchArmTargetsST : FnMutEnv s -> STBitSet s -> RegionId -> ST s (List RegionId)
 switchArmTargetsST env dedupBs rgnId = do
@@ -507,19 +523,15 @@ switchArmTargetsST env dedupBs rgnId = do
           _ => pure []
         Nothing => pure []
 
-findBestConInArmST : FnMutEnv s -> STTable s (SumReuseInfoST s) -> Nat -> UOpId -> List UOpId -> ST s (Maybe UOpId)
+findBestConInArmST : FnMutEnv s -> STTable s (SumReuseInfoST s) -> Nat -> UOpId -> List UOpId -> ST s (Maybe Candidate)
 findBestConInArmST env reuseTbl targetBytes deadId stmts = do
-  bestRef <- newSTRef (the (Maybe (UOpId, Nat)) Nothing)
+  choices <- newSTRef []
   forEachST stmts (\s => do
     mCNd <- lookupST env.nodeTbl s
     whenJustST mCNd (\cNd => do
       mSz <- conReuseBytesST reuseTbl cNd
-      whenST (mSz == Just targetBytes) $ do
-        mask <- reuseUnchangedMaskST env.nodeTbl deadId cNd
-        let sc = popcount64 mask
-        b <- readSTRef bestRef
-        whenST (maybe True (\(_, bsc) => sc > bsc) b) (writeSTRef bestRef (Just (s, sc)))))
-  map (map Builtin.fst) (readSTRef bestRef)
+      whenST (mSz == Just targetBytes) (consider env deadId choices cNd)))
+  map choose (readSTRef choices)
 
 -- Cross-region switch-arm Drop(Full, x) -> Reset(x) + arm Reuse + sibling Drop(MaybeToken).
 -- Resolve each arm separately because constructors of a sum can differ in size.
@@ -555,7 +567,7 @@ pairCrossRegionST env reuseTbl dedupBs seenBs hasRBs workVec orderVec rgnId = do
                                   Just tb => findBestConInArmST env reuseTbl tb xId crn.stmts
                                   Nothing => pure Nothing
                         case mHit of
-                          Just conId => insertST direct cr conId >> setBitST hasRBs cr
+                          Just con => insertST direct cr con >> setBitST hasRBs cr
                           Nothing => do
                             subArms <- switchArmTargetsST env dedupBs cr
                             forEachST (reverse subArms) (\sa => do _ <- pushSTVec workVec sa; pure ()))
@@ -582,7 +594,7 @@ pairCrossRegionST env reuseTbl dedupBs seenBs hasRBs workVec orderVec rgnId = do
                     Just cr => do
                       mDir <- lookupST direct cr
                       case mDir of
-                        Just conId => do mCNd <- lookupST env.nodeTbl conId; whenJustST mCNd (rewriteConToReuseST env xId tokId)
+                        Just con => rewriteConToReuseST env tokId con
                         Nothing => do
                           hr <- testBitST hasRBs cr
                           ifST hr

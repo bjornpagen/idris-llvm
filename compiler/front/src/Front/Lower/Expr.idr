@@ -115,15 +115,15 @@ mutual
     let (capTm0, capVals) = abstractRuntimeLocals fc lenv prepLam
     capTm <- toFullNames capTm0
     let capTys = map snd capVals
-        capKey = termKey capTm ++ "|" ++ show capTys
+        capKey = termKey capTm
     st <- get LSt
     let mems = fromMaybe [] (lookup (cast sid) st.polyMems)
-    case find (\m => termKey m.pmCapTm ++ "|" ++ show m.pmCapTys == capKey) mems of
+    case find (\m => m.pmCapTys == capTys && m.pmCapKey == capKey) mems of
       Just m  => ok (emitCon sid m.pmCtorId (map fst capVals) b0)
       Nothing => do
         let cid = length mems
         cn <- intern ("PolyMem_" ++ show sid ++ "_" ++ show cid)
-        let newMem  = MkPolyMember cid capTm capTys fc
+        let newMem  = MkPolyMember cid capTm capKey capTys fc
             newCtor = MkCtorInfo (UN (Basic cn)) cid (length capTys) (replicate (length capTys) False) capTys False
             sinfo'  = case lookup (cast sid) st.sumInfos of
                         Just si => { ctors $= (++ [newCtor]) } si

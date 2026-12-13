@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 
-//! Native Rust import adapter. The generated leaf specializes these functions.
-//! The runtime archive supplies the single owner, gate and platform driver.
+//! Both hosts specialize this adapter. A ticket stays on the reactor
+//! thread that admitted it, while a notification may cross threads.
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -22,6 +22,9 @@ use core::{
 };
 
 unsafe extern "C" {
+    fn idris_rt_reactor_attach() -> i32;
+    fn idris_rt_allocate(bytes: usize) -> *mut u8;
+    fn idris_rt_release(block: *mut u8);
     fn idris_rt_reactor_start(
         op: *const u8,
         methods: *const Methods,
@@ -29,24 +32,57 @@ unsafe extern "C" {
         key: *mut u64,
     ) -> i32;
     fn idris_rt_reactor_step(op: *const u8, key: u64, action: Action, output: *mut u8) -> i32;
-    fn idris_rt_reactor_wake();
+    fn idris_rt_reactor_wake(key: u64);
     fn idris_rt_panic() -> !;
 }
 
-// The process gate outlives every clone. A wake carries no authority to
-// select a continuation and can never reach freed task storage.
-fn parent(_: *const ()) -> RawWaker {
+/// A snapshot owned by the future. Neither a movable Scheme object nor
+/// a borrowed native buffer address survives the call that created it.
+pub struct Input {
+    data: *mut u8,
+    len: usize,
+}
+
+impl Input {
+    #[inline]
+    pub fn copy(bytes: &[u8]) -> Option<Self> {
+        unsafe {
+            if idris_rt_reactor_attach() != 0 {
+                return None;
+            }
+            let data = idris_rt_allocate(bytes.len().max(1));
+            ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+            Some(Self { data, len: bytes.len() })
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+impl Drop for Input {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe { idris_rt_release(self.data) }
+    }
+}
+
+// A clone carries only a never-reused key. Even a wake after the owning
+// shard has shut down cannot reference its former storage.
+fn parent(key: *const ()) -> RawWaker {
     RawWaker::new(
-        ptr::null(),
+        key,
         &RawWakerVTable::new(parent, wake, wake, |_| {}),
     )
 }
-fn wake(_: *const ()) {
-    unsafe { idris_rt_reactor_wake() }
+fn wake(key: *const ()) {
+    unsafe { idris_rt_reactor_wake(key.addr() as u64) }
 }
 
-unsafe extern "C" fn poll<F: Future>(data: *mut u8) -> bool {
-    let waker = unsafe { Waker::from_raw(parent(ptr::null())) };
+unsafe extern "C" fn poll<F: Future>(data: *mut u8, key: u64) -> bool {
+    let waker = unsafe { Waker::from_raw(parent(ptr::without_provenance(key as usize))) };
     let future = unsafe { Pin::new_unchecked(&mut *data.cast::<F>()) };
     match future.poll(&mut Context::from_waker(&waker)) {
         Poll::Pending => false,
@@ -102,6 +138,10 @@ impl<T: 'static> Operation<T> {
         &'static self,
         future: F,
     ) -> Result<Ticket<T>, i32> {
+        let error = unsafe { idris_rt_reactor_attach() };
+        if error != 0 {
+            return Err(error);
+        }
         let methods = const {
             &Methods {
                 input: size_of::<F>(),

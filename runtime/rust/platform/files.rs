@@ -64,8 +64,11 @@ impl OpenFile {
             b"w" => (Access::Truncate, c"w"),
             _ => return Err(libc::EINVAL),
         };
-        let pipe =
-            ptr::NonNull::new(unsafe { libc::popen(command, mode.as_ptr()) }).ok_or_else(errno)?;
+        let launch = || ptr::NonNull::new(unsafe { libc::popen(command, mode.as_ptr()) }).ok_or_else(errno);
+        #[cfg(target_os = "linux")]
+        let pipe = unsafe { super::local::with_child_cpus(launch) }?;
+        #[cfg(not(target_os = "linux"))]
+        let pipe = launch()?;
         let fd = unsafe { libc::fileno(pipe.as_ptr()) };
         if fd < 0 {
             let error = errno();

@@ -10,10 +10,10 @@
 //!   (`Fin n`, live `Window n k`, `before`), typed `BoundaryError` vs domain absence/errors, and sealed
 //!   linear continuations for Rust-owned opaque handles.
 
-use r2i_contract::native::Entry;
+use r2i_contract::native::{Entry, Transport};
 use r2i_contract::{
-    HandleFamily, NativeDescriptor, ParamContract, Refusal, ReturnContract, ScalarTy,
-    SealedContract, VerifiedOperation,
+    HandleFamily, HostKind, NATIVE_BUFFER_HEADER_BYTES, NativeDescriptor, ParamContract, Refusal,
+    ReturnContract, ScalarTy, SealedContract, VerifiedOperation,
 };
 use std::fmt::Write as _;
 mod owner;
@@ -59,26 +59,79 @@ pub fn generate_chez_package(
     }))
 }
 
-pub fn generate_native_package(
+/// Both runtime hosts use the same measured leaf functions. The Chez
+/// transport supplies the space occupied by the native buffer header.
+pub fn generate_runtime_package(
     contract: &SealedContract,
     leaves: &[NativeDescriptor],
+    host: HostKind,
 ) -> GeneratedIdrisPackage {
-    package(contract, "Native", |name| {
+    let hosted = host == HostKind::StockChez;
+    let offset = if hosted {
+        NATIVE_BUFFER_HEADER_BYTES
+    } else {
+        0
+    };
+    package(contract, if hosted { "Chez" } else { "Native" }, |name| {
         let mut s = format!("module {name}\n\n");
         if needs_utf8_buf_helper(contract) {
             s.push_str("import Data.Buffer\nimport Data.String\n");
-        } else if needs_sized_buffers(contract) {
+        } else if needs_sized_buffers(contract) || owner::present(contract) {
             s.push_str("import Data.Buffer\n");
         }
         s.push_str("\n%default total\n\n");
         emit_utf8_helper(&mut s, contract);
+        if hosted && (needs_sized_buffers(contract) || needs_utf8_buf_helper(contract)) {
+            let _ = writeln!(
+                s,
+                "%foreign \"scheme,chez:(lambda (src n) (let ((b (make-bytevector (+ {offset} n)))) (bytevector-copy! src 0 b {offset} n) b))\"\nwithHeader : Buffer -> Int64 -> Buffer\n"
+            );
+        }
         for leaf in leaves {
             let prim = leaf.primitive();
             let ret = leaf.output().idris();
             let args = leaf.args();
             let sig: String = args.iter().map(|t| format!("{} -> ", t.idris())).collect();
             let pat: String = (0..args.len()).map(|i| format!(" a{i}")).collect();
-            let _ = writeln!(s, "%extern {prim} : {sig}PrimIO {ret}\n");
+            if hosted {
+                let symbol = &leaf.symbol_name;
+                if leaf.entry == Entry::Wait {
+                    // A moving collection may run on a different Scheme thread
+                    // while the owner waits. Unpin on every dynamic exit.
+                    let _ = writeln!(
+                        s,
+                        "%foreign \"scheme,chez:(lambda (key out n) (dynamic-wind (lambda () (lock-object out)) (lambda () ((foreign-procedure __collect_safe \\\"{symbol}\\\" (unsigned-64 u8* integer-64) unsigned-64) key out n)) (lambda () (unlock-object out))))\"\n{prim} : {sig}PrimIO {ret}\n"
+                    );
+                } else {
+                    let wrap = !leaf.entry.writes_receipt()
+                        && args.iter().any(|a| matches!(a, Transport::Buffer));
+                    let name = if wrap {
+                        format!("linked_{prim}")
+                    } else {
+                        prim.clone()
+                    };
+                    let _ = writeln!(
+                        s,
+                        "%foreign \"C:{symbol},libidris2_support\"\n{name} : {sig}PrimIO {ret}\n"
+                    );
+                    if wrap {
+                        let params: String = args
+                            .iter()
+                            .enumerate()
+                            .map(|(i, t)| match t {
+                                Transport::Buffer => format!(" (withHeader a{i} a{})", i + 1),
+                                _ => format!(" a{i}"),
+                            })
+                            .collect();
+                        let _ = writeln!(
+                            s,
+                            "{prim} : {sig}PrimIO {ret}\n{prim}{pat} = {name}{params}\n"
+                        );
+                    }
+                }
+            } else {
+                let _ = writeln!(s, "%extern {prim} : {sig}PrimIO {ret}\n");
+            }
             let raw = match leaf.entry {
                 Entry::Digest => leaf.idris_name.clone(),
                 Entry::Direct => format!("raw_{}", leaf.idris_name),
@@ -89,7 +142,7 @@ pub fn generate_native_package(
                 "export\n{raw} : {sig}IO {ret}\n{raw}{pat} = primIO ({prim}{pat})\n"
             );
         }
-        owner::emit(&mut s, contract);
+        owner::emit(&mut s, contract, offset);
         s
     })
 }
@@ -494,7 +547,7 @@ checkBoundedPrefix {n} bytes k status with (k < S n) proof ok
         s.push_str("maxI64Nat : Nat\nmaxI64Nat = 9223372036854775807\n\n");
     }
 
-    if !contract.handles.is_empty() {
+    if contract.handles.iter().any(|h| h.owner_type.is_none()) {
         s.push_str(
             r#"||| Sealed completion receipt for a rank-2 scoped Rust-owned resource.
 export
@@ -503,7 +556,7 @@ data Closed : (0 r : Type) -> Type -> Type where
 
 "#,
         );
-        for h in &contract.handles {
+        for h in contract.handles.iter().filter(|h| h.owner_type.is_none()) {
             let _ = writeln!(
                 &mut s,
                 "export\ndata {} : (0 r : Type) -> Type where\n  Mk{} : AnyPtr -> {} r\n",

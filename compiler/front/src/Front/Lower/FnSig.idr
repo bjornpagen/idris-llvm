@@ -97,7 +97,7 @@ normCodSpine raw = do
       pure (Bind bfc x (Pi pfc rig info dom') (weaken sc'))
     _ => pure t
 
-ctorShellForCod : {auto c : Ref Ctxt Defs} -> FC -> Term vars -> Term [x] -> Core (Maybe (String, ClosedTerm))
+ctorShellForCod : {auto c : Ref Ctxt Defs} -> FC -> Term vars -> Term [x] -> Core (Maybe (List KeyNode, ClosedTerm))
 ctorShellForCod fc tm cod = do
   Just fullSh <- ctorShellFull fc tm | Nothing => pure Nothing
   let fullKey = termKey fullSh
@@ -105,7 +105,7 @@ ctorShellForCod fc tm cod = do
   sh <- go 1 fullSh fullKey targetKey
   pure (Just (fullKey, sh))
   where
-    go : Nat -> ClosedTerm -> String -> String -> Core ClosedTerm
+    go : Nat -> ClosedTerm -> List KeyNode -> List KeyNode -> Core ClosedTerm
     go d fullSh fullKey targetKey =
       let cand = trimShell fc d fullSh in
       if termKey cand == fullKey

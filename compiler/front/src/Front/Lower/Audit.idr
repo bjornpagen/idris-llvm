@@ -13,7 +13,6 @@ import Core.Name.Scoped
 import Core.Termination
 import Core.TT
 import Data.List
-import Libraries.Data.StringMap
 import Data.Maybe
 import Data.String
 import Front.Diag
@@ -167,7 +166,7 @@ isProofTermTrusted tm =
     let refs = getRefs (NS builtinNS (knownUN Kassert_total)) tm in
     if any id (values refs) then pure False else checkAll (keys refs)
   where
-    markUntrusted : String -> Core Bool
+    markUntrusted : Name -> Core Bool
     markUntrusted k = get LSt >>= \st => put LSt ({ trustedMap $= insert k False } st) >> pure False
 
     -- Generated functions can still be unchecked. Failure to establish
@@ -200,28 +199,27 @@ isProofTermTrusted tm =
       case lookup fullN seen of
         Just () => bfs ns seen
         Nothing => do
-          st <- get LSt; let k = canonicalNameKey fullN; seen' = insert fullN () seen
-          case lookup k st.trustedMap of
+          st <- get LSt; let seen' = insert fullN () seen
+          case lookup fullN st.trustedMap of
             Just True  => bfs ns seen'
             Just False => pure False
             Nothing => do
               defs <- get Ctxt
-              Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => markUntrusted k
+              Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => markUntrusted fullN
               if !(trustedDef fullN gd)
                 then bfs (keys (refersTo gd) ++ ns) seen'
-                else markUntrusted k
+                else markUntrusted fullN
 
     checkAll : List Name -> Core Bool
     checkAll [] = pure True
     checkAll (r :: rs) = do
       fullR <- toFullNames r; st <- get LSt
-      let k = canonicalNameKey fullR
-      case lookup k st.trustedMap of
+      case lookup fullR st.trustedMap of
         Just True  => checkAll rs
         Just False => pure False
         Nothing => do
           ok <- bfs [fullR] empty
-          st1 <- get LSt; put LSt ({ trustedMap $= insert k ok } st1)
+          st1 <- get LSt; put LSt ({ trustedMap $= insert fullR ok } st1)
           if ok then checkAll rs else pure False
 
 public export

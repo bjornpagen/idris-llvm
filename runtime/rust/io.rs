@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 
-//! The one executing Idris thread owns streams, handles and saved errno.
-//! The fault handler may also flush published bytes on standard output.
+//! File handles and saved errors belong to the calling shard. Only the
+//! process owner publishes standard output for its fault handler to flush.
 
 use crate::{
     end, memory, platform, start,
@@ -11,23 +11,25 @@ use crate::{
 use core::{
     ffi::{CStr, c_char},
     ptr,
-    sync::atomic::{AtomicI32, Ordering},
 };
 
 mod files;
 mod handles;
 mod output;
 mod streams;
-pub(crate) use handles::release_handles;
+pub(crate) use handles::{Table, release_handles};
 use handles::{Slot, keep, new_slot, slot};
 pub(crate) use output::{output_room, output_written, put_output, write_pending};
 
 pub(crate) const BUFFER_SIZE: usize = platform::PAGE;
 const NONE: i64 = -1;
-static ERRNO: AtomicI32 = AtomicI32::new(0);
 
 fn fail(code: i32) {
-    ERRNO.store(code, Ordering::Relaxed);
+    unsafe { (*handles::table()).error = code };
+}
+
+fn saved_error() -> i32 {
+    unsafe { (*handles::table()).error }
 }
 
 fn saved<T>(result: Result<T, i32>) -> Option<T> {
@@ -46,12 +48,12 @@ fn status(result: Result<(), i32>) -> i64 {
 
 #[unsafe(no_mangle)]
 extern "C" fn idris_rt_io_errno() -> i64 {
-    ERRNO.load(Ordering::Relaxed) as i64
+    saved_error() as i64
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn idris_rt_io_file_errno() -> i64 {
-    match ERRNO.load(Ordering::Relaxed) {
+    match saved_error() {
         libc::ENOENT => 2,
         libc::EACCES => 3,
         libc::EEXIST => 4,

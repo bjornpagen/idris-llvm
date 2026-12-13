@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: 0BSD
+version = 1
+module = "Rust.Portal"
+package = "rust-portal"
+
+[[import]]
+path = "pg_stream::Session::open"
+as = "openPortal"
+driver = "owner"
+result = "handle:Portal"
+
+[[import]]
+path = "pg_stream::Session::row"
+as = "readRow"
+driver = "owner"
+handle = "Portal"
+
+[[import]]
+path = "pg_stream::Session::commit"
+as = "commit"
+driver = "owner"
+handle = "Portal"
+
+[[import]]
+path = "pg_stream::live"
+as = "live"

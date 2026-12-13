@@ -316,11 +316,11 @@ executableLayoutArgs tp =
 
 ||| Default link flags across all CPU targets: single-pass ThinLTO O3 + lld everywhere (never mold).
 public export
-linkFlagsForTarget : TargetProfile -> String
-linkFlagsForTarget tp =
+linkFlagsForTarget : TargetProfile -> CpuGrant -> String
+linkFlagsForTarget tp grant =
   "--target=" ++ tp.hw.triple ++ case tp.arch of
     ArchWasm64 => " -nostdlib -Wl,--no-entry -Wl,--export-memory"
-    _ => " -flto=thin -fuse-ld=lld -Wl,--lto-O3 -Wl,--lto-CGO3 -Wl,--thinlto-jobs=all "
+    _ => " -flto=thin -fuse-ld=lld -Wl,--lto-O3 -Wl,--lto-CGO3 -Wl,--threads=" ++ show (processors grant) ++ " "
          ++ joinBy " " (executableLayoutArgs tp)
 
 backendKindLabel : CpuArch -> BackendKind -> String
@@ -409,6 +409,11 @@ Eq LtoCachePolicy where
   LtoCacheDisabled == LtoCacheDisabled = True
   _                == _                = False
 
+||| Static placement is independent of compilation parallelism. A domain
+||| receiving one CPU at startup still has the admission protocol.
+public export
+data ShardPolicy = SingleShard | AdmittedShards
+
 public export
 record CompileCli where
   constructor MkCompileCli
@@ -417,6 +422,7 @@ record CompileCli where
   targetId       : TargetId
   emit           : EmitKind
   cguPolicy      : CguPolicy
+  placement      : ShardPolicy
   checkedRuntime : Bool
   showStats      : Bool
   dumpLayout     : Bool
@@ -439,6 +445,7 @@ record RawCli where
   emit           : EmitKind
   emitExplicit   : Bool
   cguPolicy      : CguPolicy
+  placement      : ShardPolicy
   checkedRuntime : Bool
   showStats      : Bool
   dumpLayout     : Bool
@@ -448,7 +455,7 @@ record RawCli where
   rustPackages   : List String
 
 emptyRawCli : RawCli
-emptyRawCli = MkRawCli Nothing Nothing "" TgtHost EmitExe False CguAuto False False False True True LtoCacheDefault []
+emptyRawCli = MkRawCli Nothing Nothing "" TgtHost EmitExe False CguAuto AdmittedShards False False False True True LtoCacheDefault []
 
 stripPrefixStr : String -> String -> Maybe String
 stripPrefixStr pfx s =
@@ -464,6 +471,7 @@ usageText =
   ++ "  --emit=<exe|obj|llvm|asm|uir|metal|ptx>\n"
   ++ "  --emit-llvm, --emit-ir        Alias for --emit=llvm (single-module dump)\n"
   ++ "  --cgu=<auto|N>                Codegen unit shards (default: auto; 0=auto, 1=single)\n"
+  ++ "  --shards=<auto|1>             Admit native workers or specialize to one shard\n"
   ++ "  -o <path>                     Output file path\n"
   ++ "  --checked                     Link libidris_rt_checked.a (leak/UAF checks)\n"
   ++ "  --no-opt                      Disable LLVM O3 optimization\n"
@@ -496,7 +504,11 @@ parseCli args = go args emptyRawCli
                               BackendMetal => EmitMetal
                               BackendPTX   => EmitPtx
                               BackendLLVM  => r.emit
-              in Right (ActCompile (MkCompileCli inp r.outputPath r.targetId em r.cguPolicy
+                  placement = case tp.arch of
+                                ArchArm64 => r.placement
+                                ArchX86_64 => r.placement
+                                _ => SingleShard
+              in Right (ActCompile (MkCompileCli inp r.outputPath r.targetId em r.cguPolicy placement
                                       r.checkedRuntime r.showStats
                                       r.dumpLayout r.optimize r.enableLto r.ltoCache r.rustPackages))
 
@@ -508,6 +520,8 @@ parseCli args = go args emptyRawCli
     go ("--print-target-triple" :: rest) r = go rest ({ query := Just QueryTargetTriple } r)
     go ("--print-link-flags" :: rest) r    = go rest ({ query := Just QueryLinkFlags } r)
     go ("--checked" :: rest) r             = go rest ({ checkedRuntime := True } r)
+    go ("--shards=1" :: rest) r            = go rest ({ placement := SingleShard } r)
+    go ("--shards=auto" :: rest) r         = go rest ({ placement := AdmittedShards } r)
     go ("--rust-package" :: d :: rest) r   = go rest ({ rustPackages $= (++ [d]) } r)
     go ("--stats" :: rest) r               = go rest ({ showStats := True } r)
     go ("--dump-layout" :: rest) r         = go rest ({ dumpLayout := True } r)
@@ -898,6 +912,7 @@ record ToolchainPaths where
   llvmDir    : String
   runtimeDir : String
   gmpArchive : Maybe String
+  grant : CpuGrant
 
 public export
 record RustStack where
@@ -1042,7 +1057,6 @@ linkExeArgs opts progInputs builtInput =
                       , "-O" ++ ltoLvl
                       , "-Wl,--lto-O" ++ ltoLvl
                       , "-Wl,--lto-CGO" ++ ltoLvl
-                      , "-Wl,--thinlto-jobs=all"
                       ]
                       ++ thinLtoCacheArgs tp opts.ltoCacheDir
                  else []
@@ -1050,6 +1064,7 @@ linkExeArgs opts progInputs builtInput =
      , "--target=" ++ tp.hw.triple
      , "-Wno-override-module"
      , "-fuse-ld=lld"
+     , "-Wl,--threads=" ++ show (processors tc.grant)
      ]
      ++ ltoArg
      ++ tp.mitigationFlags
@@ -1215,6 +1230,15 @@ runStep : String -> List String -> IO (Either String String)
 runStep label args = runStepCommand label (escapeCmd args)
 
 export covering
+discoverGrant : String -> IO (Either String CpuGrant)
+discoverGrant runtime = do
+  Right report <- runStep "host CPU admission" [runtime ++ "/idris-llvm-jobs", "--grant"]
+    | Left err => pure (Left err)
+  pure $ case parseDecNat (trim report) of
+    Just (S n) => Right (PrimaryPlus n)
+    _ => Left "invalid or zero host CPU grant"
+
+export covering
 verifyRustPackage : String -> IO (Either String String)
 verifyRustPackage dir = runStep "Rust package verification" ["rust2idris", "verify", "--out", dir]
 
@@ -1277,7 +1301,7 @@ writeAllShards ((w, ir) :: rest) = do
 -- Lengths count Unicode scalar values on both sides. A filename can contain
 -- whitespace, quotes or a newline without changing the argument vector.
 jobRequest : DriverOptions -> List ParallelJob -> String
-jobRequest opts jobs = "IJ2\n0:" ++ environment ++ batch encodeJob jobs
+jobRequest opts jobs = "IJ2\n" ++ show (processors opts.toolchain.grant) ++ ":" ++ environment ++ batch encodeJob jobs
   where
     field : String -> String
     field s = show (length s) ++ ":" ++ s

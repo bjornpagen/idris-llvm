@@ -34,10 +34,14 @@ fn external(name: &str) -> bool {
             | "memcmp"
             | "bcmp"
             | "idris_rt_panic"
+            | "idris_rt_allocate"
+            | "idris_rt_release"
             | "idris_rt_reactor_start"
+            | "idris_rt_reactor_attach"
             | "idris_rt_reactor_step"
             | "idris_rt_reactor_wake"
             | "idris_rt_reactor_adopt"
+            | "idris_rt_reactor_connect"
             | "idris_rt_reactor_close"
             | "idris_rt_reactor_disarm"
             | "idris_rt_reactor_timer"
@@ -121,11 +125,20 @@ fn graph(text: &str, frames: &Frames, exports: &Exports) -> Result<(), Refusal> 
             // Only adapter entries can enter the owner. Callbacks cannot
             // start another task or reenter dispatch through another export.
             let allowed = match callee {
-                "idris_rt_reactor_start" => matches!(exports.get(caller), Some(Entry::Start)),
-                "idris_rt_reactor_step" => matches!(
-                    exports.get(caller),
-                    Some(Entry::Poll | Entry::Wait | Entry::Request | Entry::Cancel)
-                ),
+                "idris_rt_allocate" => matches!(exports.get(caller), Some(Entry::Start)),
+                "idris_rt_reactor_start" | "idris_rt_reactor_attach" | "idris_rt_reactor_step" => {
+                    matches!(
+                        exports.get(caller),
+                        Some(
+                            Entry::Start
+                                | Entry::Poll
+                                | Entry::Wait
+                                | Entry::Request
+                                | Entry::Cancel
+                                | Entry::Close
+                        )
+                    )
+                }
                 _ => {
                     !exports.contains_key(callee)
                         && (frames.contains_key(callee)

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: 0BSD
+[workspace]
+members = ["driver"]
+
+[package]
+name = "async-postgres-workload"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "0BSD"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+pg_stream = { path = "driver" }

@@ -20,7 +20,7 @@ pub(crate) use native::cells_held;
 pub(crate) use {
     crate::end::oom,
     counting::drop_leaf,
-    heap::{initialise, reserve_first},
+    heap::{Local, initialise, reserve_first, current, detach, drain, idris_rt_reactor_attach},
     native::{allocate, class_size, free_cell, grow_cell, reallocate, release},
 };
 #[cfg(not(target_arch = "wasm64"))]

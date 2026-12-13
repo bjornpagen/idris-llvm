@@ -8,10 +8,12 @@ import Algebra
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
+import Core.Directory
 import Core.FC
 import Core.Name
 import Core.Name.Namespace
 import Core.Name.Scoped
+import Core.Options
 import Core.TT
 import Core.TT.Binder
 import Core.TT.Term
@@ -92,14 +94,14 @@ record FnLookupRes where
   constructor MkFnLookupRes
   lInUser : Bool
   lCallFc : Maybe FC
-  lKey    : String
+  lKey    : SpecKey
   lHit    : Maybe SpecStatus
   lStack  : SpecStack
 
-rejectSpec : String -> FrontErr -> LowerM FnInfo
+rejectSpec : SpecKey -> FrontErr -> LowerM FnInfo
 rejectSpec key err = do
   st <- get LSt
-  put LSt ({ fnMap $= insert key (SpecRejected err) } st)
+  put LSt ({ instances $= putSpec key (SpecRejected err) } st)
   failE err
 
 -- The key contains closed, normalized data. Report the call before
@@ -133,6 +135,22 @@ describeGrowth nm ty sas env args slot prev next = do
       _ => ""
     rankChange _ _ = ""
 
+-- A matching spelling in a project, a shadow package or a build directory
+-- is an ordinary function. The installed origin only selects a candidate.
+-- Defunctionalization still checks the recursion and the complete worker.
+scheduledRoot : {auto c : Ref Ctxt Defs} -> Name -> FC -> Nat -> Core (Maybe String)
+scheduledRoot nm loc@(MkFC (PhysicalIdrSrc source) _ _) i = do
+  let Just symbol = (case (show nm, show source) of
+        ("Concurrent.Parallel.mapOrdered", "Concurrent.Parallel") => Just (mapRoot i)
+        ("Concurrent.Sharded.at", "Concurrent.Sharded") => Just (atRoot i)
+        _ => Nothing)
+    | _ => pure Nothing
+  Right (MkCheckedFile (OnDisk _) (InPackage pkg) _) <- nsToPath loc source
+    | _ => pure Nothing
+  installed <- libInstallDirectory "idris-concurrency-0.1.0"
+  pure (if pkg.name == "idris-concurrency" && pkg.dir == installed then Just symbol else Nothing)
+scheduledRoot _ _ _ = pure Nothing
+
 mutual
   cbs : LowerCallbacks
   -- Partial applications evaluate their supplied arguments eagerly. Request
@@ -148,20 +166,22 @@ mutual
     Just gdef <- lookupCtxtExact fullN defs.gamma
       | Nothing => failE (refuse RefUnsupported fc ("undefined function " ++ show fullN)
                             "ensure all referenced definitions are imported")
+    let inputs = map (\a => (a, operand a)) staticArgs
     MkFnLookupRes fnInUser effUserFc key mHit curStack <- do
       st <- get LSt
       let inU = isUserFC st.userMods gdef.location
           uFc = if inU then Nothing else if isUserFC st.userMods fc then Just fc else st.userCallFc
-          lK  = case uFc of
-                  Nothing => ""
-                  Just u => if isCrashCapableLib fullN gdef then "@" ++ show (fcToLoc u) else ""
-          k   = canonicalNameKey fullN ++ "[" ++ joinBy ";" (map showStaticArgKey staticArgs) ++ "]" ++ lK ++ (if execIO then "#io" else "")
-      pure (MkFnLookupRes inU uFc k (StringMap.lookup k st.fnMap) st.specStack)
+          site = do u <- uFc
+                    guard (isCrashCapableLib fullN gdef)
+                    let MkLoc file line col = fcToLoc u
+                    pure (file, line, col)
+          k = (fullN, execIO, site, map snd inputs)
+      pure (MkFnLookupRes inU uFc k (lookupSpec k st.instances) st.specStack)
     case mHit of
       Just (SpecResolved info) => ok info
       Just (SpecPending info)  => ok info
       Just (SpecRejected err)  => failE err
-      Nothing => case enterSpecialization fullN staticArgs curStack of
+      Nothing => case enterSpecialization fullN inputs curStack of
         Left (slot, prev, next) => do
           msg <- describeGrowth fullN gdef.type staticArgs lenv args slot prev next
           rejectSpec key (refuse RefPolymorphism (fromMaybe fc effUserFc) msg
@@ -191,13 +211,16 @@ mutual
                   let isCov = case gdef.totality.isCovering of IsCovering => True; _ => False
                   (info, saved) <- do
                     st1 <- get LSt
+                    candidate <- if isIOFn || fnInUser then pure Nothing else scheduledRoot fullN gdef.location st1.nextFn
                     let fnIdx   = st1.nextFn
-                        mangled = "idr_" ++ mangleIdent (show fullN) ++ (if isIOFn then "__io__f" else "__f") ++ show fnIdx
+                        mangled = case candidate of
+                          Just sym => sym
+                          Nothing => "idr_" ++ mangleIdent (show fullN) ++ (if isIOFn then "__io__f" else "__f") ++ show fnIdx
                         fnInfo  = MkFnInfo fnIdx mangled rtParams retTy
                         prev    = MkFnScopeSave st1.inUserCode st1.inDecEqCore st1.userCallFc st1.inCovering st1.curFnTy st1.curFnArity
                     when (st1.traceLower && mod (cast {to = Int} fnIdx) 1000 == 0) $
                       coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show fnIdx ++ " sums=" ++ show st1.nextSum ++ " " ++ show fullN))
-                    put LSt ({ nextFn := S fnIdx, fnMap $= insert key (SpecPending fnInfo)
+                    put LSt ({ nextFn := S fnIdx, instances $= putSpec key (SpecPending fnInfo)
                              , specStack := active, inUserCode := fnInUser
                              , inDecEqCore := isDecEqCoreNS fullN, userCallFc := effUserFc, inCovering := isCov
                              , curFnTy := Just gdef.type, curFnArity := length pmArgs
@@ -217,7 +240,7 @@ mutual
                   case res of
                     Left err => do
                       when st2.traceLower $
-                        coreLift (ignore $ fPutStrLn stderr ("[trace] while lowering " ++ key ++
+                        coreLift (ignore $ fPutStrLn stderr ("[trace] while lowering " ++ info.mangledName ++
                           " parameters=" ++ show pmArgs ++ " runtime=" ++ show rtParams ++ " at " ++ show fc))
                       rejectSpec key err
                     Right term@(_, _, builder) => do
@@ -225,7 +248,7 @@ mutual
                         Left berr => rejectSpec key (ErrIO ("internal builder error in " ++ info.mangledName ++ ": " ++ show berr))
                         Right fg  => do
                           st3 <- get LSt
-                          put LSt ({ fnMap $= insert key (SpecResolved info)
+                          put LSt ({ instances $= putSpec key (SpecResolved info)
                                    , premiseSites $= sitesFor info.fnIdx builder
                                    , fnGraphs $= insert (cast info.fnIdx) fg } st3)
                           ok info
@@ -251,7 +274,7 @@ mutual
       (Local fc Nothing 0 First :: map weaken acc) k
   feedPolyArgs fc env body (Right _ :: sp) [] acc k = feedPolyArgs fc env body sp [] acc k
 
-  lowerPolySite : String -> PolyApplySite -> List PolyMember -> LowerM ()
+  lowerPolySite : ApplyKey -> PolyApplySite -> List PolyMember -> LowerM ()
   lowerPolySite key site mems = do
     let rtTys = mapMaybe (\case Right t => Just t; Left _ => Nothing) site.paArgSpecs
         params = (TSum site.paPolySid, Owned) :: map (\t => (t, Owned)) rtTys
@@ -294,7 +317,7 @@ mutual
     st <- get LSt
     let pending = filter (\(k, s) =>
           let cnt = length (fromMaybe [] (lookup (cast s.paPolySid) st.polyMems))
-          in s.paDoneCnt /= cnt || isNothing (lookup (cast s.paFnIdx) st.fnGraphs)) (StringMap.toList st.polySites)
+          in s.paDoneCnt /= cnt || isNothing (lookup (cast s.paFnIdx) st.fnGraphs)) (SortedMap.toList st.polySites)
     case pending of
       [] => ok ()
       ((k, s) :: _) =>
@@ -342,10 +365,6 @@ verifyAllFns trace fnGraphs mod =
                       then ("@" ++ fg.fnName ++ ": " ++ show e ++ if trace then "\n" ++ show fg else "") :: errs
                       else errs
                 in go ix (S n) details rest
-
-private
-Ord Ty where
-  compare = compareTy
 
 -- A suspended memo owns its environment until it owns its result.
 -- Both states are possible at a store, even when the result is scalar.
@@ -520,7 +539,7 @@ lowerModule entry mainMod doTrace imports = do
         Program => map (map (const True)) (auditMain mainMod mainName mainDef))
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-          st0 = MkLowerState buf 0 empty empty emptyClosTable 0 empty empty NameMap.empty (mainMod :: buildMods) True False Nothing empty empty Nothing False doTrace Nothing 0 empty empty empty [] imports
+          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty NameMap.empty (mainMod :: buildMods) True False Nothing empty NameMap.empty Nothing False doTrace Nothing 0 empty empty empty [] imports
       ls <- newRef LSt st0
       bindL (ensureFnMode execIO mainDef.location mainName [] LNil []) $ \mainInfo =>
         bindL (entryFunction entry mainDef.location mainInfo) $ \(root, wrappers) =>

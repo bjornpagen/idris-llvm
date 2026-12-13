@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-//! A single span for the program thread. Its first mapping belongs to the
-//! stack and every later mapping to the allocator. No future page is committed.
+//! One lazily committed span backs the process heap. Each managed shard
+//! holds a lease on a pooled snmalloc allocator with a stable return address.
 
 use crate::{
     end,
     platform::{self, PAGE, Placed},
 };
-use core::{ffi::c_char, ptr};
+use core::{ffi::{c_char, c_void}, ptr};
 
 unsafe extern "C" {
     fn idris_sn_granule() -> usize;
     fn idris_sn_entry_size() -> usize;
     fn idris_sn_init(base: *mut u8, bytes: usize, limit: usize);
-    pub(super) fn idris_sn_try_alloc(size: usize) -> *mut u8;
-    pub(super) fn idris_sn_dealloc(block: *mut u8);
+    fn idris_sn_acquire() -> *mut c_void;
+    fn idris_sn_return(local: *mut c_void);
+    pub(super) fn idris_sn_drain();
+    pub(super) fn idris_sn_try_alloc(local: *mut c_void, size: usize) -> *mut u8;
+    pub(super) fn idris_sn_dealloc(local: *mut c_void, block: *mut u8);
+    #[cfg(not(idris_rt_checked))]
+    pub(super) fn idris_sn_same_origin(anchor: *const u8, block: *const u8) -> bool;
     pub(super) fn idris_sn_size(block: *mut u8) -> usize;
     pub(super) fn idris_sn_round(size: usize) -> usize;
 
@@ -37,10 +42,6 @@ unsafe extern "C" fn gmp_release(block: *mut u8, _: usize) {
     unsafe { super::release(block) }
 }
 
-// Apple prefetches a pointer when it shares the enclosing 4 GiB region
-// with its storage. Start on that boundary and place the map just below it.
-const REGION: usize = 1 << 32;
-
 struct Span {
     cursor: usize,
     end: usize,
@@ -54,14 +55,17 @@ fn round_up(bytes: usize, align: usize) -> usize {
 
 // The flat map covers its own reservation too. Only snmalloc knows the
 // granule size and entry layout for the current configuration.
-pub(crate) unsafe fn initialise(limit: usize) -> bool {
-    let (mut base, mut available) = platform::heap_span(REGION);
-    let address_limit = platform::address_space_limit();
+unsafe fn reserve(limit: usize) -> bool {
     let granule = unsafe { idris_sn_granule() };
+    // Align wide hosts on a 4 GiB prefetch boundary. Device applications
+    // can use a smaller gap, with only the allocator granule required.
+    let alignment = if cfg!(target_os = "ios") { granule } else { 1 << 32 };
+    let (mut base, mut available) = platform::heap_span(alignment);
+    let address_limit = platform::address_space_limit();
     let entry = unsafe { idris_sn_entry_size() };
     let whole = |bytes: usize| bytes & !(granule - 1);
     let map_size = |bytes: usize| round_up((bytes >> granule.trailing_zeros()) * entry, granule);
-    while available > REGION {
+    while available > alignment {
         let length = whole(available.min(address_limit));
         let mut map = map_size(length);
         loop {
@@ -71,7 +75,7 @@ pub(crate) unsafe fn initialise(limit: usize) -> bool {
             }
             map = covering;
         }
-        let start = round_up(map, REGION);
+        let start = round_up(map, alignment);
         if start >= available || map == 0 {
             return false;
         }
@@ -88,17 +92,132 @@ pub(crate) unsafe fn initialise(limit: usize) -> bool {
                     map + bytes,
                     limit,
                 );
-                __gmp_set_memory_functions(gmp_allocate, gmp_resize, gmp_release);
                 return true;
             },
             Placed::Refused => return false,
             Placed::Occupied => {
-                available -= REGION;
-                base += REGION;
+                available -= alignment;
+                base += alignment;
             }
         }
     }
     false
+}
+
+pub(crate) unsafe fn initialise(limit: usize) -> bool {
+    platform::local::initialise(on_exit, || unsafe {
+        if !reserve(limit) {
+            return false;
+        }
+        __gmp_set_memory_functions(gmp_allocate, gmp_resize, gmp_release);
+        true
+    }).is_ok()
+}
+
+// A worker's context is itself a local allocation. Its pagemap entry
+// witnesses the allocator of origin without enlarging any cell header.
+pub(crate) struct Local {
+    pub(super) allocator: *mut c_void,
+    pub(crate) frames: crate::frames::Stack,
+    pub(crate) reactor: *mut c_void,
+    pub(crate) stack_bytes: usize,
+    pub(crate) io: crate::io::Table,
+    #[cfg(target_os = "linux")]
+    pub(crate) placement: Option<platform::local::Placement>,
+    pub(crate) cleanup: Option<unsafe extern "C" fn()>,
+    #[cfg(not(idris_rt_checked))]
+    pub(super) bins: super::native::cache::Bins,
+}
+
+#[inline(always)]
+pub(crate) unsafe fn current() -> *mut Local {
+    unsafe { platform::local::current().cast() }
+}
+
+unsafe fn attach() -> Result<(), i32> {
+    unsafe {
+        if !current().is_null() {
+            return Ok(());
+        }
+        let allocator = idris_sn_acquire();
+        if allocator.is_null() {
+            return Err(libc::ENOMEM);
+        }
+        let ctx = idris_sn_try_alloc(allocator, size_of::<Local>()).cast::<Local>();
+        if ctx.is_null() {
+            idris_sn_return(allocator);
+            return Err(libc::ENOMEM);
+        }
+        ctx.write(Local {
+            allocator,
+            frames: crate::frames::EMPTY,
+            reactor: ptr::null_mut(),
+            stack_bytes: 0,
+            io: crate::io::Table::EMPTY,
+            #[cfg(target_os = "linux")]
+            placement: None,
+            cleanup: None,
+            #[cfg(not(idris_rt_checked))]
+            bins: super::native::cache::EMPTY,
+        });
+        if let Err(error) = platform::local::set(ctx.cast()) {
+            idris_sn_dealloc(allocator, ctx.cast());
+            idris_sn_return(allocator);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+// Hosted workers can be the first entrant. Do not reconfigure a host
+// application's process-wide GMP hooks or install our signal handlers.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn idris_rt_reactor_attach() -> i32 {
+    if !platform::local::registered().is_null() {
+        return 0;
+    }
+    let enter = platform::local::initialise(on_exit, || unsafe {
+        platform::system_page_size() == PAGE && reserve(platform::commit_limit())
+    });
+    enter.and_then(|()| unsafe { attach() }).err().unwrap_or(0)
+}
+
+// POSIX clears the binding before invoking the key destructor. Restore
+// it only while cleanup is entitled to use these local services.
+unsafe extern "C" fn on_exit(raw: *mut c_void) {
+    unsafe {
+        if platform::local::set(raw).is_err() {
+            libc::abort();
+        }
+        detach();
+    }
+}
+
+#[unsafe(export_name = "idris_rt_shard_detach")]
+pub(crate) unsafe extern "C" fn detach() {
+    unsafe {
+        let ctx = current();
+        if let Some(finish) = (*ctx).cleanup.take() {
+            finish();
+        }
+        if (*ctx).io.process {
+            let _ = crate::io::write_pending();
+        }
+        crate::io::release_handles();
+        crate::frames::release();
+        #[cfg(not(idris_rt_checked))]
+        super::native::cache::drain_all();
+        let allocator = (*ctx).allocator;
+        if platform::local::set(ptr::null_mut()).is_err() {
+            libc::abort();
+        }
+        idris_sn_dealloc(allocator, ctx.cast());
+        idris_sn_return(allocator);
+    }
+}
+
+pub(crate) unsafe fn drain() {
+    unsafe { idris_sn_drain() };
 }
 
 // Called before the user thread starts, then under snmalloc's range lock.

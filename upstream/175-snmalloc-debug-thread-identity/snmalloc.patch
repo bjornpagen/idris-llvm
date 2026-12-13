@@ -1,0 +1,21 @@
+diff --git a/src/snmalloc/ds_core/tid.h b/src/snmalloc/ds_core/tid.h
+--- a/src/snmalloc/ds_core/tid.h
++++ b/src/snmalloc/ds_core/tid.h
+@@ -15,6 +15,9 @@
+    */
+   inline size_t debug_get_tid() noexcept
+   {
++#ifdef SNMALLOC_DEBUG_THREAD_ID
++    return SNMALLOC_DEBUG_THREAD_ID();
++#else
+     static thread_local size_t tid{0};
+     static stl::Atomic<size_t> tid_source{0};
+ 
+@@ -23,5 +26,6 @@
+       tid = ++tid_source;
+     }
+     return tid;
++#endif
+   }
+ } // namespace snmalloc
+\ No newline at end of file

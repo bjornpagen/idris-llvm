@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-//! A native program owns a single snmalloc heap and cache.
+//! Shard-local reuse over a single snmalloc heap.
 
-use super::heap;
+use super::heap::{self, current};
 use crate::end;
 use core::ptr;
 
@@ -15,7 +15,7 @@ pub(crate) fn class_size(size: usize) -> usize {
 #[inline(never)]
 #[unsafe(export_name = "idris_rt_allocate")]
 pub(crate) unsafe extern "C" fn allocate(size: usize) -> *mut u8 {
-    let block = unsafe { heap::idris_sn_try_alloc(size) };
+    let block = unsafe { heap::idris_sn_try_alloc((*current()).allocator, size) };
     if block.is_null() {
         return unsafe { exhausted(size) };
     }
@@ -24,7 +24,7 @@ pub(crate) unsafe extern "C" fn allocate(size: usize) -> *mut u8 {
 
 #[unsafe(export_name = "idris_rt_release")]
 pub(crate) unsafe extern "C" fn release(block: *mut u8) {
-    unsafe { heap::idris_sn_dealloc(block) }
+    unsafe { heap::idris_sn_dealloc((*current()).allocator, block) }
 }
 
 pub(crate) unsafe fn reallocate(block: *mut u8, size: usize) -> *mut u8 {
@@ -44,20 +44,21 @@ pub(crate) unsafe fn reallocate(block: *mut u8, size: usize) -> *mut u8 {
 // snmalloc verifies that this preserves the physical size class. The bins
 // retain at most 4.375 MiB, drained before an out-of-memory decision.
 #[cfg(not(idris_rt_checked))]
-mod cache {
-    use super::release;
+pub(super) mod cache {
+    use super::{current, heap, release};
     use core::ptr;
 
     const CAPACITY: u32 = 4096;
     const BINS: usize = 16;
 
     #[derive(Clone, Copy)]
-    struct Bin {
+    pub(in crate::memory) struct Bin {
         head: *mut u8,
         count: u32,
     }
 
-    static mut CACHE: [Bin; BINS] = [Bin {
+    pub(in crate::memory) type Bins = [Bin; BINS];
+    pub(in crate::memory) const EMPTY: Bins = [Bin {
         head: ptr::null_mut(),
         count: 0,
     }; BINS];
@@ -66,7 +67,7 @@ mod cache {
     unsafe fn bin(size: usize) -> Option<*mut Bin> {
         let index = size.wrapping_sub(1) / size_of::<usize>();
         if index < BINS {
-            Some(unsafe { (&raw mut CACHE).cast::<Bin>().add(index) })
+            Some(unsafe { (&raw mut (*current()).bins).cast::<Bin>().add(index) })
         } else {
             None
         }
@@ -100,16 +101,14 @@ mod cache {
         }
     }
 
-    pub(super) unsafe fn drain_all() -> bool {
-        let mut any = false;
+    pub(in crate::memory) unsafe fn drain_all() {
+        let bins = unsafe { &raw mut (*current()).bins };
         for i in 0..BINS {
             unsafe {
-                let bin = (&raw mut CACHE).cast::<Bin>().add(i);
-                any |= (*bin).count != 0;
+                let bin = bins.cast::<Bin>().add(i);
                 drain(bin, 0);
             }
         }
-        any
     }
 
     #[inline(always)]
@@ -136,6 +135,10 @@ mod cache {
             let Some(bin) = bin(size) else {
                 return release(cell);
             };
+            // A transferred cell must go through snmalloc's remote queue.
+            if !heap::idris_sn_same_origin(current().cast(), cell) {
+                return release(cell);
+            }
             if (*bin).count == CAPACITY {
                 return flush(bin, cell);
             }
@@ -146,26 +149,29 @@ mod cache {
 
 #[cold]
 #[inline(never)]
-unsafe fn exhausted(_size: usize) -> *mut u8 {
-    #[cfg(not(idris_rt_checked))]
+unsafe fn exhausted(size: usize) -> *mut u8 {
     unsafe {
-        if cache::drain_all() {
-            let block = heap::idris_sn_try_alloc(_size);
-            if !block.is_null() {
-                return block;
-            }
+        #[cfg(not(idris_rt_checked))]
+        cache::drain_all();
+        heap::drain();
+        let block = heap::idris_sn_try_alloc((*current()).allocator, size);
+        if !block.is_null() {
+            return block;
         }
     }
     end::oom()
 }
 
 #[cfg(idris_rt_checked)]
-static mut CELLS_HELD: u64 = 0;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(idris_rt_checked)]
+static CELLS_HELD: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(idris_rt_checked)]
 #[unsafe(export_name = "idris_rt_cells_held")]
 pub(crate) unsafe extern "C" fn cells_held() -> u64 {
-    unsafe { CELLS_HELD }
+    CELLS_HELD.load(Ordering::Relaxed)
 }
 
 // Every count and tag is a valid live value. The checked allocator keeps
@@ -203,7 +209,7 @@ pub(super) unsafe fn new_block(size: usize) -> *mut u8 {
             .unwrap_or_else(|| end::oom());
         let base = allocate(bytes).cast::<usize>();
         base.write(class);
-        CELLS_HELD += 1;
+        CELLS_HELD.fetch_add(1, Ordering::Relaxed);
         base.add(1).cast()
     }
 }
@@ -232,7 +238,7 @@ pub(crate) unsafe fn free_cell(cell: *mut u8) {
     #[cfg(idris_rt_checked)]
     unsafe {
         cell.cast::<usize>().sub(1).write(0);
-        CELLS_HELD -= 1;
+        CELLS_HELD.fetch_sub(1, Ordering::Relaxed);
     }
     #[cfg(not(idris_rt_checked))]
     unsafe {

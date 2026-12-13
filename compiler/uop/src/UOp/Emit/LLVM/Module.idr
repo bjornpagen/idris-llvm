@@ -24,6 +24,7 @@ import UOp.Emit.LLVM.RcFast
 import UOp.Emit.LLVM.Drop
 import UOp.Emit.LLVM.MemoStr
 import UOp.Emit.LLVM.Control
+import UOp.Emit.LLVM.Ordered
 import UOp.Emit.LLVM.Contraction
 import UOp.Emit.LLVM.Shard
 import UOp.ExtSym
@@ -54,6 +55,7 @@ emitRuntimeEntry mod entryName entryCC entryRetTy = do
   let entryRetLlvm = llvmTy mod.layouts entryRetTy
   bodySym <- emitHelperFn mod "__idris_body" lVoid "" [] CCC False False (\ctx, _ => do
     cr <- emitCall ctx entryCC entryRetLlvm entryName []
+    closeOrderedDomain ctx
     whenST (isManagedTy entryRetTy) (emitDropOfTy ctx cr entryRetTy DropFull)
     emitRetVoid ctx)
   progDef <-
@@ -107,8 +109,9 @@ emitCrossCguFnDecl mod fnsVec idx = do
   mSig <- readSTVec mod.fnSigsByIdx idx
   case (mFg, mSig) of
     (Just fg, Just sig) => do
-      let (noFree, noSy) = if mod.opts.emitNvptxIr then (False, False) else fnIsNoFree fg
-          mustProg       = not mod.opts.emitNvptxIr && fnIsMustProgress fg
+      let localOnly      = not mod.opts.emitNvptxIr && isNothing (orderedAt mod idx)
+          (noFree, noSy) = if localOnly then fnIsNoFree fg else (False, False)
+          mustProg       = localOnly && fnIsMustProgress fg
           retAttrs       = retAttrsForTy mod.layouts fg.retTy
           fnAttrs        = fmtAttrs
                              [ Just "nounwind"
@@ -129,8 +132,10 @@ emitModuleFn mod hasMainEntry idx fg = do
   let fnCC           = maybe CCC (.cc) mSig
       fnGlobalRef    = maybe (llvmGlobalRef fg.fnName) (.globalRef) mSig
       retLlvm        = maybe (llvmTy mod.layouts fg.retTy) (.retTy) mSig
-      (noFree, noSy) = if mod.opts.emitNvptxIr then (False, False) else fnIsNoFree fg
-      mustProg       = not mod.opts.emitNvptxIr && fnIsMustProgress fg
+      job            = orderedAt mod idx
+      localOnly      = not mod.opts.emitNvptxIr && isNothing job
+      (noFree, noSy) = if localOnly then fnIsNoFree fg else (False, False)
+      mustProg       = localOnly && fnIsMustProgress fg
       retAttrs       = retAttrsForTy mod.layouts fg.retTy
       baseAttrs      = targetFnAttrs mod.opts False False
       fullAttrs      = fmtAttrs
@@ -151,7 +156,9 @@ emitModuleFn mod hasMainEntry idx fg = do
       ga   = maybe "" (\g => " #" ++ show g) mGrp
       hdr  = "define " ++ qual ++ targetCC mod.opts fnCC ++ ra ++ showLlvmTy retLlvm
              ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ " {"
-  withEmittedFnBuf mod hdr (\ctx => emitFunctionBody ctx fg fnCC retLlvm)
+  withEmittedFnBuf mod hdr (\ctx => case job of
+    Just task => emitOrderedJob ctx task
+    Nothing => emitFunctionBody ctx fg fnCC retLlvm)
   whenST (mod.opts.emitNvptxIr && isKernelFn fg) $ do
     _ <- pushSTVec mod.nvptxKernels fg.fnName
     pure ()
@@ -165,6 +172,7 @@ emitShardST base fnsVec hasSteps shard = do
                   Just ef => mod.opts.target.arch /= ArchWasm64 && isNil ef.params
                   Nothing => False
   emitSumReleases mod hasSteps shard.releases
+  whenST (mod.shardRole /= ShardMultiLeaf) (emitOrderedDomain mod)
   forEachST shard.externCallees (emitCrossCguFnDecl mod fnsVec)
   forEachST shard.fnEntries (\(idx, fg) => do
     err <- hasError mod
@@ -179,7 +187,7 @@ public export
 emitAllST : ModCtx s -> ST s ()
 emitAllST mod = do
   fnsVec <- fromListSTVec mod.uir.fns
-  let plan = partitionModule mod.uir (releaseGroups mod.layouts mod.opts) (CguFixed 1) True
+  let plan = partitionModule mod.uir (releaseGroups mod.layouts mod.opts) mod.opts.jobs (PrimaryPlus 0) (CguFixed 1) True
   case plan.shards of
     (sh :: _) => emitShardST mod fnsVec (any (isJust . stepGroup) sh.releases) sh
     []        => pure ()
@@ -325,7 +333,7 @@ emitLlvmShards uir tbl opts plan = runST (\s => do
 public export
 emitLlvmModule : UIRModule -> LayoutTable -> LlvmEmitOptions -> Either String String
 emitLlvmModule mod tbl opts =
-  case emitLlvmShards mod tbl opts (partitionModule mod (releaseGroups tbl opts) (CguFixed 1) True) of
+  case emitLlvmShards mod tbl opts (partitionModule mod (releaseGroups tbl opts) opts.jobs (PrimaryPlus 0) (CguFixed 1) True) of
     Left err           => Left err
     Right (Emitted (unit :: _) _) => Right unit.llvmIr
     Right (Emitted [] _) => Left "empty CGU shard plan"

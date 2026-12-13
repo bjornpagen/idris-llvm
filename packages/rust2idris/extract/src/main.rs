@@ -398,6 +398,11 @@ fn arg_json<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>) -> String {
             {
                 json_escape("ConstBytes")
             }
+            (ty::RawPtr(elem, Mutability::Mut), ArgExtension::None)
+                if matches!(elem.kind(), ty::Uint(ty::UintTy::U8)) =>
+            {
+                json_escape("MutBytes")
+            }
             _ => match scalar_variant(ty) {
                 Some(s) => {
                     let ext = match attrs.arg_ext {

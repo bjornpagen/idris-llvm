@@ -1,0 +1,21 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package idris-concurrency
+version = 0.1.0
+
+brief = "Scoped work, linear permits and ordered partitions"
+authors = "idris-llvm"
+
+depends = base
+
+modules = Concurrent.Partition,
+          Concurrent.Parallel,
+          Concurrent.Gate,
+          Concurrent.Shard,
+          Concurrent.Sharded,
+          Concurrent.Abort,
+          Concurrent.Task,
+          Concurrent.Scope,
+          Concurrent.Permit,
+          Concurrent.Stream,
+          Concurrent.Proof

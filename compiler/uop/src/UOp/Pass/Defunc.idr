@@ -18,6 +18,7 @@ import UOp.Op
 import public UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
 import UOp.Pass.InlineGraph
+import UOp.Pass.Ordered
 import UOp.Types
 import UOp.Wire
 
@@ -214,18 +215,21 @@ defunctionalizeModuleChecked mod0 =
              forEachST fnsTyped (\fg => do
                i <- readSTRef fIdxRef; writeSTRef fIdxRef (S i); insertST allFnsTbl i fg)
              promVec <- newSTVec (length fnsTyped)
+             let typed = MkUIRModule mod1.entryName sumsTyped fnsTyped
+             splits <- newSplits typed resolvedFams lamsTbl
              writeSTRef fIdxRef 0
              forEachST (zipPairs fnsTyped dispLists) (\(fg, ds) => do
                i <- readSTRef fIdxRef; writeSTRef fIdxRef (S i)
                res <- promoteTailAppliesFnST allFnsTbl ds fg
                case res of
                  Left err  => modifySTRef errsRef ((i, err) ::)
-                 Right fg' => do _ <- pushSTVec promVec fg'; pure ())
+                 Right fg' => do body <- splitCalls splits typed allFnsTbl fg'
+                                 _ <- pushSTVec promVec body; pure ())
              errs <- map reverse (readSTRef errsRef)
              case errs of
                (_ :: _) => pure (Left errs)
                [] => do
                  fnsPromoted <- toListSTVec promVec
                  lamCnt <- readSTRef lamCntRef; appCnt <- readSTRef appCntRef; dispCnt <- readSTRef dispCntRef
-                 pure (Right (MkUIRModule mod1.entryName sumsTyped fnsPromoted,
-                              MkDefuncStats lamCnt appCnt sumsCreated dispCnt)))
+                 (output, n) <- finishSplits splits ({ fns := fnsPromoted } typed)
+                 pure (Right (output, MkDefuncStats lamCnt appCnt (sumsCreated + n) (dispCnt + n))))

@@ -51,7 +51,15 @@ unsafe fn text(p: *const Text) {
     }
 }
 
+fn owns_output() -> bool {
+    let ctx = platform::local::registered().cast::<crate::memory::Local>();
+    !ctx.is_null() && unsafe { (*ctx).io.process }
+}
+
 fn flush() {
+    if !owns_output() {
+        return;
+    }
     unsafe {
         let _ = io::write_pending();
         io::release_handles();
@@ -84,6 +92,19 @@ pub(crate) extern "C" fn oom() -> ! {
     fatal();
     write(b"out of memory");
     status(111)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_domain_refused(reason: *const u8, len: usize, error: i32) -> ! {
+    flush();
+    fatal();
+    write(unsafe { slice::from_raw_parts(reason, len) });
+    if error != 0 {
+        write(b" (errno ");
+        number(Decimal::signed(i64::from(error)));
+        write(b")");
+    }
+    status(1)
 }
 
 pub(crate) fn piped() -> ! {
@@ -120,7 +141,9 @@ pub(crate) fn missing_features(mut missing: u64) -> ! {
 }
 
 fn internal(message: &[u8]) {
-    let _ = unsafe { io::write_pending() };
+    if owns_output() {
+        let _ = unsafe { io::write_pending() };
+    }
     fatal();
     write(b"internal error: ");
     write(message);
@@ -132,7 +155,11 @@ fn abort() -> ! {
 }
 
 pub(crate) fn stack_exhausted() -> ! {
-    internal(b"the stack is exhausted");
+    // The primary stack guard owns the signal path. Never consult
+    // pthread-specific storage or destroy handles from the handler.
+    let _ = unsafe { io::write_pending() };
+    fatal();
+    write(b"internal error: the stack is exhausted");
     abort()
 }
 

@@ -7,13 +7,14 @@
 mod hash;
 
 use hash::Hash;
-use idris_rt_shard::Pool;
+use idris_rt_shard::{Request, budget, children};
 use std::{
+    collections::BTreeMap,
     env,
     fs::{self, File},
     io::{self, Write},
     os::unix::process::ExitStatusExt,
-    process::{Command, ExitCode, Stdio},
+    process::{Child, Command, ExitCode, ExitStatus, Stdio},
 };
 
 struct Step<'a> {
@@ -123,48 +124,66 @@ fn redirect(path: &str, log: &File) -> Result<File, Failure> {
     }
 }
 
-impl<'a> Job<'a> {
-    fn run(&self, logs: &mut Vec<&'a str>) -> Result<Option<Hash>, Failure> {
-        let log = File::create(self.log).map_err(|e| file_error(self.log, e))?;
-        logs.push(self.log);
-        for step in &self.steps {
+type Outcome = Result<Option<Hash>, Vec<u8>>;
+
+struct Chain<'a> {
+    index: usize,
+    job: &'a Job<'a>,
+    steps: std::slice::Iter<'a, Step<'a>>,
+    logs: Vec<&'a str>,
+    log: Option<File>,
+}
+
+impl<'a> Chain<'a> {
+    fn new(index: usize, job: &'a Job<'a>) -> Self {
+        Self { index, job, steps: job.steps.iter(), logs: Vec::new(), log: None }
+    }
+
+    fn advance(&mut self) -> Result<Option<Child>, Failure> {
+        if let Some(step) = self.steps.next() {
+            let log = match &self.log {
+                Some(file) => file,
+                None => {
+                    let file = File::create(self.job.log).map_err(|e| file_error(self.job.log, e))?;
+                    self.logs.push(self.job.log);
+                    self.log.insert(file)
+                }
+            };
             let input = if step.input.is_empty() {
                 Stdio::null()
             } else {
                 File::open(step.input).map_err(|e| file_error(step.input, e))?.into()
             };
-            let output = redirect(step.output, &log)?;
-            let errors = redirect(step.errors, &log)?;
+            let output = redirect(step.output, log)?;
+            let errors = redirect(step.errors, log)?;
             // An earlier failing step must never pick up a stale warning file.
             if !step.errors.is_empty() {
-                logs.push(step.errors);
+                self.logs.push(step.errors);
             }
             let program = step.args[0];
-            let status = Command::new(program)
+            let child = Command::new(program)
                 .args(&step.args[1..])
                 .stdin(input)
                 .stdout(output)
                 .stderr(errors)
-                .status()
+                .spawn()
                 .map_err(|e| {
                     let code = if e.kind() == io::ErrorKind::NotFound { 127 } else { 126 };
                     (code, format!("{program}: {e}"))
                 })?;
-            if !status.success() {
-                let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-                return Err((code, String::new()));
-            }
+            Ok(Some(child))
+        } else {
+            Ok(None)
         }
-        self.fingerprint
-            .map(|(seed, path)| seed.file(path).map_err(|e| file_error(path, e)))
-            .transpose()
     }
 
-    fn execute(&self) -> Result<Option<Hash>, Vec<u8>> {
-        let mut logs = Vec::new();
-        self.run(&mut logs).map_err(|(code, cause)| {
-            let mut detail = format!("{} failed (exit {code}): ", self.label).into_bytes();
-            for path in logs {
+    fn finish(self, status: Result<(), Failure>) -> Outcome {
+        status.and_then(|()| self.job.fingerprint
+            .map(|(seed, path)| seed.file(path).map_err(|e| file_error(path, e)))
+            .transpose()
+        ).map_err(|(code, cause)| {
+            let mut detail = format!("{} failed (exit {code}): ", self.job.label).into_bytes();
+            for path in self.logs {
                 let bytes = fs::read(path).unwrap_or_else(|e| format!("{path}: {e}").into_bytes());
                 detail.extend_from_slice(&bytes);
                 if !bytes.is_empty() && !bytes.ends_with(b"\n") {
@@ -180,6 +199,52 @@ impl<'a> Job<'a> {
     }
 }
 
+// Pending children borrow CPU slots. No thread waits on a specific
+// command. A chain keeps its slot until its last dependent step retires.
+fn supervise(jobs: &[Job<'_>], width: usize) -> Result<Vec<Option<Outcome>>, String> {
+    let mut active = BTreeMap::new();
+    let mut outcomes = vec![None; jobs.len()];
+    let mut waiting = jobs.iter().enumerate().map(|(i, job)| Chain::new(i, job));
+    let mut resumed = None;
+    loop {
+        while active.len() < width {
+            let Some(mut chain) = resumed.take().or_else(|| waiting.next()) else { break };
+            let i = chain.index;
+            match chain.advance() {
+                Ok(Some(child)) => { active.insert(child.id(), (child, chain)); }
+                Ok(None) => outcomes[i] = Some(chain.finish(Ok(()))),
+                Err(error) => outcomes[i] = Some(chain.finish(Err(error))),
+            }
+        }
+        if active.is_empty() {
+            return Ok(outcomes);
+        }
+        // This executable owns every process it spawns. Only wait_any
+        // reaps them, before a PID can be reused by the next spawn.
+        let event = unsafe { children::wait_any() };
+        let (chain, status) = match event {
+            Ok((pid, raw)) if active.contains_key(&pid) => {
+                let (_, chain) = active.remove(&pid).unwrap();
+                (chain, ExitStatus::from_raw(raw))
+            }
+            failure => {
+                for (_, (mut child, _)) in active {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return Err(format!("invalid compiler child completion: {failure:?}"));
+            }
+        };
+        if status.success() {
+            resumed = Some(chain);
+        } else {
+            let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+            let i = chain.index;
+            outcomes[i] = Some(chain.finish(Err((code, String::new()))));
+        }
+    }
+}
+
 fn batch(request: &str) -> Result<ExitCode, String> {
     let mut fields = Fields(request.strip_prefix("IJ2\n").ok_or("invalid IJ2 header")?);
     let workers = u32::try_from(fields.count()?).map_err(|_| "invalid worker count")?;
@@ -188,14 +253,11 @@ fn batch(request: &str) -> Result<ExitCode, String> {
     if !fields.0.is_empty() {
         return Err("trailing bytes after job list".into());
     }
-    let limit = u32::try_from(jobs.len()).unwrap_or(u32::MAX);
-    let requested = if workers == 0 { idris_rt_shard::idris_rt_shard_default_count() } else { workers };
-    let workers = requested.min(limit);
-    let mut pool = Pool::new(workers).ok_or("cannot start compiler job pool")?;
-    let mut outcomes = vec![None; jobs.len()];
-    pool.for_each_job(&mut outcomes, |index, outcome| {
-        *outcome = Some(jobs[index].execute());
-    });
+    let width = budget(Request { workers, ..Request::default() }).map_err(|report| format!(
+        "{} (requested {}, available {}, physical {}, bound {}, error {})",
+        report.reason(), report.requested, report.available, report.physical, report.bound, report.error
+    ))?;
+    let outcomes = supervise(&jobs, width as usize)?;
     let mut stderr = io::stderr().lock();
     let mut status = ExitCode::SUCCESS;
     let mut hashes = Vec::new();
@@ -218,9 +280,21 @@ fn batch(request: &str) -> Result<ExitCode, String> {
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let (Some(path), None) = (args.next(), args.next()) else {
-        eprintln!("usage: idris-llvm-jobs <request-file>");
+        eprintln!("usage: idris-llvm-jobs --grant | <request-file>");
         return ExitCode::from(2);
     };
+    if path == "--grant" {
+        return match idris_rt_shard::budget(Default::default()) {
+            Ok(width) => {
+                println!("{width}");
+                ExitCode::SUCCESS
+            }
+            Err(report) => {
+                eprintln!("CPU admission failed: {} ({})", report.reason(), report.error);
+                ExitCode::from(2)
+            }
+        };
+    }
     let request = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) => {

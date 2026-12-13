@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: 0BSD
+[package]
+name = "pg_stream"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "0BSD"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+idris-rt-reactor = { path = "../../../runtime/rust/reactor" }

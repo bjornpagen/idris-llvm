@@ -27,7 +27,8 @@ import Front.Lower.State
 import Front.Lower.Types
 import Front.Prims.Types
 import Libraries.Data.IntMap
-import Libraries.Data.StringMap
+import Data.SortedMap
+import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import System.File
 import UOp.Arena
@@ -137,6 +138,18 @@ unionMember ty info =
   let fields = if ty == TUnit then [] else [ty]
   in find (\ci => ci.fieldTys == fields) info.ctors
 
+-- Compare a repeated constructor to its ancestors on this path. An exact
+-- repeat reuses the reserved layout. A descending argument can represent
+-- a finite nesting of arbitrary depth, even in a very large closed type.
+grows : TypeArguments -> TypeArguments -> Bool
+grows before after = go False before after
+  where
+    go : Bool -> TypeArguments -> TypeArguments -> Bool
+    go larger [] [] = larger
+    go larger (x :: xs) (y :: ys) =
+      if x == y then go larger xs ys else properSubterm x y && go True xs ys
+    go _ _ _ = False
+
 mutual
   lowerTypeFnUnion : FC -> Name -> List ClosedTerm -> ClosedTerm -> LowerM Ty
   lowerTypeFnUnion fc fn args origTy = do
@@ -160,7 +173,7 @@ mutual
               []   => failUnk
               [t0] => ok t0
               uniq => do
-                let key = "@tyfn:" ++ canonicalNameKey fullN ++ "(" ++ joinBy "," (map show uniq) ++ ")"
+                let key : SumKey = Right (fullN, Left uniq)
                 st <- get LSt
                 case lookup key st.sumIdMap of
                   Just sid => ok (TSum sid)
@@ -265,34 +278,38 @@ mutual
             hoInst <- extractHoInstClosed fullN rawArgs
             relPos <- relevantParamPos fullN hoInst
             keyArgs <- maskNonParams 0 relPos rawArgs
-            if sum (map termSize keyArgs) > 256
-              then failE (refuse RefPolymorphism fc ("unbounded type instantiation depth in " ++ show fullN)
-                     "avoid polymorphic recursion that grows data type parameters")
-              else do
-                let key = canonicalNameKey fullN ++ "(" ++ joinBy "," (map termKey keyArgs) ++ ")"
-                st <- get LSt
-                case lookup key st.sumIdMap of
-                  Just sid => ok sid
-                  Nothing => do
-                    let sid = st.nextSum
-                    let dcons = fromMaybe [] mCons
-                    when st.traceLower $ coreLift (ignore $ fPutStrLn stderr ("[sum#" ++ show sid ++ "] " ++ key))
-                    Right () <- checkNonRegularData fc fullN (typeArgPositions 0 tdef.type) dcons
-                      | Left err => failE err
-                    put LSt ({ nextSum := S sid
-                             , sumIdMap $= insert key sid
-                             , sumInfos $= insert (cast sid) (MkSumInfo sid fullN [] False)
-                             } st)
-                    bindL (lowerCtors fc relPos keyArgs 0 dcons) $ \cInfos => do
-                      st' <- get LSt
-                      let payloadCtors = filter (\ci => not (isNil ci.fieldTys)) cInfos
-                      if isLNatTyCon fullN && isUserFC st'.userMods tdef.location && length payloadCtors > 1
-                        then failE (refuse RefHook fc
-                               ("in-place hook type " ++ show fullN ++ " has more than one constructor with fields")
-                               "an in-place type may have at most one constructor holding fields")
-                        else do
-                          put LSt ({ sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos False) } st')
-                          ok sid
+            let args = map termKey keyArgs
+                key : SumKey = Right (fullN, Right args)
+            st <- get LSt
+            case lookup key st.sumIdMap of
+              Just sid => ok sid
+              Nothing => do
+                let parents = fromMaybe [] (NameMap.lookup fullN st.openSums)
+                False <- pure (any (\p => grows p args) parents)
+                  | True => failE (refuse RefPolymorphism fc ("recursive layout grows in " ++ show fullN)
+                                  "keep recursive data type parameters regular instead of growing them")
+                let sid = st.nextSum
+                let dcons = fromMaybe [] mCons
+                when st.traceLower $ coreLift (ignore $ fPutStrLn stderr ("[sum#" ++ show sid ++ "] " ++ show fullN))
+                Right () <- checkNonRegularData fc fullN (typeArgPositions 0 tdef.type) dcons
+                  | Left err => failE err
+                put LSt ({ nextSum := S sid
+                         , sumIdMap $= insert key sid
+                         , openSums $= NameMap.insert fullN (args :: parents)
+                         , sumInfos $= insert (cast sid) (MkSumInfo sid fullN [] False)
+                         } st)
+                fields <- lowerCtors fc relPos keyArgs 0 dcons
+                later <- get LSt
+                let done = { openSums := st.openSums } later
+                Right cInfos <- pure fields | Left err => put LSt done >> failE err
+                let payloadCtors = filter (\ci => not (isNil ci.fieldTys)) cInfos
+                if isLNatTyCon fullN && isUserFC done.userMods tdef.location && length payloadCtors > 1
+                  then put LSt done >> failE (refuse RefHook fc
+                         ("in-place hook type " ++ show fullN ++ " has more than one constructor with fields")
+                         "an in-place type may have at most one constructor holding fields")
+                  else do
+                    put LSt ({ sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos False) } done)
+                    ok sid
       _ => failE (refuse RefUnsupported fc ("expected TCon for " ++ show fullN)
                     "ensure type aliases normalize to concrete data types")
 
@@ -318,7 +335,7 @@ mutual
   ensurePolySum : FC -> ClosedTerm -> LowerM Nat
   ensurePolySum fc rawTy = do
     masked <- maskIndicesClosed False rawTy
-    let key = "@poly:" ++ termKey masked
+    let key : SumKey = Left (termKey masked)
     st <- get LSt
     case lookup key st.sumIdMap of
       Just sid => ok sid

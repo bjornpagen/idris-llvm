@@ -18,7 +18,7 @@ import Core.TT.Term
 import Core.TT.Term.Subst
 import Data.List
 import Libraries.Data.List.SizeOf
-import Libraries.Data.StringMap
+import Data.SortedMap
 import Data.Maybe
 import Data.String
 import Front.Lower.Env
@@ -28,10 +28,8 @@ import Libraries.Data.NatSet
 
 %default covering
 
-relCacheKey : Name -> List (Nat, ClosedTerm) -> String
-relCacheKey fullN []       = canonicalNameKey fullN
-relCacheKey fullN instArgs =
-  canonicalNameKey fullN ++ "#" ++ joinBy "," (map (\(i, t) => show i ++ "=" ++ termKey t) instArgs)
+relCacheKey : Name -> List (Nat, ClosedTerm) -> RelevanceKey
+relCacheKey fullN instArgs = (fullN, map (\(i, t) => (i, termKey t)) instArgs)
 
 -- Keep the pending erasures at the scope in which we found each Pi.
 -- Substitution cannot change a Pi or universe head. A reducible head
@@ -132,8 +130,27 @@ extractHoInstClosed fullN args = do
 
 data RelBatch : Type where
 
-RelEntry : Type
-RelEntry = (String, List (Nat, ClosedTerm), List Name)
+-- The first visit follows source order and publishes an empty lower
+-- bound before descending. Only a reader of an improved bound needs to
+-- scan again. A pending key denotes one scan regardless of fan-in.
+RelWork : Type
+RelWork = (List (Nat, ClosedTerm), List Name)
+
+record Dependencies where
+  constructor Watching
+  reader : Maybe (RelevanceKey, RelWork)
+  readers : SortedMap RelevanceKey (SortedMap RelevanceKey RelWork)
+  pending : SortedMap RelevanceKey RelWork
+
+freshBatch : Dependencies
+freshBatch = Watching Nothing empty empty
+
+observe : {auto rb : Ref RelBatch Dependencies} -> RelevanceKey -> Core ()
+observe key = do
+  batch <- get RelBatch
+  let Just (caller, work) = batch.reader | Nothing => pure ()
+  let waiting = fromMaybe empty (lookup key batch.readers)
+  put RelBatch ({ readers $= insert key (insert caller work waiting) } batch)
 
 -- Branch agreement signature for type-level case trees: two branches return an
 -- equivalent representation only when their `TyCon` head, arity, and every
@@ -142,27 +159,29 @@ record LeafSig where
   constructor MkLeafSig
   leafTyCon  : Name
   leafArity  : Nat
-  leafRelKey : List (Nat, String)
+  leafRelKey : List (Nat, List KeyNode)
 
 Eq LeafSig where
   a == b = a.leafTyCon == b.leafTyCon && a.leafArity == b.leafArity && a.leafRelKey == b.leafRelKey
 
 mutual
   discoverRelPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                   {auto rb : Ref RelBatch (List RelEntry)} ->
+                   {auto rb : Ref RelBatch Dependencies} ->
                    Name -> List (Nat, ClosedTerm) -> Core NatSet
   discoverRelPos fullN instArgs = do
     st <- get LSt
     let key = relCacheKey fullN instArgs
-    case lookup key st.relParamMap of
+    value <- case lookup key st.relParamMap of
       Just cached => pure cached
       Nothing => startRelPos key fullN instArgs
+    observe key
+    pure value
 
   -- Both an initial miss and a recursive discovery have already computed
   -- the specialization key. Publish the lower bound before visiting a cycle.
   startRelPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                {auto rb : Ref RelBatch (List RelEntry)} ->
-                String -> Name -> List (Nat, ClosedTerm) -> Core NatSet
+                {auto rb : Ref RelBatch Dependencies} ->
+                RelevanceKey -> Name -> List (Nat, ClosedTerm) -> Core NatSet
   startRelPos key fullN instArgs = do
     defs <- get Ctxt
     Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure NatSet.empty
@@ -175,15 +194,30 @@ mutual
       else do
         let dcons = fromMaybe [] mCons
         put LSt ({ relParamMap $= insert key NatSet.empty } st)
-        bs <- get RelBatch
-        put RelBatch ((key, instArgs, dcons) :: bs)
-        rel1 <- scanCtorsRel instArgs dcons NatSet.empty
-        st' <- get LSt
-        put LSt ({ relParamMap $= insert key rel1 } st')
-        pure rel1
+        scanEntry key (instArgs, dcons) NatSet.empty
+
+  scanEntry : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+              {auto rb : Ref RelBatch Dependencies} ->
+              RelevanceKey -> RelWork -> NatSet -> Core NatSet
+  scanEntry key work@(instArgs, dcons) prev = do
+    before <- get RelBatch
+    put RelBatch ({ reader := Just (key, work) } before)
+    next <- scanCtorsRel instArgs dcons prev
+    after <- get RelBatch
+    let done = { reader := before.reader } after
+    -- Every scan only adds positions. Equal size means exact equality.
+    if NatSet.size prev == NatSet.size next
+      then put RelBatch done
+      else do
+        st <- get LSt
+        put LSt ({ relParamMap $= insert key next } st)
+        -- A notified scan will register the edges it still reads.
+        let ready = fromMaybe empty (lookup key after.readers)
+        put RelBatch ({ readers $= delete key, pending $= (\q => mergeLeft q ready) } done)
+    pure next
 
   scanCtorsRel : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                 {auto rb : Ref RelBatch (List RelEntry)} ->
+                 {auto rb : Ref RelBatch Dependencies} ->
                  List (Nat, ClosedTerm) -> List Name -> NatSet -> Core NatSet
   scanCtorsRel _ [] acc = pure acc
   scanCtorsRel instArgs (cn :: cns) acc = do
@@ -244,7 +278,7 @@ mutual
       walkCtorBinders _ _ _ _ acc = pure acc
 
   isRelevantInTypeWith : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                         {auto rb : Ref RelBatch (List RelEntry)} ->
+                         {auto rb : Ref RelBatch Dependencies} ->
                          List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool
   isRelevantInTypeWith _ idx (Local _ _ k _) = pure (k == idx)
   isRelevantInTypeWith hb idx (Bind _ _ b sc) =
@@ -339,7 +373,7 @@ mutual
                 checkRelPosArgs fullT relPos hoPos rhsArgs extra
           _ => pure Nothing
         where
-          checkPosList : Nat -> NatSet -> NatSet -> List (Term vs) -> Core (Maybe (List (Nat, String), Bool))
+          checkPosList : Nat -> NatSet -> NatSet -> List (Term vs) -> Core (Maybe (List (Nat, List KeyNode), Bool))
           checkPosList _ _ _ [] = pure (Just ([], False))
           checkPosList p relPos keyPos (a :: as) =
             if not (NatSet.elem p keyPos)
@@ -415,27 +449,21 @@ mutual
   isRelevantInTypeWith _ _ _ = pure False
 
   checkPair : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-              {auto rb : Ref RelBatch (List RelEntry)} ->
+              {auto rb : Ref RelBatch Dependencies} ->
               List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool -> Core Bool
   checkPair hb idx t k = do
     r1 <- isRelevantInTypeWith hb idx t
     if r1 then pure True else k
 
 runRelBatchFixpoint : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                      {auto rb : Ref RelBatch (List RelEntry)} -> Core ()
+                      {auto rb : Ref RelBatch Dependencies} -> Core ()
 runRelBatchFixpoint = do
-  entries <- get RelBatch
-  changed <- stepAll entries False
-  when changed runRelBatchFixpoint
-  where
-    stepAll : List RelEntry -> Bool -> Core Bool
-    stepAll [] ch = pure ch
-    stepAll ((k, iArgs, dcons) :: rest) ch = do
-      st0 <- get LSt; let prev = fromMaybe NatSet.empty (lookup k st0.relParamMap)
-      next <- scanCtorsRel iArgs dcons prev
-      -- A scan only inserts into prev, so equal cardinalities imply equality.
-      if NatSet.size next == NatSet.size prev then stepAll rest ch
-        else get LSt >>= \st1 => put LSt ({ relParamMap $= insert k next } st1) >> stepAll rest True
+  batch <- get RelBatch
+  let Just ((key, work), rest) = SortedMap.pop batch.pending | Nothing => pure ()
+  put RelBatch ({ pending := rest } batch)
+  st <- get LSt
+  ignore $ scanEntry key work (fromMaybe NatSet.empty (lookup key st.relParamMap))
+  runRelBatchFixpoint
 
 public export
 relevantParamPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -446,19 +474,23 @@ relevantParamPos fullN instArgs = do
   case lookup key st.relParamMap of
     Just cached => pure cached
     Nothing => do
-      rb <- newRef RelBatch (the (List RelEntry) [])
+      rb <- newRef RelBatch freshBatch
       initial <- startRelPos key fullN instArgs
-      entries <- get RelBatch
-      if isNil entries then pure initial else do
-        runRelBatchFixpoint
-        st' <- get LSt
-        pure (fromMaybe NatSet.empty (lookup key st'.relParamMap))
+      runRelBatchFixpoint
+      st' <- get LSt
+      pure (fromMaybe initial (lookup key st'.relParamMap))
 
 public export
 isRelevantInType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                    Nat -> Term vars -> Core Bool
 isRelevantInType idx tm = do
-  rb <- newRef RelBatch (the (List RelEntry) [])
-  r0 <- isRelevantInTypeWith [] idx tm
-  entries <- get RelBatch
-  if isNil entries then pure r0 else runRelBatchFixpoint >> isRelevantInTypeWith [] idx tm
+  rb <- newRef RelBatch freshBatch
+  settle
+  where
+    settle : {auto rb : Ref RelBatch Dependencies} -> Core Bool
+    settle = do
+      result <- isRelevantInTypeWith [] idx tm
+      batch <- get RelBatch
+      case SortedMap.pop batch.pending of
+        Nothing => pure result
+        Just _ => runRelBatchFixpoint >> settle

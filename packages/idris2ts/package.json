@@ -1,0 +1,42 @@
+{
+  "name": "@idris-llvm/idris2ts",
+  "version": "0.1.0",
+  "description": "TypeScript content mapper and scoped Effect host for compiled Idris libraries",
+  "type": "module",
+  "license": "0BSD",
+  "files": ["dist"],
+  "exports": {
+    ".": {
+      "node": "./dist/node.js",
+      "default": "./dist/browser.js"
+    },
+    "./register": "./dist/register.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "idris2ts": "./dist/publish.js"
+  },
+  "typescript": {
+    "contentMapper": {
+      "exec": ["node", "dist/mapper.js"],
+      "extensions": [".idr"],
+      "compilerOptions": ["module", "moduleResolution", "target"],
+      "dynamicConfig": true
+    }
+  },
+  "peerDependencies": {
+    "effect": "4.0.0-rc.118 || 4.1.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "effect": "4.0.0-rc.118",
+    "typescript": "7.1.1-rc"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "pnpm build && node --test test/*.test.mjs",
+    "test:mapper": "pnpm build && node --test test/mapper.mjs",
+    "test:wasm": "pnpm build && node --test test/wasm.mjs",
+    "test:browser": "pnpm build && node --test test/browser.mjs"
+  }
+}

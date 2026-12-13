@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-//! One headerless frame stack for the runner's single active program thread.
+//! A headerless frame stack belongs to one active execution context.
 //! Only chunks carry links. Popping a frame subtracts its compiler-known size.
 
 use crate::memory;
@@ -13,7 +13,7 @@ struct Chunk {
     end: *mut u8,
 }
 
-struct Stack {
+pub(crate) struct Stack {
     first: *mut u8,
     top: *mut u8,
     limit: *mut u8,
@@ -21,7 +21,7 @@ struct Stack {
     spare: *mut Chunk,
 }
 
-const EMPTY: Stack = Stack {
+pub(crate) const EMPTY: Stack = Stack {
     first: null_mut(),
     top: null_mut(),
     limit: null_mut(),
@@ -29,9 +29,19 @@ const EMPTY: Stack = Stack {
     spare: null_mut(),
 };
 
-// Only the program thread uses this stack, including during teardown.
-// Heap operations cannot re-enter while a Stack reference is live.
-static mut FRAMES: Stack = EMPTY;
+#[inline(always)]
+unsafe fn active() -> *mut Stack {
+    #[cfg(target_arch = "wasm64")]
+    {
+        // A synchronous instance admits exactly one call at a time.
+        static mut STACK: Stack = EMPTY;
+        &raw mut STACK
+    }
+    #[cfg(not(target_arch = "wasm64"))]
+    unsafe {
+        &raw mut (*memory::current()).frames
+    }
+}
 
 unsafe fn capacity(chunk: *mut Chunk) -> usize {
     unsafe { (*chunk).end.addr() - chunk.addr() }
@@ -97,7 +107,7 @@ unsafe fn retire(s: &mut Stack) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_frame_push(bytes: i64) -> *mut u8 {
     unsafe {
-        let s = &mut *(&raw mut FRAMES);
+        let s = &mut *active();
         let frame = bytes as usize;
         let base = s.top;
         // A pristine stack has two null addresses and zero available bytes.
@@ -111,13 +121,13 @@ pub unsafe extern "C" fn idris_rt_frame_push(bytes: i64) -> *mut u8 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_frame_top() -> *mut u8 {
-    unsafe { FRAMES.top }
+    unsafe { (*active()).top }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_frame_pop(bytes: i64) {
     unsafe {
-        let s = &mut *(&raw mut FRAMES);
+        let s = &mut *active();
         s.top = s.top.wrapping_sub(bytes as usize);
         if s.top == s.first && !s.newest.is_null() {
             retire(s);
@@ -128,7 +138,7 @@ pub unsafe extern "C" fn idris_rt_frame_pop(bytes: i64) {
 // Both hosts clear every link before the next execution starts.
 pub(crate) unsafe fn release() {
     unsafe {
-        let s = &mut *(&raw mut FRAMES);
+        let s = &mut *active();
         if !s.spare.is_null() {
             memory::release(s.spare.cast());
         }

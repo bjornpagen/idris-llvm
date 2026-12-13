@@ -25,11 +25,22 @@ use libc::{pthread_attr_t, pthread_cond_t, pthread_key_t, pthread_mutex_t, pthre
 
 #[path = "../../Platform/Posix/Monotonic.rs"]
 mod monotonic;
+#[path = "../platform/children.rs"]
+pub mod children;
+mod admission;
+mod batch;
+mod hosted;
+mod ordered;
+mod pull;
 mod rows;
 mod scope;
+#[cfg(target_os = "linux")]
+mod topology;
+pub use admission::*;
+pub use hosted::*;
+pub use pull::*;
 pub use scope::{Chunk, Pool};
 
-const LIMIT: u32 = 64;
 const CAP: usize = 256;
 const DEFAULT_SCRATCH: usize = 64 * 1024;
 const _: () = assert!(usize::BITS == 64 && CAP.is_power_of_two() && size_of::<Message>() == 32);
@@ -40,10 +51,17 @@ struct Line<T>(T);
 type Job = unsafe extern "C" fn(*mut Shard, *mut c_void);
 type RangeJob = unsafe extern "C" fn(*mut Shard, u64, u64, *mut c_void);
 type Dispose = unsafe extern "C" fn(*mut Message, *mut c_void);
+type Start = extern "C" fn(*mut c_void) -> *mut c_void;
+#[derive(Clone, Copy)]
+enum Launch {
+    Batch,
+    Native(Start),
+    Hosted,
+}
 type Spawn = unsafe extern "C" fn(
     *mut pthread_t,
     *const pthread_attr_t,
-    extern "C" fn(*mut c_void) -> *mut c_void,
+    Start,
     *mut c_void,
 ) -> libc::c_int;
 
@@ -267,8 +285,14 @@ struct Counters {
 struct Slot {
     handle: UnsafeCell<Shard>,
     thread: UnsafeCell<pthread_t>,
+    attached: UnsafeCell<bool>,
+    #[cfg(target_os = "linux")]
+    cpu: u32,
     counters: Counters,
-    next_job: AtomicU64,
+    locality: batch::Locality,
+    cursor: Line<AtomicU64>,
+    queues: UnsafeCell<pull::Queues>,
+    claims: UnsafeCell<pull::Claims>,
     inbox: Inbox,
 }
 
@@ -289,36 +313,12 @@ impl Work {
                 Self::Idle => libc::abort(),
                 Self::Whole(job, ctx) => job(handle, ctx),
                 Self::Range(job, total, ctx) => {
-                    let id = u64::from((*handle).id);
-                    let count = u64::from((*handle).count);
-                    if count == 0 || id >= count {
-                        libc::abort()
-                    }
-                    let q = total / count;
-                    let rem = total % count;
-                    let begin = id * q + id.min(rem);
-                    job(handle, begin, begin + q + u64::from(id < rem), ctx);
+                    let range = batch::interval(total, (*handle).id, (*handle).count);
+                    job(handle, range.start, range.end, ctx);
                 }
                 Self::Jobs(job, total, ctx) => {
                     let rt = &*(*handle).rt;
-                    let mut victim = (*handle).id;
-                    let stride = u64::from(rt.count);
-                    // Each lane owns one residue class. Exhaust our own
-                    // work, then steal unclaimed indices from other lanes.
-                    // Only the claim must be atomic. Dispatch publishes
-                    // inputs and the join publishes completed outputs.
-                    for _ in 0..rt.count {
-                        let lane = rt.slot(victim);
-                        while let Ok(index) = lane.next_job.try_update(Relaxed, Relaxed, |n| {
-                            (n < total).then(|| n.saturating_add(stride))
-                        }) {
-                            job(handle, index, index + 1, ctx);
-                        }
-                        victim += 1;
-                        if victim == rt.count {
-                            victim = 0;
-                        }
-                    }
+                    rt.jobs(total, (*handle).id, |range| job(handle, range.start, range.end, ctx));
                 }
             }
         }
@@ -329,6 +329,7 @@ impl Work {
 #[derive(PartialEq, Eq)]
 enum Life {
     Starting,
+    Initializing,
     Running,
     Aborting,
     ShuttingDown,
@@ -342,6 +343,7 @@ struct Dispatch {
     inline: u32,
     ready: u32,
     pending: u32,
+    scope: pull::Scope,
 }
 
 struct Barrier {
@@ -351,10 +353,14 @@ struct Barrier {
 
 pub struct Runtime {
     count: u32,
+    launch: Launch,
     context: Context,
     mapped: usize,
     hooks: Hooks,
     slots: *mut Slot,
+    words: *mut Line<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    lease: Option<topology::Lease>,
     cancelled: Line<AtomicBool>,
     shutting_down: AtomicBool,
     senders: AtomicU32,
@@ -538,6 +544,7 @@ fn dispatch(raw: *mut Runtime, work: Work) {
     let Some(rt) = (unsafe { raw.as_ref() }) else {
         return;
     };
+    require(matches!(rt.launch, Launch::Batch));
     let outer = rt.context.current();
     let parent = unsafe { outer.as_ref() };
     if let Some(frame) = parent.filter(|frame| unsafe { (*frame.handle).rt == raw }) {
@@ -604,7 +611,8 @@ fn dispatch(raw: *mut Runtime, work: Work) {
     }
 }
 
-extern "C" fn worker(arg: *mut c_void) -> *mut c_void {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idris_rt_shard_attach(arg: *mut c_void) -> *mut Shard {
     let slot = unsafe { &*arg.cast::<Slot>() };
     let rt = unsafe { &*(*slot.handle.get()).rt };
     let pool = &rt.pool.0;
@@ -612,7 +620,7 @@ extern "C" fn worker(arg: *mut c_void) -> *mut c_void {
     while state.life == Life::Starting {
         state.wait(&pool.changed);
     }
-    if state.life != Life::Running {
+    if state.life != Life::Initializing {
         return null_mut();
     }
     drop(state);
@@ -621,12 +629,60 @@ extern "C" fn worker(arg: *mut c_void) -> *mut c_void {
             start();
         }
     }
+    slot.handle.get()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idris_rt_shard_ready(handle: *mut Shard, ok: bool) -> bool {
+    let rt = unsafe { &*(*handle).rt };
+    let pool = &rt.pool.0;
     let mut state = pool.lock();
-    rt.starts.fetch_add(1, Relaxed);
-    state.ready += 1;
-    if state.ready == rt.count - 1 {
-        rt.done.one();
+    if state.life == Life::Initializing {
+        if ok {
+            rt.starts.fetch_add(1, Relaxed);
+            state.ready += 1;
+            if state.ready == rt.count - 1 {
+                rt.done.one();
+            }
+        } else {
+            state.life = Life::Aborting;
+            rt.done.one();
+            pool.changed.all();
+        }
     }
+    while state.life == Life::Initializing {
+        state.wait(&pool.changed);
+    }
+    // A concurrently closing pool can still have an admitted dispatch.
+    // Only an aborted start means this thread never joined the generation.
+    state.life == Life::Running || (state.life == Life::ShuttingDown && state.ready == rt.count - 1)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idris_rt_shard_primary(raw: *mut Runtime) -> *mut Shard {
+    let Some(rt) = (unsafe { raw.as_ref() }) else { return null_mut() };
+    if !matches!(rt.launch, Launch::Batch) && rt.slot(0).here() {
+        rt.slot(0).handle.get()
+    } else {
+        null_mut()
+    }
+}
+
+impl Slot {
+    fn here(&self) -> bool {
+        unsafe { libc::pthread_equal(*self.thread.get(), libc::pthread_self()) != 0 }
+    }
+}
+
+extern "C" fn worker(arg: *mut c_void) -> *mut c_void {
+    let handle = unsafe { idris_rt_shard_attach(arg) };
+    if handle.is_null() || !unsafe { idris_rt_shard_ready(handle, true) } {
+        return null_mut();
+    }
+    let slot = unsafe { &*arg.cast::<Slot>() };
+    let rt = unsafe { &*(*handle).rt };
+    let pool = &rt.pool.0;
+    let mut state = pool.lock();
     let mut seen = 0;
     loop {
         while state.generation == seen && state.life == Life::Running {
@@ -652,27 +708,37 @@ fn align_up(n: usize, alignment: usize) -> Option<usize> {
     Some(n.checked_add(mask)? & !mask)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn idris_rt_shard_default_count() -> u32 {
-    #[cfg(target_os = "macos")]
-    {
-        let mut n: i32 = 0;
-        let mut len = size_of::<i32>();
-        if unsafe {
-            libc::sysctlbyname(
-                c"hw.perflevel0.physicalcpu".as_ptr(),
-                (&raw mut n).cast(),
-                &raw mut len,
-                null_mut(),
-                0,
-            )
-        } == 0
-            && n > 0
-        {
-            return (n as u32).min(LIMIT);
+// Admission owns a mapping until every reader has left its scope. Anonymous
+// storage leaves the first page touch to the shard that actually uses it.
+struct Mapping {
+    base: core::ptr::NonNull<u8>,
+    bytes: usize,
+}
+
+impl Mapping {
+    fn new(bytes: usize) -> Option<Self> {
+        if bytes == 0 || bytes > isize::MAX as usize {
+            return None;
+        }
+        unsafe {
+            let mem = libc::mmap(null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0);
+            if mem == libc::MAP_FAILED {
+                return None;
+            }
+            let Some(base) = core::ptr::NonNull::new(mem.cast()) else {
+                libc::munmap(mem, bytes);
+                return None;
+            };
+            Some(Self { base, bytes })
         }
     }
-    unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.clamp(1, LIMIT.into()) as u32
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.base.as_ptr().cast(), self.bytes); }
+    }
 }
 
 impl Runtime {
@@ -713,10 +779,20 @@ impl Runtime {
             require(unsafe { libc::pthread_join(thread, null_mut()) } == 0);
         }
     }
-    fn start(&self, page: usize) -> bool {
+    fn start(&self, page: usize, plan: &mut admission::Plan) -> bool {
         if self.count == 1 {
             return true;
         }
+        let entry = match self.launch {
+            Launch::Batch => worker,
+            Launch::Native(entry) => entry,
+            Launch::Hosted => {
+                // The managed VM creates and joins its own threads. Hand
+                // the host an unpublished domain until all have attached.
+                self.pool.0.lock().life = Life::Initializing;
+                return true;
+            }
+        };
         let mut attrs = MaybeUninit::<pthread_attr_t>::uninit();
         let attr = attrs.as_mut_ptr();
         if unsafe { libc::pthread_attr_init(attr) } != 0 {
@@ -728,6 +804,7 @@ impl Runtime {
             if requested != 0 {
                 let size = align_up(requested.max(libc::PTHREAD_STACK_MIN), page);
                 if !size.is_some_and(|n| unsafe { libc::pthread_attr_setstacksize(attr, n) == 0 }) {
+                    plan.fail(7, libc::EINVAL);
                     unsafe {
                         libc::pthread_attr_destroy(attr);
                     }
@@ -740,7 +817,16 @@ impl Runtime {
         for i in 1..self.count {
             let slot = self.slot(i);
             let arg = (slot as *const Slot).cast_mut().cast();
-            if unsafe { spawn(slot.thread.get(), attr, worker, arg) } != 0 {
+            #[cfg(target_os = "linux")]
+            if let Some(p) = &mut plan.placement {
+                if let Err(err) = p.bind(i, attr) {
+                    plan.fail(8, err);
+                    break;
+                }
+            }
+            let err = unsafe { spawn(slot.thread.get(), attr, entry, arg) };
+            if err != 0 {
+                plan.fail(9, err);
                 break;
             }
             spawned += 1;
@@ -754,16 +840,32 @@ impl Runtime {
             self.join(spawned);
             return false;
         }
-        state.life = Life::Running;
+        state.life = Life::Initializing;
         self.pool.0.changed.all();
-        while state.ready < spawned {
+        if !self.commit(state) {
+            self.join(spawned);
+            plan.fail(10, 0);
+            return false;
+        }
+        true
+    }
+
+    fn commit(&self, mut state: Guard<'_, Dispatch>) -> bool {
+        let spawned = self.count - 1;
+        while state.life == Life::Initializing && state.ready < spawned {
             state.wait(&self.done);
         }
+        if state.life != Life::Initializing {
+            return false;
+        }
+        state.life = Life::Running;
+        self.pool.0.changed.all();
         true
     }
 }
 
-fn open(count: u32, mut hooks: Hooks) -> Option<*mut Runtime> {
+fn open(plan: &mut admission::Plan, mut hooks: Hooks, launch: Launch) -> Option<*mut Runtime> {
+    let count = plan.count;
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
     if !page.is_power_of_two() || page < align_of::<Runtime>() {
         return None;
@@ -773,47 +875,52 @@ fn open(count: u32, mut hooks: Hooks) -> Option<*mut Runtime> {
     }
     let stride = align_up(hooks.scratch_bytes, align_of::<Slot>())?;
     let slots = size_of::<Slot>().checked_mul(count as usize)?;
+    let words = (count as usize).div_ceil(64);
+    let bitmap = size_of::<Line<AtomicU64>>().checked_mul(words)?;
     let scratch = stride.checked_mul(count as usize)?;
-    let bytes = size_of::<Runtime>().checked_add(slots)?.checked_add(scratch)?;
+    let bytes = size_of::<Runtime>().checked_add(slots)?.checked_add(bitmap)?.checked_add(scratch)?;
     let mapped = align_up(bytes, page)?;
-    if mapped > isize::MAX as usize {
-        return None;
-    }
+    let memory = Mapping::new(mapped)?;
     // The anonymous zeroed mapping starts with empty counters, inboxes and
     // barriers. Every nonzero field is initialized before publishing any slot.
     unsafe {
-        let mem = libc::mmap(
-            null_mut(),
-            mapped,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANON,
-            -1,
-            0,
-        );
-        if mem == libc::MAP_FAILED {
-            return None;
-        }
-        if mem.is_null() {
-            libc::munmap(mem, mapped);
-            return None;
-        }
-        let Some(context) = Context::acquire() else {
-            libc::munmap(mem, mapped);
-            return None;
-        };
-        let raw = mem.cast::<Runtime>();
+        let context = Context::acquire()?;
+        let raw = memory.base.as_ptr().cast::<Runtime>();
         let slots = raw.add(1).cast::<Slot>();
-        let base = slots.add(count as usize).cast::<u8>();
+        let bits = slots.add(count as usize).cast::<Line<AtomicU64>>();
+        let base = bits.add(words).cast::<u8>();
         (*raw).count = count;
+        (*raw).launch = launch;
         (*raw).context = context;
         (*raw).mapped = mapped;
         (*raw).hooks = hooks;
         (*raw).slots = slots;
+        (*raw).words = bits;
+        #[cfg(target_os = "linux")]
+        {
+            (&raw mut (*raw).lease).write(None);
+            if let Some(p) = &mut plan.placement {
+                match p.lease() {
+                    Ok(lease) => (*raw).lease = Some(lease),
+                    Err(err) => {
+                        plan.fail(8, err);
+                        (*raw).context.release();
+                        return None;
+                    }
+                }
+            }
+        }
         let rt = &*raw;
         let state = rt.pool.0.state.get();
         (*state).life = if count == 1 { Life::Running } else { Life::Starting };
         (*state).work = Work::Idle;
+        (&raw mut (*state).scope).write(pull::Scope::default());
         for id in 0..count {
+            (*slots.add(id as usize)).locality = plan.locality(id);
+            #[cfg(target_os = "linux")]
+            if let Some(p) = &plan.placement {
+                (*slots.add(id as usize)).cpu = p.cpu(id);
+            }
             let slot = rt.slot(id);
             slot.handle.get().write(Shard {
                 id,
@@ -828,23 +935,23 @@ fn open(count: u32, mut hooks: Hooks) -> Option<*mut Runtime> {
                 entry.seq.store(i as u64, Relaxed);
             }
         }
+        *rt.slot(0).thread.get() = libc::pthread_self();
         if rt.init() {
-            if rt.start(page) {
+            if rt.start(page, plan) {
+                #[cfg(target_os = "linux")]
+                if rt.lease.is_some() {
+                    plan.report.bound = count;
+                }
+                core::mem::forget(memory);
                 return Some(raw);
             }
             rt.destroy(count);
         }
         rt.context.release();
-        libc::munmap(mem, mapped);
+        #[cfg(target_os = "linux")]
+        core::ptr::drop_in_place(&raw mut (*raw).lease);
         None
     }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn idris_rt_shard_open(n: u32, hooks: *const Hooks) -> *mut Runtime {
-    let count = if n == 0 { idris_rt_shard_default_count() } else { n.min(LIMIT) };
-    let config = unsafe { hooks.as_ref() }.copied().unwrap_or_default();
-    open(count, config).unwrap_or(null_mut())
 }
 
 #[unsafe(no_mangle)]
@@ -872,7 +979,13 @@ pub unsafe extern "C" fn idris_rt_shard_shutdown_with_stats(
         return;
     };
     require(!inside(rt));
-    if rt.count > 1 {
+    if !matches!(rt.launch, Launch::Batch) {
+        require(rt.slot(0).here() && rt.pool.0.lock().scope.closed());
+    }
+    if matches!(rt.launch, Launch::Hosted) {
+        // The host must have observed all worker exits after stop.
+        require(rt.pool.0.lock().life == Life::ShuttingDown);
+    } else if rt.count > 1 {
         let pool = &rt.pool.0;
         let mut state = pool.lock();
         require(state.life == Life::Running);
@@ -923,6 +1036,8 @@ pub unsafe extern "C" fn idris_rt_shard_shutdown_with_stats(
     rt.context.release();
     let len = rt.mapped;
     unsafe {
+        #[cfg(target_os = "linux")]
+        core::ptr::drop_in_place(&raw mut (*raw).lease);
         libc::munmap(raw.cast(), len);
     }
 }

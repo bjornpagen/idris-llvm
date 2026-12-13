@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// snmalloc's header-only configuration for one allocator and a bounded
-// flat page map. The runtime supplies its address range and memory budget.
+// Shards lease allocators from one pool. The pool and its remote queues
+// outlive individual shards and share the same bounded flat page map.
 #include <stddef.h>
 #include <stdint.h>
 
+// Debug lock ownership must work even before the shard takes its lease.
+extern "C" size_t idris_rt_thread_identity();
+#define SNMALLOC_DEBUG_THREAD_ID idris_rt_thread_identity
 #include <snmalloc/backend/fixedglobalconfig.h>
 #include <snmalloc/snmalloc_core.h>
 
@@ -30,8 +33,8 @@ struct SpanRange {
   }
 };
 
-// snmalloc's StatsRange measures committed bytes, including internal
-// allocations and excluding address space held in reserve.
+// Charge a commitment before it reaches the backend. StatsRange records
+// completed allocations, so concurrent requests cannot use it as a budget.
 struct LimitRange {
   template <typename ParentRange>
   class Type : public snmalloc::ContainsParent<ParentRange> {
@@ -41,24 +44,33 @@ struct LimitRange {
     static constexpr bool Aligned = ParentRange::Aligned;
     static constexpr bool ConcurrencySafe = ParentRange::ConcurrencySafe;
     using ChunkBounds = typename ParentRange::ChunkBounds;
-    SNMALLOC_REQUIRE_CONSTINIT inline static size_t limit = SIZE_MAX;
+    SNMALLOC_REQUIRE_CONSTINIT inline static snmalloc::stl::Atomic<size_t> available{};
 
     snmalloc::CapPtr<void, ChunkBounds> alloc_range(size_t size) {
-      size_t committed = parent.get_current_usage();
-      if (committed > limit || limit - committed < size)
-        return snmalloc::CapPtr<void, ChunkBounds>(nullptr);
-      return parent.alloc_range(size);
+      size_t left = available.load();
+      do {
+        if (size > left)
+          return nullptr;
+      } while (!available.compare_exchange_weak(left, left - size));
+      auto block = parent.alloc_range(size);
+      if (block == nullptr)
+        available.fetch_add(size);
+      return block;
     }
 
     void dealloc_range(snmalloc::CapPtr<void, ChunkBounds> base, size_t size) {
       parent.dealloc_range(base, size);
+      available.fetch_add(size);
     }
   };
 };
 
 class HeapConfig final : public snmalloc::CommonConfig {
 public:
-  static constexpr snmalloc::Flags Options{.AllocIsPoolAllocated = false, .SingleAllocator = true};
+  static constexpr snmalloc::Flags Options{};
+  using GlobalPoolState = snmalloc::PoolState<snmalloc::Allocator<HeapConfig>>;
+  SNMALLOC_REQUIRE_CONSTINIT inline static GlobalPoolState allocators;
+  static GlobalPoolState &pool() { return allocators; }
   using Pal = rt::alloc::Pal;
   using ClientMeta = snmalloc::NoClientMetaDataProvider;
   using PagemapEntry = snmalloc::DefaultPagemapEntry<ClientMeta>;
@@ -104,12 +116,7 @@ public:
 };
 
 using Allocator = snmalloc::Allocator<HeapConfig>;
-union Slot {
-  constexpr Slot() : empty{} {}
-  char empty;
-  Allocator made;
-};
-SNMALLOC_REQUIRE_CONSTINIT static Slot slot;
+using Pool = snmalloc::AllocPool<HeapConfig>;
 
 // Returning null transfers exhaustion to Rust, which can drain retained cells.
 struct TryAlloc {
@@ -119,20 +126,6 @@ struct TryAlloc {
 
 } // namespace rt::alloc
 
-namespace snmalloc {
-using Config = rt::alloc::HeapConfig;
-}
-
-#define SNMALLOC_EXTERNAL_THREAD_ALLOC
-class ThreadAllocExternal {
-public:
-  static SNMALLOC_FAST_PATH rt::alloc::Allocator &get() { return rt::alloc::slot.made; }
-};
-
-#define SNMALLOC_PROVIDE_OWN_CONFIG
-#include <snmalloc/snmalloc.h>
-
-static_assert(snmalloc::DefaultPal::address_bits <= 48, "dying links store 48 address bits");
 static_assert(snmalloc::OS_PAGE_SIZE == IDRIS_RT_PAGE_SIZE);
 static_assert(snmalloc::MIN_CHUNK_SIZE % IDRIS_RT_PAGE_SIZE == 0);
 static_assert(snmalloc::sizeclass_to_size(snmalloc::size_to_sizeclass_const(24)) == 24);
@@ -146,17 +139,53 @@ static_assert([] {
 }(), "each cell cache bin must fit a single physical size class");
 
 extern "C" size_t idris_sn_granule() { return snmalloc::MIN_CHUNK_SIZE; }
-extern "C" size_t idris_sn_entry_size() { return sizeof(snmalloc::Config::PagemapEntry); }
+extern "C" size_t idris_sn_entry_size() { return sizeof(rt::alloc::HeapConfig::PagemapEntry); }
 
 extern "C" void idris_sn_init(char *base, size_t bytes, size_t limit) {
-  using Config = snmalloc::Config;
+  using Config = rt::alloc::HeapConfig;
   auto [heap, length] = Config::Pagemap::concretePagemap.init(base, bytes);
   Config::Authmap::arena = snmalloc::capptr::Arena<void>::unsafe_from(heap);
-  Config::LocalState::Stats::limit = limit;
-  new (&rt::alloc::slot.made, snmalloc::placement_token) rt::alloc::Allocator();
+  Config::LocalState::Stats::available.store(limit);
 }
 
-extern "C" void *idris_sn_try_alloc(size_t size) { return snmalloc::alloc<rt::alloc::TryAlloc>(size); }
-extern "C" void idris_sn_dealloc(void *block) { snmalloc::dealloc(block); }
-extern "C" size_t idris_sn_size(void *block) { return snmalloc::alloc_size(block); }
+extern "C" rt::alloc::Allocator *idris_sn_acquire() { return rt::alloc::Pool::acquire(); }
+extern "C" void idris_sn_return(rt::alloc::Allocator *local) {
+  local->flush();
+  rt::alloc::Pool::release(local);
+}
+
+// Only detached allocators can be extracted. Forwarding may enqueue work
+// on an earlier receiver, so finish the last round before restoring them.
+extern "C" void idris_sn_drain() {
+  using Pool = rt::alloc::Pool;
+  auto *first = Pool::extract();
+  if (first == nullptr)
+    return;
+  auto *last = first;
+  bool sent;
+  do {
+    sent = false;
+    for (auto *a = first; a != nullptr; a = Pool::extract(a)) {
+      sent |= a->flush();
+      last = a;
+    }
+  } while (sent);
+  Pool::restore(first, last);
+}
+
+extern "C" void *idris_sn_try_alloc(rt::alloc::Allocator *local, size_t size) {
+  return local->alloc<rt::alloc::TryAlloc>(size);
+}
+extern "C" void idris_sn_dealloc(rt::alloc::Allocator *local, void *block) {
+  local->dealloc(block);
+}
+static const auto &entry(const void *block) {
+  return rt::alloc::HeapConfig::Backend::get_metaentry(snmalloc::address_cast(block));
+}
+extern "C" bool idris_sn_same_origin(const void *anchor, const void *block) {
+  return entry(anchor).get_remote() == entry(block).get_remote();
+}
+extern "C" size_t idris_sn_size(void *block) {
+  return snmalloc::sizeclass_full_to_size(entry(block).get_sizeclass());
+}
 extern "C" size_t idris_sn_round(size_t size) { return snmalloc::round_size(size); }

@@ -20,6 +20,24 @@ export
 isLibraryRoot : String -> Bool
 isLibraryRoot = isPrefixOf "idris_export_"
 
+-- This name finds candidates. Eligibility still depends on the closed
+-- worker body, effects, ownership modes and exact list traversal.
+export
+mapRoot : Nat -> String
+mapRoot n = "idris_map_ordered_" ++ show n
+
+export
+isMapRoot : String -> Bool
+isMapRoot = isPrefixOf "idris_map_ordered_"
+
+export
+atRoot : Nat -> String
+atRoot n = "idris_at_home_" ++ show n
+
+export
+isAtRoot : String -> Bool
+isAtRoot = isPrefixOf "idris_at_home_"
+
 public export
 libraryMagic : List Bits8
 libraryMagic = [85, 73, 82, 76, 1]

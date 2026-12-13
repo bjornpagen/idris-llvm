@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 
-//! Start on the baseline CPU, then lend the checked stack and heap to one
-//! program thread. Worker callbacks cannot take ownership of managed cells.
+//! Start on the baseline CPU. Attach the entry shard to the common heap
+//! before dispatching generated code on its bounded stack.
 
 use crate::{
-    end, frames, memory,
+    end, memory,
     platform::{self, PAGE},
     strings::{self, Str},
 };
@@ -28,11 +28,19 @@ static mut ARGS: *const *const c_char = ptr::null();
 
 // Only live async imports register a completion hook. Keeping the reference
 // in that archive member lets the static linker omit the whole reactor.
-static mut REACTOR: Option<unsafe extern "C" fn()> = None;
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_reactor_local() -> *mut c_void {
+    let local = platform::local::registered().cast::<memory::Local>();
+    if local.is_null() { ptr::null_mut() } else { unsafe { (*local).reactor } }
+}
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_reactor_cleanup(finish: unsafe extern "C" fn()) {
-    unsafe { REACTOR = Some(finish) };
+unsafe extern "C" fn idris_rt_reactor_install(reactor: *mut c_void, finish: unsafe extern "C" fn()) {
+    unsafe {
+        let local = memory::current();
+        (*local).reactor = reactor;
+        (*local).cleanup = Some(finish);
+    }
 }
 
 pub(crate) unsafe fn argument_count() -> i64 {
@@ -93,9 +101,15 @@ fn check_machine(features: u64) {
 
 type Run = extern "C" fn(*mut c_void);
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_domain_stack() -> u64 {
+    unsafe { (*memory::current()).stack_bytes as u64 }
+}
+
 struct Task {
     run: Run,
     arg: *mut c_void,
+    stack_bytes: usize,
     signal: *mut u8,
     signal_size: usize,
     low: usize,
@@ -117,13 +131,16 @@ extern "C" fn task_main(arg: *mut c_void) -> *mut c_void {
     unsafe { platform::use_signal_stack(task.signal, task.signal_size) };
     LOW.store(task.low, Ordering::Relaxed);
     HIGH.store(task.high, Ordering::Release);
-    (task.run)(task.arg);
-    unsafe {
-        if let Some(finish) = (&raw mut REACTOR).replace(None) {
-            finish();
-        }
+    if unsafe { memory::idris_rt_reactor_attach() } != 0 {
+        end::oom()
     }
-    unsafe { frames::release() };
+    unsafe {
+        let local = memory::current();
+        (*local).stack_bytes = task.stack_bytes;
+        (*local).io.claim_process();
+    }
+    (task.run)(task.arg);
+    unsafe { memory::detach() };
     HIGH.store(0, Ordering::Release);
     ptr::null_mut()
 }
@@ -164,6 +181,7 @@ unsafe fn run(run: Run, arg: *mut c_void, plan: &Plan, limit: usize) -> Option<(
             let mut task = Task {
                 run,
                 arg,
+                stack_bytes: stack,
                 signal: signal_low,
                 signal_size: signal,
                 low: base.addr(),
@@ -171,13 +189,19 @@ unsafe fn run(run: Run, arg: *mut c_void, plan: &Plan, limit: usize) -> Option<(
             };
             platform::run_thread(task_main, (&raw mut task).cast(), stack_low, stack)
         };
+        memory::drain();
         platform::release(base, region);
         ran.then_some(())
     }
 }
 
 extern "C" fn body(arg: *mut c_void) {
-    unsafe { ((*arg.cast::<Program>()).body)() }
+    unsafe {
+        let program = &*arg.cast::<Program>();
+        (program.body)();
+        #[cfg(idris_rt_checked)]
+        (program.release_cells)();
+    }
 }
 
 #[cfg_attr(idris_rt_checked, unsafe(export_name = "idris_rt_launch_checked"))]
@@ -207,8 +231,6 @@ unsafe extern "C" fn idris_rt_launch(
         }
         #[cfg(idris_rt_checked)]
         {
-            ((*program).release_cells)();
-            crate::io::release_handles();
             let held = memory::cells_held();
             if held != 0 {
                 end::cells_leaked(held);

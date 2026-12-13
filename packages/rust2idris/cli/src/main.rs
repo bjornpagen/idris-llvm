@@ -12,7 +12,7 @@ use r2i_contract::{
     ReturnContract, SealedContract, sha256_bytes,
 };
 use r2i_host_native::build_native_artifacts;
-use r2i_host_upstream::build_upstream_chez;
+use r2i_host_upstream::{build_hosted_owner, build_upstream_chez};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -287,17 +287,16 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
         )?;
         std::fs::remove_dir_all(&probe_work).map_err(io_error)?;
 
-        if contract
+        let owner = contract
             .operations
             .iter()
-            .any(|op| matches!(op.returns, ReturnContract::Owner(_)))
-            && (host_sel != HostSelection::Native || contract.has_panic_impl)
-        {
+            .any(|op| matches!(op.returns, ReturnContract::Owner(_)));
+        if owner && contract.has_panic_impl {
             return Err(Refusal::new(
-                "the owner driver requires a freestanding native package",
+                "the shared owner driver requires a freestanding package",
                 &contract.module,
                 RefusalReason::UnsupportedAsync,
-                "use --host native and a no_std dependency graph without a panic handler",
+                "use a no_std dependency graph without a panic handler",
             ));
         }
 
@@ -324,7 +323,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
             extractor: &extractor,
             contract: &contract,
         };
-        if matches!(host_sel, HostSelection::Chez | HostSelection::Both) {
+        if !owner && host_sel != HostSelection::Native {
             let report = build_upstream_chez(
                 &build,
                 &consumer.dependencies_toml,
@@ -335,15 +334,31 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
                 .map_err(io_error)?;
         }
 
-        if matches!(host_sel, HostSelection::Native | HostSelection::Both) {
-            let report = build_native_artifacts(
+        if owner || host_sel != HostSelection::Chez {
+            let provider = build_native_artifacts(
                 &build,
                 &consumer.dependencies_toml,
                 &consumer.cargo_lock,
                 &staging,
             )?;
-            std::fs::write(staging.join("native/wrapper-abi.json"), encode(&report)?)
-                .map_err(io_error)?;
+            let report = encode(&provider.report)?;
+            if owner && host_sel != HostSelection::Native {
+                build_hosted_owner(
+                    &build,
+                    &repo_root,
+                    &staging,
+                    &provider.archive,
+                    &provider.descriptors,
+                )?;
+                std::fs::write(staging.join("upstream/wrapper-abi.json"), &report)
+                    .map_err(io_error)?;
+            }
+            if host_sel == HostSelection::Chez {
+                std::fs::remove_dir_all(staging.join("native")).map_err(io_error)?;
+            } else {
+                std::fs::write(staging.join("native/wrapper-abi.json"), report)
+                    .map_err(io_error)?;
+            }
         }
 
         let receipt = ContractReceipt {

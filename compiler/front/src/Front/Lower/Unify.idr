@@ -47,24 +47,6 @@ public export
 etaExpandLam : FC -> Nat -> Term vars -> Term vars
 etaExpandLam fc k = etaExpandRigs fc (replicate k top)
 
--- The tail holds the text following this subtree. Parents prepend
--- delimiters without copying a key already produced by a child.
-nameParts : Name -> List String -> List String
-nameParts (NS ns n)         rest = "NS(" :: show ns :: "," :: nameParts n (")" :: rest)
-nameParts (UN u)            rest = "UN(" :: show u :: ")" :: rest
-nameParts (MN i k)          rest = "MN(" :: show i :: "," :: show k :: ")" :: rest
-nameParts (PV n k)          rest = "PV(" :: nameParts n ("," :: show k :: ")" :: rest)
-nameParts (DN _ n)          rest = "DN(" :: nameParts n (")" :: rest)
-nameParts (Nested (i, o) n) rest = "NT(" :: show i :: "," :: show o :: "," :: nameParts n (")" :: rest)
-nameParts (CaseBlock n ord) rest = "CB(" :: nameParts n ("," :: show ord :: ")" :: rest)
-nameParts (WithBlock n ord) rest = "WB(" :: nameParts n ("," :: show ord :: ")" :: rest)
-nameParts (Resolved i)      rest = "RS(" :: show i :: ")" :: rest
-
-||| Lossless canonical key preserving `CaseBlock`/`WithBlock` ordinals and nested indices.
-public export
-canonicalNameKey : Name -> String
-canonicalNameKey n = fastConcat (nameParts n [])
-
 mutual
   public export
   termSize : Term vars -> Nat
@@ -149,41 +131,68 @@ liveFreeIndices d tm = NatSet.toList (liveFreeIndicesSet d tm)
 rigTag : RigCount -> String
 rigTag r = if isErased r then "0" else if isLinear r then "1" else "w"
 
-mutual
-  termParts : Term vars -> List String -> List String
-  termParts (Local _ _ idx _) rest = "L" :: show idx :: rest
-  termParts (Ref _ _ n) rest = "R(" :: nameParts n (")" :: rest)
-  termParts (Meta _ n _ args) rest = "M(" :: nameParts n ("," :: argParts args (")" :: rest))
-  termParts (Bind _ _ b sc) rest = binderParts b ("," :: termParts sc (")" :: rest))
-  termParts (App _ f a) rest = "(" :: termParts f (" " :: termParts a (")" :: rest))
-  termParts (As _ _ _ p) rest = termParts p rest
-  termParts (TDelayed _ r t) rest = "D(" :: show r :: "," :: termParts t (")" :: rest)
-  termParts (TDelay _ _ ty a) rest = "d(" :: termParts ty ("," :: termParts a (")" :: rest))
-  termParts (TForce _ _ t) rest = "f(" :: termParts t (")" :: rest)
-  -- Numeric constants of different widths can have identical display text.
-  termParts (PrimVal _ c) rest = "C(" :: maybe "Type" show (primType c) :: "," :: show c :: ")" :: rest
-  termParts (Erased _ (Dotted t)) rest = termParts t rest
-  termParts (Erased _ _) rest = "_" :: rest
-  termParts (TType _ _) rest = "T" :: rest
-
-  binderParts : Binder (Term vars) -> List String -> List String
-  binderParts (Pi _ r _ d) rest   = "Pi(" :: rigTag r :: "," :: termParts d rest
-  binderParts (Lam _ r _ d) rest  = "Lam(" :: rigTag r :: "," :: termParts d rest
-  binderParts (Let _ r v t) rest  = "Let(" :: rigTag r :: "," :: termParts v ("," :: termParts t rest)
-  binderParts (PLet _ r v t) rest = "Let(" :: rigTag r :: "," :: termParts v ("," :: termParts t rest)
-  binderParts (PVar _ r _ t) rest = "PV(" :: rigTag r :: "," :: termParts t rest
-  binderParts (PVTy _ r t) rest   = "PT(" :: rigTag r :: "," :: termParts t rest
-
-  argParts : List (Term vars) -> List String -> List String
-  argParts [] rest = rest
-  argParts [x] rest = termParts x rest
-  argParts (x :: xs) rest = termParts x ("," :: argParts xs rest)
-
-||| Alpha-canonical De Bruijn term key. Delayed type indices distinguish
-||| constructors even when their payloads share a runtime layout.
+-- A prefix tree in preorder. Each constructor has a fixed arity except
+-- Meta, which carries its own length. A match of one whole tree inside
+-- another is therefore a subterm, even for indices and string literals.
 public export
-termKey : Term vars -> String
-termKey tm = fastConcat (termParts tm [])
+data KeyNode = Form String | Bound Nat | GlobalRef Name | MetaHead Name Nat | Literal Constant
+
+keyOrder : KeyNode -> KeyNode -> Ordering
+keyOrder (Form x) (Form y) = compare x y
+keyOrder (Form _) _ = LT
+keyOrder _ (Form _) = GT
+keyOrder (Bound x) (Bound y) = compare x y
+keyOrder (Bound _) _ = LT
+keyOrder _ (Bound _) = GT
+keyOrder (GlobalRef x) (GlobalRef y) = compare x y
+keyOrder (GlobalRef _) _ = LT
+keyOrder _ (GlobalRef _) = GT
+keyOrder (MetaHead x n) (MetaHead y m) = compare (x, n) (y, m)
+keyOrder (MetaHead _ _) _ = LT
+keyOrder _ (MetaHead _ _) = GT
+keyOrder (Literal x@(Db a)) (Literal y@(Db b)) =
+  if a == b && not (identicalConstants x y) then compare (1.0 / a) (1.0 / b) else compare a b
+keyOrder (Literal x) (Literal y) = compare x y
+
+public export
+Eq KeyNode where
+  x == y = keyOrder x y == EQ
+
+public export
+Ord KeyNode where
+  compare = keyOrder
+
+mutual
+  structural : Term vars -> List KeyNode -> List KeyNode
+  structural (Local _ _ i _) rest = Bound i :: rest
+  structural (Ref _ _ n) rest = GlobalRef n :: rest
+  structural (Meta _ n _ xs) rest = MetaHead n (length xs) :: arguments xs rest
+  structural (Bind _ _ b sc) rest = binding b (structural sc rest)
+  structural (App _ f x) rest = Form "app" :: structural f (structural x rest)
+  structural (As _ _ _ t) rest = structural t rest
+  structural (TDelayed _ r t) rest = Form "delayed" :: Form (show r) :: structural t rest
+  structural (TDelay _ _ ty x) rest = Form "delay" :: structural ty (structural x rest)
+  structural (TForce _ _ t) rest = Form "force" :: structural t rest
+  structural (PrimVal _ c) rest = Literal c :: rest
+  structural (Erased _ (Dotted t)) rest = structural t rest
+  structural (Erased _ _) rest = Form "_" :: rest
+  structural (TType _ _) rest = Form "type" :: rest
+
+  binding : Binder (Term vars) -> List KeyNode -> List KeyNode
+  binding (Pi _ r _ t) rest = Form "pi" :: Form (rigTag r) :: structural t rest
+  binding (Lam _ r _ t) rest = Form "lam" :: Form (rigTag r) :: structural t rest
+  binding (Let _ r x t) rest = Form "let" :: Form (rigTag r) :: structural x (structural t rest)
+  binding (PLet _ r x t) rest = Form "plet" :: Form (rigTag r) :: structural x (structural t rest)
+  binding (PVar _ r _ t) rest = Form "pvar" :: Form (rigTag r) :: structural t rest
+  binding (PVTy _ r t) rest = Form "pvty" :: Form (rigTag r) :: structural t rest
+
+  arguments : List (Term vars) -> List KeyNode -> List KeyNode
+  arguments [] rest = rest
+  arguments (t :: ts) rest = structural t (arguments ts rest)
+
+export
+termKey : Term vars -> List KeyNode
+termKey t = structural t []
 
 ||| Convert a De Bruijn index under `k` Pi binders into its 0-based outer binder position.
 public export

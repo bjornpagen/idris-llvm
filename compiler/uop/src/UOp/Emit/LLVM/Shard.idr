@@ -16,6 +16,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.Op
 import UOp.Pass.Layout
+import UOp.Pass.Ordered
 import UOp.Types
 import UOp.Wire
 
@@ -101,21 +102,29 @@ fnWeight fg = foldl charge (1 + 4 * length fg.regions) fg.nodes
       InstMemoForce _ _ => w + 1 + 4 * 4
       _ => S w
 
-||| Default auto-sharding rule:
-||| - `< 32` functions -> 1 CGU (zero sharding overhead on tiny modules)
-||| - otherwise `min 8 (max 2 (fnCount `div` 24))`
+||| The supervisor yields to its children when it lends the entire grant.
+||| At least the calling processor is present, even under a fractional quota.
 public export
-autoCguCount : Nat -> Nat
-autoCguCount fnCount =
+data CpuGrant = PrimaryPlus Nat
+
+public export
+processors : CpuGrant -> Nat
+processors (PrimaryPlus n) = S n
+
+||| Keep tiny modules together. The number of available processors limits
+||| automatic fanout. An explicit unit plan can outnumber processors.
+public export
+autoCguCount : CpuGrant -> Nat -> Nat
+autoCguCount grant fnCount =
   if fnCount < 32 then 1
-  else min 8 (max 2 (divNatNZ fnCount 24 ItIsSucc))
+  else min (processors grant) (max 2 (divNatNZ fnCount 24 ItIsSucc))
 
 ||| Resolve requested `CguPolicy` against module function count (`>= 1`).
 public export
-resolveCguCount : CguPolicy -> Nat -> Nat
-resolveCguCount _              Z       = 1
-resolveCguCount CguAuto        fnCount = autoCguCount fnCount
-resolveCguCount (CguFixed req) fnCount =
+resolveCguCount : CpuGrant -> CguPolicy -> Nat -> Nat
+resolveCguCount _ _              Z       = 1
+resolveCguCount g CguAuto        fnCount = autoCguCount g fnCount
+resolveCguCount _ (CguFixed req) fnCount =
   if req <= 1 then 1 else min req fnCount
 
 ||| Functions pinned to CGU 0:
@@ -212,10 +221,11 @@ oneShard uir helpers =
 ||| Empty leaf shards are eliminated by construction so every shard in the plan
 ||| is non-empty (except for an empty 0-function module, which yields 1 `ShardSingle`).
 public export
-partitionModule : UIRModule -> List ReleaseGroup -> CguPolicy -> Bool -> ShardPlan
-partitionModule uir helpers policy forceSingle =
+partitionModule : UIRModule -> List ReleaseGroup -> List OrderedJob -> CpuGrant -> CguPolicy -> Bool -> ShardPlan
+partitionModule uir helpers jobs grant policy forceSingle =
   let nFns = length uir.fns
-      reqK = if forceSingle then 1 else resolveCguCount policy nFns
+      roots = concatMap (\job => let abi = workerABI job in [abi.mapId, abi.workerId]) jobs
+      reqK = if forceSingle then 1 else resolveCguCount grant policy nFns
   in if reqK <= 1
        then oneShard uir helpers
        else
@@ -237,7 +247,7 @@ partitionModule uir helpers policy forceSingle =
              writeSTRef idxRef (S i)
              modifySTRef nameIdxRef (smInsert fg.fnName i)
              let w = fnWeight fg
-             ifST (isPinnedToRootCgu uir.entryName fg)
+             ifST (isPinnedToRootCgu uir.entryName fg || elem i roots)
                (do modifySTArrayNat bucketFns 0 ((i, fg) ::)
                    modifySTArrayNat bucketLoad 0 (+ w))
                (do _ <- pushSTVec unpinned (w, S i, EmitFn i fg); pure ()))

@@ -8,7 +8,7 @@ pub(crate) struct Methods {
     pub input: usize,
     pub size: usize,
     pub alignment_mask: usize,
-    pub poll: unsafe extern "C" fn(*mut u8) -> bool,
+    pub poll: unsafe extern "C" fn(*mut u8, u64) -> bool,
     pub destroy: unsafe extern "C" fn(*mut u8, bool, *mut u8),
 }
 

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Bjorn Pagen
 
 use super::{
-    Relaxed, Runtime, Shard, Work, dispatch, idris_rt_shard_open, idris_rt_shard_shutdown,
+    Runtime, Shard, Work, dispatch, idris_rt_shard_open, idris_rt_shard_shutdown,
 };
 use core::{
     ffi::c_void,
@@ -38,6 +38,18 @@ impl<T> Chunk<'_, T> {
 }
 
 impl Pool {
+    /// Admit an exact physical width. With zero workers, choose the host
+    /// grant up to auto_limit (zero leaves that limit unrestricted).
+    pub fn admit(workers: u32, auto_limit: u32) -> Result<Self, super::Admission> {
+        let request = super::Request { workers, auto_limit, ..super::Request::default() };
+        let (raw, _) = super::admission::start(request, super::Hooks::default(), super::Launch::Batch)?;
+        Ok(Self(unsafe { NonNull::new_unchecked(raw) }))
+    }
+
+    pub fn width(&self) -> u32 {
+        unsafe { self.0.as_ref().count }
+    }
+
     /// The count includes the caller. Zero selects the host's default.
     pub fn new(count: u32) -> Option<Self> {
         NonNull::new(unsafe { idris_rt_shard_open(count, ptr::null()) }).map(Self)
@@ -90,9 +102,7 @@ impl Pool {
             Partition::Independent if rt.count > 1 && count > u64::from(rt.count) => {
                 // Exclusive pool access prevents a new batch from resetting
                 // a cursor while the previous dispatch is still borrowing it.
-                for i in 0..rt.count {
-                    rt.slot(i).next_job.store(u64::from(i), Relaxed);
-                }
+                rt.prepare(count);
                 Work::Jobs(invoke::<T, F>, count, context)
             }
             _ => Work::Range(invoke::<T, F>, count, context),
@@ -123,8 +133,8 @@ unsafe extern "C" fn invoke<T: Send, F>(
     if begin == end {
         return;
     }
-    // Ranges partition by quotient and remainder. Independent jobs claim
-    // unique singletons. Only materialize the interval this worker owns.
+    // Independent claims subdivide the same disjoint intervals as ranges.
+    // Only materialize the interval this worker owns.
     unsafe {
         let task = &*context.cast::<Task<'_, T, F>>();
         let start = begin as usize;

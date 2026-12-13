@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: 0BSD
+version = 1
+module = "Rust.Countdown"
+package = "rust-countdown"
+
+[[import]]
+path = "timers::Countdown::open"
+as = "countdown"
+driver = "owner"
+result = "handle:Cursor"
+
+[[import]]
+path = "timers::Countdown::next"
+as = "nextItem"
+driver = "owner"
+handle = "Cursor"
+
+[[import]]
+path = "timers::Countdown::pause"
+as = "pause"
+driver = "owner"
+handle = "Cursor"

@@ -34,6 +34,7 @@ import public UOp.Pass.Borrow
 import public UOp.Pass.Perceus
 import public UOp.Pass.DropSpec
 import public UOp.Pass.ExpandReuse
+import public UOp.Pass.Ordered
 import public UOp.Pass.Tail
 import public UOp.Pass.FrameCycles
 
@@ -80,6 +81,7 @@ data PipelineError
   | ErrDemand String
   | ErrDirectResult String
   | ErrPerceusStage String OwnershipError
+  | ErrSpecialized String SpecOwnershipError
   | ErrRefusal UniquenessRefusal
 
 public export
@@ -89,6 +91,7 @@ Show PipelineError where
   show (ErrDemand e)           = "cannot plan constructor demand: " ++ e
   show (ErrDirectResult e)     = "cannot transfer constructed result: " ++ e
   show (ErrPerceusStage stg e) = "Perceus ownership failed at " ++ stg ++ ": " ++ show e
+  show (ErrSpecialized name e) = "specialized ownership failed at " ++ name ++ ": " ++ show e
   show (ErrRefusal r)          = show r
 
 public export
@@ -133,6 +136,11 @@ record PipelineResult where
   layouts : LayoutTable
   postTail : VerifiedModule PhPostFrames
   stats    : PipelineStats
+  dispatch : List OrderedJob
+
+export
+orderedJobs : PipelineResult -> List OrderedJob
+orderedJobs p = p.dispatch
 
 mapLeft : (e -> e') -> Either e a -> Either e' a
 mapLeft f (Left e)  = Left (f e)
@@ -160,7 +168,7 @@ closeFunctions input = do
 data PlannedProgram : Type where
   Planned : HwTarget -> TypeEnv -> (p : ConstructorPlan) ->
             (0 ok : LinkedProof PhPostDefunc (plannedConstructors p).sums (plannedConstructors p).fns) ->
-            PlannedProgram
+            List MapSite -> PlannedProgram
 
 search : HwTarget -> VerifiedModule PhPostDefunc -> Either PipelineError PlannedProgram
 search target closed = do
@@ -169,7 +177,7 @@ search target closed = do
   p <- mapLeft ErrDemand (planConstructorDemands tenv demands)
   ok <- mapLeft (ErrVerifyStage "constructor-plan(PostDefunc)")
           (checkLinked PhPostDefunc (plannedConstructors p).sums (plannedConstructors p).fns)
-  Right (Planned target tenv p ok)
+  Right (Planned target tenv p ok (mapSites closed.mod))
 
 ||| The common handoff for closed array code. Keep the original affine
 ||| addresses visible until the consumer has selected its storage ABI.
@@ -181,6 +189,7 @@ record ArrayProgram where
   closed : DefuncStats
   counts : InlineStats
   arrays : ArraysStats
+  maps : List MapSite
 
 export
 arrayModule : ArrayProgram -> UIRModule
@@ -191,7 +200,7 @@ arrayTarget : ArrayProgram -> HwTarget
 arrayTarget p = p.hardware
 
 realize : DefuncStats -> PlannedProgram -> Either PipelineError ArrayProgram
-realize ds (Planned target tenv p _) = do
+realize ds (Planned target tenv p _ maps) = do
   let (inlined, stats) = inlineModuleWithStats tenv p
   verified <- checkStage "inline(PostDefunc)" PhPostDefunc inlined
   projected <- mapLeft ErrDemand (optimizeTransitions (observeCalls verified.mod))
@@ -199,7 +208,7 @@ realize ds (Planned target tenv p _) = do
   let (unboxed, _) = runSoAUnboxWithStats checked.mod
   let (arrays, counts) = runArraysPassWithStats target unboxed
   scheduled <- checkStage "arrays(PostArrays)" PhPostArrays arrays
-  Right (Scheduled target scheduled ds stats counts)
+  Right (Scheduled target scheduled ds stats counts maps)
 
 export
 prepareArrays : HwTarget -> UIRModule -> Either PipelineError ArrayProgram
@@ -210,7 +219,7 @@ prepareArrays target raw = do
 
 rewriteFunctions : ArrayProgram ->
                    Either PipelineError (VerifiedModule PhPostArrays, RewriteStats, Nat, StrWriterStats)
-rewriteFunctions (Scheduled target input _ _ _) = do
+rewriteFunctions (Scheduled target input _ _ _ _) = do
   let (simplified, stats) = rewriteModuleThen (simplifyFn target) input.mod
   let (memoized, n) = memoizePureCafs (UOp.Pass.Rewrite.moduleTypeEnv simplified) simplified
   let (writers, sw) = lowerStringWritersWithStats memoized
@@ -243,6 +252,7 @@ lowerMemory target arrays = do
   _ <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts checked.mod)
   let (expanded, _) = runDropSpecAndExpandReuseWithStats layouts checked.mod
   verified <- checkStage "dropspec+expandreuse(PostMemory)" PhPostMemory expanded
+  _ <- mapLeft (uncurry ErrSpecialized) (verifySpecializations layouts verified.mod)
   Right (MkMemoryPlan verified layouts returns, n, stats)
 
 lowerFrames : HwTarget -> MemoryPlan -> Either PipelineError (VerifiedModule PhPostFrames, TailStats, FrameStats)
@@ -258,11 +268,11 @@ lowerFrames target plan = do
 export
 data PreparedProgram : Type where
   Prepared : HwTarget -> MemoryPlan -> DefuncStats -> InlineStats -> RewriteStats ->
-             StrWriterStats -> ArraysStats -> Nat -> MemoryStats -> PreparedProgram
+             StrWriterStats -> ArraysStats -> Nat -> MemoryStats -> List MapSite -> PreparedProgram
 
 export
 memoryProgram : PreparedProgram -> VerifiedModule PhPostMemory
-memoryProgram (Prepared _ plan _ _ _ _ _ _ _) = plan.program
+memoryProgram (Prepared _ plan _ _ _ _ _ _ _ _) = plan.program
 
 export
 prepareMiddleEnd : HwTarget -> UIRModule -> Either PipelineError PreparedProgram
@@ -271,13 +281,14 @@ prepareMiddleEnd target raw = do
   (rewritten, rs, n, sw) <- rewriteFunctions p
   (plan, promoted, ms) <- lowerMemory p.hardware rewritten
   let is1 = { cafsMemoized $= (+ n) } p.counts
-  Right (Prepared p.hardware plan p.closed is1 rs sw p.arrays promoted ms)
+  Right (Prepared p.hardware plan p.closed is1 rs sw p.arrays promoted ms p.maps)
 
 export
 finishMiddleEnd : PreparedProgram -> Either PipelineError PipelineResult
-finishMiddleEnd (Prepared target plan ds is1 rs sw as0 promoted ms) = do
+finishMiddleEnd (Prepared target plan ds is1 rs sw as0 promoted ms maps) = do
   (frames, ts, fs) <- lowerFrames target plan
-  Right (MkPipelineResult plan.layouts frames (MkPipelineStats ds is1 rs sw as0 promoted ms ts fs))
+  Right (MkPipelineResult plan.layouts frames (MkPipelineStats ds is1 rs sw as0 promoted ms ts fs)
+          (resolveJobs maps frames.mod))
 
 export
 runMiddleEnd : HwTarget -> UIRModule -> Either PipelineError PipelineResult

@@ -9,6 +9,7 @@ use core::{
 
 unsafe extern "C" {
     fn idris_rt_reactor_adopt(fd: i32) -> i32;
+    fn idris_rt_reactor_connect(path: *const u8, n: usize, fd: *mut i32, key: *mut u64) -> i32;
     fn idris_rt_reactor_close(fd: i32);
     fn idris_rt_reactor_io(
         fd: i32,
@@ -25,6 +26,36 @@ unsafe extern "C" {
 pub struct Socket(i32);
 
 impl Socket {
+    /// Open a filesystem Unix stream. The socket and its write interest
+    /// belong to the pending future, even before the first successful poll.
+    #[inline]
+    pub async fn connect_local(path: &[u8]) -> Result<Self, i32> {
+        let mut socket = Self(-1);
+        let mut interest = Interest {
+            fd: -1,
+            way: Direction::Write,
+            key: 0,
+        };
+        poll_fn(|_| {
+            let code = unsafe {
+                idris_rt_reactor_connect(
+                    path.as_ptr(),
+                    path.len(),
+                    &mut socket.0,
+                    &mut interest.key,
+                )
+            };
+            interest.fd = socket.0;
+            match code {
+                0 => Poll::Pending,
+                1 => Poll::Ready(Ok(())),
+                error => Poll::Ready(Err(-error)),
+            }
+        })
+        .await?;
+        Ok(socket)
+    }
+
     /// # Safety
     /// Transfer exclusive ownership of a connected stream socket, even
     /// on failure. There must be no aliases to its open file description.
@@ -75,7 +106,9 @@ impl Socket {
 impl Drop for Socket {
     #[inline]
     fn drop(&mut self) {
-        unsafe { idris_rt_reactor_close(self.0) }
+        if self.0 >= 0 {
+            unsafe { idris_rt_reactor_close(self.0) }
+        }
     }
 }
 

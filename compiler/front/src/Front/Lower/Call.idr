@@ -34,7 +34,7 @@ import Front.Prims.Arith
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Libraries.Data.IntMap
-import Libraries.Data.StringMap
+import Data.SortedMap
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -189,8 +189,8 @@ applyClosureArgs cb fc lenv curUid curTy@(TSum sid) _ args@(_ :: _) b0 = do
       bindL (partitionPolyArgs fc polyTy args lenv) $ \(argSpecs, rtExprs, remRetTy, extraArgs) =>
       bindL (lowerTypeTerm fc remRetTy) $ \retTy => do
         st1 <- get LSt
-        let key = show sid ++ "[" ++ joinBy "," (map (either termKey show) argSpecs) ++ "]->" ++ show retTy
-        site <- case StringMap.lookup key st1.polySites of
+        let key = (sid, map (either (Left . termKey) Right) argSpecs, retTy)
+        site <- case SortedMap.lookup key st1.polySites of
           Just s  => pure s
           Nothing => do
             let fnIdx = st1.nextFn

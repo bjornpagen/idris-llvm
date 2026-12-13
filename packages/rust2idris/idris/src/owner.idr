@@ -27,8 +27,8 @@ liftAction = Action
 
 export
 data Task : (0 s : Type) -> (0 k : Type) -> (0 state : Stage) -> (0 result : Type) -> Type where
-  Live : Operation -> Bits64 -> Task s k Running a
-  Retiring : Operation -> Bits64 -> Task s k Draining a
+  Live : Operation -> Bits64 -> Buffer -> Task s k Running a
+  Retiring : Operation -> Bits64 -> Buffer -> Task s k Draining a
   Settled : Bits64 -> Task s k Draining a
 
 export
@@ -42,36 +42,37 @@ data Step : (0 s : Type) -> (0 k : Type) -> (0 result : Type) -> Type where
 
 export
 poll : (1 t : Task s k Running a) -> LinearAction (Step s k a)
-poll (Live op key) = Action $ do
-  status <- stepPoll op key
-  pure (if status == 0 then Pending (Live op key) else Ready (Settled status))
+poll (Live op key output) = Action $ do
+  status <- stepPoll op key output
+  pure (if status == 0 then Pending (Live op key output) else Ready (Settled status))
 
 export
 requestCancel : (1 t : Task s k Running a) -> LinearAction (Task s k Draining a)
-requestCancel (Live op key) = Action $ do
-  status <- stepRequest op key
-  pure (if status == 0 then Retiring op key else Settled status)
+requestCancel (Live op key output) = Action $ do
+  status <- stepRequest op key output
+  pure (if status == 0 then Retiring op key output else Settled status)
 
 export
 join : (1 t : Task s k Draining a) -> LinearAction (Receipt s k a)
 join (Settled status) = Action (pure (Joined status))
-join (Retiring op key) = Action (map Joined (stepCancel op key))
+join (Retiring op key output) = Action (map Joined (stepCancel op key output))
 
 export
 await : (1 t : Task s k Running a) -> LinearAction (Receipt s k a)
-await (Live op key) = Action (map Joined (stepWait op key))
+await (Live op key output) = Action (map Joined (stepWait op key output))
 
 export
 cancelAndJoin : (1 t : Task s k Running a) -> LinearAction (Receipt s k a)
-cancelAndJoin (Live op key) = Action (map Joined (stepCancel op key))
+cancelAndJoin (Live op key output) = Action (map Joined (stepCancel op key output))
 
 -- Each scope admits exactly one generation. Submission may fail, so
 -- the body cannot capture an unrelated linear value.
-scoped : Operation -> IO Bits64 -> (Bits64 -> Outcome a) ->
+scoped : Operation -> Int -> IO Bits64 -> (Bits64 -> Buffer -> IO (Outcome b)) ->
          ({0 s, k : Type} -> (1 t : Task s k Running a) -> LinearAction (Receipt s k a)) ->
-         IO (Outcome a)
-scoped op start decode body = do
+         IO (Outcome b)
+scoped op bytes start decode body = do
+  Just output <- newBuffer (receiptOffset + bytes) | Nothing => pure NotAdmitted
   key <- start
   if key == 0 then pure NotAdmitted else do
-    Joined status <- execute (body {s = ()} {k = ()} (Live op key))
-    pure (decode status)
+    Joined status <- execute (body {s = ()} {k = ()} (Live op key output))
+    decode status output

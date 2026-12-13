@@ -5,11 +5,12 @@
 //! reservations are inaccessible until the runtime commits whole pages.
 
 use core::mem;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use core::ptr;
 
 mod cgroups;
 mod files;
+pub(crate) mod local;
 mod process;
 mod stacks;
 pub(crate) use cgroups::cgroup_limit;
@@ -25,7 +26,7 @@ pub(crate) const PAGE: usize = {
 
 #[inline(always)]
 fn errno_slot() -> *mut i32 {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     unsafe {
         libc::__error()
     }
@@ -71,7 +72,7 @@ pub(crate) fn address_space_limit() -> usize {
 }
 
 pub(crate) fn commit_limit() -> usize {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         usize::MAX
     }
@@ -83,7 +84,7 @@ pub(crate) fn commit_limit() -> usize {
 
 const ANON: i32 = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn reserve(size: usize) -> *mut u8 {
     let p = unsafe { libc::mmap(ptr::null_mut(), size, libc::PROT_NONE, ANON, -1, 0) };
     if p == libc::MAP_FAILED {
@@ -110,7 +111,7 @@ pub(crate) enum Placed {
 }
 
 pub(crate) fn reserve_at(base: usize, size: usize) -> Placed {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let flags = ANON;
     #[cfg(target_os = "linux")]
     let flags = ANON | libc::MAP_FIXED_NOREPLACE;
@@ -132,6 +133,25 @@ pub(crate) fn reserve_at(base: usize, size: usize) -> Placed {
     Placed::Occupied
 }
 
+// A device app may have a much smaller virtual address space than a
+// desktop process. Probe for a real gap without committing its pages.
+#[cfg(target_os = "ios")]
+pub(crate) fn heap_span(alignment: usize) -> (usize, usize) {
+    let limit = address_space_limit().min(isize::MAX as usize);
+    let mut bytes = limit - limit % PAGE;
+    while bytes > alignment {
+        let p = reserve(bytes);
+        if !p.is_null() {
+            unsafe { release(p, bytes) };
+            let base = p.addr().next_multiple_of(alignment);
+            return (base, bytes - (base - p.addr()));
+        }
+        bytes = (bytes / 2) & !(PAGE - 1);
+    }
+    (0, 0)
+}
+
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn heap_span(alignment: usize) -> (usize, usize) {
     #[cfg(target_os = "macos")]
     let (start, top) = {

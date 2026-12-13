@@ -150,6 +150,7 @@ pub enum Passing {
     Unit,
     Direct(ScalarTy, Extension),
     ConstBytes,
+    MutBytes,
     Other,
 }
 

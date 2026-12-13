@@ -182,6 +182,8 @@ pub enum NativeOperand {
     Copy(NativeScalar),
     /// One borrow with a mandatory extent, passed as an object and an i64 byte count.
     BorrowedSlice,
+    /// A private result area. No pointer survives the call.
+    Receipt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +224,7 @@ pub enum ParamContract {
         label: String,
         handle_name: String,
         type_id: String,
+        receiver: RefKind,
     },
 }
 
@@ -252,7 +255,13 @@ pub enum FutureOutput {
     Unit,
     Value(ScalarTy),
     /// Signed i32 application errors remain distinct from reactor failures.
-    Fallible(ScalarTy),
+    Fallible(Option<ScalarTy>),
+    Open {
+        handle: String,
+        fallible: bool,
+    },
+    /// A pull consumes the receiver. None retires it permanently.
+    Item(ScalarTy),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,6 +382,29 @@ pub struct VerifiedOperation {
     pub callee_abi: ExtractedAbi,
 }
 
+impl VerifiedOperation {
+    pub fn receiver(&self) -> Option<&str> {
+        self.params.iter().find_map(|p| match p {
+            ParamContract::OpaqueHandle { handle_name, .. } => Some(handle_name.as_str()),
+            _ => None,
+        })
+    }
+
+    /// A retained receiver needs a new generation alongside the payload.
+    pub fn receipt_bytes(&self) -> usize {
+        if self.receiver().is_some()
+            || matches!(
+                self.returns,
+                ReturnContract::Owner(FutureOutput::Open { .. })
+            )
+        {
+            16
+        } else {
+            8
+        }
+    }
+}
+
 /// Registered opaque Rust-owned handle family discovered across the contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandleFamily {
@@ -382,6 +414,9 @@ pub struct HandleFamily {
     pub drop_symbol: String,
     pub is_send: bool,
     pub needs_drop: bool,
+    /// An inherent constructor names its concrete type in Rust source.
+    /// The generated Operation requires the exact output type at compile time.
+    pub owner_type: Option<String>,
 }
 
 /// Sealed, content-addressed contract consumed by every code generator and host builder.
@@ -525,6 +560,7 @@ impl SealedContract {
                             op.returns,
                             ReturnContract::OpaqueHandle { .. }
                                 | ReturnContract::ResultOpaqueHandle { .. }
+                                | ReturnContract::Owner(FutureOutput::Open { .. })
                         )
                     {
                         return Err(Refusal::new(
@@ -534,10 +570,11 @@ impl SealedContract {
                             "borrow one owner per method and construct it separately",
                         ));
                     }
-                    if !handles_by_name
-                        .get(handle_name)
-                        .is_some_and(|h| h.type_id == *type_id)
-                    {
+                    if !handles_by_name.get(handle_name).is_some_and(|h| {
+                        h.type_id == *type_id
+                            && h.owner_type.is_some()
+                                == matches!(op.returns, ReturnContract::Owner(_))
+                    }) {
                         return Err(Refusal::new(
                             format!("no matching constructor for {handle_name}"),
                             &op.as_name,
@@ -742,15 +779,18 @@ fn verify_operation(
                         "declare `handle = \"<HandleName>\"` on this import and register its constructor with `result = \"handle:<HandleName>\"`",
                     ));
                 };
-                if *by_ref != Some(RefKind::Shared) {
+                let Some(receiver) =
+                    by_ref.filter(|kind| spec.driver == Driver::Owner || *kind == RefKind::Shared)
+                else {
                     return Err(Refusal::new(
-                        "a scoped resource method must borrow its receiver by shared reference",
+                        "a resource method needs a supported receiver borrow",
                         ploc,
                         RefusalReason::UnprovenMutableExclusivity,
-                        "accept &Self and use the generated finish operation to release the owner",
+                        "accept &Self, or &mut Self with the owner driver",
                     ));
-                }
+                };
                 ParamContract::OpaqueHandle {
+                    receiver,
                     index: p.index,
                     label,
                     handle_name: handle_name.clone(),
@@ -841,40 +881,32 @@ fn validate_future(
             format!("{}: {why}", spec.path),
             loc,
             RefusalReason::UnsupportedAsync,
-            "use a no_std owner-polled future with owned scalar inputs and a unit, bool or <=32-bit integer output, optionally Result<integer, i32>",
+            "use a no_std owner-polled future over copied inputs or a scoped receiver with a checked result",
         )
     };
     let ExtractedTy::Future(output) = &ex.return_ty else {
         return Err(reject("expected a Future with a concrete Output"));
     };
-    if !matches!(spec.result, ResultAnnotation::Ordinary)
-        || spec.handle.is_some()
-        || !params
-            .iter()
-            .all(|p| matches!(p, ParamContract::Scalar { .. }))
-    {
-        return Err(reject(
-            "a suspended operation cannot retain borrows or opaque handles",
-        ));
+    let receiver = params
+        .iter()
+        .any(|p| matches!(p, ParamContract::OpaqueHandle { .. }));
+    if receiver != spec.handle.is_some() || !matches!(spec.result, ResultAnnotation::Ordinary) {
+        return Err(reject("a method must name its borrowed handle family"));
     }
-    // One word transports a disjoint outcome tag and 32 payload bits.
     let scalar = |ty: &ExtractedTy| match ty {
-        ExtractedTy::Scalar(
-            s @ (ScalarTy::Bool
-            | ScalarTy::U8
-            | ScalarTy::U16
-            | ScalarTy::U32
-            | ScalarTy::I8
-            | ScalarTy::I16
-            | ScalarTy::I32),
-        ) => Ok(*s),
+        ExtractedTy::Scalar(s) => Ok(*s),
         _ => Err(reject("future output does not fit the owner receipt")),
     };
     match output.as_ref() {
         ExtractedTy::Unit => Ok(FutureOutput::Unit),
         ExtractedTy::Result { ok, err } if **err == ExtractedTy::Scalar(ScalarTy::I32) => {
-            Ok(FutureOutput::Fallible(scalar(ok)?))
+            Ok(FutureOutput::Fallible(if **ok == ExtractedTy::Unit {
+                None
+            } else {
+                Some(scalar(ok)?)
+            }))
         }
+        ExtractedTy::Option(item) if receiver => Ok(FutureOutput::Item(scalar(item)?)),
         ty => Ok(FutureOutput::Value(scalar(ty)?)),
     }
 }
@@ -886,7 +918,7 @@ fn classify_return(
     handles: &mut BTreeMap<String, HandleFamily>,
     loc: &str,
 ) -> Result<(ReturnContract, BorrowOrigin), Refusal> {
-    if spec.driver == Driver::Owner {
+    if spec.driver == Driver::Owner && !matches!(spec.result, ResultAnnotation::Handle { .. }) {
         return validate_future(ex, spec, params, loc)
             .map(|result| (ReturnContract::Owner(result), BorrowOrigin::None));
     }
@@ -1015,7 +1047,32 @@ fn classify_return(
             ))
         }
         ResultAnnotation::Handle { name } => {
-            let (owner, error) = match &ex.return_ty {
+            let (result, owner_type) = match (&ex.return_ty, spec.driver) {
+                (ExtractedTy::Future(output), Driver::Owner)
+                    if spec.handle.is_none()
+                        && matches!(
+                            output.as_ref(),
+                            ExtractedTy::OpaqueAdt { .. } | ExtractedTy::Result { .. }
+                        )
+                        && !matches!(output.as_ref(), ExtractedTy::Result { err, .. } if **err != ExtractedTy::Scalar(ScalarTy::I32)) =>
+                {
+                    let receiver = spec
+                        .self_type
+                        .as_deref()
+                        .or_else(|| spec.path.rsplit_once("::").map(|p| p.0));
+                    (output.as_ref(), receiver.map(str::to_owned))
+                }
+                (_, Driver::Owner) => {
+                    return Err(Refusal::new(
+                        "invalid owner constructor",
+                        loc,
+                        RefusalReason::UnsupportedAsync,
+                        "select an async T::open returning T or Result<T, i32>",
+                    ));
+                }
+                (ty, Driver::Direct) => (ty, None),
+            };
+            let (owner, error) = match result {
                 ExtractedTy::Result { ok, err } => (ok.as_ref(), Some(classify_error_shape(err))),
                 ty => (ty, None),
             };
@@ -1047,6 +1104,7 @@ fn classify_return(
                 is_send: *is_send,
                 is_sync: *is_sync,
                 needs_drop: *needs_drop,
+                owner_type,
             };
             if handles
                 .insert(name.clone(), family.clone())
@@ -1060,6 +1118,15 @@ fn classify_return(
                 ));
             }
             let handle_name = name.clone();
+            if spec.driver == Driver::Owner {
+                return Ok((
+                    ReturnContract::Owner(FutureOutput::Open {
+                        handle: handle_name,
+                        fallible: error.is_some(),
+                    }),
+                    BorrowOrigin::None,
+                ));
+            }
             let ret = match error {
                 Some(error_shape) => ReturnContract::ResultOpaqueHandle {
                     handle_name,

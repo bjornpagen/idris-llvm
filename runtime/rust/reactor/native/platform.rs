@@ -11,9 +11,9 @@ use core::{cell::UnsafeCell, mem::MaybeUninit};
 mod epoll;
 #[cfg(target_os = "linux")]
 pub(super) use epoll::Driver;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod kqueue;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(super) use kqueue::Driver;
 
 pub(super) fn fatal() -> ! {
@@ -25,9 +25,9 @@ pub(super) struct Gate<T> {
     state: UnsafeCell<T>,
 }
 
-// Only the process owner dereferences the payload pointers. Other threads
-// may see the notification endpoint and cancellation records under lock.
-unsafe impl Sync for Gate<crate::Registry> {}
+// A route holds its endpoint live for the duration of a notification.
+unsafe impl Sync for Gate<crate::Routes> {}
+unsafe impl Sync for Gate<crate::Owner> {}
 
 impl<T> Gate<T> {
     pub(super) const fn new(value: T) -> Self {
@@ -49,19 +49,11 @@ impl<T> Gate<T> {
             value
         }
     }
-}
 
-pub(super) struct Thread(libc::pthread_t);
-
-impl Thread {
-    pub(super) fn current() -> Self {
-        Self(unsafe { libc::pthread_self() })
-    }
-    pub(super) fn check(&self) -> IoResult<()> {
-        if unsafe { libc::pthread_equal(self.0, libc::pthread_self()) } == 0 {
-            return Err(libc::EPERM);
+    pub(super) unsafe fn destroy(&self) {
+        if unsafe { libc::pthread_mutex_destroy(self.mutex.get()) } != 0 {
+            fatal()
         }
-        Ok(())
     }
 }
 
@@ -70,7 +62,7 @@ fn errno() -> i32 {
     unsafe {
         *libc::__errno_location()
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     unsafe {
         *libc::__error()
     }
@@ -123,6 +115,73 @@ extern "C" fn idris_rt_reactor_adopt(fd: i32) -> i32 {
         Ok(())
     };
     configure().err().unwrap_or(0)
+}
+
+/// A wake can come from a sibling timer before the socket is writable.
+/// SO_ERROR alone cannot distinguish successful and unfinished connects.
+pub(super) fn connect_local(path: &[u8], fd: &mut i32) -> IoResult<bool> {
+    let mut addr: libc::sockaddr_un = unsafe { core::mem::zeroed() };
+    if *fd >= 0 {
+        let mut n = size_of_val(&addr) as libc::socklen_t;
+        match retry(|| unsafe { libc::getpeername(*fd, (&raw mut addr).cast(), &mut n) }) {
+            Ok(_) => return Ok(true),
+            Err(libc::ENOTCONN) => (),
+            Err(error) => return Err(error),
+        }
+        let mut code: i32 = 0;
+        let mut n = size_of_val(&code) as libc::socklen_t;
+        retry(|| unsafe {
+            libc::getsockopt(
+                *fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&raw mut code).cast(),
+                &mut n,
+            )
+        })?;
+        return if code == 0 { Ok(false) } else { Err(code) };
+    }
+    if path.len() >= addr.sun_path.len() {
+        return Err(libc::ENAMETOOLONG);
+    }
+    if path.is_empty() {
+        return Err(libc::EINVAL);
+    }
+    addr.sun_family = libc::AF_UNIX as _;
+    for (dst, &byte) in addr.sun_path.iter_mut().zip(path) {
+        if byte == 0 {
+            return Err(libc::EINVAL);
+        }
+        *dst = byte as _;
+    }
+    let n =
+        (core::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1) as libc::socklen_t;
+    #[cfg(target_vendor = "apple")]
+    {
+        addr.sun_len = n as u8;
+        *fd = retry(|| unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) })?;
+        let code = idris_rt_reactor_adopt(*fd);
+        if code != 0 {
+            return Err(code);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        *fd = retry(|| unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        })?;
+    }
+    if unsafe { libc::connect(*fd, (&raw const addr).cast(), n) } == 0 {
+        return Ok(true);
+    }
+    match errno() {
+        libc::EINTR | libc::EINPROGRESS => Ok(false),
+        error => Err(error),
+    }
 }
 
 pub(super) unsafe fn transfer(fd: i32, way: Direction, p: *mut u8, n: usize) -> IoResult<isize> {

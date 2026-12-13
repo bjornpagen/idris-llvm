@@ -150,13 +150,14 @@ discoverRuntimeDir root = do
           okRel <- complete relDir
           pure (if okRel then relDir else devDir)
 
-discoverToolchain : IO ToolchainPaths
-discoverToolchain = do
+discoverToolchain : Bool -> IO ToolchainPaths
+discoverToolchain needsGrant = do
   root  <- discoverRoot
   rtDir <- discoverRuntimeDir root
   let gmp = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
   hasGmp <- exists gmp
-  pure (MkToolchainPaths (root ++ "/.toolchain/llvm/bin") rtDir (if hasGmp then Just gmp else Nothing))
+  grant <- if needsGrant then discoverGrant rtDir >>= either failExit pure else pure (PrimaryPlus 0)
+  pure (MkToolchainPaths (root ++ "/.toolchain/llvm/bin") rtDir (if hasGmp then Just gmp else Nothing) grant)
 
 -- Output sent to stdout must not borrow a filename beside the input. Two
 -- compilers can read the same module, including from a read-only directory.
@@ -180,10 +181,10 @@ runQuery QueryHelp _ = putStr usageText
 runQuery QueryCpuFlags tid = putStrLn (cpuFlagsForTarget (resolveTargetProfile tid))
 runQuery QueryTargetTriple tid = putStrLn (resolveTargetProfile tid).hw.triple
 runQuery QueryLinkFlags tid = do
-  tc <- discoverToolchain
+  tc <- discoverToolchain ((resolveTargetProfile tid).arch /= ArchWasm64)
   let tp     = resolveTargetProfile tid
       gmpSuf = if tp.arch == ArchWasm64 then "" else maybe "" (\g => " " ++ g) tc.gmpArchive
-  putStrLn (linkFlagsForTarget tp ++ gmpSuf)
+  putStrLn (linkFlagsForTarget tp tc.grant ++ gmpSuf)
 
 trimTrailingSlashes : String -> String
 trimTrailingSlashes s =
@@ -240,13 +241,17 @@ emitProgram cli tp packages imports product planned = do
     EmitMetal => failExit "Metal emission is handled by UOp.Emit.Metal (use --emit=llvm/obj/asm/exe here)"
     EmitPtx => failExit "PTX emission is handled by UOp.Emit.PTX (use --emit=llvm/obj/asm/exe here)"
     _ => do
+      tc <- discoverToolchain (cli.emit == EmitExe && tp.arch /= ArchWasm64)
       let wantStdout  = (cli.emit == EmitLlvm || cli.emit == EmitAsm)
                         && (cli.outputPath == "" || cli.outputPath == "-")
           progName    = if wantStdout then "a.out" else basenameOfPath cli.outputPath
+          jobs        = case cli.placement of
+                          SingleShard => []
+                          AdmittedShards => orderedJobs planned
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
-                          (tp.hw.backend == BackendPTX) progName imports
+                          (tp.hw.backend == BackendPTX) progName imports jobs
           forceSingle = cli.emit /= EmitExe || tp.hw.backend == BackendPTX || tp.arch == ArchWasm64
-          plan        = partitionModule mod (releaseGroups layouts emitOpts) cli.cguPolicy forceSingle
+          plan        = partitionModule mod (releaseGroups layouts emitOpts) jobs tc.grant cli.cguPolicy forceSingle
       shards <- case product of
         Library contract => do
           when cli.checkedRuntime $ failExit "the native checked runtime cannot be linked into wasm64"
@@ -257,7 +262,6 @@ emitProgram cli tp packages imports product planned = do
       case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of
         (True, first :: _) => putStr first.llvmIr
         _ => do
-          tc       <- discoverToolchain
           Right reactor <- reactorFrames tc packages | Left err => failExit err
           cacheDir <- resolveLtoCacheDir cli.ltoCache
           actualOut <- if wantStdout then stdoutTemp else pure cli.outputPath
@@ -269,7 +273,7 @@ emitProgram cli tp packages imports product planned = do
                 failExit err
           when cli.showStats $
             ignore (fPutStr stderr (describeTargetProfile tp
-                     ++ "llvm: cgu=" ++ show plan.cguCount
+                     ++ "llvm: cpus=" ++ show (processors tc.grant) ++ " cgu=" ++ show plan.cguCount
                      ++ (if tp.arch == ArchWasm64 then "" else " " ++ show res.stackReport) ++ "\n"))
           when wantStdout $ do
             txt <- readFile actualOut

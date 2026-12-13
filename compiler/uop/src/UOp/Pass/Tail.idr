@@ -22,6 +22,7 @@ import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
 import UOp.Pass.Demand
+import UOp.Pass.Ordered
 import UOp.Pass.STTables
 import public UOp.Pass.TailLoop
 import public UOp.Pass.TailTrmc
@@ -55,20 +56,20 @@ Show TailStats where
 
 -- 1. Trailing `Call + Return` -> `OpTailCall` promotion & `NF_MUST_TAIL` marking
 
-buildFnSigMap : List FnGraph -> StrMap (Ty, Nat) -> StrMap (Ty, Nat)
+buildFnSigMap : List FnGraph -> StrMap (FnGraph, Nat) -> StrMap (FnGraph, Nat)
 buildFnSigMap [] acc = acc
 buildFnSigMap (fg :: rest) acc =
   let acc1 = case smLookup fg.fnName acc of
                Just _  => acc
-               Nothing => smInsert fg.fnName (fg.retTy, length fg.params) acc
+               Nothing => smInsert fg.fnName (fg, length fg.params) acc
   in buildFnSigMap rest acc1
 
-calleeCompatibleMap : StrMap (Ty, Nat) -> Ty -> UOpNode -> Bool
+calleeCompatibleMap : StrMap (FnGraph, Nat) -> Ty -> UOpNode -> Bool
 calleeCompatibleMap sigMap callerRet callNd =
   case callNd.arg of
     ArgCall _ nm =>
       case smLookup nm sigMap of
-        Just (calleeRet, calleeArity) => calleeRet == callerRet && length callNd.src == calleeArity
+        Just (callee, calleeArity) => callee.retTy == callerRet && length callNd.src == calleeArity
         Nothing                       => False
     _ => False
 
@@ -99,7 +100,7 @@ returnsValueST arena seen (_ :: rs) (InstJump j) = do
   pure result
 returnsValueST _ _ _ _ = pure False
 
-markTailCallsInFnST : DropOrder -> StrMap (Ty, Nat) -> FnGraph -> ST s FnGraph
+markTailCallsInFnST : DropOrder -> StrMap (FnGraph, Nat) -> FnGraph -> ST s FnGraph
 markTailCallsInFnST order sigMap fg0 =
   ifST (not (any (\n => n.op == OpCall || n.op == OpTailCall) fg0.nodes)) (pure fg0) $ do
     arena   <- loadFnArenaST fg0
@@ -148,7 +149,9 @@ exposeTailCalls order mod = runST (\s => do
   let sigMap = buildFnSigMap mod.fns smEmpty
   outVec <- newSTVec (max 4 (length mod.fns))
   forEachST mod.fns (\fg => do
-    fg1 <- markTailCallsInFnST {s} order sigMap fg
+    fg1 <- case retainAddressed mod sigMap fg of
+      Just joined => pure joined
+      Nothing => markTailCallsInFnST {s} order sigMap fg
     _ <- pushSTVec outVec fg1
     pure ())
   fns' <- toListSTVec outVec

@@ -5,7 +5,7 @@
 //! and frame inspector for generated leaf functions.
 
 use r2i_cargo::AdapterBuild;
-use r2i_contract::native::{Leaf, imports};
+use r2i_contract::native::{Entry, Leaf, imports};
 use r2i_contract::{
     AbiScalar, EffectProfile, ExtractedAbi, FrameObservation, MemAccess,
     NATIVE_BUFFER_HEADER_BYTES, NativeDescriptor, NativeOperand, NativeResult, NativeScalar,
@@ -14,16 +14,22 @@ use r2i_contract::{
 };
 use r2i_rust::{generate_native_leaf_crate, generate_native_staticlib_crate};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 mod frames;
+
+pub struct Provider {
+    pub report: WrapperVerifyReport,
+    pub descriptors: Vec<NativeDescriptor>,
+    pub archive: PathBuf,
+}
 
 pub fn build_native_artifacts(
     build: &AdapterBuild<'_>,
     dependencies_toml: &str,
     consumer_lock: &Path,
     staging_dir: &Path,
-) -> Result<WrapperVerifyReport, Refusal> {
+) -> Result<Provider, Refusal> {
     let contract = build.contract;
     let tools = build.tools;
     let native_dir = staging_dir.join("native");
@@ -151,11 +157,19 @@ pub fn build_native_artifacts(
         imports(contract, &archive_name, &descriptors, reactor, &stack_facts),
     )
     .map_err(io_fail)?;
-    r2i_idris::generate_native_package(contract, &descriptors)
-        .write_to(&native_dir)
-        .map_err(io_fail)?;
+    r2i_idris::generate_runtime_package(
+        contract,
+        &descriptors,
+        r2i_contract::HostKind::NativeIdrisLlvm,
+    )
+    .write_to(&native_dir)
+    .map_err(io_fail)?;
     std::fs::remove_dir_all(cargo_target).map_err(io_fail)?;
-    Ok(report)
+    Ok(Provider {
+        report,
+        descriptors,
+        archive: staged_archive,
+    })
 }
 
 // Rust's staticlib also contains compiler-builtins, which conflict with
@@ -275,10 +289,25 @@ fn build_descriptor(
                 }
                 operands.push(NativeOperand::BorrowedSlice);
             }
+            ParamContract::OpaqueHandle { .. } if op.entry == Entry::Start => {
+                let pass = args.next().and_then(|a| a.native_scalar(AbiScalar::U64));
+                operands.push(NativeOperand::Copy(pass.ok_or_else(mismatch)?));
+            }
             ParamContract::OpaqueHandle { .. } | ParamContract::OwnedCopyMutSlice { .. } => {
                 return Err(needs_owner());
             }
         }
+    }
+    if op.entry.writes_receipt() {
+        if !args
+            .next()
+            .is_some_and(|a| a.passing == Passing::MutBytes && a.size_bytes == 8)
+            || args.next().and_then(|a| a.native_scalar(AbiScalar::I64))
+                != Some(NativeScalar::Plain(AbiScalar::I64))
+        {
+            return Err(mismatch());
+        }
+        operands.push(NativeOperand::Receipt);
     }
     if args.next().is_some() {
         return Err(mismatch());

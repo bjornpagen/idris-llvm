@@ -653,12 +653,15 @@ wordIndex b = cast (prim__shr_Bits64 (cast b) 6)
 bitMask : Nat -> Bits64
 bitMask b = prim__shl_Bits64 1 (prim__and_Bits64 (cast b) 63)
 
-popcount64 : Bits64 -> Nat
-popcount64 x0 =
+||| Count the set bits in parallel lanes, keeping the result in a
+||| register until a consumer actually needs a natural number.
+export
+countBits64 : Bits64 -> Bits64
+countBits64 x0 =
   let x1 = x0 - prim__and_Bits64 (prim__shr_Bits64 x0 1) 0x5555555555555555
       x2 = prim__and_Bits64 x1 0x3333333333333333 + prim__and_Bits64 (prim__shr_Bits64 x1 2) 0x3333333333333333
       x3 = prim__and_Bits64 (x2 + prim__shr_Bits64 x2 4) 0x0f0f0f0f0f0f0f0f
-  in cast (prim__shr_Bits64 (x3 * 0x0101010101010101) 56)
+  in prim__shr_Bits64 (x3 * 0x0101010101010101) 56
 
 setBitPrim : ArrayData Bits64 -> Int -> Bits64 -> PrimIO Int
 setBitPrim words wi mask w =
@@ -732,7 +735,7 @@ countWordsPrim : ArrayData Bits64 -> (slot : Int) -> (left : Nat) -> Nat -> Prim
 countWordsPrim _ _ Z acc w = MkIORes acc w
 countWordsPrim words slot (S left) acc w =
   let MkIORes x w1 = prim__arrayGet words slot w
-  in countWordsPrim words (slot + 1) left (acc + popcount64 x) w1
+  in countWordsPrim words (slot + 1) left (acc + cast (countBits64 x)) w1
 
 forEachBitInWord : (base : Nat) -> (word : Bits64) -> (left : Nat) ->
                    (Nat -> ST s ()) -> (1 st : s) -> STRes s ()

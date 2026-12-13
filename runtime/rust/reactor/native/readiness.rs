@@ -2,13 +2,13 @@
 // Copyright (c) 2026 Bjorn Pagen
 
 use crate::{
-    Direction, Drive, GATE, IoResult, Phase, Signal,
+    Direction, Drive, Endpoint, IoResult, route, with_local,
     platform::{self, Driver},
 };
 
 // Absolute deadlines survive interrupts, early wakeups and epoll's bounded
 // millisecond timeout. A timer is re-offered by every unfinished poll.
-pub(super) fn wait(driver: Driver, deadline: Option<u64>, block: bool) -> IoResult<bool> {
+pub(super) fn wait(endpoint: &Endpoint, driver: Driver, deadline: Option<u64>, block: bool) -> IoResult<()> {
     let event = loop {
         let ns = match (block, deadline) {
             (false, _) => Some(0),
@@ -23,27 +23,32 @@ pub(super) fn wait(driver: Driver, deadline: Option<u64>, block: bool) -> IoResu
             event => break event,
         }
     };
-    let expired = deadline
-        .map(|at| platform::now().map(|now| now >= at))
-        .transpose();
-    GATE.with(|g| {
-        let owner = g.active()?;
-        if matches!(owner.signal, Signal::Sleeping) {
-            owner.signal = Signal::Quiet;
+    let now = deadline.map(|_| platform::now()).transpose();
+    endpoint.with(|owner| {
+        owner.sleeping = false;
+        if let Some(now) = now? {
+            while let Some((at, slot)) = owner.timers.first() {
+                if at > now {
+                    break;
+                }
+                owner.timers.remove(slot);
+                owner.notify(slot);
+            }
         }
-        // A stale key cannot deliver a result. Only a fresh syscall on
-        // the owned descriptor can complete a transfer.
-        let socket = match event? {
-            None | Some(0) => false,
-            Some(key) => owner
-                .find(key)
-                .is_ok_and(|slot| unsafe { (*slot).phase == Phase::Running }),
-        };
-        if socket || expired?.unwrap_or(false) {
-            owner.signal = Signal::Dirty;
-        }
-        Ok(matches!(owner.signal, Signal::Dirty))
-    })
+        Ok::<(), i32>(())
+    })?;
+    // A stale key cannot deliver a result. Only a fresh syscall on
+    // the owned descriptor can complete a transfer.
+    if let Some(key) = event? && key != 0 {
+        route(key).with(|routes| {
+            if let Some(slot) = routes.find(key)
+                && core::ptr::eq(unsafe { (*slot).endpoint }, endpoint)
+            {
+                endpoint.with(|owner| owner.notify(slot));
+            }
+        });
+    }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -62,16 +67,11 @@ unsafe extern "C" fn idris_rt_reactor_timer(delay: u64, deadline: *mut u64) -> i
     if *deadline <= now {
         return 1;
     }
-    GATE.with(|g| {
-        let Ok(owner) = g.active() else {
-            return -libc::ENOENT;
-        };
-        if owner.thread.check().is_err() || !matches!(owner.drive, Drive::Polling(_)) {
-            return -libc::EPERM;
-        }
-        owner.deadline = Some(owner.deadline.map_or(*deadline, |old| old.min(*deadline)));
-        0
-    })
+    with_local(|owner| {
+        let Drive::Polling(slot) = owner.drive else { return Err(libc::EPERM) };
+        owner.timers.arm(slot, *deadline);
+        Ok(0)
+    }).unwrap_or_else(|error| -error)
 }
 
 #[unsafe(no_mangle)]
@@ -90,36 +90,42 @@ unsafe extern "C" fn idris_rt_reactor_io(
         Err(libc::EAGAIN) => {}
         Err(error) => return -(error as isize),
     }
-    let registration = unsafe { &mut *registration };
+    match arm(fd, way, unsafe { &mut *registration }) {
+        Ok(()) => isize::MIN,
+        Err(error) => -(error as isize),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_reactor_connect(
+    path: *const u8, n: usize, fd: *mut i32, key: *mut u64,
+) -> i32 {
+    let path = unsafe { core::slice::from_raw_parts(path, n) };
+    let fd = unsafe { &mut *fd };
+    match platform::connect_local(path, fd) {
+        Ok(true) => 1,
+        Ok(false) => arm(*fd, Direction::Write, unsafe { &mut *key }).map_or_else(|e| -e, |_| 0),
+        Err(error) => -error,
+    }
+}
+
+fn arm(fd: i32, way: Direction, registration: &mut u64) -> IoResult<()> {
     if *registration == 0 {
-        let poller = GATE.with(|g| {
-            let owner = g.active()?;
-            owner.thread.check()?;
-            match owner.drive {
-                Drive::Polling(key) => Ok((owner.driver, key)),
-                _ => Err(libc::EPERM),
-            }
+        let poller = with_local(|owner| match owner.drive {
+            Drive::Polling(slot) => Ok((owner.driver, unsafe { (*slot).key })),
+            _ => Err(libc::EPERM),
         });
-        let (driver, key) = match poller {
-            Ok(context) => context,
-            Err(error) => return -(error as isize),
-        };
-        // Level readiness includes changes between EAGAIN and registration.
-        if let Err(error) = driver.arm(fd, way, key) {
-            return -(error as isize);
-        }
+        let (driver, key) = poller?;
+        driver.arm(fd, way, key)?;
         *registration = key;
     }
-    isize::MIN
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn idris_rt_reactor_disarm(fd: i32, way: Direction, key: u64) {
-    let driver = GATE.with(|g| {
-        let owner = g.active()?;
-        owner.thread.check()?;
-        owner.find(key)?;
-        Ok::<_, i32>(owner.driver)
+    let driver = with_local(|owner| {
+        if owner.live.find(key).is_some() { Ok(owner.driver) } else { Err(libc::ENOENT) }
     });
     if let Ok(driver) = driver {
         match driver.disarm(fd, way) {

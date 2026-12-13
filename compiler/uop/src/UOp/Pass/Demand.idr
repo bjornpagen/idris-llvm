@@ -33,12 +33,23 @@ dropOrder env drops m =
   if any (\f => any (hasEffectfulDropWithMap env drops . (.ty)) f.nodes) m.fns
      then ObservableDrops else SilentDrops
 
+-- The compiler calls a retained leaf through a known signature. Its
+-- parameters must survive even when unused, but their ownership can
+-- still be inferred from all callers. An outside ABI fixes both.
+data Boundary = PrivateCall | Retained | FixedABI
+
+combine : Boundary -> Boundary -> Boundary
+combine FixedABI _ = FixedABI
+combine _ FixedABI = FixedABI
+combine PrivateCall b = b
+combine Retained _ = Retained
+
 -- Self tail edges preserve the boundary. A regular recursive call observes
 -- its own result, and a tail caller requires the original return convention.
 record Uses where
   constructor Seen
   outside : Nat
-  fixedAbi : Bool
+  boundary : Boundary
   observesReturn : Bool
 
 export
@@ -54,13 +65,22 @@ externalCalls (Observed _ uses) name = maybe 0 (.outside) (SM.lookup name uses)
 
 export
 privateBoundary : Demands -> String -> Bool
-privateBoundary (Observed _ uses) name = not (maybe False (.fixedAbi) (SM.lookup name uses))
+privateBoundary (Observed _ uses) name = case SM.lookup name uses of
+  Just (Seen _ PrivateCall _) => True
+  Nothing => True
+  _ => False
+
+export
+canInferBorrow : Demands -> String -> Bool
+canInferBorrow (Observed _ uses) name = case SM.lookup name uses of
+  Just (Seen _ FixedABI _) => False
+  _ => True
 
 ||| Only a private signature with known callers can shed formal parameters.
 export
 canStripParams : Demands -> String -> Bool
 canStripParams (Observed _ uses) name = case SM.lookup name uses of
-  Just (Seen (S _) False _) => True
+  Just (Seen (S _) PrivateCall _) => True
   _ => False
 
 -- A reset of a Unique sum seeds both retention and the in-place proof.
@@ -73,12 +93,13 @@ hasUniqueSumParam (_ :: rest) = hasUniqueSumParam rest
 export
 soleConsumer : Demands -> String -> Bool
 soleConsumer (Observed _ uses) name = case SM.lookup name uses of
-  Just (Seen 1 False False) => True
+  Just (Seen 1 PrivateCall False) => True
   _ => False
 
 public export
 exposedRoot : String -> FnGraph -> Bool
 exposedRoot entry f = f.fnName == entry || f.fnName == "idris_main" || isLibraryRoot f.fnName ||
+                      isMapRoot f.fnName || isAtRoot f.fnName ||
                       any (\n => (n.flags .&. nfGpuKernelBit) /= 0) f.nodes
 
 -- Every decision uses names, never node ids that compaction could renumber.
@@ -93,12 +114,12 @@ observeCalls m =
   where
     use : String -> Uses -> SM.SortedMap String Uses -> SM.SortedMap String Uses
     use name a acc =
-      let b = fromMaybe (Seen 0 False False) (SM.lookup name acc)
-      in SM.insert name (Seen (a.outside + b.outside) (a.fixedAbi || b.fixedAbi)
+      let b = fromMaybe (Seen 0 PrivateCall False) (SM.lookup name acc)
+      in SM.insert name (Seen (a.outside + b.outside) (combine a.boundary b.boundary)
                          (a.observesReturn || b.observesReturn)) acc
 
     pin : String -> SM.SortedMap String Uses -> SM.SortedMap String Uses
-    pin name = use name (Seen 0 True True)
+    pin name = use name (Seen 0 FixedABI True)
 
     -- A shard callback may use a dispatcher without an explicit call.
     callback : SM.SortedMap String Uses -> (Ty, OwnershipMode) -> SM.SortedMap String Uses
@@ -107,8 +128,8 @@ observeCalls m =
 
     recordUse : String -> SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses
     recordUse owner acc n = case n.instr of
-      InstCall _ name => use name (if owner == name then Seen 0 False True else Seen 1 False False) acc
-      InstTailCall _ name => if owner == name then acc else use name (Seen 1 False True) acc
+      InstCall _ name => use name (if owner == name then Seen 0 PrivateCall True else Seen 1 PrivateCall False) acc
+      InstTailCall _ name => if owner == name then acc else use name (Seen 1 PrivateCall True) acc
       InstExtCall sid name =>
         let fixed = pin name acc in
         case resolveBuiltinSym sid name of
@@ -120,7 +141,16 @@ observeCalls m =
     visit : (Bool, SM.SortedMap String Uses) -> FnGraph -> (Bool, SM.SortedMap String Uses)
     visit (found, acc) f =
       let next = if exposedRoot m.entryName f then pin f.fnName acc else acc
-      in (found || (m.entryName /= "" && f.fnName == m.entryName), foldl (recordUse f.fnName) next f.nodes)
+          -- A closed dispatcher's call is explicit. Only after inference
+          -- and leaf verification can it become a placement.
+          fixed = if isMapRoot f.fnName || isAtRoot f.fnName then foldl pinDispatch next f.nodes else next
+      in (found || (m.entryName /= "" && f.fnName == m.entryName), foldl (recordUse f.fnName) fixed f.nodes)
+      where
+        pinDispatch : SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses
+        pinDispatch acc nd = case nd.instr of
+          InstCall _ name => use name (Seen 0 Retained True) acc
+          InstTailCall _ name => use name (Seen 0 Retained True) acc
+          _ => acc
 
 -- A wrapper can disappear only when its entire use chain has a scalar
 -- representation. A single stored or externally visible occurrence rules it out.

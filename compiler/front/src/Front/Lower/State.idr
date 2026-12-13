@@ -18,6 +18,7 @@ import Core.Value
 import Data.Buffer
 import Data.List
 import Data.Maybe
+import Data.SortedMap
 import Data.String
 import public Front.Builder
 import Front.Diag
@@ -80,6 +81,63 @@ data StaticArg
   | SAStatic ClosedTerm
   | SACap ClosedTerm (List Ty)
 
+-- A function name selects a bucket by interned identity. Every comparison
+-- inside the bucket uses exact operands, capture layouts, origin and mode.
+-- A pending reservation and its completed body use the same immutable key.
+public export
+Operand : Type
+Operand = (String, List Ty, List KeyNode)
+
+public export
+operand : StaticArg -> Operand
+operand SAErased = ("erased", [], [])
+operand (SARuntime Nothing) = ("runtime", [], [])
+operand (SARuntime (Just t)) = ("singleton", [], termKey t)
+operand (SAStatic t) = ("static", [], termKey t)
+operand (SACap t fields) = ("closure", fields, termKey t)
+
+public export
+SpecInputs : Type
+SpecInputs = (Bool, Maybe (String, Nat, Nat), List Operand)
+
+public export
+SpecKey : Type
+SpecKey = (Name, SpecInputs)
+
+public export
+Specializations : Type
+Specializations = NameMap (SortedMap SpecInputs SpecStatus)
+
+export
+Ord Ty where
+  compare = compareTy
+
+public export
+RelevanceKey : Type
+RelevanceKey = (Name, List (Nat, List KeyNode))
+
+public export
+TypeArguments : Type
+TypeArguments = List (List KeyNode)
+
+public export
+SumKey : Type
+SumKey = Either (List KeyNode) (Name, Either (List Ty) TypeArguments)
+
+public export
+ApplyKey : Type
+ApplyKey = (Nat, List (Either (List KeyNode) Ty), Ty)
+
+export
+lookupSpec : SpecKey -> Specializations -> Maybe SpecStatus
+lookupSpec (n, key) table = NameMap.lookup n table >>= SortedMap.lookup key
+
+export
+putSpec : SpecKey -> SpecStatus -> Specializations -> Specializations
+putSpec (n, key) status table =
+  let bucket = fromMaybe SortedMap.empty (NameMap.lookup n table)
+  in NameMap.insert n (SortedMap.insert key status bucket) table
+
 public export
 data ParamClass
   = PStatic ClosedTerm
@@ -92,6 +150,7 @@ record PolyMember where
   constructor MkPolyMember
   pmCtorId : Nat
   pmCapTm  : ClosedTerm
+  pmCapKey : List KeyNode
   pmCapTys : List Ty
   pmFc     : FC
 
@@ -111,7 +170,7 @@ record ArgGrowth where
   constructor MkArgGrowth
   argument   : StaticArg
   termNodes  : Nat
-  subKey     : String
+  subKey     : List KeyNode
   chainDepth : Nat
 
 public export
@@ -123,19 +182,21 @@ record LowerState where
   constructor MkLowerState
   scratchBuf  : Buffer
   nextSum     : Nat
-  sumIdMap    : StringMap Nat
+  sumIdMap    : SortedMap SumKey Nat
+  openSums    : NameMap (List TypeArguments)
   sumInfos    : IntMap SumInfo
   closTable   : ClosTable
   nextFn      : Nat
   fnMap       : StringMap SpecStatus
+  instances   : Specializations
   fnGraphs    : IntMap FnGraph
   specStack   : SpecStack
   userMods    : List ModuleIdent
   inUserCode  : Bool
   inDecEqCore : Bool
   bufSumId    : Maybe Nat
-  relParamMap : StringMap NatSet
-  trustedMap  : StringMap Bool
+  relParamMap : SortedMap RelevanceKey NatSet
+  trustedMap  : NameMap Bool
   userCallFc  : Maybe FC
   inCovering  : Bool
   traceLower       : Bool
@@ -143,7 +204,7 @@ record LowerState where
   curFnArity       : Nat
   polyTys          : IntMap ClosedTerm
   polyMems         : IntMap (List PolyMember)
-  polySites        : StringMap PolyApplySite
+  polySites        : SortedMap ApplyKey PolyApplySite
   premiseSites     : Sites
   rustImports      : List RustLeaf
 
@@ -213,21 +274,6 @@ doubleToBits64 d = get LSt >>= \st => coreLift (setDouble st.scratchBuf 0 d >> g
 public export
 mangleIdent : String -> String
 mangleIdent s = pack (map (\c => if isAlphaNum c || c == '_' then c else '_') (unpack s))
-
-public export
-showStaticArgKey : StaticArg -> String
-showStaticArgKey SAErased              = "@ER"
-showStaticArgKey (SARuntime Nothing)   = "@RT"
-showStaticArgKey (SARuntime (Just s))  = "@RTS:" ++ termKey s
-showStaticArgKey (SAStatic tm)         = termKey tm
-showStaticArgKey (SACap tm tys)        = "@CAP(" ++ joinBy "," (map show tys) ++ "):" ++ termKey tm
-
-public export
-staticArgSubKey : StaticArg -> String
-staticArgSubKey SAErased      = ""
-staticArgSubKey (SARuntime _) = ""
-staticArgSubKey (SAStatic tm) = termKey tm
-staticArgSubKey (SACap tm _)  = termKey tm
 
 public export total
 staticArgSize : StaticArg -> Nat
@@ -384,28 +430,21 @@ tryUnfoldStaticApp fc fullN callArgs lenv = do
   let progressed = case fst (unwindApp unfolded) of Ref _ Func n' => n' /= fullN; _ => True
   pure (if progressed then Just unfolded else Nothing)
 
--- Equal canonical keys are transparent wrappers. Compare only positions
--- with enough remaining characters, without materialising a list of tails.
-total
-properInfix : String -> String -> Bool
-properInfix small large =
-  case minus (length large) (length small) of
-    Z => False
-    S n => seek (S n) (unpack small) (unpack large)
+-- Drop the root so transparent wrappers do not count as growth. Node
+-- boundaries prevent a name or literal from matching another's spelling.
+export total
+properSubterm : List KeyNode -> List KeyNode -> Bool
+properSubterm small (_ :: children) = seek children
   where
-    seek : Nat -> List Char -> List Char -> Bool
-    seek _ [] _ = True
-    seek _ _ [] = False
-    seek room needle@(x :: xs) (y :: ys) =
-      if x == y && isPrefixOf xs ys then True
-      else case room of
-        Z => False
-        S k => seek k needle ys
+    seek : List KeyNode -> Bool
+    seek [] = False
+    seek xs@(_ :: rest) = isPrefixOf small xs || seek rest
+properSubterm _ [] = False
 
 ||| Index the active path by exact name. Within a name each slot keeps
 ||| the longest chain, even when a nearer embedding has a shorter one.
 public export total
-enterSpecialization : Name -> List StaticArg -> SpecStack -> Either (Nat, StaticArg, StaticArg) SpecStack
+enterSpecialization : Name -> List (StaticArg, Operand) -> SpecStack -> Either (Nat, StaticArg, StaticArg) SpecStack
 enterSpecialization nm sArgs stack = do
   let active = fromMaybe [] (NameMap.lookup nm stack)
   row <- slots 0 sArgs active
@@ -413,18 +452,17 @@ enterSpecialization nm sArgs stack = do
   where
     -- Rows are newest first. Keep the nearest parent on ties and ignore
     -- transparent wrappers whose canonical key did not change.
-    choose : Nat -> String -> Maybe ArgGrowth -> List ArgGrowth -> Maybe ArgGrowth
+    choose : Nat -> List KeyNode -> Maybe ArgGrowth -> List ArgGrowth -> Maybe ArgGrowth
     choose size key best [] = best
     choose size key best (p :: _) =
       if p.termNodes > 0 && p.termNodes < size && maybe True (\b => p.chainDepth > b.chainDepth) best
-         && properInfix p.subKey key
+         && properSubterm p.subKey key
         then Just p else best
 
-    slots : Nat -> List StaticArg -> List (List ArgGrowth) -> Either (Nat, StaticArg, StaticArg) (List ArgGrowth)
+    slots : Nat -> List (StaticArg, Operand) -> List (List ArgGrowth) -> Either (Nat, StaticArg, StaticArg) (List ArgGrowth)
     slots _ [] _ = Right []
-    slots i (a :: args) rows =
+    slots i ((a, _, _, key) :: args) rows =
       let size = staticArgSize a
-          key = staticArgSubKey a
           parent = foldl (choose size key) Nothing rows
           depth = maybe 0 (\p => S p.chainDepth) parent
       in case parent of
