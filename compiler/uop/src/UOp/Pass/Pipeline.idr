@@ -80,6 +80,7 @@ data PipelineError
   | ErrDefunc (List (Nat, String))
   | ErrDemand String
   | ErrDirectResult String
+  | ErrFrames String
   | ErrPerceusStage String OwnershipError
   | ErrSpecialized String SpecOwnershipError
   | ErrRefusal UniquenessRefusal
@@ -90,6 +91,7 @@ Show PipelineError where
   show (ErrDefunc errs)        = "defunctionalization failed: " ++ show errs
   show (ErrDemand e)           = "cannot plan constructor demand: " ++ e
   show (ErrDirectResult e)     = "cannot transfer constructed result: " ++ e
+  show (ErrFrames e)         = "cannot lower recursive frames: " ++ e
   show (ErrPerceusStage stg e) = "Perceus ownership failed at " ++ stg ++ ": " ++ show e
   show (ErrSpecialized name e) = "specialized ownership failed at " ++ name ++ ": " ++ show e
   show (ErrRefusal r)          = show r
@@ -258,7 +260,7 @@ lowerMemory target arrays = do
 lowerFrames : HwTarget -> MemoryPlan -> Either PipelineError (VerifiedModule PhPostFrames, TailStats, FrameStats)
 lowerFrames target plan = do
   let (loops, ts) = runTailPassWithStats plan.program.mod plan.layouts
-  let (frames, fs) = runFrameCyclePlanningWithStats (lowerCountedLoops target loops) plan.layouts
+  (frames, fs) <- mapLeft ErrFrames (runFrameCyclePlanningWithStats (lowerCountedLoops target loops) plan.layouts)
   verified <- checkStage "tail+frames(PostFrames)" PhPostFrames frames
   _ <- mapLeft ErrDirectResult (checkDirectReturns plan.returns verified.mod)
   Right (verified, ts, fs)

@@ -179,16 +179,6 @@ appendFreshTermST arena flags ty home srcs ins {ok} {trOk} = do
   nid <- allocFreshNodeIdST arena
   appendCheckedNodeST arena (mkTermNode nid flags ty home srcs ins {ok} {trOk})
 
--- Frame cloning must preserve flags even on nested binders.
-public export
-cloneFrameNodeST : STFnArena s -> RegionId -> UOpNode -> ST s UOpId
-cloneFrameNodeST arena home nd with (exitAllowed nd.instr) proof allowed
-  _ | False = appendFreshTermST arena nd.flags nd.ty home nd.src
-                (InstCrash CrashPremiseFalse (MkLoc "" 0 0))
-  _ | True = do
-    nid <- allocFreshNodeIdST arena
-    appendCheckedNodeST arena (relocateNode nid home nd (rewrite allowed in ()))
-
 public export
 appendFreshRootRegionST : STFnArena s -> List UOpId -> List UOpId -> UOpId -> ST s RegionId
 appendFreshRootRegionST arena params stmts term = do
@@ -206,22 +196,6 @@ appendFreshChildRegionST arena par kind params stmts term = do
   insertNatMap arena.rgnMap rid (mkChildRegion rid par kind params stmts term)
   _ <- pushSTVec arena.rgnOrder rid
   pure rid
-
-public export
-appendFreshRegionST : STFnArena s -> Maybe RegionId -> RegionKind -> List UOpId -> List UOpId -> UOpId -> ST s RegionId
-appendFreshRegionST arena par kind params stmts term =
-  case par of
-    Just p  => appendFreshChildRegionST arena p kind params stmts term
-    Nothing => do
-      rid <- readSTRef arena.nextRgn
-      writeSTRef arena.nextRgn (S rid)
-      -- Reserved `FrameTransform` allocates non-root placeholders with `Nothing` before patching `parent`.
-      let rn = if kind == RgnFnBody
-                 then mkRootRegion rid params stmts term
-                 else { kind := kind } (mkRootRegion rid params stmts term)
-      insertNatMap arena.rgnMap rid rn
-      _ <- pushSTVec arena.rgnOrder rid
-      pure rid
 
 public export
 lookupNodeST : STFnArena s -> UOpId -> ST s (Maybe UOpNode)

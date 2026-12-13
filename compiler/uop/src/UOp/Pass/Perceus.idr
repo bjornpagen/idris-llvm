@@ -406,7 +406,7 @@ reuseUnchangedMaskST nodeTbl deadId conNd = case conNd.arg of ArgCon sid cid _ =
 lookupDropSumInfoST : FnMutEnv s -> STTable s (SumReuseInfoST s) -> UOpId -> ST s (Maybe (UOpNode, SumReuseInfoST s))
 lookupDropSumInfoST env reuseTbl deadId = do
   Just xNd <- lookupST env.nodeTbl deadId | Nothing => pure Nothing
-  let False = xNd.op == OpConst || isStaticCellFlag xNd.flags | True => pure Nothing
+  let False = isImmortalVal xNd | True => pure Nothing
   let TSum sid = xNd.ty | _ => pure Nothing
   Just info <- lookupST reuseTbl sid | Nothing => pure Nothing
   pure (Just (xNd, info))

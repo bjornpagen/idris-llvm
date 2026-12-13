@@ -573,21 +573,6 @@ mkTermNode : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instructi
 mkTermNode nid fl ty home srcs ins {ok} {trOk} =
   MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok trOk
 
--- Relocation preserves the exact role and all instruction data.
--- The only dynamic admission is the same exit condition as on the wire.
-export
-relocateNode : UOpId -> RegionId -> (n : UOpNode) ->
-               (0 ok : InstTrustedUnreachable n.instr) -> CheckedNode (opRole n.op)
-relocateNode nid home (MkUOpNode _ fl ty _ ss ins) ok =
-  MkCheckedNode (MkUOpNode nid fl ty home ss ins) Refl
-    (trustAtRole (opRole (instructionOp ins)) ins ok)
-  where
-    0 trustAtRole : (r : OpRole) -> (i : Instruction) ->
-                    InstTrustedUnreachable i -> TrustFor r i
-    trustAtRole RoleTerm _ p = p
-    trustAtRole RoleStmt _ _ = ()
-    trustAtRole RolePure _ _ = ()
-    trustAtRole RoleParam _ _ = ()
 
 public export
 mkRootRegion : RegionId -> List UOpId -> List UOpId -> UOpId -> RegionNode

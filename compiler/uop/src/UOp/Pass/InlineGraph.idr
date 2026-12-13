@@ -233,6 +233,39 @@ findKnownConST rLim nm rm curR val = do
           Nothing         => pure Nothing
           Just (sid, cid) => pure (Just (sid, cid, if nd.op == OpCon then nd.src else [])))
 
+-- Only complete relocations may construct a node or a region. The source
+-- and destination graphs can reuse the same number for unrelated values.
+export
+relocateNodeST : STTable s UOpId -> STTable s RegionId -> UOpNode -> ST s (Maybe UOpNode)
+relocateNodeST nMap rMap n = do
+  mId   <- lookupST nMap n.nodeId
+  mHm   <- lookupST rMap n.home
+  mSs   <- mapStrictST (lookupST nMap) n.src
+  mInst <- remapInstructionStrictST rMap n.instr
+  pure (case (mId, mHm, mSs, mInst) of
+          (Just id', Just hm', Just ss', Just inst) =>
+            rebuildNodeChecked id' n.flags n.ty hm' ss' inst
+          _ => Nothing)
+
+export
+relocateRegionST : STTable s UOpId -> STTable s RegionId -> RegionNode -> ST s (Maybe RegionNode)
+relocateRegionST nMap rMap r = do
+  mId <- lookupST rMap r.rgnId
+  mPs <- mapStrictST (lookupST nMap) r.params
+  mSs <- mapStrictST (lookupST nMap) r.stmts
+  mTm <- lookupST nMap r.term
+  case (mId, mPs, mSs, mTm) of
+    (Just id', Just ps', Just ss', Just tm') =>
+      case r.parent of
+        Nothing =>
+          pure (if r.kind == RgnFnBody
+                  then Just (mkRootRegion id' ps' ss' tm')
+                  else Nothing)
+        Just p  => do
+          mPm <- lookupST rMap p
+          pure (map (\pm => mkChildRegion id' pm r.kind ps' ss' tm') mPm)
+    _ => pure Nothing
+
 public export
 normalizeDenseIds : FnGraph -> FnGraph
 normalizeDenseIds fg =
@@ -245,31 +278,8 @@ normalizeDenseIds fg =
       forEachST fg.nodes (\nd => do i <- readSTRef niRef; insertST nMap nd.nodeId i; writeSTRef niRef (S i))
       riRef <- newSTRef (the Nat 0)
       forEachST fg.regions (\rn => do i <- readSTRef riRef; insertST rMap rn.rgnId i; writeSTRef riRef (S i))
-      mNds <- mapStrictST (\n => do
-        mId   <- lookupST nMap n.nodeId
-        mHm   <- lookupST rMap n.home
-        mSs   <- mapStrictST (lookupST nMap) n.src
-        mInst <- remapInstructionStrictST rMap n.instr
-        pure (case (mId, mHm, mSs, mInst) of
-                (Just id', Just hm', Just ss', Just inst) =>
-                  rebuildNodeChecked id' n.flags n.ty hm' ss' inst
-                _ => Nothing)) fg.nodes
-      mRgs <- mapStrictST (\r => do
-        mId <- lookupST rMap r.rgnId
-        mPs <- mapStrictST (lookupST nMap) r.params
-        mSs <- mapStrictST (lookupST nMap) r.stmts
-        mTm <- lookupST nMap r.term
-        case (mId, mPs, mSs, mTm) of
-          (Just id', Just ps', Just ss', Just tm') =>
-            case r.parent of
-              Nothing =>
-                pure (if r.kind == RgnFnBody
-                        then Just (mkRootRegion id' ps' ss' tm')
-                        else Nothing)
-              Just p  => do
-                mPm <- lookupST rMap p
-                pure (map (\pm => mkChildRegion id' pm r.kind ps' ss' tm') mPm)
-          _ => pure Nothing) fg.regions
+      mNds <- mapStrictST (relocateNodeST nMap rMap) fg.nodes
+      mRgs <- mapStrictST (relocateRegionST nMap rMap) fg.regions
       mRoot <- lookupST rMap fg.root
       pure (case (mNds, mRgs, mRoot) of
               (Just nds', Just rgs', Just root') =>

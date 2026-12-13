@@ -16,6 +16,7 @@ import UOp.Op
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
+import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Pass.StaticPromote
@@ -174,7 +175,7 @@ record SplitResult where
 
 public export
 splitOneCyclicCallSiteST : Nat -> Nat -> Nat -> StrMap SccMember -> LayoutTable -> FnGraph ->
-                           ST s (Maybe SplitResult)
+                           ST s (Either String (Maybe SplitResult))
 splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
   callerArena <- loadFnArenaST fg0
   nCap0 <- readSTRef callerArena.nextNode
@@ -207,7 +208,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
                 _ => pure ())))
   mHit <- readSTRef hitRef
   case mHit of
-    Nothing => pure Nothing
+    Nothing => pure (Right Nothing)
     Just (rn, foundSi, callNd, calleeMem) => do
       let rgnId       = rn.rgnId
       let callId      = callNd.nodeId
@@ -242,6 +243,9 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
       preBS <- newSTBitSet nCap
       forEachST beforeStmts (setBitST preBS)
       forEachST rn.params   (setBitST preBS)
+      -- The enclosing lexical scopes become the continuation root.
+      rgnRemap <- newSTNatMap rCap
+      insertNatMap rgnRemap rgnId 0
       outerSpines <- newSTRef [beforeStmts]
       ancRef <- newSTRef rn.parent
       whileFuelST (S (length fg0.regions)) $ do
@@ -255,6 +259,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
               Just arn => do
                 forEachST arn.params (setBitST preBS)
                 forEachST arn.stmts  (setBitST preBS)
+                insertNatMap rgnRemap p 0
                 modifySTRef outerSpines (arn.stmts ::)
                 writeSTRef ancRef arn.parent
                 pure True
@@ -351,8 +356,6 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
       -- 4. Build continuation `FnGraph` (`contArena`) in O(N + R + E)
       contArena <- newEmptyFnArenaST contName TUnit (nCap + 8) (rCap + 2)
       nodeRemap <- newSTNatMap nCap
-      rgnRemap  <- newSTNatMap rCap
-      insertNatMap rgnRemap rgnId 0
       forEachST storedCaps (\(origU, _, fTy) => do
         p <- addFrameFnParamST contArena fTy Owned
         insertNatMap nodeRemap origU p)
@@ -367,93 +370,49 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
                   Nothing => emitConstUnitST contArena 0
         insertNatMap nodeRemap u cNew)
 
-      tRgnLen <- lenSTVec tailRgnsVec
-      forRangeST 0 tRgnLen (\i => do
-        mCr <- readSTVec tailRgnsVec i
-        whenJustST mCr (\cr => do
-          mOr <- lookupRegionST callerArena cr
-          let kind = case mOr of Just r => r.kind; Nothing => RgnSwitchArm
-          newR <- appendFreshRegionST contArena Nothing kind [] [] 0
-          insertNatMap rgnRemap cr newR))
+      -- Reserve the entire destination namespace before resolving forward
+      -- edges. No partially relocated node or region enters the new graph.
+      let failed : String -> ST s (Either String (Maybe SplitResult))
+          failed why = pure (Left (fg0.fnName ++ " at v" ++ show callId ++ " -> " ++ contName ++ ": " ++ why))
+      regionIds <- toListSTVec tailRgnsVec
+      Just regions <- mapStrictST (lookupRegionST callerArena) regionIds
+        | Nothing => failed "missing reachable region"
+      baseR <- readSTRef contArena.nextRgn
+      forEachST (zip regionIds [baseR .. baseR + length regionIds])
+        (\(old, new) => insertNatMap rgnRemap old new)
 
-      forRangeST 0 tRgnLen (\i => do
-        mCr <- readSTVec tailRgnsVec i
-        whenJustST mCr (\cr => do
-          mOr   <- lookupRegionST callerArena cr
-          mNewR <- lookupNatMap rgnRemap cr
-          case (mOr, mNewR) of
-            (Just oR, Just newR) => do
-              parR <- case oR.parent of
-                        Nothing => pure (the RegionId 0)
-                        Just p  => lookupNatMapOr rgnRemap p 0
-              mDst <- lookupRegionST contArena newR
-              whenJustST mDst (\dstR => putRegionST contArena ({ parent := Just parR } dstR))
-            _ => pure ()))
-
-      clonedIds <- newSTVec 16
-      staticStmts <- mapListST (\nd => do
-        nid <- cloneFrameNodeST contArena 0 nd
-        insertNatMap nodeRemap nd.nodeId nid
-        _ <- pushSTVec clonedIds nid
-        pure nid) statics
-      forEachST fg0.nodes (\nd =>
-        whenST (nd.nodeId /= callId) $ do
-          inTd <- testBitST tailDefBS nd.nodeId
-          inCs <- testBitST constBS   nd.nodeId
-          inRm <- testBitST rematBS   nd.nodeId
-          whenST (inTd || (inCs && nd.op == OpConst) || inRm) $ do
-            h <- ifST inCs (pure 0) (lookupNatMapOr rgnRemap nd.home 0)
-            nid <- cloneFrameNodeST contArena h nd
-            insertNatMap nodeRemap nd.nodeId nid
-            _ <- pushSTVec clonedIds nid
-            pure ())
-
-      cIdLen <- lenSTVec clonedIds
-      forRangeST 0 cIdLen (\i => do
-        mNid <- readSTVec clonedIds i
-        whenJustST mNid (\nid => do
-          mNd <- lookupNodeST contArena nid
-          whenJustST mNd (\nd => do
-            src' <- mapListST (\u => lookupNatMapOr nodeRemap u u) nd.src
-            ins <- traverseInstrRegions (\r => lookupNatMapOr rgnRemap r r) nd.instr
-            putNodeST contArena ({ src := src', instr := ins } nd))))
-
-      -- Import declarations in lexical order. A join can jump to an
-      -- earlier join, and nested declarations already travel with their
-      -- parent region. A jump discovers a target but never owns it.
-      joinStmtsVec <- newSTVec 4
+      -- Join declarations travel in lexical order. A jump reaches its
+      -- target without acquiring ownership of the declaration.
+      joins <- newSTVec 4
       forEachST spines (\ss => forEachST ss (\u => do
-        mNd <- lookupNodeST callerArena u
-        whenJustST mNd (\nd => case nd.instr of
-          InstJoin jr => do
-            needed <- testBitST tailRgnBS jr
-            whenST needed $ do
-              mapped <- lookupNatMapOr rgnRemap jr 0
-              jid <- appendFreshStmtST contArena nd.flags TUnit 0 [] (InstJoin mapped)
-              _ <- pushSTVec joinStmtsVec jid
-              pure ()
-          _ => pure ())))
-      joinStmts <- toListSTVec joinStmtsVec
-      afterMapped <- mapListST (\u => lookupNatMapOr nodeRemap u u) afterStmts
-      termMapped  <- lookupNatMapOr nodeRemap rn.term rn.term
-      mContR0 <- lookupRegionST contArena 0
-      whenJustST mContR0 (\r0 =>
-        putRegionST contArena ({ stmts := staticStmts ++ joinStmts ++ afterMapped, term := termMapped } r0))
-
-      forRangeST 0 tRgnLen (\i => do
-        mCr <- readSTVec tailRgnsVec i
-        whenJustST mCr (\cr => do
-          mOr   <- lookupRegionST callerArena cr
-          mNewR <- lookupNatMap rgnRemap cr
-          case (mOr, mNewR) of
-            (Just oR, Just newR) => do
-              mDst <- lookupRegionST contArena newR
-              whenJustST mDst (\dstR => do
-                ps' <- mapListST (\u => lookupNatMapOr nodeRemap u u) oR.params
-                ss' <- mapListST (\u => lookupNatMapOr nodeRemap u u) oR.stmts
-                t'  <- lookupNatMapOr nodeRemap oR.term oR.term
-                putRegionST contArena ({ params := ps', stmts := ss', term := t' } dstR))
-            _ => pure ()))
+        Just nd <- lookupNodeST callerArena u | Nothing => pure ()
+        let InstJoin jr = nd.instr | _ => pure ()
+        needed <- testBitST tailRgnBS jr
+        whenST needed $ do
+          _ <- pushSTVec joins nd
+          pure ()))
+      imported <- toListSTVec joins
+      tail <- filterListST (\nd => do
+        inTd <- testBitST tailDefBS nd.nodeId
+        inCs <- testBitST constBS nd.nodeId
+        inRm <- testBitST rematBS nd.nodeId
+        pure (nd.nodeId /= callId && (inTd || (inCs && nd.op == OpConst) || inRm))) fg0.nodes
+      let body = statics ++ tail ++ imported
+      forEachST body (\nd => do
+        nid <- allocFreshNodeIdST contArena
+        insertNatMap nodeRemap nd.nodeId nid)
+      Just code <- mapStrictST (relocateNodeST nodeRemap rgnRemap) body
+        | Nothing => failed "incomplete node, source or instruction relocation"
+      Just children <- mapStrictST (relocateRegionST nodeRemap rgnRemap) regions
+        | Nothing => failed "incomplete region, parent or statement relocation"
+      let spine = map (.nodeId) (statics ++ imported) ++ afterStmts
+      Just stmts <- mapStrictST (lookupNatMap nodeRemap) spine
+        | Nothing => failed "unmapped root statement"
+      Just term <- lookupNatMap nodeRemap rn.term | Nothing => failed "unmapped root terminator"
+      Just root <- lookupRegionST contArena 0 | Nothing => failed "missing continuation root"
+      forEachST code (putNodeST contArena)
+      forEachST children (putRegionST contArena)
+      putRegionST contArena ({ stmts := stmts, term := term } root)
       contFg <- freezeFnArenaST contArena
       let contRec = MkContRec nextTag callRetTy frameBytes
                       (map (\(_, o, t) => (o, t)) storedCaps) contName newContFnIdx
@@ -505,4 +464,4 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
         inTr <- testBitST tailRgnBS nd.home
         whenST (gone || (inTd && not inTr)) (deleteNodeST callerArena nd.nodeId))
       callerUpdated <- freezeFnArenaST callerArena
-      pure (Just (MkSplitResult callerUpdated contFg contRec callRetTy))
+      pure (Right (Just (MkSplitResult callerUpdated contFg contRec callRetTy)))

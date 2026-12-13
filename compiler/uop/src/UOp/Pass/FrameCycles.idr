@@ -17,6 +17,7 @@ import UOp.Op
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
+import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Pass.TailLoop
@@ -106,42 +107,26 @@ buildEntryWrapperST m layouts = do
 -- 2. Pure single-region continuation inlining directly into return dispatcher switch arm
 
 tryInlinePureContST : RegionId -> List UOpId -> FnGraph -> STFnArena s -> ST s Bool
-tryInlinePureContST rArm contArgs cfg dfgArena =
-  case cfg.regions of
-    [r0] =>
-      ifST (not (isNil r0.stmts) || length r0.params /= length contArgs) (pure False) $
-        case lookupNode r0.term cfg.nodes of
-          Nothing => pure False
-          Just ct =>
-            let allPure = ct.op == OpTailCall &&
-                  all (\nd => nd.nodeId == ct.nodeId || nd.op == OpParam || opRole nd.op == RolePure) cfg.nodes
-            in ifST (not allPure) (pure False) $ do
-                 let nCap = max 4 (nextNodeIdT cfg)
-                 nodeMap   <- newSTNatMap nCap
-                 clonedIds <- newSTVec (max 4 (length cfg.nodes))
-                 forEachST (zip r0.params contArgs) (\(p, a) => insertNatMap nodeMap p a)
-                 forEachST cfg.nodes (\nd =>
-                   unlessST (nd.op == OpParam) $ do
-                     nid <- cloneFrameNodeST dfgArena rArm nd
-                     insertNatMap nodeMap nd.nodeId nid
-                     _ <- pushSTVec clonedIds nid
-                     pure ())
-                 cLen <- lenSTVec clonedIds
-                 forRangeST 0 cLen (\i => do
-                   mNid <- readSTVec clonedIds i
-                   whenJustST mNid (\nid => do
-                     mNd <- lookupNodeST dfgArena nid
-                     whenJustST mNd (\nd => do
-                       src' <- mapListST (\u => lookupNatMapOr nodeMap u u) nd.src
-                       putNodeST dfgArena ({ src := src' } nd))))
-                 newTerm <- lookupNatMapOr nodeMap ct.nodeId ct.nodeId
-                 mArm <- lookupRegionST dfgArena rArm
-                 case mArm of
-                   Nothing => pure False
-                   Just armRn => do
-                     putRegionST dfgArena ({ term := newTerm } armRn)
-                     pure True
-    _ => pure False
+tryInlinePureContST rArm contArgs cfg dfgArena = do
+  let [root] = cfg.regions | _ => pure False
+  let True = null root.stmts && length root.params == length contArgs | False => pure False
+  let Just exit = lookupNode root.term cfg.nodes | Nothing => pure False
+  let body = filter (\n => n.op /= OpParam) cfg.nodes
+  let True = exit.op == OpTailCall && all (\n => n.nodeId == root.term || opRole n.op == RolePure) body
+    | False => pure False
+  Just arm <- lookupRegionST dfgArena rArm | Nothing => pure False
+
+  -- Assign the whole body before resolving uses. Until every source is
+  -- mapped, the dispatcher must remain untouched for the ordinary call.
+  base <- readSTRef dfgArena.nextNode
+  let numbered = zip body [base .. base + length body]
+  names <- fromListNatMap (nextNodeIdT cfg) (zip root.params contArgs ++ map (\(n, i) => (n.nodeId, i)) numbered)
+  Just target <- lookupNatMap names root.term | Nothing => pure False
+  scopes <- fromListNatMap (S root.rgnId) [(root.rgnId, rArm)]
+  Just code <- mapStrictST (relocateNodeST names scopes) body | Nothing => pure False
+  forEachST code (putNodeST dfgArena)
+  putRegionST dfgArena ({ term := target } arm)
+  pure True
 
 -- 3. Return dispatcher `__idr_ret_s<sccId>_r<rtIdx>(vVal : Owned retTy) -> Unit`
 
@@ -155,7 +140,7 @@ buildRetDispatcherST sccId rtIdx retTy fnsVec conts layouts removedConts = do
   tagId  <- emitFrameOpST dfgArena 0 (TInt W64 Signed) FrameFieldLoad 0 [tagPtr] True
 
   -- Arm 0: external caller sentinel frame
-  rSent <- appendFreshRegionST dfgArena (Just 0) RgnSwitchArm [] [] 0
+  rSent <- appendFreshChildRegionST dfgArena 0 RgnSwitchArm [] [] 0
   let retSz = frameSize layouts retTy
   whenST (retSz > 0) $ do
     let sentBytes = alignUpWord (max retSz kWordBytes) + kWordBytes
@@ -171,7 +156,7 @@ buildRetDispatcherST sccId rtIdx retTy fnsVec conts layouts removedConts = do
   contArmsVec <- newSTVec (max 4 (length conts))
   forEachST conts (\cr =>
     whenST (cr.retTy == retTy) $ do
-      rArm   <- appendFreshRegionST dfgArena (Just 0) RgnSwitchArm [] [] 0
+      rArm   <- appendFreshChildRegionST dfgArena 0 RgnSwitchArm [] [] 0
       baseId <- emitSubI64ST dfgArena rArm topId cr.frameBytes
       loadedVec <- newSTVec (max 4 (length cr.fields))
       forEachST cr.fields (\(off, fTy) => do
@@ -195,7 +180,7 @@ buildRetDispatcherST sccId rtIdx retTy fnsVec conts layouts removedConts = do
   contArms <- toListSTVec contArmsVec
 
   -- Default arm: trusted unreachable
-  rDef  <- appendFreshRegionST dfgArena (Just 0) RgnSwitchArm [] [] 0
+  rDef  <- appendFreshChildRegionST dfgArena 0 RgnSwitchArm [] [] 0
   unrId <- appendFreshTermST dfgArena 0 TUnit rDef [] (InstUnreachable True)
   mRd   <- lookupRegionST dfgArena rDef
   whenJustST mRd (\rd => putRegionST dfgArena ({ term := unrId } rd))
@@ -356,7 +341,7 @@ countCallsInFn fg = go 0 fg.nodes
     go acc (n :: ns) = go (if n.op == OpCall then S acc else acc) ns
 
 lowerCyclicSccST : Nat -> List Nat -> LayoutTable -> STVec s FnGraph -> STRef s Nat -> STNatMap s () ->
-                   ST s (Bool, Nat)
+                   ST s (Either String (Bool, Nat))
 lowerCyclicSccST sccId memberIdxs layouts fnsVec moduleCalls removedConts = do
   baseLen   <- lenSTVec fnsVec
   memsVec   <- newSTVec (max 4 (length memberIdxs))
@@ -396,32 +381,35 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec moduleCalls removedConts = do
   let totalCallBound = S (16 * (baseCalls + frCalls) + 4 * length members + 64)
   contsVec   <- newSTVec 8
   nextTagRef <- newSTRef (the Nat 1)
+  problem <- newSTRef (the (Maybe String) Nothing)
   whileFuelST totalCallBound $ do
     mIdx <- popSTVec workStk
     case mIdx of
       Nothing => pure False
       Just fIdx => do
-        mFg <- readSTVec fnsVec fIdx
-        whenJustST mFg (\fg => do
-          newContIdx <- lenSTVec fnsVec
-          nextTag    <- readSTRef nextTagRef
-          mRes <- splitOneCyclicCallSiteST sccId nextTag newContIdx memMap layouts fg
-          whenJustST mRes (\res => do
-            prev <- replaceSTVec fnsVec fIdx res.updatedCaller
-            whenJustST prev (\_ => do
-              _ <- pushSTVec fnsVec res.newContFn
-              _ <- ensureRetTyST retTysVec res.callRetTy
-              _ <- pushSTVec contsVec res.newContRec
-              writeSTRef nextTagRef (S nextTag)
-              _ <- pushSTVec workStk newContIdx
-              _ <- pushSTVec workStk fIdx
-              pure ())))
+        Just fg <- readSTVec fnsVec fIdx
+          | Nothing => do writeSTRef problem (Just "missing recursive worker"); pure False
+        newContIdx <- lenSTVec fnsVec
+        nextTag <- readSTRef nextTagRef
+        Right mRes <- splitOneCyclicCallSiteST sccId nextTag newContIdx memMap layouts fg
+          | Left err => do writeSTRef problem (Just err); pure False
+        whenJustST mRes (\res => do
+          _ <- replaceSTVec fnsVec fIdx res.updatedCaller
+          _ <- pushSTVec fnsVec res.newContFn
+          _ <- ensureRetTyST retTysVec res.callRetTy
+          _ <- pushSTVec contsVec res.newContRec
+          writeSTRef nextTagRef (S nextTag)
+          _ <- pushSTVec workStk newContIdx
+          _ <- pushSTVec workStk fIdx
+          pure ())
         pure True
+  Nothing <- readSTRef problem | Just err => pure (Left err)
+  Z <- lenSTVec workStk | S _ => pure (Left ("unfinished frame splits in SCC " ++ show sccId))
   contCnt <- lenSTVec contsVec
   ifST (contCnt == 0)
     (do curLen <- lenSTVec fnsVec
         forRangeST baseLen curLen (\_ => do _ <- popSTVec fnsVec; pure ())
-        pure (False, 0))
+        pure (Right (False, 0)))
     (do forEachST members (\m => do
           ew <- buildEntryWrapperST m layouts
           prev <- replaceSTVec fnsVec m.fnIdx ew
@@ -440,14 +428,14 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec moduleCalls removedConts = do
         kept <- readSTRef moduleCalls
         totalCalls <- foldSTVecFrom baseLen (\n, _, fg => n + countCallsInFn fg) kept fnsVec
         writeSTRef moduleCalls totalCalls
-        pure (True, contCnt))
+        pure (Right (True, contCnt)))
 
 -- 6. Top-level frame-cycle planning
 
 ||| Plan and lower every non-tail recursive call cycle onto the contiguous LIFO
 ||| frame stack (`OpFrameOp` + `NF_MUST_TAIL` + `NF_FRAME_STACK`).
 public export
-runFrameCyclePlanningWithStats : UIRModule -> LayoutTable -> (UIRModule, FrameStats)
+runFrameCyclePlanningWithStats : UIRModule -> LayoutTable -> Either String (UIRModule, FrameStats)
 runFrameCyclePlanningWithStats mod0 layouts = runST (\s => do
   cg           <- computeCallGraphST {s} mod0
   scratchBS    <- newSTBitSet (max 1 cg.nFns)
@@ -457,15 +445,19 @@ runFrameCyclePlanningWithStats mod0 layouts = runST (\s => do
   sccIdRef     <- newSTRef (the Nat 0)
   cyclesRef    <- newSTRef (the Nat 0)
   opsRef       <- newSTRef (the Nat 0)
+  failure <- newSTRef (the (Maybe String) Nothing)
   forEachST cg.sccs (\scc => do
+    Nothing <- readSTRef failure | Just _ => pure ()
     hasNt <- sccHasIntraNonTailST cg scratchBS scc
     whenST hasNt $ do
       sccId <- readSTRef sccIdRef
-      (ok, added) <- lowerCyclicSccST sccId scc layouts fnsVec moduleCalls removedConts
+      Right (ok, added) <- lowerCyclicSccST sccId scc layouts fnsVec moduleCalls removedConts
+        | Left err => writeSTRef failure (Just err)
       whenST ok $ do
         writeSTRef sccIdRef (S sccId)
         modifySTRef cyclesRef S
         modifySTRef opsRef (+ added))
+  Nothing <- readSTRef failure | Just err => pure (Left err)
   totalFns <- lenSTVec fnsVec
   outVec   <- newSTVec totalFns
   forRangeST 0 totalFns (\i => do
@@ -476,8 +468,8 @@ runFrameCyclePlanningWithStats mod0 layouts = runST (\s => do
   fnsFinal <- toListSTVec outVec
   cycles   <- readSTRef cyclesRef
   ops      <- readSTRef opsRef
-  pure ({ fns := fnsFinal } mod0, MkFrameStats cycles ops))
+  pure (Right ({ fns := fnsFinal } mod0, MkFrameStats cycles ops)))
 
 public export
-runFrameCyclePlanning : UIRModule -> LayoutTable -> UIRModule
-runFrameCyclePlanning mod layouts = Builtin.fst (runFrameCyclePlanningWithStats mod layouts)
+runFrameCyclePlanning : UIRModule -> LayoutTable -> Either String UIRModule
+runFrameCyclePlanning mod layouts = map Builtin.fst (runFrameCyclePlanningWithStats mod layouts)
