@@ -14,9 +14,11 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Borrow
 import UOp.Pass.Demand
+import UOp.Pass.InlineClone
 import UOp.Pass.InlineEnv
 import UOp.Pass.InlineFuse
 import UOp.Pass.InlineGraph
+import UOp.Pass.InlineScore
 import UOp.Types
 import UOp.Wire
 
@@ -46,9 +48,15 @@ passesToUniqueParam pick ((t, m) :: ps) (u :: us) =
   (m == Unique && pick t u) || passesToUniqueParam pick ps us
 passesToUniqueParam _ _ _ = False
 
--- Observation grows in one direction. A tag or field reader can use parts.
--- Once the intact value escapes, no subsequent read can undo that fact.
-data Observation = Unused | Parts | Intact
+-- A direct dispatcher may read just the fields of its selected arm. Keep
+-- those edges until a concrete constructor supplies the tag and fields.
+data Observation = Unused | Parts (List UOpNode) | Intact
+
+record Slot where
+  constructor Observed
+  sumId : Nat
+  formal : UOpId
+  forwards : List UOpNode
 
 observe : String -> Nat -> UOpId -> Nat -> Observation -> UOpNode -> Observation
 observe _ _ _ _ Intact _ = Intact
@@ -56,21 +64,30 @@ observe owner k p sid prior n =
   case n.instr of
     InstCall _ name => edge name
     InstTailCall _ name => edge name
-    InstTag => if n.src == [p] then Parts else prior
-    InstField s _ _ => if s == sid && n.src == [p] then Parts else other
+    InstTag => if n.src == [p] then readParts else prior
+    InstField s _ _ => if s == sid && n.src == [p] then readParts else other
     _ => other
   where
+    readParts : Observation
+    readParts = case prior of Unused => Parts []; _ => prior
     other : Observation
     other = if elem p n.src then Intact else prior
     edge : String -> Observation
-    edge name = if name /= owner then other else
-      if nthList k n.src == Just p && length (filter (== p) n.src) == 1 then prior else Intact
+    edge name =
+      case filter (== p) n.src of
+        [] => if name == owner then Intact else prior
+        [_] => if name == owner then (if nthList k n.src == Just p then prior else Intact)
+               else case prior of
+                 Unused => Parts [n]
+                 Parts ns => Parts (n :: ns)
+                 Intact => Intact
+        _ => Intact
 
 record Consumer where
   constructor Reads
   fnId : Nat
   body : FnGraph
-  slots : List (Maybe Nat)
+  slots : List (Maybe Slot)
 
 ||| A complete typed signature is fixed by the original callee and all
 ||| constructor choices together. Unobserved slots retain their original ABI.
@@ -103,14 +120,14 @@ consumer st i f = do
   True <- pure (any isJust slots) | False => Nothing
   pure (Reads i f slots)
   where
-    slot : Nat -> UOpId -> (Ty, OwnershipMode) -> Maybe Nat
+    slot : Nat -> UOpId -> (Ty, OwnershipMode) -> Maybe Slot
     slot k p (TSum sid, Owned) = do
       True <- pure (movable st (TSum sid)) | False => Nothing
-      Parts <- pure (foldl (observe f.fnName k p sid) Unused f.nodes) | _ => Nothing
-      pure sid
+      Parts edges <- pure (foldl (observe f.fnName k p sid) Unused f.nodes) | _ => Nothing
+      pure (Observed sid p edges)
     slot _ _ _ = Nothing
 
-    inspect : Nat -> List UOpId -> List (Ty, OwnershipMode) -> List (Maybe Nat)
+    inspect : Nat -> List UOpId -> List (Ty, OwnershipMode) -> List (Maybe Slot)
     inspect k (p :: ps) (t :: ts) = slot k p t :: inspect (S k) ps ts
     inspect _ _ _ = []
 
@@ -126,17 +143,50 @@ consumerAt st n = do
       insertST st.consumers i found
       pure found
 
+-- Only a switch with a pure entry can stand for a local observation.
+-- Do not expose a captured owner to a unique call across this boundary.
+observesParts : Planner s -> Slot -> Nat -> List UOpId -> UOpNode -> ST s Bool
+observesParts st slot cid fields site = do
+  ArgCall _ name <- pure site.arg | _ => pure False
+  Just (_, f) <- pure (SM.lookup name st.originals) | Nothing => pure False
+  True <- pure (privateBoundary st.demands name) | False => pure False
+  Just root <- pure (fastRootRegion f) | Nothing => pure False
+  Just sw <- pure (lookupNode root.term f.nodes) | Nothing => pure False
+  info <- classifyFnST f
+  Just k <- pure info.switchParamIdx | Nothing => pure False
+  True <- pure (nthList k site.src == Just slot.formal) | False => pure False
+  Just (TSum s, mode) <- pure (nthList k f.params) | _ => pure False
+  True <- pure (s == slot.sumId && mode /= Unique) | False => pure False
+  let arm = switchArmFor sw (cast cid)
+  Just plan <- canPeelArmST f arm k s cid fields (site.op == OpCall) True
+    | Nothing => pure False
+  pure (null plan.substitutions || all (respectsOwners plan) plan.armNodes)
+  where
+    respectsOwners : PeelPlan -> UOpNode -> Bool
+    respectsOwners plan n = case n.arg of
+      ArgCall _ nm => case SM.lookup nm st.originals of
+        Nothing => False
+        Just (_, target) =>
+          let exposed = \t, u => case t of
+                TSum _ => any ((== u) . fst) plan.substitutions
+                _ => False
+          in not (passesToUniqueParam exposed target.params n.src)
+      _ => True
+
 -- Only a freshly produced, unshared cell can surrender its ownership.
 -- The atom case has no fields, so aliases cannot hide a child owner.
-openValue : Planner s -> Nat -> UOpNode -> Nat -> ST s Argument
-openValue st sid n uses = do
+openValue : Planner s -> Slot -> UOpNode -> Nat -> ST s Argument
+openValue st slot n uses = do
   let intact = Pass n.nodeId
+      sid = slot.sumId
   Just (s, c) <- pure (matchConOrAtom n) | Nothing => pure intact
   Just cs <- lookupST st.sums sid | Nothing => pure intact
   Just ts <- pure (nthList c cs) | Nothing => pure intact
-  pure $ if n.flags == 0 && sid == s && n.ty == TSum sid &&
-            length n.src == length ts && (uses == 1 || null ts) && all (movable st) ts
-         then Open (FieldsOf sid c ts) n.src else intact
+  True <- pure (n.flags == 0 && sid == s && n.ty == TSum sid &&
+                length n.src == length ts && (uses == 1 || null ts) && all (movable st) ts)
+    | False => pure intact
+  ok <- allListST (observesParts st slot c n.src) slot.forwards
+  pure $ if ok then Open (FieldsOf sid c ts) n.src else intact
 
 record Scope (0 s : Type) where
   constructor Indexed
@@ -151,12 +201,12 @@ indexScope f = do
     modifyST counts u (\old => Just (S (fromMaybe 0 old)))))
   pure (Indexed ns counts)
 
-argument : Planner s -> Scope s -> (Maybe Nat, UOpId) -> ST s Argument
+argument : Planner s -> Scope s -> (Maybe Slot, UOpId) -> ST s Argument
 argument _ _ (Nothing, u) = pure (Pass u)
-argument st scope (Just sid, u) = do
+argument st scope (Just slot, u) = do
   Just n <- lookupST scope.nodes u | Nothing => pure (Pass u)
   uses <- lookupOrST scope.uses u 0
-  openValue st sid n uses
+  openValue st slot n uses
 
 -- The worker set grows monotonically. A hit shares a complete ABI and
 -- never appends an entry or reprocesses its body.
@@ -187,9 +237,9 @@ request st cal args = do
 
 -- A producer with a sole incoming call can contribute each exit exactly
 -- once. Its successful returns must all supply a known constructor.
-producerExits : Planner s -> Nat -> FnGraph -> ST s (Maybe (List ConstructorExit))
-producerExits st sid f =
-  ifST (f.retTy /= TSum sid || not (soleConsumer st.demands f.fnName) ||
+producerExits : Planner s -> Slot -> FnGraph -> ST s (Maybe (List ConstructorExit))
+producerExits st slot f =
+  ifST (f.retTy /= TSum slot.sumId || not (soleConsumer st.demands f.fnName) ||
         any (\n => n.op == OpTailCall) f.nodes ||
         any (\r => not (elem r.kind [RgnFnBody, RgnSwitchArm, RgnJoin])) f.regions)
     (pure Nothing) (do
@@ -200,7 +250,7 @@ producerExits st sid f =
     exit : Scope s -> UOpNode -> ST s (Maybe ConstructorExit)
     exit scope ret = do
       [v] <- pure ret.src | _ => pure Nothing
-      a@(Open _ _) <- argument st scope (Just sid, v) | _ => pure Nothing
+      a@(Open _ _) <- argument st scope (Just slot, v) | _ => pure Nothing
       pure (Just (Yields ret.nodeId a))
 
 -- Use the consumer argument position, not a distinguished first slot.
@@ -219,12 +269,12 @@ findProducer st scope cal site prev = do
   Just (_, f) <- pure (SM.lookup name st.originals) | Nothing => pure Nothing
   Just 1 <- lookupST scope.uses prev | _ => pure Nothing
   let k = length (takeWhile (/= prev) site.src)
-  Just (Just sid) <- pure (nthList k cal.slots) | _ => pure Nothing
+  Just (Just slot) <- pure (nthList k cal.slots) | _ => pure Nothing
   let rest = removeAt k cal.body.params
-  ifST (first.flags /= 0 || first.home /= site.home || first.ty /= TSum sid ||
+  ifST (first.flags /= 0 || first.home /= site.home || first.ty /= TSum slot.sumId ||
         name == cal.body.fnName || not (all (\(t, m) => m == Owned && movable st t) rest))
     (pure Nothing) (do
-      Just exits <- producerExits st sid f | Nothing => pure Nothing
+      Just exits <- producerExits st slot f | Nothing => pure Nothing
       pure (Just (Via first f k exits)))
 
 fused : Planner s -> Consumer -> UOpNode -> List Argument -> Transfer -> ST s (Maybe UOpNode)
