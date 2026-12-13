@@ -312,33 +312,23 @@ emitExitVal ctx RMInlineExit (Just (exitBB, mPhi)) rv = do
   whenJustST mPhi (\pid => addPhiIncoming ctx pid rv cur)
   emitBr ctx exitBB
 
-||| O(R) BFS region traversal reusing module `FnScratch` tables (zero per-fn table alloc).
+-- Each non-root region has a single parent. The queue can therefore
+-- contain at most one entry per region. Inline roots traverse separately.
 bfsRegionOrderST : FnCtx s -> RegionId -> ST s (List RegionId)
 bfsRegionOrderST fc rootRgn = do
-  let sc    = fc.emit.mod.scratch
-      nRgns = length fc.fg.regions
-  clearNatMap sc.bfsChildMap
-  forEachST fc.fg.regions (\rn =>
-    case rn.parent of
-      Just p =>
-        unlessST (isInlineSubRegionKind rn.kind) (consNatMap sc.bfsChildMap p rn.rgnId)
-      Nothing => pure ())
-  let q = sc.bfsQueue
-  clearSTVec q
-  _ <- pushSTVec q rootRgn
-  headRef <- newSTRef (the Nat 0)
-  whileFuelST (S nRgns) (do
-    hi <- readSTRef headRef
-    qLen <- lenSTVec q
-    ifST (hi < qLen)
-      (do writeSTRef headRef (S hi)
-          mr <- readSTVec q hi
-          whenJustST mr (\r => do
-            mCh <- lookupNatMap sc.bfsChildMap r
-            whenJustST mCh (\cs => forEachST (reverse cs) (\c => do _ <- pushSTVec q c; pure ())))
-          pure True)
-      (pure False))
-  toListSTVec q
+  let sc = fc.emit.mod.scratch
+  clearSTVec sc.bfsQueue
+  _ <- pushSTVec sc.bfsQueue rootRgn
+  visit sc fc.fg.regions 0
+  toListSTVec sc.bfsQueue
+  where
+    visit : FnScratch s -> List RegionNode -> Nat -> ST s ()
+    visit _ [] _ = pure ()
+    visit sc (_ :: rest) i = do
+      Just rid <- readSTVec sc.bfsQueue i | Nothing => pure ()
+      children <- lookupNatMap sc.bfsChildMap rid
+      whenJustST children (\cs => forEachST (reverse cs) (\c => do _ <- pushSTVec sc.bfsQueue c; pure ()))
+      visit sc rest (S i)
 
 wirePhiArgs : EmitCtx s -> List PhiId -> List LlvmVal -> BlockId -> ST s ()
 wirePhiArgs _   [] [] _ = pure ()
@@ -698,12 +688,15 @@ emitFunctionBody ctx fg fnCC retLlvmTy = do
   clearNatMap sc.nodeMap
   forEachST fg.nodes (\n => insertNatMap sc.nodeMap n.nodeId n)
   clearNatMap sc.rgnMap
+  clearNatMap sc.bfsChildMap
   sb0 <- readSTRef sc.stmtBitsRef
   stmtBits <- ifST (bitSetCap sb0 >= nodeCap)
                 (do clearAllST sb0; pure sb0)
                 (do sb1 <- newSTBitSet (max nodeCap (bitSetCap sb0 * 2)); writeSTRef sc.stmtBitsRef sb1; pure sb1)
   forEachST fg.regions (\r => do
     insertNatMap sc.rgnMap r.rgnId r
+    whenJustST r.parent (\p =>
+      unlessST (isInlineSubRegionKind r.kind) (consNatMap sc.bfsChildMap p r.rgnId))
     forEachST r.stmts (setBitST stmtBits))
   clearNatMap sc.pureByRegion
   forEachST fg.nodes (\nd =>
