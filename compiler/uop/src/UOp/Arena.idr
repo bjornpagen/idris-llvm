@@ -69,7 +69,6 @@ data ArgPayload : Type where
   ArgFrame       : FrameKind -> Nat -> ArgPayload
   ArgBarrier     : MemScope -> ArgPayload
   ArgAtomic      : MemScope -> CacheHint -> ArgPayload
-  ArgMma         : MmaShape -> MmaDType -> ArgPayload
   ArgShuffle     : ShuffleMode -> ArgPayload
   ArgAsyncCopy   : AsyncCopyKind -> ArgPayload
 
@@ -108,7 +107,6 @@ eqArgPayload (ArgHole a) (ArgHole b) = a == b
 eqArgPayload (ArgFrame k1 n1) (ArgFrame k2 n2) = k1 == k2 && n1 == n2
 eqArgPayload (ArgBarrier s1) (ArgBarrier s2) = s1 == s2
 eqArgPayload (ArgAtomic s1 h1) (ArgAtomic s2 h2) = s1 == s2 && h1 == h2
-eqArgPayload (ArgMma s1 d1) (ArgMma s2 d2) = s1 == s2 && d1 == d2
 eqArgPayload (ArgShuffle m1) (ArgShuffle m2) = m1 == m2
 eqArgPayload (ArgAsyncCopy k1) (ArgAsyncCopy k2) = k1 == k2
 eqArgPayload _ _ = False
@@ -141,13 +139,12 @@ data Instruction : Type where
   InstArrayIndex : Instruction
   InstArrayView : Nat -> Instruction
   InstRange : AxisKind -> RegionId -> Instruction
-  InstReduce : AcOp -> RegionId -> Instruction
+  InstReduce : ScalarStep -> RegionId -> Instruction
   InstBarrier : MemScope -> Instruction
   InstAlloc : AllocKind -> Instruction
   InstLoad : LoadMode -> Instruction
   InstStore : StoreMode -> Instruction
   InstExchange : MemScope -> CacheHint -> Instruction
-  InstMma : MmaShape -> MmaDType -> Instruction
   InstArrayUpdate : RegionId -> Instruction
   InstShuffle : ShuffleMode -> Instruction
   InstAsyncCopy : AsyncCopyKind -> Instruction
@@ -195,7 +192,6 @@ instructionOp (InstAlloc _) = OpAlloc
 instructionOp (InstLoad _) = OpLoad
 instructionOp (InstStore _) = OpStore
 instructionOp (InstExchange _ _) = OpExchange
-instructionOp (InstMma _ _) = OpMma
 instructionOp (InstArrayUpdate _) = OpArrayUpdate
 instructionOp (InstShuffle _) = OpShuffle
 instructionOp (InstAsyncCopy _) = OpAsyncCopy
@@ -237,13 +233,12 @@ instructionArg (InstArrayBuild x0 x1) = ArgArrayBuild x0 x1
 instructionArg InstArrayIndex = ArgNone
 instructionArg (InstArrayView x0) = ArgArrayView x0
 instructionArg (InstRange x0 x1) = ArgRange x0 x1
-instructionArg (InstReduce x0 x1) = ArgReduce x0 x1
+instructionArg (InstReduce step r) = ArgReduce step.operation r
 instructionArg (InstBarrier x0) = ArgBarrier x0
 instructionArg (InstAlloc x0) = ArgAlloc x0
 instructionArg (InstLoad x0) = ArgLoad x0
 instructionArg (InstStore x0) = ArgStore x0
 instructionArg (InstExchange x0 x1) = ArgAtomic x0 x1
-instructionArg (InstMma x0 x1) = ArgMma x0 x1
 instructionArg (InstArrayUpdate x0) = ArgArrayUpdate x0
 instructionArg (InstShuffle x0) = ArgShuffle x0
 instructionArg (InstAsyncCopy x0) = ArgAsyncCopy x0
@@ -264,6 +259,7 @@ instructionArg (InstUnreachable x0) = ArgUnreachable x0
 
 public export
 Eq Instruction where
+  InstReduce a r == InstReduce b s = r == s && a.operation == b.operation && a.stateTy == b.stateTy
   a == b = instructionOp a == instructionOp b && instructionArg a == instructionArg b
 
 public export
@@ -295,6 +291,115 @@ record UOpNode where
   home   : RegionId
   src    : List UOpId
   instr  : Instruction
+
+||| A reduction has exactly one extent, seed and element producer.
+||| The accumulator result comes from the checked operation.
+export
+mkReduction : UOpId -> Bits16 -> (ac : AcOp) -> (t : Ty) ->
+              {auto 0 ok : ReduceTyping ac t} -> RegionId -> UOpId -> UOpId -> RegionId -> UOpNode
+mkReduction u fl ac t {ok} home extent seed body =
+  MkUOpNode u fl t home [extent, seed] (InstReduce (MkScalarStep ac t ok) body)
+
+export
+record Reduction where
+  constructor MkReduction
+  scalar : ScalarStep
+  countId : UOpId
+  initialId : UOpId
+  region : RegionId
+  rights : FoldPermission
+
+export
+(.step) : Reduction -> ScalarStep
+(.step) r = r.scalar
+
+export
+(.combiner) : Reduction -> AcOp
+(.combiner) r = r.scalar.operation
+
+export
+(.accTy) : Reduction -> Ty
+(.accTy) r = r.scalar.stateTy
+
+export
+(.extent) : Reduction -> UOpId
+(.extent) r = r.countId
+
+export
+(.seed) : Reduction -> UOpId
+(.seed) r = r.initialId
+
+export
+(.bodyId) : Reduction -> RegionId
+(.bodyId) r = r.region
+
+export
+(.permission) : Reduction -> FoldPermission
+(.permission) r = r.rights
+
+export
+viewReduction : UOpNode -> Maybe Reduction
+viewReduction nd = do
+  InstReduce step body <- pure nd.instr | _ => Nothing
+  [ext, seed] <- pure nd.src | _ => Nothing
+  guard (step.stateTy == nd.ty)
+  Just (MkReduction step ext seed body (foldPermission step nd.flags))
+
+-- The address determines whether an index is present and what it counts.
+-- Byte offsets have no element alignment, even for a word-sized primitive.
+public export
+data BufferAddress a = RefCell a | LinearSlot a a | IOSlot a a | ByteOffset a a
+
+public export
+data BufferAction a = ReadCell LoadMode | WriteCell StoreMode a | ExchangeCell MemScope CacheHint a
+
+export
+record BufferAccess (a : Type) where
+  constructor Access
+  location : BufferAddress a
+  element : Ty
+  operation : BufferAction a
+
+export
+(.address) : BufferAccess a -> BufferAddress a
+(.address) b = b.location
+
+export
+(.elementTy) : BufferAccess a -> Ty
+(.elementTy) b = b.element
+
+export
+(.action) : BufferAccess a -> BufferAction a
+(.action) b = b.operation
+
+-- Once the access is checked, the address is borrowed and the replacement
+-- moves into the slot. The returned old value belongs to the caller.
+export
+exchangeTransfer : List UOpId -> Maybe (List UOpId, UOpId)
+exchangeTransfer [ref, v] = Just ([ref], v)
+exchangeTransfer [buf, i, v] = Just ([buf, i], v)
+exchangeTransfer _ = Nothing
+
+-- Both verification and lowering pair each operand with its source type.
+-- Only a typed slot can transfer the old owner via exchange.
+export
+viewBufferAccess : Instruction -> Ty -> List (Ty, a) -> Maybe (BufferAccess a)
+viewBufferAccess ins result args = case args of
+  (TIORef t, ref) :: rest => typed (RefCell ref) t rest
+  (TLArray 1 t, buf) :: (TInt W64 Signed, i) :: rest => typed (LinearSlot buf i) t rest
+  (TIOArray t, buf) :: (TInt W64 Signed, i) :: rest => typed (IOSlot buf i) t rest
+  (TBuffer, buf) :: (TInt W64 Signed, i) :: rest => case (ins, rest) of
+    (InstLoad m, []) => guard (isPrimScalarTy result) $> Access (ByteOffset buf i) result (ReadCell m)
+    (InstStore m, [(t, v)]) => guard (result == TUnit && isPrimScalarTy t) $> Access (ByteOffset buf i) t (WriteCell m v)
+    _ => Nothing
+  _ => Nothing
+  where
+    typed : BufferAddress a -> Ty -> List (Ty, a) -> Maybe (BufferAccess a)
+    typed loc t rest = case (ins, rest) of
+      (InstLoad m, []) => guard (result == t) $> Access loc t (ReadCell m)
+      (InstStore m, [(u, v)]) => guard (result == TUnit && u == t) $> Access loc t (WriteCell m v)
+      (InstExchange sc ch, [(u, v)]) => guard (result == t && u == t) $> Access loc t (ExchangeCell sc ch v)
+      _ => Nothing
 
 public export
 (.op) : UOpNode -> Op
@@ -395,7 +500,6 @@ nonTermAlwaysTrustedUnr (InstAlloc _)           _   = ()
 nonTermAlwaysTrustedUnr (InstLoad _)            _   = ()
 nonTermAlwaysTrustedUnr (InstStore _)           _   = ()
 nonTermAlwaysTrustedUnr (InstExchange _ _)      _   = ()
-nonTermAlwaysTrustedUnr (InstMma _ _)           _   = ()
 nonTermAlwaysTrustedUnr (InstArrayUpdate _)     _   = ()
 nonTermAlwaysTrustedUnr (InstShuffle _)         _   = ()
 nonTermAlwaysTrustedUnr (InstAsyncCopy _)       _   = ()
@@ -864,11 +968,11 @@ mutual
         (u, st2) = allocStmt 0 TUnit r [ue] (InstRange axis bR) st1
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st2
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SReduce acOp a ext initV body k) st =
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SReduce step arithmetic ext initV body k) st =
     let ue = lookupVar vEnv ext
         ui = lookupVar vEnv initV
         (bR, st1) = buildSubRegionSpecs (Just r) RgnReduceBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st
-        (u, st2) = allocStmt 0 a r [ue, ui] (InstReduce acOp bR) st1
+        (u, st2) = allocStmt (encodeFpContract arithmetic) step.stateTy r [ue, ui] (InstReduce step bR) st1
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st2
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SBarrier sc k) st =
@@ -908,13 +1012,6 @@ mutual
         st3 = finishRegionRestoreScopes st.scopes rNode st2
         (u, st4) = allocStmt 0 TUnit r [ub, ui] (InstArrayUpdate uR) st3
     in lowerRegionBody r jEnv lEnv vEnv (u :: stmtsRev) k st4
-
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SMma sh dt accTy va vb vacc k) st =
-    let ua = lookupVar vEnv va
-        ub = lookupVar vEnv vb
-        uc = lookupVar vEnv vacc
-        (u, st1) = allocStmt 0 accTy r [ua, ub, uc] (InstMma sh dt) st
-    in lowerRegionBody r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SShuffle mode valTy vv vl k) st =
     let uv = lookupVar vEnv vv
@@ -1186,18 +1283,32 @@ nodeAt k (Nodes n slots high) = case checkIndex n k of
 
 -- Each ID is unique before its reduction body can claim a yield type.
 -- Keep the original failure order even if both checks would reject.
-buildNodeMap : List UOpNode -> Either VerifyError (NodeMap, SM.SortedMap RegionId Ty)
+-- Record each value body's domain and yield when indexing its owner.
+-- An update obtains the old element type from the completed node map.
+data BodySignature = IndexBody Nat Ty | UpdateBody UOpId
+
+Bodies : Type
+Bodies = SM.SortedMap RegionId BodySignature
+
+bodyResult : NodeMap -> BodySignature -> Maybe Ty
+bodyResult _ (IndexBody _ t) = Just t
+bodyResult nodes (UpdateBody buf) = do
+  b <- nodeAt buf nodes
+  TLArray 1 t <- pure b.ty | _ => Nothing
+  Just t
+
+buildNodeMap : List UOpNode -> Either VerifyError (NodeMap, Bodies)
 buildNodeMap ns =
   let n = length ns
   in unrestricted (LArray.withArray [<n] Nothing (fillNodes n ns SM.empty SM.empty))
   where
     reject : VerifyError -> (1 arr : LArray [<n] (Maybe UOpNode)) ->
-             !* (Either VerifyError (NodeMap, SM.SortedMap RegionId Ty))
+             !* (Either VerifyError (NodeMap, Bodies))
     reject err arr = case LArray.freeze arr of
       MkBang _ => MkBang (Left err)
 
-    fillNodes : (n : Nat) -> List UOpNode -> SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId Ty ->
-                (1 arr : LArray [<n] (Maybe UOpNode)) -> !* (Either VerifyError (NodeMap, SM.SortedMap RegionId Ty))
+    fillNodes : (n : Nat) -> List UOpNode -> SM.SortedMap UOpId UOpNode -> Bodies ->
+                (1 arr : LArray [<n] (Maybe UOpNode)) -> !* (Either VerifyError (NodeMap, Bodies))
     fillNodes n [] high yields arr = case LArray.freeze arr of
       MkBang slots => MkBang (Right (Nodes n slots high, yields))
     fillNodes n (nd :: rest) high yields arr = case checkIndex n nd.nodeId of
@@ -1208,12 +1319,23 @@ buildNodeMap ns =
         Just _ => reject (ErrDuplicateNodeId nd.nodeId) arr
         Nothing => register (SM.insert nd.nodeId nd high) arr
       where
+        bindBody : RegionId -> BodySignature -> SM.SortedMap UOpId UOpNode ->
+                   (1 slots : LArray [<n] (Maybe UOpNode)) -> !* (Either VerifyError (NodeMap, Bodies))
+        bindBody body sig seen slots = case SM.lookup body yields of
+          Just _ => reject (ErrTypeMismatch nd.nodeId "region body has multiple owners") slots
+          Nothing => fillNodes n rest seen (SM.insert body sig yields) slots
+
         register : SM.SortedMap UOpId UOpNode -> (1 slots : LArray [<n] (Maybe UOpNode)) ->
-                   !* (Either VerifyError (NodeMap, SM.SortedMap RegionId Ty))
+                   !* (Either VerifyError (NodeMap, Bodies))
         register seen slots = case nd.instr of
-          InstReduce _ body => case SM.lookup body yields of
-            Just _ => reject (ErrTypeMismatch nd.nodeId "reduce body has multiple owners") slots
-            Nothing => fillNodes n rest seen (SM.insert body nd.ty yields) slots
+          InstReduce step body => bindBody body (IndexBody 1 step.stateTy) seen slots
+          InstRange _ body => bindBody body (IndexBody 1 TUnit) seen slots
+          InstArrayBuild _ body => case nd.ty of
+            TArray _ t => bindBody body (IndexBody (length nd.src) t) seen slots
+            _ => reject (ErrTypeMismatch nd.nodeId "array build needs an array result") slots
+          InstArrayUpdate body => case nd.src of
+            [buf, _] => bindBody body (UpdateBody buf) seen slots
+            _ => reject (ErrTypeMismatch nd.nodeId "array update needs a buffer and index") slots
           _ => fillNodes n rest seen yields slots
 
 buildRgnMap : List RegionNode -> SM.SortedMap RegionId RegionNode -> Either VerifyError (SM.SortedMap RegionId RegionNode)
@@ -1377,8 +1499,8 @@ dominatesScope root ancestor scope = ancestor == root || onPath scope.path
     onPath (r :: rs) = if r == ancestor then True else onPath rs
 
 checkAllReachesRoot : SM.SortedMap RegionId RegionNode -> Nat -> RegionId -> Ty ->
-                      SM.SortedMap RegionId Ty -> List RegionNode -> Either VerifyError Scopes
-checkAllReachesRoot rgnMap rgnCount root retTy yields =
+                      NodeMap -> Bodies -> List RegionNode -> Either VerifyError Scopes
+checkAllReachesRoot rgnMap rgnCount root retTy nodes yields =
   goAll (SM.insert root (InRegion RgnFnBody [root] root (Just retTy)) SM.empty)
   where
     extend : Scopes -> RegionScope -> List RegionNode -> Scopes
@@ -1386,7 +1508,7 @@ checkAllReachesRoot rgnMap rgnCount root retTy yields =
     extend verified parent (rn :: rs) =
       let path = rn.rgnId :: parent.path
           scope = if isValueSubRgnKind rn.kind
-                     then InRegion rn.kind path rn.rgnId (SM.lookup rn.rgnId yields)
+                     then InRegion rn.kind path rn.rgnId (SM.lookup rn.rgnId yields >>= bodyResult nodes)
                      else InRegion rn.kind path parent.destination parent.returns
       in extend (SM.insert rn.rgnId scope verified) scope rs
 
@@ -1628,7 +1750,7 @@ checkFnAt ph ix fg families = do
   let rgnCount = length fg.regions
   let nodeCount = nodeMap.count
   -- 2. Every region reaches root with zero cycles and zero orphans
-  scopes <- checkAllReachesRoot rgnMap rgnCount fg.root fg.retTy yields fg.regions
+  scopes <- checkAllReachesRoot rgnMap rgnCount fg.root fg.retTy nodeMap yields fg.regions
   -- 3. Unique statements across all regions + every RoleStmt scheduled
   stmtSet <- buildStmtSet fg.regions SS.empty
   -- 4. Pure DAG acyclicity check (3-color DFS threading visited SortedSet -> O((|V|+|E|) log |V|))
@@ -1636,7 +1758,7 @@ checkFnAt ph ix fg families = do
   -- 5. Check every node (phase, scheduling, types, dominance, isolation, children)
   checkAll (checkNode nodeMap rgnMap scopes stmtSet) fg.nodes
   -- 6. Check every region (params, stmts causal order, terminator, jumps)
-  checkAll (checkRegion nodeMap rgnMap scopes) fg.regions
+  checkAll (checkRegion nodeMap rgnMap scopes yields) fg.regions
   -- 7. Check closure-family signature & mode consistency across all OpLambda & OpApply nodes
   next <- checkFnClosuresWith ix.callees fg nodeMap rgnMap rgnCount families
   Right (Checked, next)
@@ -1692,6 +1814,12 @@ checkFnAt ph ix fg families = do
               Just n  => Right n
       rest <- srcTys nodeMap us
       Right (nd.ty :: rest)
+
+    checkAccess : UOpNode -> List Ty -> Either VerifyError ()
+    checkAccess nd tys = case viewBufferAccess nd.instr nd.ty (zip tys nd.src) of
+      Just _ => Right ()
+      Nothing => Left (ErrTypeMismatch nd.nodeId
+        (opName nd.op ++ " cannot access " ++ show tys ++ " with result " ++ show nd.ty))
 
     checkNodeTypes : NodeMap -> SM.SortedMap RegionId RegionNode ->
                      Maybe Ty -> UOpNode -> List Ty -> Either VerifyError ()
@@ -1793,53 +1921,22 @@ checkFnAt ph ix fg families = do
             _ => Left (ErrTypeMismatch nd.nodeId "array_view type mismatch")
         InstRange _ bR => do
           checkChild rgnMap nd.home RgnRangeBody bR
-          if tys == [TInt W64 Signed]
+          if tys == [TInt W64 Signed] && nd.ty == TUnit
             then Right ()
-            else Left (ErrTypeMismatch nd.nodeId "range expects i64 extent")
-        InstReduce ac bR => do
-          checkChild rgnMap nd.home RgnReduceBody bR
-          case tys of
-            [TInt W64 Signed, accT] => do
-              if nd.ty /= accT then Left (ErrTypeMismatch nd.nodeId "reduce acc type mismatch")
-                               else Right ()
-              case decideReduceTyping ac accT of
-                Just _ => Right ()
-                Nothing => Left (ErrTypeMismatch nd.nodeId "invalid reduce combiner for accumulator")
-            _ => Left (ErrTypeMismatch nd.nodeId "reduce expects (i64, acc)")
+            else Left (ErrTypeMismatch nd.nodeId "range expects i64 extent and unit result")
+        InstReduce _ _ => do
+          Just red <- pure (viewReduction nd)
+            | Nothing => Left (ErrTypeMismatch nd.nodeId "invalid reduction step, arity or result")
+          checkChild rgnMap nd.home RgnReduceBody red.bodyId
+          if tys == [TInt W64 Signed, red.accTy] then Right ()
+             else Left (ErrTypeMismatch nd.nodeId "reduce expects (i64, acc)")
         InstBarrier _ => Right ()
         InstAlloc _ =>
           if tys == [TInt W64 Signed] then Right ()
           else Left (ErrTypeMismatch nd.nodeId "alloc expects i64 count")
-        InstLoad _ =>
-          case tys of
-            [TLArray 1 a, TInt W64 Signed]  => if nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "load larray mismatch")
-            [TIOArray a, TInt W64 Signed]   => if nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "load ioarray mismatch")
-            [TIORef a]                      => if nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "load ioref mismatch")
-            [TBuffer, TInt W64 Signed]      => if isPrimScalarTy nd.ty then Right () else Left (ErrTypeMismatch nd.nodeId "load buffer expects primitive scalar")
-            _ => Left (ErrTypeMismatch nd.nodeId "invalid load target")
-        InstStore _ =>
-          case tys of
-            [TLArray 1 a, TInt W64 Signed, v] => if a == v then Right () else Left (ErrTypeMismatch nd.nodeId "store larray mismatch")
-            [TIOArray a, TInt W64 Signed, v]  => if a == v then Right () else Left (ErrTypeMismatch nd.nodeId "store ioarray mismatch")
-            [TIORef a, v]                     => if a == v then Right () else Left (ErrTypeMismatch nd.nodeId "store ioref mismatch")
-            [TBuffer, TInt W64 Signed, v]     => if isPrimScalarTy v then Right () else Left (ErrTypeMismatch nd.nodeId "store buffer expects primitive scalar")
-            _ => Left (ErrTypeMismatch nd.nodeId "invalid store target")
-        InstExchange _ _ =>
-          case tys of
-            [TLArray 1 a, TInt W64 Signed, v] =>
-              if a == v && nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "exchange type mismatch")
-            [TIOArray a, TInt W64 Signed, v] =>
-              if a == v && nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "exchange ioarray mismatch")
-            [TIORef a, v] =>
-              if a == v && nd.ty == a then Right () else Left (ErrTypeMismatch nd.nodeId "exchange ioref mismatch")
-            _ => Left (ErrTypeMismatch nd.nodeId "exchange expects (larr/ioarr, i64, a) or (ioref, a)")
-        InstMma _ dt =>
-          case (dt, tys) of
-            (MmaMxf4F32, [_, _, acc, _, _]) =>
-              if nd.ty == acc then Right () else Left (ErrTypeMismatch nd.nodeId "mma result type must match acc")
-            (_, [_, _, acc]) =>
-              if nd.ty == acc then Right () else Left (ErrTypeMismatch nd.nodeId "mma result type must match acc")
-            _ => Left (ErrTypeMismatch nd.nodeId "mma expects [a, b, acc] (or +[scaleA, scaleB] for mxf4)")
+        InstLoad _ => checkAccess nd tys
+        InstStore _ => checkAccess nd tys
+        InstExchange _ _ => checkAccess nd tys
         InstArrayUpdate uR => do
           checkChild rgnMap nd.home RgnUpdateBody uR
           case tys of
@@ -2023,15 +2120,21 @@ checkFnAt ph ix fg families = do
                   else Left (ErrUseBeforeDef userId opId curR)
 
     checkRegion : NodeMap -> SM.SortedMap RegionId RegionNode ->
-                  Scopes -> RegionNode -> Either VerifyError ()
-    checkRegion nodeMap rgnMap scopes rn = do
+                  Scopes -> Bodies -> RegionNode -> Either VerifyError ()
+    checkRegion nodeMap rgnMap scopes bodies rn = do
       Just scope <- pure (SM.lookup rn.rgnId scopes) | Nothing => Left (ErrMissingRegion rn.rgnId)
       if rn.rgnId == fg.root then checkParams 0 rn.params fg.params
-        else if rn.kind == RgnReduceBody
-          then case scope.returns of
-            Nothing => Left (ErrTypeMismatch rn.term "reduce body has no owner")
-            Just _ => checkParams 0 rn.params [(TInt W64 Signed, Borrow)]
-          else checkParams 0 rn.params []
+        else case SM.lookup rn.rgnId bodies of
+          Just (IndexBody n _) => checkParams 0 rn.params (replicate n (TInt W64 Signed, Borrow))
+          Just (UpdateBody _) => case scope.returns of
+            Just t => checkParams 0 rn.params [(t, Owned)]
+            Nothing => Left (ErrTypeMismatch rn.term "update body needs a typed buffer")
+          Nothing => case rn.kind of
+            RgnReduceBody => missingOwner
+            RgnRangeBody => missingOwner
+            RgnArrayBody => missingOwner
+            RgnUpdateBody => missingOwner
+            _ => checkParams 0 rn.params []
       let stmtPos = buildPosMap 0 rn.stmts SM.empty
       checkCausalStmts nodeMap rn.rgnId stmtPos 0 rn.stmts
       case nodeAt rn.term nodeMap of
@@ -2054,7 +2157,9 @@ checkFnAt ph ix fg families = do
               Nothing => Left (ErrMissingNode rv)
             _ => Right ()
       where
-        -- Both function and reduction signatures fix the entire parameter list.
+        missingOwner : Either VerifyError ()
+        missingOwner = Left (ErrTypeMismatch rn.term "unowned iteration body")
+
         checkParams : Nat -> List UOpId -> List (Ty, OwnershipMode) -> Either VerifyError ()
         checkParams _ [] [] = Right ()
         checkParams idx [] (_ :: _) =
@@ -2064,7 +2169,7 @@ checkFnAt ph ix fg families = do
           let bad = ErrParamWrongOwner p pn.home rn.rgnId
           InstParam slot mode <- pure pn.instr | _ => Left bad
           if pn.home /= rn.rgnId || slot /= idx then Left bad else case sig of
-            [] => if rn.rgnId == fg.root || rn.kind == RgnReduceBody
+            [] => if rn.rgnId == fg.root || isJust (SM.lookup rn.rgnId bodies)
                     then Left (ErrTypeMismatch p ("extra region parameter #" ++ show idx))
                     else checkParams (S idx) ps []
             (t, m) :: rest =>
@@ -2326,8 +2431,8 @@ verifyPerceusWith managed ph sigs fg =
                     Right (if managed nd.ty then addOwn uid st1 else st1, memo)
                   _ => Right (if managed nd.ty then addOwn uid st else st, memo)
               OpExchange =>
-                case nd.src of
-                  [_, _, newV] => do
+                case exchangeTransfer nd.src of
+                  Just (_, newV) => do
                     st1 <- consumeOwnMap nodeMap newV st
                     Right (if managed nd.ty then addOwn uid st1 else st1, memo)
                   _ => Right (st, memo)

@@ -62,7 +62,7 @@ data RowSource : Type where
 public export
 data ArrayAction
   = ScaleMap AffineRead Bits64 Nat
-  | SumRows RowSource Bits64 UOp.Schedule.Spec.FpContract SumOutput
+  | SumRows RowSource Bits64 FoldPermission SumOutput
 
 ||| The caller establishes exclusivity of every contiguous output.
 public export
@@ -138,12 +138,13 @@ constant fg u = do
   BoundNat k <- affineBound fg u | _ => Left (RejectMissingOperand "fixed view stride or offset")
   Right k
 
-floatOperand : FnGraph -> UOpId -> Either ContractionReject Bits64
-floatOperand fg u = do
-  castNd <- node fg u
+export
+floatOperand : (UOpId -> Either ContractionReject UOpNode) -> UOpId -> Either ContractionReject Bits64
+floatOperand getNode u = do
+  castNd <- getNode u
   let (TF32, InstCast CastNumNarrow, [src]) = (castNd.ty, castNd.instr, castNd.src)
         | _ => Left (RejectMissingOperand "narrowing to f32")
-  raw <- node fg src
+  raw <- getNode src
   let (TF64, InstConst (CF64 payload), []) = (raw.ty, raw.instr, raw.src)
         | _ => Left (RejectMissingOperand "binary64 literal")
   Right payload
@@ -168,7 +169,7 @@ inputMap fg i j addr = do
     then [| (,,) (constant fg offset) (constant fg rs) (constant fg cs) |]
     else Left (RejectMissingOperand "row and column induction variables")
 
-data Iteration = FreeAxis | AddAxis Bits64 UOp.Schedule.Spec.FpContract
+data Iteration = FreeAxis | AddAxis Bits64 FoldPermission
 
 record Counted where
   constructor MkCounted
@@ -193,10 +194,11 @@ counted fg parent n = do
   (ext, bodyId, iteration) <- case (n.instr, n.ty, n.src) of
     (InstRange AxisGlobal b, TUnit, [e]) => Right (e, b, FreeAxis)
     (InstRange AxisLoop b, TUnit, [e]) => Right (e, b, FreeAxis)
-    (InstReduce AcAdd b, TF32, [e, seed]) => do
-      bits <- floatOperand fg seed
-      Right (e, b, AddAxis bits (parseFpContract n.flags))
-    _ => Left RejectNoContractionNest
+    _ => do
+      let Just red = viewReduction n | Nothing => Left RejectNoContractionNest
+      let (AcAdd, TF32) = (red.combiner, red.accTy) | _ => Left RejectNoContractionNest
+      bits <- floatOperand (node fg) red.seed
+      Right (red.extent, red.bodyId, AddAxis bits red.permission)
   let kind = case iteration of FreeAxis => RgnRangeBody; AddAxis _ _ => RgnReduceBody
   body <- region fg bodyId
   let [iv] = body.params | _ => Left RejectNoContractionNest
@@ -260,7 +262,7 @@ output fg id = do
 scale : FnGraph -> UOpId -> UOpId -> Either ContractionReject Bits64
 scale fg source scaled = do
   (v, coeff) <- binary fg TF32 AluFMul scaled
-  if v == source then floatOperand fg coeff
+  if v == source then floatOperand (node fg) coeff
                  else Left (RejectUnsupportedEpilogue "unrelated scale operand")
 
 ||| Preserve both the value and the order of the stores. Unique arguments

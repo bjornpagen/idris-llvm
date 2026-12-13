@@ -143,7 +143,6 @@ isMustKeepStmt tenv fnEff fnWrites nd =
     InstCall _ nm      => fnWrites nm
     InstExtCall sid nm => extSymWritesMemory sid nm
     InstBarrier _      => True
-    InstMma _ _        => True
     InstShuffle _      => True
     InstArrayBuild _ _ => True
     InstRange _ _      => True

@@ -151,48 +151,18 @@ Eq ShloGatherDims where
         && a.sliceSizes == b.sliceSizes
         && a.indicesAreSorted == b.indicesAreSorted
 
--- Single source of truth for float identity bit patterns and exact MLIR dense
--- constant literals (respecting target bit widths and finite-only f8E4M3FN).
-record FloatSpec where
-  constructor MkFloatSpec
-  bitWidth : Width
-  posZero, negZero, oneBits : Integer
-  minF64 : Bits64
-  minRaw : Integer
-  minLit : String
-  maxF64 : Bits64
-  maxRaw : Integer
-  maxLit : String
-
-floatSpecOf : TpuDType -> Maybe FloatSpec
-floatSpecOf TpuF32      = Just (MkFloatSpec W32 0 0x80000000 0x3F800000 f64NegInfBits 0xFF800000 "0xFF800000" f64PosInfBits 0x7F800000 "0x7F800000")
-floatSpecOf TpuBF16     = Just (MkFloatSpec W16 0 0x8000 0x3F80 f64NegInfBits 0xFF80 "0xFF80" f64PosInfBits 0x7F80 "0x7F80")
-floatSpecOf TpuF8E5M2   = Just (MkFloatSpec W8  0 0x80 0x3C f64NegInfBits 0xFC "0xFC" f64PosInfBits 0x7C "0x7C")
-floatSpecOf TpuF8E4M3FN = Just (MkFloatSpec W8  0 0x80 0x38 0xC07C000000000000 0xFE "-4.480000e+02" 0x407C000000000000 0x7E "4.480000e+02")
-floatSpecOf _           = Nothing
-
-public export
-shloReduceInitLit : ShloReduceKind -> TpuDType -> String
-shloReduceInitLit ShloRedAdd dt          = tpuDTypeZeroLit dt
-shloReduceInitLit ShloRedMul dt          = if tpuDTypeIsFloat dt then "1.000000e+00" else "1"
-shloReduceInitLit ShloRedMax TpuS32      = "-2147483648"
-shloReduceInitLit ShloRedMax TpuS64      = "-9223372036854775808"
-shloReduceInitLit ShloRedMax TpuU32      = "0"
-shloReduceInitLit ShloRedMax TpuI4Packed = "-8"
-shloReduceInitLit ShloRedMax TpuF32      = "0xFF800000"
-shloReduceInitLit ShloRedMax TpuBF16     = "0xFF80"
-shloReduceInitLit ShloRedMax TpuF16      = "0xFC00"
-shloReduceInitLit ShloRedMax TpuF8E5M2   = "0xFC"
-shloReduceInitLit ShloRedMax TpuF8E4M3FN = "-4.480000e+02"
-shloReduceInitLit ShloRedMin TpuS32      = "2147483647"
-shloReduceInitLit ShloRedMin TpuS64      = "9223372036854775807"
-shloReduceInitLit ShloRedMin TpuU32      = "4294967295"
-shloReduceInitLit ShloRedMin TpuI4Packed = "7"
-shloReduceInitLit ShloRedMin TpuF32      = "0x7F800000"
-shloReduceInitLit ShloRedMin TpuBF16     = "0x7F80"
-shloReduceInitLit ShloRedMin TpuF16      = "0x7C00"
-shloReduceInitLit ShloRedMin TpuF8E5M2   = "0x7C"
-shloReduceInitLit ShloRedMin TpuF8E4M3FN = "4.480000e+02"
+-- Unlike the source seed, a StableHLO initializer may occur repeatedly.
+-- The shared permission supplies the only admissible padding value.
+treeStep : FoldPermission -> TpuDType -> Maybe (ShloReduceKind, ShloBinOp, String)
+treeStep permission dt = do
+  pad <- mergeIdentity permission
+  case (pad, dt) of
+    (AddZero, TpuS32) => Just (ShloRedAdd, ShloAdd, "0")
+    (NegativeZero, _) => Just (ShloRedAdd, ShloAdd, "-0.000000e+00")
+    (MulOne, _) => Just (ShloRedMul, ShloMul, if tpuDTypeIsFloat dt then "1.000000e+00" else "1")
+    (DomainMax, TpuS32) => Just (ShloRedMin, ShloMin, "2147483647")
+    (DomainMin, TpuS32) => Just (ShloRedMax, ShloMax, "-2147483648")
+    _ => Nothing
 
 -- A strict row fold needs one column at a time. A zero column stride
 -- permits sharing the same gathered vector across every iteration.
@@ -605,7 +575,7 @@ emitEpilogueInsts TpuEpiRelu cur ty =
 emitEpilogueInsts TpuEpiSilu cur ty =
   ("%epi_silu", [ ShloUnary "%epi_neg" ShloNeg cur ty
                 , ShloUnary "%epi_exp" ShloExp "%epi_neg" ty
-                , ShloConst "%epi_one" ty (shloReduceInitLit ShloRedMul ty.dtype)
+                , ShloConst "%epi_one" ty (if tpuDTypeIsFloat ty.dtype then "1.000000e+00" else "1")
                 , ShloBinary "%epi_den" ShloAdd "%epi_one" "%epi_exp" ty
                 , ShloBinary "%epi_sig" ShloDiv "%epi_one" "%epi_den" ty
                 , ShloBinary "%epi_silu" ShloMul cur "%epi_sig" ty ])
@@ -881,45 +851,37 @@ lowerDenseDot fg vc seed bounds = do
         else ("%dot_cast", steps ++ [ShloConvert "%dot_cast" "%dot0" accTy outTy])
   Right (MkKernelCore ps (oneOutput outVar outTy) insts arith)
 
--- StableHLO reduce evaluates across an implementation-defined tree schedule
--- where init_values may be applied multiple times; only true identities preserve semantics.
-matchFloatIdentity : Eq a => AcOp -> (posZ, negZ, oneV, minV, maxV : a) ->
-                     (minLit, maxLit : String) -> a -> Maybe (ShloReduceKind, String)
-matchFloatIdentity AcAdd posZ negZ _ _ _ _ _ v =
-  if v == posZ then Just (ShloRedAdd, "0.000000e+00")
-  else if v == negZ then Just (ShloRedAdd, "-0.000000e+00")
-  else Nothing
-matchFloatIdentity AcMul _ _ oneV _ _ _ _ v = if v == oneV then Just (ShloRedMul, "1.000000e+00") else Nothing
-matchFloatIdentity AcMax _ _ _ minV _ minLit _ v = if v == minV then Just (ShloRedMax, minLit) else Nothing
-matchFloatIdentity AcMin _ _ _ _ maxV _ maxLit v = if v == maxV then Just (ShloRedMin, maxLit) else Nothing
-matchFloatIdentity _ _ _ _ _ _ _ _ _ = Nothing
-
-parseReduceIdentity : SM.SortedMap UOpId UOpNode -> AcOp -> TpuDType -> UOpNode -> Maybe (ShloReduceKind, String)
-parseReduceIdentity _ ac TpuS32 seed =
-  case (seed.instr, seed.src) of
-    (InstConst (CBits W32 Signed bits), []) =>
-      if seed.ty /= TInt W32 Signed then Nothing
-      else case (ac, interpBits W32 Signed bits) of
-             (AcAdd, 0)           => Just (ShloRedAdd, "0")
-             (AcMul, 1)           => Just (ShloRedMul, "1")
-             (AcMax, -2147483648) => Just (ShloRedMax, "-2147483648")
-             (AcMin, 2147483647)  => Just (ShloRedMin, "2147483647")
-             _                    => Nothing
-    _ => Nothing
-parseReduceIdentity nm ac dt seed = do
-  sp <- floatSpecOf dt
-  case (seed.instr, seed.src) of
-    (InstCast CastNumNarrow, [u]) => do
-      c <- SM.lookup u nm
-      InstConst (CF64 bits) <- pure c.instr | _ => Nothing
-      guard (isFloatTy seed.ty && c.ty == TF64)
-      matchFloatIdentity ac f64PosZeroBits f64NegZeroBits 0x3FF0000000000000 sp.minF64 sp.maxF64 sp.minLit sp.maxLit bits
-    (InstCast CastBitcast, [u]) => do
-      c <- SM.lookup u nm
-      InstConst (CBits w s bits) <- pure c.instr | _ => Nothing
-      guard (isFloatTy seed.ty && w == sp.bitWidth && c.ty == TInt w s)
-      matchFloatIdentity ac sp.posZero sp.negZero sp.oneBits sp.minRaw sp.maxRaw sp.minLit sp.maxLit (interpBits w Unsigned bits)
-    _ => Nothing
+-- Keep an exact, representable source seed. The tree never uses this
+-- value as padding, including for the positive-zero case.
+rowSeed : SM.SortedMap UOpId UOpNode -> TpuDType -> UOpNode -> Maybe String
+rowSeed nm dt seed = case (seed.instr, seed.src) of
+  (InstConst (CBits W32 Signed bits), []) => do
+    guard (dt == TpuS32)
+    pure (show (interpBits W32 Signed bits))
+  (InstCast CastNumNarrow, [u]) => do
+    c <- SM.lookup u nm
+    InstConst (CF64 bits) <- pure c.instr | _ => Nothing
+    guard (tpuDTypeIsFloat dt && c.ty == TF64)
+    literal (cast bits) 0x8000000000000000 0x3FF0000000000000
+  (InstCast CastBitcast, [u]) => do
+    c <- SM.lookup u nm
+    InstConst (CBits w s bits) <- pure c.instr | _ => Nothing
+    guard (c.ty == TInt w s)
+    let raw = interpBits w Unsigned bits
+    case (dt, w) of
+      (TpuF32, W32) => literal raw 0x80000000 0x3F800000
+      (TpuBF16, W16) => literal raw 0x8000 0x3F80
+      (TpuF8E5M2, W8) => literal raw 0x80 0x3C
+      (TpuF8E4M3FN, W8) => literal raw 0x80 0x38
+      _ => Nothing
+  _ => Nothing
+  where
+    literal : Integer -> Integer -> Integer -> Maybe String
+    literal bits negZero one =
+      if bits == 0 then Just "0.000000e+00"
+      else if bits == negZero then Just "-0.000000e+00"
+      else if bits == one then Just "1.000000e+00"
+      else Nothing
 
 induction : SM.SortedMap UOpId UOpNode -> RegionNode -> RegionId -> RegionKind -> Maybe UOpId
 induction nm rn parent kind = do
@@ -1003,22 +965,24 @@ lowerRowReduce fg nm r red = do
            "row reduction body must contain only the OpReduce and output OpStore"
            "keep row reduction region free of extra statements"
     else pure ()
-  let isFp  = tpuDTypeIsFloat loop.dtype
-      arith = if isFp then tpuFpArithmetic (parseFpContract red.flags) else ArithExactInt
-  _ <- requireReduceArith fg.fnName isFp arith
-  InstReduce ac colR <- pure red.instr
-    | _ => refuse fg.fnName RuleMalformedIr "expected InstReduce in row reduction" "use OpReduce"
-  [colsId, initId] <- pure red.src
-    | _ => refuse fg.fnName RuleMalformedIr "OpReduce must carry [cols, init] operands" "supply static extent and identity seed"
-  Just seed <- pure (SM.lookup initId nm)
+  let Just step = viewReduction red
+        | Nothing => refuse fg.fnName RuleMalformedIr "invalid row reduction" "supply a typed scalar reduction"
+  let colR = step.bodyId
+      colsId = step.extent
+      arith = if tpuDTypeIsFloat loop.dtype
+                then tpuFpArithmetic (foldArithmetic step.permission) else ArithExactInt
+  let Just (rKind, combine, pad) = treeStep step.permission loop.dtype
+        | Nothing => if mayReassociate step.permission
+                       then refuse fg.fnName RuleUnsupportedEpilogue "no exact StableHLO padding for this reduction"
+                              "use an ordered row kernel"
+                       else refuse fg.fnName (if mayContract step.permission then RuleContractWithoutReassoc else RuleStrictFpOrder)
+                              "ordered floating reduction cannot use a StableHLO tree"
+                              "use an ordered kernel or grant reduction reassociation"
+  Just seed <- pure (SM.lookup step.seed nm)
     | Nothing => refuse fg.fnName RuleMalformedIr "missing OpReduce seed node" "supply valid seed node"
-  if seed.ty /= red.ty
-    then refuse fg.fnName RuleUnsupportedDType "OpReduce seed type mismatches reduction result type" "match seed and reduction dtypes"
-    else pure ()
-  Just (rKind, initLit) <- pure (parseReduceIdentity nm ac loop.dtype seed)
-    | Nothing => refuse fg.fnName RuleUnsupportedEpilogue
-                   ("reduction seed is not a valid identity for " ++ show loop.dtype)
-                   "seed stablehlo.reduce with the exact algebraic identity for the target dtype (finite min/max for f8E4M3FN)"
+  Just initLit <- pure (rowSeed nm loop.dtype seed)
+    | Nothing => refuse fg.fnName RuleUnsupportedEpilogue "unsupported row reduction seed"
+                   "supply a constant i32 or an exact floating zero or one"
   Just col <- pure (lookupRegion colR fg.regions)
     | Nothing => refuse fg.fnName RuleMalformedIr "missing reduction body region" "supply valid RgnReduceBody"
   Just j <- pure (induction nm col loop.body.rgnId RgnReduceBody)
@@ -1048,10 +1012,13 @@ lowerRowReduce fg nm r red = do
   let inTy  = MkShloTensorTy [rows, cols] loop.dtype
       scTy  = MkShloTensorTy [] loop.dtype
       outTy = MkShloTensorTy [rows] loop.dtype
-  Right (MkKernelCore [inputBinding 0 inTy] (oneOutput "%red0" outTy)
-           [ ShloConst "%init0" scTy initLit
-           , ShloReduce "%red0" rKind "%arg0" inTy "%init0" scTy [1] outTy ]
-           arith)
+      empty = rows == 0 || cols == 0
+      (value, steps) = if empty then ("%seed", the (List ShloInst) [])
+        else ("%red0", [ ShloConst "%identity" scTy pad
+                       , ShloReduce "%subtotal" rKind "%arg0" inTy "%identity" scTy [1] outTy
+                       , ShloBinary "%red0" combine "%seed" "%subtotal" outTy ])
+  Right (MkKernelCore [inputBinding 0 inTy] (oneOutput value outTy)
+           (ShloConst "%seed" outTy initLit :: steps) arith)
 
 lowerBinaryMap : FnGraph -> SM.SortedMap UOpId UOpNode -> UOpNode -> Either TpuEmitErr KernelCore
 lowerBinaryMap fg nm r = do
@@ -1192,14 +1159,15 @@ lowerAffine fg k = do
           scalar = MkShloTensorTy [] TpuF32
           -- Reassociation permits a tree only if its read can be represented.
           -- Its identity can occur repeatedly, so apply the seed once outside.
-          tree = policy.allowReassoc && (dense || tensorFits (matrixIndices view))
+          tree = if dense || tensorFits (matrixIndices view) then treeStep policy TpuF32 else Nothing
           (value, arith, steps) = if empty then ("%seed", ArithFpExactOrder, the (List ShloInst) [])
-            else if tree
-            then ("%sum", tpuFpArithmetic policy, matrixRead source dense src view ++
-                 [ ShloConst "%identity" scalar "-0.000000e+00"
-                 , ShloReduce "%subtotal" ShloRedAdd "%view" view "%identity" scalar [1] out
-                 , ShloBinary "%sum" ShloAdd "%seed" "%subtotal" out ])
-            else ("%sum", ArithFpExactOrder, foldColumns source dense src rows cols)
+            else case tree of
+              Just (kind, combine, pad) =>
+                ("%sum", tpuFpArithmetic (foldArithmetic policy), matrixRead source dense src view ++
+                 [ ShloConst "%identity" scalar pad
+                 , ShloReduce "%subtotal" kind "%view" view "%identity" scalar [1] out
+                 , ShloBinary "%sum" combine "%seed" "%subtotal" out ])
+              Nothing => ("%sum", ArithFpExactOrder, foldColumns source dense src rows cols)
           (results, epilogue) = sumResults value out outputs
       in Right (MkKernelCore ps results (init ++ steps ++ epilogue) arith)
   if length fg.params == S (length core.outputs)

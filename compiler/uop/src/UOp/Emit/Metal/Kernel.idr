@@ -127,14 +127,6 @@ mutual
                         (emitLine indent ("const " ++ (mslTyInfo nd.ty).name ++ " " ++ vn ++ " = "
                                           ++ fn ++ "(" ++ nameOf st valId ++ ", ushort(" ++ nameOf st laneId ++ "));") st))
           _ => Left "shuffle expects ArgShuffle + (val, laneOrMask)"
-      OpMma =>
-        case nd.src of
-          (aId :: bId :: accId :: _) =>
-            let vn = "v" ++ show nd.nodeId
-            in Right (bindVar nd.nodeId vn
-                        (emitLine indent ("auto " ++ vn ++ " = " ++ nameOf st accId ++ "; simdgroup_multiply_accumulate("
-                                          ++ vn ++ ", " ++ nameOf st aId ++ ", " ++ nameOf st bId ++ ", " ++ vn ++ ");") st))
-          _ => Left "mma expects [a, b, acc, ...]"
       OpAsyncCopy => Left "Metal OpAsyncCopy needs a threadgroup copy and completion event"
       OpLoad    =>
         case nd.src of
@@ -165,24 +157,24 @@ mutual
                     Right (emitLine indent "}" st2)
           _ => Left "malformed range node"
       OpReduce  =>
-        case (nd.src, nd.arg) of
-          (ext :: initV :: _, ArgReduce ac bodyId) =>
-            case findRgnM ig bodyId of
+        case viewReduction nd of
+          Just red =>
+            case findRgnM ig red.bodyId of
               Nothing => Left "malformed reduce: missing body region"
               Just body =>
                 case body.params of
-                  [] => Left "malformed reduce: missing index param"
-                  (p0 :: _) =>
+                  [p0] =>
                     let av  = "v" ++ show nd.nodeId
                         iv  = "v" ++ show p0
                         st1 = bindVar p0 iv st
-                        st2 = emitLine indent ((mslTyInfo nd.ty).name ++ " " ++ av ++ " = " ++ nameOf st1 initV
-                                               ++ "; for (long " ++ iv ++ " = 0l; " ++ iv ++ " < " ++ nameOf st1 ext
+                        st2 = emitLine indent ((mslTyInfo red.accTy).name ++ " " ++ av ++ " = " ++ nameOf st1 red.seed
+                                               ++ "; for (long " ++ iv ++ " = 0l; " ++ iv ++ " < " ++ nameOf st1 red.extent
                                                ++ "; ++" ++ iv ++ ") {") st1
                     in do
-                      st3 <- emitReduceStepM fg ig depth body.rgnId (S indent) av ac st2
+                      st3 <- emitReduceStepM fg ig depth body.rgnId (S indent) av red.combiner st2
                       Right (bindVar nd.nodeId av (emitLine indent "}" st3))
-          _ => Left "malformed reduce node"
+                  _ => Left "malformed reduce: expected one index parameter"
+          Nothing => Left "malformed reduce node"
       OpJoin    => emitJoinOrLoop ig True nd indent st
       OpLoop    => emitJoinOrLoop ig False nd indent st
       _         => Left ("unsupported statement op in Metal kernel: " ++ opName nd.op)

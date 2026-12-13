@@ -16,6 +16,7 @@ import Data.Nat
 import Data.String
 import System.File
 import UOp.Arena
+import UOp.Op
 import UOp.Emit.LLVM.Module
 import UOp.Emit.Metal
 import UOp.Emit.PTX

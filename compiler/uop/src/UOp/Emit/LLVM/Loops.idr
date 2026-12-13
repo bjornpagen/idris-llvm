@@ -84,12 +84,12 @@ buildLoopMetadata mod terminates axis = do
     [] => pure Nothing
     ms => map Just (freshSelfRefLoopMd mod ms)
 
-emitCountedLoop : FnCtx s -> RegionId -> LlvmVal -> String -> Maybe LlvmTy -> AxisKind ->
-                  LowerRegionFn s ->
+-- A value-producing loop binds its yield and the only consumer together.
+-- A range cannot request an element and a reduction cannot drop one.
+emitCountedLoop : FnCtx s -> RegionId -> LlvmVal -> String -> AxisKind -> LowerRegionFn s ->
                   (BlockId -> ST s a) ->
-                  (a -> LlvmVal -> Maybe LlvmVal -> BlockId -> ST s ()) ->
-                  ST s a
-emitCountedLoop fc bodyRgn ext tag yieldTy axis lowerRgn onCond onLatch = do
+                  Maybe (LlvmTy, a -> LlvmVal -> LlvmVal -> ST s ()) -> ST s a
+emitCountedLoop fc bodyRgn ext tag axis lowerRgn onCond result = do
   let ctx = fc.emit
   mrn <- lookupNatMap fc.rgnMap bodyRgn
   preBB   <- getInsertBlock ctx
@@ -104,12 +104,12 @@ emitCountedLoop fc bodyRgn ext tag yieldTy axis lowerRgn onCond onLatch = do
   accState <- onCond preBB
   cmp <- emitICmp ctx "slt" iv ext
   emitCondBr ctx cmp bodyBB afterBB
-  mYield <- case yieldTy of
+  mYield <- case result of
     Nothing => pure Nothing
-    Just yt => do
+    Just (yt, consume) => do
       setInsertPoint ctx latchBB
       (ypId, ypVal) <- createPhi ctx yt (tag ++ ".val")
-      pure (Just (ypId, ypVal))
+      pure (Just (ypId, consume accState iv ypVal))
   case mrn of
     Nothing => recordError ctx.mod "loop op missing body region"
     Just rn =>
@@ -122,7 +122,7 @@ emitCountedLoop fc bodyRgn ext tag yieldTy axis lowerRgn onCond onLatch = do
         insertNatMap fc.rgnEntryBB bodyRgn bodyBB
         lowerRgn fc bodyRgn RMInlineExit (Just (latchBB, map Builtin.fst mYield))
   setInsertPoint ctx latchBB
-  onLatch accState iv (map Builtin.snd mYield) latchBB
+  whenJustST mYield (\(_, consume) => consume)
   ivNext   <- emitBinOpFlags ctx "add" "nuw nsw" iv (ci64 1)
   latchEnd <- getInsertBlock ctx
   addPhiIncoming ctx ivPhi ivNext latchEnd
@@ -134,70 +134,53 @@ emitCountedLoop fc bodyRgn ext tag yieldTy axis lowerRgn onCond onLatch = do
   setInsertPoint ctx afterBB
   pure accState
 
-combineAcOp : EmitCtx s -> (ac : AcOp) -> (ty : Ty) -> ReduceTyping ac ty ->
-              LlvmVal -> LlvmVal -> ST s LlvmVal
-combineAcOp ctx AcAdd _  ReduceInt  = emitBinOp ctx "add"
-combineAcOp ctx AcAdd _  ReduceFAdd = emitBinOp ctx "fadd"
-combineAcOp ctx AcMul _  ReduceInt  = emitBinOp ctx "mul"
-combineAcOp ctx AcMul _  ReduceFMul = emitBinOp ctx "fmul"
-combineAcOp ctx AcMin ty _          = emitMinMax ctx True ty
-combineAcOp ctx AcMax ty _          = emitMinMax ctx False ty
-combineAcOp ctx AcAnd _  _          = emitBinOp ctx "and"
-combineAcOp ctx AcOr  _  _          = emitBinOp ctx "or"
-combineAcOp ctx AcXor _  _          = emitBinOp ctx "xor"
+combineStep : EmitCtx s -> ScalarStep -> LlvmVal -> LlvmVal -> ST s LlvmVal
+combineStep ctx (MkScalarStep ac t _) = case ac of
+  AcAdd => emitBinOp ctx (if isArithFloatTy t then "fadd" else "add")
+  AcMul => emitBinOp ctx (if isArithFloatTy t then "fmul" else "mul")
+  AcMin => emitMinMax ctx True t
+  AcMax => emitMinMax ctx False t
+  AcAnd => emitBinOp ctx "and"
+  AcOr  => emitBinOp ctx "or"
+  AcXor => emitBinOp ctx "xor"
 
 public export
-emitRange : LowerRegionFn s -> FnCtx s -> UOpNode -> LlvmVal -> ST s ()
-emitRange lowerRgn fc nd ext = do
-  let (ax, bodyRgn) = case nd.arg of
-        ArgRange a r => (a, r)
-        _            => (AxisLoop, 0)
-  emitCountedLoop fc bodyRgn ext "range" Nothing ax lowerRgn
-    (\_ => pure ()) (\_, _, _, _ => pure ())
+emitRange : LowerRegionFn s -> FnCtx s -> AxisKind -> RegionId -> LlvmVal -> ST s ()
+emitRange lowerRgn fc axis body ext =
+  emitCountedLoop fc body ext "range" axis lowerRgn (\_ => pure ()) Nothing
 
 public export
-emitReduce : LowerRegionFn s -> FnCtx s -> UOpNode -> LlvmVal -> LlvmVal -> ST s LlvmVal
-emitReduce lowerRgn fc nd ext initVal = do
+emitReduce : LowerRegionFn s -> FnCtx s -> Reduction -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitReduce lowerRgn fc red ext initVal = do
   let ctx = fc.emit
-  InstReduce ac bodyRgn <- pure nd.instr | _ => failEmitVal ctx "expected reduce"
-  Just step <- pure (decideReduceTyping ac nd.ty)
-    | Nothing => failEmitVal ctx "invalid reduce combiner for accumulator"
-  let accTy = llvmTy ctx.mod.layouts nd.ty
-  (accVal, _) <- emitCountedLoop fc bodyRgn ext "red" (Just accTy) AxisLoop lowerRgn
+      accTy = llvmTy ctx.mod.layouts red.accTy
+  (accVal, _) <- emitCountedLoop fc red.bodyId ext "red" AxisLoop lowerRgn
     (\preBB => do
        (accPhi, accV) <- createPhi ctx accTy "red.acc"
        addPhiIncoming ctx accPhi initVal preBB
        pure (accV, accPhi))
-    (\(accV, accPhi), _, mElem, _ =>
-       whenJustST mElem (\elem => do
-         comb <- combineAcOp ctx ac nd.ty step accV elem
-         curL <- getInsertBlock ctx
-         addPhiIncoming ctx accPhi comb curL))
+    (Just (accTy, \(accV, accPhi), _, elem => do
+       comb <- combineStep ctx red.step accV elem
+       curL <- getInsertBlock ctx
+       addPhiIncoming ctx accPhi comb curL))
   pure accVal
-
-elemTyOfBuf : Ty -> Ty
-elemTyOfBuf (TArray _ el)  = el
-elemTyOfBuf (TLArray _ el) = el
-elemTyOfBuf (TIOArray el)  = el
-elemTyOfBuf (TIORef el)    = el
-elemTyOfBuf _              = TInt W64 Signed
 
 public export
 emitArrayUpdate : LowerRegionFn s -> FnCtx s -> UOpNode -> List LlvmVal -> ST s ()
 emitArrayUpdate lowerRgn fc nd srcs = do
   let ctx = fc.emit
-      updRgn = case nd.arg of ArgArrayUpdate r => r; _ => 0
+  InstArrayUpdate updRgn <- pure nd.instr | _ => recordError ctx.mod "expected array update"
   mrn <- lookupNatMap fc.rgnMap updRgn
   case (mrn, nd.src, srcs) of
     (Nothing, _, _) => recordError ctx.mod "OpArrayUpdate missing body region"
-    (Just rn, s0 :: _, bufVal :: idxVal :: _) => do
+    (Just rn, [s0, _], [bufVal, idxVal]) => do
       mbn <- lookupNatMap fc.nodeMap s0
       case mbn of
         Nothing => recordError ctx.mod "OpArrayUpdate missing buffer node"
         Just bn => do
+          TLArray 1 elemTy <- pure bn.ty | _ => recordError ctx.mod "expected a vector update"
           let lays   = ctx.mod.layouts
               bufTy  = bn.ty
-              elemTy = elemTyOfBuf bufTy
               eb     = tyLayoutSize lays elemTy
               al     = max (alignBytes (tyLayoutAlign lays elemTy)) 1
               eLlvm  = llvmTy lays elemTy
@@ -210,8 +193,8 @@ emitArrayUpdate lowerRgn fc nd srcs = do
           (newPhiId, newPhiVal) <- createPhi ctx eLlvm "upd.new"
           withInlineScope fc $ do
             case rn.params of
-              (p0 :: _) => bindVal fc p0 oldVal
-              []        => pure ()
+              [p0] => bindVal fc p0 oldVal
+              _ => recordError ctx.mod "update body must bind the old element"
             insertNatMap fc.rgnEntryBB updRgn bodyBB
             lowerRgn fc updRgn RMInlineExit (Just (afterBB, Just newPhiId))
           setInsertPoint ctx afterBB
@@ -221,9 +204,9 @@ emitArrayUpdate lowerRgn fc nd srcs = do
 public export
 emitArrayBuild : LowerRegionFn s -> FnCtx s -> Ty -> RegionId -> LlvmVal -> ST s LlvmVal
 emitArrayBuild lowerRgn fc arrTy bodyRgn extent = do
+  TArray _ elemTy <- pure arrTy | _ => failEmitVal fc.emit "expected array build"
   let ctx      = fc.emit
       lays     = ctx.mod.layouts
-      elemTy   = elemTyOfBuf arrTy
       hdrBytes = arrayHeaderBytes arrTy
       eb       = max (tyLayoutSize lays elemTy) 1
       al       = max (alignBytes (tyLayoutAlign lays elemTy)) 1
@@ -233,10 +216,9 @@ emitArrayBuild lowerRgn fc arrTy bodyRgn extent = do
   cell       <- emitAllocCell ctx allocBytes
   storeHeader ctx cell 1 0 False
   whenST (isObjectArrayTy arrTy) (storeInv ctx extent cell 8 8)
-  emitCountedLoop fc bodyRgn extent "ab" (Just eLlvm) AxisUpcast lowerRgn
+  emitCountedLoop fc bodyRgn extent "ab" AxisUpcast lowerRgn
     (\_ => pure ())
-    (\_, iv, mVal, _ =>
-       whenJustST mVal (\v => do
-         ep <- emitElemPtr ctx cell iv eb hdrBytes
-         storeAt ctx v ep 0 al))
+    (Just (eLlvm, \_, iv, v => do
+       ep <- emitElemPtr ctx cell iv eb hdrBytes
+       storeAt ctx v ep 0 al))
   pure cell

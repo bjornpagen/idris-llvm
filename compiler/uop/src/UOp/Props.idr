@@ -43,7 +43,6 @@ nodeLocalEffects tenv fnEff nd =
     OpLoad        => pureEff
     OpStore       => pureEff
     OpExchange    => pureEff
-    OpMma         => pureEff
     OpArrayUpdate => pureEff
     OpShuffle     => pureEff
     OpAsyncCopy   => pureEff

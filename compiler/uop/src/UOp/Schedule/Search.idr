@@ -20,11 +20,6 @@ import UOp.Schedule.CostModel
 
 %default total
 
-||| Re-export of `UOp.Schedule.Spec.nfFpContractFlag` for callers importing `nfFpContract`.
-public export
-nfFpContract : Bits16
-nfFpContract = nfFpContractFlag
-
 ||| Closed physical storage layout of a verified contraction's RHS matrix.
 ||| - `RhsStrided False ldB`: row-major `B[k * ldB + j]`.
 ||| - `RhsStrided True  ldB`: transposed `B[j * ldB + k]`.
@@ -1023,14 +1018,14 @@ parseSeededContraction fg =
                      Either ContractionReject VerifiedProdBody
     verifyProdBody nm rm rLim root rn mp isColVarAt chunkHint redId = do
       let Just red = SM.lookup redId nm | Nothing => Left RejectNoContractionNest
-      let InstReduce AcAdd kr = red.instr | _ => Left RejectNoContractionNest
-      let [kExt, initId] = red.src | _ => Left RejectNoContractionNest
+      let Just step = viewReduction red | Nothing => Left RejectNoContractionNest
+      let AcAdd = step.combiner | _ => Left RejectNoContractionNest
+      let (kr, kExt, initId) = (step.bodyId, step.extent, step.seed)
       if red.home /= rn.rgnId || not (isDominatingExtent nm rm rLim root.rgnId rn.rgnId kExt)
         then Left RejectNoContractionNest
         else Right ()
       let Just seed = SM.lookup initId nm | Nothing => Left RejectNoContractionNest
-      -- Single F32 reductions can initialize every lane with the same
-      -- rounded constant. Other arithmetic and compound forms require +0.
+      -- Each output receives its own seed once. Compound forms require +0.
       let bits = if red.ty == TF32 then constF32Bits nm rm rLim rn.rgnId initId
                  else if seed.ty == red.ty && zeroInit nm rm rLim rn.rgnId seed then Just 0
                  else Nothing
@@ -1095,8 +1090,8 @@ parseSeededContraction fg =
       if lhsSlot == rhsSlot
         then Left (RejectMissingOperand "distinct lhs/rhs buffers")
         else Right ()
-      let fpc = parseFpContract red.flags
-      Right (MkVerifiedProdBody redId seedBits rk kp kExt red.ty ld1.ty rnd1 fpc lhsSlot lhsAff rhsSlot rhsStor rhsNShift)
+      Right (MkVerifiedProdBody redId seedBits rk kp kExt step.accTy ld1.ty rnd1
+             (foldArithmetic step.permission) lhsSlot lhsAff rhsSlot rhsStor rhsNShift)
 
     hasDupRgn : List RegionId -> Bool
     hasDupRgn = go SS.empty
@@ -1525,13 +1520,13 @@ parseSeededContraction fg =
                            RegionNode -> RegionNode -> AcOp -> Ty -> (UOpId -> Bool) -> UOpNode ->
                            Either ContractionReject ChunkReduceHdr
     verifyChunkReduceHdr nm rm rLim root rChunk reqAc reqTy seedOk redNd = do
-      let InstReduce ac bodyId = redNd.instr | _ => Left RejectNoContractionNest
-      let [chunkExt, initId] = redNd.src | _ => Left RejectNoContractionNest
-      if redNd.home /= rChunk.rgnId || ac /= reqAc || redNd.ty /= reqTy
+      let Just step = viewReduction redNd | Nothing => Left RejectNoContractionNest
+      let (bodyId, chunkExt, initId) = (step.bodyId, step.extent, step.seed)
+      if redNd.home /= rChunk.rgnId || step.combiner /= reqAc || step.accTy /= reqTy
         then Left RejectNoContractionNest
         else Right ()
-      let chunkFpc = parseFpContract redNd.flags
-      if not (chunkFpc.allowReassoc && chunkFpc.allowApproxMath)
+      let chunkFpc = foldArithmetic step.permission
+      if not (mayReassociate step.permission && chunkFpc.allowApproxMath)
         then Left (RejectUnsupportedEpilogue "stage-1 chunk reductions require nfReduceReassoc and nfApproxMath")
         else Right ()
       if not (isDominatingPosInt nm rm rLim root.rgnId rChunk.rgnId chunkExt)
@@ -1823,20 +1818,24 @@ parseSeededContraction fg =
         splitChunkStmts idx (sid :: rest) rs ss =
           case SM.lookup sid nm of
             Nothing => Left RejectNoContractionNest
-            Just nd => case nd.instr of
-              InstReduce _ _     => splitChunkStmts (S idx) rest ((idx, nd) :: rs) ss
-              InstStore StoreRaw => splitChunkStmts (S idx) rest rs ((idx, nd) :: ss)
-              InstLoad _         => Left (unaccountedLoadErr nm nd)
-              InstArrayIndex     => Left (unaccountedLoadErr nm nd)
-              _                  => Left RejectNoContractionNest
+            Just nd => case nd.op of
+              OpReduce => splitChunkStmts (S idx) rest ((idx, nd) :: rs) ss
+              OpStore => splitChunkStmts (S idx) rest rs ((idx, nd) :: ss)
+              OpLoad => Left (unaccountedLoadErr nm nd)
+              OpArrayIndex => Left (unaccountedLoadErr nm nd)
+              _ => Left RejectNoContractionNest
 
         classifyChunkReds : List (Nat, UOpNode) ->
                             Either ContractionReject
                               (Nat, UOpNode, Nat, UOpNode, Nat, UOpNode, Nat, UOpNode)
         classifyChunkReds reds =
-          let maxs = filter (\(_, nd) => case nd.instr of InstReduce AcMax _ => nd.ty == TF32; _ => False) reds
-              adds = filter (\(_, nd) => case nd.instr of InstReduce AcAdd _ => nd.ty == TF32; _ => False) reds
-              mins = filter (\(_, nd) => case nd.instr of InstReduce AcMin _ => nd.ty == TInt W32 Signed; _ => False) reds
+          let matches : AcOp -> Ty -> (Nat, UOpNode) -> Bool
+              matches op ty (_, nd) = case viewReduction nd of
+                Just step => step.combiner == op && step.accTy == ty
+                Nothing => False
+              maxs = filter (matches AcMax TF32) reds
+              adds = filter (matches AcAdd TF32) reds
+              mins = filter (matches AcMin (TInt W32 Signed)) reds
           in case (maxs, adds, mins) of
                ([(pm, rmN)], [(pa, raN), (pb, rbN)], [(pg, rgN)]) =>
                  Right (pm, rmN, pa, raN, pb, rbN, pg, rgN)
@@ -2277,21 +2276,23 @@ extractPackedContraction fg =
       rm   = foldl (\m, r => SM.insert r.rgnId r m) SM.empty fg.regions
       rLim = S (length fg.regions)
       work = foldl (\z, nd => S (z + length nd.src)) 0 fg.nodes
-      (mExt, nExt, mP, nP, nBodyR, mRed) = findNest rm rLim fg.nodes Nothing Nothing Nothing Nothing Nothing Nothing
+      (mExt, nExt, mP, nP, nBodyR) = findNest rm rLim fg.nodes Nothing Nothing Nothing Nothing Nothing
   in do
-    let (Just mp, Just np, Just nbr, Just redNd) = (mP, nP, nBodyR, mRed)
+    let (Just mp, Just np, Just nbr) = (mP, nP, nBodyR)
           | _ => Left RejectNoContractionNest
+    let [redNd] = filter (\n => n.op == OpReduce) fg.nodes | _ => Left RejectNoContractionNest
+    let Just step = viewReduction redNd | Nothing => Left RejectNoContractionNest
+    let AcAdd = step.combiner | _ => Left RejectNoContractionNest
     if not (rgnIsDescOf rm rLim redNd.home nbr)
       then Left RejectNoContractionNest
       else Right ()
-    let (ArgReduce AcAdd redR, [kExt, initId]) = (redNd.arg, redNd.src)
-          | _ => Left RejectNoContractionNest
+    let (redR, kExt, initId) = (step.bodyId, step.extent, step.seed)
     let Just seed = SM.lookup initId nm | Nothing => Left RejectNoContractionNest
     if seed.ty /= redNd.ty || not (zeroInit nm rm rLim redNd.home seed)
       then Left (RejectUnsupportedEpilogue "reduction requires a +0 identity seed")
       else Right ()
     let Just rr = SM.lookup redR rm | Nothing => Left RejectNoContractionNest
-    let Just kp = head' rr.params | Nothing => Left RejectNoContractionNest
+    let [kp] = rr.params | _ => Left RejectNoContractionNest
     let Just retNd = SM.lookup rr.term nm | Nothing => Left RejectNoContractionNest
     let (InstReturn, [retVal]) = (retNd.instr, retNd.src)
           | _ => Left RejectNoContractionNest
@@ -2362,7 +2363,7 @@ extractPackedContraction fg =
         nH  = constNatHint nm nExt 1
         kH  = constNatHint nm (Just kExt) kPerIter
         ro  = outTr.rowOffSlot <|> foldl (\a, lf => a <|> lf.trace.rowOffSlot) Nothing lhsLoads
-        fpc = parseFpContract redNd.flags
+        fpc = foldArithmetic step.permission
         stop : UOpNode -> Bool
         stop n = n.nodeId == redNd.nodeId || n.nodeId == mp || n.nodeId == np || isJust (rootSlot fg.root n)
     let Just epiNodes = postorder nm work stop [stVal]
@@ -2413,23 +2414,20 @@ extractPackedContraction fg =
 
     findNest : SM.SortedMap RegionId RegionNode -> Nat -> List UOpNode ->
                Maybe UOpId -> Maybe UOpId -> Maybe UOpId -> Maybe UOpId ->
-               Maybe RegionId -> Maybe UOpNode ->
-               (Maybe UOpId, Maybe UOpId, Maybe UOpId, Maybe UOpId, Maybe RegionId, Maybe UOpNode)
-    findNest _  _    [] mE nE mP nP nR rN = (mE, nE, mP, nP, nR, rN)
-    findNest rm rLim (nd :: rest) mE nE mP nP nR rN =
+               Maybe RegionId ->
+               (Maybe UOpId, Maybe UOpId, Maybe UOpId, Maybe UOpId, Maybe RegionId)
+    findNest _  _    [] mE nE mP nP nR = (mE, nE, mP, nP, nR)
+    findNest rm rLim (nd :: rest) mE nE mP nP nR =
       case (nd.op, nd.arg, nd.src) of
         (OpRange, ArgRange _ bId, e :: _) =>
           let d  = rgnRangeDepth rm rLim nd.home
               p0 = SM.lookup bId rm >>= (\rb => head' rb.params)
           in if d == 0 && isNothing mE then
-               findNest rm rLim rest (Just e) nE p0 nP nR rN
+               findNest rm rLim rest (Just e) nE p0 nP nR
              else if d == 1 && isNothing nE then
-               findNest rm rLim rest mE (Just e) mP p0 (Just bId) rN
-             else findNest rm rLim rest mE nE mP nP nR rN
-        (OpReduce, ArgReduce AcAdd _, _) =>
-          if isNothing rN then findNest rm rLim rest mE nE mP nP nR (Just nd)
-          else findNest rm rLim rest mE nE mP nP nR rN
-        _ => findNest rm rLim rest mE nE mP nP nR rN
+               findNest rm rLim rest mE (Just e) mP p0 (Just bId)
+             else findNest rm rLim rest mE nE mP nP nR
+        _ => findNest rm rLim rest mE nE mP nP nR
 
     mkLoadFact : SM.SortedMap UOpId ExprTrace -> UOpNode -> Either ContractionReject LoadFact
     mkLoadFact memo nd = do

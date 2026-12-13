@@ -88,32 +88,31 @@ public export
 mslTyInfoSimdMatchesAuthority _ = Refl
 
 public export
-mslIdentity : AcOp -> Ty -> String
-mslIdentity ac t =
+mslIdentity : FoldIdentity -> Ty -> String
+mslIdentity pad t =
   let i = mslTyInfo t
       nm = i.name
-  in case ac of
-       -- Adding +0 would change the sign of an all-negative-zero row.
-       AcAdd => if i.isFloat then nm ++ "(-0.0f)" else i.zeroLit
-       AcMul => nm ++ (if i.isFloat then "(1.0f)" else "(1)")
-       AcAnd => if t == TBool then "true" else "~" ++ nm ++ "(0)"
-       AcMin =>
-         if i.isFloat then nm ++ "(INFINITY)"
-         else if not i.isSigned then "~" ++ nm ++ "(0)"
+      ones = nm ++ "(~" ++ nm ++ "(0))"
+  in case pad of
+       AddZero => i.zeroLit
+       NoBits => i.zeroLit
+       NegativeZero => nm ++ "(-0.0f)"
+       MulOne => nm ++ "(1)"
+       AllBits => if t == TBool then "true" else ones
+       DomainMax =>
+         if not i.isSigned then ones
          else case i.bitWidth of
                 8  => "char(127)"
                 16 => "short(32767)"
                 32 => "2147483647"
                 _  => "9223372036854775807l"
-       AcMax =>
-         if i.isFloat then nm ++ "(-INFINITY)"
-         else if not i.isSigned then i.zeroLit
+       DomainMin =>
+         if not i.isSigned then i.zeroLit
          else case i.bitWidth of
                 8  => "char(-128)"
                 16 => "short(-32768)"
                 32 => "(-2147483647 - 1)"
                 _  => "(-9223372036854775807l - 1l)"
-       _ => i.zeroLit
 
 public export
 mslCombine : AcOp -> String -> String -> String

@@ -555,8 +555,6 @@ mutual
           ArgBarrier ScopeSystem => Right (insn "membar.sys;" st)
           _                      => Left "malformed barrier payload in PTX"
       OpShuffle => emitShuffleP ig nd st
-      OpMma =>
-        Left "scalar OpMma is unsupported in general PTX kernel (requires scheduled contraction Tensor Core path)"
       OpAsyncCopy => emitAsyncCopyP ig nd st
       OpLoad =>
         case (nd.arg, nd.src) of
@@ -636,15 +634,13 @@ mutual
                 Right (label end (insn ("bra " ++ hdr ++ ";") (op3 "add.u64" idx64 idx64 "1" (label step s7))))
           _ => Left "malformed range in PTX"
       OpReduce =>
-        case (nd.src, nd.arg) of
-          ([ext, initV], ArgReduce ac bodyId) => do
-            rb     <- maybe (Left "malformed reduce: missing body region in PTX") Right (findRgnM ig bodyId)
-            p0     <- maybe (Left "malformed reduce: missing index param in PTX") Right (head' rb.params)
-            initNd <- maybe (Left ("reduce missing init node v" ++ show initV)) Right (findNodeM ig initV)
-            ensure (initNd.ty == nd.ty) ("reduce init type mismatch at v" ++ show nd.nodeId)
-            accSc <- parsePtxScalarTy nd.ty
-            initR <- lookupRegP st initV
-            (ext64, extUns, s0) <- emitWidenExtent64P ig ext st
+        case viewReduction nd of
+          Just red => do
+            rb <- maybe (Left "malformed reduce: missing body region in PTX") Right (findRgnM ig red.bodyId)
+            let [p0] = rb.params | _ => Left "malformed reduce: expected one index parameter in PTX"
+            accSc <- parsePtxScalarTy red.accTy
+            initR <- lookupRegP st red.seed
+            (ext64, extUns, s0) <- emitWidenExtent64P ig red.extent st
             let cmp64 = if extUns then "lo.u64" else "lt.s64"
                 (acc, s1) = allocS (ptxScalarRegClass accSc) s0
                 (iv,  s2) = r64 s1
@@ -653,10 +649,10 @@ mutual
                 (end, s5) = freshLbl "red_end" s4
                 s6 = brUnless cmp64 iv ext64 end (label hdr s5)
             s7 <- bindIdxFrom64P ig p0 iv s6
-            s8 <- emitRegionP fg ig rMap depth rb.rgnId (RetReduceVal acc ac accSc step) [] s7
+            s8 <- emitRegionP fg ig rMap depth rb.rgnId (RetReduceVal acc red.combiner accSc step) [] s7
             let s9 = label end (insn ("bra " ++ hdr ++ ";") (op3 "add.u64" iv iv "1" (label step s8)))
             Right (bindP nd.nodeId acc s9)
-          _ => Left "malformed reduce in PTX"
+          Nothing => Left "malformed reduce in PTX"
       OpJoin => emitJoinOrLoopP ig True nd st
       OpLoop => emitJoinOrLoopP ig False nd st
       _      => Left ("unsupported statement op in PTX kernel: " ++ opName nd.op)

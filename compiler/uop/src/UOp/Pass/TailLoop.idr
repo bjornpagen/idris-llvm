@@ -88,7 +88,6 @@ mkCheckedUOpNode nid fl ty home srcs (InstAlloc k)           = (mkStmtNode nid f
 mkCheckedUOpNode nid fl ty home srcs (InstLoad m)            = (mkStmtNode nid fl ty home srcs (InstLoad m)).node
 mkCheckedUOpNode nid fl ty home srcs (InstStore m)           = (mkStmtNode nid fl ty home srcs (InstStore m)).node
 mkCheckedUOpNode nid fl ty home srcs (InstExchange s h)      = (mkStmtNode nid fl ty home srcs (InstExchange s h)).node
-mkCheckedUOpNode nid fl ty home srcs (InstMma s d)           = (mkStmtNode nid fl ty home srcs (InstMma s d)).node
 mkCheckedUOpNode nid fl ty home srcs (InstArrayUpdate r)     = (mkStmtNode nid fl ty home srcs (InstArrayUpdate r)).node
 mkCheckedUOpNode nid fl ty home srcs (InstShuffle m)         = (mkStmtNode nid fl ty home srcs (InstShuffle m)).node
 mkCheckedUOpNode nid fl ty home srcs (InstAsyncCopy k)       = (mkStmtNode nid fl ty home srcs (InstAsyncCopy k)).node

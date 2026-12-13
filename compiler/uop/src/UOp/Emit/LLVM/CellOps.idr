@@ -39,21 +39,6 @@ storeCtorFields ctx cell cl vals skipMask compact = go 0 (length (ctorFields cl)
                   go (S i) rem nextPos
                 _ => recordError ctx.mod "constructor field slot/operand mismatch"
 
-emitBufSlotPtr : EmitCtx s -> Ty -> LlvmVal -> Maybe LlvmVal -> Ty -> ST s LlvmVal
-emitBufSlotPtr ctx _     buf Nothing    _    = gep8 ctx buf 8
-emitBufSlotPtr ctx bufTy buf (Just idx) elTy =
-  let eb = case bufTy of TBuffer => 1; _ => tyLayoutSize ctx.mod.layouts elTy
-  in emitElemPtr ctx buf idx eb (arrayHeaderBytes bufTy)
-
-lookupNodeTy : FnCtx s -> List UOpId -> ST s Ty
-lookupNodeTy fc (u :: _) = do mn <- lookupNatMap fc.nodeMap u; pure (maybe TUnit (.ty) mn)
-lookupNodeTy _  []       = pure TUnit
-
-lastVal : List a -> Maybe a
-lastVal []        = Nothing
-lastVal [x]       = Just x
-lastVal (_ :: xs) = lastVal xs
-
 public export storeHeader : EmitCtx s -> LlvmVal -> Nat -> Nat -> Bool -> ST s ()
 storeHeader ctx cell count info invInfo = do
   storeAt ctx (ci32 count) cell 0 4
@@ -229,56 +214,53 @@ emitAlloc ctx nd countVal = do
       whenST (needsZeroInit nd.ty) (do p <- gep8 ctx cell hdrBytes; emitMemSetZero ctx p payload 8)
       pure cell
 
-public export emitLoad : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitLoad fc nd srcs = let ctx = fc.emit in case srcs of
-  (s0 :: rest) => do
-    bufTy <- lookupNodeTy fc nd.src
-    let lays = ctx.mod.layouts
-        mIdx = case rest of (i :: _) => Just i; [] => Nothing
-        al   = case nd.arg of ArgLoad LoadUnalignedBytes => 1; _ => max (alignBytes (tyLayoutAlign lays nd.ty)) 1
-    ptr <- emitBufSlotPtr ctx bufTy s0 mIdx nd.ty
-    loadDecorated ctx (llvmTy lays nd.ty) nd.ty ptr 0 al False False
-  [] => failEmitVal ctx "Op::Load missing buffer operand"
+-- Keep the typed operand and LLVM value paired until the access has
+-- determined which one is the address, index and replacement value.
+bufferOperands : FnCtx s -> List UOpId -> List LlvmVal -> ST s (Maybe (List (Ty, LlvmVal)))
+bufferOperands _ [] [] = pure (Just [])
+bufferOperands fc (u :: us) (v :: vs) = do
+  Just n <- lookupNatMap fc.nodeMap u | Nothing => pure Nothing
+  rest <- bufferOperands fc us vs
+  pure (map ((n.ty, v) ::) rest)
+bufferOperands _ _ _ = pure Nothing
 
-isManagedSlotBuf : Ty -> Bool
-isManagedSlotBuf (TIORef _)    = True
-isManagedSlotBuf (TIOArray _)  = True
-isManagedSlotBuf (TArray _ _)  = True
-isManagedSlotBuf (TLArray _ _) = True
-isManagedSlotBuf _             = False
-
-public export emitStore : FnCtx s -> UOpNode -> List LlvmVal -> ST s ()
-emitStore fc nd srcs = do
-  let ctx = fc.emit
+slotAddress : EmitCtx s -> BufferAccess LlvmVal -> ST s (LlvmVal, Nat)
+slotAddress ctx access = do
+  let t = access.elementTy
       lays = ctx.mod.layouts
-  bufTy <- lookupNodeTy fc nd.src
-  valTy <- case lastVal nd.src of
-             Just u  => do mn <- lookupNatMap fc.nodeMap u; pure (maybe TUnit (.ty) mn)
-             Nothing => pure TUnit
-  case (srcs, lastVal srcs) of
-    (s0 :: rest, Just val) => do
-      let mIdx = case rest of (_ :: _ :: _) => head' rest; _ => Nothing
-          al   = case nd.arg of ArgStore StoreUnalignedBytes => 1; _ => max (alignBytes (tyLayoutAlign lays valTy)) 1
-      ptr <- emitBufSlotPtr ctx bufTy s0 mIdx valTy
-      ifST (isManagedTy valTy && isManagedSlotBuf bufTy)
-        (do emitDup ctx val valTy
-            old <- loadAt ctx (llvmTy lays valTy) ptr 0 al
+      stride = max (tyLayoutSize lays t) 1
+      align = case access.action of
+                ReadCell LoadUnalignedBytes => 1
+                WriteCell StoreUnalignedBytes _ => 1
+                _ => alignBytes (tyLayoutAlign lays t)
+  case access.address of
+    RefCell ref => do p <- gep8 ctx ref 8; pure (p, align)
+    LinearSlot buf i => do p <- emitElemPtr ctx buf i stride (arrayHeaderBytes (TLArray 1 t)); pure (p, align)
+    IOSlot buf i => do p <- emitElemPtr ctx buf i stride (arrayHeaderBytes (TIOArray t)); pure (p, align)
+    ByteOffset buf i => do p <- emitElemPtr ctx buf i 1 (arrayHeaderBytes TBuffer); pure (p, 1)
+
+public export
+emitBufferAccess : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
+emitBufferAccess fc nd srcs = do
+  let ctx = fc.emit
+  Just operands <- bufferOperands fc nd.src srcs
+    | Nothing => failEmitVal ctx ("missing buffer operands for v" ++ show nd.nodeId)
+  Just access <- pure (viewBufferAccess nd.instr nd.ty operands)
+    | Nothing => failEmitVal ctx ("invalid buffer access at v" ++ show nd.nodeId)
+  (ptr, al) <- slotAddress ctx access
+  let t = access.elementTy
+      lt = llvmTy ctx.mod.layouts t
+  case access.action of
+    ReadCell _ => loadDecorated ctx lt t ptr 0 al False False
+    WriteCell _ val => do
+      ifST (isManagedTy t)
+        (do emitDup ctx val t
+            old <- loadAt ctx lt ptr 0 al
             storeAt ctx val ptr 0 al
-            emitDropIfNonNull ctx old valTy)
+            emitDropIfNonNull ctx old t)
         (storeAt ctx val ptr 0 al)
-    _ => recordError ctx.mod "Op::Store missing operands"
-
-public export emitExchange : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitExchange fc nd srcs = do
-  let ctx = fc.emit
-      lays = ctx.mod.layouts
-  bufTy <- lookupNodeTy fc nd.src
-  case (srcs, lastVal srcs) of
-    (s0 :: rest, Just val) => do
-      let mIdx = case rest of (_ :: _ :: _) => head' rest; _ => Nothing
-          al   = max (alignBytes (tyLayoutAlign lays nd.ty)) 1
-      ptr <- emitBufSlotPtr ctx bufTy s0 mIdx nd.ty
-      old <- loadDecorated ctx (llvmTy lays nd.ty) nd.ty ptr 0 al False False
+      pure unitVal
+    ExchangeCell _ _ val => do
+      old <- loadDecorated ctx lt t ptr 0 al False False
       storeAt ctx val ptr 0 al
       pure old
-    _ => failEmitVal ctx "Op::Exchange missing operands"

@@ -21,9 +21,9 @@ data PtxReduction
   = RowPerWarp UOpId UOpId
   | SingleCta (Maybe UOpId)
 
-emitCtaReduce : String -> String -> Nat -> AcOp -> PtxScalarTy -> String ->
+emitCtaReduce : String -> String -> Nat -> AcOp -> PtxScalarTy -> String -> String ->
                 PtxState -> Either String PtxState
-emitCtaReduce lane warp nw ac ty acc st0 = do
+emitCtaReduce lane warp nw ac ty acc pad st0 = do
   let (sm, s1) = r64 st0
       (skipWrite, s2) = freshLbl "skip_write" s1
       (skipWarp, s3) = freshLbl "skip_warp" s2
@@ -33,7 +33,7 @@ emitCtaReduce lane warp nw ac ty acc st0 = do
       (dst, s6) = emitOffAddr32 sm warp sh s5
       s7 = insn "bar.sync 0;" (label skipWrite (emitStoreScalarP ty dst acc True s6))
       s8 = brUnless "lt.u32" lane (show nw) skipLoad
-             (emitInitIdentityP ac ty acc (brUnless "eq.u32" warp "0" skipWarp s7))
+             (mov (ptxScalarMoveTy ty) acc pad (brUnless "eq.u32" warp "0" skipWarp s7))
       (src, s9) = emitOffAddr32 sm lane sh s8
       s10 = label skipLoad (emitLoadIntoScalarP ty acc src ".shared" s9)
   s11 <- emitWarpButterflyP ac ty acc s10
@@ -49,7 +49,7 @@ emitWarpButterflyReducePlan : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph -
                               PtxState -> Either String (PtxLaunchPlan, PtxState)
 emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
   let p = planMatch.reduction
-  sc <- parsePtxScalarTy p.ty
+  sc <- parsePtxScalarTy p.red.accTy
   let nw = natDiv hdr.blockX sm86Limits.warpSize
       remMode = case mode of
         RowPerWarp _ _ => RemWarpLockstepMask
@@ -81,8 +81,11 @@ emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
     SingleCta _ =>
       Right (tid, hdr.blockX, addSharedDecl ("  .shared .align 16 .b8 smem[" ++ show bytes ++ "];") s6)
   s8 <- span planMatch.workR.rgnId planMatch.preS s7
-  limit <- lookupRegP s8 p.extId
-  seed <- lookupRegP s8 p.iniId
+  limit <- lookupRegP s8 p.red.extent
+  seed <- lookupRegP s8 p.red.seed
+  pad <- case p.padding of
+    ByIdentity x => maybe (Left "unsupported PTX reduction padding") Right (ptxIdentityLit x sc)
+    BySeed => Right seed
   let (iv, s9) = r64 s8
       (acc, s10) = allocS (ptxScalarRegClass sc) s9
       (loopStart, s11) = freshLbl "red" s10
@@ -94,19 +97,19 @@ emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
           $ label loopStart
           $ brUnless "gt.s64" limit "0" loopEnd
           $ op2 "cvt.u64.u32" iv first
-          $ emitInitIdentityP p.ac sc acc s12
-  s14 <- step p.bodyR.rgnId acc p.ac sc s13
+          $ mov (ptxScalarMoveTy sc) acc pad s12
+  s14 <- step p.red.bodyId acc p.red.combiner sc s13
   let s15 = label loopEnd (insn ("bra " ++ loopStart ++ ";") (op3 "add.u64" iv iv (show stride) s14))
-  s16 <- emitWarpButterflyP p.ac sc acc s15
+  s16 <- emitWarpButterflyP p.red.combiner sc acc s15
   s17 <- case mode of
     RowPerWarp _ _ => Right s16
-    SingleCta _ => emitCtaReduce lane warp nw p.ac sc acc s16
+    SingleCta _ => emitCtaReduce lane warp nw p.red.combiner sc acc pad s16
   -- Identity padding is not a substitute for an empty reduction's seed.
   -- Keep its bit pattern even for negative zero or a NaN payload.
   let (value, s18) = allocS (ptxScalarRegClass sc) (brUnless "eq.u32" first "0" done s17)
       (finish, s19) = freshLbl "red_finish" s18
       s20 = brUnless "gt.s64" limit "0" finish (mov (ptxScalarMoveTy sc) value seed s19)
-  s21 <- emitCombineScalarP p.ac sc value seed acc s20
+  s21 <- emitCombineScalarP p.red.combiner sc value seed acc s20
   s22 <- span planMatch.workR.rgnId planMatch.postS (bindP p.redId value (label finish s21))
   s23 <- case mode of
     SingleCta (Just rv) => do

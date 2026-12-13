@@ -140,7 +140,7 @@ mapLeft _ (Right x) = Right x
 
 simplifyFn : HwTarget -> TypeEnv -> FnGraph -> FnGraph
 simplifyFn target tenv fg =
-  let strict = \g => Builtin.fst (aegraphFnWith FpStrict target tenv g)
+  let strict = \g => Builtin.fst (aegraphFn target tenv g)
       first = strict fg
   in maybe first strict (rewriteDivConstChanged first)
 

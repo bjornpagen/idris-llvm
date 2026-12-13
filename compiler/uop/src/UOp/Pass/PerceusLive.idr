@@ -249,10 +249,9 @@ classifyNodeOperandsST fnParamsMap idx scheduled vis dirty stk consVec borVec nd
     InstReturn          => addFirst False nd.src
     InstMemoForce m _   => addFirst (m /= MemoConsume) nd.src
     InstHole HoleFill   => case nd.src of (_ :: val :: _) => addRole False val; _ => pure ()
-    InstExchange _ _    => case nd.src of
-      [a, b, c] => addRole True a >> addRole True b >> addRole False c
-      [a, b]    => addRole True a >> addRole True b
-      _         => addAll True nd.src
+    InstExchange _ _    => case exchangeTransfer nd.src of
+      Just (address, replacement) => addAll True address >> addRole False replacement
+      Nothing => addAll True nd.src
     InstCall _ nm     => addByModes (fromMaybe [] (smLookup nm fnParamsMap)) nd.src
     InstTailCall _ nm => addByModes (fromMaybe [] (smLookup nm fnParamsMap)) nd.src
     InstExtCall sid nm =>

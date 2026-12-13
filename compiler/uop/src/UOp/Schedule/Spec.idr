@@ -8,13 +8,31 @@ import Data.List
 import Data.Nat
 import UOp.Arena
 import UOp.Bits
-import UOp.Op
+import public UOp.Op
 import public UOp.Pass.InlineUtil
 import UOp.TargetProofs
 import UOp.Types
 
 %default total
 
+||| A tree can be padded by an identity or by a proved repeatable seed.
+||| Number-preferred extrema can change an all-NaN lane when combined
+||| with infinity. The same infinity in the original seed makes that
+||| contribution mandatory, and every partial then contains a number.
+public export
+data FoldPadding = ByIdentity FoldIdentity | BySeed
+
+export
+foldPadding : Reduction -> Maybe Bits64 -> Maybe FoldPadding
+foldPadding red bits = case mergeIdentity red.permission of
+  Just pad => Just (ByIdentity pad)
+  Nothing =>
+    if mayReassociate red.permission && red.accTy == TF32
+      then case (red.combiner, bits) of
+        (AcMin, Just b) => if b == f64PosInfBits then Just BySeed else Nothing
+        (AcMax, Just b) => if b == f64NegInfBits then Just BySeed else Nothing
+        _ => Nothing
+      else Nothing
 
 ||| Cost models shared by targets in the same family.
 public export
@@ -205,113 +223,6 @@ replaceAt : Nat -> a -> List a -> List a
 replaceAt _     _ []        = []
 replaceAt Z     v (_ :: xs) = v :: xs
 replaceAt (S k) v (x :: xs) = x :: replaceAt k v xs
-
--- Canonical zero-collision Bits16 NodeFlags arithmetic permission constants.
--- Each bit grants one orthogonal relaxation; none implies another.
-
-||| Node flag bit 9 (`512`): FMA contraction ONLY.
-||| Does NOT authorize reduction reassociation, hardware MMA, group-scale
-||| factoring, approximate math, or accumulator widening.
-public export
-nfFpContractFlag : Bits16
-nfFpContractFlag = 512
-
-||| Node flag bit 12 (`4096`): associative reduction reordering ONLY.
-||| Does NOT authorize FMA contraction, hardware MMA, group-scale factoring,
-||| approximate math, or accumulator widening.
-public export
-nfReduceReassocFlag : Bits16
-nfReduceReassocFlag = 4096
-
-||| Combined node flag (`512 .|. 4096 = 4608`): explicit FMA contraction and
-||| associative reduction reordering authorizing hardware MMA matching the
-||| exact declared `accTy`.
-public export
-nfRelaxedMmaFlag : Bits16
-nfRelaxedMmaFlag = nfFpContractFlag .|. nfReduceReassocFlag
-
-||| Node flag bit 13 (`8192`): explicit group-scale factoring permission.
-public export
-nfScaleFactorFlag : Bits16
-nfScaleFactorFlag = 8192
-
-||| Node flag bit 14 (`16384`): explicit approximate transcendentals and
-||| online rescaling permission.
-public export
-nfApproxMathFlag : Bits16
-nfApproxMathFlag = 16384
-
-||| Node flag bit 15 (`32768`): explicit `TF16 -> TF32` accumulator widening
-||| permission.
-public export
-nfAllowAccWidenFlag : Bits16
-nfAllowAccWidenFlag = 32768
-
-||| Normalized floating-point arithmetic permission contract parsed once from
-||| `UOpNode.flags` (`Bits16`) at the graph boundary. Every permission bit is
-||| independent; hardware MMA requires both `allowFma` and `allowReassoc`.
-public export
-record FpContract where
-  constructor MkFpContract
-  allowFma         : Bool
-  allowReassoc     : Bool
-  allowScaleFactor : Bool
-  allowApproxMath  : Bool
-  allowAccWiden    : Bool
-
-public export
-Eq FpContract where
-  a == b = a.allowFma == b.allowFma
-        && a.allowReassoc == b.allowReassoc
-        && a.allowScaleFactor == b.allowScaleFactor
-        && a.allowApproxMath == b.allowApproxMath
-        && a.allowAccWiden == b.allowAccWiden
-
-public export
-fpContractStrict : FpContract
-fpContractStrict = MkFpContract False False False False False
-
-public export
-parseFpContract : Bits16 -> FpContract
-parseFpContract flags =
-  MkFpContract
-    ((flags .&. nfFpContractFlag) /= 0)
-    ((flags .&. nfReduceReassocFlag) /= 0)
-    ((flags .&. nfScaleFactorFlag) /= 0)
-    ((flags .&. nfApproxMathFlag) /= 0)
-    ((flags .&. nfAllowAccWidenFlag) /= 0)
-
-public export
-fpContractAllowsMma : FpContract -> Bool
-fpContractAllowsMma c = c.allowFma && c.allowReassoc
-
-public export
-fpContractName : FpContract -> String
-fpContractName (MkFpContract False False False False False) = "strict_order"
-fpContractName (MkFpContract True  False False False False) = "contract_only"
-fpContractName (MkFpContract False True  False False False) = "reassoc_only"
-fpContractName (MkFpContract False True  False True  False) = "reassoc+approx"
-fpContractName (MkFpContract True  True  scale approx widen) =
-  "relaxed_mma"
-    ++ (if scale  then "+scale"     else "")
-    ++ (if approx then "+approx"    else "")
-    ++ (if widen  then "+acc_widen" else "")
-fpContractName (MkFpContract fma reassoc scale approx widen) =
-  let tags = (if fma     then ["fma"]       else [])
-          ++ (if reassoc then ["reassoc"]   else [])
-          ++ (if scale   then ["scale"]     else [])
-          ++ (if approx  then ["approx"]    else [])
-          ++ (if widen   then ["acc_widen"] else [])
-  in joinPlus tags
-  where
-    joinPlus : List String -> String
-    joinPlus []        = ""
-    joinPlus [x]       = x
-    joinPlus (x :: xs) = x ++ "+" ++ joinPlus xs
-
-public export
-Show FpContract where
-  show = fpContractName
 
 ||| Truthful hardware MMA accumulator precision policy derived from declared
 ||| `accTy` and `FpContract`. Hardware MMA never widens `TF16` accumulation to

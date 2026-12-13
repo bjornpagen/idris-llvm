@@ -504,7 +504,6 @@ encodeArg (ArgHole hk)          = 29 :: encodeHoleKind hk
 encodeArg (ArgFrame fk n)       = 30 :: frameKindCode fk :: encodeNat n
 encodeArg (ArgBarrier sc)       = [31, memScopeCode sc]
 encodeArg (ArgAtomic sc ch)     = [32, memScopeCode sc, cacheHintCode ch]
-encodeArg (ArgMma sh dt)        = [33, mmaShapeCode sh, mmaDTypeCode dt]
 encodeArg (ArgShuffle sm)       = [34, shuffleModeCode sm]
 encodeArg (ArgAsyncCopy ak)     = [35, asyncCopyKindCode ak]
 
@@ -584,10 +583,6 @@ decodeArg bs =
       bindE (decodeTag "scope" memScopeFromCode rest) $ \(sc, r1) =>
       bindE (decodeTag "cache" cacheHintFromCode r1) $ \(ch, r2) =>
       Right (ArgAtomic sc ch, r2)
-    33 =>
-      bindE (decodeTag "mma_shape" mmaShapeFromCode rest) $ \(sh, r1) =>
-      bindE (decodeTag "mma_dtype" mmaDTypeFromCode r1) $ \(dt, r2) =>
-      Right (ArgMma sh dt, r2)
     34 => bindE (decodeTag "shuffle" shuffleModeFromCode rest) $ \(sm, r1) => Right (ArgShuffle sm, r1)
     35 => bindE (decodeTag "async_copy" asyncCopyKindFromCode rest) $ \(ak, r1) => Right (ArgAsyncCopy ak, r1)
     _  => Left ("unknown ArgPayload tag " ++ show tag)
@@ -606,53 +601,54 @@ encodeNode nd =
   ++ encodeArg nd.arg
 
 public export
-decodeInstruction : Op -> ArgPayload -> Either String Instruction
-decodeInstruction OpConst (ArgConst x0) = Right (InstConst x0)
-decodeInstruction OpParam (ArgParamSlot x0 x1) = Right (InstParam x0 x1)
-decodeInstruction OpAlu (ArgAlu x0) = Right (InstAlu x0)
-decodeInstruction OpCast (ArgCast x0) = Right (InstCast x0)
-decodeInstruction OpWhere ArgNone = Right InstWhere
-decodeInstruction OpGuard (ArgGuard x0 x1 x2) = Right (InstGuard x0 x1 x2)
-decodeInstruction OpJoin (ArgRegion x0) = Right (InstJoin x0)
-decodeInstruction OpLoop (ArgRegion x0) = Right (InstLoop x0)
-decodeInstruction OpSwitch (ArgSwitch x0 x1) = Right (InstSwitch x0 x1)
-decodeInstruction OpWait (ArgWait x0 x1) = Right (InstWait x0 x1)
-decodeInstruction OpCon (ArgCon x0 x1 x2) = Right (InstCon x0 x1 x2)
-decodeInstruction OpField (ArgField x0 x1 x2) = Right (InstField x0 x1 x2)
-decodeInstruction OpTag ArgNone = Right InstTag
-decodeInstruction OpLambda (ArgLambda x0 x1) = Right (InstLambda x0 x1)
-decodeInstruction OpApply ArgNone = Right InstApply
-decodeInstruction OpMemoDelay (ArgMemoDelay x0 x1) = Right (InstMemoDelay x0 x1)
-decodeInstruction OpMemoForce (ArgMemoForce x0 x1) = Right (InstMemoForce x0 x1)
-decodeInstruction OpArrayBuild (ArgArrayBuild x0 x1) = Right (InstArrayBuild x0 x1)
-decodeInstruction OpArrayIndex ArgNone = Right InstArrayIndex
-decodeInstruction OpArrayView (ArgArrayView x0) = Right (InstArrayView x0)
-decodeInstruction OpRange (ArgRange x0 x1) = Right (InstRange x0 x1)
-decodeInstruction OpReduce (ArgReduce x0 x1) = Right (InstReduce x0 x1)
-decodeInstruction OpBarrier (ArgBarrier x0) = Right (InstBarrier x0)
-decodeInstruction OpAlloc (ArgAlloc x0) = Right (InstAlloc x0)
-decodeInstruction OpLoad (ArgLoad x0) = Right (InstLoad x0)
-decodeInstruction OpStore (ArgStore x0) = Right (InstStore x0)
-decodeInstruction OpExchange (ArgAtomic x0 x1) = Right (InstExchange x0 x1)
-decodeInstruction OpMma (ArgMma x0 x1) = Right (InstMma x0 x1)
-decodeInstruction OpArrayUpdate (ArgArrayUpdate x0) = Right (InstArrayUpdate x0)
-decodeInstruction OpShuffle (ArgShuffle x0) = Right (InstShuffle x0)
-decodeInstruction OpAsyncCopy (ArgAsyncCopy x0) = Right (InstAsyncCopy x0)
-decodeInstruction OpDup ArgNone = Right InstDup
-decodeInstruction OpDrop (ArgDrop x0) = Right (InstDrop x0)
-decodeInstruction OpIsUnique ArgNone = Right InstIsUnique
-decodeInstruction OpReset ArgNone = Right InstReset
-decodeInstruction OpReuse (ArgReuse x0 x1 x2) = Right (InstReuse x0 x1 x2)
-decodeInstruction OpHole (ArgHole x0) = Right (InstHole x0)
-decodeInstruction OpFrameOp (ArgFrame x0 x1) = Right (InstFrameOp x0 x1)
-decodeInstruction OpCall (ArgCall x0 x1) = Right (InstCall x0 x1)
-decodeInstruction OpTailCall (ArgCall x0 x1) = Right (InstTailCall x0 x1)
-decodeInstruction OpExtCall (ArgExtSym x0 x1) = Right (InstExtCall x0 x1)
-decodeInstruction OpReturn ArgNone = Right InstReturn
-decodeInstruction OpJump (ArgJump x0) = Right (InstJump x0)
-decodeInstruction OpCrash (ArgCrash x0 x1) = Right (InstCrash x0 x1)
-decodeInstruction OpUnreachable (ArgUnreachable x0) = Right (InstUnreachable x0)
-decodeInstruction o _ = Left ("mismatched argument for " ++ show o)
+decodeInstruction : Ty -> Op -> ArgPayload -> Either String Instruction
+decodeInstruction _ OpConst (ArgConst x0) = Right (InstConst x0)
+decodeInstruction _ OpParam (ArgParamSlot x0 x1) = Right (InstParam x0 x1)
+decodeInstruction _ OpAlu (ArgAlu x0) = Right (InstAlu x0)
+decodeInstruction _ OpCast (ArgCast x0) = Right (InstCast x0)
+decodeInstruction _ OpWhere ArgNone = Right InstWhere
+decodeInstruction _ OpGuard (ArgGuard x0 x1 x2) = Right (InstGuard x0 x1 x2)
+decodeInstruction _ OpJoin (ArgRegion x0) = Right (InstJoin x0)
+decodeInstruction _ OpLoop (ArgRegion x0) = Right (InstLoop x0)
+decodeInstruction _ OpSwitch (ArgSwitch x0 x1) = Right (InstSwitch x0 x1)
+decodeInstruction _ OpWait (ArgWait x0 x1) = Right (InstWait x0 x1)
+decodeInstruction _ OpCon (ArgCon x0 x1 x2) = Right (InstCon x0 x1 x2)
+decodeInstruction _ OpField (ArgField x0 x1 x2) = Right (InstField x0 x1 x2)
+decodeInstruction _ OpTag ArgNone = Right InstTag
+decodeInstruction _ OpLambda (ArgLambda x0 x1) = Right (InstLambda x0 x1)
+decodeInstruction _ OpApply ArgNone = Right InstApply
+decodeInstruction _ OpMemoDelay (ArgMemoDelay x0 x1) = Right (InstMemoDelay x0 x1)
+decodeInstruction _ OpMemoForce (ArgMemoForce x0 x1) = Right (InstMemoForce x0 x1)
+decodeInstruction _ OpArrayBuild (ArgArrayBuild x0 x1) = Right (InstArrayBuild x0 x1)
+decodeInstruction _ OpArrayIndex ArgNone = Right InstArrayIndex
+decodeInstruction _ OpArrayView (ArgArrayView x0) = Right (InstArrayView x0)
+decodeInstruction _ OpRange (ArgRange x0 x1) = Right (InstRange x0 x1)
+decodeInstruction t OpReduce (ArgReduce ac body) = case scalarStep ac t of
+  Just step => Right (InstReduce step body)
+  Nothing => Left "invalid reduction combiner for accumulator"
+decodeInstruction _ OpBarrier (ArgBarrier x0) = Right (InstBarrier x0)
+decodeInstruction _ OpAlloc (ArgAlloc x0) = Right (InstAlloc x0)
+decodeInstruction _ OpLoad (ArgLoad x0) = Right (InstLoad x0)
+decodeInstruction _ OpStore (ArgStore x0) = Right (InstStore x0)
+decodeInstruction _ OpExchange (ArgAtomic x0 x1) = Right (InstExchange x0 x1)
+decodeInstruction _ OpArrayUpdate (ArgArrayUpdate x0) = Right (InstArrayUpdate x0)
+decodeInstruction _ OpShuffle (ArgShuffle x0) = Right (InstShuffle x0)
+decodeInstruction _ OpAsyncCopy (ArgAsyncCopy x0) = Right (InstAsyncCopy x0)
+decodeInstruction _ OpDup ArgNone = Right InstDup
+decodeInstruction _ OpDrop (ArgDrop x0) = Right (InstDrop x0)
+decodeInstruction _ OpIsUnique ArgNone = Right InstIsUnique
+decodeInstruction _ OpReset ArgNone = Right InstReset
+decodeInstruction _ OpReuse (ArgReuse x0 x1 x2) = Right (InstReuse x0 x1 x2)
+decodeInstruction _ OpHole (ArgHole x0) = Right (InstHole x0)
+decodeInstruction _ OpFrameOp (ArgFrame x0 x1) = Right (InstFrameOp x0 x1)
+decodeInstruction _ OpCall (ArgCall x0 x1) = Right (InstCall x0 x1)
+decodeInstruction _ OpTailCall (ArgCall x0 x1) = Right (InstTailCall x0 x1)
+decodeInstruction _ OpExtCall (ArgExtSym x0 x1) = Right (InstExtCall x0 x1)
+decodeInstruction _ OpReturn ArgNone = Right InstReturn
+decodeInstruction _ OpJump (ArgJump x0) = Right (InstJump x0)
+decodeInstruction _ OpCrash (ArgCrash x0 x1) = Right (InstCrash x0 x1)
+decodeInstruction _ OpUnreachable (ArgUnreachable x0) = Right (InstUnreachable x0)
+decodeInstruction _ o _ = Left ("mismatched argument for " ++ show o)
 
 public export
 decodeNode : List Bits8 -> Either String (UOpNode, List Bits8)
@@ -664,7 +660,7 @@ decodeNode bs =
   bindE (decodeNat r4) $ \(hm, r5) =>
   bindE (decodeList decodeNat r5) $ \(srcs, r6) =>
   bindE (decodeArg r6) $ \(a, r7) =>
-  bindE (decodeInstruction op a) $ \ins =>
+  bindE (decodeInstruction t op a) $ \ins =>
   Right (MkUOpNode nid fl t hm srcs ins, r7)
 
 public export

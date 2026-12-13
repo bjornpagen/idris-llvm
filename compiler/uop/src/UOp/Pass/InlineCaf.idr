@@ -190,7 +190,7 @@ cafBodyOk table fg =
               (isBlockOp nd.op && nd.op /= OpMemoDelay && nd.op /= OpLoop
                 && not (table && nd.instr == InstAlloc AllocIOArray)) ||
               nd.op == OpLoad || nd.op == OpStore || nd.op == OpExchange ||
-              nd.op == OpBarrier || nd.op == OpMma || nd.op == OpShuffle || nd.op == OpAsyncCopy) fg.nodes
+              nd.op == OpBarrier || nd.op == OpShuffle || nd.op == OpAsyncCopy) fg.nodes
       work = any (\nd =>
               nd.op == OpCall || nd.op == OpTailCall || nd.op == OpLoop ||
               nd.op == OpExtCall) fg.nodes

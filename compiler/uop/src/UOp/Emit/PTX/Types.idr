@@ -228,42 +228,27 @@ ptxIntEqOpc W64 Signed raw =
   if interpBits W64 Signed raw == (-9223372036854775808) then "setp.eq.b64" else "setp.eq.s64"
 ptxIntEqOpc w s _ = "setp.eq" ++ ptxIntSuffix w s
 
-||| Algebraic reduction identity literal for `ac` and `sc`.
-||| For floating-point `AcAdd`, `-0.0` is the true IEEE-754 RN identity
-||| (`(-0.0) + (-0.0) = -0.0` and `(+0.0) + (-0.0) = +0.0`), so empty or
-||| identity-padded lanes never corrupt signed zero.
-||| For 32/64-bit integer bit-typed moves (`.b32`/`.b64`), hex encodings avoid
-||| `ptxas` signed-decimal boundary ambiguities.
-public export
-ptxIdentityLit : AcOp -> PtxScalarTy -> String
-ptxIdentityLit ac (PSFloat ft) =
-  let bits : Bits64 = case ac of
-                        AcMul => 0x3FF0000000000000
-                        AcMin => f64PosInfBits
-                        AcMax => f64NegInfBits
-                        _     => f64NegZeroBits
-  in if ft == PF64 then hexF64Bits bits else hexF32FromF64Bits bits
-ptxIdentityLit ac (PSInt w s) =
-  case ac of
-    AcMul => "1"
-    AcAnd => case (w, s) of
-               (W64, _)        => "0xffffffffffffffff"
-               (W32, _)        => "0xffffffff"
-               (_,   Signed)   => "0xffffffff"
-               (_,   Unsigned) => show (widthMod w - 1)
-    AcMin => case (w, s) of
-               (W64, Unsigned) => "0xffffffffffffffff"
-               (W32, Unsigned) => "0xffffffff"
-               (_,   Signed)   => show (widthSignBit w - 1)
-               (_,   Unsigned) => show (widthMod w - 1)
-    AcMax => case (w, s) of
-               (W64, Signed)   => "0x8000000000000000"
-               (W32, Signed)   => "0x80000000"
-               (_,   Signed)   => ptxIntLit w Signed (negate (widthSignBit w))
-               (_,   Unsigned) => "0"
-    _     => "0"
-ptxIdentityLit AcAnd PSBool = "1"
-ptxIdentityLit _     PSBool = "0"
+-- Only register types that can participate in a warp shuffle reach
+-- this boundary. Both warp and CTA levels use the same bit pattern.
+export
+ptxIdentityLit : FoldIdentity -> PtxScalarTy -> Maybe String
+ptxIdentityLit pad (PSFloat ft) = do
+  bits <- case pad of
+    MulOne => Just (the Bits64 0x3FF0000000000000)
+    NegativeZero => Just f64NegZeroBits
+    _ => Nothing
+  pure (if ft == PF64 then hexF64Bits bits else hexF32FromF64Bits bits)
+ptxIdentityLit pad (PSInt w s) =
+  let ones = if w == W64 then "0xffffffffffffffff" else "0xffffffff"
+  in case pad of
+    AddZero => Just "0"
+    NoBits => Just "0"
+    MulOne => Just "1"
+    AllBits => Just ones
+    DomainMax => Just (if s == Signed then show (widthSignBit w - 1) else ones)
+    DomainMin => Just (if s == Signed then ptxIntLit w Signed (negate (widthSignBit w)) else "0")
+    NegativeZero => Nothing
+ptxIdentityLit _ PSBool = Nothing
 
 -- 2. Pure Virtual Register Bank (Zero `.local` Declarations)
 
@@ -996,16 +981,6 @@ declareValidatedSharedAllocsP allocs st0 = foldl step st0 allocs
           st2 = addSharedDecl ("  .shared .align 16 .b8 " ++ a.sym ++ "[" ++ show a.bytes ++ "];") st1
           st3 = mov ".u64" ptr a.sym st2
       in bindP a.nodeId ptr ({ sharedBufs := SS.insert a.nodeId st3.sharedBufs } st3)
-
-||| Initialize register `dst` to the exact reduction identity for `(ac, sc)`.
-||| Uses `setp.ne.u32` for `PSBool` so illegal `mov.pred dst, imm` is unrepresentable.
-public export
-emitInitIdentityP : AcOp -> PtxScalarTy -> String -> PtxState -> PtxState
-emitInitIdentityP ac PSBool dst st =
-  let imm = ptxIdentityLit ac PSBool
-  in op3 "setp.ne.u32" dst imm "0" st
-emitInitIdentityP ac sc dst st =
-  mov (ptxScalarMoveTy sc) dst (ptxIdentityLit ac sc) st
 
 public export
 ptxCombineSupported : AcOp -> PtxScalarTy -> Bool

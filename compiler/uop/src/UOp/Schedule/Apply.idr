@@ -4,6 +4,7 @@
 ||| gives no permission to reorder a floating-point reduction.
 module UOp.Schedule.Apply
 
+import Data.Bits
 import Data.List
 import Data.Nat
 import UOp.Arena
@@ -12,7 +13,6 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import UOp.Pass.TailLoop
 import UOp.Schedule.Spec
 
 %default total
@@ -145,171 +145,304 @@ public export
                        onlineRun (0, 0, 0) xs = (length xs, maxList 0 xs, sumGaps (maxList 0 xs) xs)
 onlineRescaleSound xs = onlineRunInv [] xs 0 ALNil
 
-emitUnitReturn : RegionId -> FnGraph -> (UOpId, FnGraph)
-emitUnitReturn r fg =
-  let (uc, fg1) = appendFreshNode 0 TUnit r [] (InstConst CUnit) fg
-  in appendFreshNode 0 TUnit r [uc] InstReturn fg1
-
-emitZeroConstFor : Ty -> RegionId -> FnGraph -> (UOpId, FnGraph)
-emitZeroConstFor TF64 r fg = appendFreshNode 0 TF64 r [] (InstConst (CF64 f64PosZeroBits)) fg
-emitZeroConstFor (TInt w s) r fg = appendFreshNode 0 (TInt w s) r [] (InstConst (CBits w s 0)) fg
-emitZeroConstFor t r fg =
-  -- For TF32/TF16/TBF16, narrow from TF64 0.0 so `verifyFn` passes strictly!
-  let (z64, fg1) = appendFreshNode 0 TF64 r [] (InstConst (CF64 f64PosZeroBits)) fg
-  in appendFreshNode 0 t r [z64] (InstCast CastNumNarrow) fg1
-
-mulAluFor : Ty -> AluOp
-mulAluFor t = if isFloatTy t then AluFMul else AluMul
-
-addAluFor : Ty -> AluOp
-addAluFor t = if isFloatTy t then AluFAdd else AluAdd
-
-||| Build a verified baseline GEMM `FnGraph`: `C[i*N + j] = sum_{k<K} A[i*K + k] * B[k*N + j]`.
+-- Array kernels and scheduled kernels use one state thread. Only the
+-- instruction emitters can mint references. The type and the reduction
+-- index's region are erased once the corresponding instructions exist.
 public export
-mkGemmGraph : String -> Ty -> (m, n, k : Nat) -> FnGraph
-mkGemmGraph nm elemTy m n k =
-  let arrT = TLArray 1 elemTy
-      fg0  = MkFnGraph nm [(arrT, Borrow), (arrT, Borrow), (arrT, Borrow)] TUnit 0 [] []
-      (pA,  f1) = appendFreshNode 0 arrT  0 [] (InstParam 0 Borrow) fg0
-      (pB,  f2) = appendFreshNode 0 arrT  0 [] (InstParam 1 Borrow) f1
-      (pC,  f3) = appendFreshNode 0 arrT  0 [] (InstParam 2 Borrow) f2
-      (cM,  f4) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast m))) f3
-      (cN,  f5) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast n))) f4
-      (cK,  f6) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast k))) f5
-      -- Region 1: outer M range (`pI`)
-      (pI,  f7) = appendFreshNode 0 i64Ty 1 [] (InstParam 0 Borrow) f6
-      -- Region 2: inner N range (`pJ`)
-      (pJ,  f8) = appendFreshNode 0 i64Ty 2 [] (InstParam 0 Borrow) f7
-      (z0,  f9) = emitZeroConstFor elemTy 2 f8
-      -- Region 3: K reduction (`pK`)
-      (pK, f10) = appendFreshNode 0 i64Ty 3 [] (InstParam 0 Borrow) f9
-      (iK, f11) = appendFreshNode 0 i64Ty 3 [pI, cK] (InstAlu AluMul) f10
-      (aIx,f12) = appendFreshNode 0 i64Ty 3 [iK, pK] (InstAlu AluAdd) f11
-      (aV, f13) = appendFreshNode 0 elemTy 3 [pA, aIx] (InstLoad LoadBorrow) f12
-      (kN, f14) = appendFreshNode 0 i64Ty 3 [pK, cN] (InstAlu AluMul) f13
-      (bIx,f15) = appendFreshNode 0 i64Ty 3 [kN, pJ] (InstAlu AluAdd) f14
-      (bV, f16) = appendFreshNode 0 elemTy 3 [pB, bIx] (InstLoad LoadBorrow) f15
-      (pr, f17) = appendFreshNode 0 elemTy 3 [aV, bV] (InstAlu (mulAluFor elemTy)) f16
-      (r3t,f18) = appendFreshNode 0 TUnit 3 [pr] InstReturn f17
-      -- Finish Region 2: reduce K, store C[i*N + j]
-      (red,f19) = appendFreshNode 0 elemTy 2 [cK, z0] (InstReduce AcAdd 3) f18
-      (iN, f20) = appendFreshNode 0 i64Ty 2 [pI, cN] (InstAlu AluMul) f19
-      (cIx,f21) = appendFreshNode 0 i64Ty 2 [iN, pJ] (InstAlu AluAdd) f20
-      (stC,f22) = appendFreshNode 0 TUnit 2 [pC, cIx, red] (InstStore StoreRaw) f21
-      (r2t,f23) = emitUnitReturn 2 f22
-      -- Finish Region 1: N range
-      (rnN,f24) = appendFreshNode 0 TUnit 1 [cN] (InstRange AxisLoop 2) f23
-      (r1t,f25) = emitUnitReturn 1 f24
-      -- Finish Region 0: M range
-      (rnM,f26) = appendFreshNode 0 TUnit 0 [cM] (InstRange AxisLoop 1) f25
-      (r0t,f27) = emitUnitReturn 0 f26
-      rgns = [ MkRegionNode 0 Nothing  RgnFnBody     [pA, pB, pC] [rnM]      r0t
-             , MkRegionNode 1 (Just 0) RgnRangeBody  [pI]         [rnN]      r1t
-             , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ]         [red, stC] r2t
-             , MkRegionNode 3 (Just 2) RgnReduceBody [pK]         [aV, bV]   r3t ]
-  in { regions := rgns } f27
+i32T : Ty
+i32T = TInt W32 Signed
 
-||| Build a verified baseline unfused GEMM + Bias + ReLU `FnGraph` with two loops.
-public export
-mkGemmBiasReluGraph : String -> Ty -> (m, n, k : Nat) -> FnGraph
-mkGemmBiasReluGraph nm elemTy m n k =
-  let arrT = TLArray 1 elemTy
-      fg0  = MkFnGraph nm [(arrT, Borrow), (arrT, Borrow), (arrT, Borrow), (arrT, Borrow)] TUnit 0 [] []
-      (pA,   f1) = appendFreshNode 0 arrT  0 [] (InstParam 0 Borrow) fg0
-      (pB,   f2) = appendFreshNode 0 arrT  0 [] (InstParam 1 Borrow) f1
-      (pC,   f3) = appendFreshNode 0 arrT  0 [] (InstParam 2 Borrow) f2
-      (pBi,  f4) = appendFreshNode 0 arrT  0 [] (InstParam 3 Borrow) f3
-      (cM,   f5) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast m))) f4
-      (cN,   f6) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast n))) f5
-      (cK,   f7) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast k))) f6
-      -- Loop 1 (Regions 1, 2, 3): GEMM -> C
-      (pI,   f8) = appendFreshNode 0 i64Ty 1 [] (InstParam 0 Borrow) f7
-      (pJ,   f9) = appendFreshNode 0 i64Ty 2 [] (InstParam 0 Borrow) f8
-      (z0,  f10) = emitZeroConstFor elemTy 2 f9
-      (pK,  f11) = appendFreshNode 0 i64Ty 3 [] (InstParam 0 Borrow) f10
-      (iK,  f12) = appendFreshNode 0 i64Ty 3 [pI, cK] (InstAlu AluMul) f11
-      (aIx, f13) = appendFreshNode 0 i64Ty 3 [iK, pK] (InstAlu AluAdd) f12
-      (aV,  f14) = appendFreshNode 0 elemTy 3 [pA, aIx] (InstLoad LoadBorrow) f13
-      (kN,  f15) = appendFreshNode 0 i64Ty 3 [pK, cN] (InstAlu AluMul) f14
-      (bIx, f16) = appendFreshNode 0 i64Ty 3 [kN, pJ] (InstAlu AluAdd) f15
-      (bV,  f17) = appendFreshNode 0 elemTy 3 [pB, bIx] (InstLoad LoadBorrow) f16
-      (pr,  f18) = appendFreshNode 0 elemTy 3 [aV, bV] (InstAlu (mulAluFor elemTy)) f17
-      (r3t, f19) = appendFreshNode 0 TUnit 3 [pr] InstReturn f18
-      (red, f20) = appendFreshNode 0 elemTy 2 [cK, z0] (InstReduce AcAdd 3) f19
-      (iN,  f21) = appendFreshNode 0 i64Ty 2 [pI, cN] (InstAlu AluMul) f20
-      (cIx, f22) = appendFreshNode 0 i64Ty 2 [iN, pJ] (InstAlu AluAdd) f21
-      (stC, f23) = appendFreshNode 0 TUnit 2 [pC, cIx, red] (InstStore StoreRaw) f22
-      (r2t, f24) = emitUnitReturn 2 f23
-      (rnN, f25) = appendFreshNode 0 TUnit 1 [cN] (InstRange AxisLoop 2) f24
-      (r1t, f26) = emitUnitReturn 1 f25
-      (rnM, f27) = appendFreshNode 0 TUnit 0 [cM] (InstRange AxisLoop 1) f26
-      -- Loop 2 (Regions 4, 5): Unfused Bias + ReLU epilogue over C
-      (eI,  f28) = appendFreshNode 0 i64Ty 4 [] (InstParam 0 Borrow) f27
-      (eJ,  f29) = appendFreshNode 0 i64Ty 5 [] (InstParam 0 Borrow) f28
-      (eiN, f30) = appendFreshNode 0 i64Ty 5 [eI, cN] (InstAlu AluMul) f29
-      (ecIx,f31) = appendFreshNode 0 i64Ty 5 [eiN, eJ] (InstAlu AluAdd) f30
-      (ldC, f32) = appendFreshNode 0 elemTy 5 [pC, ecIx] (InstLoad LoadBorrow) f31
-      (ldB, f33) = appendFreshNode 0 elemTy 5 [pBi, eJ]  (InstLoad LoadBorrow) f32
-      (addB,f34) = appendFreshNode 0 elemTy 5 [ldC, ldB] (InstAlu (addAluFor elemTy)) f33
-      (zR,  f35) = emitZeroConstFor elemTy 5 f34
-      (relu,f36) = appendFreshNode 0 elemTy 5 [addB, zR] (InstAlu AluMax) f35
-      (stE, f37) = appendFreshNode 0 TUnit 5 [pC, ecIx, relu] (InstStore StoreRaw) f36
-      (r5t, f38) = emitUnitReturn 5 f37
-      (enN, f39) = appendFreshNode 0 TUnit 4 [cN] (InstRange AxisLoop 5) f38
-      (r4t, f40) = emitUnitReturn 4 f39
-      (enM, f41) = appendFreshNode 0 TUnit 0 [cM] (InstRange AxisLoop 4) f40
-      (r0t, f42) = emitUnitReturn 0 f41
-      rgns = [ MkRegionNode 0 Nothing  RgnFnBody     [pA, pB, pC, pBi] [rnM, enM]      r0t
-             , MkRegionNode 1 (Just 0) RgnRangeBody  [pI]              [rnN]           r1t
-             , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ]              [red, stC]      r2t
-             , MkRegionNode 3 (Just 2) RgnReduceBody [pK]              [aV, bV]        r3t
-             , MkRegionNode 4 (Just 0) RgnRangeBody  [eI]              [enN]           r4t
-             , MkRegionNode 5 (Just 4) RgnRangeBody  [eJ]              [ldC, ldB, stE] r5t ]
-  in { regions := rgns } f42
+export
+data Operand : Ty -> Type where
+  Result : UOpId -> Operand t
 
-||| Build a verified baseline 2-pass Row-Reduction `FnGraph` (Softmax / LayerNorm):
-|||   Pass 1: `m = Reduce AcMax(cols, 0, \c => X[row*cols + c])`
-|||   Pass 2: `d = Reduce AcAdd(cols, 0, \c => if float then exp(X[...] - m) else m - X[...])`
-|||   Store `out[row] = d`.
-public export
-mkTwoPassReduceGraph : String -> Ty -> (rows, cols : Nat) -> FnGraph
-mkTwoPassReduceGraph nm elemTy rows cols =
-  let arrT = TLArray 1 elemTy
-      fg0  = MkFnGraph nm [(arrT, Borrow), (arrT, Borrow)] TUnit 0 [] []
-      (pX,   f1) = appendFreshNode 0 arrT  0 [] (InstParam 0 Borrow) fg0
-      (pOut, f2) = appendFreshNode 0 arrT  0 [] (InstParam 1 Borrow) f1
-      (cR,   f3) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast rows))) f2
-      (cC,   f4) = appendFreshNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed (cast cols))) f3
-      -- Region 1: row range (`pRow`)
-      (pRow, f5) = appendFreshNode 0 i64Ty 1 [] (InstParam 0 Borrow) f4
-      (rOff, f6) = appendFreshNode 0 i64Ty 1 [pRow, cC] (InstAlu AluMul) f5
-      (zM,   f7) = emitZeroConstFor elemTy 1 f6
-      (zS,   f8) = emitZeroConstFor elemTy 1 f7
-      -- Region 2: Pass 1 max reduction (`pC1`)
-      (pC1,  f9) = appendFreshNode 0 i64Ty 2 [] (InstParam 0 Borrow) f8
-      (ix1, f10) = appendFreshNode 0 i64Ty 2 [rOff, pC1] (InstAlu AluAdd) f9
-      (ld1, f11) = appendFreshNode 0 elemTy 2 [pX, ix1] (InstLoad LoadBorrow) f10
-      (r2t, f12) = appendFreshNode 0 TUnit 2 [ld1] InstReturn f11
-      (rMax,f13) = appendFreshNode 0 elemTy 1 [cC, zM] (InstReduce AcMax 2) f12
-      -- Region 3: Pass 2 shifted-sum / exp-sum reduction (`pC2`)
-      (pC2, f14) = appendFreshNode 0 i64Ty 3 [] (InstParam 0 Borrow) f13
-      (ix2, f15) = appendFreshNode 0 i64Ty 3 [rOff, pC2] (InstAlu AluAdd) f14
-      (ld2, f16) = appendFreshNode 0 elemTy 3 [pX, ix2] (InstLoad LoadBorrow) f15
-      (val2,f17) = if isFloatTy elemTy
-                     then let (df, fa) = appendFreshNode 0 elemTy 3 [ld2, rMax] (InstAlu AluFSub) f16
-                          in appendFreshNode 0 elemTy 3 [df] (InstAlu AluExp) fa
-                     else appendFreshNode 0 elemTy 3 [rMax, ld2] (InstAlu AluSub) f16
-      (r3t, f18) = appendFreshNode 0 TUnit 3 [val2] InstReturn f17
-      (rSum,f19) = appendFreshNode 0 elemTy 1 [cC, zS] (InstReduce AcAdd 3) f18
-      (stO, f20) = appendFreshNode 0 TUnit 1 [pOut, pRow, rSum] (InstStore StoreRaw) f19
-      (r1t, f21) = emitUnitReturn 1 f20
-      (rngR,f22) = appendFreshNode 0 TUnit 0 [cR] (InstRange AxisLoop 1) f21
-      (r0t, f23) = emitUnitReturn 0 f22
-      rgns = [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pOut] [rngR]          r0t
-             , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow]     [rMax, rSum, stO] r1t
-             , MkRegionNode 2 (Just 1) RgnReduceBody [pC1]      [ld1]           r2t
-             , MkRegionNode 3 (Just 1) RgnReduceBody [pC2]      [ld2]           r3t ]
-  in { regions := rgns } f23
+export
+data IndexParam : RegionId -> Type where
+  Counter : UOpId -> IndexParam r
+
+export
+(.ref) : Operand t -> UOpId
+(.ref) (Result u) = u
+
+export
+(.counter) : IndexParam r -> UOpId
+(.counter) (Counter u) = u
+
+record GraphAcc where
+  constructor MkGraphAcc
+  nextId   : UOpId
+  nodesRev : List UOpNode
+
+export
+data BuildM : Type -> Type where
+  MkBuildM : (GraphAcc -> (a, GraphAcc)) -> BuildM a
+
+runBuildM : BuildM a -> (a, List UOpNode)
+runBuildM (MkBuildM f) =
+  let (x, st) = f (MkGraphAcc 0 [])
+  in (x, reverse st.nodesRev)
+
+export
+Functor BuildM where
+  map g (MkBuildM f) = MkBuildM (\s => let (a, s1) = f s in (g a, s1))
+
+export
+Applicative BuildM where
+  pure x = MkBuildM (\s => (x, s))
+  (MkBuildM ff) <*> (MkBuildM fa) = MkBuildM $ \s =>
+    let (g, s1) = ff s
+        (a, s2) = fa s1
+    in (g a, s2)
+
+export
+Monad BuildM where
+  (MkBuildM fa) >>= k = MkBuildM $ \s =>
+    let (a, s1) = fa s
+        MkBuildM fb = k a
+    in fb s1
+
+fresh : (UOpId -> UOpNode) -> BuildM UOpId
+fresh node = MkBuildM $ \st =>
+  let nid = st.nextId
+  in (nid, MkGraphAcc (S nid) (node nid :: st.nodesRev))
+
+emitNode : Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> BuildM UOpId
+emitNode fl ty r src ins = fresh $ \u => MkUOpNode u fl ty r src ins
+
+export
+emitParam : Nat -> OwnershipMode -> Ty -> RegionId -> BuildM UOpId
+emitParam slot mode ty r = emitNode 0 ty r [] (InstParam slot mode)
+
+export
+emitI64 : Integer -> RegionId -> BuildM UOpId
+emitI64 v r = emitNode 0 i64Ty r [] (InstConst (CBits W64 Signed (maskBits W64 v)))
+
+export
+emitU64 : Integer -> RegionId -> BuildM UOpId
+emitU64 v r = emitNode 0 (TInt W64 Unsigned) r [] (InstConst (CBits W64 Unsigned (maskBits W64 v)))
+
+export
+emitU32 : Integer -> RegionId -> BuildM UOpId
+emitU32 v r = emitNode 0 (TInt W32 Unsigned) r [] (InstConst (CBits W32 Unsigned (maskBits W32 v)))
+
+export
+extent : Nat -> RegionId -> BuildM (Operand (TInt W64 Signed))
+extent n r = Result <$> emitI64 (cast n) r
+
+export
+extentParam : Nat -> RegionId -> BuildM (Operand (TInt W64 Signed))
+extentParam slot r = Result <$> emitParam slot Borrow i64Ty r
+
+export
+int32 : Integer -> RegionId -> BuildM (Operand (TInt W32 Signed))
+int32 v r = Result <$> emitNode 0 i32T r [] (InstConst (CBits W32 Signed (maskBits W32 v)))
+
+export
+reductionIndex : (body : RegionId) -> BuildM (IndexParam body)
+reductionIndex body = Counter <$> emitParam 0 Borrow i64Ty body
+
+export
+emitBool : Bool -> RegionId -> BuildM UOpId
+emitBool b r = emitNode 0 TBool r [] (InstConst (CBool b))
+
+export
+emitFloatBits : Ty -> Bits64 -> RegionId -> BuildM UOpId
+emitFloatBits TF64 bits r = emitNode 0 TF64 r [] (InstConst (CF64 bits))
+emitFloatBits ty   bits r = do
+  c64 <- emitNode 0 TF64 r [] (InstConst (CF64 bits))
+  emitNode 0 ty r [c64] (InstCast CastNumNarrow)
+
+export
+floatValue : (t : Ty) -> {auto 0 flt : IsArithFloat t} -> Bits64 -> RegionId -> BuildM (Operand t)
+floatValue t bits r = Result <$> emitFloatBits t bits r
+
+export
+emitZero : (t : Ty) -> {auto 0 ok : ReduceTyping AcAdd t} -> RegionId -> BuildM (Operand t)
+emitZero (TInt w s) r = Result <$> emitNode 0 (TInt w s) r [] (InstConst (CBits w s 0))
+emitZero t r = Result <$> emitFloatBits t f64PosZeroBits r
+
+export
+emitAlu : AluOp -> Ty -> RegionId -> List UOpId -> BuildM UOpId
+emitAlu op ty r srcs = emitNode 0 ty r srcs (InstAlu op)
+
+export
+emitCast : CastOp -> Ty -> RegionId -> UOpId -> BuildM UOpId
+emitCast cop ty r src = emitNode 0 ty r [src] (InstCast cop)
+
+export
+emitWhere : Ty -> RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
+emitWhere ty r cond tVal fVal = emitNode 0 ty r [cond, tVal, fVal] InstWhere
+
+export
+emitBoolAnd : RegionId -> UOpId -> UOpId -> BuildM UOpId
+emitBoolAnd r a b = do
+  cFalse <- emitBool False r
+  emitWhere TBool r a b cFalse
+
+export
+emitLoad : Ty -> RegionId -> UOpId -> UOpId -> BuildM UOpId
+emitLoad ty r buf ix = emitNode 0 ty r [buf, ix] (InstLoad LoadBorrow)
+
+export
+emitStore : RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
+emitStore r buf ix val = emitNode 0 TUnit r [buf, ix, val] (InstStore StoreRaw)
+
+export
+emitRange : Bits16 -> AxisKind -> RegionId -> UOpId -> RegionId -> BuildM UOpId
+emitRange fl ax r ext bodyR = emitNode fl TUnit r [ext] (InstRange ax bodyR)
+
+emitReturn : RegionId -> UOpId -> BuildM UOpId
+emitReturn r val = emitNode 0 TUnit r [val] InstReturn
+
+export
+emitUnitRet : RegionId -> BuildM UOpId
+emitUnitRet r = do
+  u <- emitNode 0 TUnit r [] (InstConst CUnit)
+  emitReturn r u
+
+export
+buildFnGraph : String -> List (Ty, OwnershipMode) -> Ty -> BuildM (List RegionNode) -> FnGraph
+buildFnGraph nm ps retT body =
+  let (rgns, ns) = runBuildM body
+  in MkFnGraph nm ps retT 0 ns rgns
+
+export
+aluValue : AluOp -> (t : Ty) -> RegionId -> List UOpId -> BuildM (Operand t)
+aluValue op t r src = Result <$> emitAlu op t r src
+
+export
+whereValue : (t : Ty) -> RegionId -> UOpId -> UOpId -> UOpId -> BuildM (Operand t)
+whereValue t r cond yes no = Result <$> emitWhere t r cond yes no
+
+export
+loadValue : (t : Ty) -> RegionId -> UOpId -> UOpId -> BuildM (Operand t)
+loadValue t r buf ix = Result <$> emitLoad t r buf ix
+
+||| Close the body and emit its parent together. The index belongs to this
+||| body. Its return and the seed have one type, which determines the result.
+export
+emitReduce : Bits16 -> (ac : AcOp) -> {t : Ty} -> {auto 0 ok : ReduceTyping ac t} ->
+             RegionId -> Operand (TInt W64 Signed) -> Operand t -> (body : RegionId) ->
+             IndexParam body -> List UOpId -> Operand t -> BuildM (Operand t, RegionNode)
+emitReduce fl ac {t} {ok} parent count seed body ix stmts element = do
+  ret <- emitReturn body element.ref
+  result <- fresh $ \u => mkReduction u fl ac t {ok} parent count.ref seed.ref body
+  pure (Result result, MkRegionNode body (Just parent) RgnReduceBody [ix.counter] stmts ret)
+
+-- Both matrix builders have exactly this loop nest and arithmetic.
+-- The optional second pass owns a separate parameter and range.
+gemmLoop : (t : Ty) -> {auto 0 ok : ReduceTyping AcAdd t} ->
+           UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> Operand (TInt W64 Signed) ->
+           BuildM (UOpId, List RegionNode)
+gemmLoop t a b c rows cols inner = do
+  i <- emitParam 0 Borrow i64Ty 1
+  j <- emitParam 0 Borrow i64Ty 2
+  seed <- emitZero t 2
+  k <- reductionIndex 3
+  iK <- emitAlu AluMul i64Ty 3 [i, inner.ref]
+  ai <- emitAlu AluAdd i64Ty 3 [iK, k.counter]
+  av <- emitLoad t 3 a ai
+  kN <- emitAlu AluMul i64Ty 3 [k.counter, cols]
+  bi <- emitAlu AluAdd i64Ty 3 [kN, j]
+  bv <- emitLoad t 3 b bi
+  product <- aluValue (if isFloatTy t then AluFMul else AluMul) t 3 [av, bv]
+  (dot, body) <- emitReduce 0 AcAdd 2 inner seed 3 k [av, bv] product
+  iN <- emitAlu AluMul i64Ty 2 [i, cols]
+  ci <- emitAlu AluAdd i64Ty 2 [iN, j]
+  store <- emitStore 2 c ci dot.ref
+  endJ <- emitUnitRet 2
+  js <- emitRange 0 AxisLoop 1 cols 2
+  endI <- emitUnitRet 1
+  is <- emitRange 0 AxisLoop 0 rows 1
+  pure (is, [ MkRegionNode 1 (Just 0) RgnRangeBody [i] [js] endI
+            , MkRegionNode 2 (Just 1) RgnRangeBody [j] [dot.ref, store] endJ
+            , body ])
+
+||| Row-major multiplication with a zero seed and ordered scalar arithmetic.
+export
+mkGemmGraph : String -> (t : Ty) -> {auto 0 ok : ReduceTyping AcAdd t} ->
+              (m, n, k : Nat) -> FnGraph
+mkGemmGraph nm t m n k =
+  let arr = (TLArray 1 t, Borrow)
+  in buildFnGraph nm [arr, arr, arr] TUnit $ do
+       a <- emitParam 0 Borrow (fst arr) 0
+       b <- emitParam 1 Borrow (fst arr) 0
+       c <- emitParam 2 Borrow (fst arr) 0
+       rows <- emitI64 (cast m) 0
+       cols <- emitI64 (cast n) 0
+       inner <- extent k 0
+       (outer, nest) <- gemmLoop t a b c rows cols inner
+       done <- emitUnitRet 0
+       pure (MkRegionNode 0 Nothing RgnFnBody [a,b,c] [outer] done :: nest)
+
+||| Matrix multiplication followed by a separate bias and ReLU pass.
+export
+mkGemmBiasReluGraph : String -> (t : Ty) -> {auto 0 ok : ReduceTyping AcAdd t} ->
+                      (m, n, k : Nat) -> FnGraph
+mkGemmBiasReluGraph nm t m n k =
+  let arr = (TLArray 1 t, Borrow)
+  in buildFnGraph nm [arr, arr, arr, arr] TUnit $ do
+       a <- emitParam 0 Borrow (fst arr) 0
+       b <- emitParam 1 Borrow (fst arr) 0
+       c <- emitParam 2 Borrow (fst arr) 0
+       bias <- emitParam 3 Borrow (fst arr) 0
+       rows <- emitI64 (cast m) 0
+       cols <- emitI64 (cast n) 0
+       inner <- extent k 0
+       (outer, nest) <- gemmLoop t a b c rows cols inner
+       i <- emitParam 0 Borrow i64Ty 4
+       j <- emitParam 0 Borrow i64Ty 5
+       row <- emitAlu AluMul i64Ty 5 [i, cols]
+       ci <- emitAlu AluAdd i64Ty 5 [row, j]
+       cv <- emitLoad t 5 c ci
+       bv <- emitLoad t 5 bias j
+       sum <- emitAlu (if isFloatTy t then AluFAdd else AluAdd) t 5 [cv, bv]
+       z <- emitZero t 5
+       relu <- emitAlu AluMax t 5 [sum, z.ref]
+       store <- emitStore 5 c ci relu
+       endJ <- emitUnitRet 5
+       js <- emitRange 0 AxisLoop 4 cols 5
+       endI <- emitUnitRet 4
+       is <- emitRange 0 AxisLoop 0 rows 4
+       done <- emitUnitRet 0
+       pure (MkRegionNode 0 Nothing RgnFnBody [a,b,c,bias] [outer,is] done :: nest ++
+             [ MkRegionNode 4 (Just 0) RgnRangeBody [i] [js] endI
+             , MkRegionNode 5 (Just 4) RgnRangeBody [j] [cv,bv,store] endJ ])
+
+||| Row maximum seeded with zero, followed by a sum of exp(x - max)
+||| for floats or a sum of max - x for integers.
+export
+mkTwoPassReduceGraph : String -> (t : Ty) -> {auto 0 add : ReduceTyping AcAdd t} ->
+                       {auto 0 top : ReduceTyping AcMax t} -> (rows, cols : Nat) -> FnGraph
+mkTwoPassReduceGraph nm t rows cols =
+  let arr = (TLArray 1 t, Borrow)
+  in buildFnGraph nm [arr,arr] TUnit $ do
+       x <- emitParam 0 Borrow (fst arr) 0
+       dst <- emitParam 1 Borrow (fst arr) 0
+       m <- emitI64 (cast rows) 0
+       n <- extent cols 0
+       i <- emitParam 0 Borrow i64Ty 1
+       row <- emitAlu AluMul i64Ty 1 [i,n.ref]
+       z <- emitZero t 1
+       j <- reductionIndex 2
+       ix <- emitAlu AluAdd i64Ty 2 [row,j.counter]
+       v <- loadValue t 2 x ix
+       (largest, first) <- emitReduce 0 AcMax 1 n z 2 j [v.ref] v
+       k <- reductionIndex 3
+       iy <- emitAlu AluAdd i64Ty 3 [row,k.counter]
+       w <- emitLoad t 3 x iy
+       term <- if isFloatTy t
+                 then do d <- emitAlu AluFSub t 3 [w,largest.ref]
+                         aluValue AluExp t 3 [d]
+                 else aluValue AluSub t 3 [largest.ref,w]
+       (totalSum, second) <- emitReduce 0 AcAdd 1 n z 3 k [w] term
+       store <- emitStore 1 dst i totalSum.ref
+       endI <- emitUnitRet 1
+       outer <- emitRange 0 AxisLoop 0 m 1
+       done <- emitUnitRet 0
+       pure [ MkRegionNode 0 Nothing RgnFnBody [x,dst] [outer] done
+            , MkRegionNode 1 (Just 0) RgnRangeBody [i] [largest.ref,totalSum.ref,store] endI
+            , first, second ]
 
 ||| Build a small bit-exact executable `i64` `FnGraph` for `UOp.Eval.runFn` differential parity!
 public export

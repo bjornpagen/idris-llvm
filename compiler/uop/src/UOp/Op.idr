@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Closed 45-op Scoped-Region UOp opcode algebra, single-source sub-enum codecs,
+||| Closed 44-op Scoped-Region UOp opcode algebra, single-source sub-enum codecs,
 ||| data-driven ALU/Cast/Guard typing rules, and zero-exception role/purity tables.
 |||
 ||| Every `RolePure` opcode is unconditionally pure, total, non-allocating, and
@@ -8,6 +8,7 @@
 ||| `OpHole`; `TReuseTok` is minted exclusively by `OpReset`).
 module UOp.Op
 
+import Data.Bits
 import Data.List
 import Data.Maybe
 import Decidable.Equality
@@ -16,7 +17,7 @@ import UOp.Types
 
 %default total
 
-||| Closed 45-op opcode set (hard cap <= 45).
+||| Closed 44-op opcode set (hard cap <= 45).
 public export
 data Op
   -- Group 1: Values & Pure Scalar (5)
@@ -45,7 +46,7 @@ data Op
   | OpApply
   | OpMemoDelay
   | OpMemoForce
-  -- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Hardware Primitives (14)
+  -- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Hardware Primitives (13)
   | OpArrayBuild
   | OpArrayIndex
   | OpArrayView
@@ -56,7 +57,6 @@ data Op
   | OpLoad
   | OpStore
   | OpExchange
-  | OpMma
   | OpArrayUpdate
   | OpShuffle
   | OpAsyncCopy
@@ -106,7 +106,6 @@ opCode OpAlloc       = 29
 opCode OpLoad        = 30
 opCode OpStore       = 31
 opCode OpExchange    = 32
-opCode OpMma         = 33
 opCode OpArrayUpdate = 34
 opCode OpShuffle     = 35
 opCode OpAsyncCopy   = 36
@@ -154,7 +153,6 @@ opFromCode 29 = Just OpAlloc
 opFromCode 30 = Just OpLoad
 opFromCode 31 = Just OpStore
 opFromCode 32 = Just OpExchange
-opFromCode 33 = Just OpMma
 opFromCode 34 = Just OpArrayUpdate
 opFromCode 35 = Just OpShuffle
 opFromCode 36 = Just OpAsyncCopy
@@ -207,7 +205,6 @@ opName OpAlloc       = "alloc"
 opName OpLoad        = "load"
 opName OpStore       = "store"
 opName OpExchange    = "exchange"
-opName OpMma         = "mma"
 opName OpArrayUpdate = "array_update"
 opName OpShuffle     = "shuffle"
 opName OpAsyncCopy   = "async_copy"
@@ -259,7 +256,6 @@ parseOpName "alloc"        = Just OpAlloc
 parseOpName "load"         = Just OpLoad
 parseOpName "store"        = Just OpStore
 parseOpName "exchange"     = Just OpExchange
-parseOpName "mma"          = Just OpMma
 parseOpName "array_update" = Just OpArrayUpdate
 parseOpName "shuffle"      = Just OpShuffle
 parseOpName "async_copy"   = Just OpAsyncCopy
@@ -281,7 +277,7 @@ allOps =
   , OpGuard, OpCrash, OpUnreachable, OpWait
   , OpCon, OpField, OpTag, OpLambda, OpApply, OpMemoDelay, OpMemoForce
   , OpArrayBuild, OpArrayIndex, OpArrayView, OpRange, OpReduce, OpBarrier
-  , OpAlloc, OpLoad, OpStore, OpExchange, OpMma, OpArrayUpdate
+  , OpAlloc, OpLoad, OpStore, OpExchange, OpArrayUpdate
   , OpShuffle, OpAsyncCopy
   , OpDup, OpDrop, OpIsUnique, OpReset, OpReuse, OpHole, OpFrameOp
   , OpExtCall
@@ -582,7 +578,7 @@ aluArity _           = 2
 ||| Floating-point types that support hardware scalar arithmetic and IEEE/LLVM
 ||| float conversions (`half`, `bfloat`, `float`, `double`). Packed 8-bit FP8
 ||| encodings (`TF8E4M3`, `TF8E5M2`) lower as `i8`/`uchar` storage bits and
-||| enter arithmetic only via `CastBitcast` or `OpMma`.
+||| enter arithmetic via `CastBitcast` or scheduled hardware contractions.
 public export
 data IsArithFloat : Ty -> Type where
   AFF16  : IsArithFloat TF16
@@ -1367,6 +1363,190 @@ decideReduceTyping AcOr  TBool = Just ReduceOr
 decideReduceTyping AcXor TBool = Just ReduceXor
 decideReduceTyping _ _ = Nothing
 
+-- Canonical zero-collision Bits16 NodeFlags arithmetic permission constants.
+-- Each bit grants one orthogonal relaxation; none implies another.
+
+||| Node flag bit 9 (`512`): FMA contraction ONLY.
+||| Does NOT authorize reduction reassociation, hardware MMA, group-scale
+||| factoring, approximate math, or accumulator widening.
+public export
+nfFpContractFlag : Bits16
+nfFpContractFlag = 512
+
+||| Node flag bit 12 (`4096`): associative reduction reordering ONLY.
+||| Does NOT authorize FMA contraction, hardware MMA, group-scale factoring,
+||| approximate math, or accumulator widening.
+public export
+nfReduceReassocFlag : Bits16
+nfReduceReassocFlag = 4096
+
+||| Combined node flag (`512 .|. 4096 = 4608`): explicit FMA contraction and
+||| associative reduction reordering authorizing hardware MMA matching the
+||| exact declared `accTy`.
+public export
+nfRelaxedMmaFlag : Bits16
+nfRelaxedMmaFlag = nfFpContractFlag .|. nfReduceReassocFlag
+
+||| Node flag bit 13 (`8192`): explicit group-scale factoring permission.
+public export
+nfScaleFactorFlag : Bits16
+nfScaleFactorFlag = 8192
+
+||| Node flag bit 14 (`16384`): explicit approximate transcendentals and
+||| online rescaling permission.
+public export
+nfApproxMathFlag : Bits16
+nfApproxMathFlag = 16384
+
+||| Node flag bit 15 (`32768`): explicit `TF16 -> TF32` accumulator widening
+||| permission.
+public export
+nfAllowAccWidenFlag : Bits16
+nfAllowAccWidenFlag = 32768
+
+||| Normalized floating-point arithmetic permission contract parsed once from
+||| `UOpNode.flags` (`Bits16`) at the graph boundary. Every permission bit is
+||| independent; hardware MMA requires both `allowFma` and `allowReassoc`.
+public export
+record FpContract where
+  constructor MkFpContract
+  allowFma         : Bool
+  allowReassoc     : Bool
+  allowScaleFactor : Bool
+  allowApproxMath  : Bool
+  allowAccWiden    : Bool
+
+public export
+Eq FpContract where
+  a == b = a.allowFma == b.allowFma
+        && a.allowReassoc == b.allowReassoc
+        && a.allowScaleFactor == b.allowScaleFactor
+        && a.allowApproxMath == b.allowApproxMath
+        && a.allowAccWiden == b.allowAccWiden
+
+public export
+fpContractStrict : FpContract
+fpContractStrict = MkFpContract False False False False False
+
+public export
+encodeFpContract : FpContract -> Bits16
+encodeFpContract c =
+  (if c.allowFma then nfFpContractFlag else 0) .|.
+  (if c.allowReassoc then nfReduceReassocFlag else 0) .|.
+  (if c.allowScaleFactor then nfScaleFactorFlag else 0) .|.
+  (if c.allowApproxMath then nfApproxMathFlag else 0) .|.
+  (if c.allowAccWiden then nfAllowAccWidenFlag else 0)
+
+public export
+parseFpContract : Bits16 -> FpContract
+parseFpContract flags =
+  MkFpContract
+    ((flags .&. nfFpContractFlag) /= 0)
+    ((flags .&. nfReduceReassocFlag) /= 0)
+    ((flags .&. nfScaleFactorFlag) /= 0)
+    ((flags .&. nfApproxMathFlag) /= 0)
+    ((flags .&. nfAllowAccWidenFlag) /= 0)
+
+public export
+fpContractAllowsMma : FpContract -> Bool
+fpContractAllowsMma c = c.allowFma && c.allowReassoc
+
+public export
+fpContractName : FpContract -> String
+fpContractName (MkFpContract False False False False False) = "strict_order"
+fpContractName (MkFpContract True  False False False False) = "contract_only"
+fpContractName (MkFpContract False True  False False False) = "reassoc_only"
+fpContractName (MkFpContract False True  False True  False) = "reassoc+approx"
+fpContractName (MkFpContract True  True  scale approx widen) =
+  "relaxed_mma"
+    ++ (if scale  then "+scale"     else "")
+    ++ (if approx then "+approx"    else "")
+    ++ (if widen  then "+acc_widen" else "")
+fpContractName (MkFpContract fma reassoc scale approx widen) =
+  let tags = (if fma     then ["fma"]       else [])
+          ++ (if reassoc then ["reassoc"]   else [])
+          ++ (if scale   then ["scale"]     else [])
+          ++ (if approx  then ["approx"]    else [])
+          ++ (if widen   then ["acc_widen"] else [])
+  in joinPlus tags
+  where
+    joinPlus : List String -> String
+    joinPlus []        = ""
+    joinPlus [x]       = x
+    joinPlus (x :: xs) = x ++ "+" ++ joinPlus xs
+
+public export
+Show FpContract where
+  show = fpContractName
+
+||| The operation and its accumulator travel as one. Only import from
+||| untyped data needs to decide the relation at run time.
+public export
+record ScalarStep where
+  constructor MkScalarStep
+  operation : AcOp
+  stateTy : Ty
+  0 validStep : ReduceTyping operation stateTy
+
+public export
+scalarStep : AcOp -> Ty -> Maybe ScalarStep
+scalarStep ac t = do
+  ok <- decideReduceTyping ac t
+  Just (MkScalarStep ac t ok)
+
+||| A padding value is distinct from the caller's seed. In particular,
+||| positive zero is not an additive identity for negative floating zero.
+public export
+data FoldIdentity = AddZero | MulOne | AllBits | NoBits | DomainMin | DomainMax | NegativeZero
+
+||| Reordering live values and injecting an empty lane are independent.
+||| Floating min/max with number-preferred NaNs have no infinity padding.
+export
+data FoldPermission = Ordered FpContract
+                    | NonEmptyTree FpContract
+                    | PaddedTree FpContract FoldIdentity
+
+export
+foldArithmetic : FoldPermission -> FpContract
+foldArithmetic (Ordered c) = c
+foldArithmetic (NonEmptyTree c) = c
+foldArithmetic (PaddedTree c _) = c
+
+export
+mayContract : FoldPermission -> Bool
+mayContract p = (foldArithmetic p).allowFma
+
+export
+mayReassociate : FoldPermission -> Bool
+mayReassociate (Ordered _) = False
+mayReassociate _ = True
+
+export
+mergeIdentity : FoldPermission -> Maybe FoldIdentity
+mergeIdentity (PaddedTree _ i) = Just i
+mergeIdentity _ = Nothing
+
+integerIdentity : AcOp -> FoldIdentity
+integerIdentity AcAdd = AddZero
+integerIdentity AcMul = MulOne
+integerIdentity AcMin = DomainMax
+integerIdentity AcMax = DomainMin
+integerIdentity AcAnd = AllBits
+integerIdentity AcOr  = NoBits
+integerIdentity AcXor = NoBits
+
+export
+foldPermission : ScalarStep -> Bits16 -> FoldPermission
+foldPermission (MkScalarStep ac (TInt _ _) _) flags = PaddedTree (parseFpContract flags) (integerIdentity ac)
+foldPermission (MkScalarStep ac TBool _) flags = PaddedTree (parseFpContract flags) (integerIdentity ac)
+foldPermission (MkScalarStep ac _ _) flags =
+  let c = parseFpContract flags in
+  if c.allowReassoc then case ac of
+    AcAdd => PaddedTree c NegativeZero
+    AcMul => PaddedTree c MulOne
+    _ => NonEmptyTree c
+  else Ordered c
+
 public export
 acOpCode : AcOp -> Bits8
 acOpCode AcAdd = 0
@@ -1449,84 +1629,7 @@ allocKindName AllocLocal         = "local"
 allocKindName AllocShared        = "shared"
 allocKindName AllocPeer          = "peer"
 
--- Hardware-aligned MMA, Shuffle, AsyncCopy, CacheHint, and MemScope sub-enums
-
-public export
-data MmaShape
-  = Mma8x8x8 | Mma16x8x16 | Mma16x8x64 | Mma32x32 | Mma256x256
-
-public export
-mmaShapeCode : MmaShape -> Bits8
-mmaShapeCode Mma8x8x8   = 0
-mmaShapeCode Mma16x8x16 = 1
-mmaShapeCode Mma16x8x64 = 2
-mmaShapeCode Mma32x32   = 3
-mmaShapeCode Mma256x256 = 4
-
-public export
-mmaShapeFromCode : Bits8 -> Maybe MmaShape
-mmaShapeFromCode 0 = Just Mma8x8x8
-mmaShapeFromCode 1 = Just Mma16x8x16
-mmaShapeFromCode 2 = Just Mma16x8x64
-mmaShapeFromCode 3 = Just Mma32x32
-mmaShapeFromCode 4 = Just Mma256x256
-mmaShapeFromCode _ = Nothing
-
-public export
-Eq MmaShape where
-  a == b = mmaShapeCode a == mmaShapeCode b
-
-public export
-mmaShapeName : MmaShape -> String
-mmaShapeName Mma8x8x8   = "8x8x8"
-mmaShapeName Mma16x8x16 = "16x8x16"
-mmaShapeName Mma16x8x64 = "16x8x64"
-mmaShapeName Mma32x32   = "32x32"
-mmaShapeName Mma256x256 = "256x256"
-
-public export
-Show MmaShape where
-  show = mmaShapeName
-
-public export
-data MmaDType
-  = MmaF16F32 | MmaBF16F32 | MmaF32 | MmaF8E4M3F32 | MmaMxf4F32 | MmaS8S32
-
-public export
-mmaDTypeCode : MmaDType -> Bits8
-mmaDTypeCode MmaF16F32    = 0
-mmaDTypeCode MmaBF16F32   = 1
-mmaDTypeCode MmaF32       = 2
-mmaDTypeCode MmaF8E4M3F32 = 3
-mmaDTypeCode MmaMxf4F32   = 4
-mmaDTypeCode MmaS8S32     = 5
-
-public export
-mmaDTypeFromCode : Bits8 -> Maybe MmaDType
-mmaDTypeFromCode 0 = Just MmaF16F32
-mmaDTypeFromCode 1 = Just MmaBF16F32
-mmaDTypeFromCode 2 = Just MmaF32
-mmaDTypeFromCode 3 = Just MmaF8E4M3F32
-mmaDTypeFromCode 4 = Just MmaMxf4F32
-mmaDTypeFromCode 5 = Just MmaS8S32
-mmaDTypeFromCode _ = Nothing
-
-public export
-Eq MmaDType where
-  a == b = mmaDTypeCode a == mmaDTypeCode b
-
-public export
-mmaDTypeName : MmaDType -> String
-mmaDTypeName MmaF16F32    = "f16_f32"
-mmaDTypeName MmaBF16F32   = "bf16_f32"
-mmaDTypeName MmaF32       = "f32"
-mmaDTypeName MmaF8E4M3F32 = "f8e4m3_f32"
-mmaDTypeName MmaMxf4F32   = "mxf4_f32"
-mmaDTypeName MmaS8S32     = "s8_s32"
-
-public export
-Show MmaDType where
-  show = mmaDTypeName
+-- Hardware-aligned Shuffle, AsyncCopy, CacheHint, and MemScope sub-enums
 
 public export
 data ShuffleMode

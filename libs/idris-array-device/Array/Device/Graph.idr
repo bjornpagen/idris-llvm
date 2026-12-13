@@ -13,6 +13,7 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Rangeify
+import public UOp.Schedule.Apply
 import UOp.Schedule.Spec
 import UOp.Typed
 import UOp.Types
@@ -27,132 +28,6 @@ export
 u64T : Ty
 u64T = TInt W64 Unsigned
 
-export
-i32T : Ty
-i32T = TInt W32 Signed
-
-record GraphAcc where
-  constructor MkGraphAcc
-  nextId   : UOpId
-  nodesRev : List UOpNode
-
-export
-data BuildM : Type -> Type where
-  MkBuildM : (GraphAcc -> (a, GraphAcc)) -> BuildM a
-
-runBuildM : BuildM a -> (a, List UOpNode)
-runBuildM (MkBuildM f) =
-  let (x, st) = f (MkGraphAcc 0 [])
-  in (x, reverse st.nodesRev)
-
-export
-Functor BuildM where
-  map g (MkBuildM f) = MkBuildM (\s => let (a, s1) = f s in (g a, s1))
-
-export
-Applicative BuildM where
-  pure x = MkBuildM (\s => (x, s))
-  (MkBuildM ff) <*> (MkBuildM fa) = MkBuildM $ \s =>
-    let (g, s1) = ff s
-        (a, s2) = fa s1
-    in (g a, s2)
-
-export
-Monad BuildM where
-  (MkBuildM fa) >>= k = MkBuildM $ \s =>
-    let (a, s1) = fa s
-        MkBuildM fb = k a
-    in fb s1
-
-export
-emitNode : Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> BuildM UOpId
-emitNode fl ty r src ins = MkBuildM $ \st =>
-  let nid = st.nextId
-      nd  = MkUOpNode nid fl ty r src ins
-  in (nid, MkGraphAcc (S nid) (nd :: st.nodesRev))
-
-export
-emitParam : Nat -> OwnershipMode -> Ty -> RegionId -> BuildM UOpId
-emitParam slot mode ty r = emitNode 0 ty r [] (InstParam slot mode)
-
-export
-emitI64 : Integer -> RegionId -> BuildM UOpId
-emitI64 v r = emitNode 0 i64T r [] (InstConst (CBits W64 Signed (maskBits W64 v)))
-
-export
-emitU64 : Integer -> RegionId -> BuildM UOpId
-emitU64 v r = emitNode 0 u64T r [] (InstConst (CBits W64 Unsigned (maskBits W64 v)))
-
-export
-emitI32 : Integer -> RegionId -> BuildM UOpId
-emitI32 v r = emitNode 0 i32T r [] (InstConst (CBits W32 Signed (maskBits W32 v)))
-
-export
-emitBool : Bool -> RegionId -> BuildM UOpId
-emitBool b r = emitNode 0 TBool r [] (InstConst (CBool b))
-
-export
-emitFloatBits : Ty -> Bits64 -> RegionId -> BuildM UOpId
-emitFloatBits TF64 bits r = emitNode 0 TF64 r [] (InstConst (CF64 bits))
-emitFloatBits ty   bits r = do
-  c64 <- emitNode 0 TF64 r [] (InstConst (CF64 bits))
-  emitNode 0 ty r [c64] (InstCast CastNumNarrow)
-
-export
-emitZero : Ty -> RegionId -> BuildM UOpId
-emitZero (TInt w s) r = emitNode 0 (TInt w s) r [] (InstConst (CBits w s 0))
-emitZero ty         r = emitFloatBits ty f64PosZeroBits r
-
-export
-emitAlu : AluOp -> Ty -> RegionId -> List UOpId -> BuildM UOpId
-emitAlu op ty r srcs = emitNode 0 ty r srcs (InstAlu op)
-
-export
-emitCast : CastOp -> Ty -> RegionId -> UOpId -> BuildM UOpId
-emitCast cop ty r src = emitNode 0 ty r [src] (InstCast cop)
-
-export
-emitWhere : Ty -> RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-emitWhere ty r cond tVal fVal = emitNode 0 ty r [cond, tVal, fVal] InstWhere
-
-export
-emitBoolAnd : RegionId -> UOpId -> UOpId -> BuildM UOpId
-emitBoolAnd r a b = do
-  cFalse <- emitBool False r
-  emitWhere TBool r a b cFalse
-
-export
-emitLoad : Ty -> RegionId -> UOpId -> UOpId -> BuildM UOpId
-emitLoad ty r buf ix = emitNode 0 ty r [buf, ix] (InstLoad LoadBorrow)
-
-export
-emitStore : RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-emitStore r buf ix val = emitNode 0 TUnit r [buf, ix, val] (InstStore StoreRaw)
-
-export
-emitRange : Bits16 -> AxisKind -> RegionId -> UOpId -> RegionId -> BuildM UOpId
-emitRange fl ax r ext bodyR = emitNode fl TUnit r [ext] (InstRange ax bodyR)
-
-export
-emitReduce : Bits16 -> AcOp -> Ty -> RegionId -> UOpId -> UOpId -> RegionId -> BuildM UOpId
-emitReduce fl ac ty r ext seed bodyR = emitNode fl ty r [ext, seed] (InstReduce ac bodyR)
-
-export
-emitReturn : RegionId -> UOpId -> BuildM UOpId
-emitReturn r val = emitNode 0 TUnit r [val] InstReturn
-
-export
-emitUnitRet : RegionId -> BuildM UOpId
-emitUnitRet r = do
-  u <- emitNode 0 TUnit r [] (InstConst CUnit)
-  emitReturn r u
-
-export
-buildFnGraph : String -> List (Ty, OwnershipMode) -> Ty -> BuildM (List RegionNode) -> FnGraph
-buildFnGraph nm ps retT body =
-  let (rgns, ns) = runBuildM body
-  in MkFnGraph nm ps retT 0 ns rgns
-
 public export
 data FloatDType = DtF32 | DtF16 | DtBF16
 
@@ -161,6 +36,12 @@ floatTy : FloatDType -> Ty
 floatTy DtF32  = TF32
 floatTy DtF16  = TF16
 floatTy DtBF16 = TBF16
+
+export
+0 floatProof : (dt : FloatDType) -> IsArithFloat (Graph.floatTy dt)
+floatProof DtF32 = AFF32
+floatProof DtF16 = AFF16
+floatProof DtBF16 = AFBF16
 
 ||| Supported power-of-2 N-block widths (`32`, `64`, `128`) matching `UOp.Schedule.Search`
 ||| blocked-N index parsing; unsupported block widths are unrepresentable.
@@ -321,24 +202,24 @@ denseGraph nm rows cols inner prec layout redFl seed =
       cT     = TLArray 1 outT
   in arrayKernel nm rows [(aT, Borrow), (aT, Borrow), (cT, Unique)] $ \[pA, pB, pC], cM => do
        cN   <- emitI64 (cast cols) 0
-       cK   <- emitI64 (cast inner) 0
+       cK   <- extent inner 0
        ldN  <- pitch cols cN
-       ldK  <- pitch inner cK
+       ldK  <- pitch inner cK.ref
        pI   <- emitParam 0 Borrow i64T 1
        pJ   <- emitParam 0 Borrow i64T 2
-       z0   <- emitFloatBits accT seed 2
-       pKi  <- emitParam 0 Borrow i64T 3
+       z0   <- floatValue (floatTy ps.accDt) {flt = floatProof ps.accDt} seed 2
+       pKi  <- reductionIndex 3
        iK   <- emitAlu AluMul i64T 3 [pI, ldK]
-       aIx  <- emitAlu AluAdd i64T 3 [iK, pKi]
+       aIx  <- emitAlu AluAdd i64T 3 [iK, pKi.counter]
        aV   <- emitLoad inT 3 pA aIx
-       bIx  <- emitRhsIndex layout 3 pKi pJ ldN ldK
+       bIx  <- emitRhsIndex layout 3 pKi.counter pJ ldN ldK
        bV   <- emitLoad inT 3 pB bIx
        aW   <- emitAccumOperand ps 3 aV
        bW   <- emitAccumOperand ps 3 bV
-       pr   <- emitAlu AluFMul accT 3 [aW, bW]
-       r3t  <- emitReturn 3 pr
-       red  <- emitReduce redFl AcAdd accT 2 cK z0 3
-       outV <- if accT /= outT then emitCast CastNumNarrow outT 2 red else pure red
+       pr   <- aluValue AluFMul (floatTy ps.accDt) 3 [aW, bW]
+       (red, dot) <- emitReduce redFl AcAdd {ok = ReduceFAdd {flt = floatProof ps.accDt}}
+                          2 cK z0 3 pKi [aV, bV] pr
+       outV <- if accT /= outT then emitCast CastNumNarrow outT 2 red.ref else pure red.ref
        iN   <- emitAlu AluMul i64T 2 [pI, ldN]
        cIx  <- emitAlu AluAdd i64T 2 [iN, pJ]
        stC  <- emitStore 2 pC cIx outV
@@ -347,8 +228,8 @@ denseGraph nm rows cols inner prec layout redFl seed =
        r1t  <- emitUnitRet 1
        rnM  <- emitRange nfGpuKernel AxisGlobal 0 cM 1
        pure (rnM, [ MkRegionNode 1 (Just 0) RgnRangeBody  [pI]  [rnN]      r1t
-                  , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ]  [red, stC] r2t
-                  , MkRegionNode 3 (Just 2) RgnReduceBody [pKi] [aV, bV]   r3t ])
+                  , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ]  [red.ref, stC] r2t
+                  , dot ])
 
 ||| Both consumers read the original backing. A transpose exchanges
 ||| coefficients, and a broadcast has a zero coefficient.
@@ -364,7 +245,7 @@ scaleInto r dst bits index val = do
 -- The writer closes over the result parameters of this signature.
 -- Every store consumes the same completed reduction directly.
 data RowBody = MapBody UOpId Bits64
-             | FoldBody Bits16 Bits64 (UOpId -> UOpId -> BuildM (List UOpId))
+             | FoldBody Bits16 Bits64 (UOpId -> Operand TF32 -> BuildM (List UOpId))
 
 export
 rowGraph : String -> RowExtent -> TensorBindingDesc -> RowAction -> FnGraph
@@ -375,45 +256,44 @@ rowGraph nm rows x action =
        Scale f => arrayKernel nm rows [src, out] $ \[buf, dst] => build buf (MapBody dst f)
        Sum flags seed RawRows => arrayKernel nm rows [src, out] $ \[buf, dst] =>
          build buf (FoldBody flags seed (\i, red => do
-           st <- emitStore 1 dst i red
+           st <- emitStore 1 dst i red.ref
            pure [st]))
        Sum flags seed (ScaledRows f) => arrayKernel nm rows [src, out] $ \[buf, dst] =>
          build buf (FoldBody flags seed (\i, red => do
-           st <- scaleInto 1 dst f i red
+           st <- scaleInto 1 dst f i red.ref
            pure [st]))
        Sum flags seed (BothRows f) => arrayKernel nm rows [src, out, out] $ \[buf, raw, dst] =>
          build buf (FoldBody flags seed (\i, red => do
-           st <- emitStore 1 raw i red
-           scaled <- scaleInto 1 dst f i red
+           st <- emitStore 1 raw i red.ref
+           scaled <- scaleInto 1 dst f i red.ref
            pure [st, scaled]))
   where
     build : UOpId -> RowBody -> UOpId -> BuildM (UOpId, List RegionNode)
     build src body m = do
-       n <- emitI64 (cast x.cols) 0
+       n <- extent x.cols 0
        rs <- emitI64 (cast x.rowStride) 0
        cs <- emitI64 (cast x.colStride) 0
        off <- emitI64 (cast x.offset) 0
        i <- emitParam 0 Borrow i64T 1
-       j <- emitParam 0 Borrow i64T 2
+       j <- reductionIndex 2
        ri <- emitAlu AluMul i64T 2 [i, rs]
-       cj <- emitAlu AluMul i64T 2 [j, cs]
+       cj <- emitAlu AluMul i64T 2 [j.counter, cs]
        base <- emitAlu AluAdd i64T 2 [ri, cj]
        ix <- emitAlu AluAdd i64T 2 [base, off]
-       val <- emitLoad TF32 2 src ix
+       val <- loadValue TF32 2 src ix
        (stmts, inner) <- case body of
          MapBody dst bits => do
-           start <- emitAlu AluMul i64T 2 [i, n]
-           out <- emitAlu AluAdd i64T 2 [start, j]
-           store <- scaleInto 2 dst bits out val
+           start <- emitAlu AluMul i64T 2 [i, n.ref]
+           out <- emitAlu AluAdd i64T 2 [start, j.counter]
+           store <- scaleInto 2 dst bits out val.ref
            ret <- emitUnitRet 2
-           loop <- emitRange nfGpuKernel AxisGlobal 1 n 2
-           pure (the (List UOpId) [loop], MkRegionNode 2 (Just 1) RgnRangeBody [j] [val, store] ret)
+           loop <- emitRange nfGpuKernel AxisGlobal 1 n.ref 2
+           pure (the (List UOpId) [loop], MkRegionNode 2 (Just 1) RgnRangeBody [j.counter] [val.ref, store] ret)
          FoldBody flags bits write => do
-           ret <- emitReturn 2 val
-           seed <- emitFloatBits TF32 bits 1
-           red <- emitReduce flags AcAdd TF32 1 n seed 2
+           seed <- floatValue TF32 bits 1
+           (red, fold) <- emitReduce flags AcAdd 1 n seed 2 j [val.ref] val
            stores <- write i red
-           pure (red :: stores, MkRegionNode 2 (Just 1) RgnReduceBody [j] [val] ret)
+           pure (red.ref :: stores, fold)
        exit <- emitUnitRet 1
        outer <- emitRange nfGpuKernel AxisGlobal 0 m 1
        pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [i] stmts exit, inner])
@@ -431,18 +311,17 @@ weightedGraph nm rows bits =
          next <- emitAlu AluAdd i64T 1 [i, one]
          lo <- emitLoad i64T 1 offsets i
          hi <- emitLoad i64T 1 offsets next
-         count <- emitAlu AluSub i64T 1 [hi, lo]
-         j <- emitParam 0 Borrow i64T 2
-         p <- emitAlu AluAdd i64T 2 [lo, j]
+         count <- aluValue AluSub i64T 1 [hi, lo]
+         j <- reductionIndex 2
+         p <- emitAlu AluAdd i64T 2 [lo, j.counter]
          idx <- emitLoad i64T 2 indices p
          w <- emitLoad TF32 2 weights p
          x <- emitLoad TF32 2 samples idx
-         term <- emitAlu AluFMul TF32 2 [x, w]
-         value <- emitReturn 2 term
-         seed <- emitFloatBits TF32 bits 1
-         red <- emitReduce 0 AcAdd TF32 1 count seed 2
-         st <- emitStore 1 dst i red
+         term <- aluValue AluFMul TF32 2 [x, w]
+         seed <- floatValue TF32 bits 1
+         (red, fold) <- emitReduce 0 AcAdd 1 count seed 2 j [idx, w, x] term
+         st <- emitStore 1 dst i red.ref
          exit <- emitUnitRet 1
          outer <- emitRange nfGpuKernel AxisGlobal 0 m 1
-         pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [i] [lo, hi, red, st] exit,
-                       MkRegionNode 2 (Just 1) RgnReduceBody [j] [idx, w, x] value])
+         pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [i] [lo, hi, red.ref, st] exit,
+                       fold])

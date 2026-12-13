@@ -491,12 +491,14 @@ mutual
                   (ArgArrayBuild 1 r, TArray 1 _, [extent]) =>
                     emitArrayBuild lowerSub fc nd.ty r extent >>= bindVal fc uid
                   _ => recordError ctx.mod "OpArrayBuild requires matching scalar or vector extents after Rangeify"
-                OpRange => case srcs of
-                  (v0 :: _) => do emitRange lowerSub fc nd v0; bindVal fc uid unitVal
-                  []        => recordError ctx.mod "OpRange missing extent"
-                OpReduce => case srcs of
-                  (s0 :: s1 :: _) => do v <- emitReduce lowerSub fc nd s0 s1; bindVal fc uid v
-                  _               => recordError ctx.mod "OpReduce requires extent and init"
+                OpRange => case (nd.instr, srcs) of
+                  (InstRange axis body, [ext]) => do
+                    emitRange lowerSub fc axis body ext
+                    bindVal fc uid unitVal
+                  _ => recordError ctx.mod "range requires one extent and an axis"
+                OpReduce => case (viewReduction nd, srcs) of
+                  (Just red, [ext, seed]) => emitReduce lowerSub fc red ext seed >>= bindVal fc uid
+                  _ => recordError ctx.mod "invalid reduction step, extent or seed"
                 OpBarrier => do
                   case nd.arg of
                     ArgBarrier ScopeThread => emitLine ctx "fence syncscope(\"singlethread\") seq_cst"
@@ -505,25 +507,14 @@ mutual
                 OpAlloc => case srcs of
                   (v0 :: _) => do v <- emitAlloc ctx nd v0; bindVal fc uid v
                   []        => recordError ctx.mod "OpAlloc missing count"
-                OpLoad => do
-                  v <- emitLoad fc nd srcs
-                  bindVal fc uid v
-                OpStore => do
-                  emitStore fc nd srcs
-                  bindVal fc uid unitVal
-                OpExchange => do
-                  v <- emitExchange fc nd srcs
-                  bindVal fc uid v
-                OpMma => recordError ctx.mod (fc.fg.fnName ++
-                  ": unsupported MMA fragment in LLVM scalar lowering; emit a checked device tile or an ordered reduction")
+                OpLoad => emitBufferAccess fc nd srcs >>= bindVal fc uid
+                OpStore => emitBufferAccess fc nd srcs >>= bindVal fc uid
+                OpExchange => emitBufferAccess fc nd srcs >>= bindVal fc uid
                 OpArrayUpdate => do
                   emitArrayUpdate lowerSub fc nd srcs
                   bindVal fc uid unitVal
-                OpShuffle => case srcs of
-                  (v0 :: _) => bindVal fc uid v0
-                  _         => recordError ctx.mod "OpShuffle missing value operand"
-                OpAsyncCopy => do
-                  bindVal fc uid (ci64 0)
+                OpShuffle => recordError ctx.mod (fc.fg.fnName ++ ": shuffle requires a device lane group")
+                OpAsyncCopy => recordError ctx.mod (fc.fg.fnName ++ ": asynchronous device copy cannot lower to a CPU handle")
                 OpDup => do
                   ms <- firstSrcWithTy fc nd srcs
                   whenJustST ms (\(s0, t0) => do emitDup ctx s0 t0; bindVal fc uid unitVal)

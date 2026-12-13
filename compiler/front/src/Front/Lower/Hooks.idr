@@ -167,7 +167,7 @@ lowerExternalHook cb fc HookNewArray _ (tyTm :: lenTm :: defTm :: rest) lenv exp
   withElemIOVect cb fc tyTm (not (isNil rest)) lenv expTy (\elTy => [(lenTm, ti64), (defTm, elTy)])
     (\elTy, [l, d], b =>
       let (arr, ba) = emitAllocStmt AllocIOArray l (TIOArray elTy) b
-          (rb, rps, bb) = enterSubRegion RgnRangeBody [(ti64, Owned)] ba
+          (rb, rps, bb) = enterSubRegion RgnRangeBody [(ti64, Borrow)] ba
       in case rps of
         [idxP] => do
           let (_, bc) = emitArrayFill arr idxP d bb

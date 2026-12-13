@@ -403,10 +403,10 @@ data Region : (0 tenv : TypeEnv) ->
            Region tenv sigs cenv ph joins loops ctx gctx retT ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SReduce : (ac : AcOp) -> (accTy : Ty) -> {auto 0 ok : ReduceTyping ac accTy} ->
-            Var ctx (TInt W64 Signed) -> Var ctx accTy ->
-            Region tenv sigs cenv ph [] [] (TInt W64 Signed :: ctx) (shiftGuards gctx) accTy ->
-            Region tenv sigs cenv ph joins loops (accTy :: ctx) (shiftGuards gctx) retT ->
+  SReduce : (step : ScalarStep) -> FpContract ->
+            Var ctx (TInt W64 Signed) -> Var ctx step.stateTy ->
+            Region tenv sigs cenv ph [] [] (TInt W64 Signed :: ctx) (shiftGuards gctx) step.stateTy ->
+            Region tenv sigs cenv ph joins loops (step.stateTy :: ctx) (shiftGuards gctx) retT ->
             Region tenv sigs cenv ph joins loops ctx gctx retT
 
   SBarrier : MemScope -> Region tenv sigs cenv ph joins loops ctx gctx retT ->
@@ -433,11 +433,6 @@ data Region : (0 tenv : TypeEnv) ->
                  (upd : Region tenv sigs cenv ph [] [] [elemTy] [] elemTy) ->
                  Region tenv sigs cenv ph joins loops ctx gctx retT ->
                  Region tenv sigs cenv ph joins loops ctx gctx retT
-
-  -- Hardware-aligned Tensor Core MMA, warp shuffle, and asynchronous DMA copy
-  SMma : MmaShape -> MmaDType -> (accTy : Ty) -> Var ctx a -> Var ctx b -> Var ctx accTy ->
-         Region tenv sigs cenv ph joins loops (accTy :: ctx) (shiftGuards gctx) retT ->
-         Region tenv sigs cenv ph joins loops ctx gctx retT
 
   SShuffle : ShuffleMode -> (valTy : Ty) -> Var ctx valTy -> Var ctx (TInt w s) ->
              Region tenv sigs cenv ph joins loops (valTy :: ctx) (shiftGuards gctx) retT ->

@@ -493,7 +493,7 @@ emitGeGluHelper =
        ]
 
 argmaxIdentity : String
-argmaxIdentity = mslIdentity AcMin (TInt W32 Signed)
+argmaxIdentity = mslIdentity DomainMax (TInt W32 Signed)
 
 ||| An empty part has zero mass and the signed minimum reduction's identity.
 ||| A valid negative infinity participates in argmax and gives NaN weight.

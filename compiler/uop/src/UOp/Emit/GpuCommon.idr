@@ -239,24 +239,6 @@ gpuTensorCoreProofAnchor =
   , cuteSwizzle243ColInjective
   )
 
--- 1c. Reduction Arithmetic Permission Predicates (Single Source: `UOp.Schedule.Spec`)
---     Each permission bit is orthogonal: `nfFpContractFlag` (FMA contraction),
---     `nfReduceReassocFlag` (parallel reduction reordering), and
---     `nfApproxMathFlag` (online rescaling / approximate transcendentals).
-
-public export
-nfReduceReassoc : Bits16
-nfReduceReassoc = UOp.Schedule.Spec.nfReduceReassocFlag
-
-||| True iff `nd` is an `OpReduce` whose reduction order may be reassociated
-||| across cooperative lanes/threadgroups. Integer/bitwise reductions are
-||| associative by algebra; floating-point reductions require explicit
-||| `nfReduceReassoc` (never implied by `nfFpContract`).
-public export
-reduceAllowsReassoc : UOpNode -> Bool
-reduceAllowsReassoc nd =
-  nd.op == OpReduce && (not (isFloatTy nd.ty) || (nd.flags .&. nfReduceReassoc) /= 0)
-
 ||| True iff `backend` provides complete cross-lane warp/SIMDgroup reduction
 ||| combiners for `ty` (all lanes combined with zero lane-0 partial truncation).
 ||| - `BackendMetal`: matches `UOp.Emit.Metal.Types.mslTyInfo.supportsSimdIntrinsic`
@@ -463,6 +445,13 @@ public export
 Show GridAxisRule where
   show = formatGridAxisRule
 
+public export
+paddingOf : SM.SortedMap UOpId UOpNode -> Reduction -> Maybe FoldPadding
+paddingOf nodes red =
+  let getNode = \u => maybe (Left RejectNoContractionNest) Right (SM.lookup u nodes)
+      bits = either (const Nothing) Just (floatOperand getNode red.seed)
+  in foldPadding red bits
+
 ||| Reassociation covers one loop. Its operands and return expression stay
 ||| in the source region, including masks and references to earlier results.
 public export
@@ -470,11 +459,11 @@ record CooperativeFold where
   constructor MkCooperativeFold
   bodyR  : RegionNode
   redId  : UOpId
-  ac     : AcOp
-  ty     : Ty
   ivId   : UOpId
-  extId  : UOpId
-  iniId  : UOpId
+  red    : Reduction
+  padding : FoldPadding
+  0 sourceNodes : SM.SortedMap UOpId UOpNode
+  0 validPadding : paddingOf sourceNodes red = Just padding
 
 public export
 record WarpReduceMatch where
@@ -1071,20 +1060,24 @@ rowPost ig root rid owns u = do
       map (const ()) (rootSlotM ig root Unique buf)
     _ => readOnlyStep ig root rid u
 
+-- Both levels of the tree can have idle lanes. Carry the evidence
+-- authorizing their padding all the way to the backend.
+admitFold : IndexedGraph -> RegionNode -> UOpId -> UOpId -> Reduction -> Maybe CooperativeFold
+admitFold ig body owner iv red with (paddingOf ig.nodeMap red) proof valid
+  admitFold ig body owner iv red | Nothing = Nothing
+  admitFold ig body owner iv red | Just pad = Just (MkCooperativeFold body owner iv red pad ig.nodeMap valid)
+
 matchFold : IndexedGraph -> RegionNode -> RegionId -> UOpNode -> Maybe CooperativeFold
-matchFold ig root work red = do
-  (InstReduce ac bodyId, [ext, ini]) <- pure (red.instr, red.src) | _ => Nothing
-  guard (red.home == work && reduceAllowsReassoc red)
-  k <- findNodeM ig ext
-  seed <- findNodeM ig ini
-  guard (k.ty == TInt W64 Signed && seed.ty == red.ty)
-  body <- findRgnM ig bodyId
+matchFold ig root work n = do
+  red <- viewReduction n
+  guard (n.home == work)
+  body <- findRgnM ig red.bodyId
   guard (body.kind == RgnReduceBody && body.parent == Just work)
   iv <- loopIndexM ig body
   value <- retValOfM ig body >>= findNodeM ig
-  guard (value.ty == red.ty)
-  _ <- traverse (readOnlyStep ig root bodyId) body.stmts
-  pure (MkCooperativeFold body red.nodeId ac red.ty iv ext ini)
+  guard (value.ty == red.accTy)
+  _ <- traverse (readOnlyStep ig root red.bodyId) body.stmts
+  admitFold ig body n.nodeId iv red
 
 matchWarpReduceGraph : FnGraph -> IndexedGraph -> RegionNode -> RegionNode ->
                        Maybe UOpId -> Maybe WarpReduceMatch
@@ -1156,7 +1149,7 @@ matchMetalGroup fg ig bx = do
       let (reds, post) = span (\n => n.op == OpReduce) nodes
       guard (length reds >= 2)
       folds <- traverse (matchFold ig root work.rgnId) reds
-      guard (all (\f => tyElemBytes f.ty == 4 && tySupportsWarpSimdCombine BackendMetal f.ty) folds)
+      guard (all (\f => tyElemBytes f.red.accTy == 4 && tySupportsWarpSimdCombine BackendMetal f.red.accTy) folds)
       write <- matchRowWrite ig root work.rgnId row post
       let outer = if isJust row then [root, work] else [root]
           last = case write of LeaderStores _ => []; ColumnLoop r _ _ => [r]
@@ -1270,8 +1263,8 @@ launchSharedBytes _ (MapGroupPerRow _ bx _ _ _) = rowPartialCount bx * 4
 launchSharedBytes _ (MapSingleGroup bx _) = rowPartialCount bx * 4
 launchSharedBytes target (MapGlobalReduce bx _ wm) =
   case target.backend of
-    BackendPTX => alignUpNat (natDiv bx target.warpWidth * tyElemBytes wm.reduction.ty) 16
-    _ => (if tySupportsWarpSimdCombine BackendMetal wm.reduction.ty then 32 else bx) * tyElemBytes wm.reduction.ty
+    BackendPTX => alignUpNat (natDiv bx target.warpWidth * tyElemBytes wm.reduction.red.accTy) 16
+    _ => (if tySupportsWarpSimdCombine BackendMetal wm.reduction.red.accTy then 32 else bx) * tyElemBytes wm.reduction.red.accTy
 launchSharedBytes _ _ = 0
 
 matchWarpLaunch : HwTarget -> FnGraph -> IndexedGraph -> Nat -> Maybe LaunchMapping
@@ -1291,7 +1284,7 @@ matchWarpLaunch target fg ig bx = do
           matchUnitReturnM ig work
           rp <- loopIndexM ig work
           wm <- matchWarpReduceGraph fg ig root work (Just rp)
-          guard (tySupportsWarpSimdCombine target.backend wm.reduction.ty)
+          guard (tySupportsWarpSimdCombine target.backend wm.reduction.red.accTy)
           let ext = resolveGridExtent ig fg.root (S (length fg.nodes)) rows
           pure (MapWarpPerRow ext (natDiv bx target.warpWidth) rp rows wm)
         _ => single root
@@ -1301,7 +1294,7 @@ matchWarpLaunch target fg ig bx = do
     single root = do
       guard (length fg.regions == 2)
       wm <- matchWarpReduceGraph fg ig root root Nothing
-      guard (target.backend == BackendMetal || tySupportsWarpSimdCombine target.backend wm.reduction.ty)
+      guard (target.backend == BackendMetal || tySupportsWarpSimdCombine target.backend wm.reduction.red.accTy)
       out <- if ig.hasImplicitOut
                 then map Just (retValOfM ig root)
                 else matchUnitReturnM ig root $> Nothing

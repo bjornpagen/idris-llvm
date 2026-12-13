@@ -99,7 +99,7 @@ showOperands (InstMemoForce m l) = " ." ++ memoModeName m ++ "@" ++ show l
 showOperands (InstArrayBuild rk r) = " rank=" ++ show rk ++ " r" ++ show r
 showOperands (InstArrayView rk) = " rank=" ++ show rk
 showOperands (InstRange ax r) = " ." ++ axisKindName ax ++ " r" ++ show r
-showOperands (InstReduce ac r) = " ." ++ acOpName ac ++ " r" ++ show r
+showOperands (InstReduce step r) = " ." ++ acOpName step.operation ++ " r" ++ show r
 showOperands (InstAlloc ak) = " ." ++ allocKindName ak
 showOperands (InstLoad lm) = " ." ++ loadModeName lm
 showOperands (InstStore sm) = " ." ++ storeModeName sm
@@ -110,7 +110,6 @@ showOperands (InstHole hk) = " ." ++ holeKindName hk
 showOperands (InstFrameOp fk n) = " ." ++ frameKindName fk ++ "#" ++ show n
 showOperands (InstBarrier sc) = " ." ++ memScopeName sc
 showOperands (InstExchange sc ch) = " ." ++ memScopeName sc ++ "." ++ cacheHintName ch
-showOperands (InstMma sh dt) = " ." ++ mmaShapeName sh ++ "." ++ mmaDTypeName dt
 showOperands (InstShuffle sm) = " ." ++ shuffleModeName sm
 showOperands (InstAsyncCopy ak) = " ." ++ asyncCopyKindName ak
 
