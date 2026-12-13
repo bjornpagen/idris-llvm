@@ -1267,6 +1267,9 @@ checkKernelStorage fn = do
 lowerOneFnGraph : VerifiedKernel -> List IciCollective -> Either TpuEmitErr (ShloFunc, TpuBindingPlan)
 lowerOneFnGraph checked colls = do
   let fg = checked.graph
+  if isTpuKernel checked then Right ()
+    else refuse fg.fnName RuleMalformedIr "kernel planned for a different target"
+           "plan the kernel for a TPU before StableHLO lowering"
   core <- case kernelForm checked of
     ArrayForm op => lowerAffine fg op
     ProductForm vc seed bounds => lowerDenseDot fg vc seed bounds

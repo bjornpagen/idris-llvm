@@ -148,6 +148,17 @@ emitHole fc nd srcs = let ctx = fc.emit in case nd.arg of
       _ => pure (8 + fi * 8)
     findHoleOffset _ Nothing fi = pure (8 + fi * 8)
 
+-- Frame bases have word alignment. Omitting align would promise the
+-- native ABI alignment of a wide vector or product, even after an odd
+-- number of words has been pushed.
+frameAlignment : Nat -> Nat
+frameAlignment off = case prim__and_Bits64 (cast off) 7 of
+  0 => 8
+  4 => 4
+  2 => 2
+  6 => 2
+  _ => 1
+
 public export emitFrameOp : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitFrameOp ctx nd srcs =
   let asPtr : LlvmVal -> ST s LlvmVal
@@ -162,10 +173,10 @@ emitFrameOp ctx nd srcs =
     ArgFrame FrameTop _    => do fn <- declRt ctx.mod "idris_rt_frame_top" lPtr [] EffDefault False False False; p <- emitCall ctx CCC lPtr fn []; maybeInt p
     ArgFrame FramePop off  => do fn <- declRt ctx.mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False; _ <- emitCall ctx CCC lVoid fn [ci64 off]; pure unitVal
     ArgFrame FrameFieldLoad off => case srcs of
-      (s0 :: _) => do p <- asPtr s0; loadAt ctx (llvmTy ctx.mod.layouts nd.ty) p off 0
+      (s0 :: _) => do p <- asPtr s0; loadAt ctx (llvmTy ctx.mod.layouts nd.ty) p off (frameAlignment off)
       _ => failEmitVal ctx "FrameFieldLoad missing frame ptr"
     ArgFrame FrameFieldStore off => case srcs of
-      (s0 :: s1 :: _) => do p <- asPtr s0; storeAt ctx s1 p off 0; pure unitVal
+      (s0 :: s1 :: _) => do p <- asPtr s0; storeAt ctx s1 p off (frameAlignment off); pure unitVal
       _ => failEmitVal ctx "FrameFieldStore missing operands"
     _ => pure unitVal
 

@@ -14,6 +14,7 @@ import UOp.Schedule.Legality
 import UOp.Schedule.Physical
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
+import UOp.TargetProofs
 import UOp.Types
 
 %default total
@@ -298,10 +299,11 @@ arrayBody hw part action =
 ||| The caller supplies in-range views and fresh outputs. Disjoint calls
 ||| satisfy 0 <= begin <= end <= rows and share only immutable reads.
 export
-emitCpuContraction : HwProfile -> VerifiedKernel -> Either String String
-emitCpuContraction hw verified = do
-  let fg = verified.graph
-  kernel <- planCpuKernel hw verified
+emitCpuContraction : VerifiedKernel -> Either String String
+emitCpuContraction verified = do
+  let hw = hwProfileForTarget (kernelTarget verified)
+      fg = verified.graph
+  kernel <- planCpuKernel verified
   name <- dispatchName fg.fnName
   -- A worker with no output rows has no views to borrow.
   let body = case (kernel.partition.rows, kernel.partition.cols) of

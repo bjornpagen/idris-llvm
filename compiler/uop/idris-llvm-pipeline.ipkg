@@ -13,14 +13,14 @@ opts = "--total"
 modules
   = UOp.Bits, UOp.Effects, UOp.Types, UOp.ExtSym, UOp.Module, UOp.Op
   , UOp.Typed, UOp.Arena, UOp.Wire, UOp.Contract, UOp.Codec, UOp.Props, UOp.TargetProofs
-  , UOp.Pass.STTables, UOp.Pass.STDbm, UOp.Pass.Layout
+  , UOp.Request, UOp.Pass.STTables, UOp.Pass.STDbm, UOp.Pass.Layout
   , UOp.Pass.DefuncTypes, UOp.Pass.DefuncGraph, UOp.Pass.DefuncLift
   , UOp.Pass.DefuncCollect, UOp.Pass.Defunc
   , UOp.Pass.InlineUtil, UOp.Pass.InlineGraph, UOp.Pass.InlineScore
   , UOp.Pass.InlineFold, UOp.Pass.InlineSwitch, UOp.Pass.InlineClone
   , UOp.Pass.InlineJoinUnbox, UOp.Pass.InlineJoin, UOp.Pass.InlineMemo
   , UOp.Pass.InlineCaf, UOp.Pass.InlineEnv, UOp.Pass.InlineFuse
-  , UOp.Pass.InlineSpec, UOp.Pass.Inline
+  , UOp.Pass.Demand, UOp.Pass.InlineSpec, UOp.Pass.Inline, UOp.Pass.Transition
   , UOp.Pass.Zone, UOp.Pass.RewritePure, UOp.Pass.Dce, UOp.Pass.Rewrite
   , UOp.Pass.DivConst, UOp.Pass.Aegraph, UOp.Pass.StrWriter
   , UOp.Pass.SoAUnboxTypes, UOp.Pass.SoAUnboxPlan, UOp.Pass.SoAUnboxApply

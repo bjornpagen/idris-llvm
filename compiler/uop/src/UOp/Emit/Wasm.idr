@@ -20,6 +20,8 @@ import UOp.Emit.LLVM.Types
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
+import UOp.Request
+import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
 
@@ -68,16 +70,16 @@ payloadTy fn _ = refuse fn "composite wire type"
 -- A library and its compiled bodies cross the filesystem together.
 -- Requiring the complete envelope keeps unrelated program inputs out.
 export
-decodeLibrary : List Bits8 -> Either String (List Bits8, UIRModule)
-decodeLibrary bs = do
+decodeLibrary : HwTarget -> List Bits8 -> Either String (List Bits8, String, UIRModule)
+decodeLibrary hw bs = do
   True <- pure (isPrefixOf libraryMagic bs)
     | False => Left "wasm64 requires a UIRL library built with --library"
   (n, body) <- extent (drop (length libraryMagic) bs)
   let (contract, code) = splitAt n body
   True <- pure (length contract == n && isPrefixOf releaseHeader contract)
     | False => Left "invalid or truncated IDRC release contract"
-  m <- decodeModule code
-  pure (contract, m)
+  (source, m) <- decodeRequest hw code
+  pure (contract, source, m)
 
 checkField : LayoutTable -> String -> WireShape -> Ty -> Either String Field
 checkField tbl fn (Primitive WBytes) (TSum sid) = do
@@ -217,8 +219,7 @@ slotSpec tbl fn cl (i, shape) = do
         Bytes => (4, "null")
         Composite sid _ _ => (3, shapeRef sid)
         _ => (0, "null")
-      width = if slot.byteSize == 0 then 0 else llvmTyBytes (llvmTy tbl slot.ty)
-  pure (descriptor "%idris_slot" slot.byteOffset width kind ref, f)
+  pure (descriptor "%idris_slot" slot.byteOffset slot.byteSize kind ref, f)
 
 ctorSpec : LayoutTable -> SumLayoutInfo -> (CtorLayout, List WireShape) ->
            Either String (String, String, List Field)

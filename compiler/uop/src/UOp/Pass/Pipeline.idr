@@ -1,11 +1,10 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Complete pure Idris 2 middle-end pipeline:
-|||   PreDefunc -> Defunc -> Inline -> Rewrite+Zone -> MemoizeCafs -> StrWriter
-|||   -> Arrays+Rangeify -> Layout -> StaticPromote -> Borrow -> Perceus+FBIP
+|||   PreDefunc -> Defunc -> Demand -> Inline -> Transitions -> Arrays+Rangeify
+|||   -> Rewrite+Zone -> MemoizeCafs -> StrWriter -> Layout -> StaticPromote -> Borrow -> Perceus+FBIP
 |||   -> Tail -> Frames
-||| with phase-indexed `VerifiedModule` witnesses at every stage boundary and
-||| direct canonical `UIRM\x01` binary serialization via `UOp.Wire`.
+||| with phase-indexed witnesses through the final emission boundary.
 module UOp.Pass.Pipeline
 
 import Data.List
@@ -18,7 +17,9 @@ import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.Counted
+import UOp.Pass.Demand
 import UOp.Pass.DirectResult
+import UOp.Pass.Transition
 import public UOp.Pass.Layout
 import public UOp.Pass.Defunc
 import public UOp.Pass.Inline
@@ -76,7 +77,7 @@ public export
 data PipelineError
   = ErrVerifyStage String VerifyError
   | ErrDefunc (List (Nat, String))
-  | ErrScalarWrapper String
+  | ErrDemand String
   | ErrDirectResult String
   | ErrPerceusStage String OwnershipError
   | ErrRefusal UniquenessRefusal
@@ -85,7 +86,7 @@ public export
 Show PipelineError where
   show (ErrVerifyStage stg e)  = "verify failed at " ++ stg ++ ": " ++ show e
   show (ErrDefunc errs)        = "defunctionalization failed: " ++ show errs
-  show (ErrScalarWrapper e)    = "scalar wrapper lowering failed: " ++ e
+  show (ErrDemand e)           = "cannot plan constructor demand: " ++ e
   show (ErrDirectResult e)     = "cannot transfer constructed result: " ++ e
   show (ErrPerceusStage stg e) = "Perceus ownership failed at " ++ stg ++ ": " ++ show e
   show (ErrRefusal r)          = show r
@@ -124,11 +125,12 @@ Show PipelineStats where
         ++ show s.tailStats ++ ", "
         ++ show s.frameStats ++ "}"
 
-||| Serialization needs only the final graph. Earlier verified modules and
-||| layouts can be released as soon as their consuming stage finishes.
-public export
+||| Ownership, frame planning and emission agree on the exact same table.
+||| Only this module can construct the pair after discharging its obligations.
+export
 record PipelineResult where
   constructor MkPipelineResult
+  layouts : LayoutTable
   postTail : VerifiedModule PhPostFrames
   stats    : PipelineStats
 
@@ -153,31 +155,67 @@ closeFunctions input = do
   verified <- checkStage "defunc(PostDefunc)" PhPostDefunc closed
   Right (verified, stats)
 
-inlineFunctions : VerifiedModule PhPostDefunc ->
-                  Either PipelineError (VerifiedModule PhPostDefunc, InlineStats)
-inlineFunctions closed = do
-  scalars <- mapLeft ErrScalarWrapper (unboxScalarWrappers closed.mod)
-  let (inlined, stats) = inlineModuleWithStats (UOp.Pass.Rewrite.moduleTypeEnv scalars) scalars
-  verified <- checkStage "inline(PostDefunc)" PhPostDefunc inlined
-  Right (verified, stats)
+-- Erase the link proof while keeping the exact specialization it checked.
+-- No later pass can be called with the closed graph in place of the plan.
+data PlannedProgram : Type where
+  Planned : HwTarget -> TypeEnv -> (p : ConstructorPlan) ->
+            (0 ok : LinkedProof PhPostDefunc (plannedConstructors p).sums (plannedConstructors p).fns) ->
+            PlannedProgram
 
-rewriteFunctions : Bool -> HwTarget -> VerifiedModule PhPostDefunc ->
-                   Either PipelineError (VerifiedModule PhPostDefunc, RewriteStats, Nat, StrWriterStats)
-rewriteFunctions skip target input = do
-  let (simplified, stats) = if skip then (input.mod, zeroRewriteStats)
-                           else rewriteModuleThen (simplifyFn target) input.mod
+search : HwTarget -> VerifiedModule PhPostDefunc -> Either PipelineError PlannedProgram
+search target closed = do
+  demands <- mapLeft ErrDemand (discoverDemands closed.mod)
+  let tenv = UOp.Pass.Rewrite.moduleTypeEnv (demandProgram demands)
+  p <- mapLeft ErrDemand (planConstructorDemands tenv demands)
+  ok <- mapLeft (ErrVerifyStage "constructor-plan(PostDefunc)")
+          (checkLinked PhPostDefunc (plannedConstructors p).sums (plannedConstructors p).fns)
+  Right (Planned target tenv p ok)
+
+||| The common handoff for closed array code. Keep the original affine
+||| addresses visible until the consumer has selected its storage ABI.
+export
+record ArrayProgram where
+  constructor Scheduled
+  hardware : HwTarget
+  body : VerifiedModule PhPostArrays
+  closed : DefuncStats
+  counts : InlineStats
+  arrays : ArraysStats
+
+export
+arrayModule : ArrayProgram -> UIRModule
+arrayModule p = p.body.mod
+
+export
+arrayTarget : ArrayProgram -> HwTarget
+arrayTarget p = p.hardware
+
+realize : DefuncStats -> PlannedProgram -> Either PipelineError ArrayProgram
+realize ds (Planned target tenv p _) = do
+  let (inlined, stats) = inlineModuleWithStats tenv p
+  verified <- checkStage "inline(PostDefunc)" PhPostDefunc inlined
+  projected <- mapLeft ErrDemand (optimizeTransitions (observeCalls verified.mod))
+  checked <- checkStage "transitions(PostDefunc)" PhPostDefunc projected
+  let (unboxed, _) = runSoAUnboxWithStats checked.mod
+  let (arrays, counts) = runArraysPassWithStats target unboxed
+  scheduled <- checkStage "arrays(PostArrays)" PhPostArrays arrays
+  Right (Scheduled target scheduled ds stats counts)
+
+export
+prepareArrays : HwTarget -> UIRModule -> Either PipelineError ArrayProgram
+prepareArrays target raw = do
+  input <- checkStage "input(PreDefunc)" PhPreDefunc raw
+  (closed, ds) <- closeFunctions input
+  search target closed >>= realize ds
+
+rewriteFunctions : ArrayProgram ->
+                   Either PipelineError (VerifiedModule PhPostArrays, RewriteStats, Nat, StrWriterStats)
+rewriteFunctions (Scheduled target input _ _ _) = do
+  let (simplified, stats) = rewriteModuleThen (simplifyFn target) input.mod
   let (memoized, n) = memoizePureCafs (UOp.Pass.Rewrite.moduleTypeEnv simplified) simplified
   let (writers, sw) = lowerStringWritersWithStats memoized
-  verified <- checkStage "rewrite+aegraph+caf+strwriter(PostDefunc)" PhPostDefunc writers
+  verified <- checkStage "rewrite+aegraph+caf+strwriter(PostArrays)" PhPostArrays writers
   Right (verified, stats, n, sw)
-
-lowerArrays : HwTarget -> VerifiedModule PhPostDefunc ->
-              Either PipelineError (VerifiedModule PhPostArrays, ArraysStats)
-lowerArrays target input = do
-  let (unboxed, _) = runSoAUnboxWithStats input.mod
-  let (arrays, stats) = runArraysPassWithStats target unboxed
-  verified <- checkStage "arrays(PostArrays)" PhPostArrays arrays
-  Right (verified, stats)
 
 ||| Layouts and the memory-lowered module travel together to frame planning.
 record MemoryPlan where
@@ -192,18 +230,15 @@ lowerMemory target arrays = do
   let layouts = computeLayouts arrays.mod target
   let tenv = UOp.Pass.Rewrite.moduleTypeEnv arrays.mod
   let (promoted, n) = runStaticPromotion tenv arrays.mod
-  -- Removing a result cell can remove the reset which witnesses a
-  -- uniqueness promise. Discharge every original promise before routing.
-  let (initial, counts) = runMemoryPassWithStats promoted layouts
-  _ <- mapLeft ErrRefusal (checkUniquenessPromises initial)
-  routed <- mapLeft ErrDirectResult (directResults target tenv promoted)
-  (owned, stats, returns) <- case routed of
-    Nothing => Right (initial, counts, noDirectReturns)
+  routed <- mapLeft ErrDirectResult (routeResults tenv (observeCalls promoted))
+  (selected, returns) <- case routed of
+    Nothing => Right (promoted, noDirectReturns)
     Just (m, promises) => do
+      _ <- mapLeft ErrRefusal (checkOriginalPromises promoted layouts)
       direct <- checkStage "direct-results(PostArrays)" PhPostArrays m
-      let (final, revised) = runMemoryPassWithStats direct.mod layouts
-      _ <- mapLeft ErrRefusal (checkUniquenessPromises final)
-      Right (final, revised, promises)
+      Right (direct.mod, promises)
+  let (owned, stats) = runMemoryPassWithStats selected layouts
+  _ <- mapLeft ErrRefusal (checkUniquenessPromises owned)
   checked <- checkStage "memory(PostMemory)" PhPostMemory owned
   _ <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts checked.mod)
   let (expanded, _) = runDropSpecAndExpandReuseWithStats layouts checked.mod
@@ -230,35 +265,32 @@ memoryProgram : PreparedProgram -> VerifiedModule PhPostMemory
 memoryProgram (Prepared _ plan _ _ _ _ _ _ _) = plan.program
 
 export
-prepareMiddleEnd : Bool -> HwTarget -> UIRModule -> Either PipelineError PreparedProgram
-prepareMiddleEnd skipRewrite target raw = do
-  input <- checkStage "input(PreDefunc)" PhPreDefunc raw
-  (closed, ds) <- closeFunctions input
-  (inlined, is0) <- inlineFunctions closed
-  (rewritten, rs, n, sw) <- rewriteFunctions skipRewrite target inlined
-  (arrays, as0) <- lowerArrays target rewritten
-  (plan, promoted, ms) <- lowerMemory target arrays
-  let is1 = { cafsMemoized $= (+ n) } is0
-  Right (Prepared target plan ds is1 rs sw as0 promoted ms)
+prepareMiddleEnd : HwTarget -> UIRModule -> Either PipelineError PreparedProgram
+prepareMiddleEnd target raw = do
+  p <- prepareArrays target raw
+  (rewritten, rs, n, sw) <- rewriteFunctions p
+  (plan, promoted, ms) <- lowerMemory p.hardware rewritten
+  let is1 = { cafsMemoized $= (+ n) } p.counts
+  Right (Prepared p.hardware plan p.closed is1 rs sw p.arrays promoted ms)
 
 export
 finishMiddleEnd : PreparedProgram -> Either PipelineError PipelineResult
 finishMiddleEnd (Prepared target plan ds is1 rs sw as0 promoted ms) = do
   (frames, ts, fs) <- lowerFrames target plan
-  Right (MkPipelineResult frames (MkPipelineStats ds is1 rs sw as0 promoted ms ts fs))
-
-export
-runMiddleEndOpts : Bool -> HwTarget -> UIRModule -> Either PipelineError PipelineResult
-runMiddleEndOpts skipRewrite target raw = prepareMiddleEnd skipRewrite target raw >>= finishMiddleEnd
+  Right (MkPipelineResult plan.layouts frames (MkPipelineStats ds is1 rs sw as0 promoted ms ts fs))
 
 export
 runMiddleEnd : HwTarget -> UIRModule -> Either PipelineError PipelineResult
-runMiddleEnd = runMiddleEndOpts False
+runMiddleEnd target raw = prepareMiddleEnd target raw >>= finishMiddleEnd
 
-||| Run the full pure Idris 2 middle-end and serialize the verified `PhPostFrames`
-||| module directly to canonical `UIRM\x01` binary wire bytes for LLVM codegen.
-public export
-compileMiddleEndToUirm : HwTarget -> UIRModule -> Either PipelineError (List Bits8, PipelineResult)
-compileMiddleEndToUirm target mod0 = do
-  res <- runMiddleEnd target mod0
-  Right (encodeModule res.postTail.mod, res)
+export
+emissionModule : PipelineResult -> UIRModule
+emissionModule res = res.postTail.mod
+
+export
+emissionLayouts : PipelineResult -> LayoutTable
+emissionLayouts res = res.layouts
+
+export
+pipelineStats : PipelineResult -> PipelineStats
+pipelineStats res = res.stats

@@ -3,7 +3,7 @@
 ||| Verified 45-op UOp contraction workload builder and Metal shader emitter.
 |||
 ||| Every kernel is constructed as a pure closed-45-op `FnGraph`, checked via
-||| `verifyFn PhPostArrays emptyTypeEnv []`, extracted strictly through
+||| the compiler's target-specific middle end, extracted strictly through
 ||| `extractGpuKernelFromFn` (zero name matching, zero fabricated `CheckedContraction`),
 ||| and emitted strictly through `UOp.Emit.Metal`.
 module EmitContractions
@@ -1501,16 +1501,16 @@ emitOneWorkload w = do
       prof   = meta.wmProfile
       target = profileTarget prof
       file   = w.name ++ ".metal"
-  case verifyKernel fg of
+  case verifyKernel target fg of
     Left err => Left ("verification failed for " ++ w.name ++ ": " ++ err)
     Right verified =>
-      case extractGpuKernelFromFn target verified of
+      case extractGpuKernelFromFn verified of
         Nothing   => Left ("extractGpuKernelFromFn returned Nothing for " ++ w.name)
         Just spec => do
           vl     <- verifyLaunchContract w.name meta.wmExpected spec
           source <- profileEmitter prof [spec] target
           detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
-          let cName   = graphContractName fg spec
+          let cName   = graphContractName verified.graph spec
               noteStr = "contract=" ++ cName ++ ",acc_frag=" ++ detectedAccFragStr detAcc
               row     = formatManifestRow w meta spec vl file
               f16Mma  = isJust spec.contraction && isBufF16 meta.wmInDt && isBufF16 meta.wmOutDt

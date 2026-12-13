@@ -30,7 +30,7 @@ import UOp.Wire
 tableElement : STTable s (List (List Ty)) -> Ty -> ST s Bool
 tableElement sums (TSum sid) = do
   Just ctors <- lookupST sums sid | Nothing => pure False
-  case (computeSumLayout sid ctors).repr of
+  case classifySum ctors of
     SLPureEnum _ => pure True
     _ => pure False
 tableElement _ el = pure (isPrimScalarTy el || el == TChar)

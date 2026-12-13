@@ -4,7 +4,7 @@
 |||
 ||| Type-checks an Idris 2 module via `compiler/checker`,
 ||| lowers the strict monomorphic subset to `UOp.Wire.UIRModule`, and writes
-||| exact raw `UIRM\x01` binary bytes via `Data.Buffer` + `System.File.Buffer`.
+||| a target-bound compilation request. Planning runs in the consuming process.
 module Front.Main
 
 import Core.Context
@@ -43,8 +43,7 @@ import UOp.Arena
 import UOp.Codec
 import UOp.Contract
 import UOp.Op
-import UOp.Pass.Perceus
-import UOp.Pass.Pipeline
+import UOp.Request
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -60,11 +59,11 @@ record CliConfig where
   product      : Product
   inputFile, outputFile, sourceDir, prefixDir : Maybe String
   pkgPaths, packages : List String
-  noPrelude, dumpUir, verifyUir, totalDefault, traceLower, rawUir, skipRewrite : Bool
+  noPrelude, dumpUir, totalDefault, traceLower : Bool
   hwTarget     : HwTarget
 
 defaultConfig : CliConfig
-defaultConfig = MkCliConfig Executable Nothing Nothing Nothing Nothing [] [] False False True False False False False (targetHardware (resolveHost TgtHost))
+defaultConfig = MkCliConfig Executable Nothing Nothing Nothing Nothing [] [] False False False False (targetHardware (resolveHost TgtHost))
 
 parseHwTarget : String -> Maybe HwTarget
 parseHwTarget "metal-m6" = Just targetMetalM6
@@ -95,12 +94,9 @@ parseCli args = do
     go ("--library" :: r) c             = select LibraryCode r c
     go ("-o" :: out :: r) c             = go r ({ outputFile := Just out } c)
     go ("--dump-uir" :: r) c            = go r ({ dumpUir := True } c)
-    go ("--no-verify" :: r) c           = go r ({ verifyUir := False } c)
     go ("--no-prelude" :: r) c          = go r ({ noPrelude := True } c)
     go ("--total" :: r) c               = go r ({ totalDefault := True } c)
     go ("--trace" :: r) c               = go r ({ traceLower := True } c)
-    go ("--raw-uir" :: r) c             = go r ({ rawUir := True } c)
-    go ("--skip-rewrite" :: r) c        = go r ({ skipRewrite := True } c)
     go ("--target" :: t :: r) c         = case parseHwTarget t of
                                             Just hw => go r ({ hwTarget := hw } c)
                                             Nothing => Left ("unknown target: " ++ t)
@@ -136,12 +132,13 @@ send bytes = do
 
 -- Keep only the current wire record as a list. Grow one packed buffer
 -- before opening the file so allocation errors leave the destination alone.
-writeModule : String -> Maybe Contract -> UIRModule -> IO (Either String ())
-writeModule path contract mod = do
+writeModule : HwTarget -> String -> String -> Maybe Contract -> UIRModule -> IO (Either String ())
+writeModule hw source path contract mod = do
+  let request = encodeRequestHeader hw source mod
   let header = case contract of
-        Nothing => encodeModuleHeader mod []
+        Nothing => request
         Just api => let image = renderContract Release api in
-          libraryMagic ++ encodeNat (length image) ++ image ++ encodeModuleHeader mod []
+          libraryMagic ++ encodeNat (length image) ++ image ++ request
   let size = cast {to = Int} (length header)
   Just buf <- newBuffer size | Nothing => failed size
   fillBuf buf 0 header
@@ -280,18 +277,11 @@ compileFile cfg inputPath outputPath = withSession (defaultOpts ErrorLvl) $
         Reloaded _ <- Idris.ModTree.buildMain mainMod inputPath
           | NotBuilt (e ::: _) => throw e
         pure (Program, Nothing)
-    Right mod0 <- lowerModule entry mainMod cfg.verifyUir cfg.traceLower | Left ferr => pure (Left ferr)
-    do
-        let optRes : Either FrontErr UIRModule
-            optRes = if cfg.rawUir then Right mod0 else
-              case runMiddleEndOpts cfg.skipRewrite cfg.hwTarget mod0 of
-                Right res               => Right res.postTail.mod
-                Left (ErrRefusal ref)   => Left (ErrDiag (MkDiag RefUniqueness ref.what (MkLoc inputPath 0 0) ref.guidance))
-                Left perr               => Left (ErrIO ("middle-end failed: " ++ show perr))
-        Right mod <- pure optRes | Left ferr => pure (Left ferr)
-        when cfg.dumpUir $ coreLift (putStr (dumpModuleAscii mod))
-        Right () <- coreLift (writeModule outputPath contract mod) | Left ioMsg => pure (Left (ErrIO ioMsg))
-        pure (Right ()))
+    Right mod <- lowerModule entry mainMod cfg.traceLower | Left ferr => pure (Left ferr)
+    when cfg.dumpUir $ coreLift (putStr (dumpModuleAscii mod))
+    Right () <- coreLift (writeModule cfg.hwTarget inputPath outputPath contract mod)
+      | Left ioMsg => pure (Left (ErrIO ioMsg))
+    pure (Right ()))
     (\err => Left <$> errorToRefusal cfg err)
 
 runPkgAction : CliConfig -> PkgCommand -> String -> Core (Either FrontErr ())
@@ -318,7 +308,7 @@ resolvePkgPaths cfg = do
   pure ({ prefixDir := pref, pkgPaths := paths } cfg)
 
 usageText : String
-usageText = "usage: idris-llvm-front [--library] <input.idr> -o <output.uir> [--target <triple>] [--dump-uir] [--no-prelude] [--prefix <dir>] [--package-path <dir>] [-p <pkg>] [--total] [--no-verify]\n       idris-llvm-front --check <input.idr> [--source-dir <dir>] [-p <pkg>] [--total]\n       idris-llvm-front --interface <input.idr> [--source-dir <dir>] < source.idr > interface.idrc\n       idris-llvm-front --install-pkg <pkg.ipkg> --prefix <dir>"
+usageText = "usage: idris-llvm-front [--library] <input.idr> -o <output.uir> [--target <triple>] [--dump-uir] [--no-prelude] [--prefix <dir>] [--package-path <dir>] [-p <pkg>] [--total]\n       idris-llvm-front --check <input.idr> [--source-dir <dir>] [-p <pkg>] [--total]\n       idris-llvm-front --interface <input.idr> [--source-dir <dir>] < source.idr > interface.idrc\n       idris-llvm-front --install-pkg <pkg.ipkg> --prefix <dir>"
 
 frontErrExit : FrontErr -> ExitCode
 frontErrExit (ErrDiag _) = ExitFailure 3; frontErrExit (ErrUsage _) = ExitFailure 2; frontErrExit (ErrIO _) = ExitFailure 1

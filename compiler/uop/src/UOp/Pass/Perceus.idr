@@ -712,8 +712,14 @@ Eq UniquenessRefusal where
   a == b = a.what == b.what && a.guidance == b.guidance
 
 public export
+uniquenessDiagnostic : String -> UniquenessRefusal -> String
+uniquenessDiagnostic source r =
+  "unsupported (uniqueness): " ++ r.what ++ "\n  where: " ++ source ++
+  ":0:0\n  why: uniqueness\n  guidance: " ++ r.guidance
+
+public export
 Show UniquenessRefusal where
-  show r = "unsupported (uniqueness): " ++ r.what ++ "\n  where: <module>:0:0\n  why: uniqueness\n  guidance: " ++ r.guidance
+  show = uniquenessDiagnostic "<module>"
 
 demangleIdrisFn : String -> String
 demangleIdrisFn raw = pack (map (\c => if c == '_' then '.' else c) (stripLastFnSuffix (stripIdrPrefix (unpack raw))))
@@ -760,6 +766,12 @@ listAtU : Nat -> List a -> Maybe a
 listAtU _ [] = Nothing
 listAtU Z (x :: _) = Just x
 listAtU (S k) (_ :: xs) = listAtU k xs
+
+-- Only a reset of a unique sum can seed an in-place promise.
+hasUniqueSumParam : List (Ty, OwnershipMode) -> Bool
+hasUniqueSumParam [] = False
+hasUniqueSumParam ((TSum _, Unique) :: _) = True
+hasUniqueSumParam (_ :: rest) = hasUniqueSumParam rest
 
 ||| Total interprocedural uniqueness-promise verifier. Refuses any call or
 ||| suspension capture that passes a shared value to an in-place rebuilding parameter.
@@ -947,11 +959,6 @@ checkUniquenessPromises mod =
       let pLen = length fg.params
       in indexFnSlots rest (off + pLen) (maybe (smInsert fg.fnName (off, pLen) m) (const m) (smLookup fg.fnName m)) (tot + pLen)
 
-    hasUniqueSumParam : List (Ty, OwnershipMode) -> Bool
-    hasUniqueSumParam [] = False
-    hasUniqueSumParam ((TSum _, Unique) :: _) = True
-    hasUniqueSumParam (_ :: rest) = hasUniqueSumParam rest
-
     seedParams : STBitSet s -> STBitSet s -> Nat -> List (Ty, OwnershipMode) -> List UOpId -> ST s ()
     seedParams _ _ _ [] _ = pure ()
     seedParams _ _ _ _ [] = pure ()
@@ -1017,3 +1024,13 @@ runMemoryPassWithStats mod layouts =
 public export
 runMemoryPass : UIRModule -> LayoutTable -> UIRModule
 runMemoryPass mod layouts = Builtin.fst (runMemoryPassWithStats mod layouts)
+
+||| A representation change may remove a reset. Check the original calling
+||| convention first, but only construct its ownership graph if it can
+||| possibly have a promise. Borrow inference cannot introduce Unique.
+export
+checkOriginalPromises : UIRModule -> LayoutTable -> Either UniquenessRefusal ()
+checkOriginalPromises m layouts =
+  if any (hasUniqueSumParam . (.params)) m.fns
+     then checkUniquenessPromises (runMemoryPass m layouts)
+     else Right ()

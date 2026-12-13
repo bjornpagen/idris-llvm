@@ -33,31 +33,16 @@ public export
 kWordBytes : Nat
 kWordBytes = 8
 
-mutual
-  public export
-  layoutTySizeAlign : LayoutTable -> Ty -> SizeAlign
-  layoutTySizeAlign layouts (TSum sid) =
-    case findSum sid layouts of
-      Just si => case si.repr of
-        -- A singleton can be reconstructed. An empty sum has no atom, so
-        -- its original SSA byte must travel through the frame unchanged.
-        SLZeroWord   => MkSizeAlign (if isNil si.ctors then 1 else 0) A1
-        SLPureEnum c => if c <= 256 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
-        _            => MkSizeAlign wordBytes A8
-      Nothing => MkSizeAlign wordBytes A8
-  layoutTySizeAlign layouts (TProd elems) = prodLayoutSizeAlign layouts elems 0 A1
-  layoutTySizeAlign _ t = scalarSizeAlign t
-
-  prodLayoutSizeAlign : LayoutTable -> List Ty -> Nat -> Align -> SizeAlign
-  prodLayoutSizeAlign _ [] off maxAl = MkSizeAlign (alignUp off maxAl) maxAl
-  prodLayoutSizeAlign layouts (t :: ts) off maxAl =
-    let sa   = layoutTySizeAlign layouts t
-        off' = alignUp off sa.align + sa.byteSize
-    in prodLayoutSizeAlign layouts ts off' (maxAlign maxAl sa.align)
+-- A singleton is reconstructible. An empty sum has no atom, so preserve
+-- its SSA byte when spilling and restoring a continuation.
+frameSizeAlign : LayoutTable -> Ty -> SizeAlign
+frameSizeAlign layouts = sizeAlignUsing (\sid => case findSum sid layouts of
+  Just si => if isNil si.ctors then MkSizeAlign 1 A1 else sumReprSizeAlign si.repr
+  Nothing => MkSizeAlign wordBytes A8)
 
 public export
-layoutTySize : LayoutTable -> Ty -> Nat
-layoutTySize layouts t = (layoutTySizeAlign layouts t).byteSize
+frameSize : LayoutTable -> Ty -> Nat
+frameSize layouts t = (frameSizeAlign layouts t).byteSize
 
 public export
 alignUpWord : Nat -> Nat
@@ -339,7 +324,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
           unlessST isPre $ do
             mUn <- lookupNodeST callerArena u
             whenJustST mUn (\un =>
-              whenST (layoutTySize layouts un.ty > 0 && isCheapRematOp un) $ do
+              whenST (frameSize layouts un.ty > 0 && isCheapRematOp un) $ do
                 allOkRef <- newSTRef True
                 forEachST un.src (\srcU => do
                   ok0 <- readSTRef allOkRef
@@ -367,7 +352,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
           whenST stillCap $ do
             mUn <- lookupNodeST callerArena u
             whenJustST mUn (\un =>
-              modifySTRef capMetaRev (MkCapMeta u un.ty (layoutTySizeAlign layouts un.ty) ::))))
+              modifySTRef capMetaRev (MkCapMeta u un.ty (frameSizeAlign layouts un.ty) ::))))
       rawMetas <- readSTRef capMetaRev
       let sortedMetas = sortCapMetasDesc (reverse rawMetas)
       let (storedCaps, unitCaps, endOff) = packCapMetas sortedMetas 0

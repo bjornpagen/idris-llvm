@@ -319,28 +319,55 @@ scalarSizeAlign TChar        = MkSizeAlign 4 A4
 scalarSizeAlign TBuilder     = MkSizeAlign builderBytes A8
 scalarSizeAlign _            = MkSizeAlign wordBytes A8
 
-mutual
-  public export
-  tySizeAlign : Ty -> SizeAlign
-  tySizeAlign (TProd elems) = prodSizeAlign elems 0 A1
-  tySizeAlign (TVec n el)   =
-    case tySizeAlign el of
-      MkSizeAlign esz al =>
-        let tot = n * esz
-            val = if tot >= 8 then A8
-                  else if tot >= 4 then maxAlign A4 al
-                  else if tot >= 2 then maxAlign A2 al
-                  else al
-        in MkSizeAlign tot val
-  tySizeAlign t             = scalarSizeAlign t
+-- A native struct member occupies its entire allocation even when the
+-- enclosing object is packed. Preserve natural alignment inside a product.
+-- Only the address of the whole object uses the word-aligned storage ABI.
+record NativeSize where
+  constructor Storage
+  bytes : Nat
+  mask : Nat
 
-  public export
-  prodSizeAlign : List Ty -> Nat -> Align -> SizeAlign
-  prodSizeAlign [] off maxAl = MkSizeAlign (alignUp off maxAl) maxAl
-  prodSizeAlign (t :: ts) off maxAl =
-    case tySizeAlign t of
-      MkSizeAlign bsz al =>
-        prodSizeAlign ts (alignUp off al + bsz) (maxAlign maxAl al)
+padNative : Nat -> Nat -> Nat
+padNative off mask = divNatNZ (off + mask) (S mask) ItIsSucc * S mask
+
+nativeScalar : SizeAlign -> NativeSize
+nativeScalar sa = Storage sa.byteSize (minus (alignBytes sa.align) 1)
+
+-- With no vector alignment override, the allocation and ABI alignment
+-- are the first power of two covering the stored bytes. Each doubling
+-- advances by at least one byte.
+vectorSize : Nat -> NativeSize
+vectorSize bytes = grow bytes 1
+  where
+    grow : Nat -> Nat -> NativeSize
+    grow Z a = Storage a (minus a 1)
+    grow (S k) a = if a >= bytes then Storage a (minus a 1) else grow k (a + a)
+
+mutual
+  nativeSize : (Nat -> SizeAlign) -> Ty -> NativeSize
+  nativeSize atSum (TSum sid) = nativeScalar (atSum sid)
+  nativeSize atSum (TProd []) = Storage 1 0
+  nativeSize atSum (TProd elems) = productSize atSum elems 0 0
+  nativeSize _ (TVec n TBool) = vectorSize (divNatNZ (n + 7) 8 ItIsSucc)
+  nativeSize atSum (TVec n el) = vectorSize (n * max 1 (nativeSize atSum el).bytes)
+  nativeSize _ t = nativeScalar (scalarSizeAlign t)
+
+  -- An omitted standalone unit or zero-word sum still has an i8 member
+  -- in an SSA aggregate. An empty product is itself represented by i8.
+  productSize : (Nat -> SizeAlign) -> List Ty -> Nat -> Nat -> NativeSize
+  productSize _ [] off mask = Storage (padNative off mask) mask
+  productSize atSum (t :: ts) off mask =
+    case nativeSize atSum t of
+      Storage sz m => productSize atSum ts (padNative off m + max 1 sz) (max mask m)
+
+public export
+sizeAlignUsing : (Nat -> SizeAlign) -> Ty -> SizeAlign
+sizeAlignUsing atSum t = case nativeSize atSum t of
+  Storage sz mask => MkSizeAlign sz (case mask of 0 => A1; 1 => A2; 3 => A4; _ => A8)
+
+public export
+tySizeAlign : Ty -> SizeAlign
+tySizeAlign = sizeAlignUsing (const (MkSizeAlign wordBytes A8))
 
 ||| Universal theorem: every Apple Silicon DMP heap pointer type is word-sized `(8, A8)`.
 public export
@@ -373,70 +400,6 @@ dmpPtrIsWordSized TF8E4M3       p = absurd p
 dmpPtrIsWordSized TF8E5M2       p = absurd p
 dmpPtrIsWordSized (TPacked4 _)  p = absurd p
 dmpPtrIsWordSized (TVec _ _)    p = absurd p
-
--- DMP managed-pointer-first + scalars-descending-by-alignment field sorting
-
-public export
-scalarsWithAlign : Align -> List (Nat, Ty) -> List (Nat, Ty)
-scalarsWithAlign _ [] = []
-scalarsWithAlign a ((i, t) :: rest) =
-  if not (isDmpPtrTy t) && (tySizeAlign t).align == a
-    then (i, t) :: scalarsWithAlign a rest
-    else scalarsWithAlign a rest
-
-public export
-sortScalarsDesc : List (Nat, Ty) -> List (Nat, Ty)
-sortScalarsDesc xs =
-     scalarsWithAlign A8 xs
-  ++ scalarsWithAlign A4 xs
-  ++ scalarsWithAlign A2 xs
-  ++ scalarsWithAlign A1 xs
-
-||| Stable Apple Silicon DMP layout permutation:
-||| 8-byte managed heap pointers first, followed by scalars descending by alignment
-||| (`A8`, `A4`, `A2`, `A1`), preserving each field's `logicalIdx`.
-public export
-sortFieldsDmp : List (Nat, Ty) -> List (Nat, Ty)
-sortFieldsDmp xs = dmpPtrFields xs ++ sortScalarsDesc xs
-
--- Proofs on `sortFieldsDmp`
-
-allBoolAppend : AllBool p xs -> AllBool p ys -> AllBool p (xs ++ ys)
-allBoolAppend ABNil         qy = qy
-allBoolAppend (ABCons px r) qy = ABCons px (allBoolAppend r qy)
-
-scalarsWithAlignNotPtr : (a : Align) -> (xs : List (Nat, Ty)) ->
-                         AllBool (\ft => not (isDmpPtrTy (Builtin.snd ft))) (scalarsWithAlign a xs)
-scalarsWithAlignNotPtr _ [] = ABNil
-scalarsWithAlignNotPtr a ((_, t) :: rest) with (isDmpPtrTy t) proof pt
-  _ | True  = scalarsWithAlignNotPtr a rest
-  _ | False with ((tySizeAlign t).align == a)
-    _ | True  = ABCons (rewrite pt in Refl) (scalarsWithAlignNotPtr a rest)
-    _ | False = scalarsWithAlignNotPtr a rest
-
-dmpPtrFieldsAllPtr : (xs : List (Nat, Ty)) ->
-                     AllBool (\ft => isDmpPtrTy (Builtin.snd ft)) (dmpPtrFields xs)
-dmpPtrFieldsAllPtr [] = ABNil
-dmpPtrFieldsAllPtr ((_, t) :: rest) with (isDmpPtrTy t) proof pt
-  _ | True  = ABCons pt (dmpPtrFieldsAllPtr rest)
-  _ | False = dmpPtrFieldsAllPtr rest
-
-ptrFirstConcat : AllBool (\ft => isDmpPtrTy (Builtin.snd ft)) ps ->
-                 AllBool (\ft => not (isDmpPtrTy (Builtin.snd ft))) ss ->
-                 PtrFirstOrdered (ps ++ ss)
-ptrFirstConcat ABNil           okS = PFScalarsOnly okS
-ptrFirstConcat (ABCons okP rs) okS = PFPtrCons okP (ptrFirstConcat rs okS)
-
-||| Universal theorem: `sortFieldsDmp` places EVERY DMP pointer strictly before
-||| EVERY scalar field.
-public export
-sortFieldsPtrFirst : (xs : List (Nat, Ty)) -> PtrFirstOrdered (sortFieldsDmp xs)
-sortFieldsPtrFirst xs =
-  ptrFirstConcat (dmpPtrFieldsAllPtr xs)
-    (allBoolAppend (scalarsWithAlignNotPtr A8 xs)
-      (allBoolAppend (scalarsWithAlignNotPtr A4 xs)
-        (allBoolAppend (scalarsWithAlignNotPtr A2 xs)
-          (scalarsWithAlignNotPtr A1 xs))))
 
 -- Physical field slots & erased non-overlap / pointer-first invariants
 
@@ -507,82 +470,6 @@ record PackResult where
   endOff   : Nat
   maxAlign : Align
   slots    : List FieldSlot
-
-public export
-packStep : (li : Nat) -> (off : Nat) -> (bsz : Nat) -> (al : Align) -> (t : Ty) ->
-           (0 alPrf : MultipleOf (alignBytes al) off) -> PackResult -> PackResult
-packStep li off bsz al t alPrf (MkPackResult endOff' maxAl' slots') =
-  MkPackResult endOff' maxAl' (MkFieldSlot li off bsz al (isDmpPtrTy t) t alPrf :: slots')
-
-packStepValid : (cur, li, off, bsz : Nat) -> (al : Align) -> (t : Ty) ->
-                (0 le : LTE cur off) ->
-                (0 p : MultipleOf (alignBytes al) off) ->
-                (r : PackResult) ->
-                SlotsValid (off + bsz) r.endOff r.slots ->
-                SlotsValid cur (packStep li off bsz al t p r).endOff (packStep li off bsz al t p r).slots
-packStepValid _ _ _ _ _ _ le _ (MkPackResult _ _ _) rv = SVCons le rv
-
-packStepScalar : (li, off, bsz : Nat) -> (al : Align) -> (t : Ty) ->
-                 (0 okH : not (isDmpPtrTy t) = True) ->
-                 (0 p : MultipleOf (alignBytes al) off) ->
-                 (r : PackResult) ->
-                 SlotsScalarOnly r.slots ->
-                 SlotsScalarOnly (packStep li off bsz al t p r).slots
-packStepScalar _ _ _ _ _ okH _ (MkPackResult _ _ _) rs = SSCons okH rs
-
-packStepPtr : (li, off, bsz : Nat) -> (al : Align) -> (t : Ty) ->
-              (0 okP : isDmpPtrTy t = True) ->
-              (0 p : MultipleOf (alignBytes al) off) ->
-              (r : PackResult) ->
-              SlotsPtrFirst r.slots ->
-              SlotsPtrFirst (packStep li off bsz al t p r).slots
-packStepPtr _ _ _ _ _ okP _ (MkPackResult _ _ _) rp = SPFPtrCons okP rp
-
--- Evaluate tySizeAlign and the recursive PackResult strictly once per field via
--- case + packStep so wide constructors pack in O(K) instead of O(3^K).
-public export
-packFields : Nat -> Align -> List (Nat, Ty) -> PackResult
-packFields cur maxAl [] = MkPackResult cur maxAl []
-packFields cur maxAl ((li, t) :: rest) =
-  case tySizeAlign t of
-    MkSizeAlign bsz al =>
-      packStep li (alignUp cur al) bsz al t (alignUpAligned cur al)
-        (packFields (alignUp cur al + bsz) (maxAlign maxAl al) rest)
-
-||| Universal theorem: `packFields` produces strictly header-safe, pairwise
-||| non-overlapping, in-bounds `FieldSlot`s.
-public export
-packFieldsValid : (cur : Nat) -> (ma : Align) -> (fs : List (Nat, Ty)) ->
-                  SlotsValid cur (packFields cur ma fs).endOff (packFields cur ma fs).slots
-packFieldsValid cur _ [] = SVNil reflexive
-packFieldsValid cur ma ((li, t) :: rest) with (tySizeAlign t)
-  _ | MkSizeAlign bsz al =
-    packStepValid cur li (alignUp cur al) bsz al t (alignUpGe cur al) (alignUpAligned cur al)
-      (packFields (alignUp cur al + bsz) (maxAlign ma al) rest)
-      (packFieldsValid (alignUp cur al + bsz) (maxAlign ma al) rest)
-
-packScalarsAllNotPtr : (cur : Nat) -> (ma : Align) -> (fs : List (Nat, Ty)) ->
-                       AllBool (\ft => not (isDmpPtrTy (Builtin.snd ft))) fs ->
-                       SlotsScalarOnly (packFields cur ma fs).slots
-packScalarsAllNotPtr _ _ [] ABNil = SSNil
-packScalarsAllNotPtr cur ma ((li, t) :: rest) (ABCons okHead okRest) with (tySizeAlign t)
-  _ | MkSizeAlign bsz al =
-    packStepScalar li (alignUp cur al) bsz al t okHead (alignUpAligned cur al)
-      (packFields (alignUp cur al + bsz) (maxAlign ma al) rest)
-      (packScalarsAllNotPtr (alignUp cur al + bsz) (maxAlign ma al) rest okRest)
-
-||| Universal theorem: packing a DMP-ordered field list preserves `SlotsPtrFirst`.
-public export
-packFieldsPtrFirst : (cur : Nat) -> (ma : Align) -> (fs : List (Nat, Ty)) ->
-                     PtrFirstOrdered fs ->
-                     SlotsPtrFirst (packFields cur ma fs).slots
-packFieldsPtrFirst cur ma fs (PFScalarsOnly okS) =
-  SPFScalars (packScalarsAllNotPtr cur ma fs okS)
-packFieldsPtrFirst cur ma ((li, t) :: rest) (PFPtrCons okPtr pfRest) with (tySizeAlign t)
-  _ | MkSizeAlign bsz al =
-    packStepPtr li (alignUp cur al) bsz al t okPtr (alignUpAligned cur al)
-      (packFields (alignUp cur al + bsz) (maxAlign ma al) rest)
-      (packFieldsPtrFirst (alignUp cur al + bsz) (maxAlign ma al) rest pfRest)
 
 -- Sum & constructor layout representations (illegal states unrepresentable)
 
@@ -766,70 +653,235 @@ public export
 tyAlign : Ty -> Align
 tyAlign t = (tySizeAlign t).align
 
--- Layout computation
+public export
+sumReprIsUnboxed : SumRepr -> Bool
+sumReprIsUnboxed SLZeroWord     = True
+sumReprIsUnboxed (SLPureEnum _) = True
+sumReprIsUnboxed _              = False
 
-indexList : Nat -> List a -> List (Nat, a)
-indexList _ []        = []
-indexList i (x :: xs) = (i, x) :: indexList (S i) xs
+public export
+sumIsUnboxed : SumLayoutInfo -> Bool
+sumIsUnboxed si = sumReprIsUnboxed si.repr
 
-countCtorKinds : Nat -> List (List Ty) -> (Nat, Nat, Nat)
-countCtorKinds _ [] = (0, 0, 0)
-countCtorKinds i (fs :: rest) =
-  let (p, a, sole) = countCtorKinds (S i) rest
+public export
+sumReprSizeAlign : SumRepr -> SizeAlign
+sumReprSizeAlign SLZeroWord     = MkSizeAlign 0 A1
+sumReprSizeAlign (SLPureEnum n) = if n <= 256 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
+sumReprSizeAlign _              = MkSizeAlign wordBytes A8
+
+public export
+tySizeAlignWithReprs : (Nat -> Maybe SumRepr) -> Ty -> SizeAlign
+tySizeAlignWithReprs rm = sizeAlignUsing (\sid => maybe (MkSizeAlign wordBytes A8) sumReprSizeAlign (rm sid))
+
+public export
+layoutTySizeAlign : LayoutTable -> Ty -> SizeAlign
+layoutTySizeAlign tbl = tySizeAlignWithReprs (\sid => map (.repr) (findSum sid tbl))
+
+public export
+layoutTySize : LayoutTable -> Ty -> Nat
+layoutTySize tbl t = (layoutTySizeAlign tbl t).byteSize
+
+public export
+layoutTyAlign : LayoutTable -> Ty -> Align
+layoutTyAlign tbl t = (layoutTySizeAlign tbl t).align
+
+public export
+isHeapDmpPtrWithReprs : (Nat -> Maybe SumRepr) -> Ty -> Bool
+isHeapDmpPtrWithReprs rm t =
+  if not (isDmpPtrTy t) then False
+  else case t of
+    TSum sid =>
+      case rm sid of
+        Just sr => not (sumReprIsUnboxed sr)
+        Nothing => True
+    _ => True
+
+-- Generalized DMP pointer-first ordering and packing proofs over two-pass `isPtr`
+
+data PredPtrFirst : (Ty -> Bool) -> List (Nat, Ty) -> Type where
+  PPFScalars : AllBool (\ft => not (p (Builtin.snd ft))) xs -> PredPtrFirst p xs
+  PPFPtrCons : p (Builtin.snd x) = True -> PredPtrFirst p xs -> PredPtrFirst p (x :: xs)
+
+predPtrFields : (Ty -> Bool) -> List (Nat, Ty) -> List (Nat, Ty)
+predPtrFields _ [] = []
+predPtrFields p ((i, t) :: rest) =
+  if p t then (i, t) :: predPtrFields p rest else predPtrFields p rest
+
+predScalarsWithAlign : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> Align -> List (Nat, Ty) -> List (Nat, Ty)
+predScalarsWithAlign _  _ _ [] = []
+predScalarsWithAlign rm p a ((i, t) :: rest) =
+  if not (p t) && (tySizeAlignWithReprs rm t).align == a
+    then (i, t) :: predScalarsWithAlign rm p a rest
+    else predScalarsWithAlign rm p a rest
+
+sortFieldsWithReprs : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> List (Nat, Ty) -> List (Nat, Ty)
+sortFieldsWithReprs rm p xs =
+     predPtrFields p xs
+  ++ predScalarsWithAlign rm p A8 xs
+  ++ predScalarsWithAlign rm p A4 xs
+  ++ predScalarsWithAlign rm p A2 xs
+  ++ predScalarsWithAlign rm p A1 xs
+
+allBoolApp : AllBool q xs -> AllBool q ys -> AllBool q (xs ++ ys)
+allBoolApp ABNil         qy = qy
+allBoolApp (ABCons px r) qy = ABCons px (allBoolApp r qy)
+
+predPtrsSound : (p : Ty -> Bool) -> (xs : List (Nat, Ty)) ->
+                AllBool (\ft => p (Builtin.snd ft)) (predPtrFields p xs)
+predPtrsSound _ [] = ABNil
+predPtrsSound p ((_, t) :: rest) with (p t) proof pt
+  _ | True  = ABCons pt (predPtrsSound p rest)
+  _ | False = predPtrsSound p rest
+
+predScalarsNotPtr : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (a : Align) -> (xs : List (Nat, Ty)) ->
+                    AllBool (\ft => not (p (Builtin.snd ft))) (predScalarsWithAlign rm p a xs)
+predScalarsNotPtr _ _ _ [] = ABNil
+predScalarsNotPtr rm p a ((_, t) :: rest) with (p t) proof pt
+  _ | True  = predScalarsNotPtr rm p a rest
+  _ | False with ((tySizeAlignWithReprs rm t).align == a)
+    _ | True  = ABCons (rewrite pt in Refl) (predScalarsNotPtr rm p a rest)
+    _ | False = predScalarsNotPtr rm p a rest
+
+predPtrFirstConcat : AllBool (\ft => p (Builtin.snd ft)) ps ->
+                     AllBool (\ft => not (p (Builtin.snd ft))) ss ->
+                     PredPtrFirst p (ps ++ ss)
+predPtrFirstConcat ABNil           okS = PPFScalars okS
+predPtrFirstConcat (ABCons okP rs) okS = PPFPtrCons okP (predPtrFirstConcat rs okS)
+
+sortFieldsWithReprsPtrFirst : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (xs : List (Nat, Ty)) ->
+                              PredPtrFirst p (sortFieldsWithReprs rm p xs)
+sortFieldsWithReprsPtrFirst rm p xs =
+  predPtrFirstConcat (predPtrsSound p xs)
+    (allBoolApp (predScalarsNotPtr rm p A8 xs)
+      (allBoolApp (predScalarsNotPtr rm p A4 xs)
+        (allBoolApp (predScalarsNotPtr rm p A2 xs)
+          (predScalarsNotPtr rm p A1 xs))))
+
+packStepWith : (p : Ty -> Bool) -> (li, off, bsz : Nat) -> (al : Align) -> (t : Ty) ->
+               (0 alPrf : MultipleOf (alignBytes al) off) -> PackResult -> PackResult
+packStepWith p li off bsz al t alPrf (MkPackResult endOff' maxAl' slots') =
+  MkPackResult endOff' maxAl' (MkFieldSlot li off bsz al (p t) t alPrf :: slots')
+
+packFieldsWith : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> Nat -> Align -> List (Nat, Ty) -> PackResult
+packFieldsWith _  _ cur maxAl [] = MkPackResult cur maxAl []
+packFieldsWith rm p cur maxAl ((li, t) :: rest) =
+  case tySizeAlignWithReprs rm t of
+    MkSizeAlign bsz al =>
+      packStepWith p li (alignUp cur al) bsz al t (alignUpAligned cur al)
+        (packFieldsWith rm p (alignUp cur al + bsz) (maxAlign maxAl al) rest)
+
+packStepWithValid : (p : Ty -> Bool) -> (cur, li, off, bsz : Nat) -> (al : Align) -> (t : Ty) ->
+                    (0 le : LTE cur off) -> (0 prf : MultipleOf (alignBytes al) off) ->
+                    (r : PackResult) -> SlotsValid (off + bsz) r.endOff r.slots ->
+                    SlotsValid cur (packStepWith p li off bsz al t prf r).endOff
+                                   (packStepWith p li off bsz al t prf r).slots
+packStepWithValid _ _ _ _ _ _ _ le _ (MkPackResult _ _ _) rv = SVCons le rv
+
+packFieldsWithValid : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (cur : Nat) -> (ma : Align) ->
+                      (fs : List (Nat, Ty)) ->
+                      SlotsValid cur (packFieldsWith rm p cur ma fs).endOff
+                                     (packFieldsWith rm p cur ma fs).slots
+packFieldsWithValid _ _ cur _ [] = SVNil reflexive
+packFieldsWithValid rm p cur ma ((li, t) :: rest) with (tySizeAlignWithReprs rm t)
+  _ | MkSizeAlign bsz al =
+    packStepWithValid p cur li (alignUp cur al) bsz al t (alignUpGe cur al) (alignUpAligned cur al)
+      (packFieldsWith rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
+      (packFieldsWithValid rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
+
+packStepWithScalar : (p : Ty -> Bool) -> (li, off, bsz : Nat) -> (al : Align) -> (t : Ty) ->
+                     (0 okS : not (p t) = True) -> (0 prf : MultipleOf (alignBytes al) off) ->
+                     (r : PackResult) -> SlotsScalarOnly r.slots ->
+                     SlotsScalarOnly (packStepWith p li off bsz al t prf r).slots
+packStepWithScalar _ _ _ _ _ _ okS _ (MkPackResult _ _ _) rs = SSCons okS rs
+
+packStepWithPtr : (p : Ty -> Bool) -> (li, off, bsz : Nat) -> (al : Align) -> (t : Ty) ->
+                  (0 okP : p t = True) -> (0 prf : MultipleOf (alignBytes al) off) ->
+                  (r : PackResult) -> SlotsPtrFirst r.slots ->
+                  SlotsPtrFirst (packStepWith p li off bsz al t prf r).slots
+packStepWithPtr _ _ _ _ _ _ okP _ (MkPackResult _ _ _) rp = SPFPtrCons okP rp
+
+packScalarsAllNotPtrWith : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (cur : Nat) -> (ma : Align) ->
+                           (fs : List (Nat, Ty)) -> AllBool (\ft => not (p (Builtin.snd ft))) fs ->
+                           SlotsScalarOnly (packFieldsWith rm p cur ma fs).slots
+packScalarsAllNotPtrWith _ _ _ _ [] ABNil = SSNil
+packScalarsAllNotPtrWith rm p cur ma ((li, t) :: rest) (ABCons okH okR) with (tySizeAlignWithReprs rm t)
+  _ | MkSizeAlign bsz al =
+    packStepWithScalar p li (alignUp cur al) bsz al t okH (alignUpAligned cur al)
+      (packFieldsWith rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
+      (packScalarsAllNotPtrWith rm p (alignUp cur al + bsz) (maxAlign ma al) rest okR)
+
+packFieldsWithPtrFirst : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (cur : Nat) -> (ma : Align) ->
+                         (fs : List (Nat, Ty)) -> PredPtrFirst p fs ->
+                         SlotsPtrFirst (packFieldsWith rm p cur ma fs).slots
+packFieldsWithPtrFirst rm p cur ma fs (PPFScalars okS) =
+  SPFScalars (packScalarsAllNotPtrWith rm p cur ma fs okS)
+packFieldsWithPtrFirst rm p cur ma ((li, t) :: rest) (PPFPtrCons okP pfR) with (tySizeAlignWithReprs rm t)
+  _ | MkSizeAlign bsz al =
+    packStepWithPtr p li (alignUp cur al) bsz al t okP (alignUpAligned cur al)
+      (packFieldsWith rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
+      (packFieldsWithPtrFirst rm p (alignUp cur al + bsz) (maxAlign ma al) rest pfR)
+
+indexFields : Nat -> List a -> List (Nat, a)
+indexFields _ []        = []
+indexFields i (x :: xs) = (i, x) :: indexFields (S i) xs
+
+countCtors : Nat -> List (List Ty) -> (Nat, Nat, Nat)
+countCtors _ [] = (0, 0, 0)
+countCtors i (fs :: rest) =
+  let (p, a, sole) = countCtors (S i) rest
   in case fs of
        [] => (p, S a, sole)
        _  => (S p, a, i)
 
-tagWidthForCount : Nat -> Width
-tagWidthForCount n =
+tagWidthFor : Nat -> Width
+tagWidthFor n =
   if n <= 256 then W8
   else if n <= 65536 then W16
   else W32
 
-classifySumRepr : Nat -> Nat -> Nat -> Nat -> SumRepr
-classifySumRepr numCtors payloadCtors atomCtors solePayload =
-  if numCtors == 0 || (numCtors == 1 && atomCtors == 1) then SLZeroWord
-  else if payloadCtors == 0 then
-    case (decLTE 2 atomCtors, decLTE atomCtors maxPureAtomNiches) of
-      (EYes p2, EYes pMax) => SLPureEnum atomCtors {nonTrivial = p2} {fitsGuardPage = pMax}
-      _                    => SLTagged (tagWidthForCount numCtors)
-  else if numCtors == 1 then SLSingle
-  else if payloadCtors == 1 then
-    case (decLTE 1 atomCtors, decLTE atomCtors maxCellPointerNiches) of
-      (EYes p1, EYes pMax) => SLPtrNiche solePayload 0 atomCtors {hasAtom = p1} {fitsNiche = pMax}
-      _                    => SLTagged (tagWidthForCount numCtors)
-  else SLTagged (tagWidthForCount numCtors)
+public export
+classifySum : List (List Ty) -> SumRepr
+classifySum ctorsList =
+  let numCtors = length ctorsList
+      (payloadCtors, atomCtors, solePayload) = countCtors 0 ctorsList
+  in if numCtors == 0 || (numCtors == 1 && atomCtors == 1) then SLZeroWord
+     else if payloadCtors == 0 then
+       case (decLTE 2 atomCtors, decLTE atomCtors maxPureAtomNiches) of
+         (EYes p2, EYes pMax) => SLPureEnum atomCtors {nonTrivial = p2} {fitsGuardPage = pMax}
+         _                    => SLTagged (tagWidthFor numCtors)
+     else if numCtors == 1 then SLSingle
+     else if payloadCtors == 1 then
+       case (decLTE 1 atomCtors, decLTE atomCtors maxCellPointerNiches) of
+         (EYes p1, EYes pMax) => SLPtrNiche solePayload 0 atomCtors {hasAtom = p1} {fitsNiche = pMax}
+         _                    => SLTagged (tagWidthFor numCtors)
+     else SLTagged (tagWidthFor numCtors)
 
-finishCtorLayout : Nat -> (ordered : List (Nat, Ty)) -> Nat ->
-                   (packed : PackResult) ->
-                   (0 eqP : packed = packFields 8 A8 ordered) ->
-                   (0 pOrd : PtrFirstOrdered ordered) ->
-                   CtorLayout
-finishCtorLayout cid ordered ptrCnt (MkPackResult endOff' maxAl' slots') eqP pOrd =
-  let 0 rawVal : SlotsValid 8 (packFields 8 A8 ordered).endOff (packFields 8 A8 ordered).slots
-      rawVal = packFieldsValid 8 A8 ordered
+finishCtorWith : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> Nat ->
+                 (ordered : List (Nat, Ty)) -> Nat -> (packed : PackResult) ->
+                 (0 eqP : packed = packFieldsWith rm p 8 A8 ordered) ->
+                 (0 pOrd : PredPtrFirst p ordered) -> CtorLayout
+finishCtorWith rm p cid ordered ptrCnt (MkPackResult endOff' maxAl' slots') eqP pOrd =
+  let 0 rawVal : SlotsValid 8 (packFieldsWith rm p 8 A8 ordered).endOff
+                              (packFieldsWith rm p 8 A8 ordered).slots
+      rawVal = packFieldsWithValid rm p 8 A8 ordered
       0 valEnd : SlotsValid 8 endOff' slots'
       valEnd = replace {p = \pr => SlotsValid 8 pr.endOff pr.slots} (sym eqP) rawVal
       0 pVal : SlotsValid 8 (alignUp endOff' A8) slots'
       pVal   = slotsValidWeakenEnd valEnd (alignUpGe endOff' A8)
-      0 rawPtr : SlotsPtrFirst (packFields 8 A8 ordered).slots
-      rawPtr = packFieldsPtrFirst 8 A8 ordered pOrd
+      0 rawPtr : SlotsPtrFirst (packFieldsWith rm p 8 A8 ordered).slots
+      rawPtr = packFieldsWithPtrFirst rm p 8 A8 ordered pOrd
       0 pPtr : SlotsPtrFirst slots'
       pPtr   = replace {p = \pr => SlotsPtrFirst pr.slots} (sym eqP) rawPtr
   in MkCtorLayout cid (CRPayload (alignUp endOff' A8) maxAl' ptrCnt slots'
                          {aligned8 = alignUpAligned endOff' A8} {noOverlap = pVal} {ptrFirst = pPtr})
 
-buildCtorLayoutOrdered : Nat -> (ordered : List (Nat, Ty)) -> Nat ->
-                         (0 pOrd : PtrFirstOrdered ordered) -> CtorLayout
-buildCtorLayoutOrdered cid ordered ptrCnt pOrd =
-  finishCtorLayout cid ordered ptrCnt (packFields 8 A8 ordered) Refl pOrd
+buildCtorOrdered : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> Nat ->
+                   (ordered : List (Nat, Ty)) -> Nat -> (0 pOrd : PredPtrFirst p ordered) -> CtorLayout
+buildCtorOrdered rm p cid ordered ptrCnt pOrd =
+  finishCtorWith rm p cid ordered ptrCnt (packFieldsWith rm p 8 A8 ordered) Refl pOrd
 
-buildCtorLayoutIndexed : Nat -> (indexed : List (Nat, Ty)) -> CtorLayout
-buildCtorLayoutIndexed cid indexed =
-  buildCtorLayoutOrdered cid (sortFieldsDmp indexed) (length (dmpPtrFields indexed)) (sortFieldsPtrFirst indexed)
-
-buildCtorLayout : SumRepr -> Nat -> List Ty -> CtorLayout
-buildCtorLayout srepr cid [] =
+buildCtorWith : (Nat -> Maybe SumRepr) -> SumRepr -> Nat -> List Ty -> CtorLayout
+buildCtorWith _ srepr cid [] =
   let crepr = case srepr of
         SLZeroWord       => CRAtomZero
         SLPureEnum _     => CRAtomNiched
@@ -837,43 +889,42 @@ buildCtorLayout srepr cid [] =
         SLSingle         => CRAtomHeader
         SLTagged _       => CRAtomHeader
   in MkCtorLayout cid crepr
-buildCtorLayout _ cid logical@(_ :: _) =
-  buildCtorLayoutIndexed cid (indexList 0 logical)
+buildCtorWith rm _ cid logical@(_ :: _) =
+  let indexed = indexFields 0 logical
+      isPtr   = isHeapDmpPtrWithReprs rm
+  in buildCtorOrdered rm isPtr cid (sortFieldsWithReprs rm isPtr indexed)
+       (length (predPtrFields isPtr indexed)) (sortFieldsWithReprsPtrFirst rm isPtr indexed)
 
-buildCtorLayouts : SumRepr -> Nat -> List (List Ty) -> List CtorLayout
-buildCtorLayouts _ _ [] = []
-buildCtorLayouts sr i (fs :: rest) =
-  buildCtorLayout sr i fs :: buildCtorLayouts sr (S i) rest
+buildCtorsWith : (Nat -> Maybe SumRepr) -> SumRepr -> Nat -> List (List Ty) -> List CtorLayout
+buildCtorsWith _  _  _ []           = []
+buildCtorsWith rm sr i (fs :: rest) = buildCtorWith rm sr i fs :: buildCtorsWith rm sr (S i) rest
 
-record AlignedBytes where
-  constructor MkAlignedBytes
+record MaxAligned where
+  constructor MkMaxAligned
   bytes      : Nat
   0 aligned8 : Aligned8 bytes
 
-foldMaxCellBytes : AlignedBytes -> List CtorLayout -> AlignedBytes
-foldMaxCellBytes acc [] = acc
-foldMaxCellBytes (MkAlignedBytes b p) (cl :: rest) =
-  foldMaxCellBytes (MkAlignedBytes (maxOf b (ctorTotalBytes cl))
-                                   (maxOfAligned8 p (ctorTotalAligned8 cl)))
-                   rest
+initMaxAligned : SumRepr -> MaxAligned
+initMaxAligned SLZeroWord     = MkMaxAligned 0 zeroAligned8
+initMaxAligned (SLPureEnum _) = MkMaxAligned 0 zeroAligned8
+initMaxAligned _              = MkMaxAligned cellHeaderBytes eightAligned8
 
-initMaxForRepr : SumRepr -> AlignedBytes
-initMaxForRepr SLZeroWord     = MkAlignedBytes 0 zeroAligned8
-initMaxForRepr (SLPureEnum _) = MkAlignedBytes 0 zeroAligned8
-initMaxForRepr _              = MkAlignedBytes cellHeaderBytes eightAligned8
+foldMaxBytes : MaxAligned -> List CtorLayout -> MaxAligned
+foldMaxBytes acc [] = acc
+foldMaxBytes (MkMaxAligned b p) (cl :: rest) =
+  foldMaxBytes (MkMaxAligned (maxOf b (ctorTotalBytes cl)) (maxOfAligned8 p (ctorTotalAligned8 cl))) rest
 
-public export
-computeSumLayout : Nat -> List (List Ty) -> SumLayoutInfo
-computeSumLayout sid ctorsList =
-  let numCtors = length ctorsList
-      (payloadCtors, atomCtors, solePayload) = countCtorKinds 0 ctorsList
-      srepr = classifySumRepr numCtors payloadCtors atomCtors solePayload
-      ctorLayouts = buildCtorLayouts srepr 0 ctorsList
-  in case foldMaxCellBytes (initMaxForRepr srepr) ctorLayouts of
-       MkAlignedBytes maxB maxP => mkSumLayoutInfo sid srepr maxB ctorLayouts maxP
-
-||| Compute target-aware proof-carrying physical layouts for every sum declared in `mod`.
+-- First classify every sum. Packing a nested enum can now consult its
+-- concrete width and won't count it as a pointer for reuse or release.
 public export
 computeLayouts : UIRModule -> HwTarget -> LayoutTable
 computeLayouts mod tgt =
-  mkLayoutTable tgt (map (\(sid, cs) => computeSumLayout sid cs) mod.sums)
+  let classified = map (\(sid, cs) => (sid, classifySum cs, cs)) mod.sums
+      index = denseFromKeyed fst classified
+      reprLookup = \sid => map (fst . snd) (denseLookup sid index)
+      sumList    = map (\(sid, sr, cs) =>
+                          let cls = buildCtorsWith reprLookup sr 0 cs
+                          in case foldMaxBytes (initMaxAligned sr) cls of
+                               MkMaxAligned maxB maxP => mkSumLayoutInfo sid sr maxB cls maxP)
+                       classified
+  in mkLayoutTable tgt sumList

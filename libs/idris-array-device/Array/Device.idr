@@ -69,7 +69,7 @@ checkView storage b =
 dense : TensorBindingDesc -> Bool
 dense x = x.offset == 0 && x.rowStride == x.cols && x.colStride == 1
 
-lower : RowBinding -> ExecutionPlanDesc -> Bits64 -> RowResult Bits64 -> Either Refusal VerifiedKernel
+lower : RowBinding -> ExecutionPlanDesc -> Bits64 -> RowResult Bits64 -> Either Refusal FnGraph
 lower mode p bits outputs = do
   prec <- case p.precision.storageDType of
     F32 => Right PrecF32
@@ -80,7 +80,7 @@ lower mode p bits outputs = do
   let rows = case mode of
                StaticRows => FixedRows
                RuntimeRows => const ArgumentRows
-  fg <- case (p.opKind, p.bindings) of
+  case (p.opKind, p.bindings) of
     (OpProject m k n _, [a, b, _]) => do
       layout <- if dense b then Right RhsNormal
                 else if b.offset == 0 && b.rowStride == 1 && b.colStride == k then Right RhsTransposed
@@ -93,7 +93,6 @@ lower mode p bits outputs = do
     (OpScale m _ _, [x, _]) => Right (rowGraph p.planName (rows m) x (Scale bits))
     (OpWeightedRows m _ _ _, _) => Right (weightedGraph p.planName (rows m) bits)
     _ => refuse UnsupportedShape p.planName "Use a projection, row sum, weighted rows or scale."
-  compiled (verifyKernel fg)
 
 record Product where
   constructor Emitted
@@ -109,21 +108,20 @@ launchJson DispatchEmpty = "\"empty\":true"
 launchJson (DispatchRun x y z a b c) =
   "\"grid\":" ++ tripleJson (x,y,z) ++ ",\"block\":" ++ tripleJson (a,b,c)
 
--- Metal and PTX consume the same verified iteration domain. StableHLO
--- receives it directly, without threadgroup or shared-memory decisions.
-emit : ExecutionPlanDesc -> List Nat -> VerifiedKernel -> Either Refusal Product
-emit p args verified =
-  let fg = verified.graph
-      lookupArg = argument (length p.bindings) args
+-- Only the selected backend plans the kernel, including its precise target.
+emit : ExecutionPlanDesc -> List Nat -> FnGraph -> Either Refusal Product
+emit p args fg =
+  let lookupArg = argument (length p.bindings) args
       gpu : HwTarget -> Either Refusal GpuKernelSpec
       gpu = \hw => do
-        let Just spec = extractGpuKernelFromFn hw verified
+        verified <- compiled (verifyKernel hw fg)
+        let Just spec = extractGpuKernelFromFn verified
               | Nothing => refuse UnsupportedTarget fg.fnName "The graph has no legal device launch."
         Right spec
   in case p.target of
     TargetCpuNative => do
-      let cpu = targetHardware TgtAppleM2
-      ir <- compiled (emitArrayModule cpu verified)
+      verified <- compiled (verifyKernel (targetHardware TgtAppleM2) fg)
+      ir <- compiled (emitArrayModule verified)
       Right (Emitted "ll" ir "\"profile\":\"apple-m2\"")
     TargetMetalApple => do
       let hw = targetHardware TgtMetalM2
@@ -146,11 +144,13 @@ emit p args verified =
       Right (Emitted "ptx" ptx.ptxSource
         ("\"profile\":\"sm_86\",\"scratch\":" ++ show (plan.staticSharedBytes + plan.dynamicSharedBytes)
          ++ ",\"registerLimit\":" ++ show plan.maxRegsPerThread ++ "," ++ launchJson grid))
-    TargetTpuStableHlo => case lowerUOpWithBindingPlan verified [] of
-      Left err => refuse UnsupportedTarget (show err) "Retain the source arithmetic contract on a supported backend."
-      Right hlo => Right (Emitted "mlir" hlo.stableHloText
-        ("\"profile\":\"stablehlo\",\"argumentShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.argBindings)
-          ++ ",\"resultShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.outBindings)))
+    TargetTpuStableHlo => do
+      verified <- compiled (verifyKernel (targetHardware TgtTpuV7) fg)
+      case lowerUOpWithBindingPlan verified [] of
+        Left err => refuse UnsupportedTarget (show err) "Retain the source arithmetic contract on a supported backend."
+        Right hlo => Right (Emitted "mlir" hlo.stableHloText
+          ("\"profile\":\"stablehlo\",\"argumentShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.argBindings)
+            ++ ",\"resultShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.outBindings)))
   where
     argument : Nat -> List Nat -> Nat -> Maybe Integer
     argument slot [n] i = if slot == i then Just (cast n) else Nothing

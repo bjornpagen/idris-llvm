@@ -1,105 +1,44 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Invariant known-constructor parameter specialization (`buildSpecializedClone`
-||| and `runSpecializeCtorsST`) backed by flat O(1) `Linear.ST` tables.
+||| Demand-driven constructor elimination over a closed graph. Every request
+||| originates at a call or a producer exit in the input, never in a clone.
 module UOp.Pass.InlineSpec
 
+import Data.Bits
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
-import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.Borrow
+import UOp.Pass.Demand
 import UOp.Pass.InlineEnv
-import UOp.Pass.InlineFold
+import UOp.Pass.InlineFuse
 import UOp.Pass.InlineGraph
-import UOp.Pass.InlineJoin
-import UOp.Pass.InlineScore
-import UOp.Pass.InlineSwitch
-import UOp.Pass.Layout
-import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
 
-||| Build a constructor-specialized clone replacing parameter `k` (`TSum sumId`)
-||| with its unpacked field parameters.
-||| Ownership contract:
-||| - Rejects `Unique` on parameter `k` (never drops a declared `Unique` mode or
-|||   fabricates `Unique` on unpacked fields).
-||| - Unpacked field parameters are minted `Owned` (never fabricating `Unique`;
-|||   downstream `UOp.Pass.Borrow` promotes read-only unpacked fields to `Borrow`).
-||| - Every other parameter `j /= k` preserves its declared `OwnershipMode`
-|||   (`Borrow`, `Owned`, or `Unique`) verbatim in both `params` and `InstParam`.
-public export
-buildSpecializedCloneST : TypeEnv -> STTable s (List (List Ty)) -> FnGraph -> Nat -> Nat -> Nat ->
-                          List Ty -> Nat -> String -> ST s (Maybe FnGraph)
-buildSpecializedCloneST tenv sumTbl cal k sumId ctorId fieldTys newFnIdx newName =
-  case (fastRootRegion cal, nthList k cal.params) of
-    (Just cRoot, Just (_, pmode)) =>
-      ifST (pmode == Unique) (pure Nothing) (
-        case nthList k cRoot.params of
-          Nothing    => pure Nothing
-          Just oldPk => do
-            let origName = cal.fnName
-                rootPs   = cRoot.params
-                newFPs   = map (\ft => (ft, Owned)) fieldTys
-                baseId   = maxNodeCapI cal.nodes
-            nextRef  <- newSTRef baseId
-            newPsVec <- newSTVec (length fieldTys)
-            mintVec  <- newSTVec (length fieldTys)
-            forEachST fieldTys (\ft => do
-              nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
-              _ <- pushSTVec newPsVec nid
-              _ <- pushSTVec mintVec (mkParamNode nid ft cal.root 0 Owned).node; pure ())
-            newPs    <- toListSTVec newPsVec
-            mintedPs <- toListSTVec mintVec
-            synId    <- readSTRef nextRef
-            let params' = spliceReplace k newFPs cal.params
-                rootPs' = spliceReplace k newPs rootPs
-                synNd   = if null newPs
-                            then (mkPureNode synId 0 (TSum sumId) cal.root [] (InstConst (CAtom sumId ctorId))).node
-                            else (mkStmtNode synId 0 (TSum sumId) cal.root newPs (InstCon sumId ctorId 0)).node
-                allNds0 = cal.nodes ++ mintedPs ++ [synNd]
-            slotTbl <- newSTTable (S synId)
-            idxRef  <- newSTRef (the Nat 0)
-            forEachST rootPs' (\pid => do i <- readSTRef idxRef; insertST slotTbl pid i; writeSTRef idxRef (S i))
-            ndsRew <- mapListST (\nd => do
-              ms <- lookupST slotTbl nd.nodeId
-              let nd0 = case ms of
-                          Just idx => case nd.instr of
-                                        InstParam _ m => (mkParamNode nd.nodeId nd.ty nd.home idx m).node
-                                        _ => nd
-                          Nothing  => nd
-              pure (if nd0.nodeId == oldPk then
-                      mkUnitTombstoneNode oldPk cal.root
-                    else if (case nd0.arg of ArgCall _ nm => nm == origName; _ => False) then
-                      retargetCall nd0 newFnIdx newName (spliceReplace k newPs nd0.src)
-                    else
-                      { src := map (\sv => if sv == oldPk then synId else sv) nd0.src } nd0)) allNds0
-            let rgsRew = map (\rr =>
-                  if rr.rgnId == cal.root
-                    then { params := rootPs', stmts := if null newPs then rr.stmts else synId :: rr.stmts } rr
-                    else rr) cal.regions
-                g5 = MkFnGraph newName params' cal.retTy cal.root ndsRew rgsRew
-            (g6, _)  <- foldLocalConFieldsST sumTbl g5
-            (g7, _)  <- foldConstSwitchesST g6
-            (g8, _)  <- simplifyJoinsST g7
-            (g9, _)  <- foldLocalConFieldsST sumTbl g8
-            (g9b, _) <- ifConvertPureSwitchesST g9
-            (g10, _) <- collapseBoolSwitchesST g9b
-            pure (Just (conservativeDce tenv g10)))
-    _ => pure Nothing
+-- Original indices remain stable until final inline compaction. Appended
+-- workers are private. Keep only the fixed roots, not the input graph.
+export
+data ConstructorPlan = Planned UIRModule InlineStats (List Nat)
 
-public export
-buildSpecializedClone : TypeEnv -> UIRModule -> FnGraph -> Nat -> Nat -> Nat ->
-                        List Ty -> Nat -> String -> Maybe FnGraph
-buildSpecializedClone tenv mod cal k sumId ctorId fieldTys newFnIdx newName = runST (\s => do
-  sumTbl <- buildSumCtorsTblST {s} mod.sums
-  buildSpecializedCloneST tenv sumTbl cal k sumId ctorId fieldTys newFnIdx newName)
+export
+plannedConstructors : ConstructorPlan -> UIRModule
+plannedConstructors (Planned m _ _) = m
+
+export
+constructorStats : ConstructorPlan -> InlineStats
+constructorStats (Planned _ stats _) = stats
+
+export
+fixedFunctions : ConstructorPlan -> List Nat
+fixedFunctions (Planned _ _ fixed) = fixed
 
 export
 passesToUniqueParam : (Ty -> UOpId -> Bool) -> List (Ty, OwnershipMode) -> List UOpId -> Bool
@@ -107,185 +46,284 @@ passesToUniqueParam pick ((t, m) :: ps) (u :: us) =
   (m == Unique && pick t u) || passesToUniqueParam pick ps us
 passesToUniqueParam _ _ _ = False
 
-checkSpecUsefulST : STInlineEnv s -> FnGraph -> Nat -> UOpId -> Nat -> Nat -> Nat -> ST s Bool
-checkSpecUsefulST env cal k pk sid cid nFlds = do
-  let hasSelf = any (\nd => isCallNode nd && (case nd.arg of ArgCall _ nm => nm == cal.fnName; _ => False)) cal.nodes
-  ifST (not hasSelf && length cal.nodes > 128) (pure False) (do
-    okRef     <- newSTRef True
-    usefulRef <- newSTRef False
-    tgtCnt    <- newSTTable 8
-    fnByName  <- readSTRef env.fnByNameRef
-    forEachST cal.nodes (\nd => do
-      ok <- readSTRef okRef
-      whenST ok (
-        ifST (nd.op == OpFrameOp || nd.op == OpLambda || nd.op == OpApply) (writeSTRef okRef False) (
-        ifST (isCallNode nd && (case nd.arg of ArgCall _ nm => nm == cal.fnName; _ => False)) (
-          whenST (length nd.src /= length cal.params || nthList k nd.src /= Just pk || length (filter (== pk) nd.src) /= 1)
-            (writeSTRef okRef False)) (
-        whenST (elem pk nd.src) (
-          case (nd.op, nd.arg, nd.src) of
-            (OpTag, _, [_]) => writeSTRef usefulRef True
-            (OpField, ArgField asid acid afi, [_]) =>
-              ifST (asid == sid)
-                (whenST (acid == cid && afi < nFlds) (writeSTRef usefulRef True))
-                (unlessST (nFlds == 0) (writeSTRef okRef False))
-            _ =>
-              ifST (isCallNode nd && length (filter (== pk) nd.src) == 1) (
-                case nd.arg of
-                  ArgCall _ nm =>
-                    case smLookup nm fnByName of
-                      Nothing => unlessST (nFlds == 0) (writeSTRef okRef False)
-                      Just ti => do
-                        dead <- containsST env.deadTbl ti
-                        ifST dead (unlessST (nFlds == 0) (writeSTRef okRef False)) (do
-                          mtcal <- lookupST env.fnsTbl ti
-                          mtinf <- lookupST env.infoTbl ti
-                          case (mtcal, mtinf) of
-                            (Just tcal, Just tinf) =>
-                              ifST (passesToUniqueParam (\_, u => u == pk) tcal.params nd.src) (writeSTRef okRef False) (
-                                case tinf.switchParamIdx of
-                                  Just tsw =>
-                                    ifST (nthList tsw nd.src == Just pk) (
-                                      ifST (nFlds == 0) (writeSTRef usefulRef True) (
-                                        case fastRootRegion tcal >>= (\r => lookupNode r.term tcal.nodes) of
-                                          Just swT =>
-                                            case swT.instr of
-                                              InstSwitch arms defR => do
-                                                let armR  = lookupSwitchArm arms defR (cast cid)
-                                                    dummy = replicate nFlds 0
-                                                curTc <- lookupOrST tgtCnt ti 0
-                                                let tcNext = S curTc
-                                                ifST (tcNext <= 8) (do
-                                                  mp <- canPeelArmST tcal armR tsw sid cid dummy (nd.op == OpCall) True
-                                                  case mp of
-                                                    Just _  => do insertST tgtCnt ti tcNext; writeSTRef usefulRef True
-                                                    Nothing => writeSTRef okRef False)
-                                                  (writeSTRef okRef False)
-                                              _ => writeSTRef okRef False
-                                          Nothing => writeSTRef okRef False))
-                                      (unlessST (nFlds == 0) (writeSTRef okRef False))
-                                  Nothing =>
-                                    ifST (not hasSelf && length tcal.nodes <= 144 && length tcal.regions <= 16 && not tinf.hasSingleUseBlock)
-                                      (writeSTRef usefulRef True)
-                                      (unlessST (nFlds == 0) (writeSTRef okRef False)))
-                            _ => unlessST (nFlds == 0) (writeSTRef okRef False))
-                  _ => unlessST (nFlds == 0) (writeSTRef okRef False))
-                (unlessST (nFlds == 0) (writeSTRef okRef False)))))))
-    ok <- readSTRef okRef; u <- readSTRef usefulRef
-    pure (ok && u))
+-- Observation grows in one direction. A tag or field reader can use parts.
+-- Once the intact value escapes, no subsequent read can undo that fact.
+data Observation = Unused | Parts | Intact
 
-trySiteInCallerST : TypeEnv -> STInlineEnv s -> Nat -> Nat -> STTable s UOpNode ->
-                    STTable s RegionNode -> RegionId -> UOpId -> ST s (Maybe UOpNode)
-trySiteInCallerST tenv env callerIdx rLim cNM cRM curR siteId = do
-  msNd <- lookupST cNM siteId
-  case msNd of
-    Nothing  => pure Nothing
-    Just sNd =>
-      ifST (not (isCallNode sNd)) (pure Nothing) (
-        case sNd.arg of
-          ArgCall _ nm => do
-            fnByName <- readSTRef env.fnByNameRef
-            case smLookup nm fnByName of
-              Nothing => pure Nothing
-              Just calleeIdx =>
-                ifST (calleeIdx == callerIdx) (pure Nothing) (do
-                  dead <- containsST env.deadTbl calleeIdx
-                  ifST dead (pure Nothing) (do
-                    mCal  <- lookupST env.fnsTbl calleeIdx
-                    mCinf <- lookupST env.infoTbl calleeIdx
-                    case (mCal, mCinf) of
-                      (Just cal, Just cinf) =>
-                        case fastRootRegion cal of
-                          Nothing    => pure Nothing
-                          Just cRoot =>
-                            ifST (cal.fnName == env.entryName || length cal.nodes > 144
-                                  || length cal.regions > 16 || cinf.hasSingleUseBlock
-                                  || length cal.params /= length sNd.src
-                                  || length cRoot.params /= length cal.params)
-                              (pure Nothing)
-                              (do resRef <- newSTRef (the (Maybe UOpNode) Nothing)
-                                  kRef   <- newSTRef (the Nat 0)
-                                  forEachST cal.params (\(pty, pmode) => do
-                                    done <- readSTRef resRef
-                                    k    <- readSTRef kRef; writeSTRef kRef (S k)
-                                    whenST (isNothing done && cinf.switchParamIdx /= Just k && pmode /= Unique) (
-                                      whenJustST (nthList k sNd.src) (\argU => do
-                                        kc <- findKnownConST rLim cNM cRM curR argU
-                                        whenJustST kc (\(sid, cid, flds) =>
-                                          whenST (pty == TSum sid && length flds <= 4 && length cal.params + length flds <= 13) (do
-                                            mcs <- lookupST env.sumTbl sid
-                                            whenJustST (mcs >>= nthList cid) (\ctorTys =>
-                                              whenST (length ctorTys == length flds) (do
-                                                existing <- lookupSpecST env calleeIdx k sid cid
-                                                case existing of
-                                                  Just (spIdx, spNm) => do
-                                                    decCallCountST env calleeIdx; incCallCountST env spIdx
-                                                    writeSTRef resRef (Just (retargetCall sNd spIdx spNm (spliceReplace k flds sNd.src)))
-                                                  Nothing => do
-                                                    totSp <- readSTRef env.totalSpecsRef
-                                                    whenST (totSp < 96) (
-                                                      whenJustST (nthList k cRoot.params) (\pk => do
-                                                        useful <- checkSpecUsefulST env cal k pk sid cid (length flds)
-                                                        whenST useful (do
-                                                          spIdx <- readSTRef env.fnCountRef
-                                                          let spNm = cal.fnName ++ "__sp" ++ show totSp
-                                                          mClone <- buildSpecializedCloneST tenv env.sumTbl cal k sid cid ctorTys spIdx spNm
-                                                          whenJustST mClone (\clone => do
-                                                            _ <- registerNewFnST env clone
-                                                            decCallCountST env calleeIdx; incCallCountST env spIdx
-                                                            insertSpecST env calleeIdx k sid cid (spIdx, spNm)
-                                                            writeSTRef env.totalSpecsRef (S totSp)
-                                                            modifySTRef env.statsRef (\st => { specsCreated $= S } st)
-                                                            writeSTRef resRef (Just (retargetCall sNd spIdx spNm (spliceReplace k flds sNd.src))))))))))))))
-                                  readSTRef resRef)
-                      _ => pure Nothing))
-          _ => pure Nothing)
+observe : String -> Nat -> UOpId -> Nat -> Observation -> UOpNode -> Observation
+observe _ _ _ _ Intact _ = Intact
+observe owner k p sid prior n =
+  case n.instr of
+    InstCall _ name => edge name
+    InstTailCall _ name => edge name
+    InstTag => if n.src == [p] then Parts else prior
+    InstField s _ _ => if s == sid && n.src == [p] then Parts else other
+    _ => other
+  where
+    other : Observation
+    other = if elem p n.src then Intact else prior
+    edge : String -> Observation
+    edge name = if name /= owner then other else
+      if nthList k n.src == Just p && length (filter (== p) n.src) == 1 then prior else Intact
 
-specCallerST : TypeEnv -> STInlineEnv s -> Nat -> ST s Bool
-specCallerST tenv env callerIdx = do
-  dead <- containsST env.deadTbl callerIdx
-  ifST dead (pure False) (do
-    mClr <- lookupST env.fnsTbl callerIdx
-    case mClr of
-      Nothing     => pure False
-      Just caller =>
-        ifST (not (any isCallNode caller.nodes)) (pure False) (do
-          cNM <- loadNodeTblST caller.nodes
-          cRM <- loadRgnTblST caller.regions
-          let rLim = S (length caller.regions)
-          chRef <- newSTRef False
-          let scanSite : RegionId -> UOpId -> ST s ()
-              scanSite rId u = do
-                mnd <- trySiteInCallerST tenv env callerIdx rLim cNM cRM rId u
-                whenJustST mnd (\nd' => do insertST cNM nd'.nodeId nd'; writeSTRef chRef True)
-          forEachST caller.regions (\rn => do
-            forEachST rn.stmts (scanSite rn.rgnId)
-            scanSite rn.rgnId rn.term)
-          ch <- readSTRef chRef
-          ifST (not ch) (pure False) (do
-            nds' <- mapListST (\nd => do mu <- lookupST cNM nd.nodeId; pure (fromMaybe nd mu)) caller.nodes
-            let clr1 = { nodes := nds' } caller
-            subCallCountsST env clr1.nodes
-            let cleanC = conservativeDce tenv clr1
-            addCallCountsST env cleanC.nodes
-            insertST env.fnsTbl callerIdx cleanC
-            inf' <- classifyFnST cleanC
-            insertST env.infoTbl callerIdx inf'
-            pure True)))
+record Consumer where
+  constructor Reads
+  fnId : Nat
+  body : FnGraph
+  slots : List (Maybe Nat)
 
-||| Specialize invariant known-constructor parameters (up to 8 rounds), calling
-||| `peelAfterRound` after every round that made progress.
-public export
-runSpecializeCtorsST : TypeEnv -> (STInlineEnv s -> ST s ()) -> STInlineEnv s -> ST s ()
-runSpecializeCtorsST tenv peelAfterRound env =
-  whileFuelST 8 (do
-    totSp <- readSTRef env.totalSpecsRef
-    ifST (totSp >= 128) (pure False) (do
-      base    <- readSTRef env.fnCountRef
-      anyCRef <- newSTRef False
-      forRangeST 0 base (\i => do
-        ch <- specCallerST tenv env i
-        whenST ch (writeSTRef anyCRef True))
-      anyC  <- readSTRef anyCRef
-      after <- readSTRef env.fnCountRef
-      ifST (not anyC && after == base) (pure False) (do peelAfterRound env; pure True)))
+||| A complete typed signature is fixed by the original callee and all
+||| constructor choices together. Unobserved slots retain their original ABI.
+Key : Type
+Key = (Nat, List (Maybe (Nat, Nat)))
+
+record Planner (0 s : Type) where
+  constructor Search
+  env : TypeEnv
+  demands : Demands
+  drops : SM.SortedMap Nat Bool
+  sums : STTable s (List (List Ty))
+  originals : SM.SortedMap String (Nat, FnGraph)
+  consumers : STTable s (Maybe Consumer)
+  selected : STRef s (SM.SortedMap Key Worker)
+  workers : STVec s FnGraph
+  nextId : STRef s Nat
+  stats : STRef s InlineStats
+  error : STRef s (Maybe String)
+
+movable : Planner s -> Ty -> Bool
+movable st t = not (isStrictlyLinearTy t || hasEffectfulDropWithMap st.env st.drops t)
+
+consumer : Planner s -> Nat -> FnGraph -> Maybe Consumer
+consumer st i f = do
+  True <- pure (privateBoundary st.demands f.fnName) | False => Nothing
+  root <- fastRootRegion f
+  True <- pure (length root.params == length f.params) | False => Nothing
+  let slots = inspect 0 root.params f.params
+  True <- pure (any isJust slots) | False => Nothing
+  pure (Reads i f slots)
+  where
+    slot : Nat -> UOpId -> (Ty, OwnershipMode) -> Maybe Nat
+    slot k p (TSum sid, Owned) = do
+      True <- pure (movable st (TSum sid)) | False => Nothing
+      Parts <- pure (foldl (observe f.fnName k p sid) Unused f.nodes) | _ => Nothing
+      pure sid
+    slot _ _ _ = Nothing
+
+    inspect : Nat -> List UOpId -> List (Ty, OwnershipMode) -> List (Maybe Nat)
+    inspect k (p :: ps) (t :: ts) = slot k p t :: inspect (S k) ps ts
+    inspect _ _ _ = []
+
+consumerAt : Planner s -> UOpNode -> ST s (Maybe Consumer)
+consumerAt st n = do
+  ArgCall _ name <- pure n.arg | _ => pure Nothing
+  Just (i, f) <- pure (SM.lookup name st.originals) | Nothing => pure Nothing
+  cached <- lookupST st.consumers i
+  case cached of
+    Just found => pure found
+    Nothing => do
+      let found = consumer st i f
+      insertST st.consumers i found
+      pure found
+
+-- Only a freshly produced, unshared cell can surrender its ownership.
+-- The atom case has no fields, so aliases cannot hide a child owner.
+openValue : Planner s -> Nat -> UOpNode -> Nat -> ST s Argument
+openValue st sid n uses = do
+  let intact = Pass n.nodeId
+  Just (s, c) <- pure (matchConOrAtom n) | Nothing => pure intact
+  Just cs <- lookupST st.sums sid | Nothing => pure intact
+  Just ts <- pure (nthList c cs) | Nothing => pure intact
+  pure $ if n.flags == 0 && sid == s && n.ty == TSum sid &&
+            length n.src == length ts && (uses == 1 || null ts) && all (movable st) ts
+         then Open (FieldsOf sid c ts) n.src else intact
+
+record Scope (0 s : Type) where
+  constructor Indexed
+  nodes : STTable s UOpNode
+  uses : STTable s Nat
+
+indexScope : FnGraph -> ST s (Scope s)
+indexScope f = do
+  ns <- loadNodeTblST f.nodes
+  counts <- newSTTable (maxNodeCapI f.nodes)
+  forEachST f.nodes (\n => forEachST n.src (\u =>
+    modifyST counts u (\old => Just (S (fromMaybe 0 old)))))
+  pure (Indexed ns counts)
+
+argument : Planner s -> Scope s -> (Maybe Nat, UOpId) -> ST s Argument
+argument _ _ (Nothing, u) = pure (Pass u)
+argument st scope (Just sid, u) = do
+  Just n <- lookupST scope.nodes u | Nothing => pure (Pass u)
+  uses <- lookupOrST scope.uses u 0
+  openValue st sid n uses
+
+-- The worker set grows monotonically. A hit shares a complete ABI and
+-- never appends an entry or reprocesses its body.
+register : Planner s -> (Worker -> ST s (Maybe FnGraph)) -> ST s (Maybe Worker)
+register st build = do
+  i <- readSTRef st.nextId
+  let w = AtWorker i ("__idris_demand_" ++ show i)
+  ifST (isJust (SM.lookup w.name st.originals) || not (privateBoundary st.demands w.name))
+    (do writeSTRef st.error (Just ("duplicate worker " ++ w.name)); pure Nothing)
+    (do Just f <- build w
+          | Nothing => do writeSTRef st.error (Just ("cannot lower worker " ++ w.name)); pure Nothing
+        _ <- pushSTVec st.workers f
+        writeSTRef st.nextId (S i)
+        pure (Just w))
+
+request : Planner s -> Consumer -> List Argument -> ST s (Maybe Worker)
+request st cal args = do
+  let key = (cal.fnId, map shape args)
+  known <- readSTRef st.selected
+  case SM.lookup key known of
+    Just w => pure (Just w)
+    Nothing => do
+      Just w <- register st (\w => specializeST st.env st.sums w cal.body args)
+        | Nothing => pure Nothing
+      writeSTRef st.selected (SM.insert key w known)
+      modifySTRef st.stats (\a => { specsCreated $= S } a)
+      pure (Just w)
+
+-- A producer with a sole incoming call can contribute each exit exactly
+-- once. Its successful returns must all supply a known constructor.
+producerExits : Planner s -> Nat -> FnGraph -> ST s (Maybe (List ConstructorExit))
+producerExits st sid f =
+  ifST (f.retTy /= TSum sid || not (soleConsumer st.demands f.fnName) ||
+        any (\n => n.op == OpTailCall) f.nodes ||
+        any (\r => not (elem r.kind [RgnFnBody, RgnSwitchArm, RgnJoin])) f.regions)
+    (pure Nothing) (do
+      scope <- indexScope f
+      let ends = filter (\n => n.op == OpReturn) f.nodes
+      ifST (null ends) (pure Nothing) (mapStrictST (exit scope) ends))
+  where
+    exit : Scope s -> UOpNode -> ST s (Maybe ConstructorExit)
+    exit scope ret = do
+      [v] <- pure ret.src | _ => pure Nothing
+      a@(Open _ _) <- argument st scope (Just sid, v) | _ => pure Nothing
+      pure (Just (Yields ret.nodeId a))
+
+-- Use the consumer argument position, not a distinguished first slot.
+-- No search across intervening statements is legal for a strict producer.
+record Transfer where
+  constructor Via
+  term : UOpNode
+  source : FnGraph
+  before : Nat
+  exits : List ConstructorExit
+
+findProducer : Planner s -> Scope s -> Consumer -> UOpNode -> UOpId -> ST s (Maybe Transfer)
+findProducer st scope cal site prev = do
+  Just first <- lookupST scope.nodes prev | Nothing => pure Nothing
+  InstCall _ name <- pure first.instr | _ => pure Nothing
+  Just (_, f) <- pure (SM.lookup name st.originals) | Nothing => pure Nothing
+  Just 1 <- lookupST scope.uses prev | _ => pure Nothing
+  let k = length (takeWhile (/= prev) site.src)
+  Just (Just sid) <- pure (nthList k cal.slots) | _ => pure Nothing
+  let rest = removeAt k cal.body.params
+  ifST (first.flags /= 0 || first.home /= site.home || first.ty /= TSum sid ||
+        name == cal.body.fnName || not (all (\(t, m) => m == Owned && movable st t) rest))
+    (pure Nothing) (do
+      Just exits <- producerExits st sid f | Nothing => pure Nothing
+      pure (Just (Via first f k exits)))
+
+fused : Planner s -> Consumer -> UOpNode -> List Argument -> Transfer -> ST s (Maybe UOpNode)
+fused st cal site args tr = do
+  let atExit : ConstructorExit -> ST s (Maybe (ConstructorExit, Worker))
+      atExit e = do
+        worker <- request st cal (setNth tr.before e.result args)
+        pure (map (\w => (e, w)) worker)
+  Just targets <- mapStrictST atExit tr.exits | Nothing => pure Nothing
+  let extra = removeAt tr.before args
+      carry = concatMap spec (zip extra (removeAt tr.before cal.body.params))
+      slot = length (actuals (take tr.before args))
+  Just w <- register st (\w => pure (routeExits st.env w tr.source cal.body.retTy carry targets slot))
+    | Nothing => pure Nothing
+  modifySTRef st.stats (\a => { dispatchesFused $= S } a)
+  pure (Just (retargetCall site w.index w.name (tr.term.src ++ actuals extra)))
+  where
+    spec : (Argument, (Ty, OwnershipMode)) -> List (Ty, OwnershipMode)
+    spec (Pass _, t) = [t]
+    spec (Open c _, _) = map (\t => (t, Owned)) c.types
+
+record Edits (0 s : Type) where
+  constructor Revisions
+  changes : STTable s UOpNode
+  removed : STBitSet s
+  changed : STRef s Bool
+
+visit : Planner s -> Scope s -> Edits s -> UOpId -> List UOpId -> ST s ()
+visit st scope edits u previous = do
+  Just site <- lookupST scope.nodes u | Nothing => pure ()
+  Just cal <- consumerAt st site | Nothing => pure ()
+  whenST (length site.src == length cal.slots) (do
+    args <- mapListST (argument st scope) (zip cal.slots site.src)
+    route <- case previous of
+      [] => pure Nothing
+      p :: _ => findProducer st scope cal site p
+    case route of
+      Just tr => do
+        Just fresh <- fused st cal site args tr | Nothing => pure ()
+        setBitST edits.removed tr.term.nodeId
+        insertST edits.changes u fresh
+        writeSTRef edits.changed True
+      Nothing => whenST (any (isJust . shape) args) (do
+          Just w <- request st cal args | Nothing => pure ()
+          insertST edits.changes u (directCall site w args)
+          writeSTRef edits.changed True))
+
+planBody : Planner s -> FnGraph -> ST s FnGraph
+planBody st f =
+  ifST (not (any isCallNode f.nodes) || any (\n => (n.flags .&. nfGpuKernelBit) /= 0) f.nodes)
+    (pure f) (do
+      scope <- indexScope f
+      changes <- newSTTable (maxNodeCapI f.nodes)
+      removed <- newSTBitSet (maxNodeCapI f.nodes)
+      changed <- newSTRef False
+      let edits = Revisions changes removed changed
+      forEachST f.regions (\r => scan scope edits (r.term :: reverse r.stmts))
+      touched <- readSTRef changed
+      ifST touched (do
+        let keep = \u => map not (testBitST removed u)
+        ns <- mapListST (\n => do
+          live <- keep n.nodeId
+          ifST live (lookupOrST changes n.nodeId n)
+                    (pure (mkUnitTombstoneNode n.nodeId n.home))) f.nodes
+        rs <- mapListST (\r => do
+          stmts <- filterListST keep r.stmts
+          pure ({ stmts := stmts } r)) f.regions
+        pure (conservativeDce st.env ({ nodes := ns, regions := rs } f))) (pure f))
+  where
+    scan : Scope s -> Edits s -> List UOpId -> ST s ()
+    scan _ _ [] = pure ()
+    scan scope edits (u :: rest) = do
+      gone <- testBitST edits.removed u
+      unlessST gone (visit st scope edits u rest)
+      scan scope edits rest
+
+export
+planConstructorDemands : TypeEnv -> Demands -> Either String ConstructorPlan
+planConstructorDemands tenv demands = runST (\s => do
+  let m = demandProgram demands
+      n = length m.fns
+      numbered = number 0 m.fns
+      originals = SM.fromList numbered
+      fixed = mapMaybe (\(name, (i, _)) =>
+        if privateBoundary demands name then Nothing else Just i) numbered
+  sums <- buildSumCtorsTblST {s} m.sums
+  consumers <- newSTTable n
+  selected <- newSTRef (the (SM.SortedMap Key Worker) SM.empty)
+  workers <- newSTVec n
+  next <- newSTRef n
+  stats <- newSTRef emptyInlineStats
+  err <- newSTRef (the (Maybe String) Nothing)
+  let st = Search tenv demands (computeDropMap tenv) sums originals consumers selected workers next stats err
+  bodies <- mapListST (planBody st) m.fns
+  Nothing <- readSTRef err | Just msg => pure (Left msg)
+  additions <- toListSTVec workers
+  counts <- readSTRef stats
+  pure (Right (Planned ({ fns := bodies ++ additions } m) counts fixed)))
+  where
+    number : Nat -> List FnGraph -> List (String, (Nat, FnGraph))
+    number _ [] = []
+    number i (f :: fs) = (f.fnName, (i, f)) :: number (S i) fs

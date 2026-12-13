@@ -288,13 +288,13 @@ spliceSubgraph caller callee curR entryR args fieldSubst isCall stmtPos killOldT
 ||| `OpReturn` / `OpTailCall` terminators into `OpJump -> joinR`.
 public export
 spliceCallWithJoinST : FnGraph -> FnGraph -> RegionId -> Nat -> List UOpId ->
-                       RegionId -> List (UOpId, UOpId) -> ST s FnGraph
+                       RegionId -> List (UOpId, UOpId) -> ST s (Maybe FnGraph)
 spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
   case lookupRegion curR caller.regions of
-    Nothing => pure caller
+    Nothing => pure Nothing
     Just callerR =>
       case nthList stmtPos callerR.stmts >>= (\cid => map (\cnd => (cid, cnd.ty)) (lookupNode cid caller.nodes)) of
-        Nothing => pure caller
+        Nothing => pure Nothing
         Just (callId, callTy) => do
           let joinR  = maxRgnCapI caller.regions
               (beforeSt, afterAll) = splitAtN stmtPos callerR.stmts
@@ -338,7 +338,7 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
               spliceBase = length fg7.nodes
           mFg8 <- spliceSubgraphCheckedST fg7 callee curR entryR args fieldSubst False 0 False
           case mFg8 of
-            Nothing  => pure caller
+            Nothing  => pure Nothing
             Just fg8 => do
               let splicedNds = drop spliceBase fg8.nodes
               nodeUpds   <- newSTTable (maxNodeCapI fg8.nodes)
@@ -362,7 +362,7 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
                   writeSTRef chRef True; writeSTRef hasRAdds True
                 _ => pure ())
               ch <- readSTRef chRef
-              ifST (not ch) (pure fg8) (do
+              ifST (not ch) (pure (Just fg8)) (do
                 extra <- toListSTVec extraCalls
                 nds'  <- mapListST (\nd => do mu <- lookupST nodeUpds nd.nodeId; pure (fromMaybe nd mu)) fg8.nodes
                 hra   <- readSTRef hasRAdds
@@ -370,10 +370,10 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
                            mapListST (\rn => do
                              ma <- lookupST rgnAdds rn.rgnId
                              pure (case ma of Nothing => rn; Just adds => { stmts := rn.stmts ++ reverse adds } rn)) fg8.regions)
-                pure ({ nodes := nds' ++ extra, regions := rgs' } fg8))
+                pure (Just ({ nodes := nds' ++ extra, regions := rgs' } fg8)))
 
 public export
 spliceCallWithJoin : FnGraph -> FnGraph -> RegionId -> Nat -> List UOpId ->
                      RegionId -> List (UOpId, UOpId) -> FnGraph
 spliceCallWithJoin caller callee curR stmtPos args entryR fieldSubst =
-  runST (\s => spliceCallWithJoinST {s} caller callee curR stmtPos args entryR fieldSubst)
+  runST (\s => map (fromMaybe caller) (spliceCallWithJoinST {s} caller callee curR stmtPos args entryR fieldSubst))

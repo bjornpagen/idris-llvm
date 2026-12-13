@@ -83,7 +83,7 @@ buildEntryWrapperST m layouts = do
     pure ())
   paramIds <- toListSTVec paramIdsVec
   let pIds      = initArg ++ paramIds
-  let retSz     = layoutTySize layouts m.origRetTy
+  let retSz     = frameSize layouts m.origRetTy
   let slotBytes = if retSz > 0 then alignUpWord (max retSz kWordBytes) else 0
   let sentBytes = slotBytes + kWordBytes
   sfp <- emitFrameOpST arena 0 (TInt W64 Signed) FramePush sentBytes [] True
@@ -156,7 +156,7 @@ buildRetDispatcherST sccId rtIdx retTy fnsVec conts layouts removedConts = do
 
   -- Arm 0: external caller sentinel frame
   rSent <- appendFreshRegionST dfgArena (Just 0) RgnSwitchArm [] [] 0
-  let retSz = layoutTySize layouts retTy
+  let retSz = frameSize layouts retTy
   whenST (retSz > 0) $ do
     let sentBytes = alignUpWord (max retSz kWordBytes) + kWordBytes
     retSlotPtr <- emitSubI64ST dfgArena rSent topId sentBytes

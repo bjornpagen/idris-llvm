@@ -403,7 +403,8 @@ data Region : (0 tenv : TypeEnv) ->
            Region tenv sigs cenv ph joins loops ctx gctx retT ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SReduce : AcOp -> (accTy : Ty) -> Var ctx (TInt W64 Signed) -> Var ctx accTy ->
+  SReduce : (ac : AcOp) -> (accTy : Ty) -> {auto 0 ok : ReduceTyping ac accTy} ->
+            Var ctx (TInt W64 Signed) -> Var ctx accTy ->
             Region tenv sigs cenv ph [] [] (TInt W64 Signed :: ctx) (shiftGuards gctx) accTy ->
             Region tenv sigs cenv ph joins loops (accTy :: ctx) (shiftGuards gctx) retT ->
             Region tenv sigs cenv ph joins loops ctx gctx retT

@@ -115,7 +115,7 @@ $(HOST)/$(CHECKER):
 	@echo "Installing $< for stock Idris"
 	@$(call publish-package,$(IDRIS) --build-dir "$$stage/checker" --install "$<")
 
-$(EMIT): $(call inputs,compiler/uop/idris-llvm-emit.ipkg) $(HOST)/$(ARRAY)
+$(EMIT): $(call inputs,compiler/uop/idris-llvm-emit.ipkg) $(HOST)/$(PIPELINE)
 	@$(IDRIS) --build $<
 
 $(FRONT): $(call inputs,compiler/front/idris-llvm-front.ipkg) $(HOST)/$(CHECKER) $(HOST)/$(PIPELINE)

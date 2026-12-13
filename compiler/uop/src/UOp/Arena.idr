@@ -5,6 +5,7 @@
 ||| structural/type verifier, and post-memory Perceus linear ownership checker.
 module UOp.Arena
 
+import Array
 import Control.Monad.Identity
 import Data.Bits
 import Data.List
@@ -12,6 +13,7 @@ import Data.Maybe
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Data.Vect
+import Linear.Notation
 import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
@@ -20,6 +22,7 @@ import UOp.Op
 import UOp.Typed
 import UOp.Types
 
+%hide Linear.Notation.(.)
 %default total
 
 public export
@@ -1168,12 +1171,50 @@ checkAll f (x :: xs) = case f x of
   Left err => Left err
   Right () => checkAll f xs
 
-buildNodeMap : List UOpNode -> SM.SortedMap UOpId UOpNode -> Either VerifyError (SM.SortedMap UOpId UOpNode)
-buildNodeMap [] acc = Right acc
-buildNodeMap (nd :: ns) acc =
-  case SM.lookup nd.nodeId acc of
-    Just _  => Left (ErrDuplicateNodeId nd.nodeId)
-    Nothing => buildNodeMap ns (SM.insert nd.nodeId nd acc)
+-- Keep the dense part bounded by node count. A sparse input ID
+-- never dictates how much memory verification reserves.
+record NodeMap where
+  constructor Nodes
+  count : Nat
+  slots : Vector count (Maybe UOpNode)
+  high  : SM.SortedMap UOpId UOpNode
+
+nodeAt : UOpId -> NodeMap -> Maybe UOpNode
+nodeAt k (Nodes n slots high) = case checkIndex n k of
+  Just i => index1 slots i
+  Nothing => SM.lookup k high
+
+-- Each ID is unique before its reduction body can claim a yield type.
+-- Keep the original failure order even if both checks would reject.
+buildNodeMap : List UOpNode -> Either VerifyError (NodeMap, SM.SortedMap RegionId Ty)
+buildNodeMap ns =
+  let n = length ns
+  in unrestricted (LArray.withArray [<n] Nothing (fillNodes n ns SM.empty SM.empty))
+  where
+    reject : VerifyError -> (1 arr : LArray [<n] (Maybe UOpNode)) ->
+             !* (Either VerifyError (NodeMap, SM.SortedMap RegionId Ty))
+    reject err arr = case LArray.freeze arr of
+      MkBang _ => MkBang (Left err)
+
+    fillNodes : (n : Nat) -> List UOpNode -> SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId Ty ->
+                (1 arr : LArray [<n] (Maybe UOpNode)) -> !* (Either VerifyError (NodeMap, SM.SortedMap RegionId Ty))
+    fillNodes n [] high yields arr = case LArray.freeze arr of
+      MkBang slots => MkBang (Right (Nodes n slots high, yields))
+    fillNodes n (nd :: rest) high yields arr = case checkIndex n nd.nodeId of
+      Just i => case LArray.exchange arr [<i] (Just nd) of
+        Just _ # next => reject (ErrDuplicateNodeId nd.nodeId) next
+        Nothing # next => register high next
+      Nothing => case SM.lookup nd.nodeId high of
+        Just _ => reject (ErrDuplicateNodeId nd.nodeId) arr
+        Nothing => register (SM.insert nd.nodeId nd high) arr
+      where
+        register : SM.SortedMap UOpId UOpNode -> (1 slots : LArray [<n] (Maybe UOpNode)) ->
+                   !* (Either VerifyError (NodeMap, SM.SortedMap RegionId Ty))
+        register seen slots = case nd.instr of
+          InstReduce _ body => case SM.lookup body yields of
+            Just _ => reject (ErrTypeMismatch nd.nodeId "reduce body has multiple owners") slots
+            Nothing => fillNodes n rest seen (SM.insert body nd.ty yields) slots
+          _ => fillNodes n rest seen yields slots
 
 buildRgnMap : List RegionNode -> SM.SortedMap RegionId RegionNode -> Either VerifyError (SM.SortedMap RegionId RegionNode)
 buildRgnMap [] acc = Right acc
@@ -1315,12 +1356,13 @@ isValueSubRgnKind RgnReduceBody = True
 isValueSubRgnKind RgnUpdateBody = True
 isValueSubRgnKind _             = False
 
--- A region extends its parent's path by one cell. Nested value regions
--- terminate the enclosing function's return contract for their whole subtree.
+-- A value body resets the jump environment and return contract. Its
+-- branches, joins and loops all inherit the same result destination.
 record RegionScope where
   constructor InRegion
   kind : RegionKind
   path : List RegionId
+  destination : RegionId
   returns : Maybe Ty
 
 Scopes : Type
@@ -1335,15 +1377,17 @@ dominatesScope root ancestor scope = ancestor == root || onPath scope.path
     onPath (r :: rs) = if r == ancestor then True else onPath rs
 
 checkAllReachesRoot : SM.SortedMap RegionId RegionNode -> Nat -> RegionId -> Ty ->
-                      List RegionNode -> Either VerifyError Scopes
-checkAllReachesRoot rgnMap rgnCount root retTy =
-  goAll (SM.insert root (InRegion RgnFnBody [root] (Just retTy)) SM.empty)
+                      SM.SortedMap RegionId Ty -> List RegionNode -> Either VerifyError Scopes
+checkAllReachesRoot rgnMap rgnCount root retTy yields =
+  goAll (SM.insert root (InRegion RgnFnBody [root] root (Just retTy)) SM.empty)
   where
     extend : Scopes -> RegionScope -> List RegionNode -> Scopes
     extend verified _ [] = verified
     extend verified parent (rn :: rs) =
-      let ret = if isValueSubRgnKind rn.kind then Nothing else parent.returns
-          scope = InRegion rn.kind (rn.rgnId :: parent.path) ret
+      let path = rn.rgnId :: parent.path
+          scope = if isValueSubRgnKind rn.kind
+                     then InRegion rn.kind path rn.rgnId (SM.lookup rn.rgnId yields)
+                     else InRegion rn.kind path parent.destination parent.returns
       in extend (SM.insert rn.rgnId scope verified) scope rs
 
     walk : Nat -> Scopes -> SS.SortedSet RegionId -> List RegionNode -> RegionId ->
@@ -1431,7 +1475,7 @@ mergeClosFamily uid cid argTys mModes mRet cmap =
           ret'   <- mergeClosRetTy uid cid prevRet mRet
           Right (SM.insert cid (prevArgs, modes', ret') cmap)
 
-inferLambdaRetWith : Callees -> SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+inferLambdaRetWith : Callees -> NodeMap -> SM.SortedMap RegionId RegionNode ->
                      SM.SortedMap RegionId (List RegionNode) -> Nat -> Nat -> RegionId ->
                      Either VerifyError (Maybe Ty)
 inferLambdaRetWith callees nodeMap rgnMap childMap rgnCount cid lamR =
@@ -1440,12 +1484,12 @@ inferLambdaRetWith callees nodeMap rgnMap childMap rgnCount cid lamR =
     Just lamRn => walk (S rgnCount) [lamRn] Nothing
   where
     termRet : RegionNode -> Either VerifyError (Maybe Ty)
-    termRet rn = case SM.lookup rn.term nodeMap of
+    termRet rn = case nodeAt rn.term nodeMap of
       Nothing => Left (ErrMissingNode rn.term)
       Just tn => case tn.instr of
         InstReturn => case tn.src of
           []   => Right (Just TUnit)
-          [rv] => case SM.lookup rv nodeMap of
+          [rv] => case nodeAt rv nodeMap of
             Nothing   => Left (ErrMissingNode rv)
             Just rvNd => Right (Just rvNd.ty)
           _ => Left (ErrTypeMismatch tn.nodeId "return expects 0 or 1 val")
@@ -1469,7 +1513,7 @@ hasClosNodeIn (nd :: ns) = case nd.instr of
   InstApply      => True
   _              => hasClosNodeIn ns
 
-checkFnClosuresWith : Callees -> FnGraph -> SM.SortedMap UOpId UOpNode ->
+checkFnClosuresWith : Callees -> FnGraph -> NodeMap ->
                       SM.SortedMap RegionId RegionNode -> Nat ->
                       SM.SortedMap Nat ClosFamState ->
                       Either VerifyError (SM.SortedMap Nat ClosFamState)
@@ -1479,13 +1523,13 @@ checkFnClosuresWith callees fg nodeMap rgnMap rgnCount cmap0 =
   where
     srcTysClos : List UOpId -> Either VerifyError (List Ty)
     srcTysClos [] = Right []
-    srcTysClos (u :: us) = case SM.lookup u nodeMap of
+    srcTysClos (u :: us) = case nodeAt u nodeMap of
       Nothing => Left (ErrMissingNode u)
       Just n  => map (n.ty ::) (srcTysClos us)
 
     paramSpecsClos : List UOpId -> Either VerifyError (List (Ty, OwnershipMode))
     paramSpecsClos [] = Right []
-    paramSpecsClos (u :: us) = case SM.lookup u nodeMap of
+    paramSpecsClos (u :: us) = case nodeAt u nodeMap of
       Nothing => Left (ErrMissingNode u)
       Just n  => case n.instr of
         InstParam _ m => map ((n.ty, m) ::) (paramSpecsClos us)
@@ -1544,10 +1588,10 @@ verifyFnClosures fns =
     go _ _ [] = Right ()
     go callees cmap (fg :: rest) =
       if not (hasClosNodeIn fg.nodes) then go callees cmap rest
-      else case (buildRgnMap fg.regions SM.empty, buildNodeMap fg.nodes SM.empty) of
+      else case (buildRgnMap fg.regions SM.empty, buildNodeMap fg.nodes) of
         (Left e, _) => Left (ErrInFunction fg.fnName e)
         (_, Left e) => Left (ErrInFunction fg.fnName e)
-        (Right rgnMap, Right nodeMap) =>
+        (Right rgnMap, Right (nodeMap, _)) =>
           case checkFnClosuresWith callees fg nodeMap rgnMap (length fg.regions) cmap of
             Left e      => Left (ErrInFunction fg.fnName e)
             Right cmap1 => go callees cmap1 rest
@@ -1580,11 +1624,11 @@ checkFnAt ph ix fg families = do
       if rootRn.parent == Nothing && rootRn.kind == RgnFnBody
         then Right ()
         else Left (ErrBadRootRegion fg.root)
-  nodeMap <- buildNodeMap fg.nodes SM.empty
+  (nodeMap, yields) <- buildNodeMap fg.nodes
   let rgnCount = length fg.regions
-  let nodeCount = length fg.nodes
+  let nodeCount = nodeMap.count
   -- 2. Every region reaches root with zero cycles and zero orphans
-  scopes <- checkAllReachesRoot rgnMap rgnCount fg.root fg.retTy fg.regions
+  scopes <- checkAllReachesRoot rgnMap rgnCount fg.root fg.retTy yields fg.regions
   -- 3. Unique statements across all regions + every RoleStmt scheduled
   stmtSet <- buildStmtSet fg.regions SS.empty
   -- 4. Pure DAG acyclicity check (3-color DFS threading visited SortedSet -> O((|V|+|E|) log |V|))
@@ -1598,14 +1642,14 @@ checkFnAt ph ix fg families = do
   Right (Checked, next)
   where
     mutual
-      checkPureAcyclic : SM.SortedMap UOpId UOpNode -> Nat ->
+      checkPureAcyclic : NodeMap -> Nat ->
                          SS.SortedSet UOpId -> SS.SortedSet UOpId -> UOpId ->
                          Either VerifyError (SS.SortedSet UOpId)
       checkPureAcyclic _ Z _ _ u = Left (ErrCyclicPureDag u)
       checkPureAcyclic nodeMap (S k) stack done u =
         if SS.contains u done then Right done
         else if SS.contains u stack then Left (ErrCyclicPureDag u)
-        else case SM.lookup u nodeMap of
+        else case nodeAt u nodeMap of
           Nothing => Left (ErrMissingNode u)
           Just nd =>
             if opRole nd.op /= RolePure then Right (SS.insert u done)
@@ -1613,7 +1657,7 @@ checkFnAt ph ix fg families = do
               done' <- checkPureList nodeMap k (SS.insert u stack) done nd.src
               Right (SS.insert u done')
 
-      checkPureList : SM.SortedMap UOpId UOpNode -> Nat ->
+      checkPureList : NodeMap -> Nat ->
                       SS.SortedSet UOpId -> SS.SortedSet UOpId -> List UOpId ->
                       Either VerifyError (SS.SortedSet UOpId)
       checkPureList _ _ _ done [] = Right done
@@ -1621,7 +1665,7 @@ checkFnAt ph ix fg families = do
         done1 <- checkPureAcyclic nodeMap k stack done u
         checkPureList nodeMap k stack done1 us
 
-      checkAllPure : SM.SortedMap UOpId UOpNode -> Nat ->
+      checkAllPure : NodeMap -> Nat ->
                      SS.SortedSet UOpId -> List UOpNode ->
                      Either VerifyError (SS.SortedSet UOpId)
       checkAllPure _ _ done [] = Right done
@@ -1640,16 +1684,16 @@ checkFnAt ph ix fg families = do
             then Right ()
             else Left (ErrBadChildRegion parentR childR)
 
-    srcTys : SM.SortedMap UOpId UOpNode -> List UOpId -> Either VerifyError (List Ty)
+    srcTys : NodeMap -> List UOpId -> Either VerifyError (List Ty)
     srcTys _ [] = Right []
     srcTys nodeMap (u :: us) = do
-      nd <- case SM.lookup u nodeMap of
+      nd <- case nodeAt u nodeMap of
               Nothing => Left (ErrMissingNode u)
               Just n  => Right n
       rest <- srcTys nodeMap us
       Right (nd.ty :: rest)
 
-    checkNodeTypes : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+    checkNodeTypes : NodeMap -> SM.SortedMap RegionId RegionNode ->
                      Maybe Ty -> UOpNode -> List Ty -> Either VerifyError ()
     checkNodeTypes nodeMap rgnMap returns nd tys =
       case nd.instr of
@@ -1752,11 +1796,15 @@ checkFnAt ph ix fg families = do
           if tys == [TInt W64 Signed]
             then Right ()
             else Left (ErrTypeMismatch nd.nodeId "range expects i64 extent")
-        InstReduce _ bR => do
+        InstReduce ac bR => do
           checkChild rgnMap nd.home RgnReduceBody bR
           case tys of
-            [TInt W64 Signed, accT] => if nd.ty == accT then Right ()
-                                       else Left (ErrTypeMismatch nd.nodeId "reduce acc type mismatch")
+            [TInt W64 Signed, accT] => do
+              if nd.ty /= accT then Left (ErrTypeMismatch nd.nodeId "reduce acc type mismatch")
+                               else Right ()
+              case decideReduceTyping ac accT of
+                Just _ => Right ()
+                Nothing => Left (ErrTypeMismatch nd.nodeId "invalid reduce combiner for accumulator")
             _ => Left (ErrTypeMismatch nd.nodeId "reduce expects (i64, acc)")
         InstBarrier _ => Right ()
         InstAlloc _ =>
@@ -1886,7 +1934,7 @@ checkFnAt ph ix fg families = do
         InstUnreachable True => Right ()
         InstUnreachable False => Left (ErrUntrustedUnreachable nd.nodeId)
 
-    checkNode : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+    checkNode : NodeMap -> SM.SortedMap RegionId RegionNode ->
                 Scopes -> SS.SortedSet UOpId -> UOpNode -> Either VerifyError ()
     checkNode nodeMap rgnMap scopes stmtSet nd = do
       if not (allowedInPhase ph nd.op)
@@ -1911,14 +1959,14 @@ checkFnAt ph ix fg families = do
         operands : RegionScope -> List UOpId -> Either VerifyError (List Ty)
         operands _ [] = Right []
         operands scope (s :: rest) = do
-          Just sn <- pure (SM.lookup s nodeMap) | Nothing => Left (ErrMissingNode s)
+          Just sn <- pure (nodeAt s nodeMap) | Nothing => Left (ErrMissingNode s)
           if isIsolatedKind scope.kind && sn.home /= nd.home
             then Left (ErrIsolationBreach nd.home s)
             else if dominatesScope fg.root sn.home scope
               then map (sn.ty ::) (operands scope rest)
               else Left (ErrOperandNotDominating s sn.home nd.home)
 
-    checkJump : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+    checkJump : NodeMap -> SM.SortedMap RegionId RegionNode ->
                 RegionScope -> RegionId -> List UOpId -> RegionId -> Either VerifyError ()
     checkJump nodeMap rgnMap scope fromR argIds toR =
       case SM.lookup toR rgnMap of
@@ -1948,11 +1996,11 @@ checkFnAt ph ix fg families = do
       if nd.home == rid then Right ()
       else Left (ErrTypeMismatch nd.nodeId ("scheduled in r" ++ show rid ++ " but belongs to r" ++ show nd.home))
 
-    checkCausalStmts : SM.SortedMap UOpId UOpNode -> RegionId ->
+    checkCausalStmts : NodeMap -> RegionId ->
                        SM.SortedMap UOpId Nat -> Nat -> List UOpId -> Either VerifyError ()
     checkCausalStmts _ _ _ _ [] = Right ()
     checkCausalStmts nodeMap rid stmtPos pos (u :: rest) =
-      case SM.lookup u nodeMap of
+      case nodeAt u nodeMap of
         Nothing => Left (ErrMissingNode u)
         Just nd => do
           checkHome rid nd
@@ -1964,7 +2012,7 @@ checkFnAt ph ix fg families = do
       where
         checkOperandBefore : RegionId -> SM.SortedMap UOpId Nat -> Nat -> UOpId -> UOpId -> Either VerifyError ()
         checkOperandBefore curR posMap usePos userId opId =
-          case SM.lookup opId nodeMap of
+          case nodeAt opId nodeMap of
             Nothing => Left (ErrMissingNode opId)
             Just sn =>
               if sn.home /= curR then Right ()
@@ -1974,14 +2022,19 @@ checkFnAt ph ix fg families = do
                   if defPos < usePos then Right ()
                   else Left (ErrUseBeforeDef userId opId curR)
 
-    checkRegion : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
+    checkRegion : NodeMap -> SM.SortedMap RegionId RegionNode ->
                   Scopes -> RegionNode -> Either VerifyError ()
     checkRegion nodeMap rgnMap scopes rn = do
       Just scope <- pure (SM.lookup rn.rgnId scopes) | Nothing => Left (ErrMissingRegion rn.rgnId)
-      checkParams 0 rn.params (if rn.rgnId == fg.root then fg.params else [])
+      if rn.rgnId == fg.root then checkParams 0 rn.params fg.params
+        else if rn.kind == RgnReduceBody
+          then case scope.returns of
+            Nothing => Left (ErrTypeMismatch rn.term "reduce body has no owner")
+            Just _ => checkParams 0 rn.params [(TInt W64 Signed, Borrow)]
+          else checkParams 0 rn.params []
       let stmtPos = buildPosMap 0 rn.stmts SM.empty
       checkCausalStmts nodeMap rn.rgnId stmtPos 0 rn.stmts
-      case SM.lookup rn.term nodeMap of
+      case nodeAt rn.term nodeMap of
         Nothing => Left (ErrMissingNode rn.term)
         Just tn => do
           checkHome rn.rgnId tn
@@ -1989,30 +2042,34 @@ checkFnAt ph ix fg families = do
             then Left (ErrNonTerminatorAsTerm tn.op rn.term)
             else Right ()
           case (tn.instr, scope.returns, tn.src) of
-            (InstJump toR, _, args) => checkJump nodeMap rgnMap scope rn.rgnId args toR
-            (InstReturn, Just ret, [rv]) => case SM.lookup rv nodeMap of
+            (InstJump toR, _, args) => do
+              Just target <- pure (SM.lookup toR scopes) | Nothing => Left (ErrMissingRegion toR)
+              if target.destination /= scope.destination then Left (ErrBadJumpTarget rn.rgnId toR)
+                else checkJump nodeMap rgnMap scope rn.rgnId args toR
+            (InstReturn, Just ret, []) =>
+              if ret == TUnit then Right () else Left (ErrTypeMismatch tn.nodeId "missing return value")
+            (InstReturn, Just ret, [rv]) => case nodeAt rv nodeMap of
               Just rvNd => if rvNd.ty == ret then Right ()
-                           else Left (ErrTypeMismatch tn.nodeId "return type != fn retTy")
+                           else Left (ErrTypeMismatch tn.nodeId "return type != region result")
               Nothing => Left (ErrMissingNode rv)
             _ => Right ()
       where
-        -- Calls use the signature. Ownership and code generation use the
-        -- listed root parameters. Detached dead nodes are not parameters.
+        -- Both function and reduction signatures fix the entire parameter list.
         checkParams : Nat -> List UOpId -> List (Ty, OwnershipMode) -> Either VerifyError ()
         checkParams _ [] [] = Right ()
         checkParams idx [] (_ :: _) =
-          Left (ErrTypeMismatch rn.term ("missing root parameter #" ++ show idx))
+          Left (ErrTypeMismatch rn.term ("missing region parameter #" ++ show idx))
         checkParams idx (p :: ps) sig = do
-          Just pn <- pure (SM.lookup p nodeMap) | Nothing => Left (ErrMissingNode p)
+          Just pn <- pure (nodeAt p nodeMap) | Nothing => Left (ErrMissingNode p)
           let bad = ErrParamWrongOwner p pn.home rn.rgnId
           InstParam slot mode <- pure pn.instr | _ => Left bad
           if pn.home /= rn.rgnId || slot /= idx then Left bad else case sig of
-            [] => if rn.rgnId == fg.root
-                    then Left (ErrTypeMismatch p ("extra root parameter #" ++ show idx))
+            [] => if rn.rgnId == fg.root || rn.kind == RgnReduceBody
+                    then Left (ErrTypeMismatch p ("extra region parameter #" ++ show idx))
                     else checkParams (S idx) ps []
             (t, m) :: rest =>
               if pn.ty == t && mode == m then checkParams (S idx) ps rest
-              else Left (ErrTypeMismatch p ("root parameter #" ++ show idx ++ " expected "
+              else Left (ErrTypeMismatch p ("region parameter #" ++ show idx ++ " expected "
                          ++ show (t, m) ++ ", got " ++ show (pn.ty, mode)))
 
 ||| A linked check uses one table for all calls and threads one closure

@@ -8,38 +8,18 @@ license = "0BSD"
 brief = "Pure Idris 2 LLVM 24 backend driver (sharded CGU + parallel ThinLTO + lld)"
 
 sourcedir = "src"
-builddir = "build-emit"
+builddir = "build/pipeline"
 outputdir = "build/exec"
-depends = base, idris-linear, idris-array
+depends = base, idris-linear, idris-array, idris-llvm-pipeline
 
 main = UOp.Emit.Main
 executable = idris-llvm
 
 modules
-  = UOp.Bits
-  , UOp.Effects
-  , UOp.Types
-  , UOp.ExtSym
-  , UOp.Module
-  , UOp.Op
-  , UOp.Typed
-  , UOp.Arena
-  , UOp.TargetProofs
-  , UOp.Wire
-  , UOp.Contract
-  , UOp.Codec
-  , UOp.Pass.STTables
-  , UOp.Pass.Layout
-  , UOp.Pass.Borrow
-  , UOp.Pass.InlineUtil
-  , UOp.Pass.TailLoop
-  , UOp.Pass.ArraysFuse, UOp.Pass.Rangeify
-  , UOp.Schedule.Spec, UOp.Schedule.Legality, UOp.Schedule.CostModel
+  = UOp.Schedule.Spec, UOp.Schedule.Legality, UOp.Schedule.CostModel
   , UOp.Schedule.Apply, UOp.Schedule.Search
   , UOp.Schedule.Contraction, UOp.Schedule.Physical
   , UOp.Emit.LLVM.Contraction
-  , UOp.Pass.FrameTransform
-  , UOp.Pass.DropSpec
   , UOp.Emit.Analysis
   , UOp.Emit.LLVM.Shard
   , UOp.Emit.Driver

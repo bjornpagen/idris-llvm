@@ -1,8 +1,8 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Mutable rank-2 `Linear.ST` interprocedural inlining environment
-||| (`STInlineEnv`), `InlineStats`, call-count/peel/fusion/specialization
-||| tables, and post-inline cleanup/compaction helpers.
+||| (`STInlineEnv`), call counts and post-inline cleanup. All workers
+||| already exist when inlining begins, so the name index is immutable.
 module UOp.Pass.InlineEnv
 
 import Data.List
@@ -64,18 +64,7 @@ Show InlineStats where
         ++ ",cafs=" ++ show s.cafsMemoized
         ++ ",joins=" ++ show s.joinsSimplified ++ ")"
 
-public export
-record SpecEntry where
-  constructor MkSpecEntry
-  paramIdx : Nat
-  sumId    : Nat
-  ctorId   : Nat
-  spIdx    : Nat
-  spName   : String
-
 ||| Mutable interprocedural environment scoped to region `s`.
-||| All `Nat`-keyed maps use growable O(1) `STTable`s so synthesized fused and
-||| specialized functions never require capacity resizing boilerplate.
 public export
 record STInlineEnv (0 s : Type) where
   constructor MkSTInlineEnv
@@ -83,15 +72,12 @@ record STInlineEnv (0 s : Type) where
   sums          : List (Nat, List (List Ty))
   sumTbl        : STTable s (List (List Ty))
   fnsTbl        : STTable s FnGraph
-  fnCountRef    : STRef s Nat
-  fnByNameRef   : STRef s (StrMap Nat)
+  fnCount       : Nat
+  fnByName      : StrMap Nat
+  fixed         : STBitSet s
   deadTbl       : STTable s ()
   callCountTbl  : STTable s Nat
   infoTbl       : STTable s FnInlineInfo
-  peelTbl       : STTable s (STTable s Nat)
-  fusedTbl      : STTable s (STTable s (Nat, String))
-  specTbl       : STTable s (List SpecEntry)
-  totalSpecsRef : STRef s Nat
   statsRef      : STRef s InlineStats
   anyModFnsRef  : STRef s Bool
 
@@ -103,99 +89,39 @@ conservativeDce tenv fg =
 public export
 addCallCountsST : STInlineEnv s -> List UOpNode -> ST s ()
 addCallCountsST env nds = do
-  fnByName <- readSTRef env.fnByNameRef
   forEachST nds (\nd =>
     whenST (isCallNode nd) (
       case nd.arg of
         ArgCall _ nm =>
-          whenJustST (smLookup nm fnByName) (\ci =>
+          whenJustST (smLookup nm env.fnByName) (\ci =>
             modifyST env.callCountTbl ci (\cur => Just (S (fromMaybe 0 cur))))
         _ => pure ()))
 
 public export
 subCallCountsST : STInlineEnv s -> List UOpNode -> ST s ()
 subCallCountsST env nds = do
-  fnByName <- readSTRef env.fnByNameRef
   forEachST nds (\nd =>
     whenST (isCallNode nd) (
       case nd.arg of
         ArgCall _ nm =>
-          whenJustST (smLookup nm fnByName) (\ci =>
+          whenJustST (smLookup nm env.fnByName) (\ci =>
             modifyST env.callCountTbl ci (\cur => Just (minus (fromMaybe 0 cur) 1)))
         _ => pure ()))
-
-public export
-incCallCountST : STInlineEnv s -> Nat -> ST s ()
-incCallCountST env ci = modifyST env.callCountTbl ci (\cur => Just (S (fromMaybe 0 cur)))
 
 public export
 decCallCountST : STInlineEnv s -> Nat -> ST s ()
 decCallCountST env ci = modifyST env.callCountTbl ci (\cur => Just (minus (fromMaybe 0 cur) 1))
 
 public export
-getPeelCountST : STInlineEnv s -> Nat -> Nat -> ST s Nat
-getPeelCountST env callerIdx ci = do
-  mSub <- lookupST env.peelTbl callerIdx
-  case mSub of
-    Nothing  => pure 0
-    Just sub => lookupOrST sub ci 0
-
-public export
-incPeelCountST : STInlineEnv s -> Nat -> Nat -> ST s ()
-incPeelCountST env callerIdx ci = do
-  mSub <- lookupST env.peelTbl callerIdx
-  sub  <- case mSub of
-            Just s  => pure s
-            Nothing => do s <- newSTTable 8; insertST env.peelTbl callerIdx s; pure s
-  modifyST sub ci (\cur => Just (S (fromMaybe 0 cur)))
-
-public export
-lookupFusedST : STInlineEnv s -> Nat -> Nat -> ST s (Maybe (Nat, String))
-lookupFusedST env a b = do
-  mSub <- lookupST env.fusedTbl a
-  case mSub of
-    Nothing  => pure Nothing
-    Just sub => lookupST sub b
-
-public export
-insertFusedST : STInlineEnv s -> Nat -> Nat -> (Nat, String) -> ST s ()
-insertFusedST env a b v = do
-  mSub <- lookupST env.fusedTbl a
-  sub  <- case mSub of
-            Just s  => pure s
-            Nothing => do s <- newSTTable 4; insertST env.fusedTbl a s; pure s
-  insertST sub b v
-
-public export
-lookupSpecST : STInlineEnv s -> Nat -> Nat -> Nat -> Nat -> ST s (Maybe (Nat, String))
-lookupSpecST env fnIdx k sid cid = do
-  es <- lookupOrST env.specTbl fnIdx []
-  go es
-  where
-    go : List SpecEntry -> ST s (Maybe (Nat, String))
-    go [] = pure Nothing
-    go (e :: rest) =
-      if e.paramIdx == k && e.sumId == sid && e.ctorId == cid
-        then do dead <- containsST env.deadTbl e.spIdx
-                ifST dead (go rest) (pure (Just (e.spIdx, e.spName)))
-        else go rest
-
-public export
-insertSpecST : STInlineEnv s -> Nat -> Nat -> Nat -> Nat -> (Nat, String) -> ST s ()
-insertSpecST env fnIdx k sid cid (spIdx, spNm) =
-  modifyST env.specTbl fnIdx (\cur => Just (MkSpecEntry k sid cid spIdx spNm :: fromMaybe [] cur))
-
-public export
-buildInitialEnvST : UIRModule -> STTable s (List (List Ty)) -> Nat -> ST s (STInlineEnv s)
-buildInitialEnvST mod sumTbl j0 = do
+buildInitialEnvST : UIRModule -> STTable s (List (List Ty)) -> InlineStats -> List Nat -> ST s (STInlineEnv s)
+buildInitialEnvST mod sumTbl initial roots = do
   let nFns = length mod.fns
   fnsTbl   <- newSTTable nFns
   infoTbl  <- newSTTable nFns
   deadTbl  <- newSTTable 16
   ccTbl    <- newSTTable nFns
-  peelTbl  <- newSTTable 16
-  fusedTbl <- newSTTable 16
-  specTbl  <- newSTTable 16
+  fixed    <- newSTBitSet nFns
+  forEachST roots (setBitST fixed)
   nmRef    <- newSTRef (the (StrMap Nat) smEmpty)
   idxRef   <- newSTRef (the Nat 0)
   forEachST mod.fns (\fg => do
@@ -206,13 +132,10 @@ buildInitialEnvST mod sumTbl j0 = do
     insertST infoTbl i inf)
   fnCnt    <- readSTRef idxRef
   fnByName <- readSTRef nmRef
-  whenJustST (smLookup mod.entryName fnByName) (\ei => insertST ccTbl ei (the Nat 2))
-  cntRef   <- newSTRef fnCnt
-  totSpRef <- newSTRef (the Nat 0)
-  statsRef <- newSTRef ({ joinsSimplified := j0 } emptyInlineStats)
+  statsRef <- newSTRef initial
   modRef   <- newSTRef False
-  let env = MkSTInlineEnv mod.entryName mod.sums sumTbl fnsTbl cntRef nmRef deadTbl
-                          ccTbl infoTbl peelTbl fusedTbl specTbl totSpRef statsRef modRef
+  let env = MkSTInlineEnv mod.entryName mod.sums sumTbl fnsTbl fnCnt fnByName fixed deadTbl
+                          ccTbl infoTbl statsRef modRef
   forEachST mod.fns (\fg => addCallCountsST env fg.nodes)
   pure env
 
@@ -222,13 +145,13 @@ findCalleeTargetST env callerIdx nd expectOp expRet =
   ifST (nd.op /= expectOp) (pure Nothing) (
     case nd.arg of
       ArgCall _ nm => do
-        fnByName <- readSTRef env.fnByNameRef
-        case smLookup nm fnByName of
+        case smLookup nm env.fnByName of
           Nothing => pure Nothing
           Just ci =>
             ifST (ci == callerIdx) (pure Nothing) (do
               dead <- containsST env.deadTbl ci
-              ifST dead (pure Nothing) (do
+              fixed <- testBitST env.fixed ci
+              ifST (dead || fixed) (pure Nothing) (do
                 mf <- lookupST env.fnsTbl ci
                 pure (case mf of
                         Nothing => Nothing
@@ -265,22 +188,9 @@ cleanupAfterInlineST tenv sumTbl fg = do
   pure (conservativeDce tenv g6, mCnt, j1 + j2)
 
 public export
-registerNewFnST : STInlineEnv s -> FnGraph -> ST s Nat
-registerNewFnST env fg = do
-  idx <- readSTRef env.fnCountRef
-  writeSTRef env.fnCountRef (S idx)
-  insertST env.fnsTbl idx fg
-  modifySTRef env.fnByNameRef (smInsert fg.fnName idx)
-  inf <- classifyFnST fg
-  insertST env.infoTbl idx inf
-  addCallCountsST env fg.nodes
-  writeSTRef env.anyModFnsRef True
-  pure idx
-
-public export
 compactLiveFunctionsST : STInlineEnv s -> ST s UIRModule
 compactLiveFunctionsST env = do
-  fnCnt   <- readSTRef env.fnCountRef
+  let fnCnt = env.fnCount
   liveVec <- newSTVec fnCnt
   forRangeST 0 fnCnt (\i => do
     dead <- containsST env.deadTbl i

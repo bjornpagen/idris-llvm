@@ -9,7 +9,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tools/toolchain.sh"
 
 usage() {
-  echo "usage: tools/compile.sh [-p PKG ...] [--checked] [--no-opt] [--verify] [--cgu=auto|N] <Main.idr> <out-name>" >&2
+  echo "usage: tools/compile.sh [-p PKG ...] [--checked] [--no-opt] [--cgu=auto|N] <Main.idr> <out-name>" >&2
   exit 2
 }
 
@@ -20,7 +20,7 @@ cgu=
 while [ "$remaining" -gt 2 ]; do
   case "$1" in
     -p) set -- "$@" -p "$2"; shift; remaining=$((remaining - 1)) ;;
-    --checked|--no-opt|--verify) flags="$flags $1" ;;
+    --checked|--no-opt) flags="$flags $1" ;;
     --cgu=*) cgu=$1 ;;
     *) usage ;;
   esac

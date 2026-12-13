@@ -43,27 +43,6 @@ public export
 tyLayoutAlign : LayoutTable -> Ty -> Align
 tyLayoutAlign = layoutTyAlign
 
-mutual
-  public export
-  llvmTySizeAlign : LlvmTy -> (Nat, Align)
-  llvmTySizeAlign t = case t of
-    LVoid => (0, A1); LPtr => (8, A8); LF16 => (2, A2); LBF16 => (2, A2); LF32 => (4, A4); LF64 => (8, A8)
-    LInt bw => (divNatNZ (bw + 7) 8 ItIsSucc, if bw <= 8 then A1 else if bw <= 16 then A2 else if bw <= 32 then A4 else A8)
-    LVec n el => let (sz, al) = llvmTySizeAlign el; tot = n * sz in (tot, if tot >= 8 then A8 else if tot >= 4 then maxAlign A4 al else if tot >= 2 then maxAlign A2 al else al)
-    LArray n el => let (sz, al) = llvmTySizeAlign el in (n * sz, al)
-    LStruct True  fs => (packedSum fs, A1)
-    LStruct False fs => alignedStruct fs 0 A1
-
-  packedSum : List LlvmTy -> Nat
-  packedSum []        = 0
-  packedSum (x :: xs) = Builtin.fst (llvmTySizeAlign x) + packedSum xs
-
-  alignedStruct : List LlvmTy -> Nat -> Align -> (Nat, Align)
-  alignedStruct []        off ma = (alignUp off ma, ma)
-  alignedStruct (x :: xs) off ma =
-    let (sz, al) = llvmTySizeAlign x
-    in alignedStruct xs (alignUp off al + sz) (maxAlign ma al)
-
 public export
 record PtrFacts where
   constructor MkPtrFacts
@@ -76,10 +55,6 @@ record IntRange where
   constructor MkIntRange
   bits : Nat
   hi   : Integer
-
-public export
-llvmTyBytes : LlvmTy -> Nat
-llvmTyBytes t = Builtin.fst (llvmTySizeAlign t)
 
 public export
 isObjectArrayTy : Ty -> Bool
@@ -773,4 +748,4 @@ emitStaticCellConstant mod cl fieldVals = do
         Just fv =>
           let (ts1, vs1) = padTo s.byteOffset c ts vs
               ts'        = showLlvmTy fv.ty
-          in packSlots ss (ts1 :< ts') (vs1 :< (ts' ++ " " ++ fv.repr)) (s.byteOffset + llvmTyBytes fv.ty)
+          in packSlots ss (ts1 :< ts') (vs1 :< (ts' ++ " " ++ fv.repr)) (s.byteOffset + s.byteSize)

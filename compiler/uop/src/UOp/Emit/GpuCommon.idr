@@ -23,6 +23,7 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Rangeify
+import UOp.Request
 import UOp.Proof.TensorCore
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
@@ -31,7 +32,6 @@ import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %default total
 
@@ -1359,11 +1359,13 @@ elementLaunch fg ig bx =
         _ => Nothing
 
 public export
-extractGpuKernelFromFn : HwTarget -> VerifiedKernel -> Maybe GpuKernelSpec
-extractGpuKernelFromFn target kernel = do
-  let fg = kernel.graph
+extractGpuKernelFromFn : VerifiedKernel -> Maybe GpuKernelSpec
+extractGpuKernelFromFn kernel = do
+  let target = kernelTarget kernel
+      fg = kernel.graph
   let hw = hwProfileForTarget target
-  guard (hw.isGpu && hw.warpWidth == 32 && isFnGpuAdmissible fg)
+  guard (hw.isGpu && hw.warpWidth == 32)
+  guard (targetKey target == targetKey (hwTargetOf hw.hwId))
   guard (any (\n => (n.flags .&. nfGpuKernel) /= 0 || n.op == OpRange || n.op == OpReduce) fg.nodes)
   let nLim = S (length fg.nodes)
       indexed = MkIndexedGraph
@@ -1400,10 +1402,6 @@ extractGpuKernelFromFn target kernel = do
     mkParams i wr ((t, _) :: rest) =
       let acc = if isArrayTy t && SS.contains i wr then ParamReadWrite else ParamReadOnly
       in MkGpuKernelParam ("p" ++ show i) t acc :: mkParams (S i) wr rest
-
-public export
-extractGpuKernels : UIRModule -> HwTarget -> List GpuKernelSpec
-extractGpuKernels mod target = mapMaybe (either (const Nothing) (extractGpuKernelFromFn target) . verifyKernel) mod.fns
 
 -- 6. Pure IEEE-754 Binary64 -> Hex / Binary32 / MSL Float Literal Codecs
 

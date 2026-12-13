@@ -42,10 +42,10 @@ import UOp.Wire
 ||| Array clients lend raw storage and a fresh output. Managed Idris
 ||| functions keep their own calling convention and ownership lowering.
 export
-emitArrayModule : HwTarget -> VerifiedKernel -> Either String String
-emitArrayModule target kernel = do
-  body <- emitCpuContraction (hwProfileForTarget target) kernel
-  pure ("target triple = \"" ++ target.triple ++ "\"\n\n" ++ body)
+emitArrayModule : VerifiedKernel -> Either String String
+emitArrayModule kernel = do
+  body <- emitCpuContraction kernel
+  pure ("target triple = \"" ++ (kernelTarget kernel).triple ++ "\"\n\n" ++ body)
 
 -- 1. Runtime Entry Trampoline (`__idris_body`, `__idris_release_cells`, `@main`)
 

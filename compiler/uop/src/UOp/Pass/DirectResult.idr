@@ -9,12 +9,11 @@ import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
-import UOp.TargetProofs
 import UOp.Arena
-import UOp.Contract
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Borrow
+import UOp.Pass.Demand
 import UOp.Pass.InlineGraph
 import UOp.Pass.TailLoop
 import UOp.Typed
@@ -208,24 +207,6 @@ lower tr = do
           | Nothing => Left err
         pure x) k.code
 
--- A recursive worker can change its private calling convention only when
--- every call is known and exactly one use enters it from outside.
-data Incoming = Once | Shared
-
-recordUse : String -> SM.SortedMap String Incoming -> UOpNode -> SM.SortedMap String Incoming
-recordUse owner seen n = case n.instr of
-  InstTailCall _ i => if i == owner then seen else SM.insert i Shared seen
-  InstCall _ i => if i == owner || isJust (SM.lookup i seen)
-                    then SM.insert i Shared seen else SM.insert i Once seen
-  _ => seen
-
-closed : UOpNode -> Bool
-closed n = (n.flags .&. nfGpuKernelBit) == 0 && case n.instr of
-  InstApply => False
-  InstLambda _ _ => False
-  InstExtCall sid nm => maybe False (\s => s.name == nm) (lookupExtSym sid coreExtSyms)
-  _ => True
-
 -- An accepted transfer is a calling convention. Keep its obligation
 -- separate from optional optimizer statistics until frames are fixed.
 export
@@ -269,35 +250,31 @@ record Changes where
   bodies : SM.SortedMap String FnGraph
   obligations : SM.SortedMap String Nat
 
+||| The call census belongs to the exact graph being lowered. An exposed
+||| interface fixes that function's ABI, never its private neighbours' ABIs.
 export
-directResults : HwTarget -> TypeEnv -> UIRModule -> Either String (Maybe (UIRModule, DirectReturns))
-directResults target tenv m =
-  if target.backend /= BackendLLVM || not (any (\f => f.fnName == m.entryName && null f.params) m.fns)
-     || any (\f => isLibraryRoot f.fnName || not (all closed f.nodes)) m.fns
-    then Right Nothing
-    else do
-      let incoming = foldl (\acc, f => foldl (recordUse f.fnName) acc f.nodes) SM.empty m.fns
-          workers = SM.fromList (mapMaybe (candidate incoming) m.fns)
-      if null workers then pure Nothing else do
-        -- Frame splitting renames workers and converts outgoing transfers
-        -- into calls that resume a return dispatcher. Both ends must retain
-        -- their private calling convention through that phase.
-        let names = nonTailSccNames (const True) m
-            framed = SM.fromList (map (\nm => (nm, ())) names)
-            eligible = \g => isNothing (SM.lookup g.fnName framed)
-            direct = foldl (\ws, nm => SM.delete nm ws) workers names
-        changes <- foldlM (process direct) (Changed SM.empty SM.empty) (filter eligible m.fns)
-        let body = \g => fromMaybe g (SM.lookup g.fnName changes.bodies)
-        if null changes.obligations then pure Nothing
-          else pure (Just ({ fns $= map body } m, CheckedReturns changes.obligations))
+routeResults : TypeEnv -> Demands -> Either String (Maybe (UIRModule, DirectReturns))
+routeResults tenv demands = do
+  let m = demandProgram demands
+      workers = SM.fromList (mapMaybe candidate m.fns)
+  if null workers then pure Nothing else do
+    -- Frame splitting renames workers and converts outgoing transfers into
+    -- calls that resume a return dispatcher. Neither endpoint may be split.
+    let names = nonTailSccNames (const True) m
+        framed = SM.fromList (map (\nm => (nm, ())) names)
+        eligible = \g => isNothing (SM.lookup g.fnName framed) && not (isGpuKernelFn g)
+        direct = foldl (\ws, nm => SM.delete nm ws) workers names
+    changes <- foldlM (process direct) (Changed SM.empty SM.empty) (filter eligible m.fns)
+    let body = \g => fromMaybe g (SM.lookup g.fnName changes.bodies)
+    if null changes.obligations then pure Nothing
+      else pure (Just ({ fns $= map body } m, CheckedReturns changes.obligations))
   where
     safe : Ty -> Bool
     safe t = not (isStrictlyLinearTy t || hasEffectfulDrop tenv t)
 
-    candidate : SM.SortedMap String Incoming -> FnGraph -> Maybe (String, Producer)
-    candidate incoming f = do
-      Once <- SM.lookup f.fnName incoming | _ => Nothing
-      guard (f.fnName /= m.entryName)
+    candidate : FnGraph -> Maybe (String, Producer)
+    candidate f = do
+      guard (soleConsumer demands f.fnName)
       p <- producer f
       guard (length (filter (allocates p.sid) f.nodes) == length p.exits)
       pure (f.fnName, p)

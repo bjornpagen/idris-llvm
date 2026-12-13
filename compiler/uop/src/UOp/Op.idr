@@ -1342,6 +1342,31 @@ axisKindName AxisTensor = "tensor"
 public export
 data AcOp = AcAdd | AcMul | AcMin | AcMax | AcAnd | AcOr | AcXor
 
+||| Each step consumes two values of the accumulator type and yields that
+||| same type. This does not license reassociation of floating-point steps.
+public export
+data ReduceTyping : AcOp -> Ty -> Type where
+  ReduceInt : ReduceTyping ac (TInt w s)
+  ReduceFAdd : {auto 0 flt : IsArithFloat t} -> ReduceTyping AcAdd t
+  ReduceFMul : {auto 0 flt : IsArithFloat t} -> ReduceTyping AcMul t
+  ReduceFMin : {auto 0 flt : IsArithFloat t} -> ReduceTyping AcMin t
+  ReduceFMax : {auto 0 flt : IsArithFloat t} -> ReduceTyping AcMax t
+  ReduceAnd : ReduceTyping AcAnd TBool
+  ReduceOr  : ReduceTyping AcOr TBool
+  ReduceXor : ReduceTyping AcXor TBool
+
+public export
+decideReduceTyping : (ac : AcOp) -> (t : Ty) -> Maybe (ReduceTyping ac t)
+decideReduceTyping _ (TInt _ _) = Just ReduceInt
+decideReduceTyping AcAdd t = map (\flt => ReduceFAdd {flt}) (decideArithFloat t)
+decideReduceTyping AcMul t = map (\flt => ReduceFMul {flt}) (decideArithFloat t)
+decideReduceTyping AcMin t = map (\flt => ReduceFMin {flt}) (decideArithFloat t)
+decideReduceTyping AcMax t = map (\flt => ReduceFMax {flt}) (decideArithFloat t)
+decideReduceTyping AcAnd TBool = Just ReduceAnd
+decideReduceTyping AcOr  TBool = Just ReduceOr
+decideReduceTyping AcXor TBool = Just ReduceXor
+decideReduceTyping _ _ = Nothing
+
 public export
 acOpCode : AcOp -> Bits8
 acOpCode AcAdd = 0

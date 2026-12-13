@@ -1,16 +1,14 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Interprocedural function inlining, known-constructor arm peeling, chained
-||| constructor-dispatch fusion, invariant constructor specialization,
-||| non-escaping memo inlining, and pure CAF memoization backed by rank-2
-||| `Linear.ST` flat O(1) tables (100% total, zero escape hatches).
+||| Interprocedural inlining and arm peeling over the selected constructor
+||| workers. Function names and signatures are fixed throughout this stage.
 module UOp.Pass.Inline
 
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
-import UOp.Bits
 import UOp.Op
 import public UOp.Pass.InlineUtil
 import public UOp.Pass.InlineGraph
@@ -21,10 +19,10 @@ import public UOp.Pass.InlineJoin
 import public UOp.Pass.InlineMemo
 import public UOp.Pass.InlineCaf
 import public UOp.Pass.InlineEnv
-import public UOp.Pass.InlineFuse
 import public UOp.Pass.InlineSpec
 import UOp.Pass.Layout
-import UOp.Typed
+import UOp.Pass.STTables
+import UOp.Pass.TailLoop
 import UOp.Types
 import UOp.Wire
 
@@ -36,13 +34,12 @@ import UOp.Wire
 preserveFieldOwners : STInlineEnv s -> FnGraph -> UOpNode -> UOpId ->
                       Maybe PeelPlan -> ST s (Maybe PeelPlan)
 preserveFieldOwners env caller site arg plan@(Just (MkPeelPlan fields@(_ :: _) nodes _)) = do
-  names <- readSTRef env.fnByNameRef
   let exposed : Ty -> UOpId -> Bool
       exposed (TSum _) u = any ((== u) . fst) fields
       exposed _ _ = False
   forwards <- anyListST (\nd => case nd.arg of
     ArgCall _ nm => do
-      Just i <- pure (smLookup nm names) | Nothing => pure True
+      Just i <- pure (smLookup nm env.fnByName) | Nothing => pure True
       Just target <- lookupST env.fnsTbl i | Nothing => pure True
       pure (passesToUniqueParam exposed target.params nd.src)
     _ => pure False) nodes
@@ -51,184 +48,159 @@ preserveFieldOwners env caller site arg plan@(Just (MkPeelPlan fields@(_ :: _) n
            then Nothing else plan
 preserveFieldOwners _ _ _ _ plan = pure plan
 
-tryPeelAtST : STInlineEnv s -> Nat -> FnGraph -> Nat -> STTable s UOpNode ->
-              STTable s RegionNode -> RegionId -> Nat -> UOpId -> Nat -> FnGraph ->
-              Bool -> ST s (Maybe (FnGraph, Bool))
-tryPeelAtST env callerIdx caller rLim cNM cRM curR si siteId ci callee isCall = do
-  pc <- getPeelCountST env callerIdx ci
-  ifST (pc >= 8) (pure Nothing) (do
-    msNd <- lookupST cNM siteId
-    case msNd of
-      Nothing  => pure Nothing
-      Just sNd => do
-        inf <- lookupOrST env.infoTbl ci emptyInlineInfo
-        case inf.switchParamIdx of
-          Nothing    => pure Nothing
-          Just swIdx =>
-            case nthList swIdx sNd.src of
-              Nothing   => pure Nothing
-              Just argU => do
-                kc <- findKnownConST rLim cNM cRM curR argU
-                case kc of
-                  Nothing               => pure Nothing
-                  Just (sid, cid, flds) =>
-                    case fastRootRegion callee >>= (\r => lookupNode r.term callee.nodes) of
-                      Nothing     => pure Nothing
-                      Just swTerm => do
-                        let armR = switchArmFor swTerm (cast cid)
-                        plan <- canPeelArmST callee armR swIdx sid cid flds isCall False
-                        mPlan <- preserveFieldOwners env caller sNd argU plan
-                        case mPlan of
-                          Nothing     => pure Nothing
-                          Just (MkPeelPlan fSubst _ regions) => do
-                            let baseLen  = length caller.nodes
-                                multiArm = isCall && length regions > 1
-                            caller' <- ifST multiArm
-                                         (spliceCallWithJoinST caller callee curR si sNd.src armR fSubst)
-                                         (spliceSubgraphST caller callee curR armR sNd.src fSubst isCall si True)
-                            let added = drop baseLen caller'.nodes
-                            retireOrDecST env ci False added
-                            incPeelCountST env callerIdx ci
-                            modifySTRef env.statsRef (\st => { armsPeeled $= S } st)
-                            pure (Just (caller', multiArm)))
+data Expansion = Body Bool | Arm Nat RegionId PeelPlan
 
-reloadCallerTablesST : FnGraph -> STTable s UOpNode -> STTable s RegionNode -> ST s ()
-reloadCallerTablesST g cNM cRM = do
-  clearST cNM; clearST cRM
-  forEachST g.nodes (\nd => insertST cNM nd.nodeId nd)
-  forEachST g.regions (\rn => insertST cRM rn.rgnId rn)
+-- Only an unshared complete body may retire its original function.
+wholeBody : FnInlineInfo -> FnGraph -> Nat -> Bool -> Maybe Expansion
+wholeBody info cal count tail =
+  if tail then
+    let single = count == 1 && not info.hasSingleUseBlock in
+    if single || info.isLeafTiny1Rgn || info.isLeafTinySwitch || info.isTinyLam1Rgn
+      then Just (Body single) else Nothing
+  else
+    let stmts = maybe 0 (\r => length r.stmts) (fastRootRegion cal)
+        single = count == 1 && (info.isSingleUse1Rgn || info.isSingleUseSwitch)
+        leaf = info.isLeafTiny1Rgn && (stmts <= 16 || count <= 16)
+        branches = info.isLeafTinySwitch && info.hasExitVal &&
+                   (info.hasMemoForce || count <= 16 || length cal.nodes <= 32)
+    in if single || leaf || branches || info.isTinyDelay then Just (Body single) else Nothing
 
-processCallerST : TypeEnv -> STInlineEnv s -> Nat -> ST s Bool
-processCallerST tenv env callerIdx = do
-  dead <- containsST env.deadTbl callerIdx
-  ifST dead (pure False) (do
-    mCaller <- lookupST env.fnsTbl callerIdx
-    case mCaller of
-      Nothing      => pure False
-      Just caller0 =>
-        ifST (not (any isCallNode caller0.nodes)) (pure False) (do
-          callerRef  <- newSTRef caller0
-          changedRef <- newSTRef False
-          cNM        <- loadNodeTblST caller0.nodes
-          cRM        <- loadRgnTblST caller0.regions
-          riRef      <- newSTRef (the Nat 0)
-          let rFuel = S (length caller0.regions * 4 + 64)
-          whileFuelST rFuel (do
-            ri     <- readSTRef riRef
-            caller <- readSTRef callerRef
-            ifST (ri >= length caller.regions) (pure False) (do
-              startSiRef <- newSTRef (the Nat 0)
-              whileFuelST 64 (do
-                clr     <- readSTRef callerRef
-                startSi <- readSTRef startSiRef
-                mrn     <- lookupST cRM ri
-                case mrn of
-                  Nothing => pure False
-                  Just rn => do
-                    let rLim      = S (length clr.regions)
-                        stmtsFrom = if startSi == 0 then rn.stmts else drop startSi rn.stmts
-                    hitRef <- newSTRef (the (Maybe (FnGraph, Bool, Nat)) Nothing)
-                    siRef  <- newSTRef startSi
-                    forEachST stmtsFrom (\sid => do
-                      hit <- readSTRef hitRef
-                      si  <- readSTRef siRef; writeSTRef siRef (S si)
-                      whenST (isNothing hit) (do
-                        msNd <- lookupST cNM sid
-                        whenJustST msNd (\sNd =>
-                          whenST (sNd.op == OpCall) (do
-                            mTgt <- findCalleeTargetST env callerIdx sNd OpCall sNd.ty
-                            whenJustST mTgt (\(ci, callee) => do
-                              inf <- lookupOrST env.infoTbl ci emptyInlineInfo
-                              cnt <- lookupOrST env.callCountTbl ci 0
-                              let rSts = maybe 0 (\r => length r.stmts) (fastRootRegion callee)
-                                  s1   = cnt == 1 && inf.isSingleUse1Rgn
-                                  t1   = inf.isLeafTiny1Rgn && (rSts <= 16 || cnt <= 16)
-                                  sSw  = cnt == 1 && inf.isSingleUseSwitch
-                                  tSw  = inf.isLeafTinySwitch && inf.hasExitVal
-                                         && (inf.hasMemoForce || cnt <= 16 || length callee.nodes <= 32)
-                              ifST (s1 || t1 || inf.isTinyDelay) (do
-                                let baseLen = length clr.nodes
-                                clr' <- spliceSubgraphST clr callee ri callee.root sNd.src [] True si True
-                                retireOrDecST env ci s1 (drop baseLen clr'.nodes)
-                                modifySTRef env.statsRef (\st => { callsInlined $= S } st)
-                                writeSTRef hitRef (Just (clr', False, si)))
-                                (ifST (sSw || tSw) (do
-                                  let baseLen = length clr.nodes
-                                  clr' <- spliceCallWithJoinST clr callee ri si sNd.src callee.root []
-                                  retireOrDecST env ci sSw (drop baseLen clr'.nodes)
-                                  modifySTRef env.statsRef (\st => { callsInlined $= S } st)
-                                  writeSTRef hitRef (Just (clr', True, si)))
-                                  (do mP <- tryPeelAtST env callerIdx clr rLim cNM cRM ri si sid ci callee True
-                                      whenJustST mP (\(clr', usedJoin) => writeSTRef hitRef (Just (clr', usedJoin, si))))))))))
-                    mHit <- readSTRef hitRef
-                    case mHit of
-                      Just (clr', usedJoin, nextSi) => do
-                        writeSTRef callerRef clr'; writeSTRef changedRef True
-                        reloadCallerTablesST clr' cNM cRM
-                        writeSTRef startSiRef (if usedJoin then length rn.stmts else nextSi)
-                        pure True
-                      Nothing => do
-                        mtNd <- lookupST cNM rn.term
-                        case mtNd of
-                          Nothing  => pure False
-                          Just tNd =>
-                            ifST (tNd.op /= OpTailCall) (pure False) (do
-                              mTgt <- findCalleeTargetST env callerIdx tNd OpTailCall clr.retTy
-                              case mTgt of
-                                Nothing           => pure False
-                                Just (ci, callee) => do
-                                  inf <- lookupOrST env.infoTbl ci emptyInlineInfo
-                                  cnt <- lookupOrST env.callCountTbl ci 0
-                                  let singleU = cnt == 1 && not inf.hasSingleUseBlock
-                                  ifST (singleU || inf.isLeafTiny1Rgn || inf.isLeafTinySwitch || inf.isTinyLam1Rgn) (do
-                                    let baseLen  = length clr.nodes
-                                        oldStLen = length rn.stmts
-                                    clr' <- spliceSubgraphST clr callee ri callee.root tNd.src [] False 0 True
-                                    retireOrDecST env ci singleU (drop baseLen clr'.nodes)
-                                    modifySTRef env.statsRef (\st => { tailCallsInlined $= S } st)
-                                    writeSTRef callerRef clr'; writeSTRef changedRef True
-                                    reloadCallerTablesST clr' cNM cRM
-                                    writeSTRef startSiRef oldStLen
-                                    pure True) (do
-                                    mP <- tryPeelAtST env callerIdx clr rLim cNM cRM ri 0 rn.term ci callee False
-                                    case mP of
-                                      Nothing        => pure False
-                                      Just (clr', _) => do
-                                        writeSTRef callerRef clr'; writeSTRef changedRef True
-                                        reloadCallerTablesST clr' cNM cRM
-                                        writeSTRef startSiRef (length rn.stmts)
-                                        pure True)))
-              writeSTRef riRef (S ri)
-              pure True))
-          ch <- readSTRef changedRef
-          ifST (not ch) (pure False) (do
-            caller1 <- readSTRef callerRef
-            subCallCountsST env caller1.nodes
-            (cleanC, mCnt, jCnt) <- cleanupAfterInlineST tenv env.sumTbl caller1
-            addCallCountsST env cleanC.nodes
-            insertST env.fnsTbl callerIdx cleanC
-            inf' <- classifyFnST cleanC
-            insertST env.infoTbl callerIdx inf'
-            modifySTRef env.statsRef (\st => { memosInlined $= (+ mCnt), joinsSimplified $= (+ jCnt) } st)
-            pure True)))
+record BodyIndex (0 s : Type) where
+  constructor IndexedBody
+  nodes : STTable s UOpNode
+  regions : STTable s RegionNode
 
-runInlinePeelST : TypeEnv -> Nat -> STInlineEnv s -> ST s ()
-runInlinePeelST tenv maxRounds env = do
-  fnCnt0 <- readSTRef env.fnCountRef
-  whenST (fnCnt0 >= 2) (
-    whileFuelST maxRounds (do
-      fnCnt   <- readSTRef env.fnCountRef
-      anyPRef <- newSTRef False
-      forRangeST 0 fnCnt (\i => do
-        ch <- processCallerST tenv env i
-        whenST ch (writeSTRef anyPRef True))
-      readSTRef anyPRef))
+refresh : BodyIndex s -> FnGraph -> ST s ()
+refresh scope g = do
+  -- Splicing preserves every old id, including tombstones for removed sites.
+  forEachST g.nodes (\n => insertST scope.nodes n.nodeId n)
+  forEachST g.regions (\r => insertST scope.regions r.rgnId r)
 
-||| Run the complete pre-rewrite inlining, peeling, dispatch fusion, invariant
-||| constructor specialization, and non-escaping memo inlining pass.
-public export
-inlineModuleWithStats : TypeEnv -> UIRModule -> (UIRModule, InlineStats)
-inlineModuleWithStats tenv mod0 = runST (\s => do
+peel : STInlineEnv s -> BodyIndex s -> FnGraph -> FnGraph -> FnInlineInfo ->
+       UOpNode -> ST s (Maybe Expansion)
+peel env scope caller cal info site = do
+  Just k <- pure info.switchParamIdx | Nothing => pure Nothing
+  Just arg <- pure (nthList k site.src) | Nothing => pure Nothing
+  Just (sid, cid, fields) <- findKnownConST (S (length caller.regions)) scope.nodes scope.regions site.home arg
+    | Nothing => pure Nothing
+  Just root <- pure (fastRootRegion cal) | Nothing => pure Nothing
+  Just sw <- pure (lookupNode root.term cal.nodes) | Nothing => pure Nothing
+  let r = switchArmFor sw (cast cid)
+  candidate <- canPeelArmST cal r k sid cid fields (site.op == OpCall) False
+  plan <- preserveFieldOwners env caller site arg candidate
+  pure (map (Arm cid r) plan)
+
+splice : BodyIndex s -> FnGraph -> FnGraph -> UOpNode -> Expansion -> ST s (Maybe FnGraph)
+splice scope caller cal n expansion = do
+  Just r <- lookupST scope.regions n.home | Nothing => pure Nothing
+  let (entry, subst, joined) = case expansion of
+        Body _ => (cal.root, [], length cal.regions > 1 && not (any (\u => u.op == OpMemoDelay) cal.nodes))
+        Arm _ arm p => (arm, p.substitutions, length p.armRegions > 1)
+  case n.instr of
+    InstTailCall _ _ => spliceSubgraphCheckedST caller cal n.home entry n.src subst False 0 True
+    InstCall _ _ => do
+      Just i <- pure (findStmtIdx n.nodeId r.stmts) | Nothing => pure Nothing
+      ifST joined (spliceCallWithJoinST caller cal n.home i n.src entry subst)
+                  (spliceSubgraphCheckedST caller cal n.home entry n.src subst True i True)
+    _ => pure Nothing
+
+-- A recursive edge can reappear after cleanup. Distinguish each known
+-- constructor arm from a complete body, independently of renumbered SSA ids.
+Action : Type
+Action = (Nat, Maybe Nat)
+
+record Sweep (0 s : Type) where
+  constructor Scanning
+  scope : BodyIndex s
+  current : STRef s FnGraph
+  prior : SM.SortedMap Action ()
+  history : STRef s (SM.SortedMap Action ())
+  changed : STRef s Bool
+
+visit : STInlineEnv s -> Nat -> Sweep s -> UOpId -> ST s ()
+visit env owner sweep u = do
+  Just n <- lookupST sweep.scope.nodes u | Nothing => pure ()
+  True <- pure (isCallNode n) | False => pure ()
+  caller <- readSTRef sweep.current
+  let tail = n.op == OpTailCall
+  Just (ci, cal) <- findCalleeTargetST env owner n n.op (if tail then caller.retTy else n.ty)
+    | Nothing => pure ()
+  Just info <- lookupST env.infoTbl ci | Nothing => pure ()
+  count <- lookupOrST env.callCountTbl ci 0
+  Just choice <- case wholeBody info cal count tail of
+    Just w => pure (Just w)
+    Nothing => peel env sweep.scope caller cal info n
+    | Nothing => pure ()
+  let label : Action
+      label = (ci, case choice of Body _ => Nothing; Arm c _ _ => Just c)
+  -- All original sites may share a decision. On newly exposed edges only
+  -- the first instance can expand, even if peeling duplicated the edge.
+  known <- ifST (null sweep.prior) (pure sweep.prior) (readSTRef sweep.history)
+  unlessST (isJust (SM.lookup label known)) (do
+    Just out <- splice sweep.scope caller cal n choice | Nothing => pure ()
+    let retire = case choice of Body unique => unique; Arm _ _ _ => False
+    retireOrDecST env ci retire (drop (length caller.nodes) out.nodes)
+    modifySTRef env.statsRef (\a => case choice of
+      Arm _ _ _ => { armsPeeled $= S } a
+      Body _ => if tail then { tailCallsInlined $= S } a else { callsInlined $= S } a)
+    modifySTRef sweep.history (SM.insert label ())
+    writeSTRef sweep.changed True
+    writeSTRef sweep.current out
+    refresh sweep.scope out)
+
+-- Process every site in the snapshot, even when an earlier splice moves
+-- it to a join. Only a new action can expose another set of sites.
+sweepCaller : TypeEnv -> STInlineEnv s -> Nat -> STRef s (SM.SortedMap Action ()) -> ST s Bool
+sweepCaller tenv env i history = do
+  Just f <- lookupST env.fnsTbl i | Nothing => pure False
+  True <- pure (any isCallNode f.nodes) | False => pure False
+  ns <- loadNodeTblST f.nodes
+  rs <- loadRgnTblST f.regions
+  prior <- readSTRef history
+  current <- newSTRef f
+  changed <- newSTRef False
+  let sweep = Scanning (IndexedBody ns rs) current prior history changed
+  forEachST f.regions (\r => do
+    forEachST r.stmts (visit env i sweep)
+    visit env i sweep r.term)
+  progress <- readSTRef changed
+  ifST (not progress) (pure False) (do
+    body <- readSTRef current
+    subCallCountsST env body.nodes
+    (clean, m, j) <- cleanupAfterInlineST tenv env.sumTbl body
+    addCallCountsST env clean.nodes
+    insertST env.fnsTbl i clean
+    info <- classifyFnST clean
+    insertST env.infoTbl i info
+    modifySTRef env.statsRef (\a => { memosInlined $= (+ m), joinsSimplified $= (+ j) } a)
+    pure True)
+
+-- Include calls in nested regions and entry points. The tail planner's
+-- restricted edge relation would omit some consumers here.
+runInlinePeelST : TypeEnv -> STInlineEnv s -> ST s ()
+runInlinePeelST tenv env = do
+  edges <- newSTIdTable env.fnCount (the (List Nat) [])
+  forRangeST 0 env.fnCount (\i => do
+    Just f <- lookupST env.fnsTbl i | Nothing => pure ()
+    forEachST f.nodes (\n => case n.arg of
+      ArgCall _ name => whenJustST (smLookup name env.fnByName) (\j => modifyIdTable edges i (j ::))
+      _ => pure ()))
+  components <- strongComponentsST edges
+  -- During one caller's expansion every other body is fixed or retired.
+  -- Each has at most one root switch and one complete-body action. Each
+  -- successful sweep consumes at least one distinct action. The last
+  -- sweep observes stability, without allocating the Cartesian product.
+  let width = foldl (\n, (_, ctors) => max n (length ctors)) 0 env.sums
+      actions = env.fnCount * S width
+  forEachST components (\component => forEachST component (\i => do
+    history <- newSTRef (the (SM.SortedMap Action ()) SM.empty)
+    whileFuelST (S actions) (sweepCaller tenv env i history)))
+
+||| A constructor plan is required even for a module with no eligible sites.
+export
+inlineModuleWithStats : TypeEnv -> ConstructorPlan -> (UIRModule, InlineStats)
+inlineModuleWithStats tenv plan = runST (\s => do
+  let mod0 = plannedConstructors plan
   sumTbl     <- buildSumCtorsTblST {s} mod0.sums
   initFnsVec <- newSTVec (length mod0.fns)
   j0Ref      <- newSTRef (the Nat 0)
@@ -238,21 +210,15 @@ inlineModuleWithStats tenv mod0 = runST (\s => do
     (g3, j)   <- simplifyJoinsST g2
     (g3b, c3) <- ifConvertPureSwitchesST g3
     (g4, c4)  <- collapseBoolSwitchesST g3b
-    -- Skip conservativeDce on untouched large functions (>128 nodes) that
-    -- cannot be inlined as callees; Rewrite runs full DCE immediately after.
-    let g5 = if c2 || j > 0 || c3 || c4 || length g4.nodes <= 128 then conservativeDce tenv g4 else g4
+    let g5 = if c2 || j > 0 || c3 || c4 then conservativeDce tenv g4 else g4
     modifySTRef j0Ref (+ j)
     _ <- pushSTVec initFnsVec g5; pure ())
   initFns <- toListSTVec initFnsVec
   j0      <- readSTRef j0Ref
-  env     <- buildInitialEnvST ({ fns := initFns } mod0) sumTbl j0
-  fnCnt0  <- readSTRef env.fnCountRef
-  whenST (fnCnt0 >= 2) (do
-    runInlinePeelST tenv 64 env
-    runFuseDispatchesST env
-    runSpecializeCtorsST tenv (runInlinePeelST tenv 32) env)
+  env     <- buildInitialEnvST ({ fns := initFns } mod0) sumTbl
+               ({ joinsSimplified := j0 } (constructorStats plan)) (fixedFunctions plan)
+  runInlinePeelST tenv env
   mod2 <- compactLiveFunctionsST env
-  -- Final non-escaping memo inlining across every surviving function
   finalVec  <- newSTVec (length mod2.fns)
   mFinalRef <- newSTRef (the Nat 0)
   forEachST mod2.fns (\fg => do

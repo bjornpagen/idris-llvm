@@ -10,10 +10,15 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Pass.Pipeline
+import UOp.Pass.Rangeify
+import UOp.Request
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
+import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
+import UOp.Wire
 
 %default total
 
@@ -57,7 +62,7 @@ data RowSource : Type where
 public export
 data ArrayAction
   = ScaleMap AffineRead Bits64 Nat
-  | SumRows RowSource Bits64 FpContract SumOutput
+  | SumRows RowSource Bits64 UOp.Schedule.Spec.FpContract SumOutput
 
 ||| The caller establishes exclusivity of every contiguous output.
 public export
@@ -163,7 +168,7 @@ inputMap fg i j addr = do
     then [| (,,) (constant fg offset) (constant fg rs) (constant fg cs) |]
     else Left (RejectMissingOperand "row and column induction variables")
 
-data Iteration = FreeAxis | AddAxis Bits64 FpContract
+data Iteration = FreeAxis | AddAxis Bits64 UOp.Schedule.Spec.FpContract
 
 record Counted where
   constructor MkCounted
@@ -388,23 +393,47 @@ classify fg = case fg.regions of
     Right (ProductForm vc seed bounds)
   _ => Right (OtherForm RejectNoContractionNest)
 
-||| Entry points are closed over their arguments. Keep the verified graph
-||| and its one structural classification together for every target.
+||| The graph, its classification and the target come from the same plan.
 export
 data VerifiedKernel : Type where
-  MkVerifiedKernel : FnGraph -> KernelForm -> VerifiedKernel
+  MkVerifiedKernel : ArrayProgram -> FnGraph -> KernelForm -> VerifiedKernel
+
+export
+kernelTarget : VerifiedKernel -> HwTarget
+kernelTarget (MkVerifiedKernel plan _ _) = arrayTarget plan
+
+export
+isTpuKernel : VerifiedKernel -> Bool
+isTpuKernel kernel =
+  let key = targetKey (kernelTarget kernel)
+  in key == targetKey (targetHardware TgtTpuV6e) || key == targetKey (targetHardware TgtTpuV7)
 
 export
 (.graph) : VerifiedKernel -> FnGraph
-(.graph) (MkVerifiedKernel fg _) = fg
+(.graph) (MkVerifiedKernel _ fg _) = fg
 
 export
 kernelForm : VerifiedKernel -> KernelForm
-kernelForm (MkVerifiedKernel _ form) = form
+kernelForm (MkVerifiedKernel _ _ form) = form
 
-||| Reject unaddressable storage before choosing a backend.
+||| Array builders supply one closed entry with an external buffer ABI.
+||| Preserve every parameter and classify the selected graph once.
 export
-verifyKernel : FnGraph -> Either String VerifiedKernel
-verifyKernel fg = do
-  let Right _ = verifyFn PhPostArrays emptyTypeEnv [] fg | Left err => Left (show err)
-  MkVerifiedKernel fg <$> classify fg
+verifyKernel : HwTarget -> FnGraph -> Either String VerifiedKernel
+verifyKernel target fg = do
+  Right plan <- pure (prepareArrays target (MkUIRModule fg.fnName [] [fg]))
+    | Left err => Left (fg.fnName ++ ": " ++ show err)
+  let [entry] = (arrayModule plan).fns
+    | _ => Left (fg.fnName ++ ": device entry must be closed after planning")
+  if graphSignature entry /= graphSignature fg
+    then Left (fg.fnName ++ ": planning changed the device entry signature")
+    else Right ()
+  -- The caller owns all backing storage. An entry can write through an
+  -- exclusive view but cannot consume a managed value or return a buffer.
+  if isFnGpuAdmissible entry && isGpuScalarTy entry.retTy && all external entry.params
+    then MkVerifiedKernel plan entry <$> classify entry
+    else Left (fg.fnName ++ ": array kernel requires scalar values and caller-owned buffers")
+  where
+    external : (Ty, OwnershipMode) -> Bool
+    external (t, Owned) = isGpuScalarTy t
+    external _ = True

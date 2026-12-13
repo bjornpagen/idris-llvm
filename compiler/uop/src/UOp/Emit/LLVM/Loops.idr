@@ -134,17 +134,17 @@ emitCountedLoop fc bodyRgn ext tag yieldTy axis lowerRgn onCond onLatch = do
   setInsertPoint ctx afterBB
   pure accState
 
-combineAcOp : EmitCtx s -> AcOp -> Ty -> LlvmVal -> LlvmVal -> ST s LlvmVal
-combineAcOp ctx ac ty lhs rhs =
-  let isFlt = isFloatTy ty
-  in case ac of
-       AcAdd => emitBinOp ctx (if isFlt then "fadd" else "add") lhs rhs
-       AcMul => emitBinOp ctx (if isFlt then "fmul" else "mul") lhs rhs
-       AcMin => emitMinMax ctx True ty lhs rhs
-       AcMax => emitMinMax ctx False ty lhs rhs
-       AcAnd => emitBinOp ctx "and" lhs rhs
-       AcOr  => emitBinOp ctx "or" lhs rhs
-       AcXor => emitBinOp ctx "xor" lhs rhs
+combineAcOp : EmitCtx s -> (ac : AcOp) -> (ty : Ty) -> ReduceTyping ac ty ->
+              LlvmVal -> LlvmVal -> ST s LlvmVal
+combineAcOp ctx AcAdd _  ReduceInt  = emitBinOp ctx "add"
+combineAcOp ctx AcAdd _  ReduceFAdd = emitBinOp ctx "fadd"
+combineAcOp ctx AcMul _  ReduceInt  = emitBinOp ctx "mul"
+combineAcOp ctx AcMul _  ReduceFMul = emitBinOp ctx "fmul"
+combineAcOp ctx AcMin ty _          = emitMinMax ctx True ty
+combineAcOp ctx AcMax ty _          = emitMinMax ctx False ty
+combineAcOp ctx AcAnd _  _          = emitBinOp ctx "and"
+combineAcOp ctx AcOr  _  _          = emitBinOp ctx "or"
+combineAcOp ctx AcXor _  _          = emitBinOp ctx "xor"
 
 public export
 emitRange : LowerRegionFn s -> FnCtx s -> UOpNode -> LlvmVal -> ST s ()
@@ -159,10 +159,10 @@ public export
 emitReduce : LowerRegionFn s -> FnCtx s -> UOpNode -> LlvmVal -> LlvmVal -> ST s LlvmVal
 emitReduce lowerRgn fc nd ext initVal = do
   let ctx = fc.emit
-      (ac, bodyRgn) = case nd.arg of
-        ArgReduce a r => (a, r)
-        _             => (AcAdd, 0)
-      accTy = llvmTy ctx.mod.layouts nd.ty
+  InstReduce ac bodyRgn <- pure nd.instr | _ => failEmitVal ctx "expected reduce"
+  Just step <- pure (decideReduceTyping ac nd.ty)
+    | Nothing => failEmitVal ctx "invalid reduce combiner for accumulator"
+  let accTy = llvmTy ctx.mod.layouts nd.ty
   (accVal, _) <- emitCountedLoop fc bodyRgn ext "red" (Just accTy) AxisLoop lowerRgn
     (\preBB => do
        (accPhi, accV) <- createPhi ctx accTy "red.acc"
@@ -170,7 +170,7 @@ emitReduce lowerRgn fc nd ext initVal = do
        pure (accV, accPhi))
     (\(accV, accPhi), _, mElem, _ =>
        whenJustST mElem (\elem => do
-         comb <- combineAcOp ctx ac nd.ty accV elem
+         comb <- combineAcOp ctx ac nd.ty step accV elem
          curL <- getInsertBlock ctx
          addPhiIncoming ctx accPhi comb curL))
   pure accVal

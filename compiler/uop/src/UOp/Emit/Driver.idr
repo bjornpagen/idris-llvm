@@ -419,7 +419,6 @@ record CompileCli where
   emit           : EmitKind
   cguPolicy      : CguPolicy
   checkedRuntime : Bool
-  verifyInput    : Bool
   showStats      : Bool
   dumpLayout     : Bool
   optimize       : Bool
@@ -441,7 +440,6 @@ record RawCli where
   emitExplicit   : Bool
   cguPolicy      : CguPolicy
   checkedRuntime : Bool
-  verifyInput    : Bool
   showStats      : Bool
   dumpLayout     : Bool
   optimize       : Bool
@@ -449,7 +447,7 @@ record RawCli where
   ltoCache       : LtoCachePolicy
 
 emptyRawCli : RawCli
-emptyRawCli = MkRawCli Nothing Nothing "" TgtHost EmitExe False CguAuto False False False False True True LtoCacheDefault
+emptyRawCli = MkRawCli Nothing Nothing "" TgtHost EmitExe False CguAuto False False False True True LtoCacheDefault
 
 stripPrefixStr : String -> String -> Maybe String
 stripPrefixStr pfx s =
@@ -467,7 +465,6 @@ usageText =
   ++ "  --cgu=<auto|N>                Codegen unit shards (default: auto; 0=auto, 1=single)\n"
   ++ "  -o <path>                     Output file path\n"
   ++ "  --checked                     Link libidris_rt_checked.a (leak/UAF checks)\n"
-  ++ "  --verify                      Run UOp verifier on input UIRM module\n"
   ++ "  --no-opt                      Disable LLVM O3 optimization\n"
   ++ "  --no-lto                      Disable ThinLTO (still links with lld)\n"
   ++ "  --lto-cache=<dir>             ThinLTO incremental cache directory (default: $TMPDIR/idris-llvm-lto-cache)\n"
@@ -498,7 +495,7 @@ parseCli args = go args emptyRawCli
                               BackendPTX   => EmitPtx
                               BackendLLVM  => r.emit
               in Right (ActCompile (MkCompileCli inp r.outputPath r.targetId em r.cguPolicy
-                                      r.checkedRuntime r.verifyInput r.showStats
+                                      r.checkedRuntime r.showStats
                                       r.dumpLayout r.optimize r.enableLto r.ltoCache))
 
     go : List String -> RawCli -> Either String CliAction
@@ -509,7 +506,6 @@ parseCli args = go args emptyRawCli
     go ("--print-target-triple" :: rest) r = go rest ({ query := Just QueryTargetTriple } r)
     go ("--print-link-flags" :: rest) r    = go rest ({ query := Just QueryLinkFlags } r)
     go ("--checked" :: rest) r             = go rest ({ checkedRuntime := True } r)
-    go ("--verify" :: rest) r              = go rest ({ verifyInput := True } r)
     go ("--stats" :: rest) r               = go rest ({ showStats := True } r)
     go ("--dump-layout" :: rest) r         = go rest ({ dumpLayout := True } r)
     go ("--no-opt" :: rest) r              = go rest ({ optimize := False } r)

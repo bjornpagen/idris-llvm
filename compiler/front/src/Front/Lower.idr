@@ -463,8 +463,8 @@ entryFunction (Library _ rest) fc info =
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              Entry -> ModuleIdent -> Bool -> Bool -> Core (Either FrontErr UIRModule)
-lowerModule entry mainMod doVerify doTrace = do
+              Entry -> ModuleIdent -> Bool -> Core (Either FrontErr UIRModule)
+lowerModule entry mainMod doTrace = do
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
     | Nothing => failE (ErrIO "failed to allocate 8-byte float conversion buffer")
@@ -501,10 +501,7 @@ lowerModule entry mainMod doVerify doTrace = do
             Left err => failE err
             Right () => do
               let mod = MkUIRModule root allSums allFns
-              if not doVerify
-                then ok mod
-                else do
-                when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] verifying module")
-                case verifyAllFns doTrace stFin.fnGraphs mod of
-                  Left err => failE err
-                  Right () => ok mod
+              when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] verifying module")
+              case verifyAllFns doTrace stFin.fnGraphs mod of
+                Left err => failE err
+                Right () => ok mod

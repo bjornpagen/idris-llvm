@@ -26,14 +26,13 @@ record FnInlineInfo where
   isSingleUseSwitch : Bool
   isTinyLam1Rgn     : Bool
   isTinyDelay       : Bool
-  isConDispatch     : Bool
   hasMemoForce      : Bool
   hasExitVal        : Bool
   switchParamIdx    : Maybe Nat
 
 public export
 emptyInlineInfo : FnInlineInfo
-emptyInlineInfo = MkFnInlineInfo False False False False False False False False False False Nothing
+emptyInlineInfo = MkFnInlineInfo False False False False False False False False False Nothing
 
 uniqueParamAlwaysLiveAtExitST : STTable s UOpNode -> List RegionNode -> UOpId -> Nat -> ST s Bool
 uniqueParamAlwaysLiveAtExitST nm rgns pId pSumId = do
@@ -85,39 +84,6 @@ findSwitchParamST nm root (Just tn) =
                              _            => Nothing
                 Nothing => Nothing))
     _ => pure Nothing
-
-checkConDispatchST : STTable s UOpNode -> RegionId -> List RegionNode -> ST s Bool
-checkConDispatchST nm rootId rgns = do
-  okRef  <- newSTRef True
-  conRef <- newSTRef False
-  forEachST rgns (\rn => do
-    ok <- readSTRef okRef
-    whenST (ok && rn.rgnId /= rootId) (
-      ifST (not (null rn.params)) (writeSTRef okRef False) (do
-        mt <- lookupST nm rn.term
-        case mt of
-          Nothing => writeSTRef okRef False
-          Just tn =>
-            unlessST (tn.op == OpUnreachable || tn.op == OpCrash) (
-              case (tn.op, tn.src) of
-                (OpReturn, [retV]) => do
-                  mrv <- lookupST nm retV
-                  case mrv of
-                    Nothing => writeSTRef okRef False
-                    Just rv =>
-                      ifST (rv.home /= rn.rgnId || isNothing (matchConOrAtom rv))
-                        (writeSTRef okRef False)
-                        (do stOk <- allListST (\s =>
-                                      ifST (s == retV) (pure True)
-                                        (do mn <- lookupST nm s; pure (maybe False (\n => n.op == OpField || n.op == OpConst) mn))) rn.stmts
-                            srcOk <- allListST (\s => do
-                                       mn <- lookupST nm s
-                                       pure (maybe False (\n => n.home == rootId || n.home == rn.rgnId) mn)) rv.src
-                            ifST (stOk && srcOk) (writeSTRef conRef True) (writeSTRef okRef False))
-                _ => writeSTRef okRef False))))
-  ok <- readSTRef okRef
-  anyCon <- readSTRef conRef
-  pure (ok && anyCon)
 
 public export
 classifyFnST : FnGraph -> ST s FnInlineInfo
@@ -205,10 +171,8 @@ classifyFnST fg =
           singleUseSw = not hasSuBlock && not anyBlock && noNonRootPs && hasExit
                         && nRgns >= 2 && nRgns <= 16 && nNodes <= 80 && (leafOk || helper)
       swParamIdx <- findSwitchParamST nm root rt
-      conDisp    <- ifST (swParamIdx == Just 0 && not hasSuBlock && nRgns >= 2 && nRgns <= 32)
-                      (checkConDispatchST nm fg.root fg.regions) (pure False)
       pure (MkFnInlineInfo hasSuBlock leafTiny1 leafTinySw singleUse1 singleUseSw
-                           tinyLam1 tinyDel conDisp hasMF hasExit swParamIdx)
+                           tinyLam1 tinyDel hasMF hasExit swParamIdx)
 
 public export
 classifyFn : FnGraph -> FnInlineInfo

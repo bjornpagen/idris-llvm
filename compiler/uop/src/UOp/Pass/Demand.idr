@@ -1,0 +1,183 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+||| Whole-program observations shared by specialization and return routing.
+module UOp.Pass.Demand
+
+import Data.Bits
+import Data.List
+import Data.Maybe
+import Data.SortedMap as SM
+import Linear.ST
+import UOp.Arena
+import UOp.Contract
+import UOp.ExtSym
+import UOp.Op
+import UOp.Pass.DefuncGraph
+import UOp.Pass.InlineGraph
+import UOp.Types
+import UOp.Wire
+
+%hide Prelude.(>>)
+%default total
+
+-- Self tail edges preserve the boundary. A regular recursive call observes
+-- its own result, and a tail caller requires the original return convention.
+record Uses where
+  constructor Seen
+  outside : Nat
+  fixedAbi : Bool
+  observesReturn : Bool
+
+export
+data Demands = Observed UIRModule (SM.SortedMap String Uses)
+
+export
+demandProgram : Demands -> UIRModule
+demandProgram (Observed m _) = m
+
+export
+externalCalls : Demands -> String -> Nat
+externalCalls (Observed _ uses) name = maybe 0 (.outside) (SM.lookup name uses)
+
+export
+privateBoundary : Demands -> String -> Bool
+privateBoundary (Observed _ uses) name = not (maybe False (.fixedAbi) (SM.lookup name uses))
+
+export
+soleConsumer : Demands -> String -> Bool
+soleConsumer (Observed _ uses) name = case SM.lookup name uses of
+  Just (Seen 1 False False) => True
+  _ => False
+
+public export
+exposedRoot : String -> FnGraph -> Bool
+exposedRoot entry f = f.fnName == entry || f.fnName == "idris_main" || isLibraryRoot f.fnName ||
+                      any (\n => (n.flags .&. nfGpuKernelBit) /= 0) f.nodes
+
+-- Every decision uses names, never node ids that compaction could renumber.
+-- Recompute after topology changes. A retained interface can never become
+-- private merely because its last visible caller disappeared.
+export
+observeCalls : UIRModule -> Demands
+observeCalls m = Observed m (foldl visit SM.empty m.fns)
+  where
+    use : String -> Uses -> SM.SortedMap String Uses -> SM.SortedMap String Uses
+    use name a acc =
+      let b = fromMaybe (Seen 0 False False) (SM.lookup name acc)
+      in SM.insert name (Seen (a.outside + b.outside) (a.fixedAbi || b.fixedAbi)
+                         (a.observesReturn || b.observesReturn)) acc
+
+    recordUse : String -> SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses
+    recordUse owner acc n = case n.instr of
+      InstCall _ name => use name (if owner == name then Seen 0 False True else Seen 1 False False) acc
+      InstTailCall _ name => if owner == name then acc else use name (Seen 1 False True) acc
+      InstExtCall _ name => use name (Seen 0 True True) acc
+      _ => acc
+
+    visit : SM.SortedMap String Uses -> FnGraph -> SM.SortedMap String Uses
+    visit acc f = foldl (recordUse f.fnName)
+      (if exposedRoot m.entryName f then use f.fnName (Seen 0 True True) acc else acc) f.nodes
+
+-- A wrapper can disappear only when its entire use chain has a scalar
+-- representation. A single stored or externally visible occurrence rules it out.
+scalarWrapper : (Nat, List (List Ty)) -> Maybe (Nat, Ty)
+scalarWrapper (sid, [[t]]) = case t of
+  TBool    => Just (sid, t)
+  TChar    => Just (sid, t)
+  TInt _ _ => Just (sid, t)
+  TF64     => Just (sid, t)
+  _        => Nothing
+scalarWrapper _ = Nothing
+
+mutual
+  checkWrapperTyST : STTable s Ty -> Bool -> Ty -> ST s ()
+  checkWrapperTyST tbl direct (TSum sid) = unlessST direct (deleteST tbl sid)
+  checkWrapperTyST tbl _ (TProd ts) = excludeStoredST tbl ts
+  checkWrapperTyST tbl _ (TArray _ t) = checkWrapperTyST tbl False t
+  checkWrapperTyST tbl _ (TLArray _ t) = checkWrapperTyST tbl False t
+  checkWrapperTyST tbl _ (TIORef t) = checkWrapperTyST tbl False t
+  checkWrapperTyST tbl _ (TIOArray t) = checkWrapperTyST tbl False t
+  checkWrapperTyST tbl _ (TMemo t) = checkWrapperTyST tbl False t
+  checkWrapperTyST tbl _ (THolePtr t) = checkWrapperTyST tbl False t
+  checkWrapperTyST tbl _ (TVec _ t) = checkWrapperTyST tbl False t
+  checkWrapperTyST _ _ _ = pure ()
+
+  excludeStoredST : STTable s Ty -> List Ty -> ST s ()
+  excludeStoredST _ [] = pure ()
+  excludeStoredST tbl (t :: ts) = checkWrapperTyST tbl False t >> excludeStoredST tbl ts
+
+-- Calls transport a wrapper in either direction. Only construction and the
+-- matching projection introduce or inspect it. Other operations retain the box.
+checkWrapperUsesST : STTable s Ty -> Demands -> FnGraph -> ST s ()
+checkWrapperUsesST tbl demands fg = do
+  let internal = privateBoundary demands fg.fnName
+  checkWrapperTyST tbl internal fg.retTy
+  forEachST fg.params (\(t, m) => checkWrapperTyST tbl (internal && m == Owned) t)
+  nodes <- loadNodeTableST fg.nodes
+  forEachST fg.nodes (\nd => do
+    let (produces, consumes) = case (nd.flags, nd.instr, nd.src) of
+          (0, InstParam _ Owned, []) => (nd.home == fg.root, False)
+          (0, InstCall _ _, _)       => (True, True)
+          (0, InstTailCall _ _, _)   => (False, True)
+          (0, InstReturn, [_])       => (False, True)
+          (0, InstCon _ 0 0, [_])    => (True, False)
+          (0, InstField _ 0 0, [_])  => (False, True)
+          _                          => (False, False)
+    checkWrapperTyST tbl produces nd.ty
+    unlessST consumes (forEachST nd.src (\u => do
+      Just src <- lookupST nodes u | Nothing => pure ()
+      case src.ty of TSum sid => deleteST tbl sid; _ => pure ())))
+
+scalarTyST : STTable s Ty -> Ty -> ST s Ty
+scalarTyST tbl t@(TSum sid) = map (fromMaybe t) (lookupST tbl sid)
+scalarTyST _ t = pure t
+
+unboxFnST : STTable s Ty -> FnGraph -> ST s (Either String FnGraph)
+unboxFnST tbl fg = do
+  ret <- scalarTyST tbl fg.retTy
+  ps <- mapListST (\(t, m) => do t' <- scalarTyST tbl t; pure (t', m)) fg.params
+  let typed = withGraphSig ps ret fg
+  uses <- anyListST (\nd => case nd.ty of TSum sid => containsST tbl sid; _ => pure False) fg.nodes
+  ifST (not uses) (pure (Right typed)) (do
+    let cap = maxNodeCap fg.nodes
+    subst <- newSTTable cap
+    removed <- newSTBitSet cap
+    let alias : Nat -> UOpId -> UOpId -> ST s ()
+        alias sid u x = do
+          selected <- containsST tbl sid
+          whenST selected (insertST subst u x >> setBitST removed u)
+    forEachST fg.nodes (\nd => case (nd.instr, nd.src) of
+      (InstCon sid 0 0, [x])   => alias sid nd.nodeId x
+      (InstField sid 0 0, [x]) => alias sid nd.nodeId x
+      _ => pure ())
+    empty <- isEmptyST removed
+    nds <- mapListST (\nd => do
+      ty <- scalarTyST tbl nd.ty
+      ss <- ifST empty (pure nd.src) (mapListST (resolveSubstST cap subst) nd.src)
+      pure (withNodeTyAndSrc ty ss nd)) fg.nodes
+    let out = withGraphNodes nds typed
+    ifST empty (pure (Right out)) (do
+      keepRegions <- newSTBitSet (maxRgnCap fg.regions)
+      compactFnGraphCheckedST out removed keepRegions))
+
+||| Discover both use multiplicity and the required observations before
+||| stripping a box. Aliasing projections cannot add or remove call edges.
+export
+discoverDemands : UIRModule -> Either String Demands
+discoverDemands m =
+  let d = observeCalls m in
+  case mapMaybe scalarWrapper m.sums of
+    [] => Right d
+    candidates => runST (\s => do
+      tbl <- newSTTable {s} (length candidates)
+      forEachST candidates (\(sid, t) => insertST tbl sid t)
+      forEachST m.sums (\(_, cs) => forEachST cs (excludeStoredST tbl))
+      forEachST m.fns (checkWrapperUsesST tbl d)
+      active <- anyListST (\(sid, _) => containsST tbl sid) candidates
+      ifST active (go tbl d [] m.fns) (pure (Right d)))
+  where
+    go : STTable s Ty -> Demands -> List FnGraph -> List FnGraph -> ST s (Either String Demands)
+    go _ (Observed mod uses) acc [] = pure (Right (Observed ({ fns := reverse acc } mod) uses))
+    go tbl d acc (fg :: rest) = do
+      Right fg' <- unboxFnST tbl fg | Left err => pure (Left err)
+      go tbl d (fg' :: acc) rest

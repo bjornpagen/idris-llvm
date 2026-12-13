@@ -131,10 +131,10 @@ conversions vc = do
 ||| The verified graph already determines its operation and static spans.
 ||| CPU planning checks buffer ownership and exclusive row partitions.
 public export
-planCpuKernel : (hw : HwProfile) -> VerifiedKernel -> Either String (CpuKernel hw)
-planCpuKernel hw kernel = do
+planCpuKernel : (kernel : VerifiedKernel) -> Either String (CpuKernel (hwProfileForTarget (kernelTarget kernel)))
+planCpuKernel kernel = do
   let fg = kernel.graph
-  if hw.target.backend /= BackendLLVM
+  if (kernelTarget kernel).backend /= BackendLLVM || isTpuKernel kernel
     then Left "CPU kernel generation requires an LLVM CPU profile"
     else Right ()
   slots <- bindings 0 fg.params
@@ -147,7 +147,7 @@ planCpuKernel hw kernel = do
       (src, dst) <- conversions vc
       checkViews slots d
       part <- rowPartition shape.rows shape.cols shape.outPitch
-      let Right win = selectVerifiedContractionSchedule hw d
+      let Right win = selectVerifiedContractionSchedule (hwProfileForTarget (kernelTarget kernel)) d
             | Left err => Left (show err)
       let op = MkCpuDot d win src dst seed shape.inner shape.lhsPitch shape.rhsPitch
       Right (ScopedRows slots part (OrderedDot op))

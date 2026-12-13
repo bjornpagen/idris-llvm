@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Drop-in pure-Idris CLI driver for the LLVM 24 codegen backend (`idris-llvm`).
-||| Decodes canonical `UIRM\x01` / `UIR\x01` binary modules, runs proof-carrying
+||| Plans the source graph in a target-bound request, runs proof-carrying
 ||| target-aware ADT layout analysis, partitions functions into deterministic
 ||| size-balanced CGUs via `UOp.Emit.LLVM.Shard`, emits LLVM 24 IR via
 ||| `UOp.Emit.LLVM.Module`, and drives parallel ThinLTO + stack-size verification
@@ -28,6 +28,8 @@ import UOp.Emit.Wasm
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Layout
+import UOp.Pass.Pipeline
+import UOp.Request
 import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
@@ -54,13 +56,16 @@ readBinaryFile path = do
   bs <- readBufBytes buf (sz - 1) []
   pure (Right bs)
 
--- A single graph may refer to callees outside its input. A module is closed.
-data Input = Single FnGraph | Whole UIRModule | Library (List Bits8) UIRModule
+data Product = Program | Library (List Bits8)
 
-decodeAnyUIR : List Bits8 -> Either String Input
-decodeAnyUIR bs@(0x55 :: 0x49 :: 0x52 :: 0x4D :: 0x01 :: _) = Whole <$> decodeModule bs
-decodeAnyUIR bs@(0x55 :: 0x49 :: 0x52 :: 0x01 :: _) = Single <$> decodeFn bs
-decodeAnyUIR _ = Left "bad UIR/UIRM magic header (expected binary UIRM\\x01 or UIR\\x01)"
+request : TargetProfile -> List Bits8 -> Either String (Product, String, UIRModule)
+request tp bytes = case tp.arch of
+  ArchWasm64 => do
+    (api, source, m) <- decodeLibrary tp.hw bytes
+    Right (Library api, source, m)
+  _ => do
+    (source, m) <- decodeRequest tp.hw bytes
+    Right (Program, source, m)
 
 printModuleAscii : UIRModule -> String
 printModuleAscii m =
@@ -185,11 +190,6 @@ runQuery QueryLinkFlags tid = do
       gmpSuf = if tp.arch == ArchWasm64 then "" else maybe "" (\g => " " ++ g) tc.gmpArchive
   putStrLn (linkFlagsForTarget tp ++ gmpSuf)
 
-verifyInputMod : Phase -> Input -> Either VerifyError ()
-verifyInputMod ph (Single fg) = ignore $ verifyFn ph emptyTypeEnv [graphSignature fg] fg
-verifyInputMod ph (Whole m) = ignore (checkLinked ph m.sums m.fns)
-verifyInputMod ph (Library _ m) = ignore (checkLinked ph m.sums m.fns)
-
 trimTrailingSlashes : String -> String
 trimTrailingSlashes s =
   let cs = reverse (dropWhile (== '/') (reverse (unpack s)))
@@ -225,26 +225,27 @@ attachShardFns _ ((sid, ir) :: irs) =
   MkEmittedShard sid [] ir :: attachShardFns [] irs
 attachShardFns _ [] = []
 
+emitProgram : CompileCli -> TargetProfile -> Product -> PipelineResult -> IO ()
+
 runCompile : CompileCli -> IO ()
 runCompile cli = do
   let tp = resolveTargetProfile cli.targetId
   Right rawBytes <- readBinaryFile cli.inputPath
     | Left err => failExit err
-  let decoded = case tp.arch of
-                  ArchWasm64 => uncurry Library <$> decodeLibrary rawBytes
-                  _ => decodeAnyUIR rawBytes
-  Right input <- pure decoded
+  Right (product, source, raw) <- pure (request tp rawBytes)
     | Left err => failExit ("decode failed: " ++ err)
-  when (cli.verifyInput || tp.arch == ArchWasm64) $ do
-    let ph = if cli.emit == EmitMetal || cli.emit == EmitPtx then PhPreDefunc else PhPostFrames
-    case verifyInputMod ph input of
-      Left verr => failExit ("verify failed: " ++ show verr)
-      Right _   => pure ()
-  let mod = case input of
-              Single fg => MkUIRModule fg.fnName [] [fg]
-              Whole m => m
-              Library _ m => m
-      layouts = UOp.Emit.Analysis.computeLayouts mod tp.hw
+  Right planned <- pure (runMiddleEnd tp.hw raw)
+    | Left (ErrRefusal r) => do
+        ignore (fPutStrLn stderr (uniquenessDiagnostic source r))
+        exitWith (ExitFailure 3)
+    | Left err => failExit ("middle-end failed: " ++ show err)
+  emitProgram cli tp product planned
+
+emitProgram cli tp product planned = do
+  let mod = emissionModule planned
+      layouts = emissionLayouts planned
+  when cli.showStats $
+    ignore (fPutStrLn stderr (show (pipelineStats planned)))
   when cli.dumpLayout $
     ignore (fPutStr stderr (dumpLayoutTable layouts))
   case cli.emit of
@@ -259,13 +260,13 @@ runCompile cli = do
                           (tp.hw.backend == BackendPTX) progName
           forceSingle = cli.emit /= EmitExe || tp.hw.backend == BackendPTX || tp.arch == ArchWasm64
           plan        = partitionModule mod (releaseGroups layouts emitOpts) cli.cguPolicy forceSingle
-      shards <- case input of
-        Library contract _ => do
+      shards <- case product of
+        Library contract => do
           when cli.checkedRuntime $ failExit "the native checked runtime cannot be linked into wasm64"
           Right ir <- pure (emitWasm mod layouts emitOpts contract)
             | Left err => failExit err
           pure [(the Nat 0, ir)]
-        _ => either failExit pure (emitLlvmShards mod layouts emitOpts plan)
+        Program => either failExit pure (emitLlvmShards mod layouts emitOpts plan)
       case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of
         (True, (_, ir0) :: _) => putStr ir0
         _ => do
