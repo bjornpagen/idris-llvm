@@ -148,23 +148,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
         whenST (tag > prev) $ do
           whenST (prev == 0) (do _ <- pushSTVec lnDirty u; pure ())
           writeSTArrayNat lastNeed u tag
-  let markLastNeed : Nat -> UOpId -> ST s ()
-      markLastNeed tag rootVal = do
-        clearSTVec markStk; _ <- pushSTVec markStk rootVal
-        whileFuelST (S idx.nodeCount) $ do
-          mCur <- popSTVec markStk
-          case mCur of
-            Nothing => pure False
-            Just cur => do
-              prev <- map (fromMaybe 0) (readSTArrayNat lastNeed cur)
-              unlessST (prev >= tag) $ do
-                k <- scopeOwnKindST idx sc cur
-                unlessST (k == VOUnmanaged) $ do
-                  whenST (prev == 0) (do _ <- pushSTVec lnDirty cur; pure ())
-                  writeSTArrayNat lastNeed cur tag
-                  vcs <- scopeViewContainersST idx sc cur
-                  forEachST vcs (\vc => do _ <- pushSTVec markStk vc; pure ())
-              pure True
+  let markLastNeed = markLastNeedST idx sc markStk lastNeed lnDirty
   let dropDeadKeepMask : RegionId -> STBitSet s -> Maybe (STBitSet s) -> ST s ()
       dropDeadKeepMask r owned mKeep =
         forEachBitST owned (\v => do
@@ -185,22 +169,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
             VOBorrowed     => forRangeST 0 cnt (\_ => emitDupST env r u outStmts)
             VOBorrowedView => forRangeST 0 cnt (\_ => emitDupST env r u outStmts)
             VOUnmanaged    => pure ())
-  let markNeedDirty : UOpId -> ST s ()
-      markNeedDirty rootVal = do
-        clearSTVec markStk; _ <- pushSTVec markStk rootVal
-        whileFuelST (S idx.nodeCount) $ do
-          mCur <- popSTVec markStk
-          case mCur of
-            Nothing => pure False
-            Just cur => do
-              seen <- testBitST stmtNeed cur
-              unlessST seen $ do
-                k <- scopeOwnKindST idx sc cur
-                unlessST (k == VOUnmanaged) $ do
-                  setBitST stmtNeed cur; _ <- pushSTVec needDirty cur
-                  vcs <- scopeViewContainersST idx sc cur
-                  forEachST vcs (\vc => do _ <- pushSTVec markStk vc; pure ())
-              pure True
+  let markNeedDirty = markStmtNeedST idx sc markStk stmtNeed needDirty
   let emitBranchTerm : RegionId -> RegionNode -> STBitSet s -> List RegionId -> ST s ()
       emitBranchTerm r rn owned children = do
         clearAllST liveAny

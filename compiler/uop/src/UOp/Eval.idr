@@ -1038,18 +1038,6 @@ mutual
           OpJoin => evalStmts fuel prog fg rest env h
           OpLoop => evalStmts fuel prog fg rest env h
           OpBarrier => evalStmts fuel prog fg rest env h
-          OpField =>
-            case demandVal nodeBound fg uid env h of
-              Left f => Left (OutFault f h)
-              Right (_, env1) => evalStmts fuel prog fg rest env1 h
-          OpTag =>
-            case demandVal nodeBound fg uid env h of
-              Left f => Left (OutFault f h)
-              Right (_, env1) => evalStmts fuel prog fg rest env1 h
-          OpArrayIndex =>
-            case demandVal nodeBound fg uid env h of
-              Left f => Left (OutFault f h)
-              Right (_, env1) => evalStmts fuel prog fg rest env1 h
           OpGuard =>
             case nd.arg of
               ArgGuard gk cause loc =>
@@ -1389,7 +1377,11 @@ mutual
                       OutReturned v h1 => evalStmts fuel prog fg rest (setVal uid v env1) h1
                       other => Left other
               _ => Left (OutFault (FaultTypeError "call missing arg") h)
-          _ => Left (OutFault (FaultTypeError ("unhandled stmt op: " ++ show nd.op)) h)
+          op => case opRole op of
+            RolePure => case demandVal nodeBound fg uid env h of
+              Left f => Left (OutFault f h)
+              Right (_, env1) => evalStmts fuel prog fg rest env1 h
+            _ => Left (OutFault (FaultTypeError ("unhandled stmt op: " ++ show nd.op)) h)
 
   pruneEnvForRegion : FnGraph -> RegionId -> ValEnv -> ValEnv
   pruneEnvForRegion fg rid env =

@@ -365,6 +365,74 @@ mkCrossRegionReuseMod =
         , MkRegionNode 2 (Just 0) RgnSwitchArm []     []     10 ]
   in MkUIRModule "maybe_inc" listSums [fg]
 
+-- All the nested views share the same right input. A node budget
+-- is sound only when repeated edges cannot crowd out the fresh call.
+data ViewUse = ReturnView | PackViews | TailView
+
+sharedViews : Nat -> ViewUse -> UIRModule
+sharedViews n use =
+  let out = n + 5
+      (ret, finish, last) = case use of
+        ReturnView => (listTy, [nd (S out) TUnit [out] InstReturn], out)
+        PackViews => (TSum 3, [nd (S out) (TSum 3) [out,out,out] (InstCon 3 0 0),
+                               nd (S (S out)) TUnit [S out] InstReturn], S out)
+        TailView => (i64Ty, [nd (S out) TUnit [out] (InstTailCall 2 "read")], out)
+      choose = MkFnGraph "choose" [(TBool,Owned),(TBool,Owned),(listTy,Borrow),(listTy,Borrow)] ret 0
+        ([nd 0 TBool [] (InstParam 0 Owned), nd 1 TBool [] (InstParam 1 Owned),
+          nd 2 listTy [] (InstParam 2 Borrow), nd 3 listTy [] (InstParam 3 Borrow),
+          nd 4 listTy [] (InstCall 1 "fresh")] ++ map branch [1..n] ++
+         [nd out listTy [1,4,n+4] InstWhere] ++ finish)
+        [mkRootRegion 0 [0,1,2,3] (if last == out then [4] else [4,last]) (S last)]
+      fresh = MkFnGraph "fresh" [] listTy 0
+        [nd 0 i64Ty [] (InstConst (CBits W64 Signed 41)), nd 1 listTy [] (InstConst (CAtom 1 0)),
+         nd 2 listTy [0,1] (InstCon 1 1 0), nd 3 TUnit [2] InstReturn] [mkRootRegion 0 [] [2] 3]
+      read = MkFnGraph "read" [(listTy,Owned)] i64Ty 0
+        [nd 0 listTy [] (InstParam 0 Owned), nd 1 i64Ty [0] (InstField 1 1 0),
+         nd 2 TUnit [1] InstReturn] [mkRootRegion 0 [0] [1] 2]
+  in MkUIRModule "choose" ((3,[[listTy,listTy,listTy]]) :: listSums) [choose,fresh,read]
+  where
+    nd : Nat -> Ty -> List Nat -> Instruction -> UOpNode
+    nd u t = MkUOpNode u 0 t 0
+
+    branch : Nat -> UOpNode
+    branch i = nd (i+4) listTy [0,if i == 1 then 2 else i+3,3] InstWhere
+
+checkViews : Nat -> ViewUse -> Either String ()
+checkViews n use = do
+  let m = sharedViews n use
+      layouts = computeLayouts m targetAppleM6
+  _ <- assertOk "verify shared views" (Pipe.verifyModule PhPostArrays m)
+  let out = runMemoryPass m layouts
+  _ <- assertOk "verify lowered shared views" (Pipe.verifyModule PhPostMemory out)
+  _ <- assertOk "verify shared ownership" (Pipe.verifyModulePerceus PhPostMemory layouts out)
+  case use of
+    TailView => do
+      target <- findFn "read" out
+      _ <- assertEq "tail path includes an owned value" [(listTy,Owned)] target.params
+      Right ()
+    _ => Right ()
+  traverse_ (observe out) [(True,True,41),(True,False,11),(False,False,22)]
+  where
+    observe : UIRModule -> (Bool,Bool,Integer) -> Either String ()
+    observe m (c,d,expected) = do
+      let (x,h) = allocCell 1 1 [VBits W64 Signed 11,VAtom 1 0] emptyHeap
+          (y,h0) = allocCell 1 1 [VBits W64 Signed 22,VAtom 1 0] h
+      (v,h1) <- evalVal m "choose" [VBool c,VBool d,VCell x,VCell y] h0
+      values <- case (use,v) of
+        (ReturnView,_) => readListVal 2 h1 v
+        (PackViews,VCell a) => do
+          Just (CellLive _ 3 0 vs) <- pure (lookup a h1.cells) | _ => Left "missing shared results"
+          concat <$> traverse (readListVal 2 h1) vs
+        (TailView,VBits W64 Signed i) => Right [i]
+        _ => Left "wrong shared result type"
+      h2 <- assertOk "release result" (dropVal DropFull v h1)
+      h3 <- assertOk "release left" (dropVal DropFull (VCell x) h2)
+      h4 <- assertOk "release right" (dropVal DropFull (VCell y) h3)
+      let copies : Nat = case use of PackViews => 3; _ => 1
+      _ <- assertEq "view contents and balanced references" (replicate copies expected, 0)
+             (values,h4.liveAllocCount)
+      Right ()
+
 public export
 runOptAndMemorySuite : Either String (List String)
 runOptAndMemorySuite = do
@@ -536,4 +604,6 @@ runOptAndMemorySuite = do
            (VAtom 1 0, VAtom 1 0, 0)
            (crFalsePre, crFalsePost, hCrFPost.liveAllocCount)
 
-  Right [o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18]
+  traverse_ (\n => traverse_ (checkViews n) [ReturnView,PackViews,TailView]) ([1..16] ++ [32])
+  let views = "PASS: shared views preserve every owner and repeated transfer"
+  Right [o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18, views]

@@ -169,22 +169,18 @@ anchorFloatingHeapReadsST sumTbl fg =
               mFnd <- lookupST nodeTbl fid
               whenJustST mFnd (\fnd => do
                 writeSTRef posRef 0; clearSTVec stk
-                forEachST fnd.src (\s => do _ <- pushSTVec stk s; pure ())
-                whileFuelST (S nCnt) $ do
-                  mS <- popSTVec stk
-                  case mS of
-                    Nothing => pure False
-                    Just s => do
-                      seen <- testBitST vis s
-                      unlessST seen $ do
-                        setBitST vis s; _ <- pushSTVec dirty s
-                        inR <- testBitST inRgn s
-                        ifST inR
-                          (do mIdx <- lookupST posTbl s; whenJustST mIdx (\i => modifySTRef posRef (\p => max p (S i))))
-                          (do mSn <- lookupST nodeTbl s
-                              whenJustST mSn (\sn => whenST (opRole sn.op == RolePure) $
-                                forEachST sn.src (\u => do _ <- pushSTVec stk u; pure ())))
-                      pure True
+                let add = discoverST vis dirty stk
+                forEachST fnd.src add
+                whileFuelST nCnt $ do
+                  Just u <- popSTVec stk | Nothing => pure False
+                  inR <- testBitST inRgn u
+                  ifST inR
+                    (do mIdx <- lookupST posTbl u
+                        whenJustST mIdx (\i => modifySTRef posRef (\p => max p (S i))))
+                    (do mSn <- lookupST nodeTbl u
+                        whenJustST mSn (\sn => whenST (opRole sn.op == RolePure) $
+                          forEachST sn.src add))
+                  pure True
                 clearDirtyBitsST vis dirty
                 pos <- readSTRef posRef; len <- lenSTVec stmtsVec
                 -- Carry the displaced statement forward and append only
@@ -216,24 +212,19 @@ record OperandRoles where
 collectFloatingPureDepsST : FnIndexST s -> STBitSet s -> STBitSet s -> STVec s UOpId ->
                             STVec s UOpId -> UOpId -> STVec s UOpId -> ST s ()
 collectFloatingPureDepsST idx scheduled vis dirty stk rootVal borVec = do
-  clearSTVec stk; _ <- pushSTVec stk rootVal
-  whileFuelST (S idx.nodeCount) $ do
-    mCur <- popSTVec stk
-    case mCur of
-      Nothing => pure False
-      Just cur => do
-        seen <- testBitST vis cur
-        unlessST seen $ do
-          setBitST vis cur; _ <- pushSTVec dirty cur
-          mNd <- lookupST idx.nodeTbl cur
-          whenJustST mNd (\nd => do
-            isSch <- testBitST scheduled cur
-            unlessST (nd.op == OpParam || isSch || opRole nd.op /= RolePure) $
-              forEachST nd.src (\s => do
-                isT <- testBitST idx.trackedNonIm s
-                whenST isT (do _ <- pushSTVec borVec s; pure ())
-                _ <- pushSTVec stk s; pure ()))
-        pure True
+  let add = discoverST vis dirty stk
+  clearSTVec stk
+  add rootVal
+  whileFuelST idx.nodeCount $ do
+    Just cur <- popSTVec stk | Nothing => pure False
+    Just nd <- lookupST idx.nodeTbl cur | Nothing => pure True
+    isSch <- testBitST scheduled cur
+    unlessST (nd.op == OpParam || isSch || opRole nd.op /= RolePure) $
+      forEachST nd.src (\u => do
+        isT <- testBitST idx.trackedNonIm u
+        whenST isT (do _ <- pushSTVec borVec u; pure ())
+        add u)
+    pure True
   clearDirtyBitsST vis dirty
 
 classifyNodeOperandsST : StrMap (List (Ty, OwnershipMode)) -> FnIndexST s -> STBitSet s ->
@@ -361,23 +352,55 @@ public export
 scopeLiveInST : PerceusScopeST s -> RegionId -> ST s (Maybe (STBitSet s))
 scopeLiveInST sc r = lookupST sc.liveInTbl r
 
+-- The mark is itself the discovery set. A live bit stays set and a
+-- last-use tag can only increase during one traversal. Every push thus
+-- consumes a distinct tracked node, including through shared views.
+data Marks : Type -> Type where
+  Live : STBitSet s -> Marks s
+  Needed : STBitSet s -> STVec s Nat -> Marks s
+  Last : STArray s n Nat -> STVec s Nat -> Nat -> Marks s
+
+markContainersST : FnIndexST s -> PerceusScopeST s -> STVec s Nat -> Marks s -> Nat -> ST s ()
+markContainersST idx sc pending marks u = do
+  clearSTVec pending
+  enqueue marks u
+  whileFuelST idx.nodeCount $ do
+    Just cur <- popSTVec pending | Nothing => pure False
+    vcs <- scopeViewContainersST idx sc cur
+    forEachST vcs (enqueue marks)
+    pure True
+  where
+    enqueue : Marks s -> Nat -> ST s ()
+    enqueue dest v = do
+      k <- scopeOwnKindST idx sc v
+      unlessST (k == VOUnmanaged) $ case dest of
+        Live seen => do
+          False <- testBitST seen v | True => pure ()
+          setBitST seen v
+          _ <- pushSTVec pending v
+          pure ()
+        Needed seen dirty => discoverST seen dirty pending v
+        Last tags dirty tag => do
+          prev <- fromMaybe 0 <$> readSTArrayNat tags v
+          whenST (prev < tag) $ do
+            whenST (prev == 0) (do _ <- pushSTVec dirty v; pure ())
+            writeSTArrayNat tags v tag
+            _ <- pushSTVec pending v
+            pure ()
+
 public export
 markLiveIntoST : FnIndexST s -> PerceusScopeST s -> STBitSet s -> STVec s UOpId -> UOpId -> ST s ()
-markLiveIntoST idx sc live stk rootVal = do
-  clearSTVec stk; _ <- pushSTVec stk rootVal
-  whileFuelST (S idx.nodeCount) $ do
-    mCur <- popSTVec stk
-    case mCur of
-      Nothing => pure False
-      Just cur => do
-        already <- testBitST live cur
-        unlessST already $ do
-          k <- scopeOwnKindST idx sc cur
-          unlessST (k == VOUnmanaged) $ do
-            setBitST live cur
-            vcs <- scopeViewContainersST idx sc cur
-            forEachST vcs (\vc => do _ <- pushSTVec stk vc; pure ())
-        pure True
+markLiveIntoST idx sc live stk = markContainersST idx sc stk (Live live)
+
+export
+markLastNeedST : FnIndexST s -> PerceusScopeST s -> STVec s Nat ->
+                 STArray s n Nat -> STVec s Nat -> Nat -> Nat -> ST s ()
+markLastNeedST idx sc stk tags dirty tag = markContainersST idx sc stk (Last tags dirty tag)
+
+export
+markStmtNeedST : FnIndexST s -> PerceusScopeST s -> STVec s Nat ->
+                 STBitSet s -> STVec s Nat -> Nat -> ST s ()
+markStmtNeedST idx sc stk seen dirty = markContainersST idx sc stk (Needed seen dirty)
 
 public export
 markRolesIntoST : FnIndexST s -> PerceusScopeST s -> STBitSet s -> STVec s UOpId -> OperandRoles -> ST s ()

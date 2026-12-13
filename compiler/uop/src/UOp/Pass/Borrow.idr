@@ -174,6 +174,17 @@ clearDirtyBitsST bs dirty = do
   forRangeST 0 n (\i => do mu <- readSTVec dirty i; whenJustST mu (clearBitST bs))
   clearSTVec dirty
 
+-- Claim the node before pushing. A shared operand may occur arbitrarily
+-- often but a closure now contains at most one work item per node.
+export
+discoverST : STBitSet s -> STVec s Nat -> STVec s Nat -> Nat -> ST s ()
+discoverST seen dirty pending u = do
+  False <- testBitST seen u | True => pure ()
+  setBitST seen u
+  _ <- pushSTVec dirty u
+  _ <- pushSTVec pending u
+  pure ()
+
 -- Flat O(1) Linear.ST interprocedural borrow inference
 
 record FnBorrowMeta (0 s : Type) where
@@ -220,31 +231,21 @@ linkTailArg : BorrowEnv s -> FnBorrowMeta s -> Nat -> UOpId ->
 linkTailArg env caller calleeGs startId vis dirty stk reached = do
   clearSTVec stk; clearSTVec reached
   badRef <- newSTRef False
-  _ <- pushSTVec stk startId
-  whileFuelST (S caller.nodeCap) $ do
-    mCur <- popSTVec stk
-    case mCur of
-      Nothing => pure False
-      Just cur => do
-        bad <- readSTRef badRef
-        ifST bad (pure False) $ do
-          seen <- testBitST vis cur
-          ifST seen (pure True) $ do
-            setBitST vis cur; _ <- pushSTVec dirty cur
-            mNd <- lookupST caller.nodeTbl cur
-            case mNd of
-              Nothing => pure True
-              Just nd => do
-                trk <- isTrackedTyST env.sumTbl nd.ty
-                ifST (not trk || isImmortalVal nd) (pure True) $ case (nd.op, nd.arg, nd.src) of
-                  (OpParam, ArgParamSlot slot _, _) =>
-                    ifST (nd.home == caller.fg.root && slot < caller.pLen)
-                      (do _ <- pushSTVec reached (caller.pOff + slot); pure True)
-                      (writeSTRef badRef True >> pure False)
-                  (OpField, _, s :: _)    => do _ <- pushSTVec stk s; pure True
-                  (OpGuard, _, s :: _)    => do _ <- pushSTVec stk s; pure True
-                  (OpWhere, _, [_, t, f]) => do _ <- pushSTVec stk t; _ <- pushSTVec stk f; pure True
-                  _ => writeSTRef badRef True >> pure False
+  let add = discoverST vis dirty stk
+  add startId
+  whileFuelST caller.nodeCap $ do
+    Just cur <- popSTVec stk | Nothing => pure False
+    Just nd <- lookupST caller.nodeTbl cur | Nothing => pure True
+    trk <- isTrackedTyST env.sumTbl nd.ty
+    ifST (not trk || isImmortalVal nd) (pure True) $ case (nd.op, nd.arg, nd.src) of
+      (OpParam, ArgParamSlot slot _, _) =>
+        ifST (nd.home == caller.fg.root && slot < caller.pLen)
+          (do _ <- pushSTVec reached (caller.pOff + slot); pure True)
+          (writeSTRef badRef True >> pure False)
+      (OpField, _, s :: _)    => add s >> pure True
+      (OpGuard, _, s :: _)    => add s >> pure True
+      (OpWhere, _, [_, t, f]) => add t >> add f >> pure True
+      _ => writeSTRef badRef True >> pure False
   clearDirtyBitsST vis dirty
   bad <- readSTRef badRef
   ifST bad (enqueueClear env calleeGs) $ do
