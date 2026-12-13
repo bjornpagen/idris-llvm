@@ -179,12 +179,13 @@ ensureSnocValFn loc sid = ensureSynthFn ("__idr_Array_snoc_val[" ++ show sid ++ 
     (badA, b3) <- switchArm b2 (\bb => Right (InstCrash CrashPremiseFalse loc, [], bb))
     finishRootE (InstSwitch [(1, okA)] badA, [tg], b3)
 
-ensureTab1DFn : Nat -> Nat -> Nat -> ClosHandle -> LowerM FnInfo
-ensureTab1DFn arrSid extSid idxSid closH =
-  let elTy = closH.retTy in
+ensureTab1DFn : Nat -> Nat -> Nat -> ClosHandle -> CallbackArg -> LowerM FnInfo
+ensureTab1DFn arrSid extSid idxSid closH callback =
+  let elTy = closH.retTy
+      mode = callbackMode callback in
   ensureSynthFn
-    ("__idr_Array_tab1d[" ++ show arrSid ++ "," ++ show extSid ++ "," ++ show idxSid ++ "," ++ show closH.closId ++ "," ++ show elTy ++ "]")
-    "Array_tab1d" [(TSum extSid, Owned), (TIOArray elTy, Owned), (TClosure closH.closId, Borrow), (ti64, Owned), (ti64, Owned)] (TSum arrSid) $
+    ("__idr_Array_tab1d[" ++ show arrSid ++ "," ++ show extSid ++ "," ++ show idxSid ++ "," ++ show closH.closId ++ "," ++ show elTy ++ "," ++ show (ownershipCode mode) ++ "]")
+    "Array_tab1d" [(TSum extSid, Owned), (TIOArray elTy, Owned), (TClosure closH.closId, mode), (ti64, Owned), (ti64, Owned)] (TSum arrSid) $
     \fnIdx, mangled, [eP, arrP, fP, iP, nP], b0 => do
       let (cond, b1) = emitAluBin AluSLt TBool iP nP b0
       (stepA, b2) <- switchArm b1 (\ba => do
@@ -262,8 +263,7 @@ tryLowerNatDecEq cb fc FastArrTab1D _ [aTm, sTm, eTm, fTm] lenv (TSum arrSid) b0
            bindL (isSnocBigSum extSid) $ \extOk => if not extOk then ok Nothing
              else bindL (ensureNamedSum fc ["Array", "Core", "Index"] "Index" [sCl]) $ \idxSid =>
                   bindL (isSnocBigSum idxSid) $ \idxOk => if not idxOk then ok Nothing
-                    else bindL (ensureClosHandle [(TSum idxSid, Owned)] elTy) $ \closH =>
-                         bindL (ensureTab1DFn arrSid extSid idxSid closH) $ \tabFn => do
+                    else bindL (ensureClosHandle [(TSum idxSid, Owned)] elTy) $ \closH => do
                            st <- get LSt; mSynN <- extractArrSnoc1 False "Extents" eTm
                            bindL (case mSynN of
                                     Just nTm => bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(nB, b1) =>
@@ -272,9 +272,11 @@ tryLowerNatDecEq cb fc FastArrTab1D _ [aTm, sTm, eTm, fTm] lenv (TSum arrSid) b0
                                       bindL (cb.cbLowerExpr fc lenv eTm (TSum extSid) b0) $ \(eU, b1) =>
                                         let (nB, b2) = emitCall sFn.fnIdx sFn.mangledName TBig [eU] b1 in ok (eU, nB, b2)) $ \(eU, nBig, b1) =>
                              bindL (cb.cbLowerExpr fc lenv fTm (TClosure closH.closId) b1) $ \(fU, b2) =>
+                             let callback = callbackArg b1 fU b2 in
+                             bindL (ensureTab1DFn arrSid extSid idxSid closH callback) $ \tabFn =>
                                let (n64, b3) = emitCast CastNumNarrow ti64 nBig b2; (arrU, b4) = emitAllocStmt AllocIOArray n64 (TIOArray elTy) b3
                                    (z64, b5) = emitConst (CBits W64 Signed 0) b4
-                               in ok (Just (emitCall tabFn.fnIdx tabFn.mangledName (TSum arrSid) [eU, arrU, fU, z64, n64] b5))
+                               in ok (Just (emitCall tabFn.fnIdx tabFn.mangledName (TSum arrSid) [eU, arrU, callbackId callback, z64, n64] b5))
 tryLowerNatDecEq cb fc dk fullN args lenv (TSum decSid) b0 = case (dk, args) of
   (DecEqFin, [_, aTm, bTm]) => emitNatDecEq cb fc decSid aTm bTm lenv b0
   (DecEqFin, [aTm, bTm])    => emitNatDecEq cb fc decSid aTm bTm lenv b0

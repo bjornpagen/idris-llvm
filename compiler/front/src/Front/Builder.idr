@@ -493,6 +493,31 @@ emitLambdaHandle : ClosHandle -> RegionId -> List UOpId -> FnBuilder -> (UOpId, 
 emitLambdaHandle h lamR caps = emitStmt (InstLambda h.closId lamR) (TClosure h.closId) caps
 
 export
+data CallbackArg = ExistingClosure UOpId | FreshClosure UOpId
+
+||| Capture the argument and its calling convention together. For an
+||| immediate call, the newest lambda allocated while lowering this
+||| argument has no previous use and cannot be named by the outer scope.
+||| Only its reference transfers. The captured values can still be shared.
+export
+callbackArg : FnBuilder -> UOpId -> FnBuilder -> CallbackArg
+callbackArg before u after = case after.nodesRev of
+  MkUOpNode v 0 _ home _ (InstLambda _ _) :: _ =>
+    if v == u && u >= before.nextNode && home == curRgnId after.rgnStack
+       then FreshClosure u else ExistingClosure u
+  _ => ExistingClosure u
+
+export
+callbackId : CallbackArg -> UOpId
+callbackId (ExistingClosure u) = u
+callbackId (FreshClosure u)    = u
+
+export
+callbackMode : CallbackArg -> OwnershipMode
+callbackMode (ExistingClosure _) = Borrow
+callbackMode (FreshClosure _)    = Owned
+
+export
 emitApplyHandle : ClosHandle -> UOpId -> List UOpId -> FnBuilder -> Either RegionError (UOpId, FnBuilder)
 emitApplyHandle h clos args b =
   let expN = length h.argParams
