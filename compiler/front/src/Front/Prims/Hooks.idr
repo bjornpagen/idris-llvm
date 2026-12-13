@@ -154,6 +154,7 @@ classifySysFile "Meta"        s = case s of
 classifySysFile _ _ = Nothing
 
 classifyExact : List Ident -> Ident -> Maybe KnownFn
+classifyExact [] leaf = if leaf.text == "prim__believe_me" then hk HookRefuseEscape else Nothing
 classifyExact [a] leaf =
   if a == known KBuiltin then case leaf.text of
     "assert_total" => hk (HookAssert "Builtin.assert_total"); "assert_smaller" => hk (HookAssert "Builtin.assert_smaller")
@@ -175,7 +176,8 @@ classifyExact [a] leaf =
     "prim__sleep"         => rt SymIoSleep;    "prim__usleep"        => rt SymIoUsleep
     "prim__time"          => rt SymIoTime;     "prim__getPID"        => rt SymIoPid
     "prim__enableRawMode" => rt SymIoTermRaw;  "prim__resetRawMode"  => rt SymIoTermReset
-    "exitWith" => hk HookExitWith; "prim__system" => hk refuseProc; "system" => hk refuseProc; _ => Nothing
+    "prim__exit" => hk HookExit; "exitWith" => hk HookExitWith
+    "prim__system" => hk refuseProc; "system" => hk refuseProc; _ => Nothing
   else Nothing
 classifyExact [b, a] leaf = case a.text of
   "Prelude" => case b.text of
@@ -184,6 +186,10 @@ classifyExact [b, a] leaf = case a.text of
     "IO" => case leaf.text of
       "liftIO" => ctrl CtrlIOLift; "liftIO1" => ctrl CtrlIOLift; "primIO" => ctrl CtrlIOLift; "primIO1" => ctrl CtrlIOLift
       "pure" => ctrl CtrlIOPure; ">>=" => ctrl CtrlIOBind; "map" => ctrl CtrlIOMap
+      "prim__putStr" => rt SymIoPutStr; "prim__putChar" => rt SymIoPutChar
+      "prim__getStr" => rt SymIoGetLine; "prim__getChar" => hk HookGetChar
+      "prim__onCollectAny" => hk refuseFin; "prim__onCollect" => hk refuseFin
+      "onCollectAny" => hk refuseFin; "onCollect" => hk refuseFin
       "prim__getString" => hk HookHandleGetString; "prim__fork" => hk refuseThr; "fork" => hk refuseThr
       "prim__threadWait" => hk refuseThr; "threadWait" => hk refuseThr; _ => Nothing
     "Interfaces" => case leaf.text of ">>" => ctrl CtrlIOSeq; "ignore" => ctrl CtrlIOIgnore; _ => Nothing
@@ -251,14 +257,6 @@ classifyExact [c, b, a] leaf = case a.text of
   _           => Nothing
 classifyExact _ _ = Nothing
 
-classifyBaseLeaf : String -> Maybe KnownFn
-classifyBaseLeaf s = case s of
-  "prim__believe_me" => hk HookRefuseEscape; "prim__onCollectAny" => hk refuseFin; "prim__onCollect" => hk refuseFin
-  "onCollectAny" => hk refuseFin; "onCollect" => hk refuseFin
-  "prim__putStr" => rt SymIoPutStr; "prim__putChar" => rt SymIoPutChar
-  "prim__getStr" => rt SymIoGetLine; "prim__getChar" => hk HookGetChar
-  "prim__exit" => hk HookExit; _ => Nothing
-
 refuseSysNs : List Ident -> Maybe KnownFn
 refuseSysNs ns =
   if hasNsPrefix2 "System" "Concurrency" ns then hk refuseThr
@@ -268,5 +266,5 @@ refuseSysNs ns =
 public export
 classifyKnownFn : Name -> Maybe KnownFn
 classifyKnownFn n = case splitLeaf n of
-  Just (ns, leaf) => classifyExact ns leaf <|> classifyBaseLeaf leaf.text <|> refuseSysNs ns
+  Just (ns, leaf) => classifyExact ns leaf <|> refuseSysNs ns
   Nothing         => refuseSysNs (nameNS n)
