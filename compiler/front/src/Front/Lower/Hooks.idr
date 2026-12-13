@@ -14,6 +14,7 @@ import Data.Vect
 import Front.Builder
 import Front.Diag
 import Front.Lower.Env
+import Front.Lower.Audit
 import public Front.Lower.Hooks.Util
 import Front.Lower.Hooks.Buffer
 import Front.Lower.Hooks.Strings
@@ -232,7 +233,14 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 = case fh of
            _ => failE (refuse RefPrimitive fc "Data.Fin.shift expects Nat and Fin" "check arguments")
   FinFromNat => if length args < 3 then lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
     else case args of
-      (xTm :: _) => cb.cbLowerExpr fc lenv xTm TBig b0
-      [] => failE (refuse RefPrimitive fc (show fullN ++ " missing Nat argument") "check arguments")
+      (xTm :: nTm :: prf :: _) =>
+        bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(u, b) => do
+          st <- get LSt
+          if not (isUserFC st.userMods fc) then ok (u, b)
+            else if !(isProofTermTrusted (substStaticEnv lenv prf)) then ok (u, b)
+                 else do
+                   bound <- closedNatBound (substStaticEnv lenv nTm)
+                   ok (u, remember (Coordinate (fcToLoc fc) bound) u b)
+      _ => failE (refuse RefPrimitive fc (show fullN ++ " missing Nat argument") "check arguments")
 lowerExternalHook _ fc _ fullN _ _ _ _ =
   failE (refuse RefPrimitive fc (show fullN ++ " received unexpected arity") "check primitive arguments")

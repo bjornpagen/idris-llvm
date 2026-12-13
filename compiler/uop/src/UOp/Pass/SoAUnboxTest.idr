@@ -277,7 +277,7 @@ mkDotProductF64Mod =
         , MkUOpNode 2  0 f64Arr 0 []       (InstParam 2 Borrow)
         , MkUOpNode 3  0 arrTy  0 [0]      (InstArrayBuild 1 1)
         , MkUOpNode 4  0 TF64   0 []       (InstConst (CF64 f64Zero))
-        , MkUOpNode 5  0 TF64   0 [0, 4]   (InstReduce AcAdd 2)
+        , mkReduction 5 0 AcAdd TF64 0 0 4 2
         , MkUOpNode 6  0 TUnit  0 [5]      InstReturn
         -- Rgn 1 (RgnArrayBody): \i => MkPair xs[i] ys[i]
         , MkUOpNode 7  0 i64Ty  1 []       (InstParam 0 Borrow)
@@ -321,7 +321,7 @@ mkSaxpyF64Mod =
         , MkUOpNode 4  0 arrTy  0 [0]          (InstArrayBuild 1 1)
         , MkUOpNode 5  0 arrTy  0 [0]          (InstArrayBuild 1 2)
         , MkUOpNode 6  0 TF64   0 []           (InstConst (CF64 f64Zero))
-        , MkUOpNode 7  0 TF64   0 [0, 6]       (InstReduce AcAdd 3)
+        , mkReduction 7 0 AcAdd TF64 0 0 6 3
         , MkUOpNode 8  0 TUnit  0 [7]          InstReturn
         -- Rgn 1: inArr[i] = MkPair xs[i] ys[i]
         , MkUOpNode 9  0 i64Ty  1 []           (InstParam 0 Borrow)
@@ -372,7 +372,7 @@ mkNBodyVec3Mod =
         [ MkUOpNode 0  0 i64Ty  0 []       (InstParam 0 Borrow)
         , MkUOpNode 1  0 arrTy  0 [0]      (InstArrayBuild 1 1)
         , MkUOpNode 2  0 TF64   0 []       (InstConst (CF64 f64Zero))
-        , MkUOpNode 3  0 TF64   0 [0, 2]   (InstReduce AcAdd 2)
+        , mkReduction 3 0 AcAdd TF64 0 0 2 2
         , MkUOpNode 4  0 TUnit  0 [3]      InstReturn
         -- Rgn 1: pos[i] = MkVec3 fi (fi * 2.0) (fi * 3.0)
         , MkUOpNode 5  0 i64Ty  1 []       (InstParam 0 Borrow)
@@ -389,7 +389,7 @@ mkNBodyVec3Mod =
         , MkUOpNode 15 0 TF64   2 [14]     (InstField 1 0 0)
         , MkUOpNode 16 0 TF64   2 [14]     (InstField 1 0 1)
         , MkUOpNode 17 0 TF64   2 [14]     (InstField 1 0 2)
-        , MkUOpNode 18 0 TF64   2 [0, 2]   (InstReduce AcAdd 3)
+        , mkReduction 18 0 AcAdd TF64 2 0 2 3
         , MkUOpNode 19 0 TUnit  2 [18]     InstReturn
         -- Rgn 3: inner reduce over j
         , MkUOpNode 20 0 i64Ty  3 []       (InstParam 0 Borrow)
@@ -436,7 +436,7 @@ mkNestedF32Mod =
         , MkUOpNode 4  0 arrTy   0 [0]      (InstArrayBuild 1 1)
         , MkUOpNode 5  0 i64Ty   0 []       (InstConst (CBits W64 Signed 0))
         , MkUOpNode 6  0 TF32    0 [1, 5]   InstArrayIndex
-        , MkUOpNode 7  0 TF32    0 [0, 6]   (InstReduce AcAdd 2)
+        , mkReduction 7 0 AcAdd TF32 0 0 6 2
         , MkUOpNode 8  0 TUnit   0 [7]      InstReturn
         -- Rgn 1: \i => MkOuter (MkInner c0[i] c1[i]) c2[i]
         , MkUOpNode 9  0 i64Ty   1 []       (InstParam 0 Borrow)
@@ -483,7 +483,7 @@ mkEvalNestedViewI64Mod =
         , MkUOpNode 2  0 i64Ty   0 []           (InstConst (CBits W64 Signed 0))
         , MkUOpNode 3  0 i64Ty   0 []           (InstConst (CBits W64 Signed 1))
         , MkUOpNode 4  0 arrTy   0 [1, 2, 0, 3] (InstArrayView 1)
-        , MkUOpNode 5  0 i64Ty   0 [0, 2]       (InstReduce AcAdd 2)
+        , mkReduction 5 0 AcAdd i64Ty 0 0 2 2
         , MkUOpNode 6  0 TUnit   0 [5]          InstReturn
         -- Rgn 1: \i => MkOuter (MkInner (i + 1) (i * 3)) (i * 5 + 2)
         , MkUOpNode 7  0 i64Ty   1 []           (InstParam 0 Borrow)
@@ -552,7 +552,7 @@ mkLinearAllocDropMod =
         , MkUOpNode 45 0 TUnit  0 [1, 4, 44]   (InstStore StoreRaw)
         , MkUOpNode 46 0 pairTy 0 [39, 40]     (InstCon 1 0 0)
         , MkUOpNode 7  0 TUnit  0 [1, 6, 46]   (InstStore StoreRaw)
-        , MkUOpNode 8  0 i64Ty  0 [0, 4]       (InstReduce AcAdd 3)
+        , mkReduction 8 0 AcAdd i64Ty 0 0 4 3
         , MkUOpNode 9  0 TUnit  0 [1]          (InstDrop DropFull)
         , MkUOpNode 10 0 TUnit  0 [8]          InstReturn
         -- Rgn 1: init loop
@@ -744,7 +744,7 @@ mkMixedLocalAndEscapeMod =
         , MkUOpNode 2  0 arrTy  0 [0]      (InstArrayBuild 1 2)
         , MkUOpNode 3  0 TUnit  0 [2]      (InstExtCall 9999 "sink")
         , MkUOpNode 4  0 i64Ty  0 []       (InstConst (CBits W64 Signed 0))
-        , MkUOpNode 5  0 i64Ty  0 [0, 4]   (InstReduce AcAdd 3)
+        , mkReduction 5 0 AcAdd i64Ty 0 0 4 3
         , MkUOpNode 6  0 TUnit  0 [5]      InstReturn
         -- Rgn 1: localArr
         , MkUOpNode 7  0 i64Ty  1 []       (InstParam 0 Borrow)
@@ -792,7 +792,7 @@ mkChainedPassThroughMod =
         , MkUOpNode 1  0 arr1Ty  0 [0]      (InstArrayBuild 1 1)
         , MkUOpNode 2  0 arr2Ty  0 [0]      (InstArrayBuild 1 2)
         , MkUOpNode 3  0 i64Ty   0 []       (InstConst (CBits W64 Signed 0))
-        , MkUOpNode 4  0 i64Ty   0 [0, 3]   (InstReduce AcAdd 3)
+        , mkReduction 4 0 AcAdd i64Ty 0 0 3 3
         , MkUOpNode 5  0 TUnit   0 [4]      InstReturn
         -- Rgn 1: arr1[i] = MkInner (i + 1) (i * 2)
         , MkUOpNode 6  0 i64Ty   1 []       (InstParam 0 Borrow)
@@ -842,7 +842,7 @@ mkWhereConMod =
         [ MkUOpNode 0  0 i64Ty  0 []          (InstParam 0 Borrow)
         , MkUOpNode 1  0 arrTy  0 [0]         (InstArrayBuild 1 1)
         , MkUOpNode 2  0 i64Ty  0 []          (InstConst (CBits W64 Signed 0))
-        , MkUOpNode 3  0 i64Ty  0 [0, 2]      (InstReduce AcAdd 2)
+        , mkReduction 3 0 AcAdd i64Ty 0 0 2 2
         , MkUOpNode 4  0 TUnit  0 [3]         InstReturn
         -- Rgn 1: OpWhere selecting between two OpCons!
         , MkUOpNode 5  0 i64Ty  1 []          (InstParam 0 Borrow)
@@ -929,7 +929,7 @@ mkRank2GridMod =
         , MkUOpNode 1  0 i64Ty  0 []          (InstParam 1 Borrow)
         , MkUOpNode 2  0 arr2Ty 0 [0, 1]      (InstArrayBuild 2 1)
         , MkUOpNode 3  0 TF64   0 []          (InstConst (CF64 f64Zero))
-        , MkUOpNode 4  0 TF64   0 [0, 3]      (InstReduce AcAdd 2)
+        , mkReduction 4 0 AcAdd TF64 0 0 3 2
         , MkUOpNode 5  0 TUnit  0 [4]         InstReturn
         -- Rgn 1: 2D array body (2 params)
         , MkUOpNode 6  0 i64Ty  1 []          (InstParam 0 Borrow)
@@ -941,7 +941,7 @@ mkRank2GridMod =
         , MkUOpNode 12 0 TUnit  1 [11]        InstReturn
         -- Rgn 2: outer reduce i
         , MkUOpNode 13 0 i64Ty  2 []          (InstParam 0 Borrow)
-        , MkUOpNode 14 0 TF64   2 [1, 3]      (InstReduce AcAdd 3)
+        , mkReduction 14 0 AcAdd TF64 2 1 3 3
         , MkUOpNode 15 0 TUnit  2 [14]        InstReturn
         -- Rgn 3: inner reduce j reading grid[i, j]
         , MkUOpNode 16 0 i64Ty  3 []          (InstParam 0 Borrow)

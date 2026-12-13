@@ -79,7 +79,7 @@ productDesc flags base = do
   where
     setFlags : UOpNode -> UOpNode
     setFlags v = case v.instr of
-      InstReduce AcAdd _ => { flags := flags } v
+      InstReduce (MkScalarStep AcAdd _ _) _ => { flags := flags } v
       _ => v
 
 -- Keep the product, sum and output at F32 and widen both F16 loads.
@@ -187,11 +187,13 @@ runPropertySearch = do
   let dims = [(1,8,8), (5,5,5), (17,37,53), (128,128,64)]
       permissions = [(0,False,False), (nfFpContractFlag,True,False),
                      (nfReduceReassocFlag,False,True), (nfRelaxedMmaFlag,True,True)]
-  for_ dims $ \(m,n,k) => for_ [TF16,TF32] $ \ty => for_ permissions $ \(bits,fma,reassoc) => do
-    d <- productDesc bits (mkGemmGraph "product" ty m n k)
-    _ <- assertTrue "independent arithmetic permissions"
+  for_ dims $ \(m,n,k) =>
+   for_ [mkGemmGraph "product" TF16 m n k, mkGemmGraph "product" TF32 m n k] $ \graph =>
+    for_ permissions $ \(bits,fma,reassoc) => do
+     d <- productDesc bits graph
+     _ <- assertTrue "independent arithmetic permissions"
            (d.fpContract == MkFpContract fma reassoc False False False)
-    for_ allHwIds (checkWinner d)
+     for_ allHwIds (checkWinner d)
   Right ("PASS: checked contraction schedules for " ++ show (length allHwIds) ++ " named cost profiles")
 
 i64Val : Integer -> Val

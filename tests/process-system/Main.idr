@@ -5,8 +5,8 @@ module Main
 import Prelude
 import System
 
--- A shell command run as a process of its own is outside the language:
--- the definition that runs one is refused.
+-- System.system is refused. The supported pipe API collects the child
+-- process output and exit status through System.run.
 shell : IO Int
 shell = system "true"
 

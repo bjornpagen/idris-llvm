@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| End-to-end intrinsically typed UOp programs exercising every critical
-||| subsystem of the 45-op kernel: hello/exit, unforgeable FBIP `RESET`/`REUSE`,
+||| subsystem of the kernel: hello/exit, unforgeable FBIP `RESET`/`REUSE`,
 ||| clean TRMC `HOLE` ops without `CHole` or dummy indices, LArray zero-RC swap,
 ||| pull-arrays + strided `ARRAY_VIEW`, consuming memo force, linear 4-word
 ||| string builder, async `WAIT`, LIFO `FRAME_OP`, pre-defunc `LAMBDA`/`APPLY`,
@@ -260,7 +260,7 @@ public export
 fnReduceSum : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostArrays
 fnReduceSum = MkTypedFn "reduce_sum" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
   SPure (EConst (CBits W64 Signed 0)) $
-  SReduce AcAdd (TInt W64 Signed) (There Here) Here (TReturn Here) $
+  SReduce (MkScalarStep AcAdd (TInt W64 Signed) ReduceInt) fpContractStrict (There Here) Here (TReturn Here) $
   TReturn Here
 
 public export

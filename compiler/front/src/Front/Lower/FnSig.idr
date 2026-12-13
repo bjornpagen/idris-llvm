@@ -94,21 +94,22 @@ normCodSpine raw = do
       pure (Bind bfc x (Pi pfc rig info dom') (weaken sc'))
     _ => pure t
 
-ctorShellForCod : {auto c : Ref Ctxt Defs} -> FC -> Term vars -> Term [x] -> Core (Maybe ClosedTerm)
+ctorShellForCod : {auto c : Ref Ctxt Defs} -> FC -> Term vars -> Term [x] -> Core (Maybe (String, ClosedTerm))
 ctorShellForCod fc tm cod = do
   Just fullSh <- ctorShellFull fc tm | Nothing => pure Nothing
   let fullKey = termKey fullSh
   targetKey <- termKey <$> normCodSpine (subst fullSh cod)
-  go 1 fullSh fullKey targetKey
+  sh <- go 1 fullSh fullKey targetKey
+  pure (Just (fullKey, sh))
   where
-    go : Nat -> ClosedTerm -> String -> String -> Core (Maybe ClosedTerm)
+    go : Nat -> ClosedTerm -> String -> String -> Core ClosedTerm
     go d fullSh fullKey targetKey =
       let cand = trimShell fc d fullSh in
       if termKey cand == fullKey
-        then pure (Just fullSh)
+        then pure fullSh
         else do
           candKey <- termKey <$> normCodSpine (subst cand cod)
-          if candKey == targetKey then pure (Just cand) else go (S d) fullSh fullKey targetKey
+          if candKey == targetKey then pure cand else go (S d) fullSh fullKey targetKey
 
 ||| Check whether bound variable 0 in `cod` is representation-relevant after
 ||| substituting any immediately following erased static-domain call arguments.
@@ -174,6 +175,20 @@ staticArgCodSubst : FC -> StaticArg -> ClosedTerm
 staticArgCodSubst _  (SAStatic v)          = v
 staticArgCodSubst _  (SARuntime (Just sh)) = sh
 staticArgCodSubst fc _                     = Erased fc Placeholder
+
+-- Ordinary runtime arguments occupy no slot in the specialization key.
+-- Recover a source argument only when reporting a rejected key.
+export
+specializationArg : ClosedTerm -> List StaticArg -> Nat -> List (Term vs) ->
+                    LowerM (Maybe (Name, Term vs))
+specializationArg ty sas@(sa :: rest) slot (arg :: args) = do
+  Bind fc x (Pi _ rig _ dom) cod <- normaliseHead ty | _ => ok Nothing
+  bindL (classifyPiSlot rig dom cod) $ \case
+    SlotRuntime => specializationArg (subst (Erased fc Placeholder) cod) sas slot args
+    _ => case slot of
+      Z   => ok (Just (x, arg))
+      S i => specializationArg (subst (staticArgCodSubst fc sa) cod) rest i args
+specializationArg _ _ _ _ = ok Nothing
 
 public export
 classifyFnParams : FC -> Nat -> ClosedTerm -> List StaticArg ->
@@ -417,16 +432,21 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
            SlotDependent => do
              prepArg <- prepareStatic lenv arg
              hasRt <- hasRuntimeArg lenv prepArg
-             if not hasRt
-               then do
-                 sa <- lowerStaticArg dom prepArg
-                 bindL (partitionCallArgs fc k (subst (staticArgCodSubst fc sa) cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
-                   ok (sa :: sArgs, rArgs, retT)
-               else bindL (lowerTypeTerm fc dom) $ \domTy => do
-                      mShell <- ctorShellForCod fc arg cod
-                      let sa = SARuntime mShell
-                      bindL (partitionCallArgs fc k (subst (staticArgCodSubst fc sa) cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
-                        ok (sa :: sArgs, RtExpr arg domTy :: rArgs, retT)
+             sa <- if hasRt then SARuntime . map snd <$> ctorShellForCod fc arg cod
+                   else do
+                     -- A complete constructor tree can share a signature when
+                     -- a proper prefix determines its codomain. The body still
+                     -- receives and evaluates the entire original argument.
+                     closed <- lowerStaticArg dom prepArg
+                     let value = staticArgCodSubst fc closed
+                     Just (fullKey, sh) <- ctorShellForCod fc value cod | Nothing => pure closed
+                     pure $ if termKey sh /= fullKey && termKey value == fullKey
+                              then SARuntime (Just sh) else closed
+             bindL (case sa of
+                      SARuntime _ => bindL (lowerTypeTerm fc dom) (ok . Just)
+                      _ => ok Nothing) $ \rtTy =>
+               bindL (partitionCallArgs fc k (subst (staticArgCodSubst fc sa) cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+                 ok (sa :: sArgs, maybe rArgs (\t => RtExpr arg t :: rArgs) rtTy, retT)
            SlotRuntime =>
              bindL (lowerTypeTerm fc dom) $ \domTy =>
                bindL (partitionCallArgs fc k (subst ph cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>

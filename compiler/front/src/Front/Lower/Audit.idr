@@ -9,6 +9,7 @@ import Core.FC
 import Core.Name
 import Core.Name.Ident
 import Core.Name.Namespace
+import Core.Name.Scoped
 import Core.Termination
 import Core.TT
 import Data.List
@@ -235,6 +236,12 @@ rewriteKind (NS ns (UN (Basic ident))) =
     _ => Nothing
 rewriteKind _ = Nothing
 
+equalityHead : {auto c : Ref Ctxt Defs} -> Name -> Core Bool
+equalityHead tn = do
+  full <- toFullNames tn
+  pure (elem full [NS builtinNS (knownUN KEqual), NS builtinNS (knownUN KHomoEq),
+                   NS builtinNS (knownUN KHeteroEq)])
+
 ||| An untrusted equality cast must check the result at this call site.
 export
 checkUntrustedPremise : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -247,10 +254,7 @@ checkUntrustedPremise fullN gdef callArgs lenv = case rewriteKind fullN of
     -- unfolded Equal head. The preceding erased indices are ordinary values.
     equalityDomain : {0 vs : Scope} -> Term vs -> Core Bool
     equalityDomain dom = case fst (unwindApp dom) of
-      Ref _ _ tn => do
-        full <- toFullNames tn
-        pure (elem full [NS builtinNS (knownUN KEqual), NS builtinNS (knownUN KHomoEq),
-                         NS builtinNS (knownUN KHeteroEq)])
+      Ref _ _ tn => equalityHead tn
       _ => pure False
 
     checkArgs : {0 vs : Scope} -> RewriteKind -> Term vs -> List (Term vars) -> Core (Maybe RewriteKind)
@@ -259,3 +263,43 @@ checkUntrustedPremise fullN gdef callArgs lenv = case rewriteKind fullN of
         then if !(isProofTermTrusted (substStaticEnv lenv a)) then pure Nothing else pure (Just rw)
         else checkArgs rw cod as
     checkArgs rw _ _ = pure (Just rw)
+
+-- Recognize witnesses whose only constructor identifies two indices,
+-- including user-defined equalities. A normal erased parameter transports
+-- nothing, even when supplied by a partial definition.
+export
+noteTransport : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                GlobalDef -> List (Term vars) -> LocalEnv vars -> FnBuilder -> Core FnBuilder
+noteTransport gd args env b = go gd.type args
+  where
+    same : Term vs -> Bool
+    same (Bind _ _ (Pi {}) sc) = same sc
+    same (App _ (App _ _ x) y) = x == y
+    same _ = False
+
+    family : Term vs -> Core Bool
+    family dom = do
+      Ref _ _ tn <- pure (fst (unwindApp dom)) | _ => pure False
+      if !(equalityHead tn) then pure True else do
+        defs <- get Ctxt
+        Just (TCon _ _ _ _ _ (Just [only]) _) <- lookupDefExact tn defs.gamma | _ => pure False
+        Just ctor <- lookupCtxtExact only defs.gamma | _ => pure False
+        pure (same ctor.type)
+
+    result : Term vs -> Term vs -> Term vs -> Bool
+    result x y (Bind _ _ (Pi {}) sc) = result (weaken x) (weaken y) sc
+    result x y ty = any (\a => x == a || y == a) (snd (unwindApp ty))
+
+    go : {0 vs : Scope} -> Term vs -> List (Term vars) -> Core FnBuilder
+    go (Bind _ _ (Pi _ rig _ dom@(App _ (App _ _ x) y)) sc) (a :: rest) = do
+      if isErased rig && x /= y && result (weaken x) (weaken y) sc then do
+        st <- get LSt
+        if not (isUserFC st.userMods gd.location) then pure b else do
+          let prf = substStaticEnv env a
+          Ref _ Func _ <- pure (fst (unwindApp prf)) | _ => go sc rest
+          if not !(family dom) then go sc rest
+            else if !(isProofTermTrusted prf) then go sc rest
+                 else pure (rememberResult (Transport (fcToLoc gd.location)) b)
+       else go sc rest
+    go (Bind _ _ (Pi {}) sc) (_ :: rest) = go sc rest
+    go _ _ = pure b

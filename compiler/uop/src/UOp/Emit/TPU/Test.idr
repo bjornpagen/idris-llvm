@@ -14,7 +14,7 @@
 |||   3D-torus ICI `enqueue_remote_dma` + hardware semaphores, `(8, 128)` aligned
 |||   VREG loads/stores, `256x256` `2x2` FP8 MXU `vector.contract`, VMEM phase
 |||   overlay, and asymmetric SparseCore Push-WaitWrite / Pull MoE gather)
-||| - End-to-end closed-45-op `UOp.Arena.FnGraph` lowering to both StableHLO & Mosaic.
+||| - End-to-end `UOp.Arena.FnGraph` lowering to both StableHLO & Mosaic.
 module UOp.Emit.TPU.Test
 
 import Data.Fin
@@ -418,50 +418,49 @@ testMosaicMegakernelEmission = do
 
 -- 7. Verified kernels keep their shape, bindings and arithmetic on both TPU paths.
 
+verifyTpu : FnGraph -> Either String VerifiedKernel
+verifyTpu = verifyKernel (targetHardware TgtTpuV7)
+
 -- The scheduler's reference product borrows all three buffers. A device
 -- call owns the result and states its arithmetic permissions on the fold.
 checkedProduct : Nat -> Bits16 -> Either String VerifiedKernel
 checkedProduct inner permissions =
   let fg = mkGemmGraph "uop_product" TF32 1024 2048 inner
       buf = TLArray 1 TF32
-  in verifyKernel ({ params := [(buf, Borrow), (buf, Borrow), (buf, Unique)]
+  in verifyTpu ({ params := [(buf, Borrow), (buf, Borrow), (buf, Unique)]
                    , nodes $= map bind } fg)
   where
     bind : UOpNode -> UOpNode
     bind n = case n.instr of
       InstParam 2 _ => { instr := InstParam 2 Unique } n
-      InstReduce AcAdd _ => { flags := permissions } n
+      InstReduce (MkScalarStep AcAdd _ _) _ => { flags := permissions } n
       _ => n
 
--- max over an all-negative row needs the true identity, including when
--- the reduction tree introduces extra copies of its initial value.
-rowMaximum : FnGraph
-rowMaximum =
-  let buf = TLArray 1 TF32
+-- Emit the same row fold with different seeds and padding permissions.
+rowMaximum : (t : Ty) -> {auto 0 ok : ReduceTyping AcMax t} ->
+             Bits16 -> BuildM (Operand t) -> FnGraph
+rowMaximum t flags initial =
+  let buf = TLArray 1 t
       idx = TInt W64 Signed
-  in MkFnGraph "uop_row_max" [(buf, Borrow), (buf, Unique)] TUnit 0
-    [ MkUOpNode 0 0 buf 0 [] (InstParam 0 Borrow)
-    , MkUOpNode 1 0 buf 0 [] (InstParam 1 Unique)
-    , MkUOpNode 2 0 idx 0 [] (InstConst (CBits W64 Signed 512))
-    , MkUOpNode 3 0 idx 0 [] (InstConst (CBits W64 Signed 4096))
-    , MkUOpNode 4 0 TF64 0 [] (InstConst (CF64 f64NegInfBits))
-    , MkUOpNode 5 0 TF32 0 [4] (InstCast CastNumNarrow)
-    , MkUOpNode 6 0 idx 1 [] (InstParam 0 Borrow)
-    , MkUOpNode 7 0 idx 2 [] (InstParam 0 Borrow)
-    , MkUOpNode 8 0 idx 2 [6,3] (InstAlu AluMul)
-    , MkUOpNode 9 0 idx 2 [8,7] (InstAlu AluAdd)
-    , MkUOpNode 10 0 TF32 2 [0,9] (InstLoad LoadBorrow)
-    , MkUOpNode 11 0 TUnit 2 [10] InstReturn
-    , MkUOpNode 12 nfReduceReassocFlag TF32 1 [3,5] (InstReduce AcMax 2)
-    , MkUOpNode 13 0 TUnit 1 [1,6,12] (InstStore StoreRaw)
-    , MkUOpNode 14 0 TUnit 1 [] (InstConst CUnit)
-    , MkUOpNode 15 0 TUnit 1 [14] InstReturn
-    , MkUOpNode 16 0 TUnit 0 [2] (InstRange AxisGlobal 1)
-    , MkUOpNode 17 0 TUnit 0 [] (InstConst CUnit)
-    , MkUOpNode 18 0 TUnit 0 [17] InstReturn ]
-    [ MkRegionNode 0 Nothing RgnFnBody [0,1] [16] 18
-    , MkRegionNode 1 (Just 0) RgnRangeBody [6] [12,13] 15
-    , MkRegionNode 2 (Just 1) RgnReduceBody [7] [10] 11 ]
+  in buildFnGraph "uop_row_max" [(buf, Borrow), (buf, Unique)] TUnit $ do
+    input <- emitParam 0 Borrow buf 0
+    output <- emitParam 1 Unique buf 0
+    rows <- emitI64 512 0
+    cols <- extent 4096 0
+    seed <- initial
+    i <- emitParam 0 Borrow idx 1
+    j <- reductionIndex 2
+    offset <- emitAlu AluMul idx 2 [i, cols.ref]
+    address <- emitAlu AluAdd idx 2 [offset, j.counter]
+    value <- loadValue t 2 input address
+    (result, body) <- emitReduce flags AcMax 1 cols seed 2 j [value.ref] value
+    store <- emitStore 1 output i result.ref
+    endRow <- emitUnitRet 1
+    loop <- emitRange 0 AxisGlobal 0 rows 1
+    done <- emitUnitRet 0
+    pure [ MkRegionNode 0 Nothing RgnFnBody [input, output] [loop] done
+         , MkRegionNode 1 (Just 0) RgnRangeBody [i] [result.ref, store] endRow
+         , body ]
 
 refuses : TpuRefusalRule -> Either TpuEmitErr a -> Bool
 refuses rule (Left (ErrUnsupported r)) = r.why == rule
@@ -477,7 +476,8 @@ testUOpLowering = do
   tree <- checkedProduct 512 nfReduceReassocFlag
   product <- checkedProduct 512 nfRelaxedMmaFlag
   mixed <- checkedProduct 384 nfRelaxedMmaFlag
-  rows <- verifyKernel rowMaximum
+  rows <- verifyTpu (rowMaximum i32T 0 (int32 (-7) 0))
+  floats <- verifyTpu (rowMaximum TF32 nfReduceReassocFlag (floatValue TF32 f64PosZeroBits 0))
   dot <- assertOk "lower product" (lowerUOpWithBindingPlan product colls)
   fold <- assertOk "lower row maximum" (lowerUOpWithBindingPlan rows [])
   mos <- assertOk "lower product to Mosaic" (lowerUOpToMosaic product)
@@ -514,12 +514,16 @@ testUOpLowering = do
         && hasSubstr "-> tensor<1024x2048xf32>" shloGemm
         && hasSubstr "stablehlo.all_reduce" shloGemm
         && hasSubstr "stablehlo.all_to_all" shloGemm)
-    , ("Row maximum reduces columns with a negative infinity seed",
+    , ("Floating maximum needs a legal padding value even with reassociation",
+        refuses RuleUnsupportedEpilogue (lowerUOpToStableHlo floats []))
+    , ("Integer row maximum applies the source seed separately from tree padding",
         checkBalancedMlir shloRed
         && map logicalShape fold.bindingPlan.argBindings == [[512,4096]]
         && map logicalShape fold.bindingPlan.outBindings == [[512]]
-        && fold.bindingPlan.arithContract == ArithFpReassocOnly
-        && hasSubstr "0xFF800000" shloRed && hasSubstr "dimensions = array<i64: 1>" shloRed
+        && fold.bindingPlan.arithContract == ArithExactInt
+        && hasSubstr "dense<-2147483648> : tensor<i32>" shloRed
+        && hasSubstr "dense<-7> : tensor<512xi32>" shloRed
+        && hasSubstr "dimensions = array<i64: 1>" shloRed
         && hasSubstr "stablehlo.reduce" shloRed
         && hasSubstr "stablehlo.maximum" shloRed)
     , ("Mosaic preserves the product axes and three-buffer interface",

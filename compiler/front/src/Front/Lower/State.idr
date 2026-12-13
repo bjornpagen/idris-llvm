@@ -109,6 +109,7 @@ record PolyApplySite where
 public export
 record ArgGrowth where
   constructor MkArgGrowth
+  argument   : StaticArg
   termNodes  : Nat
   subKey     : String
   chainDepth : Nat
@@ -143,6 +144,7 @@ record LowerState where
   polyTys          : IntMap ClosedTerm
   polyMems         : IntMap (List PolyMember)
   polySites        : StringMap PolyApplySite
+  premiseSites     : Sites
   rustImports      : List RustLeaf
 
 public export
@@ -157,8 +159,8 @@ LowerM a = {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
 public export
 record LowerCallbacks where
   constructor MkCallbacks
-  cbEnsureFn    : FC -> Name -> List StaticArg -> LowerM FnInfo
-  cbEnsureFnIO  : FC -> Name -> List StaticArg -> LowerM FnInfo
+  cbEnsureFn    : {0 vs : Scope} -> FC -> Name -> List StaticArg -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
+  cbEnsureFnIO  : {0 vs : Scope} -> FC -> Name -> List StaticArg -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
   cbLowerExpr   : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
                   FnBuilder -> LowerM (UOpId, FnBuilder)
   cbLowerTail   : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
@@ -403,10 +405,10 @@ properInfix small large =
 ||| Index the active path by exact name. Within a name each slot keeps
 ||| the longest chain, even when a nearer embedding has a shorter one.
 public export total
-enterSpecialization : FC -> Name -> List StaticArg -> SpecStack -> Either FrontErr SpecStack
-enterSpecialization fc nm sArgs stack = do
+enterSpecialization : Name -> List StaticArg -> SpecStack -> Either (Nat, StaticArg, StaticArg) SpecStack
+enterSpecialization nm sArgs stack = do
   let active = fromMaybe [] (NameMap.lookup nm stack)
-  row <- slots 1 sArgs active
+  row <- slots 0 sArgs active
   Right (NameMap.insert nm (row :: active) stack)
   where
     -- Rows are newest first. Keep the nearest parent on ties and ignore
@@ -418,13 +420,7 @@ enterSpecialization fc nm sArgs stack = do
          && properInfix p.subKey key
         then Just p else best
 
-    kind : StaticArg -> String
-    kind SAErased      = "erased argument"
-    kind (SAStatic _)  = "static term"
-    kind (SACap _ tys) = "closure with " ++ show (length tys) ++ " captures"
-    kind (SARuntime _) = "runtime argument"
-
-    slots : Nat -> List StaticArg -> List (List ArgGrowth) -> Either FrontErr (List ArgGrowth)
+    slots : Nat -> List StaticArg -> List (List ArgGrowth) -> Either (Nat, StaticArg, StaticArg) (List ArgGrowth)
     slots _ [] _ = Right []
     slots i (a :: args) rows =
       let size = staticArgSize a
@@ -432,12 +428,8 @@ enterSpecialization fc nm sArgs stack = do
           parent = foldl (choose size key) Nothing rows
           depth = maybe 0 (\p => S p.chainDepth) parent
       in case parent of
-        Just (MkArgGrowth prev _ (S (S _))) => Left (refuse RefPolymorphism fc
-          ("repeated specialization growth in " ++ show nm ++ ", slot " ++ show i
-           ++ " (" ++ kind a ++ ") grew from " ++ show prev ++ " to " ++ show size
-           ++ " term nodes on the third increase")
-          "keep recursive type arguments stable and pass changing state as runtime data")
-        _ => (MkArgGrowth size key depth ::) <$> slots (S i) args (map (drop 1) rows)
+        Just (MkArgGrowth prev _ _ (S (S _))) => Left (i, prev, a)
+        _ => (MkArgGrowth a size key depth ::) <$> slots (S i) args (map (drop 1) rows)
 
 public export
 isTrustedTotal : GlobalDef -> Bool

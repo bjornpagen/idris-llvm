@@ -1,9 +1,9 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Machine-checked soundness proofs for the 45-op Scoped-Region UOp kernel.
+||| Machine-checked soundness proofs for the 44-op Scoped-Region UOp kernel.
 |||
 ||| Covers:
-||| 1. Closed 45-op cardinality, completeness, uniqueness (`NoDup`), and codecs.
+||| 1. Closed 44-op cardinality, completeness, uniqueness (`NoDup`), and codecs.
 ||| 2. Unforgeability of linear capabilities (`TReuseTok`, `THolePtr`, `TSum`, `TLArray`).
 ||| 3. Scoped hash-consing soundness (op purity, scoped table dominance/isolation,
 |||    and read-only deterministic `evalPureTyped` + `where`/DCE semantic proofs).
@@ -34,7 +34,7 @@ import UOp.Wire
 
 %default total
 
--- 1. Closed 45-Op Algebra, Completeness, NoDup & Codec Bijections
+-- 1. Closed 44-Op Algebra, Completeness, NoDup & Codec Bijections
 
 public export
 data NoDup : List a -> Type where
@@ -42,16 +42,16 @@ data NoDup : List a -> Type where
   NDCons : {0 x : a} -> {0 xs : List a} -> (Not (Elem x xs)) -> NoDup xs -> NoDup (x :: xs)
 
 public export
-opCountIs45 : length UOp.Op.allOps = 45
-opCountIs45 = Refl
-
-lteSelf : (n : Nat) -> LTE n n
-lteSelf Z     = LTEZero
-lteSelf (S k) = LTESucc (lteSelf k)
+opCountIs44 : length UOp.Op.allOps = 44
+opCountIs44 = Refl
 
 public export
 opCountWithinCap : LTE (length UOp.Op.allOps) 45
-opCountWithinCap = lteSelf 45
+opCountWithinCap = lteAddRight 44 {m = 1}
+
+public export
+retiredOpcodeAbsent : opFromCode 33 = Nothing
+retiredOpcodeAbsent = Refl
 
 public export
 allOpsComplete : (o : Op) -> Elem o UOp.Op.allOps
@@ -88,18 +88,17 @@ allOpsComplete OpAlloc       = There (There (There (There (There (There (There (
 allOpsComplete OpLoad        = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))
 allOpsComplete OpStore       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))
 allOpsComplete OpExchange    = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))
-allOpsComplete OpMma         = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))
-allOpsComplete OpArrayUpdate = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))
-allOpsComplete OpShuffle     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))
-allOpsComplete OpAsyncCopy   = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))
-allOpsComplete OpDup         = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))
-allOpsComplete OpDrop        = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))))
-allOpsComplete OpIsUnique    = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))))
-allOpsComplete OpReset       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))))))
-allOpsComplete OpReuse       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))))))
-allOpsComplete OpHole        = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))))))))
-allOpsComplete OpFrameOp     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))))))))
-allOpsComplete OpExtCall     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))))))))))
+allOpsComplete OpArrayUpdate = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))
+allOpsComplete OpShuffle     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))
+allOpsComplete OpAsyncCopy   = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))
+allOpsComplete OpDup         = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))
+allOpsComplete OpDrop        = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))
+allOpsComplete OpIsUnique    = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))))
+allOpsComplete OpReset       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))))
+allOpsComplete OpReuse       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))))))
+allOpsComplete OpHole        = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))))))
+allOpsComplete OpFrameOp     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))))))))
+allOpsComplete OpExtCall     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))))))))
 
 public export
 parsePrintOpRoundtrip : (o : Op) -> parseOpName (opName o) = Just o
@@ -136,7 +135,6 @@ parsePrintOpRoundtrip OpAlloc       = Refl
 parsePrintOpRoundtrip OpLoad        = Refl
 parsePrintOpRoundtrip OpStore       = Refl
 parsePrintOpRoundtrip OpExchange    = Refl
-parsePrintOpRoundtrip OpMma         = Refl
 parsePrintOpRoundtrip OpArrayUpdate = Refl
 parsePrintOpRoundtrip OpShuffle     = Refl
 parsePrintOpRoundtrip OpAsyncCopy   = Refl
@@ -184,7 +182,6 @@ opCodeRoundtrip OpAlloc       = Refl
 opCodeRoundtrip OpLoad        = Refl
 opCodeRoundtrip OpStore       = Refl
 opCodeRoundtrip OpExchange    = Refl
-opCodeRoundtrip OpMma         = Refl
 opCodeRoundtrip OpArrayUpdate = Refl
 opCodeRoundtrip OpShuffle     = Refl
 opCodeRoundtrip OpAsyncCopy   = Refl
@@ -257,7 +254,6 @@ opCodeEqRefl OpAlloc       = Refl
 opCodeEqRefl OpLoad        = Refl
 opCodeEqRefl OpStore       = Refl
 opCodeEqRefl OpExchange    = Refl
-opCodeEqRefl OpMma         = Refl
 opCodeEqRefl OpArrayUpdate = Refl
 opCodeEqRefl OpShuffle     = Refl
 opCodeEqRefl OpAsyncCopy   = Refl
@@ -848,7 +844,6 @@ hashConsSound OpAlloc       p = absurd p
 hashConsSound OpLoad        p = absurd p
 hashConsSound OpStore       p = absurd p
 hashConsSound OpExchange    p = absurd p
-hashConsSound OpMma         p = absurd p
 hashConsSound OpArrayUpdate p = absurd p
 hashConsSound OpShuffle     p = absurd p
 hashConsSound OpAsyncCopy   p = absurd p
@@ -921,7 +916,6 @@ pureOpsNeverInvalidateHeapReads OpAlloc       Refl impossible
 pureOpsNeverInvalidateHeapReads OpLoad        Refl impossible
 pureOpsNeverInvalidateHeapReads OpStore       Refl impossible
 pureOpsNeverInvalidateHeapReads OpExchange    Refl impossible
-pureOpsNeverInvalidateHeapReads OpMma         Refl impossible
 pureOpsNeverInvalidateHeapReads OpArrayUpdate Refl impossible
 pureOpsNeverInvalidateHeapReads OpShuffle     Refl impossible
 pureOpsNeverInvalidateHeapReads OpAsyncCopy   Refl impossible
@@ -955,12 +949,12 @@ holeInvalidationExact _ = (Refl, Refl, Refl, Refl)
 ||| Structured region-executing statements invalidate cached heap reads identically
 ||| to `UOp.Pass.RewritePure.nodeInvalidatesHeapReads`.
 public export
-structuredRegionsInvalidateHeapReads : (r : RegionId) ->
+structuredRegionsInvalidateHeapReads : (r : RegionId) -> (step : ScalarStep) ->
   (instInvalidatesHeapReads (InstLoop r)           = True,
    instInvalidatesHeapReads (InstArrayBuild 1 r)   = True,
    instInvalidatesHeapReads (InstRange AxisLoop r) = True,
-   instInvalidatesHeapReads (InstReduce AcAdd r)   = True)
-structuredRegionsInvalidateHeapReads _ = (Refl, Refl, Refl, Refl)
+   instInvalidatesHeapReads (InstReduce step r)    = True)
+structuredRegionsInvalidateHeapReads _ _ = (Refl, Refl, Refl, Refl)
 
 ||| Strict builtin resolution never hijacks an unknown non-empty symbol name onto
 ||| a pure builtin ID; unknown/mismatched `InstExtCall` conservatively invalidates.
@@ -1769,23 +1763,6 @@ wireAllocRoundtrip AllocArena         = Refl
 wireAllocRoundtrip AllocLocal         = Refl
 wireAllocRoundtrip AllocShared        = Refl
 wireAllocRoundtrip AllocPeer          = Refl
-
-public export
-wireMmaShapeRoundtrip : (s : MmaShape) -> mmaShapeFromCode (mmaShapeCode s) = Just s
-wireMmaShapeRoundtrip Mma8x8x8   = Refl
-wireMmaShapeRoundtrip Mma16x8x16 = Refl
-wireMmaShapeRoundtrip Mma16x8x64 = Refl
-wireMmaShapeRoundtrip Mma32x32   = Refl
-wireMmaShapeRoundtrip Mma256x256 = Refl
-
-public export
-wireMmaDTypeRoundtrip : (d : MmaDType) -> mmaDTypeFromCode (mmaDTypeCode d) = Just d
-wireMmaDTypeRoundtrip MmaF16F32    = Refl
-wireMmaDTypeRoundtrip MmaBF16F32   = Refl
-wireMmaDTypeRoundtrip MmaF32       = Refl
-wireMmaDTypeRoundtrip MmaF8E4M3F32 = Refl
-wireMmaDTypeRoundtrip MmaMxf4F32   = Refl
-wireMmaDTypeRoundtrip MmaS8S32     = Refl
 
 public export
 wireShuffleRoundtrip : (m : ShuffleMode) -> shuffleModeFromCode (shuffleModeCode m) = Just m

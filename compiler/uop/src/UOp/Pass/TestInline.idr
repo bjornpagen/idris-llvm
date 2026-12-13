@@ -18,7 +18,10 @@ import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
+import UOp.Pass.Demand
 import UOp.Pass.Inline
+import UOp.Pass.InlineEnv
+import UOp.Pass.InlineSpec
 import UOp.Pass.Pipeline
 import UOp.Pass.Rewrite
 import UOp.Pass.StrWriter
@@ -349,6 +352,14 @@ modTEnv = UOp.Pass.Rewrite.moduleTypeEnv
 verMod : (ph : Phase) -> UIRModule -> Either VerifyError (VerifiedModule ph)
 verMod = UOp.Pass.Pipeline.verifyModule
 
+inlineFixture : UIRModule -> Either String (UIRModule, InlineStats)
+inlineFixture m = do
+  demands <- discoverDemands m
+  let env = modTEnv (demandProgram demands)
+  plan <- planConstructorDemands env demands
+  _ <- assertOk "verify constructor plan" (verMod PhPostDefunc (plannedConstructors plan))
+  pure (inlineModuleWithStats env plan)
+
 -- Fixture 11: Pure-arm Switch -> OpWhere if-conversion -> AluMin folding
 mkIfConvMinMod : UIRModule
 mkIfConvMinMod =
@@ -371,7 +382,7 @@ runInlineAndStrWriterSuite : Either String (List String)
 runInlineAndStrWriterSuite = do
   -- 1. Guard-leaf inlining
   let m1 = mkGuardLeafMod
-  let (m1Out, st1) = inlineModuleWithStats (modTEnv m1) m1
+  (m1Out, st1) <- inlineFixture m1
   _ <- assertOk "verify Guard-leaf post-Inline" (verMod PhPostDefunc m1Out)
   fn1 <- findFn "main_div" m1Out
   (v1Pre, _)  <- evalFn m1    "main_div" [VBits W64 Signed 42, VBits W64 Signed 6] emptyHeap
@@ -382,7 +393,7 @@ runInlineAndStrWriterSuite = do
 
   -- 2. OpCon eta-reduction
   let m2 = mkConEtaMod
-  let (m2Out, _) = inlineModuleWithStats (modTEnv m2) m2
+  (m2Out, _) <- inlineFixture m2
   _ <- assertOk "verify Con-eta post-Inline" (verMod PhPostDefunc m2Out)
   fn2 <- findFn "id_pair" m2Out
   c2 <- assertEq "Inline Con-eta eliminates redundant Pair(Field 0 p, Field 1 p) (0 OpCon, 0 OpField)"
@@ -390,7 +401,7 @@ runInlineAndStrWriterSuite = do
 
   -- 3. Product-Con join unboxing (Rule 4b)
   let m3 = mkProductJoinMod
-  let (m3Out, st3) = inlineModuleWithStats (modTEnv m3) m3
+  (m3Out, st3) <- inlineFixture m3
   _ <- assertOk "verify Product-Join unboxing post-Inline" (verMod PhPostDefunc m3Out)
   fn3 <- findFn "pick_pair" m3Out
   (v3TPre, _)  <- evalFn m3    "pick_pair" [VBool True,  VBits W64 Signed 11, VBits W64 Signed 31] emptyHeap
@@ -402,7 +413,7 @@ runInlineAndStrWriterSuite = do
 
   -- 4. Tag(Where(...)) boolean switch collapse
   let m4 = mkTagWhereMod
-  let (m4Out, _) = inlineModuleWithStats (modTEnv m4) m4
+  (m4Out, _) <- inlineFixture m4
   _ <- assertOk "verify Tag(Where) post-Inline" (verMod PhPostDefunc m4Out)
   fn4 <- findFn "is_just_cond" m4Out
   (v4TPre, _)  <- evalFn m4    "is_just_cond" [VBool True,  VBits W64 Signed 9] emptyHeap
@@ -414,7 +425,7 @@ runInlineAndStrWriterSuite = do
 
   -- 5. Injective known-Con join threading (Rule 3)
   let m5 = mkThreadJoinMod
-  let (m5Out, st5) = inlineModuleWithStats (modTEnv m5) m5
+  (m5Out, st5) <- inlineFixture m5
   _ <- assertOk "verify injective join threading post-Inline" (verMod PhPostDefunc m5Out)
   fn5 <- findFn "thread_maybe" m5Out
   (v5TPre, _)  <- evalFn m5    "thread_maybe" [VBool True,  VBits W64 Signed 5] emptyHeap
@@ -426,18 +437,18 @@ runInlineAndStrWriterSuite = do
 
   -- 6. Closure specialization (`specializeInvariantCtors` + arm peeling!)
   let m6 = mkSpecClosMod
-  let (m6Out, st6) = inlineModuleWithStats (modTEnv m6) m6
+  (m6Out, st6) <- inlineFixture m6
   _ <- assertOk "verify closure specialization post-Inline" (verMod PhPostDefunc m6Out)
   fn6 <- findFn "spec_entry" m6Out
   (v6Pre, _)  <- evalFn m6    "spec_entry" [VBits W64 Signed 10, VBits W64 Signed 4] emptyHeap
   (v6Post, _) <- evalFn m6Out "spec_entry" [VBits W64 Signed 10, VBits W64 Signed 4] emptyHeap
-  c6 <- assertEq "Inline closure specialization creates unboxed __sp0 (0 OpCon in entry) & Eval parity == 50"
+  c6 <- assertEq "Inline specializes the closure without allocating it and preserves the result 50"
           (True, 0, VBits W64 Signed 50, VBits W64 Signed 50)
           (st6.specsCreated >= 1, countOp OpCon fn6, v6Pre, v6Post)
 
   -- 7. Non-escaping memo inlining (`inlineNonEscapingMemos`)
   let m7 = mkNonEscapingMemoMod
-  let (m7Out, st7) = inlineModuleWithStats (modTEnv m7) m7
+  (m7Out, st7) <- inlineFixture m7
   _ <- assertOk "verify non-escaping memo post-Inline" (verMod PhPostDefunc m7Out)
   fn7 <- findFn "force_local" m7Out
   (v7Pre, _)  <- evalFn m7    "force_local" [VBits W64 Signed 7] emptyHeap
@@ -475,7 +486,7 @@ runInlineAndStrWriterSuite = do
   c9 <- assertEq "StrWriter tailAcc lowers to TBuilder + SymStrPut* + SymStrFreeze & full pipeline + Eval parity"
           (1, 0, True, 0, True, VStr "!abababab", VStr "!abababab", 1)
           (sw9.tailAccLowered, countExtSym (== SymStrConcat) sw9Fn, countExtSym isStrPutSym sw9Fn >= 1,
-           countExtSym (== SymStrConcat) wr9Fn, hasFreeze9, v9Pre, v9Post, pipe9.stats.strWriterStats.tailAccLowered)
+           countExtSym (== SymStrConcat) wr9Fn, hasFreeze9, v9Pre, v9Post, (pipelineStats pipe9).strWriterStats.tailAccLowered)
 
   -- 10. StrWriter Pass 2 — Self-recursive StrConcat builder + full runMiddleEnd!
   let m10 = mkSelfRecStrMod
@@ -490,11 +501,11 @@ runInlineAndStrWriterSuite = do
   c10 <- assertEq "StrWriter selfRec lowers to TBuilder + SymStrPut* + SymStrFreeze & full pipeline + Eval parity"
            (1, 0, True, True, VStr "(((*)))", VStr "(((*)))", 1)
            (sw10.selfRecLowered, countExtSym (== SymStrConcat) sw10Fn, countExtSym isStrPutSym sw10Fn >= 2,
-            hasFreeze10, v10Pre, v10Post, pipe10.stats.strWriterStats.selfRecLowered)
+            hasFreeze10, v10Pre, v10Post, (pipelineStats pipe10).strWriterStats.selfRecLowered)
 
   -- 11. Pure-arm Switch -> OpWhere if-conversion + Rewrite OpWhere -> AluMin!
   let m11 = mkIfConvMinMod
-  let (m11Inl, _) = inlineModuleWithStats (modTEnv m11) m11
+  (m11Inl, _) <- inlineFixture m11
   let (m11Rw, _)  = rewriteModuleWithStats m11Inl
   _ <- assertOk "verify if-convert + min post-Rewrite" (verMod PhPostDefunc m11Rw)
   fn11Inl <- findFn "min_i64" m11Inl

@@ -339,14 +339,14 @@ Show PhaseKind where
 
 ||| Hardware memory synchronization scope hierarchy.
 public export
-data MemScope
+data SyncScope
   = ScopeThread
   | ScopeGroup
   | ScopeDevice
   | ScopeSystem
 
 public export
-Eq MemScope where
+Eq SyncScope where
   ScopeThread == ScopeThread = True
   ScopeGroup  == ScopeGroup  = True
   ScopeDevice == ScopeDevice = True
@@ -354,7 +354,7 @@ Eq MemScope where
   _           == _           = False
 
 public export
-Show MemScope where
+Show SyncScope where
   show ScopeThread = "thread"
   show ScopeGroup  = "group"
   show ScopeDevice = "device"
@@ -406,32 +406,32 @@ data SyncEdge : Type where
   StageRingEdge :
     (channelId : Nat) ->
     (stages    : Nat) ->
-    (scope     : MemScope) ->
+    (scope     : SyncScope) ->
     SyncEdge
   TileScoreboardEdge :
     (boardId   : Nat) ->
     (tileCount : Nat) ->
-    (scope     : MemScope) ->
+    (scope     : SyncScope) ->
     (prodOrder : MemOrder) ->
     (consOrder : MemOrder) ->
     SyncEdge
   PeerEpochEdge :
     (peerRank  : Nat) ->
     (epochId   : Nat) ->
-    (scope     : MemScope) ->
+    (scope     : SyncScope) ->
     (prodOrder : MemOrder) ->
     (consOrder : MemOrder) ->
     SyncEdge
   IciRemoteDmaEdge :
     (linkId    : Nat) ->
     (semId     : Nat) ->
-    (scope     : MemScope) ->
+    (scope     : SyncScope) ->
     SyncEdge
   SparseCoreStreamEdge :
     (streamId  : Nat) ->
     (semId     : Nat) ->
     (dir       : SparseStreamDir) ->
-    (scope     : MemScope) ->
+    (scope     : SyncScope) ->
     SyncEdge
 
 public export

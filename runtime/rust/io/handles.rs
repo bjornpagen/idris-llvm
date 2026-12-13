@@ -108,7 +108,7 @@ pub(super) unsafe fn new_directory(dir: *mut libc::DIR) -> i64 {
     }
 }
 
-unsafe fn release(item: Slot) -> Result<(), i32> {
+unsafe fn release(item: Slot) -> Result<i32, i32> {
     unsafe {
         match item {
             Slot::File(channel) => return Channel::close(channel),
@@ -121,11 +121,11 @@ unsafe fn release(item: Slot) -> Result<(), i32> {
             }
             _ => {}
         }
-        Ok(())
+        Ok(0)
     }
 }
 
-unsafe fn free(handle: i64, item: Slot) -> Result<(), i32> {
+unsafe fn free(handle: i64, item: Slot) -> Result<i32, i32> {
     unsafe {
         at(handle as usize).write(Slot::Free(FREE));
         FREE = handle;
@@ -133,14 +133,17 @@ unsafe fn free(handle: i64, item: Slot) -> Result<(), i32> {
     }
 }
 
-pub(super) unsafe fn close(handle: i64, item: Slot) {
+pub(super) unsafe fn close(handle: i64, item: Slot) -> i64 {
     unsafe {
+        let child = matches!(item, Slot::File(c) if (*c).is_pipe());
         let result = free(handle, item);
         if let Slot::Directory(_, entry) = item {
             let _ = free(entry, slot(entry));
         }
-        output::check_pipe(result);
-        saved(result);
+        if !child {
+            output::check_pipe(result.map(|_| ()));
+        }
+        saved(result).map_or(NONE, i64::from)
     }
 }
 
@@ -184,7 +187,7 @@ unsafe extern "C" fn idris_rt_io_handle_free(handle: i64) {
         let item = slot(handle);
         match item {
             Slot::File(_) | Slot::Directory(_, _) | Slot::Times(_) | Slot::Owned(_) => {
-                close(handle, item)
+                close(handle, item);
             }
             _ => {}
         }

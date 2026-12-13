@@ -8,6 +8,7 @@
 module Front.Builder
 
 import Data.List
+import public Front.Lower.Premise
 import Data.SortedMap
 import Libraries.Data.IntMap
 import UOp.Arena
@@ -243,6 +244,19 @@ record FnBuilder where
   finishedRgnsRev : List RegionNode
   rgnStack        : RegionStack
   scopes          : ScopedTable
+  origins         : List (UOpId, Origin)
+
+export
+remember : Origin -> UOpId -> FnBuilder -> FnBuilder
+remember site uid = { origins $= ((uid, site) ::) }
+
+export
+rememberResult : Origin -> FnBuilder -> FnBuilder
+rememberResult site b = remember site b.nextNode b
+
+export
+sitesFor : Nat -> FnBuilder -> Sites -> Sites
+sitesFor fn b sites = foldl (\acc, (u, site) => (fn, u, site) :: acc) sites b.origins
 
 regionIsIsolated : RegionKind -> Bool
 regionIsIsolated RgnLambda     = True
@@ -277,7 +291,7 @@ allocParams rid slot ((ty, mode) :: rest) b =
 export
 initFnBuilder : String -> List (Ty, OwnershipMode) -> Ty -> (List UOpId, FnBuilder)
 initFnBuilder name params retTy =
-  let b0 = MkFnBuilder name params retTy 0 1 [] IntMap.empty [] (AtRoot (MkOpenRoot 0 [] [])) [[]]
+  let b0 = MkFnBuilder name params retTy 0 1 [] IntMap.empty [] (AtRoot (MkOpenRoot 0 [] [])) [[]] []
       (pIds, b1) = allocParams 0 0 params b0
   in (pIds, { rgnStack $= setCurParams (reverse pIds) } b1)
 

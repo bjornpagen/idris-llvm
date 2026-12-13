@@ -2,10 +2,11 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Exhaustive contract, differential `evalTyped == evalArena`, binary `.uir`
 ||| wire round-trip, negative verifier/Perceus rejection, and small-scope search
-||| test suite for the 45-op Scoped-Region UOp kernel.
+||| test suite for the Scoped-Region UOp kernel.
 module UOp.Main
 
 import Data.List
+import Data.String
 import System
 import UOp.Arena
 import UOp.Bits
@@ -322,9 +323,8 @@ runSmallScopeSearch as bs fs xs = goA as 0
     goA [] cnt = Right cnt
     goA (a :: as') cnt = do c1 <- goB a bs cnt; goA as' c1
 
-runHw45Checks : Either String (List String)
-runHw45Checks = do
-  r72h <- assertEq "closed opcode count == 45" (the Nat 45) (length UOp.Op.allOps)
+runHardwareChecks : Either String (List String)
+runHardwareChecks = do
   let mxf4BlockTy : Ty = TVec 16 (TPacked4 P4E2M1)
   r72i <- assertEq "TVec 16 (TPacked4 P4E2M1) layout == 16 bytes" (the Nat 16) (tySizeAlign mxf4BlockTy).byteSize
   let lop3Res : Either MachineFault Val
@@ -333,12 +333,11 @@ runHw45Checks = do
   r72j <- assertEq "AluLop3 0xEA eval ((a & b) | c)"
             (the (Either MachineFault Val) (Right (VBits W32 Unsigned 0xC0FF)))
             lop3Res
-  r72k <- assertEq "OpMma/OpShuffle/OpAsyncCopy RoleStmt & never hash-consed" True
-            (opRole OpMma == RoleStmt && not (opCanHashCons OpMma)
-             && opRole OpShuffle == RoleStmt && not (opCanHashCons OpShuffle)
+  r72k <- assertEq "OpShuffle/OpAsyncCopy RoleStmt & never hash-consed" True
+            (opRole OpShuffle == RoleStmt && not (opCanHashCons OpShuffle)
              && opRole OpAsyncCopy == RoleStmt && not (opCanHashCons OpAsyncCopy))
   let hwFn : FnGraph
-      hwFn = MkFnGraph "hw_3in_wire"
+      hwFn = MkFnGraph "hardware_wire"
         [(mxf4BlockTy, Borrow), (mxf4BlockTy, Borrow), (TF32, Borrow), (TInt W32 Unsigned, Borrow), (TInt W64 Signed, Borrow)]
         TF32 0
         [ MkUOpNode 0 0 mxf4BlockTy         0 []              (InstParam 0 Borrow)
@@ -346,24 +345,23 @@ runHw45Checks = do
         , MkUOpNode 2 0 TF32                0 []              (InstParam 2 Borrow)
         , MkUOpNode 3 0 (TInt W32 Unsigned) 0 []              (InstParam 3 Borrow)
         , MkUOpNode 4 0 (TInt W64 Signed)   0 []              (InstParam 4 Borrow)
-        , MkUOpNode 5 0 TF32                0 [0, 1, 2, 3, 3] (InstMma Mma16x8x64 MmaMxf4F32)
-        , MkUOpNode 6 0 TF32                0 [5, 3]          (InstShuffle ShflXor)
-        , MkUOpNode 7 0 THandle             0 [0, 1, 4]       (InstAsyncCopy CopyTma2D)
-        , MkUOpNode 8 0 TUnit               0 []              (InstBarrier ScopeCta)
-        , MkUOpNode 9 0 (TInt W32 Unsigned) 0 [3, 3, 3]       (InstAlu (AluLop3 0xEA))
-        , MkUOpNode 10 0 TUnit               0 [6]             InstReturn
+        , MkUOpNode 5 0 TF32                0 [2, 3]          (InstShuffle ShflXor)
+        , MkUOpNode 6 0 THandle             0 [0, 1, 4]       (InstAsyncCopy CopyTma2D)
+        , MkUOpNode 7 0 TUnit               0 []              (InstBarrier ScopeCta)
+        , MkUOpNode 8 0 (TInt W32 Unsigned) 0 [3, 3, 3]       (InstAlu (AluLop3 0xEA))
+        , MkUOpNode 9 0 TUnit               0 [5]             InstReturn
         ]
-        [MkRegionNode 0 Nothing RgnFnBody [0, 1, 2, 3, 4] [5, 6, 7, 8] 10]
-  _ <- assertRight "verify hw_3in_wire" (verifyFn PhPostDefunc emptyTypeEnv [] hwFn)
-  hwDec <- assertRight "decode hw_3in_wire" (decodeFn (encodeFn hwFn))
-  r72l <- assertEq "OpMma/OpShuffle/OpAsyncCopy/AluLop3/TVec wire roundtrip" True (hwFn == hwDec)
-  Right [r72h, r72i, r72j, r72k, r72l]
+        [MkRegionNode 0 Nothing RgnFnBody [0, 1, 2, 3, 4] [5, 6, 7] 9]
+  _ <- assertRight "verify hardware_wire" (verifyFn PhPostDefunc emptyTypeEnv [] hwFn)
+  hwDec <- assertRight "decode hardware_wire" (decodeFn (encodeFn hwFn))
+  r72l <- assertEq "OpShuffle/OpAsyncCopy/AluLop3/TVec wire roundtrip" True (hwFn == hwDec)
+  Right [r72i, r72j, r72k, r72l]
 
 checkPrimitives : Either String (List String)
 checkPrimitives = do
   -- 0. Compile-time proof witnesses & bitvector edge cases (matching Inline.h!)
-  r0 <- assertEq "op count == 45 (<= 45 hard cap)" 45 (length UOp.Op.allOps)
-  r1 <- assertEq "all 45 opcodes distinct" True allOpCodesDistinct
+  r0 <- assertEq "closed opcode count" 44 (length UOp.Op.allOps)
+  r1 <- assertEq "all opcodes distinct" True allOpCodesDistinct
   r2 <- assertEq "W8 unsigned wrap 255 + 1 == 0" 0 (bitAdd W8 255 1)
   r3 <- assertEq "W8 signed INT_MIN / -1 wraps to (INT_MIN, 0)" (128, 0) (bitEuclidDivMod W8 128 255)
   r4 <- assertEq "W64 Euclidean mod (-7) 3 == 2" 2 (bitEuclidMod W64 (-7) 3)
@@ -612,6 +610,25 @@ checkWire = do
   r72d <- assertEq "wire string round-trip (empty + ASCII + punctuation)"
             (Right ("hello:uir/v1!", [0xFF]))
             (decodeString (encodeString "hello:uir/v1!" ++ [0xFF]))
+  r72d2 <- assertEq "ASCII codec escapes quotes, backslashes, newlines, and control chars"
+             "\\\"\\\\\\n\\a\\0\\x01"
+             (escapeUirString "\"\\\n\a\0\x01")
+  let childBeforeParentFn =
+        MkFnGraph "codec_order" [(TBool, Owned)] TStr 1
+          [ MkUOpNode 0 0 TBool 1 [] (InstParam 0 Owned)
+          , MkUOpNode 1 0 TStr  0 [] (InstConst (CStr "a\nb"))
+          , MkUOpNode 2 0 TUnit 0 [1] InstReturn
+          , MkUOpNode 3 0 TUnit 1 [0] (InstSwitch [(1, 0)] 0)
+          ]
+          [ MkRegionNode 0 (Just 1) RgnSwitchArm [] [1] 2
+          , MkRegionNode 1 Nothing  RgnFnBody    [0] [] 3
+          ]
+      printedCodec = printFn childBeforeParentFn
+      headers = filter (isPrefixOf (unpack "  r") . unpack) (lines printedCodec)
+      parentFirst = headers == ["  r1[fn](v0):", "  r0[arm]^r1():"]
+      escOk = isInfixOf (unpack "const \"a\\nb\"") (unpack printedCodec)
+  r72d3 <- assertEq "ASCII codec prints parent region before child and escapes strings"
+             True (parentFirst && escOk)
 
   -- 15. UIRModule (`UIRM\x01`) wire round-trip & hardware target geometry checks
   let sampleMod = MkUIRModule "hello" [(1, [[], [TInt W64 Signed, TSum 1]])]
@@ -622,7 +639,7 @@ checkWire = do
             [(1, TSum 1), (3, TStr), (0, TInt W64 Signed), (2, TF32)]
             (dmpSortFields [(0, TInt W64 Signed), (1, TSum 1), (2, TF32), (3, TStr)])
   r72g <- assertEq "Rangeify tile split (tile=32, idx=100) == (3, 4)" (3, 4) (divModTile 31 100)
-  Right [r72a, r72b, r72c, r72d, r72e, r72f, r72g]
+  Right [r72a, r72b, r72c, r72d, r72d2, r72d3, r72e, r72f, r72g]
   where
     checkLebCases : List (Nat, Nat) -> Either String String
     checkLebCases [] = Right "PASS: compact LEB128 exact byte lengths & round-trips (0..2^21)"
@@ -651,8 +668,8 @@ runSuite = do
   structure <- checkStructure
   ownership <- checkOwnership
   wire <- checkWire
-  -- 15b. Closed 45-op 3-Out/3-In hardware-aligned IR & type layout contracts
-  hwLines <- runHw45Checks
+  -- 15b. Hardware IR & type layout contracts
+  hwLines <- runHardwareChecks
 
   -- 16. Small-scope exhaustive differential + wire + rewrite search (5 * 5 * 2 * 4 = 200 cases!)
   searchCount <- runSmallScopeSearch [0, 1, -1, 42, 9223372036854775807] [0, 1, -1, 7, -9223372036854775808] [False, True] [0, 1, -5, 1000]
@@ -668,7 +685,7 @@ runSuite = do
 public export
 main : IO ()
 main = do
-  putStrLn "=== idris-llvm 45-Op Airtight Scoped-Region UOp Kernel Verification ==="
+  putStrLn "=== idris-llvm Scoped-Region UOp Kernel Verification ==="
   putStrLn ""
   putStrLn "--- Sample lossless .uir output (keep_odd_trmc) ---"
   putStr (printFn (lowerToArena fnKeepOddTRMC))

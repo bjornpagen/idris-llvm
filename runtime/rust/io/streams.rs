@@ -7,7 +7,7 @@
 
 use super::{
     BUFFER_SIZE, Gathered, Slot, fail, memory, output,
-    platform::{self, Access},
+    platform::{self, OpenFile},
     slot,
 };
 use core::{
@@ -16,8 +16,7 @@ use core::{
 };
 
 struct State {
-    fd: i32,
-    access: Access,
+    file: OpenFile,
     writing: bool,
     ended: bool,
     failed: bool,
@@ -26,10 +25,9 @@ struct State {
 }
 
 impl State {
-    const fn new(fd: i32, access: Access) -> Self {
+    const fn new(file: OpenFile) -> Self {
         Self {
-            fd,
-            access,
+            file,
             writing: false,
             ended: false,
             failed: false,
@@ -45,25 +43,29 @@ pub(super) struct Channel {
 }
 
 static mut INPUT: Channel = Channel {
-    state: State::new(libc::STDIN_FILENO, Access::Read),
+    state: State::new(OpenFile::STDIN),
     data: MaybeUninit::uninit(),
 };
 
 impl Channel {
-    pub(super) unsafe fn open(fd: i32, access: Access) -> *mut Self {
+    pub(super) unsafe fn open(file: OpenFile) -> *mut Self {
         unsafe {
             let channel = memory::allocate(mem::size_of::<Self>()).cast::<Self>();
-            (&raw mut (*channel).state).write(State::new(fd, access));
+            (&raw mut (*channel).state).write(State::new(file));
             channel
         }
     }
 
-    pub(super) unsafe fn close(channel: *mut Self) -> Result<(), i32> {
+    pub(super) fn is_pipe(&self) -> bool {
+        self.state.file.is_pipe()
+    }
+
+    pub(super) unsafe fn close(channel: *mut Self) -> Result<i32, i32> {
         unsafe {
-            let fd = (*channel).state.fd;
             let result = (*channel).send_pending();
+            let file = (&raw const (*channel).state.file).read();
             memory::release(channel.cast());
-            result.and(platform::close(fd))
+            result.and(file.close())
         }
     }
 
@@ -84,17 +86,17 @@ impl Channel {
             return Ok(());
         }
         let n = mem::take(&mut self.state.len);
-        unsafe { platform::write_all(self.state.fd, self.data(), n) }
+        unsafe { platform::write_all(self.state.file.fd, self.data(), n) }
     }
 
     unsafe fn write(&mut self, p: *const u8, n: usize) -> Result<(), i32> {
-        if !self.state.access.writes() {
+        if !self.state.file.access.writes() {
             return Err(libc::EBADF);
         }
         if !self.state.writing {
             let ahead = self.unread();
-            if ahead != 0 && !platform::seek_back(self.state.fd, ahead) {
-                return unsafe { platform::write_all(self.state.fd, p, n) };
+            if ahead != 0 && !platform::seek_back(self.state.file.fd, ahead) {
+                return unsafe { platform::write_all(self.state.file.fd, p, n) };
             }
             self.state.writing = true;
             self.state.pos = 0;
@@ -103,7 +105,7 @@ impl Channel {
         if n > BUFFER_SIZE - self.state.len {
             self.send_pending()?;
             if n >= BUFFER_SIZE {
-                return unsafe { platform::write_all(self.state.fd, p, n) };
+                return unsafe { platform::write_all(self.state.file.fd, p, n) };
             }
         }
         unsafe {
@@ -141,7 +143,7 @@ impl Stream {
 
     pub(super) unsafe fn fd(self) -> i32 {
         match self {
-            Self::Channel(c) => unsafe { (*c).state.fd },
+            Self::Channel(c) => unsafe { (*c).state.file.fd },
             Self::Output => libc::STDOUT_FILENO,
             Self::Error => libc::STDERR_FILENO,
             Self::Closed => -1,
@@ -175,7 +177,11 @@ impl Stream {
 
     unsafe fn sent(self, result: Result<(), i32>) -> bool {
         if let Err(code) = result {
-            output::check_pipe(result);
+            // A child may stop reading early. Keep its failure on this
+            // stream so the caller can still wait for the child's status.
+            if !matches!(self, Self::Channel(c) if unsafe { (*c).is_pipe() }) {
+                output::check_pipe(result);
+            }
             unsafe {
                 self.failure(code);
             }
@@ -232,7 +238,7 @@ impl Stream {
                 fail(libc::EBADF);
                 return Err(());
             };
-            if !(*c).state.access.reads() {
+            if !(*c).state.file.access.reads() {
                 self.failure(libc::EBADF);
                 return Err(());
             }
@@ -249,7 +255,7 @@ impl Stream {
 
     unsafe fn receive(c: *mut Channel, p: *mut u8, n: usize) -> Result<usize, ()> {
         unsafe {
-            match platform::read_some((*c).state.fd, p, n) {
+            match platform::read_some((*c).state.file.fd, p, n) {
                 Ok(n) => {
                     (*c).state.ended = n == 0;
                     Ok(n)

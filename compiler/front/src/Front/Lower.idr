@@ -35,6 +35,7 @@ import Front.Lower.Types
 import Front.Prims.Types
 import Idris.Syntax
 import Libraries.Data.IntMap
+import Libraries.Data.List.SizeOf
 import Libraries.Data.StringMap
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
@@ -101,6 +102,37 @@ rejectSpec key err = do
   put LSt ({ fnMap $= insert key (SpecRejected err) } st)
   failE err
 
+-- The key contains closed, normalized data. Report the call before
+-- substitution so the recursive change remains visible to the caller.
+describeGrowth : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> {auto s : Ref Syn SyntaxInfo} ->
+                 Name -> ClosedTerm -> List StaticArg -> LocalEnv vs -> List (Term vs) ->
+                 Nat -> StaticArg -> StaticArg -> Core String
+describeGrowth nm ty sas env args slot prev next = do
+  st <- get LSt
+  let params = maybe [] names st.curFnTy
+      inner = minus (envSize env).size st.curFnArity
+      localName : Nat -> LocalVal -> ClosedTerm
+      localName i _ =
+        let name = if i < inner then Nothing else getAt (minus i inner) params
+        in Ref EmptyFC Bound (fromMaybe (UN Underscore) name)
+      start = "repeated specialization growth in " ++ show nm ++ ", slot " ++ show (S slot)
+           ++ " grew from " ++ show (staticArgSize prev) ++ " to " ++ show (staticArgSize next) ++ " term nodes"
+  Right (Just (param, arg)) <- specializationArg ty sas slot args | _ => pure start
+  term <- case closeUnderEnv localName env arg of
+    t@(Meta {}) => toResolvedNames t >>= normaliseTypeTerm
+    t => toFullNames t
+  pure (start ++ ". The call passes " ++ show param ++ " as " ++ show term ++ rankChange prev next)
+  where
+    names : Term vars -> List Name
+    names (Bind _ x (Pi {}) sc) = x :: names sc
+    names _ = []
+
+    rankChange : StaticArg -> StaticArg -> String
+    rankChange (SAStatic x) (SAStatic y) = case (shapeRank x, shapeRank y) of
+      (Just a, Just b) => ", growing it by " ++ show (minus b a) ++ " each round"
+      _ => ""
+    rankChange _ _ = ""
+
 mutual
   cbs : LowerCallbacks
   -- Partial applications evaluate their supplied arguments eagerly. Request
@@ -110,8 +142,8 @@ mutual
           (\fc, env, tm, tgt, b => lowerTail cbs fc env tm tgt b)
           (\fc, env, tm, ty, b => lowerExecIO cbs fc env tm ty b)
 
-  ensureFnMode : Bool -> FC -> Name -> List StaticArg -> LowerM FnInfo
-  ensureFnMode execIO fc fullN staticArgs = do
+  ensureFnMode : {0 vs : Scope} -> Bool -> FC -> Name -> List StaticArg -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
+  ensureFnMode execIO fc fullN staticArgs lenv args = do
     defs <- get Ctxt
     Just gdef <- lookupCtxtExact fullN defs.gamma
       | Nothing => failE (refuse RefUnsupported fc ("undefined function " ++ show fullN)
@@ -129,8 +161,11 @@ mutual
       Just (SpecResolved info) => ok info
       Just (SpecPending info)  => ok info
       Just (SpecRejected err)  => failE err
-      Nothing => case enterSpecialization (fromMaybe fc effUserFc) fullN staticArgs curStack of
-        Left err => rejectSpec key err
+      Nothing => case enterSpecialization fullN staticArgs curStack of
+        Left (slot, prev, next) => do
+          msg <- describeGrowth fullN gdef.type staticArgs lenv args slot prev next
+          rejectSpec key (refuse RefPolymorphism (fromMaybe fc effUserFc) msg
+                            "keep recursive type arguments stable and pass changing state as runtime data")
         Right active => case gdef.definition of
           PMDef _ pmArgs body =>
             bindL (classifyFnParams fc (length pmArgs) gdef.type staticArgs) $ \(pClasses, retTyTerm) =>
@@ -142,7 +177,7 @@ mutual
                              [(TUnit, Owned)] => ok (True, h.retTy)
                              _                => ok (False, rawRetTy)
                        _ => ok (False, rawRetTy)) $ \(isIOFn, retTy) =>
-              if execIO && not isIOFn then ensureFnMode False fc fullN staticArgs else do
+              if execIO && not isIOFn then ensureFnMode False fc fullN staticArgs lenv args else do
               let rtParams = concatMap (\case PRuntime t m _ _ => [(t, m)]
                                               PStaticCap _ ts => map (\t => (t, Owned)) ts
                                               _ => []) pClasses
@@ -185,12 +220,13 @@ mutual
                         coreLift (ignore $ fPutStrLn stderr ("[trace] while lowering " ++ key ++
                           " parameters=" ++ show pmArgs ++ " runtime=" ++ show rtParams ++ " at " ++ show fc))
                       rejectSpec key err
-                    Right term => do
+                    Right term@(_, _, builder) => do
                       case finishRoot term of
                         Left berr => rejectSpec key (ErrIO ("internal builder error in " ++ info.mangledName ++ ": " ++ show berr))
                         Right fg  => do
                           st3 <- get LSt
                           put LSt ({ fnMap $= insert key (SpecResolved info)
+                                   , premiseSites $= sitesFor info.fnIdx builder
                                    , fnGraphs $= insert (cast info.fnIdx) fg } st3)
                           ok info
           ForeignDef _ _ => rejectSpec key (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
@@ -451,7 +487,7 @@ exportWrapper fc i info =
 otherExports : FC -> Nat -> List Name -> List FnGraph -> LowerM (List FnGraph)
 otherExports _ _ [] acc = ok (reverse acc)
 otherExports fc i (name :: names) acc =
-  bindL (ensureFnMode False fc name []) $ \callee =>
+  bindL (ensureFnMode False fc name [] LNil []) $ \callee =>
   bindL (exportWrapper fc i callee) $ \wrapper =>
   otherExports fc (S i) names (wrapper :: acc)
 
@@ -484,9 +520,9 @@ lowerModule entry mainMod doTrace imports = do
         Program => map (map (const True)) (auditMain mainMod mainName mainDef))
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-          st0 = MkLowerState buf 0 empty empty emptyClosTable 0 empty empty NameMap.empty (mainMod :: buildMods) True False Nothing empty empty Nothing False doTrace Nothing 0 empty empty empty imports
+          st0 = MkLowerState buf 0 empty empty emptyClosTable 0 empty empty NameMap.empty (mainMod :: buildMods) True False Nothing empty empty Nothing False doTrace Nothing 0 empty empty empty [] imports
       ls <- newRef LSt st0
-      bindL (ensureFnMode execIO mainDef.location mainName []) $ \mainInfo =>
+      bindL (ensureFnMode execIO mainDef.location mainName [] LNil []) $ \mainInfo =>
         bindL (entryFunction entry mainDef.location mainInfo) $ \(root, wrappers) =>
         bindL lowerPendingPolySites $ \() => do
         when doTrace $ do
@@ -496,7 +532,7 @@ lowerModule entry mainMod doTrace imports = do
         do
           stFin <- get LSt
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
-              allFns  = values stFin.fnGraphs ++ wrappers
+              allFns  = attribute stFin.premiseSites (values stFin.fnGraphs ++ wrappers)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles doTrace mainDef.location stFin.sumInfos allFns of
             Left err => failE err

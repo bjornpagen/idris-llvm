@@ -123,6 +123,7 @@ mutual
         vRt <- hasRuntimeArg lenv val
         if vRt then pure True else hasRuntimeArg (LCons VErased lenv) sc
 
+export
 shapeRank : Term vs -> Maybe Nat
 shapeRank = go 0
   where

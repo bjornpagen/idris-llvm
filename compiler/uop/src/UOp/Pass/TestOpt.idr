@@ -370,8 +370,9 @@ runOptAndMemorySuite : Either String (List String)
 runOptAndMemorySuite = do
   -- 1. BuiltinSym ADT bijection & zero-string resolution
   let allOk = all (\s => symFromId (symId s) == Just s) allBuiltinSyms
-  o1 <- assertEq "BuiltinSym 116-ctor wire ID bijection & coreExtSyms count"
-          (True, 116, 116) (allOk, length allBuiltinSyms, length coreExtSyms)
+  o1 <- assertEq "BuiltinSym wire ID bijection and complete ABI table"
+          (True, the (List Nat) [0 .. 117], 118)
+          (allOk, map (.symId) coreExtSyms, length allBuiltinSyms)
   o2 <- assertEq "resolveBuiltinSym resolves strictly by ID with empty name (zero strings)"
           (Just SymBigAdd, Just SymNatFromBig, Just SymShardFork)
           (resolveBuiltinSym (symId SymBigAdd) "",

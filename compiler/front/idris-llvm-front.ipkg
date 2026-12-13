@@ -7,7 +7,7 @@ license = "0BSD"
 brief = "Idris 2 strict-subset frontend emitting target-bound UIRQ compilation requests"
 
 sourcedir = "src"
-depends = base, idris-llvm-checker, idris-llvm-pipeline
+depends = base, idris-llvm-checker, idris-llvm-pipeline, idris-linear, idris-array
 
 main = Front.Main
 executable = idris-llvm-front
@@ -15,6 +15,7 @@ executable = idris-llvm-front
 modules
   = Front.Diag
   , Front.Holes
+  , Front.Lower.Premise
   , Front.Builder
   , Front.Prims.Types
   , Front.Prims.Arith

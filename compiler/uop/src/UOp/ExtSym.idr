@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Single-source closed external runtime symbol ADT (`BuiltinSym`, IDs 0..115)
-||| with machine-checked wire-ID bijection and complete ABI/effect metadata.
+||| Closed runtime symbols with a checked wire-ID bijection and ABI metadata.
 module UOp.ExtSym
 
 import Data.List
@@ -107,7 +106,7 @@ public export
 extSymInvalidatesHeapReads : ExtSym -> Bool
 extSymInvalidatesHeapReads s = s.mem == MemWrite || s.flags.writesRc
 
-||| Closed 116-symbol runtime ABI algebra matching canonical wire IDs `0..115`.
+||| Closed runtime ABI. New symbols are appended to preserve existing IDs.
 ||| Compiler passes pattern-match `BuiltinSym` directly with zero string comparisons.
 public export
 data BuiltinSym
@@ -154,8 +153,9 @@ data BuiltinSym
   -- 109..115: String concatenation & typed builder append primitives
   | SymStrConcat
   | SymStrPutS | SymStrPutC | SymStrPutI | SymStrPutU | SymStrPutD | SymStrPutB
+  | SymIoPipeOpen | SymIoPipeClose
 
-||| Exact canonical wire ID (`0..115`) for each `BuiltinSym`.
+||| Canonical wire ID for each builtin.
 public export
 symId : BuiltinSym -> Nat
 symId SymIoPutStr                = 0
@@ -274,8 +274,10 @@ symId SymStrPutI                 = 112
 symId SymStrPutU                 = 113
 symId SymStrPutD                 = 114
 symId SymStrPutB                 = 115
+symId SymIoPipeOpen              = 116
+symId SymIoPipeClose             = 117
 
-||| Total decoder from canonical wire ID (`0..115`) to `BuiltinSym`.
+||| Decode a canonical wire ID.
 public export
 symFromId : Nat -> Maybe BuiltinSym
 symFromId 0   = Just SymIoPutStr
@@ -394,13 +396,15 @@ symFromId 112 = Just SymStrPutI
 symFromId 113 = Just SymStrPutU
 symFromId 114 = Just SymStrPutD
 symFromId 115 = Just SymStrPutB
+symFromId 116 = Just SymIoPipeOpen
+symFromId 117 = Just SymIoPipeClose
 symFromId _   = Nothing
 
 public export
 Eq BuiltinSym where
   a == b = symId a == symId b
 
-||| Machine-checked bijection theorem across all 116 canonical wire IDs.
+||| Every builtin decodes to itself.
 public export
 symIdRoundtrip : (s : BuiltinSym) -> symFromId (symId s) = Just s
 symIdRoundtrip SymIoPutStr                = Refl
@@ -519,6 +523,8 @@ symIdRoundtrip SymStrPutI                 = Refl
 symIdRoundtrip SymStrPutU                 = Refl
 symIdRoundtrip SymStrPutD                 = Refl
 symIdRoundtrip SymStrPutB                 = Refl
+symIdRoundtrip SymIoPipeOpen              = Refl
+symIdRoundtrip SymIoPipeClose             = Refl
 
 -- Compact ABI descriptor builders for canonical runtime symbols
 
@@ -567,6 +573,10 @@ public export
 ioW : BuiltinSym -> String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
 ioW s nm ps r = mkSym s nm ps r effIO MemWrite False defaultExtFlags
 
+-- A File can hold a child process. Both ways of closing it can wait.
+closeIO : BuiltinSym -> String -> Ty -> ExtSym
+closeIO s nm r = mkSym s nm [br THandle] r (joinEff effIO effWait) MemWrite False defaultExtFlags
+
 public export
 ioWAlloc : BuiltinSym -> String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
 ioWAlloc s nm ps r = mkSym s nm ps r effIO MemWrite True defaultExtFlags
@@ -587,7 +597,7 @@ public export
 stA : BuiltinSym -> String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
 stA s nm ps r = mkSym s nm ps r pureEff MemArgMemRead False flFold
 
-||| Single-source ABI, effect, and memory metadata for every `BuiltinSym` (`0..115`).
+||| ABI, effect and memory metadata for every builtin.
 public export
 builtinExtSym : BuiltinSym -> ExtSym
 builtinExtSym s@SymIoPutStr                = ioW s "idris_rt_io_put_str" [br TStr] TUnit
@@ -649,7 +659,9 @@ builtinExtSym s@SymIoReadBytes             = ioW s "idris_rt_io_read_bytes" [br 
 builtinExtSym s@SymIoWriteBytes            = ioW s "idris_rt_io_write_bytes" [br THandle, br TBuffer, br ti64, br ti64] ti64
 builtinExtSym s@SymIoEof                   = ioW s "idris_rt_io_eof" [br THandle] ti64
 builtinExtSym s@SymIoFileOpen              = ioW s "idris_rt_io_file_open" [br TStr, br TStr] THandle
-builtinExtSym s@SymIoFileClose             = ioW s "idris_rt_io_file_close" [br THandle] TUnit
+builtinExtSym s@SymIoFileClose             = closeIO s "idris_rt_io_file_close" TUnit
+builtinExtSym s@SymIoPipeOpen              = ioW s "idris_rt_io_pipe_open" [br TStr, br TStr] THandle
+builtinExtSym s@SymIoPipeClose             = closeIO s "idris_rt_io_pipe_close" ti64
 builtinExtSym s@SymIoFileError             = ioW s "idris_rt_io_file_error" [br THandle] ti64
 builtinExtSym s@SymIoFileErrno             = ioR s "idris_rt_io_file_errno" [] ti64
 builtinExtSym s@SymIoFileReadLine          = ioW s "idris_rt_io_file_read_line" [br THandle] THandle
@@ -751,6 +763,7 @@ allBuiltinSyms =
   , SymIoArrayLen
   , SymStrConcat
   , SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB
+  , SymIoPipeOpen, SymIoPipeClose
   ]
 
 public export

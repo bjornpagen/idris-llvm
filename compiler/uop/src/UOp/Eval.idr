@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Executable 45-op checked-heap + LIFO frame-stack reference semantics oracle
+||| Executable checked-heap + LIFO frame-stack reference semantics oracle
 ||| plus an independent direct evaluator (`evalTyped`) over `Typed.Region`.
 |||
 ||| Models the checked runtime contract directly:
@@ -1187,11 +1187,6 @@ mutual
                      Left f => Left (OutFault f h)
                      Right (oldV, h1) => evalStmts fuel prog fg rest (setVal uid oldV env1) h1
               Right _ => Left (OutFault (FaultTypeError "exchange expects (larr, i64, val)") h)
-          OpMma =>
-            case demandVals nodeBound fg nd.src env h of
-              Left f => Left (OutFault f h)
-              Right (_ :: _ :: acc :: _, env1) => evalStmts fuel prog fg rest (setVal uid acc env1) h
-              Right _ => Left (OutFault (FaultTypeError "mma expects [a, b, acc, ...]") h)
           OpArrayBuild =>
             case nd.arg of
               ArgArrayBuild _ bodyR =>
@@ -1799,13 +1794,13 @@ mutual
              Left f => (OutFault f h, st)
              Right (h1, st1) => evalRegionTypedS fuel st1 jEnv lEnv vEnv k h1
       _ => (OutFault (FaultTypeError "range expects i64") h, st)
-  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SReduce acOp _ extV initV body k) h =
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SReduce step _ extV initV body k) h =
     case lookupVar vEnv extV of
       VBits W64 Signed n =>
         let sn = toSigned W64 n
             iv = lookupVar vEnv initV
         in if sn <= 0 then evalRegionTypedS fuel st jEnv lEnv (ECons iv vEnv) k h
-           else case evalReduceTyped fuel st acOp 0 (cast sn) iv vEnv body h of
+           else case evalReduceTyped fuel st step.operation 0 (cast sn) iv vEnv body h of
              Left f => (OutFault f h, st)
              Right (resV, h1, st1) => evalRegionTypedS fuel st1 jEnv lEnv (ECons resV vEnv) k h1
       _ => (OutFault (FaultTypeError "reduce expects i64") h, st)
@@ -1877,8 +1872,6 @@ mutual
                      Right hRefilled => evalRegionTypedS fuel st1 jEnv lEnv vEnv k hRefilled
                  other => other
       _ => (OutFault (FaultTypeError "array_update expects (larr, i64)") h, st)
-  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SMma _ _ _ _ _ accV k) h =
-    evalRegionTypedS fuel st jEnv lEnv (ECons (lookupVar vEnv accV) vEnv) k h
   evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SShuffle _ _ valV _ k) h =
     evalRegionTypedS fuel st jEnv lEnv (ECons (lookupVar vEnv valV) vEnv) k h
   evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SAsyncCopy _ _ _ _ k) h =

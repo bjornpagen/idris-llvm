@@ -418,13 +418,19 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                   rwTargetTy RwReplace fallback = case callArgs of (_ :: _ :: yTm :: pTm :: _ :: _ :: _) => App fc (substStaticEnv lenv pTm) (substStaticEnv lenv yTm); _ => fallback
                   callMono : Maybe RewriteKind -> List StaticArg -> List (RtArg vars) -> ClosedTerm -> Core (Either FrontErr (UOpId, FnBuilder))
                   callMono mUntrustedRw sArgs rtTerms retT =
-                    bindL (cb.cbEnsureFn fc fullN sArgs) $ \fnInfo =>
-                    bindL (lowerRtArgList cb fc lenv rtTerms b0) $ \(aUids, b1) =>
+                    bindL (cb.cbEnsureFn fc fullN sArgs lenv callArgs) $ \fnInfo =>
+                    bindL (lowerRtArgList cb fc lenv rtTerms b0) $ \(aUids, raw) => do
+                      b1 <- case mUntrustedRw of
+                              Just _ => do
+                                st <- get LSt
+                                pure (if fnInfo.retTy /= TBig && isUserFC st.userMods fc
+                                        then rememberResult (Transport (fcToLoc fc)) raw else raw)
+                              Nothing => noteTransport gdef callArgs lenv raw
                       let (resUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1
                           checked = case mUntrustedRw of
                                       Just rwK => emitUntrustedFinCheck fc resUid (rwTargetTy rwK retT) fnInfo.retTy b2
                                       Nothing  => ok (resUid, b2)
-                      in bindL checked $ \(chkUid, b3) =>
+                      bindL checked $ \(chkUid, b3) =>
                            if isNil extraArgs then coerceUnionVal fc chkUid fnInfo.retTy expTy b3
                            else bindL (applyClosureArgs cb fc lenv chkUid fnInfo.retTy (Just retT) extraArgs b3) $ \(appUid, appTy, b4) =>
                                   coerceUnionVal fc appUid appTy expTy b4

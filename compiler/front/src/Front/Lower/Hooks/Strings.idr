@@ -314,9 +314,13 @@ ensureFinBoundFn fc bound = let loc = fcToLoc fc in
     (badA, b4) <- switchArm b3 (\bb => Right (InstCrash CrashPremiseFalse loc, [], bb))
     finishRootE (InstSwitch [(1, okA)] badA, [okB], b4)
 
+export
+closedNatBound : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe Integer)
+closedNatBound tm = evalClosedNat <$> normaliseFullTerm tm
+
 extractFinBound : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe Integer)
 extractFinBound rawTy = case unwindApp !(normaliseHead rawTy) of
-  (Ref _ (TyCon _) tn, [nTm]) => if classifyTyConName !(toFullNames tn) == Just STFin then evalClosedNat <$> normaliseFullTerm nTm else pure Nothing
+  (Ref _ (TyCon _) tn, [nTm]) => if classifyTyConName !(toFullNames tn) == Just STFin then closedNatBound nTm else pure Nothing
   _ => pure Nothing
 
 ||| When an untrusted `rewrite`/`replace` targets a fixed-bound `Fin N` (or a

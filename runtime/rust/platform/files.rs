@@ -22,7 +22,7 @@ impl Access {
         !matches!(self, Self::Read)
     }
 
-    pub(crate) unsafe fn open(self, path: *const c_char) -> Result<i32, i32> {
+    pub(crate) unsafe fn open(self, path: *const c_char) -> Result<OpenFile, i32> {
         let flags = match self {
             Self::Read => libc::O_RDONLY,
             Self::Truncate => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
@@ -31,13 +31,72 @@ impl Access {
             Self::Replace => libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
             Self::Extend => libc::O_RDWR | libc::O_CREAT | libc::O_APPEND,
         };
-        let fd = unsafe { libc::open(path, flags, 0o666i32) };
-        if fd < 0 { Err(errno()) } else { Ok(fd) }
+        let fd = unsafe { libc::open(path, flags | libc::O_CLOEXEC, 0o666i32) };
+        if fd < 0 {
+            return Err(errno());
+        }
+        Ok(OpenFile {
+            fd,
+            access: self,
+            pipe: None,
+        })
     }
 }
 
-pub(crate) fn close(fd: i32) -> Result<(), i32> {
-    status(unsafe { libc::close(fd) })
+// A child owns the descriptor until pclose reaps it. The channel does all
+// buffering through the descriptor and never mixes in stdio reads or writes.
+pub(crate) struct OpenFile {
+    pub(crate) fd: i32,
+    pub(crate) access: Access,
+    pipe: Option<ptr::NonNull<libc::FILE>>,
+}
+
+impl OpenFile {
+    pub(crate) const STDIN: Self = Self {
+        fd: libc::STDIN_FILENO,
+        access: Access::Read,
+        pipe: None,
+    };
+
+    pub(crate) unsafe fn pipe(command: *const c_char, mode: &[u8]) -> Result<Self, i32> {
+        let (access, mode) = match mode {
+            b"r" => (Access::Read, c"r"),
+            b"w" => (Access::Truncate, c"w"),
+            _ => return Err(libc::EINVAL),
+        };
+        let pipe =
+            ptr::NonNull::new(unsafe { libc::popen(command, mode.as_ptr()) }).ok_or_else(errno)?;
+        let fd = unsafe { libc::fileno(pipe.as_ptr()) };
+        if fd < 0 {
+            let error = errno();
+            unsafe { libc::pclose(pipe.as_ptr()) };
+            return Err(error);
+        }
+        Ok(Self {
+            fd,
+            access,
+            pipe: Some(pipe),
+        })
+    }
+
+    pub(crate) fn is_pipe(&self) -> bool {
+        self.pipe.is_some()
+    }
+
+    pub(crate) fn close(self) -> Result<i32, i32> {
+        let Some(pipe) = self.pipe else {
+            return status(unsafe { libc::close(self.fd) }).map(|()| 0);
+        };
+        let code = unsafe { libc::pclose(pipe.as_ptr()) };
+        if code < 0 {
+            Err(errno())
+        } else if libc::WIFEXITED(code) {
+            Ok(libc::WEXITSTATUS(code))
+        } else {
+            // A signal has no exit code. The child was reaped successfully.
+            Ok(-1)
+        }
+    }
 }
 
 pub(crate) fn seek_back(fd: i32, n: usize) -> bool {

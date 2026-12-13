@@ -132,7 +132,10 @@ classifySysFile "Error"       s = case s of "prim__error" => rt SymIoFileError; 
 classifySysFile "Permissions" s = if s == "prim__chmod" then rt SymIoFileChmod else Nothing
 classifySysFile "Process"     s = case s of
   "prim__flush" => rt SymIoFileFlush
-  "prim__popen" => hk refuseProc; "prim__pclose" => hk refuseProc; "prim__popen2" => hk refuseProc; _ => Nothing
+  "prim__popen" => rt SymIoPipeOpen
+  "prim__pclose" => rt SymIoPipeClose
+  "prim__popen2" => hk refuseProc
+  _ => Nothing
 classifySysFile "Virtual"     s = case s of "prim__stdin" => hk (HookConstI64 0); "prim__stdout" => hk (HookConstI64 1); "prim__stderr" => hk (HookConstI64 2); _ => Nothing
 classifySysFile "Buffer"      s = case s of
   "prim__readBufferData" => hk (HookBuf (BufFileIO SymIoReadBytes)); "prim__writeBufferData" => hk (HookBuf (BufFileIO SymIoWriteBytes)); _ => Nothing

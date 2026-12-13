@@ -98,6 +98,8 @@ const idris_rt_str * idris_rt_io_buffer_get_string(idris_rt_array *buffer, int64
 int64_t idris_rt_io_file_open(const idris_rt_str *path, const idris_rt_str *mode);
 // idr.io.file_close
 void idris_rt_io_file_close(int64_t file);
+int64_t idris_rt_io_pipe_open(const idris_rt_str *command, const idris_rt_str *mode);
+int64_t idris_rt_io_pipe_close(int64_t file);
 // idr.io.file_error
 int64_t idris_rt_io_file_error(int64_t handle);
 // idr.io.file_errno

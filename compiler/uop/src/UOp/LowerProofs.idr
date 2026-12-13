@@ -683,17 +683,17 @@ mutual
             s3 = stepLowerRegion r jEnv lEnv vEnv (u :: stmtsRev) k st2 s2.inv1
         in stepComp (stepComp s1 s2) s3
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SReduce acOp a ext initV body k) st inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SReduce step arithmetic ext initV body k) st inv
       with (buildSubRegionSpecs (Just r) RgnReduceBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st) proof eq1
     _ | (bR, st1)
-        with (allocStmt 0 a r [lookupVar vEnv ext, lookupVar vEnv initV] (InstReduce acOp bR) st1) proof eq2
+        with (allocStmt (encodeFpContract arithmetic) step.stateTy r [lookupVar vEnv ext, lookupVar vEnv initV] (InstReduce step bR) st1) proof eq2
       _ | (u, st2) =
         let s1 : StepPost ph st st1
             s1 = rewrite sym (pairSnd eq1) in
                  stepBuildSubRegionSpecs (Just r) RgnReduceBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st inv
             s2 : StepPost ph st1 st2
             s2 = rewrite sym (pairSnd eq2) in
-                 stepAllocStmt 0 a r [lookupVar vEnv ext, lookupVar vEnv initV] (InstReduce acOp bR) st1
+                 stepAllocStmt (encodeFpContract arithmetic) step.stateTy r [lookupVar vEnv ext, lookupVar vEnv initV] (InstReduce step bR) st1
                    (allPhasesAllowed ph OpReduce Refl Refl) () s1.inv1
             s3 = stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st2 s2.inv1
         in stepComp (stepComp s1 s2) s3
@@ -764,15 +764,6 @@ mutual
                      (allPhasesAllowed ph OpArrayUpdate Refl Refl) () sWrap.inv1
               s5 = stepLowerRegion r jEnv lEnv vEnv (u :: stmtsRev) k st4 s4.inv1
           in stepComp (stepComp sWrap s4) s5
-
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SMma sh dt accTy va vb vacc k) st inv
-      with (allocStmt 0 accTy r [lookupVar vEnv va, lookupVar vEnv vb, lookupVar vEnv vacc] (InstMma sh dt) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 accTy r [lookupVar vEnv va, lookupVar vEnv vb, lookupVar vEnv vacc] (InstMma sh dt) st
-                 (allPhasesAllowed ph OpMma Refl Refl) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SShuffle mode valTy vv vl k) st inv
       with (allocStmt 0 valTy r [lookupVar vEnv vv, lookupVar vEnv vl] (InstShuffle mode) st) proof eqA

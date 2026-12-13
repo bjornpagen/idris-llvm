@@ -63,7 +63,9 @@ unsafe extern "C" fn idris_rt_io_dir_open(path: *const Str) -> i64 {
 unsafe extern "C" fn idris_rt_io_dir_close(handle: i64) {
     unsafe {
         match slot(handle) {
-            item @ Slot::Directory(_, _) => handles::close(handle, item),
+            item @ Slot::Directory(_, _) => {
+                handles::close(handle, item);
+            }
             _ => fail(libc::EBADF),
         }
     }
@@ -115,10 +117,10 @@ unsafe extern "C" fn idris_rt_io_file_open(path: *const Str, mode: *const Str) -
             fail(libc::EINVAL);
             return NONE;
         };
-        let Some(fd) = saved(access.open(Gathered::c_text(path).c())) else {
+        let Some(file) = saved(access.open(Gathered::c_text(path).c())) else {
             return NONE;
         };
-        new_slot(Slot::File(Channel::open(fd, access)))
+        new_slot(Slot::File(Channel::open(file)))
     }
 }
 
@@ -126,10 +128,40 @@ unsafe extern "C" fn idris_rt_io_file_open(path: *const Str, mode: *const Str) -
 unsafe extern "C" fn idris_rt_io_file_close(handle: i64) {
     unsafe {
         match slot(handle) {
-            item @ Slot::File(_) => handles::close(handle, item),
+            item @ Slot::File(_) => {
+                handles::close(handle, item);
+            }
             Slot::Output => output::flush(),
             Slot::Input | Slot::Error => {}
             _ => fail(libc::EBADF),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_io_pipe_open(command: *const Str, mode: *const Str) -> i64 {
+    unsafe {
+        let mode = slice::from_raw_parts(Str::data(mode), (*mode).bytes);
+        output::flush();
+        let Some(file) = saved(platform::OpenFile::pipe(
+            Gathered::c_text(command).c(),
+            mode,
+        )) else {
+            return NONE;
+        };
+        new_slot(Slot::File(Channel::open(file)))
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_io_pipe_close(handle: i64) -> i64 {
+    unsafe {
+        match slot(handle) {
+            item @ Slot::File(channel) if (*channel).is_pipe() => handles::close(handle, item),
+            _ => {
+                fail(libc::EBADF);
+                NONE
+            }
         }
     }
 }

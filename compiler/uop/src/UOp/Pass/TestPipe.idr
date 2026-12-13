@@ -3,14 +3,11 @@
 ||| End-to-end verification suite for `UOp.Pass.Tail` (`NF_MUST_TAIL`,
 ||| self-tail loops, TRMC `OpHole`+`OpLoop`, `AccumLoop`) and
 ||| `UOp.Pass.Pipeline` (`Defunc -> Rewrite -> Layout -> Borrow -> Perceus -> Tail`),
-||| including a multi-function `UIRM\x01` demo for direct native LLVM emission.
+||| including a binary round trip of the verified module after frame lowering.
 module UOp.Pass.TestPipe
 
 import Data.Bits
-import Data.Buffer
 import Data.List
-import System.File
-import System.File.Buffer
 import UOp.Arena
 import UOp.Bits
 import UOp.Eval
@@ -387,12 +384,12 @@ runTailAndPipelineSuite = do
 
   -- 2. Full end-to-end pure Idris 2 middle-end pipeline on 10-function realistic demo!
   let demoPre = mkFullPipelineDemoMod
-  plan <- assertOk "prepare the 10-function module" (prepareMiddleEnd False targetAppleM6 demoPre)
+  plan <- assertOk "prepare the 10-function module" (prepareMiddleEnd targetAppleM6 demoPre)
   let demoMemory = (memoryProgram plan).mod
   pipeRes <- assertOk "lower frames" (finishMiddleEnd plan)
-  let demoPost = pipeRes.postTail.mod
+  let demoPost = emissionModule pipeRes
       uirmBytes = encodeModule demoPost
-  let st = pipeRes.stats
+      st = pipelineStats pipeRes
 
   -- Verify EVERY SINGLE PASS (Defunc, Inline, Rewrite, Arrays, StaticPromote, Memory, Tail, Frames) fired!
   t3 <- assertEq "Pipeline Defunc lowered lambda+apply & Inline inlined single-use helpers"
@@ -508,33 +505,3 @@ runTailAndPipelineSuite = do
            (sumV, hClean2.liveAllocCount, inlinedRetired)
 
   Right [t1, t2, t3, t4, t5, t6, t6a, t6b, t6c, t7, t8, t9, t10, t11, t12, t13, t14, t14a, t14b, t15, t16]
-
--- Binary UIRM\x01 writer (works identically on Chez AND native idris-llvm)
-
-writeBytesRaw : String -> List Bits8 -> IO (Either String ())
-writeBytesRaw path bytes = do
-  let len = cast {to = Int} (length bytes)
-  Just buf <- newBuffer len
-    | Nothing => pure (Left ("failed to allocate " ++ show len ++ "-byte buffer"))
-  fillBuf buf 0 bytes
-  Right () <- writeBufferToFile path buf len
-    | Left (ferr, _) => pure (Left ("failed writing " ++ path ++ ": " ++ show ferr))
-  pure (Right ())
-  where
-    fillBuf : Buffer -> Int -> List Bits8 -> IO ()
-    fillBuf _ _ []            = pure ()
-    fillBuf buf idx (b :: bs) = setBits8 buf idx b >> fillBuf buf (idx + 1) bs
-
-||| Compile `mkFullPipelineDemoMod` through the complete pure Idris 2 middle-end
-||| (`UOp.Pass.Pipeline.compileMiddleEndToUirm`) and write the verified `PhPostFrames`
-||| `UIRM\x01` binary file to `outPath` for direct LLVM codegen.
-public export
-emitDemoUirm : String -> IO (Either String String)
-emitDemoUirm outPath =
-  case compileMiddleEndToUirm targetAppleM6 mkFullPipelineDemoMod of
-    Left err => pure (Left (show err))
-    Right (bytes, res) => do
-      Right () <- writeBytesRaw outPath bytes
-        | Left ioErr => pure (Left ioErr)
-      pure (Right ("WROTE " ++ show (length bytes) ++ " bytes UIRM v1 to " ++ outPath
-                   ++ " | " ++ show res.stats))
