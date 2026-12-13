@@ -239,41 +239,63 @@ ensureSumReleaseChildrenHelper mod si = do
 sccPopName : String
 sccPopName = "__idris_release_scc_pop"
 
--- Only siblings waiting for another child need storage. A suspended
--- release owns one cell and the step that knows its layout.
+-- A singleton component knows the next step even after a sibling pops.
+-- Only a mutual component carries a step through the cursor and frames.
+data Step a = Fixed Nat | Stored a
+
+stepShape : ReleaseGroup -> Step ()
+stepShape g = case g.members of
+  [si] => Fixed si.sumId
+  _ => Stored ()
+
+export
+needsSharedPop : ReleaseGroup -> Bool
+needsSharedPop g = case stepShape g of
+  Fixed _ => False
+  Stored _ => isJust g.stepGroup
+
+mapStored : Step a -> (a -> ST s b) -> ST s (Step b)
+mapStored (Fixed sid) _ = pure (Fixed sid)
+mapStored (Stored x) f = do y <- f x; pure (Stored y)
+
+frameBytes : Step a -> Nat
+frameBytes (Fixed _) = 8
+frameBytes (Stored _) = 16
+
 record PendingRelease where
   constructor Pending
   cell : LlvmVal
-  step : LlvmVal
+  step : Step LlvmVal
 
-frameBytes : Nat
-frameBytes = 16
+resume : EmitCtx s -> Step LlvmVal -> List LlvmVal -> ST s ()
+resume ctx (Fixed sid) = emitMustTailVoid ctx (sumSccStepName sid)
+resume ctx (Stored fp) = emitMustTailIndirectVoid ctx fp
 
 pushRelease : EmitCtx s -> PendingRelease -> ST s ()
 pushRelease ctx item = do
   push <- declRt ctx.mod "idris_rt_frame_push" lPtr [lI64] EffDefault False False False
-  frame <- emitCall ctx CCC lPtr push [ci64 frameBytes]
+  frame <- emitCall ctx CCC lPtr push [ci64 (frameBytes item.step)]
   storeAt ctx item.cell frame 0 8
-  storeAt ctx item.step frame 8 8
+  _ <- mapStored item.step (\fp => storeAt ctx fp frame 8 8)
+  pure ()
 
-popRelease : EmitCtx s -> ST s PendingRelease
-popRelease ctx = do
+popRelease : EmitCtx s -> Step () -> LlvmVal -> ST s ()
+popRelease ctx shape cnt = do
+  let bytes = frameBytes shape
   topFn <- declRt ctx.mod "idris_rt_frame_top" lPtr [] EffDefault False False False
   popFn <- declRt ctx.mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False
   top <- emitCall ctx CCC lPtr topFn []
-  frame <- gep8Signed ctx top (negate (cast frameBytes))
+  frame <- gep8Signed ctx top (negate (cast bytes))
   cell <- loadAt ctx lPtr frame 0 8
-  step <- loadAt ctx lPtr frame 8 8
-  _ <- emitCall ctx CCC lVoid popFn [ci64 frameBytes]
-  pure (Pending cell step)
+  step <- mapStored shape (\_ => loadAt ctx lPtr frame 8 8)
+  _ <- emitCall ctx CCC lVoid popFn [ci64 bytes]
+  rem <- emitBinOpFlags ctx "sub" "nsw" cnt (ci64 1)
+  resume ctx step [cell, rem]
 
 emitSccPop : ModCtx s -> ST s ()
 emitSccPop mod = do
   _ <- emitHelperFn mod sccPopName lVoid "" [(lPtr, ""), (lI64, "")] CCTail False True (\ctx, args => case args of
-    [_, cnt] => do
-      item <- popRelease ctx
-      rem <- emitBinOpFlags ctx "sub" "nsw" cnt (ci64 1)
-      emitMustTailIndirectVoid ctx item.step [item.cell, rem]
+    [_, cnt] => popRelease ctx (Stored ()) cnt
     _ => emitRetVoid ctx)
   pure ()
 
@@ -282,35 +304,36 @@ emitSccPop mod = do
 record Cursor where
   constructor MkCursor
   nextCell : LlvmVal
-  nextStep : LlvmVal
+  nextStep : Step LlvmVal
   depth : LlvmVal
 
-cursorFor : EmitCtx s -> STRef s (Maybe Cursor) -> ST s Cursor
-cursorFor ctx cache = do
+cursorFor : EmitCtx s -> Step () -> STRef s (Maybe Cursor) -> ST s Cursor
+cursorFor ctx shape cache = do
   Just cursor <- readSTRef cache
     | Nothing => do
         c <- emitEntryAlloca ctx "nc" lPtr 0
-        f <- emitEntryAlloca ctx "ns" lPtr 0
+        f <- mapStored shape (\_ => emitEntryAlloca ctx "ns" lPtr 0)
         n <- emitEntryAlloca ctx "np" lI64 0
         let cursor = MkCursor c f n
         writeSTRef cache (Just cursor)
         pure cursor
   pure cursor
 
-emitSumSccStep : ModCtx s -> Nat -> SumLayoutInfo -> ST s ()
-emitSumSccStep mod myGrp si = do
+emitSumSccStep : ModCtx s -> Nat -> Step () -> SumLayoutInfo -> ST s ()
+emitSumSccStep mod myGrp shape si = do
   _ <- emitHelperFn mod (sumSccStepName si.sumId) lVoid "" [(lPtr, cellArgAttrs 8), (lI64, "")] CCTail False True (\ctx, args =>
     case args of [c, p] => emitStepBody ctx c p; _ => emitRetVoid ctx)
   pure ()
   where
     emitMultiScc : EmitCtx s -> Cursor -> LlvmVal -> LlvmVal ->
                    CtorLayout -> List (ReleaseEdge, LlvmVal) ->
-                   (LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> ST s ()) -> ST s ()
+                   (LlvmVal -> Step LlvmVal -> LlvmVal -> LlvmVal -> ST s ()) -> ST s ()
     emitMultiScc ctx (MkCursor ncS nsS npS) curCell initPushed cl fields tailOrPop = do
-      storeAt ctx nullPtr ncS 0 0; storeAt ctx nullPtr nsS 0 0; storeAt ctx initPushed npS 0 0
+      storeAt ctx nullPtr ncS 0 0
+      _ <- mapStored nsS (\slot => storeAt ctx nullPtr slot 0 0)
+      storeAt ctx initPushed npS 0 0
       let enqueue : LlvmVal -> Nat -> Bool -> ST s ()
           enqueue v cSid mayPrev = do
-            let chFn = mkConst lPtr (llvmGlobalRef (sumSccStepName cSid))
             mChSi <- lookupSum mod cSid
             emitOnSumHeap ctx v mChSi "scc.h" $ do
               isL <- emitLastCellFast ctx v
@@ -318,10 +341,12 @@ emitSumSccStep mod myGrp si = do
                 whenST mayPrev $ do
                   prev <- loadAt ctx lPtr ncS 0 0; hasP <- emitICmp ctx "ne" prev nullPtr
                   emitIfTrue ctx hasP "scc.sp" $ do
-                    ps <- loadAt ctx lPtr nsS 0 0
+                    ps <- mapStored nsS (\slot => loadAt ctx lPtr slot 0 0)
                     pushRelease ctx (Pending prev ps)
                     oldNp <- loadAt ctx lI64 npS 0 0; newNp <- emitBinOp ctx "add" oldNp (ci64 1); storeAt ctx newNp npS 0 0
-                storeAt ctx v ncS 0 0; storeAt ctx chFn nsS 0 0
+                storeAt ctx v ncS 0 0
+                _ <- mapStored nsS (\slot => storeAt ctx (mkConst lPtr (llvmGlobalRef (sumSccStepName cSid))) slot 0 0)
+                pure ()
       let goFields : Bool -> List (ReleaseEdge, LlvmVal) -> ST s ()
           goFields _ [] = pure ()
           goFields mayPrev ((edge, fv) :: rest) = do
@@ -341,7 +366,9 @@ emitSumSccStep mod myGrp si = do
             goFields True rest
       goFields False fields
       freeSumCell ctx curCell si.sumId cl
-      nc <- loadAt ctx lPtr ncS 0 0; ns <- loadAt ctx lPtr nsS 0 0; np <- loadAt ctx lI64 npS 0 0
+      nc <- loadAt ctx lPtr ncS 0 0
+      ns <- mapStored nsS (\slot => loadAt ctx lPtr slot 0 0)
+      np <- loadAt ctx lI64 npS 0 0
       hasNc <- emitICmp ctx "ne" nc nullPtr; tailOrPop hasNc ns nc np
 
     emitStepBody : EmitCtx s -> LlvmVal -> LlvmVal -> ST s ()
@@ -350,16 +377,19 @@ emitSumSccStep mod myGrp si = do
       defBB <- mkBB ctx "def"; popOrRetBB <- mkBB ctx "pop.ret"; retBB <- mkBB ctx "ret"; popBB <- mkBB ctx "pop"
       setInsertPoint ctx popOrRetBB; (popPushedPhi, popPushed) <- createPhi ctx lI64 "pushed"
       isZ <- emitICmp ctx "eq" popPushed (ci64 0); emitCondBr ctx isZ retBB popBB
-      setInsertPoint ctx retBB; emitRetVoid ctx; setInsertPoint ctx popBB; emitMustTailVoid ctx sccPopName [nullPtr, popPushed]
+      setInsertPoint ctx retBB; emitRetVoid ctx; setInsertPoint ctx popBB
+      case shape of
+        Fixed _ => popRelease ctx shape popPushed
+        Stored _ => emitMustTailVoid ctx sccPopName [nullPtr, popPushed]
       setInsertPoint ctx defBB; freeTokCall ctx curCell; addPhiIncoming ctx popPushedPhi initPushed defBB; emitBr ctx popOrRetBB
       setInsertPoint ctx entryBB
       cache <- newSTRef (the (Maybe Cursor) Nothing)
-      let tailOrPop : LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> ST s ()
+      let tailOrPop : LlvmVal -> Step LlvmVal -> LlvmVal -> LlvmVal -> ST s ()
           tailOrPop cond fp cell pushed = do
             goBB <- mkBB ctx "scc.go"; curBB <- getInsertBlock ctx
             addPhiIncoming ctx popPushedPhi pushed curBB
             emitCondBr ctx cond goBB popOrRetBB; setInsertPoint ctx goBB
-            emitMustTailIndirectVoid ctx fp [cell, pushed]
+            resume ctx fp [cell, pushed]
       emitSumCtorFieldSwitch ctx curCell si "c" defBB (\cl => do
         children <- newSTRef (the (List (ReleaseEdge, LlvmVal)) [])
         forEachManagedField ctx curCell cl (\slot, fv => do
@@ -378,9 +408,9 @@ emitSumSccStep mod myGrp si = do
             layout <- lookupSum mod cSid
             dying <- emitIsDyingSum ctx fv layout
             freeSumCell ctx curCell si.sumId cl
-            tailOrPop dying (mkConst lPtr (llvmGlobalRef (sumSccStepName cSid))) fv initPushed
+            tailOrPop dying (Fixed cSid) fv initPushed
           fs => do
-            cursor <- cursorFor ctx cache
+            cursor <- cursorFor ctx shape cache
             emitMultiScc ctx cursor curCell initPushed cl fs tailOrPop)
 
 emitSumRelease : ModCtx s -> Maybe Nat -> SumLayoutInfo -> ST s ()
@@ -402,7 +432,7 @@ emitSumRelease mod groupId si = do
 
 public export
 emitSumReleases : ModCtx s -> Bool -> List ReleaseGroup -> ST s ()
-emitSumReleases mod hasSteps groups = do
+emitSumReleases mod hasSharedPop groups = do
   forEachST groups (\g => forEachST g.members (\si => do
     setBitST mod.sumReleaseKnown si.sumId
     whenJustST g.stepGroup (insertNatMap mod.sumSccGroup si.sumId)))
@@ -410,13 +440,13 @@ emitSumReleases mod hasSteps groups = do
                ShardSingle => mod
                _ => { helperVis := VisHidden } mod
   case mod.shardRole of
-    ShardMultiLeaf => whenST (any (isJust . stepGroup) groups) $ do
+    ShardMultiLeaf => whenST (any needsSharedPop groups) $ do
       _ <- declareHiddenExtern mod (MkExternDecl sccPopName "" "nounwind" lVoid [(lPtr, ""), (lI64, "")] True CCTail)
       pure ()
-    _ => whenST hasSteps (emitSccPop defs)
+    _ => whenST hasSharedPop (emitSccPop defs)
   forEachST groups (\g => do
     forEachST g.members (emitSumRelease defs g.stepGroup)
-    whenJustST g.stepGroup (\groupId => forEachST g.members (emitSumSccStep mod groupId)))
+    whenJustST g.stepGroup (\groupId => forEachST g.members (emitSumSccStep mod groupId (stepShape g))))
 
 public export emitReset : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
 emitReset = emitResetWith ensureSumReleaseChildrenHelper
