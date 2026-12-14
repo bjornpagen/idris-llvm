@@ -113,6 +113,14 @@ pub unsafe extern "C" fn idris_rt_ordered_attach(arg: *mut c_void) -> *mut Runne
         if shard.is_null() {
             return null_mut();
         }
+        // Admission must cover the dispatcher itself. A worker owns this
+        // slot from attachment until its thread has left the pull loop.
+        let r = &raw mut (*exchange(shard)).runner;
+        r.write(Runner {
+            dispatch: Dispatch::Worker(shard),
+            token: 0,
+            destination: Destination::Worker,
+        });
         let attached = idris_rt_reactor_attach() == 0;
         if !idris_rt_shard_ready(shard, attached) {
             if attached {
@@ -120,7 +128,7 @@ pub unsafe extern "C" fn idris_rt_ordered_attach(arg: *mut c_void) -> *mut Runne
             }
             return null_mut();
         }
-        runner(Dispatch::Worker(shard), Destination::Worker)
+        r
     }
 }
 
@@ -129,7 +137,6 @@ pub unsafe extern "C" fn idris_rt_ordered_leave(r: *mut Runner) {
     if !r.is_null() {
         unsafe {
             let Destination::Worker = take(r) else { libc::abort() };
-            idris_rt_release(r.cast());
             idris_rt_shard_detach();
         }
     }
@@ -300,11 +307,15 @@ const _: () = assert!(
     && core::mem::offset_of!(Addressed, result) == 24
 );
 
-// The primary owns this exchange through completion. The certified
-// register leaf cannot call a service or otherwise reenter the exchange.
+// A secondary uses only the runner. The primary also owns a register
+// through completion. Certified leaves cannot reenter the exchange.
 pub(super) struct Exchange {
     runner: Runner,
     item: Addressed,
+}
+
+unsafe fn exchange(shard: *mut Shard) -> *mut Exchange {
+    unsafe { (*(*shard).rt).slot((*shard).id).service.get().cast() }
 }
 
 // Idris indexes the service state before lending us a register. A logical
@@ -321,7 +332,7 @@ pub unsafe extern "C" fn idris_rt_addressed_begin(
 ) -> *mut Runner {
     unsafe {
         let shard = primary(slot, entry);
-        let exchange = (*(*slot)).service.get().cast::<Exchange>();
+        let exchange = exchange(shard);
         let r = &raw mut (*exchange).runner;
         let item = &raw mut (*exchange).item;
         let dispatch = if home < (*shard).count {
