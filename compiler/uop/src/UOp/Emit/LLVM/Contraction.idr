@@ -208,14 +208,14 @@ block part op i height tag j lanes =
       offsets = [0..minus height 1]
       rows = map (\r => v ++ ".r" ++ show r) offsets
       origins = zipWith (\r, off => "  " ++ r ++ " = add i64 " ++ i ++ ", " ++ show off) rows offsets
-      rhs = if reprIsTransposed op.desc.rhs.repr
-              then readLanes op.input lanes b op.desc.rhs.bufSlot j op.rhsPitch k
-              else readOperand op.input lanes b op.desc.rhs.bufSlot k (bound op.rhsPitch) j
+      rhs = if op.rhsTransposed
+              then readLanes op.input lanes b op.desc.rhsSlot j op.rhsPitch k
+              else readOperand op.input lanes b op.desc.rhsSlot k (bound op.rhsPitch) j
       term : String -> List String
       term = \r =>
         let a = r ++ ".lhs"
             (splat, x) = broadcast lanes a in
-        readOperand op.input 1 a op.desc.lhs.bufSlot r (bound op.lhsPitch) k ++ splat ++
+        readOperand op.input 1 a op.desc.lhsSlot r (bound op.lhsPitch) k ++ splat ++
         ["  " ++ r ++ ".acc.term = fmul " ++ ty ++ " " ++ x ++ ", " ++ b]
       write = \r => writeResult op lanes part r j
   in origins ++ reduce (tag ++ ".k") (bound op.inner) ty seed (map (++ ".acc") rows)

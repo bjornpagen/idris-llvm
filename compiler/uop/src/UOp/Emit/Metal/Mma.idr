@@ -23,29 +23,6 @@ import UOp.Types
 
 -- 1. Closed Format, Layout, and Boundary-Validated Plan Representations
 
-||| Closed input loading & matrix fragment format. Makes M2 native `bfloat`
-||| emulation unrepresentable by type; `FmtBf16ViaF16` is selected only on
-||| explicit `InputViaF16` opt-in on `GpuMetalM2`.
-public export
-data MmaInputFmt = FmtF32 | FmtF16 | FmtBf16Widen | FmtBf16ViaF16 | FmtBf16Native
-
-public export
-Eq MmaInputFmt where
-  FmtF32        == FmtF32        = True
-  FmtF16        == FmtF16        = True
-  FmtBf16Widen  == FmtBf16Widen  = True
-  FmtBf16ViaF16 == FmtBf16ViaF16 = True
-  FmtBf16Native == FmtBf16Native = True
-  _             == _             = False
-
-public export
-Show MmaInputFmt where
-  show FmtF32        = "f32"
-  show FmtF16        = "f16"
-  show FmtBf16Widen  = "bf16_widen"
-  show FmtBf16ViaF16 = "bf16_via_f16"
-  show FmtBf16Native = "bf16_native"
-
 ||| Closed hardware accumulator matrix format for Apple Metal `simdgroup_matrix`
 ||| and Metal 4 cooperative tensors. Selected strictly once at the boundary from
 ||| `resolveMmaAccumPolicy`:
@@ -124,15 +101,6 @@ castOutExpr OutF32  e = e
 castOutExpr OutF16  e = "half(" ++ e ++ ")"
 castOutExpr OutBF16 e = "bfloat(" ++ e ++ ")"
 
-||| Closed RHS storage layout parsed once from `CheckedContraction.rhsStorage`.
-data RhsLayout = RhsNormal | RhsTransposed | RhsBlockedN Nat
-
-record ParsedRhs where
-  constructor MkParsedRhs
-  layout    : RhsLayout
-  strideVal : Nat
-  alignedB  : Bool
-
 ||| Closed FMA contraction mode for Stage-1 online vocabulary chunk reductions.
 ||| The chunk contract controls the update expression.
 ||| - `FormBFmaAllowed`: emits hardware `fma(a, b, c)` in `idris_formb_*_fma`.
@@ -204,10 +172,7 @@ record MetalMmaPlanInfo where
   pA          : KernelParam
   pB          : KernelParam
   pC          : KernelParam
-  inFmt       : MmaInputFmt
   accFmt      : MmaAccFmt
-  rhsLay      : RhsLayout
-  rhsStride   : Nat
   alignedA    : Bool
   alignedB    : Bool
   kindPlan    : MmaKindPlan
@@ -215,20 +180,6 @@ record MetalMmaPlanInfo where
 require : Bool -> String -> Either String ()
 require True  _   = Right ()
 require False msg = Left msg
-
-parseInputFmt : MetalTier -> MmaInputRounding -> Ty -> Ty -> Either String MmaInputFmt
-parseInputFmt _          InputExact  TF32  TF32  = Right FmtF32
-parseInputFmt _          InputExact  TF16  TF16  = Right FmtF16
-parseInputFmt GpuMetalM2 InputExact  TBF16 TBF16 = Right FmtBf16Widen
-parseInputFmt GpuMetalM2 InputViaF16 TBF16 TBF16 = Right FmtBf16ViaF16
-parseInputFmt GpuMetalM6 InputExact  TBF16 TBF16 = Right FmtBf16Native
-parseInputFmt GpuMetalM6 InputViaF16 TBF16 TBF16 =
-  Left "Metal M6 native bfloat MMA refuses explicit InputViaF16 narrowing"
-parseInputFmt _          InputViaF16 aEl   bEl   =
-  Left ("InputViaF16 rounding is only valid for BF16xBF16 Metal MMA inputs (got "
-        ++ show aEl ++ " x " ++ show bEl ++ ")")
-parseInputFmt _          InputExact  aEl   bEl   =
-  Left ("unsupported Metal MMA input element types: " ++ show aEl ++ " x " ++ show bEl)
 
 parseOutFmt : Ty -> Either String MmaOutFmt
 parseOutFmt TF32  = Right OutF32
@@ -245,31 +196,33 @@ parseDenseStoreMode AccF16 outFmt  _       =
   Left ("Metal MMA AccExactF16 requires OutF16 output (got " ++ show outFmt
         ++ "); never silently widens to FP32")
 
--- The checked tile carries its exact storage pitch and accumulation policy.
--- Only the load width and Metal-specific output representation remain.
-rhsLayout : CheckedContraction -> ParsedRhs
-rhsLayout m = case m.rhsStorage of
-  CheckedRhsBlockedN bn => MkParsedRhs (RhsBlockedN bn) bn (natMod bn 2 == 0)
-  CheckedRhsStrided trans pitch =>
-    let aligned = case m.kind of
-          CkGateUpGeGlu offset => natMod offset 2 == 0
-          _ => True
-    in MkParsedRhs (if trans then RhsTransposed else RhsNormal) pitch
-                   (not trans && natMod pitch 2 == 0 && aligned)
+-- Blocked addressing advances K by the tile width. A transposed
+-- view reads by pitch and never uses adjacent column pair loads.
+rhsPitch : CheckedContraction -> Nat
+rhsPitch m = case m.rhsStorage of
+  RhsStrided _ pitch => pitch
+  RhsBlockedN width => width
+
+alignedRhs : CheckedContraction -> Bool
+alignedRhs m = case m.rhsStorage of
+  RhsStrided True _ => False
+  _ => natMod (rhsPitch m) 2 == 0 && case m.kind of
+    CkGateUpGeGlu offset => natMod offset 2 == 0
+    _ => True
 
 -- The verifier tied each operand slot to the matching read or store.
 -- Resolve the binding names in that same kernel, including all partials.
-parseMetalMmaPlan : MetalEmitConfig -> GpuKernelSpec -> CheckedContraction -> Either String MetalMmaPlanInfo
-parseMetalMmaPlan cfg spec m = do
+parseMetalMmaPlan : GpuKernelSpec -> CheckedContraction -> Either String MetalMmaPlanInfo
+parseMetalMmaPlan spec m = do
   require (m.sched.tileKind == TileSimdgroupMma) "Metal MMA requires TileSimdgroupMma"
   let param = paramAt spec
       acc = case m.accumulation of AccExactF16 => AccF16; _ => AccF32
-      rhs = rhsLayout m
       paired = natMod m.outStride 2 == 0
-  a <- param m.desc.lhs.bufSlot
-  b <- param m.desc.rhs.bufSlot
+  a <- param m.desc.lhsSlot
+  b <- param m.desc.rhsSlot
   c <- param m.desc.outBufSlot
-  input <- parseInputFmt cfg.tier m.inputRounding (arrayElemTy a.ty) (arrayElemTy b.ty)
+  require (arrayElemTy a.ty == m.desc.inputTy && arrayElemTy b.ty == m.desc.inputTy)
+    "Metal MMA input bindings disagree with the selected fragment"
   output <- parseOutFmt m.desc.outTy
   kind <- case m.kind of
     CkDenseSingle => KindDenseSingle <$> parseDenseStoreMode acc output paired
@@ -280,8 +233,8 @@ parseMetalMmaPlan cfg spec m = do
                    (param invT) (param cap) (traverse param mask) (pure c)
                    (param sum) (param weight) (param arg) |]
       Right (KindOnlineVocabStage1 plan)
-  Right (MkMetalMmaPlanInfo m a b c input acc rhs.layout rhs.strideVal
-                            (natMod m.lhsStride 2 == 0) rhs.alignedB kind)
+  Right (MkMetalMmaPlanInfo m a b c acc
+                            (natMod m.lhsStride 2 == 0) (alignedRhs m) kind)
 
 -- 2. Format Helpers, Coordinates, and Inline Activation / Online Form-B Helpers
 
@@ -320,7 +273,7 @@ matrixDims plan =
      ++ "u, dim_n = " ++ show m.cols
      ++ "u; constexpr ulong dim_k = " ++ show m.inner
      ++ "ul, ld_a = " ++ show m.lhsStride
-     ++ "ul, ld_b = " ++ show plan.rhsStride
+     ++ "ul, ld_b = " ++ show (rhsPitch plan.contr)
      ++ "ul, ld_c = " ++ show m.outStride ++ "ul;"
 
 f64GeluCoeffBits : Bits64
@@ -458,10 +411,10 @@ emitTileCoords ind (RasterSerpentineM bandM1) bmE bnE =
 
 -- 3. Metal 4.0 Cooperative Tensor (`mpp::tensor_ops::matmul2d`) Emitter
 
-metal4RhsSpec : RhsLayout -> CheckedContraction -> Either String (Nat, String, String, String)
-metal4RhsSpec RhsNormal m =
+metal4RhsSpec : RhsStorage Nat -> CheckedContraction -> Either String (Nat, String, String, String)
+metal4RhsSpec (RhsStrided False _) m =
   Right (m.cols, "dextents<int32_t, 2>(int32_t(dim_n), int32_t(dim_k))", "tB.slice(int32_t(col_base), 0)", "false")
-metal4RhsSpec RhsTransposed m =
+metal4RhsSpec (RhsStrided True _) m =
   Right (m.inner, "dextents<int32_t, 2>(int32_t(dim_k), int32_t(dim_n))", "tB.slice(0, int32_t(col_base))", "true")
 metal4RhsSpec (RhsBlockedN bn) _ =
   Left ("Metal 4 cooperative tensor matmul2d does not support blocked-N RHS layout (bn=" ++ show bn ++ ")")
@@ -473,14 +426,14 @@ emitMetal4CoopTensorMma raster plan st2 = do
   outFmt <- case plan.kindPlan of
               KindDenseSingle sm => Right (denseStoreOutFmt sm)
               _ => Left "Metal 4 cooperative tensor matmul2d only supports dense single contractions"
-  (expLdB, tBExt, sBSlice, trRight) <- metal4RhsSpec plan.rhsLay m
+  (expLdB, tBExt, sBSlice, trRight) <- metal4RhsSpec plan.contr.rhsStorage m
   require (max m.rows (max m.cols m.inner) <= 2147483647)
     "Metal 4 cooperative tensor extents must fit int32_t"
-  require (m.lhsStride == m.inner && plan.rhsStride == expLdB && m.outStride == m.cols)
+  require (m.lhsStride == m.inner && (rhsPitch plan.contr) == expLdB && m.outStride == m.cols)
     "Metal 4 cooperative tensor matmul2d requires tight row strides"
-  require (isDirectHwFmt plan.inFmt)
+  require (isDirectHwFmt plan.contr.inputFormat)
     "Metal 4 cooperative tensor matmul2d requires native input buffer format (metal-m6 for bfloat)"
-  let inTy  = fmtFragTy plan.inFmt
+  let inTy  = fmtFragTy plan.contr.inputFormat
       outTy = outScalarTy outFmt
       accTy = accElemTy plan.accFmt
       st2b  = emitTileCoords 1 raster "uint(BM)" "uint(BN)"
@@ -541,14 +494,14 @@ emitMacLoop ind accName =
 
 streamRhsLoadLines : MetalMmaPlanInfo -> RhsSlice -> List String
 streamRhsLoadLines plan sl =
-  case plan.rhsLay of
-    RhsNormal =>
+  case plan.contr.rhsStorage of
+    (RhsStrided False _) =>
       let ptr = if sl.sliceOff == 0
                   then "gB + k * ld_b + ni * 8u"
                   else "gB + k * ld_b + ulong(ni * 8u) + " ++ show sl.sliceOff ++ "ul"
-      in loadPairAssign plan.inFmt plan.alignedB "mB" ptr
-    RhsTransposed =>
-      case plan.inFmt of
+      in loadPairAssign plan.contr.inputFormat plan.alignedB "mB" ptr
+    (RhsStrided True _) =>
+      case plan.contr.inputFormat of
         FmtBf16Widen =>
           let off = if sl.sliceOff == 0
                       then "ulong(ni * 8u) * ld_b + k"
@@ -571,7 +524,7 @@ streamRhsLoadLines plan sl =
           ptr  = if sl.sliceOff == 0
                    then "gB + k * " ++ bnUl ++ " + ni * 8u"
                    else "gB + " ++ show (natDiv sl.sliceOff bn) ++ "ul * (ulong(dim_k) * " ++ bnUl ++ ") + k * " ++ bnUl ++ " + ni * 8u"
-      in loadPairAssign plan.inFmt True "mB" ptr
+      in loadPairAssign plan.contr.inputFormat True "mB" ptr
 
 emitStreamRhsSlice : Nat -> MetalMmaPlanInfo -> RhsSlice -> MetalState -> MetalState
 emitStreamRhsSlice ind plan sl st0 =
@@ -582,20 +535,20 @@ emitStreamRhsSlice ind plan sl st0 =
 
 emitStreamWmmaStep : Nat -> MetalMmaPlanInfo -> MetalState -> MetalState
 emitStreamWmmaStep ind plan st0 =
-  let matIn = fmtMatIn plan.inFmt
+  let matIn = fmtMatIn plan.contr.inputFormat
       st1   = emitLines ind [matIn ++ " mA[TM];", "#pragma clang loop unroll(full)", "for (uint mi = 0u; mi < TM; ++mi) {"] st0
-      st2   = emitLines (S ind) (loadPairAssign plan.inFmt plan.alignedA "mA[mi]" "gA + ulong(mi * 8u) * ld_a + k") st1
+      st2   = emitLines (S ind) (loadPairAssign plan.contr.inputFormat plan.alignedA "mA[mi]" "gA + ulong(mi * 8u) * ld_a + k") st1
       st3   = emitLines ind ["}", "#pragma clang loop unroll(full)", "for (uint ni = 0u; ni < TN; ++ni) {", "  " ++ matIn ++ " mB;"] st2
       st4   = foldl (\s, sl => emitStreamRhsSlice (S ind) plan sl s) st3 (rhsSlicesOf plan.kindPlan)
   in emitLine ind "}" st4
 
 interiorRhsPtrLines : MetalMmaPlanInfo -> String -> List String
 interiorRhsPtrLines plan bBufTy =
-  case plan.rhsLay of
-    RhsNormal =>
+  case plan.contr.rhsStorage of
+    (RhsStrided False _) =>
       [ "device const " ++ bBufTy ++ "* gB = " ++ plan.pB.name ++ " + ulong(l_row) * ld_b + col_base + sg_c + l_col;" ]
-    RhsTransposed =>
-      case plan.inFmt of
+    (RhsStrided True _) =>
+      case plan.contr.inputFormat of
         FmtBf16Widen =>
           [ "device const ushort* gB0 = (device const ushort*)" ++ plan.pB.name ++ " + ulong(col_base + sg_c + l_col) * ld_b + l_row;"
           , "device const ushort* gB1 = gB0 + ld_b;" ]
@@ -627,12 +580,12 @@ emitInteriorKLoop ind plan hasKRem st0 =
 
 boundaryRhsExprs : MetalMmaPlanInfo -> RhsSlice -> (String, String)
 boundaryRhsExprs plan sl =
-  case plan.rhsLay of
-    RhsNormal =>
+  case plan.contr.rhsStorage of
+    (RhsStrided False _) =>
       if sl.sliceOff == 0
         then ("gBk[cB0[ni]]", "gBk[cB1[ni]]")
         else ("gBk[ulong(cB0[ni]) + " ++ show sl.sliceOff ++ "ul]", "gBk[ulong(cB1[ni]) + " ++ show sl.sliceOff ++ "ul]")
-    RhsTransposed =>
+    (RhsStrided True _) =>
       if sl.sliceOff == 0
         then (plan.pB.name ++ "[ulong(cB0[ni]) * ld_b + kr]", plan.pB.name ++ "[ulong(cB1[ni]) * ld_b + kr]")
         else (plan.pB.name ++ "[(ulong(cB0[ni]) + " ++ show sl.sliceOff ++ "ul) * ld_b + kr]",
@@ -643,30 +596,30 @@ boundaryRhsExprs plan sl =
 
 emitBoundaryRhsSlice : Nat -> MetalMmaPlanInfo -> RhsSlice -> MetalState -> MetalState
 emitBoundaryRhsSlice ind plan sl st0 =
-  let zIn      = fmtZeroLit plan.inFmt
+  let zIn      = fmtZeroLit plan.contr.inputFormat
       (e0, e1) = boundaryRhsExprs plan sl
       st1      = emitLines ind
                    [ "{"
-                   , "  mB.thread_elements()[0] = okN0[ni] ? " ++ loadScalarExpr plan.inFmt e0 ++ " : " ++ zIn ++ ";"
-                   , "  mB.thread_elements()[1] = okN1[ni] ? " ++ loadScalarExpr plan.inFmt e1 ++ " : " ++ zIn ++ ";" ] st0
+                   , "  mB.thread_elements()[0] = okN0[ni] ? " ++ loadScalarExpr plan.contr.inputFormat e0 ++ " : " ++ zIn ++ ";"
+                   , "  mB.thread_elements()[1] = okN1[ni] ? " ++ loadScalarExpr plan.contr.inputFormat e1 ++ " : " ++ zIn ++ ";" ] st0
       st2      = emitMacLoop (S ind) sl.accName st1
   in emitLine ind "}" st2
 
-boundaryRhsSetup : RhsLayout -> String -> String -> (List String, String)
-boundaryRhsSetup RhsNormal bBufTy bName =
+boundaryRhsSetup : RhsStorage Nat -> String -> String -> (List String, String)
+boundaryRhsSetup (RhsStrided False _) bBufTy bName =
   ( ["device const " ++ bBufTy ++ "* gBbase = " ++ bName ++ " + ulong(l_row) * ld_b;"]
   , "  device const " ++ bBufTy ++ "* gBk = gBbase + k * ld_b;" )
-boundaryRhsSetup RhsTransposed _ _ =
+boundaryRhsSetup (RhsStrided True _) _ _ =
   ([], "  const ulong kr = k + ulong(l_row);")
 boundaryRhsSetup (RhsBlockedN _) _ _ =
   ([], "  const ulong kr = k + ulong(l_row);")
 
 emitBoundaryKLoop : Nat -> MetalMmaPlanInfo -> MetalState -> MetalState
 emitBoundaryKLoop ind plan st0 =
-  let matIn                  = fmtMatIn plan.inFmt
-      zIn                    = fmtZeroLit plan.inFmt
+  let matIn                  = fmtMatIn plan.contr.inputFormat
+      zIn                    = fmtZeroLit plan.contr.inputFormat
       bBufTy                 = (mslTyInfo plan.pB.ty).name
-      (bBaseLines, bStepLine) = boundaryRhsSetup plan.rhsLay bBufTy plan.pB.name
+      (bBaseLines, bStepLine) = boundaryRhsSetup plan.contr.rhsStorage bBufTy plan.pB.name
       st1 = emitLines ind
               ([ "bool okM[TM]; ulong offA[TM]; bool okN0[TN], okN1[TN]; uint cB0[TN], cB1[TN];"
                , "#pragma clang loop unroll(full)"
@@ -678,7 +631,7 @@ emitBoundaryKLoop ind plan st0 =
                , "  const ulong k = kb; " ++ matIn ++ " mA[TM];"
                , "  #pragma clang loop unroll(full)"
                , "  for (uint mi = 0u; mi < TM; ++mi) { if (okM[mi]) {" ]) st0
-      st2 = emitLines (ind + 2) (loadPairAssign plan.inFmt plan.alignedA "mA[mi]" (plan.pA.name ++ " + offA[mi] + k")) st1
+      st2 = emitLines (ind + 2) (loadPairAssign plan.contr.inputFormat plan.alignedA "mA[mi]" (plan.pA.name ++ " + offA[mi] + k")) st1
       st3 = emitLines ind
               [ "  } else { mA[mi].thread_elements()[0] = " ++ zIn ++ "; mA[mi].thread_elements()[1] = " ++ zIn ++ "; } }"
               , bStepLine
@@ -690,13 +643,13 @@ emitBoundaryKLoop ind plan st0 =
 
 kTailRhsExprs : MetalMmaPlanInfo -> RhsSlice -> (String, String)
 kTailRhsExprs plan sl =
-  case plan.rhsLay of
-    RhsNormal =>
+  case plan.contr.rhsStorage of
+    (RhsStrided False _) =>
       if sl.sliceOff == 0
         then (plan.pB.name ++ "[ulong(kr) * ld_b + gc0]", plan.pB.name ++ "[ulong(kr) * ld_b + gc0 + 1u]")
         else (plan.pB.name ++ "[ulong(kr) * ld_b + ulong(gc0) + " ++ show sl.sliceOff ++ "ul]",
               plan.pB.name ++ "[ulong(kr) * ld_b + ulong(gc0 + 1u) + " ++ show sl.sliceOff ++ "ul]")
-    RhsTransposed =>
+    (RhsStrided True _) =>
       if sl.sliceOff == 0
         then (plan.pB.name ++ "[ulong(gc0) * ld_b + kr]", plan.pB.name ++ "[ulong(gc0 + 1u) * ld_b + kr]")
         else (plan.pB.name ++ "[(ulong(gc0) + " ++ show sl.sliceOff ++ "ul) * ld_b + kr]",
@@ -707,27 +660,27 @@ kTailRhsExprs plan sl =
 
 emitKTailRhsSlice : Nat -> MetalMmaPlanInfo -> RhsSlice -> MetalState -> MetalState
 emitKTailRhsSlice ind plan sl st0 =
-  let inTy     = fmtFragTy plan.inFmt
-      zIn      = fmtZeroLit plan.inFmt
+  let inTy     = fmtFragTy plan.contr.inputFormat
+      zIn      = fmtZeroLit plan.contr.inputFormat
       (e0, e1) = kTailRhsExprs plan sl
       st1      = emitLines ind
                    [ "{ " ++ inTy ++ " b0 = " ++ zIn ++ ", b1 = " ++ zIn ++ ";"
-                   , "  if (kr < dim_k) { if (gc0 < dim_n) b0 = " ++ loadScalarExpr plan.inFmt e0 ++ "; if (gc0 + 1u < dim_n) b1 = " ++ loadScalarExpr plan.inFmt e1 ++ "; }"
+                   , "  if (kr < dim_k) { if (gc0 < dim_n) b0 = " ++ loadScalarExpr plan.contr.inputFormat e0 ++ "; if (gc0 + 1u < dim_n) b1 = " ++ loadScalarExpr plan.contr.inputFormat e1 ++ "; }"
                    , "  mB.thread_elements()[0] = b0; mB.thread_elements()[1] = b1;" ] st0
       st2      = emitMacLoop (S ind) sl.accName st1
   in emitLine ind "}" st2
 
 emitKTailStep : Nat -> MetalMmaPlanInfo -> MetalState -> MetalState
 emitKTailStep ind plan st0 =
-  let matIn = fmtMatIn plan.inFmt
-      inTy  = fmtFragTy plan.inFmt
-      zIn   = fmtZeroLit plan.inFmt
+  let matIn = fmtMatIn plan.contr.inputFormat
+      inTy  = fmtFragTy plan.contr.inputFormat
+      zIn   = fmtZeroLit plan.contr.inputFormat
       st1   = emitLines ind
                 [ "{ " ++ matIn ++ " mA[TM]; const ulong k0 = kb + l_col, kr = kb + l_row;"
                 , "  #pragma clang loop unroll(full)"
                 , "  for (uint mi = 0u; mi < TM; ++mi) {"
                 , "    const uint gr = row_base + sg_r + mi * 8u + l_row; " ++ inTy ++ " a0 = " ++ zIn ++ ", a1 = " ++ zIn ++ ";"
-                , "    if (gr < dim_m) { if (k0 < dim_k) a0 = " ++ loadScalarExpr plan.inFmt (plan.pA.name ++ "[ulong(gr) * ld_a + k0]") ++ "; if (k0 + 1u < dim_k) a1 = " ++ loadScalarExpr plan.inFmt (plan.pA.name ++ "[ulong(gr) * ld_a + k0 + 1u]") ++ "; }"
+                , "    if (gr < dim_m) { if (k0 < dim_k) a0 = " ++ loadScalarExpr plan.contr.inputFormat (plan.pA.name ++ "[ulong(gr) * ld_a + k0]") ++ "; if (k0 + 1u < dim_k) a1 = " ++ loadScalarExpr plan.contr.inputFormat (plan.pA.name ++ "[ulong(gr) * ld_a + k0 + 1u]") ++ "; }"
                 , "    mA[mi].thread_elements()[0] = a0; mA[mi].thread_elements()[1] = a1; }"
                 , "  #pragma clang loop unroll(full)"
                 , "  for (uint ni = 0u; ni < TN; ++ni) {"
@@ -1004,7 +957,7 @@ emitOnlineVocabStage1Mma plan vp st1 =
 
 mmaContractComment : MetalMmaPlanInfo -> String
 mmaContractComment plan =
-  "// idris-mma-contract: in=" ++ show plan.inFmt
+  "// idris-mma-contract: in=" ++ show plan.contr.inputFormat
   ++ " acc=" ++ accMatTy plan.accFmt
   ++ " out=" ++ show (outFmtOf plan.kindPlan)
   ++ " policy=" ++ show plan.contr.accumulation
@@ -1018,7 +971,7 @@ emitTensorMmaKernel : MetalEmitConfig -> GpuKernelSpec -> MetalState -> Either S
 emitTensorMmaKernel cfg spec st0 = do
   let MapTiledMma m = spec.launch | _ => Left "Metal kernel has no selected MMA tile"
       ig = indexKernel spec
-  plan <- parseMetalMmaPlan cfg spec m
+  plan <- parseMetalMmaPlan spec m
   let emitHdr : MetalState -> MetalState
       emitHdr s = emitSignature spec ig False (emitLine 0 (mmaContractComment plan) (bindRootParams spec ig s))
   case cfg.mmaPlan of

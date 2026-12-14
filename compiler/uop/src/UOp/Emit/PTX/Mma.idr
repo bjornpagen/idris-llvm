@@ -36,9 +36,9 @@ emitCountedLoopP pfx iv limit step emitBody st0 = do
 -- Closed input element types legal for `mma.sync.aligned.m16n8k16.row.col.f32.*.*.f32`.
 data AmpereInputTy = AmpereF16 | AmpereBF16
 
-parseAmpereInputTy : Ty -> Maybe AmpereInputTy
-parseAmpereInputTy TF16  = Just AmpereF16
-parseAmpereInputTy TBF16 = Just AmpereBF16
+parseAmpereInputTy : MmaInputFmt -> Maybe AmpereInputTy
+parseAmpereInputTy FmtF16  = Just AmpereF16
+parseAmpereInputTy FmtBf16Native = Just AmpereBF16
 parseAmpereInputTy _     = Nothing
 
 amperePtxElem : AmpereInputTy -> String
@@ -103,8 +103,8 @@ require False msg = Left msg
 parseAmperePlan : GpuKernelSpec -> IndexedGraph -> CheckedContraction -> Either String AmperePlan
 parseAmperePlan spec ig m = do
   let sc   = m.sched
-      aIdx = m.desc.lhs.bufSlot
-      bIdx = m.desc.rhs.bufSlot
+      aIdx = m.desc.lhsSlot
+      bIdx = m.desc.rhsSlot
       cIdx = m.desc.outBufSlot
   require (sc.tileKind == TileAmpereMma) "PTX MMA schedule is not TileAmpereMma"
   require (sc.stageLhsSmem && sc.stageRhsSmem) "PTX MMA requires staged A and B shared tiles"
@@ -112,7 +112,7 @@ parseAmperePlan spec ig m = do
   let Just aid = rootParamIdM ig spec.body.root aIdx | Nothing => Left "missing PTX MMA left input"
   let Just bid = rootParamIdM ig spec.body.root bIdx | Nothing => Left "missing PTX MMA right input"
   let Just cid = rootParamIdM ig spec.body.root cIdx | Nothing => Left "missing PTX MMA output"
-  let Just inTy = parseAmpereInputTy (reprElemTy m.desc.lhs.repr)
+  let Just inTy = parseAmpereInputTy m.inputFormat
         | Nothing => Left "PTX MMA requires f16 or bf16 inputs"
   -- Swizzle<2,4,3> assumes 64B A rows (tileK == 32) and Swizzle<3,4,3> assumes 128B B rows (tileN == 64).
   require (sc.tileK == 32 && sc.tileN == 64 && sc.tileM > 0) "PTX MMA supports tileN=64, tileK=32, tileM>0"

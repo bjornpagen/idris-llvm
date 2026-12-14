@@ -72,7 +72,7 @@ Show LegalErr where
   show ErrDoubleBufferNeedsShared = "multiple pipeline stages require shared storage"
   show ErrTensorCoreUnsupported = "tensor core MMA unsupported on target"
   show ErrKernelNotMmaCompatible = "kernel shape does not support MMA"
-  show ErrFpContractRequired = "matrix operation or scale movement lacks arithmetic permission"
+  show ErrFpContractRequired = "matrix operation lacks arithmetic permission"
   show (ErrContractionGeometry kind x y) = "invalid " ++ show kind ++ " launch geometry for " ++ show x ++ "x" ++ show y ++ " threads"
 
 
@@ -155,25 +155,25 @@ xorSwizzleBankFree row c1 c2 eq =
   trans (sym (xorSwizzleInv row c1))
     (trans (cong (xorBank row) eq) (xorSwizzleInv row c2))
 
--- Matrix hardware changes contraction and summation order. Moving
--- a scale out of that sum needs its own independent permission.
+-- Matrix hardware changes contraction and summation order.
 public export
 contractionFpLegal : FpContract -> ContractionSchedule -> Bool
-contractionFpLegal fp sched =
-  (not (isMmaTileKind sched.tileKind) || fpContractAllowsMma fp) &&
-  (not sched.factorGroupScale || (fpContractAllowsMma fp && fp.allowScaleFactor))
+contractionFpLegal fp sched = not (isMmaTileKind sched.tileKind) || fpContractAllowsMma fp
 
--- Ampere stages native halves. Metal stages half for two f16 inputs,
--- but a Metal tier without native bf16 expands those inputs to float.
+-- Staging, register pressure and throughput all depend on the fragment
+-- width. Transposing a matrix never changes its arithmetic precision.
 public export
-mmaInputBytes : ContractionDesc -> ContractionTileKind -> Nat
-mmaInputBytes _ TileAmpereMma = 2
-mmaInputBytes desc TileSimdgroupMma =
-  if desc.lhs.repr == ReprDense TF16 False && desc.rhs.repr == desc.lhs.repr then 2 else 4
-mmaInputBytes _ _ = 0
+mmaInputBytes : HwProfile -> ContractionDesc -> ContractionTileKind -> Nat
+mmaInputBytes hw desc kind =
+  if isMmaTileKind kind then case mmaFragment hw.hwId desc of
+    Just FmtF32 => 4
+    Just FmtBf16Widen => 4
+    Just _ => 2
+    Nothing => 0
+  else 0
 
-mergeStride : ContractionTileKind -> ContractionEpilogue -> Nat
-mergeStride TileSimdgroupMma (CEpiSoftcapOnlineVocab {}) =
+mergeStride : ContractionTileKind -> ContractionForm -> Nat
+mergeStride TileSimdgroupMma (FormOnlineVocabStage1 {}) =
   3 * tyElemBytes TF32 + tyElemBytes (TInt W32 Signed)
 mergeStride _ _ = 0
 
@@ -182,14 +182,14 @@ stagedBytes False _ _ _ _ = 0
 stagedBytes True rows width pad bytes = rows * (width + pad) * bytes
 
 public export
-contractionSharedBytes : ContractionDesc -> ContractionSchedule -> Nat
-contractionSharedBytes desc sched =
-  let elemB = mmaInputBytes desc sched.tileKind
+contractionSharedBytes : HwProfile -> ContractionDesc -> ContractionSchedule -> Nat
+contractionSharedBytes hw desc sched =
+  let elemB = mmaInputBytes hw desc sched.tileKind
       lhsB  = stagedBytes sched.stageLhsSmem sched.tileM sched.tileK sched.smemPadElems elemB
       rhsB  = stagedBytes sched.stageRhsSmem sched.tileK sched.tileN sched.smemPadElems elemB
       -- Each column simdgroup contributes three floats and one index per
       -- row. Row simdgroups divide those rows between them.
-      mergeB = sched.tileM * sched.sgN * mergeStride sched.tileKind desc.epilogue
+      mergeB = sched.tileM * sched.sgN * mergeStride sched.tileKind desc.form
   in (lhsB + rhsB) * max 1 sched.pipelineStages + mergeB
 
 -- MMA assigns whole warps to subtiles. Scalar kernels use a thread per output.
@@ -214,7 +214,7 @@ record ValidContractionSchedule (0 hw : HwProfile) (0 desc : ContractionDesc) wh
   constructor MkValidContractionSchedule
   sched           : ContractionSchedule
   0 geometry      : contractionGeometry hw sched = True
-  0 staging       : sched.sharedBytes = contractionSharedBytes desc sched
+  0 staging       : sched.sharedBytes = contractionSharedBytes hw desc sched
   0 fitsShared    : LTE sched.sharedBytes hw.maxSharedBytes
   0 fitsThreads   : LTE (sched.threadsX * sched.threadsY) hw.maxThreadsPerGroup
   0 fitsRegs      : LTE sched.regsPerThread hw.maxRegsPerThread
@@ -229,20 +229,20 @@ threads : ContractionSchedule -> Nat
 threads sched = sched.threadsX * sched.threadsY
 
 admit : (hw : HwProfile) -> (desc : ContractionDesc) -> (sched : ContractionSchedule) ->
-        (0 bytes : sched.sharedBytes = contractionSharedBytes desc sched) ->
+        (0 bytes : sched.sharedBytes = contractionSharedBytes hw desc sched) ->
         Either LegalErr (ValidContractionSchedule hw desc)
 admit hw desc sched bytes = do
   let staged = sched.stageLhsSmem || sched.stageRhsSmem
       badGeometry = ErrContractionGeometry sched.tileKind sched.threadsX sched.threadsY
   when (sched.tileM == 0 || sched.tileN == 0 || sched.tileK == 0) (Left (ErrBadTileFactor 0))
-  when (isMmaTileKind sched.tileKind && not hw.supportsTensorCore) (Left ErrTensorCoreUnsupported)
+  when (isMmaTileKind sched.tileKind && (not hw.supportsTensorCore || mmaInputBytes hw desc sched.tileKind == 0))
+       (Left ErrTensorCoreUnsupported)
   when (not hw.isGpu && staged) (Left ErrSharedUnsupported)
   when (sched.pipelineStages == 0 || sched.pipelineStages > 4)
        (Left (ErrBadPipelineStages sched.pipelineStages))
   when (sched.pipelineStages > 1 && not staged) (Left ErrDoubleBufferNeedsShared)
   when (sched.pipelineStages > 1 && (not hw.supportsCpAsync || sched.tileKind /= TileAmpereMma))
        (Left ErrCpAsyncUnsupported)
-  when (desc.kElemsPerIter == 0 || natMod sched.tileK desc.kElemsPerIter /= 0) (Left badGeometry)
   let IsTrue geom = decideBool (contractionGeometry hw sched) | IsFalse _ => Left badGeometry
       IsTrue fpOk = decideBool (contractionFpLegal desc.fpContract sched) | IsFalse _ => Left ErrFpContractRequired
       IsTrue shOk = decideBool (sched.sharedBytes <= hw.maxSharedBytes)
@@ -268,4 +268,4 @@ export
 checkContractionSchedule : (hw : HwProfile) -> (desc : ContractionDesc) -> ContractionSchedule ->
                            Either LegalErr (ValidContractionSchedule hw desc)
 checkContractionSchedule hw desc s@(MkContractionSchedule {}) =
-  admit hw desc ({ sharedBytes := contractionSharedBytes desc s } s) Refl
+  admit hw desc ({ sharedBytes := contractionSharedBytes hw desc s } s) Refl

@@ -662,20 +662,19 @@ public export
 lowerUOpToMosaic : VerifiedKernel -> Either TpuEmitErr TpuKernel
 lowerUOpToMosaic checked = do
   let fg = checked.graph
-      ProductForm vc 0 (Right shape) = kernelForm checked
+      ProductForm d 0 (Right shape) = kernelForm checked
         | _ => unsupported RuleUnsupportedEpilogue "expected a direct product with a +0 seed"
-      d = vc.desc
       (BoundNat mD, BoundNat nD, BoundNat kD) = (shape.rows, shape.cols, shape.inner)
         | _ => unsupported RuleNonStaticShape "Mosaic requires static tile extents"
-      RhsStrided False _ = vc.rhsStorage
+      RhsStrided False pitch = shape.rhs
         | _ => unsupported RuleIndexedOperand "Mosaic expects a row-major RHS"
   -- The DMA descriptor fixes the buffer order, pitches and output type.
-  if (d.lhs.bufSlot, d.rhs.bufSlot, d.outBufSlot) /= (0, 1, 2)
+  if (d.lhsSlot, d.rhsSlot, d.outBufSlot) /= (0, 1, 2)
      || map snd fg.params /= [Borrow, Borrow, Unique]
-     || (shape.lhsPitch, shape.rhsPitch, shape.outPitch) /= (shape.inner, shape.cols, shape.cols)
+     || (shape.lhsPitch, pitch, shape.outPitch) /= (shape.inner, shape.cols, shape.cols)
     then unsupported RuleIndexedOperand "expected tight LHS, RHS and unique output in that order"
     else pure ()
-  inDt <- case (reprElemTy d.lhs.repr, vc.inputRounding, d.accTy, d.outTy) of
+  inDt <- case (d.inputTy, d.inputRounding, d.accTy, d.outTy) of
     (TF32, InputExact, TF32, TF32) => Right TpuF32
     (TBF16, InputExact, TF32, TF32) => Right TpuBF16
     _ => unsupported RuleUnsupportedDType "expected exact F32 or BF16 inputs and F32 accumulation and output"

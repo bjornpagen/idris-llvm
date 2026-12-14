@@ -447,19 +447,28 @@ extractArray fg = do
 public export
 record DenseBounds where
   constructor MkDenseBounds
-  rows, cols, inner, lhsPitch, rhsPitch, outPitch : AffineBound
+  rows, cols, inner, lhsPitch : AffineBound
+  rhs : RhsStorage AffineBound
+  outPitch : AffineBound
 
-directBounds : FnGraph -> VerifiedContraction -> Either ContractionReject DenseBounds
+||| Resolve exactly the operands used by this layout. A blocked RHS
+||| carries its own width and has no leading-dimension expression.
+export
+productBounds : Applicative f => (UOpId -> f AffineBound) -> ContractionDesc -> f DenseBounds
+productBounds bound d =
+  let rhs = case d.rhsStorage of
+              RhsStrided tr pitch => RhsStrided tr <$> bound pitch
+              RhsBlockedN width => pure (RhsBlockedN width)
+  in [| MkDenseBounds (bound d.mExtent) (bound d.nExtent) (bound d.kExtent)
+                      (bound d.lhsStride) rhs (bound d.outStride) |]
+
+directBounds : FnGraph -> ContractionDesc -> Either ContractionReject DenseBounds
 directBounds fg vc = do
   let FormDenseSingle = vc.form
         | _ => Left (RejectUnsupportedEpilogue ("expected one dense product, got " ++ show vc.form))
-  let Nothing = vc.desc.rowOffSlot
+  let Nothing = vc.rowOffSlot
         | Just slot => Left (RejectUnsupportedEpilogue ("row offset in argument " ++ show slot))
-  let RhsStrided _ _ = vc.rhsStorage
-        | RhsBlockedN _ => Left (RejectUnsupportedEpilogue "blocked RHS requires tiled addressing")
-  let bound = affineBound fg
-  [| MkDenseBounds (bound vc.mExtent) (bound vc.nExtent) (bound vc.kExtent)
-                   (bound vc.lhsStride) (bound vc.rhsStride) (bound vc.outStride) |]
+  productBounds (affineBound fg) vc
 
 ||| The result and the right-hand input need not have the same width.
 ||| Gate/up reads a second slice. A chunk fold writes one partial per
@@ -473,12 +482,10 @@ data ProductColumns
 -- Every output row stores even when K is zero. Inputs are live only
 -- when both free axes run. A dynamic free axis can still make them empty.
 export
-checkProduct : DomainEnv -> VerifiedContraction -> DenseBounds ->
+checkProduct : DomainEnv -> ContractionDesc -> DenseBounds ->
                ProductColumns -> Either String ()
-checkProduct env vc b shape = do
-  let d = vc.desc
-      arg = env.scalar
-      rhs = reprElemTy d.rhs.repr
+checkProduct env d b shape = do
+  let arg = env.scalar
   Just (S i) <- boundExtent arg "rows" b.rows | _ => Right ()
   columns <- boundExtent arg "columns" b.cols
   (output, extra) <- the (Either String (Maybe Nat, Nat)) $ case shape of
@@ -500,27 +507,27 @@ checkProduct env vc b shape = do
   traverse_ (\outs => checkMatrix env ResultBuffers "output" d.outTy (S i) outs b.outPitch shift (Just 0) 0) output
   let Just (S j) = columns | _ => Right ()
   Just (S k) <- boundExtent arg "reduction" b.inner | _ => Right ()
-  checkMatrix env (AtSlot d.lhs.bufSlot) "lhs" (reprElemTy d.lhs.repr)
+  checkMatrix env (AtSlot d.lhsSlot) "lhs" d.inputTy
               (S i) (S k) b.lhsPitch shift (Just 0) 0
   cols <- case shape of
     SecondSlice offset => do
       Just off <- boundExtent arg "second slice" offset | Nothing => Right (S j)
       Right (off + S j)
     _ => Right (S j)
-  let port = AtSlot d.rhs.bufSlot
+  let port = AtSlot d.rhsSlot
       reached : Nat
       reached = cols + extra
-  case vc.rhsStorage of
-    RhsStrided True _ => checkMatrix env port "rhs" rhs reached (S k) b.rhsPitch (Just 0) (Just 0) 0
-    RhsStrided False _ => checkMatrix env port "rhs" rhs (S k) cols b.rhsPitch (Just 0) (Just 0) extra
-    RhsBlockedN width => checkSpan env port "rhs" rhs (interleavedSpan reached (S k) width)
+  case b.rhs of
+    RhsStrided True pitch => checkMatrix env port "rhs" d.inputTy reached (S k) pitch (Just 0) (Just 0) 0
+    RhsStrided False pitch => checkMatrix env port "rhs" d.inputTy (S k) cols pitch (Just 0) (Just 0) extra
+    RhsBlockedN width => checkSpan env port "rhs" d.inputTy (interleavedSpan reached (S k) width)
 
 -- The region trees are disjoint. A rejected match retains its diagnostic
 -- for specialized consumers while the graph remains available to others.
 public export
 data KernelForm
   = ArrayForm ArrayKernel
-  | ProductForm VerifiedContraction Bits32 (Either ContractionReject DenseBounds)
+  | ProductForm ContractionDesc Bits32 (Either ContractionReject DenseBounds)
   | OtherForm ContractionReject
 
 classify : FnGraph -> Either String KernelForm
@@ -540,12 +547,11 @@ classify fg = case fg.regions of
 -- checks element types and auxiliary stores. Distinct slots may still name
 -- the same backing, so binding must establish physical separation.
 portModes : FnGraph -> KernelForm -> Bool
-portModes fg (ProductForm vc _ _) =
-  let d = vc.desc
-      ps = fg.params
+portModes fg (ProductForm d _ _) =
+  let ps = fg.params
       mode : Nat -> Maybe OwnershipMode
       mode i = map snd (nthList i ps)
-  in mode d.outBufSlot == Just Unique && mode d.lhs.bufSlot == Just Borrow && mode d.rhs.bufSlot == Just Borrow
+  in mode d.outBufSlot == Just Unique && mode d.lhsSlot == Just Borrow && mode d.rhsSlot == Just Borrow
 portModes _ _ = True
 
 ||| The graph, its classification and the target come from the same plan.

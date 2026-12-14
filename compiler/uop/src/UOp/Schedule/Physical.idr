@@ -247,6 +247,7 @@ record CpuDot (0 hw : HwProfile) where
   result : CpuResult
   seedBits : Bits32
   inner, lhsPitch, rhsPitch : AffineBound
+  rhsTransposed : Bool
 
 public export
 data RowWork : (0 hw : HwProfile) -> Type where
@@ -266,17 +267,17 @@ record CpuKernel (0 hw : HwProfile) where
 
 -- The graph parser proves identical input types and conversions on both
 -- operands, including the type of the product fed to the reduction.
-conversions : VerifiedContraction -> Either String (CpuInput, CpuResult)
+conversions : ContractionDesc -> Either String (CpuInput, CpuResult)
 conversions vc = do
-  let TF32 = vc.desc.accTy
+  let TF32 = vc.accTy
         | _ => Left "CPU register tiles require an F32 product and F32 accumulation"
-  src <- case (reprElemTy vc.desc.lhs.repr, vc.inputRounding) of
+  src <- case (vc.inputTy, vc.inputRounding) of
     (TF32, InputExact) => Right ReadF32
     (TF16, InputExact) => Right (Widen Binary16)
     (TBF16, InputExact) => Right (Widen BFloat16)
     (TBF16, InputViaF16) => Right RoundBF16ViaF16
     _ => Left "CPU register tiles require F32 operands or explicit widening from F16 or BF16"
-  dst <- case vc.desc.outTy of
+  dst <- case vc.outTy of
     TF32 => Right WriteF32
     TF16 => Right (Narrow Binary16)
     TBF16 => Right (Narrow BFloat16)
@@ -294,7 +295,9 @@ bindRows kernel args = do
   env <- bindArguments slots args
   case kernelForm kernel of
     ArrayForm op => checkStorage env op
-    ProductForm vc _ (Right shape) => checkProduct env vc shape SameWidth
+    ProductForm vc _ (Right shape) => case shape.rhs of
+      RhsStrided {} => checkProduct env vc shape SameWidth
+      RhsBlockedN _ => Left (show (RejectUnsupportedEpilogue "blocked RHS requires tiled addressing"))
     ProductForm _ _ (Left err) => Left (show err)
     OtherForm err => Left (show err)
   pure slots
@@ -316,10 +319,12 @@ planCpuKernel kernel args = do
       part <- rowPartition op.rows width width
       Right (ScopedRows slots part (OrderedArray op.action))
     ProductForm vc seed (Right shape) => do
+      let RhsStrided tr pitch = shape.rhs
+            | _ => Left "CPU tiles require a strided RHS"
       (src, dst) <- conversions vc
       part <- rowPartition shape.rows shape.cols shape.outPitch
       let Just op = selectExecution (hwProfileForTarget (kernelTarget kernel)) vc
-                      (\win => Just (MkCpuDot vc.desc win src dst seed shape.inner shape.lhsPitch shape.rhsPitch))
+                      (\win => Just (MkCpuDot vc win src dst seed shape.inner shape.lhsPitch pitch tr))
             | Nothing => Left "no legal CPU register tile"
       Right (ScopedRows slots part (OrderedDot op))
     ProductForm _ _ (Left err) => Left (show err)

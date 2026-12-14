@@ -607,37 +607,36 @@ dotInput name arg ty =
          in (name, wide, [ShloConvert name arg ty wide])
     else (arg, ty, [])
 
-lowerDenseDot : FnGraph -> VerifiedContraction -> Bits32 -> Either ContractionReject DenseBounds ->
+lowerDenseDot : FnGraph -> ContractionDesc -> Bits32 -> Either ContractionReject DenseBounds ->
                 Either TpuEmitErr KernelCore
-lowerDenseDot fg vc seed bounds = do
-  let d = vc.desc
-  if vc.form /= FormDenseSingle || isJust d.rowOffSlot
+lowerDenseDot fg d seed bounds = do
+  if d.form /= FormDenseSingle || isJust d.rowOffSlot
     then refuse fg.fnName RuleUnsupportedEpilogue
            "contraction form (GateUp or row-offset shard) is outside single contiguous dot_general"
            "lower multi-op or sliced contractions via buildTpuSubgraphArtifact"
     else pure ()
-  case vc.inputRounding of
+  case d.inputRounding of
     InputExact  => pure ()
     InputViaF16 =>
       refuse fg.fnName RuleUnsupportedDType
         "explicit InputViaF16 operand rounding cannot be silently dropped by exact-input stablehlo.dot_general"
         "emit explicit f16 conversion ops via buildTpuSubgraphArtifact or use InputExact BF16/F32 inputs"
-  rhsTrans <- case vc.rhsStorage of
-    RhsStrided isTrans _ => Right isTrans
-    RhsBlockedN bn =>
-      refuse fg.fnName RulePackedQuantizedInput
-        ("tile-blocked RHS storage [N/" ++ show bn ++ ", K, " ++ show bn
-         ++ "] cannot be emitted as flat 2D stablehlo.dot_general")
-        "provide contiguous 2D row-major [K, N] or transposed [N, K] RHS storage, or unpack blocked tiles via buildTpuSubgraphArtifact"
   -- The two reads can name the same backing. They occupy distinct ports.
   if length fg.params /= 3
     then refuse fg.fnName RuleMalformedIr "extra parameters on a dense product"
            "supply exactly the three buffer slots used by the contraction"
     else pure ()
-  let inEl = reprElemTy d.lhs.repr
+  let inEl = d.inputTy
   Right layout <- pure bounds
     | Left reason => refuse fg.fnName RuleNonStaticShape (show reason)
                        "supply fixed non-negative extents and row strides"
+  (rhsTrans, rhsPitch) <- case layout.rhs of
+    RhsStrided isTrans pitch => Right (isTrans, pitch)
+    RhsBlockedN bn =>
+      refuse fg.fnName RulePackedQuantizedInput
+        ("tile-blocked RHS storage [N/" ++ show bn ++ ", K, " ++ show bn
+         ++ "] cannot be emitted as flat 2D stablehlo.dot_general")
+        "provide contiguous 2D row-major [K, N] or transposed [N, K] RHS storage, or unpack blocked tiles via buildTpuSubgraphArtifact"
   let (BoundNat m, BoundNat n, BoundNat k) = (layout.rows, layout.cols, layout.inner)
         | _ => refuse fg.fnName RuleNonStaticShape
                  "dynamic or unresolved tensor extent in StableHLO lowering"
@@ -647,7 +646,7 @@ lowerDenseDot fg vc seed bounds = do
   let tight : Nat -> Nat -> AffineBound -> Nat -> Bool
       tight rows cols pitch width = rows == 0 || cols == 0 || pitch == BoundNat width
   if not (tight m k layout.lhsPitch k
-          && tight k n layout.rhsPitch (if rhsTrans then k else n)
+          && tight k n rhsPitch (if rhsTrans then k else n)
           && tight m n layout.outPitch n)
     then refuse fg.fnName RuleNonStaticShape
            "non-tight row strides cannot lower directly to contiguous stablehlo.dot_general"
@@ -674,7 +673,7 @@ lowerDenseDot fg vc seed bounds = do
       accTy   = MkShloTensorTy [m, n] accDt
       outTy   = MkShloTensorTy [m, n] outDt
       (ps, lhsArg, rhsArg) =
-        if d.lhs.bufSlot < d.rhs.bufSlot
+        if d.lhsSlot < d.rhsSlot
           then ([inputBinding 0 lhsTy, inputBinding 1 rhsTy], "%arg0", "%arg1")
           else ([inputBinding 0 rhsTy, inputBinding 1 lhsTy], "%arg1", "%arg0")
       isFp = tpuDTypeIsFloat inDt || tpuDTypeIsFloat accDt || tpuDTypeIsFloat outDt

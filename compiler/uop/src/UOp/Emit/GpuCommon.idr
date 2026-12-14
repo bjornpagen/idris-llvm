@@ -281,27 +281,6 @@ tySupportsWarpSimdCombine _            _            = False
 
 -- 3. GPU Kernel Spec, Closed Launch Representation, and `MTLResidencySet` Metadata
 
-||| Closed resolved RHS storage layout carried by `CheckedContraction`.
-||| - `CheckedRhsStrided transposed stride`: row-major `B[K, stride]` (`False`)
-|||   or transposed `B[N, stride]` (`True`).
-||| - `CheckedRhsBlockedN blockN`: N-blocked contiguous layout `B[ceil(N/blockN), K, blockN]`.
-public export
-data CheckedRhsStorage
-  = CheckedRhsStrided Bool Nat
-  | CheckedRhsBlockedN Nat
-
-public export
-Eq CheckedRhsStorage where
-  CheckedRhsStrided t1 s1 == CheckedRhsStrided t2 s2 = t1 == t2 && s1 == s2
-  CheckedRhsBlockedN b1   == CheckedRhsBlockedN b2   = b1 == b2
-  _                       == _                       = False
-
-public export
-Show CheckedRhsStorage where
-  show (CheckedRhsStrided False s) = "strided(ld=" ++ show s ++ ")"
-  show (CheckedRhsStrided True  s) = "transposed(ld=" ++ show s ++ ")"
-  show (CheckedRhsBlockedN bn)     = "blocked_n(" ++ show bn ++ ")"
-
 ||| Closed execution kind for a scheduled GPU contraction.
 public export
 data CheckedContractionKind : Type where
@@ -353,8 +332,9 @@ record CheckedContraction where
   lhsStride     : Nat
   outStride     : Nat
   kind          : CheckedContractionKind
-  rhsStorage    : CheckedRhsStorage
-  inputRounding : MmaInputRounding
+  rhsStorage    : RhsStorage Nat
+  inputFormat   : MmaInputFmt
+  0 selected    : mmaFragment hw.hwId desc = Just inputFormat
   accumulation  : MmaAccumPolicy
 
 ||| Authoritative checked schedule (convenience projection over `valid.sched`).
@@ -681,7 +661,7 @@ checkFootprint env (OnTrips trips u access) = do
 
 data LaunchStorage
   = ArrayDomains ArrayKernel
-  | ProductDomains VerifiedContraction DenseBounds ProductColumns
+  | ProductDomains ContractionDesc DenseBounds ProductColumns
   | DirectDomains (List (Nat, Ty, StorageDomain)) (List Footprint)
 
 ||| Extraction owns the constructor. In particular one cannot pair the
@@ -1431,90 +1411,86 @@ fitsOutput (i,ty,shape) = do
 -- A cooperative launch changes the mapping from threads to outputs. Only
 -- select it when the emitter implements the whole operation and the graph
 -- licenses reordering. A store alone says nothing about disjointness.
-scheduleMma : (hw : HwProfile) -> IndexedGraph -> (vc : VerifiedContraction) ->
-              ValidContractionSchedule hw vc.desc -> Maybe CheckedContraction
-scheduleMma hw ig vc vs = do
-  let d = vc.desc
-  guard (isNothing d.rowOffSlot)
-  accPolicy <- resolveMmaAccumPolicy d.accTy d.fpContract
-  m   <- constI64InMap ig.nodeMap vc.mExtent
-  n   <- constI64InMap ig.nodeMap vc.nExtent
-  k   <- constI64InMap ig.nodeMap vc.kExtent
-  ldA <- constI64InMap ig.nodeMap vc.lhsStride
-  ldC <- constI64InMap ig.nodeMap vc.outStride
-  guard (m > 0 && n > 0 && k > 0 && ldA >= k && ldC > 0)
-  rhsStor <- case vc.rhsStorage of
-    RhsStrided tr strideNd => do
-      ldB <- constI64InMap ig.nodeMap strideNd
-      guard (ldB > 0)
-      pure (CheckedRhsStrided tr (cast ldB))
-    RhsBlockedN bn => do
-      guard (bn > 0 && bn == vs.sched.tileN)
-      pure (CheckedRhsBlockedN bn)
-  kind <- case vc.form of
-    FormDenseSingle => do
-      case rhsStor of
-        CheckedRhsStrided tr ldB => guard (ldB >= (if tr then cast k else cast n))
-        CheckedRhsBlockedN _     => pure ()
-      pure CkDenseSingle
-    FormGateUpGeGlu upNode _ => do
-      upOff <- constI64InMap ig.nodeMap upNode
-      guard (upOff >= n)
-      case rhsStor of
-        CheckedRhsStrided tr ldB =>
-          if tr then guard (ldB >= cast k) else guard (ldB >= cast (upOff + n))
-        CheckedRhsBlockedN bn =>
-          guard (natMod (cast upOff) bn == 0)
-      pure (CkGateUpGeGlu (cast upOff))
-    FormOnlineVocabStage1 numChunksNd chunkColsNd invT scSl _ mask pSumSl pWSl pArgSl chunkContract => do
-      nc <- constI64InMap ig.nodeMap numChunksNd
-      cc <- constI64InMap ig.nodeMap chunkColsNd
-      guard (nc > 0 && cc > 0 && nc <= cast maxGpuUint32 && ldC == nc)
-      case rhsStor of
-        CheckedRhsStrided tr ldB => guard (ldB >= (if tr then cast k else cast n))
-        CheckedRhsBlockedN _     => pure ()
-      pure (CkOnlineVocabStage1 (cast nc) (cast cc) invT scSl (map fst mask) pSumSl pWSl pArgSl chunkContract)
-  let cols = case kind of
-        CkOnlineVocabStage1 nc _ _ _ _ _ _ _ _ => nc
-        _ => cast n
-  Right part <- pure (rowPartition (BoundNat (cast m)) (BoundNat cols) (BoundNat (cast ldC)))
-    | Left _ => Nothing
-  -- Product verification already proves homogeneous direct loads, the
-  -- conversion chain and every epilogue store. Check target limits here.
-  let sc = vs.sched
-      aEl = reprElemTy d.lhs.repr
-  case (hw.target.backend, sc.tileKind) of
-    (BackendMetal, TileSimdgroupMma) => do
-      -- Lanes form their coordinates before applying the edge predicate.
-      guard (alignUpNat (cast m) sc.tileM <= maxGpuUint32 &&
-             alignUpNat (cast n) sc.tileN <= maxGpuUint32)
-      guard (case accPolicy of
-               AccExactF32        => True
-               AccWidenedF16ToF32 => True
-               AccExactF16        =>
-                 kind == CkDenseSingle && aEl == TF16
-                 && d.outTy == TF16 && vc.inputRounding == InputExact)
-      guard (d.outTy == TF32 || d.outTy == TF16 || d.outTy == TBF16)
-      guard (aEl == TF32 || aEl == TF16 || aEl == TBF16)
-      guard (case kind of
-               CkOnlineVocabStage1 {} =>
-                 accPolicy == AccExactF32 && d.accTy == TF32 && d.outTy == TF32
-                 && n <= int32MaxVal
-                 && sc.tileM == 64 && sc.tileN == 64
-                 && sc.sgM == 2 && sc.sgN == 2
-                 && sc.threadsX == 128 && sc.threadsY == 1
-               _ => True)
-    (BackendPTX, TileAmpereMma) => do
-      -- The Ampere emitter uses 16-byte loads, tight strides, exact inputs, and FP32 output.
-      guard (kind == CkDenseSingle)
-      guard (rhsStor == CheckedRhsStrided False (cast n))
-      guard (vc.inputRounding == InputExact)
-      guard (d.accTy == TF32 && d.outTy == TF32)
-      guard (aEl == TF16 || aEl == TBF16)
-      guard (ldA == k && ldC == n)
-      guard (mod k 8 == 0 && mod n 8 == 0)
-    _ => Nothing
-  pure (MkCheckedContraction hw vc.desc vs (cast m) (cast n) (cast k) (cast ldA) (cast ldC) kind rhsStor vc.inputRounding accPolicy)
+scheduleMma : (hw : HwProfile) -> IndexedGraph -> (vc : ContractionDesc) ->
+              ValidContractionSchedule hw vc -> Maybe CheckedContraction
+scheduleMma hw ig d vs with (mmaFragment hw.hwId d) proof selected
+  scheduleMma hw ig d vs | Nothing = Nothing
+  scheduleMma hw ig d vs | Just fmt = do
+    guard (isNothing d.rowOffSlot)
+    accPolicy <- resolveMmaAccumPolicy d.accTy d.fpContract
+    m   <- constI64InMap ig.nodeMap d.mExtent
+    n   <- constI64InMap ig.nodeMap d.nExtent
+    k   <- constI64InMap ig.nodeMap d.kExtent
+    ldA <- constI64InMap ig.nodeMap d.lhsStride
+    ldC <- constI64InMap ig.nodeMap d.outStride
+    guard (m > 0 && n > 0 && k > 0 && ldA >= k && ldC > 0)
+    rhsStor <- case d.rhsStorage of
+      RhsStrided tr strideNd => do
+        ldB <- constI64InMap ig.nodeMap strideNd
+        guard (ldB > 0)
+        pure (RhsStrided tr (cast ldB))
+      RhsBlockedN bn => do
+        guard (bn > 0 && bn == vs.sched.tileN)
+        pure (RhsBlockedN bn)
+    kind <- case d.form of
+      FormDenseSingle => do
+        case rhsStor of
+          RhsStrided tr ldB => guard (ldB >= (if tr then cast k else cast n))
+          RhsBlockedN _     => pure ()
+        pure CkDenseSingle
+      FormGateUpGeGlu upNode => do
+        upOff <- constI64InMap ig.nodeMap upNode
+        guard (upOff >= n)
+        case rhsStor of
+          RhsStrided tr ldB =>
+            if tr then guard (ldB >= cast k) else guard (ldB >= cast (upOff + n))
+          RhsBlockedN bn =>
+            guard (natMod (cast upOff) bn == 0)
+        pure (CkGateUpGeGlu (cast upOff))
+      FormOnlineVocabStage1 numChunksNd chunkColsNd invT scSl _ mask pSumSl pWSl pArgSl chunkContract => do
+        nc <- constI64InMap ig.nodeMap numChunksNd
+        cc <- constI64InMap ig.nodeMap chunkColsNd
+        guard (nc > 0 && cc > 0 && nc <= cast maxGpuUint32 && ldC == nc)
+        case rhsStor of
+          RhsStrided tr ldB => guard (ldB >= (if tr then cast k else cast n))
+          RhsBlockedN _     => pure ()
+        pure (CkOnlineVocabStage1 (cast nc) (cast cc) invT scSl (map fst mask) pSumSl pWSl pArgSl chunkContract)
+    let cols = case kind of
+          CkOnlineVocabStage1 nc _ _ _ _ _ _ _ _ => nc
+          _ => cast n
+    Right part <- pure (rowPartition (BoundNat (cast m)) (BoundNat cols) (BoundNat (cast ldC)))
+      | Left _ => Nothing
+    -- Product verification already proves homogeneous direct loads, the
+    -- conversion chain and every epilogue store. Check target limits here.
+    let sc = vs.sched
+    case (hw.target.backend, sc.tileKind) of
+      (BackendMetal, TileSimdgroupMma) => do
+        -- Lanes form their coordinates before applying the edge predicate.
+        guard (alignUpNat (cast m) sc.tileM <= maxGpuUint32 &&
+               alignUpNat (cast n) sc.tileN <= maxGpuUint32)
+        guard (case accPolicy of
+                 AccExactF32        => True
+                 AccWidenedF16ToF32 => True
+                 AccExactF16        =>
+                   kind == CkDenseSingle && fmt == FmtF16 && d.outTy == TF16)
+        guard (d.outTy == TF32 || d.outTy == TF16 || d.outTy == TBF16)
+        guard (case kind of
+                 CkOnlineVocabStage1 {} =>
+                   accPolicy == AccExactF32 && d.accTy == TF32 && d.outTy == TF32
+                   && n <= int32MaxVal
+                   && sc.tileM == 64 && sc.tileN == 64
+                   && sc.sgM == 2 && sc.sgN == 2
+                   && sc.threadsX == 128 && sc.threadsY == 1
+                 _ => True)
+      (BackendPTX, TileAmpereMma) => do
+        -- The Ampere emitter uses 16-byte loads, tight strides, exact inputs, and FP32 output.
+        guard (kind == CkDenseSingle)
+        guard (rhsStor == RhsStrided False (cast n))
+        guard (d.accTy == TF32 && d.outTy == TF32)
+        guard (ldA == k && ldC == n)
+        guard (mod k 8 == 0 && mod n 8 == 0)
+      _ => Nothing
+    pure (MkCheckedContraction hw d vs (cast m) (cast n) (cast k) (cast ldA) (cast ldC) kind rhsStor fmt selected accPolicy)
 
 -- Loop and unroll axes run inside a thread. Counting them as grid axes
 -- makes multiple threads execute the same stores.
@@ -1663,7 +1639,7 @@ elementLaunch fg ig writes bx = do
 
 -- The two reads may share storage. Unique destinations, including all
 -- partials, were established separately by kernelBindings and the matcher.
-productStorage : FnGraph -> IndexedGraph -> LaunchMapping -> VerifiedContraction ->
+productStorage : FnGraph -> IndexedGraph -> LaunchMapping -> ContractionDesc ->
                  Either ContractionReject DenseBounds -> Maybe LaunchStorage
 productStorage fg ig launch vc direct = do
   let bound = resolveGridExtent ig fg.root (S (length fg.nodes))
@@ -1672,11 +1648,10 @@ productStorage fg ig launch vc direct = do
   -- The verified single-product form already checked these same bounds
   -- during classification. Rebind the dynamic operands only at launch.
   Left _ <- pure direct | Right b => pure (ProductDomains vc b SameWidth)
-  bounds <- [| MkDenseBounds (bound vc.mExtent) (bound vc.nExtent) (bound vc.kExtent)
-                             (bound vc.lhsStride) (bound vc.rhsStride) (bound vc.outStride) |]
+  bounds <- productBounds bound vc
   columns <- case vc.form of
     FormDenseSingle => Just SameWidth
-    FormGateUpGeGlu offset _ => SecondSlice <$> bound offset
+    FormGateUpGeGlu offset => SecondSlice <$> bound offset
     FormOnlineVocabStage1 count width _ _ rhs mask _ _ _ _ => do
       -- Tiled vocabulary emission clips both the tile and mask read.
       -- Element launches evaluate the original graph, including padding.
