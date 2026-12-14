@@ -665,6 +665,55 @@ floatingRecipe n = case n.instr of
   InstWhere => not (isManagedTy n.ty)
   _ => opCanHashCons n.op
 
+-- A consumer requests the operands that actually execute at this point.
+-- The ready set belongs to that consumer's current activation. Traversing
+-- an operand before its user preserves order even in a shared expression.
+export
+foldRecipes : List UOpNode -> (UOpId -> Maybe UOpNode) -> (st -> UOpId -> Bool) ->
+              (UOpId -> err) -> (UOpNode -> st -> Either err st) -> List UOpId -> st -> Either err st
+foldRecipes inventory fetch ready missing bind operands start = foldlM (need inventory) start operands
+  where
+    need : List UOpNode -> st -> UOpId -> Either err st
+    need depth state u = if ready state u then Right state else case depth of
+      [] => Left (missing u)
+      _ :: rest => do
+        Just n <- pure (fetch u) | Nothing => Left (missing u)
+        unless (floatingRecipe n) (Left (missing u))
+        prior <- foldlM (need rest) state n.src
+        bind n prior
+
+-- Origins compose in element units. A view replaces the shape and
+-- strides of its parent, retaining the actual backing identity.
+public export
+record StridedView where
+  constructor MkStridedView
+  base    : UOpId
+  offset  : UOpId
+  origins : List UOpId
+  extents : List UOpId
+  strides : List UOpId
+
+export
+viewLayout : Maybe StridedView -> Nat -> List UOpId -> Either String StridedView
+viewLayout previous rank (buf :: off :: rest) = do
+  let (es, ss) = splitAt rank rest
+  unless (length ss == rank) (Left "array_view rank mismatch")
+  pure $ case previous of
+    Just p => MkStridedView p.base off (p.offset :: p.origins) es ss
+    Nothing => MkStridedView buf off [] es ss
+viewLayout _ _ _ = Left "array_view missing base or offset"
+
+public export
+data IndexAddress = Address UOpId UOpId (List UOpId) (List (UOpId, UOpId))
+
+export
+indexAddress : Maybe StridedView -> UOpId -> List UOpId -> Either String IndexAddress
+indexAddress (Just v) _ indices = do
+  unless (length indices == length v.strides) (Left "array_index rank mismatch")
+  pure (Address v.base v.offset v.origins (zip indices v.strides))
+indexAddress Nothing buf [i] = Right (Address buf i [] [])
+indexAddress Nothing buf _ = Left ("buffer v" ++ show buf ++ " needs an explicit strided view")
+
 public export
 recipeNode : UOpId -> RegionId -> PureKey -> UOpNode
 recipeNode u r (PKConst c) = MkUOpNode u 0 (constTy c) r [] (InstConst c)
@@ -1280,7 +1329,7 @@ nodeAt k nodes = case definitionAt k nodes of
 operandTypes : NodeMap -> List UOpId -> Either VerifyError (List Ty)
 operandTypes nodes = traverse (\u => maybe (Left (ErrMissingNode u)) (Right . defTy) (definitionAt u nodes))
 
-data BodySignature = TransferTarget RegionId Nat | IndexBody Nat Ty | UpdateBody UOpId
+data BodySignature = TransferTarget RegionId Nat | IndexBody Nat Ty | UpdateBody UOpId | MemoBody UOpId Ty
 
 Bodies : Type
 Bodies = SM.SortedMap RegionId BodySignature
@@ -1288,6 +1337,7 @@ Bodies = SM.SortedMap RegionId BodySignature
 bodyResult : NodeMap -> BodySignature -> Maybe Ty
 bodyResult _ (TransferTarget _ _) = Nothing
 bodyResult _ (IndexBody _ t) = Just t
+bodyResult _ (MemoBody _ t) = Just t
 bodyResult nodes (UpdateBody buf) = do
   b <- definitionAt buf nodes
   TLArray 1 t <- pure (defTy b) | _ => Nothing
@@ -1313,6 +1363,9 @@ declarations seen r = go 0 r.decls seen
 
 valueBody : Bodies -> UOpNode -> Either VerifyError Bodies
 valueBody seen nd = case nd.instr of
+  InstMemoDelay _ body => case nd.ty of
+    TMemo t => bindBody nd.nodeId body (MemoBody nd.nodeId t) seen
+    _ => Left (ErrTypeMismatch nd.nodeId "memo needs a delayed result")
   InstReduce step body => bindBody nd.nodeId body (IndexBody 1 step.stateTy) seen
   InstRange _ body => bindBody nd.nodeId body (IndexBody 1 TUnit) seen
   InstArrayBuild _ body => case nd.ty of
@@ -1510,6 +1563,7 @@ moduleVerifyIndex imports sums fns = do
 ctorFieldsAt : VerifyIndex -> Nat -> Nat -> Maybe (List Ty)
 ctorFieldsAt ix sid cid = SM.lookup sid ix.sumFields >>= listNth cid
 
+export
 checkCall : Callees -> UOpId -> Nat -> String -> List Ty -> Maybe Ty -> String -> Either VerifyError ()
 checkCall targets uid fid nm tys mRet kind = case targets of
   Specialized byId => case byId fid of
@@ -1698,10 +1752,6 @@ checkFnClosuresWith callees fg nodeMap rgnMap rgnCount cmap0 =
     go _ cmap [] = Right cmap
     go childMap cmap (nd :: rest) = case nd.instr of
       InstLambda cid lamR => do
-        if nd.ty /= TClosure cid
-          then Left (ErrClosureSigMismatch nd.nodeId cid
-                 ("lambda result type " ++ show nd.ty ++ " != " ++ show (TClosure cid)))
-          else Right ()
         lamRn <- case SM.lookup lamR rgnMap of
           Nothing => Left (ErrMissingRegion lamR)
           Just r  => Right r
@@ -1883,6 +1933,228 @@ checkDemands nodes regions scopes inventory rn = do
     demand : RegionScope -> SS.SortedSet UOpId -> UOpId -> Either VerifyError (SS.SortedSet UOpId)
     demand scope seen u = visit scope u inventory (SS.insert u seen, [u])
 
+public export
+record InstructionEnv where
+  constructor MkInstructionEnv
+  called : Callees
+  fieldsFor : Nat -> Nat -> Maybe (List Ty)
+  registry : RustRegistry
+  resultFor : UOpId -> Maybe UOpNode
+  regionFor : RegionId -> Maybe RegionNode
+
+checkChild : InstructionEnv -> RegionId -> RegionKind -> RegionId -> Either VerifyError ()
+checkChild env parentR expectedKind childR =
+  case env.regionFor childR of
+    Nothing => Left (ErrMissingRegion childR)
+    Just rn =>
+      if rn.parent == Just parentR && rn.kind == expectedKind
+        then Right ()
+        else Left (ErrBadChildRegion parentR childR)
+
+checkAccess : UOpNode -> List Ty -> Either VerifyError ()
+checkAccess nd tys = case viewBufferAccess nd.instr nd.ty (zip tys nd.src) of
+  Just _ => Right ()
+  Nothing => Left (ErrTypeMismatch nd.nodeId
+    (opName nd.op ++ " cannot access " ++ show tys ++ " with result " ++ show nd.ty))
+
+-- The same decision accepts direct builder operands and resolved wire
+-- operands. Graph admission first checks lexical membership and order.
+export
+checkInstruction : Phase -> InstructionEnv -> Maybe Ty -> UOpNode -> List Ty -> Either VerifyError ()
+checkInstruction ph env returns nd tys = do
+  unless (allowedInPhase ph nd.op) (Left (ErrPhaseViolation ph nd.op nd.nodeId))
+  unless (exitAllowed nd.instr) (Left (ErrUntrustedUnreachable nd.nodeId))
+  when (opRole nd.op == RoleTerm && nd.ty /= TUnit) (Left (ErrTypeMismatch nd.nodeId "control transfer cannot bind a result"))
+  unless (length tys == length nd.src) (Left (ErrTypeMismatch nd.nodeId "operand count does not match source vector"))
+  case nd.instr of
+    InstConst c =>
+      if not (isNil tys) || nd.ty /= constTy c then Left (ErrTypeMismatch nd.nodeId "const type mismatch")
+      else case c of
+        CAtom sid cid => case env.fieldsFor sid cid of
+          Just [] => Right ()
+          _ => Left (ErrTypeMismatch nd.nodeId ("atom " ++ show sid ++ "." ++ show cid ++ " requires a nullary constructor"))
+        _ => Right ()
+    InstAlu aop =>
+      if aluTypesOk aop tys nd.ty then Right ()
+      else Left (ErrTypeMismatch nd.nodeId ("bad alu types for " ++ show aop))
+    InstCast cop =>
+      case tys of
+        [tIn] => if castTypesOk cop tIn nd.ty then Right ()
+                 else Left (ErrTypeMismatch nd.nodeId ("bad cast " ++ show cop))
+        _ => Left (ErrTypeMismatch nd.nodeId "cast expects 1 operand")
+    InstWhere =>
+      case tys of
+        [TBool, t1, t2] => if t1 == t2 && nd.ty == t1 then Right ()
+                           else Left (ErrTypeMismatch nd.nodeId "where branch types mismatch")
+        _ => Left (ErrTypeMismatch nd.nodeId "where expects (bool, a, a)")
+    InstGuard gk _ _ =>
+      if guardTypesOk gk tys nd.ty then Right ()
+      else Left (ErrTypeMismatch nd.nodeId ("bad guard types for " ++ show gk))
+    InstSwitch arms defR => do
+      case tys of
+        [st] => if isScrutTyBool st then checkSwitchKeys nd.nodeId st SS.empty arms
+                else Left (ErrTypeMismatch nd.nodeId "switch scrutinee must be int/bool/char")
+        _ => Left (ErrTypeMismatch nd.nodeId "switch expects 1 scrutinee")
+      checkAll (\(_, ar) => checkChild env nd.home RgnSwitchArm ar) arms
+      checkChild env nd.home RgnSwitchArm defR
+    InstCon sid cid hmask => do
+      if not (isStaticCellFlag nd.flags) then Right ()
+        else if hmask /= 0 then Left (ErrTypeMismatch nd.nodeId "static constructor has uninitialized fields")
+        else checkAll (\u => case env.resultFor u of
+          Just src => if isImmortalVal src then Right ()
+            else Left (ErrTypeMismatch nd.nodeId ("static constructor depends on dynamic v" ++ show u))
+          Nothing => Left (ErrMissingNode u)) nd.src
+      if hmask /= 0 && not (allowedInPhase ph OpHole)
+        then Left (ErrPhaseViolation ph OpHole nd.nodeId)
+        else Right ()
+      Just allF <- pure (env.fieldsFor sid cid)
+        | Nothing => Left (ErrTypeMismatch nd.nodeId "unknown sum/ctor in con")
+      Just expectedSrc <- pure (initializedTys hmask allF)
+        | Nothing => Left (ErrTypeMismatch nd.nodeId "hole mask exceeds constructor arity")
+      if tys == expectedSrc && nd.ty == TSum sid
+        then Right ()
+        else Left (ErrTypeMismatch nd.nodeId
+             ("constructor " ++ show sid ++ "." ++ show cid ++
+              " expects " ++ show expectedSrc ++ " -> " ++ show (TSum sid) ++
+              ", got " ++ show tys ++ " -> " ++ show nd.ty ++
+              " from " ++ show nd.src))
+    InstField sid cid fidx =>
+      case (tys, env.fieldsFor sid cid >>= listNth fidx) of
+        ([TSum s'], Just fty) =>
+          if s' == sid && nd.ty == fty then Right ()
+          else Left (ErrTypeMismatch nd.nodeId "field projection type mismatch")
+        _ => Left (ErrTypeMismatch nd.nodeId "invalid field projection")
+    InstTag =>
+      case tys of
+        [TSum _] => if nd.ty == TInt W32 Unsigned then Right ()
+                    else Left (ErrTypeMismatch nd.nodeId "tag must return u32")
+        _ => Left (ErrTypeMismatch nd.nodeId "tag expects sum")
+    InstLambda cid lamR => do
+      unless (nd.ty == TClosure cid) (Left (ErrClosureSigMismatch nd.nodeId cid "lambda result has wrong closure family"))
+      checkChild env nd.home RgnLambda lamR
+    InstApply =>
+      case tys of
+        (TClosure _ :: _) => Right ()
+        _ => Left (ErrTypeMismatch nd.nodeId "apply expects closure")
+    InstMemoDelay caf memoR => do
+      checkChild env nd.home RgnMemo memoR
+      when (caf && not (null tys)) (Left (ErrTypeMismatch nd.nodeId "shared memo cannot have local captures"))
+    InstMemoForce _ _ =>
+      case tys of
+        [TMemo a] => if nd.ty == a then Right ()
+                     else Left (ErrTypeMismatch nd.nodeId "memo_force return mismatch")
+        _ => Left (ErrTypeMismatch nd.nodeId "memo_force expects memo")
+    InstArrayBuild rk bR => do
+      checkChild env nd.home RgnArrayBody bR
+      case nd.ty of
+        TArray rk' _ =>
+          if rk == rk' && length tys == rk && all (== TInt W64 Signed) tys then Right ()
+          else Left (ErrTypeMismatch nd.nodeId "array_build rank/extents mismatch")
+        _ => Left (ErrTypeMismatch nd.nodeId "array_build must return TArray")
+    InstArrayIndex =>
+      case tys of
+        (TArray rk elemT :: idxs) =>
+          if length idxs == rk && all (== TInt W64 Signed) idxs && nd.ty == elemT then Right ()
+          else Left (ErrTypeMismatch nd.nodeId "array_index rank/elem mismatch")
+        _ => Left (ErrTypeMismatch nd.nodeId "array_index expects TArray")
+    InstArrayView outRk =>
+      case (tys, nd.ty) of
+        (TArray _ elemT :: rest, TArray outRk' elemT') =>
+          if outRk == outRk' && elemT == elemT' && length rest == S (outRk + outRk) && all (== TInt W64 Signed) rest
+            then Right ()
+            else Left (ErrTypeMismatch nd.nodeId "array_view rank/stride mismatch")
+        _ => Left (ErrTypeMismatch nd.nodeId "array_view type mismatch")
+    InstRange _ bR => do
+      checkChild env nd.home RgnRangeBody bR
+      if tys == [TInt W64 Signed] && nd.ty == TUnit
+        then Right ()
+        else Left (ErrTypeMismatch nd.nodeId "range expects i64 extent and unit result")
+    InstReduce _ _ => do
+      Just red <- pure (viewReduction nd)
+        | Nothing => Left (ErrTypeMismatch nd.nodeId "invalid reduction step, arity or result")
+      checkChild env nd.home RgnReduceBody red.bodyId
+      if tys == [TInt W64 Signed, red.accTy] then Right ()
+         else Left (ErrTypeMismatch nd.nodeId "reduce expects (i64, acc)")
+    InstBarrier _ => unless (null tys && nd.ty == TUnit) (Left (ErrTypeMismatch nd.nodeId "barrier takes no operands and returns unit"))
+    InstAlloc kind =>
+      if allocTypesOk kind tys nd.ty then Right ()
+      else Left (ErrTypeMismatch nd.nodeId ("invalid allocation " ++ allocKindName kind ++ " " ++ show tys ++ " -> " ++ show nd.ty))
+    InstLoad _ => checkAccess nd tys
+    InstStore _ => checkAccess nd tys
+    InstExchange _ _ => checkAccess nd tys
+    InstArrayUpdate uR => do
+      checkChild env nd.home RgnUpdateBody uR
+      case tys of
+        [TLArray 1 _, TInt W64 Signed] => unless (nd.ty == TUnit) (Left (ErrTypeMismatch nd.nodeId "array update returns unit"))
+        _ => Left (ErrTypeMismatch nd.nodeId "array_update expects (larr, i64)")
+    InstShuffle _ =>
+      case tys of
+        [valT, TInt _ _] =>
+          if nd.ty == valT then Right () else Left (ErrTypeMismatch nd.nodeId "shuffle result type must match value")
+        _ => Left (ErrTypeMismatch nd.nodeId "shuffle expects (val, laneOrMask)")
+    InstDup =>
+      unless (length tys == 1 && nd.ty == TUnit) (Left (ErrTypeMismatch nd.nodeId "dup expects one operand and returns unit"))
+    InstDrop dk => do
+      unless (nd.ty == TUnit) (Left (ErrTypeMismatch nd.nodeId "drop returns unit"))
+      case (dk, tys) of
+        (DropToken, [TReuseTok])      => Right ()
+        (DropMaybeToken, [TReuseTok]) => Right ()
+        (DropToken, _)                => Left (ErrTypeMismatch nd.nodeId "drop.token expects reuse_tok")
+        (DropMaybeToken, _)           => Left (ErrTypeMismatch nd.nodeId "drop.maybe_token expects reuse_tok")
+        (_, [_])                      => Right ()
+        _                             => Left (ErrTypeMismatch nd.nodeId "drop expects 1 arg")
+    InstIsUnique =>
+      if length tys == 1 && nd.ty == TBool then Right ()
+      else Left (ErrTypeMismatch nd.nodeId "is_unique expects 1 arg -> bool")
+    InstReset =>
+      case tys of
+        [TSum _] => if nd.ty == TReuseTok then Right ()
+                    else Left (ErrTypeMismatch nd.nodeId "reset must return reuse_tok")
+        _ => Left (ErrTypeMismatch nd.nodeId "reset expects sum cell")
+    InstReuse sid cid _ =>
+      case (tys, env.fieldsFor sid cid) of
+        (TReuseTok :: fTys, Just expF) =>
+          if fTys == expF && nd.ty == TSum sid then Right ()
+          else Left (ErrTypeMismatch nd.nodeId "reuse field types mismatch")
+        _ => Left (ErrTypeMismatch nd.nodeId "reuse expects (reuse_tok, fields...)")
+    InstHole HoleRoot =>
+      case nd.ty of
+        THolePtr _ => if isNil tys then Right () else Left (ErrTypeMismatch nd.nodeId "hole.root takes 0 args")
+        _ => Left (ErrTypeMismatch nd.nodeId "hole.root must return THolePtr")
+    InstHole (HoleField _) =>
+      case (tys, nd.ty) of
+        ([TSum _], THolePtr _) => Right ()
+        _ => Left (ErrTypeMismatch nd.nodeId "hole.field expects sum -> THolePtr")
+    InstHole HoleFill =>
+      case tys of
+        [THolePtr a, v] => if a == v && nd.ty == TUnit then Right ()
+                           else Left (ErrTypeMismatch nd.nodeId "hole.fill type mismatch")
+        _ => Left (ErrTypeMismatch nd.nodeId "hole.fill expects (THolePtr a, a)")
+    InstHole HoleTake =>
+      case tys of
+        [THolePtr a] => if nd.ty == a then Right ()
+                        else Left (ErrTypeMismatch nd.nodeId "hole.take type mismatch")
+        _ => Left (ErrTypeMismatch nd.nodeId "hole.take expects THolePtr a")
+    InstFrameOp fk n =>
+      let addr = \t => if t == TInt W64 Signed then Just () else Nothing
+      in case frameAccess addr fk n nd.ty tys of
+           Just _ => Right ()
+           Nothing => Left (ErrTypeMismatch nd.nodeId ("invalid frame." ++ frameKindName fk ++ " signature"))
+    InstCall fid nm => checkCall env.called nd.nodeId fid nm tys (Just nd.ty) "call"
+    InstTailCall fid nm =>
+      checkCall env.called nd.nodeId fid nm tys returns "tail_call"
+    InstExtCall sid nm => case checkExternal env.registry sid nm tys nd.ty of
+      Left msg => Left (ErrTypeMismatch nd.nodeId msg)
+      Right () => Right ()
+    InstReturn => case (tys, returns) of
+      ([], Nothing) => Right ()
+      ([], Just TUnit) => Right ()
+      ([t], result) => unless (maybe True (== t) result) (Left (ErrTypeMismatch nd.nodeId "return type != region result"))
+      _ => Left (ErrTypeMismatch nd.nodeId "return does not match region result")
+    InstJump _ => Right ()
+    InstCrash _ _ => unless (null tys || tys == [TInt W64 Signed]) (Left (ErrTypeMismatch nd.nodeId "crash expects optional i64"))
+    InstUnreachable _ => unless (null tys) (Left (ErrTypeMismatch nd.nodeId "unreachable takes no operands"))
+
 ||| Complete independent structural + type verifier for flat arena graphs.
 checkFnAt : (ph : Phase) -> (ix : VerifyIndex) -> (fg : FnGraph) ->
             SM.SortedMap Nat ClosFamState ->
@@ -1907,7 +2179,8 @@ checkFnAt ph ix fg families = do
   -- 4. Pure DAG acyclicity check (3-color DFS threading visited SortedSet -> O((|V|+|E|) log |V|))
   _ <- checkAllPure nodeMap (S nodeCount) SS.empty fg.nodes
   -- 5. Check every node (phase, scheduling, types, dominance, isolation, children)
-  checkAll (checkNode nodeMap rgnMap scopes stmtSet) fg.nodes
+  let env = MkInstructionEnv ix.callees (ctorFieldsAt ix) ix.externals (\u => nodeAt u nodeMap) (\r => SM.lookup r rgnMap)
+  checkAll (checkNode nodeMap env scopes stmtSet) fg.nodes
   -- 6. Check every region (params, stmts causal order, terminator, jumps)
   checkAll (checkRegion nodeMap rgnMap scopes yields) fg.regions
   -- At input, before demand can be trimmed or the guard discharged by a zone.
@@ -1953,219 +2226,15 @@ checkFnAt ph ix fg families = do
           done1 <- checkPureAcyclic nodeMap k SS.empty done nd.nodeId
           checkAllPure nodeMap k done1 ns
 
-    checkChild : SM.SortedMap RegionId RegionNode -> RegionId -> RegionKind -> RegionId -> Either VerifyError ()
-    checkChild rgnMap parentR expectedKind childR =
-      case SM.lookup childR rgnMap of
-        Nothing => Left (ErrMissingRegion childR)
-        Just rn =>
-          if rn.parent == Just parentR && rn.kind == expectedKind
-            then Right ()
-            else Left (ErrBadChildRegion parentR childR)
-
-    checkAccess : UOpNode -> List Ty -> Either VerifyError ()
-    checkAccess nd tys = case viewBufferAccess nd.instr nd.ty (zip tys nd.src) of
-      Just _ => Right ()
-      Nothing => Left (ErrTypeMismatch nd.nodeId
-        (opName nd.op ++ " cannot access " ++ show tys ++ " with result " ++ show nd.ty))
-
-    checkNodeTypes : NodeMap -> SM.SortedMap RegionId RegionNode ->
-                     Maybe Ty -> UOpNode -> List Ty -> Either VerifyError ()
-    checkNodeTypes nodeMap rgnMap returns nd tys =
-      case nd.instr of
-        InstConst c =>
-          if not (isNil tys) || nd.ty /= constTy c then Left (ErrTypeMismatch nd.nodeId "const type mismatch")
-          else case c of
-            CAtom sid cid => case ctorFieldsAt ix sid cid of
-              Just [] => Right ()
-              _ => Left (ErrTypeMismatch nd.nodeId ("atom " ++ show sid ++ "." ++ show cid ++ " requires a nullary constructor"))
-            _ => Right ()
-        InstAlu aop =>
-          if aluTypesOk aop tys nd.ty then Right ()
-          else Left (ErrTypeMismatch nd.nodeId ("bad alu types for " ++ show aop))
-        InstCast cop =>
-          case tys of
-            [tIn] => if castTypesOk cop tIn nd.ty then Right ()
-                     else Left (ErrTypeMismatch nd.nodeId ("bad cast " ++ show cop))
-            _ => Left (ErrTypeMismatch nd.nodeId "cast expects 1 operand")
-        InstWhere =>
-          case tys of
-            [TBool, t1, t2] => if t1 == t2 && nd.ty == t1 then Right ()
-                               else Left (ErrTypeMismatch nd.nodeId "where branch types mismatch")
-            _ => Left (ErrTypeMismatch nd.nodeId "where expects (bool, a, a)")
-        InstGuard gk _ _ =>
-          if guardTypesOk gk tys nd.ty then Right ()
-          else Left (ErrTypeMismatch nd.nodeId ("bad guard types for " ++ show gk))
-        InstSwitch arms defR => do
-          case tys of
-            [st] => if isScrutTyBool st then checkSwitchKeys nd.nodeId st SS.empty arms
-                    else Left (ErrTypeMismatch nd.nodeId "switch scrutinee must be int/bool/char")
-            _ => Left (ErrTypeMismatch nd.nodeId "switch expects 1 scrutinee")
-          checkAll (\(_, ar) => checkChild rgnMap nd.home RgnSwitchArm ar) arms
-          checkChild rgnMap nd.home RgnSwitchArm defR
-        InstCon sid cid hmask => do
-          if not (isStaticCellFlag nd.flags) then Right ()
-            else if hmask /= 0 then Left (ErrTypeMismatch nd.nodeId "static constructor has uninitialized fields")
-            else checkAll (\u => case nodeAt u nodeMap of
-              Just src => if isImmortalVal src then Right ()
-                else Left (ErrTypeMismatch nd.nodeId ("static constructor depends on dynamic v" ++ show u))
-              Nothing => Left (ErrMissingNode u)) nd.src
-          if hmask /= 0 && not (allowedInPhase ph OpHole)
-            then Left (ErrPhaseViolation ph OpHole nd.nodeId)
-            else Right ()
-          Just allF <- pure (ctorFieldsAt ix sid cid)
-            | Nothing => Left (ErrTypeMismatch nd.nodeId "unknown sum/ctor in con")
-          Just expectedSrc <- pure (initializedTys hmask allF)
-            | Nothing => Left (ErrTypeMismatch nd.nodeId "hole mask exceeds constructor arity")
-          if tys == expectedSrc && nd.ty == TSum sid
-            then Right ()
-            else Left (ErrTypeMismatch nd.nodeId
-                 ("constructor " ++ show sid ++ "." ++ show cid ++
-                  " expects " ++ show expectedSrc ++ " -> " ++ show (TSum sid) ++
-                  ", got " ++ show tys ++ " -> " ++ show nd.ty ++
-                  " from " ++ show nd.src))
-        InstField sid cid fidx =>
-          case (tys, ctorFieldsAt ix sid cid >>= listNth fidx) of
-            ([TSum s'], Just fty) =>
-              if s' == sid && nd.ty == fty then Right ()
-              else Left (ErrTypeMismatch nd.nodeId "field projection type mismatch")
-            _ => Left (ErrTypeMismatch nd.nodeId "invalid field projection")
-        InstTag =>
-          case tys of
-            [TSum _] => if nd.ty == TInt W32 Unsigned then Right ()
-                        else Left (ErrTypeMismatch nd.nodeId "tag must return u32")
-            _ => Left (ErrTypeMismatch nd.nodeId "tag expects sum")
-        InstLambda _ lamR => checkChild rgnMap nd.home RgnLambda lamR
-        InstApply =>
-          case tys of
-            (TClosure _ :: _) => Right ()
-            _ => Left (ErrTypeMismatch nd.nodeId "apply expects closure")
-        InstMemoDelay _ memoR => checkChild rgnMap nd.home RgnMemo memoR
-        InstMemoForce _ _ =>
-          case tys of
-            [TMemo a] => if nd.ty == a then Right ()
-                         else Left (ErrTypeMismatch nd.nodeId "memo_force return mismatch")
-            _ => Left (ErrTypeMismatch nd.nodeId "memo_force expects memo")
-        InstArrayBuild rk bR => do
-          checkChild rgnMap nd.home RgnArrayBody bR
-          case nd.ty of
-            TArray rk' _ =>
-              if rk == rk' && length tys == rk && all (== TInt W64 Signed) tys then Right ()
-              else Left (ErrTypeMismatch nd.nodeId "array_build rank/extents mismatch")
-            _ => Left (ErrTypeMismatch nd.nodeId "array_build must return TArray")
-        InstArrayIndex =>
-          case tys of
-            (TArray rk elemT :: idxs) =>
-              if length idxs == rk && all (== TInt W64 Signed) idxs && nd.ty == elemT then Right ()
-              else Left (ErrTypeMismatch nd.nodeId "array_index rank/elem mismatch")
-            _ => Left (ErrTypeMismatch nd.nodeId "array_index expects TArray")
-        InstArrayView outRk =>
-          case (tys, nd.ty) of
-            (TArray _ elemT :: rest, TArray outRk' elemT') =>
-              if outRk == outRk' && elemT == elemT' && length rest == S (outRk + outRk) && all (== TInt W64 Signed) rest
-                then Right ()
-                else Left (ErrTypeMismatch nd.nodeId "array_view rank/stride mismatch")
-            _ => Left (ErrTypeMismatch nd.nodeId "array_view type mismatch")
-        InstRange _ bR => do
-          checkChild rgnMap nd.home RgnRangeBody bR
-          if tys == [TInt W64 Signed] && nd.ty == TUnit
-            then Right ()
-            else Left (ErrTypeMismatch nd.nodeId "range expects i64 extent and unit result")
-        InstReduce _ _ => do
-          Just red <- pure (viewReduction nd)
-            | Nothing => Left (ErrTypeMismatch nd.nodeId "invalid reduction step, arity or result")
-          checkChild rgnMap nd.home RgnReduceBody red.bodyId
-          if tys == [TInt W64 Signed, red.accTy] then Right ()
-             else Left (ErrTypeMismatch nd.nodeId "reduce expects (i64, acc)")
-        InstBarrier _ => Right ()
-        InstAlloc _ =>
-          if tys == [TInt W64 Signed] then Right ()
-          else Left (ErrTypeMismatch nd.nodeId "alloc expects i64 count")
-        InstLoad _ => checkAccess nd tys
-        InstStore _ => checkAccess nd tys
-        InstExchange _ _ => checkAccess nd tys
-        InstArrayUpdate uR => do
-          checkChild rgnMap nd.home RgnUpdateBody uR
-          case tys of
-            [TLArray 1 _, TInt W64 Signed] => Right ()
-            _ => Left (ErrTypeMismatch nd.nodeId "array_update expects (larr, i64)")
-        InstShuffle _ =>
-          case tys of
-            [valT, TInt _ _] =>
-              if nd.ty == valT then Right () else Left (ErrTypeMismatch nd.nodeId "shuffle result type must match value")
-            _ => Left (ErrTypeMismatch nd.nodeId "shuffle expects (val, laneOrMask)")
-        InstDup =>
-          if length tys == 1 then Right () else Left (ErrTypeMismatch nd.nodeId "dup expects 1 arg")
-        InstDrop dk =>
-          case (dk, tys) of
-            (DropToken, [TReuseTok])      => Right ()
-            (DropMaybeToken, [TReuseTok]) => Right ()
-            (DropToken, _)                => Left (ErrTypeMismatch nd.nodeId "drop.token expects reuse_tok")
-            (DropMaybeToken, _)           => Left (ErrTypeMismatch nd.nodeId "drop.maybe_token expects reuse_tok")
-            (_, [_])                      => Right ()
-            _                             => Left (ErrTypeMismatch nd.nodeId "drop expects 1 arg")
-        InstIsUnique =>
-          if length tys == 1 && nd.ty == TBool then Right ()
-          else Left (ErrTypeMismatch nd.nodeId "is_unique expects 1 arg -> bool")
-        InstReset =>
-          case tys of
-            [TSum _] => if nd.ty == TReuseTok then Right ()
-                        else Left (ErrTypeMismatch nd.nodeId "reset must return reuse_tok")
-            _ => Left (ErrTypeMismatch nd.nodeId "reset expects sum cell")
-        InstReuse sid cid _ =>
-          case (tys, ctorFieldsAt ix sid cid) of
-            (TReuseTok :: fTys, Just expF) =>
-              if fTys == expF && nd.ty == TSum sid then Right ()
-              else Left (ErrTypeMismatch nd.nodeId "reuse field types mismatch")
-            _ => Left (ErrTypeMismatch nd.nodeId "reuse expects (reuse_tok, fields...)")
-        InstHole HoleRoot =>
-          case nd.ty of
-            THolePtr _ => if isNil tys then Right () else Left (ErrTypeMismatch nd.nodeId "hole.root takes 0 args")
-            _ => Left (ErrTypeMismatch nd.nodeId "hole.root must return THolePtr")
-        InstHole (HoleField _) =>
-          case (tys, nd.ty) of
-            ([TSum _], THolePtr _) => Right ()
-            _ => Left (ErrTypeMismatch nd.nodeId "hole.field expects sum -> THolePtr")
-        InstHole HoleFill =>
-          case tys of
-            [THolePtr a, v] => if a == v && nd.ty == TUnit then Right ()
-                               else Left (ErrTypeMismatch nd.nodeId "hole.fill type mismatch")
-            _ => Left (ErrTypeMismatch nd.nodeId "hole.fill expects (THolePtr a, a)")
-        InstHole HoleTake =>
-          case tys of
-            [THolePtr a] => if nd.ty == a then Right ()
-                            else Left (ErrTypeMismatch nd.nodeId "hole.take type mismatch")
-            _ => Left (ErrTypeMismatch nd.nodeId "hole.take expects THolePtr a")
-        InstFrameOp fk n =>
-          let addr = \t => if t == TInt W64 Signed then Just () else Nothing
-          in case frameAccess addr fk n nd.ty tys of
-               Just _ => Right ()
-               Nothing => Left (ErrTypeMismatch nd.nodeId ("invalid frame." ++ frameKindName fk ++ " signature"))
-        InstCall fid nm => checkCall ix.callees nd.nodeId fid nm tys (Just nd.ty) "call"
-        InstTailCall fid nm =>
-          checkCall ix.callees nd.nodeId fid nm tys returns "tail_call"
-        InstExtCall sid nm => case checkExternal ix.externals sid nm tys nd.ty of
-          Left msg => Left (ErrTypeMismatch nd.nodeId msg)
-          Right () => Right ()
-        InstReturn =>
-          if length tys <= 1 then Right ()
-          else Left (ErrTypeMismatch nd.nodeId "return expects 0 or 1 val")
-        InstJump _ => Right ()
-        InstCrash _ _ => Right ()
-        InstUnreachable _ => Right ()
-
-    checkNode : NodeMap -> SM.SortedMap RegionId RegionNode ->
+    checkNode : NodeMap -> InstructionEnv ->
                 Scopes -> SS.SortedSet UOpId -> UOpNode -> Either VerifyError ()
-    checkNode nodeMap rgnMap scopes stmtSet nd = do
-      if not (allowedInPhase ph nd.op)
-        then Left (ErrPhaseViolation ph nd.op nd.nodeId)
-        else Right ()
+    checkNode nodeMap env scopes stmtSet nd = do
       if opRole nd.op /= RoleTerm && not (floatingRecipe nd) && not (SS.contains nd.nodeId stmtSet)
         then Left (ErrFloatingStmt nd.op nd.nodeId)
         else Right ()
-      if exitAllowed nd.instr then Right () else Left (ErrUntrustedUnreachable nd.nodeId)
       Just scope <- pure (SM.lookup nd.home scopes) | Nothing => Left (ErrMissingRegion nd.home)
       tys <- operands scope nd.src
-      checkNodeTypes nodeMap rgnMap scope.returns nd tys
+      checkInstruction ph env scope.returns nd tys
       where
         operands : RegionScope -> List UOpId -> Either VerifyError (List Ty)
         operands _ [] = Right []
@@ -2241,6 +2310,10 @@ checkFnAt ph ix fg families = do
       case SM.lookup rn.rgnId bodies of
         Just (TransferTarget owner _) =>
           unless (rn.parent == Just owner && isLabelKind rn.kind) missingOwner
+        Just (MemoBody u _) => do
+          Just alloc <- pure (nodeAt u nodeMap) | Nothing => Left (ErrMissingNode u)
+          captures <- operandTypes nodeMap alloc.src
+          unless (captures == map argTy rn.args) (Left (ErrTypeMismatch u "memo capture signature mismatch"))
         Just (IndexBody n _) => require (replicate n (TInt W64 Signed, Borrow))
         Just (UpdateBody _) => case scope.returns of
           Just t => require [(t, Owned)]
@@ -2249,7 +2322,6 @@ checkFnAt ph ix fg families = do
           RgnFnBody => unless (rn.rgnId == fg.root) (Left (ErrBadRootRegion rn.rgnId))
           RgnSwitchArm => require []
           RgnLambda => Right ()
-          RgnMemo => Right ()
           _ => missingOwner
       let stmtPos = buildPosMap 0 rn.stmts SM.empty
       checkCausalStmts nodeMap rn.rgnId stmtPos 0 rn.stmts
@@ -2265,12 +2337,6 @@ checkFnAt ph ix fg families = do
               Just target <- pure (SM.lookup toR scopes) | Nothing => Left (ErrMissingRegion toR)
               if target.destination /= scope.destination then Left (ErrBadJumpTarget rn.rgnId toR)
                 else checkJump nodeMap rgnMap scope rn.rgnId args toR
-            (InstReturn, Just ret, []) =>
-              if ret == TUnit then Right () else Left (ErrTypeMismatch tn.nodeId "missing return value")
-            (InstReturn, Just ret, [rv]) => case definitionAt rv nodeMap of
-              Just rvNd => if (defTy rvNd) == ret then Right ()
-                           else Left (ErrTypeMismatch tn.nodeId "return type != region result")
-              Nothing => Left (ErrMissingNode rv)
             _ => Right ()
       where
         missingOwner : Either VerifyError ()

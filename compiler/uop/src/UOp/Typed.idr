@@ -419,7 +419,8 @@ data Region : (0 tenv : TypeEnv) ->
              Region tenv sigs cenv ph joins loops ctx gctx retT
 
   -- Linear & mutable memory
-  SAlloc : AllocKind -> Var ctx (TInt W64 Signed) -> (resTy : Ty) ->
+  SAlloc : (kind : AllocKind) -> Var ctx (TInt W64 Signed) -> (resTy : Ty) ->
+           {auto 0 valid : allocTypesOk kind [TInt W64 Signed] resTy = True} ->
            Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
 

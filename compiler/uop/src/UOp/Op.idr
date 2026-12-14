@@ -1630,6 +1630,23 @@ allocKindName AllocLocal         = "local"
 allocKindName AllocShared        = "shared"
 allocKindName AllocPeer          = "peer"
 
+-- The allocator determines the storage layout, including whether the
+-- payload is a single mutable slot, a byte buffer or a counted sequence.
+public export
+allocTypesOk : AllocKind -> List Ty -> Ty -> Bool
+allocTypesOk kind [TInt W64 Signed] result = case (kind, result) of
+  (AllocBuffer, TBuffer) => True
+  (AllocIORef, TIORef _) => True
+  (AllocIOArray, TIOArray _) => True
+  (AllocLocal, TBuffer) => True
+  (AllocBuffer, _) => False
+  (AllocIORef, _) => False
+  (AllocIOArray, _) => False
+  (_, TArray _ _) => True
+  (_, TLArray _ _) => True
+  _ => False
+allocTypesOk _ _ _ = False
+
 -- Hardware-aligned Shuffle, CacheHint, and MemScope sub-enums
 
 public export
