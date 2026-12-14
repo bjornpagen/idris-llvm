@@ -416,12 +416,11 @@ mutual
         lowerSub = case remRgns of
           [] => \c, _, _, _ => recordError c.emit.mod "nested inline region depth exceeded region count"
           _ :: rest => lowerRegionTreeWith rest
-        save = bindVal fc uid
     case nd.instr of
-      InstConst _ => emitScalar fc nd srcs >>= save
-      InstAlu _ => emitScalar fc nd srcs >>= save
-      InstCast _ => emitScalar fc nd srcs >>= save
-      InstWhere => emitScalar fc nd srcs >>= save
+      InstConst _ => emitScalar fc nd srcs >>= bindVal fc uid
+      InstAlu _ => emitScalar fc nd srcs >>= bindVal fc uid
+      InstCast _ => emitScalar fc nd srcs >>= bindVal fc uid
+      InstWhere => emitScalar fc nd srcs >>= bindVal fc uid
       InstJump dest => emitTransfer fc dest srcs
       InstSwitch arms d => case srcs of
         [v] => emitChoice fc v arms d
@@ -432,7 +431,7 @@ mutual
         _ => recordError ctx.mod "invalid return arity"
       InstCall _ name => do
         Just sig <- resolveCallee ctx.mod name | Nothing => pure ()
-        emitCallRef ctx sig.cc sig.retTy sig.globalRef srcs >>= save
+        emitCallRef ctx sig.cc sig.retTy sig.globalRef srcs >>= bindVal fc uid
       InstTailCall _ name => do
         Just sig <- resolveCallee ctx.mod name | Nothing => pure ()
         let marker = case tailTransfer nd.flags retMode fc.fnCC sig.cc (fc.fnRetTy == sig.retTy) of
@@ -440,65 +439,65 @@ mutual
               RetainFrame => "tail "
         res <- emitCallCore ctx marker sig.cc sig.retTy sig.globalRef srcs
         emitExitVal ctx retMode inlineExit res
-      InstGuard _ _ _ => emitGuard fc nd srcs >>= save
+      InstGuard _ _ _ => emitGuard fc nd srcs >>= bindVal fc uid
       InstCrash cc loc => emitCrashCall fc cc loc srcs >> emitUnreachable ctx
       InstField _ _ _ => case srcs of
-        [cell] => emitField ctx nd cell >>= save
+        [cell] => emitField ctx nd cell >>= bindVal fc uid
         _ => recordError ctx.mod "invalid field projection"
       InstTag => case srcs of
-        [cell] => emitTag fc nd cell >>= save
+        [cell] => emitTag fc nd cell >>= bindVal fc uid
         _ => recordError ctx.mod "invalid tag projection"
-      InstArrayIndex => emitArrayIndex fc nd (materializeVal fc) (checkArray fc) >>= save
+      InstArrayIndex => emitArrayIndex fc nd (materializeVal fc) (checkArray fc) >>= bindVal fc uid
       InstArrayView rank => emitArrayView fc rank nd
-      InstCon _ _ _ => emitCon ctx fc.cells nd srcs >>= save
+      InstCon _ _ _ => emitCon ctx fc.cells nd srcs >>= bindVal fc uid
       InstLambda _ _ => recordError ctx.mod "lambda after defunctionalization"
       InstApply => recordError ctx.mod "apply after defunctionalization"
-      InstMemoDelay _ _ => emitMemoDelay lowerSub fc nd srcs >>= save
+      InstMemoDelay _ _ => emitMemoDelay lowerSub fc nd srcs >>= bindVal fc uid
       InstMemoForce mode loc => case srcs of
-        [v] => emitMemoForce emitCrashCall fc nd mode loc v >>= save
+        [v] => emitMemoForce emitCrashCall fc nd mode loc v >>= bindVal fc uid
         _ => recordError ctx.mod "invalid memo operand"
-      InstArrayBuild _ body => emitArrayBuild lowerSub fc nd body srcs (checkArray fc) >>= save
+      InstArrayBuild _ body => emitArrayBuild lowerSub fc nd body srcs (checkArray fc) >>= bindVal fc uid
       InstRange axis body => case srcs of
-        [ext] => emitRange lowerSub fc axis body ext >> save unitVal
+        [ext] => emitRange lowerSub fc axis body ext >> bindVal fc uid unitVal
         _ => recordError ctx.mod "range requires one extent"
       InstReduce _ _ => case (viewReduction nd, srcs) of
-        (Just red, [ext, seed]) => emitReduce lowerSub fc red ext seed >>= save
+        (Just red, [ext, seed]) => emitReduce lowerSub fc red ext seed >>= bindVal fc uid
         _ => recordError ctx.mod "invalid reduction step, extent or seed"
       InstBarrier scope => do
         case scope of
           ScopeThread => emitLine ctx "fence syncscope(\"singlethread\") seq_cst"
           _ => emitLine ctx "fence seq_cst"
-        save unitVal
+        bindVal fc uid unitVal
       InstAlloc kind => case srcs of
-        [n] => emitAlloc ctx nd kind n (checkArray fc) >>= save
+        [n] => emitAlloc ctx nd kind n (checkArray fc) >>= bindVal fc uid
         _ => recordError ctx.mod "invalid allocation count"
-      InstLoad _ => emitBufferAccess fc nd srcs >>= save
-      InstStore _ => emitBufferAccess fc nd srcs >>= save
-      InstExchange _ _ => emitBufferAccess fc nd srcs >>= save
-      InstArrayUpdate _ => emitArrayUpdate lowerSub fc nd srcs >> save unitVal
+      InstLoad _ => emitBufferAccess fc nd srcs >>= bindVal fc uid
+      InstStore _ => emitBufferAccess fc nd srcs >>= bindVal fc uid
+      InstExchange _ _ => emitBufferAccess fc nd srcs >>= bindVal fc uid
+      InstArrayUpdate _ => emitArrayUpdate lowerSub fc nd srcs >> bindVal fc uid unitVal
       InstShuffle _ => recordError ctx.mod (fc.fg.fnName ++ ": shuffle requires a device lane group")
       InstDup => do
         Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
-        emitDup ctx v ty >> save unitVal
+        emitDup ctx v ty >> bindVal fc uid unitVal
       InstDrop dk => do
         Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
         tag <- knownTokenCell fc nd
         case tag of
           Just kt => freeSumCell ctx v kt.sumId kt.ctor
           Nothing => emitDropOfTy ctx v ty dk
-        save unitVal
+        bindVal fc uid unitVal
       InstIsUnique => do
         Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
-        emitIsUnique ctx v ty >>= save
+        emitIsUnique ctx v ty >>= bindVal fc uid
       InstReset => do
         Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
-        ifST (hasFlag nd.flags nfShallowReset) (pure v) (emitReset ctx v ty) >>= save
-      InstReuse _ _ _ => emitReuse ctx nd srcs >>= save
-      InstHole _ => emitHole fc nd srcs >>= save
-      InstFrameOp _ _ => emitFrameOp ctx nd srcs >>= save
+        ifST (hasFlag nd.flags nfShallowReset) (pure v) (emitReset ctx v ty) >>= bindVal fc uid
+      InstReuse _ _ _ => emitReuse ctx nd srcs >>= bindVal fc uid
+      InstHole _ => emitHole fc nd srcs >>= bindVal fc uid
+      InstFrameOp _ _ => emitFrameOp ctx nd srcs >>= bindVal fc uid
       InstExtCall sid key => if sid == rustImportId
-        then emitRust fc nd key srcs >>= save
-        else emitExtCall ctx nd sid key srcs >>= save
+        then emitRust fc nd key srcs >>= bindVal fc uid
+        else emitExtCall ctx nd sid key srcs >>= bindVal fc uid
 
   emitStmtsList : List RegionNode -> FnCtx s -> List UOpId -> List UOpId ->
                   ReturnMode -> Maybe (BlockId, Maybe PhiId) -> ST s ()
