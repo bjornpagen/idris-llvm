@@ -21,6 +21,7 @@ import UOp.Emit.LLVM.Drop
 import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.Module
 import UOp.Emit.Wasm
+import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Layout
@@ -220,7 +221,7 @@ record BuildInputs where
   constructor MkBuildInputs
   profile : TargetProfile
   providers : List RustPackage
-  leaves : List RustLeaf
+  leaves : RustRegistry
 
 export
 loadInputs : CompileCli -> IO BuildInputs
@@ -230,7 +231,8 @@ loadInputs cli = do
   Right imports <- pure (rustLeaves packages) | Left msg => failExit msg
   pure (MkBuildInputs tp packages imports)
 
-emitProgram : CompileCli -> TargetProfile -> List RustPackage -> List RustLeaf -> Product -> PipelineResult -> IO ()
+emitProgram : CompileCli -> TargetProfile -> List RustPackage -> (imports : RustRegistry) ->
+              Product -> PipelineResult imports -> IO ()
 emitProgram cli tp packages imports product planned = do
   let mod = emissionModule planned
       layouts = emissionLayouts planned
@@ -248,19 +250,21 @@ emitProgram cli tp packages imports product planned = do
                         && (cli.outputPath == "" || cli.outputPath == "-")
           progName    = if wantStdout then "a.out" else basenameOfPath cli.outputPath
           jobs        = case cli.placement of
-                          SingleShard => []
+                          SingleShard => serial
                           AdmittedShards => orderedJobs planned
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
-                          (tp.hw.backend == BackendPTX) progName imports jobs
+                          (tp.hw.backend == BackendPTX) progName imports
           forceSingle = cli.emit /= EmitExe || tp.hw.backend == BackendPTX || tp.arch == ArchWasm64
-          plan        = partitionModule mod (releaseGroups layouts emitOpts) jobs tc.grant cli.cguPolicy forceSingle
+          plan        = partitionModule (emissionModule planned) (emissionLayouts planned)
+                          (releaseGroups layouts emitOpts) jobs tc.grant cli.cguPolicy forceSingle
       shards <- case product of
         LibraryImage contract => do
           when cli.checkedRuntime $ failExit "the native checked runtime cannot be linked into wasm64"
           Right ir <- pure (emitWasm mod layouts emitOpts contract)
             | Left err => failExit err
           pure [MkEmittedShard 0 [] ir]
-        ProgramImage => either failExit (pure . units) (emitLlvmShards mod layouts emitOpts plan)
+        ProgramImage => either failExit (pure . units) (emitLlvmShards
+                          (emissionModule planned) (emissionLayouts planned) emitOpts plan)
       case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of
         (True, first :: _) => putStr first.llvmIr
         _ => do
@@ -269,13 +273,14 @@ emitProgram cli tp packages imports product planned = do
           actualOut <- if wantStdout then stdoutTemp else pure cli.outputPath
           let drvOpts = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
                                 cli.enableLto cacheDir progName actualOut tc False packages reactor
-          Right res <- runLlvmPipeline mod shards drvOpts
+          Right res <- runLlvmPipeline (emissionModule planned) (planJobs plan)
+                         (\x,y => llvmTy layouts x == llvmTy layouts y) shards drvOpts
             | Left err => do
                 when wantStdout $ ignore (removeFile actualOut)
                 failExit err
           when cli.showStats $
             ignore (fPutStr stderr (describeTargetProfile tp
-                     ++ "llvm: cpus=" ++ show (processors tc.grant) ++ " cgu=" ++ show plan.cguCount
+                     ++ "llvm: cpus=" ++ show (processors tc.grant) ++ " cgu=" ++ show (length (codeUnits plan))
                      ++ (if tp.arch == ArchWasm64 then "" else " " ++ show res.stackReport) ++ "\n"))
           when wantStdout $ do
             txt <- readFile actualOut
@@ -287,7 +292,7 @@ emitProgram cli tp packages imports product planned = do
 export
 runModule : CompileCli -> BuildInputs -> SourceGraph -> IO ()
 runModule cli (MkBuildInputs tp packages imports) (MkSourceGraph product source raw) = do
-  Right planned <- pure (runMiddleEnd tp.hw raw)
+  Right planned <- pure (runMiddleEnd tp.hw imports raw)
     | Left (ErrRefusal r) => do
         ignore (fPutStrLn stderr (uniquenessDiagnostic source r))
         exitWith (ExitFailure 3)

@@ -174,11 +174,11 @@ pub unsafe extern "C" fn idris_rt_ordered_close(slot: *mut *mut Runtime) {
     }
 }
 
-// Every input cons induces one distinct destination cell. Only the tail
-// is initialized here. Workers launder each fresh cell and initialize
-// its remaining fields before the owner can observe the list.
+// The owner reserves the complete result, including each scan's return
+// record. The interval borrows these pointers to initialize the payload.
+// A scalar returns in a register and requires no record.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn idris_rt_ordered_reserve(
+pub unsafe extern "C" fn idris_rt_ordered_prepare(
     slot: *mut *mut Runtime,
     entry: Start,
     family: u32,
@@ -189,11 +189,15 @@ pub unsafe extern "C" fn idris_rt_ordered_reserve(
     end: *mut u8,
     size: usize,
     link: usize,
+    item: usize,
+    record: usize,
 ) -> *mut Runner {
     unsafe {
-        // The tail follows the header and must fit the supplied layout.
-        require(size <= i64::MAX as usize && link >= 8 && link.is_multiple_of(8)
-            && link <= size.saturating_sub(8));
+        let slot_fits = |offset: usize| {
+            offset >= 8 && offset.is_multiple_of(8) && offset <= size.saturating_sub(8)
+        };
+        require(size <= i64::MAX as usize && slot_fits(link));
+        require(record == 0 || (record <= i64::MAX as usize && item != link && slot_fits(item)));
         let mut root = end;
         let mut next = &raw mut root;
         let mut pieces: *mut Piece = null_mut();
@@ -204,6 +208,9 @@ pub unsafe extern "C" fn idris_rt_ordered_reserve(
             let start = next;
             for _ in 0..256 {
                 let cell = idris_rt_cell(size as i64);
+                if record != 0 {
+                    cell.add(item).cast::<*mut u8>().write(idris_rt_cell(record as i64));
+                }
                 next.write(cell);
                 next = cell.add(link).cast();
                 xs = xs.add(tail).cast::<*const u8>().read();

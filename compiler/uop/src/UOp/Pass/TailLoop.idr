@@ -419,12 +419,12 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
         whenJustST mRn (\rn => do
           mTc <- lookupNodeST arena rn.term
           whenJustST mTc (\tc =>
-            case (tc.op, tc.src, tc.arg) of
-              (OpReturn, [v], _) => do
+            case (tc.instr, tc.src) of
+              (InstReturn, [v]) => do
                 resId <- finishVal rid v False
                 mTn <- lookupNodeST arena rn.term
                 whenJustST mTn (\tn => putNodeST arena ({ src := [resId] } tn))
-              (OpTailCall, tcSrc, ArgCall cid nm) =>
+              (InstTailCall cid nm, tcSrc) =>
                 ifST (nm == arena.fnName && length tcSrc == lp.entryArity)
                   (rewriteTermToJumpST arena rn.term lp.loopStateId tcSrc lp.loopR)
                   (do callId <- appendFreshStmtST arena 0 arena.retTy rid tcSrc (InstCall cid nm)
@@ -491,9 +491,7 @@ computeCallGraphST mod = do
       fnRetBS <- computeFnRetRgnsST rMap fg.regions rCap
       forEachST fg.nodes (\nd => do
         inRet <- testBitST fnRetBS nd.home
-        whenST inRet $
-          case nd.arg of
-            ArgCall _ nm =>
+        let edge = \ordinary, nm =>
               whenJustST (smLookup nm nameMap) (\v => do
                 prev <- readIdTableOr seen v NoEdge
                 let hasEdge = case prev of
@@ -504,12 +502,15 @@ computeCallGraphST mod = do
                                    NonTailFrom c => c == u
                                    _ => False
                 unlessST hasEdge (modifyIdTable adjTbl u (v ::))
-                ifST (nd.op == OpCall)
+                ifST ordinary
                   (unlessST hasNonTail $ do
                     modifyIdTable ntTbl u (v ::)
                     writeIdTable seen v (NonTailFrom u))
                   (unlessST hasEdge (writeIdTable seen v (TailFrom u))))
-            _ => pure ()))
+        whenST inRet $ case nd.instr of
+          InstCall _ nm => edge True nm
+          InstTailCall _ nm => edge False nm
+          _ => pure ()))
   sccs <- strongComponentsST adjTbl
   pure (MkSTCallGraph nFns adjTbl ntTbl sccs)
 
@@ -659,8 +660,8 @@ lowerSelfTailLoopInFn fg0 =
     forEachST fg0.nodes (\nd => do
       bad <- readSTRef hasNonTailRef
       unlessST bad $
-        case (nd.op, nd.arg) of
-          (OpCall, ArgCall _ nm) =>
+        case nd.instr of
+          InstCall _ nm =>
             whenST (nm == fg0.fnName) $ do
               fr <- testBitST fnRetBS nd.home
               whenST fr (writeSTRef hasNonTailRef True)
@@ -673,8 +674,8 @@ lowerSelfTailLoopInFn fg0 =
         whenST fr $ do
           mTn <- lookupNodeST arena rn.term
           whenJustST mTn (\tn =>
-            case (tn.op, tn.arg) of
-              (OpTailCall, ArgCall _ nm) =>
+            case tn.instr of
+              InstTailCall _ nm =>
                 whenST (nm == fg0.fnName && length tn.src == paramLen)
                   (do _ <- pushSTVec selfTailVec rn.rgnId; pure ())
               _ => pure ()))

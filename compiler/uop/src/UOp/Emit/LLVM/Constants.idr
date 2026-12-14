@@ -157,52 +157,42 @@ fnIsNoFree fg = go fg.nodes True
   where
     go : List UOpNode -> Bool -> (Bool, Bool)
     go [] ns = (True, ns)
-    go (nd :: rest) ns = case nd.op of
-      OpDrop      => (False, False)
-      OpReset     => (False, False)
-      OpReuse     => (False, False)
-      OpCall      => (False, False)
-      OpTailCall  => (False, False)
-      OpMemoForce => (False, False)
-      OpWait      => (False, False)
-      OpApply     => (False, False)
-      OpBarrier   => go rest False
-      OpExtCall   => case nd.arg of
-        ArgExtSym sid nm => case resolveBuiltinSym sid nm of
-          Nothing => (False, False)
-          Just bs =>
-            let s = builtinExtSym bs
-            in if s.mem == MemWrite then (False, False)
-               else go rest (ns && effectsToBits s.effects == 0)
-        _ => (False, False)
+    go (nd :: rest) ns = case nd.instr of
+      InstDrop _        => (False, False)
+      InstReset         => (False, False)
+      InstReuse _ _ _   => (False, False)
+      InstCall _ _      => (False, False)
+      InstTailCall _ _  => (False, False)
+      InstMemoForce _ _ => (False, False)
+      InstApply         => (False, False)
+      InstBarrier _     => go rest False
+      InstExtCall sid nm => case resolveBuiltinSym sid nm of
+        Nothing => (False, False)
+        Just bs =>
+          let s = builtinExtSym bs
+          in if s.mem == MemWrite then (False, False)
+             else go rest (ns && effectsToBits s.effects == 0)
       _ => go rest ns
 
-||| True iff `fg` is provably free of non-terminating loops, calls, memo forces,
-||| waits, or diverging/waiting extcalls (soundly licenses LLVM `mustprogress`).
-public export
-fnIsMustProgress : FnGraph -> Bool
-fnIsMustProgress fg = all nodeTerminates fg.nodes
-  where
-    nodeTerminates : UOpNode -> Bool
-    nodeTerminates nd = case nd.op of
-      OpLoop      => False
-      OpCall      => False
-      OpTailCall  => False
-      OpMemoForce => False
-      OpWait      => False
-      OpApply     => False
-      OpExtCall   => case nd.arg of
-        ArgExtSym sid nm => case resolveBuiltinSym sid nm of
-          Nothing => False
-          Just bs =>
-            let eff = (builtinExtSym bs).effects
-            in not (eff.diverge || eff.wait)
-        _ => False
-      _ => True
+-- A declaration cannot diverge. Executable backedges need a separate
+-- progress argument even if every individual action terminates.
+export
+localProgress : UOpNode -> Bool
+localProgress n = case n.instr of
+  InstCall _ _ => False
+  InstTailCall _ _ => False
+  InstMemoForce _ _ => False
+  InstExtCall sid nm => case resolveBuiltinSym sid nm of
+    Nothing => False
+    Just bs =>
+      let eff = (builtinExtSym bs).effects
+      in not (eff.diverge || eff.wait)
+  _ => n.op /= OpApply
 
 public export
-isKernelFn : FnGraph -> Bool
-isKernelFn fg = any (\nd => hasNodeFlag nd.flags nfGpuKernel) fg.nodes
+fnIsMustProgress : FnGraph -> Bool
+fnIsMustProgress fg = all localProgress fg.nodes &&
+  (not (any (\n => n.op == OpJump) fg.nodes) || acyclicTransfers fg)
 
 pow2Int : Nat -> Integer
 pow2Int Z     = 1
@@ -361,7 +351,7 @@ emitSumCtorFieldSwitch ctx cell si armPfx defBB onCtor = case filter (not . ctor
   [cl] => onCtor cl
   pCtors => do
     tag <- loadCtorTag ctx cell si
-    armList <- Types.mapListST (\cl => do bb <- mkBB ctx (armPfx ++ show cl.ctorId); pure (cl, bb)) pCtors
+    armList <- mapListST (\cl => do bb <- mkBB ctx (armPfx ++ show cl.ctorId); pure (cl, bb)) pCtors
     emitSwitch ctx tag defBB (map (\(cl, bb) => (ci32 cl.ctorId, bb)) armList)
     forEachST armList (\(cl, bb) => do setInsertPoint ctx bb; onCtor cl)
 

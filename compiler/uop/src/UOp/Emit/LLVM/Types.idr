@@ -13,9 +13,10 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Driver
+import public UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Shard
 import UOp.Op
-import UOp.Rust
+import UOp.ExtSym
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -23,7 +24,9 @@ import UOp.Wire
 import UOp.Pass.Borrow
 import UOp.Pass.Layout
 import public UOp.Pass.Ordered
+import UOp.Pass.Pipeline
 import UOp.Pass.STTables
+import public UOp.Pass.TailLoop
 
 %hide Prelude.(>>)
 %default total
@@ -38,20 +41,14 @@ record LlvmEmitOptions where
   optimize       : Bool
   emitNvptxIr    : Bool
   programName    : String
-  rustImports    : List RustLeaf
-  jobs           : List OrderedJob
+  rustImports    : RustRegistry
 
 public export
 defaultEmitOptions : TargetProfile -> LlvmEmitOptions
-defaultEmitOptions tp = MkLlvmEmitOptions tp False True (tp.hw.backend == BackendPTX) "a.out" [] []
+defaultEmitOptions tp = MkLlvmEmitOptions tp False True (tp.hw.backend == BackendPTX) "a.out" noImports
 
-public export nfMustTail, nfGpuKernel, nfTrmcLoop, nfInvariantLoad, nfNoAlias, nfAsyncCopy, nfTensorMma, nfFrameStack : Bits16
-nfMustTail = 2; nfGpuKernel = 4; nfTrmcLoop = 8
-nfInvariantLoad = 16; nfNoAlias = 32; nfAsyncCopy = 64; nfTensorMma = 128; nfFrameStack = 256
-
-public export
-hasNodeFlag : Bits16 -> Bits16 -> Bool
-hasNodeFlag fl bit = (fl .&. bit) /= 0
+public export nfInvariantLoad : Bits16
+nfInvariantLoad = 16
 
 -- 2. Closed LLVM IR Type & Value Representations
 
@@ -263,23 +260,9 @@ llvmLocalRef s = "%" ++ llvmIdent s
 
 -- 3. Conventions, Extern Declarations & Function Signature Summary
 
-public export data ReturnMode = RMFnReturn | RMInlineExit
-public export data CallConv   = CCC | CCTail
 public export data Linkage    = LinkExternal | LinkInternal | LinkPrivate
 public export data HelperVis  = VisInternal | VisHidden
 public export data LlvmMemEff = EffDefault | EffNone | EffReadOnly | EffArgMemRead
-
-public export
-Eq ReturnMode where
-  RMFnReturn   == RMFnReturn   = True
-  RMInlineExit == RMInlineExit = True
-  _            == _            = False
-
-public export
-Eq CallConv where
-  CCC    == CCC    = True
-  CCTail == CCTail = True
-  _      == _      = False
 
 public export
 Eq LlvmMemEff where
@@ -332,7 +315,7 @@ formatHiddenExternDecl mGrp d =
 public export
 record FnEmitSig where
   constructor MkFnEmitSig
-  name      : String
+  graph     : FnGraph
   globalRef : String
   cc        : CallConv
   retTy     : LlvmTy
@@ -387,15 +370,6 @@ forEachVecST v f = do
   n <- lenSTVec v
   forRangeST 0 n (\i => do mx <- readSTVec v i; whenJustST mx f)
 
-public export
-mapListST : (a -> ST s b) -> List a -> ST s (List b)
-mapListST _ [] = pure []
-mapListST f xs = do
-  acc <- newSTRef (the (List b) [])
-  forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
-  rev <- readSTRef acc
-  pure (reverse rev)
-
 newSTBlock : BlockId -> String -> ST s (STBlock s)
 newSTBlock bid lbl = do
   ps <- newSTVec 4
@@ -421,9 +395,9 @@ public export
 record FnScratch (0 s : Type) where
   constructor MkFnScratch
   nodeMap      : STNatMap s UOpNode
+  argMap       : STNatMap s BlockArg
   rgnMap       : STNatMap s RegionNode
-  stmtBitsRef  : STRef s (STBitSet s)
-  pureByRegion : STNatMap s (List UOpId)
+  recipes      : STVec s UOpId
   vals         : STNatMap s LlvmVal
   valTrail     : STVec s (UOpId, Maybe LlvmVal)
   scopeDepth   : STRef s Nat
@@ -437,10 +411,9 @@ record FnScratch (0 s : Type) where
 newFnScratch : ST s (FnScratch s)
 newFnScratch = do
   nm <- newSTNatMap 64
+  am <- newSTNatMap 16
   rm <- newSTNatMap 32
-  sb <- newSTBitSet 64
-  sbRef <- newSTRef sb
-  pr <- newSTNatMap 32
+  recipes <- newSTVec 32
   vs <- newSTNatMap 64
   vt <- newSTVec 16
   sd <- newSTRef (the Nat 0)
@@ -450,7 +423,7 @@ newFnScratch = do
   bq <- newSTVec 32
   rl <- newSTVec 64
   ri <- newSTVec 8
-  pure (MkFnScratch nm rm sbRef pr vs vt sd rb rp bc bq rl ri)
+  pure (MkFnScratch nm am rm recipes vs vt sd rb rp bc bq rl ri)
 
 ||| O(V + E) dead-block pruning via `STWorklist s VisitOnce` + `STBitSet` and
 ||| linear single-pass LLVM text rendering via `fastUnlines`.
@@ -537,6 +510,7 @@ record ModCtx (0 s : Type) where
   constructor MkModCtx
   uir                 : UIRModule
   layouts             : LayoutTable
+  dispatch            : Dispatch uir layouts
   opts                : LlvmEmitOptions
   sumTbl              : STNatMap s SumLayoutInfo
   sumCap              : Nat
@@ -577,6 +551,11 @@ record EmitCtx (0 s : Type) where
   mod : ModCtx s
   fb  : STFnBuf s
 
+-- A certified scan fills a single preassigned result. No other constructor
+-- is permitted to allocate inside that leaf.
+public export
+data CellSource = FreshCells | ReservedCell UOpId LlvmVal
+
 ||| Per-function UOp lowering context with flat O(1) tables and an undo trail
 ||| that isolates inline loop/update sub-region SSA bindings with zero top-level cost.
 public export
@@ -586,68 +565,44 @@ record FnCtx (0 s : Type) where
   fg           : FnGraph
   fnCC         : CallConv
   fnRetTy      : LlvmTy
+  cells        : CellSource
   nodeCap      : Nat
   rgnCap       : Nat
   nodeMap      : STNatMap s UOpNode
+  argMap       : STNatMap s BlockArg
   rgnMap       : STNatMap s RegionNode
-  pureByRegion : STNatMap s (List UOpId)
+  recipes      : STVec s UOpId
   vals         : STNatMap s LlvmVal
   valTrail     : STVec s (UOpId, Maybe LlvmVal)
   scopeDepth   : STRef s Nat
   rgnEntryBB   : STNatMap s BlockId
   rgnPhis      : STNatMap s (List PhiId)
 
+-- Arguments and instruction results share an ID space. Only results
+-- have an instruction to inspect when choosing a lowering.
+public export
+lookupValueTy : FnCtx s -> UOpId -> ST s (Maybe Ty)
+lookupValueTy fc = lookupValueTyST fc.nodeMap fc.argMap
+
 buildFnSigsST : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (STVec s FnEmitSig, StrMap FnEmitSig)
 buildFnSigsST uir lays opts = do
   let nFns = length uir.fns
   sigsVec <- newSTVec nFns
-  ifST opts.emitNvptxIr
-    (do sigMapRef <- newSTRef (the (StrMap FnEmitSig) smEmpty)
-        forEachST uir.fns (\fg => do
-          let sig = MkFnEmitSig fg.fnName (llvmGlobalRef fg.fnName) CCC (llvmTy lays fg.retTy)
-          _ <- pushSTVec sigsVec sig
-          modifySTRef sigMapRef (smInsert fg.fnName sig))
-        sm <- readSTRef sigMapRef
-        pure (sigsVec, sm))
-    (do retByIdx <- newSTVec nFns
-        nameIdxRef <- newSTRef (the (StrMap Nat) smEmpty)
-        idxRef <- newSTRef (the Nat 0)
-        forEachST uir.fns (\fg => do
-          i <- readSTRef idxRef
-          writeSTRef idxRef (S i)
-          _ <- pushSTVec retByIdx fg.retTy
-          modifySTRef nameIdxRef (smInsert fg.fnName i))
-        nameIdx <- readSTRef nameIdxRef
-        tailBits <- newSTBitSet nFns
-        writeSTRef idxRef 0
-        forEachST uir.fns (\fg => do
-          callerIdx <- readSTRef idxRef
-          writeSTRef idxRef (S callerIdx)
-          let callerRet = fg.retTy
-          forEachST fg.nodes (\nd => case nd.instr of
-            InstTailCall _ nm => whenST (hasNodeFlag nd.flags nfMustTail) $
-              whenJustST (smLookup nm nameIdx) (\ci => do
-                mCret <- readSTVec retByIdx ci
-                whenST (mCret == Just callerRet) $ do
-                  setBitST tailBits callerIdx
-                  setBitST tailBits ci)
-            _ => pure ()))
-        sigMapRef <- newSTRef (the (StrMap FnEmitSig) smEmpty)
-        writeSTRef idxRef 0
-        forEachST uir.fns (\fg => do
-          i <- readSTRef idxRef
-          writeSTRef idxRef (S i)
-          isTail <- testBitST tailBits i
-          let cc  = if isTail then CCTail else CCC
-              sig = MkFnEmitSig fg.fnName (llvmGlobalRef fg.fnName) cc (llvmTy lays fg.retTy)
-          _ <- pushSTVec sigsVec sig
-          modifySTRef sigMapRef (smInsert fg.fnName sig))
-        sm <- readSTRef sigMapRef
-        pure (sigsVec, sm))
+  tailBits <- tailConventionsST opts.emitNvptxIr uir
+  sigMapRef <- newSTRef (the (StrMap FnEmitSig) smEmpty)
+  forEachST uir.fns (\fg => do
+    i <- lenSTVec sigsVec
+    isTail <- testBitST tailBits i
+    let cc = if isTail then CCTail else CCC
+        sig = MkFnEmitSig fg (llvmGlobalRef fg.fnName) cc (llvmTy lays fg.retTy)
+    _ <- pushSTVec sigsVec sig
+    modifySTRef sigMapRef (smInsert fg.fnName sig))
+  sm <- readSTRef sigMapRef
+  pure (sigsVec, sm)
 
 ||| Shared read-only module-wide signature and layout cache reused across CGU shards.
-public export
-record SharedModMeta (0 s : Type) where
+export
+record SharedModMeta (0 s : Type) (0 uir : UIRModule) (0 lays : LayoutTable) where
   constructor MkSharedModMeta
   sumTbl      : STNatMap s SumLayoutInfo
   sumCap      : Nat
@@ -657,7 +612,7 @@ record SharedModMeta (0 s : Type) where
   scratch     : FnScratch s
 
 public export
-newSharedModMeta : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (SharedModMeta s)
+newSharedModMeta : (uir : UIRModule) -> (lays : LayoutTable) -> LlvmEmitOptions -> ST s (SharedModMeta s uir lays)
 newSharedModMeta uir lays opts = do
   (sumTbl, sumCap) <- buildSumLayoutTblST lays
   (fnSigsByIdx, fnSigByName) <- buildFnSigsST uir lays opts
@@ -679,8 +634,9 @@ newSharedModMeta uir lays opts = do
   pure (MkSharedModMeta sumTbl sumCap unsized fnSigsByIdx fnSigByName scratch)
 
 public export
-newModCtxFromShared : UIRModule -> LayoutTable -> LlvmEmitOptions -> SharedModMeta s -> Nat -> ST s (ModCtx s)
-newModCtxFromShared uir lays opts shared fnHint = do
+newModCtxFromShared : (uir : UIRModule) -> (lays : LayoutTable) -> LlvmEmitOptions ->
+                      Dispatch uir lays -> SharedModMeta s uir lays -> Nat -> ST s (ModCtx s)
+newModCtxFromShared uir lays opts jobs shared fnHint = do
   externSeenRef <- newSTRef (the (StrMap ()) smEmpty)
   externDecls <- newSTVec 32
   globals <- newSTVec 32
@@ -704,7 +660,7 @@ newModCtxFromShared uir lays opts shared fnHint = do
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
   errRef <- newSTRef (the (Maybe String) Nothing)
-  pure (MkModCtx uir lays opts shared.sumTbl shared.sumCap shared.unsizedCells shared.fnSigsByIdx shared.fnSigByName
+  pure (MkModCtx uir lays jobs opts shared.sumTbl shared.sumCap shared.unsizedCells shared.fnSigsByIdx shared.fnSigByName
           externSeenRef externDecls globals helperFns emittedFns nvptxKernels
           strPoolRef textPoolRef atomPool
           sumReleaseKnown sumReleaseChildDone sumSccGroup
@@ -716,7 +672,7 @@ public export
 newModCtx : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (ModCtx s)
 newModCtx uir lays opts = do
   shared <- newSharedModMeta uir lays opts
-  newModCtxFromShared uir lays opts shared (length uir.fns)
+  newModCtxFromShared uir lays opts serial shared (length uir.fns)
 
 ||| Bind an SSA value in `fc.vals`, logging to `valTrail` only inside inline scopes.
 public export
@@ -750,13 +706,14 @@ withInlineScope fc act = do
 public export
 newIsolatedFnCtx : EmitCtx s -> FnCtx s -> CallConv -> LlvmTy -> ST s (FnCtx s)
 newIsolatedFnCtx subEmit fc cc retTy = do
+  recipes <- newSTVec 8
   vals <- newSTNatMap fc.nodeCap
   trail <- newSTVec 8
   depth <- newSTRef (the Nat 0)
   rgnBB <- newSTNatMap fc.rgnCap
   rgnPh <- newSTNatMap fc.rgnCap
-  pure (MkFnCtx subEmit fc.fg cc retTy fc.nodeCap fc.rgnCap
-          fc.nodeMap fc.rgnMap fc.pureByRegion vals trail depth rgnBB rgnPh)
+  pure (MkFnCtx subEmit fc.fg cc retTy FreshCells fc.nodeCap fc.rgnCap
+          fc.nodeMap fc.argMap fc.rgnMap recipes vals trail depth rgnBB rgnPh)
 
 -- 6. Module-Level and Hot Per-Function IR Builder Primitives
 
@@ -870,10 +827,10 @@ withHelperFnBuf mod hdr body = do
   pure ()
 
 public export
-withEmittedFnBuf : ModCtx s -> String -> (EmitCtx s -> ST s ()) -> ST s ()
+withEmittedFnBuf : ModCtx s -> String -> (STFnBuf s -> ST s ()) -> ST s ()
 withEmittedFnBuf mod hdr body = do
   fb <- newSTFnBuf hdr
-  body (MkEmitCtx mod fb)
+  body fb
   ir <- renderFnBufST mod.scratch fb
   _ <- pushSTVec mod.emittedFns ir
   pure ()

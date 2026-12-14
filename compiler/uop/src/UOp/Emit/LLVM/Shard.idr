@@ -19,6 +19,7 @@ import UOp.Arena
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.Ordered
+import UOp.Pass.Pipeline
 import UOp.Types
 import UOp.Wire
 
@@ -156,11 +157,18 @@ record CguShard where
   releases      : List ReleaseGroup
   externCallees : List Nat
 
-public export
-record ShardPlan where
-  constructor MkShardPlan
-  cguCount : Nat
-  shards   : List CguShard
+-- Preserve the same admitted workers from pinning to emission.
+export
+data ShardPlan : (0 m : UIRModule) -> (0 lays : LayoutTable) -> Type where
+  Partition : Dispatch m lays -> List CguShard -> ShardPlan m lays
+
+export
+codeUnits : ShardPlan m lays -> List CguShard
+codeUnits (Partition _ units) = units
+
+export
+planJobs : ShardPlan m lays -> Dispatch m lays
+planJobs (Partition jobs _) = jobs
 
 mergeBy : (a -> a -> Bool) -> List a -> List a -> List a
 mergeBy _   []        ys        = ys
@@ -244,62 +252,73 @@ buckets b Sole rest = b :: rest
 buckets b (Earlier l r rs _) rest = buckets b l (buckets r rs rest)
 buckets b (Later l ls r _) rest = buckets l ls (buckets b r rest)
 
--- Assignment records only the owner. Reading the source spine in order
--- recovers every bucket's function order without another sort.
-scatter : STArray s n Nat -> STArray s k (List (Nat, FnGraph)) ->
-          Nat -> List FnGraph -> ST s ()
-scatter _ _ _ [] = pure ()
-scatter owners rows i (g :: gs) = do
-  whenJustST !(readSTArrayNat owners i) (\b => modifySTArrayNat rows b ((i,g) ::))
-  scatter owners rows (S i) gs
+0 finalSlot : (i : Nat) -> (gs : List FnGraph) -> endAt i gs = i + length gs
+finalSlot i [] = sym (plusZeroRightNeutral i)
+finalSlot i (_ :: gs) = trans (finalSlot (S i) gs) (plusSuccRightSucc i (length gs))
 
-collectExternalCallees : STArray s nFns Nat -> StrMap Nat -> STBitSet s -> Nat -> List (Nat, FnGraph) -> ST s (List Nat)
-collectExternalCallees fnOwner nameToIdx seen myShard entries = do
+-- Graph transforms keep call names but can move a definition to a new
+-- ordinal. Resolve that ordinal and its owner together at the scatter
+-- which establishes source order inside each bucket.
+record Location where
+  constructor Placed
+  ordinal, owner : Nat
+
+scatter : STArray s n Nat -> STArray s k (List (Nat, FnGraph)) ->
+          (i : Nat) -> (gs : List FnGraph) -> (0 full : endAt i gs = n) ->
+          StrMap Location -> ST s (StrMap Location)
+scatter _ _ _ [] _ names = pure names
+scatter owners rows i (g :: gs) full names = do
+  b <- readSTArray owners i {ok = replace {p = LTE (S i)} full (through (S i) gs)}
+  modifySTArrayNat rows b ((i,g) ::)
+  scatter owners rows (S i) gs full (smInsert g.fnName (Placed i b) names)
+
+collectExternalCallees : StrMap Location -> STBitSet s -> Nat -> List (Nat, FnGraph) -> ST s (List Nat)
+collectExternalCallees names seen myShard entries = do
   clearAllST seen
-  forEachST entries (\(_, fg) =>
-    forEachST fg.nodes (\nd => case nd.instr of
-      InstCall _ nm => use nm
-      InstTailCall _ nm => use nm
-      _ => pure ()))
+  forEachST entries (\(_, fg) => calls fg.nodes)
   out <- newSTVec 16
   forEachBitST seen (\idx => do _ <- pushSTVec out idx; pure ())
   toListSTVec out
   where
     use : String -> ST s ()
-    use nm = whenJustST (smLookup nm nameToIdx) (\idx => do
-      owner <- readSTArrayNat fnOwner idx
-      whenST (owner /= Just myShard) (setBitST seen idx))
+    use nm = whenJustST (smLookup nm names) (\loc =>
+      whenST (loc.owner /= myShard) (setBitST seen loc.ordinal))
+
+    calls : List UOpNode -> ST s ()
+    calls [] = pure ()
+    calls (nd :: ns) = case nd.instr of
+      InstCall _ nm => do use nm; calls ns
+      InstTailCall _ nm => do use nm; calls ns
+      _ => calls ns
 
 -- 4. Deterministic LPT Partitioning in Flat Linear.ST
 
-||| Partition `uir` into `1..K` deterministic size-balanced CGU shards.
-oneShard : UIRModule -> List ReleaseGroup -> ShardPlan
-oneShard uir helpers =
-  MkShardPlan 1 [MkCguShard 0 ShardSingle (zipFnIdx 0 uir.fns) helpers []]
+export
+singleUnit : UIRModule -> List ReleaseGroup -> CguShard
+singleUnit uir helpers = MkCguShard 0 ShardSingle (zipFnIdx 0 uir.fns) helpers []
 
 ||| Empty leaf shards are eliminated by construction so every shard in the plan
 ||| is non-empty (except for an empty 0-function module, which yields 1 `ShardSingle`).
 public export
-partitionModule : UIRModule -> List ReleaseGroup -> List OrderedJob -> CpuGrant -> CguPolicy -> Bool -> ShardPlan
-partitionModule uir helpers jobs grant policy forceSingle =
-  let nFns = length uir.fns
-      roots = concatMap (\job => let abi = workerABI job in [abi.mapId, abi.workerId]) jobs
+partitionModule : (uir : UIRModule) -> (0 lays : LayoutTable) -> List ReleaseGroup ->
+                  Dispatch uir lays -> CpuGrant -> CguPolicy -> Bool -> ShardPlan uir lays
+partitionModule uir lays helpers jobs grant policy forceSingle with (length uir.fns) proof count
+ _ | nFns =
+  let roots = concatMap (\job => let abi = workerABI job in [abi.mapId, abi.workerId]) (workers jobs)
       reqK = if forceSingle then 1 else resolveCguCount grant policy nFns
   in if reqK <= 1
-       then oneShard uir helpers
+       then Partition jobs [singleUnit uir helpers]
        else
          runST (\s => do
            pinned <- newSTRef (UnitLoad 0 0 [])
            bucketFns <- newSTArray {s} reqK (the (List (Nat, FnGraph)) [])
            fnOwner <- newSTArray {s} nFns (the Nat 0)
-           nameIdxRef <- newSTRef (the (StrMap Nat) smEmpty)
            unpinned <- newSTVec {s} nFns
            forEachST helpers (\g =>
              ifST g.needsMemoHead
                (modifySTRef pinned (\b => { work $= (+ g.weight), defs $= (g ::) } b))
                (do _ <- pushSTVec unpinned (g.weight, 0, EmitReleases g); pure ()))
            priced 0 uir.fns (mapOrdered (\g => weigh 0 0 0 g.nodes) uir.fns) Refl (\i, fg, p@(Counts _ delays _) => do
-             modifySTRef nameIdxRef (smInsert fg.fnName i)
              let w = fnWeight fg p
                  entry = uir.entryName /= "" && fg.fnName == uir.entryName
              ifST (delays /= 0 || entry || elem i roots)
@@ -308,8 +327,7 @@ partitionModule uir helpers jobs grant policy forceSingle =
            root <- readSTRef pinned
            tasks <- toListSTVec unpinned
            Leader winner path <- assign fnOwner (ready root (pred reqK) []) (mergeSortBy lptOrder tasks)
-           scatter fnOwner bucketFns 0 uir.fns
-           nameIdx <- readSTRef nameIdxRef
+           names <- scatter fnOwner bucketFns 0 uir.fns (trans (finalSlot 0 uir.fns) count) smEmpty
            seen <- newSTBitSet {s} nFns
            units <- newSTVec {s} reqK
            forEachST (buckets winner path []) (\b => do
@@ -317,11 +335,11 @@ partitionModule uir helpers jobs grant policy forceSingle =
              whenST (b.slot == 0 || not (isNil gs && isNil b.defs)) $ do
                let es = reverse gs
                    role = if b.slot == 0 then ShardMultiRoot else ShardMultiLeaf
-               calls <- collectExternalCallees fnOwner nameIdx seen b.slot es
+               calls <- collectExternalCallees names seen b.slot es
                sid <- lenSTVec units
                _ <- pushSTVec units (MkCguShard sid role es b.defs calls)
                pure ())
            result <- toListSTVec units
            case result of
-             [sh] => pure (MkShardPlan 1 [{ role := ShardSingle, releases := helpers } sh])
-             _ => pure (MkShardPlan (length result) result))
+             [sh] => pure (Partition jobs [{ role := ShardSingle, releases := helpers } sh])
+             _ => pure (Partition jobs result))

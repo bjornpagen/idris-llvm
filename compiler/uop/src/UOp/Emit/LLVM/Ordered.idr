@@ -9,13 +9,17 @@ import Data.Maybe
 import Linear.ST
 import UOp.Arena
 import UOp.Emit.LLVM.Constants
+import UOp.Emit.LLVM.Control
 import UOp.Emit.LLVM.Drop
-import UOp.Emit.LLVM.RcFast
+import UOp.Emit.LLVM.PieceLayout
+import UOp.Emit.LLVM.ScalarOps
 import UOp.Emit.LLVM.Types
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
+import UOp.Pass.Loan
 import UOp.Pass.Ordered
+import UOp.Pass.Pipeline
 import UOp.Pass.STTables
 import UOp.Types
 
@@ -23,8 +27,8 @@ import UOp.Types
 %default total
 
 export
-orderedAt : ModCtx s -> Nat -> Maybe OrderedJob
-orderedAt mod i = find (\job => (workerABI job).mapId == i) mod.opts.jobs
+orderedAt : (mod : ModCtx s) -> Nat -> Maybe (OrderedJob mod.uir mod.layouts (Route mod.uir mod.layouts))
+orderedAt mod i = find (\job => (workerABI job).mapId == i) (workers mod.dispatch)
 
 domain : LlvmVal
 domain = mkConst lPtr "@__idris_domain"
@@ -34,76 +38,72 @@ callRt ctx name ty args = do
   sym <- declRt ctx.mod ("idris_rt_" ++ name) ty (map (.ty) args) EffDefault False False False
   emitCall ctx CCC ty sym args
 
-record Spine where
-  constructor ConsLayout
-  cell : CtorLayout
-  item : FieldSlot
-  link : FieldSlot
+-- Reuse the normal block and phi lowering for the proved scan body. Only
+-- its single constructor obtains storage from the last argument.
+emitScan : ModCtx s -> WorkerABI -> ST s ()
+emitScan mod abi = case abi.invocation of
+  OnList _ _ _ _ (IntoCell _ body make _) => do
+    let args = map (\(ty, _) => (llvmTy mod.layouts ty, "")) body.params
+    _ <- emitHelperFn mod (scanName abi.mapId) lPtr "" (args ++ [(lPtr, "")]) CCC False False
+      (\ctx, params => case reverse params of
+         ptr :: _ => emitFunctionBody ctx body CCC lPtr (ReservedCell make ptr)
+         [] => recordError mod "scan lost its destination")
+    pure ()
+  _ => pure ()
 
-spine : ModCtx s -> Nat -> ST s (Maybe Spine)
-spine mod sid = do
-  Just layout <- lookupSum mod sid | Nothing => pure Nothing
-  let Just cl = findCtor 1 layout | _ => pure Nothing
-  let Just h = findLogicalField 0 cl | _ => pure Nothing
-  let Just t = findLogicalField 1 cl | _ => pure Nothing
-  pure (Just (ConsLayout cl h t))
-
--- The first destination points inside the descriptor. Each loop then
--- inherits the previous cell's unwritten tail. Every iteration allocates
--- exactly one constructor via the ordinary checked or native allocation.
+-- Reservation creates the whole result spine before publishing any work.
+-- This leaf exclusively initializes the cells paired with its input interval.
+-- The links stay untouched, including the edge into the next interval.
 emitInterval : EmitCtx s -> LlvmVal -> BlockId -> WorkerABI -> FnEmitSig ->
-               LlvmVal -> Nat -> Nat -> ST s ()
-emitInterval ctx piece done abi sig env inputList outputList = do
-  Just src <- spine ctx.mod inputList
-    | Nothing => recordError ctx.mod "ordered input has no cons layout"
-  Just dst <- spine ctx.mod outputList
-    | Nothing => recordError ctx.mod "ordered output has no cons layout"
-  first <- loadAt ctx lPtr piece 8 8
-  stop <- loadAt ctx lPtr piece 16 8
-  head <- gep8 ctx piece 24
+               LlvmVal -> Spine -> Spine -> Production -> ST s ()
+emitInterval ctx piece done abi sig env src dst produce = do
+  first <- loadAt ctx lPtr piece (pieceOffset FirstCell) 8
+  stop <- loadAt ctx lPtr piece (pieceOffset StopCell) 8
+  head <- loadAt ctx lPtr piece (pieceOffset HeadLink) 8
   entry <- getInsertBlock ctx
   loop <- mkBB ctx "piece"
-  last <- mkBB ctx "publish"
   emitBr ctx loop
   setInsertPoint ctx loop
   (p, xs) <- createPhi ctx lPtr "xs"
-  (q, hole) <- createPhi ctx lPtr "hole"
+  (q, raw) <- createPhi ctx lPtr "output"
   addPhiIncoming ctx p first entry
   addPhiIncoming ctx q head entry
   x <- loadInv ctx (llvmTy ctx.mod.layouts abi.inputTy) xs src.item.byteOffset (alignBytes src.item.align)
   rest <- loadInv ctx lPtr xs src.link.byteOffset 8
-  y <- emitCall ctx sig.cc sig.retTy abi.workerName [env, x]
-  result <- emitAllocCell ctx (ci64 (ctorTotalBytes dst.cell))
+  result <- emitLaunderInvGroup ctx raw
+  y <- case produce of
+    ByValue => emitCallRef ctx sig.cc sig.retTy sig.globalRef [env, x]
+    IntoCell selector _ _ cell => do
+      input <- emitField ctx selector x
+      ptr <- loadAt ctx lPtr result dst.item.byteOffset 8
+      zero <- emitBigIntConst ctx.mod 0
+      emitCall ctx CCC lPtr (scanName abi.mapId) (map (const zero) (ctorFields cell) ++ [input, ptr])
   storeAt ctx (ci32 1) result 0 4
   storeCtorTag ctx result dst.cell
   storeInv ctx y result dst.item.byteOffset (alignBytes dst.item.align)
-  storeAt ctx result hole 0 8
-  tail <- gep8 ctx result dst.link.byteOffset
+  tail <- loadAt ctx lPtr result dst.link.byteOffset 8
   addPhiIncoming ctx p rest loop
   addPhiIncoming ctx q tail loop
   more <- emitICmp ctx "ne" rest stop
-  emitCondBr ctx more loop last
-  setInsertPoint ctx last
-  storeAt ctx tail piece 32 8
-  emitBr ctx done
+  emitCondBr ctx more loop done
 
-emitPiece : EmitCtx s -> LlvmVal -> BlockId -> OrderedJob -> ST s ()
+emitPiece : (ctx : EmitCtx s) -> LlvmVal -> BlockId -> OrderedJob ctx.mod.uir ctx.mod.layouts (Route ctx.mod.uir ctx.mod.layouts) -> ST s ()
 emitPiece ctx piece done job = do
   let abi = workerABI job
   Just sig <- readSTVec ctx.mod.fnSigsByIdx abi.workerId
     | Nothing => recordError ctx.mod "missing ordered worker"
-  saved <- loadAt ctx lPtr piece 0 8
+  saved <- loadAt ctx lPtr piece (pieceOffset CapturePtr) 8
   env <- loadAt ctx (llvmTy ctx.mod.layouts abi.captures) saved 0 8
-  case abi.transport of
-    OrderedLists src dst => emitInterval ctx piece done abi sig env src dst
-    Addressed => do
-      state <- loadAt ctx lI64 piece 8 8
-      next <- emitCall ctx sig.cc sig.retTy abi.workerName [env, state]
-      storeAt ctx next piece 24 8
+  case abi.invocation of
+    OnList src dst _ _ produce => emitInterval ctx piece done abi sig env src dst produce
+    OnHome _ => do
+      state <- loadAt ctx lI64 piece (pieceOffset FirstCell) 8
+      next <- emitCallRef ctx sig.cc sig.retTy sig.globalRef [env, state]
+      storeAt ctx next piece (pieceOffset HeadLink) 8
       emitBr ctx done
 
-dispatch : EmitCtx s -> LlvmVal -> List OrderedJob -> ST s ()
-dispatch ctx runner jobs = do
+dispatch : EmitCtx s -> LlvmVal -> ST s ()
+dispatch ctx runner = do
   again <- mkBB ctx "pull"
   branch <- mkBB ctx "dispatch"
   stop <- mkBB ctx "drained"
@@ -114,10 +114,10 @@ dispatch ctx runner jobs = do
   present <- emitICmp ctx "ne" piece nullPtr
   emitCondBr ctx present branch stop
   setInsertPoint ctx branch
-  family <- loadAt ctx lI32 piece 40 4
+  family <- loadAt ctx lI32 piece (pieceOffset FamilyId) 4
   labels <- traverse (\job => do
     bb <- mkBB ctx "family"
-    pure (job, bb)) jobs
+    pure (job, bb)) (workers ctx.mod.dispatch)
   emitSwitch ctx family bad (map (\(job, bb) => (ci32 (workerABI job).mapId, bb)) labels)
   setInsertPoint ctx bad
   emitUnreachable ctx
@@ -129,13 +129,14 @@ dispatch ctx runner jobs = do
 
 export
 emitOrderedDomain : ModCtx s -> ST s ()
-emitOrderedDomain mod = unlessST (null mod.opts.jobs) $ do
+emitOrderedDomain mod = unlessST (null (workers mod.dispatch)) $ do
   addGlobal mod "@__idris_domain = internal global ptr null, align 8"
-  drain <- emitHelperFn mod "__idris_pull" lVoid "" [(lPtr, "")] CCC False False
+  forEachST (workers mod.dispatch) (emitScan mod . workerABI)
+  drain <- emitHelperFn mod pullName lVoid "" [(lPtr, "")] CCC False False
     (\ctx, args => case args of
-      [runner] => dispatch ctx runner mod.opts.jobs
+      [runner] => dispatch ctx runner
       _ => recordError ctx.mod "invalid ordered runner")
-  _ <- emitHelperFn mod "__idris_worker" lPtr "" [(lPtr, "")] CCC False False
+  _ <- emitHelperFn mod workerName lPtr "" [(lPtr, "")] CCC False False
     (\ctx, args => case args of
       [arg] => do
         runner <- callRt ctx "ordered_attach" lPtr [arg]
@@ -147,46 +148,48 @@ emitOrderedDomain mod = unlessST (null mod.opts.jobs) $ do
 
 export
 closeOrderedDomain : EmitCtx s -> ST s ()
-closeOrderedDomain ctx = unlessST (null ctx.mod.opts.jobs) $ do
+closeOrderedDomain ctx = unlessST (null (workers ctx.mod.dispatch)) $ do
   _ <- callRt ctx "ordered_close" lVoid [domain]
   pure ()
 
-emitJob : EmitCtx s -> WorkerABI -> String -> OwnershipMode -> ST s ()
-emitJob ctx abi arg envMode = do
-  let env = mkReg (llvmTy ctx.mod.layouts abi.captures) arg
-      entry = mkConst lPtr "@__idris_worker"
-  capture <- emitEntryAlloca ctx "capture" env.ty 8
-  storeAt ctx env capture 0 8
-  let start = [domain, entry, ci32 abi.mapId, capture]
-  case (abi.transport, abi.mapModes) of
-    (OrderedLists inputList outputList, [_, listMode]) => do
-      Just src <- spine ctx.mod inputList
-        | Nothing => recordError ctx.mod "missing ordered input layout"
-      let input = mkReg lPtr "%arg1"
-      srcNil <- emitAtomConstant ctx.mod inputList 0
-      dstNil <- emitAtomConstant ctx.mod outputList 0
-      runner <- callRt ctx "ordered_begin" lPtr (start ++ [input, srcNil, ci64 src.link.byteOffset])
-      _ <- emitCall ctx CCC lVoid "__idris_pull" [runner]
-      result <- callRt ctx "ordered_finish" lPtr [runner, dstNil]
-      whenST (listMode /= Borrow) (emitDropOfTy ctx input (TSum inputList) DropFull)
-      finish env result
-    (Addressed, [_, _, _]) => do
-      runner <- callRt ctx "addressed_begin" lPtr (start ++ [mkReg lI32 "%arg0", mkReg lI64 "%arg2"])
-      _ <- emitCall ctx CCC lVoid "__idris_pull" [runner]
-      result <- callRt ctx "addressed_finish" lI64 [runner]
-      finish env result
-    _ => recordError ctx.mod "invalid scheduled parameter modes"
-  where
-    finish : LlvmVal -> LlvmVal -> ST s ()
-    finish env result = do
-      whenST (envMode /= Borrow) (emitDropOfTy ctx env abi.captures DropFull)
-      emitRet ctx result
-
 export
-emitOrderedJob : EmitCtx s -> OrderedJob -> ST s ()
+emitOrderedJob : (ctx : EmitCtx s) ->
+                 OrderedJob ctx.mod.uir ctx.mod.layouts (Route ctx.mod.uir ctx.mod.layouts) -> ST s ()
 emitOrderedJob ctx job =
   let abi = workerABI job in
-  case (abi.transport, abi.mapModes) of
-    (OrderedLists _ _, [envMode, _]) => emitJob ctx abi "%arg0" envMode
-    (Addressed, [_, envMode, _]) => emitJob ctx abi "%arg1" envMode
-    _ => recordError ctx.mod "invalid scheduled worker arity"
+  case abi.invocation of
+    OnList src dst envMode listMode produce => do
+      (env, args) <- capture abi "%arg0"
+      let input = mkReg lPtr "%arg1"
+      srcNil <- emitAtomConstant ctx.mod src.sid 0
+      dstNil <- emitAtomConstant ctx.mod dst.sid 0
+      let bytes = case produce of
+            ByValue => 0
+            IntoCell _ _ _ cell => ctorTotalBytes cell
+      runner <- callRt ctx "ordered_prepare" lPtr
+        (args ++ [input, srcNil, ci64 src.link.byteOffset,
+                  dstNil, ci64 (ctorTotalBytes dst.cell), ci64 dst.link.byteOffset,
+                  ci64 dst.item.byteOffset, ci64 bytes])
+      _ <- emitCall ctx CCC lVoid pullName [runner]
+      result <- callRt ctx "ordered_adopt" lPtr [runner]
+      whenST (listMode /= Borrow) (emitDropOfTy ctx input (TSum src.sid) DropFull)
+      finish abi envMode env result
+    OnHome envMode => do
+      (env, args) <- capture abi "%arg1"
+      runner <- callRt ctx "addressed_begin" lPtr (args ++ [mkReg lI32 "%arg0", mkReg lI64 "%arg2"])
+      _ <- emitCall ctx CCC lVoid pullName [runner]
+      result <- callRt ctx "addressed_finish" lI64 [runner]
+      finish abi envMode env result
+  where
+    capture : WorkerABI -> String -> ST s (LlvmVal, List LlvmVal)
+    capture abi arg = do
+      let env = mkReg (llvmTy ctx.mod.layouts abi.captures) arg
+          entry = mkConst lPtr (llvmGlobalRef workerName)
+      slot <- emitEntryAlloca ctx "capture" env.ty 8
+      storeAt ctx env slot 0 8
+      pure (env, [domain, entry, ci32 abi.mapId, slot])
+
+    finish : WorkerABI -> OwnershipMode -> LlvmVal -> LlvmVal -> ST s ()
+    finish abi envMode env result = do
+      whenST (envMode /= Borrow) (emitDropOfTy ctx env abi.captures DropFull)
+      emitRet ctx result

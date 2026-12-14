@@ -38,35 +38,18 @@ inSubRegionST (_ :: rest) rmap target cur =
         Nothing => pure False
         Just p  => inSubRegionST rest rmap target p
 
-nodeCanDiverge : UOpNode -> Bool
-nodeCanDiverge n = case n.op of
-  OpLoop      => True
-  OpCall      => True
-  OpTailCall  => True
-  OpMemoForce => True
-  OpWait      => True
-  OpApply     => True
-  OpExtCall   => case n.arg of
-    ArgExtSym sid nm => case resolveBuiltinSym sid nm of
-      Nothing => True
-      Just bs =>
-        let eff = (builtinExtSym bs).effects
-        in eff.diverge || eff.wait
-    _ => True
-  _ => False
-
 ||| True iff every node inside `bodyRgn` and its descendant regions is statically
 ||| guaranteed to terminate (licenses `!{!"llvm.loop.mustprogress"}`).
 public export
 loopBodyTerminatesST : FnCtx s -> RegionId -> ST s Bool
-loopBodyTerminatesST fc bodyRgn = go fc.fg.nodes
+loopBodyTerminatesST fc bodyRgn = go False fc.fg.nodes
   where
-    go : List UOpNode -> ST s Bool
-    go [] = pure True
-    go (n :: rest) =
-      ifST (not (nodeCanDiverge n)) (go rest) $ do
+    go : Bool -> List UOpNode -> ST s Bool
+    go jumps [] = pure (not jumps || acyclicTransfers fc.fg)
+    go jumps (n :: rest) =
+      ifST (n.op /= OpJump && localProgress n) (go jumps rest) $ do
         inside <- inSubRegionST fc.fg.regions fc.rgnMap bodyRgn n.home
-        ifST inside (pure False) (go rest)
+        ifST inside (ifST (n.op == OpJump) (go True rest) (pure False)) (go jumps rest)
 
 buildLoopMetadata : ModCtx s -> Bool -> AxisKind -> ST s (Maybe Nat)
 buildLoopMetadata mod terminates axis = do
@@ -174,13 +157,12 @@ emitArrayUpdate lowerRgn fc nd srcs = do
   case (mrn, nd.src, srcs) of
     (Nothing, _, _) => recordError ctx.mod "OpArrayUpdate missing body region"
     (Just rn, [s0, _], [bufVal, idxVal]) => do
-      mbn <- lookupNatMap fc.nodeMap s0
+      mbn <- lookupValueTy fc s0
       case mbn of
         Nothing => recordError ctx.mod "OpArrayUpdate missing buffer node"
-        Just bn => do
-          TLArray 1 elemTy <- pure bn.ty | _ => recordError ctx.mod "expected a vector update"
+        Just bufTy => do
+          TLArray 1 elemTy <- pure bufTy | _ => recordError ctx.mod "expected a vector update"
           let lays   = ctx.mod.layouts
-              bufTy  = bn.ty
               eb     = tyLayoutSize lays elemTy
               al     = max (alignBytes (tyLayoutAlign lays elemTy)) 1
               eLlvm  = llvmTy lays elemTy

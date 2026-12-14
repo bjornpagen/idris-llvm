@@ -50,9 +50,9 @@ initCtorHeader ctx cell cl = do
   storeAt ctx (ci32 1) cell 0 4
   storeCtorTag ctx cell cl
 
-public export emitCon : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitCon ctx nd srcs = case nd.arg of
-  ArgCon sid cid hmask => do
+public export emitCon : EmitCtx s -> CellSource -> UOpNode -> List LlvmVal -> ST s LlvmVal
+emitCon ctx cells nd srcs = case nd.instr of
+  InstCon sid cid hmask => do
     msi <- lookupSum ctx.mod sid
     case msi >>= (\si => map (\cl => (si, cl)) (findCtor cid si)) of
       Nothing => failEmitVal ctx "Op::Con unknown sum/ctor layout"
@@ -65,15 +65,18 @@ emitCon ctx nd srcs = case nd.arg of
           (emitAtomConstant ctx.mod sid cid)
           (ifST static
              (emitStaticCellConstant ctx.mod cl srcs)
-             (do cell <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
+             (do cell <- case cells of
+                   FreshCells => emitAllocCell ctx (ci64 (ctorTotalBytes cl))
+                   ReservedCell make raw => if make == nd.nodeId then emitLaunderInvGroup ctx raw
+                     else failEmitVal ctx "unexpected allocation in reserved scan"
                  initCtorHeader ctx cell cl
                  storeCtorFields ctx cell cl srcs hmask True
                  pure cell))
-  _ => failEmitVal ctx ("Op::Con missing ArgCon at v" ++ show nd.nodeId)
+  _ => failEmitVal ctx ("expected constructor at v" ++ show nd.nodeId)
 
 public export emitReuse : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitReuse ctx nd srcs = case (nd.arg, srcs) of
-  (ArgReuse sid cid mask, tok :: fieldVals) => do
+emitReuse ctx nd srcs = case (nd.instr, srcs) of
+  (InstReuse sid cid mask, tok :: fieldVals) => do
     msi <- lookupSum ctx.mod sid
     case msi >>= (\si => map (\cl => (si, cl)) (findCtor cid si)) of
       Nothing => failEmitVal ctx "Op::Reuse unknown sum/ctor layout"
@@ -82,15 +85,15 @@ emitReuse ctx nd srcs = case (nd.arg, srcs) of
           (do fn <- declFreeRt ctx.mod "idris_rt_free_maybe_token" [lPtr] False
               _ <- emitCall ctx CCC lVoid fn [tok]
               emitAtomConstant ctx.mod sid cid)
-          (ifST (hasNodeFlag nd.flags nfReuseKnownNonNull)
+          (ifST (hasFlag nd.flags nfReuseKnownNonNull)
              (do recycled <- emitLaunderInvGroup ctx tok
-                 unlessST (hasNodeFlag nd.flags nfReuseSameCtor) (storeCtorTag ctx recycled cl)
+                 unlessST (hasFlag nd.flags nfReuseSameCtor) (storeCtorTag ctx recycled cl)
                  storeCtorFields ctx recycled cl fieldVals mask False
                  pure recycled)
              (do hasTok <- emitICmp ctx "ne" tok nullPtr
                  emitIfElseValue ctx hasTok "reuse"
                    (do recycled <- emitLaunderInvGroup ctx tok
-                       unlessST (hasNodeFlag nd.flags nfReuseSameCtor) (storeCtorTag ctx recycled cl)
+                       unlessST (hasFlag nd.flags nfReuseSameCtor) (storeCtorTag ctx recycled cl)
                        storeCtorFields ctx recycled cl fieldVals mask False
                        pure recycled)
                    (do fresh <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
@@ -100,48 +103,40 @@ emitReuse ctx nd srcs = case (nd.arg, srcs) of
   _ => failEmitVal ctx ("Op::Reuse malformed operands at v" ++ show nd.nodeId)
 
 public export emitHole : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitHole fc nd srcs = let ctx = fc.emit in case nd.arg of
-  ArgHole HoleRoot => do
-    let elTy = case nd.ty of THolePtr el => llvmTy ctx.mod.layouts el; _ => lPtr
+emitHole fc nd srcs = let ctx = fc.emit in case nd.instr of
+  InstHole HoleRoot => do
+    THolePtr el <- pure nd.ty | _ => failEmitVal ctx "missing TRMC destination type"
+    let elTy = llvmTy ctx.mod.layouts el
     slot <- emitEntryAlloca ctx "trmc.root" elTy 0
     storeAt ctx (mkConst elTy "zeroinitializer") slot 0 0
     pure slot
-  ArgHole (HoleField fIdx) => case (nd.src, srcs) of
+  InstHole (HoleField fIdx) => case (nd.src, srcs) of
     (sId :: _, s0 :: _) => do
-      mSrcNd <- lookupNatMap fc.nodeMap sId
-      off <- findHoleOffset ctx.mod mSrcNd fIdx
-      gep8 ctx s0 off
+      Just src <- lookupNatMap fc.nodeMap sId
+        | Nothing => failEmitVal ctx "missing TRMC destination constructor"
+      let Just slot = holeSlot ctx.mod.layouts src fIdx
+        | Nothing => failEmitVal ctx "missing TRMC destination slot"
+      gep8 ctx s0 slot.byteOffset
     _ => failEmitVal ctx "Op::Hole Field missing cell operand"
-  ArgHole HoleFill => case srcs of
+  InstHole HoleFill => case srcs of
     (hp :: val :: _) => do storeAt ctx val hp 0 0; pure unitVal
     _ => failEmitVal ctx "Op::Hole Fill missing operands"
-  ArgHole HoleTake => case srcs of
+  InstHole HoleTake => case srcs of
     (hp :: _) => loadAt ctx (llvmTy ctx.mod.layouts nd.ty) hp 0 0
     _ => failEmitVal ctx "Op::Hole Take missing operand"
-  _ => failEmitVal ctx ("Op::Hole missing ArgHole at v" ++ show nd.nodeId)
+  _ => failEmitVal ctx ("expected hole instruction at v" ++ show nd.nodeId)
   where
-    findFirstField : List CtorLayout -> Nat -> Maybe FieldSlot
-    findFirstField [] _ = Nothing
-    findFirstField (c :: cs) fi =
-      if ctorIsAtom c then findFirstField cs fi
-      else case findLogicalField fi c of Just sl => Just sl; Nothing => findFirstField cs fi
-
-    findHoleOffset : ModCtx s -> Maybe UOpNode -> Nat -> ST s Nat
-    findHoleOffset mod (Just srcNd) fi = case srcNd.ty of
-      TSum sid => do
-        msi <- lookupSum mod sid
-        pure $ case msi of
-          Nothing => 8 + fi * 8
-          Just si =>
-            let specific = case (srcNd.op, srcNd.arg) of
-                  (OpCon, ArgCon _ cid _)     => findCtor cid si >>= (\c => if ctorIsAtom c then Nothing else findLogicalField fi c)
-                  (OpReuse, ArgReuse _ cid _) => findCtor cid si >>= (\c => if ctorIsAtom c then Nothing else findLogicalField fi c)
-                  _ => Nothing
-            in case specific of
-              Just sl => sl.byteOffset
-              Nothing => maybe (8 + fi * 8) (.byteOffset) (findFirstField si.ctors fi)
-      _ => pure (8 + fi * 8)
-    findHoleOffset _ Nothing fi = pure (8 + fi * 8)
+    -- A hole belongs to the allocating constructor. Another variant can
+    -- put a field with the same logical index at a different offset.
+    holeSlot : LayoutTable -> UOpNode -> Nat -> Maybe FieldSlot
+    holeSlot layouts src fi = do
+      (sid, cid) <- case src.instr of
+        InstCon s c _ => Just (s, c)
+        InstReuse s c _ => Just (s, c)
+        _ => Nothing
+      info <- findSum sid layouts
+      ctor <- findCtor cid info
+      findLogicalField fi ctor
 
 -- Frame bases have word alignment. Omitting align would promise the
 -- native ABI alignment of a wide vector or product, even after an odd
@@ -194,10 +189,9 @@ needsZeroInit (TIORef _)   = True
 needsZeroInit (TIOArray _) = True
 needsZeroInit t            = isObjectArrayTy t
 
-public export emitAlloc : EmitCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
-emitAlloc ctx nd countVal = do
-  let ak = case nd.arg of ArgAlloc k => k; _ => AllocHeapObject
-      hdrBytes = arrayHeaderBytes nd.ty
+public export emitAlloc : EmitCtx s -> UOpNode -> AllocKind -> LlvmVal -> ST s LlvmVal
+emitAlloc ctx nd ak countVal = do
+  let hdrBytes = arrayHeaderBytes nd.ty
       storesLen = hdrBytes == 16
       eb = elemBytesForAlloc ctx.mod.layouts nd.ty
   safeCount <- case nd.ty of
@@ -234,9 +228,9 @@ emitAlloc ctx nd countVal = do
 bufferOperands : FnCtx s -> List UOpId -> List LlvmVal -> ST s (Maybe (List (Ty, LlvmVal)))
 bufferOperands _ [] [] = pure (Just [])
 bufferOperands fc (u :: us) (v :: vs) = do
-  Just n <- lookupNatMap fc.nodeMap u | Nothing => pure Nothing
+  Just ty <- lookupValueTy fc u | Nothing => pure Nothing
   rest <- bufferOperands fc us vs
-  pure (map ((n.ty, v) ::) rest)
+  pure (map ((ty, v) ::) rest)
 bufferOperands _ _ _ = pure Nothing
 
 slotAddress : EmitCtx s -> BufferAccess LlvmVal -> ST s (LlvmVal, Nat)

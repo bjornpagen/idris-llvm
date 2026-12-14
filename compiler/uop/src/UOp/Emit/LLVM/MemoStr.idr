@@ -18,7 +18,6 @@ import UOp.Emit.LLVM.RcFast
 import UOp.Emit.LLVM.Drop
 import UOp.ExtSym
 import UOp.Op
-import UOp.Rust
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Typed
@@ -87,17 +86,12 @@ emitClearLiveMemos ctx = do
 
 -- 2. OpMemoDelay & OpMemoForce
 
-loadCapturedParams : EmitCtx s -> LayoutTable -> LlvmVal -> Nat -> Nat -> List UOpId ->
-                     STNatMap s UOpNode -> STNatMap s LlvmVal -> ST s ()
-loadCapturedParams _ _ _ _ _ [] _ _ = pure ()
-loadCapturedParams ctx tbl th payOff idx (pid :: rest) nodes valsTbl = do
-  mnd <- lookupNatMap nodes pid
-  case mnd of
-    Nothing => recordError ctx.mod ("OpMemoDelay missing capture param v" ++ show pid)
-    Just nd => do
-      v <- loadAt ctx (llvmTy tbl nd.ty) th (payOff + idx * 8) 0
-      insertNatMap valsTbl pid v
-      loadCapturedParams ctx tbl th payOff (S idx) rest nodes valsTbl
+loadCapturedParams : FnCtx s -> LlvmVal -> Nat -> List BlockArg -> ST s ()
+loadCapturedParams _ _ _ [] = pure ()
+loadCapturedParams fc th off (a :: rest) = do
+  v <- loadAt fc.emit (llvmTy fc.emit.mod.layouts a.argTy) th off 0
+  insertNatMap fc.vals a.argId v
+  loadCapturedParams fc th (off + 8) rest
 
 dropCapturedParams : EmitCtx s -> LayoutTable -> LlvmVal -> Nat -> Nat -> List Ty -> ST s ()
 dropCapturedParams _ _ _ _ _ [] = pure ()
@@ -113,41 +107,29 @@ storeCaptures ctx cell payOff idx (v :: vs) = do
   storeAt ctx v cell (payOff + idx * 8) 0
   storeCaptures ctx cell payOff (S idx) vs
 
-collectCapTys : ModCtx s -> STNatMap s UOpNode -> List UOpId -> ST s (List Ty)
-collectCapTys _ _ [] = pure []
-collectCapTys mod nmap (pid :: rest) = do
-  mnd <- lookupNatMap nmap pid
-  case mnd of
-    Nothing => do recordError mod ("OpMemoDelay missing param node v" ++ show pid); pure []
-    Just cn => do
-      ts <- collectCapTys mod nmap rest
-      pure (cn.ty :: ts)
-
 public export
 emitMemoDelay : LowerRegionFn s -> FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitMemoDelay lowerRgn fc nd caps = do
   let ctx = fc.emit
       mod = ctx.mod
-      (isCafFlag, memoRgn) = case nd.arg of
-        ArgMemoDelay caf r => (caf, r)
-        _                  => (False, 0)
+  InstMemoDelay isCafFlag memoRgn <- pure nd.instr
+    | _ => failEmitVal ctx "expected memo allocation"
+  TMemo resTy <- pure nd.ty | _ => failEmitVal ctx "missing memo result type"
   mrn <- lookupNatMap fc.rgnMap memoRgn
   case mrn of
     Nothing => failEmitVal ctx "OpMemoDelay missing body region"
     Just rn => do
       let payOff  = memoPayloadOffset mod.opts
-          resTy   = case nd.ty of TMemo r => r; _ => TUnit
           resLlvm = llvmTy mod.layouts resTy
           pAttrs  = cellArgAttrs 24
-      evalUid <- freshUnique mod
-      let evalName = "__idris_memo_" ++ show evalUid
-      capTys <- collectCapTys mod fc.nodeMap rn.params
+      let evalName = memoEvalName fc.fg.fnName nd.nodeId
+      let capTys = map (.argTy) rn.args
       evalSym <- emitHelperFn mod evalName resLlvm (retAttrsForTy mod.layouts resTy) [(lPtr, pAttrs)] CCC False False (\subCtx, args =>
         case args of
           [th] => do
             evalEntry <- getInsertBlock subCtx
             subFc <- newIsolatedFnCtx subCtx fc CCC resLlvm
-            loadCapturedParams subCtx mod.layouts th payOff 0 rn.params fc.nodeMap subFc.vals
+            loadCapturedParams subFc th payOff rn.args
             retBB <- mkBB subCtx "memo.ret"
             setInsertPoint subCtx retBB
             (retPhi, retVal) <- createPhi subCtx resLlvm "memo.rv"
@@ -161,8 +143,7 @@ emitMemoDelay lowerRgn fc nd caps = do
       let isCaf          = isCafFlag && isNil caps && mod.opts.target.arch /= ArchWasm64
           valBytes       = max (max (tyLayoutSize mod.layouts resTy) 8) (length caps * 8)
           totalMemoBytes = payOff + valBytes
-      dropUid <- freshUnique mod
-      let dropName = "__idris_memo_drop_" ++ show dropUid
+      let dropName = memoDropName fc.fg.fnName nd.nodeId
       dropSym <- emitHelperFn mod dropName lVoid "" [(lPtr, pAttrs)] CCC True True (\subCtx, args =>
         case args of
           [th] => do
@@ -220,13 +201,10 @@ emitMemoDelay lowerRgn fc nd caps = do
             pure cell)
 
 public export
-emitMemoForce : EmitCrashFn s -> FnCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
-emitMemoForce emitCrash fc nd thunk = do
+emitMemoForce : EmitCrashFn s -> FnCtx s -> UOpNode -> MemoMode -> Loc -> LlvmVal -> ST s LlvmVal
+emitMemoForce emitCrash fc nd mode loc thunk = do
   let ctx = fc.emit
       mod = ctx.mod
-      (mode, loc) = case nd.arg of
-        ArgMemoForce m l => (m, l)
-        _                => (MemoShared, MkLoc "" 0 0)
       payOff  = memoPayloadOffset mod.opts
       resLlvm = llvmTy mod.layouts nd.ty
   cachedBB <- mkBB ctx "memo.cached"
@@ -413,8 +391,8 @@ rustAttr _ _ = ""
 rustOperands : FnCtx s -> List Ty -> List UOpId -> ST s Bool
 rustOperands _ [] [] = pure True
 rustOperands fc (t :: ts) (u :: us) = do
-  nd <- lookupNatMap fc.nodeMap u
-  ifST (maybe False (\n => n.ty == t) nd) (rustOperands fc ts us) (pure False)
+  ty <- lookupValueTy fc u
+  ifST (ty == Just t) (rustOperands fc ts us) (pure False)
 rustOperands _ _ _ = pure False
 
 export
@@ -425,7 +403,7 @@ emitRust fc nd key srcs =
       attr = rustAttr ctx.mod.opts.target
       annotate : String -> String -> String
       annotate a v = if a == "" then v else a ++ " " ++ v
-  in case find (\l => l.callKey == key) ctx.mod.opts.rustImports of
+  in case resolveImport ctx.mod.opts.rustImports key of
     Nothing => failEmitVal ctx ("missing --rust-package for " ++ key)
     Just leaf => do
       valid <- rustOperands fc leaf.operands nd.src
@@ -439,12 +417,9 @@ emitRust fc nd key srcs =
         (failEmitVal ctx ("Rust operand or result mismatch for " ++ leaf.primitive))
 
 public export
-emitExtCall : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitExtCall ctx nd srcs =
-  let (sid, rawNm) = case nd.arg of
-        ArgExtSym i nm => (i, nm)
-        _              => (999999, "")
-      mBsym   = resolveBuiltinSym sid rawNm
+emitExtCall : EmitCtx s -> UOpNode -> Nat -> String -> List LlvmVal -> ST s LlvmVal
+emitExtCall ctx nd sid rawNm srcs =
+  let mBsym   = resolveBuiltinSym sid rawNm
       mSym    = map builtinExtSym mBsym
       symName = case mSym of Just s => s.name; Nothing => rawNm
   in if isNothing mSym

@@ -115,7 +115,7 @@ replyOf tbl entry ok (Just err) = do
 record Exported where
   constructor MkExported
   index : Nat
-  name : String
+  entry : FnEmitSig
   arguments : List Field
   reply : Reply
 
@@ -124,15 +124,16 @@ roots e = e.arguments ++ case e.reply of
   Direct f => [f]
   Fallible l r => [l.payload, r.payload]
 
-signature : LayoutTable -> UIRModule -> WireOp -> Either String Exported
-signature tbl m op = do
-  let name = if op.id == 0 then m.entryName else libraryRoot op.id
-  Just entry <- pure (find (\f => f.fnName == name) m.fns)
+signature : ModCtx s -> WireOp -> Either String Exported
+signature ctx op = do
+  let name = if op.id == 0 then ctx.uir.entryName else libraryRoot op.id
+  Just sig <- pure (smLookup name ctx.fnSigByName)
     | Nothing => refuse name "missing library root"
-  True <- pure (length op.args == length entry.params) | False => refuse name "contract arity mismatch"
-  args <- traverse (uncurry (checkField tbl name)) (zip op.args (map fst entry.params))
-  result <- replyOf tbl entry op.result op.failure
-  pure (MkExported op.id name args result)
+  let params = sig.graph.params
+  True <- pure (length op.args == length params) | False => refuse name "contract arity mismatch"
+  args <- traverse (uncurry (checkField ctx.layouts name)) (zip op.args (map fst params))
+  result <- replyOf ctx.layouts sig.graph op.result op.failure
+  pure (MkExported op.id sig args result)
 
 -- Target-specific runtime dependencies have to be known before linking.
 -- Heap cells, internal algebraic data and the frame stack all live in
@@ -156,7 +157,6 @@ checkNode fn n = case n.instr of
                    then Right () else refuse fn ("unavailable runtime primitive " ++ symName s)
       Nothing => refuse fn ("unknown runtime primitive " ++ nm)
   InstFrameOp _ _ => Right ()
-  InstWait _ _ => refuse fn "waiting in a synchronous operation"
   _ => case n.ty of
     TChar => Right ()
     TBig => Right ()
@@ -346,14 +346,14 @@ respond cc call (Fallible l r) =
 invoke : ModCtx s -> Exported -> String
 invoke ctx op =
   let (reads, operands) = unzip (zipWith argument [0 .. length op.arguments] op.arguments)
-      cc = targetCC ctx.opts (maybe CCC (.cc) (smLookup op.name ctx.fnSigByName))
+      cc = targetCC ctx.opts op.entry.cc
   in fastUnlines $
     ["define internal i32 @__idris_invoke_" ++ show op.index ++ "() {"] ++ concat reads ++
     [ "%state = call i32 @idris_wasm_ready()"
     , "%valid = icmp eq i32 %state, 0"
     , "br i1 %valid, label %invoke, label %invalid"
     , "invalid:", "ret i32 %state", "invoke:"
-    ] ++ respond cc (" " ++ llvmGlobalRef op.name ++ "(" ++ fastJoinBy ", " operands ++ ")") op.reply ++ ["}"]
+    ] ++ respond cc (" " ++ op.entry.globalRef ++ "(" ++ fastJoinBy ", " operands ++ ")") op.reply ++ ["}"]
 
 boundary : ModCtx s -> List Exported -> List String -> String
 boundary ctx ops ds =
@@ -387,11 +387,11 @@ export
 emitWasm : UIRModule -> LayoutTable -> LlvmEmitOptions -> List Bits8 -> Either String String
 emitWasm m layouts opts contract = do
   (ops, defs) <- decodeRelease contract
-  entries <- traverse (signature layouts m) ops
-  ds <- descriptors layouts defs (concatMap roots entries)
   () <- traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) m.fns
   runST (\s => do
       ctx <- newModCtx {s} m layouts opts
+      Right entries <- pure (traverse (signature ctx) ops) | Left e => pure (Left e)
+      Right ds <- pure (descriptors layouts defs (concatMap roots entries)) | Left e => pure (Left e)
       emitAllST ctx
       Nothing <- readSTRef ctx.errRef | Just err => pure (Left err)
       -- Reuse the byte constant encoder, dropping its leading array marker.
