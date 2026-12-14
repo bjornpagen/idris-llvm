@@ -233,7 +233,7 @@ emitArrayBuild lowerRgn fc nd bodyRgn dims require = do
       al       = slotAlign slot
       eLlvm    = llvmTy lays elemTy
   extent <- elementCount ctx dims require
-  cell <- emitSequence ctx nd AllocHeapObject slot extent require
+  cell <- emitSequence ctx nd slot extent require
   whenST (rank > 1) (storeDims ctx cell 0 dims)
   emitCountedLoop fc bodyRgn extent dims "ab" AxisUpcast lowerRgn
     (\_ => pure ())

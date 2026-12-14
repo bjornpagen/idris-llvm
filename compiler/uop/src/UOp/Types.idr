@@ -519,6 +519,13 @@ isStrictlyLinearTy : Ty -> Bool
 isStrictlyLinearTy TReuseTok    = True
 isStrictlyLinearTy (THolePtr _) = True
 isStrictlyLinearTy TBuilder     = True
+-- Copying an inline product copies each field. Copying a counted address
+-- only retains the owner of its contents.
+isStrictlyLinearTy (TProd ts) = linear ts
+  where
+    linear : List Ty -> Bool
+    linear [] = False
+    linear (t :: rest) = isStrictlyLinearTy t || linear rest
 isStrictlyLinearTy _            = False
 
 ||| Orthogonal physical representation wrapper kept separate from logical ADTs.

@@ -1611,33 +1611,48 @@ allocKindName AllocShared        = "shared"
 allocKindName AllocPeer          = "peer"
 allocKindName AllocBuilder       = "builder"
 
--- Reading a reference can retain its value while the slot still owns it.
--- A raw linear array may also denote storage local to its defining scope.
+-- An exchange moves the sole owner. A read or a retaining write must
+-- allow the caller and the slot to own the same value simultaneously.
 public export
-refElementOk : Ty -> Bool
-refElementOk (TLArray _ _) = False
-refElementOk (TVec lanes t) = lanes > 0 && isPrimScalarTy t
-refElementOk (TProd ts) = fields ts
+data SlotTransfer = MoveSlot | RetainSlot
+
+-- A slot cannot outlive a transient hole or reuse token. A counted array
+-- owns its elements independently of how its address is passed around.
+public export
+slotElementOk : SlotTransfer -> Ty -> Bool
+slotElementOk _ TReuseTok = False
+slotElementOk _ (THolePtr _) = False
+slotElementOk _ (TIORef t) = slotElementOk RetainSlot t
+slotElementOk _ (TArray _ t) = slotElementOk MoveSlot t
+slotElementOk _ (TLArray _ t) = slotElementOk MoveSlot t
+slotElementOk _ (TIOArray t) = slotElementOk MoveSlot t
+slotElementOk _ (TVec lanes t) = lanes > 0 && isPrimScalarTy t
+slotElementOk mode (TProd ts) = fields ts
   where
     fields : List Ty -> Bool
     fields [] = True
-    fields (t :: rest) = refElementOk t && fields rest
-refElementOk t = not (isStrictlyLinearTy t)
+    fields (t :: rest) = slotElementOk mode t && fields rest
+slotElementOk MoveSlot _ = True
+slotElementOk RetainSlot t = not (isStrictlyLinearTy t)
 
--- A reference takes its initializer. Only sequences take an extent.
+-- Derive the exact telescope from the result. The typed constructor can
+-- use it directly, without reducing the runtime equality decision on Ty.
+public export
+allocationInputs : AllocKind -> Ty -> Maybe (List Ty)
+allocationInputs AllocBuilder TBuilder = Just []
+allocationInputs AllocIORef (TIORef t) = guard (slotElementOk RetainSlot t) $> [t]
+allocationInputs AllocBuffer TBuffer = Just [TInt W64 Signed]
+allocationInputs AllocIOArray (TIOArray t) = guard (slotElementOk MoveSlot t) $> [TInt W64 Signed]
+allocationInputs AllocBuilder _ = Nothing
+allocationInputs AllocIORef _ = Nothing
+allocationInputs AllocBuffer _ = Nothing
+allocationInputs AllocIOArray _ = Nothing
+allocationInputs _ (TLArray _ t) = guard (slotElementOk MoveSlot t) $> [TInt W64 Signed]
+allocationInputs _ _ = Nothing
+
 public export
 allocTypesOk : AllocKind -> List Ty -> Ty -> Bool
-allocTypesOk AllocBuilder args result = isNil args && result == TBuilder
-allocTypesOk AllocIORef [value] (TIORef t) = value == t && refElementOk t
-allocTypesOk kind [TInt W64 Signed] result = case (kind, result) of
-  (AllocBuffer, TBuffer) => True
-  (AllocIOArray, TIOArray _) => True
-  (AllocBuffer, _) => False
-  (AllocIORef, _) => False
-  (AllocIOArray, _) => False
-  (_, TLArray _ _) => True
-  _ => False
-allocTypesOk _ _ _ = False
+allocTypesOk kind args result = allocationInputs kind result == Just args
 
 -- Hardware-aligned Shuffle, CacheHint, and MemScope sub-enums
 

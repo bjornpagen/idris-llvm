@@ -39,10 +39,9 @@ storeCtorFields ctx cell cl vals skipMask compact = go 0 (length (ctorFields cl)
                   go (S i) rem nextPos
                 _ => recordError ctx.mod "constructor field slot/operand mismatch"
 
-public export
-storeBufferHeader : EmitCtx s -> LlvmVal -> Nat -> ST s ()
-storeBufferHeader ctx cell count = do
-  storeAt ctx (ci32 count) cell 0 4
+storeBufferHeader : EmitCtx s -> LlvmVal -> ST s ()
+storeBufferHeader ctx cell = do
+  storeAt ctx (ci32 1) cell 0 4
   storeAt ctx (ci32 0) cell 4 4
 
 initCtorHeader : EmitCtx s -> LlvmVal -> CtorLayout -> ST s ()
@@ -176,9 +175,9 @@ emitFrameOp ctx nd srcs = do
       emitCastInst ctx "ptrtoint" p lI64
 
 export
-emitSequence : EmitCtx s -> UOpNode -> AllocKind -> SlotLayout -> LlvmVal ->
+emitSequence : EmitCtx s -> UOpNode -> SlotLayout -> LlvmVal ->
                (LlvmVal -> ST s ()) -> ST s LlvmVal
-emitSequence ctx nd ak slot countVal require = do
+emitSequence ctx nd slot countVal require = do
   let hdrBytes = arrayHeaderBytes nd.ty
       storesLen = hdrBytes > cellHeaderBytes
       eb = slot.slotStride
@@ -187,42 +186,36 @@ emitSequence ctx nd ak slot countVal require = do
   let limit = allocationLimit hdrBytes eb
   valid <- emitICmp ctx "ule" safeCount (ci64Signed limit)
   require valid
-  case (ak == AllocLocal && not storesLen, asConstInt safeCount) of
-    (True, Just n) =>
-      ifST (n >= 0 && n <= limit)
-        (emitEntryAlloca ctx "local.buf" (LArray (hdrBytes + the Nat (cast n) * eb) lI8) wordBytes)
-        (emitHeapAlloc ak hdrBytes storesLen eb safeCount)
-    _ => emitHeapAlloc ak hdrBytes storesLen eb safeCount
+  -- CPU array handles may escape or be retained. Device placement does
+  -- not change their counted representation on the host.
+  payload <- emitBinOp ctx "mul" safeCount (ci64 eb)
+  totBytes <- emitBinOp ctx "add" (ci64 hdrBytes) payload
+  cell <- emitAllocCell ctx totBytes
+  storeBufferHeader ctx cell
+  whenST storesLen (storeInv ctx safeCount cell cellHeaderBytes wordBytes)
+  -- A build publishes only after its latch has written every ordinal.
+  -- Mutable sequences begin zeroed even without a stored extent.
+  unlessST (nd.op == OpArrayBuild) $ do
+    p <- gep8 ctx cell hdrBytes
+    emitMemSetZero ctx p payload wordBytes
+  pure cell
   where
     clampNonNeg : LlvmVal -> ST s LlvmVal
     clampNonNeg v = case asConstInt v of
       Just n  => pure (ci64Signed (if n < 0 then 0 else n))
       Nothing => do neg <- emitICmp ctx "slt" v (ci64 0); emitSelect ctx neg (ci64 0) v
-    emitHeapAlloc : AllocKind -> Nat -> Bool -> Nat -> LlvmVal -> ST s LlvmVal
-    emitHeapAlloc ak hdrBytes storesLen eb safeCount = do
-      payload <- emitBinOp ctx "mul" safeCount (ci64 eb)
-      totBytes <- emitBinOp ctx "add" (ci64 hdrBytes) payload
-      cell <- emitAllocCell ctx totBytes
-      let rc = the Nat (if ak == AllocHeapUncounted || ak == AllocArena then 0 else 1)
-      storeBufferHeader ctx cell rc
-      whenST storesLen $ do
-        storeInv ctx safeCount cell cellHeaderBytes wordBytes
-        unlessST (nd.op == OpArrayBuild) $ do
-          p <- gep8 ctx cell hdrBytes
-          emitMemSetZero ctx p payload wordBytes
-      pure cell
 
 public export
-emitAlloc : EmitCtx s -> UOpNode -> AllocKind -> LlvmVal ->
+emitAlloc : EmitCtx s -> UOpNode -> LlvmVal ->
             (LlvmVal -> ST s ()) -> ST s LlvmVal
-emitAlloc ctx nd ak input require =
+emitAlloc ctx nd input require =
   let lays = ctx.mod.layouts
-      sequenceOf = \slot => emitSequence ctx nd ak slot input require
+      sequenceOf = \slot => emitSequence ctx nd slot input require
   in case nd.ty of
     TIORef el => do
       let slot = slotLayout lays el
       cell <- emitAllocCell ctx (ci64 (refBytes slot))
-      storeBufferHeader ctx cell 1
+      storeBufferHeader ctx cell
       emitDup ctx input el
       storeAt ctx input cell cellHeaderBytes (slotAlign slot)
       pure cell

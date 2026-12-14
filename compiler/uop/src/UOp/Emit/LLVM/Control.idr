@@ -469,8 +469,8 @@ mutual
           _ => emitLine ctx "fence seq_cst"
         bindVal fc uid unitVal
       InstAlloc AllocBuilder => bindVal fc uid (mkConst lBuilderTy "zeroinitializer")
-      InstAlloc kind => case srcs of
-        [input] => emitAlloc ctx nd kind input (checkArray fc) >>= bindVal fc uid
+      InstAlloc _ => case srcs of
+        [input] => emitAlloc ctx nd input (checkArray fc) >>= bindVal fc uid
         _ => recordError ctx.mod "invalid allocation operands"
       InstLoad => emitBufferAccess fc nd srcs >>= bindVal fc uid
       InstStore => emitBufferAccess fc nd srcs >>= bindVal fc uid

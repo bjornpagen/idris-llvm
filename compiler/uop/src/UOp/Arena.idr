@@ -302,7 +302,7 @@ exchangeTransfer _ = Nothing
 export
 viewBufferAccess : Instruction -> Ty -> List (Ty, a) -> Maybe (BufferAccess a)
 viewBufferAccess ins result args = case args of
-  (TIORef t, ref) :: rest => guard (refElementOk t) *> typed (RefCell ref) t rest
+  (TIORef t, ref) :: rest => typed (RefCell ref) t rest
   (TLArray 1 t, buf) :: (TInt W64 Signed, i) :: rest => typed (LinearSlot buf i) t rest
   (TIOArray t, buf) :: (TInt W64 Signed, i) :: rest => typed (IOSlot buf i) t rest
   [(t, buf)] => guard (hasStoredExtent t && ins == InstLoad && result == TInt W64 Signed) $>
@@ -315,9 +315,9 @@ viewBufferAccess ins result args = case args of
   where
     typed : BufferAddress a -> Ty -> List (Ty, a) -> Maybe (BufferAccess a)
     typed loc t rest = case (ins, rest) of
-      (InstLoad, []) => guard (result == t) $> Access loc t ReadCell
-      (InstStore, [(u, v)]) => guard (result == TUnit && u == t) $> Access loc t (WriteCell v)
-      (InstExchange sc ch, [(u, v)]) => guard (result == t && u == t) $> Access loc t (ExchangeCell sc ch v)
+      (InstLoad, []) => guard (result == t && slotElementOk RetainSlot t) $> Access loc t ReadCell
+      (InstStore, [(u, v)]) => guard (result == TUnit && u == t && slotElementOk RetainSlot t) $> Access loc t (WriteCell v)
+      (InstExchange sc ch, [(u, v)]) => guard (result == t && u == t && slotElementOk MoveSlot t) $> Access loc t (ExchangeCell sc ch v)
       _ => Nothing
 
 -- These borrows retain a managed copy in a mutable slot. Exchange instead
@@ -2152,20 +2152,20 @@ checkInstruction ph env returns nd tys = do
     InstArrayBuild rk bR => do
       checkChild env nd.home RgnArrayBody bR
       case nd.ty of
-        TArray rk' _ =>
-          if rk == rk' && length tys == rk && all (== TInt W64 Signed) tys then Right ()
-          else Left (ErrTypeMismatch nd.nodeId "array_build rank/extents mismatch")
+        TArray rk' elemT =>
+          if rk == rk' && length tys == rk && all (== TInt W64 Signed) tys && slotElementOk MoveSlot elemT then Right ()
+          else Left (ErrTypeMismatch nd.nodeId "array_build rank/extents or element mismatch")
         _ => Left (ErrTypeMismatch nd.nodeId "array_build must return TArray")
     InstArrayIndex =>
       case tys of
         (TArray rk elemT :: idxs) =>
-          if length idxs == rk && all (== TInt W64 Signed) idxs && nd.ty == elemT then Right ()
+          if length idxs == rk && all (== TInt W64 Signed) idxs && nd.ty == elemT && slotElementOk MoveSlot elemT then Right ()
           else Left (ErrTypeMismatch nd.nodeId "array_index rank/elem mismatch")
         _ => Left (ErrTypeMismatch nd.nodeId "array_index expects TArray")
     InstArrayView outRk =>
       case (tys, nd.ty) of
         (TArray _ elemT :: rest, TArray outRk' elemT') =>
-          if outRk == outRk' && elemT == elemT' && length rest == S (outRk + outRk) && all (== TInt W64 Signed) rest
+          if outRk == outRk' && elemT == elemT' && slotElementOk MoveSlot elemT && length rest == S (outRk + outRk) && all (== TInt W64 Signed) rest
             then Right ()
             else Left (ErrTypeMismatch nd.nodeId "array_view rank/stride mismatch")
         _ => Left (ErrTypeMismatch nd.nodeId "array_view type mismatch")
@@ -2190,7 +2190,7 @@ checkInstruction ph env returns nd tys = do
     InstArrayUpdate uR => do
       checkChild env nd.home RgnUpdateBody uR
       case tys of
-        [TLArray 1 _, TInt W64 Signed] => unless (nd.ty == TUnit) (Left (ErrTypeMismatch nd.nodeId "array update returns unit"))
+        [TLArray 1 t, TInt W64 Signed] => unless (nd.ty == TUnit && slotElementOk MoveSlot t) (Left (ErrTypeMismatch nd.nodeId "invalid array update element or result"))
         _ => Left (ErrTypeMismatch nd.nodeId "array_update expects (larr, i64)")
     InstShuffle _ =>
       case tys of

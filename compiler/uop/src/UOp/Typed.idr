@@ -276,8 +276,10 @@ data Binding : (0 tenv : TypeEnv) -> (ctx : List Ty) -> (0 gctx : GuardCtx) -> (
                 Var ctx (TSum sid) -> Binding tenv ctx gctx fieldTy
   ETag        : Var ctx (TSum sid) -> Binding tenv ctx gctx (TInt W32 Unsigned)
   EArrayIndex : (elemTy : Ty) -> Var ctx (TArray rank elemTy) ->
+                {auto 0 slot : slotElementOk MoveSlot elemTy = True} ->
                 Vect rank (Var ctx (TInt W64 Signed)) -> Binding tenv ctx gctx elemTy
   EArrayView  : (elemTy : Ty) -> Var ctx (TArray inRank elemTy) -> (outRank : Nat) ->
+                {auto 0 slot : slotElementOk MoveSlot elemTy = True} ->
                 Var ctx (TInt W64 Signed) ->
                 Vect outRank (Var ctx (TInt W64 Signed)) ->
                 Vect outRank (Var ctx (TInt W64 Signed)) ->
@@ -394,6 +396,7 @@ data Region : (0 tenv : TypeEnv) ->
 
   -- Pull-arrays & Rangeify kernels
   SArrayBuild : (rank : Nat) -> (elemTy : Ty) ->
+                {auto 0 slot : slotElementOk MoveSlot elemTy = True} ->
                 Vect rank (Var ctx (TInt W64 Signed)) ->
                 Region tenv sigs cenv ph [] [] (repeatTy rank (TInt W64 Signed) ++ ctx) (shiftGuardsBy rank gctx) elemTy ->
                 Region tenv sigs cenv ph joins loops (TArray rank elemTy :: ctx) (shiftGuards gctx) retT ->
@@ -415,7 +418,7 @@ data Region : (0 tenv : TypeEnv) ->
 
   -- Linear & mutable memory
   SAlloc : {0 operands : List Ty} -> (kind : AllocKind) -> AllVars ctx operands -> (resTy : Ty) ->
-           {auto 0 valid : allocTypesOk kind operands resTy = True} ->
+           {auto 0 valid : allocationInputs kind resTy = Just operands} ->
            Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
 
@@ -424,18 +427,22 @@ data Region : (0 tenv : TypeEnv) ->
             Region tenv sigs cenv ph joins loops ctx gctx retT
 
   SLoad : (elemTy : Ty) -> BufTarget ctx elemTy ->
+          {auto 0 slot : slotElementOk RetainSlot elemTy = True} ->
           Region tenv sigs cenv ph joins loops (elemTy :: ctx) (shiftGuards gctx) retT ->
           Region tenv sigs cenv ph joins loops ctx gctx retT
 
   SStore : BufTarget ctx valTy -> Var ctx valTy ->
+           {auto 0 slot : slotElementOk RetainSlot valTy = True} ->
            Region tenv sigs cenv ph joins loops ctx gctx retT ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
 
   SExchange : MemScope -> CacheHint -> (elemTy : Ty) -> Var ctx (TLArray 1 elemTy) -> Var ctx (TInt W64 Signed) -> Var ctx elemTy ->
+              {auto 0 slot : slotElementOk MoveSlot elemTy = True} ->
               Region tenv sigs cenv ph joins loops (elemTy :: ctx) (shiftGuards gctx) retT ->
               Region tenv sigs cenv ph joins loops ctx gctx retT
 
   SArrayUpdate : (elemTy : Ty) -> Var ctx (TLArray 1 elemTy) -> Var ctx (TInt W64 Signed) ->
+                 {auto 0 slot : slotElementOk MoveSlot elemTy = True} ->
                  (upd : Region tenv sigs cenv ph [] [] [elemTy] [] elemTy) ->
                  Region tenv sigs cenv ph joins loops ctx gctx retT ->
                  Region tenv sigs cenv ph joins loops ctx gctx retT
