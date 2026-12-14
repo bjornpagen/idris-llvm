@@ -15,6 +15,7 @@ import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
 import UOp.Props
+import UOp.Pass.InlineUtil
 import UOp.Pass.RewritePure
 import UOp.Pass.STTables
 import UOp.Types
@@ -121,16 +122,6 @@ export
 reserveWorker : String -> CallPermissions -> CallPermissions
 reserveWorker name (Snapshot table) = Snapshot (insert name False table)
 
-mapReverseST : (a -> ST s b) -> List a -> ST s (List b)
-mapReverseST _ [] = pure []
-mapReverseST f xs = do
-  acc <- newSTRef (the (List b) [])
-  forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
-  readSTRef acc
-
-mapListDceST : (a -> ST s b) -> List a -> ST s (List b)
-mapListDceST f xs = map reverse (mapReverseST f xs)
-
 pushIfInTbl : STNatMap s a -> STWorklist s VisitOnce -> Nat -> ST s ()
 pushIfInTbl tbl wl k = do ok <- containsNatMap tbl k; whenST ok (do _ <- pushWorklist wl k; pure ())
 
@@ -178,20 +169,20 @@ dceAndCompactFn permit fg =
        regions <- rankLive (.rgnId) fg.regions regionIds liveR
        let node = relocate nodes.ranks
            region = relocate regions.ranks
-       newNodes <- foldlM (\acc, d => do
+       newNodes <- foldListST (\acc, d => do
          Result nd <- pure d | Argument _ _ => pure acc
          nid <- node nd.nodeId; hm <- region nd.home
-         ss <- mapListDceST node nd.src
+         ss <- mapListST node nd.src
          instr <- traverseInstrRegions region nd.instr
          pure (MkUOpNode nid nd.flags nd.ty hm ss instr :: acc)) [] nodes.newest
        newRgns <- mapReverseST (\rn => do
          rid <- region rn.rgnId
          par <- case rn.parent of Nothing => pure Nothing; Just p => map Just (region p)
-         ps <- mapListDceST (traverseBlockArg node) rn.args
+         ps <- mapListST (traverseBlockArg node) rn.args
          kept <- expandStmtsST (\u => do
            live <- testBitST liveN u
            ifST live (map singleton (node u)) (pure [])) rn
-         ds <- foldlM (\acc, (at, r) => do
+         ds <- foldListST (\acc, (at, r) => do
            live <- testBitST liveR r
            ifST live (do r' <- region r; pure ((at, r') :: acc)) (pure acc)) [] kept.decls
          tm <- node rn.term

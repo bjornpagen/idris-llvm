@@ -17,6 +17,19 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
+-- A left fold over actions builds a growing closure around the entire
+-- prefix. Run each step before recursing, carrying only the actual value.
+export
+foldListST : (b -> a -> ST s b) -> b -> List a -> ST s b
+foldListST _ z [] = pure z
+foldListST step z (x :: xs) = do
+  next <- step z x
+  foldListST step next xs
+
+export
+mapReverseST : (a -> ST s b) -> List a -> ST s (List b)
+mapReverseST f = foldListST (\acc, x => do y <- f x; pure (y :: acc)) []
+
 -- 1. STNatMap: growable dense Nat -> a slot map (zero-wrapper alias over STTable)
 
 public export STNatMap : (0 s : Type) -> Type -> Type

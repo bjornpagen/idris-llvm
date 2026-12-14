@@ -14,6 +14,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -96,21 +97,12 @@ freshArgs n ((t, m) :: rest) = MkBlockArg n 0 t m :: freshArgs (S n) rest
 
 public export
 mapListST : (a -> ST s b) -> List a -> ST s (List b)
-mapListST _ [] = pure []
-mapListST f xs = do
-  acc <- newSTRef (the (List b) [])
-  forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
-  rev <- readSTRef acc
-  pure (reverse rev)
+mapListST f xs = map reverse (mapReverseST f xs)
 
 public export
 filterListST : (a -> ST s Bool) -> List a -> ST s (List a)
-filterListST _ [] = pure []
-filterListST p xs = do
-  acc <- newSTRef (the (List a) [])
-  forEachST xs (\x => do keep <- p x; whenST keep (modifySTRef acc (x ::)))
-  rev <- readSTRef acc
-  pure (reverse rev)
+filterListST p xs = map reverse $ foldListST
+  (\acc, x => do keep <- p x; pure (if keep then x :: acc else acc)) [] xs
 
 public export
 findStmtIdx : UOpId -> List UOpId -> Maybe Nat
