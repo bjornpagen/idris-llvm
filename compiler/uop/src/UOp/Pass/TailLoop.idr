@@ -26,27 +26,9 @@ import UOp.Pass.STTables
 %hide Prelude.(>>)
 %default total
 
--- Canonical UOpNode bit flags
-
-public export
-nfMustTail : Bits16
-nfMustTail = 2
-
 public export
 hasFlag : Bits16 -> Bits16 -> Bool
 hasFlag fl bit = (fl .&. bit) /= 0
-
-public export
-insertAfterIdx : Nat -> a -> List a -> List a
-insertAfterIdx _ v [] = [v]
-insertAfterIdx Z v (x :: xs) = x :: v :: xs
-insertAfterIdx (S k) v (x :: xs) = x :: insertAfterIdx k v xs
-
-public export
-dropPrefixN : Nat -> List a -> List a
-dropPrefixN Z xs = xs
-dropPrefixN _ [] = []
-dropPrefixN (S k) (_ :: xs) = dropPrefixN k xs
 
 -- Mutable O(1) FnGraph editor (`STFnArena`)
 
@@ -124,7 +106,7 @@ public export
 freshArgST : STFnArena s -> Ty -> OwnershipMode -> ST s BlockArg
 freshArgST arena ty mode = do
   u <- allocFreshNodeIdST arena
-  pure (MkBlockArg u 0 ty mode)
+  pure (MkBlockArg u ty mode)
 
 public export
 appendFreshPureST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
@@ -329,17 +311,6 @@ countNodeUsesTableST nCap nodes = do
   tbl <- newSTIdTable (max 1 nCap) (the Nat 0)
   forEachST nodes (\nd => forEachST nd.src (\u => modifyIdTable tbl u S))
   pure tbl
-
--- The caller accounts for the exact constructors or accumulator update
--- it replaces. Any other scheduled read, release or mutation must keep
--- its position after the recursive call, so it prevents this rewrite.
-export
-hasCleanTrailingGapST : STNatMap s UOpNode -> RegionNode -> Nat ->
-                        (UOpId -> Bool) -> ST s Bool
-hasCleanTrailingGapST nodeMap rn callStmtIdx replaced =
-  allListST (\u => if replaced u then pure True
-                     else map (maybe False floatingRecipe) (lookupNatMap nodeMap u))
-            (dropPrefixN (S callStmtIdx) rn.stmts)
 
 public export
 hasLoopBlockingOps : FnGraph -> Bool

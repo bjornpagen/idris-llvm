@@ -273,7 +273,7 @@ tryLowerSelfRec usedNames swIdx fg0 = do
             nCap <- readSTRef g.nextId; uses <- newSTIdTable nCap (the Nat 0); allN <- valuesNatMap g.nodes
             forEachST allN (\nd => forEachST nd.src (\u => modifyIdTable uses u S))
             bParam <- allocSwIdST g
-            insertNatMap g.rgns fg0.root ({ args $= (MkBlockArg bParam 0 TBuilder Owned ::) } rootR)
+            insertNatMap g.rgns fg0.root ({ args $= (MkBlockArg bParam TBuilder Owned ::) } rootR)
             allRgns <- valuesNatMap g.rgns; anyRecRef <- newSTRef False
             ok <- transformAll origName arity swName bParam uses anyRecRef g allRgns
             anyRec <- readSTRef anyRecRef

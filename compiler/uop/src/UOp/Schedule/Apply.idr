@@ -216,7 +216,7 @@ emitNode fl ty r src ins = fresh $ \u => MkUOpNode u fl ty r src ins
 export
 blockParam : Ty -> OwnershipMode -> BuildM BlockArg
 blockParam ty mode = MkBuildM $ \st =>
-  (MkBlockArg st.nextId 0 ty mode, { nextId $= S } st)
+  (MkBlockArg st.nextId ty mode, { nextId $= S } st)
 
 export
 emitI64 : Integer -> RegionId -> BuildM UOpId
@@ -289,8 +289,8 @@ emitStore : RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
 emitStore r buf ix val = emitNode 0 TUnit r [buf, ix, val] (InstStore StoreRaw)
 
 export
-emitRange : Bits16 -> AxisKind -> RegionId -> UOpId -> RegionId -> BuildM UOpId
-emitRange fl ax r ext bodyR = emitNode fl TUnit r [ext] (InstRange ax bodyR)
+emitRange : AxisKind -> RegionId -> UOpId -> RegionId -> BuildM UOpId
+emitRange ax r ext bodyR = emitNode 0 TUnit r [ext] (InstRange ax bodyR)
 
 emitReturn : RegionId -> UOpId -> BuildM UOpId
 emitReturn r val = emitNode 0 TUnit r [val] InstReturn
@@ -352,9 +352,9 @@ gemmLoop t a b c rows cols inner = do
   ci <- emitAlu AluAdd i64Ty 2 [iN, j.argId]
   store <- emitStore 2 c ci dot.ref
   endJ <- emitUnitRet 2
-  js <- emitRange 0 AxisLoop 1 cols 2
+  js <- emitRange AxisLoop 1 cols 2
   endI <- emitUnitRet 1
-  is <- emitRange 0 AxisLoop 0 rows 1
+  is <- emitRange AxisLoop 0 rows 1
   pure (is, [ MkRegionNode 1 (Just 0) RgnRangeBody [i] [] [js] endI
             , MkRegionNode 2 (Just 1) RgnRangeBody [j] [] [dot.ref, store] endJ
             , body ])
@@ -402,9 +402,9 @@ mkGemmBiasReluGraph nm t m n k =
        relu <- emitAlu AluMax t 5 [sum, z.ref]
        store <- emitStore 5 c.argId ci relu
        endJ <- emitUnitRet 5
-       js <- emitRange 0 AxisLoop 4 cols 5
+       js <- emitRange AxisLoop 4 cols 5
        endI <- emitUnitRet 4
-       is <- emitRange 0 AxisLoop 0 rows 4
+       is <- emitRange AxisLoop 0 rows 4
        done <- emitUnitRet 0
        pure (MkRegionNode 0 Nothing RgnFnBody [a,b,c,bias] [] [outer,is] done :: nest ++
              [ MkRegionNode 4 (Just 0) RgnRangeBody [i] [] [js] endI
@@ -439,7 +439,7 @@ mkTwoPassReduceGraph nm t rows cols =
        (totalSum, second) <- emitReduce 0 AcAdd 1 n z 3 k [w] term
        store <- emitStore 1 dst.argId i.argId totalSum.ref
        endI <- emitUnitRet 1
-       outer <- emitRange 0 AxisLoop 0 m 1
+       outer <- emitRange AxisLoop 0 m 1
        done <- emitUnitRet 0
        pure [ MkRegionNode 0 Nothing RgnFnBody [x,dst] [] [outer] done
             , MkRegionNode 1 (Just 0) RgnRangeBody [i] [] [largest.ref,totalSum.ref,store] endI

@@ -58,7 +58,7 @@ declareM r indent st = do
   pure (if r.kind == RgnJoin then emitLine indent "{" ({pendingJoins := (r.rgnId,s.emitted) :: s.pendingJoins} s) else s)
   where
     alloc : MetalState -> BlockArg -> Either String MetalState
-    alloc s (MkBlockArg u _ TUnit _) = Right (bindVar u "0u" s)
+    alloc s (MkBlockArg u TUnit _) = Right (bindVar u "0u" s)
     alloc s a = do
       -- A scalar local cannot carry a buffer's address space or strides.
       when (isArrayTy a.argTy) (Left "Metal cannot transfer buffers through block arguments")
@@ -67,7 +67,7 @@ declareM r indent st = do
 
 copyJumpArgsM : Nat -> List (BlockArg, UOpId) -> MetalState -> Either String MetalState
 copyJumpArgsM _ [] s = Right s
-copyJumpArgsM indent ((MkBlockArg _ _ TUnit _, _) :: rest) s = copyJumpArgsM indent rest s
+copyJumpArgsM indent ((MkBlockArg _ TUnit _, _) :: rest) s = copyJumpArgsM indent rest s
 copyJumpArgsM indent ((a, v) :: rest) s = do
   unless (isEmitted s a.argId && isEmitted s v) (Left "unbound Metal jump operand")
   let tmp = "next_v" ++ show a.argId

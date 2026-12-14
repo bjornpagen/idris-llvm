@@ -443,7 +443,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
                   (do dropDeadKeepMask r owned (Just borAtTail)
                       putResultST env
                         ({ instr := InstCall fn nm, ty := env.retTy,
-                           flags := termCopy.flags .&. complement nfMustTailBit } termCopy)
+                           flags := termCopy.flags .&. complement nfMustTail } termCopy)
                       _ <- pushSTVec outStmts rn.term
                       retId <- appendNodeST env 0 TUnit r [rn.term] InstReturn
                       dropDeadKeepMask r owned Nothing

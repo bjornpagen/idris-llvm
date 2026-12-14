@@ -5,7 +5,6 @@
 ||| Additional live values travel unchanged along its tail edges.
 module UOp.Pass.DirectResult
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
@@ -185,7 +184,7 @@ lower tr = do
       carry = filter (\(u, _) => isNothing (lookupAssoc u stable)) tr.captures
       base = definitionCapacity g
       args = map fst carry
-      params = map (\(i, (_, t)) => MkBlockArg (base + i) 0 t Owned) (zip [0 .. length args] carry)
+      params = map (\(i, (_, t)) => MkBlockArg (base + i) t Owned) (zip [0 .. length args] carry)
       extras = map argId params
       offset = base + length params
       constants = map (\n => { nodeId $= (offset +), home := g.root, src $= map (offset +) } n) tr.literals
@@ -252,7 +251,7 @@ checkDirectReturns (CheckedReturns promised) m =
     edge : String -> SM.SortedMap String () -> UOpNode -> Either String (SM.SortedMap String ())
     edge owner acc n = case n.instr of
       InstCall _ callee => visit callee False
-      InstTailCall _ callee => visit callee ((n.flags .&. nfMustTailBit) /= 0)
+      InstTailCall _ callee => visit callee (hasFlag n.flags nfMustTail)
       _ => Right acc
       where
         visit : String -> Bool -> Either String (SM.SortedMap String ())

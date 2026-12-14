@@ -22,10 +22,6 @@ import UOp.Wire
 %hide Prelude.(>>)
 %default total
 
-public export
-nfMustTailBit : Bits16
-nfMustTailBit = 2
-
 -- Pure list & small graph helpers
 
 public export
@@ -93,7 +89,7 @@ spliceRegion i middle r =
 public export
 freshArgs : UOpId -> List (Ty, OwnershipMode) -> List BlockArg
 freshArgs _ [] = []
-freshArgs n ((t, m) :: rest) = MkBlockArg n 0 t m :: freshArgs (S n) rest
+freshArgs n ((t, m) :: rest) = MkBlockArg n t m :: freshArgs (S n) rest
 
 public export
 filterListST : (a -> ST s Bool) -> List a -> ST s (List a)
@@ -307,7 +303,7 @@ demoteTailCall : UOpNode -> RegionId -> FnGraph -> FnGraph
 demoteTailCall tn home fg =
   case tn.instr of
     InstTailCall idx nm =>
-      let cFlags = tn.flags .&. complement nfMustTailBit
+      let cFlags = tn.flags .&. complement nfMustTail
           (cid, fg1) = addDenseStmtNode cFlags fg.retTy home tn.src (InstCall idx nm) fg
           tn' = (mkTermNode tn.nodeId 0 TUnit home [cid] InstReturn).node
           rgs' = case lookupRegion home fg1.regions of

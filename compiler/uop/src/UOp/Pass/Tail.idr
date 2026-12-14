@@ -89,7 +89,7 @@ returnsValueST arena seen (_ :: rs) (InstJump j) = do
   Nothing <- lookupNatMap seen j | Just result => pure result
   insertNatMap seen j False
   Just join <- lookupRegionST arena j | Nothing => pure False
-  let (RgnJoin, [MkBlockArg p _ _ Owned], [], []) =
+  let (RgnJoin, [MkBlockArg p _ Owned], [], []) =
         (join.kind, join.args, join.decls, join.stmts) | _ => pure False
   Just exit <- lookupNodeST arena join.term | Nothing => pure False
   let True = exit.src == [p] | False => pure False

@@ -37,7 +37,7 @@ seed m source result f = do
   let [root] = f.regions | _ => Nothing
   let [_, x] = root.params | _ => Nothing
   let [xs] = root.stmts | _ => Nothing
-  _ <- guard (s == source && null root.decls && all (\a => a.argFlags == 0) root.args)
+  _ <- guard (s == source && null root.decls)
   Just [_] <- pure (lookup s m.sums) | _ => Nothing
   Just [fields@(_ :: _)] <- pure (lookup result m.sums) | _ => Nothing
   _ <- guard (all (== TBig) fields)
@@ -230,9 +230,8 @@ ordered s v c r =
   where
     valid : RegionId -> RegionId -> RegionNode -> Bool
     valid entry head r =
-      (r.rgnId == entry || null r.decls) &&
-      (if r.rgnId == entry || r.rgnId == head then all (\a => a.argFlags == 0) r.args
-       else r.kind == RgnSwitchArm && null r.args)
+      r.rgnId == entry || (null r.decls &&
+        (r.rgnId == head || (r.kind == RgnSwitchArm && null r.args)))
 
     inspect : (s : Seed) -> (v : View) -> (c : Cursor) -> (r : RegionNode) ->
               Admission (Progress s v c r)

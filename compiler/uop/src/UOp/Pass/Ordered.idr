@@ -122,12 +122,9 @@ record Shape (0 f : FnGraph) where
 
 -- A closed equation covers all definitions and executable regions. An
 -- unused extra computation is still work under eager evaluation.
-plainBlock : RegionNode -> Bool
-plainBlock r = null r.decls && all (\a => a.argFlags == 0) r.args
-
 closedBody : FnGraph -> List RegionId -> List UOpId -> Bool
 closedBody f blocks code =
-  all (\r => elem r.rgnId blocks && plainBlock r) f.regions &&
+  all (\r => elem r.rgnId blocks && null r.decls) f.regions &&
   all (\n => n.flags == 0 && elem n.nodeId code) f.nodes
 
 -- Linked verification supplies unique identities, operand types,
@@ -391,7 +388,7 @@ leaf _ _ = Decline
 
 registers : Nat -> (g : FnGraph) -> Admission (All (\n => LocalStep n.instr) g.nodes)
 registers env g =
-  if all (\r => plainBlock r && (r.rgnId == g.root || null r.args)) g.regions
+  if all (\r => null r.decls && (r.rgnId == g.root || null r.args)) g.regions
      then each (leaf env) g.nodes
      else Decline
 

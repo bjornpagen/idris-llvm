@@ -12,6 +12,7 @@ import Data.DPair
 import Data.List
 import Data.Nat
 import Data.String
+import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
 import UOp.Effects
@@ -26,7 +27,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 3
+wireVersion = 4
 
 public export
 uirMagic : List Bits8
@@ -601,14 +602,32 @@ decodeFields t op rest = case op of
       Right (InstExchange sc ch, r2)
     OpShuffle => bindE (decodeTag "shuffle" shuffleModeFromCode rest) $ \(sm, r1) => Right (InstShuffle sm, r1)
 
--- UOpNode, RegionNode, FnGraph
+-- Ordinary instructions are a single tag. Only the annotated form pays
+-- for a permission word. The escape cannot stand in for a retired opcode.
+public export
+encodeHead : Op -> Bits16 -> List Bits8
+encodeHead op fl = case decEq fl 0 of
+  Yes _ => [opCode op]
+  No _ => 255 :: opCode op :: encodeBits16LE fl
+
+public export
+decodeHead : List Bits8 -> Either String (Op, Bits16, List Bits8)
+decodeHead [] = Left "missing instruction"
+decodeHead (tag :: rest) = case opFromCode tag of
+  Just op => Right (op, 0, rest)
+  Nothing => if tag /= 255 then Left ("invalid op code " ++ show tag) else
+    bindE (decodeTag "op" opFromCode rest) $ \(op, fields) =>
+    bindE (decodeBits16LE fields) $ \(fl, more) =>
+    case decEq fl 0 of
+      Yes _ => Left "redundant instruction flag prefix"
+      No _ => Right (op, fl, more)
+
 
 public export
 encodeNode : UOpNode -> List Bits8
 encodeNode nd =
      encodeNat nd.nodeId
-  ++ [opCode nd.op]
-  ++ encodeBits16LE nd.flags
+  ++ encodeHead nd.op nd.flags
   ++ encodeTy nd.ty
   ++ encodeNat nd.home
   ++ encodeList encodeNat nd.src
@@ -618,8 +637,7 @@ public export
 decodeNode : List Bits8 -> Either String (UOpNode, List Bits8)
 decodeNode bs =
   bindE (decodeNat bs) $ \(nid, r1) =>
-  bindE (decodeTag "op" opFromCode r1) $ \(op, r2) =>
-  bindE (decodeBits16LE r2) $ \(fl, r3) =>
+  bindE (decodeHead r1) $ \(op, fl, r3) =>
   bindE (decodeTy r3) $ \(t, r4) =>
   bindE (decodeNat r4) $ \(hm, r5) =>
   bindE (decodeList decodeNat r5) $ \(srcs, r6) =>
@@ -630,17 +648,16 @@ decodeNode bs =
 ||| The root's arguments are also the entire parameter signature.
 public export
 encodeBlockArg : BlockArg -> List Bits8
-encodeBlockArg (MkBlockArg arg fl ty mode) =
-  encodeNat arg ++ encodeBits16LE fl ++ encodeTy ty ++ [ownershipCode mode]
+encodeBlockArg (MkBlockArg arg ty mode) =
+  encodeNat arg ++ encodeTy ty ++ [ownershipCode mode]
 
 public export
 decodeBlockArg : List Bits8 -> Either String (BlockArg, List Bits8)
 decodeBlockArg bs =
   bindE (decodeNat bs) $ \(arg, r1) =>
-  bindE (decodeBits16LE r1) $ \(fl, r2) =>
-  bindE (decodeTy r2) $ \(ty, r3) =>
-  bindE (decodeTag "ownership" ownershipFromCode r3) $ \(mode, r4) =>
-  Right (MkBlockArg arg fl ty mode, r4)
+  bindE (decodeTy r1) $ \(ty, r2) =>
+  bindE (decodeTag "ownership" ownershipFromCode r2) $ \(mode, r3) =>
+  Right (MkBlockArg arg ty mode, r3)
 
 public export
 encodeRegion : RegionNode -> List Bits8

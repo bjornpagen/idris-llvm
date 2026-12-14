@@ -260,7 +260,7 @@ openRegion rid result params start outer scopes =
                (List BlockArg, UOpId, IntMap LocalDef)
     bindArgs [] uid env = ([], uid, env)
     bindArgs ((ty, mode) :: rest) uid env =
-      let arg = MkBlockArg uid 0 ty mode
+      let arg = MkBlockArg uid ty mode
           (args, next, env') = bindArgs rest (S uid) (IntMap.insert (cast uid) (Input arg) env)
       in (arg :: args, next, env')
 

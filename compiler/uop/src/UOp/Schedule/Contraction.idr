@@ -85,18 +85,18 @@ public export
 rectangle : AffineBound -> AffineBound -> AffineBound -> StorageDomain
 rectangle rows cols pitch = Pitched rows cols pitch 1 (BoundNat 0) (BoundNat 0)
 
-||| Each recognized array has one affine source and one output shape,
-||| shared by both stores when the same fold returns two results.
+||| Both stores of a paired fold share the same output shape. A segment
+||| additionally needs the actual offset and sample-index backings.
 export
 data ArrayFootprint = Access Nat Ty StorageDomain StorageDomain
+                    | Segments AffineBound Nat Nat Nat Nat
 
 footprint : AffineBound -> ArrayAction -> ArrayFootprint
 footprint rows action = case action of
   ScaleMap v _ _ => read v v.cols
   SumRows (ReadRows v) _ _ _ => read v (BoundNat 1)
-  -- The binding still owns all data-dependent entry and sample bounds.
-  SumRows (SegmentedRows offsets _ _ _) _ _ _ =>
-    Access offsets i64 (rectangle rows (BoundNat 2) (BoundNat 1)) (write (BoundNat 1))
+  SumRows (SegmentedRows offsets indices weights samples) _ _ _ =>
+    Segments rows offsets indices weights samples
   where
     write : AffineBound -> StorageDomain
     write width = rectangle rows width width
@@ -143,10 +143,11 @@ record DomainEnv where
   constructor Domains
   scalar : Nat -> Either String (Maybe Integer)
   requireBytes : StoragePort -> Nat -> Either String ()
+  indexBounds : Nat -> Either String (Maybe (Nat, Bool))
 
 export
 planning : DomainEnv
-planning = Domains (const (Right Nothing)) (\_, _ => Right ())
+planning = Domains (const (Right Nothing)) (\_, _ => Right ()) (const (Right Nothing))
 
 -- Metal's three-lane vector occupies four scalar slots. PTX accepts
 -- scalar buffer elements only. Both layouts agree on scalar pitches.
@@ -156,13 +157,16 @@ deviceStride (TVec n el) = (if n == 3 then 4 else n) * deviceStride el
 deviceStride t = tyElemBytes t
 
 export
-checkDomain : DomainEnv -> StoragePort -> String -> Ty -> StorageDomain -> Either String ()
-checkDomain env port name ty domain = do
-  count <- elements domain
+checkSpan : DomainEnv -> StoragePort -> String -> Ty -> Nat -> Either String ()
+checkSpan env port name ty count = do
   let bytes = count * deviceStride ty
   if bytes <= 0x7FFFFFFFFFFFFFFF
     then env.requireBytes port bytes
     else Left (name ++ " byte span exceeds signed i64 addressing")
+
+export
+checkDomain : DomainEnv -> StoragePort -> String -> Ty -> StorageDomain -> Either String ()
+checkDomain env port name ty domain = elements domain >>= checkSpan env port name ty
   where
     elements : StorageDomain -> Either String Nat
     elements (Pitched rows cols pitch step dr dc) = do
@@ -188,6 +192,17 @@ checkStorage : DomainEnv -> ArrayFootprint -> Either String ()
 checkStorage env (Access slot ty src dst) = do
   checkDomain env (AtSlot slot) ("input at parameter slot " ++ show slot) ty src
   checkDomain env ResultBuffers "output" TF32 dst
+checkStorage env (Segments rows offsets indices weights samples) = do
+  S m <- boundExtent env.scalar "rows" rows | Z => Right ()
+  checkSpan env ResultBuffers "output" TF32 (S m)
+  checkSpan env (AtSlot offsets) "offsets" i64 (S (S m))
+  Just (entries, ordered) <- env.indexBounds offsets | Nothing => Right ()
+  unless ordered (Left "segment offsets must be nondecreasing")
+  when (entries > 0) $ do
+    checkSpan env (AtSlot indices) "indices" i64 entries
+    checkSpan env (AtSlot weights) "weights" TF32 entries
+    Just (last, _) <- env.indexBounds indices | Nothing => Right ()
+    checkSpan env (AtSlot samples) "samples" TF32 (S last)
 
 node : FnGraph -> UOpId -> Either ContractionReject UOpNode
 node fg u = maybe (Left (RejectMissingOperand ("v" ++ show u))) Right (lookupNode u fg.nodes)
@@ -282,7 +297,7 @@ counted fg parent n = do
       Right (red.extent, red.bodyId, AddAxis bits red.permission)
   let kind = case iteration of FreeAxis => RgnRangeBody; AddAxis _ _ => RgnReduceBody
   body <- region fg bodyId
-  let [MkBlockArg iv _ (TInt W64 Signed) Borrow] = body.args | _ => Left RejectNoContractionNest
+  let [MkBlockArg iv (TInt W64 Signed) Borrow] = body.args | _ => Left RejectNoContractionNest
   if n.home == parent.rgnId && body.parent == Just parent.rgnId && body.kind == kind
      && null body.decls
     then Right (MkCounted iteration ext iv body)

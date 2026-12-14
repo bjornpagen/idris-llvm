@@ -204,7 +204,7 @@ spliceSubgraphCheckedST caller callee curR entryR args fieldSubst isCall stmtPos
                       let mNd : Maybe UOpNode
                           mNd = case (site, cn.nodeId == entryTermId, inst) of
                                   (SpliceCall _ callTy, True, InstTailCall idx nm) =>
-                                    Just (mkStmtNode nid (cn.flags .&. complement nfMustTailBit) callTy newHome cn.src (InstCall idx nm)).node
+                                    Just (mkStmtNode nid (cn.flags .&. complement nfMustTail) callTy newHome cn.src (InstCall idx nm)).node
                                   _ => rebuildNodeChecked nid cn.flags cn.ty newHome cn.src inst
                       in case mNd of
                            Just nd => do insertST nMap cn.nodeId nid; _ <- pushSTVec addedRawVec nd; pure ()
@@ -298,7 +298,7 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
               jParam = definitionCapacity caller
               -- Return value forwarded into the continuation join is always Owned
               -- (matches OpCall return ownership; never fabricates Unique, never borrows).
-              jInit  = MkRegionNode joinR (Just curR) RgnJoin [MkBlockArg jParam 0 callTy Owned]
+              jInit  = MkRegionNode joinR (Just curR) RgnJoin [MkBlockArg jParam callTy Owned]
                                     after.decls after.stmts callerR.term
               nds4   = map (\nd =>
                          if nd.nodeId == callId then mkUnitTombstoneNode callId curR
@@ -349,7 +349,7 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
                   writeSTRef chRef True)
                 InstTailCall idx nm => do
                   nid <- readSTRef nextIdRef; writeSTRef nextIdRef (S nid)
-                  let cFlags = nd.flags .&. complement nfMustTailBit
+                  let cFlags = nd.flags .&. complement nfMustTail
                       callNd = (mkStmtNode nid cFlags callTy nd.home nd.src (InstCall idx nm)).node
                       jmpNd  = (mkTermNode nd.nodeId 0 TUnit nd.home [nid] (InstJump joinR)).node
                   insertST nodeUpds nd.nodeId jmpNd

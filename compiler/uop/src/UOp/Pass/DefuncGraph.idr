@@ -206,7 +206,7 @@ export
 emitArgST : FnBuildST s -> (Ty, OwnershipMode) -> ST s BlockArg
 emitArgST b (t, m) = do
   nid <- allocNodeIdST b
-  pure (MkBlockArg nid 0 t m)
+  pure (MkBlockArg nid t m)
 
 export
 emitFieldST : FnBuildST s -> RegionId -> Nat -> Nat -> Nat -> Ty -> UOpId -> ST s UOpId

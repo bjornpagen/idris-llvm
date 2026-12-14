@@ -139,7 +139,7 @@ rootSlot r u = map fst (parameterAt r u)
 export
 singleInduction : RegionNode -> Maybe UOpId
 singleInduction rn = case rn.args of
-  [MkBlockArg iv _ (TInt W64 Signed) _] => Just iv
+  [MkBlockArg iv (TInt W64 Signed) _] => Just iv
   _ => Nothing
 
 -- One visit per root, then one visit per edge and one completion per

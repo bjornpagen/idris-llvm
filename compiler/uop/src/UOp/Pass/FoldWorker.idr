@@ -184,7 +184,7 @@ summarizeProducer g spec index name = do
   TInt w sign <- pure spec.result | _ => Nothing
   InstAlu op <- pure (accumInstr spec.combine) | _ => Nothing
   root <- fastRootRegion g
-  _ <- guard (g.retTy == TSum spec.sid && all (\a => a.argFlags == 0 && scalar (argSpec a)) root.args &&
+  _ <- guard (g.retTy == TSum spec.sid && all (scalar . argSpec) root.args &&
          all (\r => r.kind == RgnFnBody || (r.kind == RgnSwitchArm && null r.args)) g.regions &&
          all (closed g.fnName) g.nodes)
   let calls = filter (\n => n.op == OpCall) g.nodes

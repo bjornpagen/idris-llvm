@@ -10,6 +10,7 @@ import Data.DPair
 import Data.List
 import Data.List.Quantifiers
 import Data.Nat
+import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -408,15 +409,20 @@ instructionRoundtrip _ (InstExchange sc ch) _ =
   rewrite wireMemScopeRoundtrip sc in rewrite wireCacheHintRoundtrip ch in Refl
 instructionRoundtrip _ (InstShuffle sm) _ = rewrite wireShuffleRoundtrip sm in Refl
 
+0 wireHead : (laws : WirePrimLaws) -> (op : Op) -> (fl : Bits16) -> (rest : List Bits8) ->
+             decodeHead (encodeHead op fl ++ rest) = Right (op, fl, rest)
+wireHead laws op fl rest with (decEq fl 0) proof flag
+  _ | Yes eq = rewrite opCodeRoundtrip op in cong (\w => Right (op, w, rest)) (sym eq)
+  _ | No _ = rewrite opCodeRoundtrip op in rewrite laws.b16Law fl rest in rewrite flag in Refl
+
 public export
 0 wireNodeRoundtrip : (laws : WirePrimLaws) -> (nd : UOpNode) -> (0 valid : WireNode nd) -> (rest : List Bits8) ->
                     decodeNode (encodeNode nd ++ rest) = Right (nd, rest)
 wireNodeRoundtrip laws (MkUOpNode nid fl t hm srcs ins) valid rest =
-  rewrite sym (appendAssociative (encodeNat nid) ([opCode (instructionOp ins)] ++ encodeBits16LE fl ++ encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) rest) in
-  rewrite laws.natLaw nid (([opCode (instructionOp ins)] ++ encodeBits16LE fl ++ encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) ++ rest) in
-  rewrite opCodeRoundtrip (instructionOp ins) in
-  rewrite sym (appendAssociative (encodeBits16LE fl) (encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) rest) in
-  rewrite laws.b16Law fl ((encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) ++ rest) in
+  rewrite sym (appendAssociative (encodeNat nid) (encodeHead (instructionOp ins) fl ++ encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) rest) in
+  rewrite laws.natLaw nid ((encodeHead (instructionOp ins) fl ++ encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) ++ rest) in
+  rewrite sym (appendAssociative (encodeHead (instructionOp ins) fl) (encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) rest) in
+  rewrite wireHead laws (instructionOp ins) fl ((encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) ++ rest) in
   rewrite sym (appendAssociative (encodeTy t) (encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) rest) in
   rewrite wireTyRoundtrip laws t ((encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) ++ rest) in
   rewrite sym (appendAssociative (encodeNat hm) (encodeList encodeNat srcs ++ encodeFields ins) rest) in
@@ -439,11 +445,9 @@ wireReductionRoundtrip laws step u flags home extent seed body rest = wireNodeRo
 public export
 wireBlockArgRoundtrip : (laws : WirePrimLaws) -> (arg : BlockArg) -> (rest : List Bits8) ->
                         decodeBlockArg (encodeBlockArg arg ++ rest) = Right (arg, rest)
-wireBlockArgRoundtrip laws (MkBlockArg i fl ty m) rest =
-  rewrite sym (appendAssociative (encodeNat i) (encodeBits16LE fl ++ encodeTy ty ++ [ownershipCode m]) rest) in
-  rewrite laws.natLaw i ((encodeBits16LE fl ++ encodeTy ty ++ [ownershipCode m]) ++ rest) in
-  rewrite sym (appendAssociative (encodeBits16LE fl) (encodeTy ty ++ [ownershipCode m]) rest) in
-  rewrite laws.b16Law fl ((encodeTy ty ++ [ownershipCode m]) ++ rest) in
+wireBlockArgRoundtrip laws (MkBlockArg i ty m) rest =
+  rewrite sym (appendAssociative (encodeNat i) (encodeTy ty ++ [ownershipCode m]) rest) in
+  rewrite laws.natLaw i ((encodeTy ty ++ [ownershipCode m]) ++ rest) in
   rewrite sym (appendAssociative (encodeTy ty) [ownershipCode m] rest) in
   rewrite wireTyRoundtrip laws ty (ownershipCode m :: rest) in
   rewrite wireOwnershipRoundtrip m in Refl

@@ -215,9 +215,9 @@ denseGraph nm rows cols inner prec layout redFl seed =
        cIx  <- emitAlu AluAdd i64T 2 [iN, pJ.argId]
        stC  <- emitStore 2 pC cIx outV
        r2t  <- emitUnitRet 2
-       rnN  <- emitRange nfGpuKernelBit AxisGlobal 1 cN 2
+       rnN  <- emitRange AxisGlobal 1 cN 2
        r1t  <- emitUnitRet 1
-       rnM  <- emitRange nfGpuKernelBit AxisGlobal 0 cM 1
+       rnM  <- emitRange AxisGlobal 0 cM 1
        pure (rnM, [ MkRegionNode 1 (Just 0) RgnRangeBody [pI] [] [rnN] r1t
                   , MkRegionNode 2 (Just 1) RgnRangeBody [pJ] [] [red.ref, stC] r2t
                   , dot ])
@@ -279,7 +279,7 @@ rowGraph nm rows x action =
            out <- emitAlu AluAdd i64T 2 [start, j.counter]
            store <- scaleInto 2 dst bits out val.ref
            ret <- emitUnitRet 2
-           loop <- emitRange nfGpuKernelBit AxisGlobal 1 n.ref 2
+           loop <- emitRange AxisGlobal 1 n.ref 2
            pure (the (List UOpId) [loop], MkRegionNode 2 (Just 1) RgnRangeBody [j.indexArg] [] [val.ref, store] ret)
          FoldBody flags bits write => do
            seed <- floatValue TF32 bits 1
@@ -287,7 +287,7 @@ rowGraph nm rows x action =
            stores <- write i red
            pure (red.ref :: stores, fold)
        exit <- emitUnitRet 1
-       outer <- emitRange nfGpuKernelBit AxisGlobal 0 m 1
+       outer <- emitRange AxisGlobal 0 m 1
        pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [idx] [] stmts exit, inner])
 
 ||| Each row owns one result. Equal adjacent offsets return the seed.
@@ -315,6 +315,6 @@ weightedGraph nm rows bits =
          (red, fold) <- emitReduce 0 AcAdd 1 count seed 2 j [idx, w, x] term
          st <- emitStore 1 dst i red.ref
          exit <- emitUnitRet 1
-         outer <- emitRange nfGpuKernelBit AxisGlobal 0 m 1
+         outer <- emitRange AxisGlobal 0 m 1
          pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [rowArg] [] [lo, hi, red.ref, st] exit,
                        fold])

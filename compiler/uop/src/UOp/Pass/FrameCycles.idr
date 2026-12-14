@@ -269,7 +269,7 @@ peelAccumLoopInPlaceST frFg =
             whenST (target == loopR) $ do
               inN <- testBitST inLoopNdBS nd.nodeId
               whenST inN $
-                putNodeST arena (mkTermNode nd.nodeId (nfMustTail .|. nfFrameStack)
+                putNodeST arena (mkTermNode nd.nodeId nfMustTail
                   TUnit nd.home nd.src (InstTailCall 0 frFg.fnName)).node)
           forEachST frFg.regions (\r => do
             inR <- testBitST inLoopRgnBS r.rgnId
@@ -305,7 +305,7 @@ rewriteFrReturnsST sccId selfMem memMap frFg0 = do
               retArg <- case tn.src of
                           (v :: _) => pure v
                           []       => emitConstUnitST arena rid
-              putNodeST arena (mkTermNode rn.term (nfMustTail .|. nfFrameStack) TUnit rid [retArg] (InstTailCall 0 retDisp)).node
+              putNodeST arena (mkTermNode rn.term nfMustTail TUnit rid [retArg] (InstTailCall 0 retDisp)).node
             InstTailCall fid nm =>
               case smLookup nm memMap of
                 Just callee => do
@@ -314,7 +314,7 @@ rewriteFrReturnsST sccId selfMem memMap frFg0 = do
                     Just (iTy, iCv) => do
                       ic <- appendFreshPureST arena 0 iTy rid [] (InstConst iCv)
                       pure (ic :: tn.src)
-                  putNodeST arena (mkTermNode tn.nodeId (tn.flags .|. nfMustTail .|. nfFrameStack)
+                  putNodeST arena (mkTermNode tn.nodeId (tn.flags .|. nfMustTail)
                     TUnit rid newSrc (InstTailCall 0 callee.frName)).node
                 Nothing =>
                   unlessST (nm == selfMem.frName) $ do
@@ -486,7 +486,7 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec removedConts sources evidence =
 -- 6. Top-level frame-cycle planning
 
 ||| Plan and lower every non-tail recursive call cycle onto the contiguous LIFO
-||| frame stack (`OpFrameOp` + `NF_MUST_TAIL` + `NF_FRAME_STACK`).
+||| frame stack with explicit frame operations and mandatory tail transfers.
 public export
 runFrameCyclePlanningWithStats : (source : UIRModule) -> (layouts : LayoutTable) -> Counted source ->
   Either String (m : UIRModule ** (FrameStats, FrameLoans m layouts))

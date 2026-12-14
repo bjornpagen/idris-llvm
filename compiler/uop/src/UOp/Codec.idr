@@ -115,13 +115,12 @@ showFlagBits fl = " flags=0x" ++ pack (hexDigits 4 (cast fl) [])
 
 showBlockArg : BlockArg -> String
 showBlockArg a = "v" ++ show a.argId ++ " : " ++ show a.argMode ++ " " ++ show a.argTy
-              ++ showFlagBits a.argFlags
 
 showInstruction : Instruction -> Bits16 -> String
 showInstruction ins fl =
   let (attr, other) = case ins of
         InstCon _ _ _ => (if isStaticCellFlag fl then " static" else "", fl .&. complement nfStaticCell)
-        InstTailCall _ _ => (if (fl .&. 2) /= 0 then " musttail" else "", fl .&. complement 2)
+        InstTailCall _ _ => (if (fl .&. nfMustTail) /= 0 then " musttail" else "", fl .&. complement nfMustTail)
         _ => ("", fl)
   in opName (instructionOp ins) ++ attr ++ showOperands ins ++ showFlagBits other
 

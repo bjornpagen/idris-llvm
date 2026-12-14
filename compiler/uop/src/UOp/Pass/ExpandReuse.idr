@@ -211,7 +211,7 @@ applySameRegionST layouts rn resetId reuseId xId kt pre midIds tail absGrps absI
   let reuseFl = nfReuseKnownNonNull .|. (if rSid == kt.sumId && rCid == kt.ctorId then nfReuseSameCtor else 0)
   joinR <- freshRgnIdST st; hotR <- freshRgnIdST st; coldR <- freshRgnIdST st
   u <- freshNodeIdST st
-  let resParam = MkBlockArg u 0 (TSum rSid) Owned
+  let resParam = MkBlockArg u (TSum rSid) Owned
   (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps absIds hotR coldR st
   nMapH <- cloneFlatSliceST hotR (midPures ++ midNodes) [(resetId, tokHot)] st; hFields <- remapIdsST nMapH rFields; hMids <- remapIdsST nMapH midIds
   resHot <- freshStmtNodeST st reuseFl (TSum rSid) hotR (tokHot :: hFields) (InstReuse rSid rCid uMask); jmpH <- freshTermNodeST st 0 TUnit hotR [resHot] (InstJump joinR)

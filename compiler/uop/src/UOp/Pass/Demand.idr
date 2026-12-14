@@ -189,7 +189,7 @@ checkWrapperUsesST tbl demands fg = do
   let internal = privateBoundary demands fg.fnName
   checkWrapperTyST tbl internal fg.retTy
   forEachST fg.regions (\r => forEachST r.args (\a =>
-    checkWrapperTyST tbl (internal && r.rgnId == fg.root && a.argMode == Owned && a.argFlags == 0) a.argTy))
+    checkWrapperTyST tbl (internal && r.rgnId == fg.root && a.argMode == Owned) a.argTy))
   defs <- definitionTableST fg
   forEachST fg.nodes (\nd => do
     let (produces, consumes) = case (nd.flags, nd.instr, nd.src) of

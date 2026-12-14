@@ -120,8 +120,8 @@ launchJson (DispatchRun x y z a b c) =
   "\"grid\":" ++ tripleJson (x,y,z) ++ ",\"block\":" ++ tripleJson (a,b,c)
 
 -- Only the selected backend plans the kernel, including its precise target.
-emit : ExecutionPlanDesc -> List Nat -> FnGraph -> Either Refusal Product
-emit p args fg =
+emit : ExecutionPlanDesc -> List Input -> List Nat -> FnGraph -> Either Refusal Product
+emit p sources args fg =
   let gpu : HwTarget -> Either Refusal (GpuKernelSpec, List LaunchArg)
       gpu = \hw => do
         verified <- compiled (verifyKernel hw fg)
@@ -164,11 +164,13 @@ emit p args fg =
           ("\"profile\":\"stablehlo\",\"argumentShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.argBindings)
             ++ ",\"resultShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.outBindings)))
   where
-    bind : Nat -> List TensorBindingDesc -> Either Refusal (List LaunchArg)
-    bind _ [] = Right []
-    bind fresh (b :: bs) = do
+    binding : Nat -> TensorBindingDesc -> Either Refusal LaunchArg
+    binding fresh b = do
+      let False = b.dtype == I64 | True => do
+        let Just (Backing key Index64 xs) = find (\x => identity x == b.backingId) sources
+              | _ => refuse InvalidBounds b.slotName "Bind the checked index vector."
+        Right (bindIndices key xs)
       t <- case b.dtype of
-        I64 => Right (TInt W64 Signed)
         F32 => Right TF32
         F16 => Right TF16
         BF16 => Right TBF16
@@ -176,7 +178,11 @@ emit p args fg =
       let (key, access) = case b.role of
             RoleOutput => (fresh, ParamReadWrite)
             _ => (b.backingId, ParamReadOnly)
-      (BufferArg key access (TLArray 1 t) b.backingBytes ::) <$> bind (S fresh) bs
+      Right (BufferArg key access (TLArray 1 t) b.backingBytes)
+
+    bind : Nat -> List TensorBindingDesc -> Either Refusal (List LaunchArg)
+    bind _ [] = Right []
+    bind fresh (b :: bs) = [| binding fresh b :: bind (S fresh) bs |]
 
 payload : Buffer -> Double -> IO Bits64
 payload scratch value = do
@@ -245,7 +251,7 @@ compileArray dir target mode call = do
     ScaledRows f => ScaledRows <$> payload scratch f
     BothRows f => BothRows <$> payload scratch f
   let Right kernel = lower mode p bits outputs | Left err => pure (Left err)
-  let Right artifact = emit p args kernel | Left err => pure (Left err)
+  let Right artifact = emit p sources args kernel | Left err => pure (Left err)
   let publish = \metadata => writeText (dir ++ "/plan.json")
         ("{\"operation\":" ++ renderPlanJson p ++ ",\"args\":" ++ show args ++ "," ++ metadata ++ "}\n")
   case artifact of

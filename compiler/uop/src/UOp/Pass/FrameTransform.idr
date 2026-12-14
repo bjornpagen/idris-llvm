@@ -27,12 +27,6 @@ import UOp.Pass.TailLoop
 %hide Prelude.(>>)
 %default total
 
--- Canonical frame-stack flags & constants
-
-public export
-nfFrameStack : Bits16
-nfFrameStack = 256
-
 public export
 kWordBytes : Nat
 kWordBytes = 8
@@ -229,7 +223,7 @@ emitConstUnitST arena r =
 
 emitFrameOpST : STFnArena s -> RegionId -> Ty -> FrameKind -> Nat -> List UOpId -> ST s UOpId
 emitFrameOpST arena r ty fk bytesOrOff srcs =
-  appendFreshStmtST arena nfFrameStack ty r srcs (InstFrameOp fk bytesOrOff)
+  appendFreshStmtST arena 0 ty r srcs (InstFrameOp fk bytesOrOff)
 
 setSpineST : STFnArena s -> RegionId -> List UOpId -> ST s ()
 setSpineST arena r ids = do
@@ -244,7 +238,7 @@ emitSubI64ST arena r lhs imm = do
 public export
 emitFrameTailCallST : STFnArena s -> RegionId -> List UOpId -> String -> ST s UOpId
 emitFrameTailCallST arena r args callee =
-  appendFreshTermST arena (nfMustTail .|. nfFrameStack) TUnit r args (InstTailCall 0 callee)
+  appendFreshTermST arena nfMustTail TUnit r args (InstTailCall 0 callee)
 
 -- Cheap pure rematerialization predicate (avoids spilling trivial integer/select ops)
 
@@ -330,7 +324,7 @@ callWorkerST arena m args = do
   base <- emitFrameOpST arena 0 (TInt W64 Signed) FramePush bytes []
   zero <- emitConstI64ST arena 0 0
   mark <- emitFrameOpST arena 0 TUnit FrameFieldStore sent.tagOff [base,zero]
-  call <- appendFreshStmtST arena nfFrameStack TUnit 0 args (InstCall 0 m.frName)
+  call <- appendFreshStmtST arena 0 TUnit 0 args (InstCall 0 m.frName)
   (result, loads) <- case sent.saved of
     [] => do v <- emitEmptyST arena m.result.resultTy; pure (v, [])
     slot :: _ => do

@@ -385,7 +385,6 @@ public export
 record BlockArg where
   constructor MkBlockArg
   argId    : UOpId
-  argFlags : Bits16
   argTy    : Ty
   argMode  : OwnershipMode
 
@@ -395,7 +394,7 @@ argSpec a = (a.argTy, a.argMode)
 
 public export
 Eq BlockArg where
-  a == b = a.argId == b.argId && a.argFlags == b.argFlags && argSpec a == argSpec b
+  a == b = a.argId == b.argId && argSpec a == argSpec b
 
 public export
 record RegionNode where
@@ -534,15 +533,18 @@ namespace FnGraph
   (.params) g = concatMap (\r => if r.rgnId == g.root then map argSpec r.args else []) g.regions
 
 public export
-nfGpuKernelBit : Bits16
-nfGpuKernelBit = 4
+nfMustTail : Bits16
+nfMustTail = 2
 
+||| The global iteration domain makes the function a kernel.
 public export
 isGpuKernelFn : FnGraph -> Bool
-isGpuKernelFn fg = any (\n => marked n.flags) fg.nodes || any (any (marked . argFlags) . args) fg.regions
+isGpuKernelFn fg = any global fg.nodes
   where
-    marked : Bits16 -> Bool
-    marked fl = (fl .&. nfGpuKernelBit) /= 0
+    global : UOpNode -> Bool
+    global n = case n.instr of
+      InstRange AxisGlobal _ => True
+      _ => False
 
 public export
 regionCapacity : FnGraph -> Nat
@@ -848,7 +850,7 @@ allocParamsEnv [] st = ([], ENil, st)
 allocParamsEnv ((t, m) :: rest) st =
   let u = st.nextNode
       (us, envRest, st2) = allocParamsEnv rest ({nextNode := S u} st)
-  in (MkBlockArg u 0 t m :: us, ECons u envRest, st2)
+  in (MkBlockArg u t m :: us, ECons u envRest, st2)
 
 allocUniform : OwnershipMode -> (ts : List Ty) -> BuildState ->
                (List BlockArg, Env ts UOpId, BuildState)
@@ -856,7 +858,7 @@ allocUniform _ [] st = ([], ENil, st)
 allocUniform m (t :: ts) st =
   let u = st.nextNode
       (us, envRest, st2) = allocUniform m ts ({nextNode := S u} st)
-  in (MkBlockArg u 0 t m :: us, ECons u envRest, st2)
+  in (MkBlockArg u t m :: us, ECons u envRest, st2)
 
 public export
 bufTargetSrcs : Env ctx UOpId -> BufTarget ctx a -> List UOpId
@@ -1918,9 +1920,9 @@ checkRecipeGraph nodes slots inventory = do
 
 -- Each entry has independent dynamic demands. A scheduled scalar is an
 -- established value, never a recipe to re-execute at its consumer.
-checkDemands : Phase -> NodeMap -> SM.SortedMap RegionId RegionNode ->
+checkDemands : NodeMap -> SM.SortedMap RegionId RegionNode ->
                Positions -> RegionScope -> List UOpNode -> RegionNode -> Either VerifyError ()
-checkDemands ph nodes regions slots scope inventory rn = do
+checkDemands nodes regions slots scope inventory rn = do
   (_, seen) <- foldlM statement (0, SS.empty) rn.stmts
   _ <- execute AtExit True seen rn.term
   Right ()
@@ -1942,7 +1944,7 @@ checkDemands ph nodes regions slots scope inventory rn = do
     require : Point -> UOpId -> UOpNode -> Either VerifyError ()
     require site use n = case (n.instr, n.src) of
       (InstAlu op, [_, d]) =>
-        when (ph == PhPreDefunc && aluRequiresNonZero op && not (divisorReady nodes regions scope rn site d))
+        when (aluRequiresNonZero op && not (divisorReady nodes regions scope rn site d))
           (Left (ErrTypeMismatch n.nodeId ("divisor v" ++ show d ++ " not established nonzero at demand v" ++ show use)))
       _ => Right ()
 
@@ -2264,7 +2266,7 @@ checkFnAt ph ix fg families = do
           RgnSwitchArm => require []
           RgnLambda => Right ()
           _ => missingOwner
-      checkDemands ph nodeMap rgnMap slots scope fg.nodes rn
+      checkDemands nodeMap rgnMap slots scope fg.nodes rn
       Just tn <- pure (nodeAt rn.term nodeMap) | Nothing => Left (ErrMissingNode rn.term)
       case tn.instr of
         InstJump toR => checkJump rgnMap scopes bodies scope toR

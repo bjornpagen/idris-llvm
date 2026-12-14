@@ -31,7 +31,7 @@ accumulate g spec idx name = do
   [slot] <- pure spec.slots | _ => Nothing
   guard (all (\r => elem r.kind [RgnFnBody, RgnSwitchArm]) g.regions)
   let state = definitionCapacity g
-      param = MkBlockArg state 0 spec.result Owned
+      param = MkBlockArg state spec.result Owned
       bind = \r => if r.rgnId == g.root then { args $= (++ [param]) } r else r
   edits <- traverse (lower slot state) g.regions
   let changes = concatMap snd edits

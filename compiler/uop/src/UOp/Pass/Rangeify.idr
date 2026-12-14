@@ -16,16 +16,6 @@ import public UOp.Pass.ArraysFuse
 
 %default total
 
--- Flags set by explicit graph builders and schedule application.
-
-public export
-nfAsyncCopy : Bits16
-nfAsyncCopy = 64
-
-public export
-nfTensorMma : Bits16
-nfTensorMma = 128
-
 -- Region ancestry for schedule application
 
 public export

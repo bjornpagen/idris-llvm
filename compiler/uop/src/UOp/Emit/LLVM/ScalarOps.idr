@@ -585,7 +585,7 @@ emitArrayIndex fc nd get require = do
     Nothing => denseIndex ctx get require cell count indices
     Just v => viewIndex ctx get require count v indices
   ep <- emitElemPtr ctx cell i (tyLayoutSize lays nd.ty) (arrayHeaderBytes arrTy)
-  loadDecorated ctx (llvmTy lays nd.ty) nd.ty ep 0 (max (alignBytes (tyLayoutAlign lays nd.ty)) 1) (hasFlag nd.flags nfInvariantLoad) False
+  loadDecorated ctx (llvmTy lays nd.ty) nd.ty ep 0 (max (alignBytes (tyLayoutAlign lays nd.ty)) 1) False False
 
 public export
 emitScalar : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal

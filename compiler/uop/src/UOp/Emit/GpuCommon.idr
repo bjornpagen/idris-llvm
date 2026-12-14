@@ -10,6 +10,7 @@
 ||| `UOp.Proof.TensorCore` (zero scattered magic constants).
 module UOp.Emit.GpuCommon
 
+import Array.Core
 import Data.Bits
 import Data.Fin
 import Data.List
@@ -645,14 +646,17 @@ checkRead env read = case read of
     budget : Nat -> Ty -> Integer -> Integer -> Either String ()
     budget slot t lo hi = when (hi >= lo) $ do
       unless (lo >= 0) (Left "negative GPU backing index")
-      let bytes = S (cast hi) * deviceStride t
-      unless (bytes <= 0x7FFFFFFFFFFFFFFF) (Left "GPU backing span exceeds signed i64")
-      env.requireBytes (AtSlot slot) bytes
+      checkSpan env (AtSlot slot) "GPU backing" t (S (cast hi))
 
 data LaunchStorage
   = ArrayDomains ArrayFootprint
   | ProductDomains VerifiedContraction DenseBounds ProductColumns
   | WriteDomains (List (Nat, Ty, StorageDomain))
+
+||| Data-dependent reads need more than the length of the input. Only
+||| the immutable vector being bound can supply its range and ordering.
+export
+data IndexSnapshot = Observed Nat Nat Nat Bool
 
 ||| Bind an entire allocation at its origin. A view supplies its own
 ||| element offset. Repeated identities must name the same read-only data.
@@ -661,34 +665,49 @@ data LaunchArg : Type where
   IntArg : Width -> Signedness -> Integer -> LaunchArg
   ScalarArg : Ty -> LaunchArg
   BufferArg : (allocation : Nat) -> ParamAccess -> Ty -> (bytes : Nat) -> LaunchArg
+  IndexArg : IndexSnapshot -> LaunchArg
+
+export
+bindIndices : Nat -> Vector n Nat -> LaunchArg
+bindIndices key xs =
+  let [<len] = shape xs
+      (high, ordered) = foldlArray (\(h, ok), x => (max h x, ok && x >= h)) (0, True) xs
+  in IndexArg (Observed key len high ordered)
+
+bufferLayout : LaunchArg -> Maybe (Nat, ParamAccess, Ty, Nat, Maybe (Nat, Bool))
+bufferLayout (BufferArg key access t bytes) = Just (key, access, t, bytes, Nothing)
+bufferLayout (IndexArg (Observed key len high ordered)) =
+  Just (key, ParamReadOnly, TLArray 1 (TInt W64 Signed), 8 * len, Just (high, ordered))
+bufferLayout _ = Nothing
 
 -- The implicit scalar result is the last writable binding, exactly as
 -- in both shader signatures. No scalar argument can stand for a buffer.
 bindings : List GpuKernelParam -> List LaunchArg -> Either String DomainEnv
 bindings ps args = do
   validate SM.empty ps args
-  pure (Domains scalar require)
+  pure (Domains scalar require indices)
   where
-    validate : SM.SortedMap Nat (OwnershipMode, Ty, Nat) ->
+    validate : SM.SortedMap Nat (OwnershipMode, Ty, Nat, Maybe (Nat, Bool)) ->
                List GpuKernelParam -> List LaunchArg -> Either String ()
     validate seen [] [] = Right ()
     validate seen (p :: rest) (a :: more) = do
       let mismatch = Left ("incorrect launch argument " ++ p.name)
       case a of
-        BufferArg key access ty bytes => do
-          unless (isArrayTy ty && p.ty == ty && p.access == access && bytes <= 0x7FFFFFFFFFFFFFFF) mismatch
-          let layout = (p.passing, arrayElemTy ty, bytes)
-          case SM.lookup key seen of
-            Nothing => validate (SM.insert key layout seen) rest more
-            Just other => do
-              unless (p.passing == Borrow && layout == other) (Left ("conflicting backing for " ++ p.name))
-              validate seen rest more
         IntArg w s i => do
           unless (p.ty == TInt w s && interpBits w s i == i) mismatch
           validate seen rest more
         ScalarArg t => case t of
           TInt _ _ => mismatch
           _ => if t == p.ty && isGpuScalarTy t then validate seen rest more else mismatch
+        _ => do
+          Just (key, access, ty, bytes, facts) <- pure (bufferLayout a) | Nothing => mismatch
+          unless (isArrayTy ty && p.ty == ty && p.access == access && bytes <= 0x7FFFFFFFFFFFFFFF) mismatch
+          let layout = (p.passing, arrayElemTy ty, bytes, facts)
+          case SM.lookup key seen of
+            Nothing => validate (SM.insert key layout seen) rest more
+            Just other => do
+              unless (p.passing == Borrow && layout == other) (Left ("conflicting backing for " ++ p.name))
+              validate seen rest more
     validate _ _ _ = Left "incorrect GPU binding count"
 
     scalar : Nat -> Either String (Maybe Integer)
@@ -697,12 +716,17 @@ bindings ps args = do
       _ => Left ("missing GPU integer argument " ++ show slot)
 
     require : StoragePort -> Nat -> Either String ()
-    require (AtSlot slot) need = case nthList slot args of
-      Just (BufferArg _ _ _ bytes) => unless (need <= bytes) (Left ("buffer too small at slot " ++ show slot))
+    require (AtSlot slot) need = case nthList slot args >>= bufferLayout of
+      Just (_, _, _, bytes, _) => unless (need <= bytes) (Left ("buffer too small at slot " ++ show slot))
       _ => Left ("missing GPU buffer " ++ show slot)
     require ResultBuffers need =
       traverse_ (\case BufferArg _ ParamReadWrite _ b => unless (need <= b) (Left "output buffer too small")
                        _ => Right ()) args
+
+    indices : Nat -> Either String (Maybe (Nat, Bool))
+    indices slot = case nthList slot args of
+      Just (IndexArg (Observed _ _ high ordered)) => Right (Just (high, ordered))
+      _ => Left ("missing index snapshot at slot " ++ show slot)
 
 ||| Extraction owns the constructor. In particular one cannot pair the
 ||| checked launch of one function with the body or bindings of another.
@@ -1209,7 +1233,7 @@ matchExtentM ig root u = do
 
 loopIndexM : RegionNode -> Maybe UOpId
 loopIndexM body = do
-  [MkBlockArg u _ (TInt W64 Signed) Borrow] <- pure body.args | _ => Nothing
+  [MkBlockArg u (TInt W64 Signed) Borrow] <- pure body.args | _ => Nothing
   pure u
 
 retValOfM : IndexedGraph -> RegionNode -> Maybe UOpId
@@ -1630,7 +1654,6 @@ extractGpuKernelFromFn kernel = do
   let hw = hwProfileForTarget target
   guard (hw.isGpu && hw.warpWidth == 32)
   guard (targetKey target == targetKey (hwTargetOf hw.hwId))
-  guard (isGpuKernelFn fg || any (\n => n.op == OpRange || n.op == OpReduce) fg.nodes)
   let base = MkIndexedGraph
         (foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes)
         (indexArgs fg.regions)

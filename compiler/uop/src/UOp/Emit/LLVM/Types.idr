@@ -47,9 +47,6 @@ public export
 defaultEmitOptions : TargetProfile -> LlvmEmitOptions
 defaultEmitOptions tp = MkLlvmEmitOptions tp False True (tp.hw.backend == BackendPTX) "a.out" noImports
 
-public export nfInvariantLoad : Bits16
-nfInvariantLoad = 16
-
 -- 2. Closed LLVM IR Type & Value Representations
 
 public export
