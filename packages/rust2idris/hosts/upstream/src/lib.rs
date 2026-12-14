@@ -78,6 +78,7 @@ pub fn build_upstream_chez(
         .arg("--target-dir")
         .arg(&rust_target_dir)
         .arg("--offline")
+        .arg("--message-format=json-render-diagnostics")
         .arg("--release")
         .env("RUSTFLAGS", rustflags);
     if clang.exists() {
@@ -90,23 +91,7 @@ pub fn build_upstream_chez(
         &rust_dir,
         &rust_target_dir,
     )?;
-    for op in &contract.operations {
-        if !report
-            .wrappers
-            .iter()
-            .any(|w| w.symbol_name == op.symbol_name)
-        {
-            return Err(Refusal::new(
-                format!(
-                    "compiled wrapper crate missing exported symbol `{}`",
-                    op.symbol_name
-                ),
-                rust_dir.display().to_string(),
-                RefusalReason::AbiMismatch,
-                "verify generated adapter exports all contract symbols",
-            ));
-        }
-    }
+    report.exports()?.check_chez(contract)?;
 
     let dylib_ext = if contract.target.rust_triple.contains("apple-darwin") {
         "dylib"

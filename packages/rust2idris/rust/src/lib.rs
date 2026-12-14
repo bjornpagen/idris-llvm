@@ -5,7 +5,7 @@
 //! host-specific adapters for stock Idris 2 on Chez (`cdylib`) and native
 //! `idris-llvm` (`rlib` leaf + single top-level `staticlib`).
 
-use r2i_contract::native::{Entry, Leaf};
+use r2i_contract::native::{Entry, Leaf, Output};
 use r2i_contract::{
     FutureOutput, GenericArgSpec, HandleFamily, NATIVE_BUFFER_HEADER_BYTES, ParamContract, Refusal,
     ReturnContract, ScalarTy, SealedContract, VerifiedOperation,
@@ -25,46 +25,10 @@ pub struct GeneratedRustCrate {
 /// True when the entire contract uses only `core`-compatible scalars and shared
 /// byte slices, requiring zero `std` allocation or panic machinery in native leaves.
 pub fn contract_supports_no_std(contract: &SealedContract) -> bool {
-    if contract.handles.iter().any(|h| h.owner_type.is_none()) {
-        return false;
-    }
-    contract.operations.iter().all(|op| {
-        let params_ok = op.params.iter().all(|p| {
-            matches!(
-                p,
-                ParamContract::Scalar { .. }
-                    | ParamContract::SharedByteSlice { .. }
-                    | ParamContract::SharedStr { .. }
-                    | ParamContract::OpaqueHandle { .. }
-            )
-        });
-        let ret_ok = matches!(
-            op.returns,
-            ReturnContract::Owner(_)
-                | ReturnContract::Unit
-                | ReturnContract::Scalar(_)
-                | ReturnContract::OptionScalar(_)
-                | ReturnContract::OptionIndex { .. }
-                | ReturnContract::OptionPrefix { .. }
-        );
-        params_ok && ret_ok
-    })
-}
-
-pub fn contract_needs_owned_result_runtime(contract: &SealedContract) -> bool {
-    contract.operations.iter().any(|op| {
-        matches!(
-            op.returns,
-            ReturnContract::OwnedCopyBytes { .. }
-                | ReturnContract::OwnedBytes
-                | ReturnContract::OwnedString
-                | ReturnContract::ResultOwnedBytes { .. }
-                | ReturnContract::ResultOwnedString { .. }
-                | ReturnContract::ResultScalar { .. }
-                | ReturnContract::OpaqueHandle { .. }
-                | ReturnContract::ResultOpaqueHandle { .. }
-        )
-    })
+    !contract.needs_owned_result()
+        && contract.handles.iter().all(|h| h.owner_type.is_some())
+        && contract.operations.iter().all(|op| op.params.iter().all(|p|
+            !matches!(p, ParamContract::OwnedCopyMutSlice { .. })))
 }
 
 fn sanitize_crate_ident(s: &str) -> String {
@@ -233,7 +197,7 @@ fn emit_common_core(contract: &SealedContract, no_std: bool) -> String {
     s.push_str("// Shared checked Rust core consuming real Rust slices and handles.\n");
     s.push_str("const _: () = assert!(usize::BITS == 64);\n\n");
 
-    let needs_res = contract_needs_owned_result_runtime(contract);
+    let needs_res = contract.needs_owned_result();
     if needs_res && !no_std {
         s.push_str(
             r#"type Handle = Box<dyn std::any::Any>;
@@ -325,10 +289,12 @@ fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
                 sig_params.push(format!("{pname}: &[u8]"));
                 call_args.push(format!("&mut {pname}_copy"));
             }
-            ParamContract::OpaqueHandle { receiver, .. }
-                if matches!(op.returns, ReturnContract::Owner(_)) =>
-            {
-                sig_params.push(format!("{pname}: u64"));
+            ParamContract::OpaqueHandle {
+                receiver,
+                handle_name,
+                ..
+            } if matches!(op.returns, ReturnContract::Owner(_)) => {
+                sig_params.push(format!("{pname}: r2i_driver::Ticket<Held{handle_name}>"));
                 let borrow = match receiver {
                     r2i_contract::extract_wire::RefKind::Shared => "&state",
                     r2i_contract::extract_wire::RefKind::Mutable => "&mut state",
@@ -370,7 +336,7 @@ fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
             op.op_hash.to_uppercase()
         );
     }
-    let ret_rust = core_return_rust_ty(&op.returns);
+    let ret_rust = rust_return(op.returns.transport(), "*mut R2iOwnedResult");
     let _ = writeln!(
         out,
         "#[inline(always)]\npub(crate) fn core_{}({}) -> {ret_rust} {{",
@@ -384,10 +350,7 @@ fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
     if matches!(op.returns, ReturnContract::Owner(_)) {
         for p in &op.params {
             if let ParamContract::OpaqueHandle {
-                index,
-                handle_name,
-                receiver,
-                ..
+                index, receiver, ..
             } = p
             {
                 retained = true;
@@ -397,7 +360,7 @@ fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
                 };
                 let _ = writeln!(
                     out,
-                    "    let Ok(Some({binding})) = HOLD_{handle_name}.ticket(p{index}).wait() else {{ return 0 }};"
+                    "    let Ok(Some({binding})) = p{index}.wait() else {{ return 0 }};"
                 );
             }
         }
@@ -500,22 +463,11 @@ fn hrtb_signature_if_applicable(op: &VerifiedOperation) -> Option<String> {
     Some(format!("for<'a> fn({}) -> {ret}", arg_tys.join(", ")))
 }
 
-fn core_return_rust_ty(ret: &ReturnContract) -> &'static str {
-    match ret {
-        ReturnContract::Owner(_) => "u64",
-        ReturnContract::Unit => "()",
-        ReturnContract::Scalar(s) => s.transport().rust_name(),
-        ReturnContract::OptionScalar(_)
-        | ReturnContract::OptionIndex { .. }
-        | ReturnContract::OptionPrefix { .. } => "i64",
-        ReturnContract::OwnedCopyBytes { .. }
-        | ReturnContract::OwnedBytes
-        | ReturnContract::OwnedString
-        | ReturnContract::ResultOwnedBytes { .. }
-        | ReturnContract::ResultOwnedString { .. }
-        | ReturnContract::ResultScalar { .. }
-        | ReturnContract::OpaqueHandle { .. }
-        | ReturnContract::ResultOpaqueHandle { .. } => "*mut R2iOwnedResult",
+fn rust_return(result: Output, owner: &'static str) -> &'static str {
+    match result {
+        Output::Unit => "()",
+        Output::Scalar(ty) => ty.rust_name(),
+        Output::Owned => owner,
     }
 }
 
@@ -620,76 +572,73 @@ fn emit_adapter(contract: &SealedContract, target: AdapterTarget) -> String {
     let _ = writeln!(
         &mut out,
         "\n#[unsafe(no_mangle)]\npub extern \"C\" fn {}() -> u64 {{\n    {prefix_u64:#018x}u64\n}}\n",
-        if is_native {
-            Leaf::digest(contract).symbol
-        } else {
-            "r2i_contract_digest_prefix".to_owned()
-        }
+        Leaf::digest(contract).symbol
     );
 
-    if contract_needs_owned_result_runtime(contract) && !is_native {
-        out.push_str(
+    if contract.needs_owned_result() && !is_native {
+        let prefix = contract.helper_prefix();
+        let _ = write!(out,
             r#"use r2i_core::R2iOwnedResult as Owned;
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2i_res_status(res: *const core::ffi::c_void) -> i64 {
-    match unsafe { res.cast::<Owned>().as_ref() } {
+pub unsafe extern "C" fn {prefix}resStatus(res: *const core::ffi::c_void) -> i64 {{
+    match unsafe {{ res.cast::<Owned>().as_ref() }} {{
         None | Some(Owned::Invalid) => -2,
         Some(Owned::Message(_)) => 1,
         Some(_) => 0,
-    }
-}
+    }}
+}}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2i_res_len(res: *const core::ffi::c_void) -> i64 {
+pub unsafe extern "C" fn {prefix}resLen(res: *const core::ffi::c_void) -> i64 {{
     // Vec<u8> holds at most isize::MAX bytes, which fits this 64-bit ABI.
-    unsafe { res.cast::<Owned>().as_ref() }.and_then(Owned::bytes).map_or(-2, |b| b.len() as i64)
-}
+    unsafe {{ res.cast::<Owned>().as_ref() }}.and_then(Owned::bytes).map_or(-2, |b| b.len() as i64)
+}}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2i_res_copy(
+pub unsafe extern "C" fn {prefix}resCopy(
     res: *const core::ffi::c_void,
     dst: *mut u8,
     cap: i64,
-) -> i64 {
-    let Some(bytes) = unsafe { res.cast::<Owned>().as_ref() }.and_then(Owned::bytes) else { return -2 };
-    if cap < bytes.len() as i64 { return -2; }
-    if !bytes.is_empty() {
-        if dst.is_null() { return -2; }
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
-    }
+) -> i64 {{
+    let Some(bytes) = unsafe {{ res.cast::<Owned>().as_ref() }}.and_then(Owned::bytes) else {{ return -2 }};
+    if cap < bytes.len() as i64 {{ return -2; }}
+    if !bytes.is_empty() {{
+        if dst.is_null() {{ return -2; }}
+        unsafe {{ core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) }};
+    }}
     bytes.len() as i64
-}
+}}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2i_res_scalar_u64(res: *const core::ffi::c_void) -> u64 {
-    match unsafe { res.cast::<Owned>().as_ref() } {
+pub unsafe extern "C" fn {prefix}resScalarBits(res: *const core::ffi::c_void) -> u64 {{
+    match unsafe {{ res.cast::<Owned>().as_ref() }} {{
         Some(Owned::Scalar(bits)) => *bits,
         _ => 0,
-    }
-}
+    }}
+}}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2i_res_scalar_f64(res: *const core::ffi::c_void) -> f64 {
-    f64::from_bits(unsafe { r2i_res_scalar_u64(res) })
-}
+pub unsafe extern "C" fn {prefix}resScalarDouble(res: *const core::ffi::c_void) -> f64 {{
+    f64::from_bits(unsafe {{ {prefix}resScalarBits(res) }})
+}}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2i_res_take_handle(res: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
-    if let Some(r) = unsafe { res.cast::<Owned>().as_mut() } {
-        if let Owned::Owner(h) = core::mem::replace(r, Owned::Invalid) {
+pub unsafe extern "C" fn {prefix}resTakeHandle(res: *mut core::ffi::c_void) -> *mut core::ffi::c_void {{
+    if let Some(r) = unsafe {{ res.cast::<Owned>().as_mut() }} {{
+        if let Owned::Owner(h) = core::mem::replace(r, Owned::Invalid) {{
             return Box::into_raw(Box::new(h)).cast();
-        }
-    }
+        }}
+    }}
     core::ptr::null_mut()
-}
+}}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2i_res_free(res: *mut core::ffi::c_void) {
-    if !res.is_null() {
-        unsafe { drop(Box::from_raw(res.cast::<Owned>())); }
-    }
-}
+pub unsafe extern "C" fn {prefix}resFree(res: *mut core::ffi::c_void) {{
+    if !res.is_null() {{
+        unsafe {{ drop(Box::from_raw(res.cast::<Owned>())); }}
+    }}
+}}
 
 "#,
         );
@@ -716,33 +665,14 @@ fn emit_handle_drop(out: &mut String, h: &HandleFamily) {
 
 fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarget) {
     let is_native = matches!(target, AdapterTarget::Native);
-    let ret_ty = match &op.returns {
-        ReturnContract::Owner(_) => "u64".to_owned(),
-        ReturnContract::Unit => "()".to_owned(),
-        ReturnContract::Scalar(s) => s.transport().rust_name().to_owned(),
-        ReturnContract::OptionScalar(_)
-        | ReturnContract::OptionIndex { .. }
-        | ReturnContract::OptionPrefix { .. } => "i64".to_owned(),
-        _ => "*mut core::ffi::c_void".to_owned(),
-    };
-    let err_ret = match &op.returns {
-        ReturnContract::Owner(_) => "0u64".to_owned(),
-        ReturnContract::Unit => "()".to_owned(),
-        ReturnContract::Scalar(ScalarTy::Bool | ScalarTy::U8) => "0u8".to_owned(),
-        ReturnContract::Scalar(ScalarTy::U16) => "0u16".to_owned(),
-        ReturnContract::Scalar(ScalarTy::U32) => "0u32".to_owned(),
-        ReturnContract::Scalar(ScalarTy::U64) => "0u64".to_owned(),
-        ReturnContract::Scalar(ScalarTy::I8) => "0i8".to_owned(),
-        ReturnContract::Scalar(ScalarTy::I16) => "0i16".to_owned(),
-        ReturnContract::Scalar(ScalarTy::I32) => "0i32".to_owned(),
-        ReturnContract::Scalar(ScalarTy::I64 | ScalarTy::Usize | ScalarTy::Isize) => {
-            "-2i64".to_owned()
-        }
-        ReturnContract::Scalar(ScalarTy::F32 | ScalarTy::F64) => "0.0f64".to_owned(),
-        ReturnContract::OptionScalar(_)
-        | ReturnContract::OptionIndex { .. }
-        | ReturnContract::OptionPrefix { .. } => "-2i64".to_owned(),
-        _ => "r2i_core::R2iOwnedResult::Invalid.into_raw() as *mut core::ffi::c_void".to_owned(),
+    let result = op.returns.transport();
+    let ret_ty = rust_return(result, "*mut core::ffi::c_void");
+    let err_ret = match result {
+        Output::Unit => "()",
+        Output::Scalar(r2i_contract::AbiScalar::I64) => "-2",
+        Output::Scalar(r2i_contract::AbiScalar::F64) => "0.0",
+        Output::Scalar(_) => "0",
+        Output::Owned => "r2i_core::R2iOwnedResult::Invalid.into_raw() as *mut core::ffi::c_void",
     };
 
     let mut ffi_params = Vec::new();
@@ -812,8 +742,14 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
                 }
                 core_args.push(format!("v{i}"));
             }
-            ParamContract::OpaqueHandle { .. } if is_native => {
+            ParamContract::OpaqueHandle { handle_name, .. } if is_native => {
                 ffi_params.push(format!("h{i}: u64"));
+                // Entering this adapter transfers the old generation, even
+                // when decoding a different argument fails before polling.
+                conversions.insert(
+                    0,
+                    format!("    let h{i} = r2i_core::HOLD_{handle_name}.ticket(h{i});"),
+                );
                 core_args.push(format!("h{i}"));
             }
             ParamContract::OpaqueHandle { .. } => {
@@ -843,7 +779,7 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
         out.push('\n');
     }
     let call = format!("r2i_core::core_{}({})", op.op_hash, core_args.join(", "));
-    if ret_ty == "*mut core::ffi::c_void" {
+    if matches!(result, Output::Owned) {
         let _ = writeln!(out, "    {call} as *mut core::ffi::c_void");
     } else {
         let _ = writeln!(out, "    {call}");

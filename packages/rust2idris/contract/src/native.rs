@@ -4,8 +4,9 @@
 //! Compact compiler projection of the measured native wrapper ABI.
 
 use crate::{
-    AbiScalar, FrameObservation, FutureOutput, NativeDescriptor, NativeOperand, NativeResult,
-    NativeScalar, ParamContract, ReturnContract, ScalarTy, SealedContract, VerifiedOperation,
+    AbiScalar, ExtractedAbi, ExtractedArgAbi, FrameObservation, FutureOutput, NativeDescriptor,
+    NativeOperand, NativeResult, NativeScalar, ParamContract, Passing, Refusal, RefusalReason,
+    ReturnContract, ScalarTy, SealedContract, VerifiedOperation, WrapperVerifyReport,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -75,10 +76,7 @@ impl<'a> Leaf<'a> {
         Self {
             entry: Entry::Digest,
             idris: "contractDigestPrefix".into(),
-            symbol: format!(
-                "r2i_{}_contractDigestPrefix",
-                &contract.contract_sha256[..12]
-            ),
+            symbol: format!("r2i_{}_contractDigestPrefix", &contract.contract_sha256[..12]),
             op_hash: &contract.contract_sha256,
             params: &[],
             returns: ReturnContract::Scalar(ScalarTy::U64),
@@ -87,11 +85,8 @@ impl<'a> Leaf<'a> {
 
     pub fn operation(op: &'a VerifiedOperation) -> impl Iterator<Item = Self> + 'a {
         use Entry::*;
-        static KEY: [ParamContract; 1] = [ParamContract::Scalar {
-            index: 0,
-            label: String::new(),
-            ty: ScalarTy::U64,
-        }];
+        static KEY: [ParamContract; 1] =
+            [ParamContract::Scalar { index: 0, label: String::new(), ty: ScalarTy::U64 }];
         let entries: &[Entry] = match op.returns {
             ReturnContract::Owner(FutureOutput::Open { .. }) => {
                 &[Start, Poll, Wait, Request, Cancel, Close]
@@ -104,11 +99,7 @@ impl<'a> Leaf<'a> {
             idris: entry.idris(op),
             symbol: entry.symbol(op),
             op_hash: &op.op_hash,
-            params: if matches!(entry, Direct | Start) {
-                &op.params
-            } else {
-                &KEY
-            },
+            params: if matches!(entry, Direct | Start) { &op.params } else { &KEY },
             returns: if entry == Direct {
                 op.returns.clone()
             } else {
@@ -118,17 +109,271 @@ impl<'a> Leaf<'a> {
     }
 }
 
+// A buffer and its signed extent are one argument. Only the host boundary
+// flattens them. A result area has the opposite borrow direction.
 #[derive(Clone, Copy)]
-pub enum Transport {
-    Unit,
+pub enum Transport<S = AbiScalar> {
     Buffer,
-    Scalar(AbiScalar),
+    Receipt,
+    Shared,
+    Owned,
+    Scalar(S),
 }
 
-impl From<NativeScalar> for Transport {
+#[derive(Clone, Copy)]
+pub enum Output<S = AbiScalar> {
+    Unit,
+    Scalar(S),
+    Owned,
+}
+
+impl Output {
+    pub fn idris(self) -> &'static str {
+        match self {
+            Self::Unit => "()",
+            Self::Scalar(s) => s.idris_name(),
+            Self::Owned => "AnyPtr",
+        }
+    }
+
+    fn measure(self, arg: &ExtractedArgAbi) -> Option<Output<NativeScalar>> {
+        Some(match self {
+            Self::Unit if arg.passing == Passing::Unit && arg.size_bytes == 0 => Output::Unit,
+            Self::Scalar(ty) => Output::Scalar(arg.native_scalar(ty)?),
+            Self::Owned if arg.pointer(Passing::MutVoid) => Output::Owned,
+            _ => return None,
+        })
+    }
+}
+
+impl ReturnContract {
+    pub fn transport(&self) -> Output {
+        use Output::*;
+        match self {
+            Self::Unit => Unit,
+            Self::Scalar(s) => Scalar(s.transport()),
+            Self::Owner(_) => Scalar(AbiScalar::U64),
+            Self::OptionScalar(_) | Self::OptionIndex { .. } | Self::OptionPrefix { .. } => {
+                Scalar(AbiScalar::I64)
+            }
+            Self::OwnedCopyBytes { .. }
+            | Self::OwnedString
+            | Self::OwnedBytes
+            | Self::ResultOwnedBytes { .. }
+            | Self::ResultOwnedString { .. }
+            | Self::ResultScalar { .. }
+            | Self::OpaqueHandle { .. }
+            | Self::ResultOpaqueHandle { .. } => Owned,
+        }
+    }
+}
+
+pub struct Call {
+    pub name: String,
+    pub symbol: String,
+    pub args: Vec<Transport>,
+    pub result: Output,
+}
+
+impl Leaf<'_> {
+    pub fn call(&self) -> Call {
+        use Transport::*;
+        let mut args: Vec<_> = self
+            .params
+            .iter()
+            .map(|p| match p {
+                ParamContract::Scalar { ty, .. } => Scalar(ty.transport()),
+                ParamContract::OpaqueHandle { .. } if self.entry == Entry::Start => {
+                    Scalar(AbiScalar::U64)
+                }
+                ParamContract::OpaqueHandle { .. } => Shared,
+                ParamContract::SharedByteSlice { .. }
+                | ParamContract::SharedStr { .. }
+                | ParamContract::OwnedCopyMutSlice { .. } => Buffer,
+            })
+            .collect();
+        if self.entry.writes_receipt() {
+            args.push(Receipt);
+        }
+        Call {
+            name: self.idris.clone(),
+            symbol: self.symbol.clone(),
+            args,
+            result: self.returns.transport(),
+        }
+    }
+}
+
+impl SealedContract {
+    pub fn needs_owned_result(&self) -> bool {
+        self.operations.iter().any(|op| matches!(op.returns.transport(), Output::Owned))
+    }
+
+    // Chez loads multiple packages into one process. A result may be
+    // interpreted and freed only by the library that produced it.
+    pub fn helper_prefix(&self) -> String {
+        format!("r2i_{}_owned_", &self.contract_sha256[..12])
+    }
+
+    fn owned_helpers(&self) -> impl Iterator<Item = Call> {
+        use Transport::*;
+        let i = Output::Scalar(AbiScalar::I64);
+        [
+            ("resStatus", vec![Shared], i),
+            ("resLen", vec![Shared], i),
+            ("resCopy", vec![Shared, Receipt], i),
+            ("resScalarBits", vec![Shared], Output::Scalar(AbiScalar::U64)),
+            ("resScalarDouble", vec![Shared], Output::Scalar(AbiScalar::F64)),
+            ("resTakeHandle", vec![Owned], Output::Owned),
+            ("resFree", vec![Owned], Output::Unit),
+        ]
+        .into_iter()
+        .map(move |(name, args, result)| Call {
+            name: name.into(),
+            symbol: format!("{}{}", self.helper_prefix(), name),
+            args,
+            result,
+        })
+    }
+
+    pub fn chez_calls(&self) -> Vec<Call> {
+        let mut calls = vec![Leaf::digest(self).call()];
+        if self.needs_owned_result() {
+            calls.extend(self.owned_helpers());
+        }
+        for h in &self.handles {
+            calls.push(Call {
+                name: format!("drop{}", h.name),
+                symbol: h.drop_symbol.clone(),
+                args: vec![Transport::Owned],
+                result: Output::Scalar(AbiScalar::I64),
+            });
+        }
+        calls.extend(self.operations.iter().flat_map(Leaf::operation).map(|leaf| leaf.call()));
+        calls
+    }
+}
+
+fn mismatch(symbol: &str, what: &str) -> Refusal {
+    Refusal::new(
+        what,
+        symbol,
+        RefusalReason::AbiMismatch,
+        "regenerate the adapter with the pinned compiler and its matching transport",
+    )
+}
+
+pub struct Wrappers<'a>(BTreeMap<&'a str, &'a ExtractedAbi>);
+
+impl WrapperVerifyReport {
+    pub fn exports(&self) -> Result<Wrappers<'_>, Refusal> {
+        let mut exports = BTreeMap::new();
+        for w in &self.wrappers {
+            if exports.insert(w.symbol_name.as_str(), &w.abi).is_some() {
+                return Err(mismatch(&w.symbol_name, "duplicate wrapper definition"));
+            }
+        }
+        Ok(Wrappers(exports))
+    }
+}
+
+impl ExtractedArgAbi {
+    fn pointer(&self, passing: Passing) -> bool {
+        self.passing == passing && self.size_bytes == 8 && self.align_bytes == 8
+    }
+}
+
+impl Transport {
+    fn measure(
+        self,
+        args: &mut std::slice::Iter<'_, ExtractedArgAbi>,
+    ) -> Option<Transport<NativeScalar>> {
+        use Transport::*;
+        let arg = args.next()?;
+        Some(match self {
+            Scalar(ty) => Scalar(arg.native_scalar(ty)?),
+            Shared if arg.pointer(Passing::ConstVoid) => Shared,
+            Owned if arg.pointer(Passing::MutVoid) => Owned,
+            Buffer if arg.pointer(Passing::ConstBytes) => {
+                args.next()?.native_scalar(AbiScalar::I64)?;
+                Buffer
+            }
+            Receipt if arg.pointer(Passing::MutBytes) => {
+                args.next()?.native_scalar(AbiScalar::I64)?;
+                Receipt
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl Wrappers<'_> {
+    pub fn finish(self) -> Result<(), Refusal> {
+        match self.0.first_key_value() {
+            None => Ok(()),
+            Some((symbol, _)) => Err(mismatch(symbol, "unexpected wrapper definition")),
+        }
+    }
+
+    fn take(
+        &mut self,
+        call: &Call,
+    ) -> Result<(Vec<Transport<NativeScalar>>, Output<NativeScalar>), Refusal> {
+        let symbol = &call.symbol;
+        let abi = self
+            .0
+            .remove(symbol.as_str())
+            .ok_or_else(|| mismatch(symbol, "missing wrapper definition"))?;
+        if !abi.fixed_c || abi.can_unwind || abi.fixed_count != abi.args.len() {
+            return Err(mismatch(symbol, "wrapper must use a fixed non-unwinding C ABI"));
+        }
+        let mut args = abi.args.iter();
+        let inputs = call
+            .args
+            .iter()
+            .map(|a| a.measure(&mut args))
+            .collect::<Option<Vec<_>>>()
+            .filter(|_| args.len() == 0)
+            .ok_or_else(|| mismatch(symbol, "wrapper operands disagree with the contract"))?;
+        let output = call
+            .result
+            .measure(&abi.ret)
+            .ok_or_else(|| mismatch(symbol, "wrapper result disagrees with the contract"))?;
+        Ok((inputs, output))
+    }
+
+    pub fn check_chez(mut self, contract: &SealedContract) -> Result<(), Refusal> {
+        for call in contract.chez_calls() {
+            self.take(&call)?;
+        }
+        self.finish()
+    }
+
+    pub fn native(&mut self, op: &Leaf<'_>) -> Result<(Vec<NativeOperand>, NativeResult), Refusal> {
+        use Transport::*;
+        let (args, ret) = self.take(&op.call())?;
+        let operands = args
+            .into_iter()
+            .map(|a| match a {
+                Scalar(pass) => Ok(NativeOperand::Copy(pass)),
+                Buffer => Ok(NativeOperand::BorrowedSlice),
+                Receipt => Ok(NativeOperand::Receipt),
+                _ => Err(mismatch(&op.symbol, "operand requires a Chez owner")),
+            })
+            .collect::<Result<_, _>>()?;
+        let result = match ret {
+            Output::Unit => NativeResult::Unit,
+            Output::Scalar(pass) => NativeResult::Scalar(pass),
+            _ => return Err(mismatch(&op.symbol, "result requires a Chez owner")),
+        };
+        Ok((operands, result))
+    }
+}
+
+impl From<NativeScalar> for AbiScalar {
     fn from(pass: NativeScalar) -> Self {
         use NativeScalar::*;
-        Self::Scalar(match pass {
+        match pass {
             Plain(s) => s,
             ZeroExt8 => AbiScalar::U8,
             SignExt8 => AbiScalar::I8,
@@ -136,15 +381,15 @@ impl From<NativeScalar> for Transport {
             SignExt16 => AbiScalar::I16,
             ZeroExt32 => AbiScalar::U32,
             SignExt32 => AbiScalar::I32,
-        })
+        }
     }
 }
 
 impl Transport {
     pub fn idris(self) -> &'static str {
         match self {
-            Self::Unit => "()",
-            Self::Buffer => "Buffer",
+            Self::Buffer | Self::Receipt => "Buffer",
+            Self::Shared | Self::Owned => "AnyPtr",
             Self::Scalar(s) => s.idris_name(),
         }
     }
@@ -180,7 +425,7 @@ impl NativeDescriptor {
         let mut args = Vec::new();
         for arg in &self.operands {
             match *arg {
-                NativeOperand::Copy(s) => args.push(s.into()),
+                NativeOperand::Copy(s) => args.push(Transport::Scalar(s.into())),
                 NativeOperand::BorrowedSlice | NativeOperand::Receipt => {
                     args.extend([Transport::Buffer, Transport::Scalar(AbiScalar::I64)]);
                 }
@@ -189,10 +434,10 @@ impl NativeDescriptor {
         args
     }
 
-    pub fn output(&self) -> Transport {
+    pub fn output(&self) -> Output {
         match self.result {
-            NativeResult::Unit => Transport::Unit,
-            NativeResult::Scalar(s) => s.into(),
+            NativeResult::Unit => Output::Unit,
+            NativeResult::Scalar(s) => Output::Scalar(s.into()),
         }
     }
 
@@ -234,10 +479,7 @@ pub fn imports(
     text(&mut out, &contract.module);
     nat(&mut out, rows.len());
     for row in rows {
-        text(
-            &mut out,
-            &format!("{}.Internal.Native.{}", contract.module, row.primitive()),
-        );
+        text(&mut out, &format!("{}.Internal.Native.{}", contract.module, row.primitive()));
         text(&mut out, &row.symbol_name);
         out.push(row.entry.tag());
         out.push(match row.result {

@@ -92,11 +92,20 @@ fn emit_operation(dst: &mut String, op: &VerifiedOperation, result: &FutureOutpu
     let mut args = String::new();
     let mut params = String::new();
     let mut start = String::new();
-    let mut held = String::new();
+    let (held, key, result_ty, failed, wrap) = if op.receiver().is_some() {
+        (
+            "Bits64 -> ",
+            " key",
+            "(Maybe Bits64)",
+            "Nothing",
+            "map Just $ ",
+        )
+    } else {
+        ("", "", "Bits64", "0", "")
+    };
     for p in &op.params {
         let i = p.index();
         if matches!(p, ParamContract::OpaqueHandle { .. }) {
-            held.push_str("Bits64 -> ");
             params.push_str(" key");
             continue;
         }
@@ -113,7 +122,7 @@ fn emit_operation(dst: &mut String, op: &VerifiedOperation, result: &FutureOutpu
                 sig.push_str("String -> ");
                 let _ = writeln!(
                     start,
-                    "  Just (b{i}, n{i}) <- stringToUtf8Buf a{i} | Nothing => pure 0"
+                    "  Just (b{i}, n{i}) <- stringToUtf8Buf a{i} | Nothing => pure {failed}"
                 );
                 let _ = write!(params, " b{i} n{i}");
                 continue;
@@ -129,7 +138,7 @@ fn emit_operation(dst: &mut String, op: &VerifiedOperation, result: &FutureOutpu
                 let _ = write!(params, " (cast a{i})");
                 let _ = writeln!(
                     start,
-                    "  True <- pure (a{i} <= 9223372036854775807) | False => pure 0"
+                    "  True <- pure (a{i} <= 9223372036854775807) | False => pure {failed}"
                 );
             }
             _ => {
@@ -137,11 +146,14 @@ fn emit_operation(dst: &mut String, op: &VerifiedOperation, result: &FutureOutpu
             }
         }
     }
-    let _ = write!(start, "  primIO (prim__{}{params})", Entry::Start.idris(op));
-    let key = if held.is_empty() { "" } else { " key" };
+    let _ = write!(
+        start,
+        "  {wrap}primIO (prim__{}{params})",
+        Entry::Start.idris(op)
+    );
     let _ = writeln!(
         dst,
-        "start{title} : {held}{sig}IO Bits64\nstart{title}{key}{args} = do\n{start}\n"
+        "start{title} : {held}{sig}IO {result_ty}\nstart{title}{key}{args} = do\n{start}\n"
     );
     let bytes = op.receipt_bytes();
     if let FutureOutput::Open { handle, fallible } = result {
