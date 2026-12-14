@@ -21,6 +21,7 @@ import UOp.Typed
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.InlineGraph
+import UOp.Pass.ExpandReuse
 import UOp.Pass.Layout
 import UOp.Pass.Perceus
 import UOp.Pass.STTables
@@ -55,23 +56,27 @@ zeroFrameStats = MkFrameStats 0 0
 -- Keep restoration rights attached to the generated dispatcher, even
 -- while removing inlined continuations and renumbering functions.
 plain : FnGraph -> Fragment
-plain f = Built f []
+plain f = Built f [] []
 
 export
 data FrameLoans : (0 m : UIRModule) -> (0 layouts : LayoutTable) -> Type where
-  Delivered : (rows : List Fragment) ->
+  Delivered : List Activation -> (rows : List Fragment) ->
               (0 exact : map Fragment.graph rows = m.fns) -> FrameLoans m layouts
+
+export
+activations : FrameLoans m layouts -> List Activation
+activations (Delivered xs _ _) = xs
 
 export
 verifyFrameTransfers : (layouts : LayoutTable) -> (m : UIRModule) ->
                        FrameLoans m layouts -> Either OwnershipError ()
-verifyFrameTransfers layouts m (Delivered rows _) =
+verifyFrameTransfers layouts m (Delivered _ rows _) =
   let sigs = indexSignatures (map graphSignature m.fns)
   in traverse_ (inspect sigs) rows
   where
     inspect : SortedMap String FnSig -> Fragment -> Either OwnershipError ()
-    inspect sigs (Built fg loans) =
-      let reads = prepareReads (\t => isTrackedLayoutTy t layouts) fg
+    inspect sigs (Built fg loans via) =
+      let reads = prepareReadsWith (\u => Data.List.lookup u via) (\t => isTrackedLayoutTy t layouts) fg
       in case verifyTransfersAt (heldAt loans) reads sigs fg of
         Left err => Left (ErrOwnershipInFunction fg.fnName err)
         Right () => Right ()
@@ -81,7 +86,7 @@ verifyFrameTransfers layouts m (Delivered rows _) =
 retDispName : Nat -> Nat -> String
 retDispName sccId rtIdx = "__idr_ret_s" ++ show sccId ++ "_r" ++ show rtIdx
 
-ensureResultST : LayoutTable -> STVec s ResultFrame -> Ty -> ST s (Nat, ResultFrame)
+ensureResultST : LayoutTable -> STVec s ResultFrame -> Ty -> ST s (Maybe (Nat, ResultFrame))
 ensureResultST layouts vec ty = do
   n <- lenSTVec vec
   foundRef <- newSTRef (the (Maybe (Nat, ResultFrame)) Nothing)
@@ -92,15 +97,15 @@ ensureResultST layouts vec ty = do
       whenJustST mt (\r => whenST (resultType r == ty) (writeSTRef foundRef (Just (i, r)))))
   mHit <- readSTRef foundRef
   case mHit of
-    Just found => pure found
+    Just found => pure (Just found)
     Nothing => do
-      let result = sentinel layouts ty
+      let Just result = sentinel layouts ty | Nothing => pure Nothing
       idx <- pushSTVec vec result
-      pure (idx, result)
+      pure (Just (idx, result))
 
 -- 1. Entry wrapper: pushes sentinel frame (tag=0), calls `__fr`, loads return slot, pops sentinel
 
-buildEntryWrapperST : SccMember -> ST s FnGraph
+buildEntryWrapperST : SccMember -> ST s (FnGraph, UOpId, List UOpId)
 buildEntryWrapperST m = do
   arena <- newEmptyFnArenaST m.origName (resultType m.result) (length m.origParams + 12) 2
   initArg <- case m.loopInit of
@@ -109,11 +114,11 @@ buildEntryWrapperST m = do
       ic <- appendFreshPureST arena 0 iTy 0 [] (InstConst iCv)
       pure [ic]
   paramIds <- bindFrameArgsST arena m.origParams
-  retVal <- callWorkerST arena m (initArg ++ paramIds)
+  (retVal, call, loads) <- callWorkerST arena m (initArg ++ paramIds)
   retId <- appendFreshTermST arena 0 TUnit 0 [retVal] InstReturn
   mR0b  <- lookupRegionST arena 0
   whenJustST mR0b (\r0 => putRegionST arena ({ term := retId } r0))
-  freezeFnArenaST arena
+  pure (!(freezeFnArenaST arena), call, loads)
 
 -- 2. Pure single-region continuation inlining directly into return dispatcher switch arm
 
@@ -142,8 +147,9 @@ tryInlinePureContST rArm contArgs cfg dfgArena = do
 -- 3. Return dispatcher `__idr_ret_s<sccId>_r<rtIdx>(vVal : Owned retTy) -> Unit`
 
 buildRetDispatcherST : Nat -> Nat -> ResultFrame -> STVec s Fragment -> List ContRec ->
-                       STNatMap s () -> ST s Fragment
-buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts = do
+                       STNatMap s () -> List (SccMember,UOpId,List UOpId) ->
+                       STNatMap s ReturnPoint -> STVec s Activation -> ST s Fragment
+buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts entries arms evidence = do
   let retTy = resultType result
   dfgArena <- newEmptyFnArenaST (retDispName sccId rtIdx) TUnit 32 (length conts + 4)
   arg <- freshArgST dfgArena retTy Owned
@@ -153,7 +159,10 @@ buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts = do
 
   -- Arm 0: external caller sentinel frame
   rSent <- appendFreshChildRegionST dfgArena 0 RgnSwitchArm [] [] 0
-  storeResultST dfgArena rSent top result vVal
+  stores <- storeResultST dfgArena rSent top result vVal
+  forEachST entries (\(m, call, loads) => whenST (m.index == rtIdx) $ do
+    _ <- pushSTVec evidence (initialActivation dfgArena.fnName rSent result vVal stores m.origName call loads)
+    pure ())
   uConst  <- emitConstUnitST dfgArena rSent
   sentRet <- appendFreshTermST dfgArena 0 TUnit rSent [uConst] InstReturn
   mRs <- lookupRegionST dfgArena rSent
@@ -170,7 +179,7 @@ buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts = do
       mCfg <- readSTVec fnsVec cr.contFnIdx
       inlined <- case mCfg of
         Nothing  => pure False
-        Just cfg => tryInlinePureContST rArm contArgs cfg.graph dfgArena
+        Just cfg => ifST (canInline cr) (tryInlinePureContST rArm contArgs cfg.graph dfgArena) (pure False)
       ifST inlined
         (insertNatMap removedConts cr.contFnIdx ())
         (do tcId <- emitFrameTailCallST dfgArena rArm contArgs cr.contName
@@ -178,6 +187,8 @@ buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts = do
             whenJustST mRn (\rn => putRegionST dfgArena ({ term := tcId } rn)))
       Just arm <- lookupRegionST dfgArena rArm | Nothing => pure ()
       modifySTRef restored (resumeAt arm.term pins)
+      let action = if inlined then Inlined else Continue cr.contName
+      insertNatMap arms cr.tag (Arm dfgArena.fnName rArm action loaded)
       _ <- pushSTVec contArmsVec (cast cr.tag, rArm)
       pure ())
   contArms <- toListSTVec contArmsVec
@@ -192,7 +203,7 @@ buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts = do
   swId <- appendFreshTermST dfgArena 0 TUnit 0 [dispatchTag top] (InstSwitch allArms rDef)
   mR0  <- lookupRegionST dfgArena 0
   whenJustST mR0 (\r0 => putRegionST dfgArena ({ term := swId } r0))
-  pure (Built !(freezeFnArenaST dfgArena) !(readSTRef restored))
+  pure (Built !(freezeFnArenaST dfgArena) !(readSTRef restored) [])
 
 -- 4. A closed accumulator loop can become the worker's entry.
 
@@ -226,13 +237,12 @@ peelAccumLoopInPlaceST frFg =
         let rCap = max 1 rCap0
         inLoopRgnBS <- computeDescRgnsST arena.rgnMap frFg.regions rCap loopR
         inLoopNdBS  <- newSTBitSet nCap
-        removedBS   <- newSTBitSet nCap
         forEachST frFg.regions (\r => do
           inR <- testBitST inLoopRgnBS r.rgnId
           whenST inR (forEachST r.args (setBitST inLoopNdBS . argId)))
         forEachST frFg.nodes (\nd => do
           inR <- testBitST inLoopRgnBS nd.home
-          ifST inR (setBitST inLoopNdBS nd.nodeId) (setBitST removedBS nd.nodeId))
+          whenST inR (setBitST inLoopNdBS nd.nodeId))
         closedRef <- newSTRef True
         forEachST frFg.nodes (\nd => do
           ok0 <- readSTRef closedRef
@@ -265,8 +275,11 @@ peelAccumLoopInPlaceST frFg =
                 putRegionST arena ({ parent := Nothing, kind := RgnFnBody } r))
               (deleteRegionST arena r.rgnId))
           writeSTRef arena.rootRef loopR
-          fgComp <- compactFnArenaST arena removedBS
-          pure (fgComp, Just (initTy, initCv))
+          -- Keep original IDs: call credits are indexed before peeling.
+          forEachST frFg.nodes (\n => do
+            live <- testBitST inLoopNdBS n.nodeId
+            unlessST live (deleteNodeST arena n.nodeId))
+          pure (!(freezeFnArenaST arena), Just (initTy, initCv))
 
 -- 5. Rewrite one cyclic SCC onto the contiguous LIFO frame stack
 
@@ -309,21 +322,108 @@ rewriteFrReturnsST sccId selfMem memMap frFg0 = do
             _ => pure ())))
   freezeFnArenaST arena
 
-countCallsInFn : FnGraph -> Nat
-countCallsInFn fg = go 0 fg.nodes
-  where
-    go : Nat -> List UOpNode -> Nat
-    go acc [] = acc
-    go acc (n :: ns) = go (if n.op == OpCall then S acc else acc) ns
+-- A declaration may be shared by several suffixes. Finish the body before
+-- any predecessor can copy it. Calls in one spine run last-to-first in the
+-- planner: a split preserves the IDs of all preceding statements.
+inCycle : StrMap SccMember -> UOpNode -> Bool
+inCycle members n = case n.instr of
+  InstCall _ fn => isJust (smLookup fn members)
+  _ => False
 
-lowerCyclicSccST : Nat -> List Nat -> LayoutTable -> STVec s Fragment -> STRef s Nat -> STNatMap s () ->
-                   ST s (Either String (Bool, Nat))
-lowerCyclicSccST sccId memberIdxs layouts fnsVec moduleCalls removedConts = do
-  baseLen   <- lenSTVec fnsVec
+splitOrderST : StrMap SccMember -> FnGraph -> ST s (List UOpId)
+splitOrderST members fg = do
+  arena <- loadFnArenaST fg
+  cap <- readSTRef arena.nextRgn
+  fnRet <- computeFnRetRgnsST arena.rgnMap fg.regions cap
+  loops <- computeInLoopRgnsST arena.rgnMap fg.regions cap
+  pending <- newSTIdTable cap (the Nat 0)
+  users <- newSTNatMap cap
+  ready <- newVisitWorklist cap
+  forEachST fg.regions (\r => do
+    let depend : RegionId -> ST s ()
+        depend dest = do
+          modifyIdTable pending r.rgnId S
+          consNatMap users dest r.rgnId
+    forEachST r.decls (depend . snd)
+    forEachST (r.term :: r.stmts) (\u => do
+      Just n <- lookupNodeST arena u | Nothing => pure ()
+      case n.instr of
+        -- The loop's declaration supplies the ownership edge. A backedge
+        -- to an active loop does not introduce another region to split.
+        InstJump to => do
+          Just child <- lookupRegionST arena to | Nothing => pure ()
+          unlessST (child.kind == RgnLoop) (depend to)
+        _ => forEachST (nodeRefRegions n) depend)
+    Z <- readIdTableOr pending r.rgnId 0 | S _ => pure ()
+    _ <- pushWorklist ready r.rgnId
+    pure ())
+  sites <- newSTRef []
+  drainVisitOnce ready (\rid => do
+    Just r <- lookupRegionST arena rid | Nothing => pure ()
+    stage <- testBitST fnRet rid
+    loop <- testBitST loops rid
+    whenST (stage && not loop) $ forEachST (reverse r.stmts) (\u => do
+      Just n <- lookupNodeST arena u | Nothing => pure ()
+      whenST (inCycle members n) (modifySTRef sites (u ::)))
+    parents <- lookupNatMapOr users rid []
+    forEachST parents (\p => do
+      S n <- readIdTableOr pending p 0 | Z => pure ()
+      writeIdTable pending p n
+      whenST (n == 0) $ do
+        _ <- pushWorklist ready p
+        pure ()))
+  pure (reverse !(readSTRef sites))
+
+-- The generated list is indexed by the actual work remaining. No child
+-- can re-enqueue a shared join: both the final worker and every separated
+-- continuation must already be free of ordinary calls to the SCC.
+record Finished (0 members : StrMap SccMember) where
+  constructor Closed
+  body : Fragment
+  0 clear : any (inCycle members) body.graph.nodes = False
+
+finish : (members : StrMap SccMember) -> Fragment -> Either String (Finished members)
+finish members row with (any (inCycle members) row.graph.nodes) proof present
+  _ | True = Left (row.graph.fnName ++ ": unsplit recursive call in continuation")
+  _ | False = Right (Closed row present)
+
+data Pieces : (0 members : StrMap SccMember) -> (0 sites : List UOpId) -> Type where
+  Worker : Finished members -> Pieces members []
+  Resume : ContRec -> Finished members -> Pieces members more -> Pieces members (u :: more)
+
+splitAllST : Nat -> Nat -> Nat -> (members : StrMap SccMember) -> LayoutTable ->
+             (source : FnGraph) -> CallCredits source -> Fragment ->
+             (sites : List UOpId) -> ST s (Either String (Pieces members sites))
+splitAllST _ _ _ members _ _ _ row [] = pure (map Worker (finish members row))
+splitAllST scc tag idx members layouts source credit row (u :: us) = do
+  let reads = prepareReads (\t => isTrackedLayoutTy t layouts) row.graph
+  Right split <- splitOneCyclicCallSiteST scc tag idx members layouts row
+                   (\v => isRight (reads (const False) [v])) source.fnName (destinationPair credit)
+                   (\v => either (Left . show) Right (remainingCredit credit u v)) u
+    | Left e => pure (Left e)
+  let Right cont = finish members split.newContFn | Left e => pure (Left e)
+  Right tail <- splitAllST scc (S tag) (S idx) members layouts source credit split.updatedCaller us
+    | Left e => pure (Left e)
+  pure (Right (Resume split.newContRec cont tail))
+
+installST : STVec s Fragment -> STVec s ContRec -> Pieces members todo -> ST s ()
+installST fs _ (Worker worker) = do
+  _ <- pushSTVec fs worker.body
+  pure ()
+installST fs rows (Resume row cont rest) = do
+  _ <- pushSTVec fs cont.body
+  _ <- pushSTVec rows row
+  installST fs rows rest
+
+lowerCyclicSccST : Nat -> List Nat -> LayoutTable -> STVec s Fragment -> STNatMap s () ->
+                   STVec s (g : FnGraph ** CallCredits g) -> STVec s Activation -> ST s (Either String Nat)
+lowerCyclicSccST sccId memberIdxs layouts fnsVec removedConts sources evidence = do
+  start <- lenSTVec fnsVec
   memsVec   <- newSTVec (max 4 (length memberIdxs))
   frsVec    <- newSTVec (max 4 (length memberIdxs))
   results   <- newSTVec 4
   memMapRef <- newSTRef (the (StrMap SccMember) smEmpty)
+  problem <- newSTRef (the (Maybe String) Nothing)
   forEachST memberIdxs (\fi => do
     mFg <- readSTVec fnsVec fi
     whenJustST mFg (\row => do
@@ -331,96 +431,69 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec moduleCalls removedConts = do
       let frName = fg.fnName ++ "__fr"
       let frBase = { fnName := frName, retTy := TUnit } fg
       (frPeeled, mInit) <- peelAccumLoopInPlaceST frBase
-      (rtIdx, result) <- ensureResultST layouts results fg.retTy
+      Just (rtIdx, result) <- ensureResultST layouts results fg.retTy
+        | Nothing => writeSTRef problem (Just (fg.fnName ++ ": result frame exceeds signed i64"))
       let mem = MkSccMember fi fg.fnName frName fg.params result rtIdx mInit
       _ <- pushSTVec memsVec mem
       _ <- pushSTVec frsVec frPeeled
       modifySTRef memMapRef (smInsert fg.fnName mem)))
+  Nothing <- readSTRef problem | Just err => pure (Left err)
   members <- toListSTVec memsVec
   memMap  <- readSTRef memMapRef
-  workStk   <- newSTVec (max 8 (length members * 2))
-  callsRef  <- newSTRef (the Nat 0)
+  contsVec <- newSTVec 8
   mLen <- lenSTVec memsVec
   forRangeST 0 mLen (\i => do
-    mMem <- readSTVec memsVec i
-    mFr  <- readSTVec frsVec i
-    case (mMem, mFr) of
-      (Just mem, Just fr) => do
-        fr1 <- rewriteFrReturnsST sccId mem memMap fr
-        modifySTRef callsRef (+ countCallsInFn fr1)
-        frIdx <- pushSTVec fnsVec (plain fr1)
-        _ <- pushSTVec workStk frIdx
-        pure ()
-      _ => pure ())
-  -- Only wrappers replace functions below baseLen. Splits mutate the
-  -- appended suffix, so a rollback leaves the original count intact.
-  baseCalls <- readSTRef moduleCalls
-  frCalls <- readSTRef callsRef
-  let totalCallBound = S (16 * (baseCalls + frCalls) + 4 * length members + 64)
-  contsVec   <- newSTVec 8
-  nextTagRef <- newSTRef (the Nat 1)
-  problem <- newSTRef (the (Maybe String) Nothing)
-  whileFuelST totalCallBound $ do
-    mIdx <- popSTVec workStk
-    case mIdx of
-      Nothing => pure False
-      Just fIdx => do
-        Just row <- readSTVec fnsVec fIdx
-          | Nothing => do writeSTRef problem (Just "missing recursive worker"); pure False
-        newContIdx <- lenSTVec fnsVec
-        nextTag <- readSTRef nextTagRef
-        let reads = prepareReads (\t => isTrackedLayoutTy t layouts) row.graph
-        Right mRes <- splitOneCyclicCallSiteST sccId nextTag newContIdx memMap layouts row
-                        (\u => isRight (reads (const False) [u]))
-          | Left err => do writeSTRef problem (Just err); pure False
-        whenJustST mRes (\res => do
-          _ <- replaceSTVec fnsVec fIdx res.updatedCaller
-          _ <- pushSTVec fnsVec res.newContFn
-          _ <- pushSTVec contsVec res.newContRec
-          writeSTRef nextTagRef (S nextTag)
-          _ <- pushSTVec workStk newContIdx
-          _ <- pushSTVec workStk fIdx
-          pure ())
-        pure True
+    Nothing <- readSTRef problem | Just _ => pure ()
+    Just mem <- readSTVec memsVec i | Nothing => writeSTRef problem (Just "missing SCC member")
+    Just fr <- readSTVec frsVec i | Nothing => writeSTRef problem (Just "missing frame worker")
+    Just (source ** credit) <- readSTVec sources mem.fnIdx
+      | Nothing => writeSTRef problem (Just "missing original call credits")
+    worker <- rewriteFrReturnsST sccId mem memMap fr
+    order <- splitOrderST memMap worker
+    next <- lenSTVec contsVec
+    idx <- lenSTVec fnsVec
+    Right code <- splitAllST sccId (S next) idx memMap layouts source credit (plain worker) order
+      | Left err => writeSTRef problem (Just err)
+    installST fnsVec contsVec code)
   Nothing <- readSTRef problem | Just err => pure (Left err)
-  Z <- lenSTVec workStk | S _ => pure (Left ("unfinished frame splits in SCC " ++ show sccId))
-  contCnt <- lenSTVec contsVec
-  ifST (contCnt == 0)
-    (do curLen <- lenSTVec fnsVec
-        forRangeST baseLen curLen (\_ => do _ <- popSTVec fnsVec; pure ())
-        pure (Right (False, 0)))
-    (do forEachST members (\m => do
-          ew <- buildEntryWrapperST m
-          prev <- replaceSTVec fnsVec m.fnIdx (plain ew)
-          whenJustST prev (\old =>
-            modifySTRef moduleCalls (\n => minus n (countCallsInFn old.graph) + countCallsInFn ew)))
-        conts  <- toListSTVec contsVec
-        retCnt <- lenSTVec results
-        forRangeST 0 retCnt (\rtIdx => do
-          mRt <- readSTVec results rtIdx
-          whenJustST mRt (\rt => do
-            disp <- buildRetDispatcherST sccId rtIdx rt fnsVec conts removedConts
-            _ <- pushSTVec fnsVec disp
-            pure ()))
-        -- A continuation can copy a shared join. Count the final suffix
-        -- directly, including continuations retained until compaction.
-        kept <- readSTRef moduleCalls
-        totalCalls <- foldSTVecFrom baseLen (\n, _, row => n + countCallsInFn row.graph) kept fnsVec
-        writeSTRef moduleCalls totalCalls
-        pure (Right (True, contCnt)))
+  end <- lenSTVec fnsVec
+  conts <- toListSTVec contsVec
+  wrappers <- mapListST (\m => do
+    (ew, site, loads) <- buildEntryWrapperST m
+    _ <- replaceSTVec fnsVec m.fnIdx (plain ew)
+    pure (m,site,loads)) members
+  arms <- newSTNatMap (S (length conts))
+  retCnt <- lenSTVec results
+  forRangeST 0 retCnt (\rtIdx => do
+    Just rt <- readSTVec results rtIdx | Nothing => pure ()
+    disp <- buildRetDispatcherST sccId rtIdx rt fnsVec conts removedConts wrappers arms evidence
+    _ <- pushSTVec fnsVec disp
+    pure ())
+  -- A shared join can duplicate a physical save, but all copies resolve
+  -- to the same typed dispatcher arm. Key the receipts by actual terminal.
+  forRangeST start end (\i => do
+    Just row <- readSTVec fnsVec i | Nothing => writeSTRef problem (Just "missing split worker")
+    forEachST row.loans (\grant => do
+      Just act <- activationST arms row.graph.fnName grant
+        | Nothing => writeSTRef problem (Just "missing frame return arm")
+      _ <- pushSTVec evidence act
+      pure ()))
+  Nothing <- readSTRef problem | Just err => pure (Left err)
+  pure (Right (length conts))
 
 -- 6. Top-level frame-cycle planning
 
 ||| Plan and lower every non-tail recursive call cycle onto the contiguous LIFO
 ||| frame stack (`OpFrameOp` + `NF_MUST_TAIL` + `NF_FRAME_STACK`).
 public export
-runFrameCyclePlanningWithStats : UIRModule -> (layouts : LayoutTable) ->
+runFrameCyclePlanningWithStats : (source : UIRModule) -> (layouts : LayoutTable) -> Counted source ->
   Either String (m : UIRModule ** (FrameStats, FrameLoans m layouts))
-runFrameCyclePlanningWithStats mod0 layouts = runST (\s => do
+runFrameCyclePlanningWithStats mod0 layouts counted = runST (\s => do
   cg           <- computeCallGraphST {s} mod0
   scratchBS    <- newSTBitSet (max 1 cg.nFns)
   fnsVec       <- fromListSTVec (map plain mod0.fns)
-  moduleCalls  <- newSTRef (foldl (\n, fg => n + countCallsInFn fg) 0 mod0.fns)
+  sources      <- fromListSTVec (countedRows counted)
+  evidence     <- newSTVec 4
   removedConts <- newSTNatMap (max 16 cg.nFns)
   sccIdRef     <- newSTRef (the Nat 0)
   cyclesRef    <- newSTRef (the Nat 0)
@@ -431,12 +504,11 @@ runFrameCyclePlanningWithStats mod0 layouts = runST (\s => do
     hasNt <- sccHasIntraNonTailST cg scratchBS scc
     whenST hasNt $ do
       sccId <- readSTRef sccIdRef
-      Right (ok, added) <- lowerCyclicSccST sccId scc layouts fnsVec moduleCalls removedConts
+      Right added <- lowerCyclicSccST sccId scc layouts fnsVec removedConts sources evidence
         | Left err => writeSTRef failure (Just err)
-      whenST ok $ do
-        writeSTRef sccIdRef (S sccId)
-        modifySTRef cyclesRef S
-        modifySTRef opsRef (+ added))
+      writeSTRef sccIdRef (S sccId)
+      modifySTRef cyclesRef S
+      modifySTRef opsRef (+ added))
   Nothing <- readSTRef failure | Just err => pure (Left err)
   totalFns <- lenSTVec fnsVec
   outVec   <- newSTVec totalFns
@@ -448,11 +520,6 @@ runFrameCyclePlanningWithStats mod0 layouts = runST (\s => do
   rows <- toListSTVec outVec
   cycles   <- readSTRef cyclesRef
   ops      <- readSTRef opsRef
+  acts     <- toListSTVec evidence
   pure (Right (MkUIRModule mod0.entryName mod0.sums (map graph rows) **
-               (MkFrameStats cycles ops, Delivered rows Refl))))
-
-public export
-runFrameCyclePlanning : UIRModule -> LayoutTable -> Either String UIRModule
-runFrameCyclePlanning mod layouts = do
-  (result ** _) <- runFrameCyclePlanningWithStats mod layouts
-  Right result
+               (MkFrameStats cycles ops, Delivered acts rows Refl))))
