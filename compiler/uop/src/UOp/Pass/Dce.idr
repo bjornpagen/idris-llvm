@@ -130,18 +130,14 @@ pushIfInTbl tbl wl k = do ok <- containsNatMap tbl k; whenST ok (do _ <- pushWor
 public export
 dceAndCompactFn : TypeEnv -> CallPermissions -> FnGraph -> (FnGraph, Nat)
 dceAndCompactFn tenv permit fg =
-  let nodeIds = idExtent (.nodeId) fg.nodes 0
+  let definitions = concatMap (\r => map (Argument r.rgnId) r.args) fg.regions ++ map Result fg.nodes
+      nodeIds = idExtent defId definitions 0
       regionIds = idExtent (.rgnId) fg.regions (S fg.root)
       nCap = nodeIds.extent
       rCap = regionIds.extent
   in runST (\s => do
-       nodeTbl <- newSTNatMap {s} nCap; rgnTbl <- newSTNatMap rCap; rgnDefStmt <- newSTNatMap rCap
-       forEachST fg.nodes (\nd => do
-         insertNatMap nodeTbl nd.nodeId nd
-         case nd.instr of
-           InstJoin jr => insertNatMap rgnDefStmt jr nd.nodeId
-           InstLoop lr => insertNatMap rgnDefStmt lr nd.nodeId
-           _           => pure ())
+       nodeTbl <- newSTNatMap {s} nCap; rgnTbl <- newSTNatMap rCap
+       forEachST definitions (\d => insertNatMap nodeTbl (defId d) d)
        forEachST fg.regions (\rn => insertNatMap rgnTbl rn.rgnId rn)
        nodeWL <- newVisitWorklist nCap; rgnWL <- newVisitWorklist rCap
        pushIfInTbl rgnTbl rgnWL fg.root
@@ -149,50 +145,50 @@ dceAndCompactFn tenv permit fg =
          mr <- popVisitOnce rgnWL
          case mr of
            Just r => do
-             mdef <- lookupNatMap rgnDefStmt r; whenJustST mdef (pushIfInTbl nodeTbl nodeWL)
              mrn <- lookupNatMap rgnTbl r
              whenJustST mrn (\rn => do
-               forEachST rn.params (pushIfInTbl nodeTbl nodeWL)
+               -- A reachable block retains its full incoming signature.
+               -- Only transfers, never declarations, activate another block.
+               forEachST rn.args (pushIfInTbl nodeTbl nodeWL . argId)
                pushIfInTbl nodeTbl nodeWL rn.term
                forEachST rn.stmts (\sId => do
-                 mnd <- lookupNatMap nodeTbl sId
-                 whenJustST mnd (\nd =>
-                   case nd.op of
-                     OpJoin => pure (); OpLoop => pure ()
-                     _ => whenST (isMustKeepStmt tenv permit nd) (do _ <- pushWorklist nodeWL sId; pure ()))))
+                 Just (Result nd) <- lookupNatMap nodeTbl sId | _ => pure ()
+                 whenST (isMustKeepStmt tenv permit nd) (do _ <- pushWorklist nodeWL sId; pure ())))
              pure True
            Nothing => do
              mn <- popVisitOnce nodeWL
              case mn of
                Just u => do
-                 mnd <- lookupNatMap nodeTbl u
-                 whenJustST mnd (\nd => do
-                   forEachST nd.src (pushIfInTbl nodeTbl nodeWL)
-                   forEachST (nodeRefRegions nd) (pushIfInTbl rgnTbl rgnWL))
+                 Just (Result nd) <- lookupNatMap nodeTbl u | _ => pure True
+                 forEachST nd.src (pushIfInTbl nodeTbl nodeWL)
+                 forEachST (nodeRefRegions nd) (pushIfInTbl rgnTbl rgnWL)
                  pure True
                Nothing => pure False)
        let liveN = visitedSet nodeWL; liveR = visitedSet rgnWL
-       nodes <- rankLive (.nodeId) fg.nodes nodeIds liveN
+       nodes <- rankLive defId definitions nodeIds liveN
        regions <- rankLive (.rgnId) fg.regions regionIds liveR
        let node = relocate nodes.ranks
            region = relocate regions.ranks
-       newNodes <- mapReverseST (\nd => do
+       newNodes <- foldlM (\acc, d => do
+         Result nd <- pure d | Argument _ _ => pure acc
          nid <- node nd.nodeId; hm <- region nd.home
          ss <- mapListDceST node nd.src
          instr <- traverseInstrRegions region nd.instr
-         pure (MkUOpNode nid nd.flags nd.ty hm ss instr)) nodes.newest
+         pure (MkUOpNode nid nd.flags nd.ty hm ss instr :: acc)) [] nodes.newest
        newRgns <- mapReverseST (\rn => do
          rid <- region rn.rgnId
          par <- case rn.parent of Nothing => pure Nothing; Just p => map Just (region p)
-         ps <- mapListDceST node rn.params
-         stRev <- newSTRef (the (List UOpId) [])
-         forEachST rn.stmts (\sId => do
-           alive <- testBitST liveN sId
-           whenST alive (do s' <- node sId; modifySTRef stRev (s' ::)))
-         ss <- map reverse (readSTRef stRev); tm <- node rn.term
-         pure (MkRegionNode rid par rn.kind ps ss tm)) regions.newest
+         ps <- mapListDceST (traverseBlockArg node) rn.args
+         kept <- expandStmtsST (\u => do
+           live <- testBitST liveN u
+           ifST live (map singleton (node u)) (pure [])) rn
+         ds <- foldlM (\acc, (at, r) => do
+           live <- testBitST liveR r
+           ifST live (do r' <- region r; pure ((at, r') :: acc)) (pure acc)) [] kept.decls
+         tm <- node rn.term
+         pure (MkRegionNode rid par rn.kind ps (reverse ds) kept.stmts tm)) regions.newest
        newRoot <- region fg.root
-       pure (MkFnGraph fg.fnName fg.params fg.retTy newRoot newNodes newRgns, minus (length fg.nodes) nodes.count))
+       pure (MkFnGraph fg.fnName fg.retTy newRoot newNodes newRgns, minus (length definitions) nodes.count))
 
 -- Cold-branch constructor sinking backed by `STNatMap` + `STBitSet` + `STVec`
 
@@ -257,7 +253,7 @@ trySinkConST rFuel r seen depth users nTbl rTbl cid = do
         ifST (dst == r) (pure False) (do
           Just drn <- lookupNatMap rTbl dst | Nothing => pure False
           insertNatMap nTbl cid (rehomeNode dst cnd)
-          insertNatMap rTbl dst (withRegionStmts (cid :: drn.stmts) drn)
+          insertNatMap rTbl dst (insertBindings drn (cid :: drn.stmts))
           pure True))
     _ => pure False
 
@@ -268,8 +264,8 @@ sinkConToUses : FnGraph -> FnGraph
 sinkConToUses fg =
   if length fg.regions < 2 || null fg.nodes || any (\nd => isMemOrHoleOp nd.op) fg.nodes then fg
   else
-    let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes
-        rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
+    let nCap = definitionCapacity fg
+        rCap = regionCapacity fg
         rFuel = S (length fg.regions)
     in runST (\s => do
          nTbl <- newSTNatMap {s} nCap; rTbl <- newSTNatMap rCap; users <- newSTNatMap nCap; children <- newSTNatMap rCap
@@ -302,6 +298,6 @@ sinkConToUses fg =
                    unlessST sunk (modifySTRef keptRef (cid ::)))
                  kept <- readSTRef keptRef
                  mrnNow <- lookupNatMap rTbl r
-                 whenJustST mrnNow (\rnNow => insertNatMap rTbl r (withRegionStmts kept rnNow)))))
+                 whenJustST mrnNow (\rnNow => insertNatMap rTbl r (retainBindings rnNow kept)))))
            ns' <- valuesNatMap nTbl; rs' <- valuesNatMap rTbl
            pure (withGraphBody ns' rs' fg)))

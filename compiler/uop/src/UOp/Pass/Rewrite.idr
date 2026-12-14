@@ -57,7 +57,7 @@ addRewriteStats a b = MkRewriteStats
 
 record RwST (0 s : Type) where
   constructor MkRwST
-  tenv : TypeEnv; nodes : STNatMap s UOpNode; rgns : STNatMap s RegionNode
+  tenv : TypeEnv; nodes : STNatMap s UOpNode; args : STNatMap s BlockArg; rgns : STNatMap s RegionNode
   rgnCap : Nat; nextId : STRef s UOpId; aliases : STNatMap s UOpId
   resetTargets : STBitSet s; pureDone : STNatMap s ()
   foldedRef, csedRef, guardsRef, switchesRef : STRef s Nat
@@ -162,13 +162,11 @@ mutual
     ifST done
       (do ms <- lookupVarDbm dbm u; whenST (isNothing ms) (recordFactsSt st dbm u); pure (u, sc))
       (do Just nd <- lookupNatMap st.nodes u | Nothing => pure (u, sc)
-          ifST (not (nodeCanHashCons nd)) (pure (u, sc)) (do
+          ifST (not (floatingRecipe nd)) (pure (u, sc)) (do
             (rSrc, sc1) <- resolvePureListST fuel sc dbm nd.src st
             let nd1 = withNodeSrc rSrc nd; domSc = dominatingScopesFor nd1.home sc1
             insertNatMap st.nodes u nd1
-            simp <- ifST (isPureExtNode nd1)
-                      (map (maybe SimpNone (SimpConst nd1.ty)) (tryFoldExtCallST st nd1))
-                      (simplifyPureST st domSc nd1)
+            simp <- simplifyPureST st domSc nd1
             case simp of
               SimpAlias targetRaw => do target <- foldToAliasST st dbm u targetRaw; pure (target, sc1)
               SimpConst _ cv      => do cid <- foldToConstST st dbm nd1.home u cv; pure (cid, sc1)
@@ -236,9 +234,9 @@ checkConEtaST st nd = do
     Just base <- matchFields sid cid 0 Nothing nd.src | Nothing => pure Nothing
     let Just fs = lookupCtorFields st.tenv sid cid | Nothing => pure Nothing
     ifST (null fs || length nd.src /= length fs) (pure Nothing) (do
-      Just bnd <- lookupNatMap st.nodes base | Nothing => pure Nothing
-      let holed = case bnd.instr of InstCon _ _ bm => bm /= 0; _ => False
-      pure (if bnd.ty == nd.ty && not holed then Just base else Nothing)))
+      Just ty <- lookupValueTyST st.nodes st.args base | Nothing => pure Nothing
+      holed <- map (maybe False (\b => case b.instr of InstCon _ _ bm => bm /= 0; _ => False)) (lookupNatMap st.nodes base)
+      pure (if ty == nd.ty && not holed then Just base else Nothing)))
   where
     matchFields : Nat -> Nat -> Nat -> Maybe UOpId -> List UOpId -> ST s (Maybe UOpId)
     matchFields _ _ _ base [] = pure base
@@ -263,23 +261,10 @@ rehomeArmIntoST armR curR st = do
   forRangeST 0 st.rgnCap (\rid => do
     mrn <- lookupNatMap st.rgns rid; whenJustST mrn (\rn => whenST (rn.parent == Just armR) (insertNatMap st.rgns rid (reparentRegion (Just curR) rn))))
 
-stmtChildRegions : UOpNode -> List (RegionId, Bool)
-stmtChildRegions nd =
-  case nd.instr of
-    InstJoin r          => [(r, False)]
-    InstLoop r          => [(r, False)]
-    InstLambda _ r      => [(r, True)]
-    InstMemoDelay _ r   => [(r, True)]
-    InstArrayBuild _ r  => [(r, False)]
-    InstRange _ r       => [(r, False)]
-    InstReduce _ r      => [(r, False)]
-    InstArrayUpdate r   => [(r, True)]
-    _                   => []
-
-finalizeRgnST : RegionId -> List UOpId -> UOpId -> RwST s -> ST s ()
-finalizeRgnST rid kRev tId st = do
-  mrn <- lookupNatMap st.rgns rid
-  whenJustST mrn (\rn => insertNatMap st.rgns rid (withRegionStmtsTerm (reverse kRev) tId rn))
+finalizeRgnST : RegionId -> List SpineItem -> UOpId -> RwST s -> ST s ()
+finalizeRgnST rid rev term st = do
+  Just rn <- lookupNatMap st.rgns rid | Nothing => pure ()
+  insertNatMap st.rgns rid (withSpine ({term := term} rn) (reverse rev))
 
 -- Scoped forward region walk with O(1) `STDbm` scope rollback
 
@@ -338,24 +323,23 @@ mutual
                         _ => sc1
             pure (Just sid, sc2)
       _ => do
-        forEachST (stmtChildRegions nd1) (\(childR, isIso) =>
-          withChildRegionZoneST isIso dbm (\cDbm =>
-            rewriteRegionST rgnFuel childR (if isIso then [] else barrierHeapReads sc1) cDbm st))
+        forEachST (childRegionsOfNode nd1) $ \childR => do
+          Just child <- lookupNatMap st.rgns childR | Nothing => pure ()
+          let iso = isIsolatedKind child.kind
+          withChildRegionZoneST iso dbm (\cDbm =>
+            rewriteRegionST rgnFuel childR (if iso then [] else barrierHeapReads sc1) cDbm st)
         recordFactsSt st dbm sid
         pure (Just sid, if nodeInvalidatesHeapReads nd1 then barrierHeapReads sc1 else sc1)
 
-  rewriteStmtListST : Nat -> RegionId -> List UOpId -> ScopeStack -> STDbm s -> RwST s -> ST s (List UOpId, ScopeStack)
-  rewriteStmtListST _ _ [] sc _ _ = pure ([], sc)
-  rewriteStmtListST rgnFuel curR (s :: ss) sc dbm st = do
-    (kept, sc1) <- rewriteStmtST rgnFuel curR s sc dbm st
-    (rest, sc2) <- rewriteStmtListST rgnFuel curR ss sc1 dbm st
-    pure (maybe rest (:: rest) kept, sc2)
-
-  rewriteRegionTailST : Nat -> RegionId -> List UOpId -> List UOpId -> UOpId -> ScopeStack -> STDbm s -> RwST s -> ST s ()
-  rewriteRegionTailST Z curR keptRev _ termId _ _ st = finalizeRgnST curR keptRev termId st
-  rewriteRegionTailST (S rgnFuel) curR keptRev pendingStmts termId sc dbm st = do
-    (newKept, sc1) <- rewriteStmtListST rgnFuel curR pendingStmts sc dbm st
-    let keptRev1 = reverse newKept ++ keptRev
+  rewriteRegionTailST : Nat -> RegionId -> List SpineItem -> List SpineItem -> UOpId -> ScopeStack -> STDbm s -> RwST s -> ST s ()
+  rewriteRegionTailST Z curR rev rest termId _ _ st = finalizeRgnST curR (reverseOnto rev rest) termId st
+  rewriteRegionTailST (S fuel) curR rev (Execute u :: rest) termId sc dbm st = do
+    (kept, next) <- rewriteStmtST fuel curR u sc dbm st
+    rewriteRegionTailST (S fuel) curR (maybe rev (\v => Execute v :: rev) kept) rest termId next dbm st
+  rewriteRegionTailST (S fuel) curR rev (Declare child :: rest) termId sc dbm st = do
+    withDbmScope dbm (rewriteRegionST fuel child (barrierHeapReads sc) dbm st)
+    rewriteRegionTailST (S fuel) curR (Declare child :: rev) rest termId sc dbm st
+  rewriteRegionTailST (S rgnFuel) curR keptRev1 [] termId sc1 dbm st = do
     Just tn <- lookupNatMap st.nodes termId | Nothing => pure ()
     pFuel <- map S (readSTRef st.nextId)
     (rSrc, sc2) <- resolvePureListST pFuel sc1 dbm tn.src st
@@ -368,34 +352,32 @@ mutual
           Just k => do
             let targetArm = lookupSwitchArm arms defR k
             Just armRn <- lookupNatMap st.rgns targetArm | Nothing => finalizeRgnST curR keptRev1 termId st
-            ifST (not (null armRn.params)) (finalizeRgnST curR keptRev1 termId st) (do
+            Right body <- pure (orderedSpine armRn) | Left _ => finalizeRgnST curR keptRev1 termId st
+            ifST (not (null armRn.args)) (finalizeRgnST curR keptRev1 termId st) (do
               modifySTRef st.switchesRef S; rehomeArmIntoST targetArm curR st
-              rewriteRegionTailST rgnFuel curR keptRev1 armRn.stmts armRn.term sc2 dbm st)
+              rewriteRegionTailST rgnFuel curR keptRev1 body armRn.term sc2 dbm st)
           Nothing => do
             finalizeRgnST curR keptRev1 termId st
-            let scrutIsBool = case msn of Just sn => sn.ty == TBool; Nothing => False
+            ty <- lookupValueTyST st.nodes st.args scrut
+            let scrutIsBool = ty == Just TBool
             forEachST (switchEntries arms defR) (\(armR, fact) => do
               pF <- map S (readSTRef st.nextId)
               withSwitchEntryST pF st.nodes st.aliases dbm scrut scrutIsBool fact (rewriteRegionST rgnFuel armR sc2 dbm st))
-      (InstWait resR canR, _) => do
-        finalizeRgnST curR keptRev1 termId st
-        let scB = barrierHeapReads sc2
-        withDbmScope dbm (rewriteRegionST rgnFuel resR scB dbm st)
-        withDbmScope dbm (rewriteRegionST rgnFuel canR scB dbm st)
       _ => finalizeRgnST curR keptRev1 termId st
 
   rewriteRegionST : Nat -> RegionId -> ScopeStack -> STDbm s -> RwST s -> ST s ()
   rewriteRegionST Z _ _ _ _ = pure ()
   rewriteRegionST (S rgnFuel) curR sc dbm st = do
     Just rn <- lookupNatMap st.rgns curR | Nothing => pure ()
-    rewriteRegionTailST (S rgnFuel) curR [] rn.stmts rn.term (pushScopeLayer curR (isIsolatedRgnKind rn.kind) sc) dbm st
+    Right body <- pure (orderedSpine rn) | Left _ => pure ()
+    rewriteRegionTailST (S rgnFuel) curR [] body rn.term (pushScopeLayer curR (isIsolatedKind rn.kind) sc) dbm st
 
 -- Public entry points
 
 rewriteFnWithPermissions : TypeEnv -> CallPermissions -> FnGraph -> (FnGraph, RewriteStats)
 rewriteFnWithPermissions tenv permit fg =
-  let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes
-      rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
+  let nCap = definitionCapacity fg
+      rCap = regionCapacity fg
       (fg1, stRaw) = runST (\s => do
         nodes <- newSTNatMap {s} nCap; rgns <- newSTNatMap rCap; aliases <- newSTNatMap nCap; pDone <- newSTNatMap nCap
         rsts <- newSTBitSet nCap; nextRef <- newSTRef nCap
@@ -404,7 +386,8 @@ rewriteFnWithPermissions tenv permit fg =
           insertNatMap nodes nd.nodeId nd
           case (nd.instr, nd.src) of (InstReset, x :: _) => setBitST rsts x; _ => pure ())
         forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
-        let st = MkRwST tenv nodes rgns rCap nextRef aliases rsts pDone fRef cRef gRef sRef
+        args <- argumentTableST nCap fg.regions
+        let st = MkRwST tenv nodes args rgns rCap nextRef aliases rsts pDone fRef cRef gRef sRef
         dbm <- newSTDbm
         rewriteRegionST (S (S (length fg.regions))) fg.root [] dbm st
         rawNodes <- valuesNatMap nodes

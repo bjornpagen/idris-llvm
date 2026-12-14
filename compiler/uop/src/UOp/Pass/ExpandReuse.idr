@@ -1,9 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Lean 4 `ExpandResetReuse` + `FP^2` Selective Field Reuse (`expandResetReuse`)
-||| over the closed 45-op UOp IR (zero new opcodes) backed by flat O(1)
-||| `Linear.ST` arenas (`EditST`), unified pipeline driver, hot-path metrics,
-||| and the strict specialized Perceus linear ownership verifier.
+||| Expand reset/reuse and check its branch-local ownership transfers.
 module UOp.Pass.ExpandReuse
 
 import Data.Bits
@@ -59,7 +56,7 @@ popcount64 = cast . countBits64
 
 isSafeFlatStmt : UOpId -> UOpNode -> Bool
 isSafeFlatStmt xId nd = not (elem xId nd.src) && case nd.op of
-  OpLoop => False; OpJoin => False; OpReset => False; OpWait => False; OpLambda => False
+  OpReset => False; OpLambda => False
   OpMemoDelay => False; OpArrayBuild => False; OpRange => False; OpReduce => False; OpArrayUpdate => False; _ => True
 
 collectMidPuresST : EditST s -> RegionId -> List UOpId -> ST s (List UOpNode)
@@ -140,7 +137,7 @@ findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
     trySameRegion : UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId -> List FieldDupGroup -> List UOpId -> ST s (Maybe ExpandPlan)
     trySameRegion resetId xId kt pre after absGrps absIds = do
       mFound <- scanReuse resetId [] after
-      maybe (pure Nothing) (\(midIds, rNd, postIds) => ifST (length midIds > 24) (pure Nothing) (case rNd.arg of
+      maybe (pure Nothing) (\(midIds, rNd, postIds) => ifST (any (\(pos, _) => pos > length pre && pos <= S (length pre + length midIds)) rn.decls) (pure Nothing) (case rNd.arg of
         ArgReuse rSid rCid _ => do
           midNodes <- lookupNodesST st midIds
           ifST (not (all (isSafeFlatStmt xId) midNodes)) (pure Nothing) (do
@@ -156,14 +153,13 @@ findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
     tryCrossSubtree : UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId -> List FieldDupGroup -> List UOpId -> ST s (Maybe ExpandPlan)
     tryCrossSubtree resetId xId kt pre midIds absGrps absIds = do
       mtNd <- nodeAtST st rn.term
-      maybe (pure Nothing) (\tNd => ifST (tNd.op /= OpSwitch || length midIds > 16) (pure Nothing) (do
+      maybe (pure Nothing) (\tNd => ifST (tNd.op /= OpSwitch || any (\(pos, _) => pos > length pre) rn.decls) (pure Nothing) (do
         midNodes <- lookupNodesST st midIds
         (descSet, descRgns) <- subtreeST st rCap (childRegionsOfNode tNd)
         let True = length descRgns <= 12 && all (isSafeFlatStmt xId) midNodes | False => pure Nothing
         descNodes <- regionNodesST st descRgns
         midPures <- collectMidPuresST st rn.rgnId (resetId :: midIds)
         let shapeOk = all (\r => r.kind == RgnSwitchArm || r.kind == RgnJoin) descRgns
-                   && all (\n => n.op /= OpWait && n.op /= OpLoop) descNodes
                    && any (\n => n.op == OpReuse && case n.src of (t :: _) => t == resetId; _ => False) descNodes
                    && (length midNodes + length midPures + length descNodes + 1) <= 48
         ifST (not shapeOk) (pure Nothing) (do
@@ -198,7 +194,7 @@ setupHotColdST : LayoutTable -> RegionId -> UOpId -> KnownTag -> List UOpId -> L
                  List UOpId -> RegionId -> RegionId -> EditST s -> ST s (List UOpId, UOpId, UOpId, List UOpId, Nat, List UOpId)
 setupHotColdST layouts curR xId kt pre absGrps absIds hotR coldR st = do
   nCap <- nodeBoundST st; absBits <- newSTBitSet nCap; forEachST absIds (setBitST absBits)
-  preKeep <- filterNotBitST absBits pre; preAnc <- anchorCellFieldsST st curR xId kt preKeep
+  preAnc <- filterNotBitST absBits pre
   existingF <- anchoredFieldsOfCellST st xId kt preAnc; uniqNd <- freshStmtNodeST st 0 TBool curR [xId] InstIsUnique
   (tokHot, hotPfx, _, savedHot) <- emitHotUnpackPrefixST layouts xId kt absGrps existingF hotR st
   coldPfx <- emitColdUnsharePrefixST xId absGrps coldR st; pure (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx)
@@ -212,17 +208,18 @@ applySameRegionST layouts rn resetId reuseId xId kt pre midIds tail absGrps absI
   uMask <- computeUnchangedMaskST st xId kt rSid rCid rFields
   let reuseFl = nfReuseKnownNonNull .|. (if rSid == kt.sumId && rCid == kt.ctorId then nfReuseSameCtor else 0)
   joinR <- freshRgnIdST st; hotR <- freshRgnIdST st; coldR <- freshRgnIdST st
-  joinNd <- freshStmtNodeST st 0 TUnit curR [] (InstJoin joinR); resParam <- freshParamNodeST st (TSum rSid) joinR 0 Owned
+  u <- freshNodeIdST st
+  let resParam = MkBlockArg u 0 (TSum rSid) Owned
   (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps absIds hotR coldR st
   nMapH <- cloneFlatSliceST hotR (midPures ++ midNodes) [(resetId, tokHot)] st; hFields <- remapIdsST nMapH rFields; hMids <- remapIdsST nMapH midIds
   resHot <- freshStmtNodeST st reuseFl (TSum rSid) hotR (tokHot :: hFields) (InstReuse rSid rCid uMask); jmpH <- freshTermNodeST st 0 TUnit hotR [resHot] (InstJump joinR)
-  putRgnST st (mkChildRegion hotR curR RgnSwitchArm [] (hotPfx ++ hMids ++ [resHot]) jmpH)
+  putRgnST st (MkRegionNode hotR (Just curR) RgnSwitchArm [] [] (hotPfx ++ hMids ++ [resHot]) jmpH)
   nMapC <- cloneFlatSliceST coldR (midPures ++ midNodes) [] st; cFields <- remapIdsST nMapC rFields; cMids <- remapIdsST nMapC midIds
   resCold <- freshStmtNodeST st 0 (TSum rSid) coldR cFields (InstCon rSid rCid 0); jmpC <- freshTermNodeST st 0 TUnit coldR [resCold] (InstJump joinR)
-  putRgnST st (mkChildRegion coldR curR RgnSwitchArm [] (coldPfx ++ cMids ++ [resCold]) jmpC)
+  putRgnST st (MkRegionNode coldR (Just curR) RgnSwitchArm [] [] (coldPfx ++ cMids ++ [resCold]) jmpC)
   swId <- freshTermNodeST st 0 TUnit curR [uniqNd] (InstSwitch [(1, hotR)] coldR)
   moveTailToJoinST tail joinR (Just (reuseId, resParam)) st
-  putRgnST st ({ stmts := preAnc ++ [joinNd, uniqNd], term := swId } rn)
+  putRgnST st (branchAt rn tail preAnc joinR uniqNd swId)
   delNodesST st (resetId :: reuseId :: absIds ++ midIds ++ map (.nodeId) midPures)
   pure (MkExpandReuseStats 1 1 0 1 savedHot (popcount64 uMask) 1)
 
@@ -234,6 +231,7 @@ cloneSubtreeArmST isHot resetId xId kt curR armR midPures midIds termNd descRgns
   let skipCold : UOpNode -> Bool; skipCold n = not isHot && n.op == OpDrop && n.arg == ArgDrop DropMaybeToken && n.src == [resetId]
       keptNodes = filter (not . skipCold) (midPures ++ midNodes ++ [termNd] ++ descNodes)
   nMap <- fromListNatMap nCap (if isHot then [(resetId, tokHot)] else []); allocNodeIdsST keptNodes nMap st
+  forEachST descRgns (\r => forEachST r.args (\a => do u <- freshNodeIdST st; insertNatMap nMap a.argId u))
   skRef <- newSTRef (the Nat 0); cnRef <- newSTRef (the Nat 0)
   forEachST keptNodes (\nd => do
     nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; hm <- lookupNatMapOr rMap nd.home nd.home
@@ -251,12 +249,16 @@ cloneSubtreeArmST isHot resetId xId kt curR armR midPures midIds termNd descRgns
         (putNodeST st (mkStmtNode nid 0 nd.ty hm [tokHot] (InstDrop DropToken)).node) copyNode
       _ => copyNode)
   mids' <- remapIdsST nMap midIds; tm' <- lookupNatMapOr nMap termNd.nodeId termNd.nodeId
-  putRgnST st (mkChildRegion armR curR RgnSwitchArm [] (pfxStmts ++ mids') tm')
+  putRgnST st (MkRegionNode armR (Just curR) RgnSwitchArm [] [] (pfxStmts ++ mids') tm')
   forEachST descRgns (\r => do
     nr <- lookupNatMapOr rMap r.rgnId r.rgnId; par <- maybe (pure armR) (\p => lookupNatMapOr rMap p p) r.parent
-    ps' <- remapIdsST nMap r.params; rtm' <- lookupNatMapOr nMap r.term r.term; keptS <- newSTVec (length r.stmts)
-    forEachST r.stmts (\u => do mu <- nodeAtST st u; unlessST (maybe False skipCold mu) (do u' <- lookupNatMapOr nMap u u; _ <- pushSTVec keptS u'; pure ()))
-    ss' <- toListSTVec keptS; putRgnST st (mkChildRegion nr par r.kind ps' ss' rtm'))
+    args <- traverse (traverseBlockArg (\u => lookupNatMapOr nMap u u)) r.args
+    rtm' <- lookupNatMapOr nMap r.term r.term; keptS <- newSTVec (length r.stmts)
+    forEachST r.stmts (\u => do mu <- nodeAtST st u; unlessST (maybe False skipCold mu) (do _ <- pushSTVec keptS u; pure ()))
+    ids <- toListSTVec keptS
+    ss' <- remapIdsST nMap ids
+    decls <- traverse (\(i, child) => do c <- lookupNatMapOr rMap child child; pure (i, c)) (retainBindings r ids).decls
+    putRgnST st (MkRegionNode nr (Just par) r.kind args decls ss' rtm'))
   sk <- readSTRef skRef; cn <- readSTRef cnRef; pure (sk, cn)
 
 applyCrossSubtreeST : LayoutTable -> RegionNode -> UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId ->
@@ -270,7 +272,7 @@ applyCrossSubtreeST layouts rn resetId xId kt pre midIds absGrps absIds midPures
     (skips, _) <- cloneSubtreeArmST True resetId xId kt curR hotR midPures midIds termNd descRgns descNodes tokHot hotPfx st
     (_, coldCons) <- cloneSubtreeArmST False resetId xId kt curR coldR midPures midIds termNd descRgns descNodes tokHot coldPfx st
     swId <- freshTermNodeST st 0 TUnit curR [uniqNd] (InstSwitch [(1, hotR)] coldR)
-    putRgnST st ({ stmts := preAnc ++ [uniqNd], term := swId } rn)
+    putRgnST st ({ stmts $= (++ [uniqNd]), term := swId } (retainBindings rn preAnc))
     delNodesST st (resetId :: termNd.nodeId :: absIds ++ midIds ++ map (.nodeId) midPures ++ map (.nodeId) descNodes)
     delRgnsST st (map (.rgnId) descRgns); pure (MkExpandReuseStats 1 0 1 coldCons savedHot skips coldCons)) mTerm
 
@@ -345,12 +347,22 @@ Eq CellFact where
   Unshare x == Unshare y = x == y
   _ == _ = False
 
+probeResult : SwitchFact -> Maybe Bool
+probeResult (SoleKey 1) = Just True
+probeResult (SoleKey 0) = Just False
+probeResult ExcludesZero = Just True
+probeResult ExcludesOne = Just False
+probeResult _ = Nothing
+
+export
+isUnpackArm : List (Integer, RegionId) -> RegionId -> RegionId -> Bool
+isUnpackArm arms def dest = (lookup dest (switchEntries arms def) >>= probeResult) == Just True
+
 branchFact : UOpId -> SwitchFact -> CellFact
-branchFact x (SoleKey 1) = Unpack x
-branchFact x (SoleKey 0) = Unshare x
-branchFact x ExcludesZero = Unpack x
-branchFact x ExcludesOne = Unshare x
-branchFact _ _ = NoCellFact
+branchFact x f = case probeResult f of
+  Just True => Unpack x
+  Just False => Unshare x
+  Nothing => NoCellFact
 
 public export
 record ReuseMetrics where
@@ -360,7 +372,7 @@ record ReuseMetrics where
 
 public export measureReuseMetrics : FnGraph -> ReuseMetrics
 measureReuseMetrics fg = runST (\s => do
-  let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes; rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
+  let nCap = definitionCapacity fg; rCap = regionCapacity fg
   nMap <- newSTNatMap {s} nCap; forEachST fg.nodes (\n => insertNatMap nMap n.nodeId n); rootsVec <- newSTVec {s} 8
   forEachST fg.nodes (\n => case (n.op, n.arg, n.src) of
     (OpSwitch, ArgSwitch arms defR, [sc]) => do
@@ -382,228 +394,319 @@ measureReuseMetrics fg = runST (\s => do
     cnt : (UOpNode -> Bool) -> Nat; cnt p = length (filter p fg.nodes)
     writesOf : UOpNode -> Nat; writesOf n = case n.arg of ArgReuse _ _ mk => minus (minus (length n.src) 1) (popcount64 mk); _ => Z
 
-public export
-data SpecOwnershipError
-  = BaseOwnErr OwnershipError | ErrShallowResetNotUnique UOpId UOpId | ErrShallowResetUnknownTag UOpId UOpId
-  | ErrDropTokenNotNonNull UOpId UOpId | ErrUnshareOnKnownUnique UOpId UOpId | ErrUnshareNotShared UOpId UOpId
-  | ErrReuseKnownNonNullBadTok UOpId UOpId | ErrUnpackedSlotLeak (List (UOpId, Nat, Nat, Nat)) RegionId
+SlotKey : Type
+SlotKey = (UOpId, Nat, Nat, Nat)
 
-public export
-Show SpecOwnershipError where
-  show (BaseOwnErr e) = show e; show (ErrShallowResetNotUnique u c) = "shallow reset v" ++ show u ++ " non-unique v" ++ show c
-  show (ErrShallowResetUnknownTag u c) = "shallow reset v" ++ show u ++ " unknown tag v" ++ show c
-  show (ErrDropTokenNotNonNull u t) = "drop.token v" ++ show u ++ " non-proven v" ++ show t
-  show (ErrUnshareOnKnownUnique u c) = "drop.unshare v" ++ show u ++ " on unique v" ++ show c
-  show (ErrUnshareNotShared u c) = "drop.unshare v" ++ show u ++ " lacks sharing evidence for v" ++ show c
-  show (ErrReuseKnownNonNullBadTok u t) = "reuse[nonnull] v" ++ show u ++ " non-proven v" ++ show t
-  show (ErrUnpackedSlotLeak sls r) = "leaked unpacked slots " ++ show sls ++ " at r" ++ show r
+-- Credits form a multiset. A repeated child can observe a captured
+-- credit but must retain its own copy before transferring it.
+record Balance where
+  constructor Credits
+  owned : List UOpId
+  slots : List SlotKey
+  nonNull : List UOpId
+  filled : List UOpId
+  pinned : List UOpId
+  views : List SlotKey
+  freshLoad : Maybe UOpId
+  fact : CellFact
 
-SlotKey : Type; SlotKey = (UOpId, Nat, Nat, Nat)
-record SpecOwnState where { constructor MkSpecOwnState; owned : List (UOpId, Nat); borrowed : List UOpId; fact : CellFact; nonNullToks : List UOpId; slots : List (SlotKey, Nat) }
+Eq Balance where
+  a == b = a.owned == b.owned && a.slots == b.slots && a.nonNull == b.nonNull &&
+           a.filled == b.filled && a.pinned == b.pinned && a.views == b.views &&
+           a.freshLoad == b.freshLoad && a.fact == b.fact
 
-addOrdCnt : UOpId -> List (UOpId, Nat) -> List (UOpId, Nat)
-addOrdCnt u [] = [(u, 1)]; addOrdCnt u ((k, c) :: rs) = if u < k then (u, 1) :: (k, c) :: rs else if u == k then (k, S c) :: rs else (k, c) :: addOrdCnt u rs
-decOrdCnt : UOpId -> List (UOpId, Nat) -> Maybe (List (UOpId, Nat))
-decOrdCnt _ [] = Nothing; decOrdCnt u ((k, Z) :: rs) = if u == k then Nothing else map ((k, Z) ::) (decOrdCnt u rs)
-decOrdCnt u ((k, S m) :: rs) = if u < k then Nothing else if u == k then Just (if m == 0 then rs else (k, m) :: rs) else map ((k, S m) ::) (decOrdCnt u rs)
-insOrd : UOpId -> List UOpId -> List UOpId; insOrd u [] = [u]; insOrd u (k :: rs) = if u < k then u :: k :: rs else if u == k then k :: rs else k :: insOrd u rs
-delOrd : UOpId -> List UOpId -> List UOpId; delOrd _ [] = []; delOrd u (k :: rs) = if u < k then k :: rs else if u == k then rs else k :: delOrd u rs
-memOrd : UOpId -> List UOpId -> Bool; memOrd _ [] = False; memOrd u (k :: rs) = if u < k then False else if u == k then True else memOrd u rs
-decSlot : SlotKey -> List (SlotKey, Nat) -> Maybe (List (SlotKey, Nat))
-decSlot _ [] = Nothing; decSlot k ((k', S n) :: rs) = if k == k' then Just (if n == 0 then rs else (k', n) :: rs) else map ((k', S n) ::) (decSlot k rs)
-decSlot k (p :: rs) = map (p ::) (decSlot k rs)
-addSlot : SlotKey -> List (SlotKey, Nat) -> List (SlotKey, Nat)
-addSlot k [] = [(k, 1)]; addSlot k ((k', n) :: rs) = if k == k' then (k', S n) :: rs else (k', n) :: addSlot k rs
+emptyBalance : Balance
+emptyBalance = Credits [] [] [] [] [] [] Nothing NoCellFact
 
-foldE : (b -> a -> Either e b) -> b -> List a -> Either e b; foldE _ acc [] = Right acc; foldE f acc (x :: xs) = f acc x >>= (\a1 => foldE f a1 xs)
-bindEST : ST s (Either e a) -> (a -> ST s (Either e b)) -> ST s (Either e b); bindEST ma f = do r <- ma; case r of Left e => pure (Left e); Right x => f x
-foldEST : (b -> a -> ST s (Either e b)) -> b -> List a -> ST s (Either e b); foldEST _ acc [] = pure (Right acc); foldEST f acc (x :: xs) = bindEST (f acc x) (\a1 => foldEST f a1 xs)
+insCredit : Ord a => a -> List a -> List a
+insCredit x [] = [x]
+insCredit x xs@(y :: ys) = if x <= y then x :: xs else y :: insCredit x ys
 
--- Each unpack grants one credit per managed field. When the projection
--- is unique the credit and a duplicate of that very SSA value have
--- identical consumption rules. Normalize them before memoizing joins.
-ProjectionIndex : Type
-ProjectionIndex = SM.SortedMap SlotKey (Maybe UOpId)
+grant : UOpId -> Balance -> Balance
+grant u b = {owned $= insCredit u} b
 
-indexFields : FnGraph -> ProjectionIndex
-indexFields fg = if any shallow fg.nodes then foldl field SM.empty fg.nodes else SM.empty
+projection : Definition -> Maybe SlotKey
+projection (Result (MkUOpNode _ _ _ _ [cell] (InstField sid cid fi))) = Just (cell,sid,cid,fi)
+projection _ = Nothing
+
+-- Keep field credits keyed by logical slot unless exactly one binding
+-- can name the field. A second projection is not another credit.
+record Grants where
+  constructor GrantsFor
+  tag : SM.SortedMap UOpId KnownTag
+  fields : SM.SortedMap SlotKey (Maybe UOpId)
+
+grantsFor : Maybe LayoutTable -> FnGraph -> Grants
+grantsFor Nothing _ = GrantsFor SM.empty SM.empty
+grantsFor (Just layouts) fg = case filter shallow fg.nodes of
+  [] => GrantsFor SM.empty SM.empty
+  resets => runST $ \s => do
+    let cap = definitionCapacity fg
+        height = regionCapacity fg
+    nodes <- fromListNatMap {s} cap (map (\n => (n.nodeId, n)) fg.nodes)
+    args <- argumentTableST cap fg.regions
+    blocks <- fromListNatMap height (map (\r => (r.rgnId, r)) fg.regions)
+    tags <- newSTRef SM.empty
+    forEachST resets $ \n => case n.src of
+      [x] => do
+        kt <- inferKnownTagST layouts nodes args blocks height n.home x
+        whenJustST kt (\k => modifySTRef tags (SM.insert n.nodeId k))
+      _ => pure ()
+    pure (GrantsFor !(readSTRef tags) (foldl field SM.empty fg.nodes))
   where
     shallow : UOpNode -> Bool
     shallow n = n.op == OpReset && hasFlagBit n.flags nfShallowReset
 
-    field : ProjectionIndex -> UOpNode -> ProjectionIndex
-    field t n = case (n.src, n.instr) of
-      ([cell], InstField sid cid fi) =>
-        let key = (cell, sid, cid, fi)
-        in SM.insert key (if isNothing (SM.lookup key t) then Just n.nodeId else Nothing) t
-      _ => t
+    field : SM.SortedMap SlotKey (Maybe UOpId) -> UOpNode -> SM.SortedMap SlotKey (Maybe UOpId)
+    field t n = case projection (Result n) of
+      Just key => SM.insert key (if isNothing (SM.lookup key t) then Just n.nodeId else Nothing) t
+      Nothing => t
 
-credit : ProjectionIndex -> SlotKey -> SpecOwnState -> SpecOwnState
-credit fields k st = case SM.lookup k fields of
-  Just (Just u) => { owned := addOrdCnt u st.owned } st
-  _ => { slots := addSlot k st.slots } st
+record Ledger where
+  constructor Accounts
+  defs : DenseIndex Definition
+  blocks : DenseIndex RegionNode
+  charges : Ty -> Bool
+  reads : ReadCheck
+  grants : Grants
+  signatures : SM.SortedMap String FnSig
 
-||| Strict specialized Perceus linear ownership verifier (uniqueness on
-||| `nfShallowReset`, non-null provenance on `DropToken`/`nfReuseKnownNonNull`,
-||| non-uniqueness on `DropUnshare`, and linear unpacked-slot conservation).
-checkFields : ProjectionIndex -> Phase -> LayoutTable -> SM.SortedMap String FnSig -> FnGraph -> Either SpecOwnershipError ()
-checkFields fields ph layouts sigs fg =
-  if phaseOrd ph < phaseOrd PhPostMemory then Right ()
-  else runST (\s => do
-    let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes; rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
-    nMap <- newSTNatMap {s} nCap; rMap <- newSTNatMap {s} rCap; memo <- newSTNatMap {s} rCap
-    forEachST fg.nodes (\n => insertNatMap nMap n.nodeId n); forEachST fg.regions (\r => insertNatMap rMap r.rgnId r)
-    -- Isolated children have a fresh ownership context. Checking them as
-    -- independent roots avoids inheriting a parent's unrelated credits.
-    foldEST (\_, root => checkRgn nMap rMap memo rCap (S (length fg.regions)) root
-      (MkSpecOwnState [] [] NoCellFact [] [])) ()
-      (fg.root :: map (.rgnId) (filter (isIsolatedMemRegion . (.kind)) fg.regions)))
+Own : Type -> Type
+Own = Either OwnershipError
+
+borrowable : Ledger -> Balance -> UOpId -> Bool
+borrowable l b u = elem u b.owned || elem u b.pinned ||
+  (not (isNil b.slots && isNil b.views) &&
+    case denseLookup u l.defs >>= projection of
+      Just k => elem k b.slots || elem k b.views
+      Nothing => False)
+
+debit : Ledger -> Balance -> UOpId -> Own Balance
+debit l b u = do
+  Just d <- pure (denseLookup u l.defs) | Nothing => Left (ErrUseAfterConsume u)
+  if not (l.charges (defTy d)) || immortal d then Right b
+    else if elem u b.owned then Right ({owned $= delete u, nonNull $= delete u, fact := NoCellFact} b)
+    else case projection d of
+    Just k => if elem k b.slots then Right ({slots $= delete k, fact := NoCellFact} b)
+              else Left (ErrUseAfterConsume u)
+    Nothing => case d of
+      Argument _ a => Left (if a.argMode == Borrow then ErrConsumeBorrowed u else ErrUseAfterConsume u)
+      Result _ => Left (ErrUseAfterConsume u)
   where
-    StateKey : Type; StateKey = (List (UOpId, Nat), List UOpId, CellFact, List UOpId, List (SlotKey, Nat))
-    addO : UOpId -> SpecOwnState -> SpecOwnState; addO u st = { owned := addOrdCnt u st.owned } st
-    isOwnedTy : Ty -> Bool; isOwnedTy ty = isTrackedLayoutTy ty layouts || isStrictlyLinearTy ty
-    consOne : STNatMap s UOpNode -> SpecOwnState -> UOpId -> ST s (Either SpecOwnershipError SpecOwnState)
-    consOne nMap st u = map (maybe (Right st) (\nd => if isImmortalVal nd || not (isOwnedTy nd.ty) then Right st else case decOrdCnt u st.owned of
-      Just ow' => Right ({ owned := ow', fact := NoCellFact, nonNullToks := delOrd u st.nonNullToks } st)
-      Nothing => case (nd.op, nd.arg, nd.src) of
-        (OpField, ArgField sid cid fi, [c]) => maybe (Left (BaseOwnErr (if memOrd u st.borrowed then ErrConsumeBorrowed u else ErrUseAfterConsume u))) (\sls' => Right ({ slots := sls' } st)) (decSlot (c, sid, cid, fi) st.slots)
-        _ => Left (BaseOwnErr (if memOrd u st.borrowed then ErrConsumeBorrowed u else ErrUseAfterConsume u)))) (lookupNatMap nMap u)
-    consModes : STNatMap s UOpNode -> List (UOpId, OwnershipMode) -> SpecOwnState -> ST s (Either SpecOwnershipError SpecOwnState)
-    consModes nMap xs st = foldEST (\s, (u, m) => if m == Borrow then pure (Right s) else consOne nMap s u) st xs
-    consCall : STNatMap s UOpNode -> UOpId -> Ty -> List UOpId -> List OwnershipMode -> SpecOwnState -> ST s (Either SpecOwnershipError SpecOwnState)
-    consCall nMap uid ty srcs ms st = map (map (\s => if isOwnedTy ty then addO uid s else s)) (consModes nMap (zip srcs ms) st)
-    bindP : STNatMap s UOpNode -> List UOpId -> SpecOwnState -> ST s SpecOwnState
-    bindP nMap ps st0 = do
-      ref <- newSTRef st0
-      forEachST ps (\p => do
-        mnd <- lookupNatMap nMap p
-        whenJustST mnd (\nd => case nd.arg of
-          ArgParamSlot _ Borrow => modifySTRef ref (\st => { borrowed := insOrd p st.borrowed } st)
-          ArgParamSlot _ _ => whenST (isOwnedTy nd.ty) (modifySTRef ref (addO p))
-          _ => pure ()))
-      readSTRef ref
-    chkExit : RegionId -> SpecOwnState -> Either SpecOwnershipError ()
-    chkExit rid st = case st.owned of
-      l@(_ :: _) => Left (BaseOwnErr (ErrLeakAtTerminator (map Builtin.fst l) rid))
-      [] => case st.slots of [] => Right (); ls => Left (ErrUnpackedSlotLeak (map Builtin.fst ls) rid)
-    stepOne : STNatMap s UOpNode -> STNatMap s RegionNode -> Nat -> SpecOwnState -> UOpId -> ST s (Either SpecOwnershipError SpecOwnState)
-    stepOne nMap rMap rCap before uid = do
-      mnd <- lookupNatMap nMap uid
-      -- The cold prefix duplicates fields before releasing the parent.
-      -- Increments cannot turn a shared cell into a unique one.
-      let st = case (before.fact, mnd) of
-            (NoCellFact, _) => before
-            (Unshare _, Just (MkUOpNode _ _ _ _ _ InstDup)) => before
-            (_, Just n) => if opInvalidatesHeapReads n.op then { fact := NoCellFact } before else before
-            (_, Nothing) => before
-      maybe (pure (Right st)) (\nd => case nd.op of
-        OpIsUnique => case nd.src of
-          [x] => pure (Right ({ fact := Probed uid x } st))
-          _ => pure (Right st)
-        OpDup => case nd.src of
-          [v] => map (maybe (Right st) (\vnd => if isStrictlyLinearTy vnd.ty then Left (BaseOwnErr (ErrDupLinearCapability v))
-            else Right (if isTrackedLayoutTy vnd.ty layouts then addO v st else st))) (lookupNatMap nMap v)
-          _ => pure (Right st)
-        OpDrop => case (nd.arg, nd.src) of
-          (ArgDrop DropToken, [v]) => if not (memOrd v st.nonNullToks) then pure (Left (ErrDropTokenNotNonNull uid v)) else consOne nMap st v
-          (ArgDrop DropUnshare, [v]) =>
-            if before.fact == Unshare v then consOne nMap st v
-            else pure (Left (if before.fact == Unpack v then ErrUnshareOnKnownUnique uid v else ErrUnshareNotShared uid v))
-          (_, [v]) => consOne nMap st v; _ => pure (Right st)
-        OpReset => case nd.src of
-          [cell] => bindEST (consOne nMap st cell) (\st1 => if not (hasFlagBit nd.flags nfShallowReset) then pure (Right (addO uid st1))
-            else if before.fact /= Unpack cell then pure (Left (ErrShallowResetNotUnique uid cell))
-            else map (maybe (Left (ErrShallowResetUnknownTag uid cell)) (\kt => Right (foldl
-              (\a, s => if isTrackedLayoutTy s.ty layouts then credit fields (cell, kt.sumId, kt.ctorId, s.logicalIdx) a else a)
-              ({ nonNullToks := insOrd uid st1.nonNullToks } (addO uid st1)) (ctorFields kt.ctor))))
-              (inferKnownTagST layouts nMap rMap rCap nd.home cell))
-          _ => pure (Right st)
-        OpReuse => case nd.src of
-          (tok :: fs) => if hasFlagBit nd.flags nfReuseKnownNonNull && not (memOrd tok st.nonNullToks) then pure (Left (ErrReuseKnownNonNullBadTok uid tok))
-            else bindEST (consOne nMap st tok) (\s1 => map (map (addO uid)) (foldEST (consOne nMap) s1 fs))
-          _ => pure (Right st)
-        OpCon => map (map (\s => if isStaticCellFlag nd.flags || not (isTrackedLayoutTy nd.ty layouts) then s else addO uid s)) (foldEST (consOne nMap) st nd.src)
-        OpCall => case nd.arg of ArgCall _ nm => maybe (pure (Right st)) (\sig => consCall nMap uid nd.ty nd.src (map Builtin.snd sig.params) st) (SM.lookup nm sigs); _ => pure (Right st)
-        OpExtCall => case nd.arg of
-          ArgExtSym sid nm => case resolveBuiltinSym sid nm of
-            Just bs => consCall nMap uid nd.ty nd.src (map snd (extCallParamSpecs bs (length nd.src))) st
-            Nothing => case symFromId sid of
-              Just bs => consCall nMap uid nd.ty nd.src (map snd (builtinExtSym bs).params) st
-              Nothing => pure (Right st)
-          _ => pure (Right st)
-        OpExchange => case exchangeTransfer nd.src of
-          Just (_, v) => consCall nMap uid nd.ty [v] [Owned] st
-          Nothing => pure (Right st)
-        OpMemoDelay => map (map (addO uid)) (foldEST (consOne nMap) st nd.src)
-        OpArrayBuild => pure (Right (addO uid st))
-        OpHole => case nd.arg of
-          ArgHole HoleRoot => pure (Right (addO uid st))
-          ArgHole (HoleField _) => pure (Right (addO uid st))
-          ArgHole HoleFill => foldEST (consOne nMap) st nd.src
-          ArgHole HoleTake => pure (Right (if isTrackedLayoutTy nd.ty layouts then addO uid st else st))
-          _ => pure (Right st)
-        OpMemoForce => case (nd.arg, nd.src) of
-          (ArgMemoForce MemoConsume _, [m]) => consCall nMap uid nd.ty [m] [Owned] st
-          _ => pure (Right (if isTrackedLayoutTy nd.ty layouts then addO uid st else st))
-        OpAlloc => pure (Right (if isTrackedLayoutTy nd.ty layouts then addO uid st else st))
-        OpCast => pure (Right (if nd.ty == TBig then addO uid st else st)); _ => pure (Right st)) mnd
-    mutual
-      mapModes : STNatMap s UOpNode -> List UOpId -> ST s (List OwnershipMode)
-      mapModes _ [] = pure []
-      mapModes nMap (p :: ps) = do mpn <- lookupNatMap nMap p; map (maybe Owned (\pn => case pn.arg of ArgParamSlot _ md => md; _ => Owned) mpn ::) (mapModes nMap ps)
-      checkTerm : STNatMap s UOpNode -> STNatMap s RegionNode -> STNatMap s (List StateKey) -> Nat -> Nat -> RegionId -> UOpId -> SpecOwnState -> ST s (Either SpecOwnershipError ())
-      checkTerm nMap rMap memo rCap fuel rid tid st = do
-        mtn <- lookupNatMap nMap tid
-        maybe (pure (Right ())) (\tn => case tn.op of
-          OpReturn => map (>>= chkExit rid) (case tn.src of [v] => consOne nMap st v; _ => pure (Right st))
-          OpTailCall => case tn.arg of
-            ArgCall _ nm => map (>>= chkExit rid) (maybe (foldEST (consOne nMap) st tn.src) (\sig => consModes nMap (zip tn.src (map Builtin.snd sig.params)) st) (SM.lookup nm sigs))
-            _ => pure (Right ())
-          OpSwitch => case (tn.arg, tn.src) of
-            (ArgSwitch arms defR, [sc]) => do
-              let enter : SwitchFact -> SpecOwnState
-                  enter f = case st.fact of
-                    Probed u x => if u == sc then { fact := branchFact x f } st else st
-                    _ => st
-              foldEST (\_, (ar, f) => checkRgn nMap rMap memo rCap fuel ar (enter f)) () (switchEntries arms defR)
-            _ => pure (Right ())
-          OpWait => case tn.arg of
-            ArgWait r1 r2 =>
-              let next = { fact := NoCellFact } st
-              in bindEST (checkRgn nMap rMap memo rCap fuel r1 next) (\_ => checkRgn nMap rMap memo rCap fuel r2 next)
-            _ => pure (Right ())
-          OpJump => case tn.arg of
-            ArgJump tr => do
-              mtrn <- lookupNatMap rMap tr
-              maybe (pure (Right ())) (\trn => ifST (trn.kind /= RgnJoin) (pure (Right ())) (do
-                ms <- mapModes nMap trn.params
-                bindEST (consModes nMap (zip tn.src ms) st) (\sA => do
-                  let key : StateKey = (sA.owned, sA.borrowed, sA.fact, sA.nonNullToks, sA.slots)
-                  seen <- lookupNatMapOr memo tr []
-                  ifST (elem key seen) (pure (Right ())) (do insertNatMap memo tr (key :: seen); checkRgn nMap rMap memo rCap fuel tr sA)))) mtrn
-            _ => pure (Right ())
-          _ => pure (Right ())) mtn
-      checkRgn : STNatMap s UOpNode -> STNatMap s RegionNode -> STNatMap s (List StateKey) -> Nat -> Nat -> RegionId -> SpecOwnState -> ST s (Either SpecOwnershipError ())
-      checkRgn _ _ _ _ Z _ _ = pure (Right ())
-      checkRgn nMap rMap memo rCap (S fuel) rid stIn = do
-        mrn <- lookupNatMap rMap rid
-        maybe (pure (Right ())) (\rn => do stP <- bindP nMap rn.params stIn; bindEST (foldEST (stepOne nMap rMap rCap) stP rn.stmts) (\s1 => checkTerm nMap rMap memo rCap fuel rid rn.term s1)) mrn
+    immortal : Definition -> Bool
+    immortal (Result n) = isImmortalVal n
+    immortal _ = False
 
-verifySpecialized : Phase -> LayoutTable -> SM.SortedMap String FnSig -> FnGraph -> Either SpecOwnershipError ()
-verifySpecialized ph layouts sigs fg = checkFields (indexFields fg) ph layouts sigs fg
+-- Read all actuals in the old environment. Arguments passed by loan
+-- must still have backing after the last simultaneous transfer.
+transfer : Ledger -> Balance -> OperandModes -> List UOpId -> Own Balance
+transfer l b modes us = do
+  (after, loans) <- foldOperandModes spend (b, []) modes us
+  _ <- l.reads (borrowable l after) loans
+  Right after
+  where
+    spend : (Balance,List UOpId) -> UOpId -> OwnershipMode -> Own (Balance,List UOpId)
+    spend (s, xs) u Borrow = Right (s, u :: xs)
+    spend (s, xs) u _ = do s' <- debit l s u; Right (s', xs)
 
-public export verifyPerceusSpecialized : Phase -> LayoutTable -> List FnSig -> FnGraph -> Either SpecOwnershipError ()
-verifyPerceusSpecialized ph layouts sigs = verifySpecialized ph layouts (indexSignatures sigs)
+callModes : Ledger -> UOpId -> String -> Own OperandModes
+callModes l u nm = case SM.lookup nm l.signatures of
+  Just sig => Right (BySignature sig.params)
+  Nothing => Left (ErrUnverifiedCredit u ("unknown callee " ++ nm))
 
-public export verifyModulePerceusSpecialized : Phase -> LayoutTable -> UIRModule -> Either SpecOwnershipError ()
-verifyModulePerceusSpecialized ph layouts m =
-  let sigs = indexSignatures (map graphSignature m.fns)
-  in foldE (\_, fg => verifySpecialized ph layouts sigs fg) () m.fns
+reset : Ledger -> UOpNode -> Balance -> UOpId -> Own Balance
+reset l n b cell = do
+  spent <- debit l b cell
+  let tok = grant n.nodeId spent
+  if not (hasFlagBit n.flags nfShallowReset) then Right tok else do
+    True <- pure (b.fact == Unpack cell) | False => Left (ErrShallowResetNotUnique n.nodeId cell)
+    Just kt <- pure (SM.lookup n.nodeId l.grants.tag) | Nothing => Left (ErrShallowResetUnknownTag n.nodeId cell)
+    let keys = map (\sl => (cell, kt.sumId, kt.ctorId, sl.logicalIdx))
+                   (filter (\sl => l.charges sl.ty) (ctorFields kt.ctor))
+    Right (foldl give ({nonNull $= (n.nodeId ::)} tok) keys)
+  where
+    give : Balance -> SlotKey -> Balance
+    give s k = case SM.lookup k l.grants.fields of
+      Just (Just u) => grant u s
+      _ => {slots $= insCredit k} s
+
+-- A managed load lends only to its immediately following retain.
+-- A pending probe can cross pure work but cannot survive an RC change.
+charge : Ledger -> Balance -> UOpNode -> Own Balance
+charge l before n = do
+  let u = n.nodeId
+      st = {freshLoad := Nothing} before
+      read : UOpId -> Bool
+      read v = (n.op == OpDup && before.freshLoad == Just v) || borrowable l st v
+      stable = case (st.fact, n.instr) of
+        (Unshare _, InstDup) => st
+        (_, InstDup) => {fact := NoCellFact} st
+        _ => if instInvalidatesHeapReads n.instr then {fact := NoCellFact} st else st
+      produce : Balance -> Balance
+      produce = if l.charges n.ty && not (isImmortalVal n) then grant u else id
+  case (n.instr, n.src) of
+    (InstHole HoleTake, [hp]) =>
+      if elem hp st.filled then Right (produce ({filled $= delete hp} st))
+      else Left (ErrPrematureHoleTake hp)
+    _ => do
+      _ <- l.reads read n.src
+      case (n.instr, n.src) of
+        (InstIsUnique, [x]) => Right ({fact := Probed u x} st)
+        (InstDup, [v]) => do
+          Just d <- pure (denseLookup v l.defs) | Nothing => Left (ErrUseAfterConsume v)
+          False <- pure (isStrictlyLinearTy (defTy d)) | True => Left (ErrDupLinearCapability v)
+          let keep = case d of Result val => not (isImmortalVal val); _ => True
+          Right (if keep && l.charges (defTy d) then grant v stable else stable)
+        (InstDrop DropToken, [t]) => if elem t st.nonNull then debit l stable t else Left (ErrDropTokenNotNonNull u t)
+        (InstDrop DropUnshare, [v]) =>
+          if st.fact == Unshare v then debit l stable v
+          else Left (if st.fact == Unpack v then ErrUnshareOnKnownUnique u v else ErrUnshareNotShared u v)
+        (InstDrop _, [v]) => debit l stable v
+        (InstReset, [v]) => reset l n st v
+        (InstReuse _ _ _, t :: _) =>
+          if hasFlagBit n.flags nfReuseKnownNonNull && not (elem t st.nonNull)
+            then Left (ErrReuseKnownNonNullBadTok u t)
+            else produce <$> foldlM (debit l) stable n.src
+        (InstCon _ _ _, _) => produce <$> foldlM (debit l) stable n.src
+        (InstMemoDelay _ _, _) => produce <$> foldlM (debit l) stable n.src
+        (InstMemoForce MemoConsume _, [v]) => produce <$> debit l stable v
+        (InstMemoForce _ _, _) => Right (produce stable)
+        (InstCall _ name, _) => do modes <- callModes l u name; produce <$> transfer l stable modes n.src
+        (InstExtCall sid name, _) => do
+          Just modes <- pure (externalModes sid name (length n.src))
+            | Nothing => Left (ErrUnverifiedCredit u ("unknown external " ++ name))
+          produce <$> transfer l stable modes n.src
+        (InstExchange _ _, _) => do
+          Just (loans, v) <- pure (exchangeTransfer n.src)
+            | Nothing => Left (ErrUnverifiedCredit u "invalid exchange")
+          after <- debit l stable v
+          _ <- l.reads (borrowable l after) loans
+          Right (produce after)
+        (InstHole HoleFill, [hp,v]) => do
+          False <- pure (elem hp st.filled) | True => Left (ErrDoubleHoleFillStatic hp)
+          spent <- foldlM (debit l) stable [hp,v]
+          Right ({filled $= insCredit hp} spent)
+        (InstHole HoleRoot, _) => Right (grant u stable)
+        (InstHole (HoleField _), _) => Right (grant u stable)
+        (InstLoad _, _) => Right ({freshLoad := if l.charges n.ty then Just u else Nothing} stable)
+        (InstArrayBuild _ _, _) => Right (produce stable)
+        (InstAlloc _, _) => Right (produce stable)
+        (InstCast _, _) => Right (if n.ty == TBig then produce stable else stable)
+        (InstConst _, _) => Right (produce stable)
+        _ => Right stable
+
+-- Only executable edges move rights. Declarations themselves are free.
+-- The residual state is measured after debiting actuals and before
+-- rebinding block arguments, so even a nullary jump checks captures.
+Headers : Type
+Headers = List (RegionId, Balance)
+
+Seen : Type
+Seen = SM.SortedMap RegionId (List (Headers, Balance))
+
+bindArgument : Ledger -> Balance -> BlockArg -> Own Balance
+bindArgument l b a =
+  if a.argMode == Borrow then
+    if isStrictlyLinearTy a.argTy then Left (ErrConsumeBorrowed a.argId) else Right b
+    else Right (if l.charges a.argTy then grant a.argId b else b)
+
+finish : RegionId -> Balance -> Own ()
+finish rid b = case b.owned of
+  _ :: _ => Left (ErrLeakAtTerminator b.owned rid)
+  [] => case b.slots of
+    [] => Right ()
+    ks => Left (ErrUnpackedSlotLeak ks rid)
+
+capture : Balance -> Balance
+capture b = {pinned := b.owned ++ b.pinned, views := b.slots ++ b.views} emptyBalance
+
+walk : Ledger -> Nat -> Headers -> RegionId -> Balance -> Seen -> Own Seen
+walk l depth headers rid entry seen = do
+  Just r <- pure (denseLookup rid l.blocks) | Nothing => Left (ErrBranchOwnershipMismatch rid entry.owned [])
+  let base = if isLabelKind r.kind then {fact := NoCellFact, freshLoad := Nothing} entry else entry
+  case Data.List.lookup rid headers of
+    Just invariant => if r.kind == RgnLoop && base == invariant then Right seen
+                      else Left (ErrBranchOwnershipMismatch rid invariant.owned base.owned)
+    Nothing => case depth of
+      Z => Left (ErrBranchOwnershipMismatch rid [] base.owned)
+      S less => do
+        let arrivals = fromMaybe [] (SM.lookup rid seen)
+        if elem (headers,base) arrivals then Right seen else do
+          let more = if r.kind == RgnLoop then (rid,base) :: headers else headers
+              visited = SM.insert rid ((headers,base) :: arrivals) seen
+          start <- foldlM (bindArgument l) base r.args
+          (end, next) <- foldlM (step less) (start, visited) r.stmts
+          t <- binding r.term
+          _ <- l.reads (borrowable l end) t.src
+          case (t.instr, t.src) of
+            (InstReturn, _) => do
+              rest <- foldlM (debit l) end t.src
+              _ <- finish rid rest
+              Right next
+            (InstTailCall _ name, _) => do
+              modes <- callModes l t.nodeId name
+              rest <- transfer l end modes t.src
+              _ <- finish rid rest
+              Right next
+            (InstSwitch arms def, [sc]) =>
+              foldlM (\acc, (dest, fact) => walk l less more dest (arm end sc fact) acc)
+                     next (switchEntries arms def)
+            (InstJump dest, _) => do
+              Just target <- pure (denseLookup dest l.blocks)
+                | Nothing => Left (ErrBranchOwnershipMismatch dest t.src [])
+              after <- transfer l end (BySignature (map argSpec target.args)) t.src
+              walk l less more dest after next
+            (InstCrash _ _, _) => Right next
+            (InstUnreachable _, _) => Right next
+            _ => Left (ErrUnverifiedCredit t.nodeId "invalid terminator")
+  where
+    binding : UOpId -> Own UOpNode
+    binding u = case denseLookup u l.defs of
+      Just (Result n) => Right n
+      _ => Left (ErrUnverifiedCredit u "missing instruction")
+
+    arm : Balance -> UOpId -> SwitchFact -> Balance
+    arm st sc f = case st.fact of
+      Probed u x => if u == sc then {fact := branchFact x f} st else st
+      _ => st
+
+    step : Nat -> (Balance, Seen) -> UOpId -> Own (Balance, Seen)
+    step less (b, visited) u = do
+      n <- binding u
+      after <- charge l b n
+      next <- foldlM (\acc, child => do
+        Just body <- pure (denseLookup child l.blocks)
+          | Nothing => Left (ErrBranchOwnershipMismatch child b.owned [])
+        let initial = if isIsolatedKind body.kind then emptyBalance else capture b
+        walk l less [] child initial acc) visited (childRegionsOfNode n)
+      Right (after, next)
+
+checkBalance : ReadCheck -> (Ty -> Bool) -> Maybe LayoutTable -> SM.SortedMap String FnSig ->
+               FnGraph -> Own ()
+checkBalance reads managed layouts sigs fg =
+  let defs = denseFromKeyed defId (map Result fg.nodes ++ concatMap (\r => map (Argument r.rgnId) r.args) fg.regions)
+      ledger = Accounts defs (denseFromKeyed (.rgnId) fg.regions) (requiresCredit managed)
+                        reads (grantsFor layouts fg) sigs
+  in map (const ()) (walk ledger (length fg.regions) [] fg.root emptyBalance SM.empty)
 
 export
-verifySpecializations : LayoutTable -> UIRModule -> Either (String, SpecOwnershipError) ()
-verifySpecializations layouts m =
+verifyPerceusWith : ReadCheck -> (Ty -> Bool) -> Phase -> SM.SortedMap String FnSig -> FnGraph -> Either OwnershipError ()
+verifyPerceusWith reads managed ph sigs fg =
+  if phaseOrd ph < phaseOrd PhPostMemory then Right () else checkBalance reads managed Nothing sigs fg
+
+export
+verifySpecializations : ((Ty -> Bool) -> FnGraph -> ReadCheck) ->
+                        (ReadCheck -> SM.SortedMap String FnSig -> FnGraph -> Either OwnershipError ()) ->
+                        LayoutTable -> UIRModule -> Either (String, OwnershipError) ()
+verifySpecializations prepare transfers layouts m =
   let sigs = indexSignatures (map graphSignature m.fns)
-  in foldE (\_, fg => case verifySpecialized PhPostMemory layouts sigs fg of
-              Left e => Left (fg.fnName, e)
-              Right () => Right ()) () m.fns
+  in foldlM (\_, fg => case inspect sigs fg of
+      Left e => Left (fg.fnName, e)
+      Right () => Right ()) () m.fns
+  where
+    inspect : SM.SortedMap String FnSig -> FnGraph -> Own ()
+    inspect sigs fg = do
+      let managed = \t => isTrackedLayoutTy t layouts
+          reads = prepare managed fg
+      _ <- checkBalance reads managed (Just layouts) sigs fg
+      transfers reads sigs fg
