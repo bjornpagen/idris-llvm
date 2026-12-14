@@ -140,7 +140,7 @@ foldLocalConFieldsST sumTbl fg0 =
                   Just cNd => pure cNd
                   Nothing  =>
                     ifST hasSub
-                      (do ss' <- mapListST (resolveSubstST nLim subst) nd.src; pure ({ src := ss' } nd))
+                      (do ss' <- mapListST (resolveSubstST nLim subst) nd.src; pure (withNodeSrc ss' nd))
                       (pure nd))) g.nodes
             rgs' <- ifST (not hasEr) (pure g.regions) (
                       mapListST (\rn => do
@@ -188,7 +188,7 @@ foldConstSwitchesST fg0 =
           let chosen = cr.rgnId
               nds' = map (\nd =>
                        if nd.nodeId == rn.term then mkUnitTombstoneNode nd.nodeId rn.rgnId
-                       else if nd.home == chosen then { home := rn.rgnId } nd
+                       else if nd.home == chosen then rehomeNode rn.rgnId nd
                        else nd) g.nodes
               rn'  = appendRegion rn cr
               rgs' = mapMaybe (\r =>

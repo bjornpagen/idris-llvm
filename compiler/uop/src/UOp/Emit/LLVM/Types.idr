@@ -226,18 +226,31 @@ isBareIdentChar first c =
      || c == '_' || c == '.' || c == '$' || c == '-'
      || (not first && o >= 48 && o <= 57)
 
-escapeIdent : List Char -> List Char
-escapeIdent [] = []
-escapeIdent (c :: cs) =
-  let o = ord c
-  in if o >= 32 && o < 127 && c /= '"' && c /= '\\'
-       then c :: escapeIdent cs
-       else let b : Bits8 = cast (o `mod` 256)
-            in '\\' :: hexNibble (shiftR b 4) :: hexNibble (b .&. 15) :: escapeIdent cs
+encodeUtf8Char : Char -> List Bits8
+encodeUtf8Char c =
+  let cp = the Bits32 (cast (ord c))
+  in if cp <= 0x7F then [cast cp]
+     else if cp <= 0x7FF then [cast (0xC0 .|. shiftR cp 6), cast (0x80 .|. (cp .&. 0x3F))]
+     else if cp <= 0xFFFF then [cast (0xE0 .|. shiftR cp 12), cast (0x80 .|. (shiftR cp 6 .&. 0x3F)), cast (0x80 .|. (cp .&. 0x3F))]
+     else [cast (0xF0 .|. shiftR cp 18), cast (0x80 .|. (shiftR cp 12 .&. 0x3F)), cast (0x80 .|. (shiftR cp 6 .&. 0x3F)), cast (0x80 .|. (cp .&. 0x3F))]
+
+public export
+utf8Bytes : String -> List Bits8
+utf8Bytes = concatMap encodeUtf8Char . unpack
+
+-- LLVM escapes bytes. Use the same UTF-8 spelling in symbols and literals.
+public export
+escapeBytes : List Bits8 -> String
+escapeBytes = pack . concatMap escape
+  where
+    escape : Bits8 -> List Char
+    escape b = if b >= 0x20 && b < 0x7F && b /= 0x22 && b /= 0x5C
+      then [chr (cast b)]
+      else ['\\', hexNibble (shiftR b 4), hexNibble (b .&. 15)]
 
 public export
 escapeLlvmString : String -> String
-escapeLlvmString s = pack (escapeIdent (unpack s))
+escapeLlvmString = escapeBytes . utf8Bytes
 
 public export
 llvmIdent : String -> String
@@ -245,7 +258,7 @@ llvmIdent s = case unpack s of
   []        => "\"\""
   (c :: cs) => if isBareIdentChar True c && all (isBareIdentChar False) cs
                  then s
-                 else "\"" ++ pack (escapeIdent (c :: cs)) ++ "\""
+                 else "\"" ++ escapeBytes (concatMap encodeUtf8Char (c :: cs)) ++ "\""
 
 public export
 llvmGlobalRef : String -> String

@@ -76,8 +76,10 @@ findKnownCtorIdST si nodeAt regionAt maxSteps start val = do
     atParent : RegionId -> RegionId -> ST s (Maybe Nat)
     atParent pr cur = do
       Just parent <- regionAt pr | Nothing => pure Nothing
-      Just (MkUOpNode _ _ _ [sc] (InstSwitch arms defR)) <- nodeAt parent.term | _ => pure Nothing
-      Just (MkUOpNode _ _ _ [x] InstTag) <- nodeAt sc | _ => pure Nothing
+      Just candidate <- nodeAt parent.term | Nothing => pure Nothing
+      let (_, [sc], InstSwitch arms defR) = viewNode candidate | _ => pure Nothing
+      Just candidate <- nodeAt sc | Nothing => pure Nothing
+      let (_, [x], InstTag) = viewNode candidate | _ => pure Nothing
       ifST (x == val) (armCtorIdST si cur arms defR) (pure Nothing)
 
 ||| Tokens and destinations have a lifetime even when no automatic
@@ -165,14 +167,20 @@ clearDirtyBitsST bs dirty = do
   forRangeST 0 n (\i => do mu <- readSTVec dirty i; whenJustST mu (clearBitST bs))
   clearSTVec dirty
 
+-- Only IDs set in this scope contribute to its clearing cost.
+markDirtyST : STBitSet s -> STVec s Nat -> Nat -> ST s ()
+markDirtyST seen dirty u = do
+  setBitST seen u
+  _ <- pushSTVec dirty u
+  pure ()
+
 -- Claim the node before pushing. A shared operand may occur arbitrarily
 -- often but a closure now contains at most one work item per node.
 export
 discoverST : STBitSet s -> STVec s Nat -> STVec s Nat -> Nat -> ST s ()
 discoverST seen dirty pending u = do
   False <- testBitST seen u | True => pure ()
-  setBitST seen u
-  _ <- pushSTVec dirty u
+  markDirtyST seen dirty u
   _ <- pushSTVec pending u
   pure ()
 
@@ -323,14 +331,15 @@ buildBorrowEnv boundaries fns layouts = do
   let (fnMap, totP) = indexNames fns 0 smEmpty 0
   fnMetas <- newSTVec (length fns); origBorrow <- newSTBitSet totP; candBorrow <- newSTBitSet totP
   clearDeps <- newSTTable totP; clearWork <- newSTVec (min totP 64)
-  reuseSums <- newSTBitSet sumCap; offRef <- newSTRef (the Nat 0)
+  reuseSums <- newSTBitSet sumCap; dirty <- newSTVec 16
+  offRef <- newSTRef (the Nat 0)
   forEachST fns (\fg => do
     pOff <- readSTRef offRef
     let pLen = length fg.params
     writeSTRef offRef (pOff + pLen)
     let nCap = definitionCapacity fg
     nodeTbl <- newSTTable nCap; rgnTbl <- newSTTable (regionCapacity fg); destr <- newSTBitSet nCap
-    clearAllST reuseSums
+    clearDirtyBitsST reuseSums dirty
     forEachST fg.regions (\rn => insertST rgnTbl rn.rgnId rn)
     forEachST fg.nodes (\nd => do
       insertST nodeTbl nd.nodeId nd
@@ -338,9 +347,11 @@ buildBorrowEnv boundaries fns layouts = do
         (InstField _ _ _, s :: _) => setBitST destr s
         (InstTag, s :: _) => setBitST destr s
         (InstCon sid cid FreshCell, _) => do
-          msi <- lookupST sumTbl sid
-          whenJustST msi (\si => whenST (si.maxCellBytes > 0) $
-            whenJustST (findCtor cid si) (\c => whenST (not (ctorIsAtom c) && ctorTotalBytes c >= 8) (setBitST reuseSums sid)))
+          Just si <- lookupST sumTbl sid | Nothing => pure ()
+          True <- pure (si.maxCellBytes > 0) | False => pure ()
+          False <- testBitST reuseSums sid | True => pure ()
+          Just c <- pure (findCtor cid si) | Nothing => pure ()
+          whenST (not (ctorIsAtom c) && ctorTotalBytes c >= 8) (markDirtyST reuseSums dirty sid)
         _ => pure ())
     whenJustST (case fg.retTy of TSum sid => Just sid; _ => Nothing) (\sid => do
       True <- testBitST reuseSums sid | False => pure ()

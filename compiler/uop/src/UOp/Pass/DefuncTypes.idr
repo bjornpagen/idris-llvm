@@ -74,7 +74,7 @@ export
 allClosed : CloseStage -> FnGraph -> Bool
 allClosed k fg = closedTy k fg.retTy
               && all (all (closedTy k . argTy) . args) fg.regions
-              && all (closedTy k . ty) fg.nodes
+              && all (closedTy k . (.ty)) fg.nodes
 
 -- Closed closure-family contracts & ownership-mode agreement
 
@@ -221,7 +221,8 @@ record ResolvedFamily where
 public export
 record DefuncPlan where
   constructor MkDefuncPlan
-  origFnCount   : Nat
+  originals     : List FnGraph
+  applications  : Nat
   families      : List ClosFamily
   extraErrors   : List (Nat, String)
 

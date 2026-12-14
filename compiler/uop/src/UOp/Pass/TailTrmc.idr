@@ -55,7 +55,7 @@ destination layouts name ty arity top call con = do
   _ <- guard (con.ty == TSum sid)
   i <- findStmtIdx call.nodeId con.src
   mask <- destinationMask layouts sid cid i call.ty
-  let cell = {src := removeAt i con.src, instr := InstCon sid cid (formation mask)} con
+  let cell = (mkStmtNode con.nodeId con.ty con.home (removeAt i con.src) (InstCon sid cid (formation mask))).node
   pure (MkTrmcArm call top cell i)
 
 -- Each constructor wraps the preceding result once. A retain for an
@@ -78,7 +78,8 @@ findArm layouts arena uses arity rn = do
       case (outer, n.instr, n.src, count) of
         (Just parent, InstDup, [v], 0) => do
           True <- pure (parent.op == OpCon && elem v parent.src) | False => pure Nothing
-          Just (MkUOpNode _ ty _ [p] (InstField _ _ _)) <- lookupNodeST arena v | _ => pure Nothing
+          Just candidate <- lookupNodeST arena v | Nothing => pure Nothing
+          let (ty, [p], InstField _ _ _) = viewNode candidate | _ => pure Nothing
           Just owner <- lookupST arena.argMap p | Nothing => pure Nothing
           ifST (owner.argMode == Borrow && immutableLeaf ty) (walk top outer us) (pure Nothing)
         (_, _, _, 1) => case outer of
@@ -146,7 +147,7 @@ data Route = Enter String | Worker String UOpId UOpId | Loop RegionId UOpId
 rewriteTermToTailCallST : STFnArena s -> UOpId -> List UOpId -> String -> ST s ()
 rewriteTermToTailCallST arena termId args callee = do
   Just tn <- lookupNodeST arena termId | Nothing => pure ()
-  putNodeST arena (mkTermNode termId TUnit tn.home args (InstTailCall callee)).node
+  putNodeST arena (mkTermNode termId tn.home args (InstTailCall callee)).node
 
 -- Take the field address while the fresh cell is still owned here.
 -- Every enclosing constructor consumes its child, right up to the fill.
@@ -215,14 +216,14 @@ rewriteWorkerExitST wArena origName workerName paramLen retTy rootParamId holePa
     (InstReturn, [v]) => do
       fillId <- appendFreshStmtST wArena TUnit rid [holeParamId, v] (InstHole HoleFill)
       putRegionST wArena ({ stmts := rn.stmts ++ [fillId] } rn)
-      putNodeST wArena ({ src := [rootParamId] } tc)
+      putNodeST wArena (withNodeSrc [rootParamId] tc)
     (InstTailCall nm, tcSrc) =>
       ifST (nm == origName && length tcSrc == paramLen)
         (rewriteTermToTailCallST wArena rn.term (rootParamId :: holeParamId :: tcSrc) workerName)
         (do callId <- appendFreshStmtST wArena retTy rid tcSrc (InstCall nm)
             fillId <- appendFreshStmtST wArena TUnit rid [holeParamId, callId] (InstHole HoleFill)
             putRegionST wArena ({ stmts := rn.stmts ++ [callId, fillId] } rn)
-            putNodeST wArena (mkTermNode rn.term TUnit rid [rootParamId] InstReturn).node)
+            putNodeST wArena (mkTermNode rn.term rid [rootParamId] InstReturn).node)
     _ => pure ()
 
 lowerAnalyzedSplitWorkerST : StrMap () -> FnGraph -> TrmcAnalysis s -> ST s (FnGraph, FnGraph)
@@ -265,7 +266,8 @@ freshResultsST layouts fg arity nodes regions = allListST eligible fg.nodes
     eligible : UOpNode -> ST s Bool
     eligible n = if n.op /= OpCon || n.ty /= fg.retTy then pure True else do
       Just r <- lookupST regions n.home | Nothing => pure False
-      Just (MkUOpNode _ _ _ [v] InstReturn) <- lookupST nodes r.term | _ => pure False
+      Just candidate <- lookupST nodes r.term | Nothing => pure False
+      let (_, [v], InstReturn) = viewNode candidate | _ => pure False
       True <- pure (v == n.nodeId) | False => pure False
       top :: prev :: _ <- pure (reverse r.stmts) | _ => pure False
       Just call <- lookupST nodes prev | Nothing => pure False

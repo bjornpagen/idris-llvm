@@ -69,7 +69,8 @@ activations : FrameLoans m table -> List Activation
 activations (Delivered xs _ _) = xs
 
 export
-verifyFrameTransfersWith : ((g : FnGraph) -> ReadCheck -> Either OwnershipError (Destinations g)) ->
+verifyFrameTransfersWith : (SortedMap String FnSig -> (g : FnGraph) -> ReadCheck ->
+                            Either OwnershipError (Destinations g)) ->
                            (layouts : LayoutTable) -> (m : UIRModule) ->
                            FrameLoans m layouts -> Either OwnershipError ()
 verifyFrameTransfersWith check layouts m (Delivered _ rows _) =
@@ -79,7 +80,7 @@ verifyFrameTransfersWith check layouts m (Delivered _ rows _) =
     inspect : SortedMap String FnSig -> Fragment -> Either OwnershipError ()
     inspect sigs (Built fg loans via) = do
       let reads = prepareReadsWith (\u => Data.List.lookup u via) (\t => isTrackedLayoutTy t layouts) fg
-      Right ok <- pure (check fg reads)
+      Right ok <- pure (check sigs fg reads)
         | Left err => Left (ErrOwnershipInFunction fg.fnName err)
       let pins = heldAt loans
       Right () <- pure (verifyTransfersAt (\t, u => pins t u || anchored ok t u) reads sigs fg)
@@ -120,7 +121,7 @@ buildEntryWrapperST m = do
       pure [ic]
   paramIds <- bindFrameArgsST arena m.origParams
   (retVal, call, loads) <- callWorkerST arena m (initArg ++ paramIds)
-  retId <- appendFreshTermST arena TUnit 0 [retVal] InstReturn
+  retId <- appendFreshTermST arena 0 [retVal] InstReturn
   mR0b  <- lookupRegionST arena 0
   whenJustST mR0b (\r0 => putRegionST arena ({ term := retId } r0))
   pure (!(freezeFnArenaST arena), call, loads)
@@ -169,7 +170,7 @@ buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts entries arms e
     _ <- pushSTVec evidence (initialActivation dfgArena.fnName rSent result vVal stores m.origName call loads)
     pure ())
   uConst  <- emitConstUnitST dfgArena rSent
-  sentRet <- appendFreshTermST dfgArena TUnit rSent [uConst] InstReturn
+  sentRet <- appendFreshTermST dfgArena rSent [uConst] InstReturn
   mRs <- lookupRegionST dfgArena rSent
   whenJustST mRs (\rs => putRegionST dfgArena ({ term := sentRet } rs))
 
@@ -199,13 +200,13 @@ buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts entries arms e
   contArms <- toListSTVec contArmsVec
 
   rDef  <- appendFreshChildRegionST dfgArena 0 RgnSwitchArm [] [] 0
-  failure <- appendFreshTermST dfgArena TUnit rDef []
+  failure <- appendFreshTermST dfgArena rDef []
                (InstCrash CrashNoClauseMatched (MkLoc dfgArena.fnName 0 0))
   mRd   <- lookupRegionST dfgArena rDef
   whenJustST mRd (\rd => putRegionST dfgArena ({ term := failure } rd))
 
   let allArms = (0, rSent) :: contArms
-  swId <- appendFreshTermST dfgArena TUnit 0 [dispatchTag top] (InstSwitch allArms rDef)
+  swId <- appendFreshTermST dfgArena 0 [dispatchTag top] (InstSwitch allArms rDef)
   mR0  <- lookupRegionST dfgArena 0
   whenJustST mR0 (\r0 => putRegionST dfgArena ({ term := swId } r0))
   pure (Built !(freezeFnArenaST dfgArena) !(readSTRef restored) [])
@@ -272,7 +273,7 @@ peelAccumLoopInPlaceST frFg =
               inN <- testBitST inLoopNdBS nd.nodeId
               whenST inN $
                 putNodeST arena (mkTermNode nd.nodeId
-                  TUnit nd.home nd.src (InstTailCall frFg.fnName)).node)
+                  nd.home nd.src (InstTailCall frFg.fnName)).node)
           forEachST frFg.regions (\r => do
             inR <- testBitST inLoopRgnBS r.rgnId
             ifST inR
@@ -307,7 +308,7 @@ rewriteFrReturnsST sccId selfMem memMap frFg0 = do
               retArg <- case tn.src of
                           (v :: _) => pure v
                           []       => emitConstUnitST arena rid
-              putNodeST arena (mkTermNode rn.term TUnit rid [retArg] (InstTailCall retDisp)).node
+              putNodeST arena (mkTermNode rn.term rid [retArg] (InstTailCall retDisp)).node
             InstTailCall nm =>
               case smLookup nm memMap of
                 Just callee => do
@@ -317,7 +318,7 @@ rewriteFrReturnsST sccId selfMem memMap frFg0 = do
                       ic <- appendFreshPureST arena iTy rid [] (InstConst iCv)
                       pure (ic :: tn.src)
                   putNodeST arena (mkTermNode tn.nodeId
-                    TUnit rid newSrc (InstTailCall callee.frName)).node
+                    rid newSrc (InstTailCall callee.frName)).node
                 Nothing =>
                   unlessST (nm == selfMem.frName) $ do
                     putNodeST arena (mkStmtNode tn.nodeId

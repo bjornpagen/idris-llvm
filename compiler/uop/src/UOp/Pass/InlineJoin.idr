@@ -65,7 +65,7 @@ tryCollapseUniformJumpSwitchST nm ps rm rq fg = do
     Just (tgt, args) <- commonJump nm rm rn (switchEntries arms defR) Nothing | Nothing => pure ()
     -- Removing the switch also removes a use of its strict scrutinee.
     True <- readyValuesST nm ps cap (\_ => pure Nothing) sw.src | False => pure ()
-    let jmpNd = (mkTermNode rn.term TUnit r args (InstJump tgt)).node
+    let jmpNd = (mkTermNode rn.term r args (InstJump tgt)).node
     writeSTRef resRef (Just ({ nodes := replaceNode jmpNd fg.nodes } fg)))
   readSTRef resRef
 
@@ -136,7 +136,7 @@ applyMovesST rCap rm moves fg = do
     k <- testBitST killed nd.nodeId
     ifST k (pure (mkUnitTombstoneNode nd.nodeId h')) (do
       s' <- ifST hasSub (mapListST (resolveSubstST nLim subst) nd.src) (pure nd.src)
-      pure ({ home := h', src := s' } nd))) fg.nodes
+      pure (relabelNode nd.nodeId h' s' nd))) fg.nodes
   rs <- newSTVec (length fg.regions)
   forEachST fg.regions (\orig => do
     Just rn <- lookupST rm orig.rgnId | Nothing => pure ()
@@ -268,7 +268,7 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR jr jrs fg =
                                     k  <- testBitST killBits nd.nodeId
                                     ifST k (pure (mkUnitTombstoneNode nd.nodeId h')) (do
                                       s' <- ifST hasSub (mapListST (resolveSubstST nLim repTbl) nd.src) (pure nd.src)
-                                      pure ({ home := h', src := s' } nd))) fg.nodes
+                                      pure (relabelNode nd.nodeId h' s' nd))) fg.nodes
                                   rgsVec <- newSTVec (length fg.regions)
                                   forEachST fg.regions (\rn =>
                                     unlessST (rn.rgnId == jr) (do

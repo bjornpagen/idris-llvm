@@ -45,7 +45,9 @@ index g =
       blocks = denseFromKeyed (.rgnId) g.regions
       root = denseLookup g.root blocks
       keys = case root >>= (\r => denseLookup r.term nodes) of
-        Just (Result (MkUOpNode _ _ _ _ (InstSwitch arms _))) => SM.fromList arms
+        Just (Result n) => case n.instr of
+          InstSwitch arms _ => SM.fromList arms
+          _ => SM.empty
         _ => SM.empty
   in Indexed g nodes blocks keys (length g.regions) (any usesOrigin g.nodes)
   where
@@ -74,7 +76,7 @@ literal g u i = do
 
 relative : View -> UOpId -> Nat -> UOpId -> Maybe ()
 relative g top amount p = do
-  MkUOpNode _ _ _ [x, k] (InstAlu AluSub) <- node g p | _ => Nothing
+  (_, [x, k], InstAlu AluSub) <- map viewNode (node g p) | _ => Nothing
   guard (x == top)
   literal g k amount
 
@@ -339,7 +341,6 @@ verifyFrameCredits layouts counted m linked loans = do
   let rows = activations loans
       inputs = countedRows counted
       sources = SM.fromList (map (\pair@(g ** _) => (g.fnName, pair)) inputs)
-      sigs = indexSignatures (map graphSignature m.fns)
       workers = SM.fromList (mapMaybe (\g => map (\(t, _) => (g.fnName, t)) (workerInput g)) m.fns)
       used = SS.fromList (concatMap participating rows)
       graphs = SM.fromList (mapMaybe (\g => if SS.contains g.fnName used
@@ -349,11 +350,11 @@ verifyFrameCredits layouts counted m linked loans = do
       origins = SM.fromList (mapMaybe (\(g ** _) => if SS.contains g.fnName need
                                  then Just (g.fnName, index g) else Nothing) inputs)
   claims <- foldlM (recordSite layouts sources targets graphs origins) SM.empty rows
-  verifyFrameTransfersWith (audit sigs workers claims) layouts m loans
+  verifyFrameTransfersWith (audit workers claims) layouts m loans
   where
-    audit : SM.SortedMap String FnSig -> SM.SortedMap String Ty -> Claims ->
+    audit : SM.SortedMap String Ty -> Claims -> SM.SortedMap String FnSig ->
             (g : FnGraph) -> ReadCheck -> Check (Destinations g)
-    audit sigs workers claims g reads = do
+    audit workers claims sigs g reads = do
       let c = fromMaybe empty (SM.lookup g.fnName claims)
       Nothing <- pure (find (\n => n.op == OpFrameOp && not (SS.contains n.nodeId c.checked)) g.nodes)
         | Just n => Left (ErrUnverifiedCredit n.nodeId "unmatched frame operation")

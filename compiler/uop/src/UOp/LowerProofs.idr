@@ -304,7 +304,7 @@ stepAllocNode : (t : Ty) -> (r : RegionId) ->
                 StepPost ph st (Builtin.snd (allocNode t r ss ins st))
 stepAllocNode t r ss ins (MkBuildState nn nr ns rs sc) pOk (MkBuildInv nOk rND rLt) =
   MkStepPost (MkBuildInv (pOk :: nOk) rND rLt) reflexive [] Refl [] [] NDNil
-             (supplyNode nn ns rs (MkUOpNode nn t r ss ins) Refl)
+             (supplyNode nn ns rs (allocatedNode nn t r ss ins) Refl)
 
 -- Hash-consing either finds an existing ID or emits a fresh recipe.
 recipeInfo : (ph : Phase) -> (u, r : Nat) -> (k : PureKey) ->

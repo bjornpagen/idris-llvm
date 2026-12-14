@@ -212,8 +212,8 @@ isCallNode = isJust . directCallee
 public export
 retargetCall : UOpNode -> String -> List UOpId -> UOpNode
 retargetCall nd name args = case nd.instr of
-  InstCall _ => { instr := InstCall name, src := args } nd
-  InstTailCall _ => { instr := InstTailCall name, src := args } nd
+  InstCall _ => (mkStmtNode nd.nodeId nd.ty nd.home args (InstCall name)).node
+  InstTailCall _ => (mkTermNode nd.nodeId nd.home args (InstTailCall name)).node
   _ => nd
 
 startsWithStr : String -> String -> Bool
@@ -288,7 +288,7 @@ addDenseTermNode : Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
                    FnGraph -> (UOpId, FnGraph)
 addDenseTermNode ty home src ins {ok} fg =
   let nid = definitionCapacity fg
-      nd  = (mkTermNode nid ty home src ins {ok}).node
+      nd  = (mkTermNode nid home src ins {ok}).node
   in (nid, { nodes := fg.nodes ++ [nd] } fg)
 
 public export
@@ -297,7 +297,7 @@ demoteTailCall tn home fg =
   case tn.instr of
     InstTailCall nm =>
       let (cid, fg1) = addDenseStmtNode fg.retTy home tn.src (InstCall nm) fg
-          tn' = (mkTermNode tn.nodeId TUnit home [cid] InstReturn).node
+          tn' = (mkTermNode tn.nodeId home [cid] InstReturn).node
           rgs' = case lookupRegion home fg1.regions of
                    Nothing => fg1.regions
                    Just rn => replaceRegion ({ stmts := rn.stmts ++ [cid] } rn) fg1.regions

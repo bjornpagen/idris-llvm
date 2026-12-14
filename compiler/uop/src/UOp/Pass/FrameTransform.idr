@@ -238,7 +238,7 @@ emitSubI64ST arena r lhs imm = do
 public export
 emitFrameTailCallST : STFnArena s -> RegionId -> List UOpId -> String -> ST s UOpId
 emitFrameTailCallST arena r args callee =
-  appendFreshTermST arena TUnit r args (InstTailCall callee)
+  appendFreshTermST arena r args (InstTailCall callee)
 
 -- Cheap pure rematerialization predicate (avoids spilling trivial integer/select ops)
 

@@ -426,7 +426,8 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves beyond promSet = d
         -- A descendant rebuilding a record from its own fields can reuse
         -- that record even when the surrounding container has a different type.
         forEachST nd.src (\u => do
-          Just (MkUOpNode _ _ _ [v] (InstField s c _)) <- resultAtST idx.defs u | _ => pure ()
+          Just candidate <- resultAtST idx.defs u | Nothing => pure ()
+          let (_, [v], InstField s c _) = viewNode candidate | _ => pure ()
           whenST (s == sid && c == ctor) $ do
             Just home <- homeOfST idx v | Nothing => pure ()
             whenST (home /= r) (setBitST rebuilt v)))
@@ -499,7 +500,8 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves beyond promSet = d
               case order of
                 ObservableDrops => pure ()
                 SilentDrops => forEachST nd.src (\u => do
-                  Just (MkUOpNode _ (TSum _) _ _ (InstField _ _ _)) <- resultAtST idx.defs u | _ => pure ()
+                  Just candidate <- resultAtST idx.defs u | Nothing => pure ()
+                  let (TSum _, _, InstField _ _ _) = viewNode candidate | _ => pure ()
                   Just [p] <- lookupST idx.baseViewContainers u | _ => pure ()
                   -- Keep the earliest assembly after the final read of p.
                   Nothing <- local lastUse p | Just _ => pure ()
@@ -700,7 +702,8 @@ analyzePerceusScopeST calls idx scopeRoot = do
                 whenST (r == nd.home) (setBitST beyond v)
               forEachST roles.consumed $ \v => do
                 insertST packed v nd.home
-                Just (MkUOpNode _ _ _ [p] (InstField t k _)) <- resultAtST idx.defs v | _ => pure ()
+                Just candidate <- resultAtST idx.defs v | Nothing => pure ()
+                let (_, [p], InstField t k _) = viewNode candidate | _ => pure ()
                 whenST (s == t && c == k) (insertST packed p nd.home)
             _ => pure ()
           insertST rolesTbl u roles)

@@ -210,8 +210,11 @@ fresh node = MkBuildM $ \st =>
   let nid = st.nextId
   in (nid, MkGraphAcc (S nid) (node nid :: st.nodesRev))
 
-emitNode : Ty -> RegionId -> List UOpId -> Instruction -> BuildM UOpId
-emitNode ty r src ins = fresh $ \u => MkUOpNode u ty r src ins
+emitRecipe : RegionId -> PureKey -> BuildM UOpId
+emitRecipe r key = fresh $ \u => recipeNode u r key
+
+emitBits : Width -> Signedness -> Integer -> RegionId -> BuildM UOpId
+emitBits w sign n r = emitRecipe r (PKConst (CBits w sign (maskBits w n)))
 
 export
 blockParam : Ty -> OwnershipMode -> BuildM BlockArg
@@ -227,15 +230,15 @@ typedParam t mode = do
 
 export
 emitI64 : Integer -> RegionId -> BuildM UOpId
-emitI64 v r = emitNode i64Ty r [] (InstConst (CBits W64 Signed (maskBits W64 v)))
+emitI64 = emitBits W64 Signed
 
 export
 emitU64 : Integer -> RegionId -> BuildM UOpId
-emitU64 v r = emitNode (TInt W64 Unsigned) r [] (InstConst (CBits W64 Unsigned (maskBits W64 v)))
+emitU64 = emitBits W64 Unsigned
 
 export
 emitU32 : Integer -> RegionId -> BuildM UOpId
-emitU32 v r = emitNode (TInt W32 Unsigned) r [] (InstConst (CBits W32 Unsigned (maskBits W32 v)))
+emitU32 = emitBits W32 Unsigned
 
 export
 extent : Nat -> RegionId -> BuildM (Operand (TInt W64 Signed))
@@ -243,7 +246,7 @@ extent n r = Result <$> emitI64 (cast n) r
 
 export
 int32 : Integer -> RegionId -> BuildM (Operand (TInt W32 Signed))
-int32 v r = Result <$> emitNode i32T r [] (InstConst (CBits W32 Signed (maskBits W32 v)))
+int32 v r = Result <$> emitBits W32 Signed v r
 
 export
 reductionIndex : (body : RegionId) -> BuildM (IndexParam body)
@@ -251,14 +254,14 @@ reductionIndex body = Counter <$> blockParam i64Ty Borrow
 
 export
 emitBool : Bool -> RegionId -> BuildM UOpId
-emitBool b r = emitNode TBool r [] (InstConst (CBool b))
+emitBool b r = emitRecipe r (PKConst (CBool b))
 
 export
 emitFloatBits : Ty -> Bits64 -> RegionId -> BuildM UOpId
-emitFloatBits TF64 bits r = emitNode TF64 r [] (InstConst (CF64 bits))
+emitFloatBits TF64 bits r = emitRecipe r (PKConst (CF64 bits))
 emitFloatBits ty   bits r = do
-  c64 <- emitNode TF64 r [] (InstConst (CF64 bits))
-  emitNode ty r [c64] (InstCast CastNumNarrow)
+  c64 <- emitRecipe r (PKConst (CF64 bits))
+  emitRecipe r (PKCast CastNumNarrow ty c64)
 
 export
 floatValue : (t : Ty) -> {auto 0 flt : IsArithFloat t} -> Bits64 -> RegionId -> BuildM (Operand t)
@@ -266,20 +269,20 @@ floatValue t bits r = Result <$> emitFloatBits t bits r
 
 export
 emitZero : (t : Ty) -> {auto 0 ok : ReduceTyping AcAdd t} -> RegionId -> BuildM (Operand t)
-emitZero (TInt w s) r = Result <$> emitNode (TInt w s) r [] (InstConst (CBits w s 0))
+emitZero (TInt w s) r = Result <$> emitRecipe r (PKConst (CBits w s 0))
 emitZero t r = Result <$> emitFloatBits t f64PosZeroBits r
 
 export
 emitAlu : AluOp -> Ty -> RegionId -> List UOpId -> BuildM UOpId
-emitAlu op ty r srcs = emitNode ty r srcs (InstAlu op)
+emitAlu op ty r srcs = emitRecipe r (PKAlu op ty srcs)
 
 export
 emitCast : CastOp -> Ty -> RegionId -> UOpId -> BuildM UOpId
-emitCast cop ty r src = emitNode ty r [src] (InstCast cop)
+emitCast cop ty r src = emitRecipe r (PKCast cop ty src)
 
 export
 emitWhere : Ty -> RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-emitWhere ty r cond tVal fVal = emitNode ty r [cond, tVal, fVal] InstWhere
+emitWhere ty r cond tVal fVal = emitRecipe r (PKWhere ty cond tVal fVal)
 
 export
 emitBoolAnd : RegionId -> UOpId -> UOpId -> BuildM UOpId
@@ -289,23 +292,23 @@ emitBoolAnd r a b = do
 
 export
 emitLoad : Ty -> RegionId -> UOpId -> UOpId -> BuildM UOpId
-emitLoad ty r buf ix = emitNode ty r [buf, ix] InstLoad
+emitLoad ty r buf ix = fresh $ \u => (mkStmtNode u ty r [buf, ix] InstLoad).node
 
 export
 emitStore : RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-emitStore r buf ix val = emitNode TUnit r [buf, ix, val] InstStore
+emitStore r buf ix val = fresh $ \u => (mkStmtNode u TUnit r [buf, ix, val] InstStore).node
 
 export
 emitRange : AxisKind -> RegionId -> UOpId -> RegionId -> BuildM UOpId
-emitRange ax r ext bodyR = emitNode TUnit r [ext] (InstRange ax bodyR)
+emitRange ax r ext bodyR = fresh $ \u => (mkStmtNode u TUnit r [ext] (InstRange ax bodyR)).node
 
 emitReturn : RegionId -> UOpId -> BuildM UOpId
-emitReturn r val = emitNode TUnit r [val] InstReturn
+emitReturn r val = fresh $ \u => (mkTermNode u r [val] InstReturn).node
 
 export
 emitUnitRet : RegionId -> BuildM UOpId
 emitUnitRet r = do
-  u <- emitNode TUnit r [] (InstConst CUnit)
+  u <- emitRecipe r (PKConst CUnit)
   emitReturn r u
 
 export

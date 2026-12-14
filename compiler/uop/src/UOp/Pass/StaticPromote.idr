@@ -168,7 +168,7 @@ promoteFnST pf fg =
         forEachST fg.nodes (\nd => do
           p <- testBitST promoted nd.nodeId
           let nd' = case (p, nd.instr) of
-                (True, InstCon s c FreshCell) => { instr := InstCon s c StaticCell } nd
+                (True, InstCon s c FreshCell) => (mkStmtNode nd.nodeId nd.ty nd.home nd.src (InstCon s c StaticCell)).node
                 _ => nd
           _ <- pushSTVec outNodes nd'
           pure ())

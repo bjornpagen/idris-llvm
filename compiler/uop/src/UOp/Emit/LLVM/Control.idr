@@ -233,9 +233,9 @@ record FieldDupInfo where
 
 asFieldNodeST : STNatMap s UOpNode -> UOpId -> ST s (Maybe (UOpId, Nat, Nat, Nat, Ty))
 asFieldNodeST nmap uid = do
-  mnd <- lookupNatMap nmap uid
-  pure $ case mnd of
-    Just (MkUOpNode _ ty _ [xId] (InstField sid cid fidx)) => Just (xId, sid, cid, fidx, ty)
+  Just n <- lookupNatMap nmap uid | Nothing => pure Nothing
+  pure $ case viewNode n of
+    (ty, [xId], InstField sid cid fidx) => Just (xId, sid, cid, fidx, ty)
     _ => Nothing
 
 data UnpackPlan

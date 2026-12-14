@@ -97,24 +97,16 @@ encodeIntegerMag (S k) n =
   if n == 0 then []
   else cast (n `mod` 256) :: encodeIntegerMag k (n `div` 256)
 
-magBytesCount : Integer -> Nat
-magBytesCount n = if n <= 0 then 0 else go 1024 n
-  where
-    go : Nat -> Integer -> Nat
-    go Z _ = 0
-    go (S k) x = if x == 0 then 0 else S (go k (x `div` 256))
-
-||| Canonical unsigned LEB128 encoding for `Nat` (1 byte for 0..127, arbitrary precision).
+-- Each nonzero quotient is strictly smaller than the input. Use that
+-- value as a structural bound, consuming one step per output byte.
 export
 encodeNat : Nat -> List Bits8
-encodeNat n = go 1024 (cast {to = Integer} n)
+encodeNat n = go n (cast n)
   where
     go : Nat -> Integer -> List Bits8
-    go Z x = [cast (x `mod` 128)]
-    go (S k) x =
-      let lo : Bits8 = cast (x `mod` 128)
-          hi = x `div` 128
-      in if hi == 0 then [lo] else (lo .|. 0x80) :: go k hi
+    go Z _ = [0]
+    go (S k) x = if x < 128 then [cast x]
+                 else (cast (x `mod` 128) .|. 0x80) :: go k (x `div` 128)
 
 decodeNatGo : Integer -> Integer -> List Bits8 -> Either String (Nat, List Bits8)
 decodeNatGo _ _ [] = Left "unexpected EOF reading uleb128"
@@ -162,9 +154,8 @@ encodeInteger : Integer -> List Bits8
 encodeInteger x =
   let neg = x < 0
       mag = abs x
-      cnt = magBytesCount mag
-      bs  = encodeIntegerMag cnt mag
-  in encodeBool neg ++ encodeNat cnt ++ bs
+      bs = encodeIntegerMag (cast mag) mag
+  in encodeBool neg ++ encodeNat (length bs) ++ bs
 
 export
 decodeInteger : List Bits8 -> Either String (Integer, List Bits8)
@@ -653,7 +644,8 @@ decodeNode bs =
   bindE (decodeNat r4) $ \(hm, r5) =>
   bindE (decodeList decodeNat r5) $ \(srcs, r6) =>
   bindE (decodeFields t op r6) $ \(ins, r7) =>
-  Right (MkUOpNode nid t hm srcs ins, r7)
+  bindE (checkedNode nid t hm srcs ins) $ \nd =>
+  Right (nd, r7)
 
 ||| The enclosing block and argument order determine home and slot.
 ||| The root's arguments are also the entire parameter signature.

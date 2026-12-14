@@ -127,9 +127,7 @@ markTailCallsInFnST SilentDrops sigMap fg0 =
                   whenJustST mCall (\callNd =>
                     whenST (calleeCompatibleMap sigMap fg0.retTy callNd) $ do
                       InstCall nm <- pure callNd.instr | _ => pure ()
-                      putNodeST arena ({ ty := TUnit
-                                       , src := callNd.src
-                                       , instr := InstTailCall nm } termNd)
+                      putNodeST arena (mkTermNode termNd.nodeId termNd.home callNd.src (InstTailCall nm)).node
                       setBitST removedBS retVal
                       writeSTRef hasRemRef True)
               _ => pure ())))
@@ -426,8 +424,8 @@ lowerAccumInFnST basis fg = do
   changed <- newSTBitSet rCap
   removed <- newSTBitSet nCap
   forEachST arms (\arm => do
-    putNodeST arena ({ src := fill (\x,y => [x,y]) arm.operand lp.loopStateId } arm.consumer)
-    whenJustST arm.release (\d => putNodeST arena ({ src := [lp.loopStateId] } d))
+    putNodeST arena (withNodeSrc (fill (\x,y => [x,y]) arm.operand lp.loopStateId) arm.consumer)
+    whenJustST arm.release (\d => putNodeST arena (withNodeSrc [lp.loopStateId] d))
     rewriteTermToJumpST arena arm.term arm.result arm.call.src lp.loopR
     setBitST changed arm.call.home
     setBitST removed arm.call.nodeId)

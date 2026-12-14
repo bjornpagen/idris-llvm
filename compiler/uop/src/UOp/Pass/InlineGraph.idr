@@ -224,8 +224,8 @@ renameNode value label n = do
   Just u <- value n.nodeId | _ => pure Nothing
   Just h <- label n.home | _ => pure Nothing
   Just inputs <- mapStrictST value n.src | _ => pure Nothing
-  Just ins <- runSTMaybe (traverseInstrRegions (MkSTMaybe . label) n.instr) | _ => pure Nothing
-  pure (Just ({ nodeId := u, home := h, src := inputs, instr := ins } n))
+  Just moved <- runSTMaybe (traverseNodeRegions (MkSTMaybe . label) n) | _ => pure Nothing
+  pure (Just (relabelNode u h inputs moved))
 
 renameRegion : Rename s -> Rename s -> RegionNode -> ST s (Maybe RegionNode)
 renameRegion value label r = do

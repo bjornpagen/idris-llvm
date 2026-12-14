@@ -361,14 +361,14 @@ terminal exit b =
     YieldValue u => do
       ty <- operandTypes b [u]
       unless (ty == [b.current.result]) $ Left (ErrSignature "return" [b.current.result] ty)
-      pure (mkTermNode uid TUnit home [u] InstReturn).node
+      pure (mkTermNode uid home [u] InstReturn).node
     BranchOn u arms def => do
       [t] <- operandTypes b [u] | _ => Left (ErrMissingValue u)
       unless (isScrutTyBool t) $ Left (ErrBinding ("invalid switch on " ++ show t))
-      pure (mkTermNode uid TUnit home [u] (InstSwitch arms def)).node
+      pure (mkTermNode uid home [u] (InstSwitch arms def)).node
     TailTo info args => do
       checkedCall b info args b.current.result "tail call"
-      pure (mkTermNode uid TUnit home args (InstTailCall info.mangledName)).node
+      pure (mkTermNode uid home args (InstTailCall info.mangledName)).node
     CrashAt cause loc => crash cause loc []
     CrashMessage loc u => crash CrashUserMessage loc [u]
   where
@@ -376,7 +376,7 @@ terminal exit b =
     crash cause loc ids = do
       ts <- operandTypes b ids
       unless (crashTypesOk cause ts) $ Left (ErrBinding ("invalid operand for " ++ crashCauseName cause))
-      pure (mkTermNode b.nextNode TUnit b.current.rgnId ids (InstCrash cause loc)).node
+      pure (mkTermNode b.nextNode b.current.rgnId ids (InstCrash cause loc)).node
 
 seal : OpenRegion -> Maybe RegionId -> RegionKind -> UOpId -> RegionNode
 seal r parent kind term = MkRegionNode r.rgnId parent kind r.args [] (reverse r.stepsRev) term
@@ -422,7 +422,7 @@ emitPure key b =
 
 emitStmt : Instruction -> Ty -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
 emitStmt ins ty srcs b =
-  let nd = MkUOpNode b.nextNode ty b.current.rgnId srcs ins
+  let nd = allocatedNode b.nextNode ty b.current.rgnId srcs ins
   in define nd ({ stepsRev $= (b.nextNode ::) } b.current) b
 
 export

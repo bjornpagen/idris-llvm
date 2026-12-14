@@ -119,11 +119,11 @@ appendFreshStmtST arena ty home srcs ins {ok} = do
   appendCheckedNodeST arena (mkStmtNode nid ty home srcs ins {ok})
 
 public export
-appendFreshTermST : STFnArena s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+appendFreshTermST : STFnArena s -> RegionId -> List UOpId -> (ins : Instruction) ->
                     {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> ST s UOpId
-appendFreshTermST arena ty home srcs ins {ok} = do
+appendFreshTermST arena home srcs ins {ok} = do
   nid <- allocFreshNodeIdST arena
-  appendCheckedNodeST arena (mkTermNode nid ty home srcs ins {ok})
+  appendCheckedNodeST arena (mkTermNode nid home srcs ins {ok})
 
 public export
 lookupNodeST : STFnArena s -> UOpId -> ST s (Maybe UOpNode)
@@ -358,7 +358,7 @@ enterLoopST arena body initial state = do
     u <- allocFreshNodeIdST arena
     pure ({argId := u} a)) body.args
   let actuals = map snd state ++ map argId args
-  jump <- appendFreshTermST arena TUnit root actuals (InstJump body.rgnId)
+  jump <- appendFreshTermST arena root actuals (InstJump body.rgnId)
   rid <- appendFreshRootRegionST arena args [(length initial, body.rgnId)] initial jump
   putRegionST arena ({parent := Just rid, kind := RgnLoop, args := map fst state ++ body.args} body)
   writeSTRef arena.rootRef rid
@@ -385,7 +385,7 @@ rewriteTermToJumpST : STFnArena s -> UOpId -> UOpId -> List UOpId -> RegionId ->
 rewriteTermToJumpST arena termId stateVal args loopR = do
   mTn <- lookupNodeST arena termId
   whenJustST mTn (\tn =>
-    putNodeST arena (mkTermNode termId TUnit tn.home (stateVal :: args) (InstJump loopR)).node)
+    putNodeST arena (mkTermNode termId tn.home (stateVal :: args) (InstJump loopR)).node)
 
 public export
 rewriteStateLoopExitsST : STFnArena s -> STBitSet s -> StateLoopInfo ->
@@ -408,7 +408,7 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
               (InstReturn, [v]) => do
                 resId <- finishVal rid v False
                 mTn <- lookupNodeST arena rn.term
-                whenJustST mTn (\tn => putNodeST arena ({ src := [resId] } tn))
+                whenJustST mTn (\tn => putNodeST arena (withNodeSrc [resId] tn))
               (InstTailCall nm, tcSrc) =>
                 ifST (nm == arena.fnName && length tcSrc == lp.entryArity)
                   (rewriteTermToJumpST arena rn.term lp.loopStateId tcSrc lp.loopR)
@@ -416,7 +416,7 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
                       mRn1 <- lookupRegionST arena rid
                       whenJustST mRn1 (\rn1 => putRegionST arena ({ stmts := rn1.stmts ++ [callId] } rn1))
                       resId <- finishVal rid callId True
-                      putNodeST arena (mkTermNode rn.term TUnit rid [resId] InstReturn).node)
+                      putNodeST arena (mkTermNode rn.term rid [resId] InstReturn).node)
               _ => pure ()))))
 
 -- Interprocedural call-graph Iterative Tarjan SCC in Linear.ST
@@ -661,6 +661,6 @@ lowerSelfTailLoopInFn fg0 =
             whenJustST mRn (\rn => do
               mTn <- lookupNodeST arena rn.term
               whenJustST mTn (\tn =>
-                putNodeST arena (mkTermNode tn.nodeId TUnit tn.home tn.src (InstJump body.rgnId)).node))))
+                putNodeST arena (mkTermNode tn.nodeId tn.home tn.src (InstJump body.rgnId)).node))))
         fgOut <- freezeFnArenaST arena
         pure (Just fgOut))

@@ -72,43 +72,33 @@ readyValuesST nodes args cap scheduled roots = do
       _ => True
     scalar _ = False
 
+-- Retention and partial initialization impose an ordering constraint
+-- without changing a previously read field.
 public export
-nodeInvalidatesHeapReads : UOpNode -> Bool
-nodeInvalidatesHeapReads = instInvalidatesHeapReads . (.instr)
-
-||| Ordering axis: true iff `nd` imposes a memory/RC/call ordering barrier
-||| (cannot be reordered past interfering accesses or hoisted/sunk out of order).
-||| Strictly includes `OpDup` and all `OpHole` ops in addition to heap-invalidating ops.
-public export
-nodeOrdersMemory : UOpNode -> Bool
-nodeOrdersMemory nd =
-  case nd.instr of
-    InstDup    => True
-    InstHole _ => True
-    _          => nodeInvalidatesHeapReads nd
+instOrdersMemory : Instruction -> Bool
+instOrdersMemory InstDup = True
+instOrdersMemory (InstHole _) = True
+instOrdersMemory ins = instInvalidatesHeapReads ins
 
 public export
-0 applyInvalidatesHeapReads : (nd : UOpNode) -> nd.instr = InstApply -> nodeInvalidatesHeapReads nd = True
-applyInvalidatesHeapReads (MkUOpNode _ _ _ _ InstApply) Refl = Refl
+0 applyInvalidatesHeapReads : instInvalidatesHeapReads InstApply = True
+applyInvalidatesHeapReads = Refl
 
 public export
-0 barrierInvalidatesHeapReads : (nd : UOpNode) -> (sc : MemScope) ->
-                                nd.instr = InstBarrier sc -> nodeInvalidatesHeapReads nd = True
-barrierInvalidatesHeapReads (MkUOpNode _ _ _ _ (InstBarrier _)) _ Refl = Refl
+0 barrierInvalidatesHeapReads : (sc : MemScope) -> instInvalidatesHeapReads (InstBarrier sc) = True
+barrierInvalidatesHeapReads _ = Refl
 
 public export
-0 applyNeverHashCons : (nd : UOpNode) -> nd.instr = InstApply -> floatingRecipe nd = False
-applyNeverHashCons (MkUOpNode _ _ _ _ InstApply) Refl = Refl
+0 applyNeverHashCons : (t : Ty) -> isRecipe t InstApply = False
+applyNeverHashCons _ = Refl
 
 public export
-0 barrierNeverHashCons : (nd : UOpNode) -> (sc : MemScope) ->
-                         nd.instr = InstBarrier sc -> floatingRecipe nd = False
-barrierNeverHashCons (MkUOpNode _ _ _ _ (InstBarrier _)) _ Refl = Refl
+0 barrierNeverHashCons : (t : Ty) -> (sc : MemScope) -> isRecipe t (InstBarrier sc) = False
+barrierNeverHashCons _ _ = Refl
 
 public export
-0 dupOrdersWithoutCacheFlush : (nd : UOpNode) -> nd.instr = InstDup ->
-                               (nodeInvalidatesHeapReads nd = False, nodeOrdersMemory nd = True)
-dupOrdersWithoutCacheFlush (MkUOpNode _ _ _ _ InstDup) Refl = (Refl, Refl)
+0 dupOrdersWithoutCacheFlush : (instInvalidatesHeapReads InstDup = False, instOrdersMemory InstDup = True)
+dupOrdersWithoutCacheFlush = (Refl, Refl)
 
 -- Invariant-preserving flat graph edit helpers (no identity constructor aliases)
 
@@ -116,26 +106,6 @@ dupOrdersWithoutCacheFlush (MkUOpNode _ _ _ _ InstDup) Refl = (Refl, Refl)
 public export
 mkConstNode : UOpId -> RegionId -> ConstVal -> UOpNode
 mkConstNode nid home cv = (mkPureNode nid (constTy cv) home [] (InstConst cv)).node
-
-public export
-withNodeSrc : List UOpId -> UOpNode -> UOpNode
-withNodeSrc ss (MkUOpNode nid ty hm _ ins) = MkUOpNode nid ty hm ss ins
-
-public export
-withNodeTy : Ty -> UOpNode -> UOpNode
-withNodeTy ty (MkUOpNode nid _ hm ss ins) = MkUOpNode nid ty hm ss ins
-
-public export
-withNodeTyAndSrc : Ty -> List UOpId -> UOpNode -> UOpNode
-withNodeTyAndSrc ty ss (MkUOpNode nid _ hm _ ins) = MkUOpNode nid ty hm ss ins
-
-public export
-rehomeNode : RegionId -> UOpNode -> UOpNode
-rehomeNode hm (MkUOpNode nid ty _ ss ins) = MkUOpNode nid ty hm ss ins
-
-public export
-rewriteNodeInstr : Instruction -> List UOpId -> UOpNode -> UOpNode
-rewriteNodeInstr ins ss (MkUOpNode nid ty hm _ _) = MkUOpNode nid ty hm ss ins
 
 public export
 reparentRegion : Maybe RegionId -> RegionNode -> RegionNode
@@ -443,12 +413,13 @@ foldBuiltinExtCallWithTy _ _ _ = Nothing
 -- Pure algebraic simplification (closed outcome ADT replaces in-place mutation + Maybe)
 
 public export
-data SimplifyOutcome
-  = SimpNone
-  | SimpAlias UOpId
-  | SimpConst Ty ConstVal
-  | SimpRewriteNode Instruction (List UOpId)
-  | SimpRecipe PeepExpr
+data SimplifyOutcome : Type where
+  SimpNone : SimplifyOutcome
+  SimpAlias : UOpId -> SimplifyOutcome
+  SimpConst : ConstVal -> SimplifyOutcome
+  SimpRewriteNode : (ins : Instruction) -> List UOpId ->
+                    {auto 0 ok : opRole (instructionOp ins) = RolePure} -> SimplifyOutcome
+  SimpRecipe : PeepExpr -> SimplifyOutcome
 
 countInitBefore : Bits64 -> Nat -> Nat -> Nat
 countInitBefore _ _ Z = 0
@@ -488,7 +459,7 @@ isBitsAllOnes (Just (CBits w _ raw)) = maskBits w raw == widthMod w - 1
 isBitsAllOnes _                      = False
 
 mkZeroConst : Ty -> SimplifyOutcome
-mkZeroConst (TInt w s) = SimpConst (TInt w s) (CBits w s 0)
+mkZeroConst (TInt w s) = SimpConst (CBits w s 0)
 mkZeroConst _          = SimpNone
 
 ||| A widening preserves all source bits. The caller checks the resolved
@@ -528,7 +499,7 @@ trySimplifyPureWith getTy getNd resolve sc nd =
       case allConsts getC srcs of
         Just cvals@(_ :: _) =>
           case evalAluConst aop nd.ty cvals of
-            Just cv => SimpConst nd.ty cv
+            Just cv => SimpConst cv
             Nothing => tryAluAlgebra getC isUnaryAlu aop srcs
         _ => tryAluAlgebra getC isUnaryAlu aop srcs
     (InstCast cop, [s0]) =>
@@ -586,13 +557,13 @@ trySimplifyPureWith getTy getNd resolve sc nd =
         Nothing => SimpNone
     (InstTag, [cell]) =>
       case lookupCon sc cell of
-        Just ci => SimpConst (TInt W32 Unsigned) (CBits W32 Unsigned (cast ci.ctorId))
+        Just ci => SimpConst (CBits W32 Unsigned (cast ci.ctorId))
         Nothing =>
           case getNd cell of
             Just cn =>
               case cn.instr of
-                InstReuse _ cid _     => SimpConst (TInt W32 Unsigned) (CBits W32 Unsigned (cast cid))
-                InstConst (CAtom _ cid) => SimpConst (TInt W32 Unsigned) (CBits W32 Unsigned (cast cid))
+                InstReuse _ cid _     => SimpConst (CBits W32 Unsigned (cast cid))
+                InstConst (CAtom _ cid) => SimpConst (CBits W32 Unsigned (cast cid))
                 _ => SimpNone
             Nothing => SimpNone
     _ => SimpNone
@@ -602,7 +573,7 @@ trySimplifyPureWith getTy getNd resolve sc nd =
       case getC s0 of
         Just cv =>
           case evalCastConst cop nd.ty cv of
-            Just res => SimpConst nd.ty res
+            Just res => SimpConst res
             Nothing  => SimpNone
         Nothing => SimpNone
 
@@ -660,11 +631,11 @@ trySimplifyPureWith getTy getNd resolve sc nd =
         AluShrU => if isBitsZero cy then SimpAlias x else SimpNone
         AluMin => case nd.ty of TInt _ _ => if x == y then SimpAlias x else SimpNone; _ => SimpNone
         AluMax => case nd.ty of TInt _ _ => if x == y then SimpAlias x else SimpNone; _ => SimpNone
-        AluEq  => if x == y && notFloat x then SimpConst TBool (CBool True) else SimpNone
-        AluSLe => if x == y then SimpConst TBool (CBool True) else SimpNone
-        AluULe => if x == y then SimpConst TBool (CBool True) else SimpNone
-        AluNe  => if x == y && notFloat x then SimpConst TBool (CBool False) else SimpNone
-        AluSLt => if x == y then SimpConst TBool (CBool False) else SimpNone
-        AluULt => if x == y then SimpConst TBool (CBool False) else SimpNone
+        AluEq  => if x == y && notFloat x then SimpConst (CBool True) else SimpNone
+        AluSLe => if x == y then SimpConst (CBool True) else SimpNone
+        AluULe => if x == y then SimpConst (CBool True) else SimpNone
+        AluNe  => if x == y && notFloat x then SimpConst (CBool False) else SimpNone
+        AluSLt => if x == y then SimpConst (CBool False) else SimpNone
+        AluULt => if x == y then SimpConst (CBool False) else SimpNone
         _ => SimpNone
     tryAluAlgebra _ _ _ _ = SimpNone

@@ -204,7 +204,7 @@ record CmpBound where { constructor MkCmpBound; varId : UOpId; width : Width; va
 
 getIntC : (UOpId -> Maybe UOpNode) -> UOpId -> Maybe (Width, Signedness, Integer)
 getIntC g u = do
-  Just (MkUOpNode _ t _ [] (InstConst (CBits w s raw))) <- pure (g u) | _ => Nothing
+  (t, [], InstConst (CBits w s raw)) <- map viewNode (g u) | _ => Nothing
   guard (t == TInt w s)
   pure (w, s, interpBits w s raw)
 
@@ -265,7 +265,7 @@ tryBitMaskSelect g ty l r = case (g l, g r) of
 tryDivisible : (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> Bool -> UOpId -> UOpId -> Maybe PeepExpr
 tryDivisible gO res eqZ remId zeroId = do
   (w, Unsigned, 0) <- getIntC gO zeroId | _ => Nothing
-  MkUOpNode _ ty _ [x, dId] (InstAlu AluURem) <- gO remId | _ => Nothing
+  (ty, [x, dId], InstAlu AluURem) <- map viewNode (gO remId) | _ => Nothing
   (dw, Unsigned, d) <- getIntC gO dId | _ => Nothing
   guard (ty == TInt w Unsigned && dw == w)
   plan <- planDivisibleConst w d
@@ -308,12 +308,12 @@ tryPeepNodeWith gO res g ndOrig nd = case (nd.instr, nd.ty, nd.src) of
     guard ((x == a && y == b) || (x == b && y == a))
     pure e
   (InstWhere, TBool, [c, t, f]) => do
-    MkUOpNode _ TBool _ [] (InstConst (CBool False)) <- g f | _ => Nothing
+    (TBool, [], InstConst (CBool False)) <- map viewNode (g f) | _ => Nothing
     lo <- extractCmpBound g c
     hi <- extractCmpBound g t
     tryRangeCheck lo hi
   (InstWhere, TInt w s, [c, t, f]) => do
-    MkUOpNode _ TBool _ [x,y] (InstAlu op) <- g c | _ => Nothing
+    (TBool, [x,y], InstAlu op) <- map viewNode (g c) | _ => Nothing
     let zero = \u => getIntC g u == Just (w, s, 0)
     case s of
       Signed => do

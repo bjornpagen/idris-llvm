@@ -1135,8 +1135,8 @@ footprints fg ig root scratch written launch partitioned =
         follow (_ :: rest) u = case SM.lookup u ig.argMap of
           Just (rid, _, _) => if rid == fg.root then Point <$> value u
                               else Sweep <$> (SM.lookup rid counts >>= value)
-          _ => case findNodeM ig u of
-            Just (MkUOpNode _ (TInt W64 Signed) _ [src, pos] InstLoad) =>
+          _ => case map viewNode (findNodeM ig u) of
+            Just (TInt W64 Signed, [src, pos], InstLoad) =>
               [| Gather (rootSlotM ig root Borrow src) (follow rest pos) |]
             _ => Point <$> value u
 

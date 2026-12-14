@@ -134,7 +134,7 @@ buildWrapper origName params swName accIdx =
       bOutId = b0Id + length start; frz = builtinExtSym SymStrFreeze; sId = S bOutId; retId = S sId
       stmts = start ++ [ (mkStmtNode bOutId TBuilder 0 args (InstCall swName)).node
                        , (mkStmtNode sId TStr 0 [bOutId] (InstExtCall frz.symId frz.name)).node ]
-      ret = (mkTermNode retId TUnit 0 [sId] InstReturn).node
+      ret = (mkTermNode retId 0 [sId] InstReturn).node
   in MkFnGraph origName TStr 0 (stmts ++ [ret]) [MkRegionNode 0 Nothing RgnFnBody params [] (map (.nodeId) stmts) retId]
 
 -- Pass 1: Tail-recursive String accumulator lowering (`STBitSet` + `STVec`)
@@ -233,9 +233,10 @@ tryLowerTailAcc usedNames swIdx fg =
         allN <- valuesNatMap g.nodes
         forEachST allN (\nd => do
           src' <- remapListST nCap aliasMap nd.src
-          let nd1 = { src := src' } nd
-          let nd2 = if isNamedCall OpTailCall fg.fnName nd1 then { instr := InstTailCall swName } nd1 else nd1
-          insertNatMap g.nodes nd.nodeId nd2)
+          let changed = if isNamedCall OpTailCall fg.fnName nd
+                           then retargetCall nd swName src'
+                           else withNodeSrc src' nd
+          insertNatMap g.nodes nd.nodeId changed)
         cleanNodes <- valuesNatMap g.nodes
         cleanRgns  <- valuesNatMap g.rgns
         let sw = MkFnGraph swName TBuilder fg.root cleanNodes cleanRgns
@@ -302,7 +303,7 @@ tryLowerSelfRec usedNames swIdx fg0 = do
               more <- rewritePostST g rid selfId retV post termId rest
               pure (chainIds ++ more))
           (do killSwNodeST g sid rid
-              mtn <- lookupNatMap g.nodes termId; whenJustST mtn (\tn => insertNatMap g.nodes termId ({ src := [selfId] } tn))
+              mtn <- lookupNatMap g.nodes termId; whenJustST mtn (\tn => insertNatMap g.nodes termId (withNodeSrc [selfId] tn))
               rewritePostST g rid selfId retV post termId rest))
         (map (sid ::) (rewritePostST g rid selfId retV post termId rest))
 
@@ -316,18 +317,18 @@ tryLowerSelfRec usedNames swIdx fg0 = do
         InstTailCall cn => do
           let True = null selfPos | False => pure False
           ifST (cn == oN)
-            (ifST (length tn.src /= ar) (pure False) (do insertNatMap g.nodes termId ({ src := bP :: tn.src, instr := InstTailCall swN } tn); pure True))
+            (ifST (length tn.src /= ar) (pure False) (do insertNatMap g.nodes termId (retargetCall tn swN (bP :: tn.src)); pure True))
             (do let putS = builtinExtSym SymStrPutS
                 cId <- addSwStmtST g TStr rid tn.src (InstCall cn)
                 bwId <- addSwStmtST g TBuilder rid [bP, cId] (InstExtCall putS.symId putS.name)
-                insertNatMap g.nodes termId (mkTermNode termId TUnit rid [bwId] InstReturn).node
+                insertNatMap g.nodes termId (mkTermNode termId rid [bwId] InstReturn).node
                 insertNatMap g.rgns rid ({ stmts := oldSt ++ [cId, bwId] } rn); pure True)
         InstReturn => do
           let [retV] = tn.src | _ => pure False
           case selfPos of
             [] => do
               emp <- isEmptyStrST g.nodes retV
-              ifST emp (do insertNatMap g.nodes termId ({ src := [bP] } tn); pure True) (do
+              ifST emp (do insertNatMap g.nodes termId (withNodeSrc [bP] tn); pure True) (do
                 rv <- lookupNatMap g.nodes retV
                 uCnt <- readIdTableOr uses retV 0
                 ifST (maybe False (\n => isStrConcatNode n && n.home == rid && uCnt == 1) rv)
@@ -335,13 +336,13 @@ tryLowerSelfRec usedNames swIdx fg0 = do
                       cl <- filterNonEmptyST g.nodes cat.src
                       ifST (null cl)
                         (do killSwNodeST g retV rid
-                            insertNatMap g.nodes termId ({ src := [bP] } tn)
+                            insertNatMap g.nodes termId (withNodeSrc [bP] tn)
                             insertNatMap g.rgns rid ({ stmts := spliceStmt retV [] oldSt } rn); pure True)
                         (do (_, chainIds) <- emitStrPutChainST g rid bP cl (Just retV)
                             insertNatMap g.rgns rid ({ stmts := spliceStmt retV chainIds oldSt } rn); pure True))
                   (do let sym = builtinExtSym SymStrPutS
                       bwId <- addSwStmtST g TBuilder rid [bP, retV] (InstExtCall sym.symId sym.name)
-                      insertNatMap g.nodes termId ({ src := [bwId] } tn); insertNatMap g.rgns rid ({ stmts := oldSt ++ [bwId] } rn); pure True))
+                      insertNatMap g.nodes termId (withNodeSrc [bwId] tn); insertNatMap g.rgns rid ({ stmts := oldSt ++ [bwId] } rn); pure True))
             [sp] => do
               let Just selfId = nthList sp oldSt | Nothing => pure False
               1 <- readIdTableOr uses selfId 0 | _ => pure False
@@ -365,9 +366,9 @@ tryLowerSelfRec usedNames swIdx fg0 = do
               Just selfNd <- lookupNatMap g.nodes selfId | Nothing => pure False
               ifST (null post && null trailing)
                 (do killSwNodeST g selfId rid; whenST (retV /= selfId) (killSwNodeST g retV rid)
-                    insertNatMap g.nodes termId (mkTermNode termId TUnit rid (bIn :: selfNd.src) (InstTailCall swN)).node
+                    insertNatMap g.nodes termId (mkTermNode termId rid (bIn :: selfNd.src) (InstTailCall swN)).node
                     insertNatMap g.rgns rid ({ stmts := newStPre } rn); pure True)
-                (do insertNatMap g.nodes selfId ({ ty := TBuilder, src := bIn :: selfNd.src, instr := InstCall swN } selfNd)
+                (do insertNatMap g.nodes selfId (mkStmtNode selfNd.nodeId TBuilder selfNd.home (bIn :: selfNd.src) (InstCall swN)).node
                     finalTail <- rewritePostST g rid selfId retV post termId remSt
                     insertNatMap g.rgns rid ({ stmts := newStPre ++ (selfId :: finalTail) } rn); pure True)
             _ => pure False

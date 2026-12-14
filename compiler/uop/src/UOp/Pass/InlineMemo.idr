@@ -72,7 +72,7 @@ returnJoin ix delay body demands = do
   nodes <- mapListST (\n => do
     True <- pure (n.op == OpReturn) | False => pure n
     True <- testBitST exits n.home | False => pure n
-    pure (mkTermNode n.nodeId TUnit n.home delay.src (InstJump body.rgnId)).node) kept
+    pure (mkTermNode n.nodeId n.home delay.src (InstJump body.rgnId)).node) kept
   regions <- mapListST (\r => do
     let here = if r.rgnId == delay.home then declared else r
     True <- testBitST exits r.rgnId | False => pure (if r.rgnId == body.rgnId then {kind := RgnJoin} r else here)
@@ -125,10 +125,10 @@ splice ix delay body d = do
       replace = \r => if r == body.rgnId then host.rgnId else r
   nodes <- mapListST (\n => do
     inputs <- mapListST (\u => lookupOrST subst u u) n.src
-    let updated = {home := replace n.home, src := inputs} n
+    let updated = relabelNode n.nodeId (replace n.home) inputs n
     Just j <- pure target | Nothing => pure updated
     True <- testBitST returns n.home | False => pure updated
-    pure (if n.op == OpReturn then (mkTermNode n.nodeId TUnit updated.home inputs (InstJump j)).node
+    pure (if n.op == OpReturn then (mkTermNode n.nodeId updated.home inputs (InstJump j)).node
                               else updated)) (filter (\n => not (elem n.nodeId killed)) g.nodes)
   let regions = map (\r =>
         let moved = {parent $= map replace} r

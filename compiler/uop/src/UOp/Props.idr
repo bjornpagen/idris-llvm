@@ -14,9 +14,9 @@ import UOp.Typed
 
 ||| Unknown callees and unresolved external names provide no evidence of purity.
 public export
-nodeLocalEffects : UOpNode -> Effects
-nodeLocalEffects nd =
-  case nd.instr of
+localEffects : Instruction -> Effects
+localEffects ins =
+  case ins of
     InstAlloc AllocBuilder => pureEff
     InstAlloc AllocIORef   => pureEff
     InstAlloc _        => effCrash

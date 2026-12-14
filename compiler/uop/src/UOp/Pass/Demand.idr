@@ -302,7 +302,7 @@ unboxFnST tbl fg = do
     nds <- mapListST (\nd => do
       ty <- scalarTyST tbl nd.ty
       ss <- ifST empty (pure nd.src) (mapListST (resolveSubstST cap subst) nd.src)
-      pure ({ ty := ty, src := ss } nd)) fg.nodes
+      pure (withNodeTyAndSrc ty ss nd)) fg.nodes
     let out = { nodes := nds } typed
     ifST empty (pure (Right out)) (do
       keepRegions <- newSTBitSet (regionCapacity fg)

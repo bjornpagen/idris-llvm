@@ -263,7 +263,7 @@ tailResult st site = do
          ret.src == [v] && box.src == r.params && length r.params == length site.src &&
          all (\(t, mode) => mode /= Borrow && movable st t) g.params &&
          (not (hasUniqueSumParam g.params) || (classifyFn g).isLeafTiny1Rgn)) | False => Nothing
-  pure ({ src := site.src } box)
+  pure (withNodeSrc site.src box)
 
 producerExits : Planner s -> Slot -> FnGraph -> ST s (Maybe (List ConstructorExit))
 producerExits st slot f =

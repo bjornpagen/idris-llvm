@@ -58,14 +58,14 @@ allocRwStmtST : RwST s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
                 {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> ST s UOpId
 allocRwStmtST rw ty home srcs ins {ok} = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkStmtNode nid ty home srcs ins {ok})
 
-allocRwTermST : RwST s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+allocRwTermST : RwST s -> RegionId -> List UOpId -> (ins : Instruction) ->
                 {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> ST s UOpId
-allocRwTermST rw ty home srcs ins {ok} = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkTermNode nid ty home srcs ins {ok})
+allocRwTermST rw home srcs ins {ok} = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkTermNode nid home srcs ins {ok})
 
 cloneRwNodeST : RwST s -> RegionId -> List UOpId -> UOpNode -> ST s UOpId
 cloneRwNodeST rw home srcs nd = do
   nid <- allocRwIdST rw
-  _ <- pushSTVec rw.newNodes ({ nodeId := nid, home := home, src := srcs } nd)
+  _ <- pushSTVec rw.newNodes (relabelNode nid home srcs nd)
   pure nid
 
 allocRwRgnIdST : RwST s -> ST s RegionId
@@ -201,7 +201,7 @@ buildColumnArrayNodeST gi nodeBound homeRgn rank oldBody retVal exts rootTree co
     whenJustST mm (\m => whenST (m >= bodyStartId) (do
       was <- testBitST seen m; unlessST was (do setBitST seen m; _ <- pushSTVec bStmts m; pure ()))))
   baseStmts <- toListSTVec bStmts; exF <- toListSTVec extraFields
-  termId <- allocRwTermST rw TUnit newR [leafId] InstReturn
+  termId <- allocRwTermST rw newR [leafId] InstReturn
   _ <- pushSTVec rw.newRgns (MkRegionNode newR (Just homeRgn) RgnArrayBody args [] (baseStmts ++ exF) termId)
   allocRwStmtST rw (TArray rank col.scalarTy) homeRgn exts (InstArrayBuild rank newR)
 
@@ -347,8 +347,8 @@ applySoAPlanST fg gi plan = do
   allNVec <- newSTVec (length fg.nodes + length newN)
   forEachST fg.nodes (\nd => do
     isD <- testBitST rw.deadNodes nd.nodeId
-    unlessST isD (do ss <- remapSrcListST rw.substMap nd.src; _ <- pushSTVec allNVec ({ src := ss } nd); pure ()))
-  forEachST newN (\nd => do ss <- remapSrcListST rw.substMap nd.src; _ <- pushSTVec allNVec ({ src := ss } nd); pure ())
+    unlessST isD (do ss <- remapSrcListST rw.substMap nd.src; _ <- pushSTVec allNVec (withNodeSrc ss nd); pure ()))
+  forEachST newN (\nd => do ss <- remapSrcListST rw.substMap nd.src; _ <- pushSTVec allNVec (withNodeSrc ss nd); pure ())
   allRVec <- newSTVec (length fg.regions + length newR)
   forEachST fg.regions (\rn => do
     isD <- testBitST rw.deadRgns rn.rgnId

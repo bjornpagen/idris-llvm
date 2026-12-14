@@ -199,7 +199,7 @@ spliceSubgraphCheckedST caller callee curR entryR args fieldSubst site = do
         let move : UOpNode -> ST s (Maybe UOpNode)
             move n = do
               imported <- testBitST cloneCBits n.nodeId
-              let src = if imported then {home := entryR} n else n
+              let src = if imported then rehomeNode entryR n else n
               Just nd <- relocateNodeST nMap rMap src | Nothing => pure Nothing
               pure $ Just $ case (site, n.nodeId == entryTermId, nd.instr) of
                 (BindAt _ _ ty, True, InstTailCall nm) =>
@@ -231,7 +231,7 @@ spliceSubgraphCheckedST caller callee curR entryR args fieldSubst site = do
                   Just mappedRet => do
                     let est = if dropRet then est0 else est0 ++ [mappedRet]
                         rewriteNd : UOpNode -> UOpNode
-                        rewriteNd nd = { src := map (\x => if x == callId then mappedRet else x) nd.src } nd
+                        rewriteNd nd = withNodeSrc (map (\x => if x == callId then mappedRet else x) nd.src) nd
                         nds' = map rewriteNd (filter (\n => n.nodeId /= callId) caller.nodes)
                         rgs' = map (\rn => if rn.rgnId == curR
                                              then spliceRegion stmtPos ({ stmts := est, decls := decls } entry) rn
@@ -268,7 +268,7 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
               -- (matches OpCall return ownership; never fabricates Unique, never borrows).
               jInit  = MkRegionNode joinR (Just curR) RgnJoin [MkBlockArg jParam callTy Owned]
                                     after.decls after.stmts callerR.term
-              nds4 = map (\n => {src := map (\x => if x == callId then jParam else x) n.src} n)
+              nds4 = map (\n => withNodeSrc (map (\x => if x == callId then jParam else x) n.src) n)
                          (filter (\n => n.nodeId /= callId) caller.nodes)
               curRNodes = filter (\nd => nd.home == curR) nds4
           moved <- newSTBitSet (S jParam)
@@ -291,7 +291,7 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
           let holder = { decls $= (++ [(stmtPos, joinR)]) } before
           nds5 <- mapListST (\nd => do
             inM <- testBitST moved nd.nodeId
-            pure (if inM then { home := joinR } nd else nd)) nds4
+            pure (if inM then rehomeNode joinR nd else nd)) nds4
           rgs5 <- mapListST (\rn =>
             ifST (rn.rgnId == curR) (pure holder) (do
               ck <- testBitST childKids rn.rgnId
@@ -313,7 +313,7 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
           let resume : UOpNode -> ST s UOpNode
               resume n = do
                 True <- testBitST here n.home | False => pure n
-                let jump = \us => (mkTermNode n.nodeId TUnit n.home us (InstJump joinR)).node
+                let jump = \us => (mkTermNode n.nodeId n.home us (InstJump joinR)).node
                 case n.instr of
                   InstReturn => pure (jump n.src)
                   InstTailCall name => do

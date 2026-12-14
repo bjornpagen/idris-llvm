@@ -125,7 +125,7 @@ routeExits w f output rest exits slot = do
         Nothing => n
         Just (result, target) =>
           let argv = take slot ids ++ actuals [result] ++ drop slot ids
-          in (mkTermNode n.nodeId TUnit n.home argv (InstTailCall target.name)).node
+          in (mkTermNode n.nodeId n.home argv (InstTailCall target.name)).node
       g = MkFnGraph w.name output f.root (map change f.nodes)
                     (replaceRegion entry f.regions)
   pure (conservativeDce g)

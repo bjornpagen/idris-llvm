@@ -158,7 +158,7 @@ affineLoop w sign g = runST (\s => do
         case ss of
           [] => do
             offset <- applyAffine mul add a b v
-            putNodeST arena ({ src := [offset] } t)
+            putNodeST arena (withNodeSrc [offset] t)
             pure (Just ())
           [u] => do
             Just call <- lookupNodeST arena u | Nothing => pure Nothing
@@ -167,7 +167,7 @@ affineLoop w sign g = runST (\s => do
             putNodeST arena (mkPureNode u g.retTy home [] (InstConst (CBits w sign 0))).node
             factor <- literal home k
             (scale, offset) <- composeAffine mul add a b factor v
-            putNodeST arena (mkTermNode r.term TUnit home (scale :: offset :: call.src) (InstJump g.root)).node
+            putNodeST arena (mkTermNode r.term home (scale :: offset :: call.src) (InstJump g.root)).node
             pure (Just ())
           _ => pure Nothing
       _ => pure Nothing) g.regions | Nothing => pure Nothing
@@ -198,7 +198,7 @@ summarizeProducer g spec name = do
       use = \u => fromMaybe u (lookupAssoc u edits)
       spine = \u => keep u && any (\n => n.nodeId == u) calls
       update = \r => if whole then { stmts $= filter spine } r else r
-      nodes = map (\n => { src $= map use } n) (filter (keep . (.nodeId)) g.nodes)
+      nodes = map (\n => withNodeSrc (map use n.src) n) (filter (keep . (.nodeId)) g.nodes)
   (_, out) <- foldlM (lower whole defs selected) (definitionCapacity g, []) nodes
   let worker = { fnName := name, retTy := spec.result,
                  nodes := reverse out, regions := map update g.regions } g
@@ -234,14 +234,14 @@ summarizeProducer g spec name = do
           else emit n
         InstTailCall callee => do
           _ <- guard (callee == g.fnName)
-          emit ({ instr := InstTailCall name } n)
+          emit (mkTermNode n.nodeId n.home n.src (InstTailCall name)).node
         InstReturn => if whole then emit n else do
           [u] <- pure n.src | _ => Nothing
           a <- SM.lookup u defs
           case a.instr of
             InstConst (CAtom s c) => do
               _ <- guard (s == spec.sid && c == spec.baseCtor)
-              pure (S next, { src := [next] } n :: constant next spec.base :: acc)
+              pure (S next, withNodeSrc [next] n :: constant next spec.base :: acc)
             InstCon _ _ FreshCell => emit n
             _ => Nothing
         InstCon s c form => if not (selected n) then emit n else do
@@ -263,5 +263,5 @@ summarizeProducer g spec name = do
           let add = \(prev, i, vs), x =>
                 (i, S i, (accumNode spec.combine i n.home prev x).node :: vs)
           let (last, _, top :: more) = foldl add (first, fresh, start) args | _ => Nothing
-          pure (last, { nodeId := n.nodeId } top :: more ++ acc)
+          pure (last, relabelNode n.nodeId top.home top.src top :: more ++ acc)
         _ => emit n

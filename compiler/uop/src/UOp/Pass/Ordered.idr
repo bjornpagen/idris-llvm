@@ -245,8 +245,8 @@ specialized f shape sid i worker =
       InstCall name =>
         if name == f.fnName then rewriteApplyToCall (rootFor shape.transport i) n
         else rewriteApplyToCall worker n
-      InstTailCall _ => rewriteNodeInstr (InstTailCall worker) n.src n
-      _ => withNodeTy (change n.ty) n
+      InstTailCall _ => (mkTermNode n.nodeId n.home n.src (InstTailCall worker)).node
+      _ => withNodeTyAndSrc (change n.ty) n.src n
 
 callSite : UOpNode -> Maybe (String, UOpId)
 callSite n = case (directCallee n, n.src) of
@@ -292,7 +292,7 @@ splitCalls (Just p) m f =
         _ <- pushSTVec p.extra (specialized template shape sid i worker)
         _ <- pushSTVec p.extra kernel
         let ctor = retargetLambdaToClosureCtor sid 0 (null captures) env
-        insertST nodes arg (withNodeTy (TSum sid) ctor)
+        insertST nodes arg ctor
         insertST nodes call.nodeId (retargetCall call (rootFor shape.transport i) call.src)
 
 -- A single forward traversal binds the ordinal to the actual function.
@@ -366,8 +366,8 @@ arithmetic k with (registerOp k) proof allowed
   _ | False = Decline
   _ | True = Admit (Compute allowed)
 
-leaf : Nat -> (n : UOpNode) -> Admission (LocalStep n.instr)
-leaf cid (MkUOpNode _ ty _ _ ins) = case ins of
+leaf : Nat -> Ty -> (ins : Instruction) -> Admission (LocalStep ins)
+leaf cid ty ins = case ins of
   InstConst _ => if scalar ty then Admit Literal else Decline
   InstAlu op => if scalar ty then arithmetic op else Decline
   InstField c 0 _ => if c == cid && scalar ty then Admit Field else Decline
@@ -380,7 +380,7 @@ leaf cid (MkUOpNode _ ty _ _ ins) = case ins of
 registers : Nat -> (g : FnGraph) -> Admission (All (\n => LocalStep n.instr) g.nodes)
 registers env g =
   if all (\r => null r.decls && (r.rgnId == g.root || null r.args)) g.regions
-     then each (leaf env) g.nodes
+     then each (\n => leaf env n.ty n.instr) g.nodes
      else Decline
 
 matches : UIRModule -> Shape bodyGraph -> FnGraph -> Bool
@@ -406,7 +406,7 @@ retainAddressed m defs f = do
     InstTailCall name =>
       let y = definitionCapacity f
           invoke = (mkStmtNode y f.retTy f.root transfer.src (InstCall name)).node
-          done = (mkTermNode transfer.nodeId TUnit f.root [y] InstReturn).node
+          done = (mkTermNode transfer.nodeId f.root [y] InstReturn).node
           body = map (\n => if n.nodeId == root.term then done else n) f.nodes
       in Just ({ nodes := body ++ [invoke], regions := [{ stmts := [y] } root] } f)
     _ => Nothing

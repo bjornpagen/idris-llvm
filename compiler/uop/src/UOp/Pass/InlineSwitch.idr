@@ -143,13 +143,13 @@ ifConvertPureSwitchesST fg0 =
                   pure nid)) m.argSpecs
               added <- toListSTVec addedVec
               let newTerm = case m.termKind of
-                              ConvReturn   => (mkTermNode m.rgn.term TUnit m.rgn.rgnId merged InstReturn).node
-                              ConvJump tgt => (mkTermNode m.rgn.term TUnit m.rgn.rgnId merged (InstJump tgt)).node
+                              ConvReturn   => (mkTermNode m.rgn.term m.rgn.rgnId merged InstReturn).node
+                              ConvJump tgt => (mkTermNode m.rgn.term m.rgn.rgnId merged (InstJump tgt)).node
                   nds' = map (\nd =>
                            if nd.nodeId == m.rgn.term then newTerm
                            else if nd.nodeId == m.rT.term then mkUnitTombstoneNode m.rT.term m.rgn.rgnId
                            else if nd.nodeId == m.rF.term then mkUnitTombstoneNode m.rF.term m.rgn.rgnId
-                           else if nd.home == armT || nd.home == armF then { home := m.rgn.rgnId } nd
+                           else if nd.home == armT || nd.home == armF then rehomeNode m.rgn.rgnId nd
                            else nd) g.nodes ++ added
                   rgs' = filter (\r => r.rgnId /= armT && r.rgnId /= armF) g.regions
               writeSTRef gRef ({ nodes := nds', regions := rgs' } g)
@@ -276,7 +276,7 @@ collapseBoolSwitchesST fg =
             mRes     <- evalInt 5 rn.rgnId arms defR sc
             case mRes of
               Just resId => do
-                let retNd = (mkTermNode rn.term TUnit rn.rgnId [resId] InstReturn).node
+                let retNd = (mkTermNode rn.term rn.rgnId [resId] InstReturn).node
                 insertST nm rn.term retNd; insertST upds rn.term retNd; writeSTRef anyCRef True
               Nothing => do
                 curLen <- lenSTVec addedVec

@@ -220,10 +220,10 @@ mutual
             simp <- simplifyST st domSc nd nd1
             case simp of
               SimpAlias targetRaw => do target <- foldToAliasST st dbm u targetRaw; pure (target, sc1)
-              SimpConst _ cv      => do cid <- foldToConstST st dbm nd1.home u cv; pure (cid, sc1)
-              SimpRewriteNode newInstr newSrc => do
+              SimpConst cv      => do cid <- foldToConstST st dbm nd1.home u cv; pure (cid, sc1)
+              SimpRewriteNode newInstr newSrc {ok} => do
                 (rSrc2, sc2) <- resolvePureListST fuel sc1 dbm newSrc st
-                let nd2 = rewriteNodeInstr newInstr rSrc2 nd1
+                let nd2 = (mkPureNode nd1.nodeId nd1.ty nd1.home rSrc2 newInstr {ok}).node
                 insertNatMap st.nodes u nd2; insertNatMap st.pureDone u (); modifySTRef st.foldedRef S
                 recordFactsSt st dbm u
                 let sc3 = updateScopeLayer nd2.home (insertCseLayer nd2) sc2
@@ -329,7 +329,7 @@ mutual
     simp <- simplifyST st sc nd nd
     case simp of
       SimpAlias targetRaw => do _ <- foldToAliasST st dbm sid targetRaw; pure (Nothing, sc)
-      SimpConst _ cv      => do _ <- foldToConstST st dbm curR sid cv; pure (Nothing, sc)
+      SimpConst cv      => do _ <- foldToConstST st dbm curR sid cv; pure (Nothing, sc)
       _ => do (kept, _, sc1) <- cseOrKeepST curR nd True sc dbm st; pure (if kept then Just sid else Nothing, sc1)
 
   rewriteStmtST : Nat -> RegionId -> UOpId -> ScopeStack -> STDbm s -> RwST s -> ST s (Maybe UOpId, ScopeStack)
@@ -366,7 +366,7 @@ mutual
             Nothing =>
               ifST (isPureExtNode nd1)
                 (do (kept, _, sc2) <- cseOrKeepST curR nd1 False sc1 dbm st; pure (if kept then Just sid else Nothing, sc2))
-                (pure (Just sid, if nodeInvalidatesHeapReads nd1 then barrierHeapReads sc1 else sc1)))
+                (pure (Just sid, if instInvalidatesHeapReads nd1.instr then barrierHeapReads sc1 else sc1)))
       OpCon => do
         mEta <- checkConEtaST st nd1
         case mEta of
@@ -385,7 +385,7 @@ mutual
           withChildRegionZoneST iso dbm (\cDbm =>
             rewriteRegionST rgnFuel childR (if iso then [] else barrierHeapReads sc1) cDbm st)
         recordFactsSt st dbm sid
-        pure (Just sid, if nodeInvalidatesHeapReads nd1 then barrierHeapReads sc1 else sc1)
+        pure (Just sid, if instInvalidatesHeapReads nd1.instr then barrierHeapReads sc1 else sc1)
 
   rewriteRegionTailST : Nat -> RegionId -> List SpineItem -> List SpineItem -> UOpId -> ScopeStack -> STDbm s -> RwST s -> ST s ()
   rewriteRegionTailST Z curR rev rest termId _ _ st = finalizeRgnST curR (reverseOnto rev rest) termId st

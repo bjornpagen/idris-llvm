@@ -187,13 +187,13 @@ lower tr = do
       params = map (\(i, (_, t)) => MkBlockArg (base + i) t Owned) (zip [0 .. length args] carry)
       extras = map argId params
       offset = base + length params
-      constants = map (\n => { nodeId $= (offset +), home := g.root, src $= map (offset +) } n) tr.literals
+      constants = map (\n => relabelNode (offset + n.nodeId) g.root (map (offset +) n.src) n) tr.literals
       cells = map (.nodeId) (filter (\n => n.op == OpCon) constants)
       moved = map (.nodeId) tr.literals ++ concatMap (\k => map (.nodeId) k.code) tr.branches
       ren = stable ++ zip args extras ++ map (\u => (u, offset + u)) moved
       removed = concatMap (\k => [k.result.cell, k.result.term]) tr.branches
       keep = filter (\n => not (elem n.nodeId removed)) g.nodes
-      recur = \n => if n.op == OpTailCall then { src $= (++ extras) } n else n
+      recur = \n => if n.op == OpTailCall then withNodeSrc (n.src ++ extras) n else n
       fixRegion = \r => case find (\k => k.result.term == r.term) tr.branches of
         Just k => let start = retainBindings r (filter (/= k.result.cell) r.stmts) in
                   { stmts $= (++ map (offset +) k.stmts), term := offset + k.term } start
@@ -203,7 +203,7 @@ lower tr = do
                       then { args $= (++ params) } (insertBindings r (cells ++ r.stmts)) else r
       err = tr.start.fnName ++ " -> " ++ g.fnName
   InstCall nm <- pure tr.site.instr | _ => Left err
-  let jump = (mkTermNode tr.site.nodeId TUnit tr.start.root (tr.site.src ++ args) (InstTailCall nm)).node
+  let jump = (mkTermNode tr.site.nodeId tr.start.root (tr.site.src ++ args) (InstTailCall nm)).node
   blocks <- traverse (move g err ren offset) tr.branches
   let worker = { retTy := tr.start.retTy, nodes := map recur keep ++ constants ++ concat blocks,
                  regions := map (bind . fixRegion) g.regions } g
@@ -221,7 +221,7 @@ lower tr = do
       let names = SM.fromList (k.binders ++ ren)
       traverse (\n => do
         Just ss <- pure (traverse (\u => SM.lookup u names) n.src) | Nothing => Left err
-        pure ({nodeId := off + n.nodeId, home := ret.home, src := ss} n)) k.code
+        pure (relabelNode (off + n.nodeId) ret.home ss n)) k.code
 
 -- A transfer commits to a tail edge without a cell. An observation
 -- commits to the scalar interface chosen by its original consumer.

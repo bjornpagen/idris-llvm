@@ -25,10 +25,8 @@ import UOp.Wire
 %default total
 
 public export
-0 applyNeverEliminable : (nd : UOpNode) ->
-                         nd.instr = InstApply ->
-                         canEliminate (nodeLocalEffects nd) = False
-applyNeverEliminable (MkUOpNode _ _ _ _ InstApply) Refl = Refl
+0 applyNeverEliminable : canEliminate (localEffects InstApply) = False
+applyNeverEliminable = Refl
 
 ||| A pass can consult a snapshot or decline to delete calls. There is no
 ||| callback for manufacturing an optimistic answer when information is absent.
@@ -46,8 +44,8 @@ canDiscard (Snapshot table) name = fromMaybe False (lookup name table)
 -- A callee summary controls only a direct call. Local effects and the
 -- statement's own operation determine every other keep decision.
 public export
-isMustKeepStmt : CallPermissions -> UOpNode -> Bool
-isMustKeepStmt permit nd = case nd.instr of
+isMustKeepStmt : CallPermissions -> Instruction -> Bool
+isMustKeepStmt permit ins = case ins of
   InstCall nm => not (canDiscard permit nm)
   InstExtCall sid nm => case resolveBuiltinSym sid nm of
     Nothing => True
@@ -58,19 +56,16 @@ isMustKeepStmt permit nd = case nd.instr of
   InstRange _ _ => True
   InstReduce _ _ _ => True
   InstApply => True
-  _ => retainsInSlot nd.instr || opWritesMemory nd.op || not (canEliminate (nodeLocalEffects nd))
+  _ => retainsInSlot ins || opWritesMemory (instructionOp ins) || not (canEliminate (localEffects ins))
 
 public export
-0 applyAlwaysKept : (permit : CallPermissions) ->
-                    (nd : UOpNode) -> nd.instr = InstApply ->
-                    isMustKeepStmt permit nd = True
-applyAlwaysKept _ (MkUOpNode _ _ _ _ InstApply) Refl = Refl
+0 applyAlwaysKept : (permit : CallPermissions) -> isMustKeepStmt permit InstApply = True
+applyAlwaysKept _ = Refl
 
 public export
-0 barrierAlwaysKept : (permit : CallPermissions) ->
-                      (nd : UOpNode) -> (sc : MemScope) -> nd.instr = InstBarrier sc ->
-                      isMustKeepStmt permit nd = True
-barrierAlwaysKept _ (MkUOpNode _ _ _ _ (InstBarrier _)) _ Refl = Refl
+0 barrierAlwaysKept : (permit : CallPermissions) -> (sc : MemScope) ->
+                      isMustKeepStmt permit (InstBarrier sc) = True
+barrierAlwaysKept _ _ = Refl
 
 -- Only jumps can close a cycle in a verified region tree. Even strictly
 -- descending jump IDs can cycle via intervening switch edges.
@@ -84,17 +79,17 @@ partialValue _ = False
 scanBody : FnGraph -> Bool -> List UOpNode -> Bool
 scanBody fg jumped [] = not jumped || acyclicTransfers fg
 scanBody fg jumped (n :: ns) =
-  not (isMustKeepStmt noCallPermissions n) &&
+  not (isMustKeepStmt noCallPermissions n.instr) &&
   (not (partialValue n.instr) && scanBody fg (jumped || n.op == OpJump) ns)
 
 -- Wrapping a mandatory operation in an unused call cannot hide it.
 0 coversBody : (fg : FnGraph) -> (jumped : Bool) ->
                (ns : List UOpNode) -> scanBody fg jumped ns = True ->
-               All (\n => (isMustKeepStmt UOp.Pass.Dce.noCallPermissions n = False,
+               All (\n => (isMustKeepStmt UOp.Pass.Dce.noCallPermissions n.instr = False,
                              partialValue n.instr = False)) ns
 coversBody fg jumped [] yes = []
 coversBody fg jumped (n :: ns) yes =
-  let (keep, ok, rest) = unpack (isMustKeepStmt noCallPermissions n) (partialValue n.instr)
+  let (keep, ok, rest) = unpack (isMustKeepStmt noCallPermissions n.instr) (partialValue n.instr)
                                   (scanBody fg (jumped || n.op == OpJump) ns) yes
   in (keep, ok) :: coversBody fg (jumped || n.op == OpJump) ns rest
   where
@@ -151,7 +146,7 @@ dceAndCompactFn permit fg =
                pushIfInTbl nodeTbl nodeWL rn.term
                forEachST rn.stmts (\sId => do
                  Just (Result nd) <- lookupNatMap nodeTbl sId | _ => pure ()
-                 whenST (isMustKeepStmt permit nd) (do _ <- pushWorklist nodeWL sId; pure ())))
+                 whenST (isMustKeepStmt permit nd.instr) (do _ <- pushWorklist nodeWL sId; pure ())))
              pure True
            Nothing => do
              mn <- popVisitOnce nodeWL

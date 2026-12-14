@@ -2,14 +2,13 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Universal structural round-trip proofs for the canonical binary `.uir`
 ||| wire format (`UOp.Wire`), culminating in `wireFnRoundtrip`:
-||| `decodeFn (encodeFn g) = Right g` when each reduction agrees with its node type.
+||| `decodeFn (encodeFn g) = Right g` under the primitive codec laws.
 module UOp.WireProofs
 
 import Control.WellFounded
 import Data.Bits
 import Data.DPair
 import Data.List
-import Data.List.Quantifiers
 import Data.Nat
 import UOp.Arena
 import UOp.Bits
@@ -331,21 +330,6 @@ wireFpRoundtrip (MkFpContract True True True False True) = Refl
 wireFpRoundtrip (MkFpContract True True True True False) = Refl
 wireFpRoundtrip (MkFpContract True True True True True) = Refl
 
--- A reduction's accumulator type occurs only once on the wire. A raw
--- arena can still pair a checked step with a different node type.
-public export
-WireResult : Instruction -> Ty -> Type
-WireResult (InstReduce step _ _) t = t = step.stateTy
-WireResult _ _ = ()
-
-public export
-WireNode : UOpNode -> Type
-WireNode nd = WireResult nd.instr nd.ty
-
-public export
-WireGraph : FnGraph -> Type
-WireGraph fg = All WireNode fg.nodes
-
 0 stepRoundtrip : (s : ScalarStep) -> scalarStep s.operation s.stateTy = Just s
 stepRoundtrip (MkScalarStep _ _ ReduceInt) = Refl
 stepRoundtrip (MkScalarStep _ _ ReduceAnd) = Refl
@@ -370,7 +354,9 @@ stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFF64})) = Refl
 
 public export
 0 instructionRoundtrip : (laws : WirePrimLaws) -> {t : Ty} -> (ins : Instruction) ->
-                         (rest : List Bits8) -> {auto 0 valid : WireResult ins t} ->
+                         (rest : List Bits8) ->
+                         {0 result : (s : ScalarStep) -> (fp : FpContract) -> (r : RegionId) ->
+                                     ins = InstReduce s fp r -> t = s.stateTy} ->
                          decodeFields t (instructionOp ins) (encodeFields ins ++ rest) = Right (ins, rest)
 instructionRoundtrip _ InstWhere _ = Refl
 instructionRoundtrip _ InstTag _ = Refl
@@ -434,7 +420,8 @@ instructionRoundtrip laws (InstArrayBuild rk r) rest =
 instructionRoundtrip laws (InstArrayView rk) rest = rewrite laws.natLaw rk rest in Refl
 instructionRoundtrip laws (InstRange ax r) rest =
   rewrite wireAxisRoundtrip ax in rewrite laws.natLaw r rest in Refl
-instructionRoundtrip laws (InstReduce step fp r) rest {valid = Refl} =
+instructionRoundtrip laws (InstReduce step fp r) rest {result} =
+  rewrite result step fp r Refl in
   rewrite wireAcOpRoundtrip step.operation in rewrite wireFpRoundtrip fp in
   rewrite laws.natLaw r rest in
   rewrite stepRoundtrip step in Refl
@@ -458,30 +445,31 @@ instructionRoundtrip _ (InstExchange sc ch) _ =
 instructionRoundtrip _ (InstShuffle sm) _ = rewrite wireShuffleRoundtrip sm in Refl
 
 public export
-0 wireNodeRoundtrip : (laws : WirePrimLaws) -> (nd : UOpNode) -> (0 valid : WireNode nd) -> (rest : List Bits8) ->
+0 wireNodeRoundtrip : (laws : WirePrimLaws) -> (nd : UOpNode) -> (rest : List Bits8) ->
                     decodeNode (encodeNode nd ++ rest) = Right (nd, rest)
-wireNodeRoundtrip laws (MkUOpNode nid t hm srcs ins) valid rest =
-  rewrite sym (appendAssociative (encodeNat nid) (opCode (instructionOp ins) :: (encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins)) rest) in
-  rewrite laws.natLaw nid (opCode (instructionOp ins) :: ((encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) ++ rest)) in
-  rewrite opCodeRoundtrip (instructionOp ins) in
-  rewrite sym (appendAssociative (encodeTy t) (encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) rest) in
-  rewrite wireTyRoundtrip laws t ((encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) ++ rest) in
-  rewrite sym (appendAssociative (encodeNat hm) (encodeList encodeNat srcs ++ encodeFields ins) rest) in
-  rewrite laws.natLaw hm ((encodeList encodeNat srcs ++ encodeFields ins) ++ rest) in
-  rewrite sym (appendAssociative (encodeList encodeNat srcs) (encodeFields ins) rest) in
-  rewrite sym (appendAssociative (encodeNat (length srcs)) (encodeListElems encodeNat srcs) (encodeFields ins ++ rest)) in
-  rewrite laws.natLaw (length srcs) (encodeListElems encodeNat srcs ++ (encodeFields ins ++ rest)) in
-  rewrite wireListElemsRoundtrip encodeNat decodeNat laws.natLaw srcs (encodeFields ins ++ rest) in
-  rewrite instructionRoundtrip laws {t} ins rest {valid} in Refl
+wireNodeRoundtrip laws nd rest =
+  rewrite sym (appendAssociative (encodeNat nd.nodeId) (opCode (instructionOp nd.instr) :: (encodeTy nd.ty ++ encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr)) rest) in
+  rewrite laws.natLaw nd.nodeId (opCode (instructionOp nd.instr) :: ((encodeTy nd.ty ++ encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr) ++ rest)) in
+  rewrite opCodeRoundtrip (instructionOp nd.instr) in
+  rewrite sym (appendAssociative (encodeTy nd.ty) (encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr) rest) in
+  rewrite wireTyRoundtrip laws nd.ty ((encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr) ++ rest) in
+  rewrite sym (appendAssociative (encodeNat nd.home) (encodeList encodeNat nd.src ++ encodeFields nd.instr) rest) in
+  rewrite laws.natLaw nd.home ((encodeList encodeNat nd.src ++ encodeFields nd.instr) ++ rest) in
+  rewrite sym (appendAssociative (encodeList encodeNat nd.src) (encodeFields nd.instr) rest) in
+  rewrite sym (appendAssociative (encodeNat (length nd.src)) (encodeListElems encodeNat nd.src) (encodeFields nd.instr ++ rest)) in
+  rewrite laws.natLaw (length nd.src) (encodeListElems encodeNat nd.src ++ (encodeFields nd.instr ++ rest)) in
+  rewrite wireListElemsRoundtrip encodeNat decodeNat laws.natLaw nd.src (encodeFields nd.instr ++ rest) in
+  rewrite instructionRoundtrip laws {t = nd.ty} nd.instr rest {result = reductionResult nd} in
+  rewrite checkedNodeReadback nd in Refl
 
-||| Taking the result type from the checked step discharges the wire premise.
+||| A reduction recovers the checked accumulator from its node type.
 public export
 0 wireReductionRoundtrip : (laws : WirePrimLaws) -> (step : ScalarStep) ->
                            (u : UOpId) -> (fp : FpContract) -> (home : RegionId) ->
                            (extent, seed : UOpId) -> (body : RegionId) -> (rest : List Bits8) ->
-                           let nd = MkUOpNode u step.stateTy home [extent, seed] (InstReduce step fp body)
+                           let nd = mkReduction u fp step.operation step.stateTy {ok = step.validStep} home extent seed body
                            in decodeNode (encodeNode nd ++ rest) = Right (nd, rest)
-wireReductionRoundtrip laws step u fp home extent seed body rest = wireNodeRoundtrip laws _ Refl rest
+wireReductionRoundtrip laws step u fp home extent seed body rest = wireNodeRoundtrip laws _ rest
 
 public export
 wireBlockArgRoundtrip : (laws : WirePrimLaws) -> (arg : BlockArg) -> (rest : List Bits8) ->
@@ -511,29 +499,10 @@ wireRegionRoundtrip laws (MkRegionNode rid par knd args decls ss tm) rest =
   rewrite wireListRoundtrip laws encodeNat decodeNat laws.natLaw ss (encodeNat tm ++ rest) in
   rewrite laws.natLaw tm rest in Refl
 
-0 wireListWhere :
-  (laws : WirePrimLaws) -> (p : a -> Type) ->
-  (enc : a -> List Bits8) -> (dec : List Bits8 -> Either String (a, List Bits8)) ->
-  ((x : a) -> (0 ok : p x) -> (r : List Bits8) -> dec (enc x ++ r) = Right (x, r)) ->
-  (xs : List a) -> (0 valid : All p xs) -> (rest : List Bits8) ->
-  decodeList dec (encodeList enc xs ++ rest) = Right (xs, rest)
-wireListWhere laws p enc dec law xs valid rest =
-  rewrite sym (appendAssociative (encodeNat (length xs)) (encodeListElems enc xs) rest) in
-  rewrite laws.natLaw (length xs) (encodeListElems enc xs ++ rest) in
-  elems xs valid
-  where
-    0 elems : (ys : List a) -> All p ys ->
-      decodeListElems dec (length ys) (encodeListElems enc ys ++ rest) = Right (ys, rest)
-    elems [] [] = Refl
-    elems (y :: ys) (ok :: more) =
-      rewrite sym (appendAssociative (enc y) (encodeListElems enc ys) rest) in
-      rewrite law y ok (encodeListElems enc ys ++ rest) in
-      rewrite elems ys more in Refl
-
 public export
-0 wireFnBodyRoundtrip : (laws : WirePrimLaws) -> (fg : FnGraph) -> (0 valid : WireGraph fg) -> (rest : List Bits8) ->
+0 wireFnBodyRoundtrip : (laws : WirePrimLaws) -> (fg : FnGraph) -> (rest : List Bits8) ->
                       decodeFnBody (encodeFnBody fg ++ rest) = Right (fg, rest)
-wireFnBodyRoundtrip laws (MkFnGraph nm rt root nds rgs) valid rest =
+wireFnBodyRoundtrip laws (MkFnGraph nm rt root nds rgs) rest =
      rewrite sym (appendAssociative (encodeString nm) (encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
      rewrite laws.strLaw nm ((encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) ++ rest) in
      rewrite sym (appendAssociative (encodeTy rt) (encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
@@ -541,22 +510,21 @@ wireFnBodyRoundtrip laws (MkFnGraph nm rt root nds rgs) valid rest =
      rewrite sym (appendAssociative (encodeNat root) (encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
      rewrite laws.natLaw root ((encodeList encodeNode nds ++ encodeList encodeRegion rgs) ++ rest) in
      rewrite sym (appendAssociative (encodeList encodeNode nds) (encodeList encodeRegion rgs) rest) in
-     rewrite wireListWhere laws WireNode encodeNode decodeNode (wireNodeRoundtrip laws) nds valid (encodeList encodeRegion rgs ++ rest) in
+     rewrite wireListRoundtrip laws encodeNode decodeNode (wireNodeRoundtrip laws) nds (encodeList encodeRegion rgs ++ rest) in
      rewrite wireListRoundtrip laws encodeRegion decodeRegion (wireRegionRoundtrip laws) rgs rest in Refl
 
 ||| The node type supplies each reduction's accumulator when decoding.
 public export
-0 wireFnRoundtrip : (laws : WirePrimLaws) -> (fg : FnGraph) -> (0 valid : WireGraph fg) ->
+0 wireFnRoundtrip : (laws : WirePrimLaws) -> (fg : FnGraph) ->
                   decodeFn (encodeFn fg) = Right fg
-wireFnRoundtrip laws fg valid =
+wireFnRoundtrip laws fg =
   rewrite sym (appendNilRightNeutral (encodeFnBody fg)) in
-  rewrite wireFnBodyRoundtrip laws fg valid [] in Refl
+  rewrite wireFnBodyRoundtrip laws fg [] in Refl
 
-||| A module needs only the same accumulator agreement as its functions.
 public export
-0 wireModuleRoundtrip : (laws : WirePrimLaws) -> (m : UIRModule) -> (0 valid : All WireGraph m.fns) ->
+0 wireModuleRoundtrip : (laws : WirePrimLaws) -> (m : UIRModule) ->
                       decodeModule (encodeModule m) = Right m
-wireModuleRoundtrip laws (MkUIRModule entry sums fns) valid =
+wireModuleRoundtrip laws (MkUIRModule entry sums fns) =
   let sumLaw : (s : (Nat, List (List Ty))) -> (r : List Bits8) ->
                decodeSumDecl (encodeSumDecl s ++ r) = Right (s, r)
       sumLaw = wirePairRoundtrip encodeNat decodeNat
@@ -567,4 +535,4 @@ wireModuleRoundtrip laws (MkUIRModule entry sums fns) valid =
   in rewrite laws.strLaw entry (encodeList encodeSumDecl sums ++ encodeList encodeFnBody fns) in
      rewrite wireListRoundtrip laws encodeSumDecl decodeSumDecl sumLaw sums (encodeList encodeFnBody fns) in
      rewrite sym (appendNilRightNeutral (encodeList encodeFnBody fns)) in
-     rewrite wireListWhere laws WireGraph encodeFnBody decodeFnBody (wireFnBodyRoundtrip laws) fns valid [] in Refl
+     rewrite wireListRoundtrip laws encodeFnBody decodeFnBody (wireFnBodyRoundtrip laws) fns [] in Refl

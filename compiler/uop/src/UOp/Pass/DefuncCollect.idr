@@ -175,25 +175,26 @@ validateLambdaSiteST fnRets rLim nm rm rgns nd cid bodyRgn =
 public export
 collectPlan : UIRModule -> DefuncPlan
 collectPlan mod = runST (\s => do
-  let origCnt = length mod.fns
-      fnRets  = buildFnRetMap mod.fns
+  let fnRets = buildFnRetMap mod.fns
+  calls <- newSTRef {s} (the Nat 0)
   famTbl       <- newSTTable {s} 16
   famCntTbl    <- newSTTable 16
   closIdTbl    <- newSTTable 16
   extraErrsRef <- newSTRef (the (List (Nat, String)) [])
   fnIdxRef     <- newSTRef (the Nat 0)
   forEachST mod.sums (\(_, cs) => forEachST cs (markClosIdsListST closIdTbl))
-  forEachST mod.fns (\fg => do
+  originals <- mapListST (\fn => do
+    let fg = pruneDeadCapturesFn fn
     fnIdx <- readSTRef fnIdxRef
     writeSTRef fnIdxRef (S fnIdx)
     markClosIdsTyST closIdTbl fg.retTy
     forEachST fg.regions (\r => forEachST r.args (markClosIdsTyST closIdTbl . argTy))
     forEachST fg.nodes (\nd => markClosIdsTyST closIdTbl nd.ty)
-    whenST (fnHasLamOrApply fg) (do
+    ifST (not (fnHasLamOrApply fg)) (pure fg) $ do
       nm <- definitionTableST fg
       rm <- loadRgnTblST fg.regions
       let rLim = length fg.regions
-      forEachST fg.nodes (\nd =>
+      nodes <- mapListST (\nd =>
         case nd.instr of
           InstLambda cid bodyRgn => do
             res <- validateLambdaSiteST fnRets rLim nm rm fg.regions nd cid bodyRgn
@@ -216,27 +217,27 @@ collectPlan mod = runST (\s => do
                            , sites            := site :: fam0.sites
                            } fam0
                 insertST famTbl cid fam'
+            pure nd
+          -- Resolve the callee while this scope still contains the closure.
+          -- Lifting moves this call with its body, without a second lookup on
+          -- the rewritten constructor or a separate table of apply sites.
           InstApply => do
-            case nd.src of
-              [] => modifySTRef extraErrsRef ((0, "apply v" ++ show nd.nodeId ++ " in @" ++ fg.fnName ++ " has no closure operand") ::)
-              (closU :: argUs) => do
-                mcn <- lookupST nm closU
-                case mcn of
-                  Nothing => modifySTRef extraErrsRef ((0, "apply v" ++ show nd.nodeId ++ " references missing closure v" ++ show closU) ::)
-                  Just cn =>
-                    case defTy cn of
-                      TClosure cid => do
-                        eArgTys <- lookupNodeTysST nm argUs
-                        case eArgTys of
-                          Left err => recordFamConflictST famTbl closIdTbl cid err
-                          Right aTys => do
-                            insertST closIdTbl cid ()
-                            mfam <- lookupST famTbl cid
-                            let fam0 = fromMaybe (defaultFamily cid) mfam
-                                fam' = { contract := observeApplyContract fam0.contract aTys nd.ty } fam0
-                            insertST famTbl cid fam'
-                      other => modifySTRef extraErrsRef ((0, "apply v" ++ show nd.nodeId ++ " closure operand has non-closure type " ++ show other) ::)
-          _ => pure ())))
+            let reject = \msg => do
+                  modifySTRef extraErrsRef ((0, "apply v" ++ show nd.nodeId ++ " in @" ++ fg.fnName ++ msg) ::)
+                  pure nd
+            let closU :: argUs = nd.src | [] => reject " has no closure operand"
+            Just cn <- lookupST nm closU | _ => reject (" missing closure v" ++ show closU)
+            let TClosure cid = defTy cn | other => reject (" non-closure operand " ++ show other)
+            Right aTys <- lookupNodeTysST nm argUs
+              | Left err => do recordFamConflictST famTbl closIdTbl cid err; pure nd
+            insertST closIdTbl cid ()
+            mfam <- lookupST famTbl cid
+            let fam = fromMaybe (defaultFamily cid) mfam
+            insertST famTbl cid ({ contract $= \c => observeApplyContract c aTys nd.ty } fam)
+            modifySTRef calls S
+            pure (rewriteApplyToCall fam.dispatchName nd)
+          _ => pure nd) fg.nodes
+      pure (withGraphNodes nodes fg)) mod.fns
   sortedPairs <- toListST closIdTbl
   extraErrs   <- map reverse (readSTRef extraErrsRef)
   let sortedIds = map Builtin.fst sortedPairs
@@ -246,4 +247,5 @@ collectPlan mod = runST (\s => do
     let fam = fromMaybe (defaultFamily cid) mfam
     pure ({sumId := sid, sites := reverse fam.sites} fam))
     (indexFrom nextSum sortedIds)
-  pure (MkDefuncPlan origCnt families extraErrs))
+  count <- readSTRef calls
+  pure (MkDefuncPlan originals count families extraErrs))

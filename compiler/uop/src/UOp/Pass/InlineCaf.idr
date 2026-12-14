@@ -227,7 +227,7 @@ wrapCaf fg0 =
       rId     = S fId
       mNd     = (mkStmtNode mId (TMemo fg2.retTy) newRoot [] (InstMemoDelay True oldRoot)).node
       fNd     = (mkStmtNode fId fg2.retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0))).node
-      rNd     = (mkTermNode rId TUnit newRoot [fId] InstReturn).node
+      rNd     = (mkTermNode rId newRoot [fId] InstReturn).node
       rootRgn = MkRegionNode newRoot Nothing RgnFnBody [] [] [mId, fId] rId
       rgs'    = map (\rn => if rn.rgnId == oldRoot
                               then { parent := Just newRoot, kind := RgnMemo } rn

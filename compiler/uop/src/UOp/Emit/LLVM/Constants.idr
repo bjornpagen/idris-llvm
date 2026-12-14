@@ -603,26 +603,10 @@ rtStrLen mod = declStrLenRt mod "idris_rt_str_length"
 
 -- 5. Static Constant Pools (Strings, Texts, BigInts, Atoms, Static Cells)
 
-encodeUtf8Char : Char -> List Bits8
-encodeUtf8Char c =
-  let cp = the Bits32 (cast (ord c))
-  in if cp <= 0x7F then [cast cp]
-     else if cp <= 0x7FF then [cast (0xC0 .|. shiftR cp 6), cast (0x80 .|. (cp .&. 0x3F))]
-     else if cp <= 0xFFFF then [cast (0xE0 .|. shiftR cp 12), cast (0x80 .|. (shiftR cp 6 .&. 0x3F)), cast (0x80 .|. (cp .&. 0x3F))]
-     else [cast (0xF0 .|. shiftR cp 18), cast (0x80 .|. (shiftR cp 12 .&. 0x3F)), cast (0x80 .|. (shiftR cp 6 .&. 0x3F)), cast (0x80 .|. (cp .&. 0x3F))]
-
-public export
-utf8Bytes : String -> List Bits8
-utf8Bytes = concatMap encodeUtf8Char . unpack
-
 public export
 formatLlvmBytes : List Bits8 -> String
 formatLlvmBytes [] = "zeroinitializer"
-formatLlvmBytes bs =
-  "c\"" ++ pack (concatMap (\b =>
-    if b >= 0x20 && b < 0x7F && b /= 0x22 && b /= 0x5C
-      then [chr (cast b)]
-      else ['\\', hexNibble (shiftR b 4), hexNibble (b .&. 15)]) bs) ++ "\""
+formatLlvmBytes bs = "c\"" ++ escapeBytes bs ++ "\""
 
 public export
 staticHeaderConst : Nat -> String

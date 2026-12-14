@@ -214,11 +214,11 @@ freshStmtNodeST st ty home srcs ins {ok} = do
   insertNode st (mkStmtNode nid ty home srcs ins {ok}).node
   pure nid
 
-public export freshTermNodeST : EditST s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+public export freshTermNodeST : EditST s -> RegionId -> List UOpId -> (ins : Instruction) ->
                                 {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> ST s UOpId
-freshTermNodeST st ty home srcs ins {ok} = do
+freshTermNodeST st home srcs ins {ok} = do
   nid <- freshNodeIdST st
-  insertNode st (mkTermNode nid ty home srcs ins {ok}).node
+  insertNode st (mkTermNode nid home srcs ins {ok}).node
   pure nid
 
 public export freshRgnIdST : EditST s -> ST s RegionId
@@ -478,8 +478,8 @@ planTailST st rn keep post param = do
 export
 moveTailToJoinST : TailPlan -> RegionId -> Maybe (UOpId, BlockArg) -> EditST s -> ST s ()
 moveTailToJoinST plan joinR param st = do
-  forEachST plan.moved (\n@(MkUOpNode _ _ _ _ _) =>
-    relocateST st n ({ home := joinR } n) Refl Refl)
+  forEachST plan.moved (\n =>
+    relocateST st n (rehomeNode joinR n) Refl Refl)
   forEachST plan.children (\rid => do
     mcr <- lookupNatMap st.rgnMap rid
     whenJustST mcr (\cr => putRgnST st ({ parent := Just joinR } cr)))
@@ -487,7 +487,7 @@ moveTailToJoinST plan joinR param st = do
     uses <- lookupNatMapOr st.users old []
     forEachST uses (\u => do
       mu <- lookupNatMap st.nodeMap u
-      whenJustST mu (\nd => putNodeST st ({ src $= map (\v => if v == old then new.argId else v) } nd))))
+      whenJustST mu (\nd => putNodeST st (withNodeSrc (map (\v => if v == old then new.argId else v) nd.src) nd))))
   putRgnST st (MkRegionNode joinR (Just plan.owner) RgnJoin (maybe [] (\(_, v) => [v]) param) plan.remaining plan.rest plan.final)
 
 -- The inspected prefix and the new join share one lexical cut. A declaration
@@ -538,12 +538,12 @@ applyDropSpecPlanST layouts rn plan st = do
   uniqNd <- freshStmtNodeST st TBool curR [plan.cellId] InstIsUnique
   (tokId, hotPfx, deadCnt, savedCnt) <- emitHotUnpackPrefixST layouts plan.cellId plan.knownTag plan.absorbed existingF uniqR st
   tokDrop <- freshStmtNodeST st TUnit uniqR [tokId] (InstDrop DropToken)
-  jmpU <- freshTermNodeST st TUnit uniqR [] (InstJump joinR)
+  jmpU <- freshTermNodeST st uniqR [] (InstJump joinR)
   putRgnST st (MkRegionNode uniqR (Just curR) RgnSwitchArm [] [] (hotPfx ++ [tokDrop]) jmpU)
   coldPfx <- emitColdUnsharePrefixST plan.cellId plan.absorbed sharedR st
-  jmpS <- freshTermNodeST st TUnit sharedR [] (InstJump joinR)
+  jmpS <- freshTermNodeST st sharedR [] (InstJump joinR)
   putRgnST st (MkRegionNode sharedR (Just curR) RgnSwitchArm [] [] coldPfx jmpS)
-  swId <- freshTermNodeST st TUnit curR [uniqNd] (InstSwitch [(1, uniqR)] sharedR)
+  swId <- freshTermNodeST st curR [uniqNd] (InstSwitch [(1, uniqR)] sharedR)
   moveTailToJoinST plan.tail joinR Nothing st
   putRgnST st (branchAt rn plan.tail preKeep joinR uniqNd swId)
   delNodesST st (plan.dropNodeId :: (map dupId plan.absorbed))

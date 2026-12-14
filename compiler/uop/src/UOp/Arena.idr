@@ -197,14 +197,133 @@ public export
 mapInstrRegions : (RegionId -> RegionId) -> Instruction -> Instruction
 mapInstrRegions f i = runIdentity (traverseInstrRegions (Id . f) i)
 
+-- A result fixed by the instruction has no independent annotation.
+-- Other results need the operand and declaration environment at linkage.
+intrinsicResult : Instruction -> Maybe Ty
+intrinsicResult (InstConst c) = Just (constTy c)
+intrinsicResult (InstCon s _ _) = Just (TSum s)
+intrinsicResult (InstReuse s _ _) = Just (TSum s)
+intrinsicResult (InstLambda c _) = Just (TClosure c)
+intrinsicResult InstTag = Just (TInt W32 Unsigned)
+intrinsicResult (InstReduce step _ _) = Just step.stateTy
+intrinsicResult InstIsUnique = Just TBool
+intrinsicResult (InstReset _) = Just TReuseTok
+intrinsicResult (InstRange _ _) = Just TUnit
+intrinsicResult (InstBarrier _) = Just TUnit
+intrinsicResult (InstArrayUpdate _) = Just TUnit
+intrinsicResult InstStore = Just TUnit
+intrinsicResult InstDup = Just TUnit
+intrinsicResult (InstDrop _) = Just TUnit
+intrinsicResult (InstHole HoleFill) = Just TUnit
+intrinsicResult (InstFrameOp FramePush _) = Just (TInt W64 Signed)
+intrinsicResult (InstFrameOp FrameTop _) = Just (TInt W64 Signed)
+intrinsicResult (InstFrameOp FramePop _) = Just TUnit
+intrinsicResult (InstFrameOp FrameFieldStore _) = Just TUnit
+intrinsicResult (InstSwitch _ _) = Just TUnit
+intrinsicResult (InstTailCall _) = Just TUnit
+intrinsicResult (InstCrash _ _) = Just TUnit
+intrinsicResult (InstJump _) = Just TUnit
+intrinsicResult InstReturn = Just TUnit
+intrinsicResult _ = Nothing
+
+-- Keep one flat record. No type discrimination or tuple is needed on read.
+export
+data UOpNode : Type where
+  BindNode : UOpId -> (t : Ty) -> RegionId -> List UOpId -> (i : Instruction) ->
+             (0 fixed : fromMaybe t (intrinsicResult i) = t) -> UOpNode
+
 public export
-record UOpNode where
-  constructor MkUOpNode
-  nodeId : UOpId
-  ty     : Ty
-  home   : RegionId
-  src    : List UOpId
-  instr  : Instruction
+(.nodeId) : UOpNode -> UOpId
+(.nodeId) (BindNode u _ _ _ _ _) = u
+
+public export
+(.ty) : UOpNode -> Ty
+(.ty) (BindNode _ t _ _ _ _) = t
+
+public export
+(.home) : UOpNode -> RegionId
+(.home) (BindNode _ _ h _ _ _) = h
+
+public export
+(.src) : UOpNode -> List UOpId
+(.src) (BindNode _ _ _ ss _ _) = ss
+
+public export
+(.instr) : UOpNode -> Instruction
+(.instr) (BindNode _ _ _ _ i _) = i
+
+public export
+nodeId : UOpNode -> UOpId
+nodeId = (.nodeId)
+
+public export
+src : UOpNode -> List UOpId
+src = (.src)
+
+0 chosen : (a : Maybe Ty) -> (t : Ty) ->
+           fromMaybe (fromMaybe t a) a = fromMaybe t a
+chosen Nothing _ = Refl
+chosen (Just _) _ = Refl
+
+public export
+allocatedNode : UOpId -> Ty -> RegionId -> List UOpId -> Instruction -> UOpNode
+allocatedNode u t h ss i =
+  BindNode u (fromMaybe t (intrinsicResult i)) h ss i (chosen (intrinsicResult i) t)
+
+confirm : (a : Maybe Ty) -> (t : Ty) -> Dec (fromMaybe t a = t)
+confirm Nothing t = Yes Refl
+confirm (Just a) t = decEqTy a t
+
+public export
+checkedNode : UOpId -> Ty -> RegionId -> List UOpId -> Instruction -> Either String UOpNode
+checkedNode u t h ss i = case confirm (intrinsicResult i) t of
+  No _ => Left "result disagrees with the instruction"
+  Yes ok => Right (BindNode u t h ss i ok)
+
+export
+0 checkedNodeReadback : (n : UOpNode) -> checkedNode n.nodeId n.ty n.home n.src n.instr = Right n
+checkedNodeReadback (BindNode u t h ss i fixed) with (confirm (intrinsicResult i) t)
+  _ | No contra = void (contra fixed)
+  _ | Yes ok = rewrite unique ok fixed in Refl
+  where
+    unique : {x, y : Ty} -> (a, b : x = y) -> a = b
+    unique Refl Refl = Refl
+
+export
+0 reductionResult : (n : UOpNode) -> (s : ScalarStep) -> (fp : FpContract) -> (r : RegionId) ->
+                    n.instr = InstReduce s fp r -> n.ty = s.stateTy
+reductionResult (BindNode _ t _ _ (InstReduce s fp r) fixed) s fp r Refl = sym fixed
+
+0 fixedTy : (n : UOpNode) -> fromMaybe n.ty (intrinsicResult n.instr) = n.ty
+fixedTy (BindNode _ _ _ _ _ fixed) = fixed
+
+public export
+relabelNode : UOpId -> RegionId -> List UOpId -> UOpNode -> UOpNode
+relabelNode u h ss n = BindNode u n.ty h ss n.instr (fixedTy n)
+
+public export
+rehomeNode : RegionId -> UOpNode -> UOpNode
+rehomeNode h n = relabelNode n.nodeId h n.src n
+
+public export
+withNodeSrc : List UOpId -> UOpNode -> UOpNode
+withNodeSrc ss n = relabelNode n.nodeId n.home ss n
+
+public export
+withNodeTyAndSrc : Ty -> List UOpId -> UOpNode -> UOpNode
+withNodeTyAndSrc t ss n = allocatedNode n.nodeId t n.home ss n.instr
+
+public export
+traverseNodeRegions : Applicative f => (RegionId -> f RegionId) -> UOpNode -> f UOpNode
+traverseNodeRegions f n = allocatedNode n.nodeId n.ty n.home n.src <$> traverseInstrRegions f n.instr
+
+public export
+mapNodeRegions : (RegionId -> RegionId) -> UOpNode -> UOpNode
+mapNodeRegions f n = runIdentity (traverseNodeRegions (Id . f) n)
+
+public export
+viewNode : UOpNode -> (Ty, List UOpId, Instruction)
+viewNode n = (n.ty, n.src, n.instr)
 
 export
 nodeRefRegions : UOpNode -> List RegionId
@@ -220,7 +339,7 @@ export
 mkReduction : UOpId -> FpContract -> (ac : AcOp) -> (t : Ty) ->
               {auto 0 ok : ReduceTyping ac t} -> RegionId -> UOpId -> UOpId -> RegionId -> UOpNode
 mkReduction u fp ac t {ok} home extent seed body =
-  MkUOpNode u t home [extent, seed] (InstReduce (MkScalarStep ac t ok) fp body)
+  allocatedNode u t home [extent, seed] (InstReduce (MkScalarStep ac t ok) fp body)
 
 export
 record Reduction where
@@ -264,7 +383,6 @@ viewReduction : UOpNode -> Maybe Reduction
 viewReduction nd = do
   InstReduce step fp body <- pure nd.instr | _ => Nothing
   [ext, seed] <- pure nd.src | _ => Nothing
-  guard (step.stateTy == nd.ty)
   Just (MkReduction step ext seed body (foldPermission step fp))
 
 -- Once the access is checked, the address is borrowed and the replacement
@@ -550,11 +668,6 @@ Eq FnGraph where
         && a.nodes   == b.nodes
         && a.regions == b.regions
 
--- Checked role-indexed node & region construction helpers
--- (Note: `MkUOpNode`, `MkRegionNode`, and `MkFnGraph` remain exported for
--- reserved read-only passes that destructure/update graphs directly; new and
--- writable builders/passes should construct nodes through these checked APIs.)
-
 ||| The role of a constructed instruction follows from its constructor.
 public export
 record CheckedNode (role : OpRole) where
@@ -566,19 +679,19 @@ public export
 mkPureNode : UOpId -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
              {auto 0 ok : opRole (instructionOp ins) = RolePure} -> CheckedNode RolePure
 mkPureNode nid ty home srcs ins {ok} =
-  MkCheckedNode (MkUOpNode nid ty home srcs ins) ok
+  MkCheckedNode (allocatedNode nid ty home srcs ins) ok
 
 public export
 mkStmtNode : UOpId -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
              {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> CheckedNode RoleStmt
 mkStmtNode nid ty home srcs ins {ok} =
-  MkCheckedNode (MkUOpNode nid ty home srcs ins) ok
+  MkCheckedNode (allocatedNode nid ty home srcs ins) ok
 
 public export
-mkTermNode : UOpId -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+mkTermNode : UOpId -> RegionId -> List UOpId -> (ins : Instruction) ->
              {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> CheckedNode RoleTerm
-mkTermNode nid ty home srcs ins {ok} =
-  MkCheckedNode (MkUOpNode nid ty home srcs ins) ok
+mkTermNode nid home srcs ins {ok} =
+  MkCheckedNode (allocatedNode nid TUnit home srcs ins) ok
 
 
 public export
@@ -606,12 +719,15 @@ Eq PureKey where
 ||| A valid numeric narrowing into an integer always reads a BigInt.
 ||| All other scalar casts operate on immediate machine values.
 public export
+isRecipe : Ty -> Instruction -> Bool
+isRecipe t (InstCast CastNumNarrow) = case t of TInt _ _ => False; _ => True
+isRecipe t (InstCast _) = t /= TBig
+isRecipe t InstWhere = not (isManagedTy t)
+isRecipe _ i = opCanHashCons (instructionOp i)
+
+public export
 floatingRecipe : UOpNode -> Bool
-floatingRecipe n = case n.instr of
-  InstCast CastNumNarrow => case n.ty of TInt _ _ => False; _ => True
-  InstCast _ => n.ty /= TBig
-  InstWhere => not (isManagedTy n.ty)
-  _ => opCanHashCons n.op
+floatingRecipe n = isRecipe n.ty n.instr
 
 -- A consumer requests the operands that actually execute at this point.
 -- The ready set belongs to that consumer's current activation. Traversing
@@ -664,10 +780,10 @@ indexAddress Nothing buf _ = Left ("buffer v" ++ show buf ++ " needs an explicit
 
 public export
 recipeNode : UOpId -> RegionId -> PureKey -> UOpNode
-recipeNode u r (PKConst c) = MkUOpNode u (constTy c) r [] (InstConst c)
-recipeNode u r (PKAlu op t xs) = MkUOpNode u t r xs (InstAlu op)
-recipeNode u r (PKCast op t x) = MkUOpNode u t r [x] (InstCast op)
-recipeNode u r (PKWhere t c a b) = MkUOpNode u t r [c,a,b] InstWhere
+recipeNode u r (PKConst c) = allocatedNode u (constTy c) r [] (InstConst c)
+recipeNode u r (PKAlu op t xs) = allocatedNode u t r xs (InstAlu op)
+recipeNode u r (PKCast op t x) = allocatedNode u t r [x] (InstCast op)
+recipeNode u r (PKWhere t c a b) = allocatedNode u t r [c,a,b] InstWhere
 
 public export
 ScopedTable : Type
@@ -744,7 +860,7 @@ finishRegionRestoreScopes = finishRegionWithScopes
 public export
 allocNode : Ty -> RegionId -> List UOpId -> Instruction -> BuildState -> (UOpId, BuildState)
 allocNode t r ss ins (MkBuildState nn nr ns rs sc) =
-  (nn, MkBuildState (S nn) nr (MkUOpNode nn t r ss ins :: ns) rs sc)
+  (nn, MkBuildState (S nn) nr (allocatedNode nn t r ss ins :: ns) rs sc)
 
 emitConsed : RegionId -> PureKey -> BuildState -> (UOpId, Bool, BuildState)
 emitConsed r key st = case lookupScope key st.scopes of
@@ -1955,17 +2071,14 @@ cafIdentity fetch nd = do
   guard (seed.ty == TSum sid && nd.ty == TIORef seed.ty)
   Just (sid, cid)
 
--- The same decision accepts direct builder operands and resolved wire
--- operands. Graph admission first checks lexical membership and order.
-export
+-- A node already fixes the intrinsic result. Lexical resolution supplies
+-- exactly one type per operand before this contextual decision.
 checkInstruction : Phase -> InstructionEnv -> Maybe Ty -> UOpNode -> List Ty -> Either VerifyError ()
 checkInstruction ph env returns nd tys = do
   unless (allowedInPhase ph nd.op) (Left (ErrPhaseViolation ph nd.op nd.nodeId))
-  when (opRole nd.op == RoleTerm && nd.ty /= TUnit) (Left (ErrTypeMismatch nd.nodeId "control transfer cannot bind a result"))
-  unless (length tys == length nd.src) (Left (ErrTypeMismatch nd.nodeId "operand count does not match source vector"))
   case nd.instr of
     InstConst c =>
-      if not (isNil tys) || nd.ty /= constTy c then Left (ErrTypeMismatch nd.nodeId "const type mismatch")
+      if not (isNil tys) then Left (ErrTypeMismatch nd.nodeId "const takes no operands")
       else case c of
         CAtom sid cid => case env.fieldsFor sid cid of
           Just [] => Right ()
@@ -2008,7 +2121,7 @@ checkInstruction ph env returns nd tys = do
         | Nothing => Left (ErrTypeMismatch nd.nodeId "unknown sum/ctor in con")
       Just expectedSrc <- pure (initializedTys hmask allF)
         | Nothing => Left (ErrTypeMismatch nd.nodeId "hole mask exceeds constructor arity")
-      if tys == expectedSrc && nd.ty == TSum sid
+      if tys == expectedSrc
         then Right ()
         else Left (ErrTypeMismatch nd.nodeId
              ("constructor " ++ show sid ++ "." ++ show cid ++
@@ -2023,12 +2136,9 @@ checkInstruction ph env returns nd tys = do
         _ => Left (ErrTypeMismatch nd.nodeId "invalid field projection")
     InstTag =>
       case tys of
-        [TSum _] => if nd.ty == TInt W32 Unsigned then Right ()
-                    else Left (ErrTypeMismatch nd.nodeId "tag must return u32")
+        [TSum _] => Right ()
         _ => Left (ErrTypeMismatch nd.nodeId "tag expects sum")
-    InstLambda cid lamR => do
-      unless (nd.ty == TClosure cid) (Left (ErrClosureSigMismatch nd.nodeId cid "lambda result has wrong closure family"))
-      checkChild env nd.home RgnLambda lamR
+    InstLambda _ lamR => checkChild env nd.home RgnLambda lamR
     InstApply =>
       case tys of
         (TClosure _ :: _) => Right ()
@@ -2062,7 +2172,7 @@ checkInstruction ph env returns nd tys = do
         _ => Left (ErrTypeMismatch nd.nodeId "array_view type mismatch")
     InstRange _ bR => do
       checkChild env nd.home RgnRangeBody bR
-      if tys == [TInt W64 Signed] && nd.ty == TUnit
+      if tys == [TInt W64 Signed]
         then Right ()
         else Left (ErrTypeMismatch nd.nodeId "range expects i64 extent and unit result")
     InstReduce _ _ _ => do
@@ -2071,7 +2181,7 @@ checkInstruction ph env returns nd tys = do
       checkChild env nd.home RgnReduceBody red.bodyId
       if tys == [TInt W64 Signed, red.accTy] then Right ()
          else Left (ErrTypeMismatch nd.nodeId "reduce expects (i64, acc)")
-    InstBarrier _ => unless (null tys && nd.ty == TUnit) (Left (ErrTypeMismatch nd.nodeId "barrier takes no operands and returns unit"))
+    InstBarrier _ => unless (null tys) (Left (ErrTypeMismatch nd.nodeId "barrier takes no operands and returns unit"))
     InstAlloc kind => do
       unless (allocTypesOk kind tys nd.ty) $
         Left (ErrTypeMismatch nd.nodeId ("invalid allocation " ++ allocKindName kind ++ " " ++ show tys ++ " -> " ++ show nd.ty))
@@ -2087,27 +2197,25 @@ checkInstruction ph env returns nd tys = do
     InstArrayUpdate uR => do
       checkChild env nd.home RgnUpdateBody uR
       case tys of
-        [TLArray 1 t, TInt W64 Signed] => unless (nd.ty == TUnit && slotElementOk MoveSlot t) (Left (ErrTypeMismatch nd.nodeId "invalid array update element or result"))
+        [TLArray 1 t, TInt W64 Signed] => unless (slotElementOk MoveSlot t) (Left (ErrTypeMismatch nd.nodeId "invalid array update element or result"))
         _ => Left (ErrTypeMismatch nd.nodeId "array_update expects (larr, i64)")
     InstShuffle _ =>
       case tys of
         [valT, TInt _ _] =>
           if nd.ty == valT then Right () else Left (ErrTypeMismatch nd.nodeId "shuffle result type must match value")
         _ => Left (ErrTypeMismatch nd.nodeId "shuffle expects (val, laneOrMask)")
-    InstDup =>
-      unless (length tys == 1 && nd.ty == TUnit) (Left (ErrTypeMismatch nd.nodeId "dup expects one operand and returns unit"))
-    InstDrop dk => do
-      unless (nd.ty == TUnit) (Left (ErrTypeMismatch nd.nodeId "drop returns unit"))
+    InstDup => unless (length tys == 1) (Left (ErrTypeMismatch nd.nodeId "dup expects one operand"))
+    InstDrop dk =>
       case dropInputError dk tys of
         Nothing => Right ()
         Just why => Left (ErrTypeMismatch nd.nodeId why)
     InstIsUnique =>
-      if length tys == 1 && nd.ty == TBool then Right ()
+      if length tys == 1 then Right ()
       else Left (ErrTypeMismatch nd.nodeId "is_unique expects 1 arg -> bool")
     InstReset mode =>
-      case (mode, tys, nd.ty) of
-        (ReleaseFields, [TSum _], TReuseTok) => Right ()
-        (TakeFields sid cid, TSum s :: _, TReuseTok) =>
+      case (mode, tys) of
+        (ReleaseFields, [TSum _]) => Right ()
+        (TakeFields sid cid, TSum s :: _) =>
           if sid == s && isJust (env.fieldsFor sid cid) then Right ()
           else Left (ErrTypeMismatch nd.nodeId "unpack constructor does not belong to cell")
         _ => Left (ErrTypeMismatch nd.nodeId "invalid reset operands or result")
@@ -2116,7 +2224,7 @@ checkInstruction ph env returns nd tys = do
         (TReuseTok :: fTys, Just expF) =>
           if not (isJust (initializedTys (reuseMask plan) expF))
             then Left (ErrTypeMismatch nd.nodeId "reuse mask exceeds constructor arity")
-            else if fTys == expF && nd.ty == TSum sid then Right ()
+            else if fTys == expF then Right ()
             else Left (ErrTypeMismatch nd.nodeId "reuse field types mismatch")
         _ => Left (ErrTypeMismatch nd.nodeId "reuse expects (reuse_tok, fields...)")
     InstHole HoleRoot =>
@@ -2129,7 +2237,7 @@ checkInstruction ph env returns nd tys = do
         _ => Left (ErrTypeMismatch nd.nodeId "hole.field expects sum -> THolePtr")
     InstHole HoleFill =>
       case tys of
-        [THolePtr a, v] => if a == v && nd.ty == TUnit then Right ()
+        [THolePtr a, v] => if a == v then Right ()
                            else Left (ErrTypeMismatch nd.nodeId "hole.fill type mismatch")
         _ => Left (ErrTypeMismatch nd.nodeId "hole.fill expects (THolePtr a, a)")
     InstHole HoleTake =>
@@ -2305,6 +2413,9 @@ export
 verifyFn : Phase -> TypeEnv -> List FnSig -> FnGraph -> Either VerifyError VerifiedFn
 verifyFn ph tenv sigs fg = do
   ix <- buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) id sigs
+  case signatureAt ix fg.fnName of
+    Just sig => unless (sig == graphSignature fg) (Left (ErrDuplicateFunction fg.fnName))
+    Nothing => Right ()
   single ix
   where
     single : VerifyIndex -> Either VerifyError VerifiedFn

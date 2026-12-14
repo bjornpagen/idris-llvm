@@ -42,13 +42,13 @@ seed m source result f = do
   Just [fields@(_ :: _)] <- pure (lookup result m.sums) | _ => Nothing
   _ <- guard (all (== TBig) fields)
   sel <- at xs
-  let MkUOpNode _ (TSum seq) _ [arg] (InstField owner 0 _) = sel | _ => Nothing
+  let (TSum seq, [arg], InstField owner 0 _) = viewNode sel | _ => Nothing
   Just [[], [_, TSum next]] <- pure (lookup seq m.sums) | _ => Nothing
-  MkUOpNode _ _ _ args (InstTailCall name) <- at root.term | _ => Nothing
+  (_, args, InstTailCall name) <- map viewNode (at root.term) | _ => Nothing
   let z :: _ = args | _ => Nothing
   _ <- guard (owner == source && arg == x && seq == next &&
               args == map (const z) fields ++ [xs])
-  MkUOpNode _ _ _ [] (InstConst (CBig 0)) <- at z | _ => Nothing
+  (_, [], InstConst (CBig 0)) <- map viewNode (at z) | _ => Nothing
   _ <- guard (all (\n => elem n.nodeId [xs,z,root.term]) f.nodes)
   g <- find (\g => g.fnName == name) m.fns
   _ <- guard (g.retTy == TSum result &&
@@ -76,8 +76,8 @@ guarded m v here arg s k = case lookup s m.sums of
     r <- denseLookup here v.regions
     p <- r.parent
     parent <- denseLookup p v.regions
-    MkUOpNode _ _ _ [tag] (InstSwitch arms def) <- node v parent.term | _ => Nothing
-    MkUOpNode _ _ _ [x] InstTag <- node v tag | _ => Nothing
+    (_, [tag], InstSwitch arms def) <- map viewNode (node v parent.term) | _ => Nothing
+    (_, [x], InstTag) <- map viewNode (node v tag) | _ => Nothing
     SoleKey ctor <- lookup here (switchEntries arms def) | _ => Nothing
     pure (x == arg && ctor == cast k)
 
@@ -94,18 +94,18 @@ enter start v result = do
   root <- denseLookup start.body.root v.regions
   let [(0,l)] = root.decls | _ => Nothing
   let [] = root.stmts | _ => Nothing
-  MkUOpNode _ _ _ init (InstJump target) <- node v root.term | _ => Nothing
+  (_, init, InstJump target) <- map viewNode (node v root.term) | _ => Nothing
   _ <- guard (target == l && init == root.params)
   body <- denseLookup l v.regions
   Just EnterLoop <- pure (transferClass root.rgnId [] body) | _ => Nothing
   let [test] = body.stmts | _ => Nothing
-  MkUOpNode _ _ _ [x] InstTag <- node v test | _ => Nothing
-  MkUOpNode _ _ _ [tag] (InstSwitch [(1,cons)] nil) <- node v body.term | _ => Nothing
+  (_, [x], InstTag) <- map viewNode (node v test) | _ => Nothing
+  (_, [tag], InstSwitch [(1,cons)] nil) <- map viewNode (node v body.term) | _ => Nothing
   _ <- guard (test == tag && cons /= nil)
   done <- denseLookup nil v.regions
   let [make] = done.stmts | _ => Nothing
-  MkUOpNode _ _ _ fields (InstCon s 0 FreshCell) <- node v make | _ => Nothing
-  MkUOpNode _ _ _ out InstReturn <- node v done.term | _ => Nothing
+  (_, fields, InstCon s 0 FreshCell) <- map viewNode (node v make) | _ => Nothing
+  (_, out, InstReturn) <- map viewNode (node v done.term) | _ => Nothing
   _ <- guard (s == result && out == [make] && body.params == fields ++ [x])
   cell <- denseLookup cons v.regions
   t <- find (\n => n.home == cons && n.src == [x] &&
@@ -157,9 +157,9 @@ projection v u = case node v u of
 increment : View -> Cursor -> RegionNode -> Maybe (UOpId, UOpId)
 increment v c r = do
   let [add,d] = r.stmts | _ => Nothing
-  MkUOpNode _ _ _ [a,b] (InstExtCall sid name) <- node v add | _ => Nothing
-  MkUOpNode _ _ _ [] (InstConst (CBig 1)) <- node v b | _ => Nothing
-  MkUOpNode _ _ _ [x] (InstDrop DropFull) <- node v d | _ => Nothing
+  (_, [a,b], InstExtCall sid name) <- map viewNode (node v add) | _ => Nothing
+  (_, [], InstConst (CBig 1)) <- map viewNode (node v b) | _ => Nothing
+  (_, [x], InstDrop DropFull) <- map viewNode (node v d) | _ => Nothing
   _ <- guard (resolveBuiltinSym sid name == Just SymBigAdd && a == x && elem x c.counters)
   pure (x, add)
 
@@ -210,18 +210,18 @@ data Progress : Seed -> View -> Cursor -> RegionNode -> Type where
   Branch : (0 n : UOpNode) -> (0 seen : node v r.term = Just n) ->
            (0 next : Move v c r n.src n.instr) -> Progress s v c r
 
-step : (v : View) -> (c : Cursor) -> (r : RegionNode) -> (n : UOpNode) ->
-       Admission (Move v c r n.src n.instr)
-step v c r (MkUOpNode _ _ _ _ (InstSwitch _ _)) with (all (projection v) r.stmts) proof reads
+step : (v : View) -> (c : Cursor) -> (r : RegionNode) ->
+       (us : List UOpId) -> (ins : Instruction) -> Admission (Move v c r us ins)
+step v c r _ (InstSwitch _ _) with (all (projection v) r.stmts) proof reads
   _ | True = Admit (Child reads)
   _ | False = Decline
-step v c r (MkUOpNode _ _ _ us (InstJump l)) =
+step v c r us (InstJump l) =
   case advance v c r of
     Nothing => Decline
     Just (Element next altered) => case sameSlots (l :: us) (c.loop :: next ++ [c.rest]) of
       Admit exact => Admit (Shorter next altered exact)
       Decline => Decline
-step _ _ _ _ = Decline
+step _ _ _ _ _ = Decline
 
 ordered : (s : Seed) -> (v : View) -> (c : Cursor) -> (r : RegionNode) ->
           Admission (Progress s v c r)
@@ -239,7 +239,7 @@ ordered s v c r =
       _ | True = Admit (Fixed fixed)
       _ | False with (node v r.term) proof seen
         _ | Nothing = Decline
-        _ | Just n = case step v c r n of
+        _ | Just n = case step v c r n.src n.instr of
           Decline => Decline
           Admit move => Admit (Branch n seen move)
 

@@ -556,8 +556,8 @@ tensorDType _                 = Nothing
 
 staticExtentAllowZero : SM.SortedMap UOpId UOpNode -> String -> Maybe UOpId -> Either TpuEmitErr Nat
 staticExtentAllowZero nm fnName mUid =
-  case mUid >>= (\u => SM.lookup u nm) of
-    Just (MkUOpNode _ ty _ [] (InstConst (CBits w s raw))) =>
+  case map viewNode (mUid >>= (\u => SM.lookup u nm)) of
+    Just (ty, [], InstConst (CBits w s raw)) =>
       let v = interpBits w s raw
       in if ty == TInt w s && v >= 0
            then Right (cast v)

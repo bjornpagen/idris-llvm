@@ -188,10 +188,11 @@ source table (i, u, loc) =
        fg <- lookup i table
        case find ((== u) . nodeId) fg.nodes of
          Nothing => if any (elem u . (.params)) fg.regions then site else Nothing
-         Just (MkUOpNode _ _ _ _ (InstConst _)) => case filter (elem u . src) fg.nodes of
-           _ :: _ :: _ => Nothing
+         Just n => case n.instr of
+           InstConst _ => case filter (elem u . src) fg.nodes of
+             _ :: _ :: _ => Nothing
+             _ => site
            _ => site
-         Just _ => site
 
 annotate : Marks -> String -> FnGraph -> FnGraph
 annotate marks fn = { nodes $= map adjust }
@@ -202,17 +203,17 @@ annotate marks fn = { nodes $= map adjust }
     adjust : UOpNode -> UOpNode
     adjust nd = case (nd.instr, nd.src) of
       (InstCrash CrashPremiseFalse _, _) => case mark nd.nodeId of
-        Just (Transport loc) => { instr := InstCrash CrashPremiseFalse loc } nd
-        Just (Coordinate loc _) => { instr := InstCrash CrashPremiseFalse loc } nd
+        Just (Transport loc) => (mkTermNode nd.nodeId nd.home nd.src (InstCrash CrashPremiseFalse loc)).node
+        Just (Coordinate loc _) => (mkTermNode nd.nodeId nd.home nd.src (InstCrash CrashPremiseFalse loc)).node
         _ => nd
       (InstGuard GuardInBounds CrashIndexOutOfBounds _, [idx, len]) =>
         case (mark idx, mark len) of
           (ix, Just (Transport loc)) =>
             if isNothing ix || ix == Just (Transport loc)
-              then { instr := InstGuard GuardInBounds CrashPremiseFalse loc } nd
+              then (mkStmtNode nd.nodeId nd.ty nd.home nd.src (InstGuard GuardInBounds CrashPremiseFalse loc)).node
               else nd
           (Just (Coordinate loc (Just _)), Nothing) =>
-            { instr := InstGuard GuardInBounds CrashIndexOutOfBounds loc } nd
+            (mkStmtNode nd.nodeId nd.ty nd.home nd.src (InstGuard GuardInBounds CrashIndexOutOfBounds loc)).node
           _ => nd
       _ => nd
 

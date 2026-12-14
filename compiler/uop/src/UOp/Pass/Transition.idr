@@ -200,8 +200,8 @@ fuse widths g d = do
           _ => True
   _ <- guard (all legal g.nodes)
   let move = \n => case SM.lookup n.nodeId updates of
-        Just args => { instr := InstJump end, src := args } n
-        Nothing => if SS.contains n.nodeId atoms then { home := g.root } n else n
+        Just args => (mkTermNode n.nodeId n.home args (InstJump end)).node
+        Nothing => if SS.contains n.nodeId atoms then rehomeNode g.root n else n
       adopt = \r => if r.rgnId == end then { parent := Just g.root, args := params } r
                     else if r.rgnId == g.root then { decls := [(0,end)] } r else r
   pure ({ nodes $= map move, regions $= map adopt } g)
@@ -213,7 +213,7 @@ project g d rs@(def :: _) = do
       cs = filter (\(_, r) => SS.contains r live && r /= def) d.cases
   if null cs then splice def >>= retain else do
     Just sw <- pure (lookupNode d.term g.nodes) | Nothing => Left err
-    let next = { instr := InstSwitch cs def } sw
+    let next = (mkTermNode sw.nodeId sw.home sw.src (InstSwitch cs def)).node
     retain ({ nodes $= replaceNode next } g)
   where
     err : String
@@ -227,7 +227,7 @@ project g d rs@(def :: _) = do
         before <- orderedSpine root
         after <- orderedSpine arm
         let merged = withSpine ({term := arm.term} root) (before ++ after)
-        let move = \n => if n.home == r then { home := g.root } n else n
+        let move = \n => if n.home == r then rehomeNode g.root n else n
             adopt = \b => if b.rgnId == g.root then merged
                          else if b.parent == Just r then { parent := Just g.root } b else b
         Right ({ nodes $= map move . filter (\n => n.nodeId /= d.term),

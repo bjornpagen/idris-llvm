@@ -142,27 +142,6 @@ regionDepthST limit rm start = do
       readSTRef accRef
 
 public export
-isFnReturningRegionST : Nat -> RegionId -> STTable s RegionNode -> RegionId -> ST s Bool
-isFnReturningRegionST limit rootR rm start = do
-  curRef <- newSTRef (Just start)
-  resRef <- newSTRef False
-  whileFuelST limit (do
-    mr <- readSTRef curRef
-    case mr of
-      Nothing => pure False
-      Just r  => do
-        mrn <- lookupST rm r
-        case mrn of
-          Nothing => do writeSTRef curRef Nothing; pure False
-          Just rn =>
-            ifST (isValueSubRgnKind rn.kind)
-              (do writeSTRef curRef Nothing; pure False)
-              (ifST (r == rootR)
-                (do writeSTRef resRef True; writeSTRef curRef Nothing; pure False)
-                (do writeSTRef curRef rn.parent; pure (isJust rn.parent))))
-  readSTRef resRef
-
-public export
 inSameValueBodyST : Nat -> STTable s RegionNode -> RegionId -> RegionId -> ST s Bool
 inSameValueBodyST limit rm bodyRgn start = do
   curRef <- newSTRef (Just start)
@@ -185,37 +164,28 @@ inSameValueBodyST limit rm bodyRgn start = do
 
 -- Domain-specific node rewrite helpers & checked `FnBuildST` graph builder
 
-||| Rewrite a lifted `OpLambda` into its closure-sum constructor (`CAtom` for
-||| zero-capture lambdas, `InstCon` for capturing lambdas), keeping `nd.ty`
-||| as `TClosure cid` until global type rewriting.
+||| Close the instruction and its result at the same time.
 public export
 retargetLambdaToClosureCtor : Nat -> Nat -> Bool -> UOpNode -> UOpNode
 retargetLambdaToClosureCtor sumId ctorId isZeroCap nd =
   if isZeroCap
-    then rewriteNodeInstr (InstConst (CAtom sumId ctorId)) [] nd
-    else rewriteNodeInstr (InstCon sumId ctorId FreshCell) nd.src nd
+    then recipeNode nd.nodeId nd.home (PKConst (CAtom sumId ctorId))
+    else (mkStmtNode nd.nodeId (TSum sumId) nd.home nd.src (InstCon sumId ctorId FreshCell)).node
 
 ||| Rewrite an `OpApply` node into a direct call to its closure family's dispatcher.
 public export
 rewriteApplyToCall : String -> UOpNode -> UOpNode
 rewriteApplyToCall dispName nd =
-  rewriteNodeInstr (InstCall dispName) nd.src nd
-
-||| Promote an `OpReturn` terminator into an `OpTailCall` to the dispatcher.
-public export
-promoteReturnToTailCall : String -> List UOpId -> UOpNode -> UOpNode
-promoteReturnToTailCall dispName args nd =
-  (mkTermNode nd.nodeId TUnit nd.home args (InstTailCall dispName)).node
+  (mkStmtNode nd.nodeId nd.ty nd.home nd.src (InstCall dispName)).node
 
 ||| Update a capture-bearing `OpLambda` or `OpMemoDelay` after dead-capture pruning.
 public export
 pruneCaptureNode : List UOpId -> UOpNode -> UOpNode
 pruneCaptureNode liveSrc nd =
   -- A captured suspension stays per-allocation even when its last field dies.
-  let ins = case nd.instr of
-              InstMemoDelay caf r => InstMemoDelay (caf && isNil nd.src) r
-              other => other
-  in rewriteNodeInstr ins liveSrc nd
+  case nd.instr of
+    InstMemoDelay caf r => (mkStmtNode nd.nodeId nd.ty nd.home liveSrc (InstMemoDelay (caf && isNil nd.src) r)).node
+    _ => withNodeSrc liveSrc nd
 
 ||| Terminator node handle minted exclusively by terminator emitters on `FnBuildST`,
 ||| making non-terminator region terminators unrepresentable during synthesis.
@@ -282,19 +252,19 @@ export
 emitTailCallTermST : FnBuildST s -> RegionId -> String -> List UOpId -> ST s TermId
 emitTailCallTermST b h fnNm args = do
   nid <- allocNodeIdST b
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid TUnit h args (InstTailCall fnNm)))
+  map MkTermId (pushCheckedNodeST b (mkTermNode nid h args (InstTailCall fnNm)))
 
 export
 emitSwitchTermST : FnBuildST s -> RegionId -> UOpId -> List (Integer, RegionId) -> RegionId -> ST s TermId
 emitSwitchTermST b h scrut arms defR = do
   nid <- allocNodeIdST b
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid TUnit h [scrut] (InstSwitch arms defR)))
+  map MkTermId (pushCheckedNodeST b (mkTermNode nid h [scrut] (InstSwitch arms defR)))
 
 export
 emitCrashTermST : FnBuildST s -> RegionId -> CrashCause -> Loc -> ST s TermId
 emitCrashTermST b h cause loc = do
   nid <- allocNodeIdST b
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid TUnit h [] (InstCrash cause loc)))
+  map MkTermId (pushCheckedNodeST b (mkTermNode nid h [] (InstCrash cause loc)))
 
 export
 addRootRegionST : FnBuildST s -> RegionId -> List BlockArg -> List UOpId -> TermId -> ST s ()
