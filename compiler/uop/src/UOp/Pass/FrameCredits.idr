@@ -4,6 +4,7 @@
 ||| Link each receipt to the actual save, selected arm and restored binders.
 module UOp.Pass.FrameCredits
 
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
@@ -50,7 +51,7 @@ index g =
   where
     usesOrigin : UOpNode -> Bool
     usesOrigin n = case n.instr of
-      InstReset => hasFlag n.flags nfShallowReset
+      InstReset (TakeFields _ _) => True
       InstReuse _ _ mask => mask /= 0
       _ => False
 
@@ -320,7 +321,7 @@ recordSite layouts sources targets graphs origins all a = do
       case action of
         Continue target => do
           -- A normal Owned transfer already pays one credit per actual.
-          let extra = map (>>= afterFirst) counts
+          let Element extra _ = dispatchCredits counts
           Right (update target (inherit layouts origins a r . receive r.params counts)
                 (update a.dispatch (send r.exitId a.loads extra) restored))
         _ => Right restored

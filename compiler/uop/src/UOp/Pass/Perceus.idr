@@ -518,7 +518,7 @@ isFullDropNode nd = case (nd.instr, nd.src) of (InstDrop DropFull, [x]) => Just 
 
 turnDropToResetST : FnMutEnv s -> UOpNode -> ST s ()
 turnDropToResetST env dropNd = do
-  putResultST env ({ instr := InstReset, ty := TReuseTok } dropNd)
+  putResultST env ({ instr := InstReset ReleaseFields, ty := TReuseTok } dropNd)
   modifySTRef env.counters.dropsRef (\d => minus d 1); modifySTRef env.counters.resetsRef S
 
 -- The chosen mask is also the rewrite's exact field certificate. It
@@ -1246,7 +1246,7 @@ indexSupply demands names links f = do
       case (n.instr,n.src) of
         (InstDup,[u]) => insertNatMap retained u (r.rgnId,i)
         (InstDrop DropFull,[u]) => insertNatMap released u ((r.rgnId,i),ReturnedCell)
-        (InstReset,[u]) => insertNatMap released u ((r.rgnId,i),ResetCell)
+        (InstReset _,u :: _) => insertNatMap released u ((r.rgnId,i),ResetCell)
         _ => pure ()
       whenJustST (fieldsOf n) $ \(t,c,xs) => do
         Just (_,k) <- lookupNatMap origin id | Nothing => pure ()
@@ -1258,7 +1258,7 @@ indexSupply demands names links f = do
             Just slot <- lookupNatMap sites r | Nothing => pure ()
             actuals n.home slot n.src
       case n.instr of
-        InstReset => forEachST n.src $ \u => do
+        InstReset _ => whenJustST (head' n.src) $ \u => do
           Just (home,k) <- lookupNatMap origin u | _ => pure ()
           _ <- pushWorklist links.recycled k
           g <- readUses u
@@ -1462,11 +1462,11 @@ checkUniquenessPromises m _ =
 
 -- 5. Top-level memory pass orchestration
 
-runPerceusOnFnST : CallFacts -> STTable s SumLayoutInfo -> Nat ->
+runPerceusOnFnST : CallFacts -> STTable s SumLayoutInfo ->
                    MemCounters s -> FnGraph -> ST s FnGraph
-runPerceusOnFnST calls sumTbl sumCap counters fg =
+runPerceusOnFnST calls sumTbl counters fg =
   ifST (isNil fg.nodes || isNil fg.regions) (pure fg) $ do
-    idx <- buildFnIndexST sumTbl sumCap fg
+    idx <- buildFnIndexST sumTbl fg
     nxtRef <- newSTRef idx.nodeCap; newVec <- newSTVec 32
     let env = MkFnMutEnv fg.retTy idx.defs idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap counters
     let isoRoots = map (.rgnId) (filter (\rn => rn.rgnId /= fg.root && isIsolatedKind rn.kind) fg.regions)
@@ -1478,12 +1478,12 @@ runMemoryModule : DropOrder -> UIRModule -> LayoutTable -> Nat -> (UIRModule, Me
 runMemoryModule order mod layouts borrowCnt =
   if isNil mod.fns then (mod, { borrowParams := borrowCnt } zeroMemoryStats)
   else runST (\s => do
-    (sumTbl, sumCap) <- buildSumLayoutTblST {s} layouts
+    (sumTbl, _) <- buildSumLayoutTblST {s} layouts
     counters <- newMemCounters zeroMemoryStats
     let calls = Calls (buildFnParamsMap mod) order
     outFns <- newSTVec (length mod.fns)
     forEachST mod.fns (\fg => do
-      fg' <- runPerceusOnFnST calls sumTbl sumCap counters fg
+      fg' <- runPerceusOnFnST calls sumTbl counters fg
       _ <- pushSTVec outFns fg'; pure ())
     fns' <- toListSTVec outFns; st <- readMemStats borrowCnt counters
     pure ({ fns := fns' } mod, st))

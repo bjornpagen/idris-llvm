@@ -23,8 +23,7 @@ import UOp.Wire
 %hide Prelude.(>>)
 %default total
 
--- Fresh array storage is zero-filled. A scalar or a compact enumeration
--- has a valid zero value even before a builder initializes the slot.
+-- Only cache tables whose element reads cannot expose a shared owner.
 tableElement : STTable s (List (List Ty)) -> Ty -> ST s Bool
 tableElement sums (TSum sid) = do
   Just ctors <- lookupST sums sid | Nothing => pure False
@@ -75,11 +74,16 @@ isPureCafRetTyST sumTbl bound readOnly rootTy = do
   ok   <- readSTRef okRef
   pure (ok && left == 0)
 
+buildsTable : UOpNode -> Bool
+buildsTable nd = case (nd.instr, nd.ty) of
+  (InstArrayBuild 1 _, TIOArray _) => True
+  _ => False
+
 -- A closed builder has no input heap. Restrict the entire call graph to
 -- value computation and initialization of freshly allocated storage.
 tableBuilderNode : UOpNode -> Bool
 tableBuilderNode nd = case nd.instr of
-  InstAlloc AllocIOArray => case nd.ty of TIOArray _ => True; _ => False
+  InstArrayBuild _ _ => buildsTable nd
   InstCon _ _ holes => holes == 0
   _ => elem nd.op [OpConst, OpAlu, OpCast, OpWhere, OpField, OpTag,
                    OpJump, OpSwitch, OpCall, OpTailCall, OpReturn, OpStore]
@@ -184,7 +188,7 @@ cafBodyOk : Bool -> FnGraph -> Bool
 cafBodyOk table fg =
   let bad = isGpuKernelFn fg || any (\nd =>
               (isBlockOp nd.op && nd.op /= OpMemoDelay
-                && not (table && nd.instr == InstAlloc AllocIOArray)) ||
+                && not (table && buildsTable nd)) ||
               nd.op == OpLoad || nd.op == OpStore || nd.op == OpExchange ||
               nd.op == OpBarrier || nd.op == OpShuffle) fg.nodes
       work = any (\r => r.kind == RgnLoop) fg.regions ||
@@ -252,7 +256,7 @@ memoizePureCafs tenv mod =
        forEachST mod.fns (\fg => do
          u <- readSTRef uIdxRef; writeSTRef uIdxRef (S u)
          case fg.retTy of
-           TSum _ => whenST (isNil fg.params && any (\nd => nd.instr == InstAlloc AllocIOArray) fg.nodes)
+           TSum _ => whenST (isNil fg.params && any buildsTable fg.nodes)
                        (setBitST tableRoots u)
            _ => pure ())
        writeSTRef uIdxRef 0

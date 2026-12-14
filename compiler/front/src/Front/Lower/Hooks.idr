@@ -169,14 +169,7 @@ lowerExternalHook cb fc (HookOsClockPart cp) _ (clkTm :: rest) lenv expTy b0 =
          coerceI64ToExp fc resTy v bb) b0
 lowerExternalHook cb fc HookNewArray _ (tyTm :: lenTm :: defTm :: rest) lenv expTy b0 =
   withElemIOVect cb fc tyTm (not (isNil rest)) lenv expTy (\elTy => [(lenTm, ti64), (defTm, elTy)])
-    (\elTy, [l, d], b => do
-      let loc = fcToLoc fc
-      (arr, ba) <- emitAllocStmt loc l (TIOArray elTy) b
-      (idxP, bb) <- enterFill loc l ba
-      (_, bc) <- emitArrayFill loc arr idxP d bb
-      let (u, bd) = emitConst CUnit bc
-      (_, be) <- finishBody loc (YieldValue u, bd)
-      Right (arr, be)) b0
+    (\elTy, [l, d] => emitArrayRepeat (fcToLoc fc) elTy l d) b0
 lowerExternalHook cb fc HookArrayGet _ (tyTm :: arrTm :: idxTm :: rest) lenv expTy b0 = do
   st <- get LSt; let loc = crashLoc st fc
   withElemIOVect cb fc tyTm (not (isNil rest)) lenv expTy (\elTy => [(arrTm, TIOArray elTy), (idxTm, ti64)])

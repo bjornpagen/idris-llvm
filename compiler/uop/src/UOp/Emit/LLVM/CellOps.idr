@@ -220,7 +220,6 @@ emitAlloc ctx nd input require =
       storeAt ctx input cell cellHeaderBytes (slotAlign slot)
       pure cell
     TBuffer      => sequenceOf byteSlot
-    TIOArray el  => sequenceOf (slotLayout lays el)
     TLArray _ el => sequenceOf (slotLayout lays el)
     _            => failEmitVal ctx "invalid allocation type"
 

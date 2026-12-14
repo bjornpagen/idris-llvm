@@ -294,6 +294,16 @@ allocCell sid cid fs h =
            } h
   in (a, h')
 
+-- Atoms have no payload, including when the target keeps a static tag
+-- header. Other closed constants get an address but no dynamic credit.
+construct : Bits16 -> Nat -> Nat -> List Val -> Heap -> (Val, Heap)
+construct _ sid cid [] h = (VAtom sid cid, h)
+construct flags sid cid fs h =
+  if isStaticCellFlag flags
+     then let a = h.nextAddr
+          in (VCell a, { nextAddr := S a, cells := (a, CellStatic sid cid fs) :: h.cells } h)
+     else let (a, h1) = allocCell sid cid fs h in (VCell a, h1)
+
 allocSlots : List ArraySlot -> Heap -> (Addr, Heap)
 allocSlots slots h =
   let a = h.nextAddr
@@ -470,7 +480,8 @@ isUniqueVal (VArray a _) h =
 isUniqueVal (VMemo a) h = map ((== 1) . fst) (liveMemo a h)
 isUniqueVal _ _ = Right False
 
-||| Atomic Perceus `OpReset`: sole producer of non-null `VToken`.
+||| Detach the storage. Only a non-null token carries a payload for
+||| the instruction to release or transfer to its established projections.
 ||| - Unique (`rc == 1`): transitions cell to `CellToken`, yields `VToken (Just a)` (0 allocs).
 ||| - Shared (`rc >= 2`): decrements `rc`, leaves original intact, yields `VToken Nothing`.
 ||| - Static (`rc == 0`) or atom: yields `VToken Nothing`.
@@ -532,10 +543,6 @@ dropValBounded (S _) DropToken (VToken (Just a)) h =
     Nothing => Left (FaultMissingEntity ("tok@" ++ show a))
     Just CellDead => Left (FaultDoubleFree a)
     Just (CellToken _ _ _) =>
-      Right ({ cells := setAssoc a CellDead h.cells
-             , liveAllocCount := minus h.liveAllocCount 1
-             } h)
-    Just (CellLive 1 _ _ _) =>
       Right ({ cells := setAssoc a CellDead h.cells
              , liveAllocCount := minus h.liveAllocCount 1
              } h)
@@ -630,6 +637,54 @@ reuseCell (VToken (Just a)) sid cid fs h =
     Just (CellLive rc _ _ _) => Left (FaultBadFreeCount a rc)
     Just (CellStatic _ _ _) => Left (FaultBadFreeCount a 0)
 reuseCell _ _ _ _ _ = Left (FaultTypeError "reuse expects VToken")
+
+-- Only the storage is held. Its old bytes are available for skipped
+-- writes but never carry another credit for the children.
+tokenPayload : Addr -> Heap -> Either MachineFault (Nat, Nat, List Val)
+tokenPayload a h = case lookup a h.cells of
+  Just (CellToken s c fs) => Right (s, c, fs)
+  _ => Left (FaultUseAfterFree a)
+
+evalReset : ResetMode -> List Val -> Heap -> Either MachineFault (Val, Heap)
+evalReset ReleaseFields [v] h = do
+  (tok, held) <- resetCell v h
+  case tok of
+    VToken (Just a) => do
+      (_, _, fs) <- tokenPayload a held
+      map (tok,) (dropListBounded (heapBound held) fs held)
+    _ => Right (tok, held)
+-- The ownership checker proves slot coverage and provenance, including
+-- projections passed through frames. All were demanded before detaching.
+evalReset (TakeFields sid cid) (v :: _) h = do
+  (tok@(VToken (Just a)), held) <- resetCell v h
+    | _ => Left (FaultTypeError "take_fields requires a unique cell")
+  (s, c, _) <- tokenPayload a held
+  unless (sid == s && cid == c) (Left (FaultTypeError "take_fields constructor mismatch"))
+  Right (tok, held)
+evalReset _ _ _ = Left (FaultTypeError "invalid reset operands")
+
+evalReuse : Bits16 -> Nat -> Nat -> Bits64 -> Val -> List Val -> Heap -> Either MachineFault (Val, Heap)
+evalReuse flags sid cid mask tok fs h = do
+  fields : List Val <- case tok of
+    VToken Nothing => do
+      when (hasFlag flags nfReuseKnownNonNull) (Left (FaultTypeError "reuse requires a held token"))
+      Right fs
+    VToken (Just a) => do
+      (s, c, old) <- tokenPayload a h
+      when (mask /= 0 || hasFlag flags nfReuseSameCtor) $
+        unless (s == sid && c == cid && length old == length fs)
+          (Left (FaultTypeError "reuse constructor mismatch"))
+      merge mask old fs
+    _ => Left (FaultTypeError "reuse expects VToken")
+  case fields of
+    [] => map (VAtom sid cid,) (dropVal DropMaybeToken tok h)
+    _ => reuseCell tok sid cid fields h
+  where
+    merge : Bits64 -> List Val -> List Val -> Either MachineFault (List Val)
+    merge 0 _ xs = Right xs
+    merge bits (prev :: old) (v :: vs) =
+      map ((if (bits .&. 1) == 0 then v else prev) ::) (merge (shiftR bits 1) old vs)
+    merge _ _ _ = Left (FaultTypeError "reuse mask outside fields")
 
 -- Expand `CON` initialized fields with freshly allocated TRMC hole slots from `holeMask`
 
@@ -889,20 +944,16 @@ asIndex : Val -> Either MachineFault Integer
 asIndex (VBits W64 Signed x) = Right (toSigned W64 x)
 asIndex _ = Left (FaultTypeError "expected an i64 coordinate")
 
--- A zero-filled machine slot only denotes a value for known representations.
--- In particular, no owner is manufactured for an unwritten managed slot.
-initialSlot : Ty -> ArraySlot
-initialSlot TUnit = SlotVal VUnit
-initialSlot TChar = SlotVal (VChar (chr 0))
-initialSlot t = case scalarStorage t of
-  Just (_, decode) => SlotVal (decode 0)
-  Nothing => SlotVacated
-
-allocateSlots : Ty -> Integer -> Either MachineFault (List ArraySlot)
-allocateSlots TBuffer n = Right (replicate (cast n) (SlotVal (VBits W8 Unsigned 0)))
-allocateSlots (TIOArray t) n = Right (replicate (cast n) (initialSlot t))
-allocateSlots (TLArray _ t) n = Right (replicate (cast n) (initialSlot t))
-allocateSlots _ _ = Left (FaultTypeError "invalid array allocation")
+-- SlotVacated denotes the temporary transfer in an update. No allocator
+-- publishes a vacated slot, even for an unsupported machine scalar.
+zeroElement : Ty -> Either MachineFault Val
+zeroElement TBuffer = Right (VBits W8 Unsigned 0)
+zeroElement (TLArray _ TUnit) = Right VUnit
+zeroElement (TLArray _ TChar) = Right (VChar (chr 0))
+zeroElement (TLArray _ t) = case scalarStorage t of
+  Just (_, decode) => Right (decode 0)
+  Nothing => Left (FaultTypeError "unsupported zero element")
+zeroElement _ = Left (FaultTypeError "invalid array allocation")
 
 slotAccess : Addr -> Integer -> BufferAccess Val -> Heap -> Either MachineFault (Val, Heap)
 slotAccess a i access h =
@@ -1226,8 +1277,8 @@ mutual
               Left f => Left (OutFault f h)
               Right (inits, env1) =>
                 let (fields, h1) = expandConFields hmask 0 inits h
-                    (a, h2) = allocCell sid cid fields h1
-                in evalStmts fuel prog fg rest (setVal nd (VCell a) env1) h2
+                    (v, h2) = construct nd.flags sid cid fields h1
+                in evalStmts fuel prog fg rest (setVal nd v env1) h2
           InstHole HoleRoot =>
             let (ha, h1) = allocHole h
             in evalStmts fuel prog fg rest (setVal nd (VHole ha) env) h1
@@ -1283,10 +1334,10 @@ mutual
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right ([VBits W64 Signed n], env1) =>
-                case allocateSlots nd.ty (toSigned W64 n) of
+                case zeroElement nd.ty of
                   Left f => Left (OutFault f h)
-                  Right slots =>
-                    let (a, h1) = allocSlots slots h
+                  Right v =>
+                    let (a, h1) = allocArray (replicate (cast (toSigned W64 n)) v) h
                     in evalStmts fuel prog fg rest (setVal nd (VArray a LinearStorage) env1) h1
               Right _ => Left (OutFault (FaultTypeError "alloc expects i64 count") h)
           InstArrayBuild rank bodyR => do
@@ -1297,7 +1348,8 @@ mutual
             (vs, h1) <- evalIndexed fuel prog fg bodyR (firstCoordinate sizes) env1 h
                                     (\acc, v => Right (v :: acc)) []
             let (a, h2) = allocArray (reverse vs) h1
-            evalStmts fuel prog fg rest (setVal nd (VArray a (denseShape sizes)) env1) h2
+            let layout = case nd.ty of TArray _ _ => denseShape sizes; _ => LinearStorage
+            evalStmts fuel prog fg rest (setVal nd (VArray a layout) env1) h2
           InstRange _ bodyR =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
@@ -1377,19 +1429,18 @@ mutual
                   Left f => Left (OutFault f h)
                   Right b => evalStmts fuel prog fg rest (setVal nd (VBool b) env1) h
               Right _ => Left (OutFault (FaultTypeError "is_unique expects 1 arg") h)
-          InstReset =>
+          InstReset mode =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
-              Right ([v], env1) =>
-                case resetCell v h of
+              Right (vs, env1) =>
+                case evalReset mode vs h of
                   Left f => Left (OutFault f h)
                   Right (tok, h1) => evalStmts fuel prog fg rest (setVal nd tok env1) h1
-              Right _ => Left (OutFault (FaultTypeError "reset expects 1 sum arg") h)
-          InstReuse sid cid _ =>
+          InstReuse sid cid mask =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right (tok :: fs, env1) =>
-                case reuseCell tok sid cid fs h of
+                case evalReuse nd.flags sid cid mask tok fs h of
                   Left f => Left (OutFault f h)
                   Right (v, h1) => evalStmts fuel prog fg rest (setVal nd v env1) h1
               Right ([], _) => Left (OutFault (FaultTypeError "reuse missing token") h)

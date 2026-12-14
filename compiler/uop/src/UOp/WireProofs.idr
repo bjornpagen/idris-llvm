@@ -326,7 +326,11 @@ instructionRoundtrip _ InstApply _ = Refl
 instructionRoundtrip _ InstArrayIndex _ = Refl
 instructionRoundtrip _ InstDup _ = Refl
 instructionRoundtrip _ InstIsUnique _ = Refl
-instructionRoundtrip _ InstReset _ = Refl
+instructionRoundtrip _ (InstReset ReleaseFields) _ = Refl
+instructionRoundtrip laws (InstReset (TakeFields s c)) rest =
+  rewrite sym (appendAssociative (encodeNat s) (encodeNat c) rest) in
+  rewrite laws.natLaw s (encodeNat c ++ rest) in
+  rewrite laws.natLaw c rest in Refl
 instructionRoundtrip _ InstReturn _ = Refl
 instructionRoundtrip laws (InstConst c) rest = rewrite wireConstRoundtrip laws c rest in Refl
 instructionRoundtrip _ (InstAlu a) rest = rewrite wireAluRoundtrip a rest in Refl

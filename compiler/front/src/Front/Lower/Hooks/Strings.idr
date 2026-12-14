@@ -176,65 +176,26 @@ isRank1Shape rawS = case unwindApp !(normaliseHead rawS) of
     check1 dn xs = if classifyDataCon !(toFullNames dn) /= Just DCSnoc then pure False
       else case fst (unwindApp !(normaliseHead xs)) of Ref _ (DataCon _ _) ln => pure (classifyDataCon !(toFullNames ln) == Just DCLin); _ => pure False
 
-isArrSubCon : String -> String -> Name -> Bool
-isArrSubCon sub lf n = case splitLeaf n of
-  Just ([c, b, a], l) => a.text == "Array" && b.text == "Core" && c.text == sub && l.text == lf; _ => False
+isIndexCon : String -> Name -> Bool
+isIndexCon lf n = case splitLeaf n of
+  Just ([c, b, a], l) => a.text == "Array" && b.text == "Core" && c.text == "Index" && l.text == lf; _ => False
 
-extractArrSnoc1 : {auto c : Ref Ctxt Defs} -> Bool -> String -> Term vars -> Core (Maybe (Term vars))
-extractArrSnoc1 allowLocal sub tm = case unwindApp tm of
+extractIndex1 : {auto c : Ref Ctxt Defs} -> Term vars -> Core (Maybe (Term vars))
+extractIndex1 tm = case unwindApp tm of
   (Ref _ (DataCon _ _) dn, as) => case reverse as of
     (valTm :: qTm :: _) => do
-      pureQ <- case qTm of Local {} => pure allowLocal; Ref _ (DataCon _ _) qn => isArrSubCon sub "Lin" <$> toFullNames qn; _ => pure False
-      pure (if pureQ && isArrSubCon sub ":<" !(toFullNames dn) then Just valTm else Nothing)
+      pureQ <- case qTm of Local {} => pure True; Ref _ (DataCon _ _) qn => isIndexCon "Lin" <$> toFullNames qn; _ => pure False
+      pure (if pureQ && isIndexCon ":<" !(toFullNames dn) then Just valTm else Nothing)
     _ => pure Nothing
   _ => pure Nothing
 
-arraySumShape : Nat -> LowerM (Maybe (Nat, Ty))
-arraySumShape arrSid = bindL (lookupSumInfo arrSid) $ \case
+arrayElement : Nat -> LowerM (Maybe Ty)
+arrayElement arrSid = bindL (lookupSumInfo arrSid) $ \case
   Just si => ok $ case (si.isUnion, si.ctors) of
     (False, [c0, c1]) => case (c0.fieldTys, c1.fieldTys) of
-      ([TSum e0], [TSum e1, TIOArray el]) => if e0 == e1 then Just (e0, el) else Nothing; _ => Nothing
+      ([TSum e0], [TSum e1, TIOArray el]) => if e0 == e1 then Just el else Nothing; _ => Nothing
     _ => Nothing
   Nothing => ok Nothing
-
-isSnocBigSum : Nat -> LowerM Bool
-isSnocBigSum sid = bindL (lookupSumInfo sid) $ \mSi => ok $ case mSi of
-  Just si => (case si.ctors of [_, c1] => c1.fieldTys == [TSum sid, TBig]; _ => False); Nothing => False
-
-ensureSnocValFn : Loc -> Nat -> LowerM FnInfo
-ensureSnocValFn loc sid = ensureSynthFn ("__idr_Array_snoc_val[" ++ show sid ++ "@" ++ show loc ++ "]") "Array_snoc_val"
-  [(TSum sid, Borrow)] TBig $ \sums, _, [x], b0 => do
-    ci <- requireCtor loc sums sid 1
-    (tg, b1) <- emitTag loc x b0
-    (okA, b2)  <- switchArm b1 (yield . emitField loc ci 1 x)
-    (badA, b3) <- switchArm b2 (\bb => Right (CrashAt CrashPremiseFalse loc, bb))
-    finishRootE (BranchOn tg [(1, okA)] badA, b3)
-
-ensureTab1DFn : Loc -> Nat -> Nat -> Nat -> ClosHandle -> CallbackArg -> LowerM FnInfo
-ensureTab1DFn loc arrSid extSid idxSid closH callback =
-  let elTy = closH.retTy
-      mode = callbackMode callback in
-  ensureSynthFn
-    ("__idr_Array_tab1d[" ++ show arrSid ++ "," ++ show extSid ++ "," ++ show idxSid ++ "," ++ show closH.closId ++ "," ++ show elTy ++ "," ++ show (ownershipCode mode) ++ "]")
-    "Array_tab1d" [(TSum extSid, Owned), (TIOArray elTy, Owned), (TClosure closH.closId, mode), (ti64, Owned), (ti64, Owned)] (TSum arrSid) $
-    \sums, info, [eP, arrP, fP, iP, nP], b0 => do
-      (cond, b1) <- emitPrimAlu loc AluSLt TBool [iP, nP] b0
-      (stepA, b2) <- switchArm b1 (\ba => do
-        (jb, ba1) <- emitCast loc CastNumWiden TBig iP ba
-        (ln, ba2) <- construct loc sums idxSid 0 [] ba1
-        (ix, ba3) <- construct loc sums idxSid 1 [ln, jb] ba2
-        (el, ba4) <- either (Left . regionErrToFront) Right (emitApplyHandle closH fP [ix] ba3)
-        (_, ba5) <- emitArrayFill loc arrP iP el ba4
-        let (one, ba6) = emitConst (CBits W64 Signed 1) ba5
-        (i1, ba7) <- emitPrimAlu loc AluAdd ti64 [iP, one] ba6
-        Right (TailTo info [eP, arrP, fP, i1, nP], ba7))
-      (doneA, b3) <- switchArm b2 (\bb => do
-        let (z, bb1) = emitConst (CBits W64 Signed 0) bb
-        (isZ, bb2) <- emitPrimAlu loc AluEq TBool [nP, z] bb1
-        (emA, bb3) <- switchArm bb2 (yield . construct loc sums arrSid 0 [eP])
-        (stA, bb4) <- switchArm bb3 (yield . construct loc sums arrSid 1 [eP, arrP])
-        Right (BranchOn isZ [(1, emA)] stA, bb4))
-      finishRootE (BranchOn cond [(1, stepA)] doneA, b3)
 
 ensureIdx1DFn : Loc -> Nat -> Ty -> LowerM FnInfo
 ensureIdx1DFn loc arrSid elTy = ensureSynthFn ("__idr_Array_idx1d[" ++ show arrSid ++ "," ++ show elTy ++ "@" ++ show loc ++ "]") "Array_idx1d"
@@ -283,42 +244,15 @@ tryLowerNatDecEq : LowerCallbacks -> FC -> DecEqKind -> Name -> List (Term vars)
                    FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
 tryLowerNatDecEq cb fc FastArrIdx1D _ [aTm, sTm, arrTm, idxTm] lenv expTy b0 = do
   let sCl = substStaticEnv lenv sTm; aCl = substStaticEnv lenv aTm
-  Just jTm <- extractArrSnoc1 True "Index" idxTm | Nothing => ok Nothing
+  Just jTm <- extractIndex1 idxTm | Nothing => ok Nothing
   if not !(isRank1Shape sCl) then ok Nothing
     else bindL (lowerTypeTerm fc aCl) $ \elTy => if elTy /= expTy then ok Nothing
       else bindL (ensureNamedSum fc ["Array", "Core"] "Array" [sCl, aCl]) $ \arrSid =>
-           bindM (arraySumShape arrSid) $ \(_, elTy') => if elTy' /= elTy then ok Nothing
+           bindM (arrayElement arrSid) $ \elTy' => if elTy' /= elTy then ok Nothing
              else get LSt >>= \st => bindL (ensureIdx1DFn (crashLoc st fc) arrSid elTy) $ \idxFn =>
                   bindL (cb.cbLowerExpr fc lenv arrTm (TSum arrSid) b0) $ \(arrU, b1) =>
                   bindL (cb.cbLowerExpr fc lenv jTm TBig b1) $ \(jBig, b2) =>
                     pure (map Just (emitCall (fcToLoc fc) idxFn [arrU, jBig] b2))
-tryLowerNatDecEq cb fc FastArrTab1D _ [aTm, sTm, eTm, fTm] lenv (TSum arrSid) b0 = do
-  let sCl = substStaticEnv lenv sTm; aCl = substStaticEnv lenv aTm
-  if not !(isRank1Shape sCl) then ok Nothing
-    else bindL (isPolyPi aCl) $ \poly => if poly then ok Nothing
-      else bindM (arraySumShape arrSid) $ \(extSid, elTy) =>
-           bindL (isSnocBigSum extSid) $ \extOk => if not extOk then ok Nothing
-             else bindL (ensureNamedSum fc ["Array", "Core", "Index"] "Index" [sCl]) $ \idxSid =>
-                  bindL (isSnocBigSum idxSid) $ \idxOk => if not idxOk then ok Nothing
-                    else bindL (ensureClosHandle [(TSum idxSid, Owned)] elTy) $ \closH => do
-                           st <- get LSt; mSynN <- extractArrSnoc1 False "Extents" eTm
-                           bindL (case mSynN of
-                                    Just nTm => bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(nB, b1) =>
-                                      pure $ do
-                                        (ln, b2) <- construct (fcToLoc fc) st.sumInfos extSid 0 [] b1
-                                        (eU, b3) <- construct (fcToLoc fc) st.sumInfos extSid 1 [ln, nB] b2
-                                        Right (eU, nB, b3)
-                                    Nothing => bindL (ensureSnocValFn (crashLoc st fc) extSid) $ \sFn =>
-                                      bindL (cb.cbLowerExpr fc lenv eTm (TSum extSid) b0) $ \(eU, b1) =>
-                                        pure (map (\(nB, b2) => (eU, nB, b2)) (emitCall (fcToLoc fc) sFn [eU] b1))) $ \(eU, nBig, b1) =>
-                             bindL (cb.cbLowerExpr fc lenv fTm (TClosure closH.closId) b1) $ \(fU, b2) =>
-                             let callback = callbackArg b1 fU b2 in
-                             bindL (ensureTab1DFn (crashLoc st fc) arrSid extSid idxSid closH callback) $ \tabFn =>
-                             bindL (pure (emitCast (crashLoc st fc) CastNumNarrow ti64 nBig b2)) $ \(n64, b3) =>
-                               pure $ do
-                                 (arrU, b4) <- emitAllocStmt (fcToLoc fc) n64 (TIOArray elTy) b3
-                                 let (z64, b5) = emitConst (CBits W64 Signed 0) b4
-                                 map Just (emitCall (fcToLoc fc) tabFn [eU, arrU, callbackId callback, z64, n64] b5)
 tryLowerNatDecEq cb fc dk fullN args lenv (TSum decSid) b0 = case (dk, args) of
   (DecEqFin, [_, aTm, bTm]) => emitNatDecEq cb fc decSid aTm bTm lenv b0
   (DecEqFin, [aTm, bTm])    => emitNatDecEq cb fc decSid aTm bTm lenv b0

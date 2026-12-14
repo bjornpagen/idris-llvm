@@ -4,6 +4,8 @@
 module UOp.Pass.ExpandReuse
 
 import Data.Bits
+import Data.DPair
+import Data.Nat
 import Data.List
 import Data.List.Quantifiers
 import Data.Maybe
@@ -70,7 +72,7 @@ collectMidPuresST st curR seedIds = do
   reached <- readSTRef ids
   lookupNodesST st (sort reached)
 
-noDeadOrCellRefST : LayoutTable -> EditST s -> UOpId -> KnownTag -> List FieldDupGroup -> List UOpNode -> ST s Bool
+noDeadOrCellRefST : LayoutTable -> EditST s -> UOpId -> KnownTag -> List FieldTransfer -> List UOpNode -> ST s Bool
 noDeadOrCellRefST layouts st xId kt absorbed nds = do
   okRef <- newSTRef True
   forEachST nds (\nd => do
@@ -79,7 +81,7 @@ noDeadOrCellRefST layouts st xId kt absorbed nds = do
       ok1 <- readSTRef okRef
       whenST ok1 (ifST (u == xId) (writeSTRef okRef False) (do
         mf <- fieldIdxOfCellST st xId kt u
-        whenJustST mf (\(fi, fty) => whenST (isTrackedLayoutTy fty layouts && isNothing (lookupDupGroup fi absorbed)) (writeSTRef okRef False)))))))
+        whenJustST mf (\(fi, fty) => whenST (isTrackedLayoutTy fty layouts && isNothing (transferred fi absorbed)) (writeSTRef okRef False)))))))
   readSTRef okRef
 allocNodeIdsST : List UOpNode -> STNatMap s UOpId -> EditST s -> ST s ()
 allocNodeIdsST ns mp st = forEachST ns (\nd => do nid <- freshNodeIdST st; insertNatMap mp nd.nodeId nid)
@@ -92,8 +94,8 @@ cloneFlatSliceST dstR nodes initPairs st = do
 -- 2. Mode 1 (Same-Region) & Mode 2 (Cross-Region Switch Subtree) Expansion
 
 data ExpandPlan
-  = PlanSameRegion UOpId UOpId UOpId KnownTag (List UOpId) (List UOpId) TailPlan (List FieldDupGroup) (List UOpId) (List UOpNode) Nat Nat Bits64 (List UOpId)
-  | PlanCrossSubtree UOpId UOpId KnownTag (List UOpId) (List UOpId) (List FieldDupGroup) (List UOpId) (List UOpNode) (List RegionNode) (List UOpNode)
+  = PlanSameRegion UOpId UOpId UOpId KnownTag (List UOpId) (List UOpId) TailPlan (List FieldTransfer) (List UOpNode) Nat Nat Bits64 (List UOpId)
+  | PlanCrossSubtree UOpId UOpId KnownTag (List UOpId) (List UOpId) (List FieldTransfer) (List UOpNode) (List RegionNode) (List UOpNode)
 
 -- Every use of a cloned value must either move with the slice or be
 -- consumed by the chosen continuation. Check only edges leaving it.
@@ -137,8 +139,8 @@ findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
       maybe (scanReuse tokId (s :: rev) ss) (\nd => case (nd.op, nd.src) of
         (OpReuse, t :: _) => if t == tokId then pure (Just (reverse rev, nd, ss)) else scanReuse tokId (s :: rev) ss
         _ => scanReuse tokId (s :: rev) ss) mnd
-    trySameRegion : UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId -> List FieldDupGroup -> List UOpId -> ST s (Maybe ExpandPlan)
-    trySameRegion resetId xId kt pre after absGrps absIds = do
+    trySameRegion : UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId -> List FieldTransfer -> ST s (Maybe ExpandPlan)
+    trySameRegion resetId xId kt pre after absGrps = do
       mFound <- scanReuse resetId [] after
       maybe (pure Nothing) (\(midIds, rNd, postIds) => ifST (any (\(pos, _) => pos > length pre && pos <= S (length pre + length midIds)) rn.decls) (pure Nothing) (case (rNd.instr, rNd.src) of
         (InstReuse rSid rCid mask, _ :: fields) => do
@@ -151,10 +153,10 @@ findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
             noDead <- ifST noEsc (noDeadOrCellRefST layouts st xId kt absGrps (rNd :: midNodes ++ midPures)) (pure False)
             let True = noDead | False => pure Nothing
             Just tail <- planTailST st rn (pre ++ midIds) postIds (Just rNd.nodeId) | Nothing => pure Nothing
-            pure (Just (PlanSameRegion resetId rNd.nodeId xId kt pre midIds tail absGrps absIds midPures rSid rCid mask fields)))
+            pure (Just (PlanSameRegion resetId rNd.nodeId xId kt pre midIds tail absGrps midPures rSid rCid mask fields)))
         _ => pure Nothing)) mFound
-    tryCrossSubtree : UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId -> List FieldDupGroup -> List UOpId -> ST s (Maybe ExpandPlan)
-    tryCrossSubtree resetId xId kt pre midIds absGrps absIds = do
+    tryCrossSubtree : UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId -> List FieldTransfer -> ST s (Maybe ExpandPlan)
+    tryCrossSubtree resetId xId kt pre midIds absGrps = do
       mtNd <- nodeAtST st rn.term
       maybe (pure Nothing) (\tNd => ifST (tNd.op /= OpSwitch || any (\(pos, _) => pos > length pre) rn.decls) (pure Nothing) (do
         midNodes <- lookupNodesST st midIds
@@ -178,40 +180,40 @@ findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
           ifST (not tokOk) (pure Nothing) (do
             noEsc <- noEscapeST st nCap midIds midPures pre (\n => ifST (n.nodeId == tNd.nodeId) (pure True) (testBitST descSet n.home))
             noDead <- ifST noEsc (noDeadOrCellRefST layouts st xId kt absGrps (tNd :: midNodes ++ midPures ++ descNodes)) (pure False)
-            pure (if noDead then Just (PlanCrossSubtree resetId xId kt pre midIds absGrps absIds midPures descRgns descNodes) else Nothing))))) mtNd
+            pure (if noDead then Just (PlanCrossSubtree resetId xId kt pre midIds absGrps midPures descRgns descNodes) else Nothing))))) mtNd
     go : List UOpId -> List UOpId -> ST s (Maybe ExpandPlan)
     go _ [] = pure Nothing
     go preRev (sid :: rest) = do
       mnd <- nodeAtST st sid
-      maybe (go (sid :: preRev) rest) (\nd => case (nd.op, nd.src) of
-        (OpReset, [xId]) => ifST (hasFlag nd.flags nfShallowReset) (go (sid :: preRev) rest) (do
+      maybe (go (sid :: preRev) rest) (\nd => case (nd.instr, nd.src) of
+        (InstReset ReleaseFields, [xId]) => do
           mkt <- editKnownTagST layouts st rCap rn.rgnId xId
           maybe (go (sid :: preRev) rest) (\kt => do
             let pre = reverse preRev
-            (aG, aI) <- collectAbsorbedDupsST layouts st xId kt pre
-            mSame <- trySameRegion sid xId kt pre rest aG aI
-            maybe (do mC <- tryCrossSubtree sid xId kt pre rest aG aI; maybe (go (sid :: preRev) rest) (pure . Just) mC) (pure . Just) mSame) mkt)
+            aG <- collectAbsorbedDupsST layouts st xId kt pre
+            mSame <- trySameRegion sid xId kt pre rest aG
+            maybe (do mC <- tryCrossSubtree sid xId kt pre rest aG; maybe (go (sid :: preRev) rest) (pure . Just) mC) (pure . Just) mSame) mkt
         _ => go (sid :: preRev) rest) mnd
 
-setupHotColdST : LayoutTable -> RegionId -> UOpId -> KnownTag -> List UOpId -> List FieldDupGroup ->
-                 List UOpId -> RegionId -> RegionId -> EditST s -> ST s (List UOpId, UOpId, UOpId, List UOpId, Nat, List UOpId)
-setupHotColdST layouts curR xId kt pre absGrps absIds hotR coldR st = do
-  nCap <- nodeBoundST st; absBits <- newSTBitSet nCap; forEachST absIds (setBitST absBits)
+setupHotColdST : LayoutTable -> RegionId -> UOpId -> KnownTag -> List UOpId -> List FieldTransfer ->
+                 RegionId -> RegionId -> EditST s -> ST s (List UOpId, UOpId, UOpId, List UOpId, Nat, List UOpId)
+setupHotColdST layouts curR xId kt pre absGrps hotR coldR st = do
+  nCap <- nodeBoundST st; absBits <- newSTBitSet nCap; forEachST (map dupId absGrps) (setBitST absBits)
   preAnc <- filterNotBitST absBits pre
   existingF <- anchoredFieldsOfCellST st xId kt preAnc; uniqNd <- freshStmtNodeST st 0 TBool curR [xId] InstIsUnique
   (tokHot, hotPfx, _, savedHot) <- emitHotUnpackPrefixST layouts xId kt absGrps existingF hotR st
   coldPfx <- emitColdUnsharePrefixST xId absGrps coldR st; pure (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx)
 
 applySameRegionST : LayoutTable -> RegionNode -> UOpId -> UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId ->
-                    TailPlan -> List FieldDupGroup -> List UOpId -> List UOpNode -> Nat -> Nat -> Bits64 -> List UOpId -> EditST s -> ST s ExpandReuseStats
-applySameRegionST layouts rn resetId reuseId xId kt pre midIds tail absGrps absIds midPures rSid rCid uMask rFields st = do
+                    TailPlan -> List FieldTransfer -> List UOpNode -> Nat -> Nat -> Bits64 -> List UOpId -> EditST s -> ST s ExpandReuseStats
+applySameRegionST layouts rn resetId reuseId xId kt pre midIds tail absGrps midPures rSid rCid uMask rFields st = do
   let curR = rn.rgnId
   midNodes <- lookupNodesST st midIds
   let reuseFl = nfReuseKnownNonNull .|. (if rSid == kt.sumId && rCid == kt.ctorId then nfReuseSameCtor else 0)
   joinR <- freshRgnIdST st; hotR <- freshRgnIdST st; coldR <- freshRgnIdST st
   u <- freshNodeIdST st
   let resParam = MkBlockArg u (TSum rSid) Owned
-  (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps absIds hotR coldR st
+  (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps hotR coldR st
   nMapH <- cloneFlatSliceST hotR (midPures ++ midNodes) [(resetId, tokHot)] st; hFields <- remapIdsST nMapH rFields; hMids <- remapIdsST nMapH midIds
   resHot <- freshStmtNodeST st reuseFl (TSum rSid) hotR (tokHot :: hFields) (InstReuse rSid rCid uMask); jmpH <- freshTermNodeST st 0 TUnit hotR [resHot] (InstJump joinR)
   putRgnST st (MkRegionNode hotR (Just curR) RgnSwitchArm [] [] (hotPfx ++ hMids ++ [resHot]) jmpH)
@@ -221,7 +223,7 @@ applySameRegionST layouts rn resetId reuseId xId kt pre midIds tail absGrps absI
   swId <- freshTermNodeST st 0 TUnit curR [uniqNd] (InstSwitch [(1, hotR)] coldR)
   moveTailToJoinST tail joinR (Just (reuseId, resParam)) st
   putRgnST st (branchAt rn tail preAnc joinR uniqNd swId)
-  delNodesST st (resetId :: reuseId :: absIds ++ midIds ++ map (.nodeId) midPures)
+  delNodesST st (resetId :: reuseId :: (map dupId absGrps) ++ midIds ++ map (.nodeId) midPures)
   pure (MkExpandReuseStats 1 1 0 1 savedHot (popcount64 uMask) 1)
 
 cloneSubtreeArmST : Bool -> UOpId -> KnownTag -> RegionId -> RegionId -> List UOpNode -> List UOpId -> UOpNode ->
@@ -263,18 +265,18 @@ cloneSubtreeArmST isHot resetId kt curR armR midPures midIds termNd descRgns des
   sk <- readSTRef skRef; cn <- readSTRef cnRef; pure (sk, cn)
 
 applyCrossSubtreeST : LayoutTable -> RegionNode -> UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId ->
-                      List FieldDupGroup -> List UOpId -> List UOpNode -> List RegionNode -> List UOpNode -> EditST s -> ST s ExpandReuseStats
-applyCrossSubtreeST layouts rn resetId xId kt pre midIds absGrps absIds midPures descRgns descNodes st = do
+                      List FieldTransfer -> List UOpNode -> List RegionNode -> List UOpNode -> EditST s -> ST s ExpandReuseStats
+applyCrossSubtreeST layouts rn resetId xId kt pre midIds absGrps midPures descRgns descNodes st = do
   mTerm <- nodeAtST st rn.term
   maybe (pure zeroExpandReuseStats) (\termNd => do
     let curR = rn.rgnId
     hotR <- freshRgnIdST st; coldR <- freshRgnIdST st
-    (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps absIds hotR coldR st
+    (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps hotR coldR st
     (skips, _) <- cloneSubtreeArmST True resetId kt curR hotR midPures midIds termNd descRgns descNodes tokHot hotPfx st
     (_, coldCons) <- cloneSubtreeArmST False resetId kt curR coldR midPures midIds termNd descRgns descNodes tokHot coldPfx st
     swId <- freshTermNodeST st 0 TUnit curR [uniqNd] (InstSwitch [(1, hotR)] coldR)
     putRgnST st ({ stmts $= (++ [uniqNd]), term := swId } (retainBindings rn preAnc))
-    delNodesST st (resetId :: termNd.nodeId :: absIds ++ midIds ++ map (.nodeId) midPures ++ map (.nodeId) descNodes)
+    delNodesST st (resetId :: termNd.nodeId :: (map dupId absGrps) ++ midIds ++ map (.nodeId) midPures ++ map (.nodeId) descNodes)
     delRgnsST st (map (.rgnId) descRgns); pure (MkExpandReuseStats 1 0 1 coldCons savedHot skips coldCons)) mTerm
 
 expandST : LayoutTable -> Nat -> EditST s -> ST s (Maybe ExpandReuseStats)
@@ -288,18 +290,18 @@ expandST layouts resets st =
       mFound <- findSplitST st first rCap (findExpandInRegionST layouts st nCap rCap)
       case mFound of
         Nothing => pure False
-        Just (rn, PlanSameRegion rId uId xId kt pre mid post aG aI mP rS rC mask fields) => do
+        Just (rn, PlanSameRegion rId uId xId kt pre mid post aG mP rS rC mask fields) => do
           writeSTRef cursor rn.rgnId
-          es <- applySameRegionST layouts rn rId uId xId kt pre mid post aG aI mP rS rC mask fields st; modifySTRef accRef (\a => addExpandReuseStats a es); pure True
-        Just (rn, PlanCrossSubtree rId xId kt pre mid aG aI mP dR dN) => do
+          es <- applySameRegionST layouts rn rId uId xId kt pre mid post aG mP rS rC mask fields st; modifySTRef accRef (\a => addExpandReuseStats a es); pure True
+        Just (rn, PlanCrossSubtree rId xId kt pre mid aG mP dR dN) => do
           writeSTRef cursor rn.rgnId
-          es <- applyCrossSubtreeST layouts rn rId xId kt pre mid aG aI mP dR dN st; modifySTRef accRef (\a => addExpandReuseStats a es); pure True)
+          es <- applyCrossSubtreeST layouts rn rId xId kt pre mid aG mP dR dN st; modifySTRef accRef (\a => addExpandReuseStats a es); pure True)
     stats <- readSTRef accRef
     pure (if stats.resetsExpanded == 0 then Nothing else Just stats))
 
 public export expandResetReuseFnWithStats : LayoutTable -> FnGraph -> (FnGraph, ExpandReuseStats)
 expandResetReuseFnWithStats layouts fg =
-  let resets = foldl (\n, nd => if nd.op == OpReset && not (hasFlag nd.flags nfShallowReset) then S n else n) 0 fg.nodes in
+  let resets = foldl (\n, nd => if nd.instr == InstReset ReleaseFields then S n else n) 0 fg.nodes in
   if resets == 0 || isNil fg.regions then (fg, zeroExpandReuseStats)
   else runST (\s => do
     st <- initEditST {s} fg
@@ -355,10 +357,6 @@ probeResult ExcludesZero = Just True
 probeResult ExcludesOne = Just False
 probeResult _ = Nothing
 
-export
-isUnpackArm : List (Integer, RegionId) -> RegionId -> RegionId -> Bool
-isUnpackArm arms def dest = (lookup dest (switchEntries arms def) >>= probeResult) == Just True
-
 branchFact : UOpId -> SwitchFact -> CellFact
 branchFact x f = case probeResult f of
   Just True => Unpack x
@@ -388,8 +386,8 @@ measureReuseMetrics fg = runST (\s => do
       maxM = foldl (\m, n => case n.instr of InstReuse _ _ mk => max m (popcount64 mk); _ => m) Z reuseNodes
       minW = case filter (\n => hasFlag n.flags nfReuseSameCtor) reuseNodes of [] => Z; (r0 :: rs) => foldl (\mn, n => min mn (writesOf n)) (writesOf r0) rs
   pure (MkReuseMetrics (cnt (\n => n.op == OpDup)) (cnt (\n => n.op == OpDrop))
-    (cnt (\n => n.op == OpReset && not (hasFlag n.flags nfShallowReset))) (cnt (\n => n.op == OpReuse && not (hasFlag n.flags nfReuseKnownNonNull)))
-    (cnt (\n => n.op == OpReset && hasFlag n.flags nfShallowReset)) (cnt (\n => n.op == OpReuse && hasFlag n.flags nfReuseKnownNonNull))
+    (cnt (\n => n.instr == InstReset ReleaseFields)) (cnt (\n => n.op == OpReuse && not (hasFlag n.flags nfReuseKnownNonNull)))
+    (cnt (\n => case n.instr of InstReset (TakeFields _ _) => True; _ => False)) (cnt (\n => n.op == OpReuse && hasFlag n.flags nfReuseKnownNonNull))
     (cnt (\n => n.op == OpReuse && hasFlag n.flags nfReuseSameCtor)) (length hotRoots) hd hdr maxM minW))
   where
     cnt : (UOpNode -> Bool) -> Nat; cnt p = length (filter p fg.nodes)
@@ -420,7 +418,6 @@ quantity = maybe 0 positive
 
 -- The dispatcher pays the first credit with its ordinary argument.
 -- Neither that payment nor a saved bulk transfer can reissue a token.
-export
 afterFirst : Credit -> Maybe Credit
 afterFirst (Copies (S k)) = Just (Copies k)
 afterFirst _ = Nothing
@@ -444,28 +441,65 @@ withdraw (Copies n) (Copies (S k)) =
     Yes exact => Just (Remainder rest exact)
     No _ => Nothing
 
+-- The ordinary argument transfer accounts for the first reference.
+-- The dispatcher pays exactly the remainder once, preserving slot order.
+0 debitOne : Maybe Credit -> Maybe (Maybe Credit)
+debitOne Nothing = Just Nothing
+debitOne (Just k) = map (.left) (withdraw k (Copies 0))
+
+0 firstDebit : (k : Maybe Credit) -> debitOne k = Just (k >>= ExpandReuse.afterFirst)
+firstDebit Nothing = Refl
+firstDebit (Just (NonNullToken _ _)) = Refl
+firstDebit (Just (Copies 0)) = Refl
+firstDebit (Just (Copies (S _))) = Refl
+
+0 debitRest : Maybe Credit -> Maybe (Maybe Credit)
+debitRest Nothing = Just Nothing
+debitRest (Just k) = map (.left) (withdraw k k)
+
+0 copiesPaid : (n : Nat) -> debitRest (Just (Copies n)) = Just Nothing
+copiesPaid Z = Refl
+copiesPaid (S n) with (decEq (S (S n)) (S (S n) + 0)) proof decision
+  _ | Yes eq = rewrite sym (minusZeroN n) in rewrite decision in Refl
+  _ | No contra = void (contra (sym (plusZeroRightNeutral _)))
+
+0 secondDebit : (k : Maybe Credit) -> debitRest (k >>= ExpandReuse.afterFirst) = Just Nothing
+secondDebit Nothing = Refl
+secondDebit (Just (NonNullToken _ _)) = Refl
+secondDebit (Just (Copies Z)) = Refl
+secondDebit (Just (Copies (S k))) = copiesPaid k
+
+0 Settles : List (Maybe Credit) -> List (Maybe Credit) -> Type
+Settles counts rest =
+  (map debitOne counts = map Just rest,
+   map debitRest rest = replicate (length counts) (the (Maybe (Maybe Credit)) (Just Nothing)))
+
+0 rowDebit : (counts : List (Maybe Credit)) -> Settles counts (map (>>= ExpandReuse.afterFirst) counts)
+rowDebit [] = (Refl, Refl)
+rowDebit (k :: ks) =
+  let (first, rest) = rowDebit ks in
+  (cong2 (::) (firstDebit k) first, cong2 (::) (secondDebit k) rest)
+
+export
+dispatchCredits : (counts : List (Maybe Credit)) -> Subset (List (Maybe Credit)) (Settles counts)
+dispatchCredits counts = Element (map (>>= afterFirst) counts) (rowDebit counts)
+
 -- A repeated child can observe a captured credit but must retain its
 -- own copy before transferring it. Equality uses canonical key order.
 record Balance where
   constructor Credits
   owned : SM.SortedMap UOpId Credit
-  slots : List SlotKey
   pinned : List UOpId
-  views : List SlotKey
   freshLoad : Maybe UOpId
   fact : CellFact
 
 Eq Balance where
-  a == b = SM.toList a.owned == SM.toList b.owned && a.slots == b.slots &&
-           a.pinned == b.pinned && a.views == b.views &&
+  a == b = SM.toList a.owned == SM.toList b.owned &&
+           a.pinned == b.pinned &&
            a.freshLoad == b.freshLoad && a.fact == b.fact
 
 emptyBalance : Balance
-emptyBalance = Credits SM.empty [] [] [] Nothing NoCellFact
-
-insCredit : Ord a => a -> List a -> List a
-insCredit x [] = [x]
-insCredit x xs@(y :: ys) = if x <= y then x :: xs else y :: insCredit x ys
+emptyBalance = Credits SM.empty [] Nothing NoCellFact
 
 deposit : Credit -> UOpId -> Balance -> Balance
 deposit amount u b =
@@ -485,14 +519,6 @@ projection : Definition -> Maybe SlotKey
 projection (Result (MkUOpNode _ _ _ _ [cell] (InstField sid cid fi))) = Just (cell,sid,cid,fi)
 projection _ = Nothing
 
--- A shallow reset gives one credit per logical slot. Bind it by name
--- only when exactly one projection is available at this reset. Fields
--- established in sibling arms cannot compete for that credit.
-record Grants where
-  constructor GrantsFor
-  tag : SM.SortedMap UOpId KnownTag
-  fieldAt : UOpId -> SlotKey -> Maybe UOpId
-
 public export
 record Origins where
   constructor FromCall
@@ -504,36 +530,16 @@ public export
 noOrigins : Origins
 noOrigins = FromCall SM.empty SM.empty SM.empty
 
-noGrants : Grants
-noGrants = GrantsFor SM.empty (\_, _ => Nothing)
-
-grantsFor : Origins -> Maybe LayoutTable -> FnGraph -> Either OwnershipError Grants
-grantsFor _ Nothing _ = Right noGrants
-grantsFor origins (Just layouts) fg = case filter shallow fg.nodes of
-  [] => Right noGrants
-  resets => do
-    Right order <- pure (indexSchedule fg)
-      | Left e => Left (ErrUnverifiedCredit fg.root (show e))
-    let fields = foldl field (foldl add SM.empty (SM.toList origins.fields)) fg.nodes
-        available : UOpId -> UOpId -> Bool
-        available atId v = isJust (SM.lookup v origins.fields) || establishedBefore order v atId
-        visible : UOpId -> SlotKey -> Maybe UOpId
-        visible atId k = case filter (available atId)
-                                     (fromMaybe [] (SM.lookup k fields)) of
-          [v] => Just v
-          _ => Nothing
-    Right (GrantsFor (tagsFor resets) visible)
+-- A reset claims one exact tag. Check its provenance independently
+-- of the projection names, including tags transported by a frame.
+resetTags : Origins -> Maybe LayoutTable -> FnGraph -> SM.SortedMap UOpId KnownTag
+resetTags _ Nothing _ = SM.empty
+resetTags origins (Just layouts) fg = case filter takes fg.nodes of
+  [] => SM.empty
+  resets => tagsFor resets
   where
-    shallow : UOpNode -> Bool
-    shallow n = n.op == OpReset && hasFlag n.flags nfShallowReset
-
-    add : SM.SortedMap SlotKey (List UOpId) -> (UOpId, SlotKey) -> SM.SortedMap SlotKey (List UOpId)
-    add t (u, key) = SM.insert key (u :: fromMaybe [] (SM.lookup key t)) t
-
-    field : SM.SortedMap SlotKey (List UOpId) -> UOpNode -> SM.SortedMap SlotKey (List UOpId)
-    field t n = case projection (Result n) of
-      Just key => add t (n.nodeId, key)
-      Nothing => t
+    takes : UOpNode -> Bool
+    takes n = case n.instr of InstReset (TakeFields _ _) => True; _ => False
 
     tagsFor : List UOpNode -> SM.SortedMap UOpId KnownTag
     tagsFor resets = runST $ \s => do
@@ -544,7 +550,7 @@ grantsFor origins (Just layouts) fg = case filter shallow fg.nodes of
       blocks <- fromListNatMap height (map (\r => (r.rgnId, r)) fg.regions)
       tags <- newSTRef SM.empty
       forEachST resets $ \n => case n.src of
-        [x] => do
+        x :: _ => do
           kt <- inferKnownTagST layouts nodes args blocks height n.home x
           whenJustST (kt <|> SM.lookup x origins.tags) (\k => modifySTRef tags (SM.insert n.nodeId k))
         _ => pure ()
@@ -572,7 +578,7 @@ record Ledger where
   charges : Ty -> Bool
   reads : ReadCheck
   payload : UOpNode -> UOpId -> Bool
-  grants : Grants
+  known : SM.SortedMap UOpId KnownTag
   signatures : SM.SortedMap String FnSig
   frames : FrameRights
 
@@ -588,12 +594,8 @@ receive l u b = case SM.lookup u l.frames.received of
 slot : Ledger -> UOpId -> Maybe SlotKey
 slot l u = (denseLookup u l.defs >>= projection) <|> SM.lookup u l.frames.origins.fields
 
-borrowable : Ledger -> Balance -> UOpId -> Bool
-borrowable l b u = isJust (SM.lookup u b.owned) || elem u b.pinned ||
-  (not (isNil b.slots && isNil b.views) &&
-    case slot l u of
-      Just k => elem k b.slots || elem k b.views
-      Nothing => False)
+borrowable : Balance -> UOpId -> Bool
+borrowable b u = isJust (SM.lookup u b.owned) || elem u b.pinned
 
 spend : Ledger -> Credit -> Balance -> UOpId -> Own Balance
 spend l amount b u = do
@@ -603,12 +605,9 @@ spend l amount b u = do
       Just available => do
         Just change <- pure (withdraw available amount) | Nothing => Left (ErrUseAfterConsume u)
         Right ({owned $= maybe (SM.delete u) (SM.insert u) change.left, fact := NoCellFact} b)
-      Nothing => case slot l u of
-        Just k => if amount == Copies 0 && elem k b.slots then Right ({slots $= delete k, fact := NoCellFact} b)
-                  else Left (ErrUseAfterConsume u)
-        Nothing => case d of
-          Argument _ a => Left (if a.argMode == Borrow then ErrConsumeBorrowed u else ErrUseAfterConsume u)
-          Result _ => Left (ErrUseAfterConsume u)
+      Nothing => case d of
+        Argument _ a => Left (if a.argMode == Borrow then ErrConsumeBorrowed u else ErrUseAfterConsume u)
+        Result _ => Left (ErrUseAfterConsume u)
   where
     immortal : Definition -> Bool
     immortal (Result n) = isImmortalVal n
@@ -618,7 +617,7 @@ debit : Ledger -> Balance -> UOpId -> Own Balance
 debit l = spend l (Copies 0)
 
 readAt : Ledger -> UOpNode -> Balance -> UOpId -> Bool
-readAt l n b u = borrowable l b u || l.payload n u
+readAt l n b u = borrowable b u || l.payload n u
 
 -- Read all actuals in the old environment. Arguments passed by loan
 -- must still have backing after the last simultaneous transfer.
@@ -637,20 +636,59 @@ callModes l u nm = case SM.lookup nm l.signatures of
   Just sig => Right (BySignature sig.params)
   Nothing => Left (ErrUnverifiedCredit u ("unknown callee " ++ nm))
 
-reset : Ledger -> UOpNode -> Balance -> UOpId -> Own Balance
-reset l n b cell = do
-  spent <- debit l b cell
-  if not (hasFlag n.flags nfShallowReset) then Right (grant n.nodeId spent) else do
-    True <- pure (b.fact == Unpack cell) | False => Left (ErrShallowResetNotUnique n.nodeId cell)
-    Just kt <- pure (SM.lookup n.nodeId l.grants.tag) | Nothing => Left (ErrShallowResetUnknownTag n.nodeId cell)
-    let keys = map (\sl => (cell, kt.sumId, kt.ctorId, sl.logicalIdx))
-                   (filter (\sl => l.charges sl.ty) (ctorFields kt.ctor))
-    Right (foldl give (deposit (NonNullToken kt.sumId kt.ctorId) n.nodeId spent) keys)
+-- The comparison is on machine IDs. Its successful result identifies
+-- the entire logical key, even when the layout reordered the fields.
+0 sameSlot : (found : Maybe SlotKey) -> (key : SlotKey) ->
+             (found == Just key) = True -> found = Just key
+sameSlot Nothing _ eq = absurd eq
+sameSlot (Just (a,b,c,d)) (w,x,y,z) eq with (a == w) proof aw
+  _ | False = absurd eq
+  _ | True with (b == x) proof bx
+    _ | False = absurd eq
+    _ | True with (c == y) proof cy
+      _ | False = absurd eq
+      _ | True = cong Just (cong2 MkPair (equalNatSound a w aw)
+           (cong2 MkPair (equalNatSound b x bx)
+           (cong2 MkPair (equalNatSound c y cy) (equalNatSound d z eq))))
+
+-- There is exactly one transition for each tracked slot in physical
+-- order. Neither a missing name nor an extra credit can finish the row.
+data Granted : Ledger -> UOpId -> Nat -> Nat -> List FieldSlot ->
+               List UOpId -> Balance -> Balance -> Type where
+  Settled : Granted l x s c [] [] b b
+  Named : {0 f : FieldSlot} ->
+          (0 key : slot l v = Just (x,s,c,f.logicalIdx)) ->
+          (0 rest : Granted l x s c fs vs (grant v b) outgoing) ->
+          Granted l x s c (f :: fs) (v :: vs) b outgoing
+
+handoff : (l : Ledger) -> UOpId -> (cell : UOpId) -> (sid, cid : Nat) ->
+          (planSlots : List FieldSlot) -> (witnessIds : List UOpId) -> (start : Balance) ->
+          Own (Subset Balance (Granted l cell sid cid planSlots witnessIds start))
+handoff l u cell sid cid planSlots witnessIds start = give planSlots witnessIds start id
   where
-    give : Balance -> SlotKey -> Balance
-    give s k = case l.grants.fieldAt n.nodeId k of
-      Just u => grant u s
-      _ => {slots $= insCredit k} s
+    give : (fs : List FieldSlot) -> (vs : List UOpId) -> (b : Balance) ->
+           (0 done : {0 z : Balance} -> Granted l cell sid cid fs vs b z ->
+                     Granted l cell sid cid planSlots witnessIds start z) ->
+           Own (Subset Balance (Granted l cell sid cid planSlots witnessIds start))
+    give [] [] b done = Right (Element b (done Settled))
+    give (f :: fs) (v :: vs) b done with (slot l v == Just (cell,sid,cid,f.logicalIdx)) proof eq
+      _ | True = give fs vs (grant v b) (\rest => done (Named (sameSlot _ _ eq) rest))
+      _ | False = Left (ErrUnverifiedCredit v "unpack projection does not match the cell slot")
+    give _ _ _ _ = Left (ErrUnverifiedCredit u "unpack must transfer every tracked field once")
+
+-- Each transferred field is an actual use before retirement. Charge
+-- the parent once, then credit exactly the ordered list of witnesses.
+reset : Ledger -> UOpId -> ResetMode -> Balance -> UOpId -> List UOpId -> Own Balance
+reset l u ReleaseFields b cell [] = grant u <$> debit l b cell
+reset l u ReleaseFields _ _ _ = Left (ErrUnverifiedCredit u "release carries fields")
+reset l u (TakeFields sid cid) b cell fields = do
+  True <- pure (b.fact == Unpack cell) | False => Left (ErrShallowResetNotUnique u cell)
+  Just kt <- pure (SM.lookup u l.known) | Nothing => Left (ErrShallowResetUnknownTag u cell)
+  True <- pure (sid == kt.sumId && cid == kt.ctorId) | False => Left (ErrShallowResetUnknownTag u cell)
+  spent <- debit l b cell
+  Element final _ <- handoff l u cell sid cid (transferSlots l.charges kt) fields
+                             (deposit (NonNullToken sid cid) u spent)
+  Right final
 
 -- A skipped write must name the very same field of the cell consumed
 -- by this reset. After a suspension both ends are compared in the
@@ -671,7 +709,7 @@ unchanged l token s c mask fields = case denseLookup token l.defs of
                    verify x atSlot (S i) (shiftR bits 1) us)
 
     fromReset : UOpNode -> (UOpId -> Maybe SlotKey) -> Bool
-    fromReset (MkUOpNode _ _ _ _ [x] InstReset) atSlot = verify x atSlot 0 mask fields
+    fromReset (MkUOpNode _ _ _ _ (x :: _) (InstReset _)) atSlot = verify x atSlot 0 mask fields
     fromReset _ _ = False
 
 -- A managed load lends only to its immediately following retain.
@@ -681,7 +719,7 @@ charge l before n = do
   let u = n.nodeId
       st = {freshLoad := Nothing} before
       read : UOpId -> Bool
-      read v = (n.op == OpDup && before.freshLoad == Just v) || borrowable l st v
+      read v = (n.op == OpDup && before.freshLoad == Just v) || borrowable st v
       stable = case (st.fact, n.instr) of
         (Unshare _, InstDup) => st
         (_, InstDup) => {fact := NoCellFact} st
@@ -706,7 +744,8 @@ charge l before n = do
           if st.fact == Unshare v then debit l stable v
           else Left (if st.fact == Unpack v then ErrUnshareOnKnownUnique u v else ErrUnshareNotShared u v)
         (InstDrop _, [v]) => debit l stable v
-        (InstReset, [v]) => reset l n st v
+        (InstReset mode, v :: fields) => reset l u mode st v fields
+        (InstReset _, []) => Left (ErrUnverifiedCredit u "reset without a cell")
         (InstReuse sid cid mask, t :: fs) => do
           _ <- when (hasFlag n.flags nfReuseKnownNonNull && not (nonNull t st))
                (Left (ErrReuseKnownNonNullBadTok u t))
@@ -727,7 +766,7 @@ charge l before n = do
           Just (loans, v) <- pure (exchangeTransfer n.src)
             | Nothing => Left (ErrUnverifiedCredit u "invalid exchange")
           after <- debit l stable v
-          _ <- l.reads (borrowable l after) loans
+          _ <- l.reads (borrowable after) loans
           Right (produce after)
         (InstHole HoleFill, _) => foldlM (debit l) stable n.src
         (InstHole _, _) => Right (produce stable)
@@ -748,10 +787,8 @@ Headers = List (RegionId, Balance)
 
 -- A call snapshot shares the persistent credit table. The callee result
 -- has its own continuation parameter and can never be a capture.
-record Residual where
-  constructor AfterCall
-  credits : SM.SortedMap UOpId Credit
-  logical : List SlotKey
+Residual : Type
+Residual = SM.SortedMap UOpId Credit
 
 Sites : Type
 Sites = SM.SortedMap UOpId (List Residual)
@@ -775,23 +812,11 @@ remainingAmount (Saved g sites) site u = do
   Just (b :: bs) <- pure (SM.lookup site sites)
     | _ => Left (ErrUnverifiedCredit site "missing suspension")
   False <- pure (site == u) | True => Left (ErrUnverifiedCredit u "call result is not a capture")
-  held <- balance b
-  foldlM agree held bs
+  foldlM agree (SM.lookup u b) bs
   where
-    balance : Residual -> Own (Maybe Credit)
-    balance b = do
-      -- Only a unique binding can receive a field as a named credit.
-      -- One logical slot cannot be split among aliased projections.
-      _ <- case b.logical of
-        [] => Right ()
-        _ => case lookupNode u g.nodes >>= projection . Result of
-          Just k => if elem k b.logical then Left (ErrUnverifiedCredit u "ambiguous unpacked field") else Right ()
-          Nothing => Right ()
-      Right (SM.lookup u b.credits)
-
     agree : Maybe Credit -> Residual -> Own (Maybe Credit)
     agree prior next = do
-      now <- balance next
+      let now = SM.lookup u next
       case (prior, now) of
         (Just (NonNullToken _ _), Just (Copies 0)) => Right now
         (Just (Copies 0), Just (NonNullToken _ _)) => Right prior
@@ -825,13 +850,10 @@ leaks : Balance -> List UOpId
 leaks b = concatMap (\(u,k) => replicate (positive k) u) (SM.toList b.owned)
 
 finish : RegionId -> Balance -> Own ()
-finish rid b = if not (null b.owned) then Left (ErrLeakAtTerminator (leaks b) rid)
-  else case b.slots of
-    [] => Right ()
-    ks => Left (ErrUnpackedSlotLeak ks rid)
+finish rid b = if null b.owned then Right () else Left (ErrLeakAtTerminator (leaks b) rid)
 
 capture : Balance -> Balance
-capture b = {pinned := map fst (SM.toList b.owned) ++ b.pinned, views := b.slots ++ b.views} emptyBalance
+capture b = {pinned := map fst (SM.toList b.owned) ++ b.pinned} emptyBalance
 
 walk : Ledger -> Nat -> Headers -> RegionId -> Balance -> Seen -> Own Seen
 walk l depth headers rid entry seen = do
@@ -901,8 +923,7 @@ walk l depth headers rid entry seen = do
         walk l less [] child initial acc) visited (childRegionsOfNode n)
       let recordCall : Sites -> Sites
           recordCall sites =
-            let b = AfterCall after.owned after.slots in
-            SM.insert u (b :: fromMaybe [] (SM.lookup u sites)) sites
+            SM.insert u (after.owned :: fromMaybe [] (SM.lookup u sites)) sites
       Right (after, if n.op == OpCall then {sites $= recordCall} next else next)
 
 export
@@ -912,9 +933,9 @@ indexDefinitions fg = denseFromKeyed defId (map Result fg.nodes ++ concatMap (\r
 checkBalance : FrameRights -> ReadCheck -> (Ty -> Bool) -> Maybe LayoutTable -> SM.SortedMap String FnSig ->
                (fg : FnGraph) -> Destinations fg -> Own (CallCredits fg)
 checkBalance rights reads managed layouts sigs fg ok = do
-  grants <- grantsFor rights.origins layouts fg
-  let ledger = Accounts (indexDefinitions fg) (denseFromKeyed (.rgnId) fg.regions) (requiresCredit managed)
-                        reads (anchored ok) grants sigs rights
+  let known = resetTags rights.origins layouts fg
+      ledger = Accounts (indexDefinitions fg) (denseFromKeyed (.rgnId) fg.regions) (requiresCredit managed)
+                        reads (anchored ok) known sigs rights
   seen <- walk ledger (length fg.regions) [] fg.root emptyBalance (Visited SM.empty SM.empty)
   Right (Saved fg seen.sites)
 

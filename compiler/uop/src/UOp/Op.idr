@@ -1564,7 +1564,7 @@ acOpName AcXor = "xor"
 public export
 data AllocKind
   = AllocHeapUncounted | AllocHeapObject | AllocBuffer
-  | AllocIORef | AllocIOArray | AllocArena | AllocLocal
+  | AllocIORef | AllocArena | AllocLocal
   | AllocShared | AllocPeer | AllocBuilder
 
 public export
@@ -1573,7 +1573,6 @@ allocKindCode AllocHeapUncounted = 0
 allocKindCode AllocHeapObject    = 1
 allocKindCode AllocBuffer        = 2
 allocKindCode AllocIORef         = 3
-allocKindCode AllocIOArray       = 4
 allocKindCode AllocArena         = 5
 allocKindCode AllocLocal         = 6
 allocKindCode AllocShared        = 7
@@ -1586,7 +1585,6 @@ allocKindFromCode 0 = Just AllocHeapUncounted
 allocKindFromCode 1 = Just AllocHeapObject
 allocKindFromCode 2 = Just AllocBuffer
 allocKindFromCode 3 = Just AllocIORef
-allocKindFromCode 4 = Just AllocIOArray
 allocKindFromCode 5 = Just AllocArena
 allocKindFromCode 6 = Just AllocLocal
 allocKindFromCode 7 = Just AllocShared
@@ -1604,7 +1602,6 @@ allocKindName AllocHeapUncounted = "heap_raw"
 allocKindName AllocHeapObject    = "heap_obj"
 allocKindName AllocBuffer        = "buffer"
 allocKindName AllocIORef         = "ioref"
-allocKindName AllocIOArray       = "ioarr"
 allocKindName AllocArena         = "arena"
 allocKindName AllocLocal         = "local"
 allocKindName AllocShared        = "shared"
@@ -1635,6 +1632,27 @@ slotElementOk mode (TProd ts) = fields ts
 slotElementOk MoveSlot _ = True
 slotElementOk RetainSlot t = not (isStrictlyLinearTy t)
 
+-- A count alone can create only zero-initialized plain data. Handles,
+-- managed owners and transient capabilities require a real producer.
+public export
+zeroSlotTy : Ty -> Bool
+zeroSlotTy TUnit = True
+zeroSlotTy TChar = True
+zeroSlotTy TF8E4M3 = True
+zeroSlotTy TF8E5M2 = True
+zeroSlotTy (TPacked4 _) = True
+zeroSlotTy t@(TVec _ _) = slotElementOk MoveSlot t
+zeroSlotTy t = isPrimScalarTy t
+
+-- All other arrays publish only after one value per coordinate has
+-- moved into place. Mutable indexing has a single signed coordinate.
+public export
+arrayBuildOutput : Ty -> Maybe (Nat, Ty)
+arrayBuildOutput (TArray rank t) = guard (slotElementOk MoveSlot t) $> (rank, t)
+arrayBuildOutput (TIOArray t) = guard (slotElementOk MoveSlot t) $> (1, t)
+arrayBuildOutput (TLArray 1 t) = guard (slotElementOk MoveSlot t) $> (1, t)
+arrayBuildOutput _ = Nothing
+
 -- Derive the exact telescope from the result. The typed constructor can
 -- use it directly, without reducing the runtime equality decision on Ty.
 public export
@@ -1642,12 +1660,10 @@ allocationInputs : AllocKind -> Ty -> Maybe (List Ty)
 allocationInputs AllocBuilder TBuilder = Just []
 allocationInputs AllocIORef (TIORef t) = guard (slotElementOk RetainSlot t) $> [t]
 allocationInputs AllocBuffer TBuffer = Just [TInt W64 Signed]
-allocationInputs AllocIOArray (TIOArray t) = guard (slotElementOk MoveSlot t) $> [TInt W64 Signed]
 allocationInputs AllocBuilder _ = Nothing
 allocationInputs AllocIORef _ = Nothing
 allocationInputs AllocBuffer _ = Nothing
-allocationInputs AllocIOArray _ = Nothing
-allocationInputs _ (TLArray _ t) = guard (slotElementOk MoveSlot t) $> [TInt W64 Signed]
+allocationInputs _ (TLArray _ t) = guard (zeroSlotTy t) $> [TInt W64 Signed]
 allocationInputs _ _ = Nothing
 
 public export

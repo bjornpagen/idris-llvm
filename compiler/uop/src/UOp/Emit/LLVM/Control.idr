@@ -252,7 +252,7 @@ scanFusedUnpackST nmap xId sumId ctorId (sid :: rest) preRev fdupsRev = do
   case mnd of
     Nothing => pure NoUnpack
     Just nd =>
-      let isEndReset = nd.op == OpReset && not (hasFlag nd.flags nfShallowReset) && nd.src == [xId]
+      let isEndReset = nd.instr == InstReset ReleaseFields && nd.src == [xId]
           isEndDrop  = nd.instr == InstDrop DropFull && nd.src == [xId]
       in if isEndReset || isEndDrop then
            if isNil fdupsRev then pure NoUnpack
@@ -368,32 +368,15 @@ resolveCallee mod nm = case smLookup nm mod.fnSigByName of
   Just sig => pure (Just sig)
   Nothing  => do recordError mod ("call unknown callee '" ++ nm ++ "'"); pure Nothing
 
--- The shallow reset must immediately follow a successful uniqueness check.
--- Only field projections can intervene without changing the reference count.
+-- The ownership verifier already established the probe and payload.
+-- A token carried through a frame may no longer name a local reset.
 knownTokenCell : FnCtx s -> UOpNode -> ST s (Maybe KnownTag)
 knownTokenCell fc nd = case (nd.instr, nd.src) of
   (InstDrop DropToken, [tok]) => do
-    Just (MkUOpNode _ flags TReuseTok home [cell] InstReset) <- lookupNatMap fc.nodeMap tok
-      | _ => pure Nothing
-    let True = hasFlag flags nfShallowReset | False => pure Nothing
-    Just arm <- lookupNatMap fc.rgnMap home | Nothing => pure Nothing
-    let Just parent = arm.parent | Nothing => pure Nothing
-    Just owner <- lookupNatMap fc.rgnMap parent | Nothing => pure Nothing
-    Just (MkUOpNode _ _ _ _ [sc] (InstSwitch arms defR)) <- lookupNatMap fc.nodeMap owner.term
-      | _ => pure Nothing
-    let lastId :: _ = reverse owner.stmts | [] => pure Nothing
-    let True = isUnpackArm arms defR home && lastId == sc | False => pure Nothing
-    Just (MkUOpNode _ _ TBool _ [x] InstIsUnique) <- lookupNatMap fc.nodeMap sc | _ => pure Nothing
-    let True = x == cell | False => pure Nothing
-    True <- fieldsBefore tok arm.stmts | False => pure Nothing
-    inferKnownTagST fc.emit.mod.layouts fc.nodeMap fc.argMap fc.rgnMap fc.rgnCap home cell
+    Just n <- lookupNatMap fc.nodeMap tok | Nothing => pure Nothing
+    let InstReset (TakeFields s c) = n.instr | _ => pure Nothing
+    pure (mkKnownTag fc.emit.mod.layouts s c)
   _ => pure Nothing
-  where
-    fieldsBefore : UOpId -> List UOpId -> ST s Bool
-    fieldsBefore _ [] = pure False
-    fieldsBefore tok (uid :: rest) = ifST (uid == tok) (pure True) $ do
-      Just nd <- lookupNatMap fc.nodeMap uid | Nothing => pure False
-      ifST (nd.op == OpField) (fieldsBefore tok rest) (pure False)
 
 firstSrcWithTy : FnCtx s -> UOpNode -> List LlvmVal -> ST s (Maybe (LlvmVal, Ty))
 firstSrcWithTy fc nd srcs =
@@ -490,9 +473,11 @@ mutual
       InstIsUnique => do
         Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
         emitIsUnique ctx v ty >>= bindVal fc uid
-      InstReset => do
+      InstReset mode => do
         Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
-        ifST (hasFlag nd.flags nfShallowReset) (pure v) (emitReset ctx v ty) >>= bindVal fc uid
+        case mode of
+          TakeFields _ _ => bindVal fc uid v
+          ReleaseFields => emitReset ctx v ty >>= bindVal fc uid
       InstReuse _ _ _ => emitReuse ctx nd srcs >>= bindVal fc uid
       InstHole _ => emitHole fc nd srcs >>= bindVal fc uid
       InstFrameOp _ _ => emitFrameOp ctx nd srcs >>= bindVal fc uid

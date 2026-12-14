@@ -35,6 +35,11 @@ public export
 RegionId : Type
 RegionId = Nat
 
+-- A reset either releases the old payload or transfers ownership of
+-- its tracked fields to the projections named after the cell operand.
+public export
+data ResetMode = ReleaseFields | TakeFields Nat Nat
+
 ||| Each instruction determines both its opcode and its operands on the wire.
 public export
 data Instruction : Type where
@@ -66,7 +71,7 @@ data Instruction : Type where
   InstDup : Instruction
   InstDrop : DropKind -> Instruction
   InstIsUnique : Instruction
-  InstReset : Instruction
+  InstReset : ResetMode -> Instruction
   InstReuse : Nat -> Nat -> (unchangedMask : Bits64) -> Instruction
   InstHole : HoleKind -> Instruction
   InstFrameOp : FrameKind -> Nat -> Instruction
@@ -107,7 +112,7 @@ instructionOp (InstShuffle _) = OpShuffle
 instructionOp InstDup = OpDup
 instructionOp (InstDrop _) = OpDrop
 instructionOp InstIsUnique = OpIsUnique
-instructionOp InstReset = OpReset
+instructionOp (InstReset _) = OpReset
 instructionOp (InstReuse _ _ _) = OpReuse
 instructionOp (InstHole _) = OpHole
 instructionOp (InstFrameOp _ _) = OpFrameOp
@@ -126,7 +131,8 @@ Eq Instruction where
   InstArrayIndex == InstArrayIndex = True
   InstDup == InstDup = True
   InstIsUnique == InstIsUnique = True
-  InstReset == InstReset = True
+  InstReset ReleaseFields == InstReset ReleaseFields = True
+  InstReset (TakeFields s c) == InstReset (TakeFields t d) = s == t && c == d
   InstReturn == InstReturn = True
   InstConst a == InstConst b = a == b
   InstAlu a == InstAlu b = a == b
@@ -342,9 +348,6 @@ nfStaticCell = 1
 public export nfMustTail : Bits16
 nfMustTail = 2
 
-public export nfShallowReset : Bits16
-nfShallowReset = 512
-
 public export nfReuseKnownNonNull : Bits16
 nfReuseKnownNonNull = 1024
 
@@ -354,13 +357,10 @@ nfReuseSameCtor = 2048
 public export isStaticCellFlag : Bits16 -> Bool
 isStaticCellFlag fl = hasFlag fl nfStaticCell
 
--- The same bit position may have a different meaning for a reduction
--- and a reset. No other instruction may inherit it during a rewrite.
 validFlags : Instruction -> Bits16 -> Bool
 validFlags _ 0 = True
 validFlags (InstCon _ _ 0) fl = fl == nfStaticCell
 validFlags (InstTailCall _ _) fl = fl == nfMustTail
-validFlags InstReset fl = fl == nfShallowReset
 validFlags (InstReuse _ _ _) fl =
   fl == nfReuseKnownNonNull || fl == (nfReuseKnownNonNull .|. nfReuseSameCtor)
 validFlags (InstReduce _ _) fl = encodeFpContract (parseFpContract fl) == fl
@@ -998,7 +998,7 @@ mutual
         (u, st1) = allocNode 0 a r [ut] (InstMemoForce (MkLoc "" 0 0)) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SArrayBuild rank elemTy exts body k) st =
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SArrayBuild {rank} result exts body k) st =
     let ue = lookupVectVars vEnv exts
         bR = st.nextRgn
         st0 = enterRegionState st
@@ -1006,7 +1006,7 @@ mutual
         (bStmts, bTerm, st2) = lowerRegionBody bR ENil ENil (appendEnv pEnv vEnv) [] body st1
         rNode = regionFromSpine bR (Just r) RgnArrayBody pIds bStmts bTerm
         st3 = finishRegionRestoreScopes st.scopes rNode st2
-        (u, st4) = allocNode 0 (TArray rank elemTy) r ue (InstArrayBuild rank bR) st3
+        (u, st4) = allocNode 0 result r ue (InstArrayBuild rank bR) st3
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st4
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SRange axis ext body k) st =
@@ -1087,7 +1087,7 @@ mutual
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SReset cell k) st =
     let uc = lookupVar vEnv cell
-        (u, st1) = allocNode 0 TReuseTok r [uc] InstReset st
+        (u, st1) = allocNode 0 TReuseTok r [uc] (InstReset ReleaseFields) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SReuse tok sid cid mask _ fields k) st =
@@ -1376,8 +1376,8 @@ valueBody seen nd = case nd.instr of
     _ => Left (ErrTypeMismatch nd.nodeId "memo needs a delayed result")
   InstReduce step body => bindBody nd.nodeId body (IndexBody 1 step.stateTy nd.nodeId) seen
   InstRange _ body => bindBody nd.nodeId body (IndexBody 1 TUnit nd.nodeId) seen
-  InstArrayBuild _ body => case nd.ty of
-    TArray _ t => bindBody nd.nodeId body (IndexBody (length nd.src) t nd.nodeId) seen
+  InstArrayBuild _ body => case arrayBuildOutput nd.ty of
+    Just (rank, t) => bindBody nd.nodeId body (IndexBody rank t nd.nodeId) seen
     _ => Left (ErrTypeMismatch nd.nodeId "array build needs an array result")
   InstArrayUpdate body => case nd.src of
     [buf, _] => bindBody nd.nodeId body (UpdateBody buf) seen
@@ -1686,19 +1686,6 @@ indexSchedule fg = do
   slots <- positions fg.regions
   scopes <- checkAllReachesRoot rgnMap rgnCount fg.root fg.retTy nodeMap yields slots fg.regions
   Right (Scheduled nodeMap rgnMap slots scopes yields)
-
--- Both endpoints must be bindings in the current graph. Sharing a home
--- alone does not imply availability, even for projections of one field.
-export
-establishedBefore : Schedule g -> UOpId -> UOpId -> Bool
-establishedBefore (Scheduled nodes _ slots scopes _) binding use = isJust $ do
-  src <- nodeAt binding nodes
-  dst <- nodeAt use nodes
-  pos <- SM.lookup binding slots
-  site <- SM.lookup use slots
-  scope <- SM.lookup dst.home scopes
-  cut <- visibleAt scope (AtBinding site) src.home
-  guard (before pos cut)
 
 -- Shared single- and cross-function closure-family consistency checker
 
@@ -2151,11 +2138,10 @@ checkInstruction ph env returns nd tys = do
         _ => Left (ErrTypeMismatch nd.nodeId "memo_force expects memo")
     InstArrayBuild rk bR => do
       checkChild env nd.home RgnArrayBody bR
-      case nd.ty of
-        TArray rk' elemT =>
-          if rk == rk' && length tys == rk && all (== TInt W64 Signed) tys && slotElementOk MoveSlot elemT then Right ()
-          else Left (ErrTypeMismatch nd.nodeId "array_build rank/extents or element mismatch")
-        _ => Left (ErrTypeMismatch nd.nodeId "array_build must return TArray")
+      Just (rank, _) <- pure (arrayBuildOutput nd.ty)
+        | Nothing => Left (ErrTypeMismatch nd.nodeId "invalid array_build result")
+      unless (rk == rank && length tys == rk && all (== TInt W64 Signed) tys)
+        (Left (ErrTypeMismatch nd.nodeId "array_build rank/extents mismatch"))
     InstArrayIndex =>
       case tys of
         (TArray rk elemT :: idxs) =>
@@ -2211,11 +2197,13 @@ checkInstruction ph env returns nd tys = do
     InstIsUnique =>
       if length tys == 1 && nd.ty == TBool then Right ()
       else Left (ErrTypeMismatch nd.nodeId "is_unique expects 1 arg -> bool")
-    InstReset =>
-      case tys of
-        [TSum _] => if nd.ty == TReuseTok then Right ()
-                    else Left (ErrTypeMismatch nd.nodeId "reset must return reuse_tok")
-        _ => Left (ErrTypeMismatch nd.nodeId "reset expects sum cell")
+    InstReset mode =>
+      case (mode, tys, nd.ty) of
+        (ReleaseFields, [TSum _], TReuseTok) => Right ()
+        (TakeFields sid cid, TSum s :: _, TReuseTok) =>
+          if sid == s && isJust (env.fieldsFor sid cid) then Right ()
+          else Left (ErrTypeMismatch nd.nodeId "unpack constructor does not belong to cell")
+        _ => Left (ErrTypeMismatch nd.nodeId "invalid reset operands or result")
     InstReuse sid cid _ =>
       case (tys, env.fieldsFor sid cid) of
         (TReuseTok :: fTys, Just expF) =>
@@ -2431,7 +2419,7 @@ data OwnershipError
   | ErrDoubleHoleFillStatic UOpId
   | ErrShallowResetNotUnique UOpId UOpId | ErrShallowResetUnknownTag UOpId UOpId
   | ErrDropTokenNotNonNull UOpId UOpId | ErrUnshareOnKnownUnique UOpId UOpId | ErrUnshareNotShared UOpId UOpId
-  | ErrReuseKnownNonNullBadTok UOpId UOpId | ErrUnpackedSlotLeak (List (UOpId, Nat, Nat, Nat)) RegionId
+  | ErrReuseKnownNonNullBadTok UOpId UOpId
   | ErrUnverifiedCredit UOpId String
 
 public export
@@ -2454,7 +2442,6 @@ Eq OwnershipError where
   ErrUnshareOnKnownUnique x y == ErrUnshareOnKnownUnique a b = x == a && y == b
   ErrUnshareNotShared x y == ErrUnshareNotShared a b = x == a && y == b
   ErrReuseKnownNonNullBadTok x y == ErrReuseKnownNonNullBadTok a b = x == a && y == b
-  ErrUnpackedSlotLeak x y == ErrUnpackedSlotLeak a b = x == a && y == b
   ErrUnverifiedCredit x y == ErrUnverifiedCredit a b = x == a && y == b
   _ == _ = False
 
@@ -2475,5 +2462,4 @@ Show OwnershipError where
   show (ErrUnshareOnKnownUnique u c) = "drop.unshare v" ++ show u ++ " on unique v" ++ show c
   show (ErrUnshareNotShared u c) = "drop.unshare v" ++ show u ++ " lacks sharing evidence for v" ++ show c
   show (ErrReuseKnownNonNullBadTok u t) = "reuse[nonnull] v" ++ show u ++ " non-proven v" ++ show t
-  show (ErrUnpackedSlotLeak sls r) = "leaked unpacked slots " ++ show sls ++ " at r" ++ show r
   show (ErrUnverifiedCredit u why) = "unverified credit at v" ++ show u ++ " " ++ why

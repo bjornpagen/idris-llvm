@@ -1089,7 +1089,7 @@ callsST g slots tailCC sameResult i f = do
               -- An unpack can release fields inline instead of going
               -- through the parent's stepped release.
               connect g u route.children RetainFrame
-              unlessST (op == InstReset) (connect g u route.full RetainFrame)
+              unlessST (op == InstReset ReleaseFields) (connect g u route.full RetainFrame)
             (_, ty) => dropValue g u ty
     case nd.instr of
       InstCall _ name => call name False
@@ -1105,7 +1105,7 @@ callsST g slots tailCC sameResult i f = do
         connect g u cb.evaluate RetainFrame
       InstDrop DropFull => forEachST nd.src release
       InstDrop DropUniqueDeep => forEachST nd.src release
-      InstReset => forEachST nd.src release
+      InstReset ReleaseFields => whenJustST (head' nd.src) release
       InstStore => whenJustST (head' (reverse nd.src)) release
       _ => pure ())
 

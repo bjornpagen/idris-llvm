@@ -45,11 +45,18 @@ mkKnownTag layouts sid cid = do
       _ | True  = Nothing
       _ | False = Just (MkKnownTag sid cid si cl (rewrite eq in Refl))
 
-||| Absorbed `OpDup [OpField x]` entries grouped by logical field index.
+-- Each logical field owns one credit. Only one retain can be
+-- replaced by that transfer. Other retains keep their original order.
 public export
-record FieldDupGroup where
-  constructor MkFieldDupGroup
-  fieldIdx : Nat; fieldTy : Ty; entries : List (UOpId, UOpId)
+record FieldTransfer where
+  constructor Transfer
+  fieldIdx : Nat
+  projectionId : UOpId
+  dupId : UOpId
+
+export
+transferSlots : (Ty -> Bool) -> KnownTag -> List FieldSlot
+transferSlots tracked kt = filter (tracked . (.ty)) (ctorFields kt.ctor)
 
 public export
 record DropSpecStats where
@@ -317,38 +324,34 @@ fieldIdxOfCellST st xId kt uid = map (\mnd => mnd >>= (\nd => case (nd.instr, nd
   (InstField sid cid fi, [c]) => if c == xId && sid == kt.sumId && cid == kt.ctorId then Just (fi, nd.ty) else Nothing
   _ => Nothing)) (nodeAtST st uid)
 
-||| Walk `preStmts` backwards from `DropFull`/`Reset` of `xId`, absorbing every
-||| `OpDup [OpField xId]` with zero intervening cell or logical-slot barriers.
+-- Visit consumers backwards so an intervening use blocks absorption.
 public export
 collectAbsorbedDupsST : LayoutTable -> EditST s -> UOpId -> KnownTag ->
-                        List UOpId -> ST s (List FieldDupGroup, List UOpId)
+                        List UOpId -> ST s (List FieldTransfer)
 collectAbsorbedDupsST layouts st xId kt preStmts = do
-  let fCap = S (foldl (\m, sl => max m sl.logicalIdx) 0 (ctorFields kt.ctor))
-  blocked <- newSTBitSet fCap; stopped <- newSTRef False
-  accRef <- newSTRef (the (List FieldDupGroup) []); idsRef <- newSTRef (the (List UOpId) [])
-  forEachST (reverse preStmts) (\sid => do
-    stp <- readSTRef stopped
-    unlessST stp (do
-      mnd <- nodeAtST st sid
-      whenJustST mnd (\nd =>
-        ifST (isCellBarrier xId nd) (writeSTRef stopped True) (case (nd.op, nd.src) of
-          (OpDup, [fId]) => do
-            mf <- fieldIdxOfCellST st xId kt fId
-            whenJustST mf (\(fi, fty) => do
-              blk <- testBitST blocked fi
-              whenST (not blk && isTrackedLayoutTy fty layouts) (do modifySTRef accRef (addEntry fi fty fId sid); modifySTRef idsRef (sid ::)))
-          _ => whenST (isFieldConsumeOp nd) (forEachST nd.src (\u => do
-            mf <- fieldIdxOfCellST st xId kt u; whenJustST mf (\(fi, _) => setBitST blocked fi)))))))
-  acc <- readSTRef accRef; ids <- readSTRef idsRef; pure (acc, ids)
+  blocked <- newSTBitSet (length (ctorFields kt.ctor))
+  walk blocked (reverse preStmts) []
   where
-    addEntry : Nat -> Ty -> UOpId -> UOpId -> List FieldDupGroup -> List FieldDupGroup
-    addEntry fi ft fid did [] = [MkFieldDupGroup fi ft [(fid, did)]]
-    addEntry fi ft fid did (g :: gs) =
-      if g.fieldIdx == fi then ({ entries := (fid, did) :: g.entries } g) :: gs else g :: addEntry fi ft fid did gs
+    walk : STBitSet s -> List UOpId -> List FieldTransfer -> ST s (List FieldTransfer)
+    walk _ [] acc = pure acc
+    walk blocked (uid :: rest) acc = do
+      Just nd <- nodeAtST st uid | Nothing => pure acc
+      False <- pure (isCellBarrier xId nd) | True => pure acc
+      case (nd.instr, nd.src) of
+        (InstDup, [v]) => do
+          Just (i, ty) <- fieldIdxOfCellST st xId kt v | Nothing => walk blocked rest acc
+          used <- testBitST blocked i
+          setBitST blocked i
+          walk blocked rest (if used || not (isTrackedLayoutTy ty layouts) then acc else Transfer i v uid :: acc)
+        _ => do
+          whenST (isFieldConsumeOp nd) $ forEachST nd.src $ \v => do
+            mf <- fieldIdxOfCellST st xId kt v
+            whenJustST mf (\p => setBitST blocked (fst p))
+          walk blocked rest acc
 
-public export lookupDupGroup : Nat -> List FieldDupGroup -> Maybe FieldDupGroup
-lookupDupGroup _ [] = Nothing
-lookupDupGroup fi (g :: gs) = if g.fieldIdx == fi then Just g else lookupDupGroup fi gs
+public export
+transferred : Nat -> List FieldTransfer -> Maybe UOpId
+transferred i xs = map projectionId (find (\x => x.fieldIdx == i) xs)
 
 public export anchoredFieldsOfCellST : EditST s -> UOpId -> KnownTag -> List UOpId -> ST s (STNatMap s UOpId)
 anchoredFieldsOfCellST st xId kt preKeep = do
@@ -356,34 +359,38 @@ anchoredFieldsOfCellST st xId kt preKeep = do
   forEachST preKeep (\s => do mf <- fieldIdxOfCellST st xId kt s; whenJustST mf (\(fi, _) => insertNatMap ex fi s))
   pure ex
 
-||| Unique fast-path unpack prefix in `hotR`: anchor unprojected dead managed
-||| `OpField` reads before `OpReset`, emit `nfShallowReset`, then drop dead / emit extra dups.
-public export emitHotUnpackPrefixST : LayoutTable -> UOpId -> KnownTag -> List FieldDupGroup ->
+-- A successful probe transfers one credit per tracked field to the
+-- named projection. The reset carries these in physical layout order.
+public export
+emitHotUnpackPrefixST : LayoutTable -> UOpId -> KnownTag -> List FieldTransfer ->
                         STNatMap s UOpId -> RegionId -> EditST s -> ST s (UOpId, List UOpId, Nat, Nat)
 emitHotUnpackPrefixST layouts xId kt absorbed existing hotR st = do
-  loads <- newSTVec 8; post <- newSTVec 8; deadC <- newSTRef (the Nat 0); savedC <- newSTRef (the Nat 0)
-  forEachST (ctorFields kt.ctor) (\sl => whenST (isTrackedLayoutTy sl.ty layouts) (case lookupDupGroup sl.logicalIdx absorbed of
-    Nothing => do
-      mex <- lookupNatMap existing sl.logicalIdx
-      fId <- maybe (do nf <- freshStmtNodeST st 0 sl.ty hotR [xId] (InstField kt.sumId kt.ctorId sl.logicalIdx); _ <- pushSTVec loads nf; pure nf) pure mex
-      drId <- freshStmtNodeST st 0 TUnit hotR [fId] (InstDrop DropFull)
-      _ <- pushSTVec post drId; modifySTRef deadC S
-    Just grp => case grp.entries of
-      [] => pure ()
-      (_ :: extra) => do
-        forEachST extra (\(fid, _) => do dId <- freshStmtNodeST st 0 TUnit hotR [fid] InstDup; _ <- pushSTVec post dId; pure ())
-        modifySTRef savedC S))
-  tokId <- freshStmtNodeST st nfShallowReset TReuseTok hotR [xId] InstReset
-  ls <- toListSTVec loads; ps <- toListSTVec post; dc <- readSTRef deadC; sc <- readSTRef savedC
-  pure (tokId, ls ++ (tokId :: ps), dc, sc)
+  loads <- newSTVec 8
+  drops <- newSTVec 8
+  let slots = transferSlots (requiresCredit (\t => isTrackedLayoutTy t layouts)) kt
+  grants <- mapListST (\sl => do
+    Nothing <- pure (transferred sl.logicalIdx absorbed) | Just u => pure u
+    found <- lookupNatMap existing sl.logicalIdx
+    v <- case found of
+      Just u => pure u
+      Nothing => do
+        u <- freshStmtNodeST st 0 sl.ty hotR [xId] (InstField kt.sumId kt.ctorId sl.logicalIdx)
+        _ <- pushSTVec loads u
+        pure u
+    drop <- freshStmtNodeST st 0 TUnit hotR [v] (InstDrop DropFull)
+    _ <- pushSTVec drops drop
+    pure v) slots
+  tok <- freshStmtNodeST st 0 TReuseTok hotR (xId :: grants) (InstReset (TakeFields kt.sumId kt.ctorId))
+  ls <- toListSTVec loads
+  ds <- toListSTVec drops
+  pure (tok, ls ++ (tok :: ds), length ds, length absorbed)
 
-||| Shared slow-path prefix in `coldR`: re-emit absorbed `OpDup`s + `OpDrop DropUnshare [xId]`.
-public export emitColdUnsharePrefixST : UOpId -> List FieldDupGroup -> RegionId -> EditST s -> ST s (List UOpId)
+public export
+emitColdUnsharePrefixST : UOpId -> List FieldTransfer -> RegionId -> EditST s -> ST s (List UOpId)
 emitColdUnsharePrefixST xId absorbed coldR st = do
-  out <- newSTVec 8
-  forEachST absorbed (\g => forEachST g.entries (\(fid, _) => do d <- freshStmtNodeST st 0 TUnit coldR [fid] InstDup; _ <- pushSTVec out d; pure ()))
-  unshId <- freshStmtNodeST st 0 TUnit coldR [xId] (InstDrop DropUnshare)
-  _ <- pushSTVec out unshId; toListSTVec out
+  copies <- mapListST (\x => freshStmtNodeST st 0 TUnit coldR [x.projectionId] InstDup) absorbed
+  unshare <- freshStmtNodeST st 0 TUnit coldR [xId] (InstDrop DropUnshare)
+  pure (copies ++ [unshare])
 
 -- Traverse exactly the forward slice of floating users owned here.
 -- Every ID enters the worklist once, even across a diamond of uses.
@@ -499,7 +506,7 @@ branchAt rn plan kept joinR probe sw =
 record DropSpecPlan where
   constructor MkDropSpecPlan
   dropNodeId, cellId : UOpId; knownTag : KnownTag; preStmts : List UOpId; tail : TailPlan
-  absorbed : List FieldDupGroup; absorbedIds : List UOpId
+  absorbed : List FieldTransfer
 
 findDropSpecInRegionST : LayoutTable -> EditST s -> Nat -> RegionNode -> ST s (Maybe DropSpecPlan)
 findDropSpecInRegionST layouts st rCap rn = go [] rn.stmts
@@ -513,19 +520,19 @@ findDropSpecInRegionST layouts st rCap rn = go [] rn.stmts
           mkt <- editKnownTagST layouts st rCap rn.rgnId xId
           maybe (go (sid :: preRev) rest) (\kt => do
             let pre = reverse preRev
-            (absGrps, absIds) <- collectAbsorbedDupsST layouts st xId kt pre
+            absGrps <- collectAbsorbedDupsST layouts st xId kt pre
             let hasManaged = any (\sl => isTrackedLayoutTy sl.ty layouts) (ctorFields kt.ctor)
                 hasSelf = any (\sl => sl.ty == TSum kt.sumId) (ctorFields kt.ctor)
             ifST (hasManaged && (not (isNil absGrps) || (not hasSelf && sumKind kt.sumInfo /= Single)))
               (do
                 Just tail <- planTailST st rn pre rest Nothing | Nothing => go (sid :: preRev) rest
-                pure (Just (MkDropSpecPlan sid xId kt pre tail absGrps absIds))) (go (sid :: preRev) rest)) mkt
+                pure (Just (MkDropSpecPlan sid xId kt pre tail absGrps))) (go (sid :: preRev) rest)) mkt
         _ => go (sid :: preRev) rest) mnd
 
 applyDropSpecPlanST : LayoutTable -> RegionNode -> DropSpecPlan -> EditST s -> ST s DropSpecStats
 applyDropSpecPlanST layouts rn plan st = do
   let curR = rn.rgnId
-  nCap <- readSTRef st.nextNode; absBits <- newSTBitSet nCap; forEachST plan.absorbedIds (setBitST absBits)
+  nCap <- readSTRef st.nextNode; absBits <- newSTBitSet nCap; forEachST (map dupId plan.absorbed) (setBitST absBits)
   preKeep <- filterNotBitST absBits plan.preStmts
   existingF <- anchoredFieldsOfCellST st plan.cellId plan.knownTag preKeep
   joinR <- freshRgnIdST st; uniqR <- freshRgnIdST st; sharedR <- freshRgnIdST st
@@ -540,7 +547,7 @@ applyDropSpecPlanST layouts rn plan st = do
   swId <- freshTermNodeST st 0 TUnit curR [uniqNd] (InstSwitch [(1, uniqR)] sharedR)
   moveTailToJoinST plan.tail joinR Nothing st
   putRgnST st (branchAt rn plan.tail preKeep joinR uniqNd swId)
-  delNodesST st (plan.dropNodeId :: plan.absorbedIds)
+  delNodesST st (plan.dropNodeId :: (map dupId plan.absorbed))
   pure (MkDropSpecStats 1 savedCnt deadCnt 1 1)
 
 -- Natural counts make the result independent of the source file format
@@ -552,8 +559,7 @@ public export
 census : Nat -> Nat -> List UOpNode -> Census
 census a b [] = Counts a b
 census a b (n :: ns) = case n.instr of
-  InstReset => if hasFlag n.flags nfShallowReset
-                 then census a b ns else census (S a) b ns
+  InstReset ReleaseFields => census (S a) b ns
   InstDrop DropFull => census a (S b) ns
   _ => census a b ns
 

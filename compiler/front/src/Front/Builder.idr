@@ -214,13 +214,13 @@ record OpenRegion where
   bindings  : IntMap LocalDef
   scopes    : ScopedTable
 
-data Body = Arm | LambdaBody ClosHandle (List UOpId) | MemoBody Ty (List UOpId) | FillBody UOpId
+data Body = Arm | LambdaBody ClosHandle (List UOpId) | MemoBody Ty (List UOpId) | ArrayBody UOpId
 
 bodyKind : Body -> RegionKind
 bodyKind Arm = RgnSwitchArm
 bodyKind (LambdaBody _ _) = RgnLambda
 bodyKind (MemoBody _ _) = RgnMemo
-bodyKind (FillBody _) = RgnRangeBody
+bodyKind (ArrayBody _) = RgnArrayBody
 
 data Parents = AtRoot | InSub Body OpenRegion Parents
 
@@ -334,14 +334,6 @@ export
 enterMemo : Loc -> Ty -> List (UOpId, Ty) -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
 enterMemo loc ty = enterCaptured loc (MemoBody ty) ty []
 
-export
-enterFill : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-enterFill loc extent b = atSite loc $ do
-  [TInt W64 Signed] <- operandTypes b [extent] | ts => Left (ErrSignature "range" [TInt W64 Signed] ts)
-  let ([idx], b') = enter (FillBody extent) TUnit [(TInt W64 Signed, Borrow)] b
-    | _ => Left (ErrBinding "missing range index")
-  pure (idx, b')
-
 -- A tail call carries the reserved signature until the actual result
 -- destination and all its arguments can be checked together.
 public export
@@ -438,7 +430,18 @@ finishBody loc end = do
     Arm => Left (badOperand loc "expected a binding body")
     LambdaBody h caps => Right (emitStmt (InstLambda h.closId rid) (TClosure h.closId) caps b)
     MemoBody ty caps => Right (emitStmt (InstMemoDelay (null caps) rid) (TMemo ty) caps b)
-    FillBody extent => Right (emitStmt (InstRange AxisLoop rid) TUnit [extent] b)
+    ArrayBody extent => Right (emitStmt (InstArrayBuild 1 rid) (TIOArray (snd end).current.result) [extent] b)
+
+-- The initializer is evaluated once outside the array body. Repeating a
+-- value requires a retainable element even if this extent happens to be one.
+export
+emitArrayRepeat : Loc -> Ty -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitArrayRepeat loc el extent value b = do
+  [TInt W64 Signed] <- atSite loc (operandTypes b [extent])
+    | ts => atSite loc (Left (ErrSignature "array size" [ti64] ts))
+  unless (slotElementOk RetainSlot el) $ Left (badOperand loc ("cannot repeat array element " ++ show el))
+  let (_, body) = enter (ArrayBody extent) el [(ti64, Borrow)] b
+  finishBody loc (YieldValue value, body)
 
 export
 emitConst : ConstVal -> FnBuilder -> (UOpId, FnBuilder)
@@ -613,7 +616,6 @@ emitAllocStmt loc input ty b = do
   kind <- case ty of
     TBuffer => Right AllocBuffer
     TIORef _ => Right AllocIORef
-    TIOArray _ => Right AllocIOArray
     _ => Left (badOperand loc ("unsupported allocation of " ++ show ty))
   ts <- atSite loc (operandTypes b [input])
   unless (allocTypesOk kind ts ty) $
@@ -652,11 +654,6 @@ export
 emitStoreBytes : Loc -> UOpId -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitStoreBytes loc buf off val = access loc InstStore TUnit [buf, off, val]
 
-||| Initialization loops use the same extent for allocation and iteration.
-export
-emitArrayFill : Loc -> UOpId -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitArrayFill loc arr idx val = access loc InstStore TUnit [arr, idx, val]
-
 ||| A checked operation cannot carry its guarded offset into another region
 ||| or supply a different backing array for a subsequent store.
 public export
@@ -669,43 +666,19 @@ emitArrayAccess loc arr i op b = do
   (len, b1) <- emitExtent loc arr b
   let check = \idx => emitGuardVal GuardInBounds CrashIndexOutOfBounds loc idx [len]
       load = \idx => access loc InstLoad ty [arr, idx]
+      store = \idx, val => access loc InstStore TUnit [arr, idx, val]
   (x, b2) <- check i b1
   case op of
     ReadSlot => load x b2
-    WriteSlot val => emitArrayFill loc arr x val b2
+    WriteSlot val => store x val b2
     ExchangeSlot val => access loc (InstExchange ScopeDevice CacheDefault) ty [arr, x, val] b2
     SwapSlots j => do
       (y, b3) <- check j b2
       (a, b4) <- load x b3
       (v, b5) <- load y b4
-      (_, b6) <- emitArrayFill loc arr x v b5
-      (_, b7) <- emitArrayFill loc arr y a b6
+      (_, b6) <- store x v b5
+      (_, b7) <- store y a b6
       Right (arr, b7)
-
-export
-data CallbackArg = ExistingClosure UOpId | FreshClosure UOpId
-
-||| Capture the argument and its calling convention together. For an
-||| immediate call, the newest lambda allocated while lowering this
-||| argument has no previous use and cannot be named by the outer scope.
-||| Only its reference transfers. The captured values can still be shared.
-export
-callbackArg : FnBuilder -> UOpId -> FnBuilder -> CallbackArg
-callbackArg before u after = case after.nodesRev of
-  MkUOpNode v 0 _ home _ (InstLambda _ _) :: _ =>
-    if v == u && u >= before.nextNode && home == after.current.rgnId
-       then FreshClosure u else ExistingClosure u
-  _ => ExistingClosure u
-
-export
-callbackId : CallbackArg -> UOpId
-callbackId (ExistingClosure u) = u
-callbackId (FreshClosure u)    = u
-
-export
-callbackMode : CallbackArg -> OwnershipMode
-callbackMode (ExistingClosure _) = Borrow
-callbackMode (FreshClosure _)    = Owned
 
 export
 emitApplyHandle : ClosHandle -> UOpId -> List UOpId -> FnBuilder -> Either RegionError (UOpId, FnBuilder)

@@ -446,7 +446,7 @@ rewriteFnWithPermissions hw tenv permit fg =
           -- A reset observes constructor identity. Rust slices observe the
           -- checked binder of their extent, not just its integer value.
           case (nd.instr, nd.src) of
-            (InstReset, x :: _) => setBitST keep x
+            (InstReset _, x :: _) => setBitST keep x
             (InstExtCall sid _, us) => whenST (sid == rustImportId) (forEachST us (setBitST keep))
             _ => pure ())
         forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)

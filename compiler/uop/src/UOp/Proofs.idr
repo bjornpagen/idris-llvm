@@ -1626,7 +1626,6 @@ wireAllocRoundtrip AllocHeapUncounted = Refl
 wireAllocRoundtrip AllocHeapObject    = Refl
 wireAllocRoundtrip AllocBuffer        = Refl
 wireAllocRoundtrip AllocIORef         = Refl
-wireAllocRoundtrip AllocIOArray       = Refl
 wireAllocRoundtrip AllocArena         = Refl
 wireAllocRoundtrip AllocLocal         = Refl
 wireAllocRoundtrip AllocShared        = Refl

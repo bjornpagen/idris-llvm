@@ -395,11 +395,11 @@ data Region : (0 tenv : TypeEnv) ->
                Region tenv sigs cenv ph joins loops ctx gctx retT
 
   -- Pull-arrays & Rangeify kernels
-  SArrayBuild : (rank : Nat) -> (elemTy : Ty) ->
-                {auto 0 slot : slotElementOk MoveSlot elemTy = True} ->
+  SArrayBuild : {rank : Nat} -> {0 elemTy : Ty} -> (result : Ty) ->
+                {auto 0 slot : arrayBuildOutput result = Just (rank, elemTy)} ->
                 Vect rank (Var ctx (TInt W64 Signed)) ->
                 Region tenv sigs cenv ph [] [] (repeatTy rank (TInt W64 Signed) ++ ctx) (shiftGuardsBy rank gctx) elemTy ->
-                Region tenv sigs cenv ph joins loops (TArray rank elemTy :: ctx) (shiftGuards gctx) retT ->
+                Region tenv sigs cenv ph joins loops (result :: ctx) (shiftGuards gctx) retT ->
                 Region tenv sigs cenv ph joins loops ctx gctx retT
 
   SRange : AxisKind -> Var ctx (TInt W64 Signed) ->

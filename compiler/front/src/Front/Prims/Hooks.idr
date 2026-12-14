@@ -66,7 +66,7 @@ data KnownControl
 
 ||| Fast-path overrides (`DecEq` on Nat/Fin and 1D `Array.Core` ops) with fallback to regular lowering.
 public export
-data DecEqKind = DecEqCore | DecEqStd | DecEqFin | FastArrTab1D | FastArrIdx1D
+data DecEqKind = DecEqCore | DecEqStd | DecEqFin | FastArrIdx1D
 
 ||| Recognized runtime external primitives vs trust-gated and refused names.
 public export
@@ -202,7 +202,7 @@ classifyExact [b, a] leaf = case a.text of
     _ => Nothing
   "Array" => if b.text == "Core" then case leaf.text of
                "exchangeRaw" => hk HookArrayExchange; "swapSlots" => hk HookArraySwap
-               "tabulate" => Just (FnDecEq FastArrTab1D); "!!" => Just (FnDecEq FastArrIdx1D); _ => Nothing
+               "!!" => Just (FnDecEq FastArrIdx1D); _ => Nothing
              else Nothing
   "Data" => case b.text of
     "Nat" => case leaf.text of

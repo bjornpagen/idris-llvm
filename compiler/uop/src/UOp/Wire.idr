@@ -27,7 +27,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 7
+wireVersion = 8
 
 public export
 uirMagic : List Bits8
@@ -486,7 +486,8 @@ encodeFields InstApply = []
 encodeFields InstArrayIndex = []
 encodeFields InstDup = []
 encodeFields InstIsUnique = []
-encodeFields InstReset = []
+encodeFields (InstReset ReleaseFields) = [0]
+encodeFields (InstReset (TakeFields s c)) = 1 :: (encodeNat s ++ encodeNat c)
 encodeFields InstReturn = []
 encodeFields (InstConst c)          = encodeConst c
 encodeFields (InstAlu a)            = encodeAluOp a
@@ -528,7 +529,12 @@ decodeFields t op rest = case op of
     OpArrayIndex => Right (InstArrayIndex, rest)
     OpDup => Right (InstDup, rest)
     OpIsUnique => Right (InstIsUnique, rest)
-    OpReset => Right (InstReset, rest)
+    OpReset => case rest of
+      0 :: r => Right (InstReset ReleaseFields, r)
+      1 :: r => bindE (decodeNat r) $ \(s, r1) =>
+                bindE (decodeNat r1) $ \(c, r2) =>
+                Right (InstReset (TakeFields s c), r2)
+      _ => Left "invalid reset disposition"
     OpReturn => Right (InstReturn, rest)
     OpConst => bindE (decodeConst rest) $ \(c, r1) => Right (InstConst c, r1)
     OpAlu => bindE (decodeAluOp rest) $ \(a, r1) => Right (InstAlu a, r1)

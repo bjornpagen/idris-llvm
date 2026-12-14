@@ -225,7 +225,7 @@ public export
 emitArrayBuild : LowerRegionFn s -> FnCtx s -> UOpNode -> RegionId -> List LlvmVal ->
                  (LlvmVal -> ST s ()) -> ST s LlvmVal
 emitArrayBuild lowerRgn fc nd bodyRgn dims require = do
-  TArray rank elemTy <- pure nd.ty | _ => failEmitVal fc.emit "expected array build"
+  Just (rank, elemTy) <- pure (arrayBuildOutput nd.ty) | _ => failEmitVal fc.emit "invalid array build result"
   let ctx      = fc.emit
       lays     = ctx.mod.layouts
       hdrBytes = arrayHeaderBytes nd.ty
