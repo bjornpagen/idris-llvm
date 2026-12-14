@@ -72,6 +72,55 @@ isGpuBackend BackendMetal = True
 isGpuBackend BackendPTX   = True
 isGpuBackend BackendLLVM  = False
 
+||| Explicit hardware resource ceilings for NVIDIA Ampere `sm_86`
+||| (Compute Capability 8.6 / RTX 3090, per NVIDIA Ampere Tuning Guide).
+public export
+record Sm86Limits where
+  constructor MkSm86Limits
+  archName              : String
+  ptxVersion            : String
+  warpSize              : Nat
+  maxGridX              : Nat
+  maxGridYZ             : Nat
+  maxBlockXY            : Nat
+  maxBlockZ             : Nat
+  maxThreadsPerBlock    : Nat
+  maxThreadsPerSm       : Nat
+  maxWarpsPerSm         : Nat
+  regsPerSm             : Nat
+  maxRegsPerThread      : Nat
+  maxStaticSharedBytes  : Nat
+  sharedAlignBytes      : Nat
+
+public export
+sm86Limits : Sm86Limits
+sm86Limits = MkSm86Limits
+  targetPtxSm86.cpuOrArch
+  "8.0"
+  targetPtxSm86.warpWidth
+  2147483647  -- max grid.x (2^31 - 1)
+  65535       -- max grid.y / grid.z
+  1024        -- max block.x / block.y
+  64          -- max block.z
+  1024        -- max threads per block
+  1536        -- max resident threads per SM on GA102 sm_86
+  48          -- max resident warps per SM (48 * 32 = 1536)
+  65536       -- 32-bit registers per SM
+  255         -- max 32-bit registers per thread
+  49152       -- 48 KiB static `.shared` limit without dynamic opt-in
+  16          -- 16-byte shared-memory alignment (vec4 / cp.async.cg)
+
+||| Erased compile-time consistency proof over `sm86Limits` (zero runtime cost).
+public export
+0 sm86LimitsConsistent :
+  ( UOp.Schedule.Spec.sm86Limits.maxWarpsPerSm * UOp.Schedule.Spec.sm86Limits.warpSize
+      = UOp.Schedule.Spec.sm86Limits.maxThreadsPerSm
+  , (UOp.Schedule.Spec.sm86Limits.maxThreadsPerBlock <= UOp.Schedule.Spec.sm86Limits.maxThreadsPerSm) = True
+  , (UOp.Schedule.Spec.sm86Limits.maxRegsPerThread * UOp.Schedule.Spec.sm86Limits.warpSize
+      <= UOp.Schedule.Spec.sm86Limits.regsPerSm) = True
+  )
+sm86LimitsConsistent = (Refl, Refl, Refl)
+
 ||| The concrete target determines shared memory, warp width, MMA geometry,
 ||| vector width and async-copy capability. The model supplies cost estimates.
 public export
@@ -130,9 +179,13 @@ mkProfile : HwTarget -> HwId -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat ->
 mkProfile t hid fp32 fp16 bw maxTh maxRegs banks sms warpsSm l2Bytes launchNs =
   let hasTc = t.mmaM > 0 && t.mmaN > 0 && t.mmaK > 0
       simdB = natDiv t.vectorBits 8
+      -- PTX emits static declarations only. The per-SM capacity is
+      -- available for occupancy estimates, never as a block budget.
+      shared = if hid == HwPtxSm86 then min t.sharedMemBytes sm86Limits.maxStaticSharedBytes
+               else t.sharedMemBytes
   in MkHwProfile
        hid t fp32 fp16 bw
-       t.sharedMemBytes maxTh t.warpWidth maxRegs banks 4
+       shared maxTh t.warpWidth maxRegs banks 4
        sms warpsSm l2Bytes launchNs
        t.hasAsyncCopy hasTc simdB
        t.mmaM t.mmaN t.mmaK (isGpuBackend t.backend)
@@ -142,7 +195,9 @@ profileFor : HwTarget -> HwId -> HwProfile
 profileFor t HwAppleM6    = mkProfile t HwAppleM6    2400  9600  400 1    32  1  12 1  25165824 200
 profileFor t HwAmdZen3    = mkProfile t HwAmdZen3    640   640   64  1    16  1  8  1  33554432 250
 profileFor t HwMetalM6    = mkProfile t HwMetalM6    16000 32000 400 1024 128 32 40 32 25165824 3500
-profileFor t HwPtxSm86    = mkProfile t HwPtxSm86    35580 71000 936 1024 255 32 82 48 6291456  6000
+profileFor t HwPtxSm86    = mkProfile t HwPtxSm86 35580 71000 936
+                              sm86Limits.maxThreadsPerBlock sm86Limits.maxRegsPerThread
+                              32 82 sm86Limits.maxWarpsPerSm 6291456 6000
 profileFor t HwMetalM2Max = mkProfile t HwMetalM2Max 13600 13600 400 1024 128 32 38 32 25165824 3500
 
 public export

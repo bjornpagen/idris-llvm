@@ -45,27 +45,11 @@ ensure : Bool -> String -> Either String ()
 ensure True  _   = Right ()
 ensure False msg = Left msg
 
-||| Resolve actual argument values before dispatch. The shared thread bounds
-||| alone do not enforce Ampere's smaller grid limits on y and z.
-public export
-evalPtxLaunchGrid : GpuKernelSpec -> List LaunchArg -> Either String DispatchGrid
-evalPtxLaunchGrid spec args = do
-  ensure (spec.profile == HwPtxSm86) "PTX dispatch requires an sm_86 kernel"
-  Right grid <- pure (evalLaunchGrid spec args) | Left err => Left (show err)
-  case grid of
-    DispatchEmpty => Right DispatchEmpty
-    DispatchRun x y z bx by bz => do
-      ensure (validBlock bx by bz && x <= sm86Limits.maxGridX && y <= sm86Limits.maxGridYZ && z <= sm86Limits.maxGridYZ)
-        ("invalid PTX sm_86 launch: " ++ show grid)
-      Right grid
-
 validatePtxKernelHeader : GpuKernelSpec -> IndexedGraph -> Either String PtxKernelHeader
 validatePtxKernelHeader spec ig = do
   ensure (spec.profile == HwPtxSm86) ("PTX kernel '" ++ spec.name ++ "' scheduled for " ++ show spec.profile)
   ensure (isValidPtxIdent spec.name) ("invalid PTX kernel identifier: '" ++ spec.name ++ "'")
   let (gx, gy, gz) = launchGridRules spec.launch
-  ensure (validBlock spec.blockX spec.blockY spec.blockZ)
-    ("invalid PTX sm_86 block for kernel '" ++ spec.name ++ "'")
   -- kernelBindings numbers the verified root parameters in order. The
   -- synthetic result has a distinct name outside the p0, p1, ... sequence.
   params <- parseSlots 0 spec.params
@@ -75,15 +59,11 @@ validatePtxKernelHeader spec ig = do
                            && launchBlockDims spec.launch == (1, 1, 1)
               Right (Just (MkPtxImplicitOut ty (not single)))
             else Right Nothing
-  Right (MkPtxKernelHeader spec.name gx gy gz spec.blockX spec.blockY spec.blockZ params output)
+  Right (MkPtxKernelHeader spec params output)
   where
     parseSlots : Nat -> List KernelParam -> Either String (List PtxKernelParam)
     parseSlots _ [] = Right []
     parseSlots i (p :: ps) = [| (MkPtxKernelParam i p.name p.access <$> parsePtxParamTy p.ty) :: parseSlots (S i) ps |]
-
-isDynamic : GridAxisRule -> Bool
-isDynamic (AxisParamDiv _ _ _) = True
-isDynamic _ = False
 
 axisSuffix : ElementDim -> String
 axisSuffix ElementX = ".x"
@@ -98,26 +78,12 @@ maxParamAlignBytes = foldl step 1
         PParamPtr elSc => max acc (ptxScalarBytes elSc)
         PParamScalar _ => acc
 
-planGeneralPtxLaunch : PtxKernelHeader -> GpuKernelSpec -> Either String PtxLaunchPlan
-planGeneralPtxLaunch hdr spec = do
-  let fg    = spec.body
-  allocs <- traverse sharedAlloc spec.buffers
-  let needsReq = not (null allocs) || any isDynamic [hdr.gridX, hdr.gridY, hdr.gridZ]
-                 || any needsBlock fg.nodes
-      dir      = if needsReq then DirReqNtid else DirMaxNtid
-      remMode  = case spec.launch of MapScalar => RemNone; _ => RemExtentBounds
-      vecAlign = maxParamAlignBytes hdr.params
-  Right (MkPtxLaunchPlan hdr dir allocs vecAlign remMode 0)
+planGeneralPtxLaunch : PtxKernelHeader -> Either String PtxLaunchPlan
+planGeneralPtxLaunch hdr = do
+  allocs <- traverse sharedAlloc hdr.kernel.buffers
+  let remMode = case hdr.kernel.launch of MapScalar => RemNone; _ => RemExtentBounds
+  Right (MkPtxLaunchPlan hdr allocs (maxParamAlignBytes hdr.params) remMode 0)
   where
-    needsBlock : UOpNode -> Bool
-    needsBlock n = case n.instr of
-      InstRange AxisLocal _ => True
-      InstRange AxisWarp _ => True
-      InstBarrier ScopeCta => True
-      InstBarrier ScopeWarp => True
-      InstShuffle _ => True
-      _ => False
-
     sharedAlloc : SharedBuffer -> Either String PtxSharedAlloc
     sharedAlloc b = do
       sc <- parsePtxScalarTy b.ty
@@ -169,14 +135,15 @@ threadIndexP which st =
 
 emitThread0GuardP : PtxLaunchPlan -> String -> PtxState -> PtxState
 emitThread0GuardP plan skipL st0 =
-  let hdr   = plan.header
+  let (gx, gy, gz) = launchGridRules plan.header.kernel.launch
+      (bx, by, bz) = launchBlockDims plan.header.kernel.launch
       axes : List String
-      axes = (if hdr.gridX /= AxisConst 1 then ["%ctaid.x"] else [])
-          ++ (if hdr.gridY /= AxisConst 1 then ["%ctaid.y"] else [])
-          ++ (if hdr.gridZ /= AxisConst 1 then ["%ctaid.z"] else [])
-          ++ (if hdr.blockX > 1 then ["%tid.x"]   else [])
-          ++ (if hdr.blockY > 1 then ["%tid.y"]   else [])
-          ++ (if hdr.blockZ > 1 then ["%tid.z"]   else [])
+      axes = (if gx /= AxisConst 1 then ["%ctaid.x"] else [])
+          ++ (if gy /= AxisConst 1 then ["%ctaid.y"] else [])
+          ++ (if gz /= AxisConst 1 then ["%ctaid.z"] else [])
+          ++ (if bx > 1 then ["%tid.x"]   else [])
+          ++ (if by > 1 then ["%tid.y"]   else [])
+          ++ (if bz > 1 then ["%tid.z"]   else [])
   in case axes of
        [] => st0
        (a0 :: rest) =>
@@ -433,7 +400,7 @@ mutual
                     rvTy <- valueTyM ig rv
                     rvSc <- parsePtxScalarTy rvTy
                     ensure (rvSc == imp.retTy)
-                      ("return value type mismatch in PTX kernel '" ++ hdr.kernelName ++ "'")
+                      ("return value type mismatch in PTX kernel '" ++ hdr.kernel.name ++ "'")
                     rvR <- lookupRegP st rv
                     case imp.needsThread0Guard of
                       True =>
@@ -443,7 +410,7 @@ mutual
                         in Right (insn "ret;" (label skipL s3))
                       False =>
                         Right (insn "ret;" (emitStoreScalarP imp.retTy st.outBufReg rvR False st))
-                  _ => Left ("PTX kernel '" ++ hdr.kernelName ++ "' return missing value for implicit output")
+                  _ => Left ("PTX kernel '" ++ hdr.kernel.name ++ "' return missing value for implicit output")
           RetRangeExit stepL =>
             if rn.kind == RgnRangeBody && null rn.decls then Right st
             else Right (insn ("bra " ++ stepL ++ ";") st)
@@ -499,22 +466,17 @@ mutual
 
 -- 3. Single-Kernel & Module Entrypoints
 
-emitGeneralPtxKernel : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph -> Either String (PtxLaunchPlan, PtxState)
-emitGeneralPtxKernel hdr spec ig = do
-  plan <- planGeneralPtxLaunch hdr spec
+emitGeneralPtxKernel : PtxKernelHeader -> Either String (PtxLaunchPlan, PtxState)
+emitGeneralPtxKernel hdr = do
+  let spec = hdr.kernel
+      ig = indexKernel spec
+  plan <- planGeneralPtxLaunch hdr
   let fg    = spec.body
       depth = S (S (length fg.regions) * 3)
-  st1 <- loadValidatedParamsP hdr ig fg.root initPtxState
+  st1 <- loadValidatedParamsP hdr initPtxState
   let st2 = bindSharedBuffers plan.sharedAllocs st1
   st3 <- emitRegionP spec ig depth fg.root (RetKernel plan) [] st2
   Right (plan, st3)
-
-finalizePtxKernel : GpuKernelSpec -> PtxLaunchPlan -> PtxState -> Either String (String, PtxBindingPlan)
-finalizePtxKernel spec plan st = do
-  -- All paths pass the same plan and emitted-resource checks before
-  -- serializing either the kernel or its host-visible launch contract.
-  (kBody, bp) <- wrapPtxLaunchPlan spec plan st
-  Right ("// " ++ formatLaunchDescriptor spec.launch ++ "\n" ++ formatPtxBindingPlan bp ++ kBody, bp)
 
 ||| Emit one validated `sm_86` PTX kernel alongside its structured `PtxBindingPlan`.
 public export
@@ -528,15 +490,16 @@ emitPtxKernelWithPlan spec = do
         emitStmtsListP spec ig depth sites s
       redStep = \br, acc, ac, ty, s => emitReduceStepP spec ig depth br acc ac ty s
   (plan, st) <- case spec.launch of
-    MapTiledMma _ => emitAmpereTensorMma hdr spec
+    MapTiledMma _ => emitAmpereTensorMma hdr
     MapWarpPerRow _ _ rp rows wm =>
-      emitWarpButterflyReducePlan hdr spec ig wm (RowPerWarp rp rows) spanFn redStep initPtxState
+      emitWarpButterflyReducePlan hdr wm (RowPerWarp rp rows) spanFn redStep initPtxState
     MapGlobalReduce _ out wm =>
-      emitWarpButterflyReducePlan hdr spec ig wm (SingleCta out) spanFn redStep initPtxState
+      emitWarpButterflyReducePlan hdr wm (SingleCta out) spanFn redStep initPtxState
     MapGroupPerRow {} => Left "PTX has no online threadgroup reduction implementation"
     MapSingleGroup {} => Left "PTX has no online threadgroup reduction implementation"
-    _ => emitGeneralPtxKernel hdr spec ig
-  finalizePtxKernel spec plan st
+    _ => emitGeneralPtxKernel hdr
+  (body, binding) <- wrapPtxLaunchPlan plan st
+  Right ("// " ++ formatLaunchDescriptor spec.launch ++ "\n" ++ formatPtxBindingPlan binding ++ body, binding)
 
 public export
 emitPTX : List GpuKernelSpec -> Either String PtxEmitResult

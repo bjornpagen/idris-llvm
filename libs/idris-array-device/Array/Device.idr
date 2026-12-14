@@ -156,8 +156,8 @@ emit p sources args fg =
         ("\"profile\":\"metal-m2\",\"scratch\":" ++ show spec.sharedMemBytes ++ "," ++ launchJson grid)
     TargetNvidiaSm86 => do
       (spec, bindings) <- gpu targetPtxSm86
-      let Right grid = evalPtxLaunchGrid spec bindings
-            | Left err => refuse InvalidBounds err "Supply a representable sm_86 launch extent."
+      let Right grid = evalLaunchGrid spec bindings
+            | Left err => refuse InvalidBounds (show err) "Supply a representable sm_86 launch extent."
       let DispatchRun {} = grid | DispatchEmpty => Right (NoLaunch "sm_86")
       ptx <- compiled (emitPTX [spec])
       let [plan] = ptx.bindingPlans

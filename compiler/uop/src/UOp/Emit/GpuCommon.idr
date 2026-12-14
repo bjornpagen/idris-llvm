@@ -185,8 +185,8 @@ ptxPaddedRowBytes cols elemBytes minPadElems =
 
 ||| Erased compile-time geometry witnesses grounding our tile & CuTe swizzle formulas
 ||| in `UOp.Schedule.Spec`, `UOp.TargetProofs`, and `UOp.Proof.TensorCore`:
-||| - PTX 4-warp `64x64x32` zero-pad CuTe swizzle x 3 stages = 24,576 B <= 102,400 B
-||| - PTX 4-warp `128x64x32` zero-pad CuTe swizzle x 4 stages = 49,152 B <= 102,400 B
+||| - PTX 4-warp `64x64x32` zero-pad CuTe swizzle x 3 stages = 24,576 B <= 49,152 B
+||| - PTX 4-warp `128x64x32` zero-pad CuTe swizzle x 4 stages = 49,152 B <= 49,152 B
 ||| - Metal M6 wide `64x128` tile: 2x4 SIMDgroups (256 threads), exact 4x4 8x8 WMMA tiles
 ||| - Metal M6 `64x128x32` FP16/BF16 ping-pong (2x) zero-pad SRAM = 24,576 B <= 32,768 B!
 public export
@@ -508,20 +508,44 @@ Show LaunchMapping where
   show = formatLaunchDescriptor
 
 public export
+data GridDim = DimX | DimY | DimZ
+
+public export
+Eq GridDim where
+  DimX == DimX = True
+  DimY == DimY = True
+  DimZ == DimZ = True
+  _    == _    = False
+
+public export
+dimSuffix : GridDim -> String
+dimSuffix DimX = ".x"
+dimSuffix DimY = ".y"
+dimSuffix DimZ = ".z"
+
+-- Both literal block counts and runtime extents obey the launch limits
+-- of the selected device and the emitter's unsigned coordinate width.
+export
+maxGroups : HwId -> GridDim -> Nat -> Nat
+maxGroups hw dim width =
+  let limit = case hw of
+        HwPtxSm86 => if dim == DimX then sm86Limits.maxGridX else sm86Limits.maxGridYZ
+        _ => maxGpuUint32
+  in min limit (natDiv maxGpuUint32 width)
+
+public export
 data LaunchError
   = ErrStorageDomain String
   | ErrMissingParam Nat
   | ErrNegativeExtent Nat Integer
-  | ErrGridOverflow String Nat
-  | ErrInvalidBlock Nat Nat Nat
+  | ErrGridOverflow GridDim Nat Nat
 
 public export
 Eq LaunchError where
   ErrStorageDomain a       == ErrStorageDomain b       = a == b
   ErrMissingParam a        == ErrMissingParam b        = a == b
   ErrNegativeExtent s1 v1  == ErrNegativeExtent s2 v2  = s1 == s2 && v1 == v2
-  ErrGridOverflow a1 n1    == ErrGridOverflow a2 n2    = a1 == a2 && n1 == n2
-  ErrInvalidBlock x1 y1 z1 == ErrInvalidBlock x2 y2 z2 = x1 == x2 && y1 == y2 && z1 == z2
+  ErrGridOverflow a n l    == ErrGridOverflow b m r = a == b && n == m && l == r
   _                        == _                        = False
 
 public export
@@ -529,8 +553,7 @@ Show LaunchError where
   show (ErrStorageDomain msg)   = msg
   show (ErrMissingParam sl)     = "missing launch parameter slot " ++ show sl
   show (ErrNegativeExtent sl v) = "negative extent " ++ show v ++ " at parameter slot " ++ show sl
-  show (ErrGridOverflow ax n)   = "grid overflow on axis " ++ ax ++ ": " ++ show n ++ " > " ++ show maxGpuUint32
-  show (ErrInvalidBlock x y z)  = "invalid block dims " ++ show x ++ "x" ++ show y ++ "x" ++ show z
+  show (ErrGridOverflow ax n lim) = "grid" ++ dimSuffix ax ++ " overflow: " ++ show n ++ " > " ++ show lim
 
 public export
 data DispatchGrid
@@ -664,36 +687,45 @@ data LaunchStorage
   | ProductDomains ContractionDesc DenseBounds ProductColumns
   | DirectDomains (List (Nat, Ty, StorageDomain)) (List Footprint)
 
-||| Extraction owns the constructor. In particular one cannot pair the
-||| checked launch of one function with the body or bindings of another.
-export
-data GpuKernelSpec = MkGpuKernelSpec HwId FnGraph IndexedGraph (List KernelParam)
-                                     (LaunchMapping, LaunchStorage) (SM.SortedMap UOpId SharedBuffer) Nat
+-- The opaque plan holds one launch shape. The bound applies to its
+-- actual block and all declarations, including per-thread local slices.
+blockFits : HwId -> LaunchMapping -> Nat -> Bool
+blockFits profile launch bytes =
+  let (x, y, z) = launchBlockDims launch
+      hw = hwProfileFor profile
+      dims = case profile of
+        HwPtxSm86 => x <= sm86Limits.maxBlockXY && y <= sm86Limits.maxBlockXY && z <= sm86Limits.maxBlockZ
+        _ => True
+  in hw.isGpu && x > 0 && y > 0 && z > 0 && dims &&
+     x*y*z <= hw.maxThreadsPerGroup && bytes <= hw.maxSharedBytes
 
-||| A serial fold length or a strided origin is absent from the grid.
-||| Resolve the planned domains with the actual arguments of this dispatch.
+export
+data GpuKernelSpec : Type where
+  MkGpuKernelSpec : (profile : HwId) -> FnGraph -> IndexedGraph -> List KernelParam ->
+                    (launch : LaunchMapping) -> LaunchStorage -> SM.SortedMap UOpId SharedBuffer ->
+                    (bytes : Nat) -> (0 fits : blockFits profile launch bytes = True) -> GpuKernelSpec
+
+||| Resolve the grid before checking storage. A zero free axis may skip
+||| the launch. An empty reduction alone still owes each output its seed.
 export
 evalLaunchGrid : GpuKernelSpec -> List LaunchArg -> Either LaunchError DispatchGrid
-evalLaunchGrid (MkGpuKernelSpec _ fg ig ps (lm, storage) _ _) args =
+evalLaunchGrid (MkGpuKernelSpec hw fg ig ps lm storage _ _ _) args = do
   let (bx, by, bz) = launchBlockDims lm
       (rx, ry, rz) = launchGridRules lm
-  in if bx == 0 || by == 0 || bz == 0
-       then Left (ErrInvalidBlock bx by bz)
-       else do
-         let out = MkKernelParam "out_result" (TLArray 1 fg.retTy) ParamReadWrite Unique
-         Right env <- pure (bindArguments (if ig.hasImplicitOut then ps ++ [out] else ps) args)
-           | Left msg => Left (ErrStorageDomain msg)
-         gx <- evalAxis "x" rx
-         gy <- evalAxis "y" ry
-         gz <- evalAxis "z" rz
-         if gx == 0 || gy == 0 || gz == 0
-           then Right DispatchEmpty
-           else do
-             checkThreads "x" gx bx
-             checkThreads "y" gy by
-             checkThreads "z" gz bz
-             Right () <- pure (check env storage) | Left msg => Left (ErrStorageDomain msg)
-             Right (DispatchRun gx gy gz bx by bz)
+      out = MkKernelParam "out_result" (TLArray 1 fg.retTy) ParamReadWrite Unique
+  Right env <- pure (bindArguments (if ig.hasImplicitOut then ps ++ [out] else ps) args)
+    | Left msg => Left (ErrStorageDomain msg)
+  gx <- evalAxis rx
+  gy <- evalAxis ry
+  gz <- evalAxis rz
+  if gx == 0 || gy == 0 || gz == 0
+    then Right DispatchEmpty
+    else do
+      groups DimX gx bx
+      groups DimY gy by
+      groups DimZ gz bz
+      Right () <- pure (check env storage) | Left msg => Left (ErrStorageDomain msg)
+      Right (DispatchRun gx gy gz bx by bz)
   where
     check : DomainEnv -> LaunchStorage -> Either String ()
     check env storage = do
@@ -705,57 +737,49 @@ evalLaunchGrid (MkGpuKernelSpec _ fg ig ps (lm, storage) _ _) args =
           traverse_ (\(i,t,s) => checkDomain env (AtSlot i) "output" t s) writes
           traverse_ (checkFootprint env) accesses
 
-    maxI : Integer
-    maxI = cast maxGpuUint32
+    evalAxis : GridAxisRule -> Either LaunchError Nat
+    evalAxis (AxisConst n) = Right n
+    evalAxis (AxisParamDiv sl d empty) = case nthList sl args of
+      Just (IntArg _ _ v) => if v < 0 then Left (ErrNegativeExtent sl v)
+                             else Right (groupCount empty (cast v) d)
+      _ => Left (ErrMissingParam sl)
 
-    evalAxis : String -> GridAxisRule -> Either LaunchError Nat
-    evalAxis _  (AxisConst n)  = Right n
-    evalAxis ax (AxisParamDiv sl d empty) =
-      case nthList sl args of
-        Just (IntArg _ _ v) =>
-          if v < 0 then Left (ErrNegativeExtent sl v)
-          else if v > maxI then Left (ErrGridOverflow ax (cast v))
-          else Right (groupCount empty (cast v) d)
-        _ => Left (ErrMissingParam sl)
-
-    checkThreads : String -> Nat -> Nat -> Either LaunchError ()
-    checkThreads ax g b =
-      let tot : Integer = cast g * cast b
-      in if tot > maxI
-           then Left (ErrGridOverflow ax (cast tot))
-           else Right ()
+    groups : GridDim -> Nat -> Nat -> Either LaunchError ()
+    groups dim count width =
+      let limit = maxGroups hw dim width
+      in unless (count <= limit) (Left (ErrGridOverflow dim count limit))
 
 export
 (.profile) : GpuKernelSpec -> HwId
-(.profile) (MkGpuKernelSpec hw _ _ _ _ _ _) = hw
+(.profile) (MkGpuKernelSpec hw _ _ _ _ _ _ _ _) = hw
 
 export
 (.body) : GpuKernelSpec -> FnGraph
-(.body) (MkGpuKernelSpec _ fg _ _ _ _ _) = fg
+(.body) (MkGpuKernelSpec _ fg _ _ _ _ _ _ _) = fg
 
 export
 indexKernel : GpuKernelSpec -> IndexedGraph
-indexKernel (MkGpuKernelSpec _ _ ig _ _ _ _) = ig
+indexKernel (MkGpuKernelSpec _ _ ig _ _ _ _ _ _) = ig
 
 export
 (.params) : GpuKernelSpec -> List KernelParam
-(.params) (MkGpuKernelSpec _ _ _ ps _ _ _) = ps
+(.params) (MkGpuKernelSpec _ _ _ ps _ _ _ _ _) = ps
 
 export
 (.launch) : GpuKernelSpec -> LaunchMapping
-(.launch) (MkGpuKernelSpec _ _ _ _ (lm, _) _ _) = lm
+(.launch) (MkGpuKernelSpec _ _ _ _ lm _ _ _ _) = lm
 
 export
 (.buffers) : GpuKernelSpec -> List SharedBuffer
-(.buffers) (MkGpuKernelSpec _ _ _ _ _ bs _) = SM.values bs
+(.buffers) (MkGpuKernelSpec _ _ _ _ _ _ bs _ _) = SM.values bs
 
 export
 scratchAt : GpuKernelSpec -> UOpId -> Either String SharedBuffer
-scratchAt (MkGpuKernelSpec _ _ _ _ _ bs _) u = maybe (Left "missing scratch allocation") Right (SM.lookup u bs)
+scratchAt (MkGpuKernelSpec _ _ _ _ _ _ bs _ _) u = maybe (Left "missing scratch allocation") Right (SM.lookup u bs)
 
 export
 (.sharedMemBytes) : GpuKernelSpec -> Nat
-(.sharedMemBytes) (MkGpuKernelSpec _ _ _ _ _ _ bytes) = bytes
+(.sharedMemBytes) (MkGpuKernelSpec _ _ _ _ _ _ _ bytes _) = bytes
 
 public export
 sanitizeKernelName : String -> String
@@ -787,40 +811,10 @@ emitKernelBatch emit = go SS.empty []
         go (SS.insert k.name seen) (result :: acc) ks
 
 export
-(.contraction) : GpuKernelSpec -> Maybe CheckedContraction
-(.contraction) spec = case spec.launch of
-  MapTiledMma c => Just c
-  _ => Nothing
-
-export
 (.usesTensorMma) : GpuKernelSpec -> Bool
-(.usesTensorMma) spec = isJust spec.contraction
-
-export
-(.usesWarpReduce) : GpuKernelSpec -> Bool
-(.usesWarpReduce) spec = case spec.launch of
-  MapGroupPerRow {} => True
-  MapSingleGroup {} => True
-  MapWarpPerRow {} => True
-  MapGlobalReduce {} => True
+(.usesTensorMma) spec = case spec.launch of
+  MapTiledMma _ => True
   _ => False
-
--- Static manifest columns accompany the full rule, including parameter slots.
-staticGridDim : GridAxisRule -> Nat
-staticGridDim (AxisConst n)      = n
-staticGridDim (AxisParamDiv _ _ _) = 0
-
-export
-(.gridX) : GpuKernelSpec -> Nat
-(.gridX) spec = staticGridDim (fst (launchGridRules spec.launch))
-
-export
-(.gridY) : GpuKernelSpec -> Nat
-(.gridY) spec = staticGridDim (fst (snd (launchGridRules spec.launch)))
-
-export
-(.gridZ) : GpuKernelSpec -> Nat
-(.gridZ) spec = staticGridDim (snd (snd (launchGridRules spec.launch)))
 
 export
 (.blockX) : GpuKernelSpec -> Nat
@@ -1721,8 +1715,8 @@ extractGpuKernelFromFn kernel = do
       traverse_ fitsOutput domains
       pure (DirectDomains domains (footprints fg indexed root bs written lm (not (isNil domains))))
   let bytes = launchSharedBytes target lm + sum (map (\b => alignUpNat (physicalSlots b * deviceStride b.ty) 16) scratch)
-  guard (x * y * z <= hw.maxThreadsPerGroup && bytes <= hw.maxSharedBytes)
-  pure (MkGpuKernelSpec hw.hwId fg indexed ps (lm, storage) bs bytes)
+  let IsTrue fits = decideBool (blockFits hw.hwId lm bytes) | IsFalse _ => Nothing
+  pure (MkGpuKernelSpec hw.hwId fg indexed ps lm storage bs bytes fits)
   where
     -- Only a per-row launch constrains a leader to write its own row.
     -- A cooperative column loop always owns a contiguous rectangle.

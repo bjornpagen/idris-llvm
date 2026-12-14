@@ -42,23 +42,25 @@ emitCtaReduce lane warp nw ac ty acc pad st0 = do
 -- All lanes in a warp take the same row mask. Tail warps leave before
 -- reading the input. In single-CTA mode all lanes reach bar.sync.
 export
-emitWarpButterflyReducePlan : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph ->
+emitWarpButterflyReducePlan : PtxKernelHeader ->
                               WarpReduceMatch -> PtxReduction ->
                               (List UOpId -> PtxState -> Either String PtxState) ->
                               (RegionId -> String -> AcOp -> PtxScalarTy -> PtxState -> Either String PtxState) ->
                               PtxState -> Either String (PtxLaunchPlan, PtxState)
-emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
+emitWarpButterflyReducePlan hdr planMatch mode span step st0 = do
+  let spec = hdr.kernel
+      ig = indexKernel spec
   let p = planMatch.reduction
   sc <- parsePtxScalarTy p.red.accTy
-  let nw = natDiv hdr.blockX sm86Limits.warpSize
+  let nw = natDiv spec.blockX sm86Limits.warpSize
       remMode = case mode of
         RowPerWarp _ _ => RemWarpLockstepMask
         SingleCta _ => RemCtaWarpMask nw
       scratch = case mode of
         RowPerWarp _ _ => []
         SingleCta _ => [Reserve WarpSums (nw * ptxScalarBytes sc)]
-      plan = MkPtxLaunchPlan hdr DirReqNtid scratch (ptxScalarBytes sc) remMode 0
-  s1 <- loadValidatedParamsP hdr ig spec.body.root st0
+      plan = MkPtxLaunchPlan hdr scratch (ptxScalarBytes sc) remMode 0
+  s1 <- loadValidatedParamsP hdr st0
   let (tid, s2) = r32 s1
       (lane, s3) = r32 s2
       (warp, s4) = r32 s3
@@ -81,7 +83,7 @@ emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
              $ mov ".u32" cta "%ctaid.x" sd
       Right (lane, sm86Limits.warpSize, se)
     SingleCta _ =>
-      Right (tid, hdr.blockX, s6)
+      Right (tid, spec.blockX, s6)
   pre <- span planMatch.preS s7
   s8 <- demandP spec.body ig [p.red.extent, p.red.seed] pre
   limit <- lookupRegP s8 p.red.extent

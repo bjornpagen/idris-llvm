@@ -211,10 +211,10 @@ addRowChunk : String -> Nat -> PtxState -> PtxState
 addRowChunk _ Z = id
 addRowChunk r n = op3 "add.u32" r r (show n)
 
-emitAmperePlan : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph -> AmperePlan -> PtxState -> Either String PtxState
-emitAmperePlan hdr spec ig p st0 = do
+emitAmperePlan : PtxKernelHeader -> AmperePlan -> PtxState -> Either String PtxState
+emitAmperePlan hdr p st0 = do
   let mElem = amperePtxElem p.inTy
-  st1 <- loadValidatedParamsP hdr ig spec.body.root st0
+  st1 <- loadValidatedParamsP hdr st0
   rdA <- lookupRegP st1 p.aId
   rdB <- lookupRegP st1 p.bId
   rdC <- lookupRegP st1 p.cId
@@ -394,13 +394,14 @@ emitAmperePlan hdr spec ig p st0 = do
   Right (insn "ret;" (foldl storeTile s65 accs))
 
 export
-emitAmpereTensorMma : PtxKernelHeader -> GpuKernelSpec -> Either String (PtxLaunchPlan, PtxState)
-emitAmpereTensorMma hdr spec = do
+emitAmpereTensorMma : PtxKernelHeader -> Either String (PtxLaunchPlan, PtxState)
+emitAmpereTensorMma hdr = do
+  let spec = hdr.kernel
   let MapTiledMma m = spec.launch | _ => Left "PTX kernel has no selected MMA tile"
       ig = indexKernel spec
   plan <- parseAmperePlan spec ig m
-  state <- emitAmperePlan hdr spec ig plan initPtxState
+  state <- emitAmperePlan hdr plan initPtxState
   let slabs = [Reserve LeftStages plan.totalBA, Reserve RightStages plan.totalBB]
-      launch = MkPtxLaunchPlan hdr DirReqNtid slabs 16
+      launch = MkPtxLaunchPlan hdr slabs 16
                  (RemMmaCpAsyncZeroFill m.sched.tileN m.sched.tileK) m.sched.regsPerThread
   Right (launch, state)

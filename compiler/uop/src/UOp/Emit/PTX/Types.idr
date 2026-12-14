@@ -297,86 +297,8 @@ regBankDecls b =
     fmt (Z, _)   = Nothing
     fmt (n, pfx) = Just (pfx ++ show n ++ ">;\n")
 
--- 3. Authoritative `sm_86` Ampere Hardware Limits, FP Contracts, & Checked Launch/Binding Types
-
-||| Explicit hardware resource ceilings for NVIDIA Ampere `sm_86`
-||| (Compute Capability 8.6 / RTX 3090, per NVIDIA Ampere Tuning Guide).
-public export
-record Sm86Limits where
-  constructor MkSm86Limits
-  archName              : String
-  ptxVersion            : String
-  warpSize              : Nat
-  maxGridX              : Nat
-  maxGridYZ             : Nat
-  maxBlockXY            : Nat
-  maxBlockZ             : Nat
-  maxThreadsPerBlock    : Nat
-  maxThreadsPerSm       : Nat
-  maxWarpsPerSm         : Nat
-  regsPerSm             : Nat
-  maxRegsPerThread      : Nat
-  maxStaticSharedBytes  : Nat
-  sharedAlignBytes      : Nat
-
-public export
-sm86Limits : Sm86Limits
-sm86Limits = MkSm86Limits
-  "sm_86"
-  "8.0"
-  32          -- warp size
-  2147483647  -- max grid.x (2^31 - 1)
-  65535       -- max grid.y / grid.z
-  1024        -- max block.x / block.y
-  64          -- max block.z
-  1024        -- max threads per block
-  1536        -- max resident threads per SM on GA102 sm_86
-  48          -- max resident warps per SM (48 * 32 = 1536)
-  65536       -- 32-bit registers per SM
-  255         -- max 32-bit registers per thread
-  49152       -- 48 KiB static `.shared` limit without dynamic opt-in
-  16          -- 16-byte shared-memory alignment (vec4 / cp.async.cg)
-
-||| Erased compile-time consistency proof over `sm86Limits` (zero runtime cost).
-public export
-0 sm86LimitsConsistent :
-  ( UOp.Emit.PTX.Types.sm86Limits.maxWarpsPerSm * UOp.Emit.PTX.Types.sm86Limits.warpSize
-      = UOp.Emit.PTX.Types.sm86Limits.maxThreadsPerSm
-  , (UOp.Emit.PTX.Types.sm86Limits.maxThreadsPerBlock <= UOp.Emit.PTX.Types.sm86Limits.maxThreadsPerSm) = True
-  , (UOp.Emit.PTX.Types.sm86Limits.maxRegsPerThread * UOp.Emit.PTX.Types.sm86Limits.warpSize
-      <= UOp.Emit.PTX.Types.sm86Limits.regsPerSm) = True
-  )
-sm86LimitsConsistent = (Refl, Refl, Refl)
-
-public export
-data PtxDim = DimX | DimY | DimZ
-
-public export
-Eq PtxDim where
-  DimX == DimX = True
-  DimY == DimY = True
-  DimZ == DimZ = True
-  _    == _    = False
-
-public export
-dimSuffix : PtxDim -> String
-dimSuffix DimX = ".x"
-dimSuffix DimY = ".y"
-dimSuffix DimZ = ".z"
-
-public export
-data PtxLaunchDirective = DirReqNtid | DirMaxNtid
-
-public export
-Eq PtxLaunchDirective where
-  DirReqNtid == DirReqNtid = True
-  DirMaxNtid == DirMaxNtid = True
-  _          == _          = False
-
-public export
-Show PtxLaunchDirective where
-  show DirReqNtid = ".reqntid"
-  show DirMaxNtid = ".maxntid"
+-- A kernel's selected block is exact. Changing it would change both
+-- the iteration partition and the collective masks.
 
 public export
 data PtxRemainderMode
@@ -493,29 +415,16 @@ declaredBytes = foldl (\acc, a => acc + alignUpNat a.bytes sm86Limits.sharedAlig
 public export
 record PtxKernelHeader where
   constructor MkPtxKernelHeader
-  kernelName  : String
-  gridX       : GridAxisRule
-  gridY       : GridAxisRule
-  gridZ       : GridAxisRule
-  blockX      : Nat
-  blockY      : Nat
-  blockZ      : Nat
+  kernel      : GpuKernelSpec
   params      : List PtxKernelParam
   implicitOut : Maybe PtxImplicitOut
 
-export
-blockDimOf : PtxKernelHeader -> PtxDim -> Nat
-blockDimOf h DimX = h.blockX
-blockDimOf h DimY = h.blockY
-blockDimOf h DimZ = h.blockZ
-
-||| Single checked launch plan from which `.reqntid`/`.maxntid`, shared memory
+||| Single checked launch plan from which `.reqntid`, shared memory
 ||| declarations, remainder masking, vector alignment, and `PtxBindingPlan` all derive.
 public export
 record PtxLaunchPlan where
   constructor MkPtxLaunchPlan
   header             : PtxKernelHeader
-  directive          : PtxLaunchDirective
   sharedAllocs       : List PtxSharedAlloc
   vectorAlignBytes   : Nat
   remainderMode      : PtxRemainderMode
@@ -529,7 +438,6 @@ record PtxBindingPlan where
   params             : List PtxParamBinding
   blockDim           : (Nat, Nat, Nat)
   gridRule           : (GridAxisRule, GridAxisRule, GridAxisRule)
-  launchDirective    : PtxLaunchDirective
   staticSharedBytes  : Nat
   vectorAlignBytes   : Nat
   remainderMode      : PtxRemainderMode
@@ -541,7 +449,6 @@ Eq PtxBindingPlan where
         && a.params == b.params
         && a.blockDim == b.blockDim
         && a.gridRule == b.gridRule
-        && a.launchDirective == b.launchDirective
         && a.staticSharedBytes == b.staticSharedBytes
         && a.vectorAlignBytes == b.vectorAlignBytes
         && a.remainderMode == b.remainderMode
@@ -566,16 +473,12 @@ formatPtxBindingPlan : PtxBindingPlan -> String
 formatPtxBindingPlan bp =
   let (bx, by, bz) = bp.blockDim
       (gx, gy, gz) = bp.gridRule
-      dirTag   = case bp.launchDirective of
-                   DirReqNtid => "reqntid"
-                   DirMaxNtid => "maxntid"
       hdrLine = "// @idris-ptx-binding entry=" ++ bp.entryName
                 ++ " arch=" ++ sm86Limits.archName
                 ++ " ptx=" ++ sm86Limits.ptxVersion
                 ++ " status=emitted"
-                ++ " dir=" ++ dirTag
+                ++ " dir=reqntid"
                 ++ " block=" ++ show bx ++ "x" ++ show by ++ "x" ++ show bz
-                ++ " maxntid=" ++ show bx ++ "x" ++ show by ++ "x" ++ show bz
                 ++ " grid=(" ++ show gx ++ "," ++ show gy ++ "," ++ show gz ++ ")"
                 ++ " smem_static=" ++ show bp.staticSharedBytes ++ "B"
                 ++ " vec_align=" ++ show bp.vectorAlignBytes ++ "B"
@@ -859,9 +762,9 @@ emitIndexedAddrP ig bufId ixIds elSc st0 = do
       accumTerms accR rest s4
 
 public export
-loadValidatedParamsP : PtxKernelHeader -> IndexedGraph -> RegionId -> PtxState -> Either String PtxState
-loadValidatedParamsP hdr ig rootR st0 = do
-  rr <- maybe (Left "missing root region in PTX") Right (findRgnM ig rootR)
+loadValidatedParamsP : PtxKernelHeader -> PtxState -> Either String PtxState
+loadValidatedParamsP hdr st0 = do
+  rr <- maybe (Left "missing root region in PTX") Right (findRgnM (indexKernel hdr.kernel) hdr.kernel.body.root)
   st1 <- loadList rr.args hdr.params st0
   case hdr.implicitOut of
     Just _ =>
@@ -994,33 +897,26 @@ isPowerOfTwoAlign 8  = True
 isPowerOfTwoAlign 16 = True
 isPowerOfTwoAlign _  = False
 
-export
-validBlock : Nat -> Nat -> Nat -> Bool
-validBlock x y z = x >= 1 && x <= sm86Limits.maxBlockXY && y >= 1 && y <= sm86Limits.maxBlockXY
-                   && z >= 1 && z <= sm86Limits.maxBlockZ && x * y * z <= sm86Limits.maxThreadsPerBlock
-
-validatePtxLaunchPlan : PtxLaunchPlan -> Nat -> Either String Nat
-validatePtxLaunchPlan plan footprint = do
+validatePtxLaunchPlan : PtxLaunchPlan -> Either String Nat
+validatePtxLaunchPlan plan = do
   let hdr = plan.header
-  checkGridAxis DimX hdr.gridX sm86Limits.maxGridX
-  checkGridAxis DimY hdr.gridY sm86Limits.maxGridYZ
-  checkGridAxis DimZ hdr.gridZ sm86Limits.maxGridYZ
-  let blockThreads = hdr.blockX * hdr.blockY * hdr.blockZ
-      warpsPerBlk  = natCeilDiv blockThreads sm86Limits.warpSize
-  req (validBlock hdr.blockX hdr.blockY hdr.blockZ)
-      ("invalid PTX sm_86 block for kernel '" ++ hdr.kernelName ++ "'")
+      (gx, gy, gz) = launchGridRules hdr.kernel.launch
+      (bx, by, bz) = launchBlockDims hdr.kernel.launch
+      blockThreads = bx * by * bz
+      warpsPerBlk = natCeilDiv blockThreads sm86Limits.warpSize
+  req (hdr.kernel.profile == HwPtxSm86) "expected an sm_86 kernel"
+  checkGridAxis DimX gx bx
+  checkGridAxis DimY gy by
+  checkGridAxis DimZ gz bz
   req (isPowerOfTwoAlign plan.vectorAlignBytes)
-      ("PTX invalid vector alignment " ++ show plan.vectorAlignBytes ++ "B for kernel '" ++ hdr.kernelName ++ "'")
-  req (footprint <= sm86Limits.maxStaticSharedBytes)
-      ("PTX kernel '" ++ hdr.kernelName ++ "' static shared storage exceeds "
-       ++ show sm86Limits.maxStaticSharedBytes ++ " bytes")
+      ("PTX invalid vector alignment " ++ show plan.vectorAlignBytes ++ "B for kernel '" ++ hdr.kernel.name ++ "'")
   req (all (\a => a.bytes > 0) plan.sharedAllocs) "empty PTX shared declaration"
   let cap = min sm86Limits.maxRegsPerThread
                 (natDiv sm86Limits.regsPerSm (warpsPerBlk * sm86Limits.warpSize))
   req (plan.estRegsPerThread <= cap)
-      ("PTX kernel '" ++ hdr.kernelName ++ "' register estimate " ++ show plan.estRegsPerThread
+      ("PTX kernel '" ++ hdr.kernel.name ++ "' register estimate " ++ show plan.estRegsPerThread
        ++ " exceeds the sm_86 per-thread limit " ++ show cap ++ " for this block")
-  checkRemainder blockThreads
+  checkRemainder blockThreads (gx, gy, gz) (bx, by, bz)
   pure cap
   where
     req : Bool -> String -> Either String ()
@@ -1029,16 +925,16 @@ validatePtxLaunchPlan plan footprint = do
 
     -- A whole warp covers one row, whereas a scalar launch covers one
     -- element per lane. Validate the divisor against the chosen mask.
-    checkGridAxis : PtxDim -> GridAxisRule -> Nat -> Either String ()
-    checkGridAxis ax (AxisConst n) maxD =
-      req (n >= 1 && n <= maxD)
+    checkGridAxis : GridDim -> GridAxisRule -> Nat -> Either String ()
+    checkGridAxis ax (AxisConst n) width =
+      req (n >= 1 && n <= maxGroups HwPtxSm86 ax width)
           ("PTX sm_86 static grid" ++ dimSuffix ax ++ " out of bounds: " ++ show n)
-    checkGridAxis ax (AxisParamDiv sl d _) _ = do
+    checkGridAxis ax (AxisParamDiv sl d _) width = do
       let matches = case plan.remainderMode of
-            RemExtentBounds => d == blockDimOf plan.header ax
-            RemWarpLockstepMask => ax == DimX && d * sm86Limits.warpSize == plan.header.blockX
+            RemExtentBounds => d == width
+            RemWarpLockstepMask => ax == DimX && d * sm86Limits.warpSize == width
             _ => False
-      req (d >= 1 && plan.directive == DirReqNtid && matches)
+      req (d >= 1 && matches)
           ("PTX sm_86 parametric grid" ++ dimSuffix ax ++ " divisor does not match fixed block and mask")
       case listNth sl plan.header.params of
         Just p => case p.ty of
@@ -1046,37 +942,35 @@ validatePtxLaunchPlan plan footprint = do
           _ => Left ("PTX grid" ++ dimSuffix ax ++ " param slot " ++ show sl ++ " is not an integer scalar")
         Nothing => Left ("PTX grid" ++ dimSuffix ax ++ " param slot " ++ show sl ++ " out of bounds")
 
-    checkRemainder : Nat -> Either String ()
-    checkRemainder bt =
+    checkRemainder : Nat -> (GridAxisRule, GridAxisRule, GridAxisRule) ->
+                     (Nat, Nat, Nat) -> Either String ()
+    checkRemainder bt (gx, gy, gz) (_, by, bz) =
       case plan.remainderMode of
         RemNone =>
           req (bt == 1)
               ("PTX RemNone requires 1x1x1 block, got " ++ show bt ++ " threads")
         RemExtentBounds => Right ()
         RemWarpLockstepMask =>
-          req (plan.directive == DirReqNtid
-               && plan.header.gridY == AxisConst 1 && plan.header.gridZ == AxisConst 1
-               && plan.header.blockY == 1 && plan.header.blockZ == 1
+          req (gy == AxisConst 1 && gz == AxisConst 1
+               && by == 1 && bz == 1
                && natMod bt sm86Limits.warpSize == 0)
               ("PTX RemWarpLockstepMask requires 1D warp-aligned .reqntid block, got " ++ show bt)
         RemCtaWarpMask nw =>
-          req (plan.directive == DirReqNtid
-               && plan.header.blockY == 1 && plan.header.blockZ == 1
+          req (by == 1 && bz == 1
                && nw >= 2 && nw <= 32
                && nw * sm86Limits.warpSize == bt
-               && plan.header.gridX == AxisConst 1)
+               && gx == AxisConst 1)
               ("PTX RemCtaWarpMask(" ++ show nw ++ ") inconsistent with block/grid launch")
         RemMmaCpAsyncZeroFill tn tk =>
-          req (plan.directive == DirReqNtid
-               && natMod bt sm86Limits.warpSize == 0
+          req (natMod bt sm86Limits.warpSize == 0
                && plan.vectorAlignBytes == 16
                && tn > 0 && tk > 0
                && natMod tn 8 == 0 && natMod tk 8 == 0)
               ("PTX RemMmaCpAsyncZeroFill inconsistent with .reqntid / 16B alignment / tile dims")
 
-buildPtxBindingPlan : (spec : GpuKernelSpec) -> (plan : PtxLaunchPlan) ->
-                      (0 same : declaredBytes plan.sharedAllocs = spec.sharedMemBytes) -> Nat -> PtxBindingPlan
-buildPtxBindingPlan spec plan _ regCap =
+buildPtxBindingPlan : (plan : PtxLaunchPlan) ->
+                      (0 same : declaredBytes plan.sharedAllocs = plan.header.kernel.sharedMemBytes) -> Nat -> PtxBindingPlan
+buildPtxBindingPlan plan _ regCap =
   let hdr          = plan.header
       baseBindings = map mkOne hdr.params
       allBindings  = case hdr.implicitOut of
@@ -1086,12 +980,11 @@ buildPtxBindingPlan spec plan _ regCap =
                            [ MkPtxParamBinding (length baseBindings) "out_result" RoleImplicitOut
                                ".u64" imp.retTy (ptxScalarBytes imp.retTy) (ptxScalarBytes imp.retTy) ]
   in MkPtxBindingPlan
-       hdr.kernelName
+       hdr.kernel.name
        allBindings
-       (hdr.blockX, hdr.blockY, hdr.blockZ)
-       (hdr.gridX, hdr.gridY, hdr.gridZ)
-       plan.directive
-       spec.sharedMemBytes
+       (launchBlockDims hdr.kernel.launch)
+       (launchGridRules hdr.kernel.launch)
+       hdr.kernel.sharedMemBytes
        plan.vectorAlignBytes
        plan.remainderMode
        regCap
@@ -1112,7 +1005,7 @@ buildPtxBindingPlan spec plan _ regCap =
 renderKernel : PtxLaunchPlan -> PtxState -> String
 renderKernel plan st =
   let hdr = plan.header
-      dir = plan.directive
+      (bx, by, bz) = launchBlockDims hdr.kernel.launch
       reserve : PtxSharedAlloc -> String
       reserve a = "  .shared .align " ++ show sm86Limits.sharedAlignBytes ++ " .b8 "
                   ++ sharedName a.object ++ "[" ++ show a.bytes ++ "];\n"
@@ -1122,11 +1015,8 @@ renderKernel plan st =
                  Just _  => ps0 ++ ["  .param .u64 out_result"]
                  Nothing => ps0
       pStr   = fmtParams ps
-      launch = case dir of
-                 DirReqNtid => ".reqntid "
-                 DirMaxNtid => ".maxntid "
-  in ".visible .entry " ++ hdr.kernelName ++ "(\n" ++ pStr ++ ")\n"
-     ++ launch ++ show hdr.blockX ++ ", " ++ show hdr.blockY ++ ", " ++ show hdr.blockZ ++ "\n"
+  in ".visible .entry " ++ hdr.kernel.name ++ "(\n" ++ pStr ++ ")\n"
+     ++ ".reqntid " ++ show bx ++ ", " ++ show by ++ ", " ++ show bz ++ "\n"
      ++ "{\n"
      ++ regBankDecls st.regs
      ++ fastConcat (map reserve plan.sharedAllocs)
@@ -1141,11 +1031,11 @@ renderKernel plan st =
 ||| Discharge the launch's storage obligation against the exact typed
 ||| declarations that will be rendered, before publishing either result.
 export
-wrapPtxLaunchPlan : GpuKernelSpec -> PtxLaunchPlan -> PtxState -> Either String (String, PtxBindingPlan)
-wrapPtxLaunchPlan spec plan st = do
-  cap <- validatePtxLaunchPlan plan spec.sharedMemBytes
-  let Yes same = decNat (declaredBytes plan.sharedAllocs) spec.sharedMemBytes
+wrapPtxLaunchPlan : PtxLaunchPlan -> PtxState -> Either String (String, PtxBindingPlan)
+wrapPtxLaunchPlan plan st = do
+  cap <- validatePtxLaunchPlan plan
+  let Yes same = decNat (declaredBytes plan.sharedAllocs) plan.header.kernel.sharedMemBytes
     | No _ => Left "PTX shared declarations do not cover the selected scratch layout"
   when (any (isInfixOf ".local") st.bodyRev) $
-    Left ("PTX kernel '" ++ plan.header.kernelName ++ "' emitted forbidden .local spill declaration")
-  pure (renderKernel plan st, buildPtxBindingPlan spec plan same cap)
+    Left ("PTX kernel '" ++ plan.header.kernel.name ++ "' emitted forbidden .local spill declaration")
+  pure (renderKernel plan st, buildPtxBindingPlan plan same cap)

@@ -7,6 +7,7 @@ module UOp.Schedule.CostModel
 import UOp.Op
 import UOp.Schedule.Spec
 import UOp.Schedule.Legality
+import UOp.TargetProofs
 import UOp.Types
 
 %default total
@@ -114,8 +115,8 @@ estimateContractionCost hw desc sched =
           let warpsCta = max 1 (natCeilDiv nThrds (max 1 hw.warpWidth))
               limW     = max 1 (natDiv hw.maxWarpsPerSm warpsCta)
               limS     = if sched.sharedBytes == 0 then limW
-                         else max 1 (natDiv hw.maxSharedBytes sched.sharedBytes)
-              smRegs : Nat = if hw.hwId == HwPtxSm86 then 65536 else 32768
+                         else max 1 (natDiv hw.target.sharedMemBytes sched.sharedBytes)
+              smRegs : Nat = if hw.hwId == HwPtxSm86 then sm86Limits.regsPerSm else 32768
               limR     = max 1 (natDiv smRegs (max 1 (nThrds * max 1 sched.regsPerThread)))
               ctasSm   = min limW (min limS limR)
               smOcc    = min 100 (natDiv (ctasSm * warpsCta * 100) (max 1 hw.maxWarpsPerSm))
