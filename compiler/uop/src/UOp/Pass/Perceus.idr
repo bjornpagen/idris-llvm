@@ -76,7 +76,7 @@ noDanglingRead reads atUse path dead = follow (indexAll atUse reads.readable) pa
 
 -- A simple projection path contains at most one occurrence of each
 -- definition. Only proofs with all parents discharged enter the memo.
-checkReads : List UOpNode -> (source : UOpId -> Backing) ->
+checkReads : Nat -> (source : UOpId -> Backing) ->
              DM.SortedDMap UOpId (\u => Seen source u) -> (us : List UOpId) ->
              Either OwnershipError (CheckedReads source us)
 checkReads _ _ seen [] = Right (ReadOK seen [])
@@ -90,8 +90,8 @@ checkReads path source seen (u :: us) with (source u) proof origin
       ReadOK done rest <- checkReads path source seen us
       Right (ReadOK done (known :: rest))
     Nothing => case path of
-      [] => Left (ErrUseAfterConsume u)
-      _ :: shorter => do
+      Z => Left (ErrUseAfterConsume u)
+      S shorter => do
         ReadOK parents roots <- checkReads shorter source seen (v :: vs)
         ReadOK done rest <- checkReads path source (DM.insert u (Proven (Loan origin roots)) parents) us
         Right (ReadOK done (Loan origin roots :: rest))
@@ -104,29 +104,38 @@ backingAt defs credit u = case denseLookup u defs of
 
 -- Pass the built index to a separate worker. Placing the index under
 -- an eta-expanded callback would rebuild the graph at every statement.
-readFrom : List UOpNode -> DenseIndex Backing -> ReadCheck
+readFrom : Nat -> DenseIndex Backing -> ReadCheck
 readFrom path defs credit us =
   map (const ()) (checkReads path (backingAt defs credit) DM.empty us)
 
 ||| Build one definition index per graph. The count checker supplies
 ||| current credits on each read, including unpacked slots and loads.
 export
-prepareReads : (Ty -> Bool) -> FnGraph -> ReadCheck
-prepareReads managed fg =
-  let definitions : DenseIndex Backing
+prepareReadsWith : (UOpId -> Maybe (UOpId,List UOpId)) -> (Ty -> Bool) -> FnGraph -> ReadCheck
+prepareReadsWith via managed fg =
+  let cap = definitionCapacity fg
+      definitions : DenseIndex Backing
       definitions = runST (\s => do
-        slots <- newSTArray {s} (definitionCapacity fg) (the (Maybe Backing) Nothing)
+        slots <- newSTArray {s} cap (the (Maybe Backing) Nothing)
         forEachST fg.nodes (\n => writeSTArrayNat slots n.nodeId (Just (stmt n)))
         forEachST fg.regions (\r => forEachST r.args (\a => writeSTArrayNat slots a.argId (Just (arg a))))
         pure (MkDenseIndex !(freezeSTArray slots)))
-  in readFrom fg.nodes definitions
+  in readFrom cap definitions
   where
     arg : BlockArg -> Backing
-    arg a = if a.argMode == Borrow || not (requiresCredit managed a.argTy) then Pinned else Spent
+    arg a = case a.argMode of
+      Borrow => case via a.argId of
+        Just (v, vs) => Through v vs
+        Nothing => Pinned
+      _ => if requiresCredit managed a.argTy then Spent else Pinned
 
     stmt : UOpNode -> Backing
     stmt n = if isImmortalVal n || not (requiresCredit managed n.ty) then Pinned
              else case loanParents n of [] => Spent; v :: vs => Through v vs
+
+export
+prepareReads : (Ty -> Bool) -> FnGraph -> ReadCheck
+prepareReads = prepareReadsWith (const Nothing)
 
 ||| A jump reads its entire actual vector in the old environment.
 ||| A Borrow slot must outlive every local credit that could move or
