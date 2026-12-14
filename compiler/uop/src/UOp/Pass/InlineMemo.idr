@@ -42,12 +42,11 @@ oncePerDelayST (_ :: rest) rm dag cur owner =
       then oncePerDelayST rest rm dag parent owner
       else pure False
 
-hasSharedCapBetweenST : STTable s UOpNode -> List UOpId -> List UOpId -> Nat -> Nat -> ST s Bool
+hasSharedCapBetweenST : STTable s UOpNode -> List (UOpId, BlockArg) -> List UOpId -> Nat -> Nat -> ST s Bool
 hasSharedCapBetweenST nm caps stmts si fi = do
   let between = take (minus fi (S si)) (drop (S si) stmts)
-  anyListST (\cap => do
-    mcnd <- lookupST nm cap
-    ifST (maybe False (\cnd => isManagedValueTy cnd.ty) mcnd)
+  anyListST (\(cap, a) =>
+    ifST (isManagedValueTy a.argTy)
       (anyListST (\sv => do ms <- lookupST nm sv; pure (maybe False (\sn => elem cap sn.src) ms)) between)
       (pure False)) caps
 
@@ -72,13 +71,13 @@ tryOneMemoST g dag rLim rCap nm rm useTbl mR si mId = do
                         mMemoRn <- lookupST rm memoR; mFRn <- lookupST rm fNd.home
                         case (mMemoRn, mFRn) of
                           (Just memoRn, Just fRn) =>
-                            ifST (length memoRn.params /= length mNd.src) (pure Nothing) (
+                            ifST (length memoRn.args /= length mNd.src) (pure Nothing) (
                               case findStmtIdx fNd.nodeId fRn.stmts of
                                 Nothing => pure Nothing
                                 Just fi =>
                                   ifST (fNd.home == mR && fi <= si) (pure Nothing) (do
                                     shared <- ifST (fNd.home == mR && fi > S si)
-                                                (hasSharedCapBetweenST nm mNd.src fRn.stmts si fi)
+                                                (hasSharedCapBetweenST nm (zip mNd.src memoRn.args) fRn.stmts si fi)
                                                 (pure False)
                                     ifST shared (pure Nothing) (do
                                       asc <- oncePerDelayST g.regions rm dag fNd.home mR
@@ -121,7 +120,7 @@ tryOneMemoST g dag rLim rCap nm rm useTbl mR si mId = do
                                                   retRgns  <- collectSubtreeRegionsST rLim rCap cMapNest memoR
                                                   forEachST retRgns (setBitST inRetBits)
                                                 _ => pure ()
-                                              let nCap = maxNodeCapI g.nodes
+                                              let nCap = definitionCapacity g
                                               pSubTbl <- newSTTable nCap
                                               forEachST (zip memoRn.params mNd.src) (\(p, a) => insertST pSubTbl p a)
                                               let replacesTerm : Bool
@@ -133,7 +132,6 @@ tryOneMemoST g dag rLim rCap nm rm useTbl mR si mId = do
                                                 _                    => pure Nothing
                                               killBits <- newSTBitSet nCap
                                               setBitST killBits fNd.nodeId; setBitST killBits mId
-                                              forEachST memoRn.params (setBitST killBits)
                                               setBitST killBits (if replacesTerm then fRn.term else memoRn.term)
                                               nds1 <- mapListST (\nd => do
                                                 k <- testBitST killBits nd.nodeId
@@ -151,8 +149,7 @@ tryOneMemoST g dag rLim rCap nm rm useTbl mR si mId = do
                                                                   else n1))
                                                           (pure n1)
                                                       _ => pure n1
-                                                    isP <- containsST pSubTbl n2.nodeId
-                                                    pure (if n2.home == memoR && not isP then { home := fNd.home } n2 else n2))
+                                                    pure (if n2.home == memoR then { home := fNd.home } n2 else n2))
                                                   pure (case mRetVal of
                                                           Just retVal =>
                                                             { src := map (\sv => if sv == fNd.nodeId then retVal else sv) nd1.src } nd1
@@ -162,10 +159,10 @@ tryOneMemoST g dag rLim rCap nm rm useTbl mR si mId = do
                                                     else
                                                       let rn0 = if rn.parent == Just memoR then { parent := Just fNd.home } rn else rn
                                                           rn1 = if rn0.rgnId == fNd.home
-                                                                  then { stmts := spliceReplace fi memoRn.stmts rn0.stmts
-                                                                       , term  := if replacesTerm then memoRn.term else rn0.term } rn0
+                                                                  then { term := if replacesTerm then memoRn.term else rn0.term }
+                                                                       (spliceRegion fi memoRn rn0)
                                                                   else rn0
-                                                      in Just (if rn1.rgnId == mR then { stmts := filter (/= mId) rn1.stmts } rn1 else rn1)) g.regions
+                                                      in Just (if rn1.rgnId == mR then retainBindings rn1 (filter (/= mId) rn1.stmts) else rn1)) g.regions
                                               pure (Just ({ nodes := nds1, regions := rgs1 } g)))))))
                           _ => pure Nothing)
                     _ => pure Nothing
@@ -189,12 +186,12 @@ inlineNonEscapingMemosST fg0 =
         -- Compute transfer evidence once for this graph, before any splice.
         let dag = any (\rn => rn.kind == RgnJoin) g.regions && acyclicTransfers g
             rLim = S (length g.regions)
-            rCap = maxRgnCapI g.regions
-            nCap = maxNodeCapI g.nodes
+            rCap = regionCapacity g
+            nCap = definitionCapacity g
         nm        <- loadNodeTblST g.nodes
         rm        <- loadRgnTblST g.regions
-        -- Jumps can reach a region without a declaration edge. Count every
-        -- operand before deleting a definition, including uses in dead code.
+        -- Count every operand before deleting a definition, including
+        -- uses in dead code.
         useTbl    <- newSTTable nCap
         forEachST g.nodes (\nd => forEachST nd.src (\sv =>
           modifyST useTbl sv (\cur => Just (case cur of Nothing => (1, nd.nodeId); Just (c, _) => (S c, nd.nodeId)))))

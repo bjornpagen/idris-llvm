@@ -4,12 +4,10 @@
 ||| (`memoizePureCafs`) backed by flat O(1) `Linear.ST` tables and bitsets.
 module UOp.Pass.InlineCaf
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
-import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
@@ -83,16 +81,17 @@ tableBuilderNode : UOpNode -> Bool
 tableBuilderNode nd = case nd.instr of
   InstAlloc AllocIOArray => case nd.ty of TIOArray _ => True; _ => False
   InstCon _ _ holes => holes == 0
-  _ => elem nd.op [OpParam, OpConst, OpAlu, OpCast, OpWhere, OpField, OpTag,
-                   OpJoin, OpLoop, OpJump, OpSwitch, OpCall, OpTailCall, OpReturn, OpStore]
+  _ => elem nd.op [OpConst, OpAlu, OpCast, OpWhere, OpField, OpTag,
+                   OpJump, OpSwitch, OpCall, OpTailCall, OpReturn, OpStore]
 
 -- Only tag inspection and projection followed by indexing or length are
 -- observations. A tail call, a forwarded alias or any other use disqualifies
 -- the producer globally, including when it has another read-only caller.
-checkTableUses : STBitSet s -> List (Nat, UOpId) -> List UOpNode -> ST s ()
+checkTableUses : STBitSet s -> List (Nat, UOpId) -> FnGraph -> ST s ()
 checkTableUses _ [] _ = pure ()
-checkTableUses escaped calls nodes = do
-  let cap = maxNodeCapI nodes
+checkTableUses escaped calls fg = do
+  let cap = definitionCapacity fg
+      nodes = fg.nodes
   badSlots <- newSTBitSet cap
   badRoots <- newSTBitSet cap
   forEachST nodes (\nd => unlessST (readsSlot nd) (forEachST nd.src (setBitST badSlots)))
@@ -121,7 +120,7 @@ isLoopKind _             = False
 
 buildInLoopRgnBitsST : FnGraph -> ST s (STBitSet s)
 buildInLoopRgnBitsST fg = do
-  let rCap = maxRgnCapI fg.regions
+  let rCap = regionCapacity fg
       rLim = S (length fg.regions)
   rm     <- loadRgnTblST fg.regions
   inLoop <- newSTBitSet rCap
@@ -158,9 +157,8 @@ computeInCycleBitsST edges = do
       _ => forEachST component (setBitST inCycle))
   pure inCycle
 
-isWaitOrFork : UOpNode -> Bool
-isWaitOrFork nd =
-  nd.op == OpWait ||
+isForkCall : UOpNode -> Bool
+isForkCall nd =
   case (nd.op, nd.arg) of
     (OpExtCall, ArgExtSym sid nm) =>
       case resolveBuiltinSym sid nm of
@@ -185,15 +183,13 @@ alreadyMemoized fg =
 
 cafBodyOk : Bool -> FnGraph -> Bool
 cafBodyOk table fg =
-  let bad = any (\nd =>
-              (nd.flags .&. nfGpuKernelBit) /= 0 ||
-              (isBlockOp nd.op && nd.op /= OpMemoDelay && nd.op /= OpLoop
+  let bad = isGpuKernelFn fg || any (\nd =>
+              (isBlockOp nd.op && nd.op /= OpMemoDelay
                 && not (table && nd.instr == InstAlloc AllocIOArray)) ||
               nd.op == OpLoad || nd.op == OpStore || nd.op == OpExchange ||
-              nd.op == OpBarrier || nd.op == OpShuffle || nd.op == OpAsyncCopy) fg.nodes
-      work = any (\nd =>
-              nd.op == OpCall || nd.op == OpTailCall || nd.op == OpLoop ||
-              nd.op == OpExtCall) fg.nodes
+              nd.op == OpBarrier || nd.op == OpShuffle) fg.nodes
+      work = any (\r => r.kind == RgnLoop) fg.regions ||
+             any (\nd => isCallNode nd || nd.op == OpExtCall) fg.nodes
   in not bad && work
 
 fnHasLocalImpure : TypeEnv -> FnGraph -> Bool
@@ -202,7 +198,6 @@ fnHasLocalImpure tenv fg = any nodeImpure fg.nodes
     nodeImpure : UOpNode -> Bool
     nodeImpure nd =
       case nd.op of
-        OpWait     => True
         OpApply    => True
         OpDrop     => hasEffectfulDrop tenv nd.ty
         OpExtCall  =>
@@ -223,16 +218,16 @@ wrapCaf fg0 =
                   case lookupRegion r g.regions >>= (\rn => lookupNode rn.term g.nodes) of
                     Just tn => demoteTailCall tn r g
                     Nothing => g) fg1 sub
-      newRoot = maxRgnCapI fg2.regions
-      mId     = maxNodeCapI fg2.nodes
+      newRoot = regionCapacity fg2
+      mId     = definitionCapacity fg2
       fId     = S mId
       rId     = S fId
       mNd     = (mkStmtNode mId 0 (TMemo fg2.retTy) newRoot [] (InstMemoDelay True oldRoot)).node
       fNd     = (mkStmtNode fId 0 fg2.retTy newRoot [mId] (InstMemoForce MemoShared (MkLoc "" 0 0))).node
       rNd     = (mkTermNode rId 0 TUnit newRoot [fId] InstReturn).node
-      rootRgn = mkRootRegion newRoot [] [mId, fId] rId
+      rootRgn = MkRegionNode newRoot Nothing RgnFnBody [] [] [mId, fId] rId
       rgs'    = map (\rn => if rn.rgnId == oldRoot
-                              then mkChildRegion rn.rgnId newRoot RgnMemo rn.params rn.stmts rn.term
+                              then { parent := Just newRoot, kind := RgnMemo } rn
                               else rn) fg2.regions ++ [rootRgn]
   in { root := newRoot, nodes := fg2.nodes ++ [mNd, fNd, rNd], regions := rgs' } fg2
 
@@ -241,8 +236,8 @@ wrapCaf fg0 =
 public export
 memoizePureCafs : TypeEnv -> UIRModule -> (UIRModule, Nat)
 memoizePureCafs tenv mod =
-  let (hasForkOrWait, hasCand) = scanQuick mod.fns False False
-  in if null mod.fns || hasForkOrWait || not hasCand then (mod, 0)
+  let (hasFork, hasCand) = scanQuick mod.fns False False
+  in if null mod.fns || hasFork || not hasCand then (mod, 0)
      else runST (\s => do
        let nFns      = length mod.fns
            fnNameMap = buildNameIdx 0 mod.fns smEmpty
@@ -283,7 +278,7 @@ memoizePureCafs tenv mod =
                    whenST inL (setBitST inLoop ci))
                _ => pure ()))
          calls <- readSTRef tableCalls
-         checkTableUses escaped calls fg.nodes
+         checkTableUses escaped calls fg
          tgts <- toListSTVec tgtsVec
          writeIdTable edges u tgts)
        inCycle  <- computeInCycleBitsST edges
@@ -375,7 +370,7 @@ memoizePureCafs tenv mod =
     scanQuick : List FnGraph -> Bool -> Bool -> (Bool, Bool)
     scanQuick [] fw cand = (fw, cand)
     scanQuick (fg :: rest) fw cand =
-      let fw1   = fw || any isWaitOrFork fg.nodes
+      let fw1   = fw || any isForkCall fg.nodes
           cand1 = cand || (null fg.params && fg.fnName /= mod.entryName && fg.retTy /= TUnit && not (null fg.regions))
       in if fw1 then (True, cand1) else scanQuick rest fw1 cand1
 

@@ -65,10 +65,10 @@ record OrigST (0 s : Type) where
 public export
 mkOrigST : FnGraph -> ST s (OrigST s)
 mkOrigST fg = do
-  let nCap = maxNodeCap fg.nodes
-      rCap = maxRgnCap fg.regions
-  nt <- loadNodeTableST fg.nodes
-  rt <- loadRgnTableST fg.regions
+  let nCap = definitionCapacity fg
+      rCap = regionCapacity fg
+  nt <- loadNodeTblST fg.nodes
+  rt <- loadRgnTblST fg.regions
   ct <- newSTTable rCap
   forEachST (reverse fg.regions) (\rn =>
     whenJustST rn.parent (\p => modifyST ct p (\cur => Just (rn.rgnId :: fromMaybe [] cur))))
@@ -113,7 +113,7 @@ liftOneLambdaST nextFnIdx origTbl lamsTbl famsTbl rMap nMap stk subRVec subNVec 
       mFam <- lookupST famsTbl site.closId
       case (mSt, mFam) of
         (Just st, Just fam) => do
-          vis <- newSTBitSet (maxRgnCap st.graph.regions)
+          vis <- newSTBitSet (regionCapacity st.graph)
           subRgns <- collectLiveSubtreeST st site.bodyRgn vis stk subRVec
           clearSTVec subNVec
           forEachST subRgns (\r => do

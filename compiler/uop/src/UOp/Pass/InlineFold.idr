@@ -6,6 +6,7 @@ module UOp.Pass.InlineFold
 
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
@@ -58,8 +59,9 @@ foldLocalConFieldsST sumTbl fg0 =
     (pure (fg0, False))
     (do gRef    <- newSTRef fg0
         anyPRef <- newSTRef False
-        let nCap = maxNodeCapI fg0.nodes
-            rCap = maxRgnCapI fg0.regions
+        let nCap = definitionCapacity fg0
+            rCap = regionCapacity fg0
+            args = indexArgs fg0.regions
         nm      <- newSTTable nCap
         rm      <- newSTTable rCap
         subst   <- newSTTable nCap
@@ -91,14 +93,15 @@ foldLocalConFieldsST sumTbl fg0 =
                           Nothing => pure Nothing
                           Just base => do
                             mbnd <- lookupST nm base
-                            case mbnd of
-                              Nothing => pure Nothing
-                              Just bnd => do
-                                let bHasMask = case (bnd.op, bnd.arg) of
-                                                 (OpCon, ArgCon _ _ m) => m /= 0
-                                                 _ => False
-                                dom <- isRgnDescendantST rLim rm nd.home bnd.home
-                                pure (if bnd.ty == nd.ty && dom && not bHasMask then Just base else Nothing)))
+                            let def = case mbnd of
+                                  Nothing => map (\(r, _, a) => Argument r a) (SM.lookup base args)
+                                  Just node => Just (Result node)
+                            Just b <- pure def | Nothing => pure Nothing
+                            let bHasMask = case mbnd of
+                                  Just node => case node.instr of InstCon _ _ m => m /= 0; _ => False
+                                  _ => False
+                            dom <- isRgnDescendantST rLim rm nd.home (defHome b)
+                            pure (if defTy b == nd.ty && dom && not bHasMask then Just base else Nothing)))
               _ => pure Nothing
             case etaBase of
               Just base => do
@@ -142,7 +145,7 @@ foldLocalConFieldsST sumTbl fg0 =
             rgs' <- ifST (not hasEr) (pure g.regions) (
                       mapListST (\rn => do
                         st' <- filterListST (\u => do e <- testBitST erased u; pure (not e)) rn.stmts
-                        pure ({ stmts := st' } rn)) g.regions)
+                        pure (retainBindings rn st')) g.regions)
             writeSTRef gRef ({ nodes := nds', regions := rgs' } g)
             pure True))
         gOut <- readSTRef gRef; anyP <- readSTRef anyPRef
@@ -156,8 +159,8 @@ foldConstSwitchesST fg0 =
   ifST (not (any (\nd => nd.op == OpSwitch) fg0.nodes)) (pure (fg0, False)) (do
     gRef    <- newSTRef fg0
     anyCRef <- newSTRef False
-    nm      <- newSTTable (maxNodeCapI fg0.nodes)
-    rm      <- newSTTable (maxRgnCapI fg0.regions)
+    nm      <- newSTTable (definitionCapacity fg0)
+    rm      <- newSTTable (regionCapacity fg0)
     whileFuelST (S (length fg0.regions)) (do
       g <- readSTRef gRef
       clearST nm; clearST rm
@@ -176,7 +179,7 @@ foldConstSwitchesST fg0 =
                   let chosen = lookupSwitchArm arms defR kv
                   whenST (chosen /= rn.rgnId && chosen /= g.root) (do
                     mcr <- lookupST rm chosen
-                    whenJustST mcr (\cr => whenST (null cr.params) (writeSTRef foundRef (Just (rn, cr))))))
+                    whenJustST mcr (\cr => whenST (null cr.args) (writeSTRef foundRef (Just (rn, cr))))))
               _ => pure ())))
       mf <- readSTRef foundRef
       case mf of
@@ -187,7 +190,7 @@ foldConstSwitchesST fg0 =
                        if nd.nodeId == rn.term then mkUnitTombstoneNode nd.nodeId rn.rgnId
                        else if nd.home == chosen then { home := rn.rgnId } nd
                        else nd) g.nodes
-              rn'  = { stmts := rn.stmts ++ cr.stmts, term := cr.term } rn
+              rn'  = appendRegion rn cr
               rgs' = mapMaybe (\r =>
                        if r.rgnId == chosen then Nothing
                        else if r.rgnId == rn.rgnId then Just rn'

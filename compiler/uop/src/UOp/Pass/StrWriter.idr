@@ -17,6 +17,7 @@ import UOp.Op
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
+import UOp.Pass.InlineUtil
 import UOp.Pass.Rewrite
 import UOp.Pass.STTables
 
@@ -37,26 +38,20 @@ public export 0 strFreezeRetTyOk : (builtinExtSym SymStrFreeze).ret = TStr; strF
 
 record SwST (0 s : Type) where
   constructor MkSwST
-  fnName : String; params : List (Ty, OwnershipMode); root : RegionId
+  fnName : String; root : RegionNode
   nextId : STRef s UOpId; rgnCap : Nat; nodes : STNatMap s UOpNode; rgns : STNatMap s RegionNode
 
-loadSwST : FnGraph -> ST s (SwST s)
-loadSwST fg = do
-  let nCap = foldl (\m, nd => max m (S nd.nodeId)) (length fg.nodes) fg.nodes
-      rCap = foldl (\m, rn => max m (S rn.rgnId)) (S fg.root) fg.regions
+loadSwST : FnGraph -> RegionNode -> ST s (SwST s)
+loadSwST fg root = do
+  let nCap = definitionCapacity fg
+      rCap = regionCapacity fg
   nodes <- newSTNatMap nCap; rgns <- newSTNatMap rCap; nextRef <- newSTRef nCap
   forEachST fg.nodes (\nd => insertNatMap nodes nd.nodeId nd)
   forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
-  pure (MkSwST fg.fnName fg.params fg.root nextRef rCap nodes rgns)
+  pure (MkSwST fg.fnName root nextRef rCap nodes rgns)
 
 allocSwIdST : SwST s -> ST s UOpId
 allocSwIdST g = do nid <- readSTRef g.nextId; writeSTRef g.nextId (S nid); pure nid
-
-addSwParamST : SwST s -> Ty -> RegionId -> Nat -> OwnershipMode -> ST s UOpId
-addSwParamST g ty home slot mode = do
-  nid <- allocSwIdST g
-  insertNatMap g.nodes nid (mkParamNode nid ty home slot mode).node
-  pure nid
 
 addSwStmtST : SwST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
               {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> ST s UOpId
@@ -87,26 +82,21 @@ resolveSwAliasST (S k) mp u = do
 remapListST : Nat -> STNatMap s UOpId -> List UOpId -> ST s (List UOpId)
 remapListST _ _ [] = pure []; remapListST fuel mp (u :: us) = do u' <- resolveSwAliasST fuel mp u; map (u' ::) (remapListST fuel mp us)
 
-strPutSymForNodeST : STNatMap s UOpNode -> UOpId -> ST s ExtSym
-strPutSymForNodeST nodes pid = do
-  mp <- lookupNatMap nodes pid
-  pure (builtinExtSym (fromMaybe SymStrPutS (mp >>= (\p => strPutSymForTy p.ty))))
-
 ||| Emit a chain of fixed-arity `OpExtCall SymStrPut* [bld, piece]` statements.
 ||| If `mReuseUid` is `Just uid` and `parts` is non-empty, the final node reuses `uid`
 ||| so downstream references stay intact without remapping.
 emitStrPutChainST : SwST s -> RegionId -> Bits16 -> UOpId -> List UOpId -> Maybe UOpId -> ST s (UOpId, List UOpId)
 emitStrPutChainST _ _ _ bIn [] _ = pure (bIn, [])
 emitStrPutChainST g rid fl bIn [p] (Just uid) = do
-  sym <- strPutSymForNodeST g.nodes p
+  let sym = builtinExtSym SymStrPutS
   insertNatMap g.nodes uid (mkStmtNode uid fl TBuilder rid [bIn, p] (InstExtCall sym.symId sym.name)).node
   pure (uid, [uid])
 emitStrPutChainST g rid fl bIn [p] Nothing = do
-  sym <- strPutSymForNodeST g.nodes p
+  let sym = builtinExtSym SymStrPutS
   nid <- addSwStmtST g 0 TBuilder rid [bIn, p] (InstExtCall sym.symId sym.name)
   pure (nid, [nid])
 emitStrPutChainST g rid fl bIn (p :: ps) mReuse = do
-  sym <- strPutSymForNodeST g.nodes p
+  let sym = builtinExtSym SymStrPutS
   nid <- addSwStmtST g 0 TBuilder rid [bIn, p] (InstExtCall sym.symId sym.name)
   (lastId, restIds) <- emitStrPutChainST g rid fl nid ps mReuse
   pure (lastId, nid :: restIds)
@@ -115,9 +105,6 @@ spliceStmt : UOpId -> List UOpId -> List UOpId -> List UOpId
 spliceStmt _ _ [] = []
 spliceStmt target repl (s :: ss) = if s == target then repl ++ ss else s :: spliceStmt target repl ss
 
-nthList : Nat -> List a -> Maybe a; nthList _ [] = Nothing; nthList Z (x :: _) = Just x; nthList (S k) (_ :: xs) = nthList k xs
-setNth : Nat -> a -> List a -> List a; setNth _ _ [] = []; setNth Z v (_ :: xs) = v :: xs; setNth (S k) v (x :: xs) = x :: setNth k v xs
-splitAtList : Nat -> List a -> (List a, List a); splitAtList Z xs = ([], xs); splitAtList _ [] = ([], []); splitAtList (S k) (x :: xs) = let (l, r) = splitAtList k xs in (x :: l, r)
 isNamedCall : Op -> String -> UOpNode -> Bool; isNamedCall op nm nd = nd.op == op && case nd.arg of ArgCall _ cn => cn == nm; _ => False
 
 uniqueFnNameSet : SortedSet String -> Nat -> String -> String
@@ -127,32 +114,29 @@ uniqueFnNameSet used bound base = if not (contains base used) then base else go 
 
 isSimpleSwitchTree : FnGraph -> Bool
 isSimpleSwitchTree fg =
-  fg.retTy == TStr && not (null fg.regions) && chkN 0 fg.nodes && chkR 0 fg.regions && fg.root < length fg.regions
-  && all (\rn => (rn.kind == RgnFnBody || rn.kind == RgnSwitchArm) && (rn.rgnId == fg.root || null rn.params)) fg.regions
-  && all (\nd => elem nd.op [ OpConst, OpParam, OpAlu, OpCast, OpWhere, OpSwitch, OpReturn, OpCall, OpTailCall, OpGuard
+  fg.retTy == TStr && not (null fg.regions)
+  && all (\rn => null rn.decls && (rn.kind == RgnFnBody || rn.kind == RgnSwitchArm)
+                 && (rn.rgnId == fg.root || null rn.args)) fg.regions
+  && all (\nd => elem nd.op [ OpConst, OpAlu, OpCast, OpWhere, OpSwitch, OpReturn, OpCall, OpTailCall, OpGuard
                             , OpCrash, OpUnreachable, OpCon, OpField, OpTag, OpExtCall, OpMemoForce, OpArrayIndex, OpArrayView ]) fg.nodes
-  where
-    chkN : Nat -> List UOpNode -> Bool; chkN _ [] = True; chkN i (n :: ns) = n.nodeId == i && chkN (S i) ns
-    chkR : Nat -> List RegionNode -> Bool; chkR _ [] = True; chkR i (r :: rs) = r.rgnId == i && chkR (S i) rs
 
-buildWrapper : String -> List (Ty, OwnershipMode) -> Nat -> String -> Maybe Nat -> FnGraph
-buildWrapper origName origParams swIdx swName accIdx =
-  let (pIds, nodesP) = mkParams 0 origParams
-      b0Id = length nodesP; b0 = (mkPureNode b0Id 0 TBuilder 0 [] (InstConst CEmptyBuilder)).node
+buildWrapper : String -> List BlockArg -> Nat -> String -> Maybe Nat -> FnGraph
+buildWrapper origName params swIdx swName accIdx =
+  let pIds = map argId params
+      b0Id = foldl (\n, p => max n (S p.argId)) 0 params
+      b0 = (mkPureNode b0Id 0 TBuilder 0 [] (InstConst CEmptyBuilder)).node
       putS = builtinExtSym SymStrPutS
-      (stmts0, args, nodes1) =
-        case accIdx >>= (\ai => map (ai,) (nthList ai pIds)) of
-          Just (ai, pAcc) => let b1Id = S b0Id in ([b1Id], setNth ai b1Id pIds, nodesP ++ [b0, (mkStmtNode b1Id 0 TBuilder 0 [b0Id, pAcc] (InstExtCall putS.symId putS.name)).node])
-          Nothing => ([], b0Id :: pIds, nodesP ++ [b0])
-      bOutId = length nodes1; frz = builtinExtSym SymStrFreeze; sId = S bOutId; retId = S sId
-      tailN = [ (mkStmtNode bOutId 0 TBuilder 0 args (InstCall swIdx swName)).node
-              , (mkStmtNode sId 0 TStr 0 [bOutId] (InstExtCall frz.symId frz.name)).node
-              , (mkTermNode retId 0 TUnit 0 [sId] InstReturn).node ]
-  in MkFnGraph origName origParams TStr 0 (nodes1 ++ tailN) [mkRootRegion 0 pIds (stmts0 ++ [bOutId, sId]) retId]
-  where
-    mkParams : Nat -> List (Ty, OwnershipMode) -> (List UOpId, List UOpNode)
-    mkParams _ [] = ([], [])
-    mkParams i ((t, m) :: rest) = let (ids, nds) = mkParams (S i) rest in (i :: ids, (mkParamNode i t 0 i m).node :: nds)
+      (args, start) = case accIdx >>= (\ai => map (ai,) (nthList ai pIds)) of
+        Just (ai, pAcc) =>
+          let b1Id = S b0Id
+              b1 = (mkStmtNode b1Id 0 TBuilder 0 [b0Id, pAcc] (InstExtCall putS.symId putS.name)).node
+          in (setNth ai b1Id pIds, [b0, b1])
+        Nothing => (b0Id :: pIds, [b0])
+      bOutId = b0Id + length start; frz = builtinExtSym SymStrFreeze; sId = S bOutId; retId = S sId
+      stmts = start ++ [ (mkStmtNode bOutId 0 TBuilder 0 args (InstCall swIdx swName)).node
+                       , (mkStmtNode sId 0 TStr 0 [bOutId] (InstExtCall frz.symId frz.name)).node ]
+      ret = (mkTermNode retId 0 TUnit 0 [sId] InstReturn).node
+  in MkFnGraph origName TStr 0 (stmts ++ [ret]) [MkRegionNode 0 Nothing RgnFnBody params [] (map (.nodeId) stmts) retId]
 
 -- Pass 1: Tail-recursive String accumulator lowering (`STBitSet` + `STVec`)
 
@@ -160,7 +144,7 @@ checkTailAccST : SwST s -> STBitSet s -> Nat -> UOpId -> ST s (Maybe (STBitSet s
 checkTailAccST g inSt accIdx accId = do
   nCap <- readSTRef g.nextId; chain <- newSTBitSet nCap; cats <- newSTBitSet nCap; stk <- newSTVec g.rgnCap
   cntRef <- newSTRef (the Nat 0); okRef <- newSTRef True; curBRef <- newSTRef accId
-  setBitST chain accId; _ <- pushSTVec stk (g.root, accId)
+  setBitST chain accId; _ <- pushSTVec stk (g.root.rgnId, accId)
   whileFuelST (S g.rgnCap) (do
     True <- readSTRef okRef | False => pure False
     Just (rid, curB0) <- popSTVec stk | Nothing => pure False
@@ -186,7 +170,7 @@ checkTailAccST g inSt accIdx accId = do
       InstReturn => whenST (tn.src /= [curB]) (writeSTRef okRef False)
       InstTailCall _ _ => do
         ob <- otherUses 0 tn.src chain
-        whenST (not (isNamedCall OpTailCall g.fnName tn && length tn.src == length g.params && nthList accIdx tn.src == Just curB && not ob)) (writeSTRef okRef False)
+        whenST (not (isNamedCall OpTailCall g.fnName tn && length tn.src == length g.root.args && nthList accIdx tn.src == Just curB && not ob)) (writeSTRef okRef False)
       InstSwitch arms def => case tn.src of
         [scrut] => do bad <- testBitST chain scrut
                       ifST bad (writeSTRef okRef False) (forEachST (switchEntries arms def) (\(ar, _) => do _ <- pushSTVec stk (ar, curB); pure ()))
@@ -211,11 +195,12 @@ tryLowerTailAcc : SortedSet String -> Nat -> Nat -> FnGraph -> Maybe (FnGraph, F
 tryLowerTailAcc usedNames nameBound swIdx fg =
   if any (isNamedCall OpCall fg.fnName) fg.nodes || not (any (isNamedCall OpTailCall fg.fnName) fg.nodes) then Nothing
   else runST (\s => do
-    g <- loadSwST {s} fg; nCap <- readSTRef g.nextId
-    Just rootR <- lookupNatMap g.rgns g.root | Nothing => pure Nothing
+    Just rootR <- pure (fastRootRegion fg) | Nothing => pure Nothing
+    g <- loadSwST {s} fg rootR
+    nCap <- readSTRef g.nextId
     inSt <- newSTBitSet nCap
     forEachST fg.regions (\rn => do setBitST inSt rn.term; forEachST rn.stmts (setBitST inSt))
-    tryParams g inSt 0 fg.params rootR.params)
+    tryParams g inSt 0 rootR.args)
   where
     rewriteTailAccStmts : SwST s -> STBitSet s -> STNatMap s UOpId -> RegionId -> List UOpId -> ST s (List UOpId)
     rewriteTailAccStmts _ _ _ _ [] = pure []
@@ -235,18 +220,18 @@ tryLowerTailAcc usedNames nameBound swIdx fg =
               [] => map (sid ::) (rewriteTailAccStmts g cats aliasMap rid rest))
         (map (sid ::) (rewriteTailAccStmts g cats aliasMap rid rest))
 
-    tryParams : SwST s -> STBitSet s -> Nat -> List (Ty, OwnershipMode) -> List UOpId -> ST s (Maybe (FnGraph, FnGraph, String))
-    tryParams g inSt accIdx ((pty, _) :: ps) (accId :: rps) =
-      ifST (pty /= TStr) (tryParams g inSt (S accIdx) ps rps) (do
-        Just cats <- checkTailAccST g inSt accIdx accId | Nothing => tryParams g inSt (S accIdx) ps rps
+    tryParams : SwST s -> STBitSet s -> Nat -> List BlockArg -> ST s (Maybe (FnGraph, FnGraph, String))
+    tryParams g inSt accIdx (a :: ps) =
+      ifST (a.argTy /= TStr) (tryParams g inSt (S accIdx) ps) (do
+        Just cats <- checkTailAccST g inSt accIdx a.argId | Nothing => tryParams g inSt (S accIdx) ps
         let swName = uniqueFnNameSet usedNames nameBound (fg.fnName ++ "__sw")
         nCap <- readSTRef g.nextId
         aliasMap <- newSTNatMap nCap
-        Just accNd <- lookupNatMap g.nodes accId | Nothing => pure Nothing
-        insertNatMap g.nodes accId ({ ty := TBuilder, instr := InstParam accIdx Owned } accNd)
+        let acc = { argTy := TBuilder, argMode := Owned } a
         forEachST fg.regions (\rn => do
           newStmts <- rewriteTailAccStmts g cats aliasMap rn.rgnId rn.stmts
-          insertNatMap g.rgns rn.rgnId ({ stmts := newStmts } rn))
+          let body = if rn.rgnId == fg.root then { args $= setNth accIdx acc } rn else rn
+          insertNatMap g.rgns rn.rgnId ({ stmts := newStmts } body))
         allN <- valuesNatMap g.nodes
         forEachST allN (\nd => do
           src' <- remapListST nCap aliasMap nd.src
@@ -255,9 +240,9 @@ tryLowerTailAcc usedNames nameBound swIdx fg =
           insertNatMap g.nodes nd.nodeId nd2)
         cleanNodes <- valuesNatMap g.nodes
         cleanRgns  <- valuesNatMap g.rgns
-        let sw = MkFnGraph swName (setNth accIdx (TBuilder, Owned) fg.params) TBuilder g.root cleanNodes cleanRgns
-        pure (Just (buildWrapper fg.fnName fg.params swIdx swName (Just accIdx), sw, swName)))
-    tryParams _ _ _ _ _ = pure Nothing
+        let sw = MkFnGraph swName TBuilder fg.root cleanNodes cleanRgns
+        pure (Just (buildWrapper fg.fnName g.root.args swIdx swName (Just accIdx), sw, swName)))
+    tryParams _ _ _ _ = pure Nothing
 
 -- Pass 2: Self-recursive `SymStrConcat` lowering (`STIdTable` + `STWorklist VisitOnce`)
 
@@ -276,33 +261,31 @@ splitOnSelfST nodes selfId srcs = go srcs [] where
 readyBeforeST : SwST s -> STNatMap s Nat -> Nat -> List UOpId -> ST s Bool
 readyBeforeST g stmtIdx sp parts = do
   cap <- readSTRef g.nextId
-  readyValuesST g.nodes cap (\u => map (map (< sp)) (lookupNatMap stmtIdx u)) parts
+  args <- argumentTableST cap [g.root]
+  readyValuesST g.nodes args cap (\u => map (map (< sp)) (lookupNatMap stmtIdx u)) parts
 
 tryLowerSelfRec : TypeEnv -> CallPermissions ->
                   SortedSet String -> Nat -> Nat -> FnGraph -> Maybe (FnGraph, FnGraph, String)
-tryLowerSelfRec tenv permit usedNames nameBound swIdx fg0 =
-  let origName = fg0.fnName; origParams = fg0.params; arity = length origParams
+tryLowerSelfRec tenv permit usedNames nameBound swIdx fg0 = do
+  rootR <- fastRootRegion fg0
+  let origName = fg0.fnName; arity = length rootR.args
       swName = uniqueFnNameSet usedNames nameBound (origName ++ "__sw")
-  in if not (any (\nd => isNamedCall OpCall origName nd && length nd.src == arity) fg0.nodes) then Nothing
+  if not (any (\nd => isNamedCall OpCall origName nd && length nd.src == arity) fg0.nodes) then Nothing
      else case runST (\s => do
-            g <- loadSwST {s} fg0
+            g <- loadSwST {s} fg0 rootR
             nCap <- readSTRef g.nextId; uses <- newSTIdTable nCap (the Nat 0); allN <- valuesNatMap g.nodes
             forEachST allN (\nd => forEachST nd.src (\u => modifyIdTable uses u S))
-            Just rootR <- lookupNatMap g.rgns g.root | Nothing => pure Nothing
-            forEachST rootR.params (\pid => do
-              Just pnd <- lookupNatMap g.nodes pid | Nothing => pure ()
-              case pnd.instr of InstParam idx m => insertNatMap g.nodes pid ({ instr := InstParam (S idx) m } pnd); _ => pure ())
-            bParam <- addSwParamST g TBuilder g.root 0 Owned
-            insertNatMap g.rgns g.root ({ params := bParam :: rootR.params } rootR)
+            bParam <- allocSwIdST g
+            insertNatMap g.rgns fg0.root ({ args $= (MkBlockArg bParam 0 TBuilder Owned ::) } rootR)
             allRgns <- valuesNatMap g.rgns; anyRecRef <- newSTRef False
             ok <- transformAll origName arity swName bParam uses anyRecRef g allRgns
             anyRec <- readSTRef anyRecRef
             let True = ok && anyRec | False => pure Nothing
             ns <- valuesNatMap g.nodes; rs <- valuesNatMap g.rgns
-            pure (Just (MkFnGraph swName ((TBuilder, Owned) :: origParams) TBuilder g.root ns rs))) of
+            pure (Just (MkFnGraph swName TBuilder fg0.root ns rs))) of
           Nothing => Nothing
           Just swRaw => let (swOpt, _) = dceAndCompactFn tenv permit swRaw
-                        in Just (buildWrapper origName origParams swIdx swName Nothing, swOpt, swName)
+                        in Just (buildWrapper origName rootR.args swIdx swName Nothing, swOpt, swName)
   where
     selfPosST : String -> Nat -> STNatMap s UOpNode -> Nat -> List UOpId -> ST s (Maybe (List Nat))
     selfPosST _ _ _ _ [] = pure (Just [])
@@ -350,17 +333,18 @@ tryLowerSelfRec tenv permit usedNames nameBound swIdx fg0 =
             [] => do
               emp <- isEmptyStrST g.nodes retV
               ifST emp (do insertNatMap g.nodes termId ({ src := [bP] } tn); pure True) (do
-                Just rv <- lookupNatMap g.nodes retV | Nothing => pure False
+                rv <- lookupNatMap g.nodes retV
                 uCnt <- readIdTableOr uses retV 0
-                ifST (isStrConcatNode rv && rv.home == rid && uCnt == 1)
-                  (do cl <- filterNonEmptyST g.nodes rv.src
+                ifST (maybe False (\n => isStrConcatNode n && n.home == rid && uCnt == 1) rv)
+                  (do Just cat <- pure rv | Nothing => pure False
+                      cl <- filterNonEmptyST g.nodes cat.src
                       ifST (null cl)
                         (do killSwNodeST g retV rid
                             insertNatMap g.nodes termId ({ src := [bP] } tn)
                             insertNatMap g.rgns rid ({ stmts := spliceStmt retV [] oldSt } rn); pure True)
-                        (do (_, chainIds) <- emitStrPutChainST g rid rv.flags bP cl (Just retV)
+                        (do (_, chainIds) <- emitStrPutChainST g rid cat.flags bP cl (Just retV)
                             insertNatMap g.rgns rid ({ stmts := spliceStmt retV chainIds oldSt } rn); pure True))
-                  (do sym <- strPutSymForNodeST g.nodes retV
+                  (do let sym = builtinExtSym SymStrPutS
                       bwId <- addSwStmtST g 0 TBuilder rid [bP, retV] (InstExtCall sym.symId sym.name)
                       insertNatMap g.nodes termId ({ src := [bwId] } tn); insertNatMap g.rgns rid ({ stmts := oldSt ++ [bwId] } rn); pure True))
             [sp] => do
@@ -379,7 +363,7 @@ tryLowerSelfRec tenv permit usedNames nameBound swIdx fg0 =
                   pure (Just (pre, post, not (null pre) || not (null post))))) | Nothing => pure False
               True <- readyBeforeST g stmtIdx sp pre | False => pure False
               whenST didRec (writeSTRef anyRecRef True)
-              let (beforeSp, _ :: remSt) = splitAtList sp oldSt | (_, []) => pure False
+              let (beforeSp, _ :: remSt) = splitAtN sp oldSt | (_, []) => pure False
               (bIn, newStPre) <- ifST (null pre) (pure (bP, beforeSp)) (do
                 (wId, preIds) <- emitStrPutChainST g rid 0 bP pre Nothing; pure (wId, beforeSp ++ preIds))
               let trailing = filter (/= retV) remSt

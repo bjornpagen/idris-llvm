@@ -46,7 +46,7 @@ pruneDeadCapturesFn fg =
   let edges = totalCaptureEdges fg
   in if edges == 0 then fg
      else runST (\s => do
-       rgnTbl <- loadRgnTableST {s} fg.regions
+       rgnTbl <- loadRgnTblST {s} fg.regions
        used <- newSTBitSet (definitionCapacity fg)
        nodes <- newSTRef fg.nodes
        changed <- newSTRef False
@@ -63,7 +63,7 @@ pruneDeadCapturesFn fg =
                nPar = length br.args
            ifST (nSrc == 0 || nPar < nSrc || (nd.op == OpMemoDelay && nPar /= nSrc)) (pure nd) $ do
              let (args, captures) = splitAtN (minus nPar nSrc) br.args
-             live <- filterListST (\(_, a) => testBitST used a.argId) (zipPairs nd.src captures)
+             live <- filterListST (\(_, a) => testBitST used a.argId) (zip nd.src captures)
              ifST (length live == nSrc) (pure nd) $ do
                insertST rgnTbl body ({ args := args ++ map Builtin.snd live } br)
                writeSTRef step True
@@ -193,7 +193,7 @@ collectPlan mod = runST (\s => do
     forEachST fg.nodes (\nd => markClosIdsTyST closIdTbl nd.ty)
     whenST (fnHasLamOrApply fg) (do
       nm <- definitionTableST fg
-      rm <- loadRgnTableST fg.regions
+      rm <- loadRgnTblST fg.regions
       let rLim = length fg.regions
       forEachST fg.nodes (\nd =>
         case nd.instr of

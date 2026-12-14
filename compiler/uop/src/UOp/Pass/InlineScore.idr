@@ -66,23 +66,16 @@ uniqueParamAlwaysLiveAtExitST nm rgns pId pSumId = do
   anyRet <- readSTRef retRef
   pure (ok && anyRet)
 
-findIdxOf : UOpId -> Nat -> List UOpId -> Maybe Nat
-findIdxOf _ _ [] = Nothing
-findIdxOf u i (x :: xs) = if x == u then Just i else findIdxOf u (S i) xs
-
 findSwitchParamST : STTable s UOpNode -> RegionNode -> Maybe UOpNode -> ST s (Maybe Nat)
 findSwitchParamST _ _ Nothing = pure Nothing
 findSwitchParamST nm root (Just tn) =
   case (tn.op, tn.arg, tn.src) of
     (OpSwitch, ArgSwitch _ _, [sc]) => do
-      pureSt <- allListST (\s => do mn <- lookupST nm s; pure (maybe False (\n => opRole n.op == RolePure) mn)) root.stmts
-      ifST (not pureSt) (pure Nothing) (do
-        msn <- lookupST nm sc
-        pure (case msn of
-                Just sn => case (sn.op, sn.src) of
-                             (OpTag, [p]) => findIdxOf p 0 root.params
-                             _            => Nothing
-                Nothing => Nothing))
+      -- Peeling a known arm may discard only the discriminant itself.
+      True <- pure (root.stmts == [sc] && null root.decls) | False => pure Nothing
+      Just sn <- lookupST nm sc | Nothing => pure Nothing
+      (InstTag, [p]) <- pure (sn.instr, sn.src) | _ => pure Nothing
+      pure (map fst (parameterAt root p))
     _ => pure Nothing
 
 public export
@@ -91,16 +84,17 @@ classifyFnST fg =
   case fastRootRegion fg of
     Nothing => pure emptyInlineInfo
     Just root => do
-      nm          <- newSTTable (maxNodeCapI fg.nodes)
+      let loop = any (\r => r.kind == RgnLoop) fg.regions
+      nm          <- newSTTable (definitionCapacity fg)
       suBlockRef  <- newSTRef False
       mfRef       <- newSTRef False
       exitRef     <- newSTRef False
-      joinRef     <- newSTRef False
-      anyBlockRef <- newSTRef False
-      leafOkRef   <- newSTRef True
+      joinRef     <- newSTRef (any (\r => r.kind == RgnJoin) fg.regions)
+      anyBlockRef <- newSTRef loop
+      leafOkRef   <- newSTRef (not loop)
       ncdCntRef   <- newSTRef (the Nat 0)
-      delOthRef   <- newSTRef False
-      nNodesRef   <- newSTRef (the Nat 0)
+      delOthRef   <- newSTRef loop
+      nNodesRef   <- newSTRef (foldl (\n, r => n + length r.args + length r.decls) 0 fg.regions)
       forEachST fg.nodes (\nd => do
         insertST nm nd.nodeId nd
         modifySTRef nNodesRef S
@@ -118,7 +112,7 @@ classifyFnST fg =
           (writeSTRef suBlockRef True)
         whenST (op == OpMemoForce) (writeSTRef mfRef True)
         whenST (op == OpReturn || op == OpTailCall) (writeSTRef exitRef True)
-        whenST (op == OpJoin || op == OpJump) (writeSTRef joinRef True)
+        whenST (op == OpJump) (writeSTRef joinRef True)
         whenST blk (writeSTRef anyBlockRef True)
         whenST nonLeaf (writeSTRef leafOkRef False)
         whenST isNCD (modifySTRef ncdCntRef S)
@@ -128,15 +122,11 @@ classifyFnST fg =
       let helper = isHelperName fg.fnName
           nRgns  = length fg.regions
       rebuildsRef <- newSTRef False
-      piRef       <- newSTRef (the Nat 0)
-      forEachST fg.params (\(ty, mode) => do
-        pi <- readSTRef piRef; writeSTRef piRef (S pi)
-        case (mode, ty) of
+      forEachST root.args (\a =>
+        case (a.argMode, a.argTy) of
           (Unique, TSum sid) => do
             liveLeaf <- ifST (not leafOk) (pure False) (
-              case nthList pi root.params of
-                Just pid => uniqueParamAlwaysLiveAtExitST nm fg.regions pid sid
-                Nothing  => pure False)
+              uniqueParamAlwaysLiveAtExitST nm fg.regions a.argId sid)
             unlessST liveLeaf (do
               writeSTRef rebuildsRef True
               unlessST (helper && nRgns <= 12 && nNodes <= 120) (writeSTRef suBlockRef True))
@@ -166,7 +156,7 @@ classifyFnST fg =
           tinyLam1   = ok1Rgn && ret1 && isLamHelperName fg.fnName && length root.stmts <= 4
           tinyDel    = not hasSuBlock && not delOth && ncdCnt == 1 && nRgns == 2 && nNodes <= 12
                        && (case rv0 of Just r => r.op == OpMemoDelay; Nothing => False)
-          noNonRootPs = not hasJoin && all (\rn => rn.rgnId == fg.root || null rn.params) fg.regions
+          noNonRootPs = not hasJoin && all (\rn => rn.rgnId == fg.root || null rn.args) fg.regions
           leafTinySw  = leafOk && not rebuildsU && noNonRootPs && nRgns >= 2 && nRgns <= 8 && nNodes <= 40
           singleUseSw = not hasSuBlock && not anyBlock && noNonRootPs && hasExit
                         && nRgns >= 2 && nRgns <= 16 && nNodes <= 80 && (leafOk || helper)

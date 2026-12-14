@@ -63,6 +63,37 @@ splitAtN _ [] = ([], [])
 splitAtN (S k) (x :: xs) =
   let (l, r) = splitAtN k xs in (x :: l, r)
 
+||| Preserve the first header and the second exit. Declarations at the
+||| end of the first body remain before declarations opening the second.
+export
+appendRegion : RegionNode -> RegionNode -> RegionNode
+appendRegion a b =
+  let shift = length a.stmts
+      ds = a.decls ++ map (\(i, k) => (shift + i, k)) b.decls
+  in { stmts := a.stmts ++ b.stmts, decls := ds, term := b.term } a
+
+||| Excise a statement, keeping preceding declarations with its prefix.
+||| Both fragments retain the old header and exit until reattached.
+export
+splitAtStatement : Nat -> RegionNode -> (RegionNode, RegionNode)
+splitAtStatement i r =
+  let (before, rest) = splitAtN i r.stmts
+      (left, right) = span (\(j, _) => j <= i) r.decls
+      after = case rest of [] => []; _ :: xs => xs
+  in ({ stmts := before, decls := left } r,
+      { stmts := after, decls := map (\(j, k) => (minus j (S i), k)) right } r)
+
+export
+spliceRegion : Nat -> RegionNode -> RegionNode -> RegionNode
+spliceRegion i middle r =
+  let (before, after) = splitAtStatement i r
+  in appendRegion before (appendRegion middle after)
+
+public export
+freshArgs : UOpId -> List (Ty, OwnershipMode) -> List BlockArg
+freshArgs _ [] = []
+freshArgs n ((t, m) :: rest) = MkBlockArg n 0 t m :: freshArgs (S n) rest
+
 public export
 mapListST : (a -> ST s b) -> List a -> ST s (List b)
 mapListST _ [] = pure []
@@ -155,10 +186,10 @@ pureOpsNotBlockOp OpConst       _ = Refl
 pureOpsNotBlockOp OpAlu         _ = Refl
 pureOpsNotBlockOp OpCast        _ = Refl
 pureOpsNotBlockOp OpWhere       _ = Refl
-pureOpsNotBlockOp OpField       _ = Refl
-pureOpsNotBlockOp OpTag         _ = Refl
-pureOpsNotBlockOp OpArrayIndex  _ = Refl
-pureOpsNotBlockOp OpArrayView   _ = Refl
+pureOpsNotBlockOp OpField       Refl impossible
+pureOpsNotBlockOp OpTag         Refl impossible
+pureOpsNotBlockOp OpArrayIndex  Refl impossible
+pureOpsNotBlockOp OpArrayView   Refl impossible
 pureOpsNotBlockOp OpJump        Refl impossible
 pureOpsNotBlockOp OpSwitch      Refl impossible
 pureOpsNotBlockOp OpReturn      Refl impossible

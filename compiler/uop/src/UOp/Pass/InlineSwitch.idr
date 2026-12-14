@@ -35,11 +35,11 @@ record ConvMatch where
 -- A branchless select demands both operands. An existing statement before
 -- this terminator is already evaluated, and the new select keeps its use.
 -- When no select remains, the condition must itself be safe to discard.
-readySelectST : STTable s UOpNode -> STTable s RegionId -> Nat -> RegionNode -> UOpId ->
+readySelectST : STTable s UOpNode -> STTable s BlockArg -> STTable s RegionId -> Nat -> RegionNode -> UOpId ->
                 List (UOpId, UOpId, Ty) -> ST s Bool
-readySelectST nm anchors cap rn cond args = case foldr changed [] args of
-  [] => readyValuesST nm cap (\_ => pure Nothing) [cond]
-  operands => readyValuesST nm cap scheduled (cond :: operands)
+readySelectST nm ps anchors cap rn cond args = case foldr changed [] args of
+  [] => readyValuesST nm ps cap (\_ => pure Nothing) [cond]
+  operands => readyValuesST nm ps cap scheduled (cond :: operands)
   where
     changed : (UOpId, UOpId, Ty) -> List UOpId -> List UOpId
     changed (a, b, _) rest = if a == b then rest else a :: b :: rest
@@ -49,32 +49,31 @@ readySelectST nm anchors cap rn cond args = case foldr changed [] args of
       owner <- lookupST anchors u
       pure (if owner == Just rn.rgnId then Just True else Nothing)
 
-checkConvertibleRgnST : STTable s UOpNode -> STTable s RegionNode -> STBitSet s ->
+checkConvertibleRgnST : STTable s UOpNode -> STTable s BlockArg -> STTable s RegionNode -> STBitSet s ->
                         STTable s Nat -> STTable s RegionId -> Nat -> RegionNode -> ST s (Maybe ConvMatch)
-checkConvertibleRgnST nm rm hasChild sizes anchors cap rn = do
+checkConvertibleRgnST nm ps rm hasChild sizes anchors cap rn = do
   Just sw <- lookupST nm rn.term | Nothing => pure Nothing
   (InstSwitch arms defR, [cond]) <- pure (sw.instr, sw.src) | _ => pure Nothing
-  Just cnd <- lookupST nm cond | Nothing => pure Nothing
-  True <- pure (cnd.ty == TBool) | False => pure Nothing
+  Just TBool <- lookupValueTyST nm ps cond | _ => pure Nothing
   -- Move exactly the two selected leaves. Leave any distinct default
   -- subtree attached, and never import captures into an isolated root.
   let armT = lookupSwitchArm arms defR 1
       armF = lookupSwitchArm arms defR 0
-  True <- pure (armT /= armF && (defR == armT || defR == armF) && not (isIsolatedRgnKind rn.kind))
+  True <- pure (armT /= armF && (defR == armT || defR == armF) && not (isIsolatedKind rn.kind))
     | False => pure Nothing
   Just (rT, tnT) <- leaf armT | Nothing => pure Nothing
   Just (rF, tnF) <- leaf armF | Nothing => pure Nothing
   Just kind <- pure (commonTerm tnT tnF) | Nothing => pure Nothing
   True <- pure (length tnT.src == length tnF.src) | False => pure Nothing
   Just args <- mapStrictST pair (zip tnT.src tnF.src) | Nothing => pure Nothing
-  True <- readySelectST nm anchors cap rn cond args | False => pure Nothing
+  True <- readySelectST nm ps anchors cap rn cond args | False => pure Nothing
   pure (Just (MkConvMatch rn cond rT rF kind args))
   where
     leaf : RegionId -> ST s (Maybe (RegionNode, UOpNode))
     leaf ar = do
       False <- testBitST hasChild ar | True => pure Nothing
       Just r <- lookupST rm ar | Nothing => pure Nothing
-      True <- pure (r.parent == Just rn.rgnId && null r.params && null r.stmts)
+      True <- pure (r.parent == Just rn.rgnId && null r.args && null r.stmts)
         | False => pure Nothing
       size <- lookupOrST sizes ar 0
       True <- pure (size <= S 6) | False => pure Nothing -- includes the terminator
@@ -89,10 +88,10 @@ checkConvertibleRgnST nm rm hasChild sizes anchors cap rn = do
 
     pair : (UOpId, UOpId) -> ST s (Maybe (UOpId, UOpId, Ty))
     pair (a, b) = do
-      Just x <- lookupST nm a | Nothing => pure Nothing
-      Just y <- lookupST nm b | Nothing => pure Nothing
-      pure (if x.ty == y.ty && (a == b || not (isManagedValueTy x.ty))
-             then Just (a, b, x.ty) else Nothing)
+      Just x <- lookupValueTyST nm ps a | Nothing => pure Nothing
+      Just y <- lookupValueTyST nm ps b | Nothing => pure Nothing
+      pure (if x == y && (a == b || not (isManagedValueTy x))
+             then Just (a, b, x) else Nothing)
 
 ||| If-convert pure-arm boolean `OpSwitch` terminators (<= 6 speculatable pure
 ||| ops per arm, non-managed results) into branchless `OpWhere`.
@@ -105,8 +104,9 @@ ifConvertPureSwitchesST fg0 =
     (pure (fg0, False))
     (do gRef    <- newSTRef fg0
         anyCRef <- newSTRef False
-        let rCap = maxRgnCapI fg0.regions
-        let nCap = maxNodeCapI fg0.nodes
+        let rCap = regionCapacity fg0
+        let nCap = definitionCapacity fg0
+        ps       <- argumentTableST nCap fg0.regions
         nm       <- newSTTable nCap
         rm       <- newSTTable rCap
         hasChild <- newSTBitSet rCap
@@ -118,7 +118,7 @@ ifConvertPureSwitchesST fg0 =
         whileFuelST (S (length fg0.regions)) (do
           g <- readSTRef gRef
           clearST nm; clearST rm; clearAllST hasChild; clearST sizes
-          let cap = maxNodeCapI g.nodes
+          let cap = definitionCapacity g
           forEachST g.nodes (\nd => do
             insertST nm nd.nodeId nd
             modifyST sizes nd.home (\cur => Just (S (fromMaybe 0 cur))))
@@ -127,7 +127,7 @@ ifConvertPureSwitchesST fg0 =
           forEachST g.regions (\rn => do
             f <- readSTRef foundRef
             whenST (isNothing f) (do
-              mc <- checkConvertibleRgnST nm rm hasChild sizes anchors cap rn
+              mc <- checkConvertibleRgnST nm ps rm hasChild sizes anchors cap rn
               whenJustST mc (\m => writeSTRef foundRef (Just m))))
           mf <- readSTRef foundRef
           case mf of
@@ -177,7 +177,8 @@ collapseBoolSwitchesST fg =
   ifST (not (any (\nd => nd.op == OpSwitch) fg.nodes)) (pure (fg, False)) (do
     nm       <- loadNodeTblST fg.nodes
     rm       <- loadRgnTblST fg.regions
-    let cap = maxNodeCapI fg.nodes
+    let cap = definitionCapacity fg
+    ps <- argumentTableST cap fg.regions
     nextRef  <- newSTRef cap
     addedVec <- newSTVec 8
     upds     <- newSTTable cap
@@ -194,7 +195,7 @@ collapseBoolSwitchesST fg =
           case mar of
             Nothing => pure Nothing
             Just arn =>
-              ifST (not (null arn.params) || not (null arn.stmts)) (pure Nothing) (do
+              ifST (not (null arn.args) || not (null arn.stmts) || not (null arn.decls)) (pure Nothing) (do
                 mat <- lookupST nm arn.term
                 case mat of
                   Just at => case (at.op, at.src) of
@@ -206,7 +207,7 @@ collapseBoolSwitchesST fg =
         mkBool : RegionId -> Bool -> ST s UOpId
         mkBool r bv = addPureNd TBool r [] (InstConst (CBool bv))
         discard : List UOpId -> ST s Bool
-        discard = readyValuesST nm cap (\_ => pure Nothing)
+        discard = readyValuesST nm ps cap (\_ => pure Nothing)
         combineWhere : RegionId -> UOpId -> UOpId -> UOpId -> ST s (Maybe UOpId)
         combineWhere r cond vt vf = do
           bt <- constBool vt
@@ -235,57 +236,36 @@ collapseBoolSwitchesST fg =
                 Nothing =>
                   case (un.op, un.src) of
                     (OpWhere, [c, x, y]) => do
-                      mc <- lookupST nm c
-                      case mc of
-                        Just cnd =>
-                          ifST (cnd.ty /= TBool) (pure Nothing) (do
-                            ma <- evalTag d r arms defR x
-                            case ma of
-                              Nothing => pure Nothing
-                              Just va => do
-                                mb <- evalTag d r arms defR y
-                                case mb of
-                                  Nothing => pure Nothing
-                                  Just vb => combineWhere r c va vb)
-                        Nothing => pure Nothing
+                      Just TBool <- lookupValueTyST nm ps c | _ => pure Nothing
+                      Just va <- evalTag d r arms defR x | Nothing => pure Nothing
+                      Just vb <- evalTag d r arms defR y | Nothing => pure Nothing
+                      combineWhere r c va vb
                     _ => pure Nothing
     let evalInt : Nat -> RegionId -> List (Integer, RegionId) -> RegionId -> UOpId -> ST s (Maybe UOpId)
         evalInt Z _ _ _ _ = pure Nothing
         evalInt (S d) r arms defR u = do
           mun <- lookupST nm u
-          case mun of
-            Nothing => pure Nothing
-            Just un =>
-              case switchConstKey un of
-                Just k => do
-                  mb <- pureBoolRet (lookupSwitchArm arms defR k)
-                  case mb of
-                    Just bv => do id <- mkBool r bv; pure (Just id)
-                    Nothing => pure Nothing
-                Nothing =>
-                  ifST (un.ty == TBool) (do
-                    mT <- pureBoolRet (lookupSwitchArm arms defR 1); mF <- pureBoolRet (lookupSwitchArm arms defR 0)
-                    case (mT, mF) of
-                      (Just bT, Just bF) => do
-                        vT <- mkBool r bT; vF <- mkBool r bF; combineWhere r u vT vF
-                      _ => pure Nothing) (
-                    case (un.op, un.src) of
-                      (OpWhere, [c, x, y]) => do
-                        mc <- lookupST nm c
-                        case mc of
-                          Just cnd =>
-                            ifST (cnd.ty /= TBool) (pure Nothing) (do
-                              ma <- evalInt d r arms defR x
-                              case ma of
-                                Nothing => pure Nothing
-                                Just va => do
-                                  mb <- evalInt d r arms defR y
-                                  case mb of
-                                    Nothing => pure Nothing
-                                    Just vb => combineWhere r c va vb)
-                          Nothing => pure Nothing
-                      (OpTag, [x]) => evalTag (S d) r arms defR x
-                      _ => pure Nothing)
+          case mun >>= switchConstKey of
+            Just k => do
+              Just bv <- pureBoolRet (lookupSwitchArm arms defR k) | Nothing => pure Nothing
+              map Just (mkBool r bv)
+            Nothing => do
+              ty <- lookupValueTyST nm ps u
+              ifST (ty == Just TBool) (do
+                Just bT <- pureBoolRet (lookupSwitchArm arms defR 1) | Nothing => pure Nothing
+                Just bF <- pureBoolRet (lookupSwitchArm arms defR 0) | Nothing => pure Nothing
+                vT <- mkBool r bT
+                vF <- mkBool r bF
+                combineWhere r u vT vF) $ do
+                  Just un <- pure mun | Nothing => pure Nothing
+                  case (un.op, un.src) of
+                    (OpWhere, [c, x, y]) => do
+                      Just TBool <- lookupValueTyST nm ps c | _ => pure Nothing
+                      Just va <- evalInt d r arms defR x | Nothing => pure Nothing
+                      Just vb <- evalInt d r arms defR y | Nothing => pure Nothing
+                      combineWhere r c va vb
+                    (OpTag, [x]) => evalTag (S d) r arms defR x
+                    _ => pure Nothing
     forEachST fg.regions (\rn => do
       mt <- lookupST nm rn.term
       whenJustST mt (\sw =>

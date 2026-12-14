@@ -17,7 +17,6 @@ import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
-import UOp.Pass.InlineGraph
 import UOp.Pass.Ordered
 import UOp.Pass.STTables
 import UOp.Types
@@ -77,13 +76,13 @@ promoteTailAppliesFnST allFnsTbl dispIds fg =
         rLim = S (length fg.regions)
     dispBits <- newSTBitSet nCap
     forEachST dispIds (setBitST dispBits)
-    nm <- loadNodeTableST fg.nodes
-    rm <- loadRgnTableST fg.regions
+    nm <- loadNodeTblST fg.nodes
+    rm <- loadRgnTblST fg.regions
     uses <- newSTArray nCap (the Nat 0)
     forEachST fg.nodes (\nd => forEachST nd.src (\u => modifySTArrayNat uses u S))
     upds    <- newSTTable nCap
     rmBits  <- newSTBitSet nCap
-    rmRgn   <- newSTBitSet (maxRgnCap fg.regions)
+    rmRgn   <- newSTBitSet (regionCapacity fg)
     promRef <- newSTRef False
     forEachST fg.regions (\rn => do
       Just cid <- pure (lastOpt rn.stmts) | Nothing => pure ()
@@ -201,7 +200,7 @@ defunctionalizeModuleChecked mod0 =
              let typed = MkUIRModule mod1.entryName sumsTyped fnsTyped
              splits <- newSplits typed resolvedFams lamsTbl
              writeSTRef fIdxRef 0
-             forEachST (zipPairs fnsTyped dispLists) (\(fg, ds) => do
+             forEachST (zip fnsTyped dispLists) (\(fg, ds) => do
                i <- readSTRef fIdxRef; writeSTRef fIdxRef (S i)
                res <- promoteTailAppliesFnST allFnsTbl ds fg
                case res of

@@ -12,7 +12,7 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.DefuncTypes
-import public UOp.Pass.InlineUtil
+import public UOp.Pass.InlineGraph
 import public UOp.Pass.RewritePure
 import UOp.Typed
 import UOp.Types
@@ -21,33 +21,9 @@ import UOp.Types
 %default total
 
 public export
-isValueSubRegion : RegionKind -> Bool
-isValueSubRegion RgnLambda     = True
-isValueSubRegion RgnMemo       = True
-isValueSubRegion RgnArrayBody  = True
-isValueSubRegion RgnRangeBody  = True
-isValueSubRegion RgnReduceBody = True
-isValueSubRegion RgnUpdateBody = True
-isValueSubRegion _             = False
-
-public export
-zipPairs : List a -> List b -> List (a, b)
-zipPairs [] _ = []
-zipPairs _ [] = []
-zipPairs (x :: xs) (y :: ys) = (x, y) :: zipPairs xs ys
-
-public export
 indexFrom : Nat -> List a -> List (Nat, a)
 indexFrom _ []        = []
 indexFrom i (x :: xs) = (i, x) :: indexFrom (S i) xs
-
-public export
-maxNodeCap : List UOpNode -> Nat
-maxNodeCap = foldl (\m, nd => max m (S nd.nodeId)) 0
-
-public export
-maxRgnCap : List RegionNode -> Nat
-maxRgnCap = foldl (\m, rn => max m (S rn.rgnId)) 0
 
 public export
 requireRemapST : STRef s (Maybe String) -> String -> STTable s Nat -> Nat -> ST s Nat
@@ -60,20 +36,6 @@ requireRemapST errRef kind tbl x = do
       whenST (isNothing prev)
         (writeSTRef errRef (Just ("stale " ++ kind ++ " handle #" ++ show x ++ " after remapping")))
       pure x
-
-public export
-loadNodeTableST : List UOpNode -> ST s (STTable s UOpNode)
-loadNodeTableST nds = do
-  tbl <- newSTTable (maxNodeCap nds)
-  forEachST nds (\nd => insertST tbl nd.nodeId nd)
-  pure tbl
-
-public export
-loadRgnTableST : List RegionNode -> ST s (STTable s RegionNode)
-loadRgnTableST rgns = do
-  tbl <- newSTTable (maxRgnCap rgns)
-  forEachST rgns (\rn => insertST tbl rn.rgnId rn)
-  pure tbl
 
 mutual
   public export
@@ -135,7 +97,7 @@ isFnReturningRegionST limit rootR rm start = do
         case mrn of
           Nothing => do writeSTRef curRef Nothing; pure False
           Just rn =>
-            ifST (isValueSubRegion rn.kind)
+            ifST (isValueSubRgnKind rn.kind)
               (do writeSTRef curRef Nothing; pure False)
               (ifST (r == rootR)
                 (do writeSTRef resRef True; writeSTRef curRef Nothing; pure False)
@@ -158,7 +120,7 @@ inSameValueBodyST limit rm bodyRgn start = do
               case mrn of
                 Nothing => do writeSTRef curRef Nothing; pure False
                 Just cr =>
-                  ifST (isValueSubRegion cr.kind)
+                  ifST (isValueSubRgnKind cr.kind)
                     (do writeSTRef curRef Nothing; pure False)
                     (do writeSTRef curRef cr.parent; pure (isJust cr.parent))))
   readSTRef resRef
@@ -350,7 +312,7 @@ public export
 compactFnGraphCheckedST : FnGraph -> STBitSet s -> STBitSet s ->
                           (UOpId -> ST s Bool) -> ST s (Either String FnGraph)
 compactFnGraphCheckedST fg rmNodeBits rmRgnBits unschedule = do
-  rMap <- newSTTable (maxRgnCap fg.regions)
+  rMap <- newSTTable (regionCapacity fg)
   nMap <- newSTTable (definitionCapacity fg)
   errRef <- newSTRef (the (Maybe String) Nothing)
   keptRgns <- newSTVec (length fg.regions)

@@ -4,7 +4,6 @@
 ||| originates at a call or a producer exit in the input, never in a clone.
 module UOp.Pass.InlineSpec
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
@@ -129,8 +128,7 @@ consumer : Planner s -> Nat -> FnGraph -> Maybe Consumer
 consumer st i f = do
   True <- pure (privateBoundary st.demands f.fnName) | False => Nothing
   root <- fastRootRegion f
-  True <- pure (length root.params == length f.params) | False => Nothing
-  let slots = inspect 0 root.params f.params
+  let slots = inspect 0 root.args
   True <- pure (any isJust slots) | False => Nothing
   pure (Reads i f slots)
   where
@@ -141,9 +139,9 @@ consumer st i f = do
       pure (Observed sid mode p edges)
     slot _ _ _ = Nothing
 
-    inspect : Nat -> List UOpId -> List (Ty, OwnershipMode) -> List (Maybe Slot)
-    inspect k (p :: ps) (t :: ts) = slot k p t :: inspect (S k) ps ts
-    inspect _ _ _ = []
+    inspect : Nat -> List BlockArg -> List (Maybe Slot)
+    inspect k (a :: rest) = slot k a.argId (argSpec a) :: inspect (S k) rest
+    inspect _ [] = []
 
 consumerAt : Planner s -> UOpNode -> ST s (Maybe Consumer)
 consumerAt st n = do
@@ -169,7 +167,7 @@ observesParts st slot cid fields site = do
   Just sw <- pure (lookupNode root.term f.nodes) | Nothing => pure False
   info <- classifyFnST f
   let k = length (takeWhile (/= slot.formal) site.src)
-  Just (TSum s, mode) <- pure (nthList k f.params) | _ => pure False
+  Just (TSum s, mode) <- pure (map argSpec (nthList k root.args)) | _ => pure False
   True <- pure (s == slot.sumId && mode /= Unique) | False => pure False
   Just arm <- pure (case info.switchParamIdx of
     Just i => if i == k then Just (switchArmFor sw (cast cid)) else Nothing
@@ -220,7 +218,7 @@ record Scope (0 s : Type) where
 indexScope : FnGraph -> ST s (Scope s)
 indexScope f = do
   ns <- loadNodeTblST f.nodes
-  counts <- newSTTable (maxNodeCapI f.nodes)
+  counts <- newSTTable (definitionCapacity f)
   forEachST f.nodes (\n => forEachST n.src (\u =>
     modifyST counts u (\old => Just (S (fromMaybe 0 old)))))
   pure (Indexed ns counts)
@@ -391,11 +389,12 @@ visit st scope edits site cal previous = do
 
 planBody : Planner s -> FnGraph -> ST s FnGraph
 planBody st f =
-  ifST (not (any isCallNode f.nodes) || any (\n => (n.flags .&. nfGpuKernelBit) /= 0) f.nodes)
+  ifST (not (any isCallNode f.nodes) || isGpuKernelFn f)
     (pure f) (do
       scope <- indexScope f
-      changes <- newSTTable (maxNodeCapI f.nodes)
-      removed <- newSTBitSet (maxNodeCapI f.nodes)
+      let cap = definitionCapacity f
+      changes <- newSTTable cap
+      removed <- newSTBitSet cap
       changed <- newSTRef False
       let edits = Revisions changes removed changed
       forEachST f.regions (\r => scan scope edits (r.term :: reverse r.stmts))
@@ -408,7 +407,7 @@ planBody st f =
                     (pure (mkUnitTombstoneNode n.nodeId n.home))) f.nodes
         rs <- mapListST (\r => do
           stmts <- filterListST keep r.stmts
-          pure ({ stmts := stmts } r)) f.regions
+          pure (retainBindings r stmts)) f.regions
         pure (conservativeDce st.env ({ nodes := ns, regions := rs } f))) (pure f))
   where
     scan : Scope s -> Edits s -> List UOpId -> ST s ()

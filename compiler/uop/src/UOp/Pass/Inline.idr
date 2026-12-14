@@ -91,7 +91,7 @@ applyTags (Inherited _ facts) g =
       live = \u => isNothing (SM.lookup u tags)
       replace = \n => maybe n (knownTag n) (SM.lookup n.nodeId tags)
   in if null tags then (g, False) else
-       ({ nodes $= map replace, regions $= map (\r => { stmts $= filter live } r) } g, True)
+       ({ nodes $= map replace, regions $= map (\r => retainBindings r (filter live r.stmts)) } g, True)
   where
     readTag : UOpNode -> Maybe (UOpId, Nat)
     readTag n = case (n.instr, n.src) of
@@ -270,7 +270,7 @@ supplies env components = do
     incoming <- lookupST inputs i
     whenST (isJust incoming || any (isJust . matchConOrAtom) g.nodes) (do
       ns <- loadNodeTblST g.nodes
-      vs <- newSTTable (maxNodeCapI g.nodes)
+      vs <- newSTTable (definitionCapacity g)
       whenJustST incoming (\args => inherit g args vs)
       atoms <- newSTRef (the (List KnownArm) [])
       tags <- newSTRef (the (SM.SortedMap UOpId Nat) SM.empty)
@@ -296,8 +296,8 @@ supplies env components = do
         Just info <- lookupST env.infoTbl j | Nothing => pure ()
         Just k <- pure info.switchParamIdx | Nothing => pure ()
         Just u <- pure (nthList k n.src) | Nothing => pure ()
-        Just a <- lookupST ns u | Nothing => pure ()
-        False <- pure (literal a) | True => pure ()
+        a <- lookupST ns u
+        False <- pure (maybe False literal a) | True => pure ()
         Atom sid cid <- value u | _ => pure ()
         modifySTRef tags (SM.insert u cid)
         modifySTRef atoms (DispatchAt n.nodeId u sid cid ::)))
