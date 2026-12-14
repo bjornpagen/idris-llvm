@@ -58,6 +58,7 @@ data SpecStatus
 public export
 data StaticArg
   = SAErased
+  | SAUnbound
   | SARuntime (Maybe ClosedTerm)
   | SAStatic ClosedTerm
   | SACap ClosedTerm (List Ty)
@@ -72,6 +73,7 @@ Operand = (String, List Ty, List KeyNode)
 public export
 operand : StaticArg -> Operand
 operand SAErased = ("erased", [], [])
+operand SAUnbound = ("unbound", [], [])
 operand (SARuntime Nothing) = ("runtime", [], [])
 operand (SARuntime (Just t)) = ("singleton", [], termKey t)
 operand (SAStatic t) = ("static", [], termKey t)
@@ -125,6 +127,7 @@ putSpec (n, key) status table =
 public export
 data ParamClass
   = PStatic ClosedTerm
+  | PUnbound
   | PStaticCap ClosedTerm (List Ty)
   | PErased
   | PRuntime Ty OwnershipMode (List Bool) (Maybe ClosedTerm)
@@ -259,6 +262,7 @@ mangleIdent s = pack (map (\c => if isAlphaNum c || c == '_' then c else '_') (u
 public export total
 staticArgSize : StaticArg -> Nat
 staticArgSize SAErased      = 0
+staticArgSize SAUnbound     = 0
 staticArgSize (SARuntime _) = 0
 staticArgSize (SAStatic tm) = termSize tm
 staticArgSize (SACap tm _)  = termSize tm

@@ -13,6 +13,8 @@ import Core.Name.Scoped
 import Core.Normalise.Eval
 import Core.TT
 import Core.TT.Binder
+import Core.TT.Stored
+import Core.TT.Var
 import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Term.Subst
@@ -225,6 +227,12 @@ classifyFnParams fc (S k) rawTy staticVals = do
              _ => failE (refuse RefType fc "non-erased specialization argument supplied to erased parameter"
                            "ensure caller and callee agree on quantity-0 parameter erasure")
            SlotStaticOnly => case staticVals of
+             (SAUnbound :: rs) =>
+               case shrink cod (Drop Refl) of
+                 Just rest => bindL (classifyFnParams fc k rest rs) $ \(ps, retT) =>
+                                ok (PUnbound :: ps, retT)
+                 Nothing => failE (refuse RefType fc "absent capture used in a dependent signature"
+                                      "preserve all arguments mentioned by the result type")
              (sa@(SAStatic sVal) :: rs)      => stepStatic (PStatic sVal) sa rs
              (sa@(SACap capTm capTys) :: rs) => stepStatic (PStaticCap capTm capTys) sa rs
              _ => failE (refuse RefType fc "missing or runtime argument supplied to compile-time static parameter"
@@ -405,14 +413,102 @@ constantIndices ty = do
     spine (App fc f x) = [| App (pure fc) (spine f) (index x) |]
     spine t = pure t
 
+-- A lifted case block can inherit an entire static environment without
+-- reading it. Thinning must succeed at every use, including a decision's
+-- variable, its type and every branch. Keep the name attached to its proof.
+total
+smallerVar : Thin xs ys -> {i : Nat} -> (0 p : IsVar n i ys) -> Maybe (NVar n xs)
+smallerVar Refl p = Just (MkNVar p)
+smallerVar (Drop th) First = Nothing
+smallerVar (Drop th) (Later p) = smallerVar th p
+smallerVar (Keep th) First = Just NVar.first
+smallerVar (Keep th) (Later p) = NVar.later <$> smallerVar th p
+
+mutual
+  total
+  smallerTree : Thin xs ys -> CaseTree ys -> Maybe (CaseTree xs)
+  smallerTree th (Case {name} i p ty alts) = do
+    MkNVar slot <- smallerVar th p
+    pure (Case {name} _ slot !(shrink ty th) !(smallerAlts th alts))
+  smallerTree th (STerm i t) = STerm i <$> shrink t th
+  smallerTree th Impossible = Just Impossible
+  smallerTree th Unmatched = Just Unmatched
+
+  total
+  smallerAlts : Thin xs ys -> List (CaseAlt ys) -> Maybe (List (CaseAlt xs))
+  smallerAlts _ [] = Just []
+  smallerAlts th (a :: rest) = do
+    head <- smallerAlt th a
+    pure (head :: !(smallerAlts th rest))
+
+  total
+  smallerAlt : Thin xs ys -> CaseAlt ys -> Maybe (CaseAlt xs)
+  smallerAlt th (ConCase n k args sc) = ConCase n k args <$> smallerTree (keeps args th) sc
+  smallerAlt th (ConstCase c sc) = ConstCase c <$> smallerTree th sc
+  smallerAlt th (DelayCase t a sc) = DelayCase t a <$> smallerTree (Keep (Keep th)) sc
+  smallerAlt th (DefaultCase sc) = DefaultCase <$> smallerTree th sc
+
+total
+smallerType : Thin xs ys -> Term vs -> Maybe (Term vs)
+smallerType Refl ty = Just ty
+smallerType (Keep th) (Bind fc n b@(Pi {}) sc) = Bind fc n b <$> smallerType th sc
+smallerType (Drop th) (Bind _ _ (Pi _ rig _ _) sc) =
+  if isLinear rig || isErased rig then Nothing else shrink sc (Drop Refl) >>= smallerType th
+smallerType _ _ = Nothing
+
+total
+omitSlots : (args : Scope) -> List Bool -> (kept : Scope ** Thin kept args)
+omitSlots [] _ = ([] ** Refl)
+omitSlots args [] = (args ** Refl)
+omitSlots (x :: xs) (b :: bs) =
+  let (ys ** th) = omitSlots xs bs
+  in if b then (ys ** Drop th) else (x :: ys ** keep th)
+
+-- A generated case block takes the lexical environment before a possible
+-- final scrutinee. Project only a captured environment of ready SSA values.
+-- The final slot and every executable argument are retained.
+unusedCapture : Maybe GlobalDef -> Nat -> Term [x] -> Core (Maybe ClosedTerm)
+unusedCapture (Just def) remaining@(S (S _)) cod = do
+  BlockOf _ <- pure def.belongsTo | _ => pure Nothing
+  True <- pure (caseFn def.fullname) | False => pure Nothing
+  PMDef _ args source <- pure def.definition | _ => pure Nothing
+  let (kept ** th) = omitSlots args (replicate (minus (length args) remaining) False ++ [True])
+  Just _ <- pure (smallerType th def.type) | _ => pure Nothing
+  Just _ <- pure (smallerTree th !(treeOf source)) | _ => pure Nothing
+  pure (shrink cod (Drop Refl))
+unusedCapture _ _ _ = pure Nothing
+
+export
+projectBody : FC -> (args : Scope) -> ClosedTerm -> Body args -> List ParamClass ->
+              LowerM (ys : Scope ** (ClosedTerm, List ParamClass, Either (Body ys) (CaseTree ys)))
+projectBody fc args ty body ps =
+  let absent = \case PUnbound => True; _ => False
+  in if not (any absent ps) then ok (args ** (ty, ps, Left body))
+     else do
+       let (ys ** th) = omitSlots args (map absent ps)
+       Just ty' <- pure (smallerType th ty) | Nothing => mismatch
+       Just tree <- pure (smallerTree th !(treeOf body)) | Nothing => mismatch
+       ok (ys ** (ty', filter (not . absent) ps, Right tree))
+  where
+    mismatch : LowerM a
+    mismatch = failE (refuse RefType fc "inconsistent scope for a lifted environment"
+                         "preserve the complete scope of all lifted uses")
+
+export
+walkProjected : {0 args : Scope} -> Either (Body args) (CaseTree args) ->
+                ({0 t : Scoped} -> Leaves t -> CaseTree' t args -> Core r) -> Core r
+walkProjected (Left b) k = walkTree b k
+walkProjected (Right tree) k = k (MkLeaves (\t => pure (ownScope t)) (\t => pure (resultHead t))) tree
+
 ||| Peel static vs runtime arguments of a function type at a call site using the
 ||| same `classifyPiSlot` telescope rule as `classifyFnParams`.
 public export
-partitionCallArgs : FC -> Nat -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
+partitionCallArgs : {default Nothing target : Maybe GlobalDef} ->
+                    FC -> Nat -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
                     LowerM (List StaticArg, List (RtArg vars), ClosedTerm)
 partitionCallArgs _ Z remTy _ _ = ok ([], [], remTy)
 partitionCallArgs _ (S _) rawTy [] _ = ok ([], [], rawTy)
-partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
+partitionCallArgs {target} fc (S k) rawTy (arg :: restArgs) lenv = do
   ty <- normaliseHead rawTy
   case ty of
     Bind _ _ (Pi _ rig _ dom) cod =>
@@ -426,6 +522,8 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
                          TType _ _ => constantIndices raw >>= normaliseTypeTerm
                          _ => normaliseTypeTerm raw >>= maskIndicesClosed False
             pure (SAStatic normArg)
+          more : ClosedTerm -> Core (Either FrontErr (List StaticArg, List (RtArg vars), ClosedTerm))
+          more next = partitionCallArgs {target} fc k next restArgs lenv
       in bindL (classifyPiSlot rig dom cod) $ \case
            SlotErased => do
              isArrShape <- if mentionsArrayCore cod then isShapeDomain dom else pure False
@@ -437,9 +535,9 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
                                 then pure (shapeSkeleton normArg0)
                                 else maskIndicesClosed False normArg0
                    let sa = SAStatic normArg
-                   bindL (partitionCallArgs fc k (subst (staticArgCodSubst fc sa) cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+                   bindL (more (subst (staticArgCodSubst fc sa) cod)) $ \(sArgs, rArgs, retT) =>
                      ok (sa :: sArgs, rArgs, retT)
-                 else bindL (partitionCallArgs fc k (subst ph cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+                 else bindL (more (subst ph cod)) $ \(sArgs, rArgs, retT) =>
                         ok (SAErased :: sArgs, rArgs, retT)
            SlotStaticOnly => do
              prepArg <- prepareStatic lenv arg
@@ -447,20 +545,24 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
              if not hasRt
                then do
                  sa <- lowerStaticArg (substStaticEnv lenv prepArg)
-                 bindL (partitionCallArgs fc k (subst (staticArgCodSubst fc sa) cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+                 bindL (more (subst (staticArgCodSubst fc sa) cod)) $ \(sArgs, rArgs, retT) =>
                    ok (sa :: sArgs, rArgs, retT)
                else do
                  let (capTm0, caps) = abstractRuntimeLocals fc lenv prepArg
                  if isNil caps
                    then do
                      sa <- lowerStaticArg capTm0
-                     bindL (partitionCallArgs fc k (subst (staticArgCodSubst fc sa) cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+                     bindL (more (subst (staticArgCodSubst fc sa) cod)) $ \(sArgs, rArgs, retT) =>
                        ok (sa :: sArgs, rArgs, retT)
                    else do
-                     capTm <- toFullNames capTm0
-                     let sa = SACap capTm (map snd caps)
-                     bindL (partitionCallArgs fc k (subst ph cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
-                       ok (sa :: sArgs, map (RtVal . fst) caps ++ rArgs, retT)
+                     case !(unusedCapture target (S k) cod) of
+                       Just next => bindL (more next) $ \(sArgs, rArgs, retT) =>
+                         ok (SAUnbound :: sArgs, rArgs, retT)
+                       Nothing => do
+                         capTm <- toFullNames capTm0
+                         let sa = SACap capTm (map snd caps)
+                         bindL (more (subst ph cod)) $ \(sArgs, rArgs, retT) =>
+                           ok (sa :: sArgs, map (RtVal . fst) caps ++ rArgs, retT)
            SlotDependent => do
              prepArg <- prepareStatic lenv arg
              hasRt <- hasRuntimeArg lenv prepArg
@@ -477,11 +579,11 @@ partitionCallArgs fc (S k) rawTy (arg :: restArgs) lenv = do
              bindL (case sa of
                       SARuntime _ => bindL (lowerTypeTerm fc dom) (ok . Just)
                       _ => ok Nothing) $ \rtTy =>
-               bindL (partitionCallArgs fc k (subst (staticArgCodSubst fc sa) cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+               bindL (more (subst (staticArgCodSubst fc sa) cod)) $ \(sArgs, rArgs, retT) =>
                  ok (sa :: sArgs, maybe rArgs (\t => RtExpr arg t :: rArgs) rtTy, retT)
            SlotRuntime =>
              bindL (lowerTypeTerm fc dom) $ \domTy =>
-               bindL (partitionCallArgs fc k (subst ph cod) restArgs lenv) $ \(sArgs, rArgs, retT) =>
+               bindL (more (subst ph cod)) $ \(sArgs, rArgs, retT) =>
                  ok (sArgs, RtExpr arg domTy :: rArgs, retT)
     _ => ok ([], [], ty)
 

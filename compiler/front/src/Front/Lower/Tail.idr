@@ -324,7 +324,7 @@ mutual
               let ar = length pmArgs in
               if length args == ar then do
                 if isJust !(checkUntrustedPremise fullN gdef args lenv) then fallback
-                  else bindL (partitionCallArgs callFc ar gdef.type args lenv) $ \(sArgs, rtTerms, retT) =>
+                  else bindL (partitionCallArgs {target=Just gdef} callFc ar gdef.type args lenv) $ \(sArgs, rtTerms, retT) =>
                        if !(isIOType retT)
                          then bindL (cb.cbEnsureFnIO callFc fullN sArgs lenv args) $ \fnInfo =>
                               bindL (lowerRtArgList cb callFc lenv rtTerms b0) $ \(aUids, b1) =>
@@ -479,7 +479,7 @@ mutual
                   if untrustedRw
                     then fallbackExpr
                     else
-                      bindL (partitionCallArgs callFc ar gdef.type args lenv) $ \(sArgs, rtTerms, _) =>
+                      bindL (partitionCallArgs {target=Just gdef} callFc ar gdef.type args lenv) $ \(sArgs, rtTerms, _) =>
                         bindL (cb.cbEnsureFn callFc fullN sArgs lenv args) $ \fnInfo =>
                         bindL (lowerRtArgList cb callFc lenv rtTerms b0) $ \(aUids, b1) => do
                           marked <- noteTransport gdef args lenv b1

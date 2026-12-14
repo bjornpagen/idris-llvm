@@ -473,7 +473,7 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                                   coerceUnionVal fc appUid appTy expTy b4
               in do
                 mUntrustedRw <- checkUntrustedPremise fullN gdef callArgs lenv
-                bindL (partitionCallArgs fc ar gdef.type callArgs lenv) $ \(sArgs, rtTerms, retT) =>
+                bindL (partitionCallArgs {target=if isNil extraArgs then Just gdef else Nothing} fc ar gdef.type callArgs lenv) $ \(sArgs, rtTerms, retT) =>
                   if isNil rtTerms && not (isNil extraArgs)
                     then case !(tryUnfoldStaticApp fc fullN callArgs lenv) of
                            Just unfolded => cb.cbLowerExpr fc lenv (foldl (\acc, a => App fc acc a) (weakenClosed lenv unfolded) extraArgs) expTy b0

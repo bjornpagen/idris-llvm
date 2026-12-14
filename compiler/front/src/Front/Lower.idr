@@ -186,8 +186,9 @@ mutual
           rejectSpec key (refuse RefPolymorphism (fromMaybe fc effUserFc) msg
                             "keep recursive type arguments stable and pass changing state as runtime data")
         Right active => case gdef.definition of
-          PMDef _ pmArgs body =>
-            bindL (classifyFnParams fc (length pmArgs) gdef.type staticArgs) $ \(pClasses, retTyTerm) =>
+          PMDef _ original source =>
+            bindL (classifyFnParams fc (length original) gdef.type staticArgs) $ \(ps, retTyTerm) =>
+              bindL (projectBody fc original gdef.type source ps) $ \(pmArgs ** (fnTy, pClasses, body)) =>
               bindL (lowerTypeTerm fc retTyTerm) $ \rawRetTy =>
               bindL (case (execIO, rawRetTy) of
                        (True, TClosure cid) =>
@@ -222,14 +223,14 @@ mutual
                     put LSt ({ nextFn := S fnIdx, instances $= putSpec key (SpecPending fnInfo)
                              , specStack := active, inUserCode := fnInUser
                              , inDecEqCore := isDecEqCoreNS fullN, userCallFc := effUserFc, inCovering := isCov
-                             , curFnTy := Just gdef.type, curFnArity := length pmArgs
+                             , curFnTy := Just fnTy, curFnArity := length pmArgs
                              } st1)
                     pure (fnInfo, prev)
                   let (paramUids, b0) = initFnBuilder info.mangledName rtParams retTy
                       bodyFc = if gdef.location == EmptyFC then fc else gdef.location
                       bodyTgt = if isIOFn then TargetIOReturn retTy else TargetReturn retTy
                   res <- bindL (bindPmArgs bodyFc pmArgs pClasses paramUids) $ \env =>
-                    walkTree body (\leaf, tree =>
+                    walkProjected body (\leaf, tree =>
                       lowerTree cbs bodyFc leaf env tree bodyTgt b0)
                   st2 <- get LSt
                   put LSt ({ specStack := curStack, inUserCode := saved.sInUser
