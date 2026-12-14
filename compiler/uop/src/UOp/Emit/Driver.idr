@@ -1777,6 +1777,25 @@ saveCguFrameSidecars cacheDir pairs freshFrames =
             else ignore (writeFile path (formatFrameMapSidecar mine))
           go leafOwner es rest
 
+-- Object and assembly output have the same import obligations as a linked
+-- executable. A wait can poll a child in another package. Closed, acyclic
+-- Rust call graphs allow us to charge each frame once across all packages.
+nativeStack : DriverOptions -> StackPlan -> StrMap Nat -> StackReport
+nativeStack opts plan frames =
+  let base = computeMaxStackBytes plan frames
+      extra = foldl chargePackage opts.reactor opts.imports
+  in MkStackReport (maxOf extra.largest base.maxFrameBytes) (base.maxStackBytes + extra.depth)
+  where
+    charge : RustStack -> (String, Nat) -> RustStack
+    charge acc (name, bound) =
+      let size = maxOf bound (fromMaybe 0 (smLookup name frames))
+               + returnSlot opts.target
+      in MkRustStack (acc.depth + size) (maxOf size acc.largest)
+
+    chargePackage : RustStack -> RustPackage -> RustStack
+    chargePackage acc pkg =
+      foldl (\st, leaf => charge st (leaf.symbol, leaf.frameBytes)) (foldl charge acc pkg.helpers) pkg.leaves
+
 covering
 runSingleArtifactPipeline : StackPlan -> String -> DriverOptions -> String -> String -> IO (Either String DriverResult)
 runSingleArtifactPipeline plan llvmIrText opts outPath baseTmp = do
@@ -1805,7 +1824,7 @@ runSingleArtifactPipeline plan llvmIrText opts outPath baseTmp = do
           then do
             Right diagOut <- runStep "llc(asm)" (emitAsmArgs tc tp opts.optimize dest outPath)
               | Left err => pure (Left err)
-            let report = computeMaxStackBytes plan (parseWarnStackSizes diagOut)
+            let report = nativeStack opts plan (parseWarnStackSizes diagOut)
             pure (Right (MkDriverResult outPath report))
           else do
             Right objDiag <- runStep "clang(obj)" (emitObjArgs tc tp opts.optimize dest outPath)
@@ -1817,7 +1836,7 @@ runSingleArtifactPipeline plan llvmIrText opts outPath baseTmp = do
             Right section <- pure sizes
               | Left err => pure (Left err)
             let frames = mergeFrameSizes (parseWarnStackSizes objDiag) section
-                report = computeMaxStackBytes plan frames
+                report = nativeStack opts plan frames
             pure (Right (MkDriverResult outPath report))
 
 -- No host startup, sysroot, hidden imports or native stack probes are
@@ -1845,25 +1864,6 @@ compileWasm plan ir opts out tmp = do
                   "-z", "stack-size=" ++ show stackBytes,
                   "--fatal-warnings", "--gc-sections", "--strip-debug"] ++ exports ++ [obj, tc.runtimeDir ++ "/wasm64-unknown-unknown/libidris_rt.a", "-o", out])
     pure (report <$ linked)
-
--- A wait can poll a child from a different package. All admitted Rust
--- frames belong to closed acyclic graphs, so summing them covers any
--- nesting across those graphs without guessing which child is ready.
-nativeStack : DriverOptions -> StackPlan -> StrMap Nat -> StackReport
-nativeStack opts plan frames =
-  let base = computeMaxStackBytes plan frames
-      extra = foldl chargePackage opts.reactor opts.imports
-  in MkStackReport (maxOf extra.largest base.maxFrameBytes) (base.maxStackBytes + extra.depth)
-  where
-    charge : RustStack -> (String, Nat) -> RustStack
-    charge acc (name, bound) =
-      let size = maxOf bound (fromMaybe 0 (smLookup name frames))
-               + returnSlot opts.target
-      in MkRustStack (acc.depth + size) (maxOf size acc.largest)
-
-    chargePackage : RustStack -> RustPackage -> RustStack
-    chargePackage acc pkg =
-      foldl (\st, leaf => charge st (leaf.symbol, leaf.frameBytes)) (foldl charge acc pkg.helpers) pkg.leaves
 
 covering
 compileShards : StackPlan -> List EmittedShard -> DriverOptions -> String -> IO (Either String DriverResult)
