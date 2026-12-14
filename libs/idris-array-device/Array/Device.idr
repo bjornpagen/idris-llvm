@@ -152,8 +152,10 @@ emit p sources args fg =
             | Left err => refuse InvalidBounds (show err) "Supply a representable Metal launch extent."
       let DispatchRun {} = grid | DispatchEmpty => Right (NoLaunch "metal-m2")
       msl <- compiled (emitMetal [spec])
+      let width = (hwProfileFor spec.profile).warpWidth
       executable bindings (map (metalAlignment spec) spec.params) "metal" msl
-        ("\"profile\":\"metal-m2\",\"scratch\":" ++ show spec.sharedMemBytes ++ "," ++ launchJson grid)
+        ("\"profile\":\"metal-m2\",\"simdWidth\":" ++ show width
+         ++ ",\"scratch\":" ++ show spec.sharedMemBytes ++ "," ++ launchJson grid)
     TargetNvidiaSm86 => do
       (spec, bindings) <- gpu targetPtxSm86
       let Right grid = evalLaunchGrid spec bindings
@@ -170,9 +172,12 @@ emit p sources args fg =
       _ <- compiled (bindRows verified bindings)
       case lowerUOpWithBindingPlan verified [] of
         Left err => refuse UnsupportedTarget (show err) "Retain the source arithmetic contract on a supported backend."
-        Right hlo => Right (Emitted pjrtFormat hlo.stableHloText
-          ("\"profile\":\"stablehlo\",\"argumentShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.argBindings)
-            ++ ",\"resultShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.outBindings)))
+        Right hlo =>
+          let inputs = hlo.bindingPlan.argBindings
+              outputs = hlo.bindingPlan.outBindings
+          in executable bindings (map (.alignBytes) (inputs ++ outputs)) pjrtFormat hlo.stableHloText
+               ("\"profile\":\"stablehlo\",\"argumentShapes\":" ++ show (map (.physicalShape) inputs)
+                ++ ",\"resultShapes\":" ++ show (map (.physicalShape) outputs))
   where
     binding : Nat -> TensorBindingDesc -> Either Refusal LaunchArg
     binding fresh b = do

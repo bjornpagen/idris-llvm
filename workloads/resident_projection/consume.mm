@@ -182,6 +182,8 @@ int main(int argc, char **argv) {
     if (!fn) return fail(@"missing kernel entry");
     id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:fn error:&error];
     if (!pipeline) return fail(error.localizedDescription);
+    if (pipeline.threadExecutionWidth != [plan[@"simdWidth"] unsignedIntegerValue])
+      return fail(@"Metal SIMD width differs from the compiled schedule");
     id<MTLCommandQueue> queue = [device newCommandQueue];
     if (!queue) return fail(@"cannot create command queue");
     MTLSize grid = sizeOf(plan[@"grid"]), block = sizeOf(plan[@"block"]), limit = device.maxThreadsPerThreadgroup;

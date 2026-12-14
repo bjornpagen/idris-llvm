@@ -106,13 +106,6 @@ tpuDTypeIsFloat TpuI4Packed = False
 tpuDTypeIsFloat TpuS64      = False
 tpuDTypeIsFloat TpuU32      = False
 
-public export
-tpuDTypeIsMxuInput : TpuDType -> Bool
-tpuDTypeIsMxuInput TpuF8E4M3FN = True
-tpuDTypeIsMxuInput TpuF8E5M2   = True
-tpuDTypeIsMxuInput TpuBF16     = True
-tpuDTypeIsMxuInput _           = False
-
 ||| Exact storage footprint in bytes (accounts for 2-elements-per-byte `TpuI4Packed`).
 public export
 tpuTensorBytes : (elems : Nat) -> TpuDType -> Nat
@@ -326,10 +319,6 @@ Eq VmemRef where
         && a.rows == b.rows && a.cols == b.cols
         && a.dtype == b.dtype && a.span == b.span && a.phase == b.phase
 
-public export
-vmemRefBytes : VmemRef -> Nat
-vmemRefBytes v = tpuTensorBytes (v.rows * v.cols) v.dtype
-
 ||| Parse and mint an `(8, 128)`-aligned `VmemRef` once at the boundary.
 public export
 mkVmemRef : (refId : Nat) -> (name : String) -> (rows, cols : Nat) ->
@@ -393,17 +382,6 @@ data IciCollective : Type where
                           (channelId : Nat) -> IciCollective
   CollRemoteRdma        : (axis : IciAxis) -> (srcChip : Nat) -> (dstChip : Nat) ->
                           (sendSem : SemId) -> (recvSem : SemId) -> IciCollective
-
-||| Typed async DMA transfer op (HBM <-> VMEM or cross-chip ICI RDMA).
-public export
-data DmaOp : Type where
-  DmaHbmToVmem : (src : HbmRef) -> (rowIdx : String) -> (colIdx : String) ->
-                 (dst : VmemRef) -> (sem : SemId) -> DmaOp
-  DmaVmemToHbm : (src : VmemRef) -> (dst : HbmRef) -> (rowIdx : String) -> (colIdx : String) ->
-                 (sem : SemId) -> DmaOp
-  DmaIciRemote : (src : VmemRef) -> (dst : VmemRef) -> (axis : IciAxis) ->
-                 (targetChip : Nat) -> (sendSem : SemId) -> (recvSem : SemId) -> DmaOp
-  DmaWait      : (hbm : HbmRef) -> (vmem : VmemRef) -> (sem : SemId) -> DmaOp
 
 ||| Auxiliary SparseCore (4 per Ironwood chip) irregular ops carrying asymmetric
 ||| Push (`pushSrcSem` + receiver `pushWriteSem`) vs Pull (`pullSem`) semaphores.
