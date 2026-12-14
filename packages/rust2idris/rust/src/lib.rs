@@ -298,8 +298,7 @@ fn emit_core_fn(out: &mut String, id: usize, op: &VerifiedOperation) {
         };
         let _ = writeln!(
             out,
-            "pub(crate) static OP_{}: r2i_driver::Operation<{result}> = r2i_driver::Operation::new();",
-            id
+            "pub(crate) type Reply{id} = {result};\npub(crate) static OP_{id}: r2i_driver::Operation<Reply{id}> = r2i_driver::Operation::new();"
         );
     }
     let ret_rust = rust_return(op.returns.transport(), "*mut R2iOwnedResult");
@@ -729,6 +728,20 @@ fn emit_owner_entries(out: &mut String, contract: &SealedContract, id: usize, op
     } else {
         format!("match value {{ {decode} }}")
     };
+    let _ = writeln!(
+        out,
+        r#"#[inline(always)]
+unsafe fn settle_{id}(out: *mut u8, result: Result<Option<r2i_core::Reply{id}>, i32>) -> u64 {{
+    let (tag, payload) = match result {{
+        Ok(Some(value)) => {success},
+        Ok(None) => return 2,
+        Err(e) => (3, e as u64),
+    }};
+    unsafe {{ out.cast::<u64>().write_unaligned(payload.to_le()) }};
+    tag
+}}
+"#
+    );
     let poll = r#"{
         let mut task = task;
         match task.poll() {
@@ -752,13 +765,8 @@ fn emit_owner_entries(out: &mut String, contract: &SealedContract, id: usize, op
 pub unsafe extern "C" fn {symbol}(key: u64, out: *mut u8, bytes: i64) -> u64 {{
     let task = {instance}.ticket(key);
     if bytes != {size} || out.is_null() {{ return 6; }}
-    let (tag, payload) = match {action} {{
-        Ok(Some(value)) => {success},
-        Ok(None) => return 2,
-        Err(e) => (3, e as u64),
-    }};
-    unsafe {{ out.cast::<u64>().write_unaligned(payload.to_le()) }};
-    tag
+    let result = {action};
+    unsafe {{ settle_{id}(out, result) }}
 }}
 "#,
             symbol = entry.symbol(contract, op)

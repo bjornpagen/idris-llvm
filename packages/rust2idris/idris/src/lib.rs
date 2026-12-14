@@ -6,7 +6,7 @@
 //! Keep primitive transports beside their checked wrappers. Public imports
 //! expose only the typed bindings, never a caller-selected pointer or extent.
 
-use r2i_contract::native::{Call, Entry, Transport};
+use r2i_contract::native::{Entry, Leaf, Transport};
 use r2i_contract::{
     HostKind, NativeDescriptor, ParamContract, Refusal, ReturnContract, ScalarTy, SealedContract,
     VerifiedOperation,
@@ -66,8 +66,7 @@ pub fn generate_runtime_package(
         for leaf in leaves {
             let prim = leaf.primitive();
             let ret = leaf.output().idris();
-            let args = leaf.args();
-            let sig: String = args.iter().map(|t| format!("{} -> ", t.idris())).collect();
+            let sig = binders(leaf.args());
             if hosted {
                 let symbol = &leaf.symbol_name;
                 if leaf.entry == Entry::Wait {
@@ -177,19 +176,21 @@ extractResultString p = do
     }
 }
 
-fn emit_ffi(out: &mut String, call: Call, lib: &str) {
+fn binders(args: impl IntoIterator<Item = Transport>) -> String {
     let mut sig = String::new();
-    for a in call.args {
-        let _ = write!(sig, "{} -> ", a.idris());
-        if matches!(a, Transport::Buffer | Transport::Receipt) {
-            sig.push_str("Int64 -> ");
-        }
+    for a in args {
+        let _ = write!(sig, "{} -> ", a.idris_binders());
     }
+    sig
+}
+
+fn emit_ffi(out: &mut String, call: Leaf, lib: &str) {
+    let sig = binders(call.args);
     let _ = writeln!(
         out,
         "%foreign \"C:{},{lib}\"\nprim__{} : {sig}PrimIO {}\n",
         call.symbol,
-        call.name,
+        call.idris,
         call.result.idris()
     );
 }

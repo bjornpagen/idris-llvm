@@ -6,7 +6,7 @@
 use crate::{
     AbiScalar, ExtractedAbi, ExtractedArgAbi, FrameObservation, FutureOutput, NativeDescriptor,
     NativeOperand, NativeResult, NativeScalar, ParamContract, Passing, Refusal, RefusalReason,
-    ReturnContract, ScalarTy, SealedContract, VerifiedOperation, WrapperVerifyReport,
+    ReturnContract, SealedContract, VerifiedOperation, WrapperVerifyReport,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -37,10 +37,6 @@ impl Entry {
         }
     }
 
-    pub fn writes_receipt(self) -> bool {
-        matches!(self, Self::Poll | Self::Wait | Self::Request | Self::Cancel)
-    }
-
     fn suffix(self) -> &'static str {
         match self {
             Self::Digest | Self::Direct => "",
@@ -62,30 +58,28 @@ impl Entry {
 }
 
 /// One C transport used to check the measured ABI and name both adapters.
-pub struct Leaf<'a> {
+pub struct Leaf {
     pub entry: Entry,
     pub idris: String,
     pub symbol: String,
-    pub params: &'a [ParamContract],
-    pub returns: ReturnContract,
+    pub args: Vec<Transport>,
+    pub result: Output,
 }
 
-impl<'a> Leaf<'a> {
-    pub fn digest(contract: &'a SealedContract) -> Self {
+impl Leaf {
+    pub fn digest(contract: &SealedContract) -> Self {
         Self {
             entry: Entry::Digest,
             idris: "contractDigestPrefix".into(),
             symbol: contract.symbol("contractDigestPrefix"),
-
-            params: &[],
-            returns: ReturnContract::Scalar(ScalarTy::U64),
+            args: vec![],
+            result: Output::Scalar(AbiScalar::U64),
         }
     }
 
-    fn operation(contract: &'a SealedContract, op: &'a VerifiedOperation) -> impl Iterator<Item = Self> + 'a {
+    fn operation(contract: &SealedContract, op: &VerifiedOperation) -> impl Iterator<Item = Self> {
         use Entry::*;
-        static KEY: [ParamContract; 1] =
-            [ParamContract::Scalar { index: 0, label: String::new(), ty: ScalarTy::U64 }];
+        use Transport::*;
         let entries: &[Entry] = match op.returns {
             ReturnContract::Owner(FutureOutput::Open { .. }) => {
                 &[Start, Poll, Wait, Request, Cancel, Close]
@@ -93,17 +87,29 @@ impl<'a> Leaf<'a> {
             ReturnContract::Owner(_) => &[Start, Poll, Wait, Request, Cancel],
             _ => &[Direct],
         };
-        entries.iter().copied().map(move |entry| Self {
-            entry,
-            idris: entry.idris(op),
-            symbol: entry.symbol(contract, op),
-
-            params: if matches!(entry, Direct | Start) { &op.params } else { &KEY },
-            returns: if entry == Direct {
-                op.returns.clone()
-            } else {
-                ReturnContract::Scalar(ScalarTy::U64)
-            },
+        entries.iter().copied().map(move |entry| {
+            let idris = entry.idris(op);
+            let key = Scalar(AbiScalar::U64);
+            let args = match entry {
+                Direct | Start => op.params.iter().map(|p| match p {
+                    ParamContract::Scalar { ty, .. } => Scalar(ty.transport()),
+                    ParamContract::OpaqueHandle { .. } if entry == Start => key,
+                    ParamContract::OpaqueHandle { .. } => Shared,
+                    ParamContract::SharedByteSlice { .. }
+                    | ParamContract::SharedStr { .. }
+                    | ParamContract::OwnedCopyMutSlice { .. } => Buffer,
+                }).collect(),
+                Poll | Wait | Request | Cancel => vec![key, Receipt],
+                Close => vec![key],
+                Digest => vec![],
+            };
+            Self {
+                entry,
+                symbol: contract.symbol(&idris),
+                idris,
+                args,
+                result: op.returns.transport(),
+            }
         })
     }
 }
@@ -167,42 +173,6 @@ impl ReturnContract {
     }
 }
 
-pub struct Call {
-    pub name: String,
-    pub symbol: String,
-    pub args: Vec<Transport>,
-    pub result: Output,
-}
-
-impl Leaf<'_> {
-    pub fn call(&self) -> Call {
-        use Transport::*;
-        let mut args: Vec<_> = self
-            .params
-            .iter()
-            .map(|p| match p {
-                ParamContract::Scalar { ty, .. } => Scalar(ty.transport()),
-                ParamContract::OpaqueHandle { .. } if self.entry == Entry::Start => {
-                    Scalar(AbiScalar::U64)
-                }
-                ParamContract::OpaqueHandle { .. } => Shared,
-                ParamContract::SharedByteSlice { .. }
-                | ParamContract::SharedStr { .. }
-                | ParamContract::OwnedCopyMutSlice { .. } => Buffer,
-            })
-            .collect();
-        if self.entry.writes_receipt() {
-            args.push(Receipt);
-        }
-        Call {
-            name: self.idris.clone(),
-            symbol: self.symbol.clone(),
-            args,
-            result: self.returns.transport(),
-        }
-    }
-}
-
 impl SealedContract {
     pub fn needs_owned_result(&self) -> bool {
         self.operations.iter().any(|op| matches!(op.returns.transport(), Output::Owned))
@@ -214,7 +184,7 @@ impl SealedContract {
         format!("r2i_{}_{name}", self.contract_sha256)
     }
 
-    pub fn leaves(&self) -> impl Iterator<Item = Leaf<'_>> {
+    pub fn leaves(&self) -> impl Iterator<Item = Leaf> {
         std::iter::once(Leaf::digest(self))
             .chain(self.operations.iter().flat_map(|op| Leaf::operation(self, op)))
     }
@@ -222,9 +192,9 @@ impl SealedContract {
     pub(crate) fn validate_names(&self) -> Result<(), Refusal> {
         let mut names = std::collections::BTreeSet::new();
         for call in self.chez_calls() {
-            if !names.insert(call.name.clone()) {
+            if !names.insert(call.idris.clone()) {
                 return Err(Refusal::new(
-                    format!("multiple generated bindings for {}", call.name),
+                    format!("multiple generated bindings for {}", call.idris),
                     &self.module,
                     RefusalReason::InvalidIdentifier,
                     "choose a distinct import name, including generated owner and result methods",
@@ -234,7 +204,7 @@ impl SealedContract {
         Ok(())
     }
 
-    fn owned_helpers(&self) -> impl Iterator<Item = Call> {
+    fn owned_helpers(&self) -> impl Iterator<Item = Leaf> {
         use Transport::*;
         let i = Output::Scalar(AbiScalar::I64);
         [
@@ -246,20 +216,18 @@ impl SealedContract {
             ("resFree", vec![Owned], i),
         ]
         .into_iter()
-        .map(move |(name, args, result)| Call {
-            name: name.into(),
+        .map(move |(name, args, result)| Leaf {
+            entry: Entry::Direct,
+            idris: name.into(),
             symbol: self.symbol(name),
             args,
             result,
         })
     }
 
-    pub fn chez_calls(&self) -> Vec<Call> {
-        let mut calls: Vec<_> = self.leaves().map(|leaf| leaf.call()).collect();
-        if self.needs_owned_result() {
-            calls.extend(self.owned_helpers());
-        }
-        calls
+    pub fn chez_calls(&self) -> impl Iterator<Item = Leaf> {
+        let helpers = self.needs_owned_result().then(|| self.owned_helpers());
+        self.leaves().chain(helpers.into_iter().flatten())
     }
 }
 
@@ -326,7 +294,7 @@ impl Wrappers<'_> {
 
     fn take(
         &mut self,
-        call: &Call,
+        call: &Leaf,
     ) -> Result<(Vec<Transport<NativeScalar>>, Output<NativeScalar>), Refusal> {
         let symbol = &call.symbol;
         let abi = self
@@ -358,9 +326,9 @@ impl Wrappers<'_> {
         self.finish()
     }
 
-    pub fn native(&mut self, op: &Leaf<'_>) -> Result<(Vec<NativeOperand>, NativeResult), Refusal> {
+    pub fn native(&mut self, op: &Leaf) -> Result<(Vec<NativeOperand>, NativeResult), Refusal> {
         use Transport::*;
-        let (args, ret) = self.take(&op.call())?;
+        let (args, ret) = self.take(op)?;
         let operands = args
             .into_iter()
             .map(|a| match a {
@@ -395,9 +363,9 @@ impl From<NativeScalar> for AbiScalar {
 }
 
 impl Transport {
-    pub fn idris(self) -> &'static str {
+    pub fn idris_binders(self) -> &'static str {
         match self {
-            Self::Buffer | Self::Receipt => "Buffer",
+            Self::Buffer | Self::Receipt => "Buffer -> Int64",
             Self::Shared | Self::Owned => "AnyPtr",
             Self::Scalar(s) => s.idris_name(),
         }
@@ -430,17 +398,12 @@ impl NativeScalar {
 }
 
 impl NativeDescriptor {
-    pub fn args(&self) -> Vec<Transport> {
-        let mut args = Vec::new();
-        for arg in &self.operands {
-            match *arg {
-                NativeOperand::Copy(s) => args.push(Transport::Scalar(s.into())),
-                NativeOperand::BorrowedSlice | NativeOperand::Receipt => {
-                    args.extend([Transport::Buffer, Transport::Scalar(AbiScalar::I64)]);
-                }
-            }
-        }
-        args
+    pub fn args(&self) -> impl Iterator<Item = Transport> {
+        self.operands.iter().map(|arg| match *arg {
+            NativeOperand::Copy(s) => Transport::Scalar(s.into()),
+            NativeOperand::BorrowedSlice => Transport::Buffer,
+            NativeOperand::Receipt => Transport::Receipt,
+        })
     }
 
     pub fn output(&self) -> Output {
