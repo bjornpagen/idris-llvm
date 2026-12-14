@@ -1512,14 +1512,14 @@ scheduledContraction target kernel ig = do
         CheckedRhsBlockedN bn =>
           guard (natMod (cast upOff) bn == 0)
       pure (CkGateUpGeGlu (cast upOff))
-    FormOnlineVocabStage1 numChunksNd chunkColsNd invT scSl mSl pSumSl pWSl pArgSl chkFma => do
+    FormOnlineVocabStage1 numChunksNd chunkColsNd invT scSl _ mask pSumSl pWSl pArgSl chkFma => do
       nc <- constI64InMap ig.nodeMap numChunksNd
       cc <- constI64InMap ig.nodeMap chunkColsNd
       guard (nc <= cast maxGpuUint32 && ldC == nc)
       case rhsStor of
         CheckedRhsStrided tr ldB => guard (ldB >= (if tr then cast k else cast n))
         CheckedRhsBlockedN _     => pure ()
-      pure (CkOnlineVocabStage1 (cast nc) (cast cc) invT scSl mSl pSumSl pWSl pArgSl chkFma)
+      pure (CkOnlineVocabStage1 (cast nc) (cast cc) invT scSl (map fst mask) pSumSl pWSl pArgSl chkFma)
   let cols = case kind of
         CkOnlineVocabStage1 nc _ _ _ _ _ _ _ _ => nc
         _ => cast n
@@ -1712,9 +1712,9 @@ elementLaunch fg ig writes bx = do
 
 -- The two reads may share storage. Unique destinations, including all
 -- partials, were established separately by writeSlots and the matcher.
-productStorage : FnGraph -> IndexedGraph -> VerifiedContraction ->
+productStorage : FnGraph -> IndexedGraph -> LaunchMapping -> VerifiedContraction ->
                  Either ContractionReject DenseBounds -> Maybe LaunchStorage
-productStorage fg ig vc direct = do
+productStorage fg ig launch vc direct = do
   let bound = resolveGridExtent ig fg.root (S (length fg.nodes))
       borrowed = \i => do (t, Borrow) <- nthList i fg.params | _ => Nothing
                           pure (i, arrayElemTy t)
@@ -1728,8 +1728,15 @@ productStorage fg ig vc direct = do
   columns <- case vc.form of
     FormDenseSingle => Just SameWidth
     FormGateUpGeGlu offset _ => SecondSlice <$> bound offset
-    FormOnlineVocabStage1 count width _ _ mask _ _ _ _ =>
-      [| Partials (bound count) (bound width) (traverse borrowed mask) |]
+    FormOnlineVocabStage1 count width _ _ rhs mask _ _ _ _ => do
+      -- Tiled vocabulary emission clips both the tile and mask read.
+      -- Element launches evaluate the original graph, including padding.
+      let actual = case launch of
+            MapTiledMma _ => const LogicalColumns
+            _ => id
+      maskBinding <- traverse (\(i,r) => do (_, t) <- borrowed i
+                                            pure (i, t, actual r)) mask
+      [| Partials (bound count) (bound width) (pure (actual rhs)) (pure maskBinding) |]
   Right () <- pure (checkProduct planning vc bounds columns)
     | Left _ => Nothing
   pure (ProductDomains vc bounds columns)
@@ -1773,7 +1780,7 @@ extractGpuKernelFromFn kernel = do
   -- row separation and backing spans once the actual pitches are bound.
   storage <- case kernelForm kernel of
     ArrayForm op => pure (ArrayDomains op.storage)
-    ProductForm vc _ direct => productStorage fg indexed vc direct
+    ProductForm vc _ direct => productStorage fg indexed lm vc direct
     OtherForm _ => do
       traverse_ fitsOutput domains
       pure (DirectDomains domains (footprints fg indexed root bs written lm (not (isNil domains))))

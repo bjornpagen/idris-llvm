@@ -56,6 +56,22 @@ rhsStorageStride : UOpId -> RhsStorage -> UOpId
 rhsStorageStride _    (RhsStrided _ ldB) = ldB
 rhsStorageStride kExt (RhsBlockedN _)    = kExt
 
+||| Masking a logit after the dot leaves its operand reads eager. Only
+||| clipping the address itself limits those reads to logical columns.
+public export
+data ColumnRead = LogicalColumns | WholeChunks
+
+public export
+Eq ColumnRead where
+  LogicalColumns == LogicalColumns = True
+  WholeChunks == WholeChunks = True
+  _ == _ = False
+
+public export
+Show ColumnRead where
+  show LogicalColumns = "logical"
+  show WholeChunks = "chunks"
+
 ||| Closed structural form of a graph-verified contraction.
 ||| Every variant carries only the facts meaningful to that form.
 public export
@@ -63,15 +79,16 @@ data ContractionForm : Type where
   FormDenseSingle : ContractionForm
   FormGateUpGeGlu : (rhsUpOffNode : UOpId) -> (rhsUpOffHint : Maybe Nat) -> ContractionForm
   FormOnlineVocabStage1 : (numChunksNode, chunkColsNode : UOpId) -> (invTempSlot : Nat) -> (softcapSlot : Nat) ->
-                          (maskSlot : Maybe Nat) -> (partSumSlot : Nat) -> (partWSlot : Nat) ->
+                          (rhsRead : ColumnRead) -> (mask : Maybe (Nat, ColumnRead)) ->
+                          (partSumSlot : Nat) -> (partWSlot : Nat) ->
                           (partArgmaxSlot : Nat) -> (chunkAllowFma : Bool) -> ContractionForm
 
 public export
 Eq ContractionForm where
   FormDenseSingle       == FormDenseSingle       = True
   FormGateUpGeGlu n1 h1 == FormGateUpGeGlu n2 h2 = n1 == n2 && h1 == h2
-  FormOnlineVocabStage1 c1 w1 t1 s1 m1 ps1 pw1 pa1 f1 == FormOnlineVocabStage1 c2 w2 t2 s2 m2 ps2 pw2 pa2 f2 =
-    c1 == c2 && w1 == w2 && t1 == t2 && s1 == s2 && m1 == m2 && ps1 == ps2 && pw1 == pw2 && pa1 == pa2 && f1 == f2
+  FormOnlineVocabStage1 c1 w1 t1 s1 r1 m1 ps1 pw1 pa1 f1 == FormOnlineVocabStage1 c2 w2 t2 s2 r2 m2 ps2 pw2 pa2 f2 =
+    c1 == c2 && w1 == w2 && t1 == t2 && s1 == s2 && r1 == r2 && m1 == m2 && ps1 == ps2 && pw1 == pw2 && pa1 == pa2 && f1 == f2
   _                     == _                     = False
 
 public export
@@ -79,11 +96,12 @@ Show ContractionForm where
   show FormDenseSingle        = "dense-single"
   show (FormGateUpGeGlu n mh) =
     "gateup-geglu(upOff=v" ++ show n ++ maybe "" (\h => "=" ++ show h) mh ++ ")"
-  show (FormOnlineVocabStage1 nc cc invT sc msk pSum pW pArg chunkFma) =
+  show (FormOnlineVocabStage1 nc cc invT sc rhs msk pSum pW pArg chunkFma) =
     "online-vocab-stage1(chunks=v" ++ show nc ++ ",chunkCols=v" ++ show cc
     ++ ",invT=p" ++ show invT
     ++ ",softcap=p" ++ show sc
-    ++ maybe "" (\m => ",mask=p" ++ show m) msk
+    ++ ",rhs=" ++ show rhs
+    ++ maybe "" (\(m, read) => ",mask=p" ++ show m ++ "/" ++ show read) msk
     ++ ",sum=p" ++ show pSum
     ++ ",w=p" ++ show pW
     ++ ",argmax=p" ++ show pArg
@@ -887,6 +905,7 @@ record VerifiedProdBody where
   rhsSlot    : Nat
   rhsStorage : RhsStorage
   rhsNShift  : Maybe UOpId
+  rhsRead    : ColumnRead
 
 record ChunkReduceHdr where
   constructor MkChunkReduceHdr
@@ -901,7 +920,7 @@ record ParsedValid where
   constructor MkParsedValid
   colId    : UOpId
   vExt     : UOpId
-  maskSlot : Maybe Nat
+  maskSlot : Maybe (Nat, ColumnRead)
   maskLdId : Maybe UOpId
 
 record ParsedLogit where
@@ -910,7 +929,7 @@ record ParsedLogit where
   vExt        : UOpId
   invTempSlot : Nat
   softcapSlot : Nat
-  maskSlot    : Maybe Nat
+  maskSlot    : Maybe (Nat, ColumnRead)
 
 zeroInit : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
            Nat -> RegionId -> UOpNode -> Bool
@@ -1009,7 +1028,7 @@ parseSeededContraction fg =
         Nothing => RejectUnsupportedEpilogue ("unaccounted load v" ++ show ld.nodeId)
 
     verifyProdBody : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode -> Nat ->
-                     RegionNode -> RegionNode -> UOpId -> (RegionId -> UOpId -> Bool) ->
+                     RegionNode -> RegionNode -> UOpId -> (RegionId -> UOpId -> Maybe ColumnRead) ->
                      Maybe (UOpId, UOpId, Nat) -> UOpId ->
                      Either ContractionReject VerifiedProdBody
     verifyProdBody nm rm rLim root rn mp isColVarAt chunkHint redId = do
@@ -1063,31 +1082,37 @@ parseSeededContraction fg =
             aff <- parseAffine2D nm rm rLim root.rgnId kr mp kp ixId
             guard (isNothing aff.colShift)
             pure (sl, aff)
-          matchRhs : UOpNode -> Maybe (Nat, RhsStorage, Maybe UOpId)
-          matchRhs ld = do
+          matchColumn : UOpNode -> ColumnRead -> Maybe (Nat, RhsStorage, Maybe UOpId)
+          matchColumn ld domain = do
             [bufId, ixId] <- pure ld.src | _ => Nothing
             sl <- bufferSlot root Nothing ld.ty bufId
             let isColVar : UOpId -> Bool
-                isColVar = isColVarAt kr
+                isColVar u = isColVarAt kr u == Just domain
+                -- A factored block index derived from chunk and lane
+                -- without a select also reads the final padded lanes.
+                split = if domain == WholeChunks then chunkHint else Nothing
             (do aff <- parseAffine2DWith nm rm rLim root.rgnId kr (== kp) isColVar ixId
                 guard (isNothing aff.rowShift)
                 pure (sl, RhsStrided False aff.strideId, aff.colShift))
               <|> (do aff <- parseAffine2DWith nm rm rLim root.rgnId kr isColVar (== kp) ixId
                       guard (isNothing aff.colShift)
                       pure (sl, RhsStrided True aff.strideId, aff.rowShift))
-              <|> (do (bnVal, blkShift) <- parseBlockedRhsIndex nm rm rLim root.rgnId kr kp isColVar chunkHint kExt ixId
+              <|> (do (bnVal, blkShift) <- parseBlockedRhsIndex nm rm rLim root.rgnId kr kp isColVar split kExt ixId
                       pure (sl, RhsBlockedN bnVal, blkShift))
-          matched : Maybe ((Nat, Affine2D), (Nat, RhsStorage, Maybe UOpId))
+          matchRhs : UOpNode -> Maybe (ColumnRead, Nat, RhsStorage, Maybe UOpId)
+          matchRhs ld = map (LogicalColumns,) (matchColumn ld LogicalColumns)
+                    <|> map (WholeChunks,) (matchColumn ld WholeChunks)
+          matched : Maybe ((Nat, Affine2D), (ColumnRead, Nat, RhsStorage, Maybe UOpId))
           matched =
             (do l <- matchLhs ld1; r <- matchRhs ld2; pure (l, r))
               <|> (do l <- matchLhs ld2; r <- matchRhs ld1; pure (l, r))
-      let Just ((lhsSlot, lhsAff), (rhsSlot, rhsStor, rhsNShift)) = matched
+      let Just ((lhsSlot, lhsAff), (rhsRead, rhsSlot, rhsStor, rhsNShift)) = matched
             | Nothing => Left (RejectMissingOperand "lhs/rhs affine or blocked index")
       if lhsSlot == rhsSlot
         then Left (RejectMissingOperand "distinct lhs/rhs buffers")
         else Right ()
       Right (MkVerifiedProdBody redId seedBits rk kp kExt step.accTy ld1.ty rnd1
-             (foldArithmetic step.permission) lhsSlot lhsAff rhsSlot rhsStor rhsNShift)
+             (foldArithmetic step.permission) lhsSlot lhsAff rhsSlot rhsStor rhsNShift rhsRead)
 
     hasDupRgn : List RegionId -> Bool
     hasDupRgn = go SS.empty
@@ -1274,12 +1299,12 @@ parseSeededContraction fg =
       guard (isDominatingPosInt nm rm rLim rootId useRgn rhs)
       pure (lhs, rhs)
 
-    isStage1Col : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode -> Nat ->
-                  RegionId -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> Bool
-    isStage1Col nm rm rLim rootId useRgn pChunk cChunkCols pC colId vExt candId =
-      candId == colId
-      || isExactChunkCol nm rm rLim rootId useRgn pChunk cChunkCols pC candId
-      || fromMaybe False (do
+    stage1Column : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode -> Nat ->
+                   RegionId -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> Maybe ColumnRead
+    stage1Column nm rm rLim rootId useRgn pChunk cChunkCols pC colId vExt candId =
+      if candId == colId || isExactChunkCol nm rm rLim rootId useRgn pChunk cChunkCols pC candId
+        then Just WholeChunks
+        else do
            nd <- SM.lookup candId nm
            guard (nd.ty == TInt W64 Signed && rgnIsDescOf rm rLim useRgn nd.home)
            (InstWhere, [cId, tVal, fVal]) <- pure (nd.instr, nd.src) | _ => Nothing
@@ -1287,11 +1312,11 @@ parseSeededContraction fg =
            guard (eqExtent nm cV vExt)
            guard (tVal == colId || isExactChunkCol nm rm rLim rootId useRgn pChunk cChunkCols pC tVal)
            guard (domConstI64 nm rm rLim useRgn fVal == Just 0)
-           pure True)
+           pure LogicalColumns
 
     matchMaskOk : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode -> Nat ->
                   RegionNode -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId ->
-                  UOpId -> Maybe (Nat, UOpId)
+                  UOpId -> Maybe ((Nat, ColumnRead), UOpId)
     matchMaskOk nm rm rLim root bodyRgn pChunk cChunkCols pC colId vExt condId = do
       nd <- SM.lookup condId nm
       guard (nd.ty == TBool && rgnIsDescOf rm rLim bodyRgn nd.home)
@@ -1321,14 +1346,14 @@ parseSeededContraction fg =
               pure (un, TInt W32 Signed)
             _ => Nothing
 
-        checkPair : UOpId -> UOpId -> Maybe (Nat, UOpId)
+        checkPair : UOpId -> UOpId -> Maybe ((Nat, ColumnRead), UOpId)
         checkPair ldCand zeroCand = do
           (ld, cmpTy) <- unwrapMaskLoad ldCand
           guard (isZeroIntDom nm rm rLim bodyRgn cmpTy zeroCand)
           [bufId, ixId] <- pure ld.src | _ => Nothing
           sl <- bufferSlot root (Just Borrow) ld.ty bufId
-          guard (isStage1Col nm rm rLim root.rgnId bodyRgn pChunk cChunkCols pC colId vExt ixId)
-          pure (sl, ld.nodeId)
+          read <- stage1Column nm rm rLim root.rgnId bodyRgn pChunk cChunkCols pC colId vExt ixId
+          pure ((sl, read), ld.nodeId)
 
     parseValidConjuncts : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode -> Nat ->
                           RegionNode -> RegionId -> UOpId -> UOpId -> UOpId -> List UOpId ->
@@ -1476,8 +1501,8 @@ parseSeededContraction fg =
               <|> (do sl <- scalarParamSlot root Borrow TF32 smB; pure (sl, smA))
       let Just (invTSlot, dotId) = invTCand
             | Nothing => Left (RejectUnsupportedEpilogue "stage-1 logit requires Borrow TF32 pInvTemp scaling")
-      let colPred : RegionId -> UOpId -> Bool
-          colPred r u = isStage1Col nm rm rLim root.rgnId r pChunk cChunkCols pC pv.colId pv.vExt u
+      let colPred : RegionId -> UOpId -> Maybe ColumnRead
+          colPred r u = stage1Column nm rm rLim root.rgnId r pChunk cChunkCols pC pv.colId pv.vExt u
           chunkHint : Maybe (UOpId, UOpId, Nat)
           chunkHint = do
             ccVal <- constI64InMap nm cChunkCols
@@ -1643,7 +1668,7 @@ parseSeededContraction fg =
       let (InstCast CastTrunc, [colArg]) = (tNd.instr, tNd.src)
             | _ => Left (RejectUnsupportedEpilogue "stage-1 rArgmax must select trunc32(col)")
       if tNd.ty /= TInt W32 Signed || not (rgnIsDescOf rm rLim hdr.bodyRgn.rgnId tNd.home)
-         || not (isStage1Col nm rm rLim root.rgnId hdr.bodyRgn.rgnId pChunk hdr.chunkExt hdr.colP pv.colId pv.vExt colArg)
+         || isNothing (stage1Column nm rm rLim root.rgnId hdr.bodyRgn.rgnId pChunk hdr.chunkExt hdr.colP pv.colId pv.vExt colArg)
         then Left (RejectUnsupportedEpilogue "stage-1 rArgmax trunc32 must truncate global col index")
         else Right ()
       let Just zId = unwrapOptMaskedLogit nm rm rLim root hdr.bodyRgn.rgnId pChunk hdr.chunkExt hdr.colP pv zCand
@@ -1690,7 +1715,7 @@ parseSeededContraction fg =
       eqExtent nm a.vExt b.vExt
       && a.invTempSlot == b.invTempSlot
       && a.softcapSlot == b.softcapSlot
-      && a.maskSlot == b.maskSlot
+      && map fst a.maskSlot == map fst b.maskSlot
       && a.prod.inTy == b.prod.inTy
       && a.prod.inRounding == b.prod.inRounding
       && eqExtent nm a.prod.kExt b.prod.kExt
@@ -1768,7 +1793,7 @@ parseSeededContraction fg =
       (partWSlot, _)             <- verifyStage1Store nm rm rLim root rChunk mp pChunk cNumChunks TF32 stWNd
       (partArgmaxSlot, _)        <- verifyStage1Store nm rm rLim root rChunk mp pChunk cNumChunks (TInt W32 Signed) stArgNd
       let outSlots : List Nat = [partMaxSlot, partSumSlot, partWSlot, partArgmaxSlot]
-          inSlots  : List Nat = pMax.prod.lhsSlot :: pMax.prod.rhsSlot :: maybe [] (\m => [m]) pMax.maskSlot
+          inSlots  : List Nat = pMax.prod.lhsSlot :: pMax.prod.rhsSlot :: maybe [] (\m => [fst m]) pMax.maskSlot
       if hasDupNat outSlots || any (\s => elem s inSlots) outSlots
         then Left (RejectMissingOperand "stage-1 output buffers must be 4 distinct Unique buffers disjoint from inputs")
         else Right ()
@@ -1796,7 +1821,11 @@ parseSeededContraction fg =
                    (constNatHint nm (Just pMax.vExt) 1)
                    (constNatHint nm (Just pMax.prod.kExt) 1)
                    1 lhsOp rhsOp partMaxSlot outStrideSl TF32 TF32 epi fpc
-          form = FormOnlineVocabStage1 cNumChunks cChunkCols pMax.invTempSlot pMax.softcapSlot pMax.maskSlot
+          bodies = [pMax, pSum, pW, pArg]
+          reach = \reads => if elem WholeChunks reads then WholeChunks else LogicalColumns
+          rhs = reach (map (\p => p.prod.rhsRead) bodies)
+          mask = map (\m => (fst m, reach (mapMaybe (map snd . maskSlot) bodies))) pMax.maskSlot
+          form = FormOnlineVocabStage1 cNumChunks cChunkCols pMax.invTempSlot pMax.softcapSlot rhs mask
                    partSumSlot partWSlot partArgmaxSlot chkFpc.allowFma
       Right (MkVerifiedContraction desc mExt pMax.vExt pMax.prod.kExt
                pMax.prod.lhsAff.strideId (rhsStorageStride pMax.prod.kExt pMax.prod.rhsStorage)
@@ -1852,7 +1881,7 @@ parseSeededContraction fg =
       (nExt, rN, np) <- parseRangeChild nm rm rLim root.rgnId rM
       case rN.stmts of
         [redId, storeId] => do
-          b <- verifyProdBody nm rm rLim root rN mp (\_, u => u == np) Nothing redId
+          b <- verifyProdBody nm rm rLim root rN mp (\_, u => guard (u == np) $> LogicalColumns) Nothing redId
           if isJust b.rhsNShift
             then Left (RejectMissingOperand "unexpected rhs shift in single dense contraction")
             else Right ()
@@ -1898,8 +1927,8 @@ parseSeededContraction fg =
                    FormDenseSingle b.rhsStorage b.inRounding, b.seedBits)
 
         [red1Id, red2Id, storeId] => do
-          b1 <- verifyProdBody nm rm rLim root rN mp (\_, u => u == np) Nothing red1Id
-          b2 <- verifyProdBody nm rm rLim root rN mp (\_, u => u == np) Nothing red2Id
+          b1 <- verifyProdBody nm rm rLim root rN mp (\_, u => guard (u == np) $> LogicalColumns) Nothing red1Id
+          b2 <- verifyProdBody nm rm rLim root rN mp (\_, u => guard (u == np) $> LogicalColumns) Nothing red2Id
           if b1.seedBits /= 0 || b2.seedBits /= 0
             then Left (RejectUnsupportedEpilogue "paired reductions require +0 seeds")
             else Right ()

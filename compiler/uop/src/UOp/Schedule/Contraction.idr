@@ -171,33 +171,37 @@ checkSpan env port name ty count = do
     then env.requireBytes port bytes
     else Left (name ++ " byte span exceeds signed i64 addressing")
 
+-- A row of an ordinary chunk loop can read beyond its logical width.
+-- Require those extra elements at the far corner independently of pitch.
+checkMatrix : DomainEnv -> StoragePort -> String -> Ty -> AffineBound -> AffineBound ->
+              AffineBound -> AffineBound -> AffineBound -> Nat -> Either String ()
+checkMatrix env port name ty rows cols pitch dr dc extra = do
+  let lookupArg = env.scalar
+  S i <- boundExtent lookupArg name rows | Z => Right ()
+  S j <- boundExtent lookupArg name cols | Z => Right ()
+  Just stride <- boundValue lookupArg pitch | Nothing => Right ()
+  when (stride < cast (S j)) (Left (name ++ " pitch smaller than row width"))
+  r <- boundValue lookupArg dr
+  c <- boundValue lookupArg dc
+  let offset : Integer = case (r, c) of
+        (Just i, Just j) => i * stride + j
+        _ => 0
+  when (offset < 0) (Left (name ++ " negative origin"))
+  checkSpan env port name ty (extra + storageSpan (S i) (S j) (cast stride) 1 (cast offset))
+
 export
 checkDomain : DomainEnv -> StoragePort -> String -> Ty -> StorageDomain -> Either String ()
-checkDomain env port name ty domain = elements domain >>= checkSpan env port name ty
-  where
-    elements : StorageDomain -> Either String Nat
-    elements (AffineInput rows v) = do
-      m <- boundExtent env.scalar name rows
-      n <- boundExtent env.scalar name v.cols
-      Right (storageSpan m n v.rowStride v.colStride v.offset)
-    elements (Pitched rows cols pitch dr dc) = do
-      let lookupArg = env.scalar
-      S i <- boundExtent lookupArg name rows | Z => Right 0
-      S j <- boundExtent lookupArg name cols | Z => Right 0
-      Just stride <- boundValue lookupArg pitch | Nothing => Right 0
-      when (stride < cast (S j)) (Left (name ++ " pitch smaller than row width"))
-      r <- boundValue lookupArg dr
-      c <- boundValue lookupArg dc
-      let offset : Integer = case (r, c) of
-            (Just i, Just j) => i * stride + j
-            _ => 0
-      if offset < 0 then Left (name ++ " negative origin")
-        else Right (storageSpan (S i) (S j) (cast stride) 1 (cast offset))
-    elements (Interleaved rows cols b) = do
-      S i <- boundExtent env.scalar name rows | Z => Right 0
-      n <- boundExtent env.scalar name cols
-      -- Only the occupied lanes of the last tile contribute.
-      Right (storageSpan (S (natDiv i b)) n (n * b) b (natMod i b))
+checkDomain env port name ty (AffineInput rows v) = do
+  m <- boundExtent env.scalar name rows
+  n <- boundExtent env.scalar name v.cols
+  checkSpan env port name ty (storageSpan m n v.rowStride v.colStride v.offset)
+checkDomain env port name ty (Pitched rows cols pitch dr dc) =
+  checkMatrix env port name ty rows cols pitch dr dc 0
+checkDomain env port name ty (Interleaved rows cols b) = do
+  S i <- boundExtent env.scalar name rows | Z => Right ()
+  n <- boundExtent env.scalar name cols
+  -- Only the occupied lanes of the last tile contribute.
+  checkSpan env port name ty (storageSpan (S (natDiv i b)) n (n * b) b (natMod i b))
 
 export
 checkStorage : DomainEnv -> ArrayFootprint -> Either String ()
@@ -473,7 +477,7 @@ public export
 data ProductColumns
   = SameWidth
   | SecondSlice AffineBound
-  | Partials AffineBound AffineBound (Maybe (Nat, Ty))
+  | Partials AffineBound AffineBound ColumnRead (Maybe (Nat, Ty, ColumnRead))
 
 -- Every output row stores even when K is zero. Inputs are live only
 -- when both free axes run. A dynamic free axis can still make them empty.
@@ -486,32 +490,37 @@ checkProduct env vc b shape = do
       shift = maybe (BoundNat 0) BoundArg d.rowOffSlot
       rhs = reprElemTy d.rhs.repr
   S _ <- boundExtent lookupArg "rows" b.rows | Z => Right ()
-  S n <- boundExtent lookupArg "columns" b.cols | Z => Right ()
-  output <- case shape of
-    Partials count width mask => do
+  n <- boundExtent lookupArg "columns" b.cols
+  (output, extra) <- case shape of
+    Partials count width read mask => do
       nc <- boundValue lookupArg count
       cc <- boundValue lookupArg width
-      case (nc, cc) of
-        (Just c, Just w) =>
-          if validChunks c w (cast (S n))
-            then Right () else Left "chunks must span the columns in signed i64"
-        _ => Right ()
-      traverse_ (\(i,t) => checkDomain env (AtSlot i) "mask" t (rectangle (BoundNat 1) b.cols b.cols)) mask
-      Right count
-    _ => Right b.cols
+      v <- boundValue lookupArg b.cols
+      case (nc, cc, v) of
+        (Just c, Just w, Just logical) => do
+          unless (validChunks c w logical) (Left "chunks must span the columns in signed i64")
+          let padding : ColumnRead -> Nat
+              padding LogicalColumns = 0
+              padding WholeChunks = cast (c * w - logical)
+          traverse_ (\(i,t,r) => checkSpan env (AtSlot i) "mask" t (n + padding r)) mask
+          Right (count, padding read)
+        _ => Right (count, 0)
+    _ => Right (b.cols, 0)
   matrix ResultBuffers "output" d.outTy b.rows output b.outPitch shift
+  let S _ = n | Z => Right ()
   S _ <- boundExtent lookupArg "reduction" b.inner | Z => Right ()
   matrix (AtSlot d.lhs.bufSlot) "lhs" (reprElemTy d.lhs.repr) b.rows b.inner b.lhsPitch shift
   cols <- case shape of
     SecondSlice offset => do
       off <- boundExtent lookupArg "second slice" offset
-      Right (BoundNat (off + S n))
+      Right (BoundNat (off + n))
     _ => Right b.cols
   let port = AtSlot d.rhs.bufSlot
+      reached = if extra == 0 then cols else BoundNat (n + extra)
   case vc.rhsStorage of
-    RhsStrided True _ => matrix port "rhs" rhs cols b.inner b.rhsPitch (BoundNat 0)
-    RhsStrided False _ => matrix port "rhs" rhs b.inner cols b.rhsPitch (BoundNat 0)
-    RhsBlockedN width => checkDomain env port "rhs" rhs (Interleaved cols b.inner width)
+    RhsStrided True _ => matrix port "rhs" rhs reached b.inner b.rhsPitch (BoundNat 0)
+    RhsStrided False _ => checkMatrix env port "rhs" rhs b.inner cols b.rhsPitch (BoundNat 0) (BoundNat 0) extra
+    RhsBlockedN width => checkDomain env port "rhs" rhs (Interleaved reached b.inner width)
   where
     matrix : StoragePort -> String -> Ty -> AffineBound -> AffineBound -> AffineBound -> AffineBound -> Either String ()
     matrix port name ty rows cols pitch shift =
