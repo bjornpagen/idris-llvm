@@ -66,7 +66,7 @@ size (MkVec n fits v cells) = Val n # MkVec n fits v cells
 ||| the vector given back.
 export
 capacity : (1 _ : Vec n a) -> Res Nat (const (Vec n a))
-capacity (MkVec n fits v cells) = let [<c] # cells = LArray.shape cells in c # MkVec n fits v cells
+capacity (MkVec n fits v cells) = let Val c # cells = LArray.lastExtent cells in c # MkVec n fits v cells
 
 ||| An element's position as a `Fin` position of the backing array: the same
 ||| number, below the capacity since the elements fit. No `Index` cell is
@@ -122,7 +122,7 @@ covers (S c) (S r) = LTESucc (covers c r)
 ||| The one comparison is the program's own, its evidence the room's.
 ensure : (need : Nat) -> a -> (1 _ : LArray [<cap] a) -> Room need a
 ensure need v cells =
-  let [<c] # cells = LArray.shape cells in
+  let Val c # cells = LArray.lastExtent cells in
   case choose (need < S c) of
     Left fits => Roomy (fromLteSucc (ltOpReflectsLT need (S c) fits)) cells
     Right _ => Roomy (transitive (lteAddRight need) (covers c (roomFor c need)))
