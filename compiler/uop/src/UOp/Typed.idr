@@ -397,8 +397,7 @@ data Region : (0 tenv : TypeEnv) ->
                Region tenv sigs cenv ph joins loops ctx gctx retT
 
   -- Pull-arrays & Rangeify kernels
-  SArrayBuild : {auto 0 ok : allowedInPhase ph OpArrayBuild = True} ->
-                (rank : Nat) -> (elemTy : Ty) ->
+  SArrayBuild : (rank : Nat) -> (elemTy : Ty) ->
                 Vect rank (Var ctx (TInt W64 Signed)) ->
                 Region tenv sigs cenv ph [] [] (repeatTy rank (TInt W64 Signed) ++ ctx) (shiftGuardsBy rank gctx) elemTy ->
                 Region tenv sigs cenv ph joins loops (TArray rank elemTy :: ctx) (shiftGuards gctx) retT ->

@@ -7,6 +7,7 @@ module UOp.Pass.Destination
 import Data.Bits
 import Data.Fin
 import Data.List
+import Data.List.Quantifiers
 import Data.Maybe
 import Data.SortedMap as SM
 import Linear.ST
@@ -155,12 +156,13 @@ isHole : Ty -> Bool
 isHole (THolePtr _) = True
 isHole _ = False
 
-worker : FnGraph -> Maybe (String, Ty)
-worker fg = do
+export
+workerPair : FnGraph -> Maybe (UOpId, UOpId)
+workerPair fg = do
   root <- lookupRegion fg.root fg.regions
   (r :: h :: _) <- Just root.args | _ => Nothing
   guard (argSpec r == (fg.retTy, Owned) && argSpec h == (THolePtr fg.retTy, Owned))
-  pure (fg.fnName, fg.retTy)
+  pure (r.argId, h.argId)
 
 scopeOf : String -> FnGraph -> DenseIndex (UOpNode, Nat) -> Check Scope
 scopeOf entry fg nodes = do
@@ -180,7 +182,7 @@ scopeOf entry fg nodes = do
       if loop.kind == RgnLoop && k == dest && x == u && ordinary scope xs &&
          argSpec h == (n.ty, Owned) then Right scope else invalid
     (_, [], r :: h :: _) =>
-      if isJust (worker fg) then if exposedRoot entry fg then invalid else Right (Worker r.argId h.argId)
+      if isJust (workerPair fg) then if exposedRoot entry fg then invalid else Right (Worker r.argId h.argId)
       else Right Entry
     (_, [], _) => Right Entry
     _ => invalid
@@ -214,20 +216,50 @@ inspect layouts entry workers fg = do
         (t, _) <- instruction b rn.term
         if finish b active end t then Right () else bad
 
--- Structural and operand typing come from the linked graph. Check the
+needs : FnGraph -> Bool
+needs g = isHole g.retTy || any (any (isHole . argTy) . args) g.regions ||
+          any (\n => isHole n.ty || case n.instr of
+            InstCon _ _ mask => mask /= 0
+            InstHole _ => True
+            _ => False) g.nodes
+
+-- The credit checker can charge a take to the completed root only on
+-- this graph. A detached function cannot certify its incoming worker edges.
+export
+data Destinations : (0 g : FnGraph) -> Type where
+  Closed : (0 none : needs g = False) -> Destinations g
+  Checked : (0 ok : inspect table entry privateFns g = Right ()) -> Destinations g
+
+export
+standalone : (g : FnGraph) -> Either OwnershipError (Destinations g)
+standalone g with (needs g) proof none
+  _ | False = Right (Closed none)
+  _ | True = Left (ErrUnverifiedCredit g.root "destinations need a linked ownership check")
+
+-- Structural and operand typing come from the linked graph. Verify the
 -- residual linear protocol before any frame transformation hides edges.
 export
-verifyDestinations : LayoutTable -> UIRModule -> Either (String, OwnershipError) ()
-verifyDestinations layouts m =
-  let workers = SM.fromList (mapMaybe worker m.fns)
-  in foldlM (\_, g => if needs g then case inspect layouts m.entryName workers g of
-        Left err => Left (g.fnName, err)
-        Right () => Right ()
-      else Right ()) () m.fns
+verifyDestinations : {0 p : FnGraph -> Type} -> LayoutTable -> (m : UIRModule) ->
+                     (0 linked : LinkedProof ph imports m.sums m.fns) ->
+                     ((g : FnGraph) -> (0 ok : Destinations g) -> Either OwnershipError (p g)) ->
+                     Either (String, OwnershipError) (All p m.fns)
+verifyDestinations layouts m linked check =
+  go (SM.fromList (mapMaybe worker m.fns)) m.fns
   where
-    needs : FnGraph -> Bool
-    needs g = isHole g.retTy || any (any (isHole . argTy) . args) g.regions ||
-              any (\n => isHole n.ty || case n.instr of
-                InstCon _ _ mask => mask /= 0
-                InstHole _ => True
-                _ => False) g.nodes
+    worker : FnGraph -> Maybe (String, Ty)
+    worker fg = map (const (fg.fnName, fg.retTy)) (workerPair fg)
+
+    verify : SM.SortedMap String Ty -> (g : FnGraph) -> Check (p g)
+    verify workers g with (needs g) proof none
+      _ | False = check g (Closed none)
+      _ | True with (inspect layouts m.entryName workers g) proof ok
+        _ | Left err = Left err
+        _ | Right () = check g (Checked ok)
+
+    go : SM.SortedMap String Ty -> (gs : List FnGraph) ->
+         Either (String, OwnershipError) (All p gs)
+    go _ [] = Right []
+    go ws (g :: gs) = do
+      Right head <- pure (verify ws g) | Left err => Left (g.fnName, err)
+      rest <- go ws gs
+      Right (head :: rest)

@@ -251,7 +251,7 @@ request st cal args = do
   case SM.lookup key known of
     Just w => pure (Just w)
     Nothing => do
-      Just (w, _) <- register st (\w => specializeST st.env st.sums w cal.body args)
+      Just (w, _) <- register st (\w => specializeST st.sums w cal.body args)
         | Nothing => pure Nothing
       writeSTRef st.selected (SM.insert key w known)
       modifySTRef st.stats (\a => { specsCreated $= S } a)
@@ -337,7 +337,7 @@ buildRoute st cal args tr = do
       carry = concatMap spec (zip extra (removeAt tr.before cal.body.params))
       slot = length (actuals (take tr.before args))
   Just targets <- mapStrictST atExit exits | Nothing => pure Nothing
-  Just (w, body) <- register st (\w => pure (routeExits st.env w tr.source cal.body.retTy carry targets slot))
+  Just (w, body) <- register st (\w => pure (routeExits w tr.source cal.body.retTy carry targets slot))
     | Nothing => pure Nothing
   pure (Just (Routed w (consumer st w.index body)))
   where
@@ -408,7 +408,7 @@ planBody st f =
         rs <- mapListST (\r => do
           stmts <- filterListST keep r.stmts
           pure (retainBindings r stmts)) f.regions
-        pure (conservativeDce st.env ({ nodes := ns, regions := rs } f))) (pure f))
+        pure (conservativeDce ({ nodes := ns, regions := rs } f))) (pure f))
   where
     scan : Scope s -> Edits s -> List UOpId -> ST s ()
     scan _ _ [] = pure ()

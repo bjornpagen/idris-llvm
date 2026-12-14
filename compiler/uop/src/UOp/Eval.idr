@@ -31,6 +31,17 @@ public export
 Addr : Type
 Addr = Nat
 
+-- Backing identity is independent of a borrowed coordinate system.
+-- Each stride belongs to one extent. A rank-zero array has no axes.
+public export
+data ArrayLayout = LinearStorage | Strided Integer (List (Integer, Integer))
+
+public export
+Eq ArrayLayout where
+  LinearStorage == LinearStorage = True
+  Strided x xs == Strided y ys = x == y && xs == ys
+  _ == _ = False
+
 ||| Runtime values in the checked reference machine. No floating `VUnset` exists.
 public export
 data Val : Type where
@@ -44,8 +55,7 @@ data Val : Type where
   VBuilder : String -> Val
   VAtom    : (sumId : Nat) -> (ctorId : Nat) -> Val
   VCell    : Addr -> Val
-  VArray   : Addr -> Val
-  VView    : Addr -> (offset : Integer) -> (extents : List Integer) -> (strides : List Integer) -> Val
+  VArray   : Addr -> ArrayLayout -> Val
   VHole    : Addr -> Val
   VMemo    : Addr -> Val
   VClosure : RegionId -> List Val -> Val
@@ -65,8 +75,7 @@ eqVal (VStr a) (VStr b) = a == b
 eqVal (VBuilder a) (VBuilder b) = a == b
 eqVal (VAtom s1 c1) (VAtom s2 c2) = s1 == s2 && c1 == c2
 eqVal (VCell a) (VCell b) = a == b
-eqVal (VArray a) (VArray b) = a == b
-eqVal (VView a1 o1 e1 s1) (VView a2 o2 e2 s2) = a1 == a2 && o1 == o2 && e1 == e2 && s1 == s2
+eqVal (VArray a x) (VArray b y) = a == b && x == y
 eqVal (VHole a) (VHole b) = a == b
 eqVal (VMemo a) (VMemo b) = a == b
 eqVal (VClosure r1 c1) (VClosure r2 c2) = r1 == r2 && eqValList c1 c2
@@ -93,8 +102,8 @@ Show Val where
   show (VBuilder s) = "builder(\"" ++ s ++ "\")"
   show (VAtom sid cid) = "atom#" ++ show sid ++ "." ++ show cid
   show (VCell a) = "cell@" ++ show a
-  show (VArray a) = "arr@" ++ show a
-  show (VView a off _ _) = "view@" ++ show a ++ "+" ++ show off
+  show (VArray a LinearStorage) = "arr@" ++ show a
+  show (VArray a (Strided off _)) = "view@" ++ show a ++ "+" ++ show off
   show (VHole a) = "hole@" ++ show a
   show (VMemo a) = "memo@" ++ show a
   show (VClosure r _) = "clos@r" ++ show r
@@ -409,7 +418,7 @@ dupVal (VCell a) h =
       Right ({ cells := setAssoc a (CellLive (S rc) sid cid fs) h.cells
              , rcOpsCount := S h.rcOpsCount
              } h)
-dupVal (VArray a) h =
+dupVal (VArray a _) h =
   case lookup a h.arrays of
     Nothing => Left (FaultMissingEntity ("arr@" ++ show a))
     Just ArrDead => Left (FaultUseAfterFree a)
@@ -428,7 +437,7 @@ isUniqueVal (VCell a) h =
     Just (CellToken _ _ _) => Left (FaultUseAfterFree a)
     Just (CellStatic _ _ _) => Right False
     Just (CellLive rc _ _ _) => Right (rc == 1)
-isUniqueVal (VArray a) h =
+isUniqueVal (VArray a _) h =
   case lookup a h.arrays of
     Nothing => Left (FaultMissingEntity ("arr@" ++ show a))
     Just ArrDead => Left (FaultUseAfterFree a)
@@ -537,7 +546,7 @@ dropValBounded (S bound) DropFull (VCell a) h =
              , rcOpsCount := S h.rcOpsCount
              } h)
     Just (CellLive Z _ _ _) => Left (FaultBadFreeCount a 0)
-dropValBounded (S bound) DropFull (VArray a) h =
+dropValBounded (S bound) DropFull (VArray a _) h =
   case lookup a h.arrays of
     Nothing => Left (FaultMissingEntity ("arr@" ++ show a))
     Just ArrDead => Left (FaultDoubleFree a)
@@ -725,9 +734,9 @@ checkGuardVal GuardFinite [VF64 bits] = Right (isFiniteF64Bits bits)
 checkGuardVal GuardFitsByte [VBits W64 Signed x] =
   let sx = toSigned W64 x
   in Right (sx >= 0 && sx < 256)
-checkGuardVal GuardHoldsString [VArray a, VBits W64 Signed off, VBits W64 Signed len] =
+checkGuardVal GuardHoldsString [VArray a LinearStorage, VBits W64 Signed off, VBits W64 Signed len] =
   Right (a /= 0 && toSigned W64 off >= 0 && toSigned W64 len >= 0)
-checkGuardVal GuardDistinctBuf [VArray a, VArray b] = Right (a /= b)
+checkGuardVal GuardDistinctBuf [VArray a LinearStorage, VArray b LinearStorage] = Right (a /= b)
 checkGuardVal gk _ = Left (FaultTypeError ("malformed guard operands for " ++ show gk))
 
 valToStr : Val -> String
@@ -814,37 +823,41 @@ readArraySlot a si h =
     Just ArrDead => Left (FaultUseAfterFree a)
     Nothing => Left (FaultMissingEntity ("arr@" ++ show a))
 
+asIndex : Val -> Either MachineFault Integer
+asIndex (VBits W64 Signed x) = Right (toSigned W64 x)
+asIndex _ = Left (FaultTypeError "expected an i64 coordinate")
+
+denseShape : List Integer -> ArrayLayout
+denseShape es = Strided 0 (snd (foldl step (1, []) (reverse es)))
+  where
+    step : (Integer, List (Integer, Integer)) -> Integer -> (Integer, List (Integer, Integer))
+    step (stride, axes) extent = (stride * extent, (extent, stride) :: axes)
+
 evalArrayIndexVal : Val -> List Val -> Heap -> Either MachineFault Val
-evalArrayIndexVal (VArray a) [VBits W64 Signed idx] h =
-  readArraySlot a (toSigned W64 idx) h
-evalArrayIndexVal (VView a off exts strs) idxVals h = do
-  lin <- computeLin off exts strs idxVals
+evalArrayIndexVal (VArray a LinearStorage) [i] h = do
+  idx <- asIndex i
+  readArraySlot a idx h
+evalArrayIndexVal (VArray a (Strided off axes)) indices h = do
+  lin <- locate off axes indices
   readArraySlot a lin h
   where
-    computeLin : Integer -> List Integer -> List Integer -> List Val -> Either MachineFault Integer
-    computeLin acc [] [] [] = Right acc
-    computeLin acc (e :: es) (st :: sts) (VBits W64 Signed ix :: is) =
-      let si = toSigned W64 ix
-      in if si < 0 || si >= e then Left (FaultOutOfBounds a si)
-         else computeLin (acc + si * st) es sts is
-    computeLin _ _ _ _ = Left (FaultTypeError "array_view rank mismatch")
-evalArrayIndexVal _ _ _ = Left (FaultTypeError "array_index expects array/view + i64 indices")
+    locate : Integer -> List (Integer, Integer) -> List Val -> Either MachineFault Integer
+    locate acc [] [] = Right acc
+    locate acc ((e, stride) :: ds) (v :: vs) = do
+      i <- asIndex v
+      if i < 0 || i >= e then Left (FaultOutOfBounds a i) else locate (acc + i * stride) ds vs
+    locate _ _ _ = Left (FaultTypeError "array_index rank mismatch")
+evalArrayIndexVal _ _ _ = Left (FaultTypeError "array_index needs a shaped array or a single linear index")
 
 evalArrayViewVal : Val -> Val -> List Val -> List Val -> Either MachineFault Val
-evalArrayViewVal base (VBits W64 Signed off) extVs strVs = do
-  exts <- mapI64 extVs
-  strs <- mapI64 strVs
-  let baseOff = toSigned W64 off
-  case base of
-    VArray a => Right (VView a baseOff exts strs)
-    VView a o0 _ _ => Right (VView a (o0 + baseOff) exts strs)
-    _ => Left (FaultTypeError "array_view expects array/view")
-  where
-    mapI64 : List Val -> Either MachineFault (List Integer)
-    mapI64 [] = Right []
-    mapI64 (VBits W64 Signed x :: xs) = map (toSigned W64 x ::) (mapI64 xs)
-    mapI64 _ = Left (FaultTypeError "array_view extent/stride must be i64")
-evalArrayViewVal _ _ _ _ = Left (FaultTypeError "array_view expects i64 offset")
+evalArrayViewVal (VArray a layout) start extVs strVs = do
+  offset <- asIndex start
+  exts <- traverse asIndex extVs
+  strides <- traverse asIndex strVs
+  unless (length exts == length strides) (Left (FaultTypeError "unpaired array_view axes"))
+  let origin = case layout of LinearStorage => 0; Strided off _ => off
+  Right (VArray a (Strided (origin + offset) (zip exts strides)))
+evalArrayViewVal _ _ _ _ = Left (FaultTypeError "array_view expects an array")
 
 evalTagVal : Val -> Heap -> Either MachineFault Val
 evalTagVal (VAtom _ cid) _ = Right (VBits W32 Unsigned (maskBits W32 (cast cid)))
@@ -953,6 +966,20 @@ lookupFnGraph : String -> List FnGraph -> Maybe FnGraph
 lookupFnGraph _ [] = Nothing
 lookupFnGraph nm (f :: fs) = if f.fnName == nm then Just f else lookupFnGraph nm fs
 
+-- Fastest axis first. An empty axis list visits the scalar coordinate
+-- once. A nonpositive extent anywhere visits no coordinate at all.
+Coordinate : Type
+Coordinate = List (Integer, Integer)
+
+firstCoordinate : List Integer -> Maybe Coordinate
+firstCoordinate es = if any (<= 0) es then Nothing else Just (map (0,) (reverse es))
+
+advance : Coordinate -> Maybe Coordinate
+advance [] = Nothing
+advance ((i, n) :: rest) =
+  if i + 1 < n then Just ((i + 1, n) :: rest)
+  else map ((0, n) ::) (advance rest)
+
 mutual
   demandVal : Nat -> FnGraph -> UOpId -> ValEnv -> Heap -> Either MachineFault (Val, ValEnv)
   demandVal Z _ _ _ _ = Left FaultOutOfFuel
@@ -975,41 +1002,20 @@ mutual
     (vs, env2) <- demandVals bound fg us env1 h
     Right (v :: vs, env2)
 
-  evalBuildElems : Nat -> List FnGraph -> FnGraph -> RegionId -> Nat -> Nat ->
-                   ValEnv -> Heap -> List Val -> Either MachineFault (List Val, Heap)
-  evalBuildElems Z _ _ _ _ _ _ _ _ = Left FaultOutOfFuel
-  evalBuildElems (S fuel) prog fg bodyR cur n env h accRev =
-    if cur >= n then Right (reverse accRev, h)
-    else case evalRegion fuel prog fg bodyR [VBits W64 Signed (maskBits W64 (cast cur))] env h of
-      OutReturned v h1 => evalBuildElems fuel prog fg bodyR (S cur) n env h1 (v :: accRev)
-      OutFault f _ => Left f
-      OutCrashed c _ _ => Left (FaultTypeError ("crash in array_build: " ++ show c))
-      OutExited _ _ => Left (FaultTypeError "exit in array_build")
-
-  evalReduceLoop : Nat -> List FnGraph -> FnGraph -> AcOp -> RegionId -> Nat -> Nat ->
-                   Val -> ValEnv -> Heap -> Either MachineFault (Val, Heap)
-  evalReduceLoop Z _ _ _ _ _ _ _ _ _ = Left FaultOutOfFuel
-  evalReduceLoop (S fuel) prog fg acOp bodyR cur n acc env h =
-    if cur >= n then Right (acc, h)
-    else case evalRegion fuel prog fg bodyR [VBits W64 Signed (maskBits W64 (cast cur))] env h of
-      OutReturned v h1 =>
-        case evalAcOp acOp acc v of
-          Left f => Left f
-          Right acc' => evalReduceLoop fuel prog fg acOp bodyR (S cur) n acc' env h1
-      OutFault f _ => Left f
-      OutCrashed c _ _ => Left (FaultTypeError ("crash in reduce: " ++ show c))
-      OutExited _ _ => Left (FaultTypeError "exit in reduce")
-
-  evalRangeLoop : Nat -> List FnGraph -> FnGraph -> RegionId -> Nat -> Nat ->
-                  ValEnv -> Heap -> Either MachineFault Heap
-  evalRangeLoop Z _ _ _ _ _ _ _ = Left FaultOutOfFuel
-  evalRangeLoop (S fuel) prog fg bodyR cur n env h =
-    if cur >= n then Right h
-    else case evalRegion fuel prog fg bodyR [VBits W64 Signed (maskBits W64 (cast cur))] env h of
-      OutReturned _ h1 => evalRangeLoop fuel prog fg bodyR (S cur) n env h1
-      OutFault f _ => Left f
-      OutCrashed c _ _ => Left (FaultTypeError ("crash in range: " ++ show c))
-      OutExited _ _ => Left (FaultTypeError "exit in range")
+  -- Build, range and reduction share the visit order and the original
+  -- abnormal outcome, including its location and the heap at that point.
+  evalIndexed : Nat -> List FnGraph -> FnGraph -> RegionId -> Maybe Coordinate ->
+                ValEnv -> Heap -> (a -> Val -> Either MachineFault a) -> a ->
+                Either EvalOutcome (a, Heap)
+  evalIndexed _ _ _ _ Nothing _ h _ acc = Right (acc, h)
+  evalIndexed Z _ _ _ _ _ h _ _ = Left (OutFault FaultOutOfFuel h)
+  evalIndexed (S fuel) prog fg body (Just point) env h step acc =
+    let args = foldl (\vs, (i, _) => VBits W64 Signed i :: vs) [] point
+    in case evalRegion fuel prog fg body args env h of
+      OutReturned v h1 => case step acc v of
+        Left f => Left (OutFault f h1)
+        Right acc1 => evalIndexed fuel prog fg body (advance point) env h1 step acc1
+      other => Left other
 
   evalStmts : Nat -> List FnGraph -> FnGraph -> List UOpId -> ValEnv -> Heap ->
               Either EvalOutcome (ValEnv, Heap)
@@ -1092,15 +1098,15 @@ mutual
                 let sn = toSigned W64 n
                 in if sn <= 0 then
                      let (a, h1) = allocArray [] h
-                     in evalStmts fuel prog fg rest (setVal nd (VArray a) env1) h1
+                     in evalStmts fuel prog fg rest (setVal nd (VArray a LinearStorage) env1) h1
                    else
                      let (a, h1) = allocArray (replicate (cast sn) (VBits W64 Signed 0)) h
-                     in evalStmts fuel prog fg rest (setVal nd (VArray a) env1) h1
+                     in evalStmts fuel prog fg rest (setVal nd (VArray a LinearStorage) env1) h1
               Right _ => Left (OutFault (FaultTypeError "alloc expects i64 count") h)
           InstLoad _ =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
-              Right ([VArray a, VBits W64 Signed idx], env1) =>
+              Right ([VArray a LinearStorage, VBits W64 Signed idx], env1) =>
                 let si = toSigned W64 idx
                 in case lookup a h.arrays of
                   Just (ArrLive _ slots) =>
@@ -1111,7 +1117,7 @@ mutual
                       Nothing => Left (OutFault (FaultOutOfBounds a si) h)
                   Just ArrDead => Left (OutFault (FaultUseAfterFree a) h)
                   Nothing => Left (OutFault (FaultMissingEntity ("arr@" ++ show a)) h)
-              Right ([VArray a], env1) =>
+              Right ([VArray a LinearStorage], env1) =>
                 -- IORef 1-slot load
                 case lookup a h.arrays of
                   Just (ArrLive _ (SlotVal v :: _)) => evalStmts fuel prog fg rest (setVal nd v env1) h
@@ -1120,7 +1126,7 @@ mutual
           InstStore _ =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
-              Right ([VArray a, VBits W64 Signed idx, val], env1) =>
+              Right ([VArray a LinearStorage, VBits W64 Signed idx, val], env1) =>
                 let si = toSigned W64 idx
                 in case lookup a h.arrays of
                   Just (ArrLive rc slots) =>
@@ -1131,7 +1137,7 @@ mutual
                         evalStmts fuel prog fg rest env1 ({ arrays := setAssoc a (ArrLive rc slots') h.arrays } h)
                   Just ArrDead => Left (OutFault (FaultUseAfterFree a) h)
                   Nothing => Left (OutFault (FaultMissingEntity ("arr@" ++ show a)) h)
-              Right ([VArray a, val], env1) =>
+              Right ([VArray a LinearStorage, val], env1) =>
                 case lookup a h.arrays of
                   Just (ArrLive rc (_ :: ss)) =>
                     evalStmts fuel prog fg rest env1 ({ arrays := setAssoc a (ArrLive rc (SlotVal val :: ss)) h.arrays } h)
@@ -1140,51 +1146,42 @@ mutual
           InstExchange _ _ =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
-              Right ([VArray a, VBits W64 Signed idx, val], env1) =>
+              Right ([VArray a LinearStorage, VBits W64 Signed idx, val], env1) =>
                 let si = toSigned W64 idx
                 in if si < 0 then Left (OutFault (FaultOutOfBounds a si) h)
                    else case exchangeSlot h a (cast si) val of
                      Left f => Left (OutFault f h)
                      Right (oldV, h1) => evalStmts fuel prog fg rest (setVal nd oldV env1) h1
               Right _ => Left (OutFault (FaultTypeError "exchange expects (larr, i64, val)") h)
-          InstArrayBuild _ bodyR =>
-            case demandVals nodeBound fg nd.src env h of
-              Left f => Left (OutFault f h)
-              Right ([VBits W64 Signed n], env1) =>
-                let sn = toSigned W64 n
-                in if sn <= 0 then
-                     let (a, h1) = allocArray [] h
-                     in evalStmts fuel prog fg rest (setVal nd (VArray a) env1) h1
-                   else case evalBuildElems fuel prog fg bodyR 0 (cast sn) env1 h [] of
-                     Left f => Left (OutFault f h)
-                     Right (elems, h1) =>
-                       let (a, h2) = allocArray elems h1
-                       in evalStmts fuel prog fg rest (setVal nd (VArray a) env1) h2
-              Right _ => Left (OutFault (FaultTypeError "array_build rank-1 expects 1 extent") h)
+          InstArrayBuild rank bodyR => do
+            Right (values, env1) <- pure (demandVals nodeBound fg nd.src env h)
+              | Left f => Left (OutFault f h)
+            Right sizes <- pure (traverse asIndex values) | Left f => Left (OutFault f h)
+            unless (length sizes == rank) (Left (OutFault (FaultTypeError "array_build rank mismatch") h))
+            (vs, h1) <- evalIndexed fuel prog fg bodyR (firstCoordinate sizes) env1 h
+                                    (\acc, v => Right (v :: acc)) []
+            let (a, h2) = allocArray (reverse vs) h1
+            evalStmts fuel prog fg rest (setVal nd (VArray a (denseShape sizes)) env1) h2
           InstRange _ bodyR =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
-              Right ([VBits W64 Signed n], env1) =>
-                let sn = toSigned W64 n
-                in if sn <= 0 then evalStmts fuel prog fg rest env1 h
-                   else case evalRangeLoop fuel prog fg bodyR 0 (cast sn) env1 h of
-                     Left f => Left (OutFault f h)
-                     Right h1 => evalStmts fuel prog fg rest env1 h1
+              Right ([VBits W64 Signed n], env1) => do
+                (_, h1) <- evalIndexed fuel prog fg bodyR (firstCoordinate [toSigned W64 n]) env1 h
+                                       (\_, _ => Right ()) ()
+                evalStmts fuel prog fg rest (setVal nd VUnit env1) h1
               Right _ => Left (OutFault (FaultTypeError "range expects i64 extent") h)
           InstReduce step bodyR =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
-              Right ([VBits W64 Signed n, initV], env1) =>
-                let sn = toSigned W64 n
-                in if sn <= 0 then evalStmts fuel prog fg rest (setVal nd initV env1) h
-                   else case evalReduceLoop fuel prog fg step.operation bodyR 0 (cast sn) initV env1 h of
-                     Left f => Left (OutFault f h)
-                     Right (resV, h1) => evalStmts fuel prog fg rest (setVal nd resV env1) h1
+              Right ([VBits W64 Signed n, seed], env1) => do
+                (v, h1) <- evalIndexed fuel prog fg bodyR (firstCoordinate [toSigned W64 n]) env1 h
+                                       (evalAcOp step.operation) seed
+                evalStmts fuel prog fg rest (setVal nd v env1) h1
               Right _ => Left (OutFault (FaultTypeError "reduce expects (i64, init)") h)
           InstArrayUpdate updR =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
-              Right ([VArray a, VBits W64 Signed idx], env1) =>
+              Right ([VArray a LinearStorage, VBits W64 Signed idx], env1) =>
                 let si = toSigned W64 idx
                 in if si < 0 then Left (OutFault (FaultOutOfBounds a si) h)
                    else case vacateSlot h a (cast si) of

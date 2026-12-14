@@ -24,10 +24,10 @@ import UOp.Wire
 %default total
 
 public export
-0 applyNeverEliminable : (tenv : TypeEnv) -> (fnEff : String -> Effects) -> (nd : UOpNode) ->
+0 applyNeverEliminable : (nd : UOpNode) ->
                          nd.instr = InstApply ->
-                         canEliminate (nodeLocalEffects tenv fnEff nd) = False
-applyNeverEliminable _ _ (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
+                         canEliminate (nodeLocalEffects nd) = False
+applyNeverEliminable (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
 
 ||| A pass can consult a snapshot or decline to delete calls. There is no
 ||| callback for manufacturing an optimistic answer when information is absent.
@@ -45,8 +45,8 @@ canDiscard (Snapshot table) name = fromMaybe False (lookup name table)
 -- A callee summary controls only a direct call. Local effects and the
 -- statement's own operation determine every other keep decision.
 public export
-isMustKeepStmt : TypeEnv -> CallPermissions -> UOpNode -> Bool
-isMustKeepStmt tenv permit nd = case nd.instr of
+isMustKeepStmt : CallPermissions -> UOpNode -> Bool
+isMustKeepStmt permit nd = case nd.instr of
   InstCall _ nm => not (canDiscard permit nm)
   InstExtCall sid nm => case resolveBuiltinSym sid nm of
     Nothing => True
@@ -58,47 +58,46 @@ isMustKeepStmt tenv permit nd = case nd.instr of
   InstRange _ _ => True
   InstReduce _ _ => True
   InstApply => True
-  _ => opWritesMemory nd.op || not (canEliminate (nodeLocalEffects tenv (const allEffects) nd))
+  _ => opWritesMemory nd.op || not (canEliminate (nodeLocalEffects nd))
 
 public export
-0 applyAlwaysKept : (tenv : TypeEnv) -> (permit : CallPermissions) ->
+0 applyAlwaysKept : (permit : CallPermissions) ->
                     (nd : UOpNode) -> nd.instr = InstApply ->
-                    isMustKeepStmt tenv permit nd = True
-applyAlwaysKept _ _ (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
+                    isMustKeepStmt permit nd = True
+applyAlwaysKept _ (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
 
 public export
-0 barrierAlwaysKept : (tenv : TypeEnv) -> (permit : CallPermissions) ->
+0 barrierAlwaysKept : (permit : CallPermissions) ->
                       (nd : UOpNode) -> (sc : MemScope) -> nd.instr = InstBarrier sc ->
-                      isMustKeepStmt tenv permit nd = True
-barrierAlwaysKept _ _ (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
+                      isMustKeepStmt permit nd = True
+barrierAlwaysKept _ (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
 
 -- Only jumps can close a cycle in a verified region tree. Even strictly
 -- descending jump IDs can cycle via intervening switch edges.
 partialValue : Instruction -> Bool
 partialValue (InstUnreachable _) = True
-partialValue InstArrayIndex = True
 partialValue (InstField _ _ _) = True
 partialValue (InstCast _) = True
 partialValue (InstLoad _) = True
 partialValue (InstAlu op) = aluRequiresNonZero op
 partialValue _ = False
 
-scanBody : TypeEnv -> FnGraph -> Bool -> List UOpNode -> Bool
-scanBody env fg jumped [] = not jumped || acyclicTransfers fg
-scanBody env fg jumped (n :: ns) =
-  not (isMustKeepStmt env noCallPermissions n) &&
-  (not (partialValue n.instr) && scanBody env fg (jumped || n.op == OpJump) ns)
+scanBody : FnGraph -> Bool -> List UOpNode -> Bool
+scanBody fg jumped [] = not jumped || acyclicTransfers fg
+scanBody fg jumped (n :: ns) =
+  not (isMustKeepStmt noCallPermissions n) &&
+  (not (partialValue n.instr) && scanBody fg (jumped || n.op == OpJump) ns)
 
 -- Wrapping a mandatory operation in an unused call cannot hide it.
-0 coversBody : (env : TypeEnv) -> (fg : FnGraph) -> (jumped : Bool) ->
-               (ns : List UOpNode) -> scanBody env fg jumped ns = True ->
-               All (\n => (isMustKeepStmt env UOp.Pass.Dce.noCallPermissions n = False,
+0 coversBody : (fg : FnGraph) -> (jumped : Bool) ->
+               (ns : List UOpNode) -> scanBody fg jumped ns = True ->
+               All (\n => (isMustKeepStmt UOp.Pass.Dce.noCallPermissions n = False,
                              partialValue n.instr = False)) ns
-coversBody env fg jumped [] yes = []
-coversBody env fg jumped (n :: ns) yes =
-  let (keep, ok, rest) = unpack (isMustKeepStmt env noCallPermissions n) (partialValue n.instr)
-                                  (scanBody env fg (jumped || n.op == OpJump) ns) yes
-  in (keep, ok) :: coversBody env fg (jumped || n.op == OpJump) ns rest
+coversBody fg jumped [] yes = []
+coversBody fg jumped (n :: ns) yes =
+  let (keep, ok, rest) = unpack (isMustKeepStmt noCallPermissions n) (partialValue n.instr)
+                                  (scanBody fg (jumped || n.op == OpJump) ns) yes
+  in (keep, ok) :: coversBody fg (jumped || n.op == OpJump) ns rest
   where
     0 unpack : (k, p, r : Bool) -> (not k && (not p && r)) = True ->
                (k = False, p = False, r = True)
@@ -108,9 +107,19 @@ coversBody env fg jumped (n :: ns) yes =
     unpack False False False Refl impossible
 
 export
-callPermissions : TypeEnv -> List FnGraph -> CallPermissions
-callPermissions env fns =
-  Snapshot (foldl (\acc, f => insert f.fnName (scanBody env f False f.nodes) acc) empty fns)
+callPermissions : List FnGraph -> CallPermissions
+callPermissions fns =
+  Snapshot (foldl (\acc, f => insert f.fnName (scanBody f False f.nodes) acc) empty fns)
+
+-- The call table is also the occupied name set. Generated workers have
+-- no discard permission from the source module.
+export
+nameOccupied : CallPermissions -> String -> Bool
+nameOccupied (Snapshot table) name = isJust (lookup name table)
+
+export
+reserveWorker : String -> CallPermissions -> CallPermissions
+reserveWorker name (Snapshot table) = Snapshot (insert name False table)
 
 mapReverseST : (a -> ST s b) -> List a -> ST s (List b)
 mapReverseST _ [] = pure []
@@ -128,8 +137,8 @@ pushIfInTbl tbl wl k = do ok <- containsNatMap tbl k; whenST ok (do _ <- pushWor
 ||| Remove unreachable/pure-dead nodes & regions and compact surviving IDs densely.
 ||| Single-pass `STWorklist VisitOnce` BFS visits each live node & region at most once.
 public export
-dceAndCompactFn : TypeEnv -> CallPermissions -> FnGraph -> (FnGraph, Nat)
-dceAndCompactFn tenv permit fg =
+dceAndCompactFn : CallPermissions -> FnGraph -> (FnGraph, Nat)
+dceAndCompactFn permit fg =
   let definitions = concatMap (\r => map (Argument r.rgnId) r.args) fg.regions ++ map Result fg.nodes
       nodeIds = idExtent defId definitions 0
       regionIds = idExtent (.rgnId) fg.regions (S fg.root)
@@ -153,7 +162,7 @@ dceAndCompactFn tenv permit fg =
                pushIfInTbl nodeTbl nodeWL rn.term
                forEachST rn.stmts (\sId => do
                  Just (Result nd) <- lookupNatMap nodeTbl sId | _ => pure ()
-                 whenST (isMustKeepStmt tenv permit nd) (do _ <- pushWorklist nodeWL sId; pure ())))
+                 whenST (isMustKeepStmt permit nd) (do _ <- pushWorklist nodeWL sId; pure ())))
              pure True
            Nothing => do
              mn <- popVisitOnce nodeWL

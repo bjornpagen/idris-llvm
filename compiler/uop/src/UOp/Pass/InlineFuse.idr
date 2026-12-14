@@ -83,9 +83,9 @@ bindFormals _ _ _ _ = Nothing
 ||| Constructor nodes are local substitutions for the ordinary field and
 ||| switch folders. No payload computation is moved to the worker.
 export
-specializeST : TypeEnv -> STTable s (List (List Ty)) -> Worker -> FnGraph ->
+specializeST : STTable s (List (List Ty)) -> Worker -> FnGraph ->
                List Argument -> ST s (Maybe FnGraph)
-specializeST tenv sums w f args = do
+specializeST sums w f args = do
   Just root <- pure (fastRootRegion f) | Nothing => pure Nothing
   Just slots <- pure (bindFormals f.root (definitionCapacity f) root.args args)
     | Nothing => pure Nothing
@@ -100,7 +100,7 @@ specializeST tenv sums w f args = do
                     (replaceRegion entry f.regions)
   (folded, _) <- foldLocalConFieldsST sums g
   (selected, _) <- foldConstSwitchesST folded
-  pure (Just (conservativeDce tenv selected))
+  pure (Just (conservativeDce selected))
 
 public export
 record ConstructorExit where
@@ -113,9 +113,9 @@ record ConstructorExit where
 ||| failures and control flow. The continuation receives the field values
 ||| in place of the newly constructed cell.
 export
-routeExits : TypeEnv -> Worker -> FnGraph -> Ty -> List (Ty, OwnershipMode) ->
+routeExits : Worker -> FnGraph -> Ty -> List (Ty, OwnershipMode) ->
              List (ConstructorExit, Worker) -> Nat -> Maybe FnGraph
-routeExits tenv w f output rest exits slot = do
+routeExits w f output rest exits slot = do
   root <- fastRootRegion f
   let extra = freshArgs (definitionCapacity f) rest
       ids = map argId extra
@@ -128,4 +128,4 @@ routeExits tenv w f output rest exits slot = do
           in (mkTermNode n.nodeId 0 TUnit n.home argv (InstTailCall target.index target.name)).node
       g = MkFnGraph w.name output f.root (map change f.nodes)
                     (replaceRegion entry f.regions)
-  pure (conservativeDce tenv g)
+  pure (conservativeDce g)

@@ -5,6 +5,7 @@ module UOp.Pass.ExpandReuse
 
 import Data.Bits
 import Data.List
+import Data.List.Quantifiers
 import Data.Maybe
 import Data.SortedMap as SM
 import Concurrent.Parallel
@@ -17,6 +18,7 @@ import UOp.Types
 import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
+import UOp.Pass.Destination
 import UOp.Pass.STTables
 import public UOp.Pass.DropSpec
 
@@ -308,7 +310,7 @@ expandResetReuseFnWithStats layouts fg =
 
 public export expandResetReuseWithStats : LayoutTable -> UIRModule -> (UIRModule, ExpandReuseStats)
 expandResetReuseWithStats layouts mod =
-  let (fns', st) = foldl (\(fs, acc), fg => let (fg', es) = expandResetReuseFnWithStats layouts fg in (fg' :: fs, addExpandReuseStats acc es)) ([], zeroExpandReuseStats) mod.fns
+  let (fns', st) = foldl (\(fs, acc), fg => let (fg', es) = expandResetReuseFnWithStats layouts fg in (fg' :: fs, addExpandReuseStats acc es)) (the (List FnGraph) [], zeroExpandReuseStats) mod.fns
   in ({ fns := reverse fns' } mod, st)
 public export expandResetReuse : LayoutTable -> UIRModule -> UIRModule; expandResetReuse layouts mod = Builtin.fst (expandResetReuseWithStats layouts mod)
 
@@ -404,7 +406,6 @@ record Balance where
   owned : List UOpId
   slots : List SlotKey
   nonNull : List UOpId
-  filled : List UOpId
   pinned : List UOpId
   views : List SlotKey
   freshLoad : Maybe UOpId
@@ -412,11 +413,11 @@ record Balance where
 
 Eq Balance where
   a == b = a.owned == b.owned && a.slots == b.slots && a.nonNull == b.nonNull &&
-           a.filled == b.filled && a.pinned == b.pinned && a.views == b.views &&
+           a.pinned == b.pinned && a.views == b.views &&
            a.freshLoad == b.freshLoad && a.fact == b.fact
 
 emptyBalance : Balance
-emptyBalance = Credits [] [] [] [] [] [] Nothing NoCellFact
+emptyBalance = Credits [] [] [] [] [] Nothing NoCellFact
 
 insCredit : Ord a => a -> List a -> List a
 insCredit x [] = [x]
@@ -545,9 +546,9 @@ charge l before n = do
       produce : Balance -> Balance
       produce = if l.charges n.ty && not (isImmortalVal n) then grant u else id
   case (n.instr, n.src) of
-    (InstHole HoleTake, [hp]) =>
-      if elem hp st.filled then Right (produce ({filled $= delete hp} st))
-      else Left (ErrPrematureHoleTake hp)
+    -- The original stack slot was moved into the loop. Its final take
+    -- extracts the completed value, never a second copy of that credit.
+    (InstHole HoleTake, [_]) => Right (produce stable)
     _ => do
       _ <- l.reads read n.src
       case (n.instr, n.src) of
@@ -582,12 +583,8 @@ charge l before n = do
           after <- debit l stable v
           _ <- l.reads (borrowable l after) loans
           Right (produce after)
-        (InstHole HoleFill, [hp,v]) => do
-          False <- pure (elem hp st.filled) | True => Left (ErrDoubleHoleFillStatic hp)
-          spent <- foldlM (debit l) stable [hp,v]
-          Right ({filled $= insCredit hp} spent)
-        (InstHole HoleRoot, _) => Right (grant u stable)
-        (InstHole (HoleField _), _) => Right (grant u stable)
+        (InstHole HoleFill, _) => foldlM (debit l) stable n.src
+        (InstHole _, _) => Right (produce stable)
         (InstLoad _, _) => Right ({freshLoad := if l.charges n.ty then Just u else Nothing} stable)
         (InstArrayBuild _ _, _) => Right (produce stable)
         (InstAlloc _, _) => Right (produce stable)
@@ -601,8 +598,65 @@ charge l before n = do
 Headers : Type
 Headers = List (RegionId, Balance)
 
-Seen : Type
-Seen = SM.SortedMap RegionId (List (Headers, Balance))
+-- A call snapshot shares the persistent credit lists. The callee result
+-- has its own continuation parameter and can never be a capture.
+record Residual where
+  constructor AfterCall
+  credits : List UOpId
+  logical : List SlotKey
+
+Sites : Type
+Sites = SM.SortedMap UOpId (List Residual)
+
+record Seen where
+  constructor Visited
+  blocks : SM.SortedMap RegionId (List (Headers, Balance))
+  sites : Sites
+
+export
+data CallCredits : (0 g : FnGraph) -> Type where
+  Saved : (g : FnGraph) -> Sites -> CallCredits g
+
+export
+destinationPair : CallCredits g -> Maybe (UOpId, UOpId)
+destinationPair (Saved g _) = workerPair g
+
+export
+remainingCredit : CallCredits g -> UOpId -> UOpId -> Either OwnershipError Nat
+remainingCredit (Saved g sites) site u = do
+  Just (b :: bs) <- pure (SM.lookup site sites)
+    | _ => Left (ErrUnverifiedCredit site "missing suspension")
+  False <- pure (site == u) | True => Left (ErrUnverifiedCredit u "call result is not a capture")
+  held <- balance b
+  foldlM agree held bs
+  where
+    balance : Residual -> Own Nat
+    balance b = do
+      -- Only a unique binding can receive a field as a named credit.
+      -- One logical slot cannot be split among aliased projections.
+      _ <- case b.logical of
+        [] => Right ()
+        _ => case lookupNode u g.nodes >>= projection . Result of
+          Just k => if elem k b.logical then Left (ErrUnverifiedCredit u "ambiguous unpacked field") else Right ()
+          Nothing => Right ()
+      Right (length (filter (== u) b.credits))
+
+    agree : Nat -> Residual -> Own Nat
+    agree k next = do
+      n <- balance next
+      if k == n then Right k else Left (ErrUnverifiedCredit site ("path-dependent capture v" ++ show u))
+
+export
+data Counted : (0 m : UIRModule) -> Type where
+  CheckedCalls : (gs : List FnGraph) -> All (\f => CallCredits f) gs -> (0 exact : gs = m.fns) -> Counted m
+
+export
+countedRows : Counted m -> List (g : FnGraph ** CallCredits g)
+countedRows (CheckedCalls gs cs _) = rows gs cs
+  where
+    rows : (fs : List FnGraph) -> All (\f => CallCredits f) fs -> List (g : FnGraph ** CallCredits g)
+    rows [] [] = []
+    rows (g :: gs) (c :: cs) = (g ** c) :: rows gs cs
 
 bindArgument : Ledger -> Balance -> BlockArg -> Own Balance
 bindArgument l b a =
@@ -630,10 +684,10 @@ walk l depth headers rid entry seen = do
     Nothing => case depth of
       Z => Left (ErrBranchOwnershipMismatch rid [] base.owned)
       S less => do
-        let arrivals = fromMaybe [] (SM.lookup rid seen)
+        let arrivals = fromMaybe [] (SM.lookup rid seen.blocks)
         if elem (headers,base) arrivals then Right seen else do
           let more = if r.kind == RgnLoop then (rid,base) :: headers else headers
-              visited = SM.insert rid ((headers,base) :: arrivals) seen
+              visited = {blocks $= SM.insert rid ((headers,base) :: arrivals)} seen
           start <- foldlM (bindArgument l) base r.args
           (end, next) <- foldlM (step less) (start, visited) r.stmts
           t <- binding r.term
@@ -679,34 +733,44 @@ walk l depth headers rid entry seen = do
           | Nothing => Left (ErrBranchOwnershipMismatch child b.owned [])
         let initial = if isIsolatedKind body.kind then emptyBalance else capture b
         walk l less [] child initial acc) visited (childRegionsOfNode n)
-      Right (after, next)
+      let recordCall : Sites -> Sites
+          recordCall sites =
+            let b = AfterCall after.owned after.slots in
+            SM.insert u (b :: fromMaybe [] (SM.lookup u sites)) sites
+      Right (after, if n.op == OpCall then {sites $= recordCall} next else next)
 
 checkBalance : ReadCheck -> (Ty -> Bool) -> Maybe LayoutTable -> SM.SortedMap String FnSig ->
-               FnGraph -> Own ()
-checkBalance reads managed layouts sigs fg =
+               (fg : FnGraph) -> (0 ok : Destinations fg) -> Own (CallCredits fg)
+checkBalance reads managed layouts sigs fg ok =
   let defs = denseFromKeyed defId (map Result fg.nodes ++ concatMap (\r => map (Argument r.rgnId) r.args) fg.regions)
       ledger = Accounts defs (denseFromKeyed (.rgnId) fg.regions) (requiresCredit managed)
                         reads (grantsFor layouts fg) sigs
-  in map (const ()) (walk ledger (length fg.regions) [] fg.root emptyBalance SM.empty)
+  in do seen <- walk ledger (length fg.regions) [] fg.root emptyBalance (Visited SM.empty SM.empty)
+        Right (Saved fg seen.sites)
 
 export
 verifyPerceusWith : ReadCheck -> (Ty -> Bool) -> Phase -> SM.SortedMap String FnSig -> FnGraph -> Either OwnershipError ()
 verifyPerceusWith reads managed ph sigs fg =
-  if phaseOrd ph < phaseOrd PhPostMemory then Right () else checkBalance reads managed Nothing sigs fg
+  if phaseOrd ph < phaseOrd PhPostMemory then Right () else do
+    ok <- standalone fg
+    _ <- checkBalance reads managed Nothing sigs fg ok
+    Right ()
 
 export
 verifySpecializations : ((Ty -> Bool) -> FnGraph -> ReadCheck) ->
                         (ReadCheck -> SM.SortedMap String FnSig -> FnGraph -> Either OwnershipError ()) ->
-                        LayoutTable -> UIRModule -> Either (String, OwnershipError) ()
-verifySpecializations prepare transfers layouts m =
+                        LayoutTable -> (m : UIRModule) ->
+                        (0 linked : LinkedProof ph imports m.sums m.fns) ->
+                        Either (String, OwnershipError) (Counted m)
+verifySpecializations prepare transfers layouts m linked =
   let sigs = indexSignatures (map graphSignature m.fns)
-  in foldlM (\_, fg => case inspect sigs fg of
-      Left e => Left (fg.fnName, e)
-      Right () => Right ()) () m.fns
+  in do cs <- verifyDestinations {p = \f => CallCredits f} layouts m linked (inspect sigs)
+        Right (CheckedCalls m.fns cs Refl)
   where
-    inspect : SM.SortedMap String FnSig -> FnGraph -> Own ()
-    inspect sigs fg = do
+    inspect : SM.SortedMap String FnSig -> (fg : FnGraph) -> (0 ok : Destinations fg) -> Own (CallCredits fg)
+    inspect sigs fg ok = do
       let managed = \t => isTrackedLayoutTy t layouts
           reads = prepare managed fg
-      _ <- checkBalance reads managed (Just layouts) sigs fg
-      transfers reads sigs fg
+      cs <- checkBalance reads managed (Just layouts) sigs fg ok
+      _ <- transfers reads sigs fg
+      Right cs

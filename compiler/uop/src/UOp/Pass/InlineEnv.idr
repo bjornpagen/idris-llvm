@@ -84,9 +84,9 @@ record STInlineEnv (0 s : Type) where
   statsRef      : STRef s InlineStats
 
 public export
-conservativeDce : TypeEnv -> FnGraph -> FnGraph
-conservativeDce tenv fg =
-  Builtin.fst (dceAndCompactFn tenv noCallPermissions fg)
+conservativeDce : FnGraph -> FnGraph
+conservativeDce fg =
+  Builtin.fst (dceAndCompactFn noCallPermissions fg)
 
 -- Each occurrence contributes a call, including tail calls in nested regions.
 targetsST : STInlineEnv s -> List UOpNode -> (Nat -> ST s ()) -> ST s ()
@@ -212,8 +212,8 @@ retireOrDecST env ci dropFn addedNodes =
         addCallCountsST env addedNodes)
 
 public export
-cleanupAfterInlineST : TypeEnv -> STTable s (List (List Ty)) -> FnGraph -> ST s (FnGraph, Nat, Nat)
-cleanupAfterInlineST tenv sumTbl fg = do
+cleanupAfterInlineST : STTable s (List (List Ty)) -> FnGraph -> ST s (FnGraph, Nat, Nat)
+cleanupAfterInlineST sumTbl fg = do
   (g1, mCnt) <- inlineNonEscapingMemosST fg
   (g1b, _)   <- ifConvertPureSwitchesST g1
   (g2, j1)   <- simplifyJoinsST g1b
@@ -222,7 +222,7 @@ cleanupAfterInlineST tenv sumTbl fg = do
   (g4b, _)   <- ifConvertPureSwitchesST g4
   (g5, j2)   <- simplifyJoinsST g4b
   (g6, _)    <- collapseBoolSwitchesST g5
-  pure (conservativeDce tenv g6, mCnt, j1 + j2)
+  pure (conservativeDce g6, mCnt, j1 + j2)
 
 public export
 compactLiveFunctionsST : STInlineEnv s -> ST s UIRModule

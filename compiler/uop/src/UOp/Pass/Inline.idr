@@ -194,8 +194,8 @@ visit env owner sweep arm u = do
 
 -- Process every site in the snapshot, even when an earlier splice moves
 -- it to a join. Only a new action can expose another set of sites.
-sweepCaller : TypeEnv -> STInlineEnv s -> Nat -> STRef s (SM.SortedMap Action ()) -> Sites -> ST s Progress
-sweepCaller tenv env i history sites = do
+sweepCaller : STInlineEnv s -> Nat -> STRef s (SM.SortedMap Action ()) -> Sites -> ST s Progress
+sweepCaller env i history sites = do
   Just f <- lookupST env.fnsTbl i | Nothing => pure Stable
   True <- pure (case sites of LocalCalls => any isCallNode f.nodes; _ => True) | False => pure Stable
   ns <- loadNodeTblST f.nodes
@@ -213,7 +213,7 @@ sweepCaller tenv env i history sites = do
   (body, tagged) <- map (applyTags sites) (readSTRef current)
   ifST (case progress of Stable => tagged; _ => True) (do
     subCallCountsST env body.nodes
-    (clean, m, j) <- cleanupAfterInlineST tenv env.sumTbl body
+    (clean, m, j) <- cleanupAfterInlineST env.sumTbl body
     addCallCountsST env clean.nodes
     insertST env.fnsTbl i clean
     info <- classifyFnST clean
@@ -319,8 +319,8 @@ supplies env components = do
     known Unknown = False
     known _ = True
 
-runInlinePeelST : TypeEnv -> STInlineEnv s -> List (List Nat) -> ST s ()
-runInlinePeelST tenv env components = do
+runInlinePeelST : STInlineEnv s -> List (List Nat) -> ST s ()
+runInlinePeelST env components = do
   -- During one caller's expansion every other body is fixed or retired.
   -- Each has at most one root switch and one complete-body action. Each
   -- expanding sweep consumes at least one distinct action. Between them
@@ -335,21 +335,21 @@ runInlinePeelST tenv env components = do
   pending <- supplies env components
   forEachST pending (\(i, atoms) => do
     history <- newSTRef (the (SM.SortedMap Action ()) SM.empty)
-    _ <- sweepCaller tenv env i history atoms
+    _ <- sweepCaller env i history atoms
     pure ())
   where
     expand : STRef s (SM.SortedMap Action ()) -> Nat -> List UOpNode -> ST s Bool
     expand _ _ [] = pure False
     expand history i (_ :: rest) = do
-      case !(sweepCaller tenv env i history LocalCalls) of
+      case !(sweepCaller env i history LocalCalls) of
         Stable => pure False
         Expanded => pure True
         FewerCalls => expand history i rest
 
 ||| A constructor plan is required even for a module with no eligible sites.
 export
-inlineModuleWithStats : TypeEnv -> ConstructorPlan -> (UIRModule, InlineStats)
-inlineModuleWithStats tenv plan = runST (\s => do
+inlineModuleWithStats : ConstructorPlan -> (UIRModule, InlineStats)
+inlineModuleWithStats plan = runST (\s => do
   let mod0 = plannedConstructors plan
   sumTbl     <- buildSumCtorsTblST {s} mod0.sums
   initFnsVec <- newSTVec (length mod0.fns)
@@ -360,20 +360,20 @@ inlineModuleWithStats tenv plan = runST (\s => do
     (g3, j)   <- simplifyJoinsST g2
     (g3b, c3) <- ifConvertPureSwitchesST g3
     (g4, c4)  <- collapseBoolSwitchesST g3b
-    let g5 = if c2 || j > 0 || c3 || c4 then conservativeDce tenv g4 else g4
+    let g5 = if c2 || j > 0 || c3 || c4 then conservativeDce g4 else g4
     modifySTRef j0Ref (+ j)
     _ <- pushSTVec initFnsVec g5; pure ())
   initFns <- toListSTVec initFnsVec
   j0      <- readSTRef j0Ref
   (env, components) <- buildInitialEnvST ({ fns := initFns } mod0) sumTbl
                ({ joinsSimplified := j0 } (constructorStats plan)) (originalCount plan) (fixedFunctions plan)
-  runInlinePeelST tenv env components
+  runInlinePeelST env components
   mod2 <- compactLiveFunctionsST env
   finalVec  <- newSTVec (length mod2.fns)
   mFinalRef <- newSTRef (the Nat 0)
   forEachST mod2.fns (\fg => do
     (fg1, m1) <- inlineNonEscapingMemosST fg
-    let fg2 = if m1 > 0 then conservativeDce tenv fg1 else fg1
+    let fg2 = if m1 > 0 then conservativeDce fg1 else fg1
     modifySTRef mFinalRef (+ m1)
     _ <- pushSTVec finalVec fg2; pure ())
   fnsFinal <- toListSTVec finalVec

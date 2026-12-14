@@ -453,7 +453,7 @@ rewriteFnWithPermissions hw tenv permit fg =
         rgns' <- valuesNatMap rgns
         fC <- readSTRef fRef; cC <- readSTRef cRef; gC <- readSTRef gRef; sC <- readSTRef sRef
         pure (withGraphBody nodes' rgns' fg, MkRewriteStats fC cC gC sC 0))
-      (fg2, dcedCnt) = dceAndCompactFn tenv permit fg1
+      (fg2, dcedCnt) = dceAndCompactFn permit fg1
   in (sinkConToUses fg2, { dced := dcedCnt } stRaw)
 
 public export
@@ -464,7 +464,7 @@ moduleTypeEnv m = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums) 
 export
 rewriteModuleWithStats : HwTarget -> UIRModule -> (UIRModule, RewriteStats)
 rewriteModuleWithStats hw m =
-  let tenv = moduleTypeEnv m; permit = callPermissions tenv m.fns
+  let tenv = moduleTypeEnv m; permit = callPermissions m.fns
       (fnsRev, st) = foldl (\(acc, s), fg =>
         let (f1, s1) = rewriteFnWithPermissions hw tenv permit fg
         in (f1 :: acc, addRewriteStats s s1)) ([], zeroRewriteStats) m.fns

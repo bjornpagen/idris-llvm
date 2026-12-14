@@ -1759,8 +1759,11 @@ closuresGonePostDefunc : (allowedInPhase PhPostDefunc OpLambda = False,
 closuresGonePostDefunc = (Refl, Refl)
 
 public export
-arrayBuildGonePostArrays : allowedInPhase PhPostArrays OpArrayBuild = False
-arrayBuildGonePostArrays = Refl
+arrayBuildOwnsInitialization :
+  (allowedInPhase PhPostFrames OpArrayBuild = True,
+   opRole OpArrayBuild = RoleStmt, opCanHashCons OpArrayBuild = False,
+   opAllocates OpArrayBuild = True, opInvalidatesHeapReads OpArrayBuild = True)
+arrayBuildOwnsInitialization = (Refl, Refl, Refl, Refl, Refl)
 
 public export
 rcAbsentPreMemory : (allowedInPhase PhPostArrays OpDup      = False,

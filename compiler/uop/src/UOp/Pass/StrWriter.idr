@@ -8,7 +8,6 @@ module UOp.Pass.StrWriter
 
 import Data.List
 import Data.Maybe
-import Data.SortedSet
 import Linear.ST
 import UOp.Arena
 import UOp.Effects
@@ -18,8 +17,8 @@ import UOp.Typed
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.InlineUtil
-import UOp.Pass.Rewrite
 import UOp.Pass.STTables
+import UOp.Pass.Rewrite
 
 %hide Prelude.(>>)
 %default total
@@ -107,10 +106,10 @@ spliceStmt target repl (s :: ss) = if s == target then repl ++ ss else s :: spli
 
 isNamedCall : Op -> String -> UOpNode -> Bool; isNamedCall op nm nd = nd.op == op && case directCallee nd of Just cn => cn == nm; _ => False
 
-uniqueFnNameSet : SortedSet String -> Nat -> String -> String
-uniqueFnNameSet used bound base = if not (contains base used) then base else go (S bound) 1 where
+uniqueFnNameSet : CallPermissions -> Nat -> String -> String
+uniqueFnNameSet used bound base = if not (nameOccupied used base) then base else go (S bound) 1 where
   go : Nat -> Nat -> String; go Z k = base ++ "_" ++ show k
-  go (S fuel) k = let c = base ++ "_" ++ show k in if not (contains c used) then c else go fuel (S k)
+  go (S fuel) k = let c = base ++ "_" ++ show k in if not (nameOccupied used c) then c else go fuel (S k)
 
 isSimpleSwitchTree : FnGraph -> Bool
 isSimpleSwitchTree fg =
@@ -191,8 +190,8 @@ checkTailAccST g inSt accIdx accId = do
     otherUses : Nat -> List UOpId -> STBitSet s -> ST s Bool
     otherUses _ [] _ = pure False; otherUses idx (s :: ss) ch = ifST (idx == accIdx) (otherUses (S idx) ss ch) (do h <- testBitST ch s; ifST h (pure True) (otherUses (S idx) ss ch))
 
-tryLowerTailAcc : SortedSet String -> Nat -> Nat -> FnGraph -> Maybe (FnGraph, FnGraph, String)
-tryLowerTailAcc usedNames nameBound swIdx fg =
+tryLowerTailAcc : CallPermissions -> Nat -> FnGraph -> Maybe (FnGraph, FnGraph, String)
+tryLowerTailAcc usedNames swIdx fg =
   if any (isNamedCall OpCall fg.fnName) fg.nodes || not (any (isNamedCall OpTailCall fg.fnName) fg.nodes) then Nothing
   else runST (\s => do
     Just rootR <- pure (fastRootRegion fg) | Nothing => pure Nothing
@@ -224,7 +223,7 @@ tryLowerTailAcc usedNames nameBound swIdx fg =
     tryParams g inSt accIdx (a :: ps) =
       ifST (a.argTy /= TStr) (tryParams g inSt (S accIdx) ps) (do
         Just cats <- checkTailAccST g inSt accIdx a.argId | Nothing => tryParams g inSt (S accIdx) ps
-        let swName = uniqueFnNameSet usedNames nameBound (fg.fnName ++ "__sw")
+        let swName = uniqueFnNameSet usedNames swIdx (fg.fnName ++ "__sw")
         nCap <- readSTRef g.nextId
         aliasMap <- newSTNatMap nCap
         let acc = { argTy := TBuilder, argMode := Owned } a
@@ -264,12 +263,11 @@ readyBeforeST g stmtIdx sp parts = do
   args <- argumentTableST cap [g.root]
   readyValuesST g.nodes args cap (\u => map (map (< sp)) (lookupNatMap stmtIdx u)) parts
 
-tryLowerSelfRec : TypeEnv -> CallPermissions ->
-                  SortedSet String -> Nat -> Nat -> FnGraph -> Maybe (FnGraph, FnGraph, String)
-tryLowerSelfRec tenv permit usedNames nameBound swIdx fg0 = do
+tryLowerSelfRec : CallPermissions -> Nat -> FnGraph -> Maybe (FnGraph, FnGraph, String)
+tryLowerSelfRec usedNames swIdx fg0 = do
   rootR <- fastRootRegion fg0
   let origName = fg0.fnName; arity = length rootR.args
-      swName = uniqueFnNameSet usedNames nameBound (origName ++ "__sw")
+      swName = uniqueFnNameSet usedNames swIdx (origName ++ "__sw")
   if not (any (\nd => isNamedCall OpCall origName nd && length nd.src == arity) fg0.nodes) then Nothing
      else case runST (\s => do
             g <- loadSwST {s} fg0 rootR
@@ -284,7 +282,7 @@ tryLowerSelfRec tenv permit usedNames nameBound swIdx fg0 = do
             ns <- valuesNatMap g.nodes; rs <- valuesNatMap g.rgns
             pure (Just (MkFnGraph swName TBuilder fg0.root ns rs))) of
           Nothing => Nothing
-          Just swRaw => let (swOpt, _) = dceAndCompactFn tenv permit swRaw
+          Just swRaw => let (swOpt, _) = dceAndCompactFn usedNames swRaw
                         in Just (buildWrapper origName rootR.args swIdx swName Nothing, swOpt, swName)
   where
     selfPosST : String -> Nat -> STNatMap s UOpNode -> Nat -> List UOpId -> ST s (Maybe (List Nat))
@@ -386,20 +384,21 @@ tryLowerSelfRec tenv permit usedNames nameBound swIdx fg0 = do
 public export
 lowerStringWritersWithStats : UIRModule -> (UIRModule, StrWriterStats)
 lowerStringWritersWithStats mod =
-  let origN = length mod.fns; tenv = UOp.Pass.Rewrite.moduleTypeEnv mod
-      permit = callPermissions tenv mod.fns
-      (_, _, _, rewRev, addRev, st) = foldl (step tenv permit) (fromList (map (.fnName) mod.fns), origN, origN, [], [], MkStrWriterStats 0 0) mod.fns
+  let (_, _, rewRev, addRev, st) = foldl step (callPermissions mod.fns, length mod.fns, [], [], MkStrWriterStats 0 0) mod.fns
   in ({ fns := reverse rewRev ++ reverse addRev } mod, st)
   where
-    step : TypeEnv -> CallPermissions ->
-           (SortedSet String, Nat, Nat, List FnGraph, List FnGraph, StrWriterStats) -> FnGraph ->
-           (SortedSet String, Nat, Nat, List FnGraph, List FnGraph, StrWriterStats)
-    step tenv permit (used, bnd, idx, rew, add, st) fg =
-      if not (isSimpleSwitchTree fg) then (used, bnd, idx, fg :: rew, add, st)
-      else case tryLowerTailAcc used bnd idx fg of
-        Just (w, sw, swN) => (insert swN used, S bnd, S idx, w :: rew, sw :: add, { tailAccLowered $= S } st)
-        Nothing => case tryLowerSelfRec tenv permit used bnd idx fg of
-          Just (w, sw, swN) => (insert swN used, S bnd, S idx, w :: rew, sw :: add, { selfRecLowered $= S } st)
-          Nothing => (used, bnd, idx, fg :: rew, add, st)
+    State : Type
+    State = (CallPermissions, Nat, List FnGraph, List FnGraph, StrWriterStats)
+
+    step : State -> FnGraph -> State
+    step (used, idx, rew, add, st) fg =
+      if not (isSimpleSwitchTree fg) then keep else case tryLowerTailAcc used idx fg of
+        Just (w, sw, swN) => (reserveWorker swN used, S idx, w :: rew, sw :: add, { tailAccLowered $= S } st)
+        Nothing => case tryLowerSelfRec used idx fg of
+          Just (w, sw, swN) => (reserveWorker swN used, S idx, w :: rew, sw :: add, { selfRecLowered $= S } st)
+          Nothing => keep
+      where
+        keep : State
+        keep = (used, idx, fg :: rew, add, st)
 
 public export lowerStringWriters : UIRModule -> UIRModule; lowerStringWriters = Builtin.fst . lowerStringWritersWithStats

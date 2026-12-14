@@ -9,22 +9,24 @@ import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
 import UOp.Typed
-import UOp.Types
 
 %default total
 
 ||| Unknown callees and unresolved external names provide no evidence of purity.
 public export
-nodeLocalEffects : TypeEnv -> (String -> Effects) -> UOpNode -> Effects
-nodeLocalEffects tenv fnEff nd =
+nodeLocalEffects : UOpNode -> Effects
+nodeLocalEffects nd =
   case nd.instr of
+    InstArrayIndex     => effCrash
     InstGuard _ _ _    => effCrash
     InstCrash _ _      => effCrash
     InstMemoForce _ _  => joinEff effCrash effDiverge
     InstApply          => allEffects
-    InstDrop _         => if hasEffectfulDrop tenv nd.ty then effIO else pureEff
-    InstCall _ nm      => fnEff nm
-    InstTailCall _ nm  => fnEff nm
+    -- Drop returns unit. Without its operand, the release cannot be
+    -- distinguished from an effectful foreign destructor.
+    InstDrop _         => allEffects
+    InstCall _ _       => allEffects
+    InstTailCall _ _   => allEffects
     InstExtCall sid nm =>
       case resolveBuiltinSym sid nm of
         Just bs => (builtinExtSym bs).effects

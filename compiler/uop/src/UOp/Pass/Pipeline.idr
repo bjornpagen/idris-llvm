@@ -18,7 +18,6 @@ import UOp.Types
 import UOp.Wire
 import UOp.Pass.Counted
 import UOp.Pass.Demand
-import UOp.Pass.Destination
 import UOp.Pass.DirectResult
 import UOp.Pass.Transition
 import public UOp.Pass.Layout
@@ -153,7 +152,7 @@ closeFunctions imports input = do
 -- Erase the link proof while keeping the exact specialization it checked.
 -- No later pass can be called with the closed graph in place of the plan.
 data PlannedProgram : (0 imports : RustRegistry) -> Type where
-  Planned : HwTarget -> TypeEnv -> (p : ConstructorPlan) ->
+  Planned : HwTarget -> (p : ConstructorPlan) ->
             (0 ok : LinkedProof PhPostDefunc imports (plannedConstructors p).sums (plannedConstructors p).fns) ->
             PlannedProgram imports
 
@@ -165,7 +164,7 @@ search target imports closed = do
   p <- mapLeft ErrDemand (planConstructorDemands tenv demands)
   ok <- mapLeft (ErrVerifyStage "constructor-plan(PostDefunc)")
           (checkLinked PhPostDefunc imports (plannedConstructors p).sums (plannedConstructors p).fns)
-  Right (Planned target tenv p ok)
+  Right (Planned target p ok)
 
 ||| The common handoff for closed array code. Keep the original affine
 ||| addresses visible until the consumer has selected its storage ABI.
@@ -187,8 +186,8 @@ arrayTarget : ArrayProgram imports -> HwTarget
 arrayTarget p = p.hardware
 
 realize : (imports : RustRegistry) -> DefuncStats -> PlannedProgram imports -> Either PipelineError (ArrayProgram imports)
-realize imports ds (Planned target tenv p _) = do
-  let (inlined, stats) = inlineModuleWithStats tenv p
+realize imports ds (Planned target p _) = do
+  let (inlined, stats) = inlineModuleWithStats p
   verified <- checkStage "inline(PostDefunc)" PhPostDefunc imports inlined
   projected <- mapLeft ErrDemand (optimizeTransitions (observeCalls verified.mod))
   checked <- checkStage "transitions(PostDefunc)" PhPostDefunc imports projected
@@ -213,15 +212,12 @@ rewriteFunctions imports (Scheduled target input _ _ _) = do
   verified <- checkStage "rewrite+aegraph+caf+strwriter(PostArrays)" PhPostArrays imports writers
   Right (verified, stats, n, sw)
 
--- Transfers can be introduced after reference counting. Each rewrite
--- establishing new edges must establish the loan invariant on those edges.
-checkTransfers : String -> LayoutTable -> UIRModule -> Either PipelineError ()
-checkTransfers stage layouts m =
-  mapLeft (ErrPerceusStage stage) (checkFunctions inspect m)
-  where
-    inspect : SortedMap String FnSig -> FnGraph -> Either OwnershipError ()
-    inspect sigs fg =
-      verifyTransfers (prepareReads (\t => isTrackedLayoutTy t layouts) fg) sigs fg
+-- Every ownership-changing rewrite must preserve credits, loans and the
+-- destination protocol on the same graph as the linked proof.
+checkOwnership : LayoutTable -> (p : VerifiedModule ph imports) -> Either PipelineError (Counted p.mod)
+checkOwnership layouts (MkVerifiedModule m linked) =
+  mapLeft (uncurry ErrSpecialized)
+          (verifySpecializations prepareReads verifyTransfers layouts m linked)
 
 -- Keep the equality to the run that produced the verified graph. Its
 -- argument and its result need never be compared or retained at runtime.
@@ -234,8 +230,7 @@ allocate imports selected layouts = do
   _ <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts checked.mod)
   let (expanded, _) = runDropSpecAndExpandReuseWithStats layouts checked.mod
   verified <- checkStage "dropspec+expandreuse(PostMemory)" PhPostMemory imports expanded
-  _ <- mapLeft (uncurry ErrSpecialized)
-         (verifySpecializations prepareReads verifyTransfers layouts verified.mod)
+  _ <- checkOwnership layouts verified
   Right (verified, stats)
 
 record MemoryPlan (0 imports : RustRegistry) where
@@ -277,9 +272,8 @@ lowerFrames : HwTarget -> (imports : RustRegistry) -> MemoryPlan imports ->
 lowerFrames target imports plan = do
   let (loops, ts) = runTailPassWithStats plan.program.mod plan.layouts
   counted <- checkStage "tail+counted(PostTRMC)" PhPostTRMC imports (lowerCountedLoops target loops)
-  _ <- mapLeft (uncurry ErrSpecialized) (verifyDestinations plan.layouts counted.mod)
-  checkTransfers "tail+counted" plan.layouts counted.mod
-  (frames ** (fs, loans)) <- mapLeft ErrFrames (runFrameCyclePlanningWithStats counted.mod plan.layouts)
+  credits <- checkOwnership plan.layouts counted
+  (frames ** (fs, loans)) <- mapLeft ErrFrames (runFrameCyclePlanningWithStats counted.mod plan.layouts credits)
   verified <- checkStage "tail+frames(PostFrames)" PhPostFrames imports frames
   _ <- mapLeft (ErrPerceusStage "frames(PostFrames)") (verifyFrameTransfers plan.layouts frames loans)
   _ <- mapLeft ErrDirectResult (checkDirectReturns plan.returns verified.mod)

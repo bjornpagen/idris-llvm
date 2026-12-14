@@ -1999,7 +1999,6 @@ public export
 opMaxPhase : Op -> Phase
 opMaxPhase OpLambda     = PhPreDefunc
 opMaxPhase OpApply      = PhPreDefunc
-opMaxPhase OpArrayBuild = PhPostDefunc
 opMaxPhase _            = PhPostFrames
 
 public export
@@ -2098,7 +2097,6 @@ opMayHaveEffect OpCast       = False
 opMayHaveEffect OpWhere      = False
 opMayHaveEffect OpField      = False
 opMayHaveEffect OpTag        = False
-opMayHaveEffect OpArrayIndex = False
 opMayHaveEffect OpArrayView  = False
 opMayHaveEffect _            = True
 
