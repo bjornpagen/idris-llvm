@@ -136,7 +136,7 @@ boundExtent lookupArg name b = do
 -- Planning knows literal dimensions. Launch additionally supplies the
 -- actual integer arguments and the byte budget at each storage port.
 public export
-data StoragePort = AtSlot Nat | ResultBuffers
+data StoragePort = AtSlot Nat | ResultBuffers | ScratchBytes Nat
 
 public export
 record DomainEnv where

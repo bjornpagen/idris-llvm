@@ -169,7 +169,7 @@ emit p sources args fg =
       let False = b.dtype == I64 | True => do
         let Just (Backing key Index64 xs) = find (\x => identity x == b.backingId) sources
               | _ => refuse InvalidBounds b.slotName "Bind the checked index vector."
-        Right (bindIndices key xs)
+        Right (IndexArg key xs)
       t <- case b.dtype of
         F32 => Right TF32
         F16 => Right TF16

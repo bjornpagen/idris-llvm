@@ -603,60 +603,62 @@ record SharedBuffer where
 -- Serial reductions and shifts can access more memory without changing
 -- the launch grid. Keep their bounds until the scalar bindings are known.
 data IndexValue = FixedIndex Integer | ScalarAt Nat
-data Coordinate = Point IndexValue | Sweep IndexValue
+data Coordinate = Point IndexValue | Sweep IndexValue | Gather Nat
 
 -- A raw vector has one coordinate. An explicit view can also be
 -- zero-dimensional, in which case its origin is the complete address.
-data ReadPlan = ReadVector Nat Ty Coordinate
-              | ReadView Nat Ty (List IndexValue) (List (Coordinate, IndexValue, IndexValue))
+data Access = VectorAt StoragePort Ty Coordinate
+            | ViewAt Nat Ty (List IndexValue) (List (Coordinate, IndexValue, IndexValue))
 
-checkRead : DomainEnv -> ReadPlan -> Either String ()
-checkRead env read = case read of
-  ReadVector slot t ix => do
-    Just (lo, hi) <- range ix | Nothing => Right ()
-    budget slot t lo hi
-  ReadView slot t starts axes => do
-    offsets <- traverse value starts
-    spans <- traverse project axes
-    let Just (os, ds) = [| MkPair (sequence offsets) (sequence spans) |] | Nothing => Right ()
-    let start = sum os
-    unless (any (\(lo,hi) => hi < lo) ds)
-      (budget slot t (start + sum (map fst ds)) (start + sum (map snd ds)))
+-- Planning can emit device source without binding the data. A launch
+-- requires coverage for every access inside a nonempty iteration domain.
+data Footprint = OnTrips (List IndexValue) UOpId (Maybe Access)
+
+checkFootprint : DomainEnv -> Footprint -> Either String ()
+checkFootprint env (OnTrips trips u access) = do
+  extents <- traverse value trips
+  unless (any (<= 0) extents) $ case access of
+    Nothing => Left ("unresolved GPU storage access v" ++ show u)
+    Just (VectorAt port t ix) => do
+      (lo, hi) <- range ix
+      budget port t lo hi
+    Just (ViewAt slot t starts axes) => do
+      start <- sum <$> traverse value starts
+      ds <- traverse project axes
+      budget (AtSlot slot) t (start + sum (map fst ds)) (start + sum (map snd ds))
   where
-    value : IndexValue -> Either String (Maybe Integer)
-    value (FixedIndex n) = Right (Just n)
-    value (ScalarAt i) = env.scalar i
+    value : IndexValue -> Either String Integer
+    value (FixedIndex n) = Right n
+    value (ScalarAt i) = do
+      Just n <- env.scalar i | Nothing => Left "unbound GPU coordinate"
+      Right n
 
-    range : Coordinate -> Either String (Maybe (Integer, Integer))
-    range (Point x) = map (map (\i => (i,i))) (value x)
-    range (Sweep n) = map (map (\m => (0,m-1))) (value n)
+    range : Coordinate -> Either String (Integer, Integer)
+    range (Point x) = map (\i => (i,i)) (value x)
+    range (Sweep n) = map (\m => (0,m-1)) (value n)
+    range (Gather slot) = do
+      Just (high, _) <- env.indexBounds slot | Nothing => Left "unbound GPU indices"
+      Right (0, cast high)
 
-    project : (Coordinate, IndexValue, IndexValue) ->
-              Either String (Maybe (Integer, Integer))
+    project : (Coordinate, IndexValue, IndexValue) -> Either String (Integer, Integer)
     project (index, extent, stride) = do
-      Just (lo,hi) <- range index | Nothing => Right Nothing
-      if hi < lo then Right (Just (lo,hi)) else do
-        Just n <- value extent | Nothing => Right Nothing
-        unless (lo >= 0 && hi < n) (Left "index outside GPU view extent")
-        Just s <- value stride | Nothing => Right Nothing
-        pure (Just (if s < 0 then (hi*s, lo*s) else (lo*s, hi*s)))
+      (lo,hi) <- range index
+      n <- value extent
+      unless (lo >= 0 && hi < n) (Left "index outside GPU view extent")
+      s <- value stride
+      pure (if s < 0 then (hi*s, lo*s) else (lo*s, hi*s))
 
     -- Origins and products may cancel. Check the mathematical addresses
     -- before allowing the device to evaluate the low 64 bits.
-    budget : Nat -> Ty -> Integer -> Integer -> Either String ()
-    budget slot t lo hi = when (hi >= lo) $ do
+    budget : StoragePort -> Ty -> Integer -> Integer -> Either String ()
+    budget port t lo hi = when (hi >= lo) $ do
       unless (lo >= 0) (Left "negative GPU backing index")
-      checkSpan env (AtSlot slot) "GPU backing" t (S (cast hi))
+      checkSpan env port "GPU backing" t (S (cast hi))
 
 data LaunchStorage
   = ArrayDomains ArrayFootprint
   | ProductDomains VerifiedContraction DenseBounds ProductColumns
-  | WriteDomains (List (Nat, Ty, StorageDomain))
-
-||| Data-dependent reads need more than the length of the input. Only
-||| the immutable vector being bound can supply its range and ordering.
-export
-data IndexSnapshot = Observed Nat Nat Nat Bool
+  | DirectDomains (List (Nat, Ty, StorageDomain)) (List Footprint)
 
 ||| Bind an entire allocation at its origin. A view supplies its own
 ||| element offset. Repeated identities must name the same read-only data.
@@ -665,49 +667,53 @@ data LaunchArg : Type where
   IntArg : Width -> Signedness -> Integer -> LaunchArg
   ScalarArg : Ty -> LaunchArg
   BufferArg : (allocation : Nat) -> ParamAccess -> Ty -> (bytes : Nat) -> LaunchArg
-  IndexArg : IndexSnapshot -> LaunchArg
+  IndexArg : (allocation : Nat) -> Vector n Nat -> LaunchArg
 
-export
-bindIndices : Nat -> Vector n Nat -> LaunchArg
-bindIndices key xs =
+bufferLayout : LaunchArg -> Maybe (Nat, ParamAccess, Ty, Nat)
+bufferLayout (BufferArg key access t bytes) = Just (key, access, t, bytes)
+bufferLayout (IndexArg key xs) =
   let [<len] = shape xs
-      (high, ordered) = foldlArray (\(h, ok), x => (max h x, ok && x >= h)) (0, True) xs
-  in IndexArg (Observed key len high ordered)
-
-bufferLayout : LaunchArg -> Maybe (Nat, ParamAccess, Ty, Nat, Maybe (Nat, Bool))
-bufferLayout (BufferArg key access t bytes) = Just (key, access, t, bytes, Nothing)
-bufferLayout (IndexArg (Observed key len high ordered)) =
-  Just (key, ParamReadOnly, TLArray 1 (TInt W64 Signed), 8 * len, Just (high, ordered))
+  in Just (key, ParamReadOnly, TLArray 1 (TInt W64 Signed), 8 * len)
 bufferLayout _ = Nothing
+
+-- Exactly one immutable payload can establish facts for an allocation.
+-- Other borrowed slots may refer to it by identity and layout.
+Backings : Type
+Backings = SM.SortedMap Nat ((OwnershipMode, Ty, Nat), Maybe (Nat, Bool))
 
 -- The implicit scalar result is the last writable binding, exactly as
 -- in both shader signatures. No scalar argument can stand for a buffer.
 bindings : List GpuKernelParam -> List LaunchArg -> Either String DomainEnv
 bindings ps args = do
-  validate SM.empty ps args
-  pure (Domains scalar require indices)
+  storage <- validate SM.empty ps args
+  pure (Domains scalar require (indices storage))
   where
-    validate : SM.SortedMap Nat (OwnershipMode, Ty, Nat, Maybe (Nat, Bool)) ->
-               List GpuKernelParam -> List LaunchArg -> Either String ()
-    validate seen [] [] = Right ()
+    validate : Backings -> List GpuKernelParam -> List LaunchArg -> Either String Backings
+    validate seen [] [] = Right seen
     validate seen (p :: rest) (a :: more) = do
-      let mismatch = Left ("incorrect launch argument " ++ p.name)
+      let mismatch = "incorrect launch argument " ++ p.name
       case a of
         IntArg w s i => do
-          unless (p.ty == TInt w s && interpBits w s i == i) mismatch
+          unless (p.ty == TInt w s && interpBits w s i == i) (Left mismatch)
           validate seen rest more
         ScalarArg t => case t of
-          TInt _ _ => mismatch
-          _ => if t == p.ty && isGpuScalarTy t then validate seen rest more else mismatch
+          TInt _ _ => Left mismatch
+          _ => if t == p.ty && isGpuScalarTy t then validate seen rest more else Left mismatch
         _ => do
-          Just (key, access, ty, bytes, facts) <- pure (bufferLayout a) | Nothing => mismatch
-          unless (isArrayTy ty && p.ty == ty && p.access == access && bytes <= 0x7FFFFFFFFFFFFFFF) mismatch
-          let layout = (p.passing, arrayElemTy ty, bytes, facts)
-          case SM.lookup key seen of
-            Nothing => validate (SM.insert key layout seen) rest more
-            Just other => do
+          Just (key, access, ty, bytes) <- pure (bufferLayout a) | Nothing => Left mismatch
+          unless (isArrayTy ty && p.ty == ty && p.access == access && bytes <= 0x7FFFFFFFFFFFFFFF) (Left mismatch)
+          let layout = (p.passing, arrayElemTy ty, bytes)
+          previous <- case SM.lookup key seen of
+            Nothing => Right Nothing
+            Just (other, facts) => do
               unless (p.passing == Borrow && layout == other) (Left ("conflicting backing for " ++ p.name))
-              validate seen rest more
+              Right facts
+          observed <- case a of
+            IndexArg _ xs => do
+              unless (isNothing previous) (Left ("duplicate index payload for " ++ p.name))
+              Right (Just (foldlArray (\(h, ok), x => (max h x, ok && x >= h)) (0, True) xs))
+            _ => Right previous
+          validate (SM.insert key (layout, observed) seen) rest more
     validate _ _ _ = Left "incorrect GPU binding count"
 
     scalar : Nat -> Either String (Maybe Integer)
@@ -716,29 +722,32 @@ bindings ps args = do
       _ => Left ("missing GPU integer argument " ++ show slot)
 
     require : StoragePort -> Nat -> Either String ()
+    require (ScratchBytes bytes) need = unless (need <= bytes) (Left "GPU scratch buffer too small")
     require (AtSlot slot) need = case nthList slot args >>= bufferLayout of
-      Just (_, _, _, bytes, _) => unless (need <= bytes) (Left ("buffer too small at slot " ++ show slot))
+      Just (_, _, _, bytes) => unless (need <= bytes) (Left ("buffer too small at slot " ++ show slot))
       _ => Left ("missing GPU buffer " ++ show slot)
     require ResultBuffers need =
       traverse_ (\case BufferArg _ ParamReadWrite _ b => unless (need <= b) (Left "output buffer too small")
                        _ => Right ()) args
 
-    indices : Nat -> Either String (Maybe (Nat, Bool))
-    indices slot = case nthList slot args of
-      Just (IndexArg (Observed _ _ high ordered)) => Right (Just (high, ordered))
-      _ => Left ("missing index snapshot at slot " ++ show slot)
+    indices : Backings -> Nat -> Either String (Maybe (Nat, Bool))
+    indices storage slot = do
+      Just (key, _, _, _) <- pure (nthList slot args >>= bufferLayout) | Nothing => Left "missing index buffer"
+      Just (_, Just summary) <- pure (SM.lookup key storage)
+        | _ => Left ("missing index snapshot at slot " ++ show slot)
+      Right (Just summary)
 
 ||| Extraction owns the constructor. In particular one cannot pair the
 ||| checked launch of one function with the body or bindings of another.
 export
 data GpuKernelSpec = MkGpuKernelSpec HwId FnGraph IndexedGraph (List GpuKernelParam)
-                                     (LaunchMapping, LaunchStorage, List ReadPlan) (List SharedBuffer) Nat
+                                     (LaunchMapping, LaunchStorage) (List SharedBuffer) Nat
 
 ||| A serial fold length or a strided origin is absent from the grid.
 ||| Resolve the planned domains with the actual arguments of this dispatch.
 export
 evalLaunchGrid : GpuKernelSpec -> List LaunchArg -> Either LaunchError DispatchGrid
-evalLaunchGrid (MkGpuKernelSpec _ fg ig ps (lm, storage, reads) _ _) args =
+evalLaunchGrid (MkGpuKernelSpec _ fg ig ps (lm, storage) _ _) args =
   let (bx, by, bz) = launchBlockDims lm
       (rx, ry, rz) = launchGridRules lm
   in if bx == 0 || by == 0 || bz == 0
@@ -762,11 +771,12 @@ evalLaunchGrid (MkGpuKernelSpec _ fg ig ps (lm, storage, reads) _ _) args =
     check : DomainEnv -> LaunchStorage -> Either String ()
     check env storage = do
       when ig.hasImplicitOut (env.requireBytes (AtSlot (length ps)) (deviceStride fg.retTy))
-      traverse_ (checkRead env) reads
       case storage of
         ArrayDomains access => checkStorage env access
         ProductDomains vc bounds shape => checkProduct env vc bounds shape
-        WriteDomains writes => traverse_ (\(i,t,s) => checkDomain env (AtSlot i) "output" t s) writes
+        DirectDomains writes accesses => do
+          traverse_ (\(i,t,s) => checkDomain env (AtSlot i) "output" t s) writes
+          traverse_ (checkFootprint env) accesses
 
     maxI : Integer
     maxI = cast maxGpuUint32
@@ -807,7 +817,7 @@ export
 
 export
 (.launch) : GpuKernelSpec -> LaunchMapping
-(.launch) (MkGpuKernelSpec _ _ _ _ (lm, _, _) _ _) = lm
+(.launch) (MkGpuKernelSpec _ _ _ _ (lm, _) _ _) = lm
 
 export
 (.buffers) : GpuKernelSpec -> List SharedBuffer
@@ -1179,14 +1189,20 @@ rootSlotM ig root mode u = do
   guard (home == root.rgnId && arg.argMode == mode)
   pure slot
 
--- A direct argument is a single coordinate. An induction variable
--- reaches every coordinate below its own trip count. Neither case
--- permits an arbitrary data-dependent gather to masquerade as a span.
-immutableReads : FnGraph -> IndexedGraph -> RegionNode -> Maybe (List ReadPlan)
-immutableReads fg ig root =
-  case filter (\n => n.op == OpArrayIndex) fg.nodes of
-    [] => Just []
-    ns => traverse (plan (foldl count SM.empty fg.nodes)) ns
+-- A parallel output needs a single partition. Two different indices
+-- into the same buffer could alias across invocations.
+record OutputWrites where
+  constructor Writes
+  slot : Nat
+  element : Ty
+  common : Maybe UOpId
+
+-- The grid need not cover a serial reduction or a leader's stores.
+-- Retain the actual coordinates of every unpartitioned access.
+footprints : FnGraph -> IndexedGraph -> RegionNode -> List SharedBuffer ->
+             SM.SortedMap Nat OutputWrites -> LaunchMapping -> Bool -> List Footprint
+footprints fg ig root scratch written launch partitioned =
+  mapMaybe (plan (foldl count SM.empty fg.nodes)) fg.nodes
   where
     count : SM.SortedMap RegionId UOpId -> UOpNode -> SM.SortedMap RegionId UOpId
     count acc n = case (n.instr, n.src) of
@@ -1202,27 +1218,61 @@ immutableReads fg ig root =
         guard (rid == fg.root)
         pure (ScalarAt slot)
 
+    trips : SM.SortedMap RegionId UOpId -> List RegionNode -> RegionId -> List IndexValue
+    trips counts [] _ = []
+    trips counts (_ :: rest) rid =
+      let outer = maybe [] (trips counts rest) (findRgnM ig rid >>= parent)
+      in maybe outer (:: outer) (SM.lookup rid counts >>= value)
+
     coord : SM.SortedMap RegionId UOpId -> UOpId -> Maybe Coordinate
     coord counts u = case SM.lookup u ig.argMap of
       Just (rid, _, _) => if rid == fg.root then Point <$> value u
                           else Sweep <$> (SM.lookup rid counts >>= value)
-      _ => Point <$> value u
+      _ => case findNodeM ig u of
+        Just (MkUOpNode _ _ (TInt W64 Signed) _ [src, _] (InstLoad LoadBorrow)) =>
+          Gather <$> rootSlotM ig root Borrow src
+        _ => Point <$> value u
 
-    plan : SM.SortedMap RegionId UOpId -> UOpNode -> Maybe ReadPlan
-    plan counts n = do
-      buf :: ix <- pure n.src | [] => Nothing
+    immutable : SM.SortedMap RegionId UOpId -> UOpId -> List UOpId -> Maybe Access
+    immutable counts buf ix = do
       let view = SM.lookup buf ig.views
       Right (Address raw off origins terms) <- pure (indexAddress view buf ix) | Left _ => Nothing
       slot <- rootSlotM ig root Borrow raw
       TArray _ t <- findValueTyM ig raw | _ => Nothing
-      access <- case view of
-        Nothing => ReadVector slot t <$> coord counts off
+      case view of
+        Nothing => VectorAt (AtSlot slot) t <$> coord counts off
         Just v => do
           starts <- traverse value (off :: origins)
           axes <- traverse (\(e,i,s) => [| (,,) (coord counts i) (value e) (value s) |]) (zip v.extents terms)
-          pure (ReadView slot t starts axes)
-      Right () <- pure (checkRead planning access) | Left _ => Nothing
-      pure access
+          pure (ViewAt slot t starts axes)
+
+    linear : SM.SortedMap RegionId UOpId -> UOpId -> UOpId -> Maybe Access
+    linear counts buf ix = do
+      c <- coord counts ix
+      case find (\b => b.node == buf) scratch of
+        Just b => pure (VectorAt (ScratchBytes (b.count * deviceStride b.ty)) b.ty c)
+        Nothing => do
+          slot <- rootSlotM ig root Borrow buf <|> rootSlotM ig root Unique buf
+          TLArray 1 t <- findValueTyM ig buf | _ => Nothing
+          -- An in-place load in a parallel kernel must use the caller's
+          -- own cell. Distinct bindings are separated at launch.
+          case (launch, SM.lookup slot written) of
+            (MapScalar, _) => pure ()
+            (_, Just w) => guard (w.common == Just ix)
+            _ => pure ()
+          pure (VectorAt (AtSlot slot) t c)
+
+    plan : SM.SortedMap RegionId UOpId -> UOpNode -> Maybe Footprint
+    plan counts n = case (n.instr, n.src) of
+      (InstArrayIndex, buf :: ix) => need (immutable counts buf ix)
+      (InstLoad _, [buf, ix]) => need (linear counts buf ix)
+      (InstStore _, [buf, ix, _]) =>
+        if partitioned && isJust (rootSlotM ig root Unique buf) then Nothing
+        else need (linear counts buf ix)
+      _ => Nothing
+      where
+        need : Maybe Access -> Maybe Footprint
+        need = Just . OnTrips (trips counts fg.regions n.home) n.nodeId
 
 matchExtentM : IndexedGraph -> RegionNode -> UOpId -> Maybe ()
 matchExtentM ig root u = do
@@ -1531,14 +1581,6 @@ matchWarpLaunch target fg ig bx = do
                 else matchUnitReturnM ig root $> Nothing
       pure (MapGlobalReduce bx out wm)
 
--- Keep one entry per binding. Repeated stores to the same address have a
--- common index, while distinct addresses need a joint separation proof.
-record OutputWrites where
-  constructor Writes
-  slot : Nat
-  element : Ty
-  common : Maybe UOpId
-
 onePerRow : AffineBound -> OutputWrites -> (Nat, Ty, StorageDomain)
 onePerRow count write = (write.slot, write.element, rectangle count (BoundNat 1) (BoundNat 1))
 
@@ -1664,7 +1706,6 @@ extractGpuKernelFromFn kernel = do
   views <- indexViews base fg.nodes
   let indexed = { views := views } base
   root <- findRgnM indexed fg.root
-  reads <- immutableReads fg indexed root
   written <- writeSlots indexed root SM.empty fg.nodes
   let ps = mkParams 0 written fg.params
       width = min hw.maxThreadsPerGroup (8 * hw.warpWidth)
@@ -1686,12 +1727,14 @@ extractGpuKernelFromFn kernel = do
   storage <- case kernelForm kernel of
     ArrayForm op => pure (ArrayDomains op.storage)
     ProductForm vc _ direct => productStorage fg indexed vc direct
-    OtherForm _ => traverse_ fitsOutput domains $> WriteDomains domains
+    OtherForm _ => do
+      traverse_ fitsOutput domains
+      pure (DirectDomains domains (footprints fg indexed root bs written lm (not (isNil domains))))
   let (x, y, z) = launchBlockDims lm
       bytes = launchSharedBytes target lm + sum (map (\b => alignUpNat (b.count * deviceStride b.ty) 16) bs)
       twoDim = case lm of MapTiledMma _ => True; _ => y > 1
   guard (x * y * z <= hw.maxThreadsPerGroup && bytes <= hw.maxSharedBytes)
-  pure (MkGpuKernelSpec hw.hwId fg ({ use2D := twoDim } indexed) ps (lm, storage, reads) bs bytes)
+  pure (MkGpuKernelSpec hw.hwId fg ({ use2D := twoDim } indexed) ps (lm, storage) bs bytes)
   where
     -- Only a per-row launch constrains a leader to write its own row.
     -- A cooperative column loop always owns a contiguous rectangle.
