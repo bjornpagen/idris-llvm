@@ -880,26 +880,32 @@ data Objection = Unproven | SharedRoot | SharedChild | BorrowedInput
 
 data Obstacle = AtValue String UOpId Objection | AtBoundary
 
+-- Trace only actual switch edges from this root's definition. The empty
+-- path conflicts with everything, including transfers through labels.
+data Exposure = Anywhere | Choice RegionId Exposure
+
 -- Every overlapping pair has a group at its shorter path: one use
 -- there is direct. Equal field paths use one projection or climb fails.
 -- Disjoint children require the selected path's complete supply proof.
 -- A reset also sees earlier descendants, never just later ones.
 record Offers where
   constructor Group
-  direct, beforeCut, afterCut : List Nat
-  cut : Maybe (RegionId,Nat)
+  direct : List Nat
+  beforeCut : List (Exposure,Nat)
+  afterCut : List Nat
+  cut : Maybe (RegionId,Exposure,Nat)
 
 addDirect : Nat -> Offers -> Offers
 addDirect slot g = { direct $= (slot ::) } g
 
-recordReset : Bool -> RegionId -> Nat -> Offers -> Offers
-recordReset True r k (Group d b a Nothing) = Group d b a (Just (r,k))
+recordReset : Maybe Exposure -> RegionId -> Nat -> Offers -> Offers
+recordReset (Just path) r k (Group d b a Nothing) = Group d b a (Just (r,path,k))
 recordReset _ _ k g = addDirect k g
 
-0 firstCut : (ok : Bool) -> (r,k : Nat) -> (g : Offers) -> g.cut = Just old ->
+0 firstCut : (ok : Maybe Exposure) -> (r,k : Nat) -> (g : Offers) -> g.cut = Just old ->
              ((recordReset ok r k g).cut = Just old, Elem k (recordReset ok r k g).direct)
-firstCut True _ _ (Group _ _ _ (Just _)) Refl = (Refl, Here)
-firstCut False _ _ (Group _ _ _ (Just _)) Refl = (Refl, Here)
+firstCut (Just _) _ _ (Group _ _ _ (Just _)) Refl = (Refl, Here)
+firstCut Nothing _ _ (Group _ _ _ (Just _)) Refl = (Refl, Here)
 
 record Supply (0 s : Type) where
   constructor Links
@@ -936,10 +942,6 @@ indexSlots = foldl enter (smEmpty, 0)
               (S next, S next) f.regions
           limit = foldl extra end f.nodes
       in (smInsert f.fnName (Site next args) names, limit)
-
--- Trace only actual switch edges from this root's definition. The empty
--- path conflicts with everything, including transfers through labels.
-data Exposure = Anywhere | Choice RegionId Exposure
 
 -- An exposure denotes a set of complete paths for one activation.
 -- No path may justify both a retained copy and an exclusive transfer.
@@ -1156,14 +1158,18 @@ indexSupply demands names links f = do
           Possible => refuse dst root SharedRoot
       readUses : UOpId -> ST s Offers
       readUses u = lookupNatMapOr offers u (Group [] [] [] Nothing)
+      pending : RegionId -> Nat -> Offers -> ST s Offers
+      pending from dst g = do
+        path <- under arms f.regions f.root from
+        pure ({ beforeCut $= ((path,dst) ::) } g)
       projected : RegionId -> Nat -> UOpId -> Offers -> ST s Offers
       projected r dst p g = do
         Just (from,_) <- lookupNatMap released p | Nothing => pure (addDirect dst g)
         True <- dominates f.root from | False => pure (addDirect dst g)
         True <- dominates from r | False => pure (addDirect dst g)
-        pure $ case g.cut of
-          Just (c,_) => if c == from then { afterCut $= (dst ::) } g else { beforeCut $= (dst ::) } g
-          Nothing => { beforeCut $= (dst ::) } g
+        case g.cut of
+          Just (c,_) => ifST (c == from) (pure ({ afterCut $= (dst ::) } g)) (pending from dst g)
+          Nothing => pending from dst g
       offer : RegionId -> Nat -> UOpId -> ST s ()
       offer r dst u = do
         insertNatMap offers u (addDirect dst !(readUses u))
@@ -1292,7 +1298,8 @@ indexSupply demands names links f = do
           borrowed <- testBitST links.loans k
           -- Keep the first cut. Every additional reset is direct and
           -- therefore still charged against every retained occurrence.
-          insertNatMap offers u (recordReset (once && not borrowed) n.home k g)
+          cut <- ifST (once && not borrowed) (map Just (under arms f.regions f.root n.home)) (pure Nothing)
+          insertNatMap offers u (recordReset cut n.home k g)
           intact n.home k u home
         InstJump r => local r
         InstMemoDelay _ r => local r
@@ -1334,11 +1341,21 @@ closeLoans links = do
       _ <- pushWorklist links.retains a
       pure ()
   groups <- readSTRef links.uses
-  forEachST groups $ \(name,v,Group direct early late cut) => do
+  forEachST groups $ \(name,v,Group direct priorUses later cut) => do
+    -- A release already verified at the use can occur in another arm.
+    -- Compare complete switch paths only after seeing every sibling.
+    -- Neither timing nor separation exempts a direct use.
+    let classify : (List Nat,List Nat) -> (Exposure,Nat) -> (List Nat,List Nat)
+        classify (xs,ys) (path,k) = case cut of
+          Nothing => (xs,k :: ys)
+          Just (_,whereCut,_) => case overlap path whereCut of
+            Apart _ => (xs,k :: ys)
+            Possible => (k :: xs,ys)
+    let (early,late) = foldl classify ([],later) priorUses
     let lose : Nat -> Nat -> ST s ()
         lose loan k = insertNatMap links.lost k (AtValue name v (Retained loan))
         prior : Nat -> ST s ()
-        prior loan = forEachST direct (lose loan) >> whenJustST cut (lose loan . snd)
+        prior loan = forEachST direct (lose loan) >> whenJustST cut (lose loan . snd . snd)
     Just (Retains loan _) <- retaining direct
       | Nothing => do
           Just (Retains loan _) <- retaining early
